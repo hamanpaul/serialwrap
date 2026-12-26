@@ -261,3 +261,145 @@ fn p3_snapshot_keeps_diagnostics_across_sid_change() {
 fn p4_frozen_listener_case_keeps_original_name() {
     assert!(include_str!("windows_console_native.rs").contains("fn telnet_listener_ephemeral_per_bridge()"));
 }
+
+fn console_ids(r: &ServiceRig) -> Vec<String> {
+    let response = r.call("session.console_list", r#"{"selector":"COM0"}"#);
+    assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)), "{response:?}");
+    response.get("consoles").and_then(PyValue::as_array).unwrap().iter()
+        .map(|row| row["client_id"].as_str().unwrap().to_string()).collect()
+}
+fn scan_device(name: &str, path: &str, aliases: &[&str]) -> (String, sw_pal::traits::DeviceInfo) {
+    (name.into(), sw_pal::traits::DeviceInfo { by_id: name.into(), real_path: path.into(),
+        aliases: aliases.iter().map(|s| (*s).into()).collect() })
+}
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// P7：新板尚無連線時清單為空，舊 socket 結束、埠立即可重用。
+#[test]
+fn p7_rebind_clears_clients_primary_and_releases_port() {
+    let pa = free_port();
+    let pb = free_port();
+    let r = ServiceRig::with_console_port_map(&[(BY_ID_A, pa), (BY_ID_B, pb)], false);
+    let mut old = greeting(&endpoint(&r));
+    r.settle();
+    let ids = console_ids(&r);
+    assert_eq!(ids.len(), 1);
+    let bound = r.call("session.bind", &format!(r#"{{"selector":"COM0","device_by_id":"{BY_ID_B}"}}"#));
+    assert_eq!(bound.get("ok"), Some(&PyValue::Bool(true)), "{bound:?}");
+    r.mgr.update_devices(&[scan_device(BY_ID_B, REAL_B, &[])]);
+    r.wait_state("COM0", "READY");
+    assert!(console_ids(&r).is_empty(), "P7 不得留下 A 的 client 或 primary");
+    let result = old.read_to_end(&mut Vec::new());
+    assert!(result.is_ok() || result.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset));
+    let _reused = sw_pal::console_tcp::bind_loopback_console_at(pa).expect("P7 A port 立即釋放");
+    let _new = greeting(&endpoint(&r));
+    r.settle();
+    let new_ids = console_ids(&r);
+    assert_eq!(new_ids.len(), 1);
+    assert!(!ids.contains(&new_ids[0]));
+}
+
+/// P8：COM 名與完整名稱雙向查設定；改名稱照 P7 重連，固定埠不變。
+#[test]
+fn p8_scanned_com_aliases_resolve_port_in_both_directions() {
+    for (target, configured) in [("COM20", r"\\.\COM20"), (r"\\.\COM20", "COM20")] {
+        let port = free_port();
+        let r = ServiceRig::with_console_port_devices(&[(configured, port)], false, target,
+            vec![scan_device("COM20", REAL_A, &[r"\\.\COM20"])]);
+        assert_eq!(endpoint(&r), format!("127.0.0.1:{port}"), "P8 {target} 查 {configured}");
+        let mut old = greeting(&endpoint(&r));
+        r.settle();
+        let old_ids = console_ids(&r);
+        let params = sw_proto::pyjson::dumps(&PyValue::Dict(sw_proto::pydict! {
+            "selector" => "COM0", "device_by_id" => configured
+        }), &sw_proto::pyjson::RPC_WIRE);
+        assert_eq!(r.call("session.bind", &params).get("ok"), Some(&PyValue::Bool(true)));
+        r.wait_state("COM0", "READY");
+        assert_eq!(endpoint(&r), format!("127.0.0.1:{port}"));
+        assert!(console_ids(&r).is_empty());
+        let ended = old.read_to_end(&mut Vec::new());
+        assert!(ended.is_ok() || ended.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset));
+        let _new = greeting(&endpoint(&r));
+        r.settle();
+        assert!(console_ids(&r).iter().all(|id| !old_ids.contains(id)));
+    }
+}
+
+/// P8：同名出現在不同板的掃描資料時，不採用設定並留下原因。
+#[test]
+fn p8_ambiguous_scanned_name_is_ignored_with_reason() {
+    let port = free_port();
+    let r = ServiceRig::with_console_port_devices(&[("shared", port)], false, BY_ID_A,
+        vec![scan_device(BY_ID_A, REAL_A, &["shared"]), scan_device(BY_ID_B, REAL_B, &["shared"])]);
+    assert_ne!(endpoint(&r), format!("127.0.0.1:{port}"));
+    assert!(r.stderr_lines.lock().unwrap().iter().any(|line| line.contains("歧義") && line.contains("shared")), "P8 必須說明未採用原因");
+}
+
+/// P9：登記快照後改綁並連上 B，A 的列不得混入 B 的診斷。
+#[test]
+fn p9_list_snapshot_does_not_mix_device_diagnostics() {
+    let pa = free_port();
+    let pb = free_port();
+    let r = ServiceRig::with_console_port_map(&[(BY_ID_A, pa), (BY_ID_B, pb)], false);
+    let mgr = r.mgr.clone();
+    let svc = r.svc.clone();
+    r.mgr.set_list_snapshot_hook_for_test(Box::new(move || {
+        let params = sw_proto::pydict! { "selector" => "COM0", "device_by_id" => BY_ID_B };
+        assert_eq!(svc.rpc("session.bind", &params).unwrap().get("ok"), Some(&PyValue::Bool(true)));
+        mgr.update_devices(&[scan_device(BY_ID_B, REAL_B, &[])]);
+        wait_until_within("P9 B 已接上", Duration::from_secs(30), || {
+            mgr.list_sessions().iter().any(|row| row.get("console_endpoint").and_then(PyValue::as_str) == Some(format!("127.0.0.1:{pb}").as_str()))
+        });
+    }));
+    let rows = r.mgr.list_sessions();
+    assert_eq!(rows[0].get("device_by_id").and_then(PyValue::as_str), Some(BY_ID_A));
+    assert_ne!(rows[0].get("console_port_configured"), Some(&PyValue::from(i64::from(pb))));
+    for key in ["console_endpoint", "console_port_endpoint"] {
+        assert_ne!(rows[0].get(key).and_then(PyValue::as_str), Some(format!("127.0.0.1:{pb}").as_str()), "P9 {key}");
+    }
+}
+
+struct PausedHub(std::sync::Arc<sw_core::human_console::hub::StallGate>);
+impl Drop for PausedHub {
+    fn drop(&mut self) {
+        *self.0.released.lock().unwrap() = true;
+        self.0.cond.notify_all();
+    }
+}
+/// P9：hub 暫停、改綁在途時清單仍回覆所有列；不等 hub 放行。
+#[test]
+fn p9_list_does_not_wait_for_paused_hub_during_bind() {
+    let r = ServiceRig::with_console_ports(free_port());
+    r.mgr.update_devices(&[scan_device(BY_ID_A, REAL_A, &[]), scan_device(BY_ID_B, REAL_B, &[])]);
+    r.wait_state("COM1", "ATTACHED");
+    let hub = r.mgr.console_hub_for_test("COM0").unwrap();
+    let gate = std::sync::Arc::new(sw_core::human_console::hub::StallGate::default());
+    let paused = PausedHub(gate.clone());
+    hub.cmd.send(sw_core::human_console::hub::HubCmd::TestStall(gate.clone())).unwrap();
+    hub.waker.wake();
+    wait_until_within("P9 hub 暫停", Duration::from_secs(30), || gate.entered.load(std::sync::atomic::Ordering::Acquire));
+    let (started, at_bind) = crossbeam_channel::bounded(1);
+    let sid = r.mgr.resolve("COM0").unwrap();
+    r.mgr.set_executor_unwind_hook_for_test(&sid, Box::new(move || { started.send(()).unwrap(); }));
+    let svc = r.svc.clone();
+    let binding = std::thread::spawn(move || svc.rpc("session.bind", &sw_proto::pydict! { "selector" => "COM0", "device_by_id" => "offline" }));
+    at_bind.recv_timeout(Duration::from_secs(30)).unwrap();
+    r.settle();
+    let clock = r.clock.clone();
+    r.mgr.set_list_wait_for_test(Box::new(move |remaining| {
+        clock.advance(remaining);
+    }));
+    // actor 已處理改綁的證據由 binding 世代／查詢等待交握提供。
+    let mgr = r.mgr.clone();
+    let (done, result) = crossbeam_channel::bounded(1);
+    let query = std::thread::spawn(move || { done.send(mgr.list_sessions()).unwrap(); });
+    let rows = result.recv_timeout(Duration::from_secs(3));
+    drop(paused);
+    binding.join().unwrap();
+    query.join().unwrap();
+    let rows = rows.expect("P9 放行 hub 前清單必須在三秒內回覆");
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row.get("com").and_then(PyValue::as_str) == Some("COM1")));
+}

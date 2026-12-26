@@ -780,6 +780,7 @@ struct ServiceRigBuildOptions {
     /// `true`＝時鐘只由測試推進（threaded FakeClock）；`false`＝既有的非 threaded 時鐘（`sleep` 自行推進）。
     controlled_clock: bool,
     console_ports: sw_proto::config_types::ConsolePorts,
+    initial_devices: Option<Vec<(String, DeviceInfo)>>,
 }
 
 impl ServiceRigBuildOptions {
@@ -804,6 +805,7 @@ impl ServiceRigBuildOptions {
             line_quiet_override: RigLineQuiet::Fixed(0),
             controlled_clock: false,
             console_ports: Default::default(),
+            initial_devices: None,
         }
     }
 }
@@ -1089,6 +1091,13 @@ impl ServiceRig {
 
     /// SC-40：兩塊假板及可控 bind 失敗，不開啟真實序列埠。
     pub fn with_console_port_map(ports: &[(&str, u16)], fail: bool) -> ServiceRig {
+        Self::with_console_port_devices(ports, fail, BY_ID_A, vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+            by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: vec![],
+        })])
+    }
+
+    /// P8：同次掃描提供名稱證據；所有 UART 仍由 FakeSerialBackend 處理。
+    pub fn with_console_port_devices(ports: &[(&str, u16)], fail: bool, target: &str, devices: Vec<(String, sw_pal::traits::DeviceInfo)>) -> ServiceRig {
         let factory = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
             created: Mutex::new(Vec::new()), native_tcp: true, native_com0com: false,
@@ -1100,11 +1109,14 @@ impl ServiceRig {
         let serial = FakeSerialBackend::new();
         for path in [REAL_A, REAL_B] { install_shell_replies(&serial.add_device(path)); }
         options.serial_backend = Some(serial);
-        Self::build_with_code_identity_and_state_fs_and_observers(
-            RigSpec { yaml: format!("{TEMPLATES}targets:\n{}", target_line("COM0", BY_ID_A)),
-                devices: vec![(BY_ID_A.into(), REAL_A.into())], explicit_target_count: 1,
+        options.initial_devices = Some(devices.clone());
+        let r = Self::build_with_code_identity_and_state_fs_and_observers(
+            RigSpec { yaml: format!("{TEMPLATES}targets:\n{}", target_line("COM0", target)),
+                devices: devices.iter().map(|(key, info)| (key.clone(), info.real_path.clone())).collect(), explicit_target_count: 1,
                 allowlist: None, wait_ready: vec!["COM0".into()] },
-            options, Arc::new(RigFs::default()), Vec::new())
+            options, Arc::new(RigFs::default()), Vec::new());
+        r.mgr.update_devices(&devices);
+        r
     }
 
     /// 原生 TCP listener 加 `windows.serial_console` map；測試可選擇 fake 或實際 com0com console 埠。
@@ -1480,6 +1492,7 @@ impl ServiceRig {
             line_quiet_override,
             controlled_clock,
             console_ports,
+            initial_devices,
         } = options;
         let env = env.unwrap_or_else(|| Arc::new(FakeEnv::default()));
         let serial = FakeSerialBackend::new();
@@ -1498,6 +1511,7 @@ impl ServiceRig {
                 },
             ));
         }
+        if let Some(initial) = initial_devices { snapshot = initial; }
         let profile_fs = MemProfileFs::new(spec.yaml, paths);
         let load = load_profiles(profile_fs.dir, &profile_fs).expect("測試 YAML 應可載入");
         let wfs = FakeWalFs::new();
