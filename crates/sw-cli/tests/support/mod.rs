@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sw_cli::ctx::{CliCtx, TextIo};
-use sw_pal::fakes::fs::FaultFs;
+use sw_pal::fakes::fs::{FaultFs, VirtualSymlinkFs};
 #[allow(unused_imports)]
 pub use sw_pal::fakes::service::ServiceModelState;
 use sw_pal::fakes::{
@@ -186,7 +186,9 @@ impl FsRead for EventFs {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if let Some((suffix, kind)) = fault {
-            if path.to_string_lossy().ends_with(&suffix) {
+            let norm_path = path.to_string_lossy().replace('\\', "/");
+            let norm_suffix = suffix.replace('\\', "/");
+            if norm_path.ends_with(&norm_suffix) {
                 return Err(sw_pal::traits::PalError::plain(kind, "fake read fault"));
             }
         }
@@ -543,6 +545,7 @@ pub struct TestEnv {
     ops: Vec<EnvOp>,
     env: Arc<FakeSysEnv>,
     fs: Arc<dyn FsOps>,
+    write_fault_trackers: Vec<Arc<FaultFs>>,
     fs_events: Arc<Mutex<Vec<(u64, String)>>>,
     fs_mutations: FsMutationLog,
     read_fault: FsReadFault,
@@ -643,6 +646,7 @@ impl TestEnv {
             ops: Vec::new(),
             env: FakeSysEnv::builder().build(),
             fs: event_fs.fs,
+            write_fault_trackers: Vec::new(),
             fs_events: event_fs.events,
             fs_mutations: event_fs.mutations,
             read_fault: event_fs.read_fault,
@@ -1961,8 +1965,77 @@ impl TestEnv {
     pub fn with_fs_fault_write_suffix(mut self, s: &str) -> Self {
         let faulty = FaultFs::wrap(Arc::clone(&self.fs));
         faulty.fail_writes_to_suffix(s);
+        self.write_fault_trackers.push(Arc::clone(&faulty));
         self.fs = faulty;
         self
+    }
+
+    /// 以 `FaultFs` 包住 fs；放行前 `skip` 次符合 `s` 的寫入，自第 `skip + 1` 次起失敗。
+    pub fn with_fs_fault_write_suffix_after(mut self, s: &str, skip: usize) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.fail_writes_to_suffix_after(s, skip);
+        self.write_fault_trackers.push(Arc::clone(&faulty));
+        self.fs = faulty;
+        self
+    }
+
+    /// 所有 `with_fs_fault_write_suffix*` 實際觸發失敗的累計次數。
+    pub fn fs_write_fault_hits(&self) -> usize {
+        self.write_fault_trackers
+            .iter()
+            .map(|fault| fault.write_fault_hits())
+            .sum()
+    }
+
+    /// 以 `FaultFs` 包住 fs；`remove_file` 路徑以 `suffix` 結尾時失敗。
+    pub fn with_fs_fault_remove_suffix(mut self, suffix: &str) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.fail_remove_when_path_ends_with(suffix);
+        self.fs = faulty;
+        self
+    }
+
+    /// 以 `FaultFs` 包住 fs；首次成功讀取以 `suffix` 結尾的檔案後執行一次確定性回呼。
+    pub fn with_fs_after_read_suffix(
+        mut self,
+        suffix: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.on_after_read_suffix(suffix, hook);
+        self.fs = faulty;
+        self
+    }
+
+    /// 以 `FaultFs` 包住 fs；攔截指定路徑的讀取並回傳測試自有位元組（不碰主機檔案系統）。
+    pub fn with_fs_read_override(mut self, path: impl AsRef<Path>, data: &[u8]) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.override_read(path.as_ref(), data);
+        self.fs = faulty;
+        self
+    }
+
+    /// 以平台中立的 `VirtualSymlinkFs` 包住 fs（不依賴 Windows symlink 權限）。
+    pub fn with_virtual_symlinks(mut self) -> Self {
+        self.fs = VirtualSymlinkFs::wrap(Arc::clone(&self.fs));
+        self
+    }
+
+    /// 經目前測試 `FsOps` 建立檔案 symlink（配合 `with_virtual_symlinks` 可在無權限 Windows 執行）。
+    pub fn fs_symlink_file(&self, link: &Path, target: &Path) {
+        self.fs
+            .symlink_file(link, target)
+            .expect("建立測試 symlink 失敗");
+    }
+
+    /// 經目前測試 `FsOps` 讀取 symlink 目標。
+    pub fn fs_read_link(&self, path: &Path) -> Option<PathBuf> {
+        self.fs.read_link(path).expect("讀取測試 symlink 失敗")
+    }
+
+    /// 經目前測試 `FsOps` 檢查路徑是否存在（虛擬 symlink 與真實檔案皆適用）。
+    pub fn fs_exists(&self, path: &Path) -> bool {
+        self.fs.exists(path)
     }
 
     /// 中斷注入點（R1-F5）。`run` 會因未接線而 panic（見 `run`），避免靜默略過。

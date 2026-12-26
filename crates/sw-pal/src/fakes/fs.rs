@@ -79,15 +79,29 @@ impl FsRead for MemFs {
     }
 }
 
-/// 故障注入的檔案系統包裝（P4-T1 替身）：可在 `replace`／`copy_tree` 指定位置注入失敗，其餘委派給內層。
+fn norm_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn norm_pattern(pattern: &str) -> String {
+    pattern.replace('\\', "/")
+}
+
+type AfterReadHook = (String, Box<dyn FnOnce() + Send>);
+
+/// 故障注入的檔案系統包裝（P4-T1 替身）：可在 `replace`／`copy_tree`／寫入／刪除／讀取指定位置注入失敗或掛鉤，其餘委派給內層。
 pub struct FaultFs {
     inner: std::sync::Arc<dyn crate::fs_ops::FsOps>,
     replace_fault_suffix: Mutex<Option<String>>,
     replace_fault_contains: Mutex<Option<String>>,
-    write_target_fault_suffix: Mutex<Option<String>>,
+    write_target_fault: Mutex<Option<(String, usize)>>,
+    write_target_fault_hits: Mutex<usize>,
+    remove_fault_suffix: Mutex<Option<String>>,
     copy_tree_fault: Mutex<bool>,
     mkdirs_fault_suffix: Mutex<Option<String>>,
     lock_error_kind: Mutex<Option<PalErrorKind>>,
+    after_read_hook: Mutex<Option<AfterReadHook>>,
+    read_overrides: Mutex<BTreeMap<String, Vec<u8>>>,
     lock_block: Mutex<
         Option<(
             PathBuf,
@@ -111,54 +125,109 @@ impl FaultFs {
             inner,
             replace_fault_suffix: Mutex::new(None),
             replace_fault_contains: Mutex::new(None),
-            write_target_fault_suffix: Mutex::new(None),
+            write_target_fault: Mutex::new(None),
+            write_target_fault_hits: Mutex::new(0),
+            remove_fault_suffix: Mutex::new(None),
             copy_tree_fault: Mutex::new(false),
             mkdirs_fault_suffix: Mutex::new(None),
             lock_error_kind: Mutex::new(None),
+            after_read_hook: Mutex::new(None),
+            read_overrides: Mutex::new(BTreeMap::new()),
             lock_block: Mutex::new(None),
         })
     }
 
-    /// `replace(from, to)` 的 `from` 以此後綴結尾時回 `Io` 錯誤。
+    /// `replace(from, to)` 的 `from` 以此後綴結尾時回 `Io` 錯誤（比對時統一分隔符為 `/`）。
     pub fn fail_replace_when_src_ends_with(&self, suffix: &str) {
         *self
             .replace_fault_suffix
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(suffix.to_string());
+            .unwrap_or_else(|e| e.into_inner()) = Some(norm_pattern(suffix));
     }
 
-    /// `replace(from, to)` 的來源路徑含有此字串時回 `Io` 錯誤。
+    /// `replace(from, to)` 的來源路徑含有此字串時回 `Io` 錯誤（比對時統一分隔符為 `/`）。
     pub fn fail_replace_when_src_contains(&self, part: &str) {
         *self
             .replace_fault_contains
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(part.to_string());
+            .unwrap_or_else(|e| e.into_inner()) = Some(norm_pattern(part));
     }
 
     /// 寫入目標以此後綴結尾時回 `Io` 錯誤：涵蓋 `atomic_write(p)`、`write_file(p)` 與 `replace(_, to)`
-    /// （平台中立地模擬目標檔不可寫，取代以 `cfg(unix)` chmod 的作法）。
+    /// （平台中立地模擬目標檔不可寫，取代以 `cfg(unix)` chmod 的作法；比對時統一分隔符為 `/`）。
     pub fn fail_writes_to_suffix(&self, suffix: &str) {
+        self.fail_writes_to_suffix_after(suffix, 0);
+    }
+
+    /// 同 [`Self::fail_writes_to_suffix`]，先放行前 `skip` 次符合後綴的寫入，自第 `skip + 1` 次起回 `Io` 錯誤。
+    pub fn fail_writes_to_suffix_after(&self, suffix: &str, skip: usize) {
         *self
-            .write_target_fault_suffix
+            .write_target_fault
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(suffix.to_string());
+            .unwrap_or_else(|e| e.into_inner()) = Some((norm_pattern(suffix), skip));
+    }
+
+    /// 寫入故障實際觸發的次數。
+    pub fn write_fault_hits(&self) -> usize {
+        *self
+            .write_target_fault_hits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     fn write_target_faulted(&self, target: &Path) -> bool {
-        let fault = self
-            .write_target_fault_suffix
+        let mut fault = self
+            .write_target_fault
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        matches!(fault, Some(suffix) if target.to_string_lossy().ends_with(&suffix))
+            .unwrap_or_else(|e| e.into_inner());
+        let Some((suffix, skip)) = fault.as_mut() else {
+            return false;
+        };
+        if !norm_path(target).ends_with(suffix.as_str()) {
+            return false;
+        }
+        if *skip > 0 {
+            *skip -= 1;
+            return false;
+        }
+        drop(fault);
+        *self
+            .write_target_fault_hits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) += 1;
+        true
     }
 
-    /// `mkdirs(p)` 的 `p` 以此後綴結尾時回 `Io` 錯誤。
+    /// `remove_file(p)` 的 `p` 以此後綴結尾時回 `Io` 錯誤（比對時統一分隔符為 `/`）。
+    pub fn fail_remove_when_path_ends_with(&self, suffix: &str) {
+        *self
+            .remove_fault_suffix
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(norm_pattern(suffix));
+    }
+
+    /// 首次成功 `read(p)` 到以此後綴結尾的路徑後，立即執行一次確定性回呼（供測試兩次 FS 觀察間的事件）。
+    pub fn on_after_read_suffix(&self, suffix: &str, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .after_read_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((norm_pattern(suffix), Box::new(hook)));
+    }
+
+    /// 攔截指定路徑的 `read`／`exists`，回傳測試自有位元組而不碰主機檔案系統（例如 `/etc/wsl.conf`）。
+    pub fn override_read(&self, path: &Path, data: &[u8]) {
+        self.read_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(norm_path(path), data.to_vec());
+    }
+
+    /// `mkdirs(p)` 的 `p` 以此後綴結尾時回 `Io` 錯誤（比對時統一分隔符為 `/`）。
     pub fn fail_mkdirs_when_path_ends_with(&self, suffix: &str) {
         *self
             .mkdirs_fault_suffix
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(suffix.to_string());
+            .unwrap_or_else(|e| e.into_inner()) = Some(norm_pattern(suffix));
     }
 
     /// 之後的 `file_lock_exclusive` 一律以 `kind` 失敗（非 `WouldBlock` 的鎖錯誤）。
@@ -209,15 +278,61 @@ impl FaultFs {
 
 impl FsRead for FaultFs {
     fn read(&self, p: &Path) -> PalResult<Vec<u8>> {
-        self.inner.read(p)
+        let key = norm_path(p);
+        if let Some(bytes) = self
+            .read_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(bytes);
+        }
+        let result = self.inner.read(p);
+        if result.is_ok() {
+            let hook = {
+                let mut guard = self
+                    .after_read_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let matched = guard
+                    .as_ref()
+                    .is_some_and(|(suffix, _)| key.ends_with(suffix.as_str()));
+                if matched {
+                    guard.take().map(|(_, cb)| cb)
+                } else {
+                    None
+                }
+            };
+            if let Some(cb) = hook {
+                cb();
+            }
+        }
+        result
     }
     fn exists(&self, p: &Path) -> bool {
+        if self
+            .read_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&norm_path(p))
+        {
+            return true;
+        }
         self.inner.exists(p)
     }
     fn is_dir(&self, p: &Path) -> bool {
         self.inner.is_dir(p)
     }
     fn is_file(&self, p: &Path) -> bool {
+        if self
+            .read_overrides
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&norm_path(p))
+        {
+            return true;
+        }
         self.inner.is_file(p)
     }
     fn list_dir(&self, p: &Path) -> PalResult<Vec<String>> {
@@ -232,6 +347,12 @@ impl crate::fs_ops::FsOps for FaultFs {
         }
         self.inner.atomic_write(p, data, mode)
     }
+    fn atomic_replace_preserving_metadata(&self, p: &Path, data: &[u8]) -> PalResult<()> {
+        if self.write_target_faulted(p) {
+            return Err(PalError::plain(PalErrorKind::Io, "fake write fault"));
+        }
+        self.inner.atomic_replace_preserving_metadata(p, data)
+    }
     fn write_file(&self, p: &Path, data: &[u8]) -> PalResult<()> {
         if self.write_target_faulted(p) {
             return Err(PalError::plain(PalErrorKind::Io, "fake write fault"));
@@ -244,7 +365,7 @@ impl crate::fs_ops::FsOps for FaultFs {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if matches!(fault, Some(suffix) if p.to_string_lossy().ends_with(&suffix)) {
+        if matches!(fault, Some(suffix) if norm_path(p).ends_with(&suffix)) {
             return Err(PalError::plain(PalErrorKind::Io, "fake mkdirs fault"));
         }
         self.inner.mkdirs(p)
@@ -260,7 +381,7 @@ impl crate::fs_ops::FsOps for FaultFs {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let from_text = from.to_string_lossy();
+        let from_text = norm_path(from);
         if matches!(fault, Some(suffix) if from_text.ends_with(&suffix))
             || matches!(contains, Some(part) if from_text.contains(&part))
         {
@@ -272,6 +393,14 @@ impl crate::fs_ops::FsOps for FaultFs {
         self.inner.replace(from, to)
     }
     fn remove_file(&self, p: &Path) -> PalResult<()> {
+        let fault = self
+            .remove_fault_suffix
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if matches!(fault, Some(suffix) if norm_path(p).ends_with(&suffix)) {
+            return Err(PalError::plain(PalErrorKind::Io, "fake remove fault"));
+        }
         self.inner.remove_file(p)
     }
     fn remove_dir(&self, p: &Path) -> PalResult<()> {
@@ -363,5 +492,279 @@ impl crate::fs_ops::FsOps for FaultFs {
 impl crate::fs_ops::FsOps for MemFs {
     fn sync_file(&self, _p: &Path) -> PalResult<()> {
         Ok(())
+    }
+}
+
+/// 平台中立的虛擬檔案 symlink 包裝（僅 `test-fakes`）：以記憶體表模擬 `symlink_file`／`read_link`／
+/// `replace`／`remove_file`，不依賴 OS symlink 權限（例如 Windows 非開發者模式帳號）。
+pub struct VirtualSymlinkFs {
+    inner: std::sync::Arc<dyn crate::fs_ops::FsOps>,
+    links: Mutex<BTreeMap<String, PathBuf>>,
+}
+
+impl std::fmt::Debug for VirtualSymlinkFs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VirtualSymlinkFs").finish_non_exhaustive()
+    }
+}
+
+impl VirtualSymlinkFs {
+    pub fn wrap(inner: std::sync::Arc<dyn crate::fs_ops::FsOps>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            inner,
+            links: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    /// 讀取已記錄的虛擬 symlink 目標；不存在時回 `None`。
+    pub fn link_target(&self, p: &Path) -> Option<PathBuf> {
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&norm_path(p))
+            .cloned()
+    }
+
+    fn resolve_target(&self, p: &Path) -> Option<PathBuf> {
+        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        let mut current = p.to_path_buf();
+        let mut hops = 0usize;
+        while let Some(target) = links.get(&norm_path(&current)) {
+            hops += 1;
+            if hops > 8 {
+                return None;
+            }
+            current = if target.is_absolute() {
+                target.clone()
+            } else {
+                current
+                    .parent()
+                    .map(|parent| parent.join(target))
+                    .unwrap_or_else(|| target.clone())
+            };
+        }
+        (hops > 0).then_some(current)
+    }
+}
+
+impl FsRead for VirtualSymlinkFs {
+    fn read(&self, p: &Path) -> PalResult<Vec<u8>> {
+        if let Some(target) = self.resolve_target(p) {
+            return self.inner.read(&target);
+        }
+        self.inner.read(p)
+    }
+
+    fn exists(&self, p: &Path) -> bool {
+        if let Some(target) = self.resolve_target(p) {
+            return self.inner.exists(&target);
+        }
+        if self
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&norm_path(p))
+        {
+            return false;
+        }
+        self.inner.exists(p)
+    }
+
+    fn is_dir(&self, p: &Path) -> bool {
+        if self
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&norm_path(p))
+        {
+            return false;
+        }
+        self.inner.is_dir(p)
+    }
+
+    fn is_file(&self, p: &Path) -> bool {
+        // 對齊 PAL `symlink_metadata().is_file()`：symlink 本身不視為一般檔案。
+        if self
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&norm_path(p))
+        {
+            return false;
+        }
+        self.inner.is_file(p)
+    }
+
+    fn list_dir(&self, p: &Path) -> PalResult<Vec<String>> {
+        let mut names: BTreeSet<String> = self.inner.list_dir(p)?.into_iter().collect();
+        let dir_key = norm_path(p).trim_end_matches('/').to_string();
+        let links = self.links.lock().unwrap_or_else(|e| e.into_inner());
+        for key in links.keys() {
+            let Some(rest) = key.strip_prefix(&dir_key).and_then(|s| s.strip_prefix('/')) else {
+                continue;
+            };
+            if !rest.is_empty() && !rest.contains('/') {
+                names.insert(rest.to_string());
+            }
+        }
+        Ok(names.into_iter().collect())
+    }
+}
+
+impl crate::fs_ops::FsOps for VirtualSymlinkFs {
+    fn atomic_write(&self, p: &Path, data: &[u8], mode: Option<u32>) -> PalResult<()> {
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&norm_path(p));
+        self.inner.atomic_write(p, data, mode)
+    }
+
+    fn atomic_replace_preserving_metadata(&self, p: &Path, data: &[u8]) -> PalResult<()> {
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&norm_path(p));
+        self.inner.atomic_replace_preserving_metadata(p, data)
+    }
+
+    fn write_file(&self, p: &Path, data: &[u8]) -> PalResult<()> {
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&norm_path(p));
+        self.inner.write_file(p, data)
+    }
+
+    fn mkdirs(&self, p: &Path) -> PalResult<()> {
+        self.inner.mkdirs(p)
+    }
+
+    fn replace(&self, from: &Path, to: &Path) -> PalResult<()> {
+        let from_key = norm_path(from);
+        let to_key = norm_path(to);
+        let moved = self
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&from_key);
+        if let Some(target) = moved {
+            let _ = self.inner.remove_file(to);
+            self.links
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(to_key, target);
+            return Ok(());
+        }
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&to_key);
+        self.inner.replace(from, to)
+    }
+
+    fn remove_file(&self, p: &Path) -> PalResult<()> {
+        if self
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&norm_path(p))
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.inner.remove_file(p)
+    }
+
+    fn remove_dir(&self, p: &Path) -> PalResult<()> {
+        self.inner.remove_dir(p)
+    }
+
+    fn copy_preserving(&self, from: &Path, to: &Path) -> PalResult<()> {
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&norm_path(to));
+        self.inner.copy_preserving(from, to)
+    }
+
+    fn copy_preserving_owner_group(&self, from: &Path, to: &Path) -> PalResult<()> {
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&norm_path(to));
+        self.inner.copy_preserving_owner_group(from, to)
+    }
+
+    fn sync_file(&self, p: &Path) -> PalResult<()> {
+        self.inner.sync_file(p)
+    }
+
+    fn copy_tree(&self, from: &Path, to: &Path) -> PalResult<()> {
+        self.inner.copy_tree(from, to)
+    }
+
+    fn remove_tree(&self, p: &Path) -> PalResult<()> {
+        let prefix = format!("{}/", norm_path(p).trim_end_matches('/'));
+        let exact = norm_path(p);
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| key != &exact && !key.starts_with(&prefix));
+        self.inner.remove_tree(p)
+    }
+
+    fn read_link(&self, p: &Path) -> PalResult<Option<PathBuf>> {
+        if let Some(target) = self
+            .links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&norm_path(p))
+            .cloned()
+        {
+            return Ok(Some(target));
+        }
+        self.inner.read_link(p)
+    }
+
+    fn set_mode(&self, p: &Path, mode: u32) -> PalResult<()> {
+        self.inner.set_mode(p, mode)
+    }
+
+    fn sync_dir(&self, p: &Path) -> PalResult<()> {
+        self.inner.sync_dir(p)
+    }
+
+    fn symlink_file(&self, link: &Path, target: &Path) -> PalResult<()> {
+        let _ = self.inner.remove_file(link);
+        self.links
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(norm_path(link), target.to_path_buf());
+        Ok(())
+    }
+
+    fn symlink_or_copy_dir(
+        &self,
+        link: &Path,
+        target: &Path,
+    ) -> PalResult<crate::fs_ops::LinkKind> {
+        self.inner.symlink_or_copy_dir(link, target)
+    }
+
+    fn file_lock_exclusive(
+        &self,
+        p: &Path,
+        blocking: bool,
+    ) -> PalResult<crate::fs_ops::FileLockGuard> {
+        self.inner.file_lock_exclusive(p, blocking)
+    }
+
+    fn open_append_private(
+        &self,
+        p: &Path,
+        mode: u32,
+    ) -> PalResult<(Box<dyn crate::fs_ops::AppendFile>, u64)> {
+        self.inner.open_append_private(p, mode)
     }
 }
