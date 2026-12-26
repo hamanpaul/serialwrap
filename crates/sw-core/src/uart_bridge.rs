@@ -422,11 +422,11 @@ struct GateQuiet {
 
 #[derive(Clone, Debug)]
 struct QuietCandidate {
-    /// 候選所在段的起點（絕對字元偏移）。
-    segment_start: u64,
+    /// 候選在原始 RX 中的起點（絕對字元偏移，含同一行 CR 重畫後的新位置）。
+    prompt_start: u64,
     /// issue 264 H3(d)：結案時交給半行判定的 prompt（發布時刻為此候選成為可採用的那批發布時刻，G5）。
     settled: Option<SettledPrompt>,
-    /// 此候選成為可採用的那批 RX 的到達時刻；結案時刻不早於此（飢餓上限已滿之後才足夠者，以此時照 Q=0 結案）。
+    /// 此候選最近成為可採用的 RX 到達時刻；包含由暫不可採用恢復，結案不得倒填至恢復之前。
     since: Mono,
     /// 可採用方式與 prompt 身分分開；重新分類不改寫半行判定的發布時刻。
     adoption: PromptAdoption,
@@ -438,6 +438,16 @@ enum PromptAdoption {
     QuietOrCap,
     CapOnly,
     Unavailable,
+}
+
+impl QuietCandidate {
+    fn update_adoption(&mut self, adoption: PromptAdoption, rx_at: Mono) {
+        if self.adoption == PromptAdoption::Unavailable && adoption != PromptAdoption::Unavailable {
+            // D2：恢復資格只提高結案時刻下限，不改 prompt 發布時刻或已凍結的半行判定。
+            self.since = self.since.max(rx_at);
+        }
+        self.adoption = adoption;
+    }
 }
 
 impl GateQuiet {
@@ -7152,9 +7162,10 @@ fn classify_human_lines_locked(
         .line_quiet
         .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
     quiet.observe_rx(rx_at, published_at, quiet_ns, adoption == PromptAdoption::QuietOrCap);
-    if quiet.candidate.as_ref().map(|candidate| candidate.segment_start) != Some(segment_start) {
+    let prompt_start = prompt_segment(window, segment_start).map_or(segment_start, |(start, _)| start);
+    if quiet.candidate.as_ref().map(|candidate| candidate.prompt_start) != Some(prompt_start) {
         quiet.candidate = Some(QuietCandidate {
-            segment_start,
+            prompt_start,
             settled: needs_settled
                 .then(|| settled_prompt(window, segment_start, prompt, epoch, published_at))
                 .flatten(),
@@ -7162,7 +7173,7 @@ fn classify_human_lines_locked(
             adoption,
         });
     } else if let Some(candidate) = quiet.candidate.as_mut() {
-        candidate.adoption = adoption;
+        candidate.update_adoption(adoption, rx_at);
     }
     human.quiet_hint.store(true, Ordering::Release);
 }
@@ -7377,15 +7388,16 @@ fn settle_pending_human_locked(
         .pending_quiet
         .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
     quiet.observe_rx(rx_at, published_at, quiet_ns, adoption == PromptAdoption::QuietOrCap);
-    if quiet.candidate.as_ref().map(|candidate| candidate.segment_start) != Some(segment_start) {
+    let prompt_start = prompt_segment(window, segment_start).map_or(segment_start, |(start, _)| start);
+    if quiet.candidate.as_ref().map(|candidate| candidate.prompt_start) != Some(prompt_start) {
         quiet.candidate = Some(QuietCandidate {
-            segment_start,
+            prompt_start,
             settled: None,
             since: rx_at,
             adoption,
         });
     } else if let Some(candidate) = quiet.candidate.as_mut() {
-        candidate.adoption = adoption;
+        candidate.update_adoption(adoption, rx_at);
     }
     human.quiet_hint.store(true, Ordering::Release);
 }
@@ -7596,14 +7608,7 @@ fn settled_prompt(
     epoch: u64,
     published_at: Mono,
 ) -> Option<SettledPrompt> {
-    let skipped = usize::try_from(segment_start.checked_sub(window.trimmed)?).ok()?;
-    let (start, _) = window.text.char_indices().nth(skipped)?;
-    let segment = window.text[start..]
-        .split('\n')
-        .next()?
-        .trim_end_matches('\r');
-    let redraw = segment.rfind('\r').map_or(0, |index| index + 1);
-    let line = &segment[redraw..];
+    let (prompt_start, line) = prompt_segment(window, segment_start)?;
     let blank = |ch: char| matches!(ch, ' ' | '\t');
     let symbol = |ch: char| matches!(ch, '#' | '$' | '>' | '%');
     let shortest = line
@@ -7620,17 +7625,31 @@ fn settled_prompt(
     let (literal, end) = match shortest {
         Some(end) => {
             let end = line.len() - line[end..].trim_start_matches(blank).len();
-            (displayed_line(&line[..end]), redraw + end)
+            (displayed_line(&line[..end]), end)
         }
-        None => (displayed_line(segment), segment.len()),
+        // 沒有獨立 prompt 前綴時維持原本的整段畫面（CR 移游標不一定清掉舊文字）。
+        None => (displayed_line(window.text_from(segment_start).split('\n').next()?.trim_end_matches('\r')), line.len()),
     };
     Some(SettledPrompt {
         epoch,
-        end: segment_start.saturating_add(segment[..end].chars().count() as u64),
+        end: prompt_start.saturating_add(line[..end].chars().count() as u64),
         literal,
         published_at,
         redisplayed: None,
     })
+}
+
+/// D2：掃描仍以換行段記帳，身分與半行判定共用 CR 重畫後的原始 RX 起點。
+/// 行尾 CR 屬於換行，不建立新身分；畫面相同但位置不同的 prompt 仍是新候選。
+fn prompt_segment(window: &RxWindow, segment_start: u64) -> Option<(u64, &str)> {
+    let skipped = usize::try_from(segment_start.checked_sub(window.trimmed)?).ok()?;
+    let (start, _) = window.text.char_indices().nth(skipped)?;
+    let segment = window.text[start..]
+        .split('\n')
+        .next()?
+        .trim_end_matches('\r');
+    let redraw = segment.rfind('\r').map_or(0, |index| index + 1);
+    Some((segment_start.saturating_add(segment[..redraw].chars().count() as u64), &segment[redraw..]))
 }
 
 /// [`settled_prompt`] 試切的次數上限：呼叫端持有 RX window 鎖，沒有換行的長行不得逐一試完。
