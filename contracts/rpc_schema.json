@@ -9028,7 +9028,11 @@
         "PROFILE_RELOAD_CONFLICT"
       ],
       "side_effects": [
-        "原子交換 profile catalog；只新增 DETACHED target，既有 session 零 TX、零斷線；config.yaml 不在範圍"
+        {
+          "what": "整批交換 profile 設定；必要時新增 DETACHED 的 target",
+          "when": "on_success",
+          "idempotent": true
+        }
       ],
       "retryable_readonly": false,
       "blocking": true,
@@ -9036,7 +9040,7 @@
       "selector_chain": null,
       "status": "IMPLEMENTED",
       "source": "crates/sw-core/src/profile_reload_manager.rs:55",
-      "x-note": "issue 182，SC-42 建議條目於整合時登錄；Python 0.4.x 無此方法。失敗不交換 catalog，INVALID 帶 file/reason，CONFLICT 帶 conflicts[{session,reason,files}]。"
+      "x-note": "只有 Rust 0.5.3 起提供（SC-42，issue 182）；Python 0.4.x 沒有此方法。重讀不送 TX、不斷線；config.yaml 不在範圍。失敗時不交換設定：INVALID 帶 file 與 reason，CONFLICT 帶 conflicts[{session,reason,files}]。"
     },
     "event.test": {
       "params": {
