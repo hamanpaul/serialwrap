@@ -1297,6 +1297,8 @@ impl ReaperThread {
                 let mut pending_receipts = 0usize;
                 let mut stopping = false;
                 let mut events_connected = true;
+                let mut commands_connected = true;
+                let no_commands = crossbeam_channel::never();
                 let no_events = crossbeam_channel::never();
                 let missed = sw_pal::clock::MissedWakeCounter::default();
                 loop {
@@ -1329,13 +1331,15 @@ impl ReaperThread {
                     }
                     #[cfg(feature = "test-fakes")]
                     callback.observe_idle_wait(sw_pal::clock::idle_safety_interval());
+                    // 斷線只處理一次；仍有回條在途時，不能反覆選到已消失的指令來源。
+                    let commands = if commands_connected { &reaper_cmd_rx } else { &no_commands };
                     #[cfg(feature = "test-fakes")]
-                    callback.observe_command_wait(stopping, &reaper_cmd_rx);
+                    callback.observe_command_wait(stopping, commands);
                     let safety = sw_pal::clock::idle_safety_interval()
                         .map(crossbeam_channel::after).unwrap_or_else(crossbeam_channel::never);
                     crossbeam_channel::select! {
                         recv(wake_rx) -> _ => {}
-                        recv(reaper_cmd_rx) -> msg => {
+                        recv(commands) -> msg => {
                             match msg {
                                 Ok(cmd) => {
                                     thread_active.store(true, Ordering::Release);
@@ -1344,7 +1348,7 @@ impl ReaperThread {
                                     thread_pending_receipts.store(pending_receipts, Ordering::Release);
                                     thread_active.store(false, Ordering::Release);
                                 }
-                                Err(_) => stopping = true,
+                                Err(_) => { stopping = true; commands_connected = false; }
                             }
                         }
                         recv(if events_connected { reaper_event_rx.raw() } else { &no_events }) -> msg => {
