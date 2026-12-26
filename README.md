@@ -238,6 +238,30 @@ and `serialwrap benches` lists the codes. Details: [previous README](https://git
 `tools/bench-issue.sh` issues a code on the management side and
 `tools/bench-enroll.sh` enrolls the bench. Details: [previous README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#發代號與入列tools).
 
+### Sharing USB adapters between Windows and WSL (Rust 0.5.3, issue 322)
+
+Set `windows.exclude_usb` in the Windows daemon's `config.yaml` to reserve adapters for WSL even when their COM numbers change:
+
+```yaml
+windows:
+  exclude_usb:
+    - vid_pid: "10c4:ea60"
+      serial: "ADAPTER_SERIAL"
+    # A location-only rule is also supported:
+    - location: "Port_#0002.Hub_#0001"
+```
+
+Each entry requires at least one of `vid_pid` (`VVVV:PPPP`), `serial`, or `location`. All fields within an entry must match; entries are alternatives, and values are case insensitive. A VID:PID-only entry excludes every matching adapter. Invalid entries are ignored individually with a WARNING, and `doctor` lists them in `usb_warnings`. Restart the Windows daemon after editing this setting. No setting preserves existing automatic takeover. USB identity is read from Enum USB/FTDIBUS only when a new COM appears; a COM disappearing clears its cache. Unknown identity (permission denial, non-USB, or conflicting registry instances) keeps automatic takeover and is listed in `doctor.usb_unknown` within its `devices` check. Unknown serial/location cannot match a rule requiring that field. `location` matches registry `LocationInformation`; a generated CH340 instance is not a serial number. FTDI serials are verified against the USB parent rather than guessed from a channel suffix.
+
+Use `session list`'s optional `usb` object (`vid_pid`, `instance`, `serial`, `location`) and the `doctor` devices check's `usb_devices` to compare managed adapters with `usbipd list`. Non-Windows output omits these fields.
+
+Detection gap pending a ruling: if an adapter is replaced between polls and the same COM never appears absent, the cached identity cannot detect that replacement. Restart the Windows daemon to rebuild the cache; reliable invalidation would require a device event or an agreed change to U2.
+
+1. Give the adapter to WSL: on Windows, run `serialwrap device release --selector <Windows-session>` while Windows still owns it, add its exclusion and restart the Windows daemon, then run `usbipd attach --wsl --busid <BUSID>`. If Windows already excludes it and has no session, the release step is unnecessary.
+2. Return it to Windows: run `usbipd detach --busid <BUSID>`, remove its exclusion if present and restart the Windows daemon, then run `serialwrap device attach --selector <Windows-session>` for the retained RELEASED session. A newly discovered adapter can be taken over automatically instead. Use each daemon's session selector; it need not equal the physical Windows COM number.
+
+Native Windows registry behavior, physical replugging and usbipd handoff remain BLOCKED-OWNER until tested on the owner's machine; fake-registry tests and cross compilation provide no hardware evidence.
+
 ### Other features
 
 - `serialwrap file push` / `file pull` move files over the UART in checksummed base64 chunks; see [file transfer](docs/design-file-transfer.md).
@@ -495,6 +519,30 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 #### 發代號與入列（`tools/`）
 
 管理端以 `tools/bench-issue.sh` 發代號，bench 端以 `tools/bench-enroll.sh` 入列。細節見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#發代號與入列tools)。
+
+### Windows 與 WSL 共用 USB adapter（Rust 0.5.3，issue 322）
+
+在 Windows daemon 的 `config.yaml` 設定 `windows.exclude_usb`，即可在 COM 換號後仍把指定 adapter 留給 WSL：
+
+```yaml
+windows:
+  exclude_usb:
+    - vid_pid: "10c4:ea60"
+      serial: "ADAPTER_SERIAL"
+    # 也可只依位置排除：
+    - location: "Port_#0002.Hub_#0001"
+```
+
+每筆至少指定 `vid_pid`（`VVVV:PPPP`）、`serial`、`location` 之一；同筆全部符合，多筆任一符合，值不分大小寫。只填 VID:PID 會排除所有相符 adapter。格式錯的項目整筆不採用並記 WARNING，`doctor` 的 `usb_warnings` 逐筆列出。編輯後重新啟動 Windows daemon；未設定時沿用原有自動接管。只有新 COM 出現才讀 Enum USB／FTDIBUS，COM 消失即清除該筆快取。識別未知（權限不足、非 USB 或登錄 instance 衝突）仍自動接管，列在 `doctor` 的 `devices` 項之 `usb_unknown`；序號／位置未知時不匹配要求該欄位的條件。`location` 比對登錄 `LocationInformation`；CH340 的位置型 instance 不當序號，FTDI 序號由 USB 父節點核對，不猜通道後綴。
+
+`session list` 的選填 `usb` 物件（`vid_pid`、`instance`、`serial`、`location`），以及 `doctor` 裝置項的 `usb_devices` 可與 `usbipd list` 對照自動接管的 adapter；非 Windows 不輸出這些欄位。
+
+待裁決的偵測缺口：若兩次輪詢間換板且相同 COM 從未被觀察為消失，快取無法發現換板。重新啟動 Windows daemon 可重建快取；可靠失效需要裝置事件或裁決調整 U2。
+
+1. 交給 WSL：在 Windows 仍持有時執行 `serialwrap device release --selector <Windows-session>`，新增該 adapter 的排除設定並重新啟動 Windows daemon，再執行 `usbipd attach --wsl --busid <BUSID>`。若 Windows 已排除且未建立 session，就不必 release。
+2. 還給 Windows：執行 `usbipd detach --busid <BUSID>`，若仍有排除條件先移除並重新啟動 Windows daemon，再對保留的 RELEASED session 執行 `serialwrap device attach --selector <Windows-session>`；全新裝置則可自動接管。selector 用各 daemon 的 session 名稱，不一定等於 Windows 實體 COM 號。
+
+原生 Windows 登錄行為、實體拔插與 usbipd 交接，待擁有者機台實跑前維持 BLOCKED-OWNER；假登錄與交叉編譯不算硬體證據。
 
 ### 其他功能
 

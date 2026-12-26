@@ -1330,3 +1330,17 @@ Rust CLI 在 systemd `service stop`／`restart` 失敗及其 `daemon stop` 轉�
 3. 若仍無法退出，保存所有 WSL 工作後由 Windows 執行 `wsl --shutdown`。它會關掉所有 WSL 發行版及其中的行程，影響其他專案與服務；恢復 WSL 後重新 attach USB、核對裝置與服務，不保證每種 USB/IP／驅動異常皆可由此修復。
 
 本項只以假 proc 與假監管器測試 D／Z／R、消失及權限錯誤。真正 USB/IP 異常不在測試範圍；detach／attach、實體重新列舉、wsl shutdown 及原生 Windows 均未實測，維持 BLOCKED-OWNER，不能將交叉編譯當成硬體復原證據。
+
+## Windows USB 排除與 WSL 交接（SC-41，issue 322）
+
+待裁決的規格缺口：同號 COM 在兩次輪詢間換板且沒有消失快照時，U2 的「只在新 COM 查詢」無法更新身分，U3 因而無法保證；需裝置事件失效或裁決放寬查詢條件。現階段可重新啟動 daemon 重建快取。
+
+Rust Windows daemon 的 `config.yaml` 新增選填 `windows.exclude_usb` 清單，啟動時讀取；每筆為非空 mapping，只接受 `vid_pid`、`serial`、`location` 非空字串，VID:PID 固定四位十六進位加冒號再四位。無效項整筆忽略並 WARNING，`doctor` 的裝置項透過 `usb_warnings` 揭露。值大小寫不敏感、同筆 AND、多筆 OR；沒有此鍵不改變接管集合。設定修改須重新啟動 daemon。
+
+PAL 純函式 `read_usb_identities(RegistryView)` 由 `Enum\USB`、`Enum\FTDIBUS` 的 `Device Parameters\PortName` 反查 COM，回傳 VID:PID、完整 instance 與可選序號、位置（`LocationInformation`）。FTDI 通道序號只在 USB 父 instance 唯一可核對時採用；CH340 等位置型 instance 不當作硬體序號。同一 COM 有衝突 instance 時不猜測。USB 快取含查不到的結果，只有新 COM 出現才掃 USB 樹；COM 消失時移除。若同 COM 拔插全程未被輪詢觀察到，無法判定身分已變，須重啟以重查。
+
+`WindowsUsbFilter` 供 daemon 與 doctor 共用：原有藍牙與 exclude_coms 排除後，再套 USB 規則；匹配者在送給 watcher／manager 前即被移除，因此自動接管路徑不開埠、不建立 session。查不到識別（含權限、非 USB、歧義）依 U4 保留自動接管；要求的序號或位置缺值即不匹配。`session.list` 對可辨識裝置附帶選填 `usb: {vid_pid,instance,serial,location}`；doctor 裝置項加 `usb_devices`、`usb_unknown`、`usb_excluded`、`usb_warnings`、`usb_identity_note`。非 Windows 不增加這些欄位；沒有新增 CLI／RPC 方法或錯誤碼，Python 0.4.x 與 CLI help golden 不變。
+
+交給 WSL：Windows 仍持有時先 `device release --selector <Windows-session>`，設定排除並重新啟動 Windows daemon，再 `usbipd attach --wsl --busid <BUSID>`。還給 Windows：`usbipd detach --busid <BUSID>`，移除相應排除並重新啟動 Windows daemon，再對保留的 RELEASED session `device attach --selector <Windows-session>`；沒有舊 session 的新裝置可自動接管。已排除、未建立 session 者不必先 release。
+
+Windows 原生登錄、真實 USB 拔插及 usbipd 交接驗收保持 BLOCKED-OWNER；Linux 假登錄測試與 Windows target 編譯不能替代實跑。
