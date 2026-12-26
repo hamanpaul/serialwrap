@@ -75,6 +75,7 @@ fn unconfigured_native_components_panic_not_real_os() {
         by_id_dir: std::path::PathBuf::from("/nonexistent/by-id"),
         by_path_dir: std::path::PathBuf::from("/nonexistent/by-path"),
         exclude_coms: Vec::new(),
+        exclude_usb: Vec::new(),
         test_allowlist: None,
     };
     let ep = EndpointSpec::Unix(std::ffi::OsString::from("/nonexistent/serialwrapd.sock"));

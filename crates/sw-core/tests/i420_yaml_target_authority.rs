@@ -1401,6 +1401,7 @@ fn board(by_id: &str, aliases: &[&str], real: &str) -> (String, DeviceInfo) {
     (
         by_id.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: by_id.to_string(),
             real_path: real.to_string(),
             aliases: aliases.iter().map(|a| a.to_string()).collect(),

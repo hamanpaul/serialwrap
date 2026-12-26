@@ -388,6 +388,7 @@ fn l2_daemon_reload_preserves_console_lease_capture_then_only_clear_applies() {
             (
                 id.into(),
                 DeviceInfo {
+                    usb: None,
                     by_id: id.into(),
                     real_path: path.into(),
                     aliases: Vec::new(),
@@ -655,6 +656,7 @@ fn l6_two_new_targets_cannot_declare_aliases_of_the_same_unowned_device() {
     r.mgr.update_devices(&[(
         BY_ID_A.into(),
         sw_pal::traits::DeviceInfo {
+            usb: None,
             by_id: BY_ID_A.into(),
             real_path: REAL_A.into(),
             aliases: vec![alias.into()],
@@ -752,6 +754,7 @@ fn l6_reload_cannot_take_pending_dynamic_com() {
     }, Some(serial));
     let source = Arc::new(Source(Mutex::new(initial)));
     let snapshot = vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        usb: None,
         by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
     })];
     *source.0.lock().unwrap() = yaml(10, "").split("targets:").next().unwrap().into();
@@ -799,6 +802,7 @@ fn l5_new_online_target_is_rejected_without_open() {
     initial.load.templates.clear();
     r.mgr.set_profile_source(source.clone(), initial);
     r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        usb: None,
         by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
     })]);
     r.settle();
@@ -857,6 +861,7 @@ fn l4_fallback_self_test_uses_new_templates_after_clear() {
         explicit_target_count: 0, allowlist: None, wait_ready: Vec::new(),
     }, Arc::new(sw_pal::fakes::env::FakeEnv::default()), serial, Vec::new(), clock.clone());
     r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        usb: None,
         by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
     })]);
     assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
@@ -964,6 +969,7 @@ fn assert_online_conflict(r: &ServiceRig, source: &Source, device: &str) {
 fn m1_initial_online_device_rejects_new_target_with_guidance() {
     let (r, s) = empty_rig();
     let snapshot = vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        usb: None,
         by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
     })];
     r.mgr.prepare_dynamic_rank_devices(&snapshot);
@@ -981,6 +987,7 @@ fn m1_online_alias_and_real_path_reject_new_target() {
     let (r, s) = empty_rig();
     let alias = "/s/by-path/board-a";
     r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        usb: None,
         by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: vec![alias.into()],
     })]);
     assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
@@ -1019,6 +1026,7 @@ fn m3_same_name_fallback_hit_rematerializes_source_and_contents() {
         allowlist: None, wait_ready: Vec::new(),
     }, Some(serial));
     r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        usb: None,
         by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
     })]);
     assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
@@ -1064,6 +1072,7 @@ fn m1_offline_target_attaches_only_on_later_hotplug() {
     assert_eq!(dev.open_attempts(), 0);
     assert!(dev.tx_since(0).is_empty());
     r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        usb: None,
         by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
     })]);
     assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
@@ -1148,6 +1157,7 @@ fn fallback_board() -> (ServiceRig, Arc<Source>, sw_pal::fakes::serial::FakeDevi
 
 fn attach_fallback(r: &ServiceRig) {
     r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        usb: None,
         by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
     })]);
     assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));

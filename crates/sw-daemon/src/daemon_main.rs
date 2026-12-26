@@ -1589,6 +1589,8 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     });
     // issue 435 D5：沿用這一次初次掃描，在 RELEASED 列實體化前提供別名；rank、update 與 watcher baseline 共用它。
     let scan_warnings = std::cell::RefCell::new(Vec::new());
+    let (usb_rules, usb_warnings) = cfg.windows_exclude_usb();
+    for message in usb_warnings { warn(format!("WARNING: {message}")); }
     let mut src = (p.devices)(DeviceSelection {
         by_id_dir: PathBuf::from(&dirs.by_id_dir),
         by_path_dir: PathBuf::from(&dirs.by_path_dir),
@@ -1602,6 +1604,9 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
             }
             coms
         },
+        exclude_usb: usb_rules.into_iter().map(|r| sw_pal::device_source::windows_usb::UsbExclusion {
+            vid_pid: r.vid_pid, serial: r.serial, location: r.location,
+        }).collect(),
         test_allowlist: allow.enabled.then(|| allow.coms.clone()),
     });
     hooks.trace(Stage::InitialScan);

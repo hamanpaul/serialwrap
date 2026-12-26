@@ -17,7 +17,8 @@ use crate::endpoint_resolve::{self, EndpointArgs};
 use crate::install_layout::{self, LayoutError};
 use crate::output;
 use crate::pairing::{pairing_item, safe_component_path};
-use sw_pal::device_source::windows_model::{exclude_bluetooth, read_bt_ports, SERIALCOMM_KEY};
+use sw_pal::device_source::windows_model::{read_bt_ports, SERIALCOMM_KEY};
+use sw_pal::device_source::windows_usb::{UsbExclusion, WindowsUsbFilter};
 use sw_pal::{PalErrorKind, PalPathFlavor};
 use sw_proto::config_types::RuntimeConfig;
 use sw_proto::pycompat::py_strip;
@@ -2014,28 +2015,11 @@ fn check_devices_linux(ctx: &CliCtx) -> Check {
     }
 }
 
-/// config.yaml 的 `windows.exclude_coms`（每次重讀；缺席或格式錯誤即空集合，PLT-O-16）。
-fn load_exclude_coms(ctx: &CliCtx) -> HashSet<String> {
+/// Windows 裝置設定由 RuntimeConfig 共用解析；不在 doctor 重做 exclude_coms 的型別邏輯。
+fn load_windows_device_config(ctx: &CliCtx) -> RuntimeConfig {
     let path = PathBuf::from(endpoint_resolve::config_read_path(ctx));
-    if !ctx.p.fs.exists(&path) {
-        return HashSet::new();
-    }
-    let Ok(bytes) = ctx.p.fs.read(&path) else {
-        return HashSet::new();
-    };
-    let Ok(text) = String::from_utf8(bytes) else {
-        return HashSet::new();
-    };
-    let Ok(YValue::Map(root)) = yaml11::safe_load(&text) else {
-        return HashSet::new();
-    };
-    let Some(YValue::Map(windows)) = root.get_str("windows") else {
-        return HashSet::new();
-    };
-    match windows.get_str("exclude_coms") {
-        Some(YValue::Seq(items)) => items.iter().map(py_str_of).collect(),
-        _ => HashSet::new(),
-    }
+    let text = ctx.p.fs.read(&path).ok().and_then(|b| String::from_utf8(b).ok());
+    RuntimeConfig::from_text(text.as_deref()).unwrap_or_else(|_| RuntimeConfig::from_text(None).unwrap())
 }
 
 /// `devices`（Windows，advisory）：SERIALCOMM 扣除藍牙與 `windows.exclude_coms`。
@@ -2051,8 +2035,34 @@ fn check_devices_windows(ctx: &CliCtx) -> Check {
         };
     };
     let bt_ports = read_bt_ports(&*ctx.p.registry);
-    let manual = load_exclude_coms(ctx);
-    let kept = exclude_bluetooth(&serialcomm, &bt_ports, &manual);
+    let cfg = load_windows_device_config(ctx);
+    let manual = cfg.windows_exclude_coms().into_iter().collect();
+    let (rules, warnings) = cfg.windows_exclude_usb();
+    let mut filter = WindowsUsbFilter::default();
+    filter.rules = rules.into_iter().map(|r| UsbExclusion {
+        vid_pid: r.vid_pid, serial: r.serial, location: r.location,
+    }).collect();
+    let devices = filter.scan(&*ctx.p.registry, &serialcomm, &bt_ports, &manual, None);
+    let kept: Vec<_> = devices.iter().map(|(com, _)| com.clone()).collect();
+    let mut extra = PyDict::new();
+    let mut identified = Vec::new();
+    let mut unknown = Vec::new();
+    for (com, info) in &devices {
+        if let Some(usb) = &info.usb {
+            let mut row = PyDict::new();
+            row.0.insert("com".into(), com.clone().into());
+            row.0.insert("vid_pid".into(), usb.vid_pid.clone().into());
+            row.0.insert("instance".into(), usb.instance.clone().into());
+            row.0.insert("serial".into(), usb.serial.clone().into());
+            row.0.insert("location".into(), usb.location.clone().into());
+            identified.push(PyValue::Dict(row));
+        } else { unknown.push(PyValue::from(com.clone())); }
+    }
+    extra.0.insert("usb_devices".into(), PyValue::List(identified));
+    extra.0.insert("usb_unknown".into(), PyValue::List(unknown));
+    extra.0.insert("usb_excluded".into(), PyValue::List(filter.excluded.iter().cloned().map(PyValue::from).collect()));
+    extra.0.insert("usb_warnings".into(), PyValue::List(warnings.into_iter().map(PyValue::from).collect()));
+    extra.0.insert("usb_identity_note".into(), "USB 識別查不到（含權限不足、非 USB 或登錄歧義）時不套用 exclude_usb，維持自動接管；serial／location 未知時不匹配該條件".into());
     let excluded = serialcomm.len().saturating_sub(kept.len());
     let ok = !kept.is_empty();
     let mut detail = if ok {
@@ -2063,7 +2073,8 @@ fn check_devices_windows(ctx: &CliCtx) -> Check {
         "0".to_string()
     };
     if excluded > 0 {
-        detail.push_str(&format!("；排除 {excluded}（藍牙/exclude_coms）"));
+        let reason = if filter.excluded.is_empty() { "藍牙/exclude_coms" } else { "藍牙/exclude_coms/exclude_usb" };
+        detail.push_str(&format!("；排除 {excluded}（{reason}）"));
     }
     Check {
         check: "devices",
@@ -2075,7 +2086,7 @@ fn check_devices_windows(ctx: &CliCtx) -> Check {
             FIX_DEVICES_WINDOWS.to_string()
         }),
         advisory: false,
-        extra: PyDict::new(),
+        extra,
     }
 }
 

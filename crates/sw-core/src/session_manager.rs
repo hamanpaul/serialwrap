@@ -9796,7 +9796,18 @@ impl SessionManager {
                 }
             }
         }
-        entries.into_iter().map(|(_, _, row)| row).collect()
+        let inner = lock(&self.shared.inner);
+        entries.into_iter().map(|(_, _, mut row)| {
+            let by_id = str_of(&row, "device_by_id");
+            if let Some(usb) = by_id.as_ref().and_then(|id| inner.raw_devices.iter()
+                .find(|(key, _)| key == id).and_then(|(_, info)| info.usb.as_ref())) {
+                row.0.insert("usb".into(), pydict! {
+                    "vid_pid" => usb.vid_pid.clone(), "instance" => usb.instance.clone(),
+                    "serial" => usb.serial.clone(), "location" => usb.location.clone()
+                }.into());
+            }
+            row
+        }).collect()
     }
 
     /// 交接專用完整 session 快照；任何 actor 查詢失敗都回傳該 session 的 COM，呼叫端必須 fail closed。

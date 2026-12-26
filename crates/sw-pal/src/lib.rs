@@ -174,7 +174,7 @@ pub fn native_devices() -> DeviceFactory {
                 Arc::clone(&clock),
                 selection.exclude_coms.into_iter().collect::<HashSet<_>>(),
                 selection.test_allowlist,
-            ))
+            ).with_usb_exclusions(selection.exclude_usb))
         })
     }
 }

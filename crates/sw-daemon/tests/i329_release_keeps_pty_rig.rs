@@ -250,6 +250,7 @@ fn l8_clear_and_replug_while_released_no_fd_or_hub_leak() {
     rig.service.mgr.update_devices(&[(
         BY_ID_A.into(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID_A.into(),
             real_path: REAL_A.into(),
             aliases: Vec::new(),

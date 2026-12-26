@@ -109,10 +109,46 @@ fn u4_unreadable_or_non_usb_is_kept_u5_identity_is_optional_u6_no_rules() {
     assert_eq!(src.scan().unwrap().len(), 2);
 }
 
+#[test]
+fn u3_different_device_reusing_com_is_not_excluded_and_bluetooth_stays_filtered() {
+    let reg = Registry::default();
+    reg.device("USB", "VID_10C4&PID_EA60", "ABC", "COM20");
+    reg.ports(&["COM20"]);
+    let mut src = source(&reg, vec![rule(None, Some("ABC"), None)]);
+    assert!(src.scan().unwrap().is_empty());
+    reg.ports(&[]);
+    src.scan().unwrap();
+    reg.0.lock().unwrap().values.clear();
+    reg.device("USB", "VID_1A86&PID_7523", "5&123&0&2", "COM20");
+    reg.ports(&["COM20"]);
+    reg.0.lock().unwrap().ports.push(("\\Device\\BthModem0".into(), "COM21".into()));
+    let rows = src.scan().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "COM20");
+    assert_eq!(rows[0].1.usb.as_ref().unwrap().vid_pid, "1a86:7523");
+}
+
+#[test]
+fn u4_ambiguous_com_and_ftdi_without_usb_parent_do_not_guess_serial() {
+    let reg = Registry::default();
+    reg.device("USB", "VID_10C4&PID_EA60", "ABC", "COM20");
+    reg.device("USB", "VID_1A86&PID_7523", "5&123&0&2", "COM20");
+    reg.device("FTDIBUS", "VID_0403+PID_6001+FT123A", "0000", "COM21");
+    let ids = read_usb_identities(&reg);
+    assert!(!ids.contains_key("COM20"), "歷史登錄衝突時不得猜測目前身分");
+    assert_eq!(ids["COM21"].serial, None);
+    assert!(!rule(None, Some("FT123"), None).matches(&ids["COM21"]));
+}
+
 #[cfg(windows)]
 #[test]
 fn cap_windows_native__u2_usb_registry_lookup_does_not_open_ports() {
     use sw_pal::device_source::windows_registry::WinRegistryView;
     // 只讀登錄，不開啟 COM；實體 USB 的拔插與 usbipd 交接仍為 BLOCKED-OWNER。
-    let _ = read_usb_identities(&WinRegistryView);
+    for (com, id) in read_usb_identities(&WinRegistryView) {
+        assert!(com.starts_with("COM"), "回傳的 PortName 應為 COM：{com}");
+        assert_eq!(id.vid_pid.len(), 9);
+        assert_eq!(id.vid_pid.as_bytes()[4], b':');
+        assert!(id.instance.starts_with("USB\\") || id.instance.starts_with("FTDIBUS\\"));
+    }
 }

@@ -1586,11 +1586,50 @@ fn i322_u4_u5_u6_doctor_reports_unknown_usb_only_on_windows() {
     let check = find_check(&doc, "devices");
     assert!(b(check, "ok"));
     assert_eq!(list(check, "usb_unknown"), &[PyValue::from("COM20")]);
-    assert!(s(check, "detail").contains("維持自動接管"));
+    assert!(s(check, "usb_identity_note").contains("維持自動接管"));
     let t = TestEnv::posix();
     let (_, out, _) = t.run(&["doctor"]);
     let doc = json(&out);
     assert!(!find_check(&doc, "devices").contains_key("usb_unknown"));
+}
+
+/// issue 322 U1、U3、U5：doctor 與來源共用 AND 比對，相同 VID:PID 的另一序號仍可接管。
+#[test]
+fn i322_u1_u3_u5_doctor_identifies_kept_usb_and_reports_excluded_com() {
+    use sw_pal::device_source::windows_model::{RegistryView, SERIALCOMM_KEY};
+    use sw_pal::traits::PalResult;
+    struct UsbRegistry;
+    impl RegistryView for UsbRegistry {
+        fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
+            Ok(if key == SERIALCOMM_KEY {
+                vec![("Device0".into(), "COM20".into()), ("Device1".into(), "COM21".into())]
+            } else { vec![] })
+        }
+        fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
+            Ok(if key.ends_with("Enum\\USB") { vec!["VID_10C4&PID_EA60".into()] }
+            else if key.ends_with("USB\\VID_10C4&PID_EA60") { vec!["ABC".into(), "OTHER".into()] }
+            else { vec![] })
+        }
+        fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>> {
+            Ok(if name != "PortName" { None }
+            else if key.ends_with("\\ABC\\Device Parameters") { Some("COM20".into()) }
+            else if key.ends_with("\\OTHER\\Device Parameters") { Some("COM21".into()) }
+            else { None })
+        }
+    }
+    let t = TestEnv::windows().with_config("windows:\n  exclude_usb: [{vid_pid: '10c4:ea60', serial: abc}]\n");
+    let mut p = t.platform();
+    p.registry = std::sync::Arc::new(UsbRegistry);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(sw_cli::run(vec!["serialwrap".into(), "doctor".into()], &p, &mut out, &mut err), 0);
+    let doc = json(std::str::from_utf8(&out).unwrap());
+    let check = find_check(&doc, "devices");
+    assert_eq!(list(check, "usb_excluded"), &[PyValue::from("COM20")]);
+    let identified = list(check, "usb_devices");
+    assert_eq!(identified.len(), 1);
+    assert_eq!(s(identified[0].as_dict(), "com"), "COM21");
+    assert_eq!(s(identified[0].as_dict(), "vid_pid"), "10c4:ea60");
+    assert_eq!(s(identified[0].as_dict(), "instance"), "USB\\VID_10C4&PID_EA60\\OTHER");
 }
 
 #[test]

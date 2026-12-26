@@ -3767,6 +3767,7 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
         let snapshot = vec![(
             BY_ID_A.to_string(),
             DeviceInfo {
+                usb: None,
                 by_id: BY_ID_A.to_string(),
                 real_path: REAL_A.to_string(),
                 aliases: Vec::new(),
@@ -4204,6 +4205,7 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
             wal_dir.display().to_string(),
         );
         let device_info = sw_pal::traits::DeviceInfo {
+            usb: None,
             by_id: support::TARGET_BY_ID.into(),
             real_path: "/fake/serialwrap-i312-crash".into(),
             aliases: Vec::new(),

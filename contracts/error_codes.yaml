@@ -5,6 +5,7 @@
 # uart_tx：none＝未送出任何 UART 位元組即回傳；confirmed＝命令或探測位元組已確定送出；possible＝結果不明，不得假設安全。
 # extra_fields 不含共通欄位 ok、error_code、id、version（見盤點 03 §1.1）。
 # retryable：yes＝可在條件滿足後重送；no＝不可直接重送；conditional＝視條件；fix_args＝修正參數或設定後再送。
+# SC-41（issue 322）：windows.exclude_usb 的無效項為 WARNING，doctor 以 usb_warnings 揭露；不新增 RPC／CLI 錯誤碼。
 schema_version: 1
 revision: 9
 namespace: error_code
