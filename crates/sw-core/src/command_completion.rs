@@ -2453,6 +2453,65 @@ mod tests {
     use sw_proto::pyre::{compile, PyFlags};
     use std::time::Duration;
 
+    struct ClassifierAllocationProbe;
+    thread_local! {
+        // 只記錄本執行緒與原文同長的配置；其他測試執行緒不會影響結果。
+        static RAW_COPY_PROBE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    }
+    // SAFETY：記錄大小後，所有配置與釋放均原樣委派 System。
+    unsafe impl std::alloc::GlobalAlloc for ClassifierAllocationProbe {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            RAW_COPY_PROBE.with(|probe| {
+                if let Some((size, count)) = probe.get() {
+                    probe.set(Some((size, count + usize::from(layout.size() == size))));
+                }
+            });
+            unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+            RAW_COPY_PROBE.with(|probe| {
+                if let Some((wanted, count)) = probe.get() {
+                    probe.set(Some((wanted, count + usize::from(size == wanted))));
+                }
+            });
+            unsafe { std::alloc::GlobalAlloc::realloc(&std::alloc::System, ptr, layout, size) }
+        }
+    }
+    #[global_allocator]
+    static CLASSIFIER_ALLOCATOR: ClassifierAllocationProbe = ClassifierAllocationProbe;
+
+    #[test]
+    fn c3_t2_classifier_does_not_copy_clean_plain_input() {
+        let prompt = compile(r"(?m)^root@t:.*# ", PyFlags(0)).expect("prompt regex");
+        // LF 已是乾淨文字；末尾空行避免尾行抽取本身需要一份等長字串。
+        for raw in ["plain\n".repeat(257), "純文字🙂\tline\n".repeat(8191)] {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) { RAW_COPY_PROBE.with(|probe| probe.set(None)); }
+            }
+            let _reset = Reset;
+            RAW_COPY_PROBE.with(|probe| probe.set(Some((raw.len(), 0))));
+            let result = classify_prompt_candidates(&PromptClassifierInput {
+                raw: &raw,
+                prompt: &prompt,
+                prompt_evidence: None,
+                observed_prompt: None,
+                human: CompletionHumanContext::new(false, 0, false),
+                raw_half_line: false,
+                from: 0,
+                line_scan: PromptLineScan::Full,
+            });
+            let copies = RAW_COPY_PROBE.with(|probe| probe.replace(None).unwrap().1);
+            assert!(!result.tail.prompt_like);
+            assert!(result.middle.is_none());
+            assert!(!result.arrow_line_vetoed);
+            assert_eq!(copies, 0, "T2 分類器不得配置並複製無須清理的整段原文");
+        }
+    }
+
     fn evaluator<'a>(command: &'a str, prompt: &'static str) -> CompletionEvaluator<'a> {
         let prompt_pattern = prompt;
         let prompt = Box::leak(Box::new(
