@@ -2400,11 +2400,674 @@ mod tests {
 
     #[test]
     fn negative_numbers_are_values_not_options() {
+        assert!(!looks_negative_number("123"));
         assert!(!is_optional_like("-1"));
         assert!(!is_optional_like("-.5"));
         assert!(is_optional_like("-x"));
         assert!(!is_optional_like("-"));
         assert!(!is_optional_like("-a b"));
+    }
+
+    #[test]
+    fn parse_args_and_option_matching_cover_errors_abbreviations_and_help_widths() {
+        assert_eq!(opt_display(Opt::Help), "-h/--help");
+        assert_eq!(opt_display(Opt::ProfileDir), "--profile-dir");
+        assert_eq!(opt_display(Opt::Socket), "--socket");
+        assert_eq!(opt_display(Opt::Lock), "--lock");
+
+        // match_option 涵蓋精確、= 顯式值、唯一前綴、歧義前綴與未知選項。
+        assert!(matches!(match_option("-h"), Match::Found(Opt::Help, None)));
+        assert!(matches!(match_option("-h=foo"), Match::Found(Opt::Help, Some(v)) if v == "foo"));
+        assert!(matches!(match_option("--help=bar"), Match::Found(Opt::Help, Some(v)) if v == "bar"));
+        assert!(matches!(match_option("--socket=/tmp/a.sock"), Match::Found(Opt::Socket, Some(v)) if v == "/tmp/a.sock"));
+        assert!(matches!(match_option("--soc=/tmp/b.sock"), Match::Found(Opt::Socket, Some(v)) if v == "/tmp/b.sock"));
+        assert!(matches!(match_option("--pr"), Match::Found(Opt::ProfileDir, None)));
+        assert!(matches!(match_option("--unknown"), Match::Unknown));
+        assert!(matches!(match_option("-z"), Match::Unknown));
+        assert!(matches!(match_option("--"), Match::Ambiguous(msg) if msg.contains("--help")));
+
+        let env = EnvSnapshot::from_pairs(vec![("HOME".into(), "/srv/op".into())]);
+        let paths = RuntimePaths::resolve(
+            &env,
+            NativeTraits {
+                default_endpoint_is_tcp: false,
+                path_flavor: PathFlavor::Posix,
+            },
+            &NoTestHome,
+        )
+        .unwrap();
+
+        let parsed = parse_args(
+            &[
+                "serialwrapd".into(),
+                "--profile-dir".into(),
+                "/opt/p".into(),
+                "--soc=/tmp/s.sock".into(),
+                "--lock".into(),
+                "/tmp/l.lock".into(),
+            ],
+            &paths,
+        )
+        .unwrap();
+        assert_eq!(parsed.profile_dir, PathBuf::from("/opt/p"));
+        assert_eq!(parsed.socket, "/tmp/s.sock");
+        assert_eq!(parsed.lock, PathBuf::from("/tmp/l.lock"));
+
+        // -h 回 (0, help)；-h=x 回 rc 2；--=x 歧義回 rc 2；缺參數回 rc 2；-- 與未知選項回 unrecognized。
+        let (rc, help) = parse_args(&["serialwrapd".into(), "-h".into()], &paths).unwrap_err();
+        assert_eq!(rc, 0);
+        assert!(help.contains("show this help message and exit"));
+
+        let (rc, err) = parse_args(&["serialwrapd".into(), "-h=1".into()], &paths).unwrap_err();
+        assert_eq!(rc, 2);
+        assert!(err.contains("ignored explicit argument '1'"));
+
+        let (rc, err) = parse_args(&["serialwrapd".into(), "--=x".into()], &paths).unwrap_err();
+        assert_eq!(rc, 2);
+        assert!(err.contains("ambiguous option"));
+
+        for flag in ["--profile-dir", "--socket", "--lock"] {
+            let (rc, err) = parse_args(&["serialwrapd".into(), flag.into()], &paths).unwrap_err();
+            assert_eq!(rc, 2);
+            assert!(err.contains(&format!("argument {flag}: expected one argument")));
+        }
+
+        let (rc, err) = parse_args(
+            &["serialwrapd".into(), "--".into(), "--socket".into(), "extra".into()],
+            &paths,
+        )
+        .unwrap_err();
+        assert_eq!(rc, 2);
+        assert!(err.contains("unrecognized arguments: -- --socket extra"));
+
+        let (rc, err) = parse_args(&["serialwrapd".into(), "--nope".into(), "pos".into()], &paths).unwrap_err();
+        assert_eq!(rc, 2);
+        assert!(err.contains("unrecognized arguments: --nope pos"));
+
+        // format_usage（單行與極窄）與 format_help（極窄換行）與 wrap_words。
+        assert_eq!(
+            format_usage(120),
+            "usage: serialwrapd [-h] [--profile-dir PROFILE_DIR] [--socket SOCKET] [--lock LOCK]\n"
+        );
+        let narrow_usage = format_usage(20);
+        assert!(narrow_usage.starts_with("usage: serialwrapd\n       [-h]\n"));
+        let narrow_help = format_help(20);
+        assert!(narrow_help.contains("  -h, --help\n"));
+        assert_eq!(wrap_words("alpha beta gamma", 10), vec!["alpha beta", "gamma"]);
+    }
+
+    #[test]
+    fn locate_code_manifest_and_verbatim_prefix_cover_posix_and_windows_paths() {
+        use sw_pal::fakes::{platform, real_fs, FakeSysEnv, FaultFs};
+
+        assert_eq!(
+            without_verbatim_prefix(Path::new(r"\\?\UNC\srv\share\bin\serialwrapd.exe")),
+            PathBuf::from(r"\\srv\share\bin\serialwrapd.exe")
+        );
+        assert_eq!(
+            without_verbatim_prefix(Path::new(r"\\?\C:\sw\bin\serialwrapd.exe")),
+            PathBuf::from(r"C:\sw\bin\serialwrapd.exe")
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = FaultFs::wrap(real_fs());
+
+        // 1) SERIALWRAP_RELEASE_MANIFEST 指向既有檔（含 ~ 展開）。
+        let home_dir = tmp.path().join("op");
+        let env_manifest = home_dir.join("custom-manifest.json");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::write(&env_manifest, b"{}").unwrap();
+        let sys_env = FakeSysEnv::builder()
+            .var("HOME", home_dir.to_string_lossy().as_ref())
+            .var("SERIALWRAP_RELEASE_MANIFEST", "~/custom-manifest.json")
+            .build();
+        let p = platform().env(sys_env.clone()).fs(fs.clone()).build();
+        let snap = snapshot_of(&p.caps, p.env.vars());
+        let paths = resolve_paths(&p).unwrap();
+        assert_eq!(
+            locate_code_manifest(&p, &snap, &paths, None),
+            Some(env_manifest.clone())
+        );
+
+        // SysEnvHome 委派驗證。
+        let sh = SysEnvHome(&*sys_env);
+        assert_eq!(sh.current_user_home().as_deref(), Some(home_dir.to_string_lossy().as_ref()));
+        assert_eq!(sh.user_home("missing-user"), None);
+
+        // 2) executable 上兩層的 release-manifest.json。
+        let ver_dir = tmp.path().join("ver");
+        let bin_dir = ver_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bundle_manifest = ver_dir.join("release-manifest.json");
+        std::fs::write(&bundle_manifest, b"{}").unwrap();
+        let exe_path = bin_dir.join("serialwrapd");
+        std::fs::write(&exe_path, b"").unwrap();
+        let sys_env_no_var = FakeSysEnv::builder()
+            .var("HOME", home_dir.to_string_lossy().as_ref())
+            .current_exe(&exe_path)
+            .build();
+        let p2 = platform().env(sys_env_no_var).fs(fs.clone()).build();
+        let snap2 = snapshot_of(&p2.caps, p2.env.vars());
+        let paths2 = resolve_paths(&p2).unwrap();
+        assert_eq!(
+            locate_code_manifest(&p2, &snap2, &paths2, Some(&exe_path)),
+            Some(bundle_manifest.clone())
+        );
+        let ident = load_code_identity(&p2, &snap2, &paths2);
+        assert_eq!(ident.code_path.as_deref(), Some(ver_dir.to_string_lossy().as_ref()));
+
+        // 3) Windows：SERIALWRAP_INSTALL_ROOT + bin/current-release.json（相對 dir）。
+        let install_root = tmp.path().join("win-install");
+        std::fs::create_dir_all(install_root.join("bin")).unwrap();
+        std::fs::create_dir_all(install_root.join("versions/0.5.3")).unwrap();
+        let rel_manifest = install_root.join("versions/0.5.3/release-manifest.json");
+        std::fs::write(&rel_manifest, b"{}").unwrap();
+        std::fs::write(
+            install_root.join("bin/current-release.json"),
+            br#"{"bundle_version":"0.5.3","dir":"versions/0.5.3"}"#,
+        )
+        .unwrap();
+        let win_env = FakeSysEnv::builder()
+            .var("SERIALWRAP_INSTALL_ROOT", install_root.to_string_lossy().as_ref())
+            .build();
+        let p_win = platform()
+            .caps(sw_pal::fakes::windows_caps())
+            .env(win_env)
+            .fs(fs.clone())
+            .build();
+        let win_snap = snapshot_of(&p_win.caps, p_win.env.vars());
+        let win_paths = resolve_paths(&p_win).unwrap();
+        assert_eq!(
+            locate_code_manifest(&p_win, &win_snap, &win_paths, None),
+            Some(rel_manifest)
+        );
+
+        // 4) Windows：無 SERIALWRAP_INSTALL_ROOT 時改走 local_appdata()/Programs/serialwrap；dir 為絕對路徑。
+        let local_app = tmp.path().join("localappdata");
+        let prog_root = local_app.join("Programs").join("serialwrap");
+        let abs_ver = tmp.path().join("abs-ver");
+        std::fs::create_dir_all(prog_root.join("bin")).unwrap();
+        std::fs::create_dir_all(&abs_ver).unwrap();
+        let abs_manifest = abs_ver.join("release-manifest.json");
+        std::fs::write(&abs_manifest, b"{}").unwrap();
+        let abs_dir_str = abs_ver.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            prog_root.join("bin/current-release.json"),
+            format!(r#"{{"bundle_version":"0.5.3","dir":"{abs_dir_str}"}}"#),
+        )
+        .unwrap();
+        let win_env_app = FakeSysEnv::builder()
+            .local_appdata(&local_app)
+            .build();
+        let p_win2 = platform()
+            .caps(sw_pal::fakes::windows_caps())
+            .env(win_env_app)
+            .fs(fs)
+            .build();
+        let win_snap2 = snapshot_of(&p_win2.caps, p_win2.env.vars());
+        let win_paths2 = resolve_paths(&p_win2).unwrap();
+        assert_eq!(
+            locate_code_manifest(&p_win2, &win_snap2, &win_paths2, None),
+            Some(abs_manifest)
+        );
+    }
+
+    #[test]
+    fn windows_passthrough_and_profile_fs_and_allowlist_helpers_work() {
+        use sw_pal::fakes::{platform, real_fs, FakeSysEnv, FaultFs};
+        use sw_pal::traits::PalErrorKind;
+
+        // inject_windows_passthrough：空清單插入、已有 passthrough 不重複。
+        let mut templates = Vec::new();
+        inject_windows_passthrough(&mut templates);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].profile_name, "windows-default-passthrough");
+        assert_eq!(templates[0].platform, "passthrough");
+        assert_eq!(templates[0].ready_probe, "");
+        inject_windows_passthrough(&mut templates);
+        assert_eq!(templates.len(), 1);
+
+        // rpc_bind_error_with_windows_hint：Unix、POSIX 後端與非 loopback 不加提示；localhost 與 ::1 加提示。
+        let unix_ep = EndpointSpec::Unix(std::ffi::OsString::from("/tmp/sw.sock"));
+        assert_eq!(rpc_bind_error_with_windows_hint("err", &unix_ep, BackendKind::Win), "err");
+        let loopback = EndpointSpec::Tcp { host: "localhost".into(), port: 48_700 };
+        assert_eq!(rpc_bind_error_with_windows_hint("err", &loopback, BackendKind::Posix), "err");
+        assert!(rpc_bind_error_with_windows_hint("err", &loopback, BackendKind::Win).contains("netsh"));
+        let v6_loop = EndpointSpec::Tcp { host: "::1".into(), port: 48_700 };
+        assert!(rpc_bind_error_with_windows_hint("err", &v6_loop, BackendKind::Win).contains("netsh"));
+        let non_loop = EndpointSpec::Tcp { host: "192.0.2.1".into(), port: 48_700 };
+        assert_eq!(rpc_bind_error_with_windows_hint("err", &non_loop, BackendKind::Win), "err");
+
+        // normalize_path 相對路徑與 Windows 大小寫摺疊 + isolation_defaults Windows 鍵摺疊。
+        let win_env = FakeSysEnv::builder()
+            .var("serialwrap_state_dir", r"C:\iso\state")
+            .var("USERPROFILE", r"C:\Users\Op")
+            .build();
+        let win_caps = sw_pal::fakes::windows_caps();
+        assert!(isolation_defaults(&*win_env, &win_caps).is_some());
+        let win_snap = snapshot_of(&win_caps, win_env.vars());
+        assert_eq!(
+            normalize_path(PathFlavor::Windows, "C:/Mix/Sub/../A", &win_snap, &NoTestHome),
+            r"c:\mix\a"
+        );
+        let rel_norm = normalize_path(PathFlavor::Posix, "rel/sub/..", &EnvSnapshot::from_pairs(vec![]), &NoTestHome);
+        assert!(rel_norm.starts_with('/') && rel_norm.ends_with("/rel"));
+
+        // resolve_allowlist_with_caps：只有逗號的 env allowlist 視為空 → none。
+        let comma_env = FakeSysEnv::builder()
+            .var("SERIALWRAP_TEST_DEVICE_ALLOWLIST", " , , ")
+            .build();
+        let posix_caps = sw_pal::fakes::posix_caps();
+        let def = isolation_defaults(&*comma_env, &posix_caps).unwrap();
+        let dec = resolve_allowlist_with_caps(&*comma_env, &posix_caps, None, &def);
+        assert!(!dec.enabled);
+        assert_eq!(dec.source, "none");
+        assert!(dec.rejected_reason.is_none());
+
+        // config_read_path / config_write_path 空白 SERIALWRAP_CONFIG 與 system fallback。
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = FaultFs::wrap(real_fs());
+        let ws_env = FakeSysEnv::builder()
+            .var("HOME", tmp.path().to_string_lossy().as_ref())
+            .var("SERIALWRAP_CONFIG", "   ")
+            .build();
+        let p = platform().env(ws_env).fs(fs.clone()).build();
+        let snap = snapshot_of(&p.caps, p.env.vars());
+        let mut paths = resolve_paths(&p).unwrap();
+        let sys_cfg = tmp.path().join("sys-config.yaml");
+        std::fs::write(&sys_cfg, b"supervision_mode: on-demand\n").unwrap();
+        paths.system_config_path = sys_cfg.to_string_lossy().into_owned();
+        assert_eq!(config_read_path(&snap, &paths, &p), paths.system_config_path);
+        assert_eq!(config_write_path(&snap, &paths, PathFlavor::Posix, &NoTestHome), paths.config_yaml);
+
+        // os_error_text / os_exc_name / yaml_exc_name / load_config_for_allowlist / RedactedError。
+        let plain = PalError::plain(PalErrorKind::Io, "plain failure");
+        assert_eq!(os_error_text(&plain, "/tmp/x"), "plain failure");
+        assert_eq!(os_exc_name(&PalError::from_errno(21)), "IsADirectoryError");
+        assert_eq!(os_exc_name(&PalError::from_errno(20)), "NotADirectoryError");
+        assert_eq!(yaml_exc_name("unacceptable character #x0000"), "ReaderError");
+        let list_yaml = tmp.path().join("not-mapping.yaml");
+        std::fs::write(&list_yaml, b"- item1\n- item2\n").unwrap();
+        let (_, cfg_err) = load_config_for_allowlist(&list_yaml.to_string_lossy(), &*fs);
+        assert_eq!(cfg_err, None, "非 mapping YAML 在 RuntimeConfig::from_text 中視為空設定");
+        let redacted = RedactedError::from(ConfigError::Value("bad field".into()));
+        assert_eq!(redacted.text, redacted.file_text);
+        assert!(redacted.text.contains("bad field"));
+
+        // pal_os_error 與 DaemonProfileFs::expanduser／list_dir／read_bytes 錯誤對映。
+        let pal_e = PalError::new(PalErrorKind::PermissionDenied, Some(13), None, "Permission denied", "[Errno 13] Permission denied");
+        let py_os = pal_os_error(pal_e, "/opt/p");
+        assert_eq!(py_os.errno, Some(13));
+        assert_eq!(py_os.filename.as_deref(), Some("/opt/p"));
+        let env_home = FakeSysEnv::builder().var("HOME", "/srv/op").build();
+        let snap_home = EnvSnapshot::from_pairs(env_home.vars());
+        let pfs = DaemonProfileFs {
+            fs: &*fs,
+            flavor: PathFlavor::Posix,
+            env: &snap_home,
+            home: SysEnvHome(&*env_home),
+        };
+        assert_eq!(pfs.expanduser("~/profiles"), "/srv/op/profiles");
+        assert!(pfs.list_dir(&tmp.path().join("missing-dir").to_string_lossy()).is_err());
+        assert!(pfs.read_bytes(&tmp.path().join("missing-file").to_string_lossy()).is_err());
+
+        // system_config_copy_wal_dir：空字串、已絕對、以及回傳非絕對路徑的錯誤。
+        assert_eq!(
+            system_config_copy_wal_dir("   ", "/etc/sw/config.yaml", PathFlavor::Posix, &snap_home, &NoTestHome, |_| None).unwrap(),
+            None
+        );
+        assert_eq!(
+            system_config_copy_wal_dir("/var/wal", "/etc/sw/config.yaml", PathFlavor::Posix, &snap_home, &NoTestHome, |_| None).unwrap(),
+            None
+        );
+        let err = system_config_copy_wal_dir(
+            "rel-wal",
+            "rel-config.yaml",
+            PathFlavor::Posix,
+            &snap_home,
+            &NoTestHome,
+            |_| Some("still-relative".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("仍不是絕對路徑"));
+
+        // resolve_paths 遇到非整數 SERIALWRAP_TCP_PORT 回 Err。
+        let bad_port_env = FakeSysEnv::builder().var("SERIALWRAP_TCP_PORT", "abc").build();
+        let p_bad = platform().env(bad_port_env).build();
+        let err = resolve_paths(&p_bad).unwrap_err();
+        assert!(err.contains("SERIALWRAP_TCP_PORT") && err.contains("'abc'"));
+    }
+
+    #[test]
+    fn stage0_release_persist_point_and_hooked_handler_and_write_endpoint_errors_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use sw_pal::fakes::{platform, real_fs, FakeSysEnv, FaultFs};
+        use sw_pal::traits::PalErrorKind;
+        use sw_proto::pycompat::PyErr;
+        use sw_proto::pydict;
+        use sw_proto::pyjson::{PyDict, PyValue};
+
+        // with_filename：有 errno 時附路徑、無 errno 時不變。
+        let e_with = with_filename(PalError::from_errno(13), Path::new("/opt/blocked"));
+        assert!(e_with.py_message.ends_with(": '/opt/blocked'"));
+        let e_plain = with_filename(PalError::plain(PalErrorKind::Io, "boom"), Path::new("/opt/blocked"));
+        assert_eq!(e_plain.py_message, "boom");
+
+        // Stage0Hooks::release_persist_point：非隔離略過、mkdirs 失敗、write 失敗、既有 go 正常寫 arrived 返回。
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = FaultFs::wrap(real_fs());
+        let warns: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let warn_fn: Arc<dyn Fn(String) + Send + Sync> = {
+            let warns = Arc::clone(&warns);
+            Arc::new(move |m| warns.lock().unwrap().push(m))
+        };
+
+        let non_iso = Stage0Hooks {
+            kill: false,
+            pause_dir: Some(tmp.path().join("ignored").to_string_lossy().into_owned()),
+            isolation: Some("not isolated".into()),
+            warn: warn_fn.clone(),
+            pid: 777,
+            fs: fs.clone(),
+            before_release: None,
+            after_release: None,
+        };
+        non_iso.release_persist_point().unwrap();
+        assert!(!tmp.path().join("ignored").exists());
+        assert!(warns.lock().unwrap().iter().any(|w| w.contains("已忽略")));
+
+        // mkdirs 失敗：往回找到第一個不存在的祖先目錄並附到錯誤訊息。
+        fs.fail_mkdirs_when_path_ends_with("nested/deep");
+        let fail_mk = Stage0Hooks {
+            kill: false,
+            pause_dir: Some(tmp.path().join("nested/deep").to_string_lossy().into_owned()),
+            isolation: None,
+            warn: warn_fn.clone(),
+            pid: 777,
+            fs: fs.clone(),
+            before_release: None,
+            after_release: None,
+        };
+        assert!(fail_mk.release_persist_point().is_err());
+
+        // write_file 寫 arrived 失敗。
+        let fs2 = FaultFs::wrap(real_fs());
+        let pause_fail = tmp.path().join("pause-fail");
+        fs2.fail_writes_to_suffix("arrived");
+        let fail_wr = Stage0Hooks {
+            kill: false,
+            pause_dir: Some(pause_fail.to_string_lossy().into_owned()),
+            isolation: None,
+            warn: warn_fn.clone(),
+            pid: 777,
+            fs: fs2,
+            before_release: None,
+            after_release: None,
+        };
+        assert!(fail_wr.release_persist_point().is_err());
+
+        // 預先放置 go → 立刻寫入 arrived（含 pid）並返回 Ok，不等待。
+        let pause_ok = tmp.path().join("pause-ok");
+        std::fs::create_dir_all(&pause_ok).unwrap();
+        std::fs::write(pause_ok.join("go"), b"1").unwrap();
+        let ok_hook = Stage0Hooks {
+            kill: false,
+            pause_dir: Some(pause_ok.to_string_lossy().into_owned()),
+            isolation: None,
+            warn: warn_fn,
+            pid: 777,
+            fs: FaultFs::wrap(real_fs()),
+            before_release: None,
+            after_release: None,
+        };
+        ok_hook.release_persist_point().unwrap();
+        assert_eq!(std::fs::read_to_string(pause_ok.join("arrived")).unwrap(), "pid=777\n");
+
+        // HookedHandler::handoff_stop 與 request_stop_after 委派驗證。
+        struct InnerHandler {
+            stop_after: AtomicUsize,
+        }
+        impl RpcHandler for InnerHandler {
+            fn call(&self, _m: &str, _p: &PyDict) -> Result<PyDict, PyErr> { Ok(pydict! { "ok" => true }) }
+            fn request_stop(&self) {}
+            fn handoff_stop(&self, _p: &PyDict) -> Result<PyDict, PyErr> { Ok(pydict! { "ok" => true, "from" => "inner" }) }
+            fn request_stop_after(&self, _d: Duration) { self.stop_after.fetch_add(1, Ordering::SeqCst); }
+        }
+        let seen_methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let inner = Arc::new(InnerHandler { stop_after: AtomicUsize::new(0) });
+        let hooked = HookedHandler {
+            inner: inner.clone(),
+            hook: {
+                let seen = Arc::clone(&seen_methods);
+                Arc::new(move |m| seen.lock().unwrap().push(m.to_string()))
+            },
+        };
+        let res = hooked.handoff_stop(&PyDict::new()).unwrap();
+        assert_eq!(res.get("from"), Some(&PyValue::from("inner")));
+        assert_eq!(seen_methods.lock().unwrap().as_slice(), ["daemon.handoff_stop"]);
+        hooked.request_stop_after(Duration::from_secs(1));
+        assert_eq!(inner.stop_after.load(Ordering::SeqCst), 1);
+
+        // write_endpoint 在 system fallback 複製失敗（無法固化 wal_dir）時非致命回返且不寫 user config。
+        let sys_rel_wal = tmp.path().join("sys-rel-wal.yaml");
+        std::fs::write(&sys_rel_wal, b"wal_dir: 'D:rel\\wal'\n").unwrap();
+        let user_cfg_dir = tmp.path().join("win-user-cfg");
+        let env_win_ep = FakeSysEnv::builder()
+            .var("SERIALWRAP_CONFIG_DIR", user_cfg_dir.to_string_lossy().as_ref())
+            .build();
+        let p_win_ep = platform()
+            .caps(sw_pal::fakes::windows_caps())
+            .env(env_win_ep)
+            .fs(FaultFs::wrap(real_fs()))
+            .build();
+        let snap_win_ep = snapshot_of(&p_win_ep.caps, p_win_ep.env.vars());
+        let mut paths_win_ep = resolve_paths(&p_win_ep).unwrap();
+        paths_win_ep.system_config_path = sys_rel_wal.to_string_lossy().into_owned();
+        write_endpoint(&snap_win_ep, &paths_win_ep, &p_win_ep, "tcp://127.0.0.1:48700");
+        assert!(!user_cfg_dir.join("config.yaml").exists());
+
+        // write_endpoint 在 mkdirs 失敗時非致命回返、不 panic。
+        let fs_mk = FaultFs::wrap(real_fs());
+        fs_mk.fail_mkdirs_when_path_ends_with("cfg-fail-dir");
+        let env_ep = FakeSysEnv::builder()
+            .var("SERIALWRAP_CONFIG_DIR", tmp.path().join("cfg-fail-dir").to_string_lossy().as_ref())
+            .build();
+        let p_ep = platform().env(env_ep).fs(fs_mk).build();
+        let snap_ep = snapshot_of(&p_ep.caps, p_ep.env.vars());
+        let paths_ep = resolve_paths(&p_ep).unwrap();
+        write_endpoint(&snap_ep, &paths_ep, &p_ep, "/tmp/ep.sock");
+        assert!(!tmp.path().join("cfg-fail-dir/config.yaml").exists());
+    }
+
+    #[test]
+    fn run_inner_covers_early_errors_lock_failures_engine_failure_and_windows_console_excludes() {
+        use std::sync::Mutex;
+        use sw_pal::fakes::{
+            platform, real_fs, windows_caps, FakeClock, FakeConsoleFactory, FakeDeviceSource,
+            FakeHandlerSpawner, FakeProcScan, FakeSysEnv, FaultFs,
+        };
+        use sw_pal::traits::{
+            DeviceSelection, DeviceSource, InstanceLockError, InstanceLockFactory,
+            InstanceLockGuard, ListenOptions, PalErrorKind, RpcListener, RpcListenerFactory,
+            RpcServerStream, SignalWait,
+        };
+
+        // 1) SERIALWRAP_TCP_PORT 非法 → rc 1。
+        let p_bad_port = platform()
+            .env(FakeSysEnv::builder().var("SERIALWRAP_TCP_PORT", "bad").build())
+            .build();
+        assert_eq!(run_inner(vec!["serialwrapd".into()], p_bad_port, &Hooks::default()), 1);
+
+        // 2) --help → rc 0。
+        let p_help = platform().env(FakeSysEnv::builder().build()).build();
+        assert_eq!(
+            run_inner(vec!["serialwrapd".into(), "--help".into()], p_help, &Hooks::default()),
+            0
+        );
+
+        // 3) InstanceLockError::SocketUnavailable → rc 2；InstanceLockError::Io → rc 1。
+        struct ErrLockFactory(fn() -> InstanceLockError);
+        impl InstanceLockFactory for ErrLockFactory {
+            fn acquire(&self, _: &Path, _: &EndpointSpec) -> Result<Box<dyn InstanceLockGuard>, InstanceLockError> {
+                Err((self.0)())
+            }
+        }
+        let make_isolated_env = |root: &Path| {
+            FakeSysEnv::builder()
+                .var("HOME", root.join("h").to_string_lossy().as_ref())
+                .var("SERIALWRAP_STATE_DIR", root.join("state").to_string_lossy().as_ref())
+                .var("SERIALWRAP_RUN_DIR", root.join("run").to_string_lossy().as_ref())
+                .var("SERIALWRAP_CONFIG_DIR", root.join("config").to_string_lossy().as_ref())
+                .var("SERIALWRAP_WAL_DIR", root.join("wal").to_string_lossy().as_ref())
+                .var("SERIALWRAP_EVENTS_DIR", root.join("events.d").to_string_lossy().as_ref())
+                .var("SERIALWRAP_EVENTS_RUNTIME_DIR", root.join("events-rt").to_string_lossy().as_ref())
+                .var("SERIALWRAP_BY_ID_DIR", root.join("by-id").to_string_lossy().as_ref())
+                .var("SERIALWRAP_BY_PATH_DIR", root.join("by-path").to_string_lossy().as_ref())
+                .var("SERIALWRAP_ENDPOINT", root.join("run/s.sock").to_string_lossy().as_ref())
+                .build()
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fs = FaultFs::wrap(real_fs());
+        let p_sock_unavail = platform()
+            .env(make_isolated_env(tmp.path()))
+            .fs(fs.clone())
+            .instance_lock(Arc::new(ErrLockFactory(|| InstanceLockError::SocketUnavailable)))
+            .build();
+        assert_eq!(run_inner(vec!["serialwrapd".into()], p_sock_unavail, &Hooks::default()), 2);
+
+        let p_lock_io = platform()
+            .env(make_isolated_env(tmp.path()))
+            .fs(fs.clone())
+            .instance_lock(Arc::new(ErrLockFactory(|| {
+                InstanceLockError::Io(PalError::plain(PalErrorKind::Io, "lock io boom"))
+            })))
+            .build();
+        assert_eq!(run_inner(vec!["serialwrapd".into()], p_lock_io, &Hooks::default()), 1);
+
+        // 4) EventEngine::new 失敗 → 清理並回 rc 1。
+        struct OkLockGuard;
+        impl InstanceLockGuard for OkLockGuard {
+            fn release(self: Box<Self>) {}
+        }
+        struct OkLockFactory;
+        impl InstanceLockFactory for OkLockFactory {
+            fn acquire(&self, _: &Path, _: &EndpointSpec) -> Result<Box<dyn InstanceLockGuard>, InstanceLockError> {
+                Ok(Box::new(OkLockGuard))
+            }
+        }
+        let tmp_eng = tempfile::tempdir().unwrap();
+        let bad_ev_dir = tmp_eng.path().join("events.d");
+        std::fs::create_dir_all(&bad_ev_dir).unwrap();
+        struct FailEventsDirFs {
+            inner: Arc<FaultFs>,
+            fail_dir: PathBuf,
+        }
+        impl sw_pal::traits::FsRead for FailEventsDirFs {
+            fn read(&self, p: &Path) -> PalResult<Vec<u8>> { self.inner.read(p) }
+            fn exists(&self, p: &Path) -> bool { self.inner.exists(p) }
+            fn is_dir(&self, p: &Path) -> bool { self.inner.is_dir(p) }
+            fn is_file(&self, p: &Path) -> bool { self.inner.is_file(p) }
+            fn list_dir(&self, p: &Path) -> PalResult<Vec<String>> {
+                if p == self.fail_dir {
+                    return Err(PalError::plain(PalErrorKind::PermissionDenied, "events dir denied"));
+                }
+                self.inner.list_dir(p)
+            }
+        }
+        impl FsOps for FailEventsDirFs {
+            fn atomic_write(&self, p: &Path, d: &[u8], m: Option<u32>) -> PalResult<()> { self.inner.atomic_write(p, d, m) }
+            fn write_file(&self, p: &Path, d: &[u8]) -> PalResult<()> { self.inner.write_file(p, d) }
+            fn mkdirs(&self, p: &Path) -> PalResult<()> { self.inner.mkdirs(p) }
+            fn replace(&self, a: &Path, b: &Path) -> PalResult<()> { self.inner.replace(a, b) }
+            fn remove_file(&self, p: &Path) -> PalResult<()> { self.inner.remove_file(p) }
+            fn remove_dir(&self, p: &Path) -> PalResult<()> { self.inner.remove_dir(p) }
+            fn copy_preserving(&self, a: &Path, b: &Path) -> PalResult<()> { self.inner.copy_preserving(a, b) }
+            fn sync_file(&self, p: &Path) -> PalResult<()> { self.inner.sync_file(p) }
+            fn copy_tree(&self, a: &Path, b: &Path) -> PalResult<()> { self.inner.copy_tree(a, b) }
+            fn remove_tree(&self, p: &Path) -> PalResult<()> { self.inner.remove_tree(p) }
+            fn read_link(&self, p: &Path) -> PalResult<Option<PathBuf>> { self.inner.read_link(p) }
+            fn set_mode(&self, p: &Path, m: u32) -> PalResult<()> { self.inner.set_mode(p, m) }
+            fn sync_dir(&self, p: &Path) -> PalResult<()> { self.inner.sync_dir(p) }
+            fn symlink_file(&self, a: &Path, b: &Path) -> PalResult<()> { self.inner.symlink_file(a, b) }
+            fn symlink_or_copy_dir(&self, a: &Path, b: &Path) -> PalResult<sw_pal::traits::LinkKind> { self.inner.symlink_or_copy_dir(a, b) }
+            fn file_lock_exclusive(&self, p: &Path, b: bool) -> PalResult<sw_pal::traits::FileLockGuard> { self.inner.file_lock_exclusive(p, b) }
+        }
+        let fail_ev_fs = Arc::new(FailEventsDirFs {
+            inner: FaultFs::wrap(real_fs()),
+            fail_dir: bad_ev_dir,
+        });
+        let p_eng_fail = platform()
+            .env(make_isolated_env(tmp_eng.path()))
+            .fs(fail_ev_fs)
+            .clock(Arc::new(FakeClock::default()))
+            .instance_lock(Arc::new(OkLockFactory))
+            .console(Arc::new(FakeConsoleFactory::new(ConsoleKind::Pty)))
+            .handlers(Arc::new(FakeHandlerSpawner::default()))
+            .build();
+        assert_eq!(run_inner(vec!["serialwrapd".into()], p_eng_fail, &Hooks::default()), 1);
+
+        // 5) Windows caps 完整啟動至立即停止：驗證注入 windows-default-passthrough、windows_serial_console 與 serial_console_excludes。
+        struct ImmediateStop;
+        impl SignalWait for ImmediateStop {
+            fn install(&self) -> PalResult<()> { Ok(()) }
+            fn wait_stop(&self, _rx: crossbeam_channel::Receiver<()>) {}
+        }
+        struct IdleListener;
+        impl RpcListener for IdleListener {
+            fn accept(&mut self, _t: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> { Ok(None) }
+            fn close(self: Box<Self>) {}
+        }
+        struct IdleListenerFactory;
+        impl RpcListenerFactory for IdleListenerFactory {
+            fn bind(&self, _: &EndpointSpec, _: &ListenOptions) -> PalResult<Box<dyn RpcListener>> {
+                Ok(Box::new(IdleListener))
+            }
+        }
+        let tmp_win = tempfile::tempdir().unwrap();
+        let win_cfg_dir = tmp_win.path().join("config");
+        std::fs::create_dir_all(&win_cfg_dir).unwrap();
+        std::fs::write(
+            win_cfg_dir.join("config.yaml"),
+            "windows:\n  exclude_coms:\n    - COM22\n  serial_console:\n    usb-dut:\n      console_port: COM22\n      peer_port: COM23\n",
+        )
+        .unwrap();
+        let captured_excludes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let excludes_out = Arc::clone(&captured_excludes);
+        let win_env = FakeSysEnv::builder()
+            .var("USERPROFILE", tmp_win.path().join("h").to_string_lossy().as_ref())
+            .var("SERIALWRAP_STATE_DIR", tmp_win.path().join("state").to_string_lossy().as_ref())
+            .var("SERIALWRAP_RUN_DIR", tmp_win.path().join("run").to_string_lossy().as_ref())
+            .var("SERIALWRAP_CONFIG_DIR", win_cfg_dir.to_string_lossy().as_ref())
+            .var("SERIALWRAP_CONFIG", win_cfg_dir.join("config.yaml").to_string_lossy().as_ref())
+            .var("SERIALWRAP_WAL_DIR", tmp_win.path().join("wal").to_string_lossy().as_ref())
+            .var("SERIALWRAP_EVENTS_DIR", tmp_win.path().join("events.d").to_string_lossy().as_ref())
+            .var("SERIALWRAP_EVENTS_RUNTIME_DIR", tmp_win.path().join("events-rt").to_string_lossy().as_ref())
+            .var("SERIALWRAP_BY_ID_DIR", tmp_win.path().join("by-id").to_string_lossy().as_ref())
+            .var("SERIALWRAP_BY_PATH_DIR", tmp_win.path().join("by-path").to_string_lossy().as_ref())
+            .var("SERIALWRAP_ENDPOINT", "tcp://127.0.0.1:48799")
+            .build();
+        let p_win_run = platform()
+            .caps(windows_caps())
+            .env(win_env)
+            .fs(FaultFs::wrap(real_fs()))
+            .clock(Arc::new(FakeClock::default()))
+            .procs(FakeProcScan::new(Vec::new()))
+            .instance_lock(Arc::new(OkLockFactory))
+            .rpc_listen(Arc::new(IdleListenerFactory))
+            .console(Arc::new(FakeConsoleFactory::new(ConsoleKind::TcpTelnet)))
+            .signals(Arc::new(ImmediateStop))
+            .handlers(Arc::new(FakeHandlerSpawner::default()))
+            .devices(Box::new(move |sel: DeviceSelection| -> Box<dyn DeviceSource> {
+                *excludes_out.lock().unwrap() = sel.exclude_coms;
+                Box::new(FakeDeviceSource::new(Vec::new()).0)
+            }))
+            .build();
+        let rc = run_inner(vec!["serialwrapd".into()], p_win_run, &Hooks::default());
+        assert_eq!(rc, 0);
+        let excludes = captured_excludes.lock().unwrap().clone();
+        assert_eq!(excludes, vec!["COM22", "COM23"], "serial_console 兩端都須排除且不重複");
     }
 }
 
