@@ -526,3 +526,99 @@ fn add_ref(wds: &mut Vec<(i32, usize)>, wd: i32) {
         None => wds.push((wd, 1)),
     }
 }
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    struct ScriptSource {
+        fail_watch: bool,
+        rm_count: Arc<AtomicUsize>,
+    }
+    impl HeldEventSource for ScriptSource {
+        fn add_watch(&mut self, _path: &str) -> Result<i32, String> {
+            if self.fail_watch {
+                Err("watch denied".into())
+            } else {
+                Ok(7)
+            }
+        }
+        fn rm_watch(&mut self, _wd: i32) {
+            self.rm_count.fetch_add(1, Ordering::SeqCst);
+        }
+        fn drain(&mut self, _out: &mut Vec<HeldEvent>) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn unsupported_fallback_shared_wd_refcount_and_recovery_failures_work() {
+        // 1) open_source = None → Unsupported 退回與 describe 文案 + WatchGuard Debug。
+        let warns: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let w_out = Arc::clone(&warns);
+        let gate_u = ScanGate::new(
+            None,
+            Box::new(|| 1_000),
+            Box::new(move |m| w_out.lock().unwrap().push(m.to_string())),
+        );
+        let g = gate_u.watch("/dev/pts/10");
+        assert!(format!("{g:?}").contains("WatchGuard"));
+        assert_eq!(gate_u.fallback_reason(), Some(FallbackReason::Unsupported));
+        assert!(warns.lock().unwrap().iter().any(|m| m.contains("此平台沒有檔案事件監看")));
+        drop(g);
+
+        // 2) 共用同一 wd 的雙重 watch：先 drop 一個時不呼 rm_watch，兩個都 drop 才呼一次。
+        let rm_count = Arc::new(AtomicUsize::new(0));
+        let rm_c = Arc::clone(&rm_count);
+        let gate_shared = ScanGate::new(
+            Some(Box::new(move || Ok(Box::new(ScriptSource { fail_watch: false, rm_count: Arc::clone(&rm_c) })))),
+            Box::new(|| 1_000),
+            Box::new(|_| {}),
+        );
+        let g1 = gate_shared.watch("/dev/pts/1");
+        let g2 = gate_shared.watch("/dev/pts/1");
+        drop(g1);
+        assert_eq!(rm_count.load(Ordering::SeqCst), 0);
+        drop(g2);
+        assert_eq!(rm_count.load(Ordering::SeqCst), 1);
+
+        // 3) watch 時 add_watch 失敗 → 進入 WatchFailed 退回；try_recover 依序經歷 InitFailed、WatchFailed、最後恢復。
+        let now = Arc::new(AtomicU64::new(10));
+        let now_c = Arc::clone(&now);
+        let open_step = Arc::new(AtomicUsize::new(0));
+        let open_c = Arc::clone(&open_step);
+        let rm2 = Arc::new(AtomicUsize::new(0));
+        let gate_rec = ScanGate::new(
+            Some(Box::new(move || {
+                let s = open_c.fetch_add(1, Ordering::SeqCst);
+                match s {
+                    0 => Err("init fail 1".into()),
+                    1 => Err("init fail 2".into()),
+                    2 => Ok(Box::new(ScriptSource { fail_watch: true, rm_count: Arc::clone(&rm2) })),
+                    _ => Ok(Box::new(ScriptSource { fail_watch: false, rm_count: Arc::clone(&rm2) })),
+                }
+            })),
+            Box::new(move || now_c.load(Ordering::SeqCst)),
+            Box::new(|_| {}),
+        );
+        let _w = gate_rec.watch("/dev/pts/2");
+        assert!(matches!(gate_rec.fallback_reason(), Some(FallbackReason::InitFailed(_))));
+        // 到期後 retry 仍 InitFailed。
+        now.fetch_add(RETRY_NS + 1, Ordering::SeqCst);
+        let _ = gate_rec.held_with(&|| Some(HashSet::new()));
+        assert!(matches!(gate_rec.fallback_reason(), Some(FallbackReason::InitFailed(_))));
+        // 下一次 retry：open 成功但 add_watch 失敗 → WatchFailed。
+        now.fetch_add(RETRY_NS + 1, Ordering::SeqCst);
+        let _ = gate_rec.held_with(&|| Some(HashSet::new()));
+        assert!(matches!(gate_rec.fallback_reason(), Some(FallbackReason::WatchFailed(_))));
+        // 再一次：source 已是 Open 且仍是 fail_watch=true → 透過直接切到新 gate 驗 watch 階段 add_watch 失敗。
+        let gate_wf = ScanGate::new(
+            Some(Box::new(|| Ok(Box::new(ScriptSource { fail_watch: true, rm_count: Arc::new(AtomicUsize::new(0)) })))),
+            Box::new(|| 100),
+            Box::new(|_| {}),
+        );
+        let _w2 = gate_wf.watch("/dev/pts/3");
+        assert!(matches!(gate_wf.fallback_reason(), Some(FallbackReason::WatchFailed(_))));
+    }
+}

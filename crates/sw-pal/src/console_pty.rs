@@ -382,3 +382,50 @@ impl ConsoleTransportFactory for NativeConsoleFactory {
         }
     }
 }
+
+#[cfg(test)]
+mod trait_default_tests {
+    use super::*;
+    use crate::console_mux::MuxHandle;
+
+    struct BareIo;
+    struct BareWaker;
+    impl IoWaker for BareWaker {
+        fn wake(&self) {}
+    }
+    impl ConsoleIo for BareIo {
+        fn read(&mut self, _: &mut [u8], _: Option<Duration>) -> PalResult<ReadOutcome> {
+            Ok(ReadOutcome::TimedOut)
+        }
+        fn try_write(&mut self, _: &[u8]) -> PalResult<usize> { Ok(0) }
+        fn waker(&self) -> Arc<dyn IoWaker> { Arc::new(BareWaker) }
+        fn has_external_peer(&self, _: Option<&HashSet<String>>) -> bool { false }
+        fn close(self: Box<Self>) {}
+        fn mux_handle(&self) -> MuxHandle { unreachable!() }
+    }
+
+    struct BareFactory;
+    impl ConsoleTransportFactory for BareFactory {
+        fn kind(&self) -> ConsoleKind { ConsoleKind::Pty }
+    }
+
+    #[test]
+    fn default_trait_methods_return_unsupported() {
+        let mut io = BareIo;
+        assert_eq!(io.clone_writer().err().unwrap().kind, PalErrorKind::Unsupported);
+        assert_eq!(io.wait_readable(None).unwrap_err().kind, PalErrorKind::Unsupported);
+
+        let f = BareFactory;
+        assert_eq!(f.create_pty().err().unwrap().kind, PalErrorKind::Unsupported);
+        assert_eq!(f.bind_tcp_console().err().unwrap().kind, PalErrorKind::Unsupported);
+        assert_eq!(f.open_com0com_console("COM22").err().unwrap().kind, PalErrorKind::Unsupported);
+        assert_eq!(f.new_mux().err().unwrap().kind, PalErrorKind::Unsupported);
+        assert_eq!(f.link("/dev/pts/1", Path::new("/tmp/l")).unwrap_err().kind, PalErrorKind::Unsupported);
+        assert_eq!(f.unlink(Path::new("/tmp/l")).unwrap_err().kind, PalErrorKind::Unsupported);
+        let sref = PtySlaveRef { path: "/dev/pts/1".into() };
+        assert_eq!(f.tty_setraw(&sref).unwrap_err().kind, PalErrorKind::Unsupported);
+        assert_eq!(f.tcgetattr_speed(&sref).unwrap_err().kind, PalErrorKind::Unsupported);
+        assert!(f.held_slave_paths().is_none());
+        assert!(f.scan_gate_stats().is_none());
+    }
+}

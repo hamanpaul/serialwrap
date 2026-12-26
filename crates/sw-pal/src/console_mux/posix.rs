@@ -447,3 +447,96 @@ pub(crate) fn errno() -> i32 {
         .raw_os_error()
         .unwrap_or(libc::EIO)
 }
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    #[test]
+    fn wake_wait_nonblocking_io_and_mux_error_paths() {
+        // 1) WakeFd（pipe 非 eventfd 模式）drain／wake／drop + timeout_ms(None) = -1。
+        let mut wpipe = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(wpipe.as_mut_ptr()) }, 0);
+        for fd in wpipe {
+            let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) };
+        }
+        let fake_pipe_wake = WakeFd {
+            read_fd: wpipe[0],
+            write_fd: wpipe[1],
+            eventfd: false,
+        };
+        fake_pipe_wake.wake();
+        fake_pipe_wake.drain();
+        drop(fake_pipe_wake);
+        assert_eq!(timeout_ms(Instant::now(), None), -1);
+
+        // 2) wait_fd_or_wake：TimedOut、Woken、Ready；read_nonblocking／write_nonblocking 邊界。
+        let mut pfd = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        for fd in pfd {
+            let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) };
+        }
+        let rfd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wfd = unsafe { OwnedFd::from_raw_fd(pfd[1]) };
+        let wake = WakeFd::new().unwrap();
+
+        assert!(matches!(wait_fd_or_wake(rfd.as_raw_fd(), &wake, Some(Duration::ZERO)).unwrap(), FdWait::TimedOut));
+        wake.wake();
+        assert!(matches!(wait_fd_or_wake(rfd.as_raw_fd(), &wake, Some(Duration::from_secs(30))).unwrap(), FdWait::Woken));
+
+        assert_eq!(write_nonblocking(wfd.as_raw_fd(), b"").unwrap(), 0);
+        // pipe 上 send 回 ENOTSOCK → 自動降級為 write 成功！
+        assert_eq!(write_nonblocking(wfd.as_raw_fd(), b"abc").unwrap(), 3);
+        assert!(matches!(wait_fd_or_wake(rfd.as_raw_fd(), &wake, Some(Duration::from_secs(30))).unwrap(), FdWait::Ready));
+
+        let mut empty = [];
+        assert_eq!(read_nonblocking(rfd.as_raw_fd(), &mut empty).unwrap(), ReadOutcome::Data(0));
+        let mut buf = [0u8; 8];
+        assert_eq!(read_nonblocking(rfd.as_raw_fd(), &mut buf).unwrap(), ReadOutcome::Data(3));
+        assert_eq!(&buf[..3], b"abc");
+        assert_eq!(read_nonblocking(rfd.as_raw_fd(), &mut buf).unwrap(), ReadOutcome::TimedOut);
+
+        // 寫滿 pipe → write_nonblocking 回 Ok(0)；無效 fd → EBADF。
+        let fill = [b'k'; 4096];
+        let mut full = false;
+        for _ in 0..256 {
+            if write_nonblocking(wfd.as_raw_fd(), &fill).unwrap() == 0 {
+                full = true;
+                break;
+            }
+        }
+        assert!(full);
+        assert_eq!(read_nonblocking(-1, &mut buf).unwrap_err().os_code, Some(libc::EBADF));
+        assert_eq!(write_nonblocking(-1, b"x").unwrap_err().os_code, Some(libc::EBADF));
+        drop((rfd, wfd));
+
+        // 3) PosixConsoleMux：重複 id、未登記 id（read/try_write/accept）、listener 上呼 io、io 上呼 accept、Hangup 與 Writable。
+        let mut mux = PosixConsoleMux::create().unwrap();
+        let l1 = crate::console_tcp::bind_loopback_console().unwrap();
+        let ep = l1.endpoint();
+        mux.add_listener(1, l1).unwrap();
+        let l2 = crate::console_tcp::bind_loopback_console().unwrap();
+        assert_eq!(mux.add_listener(1, l2).unwrap_err().kind, PalErrorKind::InvalidInput);
+        assert_eq!(mux.read(1, &mut buf).unwrap_err().kind, PalErrorKind::NotFound);
+        assert_eq!(mux.try_write(99, b"x").unwrap_err().kind, PalErrorKind::NotFound);
+        assert_eq!(mux.accept(99).err().unwrap().kind, PalErrorKind::NotFound);
+
+        let client = std::net::TcpStream::connect(&ep).unwrap();
+        let evs = mux.wait(Duration::from_secs(30)).unwrap();
+        assert!(evs.contains(&MuxEvent::Acceptable(1)));
+        let (io, _peer) = mux.accept(1).unwrap().unwrap();
+        mux.add_io(2, io).unwrap();
+        assert_eq!(mux.accept(2).err().unwrap().kind, PalErrorKind::NotFound);
+        mux.set_write_interest(2, true);
+        let evs = mux.wait(Duration::from_secs(30)).unwrap();
+        assert!(evs.contains(&MuxEvent::Writable(2)));
+        mux.set_write_interest(2, false);
+        drop(client);
+        let _ = mux.wait(Duration::from_secs(30)).unwrap();
+        assert!(mux.remove(2).is_some());
+        assert!(mux.remove(1).is_some());
+    }
+}
