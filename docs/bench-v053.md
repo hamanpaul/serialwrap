@@ -109,3 +109,11 @@ python3 -m scripts.rust.bench_v053 report /tmp/sw.bench-out.X/wal-*.json --plan-
 - 量測需要安靜的主機（load ≤4）與能建立 user＋pid namespace 的核心；否則結果會是 INVALID 或證據不足，這是設計，不是 bug。
 - `idle --long` 對每個 scenario 的每輪每版各跑 25 分鐘，整個 `idle` 的總時間很長；正式取證前先用 `--quick` 確認環境，再排程跑。
 - Windows 的體積可由 `size` 的 `--*-win-*` 選項量；Windows 的效率與記憶體基準目前沒有，不在本工具範圍。
+
+## C5 第二段：RPC 接受與保持連線
+
+原生 RPC listener 與 server stream 使用 `RpcWake`：Linux 以 `poll` 等待 socket 與 eventfd，Windows 以 `WSAPoll` 等待 socket 與 loopback 通知 socket。正常閒置不設期限；收到停止通知即返回，已進入 handler 的請求照原本的寫回期限收尾。128 條連線滿額時等連線結束通知，不再每 10 ms 重查；描述元耗盡等 accept 錯誤仍有 50 ms 退避，停止可中斷退避。
+
+行長上限、EOF 殘行、pipelining、慢速讀取者與停止後的寫回預算沿用原定義。既有的 100 ms 讀取 timeout 只負責停止輪詢，並非每行請求的總期限；原生後端改由通知負責停止。自訂 PAL listener／stream 若未實作新增等待方法，維持原 50／100 ms 相容輪詢；產品的 Linux UDS／TCP 與 Windows TCP 均實作事件等待，沒有原生 RPC 的輪詢退回路徑。Windows 是否實際在 50 ms 內喚醒仍須 Windows 原生實跑，交叉編譯不視為該項證據。
+
+本段回歸位於 `crates/sw-daemon/tests/v053_rpc_waits.rs` 與 `sw-pal` 的 `rpc_transport::wake` 測試，並以既有 framing 案例保護連線上限與背壓。同步使用明確通道／OS 事件，30 秒逾時僅為失敗保護。效能對照需使用本段起點與候選的固定 release 執行檔，分別量 0 session 與 1 session 加 4 條保持連線，保留 CPU、各執行緒喚醒與 ping 延遲；60 秒原始樣本的用途及 INVALID 判準仍依前述量測規則。
