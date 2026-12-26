@@ -6246,6 +6246,30 @@ fn mcu_status_shape() {
 }
 
 #[test]
+fn bc50_list_and_health_keep_unresponsive_session() {
+    let r = ServiceRig::two_shells();
+    let (entered, resume) = r.mgr.pause_next_request_for_test("COM0").unwrap();
+    let manager = r.mgr.clone();
+    let query = std::thread::spawn(move || {
+        let _ = manager.route("t:COM0", sw_core::session_core::SessionRequest::GetState, Duration::from_secs(10));
+    });
+    entered.recv_timeout(Duration::from_secs(5)).expect("actor 已停在查詢交握點");
+    r.mgr.set_query_timeout_for_test(Duration::from_millis(100));
+    let response = r.call("session.list", "{}");
+    let health = r.call("health.status", "{}");
+    // 先回收扣住的 actor，斷言失敗亦不留下測試執行緒。
+    resume.send(()).unwrap();
+    query.join().unwrap();
+    let rows = response.get("sessions").and_then(PyValue::as_array).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["stale"], PyValue::Bool(true));
+    assert_eq!(rows[1]["state"].as_str(), Some("READY"));
+    let PyValue::Dict(healthy) = &rows[1] else { panic!("正常 session 應為物件"); };
+    assert!(healthy.get("stale").is_none());
+    assert_eq!(health.get("sessions"), Some(&PyValue::from(2)));
+}
+
+#[test]
 fn session_list_sorted_by_session_id() {
     let r = ServiceRig::two_shells();
     let resp = r.call("session.list", "{}");

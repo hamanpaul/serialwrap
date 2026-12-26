@@ -1740,6 +1740,27 @@ fn update_busy_recovering() {
 }
 
 #[test]
+fn bc50_update_safety_stale_idle_session_refuses() {
+    let t = TestEnv::windows()
+        .with_supervisor_state("windows-task", false, false)
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_rpc_ok(TestEnv::win_endpoint(), "health.ping", "{\"ok\":true}")
+        .with_rpc_ok(TestEnv::win_endpoint(), "mcu.status", "{\"flashing\":false,\"ok\":true}")
+        .with_rpc_ok(TestEnv::win_endpoint(), "session.list", r#"{"ok":true,"sessions":[{"com":"COM0","state":"READY","foreground_busy":false,"outstanding_commands":0,"interactive_session_id":null,"recovering":false,"stale":true,"stale_reason":"actor_unresponsive"}]}"#);
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2);
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "probe")),
+        ("INVALID_RESPONSE", "update_safety_check", "session.list"),
+        "最後已知 READY 與閒置欄位不能成為更新許可"
+    );
+}
+
+#[test]
 fn update_safety_malformed_session_list_refuses() {
     let t = TestEnv::windows()
         .with_supervisor_state("windows-task", false, false)
