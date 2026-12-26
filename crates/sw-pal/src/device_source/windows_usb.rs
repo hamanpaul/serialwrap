@@ -48,12 +48,16 @@ fn vid_pid(id: &str) -> Option<String> {
 /// 以 Enum\USB／Enum\FTDIBUS 的 Device Parameters\PortName 反查 COM。
 /// 登錄讀取失敗、無 USB 識別或同 COM 對到不同 instance 時不猜測；呼叫端依 U4 維持接管。
 pub fn read_usb_identities(view: &dyn RegistryView) -> HashMap<String, UsbIdentity> {
+    let Ok(present) = view.present_instances() else { return HashMap::new(); };
+    let present: HashSet<_> = present.into_iter().map(|id| id.to_ascii_uppercase()).collect();
     let mut nodes = Vec::new();
     for bus in ["USB", "FTDIBUS"] {
         let root = format!("{ENUM}\\{bus}");
         for id in view.enum_subkeys(&root).unwrap_or_default() {
             let Some(vp) = vid_pid(&id) else { continue; };
             for instance in view.enum_subkeys(&format!("{root}\\{id}")).unwrap_or_default() {
+                // PortName 會留在離線裝置的登錄列；必須先核對目前在場的 PnP instance。
+                if !present.contains(&format!("{bus}\\{id}\\{instance}").to_ascii_uppercase()) { continue; }
                 let path = format!("{root}\\{id}\\{instance}");
                 let location = view.query_string(&path, "LocationInformation").ok().flatten();
                 let port = view.query_string(&format!("{path}\\Device Parameters"), "PortName").ok().flatten();

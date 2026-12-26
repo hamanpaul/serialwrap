@@ -13,6 +13,7 @@ use sw_proto::pyjson::PyValue;
 
 struct Registry;
 impl RegistryView for Registry {
+        fn present_instances(&self) -> PalResult<Vec<String>> { Ok(vec!["USB\\VID_10C4&PID_EA60\\ABC".into()]) }
     fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
         Ok(if key == SERIALCOMM_KEY { vec![("Device0".into(), "COM20".into())] } else { vec![] })
     }

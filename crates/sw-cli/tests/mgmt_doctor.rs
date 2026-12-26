@@ -1628,6 +1628,7 @@ fn i322_u1_u3_u5_doctor_identifies_kept_usb_and_reports_excluded_com() {
     use sw_pal::traits::PalResult;
     struct UsbRegistry;
     impl RegistryView for UsbRegistry {
+        fn present_instances(&self) -> PalResult<Vec<String>> { Ok(vec!["USB\\VID_10C4&PID_EA60\\ABC".into(), "USB\\VID_10C4&PID_EA60\\OTHER".into()]) }
         fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
             Ok(if key == SERIALCOMM_KEY {
                 vec![("Device0".into(), "COM20".into()), ("Device1".into(), "COM21".into())]

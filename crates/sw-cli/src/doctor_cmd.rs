@@ -2024,6 +2024,10 @@ fn load_windows_device_config(ctx: &CliCtx) -> RuntimeConfig {
 
 /// `devices`（Windows，advisory）：SERIALCOMM 扣除藍牙與 `windows.exclude_coms`。
 fn check_devices_windows(ctx: &CliCtx) -> Check {
+    let cfg = load_windows_device_config(ctx);
+    let (rules, warnings) = cfg.windows_exclude_usb();
+    let mut extra = PyDict::new();
+    extra.0.insert("usb_warnings".into(), PyValue::List(warnings.into_iter().map(PyValue::from).collect()));
     let Ok(serialcomm) = ctx.p.registry.enum_values(SERIALCOMM_KEY) else {
         return Check {
             check: "devices",
@@ -2031,20 +2035,17 @@ fn check_devices_windows(ctx: &CliCtx) -> Check {
             detail: DETAIL_SERIALCOMM_FAILED.to_string(),
             fix: Some(FIX_DEVICES_WINDOWS.to_string()),
             advisory: false,
-            extra: PyDict::new(),
+            extra,
         };
     };
     let bt_ports = read_bt_ports(&*ctx.p.registry);
-    let cfg = load_windows_device_config(ctx);
-    let manual = cfg.windows_exclude_coms().into_iter().collect();
-    let (rules, warnings) = cfg.windows_exclude_usb();
+    let manual = cfg.windows_device_excludes(ctx.p.caps.com0com_console, &|_| {}).into_iter().collect();
     let mut filter = WindowsUsbFilter::default();
     filter.rules = rules.into_iter().map(|r| UsbExclusion {
         vid_pid: r.vid_pid, serial: r.serial, location: r.location,
     }).collect();
     let devices = filter.scan(&*ctx.p.registry, &serialcomm, &bt_ports, &manual, None);
     let kept: Vec<_> = devices.iter().map(|(com, _)| com.clone()).collect();
-    let mut extra = PyDict::new();
     let mut identified = Vec::new();
     let mut unknown = Vec::new();
     for (com, info) in &devices {
@@ -2061,7 +2062,6 @@ fn check_devices_windows(ctx: &CliCtx) -> Check {
     extra.0.insert("usb_devices".into(), PyValue::List(identified));
     extra.0.insert("usb_unknown".into(), PyValue::List(unknown));
     extra.0.insert("usb_excluded".into(), PyValue::List(filter.excluded.iter().cloned().map(PyValue::from).collect()));
-    extra.0.insert("usb_warnings".into(), PyValue::List(warnings.into_iter().map(PyValue::from).collect()));
     extra.0.insert("usb_identity_note".into(), "USB 識別查不到（含權限不足、非 USB 或登錄歧義）時不套用 exclude_usb，維持自動接管；serial／location 未知時不匹配該條件".into());
     let excluded = serialcomm.len().saturating_sub(kept.len());
     let ok = !kept.is_empty();

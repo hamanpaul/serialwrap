@@ -61,6 +61,11 @@ fn u3_u4_present_instance_wins_over_historical_com_conflict() {
     assert!(source(&reg, vec![rule(None, Some("CURRENT"), None)]).scan().unwrap().is_empty());
 }
 impl RegistryView for Registry {
+    fn present_instances(&self) -> PalResult<Vec<String>> {
+        let d = self.0.lock().unwrap();
+        if d.denied { return Err(PalError::plain(PalErrorKind::PermissionDenied, "PnP denied")); }
+        Ok(d.present.iter().cloned().collect())
+    }
     fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
         Ok(if key == SERIALCOMM_KEY { self.0.lock().unwrap().ports.clone() } else { vec![] })
     }
@@ -173,7 +178,11 @@ fn cap_windows_native__u2_usb_registry_lookup_does_not_open_ports() {
     assert_usb_inventory(read_usb_identities(&WinRegistryView), None);
 }
 
-fn assert_usb_inventory(ids: HashMap<String, sw_pal::device_source::windows_usb::UsbIdentity>, _expected: Option<(&str, &str)>) {
+fn assert_usb_inventory(ids: HashMap<String, sw_pal::device_source::windows_usb::UsbIdentity>, expected: Option<(&str, &str)>) {
+    if let Some((com, vp)) = expected {
+        let id = ids.get(&com.to_ascii_uppercase()).expect("缺少指定 adapter，不能以空列舉結果當作 PASS");
+        assert!(id.vid_pid.eq_ignore_ascii_case(vp), "指定 adapter 的 VID:PID 不符：{id:?}");
+    }
     for (com, id) in ids {
         assert!(com.starts_with("COM"), "回傳的 PortName 應為 COM：{com}");
         assert_eq!(id.vid_pid.len(), 9);

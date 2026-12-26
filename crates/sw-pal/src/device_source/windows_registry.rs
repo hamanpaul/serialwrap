@@ -44,6 +44,39 @@ const MAX_VALUE_NAME: usize = 16_384;
 pub struct WinRegistryView;
 
 impl RegistryView for WinRegistryView {
+    fn present_instances(&self) -> PalResult<Vec<String>> {
+        // 延遲載入系統 DLL，沿用既有匯入邊界；只讀目前 PnP 清單，不開啟任何 COM。
+        type DeviceList = unsafe extern "system" fn(*const u16, *mut u16, u32, u32) -> u32;
+        let name = wide_null("cfgmgr32.dll");
+        // SAFETY: DLL 名稱以 NUL 結尾，僅搜尋 System32。
+        let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() { return Err(windows_win32_error(unsafe { GetLastError() })); }
+        let result = (|| {
+            // SAFETY: 匯出名稱以 NUL 結尾，module 在呼叫結束前保持載入。
+            let address = unsafe { GetProcAddress(module, c"CM_Get_Device_ID_ListW".as_ptr().cast()) }
+                .ok_or_else(|| PalError::plain(PalErrorKind::Unsupported, "缺少 PnP 裝置列舉能力"))?;
+            // SAFETY: 此匯出的 ABI 與 cfgmgr32 CM_Get_Device_ID_ListW 相同。
+            let list: DeviceList = unsafe { std::mem::transmute(address) };
+            let mut buffer = vec![0u16; 4096];
+            loop {
+                // SAFETY: buffer 可寫且長度正確；0x100 = CM_GETIDLIST_FILTER_PRESENT。
+                let status = unsafe { list(std::ptr::null(), buffer.as_mut_ptr(), buffer.len() as u32, 0x100) };
+                if status == 0 {
+                    return Ok(buffer.split(|c| *c == 0).take_while(|s| !s.is_empty())
+                        .map(String::from_utf16_lossy).collect());
+                }
+                // CR_BUFFER_SMALL：裝置清單可能在列舉間增加，擴大緩衝區後重讀。
+                if status != 26 || buffer.len() >= 4_194_304 {
+                    return Err(PalError::plain(PalErrorKind::Io, format!("PnP 裝置列舉失敗：CONFIGRET={status}")));
+                }
+                buffer.resize(buffer.len() * 2, 0);
+            }
+        })();
+        // SAFETY: 此呼叫釋放本函式取得的唯一載入參考，函式指標不再使用。
+        unsafe { FreeLibrary(module); }
+        result
+    }
+
     fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
         let handle = match open_key(key) {
             Ok(handle) => handle,
