@@ -292,3 +292,43 @@ fn i6_matcher_stop_budget_includes_wait_registration_stall() {
     assert!(latency >= Duration::from_secs(2) && latency <= Duration::from_secs(3), "I6：停止預算改變：{latency:?}");
     assert!(warning_rx.try_recv().unwrap().contains("2s"), "I6：停住的 worker 仍須回報既有 WARNING");
 }
+
+/// I4／I5／I6：關機兩階段各自喚醒；第二階段不得掩蓋第一階段漏通知。
+#[test]
+fn i5_i6_reaper_request_stop_and_allow_exit_wake_independently() {
+    struct Phases { parked: Sender<bool>, exited: Sender<()> }
+    impl ReaperCallback for Phases {
+        fn observe_command_wait(&self, stopping: bool, _: &Receiver<ReaperCmd>) {
+            self.parked.send(stopping).unwrap();
+        }
+        fn handle_cmd(&self, _: ReaperCmd, _: &ControlSender) -> usize { unreachable!("此測試不送指令"); }
+        fn handle_worker_stopped(&self, _: WorkerStoppedReceipt) { unreachable!("此測試沒有回條"); }
+    }
+    impl Drop for Phases {
+        fn drop(&mut self) { let _ = self.exited.send(()); }
+    }
+    // sender 保持存活；不得用斷線事件代替 request_stop／allow_exit 的通知。
+    let (_command, commands) = unbounded();
+    let (events, event_rx) = control_channel_unbounded();
+    let (parked, waits) = unbounded();
+    let (exited, exit) = bounded(1);
+    let mut reaper = ReaperThread::start(commands, event_rx, events, Arc::new(Phases { parked, exited }));
+    assert!(!recv(&waits), "停止之前應停放在正常模式");
+    let requested = Instant::now();
+    reaper.request_stop();
+    let stopping = waits.recv_timeout(GUARD);
+    let stop_latency = requested.elapsed();
+    let still_running = !reaper.is_finished_for_test() && exit.try_recv().is_err();
+    // 上一個 stopping 回報就在 select 註冊前；尚未開放退出，已再次停放。
+    let allowed = Instant::now();
+    reaper.allow_exit();
+    let exited = exit.recv_timeout(GUARD);
+    let exit_latency = allowed.elapsed();
+    // 紅燈先回收；只在觀測結束後呼叫 stop，不能靠 stop 的額外通知通過。
+    reaper.stop();
+    assert_eq!(stopping.expect("I5：request_stop 單獨發出後沒有喚醒"), true);
+    assert!(still_running, "I6：allow_exit 前不得退出");
+    assert!(stop_latency <= LATENCY, "I5：request_stop 喚醒過慢：{stop_latency:?}");
+    assert!(exited.is_ok(), "I5：allow_exit 單獨發出後沒有退出");
+    assert!(exit_latency <= LATENCY, "I5／I6：allow_exit 喚醒過慢：{exit_latency:?}");
+}
