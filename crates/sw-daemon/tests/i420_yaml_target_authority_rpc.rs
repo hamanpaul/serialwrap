@@ -130,7 +130,8 @@ fn i420_rpc_hotplugged_other_board_gets_no_target_credentials() {
     r.mgr.update_devices(&[]);
     r.wait_state("COM0", "DETACHED");
     r.mgr.update_devices(&[other_info()]);
-    // BC-34 H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
+    // BC-34 H1、J11：以原本一秒間隔的第二次掃描確認名稱穩定。
+    r.clock.advance(Duration::from_secs(1));
     r.mgr.update_devices(&[other_info()]);
     assert_other_board_isolated(&r, &other);
 }
@@ -154,7 +155,8 @@ fn i420_rpc_startup_other_board_gets_no_target_credentials() {
         serial.clone(),
         Vec::new(),
     );
-    // BC-34 H1：daemon 啟動時的初次掃描算第一次，這裡代替 watcher 的第一輪（第二次掃描）。
+    // BC-34 H1、J11：啟動時的初次掃描之後，推進原本一秒間隔再確認名稱穩定。
+    r.clock.advance(Duration::from_secs(1));
     r.mgr.update_devices(&[other_info()]);
     assert_other_board_isolated(&r, &other);
     r.mgr.update_devices(&[
