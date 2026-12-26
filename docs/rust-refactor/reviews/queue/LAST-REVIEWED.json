@@ -132,7 +132,7 @@
   "feature/329-release-keeps-pty": "8ea4bb0",
   "fix/415-gate-quiet": "16b30d2",
   "feature/v053-coverage-cli": "755ff1d",
-  "feature/v053-rx": "d0e0844",
+  "feature/v053-rx": "f12f9a8",
   "feature/v053-feat": "c053581",
   "feature/v053-docs": "2a61037",
   "feature/v053-idle": "50d8682"
