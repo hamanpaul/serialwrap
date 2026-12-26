@@ -19,7 +19,7 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 - 權限不足回 `USB_RESET_PERMISSION_DENIED`、結束碼 1，零寫入、不自行提權；只交給使用者完整的 `sudo <CLI 絕對路徑> --socket <目前 endpoint> device usb-reset --selector COM0`（原命令有 `--force` 才帶）。sudo 重新執行全部檢查，沒有直接寫 sysfs 的 shell 提示。
 - CLI 寫入後最多等 15 秒讓同一 by-id 重新列舉，再回報 `reenumerated`、`session_state`、`last_error`。只有 `TRANSPORT_STALL` 清除才說已恢復；否則回「已重置，session 尚未恢復」、`USB_RESET_NOT_RECOVERED`、非零結束及下一步。不主動 attach、不自動重置或重試。非 Linux（含 Windows）、非 USB、by-id 不在、sysfs 不可讀明確失敗。
 - 通知保存失敗由既有 actor tick 重試，沿用首次接收時的啟停決定；回條走立即回饋佇列，不阻塞 actor。`timeout_ms`／`cooldown_ms` 沿用 rule_set 的數字字串寫法。
-- 實體 USB、sudo 及真實重新列舉尚未驗證，維持 BLOCKED-OWNER；最後檢查到寫入間毫秒級換板列已知限制。通知不代表重置授權，不把未恢復或未驗證的結果改成 PASS。
+- 實體 USB、sudo 及真實重新列舉尚未在實機驗證；最後檢查到寫入間毫秒級換板列已知限制。通知不代表重置授權，不把未恢復或未驗證的結果改成 PASS。
 
 ## 目的
 定義 Agent 在 UART 任務中使用 `serialwrap` CLI 的觸發條件、操作順序與安全邊界，避免直接碰觸實體 UART 造成資料失真或多 writer 衝突。serialwrap daemon（`serialwrapd`）對每條 UART 維持**唯一 reader/writer**，所有 agent 與人類 minicom 共用同一仲裁視圖。
@@ -452,7 +452,15 @@ RX STALL（`TRANSPORT_STALL`）只表示疑似無 RX，與停止行程卡在核�
 
 systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 manager 範圍選取目標（含無參數 ExecStart），不依顯式 socket 推測另一個 daemon。停止前保留 PID 與建立時間，快照前後核對；PID 重用視為原行程已停止，無法證明身分則標未知。原生 Windows 沒有 proc 證據，維持明確降級。
 
-依 `docs/serialwrap-spec.md`「停止診斷與復原」先確認正確裝置；WSL USB/IP 才由 Windows 擁有者執行 usbipd detach／attach，確認重新列舉與舊 PID 退出後再啟動。必要時先保存工作再執行 `wsl --shutdown`，它會關閉所有 WSL 發行版。原生 Windows 不套用 Linux D state 判讀。真實 USB/IP 故障、硬體復原及 Windows 原生均未在本項實測（BLOCKED-OWNER）；不要把重置完成當作已恢復。
+依 `docs/serialwrap-spec.md`「停止診斷與復原」先確認正確裝置；WSL USB/IP 才由 Windows 擁有者執行 usbipd detach／attach，確認重新列舉與舊 PID 退出後再啟動。必要時先保存工作再執行 `wsl --shutdown`，它會關閉所有 WSL 發行版。原生 Windows 不套用 Linux D state 判讀。真實 USB/IP 故障、硬體復原及 Windows 原生尚未在實機驗證；不要把重置完成當作已恢復。
+
+## Windows USB 排除與 WSL 交接（Rust 0.5.3，issue 322）
+
+- Windows `config.yaml` 的 `windows.exclude_usb` 為清單，每筆可填 `vid_pid: "10c4:ea60"`、`serial`、`location`；同筆 AND、多筆 OR，值不分大小寫。空筆、未知鍵或錯誤型別整筆忽略並 WARNING；設定後重新啟動 Windows daemon。無設定沿用原有接管。 USB 反查先核對目前在場的 PnP instance，忽略離線歷史 PortName；在場清單不可讀時維持未知。doctor 與 daemon 共用含 serial_console 兩端的有效 COM 排除集合，登錄失敗仍揭露排除設定警告。
+- `session list` 的選填 `usb` 與 doctor 裝置項的 `usb_devices` 提供 VID:PID、instance 以對照 `usbipd list`。`usb_excluded` 為排除 COM，`usb_warnings` 為格式警告；`usb_unknown` 表示未知身分仍自動接管，不代表排除成功。非 Windows 不輸出這些欄位。位置比對登錄 LocationInformation，無序號的 CH340 不可依生成的 instance 當序號匹配。
+- 交給 WSL：Windows 先 `serialwrap device release --selector <Windows-session>`，新增排除並重新啟動 Windows daemon，再 `usbipd attach --wsl --busid <BUSID>`。已排除、沒有 session 時略過 release。
+- 還給 Windows：`usbipd detach --busid <BUSID>`，移除排除並重新啟動 Windows daemon，再對保留的 RELEASED session `serialwrap device attach --selector <Windows-session>`。全新裝置可自動接管。兩端的 session selector 不一定等於實體 COM。
+- 同一個 COM 號換成另一塊板（在場的 USB 裝置清單改變）時，下一次掃描就會重新辨識並套用規則；只有修改 `exclude_usb` 設定才須重新啟動 daemon。
 
 ## 錯誤碼與 last_error 處置目錄（自動產生；勿手改）
 

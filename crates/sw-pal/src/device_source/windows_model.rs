@@ -22,6 +22,11 @@ pub trait RegistryView: Send + Sync {
     fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>>;
     fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>>;
 
+    /// 目前在場的 PnP instance；不能以 Enum 歷史登錄列代替。無此能力時 USB 身分視為未知。
+    fn present_instances(&self) -> PalResult<Vec<String>> {
+        Err(registry_unsupported())
+    }
+
     /// 讀取目前使用者的 PATH；POSIX 替身預設不支援。
     fn user_path(&self) -> PalResult<Option<UserPathValue>> {
         Err(crate::traits::PalError::plain(

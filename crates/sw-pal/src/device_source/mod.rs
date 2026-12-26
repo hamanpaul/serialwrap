@@ -7,6 +7,7 @@ pub mod posix;
 pub mod usb_posix;
 pub mod windows;
 pub mod windows_model;
+pub mod windows_usb;
 #[cfg(windows)]
 pub mod windows_registry;
 

@@ -96,6 +96,7 @@ fn by_id_wins_over_by_path_for_same_tty_and_sorted_names() {
     assert_eq!(
         got[1].1,
         DeviceInfo {
+            usb: None,
             by_id: f.byid.join("usb-B").display().to_string(),
             real_path: std::fs::canonicalize(&f.tty).unwrap().display().to_string(),
             // 被去重的 by-path 連結記為別名（rulings v053 Y12）。
@@ -135,6 +136,7 @@ fn posix_scan_records_skipped_links_as_aliases() {
             (
                 path(byid.join("usb-A")),
                 DeviceInfo {
+                    usb: None,
                     by_id: path(byid.join("usb-A")),
                     real_path: path(std::fs::canonicalize(&tty0).unwrap()),
                     aliases: vec![
@@ -146,6 +148,7 @@ fn posix_scan_records_skipped_links_as_aliases() {
             (
                 path(byid.join("usb-B")),
                 DeviceInfo {
+                    usb: None,
                     by_id: path(byid.join("usb-B")),
                     real_path: path(std::fs::canonicalize(&tty1).unwrap()),
                     aliases: vec![path(bypath.join("pci-0:1.2"))],
@@ -238,6 +241,7 @@ fn native_device_factory_uses_selection_and_exact_allowlist() {
         by_id_dir: by_id.clone(),
         by_path_dir: by_path,
         exclude_coms: Vec::new(),
+        exclude_usb: Vec::new(),
         test_allowlist: Some(vec![allowed.clone()]),
     });
     let got = source.scan().unwrap();
@@ -247,6 +251,7 @@ fn native_device_factory_uses_selection_and_exact_allowlist() {
         vec![(
             allowed.clone(),
             DeviceInfo {
+                usb: None,
                 by_id: allowed.clone(),
                 real_path: std::fs::canonicalize(by_id.join("usb-A"))
                     .unwrap()
@@ -275,6 +280,7 @@ fn native_device_factory_prefers_by_id_for_shared_real_path() {
         by_id_dir: by_id.clone(),
         by_path_dir: by_path,
         exclude_coms: Vec::new(),
+        exclude_usb: Vec::new(),
         test_allowlist: None,
     });
 
@@ -385,6 +391,7 @@ fn windows_scan_maps_real_path() {
         vec![(
             "COM3".to_string(),
             DeviceInfo {
+                usb: None,
                 by_id: "COM3".into(),
                 real_path: r"\\.\COM3".into(),
                 aliases: Vec::new(),
@@ -483,6 +490,7 @@ fn native_windows_factory_applies_empty_allowlist() {
         by_id_dir: std::path::PathBuf::new(),
         by_path_dir: std::path::PathBuf::new(),
         exclude_coms: Vec::new(),
+        exclude_usb: Vec::new(),
         test_allowlist: Some(Vec::new()),
     });
 
@@ -543,6 +551,7 @@ fn watcher_diff_appends_changed_after_added_and_removed() {
         (
             k.to_string(),
             DeviceInfo {
+                usb: None,
                 by_id: k.into(),
                 real_path: r.into(),
                 aliases: Vec::new(),
@@ -576,6 +585,7 @@ fn watcher_diff_treats_alias_change_as_changed() {
         vec![(
             "/b/x".to_string(),
             DeviceInfo {
+                usb: None,
                 by_id: "/b/x".into(),
                 real_path: "/dev/ttyUSB0".into(),
                 aliases: aliases.iter().map(|a| a.to_string()).collect(),
@@ -624,6 +634,7 @@ fn dev(by_id: &str, real_path: &str) -> (String, DeviceInfo) {
     (
         by_id.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: by_id.to_string(),
             real_path: real_path.to_string(),
             aliases: Vec::new(),
@@ -745,6 +756,7 @@ fn watcher_reports_device_removed_after_initial_scan() {
             assert_eq!(
                 removed,
                 vec![DeviceInfo {
+                    usb: None,
                     by_id: A.into(),
                     real_path: TTY0.into(),
                     aliases: Vec::new(),
@@ -859,6 +871,7 @@ fn watcher_emits_delta_only_when_changed() {
             assert_eq!(
                 added,
                 vec![DeviceInfo {
+                    usb: None,
                     by_id: B.into(),
                     real_path: TTY1.into(),
                     aliases: Vec::new(),
@@ -867,6 +880,7 @@ fn watcher_emits_delta_only_when_changed() {
             assert_eq!(
                 removed,
                 vec![DeviceInfo {
+                    usb: None,
                     by_id: A.into(),
                     real_path: TTY0.into(),
                     aliases: Vec::new(),
@@ -921,6 +935,7 @@ fn watcher_delta_not_lost_when_consumer_rejects() {
     assert_eq!(
         first_state.0,
         vec![DeviceInfo {
+            usb: None,
             by_id: A.into(),
             real_path: TTY0.into(),
             aliases: Vec::new(),
@@ -1040,6 +1055,7 @@ fn watcher_stop_interrupts_full_event_queue() {
 fn watcher_poll_wait_uses_fake_clock_and_stop_interrupts_it() {
     let rounds = Arc::new(AtomicUsize::new(0));
     let clock = FakeClock::at(0, 0);
+    let waits = clock.subscribe_idle_waits();
     let (tx, rx) = crossbeam_channel::unbounded();
     let poll = Duration::from_secs(60);
     let handle = DeviceWatcher::start(
@@ -1050,24 +1066,18 @@ fn watcher_poll_wait_uses_fake_clock_and_stop_interrupts_it() {
     );
 
     assert!(matches!(rx.recv_timeout(WAIT).unwrap(), WatcherEvent::Tick));
-    wait_until("FakeClock 註冊第一個 watcher 等待", || {
-        clock.sleeps.lock().unwrap().len() >= 1
-    });
+    assert_eq!(waits.recv_timeout(WAIT).unwrap(), ("device-watcher", Some(poll)));
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(rounds.load(Ordering::SeqCst), 1, "假時鐘未前進時不得再次掃描");
 
     clock.advance(poll - Duration::from_millis(1));
-    wait_until("FakeClock 註冊剩餘 1 ms 等待", || {
-        clock.sleeps.lock().unwrap().len() >= 2
-    });
+    assert_eq!(waits.recv_timeout(WAIT).unwrap(), ("device-watcher", Some(Duration::from_millis(1))));
     assert_eq!(rounds.load(Ordering::SeqCst), 1, "期限前不得再次掃描");
 
     clock.advance(Duration::from_millis(1));
     assert!(matches!(rx.recv_timeout(WAIT).unwrap(), WatcherEvent::Tick));
     assert_eq!(rounds.load(Ordering::SeqCst), 2, "期限到達後應再掃描一次");
-    wait_until("FakeClock 註冊下一輪 watcher 等待", || {
-        clock.sleeps.lock().unwrap().len() >= 3
-    });
+    assert_eq!(waits.recv_timeout(WAIT).unwrap(), ("device-watcher", Some(poll)));
 
     let started = Instant::now();
     handle.stop();

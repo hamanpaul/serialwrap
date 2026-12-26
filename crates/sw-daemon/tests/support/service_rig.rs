@@ -1497,6 +1497,7 @@ impl ServiceRig {
             snapshot.push((
                 by_id.clone(),
                 DeviceInfo {
+                    usb: None,
                     by_id: by_id.clone(),
                     real_path: real.clone(),
                     aliases: Vec::new(),
@@ -2087,6 +2088,7 @@ impl ServiceRig {
             snapshot.push((
                 by_id.clone(),
                 DeviceInfo {
+                    usb: None,
                     by_id: by_id.clone(),
                     real_path: real.clone(),
                     aliases: Vec::new(),

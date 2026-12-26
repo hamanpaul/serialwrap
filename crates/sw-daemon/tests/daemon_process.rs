@@ -169,6 +169,7 @@ fn device(by_id: &str, real_path: &str) -> (String, DeviceInfo) {
     (
         by_id.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: by_id.to_string(),
             real_path: real_path.to_string(),
             aliases: Vec::new(),
@@ -2814,4 +2815,27 @@ fn windows_ctrl_parent() {
 
     run_event(ConsoleControlEvent::CtrlC, "CTRL_C_EVENT");
     run_event(ConsoleControlEvent::CtrlBreak, "CTRL_BREAK_EVENT");
+}
+
+/// R2／R5（V053-43a1987-2）：停止通知配置失敗必須正常收尾，不能留下 UDS 路徑。
+#[test]
+fn r2_r5_rpc_wake_startup_failure_leaves_no_listener() {
+    let env = isolated_env();
+    let platform = in_process_platform(&env.vars, Vec::new(), Fixture::None);
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = reached.clone();
+    let ordered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let order_observer = ordered.clone();
+    let socket = env.socket.clone();
+    sw_pal::rpc_transport::test_hooks::observe_creating_wake(Some(Box::new(move || {
+        observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        order_observer.store(socket.exists(), std::sync::atomic::Ordering::SeqCst);
+    })));
+    sw_pal::rpc_transport::test_hooks::fail_next_wake();
+    let rc = run_with_hooks(vec!["serialwrapd".into()], platform, DaemonHooks::default());
+    sw_pal::rpc_transport::test_hooks::observe_creating_wake(None);
+    assert!(reached.load(std::sync::atomic::Ordering::SeqCst), "J8：必須走到通知配置入口");
+    assert!(ordered.load(std::sync::atomic::Ordering::SeqCst), "J8：必須先綁正式 endpoint，再配置停止通知");
+    assert_eq!(rc, 1);
+    assert!(!env.socket.exists(), "通知配置失敗後不得留下已 bind 的 socket");
 }

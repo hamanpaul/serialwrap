@@ -1304,6 +1304,36 @@ fn alias_set_persists_but_not_applied_after_restart() {
 }
 
 #[test]
+fn alias_by_id_offline_persists_and_unassign_removes_row() {
+    let m = ManagerRig::templates_only();
+    let assigned = rpc(m.mgr.alias_assign("/s/by-id/offline", "bench", Some("shell")));
+    assert!(is_ok(&assigned), "{assigned:?}");
+    assert_eq!(s_of(&assigned, "alias").as_deref(), Some("bench"));
+    assert_eq!(s_of(&assigned, "device_by_id").as_deref(), Some("/s/by-id/offline"));
+
+    let restarted = m.restart();
+    let loaded = restarted.load_state_now();
+    let row = loaded.aliases.get("bench").expect("重啟後應保留 alias");
+    assert_eq!(row.get("device_by_id"), Some(&PyValue::from("/s/by-id/offline")));
+    assert_eq!(row.get("profile"), Some(&PyValue::from("shell")));
+
+    let spare = rpc(restarted.mgr.alias_assign("/s/by-id/spare", "spare", Some("shell")));
+    assert!(is_ok(&spare), "{spare:?}");
+    let mut expected = restarted.load_state_now().aliases;
+    assert!(expected.remove("bench").is_some());
+    assert!(expected.contains_key("spare"));
+    let removed = rpc(restarted.mgr.alias_unassign("bench"));
+    assert!(is_ok(&removed), "{removed:?}");
+    assert_eq!(s_of(&removed, "alias").as_deref(), Some("bench"));
+    assert_eq!(restarted.load_state_now().aliases, expected);
+    let missing = rpc(restarted.mgr.alias_unassign("bench"));
+    assert_eq!(missing, sw_proto::pydict! {
+        "ok" => false, "error_code" => "ALIAS_NOT_FOUND", "alias" => "bench"
+    });
+    assert_eq!(restarted.load_state_now().aliases, expected);
+}
+
+#[test]
 fn alias_unassign_saves_before_check() {
     let m = ManagerRig::single_target(SHELL_PROFILE).ready();
     let before = m.state_writes();
@@ -1654,6 +1684,7 @@ fn begin_shutdown_blocks_hotplug_open() {
     let snap = m.snapshot();
     let _ = m.mgr.watcher_sender().send(WatcherEvent::Delta {
         added: vec![DeviceInfo {
+            usb: None,
             by_id: "/s/by-id/usb-NEW".to_string(),
             real_path: new_real.to_string(),
             aliases: Vec::new(),
@@ -1702,6 +1733,7 @@ fn begin_shutdown_blocks_hotplug_open() {
     m2.add_device_at("/s/by-id/usb-A", real2);
     let _ = m2.mgr.watcher_sender().send(WatcherEvent::Delta {
         added: vec![DeviceInfo {
+            usb: None,
             by_id: "/s/by-id/usb-A".to_string(),
             real_path: real2.to_string(),
             aliases: Vec::new(),
@@ -1727,6 +1759,7 @@ fn shutdown_includes_inflight_attach() {
     install_shell_replies(&dev_new);
     let _ = m.mgr.watcher_sender().send(WatcherEvent::Delta {
         added: vec![DeviceInfo {
+            usb: None,
             by_id: "/s/by-id/usb-NEW".to_string(),
             real_path: new_real.to_string(),
             aliases: Vec::new(),
@@ -3139,6 +3172,7 @@ fn wp510_lifecycle_device_path_change_cancel_fail_close_keeps_placeholder_blocke
     m.mgr.update_devices(&[(
         BY_ID.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
             aliases: Vec::new(),
@@ -3205,6 +3239,7 @@ fn wp510_review4_failed_preopened_close_warns_with_by_id_and_error() {
     let changed = vec![(
         BY_ID.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
             aliases: Vec::new(),
@@ -3286,6 +3321,7 @@ fn wp510_review4_failed_late_handle_close_before_retirement_warns() {
     m.mgr.update_devices(&[(
         BY_ID.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
             aliases: Vec::new(),
@@ -3505,6 +3541,7 @@ fn wp510_tx_device_path_change_before_hotplug_probe_submit_sends_zero_tx() {
     let changed = vec![(
         BY_ID.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID.to_string(),
             real_path: format!("{real}-rebound"),
             aliases: Vec::new(),
@@ -4172,6 +4209,7 @@ fn wp510_b_handoff_invalidated_during_open_closes_handle() {
                 m.mgr.update_devices(&[(
                     BY_ID.to_string(),
                     DeviceInfo {
+                        usb: None,
                         by_id: BY_ID.to_string(),
                         real_path: CHANGED.to_string(),
                         aliases: Vec::new(),

@@ -50,7 +50,7 @@ fn seed(env: &IsolatedEnv, name: &str) {
 }
 
 fn board(id: &str, alias: &str, real: &str) -> (String, DeviceInfo) {
-    (id.into(), DeviceInfo { by_id: id.into(), real_path: real.into(), aliases: vec![alias.into()] })
+    (id.into(), DeviceInfo { usb: None, by_id: id.into(), real_path: real.into(), aliases: vec![alias.into()] })
 }
 
 /// 計數的是 DeviceSource::scan 本身；第一次可注入錯誤，其後回傳同一快照。

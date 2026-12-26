@@ -1596,19 +1596,16 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     });
     // issue 435 D5：沿用這一次初次掃描，在 RELEASED 列實體化前提供別名；rank、update 與 watcher baseline 共用它。
     let scan_warnings = std::cell::RefCell::new(Vec::new());
+    let (usb_rules, usb_warnings) = cfg.windows_exclude_usb();
+    for message in usb_warnings { warn(format!("WARNING: {message}")); }
     let mut src = (p.devices)(DeviceSelection {
         by_id_dir: PathBuf::from(&dirs.by_id_dir),
         by_path_dir: PathBuf::from(&dirs.by_path_dir),
-        exclude_coms: {
-            // D-12：com0com Console-side pair 永不被列舉成受管 UART。
-            let mut coms = cfg.windows_exclude_coms();
-            for port in serial_console_excludes(&cfg, &p.caps, &|m: String| scan_warnings.borrow_mut().push(m)) {
-                if !coms.contains(&port) {
-                    coms.push(port);
-                }
-            }
-            coms
-        },
+        exclude_coms: cfg.windows_device_excludes(p.caps.com0com_console,
+            &|m: String| scan_warnings.borrow_mut().push(m)),
+        exclude_usb: usb_rules.into_iter().map(|r| sw_pal::device_source::windows_usb::UsbExclusion {
+            vid_pid: r.vid_pid, serial: r.serial, location: r.location,
+        }).collect(),
         test_allowlist: allow.enabled.then(|| allow.coms.clone()),
     });
     hooks.trace(Stage::InitialScan);
@@ -1736,7 +1733,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     hooks.trace(Stage::BootstrapAttach);
     manager.bootstrap_attach(); // P1 DF-14：bootstrap 在 watcher.start 之前
     hooks.trace(Stage::WatcherStart);
-    let watcher = DeviceWatcher::start_with_baseline(src, WATCHER_POLL, manager.watcher_sender(), p.clock.clone(), initial);
+    let watcher = DeviceWatcher::start_with_maintenance(src, WATCHER_POLL, manager.watcher_sender(), p.clock.clone(), initial, Some(manager.watcher_maintenance()));
     let code_identity = load_code_identity(&p, &env, &paths);
     // P8 Task 10：bootstrap attach 與 watcher 啟動之後才開 `/dev/ttyMCU`（Python `service.start()` 尾端
     // `_flash_endpoint.start()`）；`caps.flash_endpoint=false` 回 `Ok(None)`。start 失敗（PTY／raw／link）→ exit 1
@@ -1775,8 +1772,14 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     svc.attach_flash(flash.0.clone());
     // P8 Task 14：flash sync-probe 與 RPC 分派共用 Service 的 admission 邊界（T9 裁決：sync-probe 的 ticket 屬本 Task）。
     flash_coord.set_admission(svc.admission().clone());
-    let listener = match p.rpc_listen.bind(&ep, &listen_options(&*p.env)) {
-        Ok(l) => l,
+    // J8：正式 endpoint 先保留，避免 Windows 通知的臨時埠占用指定 RPC 埠。
+    let (stop_accept, listener) = match p.rpc_listen.bind(&ep, &listen_options(&*p.env)).and_then(|listener| {
+        match RpcStopAccept::try_new() {
+            Ok(stop) => Ok((stop, listener)),
+            Err(error) => { listener.close(); Err(error) }
+        }
+    }) {
+        Ok(pair) => pair,
         Err(e) => {
             startup_error(&rpc_bind_error_with_windows_hint(
                 &e.py_message,
@@ -1795,7 +1798,6 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         }
     };
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
-    let stop_accept = RpcStopAccept::new();
     let service_handler: Arc<dyn RpcHandler> = Arc::new(ServiceHandler::new(
         svc.clone(),
         stop_tx,
@@ -3148,24 +3150,5 @@ mod tests {
 
 /// P6 D-12：`windows.serial_console` 的 console／peer 埠（只在 `caps.com0com_console` 時生效）。
 pub fn serial_console_excludes(cfg: &RuntimeConfig, caps: &Capabilities, warn: &dyn Fn(String)) -> Vec<String> {
-    let Some(parsed) = cfg.windows_serial_console() else {
-        return Vec::new();
-    };
-    if !caps.com0com_console {
-        warn("windows.serial_console 在此平台不支援，已忽略".to_string());
-        return Vec::new();
-    }
-    let Ok(map) = parsed else {
-        warn("windows.serial_console 格式不符（須為 <by_id>: {console_port, peer_port} 的 mapping），已忽略".to_string());
-        return Vec::new();
-    };
-    let mut out: Vec<String> = Vec::new();
-    for pair in map.0.values() {
-        for port in [&pair.console_port, &pair.peer_port] {
-            if !out.contains(port) {
-                out.push(port.clone());
-            }
-        }
-    }
-    out
+    cfg.windows_console_excludes(caps.com0com_console, warn)
 }

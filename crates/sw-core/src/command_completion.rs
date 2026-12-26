@@ -1573,35 +1573,8 @@ fn regex_tail_prompt_candidate_range(
 
 /// 判斷 echo 後的 snapshot 是否含 prompt 樣式尾行或符號 suffix。
 fn echo_tail_prompt_candidate_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
-    if let Some(candidate) = regex_tail_prompt_candidate_range(cleaned, prompt) {
-        return Some(candidate.line);
-    }
-
-    let len = cleaned.chars().count();
-    let line_start = cleaned
-        .chars()
-        .enumerate()
-        .filter_map(|(index, ch)| (ch == '\n').then_some(index + 1))
-        .last()
-        .unwrap_or(0);
-    let tail = char_slice(cleaned, line_start..len);
-    let matched = prompt.search(&tail)?;
-    if matched.start == 0 || matched.end != tail.chars().count() {
-        return None;
-    }
-
-    let suffix = char_slice(&tail, matched.start..matched.end);
-    if !prompt_is_symbol_only(&suffix) {
-        return None;
-    }
-    let prefix = char_slice(&tail, 0..matched.start);
-    if prefix.contains(['\0', '\r', '\n'])
-        || prefix.trim_end().ends_with('=')
-    {
-        return None;
-    }
-
-    Some(line_start + matched.start..len)
+    // helper 已接受所有非零長度 match；未命中或零長 match 的符號 suffix 必為空。
+    regex_tail_prompt_candidate_range(cleaned, prompt).map(|candidate| candidate.line)
 }
 
 /// 僅當同行候選足以安全裁切時回傳完成邊界；含英數前綴的候選保留為不確定。
@@ -3856,5 +3829,33 @@ mod tests {
                 "（整個視窗判定, 篩選）：{pattern} evidence={evidence:?} prefix={prefix:?} 結尾={ending:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod coverage_prompt_ranges {
+    use super::*;
+    use sw_proto::pyre::{compile, PyFlags};
+
+    #[test]
+    fn coverage_echo_tail_zero_width_and_absent_prompts_are_rejected() {
+        for (text, pattern) in [
+            ("", "^"),
+            ("輸出\n尾行", "^"),
+            ("輸出\n尾行", "$"),
+            ("尾行", "NO_MATCH"),
+        ] {
+            let prompt = compile(pattern, PyFlags(0)).unwrap();
+            assert_eq!(
+                echo_tail_prompt_candidate_range(text, &prompt),
+                None,
+                "零長或未命中不可誤當 prompt：{pattern}"
+            );
+        }
+        let prompt = compile("# $", PyFlags(0)).unwrap();
+        assert_eq!(
+            echo_tail_prompt_candidate_range("輸出\n主機# ", &prompt),
+            Some(3..7)
+        );
     }
 }

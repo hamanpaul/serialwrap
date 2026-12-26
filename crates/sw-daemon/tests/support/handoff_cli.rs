@@ -501,7 +501,7 @@ fn repository_root() -> PathBuf {
 // 最多 3 次，每次重試皆印出原因；凡逾時前已有任何輸出、無法證明輸出為空，或任何非逾時失敗，一律立即失敗。
 // 不經過會丟棄逾時前輸出的 `SysEnv::run` / `CapturedOutput::TimedOut`，由唯讀探測端直接保留逾時與兩條管線狀態。
 const WIN_TASK_QUERY_MAX_ATTEMPTS: usize = 3;
-const WIN_TASK_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const WIN_TASK_QUERY_TIMEOUT: Duration = Duration::from_secs(30);  // 只防卡死；託管 runner 首次啟動 PowerShell 會超過 5 秒
 const PROBE_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// 測試交握閘門未成立時的額外等待上限（僅 [`run_probe_command_gated`] 使用）。
 const PROBE_GATE_HARD_CAP: Duration = Duration::from_secs(60);

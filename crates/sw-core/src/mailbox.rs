@@ -9,9 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use crossbeam_channel::Sender;
-#[cfg(feature = "test-fakes")]
-use crossbeam_channel::{bounded, Receiver};
+use crossbeam_channel::{bounded, Receiver, Sender};
 
 use crate::lane::{box_bounded, box_unbounded, gated, BoxReceiver, BoxSender, GatedReceiver, GatedSender};
 use sw_pal::traits::{Clock, HolderReport, PalError};
@@ -27,6 +25,21 @@ use crate::session_core::{FlashReject, FlashReply, ProbeGrant, ProbeId, SessionR
 use crate::tx_writer::{OpId, TxReport};
 use crate::uart_bridge::{IoWorker, RxShared};
 use crate::Mono;
+
+/// RX 排空期限的旗標與容量一通知；旗標在送通知前發布，避免檢查與停放間漏喚醒。
+#[derive(Debug)]
+pub struct DrainExpiry {
+    expired: AtomicBool,
+    changed: (Sender<()>, Receiver<()>),
+}
+impl DrainExpiry {
+    pub fn new() -> Self { Self { expired: AtomicBool::new(false), changed: bounded(1) } }
+    pub fn load(&self, order: std::sync::atomic::Ordering) -> bool { self.expired.load(order) }
+    pub fn store(&self, value: bool, order: std::sync::atomic::Ordering) {
+        self.expired.store(value, order);
+        if value { let _ = self.changed.0.try_send(()); }
+    }
+}
 
 /// RPC 回覆通道（容量 1；接收端已離開時丟棄）。
 pub type Reply = Sender<Result<PyDict, PyErr>>;
@@ -152,7 +165,7 @@ pub enum ControlEvent {
         epoch: u64,
         rx_seq: u64,
         reply: Sender<()>,
-        expired: Arc<AtomicBool>,
+        expired: Arc<DrainExpiry>,
     },
     WorkerStopped(WorkerStoppedReceipt),
     WorkerDrainTimeout {
@@ -582,7 +595,7 @@ impl Mailbox {
         self.data_tx.clone()
     }
 
-    /// `deadline` 以 `Mono` 表示；實作以不超過 50 ms 的接收輪詢並每次醒來重讀 clock。
+    /// `deadline` 以 `Mono` 表示；實作以訊息、時鐘通知與最早期限等待。
     /// `current_epoch` 用於丟棄舊 epoch 依賴。
     /// S2-PAR-wp510r R5：actor 結束前取出尚未處理的控制事件（不等待、不經依賴判定）。退休的 OD-63 佔位 actor 以此回覆已排入
     /// 的請求（SESSION_NOT_FOUND），不讓呼叫端等到逾時。
@@ -781,15 +794,21 @@ impl Mailbox {
                 }
             }
 
+            let full_backlog = self.pending_control.is_some()
+                && self.stash.len() >= crate::resources::MAILBOX_STASH_MAX
+                && self.deferred_control.len() >= self.deferred_control_cap;
+            // 有可取訊息時不配置等待訂閱；真的要停放時，仍先訂閱再讀時鐘。
+            let ready = !self.safety_rx.raw().is_empty() || !self.data_rx.raw().is_empty()
+                || (!full_backlog && !self.control_rx.raw().is_empty());
+            let changed = if ready { crossbeam_channel::never() } else { clock.subscribe_changes() };
             let now = clock.mono_ns();
             if deadline.is_some_and(|at| now >= at) {
                 return None;
             }
-            let poll = Duration::from_millis(50);
-            let wait = deadline
-                .map(|at| Duration::from_nanos(at.saturating_sub(now)).min(poll))
-                .unwrap_or(poll);
+            let wait = deadline.map(|at| Duration::from_nanos(at.saturating_sub(now)));
 
+            #[cfg(feature = "test-fakes")]
+            clock.observe_idle_wait("actor-mailbox", wait);
             let control_rx = if self.control_closed {
                 crossbeam_channel::never()
             } else {
@@ -805,20 +824,21 @@ impl Mailbox {
             } else {
                 self.data_rx.raw().clone()
             };
-            let full_backlog = self.pending_control.is_some()
-                && self.stash.len() >= crate::resources::MAILBOX_STASH_MAX
-                && self.deferred_control.len() >= self.deferred_control_cap;
             // 測試決定性（二）：以停放狀態等 lane 就緒（不取出），就緒後回到忙再由下方 select 立即取出。
             #[cfg(feature = "test-fakes")]
             let wait = settle_wait_lanes(
                 &safety_rx,
                 &data_rx,
                 (!full_backlog).then_some(&control_rx),
-                self.drain_barrier_expiry_for_test(),
+                self.head_drain_expiry().into_iter().collect(),
                 &self.settle_wake,
+                &changed,
                 deadline,
                 wait,
             );
+            let expiry = self.head_drain_expiry().map(|flag| flag.changed.1.clone())
+                .unwrap_or_else(crossbeam_channel::never);
+            let timeout = wait.map(crossbeam_channel::after).unwrap_or_else(crossbeam_channel::never);
             if full_backlog {
                 #[cfg(feature = "test-fakes")]
                 if !self.full_backlog_notified {
@@ -863,7 +883,9 @@ impl Mailbox {
                             if self.control_closed && self.safety_closed { return None; }
                         }
                     },
-                    default(wait) => {}
+                    recv(expiry) -> _ => {},
+                    recv(changed) -> _ => {},
+                    recv(timeout) -> _ => {}
                 }
             } else {
                 crossbeam_channel::select_biased! {
@@ -946,7 +968,9 @@ impl Mailbox {
                             }
                         }
                     },
-                    default(wait) => {}
+                    recv(expiry) -> _ => {},
+                    recv(changed) -> _ => {},
+                    recv(timeout) -> _ => {}
                 }
             }
         }
@@ -989,17 +1013,14 @@ impl Mailbox {
                 .iter()
                 .any(|ev| dependency_epoch(ev) == Some(epoch))
     }
-    /// 測試決定性（二）：等待中的 drain barrier 逾時旗標（由其他執行緒設定；設定後 actor 需要重新判定）。
-    #[cfg(feature = "test-fakes")]
-    fn drain_barrier_expiry_for_test(&self) -> Vec<Arc<AtomicBool>> {
-        self.drain_barriers
-            .iter()
-            .filter_map(|ev| match &**ev {
-                ControlEvent::DrainDataBarrier { expired, .. } => Some(Arc::clone(expired)),
-                _ => None,
-            })
-            .collect()
+    /// J18：正式等待與靜止判定共用隊首屏障，後續屏障不得提前叫醒信箱。
+    fn head_drain_expiry(&self) -> Option<Arc<DrainExpiry>> {
+        self.drain_barriers.front().and_then(|ev| match &**ev {
+            ControlEvent::DrainDataBarrier { expired, .. } => Some(Arc::clone(expired)),
+            _ => None,
+        })
     }
+
 }
 
 /// 測試決定性（二）：actor 在 mailbox 阻塞等待前停放；期限＝最近的 timer／tick，述詞＝任一 lane 非空或 drain
@@ -1010,16 +1031,18 @@ fn settle_wait_lanes(
     safety: &Receiver<Box<ControlEvent>>,
     data: &Receiver<DataEvent>,
     control: Option<&Receiver<Box<ControlEvent>>>,
-    expiry: Vec<Arc<AtomicBool>>,
+    expiry: Vec<Arc<DrainExpiry>>,
     wake: &(Sender<()>, Receiver<()>),
+    changed: &Receiver<()>,
     deadline: Option<Mono>,
-    wait: Duration,
-) -> Duration {
+    wait: Option<Duration>,
+) -> Option<Duration> {
     use sw_pal::fakes::settle::{bound, park, ParkSpec};
     if !bound() {
         return wait;
     }
     let (s, d, c) = (safety.clone(), data.clone(), control.cloned());
+    let expiry_changed: Vec<_> = expiry.iter().map(|flag| flag.changed.1.clone()).collect();
     let mut spec = ParkSpec::new("actor mailbox").pending(move || {
         !s.is_empty()
             || !d.is_empty()
@@ -1042,11 +1065,13 @@ fn settle_wait_lanes(
         select.recv(control);
     }
     select.recv(&wake.1);
-    let _ = select.ready_timeout(wait);
+    select.recv(changed);
+    for changed in &expiry_changed { select.recv(changed); }
+    match wait { Some(wait) => { let _ = select.ready_timeout(wait); }, None => { select.ready(); } }
     drop(park);
     // 戳記只用來提前醒來；醒來後由呼叫端重新判定期限。
     let _ = wake.1.try_recv();
-    Duration::ZERO
+    Some(Duration::ZERO)
 }
 
 /// lane 事件的去處（[`Mailbox::lane_kind`]）。
@@ -1098,4 +1123,98 @@ fn dependency_ready(ev: &ControlEvent, processed: (u64, u64), current_epoch: Opt
 
 fn dependency_waits(ev: &ControlEvent, processed: (u64, u64), current_epoch: Option<u64>) -> bool {
     dependency(ev).is_some() && !dependency_ready(ev, processed, current_epoch)
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod idle_deadline_tests {
+    use super::*;
+    use sw_pal::fakes::clock::FakeClock;
+    const GUARD: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn j18_only_head_barrier_can_wake_settle_or_native_wait() {
+        use sw_pal::fakes::settle::SettleTracker;
+        for tracked in [false, true] {
+            let tracker = SettleTracker::new();
+            let unit = tracker.unit("J18 信箱");
+            let clock = FakeClock::at(0, 0);
+            let waits = clock.subscribe_idle_waits();
+            let mut mailbox = Mailbox::new(4, 4);
+            let safety = mailbox.safety_sender();
+            let flags: Vec<_> = (0..2).map(|_| Arc::new(DrainExpiry::new())).collect();
+            for (i, flag) in flags.iter().enumerate() {
+                let (reply, _rx) = crossbeam_channel::bounded(1);
+                mailbox.drain_barriers.push_back(Box::new(ControlEvent::DrainDataBarrier {
+                    epoch: 1, rx_seq: i as u64 + 1, reply, expired: flag.clone(),
+                }));
+            }
+            let (done, finished) = crossbeam_channel::bounded(2);
+            let actor = std::thread::spawn(move || {
+                let _bound = tracked.then(|| unit.bind());
+                for _ in 0..2 {
+                    let item = mailbox.recv_next((1, 0), Some(1), None, &*clock);
+                    done.send(match item {
+                        Some(MailboxItem::Control(ControlEvent::DrainDataBarrier { rx_seq, .. })) => rx_seq,
+                        _ => 0,
+                    }).unwrap();
+                }
+            });
+            waits.recv_timeout(GUARD).unwrap();
+            flags[1].store(true, std::sync::atomic::Ordering::Release);
+            let extra = waits.recv_timeout(Duration::from_millis(100));
+            let settled = !tracked || (extra.is_err() && tracker.wait_settled(&|| 0, Duration::from_millis(100)).is_ok());
+            let premature = finished.try_recv();
+            flags[0].store(true, std::sync::atomic::Ordering::Release);
+            let first = finished.recv_timeout(GUARD).unwrap();
+            let second = finished.recv_timeout(GUARD).unwrap();
+            actor.join().unwrap();
+            drop(safety);
+            assert!(extra.is_err(), "J18：不得訂閱非隊首屏障 tracked={tracked}");
+            assert!(settled, "J18：非隊首到期後仍須能靜止");
+            assert!(premature.is_err());
+            assert_eq!((first, second), (1, 2));
+        }
+    }
+
+    // J9：同一等待入口接收 actor 已選好的最早期限；假時鐘到期即返回。
+    fn deadline(name: &str, ns: u64) {
+        let clock = FakeClock::at(0, 0);
+        let waits = clock.subscribe_idle_waits();
+        let c = clock.clone();
+        let (done, rx) = crossbeam_channel::bounded(1);
+        let mut mailbox = Mailbox::new(4, 4);
+        let control = mailbox.control_sender();
+        let j = std::thread::spawn(move || {
+            done.send(mailbox.recv_next((0, 0), None, Some(ns), &*c).is_none()).unwrap();
+        });
+        let (_, timeout) = waits.recv_timeout(GUARD).unwrap();
+        clock.advance(Duration::from_nanos(ns));
+        assert!(rx.recv_timeout(GUARD).unwrap(), "{name} 到期必須返回");
+        j.join().unwrap();
+        drop(control);
+        assert_eq!(timeout, Some(Duration::from_nanos(ns)), "{name} 不可切成 50 ms");
+    }
+    #[test]
+    fn j9_login_deadline() { deadline("登入", 9_000_000_000); }
+    #[test]
+    fn j9_quiet_deadline() { deadline("靜置", 200_000_000); }
+    #[test]
+    fn j9_lease_deadline() { deadline("lease", 3_000_000_000); }
+    #[test]
+    fn j9_stop_budget_deadline() { deadline("停止", 2_000_000_000); }
+    #[test]
+    fn j9_tick_deadline_is_unchanged() { deadline("Tick", 1_000_000_000); }
+    #[test]
+    fn j9_mailbox_without_deadline_waits_only_for_message() {
+        let clock = FakeClock::at(0, 0);
+        let waits = clock.subscribe_idle_waits();
+        let c = clock.clone();
+        let mut mailbox = Mailbox::new(4, 4);
+        let control = mailbox.control_sender();
+        let j = std::thread::spawn(move || mailbox.recv_next((0, 0), None, None, &*c).is_some());
+        let (_, timeout) = waits.recv_timeout(GUARD).unwrap();
+        control.send(ControlEvent::Tick).unwrap();
+        assert!(j.join().unwrap());
+        assert_eq!(timeout, None, "J9：沒有期限不可定時醒來");
+    }
 }

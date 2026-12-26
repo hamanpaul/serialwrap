@@ -350,7 +350,7 @@ fn test_reaper_drain_data_barrier_not_confirmed_and_expires() {
     );
 
     let (reply, ack) = bounded(1);
-    let expired = Arc::new(AtomicBool::new(false));
+    let expired = Arc::new(sw_core::mailbox::DrainExpiry::new());
 
     // 發送 DrainDataBarrier 給回收者
     reaper_event_tx.send(ControlEvent::DrainDataBarrier {
@@ -3523,7 +3523,7 @@ fn dr2_online(m: &ManagerRig) -> Vec<(String, sw_pal::traits::DeviceInfo)> {
     if !snapshot.iter().any(|(k, _)| k == DR7_BY_ID) {
         snapshot.push((
             DR7_BY_ID.to_string(),
-            sw_pal::traits::DeviceInfo { by_id: DR7_BY_ID.to_string(), real_path: DR7_REAL.to_string(), aliases: Vec::new() },
+            sw_pal::traits::DeviceInfo { usb: None, by_id: DR7_BY_ID.to_string(), real_path: DR7_REAL.to_string(), aliases: Vec::new() },
         ));
     }
     snapshot

@@ -9,6 +9,11 @@ pub mod posix;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(feature = "test-fakes")]
+pub mod test_hooks;
+mod wake;
+pub use wake::RpcWake;
+
 use crate::traits::{PalError, PalErrorKind, PalResult};
 use std::time::Duration;
 
@@ -84,6 +89,15 @@ impl crate::traits::RpcListenerFactory for NativeRpcListenerFactory {
             listener_windows::bind(ep, opts)
         }
     }
+}
+
+/// 測試保留 OS 配發的動態埠，直接交給正式 RPC 後端，避免放掉再綁定的競態。
+#[cfg(feature = "test-fakes")]
+pub fn from_bound_tcp_for_test(listener: std::net::TcpListener) -> PalResult<Box<dyn crate::traits::RpcListener>> {
+    #[cfg(unix)]
+    { listener_posix::from_bound_tcp(listener) }
+    #[cfg(windows)]
+    { listener_windows::from_bound_tcp(listener) }
 }
 
 /// 以目前平台的 RPC listener 暫時探測 loopback TCP 位址與埠是否可 bind。

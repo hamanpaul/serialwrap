@@ -219,6 +219,8 @@ enum FloodDelivery {
     /// 按鍵照常入列（`enqueued_bytes > 0`），但裝置端丟棄洪流 byte、不記入 TX：
     /// 模擬「已入列、未送抵 UART」，證明取樣以送達為準而非以入列為準。
     DropAtUart,
+    /// 固定扣住第一筆 TX，直到控制要求與洪流都停止才放行。
+    HoldUntilLoadStops,
 }
 
 fn run_console_input_flood_probe(rounds: usize, include_saturated_check: bool) -> FloodControlObservation {
@@ -232,6 +234,12 @@ fn run_console_input_flood_probe_with(
 ) -> FloodControlObservation {
     let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let c1 = rig.attach_pty_console("c1");
+    let instrumented = is_coverage_instrumented();
+    // 插樁只縮小每個事件搬運的位元組數；仍透過真正的 hub→mailbox→TX，容量與判準不變。
+    let chunk_bytes = if instrumented { 8 } else { 8192 };
+    if instrumented {
+        c1.set_read_limit(chunk_bytes);
+    }
     let hub_status = rig.hub_status();
     let probe = rig.actor_probe();
     let req_before = probe.entries("Request").len();
@@ -241,6 +249,10 @@ fn run_console_input_flood_probe_with(
         rig.dev.drop_tx_byte(Some(FLOOD_PAYLOAD_BYTE));
     }
 
+    if delivery == FloodDelivery::HoldUntilLoadStops {
+        rig.dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+    }
+
     let stop = Arc::new(AtomicBool::new(false));
     let flood_chunks = Arc::new(AtomicU64::new(0));
     let flood = {
@@ -248,8 +260,8 @@ fn run_console_input_flood_probe_with(
         let stop = stop.clone();
         let flood_chunks = flood_chunks.clone();
         std::thread::spawn(move || {
-            // 約 1 MiB/s：每 8 ms 8 KiB
-            let chunk = vec![FLOOD_PAYLOAD_BYTE; 8192];
+            // 一般模式約 1 MiB/s；插樁模式以相同週期送出較小批次。
+            let chunk = vec![FLOOD_PAYLOAD_BYTE; chunk_bytes];
             while !stop.load(Ordering::Relaxed) {
                 if delivery != FloodDelivery::DropKeystrokes {
                     c1.push_input(&chunk);
@@ -267,34 +279,75 @@ fn run_console_input_flood_probe_with(
     let mut max_hub_pending = 0u64;
     let mut max_tx_in_flight = 0u64;
 
-    for _ in 0..rounds {
-        let t = Instant::now();
-        let rx = rig.request_async(SessionRequest::GetState);
-        match rx.recv_timeout(CONTROL_FLOOD_REPLY_TIMEOUT) {
-            Ok(Ok(resp)) => {
-                let state = resp
-                    .get("session")
-                    .and_then(|v| match v {
-                        PyValue::Dict(d) => d.get("state").and_then(PyValue::as_str),
-                        _ => None,
-                    });
-                assert_eq!(state, Some("READY"), "洪流期間 GetState 回應狀態須為 READY：{resp:?}");
-                lat.push(t.elapsed());
-                responded += 1;
+    let mut requests = 0;
+    let flood_tx_bytes = std::thread::scope(|scope| {
+        // 插樁時，獨立的控制產生器須等 UART 取樣完成才停止，避免最後一筆回覆後才排空也過關。
+        struct StopLoad<'a>(&'a AtomicBool);
+        impl Drop for StopLoad<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+        }
+        let _stop_on_unwind = StopLoad(&stop);
+        let keep_controls = instrumented.then(|| scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                let response = rig.request_async(SessionRequest::GetState)
+                    .recv_timeout(CONTROL_FLOOD_REPLY_TIMEOUT)
+                    .expect("持續控制負載必須回覆").expect("持續控制負載不得回錯");
+                let state = response.get("session").and_then(|v| match v {
+                    PyValue::Dict(d) => d.get("state").and_then(PyValue::as_str),
+                    _ => None,
+                });
+                assert_eq!(state, Some("READY"));
+                std::thread::sleep(Duration::from_millis(10));
             }
-            Ok(Err(err)) => panic!("洪流期間 GetState 回傳錯誤：{err:?}"),
-            Err(_) => {
-                timed_out += 1;
+        }));
+        let progress_deadline = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+        while requests < rounds
+            || (instrumented && delivery == FloodDelivery::Deliver
+                && count_flood_payload_bytes(&rig.dev.tx_since(tx_before_flood)) == 0
+                && Instant::now() < progress_deadline)
+        {
+            requests += 1;
+            let t = Instant::now();
+            let rx = rig.request_async(SessionRequest::GetState);
+            match rx.recv_timeout(CONTROL_FLOOD_REPLY_TIMEOUT) {
+                Ok(Ok(resp)) => {
+                    let state = resp
+                        .get("session")
+                        .and_then(|v| match v {
+                            PyValue::Dict(d) => d.get("state").and_then(PyValue::as_str),
+                            _ => None,
+                        });
+                    assert_eq!(state, Some("READY"), "洪流期間 GetState 回應狀態須為 READY：{resp:?}");
+                    lat.push(t.elapsed());
+                    responded += 1;
+                }
+                Ok(Err(err)) => panic!("洪流期間 GetState 回傳錯誤：{err:?}"),
+                Err(_) => {
+                    timed_out += 1;
+                }
+            }
+            max_data_backlog = max_data_backlog.max(rig.data_backlog());
+            max_hub_pending = max_hub_pending.max(hub_status.pending.load(Ordering::Acquire));
+            max_tx_in_flight = max_tx_in_flight.max(hub_status.human_tx_pump_in_flight.load(Ordering::Acquire));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 必須在產生器與控制負載結束前取樣；結束後排空的資料不能證明競爭期間有進展。
+        let flood_tx_bytes = count_flood_payload_bytes(&rig.dev.tx_since(tx_before_flood));
+        stop.store(true, Ordering::Relaxed);
+        if delivery == FloodDelivery::HoldUntilLoadStops {
+            // 負對照：負載一停就放行，而且等 UART 真的收到才往下走。取樣若被移到停止之後，這裡必定讀到正值而轉紅。
+            rig.dev.release_pause();
+            let deadline = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+            while count_flood_payload_bytes(&rig.dev.tx_since(tx_before_flood)) == 0 {
+                assert!(Instant::now() < deadline, "負對照放行後 UART 必須收到 payload");
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
-        max_data_backlog = max_data_backlog.max(rig.data_backlog());
-        max_hub_pending = max_hub_pending.max(hub_status.pending.load(Ordering::Acquire));
-        max_tx_in_flight = max_tx_in_flight.max(hub_status.human_tx_pump_in_flight.load(Ordering::Acquire));
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    stop.store(true, Ordering::Relaxed);
-    flood.join().unwrap();
+        flood.join().unwrap();
+        if let Some(controls) = keep_controls { controls.join().unwrap(); }
+        flood_tx_bytes
+    });
 
     let entries = probe.entries("Request");
     let flood_entries = &entries[req_before.min(entries.len())..];
@@ -309,8 +362,6 @@ fn run_console_input_flood_probe_with(
         .max()
         .unwrap_or(0);
     let enqueued_bytes = hub_status.console_input_bytes_enqueued.load(Ordering::Acquire);
-    let tx_after_flood = rig.dev.tx_since(tx_before_flood);
-    let flood_tx_bytes = count_flood_payload_bytes(&tx_after_flood);
 
     // T9 量測模式：暫停 actor 後灌入超過 data lane＋hub pending 總和的洪流，確定性驗證：
     // (1) ConsoleHub 在 pending 達 CONSOLE_HUB_PENDING_EVENTS 時暫停讀取（不超限）；
@@ -323,9 +374,9 @@ fn run_console_input_flood_probe_with(
             .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
             .expect("actor 須於安全網內進入 Request 暫停點");
 
-        // 每次 ConsoleHub 最多讀 8192 bytes；推入足夠填滿 1024（data lane）＋64（hub pending）＋32（超額）塊。
+        // 以替身每次 read 的批次推入足夠填滿 1024（data lane）＋64（hub pending）＋32（超額）塊。
         let burst_chunks = MAILBOX_DATA_CHUNKS_CAP + CONSOLE_HUB_PENDING_EVENTS + 32;
-        c1.push_input(&vec![b'g'; 8192 * burst_chunks]);
+        c1.push_input(&vec![b'g'; chunk_bytes * burst_chunks]);
 
         // V053-e4151c9-6：data == CAP、pending == CAP 與之後 hub 至少再跑完兩輪皆為必須完成的交握，
         // 任一項逾時即以精確計數記錄並於判定端失敗，絕不以尚未完成的快照判過。
@@ -393,7 +444,7 @@ fn run_console_input_flood_probe_with(
 
     FloodControlObservation {
         latencies: lat,
-        expected_requests: rounds,
+        expected_requests: requests,
         responded_requests: responded,
         timed_out_requests: timed_out,
         max_data_while_waiting,
@@ -994,4 +1045,16 @@ fn console_input_flood_uninstrumented_enforces_ms_threshold() {
         evaluate_flood_control_verdict(&bad_sat_timeout_loops, true, Duration::ZERO).is_err(),
         "B-6：hub 未在達上限後至少完成 2 輪不得判過"
     );
+}
+
+/// 負對照：負載結束後才完成的 TX 不得算成負載期間有進展。
+#[test]
+fn coverage_flood_rejects_tx_only_after_load_stops() {
+    let _serial = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let obs = run_console_input_flood_probe_with(10, false, FloodDelivery::HoldUntilLoadStops);
+    assert!(obs.enqueued_bytes > 0, "負對照必須真的入列");
+    assert_eq!(obs.flood_tx_bytes, 0, "取樣不得包含負載結束後的 TX");
+    let err = evaluate_flood_control_verdict(&obs, true, Duration::ZERO)
+        .expect_err("負載結束後才放行的 TX 必須被拒絕");
+    assert!(err.contains("已入列但未實際送達"), "{err}");
 }

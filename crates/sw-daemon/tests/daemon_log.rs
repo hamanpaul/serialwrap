@@ -124,6 +124,7 @@ targets:
     let snapshot = vec![(
         TARGET_BY_ID.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: TARGET_BY_ID.to_string(),
             real_path: real_path.to_string(),
             aliases: Vec::new(),

@@ -294,6 +294,8 @@ impl SessionManager {
         }
         let status = next.status();
         *lock(&shared.catalog) = Arc::new(next);
+        // 宣告換了，裝置監看的下一次期限要跟著重算。
+        let _ = shared.watcher_changed.0.try_send(());
         let mut result = pydict! { "ok" => true };
         for (key, value) in status.0.iter() {
             result.insert(key, value.clone());

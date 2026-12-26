@@ -2008,6 +2008,8 @@ fn rotate_deferred_warning_rate_limited_and_tick_completes() {
     // Python：延遲中每 60 s 最多一筆告警；tick() 在無新寫入時完成延後輪替，並於新現行檔寫
     // `WAL_ROTATED_AFTER_DEFERRAL` META（archived_through_seq = 輪替前最後 seq）。
     let (w, fs, clock) = writer(ROTATE_200);
+    let maintenance = w.subscribe_maintenance();
+    assert!(!w.has_maintenance());
     let warnings = Arc::new(Mutex::new(Vec::<String>::new()));
     {
         let warnings = warnings.clone();
@@ -2025,12 +2027,16 @@ fn rotate_deferred_warning_rate_limited_and_tick_completes() {
         ws.lock().unwrap().iter().filter(|m| m.contains("WAL 輪替失敗")).count()
     };
     assert_eq!(count(&warnings), 2);
+    assert!(w.has_maintenance());
+    assert!(maintenance.try_recv().is_ok(), "J11：新增待輪替工作必須喚醒 watcher");
     clock.advance(Duration::from_secs(61));
     assert!(w.tick(), "第 6 次（tick 驅動）仍失敗");
     assert_eq!(count(&warnings), 3, "延遲中滿 60 s 再告警一筆");
     let last_seq = w.current_seq();
     clock.advance(Duration::from_millis(1001));
     assert!(!w.tick(), "rename 不再失敗：tick 完成輪替");
+    assert!(!w.has_maintenance());
+    assert!(maintenance.try_recv().is_ok(), "J11：完成待輪替工作後移除期限");
     assert_eq!(rotate_counts(&w), (6, 1, 0));
     let text = read_text(&fs, WAL);
     let rows = dict_lines(&text);

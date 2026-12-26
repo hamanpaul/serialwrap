@@ -2,6 +2,7 @@
 
 pub mod bench_registry;
 pub mod config_types;
+pub mod config_usb;
 pub mod constants;
 pub mod digest;
 pub mod endpoint;

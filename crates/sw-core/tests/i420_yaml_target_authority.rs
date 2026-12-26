@@ -65,7 +65,13 @@ fn only(m: &ManagerRig, keep: &[&str]) {
         .into_iter()
         .filter(|(k, _)| keep.contains(&k.as_str()))
         .collect();
-    m.mgr.update_devices(&snap);
+    timed_scan(&m, &snap);
+}
+
+/// 模擬原本一秒一次的掃描。J11 改用時間，案例斷言維持原樣。
+fn timed_scan(m: &ManagerRig, snapshot: &[(String, DeviceInfo)]) {
+    m.clock.advance(Duration::from_secs(1));
+    m.mgr.update_devices(snapshot);
 }
 
 /// 等到 `by_id` 出現在某個 session 上，回傳其 COM。
@@ -120,7 +126,7 @@ fn restart(m: &ManagerRig) -> ManagerRig {
     m.clock.set_wall_us(RESTART_WALL_US);
     let r = m.restart();
     r.mgr.prepare_dynamic_rank(&r.device_keys());
-    r.mgr.update_devices(&r.snapshot());
+    timed_scan(&r, &r.snapshot());
     r.mgr.bootstrap_attach();
     r
 }
@@ -178,7 +184,7 @@ fn i420_y1_known_device_returns_to_its_session() {
     only(&m, &[]);
     m.wait_state("COM0", "DETACHED");
     keep_prompt(&m.device("/dev/ttyOLD"));
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     m.wait_state("COM0", "READY");
     assert!(m.serial.open_attempts("/dev/ttyOLD") > opens, "回原 session 要重新開埠");
     assert_eq!(s_of(&m.session("COM0"), "session_id").as_deref(), Some("t:COM0"));
@@ -237,7 +243,7 @@ fn i420_y3_hotplug_other_board_gets_next_free_com_and_original_returns() {
     );
     // 原板插回：仍是 COM0（測試台主裝置的 prompt 應答是一次性的，插回前改掛常駐應答）。
     keep_prompt(&m.device("/dev/ttyOLD"));
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     wait_until("usb-A 回到 COM0 READY", || {
         m.com_by_id().get(A).map(String::as_str) == Some("COM0")
             && m.state_of("COM0").as_deref() == Some("READY")
@@ -252,13 +258,13 @@ fn i420_y3_startup_with_only_other_board_then_restart_twice_is_stable() {
     let m = ManagerRig::with(&yaml_a(), LoadedState::default(), None);
     plug_shell(&m, B, "/dev/ttyB");
     m.mgr.prepare_dynamic_rank(&m.device_keys());
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     m.mgr.bootstrap_attach();
     // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     assert_eq!(wait_com(&m, B), "COM1", "啟動時的 usb-B 不得占用 COM0：{:?}", sessions_view(&m));
     plug_shell(&m, A, "/dev/ttyA");
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     wait_until("usb-A 取得 COM0 READY", || {
         m.com_by_id().get(A).map(String::as_str) == Some("COM0")
             && m.state_of("COM0").as_deref() == Some("READY")
@@ -287,9 +293,9 @@ fn i420_y3_by_path_declaration_is_not_taken() {
     ]);
     let m = ManagerRig::with(&yaml, LoadedState::default(), None);
     plug_shell(&m, B, "/dev/ttyB");
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     assert_eq!(wait_com(&m, B), "COM1", "{:?}", sessions_view(&m));
     assert_eq!(
         s_of(&session_at(&m, "COM0"), "device_by_id").as_deref(),
@@ -304,7 +310,7 @@ fn i420_y3_by_path_declaration_is_not_taken() {
 fn i420_y4_unknown_board_picks_dynamic_slot_not_yaml_target() {
     let m = ManagerRig::single_target(&yaml_a()).ready();
     plug_shell(&m, D, "/dev/ttyD");
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     assert_eq!(wait_com(&m, D), "COM1");
     m.wait_state("COM1", "READY");
     only(&m, &[]);
@@ -325,7 +331,7 @@ fn i420_y4_unknown_board_picks_dynamic_slot_not_yaml_target() {
 fn i420_y5_placeholder_target_still_auto_binds() {
     let m = ManagerRig::with(&yaml_placeholder(), LoadedState::default(), None);
     plug_shell(&m, N, "/dev/ttyN");
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     assert_eq!(wait_com(&m, N), "COM0");
     assert_eq!(
         s_of(&session_at(&m, "COM0"), "profile_source").as_deref(),
@@ -345,9 +351,9 @@ fn i420_y6_session_bound_target_offline_is_not_taken() {
     let r = m.mgr.bind("COM0", C).expect("bind 不應回 Err");
     assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
     plug_shell(&m, N, "/dev/ttyN");
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     assert_eq!(wait_com(&m, N), "COM1", "{:?}", sessions_view(&m));
     assert_eq!(s_of(&session_at(&m, "COM0"), "device_by_id").as_deref(), Some(C));
 }
@@ -360,7 +366,7 @@ fn i420_y6_placeholder_target_bound_by_session_bind_is_not_taken() {
     let r = m.mgr.bind("COM0", C).expect("bind 不應回 Err");
     assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
     plug_shell(&m, N, "/dev/ttyN");
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     assert_eq!(wait_com(&m, N), "COM1", "{:?}", sessions_view(&m));
     assert_eq!(s_of(&session_at(&m, "COM0"), "device_by_id").as_deref(), Some(C));
 }
@@ -371,7 +377,7 @@ fn i420_y6_placeholder_target_bound_by_session_bind_is_not_taken() {
 fn i420_y6_auto_bound_placeholder_target_keeps_its_board() {
     let m = ManagerRig::with(&yaml_placeholder(), LoadedState::default(), None);
     plug_shell(&m, N, "/dev/ttyN");
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     assert_eq!(wait_com(&m, N), "COM0");
     m.wait_state("COM0", "READY");
     only(&m, &[]);
@@ -380,7 +386,7 @@ fn i420_y6_auto_bound_placeholder_target_keeps_its_board() {
     only(&m, &[N2]);
     assert_eq!(wait_com(&m, N2), "COM1", "{:?}", sessions_view(&m));
     assert_eq!(s_of(&session_at(&m, "COM0"), "device_by_id").as_deref(), Some(N));
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     wait_until("usb-N 回到 COM0 READY", || {
         m.state_of("COM0").as_deref() == Some("READY")
     });
@@ -442,7 +448,7 @@ fn i420_y8_max_sessions_full_ignores_board_instead_of_yaml_slot() {
     let yaml = format!("defaults:\n  max_sessions: 2\n{}", yaml_a());
     let m = ManagerRig::single_target(&yaml).ready();
     plug_shell(&m, D, "/dev/ttyD");
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     assert_eq!(wait_com(&m, D), "COM1");
     only(&m, &[D]);
     m.wait_state("COM0", "DETACHED");
@@ -483,7 +489,7 @@ fn renamed_rig(yaml: &str, loaded: LoadedState) -> ManagerRig {
     let m = ManagerRig::with(yaml, loaded, None);
     m.add_device_at(X, "/dev/ttyX");
     m.mgr.prepare_dynamic_rank(&m.device_keys());
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     m.mgr.bootstrap_attach();
     std::thread::sleep(Duration::from_millis(300));
     m
@@ -753,7 +759,7 @@ fn i420_y11_device_declared_by_two_targets_is_unchanged() {
         "{com: COM1, profile: t, act_no: 2, alias: two, device_by_id: /s/by-id/usb-A}",
     ]);
     let m = ManagerRig::single_target(&yaml);
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     m.mgr.bootstrap_attach();
     m.wait_state("COM0", "READY");
     std::thread::sleep(Duration::from_millis(200));
@@ -1056,7 +1062,7 @@ mod y12 {
         plug_scanned(&m, &scan);
         start_scanned(&m, &scan);
         // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
-        m.mgr.update_devices(&scan);
+        timed_scan(&m, &scan);
         assert_eq!(wait_com(&m, &by_id_other), "COM1", "{:?}", sessions_view(&m));
         assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
         assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(declared.as_str()));
@@ -1401,6 +1407,7 @@ fn board(by_id: &str, aliases: &[&str], real: &str) -> (String, DeviceInfo) {
     (
         by_id.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: by_id.to_string(),
             real_path: real.to_string(),
             aliases: aliases.iter().map(|a| a.to_string()).collect(),
@@ -1449,8 +1456,8 @@ fn dynamic_com1_on_declared_board(m: &ManagerRig) -> sw_pal::fakes::serial::Fake
     let dev = shell_device(m, REAL_A);
     start_with(m, &[]);
     m.wait_state("COM0", "DETACHED");
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
     assert_eq!(wait_com(m, A), "COM1", "{:?}", sessions_view(m));
     m.wait_state("COM1", "READY");
     dev
@@ -1465,14 +1472,14 @@ fn i420_h1_by_id_first_then_late_by_path_goes_straight_to_declared_com() {
     start_with(&m, &[]);
     m.wait_state("COM0", "DETACHED");
     let workers = m.mgr.spawned_worker_count();
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
     assert_eq!(
         m.mgr.spawned_worker_count(),
         workers,
         "存在離線的宣告 target 時，未知裝置第一次掃描不得開始 attach：{:?}",
         sessions_view(&m)
     );
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     m.wait_state("COM0", "READY");
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
     assert_eq!(m.mgr.counts().0, 1, "不得出現動態 session：{:?}", sessions_view(&m));
@@ -1489,10 +1496,10 @@ fn i420_h1_by_path_first_then_by_id_stays_on_declared_com() {
     shell_device(&m, REAL_A);
     start_with(&m, &[]);
     m.wait_state("COM0", "DETACHED");
-    m.mgr.update_devices(&[board(DECL_P, &[], REAL_A)]);
+    timed_scan(&m, &[board(DECL_P, &[], REAL_A)]);
     m.wait_state("COM0", "READY");
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     assert_eq!(m.state_of("COM0").as_deref(), Some("READY"), "{:?}", sessions_view(&m));
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
     assert_eq!(m.mgr.counts().0, 1, "{:?}", sessions_view(&m));
@@ -1526,7 +1533,7 @@ fn i420_h1_startup_unknown_board_waits_exactly_one_more_scan() {
         "初次掃描後不得開始 attach：{:?}",
         sessions_view(&m)
     );
-    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    timed_scan(&m, &[board(B, &[], REAL_B)]);
     assert_eq!(wait_com(&m, B), "COM1", "{:?}", sessions_view(&m));
     m.wait_state("COM1", "READY");
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
@@ -1541,13 +1548,13 @@ fn i420_h1_session_bind_to_waiting_board_attaches_without_waiting() {
     shell_device(&m, REAL_B);
     start_with(&m, &[]);
     m.wait_state("COM0", "DETACHED");
-    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    timed_scan(&m, &[board(B, &[], REAL_B)]);
     assert_eq!(m.serial.open_attempts(REAL_B), 0, "第一次掃描仍在等待");
     let r = ok_reply(m.mgr.bind("COM0", B));
     assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
     m.wait_state("COM0", "READY");
-    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
-    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    timed_scan(&m, &[board(B, &[], REAL_B)]);
+    timed_scan(&m, &[board(B, &[], REAL_B)]);
     assert_eq!(m.state_of("COM0").as_deref(), Some("READY"), "{:?}", sessions_view(&m));
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(B));
     assert_eq!(m.serial.open_attempts(REAL_B), 1, "實體裝置只開一次");
@@ -1583,7 +1590,7 @@ fn i420_h2_no_offline_declared_target_attaches_on_first_scan() {
     shell_device(&m, REAL_B);
     start_with(&m, &[]);
     let workers = m.mgr.spawned_worker_count();
-    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    timed_scan(&m, &[board(B, &[], REAL_B)]);
     assert!(
         m.mgr.spawned_worker_count() > workers,
         "第一次掃描就要開始 attach：{:?}",
@@ -1598,7 +1605,7 @@ fn i420_h2_no_offline_declared_target_attaches_on_first_scan() {
     start_with(&m, &[board(A, &[], REAL_A)]);
     m.wait_state("COM0", "READY");
     let workers = m.mgr.spawned_worker_count();
-    m.mgr.update_devices(&[board(A, &[], REAL_A), board(B, &[], REAL_B)]);
+    timed_scan(&m, &[board(A, &[], REAL_A), board(B, &[], REAL_B)]);
     assert!(
         m.mgr.spawned_worker_count() > workers,
         "第一次掃描就要開始 attach：{:?}",
@@ -1649,20 +1656,20 @@ fn i420_h4_board_removed_while_waiting_is_forgotten() {
     start_with(&m, &[]);
     m.wait_state("COM0", "DETACHED");
     let workers = m.mgr.spawned_worker_count();
-    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
-    m.mgr.update_devices(&[]);
-    m.mgr.update_devices(&[]);
+    timed_scan(&m, &[board(B, &[], REAL_B)]);
+    timed_scan(&m, &[]);
+    timed_scan(&m, &[]);
     assert_eq!(m.mgr.spawned_worker_count(), workers, "{:?}", sessions_view(&m));
     assert_eq!(m.mgr.counts().0, 1, "不得建立 session：{:?}", sessions_view(&m));
     assert_eq!(m.serial.open_attempts(REAL_B), 0, "不得開埠");
-    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    timed_scan(&m, &[board(B, &[], REAL_B)]);
     assert_eq!(
         m.mgr.spawned_worker_count(),
         workers,
         "再出現時重新計算：第一次掃描仍要等待：{:?}",
         sessions_view(&m)
     );
-    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    timed_scan(&m, &[board(B, &[], REAL_B)]);
     assert_eq!(wait_com(&m, B), "COM1", "{:?}", sessions_view(&m));
 }
 
@@ -1674,13 +1681,13 @@ fn i420_h4_second_board_while_waiting_is_counted_separately() {
     shell_device(&m, REAL_C);
     start_with(&m, &[]);
     m.wait_state("COM0", "DETACHED");
-    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
-    m.mgr.update_devices(&[board(B, &[], REAL_B), board(C, &[], REAL_C)]);
+    timed_scan(&m, &[board(B, &[], REAL_B)]);
+    timed_scan(&m, &[board(B, &[], REAL_B), board(C, &[], REAL_C)]);
     assert_eq!(wait_com(&m, B), "COM1", "{:?}", sessions_view(&m));
     m.wait_state("COM1", "READY");
     assert_eq!(m.serial.open_attempts(REAL_C), 0, "第二塊板第一次出現，仍在等待");
     assert!(!m.com_by_id().contains_key(C), "{:?}", sessions_view(&m));
-    m.mgr.update_devices(&[board(B, &[], REAL_B), board(C, &[], REAL_C)]);
+    timed_scan(&m, &[board(B, &[], REAL_B), board(C, &[], REAL_C)]);
     assert_eq!(wait_com(&m, C), "COM2", "{:?}", sessions_view(&m));
 }
 
@@ -1705,7 +1712,7 @@ fn i420_h5_late_alias_keeps_ready_dynamic_session_and_warns_once() {
     });
 
     for _ in 0..3 {
-        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     }
     let hits = h5_hits(&m);
     assert_eq!(hits.len(), 1, "同一組（板、target）只記一筆：{:?}", m.warnings());
@@ -1722,9 +1729,9 @@ fn i420_h5_late_alias_keeps_ready_dynamic_session_and_warns_once() {
         m.reg.get(&cmd_id).and_then(|c| s_of(&c, "status")).as_deref() == Some("done")
     });
 
-    m.mgr.update_devices(&[]);
+    timed_scan(&m, &[]);
     m.wait_state("COM1", "DETACHED");
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     m.wait_state("COM0", "READY");
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
     assert_eq!(m.state_of("COM1").as_deref(), Some("DETACHED"));
@@ -1737,13 +1744,13 @@ fn i420_h5_late_alias_keeps_ready_dynamic_session_and_warns_once() {
 fn i420_h5_replug_with_by_id_first_still_returns_to_declared_com() {
     let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
     let dev = dynamic_com1_on_declared_board(&m);
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     assert_eq!(h5_hits(&m).len(), 1, "{:?}", m.warnings());
-    m.mgr.update_devices(&[]);
+    timed_scan(&m, &[]);
     m.wait_state("COM1", "DETACHED");
     let attempts = dev.open_attempts();
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     m.wait_state("COM0", "READY");
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
     assert_eq!(m.state_of("COM1").as_deref(), Some("DETACHED"));
@@ -1762,8 +1769,8 @@ fn i420_h6_late_declared_name_on_legacy_override_does_not_reopen() {
     m.wait_state("COM0", "READY");
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(A));
     let (opens, closes) = (dev.open_count(), dev.close_count());
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     // 經 actor 請求通道查詢，之前送出的事件都已處理。
     assert_eq!(m.state_of("COM0").as_deref(), Some("READY"), "{:?}", sessions_view(&m));
     assert_eq!((dev.open_count(), dev.close_count()), (opens, closes), "不得重新開埠");
@@ -1805,9 +1812,9 @@ fn i420_worker_finish_keeps_open_registered_by_session() {
         let dev = shell_device(&m, real);
         if !legacy {
             shell_device(&m, REAL_A);
-            m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+            timed_scan(&m, &[board(A, &[], REAL_A)]);
             m.wait_state("COM0", "READY");
-            m.mgr.update_devices(&[]);
+            timed_scan(&m, &[]);
             m.wait_state("COM0", "DETACHED");
         }
 
@@ -1822,7 +1829,7 @@ fn i420_worker_finish_keeps_open_registered_by_session() {
             }),
         );
         let scan = if legacy { board(A, &[DECL_P], REAL_A) } else { board(B, &[], REAL_B) };
-        m.mgr.update_devices(&[scan]);
+        timed_scan(&m, &[scan]);
         finish_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or_else(|_| panic!("{what}：attach worker 應停在收尾之前"));
@@ -1862,16 +1869,16 @@ fn i420_h6_replug_while_old_bridge_closes_still_attaches() {
     let dev = shell_device(&m, REAL_A);
     start_with(&m, &[board(A, &[], REAL_A)]);
     m.wait_state("COM0", "READY");
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     dev.pause_next_close();
-    m.mgr.update_devices(&[]);
+    timed_scan(&m, &[]);
     assert!(dev.wait_paused(Duration::from_secs(10)), "{:?}", sessions_view(&m));
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     dev.release_pause();
     // 之後的 watcher 掃描（裝置集合不變）。
     wait_until("COM0 照宣告值接上", || {
         std::thread::sleep(Duration::from_millis(50));
-        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
         m.state_of("COM0").as_deref() == Some("READY")
     });
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
@@ -1899,7 +1906,7 @@ fn i420_h6_override_to_other_board_does_not_reprobe_undetected_board() {
     loaded.bindings.insert("t:COM0".into(), B.into());
     let m = ManagerRig::with(yaml, loaded, None);
     let dev = m.add_device_at(A, "/dev/ttyA");
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     wait_until("第一次偵測結束", || dev.open_count() >= 1 && dev.close_count() >= 1);
     assert!(m.mgr.wait_attach_idle_for_test(A, Duration::from_secs(10)), "第一次偵測的 worker 應收尾");
     let (first, workers) = ((dev.open_count(), dev.write_calls()), m.mgr.spawned_worker_count());
@@ -1919,7 +1926,7 @@ fn i420_h6_override_to_other_board_warns_max_sessions_once() {
     loaded.bindings.insert("t:COM0".into(), B.into());
     let m = ManagerRig::with(&yaml, loaded, None);
     plug_shell(&m, A, "/dev/ttyA");
-    m.mgr.update_devices(&m.snapshot());
+    timed_scan(&m, &m.snapshot());
     let hits = || {
         m.warnings()
             .iter()
@@ -1946,8 +1953,8 @@ fn i420_h7_alias_bind_to_board_held_by_other_session_is_already_bound() {
     let dev = shell_device(&m, REAL_A);
     start_with(&m, &[]);
     m.wait_state("COM0", "DETACHED");
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     assert_eq!(wait_com(&m, A), "COM1", "{:?}", sessions_view(&m));
     m.wait_state("COM1", "READY");
     let sid1 = m.mgr.resolve("COM1").expect("COM1");
@@ -1978,15 +1985,15 @@ fn i420_h8_no_automatic_path_stops_online_session() {
     shell_device(&m, REAL_B);
     let (opens, closes) = (dev.open_count(), dev.close_count());
     let with_alias = board(A, &[DECL_P], REAL_A);
-    m.mgr.update_devices(&[with_alias.clone()]);
-    m.mgr.update_devices(&[with_alias.clone(), board(B, &[], REAL_B)]);
-    m.mgr.update_devices(&[with_alias.clone(), board(B, &[], REAL_B)]);
+    timed_scan(&m, &[with_alias.clone()]);
+    timed_scan(&m, &[with_alias.clone(), board(B, &[], REAL_B)]);
+    timed_scan(&m, &[with_alias.clone(), board(B, &[], REAL_B)]);
     assert_eq!(wait_com(&m, B), "COM2", "{:?}", sessions_view(&m));
-    m.mgr.update_devices(&[with_alias.clone()]);
+    timed_scan(&m, &[with_alias.clone()]);
     let r = ok_reply(m.mgr.bind("COM0", DECL_P));
     assert_eq!(s_of(&r, "error_code").as_deref(), Some("DEVICE_ALREADY_BOUND"), "{r:?}");
-    m.mgr.update_devices(&[with_alias.clone()]);
-    m.mgr.update_devices(&[with_alias]);
+    timed_scan(&m, &[with_alias.clone()]);
+    timed_scan(&m, &[with_alias]);
     // 經 actor 請求通道查詢，之前送出的事件都已處理。
     assert_eq!(m.state_of("COM1").as_deref(), Some("READY"), "{:?}", sessions_view(&m));
     assert_eq!(s_of(&m.session("COM1"), "device_by_id").as_deref(), Some(A));
@@ -1999,6 +2006,7 @@ fn i420_h8_no_automatic_path_stops_online_session() {
 
 /// 送出 watcher 的 `Tick`（掃描內容沒有變更的一輪；正式 watcher 此時不送 `Delta`）並處理完。
 fn unchanged_scan(m: &ManagerRig) {
+    m.clock.advance(Duration::from_secs(1));
     m.mgr
         .watcher_sender()
         .send(WatcherEvent::Tick)
@@ -2009,10 +2017,10 @@ fn unchanged_scan(m: &ManagerRig) {
 /// 動態 COM1 接上宣告板之後拔除，再以 by-id 先出現的一次掃描插回：COM1 為 DETACHED、板子正在等待名稱穩定（H1）。
 fn com1_board_waiting_after_replug(m: &ManagerRig) -> sw_pal::fakes::serial::FakeDevice {
     let dev = dynamic_com1_on_declared_board(m);
-    m.mgr.update_devices(&[]);
+    timed_scan(&m, &[]);
     m.wait_state("COM1", "DETACHED");
     let attempts = m.serial.open_attempts(REAL_A);
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
     assert_eq!(m.state_of("COM1").as_deref(), Some("DETACHED"), "第一次掃描仍在等待");
     assert_eq!(m.serial.open_attempts(REAL_A), attempts, "等待期間不得自動開埠");
     dev
@@ -2060,8 +2068,8 @@ fn i420_h8_manual_attach_while_waiting_is_not_taken_by_late_alias() {
         assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{what}：板子在線，應可接上：{r:?}");
         m.wait_state("COM1", "READY");
         let counts = (dev.open_count(), dev.close_count());
-        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
-        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
+        timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
         assert_com1_keeps_board(&m, &dev, counts, what);
     }
 }
@@ -2080,7 +2088,7 @@ fn i420_h8_manual_attach_in_progress_is_not_taken_by_late_alias() {
         wait_until(&format!("{what}：COM1 的開埠卡在後端"), || {
             m.serial.open_attempts(REAL_A) > attempts
         });
-        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
         assert_eq!(
             m.serial.open_attempts(REAL_A),
             attempts + 1,
@@ -2091,7 +2099,7 @@ fn i420_h8_manual_attach_in_progress_is_not_taken_by_late_alias() {
         assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{what}：{r:?}");
         m.wait_state("COM1", "READY");
         let counts = (dev.open_count(), dev.close_count());
-        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
         assert_eq!(m.serial.open_attempts(REAL_A), attempts + 1, "{what}：實體裝置只再開一次");
         assert_com1_keeps_board(&m, &dev, counts, what);
     }
@@ -2115,7 +2123,7 @@ fn i420_h1_device_attach_while_waiting_still_reports_holder() {
     assert_eq!(s_of(&r, "error_code").as_deref(), Some("DEVICE_STILL_HELD"), "{r:?}");
     assert_eq!(m.serial.open_attempts(REAL_A), attempts, "占用中不得開埠");
     m.serial.set_probe_holders(REAL_A, report(Vec::new()));
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     m.wait_state("COM0", "READY");
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
     assert_eq!(m.state_of("COM1").as_deref(), Some("DETACHED"));
@@ -2132,8 +2140,8 @@ fn i420_h8_session_clear_while_waiting_is_not_taken_by_late_alias() {
     assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
     m.wait_state("COM1", "READY");
     let counts = (dev.open_count(), dev.close_count());
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     assert_com1_keeps_board(&m, &dev, counts, "session clear");
 }
 
@@ -2155,7 +2163,7 @@ fn i420_h1_failed_manual_open_while_waiting_returns_board_to_declared_com() {
         mgr.route(&sid1, SessionRequest::DeviceAttach { force: false }, RPC)
     });
     wait_until("COM1 的開埠卡在後端", || m.serial.open_attempts(REAL_A) > attempts);
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     assert_eq!(m.serial.open_attempts(REAL_A), attempts + 1, "開埠在途時不得另開");
     m.serial.release_open(REAL_A);
     let r = ok_reply(rpc.join().expect("RPC 執行緒"));
@@ -2199,12 +2207,12 @@ fn i420_h5_late_alias_during_detection_keeps_single_handle_and_warns() {
     start_with(&m, &[]);
     m.wait_state("COM0", "DETACHED");
     let (entered, go) = pause_first_probe(&m);
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
     entered
         .recv_timeout(Duration::from_secs(10))
         .expect("動態偵測應停在 PROBE 送出前");
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
     assert_eq!(m.serial.open_attempts(REAL_A), 1, "偵測持有 handle 時不得另開");
     go.send(()).expect("放行偵測");
@@ -2228,14 +2236,14 @@ fn i420_h1_late_alias_during_detection_without_session_returns_to_declared_com()
     start_with(&m, &[]);
     m.wait_state("COM0", "DETACHED");
     let (entered, go) = pause_first_probe(&m);
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
     entered
         .recv_timeout(Duration::from_secs(10))
         .expect("動態偵測應停在 PROBE 送出前");
     let both = [board(A, &[DECL_P], REAL_A), board(B, &[], REAL_B)];
-    m.mgr.update_devices(&both);
-    m.mgr.update_devices(&both);
+    timed_scan(&m, &both);
+    timed_scan(&m, &both);
     assert_eq!(wait_com(&m, B), "COM1", "{:?}", sessions_view(&m));
     m.wait_state("COM1", "READY");
     assert_eq!(m.serial.open_attempts(REAL_A), 1, "偵測持有 handle 時不得另開");
@@ -2258,7 +2266,7 @@ fn i420_h1_reenumeration_on_same_tty_still_waits_for_declared_name() {
     start_with(&m, &[board(A, &[DECL_P], REAL_A)]);
     m.wait_state("COM0", "READY");
     let workers = m.mgr.spawned_worker_count();
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
     m.wait_state("COM0", "DETACHED");
     assert_eq!(
         m.mgr.spawned_worker_count(),
@@ -2266,7 +2274,7 @@ fn i420_h1_reenumeration_on_same_tty_still_waits_for_declared_name() {
         "宣告的 target 已離線，未知名稱的第一次掃描不得開始 attach：{:?}",
         sessions_view(&m)
     );
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     m.wait_state("COM0", "READY");
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(DECL_P));
     assert_eq!(m.mgr.counts().0, 1, "不得出現動態 session：{:?}", sessions_view(&m));
@@ -2280,7 +2288,7 @@ fn com0_online_by_legacy_override() -> (ManagerRig, sw_pal::fakes::serial::FakeD
     let dev = shell_device(&m, REAL_A);
     start_with(&m, &[board(A, &[], REAL_A)]);
     m.wait_state("COM0", "READY");
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     assert_eq!(m.state_of("COM0").as_deref(), Some("READY"), "{:?}", sessions_view(&m));
     assert_eq!(s_of(&m.session("COM0"), "device_by_id").as_deref(), Some(A));
     (m, dev)
@@ -2398,11 +2406,11 @@ fn i420_h6_manual_attach_of_detached_target_uses_declared_name() {
             OpenError::Other(PalError::io(5, "[Errno 5] Input/output error")),
         );
         // 只送一次 attach：`start_with` 另有 `bootstrap_attach` 再送一次，若在第一次失敗之後才到會直接接上。
-        m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+        timed_scan(&m, &[board(A, &[], REAL_A)]);
         wait_until(&format!("{what}：第一次開埠失敗"), || {
             m.serial.open_attempts(REAL_A) >= 1 && m.state_of("COM0").as_deref() == Some("DETACHED")
         });
-        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
         assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{what}：{:?}", sessions_view(&m));
         let sid = m.mgr.resolve("COM0").expect("COM0");
         let r = ok_reply(m.mgr.route(&sid, req, RPC));
@@ -2455,11 +2463,11 @@ fn i420_h9_board_not_held_by_dynamic_session_returns_to_declared_com() {
     com1_failed_to_reattach(&m);
     let attempts = m.serial.open_attempts(REAL_A);
     for _ in 0..3 {
-        m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+        timed_scan(&m, &[board(A, &[], REAL_A)]);
     }
     assert_eq!(m.state_of("COM1").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
     assert_eq!(m.serial.open_attempts(REAL_A), attempts, "名稱集合不變時不自動重試");
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     assert_h9_returned(&m, attempts, "DEVICE_REMOVED", "開埠失敗");
 }
 
@@ -2476,7 +2484,7 @@ fn i420_h9_board_released_by_failed_login_returns_to_declared_com() {
     });
     s_of(&m.session("COM1"), "last_error").expect("登入失敗要有 last_error");
     let attempts = m.serial.open_attempts(REAL_A);
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     assert_h9_returned(&m, attempts, "DEVICE_REMOVED", "登入失敗");
 }
 
@@ -2497,7 +2505,7 @@ fn i420_h9_alias_during_open_is_decided_after_the_open_settles() {
         wait_until(&format!("{what}：COM1 的開埠卡在後端"), || {
             m.serial.open_attempts(REAL_A) > attempts
         });
-        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
         unchanged_scan(&m);
         assert_eq!(m.serial.open_attempts(REAL_A), attempts + 1, "{what}：開埠在途時不得另開");
         assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{what}");
@@ -2536,7 +2544,7 @@ fn i420_h9_does_not_apply_to_released_dynamic_session() {
     m.wait_state("COM1", "RELEASED");
     let attempts = m.serial.open_attempts(REAL_A);
     for _ in 0..3 {
-        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     }
     assert_eq!(m.state_of("COM1").as_deref(), Some("RELEASED"), "{:?}", sessions_view(&m));
     assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"), "{:?}", sessions_view(&m));
@@ -2558,7 +2566,7 @@ fn i420_h9_manual_attach_racing_late_alias_keeps_single_handle() {
         mgr.route(&sid1, SessionRequest::DeviceAttach { force: false }, RPC)
     });
     wait_until("COM1 的開埠卡在後端", || m.serial.open_attempts(REAL_A) > attempts);
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     unchanged_scan(&m);
     assert_eq!(m.serial.open_attempts(REAL_A), attempts + 1, "開埠在途時不得另開");
     m.serial.release_open(REAL_A);
@@ -2589,7 +2597,7 @@ fn i420_h9_manual_attach_racing_late_alias_keeps_single_handle() {
     entered
         .recv_timeout(Duration::from_secs(10))
         .expect("COM1 的開埠工作應已開始");
-    m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+    timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     m.wait_state("COM0", "READY");
     go.send(()).expect("放行開埠");
     let r = ok_reply(rpc.join().expect("RPC 執行緒"));
@@ -2624,14 +2632,14 @@ fn i420_h8_late_alias_of_released_target_does_not_stop_online_session() {
     ));
     assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)), "{r:?}");
     m.wait_state("COM0", "RELEASED");
-    m.mgr.update_devices(&[]);
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
-    m.mgr.update_devices(&[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
+    timed_scan(&m, &[board(A, &[], REAL_A)]);
     let com = wait_com(&m, A);
     m.wait_state(&com, "READY");
     let counts = (dev.open_count(), dev.close_count());
     for _ in 0..2 {
-        m.mgr.update_devices(&[board(A, &[DECL_P], REAL_A)]);
+        timed_scan(&m, &[board(A, &[DECL_P], REAL_A)]);
     }
     assert_eq!(m.state_of(&com).as_deref(), Some("READY"), "{:?}", sessions_view(&m));
     assert_eq!((dev.open_count(), dev.close_count()), counts, "在線的 {com} 不得被中斷");
@@ -2677,18 +2685,153 @@ fn i420_windows_com_declaration_is_not_taken() {
     for (by_id, info) in scan(&["COM5"]) {
         plug_shell(&m, &by_id, &info.real_path);
     }
-    m.mgr.update_devices(&scan(&["COM5"]));
+    timed_scan(&m, &scan(&["COM5"]));
     // H1：有離線、以真實裝置宣告的 YAML target 時，未知裝置等名稱連續兩次掃描相同才處理。
-    m.mgr.update_devices(&scan(&["COM5"]));
+    timed_scan(&m, &scan(&["COM5"]));
     assert_eq!(wait_com(&m, "COM5"), "COM1", "{:?}", sessions_view(&m));
     assert_eq!(s_of(&session_at(&m, "COM0"), "device_by_id").as_deref(), Some("COM3"));
     for (by_id, info) in scan(&["COM3"]) {
         plug_shell(&m, &by_id, &info.real_path);
     }
-    m.mgr.update_devices(&scan(&["COM3", "COM5"]));
+    timed_scan(&m, &scan(&["COM3", "COM5"]));
     wait_until("COM3 回到 COM0 READY", || {
         m.com_by_id().get("COM3").map(String::as_str) == Some("COM0")
             && m.state_of("COM0").as_deref() == Some("READY")
     });
 }
 
+
+/// J11：事件密集時不得用掃描次數消耗一秒穩定期；到期即處理，不等保底。
+#[test]
+fn j11_names_need_one_second_not_two_rapid_scans() {
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    shell_device(&m, REAL_B);
+    start_with(&m, &[]);
+    let workers = m.mgr.spawned_worker_count();
+    for _ in 0..10 { m.mgr.update_devices(&[board(B, &[], REAL_B)]); }
+    assert_eq!(m.mgr.spawned_worker_count(), workers);
+    m.clock.advance(Duration::from_millis(999));
+    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    assert_eq!(m.mgr.spawned_worker_count(), workers);
+    m.clock.advance(Duration::from_millis(1));
+    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    assert!(m.mgr.spawned_worker_count() > workers);
+    assert_eq!(wait_com(&m, B), "COM1");
+}
+
+/// 掃描失敗不算穩定快照；過期的穩定期限不可讓 watcher 忙迴圈，三秒上限仍須保留。
+#[test]
+fn j11_failed_scan_uses_max_wait_instead_of_expired_stability_deadline() {
+    use sw_pal::traits::Clock;
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    start_with(&m, &[]);
+    m.mgr.update_devices(&[board(B, &[], REAL_B)]);
+    let first = m.clock.mono_ns();
+    let (_, next) = m.mgr.watcher_maintenance();
+    m.clock.advance(Duration::from_secs(1));
+    m.mgr.watcher_sender().send(WatcherEvent::ScanFailed(PalError::from_errno(5))).unwrap();
+    assert_eq!(next(&crossbeam_channel::never(), None), Some(first + 3_000_000_000));
+    m.clock.advance(Duration::from_secs(2));
+    m.mgr.watcher_sender().send(WatcherEvent::ScanFailed(PalError::from_errno(5))).unwrap();
+    assert_eq!(next(&crossbeam_channel::never(), None), None);
+}
+
+/// V053-bab90d6-3：開埠跨過期限，恢復名稱等待必須叫醒已停放的監看者。
+#[test]
+fn j11_failed_manual_open_notifies_restored_name_deadline() {
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    com1_board_waiting_after_replug(&m);
+    let (changed, next) = m.mgr.watcher_maintenance();
+    while changed.try_recv().is_ok() {}
+    let sid = m.mgr.resolve("COM1").unwrap();
+    let attempts = m.serial.open_attempts(REAL_A);
+    m.serial.fail_next_open(REAL_A, OpenError::Other(PalError::from_errno(5)));
+    m.serial.block_open(REAL_A);
+    let mgr = m.mgr.clone();
+    let rpc = std::thread::spawn(move || mgr.route(&sid, SessionRequest::DeviceAttach { force: false }, RPC));
+    wait_until("開埠取走名稱等待", || m.serial.open_attempts(REAL_A) > attempts);
+    m.clock.advance(Duration::from_secs(2));
+    assert_eq!(next(&crossbeam_channel::never(), None), None, "開埠在途且無其他維護工作時停放至保底");
+    while changed.try_recv().is_ok() {}
+    m.serial.release_open(REAL_A);
+    let _ = rpc.join().unwrap();
+    changed.recv_timeout(Duration::from_secs(2)).expect("恢復過期名稱等待必須通知 watcher");
+    assert!(next(&crossbeam_channel::never(), None).is_some());
+}
+
+/// V053-bab90d6-5：期限查詢等 manager 時，stop 必須中斷等待。
+#[cfg(all(test, unix))]
+#[test]
+fn j11_watcher_stop_interrupts_maintenance_query_behind_busy_manager() {
+    struct Empty;
+    impl DeviceSource for Empty {
+        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> { Ok(vec![]) }
+        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![]) }
+    }
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    let maintenance = m.mgr.watcher_maintenance();
+    let waits = m.clock.subscribe_idle_waits();
+    let (entered_tx, entered) = crossbeam_channel::bounded(1);
+    let (release, go) = crossbeam_channel::bounded(1);
+    let mgr = m.mgr.clone();
+    let held = std::thread::spawn(move || mgr.hold_pump_for_test(entered_tx, go));
+    entered.recv().unwrap();
+    let (tx, rx) = crossbeam_channel::bounded(8);
+    let watcher = sw_pal::device_watcher::DeviceWatcher::start_with_maintenance(Box::new(Empty), Duration::from_secs(1), tx, m.clock.clone(), vec![], Some(maintenance));
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), WatcherEvent::Tick));
+    while waits.recv_timeout(Duration::from_secs(2)).unwrap().0 != "watcher-maintenance-response" {}
+    let started = std::time::Instant::now();
+    watcher.stop();
+    let elapsed = started.elapsed();
+    release.send(()).unwrap();
+    held.join().unwrap();
+    assert!(elapsed < Duration::from_secs(1), "停止不可等 manager 工作：{elapsed:?}");
+}
+
+/// J20：manager 忙碌不能阻止事件合併期限到達後的掃描；時鐘維持不動。
+#[cfg(all(test, unix))]
+#[test]
+fn j20_coalesce_scans_at_deadline_while_manager_pump_is_held() {
+    struct Observed {
+        root: std::path::PathBuf,
+        scanned: crossbeam_channel::Sender<()>,
+    }
+    impl DeviceSource for Observed {
+        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> {
+            self.scanned.send(()).unwrap();
+            Ok(vec![])
+        }
+        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![self.root.clone()]) }
+    }
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    let root = tempfile::tempdir().unwrap();
+    let waits = m.clock.subscribe_idle_waits();
+    let (scanned, scans) = crossbeam_channel::unbounded();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let watcher = sw_pal::device_watcher::DeviceWatcher::start_with_maintenance(
+        Box::new(Observed { root: root.path().into(), scanned }), Duration::from_secs(1),
+        tx, m.clock.clone(), vec![], Some(m.mgr.watcher_maintenance()),
+    );
+    scans.recv_timeout(Duration::from_secs(30)).unwrap();
+    loop {
+        let wait = waits.recv_timeout(Duration::from_secs(30)).unwrap();
+        if wait == ("device-watcher", Some(Duration::from_secs(30))) { break; }
+    }
+    let (entered_tx, entered) = crossbeam_channel::bounded(1);
+    let (release, go) = crossbeam_channel::bounded(1);
+    let mgr = m.mgr.clone();
+    let held = std::thread::spawn(move || mgr.hold_pump_for_test(entered_tx, go));
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    while scans.try_recv().is_ok() {}
+    std::fs::write(root.path().join("event"), "a").unwrap();
+    // 先確認已開始等 manager，再驗證不釋放 pump 仍有下一次掃描。等待額度取自固定截止，不得超過 50 ms 的合併窗口。
+    let budget = loop {
+        if let ("watcher-maintenance-response", Some(left)) = waits.recv_timeout(Duration::from_secs(30)).unwrap() { break left; }
+    };
+    assert!(budget <= Duration::from_millis(50), "J20：等 manager 的額度須在 50 ms 合併窗口內：{budget:?}");
+    let result = scans.recv_timeout(Duration::from_secs(1));
+    watcher.stop();
+    release.send(()).unwrap();
+    held.join().unwrap();
+    assert!(result.is_ok(), "J20：50 ms 到期必須直接掃描，不等 manager 回覆");
+}

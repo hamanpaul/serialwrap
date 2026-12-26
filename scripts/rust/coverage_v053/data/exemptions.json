@@ -256,6 +256,14 @@
       "occurrence": 1,
       "category": "unreachable_defensive",
       "reason": "run_setup 開頭已由 flag(ns, \"rollback\") 決定 install_request=true 與 needs_install_lock=true，取鎖失敗已提早返回，走到此處 install_lock 必為 Some"
+    },
+    {
+      "file": "crates/sw-core/src/session_core.rs",
+      "function": "SessionCore::login_finished",
+      "line_sha256": "d37bc6bd5d3206131b2ec89260c2ecdd6c785c1e9a752639f1e93fe8527662af",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "login_finished 在 match 前必經 legacy_login_outcome；該收斂函式先將帶有例外的結果轉成 Raised，再將其餘 Aborted 轉成 NotReady，故此列僅為 LoginOutcome 列舉的完整性防禦分支，任何輸入均不能到達。"
     }
   ]
 }
