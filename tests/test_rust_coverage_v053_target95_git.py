@@ -950,6 +950,3 @@ def test_counterexample_7486365_3_pr_mode_verdict_and_k5_use_same_manifest_sha(t
     j_k5 = json.loads((rd / "k5-uncovered.json").read_text(encoding="utf-8"))
     assert j_k5["status"] == "INSUFFICIENT"
     assert j_k5["commits"] == {"linux": sha_a, "windows": sha_a}
-
-
-

@@ -751,7 +751,3 @@ def test_counterexample_7486365_3_single_manifest_read_keeps_verdict_and_k5_comm
     j_g = json.loads((rd_g / "k5-uncovered.json").read_text(encoding="utf-8"))
     assert j_g["commit"] is None
     assert j_g["commits"] == {"linux": sha_a, "windows": sha_a}
-
-
-
-
