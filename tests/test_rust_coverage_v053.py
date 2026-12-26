@@ -743,6 +743,17 @@ def test_k2_commit_mismatch_is_insufficient(tmp_path, capsys):
     assert "達標" not in out
 
 
+def test_k2_line_endings_do_not_count_as_a_source_change(tmp_path):
+    """Windows checkout 的 CRLF 與 Linux 的 LF 是同一份原始碼；內容真的不同仍要抓到。"""
+    digest = _sub("rustsrc").source_sha256
+    assert digest(b"fn a() {}\r\nfn b() {}\r\n") == digest(b"fn a() {}\nfn b() {}\n")
+    assert digest(b"fn a() {}\n") != digest(b"fn a() { }\n")
+    source = tmp_path / "crates" / "sw-x" / "src" / "lib.rs"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"pub fn f() {\r\n}\r\n")
+    assert _sub("runner")._sources(tmp_path, ("sw-x",)) == {"crates/sw-x/src/lib.rs": digest(b"pub fn f() {\n}\n")}
+
+
 def test_k2_source_changed_after_measurement_is_insufficient(tmp_path, capsys):
     full = _basic_tree(tmp_path)
     inputs = _both_platforms(tmp_path, tmp_path, full)
@@ -1557,15 +1568,16 @@ def test_k6_merge_shards_sums_counts_and_rejects_missing_or_incomplete_shards(tm
 
 
 def test_k4_registered_thresholds_file_is_valid_and_covers_the_five_crates():
-    """起始門檻檔必須能被 gate 載入：linux 基準登記五個 crate 的淨未覆蓋數（非負整數）；不登記未量到的 union 基準。"""
+    """起始門檻檔必須能被 gate 載入：linux 與 union（兩平台合計）基準都登記五個 crate 的淨未覆蓋數（非負整數）。"""
     judge = _sub("judge")
     path = PKG_DIR / "data" / "thresholds.json"
     assert path.is_file(), "缺 scripts/rust/coverage_v053/data/thresholds.json（起始門檻）"
     table, errors = judge._load_thresholds(path)
     assert not errors, errors
-    assert table is not None and set(table["linux"]) == {"sw-proto", "sw-pal", "sw-cli", "sw-daemon", "sw-core"}
-    assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in table["linux"].values())
-    assert "union" not in table, "兩平台都量到之前不得登記 union 基準（新基準鍵視為首次登記）"
+    assert table is not None and set(table) == {"linux", "union"}
+    for basis in ("linux", "union"):
+        assert set(table[basis]) == {"sw-proto", "sw-pal", "sw-cli", "sw-daemon", "sw-core"}
+        assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in table[basis].values())
 
 
 # --------------------------------------------------------------------------------------

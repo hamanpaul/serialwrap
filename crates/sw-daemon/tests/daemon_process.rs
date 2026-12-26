@@ -2817,7 +2817,15 @@ fn windows_ctrl_parent() {
     run_event(ConsoleControlEvent::CtrlBreak, "CTRL_BREAK_EVENT");
 }
 
-/// R2／R5（V053-43a1987-2）：停止通知配置失敗必須正常收尾，不能留下 UDS 路徑。
+/// 正式 endpoint 是否已綁定：Unix socket 看路徑，TCP（Windows）看能不能連上。
+fn endpoint_bound(endpoint: &std::path::Path) -> bool {
+    match endpoint.to_str().and_then(|text| text.strip_prefix("tcp://")) {
+        Some(addr) => std::net::TcpStream::connect(addr).is_ok(),
+        None => endpoint.exists(),
+    }
+}
+
+/// R2／R5（V053-43a1987-2）：停止通知配置失敗必須正常收尾，不能留下已綁定的 endpoint。
 #[test]
 fn r2_r5_rpc_wake_startup_failure_leaves_no_listener() {
     let env = isolated_env();
@@ -2829,7 +2837,7 @@ fn r2_r5_rpc_wake_startup_failure_leaves_no_listener() {
     let socket = env.socket.clone();
     sw_pal::rpc_transport::test_hooks::observe_creating_wake(Some(Box::new(move || {
         observed.store(true, std::sync::atomic::Ordering::SeqCst);
-        order_observer.store(socket.exists(), std::sync::atomic::Ordering::SeqCst);
+        order_observer.store(endpoint_bound(&socket), std::sync::atomic::Ordering::SeqCst);
     })));
     sw_pal::rpc_transport::test_hooks::fail_next_wake();
     let rc = run_with_hooks(vec!["serialwrapd".into()], platform, DaemonHooks::default());
@@ -2837,5 +2845,5 @@ fn r2_r5_rpc_wake_startup_failure_leaves_no_listener() {
     assert!(reached.load(std::sync::atomic::Ordering::SeqCst), "J8：必須走到通知配置入口");
     assert!(ordered.load(std::sync::atomic::Ordering::SeqCst), "J8：必須先綁正式 endpoint，再配置停止通知");
     assert_eq!(rc, 1);
-    assert!(!env.socket.exists(), "通知配置失敗後不得留下已 bind 的 socket");
+    assert!(!endpoint_bound(&env.socket), "通知配置失敗後不得留下已 bind 的 endpoint");
 }
