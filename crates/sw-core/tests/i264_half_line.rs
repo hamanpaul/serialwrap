@@ -2461,7 +2461,7 @@ fn i415_review_late_ctrl_u_waits_full_quiet() {
     });
 }
 
-/// V053-6744bd9-1／B6：未完成的輸出不是 C 起點；補成候選後的連續輸出須等新的 C。
+/// V053-6744bd9-1／C2、C3：不足候選停頓滿 Q，補完後的連續輸出須等新的 C。
 #[test]
 fn i415_review_first_sufficient_output_starts_cap() {
     let cells = [
@@ -2594,6 +2594,8 @@ fn i415_c1_continuous_partial_logs_keep_first_cap() {
                 h.inject_rx_reader_processed(if k % 5 == 0 { b"x\r\n" } else { b"x" });
                 k += 1;
             }
+            advance_to(h, tp + 3 * SEC);
+            h.inject_rx_reader_processed(b"x");
             let record = reply_and_finish(h, &id, b"\r\nprintf X\r\nX\r\nroot@t:/# ");
             assert_eq!(record.get("status"), Some(&PyValue::from("done")));
         }
