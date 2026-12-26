@@ -440,7 +440,12 @@ pub struct RpcStopAccept(Arc<AtomicBool>, Arc<RpcWake>);
 
 impl RpcStopAccept {
     pub fn new() -> RpcStopAccept {
-        RpcStopAccept(Arc::new(AtomicBool::new(false)), RpcWake::new().expect("建立 RPC accept 停止通知"))
+        Self::try_new().expect("建立 RPC accept 停止通知")
+    }
+
+    /// 正式啟動路徑傳回配置失敗，讓呼叫端沿既有啟動失敗流程收尾。
+    pub fn try_new() -> PalResult<RpcStopAccept> {
+        Ok(RpcStopAccept(Arc::new(AtomicBool::new(false)), RpcWake::new()?))
     }
 
     /// 停止 acceptor；實際 join 與既有連線收尾仍由 daemon main 的停止序負責。
@@ -526,6 +531,14 @@ impl RpcServer {
                             let _ = wake.wait(None);
                             continue;
                         }
+                        // 先配置通知再從 backlog 取連線：EMFILE 時保留對端與已送出的請求。
+                        let stop = match ConnStop::try_new() {
+                            Ok(stop) => Arc::new(stop),
+                            Err(_) => {
+                                accept_retry(&wake, &stopping);
+                                continue;
+                            }
+                        };
                         let mut stream = match listener.accept_with_wake(&wake) {
                             Ok(Some(s)) => s,
                             Ok(None) => continue,
@@ -541,14 +554,6 @@ impl RpcServer {
                         }
                         // 原生後端直接等 socket 與停止通知，不改寫回期限。
                         if stream.set_read_timeout(None).is_err() { continue; }
-                        let stop = match ConnStop::try_new() {
-                            Ok(stop) => Arc::new(stop),
-                            Err(_) => {
-                                drop(stream);
-                                accept_retry(&wake, &stopping);
-                                continue;
-                            }
-                        };
                         let handler = Arc::clone(&handler);
                         let thread_stop = Arc::clone(&stop);
                         let thread_active = Arc::clone(&active);

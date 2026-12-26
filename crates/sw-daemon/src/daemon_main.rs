@@ -1721,8 +1721,12 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     svc.attach_flash(flash.0.clone());
     // P8 Task 14：flash sync-probe 與 RPC 分派共用 Service 的 admission 邊界（T9 裁決：sync-probe 的 ticket 屬本 Task）。
     flash_coord.set_admission(svc.admission().clone());
-    let listener = match p.rpc_listen.bind(&ep, &listen_options(&*p.env)) {
-        Ok(l) => l,
+    // 先取得停止通知；若 listener 用掉最後一個描述元，也不會在 bind 後 panic 或留下 UDS。
+    // 通知與 bind 共用既有啟動失敗收尾，尚未 bind 時不會建立 socket 路徑。
+    let (stop_accept, listener) = match RpcStopAccept::try_new().and_then(|stop| {
+        p.rpc_listen.bind(&ep, &listen_options(&*p.env)).map(|listener| (stop, listener))
+    }) {
+        Ok(pair) => pair,
         Err(e) => {
             startup_error(&rpc_bind_error_with_windows_hint(
                 &e.py_message,
@@ -1741,7 +1745,6 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         }
     };
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
-    let stop_accept = RpcStopAccept::new();
     let service_handler: Arc<dyn RpcHandler> = Arc::new(ServiceHandler::new(
         svc.clone(),
         stop_tx,
