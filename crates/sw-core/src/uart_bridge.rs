@@ -6806,6 +6806,8 @@ struct PromptCandidateScan {
     adopted: Vec<u64>,
     /// 是否有被暫緩的中間候選（其後仍有未完成的尾行）。
     held: bool,
+    /// B1：存在 prompt 前綴或完整候選，但被未完成文字暫緩（同批也須記帳）。
+    reclassified: bool,
     /// 沒有暫緩候選時，最後一個已結算候選（本次採用，或先前已採用而跳過）的結束偏移。
     settled_end: Option<u64>,
     /// 新的續掃起點：已確認不含候選的完整段終點，不越過被暫緩的中間候選。
@@ -6831,6 +6833,7 @@ fn scan_prompt_candidates(
     let mut scan = PromptCandidateScan {
         adopted: Vec::new(),
         held: false,
+        reclassified: false,
         settled_end: None,
         resume,
     };
@@ -6887,6 +6890,7 @@ fn scan_prompt_candidates(
         {
             if complete && !rx_complete {
                 scan.held = true;
+                scan.reclassified = true;
             } else {
                 scan.adopted.push(segment_start);
                 if !scan.held {
@@ -6897,6 +6901,11 @@ fn scan_prompt_candidates(
                     return scan;
                 }
             }
+        }
+        if !complete && (index > 0 || first_eligible)
+            && crate::command_completion::human_line_reclassified_candidate(segment, prompt)
+        {
+            scan.reclassified = true;
         }
         if complete && !scan.held {
             scan.resume = Some(segment_end);
@@ -6960,6 +6969,11 @@ fn settle_human_lines_locked(
         1,
     );
     let Some(&segment_start) = scan.adopted.first() else {
+        // B1：同批的 prompt＋半行視同足夠後重新分類；只記住狀態，不授予結案候選。
+        if scan.reclassified {
+            human.line_quiet.get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
+            sync_quiet_hint(human);
+        }
         // G2：重新分類後候選不足，觀察暫停（閘門照常關閉）；續掃記帳照舊。
         if let Some(quiet) = human.line_quiet.as_mut() {
             quiet.last_rx_at = quiet.last_rx_at.max(rx_at);
@@ -7030,12 +7044,13 @@ fn observing_last_line(human: &ActorDispatchGateState) -> bool {
             .is_some_and(|quiet| quiet.candidate.is_some())
 }
 
-/// issue 415：最後一條 human 行曾有足夠的候選（觀察中，或觀察中的候選經重新分類後不足；`line_quiet` 只在採用候選時
-/// 建立），0.5.2 會在該候選當下結案。只給 human TX 判斷在途行數用；閘門與到期一律看 [`observing_last_line`]。
+/// issue 415：最後一條 human 行曾有足夠的候選（觀察中，或重新分類後不足；B1 把同批的 prompt 前綴遭未完成文字
+/// 暫緩也視同先足夠再重新分類）。只給 human TX 判斷在途行數用；閘門與到期一律看
+/// [`observing_last_line`]。
 ///
 /// V053-404692d-1：重新分類後不足時也算，否則 human 在這個 prompt 上按 Enter 不開新行，板端回顯的整行
 /// （`root@t:/# <命令>`）會成為舊行的中間候選而在新命令執行中開閘。從頭就被暫緩的中間候選（`cat` 印出的樣式行）
-/// 不建立觀察，不受影響。
+/// 仍照原有候選規則結案；B1 只讓其後的 human TX 與分批情形一致。
 fn last_line_settled_for_tx(human: &ActorDispatchGateState) -> bool {
     human.human_lines == 1 && human.line_quiet.is_some()
 }
@@ -7174,6 +7189,11 @@ fn settle_pending_human_locked(
     let scan = scan_prompt_candidates(window, rx_offset, human.pending_human_scan, &[], prompt, 1);
     let Some(&segment_start) = scan.adopted.first() else {
         human.pending_human_scan = scan.resume;
+        // B1／B5：與 human 行共用同一個掃描結果，批次切分不影響 pending 狀態。
+        if scan.reclassified {
+            human.pending_quiet.get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
+            sync_quiet_hint(human);
+        }
         if let Some(quiet) = human.pending_quiet.as_mut() {
             quiet.last_rx_at = quiet.last_rx_at.max(rx_at);
             quiet.candidate = None;
@@ -7324,7 +7344,11 @@ fn apply_half_line_bytes_locked(
     human.half_line.program_input =
         lines_open_for_tx(human) > 0 || observed_since_submit || closed.is_some();
     human.half_line.settled = closed;
-    human.half_line.ctrl_c = (tail.last() == Some(&CTRL_C)).then_some(submit.boundary);
+    // B4：被重新分類的 prompt 上，非 Enter／Ctrl-U 的按鍵一律維持半行；不走程式輸入或 Ctrl-C 結清。
+    human.half_line.ctrl_c = (!(human.human_lines == 1
+        && human.line_quiet.as_ref().is_some_and(|quiet| quiet.candidate.is_none()))
+        && tail.last() == Some(&CTRL_C))
+        .then_some(submit.boundary);
     human.half_line.ctrl_c_scan = None;
 }
 

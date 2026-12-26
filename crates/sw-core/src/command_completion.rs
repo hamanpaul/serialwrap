@@ -2432,6 +2432,12 @@ pub(crate) fn human_line_prompt_candidate(raw_line: &str, prompt: &PyRegex) -> b
     }
 }
 
+/// B1：未完成尾行含有可獨立成立的 prompt 前綴，但後續文字使尾端候選不足。
+/// 只供 human 在途的掃描記帳；不授予完成候選資格、不改批 0 的完成判定。
+pub(crate) fn human_line_reclassified_candidate(raw_line: &str, prompt: &PyRegex) -> bool {
+    line_has_middle_candidate(&clean_text(raw_line), prompt, None)
+}
+
 /// issue 364 R2：RX 片段清理後是否以完整行結尾（批 0 分類器找中間候選的前提：prompt 後只有完整行）。
 ///
 /// 與 [`classify_prompt_candidates`] 用同一個 `clean_text` 判定，故尾端只有 ANSI 序列或孤立 CR 時與分類器一致。
