@@ -2786,3 +2786,48 @@ fn j11_watcher_stop_interrupts_maintenance_query_behind_busy_manager() {
     held.join().unwrap();
     assert!(elapsed < Duration::from_secs(1), "停止不可等 manager 工作：{elapsed:?}");
 }
+
+/// J20：manager 忙碌不能阻止事件合併期限到達後的掃描；時鐘維持不動。
+#[cfg(target_os = "linux")]
+#[test]
+fn j20_coalesce_scans_at_deadline_while_manager_pump_is_held() {
+    struct Observed {
+        root: std::path::PathBuf,
+        scanned: crossbeam_channel::Sender<()>,
+    }
+    impl DeviceSource for Observed {
+        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> {
+            self.scanned.send(()).unwrap();
+            Ok(vec![])
+        }
+        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![self.root.clone()]) }
+    }
+    let m = ManagerRig::with(&yaml_p(), LoadedState::default(), None);
+    let root = tempfile::tempdir().unwrap();
+    let waits = m.clock.subscribe_idle_waits();
+    let (scanned, scans) = crossbeam_channel::unbounded();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let watcher = sw_pal::device_watcher::DeviceWatcher::start_with_maintenance(
+        Box::new(Observed { root: root.path().into(), scanned }), Duration::from_secs(1),
+        tx, m.clock.clone(), vec![], Some(m.mgr.watcher_maintenance()),
+    );
+    scans.recv_timeout(Duration::from_secs(30)).unwrap();
+    loop {
+        let wait = waits.recv_timeout(Duration::from_secs(30)).unwrap();
+        if wait == ("device-watcher", Some(Duration::from_secs(30))) { break; }
+    }
+    let (entered_tx, entered) = crossbeam_channel::bounded(1);
+    let (release, go) = crossbeam_channel::bounded(1);
+    let mgr = m.mgr.clone();
+    let held = std::thread::spawn(move || mgr.hold_pump_for_test(entered_tx, go));
+    entered.recv_timeout(Duration::from_secs(30)).unwrap();
+    while scans.try_recv().is_ok() {}
+    std::fs::write(root.path().join("event"), "a").unwrap();
+    // 先確認已開始等 manager，再驗證不釋放 pump 仍有下一次掃描。
+    while waits.recv_timeout(Duration::from_secs(30)).unwrap().0 != "watcher-maintenance-response" {}
+    let result = scans.recv_timeout(Duration::from_secs(1));
+    watcher.stop();
+    release.send(()).unwrap();
+    held.join().unwrap();
+    assert!(result.is_ok(), "J20：50 ms 到期必須直接掃描，不等 manager 回覆");
+}
