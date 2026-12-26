@@ -7,7 +7,7 @@
 | 等待點 | 改前週期 | 改後等什麼 | 由誰喚醒 | 證明 |
 |---|---|---|---|---|
 | `Clock::wait_until_or_cancel` | 正式期限；假時鐘既有具體型別訂閱 | 取消、時鐘變動、原期限 | 每次假時鐘前進廣播；正式時鐘永不發通知 | `v053_idle_clock` 的 I1 廣播、native never、檢查至等待空窗、I5 50 ms；core 的 wrapped／script clock 兩列確認轉送 |
-| session-manager `PUMP_POLL` | 20 ms | watcher、manager note、停止；正式版另有 30 s 保底 | watcher 通道、actor note 通道、`SessionManager::drop` | `i2_i4_manager_waits_without_periodic_timeout`、`i5_manager_watcher_delta_wakes_within_50ms`、`i5_manager_note_wakes_without_synchronous_pump`、`i5_i6_manager_drop_wakes_parked_thread` |
+| session-manager `PUMP_POLL` | 20 ms | watcher、manager note、停止；正式版另有 30 s 保底 | watcher 通道（含既有每秒 Tick）、actor note 通道、`SessionManager::drop` | `i2_i4_manager_waits_without_periodic_timeout`、`i5_manager_watcher_delta_wakes_within_50ms`、`i5_manager_note_wakes_without_synchronous_pump`、`i5_i6_manager_drop_wakes_parked_thread` |
 | reaper | 50 ms | command、control event、停止／允許退出；正式版 30 s 保底 | `reaper_cmd_tx`、`reaper_event_tx`、`request_stop`、`allow_exit`、來源斷線 | `i2_i4_i5_i6_reaper_wait_command_receipt_and_stop` 分別量 command／DrainDataBarrier／WorkerStopped／stop；`i2_reaper_disconnected_command_source_waits_for_receipt` 量來源斷線 |
 | deliverer `custody.rs`／`Shared::step_delivery` | 20 ms（無義務／Pending）；既有退避期限 | **未改，SG-1** | 尚需新義務、取消、gate 變動、停止、重試期限通知 | 未完成 I2～I5，不列 PASS；session 新增／移除對送達者的喚醒亦未完成 |
 | event-matcher | 100 ms | 一格持久通知；正式版 30 s 保底 | `feed_line`、成功的 `replace_rules`、`stop` | `i2_i4_i5_i6_i7_matcher_empty_rules_add_feed_and_stop`、`i5_matcher_rule_update_wakes_within_50ms`、`i6_matcher_stop_budget_includes_wait_registration_stall` |
@@ -16,7 +16,7 @@
 | 規則 | 本輪測試入口 | 實際狀態 |
 |---|---|---|
 | I1 | PAL `i1_*` 三列、core wrapped／script clock 兩列 | 通知／空窗／轉送已測；deliverer 期限接線未完成 |
-| I2 | 四個 worker 的 `i2_*`，含斷線來源回收 | 四處已改；deliverer 保留 20 ms，SG-1 |
+| I2 | 四個 worker 的 `i2_*`，含斷線來源回收 | 四處自身等待已改；manager 仍收既有 1 Hz Tick；deliverer 保留 20 ms，SG-1／SG-3 |
 | I3 | PAL counter 一列、manager／reaper 故意不通知兩列 unit | 快照計數已測；嚴格漏通知判別未完成，SG-5 |
 | I4 | PAL `i4_*` 與四個實際等待點的 None 觀察 | test-fakes 沒有保底，不以保底救回漏通知 |
 | I5 | Clock、watcher、manager note／Drop、reaper command／barrier／receipt／斷線、規則／行、端點資料／停止的 50 ms 斷言 | 已測來源通過；deliverer／session 增減與純 open 尚未完成，SG-1／SG-4 |
@@ -64,10 +64,10 @@ Clock 新介面最早在 `red-clock.log` 是缺方法／符號的編譯紅燈，
 | actor=10 整包（core＋daemon） | **4210 passed／11 failed／9 ignored，exit 101**；`actor10-final.log`；11 個 ID 全在起點同設定重現，沒有新增失敗 ID，原始 gate 仍 FAIL |
 | hub=100 整包（core＋daemon） | **4206 passed／15 failed／9 ignored，exit 101**；`hub100-final.log`；15 個 ID 全在起點同設定重現，沒有新增失敗 ID，原始 gate 仍 FAIL |
 | Windows GNU workspace＋tests 交叉編譯 | **exit 0**；`windows-check-current.log`，12.32 秒，含 `--features test-fakes`；另有最新 sw-core lib 焦點檢查 exit 0（2.57 秒）；未執行 Windows 程式 |
-| cfg 邊界 | exit 0；`cfg-prebench.log` |
-| 契約檢查 | exit 0，`ok=true`、`findings=[]`；`contracts-prebench.log` |
-| 驗收鎖唯讀檢查 | exit 0，兩項 OK；`lock-prebench.log`；未變更鎖 |
-| policy check | exit 0，25 pass／0 fail／2 warn（R-19 gate 解析、R-22 既有懸空引用）；`policy-prebench.log` |
+| cfg 邊界 | exit 0；`cfg-postbench.log` |
+| 契約檢查 | exit 0，`ok=true`、`findings=[]`；`contracts-postbench.log` |
+| 驗收鎖唯讀檢查 | exit 0，兩項 OK；`lock-postbench.log`；未變更鎖 |
+| policy check | exit 0，25 pass／0 fail／2 warn（R-19 gate 解析、R-22 既有懸空引用）；`policy-postbench.log` |
 | Python | 無受影響的已追蹤 Python 檔，未跑 pytest；完整 tests／blackbox／slice 皆依 brief 禁止未跑 |
 
 預設整包額外失敗均在 `sw-daemon::issue311_window_regression`：
@@ -150,7 +150,70 @@ hub=100 同時重現的失敗 ID：
 | 候選 serialwrapd | `738acb44231c5f280a0bfbfdf31422b7b8bb9016a695c48647285160fa805832` | 6190256 |
 | 候選 serialwrap | `62761880ba4f219945b00c533d497271df00b8e28f6fa16d5518917c1b1715ab` | 3966744 |
 
-量測待填：release、剝符號、起點與候選交錯 5 輪，0／1 session 每窗 60 秒。工具只接受內建基準 label，將使用 `0.5.2`（起點的 VERSION），並以 `--base-sha256` 明確覆寫兩支執行檔的預期值為本輪 `ebc8c1ca` 建置物；實際基準是起點，不是已發布的 0.5.2 bundle。使用原版 `bench_v053 idle`；[量測附件](v053-idle-round1-bench.py) 僅包裝 worker 入口並另存 daemon 自己各 TID 的 CPU／自願切換與原版 stop 的耗時／returncode，不改樣本、judge 或任何閾值。PID 消失時標為未知，不拿 0 代填。
+量測入口為 [本輪附件](v053-idle-round1-bench.py)，內部仍呼叫原版 `bench_v053 idle` 的場景、取樣、清理與判定。實測為 Linux／WSL2 host、PTY 假板的 0／1 session；沒有真實 UART／com0com 或 Windows 執行證據。固定參數：`--rounds 5 --only idle_s0,idle_s1 --pidns host --wait-quiet 0`，未使用 quick、long、負載上限覆寫、最少輪數覆寫或替換指標表。每窗 nominal 60 秒，原版另有 15 秒暖機加 2 秒穩定等待；每場景兩側各一次整窗暖機資料保留但不併入正式五輪。
+
+工具只接受內建基準 label，使用 `0.5.2`（起點 VERSION），並以 `--base-sha256` 明確覆寫兩支預期雜湊為本輪 `ebc8c1ca` 建置物；實際基準不是已發布的 0.5.2 bundle。候選為 `e85948db1e7921239ee0ab30fc33f7f069186277`；原版記錄的開始／結束 commit 相同，兩次 dirty 均 false，`commit_changed=false`、`void_reason=null`、`metrics_canonical=true`、`limits_overridden=false`。兩側執行檔在結束時重新核對沒有變更。
+
+20 個正式樣本與 4 個暖機樣本均完整、worker errors 與 cleanup errors 皆空；324 筆執行緒紀錄全為兩次 snapshot 都存在，沒有新建／消失 TID。0 session 每窗 10 threads，1 session 每窗 17 threads。五輪依原版順序 AB／BA／AB／BA／AB，因依 brief 用奇數五輪，先後不是完全平衡（`order_balanced=false`）。
+
+**原版結果：已量測四列全部 INVALID；其餘六個未量測列維持證據不足。工具 exit 0 只表示收集完成，不能當作效能 PASS。** 0 session 最大 load 32.88、1 session 最大 load 14.40，均超過固定上限 4；1 session 基準 CPU 輪間差距 25.2%，超過固定上限 10%。未降低上限或剔除任何輪次，也不報倍率。 原版 `judge.py:302–303` 另要求閒置要有一次連續 25 分鐘的 long 資料；依 brief 執行的 60 秒資料僅作診斷，不自行延長或放寬此判定。
+
+以下是原始觀測中位數（每側五輪），僅供診斷；不據此宣稱達標：
+
+| session | 起點 CPU ms／60 s | 候選 CPU ms／60 s | 起點喚醒／s | 候選喚醒／s | 目標 CPU／喚醒 | 原版判定 |
+|---:|---:|---:|---:|---:|---|---|
+| 0 | 243.256 | 99.891 | 154.264 | 72.115 | ≤4.3 ms／≤1.5 次 | INVALID |
+| 1 | 309.384 | 174.781 | 184.579 | 102.414 | ≤14.4 ms／≤1.8 次 | INVALID |
+
+[逐 TID 原始數據](v053-idle-round1-threads.csv) 有 324 列，包含正式樣本與標為暖機的樣本，每列保留場景、版本、輪次、TID、名稱、實際取樣秒數、自願切換數與 CPU 毫秒；不是只有群組加總。喚醒依原量測台定義以自願 context switch 差值計。下表為各名稱群組五輪中位數，CPU 已正規化為 60 秒；行程 CPU 使用原版 process CPU clock，不把各列中位數相加冒充行程 CPU。Linux comm 只有 15 字元：1 session 的 `serialwrap-sess` 含 manager 與 actor 兩個 TID，`serialwrap-open` 也有兩個 TID，因此表列合計；CSV 可逐 TID 分開核對，不能把 `serialwrap-sess` 合計冒稱為單一 manager。
+
+**0 session；下列亦僅為 INVALID 環境的診斷觀測。**
+
+| Linux comm | TID 數／窗 | 起點喚醒／s | 候選喚醒／s | 起點 CPU ms／60 s | 候選 CPU ms／60 s |
+|---|---:|---:|---:|---:|---:|
+| `event-matcher` | 1 | 9.99983 | 0.03333 | 10.828 | 0.050 |
+| `rpc-acceptor` | 1 | 20.28299 | 20.28301 | 30.011 | 32.046 |
+| `serialwrap-deli` | 1 | 49.73249 | 49.71594 | 56.079 | 59.333 |
+| `serialwrap-devi` | 1 | 0.99998 | 0.99998 | 6.095 | 6.601 |
+| `serialwrap-reap` | 1 | 19.94966 | 0.03333 | 35.284 | 0.079 |
+| `serialwrap-sess` | 1 | 49.99894 | 0.99998 | 99.713 | 2.189 |
+| `serialwrap-sigw` | 1 | 0.00000 | 0.00000 | 0.000 | 0.000 |
+| `serialwrap-stat` | 1 | 0.00000 | 0.00000 | 0.000 | 0.000 |
+| `serialwrap-ttyM` | 1 | 3.31661 | 0.03333 | 5.000 | 0.050 |
+| `serialwrapd` | 1 | 0.00000 | 0.00000 | 0.000 | 0.000 |
+
+**1 session；下列亦僅為 INVALID 環境的診斷觀測。**
+
+| Linux comm | TID 數／窗 | 起點喚醒／s | 候選喚醒／s | 起點 CPU ms／60 s | 候選 CPU ms／60 s |
+|---|---:|---:|---:|---:|---:|
+| `daemon-log` | 1 | 0.00000 | 0.00000 | 0.000 | 0.000 |
+| `daemon-stderr` | 1 | 0.00000 | 0.00000 | 0.000 | 0.000 |
+| `event-matcher` | 1 | 9.98313 | 0.03333 | 11.643 | 0.044 |
+| `rpc-acceptor` | 1 | 20.28288 | 20.28286 | 30.796 | 34.313 |
+| `serialwrap-cons` | 1 | 4.99989 | 4.99988 | 11.659 | 11.931 |
+| `serialwrap-deli` | 1 | 49.71562 | 49.71566 | 56.293 | 63.787 |
+| `serialwrap-devi` | 1 | 0.99998 | 0.99998 | 7.771 | 7.613 |
+| `serialwrap-open` | 2 | 0.00000 | 0.00000 | 0.000 | 0.000 |
+| `serialwrap-reap` | 1 | 19.94958 | 0.03333 | 34.396 | 0.068 |
+| `serialwrap-rx-C` | 1 | 4.98322 | 4.98322 | 9.899 | 10.471 |
+| `serialwrap-sess` | 2 | 70.33178 | 21.33284 | 142.514 | 44.783 |
+| `serialwrap-sigw` | 1 | 0.00000 | 0.00000 | 0.000 | 0.000 |
+| `serialwrap-stat` | 1 | 0.00000 | 0.00000 | 0.000 | 0.000 |
+| `serialwrap-ttyM` | 1 | 3.31659 | 0.03333 | 5.131 | 0.054 |
+| `serialwrapd` | 1 | 0.00000 | 0.00000 | 0.000 | 0.000 |
+
+0 session 的 manager 約 1 Hz 有明確來源：`daemon_main.rs:93` 保留 watcher 每秒掃描，`sw-pal/src/device_watcher.rs:176` 每輪送 `WatcherEvent::Tick`；`session_manager.rs` 的 Tick handler 服務 WAL 延後輪替與名稱穩定計數。它已無自己的 PUMP_POLL，但仍被範圍外的固定 Tick 喚醒。不可為了數字好看直接濾掉 Tick 而改變既有 WAL／名稱等待期限；後段需連同 producer 與下一期限契約處理。reaper、matcher 與 ttyMCU 的約 0.03333 次／s 對應正式版 30 秒保底；deliverer 與 RPC 仍約 50／20 次／s，1 session 還有未改的 actor／hub／RX 來源，整體目標尚未完成驗收。
+
+[原版 daemon stop 的診斷附件](v053-idle-round1-stops.csv) 有 24 列。20 個正式樣本及 4 個暖機的 daemon 都以 0 結束，沒有強制 kill；以下正式五輪只列耗時觀測。它包括 Python 原版 `Popen.wait` 的輪詢粒度，不是各個 Rust 停止步驟的精密時間，也不能解釋初測 file-push 失敗：
+
+| session／版本 | 正式筆數 | 停止中位數 ms | 最大 ms | 結束碼 |
+|---|---:|---:|---:|---|
+| 0／起點 | 5 | 31.695 | 63.917 | 全部 0 |
+| 0／候選 | 5 | 31.680 | 64.239 | 全部 0 |
+| 1／起點 | 5 | 63.963 | 114.098 | 全部 0 |
+| 1／候選 | 5 | 63.949 | 114.104 | 全部 0 |
+
+原版完整 JSON／Markdown 留在 `/tmp/sw.YmoWbG/v053-idle-bench-r1/v053-idle-round1.{json,md}`；未提交包含主機資訊的原始報告。完整 argv／雜湊在本機 `target/v053-idle/bench-command.json`，逐輪附件在 `target/v053-idle/per-thread.jsonl`，stdout 在 `target/v053-idle/logs/bench.log`。兩份 CSV 是從實際附件逐列匯出，沒有使用測試數字或省略失敗輪次。
 <!-- /BENCH-RESULTS -->
 
 ## SPEC-GAPS
@@ -193,13 +256,15 @@ hub=100 同時重現的失敗 ID：
 - `71abc4cbb` test(idle): 先重現規則喚醒與 matcher 停止預算缺口
 - `febb3ef86` fix(idle): 以持久通知維持 matcher 喚醒與停止預算
 - `760437f92` test(idle): 分開確認規則更新與資料喚醒
+- `e85948db1` docs(idle): 記錄首輪等待點與驗證缺口
 
-最後的文件／changelog 說明修正另見本報告所在提交。
+最後的量測結果／CSV 提交另見本報告所在提交。
 <!-- /COMMITS -->
 
 ## REMAINING:
 
 - SG-1 的 deliverer 接線及逐來源 I5 測試，等待範圍授權。
+- SG-2 的 workspace 測試互斥要求尚待裁決；本輪維持禁止，由整合 driver 承接或另行明確授權。
 - SG-4 的純 open 事件裁決／驗證，及 SG-5 的 I3 診斷定義／事件來源資料；硬體與擁有者項目仍 BLOCKED-OWNER。
 - SG-6 的 6 個初測 secret-window 失敗與一次 file-push 停止時間失敗仍未定位；原始 FAIL 不覆蓋。
-- 五輪交錯量測與數據附件待完成；目前不能宣稱整段效率目標已達成。
+- 本輪四個效能指標為 INVALID；低負載及原版所需長視窗的有效效能驗收、整體 0／1／4／8 session 目標仍待整合，不以本輪觀測數字宣稱達標。
