@@ -28,6 +28,8 @@ struct F {
     endpoint: String,
     peer_pid: Option<u32>,
     current_extra: String,
+    swap_program: bool,
+    poll_read_error: bool,
 }
 impl F {
     fn new() -> Self {
@@ -62,6 +64,7 @@ impl F {
                 symlink(format!("{ns}:[1]"), r.join("proc").join(pid).join("ns").join(ns)).unwrap();
             }
         }
+        symlink("/bundle/bin/serialwrapd", r.join("proc/42/exe")).unwrap();
         Self {
             dir,
             by,
@@ -72,6 +75,8 @@ impl F {
             endpoint: "/fake/rpc.sock".into(),
             peer_pid: Some(42),
             current_extra: String::new(),
+            swap_program: false,
+            poll_read_error: false,
         }
     }
     fn state(&self, extra: &str) -> String {
@@ -100,6 +105,8 @@ impl F {
             reply(r#"{"ok":true,"pid":42}"#.into()),
             reply(String::new()), // 核心對端身分驗證，不送 RPC。
             reply(format!(r#"{{"ok":true,"session":{current}}}"#)),
+            // 寫入前的身分連線不讀回應；舊程式與修正後均能讀到相同的最後狀態。
+            reply(format!(r#"{{"ok":true,"session":{last}}}"#)),
             reply(format!(r#"{{"ok":true,"session":{last}}}"#)),
         ]);
         struct Swap {
@@ -110,6 +117,8 @@ impl F {
             swap: bool,
             generation: Option<PathBuf>,
             peer_pid: Option<u32>,
+            program: PathBuf,
+            swap_program: bool,
         }
         impl RpcConnector for Swap {
             fn af_unix_available(&self) -> bool {
@@ -119,7 +128,12 @@ impl F {
                 self.inner.resolve_tcp(h, p)
             }
             fn connect(&self, e: &EndpointSpec, t: SockTimeout) -> PalResult<Box<dyn RpcStream>> {
-                if self.n.fetch_add(1, Ordering::SeqCst) == 2 {
+                let n = self.n.fetch_add(1, Ordering::SeqCst);
+                if n == 4 && self.swap_program {
+                    std::fs::remove_file(&self.program).unwrap();
+                    symlink("/usr/bin/socat", &self.program).unwrap();
+                }
+                if n == 2 {
                     if self.swap {
                         std::fs::remove_file(&self.by).unwrap();
                         symlink(&self.other, &self.by).unwrap();
@@ -147,6 +161,8 @@ impl F {
                 .swap_generation
                 .then(|| self.auth.with_file_name("devnum")),
             peer_pid: self.peer_pid,
+            program: self.dir.path().join("proc/42/exe"),
+            swap_program: self.swap_program,
         });
         // 重置後第一次輪詢睡眠才模擬 devnum 改變，交握不靠背景競速。
         struct Enumerate {
@@ -154,12 +170,25 @@ impl F {
             auth: PathBuf,
             number: PathBuf,
             enabled: bool,
+            read_error: bool,
+            sleeps: AtomicUsize,
         }
         impl Clock for Enumerate {
             fn mono_ns(&self) -> u64 {
                 self.inner.mono_ns()
             }
             fn sleep(&self, d: std::time::Duration) {
+                let n = self.sleeps.fetch_add(1, Ordering::SeqCst);
+                if self.read_error {
+                    let saved = self.number.with_extension("saved");
+                    if n == 0 {
+                        std::fs::rename(&self.number, &saved).unwrap();
+                        std::fs::create_dir(&self.number).unwrap();
+                    } else if n == 1 {
+                        std::fs::remove_dir(&self.number).unwrap();
+                        std::fs::rename(&saved, &self.number).unwrap();
+                    }
+                }
                 if self.enabled && std::fs::read_to_string(&self.auth).unwrap() == "1" {
                     std::fs::write(&self.number, "8").unwrap();
                 }
@@ -177,6 +206,8 @@ impl F {
             auth: self.auth.clone(),
             number: self.auth.with_file_name("devnum"),
             enabled: self.enumerate,
+            read_error: self.poll_read_error,
+            sleeps: AtomicUsize::new(0),
         });
         let env = FakeEnv {
             exe: "/bundle/bin/serialwrap".into(),
@@ -524,4 +555,103 @@ fn u6_non_usb_or_unreadable_sysfs_are_zero_write() {
         assert!(out.contains("USB_RESET_UNAVAILABLE"), "{out}");
         f.untouched();
     }
+}
+
+
+/// U10：PID、namespace、掛載都相同的轉送程序仍不得重置本機板。
+#[test]
+fn u10_forwarder_with_matching_pid_and_namespaces_is_zero_write() {
+    for program in ["/usr/bin/ssh", "/usr/bin/socat", "/opt/serialwrapd-proxy", "/opt/serialwrapd.old"] {
+        for force in [false, true] {
+            let f = F::new();
+            let exe = f.dir.path().join("proc/42/exe");
+            std::fs::remove_file(&exe).unwrap();
+            symlink(program, &exe).unwrap();
+            let (rc, out) = f.run("", force, false, true);
+            assert_ne!(rc, 0, "{program}: {out}");
+            assert!(out.contains("USB_RESET_UNAVAILABLE"), "{out}");
+            f.untouched();
+        }
+    }
+}
+#[test]
+fn u10_deleted_daemon_executable_still_allows_reset() {
+    let f = F::new();
+    let exe = f.dir.path().join("proc/42/exe");
+    std::fs::remove_file(&exe).unwrap();
+    symlink("/bundle/bin/serialwrapd (deleted)", &exe).unwrap();
+    let (rc, out) = f.run("", false, false, true);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(std::fs::read_to_string(&f.auth).unwrap(), "1");
+}
+#[test]
+fn u10_unreadable_executable_is_zero_write_even_with_force() {
+    for force in [false, true] {
+        let f = F::new();
+        std::fs::remove_file(f.dir.path().join("proc/42/exe")).unwrap();
+        let (rc, out) = f.run("", force, false, true);
+        assert_ne!(rc, 0, "{out}");
+        assert!(out.contains("USB_RESET_UNAVAILABLE"), "{out}");
+        f.untouched();
+    }
+}
+/// 首次核對成功後，取得最後狀態時換成轉送程序；最後核對必須擋住。
+#[test]
+fn u10_peer_program_changed_before_write_is_zero_write() {
+    for force in [false, true] {
+        let mut f = F::new();
+        f.swap_program = true;
+        let (rc, out) = f.run("", force, false, true);
+        assert_ne!(rc, 0, "{out}");
+        assert!(out.contains("USB_RESET_UNAVAILABLE"), "{out}");
+        f.untouched();
+    }
+}
+#[test]
+fn u11_tcp_with_shared_local_usb_never_suggests_force() {
+    let mut f = F::new();
+    f.endpoint = "tcp://127.0.0.1:48700".into();
+    let r = f.dir.path();
+    let sibling = r.join("sys/devices/usb1/1-2/1-2:1.1/ttySIBLING");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::create_dir_all(r.join("sys/class/tty/ttySIBLING")).unwrap();
+    symlink(sibling, r.join("sys/class/tty/ttySIBLING/device")).unwrap();
+    let (rc, out) = f.run("", false, false, true);
+    assert_ne!(rc, 0, "{out}");
+    assert!(out.contains("USB_RESET_UNAVAILABLE"), "{out}");
+    assert!(!out.contains("--force"), "{out}");
+    f.untouched();
+}
+#[test]
+fn u12_fd_permission_denied_gives_full_sudo_command_and_zero_write() {
+    for force in [false, true] {
+        let f = F::new();
+        let fd = f.dir.path().join("proc/71/fd");
+        std::fs::create_dir_all(&fd).unwrap();
+        RealFs.set_mode(&fd, 0).unwrap();
+        let result = f.run("", force, false, true);
+        // 在斷言之前恢復本測試目錄權限，讓 TempDir 能自行清除。
+        RealFs.set_mode(&fd, 0o700).unwrap();
+        let (rc, out) = result;
+        assert_ne!(rc, 0, "{out}");
+        assert!(out.contains("USB_RESET_PERMISSION_DENIED"), "{out}");
+        let expected = format!("sudo /bundle/bin/serialwrap --socket /fake/rpc.sock device usb-reset --selector COM0{}",
+            if force { " --force" } else { "" });
+        assert!(out.contains(&expected), "{out}");
+        assert_eq!(out.contains("--force"), force, "{out}");
+        assert!(!out.contains("/sys/"), "{out}");
+        f.untouched();
+    }
+}
+#[test]
+fn u12_transient_poll_read_error_does_not_prove_reenumeration() {
+    let mut f = F::new();
+    f.enumerate = false;
+    f.poll_read_error = true;
+    let (rc, out) = f.run("", false, false, true);
+    assert_ne!(rc, 0, "{out}");
+    assert!(out.contains("\"reenumerated\":false"), "{out}");
+    assert!(out.contains("USB_RESET_NOT_RECOVERED"), "{out}");
+    assert_eq!(std::fs::read_to_string(&f.auth).unwrap(), "1");
+    assert_eq!(std::fs::read_to_string(f.auth.with_file_name("devnum")).unwrap(), "7");
 }
