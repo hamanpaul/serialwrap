@@ -41,6 +41,12 @@
 - human-visible 文字輸出不得污染 target
 - target UART 上不得插入 broker marker
 
+### 2.3 閒置喚醒（Rust 0.5.3）
+
+manager、reaper、matcher、ttyMCU 與送達者依事件或下一個期限醒來。送達者在讀義務前訂閱容量一的變動通知；新增、取代、取消義務與交接凍結結案均通知，無義務或交接尚未結案時不設重試期限，其餘沿用最早的 `next_at` 與既有退避。停止另以事件打斷等待，不延長關機期限。ttyMCU 第一次可讀到資料才算被開啟，只開啟而未寫入不必喚醒。
+
+正式版保留 30 秒保底重查，有工作就照常處理，透過既有日誌機制記一行 DEBUG；不推定是漏喚醒、不累計次數，也不記漏喚醒 WARNING。`test-fakes` 停用保底，漏通知必須由測試揭露。50 ms 測試以被測執行緒記下的事件時刻判定，觀測者讀取結果的排程延遲不計入，失敗後的清理亦須有期限。
+
 ## 3. 系統元件
 
 ### 3.1 元件清單
@@ -244,7 +250,7 @@ Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
   1. 用退格把字全部刪掉、或按方向鍵叫出歷史命令後，仍算半行在途，要按 Enter 或 Ctrl-U。
   2. human 在命令執行時先打了下一行的前半，而該 shell 不會在 prompt 之後重新顯示它時，agent 命令仍可能接在後面。
   3. 終端機自動送出的回覆（例如游標位置查詢的回應）也算 human 按鍵。
-  4. Rust 0.5.3 起（issue 415）：prompt 之後 Q 之內就重新顯示先打好的內容（即使隨後擦掉），或換行後出現未完成的行時，human 行重新分類後仍在途，不走 200 ms 的判定（0.5.2 只有與 prompt 同一批發布時如此）。human 在這個 prompt 上按 Enter 時照常開新行，閘門等新命令之後的 prompt；human 以 Ctrl-U 清行、板端回顯把畫面還原成 prompt 時自回顯起靜置 Q 開閘（重新分類之後才送出、不含 Enter 的其他按鍵一律算 prompt 上的半行，例如以退格刪除或按 `q` 離開 `less`）；都沒有時等 W 到期回 `SESSION_BUSY`。這些內容與 prompt 同一批發布時，按 Enter 的回顯整行仍會被當成候選，閘門可能在新命令執行中打開（0.5.2 起即如此）。human 輸出中的 prompt 樣式行之後停頓超過 Q，或輸出連續超過 C 時，閘門仍可能提早打開（見 `docs/command-completion.md` 的已知限制）。
+  4. Rust 0.5.3 起（issue 415 後續，C1～C5）：prompt 與重新顯示的半行、或換行後未完成的行，即使同批 RX 發布，也視同先足夠再重新分類，C 從該批發布時刻起算。human 行仍在途、不走 200 ms 判定；候選在足夠與不足間反覆、但相鄰 RX 間隔都小於 Q 時，C 起點不重設。候選不足期間曾靜置滿 Q（相鄰間隔 ≥ Q）時，下一個足夠候選以自己那批的發布時刻重新起算 C，並照常等滿 Q；human 行與 BC-22 pending 共用邏輯。因此 prompt 後 1 秒才按 Ctrl-U，清行回顯後等滿 Q；輸出半行停 2 秒再補完，補完後重新等 Q，連續輸出則等新的 C。Enter 先結掉舊行，以本筆 TX 位置開新行，回顯不算新行候選，等新命令之後的 prompt 靜置 Q。Ctrl-C 依半行規則 3，TX 邊界後出現 prompt 即結束半行，prompt 靜置 Q 開閘；退格、方向鍵、`q` 等其他按鍵維持半行，等 Enter、Ctrl-U、Ctrl-C 後 prompt 或 W。一般執行中的程式輸入與完整 prompt 樣式行分類不變。任意切分後相鄰 RX 間隔小於 Q 時結果一致；間隔 ≥ Q 時閘門可能已開，已送命令無法撤回，不在一致保證內。尚無任何 prompt 前綴時的分次 type-ahead 仍不加計行數；詳細時序見 `docs/command-completion.md`。 中間 prompt 後接著未完成 log 時，若 RX 持續到 C，仍在 C 採用中間候選，不受每批停在換行前後影響；若不足期間先靜置滿 Q，則等下一個新候選。本批內新 prompt 曾足夠、隨即接未完成 log，也以該批重新起算 C；只追加普通文字、重掃到舊 prompt 前綴不算新候選。Ctrl-U 回顯還原 prompt 後，尾端沒有 log 或只有完整 log 都等 Q，未完成 log 則依同一套 Q／C 規則處理，human 行與 pending 同步結清。
 
 Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifetime mirror lease，讓 self-test、human activity reprobe 暫緩與 agent interactive arbitration 看見 TCP human；EOF 僅移除該 client lifetime 的鏡像，不清除替換後 owner。鏡像只在內部 LeaseIndex 標記，不產生 `AdmissionFlag::Lease`，因此 handoff 不會只因 TCP console 持續連線而被阻擋。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease；既有 mirror 簿記由同步路徑撤除，raw ownership、admission、suspend／resume、deferred input、回放及 raw／line 輸入路由維持修前 Rust 基線。guard 開放至下一次同步之間，TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。PTY 路徑與 Python 基線語意不變。此鏡像不改變 agent 命令與 human 命令的來源政策：已有 human lease 時，bare `source: "human"` 的預設 line `command.submit` 在執行 gate 回 `SESSION_INTERACTIVE_BUSY` 且零 TX；`file.push`／`file.pull` 仍沿 RPC agent 路徑與既有傳輸 gate 執行。Windows 原生與 Tera Term smoke 不由此 Rust Linux 測試證明。
 

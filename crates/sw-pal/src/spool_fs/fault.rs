@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{SpoolDir, SpoolFs, SpoolOpenError, SpoolWrite};
 use crate::traits::{PalError, PalErrorKind, PalResult};
@@ -91,11 +91,27 @@ impl FaultPlan {
         self.gate_cv.notify_all();
     }
 
-    fn wait_gate(&self) {
+    fn enter_append(&self) {
         let mut closed = self.gate_closed.lock().unwrap();
+        self.appends_entered.fetch_add(1, Ordering::SeqCst);
+        self.gate_cv.notify_all();
         while *closed {
             closed = self.gate_cv.wait(closed).unwrap();
         }
+    }
+
+    /// 以 Condvar 等待 `appends_entered` 達到 `target`（不依賴固定 sleep 輪詢）。
+    pub fn wait_appends_entered(&self, target: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.gate_closed.lock().unwrap();
+        while self.appends_entered.load(Ordering::SeqCst) < target {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            guard = self.gate_cv.wait_timeout(guard, deadline - now).unwrap().0;
+        }
+        true
     }
 
     /// 目前開著的寫入 handle 數。
@@ -151,8 +167,7 @@ impl Drop for FaultWrite {
 
 impl SpoolWrite for FaultWrite {
     fn append(&mut self, data: &[u8]) -> PalResult<()> {
-        self.plan.appends_entered.fetch_add(1, Ordering::SeqCst);
-        self.plan.wait_gate();
+        self.plan.enter_append();
         let delay = *self.plan.append_delay.lock().unwrap();
         if !delay.is_zero() {
             std::thread::sleep(delay);

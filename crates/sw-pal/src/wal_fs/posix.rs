@@ -612,4 +612,81 @@ mod tests {
         file.close().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"old\nnew\n");
     }
+
+    #[test]
+    fn native_rename_ops_and_wal_fs_error_paths_work() {
+        use super::{rename_noreplace_with, NativeRenameOps, PosixWalFs, RenameOps};
+        use crate::traits::PalErrorKind;
+        use crate::wal_fs::{WalFile, WalFs};
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.wal");
+        let dst = dir.path().join("dst.wal");
+        let other = dir.path().join("other.wal");
+        std::fs::write(&src, b"payload").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+
+        let c_src = CString::new(src.as_os_str().as_bytes()).unwrap();
+        let c_dst = CString::new(dst.as_os_str().as_bytes()).unwrap();
+        let c_other = CString::new(other.as_os_str().as_bytes()).unwrap();
+        let c_missing = CString::new(dir.path().join("missing").as_os_str().as_bytes()).unwrap();
+
+        // NativeRenameOps：link、same_file、destination_exists、unlink、rename 的成功與失敗。
+        let mut ops = NativeRenameOps;
+        assert!(!ops.destination_exists(&c_dst));
+        assert!(!ops.same_file(&c_src, &c_other));
+        assert!(!ops.same_file(&c_src, &c_missing));
+        ops.link(&c_src, &c_dst).unwrap();
+        assert!(ops.destination_exists(&c_dst));
+        assert!(ops.same_file(&c_src, &c_dst));
+        assert!(ops.link(&c_src, &c_dst).is_err());
+        ops.unlink(&c_src).unwrap();
+        assert!(ops.unlink(&c_src).is_err());
+        ops.rename(&c_dst, &c_src).unwrap();
+        assert!(ops.rename(&c_missing, &c_dst).is_err());
+
+        // rename_noreplace_with：atomic_noreplace 回非降級錯誤（ENOENT）時直接傳回。
+        struct EnoentOps;
+        impl RenameOps for EnoentOps {
+            fn atomic_noreplace(&mut self, _: &CStr, _: &CStr) -> io::Result<()> {
+                Err(io::Error::from_raw_os_error(libc::ENOENT))
+            }
+            fn link(&mut self, _: &CStr, _: &CStr) -> io::Result<()> { unreachable!() }
+            fn unlink(&mut self, _: &CStr) -> io::Result<()> { unreachable!() }
+            fn destination_exists(&mut self, _: &CStr) -> bool { unreachable!() }
+            fn rename(&mut self, _: &CStr, _: &CStr) -> io::Result<()> { unreachable!() }
+            fn same_file(&mut self, _: &CStr, _: &CStr) -> bool { unreachable!() }
+        }
+        let err = rename_noreplace_with(&mut EnoentOps, &c_src, &c_dst).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+
+        // PosixWalFs 錯誤分支：rename_noreplace_or_suffix 來源不存在、path_identity／size ENOTDIR、dir_writable 非目錄與 NUL。
+        let wfs = PosixWalFs;
+        assert_eq!(
+            wfs.rename_noreplace_or_suffix(&dir.path().join("nope"), &dst)
+                .unwrap_err()
+                .kind,
+            PalErrorKind::NotFound
+        );
+        assert!(wfs.path_identity(&src.join("child")).is_err());
+        assert!(wfs.size(&src.join("child")).is_err());
+        assert!(!wfs.dir_writable(&src));
+        assert!(!wfs.dir_writable(Path::new(OsStr::from_bytes(b"/tmp/bad\0dir"))));
+
+        // PosixWalFile::write_all_flush 寫入只讀 fd 失敗回 WalWriteError(sent=0, EBADF)。
+        let ro = std::fs::File::open(&src).unwrap();
+        let mut wf = Box::new(super::PosixWalFile::new(ro));
+        let werr = wf.write_all_flush(b"fail").unwrap_err();
+        assert_eq!(werr.sent, 0);
+        assert_eq!(werr.error.os_code, Some(libc::EBADF));
+        wf.close().unwrap();
+
+        // PosixWalReadFile::read_at 對無效負位移回 EINVAL。
+        let reader = wfs.open_read(&src).unwrap().unwrap();
+        let mut buf = [0u8; 4];
+        assert!(reader.read_at(u64::MAX, &mut buf).is_err());
+    }
 }

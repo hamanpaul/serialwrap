@@ -338,3 +338,125 @@ fn reap_group(pgid: i32) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_alive_terminate_validation_and_helpers() {
+        let tunnel = NativeProcessTunnel;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("nested").join("tunnel.log");
+
+        // 空 argv 與不存在執行檔。
+        let empty_err = tunnel.spawn_detached(&[], &log).unwrap_err();
+        assert_eq!(empty_err.kind, PalErrorKind::InvalidInput);
+        let missing_err = tunnel
+            .spawn_detached(&["/nonexistent-sw-tunnel-bin".into()], &log)
+            .unwrap_err();
+        assert_eq!(missing_err.kind, PalErrorKind::NotFound);
+
+        // alive 邊界值。
+        assert!(!tunnel.alive(&TunnelProc {
+            pid: 0,
+            group: ProcGroupRef::Pgid(1),
+            start_ticks: None,
+        }));
+        assert!(!tunnel.alive(&TunnelProc {
+            pid: u32::MAX,
+            group: ProcGroupRef::Pgid(1),
+            start_ticks: None,
+        }));
+
+        // terminate 參數防護：非 Pgid 與不安全 pid/pgid。
+        let non_pgid = tunnel
+            .terminate(
+                &TunnelProc {
+                    pid: 123,
+                    group: ProcGroupRef::WinTree,
+                    start_ticks: None,
+                },
+                Duration::ZERO,
+            )
+            .unwrap_err();
+        assert_eq!(non_pgid.kind, PalErrorKind::InvalidInput);
+
+        let unsafe_pgid = tunnel
+            .terminate(
+                &TunnelProc {
+                    pid: 123,
+                    group: ProcGroupRef::Pgid(1),
+                    start_ticks: None,
+                },
+                Duration::ZERO,
+            )
+            .unwrap_err();
+        assert_eq!(unsafe_pgid.kind, PalErrorKind::InvalidInput);
+
+        // 輔助函式：max_open_fd、send_group_signal、group_exists。
+        assert!(max_open_fd().unwrap() > 3);
+        assert!(send_group_signal(i32::MAX - 1, libc::SIGTERM).is_ok());
+        // 對有效群組傳無效訊號號 -1，核心必回 EINVAL 且不送出任何訊號。
+        let self_pgid = unsafe { libc::getpgrp() };
+        assert_eq!(
+            send_group_signal(self_pgid, -1).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+        assert!(!group_exists(i32::MAX - 1).unwrap());
+    }
+
+    #[test]
+    fn terminate_reaps_term_responsive_and_sigkill_fallback_processes() {
+        let tunnel = NativeProcessTunnel;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("term.log");
+
+        // 1. 回應 SIGTERM 的分離行程：長 grace 作失敗保護，SIGTERM 後即回收結束。
+        let proc1 = tunnel
+            .spawn_detached(
+                &["/bin/sh".into(), "-c".into(), "exec sleep 60".into()],
+                &log,
+            )
+            .expect("啟動可被 SIGTERM 終止的行程");
+        assert!(tunnel.alive(&proc1));
+        assert!(!tunnel.alive(&TunnelProc {
+            start_ticks: proc1.start_ticks.map(|t| t.wrapping_add(1)),
+            ..proc1.clone()
+        }));
+        tunnel
+            .terminate(&proc1, Duration::from_secs(30))
+            .expect("SIGTERM 應於寬限內回收");
+        assert!(!tunnel.alive(&proc1));
+
+        // 2. 忽略 SIGTERM 的分離行程：grace=0 直接進入 SIGKILL 並回收。
+        let proc2 = tunnel
+            .spawn_detached(
+                &[
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "trap '' TERM; exec sleep 60".into(),
+                ],
+                &log,
+            )
+            .expect("啟動忽略 SIGTERM 的行程");
+        assert!(tunnel.alive(&proc2));
+        tunnel
+            .terminate(&proc2, Duration::ZERO)
+            .expect("SIGKILL 收尾應成功");
+        assert!(!tunnel.alive(&proc2));
+
+        // 3. 自行結束的行程：alive 應經 reap_pid 回收並回 false。
+        let proc3 = tunnel
+            .spawn_detached(&["/bin/sh".into(), "-c".into(), "exit 0".into()], &log)
+            .expect("啟動短生命行程");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while tunnel.alive(&proc3) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "exit 0 子行程應於保護期限內結束並被回收"
+            );
+            std::thread::yield_now();
+        }
+    }
+}

@@ -1059,6 +1059,42 @@ entries:
     - cargo:sw-core::i364_gate::i415_pending_human_settle_time_survives_processing_delay
     - cargo:sw-core::i364_gate::i415_pending_human_settled_at_quiet_due
     - cargo:sw-core::i364_gate::i415_three_lines_style_line_in_second_output
+    - cargo:sw-core::i264_half_line::i415_b1_same_batch_prompt_and_unfinished_tail
+    - cargo:sw-core::i264_half_line::i415_b2_same_batch_enter_opens_new_line
+    - cargo:sw-core::i264_half_line::i415_b3_same_batch_ctrl_u_echo_reopens_after_quiet
+    - cargo:sw-core::i264_half_line::i415_b4_same_batch_non_enter_keys_wait_until_w
+    - cargo:sw-core::i264_half_line::i415_b5_random_rx_partitions_preserve_gate_and_result
+    - cargo:sw-core::i264_half_line::i415_b6_running_output_and_idle_path_unchanged
+    - cargo:sw-core::i264_half_line::i415_c1_continuous_partial_logs_keep_first_cap
+    - cargo:sw-core::i264_half_line::i415_d1_old_log_completed_after_gap_pair
+    - cargo:sw-core::i264_half_line::i415_d1_seeded_partition_property_200
+    - cargo:sw-core::i264_half_line::i415_d2_less_quit_prompt_identity_pair
+    - cargo:sw-core::i264_half_line::i415_e1_cr_redraw_gets_new_identity
+    - cargo:sw-core::i264_half_line::i415_e1_cursor_home_redraw_gets_new_identity
+    - cargo:sw-core::i264_half_line::i415_e1_log_cr_preserves_redisplayed_half_line
+    - cargo:sw-core::i264_half_line::i415_e1_separate_redraws_cannot_form_new_prompt
+    - cargo:sw-core::i264_half_line::i415_review_continuous_log_partition_at_cap
+    - cargo:sw-core::i264_half_line::i415_review_ctrl_c_cancels_redisplayed_half_line
+    - cargo:sw-core::i264_half_line::i415_review_ctrl_c_interrupts_partial_program_output
+    - cargo:sw-core::i264_half_line::i415_review_ctrl_u_echo_with_log_keeps_pending_in_sync
+    - cargo:sw-core::i264_half_line::i415_review_ctrl_u_partial_clear_cannot_cross_tx_boundary
+    - cargo:sw-core::i264_half_line::i415_review_first_sufficient_output_starts_cap
+    - cargo:sw-core::i264_half_line::i415_review_late_ctrl_u_waits_full_quiet
+    - cargo:sw-core::i264_half_line::i415_review_old_prompt_prefix_cannot_restart_cap
+    - cargo:sw-core::i264_half_line::i415_review_redrawn_prompt_gets_own_half_line_deadline
+    - cargo:sw-core::i264_half_line::i415_review_restart_cap_uses_new_prompt_inside_batch
+    - cargo:sw-core::i264_half_line::i415_review_restored_candidate_settles_at_restoring_rx
+    - cargo:sw-core::i264_half_line::i415_separate_enter_after_keys_or_held_middle
+    - cargo:sw-core::i364_gate::i415_d3_reclassified_middle_done_at_pair
+    - cargo:sw-core::sw_core::uart_bridge::issue264_half_line_tests::i415_c2_insufficient_gap_boundary_and_sufficient_publish_time
+    - cargo:sw-core::sw_core::uart_bridge::issue264_half_line_tests::i415_d2_unavailable_keeps_prompt_identity
+    - cargo:sw-core::sw_core::uart_bridge::issue264_half_line_tests::i415_d4_idle_skips_segments_and_active_uses_batch_times
+    - cargo:sw-core::sw_core::uart_bridge::issue264_half_line_tests::i415_e1_human_and_pending_share_redraw_identity
+    - cargo:sw-core::sw_core::uart_bridge::issue264_half_line_tests::i415_e1_prompt_segment_uses_independent_redraw_ranges
+    - cargo:sw-core::sw_core::uart_bridge::issue264_half_line_tests::i415_e4_mid_batch_idle_appends_remainder_once
+    - cargo:sw-core::sw_core::uart_bridge::issue264_half_line_tests::i415_pending_deadline_shortens_actual_snapshot_sleep
+    - cargo:sw-core::sw_core::uart_bridge::issue264_half_line_tests::i415_restored_candidate_preserves_pending_history
+    - cargo:sw-core::sw_core::uart_bridge::issue264_half_line_tests::i415_rx_cost_115200
     owner_phase: P7
   bc:BC-28:
     nodeids:

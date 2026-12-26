@@ -9,7 +9,7 @@ use sw_pal::{
     Clock, FileIdentity, PalError, PalErrorKind, PalResult, WalFile, WalFs, WalWriteError,
 };
 use sw_proto::pycompat::{
-    a2b_base64_lenient, b2a_base64, iso_utc_now, splitlines, strftime_utc, to_printable,
+    a2b_base64_lenient, b2a_base64, iso_utc_now, splitlines, strftime_utc, to_printable_cow as to_printable,
 };
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 use sw_proto::wal_types::{crc32_hex, wal_recreated_meta, WalRecord};

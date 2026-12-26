@@ -828,4 +828,98 @@ mod tests {
         assert_eq!(err.kind, PalErrorKind::PermissionDenied);
         assert_eq!(fs::read_to_string(&log).unwrap(), "untouched-posix\n");
     }
+
+    #[test]
+    fn native_fs_ops_covers_is_file_metadata_copy_tree_remove_and_errors() {
+        use super::{copy_file_metadata_owner_group, remove_existing, NativeFsRead};
+        use crate::traits::FsRead;
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        use std::path::Path;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("src.txt");
+        let dir = tmp.path().join("sub");
+        let link = tmp.path().join("link.txt");
+        fs::write(&file, b"hello").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::create_dir(&dir).unwrap();
+        symlink(&file, &link).unwrap();
+
+        // is_file（NativeFsOps 與 NativeFsRead）：一般檔 true，符號連結／目錄／不存在 false。
+        assert!(NativeFsOps.is_file(&file));
+        assert!(!NativeFsOps.is_file(&link));
+        assert!(!NativeFsOps.is_file(&dir));
+        assert!(!NativeFsOps.is_file(&tmp.path().join("missing")));
+        assert!(NativeFsRead.is_file(&file));
+        assert!(!NativeFsRead.is_file(&link));
+
+        // read_link：一般檔與不存在回 Ok(None)，符號連結回目標。
+        assert_eq!(NativeFsOps.read_link(&file).unwrap(), None);
+        assert_eq!(NativeFsOps.read_link(&tmp.path().join("missing")).unwrap(), None);
+        assert_eq!(NativeFsOps.read_link(&link).unwrap(), Some(file.clone()));
+
+        // copy_preserving_owner_group 與 NUL 目標錯誤。
+        let dst = tmp.path().join("copied.txt");
+        NativeFsOps.copy_preserving_owner_group(&file, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"hello");
+        assert_eq!(fs::metadata(&dst).unwrap().mode() & 0o7777, 0o640);
+        let nul_dst = Path::new(OsStr::from_bytes(b"/tmp/bad\0dst"));
+        assert_eq!(
+            copy_file_metadata_owner_group(&file, nul_dst).unwrap_err().kind,
+            PalErrorKind::InvalidInput
+        );
+
+        // atomic_replace_preserving_metadata：非一般檔（目錄／符號連結）拒絕；一般檔（含 ACL 若支援）保留權限。
+        assert_eq!(
+            NativeFsOps.atomic_replace_preserving_metadata(&dir, b"x").unwrap_err().kind,
+            PalErrorKind::InvalidInput
+        );
+        assert_eq!(
+            NativeFsOps.atomic_replace_preserving_metadata(&link, b"x").unwrap_err().kind,
+            PalErrorKind::InvalidInput
+        );
+        #[cfg(target_os = "linux")]
+        let acl_set = set_posix_acl(&dst, b"system.posix_acl_access\0", &group_read_acl_xattr());
+        let expected_mode = fs::metadata(&dst).unwrap().mode() & 0o7777;
+        NativeFsOps.atomic_replace_preserving_metadata(&dst, b"updated").unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"updated");
+        assert_eq!(fs::metadata(&dst).unwrap().mode() & 0o7777, expected_mode);
+        #[cfg(target_os = "linux")]
+        if acl_set {
+            assert!(has_access_acl(&dst), "原子取代應保留既有 access ACL");
+        }
+
+        // copy_tree：目的已存在、來源非目錄、以及巢狀目錄正常複製。
+        assert_eq!(
+            NativeFsOps.copy_tree(&dir, &file).unwrap_err().kind,
+            PalErrorKind::InvalidInput
+        );
+        assert_eq!(
+            NativeFsOps.copy_tree(&file, &tmp.path().join("dest-from-file")).unwrap_err().kind,
+            PalErrorKind::InvalidInput
+        );
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        fs::write(dir.join("nested/a.txt"), b"nested").unwrap();
+        let tree_dst = tmp.path().join("tree-copy");
+        NativeFsOps.copy_tree(&dir, &tree_dst).unwrap();
+        assert_eq!(fs::read(tree_dst.join("nested/a.txt")).unwrap(), b"nested");
+
+        // remove_dir（非空失敗、空目錄成功）與 remove_tree／remove_existing（不存在、符號連結、目錄）。
+        assert!(NativeFsOps.remove_dir(&tree_dst).is_err());
+        let empty = tmp.path().join("empty-dir");
+        fs::create_dir(&empty).unwrap();
+        NativeFsOps.remove_dir(&empty).unwrap();
+        assert!(!empty.exists());
+        NativeFsOps.remove_tree(&tmp.path().join("never-existed")).unwrap();
+        NativeFsOps.remove_tree(&link).unwrap();
+        assert!(!link.exists() && file.exists(), "刪除符號連結不得刪到目標檔");
+        remove_existing(&tree_dst).unwrap();
+        assert!(!tree_dst.exists());
+
+        // file_size（ENOTDIR）與 remove_file_if_exists（目錄回 EISDIR）。
+        assert!(NativeFsOps.file_size(&file.join("child")).is_err());
+        assert!(NativeFsOps.remove_file_if_exists(&dir).is_err());
+    }
 }

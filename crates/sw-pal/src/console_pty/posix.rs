@@ -673,4 +673,122 @@ mod tests {
         assert_eq!(unsafe { libc::cfgetispeed(&after) }, input_speed);
         assert_eq!(unsafe { libc::cfgetospeed(&after) }, output_speed);
     }
+
+    #[test]
+    fn pty_master_read_write_wait_link_and_error_paths() {
+        use std::os::fd::AsRawFd;
+
+        // 1) PtyMaster::read、wait_readable、try_write、clone_writer、waker。
+        let mut pair = create_pty().expect("建立自用 PTY");
+        let waker = pair.master.waker();
+        let mut writer = pair.master.clone_writer().expect("clone_writer");
+
+        let mut empty = [];
+        assert_eq!(pair.master.read(&mut empty, Some(Duration::ZERO)).unwrap(), ReadOutcome::Data(0));
+        let mut buf = [0u8; 32];
+        assert_eq!(pair.master.read(&mut buf, Some(Duration::ZERO)).unwrap(), ReadOutcome::TimedOut);
+        assert_eq!(pair.master.wait_readable(Some(Duration::ZERO)).unwrap(), Readiness::TimedOut);
+
+        waker.wake();
+        assert_eq!(pair.master.wait_readable(Some(Duration::from_secs(30))).unwrap(), Readiness::Woken);
+        waker.wake();
+        assert_eq!(pair.master.read(&mut buf, Some(Duration::from_secs(30))).unwrap(), ReadOutcome::Woken);
+
+        // slave 寫入 → master wait_readable(Ready) → master read(Data)。
+        let mut slave = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(&pair.slave_path)
+            .expect("open slave");
+        slave.write_all(b"hey").unwrap();
+        assert_eq!(pair.master.wait_readable(Some(Duration::from_secs(30))).unwrap(), Readiness::Ready);
+        assert_eq!(pair.master.read(&mut buf, Some(Duration::from_secs(30))).unwrap(), ReadOutcome::Data(3));
+        assert_eq!(&buf[..3], b"hey");
+
+        // master 與 clone_writer 寫入直到核心緩衝區滿回 Ok(0)（EAGAIN），不阻塞。
+        assert!(pair.master.try_write(b"a").unwrap() > 0);
+        assert!(writer.try_write(b"b").unwrap() > 0);
+        let fill = [b'z'; 4096];
+        let mut hit_zero = false;
+        for _ in 0..256 {
+            if pair.master.try_write(&fill).unwrap() == 0 {
+                hit_zero = true;
+                break;
+            }
+        }
+        assert!(hit_zero, "寫滿 PTY 緩衝區應回 Ok(0)");
+        // Linux PTY 的 flush_to_ldisc 工作佇列可能在兩次寫入間清出部分 flip buffer，
+        // 迴圈寫入至 clone_writer 同樣觸及 EAGAIN（Ok(0)）以保持決定性。
+        let mut writer_hit_zero = false;
+        for _ in 0..256 {
+            if writer.try_write(&fill).unwrap() == 0 {
+                writer_hit_zero = true;
+                break;
+            }
+        }
+        assert!(writer_hit_zero, "clone_writer 寫滿 PTY 緩衝區應回 Ok(0)");
+
+        // 關閉所有 slave fd → master read 收到 EIO 轉為 Eof。
+        drop(slave);
+        drop(pair.slave_keepalive);
+        assert_eq!(pair.master.read(&mut buf, Some(Duration::from_secs(30))).unwrap(), ReadOutcome::Eof);
+
+        // master 關閉後 waker.wake() 為安全 no-op（write_fd == -1）。
+        drop(writer);
+        pair.master.close();
+        waker.wake();
+
+        // 2) drain_wake（非 eventfd pipe 模式）、remaining_timeout_ms 到期回 Some(0)。
+        let mut pfd = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        set_nonblocking(pfd[0]).unwrap();
+        set_cloexec(pfd[0]).unwrap();
+        assert_eq!(unsafe { libc::write(pfd[1], b"1".as_ptr().cast(), 1) }, 1);
+        let mut pre = libc::pollfd {
+            fd: pfd[0],
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut pre, 1, 0) }, 1);
+        assert_ne!(pre.revents & libc::POLLIN, 0);
+        drain_wake(pfd[0], false);
+        let mut check = [0u8; 1];
+        assert_eq!(unsafe { libc::read(pfd[0], check.as_mut_ptr().cast(), 1) }, -1);
+        assert_eq!(errno(), libc::EAGAIN, "drain_wake 應讀乾管線所有喚醒位元組");
+        unsafe {
+            libc::close(pfd[0]);
+            libc::close(pfd[1]);
+        }
+        assert_eq!(
+            remaining_timeout_ms(
+                Instant::now() - Duration::from_secs(1),
+                Some(Duration::from_millis(1))
+            ),
+            Some(0)
+        );
+
+        // 3) link／unlink 對目錄失敗、unlink 不存在成功、open_slave／tty_setraw／tcgetattr_speed／configure_slave／set_* 錯誤。
+        let tmp = tempfile::tempdir().unwrap();
+        let existing_dir = tmp.path().join("cannot-replace-dir");
+        std::fs::create_dir(&existing_dir).unwrap();
+        assert!(link("/dev/null", &existing_dir).is_err());
+        assert!(unlink(&existing_dir).is_err());
+        unlink(&tmp.path().join("absent-link")).unwrap();
+
+        let bad_nul = PtySlaveRef { path: "/dev/bad\0pty".into() };
+        assert_eq!(open_slave(&bad_nul).unwrap_err().os_code, Some(libc::EINVAL));
+        let missing = PtySlaveRef { path: tmp.path().join("no-such-pty").to_string_lossy().into_owned() };
+        assert_eq!(open_slave(&missing).unwrap_err().os_code, Some(libc::ENOENT));
+
+        let reg = tmp.path().join("regular.txt");
+        std::fs::write(&reg, b"not a tty").unwrap();
+        let reg_ref = PtySlaveRef { path: reg.to_string_lossy().into_owned() };
+        assert_eq!(tty_setraw(&reg_ref).unwrap_err().os_code, Some(libc::ENOTTY));
+        assert_eq!(tcgetattr_speed(&reg_ref).unwrap_err().os_code, Some(libc::ENOTTY));
+        let f = std::fs::File::open(&reg).unwrap();
+        assert_eq!(configure_slave(f.as_raw_fd()), Err(libc::ENOTTY));
+        assert_eq!(set_nonblocking(-1), Err(libc::EBADF));
+        assert_eq!(set_cloexec(-1), Err(libc::EBADF));
+    }
 }

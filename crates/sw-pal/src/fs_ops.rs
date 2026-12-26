@@ -374,3 +374,98 @@ mod lock_guard_tests {
         drop(duplicate);
     }
 }
+
+#[cfg(test)]
+mod unit_tests {
+    use super::{
+        file_metadata_fingerprint, map_file_error, with_filename, FileLockGuard, FsOps,
+    };
+    use crate::traits::{FsRead, PalError, PalErrorKind, PalResult};
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    #[test]
+    fn with_filename_escapes_quotes_and_control_chars_like_python_repr() {
+        let base = || PalError::plain(PalErrorKind::Io, "boom");
+        assert_eq!(
+            with_filename(base(), Path::new("plain/path")).py_message,
+            "boom: 'plain/path'"
+        );
+        assert_eq!(
+            with_filename(base(), Path::new("it's/file")).py_message,
+            "boom: \"it's/file\""
+        );
+        assert_eq!(
+            with_filename(base(), Path::new("a'b\"c\\d\n\r\t\x01\x7f")).py_message,
+            "boom: 'a\\'b\"c\\\\d\\n\\r\\t\\x01\\x7f'"
+        );
+        let non_os = map_file_error(std::io::Error::other("synthetic"));
+        // Windows 沿用 Python 的對應：沒有系統錯誤碼的檔案錯誤一律回 EACCES。
+        let expected = if cfg!(windows) {
+            (PalErrorKind::PermissionDenied, Some(13))
+        } else {
+            (PalErrorKind::Io, None)
+        };
+        assert_eq!((non_os.kind, non_os.os_code), expected);
+    }
+
+    #[test]
+    fn file_metadata_fingerprint_and_lock_guard_and_trait_defaults_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fp.txt");
+        std::fs::write(&path, b"hi").unwrap();
+        let fp_no_ctime = file_metadata_fingerprint(&path, false).unwrap();
+        let fp_with_ctime = file_metadata_fingerprint(&path, true).unwrap();
+        #[cfg(unix)]
+        {
+            let base = fp_no_ctime.expect("POSIX 應回傳 metadata 指紋");
+            let full = fp_with_ctime.expect("POSIX 應回傳含 ctime 指紋");
+            assert!(base.contains("uid=") && base.contains(";mode=") && !base.contains(";ctime="));
+            assert!(full.starts_with(&base) && full.contains(";ctime="));
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(fp_no_ctime.is_none());
+            assert!(fp_with_ctime.is_none());
+        }
+
+        let f = std::fs::File::open(&path).unwrap();
+        let guard = FileLockGuard::from_file(f);
+        assert!(guard.is_held());
+        drop(guard);
+
+        struct MinimalFs {
+            calls: Mutex<Vec<String>>,
+        }
+        impl FsRead for MinimalFs {
+            fn read(&self, _: &Path) -> PalResult<Vec<u8>> { Ok(Vec::new()) }
+            fn exists(&self, _: &Path) -> bool { false }
+            fn is_dir(&self, _: &Path) -> bool { false }
+            fn is_file(&self, _: &Path) -> bool { false }
+            fn list_dir(&self, _: &Path) -> PalResult<Vec<String>> { Ok(Vec::new()) }
+        }
+        impl FsOps for MinimalFs {
+            fn atomic_write(&self, p: &Path, _: &[u8], m: Option<u32>) -> PalResult<()> {
+                self.calls.lock().unwrap().push(format!("atomic:{}:{m:?}", p.display()));
+                Ok(())
+            }
+            fn copy_preserving(&self, a: &Path, b: &Path) -> PalResult<()> {
+                self.calls.lock().unwrap().push(format!("copy:{}->{}", a.display(), b.display()));
+                Ok(())
+            }
+        }
+
+        let mfs = MinimalFs { calls: Mutex::new(Vec::new()) };
+        assert!(!mfs.spools_to_disk());
+        mfs.atomic_replace_preserving_metadata(Path::new("/a"), b"x").unwrap();
+        mfs.copy_preserving_owner_group(Path::new("/a"), Path::new("/b")).unwrap();
+        assert_eq!(
+            mfs.remove_dir(Path::new("/d")).unwrap_err().kind,
+            PalErrorKind::Unsupported
+        );
+        assert_eq!(
+            mfs.calls.lock().unwrap().as_slice(),
+            ["atomic:/a:None", "copy:/a->/b"]
+        );
+    }
+}

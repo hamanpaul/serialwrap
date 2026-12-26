@@ -276,5 +276,25 @@ mod tests {
         assert_eq!(py_repr_str("a'b"), "\"a'b\"");
         assert_eq!(py_repr_str("a'\"b"), "'a\\'\"b'");
         assert_eq!(py_repr_str("a\\b"), "'a\\\\b'");
+        assert_eq!(py_repr_str("a\nb\rc\td\x00\x7f"), "'a\\nb\\rc\\td\\x00\\x7f'");
+    }
+
+    #[test]
+    fn probe_loopback_tcp_bind_handles_valid_non_loopback_and_bind_error() {
+        struct FailingFactory;
+        impl crate::traits::RpcListenerFactory for FailingFactory {
+            fn bind(
+                &self,
+                _ep: &crate::traits::EndpointSpec,
+                _opts: &crate::traits::ListenOptions,
+            ) -> PalResult<Box<dyn crate::traits::RpcListener>> {
+                Err(PalError::plain(PalErrorKind::AddrInUse, "in use"))
+            }
+        }
+
+        assert!(!probe_loopback_tcp_bind(&NativeRpcListenerFactory, "192.0.2.1", 0));
+        assert!(!probe_loopback_tcp_bind(&FailingFactory, "127.0.0.1", 0));
+        assert!(probe_loopback_tcp_bind(&NativeRpcListenerFactory, "127.0.0.1", 0));
+        assert!(native_loopback_tcp_bind_available("127.0.0.1", 0));
     }
 }

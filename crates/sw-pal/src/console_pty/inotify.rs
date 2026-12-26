@@ -145,4 +145,24 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn inotify_source_watches_real_temp_file_and_reports_missing_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("watched.txt");
+        std::fs::write(&file, b"hi").unwrap();
+
+        let mut src = InotifySource::open().expect("建立 inotify 實例");
+        assert!(src.add_watch(&tmp.path().join("missing").to_string_lossy()).is_err());
+
+        let wd = src.add_watch(&file.to_string_lossy()).expect("加入監看");
+        let mut evs = Vec::new();
+        src.drain(&mut evs).unwrap();
+        assert!(evs.is_empty());
+
+        let _ = std::fs::read(&file).unwrap();
+        src.drain(&mut evs).unwrap();
+        assert!(evs.contains(&HeldEvent::Activity(wd)), "開關檔應收到 Activity({wd})：{evs:?}");
+        src.rm_watch(wd);
+    }
 }

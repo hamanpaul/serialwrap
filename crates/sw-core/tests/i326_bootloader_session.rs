@@ -18,6 +18,7 @@ use support::*;
 use sw_core::session_core::SessionRequest;
 use sw_core::state_store::LoadedState;
 use sw_pal::fakes::serial::FakeDevice;
+use sw_pal::traits::Clock;
 use sw_proto::pyjson::{PyDict, PyValue};
 
 const STUCK: &str = "BOOTLOADER_STUCK";
@@ -218,23 +219,29 @@ fn i326_u5_first_attach_with_credentials_bootloader_stuck() {
 /// U5 入口 2（帳密）：recover 走 ensure_ready 的 `Failed(BOOTLOADER_STUCK)`，同一出口、只送一個空行。之後再 recover：
 /// 已鎖定而尾行 `=> ` 不像 prompt → 回 BOOTLOADER_STUCK、零 TX（U7 改版 L5）。
 ///
-/// 前置改為「首次 attach 時板子回 `login: `、之後不回應帳號」（登入失敗、未鎖定）：U7 改版之前前置是首次 attach 就停在 `=> `，改版後
-/// 那樣已經鎖定，recover 依 L5 不送出，到不了本格要守的 `Failed` 重探分支。
+/// 前置使用帳密未解析的 ATTACHED 終態，補帳密後才 Recover，確保只有手動重探送 TX。舊前置讓首次登入逾時，
+/// 同時刻的 Tick 可能先對仍回 `login: ` 的替身啟動自動重探；Recover 加入後，假時鐘不再推進而卡住。
+/// 不能直接讓首次 attach 就停在 `=> `：那樣已鎖定，Recover 依 L5 不送出，到不了本格的 `Failed` 重探分支。
 ///
 /// 改壞 `login_finished` 的 `Failed` 重探分支裡的 `converge_bootloader_stuck` 即紅（detail）；改壞
 /// `reprobe_existing_bridge` 的 L5 檢查即紅（第二次 recover 多送一個 `\n`）。
 #[test]
 fn i326_u5_recover_with_credentials_bootloader_stuck() {
-    let h = cred_rig();
+    recover_with_credentials_interleaved(None, false);
+}
+
+/// 將真正 reader 的 Recover RX 固定發布在指定等待窗口，不注入額外 RX、不推進假時鐘。
+fn recover_with_credentials_interleaved(event: Option<sw_core::uart_bridge::CancellableWaitEvent>, raw_first: bool) {
+    recover_with_credentials_after_attach(event, raw_first, false);
+}
+
+fn recover_with_credentials_after_attach(event: Option<sw_core::uart_bridge::CancellableWaitEvent>, raw_first: bool, late_tick: bool) {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let h = ActorRig::new_with_controlled_clock(CRED_PROFILE);
+    h.advance(Duration::from_secs(1));
     login_prompt(&h.dev);
     let h = h.attach();
-    h.wait_for("probe 已送出", |h| !h.wal_tx_payloads().is_empty());
-    for _ in 0..30 {
-        if s(&h.get_state(), "state").as_deref() != Some("ATTACHING") {
-            break;
-        }
-        h.advance(Duration::from_secs(1));
-    }
+    h.wait_for("帳密未解析終態", |h| s(&h.get_state(), "last_error").as_deref() == Some("CREDENTIALS_UNRESOLVED"));
     let d = h.get_state();
     assert_eq!(s(&d, "state").as_deref(), Some("ATTACHED"), "前置：{d:?}");
     assert_ne!(
@@ -242,12 +249,96 @@ fn i326_u5_recover_with_credentials_bootloader_stuck() {
         Some(STUCK),
         "前置（未鎖定）：{d:?}"
     );
+    if late_tick {
+        // 固定最不利順序：初次 LoginFinished 已處理，推進同一秒時留下的 Tick 才抵達。
+        h.send_control(sw_core::mailbox::ControlEvent::Tick);
+        h.settle("初次登入失敗後的同時刻 Tick");
+    }
+    assert!(tx(&h).is_empty(), "前置不送 TX，也不啟動自動重探");
     uboot(&h.dev);
+    h.set_env("SW_T_U", "root");
+    h.set_env("SW_T_P", "s3cret");
+    let crossed = Arc::new(AtomicBool::new(false));
+    let (before_sleep_tx, before_sleep_rx) = crossbeam_channel::bounded(1);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+    if raw_first {
+        h.dev.hold_rx_reads();
+        let wake_count = std::sync::atomic::AtomicUsize::new(0);
+        h.clock.set_threaded_wait_hook_for_test(Some(Arc::new(move |at| {
+            if at == sw_pal::fakes::clock::ThreadedWaitEvent::WakeConsumed
+                && wake_count.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                // 第二次通知已由真正 FakeClock 取走、尚未返回登入迴圈；沒有推進時間。
+                before_sleep_tx.send(()).unwrap();
+                sw_pal::fakes::settle::stall_recv("i326 等待確認 RX 已分派", &resume_rx)
+                    .expect("測試已確認 Recover RX 分派");
+            }
+        })));
+    }
+    if let Some(event) = event {
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let (published_tx, published_rx) = crossbeam_channel::bounded(1);
+        h.rx.set_before_watermark_hook_for_test(Some(Arc::new(move |bytes| {
+            assert_eq!(bytes, b"\r\n=> ", "只暫停真實的 Recover 板端回覆");
+            ready_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).expect("等待者放行 reader");
+        })));
+        h.rx.set_after_line_publication_hook_for_test(Some(Arc::new(move || {
+            published_tx.send(()).unwrap();
+        })));
+        let crossed = crossed.clone();
+        let dev = h.dev.clone();
+        let raw_released = AtomicBool::new(false);
+        h.rx.set_cancellable_wait_hook_for_test(Some(Arc::new(move |at| {
+            if raw_first && at == event && !raw_released.swap(true, Ordering::SeqCst) {
+                // 第一次睡前才讓 reader 讀到 raw RX；文字發布仍停在 watermark 鉤子。
+                dev.release_rx_reads();
+                ready_rx.recv_timeout(Duration::from_secs(10)).expect("raw 活動已喚醒等待者");
+                return;
+            }
+            if at == event && !crossed.swap(true, Ordering::SeqCst) {
+                if !raw_first {
+                    ready_rx.recv_timeout(Duration::from_secs(10)).expect("reader 已取得回覆");
+                }
+                release_tx.send(()).unwrap();
+                published_rx.recv_timeout(Duration::from_secs(10)).expect("回覆已發布到視窗");
+            }
+        })));
+    }
     let before = tx(&h).len();
-    let reply = h.request(SessionRequest::Recover {
-        timeout_s: 2.0,
-        force: false,
-    });
+    let before_sleeps = h.clock.sleeps.lock().unwrap().len();
+    let before_data = h.actor_probe().data_items();
+    let at_ns = h.clock.mono_ns();
+    let request = SessionRequest::Recover { timeout_s: 2.0, force: false };
+    let reply = if raw_first {
+        let reply = h.request_async(request);
+        before_sleep_rx.recv_timeout(Duration::from_secs(10)).expect("第二次 Clock 等待已取走文字發布通知");
+        // 登入工作被刻意停住（T3）；等待其餘 reader／actor 靜止，不以 RPC 輪詢增加事件。
+        h.clock.settle("i326 第二次喚醒後等待 RX dispatch");
+        assert_eq!(h.actor_probe().data_items(), before_data + 1, "Recover RX 已分派");
+        assert!(reply.is_empty(), "仍停在第二次 Clock 等待返回前，流程尚未結束");
+        assert_eq!(h.clock.sleeps.lock().unwrap().len() - before_sleeps, 2, "Recover 已多等兩次");
+        eprintln!("雙喚醒交錯：clock_ns={}；fake_sleeps={}（Recover 前={}）；data_items={}；op_finished={}；Control={}；last_rx_dispatched={:?}",
+            h.clock.mono_ns(), h.clock.sleeps.lock().unwrap().len(), before_sleeps, h.actor_probe().data_items(),
+            h.actor_probe().op_finished_count(), h.actor_probe().entries("Control").len(), h.actor_probe().last_rx_dispatched());
+        resume_tx.send(()).unwrap();
+        reply.recv_timeout(Duration::from_secs(10)).expect("既存喚醒讓 Recover 結束").unwrap()
+    } else {
+        h.request(request)
+    };
+    h.rx.set_cancellable_wait_hook_for_test(None);
+    h.rx.set_before_watermark_hook_for_test(None);
+    h.rx.set_after_line_publication_hook_for_test(None);
+    h.clock.set_threaded_wait_hook_for_test(None);
+    if let Some(event) = event {
+        assert!(crossed.load(Ordering::SeqCst), "指定交錯確實發生：{event:?}");
+        assert_eq!(h.clock.mono_ns(), at_ns, "Recover 不依賴推進假時鐘");
+        assert_eq!(h.actor_probe().data_items(), before_data + 1, "Recover RX 已分派");
+        let extra_sleeps = h.clock.sleeps.lock().unwrap().len() - before_sleeps;
+        assert_eq!(extra_sleeps, if raw_first { 2 } else { usize::from(event == sw_core::uart_bridge::CancellableWaitEvent::BeforeSleep) },
+            "只有睡前重驗之後的交錯會進入一次 Clock 等待，且立刻被既存喚醒喚回");
+    }
     assert_eq!(s(&reply, "last_error").as_deref(), Some(STUCK), "{reply:?}");
     assert_stuck_exit(&h.get_state(), "session recover（帳密）");
     assert_eq!(&tx(&h)[before..], ["\n"], "recover 只送一個空行");
@@ -259,6 +350,143 @@ fn i326_u5_recover_with_credentials_bootloader_stuck() {
     assert_eq!(s(&reply, "last_error").as_deref(), Some(STUCK), "{reply:?}");
     assert_stuck_exit(&h.get_state(), "鎖定中再 recover");
     assert_eq!(&tx(&h)[before..], Vec::<String>::new(), "L5：鎖定中零 TX");
+}
+
+/// 初次登入完成與同時刻 Tick 的先後不得讓 Recover 等到未被推進的假時鐘。
+#[test]
+fn i326_recover_with_credentials_after_initial_login_tick() {
+    recover_with_credentials_after_attach(None, false, true);
+}
+
+/// 固定原始卡住的順序與計數：Tick 先以舊 login 回覆啟動 auto run，Recover 再加入。
+/// 切換未來的回覆不會改寫已收到的 RX；真正發布 bootloader 提示後，不推進時鐘即可結束。
+#[test]
+fn i326_recover_joins_auto_probe_with_old_login_reply() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use sw_core::mailbox::ControlEvent;
+    use sw_core::uart_bridge::CancellableWaitEvent;
+    use sw_pal::fakes::{clock::ThreadedWaitEvent, settle::stall_recv};
+
+    let h = cred_rig();
+    login_prompt(&h.dev);
+    let (published_tx, published_rx) = crossbeam_channel::bounded(1);
+    h.rx.set_after_line_publication_hook_for_test(Some(Arc::new(move || {
+        published_tx.send(()).unwrap();
+    })));
+    let first_tx = AtomicBool::new(true);
+    h.dev.on_os_submit_after_write(Box::new(move || {
+        if first_tx.swap(false, Ordering::SeqCst) {
+            published_rx.recv_timeout(Duration::from_secs(10)).expect("初次提示先發布再返回 TX");
+        }
+    }));
+    let (expired_tx, expired_rx) = crossbeam_channel::bounded(1);
+    let (finish_tx, finish_rx) = crossbeam_channel::bounded(1);
+    let clock = h.clock.clone();
+    let paused = AtomicBool::new(false);
+    h.rx.set_cancellable_wait_hook_for_test(Some(Arc::new(move |at| {
+        if at == CancellableWaitEvent::Judged(false) && clock.mono_ns() == 7_000_000_000
+            && !paused.swap(true, Ordering::SeqCst)
+        {
+            expired_tx.send(()).unwrap();
+            stall_recv("初次登入到期，先處理當秒自動 Tick", &finish_rx).unwrap();
+        }
+    })));
+    let (initial_sleep_tx, initial_sleep_rx) = crossbeam_channel::bounded(1);
+    let (initial_wake_tx, initial_wake_rx) = crossbeam_channel::bounded(1);
+    let clock = h.clock.clone();
+    h.clock.set_threaded_wait_hook_for_test(Some(Arc::new(move |at| {
+        if at == ThreadedWaitEvent::BeforeSelect {
+            initial_sleep_tx.send(clock.mono_ns()).unwrap();
+            stall_recv("初次登入每秒確實進入假等待才推進", &initial_wake_rx).unwrap();
+        }
+    })));
+    let h = h.attach();
+    for second in 1..=6 {
+        assert_eq!(initial_sleep_rx.recv_timeout(Duration::from_secs(10)).expect("初次登入等待"), second * 1_000_000_000);
+        initial_wake_tx.send(()).unwrap();
+        h.settle("初次登入已進入 Clock Select");
+        if second < 6 {
+            h.advance(Duration::from_secs(1));
+        }
+    }
+    // 最後一秒暫不投遞 advance 的顯式 Tick，讓它固定晚於 LoginFinished。
+    h.clock.advance(Duration::from_secs(1));
+    expired_rx.recv_timeout(Duration::from_secs(10)).expect("初次登入到期但尚未完成");
+    h.settle("初次登入仍在途，處理自動 Tick");
+    finish_tx.send(()).unwrap();
+    h.wait_for("初次登入已失敗", |h| s(&h.get_state(), "state").as_deref() == Some("ATTACHED"));
+    h.rx.set_cancellable_wait_hook_for_test(None);
+    h.rx.set_after_line_publication_hook_for_test(None);
+    h.clock.set_threaded_wait_hook_for_test(None);
+    h.dev.on_os_submit_after_write(Box::new(|| {}));
+    assert_eq!(s(&h.get_state(), "last_error").as_deref(), Some("BCM_PROMPT_TIMEOUT"));
+    assert_eq!(h.clock.sleeps.lock().unwrap().len(), 6, "初次三段等待各推進兩秒");
+    assert_eq!(h.actor_probe().data_items(), 1);
+    assert_eq!(h.actor_probe().entries("Control").len(), 5);
+
+    h.dev.hold_rx_reads();
+    let (sleep_tx, sleep_rx) = crossbeam_channel::bounded(1);
+    let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+    let paused = AtomicBool::new(false);
+    h.clock.set_threaded_wait_hook_for_test(Some(Arc::new(move |at| {
+        if at == ThreadedWaitEvent::BeforeSelect && !paused.swap(true, Ordering::SeqCst) {
+            sleep_tx.send(()).unwrap();
+            stall_recv("auto probe 已開始等候，先合併 raw 與文字通知", &wake_rx).unwrap();
+        }
+    })));
+    h.send_control(ControlEvent::Tick);
+    sleep_rx.recv_timeout(Duration::from_secs(10)).expect("延遲 Tick 啟動 auto probe");
+    h.dev.release_rx_reads();
+    h.settle("舊 login 回覆的 raw、文字與 actor RX 都已發布");
+    wake_tx.send(()).unwrap();
+    h.settle("auto probe 已看見 login，仍等 shell prompt");
+    h.clock.set_threaded_wait_hook_for_test(None);
+    uboot(&h.dev);
+    let reply = h.request_async(SessionRequest::Recover { timeout_s: 2.0, force: false });
+    h.settle("Recover 加入尚未結束的 auto probe");
+    assert!(reply.is_empty(), "Recover 正確等待同一 bridge 的 auto run");
+    assert_eq!(h.clock.mono_ns(), 7_000_000_000);
+    assert_eq!(h.clock.sleeps.lock().unwrap().len(), 8, "舊回覆喚醒後仍須等待 prompt，多兩次假等待");
+    assert_eq!(h.actor_probe().data_items(), 2);
+    assert_eq!(h.actor_probe().op_finished_count(), 0);
+    assert_eq!(h.actor_probe().last_rx_dispatched(), Some((1, 2)));
+    assert_eq!(h.actor_probe().entries("Control").len(), 6);
+    assert_eq!(h.actor_probe().entries("Tick").len(), 14);
+    assert_eq!(h.rx.tail(512), "\r\nlogin: ", "第二筆 RX 不是 bootloader 提示");
+    eprintln!("固定原始卡住：{}；rx_tail={:?}", h.progress_diag("Recover"), h.rx.tail(512));
+
+    h.inject_rx(b"\r\n=> ");
+    let result = reply.recv_timeout(Duration::from_secs(10)).expect("真正提示喚醒既有等待").unwrap();
+    assert_eq!(s(&result, "last_error").as_deref(), Some(STUCK));
+    assert_stuck_exit(&h.get_state(), "auto probe 收到真正 bootloader 提示");
+    assert_eq!(h.clock.mono_ns(), 7_000_000_000, "流程完成沒有推進假時鐘");
+    assert_eq!(tx(&h), ["\n", "root\n", "\n"], "Recover 等待既有 run，鎖定後沒有再送 TX");
+}
+
+#[test]
+fn i326_recover_rx_after_login_snapshot() {
+    recover_with_credentials_interleaved(Some(sw_core::uart_bridge::CancellableWaitEvent::Snapshot), false);
+}
+
+#[test]
+fn i326_recover_rx_after_login_judge() {
+    recover_with_credentials_interleaved(Some(sw_core::uart_bridge::CancellableWaitEvent::Judged(false)), false);
+}
+
+#[test]
+fn i326_recover_rx_after_login_wake_drain() {
+    recover_with_credentials_interleaved(Some(sw_core::uart_bridge::CancellableWaitEvent::WakeDrained), false);
+}
+
+#[test]
+fn i326_recover_rx_before_login_clock_wait() {
+    recover_with_credentials_interleaved(Some(sw_core::uart_bridge::CancellableWaitEvent::BeforeSleep), false);
+}
+
+/// raw 活動與文字發布分開：兩次 Clock 等待且 Recover RX 已分派時，既存喚醒仍須完成 Recover。
+#[test]
+fn i326_recover_rx_raw_then_publication_wakes_twice() {
+    recover_with_credentials_interleaved(Some(sw_core::uart_bridge::CancellableWaitEvent::BeforeSleep), true);
 }
 
 /// reboot 恢復（agent 送出 `reboot` 之後的恢復迴圈，`_spawn_reboot_recovery`）：板子停在 `=> ` → 同一出口，

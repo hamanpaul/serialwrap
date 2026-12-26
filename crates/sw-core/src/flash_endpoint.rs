@@ -30,7 +30,7 @@ pub use detect::{detect_mcu_line, DetectResult, DetectStatus, ProbeTransport};
 pub use holder_watch::watch_flasher_disconnect;
 pub use pump::pump_endpoint_to_sink;
 
-/// 端點 thread 等可讀的上限（Python `FlashEndpoint(grace=0.3)`）。
+/// 保留既有建構入口的相容值；閒置已改等事件，正式版另有 30 秒診斷保底。
 pub const ENDPOINT_GRACE: Duration = Duration::from_millis(300);
 /// `stop()` join 端點 thread 的上限（Python `self._thread.join(timeout=2.0)`）。
 pub const ENDPOINT_JOIN: Duration = Duration::from_secs(2);
@@ -169,12 +169,23 @@ fn endpoint_loop(
     coord: Arc<FlashCoordinator>,
     shutdown: EndpointShutdown,
     active: Arc<AtomicBool>,
-    grace: Duration,
+    _grace: Duration,
 ) {
     let mut buf = vec![0u8; FIRST_READ_MAX];
     // 迴圈只看端點停止旗標：on_flash_open 返回（不論結果）後回到等待，服務下一次 flasher open（R2-F5）。
     while !shutdown.is_set() {
-        match io.master.wait_readable(Some(grace)) {
+        let readiness = io.master.wait_readable(sw_pal::clock::idle_safety_interval());
+        let readiness = match readiness {
+            Ok(Readiness::TimedOut) => {
+                let check = io.master.wait_readable(Some(Duration::ZERO));
+                if matches!(check, Ok(Readiness::Ready)) || shutdown.is_set() {
+                    crate::daemon_log::line(crate::daemon_log::Level::Debug, "ttyMCU 保底醒來，有工作待處理");
+                }
+                check
+            }
+            other => other,
+        };
+        match readiness {
             Ok(Readiness::Ready) => {}
             // 無 client 寫入 → 不主動寫任何 bytes（保持沉默）。
             Ok(Readiness::TimedOut | Readiness::Woken) => continue,
