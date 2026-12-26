@@ -72,15 +72,19 @@ fn dumps_default(v: &PyValue) -> String {
 }
 
 #[derive(Clone, Default)]
-struct RecordingEmit(Arc<Mutex<Vec<PyDict>>>);
+struct RecordingEmit(Arc<(Mutex<Vec<PyDict>>, Condvar)>);
 
 impl RecordingEmit {
     fn as_fn(&self) -> Arc<dyn Fn(PyDict) + Send + Sync> {
         let me = self.clone();
-        Arc::new(move |ev| me.0.lock().unwrap().push(ev))
+        Arc::new(move |ev| {
+            let (events, changed) = &*me.0;
+            events.lock().unwrap().push(ev);
+            changed.notify_all();
+        })
     }
     fn all(&self) -> Vec<PyDict> {
-        self.0.lock().unwrap().clone()
+        self.0.0.lock().unwrap().clone()
     }
     fn of_type(&self, t: &str) -> Vec<PyDict> {
         self.all()
@@ -95,14 +99,13 @@ impl RecordingEmit {
             .count()
     }
     fn wait_for(&self, t: &str, n: usize) {
-        let end = Instant::now() + Duration::from_secs(10);
-        while self.of_type(t).len() < n {
-            assert!(
-                Instant::now() < end,
-                "逾時等待 {n} 筆 {t}：{:?}",
-                self.all()
-            );
-            std::thread::sleep(Duration::from_millis(1));
+        let end = Instant::now() + Duration::from_secs(30);
+        let (events, changed) = &*self.0;
+        let mut events = events.lock().unwrap();
+        while events.iter().filter(|e| e.get("type").and_then(PyValue::as_str) == Some(t)).count() < n {
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "逾時等待 {n} 筆 {t}：{events:?}");
+            events = changed.wait_timeout(events, left).unwrap().0;
         }
     }
 }
@@ -115,10 +118,11 @@ struct Rig {
     emit: RecordingEmit,
 }
 
-fn rig() -> Rig {
+fn rig() -> Rig { rig_with_clock(FakeClock::new()) }
+
+fn rig_with_clock(clock: Arc<FakeClock>) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let counters = Arc::new(CounterStore::new(dir.path().into(), sw_pal::native().fs).unwrap());
-    let clock = FakeClock::new();
     clock.set_wall_us(1_000_000_000);
     let env = Arc::new(FakeEnv::default());
     env.vars
@@ -164,12 +168,12 @@ impl Rig {
 }
 
 fn soon() -> Instant {
-    Instant::now() + Duration::from_millis(300)
+    Instant::now() + Duration::from_secs(30)
 }
 
 /// 等到存活 worker 數符合 `want`（執行緒進入／離開主體是非同步的）。
 fn wait_live(probe: &WorkerProbe, want: usize, what: &str) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(30);
     while probe.live() != want {
         assert!(
             Instant::now() < end,
@@ -196,7 +200,7 @@ fn hold_live(probe: &WorkerProbe, want: usize, hold: Duration, what: &str) {
 /// 等到在途 job 數降到 `want`：`fire_completed` 寫在 handler 收尾釋放名額之前（Python 亦同：worker 跑完
 /// `_run_handler` 才標為閒置），要確認上一條 worker 已閒置須等名額歸還，不能只等 fire_completed。
 fn wait_inflight(d: &Dispatcher, want: usize) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(30);
     while d.inflight_for_test() != want {
         assert!(
             Instant::now() < end,
@@ -208,11 +212,34 @@ fn wait_inflight(d: &Dispatcher, want: usize) {
 }
 
 fn wait_spawn_count(sp: &FakeHandlerSpawner, n: usize) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(30);
     while sp.spawn_count() < n {
         assert!(Instant::now() < end, "逾時等待 {n} 次 run：{}", sp.spawn_count());
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// 等到 stop 進入假時鐘等待，再精確推進期限；實時 30 秒只防測試掛住。
+fn controlled_stop(d: Dispatcher, clock: &Arc<FakeClock>, expire_grace: bool) -> DispatcherStopReport {
+    let (done, result) = crossbeam_channel::bounded(1);
+    let stopped = std::thread::spawn(move || {
+        done.send(d.stop(Instant::now() + Duration::from_millis(50))).unwrap();
+    });
+    for count in 1..=if expire_grace { 2 } else { 1 } {
+        let guard = Instant::now() + Duration::from_secs(30);
+        let wait = loop {
+            let sleeps = clock.sleeps.lock().unwrap();
+            if sleeps.len() >= count { break sleeps[count - 1]; }
+            drop(sleeps);
+            assert!(result.is_empty(), "stop 不得在期限前返回");
+            assert!(Instant::now() < guard, "stop 未進入第 {count} 次時鐘等待");
+            std::thread::yield_now();
+        };
+        clock.advance(wait);
+    }
+    let report = result.recv_timeout(Duration::from_secs(30)).expect("期限後 stop 必須返回");
+    stopped.join().unwrap();
+    report
 }
 
 /// M4「無規則」：沒有事件規則的 engine 啟動後不建立任何 dispatcher worker。
@@ -287,6 +314,7 @@ fn m4_first_event_spawns_exactly_one_worker() {
     }
     hold_live(&probe, 1, Duration::from_millis(50), "依序事件");
     assert_eq!(probe.peak(), 1, "依序事件只需要一條 worker");
+    wait_inflight(&d, 0);
     assert_eq!(d.stop(soon()), DispatcherStopReport::default());
     wait_live(&probe, 0, "stop 之後");
 }
@@ -324,6 +352,7 @@ fn m4_first_event_handled_by_one_new_worker() {
         r.emit.wait_for("fire_completed", 2);
         warm.push(started.lock().unwrap().take().unwrap() - t1);
         assert_eq!(d.worker_probe_for_test().peak(), 1, "第二個事件沿用同一條");
+        wait_inflight(&d, 0);
         d.stop(soon());
     }
     cold.sort();
@@ -360,6 +389,7 @@ fn m4_nine_simultaneous_events_cap_at_eight_workers() {
     wait_live(&probe, 8, "8 個 handler 同時執行");
     sp.release_all(ok());
     r.emit.wait_for("fire_completed", 8);
+    wait_inflight(&d, 0);
     assert_eq!(d.stop(soon()), DispatcherStopReport::default());
     assert_eq!(sp.spawn_count(), 8);
     assert!(probe.peak() <= 8, "峰值 {} 超過上限 8", probe.peak());
@@ -433,7 +463,7 @@ fn m4_stuck_handler_holds_one_worker_others_proceed() {
     let d = r.start(8, sp.clone());
     let probe = d.worker_probe_for_test();
     d.dispatch(fire("o.stuck", "COM0", 1), "x".into());
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(30);
     while sp.calls().is_empty() {
         assert!(Instant::now() < end);
         std::thread::sleep(Duration::from_millis(1));
@@ -450,6 +480,7 @@ fn m4_stuck_handler_holds_one_worker_others_proceed() {
     assert_eq!(probe.peak(), 2);
     sp.unstick();
     r.emit.wait_for("fire_completed", 6);
+    wait_inflight(&d, 0);
     assert_eq!(d.stop(soon()), DispatcherStopReport::default());
     wait_live(&probe, 0, "stop 之後");
 }
@@ -457,16 +488,18 @@ fn m4_stuck_handler_holds_one_worker_others_proceed() {
 /// M4「關機時仍有 handler 在跑」：stop 期限到時 abort 仍在跑者（報告與修正前相同），worker 在 handler 返回後結束。
 #[test]
 fn m4_stop_with_running_handler_aborts_and_worker_exits() {
-    let r = rig();
+    let clock = FakeClock::at(0, 1_000_000_000);
+    let r = rig_with_clock(clock.clone());
     let sp = FakeHandlerSpawner::blocking();
     let d = r.start(8, sp.clone());
     let probe = d.worker_probe_for_test();
     d.dispatch(fire("o.a", "COM0", 1), "x".into());
     d.dispatch(fire("o.b", "COM0", 2), "x".into());
     wait_spawn_count(&sp, 2);
-    let rep = d.stop(Instant::now() + Duration::from_millis(50));
+    let rep = controlled_stop(d, &clock, false);
     assert_eq!(rep.aborted, 2);
     assert!(rep.unreaped.is_empty(), "{rep:?}");
+    r.emit.wait_for("fire_timeout", 2);
     assert_eq!(r.emit.count("fire_timeout", None), 2);
     wait_live(&probe, 0, "abort 之後");
 }
@@ -474,13 +507,14 @@ fn m4_stop_with_running_handler_aborts_and_worker_exits() {
 /// M4「關機時仍有 handler 在跑」（handler 不理 abort）：stop 回報 unreaped；handler 之後返回時 worker 結束，不再接新工作。
 #[test]
 fn m4_stop_with_ignoring_handler_reports_unreaped_then_worker_exits() {
-    let r = rig();
+    let clock = FakeClock::at(0, 1_000_000_000);
+    let r = rig_with_clock(clock.clone());
     let sp = FakeHandlerSpawner::ignore_abort();
     let d = r.start(8, sp.clone());
     let probe = d.worker_probe_for_test();
     d.dispatch(fire("o.a", "COM0", 1), "x".into());
     wait_spawn_count(&sp, 1);
-    let rep = d.stop(Instant::now() + Duration::from_millis(50));
+    let rep = controlled_stop(d, &clock, true);
     assert_eq!(rep.aborted, 1);
     assert_eq!(rep.unreaped, vec!["o.a".to_string()]);
     assert_eq!(probe.live(), 1, "handler 未返回前 worker 仍在");
@@ -506,6 +540,7 @@ fn m4_idle_worker_reclaimed_after_ttl_and_respawned_on_next_event() {
     let ev = &r.emit.of_type("fire_completed")[1];
     assert_eq!(ev.get("fire_count").and_then(PyValue::as_i64), Some(2));
     wait_live(&probe, 0, "第二次閒置期限之後");
+    wait_inflight(&d, 0);
     assert_eq!(d.stop(soon()), DispatcherStopReport::default());
     assert_eq!(probe.peak(), 1);
 }
@@ -535,7 +570,7 @@ fn m4_reclaim_races_new_events_without_losing_jobs() {
         th.join().unwrap();
     }
     let total = (4 * per_thread) as usize;
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(30);
     loop {
         let done = r.emit.count("fire_completed", None) + r.emit.count("event_dropped", None);
         if done == total {
@@ -549,6 +584,7 @@ fn m4_reclaim_races_new_events_without_losing_jobs() {
     assert_eq!(sp.spawn_count(), r.emit.count("fire_completed", None));
     assert!(probe.peak() <= 3, "峰值 {} 超過上限 3", probe.peak());
     let d = Arc::try_unwrap(d).ok().expect("dispatcher 只剩一個持有者");
+    wait_inflight(&d, 0);
     assert_eq!(d.stop(soon()), DispatcherStopReport::default());
     wait_live(&probe, 0, "stop 之後");
 }
@@ -586,7 +622,7 @@ fn m4_stop_racing_last_event_completes_every_accepted_event() {
         });
         std::thread::sleep(Duration::from_micros(500 + round * 150));
         let d = slot.lock().unwrap().take().unwrap();
-        let rep = d.stop(Instant::now() + Duration::from_secs(5));
+        let rep = d.stop(soon());
         assert_eq!(rep, DispatcherStopReport::default(), "round {round}");
         let completed_at_stop = r.emit.count("fire_completed", None);
         let accepted = sender.join().unwrap();
@@ -625,6 +661,7 @@ fn m4_worker_spawn_failure_emits_fire_failed_and_releases_slot() {
     let ev = &r.emit.of_type("fire_completed")[0];
     assert_eq!(ev.get("fire_count").and_then(PyValue::as_i64), Some(1));
     assert_eq!(r.emit.count("event_dropped", None), 0);
+    wait_inflight(&d, 0);
     assert_eq!(d.stop(soon()), DispatcherStopReport::default());
     wait_live(&probe, 0, "stop 之後");
 }
