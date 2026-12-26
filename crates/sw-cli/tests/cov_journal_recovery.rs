@@ -237,16 +237,38 @@ fn journal_whose_written_config_record_disagrees_with_disk_is_refused() {
 #[test]
 fn journal_whose_config_permissions_changed_is_refused() {
     let t = crashed();
-    put(&t, |d| set(d, &["original"], "config_written_metadata", s_("uid=0;gid=0;mode=0600")));
+    let mismatched = match sw_pal::fs_ops::file_metadata_fingerprint(&t.config_path(), false).unwrap() {
+        Some(actual) => {
+            // 從實值解析出 uid／gid／mode 並翻轉 mode 位元，確保即使測試以 root＋0600 執行也保證不同。
+            let field = |name: &str| {
+                actual
+                    .split(';')
+                    .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+                    .expect("POSIX metadata 應含 uid/gid/mode")
+            };
+            let new_mode = if field("mode") == "0600" { "0644" } else { "0600" };
+            format!("uid={};gid={};mode={new_mode}", field("uid"), field("gid"))
+        }
+        // 非 POSIX 平台實際指紋為 None，寫入有效的 POSIX 指紋使 (None, Some(_)) 判定不符。
+        None => "uid=0;gid=0;mode=0600".to_string(),
+    };
+    put(&t, |d| set(d, &["original"], "config_written_metadata", s_(&mismatched)));
     assert_refused(&t, "config_ownership_unknown", "目前 config owner/group/mode 與交易記錄不一致");
 }
 
 #[test]
 fn journal_whose_config_permission_record_is_unparsable_is_refused() {
-    // 記錄的 owner/group/mode 讀不出來：與實際檔案無法比對，一律視為不一致。
     let t = crashed();
     put(&t, |d| set(d, &["original"], "config_written_metadata", s_("garbage")));
-    assert_refused(&t, "config_ownership_unknown", "目前 config owner/group/mode 與交易記錄不一致");
+    if sw_pal::fs_ops::file_metadata_fingerprint(&t.config_path(), false).unwrap().is_some() {
+        // POSIX 上實際檔案有指紋，但 journal 的 metadata 無法解析為 None：(Some, None) 視為不一致並拒絕。
+        assert_refused(&t, "config_ownership_unknown", "目前 config owner/group/mode 與交易記錄不一致");
+    } else {
+        // 無 POSIX metadata 的平台（Windows）實際與無法解析的紀錄皆為 None：(None, None) 視為相符，可正常復原。
+        let report = t.recover().expect("必須回報復原結果");
+        assert!(report.ok, "無 POSIX metadata 平台上 (None, None) 應視為相符：{report:?}");
+        assert!(!journal_path(&t).exists(), "復原完成後 journal 必須清除");
+    }
 }
 
 #[test]
@@ -259,7 +281,8 @@ fn journal_whose_config_content_changed_is_refused() {
 #[test]
 fn journal_recorded_for_another_config_path_is_refused() {
     let t = crashed();
-    put(&t, |d| set(d, &["original"], "config_path", s_("/somewhere/else/config.yaml")));
+    let other = t.home().join("other-config.yaml").to_string_lossy().into_owned();
+    put(&t, |d| set(d, &["original"], "config_path", s_(&other)));
     assert_refused(&t, "config_path_mismatch", "路徑與交易 journal 不一致");
 }
 

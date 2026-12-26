@@ -330,12 +330,164 @@ fn on_demand_handoff_reports_unexpected_autostart_lock_errors() {
 
 #[test]
 fn wait_handoff_gone_ignores_a_non_numeric_pid_in_health_status() {
-    // health.status 回的 pid 不是整數：不能當成「換了一個 pid」而誤判為被重新拉起。
+    // 舊實例與行程掃描皆為 4242；health.status 回字串 "5252"（不同 PID 但型別錯）：
+    // 若誤把字串轉成整數會回 Relaunched，正確實作必須忽略並回 TimedOut。
+    let old = DaemonIdentity { pid: Some(4242), tree: vec![ProcIdentity { pid: 4242, start_ticks: Some(4242) }], known: true };
     let t = TestEnv::posix()
         .with_procs(vec![record(4242, POSIX_EP, vec![4242])])
         .with_rpc_ok(POSIX_EP, "health.ping", r#"{"ok":true}"#)
-        .with_rpc_ok(POSIX_EP, "health.status", r#"{"ok":true,"pid":"4242"}"#);
-    let old = DaemonIdentity { pid: Some(4242), tree: vec![ProcIdentity { pid: 4242, start_ticks: Some(4242) }], known: true };
+        .with_rpc_ok(POSIX_EP, "health.status", r#"{"ok":true,"pid":"5252"}"#);
     let outcome = t.with_cli_ctx(|ctx| wait_handoff_gone(ctx, POSIX_EP, &old, Duration::ZERO));
-    assert_eq!(outcome, HandoffWait::TimedOut);
+    assert_eq!(outcome, HandoffWait::TimedOut, "字串型別的 pid 不得被判成換了實例");
+
+    // 對照：同樣條件下回整數 5252（不同於 old.tree 中的 4242）必須判定為 Relaunched。
+    let t = TestEnv::posix()
+        .with_procs(vec![record(4242, POSIX_EP, vec![4242])])
+        .with_rpc_ok(POSIX_EP, "health.ping", r#"{"ok":true}"#)
+        .with_rpc_ok(POSIX_EP, "health.status", r#"{"ok":true,"pid":5252}"#);
+    let outcome = t.with_cli_ctx(|ctx| wait_handoff_gone(ctx, POSIX_EP, &old, Duration::ZERO));
+    assert!(
+        matches!(outcome, HandoffWait::Relaunched(_)),
+        "整數 5252 應判為 Relaunched，實得：{outcome:?}"
+    );
+}
+
+#[test]
+fn handoff_with_non_utf8_tcp_host_reports_client_error_outcome() {
+    let mut host = String::from("bad");
+    sw_proto::pyfmt::escape_surrogate(0xDC80, &mut host);
+    let bad_ep = format!("tcp://{host}:48700");
+    let t = TestEnv::posix().with_supervisor_state(SupervisionMode::SystemdUser, true, true);
+    let err = t
+        .with_cli_ctx(|ctx| {
+            graceful_stop_with(
+                ctx,
+                &SupervisionMode::SystemdUser,
+                &bad_ep,
+                false,
+                false,
+                "service_stop_wait_stop",
+                StopRpc::Handoff { reason: "update" },
+            )
+        })
+        .expect_err("主機名含非 UTF-8 跳脫必須回報 client_error");
+    match err.cause() {
+        StopFailure::Handoff(HandoffError::Unconfirmed { code, probe, outcome, pids }) => {
+            assert_eq!((code.as_str(), *probe, *outcome), ("INTERNAL_ERROR", "daemon.handoff_stop", "client_error"));
+            assert!(pids.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(t.rpc().requests().is_empty(), "編碼錯誤不得發出任何 RPC");
+}
+
+#[test]
+fn ensure_released_times_out_when_proc_scan_fails_or_finds_socketless_daemon() {
+    // 行程掃描失敗：fail-closed 逾時，不送交接。
+    let t = TestEnv::posix().with_supervisor_state(SupervisionMode::SystemdUser, true, true);
+    t.procs().fail();
+    let mut chain = Vec::new();
+    let err = t
+        .with_cli_ctx(|ctx| {
+            ensure_released_or_rehandoff(ctx, &SupervisionMode::SystemdUser, POSIX_EP, false, "update", "update_confirm_released", &mut chain)
+        })
+        .expect_err("行程掃描失敗必須逾時");
+    assert!(matches!(err, StopFailure::Timeout { phase: "update_confirm_released", .. }), "{err:?}");
+    assert!(chain.is_empty());
+
+    // 掃描到沒有 socket 資訊的 serialwrapd：無法確認是否為同一實例，fail-closed 逾時。
+    let socketless = DaemonProc {
+        pid: 4242,
+        socket: None,
+        tree: vec![ProcIdentity { pid: 4242, start_ticks: Some(4242) }],
+    };
+    let t = TestEnv::posix()
+        .with_supervisor_state(SupervisionMode::SystemdUser, true, true)
+        .with_procs(vec![socketless]);
+    let mut chain = Vec::new();
+    let err = t
+        .with_cli_ctx(|ctx| {
+            ensure_released_or_rehandoff(ctx, &SupervisionMode::SystemdUser, POSIX_EP, false, "update", "update_confirm_released", &mut chain)
+        })
+        .expect_err("缺少 socket 的行程不得略過");
+    assert!(matches!(err, StopFailure::Timeout { phase: "update_confirm_released", .. }), "{err:?}");
+    assert_eq!(t.rpc().requests().iter().filter(|r| r.1 == "daemon.handoff_stop").count(), 0);
+}
+
+#[test]
+fn ensure_released_times_out_when_identity_becomes_unknown_after_handoff_wait_timeout() {
+    // 首次掃描看到 4242 並送出交接；等待 10 秒期間仍回應 ping 但行程表已清空且 health.status 無 pid：
+    // wait_handoff_gone 逾時後重新擷取身分為 !known，必須回 Timeout 且不執行 hard_stop。
+    let t = TestEnv::posix()
+        .with_supervisor_state(SupervisionMode::SystemdUser, true, true)
+        .with_rpc_ok(POSIX_EP, "health.ping", r#"{"ok":true}"#)
+        .with_rpc_ok(POSIX_EP, "health.status", r#"{"ok":true}"#);
+    t.rpc().respond(&t.isolated_endpoint(POSIX_EP), "daemon.handoff_stop", GRANT);
+    // 第 1 次（scan_endpoint_identity）看到 4242，後續（wait_handoff_gone／capture）行程表為空。
+    t.procs().script(vec![vec![record(4242, POSIX_EP, vec![4242])], vec![]]);
+    let mut chain = Vec::new();
+    let err = t
+        .with_cli_ctx(|ctx| {
+            ensure_released_or_rehandoff(ctx, &SupervisionMode::SystemdUser, POSIX_EP, false, "update", "update_confirm_released", &mut chain)
+        })
+        .expect_err("身分不明時不得硬殺或視為已釋放");
+    match err {
+        StopFailure::Timeout { phase, id, .. } => {
+            assert_eq!(phase, "update_confirm_released");
+            assert!(!id.known, "身分不明應反映在 Timeout.id：{id:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(chain.len(), 1);
+    assert!(service_actions(&t).is_empty(), "身分不明時不得執行 hard_stop：{:?}", service_actions(&t));
+}
+
+#[test]
+fn plain_stop_and_handoff_record_hard_stop_commands_per_supervisor_mode() {
+    // WindowsService（with_sudo=true）plain stop 逾時後硬殺，ran 必須記下 sc.exe stop serialwrap。
+    let t = TestEnv::windows()
+        .with_supervisor_state(SupervisionMode::WindowsService, true, true)
+        .with_daemon_alive_forever(TestEnv::win_endpoint(), 900);
+    t.service().stop_rpc_on_hard_stop(t.rpc().clone(), TestEnv::win_endpoint());
+    let report = t
+        .with_cli_ctx(|ctx| graceful_stop(ctx, &SupervisionMode::WindowsService, TestEnv::win_endpoint(), true, false, "service_stop_wait_stop"))
+        .expect("hard stop 成功並停止 daemon 後應回 Ok");
+    assert!(!report.graceful);
+    assert!(
+        report.ran.iter().any(|cmd| cmd == &["sc.exe", "stop", "serialwrap"]),
+        "WindowsService 硬殺須記錄 sc.exe stop：{:?}",
+        report.ran
+    );
+
+    // SystemdSystem（with_sudo=true）交接逾時後硬殺，ran 必須記下 sudo systemctl stop serialwrap。
+    let t = TestEnv::posix()
+        .with_supervisor_state(SupervisionMode::SystemdSystem, true, true)
+        .with_daemon_alive_forever(POSIX_EP, 4242);
+    t.rpc().respond(&t.isolated_endpoint(POSIX_EP), "daemon.handoff_stop", GRANT);
+    t.service().stop_rpc_on_hard_stop(t.rpc().clone(), &t.isolated_endpoint(POSIX_EP));
+    let report = t
+        .with_cli_ctx(|ctx| {
+            graceful_stop_with(ctx, &SupervisionMode::SystemdSystem, POSIX_EP, true, false, "service_stop_wait_stop", StopRpc::Handoff { reason: "update" })
+        })
+        .expect("hard stop 停止 daemon 後應回 Ok");
+    assert!(!report.graceful);
+    assert!(
+        report.ran.iter().any(|cmd| cmd == &["sudo", "systemctl", "stop", "serialwrap"]),
+        "SystemdSystem+sudo 硬殺須記錄 sudo systemctl stop：{:?}",
+        report.ran
+    );
+
+    // hard_stop 回傳 rc=None（沒有實際跑外部命令）：ran 不得捏造硬殺命令。
+    let t = TestEnv::windows()
+        .with_supervisor_state(SupervisionMode::WindowsService, true, true)
+        .with_daemon_alive_forever(TestEnv::win_endpoint(), 900);
+    t.service().stop_rpc_on_hard_stop(t.rpc().clone(), TestEnv::win_endpoint());
+    t.service().respond(ServiceResult {
+        ok: true, mode: "windows-service".into(), action: "hard_stop".into(), rc: None,
+        stdout: None, stderr: None, error_code: None, hint: None, phase: None,
+    });
+    let report = t
+        .with_cli_ctx(|ctx| graceful_stop(ctx, &SupervisionMode::WindowsService, TestEnv::win_endpoint(), true, false, "service_stop_wait_stop"))
+        .unwrap();
+    assert!(!report.ran.iter().any(|cmd| cmd.first().map(String::as_str) == Some("sc.exe")), "{:?}", report.ran);
 }

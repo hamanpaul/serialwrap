@@ -312,33 +312,35 @@ fn stage_version_rejects_invalid_version_and_corrupt_existing_directory() {
 // ---- switch_entries / revert_entries -----------------------------------------------------
 
 fn posix_with_symlink_entries() -> (TestEnv, PathBuf) {
-    let t = TestEnv::posix().with_install_root().with_installed("0.4.0").with_installed(CURRENT_VERSION);
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_installed(CURRENT_VERSION)
+        .with_virtual_symlinks();
     let root = t.root();
     std::fs::create_dir_all(&root.bin).unwrap();
     for name in &root.entry_names {
         let _ = std::fs::remove_file(root.bin.join(name));
-        sw_pal::fakes::real_fs()
-            .symlink_file(&root.bin.join(name), &root.versions.join("0.4.0").join("bin").join(name))
-            .expect("建立入口 symlink 失敗");
+        t.fs_symlink_file(&root.bin.join(name), &root.versions.join("0.4.0").join("bin").join(name));
     }
     let new_version = root.versions.join(CURRENT_VERSION);
     (t, new_version)
 }
 
-fn link_target(path: &Path) -> PathBuf {
-    std::fs::read_link(path).unwrap()
+fn link_target(t: &TestEnv, path: &Path) -> PathBuf {
+    t.fs_read_link(path).expect("入口應為 symlink")
 }
 
 fn assert_entries_point_to(t: &TestEnv, version: &str) {
     let root = t.root();
     for name in &root.entry_names {
         assert_eq!(
-            link_target(&root.bin.join(name)),
+            link_target(t, &root.bin.join(name)),
             root.versions.join(version).join("bin").join(name),
             "{name} 應指向 {version}"
         );
-        assert!(!root.bin.join(format!("{name}.new")).exists(), "{name}.new 暫存必須清掉");
-        assert!(!root.bin.join(format!("{name}.restore")).exists(), "{name}.restore 暫存必須清掉");
+        assert!(!t.fs_exists(&root.bin.join(format!("{name}.new"))) && t.fs_read_link(&root.bin.join(format!("{name}.new"))).is_none(), "{name}.new 暫存必須清掉");
+        assert!(!t.fs_exists(&root.bin.join(format!("{name}.restore"))) && t.fs_read_link(&root.bin.join(format!("{name}.restore"))).is_none(), "{name}.restore 暫存必須清掉");
     }
 }
 
@@ -350,12 +352,12 @@ fn switch_entries_rejects_relative_version_dir_and_non_regular_sources() {
         Err(LayoutError::Parse { message, .. }) => assert_eq!(message, "版本目錄必須是絕對路徑"),
         other => panic!("{other:?}"),
     }
-    // 入口來源本身是 symlink：不得接受。
+    // 入口來源本身是 symlink：不得接受（指向隔離目錄內的目標，不碰主機檔案）。
+    let outside = t.home().join("outside-target");
+    std::fs::write(&outside, b"outside").unwrap();
     let source = version_dir.join("bin").join(&root.entry_names[0]);
     std::fs::remove_file(&source).unwrap();
-    sw_pal::fakes::real_fs()
-        .symlink_file(&source, std::path::Path::new("/etc/hostname"))
-        .expect("建立 symlink 失敗");
+    t.fs_symlink_file(&source, &outside);
     match t.with_cli_ctx(|ctx| layout::switch_entries(ctx, &root, &version_dir)) {
         Err(LayoutError::Parse { message, path }) => {
             assert_eq!(message, "版本入口必須是已存在的一般檔案");
@@ -401,8 +403,61 @@ fn switch_entries_reports_revert_failure_together_with_the_original_error() {
     }
     // 還原失敗時第一個入口仍指向新版：journal 必須保留，由呼叫端據此復原；暫存檔不得殘留。
     let root = t.root();
-    assert_eq!(link_target(&root.bin.join(&root.entry_names[0])), version_dir.join("bin").join(&root.entry_names[0]));
-    assert!(!root.bin.join("serialwrapd.new").exists());
+    assert_eq!(link_target(&t, &root.bin.join(&root.entry_names[0])), version_dir.join("bin").join(&root.entry_names[0]));
+    assert!(t.fs_read_link(&root.bin.join("serialwrapd.new")).is_none());
+}
+
+#[test]
+fn switch_entries_combines_revert_and_staged_cleanup_errors_when_new_entry_cannot_be_removed() {
+    // 第二個入口 replace 失敗，且後續移除 `.new` 暫存檔也失敗：revert_entries 與 switch_entries 清理錯誤都必須納入 RevertFailed。
+    let (t, version_dir) = posix_with_symlink_entries();
+    let t = t
+        .with_fs_fault_replace_source_contains("serialwrapd.new")
+        .with_fs_fault_remove_suffix(".new");
+    let root = t.root();
+    let err = t.with_cli_ctx(|ctx| layout::switch_entries(ctx, &root, &version_dir)).unwrap_err();
+    match err {
+        LayoutError::RevertFailed { original, revert } => {
+            assert!(matches!(*original, LayoutError::Io { ref message, .. } if message == "fake replace fault"), "{original:?}");
+            match *revert {
+                LayoutError::RevertEntriesFailed(errors) => {
+                    assert!(errors.len() >= 2, "revert 與收尾清理的 remove 錯誤都應保留：{errors:?}");
+                    assert!(errors.iter().all(|e| e.to_string().contains("fake remove fault")), "{errors:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    // 第一個入口仍已成功還原回 0.4.0。
+    assert_eq!(
+        link_target(&t, &root.bin.join(&root.entry_names[0])),
+        root.versions.join("0.4.0").join("bin").join(&root.entry_names[0])
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn posix_real_symlink_switch_and_revert_restore_os_symlinks() {
+    let t = TestEnv::posix().with_install_root().with_installed("0.4.0").with_installed(CURRENT_VERSION);
+    let root = t.root();
+    std::fs::create_dir_all(&root.bin).unwrap();
+    for name in &root.entry_names {
+        let entry = root.bin.join(name);
+        let _ = std::fs::remove_file(&entry);
+        sw_pal::fakes::real_fs()
+            .symlink_file(&entry, &root.versions.join("0.4.0").join("bin").join(name))
+            .expect("POSIX 真實 symlink 建立失敗");
+    }
+    let new_version = root.versions.join(CURRENT_VERSION);
+    let report = t.with_cli_ctx(|ctx| layout::switch_entries(ctx, &root, &new_version)).unwrap();
+    for name in &root.entry_names {
+        assert_eq!(std::fs::read_link(root.bin.join(name)).unwrap(), new_version.join("bin").join(name));
+    }
+    t.with_cli_ctx(|ctx| layout::revert_entries(ctx, &root, &report)).unwrap();
+    for name in &root.entry_names {
+        assert_eq!(std::fs::read_link(root.bin.join(name)).unwrap(), root.versions.join("0.4.0").join("bin").join(name));
+    }
 }
 
 #[test]
@@ -431,22 +486,34 @@ fn switch_entries_clears_generated_old_files_but_keeps_look_alikes() {
     let t = TestEnv::windows().with_install_root().with_installed("0.4.0").with_installed(CURRENT_VERSION).with_current("0.4.0", None);
     let root = t.root();
     let name = root.entry_names[0].clone();
+    let old_active_bytes = std::fs::read(root.bin.join(&name)).unwrap();
+    let stale_sentinel = b"stale-generated-sentinel";
+    assert_ne!(old_active_bytes.as_slice(), stale_sentinel);
     for generated in ["20260101-010101", "20260101-010101-007", "20260101-010101-overflow"] {
-        std::fs::write(root.bin.join(format!("{name}.old.{generated}")), b"old").unwrap();
+        std::fs::write(root.bin.join(format!("{name}.old.{generated}")), stale_sentinel).unwrap();
     }
     let keep = ["20260101-010101-12", "2026-0101-010101", "20260101-010101-ab7"];
     for suffix in keep {
         std::fs::write(root.bin.join(format!("{name}.old.{suffix}")), b"keep").unwrap();
     }
-    std::fs::write(root.bin.join(format!("other.old.20260101-010101")), b"keep").unwrap();
-    t.with_cli_ctx(|ctx| layout::switch_entries(ctx, &root, &root.versions.join(CURRENT_VERSION))).unwrap();
+    std::fs::write(root.bin.join("other.old.20260101-010101"), b"keep").unwrap();
+    let report = t.with_cli_ctx(|ctx| layout::switch_entries(ctx, &root, &root.versions.join(CURRENT_VERSION))).unwrap();
+    assert_eq!(report.old_files.len(), 2, "本次切換應保存兩個既有入口：{:?}", report.old_files);
     for generated in ["20260101-010101", "20260101-010101-007", "20260101-010101-overflow"] {
-        assert!(!root.bin.join(format!("{name}.old.{generated}")).exists(), "{generated} 是本程式產生的保存檔，應被清掉");
+        let path = root.bin.join(format!("{name}.old.{generated}"));
+        if report.old_files.contains(&path) {
+            // 若執行當秒剛好與檔名碰撞，舊哨兵仍須已被清除，磁碟上留下的是本次新建的備份內容。
+            let content = std::fs::read(&path).unwrap();
+            assert_ne!(content.as_slice(), stale_sentinel, "舊哨兵必須已被清除");
+            assert_eq!(content, old_active_bytes, "同檔名只允許來自本次新建的舊入口備份");
+        } else {
+            assert!(!path.exists(), "{generated} 是本程式產生的保存檔，應被清掉");
+        }
     }
     for suffix in keep {
-        assert!(root.bin.join(format!("{name}.old.{suffix}")).exists(), "{suffix} 不是本程式產生的格式，不得刪除");
+        assert_eq!(std::fs::read(root.bin.join(format!("{name}.old.{suffix}"))).unwrap(), b"keep", "{suffix} 不是本程式產生的格式，不得刪除");
     }
-    assert!(root.bin.join("other.old.20260101-010101").exists());
+    assert_eq!(std::fs::read(root.bin.join("other.old.20260101-010101")).unwrap(), b"keep");
 }
 
 // ---- install_lock ------------------------------------------------------------------------
@@ -479,8 +546,11 @@ fn locate_manifest_prefers_override_then_bundle_root_and_fails_closed() {
     assert_eq!(path, other);
     assert_eq!(m.bundle_version, CURRENT_VERSION);
 
-    // 覆寫路徑不存在：回到執行檔上兩層的 bundle manifest。
-    let t = good_bundle().with_var("SERIALWRAP_RELEASE_MANIFEST", "/nonexistent/manifest.json");
+    // 覆寫路徑不存在（放在測試隔離 tempdir 內，不碰主機檔案系統）：回到執行檔上兩層的 bundle manifest。
+    let t = good_bundle();
+    let missing = t.home().join("missing-manifest.json");
+    assert!(!missing.exists());
+    let t = t.with_var("SERIALWRAP_RELEASE_MANIFEST", &missing.to_string_lossy());
     let (path, _) = t.with_cli_ctx(|ctx| layout::locate_manifest(ctx)).unwrap();
     assert_eq!(path, t.bundle_dir().join("release-manifest.json"));
 

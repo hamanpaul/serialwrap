@@ -120,9 +120,23 @@ fn recover_pre_switch_releases_hold_restores_supervisor_and_clears_journal() {
 #[test]
 fn recover_refuses_when_config_snapshot_permissions_disagree_with_journal() {
     let t = crashed_at(PRE_SWITCH);
+    let snap_config = t.install_root().join("install-journal.snapshot").join("config.yaml");
+    let mismatched = match sw_pal::fs_ops::file_metadata_fingerprint(&snap_config, false).unwrap() {
+        Some(actual) => {
+            let new_mode = if actual.contains("mode=0600;") { "0644" } else { "0600" };
+            let field = |name: &str| {
+                actual
+                    .split(';')
+                    .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+                    .expect("POSIX snapshot metadata 應含 uid/gid/mtime")
+            };
+            format!("uid={};gid={};mode={new_mode};mtime={}", field("uid"), field("gid"), field("mtime"))
+        }
+        None => "uid=0;gid=0;mode=0600;mtime=1".to_string(),
+    };
     edit_journal(&t, |d| {
         if let Some(PyValue::Dict(o)) = d.0.get_mut("original") {
-            o.insert("config_original_metadata", PyValue::Str("uid=0;gid=0;mode=0600;mtime=1".into()));
+            o.insert("config_original_metadata", PyValue::Str(mismatched));
         }
     });
     let before = acts(&t);
@@ -496,30 +510,59 @@ fn recover_restores_symlink_entries_of_a_posix_install() {
         .with_idle_daemon_default(4242)
         .with_new_daemon_reporting_version(CURRENT_VERSION)
         .with_rpc_after_relaunch_seq("health.status", &[health("0.4.0").as_str()])
+        .with_virtual_symlinks()
         .with_crash_at(POST_SWITCH);
     let root = t.root();
-    // 穩定入口改成指向 0.4.0 版本檔的 symlink（POSIX 的實際佈局）。
+    // 穩定入口改成指向 0.4.0 版本檔的虛擬 symlink（跨平台驗 POSIX 佈局回復，不依賴 Windows symlink 權限）。
     for name in &root.entry_names {
         let entry = root.bin.join(name);
         let _ = std::fs::remove_file(&entry);
-        sw_pal::fakes::real_fs()
-            .symlink_file(&entry, &root.versions.join("0.4.0").join("bin").join(name))
-            .expect("建立入口 symlink 失敗");
+        t.fs_symlink_file(&entry, &root.versions.join("0.4.0").join("bin").join(name));
     }
     assert_eq!(t.run_from_bundle(&["setup"]).0, 137);
     // 中斷時入口已有一個被切到新版：確認真的被動過，才有「還原」可言。
     let moved = root.entry_names.iter().any(|name| {
-        std::fs::read_link(root.bin.join(name)).map(|target| target != root.versions.join("0.4.0").join("bin").join(name)).unwrap_or(true)
+        t.fs_read_link(&root.bin.join(name))
+            .map(|target| target != root.versions.join("0.4.0").join("bin").join(name))
+            .unwrap_or(true)
     });
     assert!(moved, "中斷注入點應發生在入口切換之後");
     let report = t.recover().unwrap();
     assert!(report.ok, "{report:?}");
     for name in &root.entry_names {
         assert_eq!(
-            std::fs::read_link(root.bin.join(name)).unwrap(),
+            t.fs_read_link(&root.bin.join(name)).unwrap(),
             root.versions.join("0.4.0").join("bin").join(name),
             "{name} 必須還原成指向 0.4.0 的 symlink"
         );
-        assert!(!root.bin.join(format!("{name}.restore.tmp")).exists(), "不得殘留暫存連結");
+        assert!(t.fs_read_link(&root.bin.join(format!("{name}.restore.tmp"))).is_none(), "不得殘留暫存連結");
     }
+}
+
+#[test]
+fn recover_pre_switch_refuses_when_original_config_existed_but_transaction_removed_it() {
+    // pre-switch journal 保留原 config 雜湊與快照，但記錄交易寫入後不存在且磁碟 config 已被刪除：
+    // verify_transaction_config 通過（written 狀態相符），original_install_state_matches 比對 original 狀態走 `_ => Ok(false)`，
+    // 因為沒有備份而回報 backup_incomplete 並保留 journal。
+    let t = crashed_at(PRE_SWITCH);
+    std::fs::remove_file(t.config_path()).unwrap();
+    edit_journal(&t, |d| {
+        if let Some(PyValue::Dict(original)) = d.0.get_mut("original") {
+            original.insert("config_written_existed", PyValue::Bool(false));
+            original.0.shift_remove("config_written_sha256");
+            original.0.shift_remove("config_written_metadata");
+        }
+    });
+    let before = acts(&t);
+    let report = t.recover().unwrap();
+    assert!(!report.ok, "{report:?}");
+    assert_eq!((report.error_code, report.reason.as_deref()), (Some("INTERNAL_ERROR"), Some("backup_incomplete")));
+    assert_eq!(
+        report.message.as_deref(),
+        Some("尚未切換的 journal 卻發現安裝入口、current 或 config 已變更；沒有完整備份可供還原")
+    );
+    assert!(report.journal_kept);
+    assert!(!t.config_path().exists(), "沒有備份時不得自行寫出 config");
+    assert_eq!(acts(&t), before, "不得動監管項");
+    assert_eq!(journal_step(&t).as_deref(), Some("stop_supervisor"));
 }
