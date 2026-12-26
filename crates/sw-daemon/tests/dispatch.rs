@@ -763,6 +763,9 @@ fn health_status_key_order_and_limits() {
             "mirror_path",
             "wal",
             "limits",
+            "profile_generation",
+            "profile_loaded_at",
+            "profile_refs",
             "multi_open",
             "foreign_holders",
             "multi_open_detail"
@@ -6347,7 +6350,7 @@ fn health_status_templates_only_with_device_warns_no_profiles() {
     );
     let k = keys(&h);
     let w = k.iter().position(|x| *x == "warnings").unwrap();
-    assert_eq!(k[w - 1], "limits");
+    assert_eq!(k[w - 1], "profile_refs");
     assert_eq!(k[w + 1], "multi_open");
 }
 

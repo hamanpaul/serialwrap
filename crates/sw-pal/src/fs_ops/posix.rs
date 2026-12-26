@@ -70,6 +70,7 @@ pub fn test_set_path_mode(path: &Path, mode: u32) -> PalResult<()> {
 }
 
 impl FsRead for NativeFsOps {
+    fn modified_ns(&self, p: &Path) -> PalResult<i128> { crate::fs_ops::modified_ns(p) }
     fn read(&self, path: &Path) -> PalResult<Vec<u8>> {
         NativeFsRead.read(path)
     }
@@ -643,6 +644,7 @@ fn set_cloexec(fd: std::os::fd::RawFd) -> io::Result<()> {
 }
 
 impl FsRead for NativeFsRead {
+    fn modified_ns(&self, p: &Path) -> PalResult<i128> { crate::fs_ops::modified_ns(p) }
     fn read(&self, path: &Path) -> PalResult<Vec<u8>> {
         fs::read(path).map_err(posix_io_error)
     }

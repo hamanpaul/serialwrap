@@ -306,6 +306,9 @@ impl PendingPty {
 struct SessionIo {
     sid: Mutex<String>,
     profile: Mutex<SessionProfile>,
+    profile_generation: AtomicU64,
+    /// M8：fallback 已重物化但 bridge 尚未提交；reload 在 ownership 鎖內拒絕這個窗口。
+    pending_detection: AtomicBool,
     /// 穩定的 actor gate；每個 bridge epoch 的 RxShared 都共用此 instance。
     actor_dispatch_gate: Arc<crate::uart_bridge::ActorDispatchGate>,
     #[cfg(feature = "test-fakes")]
@@ -488,6 +491,8 @@ struct ReleaseWatch {
 
 #[derive(Clone)]
 struct AttachOp {
+    catalog_retry: Arc<AtomicBool>,
+    catalog: Arc<Mutex<Option<Arc<crate::profile_catalog::ProfileCatalog>>>>,
     token: u64,
     /// 作業所屬 by_id；`close_parts` 關閉未確認時據此登記 `unconfirmed`。
     by_id: String,
@@ -556,6 +561,8 @@ impl AttachOp {
     ) -> AttachOp {
         let preopened_custody = preopened.as_ref().and_then(|pre| pre.custody);
         AttachOp {
+            catalog_retry: Arc::new(AtomicBool::new(false)),
+            catalog: Arc::new(Mutex::new(None)),
             token: NEXT_ATTACH_OP_TOKEN.fetch_add(1, Ordering::Relaxed),
             by_id: by_id.to_string(),
             unconfirmed: Arc::clone(unconfirmed),
@@ -956,6 +963,8 @@ impl LineQuietTestMode {
 
 /// manager 與各 executor／worker 共用的依賴與狀態。
 struct Shared {
+    #[cfg(feature = "test-fakes")]
+    ready_notifications: Mutex<Vec<Sender<String>>>,
     /// 在途的背景工作數：開埠／持久化工作者已受理、尚未執行完的工作，以及已建立、尚未結束的 attach worker 執行緒。工作
     /// 送出最後一個事件（`BridgeOpened`、`StateCommitted`、收尾後的重新 attach）之後才減一；測試台以它判定靜止。
     background_jobs: Arc<AtomicUsize>,
@@ -977,15 +986,13 @@ struct Shared {
     model: Mutex<StateModel>,
     fanout: Arc<WalHealthFanout>,
     epochs: Arc<EpochAllocator>,
-    templates: Vec<ProfileTemplate>,
-    /// `templates` 各自已編譯的樣式（計畫 C2；與 `templates` 同序）。動態偵測直接使用，也讓 pin／rematerialize 與
-    /// self-test 的 profile 建議查表時共用同一份。
-    template_patterns: Vec<Arc<TemplatePatterns>>,
-    max_sessions: usize,
+    /// L1～L8：只有 manager 持有 catalog 與重讀來源；交換使用 inner → catalog 鎖序。
+    catalog: Mutex<Arc<crate::profile_catalog::ProfileCatalog>>,
+    profile_source: Mutex<Option<Arc<dyn crate::profile_catalog::ProfileSource>>>,
+    reload_queue: Mutex<(u64, u64)>,
+    reload_cv: Condvar,
     /// BC-34：真實裝置宣告的判斷目錄。
     device_dirs: DeviceDirs,
-    /// BC-34：YAML target 的原始宣告值（sid → YAML `device_by_id`，不含 state.json override）；建構後不變。
-    yaml_declared: HashMap<String, String>,
     /// BC-34 Y12d：啟動時沿用、與真實宣告不同的 binding override（Y7）的 YAML target sid。之後某次掃描顯示 override
     /// 與宣告值是同一塊板的路徑時，照宣告值接上、清掉 override 並移出。
     legacy_overrides: Mutex<HashSet<String>>,
@@ -1048,6 +1055,8 @@ struct Shared {
     /// 只供測試（test-fakes）：alias.set 進入序列化操作鎖前的受控交錯點。
     #[cfg(feature = "test-fakes")]
     alias_pre_lock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(feature = "test-fakes")]
+    reload_alias_blocked_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 只供測試（test-fakes）：計畫 C1（Q6）——RPC 路徑送給各 actor 的 `ConsoleScan{source: Rpc}`（sid, taken_at）紀錄。
     #[cfg(feature = "test-fakes")]
     rpc_console_scans: Mutex<Vec<(String, crate::Mono)>>,
@@ -1208,13 +1217,6 @@ fn with_raw_selector(mut result: PyDict, selector: &str) -> PyDict {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn pyint_usize(value: &PyInt, default: usize) -> usize {
-    match value {
-        PyInt::Small(n) => usize::try_from(*n).unwrap_or(default),
-        PyInt::Big(n) => n.parse().unwrap_or(default),
-    }
 }
 
 fn pyint_u32(value: &PyInt, default: u32) -> u32 {
@@ -2015,6 +2017,8 @@ impl Shared {
         Option<(String, HandleParts)>,
     ) {
         use crate::mailbox::CustodyClaimOutcome;
+        // 停止者接手後本次 attach 只能取消，不會再提交 bridge。
+        if let Some(io) = io { io.pending_detection.store(false, Ordering::SeqCst); }
         let Some((by_id, rec)) = inner
             .custody
             .custody
@@ -2559,8 +2563,18 @@ impl Shared {
         self.cv.notify_all();
     }
 
+    fn catalog(&self) -> Arc<crate::profile_catalog::ProfileCatalog> { lock(&self.catalog).clone() }
+
+    fn attach_catalog(&self, op: &AttachOp) -> Arc<crate::profile_catalog::ProfileCatalog> {
+        lock(&op.catalog).get_or_insert_with(|| self.catalog()).clone()
+    }
+    fn catalog_current(&self, op: &AttachOp) -> bool {
+        let valid = self.attach_catalog(op).generation == self.catalog().generation;
+        if !valid { op.respawn.store(true, Ordering::SeqCst); }
+        valid
+    }
     fn template_by_name(&self, name: &str) -> Option<ProfileTemplate> {
-        self.templates
+        self.catalog().load.templates
             .iter()
             .find(|t| t.profile_name == name)
             .cloned()
@@ -2568,10 +2582,11 @@ impl Shared {
 
     /// `_default_passthrough_template`：優先非 command-capable 的 passthrough。
     fn default_passthrough_template(&self) -> Option<ProfileTemplate> {
-        self.templates
+        let catalog = self.catalog();
+        catalog.load.templates
             .iter()
             .find(|t| t.platform == "passthrough" && !t.command_capable())
-            .or_else(|| self.templates.iter().find(|t| t.platform == "passthrough"))
+            .or_else(|| catalog.load.templates.iter().find(|t| t.platform == "passthrough"))
             .cloned()
     }
 
@@ -2628,7 +2643,8 @@ impl Shared {
         // 不需要保存別名表；沿用 bootstrap 的 binding > 宣告值優先序，讓重啟後的保護相同。
         let snap = model.snapshot();
         for sid in snap.released.keys() {
-            if let Some(declared) = self.yaml_declared.get(sid) {
+            let catalog = self.catalog();
+            if let Some(declared) = catalog.yaml_declared.get(sid) {
                 names.insert(snap.bindings.get(sid).unwrap_or(declared).clone());
             }
         }
@@ -2898,6 +2914,8 @@ impl Shared {
         let io = Arc::new(SessionIo {
             sid: Mutex::new(sid.clone()),
             profile: Mutex::new(profile.clone()),
+            profile_generation: AtomicU64::new(self.catalog().generation),
+            pending_detection: AtomicBool::new(false),
             actor_dispatch_gate,
             #[cfg(feature = "test-fakes")]
             current_rx: Mutex::new(rx.clone()),
@@ -2947,7 +2965,7 @@ impl Shared {
                 bridge_snapshot: Some(Arc::new(move |epoch: u64| {
                     lock(&snapshot_workers).get(&epoch).map(IoWorker::snapshot)
                 })),
-                templates: Arc::new(self.templates.clone()),
+                templates: Arc::new(self.catalog().load.templates.clone()),
             });
         }
         let exec = ManagerExec {
@@ -3155,7 +3173,8 @@ impl Shared {
             // （Y7）時沒有改綁可補：不得重排，否則會對沒有 session 的宣告板每次掃描都開埠並送探測（BC-12）。
             let legacy = lock(&self.legacy_overrides);
             for e in inner.sessions.values() {
-                let Some(declared) = self.yaml_declared.get(&e.sid) else {
+                let catalog = self.catalog();
+                let Some(declared) = catalog.yaml_declared.get(&e.sid) else {
                     continue;
                 };
                 if legacy.contains(&e.sid)
@@ -3456,7 +3475,7 @@ impl Shared {
             .collect();
         inner.sessions.values().any(|e| {
             e.profile_source == "yaml-target"
-                && self.yaml_declared.get(&e.sid).is_some_and(|d| {
+                && self.catalog().yaml_declared.get(&e.sid).is_some_and(|d| {
                     is_real_device_declaration(d, &self.device_dirs)
                         && !scanned.contains(d.as_str())
                         && !scanned.contains(e.profile.device_by_id.as_str())
@@ -3542,12 +3561,12 @@ impl Shared {
             let Some(holder) = inner.session_by_id(key) else {
                 continue;
             };
-            if self.yaml_declared.contains_key(&holder.sid) {
+            if self.catalog().yaml_declared.contains_key(&holder.sid) {
                 continue;
             }
             let Some(declarer) = inner.sessions.values().find(|e| {
                 e.sid != holder.sid
-                    && self.yaml_declared.contains_key(&e.sid)
+                    && self.catalog().yaml_declared.contains_key(&e.sid)
                     && !e.released_placeholder
                     && e.profile.device_by_id != *key
                     && names.contains(&e.profile.device_by_id.as_str())
@@ -3599,9 +3618,9 @@ impl Shared {
             })
             .find_map(|n| inner.session_by_id(n))?;
         let contested = names.iter().any(|n| released.contains(*n))
-            || !self.yaml_declared.contains_key(&e.sid)
+            || !self.catalog().yaml_declared.contains_key(&e.sid)
                 && inner.sessions.values().any(|o| {
-                    self.yaml_declared.contains_key(&o.sid)
+                    self.catalog().yaml_declared.contains_key(&o.sid)
                         && names.contains(&o.profile.device_by_id.as_str())
                 });
         Some((e, contested))
@@ -3679,7 +3698,7 @@ impl Shared {
         let names = scan_names(by_id, info);
         let sticky = self.sticky_claimant_locked(inner, &names, released);
         let owner_claim = |e: &Entry| {
-            if self.yaml_declared.contains_key(&e.sid) {
+            if self.catalog().yaml_declared.contains_key(&e.sid) {
                 DeviceClaim::Yaml
             } else {
                 DeviceClaim::Session
@@ -3738,14 +3757,15 @@ impl Shared {
                 inner
                     .sessions
                     .values()
-                    .filter(move |e| self.yaml_declared.contains_key(&e.sid) == yaml)
+                    .filter(move |e| self.catalog().yaml_declared.contains_key(&e.sid) == yaml)
             };
             group()
                 .find(|e| e.profile.device_by_id == by_id)
                 .or_else(|| group().find(|e| names.contains(&e.profile.device_by_id.as_str())))
         };
         if let Some(e) = pick(true) {
-            if let Some(declared) = self.yaml_declared.get(&e.sid) {
+            let catalog = self.catalog();
+            if let Some(declared) = catalog.yaml_declared.get(&e.sid) {
                 if *declared != e.profile.device_by_id
                     && names.contains(&declared.as_str())
                     && !e.released_placeholder
@@ -3774,7 +3794,7 @@ impl Shared {
             .find(|e| {
                 legacy.contains(&e.sid)
                     && !e.released_placeholder
-                    && self.yaml_declared.get(&e.sid).map(String::as_str) == Some(by_id)
+                    && self.catalog().yaml_declared.get(&e.sid).map(String::as_str) == Some(by_id)
                     && e.profile.device_by_id != by_id
                     && names.contains(&e.profile.device_by_id.as_str())
             })
@@ -3807,7 +3827,8 @@ impl Shared {
     /// BC-34 H6：YAML target `e` 沿用啟動時的舊 override，裝置表以該 override 登錄的板子同時帶有它的宣告值，且宣告值沒有
     /// 別的 session 使用 → 回傳宣告值。
     fn declared_alias_locked(&self, inner: &Inner, e: &Entry) -> Option<String> {
-        let declared = self.yaml_declared.get(&e.sid)?;
+        let catalog = self.catalog();
+        let declared = catalog.yaml_declared.get(&e.sid)?;
         let current = &e.profile.device_by_id;
         (!e.released_placeholder
             && current != declared
@@ -4007,7 +4028,18 @@ impl Shared {
         by_id: &str,
         after_clear: bool,
         dynamic_only: bool,
+        preopened: Option<Preopened>,
+    ) {
+        self.spawn_attach_mode(by_id, after_clear, dynamic_only, preopened, false);
+    }
+
+    fn spawn_attach_mode(
+        self: &Arc<Self>,
+        by_id: &str,
+        after_clear: bool,
+        dynamic_only: bool,
         mut preopened: Option<Preopened>,
+        catalog_retry: bool,
     ) {
         let released = self.released_by_ids();
         let pins = self.model_snapshot().profile_pins;
@@ -4088,7 +4120,7 @@ impl Shared {
             }
             return;
         }
-        if released.contains(by_id) {
+        if released.contains(by_id) && !catalog_retry {
             drop(inner);
             if let Some(pre) = preopened {
                 self.enqueue_custody_job(crate::custody::ActorExitedJob::CloseHeld {
@@ -4193,8 +4225,8 @@ impl Shared {
                 .get(by_id)
                 .and_then(|p| self.template_by_name(p))
                 .is_some_and(|t| t.profile_name != e.profile.template.profile_name);
-            let needs_reresolve = e.profile_source != "yaml-target"
-                && (pin_differs || (e.profile_source == "fallback" && !self.templates.is_empty()));
+            let needs_reresolve = e.io.profile_generation.load(Ordering::SeqCst) != self.catalog().generation || e.profile_source != "yaml-target"
+                && (pin_differs || (e.profile_source == "fallback" && !self.catalog().load.templates.is_empty()));
             // BC-34 H6：沿用舊同板 override 的 YAML target，開埠前由 worker 改用宣告值（`reattach_existing`）。
             legacy_target = self.declared_alias_locked(&inner, e).is_some();
             if !(needs_reresolve || legacy_target) || preopened.is_some() {
@@ -4226,6 +4258,8 @@ impl Shared {
             // 既有 session 的 #181 再解析（W6）：外部 attach 協定，停止由該 session 的 actor 收尾（設計 §3.1.4 W6）。
             op.external.store(true, Ordering::SeqCst);
         }
+        op.catalog_retry.store(catalog_retry, Ordering::SeqCst);
+        *lock(&op.catalog) = Some(self.catalog());
         inner.inflight.insert(by_id.to_string(), op.clone());
         drop(inner);
         self.spawn_attach_worker(by_id, op);
@@ -4379,6 +4413,7 @@ impl Shared {
 
     /// attach worker 本體（`_attach_by_id`）：既有 session → #181 再解析；否則 DETACHED-rebind 或動態偵測。
     fn attach_worker(self: &Arc<Self>, by_id: &str, op: &AttachOp) {
+        let _catalog = self.attach_catalog(op);
         let existing = {
             let inner = lock(&self.inner);
             match inner.session_by_id(by_id) {
@@ -4435,14 +4470,14 @@ impl Shared {
                 return;
             }
         }
-        if self.templates.is_empty() {
+        if self.catalog().load.templates.is_empty() {
             let _ = op.close_preopened_with_receipt();
             return;
         }
-        if lock(&self.inner).sessions.len() >= self.max_sessions {
+        if lock(&self.inner).sessions.len() >= self.catalog().max_sessions {
             self.warn(format!(
                 "已達 max_sessions={}，忽略裝置 {by_id}",
-                self.max_sessions
+                self.catalog().max_sessions
             ));
             let _ = op.close_preopened_with_receipt();
             return;
@@ -4457,7 +4492,7 @@ impl Shared {
         if e.profile_source != "yaml-target" {
             return false;
         }
-        match self.yaml_declared.get(&e.sid) {
+        match self.catalog().yaml_declared.get(&e.sid) {
             Some(declared) => {
                 is_real_device_declaration(declared, &self.device_dirs)
                     || e.profile.device_by_id != *declared
@@ -4628,6 +4663,11 @@ impl Shared {
     }
 
     /// 對 by_id 的 session 送 `DeviceAttached`（裝置在線且未 stopping 時）。
+    fn mark_profile_generation(&self, sid: &str, generation: u64) {
+        if let Some(e) = lock(&self.inner).sessions.get(sid) {
+            e.io.profile_generation.store(generation, Ordering::SeqCst);
+        }
+    }
     fn send_attached(&self, by_id: &str) {
         let target = {
             let inner = lock(&self.inner);
@@ -4674,7 +4714,7 @@ impl Shared {
     /// `origin/main:sw_core/session_manager.py:4258`、`:4299`、`:5523`）。
     fn still_valid(&self, by_id: &str, real: &str, op: &AttachOp) -> bool {
         let inner = lock(&self.inner);
-        !inner.stopping
+        self.catalog_current(op) && !inner.stopping
             && !op.cancelled.load(Ordering::SeqCst)
             && !self.unconfirmed_closes.contains(by_id)
             && inner.device_path(by_id) == Some(real)
@@ -4734,11 +4774,12 @@ impl Shared {
         close_receipt: Option<CloseReceipt>,
     ) {
         if self.finish_worker_op(by_id, op, close_receipt) {
-            self.spawn_attach_with(
+            self.spawn_attach_mode(
                 by_id,
                 op.after_clear.load(Ordering::SeqCst),
                 op.dynamic_only,
                 None,
+                op.catalog_retry.load(Ordering::SeqCst),
             );
         }
     }
@@ -4979,6 +5020,7 @@ impl Shared {
 
     /// `_attach_by_id_dynamic`：pin > sticky > detect > fallback；PROBE 與正式 bridge 共用同一預開 handle。
     fn attach_dynamic(self: &Arc<Self>, by_id: &str, op: &AttachOp) {
+        let catalog = self.attach_catalog(op);
         let Some(real) = lock(&self.inner).device_path(by_id).map(str::to_string) else {
             return;
         };
@@ -4988,7 +5030,7 @@ impl Shared {
         if let Some(t) = snap
             .profile_pins
             .get(by_id)
-            .and_then(|p| self.template_by_name(p))
+            .and_then(|p| catalog.load.templates.iter().find(|t| &t.profile_name == p).cloned())
         {
             tpl = Some(t);
             source = "pin";
@@ -4997,7 +5039,7 @@ impl Shared {
             if let Some(t) = snap
                 .profile_detected
                 .get(by_id)
-                .and_then(|p| self.template_by_name(p))
+                .and_then(|p| catalog.load.templates.iter().find(|t| &t.profile_name == p).cloned())
             {
                 tpl = Some(t);
                 source = "sticky";
@@ -5044,6 +5086,7 @@ impl Shared {
                                 &e,
                                 tpl.as_ref(),
                                 source,
+                                op,
                             );
                             return;
                         }
@@ -5067,7 +5110,7 @@ impl Shared {
             detect_bootloader = bootloader;
         }
         if tpl.is_none() {
-            tpl = self.default_passthrough_template();
+            tpl = catalog.load.templates.iter().find(|t| t.platform == "passthrough" && !t.command_capable()).or_else(|| catalog.load.templates.iter().find(|t| t.platform == "passthrough")).cloned();
             source = "fallback";
         }
         let Some(tpl) = tpl else {
@@ -5078,10 +5121,10 @@ impl Shared {
         let mut parts = Some(parts);
         let actor = {
             let mut inner = lock(&self.inner);
-            let valid = !inner.stopping
+            let valid = self.catalog_current(op) && !inner.stopping
                 && !op.cancelled.load(Ordering::SeqCst)
                 && inner.device_path(by_id) == Some(real.as_str())
-                && inner.sessions.len() < self.max_sessions
+                && inner.sessions.len() < self.catalog().max_sessions
                 && inner.session_by_id(by_id).is_none();
             if valid {
                 // handle 自帳本認領而來（佔位開埠、parked 續行）者帶原 token，出生即接管時沿用同一紀錄（C1′）。
@@ -5142,15 +5185,16 @@ impl Shared {
         err: &OpenError,
         tpl: Option<&ProfileTemplate>,
         source: &str,
+        op: &AttachOp,
     ) {
         if self.released_by_ids().contains(by_id) {
             return;
         }
         let mut inner = lock(&self.inner);
-        if inner.stopping
+        if !self.catalog_current(op) || inner.stopping
             || inner.device_path(by_id) != Some(real)
             || inner.session_by_id(by_id).is_some()
-            || inner.sessions.len() >= self.max_sessions
+            || inner.sessions.len() >= self.catalog().max_sessions
         {
             return;
         }
@@ -5291,10 +5335,11 @@ impl Shared {
         let raw = String::from_utf8_lossy(&bytes);
         // `login_fsm.detect_template`：只略過 passthrough 與 console_unlock_env（P7 Task 3 退役 Slice 2.1 能力閘，
         // post_login_cmd 模板恢復為候選）。
+        let catalog = self.attach_catalog(op);
         let candidates = || {
-            self.templates
+            catalog.load.templates
                 .iter()
-                .zip(&self.template_patterns)
+                .zip(&catalog.patterns)
                 .filter(|(tpl, _)| {
                     tpl.platform != "passthrough"
                         && !tpl
@@ -5347,6 +5392,7 @@ impl Shared {
 
     /// 既有 session 重新 attach 前的 profile 再解析（#181 `_reresolve_profile_on_reattach`）。
     fn reattach_existing(self: &Arc<Self>, sid: &str, by_id: &str, op: &AttachOp) {
+        let catalog = self.attach_catalog(op);
         // 0.5.3 收斂（Q6 優先於 Q5，與 V053-decd40e-3 同型）：作業已被取消就不再代為通知。改指不得自動開新路徑；拔除後的插回
         // 與之後的再解析要求由收尾重起的作業處理；release、改綁、shutdown 由各自的停止收尾。
         if op.cancelled.load(Ordering::SeqCst) {
@@ -5363,7 +5409,7 @@ impl Shared {
             return;
         };
         let state = str_of(&public, "state").unwrap_or_default();
-        if state == "RELEASED" || self.released_by_ids().contains(by_id) {
+        if state == "RELEASED" || (!op.catalog_retry.load(Ordering::SeqCst) && self.released_by_ids().contains(by_id)) {
             return;
         }
         // 先取用再讀 `after_clear`（`spawn_attach_with` 以相反順序寫入）：同時到達的要求至少由其中一方處理。
@@ -5374,6 +5420,11 @@ impl Shared {
             self.send_attached(by_id);
             return;
         }
+        // 只有這次離線套用更新 self-test 的建議快照；reload 不觸碰現有連線。
+        let updated = self.request(sid, SessionRequest::SetSuggestionTemplates {
+            templates: Arc::new(catalog.load.templates.clone()),
+        }, QUERY_TIMEOUT);
+        if !updated.as_ref().is_ok_and(is_ok) { return; }
         let (source, cur_name) = {
             let inner = lock(&self.inner);
             match inner.sessions.get(sid) {
@@ -5385,19 +5436,32 @@ impl Shared {
             }
         };
         if source == "yaml-target" {
-            // BC-34 H6：開埠前改用宣告值；未受理時照目前名稱接上，override 留到下一次。YAML target 不做 profile 再解析。
-            let switched = (!op.cancelled.load(Ordering::SeqCst))
+            if let Some(target) = catalog.load.profiles.iter().find(|p| {
+                let inner = lock(&self.inner);
+                inner.sessions.get(sid).is_some_and(|e| p.com == e.profile.com
+                    && (p.device_by_id == e.profile.device_by_id || inner.devices.values().any(|info| {
+                        let names = device_names(info);
+                        names.contains(&p.device_by_id.as_str()) && names.contains(&e.profile.device_by_id.as_str())
+                    })))
+            }) {
+                if !self.catalog_current(op) { return; }
+                if self.rematerialize(sid, &target.template, "yaml-target", catalog.generation, Some(target)).is_none() { self.catalog_current(op); return; }
+            }
+            self.mark_profile_generation(sid, catalog.generation);
+            // BC-34 H6：開埠前改用宣告值；未受理時照目前名稱接上，override 留到下一次。
+            let switched = (!op.cancelled.load(Ordering::SeqCst) && !op.catalog_retry.load(Ordering::SeqCst))
                 .then(|| self.switch_to_declared(sid))
                 .flatten();
             self.send_attached(switched.as_deref().unwrap_or(by_id));
             return;
         }
         let pins = self.model_snapshot().profile_pins;
-        if let Some(pinned) = pins.get(by_id).and_then(|p| self.template_by_name(p)) {
+        if let Some(pinned) = pins.get(by_id).and_then(|p| catalog.load.templates.iter().find(|t| &t.profile_name == p).cloned()) {
             // 可解析的 pin 為最高優先：改用它並繞過偵測（契約即「繞過偵測」）。
-            if pinned.profile_name != cur_name {
-                self.rematerialize(sid, &pinned, "pin");
+            if pinned.profile_name != cur_name || lock(&self.inner).sessions.get(sid).is_some_and(|e| e.io.profile_generation.load(Ordering::SeqCst) != catalog.generation) {
+                if self.rematerialize(sid, &pinned, "pin", catalog.generation, None).is_none() { self.catalog_current(op); return; }
             }
+            self.mark_profile_generation(sid, catalog.generation);
             self.send_attached(by_id);
             return;
         }
@@ -5406,7 +5470,8 @@ impl Shared {
             public.get("boot_quiet_remaining_s"),
             Some(PyValue::Null) | None
         );
-        if source != "fallback" || self.templates.is_empty() || quiet {
+        if source != "fallback" || catalog.load.templates.is_empty() || quiet {
+            self.mark_profile_generation(sid, catalog.generation);
             self.send_attached(by_id);
             return;
         }
@@ -5498,13 +5563,30 @@ impl Shared {
             self.abort_external_attach(sid, by_id, token, Some(parts));
             return;
         }
+        let mut detection_window = PendingDetectionGuard(
+            lock(&self.inner).sessions.get(sid).map(|e| e.io.clone()),
+        );
         let mut sid_now = sid.to_string();
         if let Some(t) = detected {
-            if t.profile_name != cur_name {
-                if let Some(new_sid) = self.rematerialize(sid, &t, "detected") {
-                    sid_now = new_sid;
+            // M3：命中看來源、內容及世代；同名 fallback 命中也必須完成重物化。
+            let needs_materialize = lock(&self.inner).sessions.get(sid).is_some_and(|e| {
+                e.profile_source != "detected" || e.profile.template != t
+                    || e.io.profile_generation.load(Ordering::SeqCst) != catalog.generation
+            });
+            if needs_materialize {
+                match self.rematerialize(sid, &t, "detected", catalog.generation, None) {
+                    Some(new_sid) => sid_now = new_sid,
+                    None => {
+                        self.catalog_current(op);
+                        self.abort_external_attach(sid, by_id, token, Some(parts));
+                        return;
+                    }
                 }
             }
+            self.mark_profile_generation(&sid_now, catalog.generation);
+        } else {
+            // 未命中才保留 fallback；與命中但重物化失敗的路徑分開。
+            self.mark_profile_generation(sid, catalog.generation);
         }
         // 第 3 步：鎖內存回 `Held{Session}`，以不變的 ActorId 寫入 owner，再 `try_send CustodyOffer`；送不出去（Full）
         // 由 actor 的 `CustodyPoll` 補收，actor 已結束（Disconnected）就由此關閉並結算（設計 §3.1.5）。Python 再偵測不寫
@@ -5532,7 +5614,10 @@ impl Shared {
             }
         };
         match offered {
-            Ok(Ok(())) | Ok(Err(crossbeam_channel::TrySendError::Full(_))) => {}
+            Ok(Ok(())) | Ok(Err(crossbeam_channel::TrySendError::Full(_))) => {
+                // actor 已接受（或將由 PollCustody 補收）；關閉責任交給開埠工作／停止／actor 結束。
+                detection_window.0.take();
+            }
             Ok(Err(crossbeam_channel::TrySendError::Disconnected(_))) => {
                 self.close_unoffered_custody(by_id, token);
             }
@@ -5744,10 +5829,14 @@ impl Shared {
         sid: &str,
         tpl: &ProfileTemplate,
         source: &str,
+        generation: u64,
+        yaml_target: Option<&SessionProfile>,
     ) -> Option<String> {
-        let (old_profile, new_sid, alias, alias_kind, stale_automatic_alias) = {
+        let (old_profile, old_source, new_sid, alias, alias_kind, stale_automatic_alias, stale_yaml_alias) = {
             let inner = lock(&self.inner);
             let e = inner.sessions.get(sid)?;
+            // M9：尚未改動 actor／alias 前已過期，直接由呼叫端按 L3 重偵測。
+            if self.catalog().generation != generation { return None; }
             let old = e.profile.clone();
             let new_sid = format!("{}:{}", tpl.profile_name, old.com);
             if new_sid != sid && inner.sessions.contains_key(&new_sid) {
@@ -5758,10 +5847,18 @@ impl Shared {
             let registry = AliasRegistry::load(self.model_snapshot().aliases);
             let choice = registry.resolve_for_session(sid, &old.device_by_id, &automatic_alias);
             let (mut alias, mut kind) = match choice.kind {
-                AliasKind::Automatic => (automatic_alias, AliasKind::Automatic),
+                AliasKind::Automatic if old.template.profile_name != tpl.profile_name => (automatic_alias, AliasKind::Automatic),
                 _ => (choice.alias, choice.kind),
             };
-            if alias_taken(&inner, &alias, Some(sid)) {
+            // YAML 管理的 alias 隨新宣告更新；使用者另設的持久化 alias 仍優先。
+            let managed_yaml = yaml_target.is_some()
+                && e.configured_yaml_alias.as_deref() == Some(old.alias.as_str());
+            if managed_yaml {
+                alias = yaml_target.expect("已確認 YAML revision").alias.clone();
+                kind = AliasKind::Session;
+            }
+            if registry.conflicts_with_claim(&alias, sid, &old.device_by_id)
+                || alias_taken(&inner, &alias, Some(sid)) {
                 alias = unique_automatic_alias(
                     &inner,
                     &registry,
@@ -5775,11 +5872,14 @@ impl Shared {
                 && kind == AliasKind::Automatic
                 && registry.is_explicit_automatic_session_alias(&old.alias))
             .then(|| old.alias.clone());
-            (old, new_sid, alias, kind, stale_automatic_alias)
+            let stale_yaml_alias = (managed_yaml && old.alias != alias).then(|| old.alias.clone());
+            (old, e.profile_source.clone(), new_sid, alias, kind, stale_automatic_alias, stale_yaml_alias)
         };
         let mut profile = old_profile.clone();
         profile.template = tpl.clone();
         profile.alias = alias.clone();
+        if let Some(target) = yaml_target { profile.act_no = target.act_no.clone(); }
+        let yaml_alias = yaml_target.filter(|p| p.alias == alias).map(|p| p.alias.clone());
         let r = self.request(
             sid,
             SessionRequest::SetProfile {
@@ -5804,12 +5904,24 @@ impl Shared {
                 hook();
             }
         }
+        // SetProfile 不開埠；只有世代仍有效才提交 registry 與 manager 鏡像。
+        let mut inner = lock(&self.inner);
+        if self.catalog().generation != generation {
+            drop(inner);
+            let _ = self.request(sid, SessionRequest::SetProfile {
+                profile: old_profile, profile_source: old_source,
+            }, QUERY_TIMEOUT);
+            return None;
+        }
         // state.json 先落盤（alias 列搬移、binding key 搬移），再於鏡像改名：外部觀察到新 sid 時檔案已一致。
         let now = self.now_iso();
         let old_sid = sid.to_string();
         let target_sid = new_sid.clone();
         let by_id = old_profile.device_by_id.clone();
         if let Err(e) = self.commit_sync(move |m| {
+            if let Some(stale_alias) = stale_yaml_alias {
+                m.apply(StateDelta::AliasSet { alias: stale_alias, row: None });
+            }
             if let Some(stale_alias) = stale_automatic_alias {
                 m.apply(StateDelta::AliasSet {
                     alias: stale_alias,
@@ -5828,7 +5940,11 @@ impl Shared {
                     });
                 }
             }
-            match alias_kind {
+            if let Some(yaml_alias) = yaml_alias {
+                m.apply(StateDelta::AliasSet {
+                    alias: yaml_alias.clone(), row: Some(yaml_alias_row(&target_sid, &yaml_alias, &now)),
+                });
+            } else { match alias_kind {
                 AliasKind::ById => {}
                 AliasKind::Session => {
                     let mut registry = AliasRegistry::load(m.snapshot().aliases.clone());
@@ -5846,11 +5962,11 @@ impl Shared {
                     });
                 }
             }
+            }
         }) {
             self.warn(format!("state.json 寫入失敗（rematerialize {sid}）：{e:?}"));
         }
         let rekeyed = {
-            let mut inner = lock(&self.inner);
             let actor_id = inner.actor_id(sid);
             let mut rekeyed = new_sid == sid;
             let entries = std::mem::take(&mut inner.sessions);
@@ -5861,8 +5977,14 @@ impl Shared {
                     if e.profile.device_by_id != profile.device_by_id {
                         inner.deliverer.cancel_obligation(sid, None);
                     }
+                    if source == "detected" && e.profile_source == "fallback" {
+                        // 與 reload 的檢查／交換持有同一把 ownership 鎖。
+                        e.io.pending_detection.store(true, Ordering::SeqCst);
+                    }
                     e.profile = profile.clone();
                     e.profile_source = source.to_string();
+                    if let Some(target) = yaml_target { e.configured_yaml_alias = Some(target.alias.clone()); }
+                    e.io.profile_generation.store(generation, Ordering::SeqCst);
                     *lock(&e.io.sid) = new_sid.clone();
                     *lock(&e.io.profile) = profile.clone();
                     inner.sessions.insert(new_sid.clone(), e);
@@ -5900,6 +6022,8 @@ impl Shared {
     fn handle_note(&self, note: ManagerNote) {
         match note {
             ManagerNote::SessionReady { sid, via_attach } => {
+                #[cfg(feature = "test-fakes")]
+                lock(&self.ready_notifications).retain(|tx| tx.send(sid.clone()).is_ok());
                 if via_attach {
                     self.maybe_persist_sticky(&sid);
                 }
@@ -6348,6 +6472,14 @@ struct ManagerExec {
     prepared_human_guards: VecDeque<crate::uart_bridge::HumanInFlightGuard>,
 }
 
+/// M8：未交付的偵測／開埠工作在任何 return 或 unwind 都關閉窗口；成功 offer 才移交責任。
+struct PendingDetectionGuard(Option<Arc<SessionIo>>);
+impl Drop for PendingDetectionGuard {
+    fn drop(&mut self) {
+        if let Some(io) = &self.0 { io.pending_detection.store(false, Ordering::SeqCst); }
+    }
+}
+
 /// actor 外的單執行緒 FIFO 工作者（有界佇列；延遲建立，executor 卸除即結束）。
 /// 佇列滿時 `submit` 回 `false`，呼叫端須立即以失敗結果回報，不得阻塞 actor。
 struct JobQueue {
@@ -6417,6 +6549,7 @@ impl JobQueue {
 
 /// 開埠所需、可移出 actor 的狀態。
 struct OpenCtx {
+    profile_generation: u64,
     shared: Arc<Shared>,
     io: Arc<SessionIo>,
     fence: Arc<Fence>,
@@ -6982,6 +7115,17 @@ impl OpenCtx {
             }
             return Err(OpenFailure::CloseBlocked);
         }
+        // L3／L4：手動離線 attach 也必須先以目前 catalog 解析，不能先用舊 UART 嘗試開埠。
+        if self.profile_generation != self.shared.catalog().generation {
+            let changed = OpenFailure::Other(PalError::plain(PalErrorKind::Io, "PROFILE_CATALOG_CHANGED"));
+            if let Some(pre) = pre {
+                return Err(close_or_fail(pre.parts, pre.custody, changed));
+            }
+            if let Some(token) = custody_token {
+                self.settle_open_no_handle(&by_id, token, control);
+            }
+            return Err(changed);
+        }
         // 新開埠與帳本認領都保留 token：之後 bridge 關閉時結算同一紀錄。
         let fresh_open = pre.is_none();
         let handle_custody = custody_token.or_else(|| pre.as_ref().and_then(|pre| pre.custody));
@@ -7069,13 +7213,20 @@ impl OpenCtx {
                 OpenFailure::CloseBlocked,
             ));
         }
+        // L3：catalog 的提交與 bridge 的提交使用同一 ownership 鎖。
+        let mut catalog_commit = lock(&self.shared.inner);
+        if self.profile_generation != self.shared.catalog().generation {
+            drop(catalog_commit);
+            return Err(close_or_fail(HandleParts::split(handle), handle_custody,
+                OpenFailure::Other(PalError::plain(PalErrorKind::Io, "PROFILE_CATALOG_CHANGED"))));
+        }
         let epoch = self.shared.epochs.next();
         if let Some(token) = handle_custody {
             // adopt 提交點（manager 鎖內，設計 §3.1.4 W3 → W3′）：紀錄已有取消（release、bind、shutdown、改指）就轉 Closing、
             // 關閉而不接手（不啟動 IoWorker、零 TX），關閉終態另以 `CustodyTerminal` 回報；否則提交（`Bridged`），之後的
             // 停止由確認接手的 actor 排空（Python 交接點見 `cancelled` 即中止，`origin/main:sw_core/session_manager.py:5701-5712`）。
             let cancelled = {
-                let mut inner = lock(&self.shared.inner);
+                let inner = &mut *catalog_commit;
                 match inner
                     .custody
                     .custody
@@ -7099,6 +7250,7 @@ impl OpenCtx {
                 }
             };
             if cancelled {
+                drop(catalog_commit);
                 let receipt = HandleParts::split(handle).close();
                 let closed = receipt.closed;
                 self.shared
@@ -7110,6 +7262,9 @@ impl OpenCtx {
                 });
             }
         }
+        // M8：bridge 已在 ownership 鎖內提交，才允許下一次 reload。
+        self.io.pending_detection.store(false, Ordering::SeqCst);
+        drop(catalog_commit);
         let observers = lock(&self.shared.rx_observers).clone();
         // Python 每次 attach 新建 `UARTBridge`：RX 視窗、速率、總量、最後 RX 時刻一律歸零（審查 F51）。
         let rx = RxShared::new_with_actor_dispatch_gate(
@@ -7469,6 +7624,7 @@ impl ManagerExec {
     /// 把開埠工作交給本 session 的開埠工作者；結果以 `BridgeOpened` 回送（actor 已結束時交回收者排空）。
     fn submit_open_job(&mut self, tx: &ControlSender, kind: OpenJobKind) {
         let ctx = OpenCtx {
+            profile_generation: self.io.profile_generation.load(Ordering::SeqCst),
             shared: self.shared.clone(),
             io: self.io.clone(),
             fence: self.fence.clone(),
@@ -7481,6 +7637,7 @@ impl ManagerExec {
         let control = tx.clone();
         let opened_rx = self.opened_rx.clone();
         let opened_listener = self.opened_listener.clone();
+        let detection_window = PendingDetectionGuard(Some(self.io.clone()));
         let submitted = self.open_jobs.submit(Box::new(move || {
             let result = match kind {
                 OpenJobKind::Plain {
@@ -7526,6 +7683,8 @@ impl ManagerExec {
                     }
                 }
             }
+            // 結果已確定；必須在 actor 接收結果並開始下一次 attach 之前關閉舊窗口。
+            drop(detection_window);
             let sent = control.send(ControlEvent::BridgeOpened {
                 epoch_hint: 0,
                 result,
@@ -7590,6 +7749,7 @@ impl ManagerExec {
         precheck_holders: bool,
     ) {
         let ctx = OpenCtx {
+            profile_generation: self.io.profile_generation.load(Ordering::SeqCst),
             shared: self.shared.clone(),
             io: self.io.clone(),
             fence: self.fence.clone(),
@@ -8505,6 +8665,9 @@ impl EffectExecutor for ManagerExec {
                 let _ = self.shared.note_tx.send(note);
             }
             Effect::Warn(msg) => self.shared.warn(msg),
+            Effect::RetryProfileAttach { by_id } => {
+                self.shared.spawn_attach_mode(&by_id, true, false, None, true)
+            }
             Effect::Reattach { by_id, .. } => {
                 self.shared.spawn_attach_with(&by_id, true, false, None)
             }
@@ -8603,6 +8766,9 @@ impl Shared {
                 let jobs = {
                     let mut inner = lock(&self.inner);
                     inner.deliverer.cancel_obligations_for_actor(actor);
+                    for entry in inner.sessions.values().filter(|entry| entry.actor_id == actor) {
+                        entry.io.pending_detection.store(false, Ordering::SeqCst);
+                    }
                     inner.custody.handle_actor_exited(actor)
                 };
                 for job in jobs {
@@ -8779,6 +8945,13 @@ impl crate::custody::DelivererCallback for WeakSharedDeliverer {
 // ---------------------------------------------------------------------------
 
 impl SessionManager {
+    /// 測試只等待實際 READY 事件，逾時由呼叫端作失敗保護。
+    #[cfg(feature = "test-fakes")]
+    pub fn ready_notifications_for_test(&self) -> Receiver<String> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        lock(&self.shared.ready_notifications).push(tx);
+        rx
+    }
     pub fn new(deps: ManagerDeps) -> Arc<SessionManager> {
         Self::new_with_initial_devices(deps, &[])
     }
@@ -8821,19 +8994,14 @@ impl SessionManager {
         let (watcher_tx, watcher_rx) = crossbeam_channel::unbounded();
         let (reaper_cmd_tx, reaper_cmd_rx) = crossbeam_channel::unbounded();
         let (reaper_event_tx, reaper_event_rx) = crate::mailbox::control_channel_unbounded();
-        let max_sessions = pyint_usize(&load.max_sessions, 16);
+        let catalog_loaded_at = iso_utc_now(clock.wall_unix_us());
         let unconfirmed_closes = UnconfirmedCloses::new();
         // 送達者的凍結狀態取自正式的交接 admission 邊界（命令登錄表的 gate；`Service::handoff_stop` 與 session actor 的
         // 交接延後共用同一物件），正式交接凍結即暫停送達、凍結區間不計入 30 s 總時限（設計 §3.1.7、C4）。
         let admission = registry.admission_gate();
-        // BC-34：同 sid 以第一個 target 為準（與 `bootstrap_sessions` 建立 session 的順序相同）。
-        let mut yaml_declared: HashMap<String, String> = HashMap::new();
-        for p in &load.profiles {
-            yaml_declared
-                .entry(target_sid(p))
-                .or_insert_with(|| p.device_by_id.clone());
-        }
         let shared = Arc::new(Shared {
+            #[cfg(feature = "test-fakes")]
+            ready_notifications: Mutex::new(Vec::new()),
             background_jobs: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-fakes")]
             line_quiet_override_ns: Mutex::new(LineQuietTestMode::Product),
@@ -8853,15 +9021,14 @@ impl SessionManager {
             model: Mutex::new(StateModel::new(loaded)),
             fanout,
             epochs: EpochAllocator::new(),
-            templates: load.templates.clone(),
-            template_patterns: load
-                .templates
-                .iter()
-                .map(TemplatePatterns::for_template)
-                .collect(),
-            max_sessions,
+            catalog: Mutex::new(Arc::new(crate::profile_catalog::ProfileCatalog::new(
+                crate::profile_catalog::ProfileCandidate { load: load.clone(), refs: Vec::new() },
+                1, catalog_loaded_at,
+            ))),
+            profile_source: Mutex::new(None),
+            reload_queue: Mutex::new((0, 0)),
+            reload_cv: Condvar::new(),
             device_dirs,
-            yaml_declared,
             legacy_overrides: Mutex::new(HashSet::new()),
             pending_override_warnings: Mutex::new(
                 defer_override_warnings_to_first_scan.then(Vec::new),
@@ -8908,6 +9075,8 @@ impl SessionManager {
             placeholder_retire_post_persist_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             alias_pre_lock_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            reload_alias_blocked_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             rpc_console_scans: Mutex::new(Vec::new()),
             #[cfg(feature = "test-fakes")]
@@ -10445,6 +10614,10 @@ impl SessionManager {
             }
         }
         let row_updates = changed_alias_rows(&original_registry, &registry);
+        #[cfg(feature = "test-fakes")]
+        if let Some(hook) = lock(&self.shared.alias_pre_commit_hook).as_ref() {
+            hook();
+        }
         let inner = lock(&self.shared.inner);
         let target_sid = live.as_ref().map(|(sid, _, _, _)| sid.as_str());
         if selector_name_taken(&inner, &requested_alias, target_sid) {
@@ -12094,6 +12267,23 @@ impl SessionManager {
         self.shared.unconfirmed_closes.contains(by_id)
     }
 
+    /// 只供測試（test-fakes）：reload 實際被 alias 操作鎖阻擋後的一次性事件。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_reload_alias_blocked_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        *lock(&self.shared.reload_alias_blocked_hook) = Some(hook);
+    }
+
+    /// 只供測試（test-fakes）：模擬 manager 移除 session，並讓既有 actor 走正常停止收尾。
+    #[cfg(feature = "test-fakes")]
+    pub fn remove_session_for_test(&self, sid: &str) -> bool {
+        let entry = lock(&self.shared.inner).sessions.shift_remove(sid);
+        if let Some(entry) = entry {
+            let (reply, _) = crossbeam_channel::bounded(1);
+            let _ = entry.actor.control.send(ControlEvent::Shutdown { reply });
+            true
+        } else { false }
+    }
+
     /// 只供測試（test-fakes）：對指定 session 的 actor 注入 panic 次數。
     #[cfg(feature = "test-fakes")]
     pub fn arm_actor_panic_for_test(&self, selector: &str, count: u8) -> bool {
@@ -12612,3 +12802,6 @@ mod shutdown_line_settle_tests {
         }
     }
 }
+
+#[path = "profile_reload_manager.rs"]
+mod profile_reload_manager;

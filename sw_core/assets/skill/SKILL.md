@@ -10,6 +10,17 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 ## 目的
 定義 Agent 在 UART 任務中使用 `serialwrap` CLI 的觸發條件、操作順序與安全邊界，避免直接碰觸實體 UART 造成資料失真或多 writer 衝突。serialwrap daemon（`serialwrapd`）對每條 UART 維持**唯一 reader/writer**，所有 agent 與人類 minicom 共用同一仲裁視圖。
 
+## 重讀 profile（Rust 0.5.3，issue 182）
+
+修改啟動時 profile-dir 內的 YAML 後執行 `serialwrap daemon reload`，再以 `serialwrap daemon status` 的 `profile_generation`、`profile_loaded_at` 與 `profile_refs`（路徑、mtime_ns、SHA-256 digest）確認載入版本。`config.yaml` 不在範圍，修改監管／socket 等設定仍須依原程序處理。
+新 target 的 YAML alias 在 reload 返回前可見；只支援板子尚未插上的情況，動態 COM 預配也受 owner 衝突保護。離線手動 attach 先取新世代 UART，fallback clear 後的 self-test 使用新 template 清單。
+
+reload 不斷線、不送 UART TX，保留 human console、lease、capture 與背景命令。新設定在所選 session 下一次 clear 或無連線的 attach／recover 才套用；clear 會中斷該 session，請按目標逐一操作。fallback 重偵測、pin 同名也更新、detected／sticky 保留；YAML target 保留 COM／裝置 owner。主要用途是不斷線套用 template 修改。新 target 只在板子尚未插上、裝置（含已知別名與實體路徑）及 COM 均無 session／動態預配占用，且 alias 未指派（含離線持久化指派）時接受；只建 DETACHED，不送 presence，日後插入走既有熱插路徑。任一衝突整批回 `PROFILE_RELOAD_CONFLICT`，設定不變。在線板請用 `session pin`＋`session clear` 套用 template，或重啟 daemon 讓新增 target 生效；這些操作會中斷相應連線。同名 fallback 命中也會更新內容與來源，重試保留 holder 預查與 force。一次新增多筆 target 時，`alias.list` 在交換期間可能短暫只看到部分新 alias（已知 Low 限制）。
+
+重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫。任一 session 正在暫定偵測窗口（新 template 已重物化，bridge 尚未提交且尚未宣告 attach 失敗）時，整批回 `PROFILE_RELOAD_CONFLICT`；`conflicts` 列出該 COM 與「正在重新偵測 profile，完成後再重讀」，設定與世代不變。窗口檢查與設定交換在同一個 ownership 臨界區；提交、失敗、取消、session 移除或 actor 結束都會關閉窗口，完成後可再重讀。重物化之前若世代已變，依新設定重新偵測；未命中仍保留原 fallback。
+
+`PROFILE_RELOAD_INVALID`：依 file／reason 修正檔案後重試；`PROFILE_RELOAD_CONFLICT`：依 conflicts 的 session／files 排除 owner、重複宣告或上限衝突。兩者均保留舊 catalog。舊 daemon 回 `METHOD_NOT_FOUND` 時 CLI 提示升級並 exit 2，不會代為重啟。
+
 ## 何時該使用
 - 需要多 Agent 共用同一 UART 並保證單寫入仲裁。
 - 需要完整 RAW log（含 timestamp/source/cmd_id/seq/crc）做回放或稽核。
@@ -492,6 +503,8 @@ PY
 | `NO_SYSTEMD` | cli_local／posix、windows | 修正參數後 | on-demand 或未知的監管模式下呼叫 service 管理動作 | 依 supervision_mode 改用正確的 daemon 管理方式（on-demand 使用 daemon start 與 daemon stop） |
 | `PROFILE_IS_EXPLICIT` | rpc／posix、windows | 修正參數後 | session 的 profile 來源為 yaml-target，不可 pin 或 unpin | 改為修改 YAML target 設定，而非使用 pin 或 unpin |
 | `PROFILE_NOT_COMMAND_CAPABLE` | rpc／posix、windows | 否 | session 為 ATTACHED 且非 passthrough 的 profile 不支援命令（command_capable 為 false），或 file.push／file.pull 的目標為 passthrough（任何狀態） | 命令使用 command-capable profile；passthrough 檔案傳輸改用互動 console |
+| `PROFILE_RELOAD_CONFLICT` | rpc／posix、windows | 修正參數後 | profile candidate 與既有 owner 或 session 上限衝突 | 依 session 與檔案清單排除 ownership 衝突後再 reload |
+| `PROFILE_RELOAD_INVALID` | rpc／posix、windows | 修正參數後 | profile 讀取、解析、驗證或建立新 target 失敗 | 修正回報的檔案與原因後再 reload |
 | `PROMPT_TIMEOUT` | rpc、rec／posix、windows | 否 | 命令逾時且未達完成條件；Rust 依有效 profile timeout_recovery_keys 救援，語言層預設只送 CTRL-C，passthrough 維持 READY 且不送救援按鍵 | 命令結果不明：先以 session self-test 與 session get_state 確認狀態，再由操作者決定是否重送 |
 | `PROMPT_TIMEOUT_FORCE_RECOVERED` | rpc／posix、windows | 否 | session.recover 的設定救援鍵未恢復 prompt 後，經 force clear 與重新 attach 成功（ok:true 回應，非失敗）；空清單時直接進入此路徑 | 命令已執行，勿重送；以 session get_state 確認當前狀態 |
 | `PROMPT_TIMEOUT_RECOVERED` | rpc、rec／posix、windows | 否 | 命令逾時後由有效 profile 設定的救援鍵救回 prompt（Rust 預設只送 CTRL-C；ok:true 回應）；命令紀錄不寫入此碼，僅 capture 保留 | 命令已中止且不會自動重送；依 stdout 判斷結果，必要時由操作者決定是否重送 |

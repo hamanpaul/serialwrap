@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/rpc_schema.json",
   "title": "serialwrap RPC contract",
-  "x-catalog-revision": 23,
+  "x-catalog-revision": 24,
   "x-wire": {
     "framing": "ndjson",
     "line_strip": true,
@@ -3536,6 +3536,9 @@
           "mirror_path",
           "wal",
           "limits",
+          "profile_generation",
+          "profile_loaded_at",
+          "profile_refs",
           "warnings",
           "multi_open",
           "foreign_holders",
@@ -3858,6 +3861,36 @@
             ],
             "additionalProperties": false,
             "x-note": "僅 allowlist 生效時出現（SC-19，OD-11）且位於 multi_open_detail 之後；env（SERIALWRAP_TEST_DEVICE_ALLOWLIST）優先於 config（windows.test_device_allowlist）；被拒時 daemon 不啟動（TEST_DEVICE_ALLOWLIST_REJECTED，exit 2）"
+          },
+          "profile_generation": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "profile_loaded_at": {
+            "type": "string"
+          },
+          "profile_refs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "mtime_ns": {
+                  "type": "integer"
+                },
+                "digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              },
+              "required": [
+                "path",
+                "mtime_ns",
+                "digest"
+              ]
+            }
           }
         },
         "required": [
@@ -8774,6 +8807,78 @@
       "selector_chain": null,
       "status": "EXISTING",
       "source": "sw_core/service.py:1045-1046 → wal.py:242-253"
+    },
+    "daemon.reload": {
+      "params": {},
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          },
+          "profile_generation": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "profile_loaded_at": {
+            "type": "string"
+          },
+          "profile_refs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "mtime_ns": {
+                  "type": "integer"
+                },
+                "digest": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              },
+              "required": [
+                "path",
+                "mtime_ns",
+                "digest"
+              ]
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "profile_generation",
+          "profile_loaded_at",
+          "profile_refs"
+        ],
+        "x-order": [
+          "ok",
+          "profile_generation",
+          "profile_loaded_at",
+          "profile_refs"
+        ]
+      },
+      "errors": [
+        "PROFILE_RELOAD_INVALID",
+        "PROFILE_RELOAD_CONFLICT"
+      ],
+      "error_order": [
+        "PROFILE_RELOAD_INVALID",
+        "PROFILE_RELOAD_CONFLICT"
+      ],
+      "side_effects": [
+        "原子交換 profile catalog；只新增 DETACHED target，既有 session 零 TX、零斷線；config.yaml 不在範圍"
+      ],
+      "retryable_readonly": false,
+      "blocking": true,
+      "long_timeout": false,
+      "selector_chain": null,
+      "status": "IMPLEMENTED",
+      "source": "crates/sw-core/src/profile_reload_manager.rs:55",
+      "x-note": "issue 182，SC-42 建議條目於整合時登錄；Python 0.4.x 無此方法。失敗不交換 catalog，INVALID 帶 file/reason，CONFLICT 帶 conflicts[{session,reason,files}]。"
     }
   },
   "x-pending": []

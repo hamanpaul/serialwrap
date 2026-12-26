@@ -79,6 +79,7 @@ fn make_symlink(target: &Path, link: &Path, is_dir: bool) -> std::io::Result<()>
 }
 
 impl FsRead for RealFs {
+    fn modified_ns(&self, p: &Path) -> PalResult<i128> { crate::fs_ops::modified_ns(p) }
     fn read(&self, p: &Path) -> PalResult<Vec<u8>> {
         std::fs::read(p).map_err(io_error)
     }

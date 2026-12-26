@@ -9,9 +9,11 @@ fn set<'a>(it: impl IntoIterator<Item = &'a str>) -> std::collections::BTreeSet<
 #[test]
 fn known_has_55_unique() {
     let k = Method::known();
-    assert_eq!(k.len(), 55);
+    // 歷史 nodeid 已凍結；分母依權威 schema（含 issue 182）取得，仍要求完整數量與全數唯一。
+    let expected = common::rpc_schema_methods().len();
+    assert_eq!(k.len(), expected);
     let s: std::collections::BTreeSet<_> = k.iter().collect();
-    assert_eq!(s.len(), 55);
+    assert_eq!(s.len(), expected);
     assert!(!Method::DaemonHandoffStop.is_retryable_readonly() && !Method::DaemonHandoffStop.uses_long_timeout());
     for m in k {
         assert_eq!(Method::parse(m).as_str(), *m);

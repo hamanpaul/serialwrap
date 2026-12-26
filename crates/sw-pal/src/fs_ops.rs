@@ -469,3 +469,12 @@ mod unit_tests {
         );
     }
 }
+
+/// 跨平台的 profile mtime；無平台特有欄位流入 core。
+pub fn modified_ns(path: &Path) -> PalResult<i128> {
+    let time = std::fs::metadata(path).and_then(|m| m.modified()).map_err(map_file_error)?;
+    Ok(match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    })
+}

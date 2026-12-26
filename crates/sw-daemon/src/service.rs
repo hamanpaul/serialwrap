@@ -55,6 +55,7 @@ const ADMISSION_METHODS: &[&str] = &[
     "alias.unassign",
     "command.cancel",
     "command.result_tail",
+    "daemon.reload",
     "device.attach",
     "device.release",
     "event.com_disable",
@@ -152,8 +153,6 @@ pub struct Service {
     pub(crate) code_fingerprint: Option<String>,
     pub(crate) code_path: Option<String>,
     pub(crate) started_at: String,
-    /// Python `_profile_count`：只計 explicit YAML target（RPC-H-17）。
-    pub(crate) profile_count: usize,
     pub(crate) allowlist: Option<TestAllowlist>,
     pub(crate) pid: u32,
     mcu: McuPatternRegistry,
@@ -379,7 +378,6 @@ impl Service {
             code_fingerprint: deps.code_fingerprint,
             code_path: deps.code_path,
             started_at: deps.started_at,
-            profile_count: deps.explicit_target_count,
             allowlist: deps.test_device_allowlist.filter(|a| a.enabled),
             pid: deps.pid,
             mcu: McuPatternRegistry::default_registry(),
@@ -879,6 +877,7 @@ impl Service {
         let p = Params::new(params);
         match method {
             "health.ping" => Ok(pydict! { "ok" => true, "pong" => true }),
+            "daemon.reload" => Ok(self.manager.reload_profiles()),
             "health.status" => Ok(crate::health::health(self)),
 
             "mcu.patterns" => self.mcu_patterns(),
