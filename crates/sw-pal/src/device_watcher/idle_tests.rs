@@ -352,3 +352,110 @@ fn j14_parent_unrelated_name_and_attributes_are_events() {
     assert!(created.is_ok(), "J14：新增事件不依名稱過濾");
     assert!(attributed.is_ok(), "J14：屬性事件不依名稱過濾");
 }
+
+
+#[test]
+fn j15_outer_ancestor_replaced_while_parked_observes_new_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let dev = dir.path().join("dev");
+    let byid = dev.join("serial/by-id");
+    std::fs::create_dir_all(&byid).unwrap();
+    let node = dir.path().join("node");
+    std::fs::write(&node, "a").unwrap();
+    let clock = FakeClock::at(0, 0);
+    let waits = clock.subscribe_idle_waits();
+    let (tx, rx) = bounded(32);
+    let handle = DeviceWatcher::start(Box::new(PosixDeviceSource::new(vec![byid.clone()], None)), Duration::from_secs(1), tx, clock);
+    tick(&rx);
+    wait_duration(&waits, Duration::from_secs(30));
+    // 搬的是受監看 serial、by-id 的祖先，不會產生它們自身的 MOVE_SELF。
+    std::fs::rename(&dev, dir.path().join("dev.old")).unwrap();
+    std::fs::create_dir_all(&byid).unwrap();
+    symlink(&node, byid.join("dut")).unwrap();
+    let limit = std::time::Instant::now() + Duration::from_secs(2);
+    let found = loop {
+        match rx.recv_timeout(limit.saturating_duration_since(std::time::Instant::now())) {
+            Ok(WatcherEvent::Delta { snapshot, ack, .. }) => {
+                ack.unwrap().send(true).unwrap();
+                if snapshot.iter().any(|(_, d)| Path::new(&d.real_path) == node) { break true; }
+            }
+            Ok(_) => {},
+            Err(_) => break false,
+        }
+    };
+    handle.stop();
+    assert!(found, "J15：一般沙箱祖先換名後，新樹插入不得依賴保底");
+}
+
+struct J17Fails(std::path::PathBuf);
+impl DeviceSource for J17Fails {
+    fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![self.0.clone()]) }
+    fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> { Err(crate::traits::PalError::from_errno(5)) }
+}
+
+#[test]
+fn j17_file_event_at_2990ms_keeps_3000ms_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let byid = dir.path().join("by-id");
+    std::fs::create_dir(&byid).unwrap();
+    let unrelated = byid.join("unrelated");
+    std::fs::write(&unrelated, "a").unwrap();
+    let clock = FakeClock::at(2_800_000_000, 0);
+    let waits = clock.subscribe_idle_waits();
+    let (tx, rx) = bounded(32);
+    let (_notify, changed) = bounded(1);
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(J17Fails(byid)), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_| Some(3_000_000_000)))));
+    assert!(matches!(rx.recv_timeout(GUARD).unwrap(), WatcherEvent::ScanFailed(_)));
+    wait_duration(&waits, Duration::from_millis(200));
+    clock.advance(Duration::from_millis(190));
+    wait_duration(&waits, Duration::from_millis(10));
+    std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let wait = waits.recv_timeout(GUARD).unwrap();
+    if wait.1 != Some(Duration::from_millis(10)) {
+        handle.stop();
+        panic!("J17：事件合併不得延後剩餘 10 ms 的維護期限：{wait:?}");
+    }
+    assert!(rx.try_recv().is_err(), "尚未到期限且仍在合併，不得提前掃描");
+    clock.advance(Duration::from_millis(10));
+    assert!(matches!(rx.recv_timeout(GUARD).unwrap(), WatcherEvent::ScanFailed(_)));
+    wait_duration(&waits, Duration::from_secs(1));
+    handle.stop();
+}
+
+#[test]
+fn j17_maintenance_notification_shortens_active_coalesce() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let byid = dir.path().join("by-id");
+    std::fs::create_dir(&byid).unwrap();
+    let unrelated = byid.join("unrelated");
+    std::fs::write(&unrelated, "a").unwrap();
+    let clock = FakeClock::at(2_990_000_000, 0);
+    let waits = clock.subscribe_idle_waits();
+    let (tx, rx) = bounded(32);
+    let (notify, changed) = bounded(1);
+    let due = Arc::new(AtomicU64::new(u64::MAX));
+    let next = due.clone();
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(J17Fails(byid)), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(move |_| {
+        let at = next.load(Ordering::SeqCst);
+        (at != u64::MAX).then_some(at)
+    }))));
+    assert!(matches!(rx.recv_timeout(GUARD).unwrap(), WatcherEvent::ScanFailed(_)));
+    wait_duration(&waits, Duration::from_secs(1));
+    std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o600)).unwrap();
+    wait_duration(&waits, Duration::from_millis(50));
+    due.store(3_000_000_000, Ordering::SeqCst);
+    notify.send(()).unwrap();
+    let wait = waits.recv_timeout(GUARD);
+    if !matches!(wait, Ok(("device-watcher", Some(left))) if left == Duration::from_millis(10)) {
+        handle.stop();
+        panic!("J17：維護通知必須中斷合併並改用較早期限：{wait:?}");
+    }
+    assert!(rx.try_recv().is_err(), "J17：維護通知應重算等待，不能先完成整段合併及掃描");
+    clock.advance(Duration::from_millis(10));
+    assert!(matches!(rx.recv_timeout(GUARD).unwrap(), WatcherEvent::ScanFailed(_)));
+    wait_duration(&waits, Duration::from_secs(1));
+    handle.stop();
+}
