@@ -776,6 +776,13 @@ fn injected_among(
         .collect()
 }
 
+/// 檢查目前 [`DELAY_ENV`] 是否對 `points` 之一設了非零延遲，但不印略過訊息。
+///
+/// 供核心正確性已由決定性交握覆蓋、僅在無注入時額外執行高頻實時抖動競態迴圈的測試使用。
+pub fn has_injection(points: &[DelayPoint]) -> bool {
+    !injected_among(delays(), points).is_empty()
+}
+
 /// 登記「本測試本來就在量延遲或吞吐，對 `points` 這幾個來源的注入不適用」（規則甲）。
 ///
 /// 回 `true` 表示目前的 [`DELAY_ENV`] 對 `points` 之一設了非零延遲，呼叫端應立即 `return`：在那樣的注入下，被量測的
@@ -1072,6 +1079,7 @@ mod tests {
         assert!(injected_among(&BTreeMap::new(), &[DelayPoint::Actor, DelayPoint::Hub]).is_empty());
         // 沒有列出任何來源就永遠不命中。
         assert!(injected_among(&delays, &[]).is_empty());
+        assert!(!has_injection(&[]));
     }
 
     #[test]

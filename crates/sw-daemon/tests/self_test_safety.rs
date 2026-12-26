@@ -669,6 +669,86 @@ fn rpc_any_line_prompt_after_marker_confirms_ready() {
     );
 }
 
+/// 提交前 drain 的拒絕須經實際 RPC framing 與 golden 錯誤碼一致，且不得提交任何 UART 位元組。
+#[test]
+fn rpc_self_test_drain_before_submit_matches_golden() {
+    use std::io::{Read, Write};
+    use sw_daemon::framing::{serve_connection, ConnStop, RpcStopAccept};
+    use sw_daemon::service::ServiceHandler;
+    use sw_pal::fakes::mem_stream::MemStream;
+
+    let rig = ServiceRig::build_controlled_clock(RigSpec {
+        yaml: "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __READY__${nonce}'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, device_by_id: /s/by-id/usb-A}\n".into(),
+        devices: vec![(BY_ID_A.into(), REAL_A.into())],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    rig.clock.advance(Duration::from_secs(11));
+    rig.settle();
+    let dev = rig.device(REAL_A);
+    let submits = dev.os_submits();
+    dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+    struct Resume<'a>(&'a FakeDevice);
+    impl Drop for Resume<'_> {
+        fn drop(&mut self) {
+            self.0.release_pause();
+        }
+    }
+    let resume = Resume(dev);
+    let (mut client, server) = MemStream::pair();
+    let (stop, _stop_rx) = crossbeam_channel::bounded(1);
+    let handler = ServiceHandler::new(Arc::clone(&rig.svc), stop, RpcStopAccept::new());
+    let rpc = thread::spawn(move || serve_connection(Box::new(server), &handler, &ConnStop::new()));
+    client
+        .write_all(b"{\"id\":1,\"method\":\"session.self_test\",\"params\":{\"selector\":\"COM0\"}}\n")
+        .unwrap();
+    client.close_write();
+    assert!(
+        dev.wait_paused(sw_pal::fakes::settle::SETTLE_HARD_LIMIT),
+        "probe 應停在提交之前"
+    );
+    let fence = rig.mgr.fence_for_test("COM0").expect("COM0 fence");
+    let svc = Arc::clone(&rig.svc);
+    let release = thread::spawn(move || {
+        let mut params = PyDict::new();
+        params.insert("selector", PyValue::from("COM0"));
+        svc.rpc("device.release", &params)
+    });
+    let deadline = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+    while !fence.with(|f| f.frozen) {
+        assert!(Instant::now() < deadline, "release 應先凍結 fence");
+        thread::sleep(Duration::from_millis(1));
+    }
+    drop(resume);
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).expect("讀取 RPC 回覆");
+    rpc.join().expect("RPC 結束");
+    let released = release.join().expect("release 執行緒").expect("release RPC");
+    assert_eq!(released["ok"], PyValue::Bool(true), "{released:?}");
+    let reply = sw_proto::pyjson::loads(std::str::from_utf8(&wire).unwrap()).expect("RPC JSON");
+    let PyValue::Dict(reply) = reply else {
+        panic!("RPC 必須回傳物件")
+    };
+    let golden = sw_proto::pyjson::loads(include_str!("../../../contracts/golden/selftest_refused.json"))
+        .unwrap();
+    let PyValue::Dict(golden) = golden else {
+        panic!("golden 必須為物件")
+    };
+    let PyValue::Dict(drain) = &golden["drain"] else {
+        panic!("缺 drain golden")
+    };
+    assert_eq!(reply["ok"], drain["ok"]);
+    assert_eq!(reply["error_code"], drain["error_code"]);
+    let len = format!(
+        "( echo __READY__00000000 ) && printf '\\n__SW_ST_%s_OK__\\n' '{}'\n",
+        "0".repeat(32)
+    ).len();
+    let message = drain["message"].as_str().unwrap().replace("0/23", &format!("0/{len}"));
+    assert_eq!(reply["message"], PyValue::from(message));
+    assert_eq!(dev.os_submits(), submits, "提交前 drain 不得送出 probe");
+}
+
 #[test]
 fn rpc_self_test_busy_has_zero_probe_tx() {
     // 前景 line command。

@@ -1281,15 +1281,6 @@ fn log_capture_dir_not_creatable_is_exception() {
 
 #[test]
 fn selftest_probe_drain_race_golden() {
-    // 規則甲：本測試以微秒級的實時錯開，高頻命中「probe 提交」與「drain」的競態視窗，並要求兩條路徑都真的出現。
-    // actor／TX 每筆處理前延遲 N ms 之後，兩個事件不再於同一個實時視窗內交錯（實測 actor=30 為 committed=1000
-    // refused=0），目的與注入互斥；判準（兩條路徑皆須出現）不改。
-    if sw_pal::fakes::settle::not_applicable_under_injection(
-        &[sw_pal::fakes::settle::DelayPoint::Actor, sw_pal::fakes::settle::DelayPoint::Tx],
-        "以微秒級實時錯開命中 probe 提交與 drain 的競態視窗；actor／TX 被延遲後視窗消失，只剩單一路徑",
-    ) {
-        return;
-    }
     // R5 審查後續：drain（release）與 probe 提交競態——結果只有「probe 已提交（回 nonce 結果）」或
     // 「零 TX＋golden 碼（拒絕訊息使用實際 shell frame 長度）」兩種。
     let golden_text = std::fs::read_to_string(repo_path("contracts/golden/selftest_refused.json"))
@@ -1310,11 +1301,147 @@ fn selftest_probe_drain_race_golden() {
         .expect("golden message")
         .replace("0/23", &format!("0/{framed_probe_len}"));
     drain.insert("message", PyValue::from(message));
+
+    let h = ActorRig::new(SHELL_PROFILE).ready();
+    let reattach_ready = |h: &ActorRig, label: &str| {
+        h.wait_state("RELEASED");
+        let _ = h.dev.take_tx();
+        h.dev.on_tx_reply(b"\n", b"root@t:/# ");
+        let attach = h.request(SessionRequest::DeviceAttach { force: true });
+        assert_eq!(
+            attach["ok"],
+            PyValue::Bool(true),
+            "{label} reattach：{attach:?}"
+        );
+        h.wait_state("READY");
+    };
+    let wait_probe_reply = |h: &ActorRig,
+                            probe_rx: &crossbeam_channel::Receiver<Result<PyDict, PyErr>>,
+                            label: &str| {
+        let deadline = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+        loop {
+            if let Ok(v) = probe_rx.try_recv() {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "{label} self-test 未回覆");
+            // release 已完成；若 probe 已提交但 nonce 回應被 drain 截斷，再推時鐘使它逾時。
+            h.clock.advance(Duration::from_millis(100));
+            // 測試決定性（二）T5：以靜止判定取代固定 1 ms 讓出。
+            h.settle("probe 逾時推進後");
+        }
+    };
+
+    // 測試決定性（二）T7：以明確交握分別建立「提交前 drain」與「提交後 drain」兩種順序，
+    // 在任何放慢注入（含 actor／tx）下都會完整讀取 golden、核對拒絕碼、OS 提交次數與雙路徑結果。
+    // 路徑 1：提交前 drain（PauseBeforeSubmit 扣住 probe 於 OS 提交之前 → Release 凍結 Fence → 放行 → 零 TX＋golden 拒絕碼）。
+    {
+        h.clock.advance(Duration::from_secs(11));
+        let _ = h.dev.take_tx();
+        let submits = h.dev.os_submits();
+        h.dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+        let probe_rx = h.request_async(self_test());
+        assert!(
+            h.dev.wait_paused(sw_pal::fakes::settle::SETTLE_HARD_LIMIT),
+            "T7 提交前 drain：probe 須停在 OS 提交之前"
+        );
+        struct ReleasePauseGuard<'a>(&'a sw_pal::fakes::serial::FakeDevice);
+        impl Drop for ReleasePauseGuard<'_> {
+            fn drop(&mut self) {
+                self.0.release_pause();
+            }
+        }
+        let pause_guard = ReleasePauseGuard(&h.dev);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        h.send_control(ControlEvent::Request {
+            req: SessionRequest::Release {
+                source: "cli".into(),
+                reason: PyValue::Null,
+            },
+            reply: release_tx,
+        });
+        let freeze_deadline = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+        while !h.fence.with(|f| f.frozen) {
+            assert!(
+                Instant::now() < freeze_deadline,
+                "T7 提交前 drain：release 應先凍結 Fence"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(pause_guard);
+        let rel = release_rx
+            .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
+            .expect("T7 提交前 drain：release 回覆")
+            .expect("T7 提交前 drain：release ok");
+        assert_eq!(rel["ok"], PyValue::Bool(true), "T7 提交前 drain：{rel:?}");
+        let err = wait_probe_reply(&h, &probe_rx, "T7 提交前 drain")
+            .expect_err("T7 提交前 drain：probe 必須被拒絕");
+        assert_eq!(
+            PyValue::from(err.message.clone()),
+            drain["message"],
+            "T7 提交前 drain：拒絕訊息須對齊 golden"
+        );
+        assert_eq!(h.dev.os_submits(), submits, "T7 提交前 drain：零 TX");
+        reattach_ready(&h, "T7 提交前 drain");
+    }
+
+    // 路徑 2：提交後 drain（等 probe 真的提交至 OS 後才送 Release → 必為 committed、回 nonce 結果且 os_submits + 1）。
+    {
+        h.clock.advance(Duration::from_secs(11));
+        let _ = h.dev.take_tx();
+        let submits = h.dev.os_submits();
+        let probe_rx = h.request_async(self_test());
+        let submit_deadline = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+        while h.dev.os_submits() < submits + 1 {
+            assert!(
+                Instant::now() < submit_deadline,
+                "T7 提交後 drain：probe 須先完成 OS 提交"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        h.send_control(ControlEvent::Request {
+            req: SessionRequest::Release {
+                source: "cli".into(),
+                reason: PyValue::Null,
+            },
+            reply: release_tx,
+        });
+        let rel = release_rx
+            .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
+            .expect("T7 提交後 drain：release 回覆")
+            .expect("T7 提交後 drain：release ok");
+        assert_eq!(rel["ok"], PyValue::Bool(true), "T7 提交後 drain：{rel:?}");
+        let r = wait_probe_reply(&h, &probe_rx, "T7 提交後 drain")
+            .expect("T7 提交後 drain：probe 已提交應回 nonce 結果");
+        let class = r["classification"].as_str().unwrap_or("");
+        assert!(
+            class == "OK" || class == "TARGET_UNRESPONSIVE",
+            "T7 提交後 drain：probe 已提交只能回 nonce 結果，實際 {r:?}"
+        );
+        assert_eq!(
+            h.dev.os_submits(),
+            submits + 1,
+            "T7 提交後 drain：計入 committed"
+        );
+        reattach_ready(&h, "T7 提交後 drain");
+    }
+
+    // 無 actor／tx 注入時保留原有的高頻實時競態壓力迴圈；actor／tx 被人為延遲數十至上百毫秒時，
+    // 微秒級錯開無法同時命中兩側（只剩單一路徑），上面兩條 T7 交握已驗證雙路徑正確性與 golden。
+    if sw_pal::fakes::settle::has_injection(&[
+        sw_pal::fakes::settle::DelayPoint::Actor,
+        sw_pal::fakes::settle::DelayPoint::Tx,
+    ]) {
+        eprintln!(
+            "selftest_probe_drain_race_golden: deterministic_t7=ok (committed=1 refused=1); 高頻微秒錯開迴圈於 actor／tx 注入下不執行"
+        );
+        return;
+    }
+
     let iterations: usize = std::env::var("SW_T14_RACE_ITERS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1000);
-    let h = ActorRig::new(SHELL_PROFILE).ready();
     let (mut committed, mut refused) = (0usize, 0usize);
     // 自適應追蹤真實的 probe 提交／drain 競態邊界（不假設固定 CPU 速度）：
     // 上一輪被 drain 搶先（refused）則拉長錯開，上一輪 probe 先提交（committed）則對折縮短，
@@ -1355,17 +1482,7 @@ fn selftest_probe_drain_race_golden() {
             "第 {i} 輪 release 回覆：{rel:?}"
         );
 
-        let deadline = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
-        let result = loop {
-            if let Ok(v) = probe_rx.try_recv() {
-                break v;
-            }
-            assert!(Instant::now() < deadline, "第 {i} 輪 self-test 未回覆");
-            // release 已完成；若 probe 已提交但 nonce 回應被 drain 截斷，再推時鐘使它逾時。
-            h.clock.advance(Duration::from_millis(100));
-            // 測試決定性（二）T5：以靜止判定取代固定 1 ms 讓出。
-            h.settle("probe 逾時推進後");
-        };
+        let result = wait_probe_reply(&h, &probe_rx, &format!("第 {i} 輪"));
         match result {
             Ok(r) => {
                 let class = r["classification"].as_str().unwrap_or("").to_string();
@@ -1392,16 +1509,7 @@ fn selftest_probe_drain_race_golden() {
                 };
             }
         }
-        h.wait_state("RELEASED");
-        let _ = h.dev.take_tx();
-        h.dev.on_tx_reply(b"\n", b"root@t:/# ");
-        let attach = h.request(SessionRequest::DeviceAttach { force: true });
-        assert_eq!(
-            attach["ok"],
-            PyValue::Bool(true),
-            "第 {i} 輪 reattach：{attach:?}"
-        );
-        h.wait_state("READY");
+        reattach_ready(&h, &format!("第 {i} 輪"));
     }
     eprintln!("selftest_probe_drain_race_golden: committed={committed} refused={refused}");
     assert_eq!(committed + refused, iterations);
