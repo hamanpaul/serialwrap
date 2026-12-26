@@ -1564,6 +1564,34 @@ fn devices_windows_registry_error() {
     assert_eq!(s(check, "detail"), "無法讀取 SERIALCOMM");
 }
 
+/// U1：SERIALCOMM 不可讀也必須保留獨立的設定警告。
+#[test]
+fn i322_u1_registry_error_preserves_usb_config_warning() {
+    let reg = FakeRegistry::new(vec![], &[]);
+    reg.fail();
+    let t = TestEnv::windows().with_fake_registry(reg)
+        .with_config("windows:\n  exclude_usb: [{vid_pid: bad}]\n");
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    let check = find_check(&doc, "devices");
+    assert!(!b(check, "ok"));
+    assert_eq!(s(check, "detail"), "無法讀取 SERIALCOMM");
+    assert_eq!(list(check, "usb_warnings").len(), 1);
+}
+
+/// U6：doctor 與 daemon 都應排除 console 兩端，不能把 peer 列為接管候選。
+#[test]
+fn i322_u6_doctor_excludes_both_serial_console_ports() {
+    let t = TestEnv::windows()
+        .with_fake_registry(FakeRegistry::new(vec![("Device0", "COM22"), ("Device1", "COM23"), ("Device2", "COM20")], &[]))
+        .with_config("windows:\n  exclude_coms: [COM22]\n  serial_console:\n    COM20: {console_port: COM22, peer_port: COM23}\n");
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    let check = find_check(&doc, "devices");
+    assert_eq!(list(check, "usb_unknown"), &[PyValue::from("COM20")]);
+    assert_eq!(s(check, "detail"), "1（COM20）；排除 2（藍牙/exclude_coms）");
+}
+
 /// issue 322 U1：格式錯的排除項必須由 doctor 指出，不能無聲忽略。
 #[test]
 fn i322_u1_doctor_reports_invalid_usb_exclusion() {

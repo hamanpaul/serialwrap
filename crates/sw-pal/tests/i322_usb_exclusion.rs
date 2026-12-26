@@ -16,6 +16,7 @@ struct Data {
     values: HashMap<(String, String), String>,
     usb_reads: usize,
     denied: bool,
+    present: HashSet<String>,
 }
 #[derive(Clone, Default)]
 struct Registry(Arc<Mutex<Data>>);
@@ -28,12 +29,36 @@ impl Registry {
         let key = format!("{root}\\{id}");
         d.keys.entry(key.clone()).or_default().push(instance.into());
         let key = format!("{key}\\{instance}");
+        d.present.insert(format!("{bus}\\{id}\\{instance}"));
         d.values.insert((format!("{key}\\Device Parameters"), "PortName".into()), port.into());
         d.values.insert((key, "LocationInformation".into()), "Port_#0002.Hub_#0001".into());
     }
     fn ports(&self, ports: &[&str]) {
         self.0.lock().unwrap().ports = ports.iter().map(|p| (format!("Device{p}"), p.to_string())).collect();
     }
+}
+
+/// U3／U4：冷啟動時的歷史 PortName 不能證明目前 COM 的 USB 身分。
+#[test]
+fn u3_u4_cold_start_ignores_offline_usb_with_reused_com() {
+    let reg = Registry::default();
+    reg.device("USB", "VID_10C4&PID_EA60", "OLD", "COM20");
+    reg.0.lock().unwrap().present.clear();
+    reg.ports(&["COM20"]); // 目前為非 USB 虛擬埠，沒有 USB instance。
+    let rows = source(&reg, vec![rule(None, Some("OLD"), None)]).scan().unwrap();
+    assert_eq!(rows.len(), 1, "U4 未知身分必須保留接管");
+    assert!(rows[0].1.usb.is_none());
+}
+
+/// U3／U4：離線舊列也不能掩蓋目前應排除的 USB instance。
+#[test]
+fn u3_u4_present_instance_wins_over_historical_com_conflict() {
+    let reg = Registry::default();
+    reg.device("USB", "VID_10C4&PID_EA60", "OLD", "COM20");
+    reg.0.lock().unwrap().present.clear();
+    reg.device("USB", "VID_10C4&PID_EA60", "CURRENT", "COM20");
+    reg.ports(&["COM20"]);
+    assert!(source(&reg, vec![rule(None, Some("CURRENT"), None)]).scan().unwrap().is_empty());
 }
 impl RegistryView for Registry {
     fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
@@ -145,12 +170,31 @@ fn u4_ambiguous_com_and_ftdi_without_usb_parent_do_not_guess_serial() {
 fn cap_windows_native__u2_usb_registry_lookup_does_not_open_ports() {
     use sw_pal::device_source::windows_registry::WinRegistryView;
     // 只讀登錄，不開啟 COM；實體 USB 的拔插與 usbipd 交接仍為 BLOCKED-OWNER。
-    for (com, id) in read_usb_identities(&WinRegistryView) {
+    assert_usb_inventory(read_usb_identities(&WinRegistryView), None);
+}
+
+fn assert_usb_inventory(ids: HashMap<String, sw_pal::device_source::windows_usb::UsbIdentity>, _expected: Option<(&str, &str)>) {
+    for (com, id) in ids {
         assert!(com.starts_with("COM"), "回傳的 PortName 應為 COM：{com}");
         assert_eq!(id.vid_pid.len(), 9);
         assert_eq!(id.vid_pid.as_bytes()[4], b':');
         assert!(id.instance.starts_with("USB\\") || id.instance.starts_with("FTDIBUS\\"));
     }
+}
+
+#[test]
+#[should_panic(expected = "缺少指定 adapter")]
+fn u2_native_oracle_rejects_empty_lookup_for_known_adapter() {
+    assert_usb_inventory(HashMap::new(), Some(("COM20", "10c4:ea60")));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "BLOCKED-OWNER：須提供已知 USB adapter 的 COM 與 VID:PID，只讀、不開埠"]
+fn cap_windows_native__u2_known_usb_adapter_identity() {
+    let com = std::env::var("SW_TEST_USB_COM").expect("cap_missing:SW_TEST_USB_COM");
+    let vp = std::env::var("SW_TEST_USB_VID_PID").expect("cap_missing:SW_TEST_USB_VID_PID");
+    assert_usb_inventory(read_usb_identities(&sw_pal::device_source::windows_registry::WinRegistryView), Some((&com, &vp)));
 }
 
 #[test]
