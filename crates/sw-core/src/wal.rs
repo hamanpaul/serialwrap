@@ -278,6 +278,7 @@ struct WalInner {
     file_first_seq_pending: bool,
     wal_identity: Option<FileIdentity>,
     last_identity_check_ns: Option<u64>,
+    last_full_check_ns: Option<u64>,
     dirty_wal_tail: bool,
     dirty_mirror_tail: bool,
     pending_recreate: Option<PendingRecreate>,
@@ -456,6 +457,7 @@ impl WalWriter {
                 file_first_seq_pending: !first_nonempty_seen,
                 wal_identity,
                 last_identity_check_ns: None,
+                last_full_check_ns: None,
                 dirty_wal_tail: initial_wal.as_ref().is_some_and(|scan| scan.dirty_tail),
                 dirty_mirror_tail: false,
                 pending_recreate: None,
@@ -630,6 +632,11 @@ impl WalWriter {
         }
 
         let now = self.clock.mono_ns();
+        // X8/X9：只有健康的板端 RX 可走兩條路徑快查；其他 append 保留原檢查時點。
+        let rx = req.dir == "RX" && req.source == "device";
+        let mut full_check = !rx || inner.pending_recreate.is_some()
+            || inner.last_full_check_ns.is_none_or(|last| now.saturating_sub(last) >= IDENTITY_CHECK_INTERVAL_NS)
+            || !self.health_snapshot.read().unwrap_or_else(|e| e.into_inner()).healthy;
         let mut rotation_failed = false;
         if inner.pending_recreate.is_none() {
             let sizes = self.observe_sizes();
@@ -641,8 +648,13 @@ impl WalWriter {
                 .into_iter()
                 .filter_map(|target| sizes.get(target))
                 .any(|size| size >= self.rotate_bytes);
-            let (recreate_reason, rotation_skip) =
-                self.check_identity_locked(&mut inner, &sizes, now, rotation_due);
+            full_check |= sizes.wal.is_none() || sizes.mirror.is_none()
+                || sizes.wal_error || sizes.mirror_error || rotation_due;
+            let (recreate_reason, rotation_skip) = if full_check {
+                self.check_identity_locked(&mut inner, &sizes, now, rotation_due || rx)
+            } else {
+                (None, HashSet::new())
+            };
             if let Some(reason) = recreate_reason {
                 self.begin_recreate_locked(&mut inner, reason);
             }
@@ -726,7 +738,10 @@ impl WalWriter {
         if wal_ok {
             inner.unhealthy_reason = None;
         }
-        self.refresh_health_locked(&inner);
+        if full_check || !wal_ok || !mirror_ok {
+            inner.last_full_check_ns = Some(now);
+            self.refresh_health_locked(&inner);
+        }
         // 寫入錯誤不會改變已序列化在 WAL 行內的 loss_flag。
         WalAppend {
             seq,
@@ -2274,7 +2289,8 @@ mod c6_health_cost {
         let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());
         append(&w); fs.set_dir_writable(Path::new("/c6"), false);
         assert!(!w.health().wal_dir_writable, "X3：查詢仍即時查看權限");
-        append(&w);
+        assert!(w.append(WalAppendReq { com: "COM0", dir: "TX", source: "agent",
+            payload: b"hello", cmd_id: None, loss_flag: false, meta: None }).ok);
         let sink = WalHealthFanout::new(); w.set_health_sink(sink.clone());
         assert!(sink.current(), "X3：晚註冊者繼承目前不健康狀態");
         fs.set_dir_writable(Path::new("/c6"), true); append(&w);

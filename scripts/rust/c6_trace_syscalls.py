@@ -38,6 +38,7 @@ roles = {}
 child_rc = None
 mark_error = None
 newborn = set()
+stderr_partial = {}
 names = {0:'read', 1:'write', 3:'close', 5:'fstat', 9:'mmap', 10:'mprotect', 11:'munmap', 12:'brk', 20:'writev', 21:'access', 25:'mremap', 28:'madvise', 39:'getpid', 202:'futex', 262:'newfstatat', 277:'sync_file_range', 332:'statx'}
 while live:
     pid, status = os.waitpid(-1, 0x40000000)
@@ -56,25 +57,28 @@ while live:
         if info.raw[0] == 1:
             regs = Regs()
             ptr(12, pid, 0, c.addressof(regs))
-            marker = None
-            if regs.orig_rax == 1 and regs.rdi == 2 and regs.rdx < 256:
-                data = read(pid, regs.rsi, regs.rdx)
-                if b'C6_TRACE_BEGIN' in data: marker = 'begin'
-                if b'C6_TRACE_END' in data: marker = 'end'
-            if marker == 'begin':
-                if active is not None or len(records) >= 4:
-                    mark_error = '巢狀或多餘的 BEGIN'
-                else:
-                    active, counts = pid, collections.Counter()
-                    workers = collections.defaultdict(collections.Counter)
-            elif marker == 'end':
-                if active != pid:
+            markers = []
+            if regs.orig_rax == 1 and regs.rdi == 2:
+                data = stderr_partial.get(pid, b'') + read(pid, regs.rsi, regs.rdx)
+                lines = data.split(b'\n')
+                stderr_partial[pid] = lines.pop()
+                for line in lines:
+                    if line == b'C6_TRACE_BEGIN': markers.append('begin')
+                    elif line == b'C6_TRACE_END': markers.append('end')
+            for marker in markers:
+                if marker == 'begin':
+                    if active is not None or len(records) >= 4:
+                        mark_error = '巢狀或多餘的 BEGIN'
+                    else:
+                        active, counts = pid, collections.Counter()
+                        workers = collections.defaultdict(collections.Counter)
+                elif active != pid:
                     mark_error = '未配對或跨執行緒的 END'
                 else:
                     records.append(dict(sorted(counts.items())))
                     worker_records.append({role: dict(sorted(row.items())) for role, row in sorted(workers.items())})
                     active = None
-            elif active is not None:
+            if not markers and active is not None:
                 # 標記仍由同一協調執行緒發出，區段內彙總所有受追蹤執行緒。
                 name = names.get(regs.orig_rax, f'sys_{regs.orig_rax}')
                 if name == 'futex': name += f'_{regs.rsi & 127}'

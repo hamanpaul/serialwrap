@@ -742,6 +742,10 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
   - **已知限制**：升級後尚未追加就執行 `wal reset`，尚未開過寫入 handle 的非空現行檔以原權限歸檔（`wal reset` 與讀取端行為不變）。
   - **不變**：WAL 格式、輪替、外部刪檔後重建、讀取與 `wal export`、`wal reset` 的行為與錯誤類別不變；收緊只在開檔時做一次，寫入熱路徑不增加系統呼叫。Python 0.4.x 不改（維持 `0666` 扣 umask）。
 
+**接收熱路徑（Rust 0.5.3 起，C6 X8～X11）**：板端 RX append 平時只查 `raw.wal.ndjson` 與 `raw.mirror.log` 各一次；任一檔不見或查詢失敗、輪替到期、距上次完整檢查滿 50 ms、目前健康狀態不健康時，同一筆恢復完整檢查。外部刪檔仍在下一筆 append 重建並寫既有 META。TX、META、命令與 lease 等非 RX append 的檢查內容及時點不變，`health()` 也維持即時查詢。只有 RX 流量時，目錄不可寫或目錄被換掉但兩個檔仍在，傳到健康通知對象的時間最多晚 50 ms（在到期的下一筆 RX 檢查）；WAL 內容、時戳與 RX 發布不延後。
+
+ConsoleHub 依既有 holder 判定，未知或仍在 grace 內視同有人。有人時逐塊立即喚醒；無人時可合併顯示喚醒，最晚 50 ms 處理一次，佇列達 quota 時提早處理。新開啟的人最多晚 50 ms 看到第一段；內容、順序、保留尾段與既有 Display 清空時點不變。控制命令前先將已累積 RX 交付給現有 client，避免控制輸出超前或新 client 重複回放；critical 關閉仍優先，detach、release、停止照既有規則丟棄已失去目的地的顯示。
+
 ### 10.2 Mirror
 
 檔案：

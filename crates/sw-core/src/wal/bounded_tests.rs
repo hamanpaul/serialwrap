@@ -2155,7 +2155,7 @@ fn i272_w9_rewritten_indexed_row_matches_052() {
 }
 
 // ---------------------------------------------------------------------------
-// 寫入路徑：每筆 append 的檔案系統操作次數與 0.5.2 相同（W10：不得為察覺外部改寫增加系統呼叫）。
+// 非 RX 寫入路徑：每筆 append 的檔案系統操作次數與 0.5.2 相同（X9／W10）。
 // ---------------------------------------------------------------------------
 
 type OpCounts = Arc<Mutex<BTreeMap<&'static str, u64>>>;
@@ -2244,7 +2244,7 @@ impl WalFs for CountingFs {
     }
 }
 
-/// 期望值由同一套計數在 v0.5.2 的 `WalWriter` 上實測取得。
+/// 期望值由同一套計數在 v0.5.2 的 `WalWriter` 上實測取得；X8 的 RX 次數另由 C6 測試驗證。
 #[test]
 fn i272_append_file_ops_match_052() {
     let ops = OpCounts::default();
@@ -2302,7 +2302,8 @@ fn i272_append_file_ops_match_052() {
         ops.lock().unwrap().clear();
         for _ in 0..appends {
             clock.advance(Duration::from_millis(step_ms));
-            assert!(append(&writer, "COM0", b"x").ok);
+            assert!(writer.append(WalAppendReq { com: "COM0", dir: "TX", source: "agent",
+                payload: b"x", cmd_id: None, loss_flag: false, meta: None }).ok);
         }
         let actual: Vec<_> = ops.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect();
         assert_eq!(actual, expected, "{name}：{appends} 筆 append 的操作次數");

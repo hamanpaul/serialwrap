@@ -41,6 +41,7 @@ const SERIAL_READ_CHUNK: usize = 8192;
 /// `HubStatus.warnings` 保留筆數。
 const HUB_WARNINGS_MAX: usize = 256;
 /// `mux.wait` 錯誤後的退避（`uart_io.py:1386-1390`，parity-amendments #37）。
+const RX_POLL: Duration = Duration::from_millis(50);
 const MUX_ERROR_BACKOFF: Duration = Duration::from_millis(20);
 
 /// actor→hub 控制命令（bounded `CONSOLE_HUB_CTRL_QUEUE`）。
@@ -106,6 +107,10 @@ pub struct HubCritical {
 
 /// hub 對外可讀的狀態。
 pub struct HubStatus {
+    /// X11：未知 holder 或 grace 內保守地立即喚醒。
+    rx_immediate: AtomicBool,
+    #[cfg(feature = "test-fakes")]
+    pub c6_rx_batches: AtomicU64,
     /// C6：正式 reader 向 hub 發出的喚醒次數。
     #[cfg(feature = "test-fakes")]
     pub c6_rx_wakes: AtomicU64,
@@ -168,6 +173,9 @@ impl Default for HubStatus {
 impl HubStatus {
     pub fn new() -> HubStatus {
         HubStatus {
+            rx_immediate: AtomicBool::new(true),
+            #[cfg(feature = "test-fakes")]
+            c6_rx_batches: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             c6_rx_wakes: AtomicU64::new(0),
             endpoint: Mutex::new(None),
@@ -332,13 +340,18 @@ pub struct HubTap {
 
 impl HubTap {
     /// 回 true＝已送進 hub。
+    // 共用 reader 與 actor 的入口，避免各自內嵌整份合併與滿載判定。
+    #[inline(never)]
     pub fn push(&self, bytes: &[u8], warning_sink: &dyn Fn(&str)) -> bool {
         match self.rx.try_send(Arc::from(bytes)) {
             Ok(()) => {
                 self.status.rx_full.store(false, Ordering::Release);
-                #[cfg(feature = "test-fakes")]
-                self.status.c6_rx_wakes.fetch_add(1, Ordering::Relaxed);
-                self.waker.wake();
+                // 佇列接近 quota 時提早喚醒，避免全速 RX 因合併而額外溢位。
+                if self.status.rx_immediate.load(Ordering::Acquire) || self.rx.len() >= CONSOLE_HUB_LOOP_QUOTA {
+                    #[cfg(feature = "test-fakes")]
+                    self.status.c6_rx_wakes.fetch_add(1, Ordering::Relaxed);
+                    self.waker.wake();
+                }
                 true
             }
             Err(TrySendError::Full(_)) => {
@@ -416,6 +429,9 @@ pub fn spawn_hub_with(
         pending: VecDeque::new(),
         pending_full_warned: false,
         next_scan: now.saturating_add(secs_ns(HUMAN_PEER_GRACE_S)),
+        next_rx_poll: now,
+        rx_holders: None,
+        rx_deferred: false,
         stream_lifetime: 1 << 40,
         close_gen: 0,
         keep_unadopted: HashMap::new(),
@@ -498,6 +514,9 @@ struct Hub {
     pending: VecDeque<Pending>,
     pending_full_warned: bool,
     next_scan: Mono,
+    next_rx_poll: Mono,
+    rx_holders: Option<HashSet<String>>,
+    rx_deferred: bool,
     stream_lifetime: u64,
     /// 已處理的 close-all 次數（`ConsoleConnected.close_gen`；sol 補審 High #2）。
     close_gen: u64,
@@ -540,6 +559,12 @@ impl Hub {
             }
             // (b)
             let now = self.clock.mono_ns();
+            let was_deferred = !self.status.rx_immediate.load(Ordering::Acquire);
+            self.refresh_rx_holders(now);
+            // holder 轉為有人後，舊的累積資料仍須先於控制訊息交付。
+            self.rx_deferred |= was_deferred || !self.status.rx_immediate.load(Ordering::Acquire);
+            let deferred = self.rx_deferred;
+            let to_rx_poll = Duration::from_nanos(self.next_rx_poll.saturating_sub(now));
             let to_scan = Duration::from_nanos(self.next_scan.saturating_sub(now));
             let idle = if self.pending.is_empty() {
                 Duration::from_millis(200)
@@ -552,18 +577,20 @@ impl Hub {
                 // 測試決定性（二）：10 ms 重試睡眠也是停放點（喚醒條件同 mux 等待）。
                 #[cfg(feature = "test-fakes")]
                 let settle_park = sw_pal::fakes::settle::park(self.settle_spec("hub pending 滿載重試"));
-                std::thread::sleep(to_scan.min(Duration::from_millis(10)));
+                std::thread::sleep(to_scan.min(to_rx_poll).min(Duration::from_millis(10)));
                 #[cfg(feature = "test-fakes")]
                 drop(settle_park);
                 if self.process_critical() {
                     break;
                 }
+                self.flush_deferred_before_cmd(deferred);
                 for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
                     match self.cmd_rx.try_recv() {
                         Ok(cmd) => self.process_cmd(cmd),
                         Err(_) => break,
                     }
                 }
+                self.note_rx_batch();
                 for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
                     match self.rx_rx.try_recv() {
                         Ok(chunk) => self.fanout(&chunk),
@@ -571,6 +598,7 @@ impl Hub {
                     }
                 }
                 self.maybe_scan();
+                if self.rx_rx.len() == 0 { self.rx_deferred = false; }
                 self.flush_pending();
                 self.flush_rings();
                 self.publish();
@@ -580,7 +608,10 @@ impl Hub {
             // 測試決定性（二）：mux 等待點（替身）會停放；另附 hub 自己的喚醒條件：cmd／rx 佇列非空、假時鐘到 peer scan。
             #[cfg(feature = "test-fakes")]
             let settle_hint = sw_pal::fakes::settle::hint(self.settle_spec("hub 附加條件"));
-            let waited = self.mux.wait(to_scan.min(idle));
+            // close-all 後已無目的地時沿用等待步調，不為剩餘 RX 連續空轉。
+            let waited = self.mux.wait(if !self.clients.is_empty() && self.rx_rx.len() >= CONSOLE_HUB_LOOP_QUOTA {
+                Duration::ZERO
+            } else { to_scan.min(idle).min(to_rx_poll) });
             #[cfg(feature = "test-fakes")]
             drop(settle_hint);
             let events = match waited {
@@ -598,6 +629,7 @@ impl Hub {
             if self.process_critical() {
                 break;
             }
+            self.flush_deferred_before_cmd(deferred);
             // (d) cmd 與 rx 各最多 quota 筆
             for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
                 match self.cmd_rx.try_recv() {
@@ -605,6 +637,7 @@ impl Hub {
                     Err(_) => break,
                 }
             }
+            self.note_rx_batch();
             for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
                 match self.rx_rx.try_recv() {
                     Ok(chunk) => self.fanout(&chunk),
@@ -617,6 +650,7 @@ impl Hub {
             }
             // peer scan（以注入的 Clock 計算到期）
             self.maybe_scan();
+            if self.rx_rx.len() == 0 { self.rx_deferred = false; }
             // (f) pending FIFO
             self.flush_pending();
             // (g) 出向 ring
@@ -630,6 +664,40 @@ impl Hub {
         }
         self.status.listener_up.store(false, Ordering::Release);
         self.status.exited.store(true, Ordering::Release);
+    }
+
+    fn flush_deferred_before_cmd(&mut self, deferred: bool) {
+        if !deferred || self.cmd_rx.len() == 0 { return; }
+        // X11：先交付控制到達時已累積的 RX，避免 Out 超前或 Adopt 重複回放。
+        // critical 已先套用；已關閉的目的地仍照既有 fanout 規則丟棄。
+        self.note_rx_batch();
+        let pending = self.rx_rx.len(); // 有界快照；後續新 RX 仍走原 quota。
+        for _ in 0..pending {
+            match self.rx_rx.try_recv() {
+                Ok(chunk) => self.fanout(&chunk),
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn refresh_rx_holders(&mut self, now: Mono) {
+        if now >= self.next_rx_poll {
+            self.rx_holders = self.factory.held_slave_paths();
+            self.next_rx_poll = now.saturating_add(RX_POLL.as_nanos() as u64);
+        }
+        let immediate = self.rx_holders.as_ref().is_none_or(|held| {
+            self.clients.values().any(|c| c.kind != ConsoleTransportKind::Pty
+                || now.saturating_sub(c.attached_at) < secs_ns(STALE_CONSOLE_GRACE_S)
+                || c.pty_path.as_ref().is_none_or(|p| held.contains(p)))
+        });
+        self.status.rx_immediate.store(immediate, Ordering::Release);
+    }
+
+    fn note_rx_batch(&self) {
+        #[cfg(feature = "test-fakes")]
+        if !self.rx_rx.is_empty() {
+            self.status.c6_rx_batches.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn take_critical_shutdown(&self) -> bool {
@@ -648,9 +716,10 @@ impl Hub {
         let (data, control) = (self.data.clone(), self.control.clone());
         let front = self.pending.front().map(|front| matches!(front, Pending::Data(_)));
         let critical = Arc::clone(&self.critical);
+        let status = Arc::clone(&self.status);
         let waker = Arc::clone(&self.settle_waker);
         sw_pal::fakes::settle::ParkSpec::new(what)
-            .wake_at(self.next_scan)
+            .wake_at(self.next_scan.min(self.next_rx_poll))
             .pending(move || {
                 let flushable = match front {
                     Some(true) => !data.is_full(),
@@ -665,7 +734,8 @@ impl Hub {
                         || c.shutdown
                         || c.input_barrier.is_some()
                 });
-                !cmd.is_empty() || !rx.is_empty() || flushable || critical
+                !cmd.is_empty() || (!rx.is_empty() && (status.rx_immediate.load(Ordering::Acquire)
+                    || rx.len() >= CONSOLE_HUB_LOOP_QUOTA)) || flushable || critical
             })
             .poke(move || waker.wake())
     }
@@ -847,6 +917,7 @@ impl Hub {
     }
 
     fn process_cmd(&mut self, cmd: HubCmd) {
+        self.status.rx_immediate.store(true, Ordering::Release);
         // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一筆之後、處理之前。
         #[cfg(feature = "test-fakes")]
         sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Hub);

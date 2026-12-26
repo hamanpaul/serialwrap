@@ -2045,8 +2045,14 @@ impl ActorRig {
             sw_core::capture::BackgroundIndex::new(), u64::MAX, FakeClock::at(0, 0), native_dir)
     }
 
+    pub fn c6_wal_failures(&self) -> u64 { self.wal.health().write_failures }
+
+    pub fn c6_holders(&self, opened: bool) {
+        self.hub_fake.as_ref().unwrap().set_held(if opened { None } else { Some(Default::default()) });
+    }
+
     pub fn c6_fail_wal_write(&self) {
-        self.wfs.fail_next_writes(std::path::Path::new("/fake/wal/raw.wal.ndjson"), 1,
+        self.wfs.fail_next_writes(&self.wal.wal_path(), 2,
             sw_pal::PalError::plain(sw_pal::PalErrorKind::Io, "C6 注入 WAL 寫入失敗"));
     }
 
@@ -2054,6 +2060,11 @@ impl ActorRig {
     pub fn c6_counts(&self) -> ([u64; 5], u64, u64) {
         (self.wfs.take_query_counts(), self.wal.current_seq(),
          self.hub.as_ref().unwrap().status.c6_rx_wakes.load(Ordering::Relaxed))
+    }
+
+    pub fn c6_hub_activity(&self) -> (u64, u64) {
+        let status = &self.hub.as_ref().unwrap().status;
+        (status.c6_rx_batches.load(Ordering::Relaxed), status.loops.load(Ordering::Relaxed))
     }
 
     fn new_inner_with_clock_and_wal(
