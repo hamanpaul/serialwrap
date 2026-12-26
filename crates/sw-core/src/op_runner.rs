@@ -2557,7 +2557,7 @@ mod tests {
         };
         assert_eq!(check(&valid), Ok(()));
         let cases: Vec<(CompletionDecision, &str)> = vec![
-            (CompletionDecision { candidate_start: 9, ..valid.clone() }, "candidate_start"),
+            (CompletionDecision { candidate_start: 9, cut_start: None, ..valid.clone() }, "candidate_start (9) > candidate_end (8)"),
             (CompletionDecision { cut_start: Some(4), ..valid.clone() }, "cut_start"),
             (CompletionDecision { method: DecisionMethod::MutualEcho, heuristic: true, ..valid.clone() }, "mutual_echo"),
             (CompletionDecision { method: DecisionMethod::RegexTail, ..valid.clone() }, "regex_tail"),
@@ -2568,6 +2568,34 @@ mod tests {
             (CompletionDecision { reasons: vec![DecisionReason::QuietSettled], ..valid.clone() }, "缺少 line 決策觀測"),
             (CompletionDecision { reasons: vec![DecisionReason::TxBoundaryEchoAssumed], ..valid.clone() }, "tx_boundary_echo_assumed"),
         ];
+        // 每個反例只改變合法輸入的一項條件，避免其他條件掩蓋缺陷。
+        let regex_valid = CompletionDecision {
+            method: DecisionMethod::RegexTail,
+            heuristic: true,
+            boundary_proven: false,
+            reasons: vec![DecisionReason::PromptChanged],
+            ..valid.clone()
+        };
+        let tx_valid = CompletionDecision {
+            method: DecisionMethod::ExactLiteral,
+            heuristic: true,
+            boundary_proven: false,
+            reasons: vec![DecisionReason::TxBoundaryEchoAssumed],
+            ..valid.clone()
+        };
+        assert_eq!(check(&regex_valid), Ok(()));
+        assert_eq!(check(&tx_valid), Ok(()));
+        let independent_cases = [
+            (CompletionDecision { heuristic: false, ..regex_valid.clone() }, "regex_tail 必須 heuristic=true、boundary_proven=false 且 reasons 非空"),
+            (CompletionDecision { boundary_proven: true, ..regex_valid.clone() }, "regex_tail 必須 heuristic=true、boundary_proven=false 且 reasons 非空"),
+            (CompletionDecision { reasons: vec![], ..regex_valid.clone() }, "regex_tail 必須 heuristic=true、boundary_proven=false 且 reasons 非空"),
+            (CompletionDecision { heuristic: false, ..tx_valid.clone() }, "tx_boundary_echo_assumed 必須搭配 heuristic=true 且 boundary_proven=false"),
+            (CompletionDecision { boundary_proven: true, ..tx_valid }, "tx_boundary_echo_assumed 必須搭配 heuristic=true 且 boundary_proven=false"),
+        ];
+        for (decision, expected) in independent_cases {
+            let err = check(&decision).expect_err("無效判定應拒絕");
+            assert!(err.ends_with(expected), "預期 {expected}，實際 {err}");
+        }
         for (decision, expected) in cases {
             let err = check(&decision).expect_err("無效判定應拒絕");
             assert!(err.contains(expected), "預期 {expected}，實際 {err}");
