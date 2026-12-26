@@ -1317,12 +1317,20 @@ fn alias_by_id_offline_persists_and_unassign_removes_row() {
     assert_eq!(row.get("device_by_id"), Some(&PyValue::from("/s/by-id/offline")));
     assert_eq!(row.get("profile"), Some(&PyValue::from("shell")));
 
+    let spare = rpc(restarted.mgr.alias_assign("/s/by-id/spare", "spare", Some("shell")));
+    assert!(is_ok(&spare), "{spare:?}");
+    let mut expected = restarted.load_state_now().aliases;
+    assert!(expected.remove("bench").is_some());
+    assert!(expected.contains_key("spare"));
     let removed = rpc(restarted.mgr.alias_unassign("bench"));
     assert!(is_ok(&removed), "{removed:?}");
     assert_eq!(s_of(&removed, "alias").as_deref(), Some("bench"));
-    assert!(!restarted.load_state_now().aliases.contains_key("bench"));
+    assert_eq!(restarted.load_state_now().aliases, expected);
     let missing = rpc(restarted.mgr.alias_unassign("bench"));
-    assert_eq!(code_of(&missing).as_deref(), Some("ALIAS_NOT_FOUND"));
+    assert_eq!(missing, sw_proto::pydict! {
+        "ok" => false, "error_code" => "ALIAS_NOT_FOUND", "alias" => "bench"
+    });
+    assert_eq!(restarted.load_state_now().aliases, expected);
 }
 
 #[test]

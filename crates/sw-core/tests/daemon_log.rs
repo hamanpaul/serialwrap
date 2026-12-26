@@ -1284,12 +1284,18 @@ fn l4_boot_evidence_gate_expiry_without_rx_logs_exit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(LOG_FILE_NAME);
     info_sink_at(&path);
-    let h = ActorRig::new(SHELL_PROFILE).ready();
+    let h = ActorRig::new_with_controlled_clock(SHELL_PROFILE).ready();
     // 非同步 reboot：prompt 立即回來，進入開機證據等待（60 s 寬限）。
     h.dev
         .on_tx_reply(b"reboot\n", b"reboot\r\nroot@t:/# ");
     let id = h.submit_ok("reboot");
-    let _ = h.wait_done(&id);
+    let done = h.wait_done(&id);
+    assert_eq!(done.get("status").and_then(|v| v.as_str()), Some("done"));
+    // registry 先完成，OpFinished 才由 actor 處理；等 gate 狀態可見後再檢查日誌。
+    h.wait_for("actor 已建立開機證據等待", |h| {
+        h.get_state().get("boot_evidence_wait_remaining_s")
+            .is_some_and(|v| *v != sw_proto::pyjson::PyValue::Null)
+    });
     assert_eq!(
         gate_actions(&path, "boot_evidence")
             .iter()
