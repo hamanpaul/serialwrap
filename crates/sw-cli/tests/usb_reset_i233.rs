@@ -38,14 +38,23 @@ impl F {
             }
         }
         p.rpc = Arc::new(Swap { inner: conn.clone(), n: AtomicUsize::new(0), by: self.by.clone(), other: self.dir.path().join("dev/ttyOTHER"), swap });
+        // 重置後第一次輪詢睡眠才模擬 devnum 改變，交握不靠背景競速。
+        struct Enumerate { inner: Arc<dyn Clock>, auth: PathBuf, number: PathBuf }
+        impl Clock for Enumerate {
+            fn mono_ns(&self)->u64 { self.inner.mono_ns() }
+            fn sleep(&self,d:std::time::Duration) { if std::fs::read_to_string(&self.auth).unwrap()=="1" { std::fs::write(&self.number,"8").unwrap(); } self.inner.sleep(d); }
+            fn wall_unix_us(&self)->i64 { self.inner.wall_unix_us() }
+            fn local_utc_offset_s(&self)->i32 { self.inner.local_utc_offset_s() }
+        }
+        p.clock=Arc::new(Enumerate { inner:p.clock.clone(),auth:self.auth.clone(),number:self.auth.with_file_name("devnum") });
         let env = FakeEnv { exe: "/bundle/bin/serialwrap".into(), ..Default::default() };
         for (k,v) in [("HOME",self.dir.path().display().to_string()), ("SERIALWRAP_TEST_USB_ROOT", self.dir.path().display().to_string())] { env.vars.lock().unwrap().insert(k.into(),v); }
         p.env = Arc::new(env);
-        let mut args = vec!["--socket", "/fake/rpc.sock", "device", "usb-reset", "--selector", "COM0"];
+        let mut args = vec!["serialwrap", "--socket", "/fake/rpc.sock", "device", "usb-reset", "--selector", "COM0"];
         if force { args.push("--force"); }
         let (mut out, mut err) = (Vec::new(),Vec::new());
         let rc = sw_cli::run(args.into_iter().map(Into::into).collect(), &p, &mut out, &mut err);
-        let out = String::from_utf8(out).unwrap();
+        let out = format!("{}{}",String::from_utf8(out).unwrap(),String::from_utf8(err).unwrap());
         assert!(conn.sent().iter().all(|s| !String::from_utf8_lossy(s).contains("device.usb_reset")), "重置不得交給 daemon");
         (rc,out)
     }

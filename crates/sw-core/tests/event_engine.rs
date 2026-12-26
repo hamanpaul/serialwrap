@@ -672,7 +672,7 @@ fn t2_first_persistence_failure_then_success_delivers_once() {
 #[test]
 fn u7_retry_keeps_initial_enabled_decision() {
     for initially_enabled in [false, true] {
-        let h = harness(&["COM0"]);
+        let h = harness(&["COM0","COM1"]);
         h.engine.rule_set(&loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json"))).unwrap();
         if !initially_enabled { h.engine.com_disable("COM0").unwrap(); }
         let latch = h.dir.path().join("rt/transport-stalls.json");
@@ -682,8 +682,17 @@ fn u7_retry_keeps_initial_enabled_decision() {
         else { h.engine.com_enable("COM0").unwrap(); }
         std::fs::remove_dir(&latch).unwrap();
         h.engine.feed_session_event("COM0", "transport_stall").unwrap();
+        // 同一 matcher FIFO 的另一個 COM 作為完成屏障，避免 stop 丟掉尚未處理的測試事件。
+        let PyValue::Dict(mut barrier)=loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json")) else {unreachable!()};
+        barrier.insert("name",PyValue::from("barrier")); barrier.insert("selectors",PyValue::List(vec![PyValue::from("COM1")]));
+        h.engine.rule_set(&PyValue::Dict(barrier)).unwrap();
+        h.engine.feed_session_event("COM1","transport_stall").unwrap();
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !h.log().iter().any(|r|r.get("type")==Some(&PyValue::from("match_recorded")) && r.get("selector")==Some(&PyValue::from("COM1"))) {
+            assert!(Instant::now()<deadline,"matcher 屏障逾時"); std::thread::sleep(Duration::from_millis(5));
+        }
         h.engine.stop(Instant::now() + Duration::from_secs(30));
-        assert_eq!(h.sp.spawn_count(), usize::from(initially_enabled));
+        assert_eq!(h.sp.spawn_count(), 1+usize::from(initially_enabled));
     }
 }
 
@@ -693,8 +702,10 @@ fn u7_time_coercion_shared_schema_cases() {
     let cases = loads(include_str!("../../../tests/fixtures/i233-time-coercion.json"));
     for case in cases.as_array().unwrap() {
         let PyValue::Dict(mut rule) = loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json")) else { unreachable!() };
-        rule.insert("timeout_ms",case.get("value").unwrap().clone());
-        assert_eq!(h.engine.rule_set(&PyValue::Dict(rule)).is_ok(), case.get("accepted") == Some(&PyValue::Bool(true)), "{case:?}");
+        for (field,accepted) in [("timeout_ms","accepted"),("cooldown_ms","cooldown_accepted")] {
+            let mut candidate=rule.clone(); candidate.insert(field,case.get("value").unwrap().clone());
+            assert_eq!(h.engine.rule_set(&PyValue::Dict(candidate)).is_ok(), case.get(accepted)==Some(&PyValue::Bool(true)), "{field}: {case:?}");
+        }
     }
     h.engine.stop(Instant::now() + Duration::from_secs(30));
 }
