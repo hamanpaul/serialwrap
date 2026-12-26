@@ -171,7 +171,6 @@ fn endpoint_loop(
     active: Arc<AtomicBool>,
     _grace: Duration,
 ) {
-    let missed = sw_pal::clock::MissedWakeCounter::default();
     let mut buf = vec![0u8; FIRST_READ_MAX];
     // 迴圈只看端點停止旗標：on_flash_open 返回（不論結果）後回到等待，服務下一次 flasher open（R2-F5）。
     while !shutdown.is_set() {
@@ -179,8 +178,8 @@ fn endpoint_loop(
         let readiness = match readiness {
             Ok(Readiness::TimedOut) => {
                 let check = io.master.wait_readable(Some(Duration::ZERO));
-                if let Some(count) = missed.record(matches!(check, Ok(Readiness::Ready)) || shutdown.is_set()) {
-                    coord.warn(format!("ttyMCU 保底發現漏喚醒，累計 {count} 次"));
+                if matches!(check, Ok(Readiness::Ready)) || shutdown.is_set() {
+                    crate::daemon_log::line(crate::daemon_log::Level::Debug, "ttyMCU 保底醒來，有工作待處理");
                 }
                 check
             }

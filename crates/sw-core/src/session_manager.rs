@@ -8676,7 +8676,8 @@ impl Shared {
 }
 
 impl crate::custody::DelivererCallback for Shared {
-    fn step_delivery(&self) -> Option<Duration> {
+    fn subscribe_changes(&self) -> Receiver<()> { lock(&self.inner).deliverer.subscribe_changes() }
+    fn step_delivery(&self) -> Option<Instant> {
         let mut inner = lock(&self.inner);
         let snap = inner.deliverer.gate.snapshot();
         let retry_now = Instant::now();
@@ -8701,20 +8702,15 @@ impl crate::custody::DelivererCallback for Shared {
                     .deliverer
                     .step_delivery_with_retry_clock(&sid, actor_id, &control, snap, retry_now);
             } else {
-                inner.deliverer.obligations.remove(&sid);
+                inner.deliverer.cancel_obligation(&sid, None);
             }
         }
         if snap.freeze_state != crate::admission::HandoffFreezeState::Open {
-            return Some(Duration::from_millis(20));
+            return None;
         }
-        Some(inner
-            .deliverer
-            .obligations
-            .values()
-            .map(|ob| ob.next_at.saturating_duration_since(retry_now))
+        inner.deliverer.obligations.values()
+            .map(|ob| ob.next_at)
             .min()
-            .unwrap_or(Duration::from_millis(20))
-            .max(Duration::from_millis(1)))
     }
 }
 
@@ -8766,11 +8762,14 @@ impl crate::custody::ReaperCallback for WeakSharedReaper {
 struct WeakSharedDeliverer(std::sync::Weak<Shared>);
 
 impl crate::custody::DelivererCallback for WeakSharedDeliverer {
-    fn step_delivery(&self) -> Option<Duration> {
+    fn subscribe_changes(&self) -> Receiver<()> {
+        self.0.upgrade().map_or_else(crossbeam_channel::never, |shared| shared.subscribe_changes())
+    }
+    fn step_delivery(&self) -> Option<Instant> {
         if let Some(shared) = self.0.upgrade() {
             shared.step_delivery()
         } else {
-            Some(Duration::from_millis(20))
+            None
         }
     }
 }
@@ -8996,7 +8995,6 @@ impl SessionManager {
             .spawn(move || {
                 #[cfg(feature = "test-fakes")]
                 let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
-                let missed = sw_pal::clock::MissedWakeCounter::default();
                 while !shared.closed.load(Ordering::SeqCst) {
                     // 只等「有事件可讀」，不在等待期間持鎖（std Mutex 非公平，持鎖等待會餓死同步呼叫端的 pump）。
                     let mut sel = crossbeam_channel::Select::new();
@@ -9020,8 +9018,8 @@ impl SessionManager {
                     #[cfg(feature = "test-fakes")]
                     drop(settle_park);
                     if ready.is_none() {
-                        if let Some(count) = missed.record(manager_wait_overdue(&watcher_rx, &note_rx, &shared.closed)) {
-                            shared.warn(format!("session-manager 保底發現漏喚醒，累計 {count} 次"));
+                        if manager_wait_overdue(&watcher_rx, &note_rx, &shared.closed) {
+                            crate::daemon_log::line(crate::daemon_log::Level::Debug, "session-manager 保底醒來，有工作待處理");
                         }
                     }
                     if shared.closed.load(Ordering::SeqCst) { break; }
@@ -12436,7 +12434,7 @@ impl SessionManager {
     }
 }
 
-/// I3：保底醒來時的工作判斷；此函式不發通知，也不改變任何關閉預算。
+/// J2：保底醒來時的工作判斷；此函式不發通知，也不改變任何關閉預算。
 fn manager_wait_overdue(
     watcher: &Receiver<WatcherEvent>,
     notes: &Receiver<ManagerNote>,
@@ -12450,15 +12448,14 @@ mod idle_wait_tests {
     use super::*;
 
     #[test]
-    fn i3_closed_manager_without_notification_is_counted() {
+    fn j2_closed_manager_safety_detects_work_without_counter() {
         let (_watcher_tx, watcher) = crossbeam_channel::unbounded();
         let (_note_tx, notes) = crossbeam_channel::unbounded();
         let closed = AtomicBool::new(false);
-        let missed = sw_pal::clock::MissedWakeCounter::default();
-        assert_eq!(missed.record(manager_wait_overdue(&watcher, &notes, &closed)), None);
+        assert_eq!(manager_wait_overdue(&watcher, &notes, &closed), false);
         // 模擬漏發停止通知：只有旗標變動，兩個工作佇列仍為空。
         closed.store(true, Ordering::SeqCst);
-        assert_eq!(missed.record(manager_wait_overdue(&watcher, &notes, &closed)), Some(1));
+        assert_eq!(manager_wait_overdue(&watcher, &notes, &closed), true);
     }
 }
 

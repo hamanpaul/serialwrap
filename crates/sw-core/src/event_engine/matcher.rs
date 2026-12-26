@@ -280,7 +280,6 @@ fn compile_all(rules: &[Arc<Rule>]) -> Result<HashMap<String, Arc<PatternMatcher
 
 impl Shared {
     fn run(self: &Arc<Self>) {
-        let missed = sw_pal::clock::MissedWakeCounter::default();
         while !self.stop.load(Ordering::Acquire) {
             let item = self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
             let Some(item) = item else {
@@ -303,8 +302,8 @@ impl Shared {
                     recv(safety) -> _ => {
                         let overdue = self.stop.load(Ordering::Acquire)
                             || !self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-                        if let Some(count) = missed.record(overdue) {
-                            self.ctx.warn(&format!("event matcher 保底發現漏喚醒，累計 {count} 次"));
+                        if overdue {
+                            crate::daemon_log::line(crate::daemon_log::Level::Debug, "event matcher 保底醒來，有工作待處理");
                         }
                     }
                 }

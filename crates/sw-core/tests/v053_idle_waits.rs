@@ -296,67 +296,68 @@ fn i6_matcher_stop_budget_includes_wait_registration_stall() {
 /// I4／I5／I6：關機兩階段各自喚醒；第二階段不得掩蓋第一階段漏通知。
 #[test]
 fn i5_i6_reaper_request_stop_and_allow_exit_wake_independently() {
-    struct Phases { parked: Sender<bool>, exited: Sender<()> }
+    struct Phases { parked: Sender<(bool, Instant)>, exited: Sender<Instant> }
     impl ReaperCallback for Phases {
         fn observe_command_wait(&self, stopping: bool, _: &Receiver<ReaperCmd>) {
-            self.parked.send(stopping).unwrap();
+            self.parked.send((stopping, Instant::now())).unwrap();
         }
         fn handle_cmd(&self, _: ReaperCmd, _: &ControlSender) -> usize { unreachable!("此測試不送指令"); }
         fn handle_worker_stopped(&self, _: WorkerStoppedReceipt) { unreachable!("此測試沒有回條"); }
     }
     impl Drop for Phases {
-        fn drop(&mut self) { let _ = self.exited.send(()); }
+        fn drop(&mut self) { let _ = self.exited.send(Instant::now()); }
     }
     // sender 保持存活；不得用斷線事件代替 request_stop／allow_exit 的通知。
-    let (_command, commands) = unbounded();
+    let (command, commands) = unbounded();
     let (events, event_rx) = control_channel_unbounded();
     let (parked, waits) = unbounded();
     let (exited, exit) = bounded(1);
     let mut reaper = ReaperThread::start(commands, event_rx, events, Arc::new(Phases { parked, exited }));
-    assert!(!recv(&waits), "停止之前應停放在正常模式");
+    assert!(!recv(&waits).0, "停止之前應停放在正常模式");
     let requested = Instant::now();
     reaper.request_stop();
     let stopping = waits.recv_timeout(GUARD);
     std::thread::sleep(Duration::from_millis(80)); // J4：模擬觀測者延遲。
-    let stop_latency = requested.elapsed();
+    let stop_latency = stopping.as_ref().map(|(_, at)| at.duration_since(requested));
     let still_running = !reaper.is_finished_for_test() && exit.try_recv().is_err();
     // 上一個 stopping 回報就在 select 註冊前；尚未開放退出，已再次停放。
     let allowed = Instant::now();
     reaper.allow_exit();
     let exited = exit.recv_timeout(GUARD);
-    let exit_latency = allowed.elapsed();
+    let exit_latency = exited.as_ref().map(|at| at.duration_since(allowed));
     // 紅燈先回收；只在觀測結束後呼叫 stop，不能靠 stop 的額外通知通過。
-    reaper.stop();
-    assert_eq!(stopping.expect("I5：request_stop 單獨發出後沒有喚醒"), true);
+    drop(command); // J4：共用 wake 分支失效時，斷線也能喚醒並退出。
+    assert!(reaper.stop_until(Instant::now() + GUARD), "J4：清理逾時");
+    assert_eq!(stopping.expect("I5：request_stop 單獨發出後沒有喚醒").0, true);
     assert!(still_running, "I6：allow_exit 前不得退出");
-    assert!(stop_latency <= LATENCY, "I5：request_stop 喚醒過慢：{stop_latency:?}");
+    assert!(stop_latency.unwrap() <= LATENCY, "I5：request_stop 喚醒過慢：{stop_latency:?}");
     assert!(exited.is_ok(), "I5：allow_exit 單獨發出後沒有退出");
-    assert!(exit_latency <= LATENCY, "I5／I6：allow_exit 喚醒過慢：{exit_latency:?}");
+    assert!(exit_latency.unwrap() <= LATENCY, "I5／I6：allow_exit 喚醒過慢：{exit_latency:?}");
 }
 
 /// J1：使用真正的義務與閘門；等待回報來自被測執行緒，清理也有期限。
 struct DeliveryRig {
     delivery: std::sync::Mutex<sw_core::custody::Deliverer>,
     tx: ControlSender,
-    waits: Sender<(Option<Duration>, Instant, usize)>,
+    waits: Sender<(Option<Instant>, Instant, usize)>,
     pause: std::sync::Mutex<Option<Receiver<()>>>,
 }
 impl sw_core::custody::DelivererCallback for DeliveryRig {
     fn subscribe_changes(&self) -> Receiver<()> { self.delivery.lock().unwrap().subscribe_changes() }
-    fn step_delivery(&self) -> Option<Duration> {
+    fn step_delivery(&self) -> Option<Instant> {
         let mut d = self.delivery.lock().unwrap();
         let now = Instant::now();
         d.step_delivery("COM0", ActorId::for_test(1), &self.tx, now);
         if d.gate.handoff_freeze_state() != sw_core::admission::HandoffFreezeState::Open { return None; }
-        d.obligations.values().map(|o| o.next_at.saturating_duration_since(now)).min()
+        d.obligations.values().map(|o| o.next_at).min()
     }
-    fn observe_delivery_wait(&self, wait: Option<Duration>) {
+    fn observe_delivery_wait(&self, wait: Option<Instant>) {
         let attempts = self.delivery.lock().unwrap().attempts("COM0");
         self.waits.send((wait, Instant::now(), attempts)).unwrap();
         if let Some(resume) = self.pause.lock().unwrap().take() { let _ = resume.recv_timeout(GUARD); }
     }
 }
-fn delivery_rig() -> (Arc<DeliveryRig>, Receiver<(Option<Duration>, Instant, usize)>, sw_core::mailbox::ControlReceiver) {
+fn delivery_rig() -> (Arc<DeliveryRig>, Receiver<(Option<Instant>, Instant, usize)>, sw_core::mailbox::ControlReceiver) {
     let (tx, rx) = sw_core::mailbox::control_channel(1);
     let (waits, observed) = unbounded();
     (Arc::new(DeliveryRig { delivery: std::sync::Mutex::new(sw_core::custody::Deliverer::default()),
@@ -443,10 +444,40 @@ fn j1_replace_cancel_and_due_retry_preserve_backoff() {
 }
 #[test]
 fn j1_stop_interrupts_long_retry_deadline() {
-    struct LongRetry;
+    struct LongRetry { parked: Sender<()>, exited: Sender<Instant> }
     impl sw_core::custody::DelivererCallback for LongRetry {
-        fn step_delivery(&self) -> Option<Duration> { Some(Duration::from_secs(300)) }
+        fn step_delivery(&self) -> Option<Instant> { Some(Instant::now() + Duration::from_secs(300)) }
+        fn observe_delivery_wait(&self, _: Option<Instant>) { let _ = self.parked.try_send(()); }
     }
-    let mut worker = sw_core::custody::DelivererThread::start(Arc::new(LongRetry));
+    impl Drop for LongRetry {
+        fn drop(&mut self) { let _ = self.exited.send(Instant::now()); }
+    }
+    let (parked, wait) = bounded(1);
+    let (exited, exit) = bounded(1);
+    let mut worker = sw_core::custody::DelivererThread::start(Arc::new(LongRetry { parked, exited }));
+    recv(&wait);
+    let t = Instant::now();
     stop_delivery(&mut worker);
+    assert!(recv(&exit).duration_since(t) <= LATENCY, "J1／I6：停止必須打斷長退避");
+}
+
+#[test]
+fn j1_gate_subscription_retains_and_coalesces_changes() {
+    let gate = sw_core::admission::AdmissionGate::new();
+    let a = gate.subscribe_changes();
+    let b = gate.subscribe_changes();
+    assert_eq!(gate.handoff_freeze_state(), sw_core::admission::HandoffFreezeState::Open);
+    // J1：狀態讀取後才發生凍結，開始等待前仍保留一個通知；另一訂閱不被消費。
+    let token = match gate.freeze_if_idle("J1") {
+        sw_core::admission::FreezeOutcome::Frozen { token, .. } => token, _ => panic!(),
+    };
+    assert!(gate.thaw(&token));
+    assert_eq!(a.len(), 1);
+    assert_eq!(b.len(), 1);
+    recv(&a);
+    recv(&b);
+    assert!(a.try_recv().is_err());
+    drop(a);
+    gate.freeze();
+    recv(&b);
 }
