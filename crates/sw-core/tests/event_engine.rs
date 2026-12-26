@@ -667,3 +667,34 @@ fn t2_first_persistence_failure_then_success_delivers_once() {
     h.engine.stop(Instant::now() + Duration::from_secs(30));
     assert_eq!(h.sp.spawn_count(), 1);
 }
+
+/// U7：第一次接收的通知決定跨越保存失敗與啟停仍不變。
+#[test]
+fn u7_retry_keeps_initial_enabled_decision() {
+    for initially_enabled in [false, true] {
+        let h = harness(&["COM0"]);
+        h.engine.rule_set(&loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json"))).unwrap();
+        if !initially_enabled { h.engine.com_disable("COM0").unwrap(); }
+        let latch = h.dir.path().join("rt/transport-stalls.json");
+        std::fs::create_dir(&latch).unwrap();
+        assert!(h.engine.feed_session_event("COM0", "transport_stall").is_err());
+        if initially_enabled { h.engine.com_disable("COM0").unwrap(); }
+        else { h.engine.com_enable("COM0").unwrap(); }
+        std::fs::remove_dir(&latch).unwrap();
+        h.engine.feed_session_event("COM0", "transport_stall").unwrap();
+        h.engine.stop(Instant::now() + Duration::from_secs(30));
+        assert_eq!(h.sp.spawn_count(), usize::from(initially_enabled));
+    }
+}
+
+#[test]
+fn u7_time_coercion_shared_schema_cases() {
+    let h = harness(&["COM0"]);
+    let cases = loads(include_str!("../../../tests/fixtures/i233-time-coercion.json"));
+    for case in cases.as_array().unwrap() {
+        let PyValue::Dict(mut rule) = loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json")) else { unreachable!() };
+        rule.insert("timeout_ms",case.get("value").unwrap().clone());
+        assert_eq!(h.engine.rule_set(&PyValue::Dict(rule)).is_ok(), case.get("accepted") == Some(&PyValue::Bool(true)), "{case:?}");
+    }
+    h.engine.stop(Instant::now() + Duration::from_secs(30));
+}

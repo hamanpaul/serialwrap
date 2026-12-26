@@ -52,3 +52,12 @@ def test_t3_session_event_required_fields_match_rpc():
         incomplete = {k: v for k, v in rule.items() if k != field}
         with pytest.raises(ValidationError, match="required"):
             validator.validate(incomplete)
+
+
+def test_u7_time_coercion_shared_schema_cases():
+    """U7：與 Rust 正式 rule_set 共用數字字串、布林及數值邊界。"""
+    schema = json.loads((ROOT / "contracts/rpc_schema.json").read_text())["$defs"]["SessionEventRule"]
+    rule = json.loads((ROOT / "tests/fixtures/i233-session-event-rule.json").read_text())
+    for case in json.loads((ROOT / "tests/fixtures/i233-time-coercion.json").read_text()):
+        rule["timeout_ms"] = case["value"]
+        assert Draft202012Validator(schema).is_valid(rule) == case["accepted"], case

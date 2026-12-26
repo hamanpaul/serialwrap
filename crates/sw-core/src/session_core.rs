@@ -364,6 +364,9 @@ pub enum SessionRequest {
     SetUsbBusidForTest(Option<String>),
     #[cfg(feature = "test-fakes")]
     SetUsbIdentityForTest(Option<String>),
+    /// U7：只在測試送出通知，走正式 executor 與有界 control lane。
+    #[cfg(feature = "test-fakes")]
+    EmitSessionEventForTest,
     /// 只供測試（test-fakes）：查詢 passive witness 與 writer 結算屏障。
     #[cfg(feature = "test-fakes")]
     PassiveTransportSnapshotForTest,
@@ -4690,6 +4693,8 @@ impl SessionCore {
                 self.set_state_with(state, now, LeaveReadyQueue::Untouched);
                 vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
             }
+            #[cfg(feature = "test-fakes")]
+            SessionRequest::EmitSessionEventForTest => vec![Effect::SessionEvent("transport_stall"), Effect::Reply(reply, Ok(self.ok_session(now)))],
             #[cfg(feature = "test-fakes")]
             SessionRequest::SetUsbIdentityForTest(identity) => {
                 self.attached_usb_identity = identity;
