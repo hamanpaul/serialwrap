@@ -2071,3 +2071,28 @@ fn i415_no_human_zero_cost() {
     assert_eq!(human_gate_timers(h), (0, 0), "不排 HumanGateExpiry");
     assert_no_arbitration(h, &id, "沒有 human 的命令");
 }
+
+
+/// V053-289187e-3／D3：保留中間 prompt 但沒有可用期限，也必須以重判時刻結束等待。
+#[test]
+fn i415_d3_reclassified_middle_done_at_pair() {
+    for split in [false, true] {
+        let g = gate_rig();
+        let h = &g.h;
+        let (th, id) = echo_waiting(&g);
+        let deadline = th + W.as_nanos() as u64;
+        advance_to(h, deadline - 20 * MS);
+        h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+        let rejudged = deadline + 10 * MS;
+        advance_to(h, rejudged);
+        assert_waiting(h, &id, "W 後仍在觀察");
+        if split {
+            h.inject_rx_reader_processed(b"\r\n");
+            h.inject_rx_reader_processed(b"log:");
+        } else {
+            h.inject_rx_reader_processed(b"\r\nlog:");
+        }
+        let record = assert_busy(h, &id, "中間 prompt 改為只能 C 且目前無期限", rejudged);
+        assert_eq!(record.get("done_at"), Some(&PyValue::from(iso_utc_now(h.clock.wall_unix_us()))), "split={split}：不得倒填 W");
+    }
+}

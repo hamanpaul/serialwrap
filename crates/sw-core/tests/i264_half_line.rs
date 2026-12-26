@@ -2816,3 +2816,54 @@ fn i415_review_ctrl_u_partial_clear_cannot_cross_tx_boundary() {
     advance_to(h, te + q_ns());
     assert!(h.rx.human_tx_state().pending_human, "未還原的 echo 不結清 BC-22");
 }
+
+
+/// D1／D2：舊 log 補完與下一行在同批出現，兩種零間隔切法都在新的 C 開閘。
+fn segmented_review_pair(program_input: bool) {
+    each_cell([("整批".into(), false), ("換行切開".into(), true)], |what, split| {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(if program_input { b"less f\r" } else { b"sh job.sh\r" });
+        if program_input {
+            h.inject_rx_reader_processed(b"less f\r\nline1\r\n(END)");
+            g.human(b"q");
+        }
+        let id = submit(h, "printf X");
+        let first = th + 10 * MS;
+        advance_to(h, first);
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# \r\nlog:");
+        let start = if program_input { first } else { first + SEC };
+        advance_to(h, start);
+        let cap = sw_core::line_quiet::starvation_cap_ns(q_ns());
+        for k in 0..(cap / (20 * MS)) {
+            advance_to(h, start + k * 20 * MS);
+            if split {
+                h.inject_rx_reader_processed(b"x\r\n");
+                h.inject_rx_reader_processed(b"log:");
+            } else {
+                h.inject_rx_reader_processed(b"x\r\nlog:");
+            }
+            assert_waiting(h, &id, what);
+        }
+        advance_to(h, start + cap - 1);
+        assert_waiting(h, &id, "C−1 ns");
+        advance_to(h, start + cap);
+        assert_eq!(h.command_get(&id).get("status"), Some(&PyValue::from("running")), "{what}：C 當下開閘");
+        wait_agent_tx(h, &id);
+        assert_eq!(cmd_tx_rows(h, &id).len(), 1, "{what}：只送一次");
+        assert!(!h.rx.human_tx_state().pending_human, "{what}：pending 同時清除");
+        assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+    });
+}
+
+/// V053-289187e-1：停頓後沒有新 prompt，補完舊 log 仍必須重啟 C。
+#[test]
+fn i415_d1_old_log_completed_after_gap_pair() {
+    segmented_review_pair(false);
+}
+
+/// V053-289187e-2：同一 prompt 切換 Q／C 資格，不得重設 less／q 的 200 ms。
+#[test]
+fn i415_d2_less_quit_prompt_identity_pair() {
+    segmented_review_pair(true);
+}
