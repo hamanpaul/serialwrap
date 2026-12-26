@@ -1202,7 +1202,7 @@ struct Shared {
     query_timeout_override: Mutex<Option<Duration>>,
     /// 只供測試：在無就緒通道時以假時鐘推進清單等待。
     #[cfg(feature = "test-fakes")]
-    list_wait_hook: Mutex<Option<Box<dyn FnMut(Duration) + Send>>>,
+    list_wait_hook: Mutex<Option<Arc<Mutex<Box<dyn FnMut(Duration) + Send>>>>>,
     /// 只供測試（test-fakes）：覆寫傳檔 RPC 等待期限，驗證 actor timeout 後仍由操作持有 admission。
     #[cfg(feature = "test-fakes")]
     file_transfer_timeout_override: Mutex<Option<Duration>>,
@@ -9729,16 +9729,21 @@ impl SessionManager {
                         _ => {}
                     }
                 }
-                let remaining = Duration::from_nanos(deadline.saturating_sub(self.shared.clock.mono_ns()));
                 #[cfg(feature = "test-fakes")]
-                let operation = if let Some(wait) = lock(&self.shared.list_wait_hook).as_mut() {
+                let wait_hook = lock(&self.shared.list_wait_hook).clone();
+                let remaining = Duration::from_nanos(deadline.saturating_sub(self.shared.clock.mono_ns()));
+                // 掛鉤表的鎖只保護複製，不得跨越阻塞等待而串行化不同清單請求。
+                #[cfg(feature = "test-fakes")]
+                let injected_wait = if let Some(wait) = wait_hook {
                     match select.try_select() {
-                        Ok(operation) => Some(operation),
-                        Err(_) => { wait(remaining); None }
+                        Ok(operation) => Some(Some(operation)),
+                        Err(_) => { lock(&wait)(remaining); Some(None) }
                     }
-                } else { select.select_timeout(remaining).ok() };
+                } else { None };
                 #[cfg(not(feature = "test-fakes"))]
-                let operation = select.select_timeout(remaining).ok();
+                let injected_wait = None;
+                // 沒有安裝掛鉤時與正式版共用同一條等待路徑。
+                let operation = injected_wait.unwrap_or_else(|| select.select_timeout(remaining).ok());
                 match operation {
                     Some(operation) => {
                         let (i, send) = operations[operation.index()];
@@ -12577,7 +12582,7 @@ impl SessionManager {
     /// 只供測試：替代清單的空通道等待；就緒的送出與回覆仍由正式 Select 處理。
     #[cfg(feature = "test-fakes")]
     pub fn set_list_wait_for_test(&self, hook: Box<dyn FnMut(Duration) + Send>) {
-        *lock(&self.shared.list_wait_hook) = Some(hook);
+        *lock(&self.shared.list_wait_hook) = Some(Arc::new(Mutex::new(hook)));
     }
 
     /// 只供測試（test-fakes）：暫停下一筆 actor request，用來確定性重現 session 查詢逾時。
