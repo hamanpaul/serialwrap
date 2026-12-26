@@ -305,6 +305,8 @@ pub struct CoreHarness {
     pub release_claim_requests: Vec<(String, Instant)>,
     /// 單次事件的帳本替身輸入；預設空帳本，與無 manager 的 executor 相同。
     pub custody_observation: Option<sw_core::custody::CustodyBarrier>,
+    /// SC-43：模擬正式 executor 的交付確認；故障案例可關閉後自行送負面確認。
+    pub auto_ack_session_events: bool,
 }
 
 struct HarnessWorkers {
@@ -444,6 +446,7 @@ impl CoreHarness {
             p6: P6HarnessState::new(input_epoch_pub),
             next_release_claims: Vec::new(),
             release_claim_requests: Vec::new(),
+            auto_ack_session_events: true,
             custody_observation: None,
         }
     }
@@ -926,6 +929,11 @@ impl CoreHarness {
                 }
             }
             for effect in effects {
+                if self.auto_ack_session_events {
+                    if let Effect::SessionEvent(name) = &effect {
+                        pending.insert(0, MailboxItem::Control(ControlEvent::SessionEventDelivered { name, delivered: true }));
+                    }
+                }
                 // P6：記錄 console／human TX 效果；auto-complete 的結算排在本批之後投遞。
                 if let Some(ev) = self.record_p6(&effect) {
                     pending.insert(0, MailboxItem::Control(ev));

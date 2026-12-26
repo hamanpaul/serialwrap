@@ -17,6 +17,8 @@ pub use windows::WindowsDeviceSource;
 /// `/dev/serial/by-id` 實體路徑 → USB busid（`resolve_usb_busid`；P7 Task 0 凍結、Task 6 實作）。
 pub trait UsbTopology: Send + Sync {
     fn usb_busid(&self, real_path: &str) -> Option<String>;
+    /// PAL 核對的 USB 列舉身分；無法證明時拒絕重置，不以 tty 名稱代替。
+    fn usb_identity(&self, _real_path: &str) -> Option<String> { None }
     /// 明確命令才可呼叫；預檢只取得已驗證的 authorized handle，不寫入。
     fn prepare_reset(&self, _real_path: &str) -> Result<Box<dyn UsbReset>, UsbResetError> {
         Err(UsbResetError::unavailable("此平台不支援 USB 重置，或裝置不是可解析的 USB 序列埠"))
@@ -49,6 +51,10 @@ impl UsbResetError {
 pub struct NativeUsbTopology;
 
 impl UsbTopology for NativeUsbTopology {
+    #[cfg(target_os = "linux")]
+    fn usb_identity(&self, real_path: &str) -> Option<String> {
+        usb_posix::SysfsUsbTopology::default().usb_identity(real_path)
+    }
     #[cfg(target_os = "linux")]
     fn prepare_reset(&self, real_path: &str) -> Result<Box<dyn UsbReset>, UsbResetError> {
         usb_posix::SysfsUsbTopology::default().prepare_reset(real_path)

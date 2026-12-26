@@ -362,6 +362,8 @@ pub enum SessionRequest {
     /// 只供測試（test-fakes）：替換 USB busid 解析結果，驗證 BC-21 的平台提示。
     #[cfg(feature = "test-fakes")]
     SetUsbBusidForTest(Option<String>),
+    #[cfg(feature = "test-fakes")]
+    SetUsbIdentityForTest(Option<String>),
     /// 只供測試（test-fakes）：查詢 passive witness 與 writer 結算屏障。
     #[cfg(feature = "test-fakes")]
     PassiveTransportSnapshotForTest,
@@ -683,6 +685,7 @@ pub struct SessionCore {
     detached_at: Option<String>,
     last_ready_at: Option<String>,
     attached_real_path: Option<String>,
+    attached_usb_identity: Option<String>,
     last_state_change_at: Option<String>,
     last_rx_at: Option<String>,
     last_tx_at: Option<String>,
@@ -787,6 +790,7 @@ pub struct SessionCore {
     login_rx_before: Option<u64>,
     /// `transport_stall_warned`：transport stall 一次性告警去重；每筆 RX 重臂（Python `_mark_session_rx`）。
     transport_stall_warned: bool,
+    pending_session_events: VecDeque<&'static str>,
     usb_reset_reserved: bool,
     /// `resolve_usb_busid` 來源（transport stall 提示的 busid）；預設原生實作，測試可替換。
     usb: Arc<dyn sw_pal::traits::UsbTopology>,
@@ -1342,6 +1346,7 @@ impl SessionCore {
             detached_at: None,
             last_ready_at: None,
             attached_real_path: None,
+            attached_usb_identity: None,
             last_state_change_at: None,
             last_rx_at: None,
             last_tx_at: None,
@@ -1390,6 +1395,7 @@ impl SessionCore {
             pending_not_found_retry: None,
             login_rx_before: None,
             transport_stall_warned: false,
+            pending_session_events: VecDeque::new(),
             usb_reset_reserved: false,
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
             console_count: 0,
@@ -2052,6 +2058,13 @@ impl SessionCore {
             MailboxItem::Control(ControlEvent::Timer(timer)) => {
                 effects.0.extend(self.timer(timer, now));
             }
+            MailboxItem::Control(ControlEvent::SessionEventDelivered { name, delivered }) => {
+                if delivered && self.pending_session_events.front() == Some(&name) {
+                    self.pending_session_events.pop_front();
+                }
+                // 失敗不立刻自旋；等既有 actor tick 或下一筆事件。
+                return effects;
+            }
             MailboxItem::Control(ControlEvent::Tick) => {
                 effects.0.extend(self.tick(now));
             }
@@ -2177,6 +2190,14 @@ impl SessionCore {
         // P7 Task 10／16-wire：發布命令或有效 replay_hold 的忙碌狀態（合併裁決 D8、EVT-D-L1）。
         // interactive open／send 本身不計前景命令；狀態供 reader agent log 與 EventEngine 共用。
         self.publish_foreground_busy();
+        // 通知與 WARNING 各自去重。保存失敗時保留順序，恢復通知不得越過尚未交付的 STALL。
+        effects.0.retain(|effect| {
+            if let Effect::SessionEvent(name) = effect {
+                if self.pending_session_events.back() != Some(name) { self.pending_session_events.push_back(name); }
+                false
+            } else { true }
+        });
+        if let Some(name) = self.pending_session_events.front() { effects.0.push(Effect::SessionEvent(name)); }
         effects
     }
 
@@ -4115,12 +4136,15 @@ impl SessionCore {
                 let current = self.attached_real_path.as_ref().or(self.known_real_path.as_ref());
                 let changed = real_path.as_ref().is_some_and(|p| Some(p) != current);
                 let busy = self.state == SessionState::Ready || self.foreground_busy()
-                    || self.lease.is_some() || self.console_count > 0 || !self.human.consoles.is_empty();
+                    || self.lease.is_some() || self.console_count > 0
+                    || self.human.consoles.values().any(|c| !c.internal || self.human.peer_present.get(&c.client_id).copied().unwrap_or(true));
                 if changed || self.drain_in_progress() || self.flash_busy() || self.shutdown_requested || (busy && !force) {
                     vec![Effect::Reply(reply, Ok(self.selector_error("USB_RESET_BUSY")))]
                 } else {
                     self.usb_reset_reserved = true;
-                    vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+                    let mut result = self.ok_session(now);
+                    result.insert("usb_identity", option_string(self.attached_usb_identity.as_deref()));
+                    vec![Effect::Reply(reply, Ok(result))]
                 }
             }
             SessionRequest::UsbResetEnd => {
@@ -4664,6 +4688,11 @@ impl SessionCore {
             #[cfg(feature = "test-fakes")]
             SessionRequest::ForceStateForTest(state) => {
                 self.set_state_with(state, now, LeaveReadyQueue::Untouched);
+                vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+            }
+            #[cfg(feature = "test-fakes")]
+            SessionRequest::SetUsbIdentityForTest(identity) => {
+                self.attached_usb_identity = identity;
                 vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
             }
             #[cfg(feature = "test-fakes")]
@@ -7466,6 +7495,7 @@ impl SessionCore {
             rx.set_capture(Some(self.capture_observer.clone()));
         }
         self.deps.rx = rx;
+        self.attached_usb_identity = self.usb.usb_identity(&real_path);
         self.attached_real_path = Some(real_path.clone());
         self.known_real_path = Some(real_path.clone());
         if self.is_passthrough() {

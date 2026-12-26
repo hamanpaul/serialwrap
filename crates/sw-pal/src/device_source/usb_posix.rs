@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::traits::UsbTopology;
 
 /// 以 `sysfs_root`（預設 `/sys`）解析 USB busid；測試可注入 tempdir。
+#[derive(Clone)]
 pub struct SysfsUsbTopology {
     root: PathBuf,
 }
@@ -135,6 +136,21 @@ fn realpath_lenient(path: &Path) -> PathBuf {
 }
 
 impl UsbTopology for SysfsUsbTopology {
+    fn usb_identity(&self, real_path: &str) -> Option<String> {
+        use std::os::unix::fs::MetadataExt;
+        let name = real_path.strip_prefix("/dev/").filter(|s| !s.is_empty() && !s.contains('/'))?;
+        let root = self.root.canonicalize().ok()?;
+        let tty = root.join("class/tty").join(name).join("device").canonicalize().ok()?;
+        if !tty.starts_with(root.join("devices")) { return None; }
+        let device = tty.ancestors().find(|p| p.file_name().and_then(|s| s.to_str()).is_some_and(is_busid))?;
+        let busid = device.file_name()?.to_str()?;
+        if root.join("bus/usb/devices").join(busid).canonicalize().ok()?.as_path() != device { return None; }
+        let metadata = device.metadata().ok()?;
+        let tty_meta = tty.metadata().ok()?;
+        let number = std::fs::read_to_string(device.join("devnum")).ok()?;
+        let serial = std::fs::read_to_string(device.join("serial")).unwrap_or_default();
+        Some(format!("{busid}:{}:{}:{}:{}:{}", metadata.dev(), metadata.ino(), tty_meta.ino(), number.trim(), serial.trim()))
+    }
     fn prepare_reset(&self, real_path: &str) -> Result<Box<dyn super::UsbReset>, super::UsbResetError> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         use super::UsbResetError;
@@ -169,7 +185,9 @@ impl UsbTopology for SysfsUsbTopology {
         let file = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&auth).map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { UsbResetError::failed(e.to_string()) }
         })?;
-        Ok(Box::new(AuthorizedReset { file, auth, link, device: device.to_path_buf(), busid, ports }))
+        let identity = self.usb_identity(real_path).ok_or_else(unavailable)?;
+        Ok(Box::new(AuthorizedReset { file, auth, link, device: device.to_path_buf(), busid, ports,
+            topology: self.clone(), real_path: real_path.to_string(), identity }))
     }
 
     fn usb_busid(&self, real_path: &str) -> Option<String> {
@@ -192,6 +210,9 @@ impl UsbTopology for SysfsUsbTopology {
 
 /// 保留開檔時的 inode，且每次切換前重核拓樸；不建立任何 sysfs 檔案。
 struct AuthorizedReset {
+    topology: SysfsUsbTopology,
+    real_path: String,
+    identity: String,
     file: std::fs::File,
     auth: PathBuf,
     link: PathBuf,
@@ -205,7 +226,8 @@ impl super::UsbReset for AuthorizedReset {
     fn reset(&mut self) -> Result<(), super::UsbResetError> {
         use std::os::unix::fs::MetadataExt;
         let fail = |e: std::io::Error| super::UsbResetError::failed(e.to_string());
-        if self.link.canonicalize().ok().as_ref() != Some(&self.device) {
+        if self.topology.usb_identity(&self.real_path).as_ref() != Some(&self.identity)
+            || self.link.canonicalize().ok().as_ref() != Some(&self.device) {
             return Err(super::UsbResetError::unavailable("USB 拓樸已改變，取消重置"));
         }
         let current = std::fs::symlink_metadata(&self.auth).map_err(fail)?;

@@ -1289,12 +1289,103 @@
         },
         "scope": {
           "const": "spontaneous"
+        },
+        "owner": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]{1,64}$"
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9-]{1,64}$"
+        },
+        "selectors": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "handler": {
+          "type": "object",
+          "oneOf": [
+            {
+              "required": [
+                "exec"
+              ],
+              "properties": {
+                "exec": {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "shell": {
+                  "type": [
+                    "null",
+                    "string"
+                  ],
+                  "maxLength": 0
+                }
+              }
+            },
+            {
+              "required": [
+                "shell"
+              ],
+              "properties": {
+                "shell": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "exec": {
+                  "type": [
+                    "null",
+                    "array"
+                  ],
+                  "maxItems": 0
+                }
+              }
+            }
+          ]
+        },
+        "level": {
+          "enum": [
+            "CRITL",
+            "ENMR",
+            "ERR",
+            "INFO",
+            "NOTYS",
+            "WARN"
+          ]
+        },
+        "max_fires": {
+          "type": [
+            "integer",
+            "boolean",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cooldown_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "exclusiveMinimum": 0
         }
       },
       "required": [
         "schema_version",
+        "owner",
+        "name",
         "kind",
-        "pattern"
+        "selectors",
+        "pattern",
+        "handler"
       ],
       "x-note": "其餘 owner/name/selectors/handler、逾時、停用、max_fires/cooldown 沿用既有規則。舊種類完全不變；0.5.2 拒絕新種類。"
     }
@@ -8825,7 +8916,8 @@
         },
         "force": {
           "type": "boolean",
-          "default": false
+          "default": false,
+          "x-coercion": "僅接受 JSON boolean；省略為 false，其他型別回 INVALID_ARGS"
         }
       },
       "result": {

@@ -227,7 +227,13 @@ fn t2_unacknowledged_stall_is_retried_without_rx_or_reprobe() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.core.set_usb_topology(std::sync::Arc::new(sw_pal::fakes::usb::FakeUsb(None)));
     h.to_attached(Some("SHELL_PROMPT_TIMEOUT"));
-    stalled_manual_reprobe(&mut h, 1);
+    // 初始 RX 的恢復確認成功；只有真正 STALL 的保存失敗。
+    rx_now(&mut h, b"root@t:~# ", 1);
+    h.auto_ack_session_events = false;
+    let (_, fx) = h.rpc_deferred(SessionRequest::Recover { force: false, timeout_s: 10.0 });
+    let run = start_login(&fx).unwrap();
+    h.advance(Duration::from_secs(35));
+    finish(&mut h, run);
     h.feed(ControlEvent::SessionEventDelivered { name: "transport_stall", delivered: false });
     let fx = h.advance(Duration::from_secs(1));
     assert!(fx.iter().any(|e| matches!(e, Effect::SessionEvent("transport_stall"))));

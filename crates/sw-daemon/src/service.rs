@@ -926,7 +926,12 @@ impl Service {
                 let Ok(_guard) = self.usb_reset.try_lock() else { return Ok(error("USB_RESET_BUSY")); };
                 let native = sw_pal::device_source::NativeUsbTopology;
                 let usb = self.usb.get().map(|u| &**u).unwrap_or(&native);
-                self.manager.usb_reset(&selector, p.truthy("force"), usb)
+                let force = match p.raw("force") {
+                    None => false,
+                    Some(PyValue::Bool(value)) => *value,
+                    _ => return Ok(invalid_args()),
+                };
+                self.manager.usb_reset(&selector, force, usb)
             }
             "device.attach" => {
                 let selector = p.str_or("selector", "")?;

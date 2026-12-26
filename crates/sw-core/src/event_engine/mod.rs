@@ -712,8 +712,11 @@ impl EventEngine {
 
 /// reader 端 RX 觀察者（Task 16-wire，DF-15）：轉呼 [`EventEngine::feed_rx`]。
 impl crate::uart_bridge::RxObserver for EventEngine {
-    fn on_session_event(&self, com: &str, name: &str) {
-        if let Err(e) = self.feed_session_event(com, name) { (self.core.warn)(format!("session event 寫入失敗：{}", e.message)); }
+    fn on_session_event(&self, com: &str, name: &str) -> bool {
+        match self.feed_session_event(com, name) {
+            Ok(()) => true,
+            Err(e) => { (self.core.warn)(format!("session event 寫入失敗：{}", e.message)); false }
+        }
     }
     fn on_rx(&self, com: &str, data: &[u8], wal_seq: u64) {
         self.feed_rx(com, data, wal_seq);

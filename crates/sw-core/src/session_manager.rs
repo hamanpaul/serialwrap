@@ -8392,9 +8392,11 @@ impl EffectExecutor for ManagerExec {
             }
             Effect::SessionEvent(event) => {
                 let com = self.com();
+                let mut delivered = true;
                 for observer in lock(&self.shared.rx_observers).iter() {
-                    observer.on_session_event(&com, event);
+                    delivered &= observer.on_session_event(&com, event);
                 }
+                let _ = tx.send(ControlEvent::SessionEventDelivered { name: event, delivered });
             }
             Effect::WalMeta { cmd_id, meta } => {
                 let com = self.com();
@@ -9620,9 +9622,7 @@ impl SessionManager {
         let Some(path) = path_of(row) else {
             return Ok(fail(UsbResetError::unavailable("沒有可解析的線上 USB 序列埠；不猜測 busid")));
         };
-        // 權限預檢只開啟既有屬性，不寫入、不 release、不提權。
-        let mut reset = match usb.prepare_reset(&path) { Ok(r) => r, Err(e) => return Ok(fail(e)) };
-        let busid = reset.busid().to_string();
+        let Some(busid) = usb.usb_busid(&path) else { return Ok(fail(UsbResetError::unavailable("無法解析 USB busid"))); };
         let mut affected: Vec<(String, String, String)> = snapshot.iter().filter_map(|row| {
             let path = path_of(row)?;
             if usb.usb_busid(&path).as_deref() != Some(&busid) { return None; }
@@ -9635,7 +9635,7 @@ impl SessionManager {
         let coms = PyValue::List(affected.iter().map(|(_, c, _)| PyValue::from(c.clone())).collect());
         let usb_ports: BTreeSet<_> = devices.iter().filter_map(|d| str_of(d, "real_path"))
             .filter(|p| usb.usb_busid(p).as_deref() == Some(&busid)).collect();
-        if (affected.len() > 1 || usb_ports.len() > 1 || reset.ports().len() > 1) && !force {
+        if (affected.len() > 1 || usb_ports.len() > 1) && !force {
             return Ok(pydict! { "ok" => false, "error_code" => "USB_RESET_SHARED", "busid" => busid, "affected_sessions" => coms, "error" => "同一 USB 裝置有多個序列埠或 session，請確認後加 --force" });
         }
         // RAII：包含錯誤與例外路徑都解除保留；整個重置期間不接新命令／console。
@@ -9656,10 +9656,25 @@ impl SessionManager {
         }
         let names = Names(&self.shared.usb_reset_by_ids);
         let mut held = Reservations { mgr: self, sids: Vec::new() };
+        let mut identities = BTreeMap::new();
         for (s, _, path) in &affected {
             let reply = self.route(s, SessionRequest::UsbResetBegin { force, real_path: Some(path.clone()) }, Duration::from_secs(30))?;
             if !is_ok(&reply) { return Ok(reply); }
             held.sids.push(s.clone());
+            if let Some(identity) = str_of(&reply, "usb_identity") { identities.insert(s.clone(), identity); }
+        }
+        for (s, _, path) in &affected {
+            let Some(identity) = identities.get(s) else {
+                return Ok(fail(UsbResetError::unavailable("缺少 attach 時的 USB 身分；請重新 attach 後再試")));
+            };
+            if usb.usb_identity(path).as_ref() != Some(identity) {
+                return Ok(fail(UsbResetError::unavailable("tty 已不屬於 attach 時的 USB 裝置；取消重置")));
+            }
+        }
+        // T6 完成後才開啟寫入 handle；權限失敗不 release、不變更裝置。
+        let mut reset = match usb.prepare_reset(&path) { Ok(r) => r, Err(e) => return Ok(fail(e)) };
+        if reset.busid() != busid || (reset.ports().len() > 1 && !force) {
+            return Ok(pydict! { "ok" => false, "error_code" => "USB_RESET_SHARED", "busid" => busid, "affected_sessions" => coms });
         }
         for (s, _, _) in &affected {
             let reply = self.route(s, SessionRequest::UsbResetRelease, Duration::from_secs(30))?;
@@ -9671,6 +9686,9 @@ impl SessionManager {
             && !affected.iter().any(|(sid, _, _)| str_of(row, "session_id").as_ref() == Some(sid)))
         { return Ok(pydict! { "ok" => false, "error_code" => "USB_RESET_BUSY", "error" => "受影響 session 集合已改變，取消重置" }); }
         // 已開啟的 PAL handle 重核拓樸與 inode，使用者參數從未組成 sysfs 路徑。
+        if affected.iter().any(|(s, _, p)| usb.usb_identity(p).as_ref() != identities.get(s)) {
+            return Ok(fail(UsbResetError::unavailable("重置前 USB 列舉身分已變更")));
+        }
         if let Err(e) = reset.reset() { return Ok(fail(e)); }
         drop(held);
         drop(names);
@@ -9682,14 +9700,15 @@ impl SessionManager {
             for (s, _, _) in &affected {
                 let reply = self.route(s, SessionRequest::GetState, Duration::from_secs(30))?;
                 let state = match reply.get("session") { Some(PyValue::Dict(d)) => d.clone(), _ => PyDict::default() };
-                let ready = str_of(&state, "state").as_deref() == Some("READY");
+                let ready = submitted.contains(s) && str_of(&state, "state").as_deref() == Some("READY");
                 recovered &= ready;
                 states.push(PyValue::Dict(state.clone()));
                 if !ready && !submitted.contains(s) {
                     let devices = self.list_devices();
                     let by_id = str_of(&state, "device_by_id").unwrap_or_default();
                     let enumerated = devices.iter().filter(|d| str_of(d, "by_id").as_deref() == Some(&by_id))
-                        .filter_map(|d| str_of(d, "real_path")).any(|p| usb.usb_busid(&p).as_deref() == Some(&busid));
+                        .filter_map(|d| str_of(d, "real_path")).any(|p| usb.usb_busid(&p).as_deref() == Some(&busid)
+                            && usb.usb_identity(&p).is_some_and(|id| Some(&id) != identities.get(s)));
                     if enumerated {
                         let attach = self.route(s, SessionRequest::DeviceAttach { force: false }, Duration::from_secs(30))?;
                         if is_ok(&attach) { submitted.insert(s.clone()); }
@@ -12270,6 +12289,13 @@ impl SessionManager {
                 SessionRequest::ForceStateForTest(state),
                 QUERY_TIMEOUT,
             );
+        }
+    }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_usb_identity_for_test(&self, selector: &str, identity: Option<String>) {
+        if let Some(sid) = self.resolve(selector) {
+            let _ = self.shared.request(&sid, SessionRequest::SetUsbIdentityForTest(identity), QUERY_TIMEOUT);
         }
     }
 
