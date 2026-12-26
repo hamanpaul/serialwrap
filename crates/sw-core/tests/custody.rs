@@ -3523,7 +3523,7 @@ fn dr2_online(m: &ManagerRig) -> Vec<(String, sw_pal::traits::DeviceInfo)> {
     if !snapshot.iter().any(|(k, _)| k == DR7_BY_ID) {
         snapshot.push((
             DR7_BY_ID.to_string(),
-            sw_pal::traits::DeviceInfo { by_id: DR7_BY_ID.to_string(), real_path: DR7_REAL.to_string(), aliases: Vec::new() },
+            sw_pal::traits::DeviceInfo { usb: None, by_id: DR7_BY_ID.to_string(), real_path: DR7_REAL.to_string(), aliases: Vec::new() },
         ));
     }
     snapshot

@@ -20,6 +20,7 @@ fn publish_device(m: &ManagerRig) {
             by_id: BY.into(),
             real_path: REAL.into(),
             aliases: vec![],
+            usb: None,
         },
     );
 }
@@ -1141,6 +1142,7 @@ fn parked_and_worker_offers_deliver_the_existing_handle_without_reopening() {
                     by_id: BY.into(),
                     real_path: REAL.into(),
                     aliases: vec![],
+                    usb: None,
                 },
             );
             inner
@@ -2331,6 +2333,7 @@ fn bind_rejects_direct_and_scanned_alias_conflicts_without_persisting() {
             by_id: "other-board".into(),
             real_path: "/fake/other".into(),
             aliases: vec!["other-alias".into()],
+            usb: None,
         },
     );
     let before = m.load_state_now();
@@ -2997,6 +3000,7 @@ fn bind_delivery_failure_registers_current_obligation_and_success_cancels_it() {
                 by_id: new_by.into(),
                 real_path: new_real.into(),
                 aliases: vec![],
+                usb: None,
             },
         );
         let restore = Arc::new(Mutex::new(None));

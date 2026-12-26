@@ -51,6 +51,7 @@ fn other_info() -> (String, DeviceInfo) {
     (
         OTHER_BY_ID.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: OTHER_BY_ID.into(),
             real_path: OTHER_REAL.into(),
             aliases: Vec::new(),
@@ -164,6 +165,7 @@ fn i420_rpc_startup_other_board_gets_no_target_credentials() {
         (
             BY_ID_A.to_string(),
             DeviceInfo {
+                usb: None,
                 by_id: BY_ID_A.into(),
                 real_path: REAL_A.into(),
                 aliases: Vec::new(),
@@ -247,6 +249,7 @@ fn i420_rpc_daemon_startup_same_board_legacy_override_has_no_y7_warning() {
         let by_id = format!("{}/usb-A", vars["SERIALWRAP_BY_ID_DIR"]);
         let by_path = format!("{}/pci-0:1.1", vars["SERIALWRAP_BY_PATH_DIR"]);
         let info = DeviceInfo {
+            usb: None,
             by_id: by_id.clone(),
             real_path: "/fake/serialwrap-i420-y12d".into(),
             aliases: vec![by_path.clone()],

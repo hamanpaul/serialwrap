@@ -1684,6 +1684,7 @@ fn begin_shutdown_blocks_hotplug_open() {
     let snap = m.snapshot();
     let _ = m.mgr.watcher_sender().send(WatcherEvent::Delta {
         added: vec![DeviceInfo {
+            usb: None,
             by_id: "/s/by-id/usb-NEW".to_string(),
             real_path: new_real.to_string(),
             aliases: Vec::new(),
@@ -1732,6 +1733,7 @@ fn begin_shutdown_blocks_hotplug_open() {
     m2.add_device_at("/s/by-id/usb-A", real2);
     let _ = m2.mgr.watcher_sender().send(WatcherEvent::Delta {
         added: vec![DeviceInfo {
+            usb: None,
             by_id: "/s/by-id/usb-A".to_string(),
             real_path: real2.to_string(),
             aliases: Vec::new(),
@@ -1757,6 +1759,7 @@ fn shutdown_includes_inflight_attach() {
     install_shell_replies(&dev_new);
     let _ = m.mgr.watcher_sender().send(WatcherEvent::Delta {
         added: vec![DeviceInfo {
+            usb: None,
             by_id: "/s/by-id/usb-NEW".to_string(),
             real_path: new_real.to_string(),
             aliases: Vec::new(),
@@ -3169,6 +3172,7 @@ fn wp510_lifecycle_device_path_change_cancel_fail_close_keeps_placeholder_blocke
     m.mgr.update_devices(&[(
         BY_ID.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
             aliases: Vec::new(),
@@ -3235,6 +3239,7 @@ fn wp510_review4_failed_preopened_close_warns_with_by_id_and_error() {
     let changed = vec![(
         BY_ID.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
             aliases: Vec::new(),
@@ -3316,6 +3321,7 @@ fn wp510_review4_failed_late_handle_close_before_retirement_warns() {
     m.mgr.update_devices(&[(
         BY_ID.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID.to_string(),
             real_path: CHANGED.to_string(),
             aliases: Vec::new(),
@@ -3535,6 +3541,7 @@ fn wp510_tx_device_path_change_before_hotplug_probe_submit_sends_zero_tx() {
     let changed = vec![(
         BY_ID.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID.to_string(),
             real_path: format!("{real}-rebound"),
             aliases: Vec::new(),
@@ -4202,6 +4209,7 @@ fn wp510_b_handoff_invalidated_during_open_closes_handle() {
                 m.mgr.update_devices(&[(
                     BY_ID.to_string(),
                     DeviceInfo {
+                        usb: None,
                         by_id: BY_ID.to_string(),
                         real_path: CHANGED.to_string(),
                         aliases: Vec::new(),

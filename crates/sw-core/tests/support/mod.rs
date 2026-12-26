@@ -3803,6 +3803,7 @@ impl ManagerRig {
                     .push((
                         by_id.to_string(),
                         DeviceInfo {
+                            usb: None,
                             by_id: by_id.to_string(),
                             real_path: real.to_string(),
                             aliases: Vec::new(),
@@ -3924,6 +3925,7 @@ impl ManagerRig {
             .push((
                 by_id.to_string(),
                 DeviceInfo {
+                    usb: None,
                     by_id: by_id.to_string(),
                     real_path: real_path.to_string(),
                     aliases: Vec::new(),

@@ -1139,6 +1139,7 @@ fn l4_device_added_removed_changed_records() {
         (
             by.to_string(),
             DeviceInfo {
+                usb: None,
                 by_id: by.to_string(),
                 real_path: real.to_string(),
                 aliases: Vec::new(),

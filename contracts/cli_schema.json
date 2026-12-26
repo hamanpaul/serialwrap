@@ -3299,6 +3299,38 @@
     ],
     "unsupported_mode": "interactive；提交前拒絕且零 TX"
   },
+  "x-windows-exclude-usb": {
+    "rust_only": true,
+    "key": "windows.exclude_usb",
+    "type": "array",
+    "items": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "properties": {
+        "vid_pid": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$"
+        },
+        "serial": {
+          "type": "string",
+          "minLength": 1
+        },
+        "location": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "matching": "同筆 AND、多筆 OR；值不分大小寫；無效筆整筆不採用並 WARNING；未知 USB 維持接管；僅新 COM 出現時查 USB 登錄。location 比對 LocationInformation，serial 僅在可辨識硬體序號時提供。",
+    "doctor_devices_extra": {
+      "usb_devices": "自動接管的 [{com,vid_pid,instance,serial,location}]",
+      "usb_unknown": "識別未知仍自動接管的 COM 清單",
+      "usb_excluded": "USB 規則排除的 COM 清單",
+      "usb_warnings": "windows.exclude_usb 的逐筆格式警告",
+      "usb_identity_note": "說明未知識別的處理；以上僅 Windows 輸出"
+    }
+  },
   "x-doctor-checks": {
     "daemon_code_current": {
       "advisory": true,

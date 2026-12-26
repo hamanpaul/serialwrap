@@ -127,6 +127,7 @@ fn wp510r_i25_rpc_timed_out_bind_late_completion_allows_replug() {
     r.mgr.update_devices(&[(
         BY_ID_A.into(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID_A.into(),
             real_path: REAL_A.into(),
             aliases: Vec::new(),
@@ -176,6 +177,7 @@ fn gpx_rpc_bind_timeout_then_replug_persists_binding() {
     r.mgr.update_devices(&[(
         BY_ID_A.into(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID_A.into(),
             real_path: REAL_A.into(),
             aliases: Vec::new(),
@@ -236,7 +238,7 @@ fn wp510r_i25_rpc_late_delivery_registration_cannot_revert_current_path() {
     entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     actor_resume.send(()).unwrap();
     query.join().unwrap();
-    r.mgr.update_devices(&[(BY_ID_A.into(), DeviceInfo { by_id: BY_ID_A.into(), real_path: "/fake/i25-new".into(), aliases: Vec::new() })]);
+    r.mgr.update_devices(&[(BY_ID_A.into(), DeviceInfo { usb: None, by_id: BY_ID_A.into(), real_path: "/fake/i25-new".into(), aliases: Vec::new() })]);
     r.wait_state("COM0", "READY");
     let before = r.call("session.self_test", r#"{"selector":"COM0"}"#);
     resume_tx.send(()).unwrap();
@@ -5744,6 +5746,7 @@ fn issue281_late_com_assignment_re_resolves_existing_alias() {
         (
             BY_ID_A.into(),
             DeviceInfo {
+                usb: None,
                 by_id: BY_ID_A.into(),
                 real_path: REAL_A.into(),
                 aliases: Vec::new(),
@@ -5752,6 +5755,7 @@ fn issue281_late_com_assignment_re_resolves_existing_alias() {
         (
             BY_ID_B.into(),
             DeviceInfo {
+                usb: None,
                 by_id: BY_ID_B.into(),
                 real_path: REAL_B.into(),
                 aliases: Vec::new(),
@@ -6288,6 +6292,7 @@ fn session_list_sorted_by_session_id() {
 fn watcher_delta_rebind_is_visible_through_service_rpc() {
     let r = ServiceRig::templates_only(&[(BY_ID_A, REAL_A)]);
     let device = DeviceInfo {
+        usb: None,
         by_id: BY_ID_A.to_string(),
         real_path: REAL_A.to_string(),
         aliases: Vec::new(),
@@ -9476,7 +9481,7 @@ fn wp510_rpc_placeholder_offline_and_held_remain_blocked() {
                 let by_id = s(&row, "by_id").to_string();
                 (by_id != WP510_PLACEHOLDER_BY_ID).then(|| {
                     let real_path = s(&row, "real_path").to_string();
-                    (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
+                    (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() })
                 })
             })
             .collect();
@@ -11292,6 +11297,7 @@ fn wp510_review10_rpc_release_timeout_then_late_redetect_finish_completes_releas
     let snapshot = vec![(
         WP510_R10_BY_ID_D.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: WP510_R10_BY_ID_D.to_string(),
             real_path: WP510_R10_REAL_D.to_string(),
             aliases: Vec::new(),
@@ -11371,7 +11377,7 @@ fn wp510_review7_rpc_spawn_after_retirement_enospc_adopts_preopened_handle() {
         .filter_map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id != WP510_FREE_BY_ID).then(|| (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() }))
+            (by_id != WP510_FREE_BY_ID).then(|| (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() }))
         })
         .collect();
     r.mgr.update_devices(&without_free);
@@ -11406,7 +11412,7 @@ fn wp510_review7_hotplug_after_retirement_enospc_closes_preopened_handle() {
         .map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
+            (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() })
         })
         .collect();
     let without: Vec<_> = full
@@ -11986,7 +11992,7 @@ fn wp510_review7_hotplug_after_unconfirmed_close_does_not_reopen() {
         .map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
+            (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() })
         })
         .collect();
     let without: Vec<_> = full
@@ -12021,7 +12027,7 @@ fn wp510_review7_rpc_bind_to_unconfirmed_close_by_id_does_not_reopen() {
         .map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
+            (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() })
         })
         .collect();
     let without: Vec<_> = full
@@ -12275,6 +12281,7 @@ fn df27_rpc_post_login_timeout_rejects_zero_tx_then_reprobes_ready() {
     r.mgr.update_devices(&[(
         BY_ID_A.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: BY_ID_A.to_string(),
             real_path: REAL_A.to_string(),
             aliases: Vec::new(),
@@ -13277,6 +13284,7 @@ fn wp510r_r4_rpc_p8_e25b69c_2_redetect_release_stall_ledger_then_released() {
     let snapshot = vec![(
         WP510_R10_BY_ID_D.to_string(),
         DeviceInfo {
+            usb: None,
             by_id: WP510_R10_BY_ID_D.to_string(),
             real_path: WP510_R10_REAL_D.to_string(),
             aliases: Vec::new(),
@@ -13495,7 +13503,7 @@ fn wp510r_r5_rpc_p8_a07fdfb_1_device_cancel_then_oserror_keeps_placeholder() {
             } else {
                 s(&row, "real_path").to_string()
             };
-            (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
+            (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() })
         })
         .collect();
     r.mgr.update_devices(&retargeted);
@@ -13550,7 +13558,7 @@ fn wp510r_r5_rpc_p8_a07fdfb_1_retarget_and_back_before_oserror_retire_keeps_plac
         .map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
+            (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() })
         })
         .collect();
     let retargeted: Vec<(String, DeviceInfo)> = original
@@ -13690,7 +13698,7 @@ fn wp510r_r6_parked_release_wait_after_timeout(
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
             (by_id != WP510_PLACEHOLDER_BY_ID)
-                .then(|| (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() }))
+                .then(|| (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() }))
         })
         .collect();
     dev.pause_next_close();
@@ -13753,7 +13761,7 @@ fn wp510r_r6_rpc_p8_add3ca0_1_release_stalled_on_parked_unplug_close_completes_l
         .filter_map(|row| {
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
-            (by_id != WP510_PLACEHOLDER_BY_ID).then(|| (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() }))
+            (by_id != WP510_PLACEHOLDER_BY_ID).then(|| (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() }))
         })
         .collect();
     dev.pause_next_close();
@@ -13906,7 +13914,7 @@ fn wp510r_i23_rpc_offline_invalid_retire_terminal_full_poll_completes_attach() {
     let original: Vec<(String, DeviceInfo)> = r.mgr.list_devices().into_iter().map(|row| {
         let by_id = s(&row, "by_id").to_string();
         let real_path = s(&row, "real_path").to_string();
-        (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
+        (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() })
     }).collect();
     let changed: Vec<_> = original.iter()
         .filter(|(by_id, _)| by_id != WP510_PLACEHOLDER_BY_ID).cloned().collect();
@@ -14013,7 +14021,7 @@ fn wp510r_i24_watcher_closing(late: bool, failed: bool) {
     let original: Vec<(String, DeviceInfo)> = r.mgr.list_devices().into_iter().map(|row| {
         let by_id = s(&row, "by_id").to_string();
         let real_path = s(&row, "real_path").to_string();
-        (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() })
+        (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() })
     }).collect();
     let changed: Vec<_> = original.into_iter()
         .filter(|(by_id, _)| by_id != WP510_PLACEHOLDER_BY_ID).collect();
@@ -14138,7 +14146,7 @@ fn wp510r_i24_rpc_observer_attach_during_hotplug(duplicate: bool, release: bool)
         sw_pal::fakes::settle::stall_recv("dispatch 測試鉤子停住", &resume)
             .unwrap();
     }));
-    r.mgr.update_devices(&[(BY_ID_A.into(), DeviceInfo { by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new() })]);
+    r.mgr.update_devices(&[(BY_ID_A.into(), DeviceInfo { usb: None, by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new() })]);
     opened.recv_timeout(Duration::from_secs(5)).unwrap();
     let record = r.mgr.custody_for_test(BY_ID_A).unwrap();
     assert!(matches!(record.phase, CustodyPhaseSnapshot::Bridged { worker_in_ledger: true, .. }));
@@ -14636,7 +14644,7 @@ fn wp510r_i15_unplug_parked_paused(r: &ServiceRig, dev: &FakeDevice) -> std::thr
             let by_id = s(&row, "by_id").to_string();
             let real_path = s(&row, "real_path").to_string();
             (by_id != WP510_PLACEHOLDER_BY_ID)
-                .then(|| (by_id.clone(), DeviceInfo { by_id, real_path, aliases: Vec::new() }))
+                .then(|| (by_id.clone(), DeviceInfo { usb: None, by_id, real_path, aliases: Vec::new() }))
         })
         .collect();
     dev.pause_next_close();
@@ -15252,6 +15260,7 @@ fn wp510r_i20_r2_rpc_release_waits_for_unoffered_close_receipt() {
     assert!(error.message.contains("No space left on device"));
     let token = r.mgr.custody_for_test(WP510_PLACEHOLDER_BY_ID).unwrap().token;
     r.mgr.update_devices(&[(WP510_PLACEHOLDER_BY_ID.into(), DeviceInfo {
+        usb: None,
         by_id: WP510_PLACEHOLDER_BY_ID.into(), real_path: WP510_REAL_G.into(),
         aliases: Vec::new(),
     })]);

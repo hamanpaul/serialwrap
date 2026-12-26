@@ -1596,19 +1596,16 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     });
     // issue 435 D5：沿用這一次初次掃描，在 RELEASED 列實體化前提供別名；rank、update 與 watcher baseline 共用它。
     let scan_warnings = std::cell::RefCell::new(Vec::new());
+    let (usb_rules, usb_warnings) = cfg.windows_exclude_usb();
+    for message in usb_warnings { warn(format!("WARNING: {message}")); }
     let mut src = (p.devices)(DeviceSelection {
         by_id_dir: PathBuf::from(&dirs.by_id_dir),
         by_path_dir: PathBuf::from(&dirs.by_path_dir),
-        exclude_coms: {
-            // D-12：com0com Console-side pair 永不被列舉成受管 UART。
-            let mut coms = cfg.windows_exclude_coms();
-            for port in serial_console_excludes(&cfg, &p.caps, &|m: String| scan_warnings.borrow_mut().push(m)) {
-                if !coms.contains(&port) {
-                    coms.push(port);
-                }
-            }
-            coms
-        },
+        exclude_coms: cfg.windows_device_excludes(p.caps.com0com_console,
+            &|m: String| scan_warnings.borrow_mut().push(m)),
+        exclude_usb: usb_rules.into_iter().map(|r| sw_pal::device_source::windows_usb::UsbExclusion {
+            vid_pid: r.vid_pid, serial: r.serial, location: r.location,
+        }).collect(),
         test_allowlist: allow.enabled.then(|| allow.coms.clone()),
     });
     hooks.trace(Stage::InitialScan);
@@ -3153,24 +3150,5 @@ mod tests {
 
 /// P6 D-12：`windows.serial_console` 的 console／peer 埠（只在 `caps.com0com_console` 時生效）。
 pub fn serial_console_excludes(cfg: &RuntimeConfig, caps: &Capabilities, warn: &dyn Fn(String)) -> Vec<String> {
-    let Some(parsed) = cfg.windows_serial_console() else {
-        return Vec::new();
-    };
-    if !caps.com0com_console {
-        warn("windows.serial_console 在此平台不支援，已忽略".to_string());
-        return Vec::new();
-    }
-    let Ok(map) = parsed else {
-        warn("windows.serial_console 格式不符（須為 <by_id>: {console_port, peer_port} 的 mapping），已忽略".to_string());
-        return Vec::new();
-    };
-    let mut out: Vec<String> = Vec::new();
-    for pair in map.0.values() {
-        for port in [&pair.console_port, &pair.peer_port] {
-            if !out.contains(port) {
-                out.push(port.clone());
-            }
-        }
-    }
-    out
+    cfg.windows_console_excludes(caps.com0com_console, warn)
 }

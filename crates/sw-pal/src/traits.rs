@@ -645,6 +645,8 @@ pub trait ProcessCtl: Send + Sync {
 /// 單一裝置的識別資訊（arch §4.3）：`by_id` 為掃描到的路徑（Windows 為 `COMx`），`real_path` 為解析後實體路徑。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
+    /// SC-41：僅 Windows 列舉能解析時提供；非 USB 與非 Windows 為 None。
+    pub usb: Option<crate::device_source::windows_usb::UsbIdentity>,
     pub by_id: String,
     pub real_path: String,
     /// 同一次掃描中解析到同一個實體路徑、因去重而略過的其他連結（掃描順序；rulings v053 Y12，BC-34）。POSIX 掃描器
@@ -659,6 +661,7 @@ impl DeviceInfo {
             by_id: by_id.into(),
             real_path: real_path.into(),
             aliases: Vec::new(),
+            usb: None,
         }
     }
 }
@@ -669,6 +672,7 @@ pub struct DeviceSelection {
     pub by_id_dir: PathBuf,
     pub by_path_dir: PathBuf,
     pub exclude_coms: Vec<String>,
+    pub exclude_usb: Vec<crate::device_source::windows_usb::UsbExclusion>,
     /// SC-19（OD-11）：存在時只保留清單內的 by_id。
     pub test_allowlist: Option<Vec<String>>,
 }
