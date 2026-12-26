@@ -23,7 +23,7 @@
 
 #### Scenario: opt-in 拒絕缺失 bridge 與其他 state
 
-- **WHEN** `interactive_open` 的 `allow_attached == True`，且 `session is None`、`session.bridge is None` 或其他 state（`ATTACHING` / `RECOVERING` / `PASSTHROUGH` 等）
+- **WHEN** `interactive_open` 的 `allow_attached == True`，且 `session is None`
 - **THEN** 在 `_lock` 內以原子方式回 `SESSION_NOT_READY`
 
 ### Requirement: allow_attached 鎖內 gate 保持 READY 路徑
@@ -112,34 +112,27 @@ banner／login 命中所授予的 lease 與 prompt 命中者相同（`recovery_m
 - **AND** `lease.expired()` 變成 True、agent 後續呼叫 `interactive_send`
 - **THEN** `interactive_send` 走 expired close path（與 `interactive_close` 相同的 stash 還原流程）、回傳 `ok: false` / `error_code: "INTERACTIVE_EXPIRED"`
 
-### Requirement: recovery 開啟時原子暫存既有 human lease
+### Requirement: recovery 開啟時 SHALL 原子暫存 human 並建立 agent lease
 
 當 `interactive_open(allow_attached=True)` 在 ATTACHED + bootloader 命中下開 lease 時，若 `_refresh_interactive_locked(session)` 回非 None 且 owner 以 `"human:"` 開頭，daemon SHALL 採 **stash-and-restore** 機制——
 
 具體步驟（在 `_lock` 內以原子方式執行）：
 
-1. 將該 human lease 從 `self._interactive` pop 移除，並指派給 `session._stashed_human_lease`。
-2. 將 `session.interactive_session_id` 設為 None。
+#### Scenario: human stash 後建立 recovery agent lease
+
+- **WHEN** `interactive_open(allow_attached=True)` 在 ATTACHED + bootloader 命中下開 lease，且 `_refresh_interactive_locked(session)` 回非 None、owner 以 `"human:"` 開頭
+- **THEN** 具體步驟（在 `_lock` 內以原子方式執行）：
+
+  1. 將該 human lease 從 `self._interactive` pop 移除，並指派給 `session._stashed_human_lease`。
+  2. 將 `session.interactive_session_id` 設為 None。
+  3. 呼叫 `bridge.suspend_interactive()`（與 self_test 共用機制）。
+  4. 開出新的 agent recovery lease（`recovery_mode=True`、`suspended_human=True`）並置入 `self._interactive`、`session.interactive_session_id` 指向此 lease、`bridge.set_interactive_owner("agent")`。
 
 #### Scenario: open recovery with human lease stashes existing lease
 
 - **WHEN** session 既有 lease owner `"human:abc"`（透過 `console-attach` 開）、ATTACHED + bootloader 命中
 - **AND** agent 呼叫 `interactive_open(allow_attached=True, owner="agent")`
 - **THEN** human lease 從 `self._interactive` 移除、`session._stashed_human_lease` 指向該 lease、`bridge.suspend_interactive()` 被呼叫一次、新 recovery lease.recovery_mode=True、suspended_human=True、`session.interactive_session_id` 指向 recovery lease
-
-### Requirement: recovery 開啟時原子 suspend 並建立 agent lease
-
-當 `interactive_open(allow_attached=True)` 在 ATTACHED + bootloader 命中下開 lease 時，若 `_refresh_interactive_locked(session)` 回非 None 且 owner 以 `"human:"` 開頭，daemon SHALL 採 **stash-and-restore** 機制——
-
-具體步驟（在 `_lock` 內以原子方式執行）：
-
-3. 呼叫 `bridge.suspend_interactive()`（與 self_test 共用機制）。
-4. 開出新的 agent recovery lease（`recovery_mode=True`、`suspended_human=True`）並置入 `self._interactive`、`session.interactive_session_id` 指向此 lease、`bridge.set_interactive_owner("agent")`。
-
-#### Scenario: human stash 後建立 recovery agent lease
-
-- **WHEN** `interactive_open(allow_attached=True)` 在 ATTACHED + bootloader 命中下開 lease，且 `_refresh_interactive_locked(session)` 回非 None、owner 以 `"human:"` 開頭
-- **THEN** 在 `_lock` 內以原子方式呼叫 `bridge.suspend_interactive()`，開出 `recovery_mode=True`、`suspended_human=True` 的 agent lease 並設 bridge owner 為 `"agent"`
 
 ### Requirement: recovery close 原子移除 recovery lease
 
@@ -149,7 +142,7 @@ banner／login 命中所授予的 lease 與 prompt 命中者相同（`recovery_m
 
 #### Scenario: close path 移除 recovery lease
 
-- **WHEN** recovery lease 透過 `interactive_close` 或 `lease.expired()` 走 close path
+- **WHEN** 開 recovery lease 當下 `_refresh_interactive_locked` 回 None（無既有 lease），且 recovery lease 透過 `interactive_close` 或 `lease.expired()` 走 close path
 - **THEN** 從 `self._interactive` pop recovery lease、`session.interactive_session_id` 設為 None
 
 ### Requirement: recovery close 在鎖外 resume 與 flush human bytes
