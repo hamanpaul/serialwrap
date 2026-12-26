@@ -591,15 +591,6 @@ const L1_GATE_REPEATS: usize = 20;
 /// 皆在最多再處理 1 個 data item 後被處理（各重複 `L1_GATE_REPEATS` 次）。
 #[test]
 fn release_handled_within_one_data_item_under_flood() {
-    // 規則甲（洪流類）：本測試在 data lane 滿載的洪流下，各重複 60 輪（release／cancel／lease）核對 control 最多被 data 超越 1 筆；
-    // 每輪要先讓 actor 消化 200 筆洪流 data。actor 每筆延遲 30 ms 時，光是消化洪流就超過 6 秒一輪，單測需 10 分鐘以上，
-    // 洪流的吞吐前提不成立。
-    if sw_pal::fakes::settle::not_applicable_under_injection(
-        &[sw_pal::fakes::settle::DelayPoint::Actor],
-        "洪流類：每輪要 actor 在滿載下消化 200 筆 data，60 輪；actor 每筆延遲 30 ms 時單測要 10 分鐘以上",
-    ) {
-        return;
-    }
     for round in 0..L1_GATE_REPEATS {
         release_flood_round();
         println!("OD45 flood=release round={round} full=true flowing=200 bound=1");
@@ -633,6 +624,7 @@ fn release_flood_round() {
     // OD-64 界限亦為 1 筆）。
     assert_within_one_data_item(&h, "WorkerStopped");
     assert_drain_receipt_within_od64_bound(&h);
+    shutdown_rig_cleanly(&h);
 }
 
 fn cancel_flood_round() {
@@ -687,14 +679,6 @@ fn lease_flood_round() {
 /// `L1_GATE_REPEATS` 次，審閱 2 C4）。
 #[test]
 fn shutdown_and_drain_receipt_handled_within_one_data_item_under_flood() {
-    // 規則甲（洪流類）：本測試在 data lane 滿載的洪流下多輪核對 shutdown 與 drain 回條最多被 data 超越的筆數；
-    // 每輪要先讓 actor 消化洪流 data。actor 每筆延遲 30 ms 時單測需數分鐘以上，洪流的吞吐前提不成立。
-    if sw_pal::fakes::settle::not_applicable_under_injection(
-        &[sw_pal::fakes::settle::DelayPoint::Actor],
-        "洪流類：每輪要 actor 在滿載下消化洪流 data，多輪；actor 每筆延遲 30 ms 時單測需數分鐘",
-    ) {
-        return;
-    }
     for round in 0..L1_GATE_REPEATS {
         shutdown_flood_round();
         println!("OD45 flood=shutdown round={round} full=true flowing=200 bound=1");
