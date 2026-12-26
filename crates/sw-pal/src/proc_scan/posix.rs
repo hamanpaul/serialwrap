@@ -16,6 +16,8 @@ use crate::proc_scan::{
 pub struct PosixProcScan {
     #[allow(dead_code)]
     pub proc_root: PathBuf,
+    #[cfg(feature = "test-fakes")]
+    current_uid_override: Option<u32>,
 }
 
 impl Default for PosixProcScan {
@@ -32,7 +34,17 @@ impl PosixProcScan {
     pub fn with_root(p: impl AsRef<Path>) -> Self {
         Self {
             proc_root: p.as_ref().to_path_buf(),
+            #[cfg(feature = "test-fakes")]
+            current_uid_override: None,
         }
+    }
+
+    /// 假 proc 的 UID 與資料一起注入，不依賴測試主機的 UID 或平台。
+    #[cfg(feature = "test-fakes")]
+    pub fn with_root_and_uid(p: impl AsRef<Path>, uid: u32) -> Self {
+        let mut scan = Self::with_root(p);
+        scan.current_uid_override = Some(uid);
+        scan
     }
 
     pub fn serialwrapd_instances(&self) -> Result<Vec<DaemonProc>, ScanFailure> {
@@ -257,6 +269,8 @@ impl ProcScan for PosixProcScan {
     }
 
     fn current_uid(&self) -> Option<u32> {
+        #[cfg(feature = "test-fakes")]
+        if let Some(uid) = self.current_uid_override { return Some(uid); }
         #[cfg(unix)]
         {
             // SAFETY: getuid 無參數、不會失敗。

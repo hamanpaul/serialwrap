@@ -624,7 +624,11 @@ fn stop_diagnostic_identities(
                 .find_map(|(_, controllers, path)| (controllers == "name=systemd").then_some(path)));
         let Some(path) = path.map(str::trim) else { continue; };
         let matches = match mode {
-            SupervisionMode::SystemdSystem => path == "/system.slice/serialwrap.service",
+            SupervisionMode::SystemdSystem => path.strip_prefix('/').is_some_and(|tail| {
+                let mut parts = tail.rsplit('/');
+                parts.next() == Some("serialwrap.service")
+                    && parts.all(|part| part.ends_with(".slice") && part.len() > ".slice".len())
+            }),
             SupervisionMode::SystemdUser => ctx.p.procs.current_uid().is_some_and(|uid| {
                 let prefix = format!("/user.slice/user-{uid}.slice/user@{uid}.service/");
                 let Some(tail) = path.strip_prefix(&prefix) else { return false; };

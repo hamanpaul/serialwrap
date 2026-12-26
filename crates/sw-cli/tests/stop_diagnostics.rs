@@ -80,7 +80,7 @@ fn run(t: &TestEnv, root: &ProcFixture, args: &[&str]) -> (i32, PyDict, String) 
 fn run_with_service(t: &TestEnv, root: &ProcFixture, args: &[&str], service: Option<Arc<dyn ServiceCtl>>) -> (i32, PyDict, String) {
     let mut platform = t.platform();
     if let Some(service) = service { platform.service = service; }
-    platform.procs = Arc::new(PosixProcScan::with_root(root.path()));
+    platform.procs = Arc::new(PosixProcScan::with_root_and_uid(root.path(), root.uid));
     let mut argv = vec![OsString::from("serialwrap")];
     argv.extend(args.iter().map(OsString::from));
     let (mut out, mut err) = (Vec::new(), Vec::new());

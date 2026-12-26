@@ -125,10 +125,16 @@ pub fn read_identity_stop_probe(
             Err(_) => return Err(StopProbe::unavailable("identity_unreadable")),
         };
         let actual = stat.rsplit_once(')').and_then(|(_, tail)| {
-            tail.split_whitespace().nth(19)?.parse::<u64>().ok()
+            let mut fields = tail.split_whitespace();
+            let state = fields.next()?.chars().next().filter(|c| "RSDZTtXxKWPIN".contains(*c))?;
+            let ticks = fields.nth(18)?.parse::<u64>().ok()?;
+            Some((state, ticks))
         });
         match (expected, actual) {
-            (Some(expected), Some(actual)) if expected == actual => Ok(()),
+            // 同一筆 stat 的世代與狀態都要核對，不能沿用較早 status 的 D。
+            (Some(expected), Some((state, actual))) if expected == actual => {
+                if matches!(state, 'Z' | 'X' | 'x') { Err(StopProbe::stopped()) } else { Ok(()) }
+            }
             (Some(_), Some(_)) => Err(StopProbe::stopped()),
             _ => Err(StopProbe::unavailable("identity_unavailable")),
         }
