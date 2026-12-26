@@ -29,7 +29,7 @@ pub use clock::FakeClock;
 pub use console::{FakeConsoleFactory, FakeConsoleHandle, FakeConsoleIo};
 pub use device::{FakeDeviceScript, FakeDeviceSource};
 pub use env::FakeEnv;
-pub use fs::{FaultFs, MemFs};
+pub use fs::{FaultFs, MemFs, VirtualSymlinkFs};
 pub use mem_stream::MemStream;
 pub use platform::{FakePlatformBuilder, platform, posix_caps, windows_caps};
 #[cfg(unix)]

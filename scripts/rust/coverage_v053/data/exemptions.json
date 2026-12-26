@@ -1,4 +1,173 @@
 {
   "schema": 1,
-  "exemptions": []
+  "exemptions": [
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "checked_rpc",
+      "line_sha256": "4816554307ebc5f43efaaa410eaac339e4c1991f114e297bba58457789ac8be2",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "checked_rpc 的 client 錯誤分支：timeout 為常數（0.5／1.0）、params 為空物件、origin 為 Argv，且全部呼叫端（safety_rpc 經 safety_check、start_and_verify）皆已先對同一 endpoint 執行 ping_health 或 rpc(\"health.ping\")，含非 UTF-8 跳脫的 TCP host 在此之前即被攔截"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "checked_rpc",
+      "line_sha256": "42140d605747037df1e1190b6cafcac05399f299eb1888d8cac7cdac9f6269ff",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "checked_rpc 的 client 錯誤分支：timeout 為常數（0.5／1.0）、params 為空物件、origin 為 Argv，且全部呼叫端（safety_rpc 經 safety_check、start_and_verify）皆已先對同一 endpoint 執行 ping_health 或 rpc(\"health.ping\")，含非 UTF-8 跳脫的 TCP host 在此之前即被攔截"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "checked_rpc",
+      "line_sha256": "9df364a0fba2d32b2ca1de4bd255ed84457bb2894598a69b453b179c10231bac",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "checked_rpc 的 client 錯誤分支：timeout 為常數（0.5／1.0）、params 為空物件、origin 為 Argv，且全部呼叫端（safety_rpc 經 safety_check、start_and_verify）皆已先對同一 endpoint 執行 ping_health 或 rpc(\"health.ping\")，含非 UTF-8 跳脫的 TCP host 在此之前即被攔截"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "checked_rpc",
+      "line_sha256": "27e1612a789f5a407e721e45ec98a9c2c42404f99a591cca54d0cbcd12656dcb",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "checked_rpc 的 client 錯誤分支：timeout 為常數（0.5／1.0）、params 為空物件、origin 為 Argv，且全部呼叫端（safety_rpc 經 safety_check、start_and_verify）皆已先對同一 endpoint 執行 ping_health 或 rpc(\"health.ping\")，含非 UTF-8 跳脫的 TCP host 在此之前即被攔截"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "checked_rpc",
+      "line_sha256": "becba840f256fe24040c276e6436c23e820ed5ce405fe9a1a25e87cb1e637f1f",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "checked_rpc 的 client 錯誤分支：timeout 為常數（0.5／1.0）、params 為空物件、origin 為 Argv，且全部呼叫端（safety_rpc 經 safety_check、start_and_verify）皆已先對同一 endpoint 執行 ping_health 或 rpc(\"health.ping\")，含非 UTF-8 跳脫的 TCP host 在此之前即被攔截"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "busy_session",
+      "line_sha256": "e0c9aba6221366f989c5ad17acd56e3451bb6408bd09cdff4d4bc61949c47af2",
+      "occurrence": 2,
+      "category": "unreachable_defensive",
+      "reason": "busy_session 第二段的忙碌回傳：第一段 early return 已涵蓋 foreground_busy、recovering、state、interactive 與在途命令數大於 0 的全部忙碌條件，通過第一段後第二段 busy 必為 false（整數超出 u64 時第二段回 Err），Some 分支不可達"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "busy_session",
+      "line_sha256": "6bd31b0499564b4f53375d30e2df9f5ba1b9d457bcd463077c4e5812913ce61d",
+      "occurrence": 2,
+      "category": "unreachable_defensive",
+      "reason": "busy_session 第二段的忙碌回傳：第一段 early return 已涵蓋 foreground_busy、recovering、state、interactive 與在途命令數大於 0 的全部忙碌條件，通過第一段後第二段 busy 必為 false（整數超出 u64 時第二段回 Err），Some 分支不可達"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "busy_session",
+      "line_sha256": "a6cab0e068f719d6a791ec0600ea04a887d144ad3284724be812c6ba3ff25189",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "busy_session 第二段的忙碌回傳：第一段 early return 已涵蓋 foreground_busy、recovering、state、interactive 與在途命令數大於 0 的全部忙碌條件，通過第一段後第二段 busy 必為 false（整數超出 u64 時第二段回 Err），Some 分支不可達"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "busy_session",
+      "line_sha256": "2461445067b6360c196c57347a8c378626bf85d2f38daba4e9d68baface21ed4",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "busy_session 第二段的忙碌回傳：第一段 early return 已涵蓋 foreground_busy、recovering、state、interactive 與在途命令數大於 0 的全部忙碌條件，通過第一段後第二段 busy 必為 false（整數超出 u64 時第二段回 Err），Some 分支不可達"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "safety_check",
+      "line_sha256": "fc571970b226771c7612c1250561bf78afac9b2b73bf2fdcc8ffde5cc43977cf",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "safety_check 的 attached_paths：前面的 busy_session 已對非物件 session 回 Err，走到這裡的 session 必為物件"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "execute_change_with_restore",
+      "line_sha256": "15a5df64a9d28a30d05503e2d5c8c98598b0aaac6f10786b6f79c4d575b284c4",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "manifest 路徑沒有父目錄：load_bundle_manifest 回傳的路徑恆為 <目錄>/release-manifest.json 或有檔名的檔案路徑，只有根目錄或空路徑才沒有 parent，兩者都不會被當成 bundle 路徑"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "execute_change_with_restore",
+      "line_sha256": "9d79d03009c72d3dfc0ca2efd138a9df2a53f690ca159acf287299340c55842d",
+      "occurrence": 3,
+      "category": "unreachable_defensive",
+      "reason": "manifest 路徑沒有父目錄：load_bundle_manifest 回傳的路徑恆為 <目錄>/release-manifest.json 或有檔名的檔案路徑，只有根目錄或空路徑才沒有 parent，兩者都不會被當成 bundle 路徑"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "install_supervisor_held",
+      "line_sha256": "5101fdee4d9afe7944644469711cd024e2b6474153f9ce83c8bcd066e15092d3",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "install_supervisor_held 的非 sudo systemd-system 分支：函式開頭已對 SystemdSystem 且無 sudo 回 NeedsSudo，到這裡 with_sudo 必為真"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "restore_original",
+      "line_sha256": "54e905d3297284df527518f5705af5911cc296cd43735ca0f2caf31040a64a6c",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "restore_original 的 config 原始存在狀態與雜湊不一致防線：函式開頭先以 journal_config_path 驗證 config_existed.is_some() 且 config_existed == config_sha256.is_some()，之後僅剩 (Some(true), Some(_)) 與 (Some(false), None) 兩組，兩組皆已覆蓋"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "verify_original_config",
+      "line_sha256": "5b7cceba7b1d3d1ae04a558038b7a5ba0eaade851ae9401c636cfe84825c3271",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "verify_original_config 的 config 原始存在狀態與雜湊不一致防線：全部呼叫端（recover_journal 與 revert_after_failure 經 restore_original）皆已先以 journal_config_path 驗證 config_existed == config_sha256.is_some()，且上列四分支已窮舉該兩組搭配 exists 的全部 true／false 組合"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "handoff_from_stop",
+      "line_sha256": "cc5c0b92e2f9977bbaba3ea46be434960da7798aba9b80c080f324f117d1efab",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "handoff_from_stop 只在 cause 為 Handoff 或 Relaunched 時被呼叫（呼叫端先以 matches! 判斷），其他三種 cause 不可達"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "handoff_from_stop",
+      "line_sha256": "b01b282cf6cc05580633f6e4a88a3be566cab7e213665f0dc0bb4652144dcb47",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "handoff_from_stop 只在 cause 為 Handoff 或 Relaunched 時被呼叫（呼叫端先以 matches! 判斷），其他三種 cause 不可達"
+    },
+    {
+      "file": "crates/sw-cli/src/rollback.rs",
+      "function": "handoff_from_stop",
+      "line_sha256": "da7ba1d8c3ca974b2618dc94b6ffbecca8f9e88a1e1b0ee3fb9165f8b09aa506",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "handoff_from_stop 只在 cause 為 Handoff 或 Relaunched 時被呼叫（呼叫端先以 matches! 判斷），其他三種 cause 不可達"
+    },
+    {
+      "file": "crates/sw-cli/src/graceful_stop.rs",
+      "function": "graceful_stop_with_existing_hold",
+      "line_sha256": "e137141464b6802cc053ee3ea6a2bc10373f1344b8c7008497fcb0b16a9f4051",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "StopRpc::Plain 已在前面整段處理並 return，到這裡 rpc 必為 Handoff 或 UpdateHandoff"
+    },
+    {
+      "file": "crates/sw-cli/src/profile_migration.rs",
+      "function": "candidate_template",
+      "line_sha256": "dda94196119d144343526374e2c82e71936a26761b25d66c59d9cb45f0174512",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "candidate_template 的序列分支：候選由同一份 root 的 profiles 序列產生，插入的欄位縮排必深於 profiles 與序列項目，無法在維持合法 YAML 的前提下把 profiles 序列改成非序列"
+    },
+    {
+      "file": "crates/sw-cli/src/profile_migration.rs",
+      "function": "locate_block_end",
+      "line_sha256": "72133606e74b1e04e042f028207ab7d8bdb7a81d928711cea3ca8232afcd4e17",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "locate_block_end 的位置超出檔案：last_end 取自該文字自身的行尾，不可能大於文字長度"
+    }
+  ]
 }
