@@ -767,6 +767,15 @@ fn console_input_flood_keeps_control_latency() {
 /// 2. 覆蓋率量測模式照印延遲數字並驗證所有可計數事實，任一產品不變量被破壞皆轉紅。
 #[test]
 fn console_input_flood_uninstrumented_enforces_ms_threshold() {
+    // 規則甲（洪流類）：本測試以真實輸入洪流（約 1 MiB/s、取樣窗口約 0.1 秒）取得觀測，核對「洪流確實經 hub→actor→TX
+    // 送抵 UART」等可計數事實。hub 每筆處理前延遲 N ms 時，窗口內連第一塊洪流都過不了 hub（enqueued_bytes=0），
+    // 洪流吞吐的前提不成立；判準不改。
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &[sw_pal::fakes::settle::DelayPoint::Hub],
+        "洪流類：取樣窗口約 0.1 秒，hub 每筆延遲 100 ms 時洪流來不及經過 hub",
+    ) {
+        return;
+    }
     let _guard = LATENCY_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert!(!is_coverage_instrumented_val(None));
     assert!(!is_coverage_instrumented_val(Some("")));
