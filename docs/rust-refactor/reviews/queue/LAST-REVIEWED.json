@@ -114,7 +114,7 @@
   "fix/384-rebound-convergence": "05de19d",
   "feature/v053-coverage": "aea3eef",
   "feature/v053-exact-names": "8831a2d",
-  "feature/v053-testpilot": "4beb6ca",
+  "feature/v053-testpilot": "42d20ef",
   "fix/v053-test-settle": "fb420b7",
   "feature/v053-bc43-44": "f6db124",
   "feature/v053-allocator": "23af107",
