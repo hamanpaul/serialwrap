@@ -51,6 +51,13 @@ impl UsbResetHost {
         let peer = rpc.connect(endpoint, crate::traits::SockTimeout::Blocking(std::time::Duration::from_secs(5)))
             .map_err(|_| fail())?;
         if peer.local_peer_pid() != Some(daemon_pid) { return Err(fail()); }
+        // proc 的 exe 是核心提供的執行檔路徑，不以可由轉送程序偽造的 argv 判定。
+        let exe = std::fs::read_link(self.proc_root.join(daemon_pid.to_string()).join("exe"))
+            .map_err(|_| fail())?;
+        let name = exe.file_name().and_then(|s| s.to_str()).ok_or_else(fail)?;
+        if name.strip_suffix(" (deleted)").unwrap_or(name) != "serialwrapd" {
+            return Err(fail());
+        }
         // PID 必須可在同一 PID namespace 解讀，裝置掛載與 root 也必須一致。
         for ns in ["pid", "mnt", "user"] {
             let own = std::fs::read_link(self.proc_root.join("self/ns").join(ns)).map_err(|_| fail())?;
@@ -165,12 +172,21 @@ impl UsbResetHost {
     pub fn holders(&self, paths: &[String], daemon_pid: u32) -> Result<Vec<u32>, UsbResetError> {
         use crate::proc_holders::posix::{same_tty, TtyStat};
         let fail = || UsbResetError::unavailable("無法完整讀取 /proc holder；請確認權限後重試");
+        let scan_error = |e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                UsbResetError {
+                    code: "USB_RESET_PERMISSION_DENIED",
+                    message: "無法完整讀取 /proc holder；需要權限才能確認使用狀態".into(),
+                    exit_code: 1,
+                }
+            } else { fail() }
+        };
         let targets = paths.iter().map(|path| std::fs::metadata(path)
             .map(|m| TtyStat::from_metadata(&m)).map_err(|_| fail()))
             .collect::<Result<Vec<_>, _>>()?;
         let mut pids = Vec::new();
-        for ent in std::fs::read_dir(&self.proc_root).map_err(|_| fail())? {
-            let ent = ent.map_err(|_| fail())?;
+        for ent in std::fs::read_dir(&self.proc_root).map_err(scan_error)? {
+            let ent = ent.map_err(scan_error)?;
             let Some(pid) = ent.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
@@ -179,11 +195,12 @@ impl UsbResetHost {
             }
             let fds = match std::fs::read_dir(ent.path().join("fd")) {
                 Ok(v) => v,
-                Err(_) if !ent.path().exists() => continue,
-                Err(_) => return Err(fail()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    && matches!(ent.path().try_exists(), Ok(false)) => continue,
+                Err(e) => return Err(scan_error(e)),
             };
             for fd in fds {
-                let fd = fd.map_err(|_| fail())?;
+                let fd = fd.map_err(scan_error)?;
                 match std::fs::metadata(fd.path()) {
                     Ok(meta) if targets.iter().any(|t| same_tty(&TtyStat::from_metadata(&meta), t)) => {
                         pids.push(pid);
@@ -191,7 +208,7 @@ impl UsbResetHost {
                     }
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err(fail()),
+                    Err(e) => return Err(scan_error(e)),
                 }
             }
         }
@@ -248,7 +265,12 @@ impl UsbResetHost {
         loop {
             match self.inspect(&target.by_id.to_string_lossy()) {
                 Ok(now) if absent || now.identity != target.identity => return true,
-                Err(_) => absent = true,
+                Err(_) => {
+                    // 讀取失敗不是離線證據；只接受裝置路徑明確不存在。
+                    absent |= [target.by_id.clone(), target.tty.clone(),
+                        self.sys.join("bus/usb/devices").join(&target.busid)]
+                        .iter().any(|path| matches!(path.try_exists(), Ok(false)));
+                }
                 _ => {}
             }
             if clock.mono_ns() >= deadline {

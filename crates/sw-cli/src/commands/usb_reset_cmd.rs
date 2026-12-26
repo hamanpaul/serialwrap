@@ -82,6 +82,12 @@ pub fn run(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
     let selector = ns.str("selector").unwrap_or("");
     let force = matches!(ns.get("force"), crate::argparse::ArgValue::Bool(true));
     let result = (|| -> Result<PyDict, PyDict> {
+        // 只需 endpoint 就能拒絕的情形，必須在 RPC 與本機 USB 查詢之前決定。
+        let spec = match sw_proto::endpoint::parse_endpoint(&endpoint) {
+            Ok(sw_proto::endpoint::Endpoint::Unix(path)) => sw_pal::traits::EndpointSpec::Unix(crate::argv::decode(&path)),
+            _ => return Err(fail(ErrorCode::UsbResetUnavailable,
+                "USB 重置須在 daemon 主機使用本機 Unix socket；TCP／bench 端點無法確認裝置空間")),
+        };
         let list = call(ctx, &endpoint, "session.list", None)?;
         let initial = state(ctx, &endpoint, selector)?;
         let by = text(&initial, "device_by_id")
@@ -145,11 +151,6 @@ pub fn run(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
                     "缺少 daemon PID，無法排除其 holder",
                 )
             })?;
-        let spec = match sw_proto::endpoint::parse_endpoint(&endpoint) {
-            Ok(sw_proto::endpoint::Endpoint::Unix(path)) => sw_pal::traits::EndpointSpec::Unix(crate::argv::decode(&path)),
-            _ => return Err(fail(ErrorCode::UsbResetUnavailable,
-                "USB 重置須在 daemon 主機使用本機 Unix socket；TCP／bench 端點無法確認裝置空間")),
-        };
         host.verify_local_daemon(&*ctx.p.rpc, &spec, pid)
             .map_err(|e| pal_error(ctx, &endpoint, selector, force, e))?;
         let current = state(ctx, &endpoint, selector)?;
@@ -182,9 +183,12 @@ pub fn run(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
                     format!("daemon 以外的行程正在使用序列埠／主控 console：{pids:?}"),
                 ))
             }
-            Err(e) if !force => return Err(pal_error(ctx, &endpoint, selector, force, e)),
+            Err(e) if !force || e.code == ErrorCode::UsbResetPermissionDenied.as_str() =>
+                return Err(pal_error(ctx, &endpoint, selector, force, e)),
             _ => {}
         }
+        host.verify_local_daemon(&*ctx.p.rpc, &spec, pid)
+            .map_err(|e| pal_error(ctx, &endpoint, selector, force, e))?;
         host.reset_attached(&target, text(&current, "attached_real_path"))
             .map_err(|e| pal_error(ctx, &endpoint, selector, force, e))?;
         let reenumerated = host.wait_reenumerated(&target, &*ctx.p.clock);
