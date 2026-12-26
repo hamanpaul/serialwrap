@@ -7,6 +7,10 @@ use std::time::Duration;
 pub struct NativeClock;
 
 impl Clock for NativeClock {
+    fn subscribe_changes(&self) -> crate::clock::ClockChanges {
+        crate::clock::never_changes()
+    }
+
     fn wall_unix_us(&self) -> i64 {
         match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
             Ok(duration) => duration.as_micros().min(i64::MAX as u128) as i64,

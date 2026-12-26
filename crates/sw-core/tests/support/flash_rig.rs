@@ -150,6 +150,10 @@ impl RigClock {
 }
 
 impl Clock for RigClock {
+    fn subscribe_changes(&self) -> sw_pal::clock::ClockChanges {
+        self.inner.subscribe_changes()
+    }
+
     fn mono_ns(&self) -> u64 {
         self.inner.mono_ns()
     }
@@ -196,6 +200,8 @@ struct MasterState {
     write_attempts: u64,
     closed: bool,
     last_flasher: Vec<u8>,
+    waits: VecDeque<Option<Duration>>,
+    reads: VecDeque<Instant>,
 }
 
 #[derive(Default)]
@@ -324,7 +330,11 @@ impl ConsoleWriteHalf for RigWriter {
 impl ConsoleIo for RigMaster {
     fn read(&mut self, buf: &mut [u8], timeout: Option<Duration>) -> PalResult<ReadOutcome> {
         match self.wait(timeout, true, buf)? {
-            Ok(o) => Ok(o),
+            Ok(o) => {
+                lock(&self.sh.st).reads.push_back(Instant::now());
+                self.sh.cv.notify_all();
+                Ok(o)
+            }
             Err(_) => unreachable!("consume=true 只回 ReadOutcome"),
         }
     }
@@ -355,6 +365,8 @@ impl ConsoleIo for RigMaster {
     }
 
     fn wait_readable(&mut self, timeout: Option<Duration>) -> PalResult<Readiness> {
+        lock(&self.sh.st).waits.push_back(timeout);
+        self.sh.cv.notify_all();
         let mut none: [u8; 0] = [];
         match self.wait(timeout, false, &mut none)? {
             Err(r) => Ok(r),
@@ -1266,6 +1278,32 @@ impl FlashRig {
 
     pub fn endpoint(&self) -> EndpointRef<'_> {
         EndpointRef(lock(&self.s().endpoint))
+    }
+
+    /// C5：等待端點實際呼叫 wait_readable，逾時僅作失敗保護。
+    pub fn next_endpoint_wait(&self) -> Option<Duration> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let master = self.master();
+        let mut st = lock(&master.st);
+        loop {
+            if let Some(timeout) = st.waits.pop_front() { return timeout; }
+            let (next, timeout) = master.cv.wait_timeout(st, deadline.saturating_duration_since(Instant::now())).unwrap();
+            st = next;
+            assert!(!timeout.timed_out(), "端點未進入等待");
+        }
+    }
+
+    /// C5：觀察端點讀到 flasher 首段的時刻，區別喚醒延遲與後續認線時間。
+    pub fn next_endpoint_read(&self) -> Instant {
+        let master = self.master();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut st = lock(&master.st);
+        loop {
+            if let Some(at) = st.reads.pop_front() { return at; }
+            let (next, timeout) = master.cv.wait_timeout(st, deadline.saturating_duration_since(Instant::now())).unwrap();
+            st = next;
+            assert!(!timeout.timed_out(), "端點未讀取 flasher 輸入");
+        }
     }
 
     pub fn endpoint_started(&self) -> bool {

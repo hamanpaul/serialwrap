@@ -21,6 +21,10 @@ unsafe extern "system" {
 pub struct NativeClock;
 
 impl Clock for NativeClock {
+    fn subscribe_changes(&self) -> crate::clock::ClockChanges {
+        crate::clock::never_changes()
+    }
+
     fn wall_unix_us(&self) -> i64 {
         let mut file_time = FILETIME::default();
         // SAFETY: `file_time` 指向可寫 FILETIME；API 只填入目前 UTC 時間。

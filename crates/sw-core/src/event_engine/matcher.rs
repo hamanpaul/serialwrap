@@ -3,14 +3,14 @@
 //! - `PatternMatcher`：`regex` 直接編譯、`contains` 以 `re.escape` 後編譯；`regex` 只看前
 //!   `REGEX_MATCH_INPUT_MAX`（4096）字元（Python 未安裝 google-re2 時的 `re` 回退路徑）。
 //! - gate 順序：selector → scope → profile → max_fires → cooldown；`debug:true` 時被擋者發 `match_skipped`。
-//! - `MatcherWorker`：thread `event-matcher`；`Mutex<VecDeque>`＋`Condvar` 有界佇列，滿載時 drop-oldest 並發
+//! - `MatcherWorker`：thread `event-matcher`；`Mutex<VecDeque>` 有界佇列＋合併通知通道，滿載時 drop-oldest 並發
 //!   `event_dropped`；單一 item 求值 panic 收斂為 WARNING；`stop` 等待 2 s 後 WARNING 並分離 thread。
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
@@ -21,8 +21,6 @@ use super::schema::{flags_from_string, Pattern, Rule, RuleError};
 
 /// `schema.REGEX_MATCH_INPUT_MAX`。
 const REGEX_MATCH_INPUT_MAX: usize = 4096;
-/// worker `queue.get(timeout=0.1)`。
-const WORKER_POLL: Duration = Duration::from_millis(100);
 /// `stop()` 的 `join(timeout=2.0)`。
 const STOP_JOIN: Duration = Duration::from_secs(2);
 
@@ -205,6 +203,9 @@ pub fn apply_profile(rule: &Rule, com_profile: Option<&str>) -> bool {
 
 pub trait MatcherContext: Send + Sync {
     fn active_cmd_id(&self, com: &str) -> Option<String>;
+    /// C5：只觀察等待參數，不改變等待條件。
+    #[cfg(feature = "test-fakes")]
+    fn observe_idle_wait(&self, _timeout: Option<Duration>) {}
     fn com_profile(&self, com: &str) -> Option<String>;
     fn now_ms(&self) -> i64;
     fn emit_fire(&self, fire: MatcherFire);
@@ -243,7 +244,8 @@ struct Compiled {
 
 struct Shared {
     queue: Mutex<VecDeque<Item>>,
-    ready: Condvar,
+    wake_tx: crossbeam_channel::Sender<()>,
+    wake_rx: crossbeam_channel::Receiver<()>,
     queue_max: usize,
     stop: AtomicBool,
     compiled: Mutex<Compiled>,
@@ -279,27 +281,32 @@ fn compile_all(rules: &[Arc<Rule>]) -> Result<HashMap<String, Arc<PatternMatcher
 impl Shared {
     fn run(self: &Arc<Self>) {
         while !self.stop.load(Ordering::Acquire) {
-            let item = {
-                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                if q.is_empty() {
-                    // 測試決定性（二）：等工作時停放（佇列非空即待處理；佇列鎖被持有時保守視為待處理）。
-                    #[cfg(feature = "test-fakes")]
-                    let _settle = {
-                        let me = Arc::clone(self);
-                        sw_pal::fakes::settle::park(
-                            sw_pal::fakes::settle::ParkSpec::new("event matcher 等工作")
-                                .pending(move || me.queue.try_lock().map_or(true, |q| !q.is_empty())),
-                        )
-                    };
-                    q = self
-                        .ready
-                        .wait_timeout(q, WORKER_POLL)
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                }
-                q.pop_front()
-            };
+            let item = self.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
             let Some(item) = item else {
+                // 停放不持 queue 鎖；通知有一格容量，檢查與等待之間到達的工作／停止不會遺失。
+                #[cfg(feature = "test-fakes")]
+                let _settle = {
+                    let me = Arc::clone(self);
+                    sw_pal::fakes::settle::park(
+                        sw_pal::fakes::settle::ParkSpec::new("event matcher 等工作")
+                            .pending(move || me.stop.load(Ordering::Acquire)
+                                || me.queue.try_lock().map_or(true, |q| !q.is_empty())),
+                    )
+                };
+                #[cfg(feature = "test-fakes")]
+                self.ctx.observe_idle_wait(sw_pal::clock::idle_safety_interval());
+                let safety = sw_pal::clock::idle_safety_interval()
+                    .map(crossbeam_channel::after).unwrap_or_else(crossbeam_channel::never);
+                crossbeam_channel::select! {
+                    recv(&self.wake_rx) -> _ => {}
+                    recv(safety) -> _ => {
+                        let overdue = self.stop.load(Ordering::Acquire)
+                            || !self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+                        if overdue {
+                            crate::daemon_log::line(crate::daemon_log::Level::Debug, "event matcher 保底醒來，有工作待處理");
+                        }
+                    }
+                }
                 continue;
             };
             if self.stop.load(Ordering::Acquire) {
@@ -375,9 +382,11 @@ pub struct MatcherWorker {
 impl MatcherWorker {
     pub fn start(rules: Vec<Arc<Rule>>, ctx: Arc<dyn MatcherContext>, queue_max: usize) -> Result<Self, RuleError> {
         let compiled = compile_all(&rules)?;
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
         let shared = Arc::new(Shared {
             queue: Mutex::new(VecDeque::new()),
-            ready: Condvar::new(),
+            wake_tx,
+            wake_rx,
             queue_max,
             stop: AtomicBool::new(false),
             compiled: Mutex::new(Compiled { rules, compiled }),
@@ -422,7 +431,7 @@ impl MatcherWorker {
                 Some((item.selector, item.wal_seq))
             }
         };
-        self.shared.ready.notify_one();
+        let _ = self.shared.wake_tx.try_send(());
         if let Some((sel, seq)) = dropped {
             self.shared.ctx.emit_event(dropped_event(&sel, seq));
         }
@@ -433,12 +442,14 @@ impl MatcherWorker {
         let mut c = self.shared.compiled.lock().unwrap_or_else(|e| e.into_inner());
         c.rules = rules;
         c.compiled = compile_all(&c.rules)?;
+        drop(c);
+        let _ = self.shared.wake_tx.try_send(());
         Ok(())
     }
 
     pub fn stop(self) {
         self.shared.stop.store(true, Ordering::Release);
-        self.shared.ready.notify_all();
+        let _ = self.shared.wake_tx.try_send(());
         if self.done.recv_timeout(STOP_JOIN).is_err() {
             self.shared.ctx.warn(
                 "event-matcher thread did not exit within 2s; context may receive late callbacks",
