@@ -1241,3 +1241,17 @@ targets:
 - 再次引入 tmux / pane marker
 - 允許 broker 外部直接寫 `/dev/ttyUSB*`
 - 將 raw WAL 降格為非權威資料
+
+### 13.6 不斷線重讀 profile（Rust 0.5.3，issue 182）
+
+`serialwrap daemon reload` 對應 RPC `daemon.reload`，無參數。來源固定為 daemon 啟動時的 `profile-dir`，不含外層的 `config.yaml`，不更動監管模式或 daemon 執行檔。舊 daemon 回 `METHOD_NOT_FOUND` 時，CLI 保留錯誤碼、加上升級訊息，exit 2；不自動重啟。
+
+只有 SessionManager 擁有不可變 catalog（templates、merged targets、上限、來源 refs）與單調遞增世代。啟動世代為 1；成功 reload 加一。`health.status`（CLI `daemon status`）選填欄位：`profile_generation`、UTC `profile_loaded_at`、`profile_refs`；每個 ref 有完整 `path`、整數奈秒 `mtime_ns` 與 SHA-256 `digest`。無 reload 也回報初次快照，無 profile 時 refs 為空。摘要不包含 YAML 內容或帳密。
+
+重讀依序取得排隊資格，讀檔、解析與樣式編譯不持有 session／catalog 鎖。檔案集合、mtime 與內容經兩次讀取核對；壞 YAML、無效 reference／regex、讀取期間消失或改寫都回 `PROFILE_RELOAD_INVALID`（`file`、`reason`）。已載入的檔案被移除也拒絕。全部成立後在 ownership 臨界區重新核對 session，新增 DETACHED target 並一次交換。新 target 受 `max_sessions` 限制；actor 建立失敗會撤銷新增列。reload 不開 UART、不取得 lease、不送 TX，不修改既有連線世代、capture、背景命令或 RELEASED／FLASHING 狀態。
+
+既有 target 的 COM／原始裝置宣告被更改或刪除、重複 COM／裝置宣告、新 target 要用的 COM／裝置已屬其他 session（包含同次掃描已知別名），回 `PROFILE_RELOAD_CONFLICT`，附 `conflicts[{session,reason,files}]`，catalog 不變。不得藉 reload 自動接管既有 owner。
+
+新設定只於 targeted clear 收尾，或沒有連線的 attach／recover 套用；已有連線的 attach／recover 不宣稱已套用。clear 會中斷所選 session。fallback 重新偵測；pin 依名稱取新 template（同名 revision 仍更新）；detected／sticky 維持既有 materialized profile；YAML target 依相同 COM／裝置 owner 找新 merged template。attach 作業攜帶開始時的 catalog；PROBE／正式 bridge 提交前檢查世代，過期的未交付 handle 確認關閉後以新 catalog 重試。已交付 bridge 的登入持續使用其既有 materialized profile，不混用新 catalog。
+
+驗證由 `crates/sw-daemon/tests/profile_reload.rs` 承擔 L1～L9（含真 daemon 組裝／原生 RPC、記憶體 DUT、human console 與 capture），CLI 舊 daemon 行為見 `crates/sw-cli/tests/mgmt_daemon.rs` 的 `l9_reload_old_daemon_has_explicit_message_exit_and_no_spawn`。這不是實體 UART 或原生 Windows 驗證。
