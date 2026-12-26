@@ -145,8 +145,6 @@ const PLACEHOLDER_ATTACH_TIMEOUT: Duration = Duration::from_secs(60);
 const DETECT_PROBE: Duration = Duration::from_secs(3);
 /// 既有 attach op 取消後的等待上限（Python `bind_session` 的 `DRAIN_TIMEOUT_MS / 1000`，#26）。
 const ATTACH_OP_WAIT: Duration = Duration::from_millis(DRAIN_TIMEOUT_MS);
-/// manager thread 單次等待事件的上限（期間持有事件處理鎖）。
-const PUMP_POLL: Duration = Duration::from_millis(20);
 /// 偵測 PROBE 的 WAL com。
 const PROBE_COM: &str = "PROBE";
 
@@ -1177,6 +1175,7 @@ pub struct SessionManager {
     watcher_rx: Receiver<WatcherEvent>,
     note_rx: Receiver<ManagerNote>,
     pump_lock: Arc<Mutex<()>>,
+    pump_stop: Sender<()>,
     /// S2-PAR-wp510r：回收者與送達者背景執行緒（`shutdown` 第二階段停止並 join）。
     reaper: Mutex<Option<crate::custody::ReaperThread>>,
     deliverer: Mutex<Option<crate::custody::DelivererThread>>,
@@ -8677,7 +8676,8 @@ impl Shared {
 }
 
 impl crate::custody::DelivererCallback for Shared {
-    fn step_delivery(&self) -> Duration {
+    fn subscribe_changes(&self) -> Receiver<()> { lock(&self.inner).deliverer.subscribe_changes() }
+    fn step_delivery(&self) -> Option<Instant> {
         let mut inner = lock(&self.inner);
         let snap = inner.deliverer.gate.snapshot();
         let retry_now = Instant::now();
@@ -8702,20 +8702,15 @@ impl crate::custody::DelivererCallback for Shared {
                     .deliverer
                     .step_delivery_with_retry_clock(&sid, actor_id, &control, snap, retry_now);
             } else {
-                inner.deliverer.obligations.remove(&sid);
+                inner.deliverer.cancel_obligation(&sid, None);
             }
         }
         if snap.freeze_state != crate::admission::HandoffFreezeState::Open {
-            return Duration::from_millis(20);
+            return None;
         }
-        inner
-            .deliverer
-            .obligations
-            .values()
-            .map(|ob| ob.next_at.saturating_duration_since(retry_now))
+        inner.deliverer.obligations.values()
+            .map(|ob| ob.next_at)
             .min()
-            .unwrap_or(Duration::from_millis(20))
-            .max(Duration::from_millis(1))
     }
 }
 
@@ -8767,11 +8762,14 @@ impl crate::custody::ReaperCallback for WeakSharedReaper {
 struct WeakSharedDeliverer(std::sync::Weak<Shared>);
 
 impl crate::custody::DelivererCallback for WeakSharedDeliverer {
-    fn step_delivery(&self) -> Duration {
+    fn subscribe_changes(&self) -> Receiver<()> {
+        self.0.upgrade().map_or_else(crossbeam_channel::never, |shared| shared.subscribe_changes())
+    }
+    fn step_delivery(&self) -> Option<Instant> {
         if let Some(shared) = self.0.upgrade() {
             shared.step_delivery()
         } else {
-            Duration::from_millis(20)
+            None
         }
     }
 }
@@ -8972,12 +8970,14 @@ impl SessionManager {
             WeakSharedDeliverer(Arc::downgrade(&shared)),
         ));
         shared.bootstrap_sessions(&load.profiles, initial_devices);
+        let (pump_stop, pump_stopped) = crossbeam_channel::bounded(1);
         let mgr = Arc::new(SessionManager {
             shared: shared.clone(),
             watcher_tx,
             watcher_rx: watcher_rx.clone(),
             note_rx: note_rx.clone(),
             pump_lock: Arc::new(Mutex::new(())),
+            pump_stop,
             reaper: Mutex::new(Some(reaper_thread)),
             deliverer: Mutex::new(Some(deliverer_thread)),
             _console: console,
@@ -9000,29 +9000,36 @@ impl SessionManager {
                     let mut sel = crossbeam_channel::Select::new();
                     sel.recv(&watcher_rx);
                     sel.recv(&note_rx);
+                    sel.recv(&pump_stopped);
                     #[cfg(feature = "test-fakes")]
                     let settle_park = {
-                        let (watcher, note) = (watcher_rx.clone(), note_rx.clone());
+                        let (watcher, note, stopped) = (watcher_rx.clone(), note_rx.clone(), pump_stopped.clone());
                         sw_pal::fakes::settle::park(
                             sw_pal::fakes::settle::ParkSpec::new("session-manager 等事件")
-                                .pending(move || !watcher.is_empty() || !note.is_empty()),
+                                .pending(move || !watcher.is_empty() || !note.is_empty() || !stopped.is_empty()),
                         )
                     };
-                    let ready = sel.ready_timeout(PUMP_POLL);
+                    #[cfg(feature = "test-fakes")]
+                    shared.clock.observe_idle_wait("session-manager", sw_pal::clock::idle_safety_interval());
+                    let ready = match sw_pal::clock::idle_safety_interval() {
+                        Some(interval) => sel.ready_timeout(interval).ok(),
+                        None => Some(sel.ready()),
+                    };
                     #[cfg(feature = "test-fakes")]
                     drop(settle_park);
-                    if ready.is_err() {
-                        continue;
+                    if ready.is_none() {
+                        if manager_wait_overdue(&watcher_rx, &note_rx, &shared.closed) {
+                            crate::daemon_log::line(crate::daemon_log::Level::Debug, "session-manager 保底醒來，有工作待處理");
+                        }
                     }
-                    let handled = {
+                    if shared.closed.load(Ordering::SeqCst) { break; }
+                    {
                         let _guard = lock(&pump_lock);
                         drain_events(&shared, &watcher_rx, &note_rx)
                     };
-                    if !handled {
-                        // 事件已被同步呼叫端取走，或通道已斷線（manager 正在釋放）：短暫讓出。
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
                 }
+                #[cfg(feature = "test-fakes")]
+                shared.clock.observe_idle_wait("session-manager-stopped", None);
             });
         mgr
     }
@@ -11017,6 +11024,13 @@ impl SessionManager {
         self.watcher_tx.clone()
     }
 
+    /// C5：直接測 manager note 的事件喚醒，不經同步 pump 代為處理。
+    #[cfg(feature = "test-fakes")]
+    pub fn note_sender_for_test(&self) -> Sender<ManagerNote> {
+        self.shared.note_tx.clone()
+    }
+
+
     /// 只供測試（test-fakes）：之後的偵測 PROBE 以凍結的 Fence 送出（驗證 PROBE TX 經 Fence：零 TX）。
     #[cfg(feature = "test-fakes")]
     pub fn freeze_probe_tx_for_test(&self, frozen: bool) {
@@ -12420,6 +12434,31 @@ impl SessionManager {
     }
 }
 
+/// J2：保底醒來時的工作判斷；此函式不發通知，也不改變任何關閉預算。
+fn manager_wait_overdue(
+    watcher: &Receiver<WatcherEvent>,
+    notes: &Receiver<ManagerNote>,
+    closed: &AtomicBool,
+) -> bool {
+    !watcher.is_empty() || !notes.is_empty() || closed.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+mod idle_wait_tests {
+    use super::*;
+
+    #[test]
+    fn j2_closed_manager_safety_detects_work_without_counter() {
+        let (_watcher_tx, watcher) = crossbeam_channel::unbounded();
+        let (_note_tx, notes) = crossbeam_channel::unbounded();
+        let closed = AtomicBool::new(false);
+        assert_eq!(manager_wait_overdue(&watcher, &notes, &closed), false);
+        // 模擬漏發停止通知：只有旗標變動，兩個工作佇列仍為空。
+        closed.store(true, Ordering::SeqCst);
+        assert_eq!(manager_wait_overdue(&watcher, &notes, &closed), true);
+    }
+}
+
 /// 依序處理已排入的 watcher 事件與通知（呼叫端須持 `pump_lock`）；回傳是否處理過任何事件。
 fn drain_events(
     shared: &Arc<Shared>,
@@ -12445,6 +12484,7 @@ fn drain_events(
 impl Drop for SessionManager {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
+        let _ = self.pump_stop.try_send(());
         self.stop_background_threads();
     }
 }
