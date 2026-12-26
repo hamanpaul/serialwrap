@@ -426,6 +426,10 @@ impl ConsoleTransportFactory for Unconfigured {
 }
 
 impl Clock for Unconfigured {
+    fn subscribe_changes(&self) -> crate::clock::ClockChanges {
+        not_configured(self.0)
+    }
+
     fn wall_unix_us(&self) -> i64 {
         not_configured(self.0)
     }

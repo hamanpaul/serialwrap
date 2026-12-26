@@ -477,10 +477,9 @@ pub trait Clock: Send + Sync {
     fn observe_idle_wait(&self, _name: &'static str, _timeout: Option<Duration>) {}
 
     /// 時鐘離散前進的廣播通知；先訂閱、再檢查期限，避免檢查與等待之間漏喚醒。
-    /// 正式時鐘自然流動、不發此通知；替身每次 advance 都通知所有訂閱者（可合併尚未消費的通知）。
-    fn subscribe_changes(&self) -> crossbeam_channel::Receiver<()> {
-        crossbeam_channel::never()
-    }
+    /// 正式與固定時鐘回永不就緒的 receiver；可前進的替身每次 advance 都通知所有訂閱者（可合併未消費通知）。
+    /// 不提供預設值，避免包裝假時鐘遺漏轉送而靜默變成不會通知的時鐘。
+    fn subscribe_changes(&self) -> crate::clock::ClockChanges;
     fn mono_ns(&self) -> u64;
     fn sleep(&self, d: Duration);
     /// 等到單調時鐘期限或取消；回 `true` 表示期限已到，`false` 表示取消。

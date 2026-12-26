@@ -21,3 +21,11 @@ impl MissedWakeCounter {
         overdue.then(|| self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
     }
 }
+
+/// 時鐘變動訂閱的接收端，讓介面實作者不必另外引用通道 crate。
+pub type ClockChanges = crossbeam_channel::Receiver<()>;
+
+/// 正式或固定時鐘沒有離散前進事件，回永不就緒、也不會斷線的通知來源。
+pub fn never_changes() -> ClockChanges {
+    crossbeam_channel::never()
+}
