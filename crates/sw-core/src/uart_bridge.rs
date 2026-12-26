@@ -11185,6 +11185,15 @@ mod issue264_half_line_tests {
 #[cfg(all(test, feature = "test-fakes"))]
 mod c6_rx_cost {
     use super::*;
+    /// X4：守住整窗掃描入口；只還原產品的 chars().count() 那行也必須紅燈。
+    #[test]
+    fn x4_trim_rejects_full_window_rescan() {
+        let source = include_str!("uart_bridge.rs");
+        let body = source.split("fn trim_to_limit(&mut self) {").nth(1).unwrap()
+            .split("fn push_rx_event").next().unwrap();
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(!compact.contains("self.text.chars().count()"), "X4：截斷不得重掃整窗");
+    }
     #[test]
     fn x4_trim_tracks_unicode_without_rescanning_window() {
         let rx = RxShared::new(131072, 0);

@@ -2280,6 +2280,17 @@ mod c6_health_cost {
         fs.set_dir_writable(Path::new("/c6"), true); append(&w);
         assert!(!sink.current()); assert!(w.health().healthy);
     }
+    /// X2：預算與相容性分開判定；沒有擁有者新裁決時超額必須保持紅燈。
+    #[test]
+    fn x2_append_file_status_query_budget() {
+        let fs = FakeWalFs::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());
+        append(&w);
+        fs.take_query_counts();
+        append(&w);
+        let queries = fs.take_query_counts();
+        assert!(queries.iter().sum::<u64>() <= 2, "X2：每筆最多兩次檔案狀態查詢，實際 {queries:?}");
+    }
     #[test]
     fn x2_next_append_recreates_unlink_and_measures_queries() {
         let fs = FakeWalFs::new();

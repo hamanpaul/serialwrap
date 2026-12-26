@@ -35,3 +35,45 @@ def test_c6_trace_preserves_failure_before_first_marker():
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 7, result.stderr
     assert result.stdout.strip() == "C6_SYSCALLS []"
+
+
+def trace_child(child, *, optimized=False):
+    args = [sys.executable] + (["-O"] if optimized else [])
+    return subprocess.run(args + [str(TRACER), sys.executable, "-c", child],
+                          capture_output=True, text=True, timeout=30)
+
+
+MARKS = "import os\nfor _ in range(4):\n os.write(2,b'C6_TRACE_BEGIN\\n'); os.write(2,b'C6_TRACE_END\\n')\n"
+
+
+def test_c6_trace_delivers_child_sigtrap():
+    # High 1：signal-delivery stop 必須送回受測程式，不能吞掉失敗。
+    result = trace_child(MARKS + "import signal\nsignal.signal(signal.SIGTRAP, lambda *_: os._exit(7))\nos.kill(os.getpid(), signal.SIGTRAP)\n")
+    assert result.returncode == 7, result
+
+
+@pytest.mark.parametrize("child,optimized", [
+    ("pass", True),
+    (MARKS + "os.write(2,b'C6_TRACE_BEGIN\\n')", False),
+    ("import os; os.write(2,b'C6_TRACE_END\\n')", False),
+    ("import os; os.write(2,b'C6_TRACE_BEGIN\\n'); os.write(2,b'C6_TRACE_BEGIN\\n')", False),
+    (MARKS + "os.write(2,b'C6_TRACE_BEGIN\\n'); os.write(2,b'C6_TRACE_END\\n')", False),
+])
+def test_c6_trace_rejects_incomplete_or_invalid_marks(child, optimized):
+    # High 2：標記驗證在 -O 下同樣有效，少段、多段、巢狀與未配對一律失敗。
+    result = trace_child(child, optimized=optimized)
+    assert result.returncode != 0, result
+
+
+def test_c6_trace_counts_worker_threads():
+    # Medium 4：只在 worker 執行的 syscall 也必須算進整段。
+    result = trace_child("""import os, threading
+for _ in range(4):
+ os.write(2,b'C6_TRACE_BEGIN\\n')
+ t = threading.Thread(target=lambda: [os.getppid() for _ in range(3)])
+ t.start(); t.join()
+ os.write(2,b'C6_TRACE_END\\n')
+""")
+    assert result.returncode == 0, result.stderr
+    rows = json.loads(result.stdout.split("C6_SYSCALLS ")[1])
+    assert [row.get("sys_110", 0) for row in rows] == [3] * 4, rows
