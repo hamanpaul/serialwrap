@@ -6,6 +6,11 @@
 
 此外，孤兒 console 的回收 SHALL NOT 僅依賴 RPC 觸發：daemon SHALL 在週期 readiness tick（`reconcile_readiness`）中對每個有 bridge 的 session 主動回收**非當前 interactive owner、非 suspended owner、且無外部 reader（peer 已關）並過 grace** 的 console，使穩態下（無 RPC 進來）孤兒不會無界累積而拖慢 RX fan-out。當前 interactive owner 的拆除 SHALL 交由 `_refresh_interactive_locked` 的 peer-loss grace 處理（見對應 requirement），週期回收 SHALL NOT 觸碰當前 owner 與 suspended owner 的 console。
 
+#### Scenario: dead console peer is detached
+
+- **WHEN** human lease 存在但其 console peer 已關閉（`console_has_external_peer` 為 False）
+- **THEN** 該 console 被 detach、lease 關閉、`interactive_owner` 清為 null
+
 #### Scenario: dead console peer is detached after grace
 
 - **WHEN** human lease 存在，其 console peer 關閉（`console_has_external_peer` 為 False）並**持續超過 `_HUMAN_PEER_GRACE_S`**

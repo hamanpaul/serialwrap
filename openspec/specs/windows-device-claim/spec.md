@@ -1,7 +1,8 @@
 # windows-device-claim Specification
 
 ## Purpose
-TBD - created by archiving change windows-daemon-84. Update Purpose after archive.
+定義 Windows COM 裝置的列舉、穩定識別、藍牙與手動排除，以及可用連接埠自動接管成 passthrough session 的行為。
+
 ## Requirements
 ### Requirement: Windows 原生 COM 列舉
 Windows 上的 device source SHALL 以 registry `HKLM\HARDWARE\DEVICEMAP\SERIALCOMM` 列舉目前存在的 COM 埠，不模擬 `/dev/serial/by-id`。每個 COM 的穩定 key MUST 為 COM 名（如 `COM8`），開埠路徑 MUST 為 `\\.\COMx`。`DeviceWatcher` 的輪詢/diff/threading SHALL 留在平台中立 core，僅 `scan()` 由注入的平台 `DeviceSource` 提供。

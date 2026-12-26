@@ -1,7 +1,8 @@
 # daemon-supervision Specification
 
 ## Purpose
-TBD - created by archiving change install-flow-systemd-pipx. Update Purpose after archive.
+定義 systemd user、systemd system 與 on-demand 的 daemon 監管模式、服務生命週期及 endpoint 解析，避免不受控的重複啟動。
+
 ## Requirements
 ### Requirement: 三種監管模式與單一事實來源
 系統 SHALL 支援 `systemd-user`（預設）、`systemd-system`（`--system`）、`on-demand`（降級）三種監管模式，並以 `config.yaml` 的 `supervision_mode` 為單一事實來源。

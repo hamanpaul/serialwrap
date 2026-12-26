@@ -1,7 +1,8 @@
 # cross-platform-rpc Specification
 
 ## Purpose
-TBD - created by archiving change windows-daemon-84. Update Purpose after archive.
+定義跨平台 RPC transport 與 singleton lock 的後端選擇，讓 POSIX 與 Windows 使用各自的通訊及鎖定方式，並維持既有匯入介面相容。
+
 ## Requirements
 ### Requirement: 平台選擇的 RPC transport 後端
 RPC server SHALL 透過共用 core 介面與依平台選擇的後端提供服務：POSIX MUST 使用 AF_UNIX（`asyncio.start_unix_server`），Windows MUST 使用 TCP loopback（`127.0.0.1`，`asyncio.start_server`）。後端選擇 SHALL 依 `sys.platform`，並可由 `SERIALWRAP_RPC_BACKEND`（`auto`/`posix`/`win`）覆寫。POSIX 後端的行為 MUST 與既有 `JsonRpcUnixServer` 逐位元相同。

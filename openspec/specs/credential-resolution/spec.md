@@ -1,7 +1,8 @@
 # credential-resolution Specification
 
 ## Purpose
-TBD - created by archiving change bcm-agent-operability. Update Purpose after archive.
+定義 session 帳密來源的解析狀態與診斷資訊，包括實際採用的 env_file 路徑；帳密來源已宣告卻無法解析時，避免傳送空帳密並回報明確原因。
+
 ## Requirements
 ### Requirement: 帳密解析 SHALL 回報解析狀態與實際 env_file 路徑
 

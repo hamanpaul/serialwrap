@@ -1,7 +1,8 @@
 # reliability-testpilot-plugin Specification
 
 ## Purpose
-TBD - created by archiving change serialwrap-reliability-plugin. Update Purpose after archive.
+定義 reliability 引擎與 TestPilot plugin 的整合、設定來源、執行策略及結果報告，讓不同前端沿用相同的案例與判定。
+
 ## Requirements
 ### Requirement: plugin 註冊與 dev-only 安裝
 plugin SHALL 以 `reliability/pyproject.toml` 為獨立發行單位（dist 名 `serialwrap-reliability`），宣告 `requires-python=">=3.11"`、`dependencies=["testpilot-core>=1.0,<2.0"]` 與 entry point `[project.entry-points."testpilot.plugins"] serialwrap_reliability = "serialwrap_reliability.plugin:Plugin"`，`api_version` SHALL 為 `"2.0"`。此 dist MUST NOT 進 release wheel、MUST NOT 上傳任何 index；唯一支援的安裝方式為 editable install（`uv pip install --python ~/.local/share/testpilot/.venv/bin/python -e <repo>/reliability`）。主 `pyproject.toml` 與 release wheel MUST 零改動。plugin SHALL 於 editable 環境下以 repo 相對位置（`__file__` 上溯至 repo root 後插入 `sys.path`）import `realhw`，MUST NOT 要求 realhw 被打包。
