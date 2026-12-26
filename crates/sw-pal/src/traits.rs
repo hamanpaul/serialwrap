@@ -472,6 +472,12 @@ pub trait FsRead: Send + Sync {
     /// 不具備完整身分的替身或檔案系統回 None，安全地重新讀取，不能以缺欄位快取。
     fn digest_stamp(&self, _p: &Path) -> Option<DigestStamp> { None }
 
+    /// 內容與讀前、讀後身分來自同一 handle；無此保證的實作不得回傳可快取身分。
+    fn read_stamped(&self, p: &Path, stamp: &mut Option<DigestStamp>) -> PalResult<Vec<u8>> {
+        *stamp = None;
+        self.read(p)
+    }
+
     /// open()+read；Windows 錯誤以 CRT errno 風格（_dosmaperr＋CRT strerror）。
     fn read(&self, p: &Path) -> PalResult<Vec<u8>>;
     /// `os.path.exists`。

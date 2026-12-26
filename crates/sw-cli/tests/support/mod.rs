@@ -191,6 +191,16 @@ impl FsRead for EventFs {
         self.inner.digest_stamp(path)
     }
 
+    fn read_stamped(&self, path: &Path, stamp: &mut Option<sw_pal::traits::DigestStamp>) -> PalResult<Vec<u8>> {
+        if self.read_fault.lock().unwrap().is_some() || self.config_rewrite_on_read.lock().unwrap().is_some() {
+            *stamp = None;
+            return self.read(path);
+        }
+        let result = self.inner.read_stamped(path, stamp);
+        if let Ok(bytes) = &result { self.record_event(format!("fs:read:{}:{}", path.display(), bytes.len())); }
+        result
+    }
+
     fn read(&self, path: &Path) -> PalResult<Vec<u8>> {
         let fault = self
             .read_fault

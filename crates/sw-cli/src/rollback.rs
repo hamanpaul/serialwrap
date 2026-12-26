@@ -2926,15 +2926,9 @@ fn start_and_verify(
         let seconds = if ctx.p.caps.path_flavor == sw_pal::PalPathFlavor::Windows { 10 } else { 3 };
         let mut polls = crate::startup_poll::PollWindow::new(ctx.p.clock.as_ref(), Duration::from_secs(seconds));
         while polls.next(ctx.p.clock.as_ref()) {
-            if let Some(child) = child.as_ref() {
-                if let Some(returncode) = ctx.p.process.poll(child) {
-                    let mut detail = PyDict::new();
-                    detail.insert("pid", PyValue::Int(PyInt::Small(i128::from(child.pid))));
-                    detail.insert("returncode", PyValue::Int(PyInt::Small(i128::from(returncode))));
-                    return Err(OpFailure { code: ErrorCode::DaemonExited.as_str(), phase: "update_start_and_verify", reason: Some("daemon_start_failed"), message: Some("daemon 啟動後立即結束".into()), detail });
-                }
-            }
+            check_spawned_child(ctx, child.as_ref())?;
             if let Some(response) = rpc(ctx, endpoint, "health.ping", 0.5).filter(|response| response.get_truthy("ok")) {
+                check_spawned_child(ctx, child.as_ref())?;
                 ping = Some(response);
                 break;
             }
@@ -3040,6 +3034,8 @@ fn start_and_verify(
         }
     }
     }
+    // Y1/Y6：所有健康與 smoke 查詢完成後，仍須確認本次啟動的子行程存活。
+    check_spawned_child(ctx, child.as_ref())?;
     if should_start && start_if_needed && *mode == SupervisionMode::OnDemand {
         ctx.autostart_lock.take();
     }
@@ -3048,6 +3044,19 @@ fn start_and_verify(
     detail.insert("started", PyValue::Bool(should_start));
     if !should_start { detail.insert("reason", str_value("daemon_was_not_running")); }
     Ok(detail)
+}
+
+#[inline(never)]
+fn check_spawned_child(ctx: &CliCtx<'_>, child: Option<&sw_pal::traits::ChildHandle>) -> Result<(), OpFailure> {
+    if let Some(child) = child {
+        if let Some(returncode) = ctx.p.process.poll(child) {
+            let mut detail = PyDict::new();
+            detail.insert("pid", PyValue::Int(PyInt::Small(i128::from(child.pid))));
+            detail.insert("returncode", PyValue::Int(PyInt::Small(i128::from(returncode))));
+            return Err(OpFailure { code: ErrorCode::DaemonExited.as_str(), phase: "update_start_and_verify", reason: Some("daemon_start_failed"), message: Some("daemon 啟動後立即結束".into()), detail });
+        }
+    }
+    Ok(())
 }
 
 fn revert_after_failure(
@@ -4689,9 +4698,9 @@ fn capture_entries(ctx: &CliCtx<'_>, root: &InstallRoot) -> Result<Vec<EntrySnap
         match ctx.p.fs.read_link(&path).map_err(|error| layout_io(&path, error.py_message))? {
             Some(target) => entries.push(EntrySnapshot::Symlink { name: name.clone(), target: target.to_string_lossy().into_owned() }),
             None if ctx.p.fs.exists(&path) && ctx.p.fs.is_file(&path) => {
-                let content = crate::file_digest::content(ctx.p.fs.as_ref(), &path)
+                let content = crate::file_digest::summary(ctx.p.fs.as_ref(), &path)
                     .map_err(|error| layout_io(&path, error.py_message))?;
-                entries.push(EntrySnapshot::Copy { name: name.clone(), sha256: content.digest.clone(), size: content.bytes.len() as u64 });
+                entries.push(EntrySnapshot::Copy { name: name.clone(), sha256: content.digest.clone(), size: content.size });
             }
             None => entries.push(EntrySnapshot::Absent { name: name.clone() }),
         }

@@ -736,7 +736,7 @@ fn start_daemon_exited() {
 }
 
 #[test]
-fn start_not_ready_posix_three_second_deadline() {
+fn start_not_ready_posix_15_attempts() {
     let t = TestEnv::posix().with_manifest_launcher().with_process();
     let (rc, out, err) = t.run(&["daemon", "start"]);
     assert_eq!(rc, 2);
@@ -755,7 +755,7 @@ fn start_not_ready_posix_three_second_deadline() {
 }
 
 #[test]
-fn start_not_ready_windows_ten_second_deadline() {
+fn start_not_ready_windows_50_attempts() {
     let t = TestEnv::windows().with_manifest_launcher().with_process();
     let (rc, out, _) = t.run(&["daemon", "start"]);
     assert_eq!(rc, 2);

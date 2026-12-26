@@ -169,7 +169,7 @@ fn y2_y6_recovery_hashes_unchanged_config_snapshot_once() {
 fn y1_child_exiting_during_health_is_never_ready() {
     for windows in [false, true] {
         let t = if windows { TestEnv::windows() } else { TestEnv::posix() };
-        let endpoint = t.default_socket();
+        let endpoint = if windows { TestEnv::win_endpoint().to_string() } else { t.default_socket() };
         let t = t.with_manifest_launcher().with_process()
             .with_rpc_after_spawn(&endpoint, &["health.ping", "health.status"]);
         // 第一次 poll 存活，健康查詢期間因 singleton lock 衝突退出。
@@ -179,7 +179,7 @@ fn y1_child_exiting_during_health_is_never_ready() {
         let j = json(&out);
         assert_eq!(s(&j, "error_code"), "DAEMON_EXITED");
         assert_eq!(j["returncode"], 7);
-        assert_eq!(err, "serialwrap: daemon start failed: DAEMON_EXITED\n");
+        assert_eq!(err, if windows { "serialwrap: daemon start failed: DAEMON_EXITED\r\n" } else { "serialwrap: daemon start failed: DAEMON_EXITED\n" });
         assert!(t.clock().sleeps_s().is_empty());
     }
 }

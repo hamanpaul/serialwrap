@@ -82,6 +82,9 @@ impl FsRead for RealFs {
     fn digest_stamp(&self, path: &Path) -> Option<crate::traits::DigestStamp> {
         crate::fs_ops::native_digest_stamp(path)
     }
+    fn read_stamped(&self, p: &Path, stamp: &mut Option<crate::traits::DigestStamp>) -> PalResult<Vec<u8>> {
+        crate::fs_ops::native_read_stamped(p, stamp).map_err(io_error)
+    }
     fn read(&self, p: &Path) -> PalResult<Vec<u8>> {
         std::fs::read(p).map_err(io_error)
     }

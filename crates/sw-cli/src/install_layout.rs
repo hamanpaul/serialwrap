@@ -924,6 +924,8 @@ pub fn verify_bundle_with_warnings(
     }
 
     if let Some(component) = m.com0com() {
+        // 彙總先讀取確實需要的原文，後續單檔驗證只重用摘要；錯誤輸出順序不變。
+        let component_digest = com0com_digest(ctx, dir, &component);
         check_file_digest(
             ctx,
             dir,
@@ -934,7 +936,7 @@ pub fn verify_bundle_with_warnings(
             "components.com0com.helper.sha256",
             &mut diffs,
         );
-        match com0com_digest(ctx, dir, &component) {
+        match component_digest {
             Ok(actual) if actual == component.sha256 => {}
             Ok(actual) => add_pairing_diff(
                 &mut diffs,
@@ -1058,6 +1060,8 @@ fn verify_retired_bundle_with_warnings(
     }
 
     if let Some(component) = m.com0com() {
+        // 彙總先讀取確實需要的原文，後續單檔驗證只重用摘要；錯誤輸出順序不變。
+        let component_digest = com0com_digest(ctx, dir, &component);
         check_file_digest(
             ctx,
             dir,
@@ -1068,7 +1072,7 @@ fn verify_retired_bundle_with_warnings(
             "components.com0com.helper.sha256",
             &mut diffs,
         );
-        match com0com_digest(ctx, dir, &component) {
+        match component_digest {
             Ok(actual) if actual == component.sha256 => {}
             Ok(actual) | Err(actual) => add_pairing_diff(
                 &mut diffs,
