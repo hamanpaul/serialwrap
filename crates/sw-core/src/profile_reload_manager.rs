@@ -142,7 +142,8 @@ impl SessionManager {
                 conflicts.push(conflict(profile.com.clone(), "重複宣告同一裝置的不同名稱"));
             }
         }
-        for (device, pin) in &shared.model_snapshot().profile_pins {
+        let model = shared.model_snapshot();
+        for (device, pin) in &model.profile_pins {
             if inner.session_by_id(device).is_some()
                 && !next.load.templates.iter().any(|t| &t.profile_name == pin)
             {
@@ -172,15 +173,29 @@ impl SessionManager {
                 *com == &p.com || same_device_claim(&inner, device, &p.device_by_id)
             }).collect();
             for (device, com) in &reserved {
-                conflicts.push(conflict(format!("pending:{com}:{device}"), "新 target 的 COM 或裝置已由動態偵測預配"));
+                conflicts.push(conflict(format!("pending:{com}:{device}"), "新 target 的 COM 或裝置已由動態偵測預配；請選擇未預配的 COM／裝置，或重啟 daemon 讓新 target 生效"));
             }
-            if holders.is_empty() && reserved.is_empty() {
+            let online = inner.devices.iter().any(|(key, info)| {
+                scan_names(key, info).contains(&p.device_by_id.as_str())
+            });
+            if online {
+                conflicts.push(conflict(p.com.clone(),
+                    "新 target 的裝置已在線；請改用 session pin＋session clear 套用 template，或重啟 daemon 讓新 target 生效"));
+            }
+            let alias_taken = model.aliases.contains_key(&p.alias)
+                || inner.sessions.values().any(|e| e.profile.alias == p.alias)
+                || next.load.profiles.iter().any(|other| other.com != p.com && other.alias == p.alias);
+            if alias_taken {
+                conflicts.push(conflict(p.com.clone(),
+                    "新 target 的 alias 已有指派（含離線持久化指派）；請選擇未指派的 alias 或明確解除既有指派後重讀"));
+            }
+            if holders.is_empty() && reserved.is_empty() && !online && !alias_taken {
                 additions.push(p.clone());
             } else {
                 for holder in holders {
                     conflicts.push(conflict(
                         holder.sid.clone(),
-                        "新 target 的 COM 或裝置已有 owner",
+                        "新 target 的 COM 或裝置已有 owner；請選擇未占用的 COM／裝置，或重啟 daemon 讓新 target 生效",
                     ));
                 }
             }
@@ -207,9 +222,6 @@ impl SessionManager {
         }
         let mut created = Vec::new();
         for profile in additions {
-            let presence = inner.devices.iter()
-                .find(|(key, info)| scan_names(key, info).contains(&profile.device_by_id.as_str()))
-                .map(|(_, info)| (profile.device_by_id.clone(), info.real_path.clone()));
             match shared.create_session_locked(
                 &mut inner,
                 profile,
@@ -222,10 +234,6 @@ impl SessionManager {
                 None,
             ) {
                 Some(sid) => {
-                    // 只提供同一掃描快照的 presence，不送 DeviceAttached，不啟動開埠。
-                    if let Some((by_id, real_path)) = presence {
-                        let _ = inner.sessions[&sid].actor.control.send(ControlEvent::DevicePresent { by_id, real_path });
-                    }
                     created.push(sid);
                 }
                 None => {

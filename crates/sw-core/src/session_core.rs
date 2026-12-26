@@ -1087,6 +1087,8 @@ struct PendingAttach {
     previous_state: SessionState,
     /// `session.attach`（true）或 `device.attach`（false）；開埠 gate 拒絕時依 Python 各自的回應收尾。
     session_attach: bool,
+    /// M2：catalog 世代重試沿用原請求的 holder 預查（force=false）。
+    precheck_holders: bool,
     /// S2-PAR-wp510r R5（P8-3786805-1）：呼叫者原 selector（`None`＝以 COM 回顯）。
     selector: Option<String>,
     /// S2-PAR-wp510r R5（設計 §3.1.3 `mode: PlaceholderRaw`）：OD-63 佔位的 W1 進度；`None`＝一般開埠（`Normal`）。
@@ -5030,6 +5032,7 @@ impl SessionCore {
             reply,
             previous_state,
             session_attach,
+            precheck_holders: !force,
             selector,
             placeholder,
         });
@@ -5545,7 +5548,9 @@ impl SessionCore {
         vec![Effect::OpenBridge {
             dev: DevicePath(real_path.to_string()),
             cfg: self.serial_config(),
-            precheck_holders: false,
+            precheck_holders: self.pending_attach.as_ref()
+                .filter(|p| p.by_id == by_id && p.real_path == real_path)
+                .is_some_and(|p| p.precheck_holders),
             password_regex: self.password_regex.clone(),
             unlock_env: self.profile.template.console_unlock_env.clone(),
         }]

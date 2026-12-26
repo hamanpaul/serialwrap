@@ -13,9 +13,9 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 ## 重讀 profile（Rust 0.5.3，issue 182）
 
 修改啟動時 profile-dir 內的 YAML 後執行 `serialwrap daemon reload`，再以 `serialwrap daemon status` 的 `profile_generation`、`profile_loaded_at` 與 `profile_refs`（路徑、mtime_ns、SHA-256 digest）確認載入版本。`config.yaml` 不在範圍，修改監管／socket 等設定仍須依原程序處理。
-新 target 的 YAML alias 與 session 同時可見，已掃描到的裝置可立即明確 attach；動態 COM 預配也受 owner 衝突保護。離線手動 attach 先取新世代 UART，fallback clear 後的 self-test 使用新 template 清單。
+新 target 的 YAML alias 在 reload 返回前可見；只支援板子尚未插上的情況，動態 COM 預配也受 owner 衝突保護。離線手動 attach 先取新世代 UART，fallback clear 後的 self-test 使用新 template 清單。
 
-reload 不斷線、不送 UART TX，保留 human console、lease、capture 與背景命令。新設定在所選 session 下一次 clear 或無連線的 attach／recover 才套用；clear 會中斷該 session，請按目標逐一操作。fallback 重偵測、pin 同名也更新、detected／sticky 保留；YAML target 保留 COM／裝置 owner。新 target 為 DETACHED，不會自動開埠。
+reload 不斷線、不送 UART TX，保留 human console、lease、capture 與背景命令。新設定在所選 session 下一次 clear 或無連線的 attach／recover 才套用；clear 會中斷該 session，請按目標逐一操作。fallback 重偵測、pin 同名也更新、detected／sticky 保留；YAML target 保留 COM／裝置 owner。主要用途是不斷線套用 template 修改。新 target 只在板子尚未插上、裝置（含已知別名與實體路徑）及 COM 均無 session／動態預配占用，且 alias 未指派（含離線持久化指派）時接受；只建 DETACHED，不送 presence，日後插入走既有熱插路徑。任一衝突整批回 `PROFILE_RELOAD_CONFLICT`，設定不變。在線板請用 `session pin`＋`session clear` 套用 template，或重啟 daemon 讓新增 target 生效；這些操作會中斷相應連線。同名 fallback 命中也會更新內容與來源，重試保留 holder 預查與 force。一次新增多筆 target 時，`alias.list` 在交換期間可能短暫只看到部分新 alias（已知 Low 限制）。
 
 `PROFILE_RELOAD_INVALID`：依 file／reason 修正檔案後重試；`PROFILE_RELOAD_CONFLICT`：依 conflicts 的 session／files 排除 owner、重複宣告或上限衝突。兩者均保留舊 catalog。舊 daemon 回 `METHOD_NOT_FOUND` 時 CLI 提示升級並 exit 2，不會代為重啟。
 

@@ -731,9 +731,9 @@ fn l1_named_profile_sequence_roundtrips_startup_and_reload() {
     assert_eq!(candidate.refs, initial.refs);
 }
 
-/// V053-4b3c7eb-4，L5：裝置已掃到、沒有 template 時，reload 不開埠但明確 attach 立即可用。
+/// M1 取代 L5 在線新增：裝置已掃到時整批拒絕，不建立 presence 或開埠。
 #[test]
-fn l5_new_online_target_attaches_before_next_device_event() {
+fn l5_new_online_target_is_rejected_without_open() {
     let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
     let dev = serial.add_device(REAL_A);
     install_shell_replies(&dev);
@@ -751,13 +751,11 @@ fn l5_new_online_target_attaches_before_next_device_event() {
     r.settle();
     assert!(r.mgr.list_sessions().is_empty());
     *source.0.lock().unwrap() = yaml(10, "").replace(&target_line("COM1", BY_ID_B), "");
-    assert_ok(&reload(&r));
+    let reply = reload(&r);
+    assert_eq!(reply.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"), "{reply:?}");
     r.settle();
     assert_eq!(dev.open_attempts(), 0);
-    assert_eq!(r.session("COM0").unwrap().get("state").and_then(PyValue::as_str), Some("DETACHED"));
-    assert_ok(&r.call("session.attach", r#"{"selector":"COM0"}"#));
-    r.settle();
-    assert_eq!(dev.open_count(), 1);
+    assert!(r.mgr.list_sessions().is_empty());
 }
 
 /// V053-4b3c7eb-5，L5／L6：首次 attach 前，session.list 與 alias.list 必須同時可見 YAML alias。
@@ -977,14 +975,47 @@ fn m3_same_name_fallback_hit_rematerializes_source_and_contents() {
     r.mgr.set_profile_source(source.clone(), source.read().unwrap());
     *source.0.lock().unwrap() = "profiles:\n  board:\n    platform: shell\n    prompt_regex: 'root@t:.*# '\n    ready_probe: 'echo __READY__${nonce}'\n    timeout_s: 31\n".into();
     assert_ok(&reload(&r));
+    // 初次偵測的換行不可提前消耗下一次偵測的一次性回覆。
+    dev.take_tx();
     install_shell_replies(&dev);
+    // 偵測與後續登入各自會送換行，DUT 都須回 prompt。
+    dev.on_tx_match(r"^$", Box::new(|_| b"root@t:/# ".to_vec()));
     assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
     assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
     r.settle();
     let row = r.session("COM0").unwrap();
     assert_eq!(row.get("profile_source").and_then(PyValue::as_str), Some("detected"), "{row:?}");
-    assert_eq!(row.get("state").and_then(PyValue::as_str), Some("READY"), "shell 必須執行登入與 ready probe");
+    r.wait_state("COM0", "READY");
+    assert_eq!(r.session("COM0").unwrap().get("state").and_then(PyValue::as_str), Some("READY"), "shell 必須執行登入與 ready probe");
     let profile = r.mgr.profile_for_test("board:COM0").unwrap();
     assert_eq!(profile.template.platform, "shell");
     assert_eq!(profile.template.timeout_s, 31.0);
+}
+
+/// M1：接受離線 target 後仍由既有熱插路徑接回，不需要 reload 傳 presence。
+#[test]
+fn m1_offline_target_attaches_only_on_later_hotplug() {
+    let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
+    let dev = serial.add_device(REAL_A);
+    install_shell_replies(&dev);
+    let r = ServiceRig::build_with_serial_backend(RigSpec {
+        yaml: "profiles: {}\n".into(), devices: Vec::new(), explicit_target_count: 0,
+        allowlist: None, wait_ready: Vec::new(),
+    }, Some(serial));
+    let source = Arc::new(Source(Mutex::new("profiles: {}\n".into())));
+    r.mgr.set_profile_source(source.clone(), source.read().unwrap());
+    *source.0.lock().unwrap() = yaml(23, "").replace(&target_line("COM1", BY_ID_B), "");
+    assert_ok(&reload(&r));
+    r.settle();
+    assert_eq!(r.session("COM0").unwrap().get("state").and_then(PyValue::as_str), Some("DETACHED"));
+    assert_eq!(dev.open_attempts(), 0);
+    assert!(dev.tx_since(0).is_empty());
+    r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
+    })]);
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
+    assert_eq!(r.session("COM0").unwrap().get("state").and_then(PyValue::as_str), Some("READY"));
+    assert_eq!(dev.open_count(), 1);
+    assert_eq!(r.mgr.profile_for_test("t:COM0").unwrap().template.timeout_s, 23.0);
 }

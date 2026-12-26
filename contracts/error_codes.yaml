@@ -849,6 +849,7 @@ codes:
     behavior_change: ["SC-35"]
     sources: ["sw_core/service.py:628"]
   - code: PROFILE_RELOAD_CONFLICT
+    rust_only: true
     status: IMPLEMENTED
     reachable: true
     scope: {interfaces: [rpc], methods: ["daemon.reload"], platforms: [posix, windows]}
@@ -863,6 +864,7 @@ codes:
     sources: ["crates/sw-core/src/profile_reload_manager.rs:178"]
 
   - code: PROFILE_RELOAD_INVALID
+    rust_only: true
     status: IMPLEMENTED
     reachable: true
     scope: {interfaces: [rpc], methods: ["daemon.reload"], platforms: [posix, windows]}

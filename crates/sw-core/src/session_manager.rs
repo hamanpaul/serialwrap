@@ -5559,14 +5559,25 @@ impl Shared {
         }
         let mut sid_now = sid.to_string();
         if let Some(t) = detected {
-            if t.profile_name != cur_name {
-                if let Some(new_sid) = self.rematerialize(sid, &t, "detected", catalog.generation, None) {
-                    sid_now = new_sid;
+            // M3：命中看來源、內容及世代；同名 fallback 命中也必須完成重物化。
+            let needs_materialize = lock(&self.inner).sessions.get(sid).is_some_and(|e| {
+                e.profile_source != "detected" || e.profile.template != t
+                    || e.io.profile_generation.load(Ordering::SeqCst) != catalog.generation
+            });
+            if needs_materialize {
+                match self.rematerialize(sid, &t, "detected", catalog.generation, None) {
+                    Some(new_sid) => sid_now = new_sid,
+                    None => {
+                        self.abort_external_attach(sid, by_id, token, Some(parts));
+                        return;
+                    }
                 }
             }
+            self.mark_profile_generation(&sid_now, catalog.generation);
+        } else {
+            // 未命中才保留 fallback；與命中但重物化失敗的路徑分開。
+            self.mark_profile_generation(sid, catalog.generation);
         }
-        // 偵測未命中仍沿用 fallback profile，但它已完成本世代的再解析。
-        self.mark_profile_generation(&sid_now, catalog.generation);
         // 第 3 步：鎖內存回 `Held{Session}`，以不變的 ActorId 寫入 owner，再 `try_send CustodyOffer`；送不出去（Full）
         // 由 actor 的 `CustodyPoll` 補收，actor 已結束（Disconnected）就由此關閉並結算（設計 §3.1.5）。Python 再偵測不寫
         // sticky（`_maybe_persist_sticky` 只在動態 attach；審查 F65）。
