@@ -400,8 +400,13 @@ mod unit_tests {
             "boom: 'a\\'b\"c\\\\d\\n\\r\\t\\x01\\x7f'"
         );
         let non_os = map_file_error(std::io::Error::other("synthetic"));
-        assert_eq!(non_os.kind, PalErrorKind::Io);
-        assert_eq!(non_os.os_code, None);
+        // Windows 沿用 Python 的對應：沒有系統錯誤碼的檔案錯誤一律回 EACCES。
+        let expected = if cfg!(windows) {
+            (PalErrorKind::PermissionDenied, Some(13))
+        } else {
+            (PalErrorKind::Io, None)
+        };
+        assert_eq!((non_os.kind, non_os.os_code), expected);
     }
 
     #[test]

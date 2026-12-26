@@ -2655,8 +2655,11 @@ mod tests {
             normalize_path(PathFlavor::Windows, "C:/Mix/Sub/../A", &win_snap, &NoTestHome),
             r"c:\mix\a"
         );
-        let rel_norm = normalize_path(PathFlavor::Posix, "rel/sub/..", &EnvSnapshot::from_pairs(vec![]), &NoTestHome);
-        assert!(rel_norm.starts_with('/') && rel_norm.ends_with("/rel"));
+        // 相對路徑接的是本行程目前目錄；POSIX 寫法只在 POSIX 主機上有意義。
+        if std::path::MAIN_SEPARATOR == '/' {
+            let rel_norm = normalize_path(PathFlavor::Posix, "rel/sub/..", &EnvSnapshot::from_pairs(vec![]), &NoTestHome);
+            assert!(rel_norm.starts_with('/') && rel_norm.ends_with("/rel"));
+        }
 
         // resolve_allowlist_with_caps：只有逗號的 env allowlist 視為空 → none。
         let comma_env = FakeSysEnv::builder()
@@ -2855,22 +2858,25 @@ mod tests {
         assert_eq!(inner.stop_after.load(Ordering::SeqCst), 1);
 
         // write_endpoint 在 system fallback 複製失敗（無法固化 wal_dir）時非致命回返且不寫 user config。
-        let sys_rel_wal = tmp.path().join("sys-rel-wal.yaml");
-        std::fs::write(&sys_rel_wal, b"wal_dir: 'D:rel\\wal'\n").unwrap();
-        let user_cfg_dir = tmp.path().join("win-user-cfg");
-        let env_win_ep = FakeSysEnv::builder()
-            .var("SERIALWRAP_CONFIG_DIR", user_cfg_dir.to_string_lossy().as_ref())
-            .build();
-        let p_win_ep = platform()
-            .caps(sw_pal::fakes::windows_caps())
-            .env(env_win_ep)
-            .fs(FaultFs::wrap(real_fs()))
-            .build();
-        let snap_win_ep = snapshot_of(&p_win_ep.caps, p_win_ep.env.vars());
-        let mut paths_win_ep = resolve_paths(&p_win_ep).unwrap();
-        paths_win_ep.system_config_path = sys_rel_wal.to_string_lossy().into_owned();
-        write_endpoint(&snap_win_ep, &paths_win_ep, &p_win_ep, "tcp://127.0.0.1:48700");
-        assert!(!user_cfg_dir.join("config.yaml").exists());
+        // `D:rel` 在真正的 Windows 上可由系統解析成絕對路徑，因此這個失敗只在其他主機上成立。
+        if std::path::MAIN_SEPARATOR == '/' {
+            let sys_rel_wal = tmp.path().join("sys-rel-wal.yaml");
+            std::fs::write(&sys_rel_wal, b"wal_dir: 'D:rel\\wal'\n").unwrap();
+            let user_cfg_dir = tmp.path().join("win-user-cfg");
+            let env_win_ep = FakeSysEnv::builder()
+                .var("SERIALWRAP_CONFIG_DIR", user_cfg_dir.to_string_lossy().as_ref())
+                .build();
+            let p_win_ep = platform()
+                .caps(sw_pal::fakes::windows_caps())
+                .env(env_win_ep)
+                .fs(FaultFs::wrap(real_fs()))
+                .build();
+            let snap_win_ep = snapshot_of(&p_win_ep.caps, p_win_ep.env.vars());
+            let mut paths_win_ep = resolve_paths(&p_win_ep).unwrap();
+            paths_win_ep.system_config_path = sys_rel_wal.to_string_lossy().into_owned();
+            write_endpoint(&snap_win_ep, &paths_win_ep, &p_win_ep, "tcp://127.0.0.1:48700");
+            assert!(!user_cfg_dir.join("config.yaml").exists());
+        }
 
         // write_endpoint 在 mkdirs 失敗時非致命回返、不 panic。
         let fs_mk = FaultFs::wrap(real_fs());
