@@ -357,6 +357,7 @@ fn reboot_to_uboot(mode: &str) {
 /// rx_chunk 的 `Armed` 分支（一律 DF-20）或 `resume_after_boot_lease` 的 bootloader 收斂也紅（兩條皆實測）。
 #[test]
 fn i325_daemon_async_reboot_to_uboot_prompt() {
+    if !require_posix_pty("i325_daemon_async_reboot_to_uboot_prompt") { return; }
     reboot_to_uboot("async");
 }
 
@@ -364,5 +365,6 @@ fn i325_daemon_async_reboot_to_uboot_prompt() {
 /// `Armed` 分支或 `resume_after_boot_lease` 的 bootloader 收斂也紅。
 #[test]
 fn i325_daemon_sync_reboot_to_uboot_prompt() {
+    if !require_posix_pty("i325_daemon_sync_reboot_to_uboot_prompt") { return; }
     reboot_to_uboot("sync");
 }

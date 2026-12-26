@@ -37,6 +37,57 @@ fn tsv_rows(text: &str) -> Vec<(&str, char)> {
         .collect()
 }
 
+/// 插樁時保留每個壓縮塊首尾、推導名稱區間首尾與固定種子樣本；一般執行仍逐名窮舉。
+fn coverage_rows<'a>(rows: &[(&'a str, char)]) -> Vec<(&'a str, char)> {
+    select_coverage_rows(rows, std::env::var("SW_COVERAGE_INSTRUMENTED").as_deref() == Ok("1"))
+}
+
+fn select_coverage_rows<'a>(rows: &[(&'a str, char)], instrumented: bool) -> Vec<(&'a str, char)> {
+    if !instrumented {
+        return rows.to_vec();
+    }
+    let mut selected = std::collections::BTreeSet::new();
+    let first: Vec<&str> = std::str::from_utf8(super::unicode_names::NAME_DATA.first_names)
+        .expect("名稱索引為 ASCII").lines().collect();
+    for name in first {
+        let index = rows.binary_search_by_key(&name, |(name, _)| *name).expect("塊首位於 TSV");
+        selected.insert(index);
+        if index > 0 { selected.insert(index - 1); }
+    }
+    selected.extend([0, rows.len() - 1]);
+    for (index, (name, ch)) in rows.iter().enumerate() {
+        let cp = *ch as u32;
+        if name.starts_with("CJK UNIFIED IDEOGRAPH-") &&
+            super::unicode_names::CJK_UNIFIED_RANGES.iter().any(|&(a,b)| cp == a || cp == b)
+            || name.starts_with("HANGUL SYLLABLE ") &&
+                ((cp - 0xac00) % 28 <= 1 || cp < 0xac00 + 28 || cp == 0xd7a3)
+        { selected.insert(index); }
+    }
+    let mut rng = Rng(0x5eed_c053);
+    for _ in 0..256 { selected.insert(rng.below(rows.len())); }
+    eprintln!("SW_COVERAGE_INSTRUMENTED: Unicode 名稱抽樣 {} / {}", selected.len(), rows.len());
+    selected.into_iter().map(|i| rows[i]).collect()
+}
+
+#[test]
+fn coverage_sample_is_stable_and_keeps_all_index_and_algorithm_boundaries() {
+    let text = tsv_text(); let rows = tsv_rows(&text);
+    let sampled = select_coverage_rows(&rows, true);
+    assert_eq!(sampled, select_coverage_rows(&rows, true));
+    assert_eq!(select_coverage_rows(&rows, false), rows);
+    assert!(sampled.len() < rows.len() / 10);
+    let names: HashSet<_> = sampled.iter().map(|(name, _)| *name).collect();
+    for name in std::str::from_utf8(super::unicode_names::NAME_DATA.first_names).unwrap().lines() {
+        let index = rows.binary_search_by_key(&name, |(name, _)| *name).unwrap();
+        assert!(names.contains(name));
+        if index > 0 { assert!(names.contains(rows[index-1].0)); }
+    }
+    let codepoints: HashSet<_> = sampled.iter().map(|(_, ch)| *ch as u32).collect();
+    for &(start, end) in super::unicode_names::CJK_UNIFIED_RANGES { assert!(codepoints.contains(&start)); assert!(codepoints.contains(&end)); }
+    for cp in 0xac00..0xac00+28 { assert!(codepoints.contains(&cp)); }
+    assert!(codepoints.contains(&0xd7a3));
+}
+
 /// 固定種子的 xorshift64*，讓拒收測試每次產生同一組名稱（可重現）。
 struct Rng(u64);
 
@@ -96,7 +147,8 @@ fn every_tsv_name_resolves_to_its_codepoint() {
     let text = tsv_text();
     let rows = tsv_rows(&text);
     assert_eq!(rows.len(), 143_514, "名稱表列數");
-    let mismatches: Vec<String> = rows
+    let sampled = coverage_rows(&rows);
+    let mismatches: Vec<String> = sampled
         .iter()
         .filter(|(name, expected)| unicode_name(name) != Some(*expected))
         .take(20)
@@ -120,7 +172,7 @@ fn ascii_case_is_folded_like_the_current_table() {
     let text = tsv_text();
     let mut rng = Rng(0x5eed_0001);
     // 先依原種子決定性產生與單執行緒完全相同的測試對，再平行驗證每一筆。
-    let cases: Vec<(String, String, char)> = tsv_rows(&text)
+    let cases: Vec<(String, String, char)> = coverage_rows(&tsv_rows(&text))
         .into_iter()
         .map(|(name, expected)| {
             let lower = name.to_ascii_lowercase();
@@ -200,7 +252,7 @@ fn whitespace_and_underscore_variants_are_rejected() {
     let text = tsv_text();
     let rows = tsv_rows(&text);
     let known: HashSet<&str> = rows.iter().map(|(name, _)| *name).collect();
-    for_each_chunk_parallel(&rows, |chunk| {
+    for_each_chunk_parallel(&coverage_rows(&rows), |chunk| {
         for (name, _) in chunk {
             let mut variants = vec![
                 format!(" {name}"),
@@ -250,8 +302,9 @@ fn random_names_are_rejected() {
         .map(|(name, _)| name.to_string())
         .collect();
     let mut rng = Rng(0x5eed_0002);
-    let mut probes = Vec::with_capacity(200_000);
-    while probes.len() < 200_000 {
+    let count = if std::env::var("SW_COVERAGE_INSTRUMENTED").as_deref() == Ok("1") { 512 } else { 200_000 };
+    let mut probes = Vec::with_capacity(count);
+    while probes.len() < count {
         let length = 1 + rng.below(48);
         let name: String = (0..length)
             .map(|_| NAME_ALPHABET[rng.below(NAME_ALPHABET.len())] as char)
@@ -276,7 +329,8 @@ fn single_character_edits_are_rejected() {
     let known: HashSet<&str> = rows.iter().map(|(name, _)| *name).collect();
     let mut rng = Rng(0x5eed_0003);
     let mut probes: Vec<(&str, String)> = Vec::with_capacity(rows.len() * 3);
-    for (name, _) in &rows {
+    let sampled = coverage_rows(&rows);
+    for (name, _) in &sampled {
         let bytes = name.as_bytes();
         let position = rng.below(bytes.len());
         let mut index = rng.below(NAME_ALPHABET.len());
@@ -300,7 +354,8 @@ fn single_character_edits_are_rejected() {
             probes.push((*name, edited));
         }
     }
-    assert!(probes.len() > 400_000, "實際檢查的變造名稱太少：{}", probes.len());
+    let minimum = if sampled.len() == rows.len() { 400_000 } else { sampled.len() };
+    assert!(probes.len() > minimum, "實際檢查的變造名稱太少：{}", probes.len());
     for_each_chunk_parallel(&probes, |chunk| {
         for (name, edited) in chunk {
             assert_eq!(unicode_name(edited), None, "{name} → {edited:?}");
