@@ -1288,7 +1288,9 @@ targets:
 
 Rust CLI 在 systemd `service stop`／`restart` 失敗及其 `daemon stop` 轉送路徑、既有 Windows 停止等待逾時、on-demand restart 的既有退出等待逾時，附加選填 `stop_diagnostics` 陣列。每項含 `pid`、`status`（`observed`／`stopped`／`unavailable`）、`state`、`wchan`、`sigkill_sent`、`unavailable` 原因及 `message`。未知值為 null，不猜測。讀 `/proc/<pid>/status` 與 `wchan`，結尾再確認 status；途中消失或 Z／X 視為已停止。這是診斷快照，原失敗回應與結束碼仍保留，不把監管停止失敗改成成功。
 
-`sigkill_sent=true` 僅表示 SigPnd 或 ShdPnd 存在 SIGKILL 位元；否則為 null（未知），不是 false。沒有讀取 journal、沒有永久訊號歷史，也不因 unit 設有 SendSIGKILL 就推定實際已送出。wchan 為 0、權限不足、proc 不可用及原生 Windows 均明確降級；不增加依賴、重試、等待或 kill。停止前只讀 proc 命令列，擷取 endpoint 相符的 PID，避免退出中 cmdline 清空而遺失身分；停止後才讀狀態診斷。不另查 systemd MainPID、不增加命令逾時；無法正向辨識目標 PID（含沒有明示 socket 的命令列）時回 unavailable，不拿其他 daemon 猜測。
+`sigkill_sent=true` 僅表示 SigPnd 或 ShdPnd 存在 SIGKILL 位元；否則為 null（未知），不是 false。沒有讀取 journal、沒有永久訊號歷史，也不因 unit 設有 SendSIGKILL 就推定實際已送出。wchan 為 0、權限不足、proc 不可用及原生 Windows 均明確降級；不增加依賴、重試、等待或 kill。systemd 停止前以 proc 命令列確認 daemon，再從 cgroup 的葉節點 `serialwrap.service` 與所選 system／目前使用者的 user manager 範圍辨識目標；無參數 ExecStart 也適用，不以 CLI 的 `--socket` 選取另一個 daemon。只接受 v2 或 v1 的 systemd 階層；無法證明 unit／scope 歸屬時回 unavailable。不另查 systemd MainPID、不增加命令逾時。
+
+停止前保留 PID 與 stat 的 `start_ticks`；systemd 停止後及 on-demand restart 逾時的快照前後都核對世代。PID 被重用表示原行程已停止，不讀新行程的 D state 作為舊 daemon 證據；世代缺失、權限不足或格式無法解析時明確降級。快照不是核心原子快照，不保證診斷完成後行程狀態仍相同。
 
 `doctor` 的 `single_daemon` 將 D 且 pending SIGKILL 的殘留獨立列出，不將它算入一般多開。退出中的 Rust daemon 即使 cmdline 已清空，comm 仍為 serialwrapd 時也能辨識。只有 D、沒有 pending SIGKILL 不足以宣稱停不掉；名稱已不可辨識的舊 Python 行程可能無法發現。on-demand `daemon stop` 沿用 Python 基線，只回停止 RPC、不等待 PID 消失，故無新增退出診斷時點。
 
