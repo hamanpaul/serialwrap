@@ -182,15 +182,13 @@ fn read_snapshot(
             let sw_proto::yaml11::YValue::Map(map) = document else {
                 return Err(ReloadError::invalid(path, "YAML 根節點必須為 mapping"));
             };
-            for key in ["profiles", "defaults"] {
-                if map.get_str(key).is_some_and(|v| {
-                    !matches!(
-                        v,
-                        sw_proto::yaml11::YValue::Map(_) | sw_proto::yaml11::YValue::Null
-                    )
-                }) {
-                    return Err(ReloadError::invalid(&path, format!("{key} 必須為 mapping")));
-                }
+            use sw_proto::yaml11::YValue;
+            if map.get_str("defaults").is_some_and(|v| !matches!(v, YValue::Map(_) | YValue::Null)) {
+                return Err(ReloadError::invalid(&path, "defaults 必須為 mapping"));
+            }
+            // 沿用啟動 loader 的 mapping／具名序列形式；defaults 的限制獨立驗證。
+            if map.get_str("profiles").is_some_and(|v| !matches!(v, YValue::Map(_) | YValue::Seq(_) | YValue::Null)) {
+                return Err(ReloadError::invalid(&path, "profiles 必須為 mapping 或具名清單"));
             }
             let expected_targets = match map.get_str("targets") {
                 None | Some(sw_proto::yaml11::YValue::Null) => 0,

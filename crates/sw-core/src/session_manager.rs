@@ -5414,6 +5414,11 @@ impl Shared {
             self.send_attached(by_id);
             return;
         }
+        // 只有這次離線套用更新 self-test 的建議快照；reload 不觸碰現有連線。
+        let updated = self.request(sid, SessionRequest::SetSuggestionTemplates {
+            templates: Arc::new(catalog.load.templates.clone()),
+        }, QUERY_TIMEOUT);
+        if !updated.as_ref().is_ok_and(is_ok) { return; }
         let (source, cur_name) = {
             let inner = lock(&self.inner);
             match inner.sessions.get(sid) {
@@ -5438,7 +5443,7 @@ impl Shared {
             }
             self.mark_profile_generation(sid, catalog.generation);
             // BC-34 H6：開埠前改用宣告值；未受理時照目前名稱接上，override 留到下一次。
-            let switched = (!op.cancelled.load(Ordering::SeqCst))
+            let switched = (!op.cancelled.load(Ordering::SeqCst) && !op.catalog_retry.load(Ordering::SeqCst))
                 .then(|| self.switch_to_declared(sid))
                 .flatten();
             self.send_attached(switched.as_deref().unwrap_or(by_id));
@@ -5560,6 +5565,8 @@ impl Shared {
                 }
             }
         }
+        // 偵測未命中仍沿用 fallback profile，但它已完成本世代的再解析。
+        self.mark_profile_generation(&sid_now, catalog.generation);
         // 第 3 步：鎖內存回 `Held{Session}`，以不變的 ActorId 寫入 owner，再 `try_send CustodyOffer`；送不出去（Full）
         // 由 actor 的 `CustodyPoll` 補收，actor 已結束（Disconnected）就由此關閉並結算（設計 §3.1.5）。Python 再偵測不寫
         // sticky（`_maybe_persist_sticky` 只在動態 attach；審查 F65）。
@@ -7060,6 +7067,17 @@ impl OpenCtx {
                 self.settle_open_no_handle(&by_id, token, control);
             }
             return Err(OpenFailure::CloseBlocked);
+        }
+        // L3／L4：手動離線 attach 也必須先以目前 catalog 解析，不能先用舊 UART 嘗試開埠。
+        if self.profile_generation != self.shared.catalog().generation {
+            let changed = OpenFailure::Other(PalError::plain(PalErrorKind::Io, "PROFILE_CATALOG_CHANGED"));
+            if let Some(pre) = pre {
+                return Err(close_or_fail(pre.parts, pre.custody, changed));
+            }
+            if let Some(token) = custody_token {
+                self.settle_open_no_handle(&by_id, token, control);
+            }
+            return Err(changed);
         }
         // 新開埠與帳本認領都保留 token：之後 bridge 關閉時結算同一紀錄。
         let fresh_open = pre.is_none();

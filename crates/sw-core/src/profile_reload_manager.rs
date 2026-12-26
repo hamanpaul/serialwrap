@@ -168,7 +168,13 @@ impl SessionManager {
                         || same_device_claim(&inner, &p.device_by_id, &e.profile.device_by_id)
                 })
                 .collect();
-            if holders.is_empty() {
+            let reserved: Vec<_> = inner.pending_com.iter().filter(|(device, com)| {
+                *com == &p.com || same_device_claim(&inner, device, &p.device_by_id)
+            }).collect();
+            for (device, com) in &reserved {
+                conflicts.push(conflict(format!("pending:{com}:{device}"), "新 target 的 COM 或裝置已由動態偵測預配"));
+            }
+            if holders.is_empty() && reserved.is_empty() {
                 additions.push(p.clone());
             } else {
                 for holder in holders {
@@ -201,6 +207,9 @@ impl SessionManager {
         }
         let mut created = Vec::new();
         for profile in additions {
+            let presence = inner.devices.iter()
+                .find(|(key, info)| scan_names(key, info).contains(&profile.device_by_id.as_str()))
+                .map(|(_, info)| (profile.device_by_id.clone(), info.real_path.clone()));
             match shared.create_session_locked(
                 &mut inner,
                 profile,
@@ -212,7 +221,13 @@ impl SessionManager {
                 None,
                 None,
             ) {
-                Some(sid) => created.push(sid),
+                Some(sid) => {
+                    // 只提供同一掃描快照的 presence，不送 DeviceAttached，不啟動開埠。
+                    if let Some((by_id, real_path)) = presence {
+                        let _ = inner.sessions[&sid].actor.control.send(ControlEvent::DevicePresent { by_id, real_path });
+                    }
+                    created.push(sid);
+                }
                 None => {
                     for sid in created {
                         if let Some(e) = inner.sessions.shift_remove(&sid) {
@@ -227,6 +242,15 @@ impl SessionManager {
                     .response();
                 }
             }
+        }
+        // 所有 actor 都建立成功後才登錄 alias；失敗回滾不留下 registry 半套更新。
+        let now = shared.now_iso();
+        for sid in &created {
+            let entry = &inner.sessions[sid];
+            shared.model_apply(StateDelta::AliasSet {
+                alias: entry.profile.alias.clone(),
+                row: Some(yaml_alias_row(sid, &entry.profile.alias, &now)),
+            });
         }
         let status = next.status();
         *lock(&shared.catalog) = Arc::new(next);

@@ -259,6 +259,10 @@ pub enum SessionRequest {
     },
     /// P6 增補 #9。
     ConsoleList,
+    /// 離線套用 catalog 時一併更新 self-test 建議來源，不影響實體化的 profile。
+    SetSuggestionTemplates {
+        templates: Arc<Vec<sw_proto::config_types::ProfileTemplate>>,
+    },
     /// P5-T16：manager 的 profile 再解析（#181 `_rematerialize_profile_locked`）：無 bridge 時原地換 template，
     /// `session_id` 依新 `profile_name` 重算；有 bridge 或 drain 中回 `SESSION_RECOVERING`（manager 不在此時呼叫）。
     SetProfile {
@@ -4513,6 +4517,10 @@ impl SessionCore {
                 vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))]
             }
             SessionRequest::Bind { by_id } => self.bind_request(by_id, reply, None, false, now),
+            SessionRequest::SetSuggestionTemplates { templates } => {
+                self.self_test_probes.templates = templates;
+                vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+            }
             SessionRequest::SetProfile {
                 profile,
                 profile_source,
