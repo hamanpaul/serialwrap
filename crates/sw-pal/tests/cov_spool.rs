@@ -4,7 +4,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use sw_pal::spool::{
     is_spool_file_name, ChunkStore, OutputBlob, Spool, SpoolOptions, SpoolReadError,
@@ -74,7 +74,7 @@ fn spool_capture_flush_pop_coalesce_corruption_fallback_and_retry_delete() {
     let opts = SpoolOptions {
         segment_bytes: 64,
         output_min_bytes: 8,
-        writer_idle: Duration::from_millis(50),
+        writer_idle: Duration::from_secs(60),
     };
     let spool = Spool::open_with(&*fs, &dir, warn.clone(), opts).unwrap();
 
@@ -126,13 +126,30 @@ fn spool_capture_flush_pop_coalesce_corruption_fallback_and_retry_delete() {
         *warns.lock().unwrap()
     );
 
-    // 等待寫入執行緒因 writer_idle 自然收回（並觸發閒置 heap trim）。
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while spool.writer_running() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert!(!spool.writer_running(), "閒置逾時後寫入執行緒應收回");
-    assert!(spool.heap_trims() >= 1);
+    // 使用 writer_idle=0 的獨立 spool 驗證閒置收回與收工前 heap trim（事件等待，無固定 sleep／實時閒置依賴）。
+    let idle_dir = tmp.path().join("spool-idle");
+    let idle_spool = Spool::open_with(
+        &*fs,
+        &idle_dir,
+        warn.clone(),
+        SpoolOptions {
+            segment_bytes: 64,
+            output_min_bytes: 8,
+            writer_idle: Duration::ZERO,
+        },
+    )
+    .unwrap();
+    let idle_store = ChunkStore::new("cmd-idle", Some(idle_spool.clone()));
+    idle_store.push("idle-trim-payload", 17);
+    assert!(
+        idle_spool.wait_writer_stopped(Duration::from_secs(30)),
+        "閒置逾時後寫入執行緒應收回"
+    );
+    assert!(!idle_spool.writer_running(), "閒置逾時後寫入執行緒應收回");
+    assert_eq!(idle_spool.heap_trims(), 1);
+    assert_eq!(idle_store.residency().disk, 1);
+    assert_eq!(idle_store.read(0, 1).unwrap(), vec!["idle-trim-payload"]);
+    idle_spool.shutdown();
 
     // 寫入失敗（ENOSPC）：capture 退回記憶體且每份只記一次 WARNING。
     *plan.create_error.lock().unwrap() = Some(FaultPlan::enospc());
@@ -198,25 +215,46 @@ fn spool_batch_requeue_heap_trim_and_output_queue_pruning_and_sweep_errors() {
     assert!(spool.wait_idle(Duration::from_secs(30)));
 
     // 2) 佇列中已淘汰 OutputBlob 超過 MAX_QUEUED_OUTPUTS 時自動剪枝。
+    let entered_before = plan.appends_entered.load(std::sync::atomic::Ordering::SeqCst);
+    let creates_before = plan.creates.load(std::sync::atomic::Ordering::SeqCst);
     plan.close_gate();
     let blocker = OutputBlob::new(&spool, "blocker-payload");
-    // 等待寫入執行緒進入 blocker 的 append 並卡在閘門。
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while plan.appends_entered.load(std::sync::atomic::Ordering::SeqCst) == 0
-        && Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    for _ in 0..=MAX_QUEUED_OUTPUTS {
+    // 以 Condvar 事件等待寫入執行緒進入 blocker 的 append 並卡在閘門（不輪詢 sleep）。
+    assert!(
+        plan.wait_appends_entered(entered_before + 1, Duration::from_secs(30)),
+        "寫入執行緒應進入 blocker 的 append 並卡在閘門"
+    );
+    let live_before = OutputBlob::new(&spool, "live-before-prune");
+    for _ in 0..(MAX_QUEUED_OUTPUTS - 1) {
         let ephemeral = OutputBlob::new(&spool, "ephemeral");
         drop(ephemeral);
     }
-    let live = OutputBlob::new(&spool, "live-after-prune");
+    // 觸發剪枝前：1 筆存活與 MAX_QUEUED_OUTPUTS - 1 筆已淘汰皆仍在佇列中。
+    assert_eq!(
+        spool.queue_output_counts(),
+        (MAX_QUEUED_OUTPUTS, 1, MAX_QUEUED_OUTPUTS - 1),
+        "觸發剪枝前已淘汰輸出應累積於佇列"
+    );
+    // 再排一筆存活輸出突破上限，應立即清掉全部已淘汰項目並保留兩筆存活輸出。
+    let live_after = OutputBlob::new(&spool, "live-after-prune");
+    assert_eq!(
+        spool.queue_output_counts(),
+        (2, 2, 0),
+        "超過 MAX_QUEUED_OUTPUTS 後已淘汰項目應被剪除、存活項目應保留"
+    );
     plan.open_gate();
     assert!(spool.wait_idle(Duration::from_secs(30)));
     assert_eq!(blocker.read().unwrap(), "blocker-payload");
-    assert_eq!(live.read().unwrap(), "live-after-prune");
-    assert!(live.file_name().is_some());
+    assert_eq!(live_before.read().unwrap(), "live-before-prune");
+    assert_eq!(live_after.read().unwrap(), "live-after-prune");
+    assert!(blocker.file_name().is_some());
+    assert!(live_before.file_name().is_some());
+    assert!(live_after.file_name().is_some());
+    assert_eq!(
+        plan.creates.load(std::sync::atomic::Ordering::SeqCst) - creates_before,
+        3,
+        "剪枝後僅應落地 blocker 與兩筆存活輸出"
+    );
 
     // 3) 測試 sweep 無法列出目錄與刪除失敗的告警路徑。
     struct SweepFailFs {
