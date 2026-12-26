@@ -3,19 +3,11 @@
   "exemptions": [
     {
       "file": "crates/sw-cli/src/rollback.rs",
-      "function": "ping_health",
-      "line_sha256": "df9f685d6f9bcde7fe1b878d4b7d633253ef5ab6a136d7f96cc9c956e6d29dc8",
-      "occurrence": 1,
-      "category": "unreachable_defensive",
-      "reason": "ping_health／checked_rpc／safety_rpc 的 client 錯誤分支：client::call_with_failure 只在逾時值非法或請求無法編碼時回 Err，此處逾時為常數且參數為空物件，兩者皆不可能成立"
-    },
-    {
-      "file": "crates/sw-cli/src/rollback.rs",
       "function": "checked_rpc",
       "line_sha256": "4816554307ebc5f43efaaa410eaac339e4c1991f114e297bba58457789ac8be2",
       "occurrence": 1,
       "category": "unreachable_defensive",
-      "reason": "ping_health／checked_rpc／safety_rpc 的 client 錯誤分支：client::call_with_failure 只在逾時值非法或請求無法編碼時回 Err，此處逾時為常數且參數為空物件，兩者皆不可能成立"
+      "reason": "checked_rpc 的 client 錯誤分支：timeout 為常數（0.5／1.0）、params 為空物件、origin 為 Argv，且全部呼叫端（safety_rpc 經 safety_check、start_and_verify）皆已先對同一 endpoint 執行 ping_health 或 rpc(\"health.ping\")，含非 UTF-8 跳脫的 TCP host 在此之前即被攔截"
     },
     {
       "file": "crates/sw-cli/src/rollback.rs",
@@ -23,7 +15,7 @@
       "line_sha256": "42140d605747037df1e1190b6cafcac05399f299eb1888d8cac7cdac9f6269ff",
       "occurrence": 1,
       "category": "unreachable_defensive",
-      "reason": "ping_health／checked_rpc／safety_rpc 的 client 錯誤分支：client::call_with_failure 只在逾時值非法或請求無法編碼時回 Err，此處逾時為常數且參數為空物件，兩者皆不可能成立"
+      "reason": "checked_rpc 的 client 錯誤分支：timeout 為常數（0.5／1.0）、params 為空物件、origin 為 Argv，且全部呼叫端（safety_rpc 經 safety_check、start_and_verify）皆已先對同一 endpoint 執行 ping_health 或 rpc(\"health.ping\")，含非 UTF-8 跳脫的 TCP host 在此之前即被攔截"
     },
     {
       "file": "crates/sw-cli/src/rollback.rs",
@@ -31,7 +23,7 @@
       "line_sha256": "9df364a0fba2d32b2ca1de4bd255ed84457bb2894598a69b453b179c10231bac",
       "occurrence": 1,
       "category": "unreachable_defensive",
-      "reason": "ping_health／checked_rpc／safety_rpc 的 client 錯誤分支：client::call_with_failure 只在逾時值非法或請求無法編碼時回 Err，此處逾時為常數且參數為空物件，兩者皆不可能成立"
+      "reason": "checked_rpc 的 client 錯誤分支：timeout 為常數（0.5／1.0）、params 為空物件、origin 為 Argv，且全部呼叫端（safety_rpc 經 safety_check、start_and_verify）皆已先對同一 endpoint 執行 ping_health 或 rpc(\"health.ping\")，含非 UTF-8 跳脫的 TCP host 在此之前即被攔截"
     },
     {
       "file": "crates/sw-cli/src/rollback.rs",
@@ -39,7 +31,7 @@
       "line_sha256": "27e1612a789f5a407e721e45ec98a9c2c42404f99a591cca54d0cbcd12656dcb",
       "occurrence": 1,
       "category": "unreachable_defensive",
-      "reason": "ping_health／checked_rpc／safety_rpc 的 client 錯誤分支：client::call_with_failure 只在逾時值非法或請求無法編碼時回 Err，此處逾時為常數且參數為空物件，兩者皆不可能成立"
+      "reason": "checked_rpc 的 client 錯誤分支：timeout 為常數（0.5／1.0）、params 為空物件、origin 為 Argv，且全部呼叫端（safety_rpc 經 safety_check、start_and_verify）皆已先對同一 endpoint 執行 ping_health 或 rpc(\"health.ping\")，含非 UTF-8 跳脫的 TCP host 在此之前即被攔截"
     },
     {
       "file": "crates/sw-cli/src/rollback.rs",
@@ -47,15 +39,7 @@
       "line_sha256": "becba840f256fe24040c276e6436c23e820ed5ce405fe9a1a25e87cb1e637f1f",
       "occurrence": 1,
       "category": "unreachable_defensive",
-      "reason": "ping_health／checked_rpc／safety_rpc 的 client 錯誤分支：client::call_with_failure 只在逾時值非法或請求無法編碼時回 Err，此處逾時為常數且參數為空物件，兩者皆不可能成立"
-    },
-    {
-      "file": "crates/sw-cli/src/rollback.rs",
-      "function": "safety_rpc",
-      "line_sha256": "c3dea189e364182c032c1d54709b8bffc29462bc8cb86c9b3944431e675e50a0",
-      "occurrence": 1,
-      "category": "unreachable_defensive",
-      "reason": "ping_health／checked_rpc／safety_rpc 的 client 錯誤分支：client::call_with_failure 只在逾時值非法或請求無法編碼時回 Err，此處逾時為常數且參數為空物件，兩者皆不可能成立"
+      "reason": "checked_rpc 的 client 錯誤分支：timeout 為常數（0.5／1.0）、params 為空物件、origin 為 Argv，且全部呼叫端（safety_rpc 經 safety_check、start_and_verify）皆已先對同一 endpoint 執行 ping_health 或 rpc(\"health.ping\")，含非 UTF-8 跳脫的 TCP host 在此之前即被攔截"
     },
     {
       "file": "crates/sw-cli/src/rollback.rs",
@@ -99,14 +83,6 @@
     },
     {
       "file": "crates/sw-cli/src/rollback.rs",
-      "function": "execute_rollback",
-      "line_sha256": "8b199d733bcf56e06ccfc5f434a580d965ef298882c0417406fae727143e1a42",
-      "occurrence": 1,
-      "category": "unreachable_defensive",
-      "reason": "execute_rollback 的 Previous 版本目錄不存在：目標 manifest 缺席時 state schema 為 None，schemas_incompatible 已先回傳；manifest 存在則版本目錄必存在"
-    },
-    {
-      "file": "crates/sw-cli/src/rollback.rs",
       "function": "execute_change_with_restore",
       "line_sha256": "15a5df64a9d28a30d05503e2d5c8c98598b0aaac6f10786b6f79c4d575b284c4",
       "occurrence": 1,
@@ -131,19 +107,11 @@
     },
     {
       "file": "crates/sw-cli/src/rollback.rs",
-      "function": "original_install_state_matches",
-      "line_sha256": "22153e3946d40e0b5722d53366e7083016add34d46588304629c7b3e021553f6",
-      "occurrence": 1,
-      "category": "unreachable_defensive",
-      "reason": "config 原始存在狀態與雜湊不一致的防線：recover_journal 先以 journal_config_path 驗證 config_existed 與 config_sha256 一致，並以 verify_transaction_config 驗證目前 config 狀態，之後這些組合不可能出現"
-    },
-    {
-      "file": "crates/sw-cli/src/rollback.rs",
       "function": "restore_original",
       "line_sha256": "54e905d3297284df527518f5705af5911cc296cd43735ca0f2caf31040a64a6c",
       "occurrence": 1,
       "category": "unreachable_defensive",
-      "reason": "config 原始存在狀態與雜湊不一致的防線：recover_journal 先以 journal_config_path 驗證 config_existed 與 config_sha256 一致，並以 verify_transaction_config 驗證目前 config 狀態，之後這些組合不可能出現"
+      "reason": "restore_original 的 config 原始存在狀態與雜湊不一致防線：函式開頭先以 journal_config_path 驗證 config_existed.is_some() 且 config_existed == config_sha256.is_some()，之後僅剩 (Some(true), Some(_)) 與 (Some(false), None) 兩組，兩組皆已覆蓋"
     },
     {
       "file": "crates/sw-cli/src/rollback.rs",
@@ -151,7 +119,7 @@
       "line_sha256": "5b7cceba7b1d3d1ae04a558038b7a5ba0eaade851ae9401c636cfe84825c3271",
       "occurrence": 1,
       "category": "unreachable_defensive",
-      "reason": "config 原始存在狀態與雜湊不一致的防線：recover_journal 先以 journal_config_path 驗證 config_existed 與 config_sha256 一致，並以 verify_transaction_config 驗證目前 config 狀態，之後這些組合不可能出現"
+      "reason": "verify_original_config 的 config 原始存在狀態與雜湊不一致防線：全部呼叫端（recover_journal 與 revert_after_failure 經 restore_original）皆已先以 journal_config_path 驗證 config_existed == config_sha256.is_some()，且上列四分支已窮舉該兩組搭配 exists 的全部 true／false 組合"
     },
     {
       "file": "crates/sw-cli/src/rollback.rs",
@@ -187,59 +155,11 @@
     },
     {
       "file": "crates/sw-cli/src/profile_migration.rs",
-      "function": "validate_migrated_document",
-      "line_sha256": "c9cd7a950b18fc3f7156479a91922387d1e3583415f3dba79fb8f8e4fb8ce8d9",
-      "occurrence": 1,
-      "category": "unreachable_defensive",
-      "reason": "遷移後驗證的失敗分支：插入的文字固定為 [CTRL_C] 且位置由定位器保證在目標 template 內，重新解析必得預期值；此檢查只防定位器本身的缺陷"
-    },
-    {
-      "file": "crates/sw-cli/src/profile_migration.rs",
-      "function": "validate_migrated_document",
-      "line_sha256": "d8df4440b3f4a05cbae4fb50292b609015ecc34cd392e685d134ab2d3d982822",
-      "occurrence": 1,
-      "category": "unreachable_defensive",
-      "reason": "遷移後驗證的失敗分支：插入的文字固定為 [CTRL_C] 且位置由定位器保證在目標 template 內，重新解析必得預期值；此檢查只防定位器本身的缺陷"
-    },
-    {
-      "file": "crates/sw-cli/src/profile_migration.rs",
-      "function": "validate_migrated_document",
-      "line_sha256": "7fb6ed15b231a93e76121127dacd78528f4676c00cc8045bbe5a06aa4065b722",
-      "occurrence": 1,
-      "category": "unreachable_defensive",
-      "reason": "遷移後驗證的失敗分支：插入的文字固定為 [CTRL_C] 且位置由定位器保證在目標 template 內，重新解析必得預期值；此檢查只防定位器本身的缺陷"
-    },
-    {
-      "file": "crates/sw-cli/src/profile_migration.rs",
-      "function": "validate_migrated_document",
-      "line_sha256": "0c049cf1444bfb9b41131eea0a974d8ea4750a88dde275f3d9c18627e27dd09b",
-      "occurrence": 1,
-      "category": "unreachable_defensive",
-      "reason": "遷移後驗證的失敗分支：插入的文字固定為 [CTRL_C] 且位置由定位器保證在目標 template 內，重新解析必得預期值；此檢查只防定位器本身的缺陷"
-    },
-    {
-      "file": "crates/sw-cli/src/profile_migration.rs",
       "function": "candidate_template",
       "line_sha256": "dda94196119d144343526374e2c82e71936a26761b25d66c59d9cb45f0174512",
       "occurrence": 1,
       "category": "unreachable_defensive",
-      "reason": "candidate_template 的序列分支：候選由同一份 root 的 profiles 序列產生，驗證時 root 結構與遷移前相同，profiles 必為序列"
-    },
-    {
-      "file": "crates/sw-cli/src/profile_migration.rs",
-      "function": "contains_timeout_key",
-      "line_sha256": "ca10d11d15c84db45298fbb3624226f7d2b7f493649cc61f173100f561393fdc",
-      "occurrence": 1,
-      "category": "unreachable_defensive",
-      "reason": "contains_timeout_key 的解析失敗且像 profile 的分支：呼叫端先用同一份解析呼叫 migrate_bytes，像 profile 的解析錯誤已在那裡回傳，不會走到這裡"
-    },
-    {
-      "file": "crates/sw-cli/src/profile_migration.rs",
-      "function": "map_key",
-      "line_sha256": "15ea3762ba0a05e6f9480a4e6c39a8ed248f745dfc5f663e7f212f7fa788ec57",
-      "occurrence": 4,
-      "category": "unreachable_defensive",
-      "reason": "map_key 的 as_map 失敗：解析的片段固定為單一鍵 `<key>: null`，成功解析必為 mapping"
+      "reason": "candidate_template 的序列分支：候選由同一份 root 的 profiles 序列產生，插入的欄位縮排必深於 profiles 與序列項目，無法在維持合法 YAML 的前提下把 profiles 序列改成非序列"
     },
     {
       "file": "crates/sw-cli/src/profile_migration.rs",

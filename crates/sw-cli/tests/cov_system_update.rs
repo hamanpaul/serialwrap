@@ -141,12 +141,33 @@ fn system_install_reports_staging_failures_of_unit_and_profiles() {
     let t = base().with_fs_fault_write_suffix("serialwrap.service");
     let (j, _) = install_failure(&t);
     assert!(s(&j, "message").starts_with("system unit staging 失敗："), "{j:?}");
+    assert!(s(&j, "message").contains("fake write fault"), "必須命中指定的寫入故障：{j:?}");
+    assert_eq!(t.fs_write_fault_hits(), 1, "unit staging 寫入故障必須恰好命中一次");
     assert!(sudo_calls(&t).is_empty(), "staging 失敗就不得呼叫 sudo");
     assert_nothing_switched(&t);
 
     let t = base().with_fs_fault_write_suffix("system-profiles/default.yaml");
     let (j, _) = install_failure(&t);
     assert!(s(&j, "message").starts_with("system profile staging 失敗："), "{j:?}");
+    assert!(s(&j, "message").contains("fake write fault"), "必須命中指定的 profile 寫入故障：{j:?}");
+    assert_eq!(t.fs_write_fault_hits(), 1, "profile staging 寫入故障必須恰好命中一次");
     assert!(sudo_calls(&t).is_empty(), "unit 與 profiles 都要先暫存完成才會呼叫 sudo：{:?}", sudo_calls(&t));
+    assert_nothing_switched(&t);
+}
+
+#[test]
+fn system_install_refuses_unparsable_profile_like_staged_default_profile() {
+    // stage_system_profiles 先呼叫 contains_timeout_key 檢查既有的 system-profiles/default.yaml；
+    // 檔案像 profile 但 YAML 損壞時必須拒絕改寫並原樣保留，不呼叫 sudo。
+    let t = base();
+    let staged_default = t.home().join(".local/share/serialwrap/system-profiles/default.yaml");
+    let broken = b"profiles: [\n";
+    t.write_file(&staged_default, broken);
+    let (j, _) = install_failure(&t);
+    assert!(s(&j, "message").starts_with("system profile staging 失敗："), "{j:?}");
+    assert!(s(&j, "message").contains("檢查既有 system profile"), "{j:?}");
+    assert!(s(&j, "message").contains("YAML 無法解析"), "{j:?}");
+    assert_eq!(std::fs::read(&staged_default).unwrap(), broken, "損壞的既有 profile 不得被覆寫");
+    assert!(sudo_calls(&t).is_empty(), "staging 檢查失敗就不得呼叫 sudo");
     assert_nothing_switched(&t);
 }

@@ -716,3 +716,39 @@ fn backup_state_copies_nested_profile_directories_and_hashes_every_file() {
         assert_eq!(sha, sha256_hex(std::fs::read(dir.join(&relative)).unwrap()), "{relative}");
     }
 }
+
+#[test]
+fn safety_check_reports_client_error_when_tcp_host_contains_non_utf8_escape() {
+    // TCP endpoint 主機名含 argv 非 UTF-8 跳脫標記：client 在連線前即回 EncodeError，ping_health 回 client_error。
+    let mut host = String::from("bad");
+    sw_proto::pyfmt::escape_surrogate(0xDC80, &mut host);
+    let endpoint = format!("tcp://{host}:48700");
+    let t = win();
+    let (code, detail) = t
+        .with_cli_ctx(|ctx| sw_cli::rollback::safety_check(ctx, &endpoint))
+        .unwrap_err();
+    assert_eq!(code, "INTERNAL_ERROR");
+    assert_eq!(detail.get("probe"), Some(&PyValue::Str("health.ping".into())));
+    assert_eq!(detail.get("health"), Some(&PyValue::Str("unknown".into())));
+    assert_eq!(detail.get("reason"), Some(&PyValue::Str("client_error".into())));
+    assert!(t.rpc().requests().is_empty(), "編碼錯誤不得發出任何 RPC 連線");
+}
+
+#[test]
+fn safety_check_reports_client_error_when_probe_returns_empty_object_without_ok_or_error_code() {
+    // health.ping 成功、mcu.status 回空物件 `{}`（既缺 ok 也缺 error_code）：checked_rpc 以 INTERNAL_ERROR 拒絕，
+    // detail 不含 ok，safety_rpc 應歸類為 client_error 且不繼續呼叫 session.list。
+    let t = win()
+        .with_rpc_ok(TestEnv::win_endpoint(), "health.ping", r#"{"ok":true}"#)
+        .with_rpc_ok(TestEnv::win_endpoint(), "mcu.status", r#"{}"#);
+    let (code, detail) = check(&t).unwrap_err();
+    assert_eq!(code, "INTERNAL_ERROR");
+    assert_eq!(detail.get("probe"), Some(&PyValue::Str("mcu.status".into())));
+    assert_eq!(detail.get("health"), Some(&PyValue::Str("unknown".into())));
+    assert_eq!(detail.get("reason"), Some(&PyValue::Str("client_error".into())));
+    assert!(detail.get("ok").is_none(), "空物件回應不得憑空補出 ok：{detail:?}");
+    assert!(
+        t.rpc().requests().iter().all(|r| r.1 != "session.list"),
+        "mcu.status 探測失敗就不得繼續查 session.list"
+    );
+}

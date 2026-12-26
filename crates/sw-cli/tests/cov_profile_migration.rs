@@ -203,3 +203,22 @@ fn migration_of_top_level_template_skips_document_markers_and_refuses_flow_style
     // 整份是 flow mapping：沒有可定位的頂層鍵，拒絕而不是亂插。
     refused("{platform: prpl, prompt_regex: x}\n", "頂層 template 沒有可定位的 mapping");
 }
+
+#[test]
+fn migration_skips_unindented_sequence_lines_when_scanning_for_profiles_key() {
+    // 第 0 欄的 `- name: x` 帶冒號，解析片段 `- name: null` 為 YAML 序列而非 mapping，map_key 必須略過並繼續定位 profiles。
+    migrated(
+        "other:\n- name: x\nprofiles:\n  p:\n    platform: prpl\n",
+        &format!("other:\n- name: x\nprofiles:\n  p:\n    platform: prpl\n    {KEY}\n"),
+    );
+}
+
+#[test]
+fn migration_refuses_when_post_validation_sees_a_shadowing_non_string_key() {
+    // 顯式整數鍵 `? 1` 排在字串鍵 `'1'` 之前：文字定位器插進 `'1'`，驗證端按 py_str_of 找到先出現的整數鍵 `1`（shell template），
+    // 因而攔截並拒絕改寫，原檔保持不變。
+    refused(
+        "profiles:\n  ? 1\n  : {platform: shell}\n  '1':\n    platform: prpl\n",
+        "遷移結果 template 1 的 timeout_recovery_keys 不符",
+    );
+}
