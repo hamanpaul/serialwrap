@@ -220,7 +220,11 @@ impl FsRead for EventFs {
         if let Some(contents) = rewrite {
             self.inner.write_file(path, &contents)?;
         }
-        self.inner.read(path)
+        let result = self.inner.read(path);
+        if let Ok(bytes) = &result {
+            self.record_event(format!("fs:read:{}:{}", path.display(), bytes.len()));
+        }
+        result
     }
 
     fn exists(&self, path: &Path) -> bool {
