@@ -6,6 +6,26 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::time::Duration;
 
+/// threaded 等待的固定交錯點；只存在於記憶體替身。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadedWaitEvent {
+    BeforeSelect,
+    SelectedWake,
+    SelectedAdvance,
+    WakeConsumed,
+}
+
+type ThreadedWaitCallback = Arc<dyn Fn(ThreadedWaitEvent) + Send + Sync>;
+
+#[derive(Default)]
+struct ThreadedWaitHook(Mutex<Option<ThreadedWaitCallback>>);
+
+impl std::fmt::Debug for ThreadedWaitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ThreadedWaitHook")
+    }
+}
+
 #[derive(Debug)]
 pub struct FakeClock {
     pub now_ns: AtomicU64,
@@ -20,6 +40,7 @@ pub struct FakeClock {
     settle: Arc<SettleTracker>,
     /// 測試台啟用後，測試執行緒每次 `advance` 之前先等到靜止（見 [`FakeClock::settle_on_advance`]）。
     settle_on_advance: AtomicBool,
+    threaded_wait_hook: ThreadedWaitHook,
 }
 
 impl Default for FakeClock {
@@ -35,6 +56,7 @@ impl Default for FakeClock {
             subscribers: Mutex::new(Vec::new()),
             settle: SettleTracker::new(),
             settle_on_advance: AtomicBool::new(false),
+            threaded_wait_hook: ThreadedWaitHook::default(),
         }
     }
 }
@@ -107,7 +129,20 @@ impl FakeClock {
             subscribers: Mutex::new(Vec::new()),
             settle: SettleTracker::new(),
             settle_on_advance: AtomicBool::new(false),
+            threaded_wait_hook: ThreadedWaitHook::default(),
         })
+    }
+
+    /// 逐實例設定交握；呼叫 callback 時不持有替身內部鎖。
+    pub fn set_threaded_wait_hook_for_test(&self, hook: Option<ThreadedWaitCallback>) {
+        *self.threaded_wait_hook.0.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn threaded_wait_event_for_test(&self, event: ThreadedWaitEvent) {
+        let hook = self.threaded_wait_hook.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook(event);
+        }
     }
 
     /// Slice 2.1：只改 wall 時間，不動 mono（Review Focus 4）。
@@ -316,6 +351,7 @@ impl Clock for FakeClock {
 
             let remaining = Duration::from_nanos(deadline_ns - now);
             self.record_sleep(remaining);
+            self.threaded_wait_event_for_test(ThreadedWaitEvent::BeforeSelect);
             // 停放期間只等「可讀」、不取出；醒來回到忙之後才取出，取消訊號已被取走卻仍記為停放的空窗不存在。
             let cancel_ready = {
                 let watched = cancel.clone();
@@ -329,9 +365,18 @@ impl Clock for FakeClock {
                 select.recv(&advanced);
                 select.ready() == cancel_index
             };
+            self.threaded_wait_event_for_test(if cancel_ready {
+                ThreadedWaitEvent::SelectedWake
+            } else {
+                ThreadedWaitEvent::SelectedAdvance
+            });
             if cancel_ready {
                 match cancel.try_recv() {
-                    Ok(()) | Err(crossbeam_channel::TryRecvError::Disconnected) => return false,
+                    Ok(()) => {
+                        self.threaded_wait_event_for_test(ThreadedWaitEvent::WakeConsumed);
+                        return false;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => return false,
                     Err(crossbeam_channel::TryRecvError::Empty) => {}
                 }
             } else {
@@ -348,3 +393,6 @@ fn wait_cancel_ready(cancel: &crossbeam_channel::Receiver<()>, timeout: Duration
     select.recv(cancel);
     select.ready_timeout(timeout).is_ok()
 }
+
+#[cfg(test)]
+mod wait_tests;

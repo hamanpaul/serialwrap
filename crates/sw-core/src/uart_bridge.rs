@@ -44,6 +44,19 @@ pub enum LineQuietEvent {
     PublicationPending { at_ns: u64 },
 }
 
+/// 可取消等待的固定交錯點；不攜帶 RX 或憑證內容。
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancellableWaitEvent {
+    Snapshot,
+    Judged(bool),
+    WakeDrained,
+    BeforeSleep,
+}
+
+#[cfg(feature = "test-fakes")]
+type CancellableWaitHook = Arc<dyn Fn(CancellableWaitEvent) + Send + Sync>;
+
 #[cfg(feature = "test-fakes")]
 type LineQuietHook = Arc<dyn Fn(LineQuietEvent) + Send + Sync>;
 
@@ -1014,6 +1027,8 @@ pub struct RxShared {
     before_busy_login_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// issue 361：登入等待的命中來源（步驟與規則名稱），由登入執行緒寫入、取走。
     login_matches: Mutex<Vec<LoginMatch>>,
+    #[cfg(feature = "test-fakes")]
+    cancellable_wait_hook: Mutex<Option<CancellableWaitHook>>,
     /// 密碼提示狀態追蹤器；reader 在推給 console 前即更新，不依賴 actor 佇列時序。
     password_prompt: Mutex<PasswordPromptTracker>,
     /// TX writer 開啟手動密碼窗口前，要求唯一 RX reader 排空已到達的 bytes。
@@ -1416,6 +1431,8 @@ impl RxShared {
             #[cfg(feature = "test-fakes")]
             before_busy_login_hook: Mutex::new(None),
             login_matches: Mutex::new(Vec::new()),
+            #[cfg(feature = "test-fakes")]
+            cancellable_wait_hook: Mutex::new(None),
             password_prompt: Mutex::new(PasswordPromptTracker::default()),
             reader_drain: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -8474,13 +8491,20 @@ impl RxShared {
                     window.revision,
                 )
             };
-            if re.search(&snapshot).is_some() {
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Snapshot);
+            let matched = re.search(&snapshot).is_some();
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Judged(matched));
+            if matched {
                 return WaitOutcome::Matched;
             }
             if clock.mono_ns() >= deadline {
                 return WaitOutcome::TimedOut;
             }
             while wake_rx.try_recv().is_ok() {}
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::WakeDrained);
             let changed = self
                 .inner
                 .lock()
@@ -8493,6 +8517,8 @@ impl RxShared {
             {
                 continue;
             }
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::BeforeSleep);
             clock.wait_until_or_cancel(deadline, &wake_rx);
         }
     }
@@ -8538,8 +8564,13 @@ impl RxShared {
             }
             let secret_revision = self.secret_echo_revision.load(Ordering::Acquire);
             let (mut window, revision) = self.login_window(from.unwrap_or(0), seen);
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Snapshot);
             seen = window.publications.last().copied().unwrap_or(seen);
-            if judge(&window) {
+            let matched = judge(&window);
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Judged(matched));
+            if matched {
                 return WaitOutcome::Matched;
             }
             if cancel.is_triggered() {
@@ -8555,6 +8586,8 @@ impl RxShared {
                 };
             }
             while wake_rx.try_recv().is_ok() {}
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::WakeDrained);
             let changed = self
                 .inner
                 .lock()
@@ -8567,7 +8600,23 @@ impl RxShared {
             {
                 continue;
             }
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::BeforeSleep);
             clock.wait_until_or_cancel(deadline, &wake_rx);
+        }
+    }
+
+    /// 設定每個 RX 實例獨立的交握鉤子；呼叫時不持有視窗或鉤子鎖。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_cancellable_wait_hook_for_test(&self, hook: Option<CancellableWaitHook>) {
+        *self.cancellable_wait_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    fn cancellable_wait_event_for_test(&self, event: CancellableWaitEvent) {
+        let hook = self.cancellable_wait_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook(event);
         }
     }
 
@@ -8780,6 +8829,8 @@ impl RxShared {
             if !final_check && clock.mono_ns() >= deadline {
                 return WaitMatchOutcome::TimedOut;
             }
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Snapshot);
             let base = from.max(trimmed);
             let found = if let Some(after_end) = after_end {
                 let snapshot_len = snapshot.chars().count();
@@ -8809,6 +8860,8 @@ impl RxShared {
                 base.saturating_add(snapshot.chars().count() as u64),
                 Ordering::Release,
             );
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Judged(found.is_some()));
             if let Some(found) = found {
                 return if self.shutdown_waits_cancelled.load(Ordering::Acquire) {
                     WaitMatchOutcome::Cancelled
@@ -8825,6 +8878,8 @@ impl RxShared {
                 return WaitMatchOutcome::TimedOut;
             }
             while wake_rx.try_recv().is_ok() {}
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::WakeDrained);
             let changed = self
                 .inner
                 .lock()
@@ -8834,6 +8889,8 @@ impl RxShared {
             if changed || self.shutdown_waits_cancelled.load(Ordering::Acquire) {
                 continue;
             }
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::BeforeSleep);
             let _ = clock.wait_until_or_cancel(deadline, &wake_rx);
         }
     }
@@ -10212,3 +10269,6 @@ mod issue264_half_line_tests {
         assert!(changed.is_empty(), "{} 格被舊回報改寫：\n{}", changed.len(), changed.join("\n"));
     }
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod cancellable_wait_tests;
