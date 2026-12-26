@@ -903,6 +903,14 @@ fn ensure_runtime_dirs(
     Ok(())
 }
 
+/// 採用啟動快照，回傳使用者的檔案是否什麼都沒有（要警告）。須在替換前判斷：Windows 的快照已補上內建 passthrough 範本，
+/// 替換後再看就永遠不會警告。
+fn adopt_initial_candidate(load: &mut sw_proto::config_types::LoadResult, candidate: Option<&sw_core::profile_catalog::ProfileCandidate>) -> bool {
+    let empty = load.profiles.is_empty() && load.templates.is_empty();
+    if let Some(candidate) = candidate { *load = candidate.load.clone(); }
+    empty
+}
+
 /// Windows 原生：無 passthrough template 時追加 `windows-default-passthrough`（`ready_probe=""`，同受 SC-35）。
 fn inject_windows_passthrough(templates: &mut Vec<ProfileTemplate>) {
     if templates.iter().any(|t| t.platform == "passthrough") {
@@ -1487,8 +1495,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
             }
         }
     } else { None };
-    if let Some(candidate) = &initial_candidate { load = candidate.load.clone(); }
-    if load.profiles.is_empty() && load.templates.is_empty() {
+    if adopt_initial_candidate(&mut load, initial_candidate.as_ref()) {
         daemon_log::line(Level::Warning, &format!("{PROG}: no profiles loaded"));
     }
     if let Err(e) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_DEVICE_BACKEND") {
@@ -2669,6 +2676,14 @@ mod tests {
         use sw_pal::fakes::{platform, real_fs, FakeSysEnv, FaultFs};
         use sw_pal::traits::PalErrorKind;
 
+        // 啟動警告看使用者的檔案，不受快照補上的內建範本影響。
+        let mut load = sw_proto::config_types::LoadResult { profiles: Vec::new(), templates: Vec::new(), max_sessions: sw_proto::pyjson::PyInt::Small(16) };
+        let mut snapshot = load.clone();
+        inject_windows_passthrough(&mut snapshot.templates);
+        let candidate = sw_core::profile_catalog::ProfileCandidate { load: snapshot, refs: Vec::new() };
+        assert!(adopt_initial_candidate(&mut load, Some(&candidate)), "空目錄必須警告");
+        assert_eq!(load.templates.len(), 1);
+        assert!(!adopt_initial_candidate(&mut load, None), "已有範本時不警告");
         // inject_windows_passthrough：空清單插入、已有 passthrough 不重複。
         let mut templates = Vec::new();
         inject_windows_passthrough(&mut templates);
