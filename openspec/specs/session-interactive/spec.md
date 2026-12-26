@@ -21,7 +21,7 @@
 1. `session is None` 或 `session.bridge is None` → 回 `SESSION_NOT_READY`。
 4. 其他 state（`ATTACHING` / `RECOVERING` / `PASSTHROUGH` 等）→ 回 `SESSION_NOT_READY`。
 
-#### Scenario: opt-in 拒絕缺失 bridge 與其他 state
+#### Scenario: opt-in 拒絕缺失 session
 
 - **WHEN** `interactive_open` 的 `allow_attached == True`，且 `session is None`
 - **THEN** 在 `_lock` 內以原子方式回 `SESSION_NOT_READY`

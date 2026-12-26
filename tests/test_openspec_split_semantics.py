@@ -54,7 +54,7 @@ def test_recovery_close_none_result_requires_no_previous_human_lease():
 
 def test_missing_session_scenario_does_not_add_recovering_rejection():
     """V053-732dca7-4：歷史狀態清單保留，但不製成相反的新驗收。"""
-    scenario = _scenario(INTERACTIVE, "opt-in 拒絕缺失 bridge 與其他 state")
+    scenario = _scenario(INTERACTIVE, "opt-in 拒絕缺失 session")
     before_then, result = scenario.split("- **THEN**", 1)
     assert "`allow_attached == True`" in before_then
     assert "`session is None`" in before_then
