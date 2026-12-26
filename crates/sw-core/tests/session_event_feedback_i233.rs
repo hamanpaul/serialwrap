@@ -24,7 +24,10 @@ fn u7_full_control_during_observer_does_not_block_actor() {
     while ctrl.try_send(ControlEvent::ConsoleCountChanged { count:0 }).is_ok() { count+=1; }
     assert!(count>0);
     go.send(()).unwrap();
-    let progressed=rx.recv_timeout(Duration::from_secs(2));
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (query, response)=crossbeam_channel::bounded(1);
+    ctrl.send_timeout(ControlEvent::Request { req:SessionRequest::GetState, reply:query },Duration::from_secs(2)).ok();
+    let progressed=response.recv_timeout(Duration::from_secs(2));
     // 紅燈時也能解除阻塞並結束測試，避免遺留測試 actor。
     if progressed.is_err() { r.mgr.actor_control_for_test(&sid).unwrap().clone(); }
     assert!(progressed.is_ok(), "observer 返回後 actor 仍卡在送回自己的滿載信箱");
