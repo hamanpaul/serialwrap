@@ -1113,6 +1113,9 @@ struct Shared {
     /// 改由 actor 之後，「release 已取得並取消在途佔位開埠」的等價確認點）。
     #[cfg(feature = "test-fakes")]
     placeholder_release_cancel_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 只供測試：在 actor 真正發出 Reply 前觀察回覆，避免 RPC 轉送執行緒的排程影響順序證據。
+    #[cfg(feature = "test-fakes")]
+    reply_observer: Mutex<Option<(String, Arc<dyn Fn(&PyDict) + Send + Sync>)>>,
     /// 只供測試（test-fakes）：設計 §0.4 H-release-wait-created——指定 session 首次帶 release 期限的 `ClaimForStop`（首次
     /// ReleaseWait 建立）執行前呼叫一次，不暫停。
     #[cfg(feature = "test-fakes")]
@@ -8515,6 +8518,15 @@ impl EffectExecutor for ManagerExec {
         }
         match e {
             Effect::Reply(reply, result) => {
+                #[cfg(feature = "test-fakes")]
+                if let Ok(response) = &result {
+                    let observer = lock(&self.shared.reply_observer).clone();
+                    if let Some((sid, observe)) = observer {
+                        if sid == *lock(&self.io.sid) {
+                            observe(response);
+                        }
+                    }
+                }
                 let _ = reply.try_send(result);
             }
             Effect::PublishBinding { by_id, bind_gen } => {
@@ -9169,6 +9181,8 @@ impl SessionManager {
             console_adopt_after_handoff_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             placeholder_release_cancel_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            reply_observer: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             release_wait_created_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -11392,6 +11406,12 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn set_placeholder_release_cancel_hook_for_test(&self, hook: Box<dyn Fn() + Send + Sync>) {
         *lock(&self.shared.placeholder_release_cancel_hook) = Some(Arc::from(hook));
+    }
+
+    /// 只供測試：指定 session 的回覆產生處探針；回呼不可阻塞 actor。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_reply_observer_for_test(&self, sid: &str, hook: Box<dyn Fn(&PyDict) + Send + Sync>) {
+        *lock(&self.shared.reply_observer) = Some((sid.to_string(), Arc::from(hook)));
     }
 
     /// 只供測試（test-fakes）：H-release-wait-created（設計 §0.4）。

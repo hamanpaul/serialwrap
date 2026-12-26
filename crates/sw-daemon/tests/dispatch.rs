@@ -9608,8 +9608,22 @@ fn wp510_rpc_general_oserror_handoff_with_and_without_fallback() {
 /// 之後 placeholder 維持 RELEASED，dynamic 偵測與 UART TX 均不得啟動。
 #[test]
 fn wp510_rpc_release_cancels_inflight_placeholder_attach() {
+    wp510_rpc_release_cancels_inflight_placeholder_attach_with_delay(Duration::ZERO);
+}
+
+/// 固定讓 release 執行緒晚於舊測試的 100 ms 觀察窗開始，重現插樁時的排程順序。
+#[test]
+fn coverage_release_cancellation_does_not_assume_thread_started() {
+    wp510_rpc_release_cancels_inflight_placeholder_attach_with_delay(Duration::from_millis(250));
+}
+
+fn wp510_rpc_release_cancels_inflight_placeholder_attach_with_delay(start_delay: Duration) {
     let (r, backend, entered, dev) = wp510_b_placeholder_blocking_rig();
     let r = Arc::new(r);
+    let (cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
+    r.mgr.set_placeholder_release_cancel_hook_for_test(Box::new(move || {
+        let _ = cancel_tx.try_send(());
+    }));
     let before = r
         .session(WP510_PLACEHOLDER_SID)
         .expect("release 測試前置佔位");
@@ -9629,24 +9643,37 @@ fn wp510_rpc_release_cancels_inflight_placeholder_attach() {
         "device.attach",
         &format!(r#"{{"selector":"{WP510_PLACEHOLDER_SID}"}}"#),
     );
+    let (reply_order_tx, reply_order_rx) = crossbeam_channel::bounded(1);
+    let reply_backend = backend.clone();
+    let reply_dev = dev.clone();
+    r.mgr.set_reply_observer_for_test(WP510_PLACEHOLDER_SID, Box::new(move |response| {
+        if response.get("ok") == Some(&PyValue::Bool(true)) {
+            let drained = release_reply_follows_drain(&reply_backend, &reply_dev);
+            let _ = reply_order_tx.try_send(drained);
+        }
+    }));
     let release_rig = Arc::clone(&r);
     let (release_tx, release_rx) = crossbeam_channel::bounded(1);
     let release = std::thread::spawn(move || {
+        std::thread::sleep(start_delay);
         let response = release_rig.call(
             "device.release",
             &format!(r#"{{"selector":"{WP510_PLACEHOLDER_SID}"}}"#),
         );
         let _ = release_tx.send(response);
     });
-    let early_release = release_rx.recv_timeout(Duration::from_millis(100));
-    let release_waited = early_release.is_err();
+    // hook 發生於撤銷登記之後；不能以執行緒已 spawn 或固定 100 ms 推測 release 已執行。
+    cancel_rx
+        .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
+        .expect("release 已撤銷在途開埠，才可放行 backend");
     backend.release();
-    let released = match early_release {
-        Ok(response) => response,
-        Err(_) => release_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("attach 排空後 release 應完成"),
-    };
+    let released = release_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("attach 排空後 release 應完成");
+    let drained_at_reply = reply_order_rx
+        .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
+        .expect("成功回覆必須有產生處探針");
+    let release_waited = drained_at_reply;
     release.join().expect("release RPC thread");
     let attached = attach.join().expect("attach RPC thread");
     std::thread::sleep(Duration::from_millis(100));
@@ -9746,6 +9773,7 @@ fn wp510_rpc_failed_close_keeps_placeholder_drain_stalled() {
         j(&attached)
     );
     assert_eq!(dev.close_count(), 1, "晚到 handle 必須恰好嘗試關閉一次");
+    assert!(!release_reply_follows_drain(&backend, &dev), "close 失敗、handle 仍開著時，不得判為已排空");
     assert!(dev.is_open(), "closed:false 回條表示 handle 仍開啟");
     assert_eq!(dev.open_count(), 1, "首次交接只開埠一次");
 
@@ -15267,6 +15295,39 @@ fn wp510r_i20_r2_rpc_release_waits_for_unoffered_close_receipt() {
     assert_eq!(dev.close_count(), 1);
     assert_eq!(dev.open_attempts(), 1);
     assert_eq!(dev.tx_len(), 0, "取消的交接不能開始 PROBE 或登入");
+}
+
+/// 回覆已產生、轉送執行緒卻尚未送入 channel：空 channel 不能代表 RPC 仍在排空。
+#[test]
+fn coverage_release_rejects_early_reply_with_delayed_forwarding() {
+    let (r, backend, _, dev) = wp510_b_placeholder_blocking_rig();
+    let (produced_tx, produced_rx) = crossbeam_channel::bounded(1);
+    let (forward_tx, forward_rx) = crossbeam_channel::bounded::<()>(1);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+    let reply_backend = backend.clone();
+    let sender = std::thread::spawn(move || {
+        // 模擬 RPC 錯誤地提前成功；取樣發生在產生處，然後才暫停轉送。
+        let drained = release_reply_follows_drain(&reply_backend, &dev);
+        produced_tx.send(drained).unwrap();
+        resume_rx.recv().unwrap();
+        forward_tx.send(()).unwrap();
+    });
+    let drained_at_reply = produced_rx.recv().unwrap();
+    let channel_empty = forward_rx.try_recv().is_err();
+    backend.release();
+    resume_tx.send(()).unwrap();
+    sender.join().unwrap();
+    drop(r);
+    assert!(channel_empty, "負對照必須停在回覆產生與轉送之間");
+    assert!(!drained_at_reply,
+        "即使轉送尚未排程，排空前的成功回覆仍須拒絕");
+}
+
+fn release_reply_follows_drain(backend: &Wp510BlockingOpenBackend, dev: &FakeDevice) -> bool {
+    *backend.gate.0.lock().unwrap_or_else(|e| e.into_inner())
+        && dev.open_count() == 1 && dev.close_count() == 1
+        // 只呼叫過 close 不算：close 可能失敗，或已計數但 handle 還開著。
+        && !dev.is_open()
 }
 
 #[test]
