@@ -117,6 +117,16 @@ impl ProcScan for PosixProcScan {
         crate::proc_scan::stop_probe::read_stop_probe(|name| fs::read_to_string(dir.join(name)))
     }
 
+    fn stop_probe_identity(&self, id: &ProcIdentity) -> crate::proc_scan::stop_probe::StopProbe {
+        if !self.proc_root.is_dir() {
+            return crate::proc_scan::stop_probe::StopProbe::unavailable("proc_unavailable");
+        }
+        let dir = self.proc_root.join(id.pid.to_string());
+        crate::proc_scan::stop_probe::read_identity_stop_probe(id.start_ticks, |name| {
+            fs::read_to_string(dir.join(name))
+        })
+    }
+
     fn stopping_serialwrapd(&self) -> Vec<u32> {
         let Ok(entries) = fs::read_dir(&self.proc_root) else { return Vec::new(); };
         let mut pids = Vec::new();

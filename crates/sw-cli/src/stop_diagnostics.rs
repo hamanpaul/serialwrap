@@ -1,6 +1,6 @@
 //! issue 228：停止失敗與 doctor 共用的診斷輸出。
 use crate::ctx::CliCtx;
-use sw_pal::proc_scan::stop_probe::StopProbe;
+use sw_pal::proc_scan::{stop_probe::StopProbe, ProcIdentity};
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 
 pub const RECOVERY: &str = "docs/serialwrap-spec.md#停止診斷與復原issue-228";
@@ -75,12 +75,25 @@ pub fn entry(pid: Option<u32>, probe: &StopProbe) -> PyValue {
     PyValue::Dict(d)
 }
 
-pub fn attach(ctx: &CliCtx<'_>, response: &mut PyDict, pids: &[u32]) {
+/// restart／Windows 停止沿用原身分；只有裸 PID 時保留未知世代，禁止猜測。
+pub fn identities(id: &crate::graceful_stop::DaemonIdentity) -> Vec<ProcIdentity> {
+    let mut identities = id.tree.clone();
+    if let Some(pid) = id.pid {
+        if !identities.iter().any(|id| id.pid == pid) {
+            identities.push(ProcIdentity { pid, start_ticks: None });
+        }
+    }
+    identities.sort_by_key(|id| id.pid);
+    identities.dedup_by_key(|id| id.pid);
+    identities
+}
+
+pub fn attach(ctx: &CliCtx<'_>, response: &mut PyDict, pids: &[ProcIdentity]) {
     let entries = if pids.is_empty() {
         vec![entry(None, &StopProbe::unavailable("pid_unavailable"))]
     } else {
         pids.iter()
-            .map(|pid| entry(Some(*pid), &ctx.p.procs.stop_probe(*pid)))
+            .map(|id| entry(Some(id.pid), &ctx.p.procs.stop_probe_identity(id)))
             .collect()
     };
     response.insert("stop_diagnostics", PyValue::List(entries));

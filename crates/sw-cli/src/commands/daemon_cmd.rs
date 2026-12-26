@@ -520,7 +520,7 @@ pub fn run_daemon_restart(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
         );
         resp.insert("ok", PyValue::Bool(false));
         put_str(&mut resp, "phase", "restart_wait_old_exit");
-        let pids = id.tree.iter().map(|id| id.pid).chain(id.pid).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        let pids = crate::stop_diagnostics::identities(&id);
         crate::stop_diagnostics::attach(ctx, &mut resp, &pids);
         crate::stop_diagnostics::print(ctx, &resp);
         emit(ctx, &resp, Some("daemon.restart"), 1);

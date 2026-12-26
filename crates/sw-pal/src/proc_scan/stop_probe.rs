@@ -112,9 +112,103 @@ pub fn read_stop_probe(mut read: impl FnMut(&str) -> io::Result<String>) -> Stop
     result
 }
 
+/// PID 可能在停止等待或快照中被重用；前後都核對 stat 的 starttime。
+/// 世代改變代表原行程已停止，讀不到身分則不回報另一個行程的狀態。
+pub fn read_identity_stop_probe(
+    expected: Option<u64>,
+    mut read: impl FnMut(&str) -> io::Result<String>,
+) -> StopProbe {
+    fn verify(expected: Option<u64>, stat: io::Result<String>) -> Result<(), StopProbe> {
+        let stat = match stat {
+            Ok(stat) => stat,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(StopProbe::stopped()),
+            Err(_) => return Err(StopProbe::unavailable("identity_unreadable")),
+        };
+        let actual = stat.rsplit_once(')').and_then(|(_, tail)| {
+            tail.split_whitespace().nth(19)?.parse::<u64>().ok()
+        });
+        match (expected, actual) {
+            (Some(expected), Some(actual)) if expected == actual => Ok(()),
+            (Some(_), Some(_)) => Err(StopProbe::stopped()),
+            _ => Err(StopProbe::unavailable("identity_unavailable")),
+        }
+    }
+    if let Err(probe) = verify(expected, read("stat")) { return probe; }
+    let probe = read_stop_probe(&mut read);
+    if let Err(probe) = verify(expected, read("stat")) { return probe; }
+    probe
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stat(ticks: u64) -> String {
+        let mut fields = vec!["0".to_string(); 20];
+        fields[0] = "D".into();
+        fields[19] = ticks.to_string();
+        format!("228 (serialwrapd) {}", fields.join(" "))
+    }
+
+    #[test]
+    fn w1_w3_identity_change_before_or_during_snapshot_is_stopped() {
+        for change_at in [0, 1] {
+            let mut stat_reads = 0;
+            let probe = read_identity_stop_probe(Some(123), |name| {
+                Ok(match name {
+                    "stat" => {
+                        let ticks = if stat_reads >= change_at { 456 } else { 123 };
+                        stat_reads += 1;
+                        stat(ticks)
+                    }
+                    "status" => "State: D (disk sleep)\nSigPnd: 100\n".into(),
+                    "wchan" => "usb_kill_urb".into(),
+                    _ => panic!("非預期的 proc 欄位"),
+                })
+            });
+            assert_eq!(probe.status, "stopped");
+            assert_eq!(probe.state, None);
+            assert!(!probe.stuck_after_kill());
+        }
+    }
+
+    #[test]
+    fn w3_identity_missing_or_unreadable_never_reports_new_process() {
+        for fail_at in [0, 1] {
+            for error in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+                let mut stat_reads = 0;
+                let probe = read_identity_stop_probe(Some(123), |name| {
+                    if name == "stat" {
+                        let current = stat_reads;
+                        stat_reads += 1;
+                        return if current >= fail_at { Err(error.into()) } else { Ok(stat(123)) };
+                    }
+                    Ok(if name == "status" { "State: D (disk sleep)\nSigPnd: 100\n" } else { "usb_kill_urb" }.into())
+                });
+                let expected = if error == io::ErrorKind::NotFound { "stopped" } else { "unavailable" };
+                assert_eq!(probe.status, expected);
+                assert_eq!(probe.state, None);
+            }
+        }
+        for (expected, contents) in [(None, stat(123)), (Some(123), "invalid".into())] {
+            let probe = read_identity_stop_probe(expected, |_| Ok(contents.clone()));
+            assert_eq!(probe.status, "unavailable");
+            assert_eq!(probe.state, None);
+        }
+    }
+
+    #[test]
+    fn w1_identity_unchanged_retains_full_diagnostic() {
+        let probe = read_identity_stop_probe(Some(123), |name| {
+            Ok(match name {
+                "stat" => stat(123),
+                "status" => "State: D (disk sleep)\nShdPnd: 100\n".into(),
+                _ => "usb_kill_urb".into(),
+            })
+        });
+        assert!(probe.stuck_after_kill());
+        assert_eq!(probe.wchan.as_deref(), Some("usb_kill_urb"));
+    }
 
     #[test]
     fn w3_permission_denied_is_not_stopped() {

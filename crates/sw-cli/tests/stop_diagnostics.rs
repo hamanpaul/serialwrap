@@ -297,7 +297,7 @@ fn w1_w4_installed_unit_without_socket_still_has_diagnostics() {
         t.use_real_service();
         let root = fixture(&t, "D (disk sleep)", "0000000000000100");
         let dir = root.path().join(PID.to_string());
-        fs::write(dir.join("cmdline"), b"/home/test/.local/bin/serialwrapd\0").unwrap();
+        fs::write(dir.join("cmdline"), format!("{}\0", t.home().join(".local/bin/serialwrapd").display())).unwrap();
         if mode == "systemd-system" {
             fs::write(dir.join("cgroup"), "0::/system.slice/serialwrap.service\n").unwrap();
         }

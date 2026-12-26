@@ -508,6 +508,11 @@ pub trait ProcScan: Send + Sync {
     fn stop_probe(&self, _pid: u32) -> stop_probe::StopProbe {
         stop_probe::StopProbe::unavailable("unsupported")
     }
+    /// 停止前保留的身分：支援 proc 的後端須在快照前後核對世代。
+    /// Windows 與無 proc 的替身無法核對時明確降級。
+    fn stop_probe_identity(&self, _id: &ProcIdentity) -> stop_probe::StopProbe {
+        stop_probe::StopProbe::unavailable("unsupported")
+    }
     /// 只供 doctor：找出 cmdline 已清空、但 comm 仍為 serialwrapd 且有 D＋SIGKILL 證據的殘留。
     /// 不加入一般實例掃描，避免變更停止／更新流程的候選集合。
     fn stopping_serialwrapd(&self) -> Vec<u32> { Vec::new() }
