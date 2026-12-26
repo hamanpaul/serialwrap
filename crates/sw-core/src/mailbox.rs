@@ -9,9 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use crossbeam_channel::Sender;
-#[cfg(feature = "test-fakes")]
-use crossbeam_channel::{bounded, Receiver};
+use crossbeam_channel::{bounded, Receiver, Sender};
 
 use crate::lane::{box_bounded, box_unbounded, gated, BoxReceiver, BoxSender, GatedReceiver, GatedSender};
 use sw_pal::traits::{Clock, HolderReport, PalError};
@@ -27,6 +25,21 @@ use crate::session_core::{FlashReject, FlashReply, ProbeGrant, ProbeId, SessionR
 use crate::tx_writer::{OpId, TxReport};
 use crate::uart_bridge::{IoWorker, RxShared};
 use crate::Mono;
+
+/// RX 排空期限的旗標與容量一通知；旗標在送通知前發布，避免檢查與停放間漏喚醒。
+#[derive(Debug)]
+pub struct DrainExpiry {
+    expired: AtomicBool,
+    changed: (Sender<()>, Receiver<()>),
+}
+impl DrainExpiry {
+    pub fn new() -> Self { Self { expired: AtomicBool::new(false), changed: bounded(1) } }
+    pub fn load(&self, order: std::sync::atomic::Ordering) -> bool { self.expired.load(order) }
+    pub fn store(&self, value: bool, order: std::sync::atomic::Ordering) {
+        self.expired.store(value, order);
+        if value { let _ = self.changed.0.try_send(()); }
+    }
+}
 
 /// RPC 回覆通道（容量 1；接收端已離開時丟棄）。
 pub type Reply = Sender<Result<PyDict, PyErr>>;
@@ -150,7 +163,7 @@ pub enum ControlEvent {
         epoch: u64,
         rx_seq: u64,
         reply: Sender<()>,
-        expired: Arc<AtomicBool>,
+        expired: Arc<DrainExpiry>,
     },
     WorkerStopped(WorkerStoppedReceipt),
     WorkerDrainTimeout {
@@ -821,6 +834,10 @@ impl Mailbox {
                 deadline,
                 wait,
             );
+            let expiry = self.drain_barriers.front().and_then(|ev| match &**ev {
+                ControlEvent::DrainDataBarrier { expired, .. } => Some(expired.changed.1.clone()),
+                _ => None,
+            }).unwrap_or_else(crossbeam_channel::never);
             let timeout = wait.map(crossbeam_channel::after).unwrap_or_else(crossbeam_channel::never);
             if full_backlog {
                 #[cfg(feature = "test-fakes")]
@@ -866,6 +883,7 @@ impl Mailbox {
                             if self.control_closed && self.safety_closed { return None; }
                         }
                     },
+                    recv(expiry) -> _ => {},
                     recv(changed) -> _ => {},
                     recv(timeout) -> _ => {}
                 }
@@ -950,6 +968,7 @@ impl Mailbox {
                             }
                         }
                     },
+                    recv(expiry) -> _ => {},
                     recv(changed) -> _ => {},
                     recv(timeout) -> _ => {}
                 }
@@ -996,7 +1015,7 @@ impl Mailbox {
     }
     /// 測試決定性（二）：等待中的 drain barrier 逾時旗標（由其他執行緒設定；設定後 actor 需要重新判定）。
     #[cfg(feature = "test-fakes")]
-    fn drain_barrier_expiry_for_test(&self) -> Vec<Arc<AtomicBool>> {
+    fn drain_barrier_expiry_for_test(&self) -> Vec<Arc<DrainExpiry>> {
         self.drain_barriers
             .iter()
             .filter_map(|ev| match &**ev {
@@ -1015,7 +1034,7 @@ fn settle_wait_lanes(
     safety: &Receiver<Box<ControlEvent>>,
     data: &Receiver<DataEvent>,
     control: Option<&Receiver<Box<ControlEvent>>>,
-    expiry: Vec<Arc<AtomicBool>>,
+    expiry: Vec<Arc<DrainExpiry>>,
     wake: &(Sender<()>, Receiver<()>),
     changed: &Receiver<()>,
     deadline: Option<Mono>,
@@ -1026,6 +1045,7 @@ fn settle_wait_lanes(
         return wait;
     }
     let (s, d, c) = (safety.clone(), data.clone(), control.cloned());
+    let expiry_changed: Vec<_> = expiry.iter().map(|flag| flag.changed.1.clone()).collect();
     let mut spec = ParkSpec::new("actor mailbox").pending(move || {
         !s.is_empty()
             || !d.is_empty()
@@ -1049,6 +1069,7 @@ fn settle_wait_lanes(
     }
     select.recv(&wake.1);
     select.recv(changed);
+    for changed in &expiry_changed { select.recv(changed); }
     match wait { Some(wait) => { let _ = select.ready_timeout(wait); }, None => { select.ready(); } }
     drop(park);
     // 戳記只用來提前醒來；醒來後由呼叫端重新判定期限。

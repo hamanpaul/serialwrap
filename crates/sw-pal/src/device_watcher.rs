@@ -25,7 +25,7 @@ pub struct WatcherHandle {
 mod inotify;
 
 /// J11：消費者真正有待辦時才給下一個掃描期限；通知用於新增待辦。
-pub type Maintenance = (Receiver<()>, Box<dyn Fn() -> Option<u64> + Send>);
+pub type Maintenance = (Receiver<()>, Box<dyn Fn(&Receiver<()>) -> Option<u64> + Send>);
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -93,7 +93,9 @@ impl DeviceWatcher {
                                 panic_message(error.as_ref())
                             ),
                             "WARNING device watcher tick 例外，略過本輪",
-                        ) },
+                        );
+                            if !send_or_stop(&tx, &poll_stop_rx, WatcherEvent::ScanFailed(crate::traits::PalError::from_errno(5))) { break; }
+                        },
                     }
 
                     #[cfg(target_os = "linux")]
@@ -108,8 +110,12 @@ impl DeviceWatcher {
                     let mut deadline = clock.mono_ns().saturating_add(interval.as_nanos().min(u64::MAX as u128) as u64);
                     loop {
                         if event_driven {
-                            if let Some(at) = maintenance.as_ref().and_then(|m| (m.1)()) { deadline = deadline.min(at); }
+                            if let Some(at) = maintenance.as_ref().and_then(|m| (m.1)(&poll_stop_rx)) {
+                                // 失敗尚未消費的到期工作不能穿透本輪退避。
+                                if !retry { deadline = deadline.min(at); }
+                            }
                         }
+                        if !poll_stop_rx.is_empty() { let _ = done_tx.send(()); return; }
                         let now = clock.mono_ns();
                         if now >= deadline { break; }
                         let left = Duration::from_nanos(deadline - now);

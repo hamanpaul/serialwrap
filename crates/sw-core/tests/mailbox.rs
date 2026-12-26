@@ -843,7 +843,6 @@ fn lane_witness_counts_data_returned_via_stopped_and_pending_paths() {
 /// 過期世代立即可執行，以及 `drain_control_for_exit` 完整匯集各緩衝區。
 #[test]
 fn mailbox_drain_barrier_pending_flush_and_exit_drain() {
-    use std::sync::atomic::AtomicBool;
     let clock = FakeClock::at(0, 0);
     let cap = sw_core::resources::MAILBOX_STASH_MAX;
 
@@ -855,7 +854,7 @@ fn mailbox_drain_barrier_pending_flush_and_exit_drain() {
             epoch: 1,
             rx_seq: 2,
             reply: reply_tx,
-            expired: Arc::new(AtomicBool::new(false)),
+            expired: Arc::new(sw_core::mailbox::DrainExpiry::new()),
         })
         .expect("barrier 送入 control lane");
     mb.data_sender().send(rx_chunk(1, 1)).unwrap();
@@ -925,7 +924,7 @@ fn mailbox_drain_barrier_pending_flush_and_exit_drain() {
             epoch: 1,
             rx_seq: 0,
             reply: b_tx,
-            expired: Arc::new(AtomicBool::new(false)),
+            expired: Arc::new(sw_core::mailbox::DrainExpiry::new()),
         })
         .unwrap();
     step_rx.recv_timeout(Duration::from_secs(5)).expect("barrier 已收");

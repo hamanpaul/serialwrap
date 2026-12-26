@@ -20,6 +20,7 @@ pub(super) struct Watch {
     fd: Arc<OwnedFd>,
     dirs: Vec<PathBuf>,
     paths: Arc<Mutex<BTreeMap<i32, PathBuf>>>,
+    targets: Arc<Mutex<Vec<PathBuf>>>,
     stop: Arc<WakeFd>,
     thread: Option<JoinHandle<()>>,
     pub events: Receiver<()>,
@@ -34,9 +35,9 @@ impl Watch {
         let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
         let stop = WakeFd::new()?;
         let (tx, events) = bounded(1);
-        let mut watch = Self { fd, dirs, paths: Arc::new(Mutex::new(BTreeMap::new())), stop, thread: None, events };
+        let mut watch = Self { fd, dirs: dirs.clone(), paths: Arc::new(Mutex::new(BTreeMap::new())), targets: Arc::new(Mutex::new(dirs.clone())), stop, thread: None, events };
         watch.refresh()?;
-        let (fd, stop, paths, dirs) = (watch.fd.clone(), watch.stop.clone(), watch.paths.clone(), watch.dirs.clone());
+        let (fd, stop, paths, targets) = (watch.fd.clone(), watch.stop.clone(), watch.paths.clone(), watch.targets.clone());
         watch.thread = Some(std::thread::Builder::new().name("device-inotify".into()).spawn(move || {
             let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: stop.read_fd(), events: libc::POLLIN, revents: 0 }];
@@ -55,6 +56,7 @@ impl Watch {
                     break;
                 }
                 let paths = paths.lock().unwrap_or_else(|e| e.into_inner());
+                let dirs = targets.lock().unwrap_or_else(|e| e.into_inner());
                 let mut offset = 0;
                 let mut relevant = false;
                 while offset + std::mem::size_of::<libc::inotify_event>() <= n as usize {
@@ -80,24 +82,61 @@ impl Watch {
     }
     /// 所有存在的祖先也掛上監看（只接收通往指定目錄的名稱），涵蓋祖先被搬走再重建。
     pub fn refresh(&mut self) -> PalResult<bool> {
-        let mut wanted = BTreeSet::new();
-        for dir in &self.dirs {
-            for path in dir.ancestors() {
-                if path.is_dir() { wanted.insert(path.to_path_buf()); }
-            }
-        }
         let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
         let mut next = BTreeMap::new();
-        for path in wanted {
-            #[cfg(all(test, feature = "test-fakes"))]
-            BEFORE_ADD.with(|hook| { if let Some(hook) = hook.borrow_mut().as_mut() { hook(&path); } });
-            let name = CString::new(path.as_os_str().as_bytes()).unwrap();
-            let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO
-                | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_ONLYDIR;
-            let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), name.as_ptr(), mask) };
-            if wd < 0 { return Err(posix_io_error(std::io::Error::last_os_error())); }
-            next.insert(wd, path);
+        let mut targets = self.dirs.clone();
+        let mut seen = BTreeSet::new();
+        let mut index = 0;
+        let mut depths = BTreeMap::new();
+        while index < targets.len() {
+            let target = targets[index].clone();
+            index += 1;
+            if !seen.insert(target.clone()) { continue; }
+            // J10：由已掛載的祖先往下查；不存在的下一層若剛好建立，父層事件仍會保留。
+            for path in target.ancestors().collect::<Vec<_>>().into_iter().rev() {
+                if !path.is_dir() { break; }
+                #[cfg(all(test, feature = "test-fakes"))]
+                BEFORE_ADD.with(|hook| { if let Some(hook) = hook.borrow_mut().as_mut() { hook(path); } });
+                let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+                let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO
+                    | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_ONLYDIR;
+                let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), name.as_ptr(), mask) };
+                if wd < 0 {
+                    let error = std::io::Error::last_os_error();
+                    // 查詢與掛載之間被移除：父目錄已監看，下一輪事件會重掛。
+                    if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) { break; }
+                    return Err(posix_io_error(error));
+                }
+                next.insert(wd, path.to_path_buf());
+            }
+            // 掃描依賴連結本身與其目標；斷鏈也要監看最近存在的祖先。
+            let entries: Vec<_> = if self.dirs.contains(&target) {
+                std::fs::read_dir(&target).ok().into_iter().flatten().filter_map(Result::ok).map(|e| e.path()).collect()
+            } else { vec![target.clone()] };
+            for entry in entries {
+                let mut resolved = PathBuf::new();
+                for component in entry.components() {
+                    resolved.push(component);
+                    if let Ok(link) = std::fs::read_link(&resolved) {
+                        let dest = if link.is_absolute() { link } else {
+                            // 相對目標相對於實際父目錄；父目錄本身也可能是連結。
+                            let parent = resolved.parent().unwrap();
+                            std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()).join(link)
+                        };
+                        let mut normalized = PathBuf::new();
+                        for c in dest.components() {
+                            match c { std::path::Component::ParentDir => { normalized.pop(); }, std::path::Component::CurDir => {}, c => normalized.push(c) }
+                        }
+                        // Linux 的連結解析上限 40；循環連結不可能成為掃描結果。
+                        if !targets.contains(&normalized) && *depths.get(&target).unwrap_or(&0) < 40 {
+                            depths.insert(normalized.clone(), depths.get(&target).copied().unwrap_or(0) + 1);
+                            targets.push(normalized);
+                        }
+                    }
+                }
+            }
         }
+        *self.targets.lock().unwrap_or_else(|e| e.into_inner()) = targets;
         let changed = *paths != next;
         for wd in paths.keys().filter(|wd| !next.contains_key(wd)) {
             unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), *wd); }

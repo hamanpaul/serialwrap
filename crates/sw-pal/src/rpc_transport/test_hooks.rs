@@ -27,5 +27,5 @@ pub fn observe_creating_wake(hook: Option<Box<dyn FnMut()>>) { CREATE.with(|v| *
 /// R2：凍住退避到期事件，只允許真正的停止通知結束 condvar 等待。
 pub fn freeze_wait_deadlines() { FREEZE.with(|v| v.set(true)); }
 pub(crate) fn wait_timeout(d: Option<Duration>) -> Option<Duration> {
-    if FREEZE.with(Cell::get) { None } else { d }
+    if FREEZE.with(Cell::get) { d.map(|_| Duration::from_secs(3600)) } else { d }
 }

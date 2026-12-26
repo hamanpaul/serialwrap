@@ -66,7 +66,7 @@ fn i2_i4_i5_i6_reaper_wait_command_receipt_and_stop() {
     assert!(t.elapsed() <= LATENCY, "I5：命令喚醒過慢");
     recv(&waits);
     let (reply, ack) = bounded(1);
-    let expired = Arc::new(AtomicBool::new(false));
+    let expired = Arc::new(sw_core::mailbox::DrainExpiry::new());
     let t = Instant::now();
     events.send(ControlEvent::DrainDataBarrier { epoch: 1, rx_seq: 1, reply, expired: expired.clone() }).unwrap();
     assert_eq!(ack.recv_timeout(GUARD), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
@@ -500,7 +500,37 @@ fn j9_expired_drain_barrier_wakes_parked_mailbox_before_worker_stopped() {
     assert!(sw_core::uart_bridge::wait_for_rx_dispatch_with_timeout_for_test(&safety, 1, 1, Duration::from_millis(100)).is_err());
     let result = finished.recv_timeout(Duration::from_millis(200));
     // 清理舊版的無限等待，不把清理喚醒算成成功。
-    safety.send(ControlEvent::Tick).unwrap();
+    let _ = safety.send(ControlEvent::Tick);
     actor.join().unwrap();
     assert_eq!(result.ok(), Some(true), "到期旗標必須直接喚醒信箱");
+}
+
+/// 屏障已停放後才設旗標，排除剛好在停放前到期而假綠。
+#[test]
+fn j9_drain_expiry_flag_after_parking_wakes_without_tick() {
+    use sw_core::mailbox::{DrainExpiry, Mailbox, MailboxItem};
+    let clock = sw_pal::fakes::clock::FakeClock::at(0, 0);
+    let waits = clock.subscribe_idle_waits();
+    let mut mailbox = Mailbox::new(4, 4);
+    let safety = mailbox.safety_sender();
+    let expired = Arc::new(DrainExpiry::new());
+    let (reply, _ack) = bounded(1);
+    safety.send(ControlEvent::DrainDataBarrier { epoch: 1, rx_seq: 1, reply, expired: expired.clone() }).unwrap();
+    let (done, finished) = bounded(1);
+    let c = clock.clone();
+    let actor = std::thread::spawn(move || {
+        let item = mailbox.recv_next((1, 0), Some(1), None, &*c);
+        done.send(matches!(item, Some(MailboxItem::Control(ControlEvent::DrainDataBarrier { .. })))).unwrap();
+    });
+    // 第一次等待尚未把 safety lane 的屏障移入待排空佇列；第二次才已檢查過未到期旗標。
+    for _ in 0..2 {
+        let (name, timeout) = recv(&waits);
+        assert_eq!(name, "actor-mailbox");
+        assert_eq!(timeout, None);
+    }
+    expired.store(true, Ordering::Release);
+    let result = finished.recv_timeout(Duration::from_secs(1));
+    let _ = safety.send(ControlEvent::Tick);
+    actor.join().unwrap();
+    assert_eq!(result.ok(), Some(true), "已停放的屏障到期必須直接喚醒");
 }

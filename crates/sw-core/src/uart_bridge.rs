@@ -9333,7 +9333,7 @@ fn wait_for_rx_dispatch_with_timeout(
     timeout: Duration,
 ) -> Result<(), PalError> {
     let (reply, ack) = bounded(1);
-    let expired = Arc::new(AtomicBool::new(false));
+    let expired = Arc::new(crate::mailbox::DrainExpiry::new());
     let deadline = Instant::now() + timeout;
     if let Err(error) = safety.send_timeout(
         ControlEvent::DrainDataBarrier {

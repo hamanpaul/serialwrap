@@ -959,6 +959,7 @@ impl LineQuietTestMode {
 
 /// manager 與各 executor／worker 共用的依賴與狀態。
 struct Shared {
+    watcher_changed: (Sender<()>, Receiver<()>),
     /// 在途的背景工作數：開埠／持久化工作者已受理、尚未執行完的工作，以及已建立、尚未結束的 attach worker 執行緒。工作
     /// 送出最後一個事件（`BridgeOpened`、`StateCommitted`、收尾後的重新 attach）之後才減一；測試台以它判定靜止。
     background_jobs: Arc<AtomicUsize>,
@@ -1179,6 +1180,7 @@ pub struct SessionManager {
     note_rx: Receiver<ManagerNote>,
     pump_lock: Arc<Mutex<()>>,
     pump_stop: Sender<()>,
+    maintenance_query: Sender<Sender<Option<u64>>>,
     /// S2-PAR-wp510r：回收者與送達者背景執行緒（`shutdown` 第二階段停止並 join）。
     reaper: Mutex<Option<crate::custody::ReaperThread>>,
     deliverer: Mutex<Option<crate::custody::DelivererThread>>,
@@ -6674,6 +6676,7 @@ impl OpenCtx {
         if let (Err(failure), Some(wait)) = (&opened, waited) {
             if !matches!(failure, OpenFailure::CloseUnconfirmed(_)) {
                 lock(&self.shared.inner).resume_name_wait(wait);
+                let _ = self.shared.watcher_changed.0.try_send(());
             }
         }
         opened
@@ -8834,7 +8837,9 @@ impl SessionManager {
                 .entry(target_sid(p))
                 .or_insert_with(|| p.device_by_id.clone());
         }
+        let wal_maintenance = wal.subscribe_maintenance();
         let shared = Arc::new(Shared {
+            watcher_changed: crossbeam_channel::bounded(1),
             background_jobs: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-fakes")]
             line_quiet_override_ns: Mutex::new(LineQuietTestMode::Product),
@@ -8972,6 +8977,7 @@ impl SessionManager {
         ));
         shared.bootstrap_sessions(&load.profiles, initial_devices);
         let (pump_stop, pump_stopped) = crossbeam_channel::bounded(1);
+        let (maintenance_query, maintenance_requests) = crossbeam_channel::bounded::<Sender<Option<u64>>>(1);
         let mgr = Arc::new(SessionManager {
             shared: shared.clone(),
             watcher_tx,
@@ -8979,6 +8985,7 @@ impl SessionManager {
             note_rx: note_rx.clone(),
             pump_lock: Arc::new(Mutex::new(())),
             pump_stop,
+            maintenance_query,
             reaper: Mutex::new(Some(reaper_thread)),
             deliverer: Mutex::new(Some(deliverer_thread)),
             _console: console,
@@ -9002,12 +9009,14 @@ impl SessionManager {
                     sel.recv(&watcher_rx);
                     sel.recv(&note_rx);
                     sel.recv(&pump_stopped);
+                    let query_index = sel.recv(&maintenance_requests);
+                    let wal_index = sel.recv(&wal_maintenance);
                     #[cfg(feature = "test-fakes")]
                     let settle_park = {
-                        let (watcher, note, stopped) = (watcher_rx.clone(), note_rx.clone(), pump_stopped.clone());
+                        let (watcher, note, stopped, query, wal) = (watcher_rx.clone(), note_rx.clone(), pump_stopped.clone(), maintenance_requests.clone(), wal_maintenance.clone());
                         sw_pal::fakes::settle::park(
                             sw_pal::fakes::settle::ParkSpec::new("session-manager 等事件")
-                                .pending(move || !watcher.is_empty() || !note.is_empty() || !stopped.is_empty()),
+                                .pending(move || !watcher.is_empty() || !note.is_empty() || !stopped.is_empty() || !query.is_empty() || !wal.is_empty()),
                         )
                     };
                     #[cfg(feature = "test-fakes")]
@@ -9024,9 +9033,15 @@ impl SessionManager {
                         }
                     }
                     if shared.closed.load(Ordering::SeqCst) { break; }
+                    let query = if ready == Some(query_index) { maintenance_requests.try_recv().ok() } else { None };
+                    if ready == Some(wal_index) {
+                        let _ = wal_maintenance.try_recv();
+                        let _ = shared.watcher_changed.0.try_send(());
+                    }
                     {
                         let _guard = lock(&pump_lock);
-                        drain_events(&shared, &watcher_rx, &note_rx)
+                        drain_events(&shared, &watcher_rx, &note_rx);
+                        if let Some(reply) = query { let _ = reply.try_send(shared.watcher_deadline()); }
                     };
                 }
                 #[cfg(feature = "test-fakes")]
@@ -11031,30 +11046,41 @@ impl SessionManager {
     /// DeviceWatcher → manager 的事件送端（Delta 轉 `update_devices`、Tick 轉 `on_tick`）。
     /// J11：只有真正有名稱等待／重判、同板 override 重試或 WAL 延後輪替時才保留期限。
     pub fn watcher_maintenance(self: &Arc<Self>) -> sw_pal::device_watcher::Maintenance {
-        let changed = self.shared.wal.subscribe_maintenance(); // 先訂閱，再由 watcher 查狀態。
-        let shared = self.shared.clone();
-        let manager = self.clone();
-        (changed, Box::new(move || {
-            // 等本輪 Tick 完成再取期限，避免消費者尚未清掉的到期項目造成連續掃描。
-            manager.pump();
-            let now = shared.clock.mono_ns();
-            let inner = lock(&shared.inner);
-            let names = inner.settling.values().map(|s| {
-                let max = s.first_seen_ns.saturating_add(NAME_SETTLE_MAX_NS);
-                if inner.last_scan_succeeded {
-                    s.stable_since_ns.saturating_add(NAME_SETTLE_STABLE_NS).min(max)
-                } else { max }
-            }).min();
-            let legacy = lock(&shared.legacy_overrides);
-            let retry = !inner.recheck_names.is_empty() || inner.sessions.values().any(|e| {
-                shared.yaml_declared.get(&e.sid).is_some_and(|declared| {
-                    legacy.contains(&e.sid) && !e.released_placeholder && e.profile.device_by_id != *declared
-                        && inner.devices.get(declared).is_some_and(|info| device_names(info).contains(&e.profile.device_by_id.as_str()))
-                        && inner.session_by_id(declared).is_none()
-                })
-            }) || shared.wal.has_maintenance();
-            let retry_at = retry.then(|| now.saturating_add(1_000_000_000));
-            names.into_iter().chain(retry_at).min()
+        let changed = self.shared.watcher_changed.1.clone();
+        let requests = self.maintenance_query.clone();
+        #[cfg(feature = "test-fakes")]
+        let clock = self.shared.clock.clone();
+        (changed, Box::new(move |stop| {
+            let (reply, response) = crossbeam_channel::bounded(1);
+            // 只送出查詢；manager 在原有 pump 工作之後回覆。停止不等待 pump_lock 或滿載 actor。
+            let mut reply = reply;
+            loop {
+                if !stop.is_empty() { return None; }
+                match requests.try_send(reply) {
+                    Ok(()) => break,
+                    Err(crossbeam_channel::TrySendError::Disconnected(_)) => return None,
+                    Err(crossbeam_channel::TrySendError::Full(value)) => reply = value,
+                }
+                let mut select = crossbeam_channel::Select::new_biased();
+                let stopped = select.recv(stop);
+                select.send(&requests);
+                if select.ready() == stopped { return None; }
+            }
+            loop {
+                if !stop.is_empty() { return None; }
+                match response.try_recv() {
+                    Ok(deadline) => return deadline,
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => return None,
+                    Err(crossbeam_channel::TryRecvError::Empty) => {},
+                }
+                let mut select = crossbeam_channel::Select::new_biased();
+                let stopped = select.recv(stop);
+                select.recv(&response);
+                #[cfg(feature = "test-fakes")]
+                clock.observe_idle_wait("watcher-maintenance-response", None);
+                // ready 允許虛假喚醒；回到非阻塞接收，停止仍在同一個等待集合。
+                if select.ready() == stopped { return None; }
+            }
         }))
     }
 
@@ -12648,5 +12674,28 @@ mod shutdown_line_settle_tests {
                 assert!(!state.shutdown_freeze_pending);
             });
         }
+    }
+}
+
+impl Shared {
+    fn watcher_deadline(&self) -> Option<u64> {
+        let now = self.clock.mono_ns();
+        let inner = lock(&self.inner);
+        let names = inner.settling.values().map(|s| {
+            let max = s.first_seen_ns.saturating_add(NAME_SETTLE_MAX_NS);
+            if inner.last_scan_succeeded {
+                s.stable_since_ns.saturating_add(NAME_SETTLE_STABLE_NS).min(max)
+            } else { max }
+        }).min();
+        let legacy = lock(&self.legacy_overrides);
+        let retry = !inner.recheck_names.is_empty() || inner.sessions.values().any(|e| {
+            self.yaml_declared.get(&e.sid).is_some_and(|declared| {
+                legacy.contains(&e.sid) && !e.released_placeholder && e.profile.device_by_id != *declared
+                && inner.devices.get(declared).is_some_and(|info| device_names(info).contains(&e.profile.device_by_id.as_str()))
+                && inner.session_by_id(declared).is_none()
+            })
+        }) || self.wal.has_maintenance();
+        let retry_at = retry.then(|| now.saturating_add(1_000_000_000));
+        names.into_iter().chain(retry_at).min()
     }
 }

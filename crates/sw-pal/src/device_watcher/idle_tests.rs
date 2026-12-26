@@ -190,21 +190,34 @@ fn j10_fixed_symlink_target_creation_and_removal_wake_scan() {
 
 #[test]
 fn j11_scan_panic_reports_failure_and_backs_off_past_expired_maintenance() {
-    struct Panics(std::path::PathBuf);
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Panics(std::path::PathBuf, Arc<AtomicUsize>);
     impl DeviceSource for Panics {
         fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![self.0.clone()]) }
-        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> { panic!("測試掃描 panic") }
+        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            panic!("測試掃描 panic")
+        }
     }
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::at(1_000_000_000, 0);
     let waits = clock.subscribe_idle_waits();
     let (tx, rx) = bounded(32);
     let (_notify, changed) = bounded(1);
-    let handle = DeviceWatcher::start_with_maintenance(Box::new(Panics(dir.path().to_path_buf())), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|| Some(0)))));
+    let scans = Arc::new(AtomicUsize::new(0));
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(Panics(dir.path().to_path_buf(), scans.clone())), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_| Some(0)))));
     let event = rx.recv_timeout(Duration::from_secs(2));
-    // 先結束 watcher，即使舊實作忙迴圈也不留下執行緒。
+    // 舊實作漏送失敗時先結束 watcher，忙迴圈也不留下執行緒。
     let wait = waits.recv_timeout(Duration::from_millis(100));
-    handle.stop();
-    assert!(matches!(event, Ok(WatcherEvent::ScanFailed(_))), "panic 必須結算掃描失敗：{event:?}");
+    if !matches!(event, Ok(WatcherEvent::ScanFailed(_))) {
+        handle.stop();
+        panic!("panic 必須結算掃描失敗：{event:?}");
+    }
     assert_eq!(wait.unwrap().1, Some(Duration::from_secs(1)), "失敗時不可重用已過期維護期限");
+    assert_eq!(scans.load(Ordering::SeqCst), 1, "假時鐘未前進不得再次掃描");
+    clock.advance(Duration::from_secs(1));
+    assert!(matches!(rx.recv_timeout(GUARD).unwrap(), WatcherEvent::ScanFailed(_)));
+    wait_duration(&waits, Duration::from_secs(1));
+    assert_eq!(scans.load(Ordering::SeqCst), 2, "連續 panic 仍須遵守下一秒期限");
+    handle.stop();
 }

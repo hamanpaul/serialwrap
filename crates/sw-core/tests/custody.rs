@@ -350,7 +350,7 @@ fn test_reaper_drain_data_barrier_not_confirmed_and_expires() {
     );
 
     let (reply, ack) = bounded(1);
-    let expired = Arc::new(AtomicBool::new(false));
+    let expired = Arc::new(sw_core::mailbox::DrainExpiry::new());
 
     // 發送 DrainDataBarrier 給回收者
     reaper_event_tx.send(ControlEvent::DrainDataBarrier {
