@@ -10560,6 +10560,10 @@ impl SessionManager {
             }
         }
         let row_updates = changed_alias_rows(&original_registry, &registry);
+        #[cfg(feature = "test-fakes")]
+        if let Some(hook) = lock(&self.shared.alias_pre_commit_hook).as_ref() {
+            hook();
+        }
         let inner = lock(&self.shared.inner);
         let target_sid = live.as_ref().map(|(sid, _, _, _)| sid.as_str());
         if selector_name_taken(&inner, &requested_alias, target_sid) {

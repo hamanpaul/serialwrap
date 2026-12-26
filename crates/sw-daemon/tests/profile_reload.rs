@@ -1019,3 +1019,124 @@ fn m1_offline_target_attaches_only_on_later_hotplug() {
     assert_eq!(dev.open_count(), 1);
     assert_eq!(r.mgr.profile_for_test("t:COM0").unwrap().template.timeout_s, 23.0);
 }
+
+/// V053-c053581-1：assign 的舊快照不得在 reload 交換後覆寫 YAML owner；兩種順序都保留 owner。
+#[test]
+fn m1_concurrent_alias_assignment_and_reload_preserve_owner() {
+    use std::time::Duration;
+    let (r, source) = rig();
+    *source.0.lock().unwrap() = yaml(10, &target_line("COM2", BY_ID_C).replace("}", ", alias: scope}"));
+    let (paused_tx, paused_rx) = crossbeam_channel::bounded(1);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+    r.mgr.set_alias_pre_commit_hook_for_test(Box::new(move || {
+        paused_tx.send(()).unwrap();
+        resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    }));
+    let mgr = r.mgr.clone();
+    let assign = std::thread::spawn(move || mgr.alias_assign("/offline/A", "scope", None).unwrap());
+    paused_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    r.mgr.set_alias_pre_lock_hook_for_test(Box::new(move || { entered_tx.send(()).unwrap(); }));
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let mgr = r.mgr.clone();
+    let reload_worker = std::thread::spawn(move || { done_tx.send(mgr.reload_profiles()).unwrap(); });
+    entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    // 等待已抵達鎖前的 reload；舊程式會在 assign 仍暫停時完成。修正後由操作鎖阻擋。
+    let early = done_rx.recv_timeout(Duration::from_secs(1)).ok();
+    resume_tx.send(()).unwrap();
+    assert_ok(&assign.join().unwrap());
+    let result = early.unwrap_or_else(|| done_rx.recv_timeout(Duration::from_secs(30)).unwrap());
+    reload_worker.join().unwrap();
+    assert_eq!(result.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"), "{result:?}");
+    assert!(r.session("COM2").is_none());
+    let aliases = r.call("alias.list", "{}");
+    assert_eq!(alias_entry(&aliases, "scope").get("device_by_id").and_then(PyValue::as_str), Some("/offline/A"));
+
+    // 相反順序：先建立 YAML target，assign 應保留 YAML 列並記錄衝突，不可改寫 owner。
+    let (r, source) = rig();
+    *source.0.lock().unwrap() = yaml(10, &target_line("COM2", BY_ID_C).replace("}", ", alias: scope}"));
+    assert_ok(&reload(&r));
+    assert_ok(&r.call("alias.assign", r#"{"by_id":"/offline/A","alias":"scope"}"#));
+    let aliases = r.call("alias.list", "{}");
+    let row = alias_entry(&aliases, "scope");
+    assert_eq!(row.get("session_id").and_then(PyValue::as_str), Some("t:COM2"));
+    assert!(format!("{row:?}").contains("/offline/A"));
+    assert_eq!(r.mgr.profile_for_test("t:COM2").unwrap().alias, "scope");
+}
+
+fn alias_entry(reply: &PyDict, alias: &str) -> PyDict {
+    reply.get("aliases").and_then(PyValue::as_array).unwrap().iter().find_map(|v| match v {
+        PyValue::Dict(row) if row.get("alias").and_then(PyValue::as_str) == Some(alias) => Some(row.clone()),
+        _ => None,
+    }).unwrap_or_else(|| panic!("找不到 alias {alias}：{reply:?}"))
+}
+
+fn fallback_board() -> (ServiceRig, Arc<Source>, sw_pal::fakes::serial::FakeDevice) {
+    let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
+    let dev = serial.add_device(REAL_A);
+    let initial = "profiles:\n  board:\n    platform: passthrough\n    prompt_regex: '$^'\n    login_regex: '$^'\n    password_regex: '$^'\n    ready_probe: ''\n";
+    let r = ServiceRig::build_with_serial_backend(RigSpec {
+        yaml: initial.into(), devices: Vec::new(), explicit_target_count: 0,
+        allowlist: None, wait_ready: Vec::new(),
+    }, Some(serial));
+    let source = Arc::new(Source(Mutex::new(initial.into())));
+    r.mgr.set_profile_source(source.clone(), source.read().unwrap());
+    (r, source, dev)
+}
+
+fn attach_fallback(r: &ServiceRig) {
+    r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
+    })]);
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
+    assert_eq!(r.session("COM0").unwrap().get("profile_source").and_then(PyValue::as_str), Some("fallback"));
+}
+
+fn detected_board_yaml(baud: u32) -> String {
+    format!("profiles:\n  board:\n    platform: shell\n    prompt_regex: 'root@t:.*# '\n    ready_probe: 'echo __READY__${{nonce}}'\n    timeout_s: 31\n    uart: {{baud: {baud}}}\n")
+}
+
+/// V053-c053581-2：同名命中不可奪走離線裝置的 alias，也不可重算仍有效的自動名稱。
+#[test]
+fn m3_same_name_hit_preserves_offline_owner_and_automatic_alias() {
+    let (r, source, dev) = fallback_board();
+    assert_ok(&r.call("alias.assign", r#"{"by_id":"/offline/B","alias":"board+1"}"#));
+    let before = alias_entry(&r.call("alias.list", "{}"), "board+1");
+    attach_fallback(&r);
+    assert_eq!(r.mgr.profile_for_test("board:COM0").unwrap().alias, "board+2");
+    *source.0.lock().unwrap() = detected_board_yaml(57600);
+    assert_ok(&reload(&r));
+    dev.take_tx();
+    install_shell_replies(&dev);
+    dev.on_tx_match(r"^$", Box::new(|_| b"root@t:/# ".to_vec()));
+    assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.wait_state("COM0", "READY");
+    assert_eq!(alias_entry(&r.call("alias.list", "{}"), "board+1"), before);
+    assert_eq!(r.mgr.profile_for_test("board:COM0").unwrap().alias, "board+2");
+}
+
+/// V053-c053581-3：SetProfile 與 bridge 提交之間再次 reload，必須重偵測並以最新鮑率提交。
+#[test]
+fn m3_second_reload_before_bridge_retries_fallback_with_latest_uart() {
+    let (r, source, dev) = fallback_board();
+    attach_fallback(&r);
+    *source.0.lock().unwrap() = detected_board_yaml(57600);
+    assert_ok(&reload(&r));
+    let mgr = r.mgr.clone();
+    r.mgr.set_rematerialize_after_set_profile_hook_for_test("board:COM0", Box::new(move || {
+        *source.0.lock().unwrap() = detected_board_yaml(38400);
+        assert_ok(&mgr.reload_profiles());
+    }));
+    dev.take_tx();
+    install_shell_replies(&dev);
+    dev.on_tx_match(r"^$", Box::new(|_| b"root@t:/# ".to_vec()));
+    assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.wait_state("COM0", "READY");
+    let profile = r.mgr.profile_for_test("board:COM0").unwrap();
+    assert_eq!(profile.template.uart.baud, sw_proto::pyjson::PyInt::Small(38400));
+    assert_eq!(dev.configs().last().unwrap().baud, 38400);
+    assert_eq!(r.session("COM0").unwrap().get("profile_source").and_then(PyValue::as_str), Some("detected"));
+}
