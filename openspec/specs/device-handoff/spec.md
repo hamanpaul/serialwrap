@@ -140,8 +140,7 @@ console 顯示一行已收回，並以新的 `interactive_id` 把 human 的 raw 
 
 ### Requirement: release 前移除 primary 時收回另建 primary
 
-release 之前
-primary 已被 `console-detach` 移除時，收回 SHALL 另建新的 internal primary console 並由它接手 `session list` 的 vtty。
+release 之前 primary 已被 `console-detach` 移除時，收回 SHALL 另建新的 internal primary console 並由它接手 `session list` 的 vtty。
 
 #### Scenario: release 前 primary 已被移除
 
