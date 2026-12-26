@@ -138,6 +138,8 @@ fn long_timeout_floor() {
         ("session recover --selector A", 45.0),
         ("session self-test --selector A", 45.0),
         ("session console-attach --selector A", 45.0),
+        ("device usb-reset --selector A", 45.0), // T4：等待重列舉使用長逾時。
+        ("--timeout 2 device usb-reset --selector A", 2.0),
         ("file push --selector A --local l --remote r", 5.0),
         ("--timeout 2 session attach --selector A", 2.0),
     ] {

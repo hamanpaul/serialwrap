@@ -54,3 +54,28 @@ fn t8_rejects_topology_escape_and_wrong_usb_device() {
     assert!(usb.prepare_reset("/dev/../../etc/passwd").is_err());
     assert_eq!(std::fs::read_to_string(auth).unwrap(), "1");
 }
+
+/// T8：預檢後連結或 authorized 換成別的 inode，也不能寫入替換物。
+#[test]
+fn t8_prepared_reset_rejects_replaced_attribute() {
+    let (_d, usb, auth) = fixture();
+    let mut reset = usb.prepare_reset("/dev/ttyFAKE").unwrap();
+    let saved = auth.with_extension("saved");
+    std::fs::rename(&auth, &saved).unwrap();
+    std::fs::write(&auth, "9").unwrap();
+    assert!(reset.reset().is_err());
+    assert_eq!(std::fs::read_to_string(auth).unwrap(), "9");
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), "1");
+}
+
+/// T6：同 USB 的第二個 tty 尚未建立 session，也必須識別為共用裝置。
+#[test]
+fn t6_topology_counts_unbound_sibling_ports() {
+    let (d, usb, _auth) = fixture();
+    let sibling = d.path().join("devices/usb1/1-2/1-2:1.1/ttyOTHER");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::create_dir_all(d.path().join("class/tty/ttyOTHER")).unwrap();
+    symlink(sibling, d.path().join("class/tty/ttyOTHER/device")).unwrap();
+    let reset = usb.prepare_reset("/dev/ttyFAKE").unwrap();
+    assert_eq!(reset.ports(), &["/dev/ttyFAKE", "/dev/ttyOTHER"]);
+}

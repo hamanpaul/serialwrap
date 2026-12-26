@@ -629,6 +629,35 @@ on-demand 模式 CLI 一定算得出同一個 `SOCKET_PATH` 預設值」）。�
 經 `serialwrap-minicom COMx`，勿直接對 tty 開裸 `minicom -D /dev/ttyUSBx`（會與 daemon
 搶 tty，two-reader）。
 
+### 8.7 STALL 通知與明確 USB 重置（SC-43，issue 233）
+
+Rust 0.5.3 新增 `session_event` 規則種類，第一版只支援精確名稱 `transport_stall` 與 `transport_recovered`。前者沿用既有 `TRANSPORT_STALL` 判定、WARNING 與 WAL META；後者在再次收到非空 RX 時發出，代表傳輸恢復，並不保證登入已達 READY。RX 文字即使恰好包含事件名稱也不觸發這類規則。
+
+規則仍使用 schema version 1、既有 owner／name／selectors／handler 欄位及同一個 matcher、dispatcher、handler timeout、cooldown、max_fires、COM enable／disable 機制，不新增執行緒。`pattern.kind` 必須是 `event`，`pattern.value` 為上述兩個名稱之一，不接受 flags；scope 只接受 `spontaneous`。例如將以下 JSON 存成規則檔，並以 `serialwrap event add --file rule.json` 註冊（handler 路徑由操作者提供）：
+
+```json
+{
+  "schema_version": 1,
+  "owner": "operator",
+  "name": "stall-notice",
+  "kind": "session_event",
+  "selectors": ["COM0"],
+  "pattern": {"kind": "event", "value": "transport_stall"},
+  "scope": "spontaneous",
+  "handler": {"exec": ["/usr/local/bin/notify-stall"]}
+}
+```
+
+同一次 STALL 只入列一次，三次重探、last_error 重寫、actor 重連或 daemon 重啟不重複。edge 狀態存於 events runtime 目錄的 `transport-stalls.json`，由 PAL 原子更新；收到 RX 的離開事件才清除。停用期間也更新 edge，不補發停用期間的通知；佇列上限與 handler 停用、逾時語意沿用既有 Event Engine。`event list`／`event.rule_list` 保留新種類與格式；`serialwrap event test --selector COM0 --event transport_stall`／`event.test` 只預覽事件名稱及 selector 符合的規則 ID，不執行 handler、不更新計數與 edge，也不模擬 cooldown／profile gate。0.5.2 的 schema 不認識 `session_event`：`event add` 回 `INVALID_RULE_SCHEMA`，載入／reload 時跳過該檔並記錄規則錯誤，舊種類照常載入。
+
+`serialwrap device usb-reset --selector <COM> [--force]` 對應唯一會執行重置的 RPC `device.usb_reset`，必須由使用者明確呼叫；一般監測、通知與重探皆不呼叫。Linux PAL 由 session 的真實序列埠解析 sysfs tty device 拓樸，找最近的 USB 裝置 busid，與 USB bus 連結及 authorized inode 核對。不接受 busid 或 sysfs 路徑參數，不從 selector 拼接路徑。Windows、非 USB、sysfs 不可讀或拓樸變動回 `USB_RESET_UNAVAILABLE`，CLI 非零結束。
+
+先以不截斷、不寫入的方式預檢 authorized 權限，失敗回 `USB_RESET_PERMISSION_DENIED`、確切 `sudo sh -c '…'` 命令與 `exit_code:1`，不 release、不改狀態、不自動提權。只有預檢成功後才檢查並保留受影響的 session；READY、前景命令、interactive lease 或 human console 存在時回 `USB_RESET_BUSY`，除非明確 `--force`。同 USB 裝置有多個序列埠（包括未綁定的埠）或 session 時先回 `USB_RESET_SHARED` 與 `affected_sessions`，須明確 `--force`；force 仍不能略過 FLASHING、關閉／排空失敗、停止中或拓樸變動等安全檢查。保留期間拒絕新命令、改綁與 console 接入。
+
+全部受影響 session 經既有 release／drain 流程確認關閉 UART 後，PAL 對預開且核對身分的 authorized 寫 0，再寫 1；任何切換失敗回 `USB_RESET_FAILED`，不宣稱恢復。成功切換後解除保留，等裝置重新列舉並走既有 device attach／登入流程，恢復等待上限為 30 秒（不含先前的 release 排空時間）。全部 session 進 READY 才回 `ok:true,recovered:true`，否則回 `USB_RESET_NOT_RECOVERED`、`recovered:false` 與 `sessions` 各狀態，CLI 非零結束。passthrough 的既有 30 秒 RX 靜默門檻可能超過此等待上限，這時如實回未恢復，操作者可再查 session 狀態。切換失敗後 session 可能留在 RELEASED，需要明確 device attach；命令不自動重試重置。
+
+此功能不監看 kernel log、不自動重置、不提供 Windows 裝置重設。自動化測試僅使用假 UART、假時鐘與臨時假 sysfs；不寫入主機 `/sys`。真實硬體重列舉的結果仍須由擁有者在受控環境驗證。
+
 ## 9. self_test 與 recover
 
 ### 9.1 `session.self_test`

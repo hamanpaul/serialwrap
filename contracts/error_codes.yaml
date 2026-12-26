@@ -1349,6 +1349,84 @@ codes:
     contract_tests: ["tests/test_cli_profile_test.py::test_profile_test_unknown_profile_returns_ok_false", "tests/test_profile_pin_sticky.py::TestPinUnpin::test_pin_unknown_profile_rejected"]
     behavior_change: []
     sources: ["sw_core/session_manager.py:2113", "sw_core/cli.py:1870"]
+  - code: USB_RESET_BUSY
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [rpc], methods: ["device.usb_reset"], platforms: [posix, windows]}
+    meaning: "session 正在使用或另一重置已保留；拒絕重置"
+    side_effect: "保留前拒絕不改變裝置；保留後集合變動時可能已 release，但不切換 authorized"
+    retryable: "no"
+    uart_tx: none
+    agent_action: "等待操作完成；只有 READY、前景命令或 human 使用可由操作者明確 --force"
+    extra_fields: [error, exit_code, busid, affected_sessions, recovered, sessions]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: []
+    sources: ["crates/sw-core/src/session_manager.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
+  - code: USB_RESET_FAILED
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [rpc], methods: ["device.usb_reset"], platforms: [posix, windows]}
+    meaning: "authorized 切換失敗；不宣稱重置成功"
+    side_effect: "可能已 release 且已寫 authorized=0；即使停用失敗也嘗試寫 1，不宣稱恢復"
+    retryable: "no"
+    uart_tx: none
+    agent_action: "確認 USB 與權限；錯誤後可能需人工收回 RELEASED session"
+    extra_fields: [error, exit_code, busid, affected_sessions, recovered, sessions]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: []
+    sources: ["crates/sw-core/src/session_manager.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
+  - code: USB_RESET_NOT_RECOVERED
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [rpc], methods: ["device.usb_reset"], platforms: [posix, windows]}
+    meaning: "authorized 已切換，但 30 秒內受影響 session 尚未全部 READY"
+    side_effect: "已 release 並切換 authorized；重新 attach 可能送登入／probe，但未確認全部 READY"
+    retryable: "no"
+    uart_tx: possible
+    agent_action: "檢查 sessions；明確回報 recovered=false，不視為恢復"
+    extra_fields: [error, exit_code, busid, affected_sessions, recovered, sessions]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: []
+    sources: ["crates/sw-core/src/session_manager.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
+  - code: USB_RESET_PERMISSION_DENIED
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [rpc], methods: ["device.usb_reset"], platforms: [posix, windows]}
+    meaning: "authorized 不可寫；未 release、未寫入、不提權"
+    side_effect: "零寫入、零 release、不改變裝置或 session、不提權"
+    retryable: "no"
+    uart_tx: none
+    agent_action: "由操作者檢查 error 中的確切 sudo 命令；CLI 結束碼 1"
+    extra_fields: [error, exit_code, busid, affected_sessions, recovered, sessions]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: []
+    sources: ["crates/sw-core/src/session_manager.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
+  - code: USB_RESET_SHARED
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [rpc], methods: ["device.usb_reset"], platforms: [posix, windows]}
+    meaning: "同一 USB 裝置有多個 session，未明確允許共同重置"
+    side_effect: "零寫入、零 release；只列出會共同受影響的 session"
+    retryable: "no"
+    uart_tx: none
+    agent_action: "檢查 affected_sessions 後由操作者明確加 --force"
+    extra_fields: [error, exit_code, busid, affected_sessions, recovered, sessions]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: []
+    sources: ["crates/sw-core/src/session_manager.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
+  - code: USB_RESET_UNAVAILABLE
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [rpc], methods: ["device.usb_reset"], platforms: [posix, windows]}
+    meaning: "Windows、非 USB、sysfs 無法讀取或拓樸改變，無法安全解析 USB 裝置"
+    side_effect: "零 authorized 寫入；拓樸若在保留後改變，session 可能已 release"
+    retryable: "no"
+    uart_tx: none
+    agent_action: "確認 Linux USB 裝置及 sysfs 可讀；不猜 busid"
+    extra_fields: [error, exit_code, busid, affected_sessions, recovered, sessions]
+    contract_tests: ["tests/test_usb_reset_contract_i233.py::test_usb_reset_error_catalog"]
+    behavior_change: []
+    sources: ["crates/sw-core/src/session_manager.rs", "crates/sw-pal/src/device_source/usb_posix.rs"]
   - code: WAL_MISSING
     status: EXISTING
     reachable: true

@@ -9310,6 +9310,7 @@ impl RxShared {
 /// 經 [`spawn_reader_observed`]／[`IoWorker::start_observed`] 傳入（06 `ReaderCtx` 欄位不變）。
 pub trait RxObserver: Send + Sync {
     fn on_rx(&self, com: &str, data: &[u8], wal_seq: u64);
+    fn on_session_event(&self, _com: &str, _event: &str) {}
 }
 
 /// 等 actor 排空 reader 已成功排入 data lane 的同 epoch RX；到期後保留 receipt 並回報排序證據缺口。

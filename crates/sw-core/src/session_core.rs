@@ -179,6 +179,10 @@ impl SessionState {
 #[derive(Clone, Debug)]
 pub enum SessionRequest {
     GetState,
+    UsbResetBegin { force: bool, real_path: Option<String> },
+    UsbResetRelease,
+    UsbResetReleaseWithAck { ack: crossbeam_channel::Sender<crate::mailbox::WaitAck>, deadline: Option<std::time::Instant> },
+    UsbResetEnd,
     Activity,
     Submit(SubmitReq),
     Release {
@@ -444,6 +448,7 @@ pub enum Effect {
     Notify(ManagerNote),
     /// daemon stderr WARNING（GAP-G-01 模板）。
     Warn(String),
+    SessionEvent(&'static str),
     /// R1-F8：op 終態處理點產生；executor 只對現行 worker epoch 呼叫 `tx().settle`（非阻塞）。
     SettleTx {
         epoch: u64,
@@ -782,6 +787,7 @@ pub struct SessionCore {
     login_rx_before: Option<u64>,
     /// `transport_stall_warned`：transport stall 一次性告警去重；每筆 RX 重臂（Python `_mark_session_rx`）。
     transport_stall_warned: bool,
+    usb_reset_reserved: bool,
     /// `resolve_usb_busid` 來源（transport stall 提示的 busid）；預設原生實作，測試可替換。
     usb: Arc<dyn sw_pal::traits::UsbTopology>,
     console_count: usize,
@@ -1384,6 +1390,7 @@ impl SessionCore {
             pending_not_found_retry: None,
             login_rx_before: None,
             transport_stall_warned: false,
+            usb_reset_reserved: false,
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
             console_count: 0,
             queue: SessionQueue::new(),
@@ -2060,6 +2067,10 @@ impl SessionCore {
                 wal_seq,
                 bytes,
             }) => {
+                if !bytes.is_empty() && self.generations.conn_epoch == Some(epoch) {
+                    // 引擎持久化的 edge latch 決定是否發出恢復；新 actor 的第一筆 RX 也能解除舊 STALL。
+                    effects.0.push(Effect::SessionEvent("transport_recovered"));
+                }
                 effects
                     .0
                     .extend(self.rx_chunk(epoch, rx_seq, &bytes, wal_seq, received_at, now));
@@ -4096,7 +4107,36 @@ impl SessionCore {
     }
 
     fn handle_request(&mut self, req: SessionRequest, reply: Reply, now: Mono) -> Vec<Effect> {
+        if self.usb_reset_reserved && !matches!(&req, SessionRequest::GetState | SessionRequest::Activity | SessionRequest::UsbResetEnd | SessionRequest::UsbResetRelease | SessionRequest::UsbResetReleaseWithAck { .. }) {
+            return vec![Effect::Reply(reply, Ok(self.selector_error("USB_RESET_BUSY")))];
+        }
         match req {
+            SessionRequest::UsbResetBegin { force, real_path } => {
+                let current = self.attached_real_path.as_ref().or(self.known_real_path.as_ref());
+                let changed = real_path.as_ref().is_some_and(|p| Some(p) != current);
+                let busy = self.state == SessionState::Ready || self.foreground_busy()
+                    || self.lease.is_some() || self.console_count > 0 || !self.human.consoles.is_empty();
+                if changed || self.drain_in_progress() || self.flash_busy() || self.shutdown_requested || (busy && !force) {
+                    vec![Effect::Reply(reply, Ok(self.selector_error("USB_RESET_BUSY")))]
+                } else {
+                    self.usb_reset_reserved = true;
+                    vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+                }
+            }
+            SessionRequest::UsbResetEnd => {
+                self.usb_reset_reserved = false;
+                vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
+            }
+            SessionRequest::UsbResetReleaseWithAck { ack, deadline } => {
+                if !self.usb_reset_reserved { return vec![Effect::Reply(reply, Ok(self.selector_error("USB_RESET_BUSY")))]; }
+                self.release_request_with_ack("cli".into(), PyValue::from("usb-reset"), reply, Some(ack), deadline, now)
+            }
+            SessionRequest::UsbResetRelease => {
+                if !self.usb_reset_reserved {
+                    return vec![Effect::Reply(reply, Ok(self.selector_error("USB_RESET_BUSY")))];
+                }
+                self.release_request_with_ack("cli".into(), PyValue::from("usb-reset"), reply, None, None, now)
+            }
             SessionRequest::GetState => vec![Effect::Reply(reply, Ok(self.ok_session(now)))],
             SessionRequest::Activity => {
                 let mut result = self.ok_session(now);
@@ -5439,7 +5479,7 @@ impl SessionCore {
         if by_id != self.profile.device_by_id {
             return Vec::new();
         }
-        if self.shutdown_requested {
+        if self.shutdown_requested || self.usb_reset_reserved {
             return Vec::new();
         }
         if self.open_removal.is_some() && self.removable_open_in_flight() {
@@ -7625,6 +7665,7 @@ impl SessionCore {
         );
         if let Some(warning) = refined.stall_warning {
             self.transport_stall_warned = true;
+            effects.push(Effect::SessionEvent("transport_stall"));
             effects.push(Effect::Warn(warning.log_line));
             effects.push(Effect::WalMeta {
                 cmd_id: None,
@@ -8343,6 +8384,7 @@ impl SessionCore {
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
         self.finalize_due_background_captures(now);
+        if self.usb_reset_reserved { return Vec::new(); }
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => return Vec::new(),
             crate::admission::HandoffFreezeState::Permanent => return Vec::new(),

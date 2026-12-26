@@ -1672,7 +1672,7 @@ impl EffectExecutor for RigExec {
                     let _ = tx.try_send(ControlEvent::HumanTxCompleted { tag, report });
                 }
             }
-            Effect::PollCustody { .. } => {}
+            Effect::SessionEvent(_) | Effect::PollCustody { .. } => {}
             // S2-PAR-wp510r R5：ActorRig 不驅動 OD-63 佔位的 W1（佔位測試走 ManagerRig／ServiceRig）。
             Effect::PrepareHandoffWorker
             | Effect::OpenPlaceholderRaw { .. }
@@ -4198,6 +4198,7 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::OpenPlaceholderRaw { .. } => "OpenPlaceholderRaw",
         Effect::RetirePlaceholder { .. } => "RetirePlaceholder",
         Effect::DiscardHandoffWorker { .. } => "DiscardHandoffWorker",
+        Effect::SessionEvent(_) => "SessionEvent",
     }
 }
 

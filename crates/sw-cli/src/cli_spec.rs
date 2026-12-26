@@ -103,6 +103,23 @@ fn spec_device() -> ParserSpec {
         ],
         sub: None,
     })) },
+                SubparserEntry { name: "usb-reset", help: Some("明確重置 Linux USB 裝置並等待恢復；忙碌或共用 USB 須 --force"), target: SubTarget::Native(Box::new(ParserSpec {
+        prog: "serialwrap device usb-reset".to_string(),
+        description: None,
+        epilog: None,
+        raw_text: false,
+        raw_description: false,
+        add_help: true,
+        allow_abbrev: true,
+        actions: vec![
+            ActionSpec { option_strings: vec!["-h", "--help"], dest: "help", kind: ActionKind::Help, nargs: Nargs::One, conv: Conv::Str, default: ArgValue::None, choices: None, required: false, help: Some("show this help message and exit".to_string()), metavar: None, version: None },
+            ActionSpec { option_strings: vec!["--selector"], dest: "selector", kind: ActionKind::Store, nargs: Nargs::One, conv: Conv::Str, default: ArgValue::None, choices: None, required: true, help: None, metavar: None, version: None },
+            ActionSpec { option_strings: vec!["--force"], dest: "force", kind: ActionKind::StoreTrue, nargs: Nargs::One, conv: Conv::Str, default: ArgValue::Bool(false), choices: None, required: false, help: None, metavar: None, version: None },
+        ],
+        mutex: vec![
+        ],
+        sub: None,
+    })) },
             ],
         }),
     }
@@ -1445,6 +1462,23 @@ fn spec_event() -> ParserSpec {
             ActionSpec { option_strings: vec!["--selector"], dest: "selector", kind: ActionKind::Store, nargs: Nargs::One, conv: Conv::Str, default: ArgValue::None, choices: None, required: false, help: None, metavar: None, version: None },
             ActionSpec { option_strings: vec!["-n"], dest: "n", kind: ActionKind::Store, nargs: Nargs::One, conv: Conv::Int, default: ArgValue::Int(sw_proto::pyjson::PyInt::Small(50)), choices: None, required: false, help: None, metavar: None, version: None },
             ActionSpec { option_strings: vec!["--since"], dest: "since", kind: ActionKind::Store, nargs: Nargs::One, conv: Conv::Int, default: ArgValue::None, choices: None, required: false, help: None, metavar: None, version: None },
+        ],
+        mutex: vec![
+        ],
+        sub: None,
+    })) },
+                SubparserEntry { name: "test", help: Some("預覽 session 事件比對，不執行 handler"), target: SubTarget::Native(Box::new(ParserSpec {
+        prog: "serialwrap event test".to_string(),
+        description: None,
+        epilog: None,
+        raw_text: false,
+        raw_description: false,
+        add_help: true,
+        allow_abbrev: true,
+        actions: vec![
+            ActionSpec { option_strings: vec!["-h", "--help"], dest: "help", kind: ActionKind::Help, nargs: Nargs::One, conv: Conv::Str, default: ArgValue::None, choices: None, required: false, help: Some("show this help message and exit".to_string()), metavar: None, version: None },
+            ActionSpec { option_strings: vec!["--selector"], dest: "selector", kind: ActionKind::Store, nargs: Nargs::One, conv: Conv::Str, default: ArgValue::None, choices: None, required: true, help: None, metavar: None, version: None },
+            ActionSpec { option_strings: vec!["--event"], dest: "event", kind: ActionKind::Store, nargs: Nargs::One, conv: Conv::Str, default: ArgValue::None, choices: None, required: true, help: None, metavar: None, version: None },
         ],
         mutex: vec![
         ],

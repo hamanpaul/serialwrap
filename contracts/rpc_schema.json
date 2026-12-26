@@ -1256,6 +1256,47 @@
           "type": "string"
         }
       }
+    },
+    "SessionEventRule": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "kind": {
+          "const": "session_event"
+        },
+        "pattern": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "event"
+            },
+            "value": {
+              "enum": [
+                "transport_stall",
+                "transport_recovered"
+              ]
+            },
+            "flags": {
+              "const": ""
+            }
+          },
+          "required": [
+            "kind",
+            "value"
+          ]
+        },
+        "scope": {
+          "const": "spontaneous"
+        }
+      },
+      "required": [
+        "schema_version",
+        "kind",
+        "pattern"
+      ],
+      "x-note": "其餘 owner/name/selectors/handler、逾時、停用、max_fires/cooldown 沿用既有規則。舊種類完全不變；0.5.2 拒絕新種類。"
     }
   },
   "x-methods": {
@@ -3063,7 +3104,8 @@
       "status": "EXISTING",
       "source": "sw_core/service.py:1133-1172 → event_engine/engine.py（整個 params 即規則物件）",
       "x-notes": {
-        "x-params-mode": "whole_object: params or {} 即規則物件，無個別欄位轉型"
+        "x-params-mode": "whole_object: params or {} 即規則物件，無個別欄位轉型",
+        "session_event": "Rust 0.5.3 新增種類，擴充 schema 見 #/$defs/SessionEventRule；只接受兩個精確事件名稱。"
       }
     },
     "event.tail": {
@@ -8774,6 +8816,154 @@
       "selector_chain": null,
       "status": "EXISTING",
       "source": "sw_core/service.py:1045-1046 → wal.py:242-253"
+    },
+    "device.usb_reset": {
+      "params": {
+        "selector": {
+          "type": "string",
+          "default": ""
+        },
+        "force": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "busid": {
+            "type": "string"
+          },
+          "affected_sessions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "recovered": {
+            "const": true
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/SessionPublic"
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "busid",
+          "affected_sessions",
+          "recovered",
+          "sessions"
+        ]
+      },
+      "errors": [
+        "INVALID_ARGS",
+        "SESSION_NOT_FOUND",
+        "USB_RESET_UNAVAILABLE",
+        "USB_RESET_PERMISSION_DENIED",
+        "USB_RESET_SHARED",
+        "USB_RESET_BUSY",
+        "SESSION_RECOVERING",
+        "USB_RESET_FAILED",
+        "USB_RESET_NOT_RECOVERED",
+        "DEVICE_NOT_PRESENT",
+        "DEVICE_STILL_HELD"
+      ],
+      "error_order": [
+        "INVALID_ARGS",
+        "SESSION_NOT_FOUND",
+        "USB_RESET_UNAVAILABLE",
+        "USB_RESET_PERMISSION_DENIED",
+        "USB_RESET_SHARED",
+        "USB_RESET_BUSY",
+        "SESSION_RECOVERING",
+        "USB_RESET_FAILED",
+        "USB_RESET_NOT_RECOVERED",
+        "DEVICE_NOT_PRESENT",
+        "DEVICE_STILL_HELD"
+      ],
+      "side_effects": [
+        {
+          "what": "明確命令才由 PAL 解析並預檢 USB authorized；保留／release 同 USB 全部 session，寫 0 再 1，等待重新列舉並 attach，最多等恢復 30 秒。權限不足零寫入、零 release，不提權。",
+          "when": "explicit_request_only",
+          "idempotent": false
+        }
+      ],
+      "retryable_readonly": false,
+      "blocking": true,
+      "long_timeout": true,
+      "selector_chain": "selector",
+      "status": "IMPLEMENTED",
+      "source": "crates/sw-daemon/src/service.rs → crates/sw-core/src/session_manager.rs::usb_reset → crates/sw-pal/src/device_source/usb_posix.rs",
+      "x-platforms": [
+        "posix"
+      ],
+      "x-notes": {
+        "windows": "USB_RESET_UNAVAILABLE；不做裝置重設",
+        "force": "READY、前景命令或 human 使用、同 USB 多個 session 需明確 force；未確認排空不重置",
+        "permission": "USB_RESET_PERMISSION_DENIED 附 error（確切 sudo 命令）與 exit_code=1；不自行執行 sudo"
+      }
+    },
+    "event.test": {
+      "params": {
+        "selector": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "transport_stall",
+            "transport_recovered"
+          ]
+        }
+      },
+      "result": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "selector": {
+            "type": "string"
+          },
+          "event": {
+            "type": "string"
+          },
+          "matched_rules": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "ok",
+          "selector",
+          "event",
+          "matched_rules"
+        ]
+      },
+      "errors": [
+        "INVALID_ARGS"
+      ],
+      "error_order": [
+        "INVALID_ARGS"
+      ],
+      "side_effects": [],
+      "retryable_readonly": false,
+      "blocking": false,
+      "long_timeout": false,
+      "selector_chain": "selector",
+      "status": "IMPLEMENTED",
+      "source": "crates/sw-daemon/src/service.rs::event_rpc",
+      "x-notes": {
+        "preview": "只比對種類、事件名稱、selector；不消耗計數、不執行 handler，不套用執行期 gate"
+      }
     }
   },
   "x-pending": []

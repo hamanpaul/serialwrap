@@ -17,12 +17,43 @@ pub use windows::WindowsDeviceSource;
 /// `/dev/serial/by-id` 實體路徑 → USB busid（`resolve_usb_busid`；P7 Task 0 凍結、Task 6 實作）。
 pub trait UsbTopology: Send + Sync {
     fn usb_busid(&self, real_path: &str) -> Option<String>;
+    /// 明確命令才可呼叫；預檢只取得已驗證的 authorized handle，不寫入。
+    fn prepare_reset(&self, _real_path: &str) -> Result<Box<dyn UsbReset>, UsbResetError> {
+        Err(UsbResetError::unavailable("此平台不支援 USB 重置，或裝置不是可解析的 USB 序列埠"))
+    }
+}
+
+/// 由 PAL 保存已核對的拓樸與寫入 handle；上層不能提供 sysfs 路徑。
+pub trait UsbReset: Send {
+    fn busid(&self) -> &str;
+    /// 同一 USB 裝置下的序列埠，包含尚未建立 session 的埠。
+    fn ports(&self) -> &[String] { &[] }
+    fn reset(&mut self) -> Result<(), UsbResetError>;
+}
+#[derive(Debug)]
+pub struct UsbResetError {
+    pub code: &'static str,
+    pub message: String,
+    pub exit_code: i32,
+}
+impl UsbResetError {
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self { code: "USB_RESET_UNAVAILABLE", message: message.into(), exit_code: 1 }
+    }
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self { code: "USB_RESET_FAILED", message: message.into(), exit_code: 1 }
+    }
 }
 
 /// 原生 `UsbTopology`（POSIX 讀 sysfs；Windows 回 `None`；Task 6 實作）。
 pub struct NativeUsbTopology;
 
 impl UsbTopology for NativeUsbTopology {
+    #[cfg(target_os = "linux")]
+    fn prepare_reset(&self, real_path: &str) -> Result<Box<dyn UsbReset>, UsbResetError> {
+        usb_posix::SysfsUsbTopology::default().prepare_reset(real_path)
+    }
+
     #[cfg(unix)]
     fn usb_busid(&self, real_path: &str) -> Option<String> {
         usb_posix::SysfsUsbTopology::default().usb_busid(real_path)

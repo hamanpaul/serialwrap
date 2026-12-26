@@ -34,14 +34,17 @@ fn whitelist_method_retries_socket_error_with_backoff() {
 
 #[test]
 fn non_whitelist_never_retries() {
-    // Method::known() 扣掉 11 個白名單＝44 個方法（含 daemon.handoff_stop）× 三種 transient 失敗；每種都只能 connect 一次
+    // 保留原 44 個方法，再加入 SC-43 兩個 Rust-only 方法；全部都驗三種 transient 失敗，禁止重送。
     let wl = sw_proto::constants::RETRYABLE_READONLY_METHODS;
     let methods: Vec<&str> = sw_proto::rpc_types::Method::known()
         .iter()
         .copied()
         .filter(|m| !wl.contains(m))
         .collect();
-    assert_eq!(methods.len(), 44);
+    let additions = ["device.usb_reset", "event.test"];
+    assert_eq!(methods.iter().filter(|m| !additions.contains(m)).count(), 44);
+    assert_eq!(methods.iter().filter(|m| additions.contains(m)).copied().collect::<std::collections::BTreeSet<_>>(), additions.into_iter().collect());
+    assert_eq!(methods.len(), 46);
     for m in methods {
         for (kind, conn_step) in [
             (

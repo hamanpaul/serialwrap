@@ -19,7 +19,7 @@ use crate::output::{
     error_resp, format_err_line, print_json, warn_version_mismatch_with_fingerprint,
 };
 use sw_proto::constants::{
-    DEFAULT_RPC_TIMEOUT_S, FILE_PULL_CLI_TIMEOUT_S, LONG_RPC_METHODS, LONG_RPC_TIMEOUT_FLOOR_S,
+    DEFAULT_RPC_TIMEOUT_S, FILE_PULL_CLI_TIMEOUT_S, LONG_RPC_METHODS, RUST_LONG_RPC_METHODS, LONG_RPC_TIMEOUT_FLOOR_S,
 };
 use sw_proto::error_codes::ErrorCode;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
@@ -38,6 +38,7 @@ pub fn request_for(ns: &Namespace) -> Option<(&'static str, PyValue)> {
                 ("reason", text(ns, "reason")),
             ]),
         ),
+        ["device", "usb-reset"] => ("device.usb_reset", obj(vec![("selector", text(ns, "selector")), ("force", flag(ns, "force"))])),
         ["device", "attach"] => (
             "device.attach",
             obj(vec![
@@ -241,7 +242,7 @@ pub fn effective_timeout_s(ns: &Namespace, method: &str) -> f64 {
         _ => {
             if method == "file.pull" {
                 FILE_PULL_CLI_TIMEOUT_S
-            } else if LONG_RPC_METHODS.contains(&method) {
+            } else if LONG_RPC_METHODS.contains(&method) || RUST_LONG_RPC_METHODS.contains(&method) {
                 LONG_RPC_TIMEOUT_FLOOR_S
             } else {
                 DEFAULT_RPC_TIMEOUT_S

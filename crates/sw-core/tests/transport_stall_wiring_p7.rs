@@ -191,3 +191,29 @@ fn t6_usb_reset_reservation_gates_ready_and_concurrent_requests() {
     assert_eq!(h.rpc(SessionRequest::Recover { force: true, timeout_s: 10.0 }).unwrap()["ok"], PyValue::Bool(false));
     assert_eq!(h.rpc(SessionRequest::UsbResetEnd).unwrap()["ok"], PyValue::Bool(true));
 }
+
+/// T6：保留成功後才到達的 TCP accept 也不得取得 human ownership。
+#[test]
+fn t6_usb_reset_reservation_closes_late_console_accept() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_attached(None);
+    assert_eq!(h.rpc(SessionRequest::UsbResetBegin { force: false, real_path: None }).unwrap()["ok"], PyValue::Bool(true));
+    let fx = h.feed(ControlEvent::ConsoleConnected {
+        client_id: "late".into(), client_lifetime: 1, label: "fake".into(), vtty: "fake".into(),
+        kind: sw_core::human_console::ConsoleTransportKind::TcpTelnet, close_gen: 0,
+    });
+    assert!(fx.iter().any(|e| matches!(e, Effect::ConsoleClose { client_id } if client_id == "late")));
+}
+
+/// T6：ATTACHED 但已有 human console 時仍須明確 force。
+#[test]
+fn t6_attached_human_requires_force() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_attached(None);
+    h.feed(ControlEvent::ConsoleConnected {
+        client_id: "human".into(), client_lifetime: 1, label: "fake".into(), vtty: "fake".into(),
+        kind: sw_core::human_console::ConsoleTransportKind::TcpTelnet, close_gen: 0,
+    });
+    assert_eq!(h.rpc(SessionRequest::UsbResetBegin { force: false, real_path: None }).unwrap()["error_code"], PyValue::from("USB_RESET_BUSY"));
+    assert_eq!(h.rpc(SessionRequest::UsbResetBegin { force: true, real_path: None }).unwrap()["ok"], PyValue::Bool(true));
+}

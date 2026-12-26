@@ -606,3 +606,31 @@ fn t1_t3_session_event_schema_and_list() {
     h.engine.rule_set(&rule("{}")).unwrap();
     h.engine.stop(Instant::now()+Duration::from_secs(30));
 }
+
+/// T1、T2：共用 dispatcher，重探／重連不重複、恢復後重新武裝；文字 RX 不冒充事件。
+#[test]
+fn t1_t2_session_event_dispatch_and_persistent_latch() {
+    let h = harness(&["COM0"]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.sp.set_hook(Arc::new(move |_| { tx.send(()).unwrap(); }));
+    for (name, event) in [("stall", "transport_stall"), ("recovered", "transport_recovered")] {
+        h.engine.rule_set(&rule_json(&format!(r#"{{"name":"{name}","kind":"session_event","pattern":{{"kind":"event","value":"{event}"}}}}"#))).unwrap();
+    }
+    h.engine.feed_session_event("COM0", "transport_stall").unwrap();
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    for _ in 0..3 { h.engine.feed_session_event("COM0", "transport_stall").unwrap(); }
+    h.engine.feed_rx("COM0", b"transport_stall\n", 1);
+    h.engine.feed_session_event("COM0", "transport_recovered").unwrap();
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    h.engine.feed_session_event("COM0", "transport_stall").unwrap();
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    h.engine.stop(Instant::now() + Duration::from_secs(30));
+    assert_eq!(h.sp.spawn_count(), 3);
+    // daemon 重啟沿用同一路徑，既有 STALL 不再進 dispatcher。
+    let platform = sw_pal::fakes::platform().fs(sw_pal::native().fs).clock(FakeClock::new()).handlers(h.sp.clone()).build();
+    let restarted = EventEngine::new(EngineDeps { events_dir: h.events_dir(), runtime_dir: h.dir.path().join("rt"), log_path: h.dir.path().join("events.ndjson"), bridge: h.bridge.clone(), queue_max: 1024, per_daemon_max: 8, platform: Arc::new(platform), warn: Arc::new(|_| {}) }).unwrap();
+    restarted.start().unwrap();
+    restarted.feed_session_event("COM0", "transport_stall").unwrap();
+    restarted.stop(Instant::now() + Duration::from_secs(30));
+    assert_eq!(h.sp.spawn_count(), 3);
+}

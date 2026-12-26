@@ -10,6 +10,15 @@
 > 本檔聚焦 Windows 專屬差異：無 PTY → TCP console、無 systemd → on-demand、
 > `/dev/serial/by-id` → SERIALCOMM 登錄列舉。
 
+
+## STALL 通知與明確 USB 重置（Rust 0.5.3，SC-43，issue 233）
+
+- 以 `serialwrap event add --file rule.json` 註冊 `kind:"session_event"` 規則，`pattern:{"kind":"event","value":"transport_stall"}`；離開事件用 `transport_recovered`。沿用既有 handler／逾時／停用機制；重探與 daemon 重啟不重複通知，收到 RX 後才重新武裝。完整格式見 `docs/serialwrap-spec.md` 8.7。
+- `serialwrap event list` 列出規則；`serialwrap event test --selector COM0 --event transport_stall` 只預覽名稱與 selector 符合的規則，不執行 handler。0.5.2 拒絕新增此種類，載入時跳過並記錄規則錯誤；降版前另存規則檔。
+- 只有操作者明確要求才執行 `serialwrap device usb-reset --selector COM0`。Linux 由 PAL 解析 USB 拓樸，release／drain 後切換 authorized 0／1，最多等 30 秒恢復；READY、前景命令、human 使用或共用 USB 須明確 `--force`。先讀取 `affected_sessions`，force 仍不略過關閉確認、FLASHING 與拓樸安全檢查。
+- 權限不足回 `USB_RESET_PERMISSION_DENIED`、確切 sudo 命令與結束碼 1，不改變裝置、不提權。只將命令交給操作者判斷，不自行執行 sudo。非 USB、sysfs 不可讀及 Windows 回 `USB_RESET_UNAVAILABLE`；Windows 不做裝置重設。
+- 只有全部受影響 session 回 READY 才是恢復。`USB_RESET_NOT_RECOVERED`／`recovered:false` 仍是失敗，保留 sessions 證據；不重試 USB 重置、不把它改成 PASS。通知不等於重置授權，daemon 也不自動重置或監看 kernel log。
+
 ## 1. 安裝
 
 **方式 A：release exe（免 Python）**
@@ -357,6 +366,7 @@ stdout 混入 prompt 時，先查執行中 daemon 實際載入的 profile 目錄
 ### RPC／CLI error_code
 
 <!-- BEGIN: generated-fact marker="error-codes" -->
+
 | code | 介面／平台 | 可重試 | 意義 | Agent 處置 |
 |---|---|---|---|---|
 | `ALIAS_NOT_FOUND` | rpc／posix、windows | 修正參數後 | 要移除的 alias 不存在 | 以 session list 確認 alias 名稱後再重試 |
@@ -458,7 +468,14 @@ stdout 混入 prompt 時，先查執行中 daemon 實際載入的 profile 目錄
 | `UNKNOWN_BENCH_CODE` | cli_local／posix、windows | 修正參數後 | bench_registry 找不到指定的 bench code | 以 benches.yaml 內存在的 bench code 重試 |
 | `UNKNOWN_EVENT_CMD` | cli_local／posix、windows | 修正參數後 | event 子命令未知 | 改用 event 支援的子命令重試 |
 | `UNKNOWN_PROFILE` | rpc、cli_local／posix、windows | 修正參數後 | profile 名稱不存在 | 以 profile 目錄中存在的名稱重試 |
+| `USB_RESET_BUSY` | rpc／posix、windows | 否 | session 正在使用或另一重置已保留；拒絕重置 | 等待操作完成；只有 READY、前景命令或 human 使用可由操作者明確 --force |
+| `USB_RESET_FAILED` | rpc／posix、windows | 否 | authorized 切換失敗；不宣稱重置成功 | 確認 USB 與權限；錯誤後可能需人工收回 RELEASED session |
+| `USB_RESET_NOT_RECOVERED` | rpc／posix、windows | 否 | authorized 已切換，但 30 秒內受影響 session 尚未全部 READY | 檢查 sessions；明確回報 recovered=false，不視為恢復 |
+| `USB_RESET_PERMISSION_DENIED` | rpc／posix、windows | 否 | authorized 不可寫；未 release、未寫入、不提權 | 由操作者檢查 error 中的確切 sudo 命令；CLI 結束碼 1 |
+| `USB_RESET_SHARED` | rpc／posix、windows | 否 | 同一 USB 裝置有多個 session，未明確允許共同重置 | 檢查 affected_sessions 後由操作者明確加 --force |
+| `USB_RESET_UNAVAILABLE` | rpc／posix、windows | 否 | Windows、非 USB、sysfs 無法讀取或拓樸改變，無法安全解析 USB 裝置 | 確認 Linux USB 裝置及 sysfs 可讀；不猜 busid |
 | `WAL_MISSING` | rpc／posix、windows | 視情況 | WAL 曾寫入過（current_seq 大於 0）但目前的 WAL 檔不存在 | 執行 serialwrap doctor 檢查 WAL 目錄與狀態 |
+
 <!-- END: generated-fact marker="error-codes" -->
 
 ### Session last_error

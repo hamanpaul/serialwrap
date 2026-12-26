@@ -202,3 +202,15 @@ fn rm_keeps_valid_utf8_argv_unchanged() {
         r#"{"id":1,"method":"event.rule_delete","params":{"rule_id":"ünï"}}"#,
     );
 }
+
+/// T3：新命令經完整 CLI 分派，既有十個事件命令的 wire 斷言維持。
+#[test]
+fn t3_session_event_test_wire() {
+    assert_wire(&["event", "test", "--selector", "COM0", "--event", "transport_stall"], r#"{"id":1,"method":"event.test","params":{"selector":"COM0","event":"transport_stall"}}"#);
+}
+/// T4、T6：重置只由明確的命令送出，force 必須由操作者指定。
+#[test]
+fn t4_t6_usb_reset_cli_wire() {
+    assert_wire(&["device", "usb-reset", "--selector", "COM0"], r#"{"id":1,"method":"device.usb_reset","params":{"selector":"COM0","force":false}}"#);
+    assert_wire(&["device", "usb-reset", "--selector", "COM0", "--force"], r#"{"id":1,"method":"device.usb_reset","params":{"selector":"COM0","force":true}}"#);
+}

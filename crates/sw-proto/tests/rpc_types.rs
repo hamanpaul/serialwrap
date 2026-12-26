@@ -9,9 +9,13 @@ fn set<'a>(it: impl IntoIterator<Item = &'a str>) -> std::collections::BTreeSet<
 #[test]
 fn known_has_55_unique() {
     let k = Method::known();
-    assert_eq!(k.len(), 55);
+    // T3：保留 Python 基線的 55 個方法，另精確增加兩個 Rust-only 方法。
+    let additions = set(["device.usb_reset", "event.test"]);
+    assert_eq!(set(k.iter().copied()).intersection(&additions).copied().collect::<std::collections::BTreeSet<_>>(), additions);
+    assert_eq!(k.iter().filter(|m| !additions.contains(**m)).count(), 55);
+    assert_eq!(k.len(), 57);
     let s: std::collections::BTreeSet<_> = k.iter().collect();
-    assert_eq!(s.len(), 55);
+    assert_eq!(s.len(), 57);
     assert!(!Method::DaemonHandoffStop.is_retryable_readonly() && !Method::DaemonHandoffStop.uses_long_timeout());
     for m in k {
         assert_eq!(Method::parse(m).as_str(), *m);
@@ -36,8 +40,12 @@ fn retry_whitelist_is_exactly_11() {
 #[test]
 fn long_timeout_is_exactly_4() {
     let l = set(Method::known().iter().filter(|m| Method::parse(m).uses_long_timeout()).copied());
-    assert_eq!(l, set(sw_proto::constants::LONG_RPC_METHODS));
-    assert_eq!(l.len(), 8);
+    let baseline = set(sw_proto::constants::LONG_RPC_METHODS);
+    assert_eq!(baseline.len(), 8);
+    assert_eq!(l.difference(&set(["device.usb_reset"])).copied().collect::<std::collections::BTreeSet<_>>(), baseline);
+    assert_eq!(l, baseline.union(&set(["device.usb_reset"])).copied().collect());
+    assert_eq!(l.len(), 9);
+    assert!(Method::DeviceUsbReset.uses_long_timeout());
 }
 
 #[test]
