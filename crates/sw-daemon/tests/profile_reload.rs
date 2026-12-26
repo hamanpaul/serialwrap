@@ -311,6 +311,21 @@ impl sw_pal::traits::Clock for FreezeClock {
 /// L1／L2／L4／L7：真 daemon 組裝、原生 RPC、兩個記憶體 DUT、開著的 human console 與 capture。
 #[test]
 fn l2_daemon_reload_preserves_console_lease_capture_then_only_clear_applies() {
+    // daemon 與 PAL 替身放在隔離子行程；父測試前景等待，原有 RPC／世代／lease／capture 斷言全部保留。
+    if std::env::var("SW_PROFILE_RELOAD_CHILD").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "l2_daemon_reload_preserves_console_lease_capture_then_only_clear_applies",
+                "--nocapture",
+            ])
+            .env("SW_PROFILE_RELOAD_CHILD", "1")
+            .status()
+            .expect("啟動隔離 daemon 測試子行程");
+        assert!(status.success(), "daemon 測試子行程失敗：{status:?}");
+        return;
+    }
+
     use std::time::Duration;
     use sw_pal::traits::DeviceInfo;
     let env = isolated_env();
@@ -513,7 +528,10 @@ fn l4_yaml_target_alias_revision_is_deferred_until_clear() {
     assert_eq!(r.mgr.profile_for_test("t:COM0").unwrap(), before);
     assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
     r.settle();
-    assert_eq!(r.mgr.profile_for_test("t:COM0").unwrap().alias, "reload-target");
+    assert_eq!(
+        r.mgr.profile_for_test("t:COM0").unwrap().alias,
+        "reload-target"
+    );
 }
 
 #[test]
@@ -525,21 +543,64 @@ fn l3_reload_during_manual_device_attach_replies_after_retry() {
     assert_eq!(r.session("COM0").unwrap(), released);
     let (entered, at_open) = crossbeam_channel::bounded(1);
     let (resume, resume_rx) = crossbeam_channel::bounded(1);
-    r.mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
-        entered.send(()).unwrap();
-        sw_pal::fakes::settle::stall_until_ready("L3 暫停手動 attach", &resume_rx);
-        resume_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
-    }));
+    r.mgr
+        .set_open_bridge_post_take_hook_for_test(Box::new(move || {
+            entered.send(()).unwrap();
+            sw_pal::fakes::settle::stall_until_ready("L3 暫停手動 attach", &resume_rx);
+            resume_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap();
+        }));
     let svc = r.svc.clone();
     let (done, result) = crossbeam_channel::bounded(1);
     let worker = std::thread::spawn(move || {
-        done.send(svc.rpc("device.attach", &sw_proto::pydict! { "selector" => "COM0" })).unwrap();
+        done.send(svc.rpc("device.attach", &sw_proto::pydict! { "selector" => "COM0" }))
+            .unwrap();
     });
-    at_open.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
-    *s.0.lock().unwrap() = yaml(29, ""); assert_ok(&reload(&r));
-    resume.send(()).unwrap(); r.settle();
-    let reply = result.recv_timeout(std::time::Duration::from_secs(30)).expect("重試仍須回覆原本 attach 呼叫").unwrap();
+    at_open
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    *s.0.lock().unwrap() = yaml(29, "");
+    assert_ok(&reload(&r));
+    resume.send(()).unwrap();
+    r.settle();
+    let reply = result
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("重試仍須回覆原本 attach 呼叫")
+        .unwrap();
     worker.join().unwrap();
     assert_ok(&reply);
-    assert_eq!(r.mgr.profile_for_test("t:COM0").unwrap().template.timeout_s, 29.0);
+    assert_eq!(
+        r.mgr.profile_for_test("t:COM0").unwrap().template.timeout_s,
+        29.0
+    );
+}
+
+#[test]
+fn l6_two_new_targets_cannot_declare_aliases_of_the_same_unowned_device() {
+    let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
+    let device = serial.add_device(REAL_A);
+    let r = ServiceRig::build_with_env_serial_console_observers(RigSpec {
+        yaml: "profiles: {}\n".into(), devices: Vec::new(), explicit_target_count: 0,
+        allowlist: None, wait_ready: Vec::new(),
+    }, Arc::new(sw_pal::fakes::env::FakeEnv::default()), serial, Vec::new());
+    let source = Arc::new(Source(Mutex::new("profiles: {}\n".into())));
+    // 模擬啟動時尚無 profile 檔；裝置名稱可先由 watcher 得知，但不能開埠。
+    let mut initial = source.read().unwrap();
+    initial.load.templates.clear();
+    initial.refs.clear();
+    r.mgr.set_profile_source(source.clone(), initial);
+    let alias = "/s/by-path/port-A";
+    r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: vec![alias.into()],
+    })]);
+    r.settle();
+    assert!(r.mgr.list_sessions().is_empty());
+    let before = generation(&r);
+    *source.0.lock().unwrap() = format!("{}targets:\n{}{}", yaml(10, "").split("targets:").next().unwrap(), target_line("COM0", BY_ID_A), target_line("COM1", alias));
+    let response = reload(&r);
+    assert_eq!(response.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"), "{response:?}");
+    assert_eq!(generation(&r), before);
+    assert!(r.mgr.list_sessions().is_empty());
+    assert_eq!(device.open_count(), 0);
 }
