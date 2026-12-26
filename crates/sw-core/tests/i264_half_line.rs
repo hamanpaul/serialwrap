@@ -2956,6 +2956,42 @@ fn i415_e1_log_cr_preserves_redisplayed_half_line() {
     }
 }
 
+/// V053-c9c2508-1：各次清行都沒有完整 prompt，不能跨重畫拼接並丟掉既定半行保護。
+#[test]
+fn i415_e1_separate_redraws_cannot_form_new_prompt() {
+    let cells = ["\r", "\x1b[G", "\x1b[1G"].into_iter().flat_map(|home| {
+        [false, true].into_iter().map(move |split| (format!("home={home:?} split={split}"), (home, split)))
+    });
+    each_cell(cells, |what, (home, split)| {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"less f\r");
+        h.inject_rx_reader_processed(b"less f\r\n(END)");
+        g.human(b"q");
+        let id = submit(h, "printf X");
+        let first = th + MS;
+        advance_to(h, first);
+        inject_prompt_identity_rx(h, "\r\nroot@t:/# ", split);
+        advance_to(h, first + MS);
+        h.inject_rx_reader_processed(b"q");
+        advance_to(h, first + 300 * MS);
+        assert_waiting(h, &id, "200 ms 已定下重顯 q 的半行判定");
+        // root@ 與 t:/# 分別出現在兩次清行後，任何一次畫面都不含完整 prompt。
+        let redraws = format!("{home}\x1b[2Kroot@{home}\x1b[2Kt:/# \r\nlog\r\n");
+        inject_prompt_identity_rx(h, &redraws, split);
+        advance_to(h, first + 501 * MS);
+        assert_waiting(h, &id, what);
+        assert!(h.rx.human_tx_state().pending_human, "半行仍在途");
+        g.human(b"\x15");
+        h.inject_rx_reader_processed(b"\r\x1b[2Kroot@t:/# ");
+        advance_to(h, first + 501 * MS + q_ns());
+        wait_agent_tx(h, &id);
+        assert_eq!(cmd_tx_rows(h, &id).len(), 1, "清行後恰一筆 TX");
+        assert!(!h.rx.human_tx_state().pending_human);
+        assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+    });
+}
+
 fn redrawn_prompt_identity_pair(home: &str) {
     for prompt in ["root@t:/new# ", "root@t:/old# "] {
         for split in [false, true] {

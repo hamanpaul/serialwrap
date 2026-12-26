@@ -10456,6 +10456,34 @@ mod issue264_half_line_tests {
         }
     }
 
+    /// V053-c9c2508-1：每個重畫範圍獨立判定；片段不能拼成 prompt，真正的新 prompt 才換身分。
+    #[test]
+    fn i415_e1_prompt_segment_uses_independent_redraw_ranges() {
+        let prompt = sw_proto::pyre::compile("(?m)^root@t:.*# ", sw_proto::pyre::PyFlags(0)).unwrap();
+        for home in ["\r", "\x1b[G", "\x1b[1G"] {
+            for prefix in ["", "root@t:/# q", "雜訊"] {
+                let rig = Rig::new(4096);
+                let base = rig.rx.inner.lock().unwrap().text.chars().count() as u64 + 2;
+                rig.publish(&format!("\r\n{prefix}{home}\x1b[2Kroot@{home}\x1b[2Kt:/# \r\n"));
+                {
+                    let window = rig.rx.inner.lock().unwrap();
+                    let found = super::prompt_segment(&window, base, &prompt);
+                    assert_eq!(found.map(|(start, _)| start),
+                        (prefix == "root@t:/# q").then_some(base), "home={home:?} prefix={prefix:?}");
+                    if let Some((_, text)) = found {
+                        assert!(!text.contains("t:/# \r\n"), "採用範圍不能包含後來的重畫");
+                        assert!(!text.contains("\x1b[2Kroot@"), "字面不能跨下一次重畫");
+                    }
+                }
+                let new_base = rig.rx.inner.lock().unwrap().text.chars().count() as u64;
+                rig.publish(&format!("{home}\x1b[2Kroot@t:/new# {home}\x1b[2Klog\r\n"));
+                let window = rig.rx.inner.lock().unwrap();
+                assert_eq!(super::prompt_segment(&window, new_base, &prompt).map(|(start, _)| start),
+                    Some(new_base + home.chars().count() as u64), "真的印出新 prompt 後，log 重畫不換身分");
+            }
+        }
+    }
+
     /// E4：批次中途兩種仲裁皆結清，後綴直接走一次附加／修剪的閒置路徑。
     #[test]
     fn i415_e4_mid_batch_idle_appends_remainder_once() {
