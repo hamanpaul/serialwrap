@@ -240,3 +240,17 @@ metadata、前置 prompt 不截斷 stdout 與 reboot 不覆寫。此 broker 行�
 覆蓋；Cargo 與 RPC 覆蓋 `=> ` 分段輸出、無換行 `abc`、NUL、短／未知 prompt、
 READY／echo 前綴證據來源、clear 失效與 RX 修剪 partial。產品 rootfs／factory
 reset 的真機時序由獨立 TestPilot ST-06 case 驗證。
+
+## 命令輸出的區塊清理（0.5.3，計畫 C3）
+
+文字清理以 ASCII 控制位元組定位需處理的位置，純文字區段整段附加，不逐字元建構輸出。
+`clean_text_cow`、`strip_ansi_cow`、`decode_utf8_replace_cow` 與 `to_printable_cow` 在不需轉換時借用原始區塊；
+原有回傳 `String` 的介面繼續提供擁有權，需要交給持久物件時才取得副本。
+
+清理順序與逐字元起點相同：先移除 CR，再解析 ANSI，最後處理 BEL、退格與 DEL。
+NUL 與其餘控制字元是否保留沿用各介面既有規則；WAL mirror 的不可列印位元組仍轉為小寫 `\xNN`。
+不完整 ANSI 序列保留在文字裡，之後重算整份視窗時才可能消失。UTF-8 仍逐 RX 批次解碼；
+多位元組字元若被切斷，沿用原有替代字元結果，不新增跨批解碼狀態。秘密遮罩的啟停與候選判定不變。
+
+`crates/sw-proto/tests/pycompat_blocks.rs` 以固定種子的 100,000 組位元組串流逐批比對起點實作，
+另檢查所有切割位置、既有 Python golden 及配置次數。逐字元參照只在 `test-fakes` 編譯。
