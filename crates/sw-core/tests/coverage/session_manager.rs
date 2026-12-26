@@ -2703,3 +2703,421 @@ fn bind_during_manager_stop_preserves_disk_binding_and_never_opens() {
     assert_eq!(m.serial.open_attempts(REAL), 0);
     lock(&m.mgr.shared.inner).stopping = false;
 }
+struct RestoreActor {
+    shared: Arc<Shared>,
+    actor: Option<Arc<ActorHandle>>,
+}
+impl Drop for RestoreActor {
+    fn drop(&mut self) {
+        if let Some(actor) = self.actor.take() {
+            if let Some(entry) = lock(&self.shared.inner).sessions.get_mut("t:COM0") {
+                entry.actor = actor;
+            }
+        }
+    }
+}
+fn disconnect_actor_control(shared: &Arc<Shared>) -> RestoreActor {
+    let mut inner = lock(&shared.inner);
+    let entry = inner.sessions.get_mut("t:COM0").unwrap();
+    let old = entry.actor.clone();
+    let (control, receiver) = crate::mailbox::control_channel(8);
+    drop(receiver);
+    entry.actor = Arc::new(ActorHandle {
+        control,
+        safety: old.safety.clone(),
+        data: old.data.clone(),
+        join: std::thread::spawn(|| {}),
+        probe: old.probe.clone(),
+        data_observer: old.data_observer.clone(),
+        safety_observer: old.safety_observer.clone(),
+    });
+    RestoreActor {
+        shared: shared.clone(),
+        actor: Some(old),
+    }
+}
+
+#[test]
+fn bind_persist_spawn_refusal_keeps_model_delta_and_reports_exact_error() {
+    let m = rig();
+    let (mut exec, _) = executor(&m);
+    let before = m.load_state_now();
+    let (tx, events) = crate::mailbox::control_channel(8);
+    m.mgr
+        .shared
+        .reject_bind_persist_spawn
+        .store(true, Ordering::SeqCst);
+    exec.execute(
+        Effect::Persist {
+            commit_id: 720,
+            delta: StateDelta::Bind {
+                sid: "t:COM0".into(),
+                by_id: "new-board".into(),
+            },
+        },
+        &tx,
+        &tx,
+    );
+    let ControlEvent::StateCommitted { commit_id, result } = events.recv_timeout(WAIT).unwrap()
+    else {
+        panic!("必須回覆持久化失敗")
+    };
+    assert_eq!(commit_id, 720);
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, PalErrorKind::Io);
+    assert_eq!(error.py_message, "bind 持久化工作者無法啟動");
+    assert_eq!(
+        m.mgr.shared.model_snapshot().bindings.get("t:COM0"),
+        Some(&"new-board".into())
+    );
+    assert_eq!(m.load_state_now(), before);
+    assert!(!m
+        .mgr
+        .shared
+        .reject_bind_persist_spawn
+        .load(Ordering::SeqCst));
+    assert_eq!(m.serial.open_attempts(REAL), 0);
+}
+
+#[test]
+fn bootstrap_preserves_foreign_alias_claim_and_records_released_session_conflict() {
+    let mut loaded = LoadedState::default();
+    let row = ReleasedRow {
+        by_id: "released-board".into(),
+        released_by: "測試".into(),
+        released_at: PyValue::Null,
+        reason: PyValue::Null,
+    };
+    loaded.released.insert("t:COM8".into(), row.clone());
+    let foreign = alias_row("t:COM99", "t+9", "before");
+    loaded.aliases.insert("t+9".into(), foreign.clone());
+    let m = ManagerRig::with(SHELL_PROFILE, loaded, None);
+    let inner = lock(&m.mgr.shared.inner);
+    let p = &inner.sessions["t:COM8"].profile;
+    assert_eq!(p.alias, "t+10");
+    assert_eq!(pyint_i128(&p.act_no), 9);
+    assert_eq!(p.device_by_id, "released-board");
+    drop(inner);
+    assert_eq!(m.state_of("COM8").as_deref(), Some("RELEASED"));
+    let saved = m.load_state_now();
+    let mut expected_foreign = foreign;
+    expected_foreign.insert(
+        "conflicting_session_ids",
+        PyValue::List(vec![PyValue::from("t:COM8")]),
+    );
+    assert_eq!(saved.aliases["t+9"], expected_foreign);
+    assert_eq!(
+        saved.aliases["t+10"].get("session_id"),
+        Some(&PyValue::from("t:COM8"))
+    );
+    assert_eq!(saved.released.get("t:COM8"), Some(&row));
+    assert_eq!(saved.aliases.len(), 3);
+}
+
+#[test]
+fn reattach_device_path_change_after_acceptance_settles_without_opening() {
+    let m = rig();
+    publish_device(&m);
+    let shared = &m.mgr.shared;
+    lock(&shared.inner)
+        .sessions
+        .get_mut("t:COM0")
+        .unwrap()
+        .profile_source = "fallback".into();
+    let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+    let before = m.load_state_now();
+    let weak = Arc::downgrade(shared);
+    m.mgr.set_external_attach_pre_register_hook_for_test(
+        BY,
+        Box::new(move || {
+            lock(&weak.upgrade().unwrap().inner)
+                .devices
+                .get_mut(BY)
+                .unwrap()
+                .real_path = "/fake/replaced".into();
+        }),
+    );
+    shared.reattach_existing("t:COM0", BY, &op);
+    let token = op.custody_token().expect("受理後已登記保管 token");
+    let inner = lock(&shared.inner);
+    assert!(!inner.custody.custody.contains_key(BY));
+    assert!(matches!(
+        inner.custody.terminals[&token].handle,
+        TerminalHandle::NoHandle
+    ));
+    drop(inner);
+    assert_eq!(m.load_state_now(), before);
+    assert_eq!(m.serial.open_attempts(REAL), 0);
+    assert!(m.device(REAL).take_tx().is_empty());
+    assert_eq!(
+        str_of(&shared.session_public("t:COM0").unwrap(), "state").as_deref(),
+        Some("DETACHED")
+    );
+}
+
+#[test]
+fn reattach_offer_closes_once_when_custody_phase_changes_or_actor_disconnects() {
+    for disconnected in [false, true] {
+        let m = rig();
+        publish_device(&m);
+        let shared = &m.mgr.shared;
+        lock(&shared.inner)
+            .sessions
+            .get_mut("t:COM0")
+            .unwrap()
+            .profile_source = "fallback".into();
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        let before = m.load_state_now();
+        let restore = Arc::new(Mutex::new(None));
+        let restore_hook = restore.clone();
+        let weak = Arc::downgrade(shared);
+        *lock(&shared.reattach_pre_offer_hook) = Some(Box::new(move || {
+            let shared = weak.upgrade().unwrap();
+            if disconnected {
+                *lock(&restore_hook) = Some(disconnect_actor_control(&shared));
+            } else {
+                lock(&shared.inner)
+                    .custody
+                    .custody
+                    .get_mut(BY)
+                    .unwrap()
+                    .phase = CustodyPhase::Taken {
+                    taker: CustodyTaker::Worker("另一個認領者".into()),
+                };
+            }
+        }));
+        shared.reattach_existing("t:COM0", BY, &op);
+        let token = op.custody_token().unwrap();
+        let inner = lock(&shared.inner);
+        let (inner, elapsed) = shared
+            .cv
+            .wait_timeout_while(inner, WAIT, |inner| {
+                !inner.custody.terminals.contains_key(&token)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        assert!(!elapsed.timed_out(), "等待未交付 handle 的關閉回條逾時");
+        drop(inner);
+        drop(lock(&restore).take());
+        shared.notify_external_terminal("t:COM0", token, true, None);
+        let inner = lock(&shared.inner);
+        assert!(!inner.custody.custody.contains_key(BY));
+        assert!(matches!(
+            inner.custody.terminals[&token].handle,
+            TerminalHandle::Closed
+        ));
+        drop(inner);
+        assert_eq!(m.serial.open_attempts(REAL), 1);
+        assert_eq!(m.device(REAL).close_count(), 1);
+        assert!(!m.device(REAL).is_open());
+        assert_eq!(m.device(REAL).take_tx(), b"\n");
+        assert!(!shared.unconfirmed_closes.contains(BY));
+        assert_eq!(m.load_state_now(), before);
+        assert_eq!(
+            str_of(&shared.session_public("t:COM0").unwrap(), "state").as_deref(),
+            Some("DETACHED")
+        );
+    }
+}
+
+#[test]
+fn bind_closes_parked_handle_and_preserves_respawn_request() {
+    let m = rig();
+    let shared = &m.mgr.shared;
+    let op = AttachOp::new(BY, &shared.unconfirmed_closes, true, false, None);
+    op.parked.store(true, Ordering::SeqCst);
+    op.respawn.store(true, Ordering::SeqCst);
+    let opened = pre(&m);
+    {
+        let mut inner = lock(&shared.inner);
+        inner
+            .custody
+            .register_with_token(
+                BY,
+                op.token,
+                REAL,
+                CustodyOwner::Parked,
+                CustodyTaker::Worker("暫存作業".into()),
+            )
+            .unwrap();
+        inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Held {
+            parts: Some(opened.parts),
+        };
+        inner.inflight.insert(BY.into(), op.clone());
+    }
+    let mut requested = None;
+    let result = m
+        .mgr
+        .bind_with("COM0", "offline-new-board", &mut requested)
+        .unwrap();
+    assert_eq!(result.get("ok"), Some(&PyValue::Bool(true)));
+    assert_eq!(
+        result
+            .get("session")
+            .and_then(|v| match v {
+                PyValue::Dict(d) => Some(d),
+                _ => None,
+            })
+            .and_then(|s| s.get("device_by_id")),
+        Some(&PyValue::from("offline-new-board"))
+    );
+    assert_eq!(requested, Some((BY.into(), true)));
+    assert!(op.cancelled.load(Ordering::SeqCst));
+    assert!(!op.parked.load(Ordering::SeqCst));
+    assert!(!lock(&shared.inner).inflight.contains_key(BY));
+    assert!(matches!(
+        lock(&shared.inner).custody.terminals[&op.token].handle,
+        TerminalHandle::Closed
+    ));
+    assert_eq!(
+        m.load_state_now().bindings.get("t:COM0"),
+        Some(&"offline-new-board".into())
+    );
+    assert_eq!(m.serial.open_attempts(REAL), 1);
+    assert_eq!(m.device(REAL).close_count(), 1);
+    assert!(!m.device(REAL).is_open());
+    assert!(m.device(REAL).take_tx().is_empty());
+}
+
+#[test]
+fn bind_delivery_failure_registers_current_obligation_and_success_cancels_it() {
+    for disconnected in [false, true] {
+        let m = rig();
+        // 此例驗 RPC 登記／撤銷義務；先停止消費者，避免義務被背景送達流程取走。
+        let mut deliverer = lock(&m.mgr.deliverer).take().unwrap();
+        assert!(deliverer.stop_until(Instant::now() + WAIT));
+        let shared = &m.mgr.shared;
+        let new_by = "online-new-board";
+        let new_real = "/fake/online-new";
+        let dev = m.serial.add_device(new_real);
+        lock(&shared.inner).devices.insert(
+            new_by.into(),
+            DeviceInfo {
+                by_id: new_by.into(),
+                real_path: new_real.into(),
+                aliases: vec![],
+            },
+        );
+        let restore = Arc::new(Mutex::new(None));
+        let restore_hook = restore.clone();
+        let weak = Arc::downgrade(shared);
+        m.mgr
+            .set_bind_pre_device_online_hook_for_test(Box::new(move || {
+                let shared = weak.upgrade().unwrap();
+                if disconnected {
+                    *lock(&restore_hook) = Some(disconnect_actor_control(&shared));
+                } else {
+                    let mut inner = lock(&shared.inner);
+                    let entry = &inner.sessions["t:COM0"];
+                    let (generation, actor) = (entry.binding_generation, entry.actor_id);
+                    inner
+                        .deliverer
+                        .add_obligation("t:COM0", new_by, new_real, generation, actor);
+                }
+            }));
+        let result = m.mgr.bind_with("COM0", new_by, &mut None).unwrap();
+        drop(lock(&restore).take());
+        assert_eq!(result.get("ok"), Some(&PyValue::Bool(true)));
+        assert_eq!(
+            m.load_state_now().bindings.get("t:COM0"),
+            Some(&new_by.into())
+        );
+        let inner = lock(&shared.inner);
+        let entry = &inner.sessions["t:COM0"];
+        assert_eq!(entry.profile.device_by_id, new_by);
+        if disconnected {
+            let obligation = &inner.deliverer.obligations["t:COM0"];
+            assert_eq!(obligation.event.by_id, new_by);
+            assert_eq!(obligation.event.real_path, new_real);
+            assert_eq!(obligation.bind_gen, entry.binding_generation);
+            assert_eq!(obligation.actor, entry.actor_id);
+            assert_eq!(obligation.attempts, 0);
+            assert_eq!(m.serial.open_attempts(new_real), 0);
+            assert!(dev.take_tx().is_empty());
+        } else {
+            assert!(!inner.deliverer.obligations.contains_key("t:COM0"));
+            let Some(PyValue::Dict(response)) = result.get("session") else {
+                panic!("成功改綁必須回覆 session")
+            };
+            assert_eq!(
+                response.get("alias"),
+                Some(&PyValue::from(entry.profile.alias.clone()))
+            );
+            assert_eq!(response.get("device_by_id"), Some(&PyValue::from(new_by)));
+        }
+    }
+}
+#[test]
+fn bind_wait_uses_controlled_completion_or_deadline_and_preserves_cancelled_operation() {
+    for timeout in [false, true] {
+        let m = rig();
+        let shared = &m.mgr.shared;
+        let base = Instant::now();
+        let elapsed = Arc::new(AtomicU64::new(0));
+        let clock = elapsed.clone();
+        *lock(&shared.bind_wait_clock) = Some(Arc::new(move || {
+            base + Duration::from_nanos(clock.load(Ordering::SeqCst))
+        }));
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        lock(&shared.inner).inflight.insert(BY.into(), op.clone());
+        let before = m.load_state_now();
+        let (waiting, entered) = crossbeam_channel::bounded(1);
+        *lock(&shared.bind_pre_wait_hook) = Some(Box::new(move || {
+            if timeout {
+                elapsed.store(ATTACH_OP_WAIT.as_nanos() as u64 + 1, Ordering::SeqCst);
+            } else {
+                waiting.send(()).unwrap();
+            }
+        }));
+        let result = std::thread::scope(|scope| {
+            let finisher = (!timeout).then(|| {
+                scope.spawn(|| {
+                    entered.recv_timeout(WAIT).expect("等待 bind 取消通知逾時");
+                    let mut inner = lock(&shared.inner);
+                    let done = inner.inflight.remove(BY).expect("保留至等待開始才收尾");
+                    assert!(done.cancelled.load(Ordering::SeqCst));
+                    drop(inner);
+                    shared.cv.notify_all();
+                })
+            });
+            let result = m
+                .mgr
+                .bind_with("COM0", "offline-after-wait", &mut None)
+                .unwrap();
+            if let Some(finisher) = finisher {
+                finisher.join().unwrap();
+            }
+            result
+        });
+        assert!(op.cancelled.load(Ordering::SeqCst));
+        let Some(PyValue::Dict(session)) = result.get("session") else {
+            panic!("等待結果必須帶 session")
+        };
+        if timeout {
+            assert_eq!(result.get("ok"), Some(&PyValue::Bool(false)));
+            assert_eq!(
+                result.get("error_code"),
+                Some(&PyValue::from("SESSION_RECOVERING"))
+            );
+            assert_eq!(session.get("state"), Some(&PyValue::from("RECOVERING")));
+            assert_eq!(session.get("drain_stalled"), Some(&PyValue::Bool(true)));
+            let public = shared.session_public("t:COM0").unwrap();
+            assert_eq!(public.get("state"), session.get("state"));
+            assert_eq!(public.get("drain_stalled"), session.get("drain_stalled"));
+            assert_eq!(m.load_state_now(), before);
+            assert!(lock(&shared.inner).inflight.remove(BY).is_some());
+        } else {
+            assert_eq!(result.get("ok"), Some(&PyValue::Bool(true)));
+            assert_eq!(
+                session.get("device_by_id"),
+                Some(&PyValue::from("offline-after-wait"))
+            );
+            assert_eq!(
+                m.load_state_now().bindings.get("t:COM0"),
+                Some(&"offline-after-wait".into())
+            );
+            assert!(!lock(&shared.inner).inflight.contains_key(BY));
+        }
+        assert_eq!(m.serial.open_attempts(REAL), 0);
+        assert!(m.device(REAL).take_tx().is_empty());
+    }
+}
