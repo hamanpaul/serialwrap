@@ -365,6 +365,8 @@ impl SizeSnapshot {
 
 /// 以常駐檔案 handle 寫入權威 WAL 與 best-effort mirror。
 pub struct WalWriter {
+    #[cfg(feature = "test-fakes")]
+    c6_health_updates: AtomicU64,
     dir: PathBuf,
     dir_identity_known: AtomicBool,
     /// issue 444：收緊 WAL／mirror 權限失敗的 WARNING 在整個 writer（daemon）生命週期只記一次。
@@ -432,6 +434,8 @@ impl WalWriter {
             });
 
         let writer = WalWriter {
+            #[cfg(feature = "test-fakes")]
+            c6_health_updates: AtomicU64::new(0),
             dir: cfg.dir.clone(),
             dir_identity_known: AtomicBool::new(dir_identity_known),
             tighten_warned: AtomicBool::new(false),
@@ -1757,6 +1761,8 @@ impl WalWriter {
     }
 
     fn refresh_health_locked(&self, inner: &WalInner) {
+        #[cfg(feature = "test-fakes")]
+        self.c6_health_updates.fetch_add(1, Ordering::Relaxed);
         let dir_writable = self.fs.dir_writable(&self.dir);
         let wal_file_exists = self.fs.size(&self.wal_path).ok().flatten().is_some()
             || self
@@ -2227,3 +2233,34 @@ mod reference;
 
 #[cfg(test)]
 mod bounded_tests;
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod c6_health_cost {
+    use super::*;
+    use sw_pal::fakes::{clock::FakeClock, wal_fs::FakeWalFs};
+    fn append(w: &WalWriter) {
+        assert!(w.append(WalAppendReq { com: "COM0", dir: "RX", source: "device",
+            payload: b"hello", cmd_id: None, loss_flag: false, meta: None }).ok);
+    }
+    #[test]
+    fn x3_health_snapshot_changes_only_on_transition() {
+        let fs = FakeWalFs::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());
+        append(&w);
+        let before = w.c6_health_updates.load(Ordering::Relaxed);
+        append(&w);
+        assert_eq!(w.health().current_seq, 2);
+        assert_eq!(w.c6_health_updates.load(Ordering::Relaxed), before, "X3：健康狀態未變");
+    }
+    #[test]
+    fn x2_next_append_recreates_unlink_and_measures_queries() {
+        let fs = FakeWalFs::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());
+        append(&w); fs.take_query_counts(); append(&w);
+        eprintln!("C6 X2 normal queries={:?}", fs.take_query_counts());
+        fs.external_unlink(Path::new("/c6/raw.wal.ndjson")); append(&w);
+        let bytes = fs.contents(Path::new("/c6/raw.wal.ndjson")).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("WAL_RECREATED_AFTER_EXTERNAL_UNLINK"));
+        assert_eq!(w.health().recreated_count, 1);
+    }
+}

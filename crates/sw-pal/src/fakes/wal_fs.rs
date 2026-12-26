@@ -28,6 +28,8 @@ struct FileNode {
 
 #[derive(Default)]
 struct FsInner {
+    // X2：size、路徑身分、目錄權限、handle 身分、unlink 查詢。
+    c6_queries: [u64; 5],
     files: HashMap<PathBuf, FileNode>,
     next_inode: u128,
     write_failures: HashMap<PathBuf, VecDeque<WriteFailure>>,
@@ -225,6 +227,11 @@ impl FakeWalFs {
         Arc::new(FakeWalFs {
             inner: Arc::new(Mutex::new(FsInner::default())),
         })
+    }
+
+    /// X2：依種類取出並歸零查詢計數。
+    pub fn take_query_counts(&self) -> [u64; 5] {
+        std::mem::take(&mut self.inner.lock().unwrap().c6_queries)
     }
 
     pub fn contents(&self, path: &Path) -> Option<Vec<u8>> {
@@ -601,10 +608,12 @@ impl WalFile for FakeWalFile {
     }
 
     fn identity(&self) -> PalResult<FileIdentity> {
+        self.fs.lock().unwrap().c6_queries[3] += 1;
         Ok(self.node.identity.clone())
     }
 
     fn unlinked(&self) -> PalResult<bool> {
+        self.fs.lock().unwrap().c6_queries[4] += 1;
         Ok(self.node.unlinked.load(Ordering::SeqCst))
     }
 
@@ -743,7 +752,8 @@ impl WalFs for FakeWalFs {
     }
 
     fn path_identity(&self, path: &Path) -> PalResult<Option<FileIdentity>> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.c6_queries[1] += 1;
         if let Some(err) = inner.fail_identity.get(path) {
             return Err(err.clone());
         }
@@ -757,7 +767,8 @@ impl WalFs for FakeWalFs {
     }
 
     fn size(&self, path: &Path) -> PalResult<Option<u64>> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.c6_queries[0] += 1;
         Ok(inner.files.get(path).map(|node| {
             let data = node.bytes.lock().unwrap_or_else(|e| e.into_inner());
             data.len() as u64
@@ -821,7 +832,8 @@ impl WalFs for FakeWalFs {
     }
 
     fn dir_writable(&self, dir: &Path) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.c6_queries[2] += 1;
         if inner.files.contains_key(dir) {
             return false;
         }

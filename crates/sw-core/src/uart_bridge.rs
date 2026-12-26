@@ -818,6 +818,8 @@ pub use sw_pal::traits::ConsoleIo;
 
 #[derive(Default)]
 struct RxWindow {
+    #[cfg(feature = "test-fakes")]
+    c6_scanned: usize,
     max_chars: usize,
     text: String,
     prompt_evidence: Option<PromptEvidence>,
@@ -980,6 +982,8 @@ impl RxWindow {
     }
 
     fn trim_to_limit(&mut self) {
+        #[cfg(feature = "test-fakes")]
+        { self.c6_scanned += self.text.chars().count(); }
         let char_count = self.text.chars().count();
         let overflow = char_count.saturating_sub(self.max_chars);
         if overflow == 0 {
@@ -1081,6 +1085,8 @@ pub(crate) struct PassiveTxStart {
 
 /// RX 視窗（絕對偏移；跨 epoch 的 watermark 以 `(epoch, rx_seq)` 表示）。
 pub struct RxShared {
+    #[cfg(feature = "test-fakes")]
+    c6_notifies: AtomicU64,
     inner: Mutex<RxWindow>,
     /// 測試決定性（二）：每次喚醒 RX 等待者前遞增（快照等待者停放的喚醒條件）。
     #[cfg(feature = "test-fakes")]
@@ -1522,6 +1528,8 @@ impl RxShared {
         actor_dispatch_gate: Arc<ActorDispatchGate>,
     ) -> Arc<RxShared> {
         let rx = Arc::new(RxShared {
+            #[cfg(feature = "test-fakes")]
+            c6_notifies: AtomicU64::new(0),
             inner: Mutex::new(RxWindow {
                 max_chars,
                 last_rx_mono: created_mono,
@@ -4210,6 +4218,8 @@ impl RxShared {
 
     /// 喚醒所有 `wait_for_regex_cancellable` 等待者（容量 1、滿則略過；已斷線者移除）。
     fn wake_all(&self) {
+        #[cfg(feature = "test-fakes")]
+        self.c6_notifies.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "test-fakes")]
         self.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_all();
@@ -11159,5 +11169,38 @@ mod issue264_half_line_tests {
             }
         }
         assert!(changed.is_empty(), "{} 格被舊回報改寫：\n{}", changed.len(), changed.join("\n"));
+    }
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod c6_rx_cost {
+    use super::*;
+    #[test]
+    fn x4_trim_tracks_unicode_without_rescanning_window() {
+        let rx = RxShared::new(131072, 0);
+        for n in 0..100 { rx.append("中🦀abc".as_bytes(), n, 1, n); }
+        let w = rx.inner.lock().unwrap();
+        assert_eq!(w.text.chars().count(), 500);
+        assert_eq!(w.c6_scanned, 0, "X4：不得重掃既有視窗");
+    }
+    #[test]
+    fn x4_unicode_trim_and_clear_match_character_offsets() {
+        let rx = RxShared::new(7, 0);
+        let mut all = String::new();
+        for n in 0..40 {
+            all.push_str("中🦀a"); rx.append("中🦀a".as_bytes(), n, 1, n);
+            let w = rx.inner.lock().unwrap();
+            let count = all.chars().count();
+            assert_eq!(w.text, all.chars().skip(count.saturating_sub(7)).collect::<String>());
+            assert_eq!(w.trimmed, count.saturating_sub(7) as u64);
+        }
+        rx.clear(); rx.append(b"ok", 42, 1, 42);
+        assert_eq!(rx.snapshot_len(), 122);
+    }
+    #[test]
+    fn x5_without_waiters_does_not_notify_condvar() {
+        let rx = RxShared::new(128, 0);
+        rx.append(b"before console open", 1, 1, 1);
+        assert_eq!(rx.c6_notifies.load(Ordering::Relaxed), 0, "X5：沒有等待者不通知");
     }
 }

@@ -61,6 +61,37 @@ impl WalRecord {
         }
         pyjson::dumps(&PyValue::Dict(PyDict::from_pairs(fields)), &DISK_STABLE)
     }
+    /// X1：保留 C6 起點的 map 組行，僅供逐位元組對打。
+    #[cfg(feature = "test-fakes")]
+    pub fn reference_line(&self) -> String {
+        let mut fields: Vec<(String, PyValue)> = vec![
+            (
+                "seq".into(),
+                PyValue::Int(PyInt::Small(i128::from(self.seq))),
+            ),
+            (
+                "mono_ts_ns".into(),
+                PyValue::Int(PyInt::Small(i128::from(self.mono_ts_ns))),
+            ),
+            ("wall_ts".into(), PyValue::Str(self.wall_ts.clone())),
+            ("com".into(), opt_str(&self.com)),
+            ("dir".into(), PyValue::Str(self.dir.clone())),
+            ("source".into(), PyValue::Str(self.source.clone())),
+            ("cmd_id".into(), opt_str(&self.cmd_id)),
+            (
+                "len".into(),
+                PyValue::Int(PyInt::Small(i128::from(self.len))),
+            ),
+            ("crc32".into(), PyValue::Str(self.crc32_hex.clone())),
+            ("payload_b64".into(), PyValue::Str(self.payload_b64.clone())),
+            ("loss_flag".into(), PyValue::Bool(self.loss_flag)),
+            ("meta".into(), PyValue::Dict(self.meta.clone())),
+        ];
+        if let Some(rf) = self.rotation_failed {
+            fields.push(("rotation_failed".into(), PyValue::Bool(rf)));
+        }
+        pyjson::dumps(&PyValue::Dict(PyDict::from_pairs(fields)), &DISK_STABLE)
+    }
 }
 
 /// `WAL_RECREATED_AFTER_EXTERNAL_UNLINK` meta 事件（arch §3.8，BC-01）。
