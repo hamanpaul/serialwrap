@@ -573,6 +573,7 @@ def add_run_arguments(p) -> None:
     p.add_argument("--platform", choices=["linux", "windows"], default="linux" if os.name == "posix" else "windows")
     p.add_argument("--package", action="append", dest="packages", help="只建置與量測這些 package（預設整個 workspace）")
     p.add_argument("--crate", action="append", dest="crates", help="納入 lcov 的 crate（預設 K1 的五個）")
+    p.add_argument("--skip-tests-of", action="append", default=None, metavar="CRATE", help="照常建置但不執行這個 crate 自己的測試（記在 meta 的 skipped_test_crates；可重複）")
     p.add_argument("--ignored-prefix", action="append", default=None, help="另以 `--ignored <前綴>` 再跑一輪（預設 Linux 為 cap_posix_pty__；給空字串關閉）")
     p.add_argument("--threads", default="4", help="RUST_TEST_THREADS（一般輪；ignored 輪固定為 1）。預設 4＝GitHub 託管 runner 的核心數；依賴實時處理速度的測試插樁後仍可能紅燈（目前清單見 docs/rust-coverage-v053.md）")
     p.add_argument("--bin-timeout", type=int, default=DEFAULT_BIN_TIMEOUT, help="單一 binary 逾時秒數（sw-proto／sw-core lib 下限 2400 秒）")
@@ -710,8 +711,18 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
         print(meta["problems"][-1], file=sys.stderr)
         return 4
     plan = plan_binaries((out / "cargo-build.jsonl").read_text(encoding="utf-8", errors="replace").splitlines())
-    all_test_ids = sorted(binary_id(b) for b in plan.tests)
-    selected_tests = select_shard_binaries(plan.tests, shard[0], shard[1]) if shard else list(plan.tests)
+    # 只略過執行、不改建置範圍：少建置幾個 package 會改變相依的 feature 組合（regex 的加速功能會關掉，Windows 實測慢 25 倍以上）。
+    skipped = sorted(set(getattr(args, "skip_tests_of", None) or []))
+    unknown = [c for c in skipped if c not in {b.crate for b in plan.tests}]
+    if unknown:
+        meta["problems"].append(f"--skip-tests-of 指定了沒有測試的 crate：{unknown}")
+        _write_meta(out, meta)
+        print(meta["problems"][-1], file=sys.stderr)
+        return 4
+    meta["skipped_test_crates"] = skipped
+    runnable = [b for b in plan.tests if b.crate not in skipped]
+    all_test_ids = sorted(binary_id(b) for b in runnable)
+    selected_tests = select_shard_binaries(runnable, shard[0], shard[1]) if shard else runnable
     if shard is not None:
         meta["shard"] = {
             "index": shard[0],
@@ -720,7 +731,7 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
             "all_binaries": all_test_ids,
         }
         print(
-            f"建置完成（{meta['build_seconds']} 秒）：共 {len(plan.tests)} 個測試 binary、{len(plan.bins)} 個執行檔；"
+            f"建置完成（{meta['build_seconds']} 秒）：共 {len(runnable)} 個測試 binary、{len(plan.bins)} 個執行檔；"
             f"本批 shard {shard[0]}/{shard[1]} 執行 {len(selected_tests)} 個",
             flush=True,
         )

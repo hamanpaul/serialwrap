@@ -2589,6 +2589,27 @@ def test_v2_observed_plan_is_complete_balanced_and_order_independent():
     assert data["binaries"]["sw-core::test::v053_convergence"]["seconds"] >= 900
 
 
+@pytest.mark.parametrize("skip,ok", [([], True), (["sw-b"], True), (["sw-typo"], False)])
+def test_run_skips_only_execution_of_named_crates(tmp_path, monkeypatch, capsys, skip, ok):
+    """略過的 crate 仍照常建置；名稱打錯要失敗，不得悄悄少跑。"""
+    runner = _sub("runner")
+    calls = _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    tests = [runner.TestBinary(c, "t", tmp_path / c, kind="test") for c in ("sw-a", "sw-b")]
+    for t in tests:
+        t.path.write_text("#!/bin/sh\necho 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n", encoding="utf-8")
+        t.path.chmod(0o755)
+    monkeypatch.setattr(runner, "plan_binaries", lambda lines: runner.Plan(tests=tests, bins=[]))
+    _write(tmp_path, f"crates/{C1}/src/lib.rs", "pub fn f() {\n}\n")
+    meta = _run_cli_in(tmp_path, "windows", "--shard", "1/1", *[x for c in skip for x in ("--skip-tests-of", c)])
+    build = next(c for c in calls if c[:2] == ["cargo", "test"])
+    assert "--workspace" in build and "-p" not in build
+    if ok:
+        assert meta["skipped_test_crates"] == skip
+        assert meta["shard"]["all_binaries"] == [f"{c}::test::t" for c in ("sw-a", "sw-b") if c not in skip]
+    else:
+        assert meta["run_ok"] is False and "sw-typo" in str(meta["problems"])
+
+
 def test_v2_observed_plan_includes_every_integration_test_source():
     """接續分支新增測試程式時，不能只驗證舊清單自身完整。"""
     root = Path(__file__).resolve().parents[1]
