@@ -425,6 +425,8 @@ pub fn spawn_hub_with(
         #[cfg(feature = "test-fakes")]
         stall_next: None,
         #[cfg(feature = "test-fakes")]
+        stall_before_rx: None,
+        #[cfg(feature = "test-fakes")]
         settle_waker: Arc::clone(&waker),
     };
     // 測試決定性（二）：hub 是靜止判定的單位；在交出端登記，執行緒啟動之前即算忙。
@@ -510,6 +512,8 @@ struct Hub {
     id_hash: RandomState,
     #[cfg(feature = "test-fakes")]
     stall_next: Option<Arc<StallGate>>,
+    #[cfg(feature = "test-fakes")]
+    stall_before_rx: Option<Arc<StallGate>>,
     /// 測試決定性（二）：觀察者「戳」停放中的 hub（假時鐘已越過 peer scan 期限時）。
     #[cfg(feature = "test-fakes")]
     settle_waker: Arc<dyn IoWaker>,
@@ -605,6 +609,17 @@ impl Hub {
                     Ok(cmd) => self.process_cmd(cmd),
                     Err(_) => break,
                 }
+            }
+            #[cfg(feature = "test-fakes")]
+            if let Some(gate) = self.stall_before_rx.take() {
+                gate.entered.store(true, Ordering::Release);
+                let watched = gate.clone();
+                let _settle = sw_pal::fakes::settle::park(
+                    sw_pal::fakes::settle::ParkSpec::new("hub 已查 critical、未取 RX").stall()
+                        .pending(move || watched.released.try_lock().map_or(true, |v| *v)),
+                );
+                let mut released = gate.released.lock().unwrap();
+                while !*released { released = gate.cond.wait(released).unwrap(); }
             }
             for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
                 match self.rx_rx.try_recv() {
@@ -1017,16 +1032,7 @@ impl Hub {
             #[cfg(feature = "test-fakes")]
             HubCmd::TestStall(gate) => self.stall_next = Some(gate),
             #[cfg(feature = "test-fakes")]
-            HubCmd::TestBeforeRx(gate) => {
-                gate.entered.store(true, Ordering::Release);
-                let watched = gate.clone();
-                let _settle = sw_pal::fakes::settle::park(
-                    sw_pal::fakes::settle::ParkSpec::new("hub 已查 critical、未取 RX").stall()
-                        .pending(move || watched.released.try_lock().map_or(true, |v| *v)),
-                );
-                let mut released = gate.released.lock().unwrap();
-                while !*released { released = gate.cond.wait(released).unwrap(); }
-            }
+            HubCmd::TestBeforeRx(gate) => self.stall_before_rx = Some(gate),
         }
     }
 
