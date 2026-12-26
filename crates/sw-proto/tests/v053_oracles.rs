@@ -196,7 +196,12 @@ fn json_errors_and_ascii_dump_are_python_compatible() {
             Ok(value) => pj::dumps(
                 &value,
                 &pj::DumpOpts {
-                    ensure_ascii: true,
+                    ensure_ascii: row["ascii"].as_bool().unwrap_or(true),
+                    sort_keys: row["sort"].as_bool().unwrap_or(pj::CLI_STDOUT.sort_keys),
+                    sep: row["indent"]
+                        .as_i64()
+                        .map(|n| pj::Sep::Indent(n as u8))
+                        .unwrap_or(pj::CLI_STDOUT.sep),
                     ..pj::CLI_STDOUT
                 },
             )

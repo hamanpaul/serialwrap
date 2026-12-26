@@ -6274,6 +6274,1378 @@
     "expected": "missing group name at position 4"
   },
   {
+    "op": "regex",
+    "input": "()?",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "",
+    "positions": [
+      0,
+      0
+    ],
+    "spans": [
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "abc",
+    "positions": [
+      1,
+      3
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        3,
+        3
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "\u00e9abcxyz",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "\u212a\u0130\u017f k\nA",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "aabbbc",
+    "positions": [
+      1,
+      6
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        6,
+        6
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "axxxzXXx",
+    "positions": [
+      1,
+      8
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        8,
+        8
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "a\u00e9\u00c9\u00e9z",
+    "positions": [
+      1,
+      5
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        5,
+        5
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()??",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "",
+    "positions": [
+      0,
+      0
+    ],
+    "spans": [
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()??",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "abc",
+    "positions": [
+      1,
+      3
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        3,
+        3
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()??",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "\u00e9abcxyz",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()??",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "\u212a\u0130\u017f k\nA",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()??",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "aabbbc",
+    "positions": [
+      1,
+      6
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        6,
+        6
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()??",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "axxxzXXx",
+    "positions": [
+      1,
+      8
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        8,
+        8
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()??",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "a\u00e9\u00c9\u00e9z",
+    "positions": [
+      1,
+      5
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        5,
+        5
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "",
+    "positions": [
+      0,
+      0
+    ],
+    "spans": [
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "abc",
+    "positions": [
+      1,
+      3
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        3,
+        3
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "\u00e9abcxyz",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "\u212a\u0130\u017f k\nA",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "aabbbc",
+    "positions": [
+      1,
+      6
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        6,
+        6
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "axxxzXXx",
+    "positions": [
+      1,
+      8
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        8,
+        8
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "a\u00e9\u00c9\u00e9z",
+    "positions": [
+      1,
+      5
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        5,
+        5
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "",
+    "positions": [
+      0,
+      0
+    ],
+    "spans": [
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "abc",
+    "positions": [
+      1,
+      3
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        3,
+        3
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "\u00e9abcxyz",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "\u212a\u0130\u017f k\nA",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "aabbbc",
+    "positions": [
+      1,
+      6
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        6,
+        6
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "axxxzXXx",
+    "positions": [
+      1,
+      8
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        8,
+        8
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(){0}+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        null
+      ]
+    ],
+    "hay": "a\u00e9\u00c9\u00e9z",
+    "positions": [
+      1,
+      5
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        5,
+        5
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "",
+    "positions": [
+      0,
+      0
+    ],
+    "spans": [
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "abc",
+    "positions": [
+      1,
+      3
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        3,
+        3
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "\u00e9abcxyz",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "\u212a\u0130\u017f k\nA",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "aabbbc",
+    "positions": [
+      1,
+      6
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        6,
+        6
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "axxxzXXx",
+    "positions": [
+      1,
+      8
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        8,
+        8
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "()?+",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "a\u00e9\u00c9\u00e9z",
+    "positions": [
+      1,
+      5
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        5,
+        5
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?:()){0,2}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "",
+    "positions": [
+      0,
+      0
+    ],
+    "spans": [
+      [
+        0,
+        0
+      ],
+      [
+        0,
+        0
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?:()){0,2}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "abc",
+    "positions": [
+      1,
+      3
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        3,
+        3
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?:()){0,2}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "\u00e9abcxyz",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?:()){0,2}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "\u212a\u0130\u017f k\nA",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        7,
+        7
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?:()){0,2}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "aabbbc",
+    "positions": [
+      1,
+      6
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        6,
+        6
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?:()){0,2}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "axxxzXXx",
+    "positions": [
+      1,
+      8
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        8,
+        8
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?:()){0,2}",
+    "expected": [
+      0,
+      0,
+      "",
+      [
+        ""
+      ]
+    ],
+    "hay": "a\u00e9\u00c9\u00e9z",
+    "positions": [
+      1,
+      5
+    ],
+    "spans": [
+      [
+        1,
+        1
+      ],
+      [
+        5,
+        5
+      ]
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?<=())x",
+    "expected": null,
+    "hay": "",
+    "positions": [
+      0,
+      0
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?<=())x",
+    "expected": null,
+    "hay": "abc",
+    "positions": [
+      1,
+      3
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?<=())x",
+    "expected": [
+      4,
+      5,
+      "x",
+      [
+        ""
+      ]
+    ],
+    "hay": "\u00e9abcxyz",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      [
+        4,
+        5
+      ],
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?<=())x",
+    "expected": null,
+    "hay": "\u212a\u0130\u017f k\nA",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?<=())x",
+    "expected": null,
+    "hay": "aabbbc",
+    "positions": [
+      1,
+      6
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?<=())x",
+    "expected": [
+      1,
+      2,
+      "x",
+      [
+        ""
+      ]
+    ],
+    "hay": "axxxzXXx",
+    "positions": [
+      1,
+      8
+    ],
+    "spans": [
+      [
+        1,
+        2
+      ],
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?<=())x",
+    "expected": null,
+    "hay": "a\u00e9\u00c9\u00e9z",
+    "positions": [
+      1,
+      5
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?ai)k{2,100001}",
+    "expected": null,
+    "hay": "",
+    "positions": [
+      0,
+      0
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?ai)k{2,100001}",
+    "expected": null,
+    "hay": "abc",
+    "positions": [
+      1,
+      3
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?ai)k{2,100001}",
+    "expected": null,
+    "hay": "\u00e9abcxyz",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?ai)k{2,100001}",
+    "expected": null,
+    "hay": "\u212a\u0130\u017f k\nA",
+    "positions": [
+      1,
+      7
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?ai)k{2,100001}",
+    "expected": null,
+    "hay": "aabbbc",
+    "positions": [
+      1,
+      6
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?ai)k{2,100001}",
+    "expected": null,
+    "hay": "axxxzXXx",
+    "positions": [
+      1,
+      8
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?ai)k{2,100001}",
+    "expected": null,
+    "hay": "a\u00e9\u00c9\u00e9z",
+    "positions": [
+      1,
+      5
+    ],
+    "spans": [
+      null,
+      null
+    ]
+  },
+  {
+    "op": "regex",
+    "input": "(?ai)k{2,100001}",
+    "expected": [
+      0,
+      2,
+      "kK",
+      []
+    ],
+    "hay": "kK\u212aKk",
+    "positions": [
+      1,
+      5
+    ],
+    "spans": [
+      [
+        3,
+        5
+      ],
+      null
+    ]
+  },
+  {
     "op": "endpoint",
     "input": "tcp://[::]:42",
     "expected": [
@@ -6688,5 +8060,101 @@
     "op": "json_dump",
     "input": "1e999",
     "expected": "Infinity"
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n\"z\": [\nnull,\ntrue,\nfalse,\n{},\n[],\n{\n\"\u4e2d\": \"\ud83d\ude00\",\n\"n\": 1234567890123456789012345678901234567890\n}\n],\n\"a\": [\n1.25,\nNaN,\nInfinity,\n-Infinity\n]\n}",
+    "indent": 0,
+    "sort": false,
+    "ascii": false
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n\"z\": [\nnull,\ntrue,\nfalse,\n{},\n[],\n{\n\"\\u4e2d\": \"\\ud83d\\ude00\",\n\"n\": 1234567890123456789012345678901234567890\n}\n],\n\"a\": [\n1.25,\nNaN,\nInfinity,\n-Infinity\n]\n}",
+    "indent": 0,
+    "sort": false,
+    "ascii": true
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n\"a\": [\n1.25,\nNaN,\nInfinity,\n-Infinity\n],\n\"z\": [\nnull,\ntrue,\nfalse,\n{},\n[],\n{\n\"n\": 1234567890123456789012345678901234567890,\n\"\u4e2d\": \"\ud83d\ude00\"\n}\n]\n}",
+    "indent": 0,
+    "sort": true,
+    "ascii": false
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n\"a\": [\n1.25,\nNaN,\nInfinity,\n-Infinity\n],\n\"z\": [\nnull,\ntrue,\nfalse,\n{},\n[],\n{\n\"n\": 1234567890123456789012345678901234567890,\n\"\\u4e2d\": \"\\ud83d\\ude00\"\n}\n]\n}",
+    "indent": 0,
+    "sort": true,
+    "ascii": true
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n  \"z\": [\n    null,\n    true,\n    false,\n    {},\n    [],\n    {\n      \"\u4e2d\": \"\ud83d\ude00\",\n      \"n\": 1234567890123456789012345678901234567890\n    }\n  ],\n  \"a\": [\n    1.25,\n    NaN,\n    Infinity,\n    -Infinity\n  ]\n}",
+    "indent": 2,
+    "sort": false,
+    "ascii": false
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n  \"z\": [\n    null,\n    true,\n    false,\n    {},\n    [],\n    {\n      \"\\u4e2d\": \"\\ud83d\\ude00\",\n      \"n\": 1234567890123456789012345678901234567890\n    }\n  ],\n  \"a\": [\n    1.25,\n    NaN,\n    Infinity,\n    -Infinity\n  ]\n}",
+    "indent": 2,
+    "sort": false,
+    "ascii": true
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n  \"a\": [\n    1.25,\n    NaN,\n    Infinity,\n    -Infinity\n  ],\n  \"z\": [\n    null,\n    true,\n    false,\n    {},\n    [],\n    {\n      \"n\": 1234567890123456789012345678901234567890,\n      \"\u4e2d\": \"\ud83d\ude00\"\n    }\n  ]\n}",
+    "indent": 2,
+    "sort": true,
+    "ascii": false
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n  \"a\": [\n    1.25,\n    NaN,\n    Infinity,\n    -Infinity\n  ],\n  \"z\": [\n    null,\n    true,\n    false,\n    {},\n    [],\n    {\n      \"n\": 1234567890123456789012345678901234567890,\n      \"\\u4e2d\": \"\\ud83d\\ude00\"\n    }\n  ]\n}",
+    "indent": 2,
+    "sort": true,
+    "ascii": true
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n    \"z\": [\n        null,\n        true,\n        false,\n        {},\n        [],\n        {\n            \"\u4e2d\": \"\ud83d\ude00\",\n            \"n\": 1234567890123456789012345678901234567890\n        }\n    ],\n    \"a\": [\n        1.25,\n        NaN,\n        Infinity,\n        -Infinity\n    ]\n}",
+    "indent": 4,
+    "sort": false,
+    "ascii": false
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n    \"z\": [\n        null,\n        true,\n        false,\n        {},\n        [],\n        {\n            \"\\u4e2d\": \"\\ud83d\\ude00\",\n            \"n\": 1234567890123456789012345678901234567890\n        }\n    ],\n    \"a\": [\n        1.25,\n        NaN,\n        Infinity,\n        -Infinity\n    ]\n}",
+    "indent": 4,
+    "sort": false,
+    "ascii": true
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n    \"a\": [\n        1.25,\n        NaN,\n        Infinity,\n        -Infinity\n    ],\n    \"z\": [\n        null,\n        true,\n        false,\n        {},\n        [],\n        {\n            \"n\": 1234567890123456789012345678901234567890,\n            \"\u4e2d\": \"\ud83d\ude00\"\n        }\n    ]\n}",
+    "indent": 4,
+    "sort": true,
+    "ascii": false
+  },
+  {
+    "op": "json_pretty",
+    "input": "{\"z\":[null,true,false,{},[],{\"\u4e2d\":\"\ud83d\ude00\",\"n\":1234567890123456789012345678901234567890}],\"a\":[1.25,NaN,Infinity,-Infinity]}",
+    "expected": "{\n    \"a\": [\n        1.25,\n        NaN,\n        Infinity,\n        -Infinity\n    ],\n    \"z\": [\n        null,\n        true,\n        false,\n        {},\n        [],\n        {\n            \"n\": 1234567890123456789012345678901234567890,\n            \"\\u4e2d\": \"\\ud83d\\ude00\"\n        }\n    ]\n}",
+    "indent": 4,
+    "sort": true,
+    "ascii": true
   }
 ]

@@ -166,6 +166,9 @@ patterns = [
     "(?P<bad\rname>a)", "(?P<bad\x01name>a)", "(?P<bad'\"name>a)",
     "(?P<bad\x85name>a)",
     "(?P=", "(?(", "(?()a)", "(?P=)",
+    # 零寬度擷取群組的參與狀態，以及 ASCII 大量詞的大小寫邊界。
+    "()?", "()??", "(){0}", "(){0}+", "()?+", "(?:()){0,2}",
+    "(?<=())x", "(?ai)k{2,100001}",
 ]
 for pattern in patterns:
     try:
@@ -176,7 +179,7 @@ for pattern in patterns:
     except OverflowError as error:
         add("regex_overflow", pattern, str(error))
         continue
-    for hay in ["", "abc", "éabcxyz", "Kİſ k\nA", "aabbbc", "axxxzXXx", "aéÉéz"]:
+    for hay in ["", "abc", "éabcxyz", "Kİſ k\nA", "aabbbc", "axxxzXXx", "aéÉéz"] + (["kKKKk"] if pattern == "(?ai)k{2,100001}" else []):
         match = regex.search(hay)
         positions = [min(1, len(hay)), len(hay)]
         spans = []
@@ -217,6 +220,12 @@ for text in ['"\u0000\u0001\b\f\n\r\t\\\"中😀"', '"\\ud800"', "1.e2", "1e+", 
         # 孤立 surrogate 的替代字元是既有 RPC 契約；此處只收普通字串。
         if not (isinstance(value, str) and any(0xD800 <= ord(c) <= 0xDFFF for c in value)):
             add("json_dump", text, json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
+
+pretty_input = '{"z":[null,true,false,{},[],{"中":"😀","n":1234567890123456789012345678901234567890}],"a":[1.25,NaN,Infinity,-Infinity]}'
+for indent in [0, 2, 4]:
+    for sort in [False, True]:
+        for ascii in [False, True]:
+            add("json_pretty", pretty_input, json.dumps(json.loads(pretty_input), indent=indent, sort_keys=sort, ensure_ascii=ascii), indent=indent, sort=sort, ascii=ascii)
 
 Path(__file__).with_name("v053_oracles.json").write_text(json.dumps(rows, ensure_ascii=True, indent=2) + "\n", encoding="utf-8")
 print(f"產生 {len(rows)} 筆 Python oracle")
