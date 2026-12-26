@@ -135,6 +135,8 @@ impl SessionManager {
         // 結構驗證已在鎖外完成；此後只重驗會隨 attach／bind 改變的 ownership。
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = lock(&shared.alias_pre_lock_hook).clone() { hook(); }
+        // 與 alias.assign 相同鎖序；防止鎖外算好的舊 registry 在交換後覆寫新 YAML owner。
+        let _alias_operation = lock(&shared.alias_operation_lock);
         let mut inner = lock(&shared.inner);
         for (index, profile) in next.load.profiles.iter().enumerate() {
             if next.load.profiles[..index]

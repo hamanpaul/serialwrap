@@ -1254,4 +1254,6 @@ targets:
 
 新設定只於 targeted clear 收尾，或沒有連線的 attach／recover 套用；已有連線的 attach／recover 不宣稱已套用。clear 會中斷所選 session。fallback 重新偵測，命中時依來源與 template 內容／世代重物化（同名也更新），完成才標記新世代；未命中則保留 fallback，並更新 self-test 建議所用的 template 快照；pin 依名稱取新 template（同名 revision 仍更新）；detected／sticky 維持既有 materialized profile；YAML target 依相同 COM／裝置 owner 找新 merged template。手動離線 attach 在第一次開埠前也先解析目前世代，RELEASED 的 binding override 保護維持。attach 作業攜帶開始時的 catalog；PROBE／正式 bridge 提交前檢查世代，過期的未交付 handle 確認關閉後以新 catalog 重試，沿用原請求全部選項（含 holder 預查與 force）；`force:false` 且已知有 holder 時，不進入序列埠後端開埠。已交付 bridge 的登入持續使用其既有 materialized profile，不混用新 catalog。
 
+重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫；fallback 偵測在 bridge 提交前若再遇重讀，會撤回暫定結果並依最新世代重偵測，未命中仍保留原 fallback。
+
 驗證由 `crates/sw-daemon/tests/profile_reload.rs` 承擔 L1～L9（含真 daemon 組裝／原生 RPC、記憶體 DUT、human console 與 capture），CLI 舊 daemon 行為見 `crates/sw-cli/tests/mgmt_daemon.rs` 的 `l9_reload_old_daemon_has_explicit_message_exit_and_no_spawn`。這不是實體 UART 或原生 Windows 驗證。

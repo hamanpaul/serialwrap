@@ -309,6 +309,8 @@ struct SessionIo {
     sid: Mutex<String>,
     profile: Mutex<SessionProfile>,
     profile_generation: AtomicU64,
+    /// fallback 偵測尚未由 bridge 提交；世代重試須從原 template 再偵測，不能當成既有 detected。
+    pending_fallback_template: Mutex<Option<ProfileTemplate>>,
     /// 穩定的 actor gate；每個 bridge epoch 的 RxShared 都共用此 instance。
     actor_dispatch_gate: Arc<crate::uart_bridge::ActorDispatchGate>,
     #[cfg(feature = "test-fakes")]
@@ -2910,6 +2912,7 @@ impl Shared {
             sid: Mutex::new(sid.clone()),
             profile: Mutex::new(profile.clone()),
             profile_generation: AtomicU64::new(self.catalog().generation),
+            pending_fallback_template: Mutex::new(None),
             actor_dispatch_gate,
             #[cfg(feature = "test-fakes")]
             current_rx: Mutex::new(rx.clone()),
@@ -5414,6 +5417,24 @@ impl Shared {
             self.send_attached(by_id);
             return;
         }
+        // bridge 尚未提交就遇到新 catalog：撤回上次暫定偵測，保留 fallback 的重偵測資格。
+        let fallback = {
+            let inner = lock(&self.inner);
+            inner.sessions.get(sid).and_then(|e| {
+                (e.io.profile_generation.load(Ordering::SeqCst) != catalog.generation)
+                    .then(|| lock(&e.io.pending_fallback_template).clone()).flatten()
+            })
+        };
+        if let Some(template) = fallback {
+            match self.rematerialize(sid, &template, "fallback", catalog.generation, None) {
+                Some(restored) if restored != sid => {
+                    self.reattach_existing(&restored, by_id, op);
+                    return;
+                }
+                Some(_) => {}
+                None => { self.catalog_current(op); return; }
+            }
+        }
         // 只有這次離線套用更新 self-test 的建議快照；reload 不觸碰現有連線。
         let updated = self.request(sid, SessionRequest::SetSuggestionTemplates {
             templates: Arc::new(catalog.load.templates.clone()),
@@ -5439,7 +5460,7 @@ impl Shared {
                     })))
             }) {
                 if !self.catalog_current(op) { return; }
-                if self.rematerialize(sid, &target.template, "yaml-target", catalog.generation, Some(target)).is_none() { return; }
+                if self.rematerialize(sid, &target.template, "yaml-target", catalog.generation, Some(target)).is_none() { self.catalog_current(op); return; }
             }
             self.mark_profile_generation(sid, catalog.generation);
             // BC-34 H6：開埠前改用宣告值；未受理時照目前名稱接上，override 留到下一次。
@@ -5453,7 +5474,7 @@ impl Shared {
         if let Some(pinned) = pins.get(by_id).and_then(|p| catalog.load.templates.iter().find(|t| &t.profile_name == p).cloned()) {
             // 可解析的 pin 為最高優先：改用它並繞過偵測（契約即「繞過偵測」）。
             if pinned.profile_name != cur_name || lock(&self.inner).sessions.get(sid).is_some_and(|e| e.io.profile_generation.load(Ordering::SeqCst) != catalog.generation) {
-                if self.rematerialize(sid, &pinned, "pin", catalog.generation, None).is_none() { return; }
+                if self.rematerialize(sid, &pinned, "pin", catalog.generation, None).is_none() { self.catalog_current(op); return; }
             }
             self.mark_profile_generation(sid, catalog.generation);
             self.send_attached(by_id);
@@ -5568,6 +5589,7 @@ impl Shared {
                 match self.rematerialize(sid, &t, "detected", catalog.generation, None) {
                     Some(new_sid) => sid_now = new_sid,
                     None => {
+                        self.catalog_current(op);
                         self.abort_external_attach(sid, by_id, token, Some(parts));
                         return;
                     }
@@ -5819,7 +5841,7 @@ impl Shared {
         generation: u64,
         yaml_target: Option<&SessionProfile>,
     ) -> Option<String> {
-        let (old_profile, new_sid, alias, alias_kind, stale_automatic_alias, stale_yaml_alias) = {
+        let (old_profile, old_source, new_sid, alias, alias_kind, stale_automatic_alias, stale_yaml_alias) = {
             let inner = lock(&self.inner);
             let e = inner.sessions.get(sid)?;
             let old = e.profile.clone();
@@ -5832,7 +5854,7 @@ impl Shared {
             let registry = AliasRegistry::load(self.model_snapshot().aliases);
             let choice = registry.resolve_for_session(sid, &old.device_by_id, &automatic_alias);
             let (mut alias, mut kind) = match choice.kind {
-                AliasKind::Automatic => (automatic_alias, AliasKind::Automatic),
+                AliasKind::Automatic if old.template.profile_name != tpl.profile_name => (automatic_alias, AliasKind::Automatic),
                 _ => (choice.alias, choice.kind),
             };
             // YAML 管理的 alias 隨新宣告更新；使用者另設的持久化 alias 仍優先。
@@ -5842,7 +5864,8 @@ impl Shared {
                 alias = yaml_target.expect("已確認 YAML revision").alias.clone();
                 kind = AliasKind::Session;
             }
-            if alias_taken(&inner, &alias, Some(sid)) {
+            if registry.conflicts_with_claim(&alias, sid, &old.device_by_id)
+                || alias_taken(&inner, &alias, Some(sid)) {
                 alias = unique_automatic_alias(
                     &inner,
                     &registry,
@@ -5857,7 +5880,7 @@ impl Shared {
                 && registry.is_explicit_automatic_session_alias(&old.alias))
             .then(|| old.alias.clone());
             let stale_yaml_alias = (managed_yaml && old.alias != alias).then(|| old.alias.clone());
-            (old, new_sid, alias, kind, stale_automatic_alias, stale_yaml_alias)
+            (old, e.profile_source.clone(), new_sid, alias, kind, stale_automatic_alias, stale_yaml_alias)
         };
         let mut profile = old_profile.clone();
         profile.template = tpl.clone();
@@ -5887,6 +5910,15 @@ impl Shared {
             if let Some(hook) = hook {
                 hook();
             }
+        }
+        // SetProfile 不開埠；只有世代仍有效才提交 registry 與 manager 鏡像。
+        let mut inner = lock(&self.inner);
+        if self.catalog().generation != generation {
+            drop(inner);
+            let _ = self.request(sid, SessionRequest::SetProfile {
+                profile: old_profile, profile_source: old_source,
+            }, QUERY_TIMEOUT);
+            return None;
         }
         // state.json 先落盤（alias 列搬移、binding key 搬移），再於鏡像改名：外部觀察到新 sid 時檔案已一致。
         let now = self.now_iso();
@@ -5942,7 +5974,6 @@ impl Shared {
             self.warn(format!("state.json 寫入失敗（rematerialize {sid}）：{e:?}"));
         }
         let rekeyed = {
-            let mut inner = lock(&self.inner);
             let actor_id = inner.actor_id(sid);
             let mut rekeyed = new_sid == sid;
             let entries = std::mem::take(&mut inner.sessions);
@@ -5952,6 +5983,11 @@ impl Shared {
                     e.sid = new_sid.clone();
                     if e.profile.device_by_id != profile.device_by_id {
                         inner.deliverer.cancel_obligation(sid, None);
+                    }
+                    if source == "detected" && e.profile_source == "fallback" {
+                        *lock(&e.io.pending_fallback_template) = Some(e.profile.template.clone());
+                    } else if source != "detected" {
+                        *lock(&e.io.pending_fallback_template) = None;
                     }
                     e.profile = profile.clone();
                     e.profile_source = source.to_string();
@@ -7226,6 +7262,8 @@ impl OpenCtx {
                 });
             }
         }
+        // 世代檢查與 bridge 接手都完成，才消耗 fallback 的暫定偵測身分。
+        lock(&self.io.pending_fallback_template).take();
         drop(catalog_commit);
         let observers = lock(&self.shared.rx_observers).clone();
         // Python 每次 attach 新建 `UARTBridge`：RX 視窗、速率、總量、最後 RX 時刻一律歸零（審查 F51）。

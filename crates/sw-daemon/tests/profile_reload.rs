@@ -1060,7 +1060,8 @@ fn m1_concurrent_alias_assignment_and_reload_preserve_owner() {
     let aliases = r.call("alias.list", "{}");
     let row = alias_entry(&aliases, "scope");
     assert_eq!(row.get("session_id").and_then(PyValue::as_str), Some("t:COM2"));
-    assert!(format!("{row:?}").contains("/offline/A"));
+    assert_eq!(row.get("conflict"), Some(&PyValue::Bool(true)));
+    assert!(format!("{:?}", persisted_alias(&r, "scope")).contains("/offline/A"));
     assert_eq!(r.mgr.profile_for_test("t:COM2").unwrap().alias, "scope");
 }
 
@@ -1069,6 +1070,12 @@ fn alias_entry(reply: &PyDict, alias: &str) -> PyDict {
         PyValue::Dict(row) if row.get("alias").and_then(PyValue::as_str) == Some(alias) => Some(row.clone()),
         _ => None,
     }).unwrap_or_else(|| panic!("找不到 alias {alias}：{reply:?}"))
+}
+
+fn persisted_alias(r: &ServiceRig, alias: &str) -> PyValue {
+    r.settle();
+    let bytes = r.fs.bytes(STATE_PATH);
+    sw_proto::pyjson::loads(std::str::from_utf8(&bytes).unwrap()).unwrap()["aliases"][alias].clone()
 }
 
 fn fallback_board() -> (ServiceRig, Arc<Source>, sw_pal::fakes::serial::FakeDevice) {
@@ -1102,9 +1109,13 @@ fn detected_board_yaml(baud: u32) -> String {
 fn m3_same_name_hit_preserves_offline_owner_and_automatic_alias() {
     let (r, source, dev) = fallback_board();
     assert_ok(&r.call("alias.assign", r#"{"by_id":"/offline/B","alias":"board+1"}"#));
-    let before = alias_entry(&r.call("alias.list", "{}"), "board+1");
     attach_fallback(&r);
     assert_eq!(r.mgr.profile_for_test("board:COM0").unwrap().alias, "board+2");
+    // 初次建立 session 已留下避讓診斷；以完成初次配置後的完整列為重物化基準。
+    // 用另一筆獨立指派走同步落盤，讓初配的診斷列也成為 state.json 基準。
+    assert_ok(&r.call("alias.assign", r#"{"by_id":"/offline/C","alias":"setup-c"}"#));
+    let before = alias_entry(&r.call("alias.list", "{}"), "board+1");
+    let persisted_before = persisted_alias(&r, "board+1");
     *source.0.lock().unwrap() = detected_board_yaml(57600);
     assert_ok(&reload(&r));
     dev.take_tx();
@@ -1114,29 +1125,41 @@ fn m3_same_name_hit_preserves_offline_owner_and_automatic_alias() {
     assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
     r.wait_state("COM0", "READY");
     assert_eq!(alias_entry(&r.call("alias.list", "{}"), "board+1"), before);
+    assert_eq!(persisted_alias(&r, "board+1"), persisted_before);
     assert_eq!(r.mgr.profile_for_test("board:COM0").unwrap().alias, "board+2");
 }
 
 /// V053-c053581-3：SetProfile 與 bridge 提交之間再次 reload，必須重偵測並以最新鮑率提交。
 #[test]
 fn m3_second_reload_before_bridge_retries_fallback_with_latest_uart() {
-    let (r, source, dev) = fallback_board();
-    attach_fallback(&r);
-    *source.0.lock().unwrap() = detected_board_yaml(57600);
-    assert_ok(&reload(&r));
-    let mgr = r.mgr.clone();
-    r.mgr.set_rematerialize_after_set_profile_hook_for_test("board:COM0", Box::new(move || {
-        *source.0.lock().unwrap() = detected_board_yaml(38400);
-        assert_ok(&mgr.reload_profiles());
-    }));
-    dev.take_tx();
-    install_shell_replies(&dev);
-    dev.on_tx_match(r"^$", Box::new(|_| b"root@t:/# ".to_vec()));
-    assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
-    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
-    r.wait_state("COM0", "READY");
-    let profile = r.mgr.profile_for_test("board:COM0").unwrap();
-    assert_eq!(profile.template.uart.baud, sw_proto::pyjson::PyInt::Small(38400));
-    assert_eq!(dev.configs().last().unwrap().baud, 38400);
-    assert_eq!(r.session("COM0").unwrap().get("profile_source").and_then(PyValue::as_str), Some("detected"));
+    for (after_rematerialize, hit) in [(false, true), (true, true), (true, false)] {
+        let (r, source, dev) = fallback_board();
+        attach_fallback(&r);
+        *source.0.lock().unwrap() = detected_board_yaml(57600);
+        assert_ok(&reload(&r));
+        let mgr = r.mgr.clone();
+        let hook = Box::new(move || {
+            *source.0.lock().unwrap() = if hit { detected_board_yaml(38400) } else {
+                detected_board_yaml(38400).replace("root@t:.*# ", "$^")
+            };
+            assert_ok(&mgr.reload_profiles());
+        });
+        if after_rematerialize {
+            r.mgr.set_open_bridge_post_take_hook_for_test(hook);
+        } else {
+            r.mgr.set_rematerialize_after_set_profile_hook_for_test("board:COM0", hook);
+        }
+        dev.take_tx();
+        install_shell_replies(&dev);
+        dev.on_tx_match(r"^$", Box::new(|_| b"root@t:/# ".to_vec()));
+        assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
+        assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+        if hit { r.wait_state("COM0", "READY"); } else { r.settle(); }
+        let profile = r.mgr.profile_for_test("board:COM0").unwrap();
+        let expected_baud = if hit { 38400 } else { 115200 };
+        assert_eq!(profile.template.uart.baud, sw_proto::pyjson::PyInt::Small(expected_baud));
+        assert_eq!(dev.configs().last().unwrap().baud, expected_baud as u32);
+        assert_eq!(r.session("COM0").unwrap().get("profile_source").and_then(PyValue::as_str), Some(if hit { "detected" } else { "fallback" }));
+        if !hit { assert_eq!(profile.template.platform, "passthrough"); }
+    }
 }
