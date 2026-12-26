@@ -122,3 +122,20 @@ fn console_input_flood_keeps_control_latency() {
     let p = p99(lat);
     assert!(p <= Duration::from_millis(20), "輸入洪流下 get_state p99={p:?}");
 }
+
+/// C6 X6：只做一輪回顯參考量測；30 秒只作失敗保護，不用忙碌主機的毫秒數放行。
+#[test]
+fn c6_x6_echo_reference_once() {
+    let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
+    let console = rig.attach_pty_console("c6");
+    rig.dev.set_loopback(true);
+    let before = console.written_len();
+    let tx_before = rig.dev.tx_len();
+    let start = Instant::now();
+    console.push_input(b"x");
+    assert!(console.wait_written_len(before + 1, Duration::from_secs(30)), "X6：回顯事件須送達");
+    let elapsed = start.elapsed();
+    assert!(rig.dev.tx_since(tx_before).contains(&b'x'), "X6：按鍵須經 UART");
+    assert!(console.written()[before..].contains(&b'x'), "X6：須為 DUT 回顯");
+    eprintln!("C6 echo_reference_us={}", elapsed.as_micros());
+}

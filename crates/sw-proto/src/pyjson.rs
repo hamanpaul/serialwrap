@@ -412,7 +412,7 @@ pub fn repr_float(x: f64) -> String {
 }
 
 /// 將字串以 JSON 跳脫格式寫入緩衝區。
-fn dump_str(s: &str, ensure_ascii: bool, out: &mut String) {
+pub(crate) fn dump_str(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {

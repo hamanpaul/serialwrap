@@ -109,3 +109,17 @@ python3 -m scripts.rust.bench_v053 report /tmp/sw.bench-out.X/wal-*.json --plan-
 - 量測需要安靜的主機（load ≤4）與能建立 user＋pid namespace 的核心；否則結果會是 INVALID 或證據不足，這是設計，不是 bug。
 - `idle --long` 對每個 scenario 的每輪每版各跑 25 分鐘，整個 `idle` 的總時間很長；正式取證前先用 `--quick` 確認環境，再排程跑。
 - Windows 的體積可由 `size` 的 `--*-win-*` 選項量；Windows 的效率與記憶體基準目前沒有，不在本工具範圍。
+
+## C6 接收熱段的可重複計數
+
+`crates/sw-core/tests/c6_rx_counts.rs` 以記憶體 WAL、假時鐘及同步消費的 hub 入口，分別送入 11～60 bytes 小塊與 4096 bytes 大塊，各跑 console 寫出開／關。量測範圍為 WAL append、RX 視窗及 hub 入列；不包含 reader、actor、hub 執行緒的排程與 PAL 原生 syscall，不能當成完整 daemon 的效能證據。計數包含替身保存寫入紀錄的配置；比較時必須使用相同替身、相同輸入及相同取樣範圍。
+
+使用指定 `CARGO_TARGET_DIR`，經 `light-slot cargo test -p sw-core --features test-fakes --test c6_rx_counts -- --nocapture` 執行。輸出依序列出 size／路徑身分／目錄權限／handle 身分／unlink 的 PAL 查詢數、配置次數與請求位元組、hub 喚醒、condvar 通知及視窗截斷掃描字元數。配置次數包含 realloc；位元組是累計請求量，不是常駐記憶體。CPU ticks 與 wall time 僅供參考，負載超過 4 時不採用時序數字。
+
+設定 `C6_NATIVE_DIR` 為自己建立的暫存目錄時，同一案例改用 `NativeWalFs`；四種情境各自建立子目錄，仍不開序列埠、不連 daemon。`C6_TRACE_BEGIN`／`C6_TRACE_END` 標記界定暖身之後的熱段，供只追蹤自己啟動之測試的 syscall 工具排除建構與輸出成本。原生模式的 PAL 替身計數為零，應以 syscall trace 解讀檔案成本。console 與 UART 仍是替身；不把其記憶體操作算成原生裝置 syscall，也不把同步 hub 消費算成真實執行緒排程。
+
+Linux x86_64 可用 `scripts/rust/c6_trace_syscalls.py <c6_rx_counts 測試執行檔> --nocapture` 經 `heavy-slot` 計數；先以 cargo 的 `--no-run --message-format=json` 取得本 checkout 建出的測試入口，並把 `C6_NATIVE_DIR` 指向新的暫存目錄。計數器只 fork/exec 指定程式及追蹤其新執行緒，不接受既有 PID；標記自身不計入，子程序失敗會原樣傳回。trace 會改變時序，其 CPU／wall time 不作效能判定。`FakeClock::advance_now` 本身每塊會做一次 futex 通知，須與產品的 RX 等待者通知分開解讀。
+
+相容性防線：`c6_wal_line` 保留 test-fakes 舊組行器與 base64 編碼器，對打隨機字串、跳脫及各種尾端長度；core 的 `c6_` 測試涵蓋 Unicode 截斷、清除、健康狀態及等待者登記。`rx_observer_wiring`／`rx_reader` 的 C6 案例以每批事件送達作為完成條件，驗證 WAL、observer、capture 與 console 的位元組及順序，不合併讀取或延後發布。
+
+實作維持每次 append 對目錄、WAL 與 mirror 的現況觀察及既有身分核對頻率。兩個檔案與目錄權限可各自變動，嚴格「每筆最多兩次狀態查詢」尚待裁決，不能以快取目錄權限冒充完成。console hub 同樣保留逐批喚醒：PTY 已建立但尚未被人開啟時也會保存部分輸出，跳過 fan-out 可能改變日後開啟所見內容。

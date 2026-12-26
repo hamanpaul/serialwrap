@@ -560,6 +560,8 @@ impl WalWriter {
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.refresh_health_locked(&inner);
+        let unhealthy = !self.health_snapshot.read().unwrap_or_else(|e| e.into_inner()).healthy;
+        self.notify_health(unhealthy);
     }
 
     /// 設定 WAL WARNING 輸出端；預設寫至 stderr。
@@ -1761,8 +1763,6 @@ impl WalWriter {
     }
 
     fn refresh_health_locked(&self, inner: &WalInner) {
-        #[cfg(feature = "test-fakes")]
-        self.c6_health_updates.fetch_add(1, Ordering::Relaxed);
         let dir_writable = self.fs.dir_writable(&self.dir);
         let wal_file_exists = self.fs.size(&self.wal_path).ok().flatten().is_some()
             || self
@@ -1776,6 +1776,22 @@ impl WalWriter {
             && dir_writable
             && !(inner.seq > 0 && !wal_file_exists)
             && inner.unhealthy_reason.is_none();
+        let deferred_delete_pending = inner.rotate_pending.iter().flatten().filter(|p| p.deferred).count() as u64;
+        {
+            let snapshot = self.health_snapshot.read().unwrap_or_else(|e| e.into_inner());
+            // X3：序號由 current_seq 原子值提供，健康內容相同時不配置路徑、不寫快照。
+            if snapshot.wal_dir_exists == wal_dir_exists && snapshot.wal_file_exists == wal_file_exists
+                && snapshot.wal_dir_writable == dir_writable && snapshot.write_failures == inner.write_failures
+                && snapshot.last_write_error == inner.last_write_error && snapshot.recreated_count == inner.recreated_count
+                && snapshot.rotate_retry == inner.rotate_retry && snapshot.rotate_deferred == inner.rotate_deferred
+                && snapshot.deferred_delete_pending == deferred_delete_pending && snapshot.healthy == healthy
+                && snapshot.unhealthy_reason == inner.unhealthy_reason
+            {
+                return;
+            }
+        }
+        #[cfg(feature = "test-fakes")]
+        self.c6_health_updates.fetch_add(1, Ordering::Relaxed);
         let snapshot = WalHealth {
             wal_dir: self.dir.to_string_lossy().into_owned(),
             wal_path: self.wal_path.to_string_lossy().into_owned(),
@@ -2251,6 +2267,18 @@ mod c6_health_cost {
         append(&w);
         assert_eq!(w.health().current_seq, 2);
         assert_eq!(w.c6_health_updates.load(Ordering::Relaxed), before, "X3：健康狀態未變");
+    }
+    #[test]
+    fn x3_permissions_and_late_sink_keep_current_values() {
+        let fs = FakeWalFs::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());
+        append(&w); fs.set_dir_writable(Path::new("/c6"), false);
+        assert!(!w.health().wal_dir_writable, "X3：查詢仍即時查看權限");
+        append(&w);
+        let sink = WalHealthFanout::new(); w.set_health_sink(sink.clone());
+        assert!(sink.current(), "X3：晚註冊者繼承目前不健康狀態");
+        fs.set_dir_writable(Path::new("/c6"), true); append(&w);
+        assert!(!sink.current()); assert!(w.health().healthy);
     }
     #[test]
     fn x2_next_append_recreates_unlink_and_measures_queries() {

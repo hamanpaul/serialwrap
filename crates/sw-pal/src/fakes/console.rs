@@ -113,6 +113,8 @@ struct IoState {
 }
 
 struct IoShared {
+    written_changed: Condvar,
+    written_waiters: std::sync::atomic::AtomicUsize,
     id: u64,
     st: Mutex<IoState>,
 }
@@ -169,6 +171,8 @@ impl IoShared {
             Mode::Unbounded | Mode::FailingRead => data.len(),
         };
         st.written.extend_from_slice(&data[..n]);
+        drop(st);
+        if self.written_waiters.load(Ordering::SeqCst) > 0 { self.written_changed.notify_all(); }
         Ok(n)
     }
 }
@@ -187,6 +191,8 @@ pub struct FakeConsoleRef {
 impl FakeIo {
     fn with_mode(mode: Mode) -> FakeIo {
         let shared = Arc::new(IoShared {
+            written_changed: Condvar::new(),
+            written_waiters: std::sync::atomic::AtomicUsize::new(0),
             id: next_id(),
             st: Mutex::new(IoState {
                 mode,
@@ -262,6 +268,17 @@ impl FakeConsoleRef {
 
     pub fn written_len(&self) -> usize {
         lock(&self.shared.st).written.len()
+    }
+
+    /// C6：等實際輸出事件；timeout 只作失敗保護，不以輪詢或睡眠推測已回顯。
+    pub fn wait_written_len(&self, minimum: usize, timeout: Duration) -> bool {
+        let state = lock(&self.shared.st);
+        self.shared.written_waiters.fetch_add(1, Ordering::SeqCst);
+        let (state, _) = self.shared.written_changed.wait_timeout_while(
+            state, timeout, |state| state.written.len() < minimum,
+        ).unwrap_or_else(|e| e.into_inner());
+        self.shared.written_waiters.fetch_sub(1, Ordering::SeqCst);
+        state.written.len() >= minimum
     }
 
     /// console hub 尚未讀取的輸入 byte 數，供受控事件順序測試同步使用。
