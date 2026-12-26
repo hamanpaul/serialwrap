@@ -12869,3 +12869,7 @@ fn legacy_login_outcome(result: crate::login_fsm::LoginOutcome) -> crate::login_
         other => other,
     }
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "../tests/coverage/session_core.rs"]
+mod coverage_tests;
