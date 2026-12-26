@@ -12,7 +12,7 @@ use support::*;
 use sw_cli::setup_cmd::{
     detect_legacy_install, ensure_wsl_systemd, materialize_assets, reconcile, reconcile_stops_old,
     run_optional_step, select_windows_setup_endpoint, setup_daemon_presence_after_ping, user_dirs,
-    verify_daemon_code_after_restart, windows_loopback_bind_probe, DaemonIdentity, OldStop,
+    verify_daemon_code_after_restart, DaemonIdentity, OldStop,
     OptionalStep, ReconcileRequest, SetupDaemonPresence,
     WindowsSetupEndpointError,
 };
@@ -213,8 +213,9 @@ fn setup_daemon_presence_and_windows_endpoint_selection_edge_cases() {
         select_windows_setup_endpoint("tcp://127.0.0.1:48700", true, |_, _| false),
         Err(WindowsSetupEndpointError::NoAvailableDefaultPort)
     );
-    // Linux 主機上為純回傳 true，不開任何主機 socket。
-    assert!(windows_loopback_bind_probe("127.0.0.1", 48_700));
+    // 非 Windows 實作不會開啟主機 socket。
+    #[cfg(all(test, unix))]
+    assert!(sw_cli::setup_cmd::windows_loopback_bind_probe("127.0.0.1", 48_700));
 }
 
 #[test]
@@ -365,7 +366,9 @@ fn materialize_assets_reports_mkdir_write_symlink_remove_and_chmod_failures() {
             materialize_assets(ctx, &dirs, false)
         })
         .expect("既有目錄應被替換");
-    assert_eq!(report9.skill_link_kind, LinkKind::Symlink);
+    assert!(matches!(report9.skill_link_kind, LinkKind::Symlink | LinkKind::Copied));
+    assert!(!t9.home().join(".agents/skills/serialwrap/sub").exists());
+    assert!(t9.home().join(".agents/skills/serialwrap/SKILL.md").is_file());
 
     // 8) 舊 serialwrap-mcp symlink 移除失敗
     let t10 = TestEnv::posix().with_fs_wrapper(|inner| {
@@ -1225,11 +1228,8 @@ fn run_setup_handles_user_path_failure_and_installed_com0com_and_homedrive_fallb
     let (rc4, out4, _) = t4.run(&["setup", "--on-demand"]);
     assert_eq!(rc4, 0, "{out4}");
     assert!(b(&json(&out4), "ok"));
-    assert!(
-        drive_home.join(".local/share/serialwrap/skill").is_dir()
-            || t4.home().join(".local/share/serialwrap/skill").is_dir(),
-        "應能從 HOMEDRIVE+HOMEPATH 解析家目錄並完成物化"
-    );
+    assert!(drive_home.join(".local/share/serialwrap/skill").is_dir());
+    assert!(!t4.home().join(".local/share/serialwrap/skill").exists());
 
     // 5) 非 bundle 入口帶 --with-com0com：已安裝版本存在但 manifest 不含 com0com（且 current.dir 為絕對路徑）
     let t5 = TestEnv::windows()
@@ -1239,8 +1239,8 @@ fn run_setup_handles_user_path_failure_and_installed_com0com_and_homedrive_fallb
         .with_supervisor_state("on-demand", false, false);
     let abs_ver = t5.root().versions.join(CURRENT_VERSION);
     let abs_current = format!(
-        r#"{{"bundle_version":"{CURRENT_VERSION}","dir":"{}","previous":null}}"#,
-        abs_ver.display().to_string().replace('\\', "\\\\")
+        r#"{{"bundle_version":"{CURRENT_VERSION}","dir":{},"previous":null}}"#,
+        sw_proto::pyjson::dumps(&PyValue::Str(abs_ver.to_string_lossy().into_owned()), &sw_proto::pyjson::CLI_STDOUT)
     );
     t5.write_file(&t5.root().current_file, abs_current.as_bytes());
     let (rc5, out5, _) = t5.run(&["setup", "--on-demand", "--with-com0com"]);

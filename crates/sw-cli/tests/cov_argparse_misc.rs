@@ -611,39 +611,45 @@ fn cli_trace_client_state_migrate_argv_ctx_and_tree_digest_edge_cases() {
     //    (a) symlink 目錄在 exclude_python_cache=false（verify_sha256_sums）回報錯誤並經遞迴層傳回（113-114, 124）
     //    (b) symlink 目錄在 exclude_python_cache=true（pairing_item）被略過（113-114）
     //    (c) PalError.py_message 為空時退回 strerror（pal_message 150）
-    let t_sym = TestEnv::posix().with_current("0.5.2", None);
-    let sym_plat = t_sym.platform();
-    let ver_dir = t_sym.install_root().join("versions/0.5.2");
-    let manifest_raw = std::fs::read_to_string(ver_dir.join("release-manifest.json")).unwrap();
-    let manifest = parse_manifest(&manifest_raw).unwrap();
-    let real_sub = t_sym.home().join("external-sub");
-    t_sym.write_file(&real_sub.join("x.txt"), b"x");
+    #[cfg(all(test, unix))]
+    {
+        let t_sym = TestEnv::posix().with_current("0.5.2", None);
+        let sym_plat = t_sym.platform();
+        let ver_dir = t_sym.install_root().join("versions/0.5.2");
+        let manifest_raw = std::fs::read_to_string(ver_dir.join("release-manifest.json")).unwrap();
+        let manifest = parse_manifest(&manifest_raw).unwrap();
+        let real_sub = t_sym.home().join("external-sub");
+        t_sym.write_file(&real_sub.join("x.txt"), b"x");
 
-    // (b) 先在 py/sw_core 放目錄 symlink，驗 pairing_item（NativeTreeSource + exclude_python_cache=true）略過並通過
-    let sw_core_dir = ver_dir.join("py/sw_core");
-    if sw_core_dir.is_dir() {
-        let _ = sym_plat
+        // (b) 先在 py/sw_core 放目錄 symlink，驗 pairing_item（NativeTreeSource + exclude_python_cache=true）略過並通過
+        let sw_core_dir = ver_dir.join("py/sw_core");
+        {
+            assert!(sw_core_dir.is_dir());
+            assert_eq!(sym_plat
+                .fs
+                .symlink_or_copy_dir(&sw_core_dir.join("linked_dir"), &real_sub).unwrap(), sw_pal::fs_ops::LinkKind::Symlink);
+            let item = sw_cli::pairing::pairing_item(&manifest, &ver_dir, "0.5.2", Some("0.5.2"));
+            assert_eq!(item.get("ok"), Some(&PyValue::Bool(true)), "{item:?}");
+            let _ = sym_plat.fs.remove_tree(&sw_core_dir.join("linked_dir"));
+        }
+
+        // (a) 在 bundle 子目錄 bin/sub 內放目錄 symlink（觸發 collect_into 遞迴錯誤傳播 line 124 與拒絕）
+        let nested_dir = ver_dir.join("bin/sub");
+        sym_plat.fs.mkdirs(&nested_dir).unwrap();
+        let link_kind = sym_plat
             .fs
-            .symlink_or_copy_dir(&sw_core_dir.join("linked_dir"), &real_sub);
-        let item = sw_cli::pairing::pairing_item(&manifest, &ver_dir, "0.5.2", Some("0.5.2"));
-        assert_eq!(item.get("ok"), Some(&PyValue::Bool(true)), "{item:?}");
-        let _ = sym_plat.fs.remove_tree(&sw_core_dir.join("linked_dir"));
-    }
+            .symlink_or_copy_dir(&nested_dir.join("loop_dir"), &real_sub)
+            .unwrap();
+        assert_eq!(link_kind, sw_pal::fs_ops::LinkKind::Symlink);
+        {
+            let chk = t_sym.with_cli_ctx(|ctx| {
+                sw_cli::install_layout::verify_bundle(ctx, &ver_dir, &manifest)
+            });
+            assert!(chk.is_err(), "bundle 內含 symlink 目錄應驗失敗");
+            let msg = format!("{:?}", chk.unwrap_err());
+            assert!(msg.contains("symlink"), "{msg}");
+        }
 
-    // (a) 在 bundle 子目錄 bin/sub 內放目錄 symlink（觸發 collect_into 遞迴錯誤傳播 line 124 與拒絕）
-    let nested_dir = ver_dir.join("bin/sub");
-    sym_plat.fs.mkdirs(&nested_dir).unwrap();
-    let link_kind = sym_plat
-        .fs
-        .symlink_or_copy_dir(&nested_dir.join("loop_dir"), &real_sub)
-        .unwrap();
-    if link_kind == sw_pal::fs_ops::LinkKind::Symlink {
-        let chk = t_sym.with_cli_ctx(|ctx| {
-            sw_cli::install_layout::verify_bundle(ctx, &ver_dir, &manifest)
-        });
-        assert!(chk.is_err(), "bundle 內含 symlink 目錄應驗失敗");
-        let msg = format!("{:?}", chk.unwrap_err());
-        assert!(msg.contains("symlink"), "{msg}");
     }
 
     // (c) pal_message：py_message 為空字串時退回 strerror（tree_digest.rs:150）

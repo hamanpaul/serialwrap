@@ -33,11 +33,11 @@ fn skill_cmd_platform_flags_and_dispatch_reserved_sources_and_unknown_path() {
     let t = TestEnv::posix();
     let (rc_w, out_w, _) = t.run(&["skill", "--platform", "windows"]);
     assert_eq!(rc_w, 0);
-    assert!(out_w.contains("Windows") || out_w.contains("COM"), "{out_w}");
+    assert_eq!(out_w, sw_proto::pycompat::universal_newlines(sw_cli::assets::SKILL_WINDOWS_MD));
 
     let (rc_l, out_l, _) = t.run(&["skill", "--platform", "linux"]);
     assert_eq!(rc_l, 0);
-    assert_ne!(out_w, out_l, "windows 與 linux skill 文件內容應不同");
+    assert_eq!(out_l, sw_proto::pycompat::universal_newlines(sw_cli::assets::SKILL_MD));
 
     // 2) device release / session interactive-open 拒絕保留來源（system:* → SOURCE_RESERVED）
     let (rc_dr, out_dr, _) = t.run(&[

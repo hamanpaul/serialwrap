@@ -30,36 +30,6 @@ fn tainted_byte(byte: u8) -> String {
     out
 }
 
-fn ok_manifest_json(extra_daemon: &str, extra_sup: &str) -> String {
-    let z64 = "0".repeat(64);
-    format!(
-        r#"{{
-  "schema_version": 1,
-  "bundle_version": "0.5.2",
-  "created_at": "2026-01-01T00:00:00Z",
-  "stage": "rust-1",
-  "target": "x86_64-unknown-linux-gnu",
-  "pairing": {{"rule": "exact", "cli_version": "0.5.2", "daemon_version": "0.5.2"}},
-  "components": {{
-    "cli": {{"path": "bin/serialwrap", "sha256": "{z64}", "version": "0.5.2"}},
-    "daemon": {{
-      "version": "0.5.2",
-      "launcher": {{"path": "bin/serialwrapd", "sha256": "{z64}"}},
-      "runtime": {{"path": "py/bin/python", "sha256": "{z64}"}},
-      "package": {{"tree_sha256": "{z64}"}}{extra_daemon}
-    }},
-    "python_cli_delegate": {{"entry": ["py/bin/python", "-m", "sw_core.cli"], "tree_sha256": "{z64}"}},
-    "assets": {{
-      "skill_sha256": "{z64}",
-      "skill_windows_sha256": "{z64}",
-      "profiles_sha256": "{z64}"
-    }},
-    "supervisor": {{"definition_sha256": "{z64}"{extra_sup}}}
-  }}
-}}"#
-    )
-}
-
 #[test]
 fn gap_daemon_cmd_client_crash_restart_start_env_and_locate_fallback() {
     // 1) daemon stop 遇到非 loopback TCP endpoint → resolve_local 回 REMOTE_NOT_SUPPORTED
@@ -172,24 +142,23 @@ fn gap_daemon_cmd_client_crash_restart_start_env_and_locate_fallback() {
 
     // 7) locate_daemon_argv 第 3 步 fallback：manifest 僅存 runtime（無 launcher 且同層無 serialwrapd）
     let t_loc = TestEnv::posix()
-        .with_current("0.5.2", None)
+        .with_manifest_runtime_ok("3.12")
         .with_process();
-    let ver_dir = t_loc.install_root().join("versions/0.5.2");
-    // 移除 launcher 與同層 serialwrapd，留下 manifest 宣告的 runtime
-    let _ = std::fs::remove_file(ver_dir.join("bin/serialwrapd"));
-    let _ = std::fs::remove_file(t_loc.install_root().join("bin/serialwrapd"));
-    let rt_path = ver_dir.join("py/bin/python");
-    t_loc.write_file(&rt_path, b"#!/bin/sh\n");
-    let manifest_with_rt = ok_manifest_json("", "");
-    t_loc.write_file(&ver_dir.join("release-manifest.json"), manifest_with_rt.as_bytes());
+    let rt_path = t_loc.bundle_dir().join("py/bin/python3");
     let ep_loc = t_loc.default_socket();
-    let t_loc = t_loc
-        .with_current_exe_path(&ver_dir.join("bin/serialwrap"))
-        .with_rpc_ok(&ep_loc, "health.ping", r#"{"ok":true}"#)
-        .with_rpc_ok(&ep_loc, "health.status", r#"{"ok":true}"#);
+    let t_loc = t_loc.with_rpc_after_spawn(&ep_loc, &["health.ping", "health.status"]);
     let (rc_loc, out_loc, _) = t_loc.run(&["daemon", "start"]);
     assert_eq!(rc_loc, 0, "out={out_loc}");
     assert_eq!(json(&out_loc).get("ok"), Some(&PyValue::Bool(true)));
+    let spawned = t_loc.process().spawns();
+    assert_eq!(spawned.len(), 1);
+    assert_eq!(spawned[0].0, vec![
+        rt_path.to_string_lossy().into_owned(), "-I".into(), "-B".into(),
+        "-m".into(), "sw_core.daemon".into(), "--profile-dir".into(),
+        t_loc.config_dir().join("profiles").to_string_lossy().into_owned(),
+        "--socket".into(), ep_loc, "--lock".into(),
+        t_loc.run_dir().join("serialwrapd.lock").to_string_lossy().into_owned(),
+    ]);
 }
 
 #[test]
@@ -268,25 +237,33 @@ fn gap_doctor_cmd_parse_only_rejections_exclude_coms_truthy_int_and_home() {
     }
 
     // Windows 壞掉的 current-release.json → parse_failure_key 回 unreadable
-    let tw_cr = TestEnv::windows().with_current("0.5.2", None);
-    let exe_cr = tw_cr.install_root().join("bin/serialwrap.exe");
-    tw_cr.write_file(&tw_cr.install_root().join("bin/current-release.json"), b"{bad");
-    let tw_cr = tw_cr.with_current_exe_path(&exe_cr);
-    let (_, out_cr, _) = tw_cr.run(&["doctor"]);
-    assert!(out_cr.contains("version_pairing"), "{out_cr}");
+    let tw_cr = TestEnv::windows().with_install_root().with_installed_entry_exe();
+    tw_cr.write_file(&tw_cr.root().current_file, b"{bad");
+    let (rc_cr, out_cr, _) = tw_cr.run(&["doctor"]);
+    assert_eq!(rc_cr, 0);
+    let doc_cr = json(&out_cr);
+    let checks_cr = doc_cr.get("checks").unwrap().as_array().unwrap();
+    let vp_cr = checks_cr.iter().find(|item| s(*item, "check") == "version_pairing").unwrap();
+    assert_eq!(vp_cr.get("ok"), Some(&PyValue::Bool(false)), "{vp_cr:?}");
+    assert!(s(vp_cr, "detail").contains("unreadable"), "{vp_cr:?}");
 
     // 2) Windows load_exclude_coms：非 UTF-8、非 map、非 seq、合法 seq 四條分支
-    for cfg in [
-        &b"\xff\xfe"[..],
-        b"- not-a-map\n",
-        b"windows:\n  exclude_coms: not-a-seq\n",
-        b"windows:\n  exclude_coms:\n    - COM9\n",
+    for (cfg, detail) in [
+        (&b"\xff\xfe"[..], "2（COM3, COM9）"),
+        (&b"- not-a-map\n"[..], "2（COM3, COM9）"),
+        (&b"windows:\n  exclude_coms: not-a-seq\n"[..], "2（COM3, COM9）"),
+        (&b"windows:\n  exclude_coms:\n    - COM9\n"[..], "1（COM3）；排除 1（藍牙/exclude_coms）"),
     ] {
-        let tw = TestEnv::windows();
+        let tw = TestEnv::windows().with_fake_registry(sw_pal::fakes::FakeRegistry::new(
+            vec![("Device0", "COM3"), ("Device1", "COM9")], &[]));
         tw.write_file(&tw.config_path(), cfg);
-        let (_, out, _) = tw.run(&["doctor"]);
+        let (rc, out, _) = tw.run(&["doctor"]);
+        assert_eq!(rc, 0);
         let j = json(&out);
-        assert!(j.get("checks").is_some());
+        let checks = j.get("checks").unwrap().as_array().unwrap();
+        let devices = checks.iter().find(|item| s(*item, "check") == "devices").unwrap();
+        assert_eq!(devices.get("ok"), Some(&PyValue::Bool(true)));
+        assert_eq!(s(devices, "detail"), detail);
     }
 
     // 3) EnvHome::current_user_home（SERIALWRAP_BY_ID_DIR=~/by-id 且 HOME 缺席）
@@ -312,14 +289,24 @@ fn gap_doctor_cmd_parse_only_rejections_exclude_coms_truthy_int_and_home() {
     });
     assert!(!checks_st.is_empty());
 
-    // 4) stage2_rust_daemon 防禦路徑：stage="rust-2" 但 components 非 dict 或 components.daemon 非 dict
+    // 4) stage2 manifest 的 daemon 結構錯誤在載入階段被拒絕。
     let t_s2 = TestEnv::posix().with_current("0.5.2", None);
     let ver2 = t_s2.install_root().join("versions/0.5.2");
-    let m_s2 = ok_manifest_json("", "").replace(r#""stage": "rust-1""#, r#""stage": "rust-2""#);
-    t_s2.write_file(&ver2.join("release-manifest.json"), m_s2.as_bytes());
+    let raw = std::fs::read_to_string(ver2.join("release-manifest.json")).unwrap();
+    let mut root = match loads(&raw).unwrap() { PyValue::Dict(d) => d, _ => panic!("manifest 應為物件") };
+    root.insert("stage", PyValue::Str("rust-2".into()));
+    let Some(PyValue::Dict(components)) = root.0.get_mut("components") else { panic!("components 應為物件") };
+    components.insert("daemon", PyValue::Str("invalid".into()));
+    t_s2.write_file(&ver2.join("release-manifest.json"), dumps(&PyValue::Dict(root), &DISK_STABLE).as_bytes());
     let t_s2 = t_s2.with_current_exe_path(&ver2.join("bin/serialwrap"));
-    let (_, out_s2, _) = t_s2.run(&["doctor"]);
-    assert!(json(&out_s2).get("checks").is_some());
+    let (rc_s2, out_s2, _) = t_s2.run(&["doctor"]);
+    assert_eq!(rc_s2, 0);
+    let doc = json(&out_s2);
+    let checks = doc.get("checks").unwrap().as_array().unwrap();
+    let pairing = checks.iter().find(|item| s(*item, "check") == "version_pairing").unwrap();
+    assert_eq!(pairing.get("ok"), Some(&PyValue::Bool(false)));
+    assert!(s(pairing, "detail").contains("components.daemon"), "{pairing:?}");
+
 }
 
 #[test]
@@ -486,6 +473,9 @@ fn gap_remote_connect_service_event_rpc_and_bench_state_paths() {
     ]);
     assert_eq!(rc_ow1, 1, "out={out_ow1}");
     assert_eq!(s(&json(&out_ow1), "error_code"), "INTERNAL_ERROR");
+    assert_eq!(t_ow1.tunnel().spawned().len(), 1);
+    assert_eq!(t_ow1.tunnel().terminated(), vec![4000]);
+    assert!(t_ow1.run_dir().join("remote/49101.json").is_dir());
 
     // 2) connect_cmd：bench state 寫入失敗後 rollback_connect_open
     let b_yaml = "benches:\n  b1:\n    target: u@relay\n    remote_socket: /tmp/r.sock\n    local_port: 49103\n    ssh_opts: []\n    autossh: false\n";
@@ -497,16 +487,23 @@ fn gap_remote_connect_service_event_rpc_and_bench_state_paths() {
     let (rc_conn, out_conn, _) = t_conn.run(&["connect", "b1"]);
     assert_eq!(rc_conn, 1, "out={out_conn}");
     assert_eq!(s(&json(&out_conn), "error_code"), "BENCH_STATE_IO_ERROR");
+    assert_eq!(t_conn.tunnel().spawned().len(), 1);
+    assert_eq!(t_conn.tunnel().terminated(), vec![4000]);
+    assert!(!t_conn.run_dir().join("remote/49103.json").exists());
+    assert!(json(&out_conn).get("rollback_warning").is_none());
 
     // 3) service_cmd：py_type_name（datetime、!!set、!!binary）於 config.yaml 序列化失敗
-    for bad_cfg in [
-        "supervision_mode: on-demand\nextra: 2026-01-01 12:00:00\n",
-        "supervision_mode: on-demand\nextra: !!set {a: null}\n",
-        "supervision_mode: on-demand\nextra: !!binary R0lGODlh\n",
+    for (bad_cfg, expected_type) in [
+        ("supervision_mode: 2026-01-01 12:00:00\n", "datetime"),
+        ("supervision_mode: !!set {a: null}\n", "set"),
+        ("supervision_mode: !!binary R0lGODlh\n", "bytes"),
     ] {
         let t_sc = TestEnv::posix().with_config(bad_cfg);
         let (rc_sc, out_sc, _) = t_sc.run(&["service", "status"]);
-        assert_eq!(rc_sc, 2, "cfg={bad_cfg} out={out_sc}");
+        assert_eq!(rc_sc, 1, "cfg={bad_cfg} out={out_sc}");
+        let result = json(&out_sc);
+        assert_eq!(s(&result, "error_code"), "INTERNAL_ERROR");
+        assert!(s(&result, "message").contains(expected_type), "{result:?}");
     }
 
     // 4) rpc_cmds：--bench 含非 UTF-8 位元組且回顯於錯誤訊息 → internal_error (exit 1, stdout 空)
@@ -521,18 +518,24 @@ fn gap_remote_connect_service_event_rpc_and_bench_state_paths() {
     assert!(out_rb.is_empty());
     assert!(err_rb.contains("not valid UTF-8"), "{err_rb}");
 
-    // 5) bench_state：HOME 缺席時讀取 benches.yaml 觸發 SysEnvHome::current_user_home
-    let t_bs_base = TestEnv::posix();
+    // 5) HOME 缺席時以 passwd 家目錄展開明示的 benches 設定檔。
+    let t_bs_base = TestEnv::posix().with_tunnel_ready();
     let pw_fix = t_bs_base.passwd_home_fixture();
     let pw_home = pw_fix.path().join("passwd-home");
+    t_bs_base.write_file(&pw_home.join("cfg/benches.yaml"), b"benches:\n  unique_bench:\n    target: u@relay\n    remote_socket: /tmp/r.sock\n    local_port: 49104\n    ssh_opts: []\n    autossh: false\n");
     let t_bs = t_bs_base.with_passwd_home(&pw_home);
-    let _ = t_bs.with_cli_ctx_io(|ctx| {
+    let (rc_bs, out_bs, err_bs) = t_bs.with_cli_ctx_io(|ctx| {
         ctx.env = sw_proto::runtime_paths::EnvSnapshot::from_pairs(vec![(
-            "SERIALWRAP_CONFIG_DIR".to_string(),
-            "~/cfg".to_string(),
+            "SERIALWRAP_BENCHES_FILE".to_string(),
+            "~/cfg/benches.yaml".to_string(),
         )]);
         sw_cli::commands::benches_cmd::run_benches(&Namespace::default(), ctx)
     });
+    assert_eq!(rc_bs, 0, "{out_bs} {err_bs}");
+    assert!(err_bs.is_empty(), "{err_bs}");
+    assert_eq!(json(&out_bs).get("ok"), Some(&PyValue::Bool(true)));
+    assert!(out_bs.contains("unique_bench"), "{out_bs}");
+
 }
 
 #[test]
@@ -586,7 +589,13 @@ fn gap_setup_cmd_assets_staging_rollback_args_and_daemon_verify() {
         b"profiles:\n  p1:\n    platform: prpl\n",
     );
     let (rc_sys, out_sys, _) = t_sys.run(&["setup", "--system", "--with-sudo"]);
-    assert!(rc_sys == 0 || rc_sys == 1 || rc_sys == 2, "out={out_sys}");
+    assert_eq!(rc_sys, 0, "out={out_sys}");
+    let staged = std::fs::read_to_string(&staging_def).unwrap();
+    assert!(staged.contains("p1:"), "{staged}");
+    assert!(staged.contains("timeout_recovery_keys: [CTRL_C]"), "{staged}");
+    let calls = t_sys.calls();
+    assert!(calls.iter().any(|argv| argv.first().map(String::as_str) == Some("sudo")
+        && argv.iter().any(|arg| arg == "SW_INTERNAL_P290_MIGRATE_SYSTEM_PROFILES=1")), "{calls:?}");
 
     // 4) 外部 bundle 執行 setup 時 current-release.json 損壞 → current_read_failed
     let t_ext = TestEnv::posix()
@@ -605,17 +614,50 @@ fn gap_setup_cmd_assets_staging_rollback_args_and_daemon_verify() {
     assert_eq!(rc_ext, 2, "out={out_ext}");
     assert_eq!(s(&json(&out_ext), "reason"), "current_read_failed");
 
-    // 5) setup 觸發 verify_daemon_code_after_restart（match 與 mismatch）
-    let t_ver = TestEnv::posix()
-        .with_systemd(true)
-        .with_supervisor_state("systemd-user", true, true)
-        .with_current("0.5.2", None);
-    let ep_v = t_ver.default_socket();
-    let t_ver = t_ver.with_rpc_ok(
-        &ep_v,
-        "health.ping",
-        r#"{"ok":true,"code_fingerprint":"deadbeef1234"}"#,
-    );
-    let (rc_v, out_v, _) = t_ver.run(&["setup", "--user"]);
-    assert!(rc_v == 0 || rc_v == 1 || rc_v == 2, "out={out_v}");
+    // 5) 舊 daemon 與安裝版指紋不同，重啟後分別驗相符與不相符。
+    for (after_fp, expected_after) in [("a1b2c3d4e5f6", "match"), ("different0001", "mismatch")] {
+        let base = TestEnv::posix().with_real_service().with_systemd(true)
+            .with_config("supervision_mode: systemd-user\n");
+        let root = base.bundle_dir();
+        let version = sw_cli::CLI_VERSION;
+        let ver = root.join("versions").join(version);
+        support::write_complete_bundle(&ver, version, "x86_64-unknown-linux-gnu", false, &[], &[]);
+        let manifest = ver.join("release-manifest.json");
+        let raw = std::fs::read_to_string(&manifest).unwrap();
+        let needle = "\"state_schema\":\"python-state-v0\"";
+        let updated = raw.replacen(needle, "\"code_fingerprint\":\"a1b2c3d4e5f6\",\"state_schema\":\"python-state-v0\"", 1);
+        assert_ne!(raw, updated);
+        std::fs::write(&manifest, updated).unwrap();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        for name in ["serialwrap", "serialwrapd"] {
+            std::fs::copy(ver.join("bin").join(name), root.join("bin").join(name)).unwrap();
+        }
+        base.write_file(&root.join("current-release.json"), format!(r#"{{"bundle_version":"{version}","dir":"versions/{version}"}}"#).as_bytes());
+        let ep = base.default_socket();
+        let t = base.with_var("SERIALWRAP_INSTALL_ROOT", &root.to_string_lossy())
+            .with_var("SERIALWRAP_RELEASE_MANIFEST", &manifest.to_string_lossy())
+            .with_command(&["systemctl", "--user", "is-active", "serialwrap"], 0, "active\n", "")
+            .with_command(&["systemctl", "--user", "daemon-reload"], 0, "", "")
+            .with_command(&["systemctl", "--user", "enable", "serialwrap"], 0, "", "")
+            .with_command(&["systemctl", "--user", "restart", "serialwrap"], 0, "", "")
+            .with_rpc_ok(&ep, "health.status", r#"{"ok":true,"pid":1234}"#)
+            .with_rpc_ok(&ep, "mcu.status", r#"{"ok":true,"flashing":false}"#);
+        t.rpc().respond_seq(&ep, "health.ping", &[
+            r#"{"ok":true,"code_fingerprint":"deadbeef0001"}"#,
+            &format!(r#"{{"ok":true,"code_fingerprint":"{after_fp}"}}"#),
+        ]);
+        let (rc, out, err) = t.run(&["setup", "--user"]);
+        assert_eq!(rc, 0, "{out} {err}");
+        let result = json(&out);
+        let code = result.get("daemon_code").unwrap();
+        assert_eq!(s(code, "action"), "restarted");
+        assert_eq!(s(code, "after"), expected_after);
+        assert_eq!(t.rpc().request_count(&ep, "health.ping"), 2);
+        if expected_after == "mismatch" {
+            assert!(err.contains("after=mismatch"), "{err}");
+        } else {
+            assert!(err.is_empty(), "{err}");
+        }
+    }
+
 }

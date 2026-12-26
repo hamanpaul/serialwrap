@@ -107,8 +107,8 @@ fn delegate_resolve_target_covers_current_release_and_manifest_failure_paths() {
     std::fs::create_dir_all(&exe_dir).unwrap();
     std::fs::create_dir_all(&ver_dir).unwrap();
     let cur_json = format!(
-        r#"{{"bundle_version":"0.5.3","dir":"{}","previous":null}}"#,
-        ver_dir.display().to_string().replace('\\', "\\\\")
+        r#"{{"bundle_version":"0.5.3","dir":{},"previous":null}}"#,
+        sw_proto::pyjson::dumps(&sw_proto::pyjson::PyValue::Str(ver_dir.to_string_lossy().into_owned()), &sw_proto::pyjson::CLI_STDOUT)
     );
     t_abs.write_file(&exe_dir.join("current-release.json"), cur_json.as_bytes());
     t_abs.write_file(&ver_dir.join("release-manifest.json"), b"{}");
@@ -154,8 +154,8 @@ fn delegate_resolve_target_covers_current_release_and_manifest_failure_paths() {
     let entry_dir = ver4.join("py/dir_entry");
     std::fs::create_dir_all(&entry_dir).unwrap();
     let manifest_dir_entry = format!(
-        r#"{{"schema_version":1,"bundle_version":"0.5.3","stage":"test","target":"x86_64-unknown-linux-gnu","git_revision":"t","components":{{"cli":{{"implementation":"rust","version":"0.5.3","path":"bin/serialwrap","sha256":"{h}"}},"python_cli_delegate":{{"entry":["{}","-I","m.py"]}}}}}}"#,
-        entry_dir.display().to_string().replace('\\', "\\\\"),
+        r#"{{"schema_version":1,"bundle_version":"0.5.3","stage":"test","target":"x86_64-unknown-linux-gnu","git_revision":"t","components":{{"cli":{{"implementation":"rust","version":"0.5.3","path":"bin/serialwrap","sha256":"{h}"}},"python_cli_delegate":{{"entry":[{},"-I","m.py"]}}}}}}"#,
+        sw_proto::pyjson::dumps(&sw_proto::pyjson::PyValue::Str(entry_dir.to_string_lossy().into_owned()), &sw_proto::pyjson::CLI_STDOUT),
         h = "0".repeat(64)
     );
     t_entry.write_file(&ver4.join("release-manifest.json"), manifest_dir_entry.as_bytes());
@@ -168,8 +168,8 @@ fn delegate_resolve_target_covers_current_release_and_manifest_failure_paths() {
     let entry_file = ver4.join("py/python3");
     t_entry.write_file(&entry_file, b"fake-py");
     let manifest_file_entry = format!(
-        r#"{{"schema_version":1,"bundle_version":"0.5.3","stage":"test","target":"x86_64-unknown-linux-gnu","git_revision":"t","components":{{"cli":{{"implementation":"rust","version":"0.5.3","path":"bin/serialwrap","sha256":"{h}"}},"python_cli_delegate":{{"entry":["{}","-I","m.py"]}}}}}}"#,
-        entry_file.display().to_string().replace('\\', "\\\\"),
+        r#"{{"schema_version":1,"bundle_version":"0.5.3","stage":"test","target":"x86_64-unknown-linux-gnu","git_revision":"t","components":{{"cli":{{"implementation":"rust","version":"0.5.3","path":"bin/serialwrap","sha256":"{h}"}},"python_cli_delegate":{{"entry":[{},"-I","m.py"]}}}}}}"#,
+        sw_proto::pyjson::dumps(&sw_proto::pyjson::PyValue::Str(entry_file.to_string_lossy().into_owned()), &sw_proto::pyjson::CLI_STDOUT),
         h = "0".repeat(64)
     );
     t_entry.write_file(&ver4.join("release-manifest.json"), manifest_file_entry.as_bytes());

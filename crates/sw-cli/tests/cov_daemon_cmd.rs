@@ -331,8 +331,8 @@ fn locate_daemon_argv_covers_windows_py_launcher_sibling_exe_and_runtime_fallbac
     let abs_rt = tp.home().join("abs-runtime/python3");
     tp.write_file(&abs_rt, b"fake-py");
     let manifest_abs = format!(
-        r#"{{"schema_version":1,"bundle_version":"0.5.2","stage":"test","target":"x86_64-unknown-linux-gnu","git_revision":"t","components":{{"cli":{{"implementation":"rust","version":"0.5.2","path":"bin/serialwrap","sha256":"{h}"}},"python_cli_delegate":{{"entry":["py/bin/python3"]}},"daemon":{{"runtime":{{"path":"{}","sha256":"{h}"}}}}}}}}"#,
-        abs_rt.display(),
+        r#"{{"schema_version":1,"bundle_version":"0.5.2","stage":"test","target":"x86_64-unknown-linux-gnu","git_revision":"t","components":{{"cli":{{"implementation":"rust","version":"0.5.2","path":"bin/serialwrap","sha256":"{h}"}},"python_cli_delegate":{{"entry":["py/bin/python3"]}},"daemon":{{"runtime":{{"path":{},"sha256":"{h}"}}}}}}}}"#,
+        sw_proto::pyjson::dumps(&sw_proto::pyjson::PyValue::Str(abs_rt.to_string_lossy().into_owned()), &sw_proto::pyjson::CLI_STDOUT),
         h = "0".repeat(64)
     );
     let mp = tp.home().join("rt-manifest.json");
