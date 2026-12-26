@@ -2797,3 +2797,22 @@ fn i415_review_old_prompt_prefix_cannot_restart_cap() {
         Some(&PyValue::from("done"))
     );
 }
+
+/// Ctrl-U 跨 TX 邊界只接受已還原的 prompt；完整 log 不能把仍有字的編輯列變成 pending 候選。
+#[test]
+fn i415_review_ctrl_u_partial_clear_cannot_cross_tx_boundary() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"sleep 5\r");
+    g.human(b"ec");
+    advance_to(h, th + SEC);
+    h.inject_rx_reader_processed(b"\r\nroot@t:/# ec");
+    advance_to(h, th + 2 * SEC);
+    g.human(b"\x15");
+    let te = h.clock.mono_ns();
+    // 只擦掉 c，畫面仍是 root@t:/# e；這不是已還原的 prompt。
+    h.inject_rx_reader_processed(b"\x08\x1b[K\r\nlog\r\n");
+    assert_eq!(h.rx.human_gate_quiet_for_test()[1], None, "未還原 prompt 不可跨 TX 邊界");
+    advance_to(h, te + q_ns());
+    assert!(h.rx.human_tx_state().pending_human, "未還原的 echo 不結清 BC-22");
+}

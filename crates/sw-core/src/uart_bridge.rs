@@ -413,8 +413,10 @@ struct GateQuiet {
     last_rx_at: Mono,
     /// 候選不足時曾靜置滿 Q；等下一個足夠候選重新起算 C。
     restart_cap: bool,
-    /// 最近一次分類採用的候選；`None`＝候選不足。
+    /// 最近一次分類的候選；可能僅供 C 採用，`None` 表示連中間候選也沒有。
     candidate: Option<QuietCandidate>,
+    /// 上次分類的視窗終點；重掃舊 prompt 不算本批的新候選證據。
+    scanned_to: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -425,6 +427,8 @@ struct QuietCandidate {
     settled: Option<SettledPrompt>,
     /// 此候選成為可採用的那批 RX 的到達時刻；結案時刻不早於此（飢餓上限已滿之後才足夠者，以此時照 Q=0 結案）。
     since: Mono,
+    /// 中間 prompt 後仍有未完成 log，只能在 C 採用，不得在 Q 採用。
+    cap_only: bool,
 }
 
 impl GateQuiet {
@@ -435,12 +439,17 @@ impl GateQuiet {
             last_rx_at,
             restart_cap: false,
             candidate: None,
+            scanned_to: 0,
         }
     }
 
     /// C1／C2：human 行與 pending 共用 RX 連續性記帳。補判同一批不會改變起點。
-    fn observe_rx(&mut self, rx_at: Mono, published_at: Mono, quiet_ns: u64, sufficient: bool) {
-        if self.candidate.is_none() && rx_at.saturating_sub(self.last_rx_at) >= quiet_ns {
+    fn observe_rx(
+        &mut self, rx_at: Mono, published_at: Mono, quiet_ns: u64, sufficient: bool, scanned_to: u64,
+    ) {
+        if self.candidate.as_ref().is_none_or(|candidate| candidate.cap_only)
+            && rx_at.saturating_sub(self.last_rx_at) >= quiet_ns
+        {
             self.restart_cap = true;
         }
         if sufficient && self.restart_cap {
@@ -448,12 +457,19 @@ impl GateQuiet {
             self.restart_cap = false;
         }
         self.last_rx_at = self.last_rx_at.max(rx_at);
+        self.scanned_to = self.scanned_to.max(scanned_to);
     }
 
-    /// 結案時刻：候選足夠時為 `min(最近 RX＋Q, 首個候選＋C)`；候選不足時為 `None`。
+    /// 尾端候選等 Q 或 C；被未完成 log 暫緩的中間候選只在 RX 連續到 C 時採用。
+    /// 同一行的編輯半行沒有中間候選，仍不排期限。
     fn due(&self, quiet_ns: u64) -> Option<Mono> {
-        self.candidate.as_ref()?;
+        let candidate = self.candidate.as_ref()?;
         let cap = crate::line_quiet::starvation_cap_ns(quiet_ns);
+        if candidate.cap_only {
+            let cap_at = self.first_at.saturating_add(cap);
+            // C2：不足期間若先靜置滿 Q 就沒有連續輸出；只在 C 早於該次靜置期限時排 C。
+            return (!self.restart_cap && cap_at < self.last_rx_at.saturating_add(quiet_ns)).then_some(cap_at);
+        }
         Some(
             self.last_rx_at
                 .saturating_add(quiet_ns)
@@ -6852,6 +6868,10 @@ struct PromptCandidateScan {
     adopted: Vec<u64>,
     /// 是否有被暫緩的中間候選（其後仍有未完成的尾行）。
     held: bool,
+    /// C1：被未完成後綴暫緩的中間候選；只供 C 上限採用。
+    held_start: Option<u64>,
+    /// C2：本批新形成足夠候選（含隨後被暫緩者），不是重掃舊 prompt。
+    new_sufficient: bool,
     /// B1：存在 prompt 前綴或完整候選，但被未完成文字暫緩（同批也須記帳）。
     reclassified: bool,
     /// 沒有暫緩候選時，最後一個已結算候選（本次採用，或先前已採用而跳過）的結束偏移。
@@ -6876,10 +6896,10 @@ fn scan_prompt_candidates(
     prompt: &PyRegex,
     limit: usize,
 ) -> PromptCandidateScan {
-    scan_prompt_candidates_with_clear_echo(window, from, resume, adopted_before, prompt, limit, false)
+    scan_prompt_candidates_with_clear_echo(window, from, resume, adopted_before, prompt, limit, false, from)
 }
 
-/// C3：只有剛送 Ctrl-U 的 pending 可採用清行回顯還原的跨 TX 邊界尾行。
+/// C3：只有剛送 Ctrl-U 的 pending 可採用清行回顯還原的跨 TX 邊界候選。
 fn scan_prompt_candidates_with_clear_echo(
     window: &RxWindow,
     from: u64,
@@ -6888,10 +6908,13 @@ fn scan_prompt_candidates_with_clear_echo(
     prompt: &PyRegex,
     limit: usize,
     clear_echo: bool,
+    evidence_after: u64,
 ) -> PromptCandidateScan {
     let mut scan = PromptCandidateScan {
         adopted: Vec::new(),
         held: false,
+        held_start: None,
+        new_sufficient: false,
         reclassified: false,
         settled_end: None,
         resume,
@@ -6944,25 +6967,36 @@ fn scan_prompt_candidates_with_clear_echo(
             if !scan.held {
                 scan.settled_end = Some(segment_end);
             }
-        } else if clear_echo && index == 0 && !first_eligible && !complete && start < end_offset
+        } else if clear_echo && index == 0 && !first_eligible && start < end_offset
             && {
-                // C3：Ctrl-U 的回顯可能只含退格／清行碼，prompt 本身位於新 TX 邊界之前。
-                // 只有原本不足的同一尾行被新 RX 還原成足夠 prompt 才採用；空後綴與完整命令回顯不適用。
+                // C3：只有 Ctrl-U 的新回顯確實把原編輯列還原為 prompt，才跨過 TX 邊界採用。
+                // 只比對此行；其後的完整／未完成 log 仍由共同的後綴規則判定。
                 let line_start = window.text[..byte].rfind('\n').map_or(0, |at| at + 1);
                 let before = &window.text[line_start..byte];
+                let line_end = byte + segment.len();
+                let restored = window.text[line_start..line_end].trim_end_matches(['\r', '\n']);
                 crate::command_completion::human_line_reclassified_candidate(before, prompt)
                     && crate::command_completion::human_line_prompt_candidate(
-                        &window.text[line_start..], prompt,
+                        restored, prompt,
                     )
             }
         {
-            scan.adopted.push(segment_start);
-            return scan;
+            scan.new_sufficient |= segment_end > evidence_after;
+            if complete && !rx_complete {
+                scan.held = true;
+                scan.held_start = Some(segment_start);
+                scan.reclassified = true;
+            } else {
+                scan.adopted.push(segment_start);
+                return scan;
+            }
         } else if (index > 0 || first_eligible)
             && crate::command_completion::human_line_prompt_candidate(segment, prompt)
         {
+            scan.new_sufficient |= segment_end > evidence_after;
             if complete && !rx_complete {
                 scan.held = true;
+                scan.held_start.get_or_insert(segment_start);
                 scan.reclassified = true;
             } else {
                 scan.adopted.push(segment_start);
@@ -6979,6 +7013,9 @@ fn scan_prompt_candidates_with_clear_echo(
             && crate::command_completion::human_line_reclassified_candidate(segment, prompt)
         {
             scan.reclassified = true;
+            // 同批 prompt＋文字也曾足夠；只在舊前綴尚無此證據時算新候選。
+            let before: String = segment.chars().take(evidence_after.saturating_sub(segment_start) as usize).collect();
+            scan.new_sufficient |= !crate::command_completion::human_line_reclassified_candidate(&before, prompt);
         }
         if complete && !scan.held {
             scan.resume = Some(segment_end);
@@ -7033,15 +7070,13 @@ fn settle_human_lines_locked(
     let Some((_, boundary)) = human.human_line_boundary else {
         return;
     };
-    let scan = scan_prompt_candidates(
-        window,
-        boundary,
-        human.human_line_scan,
-        &human.human_line_adopted,
-        prompt,
-        1,
+    let scan = scan_prompt_candidates_with_clear_echo(
+        window, boundary, human.human_line_scan, &human.human_line_adopted, prompt, 1, false,
+        human.line_quiet.as_ref().map_or(boundary, |quiet| quiet.scanned_to),
     );
-    let Some(&segment_start) = scan.adopted.first() else {
+    let scanned_to = window.trimmed.saturating_add(window.text.chars().count() as u64);
+    let cap_only = scan.adopted.is_empty();
+    let Some(segment_start) = scan.adopted.first().copied().or(scan.held_start) else {
         // B1：同批的 prompt＋半行視同足夠後重新分類；只記住狀態，不授予結案候選。
         if scan.reclassified {
             human.line_quiet.get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
@@ -7050,7 +7085,7 @@ fn settle_human_lines_locked(
         // G2／C2：候選不足時仍記住是否靜置滿 Q，恢復足夠時才決定 C 起點。
         let quiet_ns = gate_quiet_ns(human);
         if let Some(quiet) = human.line_quiet.as_mut() {
-            quiet.observe_rx(rx_at, published_at, quiet_ns, false);
+            quiet.observe_rx(rx_at, published_at, quiet_ns, scan.new_sufficient, scanned_to);
             if quiet.candidate.take().is_some() {
                 human.line_quiet_rejudged_at = Some(rx_at);
             }
@@ -7068,14 +7103,15 @@ fn settle_human_lines_locked(
     let quiet = human
         .line_quiet
         .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
-    quiet.observe_rx(rx_at, published_at, quiet_ns, true);
-    if quiet.candidate.as_ref().map(|candidate| candidate.segment_start) != Some(segment_start) {
+    quiet.observe_rx(rx_at, published_at, quiet_ns, !cap_only || scan.new_sufficient, scanned_to);
+    if quiet.candidate.as_ref().map(|candidate| (candidate.segment_start, candidate.cap_only)) != Some((segment_start, cap_only)) {
         quiet.candidate = Some(QuietCandidate {
             segment_start,
             settled: needs_settled
                 .then(|| settled_prompt(window, segment_start, prompt, epoch, published_at))
                 .flatten(),
             since: rx_at,
+            cap_only,
         });
     }
     human.quiet_hint.store(true, Ordering::Release);
@@ -7116,7 +7152,9 @@ fn observing_last_line(human: &ActorDispatchGateState) -> bool {
         && human
             .line_quiet
             .as_ref()
-            .is_some_and(|quiet| quiet.candidate.is_some())
+            .is_some_and(|quiet| quiet.candidate.as_ref().is_some_and(|candidate| {
+                !candidate.cap_only || quiet.due(gate_quiet_ns(human)).is_some()
+            }))
 }
 
 /// issue 415：最後一條 human 行曾有足夠的候選（觀察中，或重新分類後不足；B1 把同批的 prompt 前綴遭未完成文字
@@ -7264,8 +7302,11 @@ fn settle_pending_human_locked(
     // 只需一個候選即結清（limit=1），不必記錄已採用的候選。
     let scan = scan_prompt_candidates_with_clear_echo(
         window, rx_offset, human.pending_human_scan, &[], prompt, 1, human.pending_clear_echo,
+        human.pending_quiet.as_ref().map_or(rx_offset, |quiet| quiet.scanned_to),
     );
-    let Some(&segment_start) = scan.adopted.first() else {
+    let scanned_to = window.trimmed.saturating_add(window.text.chars().count() as u64);
+    let cap_only = scan.adopted.is_empty();
+    let Some(segment_start) = scan.adopted.first().copied().or(scan.held_start) else {
         human.pending_human_scan = scan.resume;
         // B1／B5：與 human 行共用同一個掃描結果，批次切分不影響 pending 狀態。
         if scan.reclassified {
@@ -7274,7 +7315,7 @@ fn settle_pending_human_locked(
         }
         let quiet_ns = gate_quiet_ns(human);
         if let Some(quiet) = human.pending_quiet.as_mut() {
-            quiet.observe_rx(rx_at, published_at, quiet_ns, false);
+            quiet.observe_rx(rx_at, published_at, quiet_ns, scan.new_sufficient, scanned_to);
             quiet.candidate = None;
         }
         return;
@@ -7283,12 +7324,13 @@ fn settle_pending_human_locked(
     let quiet = human
         .pending_quiet
         .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
-    quiet.observe_rx(rx_at, published_at, quiet_ns, true);
-    if quiet.candidate.as_ref().map(|candidate| candidate.segment_start) != Some(segment_start) {
+    quiet.observe_rx(rx_at, published_at, quiet_ns, !cap_only || scan.new_sufficient, scanned_to);
+    if quiet.candidate.as_ref().map(|candidate| (candidate.segment_start, candidate.cap_only)) != Some((segment_start, cap_only)) {
         quiet.candidate = Some(QuietCandidate {
             segment_start,
             settled: None,
             since: rx_at,
+            cap_only,
         });
     }
     human.quiet_hint.store(true, Ordering::Release);
