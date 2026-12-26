@@ -48,9 +48,9 @@ use crate::alias_registry::{
 use crate::arbiter::CommandRegistry;
 use crate::device_declaration::{is_com_name, is_real_device_declaration, DeviceDirs};
 use crate::generations::EpochAllocator;
-#[cfg(feature = "test-fakes")]
-use crate::mailbox::DataEvent;
-use crate::mailbox::{ControlEvent, ControlSender, DetachReason, Mailbox, OpenFailure, OpenedBridge};
+use crate::mailbox::{
+    ControlEvent, ControlSender, DataEvent, DetachReason, Mailbox, OpenFailure, OpenedBridge,
+};
 use crate::op_runner::{OpCtx, OpOutcome, OpRunner, OpSpec};
 use crate::resources::{
     DRAIN_TIMEOUT_MS, MAILBOX_CONTROL_CAP, MAILBOX_DATA_CHUNKS_CAP, RX_WINDOW_MAX_CHARS,
@@ -2647,6 +2647,21 @@ impl Shared {
         lock(&self.rpc_console_scans).push((sid.to_string(), scan.taken_at));
         let _ = actor.control.try_send(ControlEvent::ConsoleScan {
             scan: scan.clone(),
+            source: crate::human_console::ScanSource::Rpc,
+        });
+    }
+
+    /// issue 329（BC-39 L1）：release 前的 console 持有者判定。release 走 safety lane（優先於 control lane），快照必須同樣
+    /// 經 safety lane 送出才會排在 release 之前；送不出去（lane 滿）時沿用既有判定（從未掃描視為有人開著，保留）。
+    fn send_console_scan_before_release(&self, sid: &str) {
+        let Some(actor) = self.actor_of(sid) else {
+            return;
+        };
+        let scan = self.console_snapshot();
+        #[cfg(feature = "test-fakes")]
+        lock(&self.rpc_console_scans).push((sid.to_string(), scan.taken_at));
+        let _ = actor.safety.try_send(ControlEvent::ConsoleScan {
+            scan,
             source: crate::human_console::ScanSource::Rpc,
         });
     }
@@ -8484,6 +8499,21 @@ impl EffectExecutor for ManagerExec {
                     hub.close_all();
                 }
             }
+            Effect::ConsoleCloseAllExcept { keep } => {
+                if let Some(hub) = self.hub.as_ref() {
+                    hub.close_all_except(&keep);
+                }
+            }
+            Effect::ConsoleInputBarrier { token } => match self.hub.as_ref() {
+                Some(hub) => hub.input_barrier(token),
+                // 沒有 hub 就沒有 console 輸入在途：直接在 data lane 尾端送回屏障。
+                None => {
+                    let _ = self.data.try_send(DataEvent::ConsoleInputBarrier {
+                        token,
+                        dropped: Vec::new(),
+                    });
+                }
+            },
             Effect::ConsoleAdopt {
                 ..
             } => unreachable!("ConsoleAdopt 必須經 execute_with_feedback 處理"),
@@ -9259,10 +9289,15 @@ impl SessionManager {
                 | SessionRequest::InteractiveOpen { .. }
                 | SessionRequest::FileTransfer(_)
                 | SessionRequest::FileTransferAdmitted { .. }
+                | SessionRequest::DeviceAttachRouted { .. }
         ) {
             // 07 D-09：session 摘要與 interactive_open（Python `_refresh_interactive_locked` 即時掃 peer）前先更新 console peer 判定。
             // P8 Task 6：file.* 的 manager 層同樣先 `_refresh_interactive_locked`（human lease 的 peer 判定）。
+            // issue 329（BC-39 L4、L6）：device.attach 收回時依最新判定處理 release 保留的 console。
             self.shared.send_console_scan(sid);
+        }
+        if is_release {
+            self.shared.send_console_scan_before_release(sid);
         }
         let result = if is_release {
             // T-1：RPC 進入時先算絕對期限，隨 request 傳入 actor，再記在被等待的對象上；actor 受理較晚不會重設期限。
@@ -11504,6 +11539,11 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn set_alias_pre_lock_hook_for_test(&self, hook: Box<dyn Fn() + Send + Sync>) {
         *lock(&self.shared.alias_pre_lock_hook) = Some(Arc::from(hook));
+    }
+
+    /// 0.5.3 D2：設定 background capture 的落地檔目錄（daemon 組裝點於 `new()` 之後、任何 attach 之前呼叫；只生效一次）。
+    pub fn set_capture_spool(&self, spool: Arc<crate::spool::Spool>) {
+        self.shared.bg_index.set_spool(spool);
     }
 
     /// 設定 state.json 持久化觀察者（P5-T19 #3／#4／#68；daemon 組裝點於 `new()` 之後、任何 attach 之前呼叫）。

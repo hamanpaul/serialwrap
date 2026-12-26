@@ -460,6 +460,16 @@ pub enum Effect {
     },
     /// P6 增補 #10：release 時關閉全部 console。
     ConsoleCloseAll,
+    /// issue 329（BC-39 L1）：release 時關閉 `keep` 以外的全部 console；`keep` 為外部仍開著（或掃描失敗而不知道）的
+    /// PTY console，fd、路徑與 client id 不變。close 世代照 `ConsoleCloseAll` 遞增。沒有任何保留時仍送 `ConsoleCloseAll`。
+    ConsoleCloseAllExcept {
+        keep: Vec<String>,
+    },
+    /// issue 329（BC-39 L3）：收回 release 保留的 console 時，請 hub 讀完各 console 當下可讀的輸入後在 data lane 送
+    /// `DataEvent::ConsoleInputBarrier{token}`（hub critical 旁路，永不阻塞）；沒有 hub 時 executor 直接送該事件。
+    ConsoleInputBarrier {
+        token: u64,
+    },
     /// P6 增補 #10（07 Task 10）：executor 把 `pending_pty[token]` 交給 hub（`HubCmd::AdoptPty`）。
     ConsoleAdopt {
         token: u64,
@@ -877,6 +887,12 @@ pub struct SessionCore {
     /// Tick 遇到 reader 在途或尚未 dispatch 的 RX 後，等 reader／data lane 事件重新判斷收尾。
     capture_finalize_pending: bool,
     pending_release: Option<PendingRelease>,
+    /// issue 329（BC-39 L1）：release 受理時算好的保留 console，交給同一事件的 Phase 1（`human_phase1`）取用。
+    release_keep: Option<Vec<String>>,
+    /// issue 329（BC-39 L3）：release 保留 console 後的輸入閘門（RELEASED 期間與收回後到 hub 屏障之前一律丟棄並記錄）。
+    released_input_gate: ReleasedInputGate,
+    /// issue 329（BC-39 L3）：上一個送出的輸入屏障 token（單調遞增）。
+    last_input_barrier: u64,
     pending_auto_login: bool,
     shutdown_requested: bool,
     shutdown_complete: bool,
@@ -1037,10 +1053,23 @@ struct PendingReleaseClaim {
     release_deadline: std::time::Instant,
 }
 
+/// issue 329（BC-39 L3）：release 保留 console 時的輸入閘門。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleasedInputGate {
+    /// 沒有保留的 console（或已收回且屏障已到）：輸入照一般規則處理。
+    Off,
+    /// release Phase 1 保留了 console、尚未收回：輸入一律丟棄並記錄。
+    Released,
+    /// 已收回（新 bridge 已接上），等 hub 讀完收回前的輸入並送回同一 token 的屏障；之前到的輸入一律丟棄並記錄。
+    AwaitBarrier(u64),
+}
+
 struct PendingRelease {
     source: String,
     reason: PyValue,
     closed_consoles: i128,
+    /// issue 329（BC-39 L7）：保留的 console 數；0 時回覆不出現 `retained_consoles`。
+    retained_consoles: i128,
     aborted_cmd: bool,
 }
 
@@ -1286,6 +1315,10 @@ impl SessionCore {
             password_regex.clone(),
             profile.template.console_unlock_env.clone(),
         );
+        // issue 415（BC-27）：人機仲裁閘門的靜置 Q 與一般 line 命令同源（`line_quiet.rs`）。
+        deps.rx.set_human_gate_line_quiet_ns(crate::line_quiet::product_quiet_ns_for_uart(
+            &profile.template.uart,
+        ));
         SessionCore {
             profile,
             patterns,
@@ -1407,6 +1440,9 @@ impl SessionCore {
             last_rx_dispatched: (0, 0),
             capture_finalize_pending: false,
             pending_release: None,
+            release_keep: None,
+            released_input_gate: ReleasedInputGate::Off,
+            last_input_barrier: 0,
             pending_auto_login: false,
             shutdown_requested: false,
             shutdown_complete: false,
@@ -2051,6 +2087,9 @@ impl SessionCore {
                     .0
                     .extend(self.console_disconnected(&client_id, client_lifetime));
             }
+            MailboxItem::Data(DataEvent::ConsoleInputBarrier { token, dropped }) => {
+                effects.0.extend(self.console_input_barrier(token, dropped));
+            }
             #[cfg(feature = "test-fakes")]
             MailboxItem::Data(DataEvent::TestBarrier { .. }) => {}
             MailboxItem::Control(ControlEvent::ConsoleConnected {
@@ -2126,12 +2165,7 @@ impl SessionCore {
         self.drain_fx_buf(&mut effects.0);
         // P7 Task 10／16-wire：發布命令或有效 replay_hold 的忙碌狀態（合併裁決 D8、EVT-D-L1）。
         // interactive open／send 本身不計前景命令；狀態供 reader agent log 與 EventEngine 共用。
-        let busy = self.foreground_busy();
-        self.capture_observer.set_foreground_busy(busy);
-        if busy != self.published_foreground_busy {
-            self.published_foreground_busy = busy;
-            self.deps.fence.with(|f| f.foreground_busy = busy);
-        }
+        self.publish_foreground_busy();
         effects
     }
 
@@ -2256,7 +2290,7 @@ impl SessionCore {
                 grant
                     .cmd_id
                     .as_deref()
-                    .and_then(|id| self.deps.registry.get(id))
+                    .and_then(|id| self.deps.registry.get_meta(id))
                     .and_then(|record| record.get("expected_duration_s").cloned())
                     .filter(|v| !v.is_null())
             })
@@ -2769,7 +2803,7 @@ impl SessionCore {
             return effects;
         }
         // P6 增補 #11（07 Task 6 Step 3 第 7 點）：回放撤銷、BC-02 失效、ownership 重設與 retained human。
-        self.human_phase1(&kind, &mut effects.0);
+        self.human_phase1(&kind, now, &mut effects.0);
         let Some(epoch) = self.generations.conn_epoch else {
             // S2-PAR-wp510r R4：W6 worker 仍在開埠／PROBE（等 offer、handle 尚未交出）時的 clear 不取消該作業，照無 bridge
             // 的 clear 收尾（裝置在線 → ATTACHING＋`last_error=None`，再解析由在途作業續行）：Python `clear_session` 無 bridge
@@ -3013,6 +3047,8 @@ impl SessionCore {
         };
         // issue 364 R3：連線世代變更（detach／release／flash／停止）時所有在途 human 行歸零。
         self.clear_human_lines();
+        // issue 415（G8）：連線結束時結案觀察（含 pending_human 的）一起作廢，不得以舊連線的 prompt 在之後結清。
+        self.deps.rx.drop_human_quiet_observations();
         let _ = self.queue.drain_all();
         self.abort_parked_command();
         self.deps
@@ -4041,17 +4077,22 @@ impl SessionCore {
                 "session" => self.public(now, &self.public_ctx())
             };
         }
-        let (closed_consoles, aborted_cmd) = self
+        let (closed_consoles, retained_consoles, aborted_cmd) = self
             .pending_release
             .as_ref()
-            .map(|release| (release.closed_consoles, release.aborted_cmd))
-            .unwrap_or((0, false));
-        pydict! {
+            .map(|release| (release.closed_consoles, release.retained_consoles, release.aborted_cmd))
+            .unwrap_or((0, 0, false));
+        let mut reply = pydict! {
             "ok" => true,
             "session" => self.public(now, &self.public_ctx()),
-            "closed_consoles" => py_int(closed_consoles),
-            "aborted_cmd" => aborted_cmd
+            "closed_consoles" => py_int(closed_consoles)
+        };
+        // issue 329（BC-39 L7）：有保留才出現，鍵序在 closed_consoles 之後；沒有保留時回應與修正前逐位元組相同。
+        if retained_consoles > 0 {
+            reply.insert("retained_consoles", py_int(retained_consoles));
         }
+        reply.insert("aborted_cmd", PyValue::Bool(aborted_cmd));
+        reply
     }
 
     fn handle_request(&mut self, req: SessionRequest, reply: Reply, now: Mono) -> Vec<Effect> {
@@ -4342,15 +4383,22 @@ impl SessionCore {
                 if self.stop.is_some() || self.pending_open_stop.is_some() {
                     return self.begin_stop(StopKind::Release, Some(reply), now).0;
                 }
+                // issue 329（BC-39 L1）：保留判定只做一次，回覆的計數與 Phase 1 的關閉共用同一份結果。
+                let keep = self.release_retain_set(now);
+                let retained = keep.len();
                 self.pending_release = Some(PendingRelease {
                     source,
                     reason,
-                    // 增補 #11：取進入 Phase 1 時的 console 數（human.consoles 含 internal 哨兵）。
-                    closed_consoles: (self.console_count + self.human.consoles.len()) as i128,
+                    // 增補 #11：取進入 Phase 1 時的 console 數（human.consoles 含 internal 哨兵）；issue 329：只算真的關掉的。
+                    closed_consoles: (self.console_count + self.human.consoles.len() - retained) as i128,
+                    retained_consoles: retained as i128,
                     aborted_cmd: self.foreground_busy(),
                 });
                 self.console_count = 0;
-                self.begin_stop(StopKind::Release, Some(reply), now).0
+                self.release_keep = Some(keep);
+                let effects = self.begin_stop(StopKind::Release, Some(reply), now).0;
+                self.release_keep = None;
+                effects
             }
         }
     }
@@ -4478,6 +4526,9 @@ impl SessionCore {
                 self.deps
                     .rx
                     .set_human_prompt_regex_shared(shared_or_never(&patterns.prompt));
+                self.deps.rx.set_human_gate_line_quiet_ns(
+                    crate::line_quiet::product_quiet_ns_for_uart(&profile.template.uart),
+                );
                 self.sid = format!("{}:{}", profile.template.profile_name, profile.com);
                 self.password_regex = patterns.password_regex();
                 self.patterns = patterns;
@@ -4624,7 +4675,7 @@ impl SessionCore {
             } => vec![Effect::Reply(
                 reply,
                 match self.background.get(&cmd_id) {
-                    Some(capture) => capture.result(from_chunk, limit),
+                    Some(capture) => capture_reply(capture, from_chunk, limit),
                     None => Ok(
                         pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id },
                     ),
@@ -7403,10 +7454,14 @@ impl SessionCore {
             worker,
             real_path,
         }];
+        // issue 329（BC-39 L4、L6）：release 保留的 console 依最新判定沿用或關閉，並請 hub 送輸入屏障。
+        let release_reclaim = self.released_input_gate == ReleasedInputGate::Released;
+        effects.extend(self.reclaim_released_consoles(now));
         // uart_io.py `start()`：沒有保留 console 時以 internal 哨兵為 primary；與 bridge adopt 同一事件登記，
-        // 之後任何 ATTACHED／READY 發布與 console_attach 都看得到它（Python 同一把鎖內完成）。
+        // 之後任何 ATTACHED／READY 發布與 console_attach 都看得到它（Python 同一把鎖內完成）。release 收回時保留者
+        // 沒有哨兵也照常登記（審查 V053-fbf0baa-1），READY 的 session 恆有 internal 哨兵。
         if let Some(pty) = sentinel {
-            effects.extend(self.register_sentinel(pty, now));
+            effects.extend(self.register_sentinel(pty, release_reclaim, now));
         }
         if quiet_active {
             // 跨 detach 保留的 quiet：為新 epoch 排到期計時器，到期解除 fence（Python 時間式 gate；審查 92e0223_76de0cf bea2d8e-1）。
@@ -9251,7 +9306,7 @@ impl SessionCore {
         let Some((op_id, cmd_id)) = aborted_op else {
             return;
         };
-        let Some(record) = self.deps.registry.get(cmd_id) else {
+        let Some(record) = self.deps.registry.get_meta(cmd_id) else {
             return;
         };
         let terminal = record.get("done_at").is_some_and(|value| !value.is_null())
@@ -9379,6 +9434,8 @@ impl SessionCore {
         self.reset_reprobe_for_lifecycle();
         self.drain_stalled = false;
         self.set_state(SessionState::Released, now);
+        // issue 329（BC-39 L3）：保留的 console 顯示一行說明（已 RELEASED 的冪等 release 不經此處、不重送）。
+        self.notify_released_consoles();
     }
 
     // -----------------------------------------------------------------------
@@ -10155,7 +10212,7 @@ impl SessionCore {
 
     /// 停在 `replay_parked` 的命令已被其他路徑終結（cancel 等）時不再送出。
     fn parked_terminal(&self, cmd_id: &str) -> bool {
-        self.deps.registry.get(cmd_id).is_none_or(|record| {
+        self.deps.registry.get_meta(cmd_id).is_none_or(|record| {
             record.get("done_at").is_some_and(|value| !value.is_null())
                 || record.get("status").and_then(PyValue::as_str) != Some("running")
         })
@@ -10164,7 +10221,7 @@ impl SessionCore {
     /// 已終結（取消）的停放命令：只結算 registry 在途指標。`complete()` 不覆寫 canceled 紀錄；紀錄已淘汰時
     /// 同樣只清指標（Python worker 收尾 `_running.pop`）。其他終態已由其完成者結算，不重複寫入。
     fn settle_parked_terminal(&mut self, cmd_id: &str) {
-        let canceled_or_gone = self.deps.registry.get(cmd_id).is_none_or(|record| {
+        let canceled_or_gone = self.deps.registry.get_meta(cmd_id).is_none_or(|record| {
             record.get("status").and_then(PyValue::as_str) == Some("canceled")
         });
         if canceled_or_gone {
@@ -10215,7 +10272,8 @@ impl SessionCore {
             self.wall_iso(),
             now,
             self.background_seq,
-        );
+        )
+        .spooled(self.deps.bg_index.spool());
         let created_at = capture.created_at.clone();
         self.background.insert(cmd_id.to_string(), capture);
         // `_evict_background_locked`：全域（manager 層）上限，依 `created_at` 淘汰最舊的已終結 capture；
@@ -10344,7 +10402,7 @@ impl SessionCore {
 
     fn result_tail(&self, cmd_id: &str, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
         if let Some(capture) = self.background.get(cmd_id) {
-            return capture.result(from_chunk, limit);
+            return capture_reply(capture, from_chunk, limit);
         }
         Ok(bg_fallback_from_registry(
             &self.deps.registry,
@@ -10678,6 +10736,9 @@ impl SessionCore {
         }
         let grant = self.foreground.take().expect("已確認前景");
         self.foreground_reboot = false;
+        // 結果一寫進 registry，呼叫端就查得到「完成」並可能接著產生輸出：先發布「非前景」再結算，否則 actor 在兩者之間
+        // 被排程暫停時，這段 RX 會被當成命令輸出而漏記 agent log（也不觸發事件規則）。之後若建立回放 hold，事件結尾會再發布。
+        self.publish_foreground_busy();
         let suspended = PendingOp::self_test_suspend_token(pending.as_ref());
         let mut effects = Vec::new();
         match pending {
@@ -10770,6 +10831,16 @@ impl SessionCore {
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
         effects.extend(self.start_next(now));
         effects
+    }
+
+    /// 發布命令或有效 `replay_hold` 的忙碌狀態給 reader 端的 agent log 與 EventEngine（P7 Task 10／16-wire）。
+    fn publish_foreground_busy(&mut self) {
+        let busy = self.foreground_busy();
+        self.capture_observer.set_foreground_busy(busy);
+        if busy != self.published_foreground_busy {
+            self.published_foreground_busy = busy;
+            self.deps.fence.with(|f| f.foreground_busy = busy);
+        }
     }
 
     /// issue 419：op 執行緒 panic 後（`panicked` 為 op 類別，見 `PendingOp::class_label`；F3 起不帶 panic 本文）記一筆警告並轉
@@ -12643,6 +12714,15 @@ fn py_int(value: i128) -> PyValue {
     PyValue::Int(PyInt::Small(value))
 }
 
+/// capture 的 `result_tail` 回覆；落地內容讀不到時回 [`crate::capture::spool_read_failure_reply`]（0.5.3 D2 P3），
+/// 由 service 轉成 RPC 例外，不當成查無。
+fn capture_reply(capture: &BackgroundCapture, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
+    match capture.result_checked(from_chunk, limit) {
+        Ok(result) => result,
+        Err(e) => Ok(crate::capture::spool_read_failure_reply(&e)),
+    }
+}
+
 /// Python `_bg_fallback_from_arbiter`：capture 尚未建立（或已不在任何 session）時以命令紀錄合成 result_tail 回應；
 /// 非 background、done、已開始的 canceled 回 CMD_NOT_FOUND（審查 F76：service 於全域 capture 查無後才呼叫）。
 pub fn bg_fallback_from_registry(
@@ -12651,7 +12731,7 @@ pub fn bg_fallback_from_registry(
     from_chunk: i128,
 ) -> PyDict {
     let not_found = pydict! { "ok" => false, "error_code" => "CMD_NOT_FOUND", "cmd_id" => cmd_id };
-    let Some(record) = registry.get(cmd_id) else {
+    let Some(record) = registry.get_meta(cmd_id) else {
         return not_found;
     };
     if record.get("execution_mode").and_then(PyValue::as_str) != Some("background") {

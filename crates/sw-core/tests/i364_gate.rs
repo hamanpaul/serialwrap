@@ -8,9 +8,11 @@
 //! - human 列：`ActorRig::new_with_hub` 的 hub 不使用受控時鐘，因此比照 `i363_364_guards.rs` 的寫法，在受控時鐘
 //!   測試台旁接上一個以 `h.clock` 建立的 ConsoleHub（PTY 替身），raw owner console 以 `SessionRequest::ConsoleAttach`
 //!   登記後由 `HubCmd::AdoptPty` 交給該 hub；human 按鍵一律由 `console.push_input` 經 hub 送進 actor。
-//! - 後續批次（issue 363）會恢復靜置觀察期 Q 並加 500 ms 上限，所以本檔**不斷言閘門打開或命令完成的確切時刻**：
-//!   證明「還在等」就在條件成立前的某一刻斷言等待中；證明「已開始」「已完成」就把時鐘推進到該條件之後 900 ms 以上
-//!   再斷言。W 與 Cmax 的到期邊界是例外：精確斷言到期前 1 ns 仍在等待、到期當下為 BUSY。
+//! - 0.5.2 起 agent line 命令有靜置觀察期 Q 與 500 ms 上限（issue 363），所以 issue 364 的列**不斷言閘門打開或命令
+//!   完成的確切時刻**：證明「還在等」就在條件成立前的某一刻斷言等待中；證明「已開始」「已完成」就把時鐘推進到該條件
+//!   之後 900 ms 以上再斷言。W 與 Cmax 的到期邊界是例外：精確斷言到期前 1 ns 仍在等待、到期當下為 BUSY。
+//! - issue 415（BC-27 擴充）的列例外：閘門的結案觀察與 agent line 命令同一套 Q、C（`line_quiet.rs`），這些列精確斷言
+//!   開閘時刻（到期前 1 ns 仍在等待、到期當下送出 agent TX）。
 //! - 凡斷言 `command_human_arbitration` META，都以 `contracts/wal_meta_events.schema.json` 驗證。
 
 #![cfg(feature = "test-fakes")]
@@ -1148,8 +1150,11 @@ fn i364_replay_line_opens_gate() {
     wait_agent_tx(h, &b);
 }
 
-/// G22（已知限制）：human 輸出中途出現 prompt 樣式行（`root@t:/# ls` 後面還有完整行）時，分類器把它判為
-/// 中間候選，閘門會提早打開；agent TX 早於 human 真正的 prompt（th+500 ms）送出。
+/// G22（issue 415 驗收一，BC-27 擴充）：human `cat` 的輸出中途出現 prompt 樣式行（`root@t:/# ls` 後面還有完整行），
+/// 分類器把它判為中間候選；但輸出持續、間隔短於靜置 Q，且連續輸出短於飢餓上限 C，閘門維持關閉，agent 命令等到
+/// 真正的 prompt 之後靜置滿 Q 才送出（0.5.2 在樣式行當下就開閘，是已知限制）。
+///
+/// 測試名稱沿用 L1 鎖與 coverage_map 的登記名（改名須擁有者裁決移除舊名，見 issue 415 回報的 SPEC-GAPS）。
 #[test]
 fn i364_human_cat_prompt_like_line_opens_gate_early() {
     let g = gate_rig();
@@ -1159,11 +1164,24 @@ fn i364_human_cat_prompt_like_line_opens_gate_early() {
     let id = submit(h, "printf X");
     advance_to(h, th + MS);
     h.inject_rx_reader_processed(b"cat log.txt\r\nline1\r\nroot@t:/# ls\r\nline2\r\n");
-    advance_to(h, th + 500 * MS - 1);
-    wait_agent_tx(h, &id);
-    assert!(h.clock.mono_ns() < th + 500 * MS, "agent TX 應早於 th+500 ms");
-    advance_to(h, th + 500 * MS);
+    // 45 ms 一批的 log（短於 Q），直到 th+300 ms（短於 C）。
+    let mut noise = Noise::starting(th + 46 * MS, 0);
+    noise.advance_to(h, th + 300 * MS);
+    assert_waiting(h, &id, "th+300 ms（樣式行之後輸出持續）");
+    let tp = th + 300 * MS;
+    let seq_before_prompt = last_seq(h);
     h.inject_rx_reader_processed(b"line3\r\nroot@t:/# ");
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "真正的 prompt＋Q−1 ns");
+    advance_to(h, tp + q_ns());
+    let tx_seq = wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), tp + q_ns(), "真正的 prompt 之後靜置滿 Q 即送出");
+    let prompt_seq = rx_seq_after(h, seq_before_prompt, READY_PROMPT).expect("真正 prompt 的 RX 列");
+    assert!(tx_seq > prompt_seq, "agent TX 應晚於真正的 prompt：tx={tx_seq} prompt={prompt_seq}");
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    assert_eq!(stdout_of(&record), "X", "{record:?}");
+    wait_arbitration(h, &id, "opened");
 }
 
 fn interactive_open_agent(h: &ActorRig) -> PyDict {
@@ -1569,4 +1587,487 @@ fn i364_adopted_tail_not_recounted_after_held_candidate_settles() {
     h.inject_rx_reader_processed(b"echo C\r\nC\r\nroot@t:/# ");
     advance_to(h, third + 900 * MS);
     wait_agent_tx(h, &id);
+}
+
+// ---------------------------------------------------------------------------
+// issue 415（BC-27 擴充）：human 行的結案觀察（靜置 Q、飢餓上限 C，與 BC-30 同一套時機）
+// ---------------------------------------------------------------------------
+
+/// SHELL_PROFILE（115200 8N1）的產品 Q。
+fn q_ns() -> u64 {
+    sw_core::line_quiet::quiet_ns(115_200, 8, false, 1)
+}
+
+/// 飢餓上限 C（不小於 2Q）。
+fn c_ns() -> u64 {
+    sw_core::line_quiet::starvation_cap_ns(q_ns())
+}
+
+/// 同步兩次後回傳 actor 排定中最早的 `HumanGateExpiry` 時刻（見 [`human_gate_timers`]）。
+fn human_gate_timer_at(h: &ActorRig) -> Option<u64> {
+    let _ = h.get_state();
+    let _ = h.get_state();
+    h.actor_probe().human_gate_timer_at()
+}
+
+/// 只推進受控時鐘、不送 Tick：之後的開閘只能來自 actor 計時器（`HumanGateExpiry`）。
+fn advance_without_tick(h: &ActorRig, d: Duration) {
+    h.clock.advance(d);
+}
+
+/// 共同前段：human 送 `echo H\r`、agent 在 th+0.5 ms 提交，時鐘停在 th+1 ms。回傳（th，cmd_id）。
+fn echo_waiting(g: &GateRig) -> (u64, String) {
+    let h = &g.h;
+    let th = g.human(b"echo H\r");
+    advance_tick(h, Duration::from_micros(500));
+    let id = submit(h, "printf X");
+    advance_to(h, th + MS);
+    (th, id)
+}
+
+/// Q1（G1：靜置剛好 Q）：最後一條 human 行的 prompt 之後靜置滿 Q 才開閘；到期前 1 ns 仍在等待。開閘由排在到期
+/// 時刻的 `HumanGateExpiry` 觸發（只推時鐘、不送 Tick），計時器清單恰一筆。
+#[test]
+fn i415_gate_opens_after_quiet_q() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (_, id) = echo_waiting(&g);
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "prompt＋Q−1 ns");
+    assert_eq!(human_gate_timer_at(h), Some(tp + q_ns()), "計時器排在 prompt＋Q");
+    assert_eq!(human_gate_timers(h).0, 1, "計時器清單恰一筆");
+    advance_without_tick(h, Duration::from_nanos(1));
+    wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), tp + q_ns(), "靜置剛好 Q 時送出");
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    assert_eq!(stdout_of(&record), "X", "{record:?}");
+    wait_arbitration(h, &id, "opened");
+}
+
+/// Q2（G1：差 1 ns；G2：新 RX 重算靜置起點）：prompt 與 log 黏在同一批（中間候選），Q−1 ns 後又來一行 log：
+/// 靜置自該批重新起算，原本的 prompt＋Q 仍在等待，新的到期前 1 ns 也還在等，到期當下送出。
+#[test]
+fn i415_gate_quiet_restarts_on_rx() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (_, id) = echo_waiting(&g);
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# KDBG:tick:0\r\n");
+    advance_to(h, tp + q_ns() - 1);
+    let t2 = h.clock.mono_ns();
+    h.inject_rx_reader_processed(noise(1).as_bytes());
+    advance_to(h, tp + q_ns());
+    assert_waiting(h, &id, "prompt＋Q（靜置已被 Q−1 ns 的 RX 重設）");
+    advance_to(h, t2 + q_ns() - 1);
+    assert_waiting(h, &id, "最後一批 RX＋Q−1 ns");
+    advance_to(h, t2 + q_ns());
+    wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), t2 + q_ns(), "最後一批 RX 之後靜置滿 Q 送出");
+    wait_arbitration(h, &id, "opened");
+}
+
+/// Q3（G1：持續 log 時在 C 結案；差 1 ns）：prompt 之後 log 持續、間隔短於 Q，靜置永遠不滿；自首個足夠的候選起滿
+/// C 結案，C−1 ns 仍在等待。開閘由排在 prompt＋C 的計時器觸發。
+#[test]
+fn i415_gate_starvation_cap_c() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (_, id) = echo_waiting(&g);
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# KDBG:tick:0\r\n");
+    let mut noise = Noise::starting(tp + NOISE_PERIOD.as_nanos() as u64, 1);
+    noise.advance_to(h, tp + c_ns() - 1);
+    assert_waiting(h, &id, "prompt＋C−1 ns（log 持續）");
+    assert_eq!(human_gate_timer_at(h), Some(tp + c_ns()), "計時器排在 prompt＋C");
+    advance_without_tick(h, Duration::from_nanos(1));
+    wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), tp + c_ns(), "持續 log 時在 C 結案");
+    let record = h.command_get(&id);
+    assert_ne!(record.get("error_code"), Some(&PyValue::from("SESSION_BUSY")), "{record:?}");
+}
+
+/// Q4（G3：貼上兩行）：human 一次送 `echo A\recho B\r`。第一個 prompt 當下關閉第一條（不等 Q），第二個 prompt 在
+/// 10 ms 後（短於 Q）發布，只有最後一條要觀察：開閘恰在第二個 prompt＋Q，不是各等一次。
+#[test]
+fn i415_pasted_two_lines_observe_only_last() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"echo A\recho B\r");
+    advance_tick(h, Duration::from_micros(500));
+    let id = submit(h, "printf X");
+    advance_to(h, th + MS);
+    h.inject_rx_reader_processed(b"echo A\r\nA\r\nroot@t:/# ");
+    assert_eq!(h.rx.human_lines_open_for_test(), 1, "第一個 prompt 當下關閉第一條");
+    let t2 = th + 11 * MS;
+    advance_to(h, t2);
+    h.inject_rx_reader_processed(b"echo B\r\nB\r\nroot@t:/# ");
+    advance_to(h, t2 + q_ns() - 1);
+    assert_waiting(h, &id, "第二個 prompt＋Q−1 ns");
+    assert_eq!(human_gate_timer_at(h), Some(t2 + q_ns()), "計時器排在第二個 prompt＋Q");
+    advance_without_tick(h, Duration::from_nanos(1));
+    wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), t2 + q_ns(), "只有最後一條等 Q");
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    wait_arbitration(h, &id, "opened");
+}
+
+/// Q5（G3：三行中第二行輸出含樣式行）：human 一次送 `echo 1\rcat log\recho 3\r`。第一個 prompt 關閉第一條；`cat`
+/// 輸出中的 `root@t:/# ls` 照現行分類器關閉第二條（不是最後一條，不觀察）；第三條仍在途，`cat` 持續輸出期間閘門
+/// 關閉。最後的 prompt 發布後靜置滿 Q 才開閘。
+#[test]
+fn i415_three_lines_style_line_in_second_output() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"echo 1\rcat log\recho 3\r");
+    advance_tick(h, Duration::from_micros(500));
+    let id = submit(h, "printf X");
+    advance_to(h, th + MS);
+    h.inject_rx_reader_processed(b"echo 1\r\n1\r\nroot@t:/# ");
+    assert_eq!(h.rx.human_lines_open_for_test(), 2, "第一個 prompt 當下關閉第一條");
+    advance_to(h, th + 11 * MS);
+    h.inject_rx_reader_processed(b"cat log\r\nline1\r\nroot@t:/# ls\r\nline2\r\n");
+    assert_eq!(h.rx.human_lines_open_for_test(), 1, "樣式行關閉第二條");
+    let mut at = th + 11 * MS;
+    for index in 0..6 {
+        at += 45 * MS;
+        advance_to(h, at);
+        h.inject_rx_reader_processed(format!("line{}\r\n", index + 3).as_bytes());
+        assert_waiting(h, &id, &format!("cat 輸出第 {index} 批"));
+    }
+    let tp = at + 45 * MS;
+    advance_to(h, tp);
+    h.inject_rx_reader_processed(b"root@t:/# echo 3\r\n3\r\nroot@t:/# ");
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "最後的 prompt＋Q−1 ns");
+    advance_to(h, tp + q_ns());
+    wait_agent_tx(h, &id);
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    assert_eq!(stdout_of(&record), "X", "{record:?}");
+    wait_arbitration(h, &id, "opened");
+}
+
+/// agent 命令在沒有 human 行時立即送出；其 TX 寫出後 1 ms 以 `record_human_tx_for_test` 登記一筆以換行結尾的 human TX
+/// （BC-22 pending_human，不開 human 行、不留半行）。回傳（cmd_id，human TX 時刻）。
+fn agent_running_with_pending_human(h: &ActorRig, cmd: &str) -> (String, u64) {
+    let id = submit(h, cmd);
+    wait_agent_tx(h, &id);
+    advance_tick(h, Duration::from_millis(1));
+    let th = h.clock.mono_ns();
+    h.rx.record_human_tx_for_test(b"echo H\n", &*h.clock);
+    assert!(h.rx.human_tx_state().pending_human, "登記後 pending_human");
+    (id, th)
+}
+
+/// human 狀態事件中的 `PromptSettled` 時刻。
+fn prompt_settled_at(h: &ActorRig) -> Vec<u64> {
+    h.rx.human_state_events_for_test()
+        .into_iter()
+        .filter(|(_, kind)| *kind == sw_core::uart_bridge::HumanStateEventKind::PromptSettled)
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// Q6（G4：與 op_runner 完成判定的先後順序）：BC-22 pending_human 與 human 行同一時機結清。prompt 發布後 Q−1 ns 仍在
+/// pending、agent 命令仍在執行；滿 Q 時結清，agent 命令在同一時刻照常完成（完成判定看得到這次結清）。
+#[test]
+fn i415_pending_human_settled_at_quiet_due() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (id, _) = agent_running_with_pending_human(h, "printf X");
+    advance_tick(h, Duration::from_millis(1));
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(b"printf X\r\nX\r\nroot@t:/# ");
+    advance_to(h, tp + q_ns() - 1);
+    assert!(h.rx.human_tx_state().pending_human, "prompt＋Q−1 ns 仍在 pending");
+    assert_eq!(h.command_get(&id).get("status"), Some(&PyValue::from("running")), "prompt＋Q−1 ns 命令仍在執行");
+    advance_to(h, tp + q_ns());
+    let record = h.wait_done(&id);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    assert_eq!(stdout_of(&record), "X", "{record:?}");
+    assert_eq!(h.clock.mono_ns(), tp + q_ns(), "在到期時刻完成");
+    assert!(!h.rx.human_tx_state().pending_human, "滿 Q 結清");
+}
+
+/// Q7（G4：`PromptSettled` 的事件時間）：human TX 之後先發布一個沒有 agent 回顯的 prompt（結清 pending_human，但不結束
+/// agent 命令，human 狀態事件在命令結束前可讀）。prompt 之後 (a) 時鐘逐步推到到期時刻，(b) 時鐘一次推過到期時刻
+/// 100 ms、中間沒有任何事件（結清在處理當下才做）：兩者的事件時間都恰為到期時刻，排在 human TX 之後。
+#[test]
+fn i415_pending_human_settle_time_survives_processing_delay() {
+    for delay in [0, 100 * MS] {
+        let g = gate_rig();
+        let h = &g.h;
+        let (id, th) = agent_running_with_pending_human(h, "printf X");
+        advance_tick(h, Duration::from_millis(1));
+        let tp = h.clock.mono_ns();
+        h.inject_rx_reader_processed(b"H\r\nroot@t:/# ");
+        if delay == 0 {
+            advance_to(h, tp + q_ns() - 1);
+            assert!(h.rx.human_tx_state().pending_human, "prompt＋Q−1 ns 仍在 pending");
+            assert!(prompt_settled_at(h).is_empty(), "到期前沒有 PromptSettled");
+            advance_to(h, tp + q_ns());
+        } else {
+            advance_without_tick(h, Duration::from_nanos(q_ns() + delay));
+            let _ = h.get_state();
+        }
+        assert!(!h.rx.human_tx_state().pending_human, "延遲 {delay} ns：已結清");
+        assert_eq!(h.command_get(&id).get("status"), Some(&PyValue::from("running")), "延遲 {delay} ns：命令仍在執行");
+        let events = h.rx.human_state_events_for_test();
+        assert_eq!(prompt_settled_at(h), vec![tp + q_ns()], "延遲 {delay} ns：事件時間為到期時刻：{events:?}");
+        assert_eq!(events.first().map(|event| event.0), Some(th), "第一筆為 human TX：{events:?}");
+        assert!(events.windows(2).all(|pair| pair[0].0 <= pair[1].0), "事件依時間排序：{events:?}");
+        let record = reply_and_finish(h, &id, R);
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+        assert_eq!(stdout_of(&record), "X", "{record:?}");
+    }
+}
+
+/// Q8（G6：期限落在觀察期中）：human 行在途近 W，prompt 在 th+W−20 ms 發布；W 期限落在觀察期內，不判到期、不算卡住，
+/// 觀察結案（prompt＋Q）時開閘，命令照常完成，META 為 opened。
+#[test]
+fn i415_deadline_inside_observation_opens_after_quiet() {
+    let g = gate_rig();
+    let h = &g.h;
+    let (th, id) = echo_waiting(&g);
+    let deadline = th + W.as_nanos() as u64;
+    let tp = deadline - 20 * MS;
+    advance_to(h, tp);
+    h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+    advance_to(h, deadline);
+    assert_waiting(h, &id, "W 期限落在觀察期中");
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "prompt＋Q−1 ns");
+    advance_to(h, tp + q_ns());
+    wait_agent_tx(h, &id);
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    wait_arbitration(h, &id, "opened");
+}
+
+/// Q9（G6：期限落在觀察期中，期限之後觀察期內又有 RX）：(a) prompt 之後同一行接著出現文字，重新分類後候選不足：
+/// 延後的到期在重新分類的時刻處理，恰在該時刻回 SESSION_BUSY；(b) 新 RX 是完整行、候選仍足夠：靜置自新 RX
+/// 重新起算，滿 Q 開閘，不判到期。
+#[test]
+fn i415_deadline_inside_observation_then_rx() {
+    for (name, batch, insufficient) in [
+        ("候選不足", "foo", true),
+        ("候選仍足夠", "KDBG:tick:0\r\n", false),
+    ] {
+        let g = gate_rig();
+        let h = &g.h;
+        let (th, id) = echo_waiting(&g);
+        let deadline = th + W.as_nanos() as u64;
+        let tp = deadline - 20 * MS;
+        advance_to(h, tp);
+        h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+        let tr = deadline + 10 * MS;
+        advance_to(h, tr);
+        assert_waiting(h, &id, &format!("{name}：期限之後、新 RX 之前仍在觀察"));
+        h.inject_rx_reader_processed(batch.as_bytes());
+        if insufficient {
+            assert_busy(h, &id, &format!("{name}：重新分類時到期"), tr);
+            continue;
+        }
+        advance_to(h, tr + q_ns() - 1);
+        assert_waiting(h, &id, &format!("{name}：新 RX＋Q−1 ns"));
+        advance_to(h, tr + q_ns());
+        wait_agent_tx(h, &id);
+        wait_arbitration(h, &id, "opened");
+    }
+}
+
+/// G8 的收斂動作。
+#[derive(Clone, Copy, Debug)]
+enum Converge {
+    Recover,
+    Clear,
+    Release,
+    Removed,
+    RebootBanner,
+    Bootloader,
+}
+
+/// 執行收斂動作；回傳之後是否回到 READY（可再開 human 行）。
+fn converge(g: &GateRig, action: Converge) -> bool {
+    let h = &g.h;
+    let _ = h.dev.take_tx();
+    match action {
+        Converge::Recover => {
+            h.dev.on_tx_reply(b"\x03", b"^C\r\nroot@t:/# ");
+            let reply = h.request_async(SessionRequest::Recover { timeout_s: 2.0, force: false });
+            reply
+                .recv_timeout(Duration::from_secs(5))
+                .expect("recover 應回覆")
+                .expect("recover 不應穿越例外");
+            // 本測試台在 recover 之後 raw owner console 的按鍵不再寫出（bb32b2b5 相同），不驗下一條 human 行。
+            false
+        }
+        Converge::Clear => {
+            h.dev.on_tx_reply(b"\n", READY_PROMPT.as_bytes());
+            let cleared = h.request(SessionRequest::Clear);
+            assert_eq!(cleared.get("ok"), Some(&PyValue::Bool(true)), "{cleared:?}");
+            h.wait_state("READY");
+            true
+        }
+        Converge::Release => {
+            let released = h.request(SessionRequest::Release {
+                source: "agent:a".into(),
+                reason: PyValue::Null,
+            });
+            assert_eq!(released.get("ok"), Some(&PyValue::Bool(true)), "{released:?}");
+            h.wait_state("RELEASED");
+            false
+        }
+        Converge::Removed => {
+            h.dev.on_tx_reply(b"\n", READY_PROMPT.as_bytes());
+            h.send_control(ControlEvent::DeviceDetached {
+                by_id: DEVICE_BY_ID.into(),
+                reason: sw_core::mailbox::DetachReason::Removed,
+            });
+            h.wait_state("DETACHED");
+            h.send_control(ControlEvent::DeviceAttached {
+                by_id: DEVICE_BY_ID.into(),
+                real_path: REAL_PATH.into(),
+            });
+            h.wait_state("READY");
+            true
+        }
+        Converge::RebootBanner => {
+            h.inject_rx_reader_processed(b"\r\nCFE version 1.0\r\n");
+            false
+        }
+        Converge::Bootloader => {
+            h.inject_rx_reader_processed(b"\r\nU-Boot 2020.01\r\nHit any key to stop autoboot:  0\r\n=> ");
+            false
+        }
+    }
+}
+
+/// Q10（G8）：human 行與 pending_human 都在結案觀察中時（到期之前），recover、clear、release、拔除、板端重開（banner）、
+/// 重開進 bootloader 都把 human 行的觀察一起清掉；換了連線者舊的 pending_human 觀察也不留（BC-22 的 pending_human 本身
+/// 不因 R3 結清，新連線自己的 prompt 可另起觀察）。之後回到 READY 的格子，新命令不等待即送出。
+#[test]
+fn i415_converge_clears_quiet_observation() {
+    let actions = [
+        ("recover", Converge::Recover, false),
+        ("clear", Converge::Clear, true),
+        ("release", Converge::Release, true),
+        ("拔除後重接", Converge::Removed, true),
+        ("板端重開 banner", Converge::RebootBanner, false),
+        ("重開進 bootloader", Converge::Bootloader, false),
+    ];
+    for (name, action, new_connection) in actions {
+        let g = gate_rig();
+        let h = &g.h;
+        let (_, id) = echo_waiting(&g);
+        let tp = h.clock.mono_ns();
+        h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+        let [line, pending] = h.rx.human_gate_quiet_for_test();
+        assert_eq!(line.and_then(|quiet| quiet.2), Some(tp + q_ns()), "{name}：human 行在觀察中");
+        assert_eq!(pending.and_then(|quiet| quiet.2), Some(tp + q_ns()), "{name}：pending_human 在觀察中");
+        // 收斂發生在觀察期中（到期之前）。
+        let ta = tp + q_ns() / 2;
+        advance_to(h, ta);
+        let ready = converge(&g, action);
+        // banner 由 actor 處理 RX 事件時才歸零（與 reader 發布不同 lane），等這個明確事件。
+        h.wait_for("在途 human 行歸零", |h| h.rx.human_lines_open_for_test() == 0);
+        let [line, pending] = h.rx.human_gate_quiet_for_test();
+        assert_eq!(line, None, "{name}：human 行的觀察已清掉");
+        if new_connection {
+            // 新連線自己的 prompt 可另起觀察；舊連線的（首個候選在收斂之前者）不得留下。
+            assert!(
+                pending.is_none_or(|quiet| quiet.0 >= ta),
+                "{name}：換連線後舊的 pending_human 觀察不留：{pending:?}"
+            );
+        }
+        let record = h.wait_done(&id);
+        assert_ne!(record.get("status"), Some(&PyValue::from("accepted")), "{name}：等待中的命令已結束：{record:?}");
+        if !ready {
+            continue;
+        }
+        // 回到 READY 之後沒有殘留的觀察讓閘門關著：新命令不等待即送出。
+        let at = h.clock.mono_ns();
+        let next = submit(h, "printf Y");
+        wait_agent_tx(h, &next);
+        assert_eq!(h.clock.mono_ns(), at, "{name}：新命令不需等待即送出");
+    }
+}
+
+
+/// G9 的入口請求。
+fn entry_request(entry: &str) -> SessionRequest {
+    use support::file_transfer_session::push_req;
+    match entry {
+        "self-test" => SessionRequest::SelfTest {
+            timeout_s: 2.0,
+            strict_human_lock: false,
+        },
+        "file.push" => SessionRequest::FileTransfer(push_req("/tmp/i415-local", "/tmp/i415-remote")),
+        _ => SessionRequest::InteractiveOpen {
+            owner: "agent:a".into(),
+            timeout_s: 3.0,
+            command: String::new(),
+            allow_attached: false,
+        },
+    }
+}
+
+/// Q11（G9）：self-test、file.push、interactive_open 看到的「在途」與閘門一致：觀察期間（prompt＋Q−1 ns）立即回
+/// SESSION_BUSY（human_line_in_flight）、零 TX；滿 Q 結案之後不再因 human 行回 SESSION_BUSY：interactive_open 改由
+/// #53 的 human 活躍規則決定，self-test 與 file.push 送出自己的 TX 或回覆其他結果（不等其完成）。
+#[test]
+fn i415_entries_busy_during_observation() {
+    for entry in ["self-test", "file.push", "interactive_open"] {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"echo H\r");
+        advance_to(h, th + MS);
+        let tp = h.clock.mono_ns();
+        h.inject_rx_reader_processed(b"echo H\r\nH\r\nroot@t:/# ");
+        advance_to(h, tp + q_ns() - 1);
+        let tx0 = h.wal_tx_payloads().len();
+        let busy = h.request(entry_request(entry));
+        assert_eq!(busy.get("error_code"), Some(&PyValue::from("SESSION_BUSY")), "{entry}：{busy:?}");
+        let reason = busy.get("detail").and_then(|d| d.get("reason")).and_then(PyValue::as_str);
+        assert_eq!(reason, Some("human_line_in_flight"), "{entry}：{busy:?}");
+        let _ = h.get_state();
+        assert_eq!(h.wal_tx_payloads().len(), tx0, "{entry}：觀察期間零 TX");
+        advance_to(h, tp + q_ns());
+        assert_eq!(h.rx.human_lines_open_for_test(), 0, "{entry}：滿 Q 已結案");
+        if entry == "interactive_open" {
+            // human 仍是 raw owner 且剛活躍，lease 由 #53 的規則決定（SESSION_INTERACTIVE_BUSY），不再是 human 行。
+            let opened = h.request(entry_request(entry));
+            assert_ne!(opened.get("error_code"), Some(&PyValue::from("SESSION_BUSY")), "{entry}：{opened:?}");
+            continue;
+        }
+        let reply = h.request_async(entry_request(entry));
+        h.wait_for("入口送出自己的 TX 或回覆", |h| h.wal_tx_payloads().len() > tx0 || !reply.is_empty());
+        if let Ok(Ok(result)) = reply.try_recv() {
+            let reason = result.get("detail").and_then(|d| d.get("reason")).and_then(PyValue::as_str);
+            assert_ne!(reason, Some("human_line_in_flight"), "{entry}：結案後不得因 human 行回 BUSY：{result:?}");
+        }
+    }
+}
+
+/// Q12（G7）：沒有 human TX（沒有在途 human 行、沒有 pending_human）時，含 prompt 樣式行的 RX 與一般 agent 命令都不
+/// 開始結案觀察、不排 HumanGateExpiry（零成本路徑不變）；有命令等待的觀察期間計時器清單恰一筆，見 Q1。
+#[test]
+fn i415_no_human_zero_cost() {
+    let g = gate_rig();
+    let h = &g.h;
+    h.inject_rx_reader_processed(b"KDBG:tick:0\r\nroot@t:/# ls\r\nroot@t:/# ");
+    assert_eq!(h.rx.human_gate_quiet_for_test(), [None, None], "沒有 human 時 RX 不開始觀察");
+    let at = h.clock.mono_ns();
+    let id = submit(h, "printf X");
+    wait_agent_tx(h, &id);
+    assert_eq!(h.clock.mono_ns(), at, "一般 agent 命令不等待");
+    let record = reply_and_finish(h, &id, R);
+    assert_eq!(record.get("status"), Some(&PyValue::from("done")), "{record:?}");
+    assert_eq!(h.rx.human_gate_quiet_for_test(), [None, None], "agent 命令不開始觀察");
+    assert_eq!(human_gate_timers(h), (0, 0), "不排 HumanGateExpiry");
+    assert_no_arbitration(h, &id, "沒有 human 的命令");
 }

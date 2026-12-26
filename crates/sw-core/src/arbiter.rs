@@ -11,6 +11,7 @@ use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 use sw_proto::pyre::SharedRegex;
 
 use crate::admission::{AdmissionGate, Ticket};
+use crate::spool::{OutputBlob, Spool, SpoolReadError};
 use crate::tx_writer::SecretTx;
 
 /// issue 364（BC-27）S2：human 行卡住時提交之命令的終態（Rust 0.5.2 起；不執行、不排隊、零 TX）。
@@ -144,6 +145,8 @@ enum Val {
     Static(&'static str),
     Str(Box<str>),
     Other(Box<PyValue>),
+    /// 0.5.3 D2 P6：超過門檻的 stdout，內容在落地檔（寫出前仍在記憶體）。
+    Spooled(Arc<OutputBlob>),
 }
 
 impl Val {
@@ -163,6 +166,8 @@ impl Val {
             Val::Static(text) => PyValue::from(*text),
             Val::Str(text) => PyValue::from(&**text),
             Val::Other(value) => (**value).clone(),
+            // 落地內容由 `CommandRegistry::get*` 在放掉登錄表鎖之後讀取並填回；這裡只佔住鍵的位置。
+            Val::Spooled(_) => PyValue::Null,
         }
     }
 
@@ -275,6 +280,11 @@ pub struct CommandRegistry {
     inner: Mutex<RegistryInner>,
     /// P8 Task 14：共同 admission 邊界（`Service` 建構時掛上；未掛上則不經 gate）。
     admission: OnceLock<Arc<AdmissionGate>>,
+    /// 0.5.3 D2 P6：完成命令的大量輸出落地檔目錄（未掛上＝全部留記憶體，同修正前）。
+    spool: OnceLock<Arc<Spool>>,
+    /// 測試替身：`complete` 寫入結果並放鎖之後（呼叫端已查得到終態）呼叫，用來在這一刻注入 RX。
+    #[cfg(feature = "test-fakes")]
+    completed_hook: OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
 }
 
 /// 驗證原始 `expect_reboot` RPC 值，並拒絕 interactive lease 模式。
@@ -311,7 +321,31 @@ impl CommandRegistry {
         Arc::new(CommandRegistry {
             inner: Mutex::new(RegistryInner::default()),
             admission: OnceLock::new(),
+            spool: OnceLock::new(),
+            #[cfg(feature = "test-fakes")]
+            completed_hook: OnceLock::new(),
         })
+    }
+
+    /// 測試替身：設定命令終結後的回呼（只可一次）。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_completed_hook_for_test(&self, hook: Box<dyn Fn(&str) + Send + Sync>) {
+        assert!(self.completed_hook.set(hook).is_ok(), "completed hook 只可設定一次");
+    }
+
+    /// 0.5.3 D2 P6：掛上落地檔目錄（只可一次；之後完成的命令才落地）。
+    pub fn set_spool(&self, spool: Arc<Spool>) -> bool {
+        self.spool.set(spool).is_ok()
+    }
+
+    /// stdout 的存放值：字串超過門檻且有落地檔目錄者落地（寫入由寫入執行緒做，這裡只排工作）。
+    fn stdout_val(&self, value: &PyValue) -> Val {
+        if let (Some(spool), PyValue::Str(text)) = (self.spool.get(), value) {
+            if text.len() > spool.output_min_bytes() {
+                return Val::Spooled(OutputBlob::new(spool, text));
+            }
+        }
+        Val::from_value(value)
     }
 
     /// BC-03：`command_aborted_in_flight` META 每個 cmd_id 只寫一次（Python 只由 worker 的 `_map_aborted_result` 寫）。
@@ -577,8 +611,10 @@ impl CommandRegistry {
             if record.status != Status::Canceled {
                 match outcome {
                     CmdOutcome::Result(result) => {
+                        if let Some(value) = result.get("stdout") {
+                            record.stdout = self.stdout_val(value);
+                        }
                         for (key, slot) in [
-                            ("stdout", &mut record.stdout),
                             ("partial", &mut record.partial),
                             ("background_capture_id", &mut record.background_capture_id),
                             ("interactive_session_id", &mut record.interactive_session_id),
@@ -629,6 +665,13 @@ impl CommandRegistry {
             .in_flight
             .retain(|_, active_cmd_id| active_cmd_id != cmd_id);
         evict_history_locked(&mut inner);
+        #[cfg(feature = "test-fakes")]
+        {
+            drop(inner);
+            if let Some(hook) = self.completed_hook.get() {
+                hook(cmd_id);
+            }
+        }
     }
 
     /// 取消命令；取消只更新紀錄，不中止正在執行的 worker。
@@ -790,14 +833,57 @@ impl CommandRegistry {
             .is_some_and(|record| record.status.is_terminal())
     }
 
-    /// 取得命令紀錄副本（依 Python rec 的鍵序組成字典）。
+    /// 取得命令紀錄副本（依 Python rec 的鍵序組成字典）。落地的 stdout 在放掉登錄表鎖之後讀取；讀不到時
+    /// stdout 為 null 並記 WARNING（只看狀態欄的內部呼叫端不受影響；`command.get` 用 [`CommandRegistry::get_checked`]）。
     pub fn get(&self, cmd_id: &str) -> Option<PyDict> {
-        self.inner
-            .lock()
-            .expect("命令登錄表鎖 poisoned")
-            .records
-            .get(cmd_id)
-            .map(|record| record.to_dict(cmd_id))
+        let (mut dict, blob) = self.get_parts(cmd_id)?;
+        if let Some(blob) = blob {
+            match blob.read() {
+                Ok(text) => {
+                    dict.insert("stdout", PyValue::from(text));
+                }
+                Err(e) => crate::daemon_log::line(crate::daemon_log::Level::Warning, &e.message),
+            }
+        }
+        Some(dict)
+    }
+
+    /// 同 [`CommandRegistry::get`]，但落地的 stdout 讀不到時回錯誤（0.5.3 D2 P3：不得回空內容當成功）。
+    pub fn get_checked(&self, cmd_id: &str) -> Result<Option<PyDict>, SpoolReadError> {
+        let Some((mut dict, blob)) = self.get_parts(cmd_id) else {
+            return Ok(None);
+        };
+        if let Some(blob) = blob {
+            dict.insert("stdout", PyValue::from(blob.read()?));
+        }
+        Ok(Some(dict))
+    }
+
+    /// 只讀狀態欄的副本：不讀落地的 stdout（該欄為 null）。供 session_id、status、done_at 等內部判斷使用，
+    /// 不得作為 RPC 回應。
+    pub fn get_meta(&self, cmd_id: &str) -> Option<PyDict> {
+        self.get_parts(cmd_id).map(|(dict, _)| dict)
+    }
+
+    /// 鎖內只組字典並複製落地 stdout 的參考（鎖內不做 I/O）。
+    fn get_parts(&self, cmd_id: &str) -> Option<(PyDict, Option<Arc<OutputBlob>>)> {
+        let inner = self.inner.lock().expect("命令登錄表鎖 poisoned");
+        let record = inner.records.get(cmd_id)?;
+        let blob = match &record.stdout {
+            Val::Spooled(blob) => Some(blob.clone()),
+            _ => None,
+        };
+        Some((record.to_dict(cmd_id), blob))
+    }
+
+    /// 只供測試（test-fakes）：stdout 的落地狀態（`None`＝未落地；`Some(None)`＝已排寫入、尚未寫出；`Some(Some(檔名))`＝已寫出）。
+    #[cfg(feature = "test-fakes")]
+    pub fn stdout_spool_state(&self, cmd_id: &str) -> Option<Option<String>> {
+        let inner = self.inner.lock().expect("命令登錄表鎖 poisoned");
+        match &inner.records.get(cmd_id)?.stdout {
+            Val::Spooled(blob) => Some(blob.file_name()),
+            _ => None,
+        }
     }
 
     /// 紀錄是否仍為 accepted（不組字典；佇列判斷 busy 與 compact 用）。
@@ -813,13 +899,15 @@ impl CommandRegistry {
     /// 測試用：依建立順序的全部命令紀錄（P6 harness 查 human console 命令）。
     #[cfg(feature = "test-fakes")]
     pub fn records_for_test(&self) -> Vec<PyDict> {
-        self.inner
+        let ids: Vec<String> = self
+            .inner
             .lock()
             .expect("命令登錄表鎖 poisoned")
             .records
-            .iter()
-            .map(|(cmd_id, record)| record.to_dict(cmd_id))
-            .collect()
+            .keys()
+            .cloned()
+            .collect();
+        ids.iter().filter_map(|cmd_id| self.get(cmd_id)).collect()
     }
 
     /// 全部命令的 `(cmd_id, error_code)`（依 admission 順序；無 error_code 為 `None`）。

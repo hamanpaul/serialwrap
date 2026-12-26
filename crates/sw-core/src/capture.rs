@@ -3,7 +3,6 @@
 //! 對照 `session_manager.py` 的 `BackgroundCapture`（`add_chunk`／`maybe_finalize`）、
 //! `get_background_result`（`itertools.islice` 語意）與 `SessionCapture`／`log_start`。
 
-use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,6 +12,7 @@ use sw_proto::pycompat::{PyErr, clean_text, decode_utf8_replace, strftime_local}
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 
 use crate::Mono;
+use crate::spool::{ChunkStore, Spool, SpoolReadError};
 
 /// `BG_CAPTURE_MAX_BYTES`（4 MiB；Python 以字元數計）。
 pub const BG_CAPTURE_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -28,6 +28,8 @@ pub type RemoteEvictor = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub struct BackgroundIndex {
     inner: std::sync::Mutex<BackgroundIndexInner>,
     remote: std::sync::OnceLock<RemoteEvictor>,
+    /// 0.5.3 D2：capture 內容的落地檔目錄（未設定＝全部留記憶體，同修正前）。
+    spool: std::sync::OnceLock<Arc<Spool>>,
 }
 
 #[derive(Default)]
@@ -42,7 +44,18 @@ impl BackgroundIndex {
         Arc::new(BackgroundIndex {
             inner: std::sync::Mutex::new(BackgroundIndexInner::default()),
             remote: std::sync::OnceLock::new(),
+            spool: std::sync::OnceLock::new(),
         })
+    }
+
+    /// 0.5.3 D2：設定落地檔目錄（只生效一次；之後建立的 capture 才落地）。
+    pub fn set_spool(&self, spool: Arc<Spool>) -> bool {
+        self.spool.set(spool).is_ok()
+    }
+
+    /// 落地檔目錄（未設定為 `None`）。
+    pub fn spool(&self) -> Option<Arc<Spool>> {
+        self.spool.get().cloned()
     }
 
     /// 設定遠端淘汰回呼（只生效一次；未設定時跨 session 的淘汰只從索引移除）。
@@ -121,14 +134,17 @@ impl BackgroundIndex {
 }
 
 /// `background` 命令的輸出累積（`command.result_tail` 逐段讀取）。
-#[derive(Clone, Debug)]
+///
+/// 0.5.3 D2：`chunks` 有落地檔目錄時由寫入執行緒搬到檔案，記憶體只留索引與尚未寫出的段；上限、截斷與 cursor 的
+/// 計算與修正前相同（`total_bytes`／`dropped_chunks` 照舊在這裡算）。
+#[derive(Debug)]
 pub struct BackgroundCapture {
     pub cmd_id: String,
     pub session_id: String,
     pub from_seq: u64,
     pub quiet_window_s: f64,
     pub created_at: String,
-    pub chunks: VecDeque<String>,
+    pub chunks: ChunkStore,
     pub last_seq: u64,
     pub status: &'static str,
     pub error_code: Option<String>,
@@ -156,13 +172,14 @@ impl BackgroundCapture {
         now: Mono,
         seq_no: u64,
     ) -> BackgroundCapture {
+        let chunks = ChunkStore::new(&cmd_id, None);
         BackgroundCapture {
             cmd_id,
             session_id,
             from_seq,
             quiet_window_s,
             created_at,
-            chunks: VecDeque::new(),
+            chunks,
             last_seq,
             status: "active",
             error_code: None,
@@ -175,16 +192,25 @@ impl BackgroundCapture {
         }
     }
 
+    /// 0.5.3 D2：之後加入的段改放 `spool`（`None`＝留記憶體）。只在尚未加入任何段時呼叫。
+    pub fn spooled(mut self, spool: Option<Arc<Spool>>) -> BackgroundCapture {
+        if let Some(spool) = spool {
+            self.chunks.set_spool(spool);
+        }
+        self
+    }
+
     /// 新增一段 RX chunk；超過 `max_chars` 時丟最舊 chunk，至少保留一段（#81）。
     pub fn add_chunk(&mut self, chunk: &str, max_chars: usize) {
         if chunk.is_empty() {
             return;
         }
-        self.total_bytes = self.total_bytes.saturating_add(chunk.chars().count());
-        self.chunks.push_back(chunk.to_string());
+        let chars = chunk.chars().count();
+        self.total_bytes = self.total_bytes.saturating_add(chars);
+        self.chunks.push(chunk, chars);
         while self.total_bytes > max_chars && self.chunks.len() > 1 {
-            if let Some(oldest) = self.chunks.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(oldest.chars().count());
+            if let Some(oldest_chars) = self.chunks.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(oldest_chars);
                 self.dropped_chunks = self.dropped_chunks.saturating_add(1);
             }
         }
@@ -264,25 +290,37 @@ impl BackgroundCapture {
 
     /// `get_background_result`：`start = max(from_chunk - dropped_chunks, 0)`，`islice(start, start+limit)`。
     /// `start + limit < 0` 照 Python `islice` 拋 `ValueError`。
-    /// Capture 狀態只由 actor Tick 推進，結果讀取保持純讀。
+    /// Capture 狀態只由 actor Tick 推進，結果讀取保持純讀。落地內容讀不到時回 `ValueError`（訊息為讀取錯誤）；
+    /// RPC 路徑改用 [`BackgroundCapture::result_checked`] 區分兩者。
     pub fn result(&self, from_chunk: i128, limit: i128) -> Result<PyDict, PyErr> {
+        match self.result_checked(from_chunk, limit) {
+            Ok(result) => result,
+            Err(e) => Err(PyErr::value_error(e.message)),
+        }
+    }
+
+    /// 同 [`BackgroundCapture::result`]；外層 `Err` 表示落地內容讀取失敗（0.5.3 D2 P3：回明確錯誤，不回空內容）。
+    pub fn result_checked(
+        &self,
+        from_chunk: i128,
+        limit: i128,
+    ) -> Result<Result<PyDict, PyErr>, SpoolReadError> {
         let dropped = self.dropped_chunks as i128;
         let start = (from_chunk - dropped).max(0);
         let stop = start + limit;
         if stop < 0 {
-            return Err(PyErr::value_error(
+            return Ok(Err(PyErr::value_error(
                 "Stop argument for islice() must be None or an integer: 0 <= x <= sys.maxsize.",
-            ));
+            )));
         }
         let len = self.chunks.len() as i128;
         let begin = start.min(len);
         let end = stop.min(len).max(begin);
         let chunks: Vec<PyValue> = self
             .chunks
-            .iter()
-            .skip(begin as usize)
-            .take((end - begin) as usize)
-            .map(|chunk| PyValue::from(chunk.clone()))
+            .read(begin as usize, (end - begin) as usize)?
+            .into_iter()
+            .map(PyValue::from)
             .collect();
         let returned_from = dropped + start;
         let next_chunk = returned_from + chunks.len() as i128;
@@ -304,8 +342,36 @@ impl BackgroundCapture {
         out.insert("dropped_chunks", py_int(dropped));
         out.insert("lost", PyValue::Bool(from_chunk < dropped));
         out.insert("chunks", PyValue::List(chunks));
-        Ok(out)
+        Ok(Ok(out))
     }
+}
+
+/// 0.5.3 D2：actor 回覆 `BackgroundResult`／`ResultTail` 時，落地內容讀取失敗的標記回應。service 認得這個標記，
+/// 改回 RPC 例外（framing 的 `EXCEPTION`），不得當成「此 session 查無」而繼續查別處或回 fallback 的空內容。
+pub fn spool_read_failure_reply(e: &SpoolReadError) -> PyDict {
+    let mut out = PyDict::new();
+    out.insert("ok", PyValue::Bool(false));
+    out.insert("error_code", PyValue::from("EXCEPTION"));
+    out.insert("message", PyValue::from(e.message.as_str()));
+    out.insert(SPOOL_READ_FAILURE_KEY, PyValue::Bool(true));
+    out
+}
+
+/// 標記鍵（只在 daemon 內部；service 轉成例外前移除）。
+pub const SPOOL_READ_FAILURE_KEY: &str = "__spool_read_failure__";
+
+/// 回應是否為 [`spool_read_failure_reply`]；是則回其訊息。
+pub fn spool_read_failure_message(reply: &PyDict) -> Option<String> {
+    if reply.get(SPOOL_READ_FAILURE_KEY) != Some(&PyValue::Bool(true)) {
+        return None;
+    }
+    Some(
+        reply
+            .get("message")
+            .and_then(PyValue::as_str)
+            .unwrap_or("落地檔讀取失敗")
+            .to_string(),
+    )
 }
 
 /// `session.log_start` 啟動的 agent log capture（寫入 `{log_dir}/{COM}_{YYMMDD}-{HHMMSS}.log`）。

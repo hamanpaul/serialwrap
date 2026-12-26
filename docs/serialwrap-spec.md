@@ -208,6 +208,16 @@ Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
 - `session.console_attach` 會再建立一個專屬 PTY
 - 所有 console 都收到同一份 RX fan-out
 
+#### device release／attach 與開著的 console（Rust 0.5.3 起，BC-39，issue 329）
+
+- **release 保留人開著的 PTY console**：`device release` 只關閉沒人開著的 console；外部程式（minicom 等）仍開著的 POSIX PTY console 保留，fd、路徑、client id、label、順序不變。只要有任一個 console 保留，internal primary console（`session list` 的 vtty）即使沒人開著也一起保留，vtty 不變：`serialwrap-minicom` 開的是自己 attach 的 console，不是 primary。都沒有人開著時全部關閉。剛 attach、仍在 2 秒 grace 內的，或持有者掃描失敗、不知道有沒有人開著的，都視為有人開著。Windows 的 TCP console 照舊關閉。UART fd 的釋放順序、期限與 `released` 的時點不因保留而改變。
+- **回應**：有保留時多一個選填欄位 `retained_consoles`（保留數），`closed_consoles` 只算真的關掉的；沒有保留時不出現該欄位，release 與 attach 的回應與修正前逐位元組相同。
+- **RELEASED 期間**：保留的 console 收到一行說明「`[serialwrap] <COM> 已由 <source> 釋出（原因：<reason>）。收回前在此輸入的內容不會送出。`」（source 與 reason 清掉控制字元、各以 64 字元為上限）；人打的字（半行、整行、連打）一律丟棄，每段記一筆 WARNING 與 `console_input_rejected` WAL META（reason=release，BC-28），收回後不補送。minicom 不會斷線，只是沒有 UART 資料。
+- **收回**：`device attach` 沿用保留的 PTY、不為它們另建 console；`session list` 的 vtty 與 release 前相同。收回時再依最新持有者用同一規則判定：關閉已沒人開著的，全部沒人開著時全部關閉並建新的 primary。release 之前 primary 已被 `console-detach` 移除時，收回另建新的 internal primary console 並由它接手 vtty。hub 先讀完收回前還留在 PTY 內的輸入（同樣丟棄並記錄）才開放輸入，console 顯示一行「`[serialwrap] <COM> 已收回，此 console 恢復輸入。`」；之後 UART 輸出照常送到原本的 minicom。release 前的 `interactive_id` 失效（DF-20 不變），收回後以新 id 把 human 的 raw 操作權交還原本的 console。attach 失敗（外部仍占用、裝置不在）期間仍是 `RELEASED`，console 照樣保留。
+- **人離開**：`RELEASED` 期間人離開 minicom，照一般回收規則處理；全部離開後再 attach，行為與今天相同（新建 primary console）。`clear`、`recover`、拔除、停止 daemon、`FLASHING` 的 console 處理不變；`RELEASED` 期間再下 `session clear`、拔插時保留的 console 照該操作原本的規則不動，停止 daemon 時隨行程關閉。
+- **daemon 重啟**：PTY 必然換號、無法保留。`serialwrap-minicom` 發現自己開的 vtty 消失時，結束自己啟動的 minicom、印出原因，session 可用時自動接上新的 vtty 並印出新路徑；`SERIALWRAP_MINICOM_RECONNECT_TIMEOUT_S`（預設 60 秒）內等不到就以非 0 結束並說明。正常退出 minicom 或 Ctrl-C 時不重接，別人的 minicom 不受影響。直接 `minicom -D <vtty>` 開的不在此列，需自行以 `serialwrap session list` 查新的 vtty。
+- Python 0.4.x 不變：release 照舊關閉所有 console，attach 建新的 primary console。
+
 #### Raw Interactive（預設行為）
 
 - **`console-attach` 在 `ATTACHED` 或 `READY` 狀態下，會自動授予第一個 human console raw interactive ownership**。minicom 連上即可使用方向鍵、Tab、ESC 序列等特殊按鍵，不需手動 `interactive-open`。
@@ -229,11 +239,12 @@ Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
 - 現象：板端輸入緩衝若已有半行（例如 `echo BUSYCHK`），agent 再送出 `echo MODE_LINE`，板端實際執行的是 `echo BUSYCHKecho MODE_LINE`。
 - 成因：suspend／deferred 只延後 agent 命令執行期間才到達的 human 按鍵；命令提交之前所打的半行，在 raw 模式下已即時送到 UART。
 - Python 0.4.x：照舊會黏行，沒有閘門；命令狀態可能仍回 `done`，結果卻是黏接後那一行的輸出，不易察覺。讓 agent 送命令之前，human 先按 Enter 送出，或先用 Ctrl-U 清掉手上的半行。
-- Rust 0.5.2 起（BC-27）：由人機仲裁閘門擋下。非 passthrough 的 session 有半行在途時，視同 human 行在途：agent 命令等待、到期回 `SESSION_BUSY`、卡住回 `pending_human`，self-test、`file.push`、`file.pull`、`interactive_open` 立即回 `SESSION_BUSY`，規則全部沿用（見 `docs/command-completion.md`「human 行在途時的 agent 命令」）。半行在按 Enter、按 Ctrl-U（立即生效）、按 Ctrl-C 之後出現 prompt、遇到會把 human 行歸零的事件時結束；程式執行中按的鍵在該程式的 prompt 出現後 200 ms 判定。agent 可用 `interactive-send` 送 Ctrl-U（或 Ctrl-C 並等 prompt）清行。BC-22 對半行的完成判定不變：命令開始時若仍有半行，仍不回 `done`。
+- Rust 0.5.2 起（BC-27）：由人機仲裁閘門擋下。非 passthrough 的 session 有半行在途時，視同 human 行在途：agent 命令等待、到期回 `SESSION_BUSY`、卡住回 `pending_human`，self-test、`file.push`、`file.pull`、`interactive_open` 立即回 `SESSION_BUSY`，規則全部沿用（見 `docs/command-completion.md`「human 行在途時的 agent 命令」）。半行在按 Enter、按 Ctrl-U（立即生效）、按 Ctrl-C 之後出現 prompt、遇到會把 human 行歸零的事件時結束；程式執行中按的鍵在該程式的 prompt 出現後 200 ms 判定。Rust 0.5.3 起（issue 415）最後一條 human 行在 prompt 之後靜置 Q（或自首個候選起滿飢餓上限 C，與 BC-30 同一組）才結案，200 ms 仍從該 prompt 的發布時刻起算，開閘取兩者較晚者。agent 可用 `interactive-send` 送 Ctrl-U（或 Ctrl-C 並等 prompt）清行。BC-22 對半行的完成判定不變：命令開始時若仍有半行，仍不回 `done`。
 - Rust 0.5.2 的已知限制：
   1. 用退格把字全部刪掉、或按方向鍵叫出歷史命令後，仍算半行在途，要按 Enter 或 Ctrl-U。
   2. human 在命令執行時先打了下一行的前半，而該 shell 不會在 prompt 之後重新顯示它時，agent 命令仍可能接在後面。
   3. 終端機自動送出的回覆（例如游標位置查詢的回應）也算 human 按鍵。
+  4. Rust 0.5.3 起（issue 415）：prompt 之後 Q 之內就重新顯示先打好的內容（即使隨後擦掉），或換行後出現未完成的行時，human 行重新分類後仍在途，不走 200 ms 的判定（0.5.2 只有與 prompt 同一批發布時如此）。human 在這個 prompt 上按 Enter 時照常開新行，閘門等新命令之後的 prompt；human 以 Ctrl-U 清行、板端回顯把畫面還原成 prompt 時自回顯起靜置 Q 開閘（重新分類之後才送出、不含 Enter 的其他按鍵一律算 prompt 上的半行，例如以退格刪除或按 `q` 離開 `less`）；都沒有時等 W 到期回 `SESSION_BUSY`。這些內容與 prompt 同一批發布時，按 Enter 的回顯整行仍會被當成候選，閘門可能在新命令執行中打開（0.5.2 起即如此）。human 輸出中的 prompt 樣式行之後停頓超過 Q，或輸出連續超過 C 時，閘門仍可能提早打開（見 `docs/command-completion.md` 的已知限制）。
 
 Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifetime mirror lease，讓 self-test、human activity reprobe 暫緩與 agent interactive arbitration 看見 TCP human；EOF 僅移除該 client lifetime 的鏡像，不清除替換後 owner。鏡像只在內部 LeaseIndex 標記，不產生 `AdmissionFlag::Lease`，因此 handoff 不會只因 TCP console 持續連線而被阻擋。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease；既有 mirror 簿記由同步路徑撤除，raw ownership、admission、suspend／resume、deferred input、回放及 raw／line 輸入路由維持修前 Rust 基線。guard 開放至下一次同步之間，TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。PTY 路徑與 Python 基線語意不變。此鏡像不改變 agent 命令與 human 命令的來源政策：已有 human lease 時，bare `source: "human"` 的預設 line `command.submit` 在執行 gate 回 `SESSION_INTERACTIVE_BUSY` 且零 TX；`file.push`／`file.pull` 仍沿 RPC agent 路徑與既有傳輸 gate 執行。Windows 原生與 Tera Term smoke 不由此 Rust Linux 測試證明。
 
@@ -723,6 +734,14 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
 - **外部改動（issue 272）**：WAL 是 daemon 專有、只往後加的檔案。範圍查詢採用索引時，由讀取端驗證檔案身分、長度、第一列、索引指到的那一列（列首、能解析、seq 相同）與記錄長度之前 64 bytes 的尾端；任何一項不符就放棄索引、從檔頭掃描，直到下一個新檔。寫入端另以每次寫入前既有的路徑 `stat` 比對長度，不符即放棄索引。因此外部刪除、改名、整檔替換、截斷，以及截斷後又長回（下列限制的情形除外），結果都與 0.5.2 相同。
   - **限制**：外部以同一個 inode 原地改寫中間的列，而長度、第一列、索引指到的列與尾端都不變時，不保證察覺，範圍查詢可能漏掉被改寫的列。外部截斷後長回到**恰好原長度**、第一列與索引指到的列也相同，且寫入端在下一次採用索引的範圍查詢之前又追加了記錄，同樣不保證察覺：記住的尾端已換成新追加的內容。寫入路徑不為此增加任何系統呼叫；需要確認時，直接讀 WAL 檔或重啟 daemon（啟動會重新掃描整檔）。
 
+- **檔案權限（Rust 0.5.3 起，BC-49，issue 444）**：WAL 會記錄 console 上送出的所有位元組（含人在登入提示輸入的密碼），所以 `raw.wal.ndjson`、`raw.mirror.log` 與輪替後的新檔只有擁有者可讀寫：POSIX 為 `0600`（建檔時直接以 `0600` 建立，不受 umask 與目錄預設 ACL 影響，建檔與收緊之間沒有空窗）；Windows 為受保護的 DACL（建檔當下套用），只含目前使用者、`SYSTEM`、`Administrators`。**其他帳號不能再直接讀 WAL**，需要時請用 `serialwrap wal export`（由 daemon 代為讀取）。
+  - **既有檔案**：daemon 開檔時就地收緊（同一個 fd／handle，內容與 inode 不變）；此前輪替出去的歸檔檔不會被追溯修改。
+  - **收緊失敗**（例如檔案擁有者不是目前使用者、檔案系統不支援）：照常寫入，整個 daemon 生命週期只記一筆 WARNING，WAL 不因此停止記錄。
+  - **非一般檔案（POSIX）**：路徑本身是符號連結、FIFO、目錄時拒絕，走既有的 WAL 開檔失敗處理；WAL 目錄本身是符號連結則照常可用。
+  - **Windows 只有兩級**：先以能收緊權限的存取權開檔；被拒絕時改用 0.5.2 原本的開檔參數照常寫入，並記為收緊失敗。
+  - **已知限制**：升級後尚未追加就執行 `wal reset`，尚未開過寫入 handle 的非空現行檔以原權限歸檔（`wal reset` 與讀取端行為不變）。
+  - **不變**：WAL 格式、輪替、外部刪檔後重建、讀取與 `wal export`、`wal reset` 的行為與錯誤類別不變；收緊只在開檔時做一次，寫入熱路徑不增加系統呼叫。Python 0.4.x 不改（維持 `0666` 扣 umask）。
+
 ### 10.2 Mirror
 
 檔案：
@@ -758,6 +777,20 @@ Agent 可透過 `session.log_start` / `session.log_stop` 對特定 session 啟�
 line mode 的 `stdout` 會剝掉命令本身的回顯。回顯打到終端寬度（serial console 常見 80 欄）時 shell 會把它折成多行（BusyBox ash 插入 `\r\r\n`、bash readline 補 `" \r"`），此時把開頭幾行接回，只接受「命令原文加上折行插入的字元」：命令本身的每個字元（含空白）都必須依序出現，只有換行或多出的一個空白可以跳過，插入點彼此至少相隔 20 個字元，回顯須從第一行開始（容許前面殘留 prompt）並結束在行尾；單行回顯已剝掉時不再重複比對。因此 echo 關閉時，輸出剛好等於命令去掉空白（例如 `cat file` 印出 `catfile`）不會被誤當回顯。
 
 background mode 的 `command.result_tail` 在 capture 尚未建立時，會回傳 `from_seq=0, last_seq=0` sentinel（詳見 6.2 fallback 說明）。
+
+#### 10.3.1 background capture 與大輸出的落地檔（Rust 0.5.3 起）
+
+background capture 的每段 RX，以及完成命令超過門檻的 `stdout`，改放 daemon 自己的落地檔；記憶體只留索引（每段的檔案、位置、bytes 與字元數）、計數與尚未寫出的段。讀取端（`command.result_tail`、`command.get`、`result.tail`）的回應與修正前逐位元組相同：cursor、`dropped_chunks`、`lost`、上限、截斷、多位元組字元與換行完全照舊，只換存放位置。Python 0.4.x 不變（全放記憶體）。
+
+- **位置**：`<state_dir>/spool/`（`SERIALWRAP_STATE_DIR`；預設 `~/.local/state/serialwrap/spool/`）。WAL 目錄改放別處時（`SERIALWRAP_WAL_DIR` 或 `wal_dir`）改為 `<wal_dir>/spool/`：落地內容和 WAL 同源，不會多寫到 WAL 所在以外的磁碟。不放 `/run`、`/tmp`（可能是 tmpfs，等於仍佔記憶體）。目錄 0700、檔案 0600（Windows：每個落地檔建立當下即為只含目前使用者、SYSTEM、Administrators 的受保護 DACL，不繼承父目錄；目錄本身沿用父目錄的 ACL）；目錄已存在而權限較寬時收緊為 0700；目錄本身是符號連結、不是目錄或不屬於本人時拒用（全部留記憶體並記一次 WARNING）。所有檔案操作都相對於開啟後的目錄 handle、不跟隨符號連結、建檔一律 `O_EXCL`（Windows 為 `CREATE_NEW` 並拒絕 reparse point）。
+- **檔名**：`swsp-<實例 hex>-<c|o><序號 hex>.spool`（`c`＝capture 的段，約 1 MiB 換一個檔；`o`＝一筆命令輸出）。同一實例的序號只增不減，前後實例的實例標記不同，檔名不重用。
+- **門檻**：`stdout` 為字串且 UTF-8 超過 1024 bytes 才落地；等於或小於者、非字串者照舊放記憶體。
+- **目錄鎖**：目錄內 `lock` 檔的非阻塞獨占鎖（POSIX `flock`、Windows `LockFileEx`）。拿不到鎖（另一個 daemon 共用同一個 state 目錄）就不寫、不清、不刪，本 daemon 的內容全部留記憶體，並記一次 WARNING。daemon 停止時清完落地檔即交出目錄鎖（不等行程結束），交出後不再建立、刪除或列出目錄內的檔案。
+- **寫入**：只在一條寫入執行緒上做（建檔、寫入、刪檔），有工作才建立、閒置 10 秒收回並關閉所有 handle。RX reader 與 session actor 只把內容放進記憶體並排工作，不碰檔案；慢磁碟時來不及寫的內容留在記憶體，仍受 capture 原本的環形上限約束（被丟掉的段不再寫出），寫入執行緒一次只多留住一段正在寫的內容。不做 fsync（daemon 停止即刪除，不需跨重啟保存）。內容搬到檔案後釋放的記憶體，glibc 通常留在 arena 內：寫入執行緒在佇列清空、且上次整理後搬出至少 1 MiB 時（兩次至少隔 1 秒），以及閒置收回前（有搬出內容時），以 `malloc_trim(0)` 把空頁還給系統（其他平台不做事）。
+- **寫入失敗**：磁碟滿、目錄不可寫、寫到一半失敗時，該份 capture 之後全留記憶體（上限不變），已寫出的段照舊從檔案讀；每份 capture 只記一次 WARNING，命令輸出連續失敗只記一次（成功一次後重新計）。
+- **讀取失敗**：`command.result_tail` 與 `command.get` 回 RPC 例外（framing 的 `EXCEPTION`，訊息含 OS 錯誤），不回 `ok:true` 加空內容。
+- **刪除（保留方式）**：落地檔的最後一個參考消失時刪除——capture 的環形上限丟掉整個檔的段、capture 被全域上限（64 份）淘汰或 session 結束、命令紀錄被 512 筆上限淘汰；daemon 停止時（WAL 收尾之後、釋放實例鎖之前）刪除目錄內全部落地檔；被強制終止留下的檔由下一次啟動（取得目錄鎖之後、任何 attach 之前）清掉；下一次啟動的是不含落地檔的舊版（0.5.2 以前或 Python）或改用別的 state 目錄時，殘留檔不會自動清掉。`wal reset` 與 `session clear` 不刪：修正前這兩個時點也不清 capture，`command.result_tail` 照舊讀得到。清理只刪目錄內**名稱完全符合上述規則、屬於本人的一般檔案**；其他名稱、目錄、符號連結與別人的檔案一律不動。Windows 上刪檔前一律先關閉寫入 handle；刪不掉（例如被其他程式開著）時於寫入執行緒閒置時重試一次，仍失敗者記 WARNING，留待停止或下次啟動再清。
+- **敏感內容**：落地檔只含 capture 的段與 `stdout` 本身——兩者都來自已遮蔽的 RX（與 WAL 相同的密碼回顯遮蔽），沒有中繼資料或其他來源，不會出現 WAL 以外的內容。
 
 ### 10.6 daemon 控制平面記錄（issue 171）
 

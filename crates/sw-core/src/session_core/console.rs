@@ -639,7 +639,8 @@ impl SessionCore {
                 self.orphan_lines.push(line);
                 continue;
             }
-            let flushed = self.deps.registry.get(&line.cmd_id).is_some_and(|record| {
+            // 只看狀態欄：用 `get_meta`，不在 actor 上讀落地的 stdout（D2）。
+            let flushed = self.deps.registry.get_meta(&line.cmd_id).is_some_and(|record| {
                 record
                     .get("error_code")
                     .and_then(PyValue::as_str)
@@ -1556,6 +1557,12 @@ impl SessionCore {
             self.warn_drop(client_id, "unknown_client", input_epoch, bytes.len(), &mut fx);
             return fx;
         }
+        if self.released_input_gate != ReleasedInputGate::Off {
+            // issue 329（BC-39 L3）：RELEASED 期間（含收回後、hub 屏障之前）的輸入一律丟棄，每段各記一筆（BC-28），
+            // 不進 deferred、line editor 或 lane，收回後不補送。
+            self.record_released_input_drop(client_id, lifetime, input_epoch, bytes.len(), &mut fx);
+            return fx;
+        }
         if self.deps.fence.with(|f| f.active_epoch.is_none()) {
             // SC-31(a)
             self.warn_drop(client_id, "no_active_epoch", input_epoch, bytes.len(), &mut fx);
@@ -2001,6 +2008,10 @@ impl SessionCore {
         self.human.remove_console(client_id);
         self.prune_tcp_mirror_revocations();
         self.sync_tcp_console_lease(self.now_cache);
+        if self.released_input_gate != ReleasedInputGate::Off {
+            // issue 329（BC-39 L6）：沒有 bridge 時 vtty 跟著保留的 primary。
+            self.recompute_vtty_cache();
+        }
         fx
     }
 
@@ -2037,6 +2048,10 @@ impl SessionCore {
             // 07 Task 9 Step 3.4：先 reap（Python `reap_stale_consoles`，#76），再做 Task 7 的 peer grace 與 self-heal。
             if let Some(held) = scan.held.as_ref() {
                 self.reap_stale_consoles(held, now, &mut fx);
+            }
+            if self.released_input_gate != ReleasedInputGate::Off {
+                // issue 329（BC-39 L6）：RELEASED 期間回收後 vtty 跟著剩下的保留者。
+                self.recompute_vtty_cache();
             }
             self.after_console_scan(now);
         }
@@ -2191,8 +2206,15 @@ impl SessionCore {
 
     /// P6 Task 9 步驟 5：登記哨兵 primary（`label="primary"`、`internal=true`），`session.vtty_path = bridge.vtty_path`；
     /// 已有保留 console 時（Python 沿用 preserved）丟棄預建 PTY。
-    pub(super) fn register_sentinel(&mut self, pty: PtyInfo, now: Mono) -> Vec<Effect> {
-        if !self.human.consoles.is_empty() {
+    ///
+    /// issue 329（審查 V053-fbf0baa-1）：`release_reclaim` 為 release 收回（`reclaim_released_consoles` 之後仍有保留者）。
+    /// 丟棄的前提是保留者裡有 internal 哨兵（哨兵跟著任一保留者一起保留）；哨兵在 release 之前已被 `console-detach` 移除時不成立，
+    /// 此時新哨兵照常登記為 internal，排在保留者之後並接手 primary 與 vtty，與 release 前的組成相同（哨兵 primary、保留者
+    /// 不是）：primary 不會被當成過期 console 清掉，保留者不論怎麼離開 vtty 都有效（審查 V053-145f59a-1、-2）。
+    /// clear／recover 的路徑不變。
+    pub(super) fn register_sentinel(&mut self, pty: PtyInfo, release_reclaim: bool, now: Mono) -> Vec<Effect> {
+        let keeps_internal = self.human.consoles.values().any(|c| c.internal);
+        if !self.human.consoles.is_empty() && (!release_reclaim || keeps_internal) {
             return vec![Effect::ConsoleDiscard { token: pty.token }];
         }
         let lifetime = self.human.alloc_lifetime();
@@ -2222,8 +2244,153 @@ impl SessionCore {
         }]
     }
 
-    /// drain Phase 1 差量（增補 #11）：回放撤銷、BC-02 失效、ownership 重設、retained human、Release 關閉全部 console。
-    pub(super) fn human_phase1(&mut self, kind: &StopKind, fx: &mut Vec<Effect>) {
+    /// issue 329（BC-39 L1）：release 時保留的 console。只限 PTY（TCP、com0com 照舊關閉）；外部有人開著（`peer_present`，
+    /// 最近一次掃描；從未掃描或掃描失敗視為有人），或非 internal 且仍在 `STALE_CONSOLE_GRACE_S` 內（剛 attach、掃描還
+    /// 看不到 holder）。只要有任何一個這樣的 console，沒人開著的 internal 哨兵也一起保留：`serialwrap-minicom` 開的是自己
+    /// attach 的 console，哨兵才是 `session list` 的 vtty，一起保留 vtty 才會與 release 前相同（審查 V053-145f59a-1、-2）。
+    /// 都沒有人開著時全部關閉，與今天相同。已在延後移除中的不保留。回傳順序與 `consoles` 相同。
+    pub(super) fn release_retain_set(&self, now: Mono) -> Vec<String> {
+        let grace = super::lease_p6::secs_to_ns(sw_proto::constants::STALE_CONSOLE_GRACE_S);
+        let candidates: Vec<&ConsoleRecord> = self
+            .human
+            .consoles
+            .values()
+            .filter(|c| c.kind == ConsoleTransportKind::Pty)
+            .filter(|c| !self.is_console_removal_pending(&c.client_id))
+            .collect();
+        let in_use = |c: &ConsoleRecord| {
+            self.human.peer_present.get(&c.client_id).copied().unwrap_or(true)
+                || (!c.internal && now.saturating_sub(c.attached_at) < grace)
+        };
+        if !candidates.iter().any(|c| in_use(c)) {
+            return Vec::new();
+        }
+        candidates
+            .into_iter()
+            .filter(|c| c.internal || in_use(c))
+            .map(|c| c.client_id.clone())
+            .collect()
+    }
+
+    /// issue 329（BC-39 L3）：RELEASED 期間（含收回後、屏障之前）丟棄的一段 console 輸入：一筆 WARNING 與一筆
+    /// `console_input_rejected`（reason=release，`items=1`，不含內容；不受 D-19 限速）。
+    fn record_released_input_drop(
+        &mut self,
+        client_id: &str,
+        lifetime: u64,
+        input_epoch: u64,
+        bytes: usize,
+        fx: &mut Vec<Effect>,
+    ) {
+        let drop = OrphanDrop {
+            client_id: client_id.to_string(),
+            client_lifetime: lifetime,
+            input_epoch,
+            bytes,
+        };
+        self.record_orphan_drop(&drop, InvalidateReason::Release.as_str(), fx);
+    }
+
+    /// issue 329（BC-39 L3）：進入 RELEASED 時對保留的 console 各送一行說明（誰、原因、收回前輸入不會送出）。
+    pub(super) fn notify_released_consoles(&mut self) {
+        if self.released_input_gate != ReleasedInputGate::Released {
+            return;
+        }
+        let source = notice_field(self.released_by.as_deref().unwrap_or("-"));
+        let reason = match &self.released_reason {
+            PyValue::Null => "-".to_string(),
+            PyValue::Str(s) => notice_field(s),
+            other => notice_field(&sw_proto::pyjson::dumps(other, &sw_proto::pyjson::RPC_WIRE)),
+        };
+        let line = format!(
+            "\r\n[serialwrap] {} 已由 {source} 釋出（原因：{reason}）。收回前在此輸入的內容不會送出。\r\n",
+            self.profile.com
+        );
+        self.push_console_notice(&line);
+    }
+
+    /// 每個 console 一份 Display（塞住的 console 照 ring 規則丟最舊，不阻塞、不關閉 console）。
+    fn push_console_notice(&mut self, line: &str) {
+        let cids: Vec<String> = self.human.consoles.keys().cloned().collect();
+        for client_id in cids {
+            self.fx_buf.push(Effect::ConsoleOut {
+                client_id,
+                item: OutItem::Display {
+                    bytes: line.as_bytes().to_vec(),
+                    iac_escaped: false,
+                },
+            });
+        }
+    }
+
+    /// issue 329（BC-39 L4、L6）：新 bridge 接上時處理 release 保留的 console。依最新持有者判定（`release_retain_set`）
+    /// 關閉已沒人開著的；全部關閉時行為與沒有保留時相同（新哨兵照常登記）。仍有保留時請 hub 讀完收回前的輸入並送回屏障，
+    /// 屏障到達前輸入照樣丟棄。保留者含 internal 哨兵時沿用它的 primary 與 vtty，新哨兵由 `register_sentinel` 丟棄；
+    /// 不含時（release 前已被 `console-detach` 移除）新哨兵照常登記並接手 primary 與 vtty（審查 V053-fbf0baa-1、V053-145f59a-1、-2）。
+    pub(super) fn reclaim_released_consoles(&mut self, now: Mono) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        if self.released_input_gate != ReleasedInputGate::Released {
+            return fx;
+        }
+        let keep = self.release_retain_set(now);
+        let closed: Vec<String> = self
+            .human
+            .consoles
+            .keys()
+            .filter(|cid| !keep.contains(cid))
+            .cloned()
+            .collect();
+        for client_id in closed {
+            let removed = self.human.lane.remove_client(&client_id);
+            self.settle_removed_replays(&removed);
+            self.human.remove_console(&client_id);
+            fx.push(Effect::ConsoleClose { client_id });
+        }
+        if self.retained_human.as_ref().is_some_and(|(owner, ..)| {
+            !owner
+                .strip_prefix("human:")
+                .is_some_and(|cid| self.human.consoles.contains_key(cid))
+        }) {
+            self.retained_human = None;
+        }
+        if self.human.consoles.is_empty() {
+            self.released_input_gate = ReleasedInputGate::Off;
+            self.human.vtty_cache = None;
+            return fx;
+        }
+        self.last_input_barrier = self.last_input_barrier.saturating_add(1);
+        let token = self.last_input_barrier;
+        self.released_input_gate = ReleasedInputGate::AwaitBarrier(token);
+        self.recompute_vtty_cache();
+        fx.push(Effect::ConsoleInputBarrier { token });
+        fx
+    }
+
+    /// issue 329（BC-39 L3）：`DataEvent::ConsoleInputBarrier`。hub 讀到的收回前輸入各記一筆；token 為目前等待者時解除閘門，
+    /// 並對 console 顯示一行已收回。
+    pub(super) fn console_input_barrier(
+        &mut self,
+        token: u64,
+        dropped: Vec<crate::mailbox::BarrierDrop>,
+    ) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        for d in dropped {
+            self.record_released_input_drop(&d.client_id, d.client_lifetime, d.input_epoch, d.bytes, &mut fx);
+        }
+        if self.released_input_gate == ReleasedInputGate::AwaitBarrier(token) {
+            self.released_input_gate = ReleasedInputGate::Off;
+            let line = format!(
+                "\r\n[serialwrap] {} 已收回，此 console 恢復輸入。\r\n",
+                self.profile.com
+            );
+            self.push_console_notice(&line);
+        }
+        fx
+    }
+
+    /// drain Phase 1 差量（增補 #11）：回放撤銷、BC-02 失效、ownership 重設、retained human、Release 關閉 console
+    /// （issue 329：外部仍開著的 PTY console 保留，見 [`Self::release_retain_set`]）。
+    pub(super) fn human_phase1(&mut self, kind: &StopKind, now: Mono, fx: &mut Vec<Effect>) {
         self.deps.fence.with(|f| f.login_probe_guard = None);
         self.revoke_replay();
         self.deps.fence.with(|f| f.replay_auth = None);
@@ -2263,15 +2430,65 @@ impl SessionCore {
         self.human.ownership.reset_for_stop();
         self.after_owner_change(before);
         if *kind == StopKind::Release {
-            // 一律送出（含 core 尚無 console 時）：hub 可能已 accept、事件仍在途（sol 補審 High #2）。
-            fx.push(Effect::ConsoleCloseAll);
-            self.human.close_gen += 1;
-            self.human.consoles.clear();
-            self.pending_console_removals.clear();
-            self.prune_tcp_mirror_revocations();
-            self.human.peer_present.clear();
-            self.human.primary_client_id = None;
-            self.retained_human = None;
+            // issue 329：保留判定在 release 受理時算一次（回覆的 closed／retained 與此處一致）；已 RELEASED 再 release
+            // 等沒有預先判定的路徑於此判定。
+            let keep = self
+                .release_keep
+                .take()
+                .unwrap_or_else(|| self.release_retain_set(now));
+            if keep.is_empty() {
+                // 一律送出（含 core 尚無 console 時）：hub 可能已 accept、事件仍在途（sol 補審 High #2）。
+                fx.push(Effect::ConsoleCloseAll);
+                self.human.close_gen += 1;
+                self.human.consoles.clear();
+                self.pending_console_removals.clear();
+                self.prune_tcp_mirror_revocations();
+                self.human.peer_present.clear();
+                self.human.primary_client_id = None;
+                self.retained_human = None;
+            } else {
+                // 其餘 console 與已 accept、尚未登記的連線照樣撤銷（close 世代照常遞增）；保留者的 fd、路徑、client id、
+                // label、順序不變，primary 不在保留之列時轉給第一個保留者（`remove_console`）。
+                self.released_input_gate = ReleasedInputGate::Released;
+                fx.push(Effect::ConsoleCloseAllExcept { keep: keep.clone() });
+                self.human.close_gen += 1;
+                let closed: Vec<String> = self
+                    .human
+                    .consoles
+                    .keys()
+                    .filter(|cid| !keep.contains(cid))
+                    .cloned()
+                    .collect();
+                for cid in closed {
+                    self.human.remove_console(&cid);
+                }
+                self.pending_console_removals.clear();
+                self.prune_tcp_mirror_revocations();
+                self.human.peer_present.retain(|cid, _| keep.contains(cid));
+                // DF-20：舊 lease 已於上方失效；owner 的 console 有保留時，收回後以新 id 重建（`restore_retained_human`）。
+                let owner_kept = self.retained_human.as_ref().is_some_and(|(owner, _, tcp)| {
+                    tcp.is_none()
+                        && owner
+                            .strip_prefix("human:")
+                            .is_some_and(|cid| keep.iter().any(|k| k == cid))
+                });
+                if !owner_kept {
+                    self.retained_human = None;
+                }
+                // L3：保留者 line editor 裡的半行收回後不得送出，丟棄並記錄。
+                let epoch = self.generations.input_epoch;
+                let mut halves = Vec::new();
+                for rec in self.human.consoles.values_mut() {
+                    let len = rec.line.buffered_len();
+                    if len > 0 {
+                        rec.line = LineEditor::new();
+                        halves.push((rec.client_id.clone(), rec.client_lifetime, len));
+                    }
+                }
+                for (cid, lifetime, len) in halves {
+                    self.record_released_input_drop(&cid, lifetime, epoch, len, fx);
+                }
+            }
         }
         // Python drain：`session.vtty_path = preserved.primary_vtty()`；release 時 console 全關 → None。
         self.human.vtty_cache = self
@@ -2338,4 +2555,27 @@ impl SessionCore {
         let mut fill = |b: &mut [u8]| rng(b);
         uuid4_hex(&mut fill).chars().take(12).collect()
     }
+}
+
+/// issue 329（BC-39 L3）：說明行的 source／reason：去掉 C0、DEL 與 C1 控制字元，超過 `NOTICE_FIELD_MAX_CHARS` 個字元截斷並
+/// 以「…」結尾；清完為空時顯示「-」。
+const NOTICE_FIELD_MAX_CHARS: usize = 64;
+
+pub(crate) fn notice_field(raw: &str) -> String {
+    let clean: Vec<char> = raw
+        .chars()
+        .filter(|c| {
+            let u = *c as u32;
+            !(u < 0x20 || u == 0x7f || (0x80..=0x9f).contains(&u))
+        })
+        .collect();
+    if clean.is_empty() {
+        return "-".to_string();
+    }
+    if clean.len() > NOTICE_FIELD_MAX_CHARS {
+        let mut out: String = clean[..NOTICE_FIELD_MAX_CHARS - 1].iter().collect();
+        out.push('…');
+        return out;
+    }
+    clean.into_iter().collect()
 }

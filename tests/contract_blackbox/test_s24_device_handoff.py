@@ -320,9 +320,16 @@ def test_release_dedupe_concurrent(sw_env, shell_target):
     assert later["ok"] is True and later["already_released"] is True, later
 
 
+@pytest.mark.rust_only
 @pytest.mark.posix_pty
 @pytest.mark.process_rpc
 def test_release_closes_consoles_count(sw_env, shell_target):
+    """`closed_consoles` 只算真的關掉的 console；外部仍開著的 PTY console 保留並計入 `retained_consoles`
+    （Rust 0.5.3 起，BC-39，issue 329）。
+
+    只比 Rust：Python 0.4.x 基線（原 A/B 基準：`closed_consoles`＝進入 release 時 bridge 上的 console 數，含 attach 時
+    建立的 primary）照舊全關（基線不改），與 BC-39 的保留規則不同，兩版無法對照；nodeid 沿用（L1 鎖）。
+    """
     _ready(sw_env, shell_target)
     fds: list[int] = []
     try:
@@ -333,23 +340,23 @@ def test_release_closes_consoles_count(sw_env, shell_target):
             fds.append(fd)
         listing = sw_env.rpc("session.console_list", {"selector": "COM0"})
         labels = sorted(c["label"] for c in listing["consoles"])
-        # Python 基線（A/B 基準）：closed_consoles＝進入 release 時 bridge 上的 console 數，含 attach 時建立的
-        # primary vtty（計畫表寫的 2 未計入 primary，以基線實際行為為準）。
         assert labels == ["c1", "c2", "primary"], listing
         rel = _release(sw_env)
-        assert rel["closed_consoles"] == 3, rel
+        # 測試開著的 c1、c2 保留；有人開著任一個 console 時，沒人開著的 primary（`session list` 的 vtty）一起保留。
+        assert rel["closed_consoles"] == 0, rel
+        assert rel["retained_consoles"] == 3, rel
         assert rel["aborted_cmd"] is False, rel
+        notice = "釋出".encode()
         for fd in fds:
-            ready, _, _ = select.select([fd], [], [], 3.0)
-            assert ready == [fd], "release 後 console PTY 端點應可讀到 EOF／hangup"
-            try:
-                data = os.read(fd, 4096)
-                while data:
-                    ready, _, _ = select.select([fd], [], [], 3.0)
-                    assert ready == [fd], f"console 端點只剩殘留輸出、未見 EOF：{data!r}"
-                    data = os.read(fd, 4096)
-            except OSError as exc:
-                assert exc.errno == errno.EIO, exc
+            data = b""
+            deadline = time.monotonic() + 30.0
+            while notice not in data and time.monotonic() < deadline:
+                ready, _, _ = select.select([fd], [], [], 0.2)
+                if ready:
+                    chunk = os.read(fd, 4096)  # 保留的 console 不得 EOF／EIO（EIO 會直接拋出而失敗）
+                    assert chunk, "保留的 console 端點不得讀到 EOF"
+                    data += chunk
+            assert notice in data, f"保留的 console 應收到釋出說明：{data!r}"
     finally:
         for fd in fds:
             os.close(fd)

@@ -63,11 +63,19 @@ scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite all --dry-run
   - 比對 `runtime_sha256`（固定啟動檔）或 `image_sha256`（Rust、Python 直譯器複本）由受測 bundle 的 manifest 決定，子報告的欄位模式不符即 `FAIL`。
   - 候選必須在 manifest 的 `components.assets.profiles_sha256` 宣告 64 碼小寫十六進位的 profiles 樹摘要：`verify-bundle`、`measure-profiles`、容器分片、`rm-topo` 與彙整任一入口發現缺漏或格式不符一律 `FAIL`，核對時預期值為空也不略過。
   - 實機案例：`p1-con-busy` 送出 `echo …` 加 Enter 後，不讀 WAL、不查 profile，只反覆呼叫 `session interactive-open` 由 daemon 的回覆判定（單一 30 秒截止時間，每次呼叫逾時不超過剩餘時間）：`SESSION_INTERACTIVE_BUSY`＝PASS（回覆處理時須仍在截止時間內，逾期才處理到則 FAIL「human 行沒有結束」）；`SESSION_BUSY`（原因 `human_line_in_flight` 或未附原因）每 0.2 秒再問，到期仍如此＝FAIL「human 行沒有結束」；`ok:true`（agent 搶到操作權）＝FAIL 並收回 lease；其他錯誤碼＝FAIL 並附原始回覆。`p1-ho-cycle` 先證明本次 minicom 持有該 tty（`/proc/<pid>/fd`）才開始交接，`DEVICE_STILL_HELD.pids` 必須與已觀測持有者相符，證明不了就 `FAIL` 並寫明。
-- **容器環境先天不支援的 18 支案例**：
-  - 需要真實核心重開（`boot_id` 改變，C4 禁止假造）或 U-Boot 提示符（11 支）：`f5-deferred-dropped-after-reboot`、F9 重開機 8 支、`p1-rst-reboot`、`p1-rst-bootwindow`。
+- **兩種執行方式的結果一致（`--frontend`，issue 431）**：`--frontend plugin|standalone|both`，預設 `plugin`（既有行為與輸出不變），只有 `standalone`／`both` 需要 `--suite realhw`（其他套件或選不到任何 P0＋P1 非破壞性案例時 exit 2）。
+  ```bash
+  # 同一個容器、同一組假板與設定下，plugin 與 `python3 -m realhw` 各跑一次 P0＋P1 非破壞性案例並逐案比對
+  scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite realhw --frontend both --out <報告目錄>
+  ```
+  - **執行方式**：`both` 先以 `testpilot run serialwrap_reliability` 跑 P0＋P1 非破壞性案例，接著整組換新（停 daemon 與假板、清空 daemon 狀態／WAL／執行目錄與兩板家目錄（刪不乾淨即視為未恢復）、以 plugin 同一個 `TMUX_TMPDIR` 掃除殘留 tmux 並再列舉確認、確認 bench 鎖已放開，再以同一份設定檔重啟）並核對 session 與設定檔指紋與基準相同，才以 `python3 -m realhw --tier p0,p1 --config <同一份 testbed 導出的 JSON>` 跑同一批案例；其餘（破壞性等）案例在第二次換新後仍由 plugin 執行，每案在總報表恰一列。做不到相同起點就不比對、整體 `FAIL`；`python3 -m realhw` 的結束碼須與逐列結果相符（0＝無 `FAIL`、1＝有 `FAIL`），非零而逐列無 `FAIL`、或被訊號終止，一律整體 `FAIL`（報告 JSON 保留作診斷）。`standalone` 則只讓這批案例走 `python3 -m realhw`。
+  - **比對規則**：逐案比對 `verdict`、`category`、`reason_code`；不一致、少一案、多一案、重複列、兩邊受測 daemon 版本或身分不同，都使整體 `FAIL`，報告「雙前端一致性」段列出兩邊的值。兩邊都是環境不支援視為一致並列出數量；容器本來就不執行的環境不支援案例兩邊套用同一條規則。相依與略過規則兩邊相同，差異一律照實列出，不改案例、不放寬判定。
+  - **結果位置**：`testpilot-report.json` 的 `frontend`（含逐案兩邊的值與起點核對）與 `testpilot-report.md`；兩邊原始報告在 `<報告目錄>/raw-realhw/realhw-frontend-plugin/` 與 `realhw-frontend-standalone/`。`both` 約多一倍 P0＋P1 的執行時間，單片仍須在 20 分鐘上限內。
+- **容器環境先天不支援的 20 支案例**：
+  - 需要真實核心重開（`boot_id` 改變，C4 禁止假造）或 U-Boot 提示符（13 支）：`f5-deferred-dropped-after-reboot`、F9 重開機 10 支、`p1-rst-reboot`、`p1-rst-bootwindow`。
   - 需要實體硬體／Windows／舊版 systemd（4 支）：`f4-usb-fast-reattach`（Windows com0com）、`f8-legacy-attached-upgrade`（0.3.x＋真實 `systemd --user`）、`p1-hp-cycle`／`p1-hp-reorder`（USB-UART＋`usbipd`）。
   - 受 `--network none` 與禁掛 `docker.sock` 隔離限制（3 支）：`rm-live-e2e`、`rm-live-orphan`、`rm-live-cycle`。
-  - 上述 18 支之外，其餘 68 支皆於容器內實跑；執行中發生的 `SKIP` 維持 `SKIP（未通過）`，絕不改寫成環境不支援。
+  - 上述 20 支之外，其餘 68 支皆於容器內實跑；執行中發生的 `SKIP` 維持 `SKIP（未通過）`，絕不改寫成環境不支援。
 
 ## testbed 組態
 

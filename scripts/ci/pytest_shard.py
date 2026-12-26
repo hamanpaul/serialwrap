@@ -110,6 +110,7 @@ class ShardPlugin:
         self.assigned: list[str] = []
         self.excluded: list[str] = []
         self.collect_errors: list[dict[str, str]] = []
+        self.collect_skips: list[dict[str, str]] = []
         self.results: list[dict[str, Any]] = []
         self.current: dict[str, Any] | None = None
         self.touched: list[str] = []
@@ -120,6 +121,16 @@ class ShardPlugin:
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         if report.failed:
             self.collect_errors.append({"nodeid": report.nodeid, "message": str(report.longrepr)[-2000:]})
+        elif report.skipped:
+            longrepr = report.longrepr
+            if isinstance(longrepr, tuple) and len(longrepr) >= 3:
+                reason = str(longrepr[2]).strip()
+            else:
+                reason = str(longrepr or "").strip()
+            self.collect_skips.append({
+                "nodeid": report.nodeid.replace("\\", "/"),
+                "reason": (reason or "collection skipped")[-2000:],
+            })
 
     def pytest_deselected(self, items: list[pytest.Item]) -> None:
         if not self.selecting:
@@ -213,6 +224,7 @@ class ShardPlugin:
             "finished": True,
             "exit_status": exit_status,
             "collect_errors": self.collect_errors,
+            "collect_skips": self.collect_skips,
             "excluded": self.excluded,
             "full": self.full,
             "selected": self.selected,

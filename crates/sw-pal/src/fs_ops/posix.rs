@@ -92,6 +92,10 @@ impl FsRead for NativeFsOps {
 }
 
 impl FsOps for NativeFsOps {
+    fn spools_to_disk(&self) -> bool {
+        true
+    }
+
     fn atomic_write(&self, p: &Path, data: &[u8], mode: Option<u32>) -> PalResult<()> {
         let parent = parent_dir(p);
         let (mut file, temp_path) = create_temp_file(p)?;
@@ -302,6 +306,35 @@ fn open_append_private_with<F>(
 where
     F: FnOnce(&File, u32) -> PalResult<()>,
 {
+    let (file, size) = open_private_file(p, mode, tighten, |e, p| match e.raw_os_error() {
+        Some(libc::ELOOP) | Some(libc::EISDIR) | Some(libc::ENXIO) => {
+            PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案")
+        }
+        _ => crate::fs_ops::with_filename(posix_io_error(e), p),
+    })?;
+    Ok((
+        Box::new(crate::fs_ops::StdAppendFile {
+            file,
+            map: posix_io_error,
+        }),
+        size,
+    ))
+}
+
+/// 私有附加開檔：log 檔（收緊失敗即拒絕）與 WAL／mirror（issue 444，收緊失敗由呼叫端決定如何處理）共用。
+///
+/// `map_open` 把所有開檔錯誤轉成 `PalError`：log 檔的型別拒絕（符號連結、目錄等）回不帶檔名的「不是一般檔案」，其他開檔
+/// 錯誤附 Python 風格檔名；WAL 維持 0.5.2 既有的 `posix_io_error`（保留 errno，例如目錄為 21）。
+pub(crate) fn open_private_file<F, M>(
+    p: &Path,
+    mode: u32,
+    tighten: F,
+    map_open: M,
+) -> PalResult<(File, u64)>
+where
+    F: FnOnce(&File, u32) -> PalResult<()>,
+    M: FnOnce(io::Error, &Path) -> PalError,
+{
     let requested = mode & 0o7777;
     // 單一步驟 O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK：
     // - 不存在時直接以 requested 建立，建檔與權限間無空檔；
@@ -313,12 +346,7 @@ where
         .mode(requested)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(p)
-        .map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP) | Some(libc::EISDIR) | Some(libc::ENXIO) => {
-                PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案")
-            }
-            _ => crate::fs_ops::with_filename(posix_io_error(e), p),
-        })?;
+        .map_err(|e| map_open(e, p))?;
     let meta = file.metadata().map_err(posix_io_error)?;
     if !meta.file_type().is_file() {
         return Err(PalError::plain(PalErrorKind::InvalidInput, "不是一般檔案"));
@@ -334,18 +362,11 @@ where
             libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK)
         };
     }
-    let size = meta.len();
-    Ok((
-        Box::new(crate::fs_ops::StdAppendFile {
-            file,
-            map: posix_io_error,
-        }),
-        size,
-    ))
+    Ok((file, meta.len()))
 }
 
 /// 在同一個已開啟 fd 上收緊模式為 `requested`（0600），於 Linux 並移除繼承或既有的延伸 `system.posix_acl_access`。
-fn tighten_private_fd(file: &File, requested: u32) -> PalResult<()> {
+pub(crate) fn tighten_private_fd(file: &File, requested: u32) -> PalResult<()> {
     file.set_permissions(fs::Permissions::from_mode(requested))
         .map_err(posix_io_error)?;
     #[cfg(target_os = "linux")]

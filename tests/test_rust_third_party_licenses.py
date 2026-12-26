@@ -238,3 +238,60 @@ def test_bundle_scripts_check_before_touching_the_output():
     assert re.search(r"if \(\$PrebuiltBinDir\) \{ \$licenseArgs \+= '--lock-only' \}", windows)
     copy = windows.index("'packaging\\third-party\\THIRD-PARTY-LICENSES-windows.txt'")
     assert check < copy < windows.index("'manifest', '--version-dir'")
+
+
+@pytest.mark.parametrize(
+    ("platform", "targets", "binaries"),
+    [
+        ("linux", ("x86_64-unknown-linux-gnu",), {"sw-cli": "serialwrap", "sw-daemon": "serialwrapd"}),
+        (
+            "windows",
+            ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"),
+            {"sw-cli": "serialwrap.exe", "sw-daemon": "serialwrapd.exe", "sw-com0com-helper": "sw-com0com-helper.exe"},
+        ),
+    ],
+)
+def test_g8_binary_attribution_matches_independent_cargo_tree_per_binary(platform, targets, binaries):
+    """G8／FR-proto-09：以獨立的單一執行檔 cargo tree 核對每個外部套件的「用於」歸屬，不得因合併 feature 錯標 sw-cli。"""
+    module = _load()
+    external = set(module.locked_packages(ROOT))
+    expected_by_pkg: dict[tuple[str, str], set[str]] = {}
+    line_re = re.compile(r"^(?P<name>[A-Za-z_][\w-]*) v(?P<version>\S+)(?: .*)?$")
+    for target in targets:
+        for crate, binary_name in binaries.items():
+            done = subprocess.run(
+                [
+                    "cargo", "tree", "--offline", "--locked", "--target", target, "-p", crate,
+                    "--edges", "normal,no-proc-macro", "--prefix", "none", "--format", "{p}",
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+                timeout=120,
+            )
+            for raw in done.stdout.splitlines():
+                raw = raw.strip()
+                if not raw:
+                    continue
+                matched = line_re.fullmatch(raw)
+                assert matched is not None, f"無法解析 cargo tree 行：{raw!r}"
+                key = (matched.group("name"), matched.group("version"))
+                if key in external:
+                    expected_by_pkg.setdefault(key, set()).add(binary_name)
+
+    actual_by_pkg: dict[tuple[str, str], set[str]] = {}
+    for key, entry in _listed(platform).items():
+        used_match = re.search(r"^  用於：(.+)$", entry, re.M)
+        assert used_match is not None, f"{key} 缺少「用於」列"
+        actual_by_pkg[key] = set(used_match.group(1).split("、"))
+
+    assert actual_by_pkg == expected_by_pkg
+    daemon_bin = binaries["sw-daemon"]
+    cli_bin = binaries["sw-cli"]
+    for daemon_only in ("aho-corasick", "memchr"):
+        matches = {k: v for k, v in actual_by_pkg.items() if k[0] == daemon_only}
+        assert matches, f"預期 {daemon_only} 在清單內"
+        for pkg_key, owners in matches.items():
+            assert owners == {daemon_bin}, f"{pkg_key} 不應標給 {cli_bin}：{owners}"

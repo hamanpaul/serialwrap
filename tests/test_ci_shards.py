@@ -865,3 +865,143 @@ def test_committed_weight_files_are_mostly_current():
         gone = [f for f in weights.files if not (ROOT / f).is_file()]
         assert len(gone) * 4 <= len(weights.files), f"{env} 權重檔有 {len(gone)} 個檔案已不存在，請依 shard_tests.py 的說明重產"
         assert all(re.fullmatch(r"tests/[^\\]+\.py", f) for f in weights.files)
+
+
+# ---------------------------------------------------------------- 8. G6：--forbid-skips 涵蓋收集階段整檔跳過
+
+
+@pytest.mark.process_rpc
+def test_g6_forbid_skips_rejects_unlisted_module_importorskip_and_preserves_normal_policy(tmp_path):
+    """G6(a)(c)：模組層 importorskip 在 --forbid-skips 下必須失敗並寫出模組與原因；一般批次（無 --forbid-skips）照常通過。"""
+    root = _project(
+        tmp_path,
+        {
+            "tests/test_alpha.py": "def test_ok():\n    assert True\n",
+            "tests/test_opt_dep.py": (
+                "import pytest\n"
+                "pytest.importorskip('no_such_dep_for_g6_test')\n"
+                "def test_never_collected():\n"
+                "    pass\n"
+            ),
+        },
+    )
+    for index in (1, 2):
+        run = _run_shard(root, index, 2)
+        assert run.returncode == 0, run.stdout + run.stderr
+
+    # 報告必須記錄收集階段跳過的模組與原因。
+    doc = json.loads((root / "out" / "linux-shard-1" / "shard.json").read_text(encoding="utf-8"))
+    assert doc.get("collect_skips") == [
+        {"nodeid": "tests/test_opt_dep.py", "reason": doc["collect_skips"][0]["reason"]}
+    ]
+    assert "no_such_dep_for_g6_test" in doc["collect_skips"][0]["reason"]
+
+    # G6(a)：--forbid-skips 必須拒絕未列入排除清單的整檔跳過，並寫出模組與原因。
+    strict = _verify_cli(root, 2, "--forbid-skips")
+    assert strict.returncode == 1, strict.stdout + strict.stderr
+    assert "tests/test_opt_dep.py" in strict.stdout and "no_such_dep_for_g6_test" in strict.stdout
+
+    # G6(c)：一般 pytest 批次（不帶 --forbid-skips）政策不變，照常通過。
+    normal = _verify_cli(root, 2)
+    assert normal.returncode == 0, normal.stdout + normal.stderr
+
+
+@pytest.mark.process_rpc
+def test_g6_forbid_skips_allows_listed_module_and_rejects_item_or_stale_hiding(tmp_path):
+    """G6(b)：已列入排除清單的模組級收集跳過可通過；只列測試項目或留過期模組項目皆不可藏匿跳過。"""
+    root = _project(
+        tmp_path,
+        {
+            "tests/test_alpha.py": "def test_ok():\n    assert True\n",
+            "tests/test_opt_dep.py": (
+                "import pytest\n"
+                "pytest.importorskip('no_such_dep_for_g6_listed')\n"
+                "def test_never_collected():\n"
+                "    pass\n"
+            ),
+        },
+    )
+    for index in (1, 2):
+        run = _run_shard(root, index, 2)
+        assert run.returncode == 0, run.stdout + run.stderr
+
+    excl_path = root / "excluded.json"
+
+    def run_strict(entries: dict[str, str]) -> subprocess.CompletedProcess:
+        excl_path.write_text(
+            json.dumps({"schema": "ci-exclusions.v1", "tests": dict(sorted(entries.items()))}),
+            encoding="utf-8",
+        )
+        return _verify_cli(root, 2, "--forbid-skips", excluded_args=["--expect-excluded-file", str(excl_path)])
+
+    # G6(b)：明確將模組列入排除清單並附理由 -> 通過。
+    listed_ok = run_strict({
+        "tests/test_beta.py::test_excluded": "示範排除項目",
+        "tests/test_opt_dep.py": "此環境刻意不裝選用依賴",
+    })
+    assert listed_ok.returncode == 0, listed_ok.stdout + listed_ok.stderr
+
+    # 不可藉排除單一測試項目藏匿整檔跳過。
+    item_only = run_strict({
+        "tests/test_beta.py::test_excluded": "示範排除項目",
+        "tests/test_opt_dep.py::test_never_collected": "只排除一支不代表整個模組可跳過",
+    })
+    assert item_only.returncode == 1 and "tests/test_opt_dep.py" in item_only.stdout
+
+    # 不可預留未實際跳過的模組在排除清單內。
+    stale_mod = run_strict({
+        "tests/test_beta.py::test_excluded": "示範排除項目",
+        "tests/test_opt_dep.py": "此環境刻意不裝選用依賴",
+        "tests/test_gamma.py": "這個模組其實有跑，不應留在排除清單",
+    })
+    assert stale_mod.returncode == 1 and "tests/test_gamma.py" in stale_mod.stdout
+
+
+@pytest.mark.memory_only
+def test_g6_forbid_skips_rejects_junit_collection_skip_even_without_shard_field(tmp_path):
+    """FR-proto-06 探針：即使 shard.json 未記 collect_skips，junit 出現 classname='' 的收集跳過在 forbid_skips=True 時也必須失敗。"""
+    base = _write(tmp_path, _shard_docs())
+    junit = base / "linux-shard-1" / "junit.xml"
+    tree = ET.fromstring(junit.read_bytes())
+    case = ET.SubElement(tree[0], "testcase", classname="", name="tests.test_opt_probe", time="0")
+    skip_el = ET.SubElement(case, "skipped", message="collection skipped")
+    skip_el.text = "missing optional dependency probe_xyz"
+    junit.write_bytes(ET.tostring(tree))
+
+    # G6(c)：一般批次仍允許。
+    assert st.verify(st.load_shard_inputs(base), _expect(forbid_skips=False)).problems == []
+    # G6(a)：forbid_skips=True 必須失敗並指出模組與原因。
+    problems = st.verify(st.load_shard_inputs(base), _expect(forbid_skips=True)).problems
+    assert problems, "forbid_skips=True 不得放行 junit 收集階段整檔跳過"
+    joined = "\n".join(problems)
+    assert "tests.test_opt_probe" in joined and "probe_xyz" in joined
+
+
+@pytest.mark.memory_only
+def test_g6_cross_shard_collect_skip_comparison_ignores_reason_text_and_is_strict_only(tmp_path):
+    """G6（第 2 輪）：同一個模組在各批的跳過原因文字（依賴路徑等）不同不得誤紅；一般批次不比對收集階段跳過；
+    嚴格模式只以模組集合比對各批，模組不同仍失敗。"""
+    module = "tests/test_optional.py"
+    docs = _shard_docs()
+    for index, doc in enumerate(docs, start=1):
+        doc["collect_skips"] = [{"nodeid": module, "reason": f"missing dep at /runner-{index}/site-packages"}]
+    base = _write(tmp_path, docs)
+    inputs = st.load_shard_inputs(base)
+
+    # 一般批次（舊政策）：不因收集階段跳過的原因文字而失敗。
+    assert st.verify(inputs, _expect(forbid_skips=False)).problems == []
+
+    # 嚴格模式：模組列入排除清單後，各批原因文字不同仍通過。
+    listed = _expect(forbid_skips=True, excluded=(*EXCLUDED, module))
+    assert st.verify(st.load_shard_inputs(base), listed).problems == []
+
+    # 嚴格模式：各批的模組集合不同必須失敗。
+    docs2 = _shard_docs()
+    docs2[0]["collect_skips"] = [{"nodeid": module, "reason": "x"}]
+    for doc in docs2[1:]:
+        doc["collect_skips"] = []
+    problems = st.verify(
+        st.load_shard_inputs(_write(tmp_path / "diff", docs2)),
+        _expect(forbid_skips=True, excluded=(*EXCLUDED, module)),
+    ).problems
+    assert any("收集階段整檔跳過的模組不同" in p for p in problems), problems

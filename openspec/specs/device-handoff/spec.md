@@ -6,22 +6,33 @@
 ## Requirements
 ### Requirement: device.release SHALL clean-slate detach 並標記 RELEASED
 
-`device.release`（RPC）／`serialwrap device release --selector <COM>`（CLI）SHALL 對指定 session 關閉真實 UART FD、以 clean slate 方式拆除所有 console client（不保留、不 stash），並將 session 置於 `RELEASED` 狀態。release SHALL NOT 觸發任何自動 re-attach。release SHALL 記錄 provenance：`released_by`（caller `source`，預設 `"cli"`）、`released_at`（ISO 時間）、`released_reason`（caller `reason`，可為 null）。
+`device.release`（RPC）／`serialwrap device release --selector <COM>`（CLI）SHALL 對指定 session 關閉真實 UART FD、以 clean slate 方式拆除 console client（不 stash），並將 session 置於 `RELEASED` 狀態。release SHALL NOT 觸發任何自動 re-attach。release SHALL 記錄 provenance：`released_by`（caller `source`，預設 `"cli"`）、`released_at`（ISO 時間）、`released_reason`（caller `reason`，可為 null）。
+
+Rust 0.5.3 起（BC-39，issue 329），release SHALL 保留外部程式仍開著的 POSIX PTY console（fd、路徑、client id、label、順序不變；剛 attach、仍在 2 秒 grace 內的，或持有者掃描失敗、不知道有沒有人開著的，視為有人開著），只關閉沒人開著的 console。只要有任一個 console 保留，internal primary console（`session list` 的 vtty）即使沒人開著也 SHALL 一起保留，vtty 不變；Windows 的 TCP console 照舊關閉。保留 console SHALL NOT 延後交出 UART：裝置 fd 的釋放順序、期限與 `released` 的時點不變。有保留時回應 SHALL 多一個選填欄位 `retained_consoles`（保留數），`closed_consoles` 只算真的關掉的；沒有保留時不出現該欄位，回應與修正前逐位元組相同。`RELEASED` 期間，保留的 console SHALL 顯示一行說明（誰、原因、收回前輸入不會送出；source 與 reason 清掉控制字元、長度上限 64 字元），人打的字一律丟棄並依 BC-28 記一筆 `console_input_rejected`（reason=release），收回後 SHALL NOT 補送。release 前的 `interactive_id` 失效（DF-20 不變）。Python 0.4.x 基線照舊關閉所有 console。
 
 #### Scenario: release 一個 attached session
 
-- **WHEN** session 處於 `ATTACHED` 或 `READY`、bridge 存活
+- **WHEN** session 處於 `ATTACHED` 或 `READY`、bridge 存活，且沒有外部程式開著的 console
 - **AND** caller 呼叫 `device.release` 帶 `source="agent:flash"`、`reason="flash CC2674"`
 - **THEN** session.state 變為 `RELEASED`，真實 UART FD 已關閉、bridge 為 None
-- **AND** 所有 console client 被關閉，`retained_consoles` 為 None（不還原）
+- **AND** 所有 console client 被關閉，回應不含 `retained_consoles`
 - **AND** result 含 `released_by="agent:flash"`、`released_at`、`reason="flash CC2674"`
 
 #### Scenario: release 強拆進行中的 foreground 命令與人類 console
 
 - **WHEN** session 有 foreground 命令在跑或有 `human:` interactive lease
 - **AND** caller 呼叫 `device.release`
-- **THEN** clean slate 仍強制執行（FD 關、console 全清）
+- **THEN** clean slate 仍強制執行（FD 關、沒人開著的 console 全清、human lease 失效）
 - **AND** result 透明回報拆除內容（如 `closed_consoles` 數量、是否 `aborted_cmd`）
+
+#### Scenario: release 保留人開著的 PTY console（Rust 0.5.3 起，BC-39）
+
+- **WHEN** session 有外部程式（如 minicom）開著的 POSIX PTY console
+- **AND** caller 呼叫 `device.release`
+- **THEN** UART FD 照原本的時點與期限關閉，session 變為 `RELEASED`
+- **AND** 開著的 console 與 primary console 保留（路徑與 `session list` 的 vtty 不變），其他沒人開著的照舊關閉
+- **AND** 回應含 `retained_consoles`，`closed_consoles` 只算真的關掉的
+- **AND** 保留的 console 收到一行釋出說明；`RELEASED` 期間在 console 打的字丟棄並記錄，收回後不送進板子
 
 ### Requirement: RELEASED 裝置 SHALL 被所有自動 attach 路徑略過
 
@@ -74,12 +85,35 @@ session_id 為鍵）。`_load_state` SHALL 在 `bootstrap_attach` 之前還原�
 released 狀態與 released by-id 集合、persist，然後重新 attach 該裝置（重建一個乾淨的 primary
 console），使 session 回到 `ATTACHED`／`READY`。
 
+Rust 0.5.3 起（BC-39），release 有保留 console 時，`device.attach` SHALL 沿用保留的 PTY、不為它們另建 console（`session list` 的 vtty
+與 release 前相同），收回時再依最新持有者判定關閉已沒人開著的；UART 輸出恢復後照常送到原本的 console，
+console 顯示一行已收回，並以新的 `interactive_id` 把 human 的 raw 操作權交還原本的 console。收回前（含 hub 尚未讀取、
+還在 PTY 內的）輸入一律丟棄、不補送。attach 失敗（外部仍占用、裝置不在）期間 session 仍是 `RELEASED`、console 照樣保留；
+`RELEASED` 期間人全部離開 console 後再 attach，行為與沒有保留時相同（新建 primary console）。release 之前
+primary 已被 `console-detach` 移除時，收回 SHALL 另建新的 internal primary console 並由它接手 `session list` 的 vtty。
+
 #### Scenario: attach 收回並恢復 console
 
-- **WHEN** session 為 `RELEASED` 且外部已無持有者
+- **WHEN** session 為 `RELEASED` 且外部已無持有者，release 時沒有保留 console
 - **AND** caller 呼叫 `device.attach`
 - **THEN** released 狀態被清除、persist
 - **AND** 裝置重新 attach、session 進入 `ATTACHING`→`ATTACHED`/`READY`，並有一個新的 primary console
+
+#### Scenario: attach 沿用保留的 console（Rust 0.5.3 起，BC-39）
+
+- **WHEN** session 為 `RELEASED`，release 時保留了人開著的 PTY console 與 internal primary console
+- **AND** caller 呼叫 `device.attach` 成功
+- **THEN** `session list` 的 vtty 與 release 前相同，不建新的 console
+- **AND** UART 輸出送到原本開著的 minicom，console 顯示一行已收回
+- **AND** `RELEASED` 期間在 console 打的字沒有任何一個 byte 送進板子
+
+#### Scenario: primary 沒人開著、只有其他 console 開著（Rust 0.5.3 起，BC-39）
+
+- **WHEN** `session list` 的 vtty 沒人開著，只有 `serialwrap-minicom` 以 console attach 開的 console 有人開著
+- **AND** caller 先後呼叫 `device.release` 與 `device.attach`
+- **THEN** primary 與開著的 console 一起保留，release 前、`RELEASED` 期間與收回後 `session list` 的 vtty 都相同
+- **AND** 收回時不另建 console
+- **AND** 保留的 console 之後不論以 detach 或直接關閉離開，session 仍是 `READY`、`session list` 的 vtty 仍指向存在的 PTY
 
 ### Requirement: device.attach SHALL 預設拒絕外部仍持有的收回
 

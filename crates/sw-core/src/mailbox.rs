@@ -75,9 +75,22 @@ pub enum DataEvent {
     ConsoleInputBytes { client_id: String, client_lifetime: u64, input_epoch: u64, bytes: Vec<u8> },
     /// P6 增補 #7（07 D-17(3)）：與同 client 輸入走同一條 data lane，不得超車尚未處理的輸入。
     ConsoleDisconnected { client_id: String, client_lifetime: u64 },
+    /// issue 329（BC-39 L3）：hub 處理 `HubHandle::input_barrier(token)` 時先讀完各 console 當下可讀的輸入（RELEASED
+    /// 期間打的、還在 PTY 內的字），以 `dropped` 帶回各 client 讀到的 bytes 數（不帶內容），再送出本事件。走 data lane，
+    /// 排在此前送出的所有 `ConsoleInputBytes` 之後；core 收到同一 token 之前一律丟棄 console 輸入。
+    ConsoleInputBarrier { token: u64, dropped: Vec<BarrierDrop> },
     /// 測試用：確認此前排入 data lane 的事件及其 effects 已由 actor 處理。
     #[cfg(feature = "test-fakes")]
     TestBarrier { reply: Sender<()> },
+}
+
+/// issue 329（BC-39 L3）：hub 在輸入屏障前讀到並丟棄的 console 輸入（每個 client 一筆，不含內容）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BarrierDrop {
+    pub client_id: String,
+    pub client_lifetime: u64,
+    pub input_epoch: u64,
+    pub bytes: usize,
 }
 
 /// 控制 lane 事件。

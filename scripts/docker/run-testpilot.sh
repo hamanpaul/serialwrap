@@ -2,7 +2,10 @@
 # v0.5.3 A6 第二段：可重複執行的容器假板 TestPilot 驗證入口。
 #
 # 用法：
-#   scripts/docker/run-testpilot.sh --bundle <目錄> [--suite regression|realhw|rm-topo|all] [--case <id>] [--out <目錄>] [--dry-run] [--keep-image]
+#   scripts/docker/run-testpilot.sh --bundle <目錄> [--suite regression|realhw|rm-topo|all] [--case <id>] [--frontend plugin|standalone|both] [--out <目錄>] [--dry-run] [--keep-image]
+#
+# --frontend（issue 431）：realhw 案例的執行前端，預設 plugin（行為與輸出不變）；standalone／both 只適用 --suite realhw，
+#   both 會在同一個容器內先後以 plugin 與 `python3 -m realhw` 各跑一次 P0＋P1 非破壞性案例並逐案比對。
 #
 # 隔離保證：
 # - 映像、容器、網路名稱一律以全小寫 sw-v053-tp-<run_id>- 開頭，並附帶標籤 sw.v053.tp.run_id=<run_id>；
@@ -22,11 +25,12 @@ SUITE="all"
 OUT=""
 DRY_RUN=0
 KEEP_IMAGE=0
+FRONTEND="plugin"
 CASES=()
 
 usage() {
   cat >&2 <<'EOF'
-用法：scripts/docker/run-testpilot.sh --bundle <目錄> [--suite regression|realhw|rm-topo|all] [--case <id>] [--out <目錄>] [--dry-run] [--keep-image]
+用法：scripts/docker/run-testpilot.sh --bundle <目錄> [--suite regression|realhw|rm-topo|all] [--case <id>] [--frontend plugin|standalone|both] [--out <目錄>] [--dry-run] [--keep-image]
 EOF
 }
 
@@ -41,6 +45,9 @@ while (($#)); do
     --case)
       (($# >= 2)) || { echo "缺少 --case 參數值" >&2; usage; exit 2; }
       CASES+=("$2"); shift 2 ;;
+    --frontend)
+      (($# >= 2)) || { echo "缺少 --frontend 參數值" >&2; usage; exit 2; }
+      FRONTEND="$2"; shift 2 ;;
     --out)
       (($# >= 2)) || { echo "缺少 --out 參數值" >&2; usage; exit 2; }
       OUT="$2"; shift 2 ;;
@@ -89,7 +96,7 @@ OUT_ABS="$(python3 -c 'import pathlib,sys; print(pathlib.Path(sys.argv[1]).expan
 PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.testpilot_report check-out-dir --out "$OUT_ABS"
 PYTHONPATH="$REPO_ROOT" python3 -m scripts.docker.testpilot_report verify-bundle --bundle "$BUNDLE_ABS" >/dev/null
 
-VAL_ARGS=(--suite "$SUITE")
+VAL_ARGS=(--suite "$SUITE" --frontend "$FRONTEND")
 for c in ${CASES[@]+"${CASES[@]}"}; do
   VAL_ARGS+=(--case "$c")
 done
@@ -108,6 +115,11 @@ import json, sys
 for sh in json.loads(sys.argv[1]).get("shards") or []:
     print(sh["name"])
 ' "$PLAN_JSON")
+
+FRONTEND_AGG_ARGS=()
+if [[ "$FRONTEND" != "plugin" ]]; then
+  FRONTEND_AGG_ARGS=(--frontend "$FRONTEND")
+fi
 
 REPO_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
 
@@ -132,6 +144,10 @@ build_shard_cmd() {
   for c in ${CASES[@]+"${CASES[@]}"}; do
     SHARD_CMD+=(--case "$c")
   done
+  # 預設 plugin 不帶旗標，保持既有命令列與輸出不變。
+  if [[ "$FRONTEND" != "plugin" ]]; then
+    SHARD_CMD+=(--frontend "$FRONTEND")
+  fi
 }
 
 if ((DRY_RUN)); then
@@ -157,7 +173,8 @@ if ((DRY_RUN)); then
   python3 -c 'import shlex, sys; print("+ " + shlex.join(sys.argv[1:]))' \
     python3 -m scripts.docker.testpilot_report aggregate \
     --bundle "$BUNDLE_ABS" --suite "$SUITE" --out "$OUT_ABS" \
-    --run-id "$RUN_ID" --repo-commit "$REPO_COMMIT"
+    --run-id "$RUN_ID" --repo-commit "$REPO_COMMIT" \
+    ${FRONTEND_AGG_ARGS[@]+"${FRONTEND_AGG_ARGS[@]}"}
   exit 0
 fi
 
@@ -309,6 +326,7 @@ AGG_ARGS=(
 for c in ${CASES[@]+"${CASES[@]}"}; do
   AGG_ARGS+=(--case "$c")
 done
+AGG_ARGS+=(${FRONTEND_AGG_ARGS[@]+"${FRONTEND_AGG_ARGS[@]}"})
 AGG_ARGS+=(${STEP_ARGS[@]+"${STEP_ARGS[@]}"})
 AGG_ARGS+=(${REPORT_INPUTS[@]+"${REPORT_INPUTS[@]}"})
 
