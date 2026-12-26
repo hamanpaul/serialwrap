@@ -3858,3 +3858,31 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod coverage_prompt_ranges {
+    use super::*;
+    use sw_proto::pyre::{compile, PyFlags};
+
+    #[test]
+    fn coverage_echo_tail_zero_width_and_absent_prompts_are_rejected() {
+        for (text, pattern) in [
+            ("", "^"),
+            ("輸出\n尾行", "^"),
+            ("輸出\n尾行", "$"),
+            ("尾行", "NO_MATCH"),
+        ] {
+            let prompt = compile(pattern, PyFlags(0)).unwrap();
+            assert_eq!(
+                echo_tail_prompt_candidate_range(text, &prompt),
+                None,
+                "零長或未命中不可誤當 prompt：{pattern}"
+            );
+        }
+        let prompt = compile("# $", PyFlags(0)).unwrap();
+        assert_eq!(
+            echo_tail_prompt_candidate_range("輸出\n主機# ", &prompt),
+            Some(3..7)
+        );
+    }
+}

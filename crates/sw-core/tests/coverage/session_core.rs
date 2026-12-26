@@ -1007,3 +1007,133 @@ fn stalled_attached_transport_respects_quiet_and_busy_classification_priority() 
         assert!(h.fake_device.take_tx().is_empty());
     }
 }
+
+#[test]
+fn side_completion_answers_open_and_removes_empty_side_slot_without_touching_foreground() {
+    for pending in [true, false] {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_ready();
+        let foreground = h.start_foreground_command("echo retained");
+        let grant = h.core.new_grant(None);
+        let id = grant.op_id;
+        let epoch = grant.epoch;
+        h.core.side_ops.insert(id, grant);
+        let (reply, _) = bounded(1);
+        let expected = pydict! { "ok" => true, "interactive_id" => "side-open" };
+        if pending {
+            h.core.pending_ops.insert(
+                id,
+                PendingOp::InteractiveOpen {
+                    reply,
+                    result: expected.clone(),
+                },
+            );
+        }
+        let effects = h
+            .core
+            .op_finished(id, epoch, OpOutcome::Sent { bytes: 3 }, 10);
+        if pending {
+            assert_eq!(reply_result(effects).unwrap(), expected);
+        } else {
+            assert!(!effects.iter().any(|fx| matches!(fx, Effect::Reply(_, _))));
+        }
+        assert!(!h.core.side_ops.contains_key(&id));
+        assert!(!h.core.pending_ops.contains_key(&id));
+        assert_eq!(h.core.foreground.as_ref().unwrap().op_id, foreground.op_id);
+        assert!(!h.reg.is_terminal(&foreground.cmd_id));
+    }
+}
+
+#[test]
+fn foreground_recover_completion_returns_result_and_releases_slot() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let grant = h.core.new_grant(None);
+    let id = grant.op_id;
+    let epoch = grant.epoch;
+    let (reply, _) = bounded(1);
+    h.core.pending_ops.insert(id, PendingOp::Recover { reply });
+    h.core.foreground = Some(grant);
+    let expected = pydict! { "ok" => true, "stdout" => "recovered" };
+    let effects = h
+        .core
+        .op_finished(id, epoch, OpOutcome::CommandResult(expected.clone()), 10);
+    assert_eq!(reply_result(effects).unwrap(), expected);
+    assert!(h.core.foreground.is_none());
+    assert!(!h.core.pending_ops.contains_key(&id));
+    assert_eq!(h.core.state, SessionState::Ready);
+    assert!(h.fake_device.take_tx().is_empty());
+}
+
+#[test]
+fn reprobe_exception_restarts_second_waiter_and_replaced_run_is_untouched() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.core.state = SessionState::Attached;
+    h.core.generations.conn_epoch = Some(7);
+    h.core.last_error = Some("preserved".into());
+    let (a, _) = bounded(1);
+    let (b, _) = bounded(1);
+    h.core.login_run = Some(LoginRun {
+        epoch: 7,
+        fsm_gen: 3,
+        kind: LoginRunKind::Reprobe,
+        waiters: vec![(a, ReprobeWaiter::Attach), (b, ReprobeWaiter::Attach)],
+    });
+    let stale = h
+        .core
+        .login_finished(7, 2, crate::login_fsm::LoginOutcome::Ready, 10);
+    assert!(stale.is_empty());
+    assert_eq!(h.core.login_run.as_ref().unwrap().waiters.len(), 2);
+    let effects = h.core.login_finished(
+        7,
+        3,
+        crate::login_fsm::LoginOutcome::Raised {
+            exc: "OSError".into(),
+            message: "probe refused".into(),
+        },
+        10,
+    );
+    assert_eq!(reply_result(effects).unwrap_err().message, "probe refused");
+    let run = h.core.login_run.as_ref().expect("其餘等待者重新探測");
+    assert_eq!(run.waiters.len(), 1);
+    let generation = run.fsm_gen;
+    assert_eq!(h.core.state, SessionState::Attached);
+    assert_eq!(h.core.last_error.as_deref(), Some("preserved"));
+    let result = reply_result(h.core.login_finished(
+        7,
+        generation,
+        crate::login_fsm::LoginOutcome::Ready,
+        11,
+    ))
+    .unwrap();
+    assert_eq!(result["ok"], PyValue::Bool(true));
+    assert!(h.core.login_run.is_none());
+    assert_eq!(h.core.state, SessionState::Ready);
+    assert!(h.fake_device.take_tx().is_empty());
+}
+
+#[test]
+fn dispatched_worker_timeout_answers_release_once_and_keeps_stop_until_receipt() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.core.state = SessionState::Recovering;
+    h.core.generations.conn_epoch = Some(7);
+    let (reply, _) = bounded(1);
+    h.core.stop = Some(stopping(StopKind::Release, reply));
+    let event = || {
+        MailboxItem::Control(ControlEvent::WorkerDrainTimeout {
+            epoch: 7,
+            stop_id: StopId(91),
+        })
+    };
+    let result = reply_result(h.core.dispatch_event(event(), 20, false).0).unwrap();
+    assert_eq!(result["ok"], PyValue::Bool(false));
+    assert_eq!(result["error_code"].as_str(), Some("DRAIN_STALLED"));
+    assert!(h.core.stop.as_ref().unwrap().stalled);
+    assert!(h.core.stop.as_ref().unwrap().waiters.is_empty());
+    assert!(h.core.drain_stalled);
+    assert_eq!(h.core.state, SessionState::Recovering);
+    let repeated = h.core.dispatch_event(event(), 21, false).0;
+    assert!(!repeated.iter().any(|fx| matches!(fx, Effect::Reply(_, _))));
+    assert!(h.core.stop.is_some());
+    assert!(h.fake_device.take_tx().is_empty());
+}
