@@ -177,3 +177,95 @@ fn bc50_stopped_actors_do_not_remove_registered_rows() {
         assert_schema_fields(row);
     }
 }
+
+#[test]
+fn bc50_rematerialize_keeps_registered_identity_and_order() {
+    let m = two_sessions();
+    let before = m.mgr.list_sessions();
+    let sid = m.mgr.resolve("COM0").unwrap();
+    let old_profile = profile_of(&manager_yaml(&[
+        "{com: COM0, profile: t, act_no: 1, alias: first, device_by_id: /s/by-id/usb-A}",
+    ]));
+    let mut new_profile = old_profile.clone();
+    new_profile.template.profile_name = "z".to_string();
+    new_profile.alias = "new-alias".to_string();
+    // SetProfile 的回覆是 actor 已換版的交握；manager 刻意留在正式重物化的改名前窗口。
+    let accepted = m.mgr.route(&sid, SessionRequest::SetProfile {
+        profile: new_profile, profile_source: "detected".to_string(),
+    }, Duration::from_secs(5)).unwrap();
+    assert_eq!(accepted.get("ok"), Some(&PyValue::Bool(true)));
+    let during = m.mgr.list_sessions();
+    let restored = m.mgr.route(&sid, SessionRequest::SetProfile {
+        profile: old_profile, profile_source: "yaml-target".to_string(),
+    }, Duration::from_secs(5)).unwrap();
+    assert_eq!(restored.get("ok"), Some(&PyValue::Bool(true)));
+    assert_eq!(during.len(), before.len());
+    for (old, row) in before.iter().zip(&during) {
+        for key in ["session_id", "com", "profile", "alias", "device_by_id", "platform", "profile_source"] {
+            assert_eq!(row.get(key), old.get(key), "同一次登記快照固定身分：{key}");
+        }
+    }
+    let ids: Vec<_> = during.iter().map(|row| s_of(row, "session_id").unwrap()).collect();
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]), "公開 SID 必須排序：{ids:?}");
+    assert!(m.mgr.list_sessions().iter().all(|row| row.get("stale").is_none()));
+}
+
+#[test]
+fn bc50_stale_released_preserves_matching_manager_record() {
+    let m = ManagerRig::single_target(SHELL_PROFILE).ready();
+    let sid = m.mgr.resolve("COM0").unwrap();
+    let released = m.mgr.route(&sid, SessionRequest::Release {
+        source: "bc50-owner".to_string(), reason: PyValue::from("交接給測試工具"),
+    }, Duration::from_secs(5)).unwrap();
+    assert_eq!(released.get("ok"), Some(&PyValue::Bool(true)));
+    let before = m.mgr.list_sessions();
+    assert_eq!(s_of(&before[0], "state").as_deref(), Some("RELEASED"));
+    let _paused = PausedActor::new(&m.mgr, "COM0");
+    m.mgr.set_query_timeout_for_test(Duration::from_millis(50));
+    let rows = m.mgr.list_sessions();
+    for key in ["released_by", "released_at", "released_reason"] {
+        assert_ne!(before[0].get(key), Some(&PyValue::Null));
+        assert_eq!(rows[0].get(key), before[0].get(key), "沿用同 SID／裝置的已提交 release：{key}");
+    }
+    assert_eq!(rows[0].get("stale"), Some(&PyValue::Bool(true)));
+    assert_schema_fields(&rows[0]);
+}
+
+#[test]
+fn bc50_slow_console_scan_does_not_mark_healthy_actors_unresponsive() {
+    struct ScanConsole(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+    impl sw_pal::traits::ConsoleTransportFactory for ScanConsole {
+        fn kind(&self) -> sw_pal::ConsoleKind { sw_pal::ConsoleKind::Pty }
+        fn held_slave_paths(&self) -> Option<std::collections::HashSet<String>> {
+            let hook = self.0.lock().unwrap().take();
+            if let Some(hook) = hook { hook(); }
+            None
+        }
+    }
+    let console = Arc::new(ScanConsole(std::sync::Mutex::new(None)));
+    let yaml = manager_yaml(&[
+        "{com: COM0, profile: t, device_by_id: /s/by-id/usb-A}",
+        "{com: COM1, profile: t, device_by_id: /s/by-id/usb-B}",
+    ]);
+    let m = ManagerRig::with_console(&yaml, LoadedState::default(), None, console.clone());
+    m.mgr.set_query_timeout_for_test(Duration::from_millis(50));
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+    *console.0.lock().unwrap() = Some(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        sw_pal::fakes::settle::stall_until_ready("BC-50 等 holder 掃描", &resume_rx);
+        let _ = resume_rx.recv();
+    }));
+    let mgr = m.mgr.clone();
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    let list = std::thread::spawn(move || done_tx.send(mgr.list_sessions()).unwrap());
+    entered_rx.recv_timeout(Duration::from_secs(5)).expect("掃描已被交握扣住");
+    // 掃描未完成時，先讓 actor 查詢預算的兩倍流逝；不用固定 sleep 猜 actor 進度。
+    let pending = done_rx.recv_timeout(Duration::from_millis(150));
+    resume_tx.send(()).unwrap();
+    let rows = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    list.join().unwrap();
+    assert!(pending.is_err(), "掃描應仍停在交握點");
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.get("stale").is_none()), "健康 actor 必須實際收到 GetState 並回覆：{rows:?}");
+}

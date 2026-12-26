@@ -15262,3 +15262,35 @@ fn wp510r_i20_r2_rpc_release_waits_for_unoffered_close_receipt() {
     assert_eq!(dev.open_attempts(), 1);
     assert_eq!(dev.tx_len(), 0, "取消的交接不能開始 PROBE 或登入");
 }
+
+#[test]
+fn bc50_result_tail_skips_unresponsive_nonowner() {
+    let r = ServiceRig::two_shells();
+    let (entered, resume) = r.mgr.pause_next_request_for_test("COM0").unwrap();
+    let manager = r.mgr.clone();
+    let query = std::thread::spawn(move || {
+        let _ = manager.route("t:COM0", sw_core::session_core::SessionRequest::GetState, Duration::from_secs(10));
+    });
+    entered.recv_timeout(Duration::from_secs(5)).expect("非 owner actor 已停住");
+    r.mgr.set_query_timeout_for_test(Duration::from_millis(50));
+    for method in ["command.result_tail", "result.tail"] {
+        let svc = r.svc.clone();
+        let (done, result) = crossbeam_channel::bounded(1);
+        let request = std::thread::spawn(move || {
+            done.send(svc.rpc(method, &sw_proto::pydict! { "cmd_id" => "bc50-missing" })).unwrap();
+        });
+        let response = result.recv_timeout(Duration::from_secs(1));
+        // 紅燈時先放行避免等待原有的 60 秒；綠燈時留住 actor 以驗證兩個入口。
+        if response.is_err() {
+            resume.send(()).unwrap();
+            request.join().unwrap();
+            query.join().unwrap();
+            panic!("{method} 不應再等已知未回應的非 owner");
+        }
+        request.join().unwrap();
+        let response = response.unwrap().unwrap();
+        assert_eq!(response.get("error_code"), Some(&PyValue::from("CMD_NOT_FOUND")));
+    }
+    resume.send(()).unwrap();
+    query.join().unwrap();
+}

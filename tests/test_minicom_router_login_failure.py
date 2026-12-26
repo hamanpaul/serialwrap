@@ -346,3 +346,42 @@ def test_wait_ready_selected_session_times_out_with_diagnostic(tmp_path: Path) -
     assert "等待 READY 逾時" in result.stderr
     assert not any(call["args"][:2] == ["session", "console-attach"] for call in calls)
     assert not minicom_args
+
+
+def _stale_row(state: str, *, com: str = "COM20") -> dict[str, object]:
+    return {**_row(state, com=com), "stale": True, "stale_reason": "actor_unresponsive"}
+
+
+@pytest.mark.parametrize("state", ["READY", "ATTACHED"])
+def test_bc50_auto_console_skips_stale_row(tmp_path: Path, state: str) -> None:
+    result, calls, minicom_args = _run_router(
+        tmp_path, [_snapshot(_stale_row(state), _row(state, com="COM21"))], selector=None,
+    )
+    assert result.returncode == 0, result.stderr
+    attaches = [call["args"] for call in calls if call["args"][:2] == ["session", "console-attach"]]
+    assert len(attaches) == 1
+    assert attaches[0][attaches[0].index("--selector") + 1] == "COM21"
+    assert minicom_args
+
+
+@pytest.mark.parametrize("wait_ready", [False, True])
+def test_bc50_explicit_stale_console_reports_unresponsive(tmp_path: Path, wait_ready: bool) -> None:
+    result, calls, minicom_args = _run_router(
+        tmp_path, [_snapshot(_stale_row("READY"))], wait_ready=wait_ready,
+    )
+    assert result.returncode != 0
+    assert "COM20" in result.stderr
+    assert "未回應" in result.stderr
+    assert not minicom_args
+    assert not [call for call in calls if call["args"][:2] in [["session", "attach"], ["session", "console-attach"]]]
+
+
+def test_bc50_attach_wait_does_not_accept_stale_ready(tmp_path: Path) -> None:
+    result, calls, minicom_args = _run_router(
+        tmp_path, [_snapshot(_row("DETACHED")), _snapshot(_stale_row("READY"))],
+    )
+    assert result.returncode != 0
+    assert "COM20" in result.stderr
+    assert "未回應" in result.stderr
+    assert not minicom_args
+    assert not [call for call in calls if call["args"][:2] == ["session", "console-attach"]]
