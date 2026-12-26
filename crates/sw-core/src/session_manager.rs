@@ -11048,14 +11048,18 @@ impl SessionManager {
     pub fn watcher_maintenance(self: &Arc<Self>) -> sw_pal::device_watcher::Maintenance {
         let changed = self.shared.watcher_changed.1.clone();
         let requests = self.maintenance_query.clone();
-        #[cfg(feature = "test-fakes")]
         let clock = self.shared.clock.clone();
-        (changed, Box::new(move |stop| {
+        let clock_changed = clock.subscribe_changes();
+        let maintenance_changed = changed.clone();
+        (changed, Box::new(move |stop, until| {
+            let no_changes = crossbeam_channel::never();
+            let clock_events = if until.is_some() { &clock_changed } else { &no_changes };
+            let maintenance_events = if until.is_some() { &maintenance_changed } else { &no_changes };
             let (reply, response) = crossbeam_channel::bounded(1);
             // 只送出查詢；manager 在原有 pump 工作之後回覆。停止不等待 pump_lock 或滿載 actor。
             let mut reply = reply;
             loop {
-                if !stop.is_empty() { return None; }
+                if !stop.is_empty() || until.is_some_and(|at| std::time::Instant::now() >= at) { return None; }
                 match requests.try_send(reply) {
                     Ok(()) => break,
                     Err(crossbeam_channel::TrySendError::Disconnected(_)) => return None,
@@ -11063,11 +11067,18 @@ impl SessionManager {
                 }
                 let mut select = crossbeam_channel::Select::new_biased();
                 let stopped = select.recv(stop);
+                let clock_woke = select.recv(clock_events);
+                let maintenance_woke = select.recv(maintenance_events);
                 select.send(&requests);
-                if select.ready() == stopped { return None; }
+                let ready = match until {
+                    Some(at) => select.ready_deadline(at).ok(),
+                    None => Some(select.ready()),
+                };
+                if ready == Some(clock_woke) { let _ = clock_changed.try_recv(); return None; }
+                if ready.is_none() || ready == Some(stopped) || ready == Some(maintenance_woke) { return None; }
             }
             loop {
-                if !stop.is_empty() { return None; }
+                if !stop.is_empty() || until.is_some_and(|at| std::time::Instant::now() >= at) { return None; }
                 match response.try_recv() {
                     Ok(deadline) => return deadline,
                     Err(crossbeam_channel::TryRecvError::Disconnected) => return None,
@@ -11075,11 +11086,19 @@ impl SessionManager {
                 }
                 let mut select = crossbeam_channel::Select::new_biased();
                 let stopped = select.recv(stop);
+                let clock_woke = select.recv(clock_events);
+                let maintenance_woke = select.recv(maintenance_events);
                 select.recv(&response);
                 #[cfg(feature = "test-fakes")]
-                clock.observe_idle_wait("watcher-maintenance-response", None);
-                // ready 允許虛假喚醒；回到非阻塞接收，停止仍在同一個等待集合。
-                if select.ready() == stopped { return None; }
+                clock.observe_idle_wait("watcher-maintenance-response", until.map(|at| at.saturating_duration_since(std::time::Instant::now())));
+                // manager 回覆、停止、時鐘與維護通知共用同一個有界等待。
+                // 維護通知留給 watcher 消費，讓它立即重查期限。
+                let ready = match until {
+                    Some(at) => select.ready_deadline(at).ok(),
+                    None => Some(select.ready()),
+                };
+                if ready == Some(clock_woke) { let _ = clock_changed.try_recv(); return None; }
+                if ready.is_none() || ready == Some(stopped) || ready == Some(maintenance_woke) { return None; }
             }
         }))
     }

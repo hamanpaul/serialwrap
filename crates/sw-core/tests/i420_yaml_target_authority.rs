@@ -2729,10 +2729,10 @@ fn j11_failed_scan_uses_max_wait_instead_of_expired_stability_deadline() {
     let (_, next) = m.mgr.watcher_maintenance();
     m.clock.advance(Duration::from_secs(1));
     m.mgr.watcher_sender().send(WatcherEvent::ScanFailed(PalError::from_errno(5))).unwrap();
-    assert_eq!(next(&crossbeam_channel::never()), Some(first + 3_000_000_000));
+    assert_eq!(next(&crossbeam_channel::never(), None), Some(first + 3_000_000_000));
     m.clock.advance(Duration::from_secs(2));
     m.mgr.watcher_sender().send(WatcherEvent::ScanFailed(PalError::from_errno(5))).unwrap();
-    assert_eq!(next(&crossbeam_channel::never()), None);
+    assert_eq!(next(&crossbeam_channel::never(), None), None);
 }
 
 /// V053-bab90d6-3：開埠跨過期限，恢復名稱等待必須叫醒已停放的監看者。
@@ -2750,12 +2750,12 @@ fn j11_failed_manual_open_notifies_restored_name_deadline() {
     let rpc = std::thread::spawn(move || mgr.route(&sid, SessionRequest::DeviceAttach { force: false }, RPC));
     wait_until("開埠取走名稱等待", || m.serial.open_attempts(REAL_A) > attempts);
     m.clock.advance(Duration::from_secs(2));
-    assert_eq!(next(&crossbeam_channel::never()), None, "開埠在途且無其他維護工作時停放至保底");
+    assert_eq!(next(&crossbeam_channel::never(), None), None, "開埠在途且無其他維護工作時停放至保底");
     while changed.try_recv().is_ok() {}
     m.serial.release_open(REAL_A);
     let _ = rpc.join().unwrap();
     changed.recv_timeout(Duration::from_secs(2)).expect("恢復過期名稱等待必須通知 watcher");
-    assert!(next(&crossbeam_channel::never()).is_some());
+    assert!(next(&crossbeam_channel::never(), None).is_some());
 }
 
 /// V053-bab90d6-5：期限查詢等 manager 時，stop 必須中斷等待。
@@ -2788,7 +2788,7 @@ fn j11_watcher_stop_interrupts_maintenance_query_behind_busy_manager() {
 }
 
 /// J20：manager 忙碌不能阻止事件合併期限到達後的掃描；時鐘維持不動。
-#[cfg(target_os = "linux")]
+#[cfg(all(test, unix))]
 #[test]
 fn j20_coalesce_scans_at_deadline_while_manager_pump_is_held() {
     struct Observed {

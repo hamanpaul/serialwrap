@@ -25,7 +25,8 @@ pub struct WatcherHandle {
 mod inotify;
 
 /// J11：消費者真正有待辦時才給下一個掃描期限；通知用於新增待辦。
-pub type Maintenance = (Receiver<()>, Box<dyn Fn(&Receiver<()>) -> Option<u64> + Send>);
+/// J20：查詢的第二參數是固定實時截止；到期或收到停止／變動通知即返回。
+pub type Maintenance = (Receiver<()>, Box<dyn Fn(&Receiver<()>, Option<std::time::Instant>) -> Option<u64> + Send>);
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -77,6 +78,7 @@ impl DeviceWatcher {
                 let mut previous = baseline;
                 let poll_stop_rx = stop_rx.clone();
                 let mut coalesce = false;
+                let mut coalesce_until = None;
                 let mut coalesce_after_scan = false;
                 let mut deadline = u64::MAX;
                 let mut failed_at = None;
@@ -86,15 +88,18 @@ impl DeviceWatcher {
                         let window = Duration::from_millis(50);
                         #[cfg(target_os = "linux")]
                         let ignore_through = if coalesce_after_scan { Some(clock.mono_ns()) } else { failed_at };
-                        let started = std::time::Instant::now();
+                        let until = coalesce_until.take().unwrap_or_else(|| std::time::Instant::now() + window);
                         let mut remaining = window;
                         loop {
                             #[cfg(target_os = "linux")]
                             if watch.is_some() {
-                                if let Some(at) = maintenance.as_ref().and_then(|m| (m.1)(&poll_stop_rx)) {
+                                // 查詢與實際等待共用固定截止；較早的維護期限也限制查詢。
+                                let query_until = until.min(std::time::Instant::now() + Duration::from_nanos(deadline.saturating_sub(clock.mono_ns())));
+                                if let Some(at) = maintenance.as_ref().and_then(|m| (m.1)(&poll_stop_rx, Some(query_until))) {
                                     if ignore_through.is_none_or(|done| at > done) { deadline = deadline.min(at); }
                                 }
                             }
+                            if std::time::Instant::now() >= until { break; }
                             let left = remaining.min(Duration::from_nanos(deadline.saturating_sub(clock.mono_ns())));
                             if left.is_zero() { break; }
                             #[cfg(feature = "test-fakes")]
@@ -107,9 +112,9 @@ impl DeviceWatcher {
                                 recv(poll_stop_rx) -> _ => break 'watcher,
                                 recv(maintenance_rx) -> _ => {},
                                 recv(changed) -> _ => {},
-                                default(left) => break,
+                                default(left.min(until.saturating_duration_since(std::time::Instant::now()))) => break,
                             }
-                            remaining = window.saturating_sub(started.elapsed());
+                            remaining = until.saturating_duration_since(std::time::Instant::now());
                         }
                         #[cfg(target_os = "linux")]
                         if let Some(active) = &watch { let _ = active.events.try_recv(); }
@@ -166,7 +171,7 @@ impl DeviceWatcher {
                     deadline = failed_at.unwrap_or_else(|| clock.mono_ns()).saturating_add(interval.as_nanos().min(u64::MAX as u128) as u64);
                     loop {
                         if event_driven {
-                            if let Some(at) = maintenance.as_ref().and_then(|m| (m.1)(&poll_stop_rx)) {
+                            if let Some(at) = maintenance.as_ref().and_then(|m| (m.1)(&poll_stop_rx, None)) {
                                 // J17：只忽略失敗當下已過期的工作，未來期限仍可提早重試。
                                 if failed_at.is_none_or(|failed| at > failed) { deadline = deadline.min(at); }
                             }
@@ -185,6 +190,8 @@ impl DeviceWatcher {
                                     { watch_warning(&crate::traits::PalError::from_errno(5)); watch = None; }
                                 }
                                 coalesce = event.is_ok();
+                                // J20：收到第一個事件便固定截止，不把 manager 查詢時間加回窗口。
+                                coalesce_until = coalesce.then(|| std::time::Instant::now() + Duration::from_millis(50));
                                 break;
                             },
                             recv(maintenance_rx) -> _ => {},

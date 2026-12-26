@@ -191,21 +191,20 @@ fn j10_fixed_symlink_target_creation_and_removal_wake_scan() {
 #[test]
 fn j11_scan_panic_reports_failure_and_backs_off_past_expired_maintenance() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Panics(std::path::PathBuf, Arc<AtomicUsize>);
+    struct Panics(Arc<AtomicUsize>);
     impl DeviceSource for Panics {
-        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![self.0.clone()]) }
+        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![]) }
         fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> {
-            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.fetch_add(1, Ordering::SeqCst);
             panic!("測試掃描 panic")
         }
     }
-    let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::at(1_000_000_000, 0);
     let waits = clock.subscribe_idle_waits();
     let (tx, rx) = bounded(32);
     let (_notify, changed) = bounded(1);
     let scans = Arc::new(AtomicUsize::new(0));
-    let handle = DeviceWatcher::start_with_maintenance(Box::new(Panics(dir.path().join("by-id"), scans.clone())), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_| Some(0)))));
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(Panics(scans.clone())), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_, _| Some(0)))));
     let event = rx.recv_timeout(Duration::from_secs(2));
     // 舊實作漏送失敗時先結束 watcher，忙迴圈也不留下執行緒。
     let wait = waits.recv_timeout(Duration::from_millis(100));
@@ -313,17 +312,16 @@ fn j16_changing_directory_set_rescans_then_yields_after_five() {
 
 #[test]
 fn j17_scan_failure_at_2800ms_preserves_3000ms_deadline() {
-    struct Fails(std::path::PathBuf);
+    struct Fails;
     impl DeviceSource for Fails {
-        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![self.0.clone()]) }
+        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![]) }
         fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> { Err(crate::traits::PalError::from_errno(5)) }
     }
-    let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::at(2_800_000_000, 0);
     let waits = clock.subscribe_idle_waits();
     let (tx, rx) = bounded(32);
     let (_notify, changed) = bounded(1);
-    let handle = DeviceWatcher::start_with_maintenance(Box::new(Fails(dir.path().join("by-id"))), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_| Some(3_000_000_000)))));
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(Fails), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_, _| Some(3_000_000_000)))));
     assert!(matches!(rx.recv_timeout(GUARD).unwrap(), WatcherEvent::ScanFailed(_)));
     let first = waits.recv_timeout(GUARD).unwrap();
     if first.1 != Some(Duration::from_millis(200)) { handle.stop(); panic!("J17：應保留 3.0 秒期限：{first:?}"); }
@@ -409,7 +407,7 @@ fn j17_file_event_at_2990ms_keeps_3000ms_deadline() {
     let (tx, rx) = bounded(32);
     let (_notify, changed) = bounded(1);
     let (observe, coalescing) = crossbeam_channel::unbounded();
-    let handle = DeviceWatcher::start_with_maintenance(Box::new(J17Fails(byid, Some(observe))), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_| Some(3_000_000_000)))));
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(J17Fails(byid, Some(observe))), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_, _| Some(3_000_000_000)))));
     assert!(matches!(rx.recv_timeout(GUARD).unwrap(), WatcherEvent::ScanFailed(_)));
     wait_duration(&waits, Duration::from_millis(200));
     clock.advance(Duration::from_millis(190));
@@ -449,7 +447,7 @@ fn j17_maintenance_notification_shortens_active_coalesce() {
     let (notify, changed) = bounded(1);
     let due = Arc::new(AtomicU64::new(u64::MAX));
     let next = due.clone();
-    let handle = DeviceWatcher::start_with_maintenance(Box::new(J17Fails(byid, None)), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(move |_| {
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(J17Fails(byid, None)), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(move |_, _| {
         let at = next.load(Ordering::SeqCst);
         (at != u64::MAX).then_some(at)
     }))));
