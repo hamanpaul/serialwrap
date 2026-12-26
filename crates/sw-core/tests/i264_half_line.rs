@@ -1941,6 +1941,46 @@ fn i415_enter_after_reclassified_tail_opens_new_line() {
     });
 }
 
+/// V053-16b30d2-2：逐鍵輸入後單獨 Enter，以及採用過的中間候選再次暫緩後 Enter。
+#[test]
+fn i415_separate_enter_after_keys_or_held_middle() {
+    for middle in [false, true] {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        let id = submit(h, "printf X");
+        let tp = th + SEC;
+        advance_to(h, tp);
+        if middle {
+            h.inject_rx_reader_processed(b"\r\nroot@t:/# ls\r\n");
+            advance_to(h, tp + MS);
+            h.inject_rx_reader_processed(b"KDBG:tick:");
+            g.human(b"sleep 10");
+        } else {
+            h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+            for (i, byte) in b"sleep 10".iter().enumerate() {
+                advance_to(h, tp + (i as u64 + 1) * MS);
+                g.human(&[*byte]);
+                h.inject_rx_reader_processed(&[*byte]);
+            }
+        }
+        let tn = g.human(b"\r");
+        h.inject_rx_reader_processed(b"\r\n");
+        advance_to(h, tn + 900 * MS);
+        assert_waiting(h, &id, "獨立 Enter 的回顯不得關掉新行");
+        let tf = tn + SEC;
+        advance_to(h, tf);
+        h.inject_rx_reader_processed(b"root@t:/# ");
+        advance_to(h, tf + q_ns() - 1);
+        assert_waiting(h, &id, "新 prompt 的 Q−1 ns");
+        advance_to(h, tf + q_ns());
+        wait_agent_tx(h, &id);
+        let record = reply_and_finish(h, &id, R);
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")));
+        assert_eq!(stdout_of(&record), "X");
+    }
+}
+
 /// issue 415（G2，已知限制列）：prompt 之後、靜置 Q 之內重新顯示先打的 `ec`，human 以退格（不是 Ctrl-U）刪掉，板端回顯
 /// 把畫面還原成 prompt。舊行自回顯起靜置 Q 結案，但重新分類之後才打的按鍵不算給執行中程式的輸入（與 0.5.2 在 prompt
 /// 當下結案相同），半行照已知限制「退格刪到空仍算半行」維持在途，閘門等到 W 回 SESSION_BUSY，不走 200 ms 的判定。
