@@ -44,6 +44,13 @@ type EnvOp = Box<dyn Fn(FakeSysEnvBuilder) -> FakeSysEnvBuilder>;
 /// 由 Cargo workspace 注入的目前套件版本。
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 清空子行程環境時只保留量測端指定的計數檔位置；未量測時不新增任何變數。
+pub fn coverage_env() -> impl Iterator<Item = (OsString, OsString)> {
+    std::env::var_os("LLVM_PROFILE_FILE")
+        .map(|value| (OsString::from("LLVM_PROFILE_FILE"), value))
+        .into_iter()
+}
+
 /// `health.ping` 的成功回應（與 P3 client 的 JSON 形狀一致）。
 const OK_PING: &str = r#"{"ok":true,"pong":true}"#;
 const OK_HEALTH_STATUS: &str = r#"{"ok":true,"pid":1234,"version":"test"}"#;

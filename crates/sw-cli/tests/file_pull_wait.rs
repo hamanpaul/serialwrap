@@ -111,6 +111,7 @@ mod real_socket {
         let out = Command::new(env!("CARGO_BIN_EXE_serialwrap"))
             .args(&args)
             .env_clear()
+            .envs(super::support::coverage_env())
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
             .output()
