@@ -4,10 +4,11 @@ mod support;
 use std::ffi::OsString;
 use std::fs;
 use std::sync::Arc;
+use std::path::PathBuf;
 use support::*;
-use sw_pal::proc_scan::PosixProcScan;
+use sw_pal::proc_scan::{PosixProcScan, ProcScan};
 use sw_pal::service_ctl::ServiceResult;
-use sw_proto::pyjson::{PyDict, PyValue};
+use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 use tempfile::TempDir;
 
 const PID: u32 = 22801;
@@ -22,10 +23,12 @@ fn fixture(t: &TestEnv, state: &str, pending: &str) -> TempDir {
     )
     .unwrap();
     fs::write(dir.join("comm"), "serialwrapd\n").unwrap();
+    let uid = PosixProcScan::new().current_uid().unwrap_or(1000);
+    fs::write(dir.join("cgroup"), user_cgroup(uid)).unwrap();
     fs::write(
         dir.join("status"),
         format!(
-            "Name:\tserialwrapd\nState:\t{state}\nSigPnd:\t{pending}\nShdPnd:\t0000000000000000\n"
+            "Name:\tserialwrapd\nUid:\t{uid} {uid} {uid} {uid}\nState:\t{state}\nSigPnd:\t{pending}\nShdPnd:\t0000000000000000\n"
         ),
     )
     .unwrap();
@@ -57,7 +60,12 @@ fn failed_stop(t: &TestEnv) {
 }
 
 fn run(t: &TestEnv, root: &TempDir, args: &[&str]) -> (i32, PyDict, String) {
+    run_with_service(t, root, args, None)
+}
+
+fn run_with_service(t: &TestEnv, root: &TempDir, args: &[&str], service: Option<Arc<dyn ServiceCtl>>) -> (i32, PyDict, String) {
     let mut platform = t.platform();
+    if let Some(service) = service { platform.service = service; }
     platform.procs = Arc::new(PosixProcScan::with_root(root.path()));
     let mut argv = vec![OsString::from("serialwrap")];
     argv.extend(args.iter().map(OsString::from));
@@ -268,4 +276,132 @@ fn w4_failed_stop_does_not_add_systemctl_query_or_timeout() {
         vec![vec!["systemctl", "--user", "stop", "serialwrap"]]
     );
     assert_eq!(t.sysenv_timeouts(), vec![None]);
+}
+
+
+fn user_cgroup(uid: u32) -> String {
+    format!("0::/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/serialwrap.service\n")
+}
+
+#[test]
+fn w1_w4_installed_unit_without_socket_still_has_diagnostics() {
+    // V053-a6c3bf4-1：setup 的 ExecStart 只有執行檔，診斷須以 unit 辨識。
+    for mode in ["systemd-user", "systemd-system"] {
+        let mut t = TestEnv::posix().with_supervisor_state(mode, true, true);
+        let argv: Vec<&str> = if mode == "systemd-user" {
+            vec!["systemctl", "--user", "stop", "serialwrap"]
+        } else {
+            vec!["sudo", "systemctl", "stop", "serialwrap"]
+        };
+        t = t.with_command_raw(&argv, 1, b"", b"stop timed out\n");
+        t.use_real_service();
+        let root = fixture(&t, "D (disk sleep)", "0000000000000100");
+        let dir = root.path().join(PID.to_string());
+        fs::write(dir.join("cmdline"), b"/home/test/.local/bin/serialwrapd\0").unwrap();
+        if mode == "systemd-system" {
+            fs::write(dir.join("cgroup"), "0::/system.slice/serialwrap.service\n").unwrap();
+        }
+        let (rc, doc, err) = run(&t, &root, &["service", "stop", "--with-sudo"]);
+        assert_eq!(rc, 2);
+        assert_eq!(diagnostics(&doc).get("state"), Some(&PyValue::Str("D".into())));
+        assert!(err.contains("再送 SIGKILL 無效"));
+        assert_eq!(t.calls(), vec![argv]);
+        assert_eq!(t.sysenv_timeouts(), vec![None]);
+    }
+}
+
+#[test]
+fn w1_unit_diagnostic_ignores_explicit_socket_of_other_daemon() {
+    // V053-a6c3bf4-2：監管器停 A，即使 --socket 指 B 也只能診斷 A。
+    let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
+    let root = fixture(&t, "D (disk sleep)", "0000000000000100");
+    let b = PID + 1;
+    let dir = root.path().join(b.to_string());
+    fs::create_dir(&dir).unwrap();
+    for file in ["status", "stat", "comm", "wchan"] {
+        fs::copy(root.path().join(PID.to_string()).join(file), dir.join(file)).unwrap();
+    }
+    fs::write(dir.join("cmdline"), b"serialwrapd\0--socket\0/run/bench/b.sock\0").unwrap();
+    fs::write(dir.join("cgroup"), "0::/user.slice/session-3.scope\n").unwrap();
+    failed_stop(&t);
+    let (rc, doc, _) = run(&t, &root, &["--socket", "/run/bench/b.sock", "service", "stop"]);
+    assert_eq!(rc, 2);
+    assert_eq!(diagnostics(&doc).get("pid"), Some(&PyValue::Int(PyInt::Small(PID.into()))));
+    assert!(!format!("{doc:?}").contains(&b.to_string()));
+}
+
+#[test]
+fn w3_unproven_unit_or_scope_degrades_without_socket_fallback() {
+    for cgroup in [
+        "0::/system.slice/serialwrap.service\n".to_string(),
+        user_cgroup(999999),
+        "0::/user.slice/serialwrap.service/child.scope\n".to_string(),
+        "0::/unknown\n".to_string(),
+        String::new(),
+    ] {
+        let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
+        let root = fixture(&t, "D (disk sleep)", "0000000000000100");
+        fs::write(root.path().join(PID.to_string()).join("cgroup"), cgroup).unwrap();
+        failed_stop(&t);
+        let (_, doc, err) = run(&t, &root, &["service", "stop"]);
+        assert_eq!(diagnostics(&doc).get("pid"), Some(&PyValue::Null));
+        assert_eq!(diagnostics(&doc).get("status"), Some(&PyValue::Str("unavailable".into())));
+        assert!(!err.contains("再送 SIGKILL 無效"));
+    }
+}
+
+struct StopMutation {
+    inner: Arc<dyn ServiceCtl>,
+    stat: PathBuf,
+    replacement: Option<String>,
+}
+
+// 僅在假停止事件中換掉 stat，不使用睡眠或真實 PID 競態。
+impl ServiceCtl for StopMutation {
+    fn action(&self, mode: &SupervisionMode, action: ServiceAction, sudo: bool) -> ServiceResult {
+        if let Some(text) = &self.replacement {
+            fs::write(&self.stat, text).unwrap();
+        } else {
+            fs::remove_file(&self.stat).unwrap();
+            fs::create_dir(&self.stat).unwrap();
+        }
+        self.inner.action(mode, action, sudo)
+    }
+    fn supported_modes(&self) -> Vec<SupervisionMode> { self.inner.supported_modes() }
+    fn action_named(&self, mode: &SupervisionMode, name: &str, action: ServiceAction, sudo: bool) -> ServiceResult { self.inner.action_named(mode, name, action, sudo) }
+    fn install(&self, def: &SupervisorDefinition, sudo: bool) -> Vec<CmdRecord> { self.inner.install(def, sudo) }
+    fn install_plan(&self, def: &SupervisorDefinition) -> Vec<Vec<String>> { self.inner.install_plan(def) }
+    fn uninstall(&self, mode: &SupervisionMode, sudo: bool) -> Vec<CmdRecord> { self.inner.uninstall(mode, sudo) }
+    fn uninstall_named(&self, mode: &SupervisionMode, name: &str, sudo: bool) -> Vec<CmdRecord> { self.inner.uninstall_named(mode, name, sudo) }
+    fn set_enabled(&self, mode: &SupervisionMode, enabled: bool, sudo: bool) -> Vec<CmdRecord> { self.inner.set_enabled(mode, enabled, sudo) }
+    fn query(&self, mode: &SupervisionMode) -> TaskQuery { self.inner.query(mode) }
+    fn query_named(&self, mode: &SupervisionMode, name: &str) -> TaskQuery { self.inner.query_named(mode, name) }
+    fn hard_stop(&self, mode: &SupervisionMode, sudo: bool) -> ServiceResult { self.inner.hard_stop(mode, sudo) }
+    fn hold_autostart(&self, mode: &SupervisionMode, sudo: bool) -> Result<AutostartHoldRecord, ServiceResult> { self.inner.hold_autostart(mode, sudo) }
+    fn release_autostart(&self, hold: &AutostartHoldRecord, enabled: Option<bool>, sudo: bool) -> Result<Vec<CmdRecord>, ServiceResult> { self.inner.release_autostart(hold, enabled, sudo) }
+    fn autostart_hold_state(&self, mode: &SupervisionMode) -> HoldState { self.inner.autostart_hold_state(mode) }
+    fn hold_autostart_named(&self, mode: &SupervisionMode, name: &str, sudo: bool) -> Result<AutostartHoldRecord, ServiceResult> { self.inner.hold_autostart_named(mode, name, sudo) }
+}
+
+#[test]
+fn w1_w3_reused_pid_is_stopped_and_unverifiable_identity_is_unknown() {
+    // V053-a6c3bf4-3：停止前 123、停止後 456；不得讀新行程的 D 狀態。
+    for replacement in [Some("456"), None] {
+        let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
+        let root = fixture(&t, "D (disk sleep)", "0000000000000100");
+        let stat = root.path().join(PID.to_string()).join("stat");
+        let text = fs::read_to_string(&stat).unwrap();
+        let service = Arc::new(StopMutation {
+            inner: t.service().clone(),
+            stat,
+            replacement: replacement.map(|ticks| text.replace("123", ticks)),
+        });
+        failed_stop(&t);
+        let (rc, doc, err) = run_with_service(&t, &root, &["service", "stop"], Some(service));
+        assert_eq!(rc, 2);
+        let expected = if replacement.is_some() { "stopped" } else { "unavailable" };
+        assert_eq!(diagnostics(&doc).get("status"), Some(&PyValue::Str(expected.into())));
+        assert_eq!(diagnostics(&doc).get("state"), Some(&PyValue::Null));
+        assert!(!err.contains("再送 SIGKILL 無效"));
+    }
 }
