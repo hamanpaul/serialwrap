@@ -97,7 +97,9 @@ compatibility_impact: >-
 | Python 測試 | 未觸及 Python 檔，未執行 pytest |
 | diff 檢查 | `git diff --check` 通過；原有斷言移除／改寫數為 0 |
 
-整包門檻未全綠：四支新增紅燈待裁決及修復，三支既有 FAIL 有上述起點證據並保留 FAIL。兩次 workspace 都經 heavy-slot、Cargo 使用 `/home/paul_chen/.cache/serialwrap-cargo/v053-rx`；light-slot 定向重跑同樣使用此 target。所有前景命令均等到結束。沒有將 ignored 計入 passed，也沒有把交叉編譯算成原生 Windows／實體 UART 驗收。
+整包門檻未全綠：四支新增紅燈待裁決及修復，三支既有 FAIL 有上述起點證據並保留 FAIL。兩次 workspace 都經 heavy-slot、`CARGO_TARGET_DIR` 使用 brief 指定的 `v053-rx` 專用目錄；light-slot 定向重跑同樣使用此 target。所有前景命令均等到結束。沒有將 ignored 計入 passed，也沒有把交叉編譯算成原生 Windows／實體 UART 驗收。
+
+文件納入 Git 追蹤後，policy 複查曾因本報告的主機絕對路徑觸發 R-21（24 pass／1 fail／2 warn，`policy-committed.log`）。已把該路徑改成上述 brief 設定的描述；不修改政策或豁免，重跑已恢復 25 pass／0 fail／2 warn（`policy-report-fix.log`）。
 
 ## REMAINING:
 
