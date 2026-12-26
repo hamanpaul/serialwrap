@@ -1568,15 +1568,16 @@ def test_k6_merge_shards_sums_counts_and_rejects_missing_or_incomplete_shards(tm
 
 
 def test_k4_registered_thresholds_file_is_valid_and_covers_the_five_crates():
-    """起始門檻檔必須能被 gate 載入：linux 基準登記五個 crate 的淨未覆蓋數（非負整數）；不登記未量到的 union 基準。"""
+    """起始門檻檔必須能被 gate 載入：linux 與 union（兩平台合計）基準都登記五個 crate 的淨未覆蓋數（非負整數）。"""
     judge = _sub("judge")
     path = PKG_DIR / "data" / "thresholds.json"
     assert path.is_file(), "缺 scripts/rust/coverage_v053/data/thresholds.json（起始門檻）"
     table, errors = judge._load_thresholds(path)
     assert not errors, errors
-    assert table is not None and set(table["linux"]) == {"sw-proto", "sw-pal", "sw-cli", "sw-daemon", "sw-core"}
-    assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in table["linux"].values())
-    assert "union" not in table, "兩平台都量到之前不得登記 union 基準（新基準鍵視為首次登記）"
+    assert table is not None and set(table) == {"linux", "union"}
+    for basis in ("linux", "union"):
+        assert set(table[basis]) == {"sw-proto", "sw-pal", "sw-cli", "sw-daemon", "sw-core"}
+        assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in table[basis].values())
 
 
 # --------------------------------------------------------------------------------------
