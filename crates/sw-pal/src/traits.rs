@@ -459,6 +459,9 @@ pub struct CmdOutputRaw {
 }
 
 pub trait FsRead: Send + Sync {
+    /// profile catalog 的載入來源時間戳；記憶體替身預設為固定零值。
+    fn modified_ns(&self, _p: &Path) -> PalResult<i128> { Ok(0) }
+
     /// open()+read；Windows 錯誤以 CRT errno 風格（_dosmaperr＋CRT strerror）。
     fn read(&self, p: &Path) -> PalResult<Vec<u8>>;
     /// `os.path.exists`。

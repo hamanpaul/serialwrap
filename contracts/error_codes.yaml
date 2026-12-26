@@ -6,7 +6,7 @@
 # extra_fields 不含共通欄位 ok、error_code、id、version（見盤點 03 §1.1）。
 # retryable：yes＝可在條件滿足後重送；no＝不可直接重送；conditional＝視條件；fix_args＝修正參數或設定後再送。
 schema_version: 1
-revision: 8
+revision: 9
 namespace: error_code
 codes:
   - code: ALIAS_NOT_FOUND
@@ -848,6 +848,34 @@ codes:
     contract_tests: ["tests/test_cowork_session_usability.py::TestCommandCapableGate::test_non_passthrough_empty_ready_probe_cmd_submit_still_not_capable", "tests/test_p1oc_sc35_commands.py::test_file_push_pull_passthrough_rejected"]
     behavior_change: ["SC-35"]
     sources: ["sw_core/service.py:628"]
+  - code: PROFILE_RELOAD_CONFLICT
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [rpc], methods: ["daemon.reload"], platforms: [posix, windows]}
+    meaning: "profile candidate 與既有 owner 或 session 上限衝突"
+    side_effect: "catalog 保持不變，既有 UART 零 TX、零斷線"
+    retryable: "fix_args"
+    uart_tx: none
+    agent_action: "依 session 與檔案清單排除 ownership 衝突後再 reload"
+    extra_fields: ["conflicts"]
+    contract_tests: ["tests/test_profile_reload_contract.py"]
+    behavior_change: []
+    sources: ["crates/sw-core/src/profile_reload_manager.rs:178"]
+
+  - code: PROFILE_RELOAD_INVALID
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [rpc], methods: ["daemon.reload"], platforms: [posix, windows]}
+    meaning: "profile 讀取、解析、驗證或建立新 target 失敗"
+    side_effect: "catalog 保持不變，既有 UART 零 TX、零斷線"
+    retryable: "fix_args"
+    uart_tx: none
+    agent_action: "修正回報的檔案與原因後再 reload"
+    extra_fields: ["file", "reason"]
+    contract_tests: ["tests/test_profile_reload_contract.py"]
+    behavior_change: []
+    sources: ["crates/sw-core/src/profile_catalog.rs:34"]
+
   - code: PROMPT_TIMEOUT
     status: EXISTING
     reachable: true

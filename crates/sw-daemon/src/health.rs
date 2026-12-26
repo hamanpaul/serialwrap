@@ -130,6 +130,9 @@ pub fn health(svc: &Service) -> PyDict {
             "newline_forbidden" => true,
         },
     };
+    for (key, value) in svc.manager.profile_catalog().status().0.iter() {
+        result.insert(key, value.clone());
+    }
     if !warnings.is_empty() {
         result.insert("warnings", PyValue::List(warnings));
     }

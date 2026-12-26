@@ -55,6 +55,7 @@ const ADMISSION_METHODS: &[&str] = &[
     "alias.unassign",
     "command.cancel",
     "command.result_tail",
+    "daemon.reload",
     "device.attach",
     "device.release",
     "event.com_disable",
@@ -879,6 +880,7 @@ impl Service {
         let p = Params::new(params);
         match method {
             "health.ping" => Ok(pydict! { "ok" => true, "pong" => true }),
+            "daemon.reload" => Ok(self.manager.reload_profiles()),
             "health.status" => Ok(crate::health::health(self)),
 
             "mcu.patterns" => self.mcu_patterns(),

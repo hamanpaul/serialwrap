@@ -1023,6 +1023,34 @@ impl ProfileFs for DaemonProfileFs<'_> {
     }
 }
 
+/// manager 擁有的 profile 載入來源；config.yaml 不在此來源中。
+struct ProfileDirectory {
+    dir: String,
+    fs: Arc<dyn FsOps>,
+    env: Arc<dyn SysEnv>,
+    flavor: PathFlavor,
+    windows: bool,
+}
+impl ProfileDirectory {
+    fn read_snapshot(&self, initial: bool) -> Result<sw_core::profile_catalog::ProfileCandidate, sw_core::profile_catalog::ReloadError> {
+        let env = match self.flavor {
+            PathFlavor::Windows => EnvSnapshot::from_pairs_fold_upper(self.env.vars()),
+            PathFlavor::Posix => EnvSnapshot::from_pairs(self.env.vars()),
+        };
+        let fs = DaemonProfileFs { fs: &*self.fs, flavor: self.flavor, env: &env, home: SysEnvHome(&*self.env) };
+        let read = if initial { sw_core::profile_catalog::read_initial_candidate } else { sw_core::profile_catalog::read_candidate };
+        let mut candidate = read(&self.dir, &fs, &|p| {
+            self.fs.modified_ns(Path::new(p)).map_err(|e| sw_core::profile_catalog::ReloadError::invalid(p, e.py_message))
+        })?;
+        if self.windows { inject_windows_passthrough(&mut candidate.load.templates); }
+        Ok(candidate)
+    }
+}
+
+impl sw_core::profile_catalog::ProfileSource for ProfileDirectory {
+    fn read(&self) -> Result<sw_core::profile_catalog::ProfileCandidate, sw_core::profile_catalog::ReloadError> { self.read_snapshot(false) }
+}
+
 // ---------------------------------------------------------------------------
 // Stage 0 測試鉤子（parity #3／#4／#68：產品 build 亦讀 env，僅隔離實例生效）
 // ---------------------------------------------------------------------------
@@ -1434,6 +1462,10 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         env: &env,
         home: SysEnvHome(&*p.env),
     };
+    let profile_source = Arc::new(ProfileDirectory {
+        dir: args.profile_dir.to_string_lossy().into_owned(), fs: p.fs.clone(), env: p.env.clone(),
+        flavor: flavor_of(&p.caps), windows: p.caps.native_device == DeviceBackendKind::Win,
+    });
     let mut load = match load_profiles(&args.profile_dir.to_string_lossy(), &profile_fs) {
         Ok(l) => l,
         Err(e) => {
@@ -1445,6 +1477,17 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
             return 1;
         }
     };
+    let initial_candidate = if profile_fs.is_dir(&profile_source.dir) {
+        match profile_source.read_snapshot(true) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                startup_error_redacted(&format!("{PROG}: profile 載入失敗：{}：{}", e.file, e.reason),
+                    &format!("{PROG}: profile 載入失敗：{}（讀取或驗證錯誤）", e.file));
+                return 1;
+            }
+        }
+    } else { None };
+    if let Some(candidate) = &initial_candidate { load = candidate.load.clone(); }
     if load.profiles.is_empty() && load.templates.is_empty() {
         daemon_log::line(Level::Warning, &format!("{PROG}: no profiles loaded"));
     }
@@ -1586,6 +1629,10 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         // BC-34 Y7／Y12d：Y7 WARNING 延到下方 `update_devices` 依同一份初次掃描分類。
         defer_override_warnings_to_first_scan: true,
     }, &initial);
+    let initial_candidate = initial_candidate.unwrap_or_else(|| sw_core::profile_catalog::ProfileCandidate {
+        load: manager.profile_catalog().load.clone(), refs: Vec::new(),
+    });
+    manager.set_profile_source(profile_source, initial_candidate);
     if let Some(hook) = &hooks.on_manager {
         hook(manager.clone());
     }

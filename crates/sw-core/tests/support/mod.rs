@@ -1409,6 +1409,9 @@ impl EffectExecutor for RigExec {
                     .push(msg);
             }
             Effect::Notify(_) | Effect::PublishBinding { .. } => {}
+            Effect::RetryProfileAttach { .. } => {
+                panic!("catalog 重試必須由具備 SessionManager 的測試台驗證");
+            }
             Effect::Reattach { by_id, real_path } => {
                 // 測試替身無 manager 再解析：直接回送 DeviceAttached（等同無 pin、非 fallback）。
                 let _ = tx.send(ControlEvent::DeviceAttached { by_id, real_path });
@@ -4188,6 +4191,7 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::ConsoleDiscard { .. } => "ConsoleDiscard",
         Effect::HumanTx { .. } => "HumanTx",
         Effect::LeaseIndex(_) => "LeaseIndex",
+        Effect::RetryProfileAttach { .. } => "RetryProfileAttach",
         Effect::Reattach { .. } => "Reattach",
         Effect::ClaimCustody { .. } => "ClaimCustody",
         Effect::ClaimForStop { .. } => "ClaimForStop",

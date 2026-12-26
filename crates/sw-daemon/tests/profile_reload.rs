@@ -580,10 +580,18 @@ fn l3_reload_during_manual_device_attach_replies_after_retry() {
 fn l6_two_new_targets_cannot_declare_aliases_of_the_same_unowned_device() {
     let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
     let device = serial.add_device(REAL_A);
-    let r = ServiceRig::build_with_env_serial_console_observers(RigSpec {
-        yaml: "profiles: {}\n".into(), devices: Vec::new(), explicit_target_count: 0,
-        allowlist: None, wait_ready: Vec::new(),
-    }, Arc::new(sw_pal::fakes::env::FakeEnv::default()), serial, Vec::new());
+    let r = ServiceRig::build_with_env_serial_console_observers(
+        RigSpec {
+            yaml: "profiles: {}\n".into(),
+            devices: Vec::new(),
+            explicit_target_count: 0,
+            allowlist: None,
+            wait_ready: Vec::new(),
+        },
+        Arc::new(sw_pal::fakes::env::FakeEnv::default()),
+        serial,
+        Vec::new(),
+    );
     let source = Arc::new(Source(Mutex::new("profiles: {}\n".into())));
     // 模擬啟動時尚無 profile 檔；裝置名稱可先由 watcher 得知，但不能開埠。
     let mut initial = source.read().unwrap();
@@ -591,15 +599,29 @@ fn l6_two_new_targets_cannot_declare_aliases_of_the_same_unowned_device() {
     initial.refs.clear();
     r.mgr.set_profile_source(source.clone(), initial);
     let alias = "/s/by-path/port-A";
-    r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
-        by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: vec![alias.into()],
-    })]);
+    r.mgr.update_devices(&[(
+        BY_ID_A.into(),
+        sw_pal::traits::DeviceInfo {
+            by_id: BY_ID_A.into(),
+            real_path: REAL_A.into(),
+            aliases: vec![alias.into()],
+        },
+    )]);
     r.settle();
     assert!(r.mgr.list_sessions().is_empty());
     let before = generation(&r);
-    *source.0.lock().unwrap() = format!("{}targets:\n{}{}", yaml(10, "").split("targets:").next().unwrap(), target_line("COM0", BY_ID_A), target_line("COM1", alias));
+    *source.0.lock().unwrap() = format!(
+        "{}targets:\n{}{}",
+        yaml(10, "").split("targets:").next().unwrap(),
+        target_line("COM0", BY_ID_A),
+        target_line("COM1", alias)
+    );
     let response = reload(&r);
-    assert_eq!(response.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"), "{response:?}");
+    assert_eq!(
+        response.get("error_code").and_then(PyValue::as_str),
+        Some("PROFILE_RELOAD_CONFLICT"),
+        "{response:?}"
+    );
     assert_eq!(generation(&r), before);
     assert!(r.mgr.list_sessions().is_empty());
     assert_eq!(device.open_count(), 0);

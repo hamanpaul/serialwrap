@@ -75,6 +75,7 @@ pub struct NativeFsRead;
 pub struct NativeFsOps;
 
 impl FsRead for NativeFsOps {
+    fn modified_ns(&self, p: &Path) -> PalResult<i128> { crate::fs_ops::modified_ns(p) }
     fn read(&self, path: &Path) -> PalResult<Vec<u8>> {
         NativeFsRead.read(path)
     }
@@ -309,6 +310,7 @@ impl FsOps for NativeFsOps {
 }
 
 impl FsRead for NativeFsRead {
+    fn modified_ns(&self, p: &Path) -> PalResult<i128> { crate::fs_ops::modified_ns(p) }
     fn read(&self, path: &Path) -> PalResult<Vec<u8>> {
         if path.is_dir() && !has_trailing_separator(path) {
             return Err(windows_crt_error(13));

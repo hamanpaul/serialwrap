@@ -391,6 +391,8 @@ pub enum Effect {
         by_id: String,
         real_path: String,
     },
+    /// L3：明確 attach 的未交付 handle 已確認關閉；保留原 RPC，重新解析時可沿用尚未撤銷的 RELEASED 保護列。
+    RetryProfileAttach { by_id: String },
     /// S2-PAR-wp510r R3（設計 §3.1.4 W2／W3）：出生即接管或 `AcceptCustody` 之後的開埠：開埠工作以 `token` 認領本
     /// session 的帳本紀錄（`Held` → `Taken{OpenJob}`），在 adopt 提交點（manager 鎖內）看到取消就關閉而不接手
     /// （`OpenFailure::Cancelled`，另送 `CustodyTerminal`）。紀錄已轉 Closing、已有取消或不存在時不開埠
@@ -4515,7 +4517,8 @@ impl SessionCore {
                 profile,
                 profile_source,
             } => {
-                if self.generations.conn_epoch.is_some()
+                if (profile_source == "yaml-target" && self.state == SessionState::Released)
+                    || self.generations.conn_epoch.is_some()
                     || self.drain_in_progress()
                     || self.open_real_path.is_some()
                 {
@@ -5524,6 +5527,11 @@ impl SessionCore {
         }
         self.generations.fsm_gen = self.generations.fsm_gen.saturating_add(1);
         self.open_generation = self.generations.fsm_gen;
+        if awaiting {
+            if let Some(pending) = self.pending_attach.as_mut().filter(|p| p.by_id == by_id && p.real_path == real_path) {
+                pending.generation = self.open_generation;
+            }
+        }
         self.open_real_path = Some(real_path.to_string());
         self.set_state(SessionState::Attaching, now);
         vec![Effect::OpenBridge {
@@ -5651,6 +5659,21 @@ impl SessionCore {
         result: Result<OpenedBridge, OpenFailure>,
         now: Mono,
     ) -> Vec<Effect> {
+        // L3：尚未交付的 handle 已確認關閉，保留 attach 等待者，以新 catalog 重新解析。
+        if matches!(&result, Err(OpenFailure::Other(e)) if e.py_message == "PROFILE_CATALOG_CHANGED")
+            && self.pending_open_stop.is_none() && self.stop.is_none() && !self.shutdown_requested
+        {
+            self.open_real_path = None;
+            self.external_attach = None;
+            self.external_claimed = false;
+            self.reattach_pending = true;
+            self.set_state(SessionState::Attaching, now);
+            return if self.pending_attach.is_some() {
+                vec![Effect::RetryProfileAttach { by_id: self.profile.device_by_id.clone() }]
+            } else {
+                vec![Effect::Reattach { by_id: self.profile.device_by_id.clone(), real_path: String::new() }]
+            };
+        }
         match result {
             Ok(opened) => {
                 if let Some(pending) = self.pending_open_stop.take() {
@@ -5935,6 +5958,8 @@ impl SessionCore {
             .or_else(|| {
                 self.pending_attach
                     .as_ref()
+                    // L3：catalog 重試已確認舊 handle 關閉；保留的是 RPC 等待者，不是開埠作業。
+                    .filter(|_| !self.reattach_pending)
                     .map(|pending| pending.real_path.as_str())
             })
             .or(match &self.pending_commit {
