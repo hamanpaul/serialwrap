@@ -183,9 +183,9 @@ sequenceDiagram
 
 #### 5.1.1 活動欄位與「板子沒反應」的判斷
 
-Rust 0.5.3（BC-50）的 `session.list` 以 manager 登記快照決定列數，依 `session_id` 排序；actor 忙碌、失聯或回覆失敗均不得少列。共用的 console 持有者同步掃描結束後，全部 actor 的送出與回覆共用一次五秒期限；掃描沿用既有計時，不消耗 actor 預算。滿載的 mailbox 不阻擋其他 session 的查詢。本次登記的 SID、profile、綁定與 alias 在等待期間固定；actor 回覆的身分若已換版，不混入該列。正常回覆內容不變；在期限內未取得符合登記身分回覆的列附 `stale: true`、`stale_reason: "actor_unresponsive"`，正常列省略這兩欄。
+Rust 0.5.3（BC-50）的 `session.list` 以 manager 登記快照決定列數，依 `session_id` 排序；actor 忙碌、失聯或回覆失敗均不得少列。共用的 console 持有者同步掃描結束後，全部 actor 的送出與回覆共用一次三秒期限；掃描沿用既有計時，不消耗 actor 預算，讓預設五秒用戶端留有接收回覆的時間。滿載的 mailbox 不阻擋其他 session 的查詢。本次登記的 SID、profile、綁定與 alias 在等待期間固定；actor 回覆的身分若已換版，不混入該列。正常回覆內容不變；在期限內未取得符合登記身分回覆的列附 `stale: true`、`stale_reason: "actor_unresponsive"`，正常列省略這兩欄。
 
-未回應列以 manager 既有 profile／身分鏡像組成，`state` 與 schema 不允許空值的執行期欄位取 actor 在事件之間發布的最後已知純量。此固定大小結構不保存字串內容、capture 或完整公開字典；完整列只在這次呼叫中組成。同 SID、同 by-id 且最後狀態為 RELEASED 時，沿用 manager 已實體化釋出紀錄的 `released_by`、`released_at`、`released_reason`；其餘未知且 schema 允許空值的欄位填 `null`，不能把它解讀為確定沒有錯誤、沒有 lease 或沒有活動。`transport_health` 為可省略的未知欄位，未回應列不輸出。
+未回應列以 manager 既有 profile／身分鏡像組成，`state` 與 schema 不允許空值的執行期欄位取 actor 在事件之間發布的最後已知純量。此固定大小結構不保存字串內容、capture 或完整公開字典；完整列只在這次呼叫中組成。同 SID、最後狀態為 RELEASED，且同一份裝置快照以既有無歧義同板判定確認 by-id／by-path／實體路徑相符時（相同名稱沿用離線規則），沿用 manager 已實體化釋出紀錄的 `released_by`、`released_at`、`released_reason`，三欄與正常 actor 初始化共用轉換，前兩欄為字串或 `null`，reason 保留任意 JSON；不同板或名稱有歧義均不帶出。其餘未知且 schema 允許空值的欄位填 `null`，不能把它解讀為確定沒有錯誤、沒有 lease 或沒有活動。`transport_health` 為可省略的未知欄位，未回應列不輸出。
 
 整個 stale 列均為目前狀態未知，不得把最後已知 `READY`／`ATTACHED`／`RELEASED` 或活動分類用作操作許可。`mcu.status` 不把它列為燒錄候選，CLI 更新前的閒置檢查與新版 daemon 狀態驗證會拒絕它。`health.status.sessions` 仍計入這一列；背景結果擷取保留命令 owner 優先，其他候選略過本輪未回應的列，再沿用 registry fallback。`serialwrap-minicom` 的自動選列、等待與重接均不接受 stale READY／ATTACHED，明確指定 stale selector 時保留 selector 並回報未回應。需要完整成功快照的 `list_sessions_checked` 與交接流程維持既有的失敗時拒絕。CLI `session list` 原樣轉交 JSON；`doctor` 目前只讀健康摘要、不逐列列出 session。Python 0.4.x 的鎖內完整快照不變。
 

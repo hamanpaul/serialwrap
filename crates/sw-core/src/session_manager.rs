@@ -137,6 +137,8 @@ pub fn device_sort_key(by_id: &str, by_path: Option<&str>) -> (String, String) {
 
 /// actor 請求的一般等待上限（manager 內部查詢）。
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// BC-50 L7：清單留兩秒給預設五秒用戶端的掃描與回覆成本。
+const LIST_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// issue 282：停機最多等待 echo-paced 命令列收尾的共用期限。
 const SHUTDOWN_LINE_SETTLE_BUDGET: Duration = Duration::from_millis(1250);
 /// `SessionManager::attach_released_placeholder` 的回覆上限（佔位開埠可能阻塞；同 sw-daemon 的 RPC 路由上限）。
@@ -352,11 +354,13 @@ struct Entry {
 
 impl Entry {
     /// BC-50：按需組列，身分取既有鏡像，非空純量取 actor 最後發布值，其餘未知值明確為 null。
-    fn stale_public(&self, released: Option<&crate::state_store::ReleasedRow>) -> PyDict {
+    fn stale_public(&self, released: Option<&ReleasedRow>, devices: &[(String, DeviceInfo)]) -> PyDict {
         let status = *lock(&self.actor.list_status);
         // 只沿用同一 SID、同一裝置且最後狀態仍為 RELEASED 的已提交紀錄。
         let released = released.filter(|row| status.state.as_str() == "RELEASED"
-            && row.by_id_str() == Some(self.profile.device_by_id.as_str()));
+            && row.by_id_str().is_some_and(|name| same_scanned_device(devices, name, &self.profile.device_by_id)));
+        let (released_by, released_at, released_reason) = released
+            .map(release_public_fields).unwrap_or((None, None, PyValue::Null));
         pydict! {
             "session_id" => self.sid.clone(),
             "profile" => self.profile.template.profile_name.clone(),
@@ -399,9 +403,9 @@ impl Entry {
             "rx_rate_bps" => PyValue::Null,
             "outstanding_commands" => PyValue::Int(PyInt::Small(status.outstanding_commands as i128)),
             "activity_classification" => status.activity_classification,
-            "released_by" => released.map_or(PyValue::Null, |row| row.released_by.clone()),
-            "released_at" => released.map_or(PyValue::Null, |row| row.released_at.clone()),
-            "released_reason" => released.map_or(PyValue::Null, |row| row.reason.clone()),
+            "released_by" => released_by,
+            "released_at" => released_at,
+            "released_reason" => released_reason,
             "capture" => PyValue::Null,
             "drain_stalled" => status.drain_stalled,
             "drain_timeout_epoch" => PyValue::Null,
@@ -1727,7 +1731,23 @@ fn is_ok(d: &PyDict) -> bool {
     d.get("ok") == Some(&PyValue::Bool(true))
 }
 
+/// 已載入 release 紀錄的公開轉換；正常 actor 與 stale 列共用，保留既有非字串文字化行為。
+fn release_public_fields(row: &ReleasedRow) -> (Option<String>, Option<String>, PyValue) {
+    let text = |value: &PyValue| match value {
+        PyValue::Str(s) => Some(s.clone()),
+        PyValue::Null => None,
+        other => Some(format!("{other:?}")),
+    };
+    (text(&row.released_by), text(&row.released_at), row.reason.clone())
+}
+
 impl Shared {
+    fn list_query_timeout(&self) -> Duration {
+        #[cfg(feature = "test-fakes")]
+        if let Some(timeout) = *lock(&self.query_timeout_override) { return timeout; }
+        LIST_QUERY_TIMEOUT
+    }
+
     fn query_timeout(&self) -> Duration {
         #[cfg(feature = "test-fakes")]
         if let Some(timeout) = *lock(&self.query_timeout_override) {
@@ -2923,16 +2943,8 @@ impl Shared {
             core.init_session_id(sid.clone());
         }
         if let Some(row) = released {
-            let text = |v: &PyValue| match v {
-                PyValue::Str(s) => Some(s.clone()),
-                PyValue::Null => None,
-                other => Some(format!("{other:?}")),
-            };
-            core.init_released(
-                text(&row.released_by),
-                text(&row.released_at),
-                row.reason.clone(),
-            );
+            let (by, at, reason) = release_public_fields(row);
+            core.init_released(by, at, reason);
         }
         if released_placeholder {
             // S2-PAR-wp510r R5：佔位的 `device.attach` 由佔位 actor 走 W1（設計 §3.1.4 W1）。
@@ -9694,7 +9706,7 @@ impl SessionManager {
             let model = lock(&self.shared.model);
             inner.sessions.values().map(|entry| (
                 entry.sid.clone(), entry.actor.clone(),
-                entry.stale_public(model.materialized_release(&entry.sid)),
+                entry.stale_public(model.materialized_release(&entry.sid), &inner.raw_devices),
             )).collect()
         };
         entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -9702,7 +9714,7 @@ impl SessionManager {
         // 計畫 C1（Q6）：一次請求只掃一次 `/proc`，全部 session 共用同一份快照。
         self.shared.send_console_scan_all(&sids);
         // holder 掃描仍先於 GetState；actor 的共用預算由可開始送出請求時起算。
-        let deadline = self.shared.clock.mono_ns().saturating_add(self.shared.query_timeout().as_nanos() as u64);
+        let deadline = self.shared.clock.mono_ns().saturating_add(self.shared.list_query_timeout().as_nanos() as u64);
         let channels: Vec<_> = entries.iter().map(|_| crossbeam_channel::bounded(1)).collect();
         // 0＝待送，1＝待回覆，2＝完成。滿載 mailbox 也參與 Select，不阻擋其他 actor。
         let mut states = vec![0; entries.len()];
