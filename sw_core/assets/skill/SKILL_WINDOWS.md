@@ -257,7 +257,7 @@ ssh -N -R 7777:127.0.0.1:48700 user@AGENT_OR_RELAY
 
 ## 11. MCU 燒錄（device release / attach）
 
-Rust 0.5.3（issue 435）：YAML target 改 profile 名稱時，舊 RELEASED 列可改歸宣告同板的目前 target，仍維持 RELEASED，須明確 `device attach` 才收回。不同路徑的搬移只採既有首次掃描能唯一確認的同板別名；Windows 掃描的 `DeviceInfo.aliases` 為空，一般 COM 名稱沿用既有字串相等規則，不猜測 COM 對應。離線、掃描失敗、名稱歧義或多 target 宣告時不做別名搬移，之後上線也不自動收回。不增加掃描、不改 state.json 格式，Python 0.4.x 不變。
+Rust 0.5.3（issue 435）：YAML target 改 profile 名稱時，舊 RELEASED 列可改歸宣告同板的目前 target，仍維持 RELEASED，須明確 `device attach` 才收回。不同路徑的搬移只採既有首次掃描能唯一確認的同板別名；Windows 掃描的 `DeviceInfo.aliases` 為空，一般 COM 名稱沿用既有字串相等規則，不猜測 COM 對應。離線、掃描失敗、名稱歧義或多 target 宣告時不做別名搬移，之後上線也不自動收回。不增加掃描、不改 state.json 格式，Python 0.4.x 不變。 已知多板共名時同字串也不搬移；舊列尚未解決歸屬時，同 COM 改名 target 不因舊名稱晚出現而自動開埠，除非同次掃描唯一證明是不同板。明確收回前核對最新掃描：列內原名與 target 無法確認仍屬同板時維持 RELEASED、回既有 `DEVICE_NOT_PRESENT`，先核對裝置路徑及 binding 再收回。released 列的 sid 優先於其他 session 的 binding。
 
 Windows 燒錄工具直接獨佔開 `COMx`，serialwrap 只需讓出 handle：
 
