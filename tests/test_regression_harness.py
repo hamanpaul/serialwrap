@@ -490,10 +490,159 @@ def test_i282_echo_watcher_waits_for_restore_signal_and_has_fallback_cleanup():
     assert "target_size=1024" in script
     assert '[ ! -e "$done_path" ]' in script
     assert '[ "$elapsed" -lt 180 ]' in script
-    assert 'stty echo </dev/tty >/dev/null 2>&1 || :' in script
-    assert 'stty -echo </dev/tty || exit 1' in script
     assert "I282_ECHO_RESTORED_%s" in script
     assert "'test'" in script
+    # 每輪凍結互動 shell（行編輯器自己回顯，單靠 stty -echo 停不了），並有解凍與失效保險。
+    assert 'kill -STOP "$shell_pid"' in script
+    assert 'kill -CONT "$shell_pid"' in script
+    assert "I282_ECHO_OFF_%s_%s" in script
+    assert "sleep 9; kill -CONT" in script, "watcher 被殺時 shell 不得永久凍結"
+    assert '[ -e "$done_path" ] && break 2' in script, "凍結過後收到 done 仍須印出復原標記"
+    assert '[ "$shell_pid" -gt 1 ] || exit 1' in script, "PPID 不可能是 init"
+    # echo 只在核心回顯時才動，且必須先復原再解凍，否則與行編輯器競爭 tty 模式。
+    assert script.index('stty echo </dev/tty\n    echo_off=') < script.index(
+        'kill -CONT "$shell_pid"\n    target_size'
+    )
+
+
+def test_i282_echo_watcher_rejects_non_positive_parameters():
+    for kwargs in ({"chunk_size": 0}, {"hold_s": 0}, {"max_rounds": 0}):
+        with pytest.raises(ValueError):
+            f07._echo_stall_watcher_script(nonce="t", **kwargs)
+
+
+def test_i282_echo_watcher_freezes_shell_then_releases_on_done_signal(tmp_path):
+    """在真的 sh 與 pty 上跑 watcher：shell 被凍結 hold_s 秒、印出輪次標記，之後等 done 檔再復原。"""
+    import glob
+    import os
+    import pty
+    import select
+    import time
+
+    nonce = os.urandom(4).hex()
+    upload = f"/tmp/.sw_upload_{os.urandom(6).hex()}"
+    script_path = tmp_path / "watcher.sh"
+    script_path.write_text(
+        f07._echo_stall_watcher_script(nonce=nonce, chunk_size=8, hold_s=2, max_rounds=2),
+        encoding="utf-8",
+    )
+    done_path = f"/tmp/.i282-echo-watcher-{nonce}.done"
+    # 與正式流程相同：把當下已存在的暫存檔當基準傳給 watcher（本機 /tmp 可能有舊檔）。
+    baseline = " ".join(sorted(glob.glob("/tmp/.sw_upload_*")))
+    pid, fd = pty.fork()
+    if pid == 0:  # 子行程：充當「互動 shell」，把 watcher 當背景工作並等它
+        os.execvp("sh", ["sh", "-c", f"sh {script_path} {baseline} </dev/null >/dev/tty 2>&1 & wait"])
+    output = b""
+
+    def pump(seconds: float) -> None:
+        nonlocal output
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            ready, _, _ = select.select([fd], [], [], 0.1)
+            if ready:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                output += chunk
+
+    def state() -> str:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as handle:
+            return handle.read().rsplit(")", 1)[1].split()[0]
+
+    try:
+        pump(1.5)
+        assert state() != "T"
+        with open(upload, "wb") as handle:
+            handle.write(b"x" * 16)  # 達到 2 個 chunk（8 位元組）的門檻
+        deadline = time.monotonic() + 8.0
+        while f"I282_ECHO_OFF_{nonce}_1".encode() not in output and time.monotonic() < deadline:
+            pump(0.2)
+        assert f"I282_ECHO_OFF_{nonce}_1".encode() in output
+        assert f"I282_PRE_{nonce}_TEMP {upload} 16".encode() in output
+        assert state() == "T", "標記出現時 shell 必須已被凍結"
+        deadline = time.monotonic() + 6.0
+        while state() == "T" and time.monotonic() < deadline:
+            pump(0.2)
+        assert state() != "T", "hold_s 之後必須自動解凍"
+        assert f"I282_ECHO_RESTORED_{nonce}".encode() not in output, "done 檔出現前不得宣告復原"
+        open(done_path, "w").close()
+        deadline = time.monotonic() + 6.0
+        while f"I282_ECHO_RESTORED_{nonce}".encode() not in output and time.monotonic() < deadline:
+            pump(0.2)
+        assert f"I282_ECHO_RESTORED_{nonce}".encode() in output
+    finally:
+        for path in (upload, done_path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        os.close(fd)
+
+
+def test_i282_partial_echo_accepts_editor_wrap_but_not_submitted_line():
+    marker = "I282_ECHO_OFF_t_1"
+    wrapped = (
+        b"printf '%s' " + b"A" * 120 + b"\r\r\n" + b"B" * 60 + b"\r\n" + marker.encode() + b"\r\n"
+    )
+    partial = f07._uart_partial_chunk_echo(wrapped, marker)
+    assert partial is not None
+    assert partial.endswith(b"B" * 60)
+
+    submitted = b"printf '%s' " + b"A" * 120 + b"\r\nSW_XFER_CHUNK_42\r\n" + marker.encode() + b"\r\n"
+    assert f07._uart_partial_chunk_echo(submitted, marker) is None
+    submitted_after_wrap = (
+        b"printf '%s' " + b"A" * 120 + b"\r\r\n" + b"B" * 5 + b"\r\n\r\n" + marker.encode() + b"\r\n"
+    )
+    assert f07._uart_partial_chunk_echo(submitted_after_wrap, marker) is None
+    # 沒有任何 base64 字元就不算半行
+    assert f07._uart_partial_chunk_echo(b"printf '%s' \r\n" + marker.encode(), marker) is None
+
+
+def test_i282_latest_echo_off_marker_tracks_the_newest_round():
+    assert f07._latest_echo_off_marker(b"noise", "abc") is None
+    stream = b"\r\nI282_ECHO_OFF_abc_1\r\n...\r\nI282_ECHO_OFF_abc_2\r\nI282_ECHO_OFF_other_9\r\n"
+    assert f07._latest_echo_off_marker(stream, "abc") == "I282_ECHO_OFF_abc_2"
+    assert f07._latest_echo_off_marker(stream, "other") == "I282_ECHO_OFF_other_9"
+
+
+def test_i282_skip_diagnostics_explain_why_push_never_stalled():
+    nonce = "ab12"
+    chunk = b"printf '%s' QUJD | base64 -d >> /tmp/.sw_upload_0123456789ab && printf SW_XFER_CHUNK_42\n"
+    wal_text = "\n".join([
+        _wal_record(1, "TX", chunk, "ft-12345678-0"),
+        _wal_record(2, "TX", chunk, "ft-12345678-1"),
+        _wal_record(3, "RX", f"\nI282_ECHO_OFF_{nonce}_1\n".encode()),
+        _wal_record(4, "RX", f"I282_PRE_{nonce}_TEMP /tmp/.sw_upload_0123456789ab 1024\n".encode()),
+        _wal_record(5, "RX", b"printf '%s' QUJD\r\nSW_XFER_CHUNK_42\r\n"),
+        _wal_record(6, "TX", chunk, "ft-12345678-2"),
+    ])
+    bridge = f"x\r\nI282_ECHO_OFF_{nonce}_1\r\n".encode()
+
+    diag = f07._midline_skip_diagnostics(
+        wal_text, bridge_rx_bytes=bridge, nonce=nonce,
+        push_reply={"ok": True, "chunks": 128}, foreground_busy=True,
+    )
+
+    assert diag["push_reply"] == {"ok": True, "chunks": 128}
+    assert diag["wal_transfer_chunk_commands"] == 3
+    assert diag["echo_off_rounds_in_bridge_rx"] == 1
+    assert diag["echo_off_marker_in_wal_rx"] is True
+    assert diag["watcher_temp_markers_in_wal_rx"] == 1
+    assert diag["chunk_commands_sent_before_echo_off_marker"] == 2
+    assert diag["chunk_echo_bodies_in_rx_after_echo_off_marker"] == 1, "關 echo 後仍在回顯＝停不下來"
+    assert diag["partial_chunk_echo_bytes"] == 0
+    assert diag["foreground_busy_last"] is True
 
 
 def test_i282_case_uses_midline_and_post_restart_temp_oracles():
