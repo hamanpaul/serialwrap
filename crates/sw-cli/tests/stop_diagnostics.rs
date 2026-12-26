@@ -148,3 +148,45 @@ fn w5_recovery_documents_separate_stall_from_stuck_stop() {
         assert!(text.contains("wsl --shutdown"));
     }
 }
+
+#[test]
+fn w3_missing_wchan_with_live_status_is_not_stopped() {
+    let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
+    let root = fixture("R (running)", "0000000000000000");
+    fs::remove_file(root.path().join(PID.to_string()).join("wchan")).unwrap();
+    failed_stop(&t);
+    let (_, doc, _) = run(&t, &root, &["service", "stop"]);
+    let d = diagnostics(&doc);
+    assert_eq!(d.get("status"), Some(&PyValue::Str("observed".into())));
+    assert_eq!(d.get("state"), Some(&PyValue::Str("R".into())));
+    assert_eq!(d.get("wchan"), Some(&PyValue::Null));
+    assert_eq!(d.get("unavailable"), Some(&PyValue::Str("wchan_unreadable".into())));
+}
+
+#[test]
+fn w2_doctor_d_without_pending_kill_and_zombie_are_not_stuck() {
+    for state in ["D (disk sleep)", "Z (zombie)"] {
+        let t = TestEnv::posix();
+        let root = fixture(state, "0000000000000000");
+        let (_, doc, _) = run(&t, &root, &["doctor"]);
+        let text = format!("{doc:?}");
+        assert!(!text.contains("再送 SIGKILL 無效"));
+        assert!(!text.contains("stop_diagnostics"));
+        assert!(!text.contains("偵測到多開"));
+    }
+}
+
+#[test]
+fn w3_failed_stop_with_unknown_pid_explicitly_degrades() {
+    let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
+    let root = fixture("D (disk sleep)", "0000000000000100");
+    failed_stop(&t);
+    t.service().set_main_pid(&SupervisionMode::SystemdUser, Err("permission".into()));
+    let (rc, doc, err) = run(&t, &root, &["service", "stop"]);
+    assert_eq!(rc, 2);
+    let d = diagnostics(&doc);
+    assert_eq!(d.get("pid"), Some(&PyValue::Null));
+    assert_eq!(d.get("status"), Some(&PyValue::Str("unavailable".into())));
+    assert!(err.contains("未知"));
+    assert!(!err.contains("再送 SIGKILL 無效"));
+}
