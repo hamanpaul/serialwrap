@@ -1949,6 +1949,10 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
         } else {
             Some(received)
         };
+        for token in [91, 17] {
+            exec.execute(Effect::ConsoleInputBarrier { token }, &tx, &tx);
+        }
+        assert_eq!(lock(&critical).input_barrier, Some(91));
         exec.serial_console_port = Some("/fake/console".into());
         lock(&exec.opened_listener).insert(5);
         exec.execute(
@@ -2406,4 +2410,296 @@ fn fallback_reattach_cancelled_during_open_closes_without_probe_or_reopen() {
     assert!(!m.device(REAL).is_open());
     assert!(m.device(REAL).take_tx().is_empty());
     assert!(!shared.unconfirmed_closes.contains(BY));
+}
+
+#[test]
+fn release_empty_held_and_already_claimed_parked_ops_settle_only_owned_tokens() {
+    for mode in [
+        "owned-empty",
+        "parked-empty",
+        "parked-closing",
+        "parked-missing",
+    ] {
+        let m = rig();
+        let shared = &m.mgr.shared;
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        let mut inner = lock(&shared.inner);
+        let actor = inner.actor_id("t:COM0").unwrap();
+        if mode != "parked-missing" {
+            inner
+                .custody
+                .register_with_token(
+                    BY,
+                    op.token,
+                    REAL,
+                    CustodyOwner::Session { actor },
+                    CustodyTaker::OpenJob { actor },
+                )
+                .unwrap();
+            inner.custody.custody.get_mut(BY).unwrap().phase = if mode == "parked-closing" {
+                CustodyPhase::Closing {
+                    job: "already-closing".into(),
+                }
+            } else {
+                CustodyPhase::Held { parts: None }
+            };
+        }
+        if mode.starts_with("parked-") {
+            op.parked.store(true, Ordering::SeqCst);
+            inner.inflight.insert(BY.into(), op.clone());
+        }
+        let deadline = Instant::now() + WAIT;
+        let (claims, parts) =
+            Shared::claim_by_id_for_release_locked(&mut inner, "t:COM0", BY, deadline);
+        assert!(parts.is_none());
+        if mode == "parked-closing" {
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].token, op.token);
+            assert_eq!(claims[0].deadline, deadline);
+            assert_eq!(claims[0].outcome, CustodyClaimOutcome::Closing);
+            assert!(!inner.custody.terminals.contains_key(&op.token));
+        } else {
+            assert!(claims.is_empty(), "{mode}");
+            if mode.ends_with("empty") {
+                assert!(matches!(
+                    inner.custody.terminals[&op.token].handle,
+                    TerminalHandle::NoHandle
+                ));
+                assert!(!inner.custody.custody.contains_key(BY));
+            }
+        }
+        assert!(!inner.inflight.contains_key(BY));
+        inner.custody.custody.clear();
+        assert_eq!(m.serial.open_attempts(REAL), 0);
+    }
+}
+
+#[test]
+fn bootstrap_skips_empty_binding_and_rejects_surrogate_before_writing() {
+    let yaml = SHELL_PROFILE.replace("device_by_id: /s/by-id/usb-A", "device_by_id: ''");
+    let empty = ManagerRig::with(&yaml, LoadedState::default(), None);
+    assert!(lock(&empty.mgr.shared.inner).sessions.is_empty());
+    assert!(empty.mgr.startup_error().is_none());
+    assert!(empty.load_state_now().bindings.is_empty());
+    let mut loaded = LoadedState {
+        lone_surrogates: true,
+        ..LoadedState::default()
+    };
+    loaded
+        .aliases
+        .insert("\u{10f800}".into(), pydict! { "session_id" => "old:COM9" });
+    let invalid = ManagerRig::with(SHELL_PROFILE, loaded, None);
+    let error = invalid
+        .mgr
+        .startup_error()
+        .expect("孤立 surrogate 不可落盤");
+    assert!(error.contains("UnicodeEncodeError"), "{error}");
+    assert_eq!(invalid.state_writes(), 0);
+    assert!(invalid.fs.bytes(&invalid.state_path).is_none());
+    assert_eq!(invalid.serial.open_attempts(REAL), 0);
+}
+
+#[test]
+fn executor_discards_only_selected_console_and_drains_unadopted_listener() {
+    use sw_pal::console_pty::ConsoleTransportFactory;
+    let m = rig();
+    let (mut exec, _) = executor(&m);
+    let factory = sw_pal::fakes::console::FakeConsoleFactory::new(sw_pal::ConsoleKind::Pty);
+    let pending = Arc::new(PendingPty::new(factory.create_pty().unwrap()));
+    let spare = Arc::new(PendingPty::new(factory.create_pty().unwrap()));
+    lock(&exec.io.pending_pty).insert(71, pending.clone());
+    lock(&exec.io.pending_pty).insert(72, spare.clone());
+    let (tx, _) = crate::mailbox::control_channel(8);
+    exec.execute(Effect::ConsoleDiscard { token: 71 }, &tx, &tx);
+    assert!(matches!(
+        lock(&pending.state).outcome,
+        PendingPtyOutcome::Cancelled
+    ));
+    assert!(lock(&pending.state).pair.is_none());
+    assert_eq!(
+        lock(&exec.io.pending_pty)
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![72]
+    );
+    assert!(matches!(
+        lock(&spare.state).outcome,
+        PendingPtyOutcome::Pending
+    ));
+    assert!(lock(&spare.state).pair.is_some());
+    lock(&exec.opened_listener).extend([31, 32]);
+    exec.execute(
+        Effect::BeginDrain {
+            stop_id: crate::drain::StopId(71),
+            epoch: 31,
+        },
+        &tx,
+        &tx,
+    );
+    assert_eq!(exec.listener_epoch, None);
+    assert_eq!(*lock(&exec.opened_listener), [32].into_iter().collect());
+    assert!(lock(&exec.workers).is_empty());
+    assert_eq!(m.serial.open_attempts(REAL), 0);
+}
+
+#[test]
+fn executor_rejected_persistence_keeps_model_delta_and_returns_exact_failure() {
+    let m = rig();
+    let before = m.state_text();
+    let (mut exec, _) = executor(&m);
+    let (disconnected, gone) = crossbeam_channel::bounded(1);
+    drop(gone);
+    exec.persist_jobs.tx = Some(disconnected);
+    let (tx, events) = crate::mailbox::control_channel(8);
+    let row = pydict! { "session_id" => "t:COM0", "marker" => "未寫入" };
+    exec.execute(
+        Effect::Persist {
+            commit_id: 919,
+            delta: StateDelta::AliasSet {
+                alias: "pending".into(),
+                row: Some(row.clone()),
+            },
+        },
+        &tx,
+        &tx,
+    );
+    let ControlEvent::StateCommitted { commit_id, result } = events.recv_timeout(WAIT).unwrap()
+    else {
+        panic!("必須回覆持久化結果");
+    };
+    assert_eq!(commit_id, 919);
+    let error = result.unwrap_err();
+    assert_eq!(error.kind, PalErrorKind::Io);
+    assert_eq!(error.py_message, "持久化工作者無法受理");
+    assert_eq!(m.mgr.shared.model_snapshot().aliases["pending"], row);
+    assert_eq!(m.state_text(), before);
+    assert_eq!(exec.persist_jobs.pending.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn worker_offer_waits_for_existing_closer_but_missing_record_releases_actor() {
+    for closing in [false, true] {
+        let m = rig();
+        let shared = &m.mgr.shared;
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        op.cancel();
+        if closing {
+            let mut inner = lock(&shared.inner);
+            inner
+                .custody
+                .register_with_token(
+                    BY,
+                    op.token,
+                    REAL,
+                    CustodyOwner::Worker("既有關閉者".into()),
+                    CustodyTaker::Worker("既有關閉者".into()),
+                )
+                .unwrap();
+            inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Closing {
+                job: "original".into(),
+            };
+        }
+        assert!(shared.offer_worker_custody("t:COM0", BY, op.token, REAL, &op));
+        let next = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        assert_eq!(
+            shared.begin_external_attach("t:COM0", BY, next.token, REAL),
+            !closing,
+            "紀錄消失應解除外部 attach；既有關閉者尚未回報時繼續等待"
+        );
+        shared.notify_external_terminal(
+            "t:COM0",
+            if closing { op.token } else { next.token },
+            true,
+            None,
+        );
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
+        let mut inner = lock(&shared.inner);
+        assert!(!inner.custody.terminals.contains_key(&op.token));
+        if closing {
+            assert!(
+                matches!(&inner.custody.custody[BY].phase, CustodyPhase::Closing { job } if job == "original")
+            );
+        } else {
+            assert!(!inner.custody.custody.contains_key(BY));
+        }
+        assert_eq!(m.serial.open_attempts(REAL), 0);
+        inner.custody.custody.clear();
+    }
+}
+
+#[test]
+fn retirement_without_held_handle_preserves_custody_without_inventing_close_receipt() {
+    let m = rig();
+    publish_device(&m);
+    let (mut exec, _) = executor(&m);
+    let token = {
+        let mut inner = lock(&m.mgr.shared.inner);
+        inner
+            .sessions
+            .get_mut("t:COM0")
+            .unwrap()
+            .released_placeholder = true;
+        let token = inner
+            .custody
+            .register(
+                BY,
+                REAL,
+                CustodyOwner::Session {
+                    actor: exec.actor_id,
+                },
+                CustodyTaker::Worker("empty".into()),
+            )
+            .unwrap();
+        inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Held { parts: None };
+        token
+    };
+    let before = m.state_text();
+    let (tx, _) = crate::mailbox::control_channel(8);
+    let mut feedback = VecDeque::new();
+    exec.retire_placeholder(
+        token,
+        crate::session_core::RetireKind::Opened,
+        REAL,
+        &tx,
+        &mut feedback,
+    );
+    assert!(
+        matches!(feedback.pop_front(), Some(ControlEvent::RetireResult {
+        token: actual, outcome: crate::mailbox::RetireOutcome::Invalid { device: false, closing: true }
+    }) if actual == token)
+    );
+    assert!(feedback.is_empty());
+    let inner = lock(&m.mgr.shared.inner);
+    assert!(inner.sessions["t:COM0"].released_placeholder);
+    assert!(matches!(
+        inner.custody.custody[BY].phase,
+        CustodyPhase::Held { parts: None }
+    ));
+    assert!(!inner.custody.terminals.contains_key(&token));
+    assert_eq!(m.state_text(), before);
+    assert_eq!(m.serial.open_attempts(REAL), 0);
+}
+
+#[test]
+fn bind_during_manager_stop_preserves_disk_binding_and_never_opens() {
+    let m = rig();
+    let before = m.state_text();
+    lock(&m.mgr.shared.inner).stopping = true;
+    let mut requested = None;
+    let error = m
+        .mgr
+        .bind_with("COM0", "new-board", &mut requested)
+        .unwrap_err();
+    assert_eq!(error.message, "daemon stopping");
+    assert!(requested.is_none());
+    assert_eq!(m.state_text(), before);
+    assert_eq!(
+        lock(&m.mgr.shared.inner).sessions["t:COM0"]
+            .profile
+            .device_by_id,
+        BY
+    );
+    assert_eq!(m.serial.open_attempts(REAL), 0);
+    lock(&m.mgr.shared.inner).stopping = false;
 }
