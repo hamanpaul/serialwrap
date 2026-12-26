@@ -98,7 +98,17 @@ repo SHALL 提供 `docs/func-test/realhw-stability-checklist.md`：P0/P1 逐 cas
 - **THEN** CaseResult 帶 `category="environment"`、`reason_code="base64_missing"`，報表分類欄如實呈現
 
 ### Requirement: remote 隧道實機驗證（tier `remote`）
-套件 SHALL 提供 7 個 remote case：`rm-topo-direct`／`rm-topo-nat-host`／`rm-topo-dual-nat`／`rm-topo-gwports` SHALL 逐拓樸包裝 `tools/docker/remote_tunnel_test.sh`（該 script SHALL 增加逐拓樸分派參數），以 exit code＋log 尾段產 verdict 與 evidence（容器封閉世界、驗工具鏈）；`rm-live-e2e`／`rm-live-orphan`／`rm-live-cycle` SHALL 以 docker 容器為 ssh 對端、對**部署 daemon＋真板**驗證：`-R` expose 後容器內 agent 穿隧道執行 `session list` 與 `cmd submit`（真板回 marker、WAL source 歸因正確）、`kill -9` ssh 後 `remote status` prune 自癒、連續 open/close ×5 registry 不累積；rm-live 全程 SHALL 斷言 live daemon pid 不變、結尾 `remote close all` 後 state dir 淨空。requires：rm-topo→`docker`；rm-live→`docker`＋`two_boards`＋`remote_capability`。全族非破壞性。image 建置 SHALL 延遲到第一個 rm-topo case 並以 build log 為 evidence。rm-live 與 rm-topo SHALL 使用不同容器名前綴且各自 teardown（finally 掃殘留容器/network）。
+
+套件 SHALL 提供 7 個 remote case：`rm-topo-direct`／`rm-topo-nat-host`／`rm-topo-dual-nat`／`rm-topo-gwports` SHALL 逐拓樸包裝 `tools/docker/remote_tunnel_test.sh`（該 script SHALL 增加逐拓樸分派參數），以 exit code＋log 尾段產 verdict 與 evidence（容器封閉世界、驗工具鏈）；
+
+#### Scenario: remote 拓樸包裝工具鏈
+
+- **WHEN** 執行 `rm-topo-direct`／`rm-topo-nat-host`／`rm-topo-dual-nat`／`rm-topo-gwports`
+- **THEN** 逐拓樸包裝 `tools/docker/remote_tunnel_test.sh`，以 exit code＋log 尾段產 verdict 與 evidence（容器封閉世界、驗工具鏈）
+
+### Requirement: remote live 案例驗證部署 daemon 與真板
+
+套件 SHALL 提供 7 個 remote case：`rm-live-e2e`／`rm-live-orphan`／`rm-live-cycle` SHALL 以 docker 容器為 ssh 對端、對**部署 daemon＋真板**驗證：`-R` expose 後容器內 agent 穿隧道執行 `session list` 與 `cmd submit`（真板回 marker、WAL source 歸因正確）、`kill -9` ssh 後 `remote status` prune 自癒、連續 open/close ×5 registry 不累積；
 
 #### Scenario: 穿隧道端到端
 - **WHEN** `rm-live-e2e` 開 `-R` expose 至容器後於容器內 `cmd submit --selector COM0 --cmd "echo <marker>"`
@@ -107,6 +117,42 @@ repo SHALL 提供 `docs/func-test/realhw-stability-checklist.md`：P0/P1 逐 cas
 #### Scenario: 孤兒隧道自癒
 - **WHEN** `rm-live-orphan` 對隧道 ssh 進程 `kill -9` 後執行 `remote status`
 - **THEN** 孤兒被 prune、狀態檔清除、隨後重新 open 成功
+
+### Requirement: remote live 保持 daemon 與清空狀態
+
+套件 SHALL 提供 7 個 remote case：rm-live 全程 SHALL 斷言 live daemon pid 不變、結尾 `remote close all` 後 state dir 淨空。
+
+#### Scenario: rm-live 收尾狀態淨空
+
+- **WHEN** rm-live 執行至結尾 `remote close all`
+- **THEN** live daemon pid 全程不變，state dir 淨空
+
+### Requirement: remote 案例能力與非破壞性標記
+
+套件 SHALL 提供 7 個 remote case：requires：rm-topo→`docker`；rm-live→`docker`＋`two_boards`＋`remote_capability`。全族非破壞性。
+
+#### Scenario: remote 能力需求依族宣告
+
+- **WHEN** 套件提供 remote case
+- **THEN** rm-topo requires 為 `docker`；rm-live requires 為 `docker`＋`two_boards`＋`remote_capability`，全族非破壞性
+
+### Requirement: remote image 延遲建置與 evidence
+
+image 建置 SHALL 延遲到第一個 rm-topo case 並以 build log 為 evidence。
+
+#### Scenario: 首個 rm-topo 才建 image
+
+- **WHEN** 執行第一個 rm-topo case
+- **THEN** image 建置於此時進行，build log 作為 evidence
+
+### Requirement: remote 容器前綴與清掃隔離
+
+rm-live 與 rm-topo SHALL 使用不同容器名前綴且各自 teardown（finally 掃殘留容器/network）。
+
+#### Scenario: remote 兩族各自清掃
+
+- **WHEN** rm-live 與 rm-topo 執行及 teardown
+- **THEN** 使用不同容器名前綴且各自 teardown，finally 掃殘留容器/network
 
 ### Requirement: hp-cycle Windows 端自動救援
 `p1-hp-cycle` 於 usbipd attach 回插失敗時 SHALL 執行自動救援鏈：以 `WinSwCli`（經 `/mnt/c/...` 呼叫 Windows 端 serialwrap.exe）探測 Windows 端是否持有目標裝置；持有則 Windows 端 `device release` 後重試 attach（至多 2 次），救援過程記入 evidence；救援成功則 case 照常收尾。救援失敗 SHALL FAIL＝`category="environment"`、`reason_code="windows_daemon_holds_device"` 並標 attended；後續依賴 case 走既有 broken_by SKIP。救援決策 SHALL 為純函式（注入探測結果、回傳動作序列），與 subprocess 執行層分離。
