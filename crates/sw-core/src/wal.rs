@@ -2315,6 +2315,26 @@ mod c6_health_cost {
         assert!(String::from_utf8_lossy(&bytes).contains("WAL_RECREATED_AFTER_EXTERNAL_UNLINK"));
     }
     #[test]
+    fn c6_mixed_tx_does_not_postpone_rx_identity_check() {
+        let fs = FakeWalFs::new(); let clock = FakeClock::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), clock.clone());
+        append(&w);
+        clock.advance_now(std::time::Duration::from_millis(49));
+        assert!(w.append(WalAppendReq { com: "COM0", dir: "TX", source: "agent",
+            payload: b"tx", cmd_id: None, loss_flag: false, meta: None }).ok);
+        fs.external_replace(Path::new("/c6/raw.wal.ndjson"), b"");
+        clock.advance_now(std::time::Duration::from_millis(1));
+        append(&w);
+        let bytes = fs.contents(Path::new("/c6/raw.wal.ndjson")).unwrap();
+        let rows: Vec<PyValue> = String::from_utf8(bytes).unwrap().lines()
+            .map(|line| sw_proto::pyjson::loads(line).unwrap()).collect();
+        assert_eq!(rows.len(), 2, "到期 RX 必須落在新 inode，且先寫重建 META");
+        assert_eq!(rows[0].get("dir").and_then(PyValue::as_str), Some("META"));
+        assert_eq!(rows[0].get("meta").and_then(|m| m.get("event")).and_then(PyValue::as_str), Some("WAL_RECREATED_AFTER_EXTERNAL_UNLINK"));
+        assert_eq!(rows[1].get("dir").and_then(PyValue::as_str), Some("RX"));
+        assert_eq!(rows[1].get("payload_b64").and_then(PyValue::as_str), Some("aGVsbG8="));
+    }
+    #[test]
     fn x9_non_rx_and_health_remain_immediate() {
         let fs = FakeWalFs::new();
         let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());

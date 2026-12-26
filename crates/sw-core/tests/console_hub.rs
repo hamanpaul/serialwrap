@@ -695,3 +695,47 @@ fn c6_x11_adopt_does_not_replay_accumulated_rx_to_new_client() {
     assert_eq!(old.written(), b"before-adopt");
     assert!(new.written().is_empty(), "X11：新 client 不重複回放先前 RX");
 }
+
+#[test]
+fn c6_x11_scan_deadline_flushes_writable_tail_and_discards_blocked_display() {
+    let t = HubHarness::pty("COM0");
+    let fast = t.adopt_pty_with(FakeIo::unbounded());
+    let slow = t.adopt_pty_with(FakeIo::stalled());
+    t.fake.set_held(Some(Default::default())); t.settle();
+    t.advance(Duration::from_millis(5950)); t.settle();
+    t.stall();
+    assert!(t.reader_push(b"tail"));
+    t.clock.advance_now(Duration::from_millis(50));
+    t.unstall(); t.settle();
+    assert_eq!(fast.written(), b"tail", "scan 不得清掉可寫 PTY 的最後一段");
+    assert!(slow.written().is_empty());
+    assert_eq!(t.ring_display_bytes(&slow.client_id()), 0, "寫不進的 Display 仍照既有規則清空");
+}
+
+#[test]
+fn c6_x11_control_and_rx_keep_both_enqueue_orders() {
+    for rx_first in [true, false] {
+        let t = HubHarness::pty("COM0");
+        let c = t.adopt_pty_with(FakeIo::unbounded());
+        t.fake.set_held(Some(Default::default())); t.settle();
+        t.advance(Duration::from_secs(4)); t.settle(); t.stall();
+        if rx_first { assert!(t.reader_push(b"R")); }
+        t.hub.out(c.client_id(), OutItem::Control(b"C".to_vec()));
+        if !rx_first { assert!(t.reader_push(b"R")); }
+        t.unstall(); t.settle();
+        assert_eq!(c.written(), if rx_first { b"RC" } else { b"CR" }, "依成功入列順序交付");
+    }
+}
+
+#[test]
+fn c6_x11_adopt_then_rx_delivers_to_new_client() {
+    let t = HubHarness::pty("COM0");
+    let old = t.adopt_pty_with(FakeIo::unbounded());
+    t.fake.set_held(Some(Default::default())); t.settle();
+    t.advance(Duration::from_secs(4)); t.settle(); t.stall();
+    let new = t.adopt_pty_with(FakeIo::unbounded());
+    assert!(t.reader_push(b"after-adopt"));
+    t.unstall(); t.settle();
+    assert_eq!(old.written(), b"after-adopt");
+    assert_eq!(new.written(), b"after-adopt", "Adopt 之後的 RX 屬於新 client");
+}

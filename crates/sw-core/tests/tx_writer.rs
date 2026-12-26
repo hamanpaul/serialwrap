@@ -2598,3 +2598,26 @@ fn submit_gate_rejects_every_class_when_shutdown_has_no_open_line() {
         assert_eq!(gate.last_reject.get(), Some(FenceReject::Frozen));
     }
 }
+
+#[test]
+fn c6_delayed_rx_health_is_refreshed_before_protected_tx() {
+    for class in [TxClass::LoginProbe, TxClass::ReadyReconfirm,
+        TxClass::SystemRecoverKey, TxClass::SelfTestProbe] {
+        let r = rig();
+        let sink = WalHealthFanout::new();
+        r.wal.set_health_sink(sink.clone());
+        sink.register(r.fence.clone());
+        r.fence.with(|s| s.self_test_probe_owner = Some(OpId(1)));
+        let append_rx = || r.wal.append(WalAppendReq { com: "COM0", dir: "RX", source: "device",
+            payload: b"rx", cmd_id: None, loss_flag: false, meta: None });
+        assert!(append_rx().ok);
+        r.wfs.set_dir_writable(Path::new("/w"), false);
+        assert!(append_rx().ok);
+        assert!(!r.fence.with(|s| s.wal_unhealthy), "X10 允許 RX 通知延後");
+        assert!(!r.wal.health().healthy);
+        let report = send(&r, class, 1, 7, b"probe\n");
+        assert!(r.dev.take_tx().is_empty(), "{class:?} 不得沿用過舊健康狀態送出");
+        assert_eq!(report.result.outcome, TxOutcome::NotSubmitted);
+        assert_eq!(report.reject, Some(FenceReject::WalUnhealthy));
+    }
+}
