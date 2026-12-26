@@ -1163,3 +1163,94 @@ fn m3_second_reload_before_bridge_retries_fallback_with_latest_uart() {
         if !hit { assert_eq!(profile.template.platform, "passthrough"); }
     }
 }
+
+/// M8：以既有 post_take 事件停在重物化後、bridge 提交前；所有測試都先驗證拒絕。
+fn provisional_detection() -> (ServiceRig, Arc<Source>, sw_pal::fakes::serial::FakeDevice, crossbeam_channel::Sender<()>) {
+    use std::time::Duration;
+    let (r, source, dev) = fallback_board();
+    attach_fallback(&r);
+    *source.0.lock().unwrap() = detected_board_yaml(57600);
+    assert_ok(&reload(&r));
+    install_shell_replies(&dev);
+    dev.on_tx_match(r"^$", Box::new(|_| b"root@t:/# ".to_vec()));
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+    r.mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
+        entered_tx.send(()).unwrap();
+        sw_pal::fakes::settle::stall_until_ready("M8 暫定偵測窗口", &resume_rx);
+        resume_rx.recv_timeout(Duration::from_secs(30)).expect("放行暫定偵測");
+    }));
+    assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
+    entered_rx.recv_timeout(Duration::from_secs(30)).expect("進入暫定偵測窗口");
+    (r, source, dev, resume_tx)
+}
+
+fn assert_provisional_reload_conflict(r: &ServiceRig, source: &Source) {
+    let before = r.mgr.profile_catalog();
+    *source.0.lock().unwrap() = detected_board_yaml(38400);
+    let reply = reload(r);
+    assert_eq!(reply.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"), "{reply:?}");
+    let conflicts = reply.get("conflicts").and_then(PyValue::as_array).unwrap();
+    assert!(conflicts.iter().any(|value| match value {
+        PyValue::Dict(row) => row.get("session").and_then(PyValue::as_str) == Some("COM0")
+            && row.get("reason").and_then(PyValue::as_str) == Some("正在重新偵測 profile，完成後再重讀"),
+        _ => false,
+    }), "{reply:?}");
+    assert!(Arc::ptr_eq(&before, &r.mgr.profile_catalog()), "拒絕不得交換設定或世代");
+}
+
+#[test]
+fn m8_provisional_detection_rejects_reload_until_bridge_commit() {
+    let (r, source, dev, resume) = provisional_detection();
+    assert_provisional_reload_conflict(&r, &source);
+    // 同名 pin 可以寫入，但窗口內不能讓第二份設定進入 catalog。
+    assert_ok(&r.call("session.pin", r#"{"selector":"COM0","profile":"board"}"#));
+    resume.send(()).unwrap();
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.wait_state("COM0", "READY");
+    assert_eq!(r.mgr.profile_for_test("board:COM0").unwrap().template.uart.baud, sw_proto::pyjson::PyInt::Small(57600));
+    assert_eq!(dev.configs().last().unwrap().baud, 57600);
+    assert_ok(&reload(&r));
+    assert_eq!(r.mgr.profile_catalog().generation, 3);
+    assert_eq!(r.mgr.profile_catalog().load.templates[0].uart.baud, sw_proto::pyjson::PyInt::Small(38400));
+    assert_eq!(dev.configs().last().unwrap().baud, 57600, "重讀不改既有 bridge");
+}
+
+#[test]
+fn m8_provisional_detection_failure_closes_window() {
+    let (r, source, dev, resume) = provisional_detection();
+    assert_provisional_reload_conflict(&r, &source);
+    dev.fail_configure(sw_pal::traits::PalError::plain(sw_pal::traits::PalErrorKind::Io, "M8 設定失敗"));
+    resume.send(()).unwrap();
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
+    let row = r.session("COM0").unwrap();
+    assert_eq!(row.get("state").and_then(PyValue::as_str), Some("DETACHED"), "{row:?}");
+    assert!(format!("{row:?}").contains("ATTACH_FAILED"), "{row:?}");
+    assert_ok(&reload(&r));
+}
+
+#[test]
+fn m8_provisional_detection_cancellation_closes_window() {
+    let (r, source, _, resume) = provisional_detection();
+    assert_provisional_reload_conflict(&r, &source);
+    r.mgr.update_devices(&[]);
+    resume.send(()).unwrap();
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
+    assert_eq!(r.session("COM0").unwrap().get("state").and_then(PyValue::as_str), Some("DETACHED"));
+    assert_ok(&reload(&r));
+}
+
+#[test]
+fn m8_provisional_detection_session_removal_closes_window() {
+    let (r, source, _, resume) = provisional_detection();
+    assert_provisional_reload_conflict(&r, &source);
+    assert!(r.mgr.remove_session_for_test("board:COM0"));
+    assert!(r.session("COM0").is_none());
+    assert_ok(&reload(&r));
+    resume.send(()).unwrap();
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
+    assert_ok(&reload(&r));
+}

@@ -12244,6 +12244,17 @@ impl SessionManager {
         self.shared.unconfirmed_closes.contains(by_id)
     }
 
+    /// 只供測試（test-fakes）：模擬 manager 移除 session，並讓既有 actor 走正常停止收尾。
+    #[cfg(feature = "test-fakes")]
+    pub fn remove_session_for_test(&self, sid: &str) -> bool {
+        let entry = lock(&self.shared.inner).sessions.shift_remove(sid);
+        if let Some(entry) = entry {
+            let (reply, _) = crossbeam_channel::bounded(1);
+            let _ = entry.actor.control.send(ControlEvent::Shutdown { reply });
+            true
+        } else { false }
+    }
+
     /// 只供測試（test-fakes）：對指定 session 的 actor 注入 panic 次數。
     #[cfg(feature = "test-fakes")]
     pub fn arm_actor_panic_for_test(&self, selector: &str, count: u8) -> bool {
