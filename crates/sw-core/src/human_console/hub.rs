@@ -72,6 +72,9 @@ pub enum HubCmd {
     /// 測試用：hub 在下一輪頂端（取 `input_epoch` 快照之後、`mux.wait` 之前）停住直到 gate 釋放。
     #[cfg(feature = "test-fakes")]
     TestStall(Arc<StallGate>),
+    /// 測試用：本輪已查 critical、尚未讀 RX 時停住。
+    #[cfg(feature = "test-fakes")]
+    TestBeforeRx(Arc<StallGate>),
 }
 
 /// 測試用：`HubCmd::TestStall` 的閘門。
@@ -1013,6 +1016,17 @@ impl Hub {
             }
             #[cfg(feature = "test-fakes")]
             HubCmd::TestStall(gate) => self.stall_next = Some(gate),
+            #[cfg(feature = "test-fakes")]
+            HubCmd::TestBeforeRx(gate) => {
+                gate.entered.store(true, Ordering::Release);
+                let watched = gate.clone();
+                let _settle = sw_pal::fakes::settle::park(
+                    sw_pal::fakes::settle::ParkSpec::new("hub 已查 critical、未取 RX").stall()
+                        .pending(move || watched.released.try_lock().map_or(true, |v| *v)),
+                );
+                let mut released = gate.released.lock().unwrap();
+                while !*released { released = gate.cond.wait(released).unwrap(); }
+            }
         }
     }
 

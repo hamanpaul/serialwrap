@@ -408,3 +408,134 @@ fn p9_list_does_not_wait_for_paused_hub_during_bind() {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().any(|row| row.get("com").and_then(PyValue::as_str) == Some("COM1")));
 }
+
+/// P11：舊 hub 已查 critical 後才改綁，B 開埠的首批 RX 不得送到 A socket。
+#[test]
+fn p11_new_reader_never_fans_out_to_old_hub() {
+    let marker = b"BOARD_B_FIRST_RX_280\r\n";
+    let (r, board_b) = ServiceRig::with_console_port_boot_rx(
+        &[(BY_ID_A, free_port()), (BY_ID_B, free_port())], false, BY_ID_A,
+        vec![scan_device(BY_ID_A, REAL_A, &[])], marker);
+    let mut old = greeting(&endpoint(&r));
+    r.settle();
+    let hub = r.mgr.console_hub_for_test("COM0").unwrap();
+    let gate = std::sync::Arc::new(sw_core::human_console::hub::StallGate::default());
+    let paused = PausedHub(gate.clone());
+    hub.cmd.send(sw_core::human_console::hub::HubCmd::TestBeforeRx(gate.clone())).unwrap();
+    hub.waker.wake();
+    wait_until_within("P11 critical 後暫停", Duration::from_secs(30),
+        || gate.entered.load(std::sync::atomic::Ordering::Acquire));
+    let bound = r.call("session.bind", &format!(r#"{{"selector":"COM0","device_by_id":"{BY_ID_B}"}}"#));
+    assert_eq!(bound.get("ok"), Some(&PyValue::Bool(true)));
+    r.mgr.update_devices(&[scan_device(BY_ID_B, REAL_B, &[])]);
+    wait_until_within("P11 B 開埠即讀到首批 RX", Duration::from_secs(30),
+        || board_b.rx_bytes_read() >= marker.len());
+    drop(paused);
+    r.wait_state("COM0", "READY");
+    let mut bytes = Vec::new();
+    let ended = old.read_to_end(&mut bytes);
+    assert!(ended.is_ok() || ended.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset));
+    assert!(!bytes.windows(marker.len()).any(|v| v == marker), "P11 A 外流 B 資料：{bytes:?}");
+    let current = r.mgr.console_hub_for_test("COM0").unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&hub, &current), "P11 必須換全新 hub");
+    let mut new = greeting(&endpoint(&r));
+    r.settle();
+    // 新連線後再輸出同一字串，確認新 hub 的實際 RX 通道可達 B socket。
+    board_b.push_rx(marker);
+    let mut received = Vec::new();
+    while !received.windows(marker.len()).any(|v| v == marker) {
+        let mut buf = [0; 256];
+        let n = new.read(&mut buf).unwrap();
+        assert!(n > 0);
+        received.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// P12：離線 B 無後續 attach，成功回覆本身就必須保證 A port 已釋放。
+#[test]
+fn p12_offline_bind_waits_until_old_listener_is_closed() {
+    let port = free_port();
+    let r = ServiceRig::with_console_ports(port);
+    let _old = greeting(&endpoint(&r));
+    r.settle();
+    let hub = r.mgr.console_hub_for_test("COM0").unwrap();
+    let gate = std::sync::Arc::new(sw_core::human_console::hub::StallGate::default());
+    let paused = PausedHub(gate.clone());
+    hub.cmd.send(sw_core::human_console::hub::HubCmd::TestStall(gate.clone())).unwrap();
+    hub.waker.wake();
+    wait_until_within("P12 hub 暫停", Duration::from_secs(30),
+        || gate.entered.load(std::sync::atomic::Ordering::Acquire));
+    let svc = r.svc.clone();
+    let (done, result) = crossbeam_channel::bounded(1);
+    let binding = std::thread::spawn(move || {
+        done.send(svc.rpc("session.bind", &sw_proto::pydict! {
+            "selector" => "COM0", "device_by_id" => BY_ID_B })).unwrap();
+    });
+    wait_until_within("P12 actor 已發布改綁", Duration::from_secs(30),
+        || r.mgr.list_sessions()[0].get("device_by_id").and_then(PyValue::as_str) == Some(BY_ID_B));
+    let replied_early = result.try_recv().ok();
+    drop(paused);
+    let response = replied_early.clone().unwrap_or_else(|| result.recv_timeout(Duration::from_secs(30)).unwrap()).unwrap();
+    assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)));
+    binding.join().unwrap();
+    let reused = sw_pal::console_tcp::bind_loopback_console_at(port);
+    assert!(replied_early.is_none(), "P12 listener 尚未關閉就回覆");
+    assert!(reused.is_ok(), "P12 成功回覆後立即綁 A port：{:?}", reused.err());
+}
+
+/// P12／P9：hub 超過兩秒未收尾，bind 警告一次並成功，清單仍即時回覆。
+#[test]
+fn p12_stalled_hub_times_out_without_blocking_list() {
+    let r = ServiceRig::with_console_ports(free_port());
+    let _old = greeting(&endpoint(&r));
+    r.settle();
+    let hub = r.mgr.console_hub_for_test("COM0").unwrap();
+    let gate = std::sync::Arc::new(sw_core::human_console::hub::StallGate::default());
+    let paused = PausedHub(gate.clone());
+    hub.cmd.send(sw_core::human_console::hub::HubCmd::TestStall(gate.clone())).unwrap();
+    hub.waker.wake();
+    wait_until_within("P12 hub 暫停", Duration::from_secs(30),
+        || gate.entered.load(std::sync::atomic::Ordering::Acquire));
+    let svc = r.svc.clone();
+    let start = std::time::Instant::now();
+    let (done, result) = crossbeam_channel::bounded(1);
+    let binding = std::thread::spawn(move || {
+        done.send(svc.rpc("session.bind", &sw_proto::pydict! {
+            "selector" => "COM0", "device_by_id" => BY_ID_B })).unwrap();
+    });
+    wait_until_within("P12 改綁等待中清單仍回應", Duration::from_secs(30),
+        || r.mgr.list_sessions()[0].get("device_by_id").and_then(PyValue::as_str) == Some(BY_ID_B));
+    let response = result.recv_timeout(Duration::from_secs(3)).expect("P12 不得無限等待 hub").unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)));
+    binding.join().unwrap();
+    let warnings = r.stderr_lines.lock().unwrap().iter()
+        .filter(|s| s.contains("console hub") && s.contains("2 秒")).count();
+    drop(paused);
+    assert_eq!(warnings, 1, "P12 逾時必須只記一次 WARNING");
+    assert!(elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(3), "{elapsed:?}");
+    wait_until_within("P12 舊 hub 自行結束", Duration::from_secs(30),
+        || hub.status.exited.load(std::sync::atomic::Ordering::Acquire));
+}
+
+/// P9／V053-86a1e6c-3：同板重試在登記快照後換版本，該列診斷留空。
+#[test]
+fn p9_retry_snapshot_does_not_mix_diagnostic_versions() {
+    let port = free_port();
+    let r = ServiceRig::with_console_port_map(&[(BY_ID_A, port)], true);
+    let svc = r.svc.clone();
+    let mgr = r.mgr.clone();
+    r.mgr.set_list_snapshot_hook_for_test(Box::new(move || {
+        assert_eq!(svc.rpc("session.clear", &sw_proto::pydict! { "selector" => "COM0" })
+            .unwrap().get("ok"), Some(&PyValue::Bool(true)));
+        wait_until_within("P9 同板 listener 重試完成", Duration::from_secs(30), || {
+            mgr.list_sessions()[0].get("console_endpoint").and_then(PyValue::as_str)
+                == Some(format!("127.0.0.1:{port}").as_str())
+        });
+    }));
+    let rows = r.mgr.list_sessions();
+    assert_eq!(rows[0].get("console_endpoint").and_then(PyValue::as_str), Some(format!("127.0.0.1:{port}").as_str()));
+    for key in ["console_port_configured", "console_port_endpoint", "console_port_fallback", "console_port_error"] {
+        assert!(rows[0].get(key).is_none_or(|v| *v == PyValue::Null), "P9 不同版診斷必須留空：{key}");
+    }
+}

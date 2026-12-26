@@ -1098,6 +1098,12 @@ impl ServiceRig {
 
     /// P8：同次掃描提供名稱證據；所有 UART 仍由 FakeSerialBackend 處理。
     pub fn with_console_port_devices(ports: &[(&str, u16)], fail: bool, target: &str, devices: Vec<(String, sw_pal::traits::DeviceInfo)>) -> ServiceRig {
+        Self::with_console_port_boot_rx(ports, fail, target, devices, b"").0
+    }
+
+    /// P11：B 的首批 RX 在開埠前就已排入；回傳真正的 B 替身供確認 reader 已讀取。
+    pub fn with_console_port_boot_rx(ports: &[(&str, u16)], fail: bool, target: &str,
+        devices: Vec<(String, sw_pal::traits::DeviceInfo)>, boot_rx: &[u8]) -> (ServiceRig, FakeDevice) {
         let factory = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
             created: Mutex::new(Vec::new()), native_tcp: true, native_com0com: false,
@@ -1107,8 +1113,13 @@ impl ServiceRig {
         for (by_id, port) in ports { options.console_ports.ports.insert((*by_id).into(), *port); }
         if fail { options.console.as_ref().unwrap().fake.fail_next_tcp_binds(2); }
         let serial = FakeSerialBackend::new();
+        let mut board_b = None;
         for path in [REAL_A, REAL_B] {
             let device = serial.add_device(path);
+            if path == REAL_B {
+                device.push_rx_now(boot_rx);
+                board_b = Some(device.clone());
+            }
             install_shell_replies(&device);
             // P7／P8 反覆重連時，假 DUT 每次空行都回 prompt。
             device.on_tx_match("^$", Box::new(|_| b"root@t:/# ".to_vec()));
@@ -1121,7 +1132,7 @@ impl ServiceRig {
                 allowlist: None, wait_ready: vec!["COM0".into()] },
             options, Arc::new(RigFs::default()), Vec::new());
         r.mgr.update_devices(&devices);
-        r
+        (r, board_b.unwrap())
     }
 
     /// 原生 TCP listener 加 `windows.serial_console` map；測試可選擇 fake 或實際 com0com console 埠。
