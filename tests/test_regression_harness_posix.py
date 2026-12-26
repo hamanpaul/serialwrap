@@ -45,19 +45,6 @@ class _WatcherPty:
                     return
                 self.output += chunk
 
-    def drain_nowait(self) -> None:
-        while True:
-            ready, _, _ = select.select([self.fd], [], [], 0.0)
-            if not ready:
-                return
-            try:
-                chunk = os.read(self.fd, 4096)
-            except OSError:
-                return
-            if not chunk:
-                return
-            self.output += chunk
-
     def state(self) -> str:
         with open(f"/proc/{self.pid}/stat", encoding="ascii") as handle:
             return handle.read().rsplit(")", 1)[1].split()[0]
@@ -126,8 +113,36 @@ def test_i282_echo_watcher_freezes_shell_then_releases_on_done_signal(tmp_path):
         assert f"I282_ECHO_RESTORED_{nonce}".encode() in proc.output
 
 
+# 以 shell 函式包住 `kill`：每次對目標送訊號之前，用同一個單調時鐘（/proc/uptime）記下訊號與時刻，再交給內建 kill。
+# 失效保險在子 shell 內發出的 CONT 也會記到。
+_KILL_RECORDER = """kill() {
+  read -r _up _rest </proc/uptime
+  printf '%s %s\\n' "$1" "$_up" >>LOG_PATH
+  command kill "$@"
+}
+"""
+
+
+def _with_kill_recorder(script: str, log_path: Path) -> str:
+    shebang, rest = script.split("\n", 1)
+    assert shebang == "#!/bin/sh"
+    return f"{shebang}\n{_KILL_RECORDER.replace('LOG_PATH', shlex.quote(str(log_path)))}{rest}"
+
+
+def _freeze_durations(log_text: str) -> list[float]:
+    """每個 STOP 到其後第一個 CONT 的秒數。"""
+    events = [(name, float(at)) for name, at in (line.split() for line in log_text.splitlines()) if name in ("-STOP", "-CONT")]
+    return [
+        next(at for name, at in events[index + 1:] if name == "-CONT") - stopped
+        for index, (kind, stopped) in enumerate(events) if kind == "-STOP"
+    ]
+
+
 def test_i282_echo_watcher_cancels_guard_so_later_rounds_keep_full_hold(tmp_path):
-    """連跑 4 輪（預設 hold_s=3）：每輪解凍後須取消當輪失效保險，第 3、4 輪凍結不得被前輪保險縮短。"""
+    """連跑 4 輪（預設 hold_s=3）：每輪解凍後須取消當輪失效保險，第 3、4 輪凍結不得被前輪保險縮短。
+
+    凍結長度以送出 STOP 到其後第一個 CONT 的時刻計算；測試端看 ``/proc`` 只用來確認狀態，晚看到不影響判定。
+    """
     work_dir = tmp_path / "dut_tmp"
     work_dir.mkdir()
     nonce = os.urandom(4).hex()
@@ -136,68 +151,41 @@ def test_i282_echo_watcher_cancels_guard_so_later_rounds_keep_full_hold(tmp_path
     chunk_size = 8
     upload = work_dir / f".sw_upload_{os.urandom(6).hex()}"
     done_path = work_dir / f".i282-echo-watcher-{nonce}.done"
+    signal_log = tmp_path / "signals.log"
     script_path = tmp_path / "watcher.sh"
     script_path.write_text(
-        f07._echo_stall_watcher_script(
-            nonce=nonce, chunk_size=chunk_size, hold_s=hold_s, max_rounds=max_rounds,
-            tmp_dir=str(work_dir),
+        _with_kill_recorder(
+            f07._echo_stall_watcher_script(
+                nonce=nonce, chunk_size=chunk_size, hold_s=hold_s, max_rounds=max_rounds,
+                tmp_dir=str(work_dir),
+            ),
+            signal_log,
         ),
         encoding="utf-8",
     )
 
-    rounds: list[tuple[int, float, float]] = []
+    def wait_until(what: str, condition) -> None:
+        deadline = time.monotonic() + 30.0
+        while not condition():
+            assert time.monotonic() < deadline, f"等不到：{what}；輸出尾段 {proc.output[-300:]!r}"
+            proc.pump(0.05)
+
     with _spawn_watcher_on_pty(script_path) as proc:
         proc.pump(0.5)
         assert proc.state() != "T"
-
         for round_idx in range(1, max_rounds + 1):
             upload.write_bytes(b"x" * (chunk_size * 2 * round_idx))
-            # 等待進入第 round_idx 輪凍結狀態 'T'
-            freeze_deadline = time.monotonic() + 6.0
-            last_running = time.monotonic()
-            freeze_start: float | None = None
-            while time.monotonic() < freeze_deadline:
-                proc.drain_nowait()
-                now = time.monotonic()
-                if proc.state() == "T":
-                    freeze_start = now
-                    break
-                last_running = now
-                time.sleep(0.02)
-            assert freeze_start is not None, f"第 {round_idx} 輪未進入凍結狀態"
-
-            # 等待自動解凍（離開 'T'）
-            thaw_deadline = freeze_start + hold_s + 5.0
-            thaw_at: float | None = None
-            while time.monotonic() < thaw_deadline:
-                proc.drain_nowait()
-                now = time.monotonic()
-                if proc.state() != "T":
-                    thaw_at = now
-                    break
-                time.sleep(0.02)
-            assert thaw_at is not None, f"第 {round_idx} 輪逾時未解凍"
-
-            # 標記應已寫到 PTY
-            marker_deadline = time.monotonic() + 6.0
             marker = f"I282_ECHO_OFF_{nonce}_{round_idx}".encode()
-            while marker not in proc.output and time.monotonic() < marker_deadline:
-                proc.pump(0.05)
-            assert marker in proc.output, f"缺少第 {round_idx} 輪標記"
-
-            upper = thaw_at - last_running
-            observed = thaw_at - freeze_start
-            rounds.append((round_idx, round(upper, 3), round(observed, 3)))
-            assert upper >= hold_s and observed >= hold_s - 0.25, (
-                f"第 {round_idx} 輪凍結時間短於 hold_s={hold_s}s："
-                f"upper={upper:.3f}s、observed={observed:.3f}s（已記錄輪次：{rounds}）"
+            wait_until(f"第 {round_idx} 輪標記", lambda: marker in proc.output)
+            wait_until(f"第 {round_idx} 輪解凍", lambda: proc.state() != "T")
+            durations = _freeze_durations(signal_log.read_text(encoding="utf-8"))
+            assert len(durations) == round_idx and durations[-1] >= hold_s - 0.02, (
+                f"第 {round_idx} 輪凍結短於 hold_s={hold_s}s（/proc/uptime 解析度 0.01 秒）：{durations}"
             )
-
-        # 觸發復原並確認 watcher 正常退出
         done_path.touch()
-        deadline = time.monotonic() + 6.0
-        while f"I282_ECHO_RESTORED_{nonce}".encode() not in proc.output and time.monotonic() < deadline:
-            proc.pump(0.1)
-        assert f"I282_ECHO_RESTORED_{nonce}".encode() in proc.output
+        wait_until("復原標記", lambda: f"I282_ECHO_RESTORED_{nonce}".encode() in proc.output)
 
-    assert len(rounds) == max_rounds
+
+def test_freeze_durations_uses_first_cont_after_each_stop():
+    log = "-STOP 10.00\n-CONT 13.00\n4242 13.01\n-STOP 20.00\n-CONT 21.50\n-CONT 23.00\n"
+    assert _freeze_durations(log) == [3.0, 1.5]
