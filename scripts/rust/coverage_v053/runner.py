@@ -711,7 +711,7 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
         print(meta["problems"][-1], file=sys.stderr)
         return 4
     plan = plan_binaries((out / "cargo-build.jsonl").read_text(encoding="utf-8", errors="replace").splitlines())
-    # 只略過執行、不改建置範圍：少建置幾個 package 會改變相依的 feature 組合（regex 的加速功能會關掉，Windows 實測慢 25 倍以上）。
+    # 只略過執行、不改建置範圍：少建置幾個 package 會改變相依的 feature 組合，量到的就不是同一份程式。
     skipped = sorted(set(getattr(args, "skip_tests_of", None) or []))
     unknown = [c for c in skipped if c not in {b.crate for b in plan.tests}]
     if unknown:
