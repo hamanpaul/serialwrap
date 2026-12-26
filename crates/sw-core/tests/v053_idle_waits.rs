@@ -222,3 +222,72 @@ fn i2_reaper_disconnected_command_source_waits_for_receipt() {
     assert!(!disconnected_wait, "I2：已斷線的指令來源仍註冊到 select，等待回條時會空轉");
     assert!(latency <= LATENCY, "I5：指令來源關閉後喚醒過慢：{latency:?}");
 }
+
+#[test]
+fn i5_matcher_rule_update_wakes_within_50ms() {
+    let ctx = matcher_ctx::RecordingMatcherCtx::new();
+    let waits = ctx.observe_waits();
+    let worker = MatcherWorker::start(vec![], ctx, 8).unwrap();
+    recv(&waits);
+    let changed = Instant::now();
+    worker.replace_rules(vec![matcher_ctx::rule_contains("x", &["ALL"])]).unwrap();
+    let awakened = waits.recv_timeout(GUARD);
+    let latency = changed.elapsed();
+    worker.stop();
+    assert!(awakened.is_ok(), "I5：規則新增後未重新觀察等待狀態");
+    assert!(latency <= LATENCY, "I5：規則新增後喚醒過慢：{latency:?}");
+}
+
+#[test]
+fn i6_matcher_stop_budget_includes_wait_registration_stall() {
+    use sw_core::event_engine::matcher::{MatcherContext, MatcherFire};
+    use sw_core::event_engine::counter::Counter;
+    use sw_proto::pyjson::PyDict;
+
+    struct StalledWait {
+        entered: Sender<()>,
+        release: Receiver<()>,
+        once: AtomicBool,
+        warnings: Sender<String>,
+        exited: Sender<()>,
+    }
+    impl Drop for StalledWait {
+        fn drop(&mut self) { let _ = self.exited.try_send(()); }
+    }
+    impl MatcherContext for StalledWait {
+        fn active_cmd_id(&self, _: &str) -> Option<String> { None }
+        fn com_profile(&self, _: &str) -> Option<String> { None }
+        fn now_ms(&self) -> i64 { 0 }
+        fn emit_fire(&self, _: MatcherFire) { unreachable!("空規則沒有 fire"); }
+        fn emit_event(&self, _: PyDict) { unreachable!("空規則沒有事件"); }
+        fn counter_for(&self, _: &str) -> Counter { unreachable!("空規則沒有 counter"); }
+        fn warn(&self, msg: &str) { self.warnings.send(msg.to_string()).unwrap(); }
+        fn observe_idle_wait(&self, _: Option<Duration>) {
+            if !self.once.swap(true, Ordering::SeqCst) {
+                self.entered.send(()).unwrap();
+                self.release.recv().expect("測試放行停住的等待註冊");
+            }
+        }
+    }
+    let (entered, ready) = bounded(1);
+    let (release, paused) = bounded(1);
+    let (warnings, warning_rx) = unbounded();
+    let (exited, exit_rx) = bounded(1);
+    let worker = MatcherWorker::start(vec![], Arc::new(StalledWait {
+        entered, release: paused, once: AtomicBool::new(false), warnings, exited,
+    }), 8).unwrap();
+    recv(&ready);
+    let (stopped, done) = bounded(1);
+    let begun = Instant::now();
+    let stop = std::thread::spawn(move || { worker.stop(); stopped.send(()).unwrap(); });
+    let first = done.recv_timeout(GUARD);
+    let latency = begun.elapsed();
+    // 先放行並確認整個 worker 的 context 已釋放，紅燈也不留下停住的執行緒。
+    release.send(()).unwrap();
+    if first.is_err() { recv(&done); }
+    stop.join().unwrap();
+    recv(&exit_rx);
+    assert!(first.is_ok(), "I6：stop 在原有 join 預算之外等 queue 鎖");
+    assert!(latency >= Duration::from_secs(2) && latency <= Duration::from_secs(3), "I6：停止預算改變：{latency:?}");
+    assert!(warning_rx.try_recv().unwrap().contains("2s"), "I6：停住的 worker 仍須回報既有 WARNING");
+}
