@@ -292,6 +292,14 @@ serialwrap device attach --selector COM0
 - 連線失敗時加 `-v`：錯誤行之後多一行 `serialwrap: 連線失敗 endpoint=127.0.0.1:<port> ...`，
   顯示實際連的 endpoint、來源與 errno。
 
+### 背景工作、WAL 與 stdout 排查（issue 271、272、273）
+
+板端是 POSIX shell 時，先以 `command -v setsid` 判斷是否存在；沒有時使用 `sh -c` 忽略 INT／HUP 並以結果檔輪詢。完整可貼上範例及限制見 Linux 版「`cmd submit` 的期限語意」。這些命令在板端執行，與 host 是否為 Windows 無關。
+
+Rust 0.5.3 的 `log tail-raw`／`tail-text` 範圍模式回 `rotated_out` 與 `available_from_seq`；latest 模式沒有這兩欄。seq 由所有 COM 共用，不能從單一 COM 的 seq 間隔判斷缺段。輪替後依回應 `wal_path` 的目錄讀取 `raw.wal.ndjson.<UTC 時間戳>` 歸檔，依 JSON 的 seq 和 COM 篩選；詳細條件與 `truncated` 語意見 Linux 版「標準執行順序」。
+
+stdout 混入 prompt 時，先查執行中 daemon 實際載入的 profile 目錄與該 target 的有效 `prompt_regex`，target 可覆蓋 template；舊的未錨定規則可能留下 prompt 前綴。自行維護的 YAML 須自行更新並重新載入。輸出結尾沒有換行的問題自 Rust 0.5.1 起已修正；詳見 Linux 版「stdout 混入 prompt 的排查」。
+
 ### 板子停在 bootloader（BC-37，issue 326）
 
 - Rust 0.5.3 起，RX 視窗最後一個非空行符合該 profile 的 `bootloader_prompts`（未設定時用內建 `^=> $`、`^U-Boot> $`、`^CFE> $`；出貨的 `prpl-template`、`brcm-template`、`smart4R-profile` 都含這三式加各自原有的）時，attach、`session recover`、自動重探與 READY 再確認都不會判 READY：session 停在 `ATTACHED`、`last_error=BOOTLOADER_STUCK`（`last_error_detail=matched_prompt=<pattern>`），不再送帳號、`post_login_cmd` 或 ready probe。`ATTACHED` 且 `last_error` 可自動重探時，任何一塊 RX 處理完尾行是 bootloader 尾行也立即改為 `BOOTLOADER_STUCK`。
