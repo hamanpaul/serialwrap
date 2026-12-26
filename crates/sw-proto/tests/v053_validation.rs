@@ -205,6 +205,64 @@ fn config_error_sources_keep_class_and_display() {
     );
 }
 
+#[test]
+fn runtime_paths_and_uart_defaults_are_explicit_values() {
+    let mut runtime = RuntimeConfig::from_text(None).unwrap();
+    runtime.set_wal_dir("fixture/wal");
+    runtime.set_wal_dir("fixture/updated");
+    assert_eq!(
+        runtime.wal_dir(),
+        Some(&sw_proto::yaml11::YValue::Str("fixture/updated".into()))
+    );
+    assert_eq!(runtime.to_yaml(), "wal_dir: fixture/updated\n");
+    assert_eq!(
+        RuntimeConfig::from_text(Some("windows: false"))
+            .unwrap()
+            .windows_exclude_coms(),
+        Vec::<String>::new()
+    );
+    let uart = config::UartProfile::default();
+    assert_eq!(uart.baud, PyInt::Small(115200));
+    assert_eq!(uart.data_bits, PyInt::Small(8));
+    assert_eq!(uart.parity, "N");
+    assert_eq!(uart.stop_bits, PyInt::Small(1));
+    assert_eq!(uart.flow_control, "none");
+    assert!(!uart.xonxoff);
+    for (key, name, payload) in [
+        (config::TimeoutRecoveryKey::CtrlC, "CTRL_C", &[3_u8][..]),
+        (config::TimeoutRecoveryKey::CtrlD, "CTRL_D", &[4_u8][..]),
+    ] {
+        assert_eq!(key.name(), name);
+        assert_eq!(key.payload(), payload);
+    }
+    assert!(profiles("profiles: {p: {}}").unwrap().templates[0].command_capable());
+    assert!(!profiles("profiles: {p: {ready_probe: ''}}")
+        .unwrap()
+        .templates[0]
+        .command_capable());
+}
+
+#[test]
+fn manifest_optional_accessors_preserve_values_and_absence() {
+    let mut root = pj::loads(include_str!("fixtures/stage3_retired_rust.json")).unwrap();
+    set(
+        &mut root,
+        &["components", "daemon", "state_schema"],
+        "fixture-v1".into(),
+    );
+    let mut parsed = manifest::parse_manifest(&pj::dumps(&root, &pj::CLI_STDOUT)).unwrap();
+    assert_eq!(parsed.state_schema(), Some("fixture-v1"));
+    assert_eq!(parsed.code_fingerprint(), Some("bbbbbbbbbbbb"));
+    let expected_hash = "9".repeat(64);
+    assert_eq!(
+        parsed.task_xml_template_sha256(),
+        Some(expected_hash.as_str())
+    );
+    assert_eq!(parsed.com0com(), None);
+    parsed.raw = PyDict::new();
+    assert_eq!(parsed.com0com(), None);
+}
+
 fn set(value: &mut V, path: &[&str], replacement: V) {
     let V::Dict(dict) = value else {
         panic!("fixture 路徑必須是物件")

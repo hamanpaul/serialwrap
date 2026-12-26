@@ -17,6 +17,45 @@ fn sha256_stream_preserves_chunk_order_and_empty_updates() {
         stream.hex(),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+    assert_eq!(
+        sw_proto::digest::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn json_dictionary_update_preserves_position_and_setdefault_keeps_null() {
+    use sw_proto::pyjson::{self as p, PyDict, PyValue as V};
+    let mut dictionary = PyDict::from_pairs(vec![
+        ("first".into(), V::Null),
+        ("second".into(), 2_i64.into()),
+    ]);
+    dictionary.setdefault("first", 99_i64.into());
+    dictionary.setdefault("third", 3_i64.into());
+    assert_eq!(dictionary["first"], V::Null);
+    assert!(!dictionary.get_truthy("first"));
+    assert!(!dictionary.get_truthy("absent"));
+    assert!(dictionary.get_truthy("third"));
+    dictionary.update(&PyDict::from_pairs(vec![
+        ("second".into(), 4_i64.into()),
+        ("fourth".into(), 5_i64.into()),
+    ]));
+    // Python：d={'first':None,'second':2}; d.setdefault('first',99); d.setdefault('third',3);
+    // d.update(second=4,fourth=5); json.dumps(d,separators=(',',':'))。
+    assert_eq!(
+        p::dumps_dict(&dictionary, &p::RPC_WIRE),
+        r#"{"first":null,"second":4,"third":3,"fourth":5}"#
+    );
+    let value = V::Dict(dictionary);
+    assert_eq!(value.get("third"), Some(&3_i64.into()));
+    assert_eq!(value.get("absent"), None);
+    assert_eq!(V::Null.get("absent"), None);
+    assert!(V::Null.is_null());
+    assert!(!value.is_null());
+    assert_eq!(value.as_array(), None);
+    assert_eq!(V::from(3_i64).as_i64(), Some(3));
+    assert!(V::from(true) == true);
+    assert!(V::from(3_i64) == 3_i64);
 }
 
 #[test]
@@ -40,7 +79,9 @@ fn explicit_json_value_accessors_and_equality_do_not_coerce() {
         V::Int(PyInt::Big("340282366920938463463374607431768211456".into())).as_i64(),
         None
     );
-    assert!(!sw_proto::pycompat::py_truthy(&V::Int(PyInt::Big("0".into()))));
+    assert!(!sw_proto::pycompat::py_truthy(&V::Int(PyInt::Big(
+        "0".into()
+    ))));
     let dict = PyDict::from_pairs(vec![("k".into(), 1_i64.into()), ("k".into(), text.clone())]);
     assert_eq!(dict.0.len(), 1);
     assert_eq!(dict["k"], text);
@@ -115,6 +156,31 @@ fn shared_regex_equality_uses_pattern_and_unknown_method_keeps_name() {
     assert_eq!(a, b);
     assert_ne!(a, SharedRegex::new("b"));
     assert_eq!(Method::parse("future.method").as_str(), "future.method");
+    let owned = String::from("a");
+    for value in [
+        SharedRegex::from(owned.clone()),
+        SharedRegex::from(owned.as_str()),
+        SharedRegex::from(&owned),
+    ] {
+        assert_eq!(value.pattern(), "a");
+        assert_eq!(&*value, "a");
+        assert_eq!(format!("{value:?}"), "\"a\"");
+        assert!(value.valid_completion());
+        let first = value.shared().unwrap();
+        let second = value.clone().shared().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        let mut matcher = first.line_matcher().unwrap();
+        assert_eq!(matcher.position(), 0);
+        assert!(matcher.extend("a").any);
+        assert_eq!(matcher.position(), 1);
+    }
+    assert!(sw_proto::pyre::valid_completion_regex_strict(None));
+    assert!(!sw_proto::pyre::valid_completion_regex_strict(Some(
+        &"".into()
+    )));
+    assert!(sw_proto::pyre::valid_completion_regex_strict(Some(
+        &"a".into()
+    )));
 }
 
 #[test]
