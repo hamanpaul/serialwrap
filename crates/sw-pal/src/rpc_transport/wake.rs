@@ -50,6 +50,8 @@ impl RpcWake {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "test-fakes")]
         super::test_hooks::waiting(timeout);
+        #[cfg(feature = "test-fakes")]
+        let timeout = super::test_hooks::wait_timeout(timeout);
         let mut pending = match timeout {
             Some(d) => {
                 self.changed

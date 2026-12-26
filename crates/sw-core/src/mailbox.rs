@@ -788,6 +788,8 @@ impl Mailbox {
                 .map(|at| Duration::from_nanos(at.saturating_sub(now)).min(poll))
                 .unwrap_or(poll);
 
+            #[cfg(feature = "test-fakes")]
+            clock.observe_idle_wait("actor-mailbox", Some(wait));
             let control_rx = if self.control_closed {
                 crossbeam_channel::never()
             } else {
@@ -1096,4 +1098,47 @@ fn dependency_ready(ev: &ControlEvent, processed: (u64, u64), current_epoch: Opt
 
 fn dependency_waits(ev: &ControlEvent, processed: (u64, u64), current_epoch: Option<u64>) -> bool {
     dependency(ev).is_some() && !dependency_ready(ev, processed, current_epoch)
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod idle_deadline_tests {
+    use super::*;
+    use sw_pal::fakes::clock::FakeClock;
+    const GUARD: Duration = Duration::from_secs(30);
+
+    // J9：同一等待入口涵蓋登入、靜置、lease、停止預算與 Tick 的最早期限；假時鐘到期即返回。
+    #[test]
+    fn j9_mailbox_waits_for_each_real_deadline() {
+        for (name, ns) in [("登入", 9_000_000_000), ("靜置", 200_000_000),
+            ("lease", 3_000_000_000), ("停止", 2_000_000_000), ("Tick", 1_000_000_000)] {
+            let clock = FakeClock::at(0, 0);
+            let waits = clock.subscribe_idle_waits();
+            let c = clock.clone();
+            let (done, rx) = crossbeam_channel::bounded(1);
+            let mut mailbox = Mailbox::new(4, 4);
+            let control = mailbox.control_sender();
+            let j = std::thread::spawn(move || {
+                done.send(mailbox.recv_next((0, 0), None, Some(ns), &*c).is_none()).unwrap();
+            });
+            let (_, timeout) = waits.recv_timeout(GUARD).unwrap();
+            clock.advance(Duration::from_nanos(ns));
+            assert!(rx.recv_timeout(GUARD).unwrap(), "{name} 到期必須返回");
+            j.join().unwrap();
+            drop(control);
+            assert_eq!(timeout, Some(Duration::from_nanos(ns)), "{name} 不可切成 50 ms");
+        }
+    }
+    #[test]
+    fn j9_mailbox_without_deadline_waits_only_for_message() {
+        let clock = FakeClock::at(0, 0);
+        let waits = clock.subscribe_idle_waits();
+        let c = clock.clone();
+        let mut mailbox = Mailbox::new(4, 4);
+        let control = mailbox.control_sender();
+        let j = std::thread::spawn(move || mailbox.recv_next((0, 0), None, None, &*c).is_some());
+        let (_, timeout) = waits.recv_timeout(GUARD).unwrap();
+        control.send(ControlEvent::Tick).unwrap();
+        assert!(j.join().unwrap());
+        assert_eq!(timeout, None, "J9：沒有期限不可定時醒來");
+    }
 }

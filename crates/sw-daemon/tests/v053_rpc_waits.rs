@@ -357,6 +357,7 @@ fn r5_stop_interrupts_resource_error_backoff() {
     struct Fail(mpsc::Sender<()>);
     impl RpcListener for Fail {
         fn accept(&mut self, _: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+            sw_pal::rpc_transport::test_hooks::freeze_wait_deadlines();
             let tx = self.0.clone();
             sw_pal::rpc_transport::test_hooks::observe_wait(Some(Box::new(move |timeout| {
                 assert!(timeout.is_some(), "R5：必須已登記錯誤退避");
@@ -414,4 +415,81 @@ fn r2_r4_raw_windows_stream_keeps_bounded_compatibility_read() {
         .split("fn shutdown_read").next().unwrap();
     assert!(!implementation.contains("fn read_with_wake"),
         "裸阻塞 TcpStream 不可在 WSAPoll 後進入無期限 read；須繼承 100 ms 相容路徑");
+}
+
+/// J7：限制只套在隔離子程序；空 backlog 不得占掉最後的 WAL 讀取描述元。
+#[cfg(target_os = "linux")]
+#[test]
+fn j7_idle_accept_preserves_last_fd_for_existing_wal_reader() {
+    const CHILD: &str = "SW_J7_FD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "j7_idle_accept_preserves_last_fd_for_existing_wal_reader", "--nocapture"])
+            .env(CHILD, "1").status().unwrap();
+        assert!(status.success(), "J7：受限描述元子程序失敗");
+        return;
+    }
+    use std::os::unix::net::UnixStream;
+    struct WalReader(std::path::PathBuf);
+    impl RpcHandler for WalReader {
+        fn call(&self, _: &str, _: &PyDict) -> Result<PyDict, sw_proto::pycompat::PyErr> {
+            let data = std::fs::read_to_string(&self.0).map_err(|e| sw_proto::pycompat::PyErr::value_error(e.to_string()))?;
+            assert_eq!(data, "WAL 可讀");
+            Echo.call("", &PyDict::new())
+        }
+        fn request_stop(&self) {}
+    }
+    struct Listener {
+        stream: Option<Box<dyn RpcServerStream>>,
+        gate: mpsc::Receiver<()>,
+        waiting: mpsc::Sender<()>,
+    }
+    impl RpcListener for Listener {
+        fn wait_ready(&mut self, wake: &sw_pal::rpc_transport::RpcWake) -> PalResult<bool> {
+            if self.stream.is_some() { return Ok(true); }
+            self.waiting.send(()).unwrap();
+            wake.wait(None)?;
+            Ok(false)
+        }
+        fn accept_with_wake(&mut self, wake: &sw_pal::rpc_transport::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+            if let Some(stream) = self.stream.take() {
+                self.waiting.send(()).unwrap();
+                self.gate.recv_timeout(GUARD).unwrap();
+                return Ok(Some(stream));
+            }
+            self.waiting.send(()).unwrap();
+            wake.wait(None)?;
+            Ok(None)
+        }
+        fn accept(&mut self, _: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> { unreachable!() }
+        fn close(self: Box<Self>) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let wal = dir.path().join("raw.wal.ndjson");
+    std::fs::write(&wal, "WAL 可讀").unwrap();
+    let (mut peer, stream) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(GUARD)).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let server = RpcServer::start(Box::new(Listener { stream: Some(Box::new(stream)), gate, waiting: tx }), Arc::new(WalReader(wal)));
+    rx.recv_timeout(GUARD).unwrap();
+    // SAFETY：僅在專用子程序降低 soft limit；不影響測試主程序。
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    unsafe { assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0); }
+    limit.rlim_cur = 128.min(limit.rlim_max);
+    unsafe { assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0); }
+    let mut held = Vec::new();
+    while let Ok(file) = std::fs::File::open("/dev/null") { held.push(file); }
+    drop(held.pop().unwrap()); // 唯一空位留給既有連線讀 WAL。
+    release.send(()).unwrap();
+    let parked = rx.recv_timeout(GUARD);
+    peer.write_all(b"{\"id\":1,\"method\":\"log.tail_raw\"}\n").unwrap();
+    let mut reply = [0; 19];
+    let got = peer.read_exact(&mut reply);
+    // 先還原資源再收尾，紅燈亦可停止。
+    drop(held);
+    assert!(server.stop(GUARD));
+    parked.unwrap();
+    got.unwrap();
+    assert_eq!(&reply, b"{\"id\":1,\"ok\":true}\n");
 }

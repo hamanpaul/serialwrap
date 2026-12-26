@@ -232,3 +232,7 @@ impl Drop for WatcherHandle {
         self.stop_and_join();
     }
 }
+
+#[cfg(all(test, target_os = "linux", feature = "test-fakes"))]
+#[path = "device_watcher/idle_tests.rs"]
+mod idle_tests;

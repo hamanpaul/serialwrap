@@ -652,6 +652,9 @@ pub struct DeviceSelection {
 
 /// 裝置來源（arch §4.3）：保留列舉順序。
 pub trait DeviceSource: Send {
+    /// J10：只有原生 Linux 目錄來源提供監看路徑；Windows 與替身沿用輪詢。
+    fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { None }
+
     fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>>;
 }
 
@@ -1132,6 +1135,13 @@ pub trait RpcListenerFactory: Send + Sync {
 
 /// RPC listener（arch §4.6）。
 pub trait RpcListener: Send {
+    /// J7：只等可讀或停止；自訂記憶體 listener 預設已有可取項目。
+    fn wait_ready(&mut self, _wake: &crate::rpc_transport::RpcWake) -> PalResult<bool> { Ok(true) }
+    /// J7：原生後端覆寫成非阻塞 accept；舊替身維持原有接點。
+    fn accept_ready(&mut self, wake: &crate::rpc_transport::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        self.accept_with_wake(wake)
+    }
+
     /// C5：原生後端同等等待 listener 與通知；舊自訂 listener 沿用有界等待。
     fn accept_with_wake(&mut self, _wake: &crate::rpc_transport::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         self.accept(Duration::from_millis(50))

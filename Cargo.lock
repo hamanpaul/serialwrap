@@ -315,6 +315,7 @@ version = "0.5.2"
 dependencies = [
  "crossbeam-channel",
  "fancy-regex",
+ "libc",
  "sw-core",
  "sw-pal",
  "sw-proto",

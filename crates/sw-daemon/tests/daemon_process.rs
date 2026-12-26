@@ -2821,8 +2821,20 @@ fn windows_ctrl_parent() {
 fn r2_r5_rpc_wake_startup_failure_leaves_no_listener() {
     let env = isolated_env();
     let platform = in_process_platform(&env.vars, Vec::new(), Fixture::None);
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = reached.clone();
+    let ordered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let order_observer = ordered.clone();
+    let socket = env.socket.clone();
+    sw_pal::rpc_transport::test_hooks::observe_creating_wake(Some(Box::new(move || {
+        observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        order_observer.store(socket.exists(), std::sync::atomic::Ordering::SeqCst);
+    })));
     sw_pal::rpc_transport::test_hooks::fail_next_wake();
     let rc = run_with_hooks(vec!["serialwrapd".into()], platform, DaemonHooks::default());
+    sw_pal::rpc_transport::test_hooks::observe_creating_wake(None);
+    assert!(reached.load(std::sync::atomic::Ordering::SeqCst), "J8：必須走到通知配置入口");
+    assert!(ordered.load(std::sync::atomic::Ordering::SeqCst), "J8：必須先綁正式 endpoint，再配置停止通知");
     assert_eq!(rc, 1);
     assert!(!env.socket.exists(), "通知配置失敗後不得留下已 bind 的 socket");
 }
