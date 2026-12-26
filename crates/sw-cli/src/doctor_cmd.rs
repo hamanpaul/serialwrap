@@ -86,7 +86,7 @@ pub const PY_VERSION_CODE: &str = "import sys;print('%d.%d.%d'%sys.version_info[
 pub const PYYAML_CODE: &str = "import yaml;print(getattr(yaml,'__version__','已安裝'))";
 pub const PYSERIAL_CODE: &str = "import serial;print(getattr(serial,'__version__','已安裝'))";
 /// `health.status` 的固定逾時（秒）；doctor 不讀 `--timeout`／`--retries`（01 §4.6）。
-const HEALTH_TIMEOUT_S: f64 = 0.5;
+const HEALTH_TIMEOUT_S: f64 = 2.0;
 
 // ---- 07 §7.3 固定字串常數（逐列對照；detail／fix 逐字不得改動，A/B 與單元測試已鎖字串）----
 /// `python`：版本低於 3.10 的 fix（07 §7.3）。
@@ -325,7 +325,7 @@ fn plain_endpoint(ctx: &CliCtx) -> String {
     cfg_socket(ctx).unwrap_or_else(|| endpoint_resolve::local_default_endpoint(ctx))
 }
 
-/// `health.status`（0.5 s 固定逾時）；失敗一律回空字典（doctor 永不拋例外）。
+/// `health.status`（2 s 固定逾時）；失敗一律回空字典（doctor 永不拋例外）。
 fn health_status(ctx: &CliCtx, endpoint: &str) -> PyDict {
     client::call(
         ctx,

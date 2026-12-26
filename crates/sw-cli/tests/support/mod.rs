@@ -186,6 +186,21 @@ impl EventFs {
 }
 
 impl FsRead for EventFs {
+    fn digest_stamp(&self, path: &Path) -> Option<sw_pal::traits::DigestStamp> {
+        if self.read_fault.lock().unwrap().is_some() || self.config_rewrite_on_read.lock().unwrap().is_some() { return None; }
+        self.inner.digest_stamp(path)
+    }
+
+    fn read_stamped(&self, path: &Path, stamp: &mut Option<sw_pal::traits::DigestStamp>) -> PalResult<Vec<u8>> {
+        if self.read_fault.lock().unwrap().is_some() || self.config_rewrite_on_read.lock().unwrap().is_some() {
+            *stamp = None;
+            return self.read(path);
+        }
+        let result = self.inner.read_stamped(path, stamp);
+        if let Ok(bytes) = &result { self.record_event(format!("fs:read:{}:{}", path.display(), bytes.len())); }
+        result
+    }
+
     fn read(&self, path: &Path) -> PalResult<Vec<u8>> {
         let fault = self
             .read_fault
@@ -220,7 +235,11 @@ impl FsRead for EventFs {
         if let Some(contents) = rewrite {
             self.inner.write_file(path, &contents)?;
         }
-        self.inner.read(path)
+        let result = self.inner.read(path);
+        if let Ok(bytes) = &result {
+            self.record_event(format!("fs:read:{}:{}", path.display(), bytes.len()));
+        }
+        result
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -306,7 +325,9 @@ impl FsOps for EventFs {
     }
     fn sync_dir(&self, path: &Path) -> PalResult<()> {
         self.record_mutation("sync_dir", path);
-        self.inner.sync_dir(path)
+        self.inner.sync_dir(path)?;
+        self.record_event(format!("fs:sync_dir:{}", path.display()));
+        Ok(())
     }
     fn symlink_file(&self, link: &Path, target: &Path) -> PalResult<()> {
         self.record_mutation("symlink_file", link);
@@ -2940,6 +2961,13 @@ pub struct EventOrder {
 }
 
 impl EventOrder {
+    /// 指定檔案經 PAL 讀取的次數與位元組數，包含失敗前已成功完成的讀取。
+    pub fn read_stats(&self, path: &Path) -> (usize, u64) {
+        let prefix = format!("fs:read:{}:", path.display());
+        self.events.iter().filter_map(|event| event.strip_prefix(&prefix))
+            .map(|bytes| bytes.parse::<u64>().unwrap()).fold((0, 0), |(n, b), size| (n + 1, b + size))
+    }
+
     /// 第一次出現位置；找不到即 panic（計畫 Task 1）。
     pub fn index_of(&self, s: &str) -> usize {
         self.index_of_nth(s, 0)
@@ -2959,6 +2987,10 @@ impl EventOrder {
                     self.events
                 )
             })
+    }
+
+    pub fn last_index_of(&self, label: &str) -> usize {
+        self.events.iter().rposition(|event| event == label).unwrap_or_else(|| panic!("缺少事件 {label}：{:?}", self.events))
     }
 
     /// 以 `prefix` 開頭的事件數。

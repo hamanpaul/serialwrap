@@ -748,8 +748,10 @@ fn start_not_ready_posix_15_attempts() {
     );
     assert_eq!(err, "serialwrap: daemon start failed: DAEMON_NOT_READY\n");
     let sleeps = t.clock().sleeps_s();
-    assert_eq!(sleeps.len(), 15);
-    assert!(sleeps.iter().all(|s| (s - 0.2).abs() < 1e-9));
+    // C8 Y1 取代固定次數，保留完整期限與原錯誤形狀。
+    assert_eq!(&sleeps[..4], &[0.005, 0.01, 0.02, 0.04]);
+    assert!((sleeps.iter().sum::<f64>() - 3.0).abs() < 1e-9);
+    assert!(sleeps.iter().all(|s| *s <= 0.05));
 }
 
 #[test]
@@ -759,8 +761,10 @@ fn start_not_ready_windows_50_attempts() {
     assert_eq!(rc, 2);
     assert_eq!(fstr(&json(&out), "error_code"), "DAEMON_NOT_READY");
     let sleeps = t.clock().sleeps_s();
-    assert_eq!(sleeps.len(), 50);
-    assert!(sleeps.iter().all(|s| (s - 0.2).abs() < 1e-9));
+    // C8 Y1／Y5：Windows 的期限仍為十秒。
+    assert_eq!(&sleeps[..4], &[0.005, 0.01, 0.02, 0.04]);
+    assert!((sleeps.iter().sum::<f64>() - 10.0).abs() < 1e-9);
+    assert!(sleeps.iter().all(|s| *s <= 0.05));
 }
 
 #[test]

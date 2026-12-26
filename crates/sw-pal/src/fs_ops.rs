@@ -478,3 +478,113 @@ pub fn modified_ns(path: &Path) -> PalResult<i128> {
         Err(e) => -(e.duration().as_nanos() as i128),
     })
 }
+
+/// C8 Y2：只在完整取得檔案身分與變更時間時允許快取；失敗不影響原讀取錯誤。
+pub fn native_digest_stamp(path: &Path) -> Option<crate::traits::DigestStamp> {
+    // POSIX 只查 metadata、不開檔：路徑若剛被換成沒有寫方的 FIFO，開檔會無限等待。
+    #[cfg(unix)]
+    { std::fs::metadata(path).ok().map(|m| unix_digest_stamp(&m)) }
+    #[cfg(not(unix))]
+    { digest_handle_stamp(&std::fs::File::open(path).ok()?) }
+}
+
+#[cfg(unix)]
+fn unix_digest_stamp(m: &std::fs::Metadata) -> crate::traits::DigestStamp {
+    use std::os::unix::fs::MetadataExt;
+    crate::traits::DigestStamp { device: m.dev(), inode: m.ino(), size: m.len(),
+        mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
+        ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()) }
+}
+
+fn digest_handle_stamp(file: &std::fs::File) -> Option<crate::traits::DigestStamp> {
+    #[cfg(unix)]
+    { file.metadata().ok().map(|m| unix_digest_stamp(&m)) }
+    #[cfg(windows)]
+    {
+        use crate::traits::DigestStamp;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,
+            GetFileInformationByHandleEx, FileBasicInfo, BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO};
+        let mut identity: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: handle 由 file 持有；兩個結構與緩衝大小皆符合 Windows API。
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut identity) } == 0
+            || unsafe { GetFileInformationByHandleEx(file.as_raw_handle() as HANDLE, FileBasicInfo,
+                &mut basic as *mut _ as *mut _, std::mem::size_of::<FILE_BASIC_INFO>() as u32) } == 0 { return None; }
+        Some(DigestStamp { device: u64::from(identity.dwVolumeSerialNumber),
+            inode: (u64::from(identity.nFileIndexHigh) << 32) | u64::from(identity.nFileIndexLow),
+            size: (u64::from(identity.nFileSizeHigh) << 32) | u64::from(identity.nFileSizeLow),
+            mtime_ns: i128::from(basic.LastWriteTime) * 100,
+            ctime_ns: i128::from(basic.ChangeTime) * 100 })
+    }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = file; None }
+}
+
+/// 提供原生唯讀檔案系統，供沒有 CLI 上下文的配對驗證共用摘要快取。
+pub fn native_reader() -> &'static dyn FsRead {
+    #[cfg(unix)]
+    { &posix::NativeFsRead }
+    #[cfg(windows)]
+    { &windows::NativeFsRead }
+}
+
+/// 同一 handle 取身分並讀內容；路徑切換或讀取中改寫都不回傳可快取身分。
+pub fn native_read_stamped(path: &Path, stamp: &mut Option<crate::traits::DigestStamp>) -> std::io::Result<Vec<u8>> {
+    *stamp = None;
+    read_stamped_handle(path, std::fs::File::open(path)?, stamp)
+}
+
+fn read_stamped_handle(path: &Path, mut file: std::fs::File, stamp: &mut Option<crate::traits::DigestStamp>) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let before = digest_handle_stamp(&file);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    *stamp = before.filter(|stamp| digest_handle_stamp(&file).as_ref() == Some(stamp)
+        && native_digest_stamp(path).as_ref() == Some(stamp));
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod digest_handle_tests {
+    use super::*;
+
+    #[test]
+    fn y2_handle_for_b_cannot_be_cached_under_path_a() {
+        let tmp = tempfile::tempdir().unwrap();
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        std::fs::write(&a, b"AAAA").unwrap();
+        std::fs::write(&b, b"BBBB").unwrap();
+        // 路徑在開啟時指向 B、驗證時已切回 A；不用依賴作業系統的排程交錯。
+        let mut stamp = None;
+        let bytes = read_stamped_handle(&a, std::fs::File::open(&b).unwrap(), &mut stamp).unwrap();
+        assert_eq!(bytes, b"BBBB");
+        assert!(stamp.is_none(), "Y2/Y5：handle 身分與目前路徑不同時不得快取");
+        let bytes = native_read_stamped(&a, &mut stamp).unwrap();
+        assert_eq!(bytes, b"AAAA");
+        assert_eq!(stamp, native_digest_stamp(&a));
+        assert!(stamp.is_some());
+    }
+
+    /// 讀完之後路徑被換成沒有寫方的 FIFO：複查身分不得開檔等待，只是不快取。
+    #[cfg(unix)]
+    #[test]
+    fn y2_path_swapped_to_fifo_never_blocks_recheck() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, fifo) = (tmp.path().join("f"), tmp.path().join("fifo"));
+        std::fs::write(&file, b"DATA").unwrap();
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name 是有效的 NUL 結尾路徑，指向本測試的暫存目錄。
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stamp = None;
+            let bytes = read_stamped_handle(&fifo, std::fs::File::open(&file).unwrap(), &mut stamp).unwrap();
+            let _ = tx.send((bytes, stamp.is_none()));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("複查身分不得等待 FIFO 寫方");
+        assert_eq!(got, (b"DATA".to_vec(), true));
+    }
+}

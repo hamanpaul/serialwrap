@@ -8,7 +8,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sw_pal::fs_ops::FileLockGuard;
 use sw_pal::{PalErrorKind, PalPathFlavor, SysEnv};
-use sw_proto::digest::sha256_hex;
 use sw_proto::error_codes::ErrorCode;
 use sw_proto::pyjson::{self, DumpOpts, PyDict, PyValue, Sep};
 use sw_proto::pypath::{self, HomeLookup, PathFlavor};
@@ -627,8 +626,8 @@ fn check_file_digest(
         return;
     }
     let path = manifest_path(ctx, base, relative);
-    let actual = match ctx.p.fs.read(&path) {
-        Ok(bytes) => sha256_hex(&bytes),
+    let actual = match crate::file_digest::file(ctx.p.fs.as_ref(), &path) {
+        Ok(digest) => digest,
         Err(err) => format!("unreadable:{}", pal_error_message(&err)),
     };
     if expected != actual {
@@ -668,22 +667,15 @@ fn com0com_digest(
     if paths.is_empty() {
         return Err("optional/com0com 目錄沒有檔案".into());
     }
-    let mut content = Vec::new();
+    let mut files = Vec::new();
     for relative in paths {
         if !safe_sum_path(path_flavor(ctx), &relative) {
             return Err(format!("com0com 元件含不安全路徑：{relative}"));
         }
-        let bytes = ctx
-            .p
-            .fs
-            .read(&root.join(&relative))
-            .map_err(|error| pal_error_message(&error))?;
-        content.extend_from_slice(component.path.as_bytes());
-        content.extend_from_slice(relative.as_bytes());
-        content.push(0);
-        content.extend_from_slice(&bytes);
+        files.push((relative.clone(), root.join(&relative)));
     }
-    Ok(sha256_hex(&content))
+    crate::file_digest::component(ctx.p.fs.as_ref(), &component.path, &files)
+        .map_err(|error| pal_error_message(&error))
 }
 
 fn safe_sum_path(flavor: PathFlavor, relative: &str) -> bool {
@@ -796,11 +788,7 @@ fn verify_sha256_sums(
             ),
             Some(expected) => {
                 let path = dir.join(relative);
-                let actual = ctx
-                    .p
-                    .fs
-                    .read(&path)
-                    .map(|body| sha256_hex(&body))
+                let actual = crate::file_digest::file(ctx.p.fs.as_ref(), &path)
                     .unwrap_or_else(|err| format!("unreadable:{}", pal_error_message(&err)));
                 if expected != &actual {
                     add_pairing_diff(diffs, format!("sha256:{relative}"), expected, actual);
@@ -936,6 +924,8 @@ pub fn verify_bundle_with_warnings(
     }
 
     if let Some(component) = m.com0com() {
+        // 彙總先讀取確實需要的原文，後續單檔驗證只重用摘要；錯誤輸出順序不變。
+        let component_digest = com0com_digest(ctx, dir, &component);
         check_file_digest(
             ctx,
             dir,
@@ -946,7 +936,7 @@ pub fn verify_bundle_with_warnings(
             "components.com0com.helper.sha256",
             &mut diffs,
         );
-        match com0com_digest(ctx, dir, &component) {
+        match component_digest {
             Ok(actual) if actual == component.sha256 => {}
             Ok(actual) => add_pairing_diff(
                 &mut diffs,
@@ -1070,6 +1060,8 @@ fn verify_retired_bundle_with_warnings(
     }
 
     if let Some(component) = m.com0com() {
+        // 彙總先讀取確實需要的原文，後續單檔驗證只重用摘要；錯誤輸出順序不變。
+        let component_digest = com0com_digest(ctx, dir, &component);
         check_file_digest(
             ctx,
             dir,
@@ -1080,7 +1072,7 @@ fn verify_retired_bundle_with_warnings(
             "components.com0com.helper.sha256",
             &mut diffs,
         );
-        match com0com_digest(ctx, dir, &component) {
+        match component_digest {
             Ok(actual) if actual == component.sha256 => {}
             Ok(actual) | Err(actual) => add_pairing_diff(
                 &mut diffs,

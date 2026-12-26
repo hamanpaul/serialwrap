@@ -1,10 +1,8 @@
 //! Release manifest 版本配對判定（P4-T11 承接；doctor 的 `version_pairing` 與 update／rollback 共用）。
 
-use std::fs;
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use sw_proto::digest::sha256_hex;
 use sw_proto::pyjson::{PyDict, PyValue};
 use sw_proto::release_manifest::ReleaseManifest;
 
@@ -192,8 +190,8 @@ fn file_matches(manifest_dir: &Path, m: &ReleaseManifest, path_key: &str, hash_k
     ) else {
         return false;
     };
-    fs::read(path)
-        .map(|body| sha256_hex(&body) == expected)
+    crate::file_digest::native(&path)
+        .map(|digest| digest == expected)
         .unwrap_or(false)
 }
 
@@ -229,15 +227,7 @@ fn com0com_component_sha256(manifest_dir: &Path, m: &ReleaseManifest) -> Option<
     if files.is_empty() {
         return None;
     }
-    let mut material = Vec::new();
-    for (relative, path) in files {
-        let bytes = fs::read(path).ok()?;
-        material.extend_from_slice(component.path.as_bytes());
-        material.extend_from_slice(relative.as_bytes());
-        material.push(0);
-        material.extend_from_slice(&bytes);
-    }
-    Some(sha256_hex(&material))
+    crate::file_digest::component(sw_pal::fs_ops::native_reader(), &component.path, &files).ok()
 }
 
 fn valid_sha256(value: Option<&str>) -> bool {
@@ -350,13 +340,8 @@ pub fn pairing_item(
             "skill_windows_sha256",
         ),
     ] {
-        let matches = string(m, key)
-            .and_then(|expected| {
-                fs::read(manifest_dir.join(relative))
-                    .ok()
-                    .map(|b| (expected, b))
-            })
-            .is_some_and(|(expected, body)| sha256_hex(&body) == expected);
+        let matches = string(m, key).is_some_and(|expected|
+            crate::file_digest::native(&manifest_dir.join(relative)).ok().as_deref() == Some(expected));
         if !matches {
             mismatches.push(mismatch.to_string());
         }
