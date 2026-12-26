@@ -777,9 +777,15 @@ fn backlog_overflow_clears_only_that_client() {
     assert_eq!(h.deferred_len("c2"), 1, "其他 client 不受影響");
 }
 
-/// Medium（8fdf62f）：真 actor＋TxWriter 下，1000 個按鍵的 op 逐一結算、帳本 2 s 內歸 0。
+/// Medium（8fdf62f）：真 actor＋TxWriter 下，1000 個按鍵的 op 逐一結算、帳本最後歸 0（等待以進展為準，見內文）。
 #[test]
 fn human_tx_ledger_drains_after_1000_keys() {
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &[sw_pal::fakes::settle::DelayPoint::Actor, sw_pal::fakes::settle::DelayPoint::Tx],
+        "量全部寫出後 2 秒內帳本歸零；逐筆放慢 1001 筆必然超過",
+    ) {
+        return;
+    }
     use std::time::{Duration, Instant};
     use sw_core::mailbox::{ControlEvent, DataEvent};
     let rig = ActorRig::new(SHELL_PROFILE).ready();

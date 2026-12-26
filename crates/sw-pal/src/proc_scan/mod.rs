@@ -625,3 +625,141 @@ pub fn python_daemon_script(argv: &[String], flavor: ArgvFlavor) -> Option<Optio
         script.then(|| Some(part.clone()))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_scan_types_defaults_cgroup_and_dedup_edges_work() {
+        // 1. DaemonProc::win、UninspectableReason::as_str、ScanFailure::fmt。
+        let win = DaemonProc::win(42, "tcp://127.0.0.1:48700");
+        assert_eq!(win.pid, 42);
+        assert_eq!(win.socket.as_deref(), Some("tcp://127.0.0.1:48700"));
+        assert_eq!(
+            win.tree,
+            vec![ProcIdentity {
+                pid: 42,
+                start_ticks: None
+            }]
+        );
+        assert_eq!(UninspectableReason::FdDirDenied.as_str(), "fd_dir_denied");
+        assert_eq!(
+            UninspectableReason::FdEntriesDenied.as_str(),
+            "fd_entries_denied"
+        );
+        assert_eq!(ScanFailure.to_string(), "process scan failure");
+
+        // 2. HolderScan::status 覆蓋五種 outcome。
+        let uninsp = UninspectableProc {
+            pid: 9,
+            start_ticks: Some(100),
+            comm: Some("sd-pam".into()),
+            reason: UninspectableReason::FdDirDenied,
+            uid_match: UidMatch::All,
+            uids: Some([1000, 1000, 1000, 1000]),
+        };
+        let partial = HolderScan {
+            holders: vec![],
+            outcome: HolderScanOutcome::Partial(
+                UninspectableSet::new(vec![uninsp.clone()]).unwrap(),
+            ),
+        };
+        assert_eq!(partial.status(), HolderScanStatus::Partial);
+        assert_eq!(partial.uninspectable(), &[uninsp]);
+        assert_eq!(
+            HolderScan::from_pair((vec![], HolderScanStatus::Ok)).status(),
+            HolderScanStatus::Ok
+        );
+        assert_eq!(
+            HolderScan::from_pair((vec![], HolderScanStatus::Unsupported)).status(),
+            HolderScanStatus::Unsupported
+        );
+        assert_eq!(
+            HolderScan::from_pair((vec![], HolderScanStatus::Permission)).status(),
+            HolderScanStatus::Permission
+        );
+        assert_eq!(
+            HolderScan::from_pair((vec![], HolderScanStatus::PartialOtherUid)).status(),
+            HolderScanStatus::Unknown
+        );
+
+        // 3. ProcScan trait 預設方法。
+        struct StubScan;
+        impl ProcScan for StubScan {
+            fn serialwrapd_instances(&self) -> Result<Vec<DaemonProc>, ScanFailure> {
+                Ok(Vec::new())
+            }
+            fn serialwrapd_tty_holders(&self, _paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+                (vec![77], HolderScanStatus::Ok)
+            }
+            fn pid_alive(&self, _pid: u32) -> bool {
+                false
+            }
+            fn identity_alive(&self, _id: &ProcIdentity) -> bool {
+                false
+            }
+        }
+        let stub = StubScan;
+        assert_eq!(stub.multi_open_tty_holders(&[]), (vec![77], HolderScanStatus::Ok));
+        assert_eq!(
+            stub.multi_open_tty_holders_among(&[77], &[]),
+            (vec![77], HolderScanStatus::Ok)
+        );
+        assert_eq!(stub.proc_details(77), None);
+        assert_eq!(stub.current_uid(), None);
+        assert_eq!(stub.proc_cgroup(77), None);
+        let same = stub.uart_holders_same_uid(&[]);
+        assert_eq!(same.holders, vec![77]);
+        assert_eq!(same.status(), HolderScanStatus::Ok);
+
+        // 4. classify_cgroup：畸形行、cgroup v1/v2、root、非 service/scope。
+        assert_eq!(
+            classify_cgroup("malformed\n1:name=systemd:/system.slice/other.service\n"),
+            CgroupOwner::ForeignUnit("other.service".into())
+        );
+        assert_eq!(
+            classify_cgroup("0::/user.slice/serialwrap.service\n"),
+            CgroupOwner::SerialwrapUnit
+        );
+        assert_eq!(
+            classify_cgroup("0::/user.slice/session-1.scope\n"),
+            CgroupOwner::Session
+        );
+        assert_eq!(classify_cgroup("0::/\n"), CgroupOwner::Unknown);
+        assert_eq!(classify_cgroup("0::/system.slice/misc\n"), CgroupOwner::Unknown);
+        assert_eq!(classify_cgroup("bad-line-only\n"), CgroupOwner::Unknown);
+
+        // 5. dedup_launcher_children：launcher 無 --socket 時繼承子行程 --socket；launcher_root 環狀偵測。
+        let procs = vec![
+            WinProcInfo {
+                pid: 10,
+                parent_pid: 1,
+                image: "serialwrapd.exe".into(),
+                argv: vec!["serialwrapd.exe".into()],
+                creation_time: 100,
+            },
+            WinProcInfo {
+                pid: 20,
+                parent_pid: 10,
+                image: "python.exe".into(),
+                argv: vec![
+                    "python.exe".into(),
+                    "-m".into(),
+                    "sw_core.daemon".into(),
+                    "--socket".into(),
+                    "tcp://127.0.0.1:48700".into(),
+                ],
+                creation_time: 200,
+            },
+        ];
+        let deduped = dedup_launcher_children(&procs);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].pid, 10);
+        assert_eq!(deduped[0].socket.as_deref(), Some("tcp://127.0.0.1:48700"));
+        assert_eq!(deduped[0].tree.len(), 2);
+
+        assert_eq!(launcher_root(0, &[Some(1), Some(0)]), None);
+        assert_eq!(launcher_root(0, &[Some(0)]), None);
+    }
+}

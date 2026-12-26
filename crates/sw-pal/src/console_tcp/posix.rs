@@ -201,3 +201,47 @@ pub(crate) fn get_int_opt(fd: RawFd, level: libc::c_int, name: libc::c_int) -> O
     let rc = unsafe { libc::getsockopt(fd, level, name, (&mut v as *mut libc::c_int).cast(), &mut len) };
     (rc == 0).then_some(v)
 }
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn tcp_console_listener_and_io_cover_accept_read_waker_write_and_errors() {
+        let mut listener = bind().expect("bind loopback console");
+        // 無連線時 accept 零逾時回 Ok(None)。
+        assert!(listener.accept(Duration::ZERO).unwrap().is_none());
+
+        let mut client = TcpStream::connect(listener.endpoint()).expect("connect");
+        let (mut io, peer) = listener
+            .accept(Duration::from_secs(30))
+            .unwrap()
+            .expect("accepted");
+        assert!(peer.starts_with("127.0.0.1:"));
+        assert!(io.has_external_peer(None));
+
+        let mut buf = [0u8; 32];
+        assert_eq!(io.read(&mut buf, Some(Duration::ZERO)).unwrap(), ReadOutcome::TimedOut);
+
+        io.waker().wake();
+        assert_eq!(io.read(&mut buf, Some(Duration::from_secs(30))).unwrap(), ReadOutcome::Woken);
+
+        client.write_all(b"hello").unwrap();
+        assert_eq!(io.read(&mut buf, Some(Duration::from_secs(30))).unwrap(), ReadOutcome::Data(5));
+        assert_eq!(&buf[..5], b"hello");
+
+        assert_eq!(io.try_write(b"world").unwrap(), 5);
+        let mut reply = [0u8; 5];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"world");
+
+        io.close();
+        let mut eof = [0u8; 4];
+        assert_eq!(client.read(&mut eof).unwrap(), 0);
+
+        // 無效 fd 的 helper 錯誤回報。
+        assert_eq!(set_cloexec_nonblocking(-1), Err(libc::EBADF));
+        assert_eq!(set_int_opt(-1, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1), Err(libc::EBADF));
+    }
+}

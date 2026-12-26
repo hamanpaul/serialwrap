@@ -459,6 +459,9 @@ pub struct CmdOutputRaw {
 }
 
 pub trait FsRead: Send + Sync {
+    /// profile catalog 的載入來源時間戳；記憶體替身預設為固定零值。
+    fn modified_ns(&self, _p: &Path) -> PalResult<i128> { Ok(0) }
+
     /// open()+read；Windows 錯誤以 CRT errno 風格（_dosmaperr＋CRT strerror）。
     fn read(&self, p: &Path) -> PalResult<Vec<u8>>;
     /// `os.path.exists`。
@@ -472,6 +475,14 @@ pub trait FsRead: Send + Sync {
 }
 
 pub trait Clock: Send + Sync {
+    /// C5 測試觀察等待參數；正式版不含此入口。
+    #[cfg(feature = "test-fakes")]
+    fn observe_idle_wait(&self, _name: &'static str, _timeout: Option<Duration>) {}
+
+    /// 時鐘離散前進的廣播通知；先訂閱、再檢查期限，避免檢查與等待之間漏喚醒。
+    /// 正式與固定時鐘回永不就緒的 receiver；可前進的替身每次 advance 都通知所有訂閱者（可合併未消費通知）。
+    /// 不提供預設值，避免包裝假時鐘遺漏轉送而靜默變成不會通知的時鐘。
+    fn subscribe_changes(&self) -> crate::clock::ClockChanges;
     fn mono_ns(&self) -> u64;
     fn sleep(&self, d: Duration);
     /// 等到單調時鐘期限或取消；回 `true` 表示期限已到，`false` 表示取消。
@@ -481,6 +492,7 @@ pub trait Clock: Send + Sync {
         deadline_ns: u64,
         cancel: &crossbeam_channel::Receiver<()>,
     ) -> bool {
+        let changed = self.subscribe_changes();
         loop {
             let now = self.mono_ns();
             if now >= deadline_ns {
@@ -490,6 +502,7 @@ pub trait Clock: Send + Sync {
             let remaining = Duration::from_nanos(deadline_ns - now);
             crossbeam_channel::select! {
                 recv(cancel) -> _ => return false,
+                recv(changed) -> _ => {},
                 recv(crossbeam_channel::after(remaining)) -> _ => {}
             }
         }
@@ -1231,5 +1244,159 @@ mod pal_error_ctor_tests {
     #[test]
     fn timed_out_without_code_maps_to_timeout_error() {
         assert_eq!(timed_out().py_exc_name(), "TimeoutError");
+    }
+
+    #[test]
+    fn trait_defaults_kind_from_errno_and_py_exc_name_fallbacks_work() {
+        // 1. kind_from_errno 覆蓋所有錯誤種類分支。
+        let cases = [
+            (1, PalErrorKind::AccessDenied),
+            (2, PalErrorKind::NotFound),
+            (3, PalErrorKind::NotFound),
+            (4, PalErrorKind::Interrupted),
+            (5, PalErrorKind::Io),
+            (9, PalErrorKind::Io),
+            (11, PalErrorKind::WouldBlock),
+            (13, PalErrorKind::PermissionDenied),
+            (16, PalErrorKind::Busy),
+            (17, PalErrorKind::Io),
+            (22, PalErrorKind::InvalidInput),
+            (32, PalErrorKind::BrokenPipe),
+            (95, PalErrorKind::Unsupported),
+            (98, PalErrorKind::AddrInUse),
+            (110, PalErrorKind::TimedOut),
+            (111, PalErrorKind::ConnectionRefused),
+            (125, PalErrorKind::Cancelled),
+            (9999, PalErrorKind::Io),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(kind_from_errno(code), expected, "errno {code}");
+        }
+
+        // 2. PalError::py_exc_name 在 os_code=None 時依 kind 補判。
+        assert_eq!(
+            PalError::plain(PalErrorKind::NotFound, "x").py_exc_name(),
+            "FileNotFoundError"
+        );
+        assert_eq!(
+            PalError::plain(PalErrorKind::PermissionDenied, "x").py_exc_name(),
+            "PermissionError"
+        );
+        assert_eq!(
+            PalError::plain(PalErrorKind::AccessDenied, "x").py_exc_name(),
+            "PermissionError"
+        );
+        assert_eq!(
+            PalError::plain(PalErrorKind::Io, "x").py_exc_name(),
+            "OSError"
+        );
+
+        #[cfg(unix)]
+        {
+            let e_to = posix_io_error(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            assert_eq!(e_to.kind, PalErrorKind::TimedOut);
+            assert_eq!(e_to.py_message, "timed out");
+            let e_plain = posix_io_error(std::io::Error::other("plain"));
+            assert_eq!(e_plain.kind, PalErrorKind::Io);
+            assert_eq!(e_plain.os_code, None);
+            assert_eq!(e_plain.py_message, "plain");
+        }
+
+        // 3. SysEnv 預設方法：run_merged 與 interrupt_scope（NoInterruptScope）。
+        struct MinimalEnv;
+        impl SysEnv for MinimalEnv {
+            fn var(&self, _key: &str) -> Option<String> { None }
+            fn vars(&self) -> Vec<(String, String)> { Vec::new() }
+            fn system_config_dir(&self) -> String { "/etc/serialwrap".into() }
+            fn current_user_home(&self) -> Option<String> { None }
+            fn user_home(&self, _user: &str) -> Option<String> { None }
+            fn current_exe(&self) -> PalResult<PathBuf> { Ok(PathBuf::from("/bin/sw")) }
+            fn realpath(&self, p: &Path) -> PalResult<PathBuf> { Ok(p.to_path_buf()) }
+            fn terminal_columns(&self) -> Option<u16> { None }
+            fn stdout_is_terminal(&self) -> bool { false }
+            fn errno_name(&self, _code: i32) -> Option<&'static str> { None }
+            fn pid(&self) -> u32 { 1 }
+            fn run(&self, _argv: &[String], _timeout: Option<Duration>) -> PalResult<CmdOutput> {
+                Ok(CmdOutput {
+                    rc: 7,
+                    stdout: "out-".into(),
+                    stderr: "err".into(),
+                })
+            }
+            fn run_raw(
+                &self,
+                _argv: &[String],
+                _env: Option<&[(OsString, OsString)]>,
+                _timeout: Option<Duration>,
+            ) -> PalResult<CmdOutputRaw> {
+                Ok(CmdOutputRaw { rc: 0, stdout: Vec::new(), stderr: Vec::new() })
+            }
+            fn which(&self, _name: &str) -> Option<PathBuf> { None }
+            fn which_all(&self, _name: &str) -> Vec<PathBuf> { Vec::new() }
+            fn has_systemd(&self) -> bool { false }
+            fn is_wsl(&self) -> bool { false }
+            fn user_in_group(&self, _g: &str) -> bool { false }
+            fn user_identity(&self) -> String { String::new() }
+            fn local_appdata(&self) -> Option<PathBuf> { None }
+        }
+        let merged = MinimalEnv.run_merged(&["cmd".into()], None).unwrap();
+        assert_eq!(merged.rc, 7);
+        assert_eq!(merged.stdout, "out-err");
+        assert!(merged.stderr.is_empty());
+        let scope = MinimalEnv.interrupt_scope().unwrap();
+        assert!(!scope.interrupted());
+
+        // 4. ProcessCtl 預設方法全部回 Unsupported／None。
+        struct MinimalProc;
+        impl ProcessCtl for MinimalProc {
+            fn exec_or_wait(&self, _argv: &[OsString], _env_add: &[(String, String)]) -> PalError {
+                PalError::plain(PalErrorKind::Unsupported, "stub")
+            }
+        }
+        let handle = ChildHandle::new(42);
+        assert_eq!(
+            MinimalProc.spawn_daemon(&[], &[], true).unwrap_err().kind,
+            PalErrorKind::Unsupported
+        );
+        assert_eq!(MinimalProc.poll(&handle), None);
+        assert_eq!(
+            MinimalProc.call_foreground(&[], &[]).unwrap_err().kind,
+            PalErrorKind::Unsupported
+        );
+        assert_eq!(
+            MinimalProc
+                .spawn_elevated(Path::new("/bin/true"), &[])
+                .unwrap_err()
+                .kind,
+            PalErrorKind::Unsupported
+        );
+
+        // 5. CloseImpl::configure 與 UnsupportedLineControl 預設回 Unsupported。
+        struct MinimalClose;
+        impl CloseImpl for MinimalClose {
+            fn is_alive(&self) -> bool { true }
+            fn close(self: Box<Self>) -> CloseReceipt {
+                CloseReceipt { closed: true, excl_cleared: true, error: None }
+            }
+        }
+        let cfg = SerialConfig::from_uart_profile(115200, 8, "N", 1, "none", false);
+        assert_eq!(
+            MinimalClose.configure(&cfg).unwrap_err().kind,
+            PalErrorKind::Unsupported
+        );
+        assert_eq!(
+            UnsupportedLineControl.set_baud(115200).unwrap_err().kind,
+            PalErrorKind::Unsupported
+        );
+        let pty_ref = PtySlaveRef {
+            path: "/dev/pts/0".into(),
+        };
+        assert_eq!(
+            UnsupportedLineControl
+                .mirror_termios_from(&pty_ref, Some(115200))
+                .unwrap_err()
+                .kind,
+            PalErrorKind::Unsupported
+        );
     }
 }

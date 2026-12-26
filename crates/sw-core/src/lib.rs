@@ -50,3 +50,5 @@ pub mod transport_stall;
 pub mod tx_writer;
 pub mod uart_bridge;
 pub mod wal;
+
+pub mod profile_catalog;

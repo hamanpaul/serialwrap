@@ -901,3 +901,7 @@ pub fn errno_name(code: i32) -> Option<&'static str> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[path = "windows_coverage_tests.rs"]
+mod coverage_v053;

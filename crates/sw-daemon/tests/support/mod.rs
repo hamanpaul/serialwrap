@@ -1413,3 +1413,20 @@ pub mod serde_free {
         }
     }
 }
+
+/// 依 PAL 既有能力判斷 POSIX 假板是否適用；不把缺 Python 或 Linux 執行失敗當成略過理由。
+pub fn require_posix_pty(case: &str) -> bool {
+    posix_pty_applicable(
+        case,
+        sw_pal::console_pty::native_has_pty(),
+        &mut std::io::stderr(),
+    )
+}
+
+pub fn posix_pty_applicable(case: &str, applicable: bool, output: &mut impl Write) -> bool {
+    if !applicable {
+        // 直接寫入 stderr，讓通過案例的能力判斷也留在量測輸出，不被 libtest 擷取。
+        writeln!(output, "NOT_APPLICABLE {case}: cap_missing:posix_pty").expect("寫入能力判斷結果");
+    }
+    applicable
+}

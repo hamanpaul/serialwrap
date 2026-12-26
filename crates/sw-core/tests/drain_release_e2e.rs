@@ -307,6 +307,14 @@ fn queued_rx_receipt_round(shutdown: bool, reattach: bool, round: usize) {
 /// §5.2.4：drain 進行中 mailbox 不阻塞，GetState 立即回 `RECOVERING`（原列於 Task 11）。
 #[test]
 fn actor_answers_get_state_while_drain_pending() {
+    // 規則甲：本測試量的是 drain 進行中 actor 仍在 50 ms 內回應 get_state（門檻不改）；actor 每筆處理前延遲 N ms，
+    // 回應時間必然超過門檻。
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &[sw_pal::fakes::settle::DelayPoint::Actor],
+        "量的是 drain 進行中 get_state 在 50 ms 內回應；actor 每筆都被延遲",
+    ) {
+        return;
+    }
     let h = ActorRig::new(SHELL_PROFILE).ready();
     h.dev.script_write(vec![FakeWriteStep::BlockForever]);
     let base = h.dev.os_submits();
@@ -368,7 +376,7 @@ fn in_flight_unknown_during_drain_is_send_failed_no_resend() {
     assert_eq!(h.command_get(&cmd)["status"], PyValue::from("running"));
     let resp = h
         .request_async(release_cli())
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(RIG_WAIT)
         .unwrap()
         .unwrap();
     assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
@@ -403,7 +411,7 @@ fn wal_unwritable_does_not_block_close_but_lists_gap() {
     h.fail_wal_writes(PalError::io(28, "No space left on device"));
     let resp = h
         .request_async(release_cli())
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(RIG_WAIT)
         .unwrap()
         .unwrap();
     assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
@@ -424,7 +432,7 @@ fn close_failure_keeps_recovering_and_no_success() {
     h.dev.fail_close(PalError::io(5, "Input/output error"));
     let resp = h
         .request_async(release_cli())
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(RIG_WAIT)
         .unwrap()
         .unwrap();
     assert_eq!(resp.get("ok"), Some(&PyValue::Bool(false)), "{resp:?}");
@@ -483,11 +491,14 @@ impl Flood {
         Flood { stop, joins: vec![pusher, injector], full_hits }
     }
 
-    /// 等 data lane 首次滿載（注入端 try_send 回 Full）。
+    /// 等 data lane 首次滿載（注入端 try_send 回 Full；依 T2 使用總安全網上限）。
     fn wait_full(&self) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
         while self.full_hits.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-            assert!(std::time::Instant::now() < deadline, "data lane 未達滿載");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "data lane 未於安全網內達滿載（full_hits=0）"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -510,14 +521,42 @@ impl Drop for Flood {
 }
 
 /// 等 actor 在 flood 下已處理足夠 data item（確認 data lane 確實有負載）。
+/// 依 T2 以 `probe.data_items()` 追蹤進展：無進展停滯上限為 [`RIG_WAIT`]，總計以 `SETTLE_HARD_LIMIT` 為限。
 fn wait_flowing(h: &ActorRig, more: u64) {
     let probe = h.actor_probe();
     let base = probe.data_items();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while probe.data_items() < base + more {
-        assert!(std::time::Instant::now() < deadline, "flood 未產生 data item");
+    let target = base + more;
+    let started = std::time::Instant::now();
+    let hard = started + sw_pal::fakes::settle::SETTLE_HARD_LIMIT.max(RIG_WAIT);
+    let mut stall_deadline = (started + RIG_WAIT).min(hard);
+    let mut last = base;
+    while probe.data_items() < target {
+        let cur = probe.data_items();
+        let now = std::time::Instant::now();
+        if cur > last {
+            last = cur;
+            stall_deadline = (now + RIG_WAIT).min(hard);
+        }
+        assert!(
+            now < stall_deadline,
+            "flood 未產生足夠 data item（目前新增 {}/{more}，耗時 {:?}）",
+            cur.saturating_sub(base),
+            now.saturating_duration_since(started)
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// 顯式完成 actor 關機並等收尾回覆，避免在 20 輪重複測試中把仍在途的指令與 1024 筆 flood 積壓丟給
+/// `ActorRig::drop` 的 1 秒安全網而逾時外洩執行緒（run 51765090270 Windows shard 4 歸因）。
+fn shutdown_rig_cleanly(h: &ActorRig) {
+    let (reply, rx) = crossbeam_channel::bounded(1);
+    h.send_control(ControlEvent::Shutdown { reply });
+    let resp = rx
+        .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
+        .expect("收尾 Shutdown 須於安全網內回覆")
+        .expect("收尾 Shutdown 回 dict");
+    assert!(resp.get("ok").is_some(), "收尾 Shutdown 回應異常：{resp:?}");
 }
 
 /// 斷言標籤事件在 data 滿載下等待期間 actor 最多再處理 1 個 data item（event_latency.l1_bound）。
@@ -574,7 +613,7 @@ fn release_flood_round() {
     flood.wait_full();
     let resp = h
         .request_async(release_cli())
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(RIG_WAIT)
         .unwrap()
         .unwrap();
     assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
@@ -585,6 +624,7 @@ fn release_flood_round() {
     // OD-64 界限亦為 1 筆）。
     assert_within_one_data_item(&h, "WorkerStopped");
     assert_drain_receipt_within_od64_bound(&h);
+    shutdown_rig_cleanly(&h);
 }
 
 fn cancel_flood_round() {
@@ -604,6 +644,7 @@ fn cancel_flood_round() {
     flood.finish();
     assert_within_one_data_item(&h, "CancelQueued");
     h.dev.release_block();
+    shutdown_rig_cleanly(&h);
 }
 
 fn lease_flood_round() {
@@ -622,7 +663,7 @@ fn lease_flood_round() {
     // 持續灌入期間 actor 一直有工作，本來就沒有靜止可等；「到期時 data lane 滿載」由 flood 保證，結束時再核對。
     h.clock.advance_now(Duration::from_millis(3_500));
     let probe = h.actor_probe();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + RIG_WAIT;
     while probe.entries("LeaseExpiry").is_empty() {
         assert!(std::time::Instant::now() < deadline, "lease expiry timer 未處理");
         std::thread::sleep(Duration::from_millis(1));
@@ -630,6 +671,7 @@ fn lease_flood_round() {
     flood.finish();
     assert_within_one_data_item(&h, "LeaseExpiry");
     h.wait_for("lease 到期收回", |h| h.get_state()["interactive_session_id"].is_null());
+    shutdown_rig_cleanly(&h);
 }
 
 /// OD-45：`stop_request`（daemon.stop → actor 收到 Shutdown）與 `drain_receipt`（WorkerStopped）的 L1 結構 gate——
@@ -651,7 +693,7 @@ fn shutdown_flood_round() {
     let (reply, rx) = crossbeam_channel::bounded(1);
     h.send_control(ControlEvent::Shutdown { reply });
     let resp = rx
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
         .expect("Shutdown 須於排空期限內回覆")
         .expect("Shutdown 回 dict");
     assert!(resp.get("ok").is_some(), "{resp:?}");
@@ -711,7 +753,7 @@ fn receipt_entry_with_dependency_backlog(backlog: u64, stop_event: ControlEvent)
     }
     mb.control_sender().send(stop_event).expect("排空請求送出");
     let handle = sw_core::actor::spawn_actor(core, mb, Box::new(DrainReceiptExec), clock);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + RIG_WAIT;
     while handle.probe.entries("WorkerStopped").is_empty() {
         assert!(std::time::Instant::now() < deadline, "actor 未處理 receipt");
         std::thread::sleep(Duration::from_millis(1));

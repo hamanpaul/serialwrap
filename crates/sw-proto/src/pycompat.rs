@@ -13,6 +13,12 @@ use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::ops::Range;
 
+#[cfg(feature = "test-fakes")]
+pub mod block_reference;
+
+mod blocks;
+pub use blocks::{clean_text_cow, decode_utf8_replace_cow, strip_ansi_cow, to_printable_cow};
+
 /// Python `str.isspace` 的 ASCII 與 Unicode 空白集合（與 `Py_UNICODE_ISSPACE` 一致，含 U+001C..U+001F）。
 pub fn py_is_space(c: char) -> bool {
     matches!(
@@ -87,24 +93,7 @@ pub fn universal_newlines(s: &str) -> String {
 
 /// `errors="replace"` UTF-8 解碼：每個 maximal subpart 錯誤範圍以一個 U+FFFD 取代。
 pub fn decode_utf8_replace(b: &[u8]) -> String {
-    let mut out = String::with_capacity(b.len());
-    let mut rest = b;
-    loop {
-        match std::str::from_utf8(rest) {
-            Ok(s) => {
-                out.push_str(s);
-                break;
-            }
-            Err(e) => {
-                let good = e.valid_up_to();
-                out.push_str(String::from_utf8_lossy(&rest[..good]).as_ref());
-                out.push('\u{FFFD}');
-                let skip = e.error_len().unwrap_or(rest.len() - good);
-                rest = &rest[good + skip..];
-            }
-        }
-    }
-    out
+    decode_utf8_replace_cow(b).into_owned()
 }
 
 /// UTF-8 strict 解碼錯誤（對齊 CPython `UnicodeDecodeError` 的欄位與字串格式）。
@@ -743,7 +732,24 @@ mod tests {
     #[test]
     fn predicates_match_cpython_for_every_codepoint() {
         let t = golden_tables();
-        for cp in 0..=0x10_ffffu32 {
+        let mut points: Vec<u32> = (0..=0x10_ffffu32).collect();
+        if std::env::var("SW_COVERAGE_INSTRUMENTED").as_deref() == Ok("1") {
+            points = (0..=0x7f).chain([0xd7ff, 0xd800, 0xdfff, 0xe000, 0x10ffff]).collect();
+            for &(start, end) in t.space.iter().chain(&t.digit).chain(&t.nonprint) {
+                points.extend([start.saturating_sub(1), start, end, end + 1]);
+            }
+            for &zero in &t.decimal_zero {
+                points.extend([zero - 1, zero, zero + 9, zero + 10]);
+            }
+            let mut seed = 0x5eed_c053u64;
+            for _ in 0..1024 {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                points.push((seed % 0x110000) as u32);
+            }
+            points.sort_unstable(); points.dedup();
+            eprintln!("SW_COVERAGE_INSTRUMENTED: Unicode 屬性抽樣 {}", points.len());
+        }
+        for cp in points {
             let Some(c) = char::from_u32(cp) else {
                 continue;
             };
@@ -1149,40 +1155,12 @@ pub fn uuid4_dashed(rng: &mut dyn FnMut(&mut [u8])) -> String {
 
 /// WAL mirror 的可列印化規則。
 pub fn to_printable(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    for &byte in bytes {
-        if (0x20..=0x7e).contains(&byte) {
-            out.push(byte as char);
-        } else if matches!(byte, b'\t' | b'\n' | b'\r') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "\\x{byte:02x}");
-        }
-    }
-    out
+    to_printable_cow(bytes).into_owned()
 }
 
 /// console 文字清理（`clean_text`，Python 基線）。
 pub fn clean_text(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "");
-    let mut out = String::with_capacity(normalized.len());
-    let mut index = 0;
-    while index < normalized.len() {
-        if let Some(end) = ansi_sequence_end(&normalized, index, AnsiMode::CleanText) {
-            index = end;
-            continue;
-        }
-        let ch = normalized[index..].chars().next().expect("字元邊界");
-        index += ch.len_utf8();
-        match ch {
-            '\u{08}' | '\u{7f}' => {
-                out.pop();
-            }
-            '\u{07}' => {}
-            _ => out.push(ch),
-        }
-    }
-    out
+    clean_text_cow(text).into_owned()
 }
 
 /// 清理 console 文字並保留每個輸出字元在原始 UTF-8 中的來源範圍。
@@ -1238,18 +1216,7 @@ pub fn clean_text_with_source_ranges(text: &str) -> (String, Vec<Range<usize>>) 
 
 /// 移除 ANSI escape 序列（Python 基線 regex 語意）。
 pub fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < text.len() {
-        if let Some(end) = ansi_sequence_end(text, index, AnsiMode::StripAnsi) {
-            index = end;
-            continue;
-        }
-        let ch = text[index..].chars().next().expect("字元邊界");
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
+    strip_ansi_cow(text).into_owned()
 }
 
 /// 非 strict Base64 解碼的 padding 錯誤。

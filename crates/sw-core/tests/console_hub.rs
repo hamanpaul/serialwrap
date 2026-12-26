@@ -79,6 +79,28 @@ fn slow_console_does_not_block_reader_or_other_console() {
         start.elapsed() < Duration::from_millis(200),
         "reader 不得因 console 背壓阻塞"
     );
+    // 200 ms 門檻只量 reader 的 try_send；其後 hub 逐塊 fanout（注入 hub 延遲下每塊慢 N ms，但每處理一塊都有進展）。
+    // 先依實際遞送進展等 rx 佇列排空，再以 settle 收尾並核對原斷言。
+    let started = Instant::now();
+    let hard = started + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+    let mut stall_deadline = started + sw_pal::fakes::settle::SETTLE_LIMIT;
+    let mut last_progress = (fast.written_len(), t.hub.rx.len(), t.loops());
+    while !t.hub.rx.is_empty() {
+        let now = Instant::now();
+        let progress = (fast.written_len(), t.hub.rx.len(), t.loops());
+        if progress != last_progress {
+            last_progress = progress;
+            stall_deadline = (now + sw_pal::fakes::settle::SETTLE_LIMIT).min(hard);
+        }
+        assert!(
+            now < stall_deadline,
+            "hub rx 佇列未排空（{:?} 內沒有進展）：rx_len={} fast_written={}",
+            sw_pal::fakes::settle::SETTLE_LIMIT,
+            t.hub.rx.len(),
+            fast.written_len()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     t.settle();
     assert_eq!(
         fast.written_len(),
@@ -89,17 +111,9 @@ fn slow_console_does_not_block_reader_or_other_console() {
 
 #[test]
 fn full_mailbox_pauses_reading_without_blocking_hub() {
-    // D-17(1)
+    // D-17(1)：以 `fill_pending` 確認 pending 已真的填滿 64 筆並切入暫停讀取狀態，再開始量測 critical 關閉的 500 ms 門檻。
     let t = HubHarness::tcp("COM0");
-    t.hub.cmd.try_send(HubCmd::StartListener).unwrap();
-    t.settle();
-    let c = t.fake.connect();
-    t.settle();
-    t.block_mailbox(true); // data lane try_send 一律 Full
-    for _ in 0..200 {
-        c.push_input(b"k");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let c = fill_pending(&t);
     let start = Instant::now();
     t.hub.close_all(); // critical 旁路仍被處理
     t.settle();
@@ -555,16 +569,15 @@ fn fill_pending(t: &HubHarness) -> sw_pal::fakes::console::FakeConsoleRef {
     let c = t.fake.connect();
     t.settle();
     t.block_mailbox(true);
-    for _ in 0..200 {
+    // 每次只推一個位元組並等 pending 多一筆：hub 慢（含注入延遲）時，連續推入的位元組會被同一次讀取合併成一筆事件，
+    // 固定間隔推 200 次湊不滿 64 筆。pending 滿了之後再多推的位元組留在 fd 裡（hub 暫停讀取，背壓留在 OS）。
+    let cap = sw_proto::constants::CONSOLE_HUB_PENDING_EVENTS as u64;
+    for want in 1..=cap {
         c.push_input(b"k");
-        std::thread::sleep(Duration::from_millis(1));
+        t.wait_pending_at_least(want);
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while t.status().pending.load(Ordering::Acquire)
-        < sw_proto::constants::CONSOLE_HUB_PENDING_EVENTS as u64
-    {
-        assert!(Instant::now() < deadline, "pending 未滿");
-        std::thread::sleep(Duration::from_millis(2));
+    for _ in 0..(200 - cap) {
+        c.push_input(b"k");
     }
     c
 }

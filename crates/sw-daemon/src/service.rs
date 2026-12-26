@@ -55,6 +55,7 @@ const ADMISSION_METHODS: &[&str] = &[
     "alias.unassign",
     "command.cancel",
     "command.result_tail",
+    "daemon.reload",
     "device.attach",
     "device.release",
     "event.com_disable",
@@ -152,8 +153,6 @@ pub struct Service {
     pub(crate) code_fingerprint: Option<String>,
     pub(crate) code_path: Option<String>,
     pub(crate) started_at: String,
-    /// Python `_profile_count`：只計 explicit YAML target（RPC-H-17）。
-    pub(crate) profile_count: usize,
     pub(crate) allowlist: Option<TestAllowlist>,
     pub(crate) pid: u32,
     mcu: McuPatternRegistry,
@@ -379,7 +378,6 @@ impl Service {
             code_fingerprint: deps.code_fingerprint,
             code_path: deps.code_path,
             started_at: deps.started_at,
-            profile_count: deps.explicit_target_count,
             allowlist: deps.test_device_allowlist.filter(|a| a.enabled),
             pid: deps.pid,
             mcu: McuPatternRegistry::default_registry(),
@@ -886,6 +884,7 @@ impl Service {
         let p = Params::new(params);
         match method {
             "health.ping" => Ok(pydict! { "ok" => true, "pong" => true }),
+            "daemon.reload" => Ok(self.manager.reload_profiles()),
             "health.status" => Ok(crate::health::health(self)),
 
             "mcu.patterns" => self.mcu_patterns(),
@@ -1589,5 +1588,317 @@ impl RpcHandler for ServiceHandler {
             self.stop_accept.request();
             let _ = self.stop.try_send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use sw_core::event_engine::EngineDeps;
+    use sw_core::session_manager::ManagerDeps;
+    use sw_core::state_store::{LoadedState, StateStore};
+    use sw_core::wal::{WalAppendReq, WalConfig};
+    use sw_pal::fakes::{
+        platform, posix_caps, real_fs, FakeClock, FakeConsoleFactory, FakeEnv, FakeHandlerSpawner,
+        FakeProcScan, FakeSerialBackend, FakeUartExclusive, FakeWalFs, FaultFs,
+    };
+    use sw_proto::config_types::LoadResult;
+
+    fn make_service(root: &Path) -> (Arc<Service>, Arc<FakeWalFs>, Arc<FaultFs>) {
+        let fs = FaultFs::wrap(real_fs());
+        let wal_fs = FakeWalFs::new();
+        let clock = Arc::new(FakeClock::default());
+        let env = Arc::new(FakeEnv::default());
+        let wal = Arc::new(WalWriter::open(
+            WalConfig {
+                dir: PathBuf::from("/fake/wal"),
+                rotate_bytes: sw_proto::constants::DEFAULT_WAL_ROTATE_BYTES,
+            },
+            wal_fs.clone(),
+            clock.clone(),
+        ));
+        let registry = CommandRegistry::new();
+        let manager = SessionManager::new(ManagerDeps {
+            serial: FakeSerialBackend::new(),
+            uart_excl: Arc::new(FakeUartExclusive {
+                report: Default::default(),
+            }),
+            console: Arc::new(FakeConsoleFactory::new(sw_pal::ConsoleKind::Pty)),
+            windows_serial_console: None,
+            caps: posix_caps(),
+            wal: wal.clone(),
+            registry: registry.clone(),
+            state: StateStore::spawn(root.join("state.json"), fs.clone()),
+            loaded: LoadedState::default(),
+            load: LoadResult {
+                profiles: Vec::new(),
+                templates: Vec::new(),
+                max_sessions: PyInt::Small(16),
+            },
+            clock: clock.clone(),
+            env: env.clone(),
+            fs: fs.clone(),
+            warn: Arc::new(|_| {}),
+            device_dirs: sw_core::device_declaration::DeviceDirs::default(),
+            defer_override_warnings_to_first_scan: false,
+        });
+        let svc = Arc::new(Service::new(ServiceDeps {
+            manager,
+            wal,
+            registry,
+            procs: FakeProcScan::new(Vec::new()),
+            version: "0.5.3-test".to_string(),
+            code_fingerprint: None,
+            code_path: None,
+            started_at: "2026-12-26T00:00:00Z".to_string(),
+            explicit_target_count: 0,
+            test_device_allowlist: None,
+            pid: 9999,
+        }));
+        (svc, wal_fs, fs)
+    }
+
+    #[test]
+    fn py_type_name_and_py_float_of_match_python_semantics() {
+        assert_eq!(py_type_name(&PyValue::Null), "NoneType");
+        assert_eq!(py_type_name(&PyValue::Bool(true)), "bool");
+        assert_eq!(py_type_name(&PyValue::Int(PyInt::Small(1))), "int");
+        assert_eq!(py_type_name(&PyValue::Float(1.5)), "float");
+        assert_eq!(py_type_name(&PyValue::from("s")), "str");
+        assert_eq!(py_type_name(&PyValue::List(vec![])), "list");
+        assert_eq!(py_type_name(&PyValue::Dict(PyDict::new())), "dict");
+
+        assert_eq!(py_float_of(&PyValue::Bool(false)).unwrap(), 0.0);
+        assert_eq!(py_float_of(&PyValue::Int(PyInt::Small(0))).unwrap(), 0.0);
+        assert!(py_float_of(&PyValue::Float(-0.0)).unwrap().is_sign_negative());
+        assert_eq!(py_float_of(&PyValue::from("2.25")).unwrap(), 2.25);
+
+        let err = py_float_of(&PyValue::from("")).unwrap_err();
+        assert_eq!(err.message, "could not convert string to float: ''");
+        for (val, ty) in [
+            (PyValue::Null, "NoneType"),
+            (PyValue::List(vec![]), "list"),
+            (PyValue::Dict(PyDict::new()), "dict"),
+        ] {
+            let err = py_float_of(&val).unwrap_err();
+            assert!(
+                err.message.contains(&format!("not '{ty}'")),
+                "expected type {ty} in {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dispatch_rejects_empty_selectors_and_routes_result_tail_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _wal_fs, _fs) = make_service(dir.path());
+
+        let methods_requiring_args = [
+            "session.recover",
+            "session.clear",
+            "session.bind",
+            "session.pin",
+            "session.unpin",
+            "session.attach",
+            "session.console_list",
+            "session.interactive_open",
+            "session.interactive_send",
+            "session.interactive_close",
+            "session.log_start",
+            "session.log_stop",
+            "session.log_status",
+        ];
+        for method in methods_requiring_args {
+            let res = svc.rpc(method, &PyDict::new()).unwrap();
+            assert_eq!(res.get("ok"), Some(&PyValue::Bool(false)), "{method}");
+            assert_eq!(
+                res.get("error_code"),
+                Some(&PyValue::from("INVALID_ARGS")),
+                "{method}"
+            );
+        }
+
+        // result.tail 帶 cmd_id → 走背景 capture 查詢，查無時 fallback 回 CMD_NOT_FOUND。
+        let res = svc
+            .rpc(
+                "result.tail",
+                &pydict! { "cmd_id" => "cmd-missing", "from_chunk" => 0i64, "limit" => 10i64 },
+            )
+            .unwrap();
+        assert_eq!(res.get("ok"), Some(&PyValue::Bool(false)));
+        assert_eq!(res.get("error_code"), Some(&PyValue::from("CMD_NOT_FOUND")));
+
+        // result.tail 不帶 cmd_id 且不帶 selector → target_com("") 回 Ok(Ok(None))，回傳全部 WAL 紀錄。
+        let appended = svc.wal.append(WalAppendReq {
+            com: "COM0",
+            dir: "RX",
+            source: "dut",
+            payload: b"hello\n",
+            cmd_id: None,
+            loss_flag: false,
+            meta: None,
+        });
+        assert!(appended.ok);
+        let res = svc.rpc("result.tail", &PyDict::new()).unwrap();
+        assert_eq!(res.get("ok"), Some(&PyValue::Bool(true)));
+        let rows = res.get("records").and_then(PyValue::as_array).unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn handoff_flags_stale_cleanup_lease_ticket_dedup_and_drain_arming_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _wal_fs, _fs) = make_service(dir.path());
+
+        // publish_flags：COM0 先以 RECOVERING 發布，下一快照 COM0 消失後清除旗標讓 freeze_if_idle 通過。
+        let mut published = BTreeSet::new();
+        let recovering = vec![pydict! { "com" => "COM0", "state" => "RECOVERING" }];
+        svc.publish_flags(&recovering, &mut published);
+        assert!(matches!(svc.admission.freeze_if_idle("test"), FreezeOutcome::Busy(_)));
+        svc.publish_flags(&[], &mut published);
+        assert!(published.is_empty());
+        let FreezeOutcome::Frozen { token, .. } = svc.admission.freeze_if_idle("test") else {
+            panic!("清除過期 COM 旗標後應可凍結");
+        };
+        svc.admission.thaw(&token);
+
+        // flag_busy 與 handoff_busy：FLASHING 與 Lease 旗標皆會列入，Lease 補上 session.interactive_open。
+        let sessions = vec![
+            pydict! { "com" => "COM0", "state" => "FLASHING" },
+            pydict! { "com" => "COM1", "state" => "READY", "interactive_session_id" => "lease-1" },
+        ];
+        let busy = svc.flag_busy(&sessions);
+        assert!(busy.flashing);
+        assert_eq!(busy.by_com.len(), 2);
+        let resp = handoff_busy(&busy, &sessions);
+        assert_eq!(resp.get("error_code"), Some(&PyValue::from("FLASHING_BUSY")));
+        let rows = resp.get("busy").and_then(PyValue::as_array).unwrap();
+        let com1 = rows
+            .iter()
+            .find_map(|r| match r {
+                PyValue::Dict(d) if d.get("com") == Some(&PyValue::from("COM1")) => Some(d),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            com1.get("ops"),
+            Some(&PyValue::List(vec![PyValue::from("session.interactive_open")]))
+        );
+
+        // retain_ticket：同 interactive_id 重複登錄時必須歸還舊 ticket，否則 freeze_if_idle 會永遠忙碌。
+        let t1 = svc.admission.admit("session.interactive_open", Some("COM1")).unwrap();
+        let t2 = svc.admission.admit("session.interactive_open", Some("COM1")).unwrap();
+        let open_res = pydict! { "ok" => true, "interactive_id" => "iid-dup" };
+        svc.retain_ticket(
+            "session.interactive_open",
+            &PyDict::new(),
+            &open_res,
+            TicketGuard { gate: Arc::clone(&svc.admission), ticket: Some(t1) },
+        );
+        svc.retain_ticket(
+            "session.interactive_open",
+            &PyDict::new(),
+            &open_res,
+            TicketGuard { gate: Arc::clone(&svc.admission), ticket: Some(t2) },
+        );
+        let close_ticket = svc.admission.admit("session.interactive_close", Some("COM1")).unwrap();
+        svc.retain_ticket(
+            "session.interactive_close",
+            &pydict! { "interactive_id" => "iid-dup" },
+            &pydict! { "ok" => true },
+            TicketGuard { gate: Arc::clone(&svc.admission), ticket: Some(close_ticket) },
+        );
+        // close_ticket 已隨 guard drop 歸還，且舊 t1 與新 t2 都已釋放。
+        let FreezeOutcome::Frozen { token, .. } = svc.admission.freeze_if_idle("after-close") else {
+            panic!("重複 interactive_id 覆蓋與關閉後不應殘留 ticket");
+        };
+        svc.admission.thaw(&token);
+
+        // ServiceHandler::request_stop_after 冪等（第二次呼叫不再排程）。
+        let (tx, rx) = crossbeam_channel::bounded(2);
+        let stop_accept = RpcStopAccept::new();
+        let handler = ServiceHandler::new(Arc::clone(&svc), tx, stop_accept);
+        handler.request_stop_after(Duration::ZERO);
+        handler.request_stop_after(Duration::ZERO);
+        rx.recv_timeout(Duration::from_secs(30)).expect("應收到一次停止訊號");
+        assert!(rx.try_recv().is_err(), "第二次 request_stop_after 不得重複送出訊號");
+    }
+
+    #[test]
+    fn event_rule_set_maps_filesystem_io_error_to_py_err() {
+        use sw_pal::traits::{FsOps, FsRead, LinkKind, PalErrorKind, PalResult};
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _wal_fs, _fs) = make_service(dir.path());
+        let events_dir = dir.path().join("events.d");
+        let rt_dir = dir.path().join("events-rt");
+        let log_path = dir.path().join("events.ndjson");
+        std::fs::create_dir_all(&events_dir).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+
+        struct FailCreateTruncateFs(Arc<dyn FsOps>);
+        impl FsRead for FailCreateTruncateFs {
+            fn read(&self, p: &Path) -> PalResult<Vec<u8>> { self.0.read(p) }
+            fn exists(&self, p: &Path) -> bool { self.0.exists(p) }
+            fn is_dir(&self, p: &Path) -> bool { self.0.is_dir(p) }
+            fn is_file(&self, p: &Path) -> bool { self.0.is_file(p) }
+            fn list_dir(&self, p: &Path) -> PalResult<Vec<String>> { self.0.list_dir(p) }
+        }
+        impl FsOps for FailCreateTruncateFs {
+            fn atomic_write(&self, p: &Path, d: &[u8], m: Option<u32>) -> PalResult<()> { self.0.atomic_write(p, d, m) }
+            fn write_file(&self, p: &Path, d: &[u8]) -> PalResult<()> { self.0.write_file(p, d) }
+            fn mkdirs(&self, p: &Path) -> PalResult<()> { self.0.mkdirs(p) }
+            fn replace(&self, a: &Path, b: &Path) -> PalResult<()> { self.0.replace(a, b) }
+            fn remove_file(&self, p: &Path) -> PalResult<()> { self.0.remove_file(p) }
+            fn remove_dir(&self, p: &Path) -> PalResult<()> { self.0.remove_dir(p) }
+            fn copy_preserving(&self, a: &Path, b: &Path) -> PalResult<()> { self.0.copy_preserving(a, b) }
+            fn sync_file(&self, p: &Path) -> PalResult<()> { self.0.sync_file(p) }
+            fn copy_tree(&self, a: &Path, b: &Path) -> PalResult<()> { self.0.copy_tree(a, b) }
+            fn remove_tree(&self, p: &Path) -> PalResult<()> { self.0.remove_tree(p) }
+            fn read_link(&self, p: &Path) -> PalResult<Option<PathBuf>> { self.0.read_link(p) }
+            fn set_mode(&self, p: &Path, m: u32) -> PalResult<()> { self.0.set_mode(p, m) }
+            fn sync_dir(&self, p: &Path) -> PalResult<()> { self.0.sync_dir(p) }
+            fn symlink_file(&self, a: &Path, b: &Path) -> PalResult<()> { self.0.symlink_file(a, b) }
+            fn symlink_or_copy_dir(&self, a: &Path, b: &Path) -> PalResult<LinkKind> { self.0.symlink_or_copy_dir(a, b) }
+            fn file_lock_exclusive(&self, p: &Path, b: bool) -> PalResult<sw_pal::traits::FileLockGuard> { self.0.file_lock_exclusive(p, b) }
+            fn create_truncate(&self, _p: &Path, _bytes: &[u8]) -> PalResult<()> {
+                Err(PalError::plain(PalErrorKind::Io, "simulated rule write io error"))
+            }
+        }
+
+        let p = Arc::new(
+            platform()
+                .env(Arc::new(FakeEnv::default()))
+                .fs(Arc::new(FailCreateTruncateFs(sw_pal::native().fs)))
+                .clock(Arc::new(FakeClock::default()))
+                .handlers(Arc::new(FakeHandlerSpawner::default()))
+                .build(),
+        );
+        let engine = Arc::new(
+            EventEngine::new(EngineDeps {
+                events_dir: events_dir.clone(),
+                runtime_dir: rt_dir,
+                log_path,
+                bridge: svc.manager.clone(),
+                queue_max: 64,
+                per_daemon_max: 2,
+                platform: p,
+                warn: Arc::new(|_| {}),
+            })
+            .unwrap(),
+        );
+        assert!(svc.attach_engine(engine));
+
+        let params = pydict! {
+            "schema_version" => 1i64,
+            "owner" => "o",
+            "name" => "n",
+            "kind" => "tool",
+            "selectors" => PyValue::List(vec![PyValue::from("COM0")]),
+            "pattern" => pydict! { "kind" => "contains", "value" => "x" },
+            "handler" => pydict! { "exec" => PyValue::List(vec![PyValue::from("true")]) },
+        };
+        let err = svc.rpc("event.rule_set", &params).unwrap_err();
+        assert!(err.message.contains("simulated rule write io error"));
     }
 }

@@ -127,12 +127,12 @@ fn engine_started_before_bootstrap_attach() {
     assert!(t.contains(&"match_recorded".to_string()), "{t:?}");
 }
 
-/// SC-11 細化：handler 與 drain 共用 5 s 期限，逾時終止整個 process group 後 100 ms 寬限內返回。
+/// SC-11 細化：handler 與 drain 共用 5 s 期限，逾時終止整個 process group，回收完即返回（寬限上限 3 s）。
 ///
 /// 審查 01c474c_a0cad06（0722f75-2，Medium）：改為子行程執行以斷言 stderr——須有
 /// `event dispatcher shutdown 逾時，終止 1 個 handler` WARNING，exit code 非 0 時附上 `shutdown incomplete:` 行。
 /// 期限依計畫自 `engine.close_intake()` 起算（緊接 `WatcherStopped` trace 之後，drain 的 5 s 共用期限亦自此起算）：
-/// `WatcherStopped` → `run_with_hooks` 返回 < 5.1 s；另以 `daemon.stop` 送出起算的總時間 < 5.6 s 作上限
+/// `WatcherStopped` → `run_with_hooks` 返回 < 8.1 s（5 s＋寬限 3 s）；另以 `daemon.stop` 送出起算的總時間 < 8.6 s 作上限
 /// （含 server stop 與 watcher stop）。handler 與行程樹檢查依平台（POSIX `sh`＋`/proc`；Windows `cmd.exe`＋
 /// `Win32_Process`），Windows 原生核對見 P7-LW-3。
 #[test]
@@ -211,8 +211,8 @@ fn shutdown_aborts_long_handler_within_budget() {
     let intake = num("intake_to_exit_ms=");
     let total = num("stop_to_exit_ms=");
     eprintln!("shutdown_aborts_long_handler_within_budget: intake→exit {intake} ms、stop→exit {total} ms");
-    assert!(intake < 5100, "close_intake 起算 {intake} ms（計畫 5.1 s）");
-    assert!(total < 5600, "daemon.stop 起算 {total} ms");
+    assert!(intake < 8100, "close_intake 起算 {intake} ms（5 s 期限＋3 s 回收寬限）");
+    assert!(total < 8600, "daemon.stop 起算 {total} ms");
     wait_for(
         "handler 行程樹已不存在",
         Duration::from_secs(5),

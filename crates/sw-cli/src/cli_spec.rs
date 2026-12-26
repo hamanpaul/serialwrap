@@ -1641,6 +1641,23 @@ fn spec_daemon(d: &SpecDefaults) -> ParserSpec {
                         sub: None,
                     }
                 )) },
+                SubparserEntry { name: "reload", help: Some("不斷線重讀 profile YAML（不含 config.yaml）；現有連線下次 clear／離線 attach 才套用"), target: SubTarget::Native(Box::new(
+                    ParserSpec {
+                        prog: "serialwrap daemon reload".to_string(),
+                        description: None,
+                        epilog: None,
+                        raw_text: false,
+                        raw_description: false,
+                        add_help: true,
+                        allow_abbrev: true,
+                        actions: vec![
+                            ActionSpec { option_strings: vec!["-h", "--help"], dest: "help", kind: ActionKind::Help, nargs: Nargs::One, conv: Conv::Str, default: ArgValue::None, choices: None, required: false, help: Some("show this help message and exit".to_string()), metavar: None, version: None },
+                        ],
+                        mutex: vec![
+                        ],
+                        sub: None,
+                    }
+                )) },
             ],
         }),
     }

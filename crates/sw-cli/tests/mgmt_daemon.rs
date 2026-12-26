@@ -1627,3 +1627,15 @@ fn p277_nested_autostart_fails_when_windows_task_daemon_never_becomes_ready() {
         ]
     );
 }
+
+#[test]
+fn l9_reload_old_daemon_has_explicit_message_exit_and_no_spawn() {
+    let t = TestEnv::posix().with_process().with_rpc_ok_default(
+        "daemon.reload", r#"{"ok":false,"error_code":"METHOD_NOT_FOUND"}"#,
+    );
+    let (rc, out, _) = t.run(&["daemon", "reload"]);
+    assert_eq!(rc, 2, "{out}");
+    assert_eq!(fstr(&json(&out), "error_code"), "METHOD_NOT_FOUND");
+    assert!(fstr(&json(&out), "message").contains("尚未支援 profile reload"));
+    assert!(t.process().spawns().is_empty());
+}

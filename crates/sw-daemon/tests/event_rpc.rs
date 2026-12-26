@@ -310,6 +310,14 @@ impl sw_pal::traits::FsOps for SlowFs {
 
 #[test]
 fn event_rpc_does_not_block_other_sessions() {
+    // 規則甲：本測試量的是慢 event.tail 期間另一 session 的 get_state 在 50 ms 內回覆（門檻不改）；actor 每筆處理前
+    // 延遲 N ms，回覆時間必然超過門檻。
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &[sw_pal::fakes::settle::DelayPoint::Actor],
+        "量的是慢 event RPC 期間另一 session 的 get_state 在 50 ms 內回應；actor 每筆都被延遲",
+    ) {
+        return;
+    }
     // event RPC 在連線 thread 上執行、不經 session actor：慢讀 events.ndjson 期間，另一 session 的
     // `session.get_state` 仍即時回覆（≤ 50 ms）。
     let rig = Arc::new(ServiceRig::ready_shell());

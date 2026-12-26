@@ -1049,6 +1049,9 @@ impl Deliverer {
         self.delivered.get(sid).copied().unwrap_or(0)
     }
 
+    /// J1：閘門與義務的變動訂閱。
+    pub fn subscribe_changes(&self) -> Receiver<()> { self.gate.subscribe_changes() }
+
     pub fn obligation_count(&self) -> usize {
         self.obligations.len()
     }
@@ -1098,9 +1101,11 @@ impl Deliverer {
             backoff: Duration::from_millis(10),
             attempts: 0,
         });
+        self.gate.notify_delivery_change();
     }
 
     pub fn cancel_obligation(&mut self, sid: &str, bind_gen: Option<u64>) {
+        let before = self.obligations.len();
         if let Some(gen) = bind_gen {
             if let Some(ob) = self.obligations.get(sid) {
                 if ob.bind_gen == gen {
@@ -1110,10 +1115,13 @@ impl Deliverer {
         } else {
             self.obligations.remove(sid);
         }
+        if self.obligations.len() != before { self.gate.notify_delivery_change(); }
     }
 
     pub fn cancel_obligations_for_actor(&mut self, actor: ActorId) {
+        let before = self.obligations.len();
         self.obligations.retain(|_, obligation| obligation.actor != actor);
+        if self.obligations.len() != before { self.gate.notify_delivery_change(); }
     }
 
     pub fn rematerialize_obligation(&mut self, old_sid: &str, new_sid: &str, actor: ActorId) {
@@ -1123,6 +1131,7 @@ impl Deliverer {
         if let Some(obligation) = self.obligations.remove(old_sid) {
             if obligation.actor == actor {
                 self.obligations.insert(new_sid.to_string(), obligation);
+                self.gate.notify_delivery_change();
             } else {
                 self.obligations.insert(old_sid.to_string(), obligation);
             }
@@ -1232,9 +1241,48 @@ impl Deliverer {
 
 /// 回收者命令與事件回呼介面。
 pub trait ReaperCallback: Send + Sync + 'static {
+    /// C5：只觀察等待參數，不改變等待條件。
+    #[cfg(feature = "test-fakes")]
+    fn observe_idle_wait(&self, _timeout: Option<Duration>) {}
+    /// C5：觀察真正註冊到 select 的指令來源，測試不得靠 sleep 推測是否空轉。
+    #[cfg(feature = "test-fakes")]
+    fn observe_command_wait(&self, _stopping: bool, _commands: &Receiver<ReaperCmd>) {}
+
     /// 執行命令並回報本次啟動、預期送回的 `WorkerStopped` 數量。
     fn handle_cmd(&self, cmd: ReaperCmd, event_tx: &ControlSender) -> usize;
     fn handle_worker_stopped(&self, receipt: WorkerStoppedReceipt);
+}
+
+/// J2：保底只判斷是否有可處理工作，不推定通知遺失。
+fn reaper_wait_overdue(
+    commands: &Receiver<ReaperCmd>,
+    events: &ControlReceiver,
+    stopped: &AtomicBool,
+    allow_exit: &AtomicBool,
+    stopping: bool,
+    pending_receipts: usize,
+) -> bool {
+    !commands.is_empty() || !events.is_empty()
+        || stopped.load(Ordering::Acquire) && !stopping
+        || stopping && pending_receipts == 0 && allow_exit.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+mod idle_wait_tests {
+    use super::*;
+
+    #[test]
+    fn j2_reaper_safety_detects_work_without_claiming_missed_wake() {
+        let (_command_tx, commands) = crossbeam_channel::unbounded();
+        let (_event_tx, events) = crate::mailbox::control_channel_unbounded();
+        let stopped = AtomicBool::new(true);
+        let allow_exit = AtomicBool::new(false);
+        assert_eq!(reaper_wait_overdue(&commands, &events, &stopped, &allow_exit, true, 0), false);
+        // 模擬已停放在 drain 模式、允許退出的通知遺失；沒有回條欠帳時已可退出。
+        allow_exit.store(true, Ordering::Release);
+        assert_eq!(reaper_wait_overdue(&commands, &events, &stopped, &allow_exit, true, 1), false);
+        assert_eq!(reaper_wait_overdue(&commands, &events, &stopped, &allow_exit, true, 0), true);
+    }
 }
 
 /// 回收者執行緒：專職消費 DrainDataBarrier 與 WorkerStopped。
@@ -1289,6 +1337,10 @@ impl ReaperThread {
                 let _wake_guard = thread_wake;
                 let mut pending_receipts = 0usize;
                 let mut stopping = false;
+                let mut events_connected = true;
+                let mut commands_connected = true;
+                let no_commands = crossbeam_channel::never();
+                let no_events = crossbeam_channel::never();
                 loop {
                     #[cfg(feature = "test-fakes")]
                     thread_loop_iterations.fetch_add(1, Ordering::Relaxed);
@@ -1317,9 +1369,17 @@ impl ReaperThread {
                             Err(_) => {}
                         }
                     }
+                    #[cfg(feature = "test-fakes")]
+                    callback.observe_idle_wait(sw_pal::clock::idle_safety_interval());
+                    // 斷線只處理一次；仍有回條在途時，不能反覆選到已消失的指令來源。
+                    let commands = if commands_connected { &reaper_cmd_rx } else { &no_commands };
+                    #[cfg(feature = "test-fakes")]
+                    callback.observe_command_wait(stopping, commands);
+                    let safety = sw_pal::clock::idle_safety_interval()
+                        .map(crossbeam_channel::after).unwrap_or_else(crossbeam_channel::never);
                     crossbeam_channel::select! {
                         recv(wake_rx) -> _ => {}
-                        recv(reaper_cmd_rx) -> msg => {
+                        recv(commands) -> msg => {
                             match msg {
                                 Ok(cmd) => {
                                     thread_active.store(true, Ordering::Release);
@@ -1328,10 +1388,10 @@ impl ReaperThread {
                                     thread_pending_receipts.store(pending_receipts, Ordering::Release);
                                     thread_active.store(false, Ordering::Release);
                                 }
-                                Err(_) => stopping = true,
+                                Err(_) => { stopping = true; commands_connected = false; }
                             }
                         }
-                        recv(reaper_event_rx.raw()) -> msg => {
+                        recv(if events_connected { reaper_event_rx.raw() } else { &no_events }) -> msg => {
                             match msg.map(|ev| *ev) {
                                 Ok(ControlEvent::DrainDataBarrier { expired, reply, .. }) => {
                                     // 不確認：設 expired=true 並立即丟棄 reply
@@ -1346,10 +1406,19 @@ impl ReaperThread {
                                     thread_active.store(false, Ordering::Release);
                                 }
                                 Ok(_) => {}
-                                Err(_) => stopping = true,
+                                Err(_) => { stopping = true; events_connected = false; }
                             }
                         }
-                        default(Duration::from_millis(50)) => {}
+                        recv(safety) -> _ => {
+                            if reaper_wait_overdue(
+                                &reaper_cmd_rx, &reaper_event_rx, &thread_stopped, &thread_allow_exit,
+                                stopping, pending_receipts,
+                            )
+                            {
+                                crate::daemon_log::line(crate::daemon_log::Level::Debug,
+                                    "reaper 保底醒來，有工作待處理");
+                            }
+                        }
                     }
                 }
                 #[cfg(feature = "test-fakes")]
@@ -1460,13 +1529,17 @@ impl Drop for ReaperThread {
 
 /// 送達者回呼介面。
 pub trait DelivererCallback: Send + Sync + 'static {
-    /// 回傳下一次需要檢查的間隔；退避期間不重取 manager 鎖。
-    fn step_delivery(&self) -> Duration;
+    /// 回傳最早重試的時刻；無義務或 Pending 凍結時回 None。
+    fn step_delivery(&self) -> Option<Instant>;
+    fn subscribe_changes(&self) -> Receiver<()> { crossbeam_channel::never() }
+    #[cfg(feature = "test-fakes")]
+    fn observe_delivery_wait(&self, _wait: Option<Instant>) {}
 }
 
-/// 送達者背景執行緒：定期以退避策略執行 DeviceAttached 送達義務。
+/// 送達者背景執行緒：等變動通知或原退避期限，執行 DeviceAttached 送達義務。
 pub struct DelivererThread {
     stopped: Arc<AtomicBool>,
+    wake: Sender<()>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1475,18 +1548,36 @@ impl DelivererThread {
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = stopped.clone();
 
+        // 訂閱在第一次讀取義務前完成；跨越讀取與 select 的通知保留在一格通道。
+        let changed = callback.subscribe_changes();
+        let (wake, wake_rx) = crossbeam_channel::bounded(1);
+        let thread_wake = wake.clone();
         let handle = std::thread::Builder::new()
             .name("serialwrap-deliverer".into())
             .spawn(move || {
-                while !thread_stopped.load(Ordering::Relaxed) {
+                let _wake_guard = thread_wake;
+                while !thread_stopped.load(Ordering::Acquire) {
                     let wait = callback.step_delivery();
-                    std::thread::sleep(wait);
+                    #[cfg(feature = "test-fakes")]
+                    callback.observe_delivery_wait(wait);
+                    let deadline = wait.map(|at| crossbeam_channel::after(at.saturating_duration_since(Instant::now()))).unwrap_or_else(crossbeam_channel::never);
+                    let safety = sw_pal::clock::idle_safety_interval()
+                        .map(crossbeam_channel::after).unwrap_or_else(crossbeam_channel::never);
+                    crossbeam_channel::select! {
+                        recv(wake_rx) -> _ => {}
+                        recv(changed) -> msg => { if msg.is_err() { break; } }
+                        recv(deadline) -> _ => {}
+                        recv(safety) -> _ => {
+                            crate::daemon_log::line(crate::daemon_log::Level::Debug, "deliverer 保底醒來，重新檢查義務");
+                        }
+                    }
                 }
             })
             .expect("建立 deliverer thread");
 
         Self {
             stopped,
+            wake,
             handle: Some(handle),
         }
     }
@@ -1500,7 +1591,8 @@ impl DelivererThread {
 
     /// 通知送達者停止；提供關機 Phase 1 與 session drain 並行收斂的入口。
     pub fn request_stop(&self) {
-        self.stopped.store(true, Ordering::Relaxed);
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.wake.try_send(());
     }
 
     /// 在共用關機期限內等待送達者；逾時後 detach JoinHandle，保留執行緒中的回呼所有權。

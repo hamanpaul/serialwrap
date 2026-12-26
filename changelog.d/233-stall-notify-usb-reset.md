@@ -3,12 +3,11 @@ type: feat
 scope: recovery
 ---
 
-Rust 0.5.3 新增 STALL 主動通知與明確 USB 重置（SC-43，issue 233）。
+序列埠卡死（`TRANSPORT_STALL`）時可以主動通知，並新增明確的 USB 重置命令（issue 233）。
 
-- Event Engine 支援 `session_event` 的 `transport_stall`／`transport_recovered`，沿用同一 matcher、dispatcher 與 handler 停用／逾時機制。同次 STALL 經重探及 daemon 重啟不重複，收到 RX 後才重新武裝；event list／test 與 RPC schema 同步支援。
-- Linux 新增 `serialwrap device usb-reset --selector <COM> [--force]`，只在明確呼叫時由 PAL 解析與驗證拓樸、排空 UART、切換 USB authorized，等待 session 恢復並如實回報未恢復。忙碌或共用裝置須明確 force，權限不足零變更且提供確切 sudo 命令，不自行提權。
-- Windows／非 USB／不可讀拓樸明確失敗，不猜 busid；不新增相依、不自動重置、不監看 kernel log。測試只寫臨時假 sysfs。Python 0.4.x 與 0.5.2 舊規則行為維持，0.5.2 不接受新種類。
+- **通知**：Event Engine 多一種規則 `session_event`，可在 `transport_stall`、`transport_recovered` 時執行 handler。同一次卡死只通知一次，重探或重啟 daemon 不會重複，板子恢復送資料後才會再次通知。`serialwrap event test` 可以先預覽規則會不會命中，不會真的執行。
+- **重置**：`serialwrap device usb-reset --selector <COM> [--force]`（只支援 Linux）由 CLI 在同一次執行內核對裝置、寫入並等待重新出現，再分別回報裝置與 session 是否恢復。daemon 不會自行重置 USB。
+- **保護**：session 忙碌、有人正在使用、同一個 USB 裝置上還有其他序列埠，或另有程式開著該埠時，需要明確加 `--force`。無法確認裝置身分，或回應的不是本機的 `serialwrapd`（例如經隧道連到別台主機）時一律拒絕，`--force` 也不能略過。
+- **權限**：沒有寫入權限時不會嘗試提權，會印出完整的 `sudo` 命令供你執行。
 
-回歸歸屬：T1～T8 由 Rust 假 UART／假時鐘／假 sysfs 與 Python schema 測試覆蓋；真實 USB 硬體重新列舉仍待擁有者受控驗證。
-
-第 2 輪修正：通知保存失敗保留待送狀態並由 actor tick 重試；USB 重置核對 attach 身分與新列舉世代、嚴格驗證 JSON force，並依實際 holder 判定 internal primary。規則 schema 補齊共同必填欄位；先判定已知共用裝置與 actor 保護，再預檢寫入權限。權限不足的受保護 sudo 重試入口仍待擁有者裁決。
+已知限制：最後一次核對到寫入之間（毫秒級）換板無法偵測。真實 USB 裝置的重新列舉尚未在實機驗證。

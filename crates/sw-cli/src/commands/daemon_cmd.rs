@@ -435,6 +435,41 @@ pub fn run_daemon_status(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
     emit_rpc_response(ctx, &outcome.resp, "health.status")
 }
 
+/// issue 182：明確要求 daemon 已在執行，不自動啟動或停止。
+pub fn run_daemon_reload(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
+    let resolved = match resolve_local(ns, ctx) {
+        Ok(value) => value,
+        Err(error) => return report_resolve_failure(ctx, error, "daemon.reload"),
+    };
+    let timeout = timeout_arg(ns).unwrap_or(5.0);
+    let retries = retries_arg(ns);
+    let mut outcome = match client::call(
+        ctx,
+        &resolved.endpoint,
+        "daemon.reload",
+        &PyValue::Dict(PyDict::new()),
+        timeout,
+        &retries,
+    ) {
+        Ok(outcome) => outcome,
+        Err(ClientCrash::InvalidTimeout(message) | ClientCrash::EncodeError(message)) => {
+            return crate::commands::rpc_cmds::internal_error(ctx, &message);
+        }
+    };
+    trace(
+        ctx,
+        &resolved,
+        "daemon.reload",
+        timeout,
+        &outcome.resp,
+        &outcome.meta,
+    );
+    if outcome.resp.get("error_code").and_then(PyValue::as_str) == Some(ErrorCode::MethodNotFound.as_str()) {
+        outcome.resp.insert("message", PyValue::from("此 daemon 尚未支援 profile reload；請先升級 daemon。config.yaml 不在重讀範圍。"));
+    }
+    emit_rpc_response(ctx, &outcome.resp, "daemon.reload")
+}
+
 pub fn run_daemon_restart(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
     let cfg = match load_config_or_report(
         ctx,

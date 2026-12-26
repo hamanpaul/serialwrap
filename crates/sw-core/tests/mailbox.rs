@@ -838,3 +838,142 @@ fn lane_witness_counts_data_returned_via_stopped_and_pending_paths() {
     }
     assert_eq!(g_witness, Some(Some(3)), "G 在 control lane 等待期間 pending 路徑回傳 3 筆 data");
 }
+
+/// 覆蓋 `Mailbox` 的 DrainDataBarrier（safety／control／full_backlog）、pending／deferred 遇 WorkerStopped 沖刷、
+/// 過期世代立即可執行，以及 `drain_control_for_exit` 完整匯集各緩衝區。
+#[test]
+fn mailbox_drain_barrier_pending_flush_and_exit_drain() {
+    use std::sync::atomic::AtomicBool;
+    let clock = FakeClock::at(0, 0);
+    let cap = sw_core::resources::MAILBOX_STASH_MAX;
+
+    // 1. DrainDataBarrier 經 control_sender 送入：須先取出到 rx_seq=2 的 data，才交出 barrier。
+    let mut mb = Mailbox::new(256, 1024);
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    mb.control_sender()
+        .send(ControlEvent::DrainDataBarrier {
+            epoch: 1,
+            rx_seq: 2,
+            reply: reply_tx,
+            expired: Arc::new(AtomicBool::new(false)),
+        })
+        .expect("barrier 送入 control lane");
+    mb.data_sender().send(rx_chunk(1, 1)).unwrap();
+    mb.data_sender().send(rx_chunk(1, 2)).unwrap();
+    let mut processed = (1u64, 0u64);
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        let item = mb.recv_next(processed, Some(1), None, &*clock).expect("項目");
+        match item {
+            MailboxItem::Data(DataEvent::UartRxChunk { rx_seq, .. }) => {
+                processed = (1, rx_seq);
+                order.push(format!("D{rx_seq}"));
+            }
+            MailboxItem::Control(ControlEvent::DrainDataBarrier { .. }) => order.push("B".into()),
+            _ => panic!("收到非預期的 MailboxItem"),
+        }
+    }
+    assert_eq!(order, ["D1", "D2", "B"]);
+
+    // 2 & 3. full_backlog 狀態下：safety DrainDataBarrier、full_backlog Data 分支，以及 WorkerStopped 依序沖刷
+    // stash＋pending_control＋deferred_control。
+    let deferred_cap = 2usize;
+    let total_deps = cap + 1 + deferred_cap;
+    let mut mb = Mailbox::new(deferred_cap, 8);
+    let ctl = mb.control_sender();
+    let safety = mb.safety_sender();
+    let data = mb.data_sender();
+    let (full_tx, full_rx) = crossbeam_channel::bounded(1);
+    let (step_tx, step_rx) = crossbeam_channel::bounded(1);
+    mb.notify_when_dependency_backlog_full(full_tx);
+    let rclock = clock.clone();
+    let worker = thread::spawn(move || {
+        // 先等 full_backlog 收到 safety DrainDataBarrier
+        let first = mb.recv_next((1, 0), Some(1), None, &*rclock).expect("barrier");
+        assert!(matches!(first, MailboxItem::Control(ControlEvent::DrainDataBarrier { .. })));
+        step_tx.send(()).unwrap();
+        // 再等 full_backlog 經 select_biased! 收到 data
+        let second = mb.recv_next((1, 0), Some(1), None, &*rclock).expect("data");
+        assert_eq!(data_seq(&second), Some(1));
+        step_tx.send(()).unwrap();
+        // 最後收到同 epoch WorkerStopped：須先吐出全部 total_deps 筆 LoginFinished，才吐 WorkerStopped
+        let mut flushed = 0usize;
+        let mut saw_stopped = false;
+        for _ in 0..=total_deps {
+            let item = mb.recv_next((1, 1), Some(1), None, &*rclock).expect("沖刷項目");
+            match item {
+                MailboxItem::Control(ControlEvent::LoginFinished { .. }) => flushed += 1,
+                MailboxItem::Control(ControlEvent::WorkerStopped(r)) => {
+                    assert_eq!(r.epoch, 1);
+                    saw_stopped = true;
+                    break;
+                }
+                _ => panic!("收到非預期的 MailboxItem"),
+            }
+        }
+        (flushed, saw_stopped)
+    });
+    for _ in 0..total_deps {
+        ctl.send(login_after(1, 999)).unwrap();
+    }
+    full_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("應進入 full_backlog");
+    let (b_tx, _b_rx) = crossbeam_channel::bounded(1);
+    safety
+        .send(ControlEvent::DrainDataBarrier {
+            epoch: 1,
+            rx_seq: 0,
+            reply: b_tx,
+            expired: Arc::new(AtomicBool::new(false)),
+        })
+        .unwrap();
+    step_rx.recv_timeout(Duration::from_secs(5)).expect("barrier 已收");
+    // 稍讓 receiver 再次進入 full_backlog select 後再送 data
+    data.send(rx_chunk(1, 1)).unwrap();
+    step_rx.recv_timeout(Duration::from_secs(5)).expect("data 已收");
+    safety
+        .send(ControlEvent::WorkerStopped(receipt(1, 7)))
+        .unwrap();
+    let (flushed, saw_stopped) = worker.join().expect("receiver 執行緒");
+    assert_eq!(
+        flushed, total_deps,
+        "stash＋pending＋deferred 的同 epoch 事件須全部先於 WorkerStopped 吐出"
+    );
+    assert!(saw_stopped, "最後應交出 WorkerStopped");
+
+    // 4. 過期世代的 pending_control（current_epoch 已切到 2）應立即交出，不再等待舊 epoch 的 rx_seq。
+    let mut mb = Mailbox::new(32, 8);
+    for _ in 0..=cap {
+        mb.control_sender().send(login_after(1, 500)).unwrap();
+    }
+    mb.control_sender().send(get_state_req()).unwrap();
+    let sentinel = mb.recv_next((1, 0), Some(1), None, &*clock).expect("獨立請求應先交出");
+    assert!(matches!(sentinel, MailboxItem::Control(ControlEvent::Request { .. })));
+    for _ in 0..=cap {
+        let item = mb
+            .recv_next((2, 0), Some(2), None, &*clock)
+            .expect("舊世代事件立即放行");
+        assert!(matches!(
+            item,
+            MailboxItem::Control(ControlEvent::LoginFinished { epoch: 1, .. })
+        ));
+    }
+
+    // 5. drain_control_for_exit 完整取出 pending_control、stash、deferred_control、safety_rx 與 control_rx。
+    let mut mb = Mailbox::new(32, 8);
+    for _ in 0..(cap + 2) {
+        mb.control_sender().send(login_after(1, 500)).unwrap();
+    }
+    mb.control_sender().send(get_state_req()).unwrap();
+    let sentinel = mb.recv_next((1, 0), Some(1), None, &*clock).expect("先將依賴項目搬入暫存");
+    assert!(matches!(sentinel, MailboxItem::Control(ControlEvent::Request { .. })));
+    mb.safety_sender().send(ControlEvent::Tick).unwrap();
+    mb.control_sender().send(ControlEvent::Tick).unwrap();
+    let exit_events = mb.drain_control_for_exit();
+    assert_eq!(
+        exit_events.len(),
+        cap + 4,
+        "所有暫存與 lane 中的控制事件都須在結束前取出"
+    );
+}

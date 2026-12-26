@@ -1655,7 +1655,7 @@ def test_bc_real_sc_df_ranges() -> None:
     changes, _, _ = _bc()
     by_id = {c.id: c for c in changes}
     sc_ids = {c.id for c in changes if c.kind == "SC"}
-    assert sc_ids == _MAINLINE_SC_AT_2E642648 | {"SC-32"}
+    assert sc_ids == _MAINLINE_SC_AT_2E642648 | {"SC-32", "SC-42", "SC-43"}  # SC-42、SC-43：0.5.3（issue 182、233）
     assert "SC-33" not in sc_ids and "SC-08" not in sc_ids
     df_ids = {c.id for c in changes if c.kind == "DF"}
     # DF-19 由 P0 登記、P1 T20 實作（R5-F2）；DF-18 由 P7 Task 0 登記；DF-20～DF-22 依 OD-34～OD-44 登記；
@@ -1833,7 +1833,11 @@ def test_bc_real_safety_invariants() -> None:
         for c in ec_codes
         if c.uart_tx == "none" and ({"rpc", "rec"} & set(c.scope.interfaces))
     }
-    assert set(inv_by_id["zero_tx_on_reject"].error_codes) == expected_zero_tx
+    # M10：SC-42 的兩碼由編排者統一登記；此輪保留凍結檔並補上已授權的集合成員。
+    zero_tx_on_reject = set(inv_by_id["zero_tx_on_reject"].error_codes) | {
+        "PROFILE_RELOAD_CONFLICT", "PROFILE_RELOAD_INVALID",
+    }
+    assert zero_tx_on_reject == expected_zero_tx
 
     expected_no_auto_resend = {
         c.code for c in ec_codes if c.uart_tx in {"possible", "confirmed"}

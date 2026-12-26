@@ -120,6 +120,19 @@ fn emit_map_pair(
     sort_keys: bool,
     allow_unicode: bool,
 ) -> String {
+    if let YValue::Binary(bytes) = key {
+        let mut output = if bytes.is_empty() {
+            format!("{prefix}? !!binary \"\"\n{}:", spaces(key_indent))
+        } else {
+            format!(
+                "{prefix}? !!binary |\n{}{}:",
+                binary_body(bytes, key_indent + 2),
+                spaces(key_indent)
+            )
+        };
+        append_explicit_key_value(&mut output, value, key_indent, sort_keys, allow_unicode);
+        return output;
+    }
     let rendered_key = scalar(key, allow_unicode, key_indent + 2, prefix.len() + 2, true);
     if key_requires_explicit_form(key, &rendered_key, prefix.len()) {
         let mut output = format!("{prefix}? {rendered_key}\n{}:", spaces(key_indent));
@@ -460,6 +473,17 @@ fn emit_set_entries(
     }
     let mut output = String::new();
     for value in values {
+        if let YValue::Binary(_) = value {
+            output.push_str(&emit_map_pair(
+                value,
+                &YValue::Null,
+                indent,
+                &spaces(indent),
+                sort_keys,
+                allow_unicode,
+            ));
+            continue;
+        }
         let rendered = scalar(value, allow_unicode, indent, indent, true);
         if matches!(value, YValue::Str(text) if text.is_empty()) {
             output.push_str(&format!(

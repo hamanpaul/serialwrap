@@ -197,6 +197,9 @@ impl F {
             fn wall_unix_us(&self) -> i64 {
                 self.inner.wall_unix_us()
             }
+            fn subscribe_changes(&self) -> sw_pal::clock::ClockChanges {
+                self.inner.subscribe_changes()
+            }
             fn local_utc_offset_s(&self) -> i32 {
                 self.inner.local_utc_offset_s()
             }

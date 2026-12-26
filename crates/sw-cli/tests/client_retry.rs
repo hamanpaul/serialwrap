@@ -1,4 +1,6 @@
 //! RPC client（白名單重試、退避、TIMEOUT 探測）測試：P3-T13 紅燈階段。
+mod common;
+
 use std::time::Duration;
 
 use sw_cli::client::{rpc_call, sock_timeout, ClientCrash};
@@ -34,17 +36,22 @@ fn whitelist_method_retries_socket_error_with_backoff() {
 
 #[test]
 fn non_whitelist_never_retries() {
-    // 保留原 44 個方法，再加入 SC-43 一個 Rust-only 方法；全部都驗三種 transient 失敗，禁止重送。
+    // 由權威契約取得非白名單集合（含 issue 182 的 reload、SC-43 的 event.test），逐一驗證三種 transient 失敗只連線一次。
     let wl = sw_proto::constants::RETRYABLE_READONLY_METHODS;
     let methods: Vec<&str> = sw_proto::rpc_types::Method::known()
         .iter()
         .copied()
         .filter(|m| !wl.contains(m))
         .collect();
-    let additions = ["event.test"];
-    assert_eq!(methods.iter().filter(|m| !additions.contains(m)).count(), 44);
-    assert_eq!(methods.iter().filter(|m| additions.contains(m)).copied().collect::<std::collections::BTreeSet<_>>(), additions.into_iter().collect());
-    assert_eq!(methods.len(), 45);
+    let schema_path = common::data_root().join("contracts/rpc_schema.json");
+    let schema = sw_proto::pyjson::loads(&std::fs::read_to_string(schema_path).unwrap()).unwrap();
+    let PyValue::Dict(schema) = schema else { panic!("RPC 契約須為 object") };
+    let Some(PyValue::Dict(declared)) = schema.get("x-methods") else {
+        panic!("RPC 契約缺少方法集合")
+    };
+    let expected: std::collections::BTreeSet<_> = declared.0.keys()
+        .map(String::as_str).filter(|m| !wl.contains(m)).collect();
+    assert_eq!(methods.iter().copied().collect::<std::collections::BTreeSet<_>>(), expected);
     for m in methods {
         for (kind, conn_step) in [
             (

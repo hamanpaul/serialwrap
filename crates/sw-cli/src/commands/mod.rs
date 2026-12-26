@@ -26,6 +26,7 @@ pub fn dispatch(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
         ["event", ..] => return event_cmd::dispatch_event(ctx, ns),
         ["daemon", "start"] => return daemon_cmd::run_daemon_start(ns, ctx),
         ["daemon", "stop"] => return daemon_cmd::run_daemon_stop(ns, ctx),
+        ["daemon", "reload"] => return daemon_cmd::run_daemon_reload(ns, ctx),
         ["daemon", "status"] => return daemon_cmd::run_daemon_status(ns, ctx),
         ["daemon", "restart"] => return daemon_cmd::run_daemon_restart(ns, ctx),
         ["remote", ..] => return remote_cmd::run_remote(ctx, ns),

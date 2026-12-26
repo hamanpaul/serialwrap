@@ -21,7 +21,9 @@ use sw_pal::traits::{
 use sw_proto::pycompat::PyErr;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 
-/// 管理操作與 route 的 RPC 等待上限。
+/// 管理操作與 route 的 RPC 等待上限：這是交給受測 `SessionManager::route` 的輸入期限（actor 以此決定何時回
+/// `internal timeout`），不是測試台安全網；不得為了讓測試通過而放大（V053-04c1eff-5）。
+/// 測試台本身的等待（`recv_timeout`、`wait_until`）才使用 `RIG_RPC_TIMEOUT`（T2 安全網）。
 const RPC: Duration = Duration::from_secs(5);
 
 /// `route`／管理操作的 `Result` 解包（Err 時把 PyErr 訊息帶進 panic 訊息）。
@@ -1151,6 +1153,25 @@ fn device_not_bound_synthetic_profile_returns_device_not_bound() {
     assert!(matches!(response.get("session"), Some(PyValue::Dict(_))));
 }
 
+/// `session.attach` 單步：保留原 RPC 輸入期限，並在步驟起訖印出標籤與耗時；
+/// 逾時時 panic 訊息帶步驟標籤、耗時與目前 session 狀態，下一次 CI 失敗即可定位停滯步驟（V053-04c1eff-5）。
+fn attach_step(m: &ManagerRig, sid: &str, label: &str) -> PyDict {
+    let started = Instant::now();
+    eprintln!("[session_attach_paths:{label}] 開始");
+    let result = m.mgr.route(sid, SessionRequest::SessionAttach, RPC);
+    let elapsed = started.elapsed();
+    eprintln!("[session_attach_paths:{label}] 結束 elapsed={elapsed:?}");
+    match result {
+        Ok(reply) => reply,
+        Err(error) => panic!(
+            "[session_attach_paths:{label}] session.attach 失敗：{}（elapsed={elapsed:?}，COM0 狀態={:?}，last_error={:?}）",
+            error.message,
+            m.state_of("COM0"),
+            m.session_last_error("COM0"),
+        ),
+    }
+}
+
 #[test]
 fn session_attach_paths() {
     let rig_s = |yaml: &str| ManagerRig::with(yaml, LoadedState::default(), None);
@@ -1166,7 +1187,7 @@ fn session_attach_paths() {
     // 無 bridge 且裝置不在快照 → DEVICE_NOT_FOUND，並設 DETACHED。
     let m = rig_s(SHELL_PROFILE);
     let sid = m.mgr.resolve("COM0").expect("COM0 session");
-    let r = rpc(m.mgr.route(&sid, SessionRequest::SessionAttach, RPC));
+    let r = attach_step(&m, &sid, "no-device-not-found");
     assert_eq!(code_of(&r).as_deref(), Some("DEVICE_NOT_FOUND"));
     assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
 
@@ -1176,7 +1197,7 @@ fn session_attach_paths() {
     m.mgr.bootstrap_attach();
     m.wait_state("COM0", "ATTACHED");
     let sid = m.mgr.resolve("COM0").expect("COM0 session");
-    let r = rpc(m.mgr.route(&sid, SessionRequest::SessionAttach, RPC));
+    let r = attach_step(&m, &sid, "passthrough-attached");
     assert!(is_ok(&r));
     assert!(matches!(r.get("session"), Some(PyValue::Dict(_))));
     assert!(
@@ -1196,7 +1217,7 @@ fn session_attach_paths() {
         RPC,
     ));
     m.wait_state("COM0", "RELEASED");
-    let r = rpc(m.mgr.route(&sid, SessionRequest::SessionAttach, RPC));
+    let r = attach_step(&m, &sid, "released");
     assert_eq!(r.get("released"), Some(&PyValue::Bool(true)));
     assert_eq!(
         s_of(&r, "recommended_action").as_deref(),
@@ -1213,7 +1234,7 @@ fn session_attach_paths() {
         m.session_last_error("COM0").as_deref() == Some("CREDENTIALS_UNRESOLVED")
     });
     let sid = m.mgr.resolve("COM0").expect("COM0 session");
-    let r = rpc(m.mgr.route(&sid, SessionRequest::SessionAttach, RPC));
+    let r = attach_step(&m, &sid, "credentials-unresolved");
     let keys: Vec<String> = r.0.keys().cloned().collect();
     assert_eq!(
         keys,
@@ -1239,6 +1260,8 @@ fn session_attach_paths() {
     // merge P7：原以 Slice 2.1 能力閘（post_login_cmd：不自動登入、不送 TX）取得「ATTACHED 且 last_error 為 None」；
     // P7 Task 3 依 08 §0.6 退役該閘後，post_login_cmd profile 與 Python 相同會送 probe 並寫入失敗碼（Python 無此閘，
     // 無 human lease 的 capable ATTACHED 不會停在 last_error None）。改斷言 Python 實際輸出；null 分支待 P6 human lease 可用時補回。
+    // 保留原輸入組合 `timeout_s: 2.0` 搭配 5 s RPC 期限（舊 Windows CI 的 internal timeout 發生在此測試，未證實是哪一步，不更換輸入）；
+    // 以 `attach_step` 的起訖標籤與耗時定位停滯步驟，不縮短 profile（V053-f6e4bdf-4）。
     const POST_LOGIN_PROFILE: &str = "profiles:\n  g:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    post_login_cmd: sh\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: g, act_no: 1, alias: g+1, device_by_id: /s/by-id/usb-A}\n";
     let m = rig_s(POST_LOGIN_PROFILE);
     let dev = m.add_device_at("/s/by-id/usb-A", "/dev/ttyOLD");
@@ -1247,7 +1270,7 @@ fn session_attach_paths() {
     m.mgr.bootstrap_attach();
     m.wait_state("COM0", "ATTACHED");
     let sid = m.mgr.resolve("COM0").expect("COM0 session");
-    let r = rpc(m.mgr.route(&sid, SessionRequest::SessionAttach, RPC));
+    let r = attach_step(&m, &sid, "post-login-probe");
     assert_eq!(code_of(&r).as_deref(), Some("SESSION_NOT_READY"));
     let sess = session_field(&r);
     assert_eq!(
@@ -1261,10 +1284,10 @@ fn session_attach_paths() {
     let m = ManagerRig::single_target(SHELL_PROFILE).ready();
     let sid = m.mgr.resolve("COM0").expect("COM0 session");
     m.mgr.force_session_state("COM0", SessionState::Flashing);
-    let r = rpc(m.mgr.route(&sid, SessionRequest::SessionAttach, RPC));
+    let r = attach_step(&m, &sid, "flashing-busy");
     assert_eq!(code_of(&r).as_deref(), Some("FLASHING_BUSY"));
     m.mgr.force_session_state("COM0", SessionState::Recovering);
-    let r = rpc(m.mgr.route(&sid, SessionRequest::SessionAttach, RPC));
+    let r = attach_step(&m, &sid, "recovering");
     assert_eq!(code_of(&r).as_deref(), Some("SESSION_RECOVERING"));
 }
 
@@ -2758,7 +2781,7 @@ fn wp510_review_late_placeholder_attach_completion_clears_drain_stall() {
         ));
     });
     let stalled = release_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(RIG_RPC_TIMEOUT)
         .expect("release 排空期限內應回覆")
         .expect("release RPC 回應");
     assert_eq!(
@@ -3777,7 +3800,7 @@ fn wp510_review_open_failure_after_release_clears_drain_stall() {
             ));
         });
         let stalled = release_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(RIG_RPC_TIMEOUT)
             .expect("release 排空期限內應回覆")
             .expect("release RPC 回應");
         assert_eq!(
@@ -6967,8 +6990,11 @@ fn wp510r_r18_repeated_panic_claims_real_w6_held_handle() {
         "停止收尾不得再送出登入 TX"
     );
     let renamed_sid = m.mgr.resolve("t:COM0").expect("W6 已正式改名");
+    // actor 仍在逐筆處理灌滿的 control lane 時，manager 的公開快照查詢可能逾時而查無 session（`session()` 會 panic）；
+    // 等到查得到且狀態收斂為止，不是「查不到就失敗」。
     wait_until("actor 由 panic 停止機制收斂", || {
-        s_of(&m.session(&renamed_sid), "state").as_deref() == Some("DETACHED")
+        m.try_session(&renamed_sid)
+            .is_some_and(|session| s_of(&session, "state").as_deref() == Some("DETACHED"))
     });
 }
 
@@ -8899,4 +8925,91 @@ fn i294_r15_handoff_replay_keeps_effect_guard_and_timeout_gate_on_current_rx() {
     assert!(new_rx.timeout_rescue_human_seen_for_test(0, 0), "新 epoch decision 走 human tuple");
     let bytes = new_dev.tx_since(0);
     assert!(!bytes.contains(&0x03) && !bytes.contains(&0x04), "handoff replay 沒有救援 TX：{bytes:?}");
+}
+
+/// `SessionManager::file_transfer` 直接路由：找不到 selector 回 `SESSION_NOT_FOUND`（帶原 selector）；
+/// 已存在但 DETACHED 的 session 回 `SESSION_NOT_READY`。
+#[test]
+fn file_transfer_routes_unknown_and_detached_session() {
+    use sw_core::file_transfer::{FileTransferKind, FileTransferRequest};
+
+    let yaml = manager_yaml(&[&t_target("COM0", 1, "/s/by-id/usb-A")]);
+    let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+
+    let missing = rpc(m.mgr.file_transfer(FileTransferRequest {
+        kind: FileTransferKind::Pull,
+        selector: "COM99".to_string(),
+        source: "agent".to_string(),
+        local_path: Some("/tmp/b".to_string()),
+        remote_path: "/tmp/a".to_string(),
+        chunk_size: 512,
+        chunk_timeout_s: Some(5.0),
+        ack_mode: "auto".to_string(),
+    }));
+    assert_eq!(missing.get("ok"), Some(&PyValue::Bool(false)));
+    assert_eq!(code_of(&missing).as_deref(), Some("SESSION_NOT_FOUND"));
+    assert_eq!(s_of(&missing, "selector").as_deref(), Some("COM99"));
+
+    let detached = rpc(m.mgr.file_transfer(FileTransferRequest {
+        kind: FileTransferKind::Pull,
+        selector: "COM0".to_string(),
+        source: "agent".to_string(),
+        local_path: Some("/tmp/b".to_string()),
+        remote_path: "/tmp/a".to_string(),
+        chunk_size: 512,
+        chunk_timeout_s: Some(5.0),
+        ack_mode: "auto".to_string(),
+    }));
+    assert_eq!(detached.get("ok"), Some(&PyValue::Bool(false)));
+    assert_eq!(code_of(&detached).as_deref(), Some("SESSION_NOT_READY"));
+}
+
+/// `alias.set` 在預寫入前被另一條 session 搶走同名 alias：須退回原 actor alias 並回 `INVALID_ARGS`。
+#[test]
+fn alias_set_pre_commit_conflict_rolls_back_actor_alias() {
+    let yaml = manager_yaml(&[
+        &t_target("COM0", 1, "/s/by-id/usb-A"),
+        &t_target("COM1", 2, "/s/by-id/usb-B"),
+    ]);
+    let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+    let sid0 = m.mgr.resolve("COM0").expect("COM0");
+    let sid1 = m.mgr.resolve("COM1").expect("COM1");
+    let old_alias = s_of(&m.session("COM0"), "alias").expect("原 alias");
+
+    let weak = std::sync::Arc::downgrade(&m.mgr);
+    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_fired = fired.clone();
+    m.mgr.set_alias_pre_commit_hook_for_test(Box::new(move || {
+        if hook_fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Some(manager) = weak.upgrade() {
+            manager.set_live_alias_for_test(&sid1, "contested");
+        }
+    }));
+
+    let resp0 = rpc(m.mgr.alias_set(&sid0, "contested"));
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "pre_commit_hook 應觸發");
+    assert_eq!(resp0.get("ok"), Some(&PyValue::Bool(false)), "{resp0:?}");
+    assert_eq!(code_of(&resp0).as_deref(), Some("INVALID_ARGS"), "{resp0:?}");
+    assert_eq!(
+        s_of(&m.session("COM0"), "alias").as_deref(),
+        Some(old_alias.as_str()),
+        "衝突後 COM0 manager 列的 alias 須維持原值"
+    );
+    let actor_state = rpc(m.mgr.route(&sid0, SessionRequest::GetState, RPC));
+    let actor_alias = match actor_state.get("session") {
+        Some(PyValue::Dict(session)) => s_of(session, "alias"),
+        other => panic!("COM0 actor GetState 須回傳 session dict：{other:?}"),
+    };
+    assert_eq!(
+        actor_alias.as_deref(),
+        Some(old_alias.as_str()),
+        "衝突後 COM0 actor 自身的 alias 須退回原值"
+    );
+    assert_eq!(
+        s_of(&m.session("COM1"), "alias").as_deref(),
+        Some("contested"),
+        "COM1 應保有 contested"
+    );
 }

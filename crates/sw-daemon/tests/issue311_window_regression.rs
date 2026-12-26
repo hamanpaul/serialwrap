@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// 等待某件事發生的失敗保護（v053：至少 30 秒）；不是判準，條件成立就立即返回。
+const GUARD: Duration = Duration::from_secs(30);
+
 use support::{RigPathStyle, RigSpec, ServiceRig, BY_ID_A, REAL_A};
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
 use sw_pal::fakes::serial::FakeWriteStep;
@@ -154,7 +157,7 @@ impl sw_core::uart_bridge::RxObserver for IsolatedRxDrainBarrier {
         if data == b"X" && self.armed.swap(false, Ordering::SeqCst) {
             let _ = self.entered.send(());
             self.release
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(GUARD)
                 .expect("測試釋放 reader drain barrier");
         }
     }
@@ -169,7 +172,7 @@ impl sw_core::uart_bridge::RxObserver for Issue311MaskedEchoDrainBarrier {
         {
             let _ = self.entered.send(());
             self.release
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(GUARD)
                 .expect("測試釋放 issue311 masked echo reader barrier");
         }
     }
@@ -184,7 +187,7 @@ impl sw_core::uart_bridge::RxObserver for ReconnectPasswordPromptBarrier {
         {
             let _ = self.entered.send(());
             self.release
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(GUARD)
                 .expect("測試釋放重連 Password prompt reader barrier");
         }
     }
@@ -339,7 +342,7 @@ fn build_profile_race_rig() -> WindowRig {
         RigPathStyle::Native,
     );
     assert!(service.svc.attach_engine(event.engine.clone()));
-    support::wait_until_within("動態 COM0 session 建立", Duration::from_secs(5), || {
+    support::wait_until_within("動態 COM0 session 建立", GUARD, || {
         service.session("COM0").is_some()
     });
     WindowRig {
@@ -426,12 +429,12 @@ fn issue311_wait_for_masked_echo_during_post_line_drain(
         "secret 與換行已由 UART 接受",
     );
     writer_waiting
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(GUARD)
         .expect("writer 已送出 post-line reader drain request 並等待回覆");
 
     rig.device.release_rx_reads();
     reader_entered
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(GUARD)
         .expect("reader 在密碼 masked echo 的 observer barrier 停住");
     drop(held_reads);
     (client_id, console, tx_start, secret_input)
@@ -448,17 +451,17 @@ fn issue311_console_is_registered(rig: &WindowRig, client_id: &str) -> bool {
 }
 
 fn issue311_wait_for_client_closed(rig: &WindowRig, console: &sw_pal::fakes::console::FakeConsoleRef) {
-    support::wait_until_within("console hub 已關閉 fake PTY", Duration::from_secs(3), || {
+    support::wait_until_within("console hub 已關閉 fake PTY", GUARD, || {
         console.closed()
     });
-    assert!(rig.service.mgr.wait_data_lane_barrier_for_test("COM0", Duration::from_secs(3)));
+    assert!(rig.service.mgr.wait_data_lane_barrier_for_test("COM0", GUARD));
 }
 
 fn issue311_wait_for_human_lane(rig: &WindowRig) {
     assert!(rig
         .service
         .mgr
-        .wait_human_tx_lane_quiescent_for_test("COM0", Duration::from_secs(5)));
+        .wait_human_tx_lane_quiescent_for_test("COM0", GUARD));
 }
 
 fn install_event_probe(rig: &WindowRig, name: &str, value: &str) {
@@ -478,7 +481,7 @@ fn wait_console_contains_from(
     needle: &[u8],
     label: &str,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + GUARD;
     loop {
         let written = console.written();
         if written
@@ -501,7 +504,7 @@ fn wait_console_contains(
     needle: &[u8],
     label: &str,
 ) {
-    support::wait_until_within(label, Duration::from_secs(3), || {
+    support::wait_until_within(label, GUARD, || {
         console
             .written()
             .windows(needle.len())
@@ -514,13 +517,35 @@ fn wait_controlled_rx(
     expected_read: usize,
     label: &str,
 ) {
-    support::wait_until_within(label, Duration::from_secs(2), || {
+    support::wait_until_within(label, GUARD, || {
         device.rx_bytes_read() >= expected_read
     });
 }
 
+/// reader 讀到的 bytes 已發布給 actor（reader 沒有在途的讀取）且 actor 已處理完先前入 data lane 的事件。
+/// `wait_controlled_rx` 只保證 reader「讀到」；reader 每筆處理被延遲（注入）時，讀到與發布之間可以相隔很久，
+/// 需要「新 generation 已生效」的測試必須等這一步。
+fn wait_rx_published_and_processed(rig: &WindowRig, label: &str) {
+    let sid = rig.service.mgr.resolve("COM0").expect("COM0 session id");
+    let (rx, _, _, _) = rig
+        .service
+        .mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("COM0 actor RX snapshot");
+    assert!(
+        rx.wait_for_reader_idle_for_test(sw_pal::fakes::settle::SETTLE_HARD_LIMIT),
+        "{label}：reader 的在途讀取未在安全網內發布"
+    );
+    assert!(
+        rig.service
+            .mgr
+            .wait_data_lane_barrier_for_test("COM0", sw_pal::fakes::settle::SETTLE_HARD_LIMIT),
+        "{label}：actor 未在安全網內處理完先前入 data lane 的事件"
+    );
+}
+
 fn wait_event_rule_completed(rig: &WindowRig, rule_id: &str, expected: usize) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + GUARD;
     loop {
         let tail = rig.service.call("event.tail", r#"{"n":-1}"#);
         let complete = matches!(
@@ -564,7 +589,7 @@ fn wait_event_rule_completed(rig: &WindowRig, rule_id: &str, expected: usize) {
 }
 
 fn wait_tx(rig: &WindowRig, expected: usize, label: &str) {
-    support::wait_until_within(label, Duration::from_secs(3), || rig.device.tx_len() >= expected);
+    support::wait_until_within(label, GUARD, || rig.device.tx_len() >= expected);
     assert_eq!(rig.device.tx_len(), expected, "{label} 不得多送 UART bytes");
 }
 
@@ -583,7 +608,7 @@ fn push_next_password_prompt(
     );
     support::wait_until_within(
         "console 收到下一個 Password prompt",
-        Duration::from_secs(3),
+        GUARD,
         || {
             console
                 .written()
@@ -692,7 +717,7 @@ fn prompted_secret_rig_with_probes(
     assert_eq!(enabled.get("ok"), Some(&PyValue::Bool(true)), "{enabled:?}");
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"Password: ");
-    support::wait_until_within("reader 看到 Password prompt", Duration::from_secs(3), || {
+    support::wait_until_within("reader 看到 Password prompt", GUARD, || {
         rig.device.rx_bytes_read() >= rx_start + b"Password: ".len()
     });
     wait_console_contains(&console, b"Password: ", "輸入前 console prompt barrier");
@@ -700,7 +725,7 @@ fn prompted_secret_rig_with_probes(
 }
 
 fn wait_secret_meta(rig: &WindowRig) -> Vec<PyValue> {
-    support::wait_until_within("human secret META 寫入 WAL", Duration::from_secs(3), || {
+    support::wait_until_within("human secret META 寫入 WAL", GUARD, || {
         read_wal(rig)
             .lines()
             .filter_map(|line| sw_proto::pyjson::loads(line).ok())
@@ -731,7 +756,7 @@ fn wait_secret_meta_count(rig: &WindowRig, client_id: &str, expected: usize) {
     let source = format!("human:{client_id}");
     support::wait_until_within(
         "已寫 UART 的 secret chunk 立即有對應 META",
-        Duration::from_secs(3),
+        GUARD,
         || {
             read_wal(rig)
                 .lines()
@@ -767,7 +792,7 @@ fn wait_secret_meta_count(rig: &WindowRig, client_id: &str, expected: usize) {
 
 fn wait_secret_meta_bytes(rig: &WindowRig, client_id: &str, expected: usize) {
     let source = format!("human:{client_id}");
-    support::wait_until_within("長密碼每個已寫 secret chunk 都有 META", Duration::from_secs(3), || {
+    support::wait_until_within("長密碼每個已寫 secret chunk 都有 META", GUARD, || {
         secret_meta_rows_for(rig, client_id)
             .iter()
             .filter_map(|row| {
@@ -820,7 +845,7 @@ fn assert_secret_sinks_clear(
 }
 
 fn wait_event_rule_recorded(rig: &WindowRig, rule_id: &str, expected: usize) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + GUARD;
     loop {
         let tail = rig.service.call("event.tail", r#"{"n":-1}"#);
         let recorded = matches!(
@@ -933,7 +958,7 @@ fn wait_for_mask_or_plain_event(
         .iter()
         .map(|rule| format!("o.{rule}"))
         .collect::<Vec<_>>();
-    support::wait_until_within("event sink 完成遮罩或觀察到反例明文", Duration::from_secs(3), || {
+    support::wait_until_within("event sink 完成遮罩或觀察到反例明文", GUARD, || {
         let tail = rig.service.call("event.tail", r#"{"n":-1}"#);
         let Some(PyValue::List(rows)) = tail.get("entries") else {
             return false;
@@ -978,14 +1003,14 @@ fn wait_until_yielding_within(what: &str, limit: Duration, mut cond: impl FnMut(
 }
 
 fn wait_for_masked_echo(log_path: &str) {
-    support::wait_until_within("agent log 收到 masked DUT echo", Duration::from_secs(3), || {
+    support::wait_until_within("agent log 收到 masked DUT echo", GUARD, || {
         std::fs::read_to_string(Path::new(log_path))
             .is_ok_and(|text| text.contains("***"))
     });
 }
 
 fn wait_capture_len(rig: &WindowRig, log_path: &str, expected_len: usize) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + GUARD;
     loop {
         if std::fs::metadata(Path::new(log_path))
             .is_ok_and(|metadata| metadata.len() as usize >= expected_len)
@@ -1031,7 +1056,7 @@ fn issue312_in_flight_secret_disconnect_keeps_wal_meta() {
     let (rig, client_id, console, log_path) = prompted_secret_rig();
     submit_blocked_secret(&rig, &console);
     console.hangup();
-    support::wait_until_within("human console 自然斷線移除", Duration::from_secs(3), || {
+    support::wait_until_within("human console 自然斷線移除", GUARD, || {
         !matches!(
             rig.service
                 .call("session.console_list", r#"{"selector":"COM0"}"#)
@@ -1098,7 +1123,7 @@ fn issue312_line_buffer_loopback_masks_each_secret_echo_byte() {
 
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"Password: ");
-    support::wait_until_within("reader 收到 line-buffer password prompt", Duration::from_secs(3), || {
+    support::wait_until_within("reader 收到 line-buffer password prompt", GUARD, || {
         rig.device.rx_bytes_read() >= rx_start + b"Password: ".len()
     });
     wait_console_contains(&line_console, b"Password: ", "line console prompt barrier");
@@ -1117,7 +1142,7 @@ fn issue312_line_buffer_loopback_masks_each_secret_echo_byte() {
     let echo_start = rig.device.rx_bytes_read();
     for (index, byte) in RAW_SECRET.bytes().chain(b"\r\n".iter().copied()).enumerate() {
         rig.device.push_rx(&[byte]);
-        support::wait_until_within("line-buffer DUT 逐 byte 回顯經 reader", Duration::from_secs(3), || {
+        support::wait_until_within("line-buffer DUT 逐 byte 回顯經 reader", GUARD, || {
             rig.device.rx_bytes_read() > echo_start + index
         });
     }
@@ -1232,7 +1257,7 @@ fn issue312_f7_deferred_replay_preserves_each_secret_input_at_all_sinks() {
         .get("cmd_id")
         .and_then(PyValue::as_str)
         .expect("前景命令 cmd_id");
-    support::wait_until_within("前景命令佔住 human admission", Duration::from_secs(3), || {
+    support::wait_until_within("前景命令佔住 human admission", GUARD, || {
         let state = rig
             .service
             .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
@@ -1288,7 +1313,7 @@ fn issue312_f7_deferred_replay_preserves_each_secret_input_at_all_sinks() {
         tx_start + expected_tx.len(),
         "deferred 兩筆 secret 依 actor 邊界回放",
     );
-    support::wait_until_within("前景命令完成", Duration::from_secs(3), || {
+    support::wait_until_within("前景命令完成", GUARD, || {
         let state = rig
             .service
             .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
@@ -1446,7 +1471,7 @@ fn issue311_deferred_same_chunk_stops_secret_tx_after_first_line() {
         .get("cmd_id")
         .and_then(PyValue::as_str)
         .expect("前景命令 cmd_id");
-    support::wait_until_within("前景命令佔住 human admission", Duration::from_secs(3), || {
+    support::wait_until_within("前景命令佔住 human admission", GUARD, || {
         let state = rig
             .service
             .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
@@ -1476,7 +1501,7 @@ fn issue311_deferred_same_chunk_stops_secret_tx_after_first_line() {
         tx_start + expected_tx.len(),
         "同一個 deferred chunk 依 secret／普通行送入 UART",
     );
-    support::wait_until_within("前景命令完成", Duration::from_secs(3), || {
+    support::wait_until_within("前景命令完成", GUARD, || {
         let state = rig
             .service
             .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
@@ -1629,7 +1654,7 @@ fn issue312_f7_interactive_actor_decision_survives_writer_window_open() {
     line_console.push_input(b"vim\r");
     support::wait_until_within(
         "vim 在 actor 出列時已建立 interactive lease",
-        Duration::from_secs(3),
+        GUARD,
         || {
             let state = rig.service.call("session.get_state", r#"{"selector":"COM0"}"#);
             matches!(
@@ -1717,7 +1742,7 @@ fn issue312_f7_partial_echo_line_end_masks_prefix_in_rx_order() {
     // 釋放 writer 前改等 reader 已把這個 RX 行尾發布到 WAL 與 human console，判準不變。
     support::wait_until_within(
         "writer 釋放前 reader 已發布部分 echo 後的 RX 行尾",
-        Duration::from_secs(3),
+        GUARD,
         || {
             let console_tail = console.written()[console_start..].to_vec();
             let wal_tail = decode_rx_wal(&read_wal(&rig))[wal_start..].to_vec();
@@ -2326,6 +2351,7 @@ fn issue312_f7_overflow_protection_survives_prompt_generation_change() {
         rx_start + prompt.len(),
         "舊 secret TX 在途時 reader 收到新 password generation",
     );
+    wait_rx_published_and_processed(&rig, "舊 secret TX 在途時新 password generation 已生效");
 
     rig.device.release_block();
     wait_tx(
@@ -2416,7 +2442,7 @@ fn issue312_would_block_human_tx_keeps_rx_and_shutdown_moving() {
     let tx_start = rig.device.tx_len();
     console.push_input(&[RAW_SECRET.as_bytes(), b"\r"].concat());
     assert!(
-        rig.device.wait_paused(Duration::from_secs(3)),
+        rig.device.wait_paused(GUARD),
         "human TX 應在 0 bytes 已送出時停在 would-block"
     );
     assert_eq!(
@@ -2524,7 +2550,7 @@ fn issue312_partial_write_would_block_keeps_rx_and_shutdown_moving() {
     let tx_start = rig.device.tx_len();
     console.push_input(&[RAW_SECRET.as_bytes(), b"\r"].concat());
     assert!(
-        rig.device.wait_paused(Duration::from_secs(3)),
+        rig.device.wait_paused(GUARD),
         "human TX 應在接受前綴後停在 would-block"
     );
     assert_eq!(
@@ -2616,7 +2642,7 @@ fn issue312_window_reader_line_end_before_writer_return_masks_one_more_line() {
     let tx = [RAW_SECRET.as_bytes(), b"\r"].concat();
     console.push_input(&tx);
     assert!(
-        rig.device.wait_paused(Duration::from_secs(3)),
+        rig.device.wait_paused(GUARD),
         "writer 應在 UART 已接受 secret 與換行後、write_gated 返回前暫停"
     );
     wait_tx(
@@ -2650,7 +2676,7 @@ fn issue312_window_reader_line_end_before_writer_return_masks_one_more_line() {
         rx_start + RAW_SECRET.len() + 2,
         "writer 尚未返回時 reader 已處理密碼回顯行尾",
     );
-    support::wait_until_within("writer 未返回時 echo 已進入四個 RX 出口", Duration::from_secs(3), || {
+    support::wait_until_within("writer 未返回時 echo 已進入四個 RX 出口", GUARD, || {
         let wal = decode_rx_wal(&read_wal(&rig));
         let mirror = rig
             .service
@@ -2760,7 +2786,7 @@ fn issue312_rx_line_end_during_human_tx_would_block_keeps_secret_matcher() {
     let tx_start = rig.device.tx_len();
     console.push_input(&[RAW_SECRET.as_bytes(), b"\r"].concat());
     assert!(
-        rig.device.wait_paused(Duration::from_secs(3)),
+        rig.device.wait_paused(GUARD),
         "human TX 應停在前 3 bytes 已接受、剩餘可重試"
     );
 
@@ -2785,7 +2811,7 @@ fn issue312_rx_line_end_during_human_tx_would_block_keeps_secret_matcher() {
         rig.device.push_rx(&[byte]);
         support::wait_until_within(
             "writer 返回後逐 byte DUT echo 經 reader",
-            Duration::from_secs(3),
+            GUARD,
             || rig.device.rx_bytes_read() > echo_start + index,
         );
     }
@@ -2814,7 +2840,7 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
     assert_eq!(enabled.get("ok"), Some(&PyValue::Bool(true)), "{enabled:?}");
     let rx_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"Password: ");
-    support::wait_until_within("reader 收到 over-cap password prompt", Duration::from_secs(3), || {
+    support::wait_until_within("reader 收到 over-cap password prompt", GUARD, || {
         rig.device.rx_bytes_read() >= rx_start + b"Password: ".len()
     });
     wait_console_contains(&console, b"Password: ", "over-cap 輸入 prompt barrier");
@@ -2881,7 +2907,7 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
     let expected_log = agent_log_bytes(&[vec![b'*'; secret.len()], b"\n".to_vec()].concat());
     support::wait_until_within(
         "over-cap 完整 echo 逐 byte 同步到四個 RX 出口",
-        Duration::from_secs(3),
+        GUARD,
         || {
             console.written().get(console_start..) == Some(expected_rx.as_slice())
                 && decode_rx_wal(&read_wal(&rig)).get(wal_start..)
@@ -2912,7 +2938,7 @@ fn issue312_echo_registration_over_1024_masks_the_entire_rx_line() {
         assert_eq!(mirror_bytes[mirror_start + index], b'*', "mirror byte {index}");
         assert_eq!(log_bytes.as_bytes()[log_start + index], b'*', "agent log byte {index}");
     }
-    let line_end_deadline = Instant::now() + Duration::from_secs(3);
+    let line_end_deadline = Instant::now() + GUARD;
     loop {
         let console_bytes = console.written();
         let wal_bytes = decode_rx_wal(&read_wal(&rig));
@@ -3016,7 +3042,7 @@ fn issue312_echo_registration_clears_after_newline_without_echo_prefix() {
 
     let prompt_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"Password: ");
-    support::wait_until_within("reader 收到 no-echo 測試提示", Duration::from_secs(3), || {
+    support::wait_until_within("reader 收到 no-echo 測試提示", GUARD, || {
         rig.device.rx_bytes_read() >= prompt_start + b"Password: ".len()
     });
     wait_console_contains(&console, b"Password: ", "no-echo 測試輸入 prompt barrier");
@@ -3032,18 +3058,18 @@ fn issue312_echo_registration_clears_after_newline_without_echo_prefix() {
 
     let rx_end = rig.device.rx_bytes_read();
     rig.device.push_rx(b"\r\n");
-    support::wait_until_within("reader 收到沒有 echo prefix 的行尾", Duration::from_secs(3), || {
+    support::wait_until_within("reader 收到沒有 echo prefix 的行尾", GUARD, || {
         rig.device.rx_bytes_read() >= rx_end + 2
     });
     rig.device.push_rx(b"Z");
-    support::wait_until_within("行尾後新 RX prefix 送達 console", Duration::from_secs(3), || {
+    support::wait_until_within("行尾後新 RX prefix 送達 console", GUARD, || {
         console.written().contains(&b'Z')
     });
-    support::wait_until_within("行尾後新 RX prefix 送達 agent log", Duration::from_secs(3), || {
+    support::wait_until_within("行尾後新 RX prefix 送達 agent log", GUARD, || {
         std::fs::read_to_string(Path::new(&log_path))
             .is_ok_and(|text| text.contains('Z'))
     });
-    support::wait_until_within("行尾後新 RX prefix 觸發 event", Duration::from_secs(3), || {
+    support::wait_until_within("行尾後新 RX prefix 觸發 event", GUARD, || {
         format!("{:?}", rig.service.call("event.tail", r#"{"n":-1}"#))
             .contains("after-terminator-prefix")
     });
@@ -3155,7 +3181,7 @@ fn issue311_raw_disconnect_after_uart_accept_keeps_entire_chunk_in_one_wal() {
     );
 
     console.hangup();
-    support::wait_until_within("raw console 斷線已由 actor 處理", Duration::from_secs(3), || {
+    support::wait_until_within("raw console 斷線已由 actor 處理", GUARD, || {
         !matches!(
             rig.service
                 .call("session.console_list", r#"{"selector":"COM0"}"#)
@@ -3226,7 +3252,7 @@ fn run_issue311_partial_line_end_during_secret_write(
             .and_then(PyValue::as_str)
             .expect("佔住 admission 的 command id")
             .to_string();
-        support::wait_until_within("前景命令佔住 human admission", Duration::from_secs(3), || {
+        support::wait_until_within("前景命令佔住 human admission", GUARD, || {
             let state = rig
                 .service
                 .call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
@@ -3245,7 +3271,7 @@ fn run_issue311_partial_line_end_during_secret_write(
         console.push_input(&secret_input);
         support::wait_until_within(
             "console hub 已讀取 deferred secret 輸入",
-            Duration::from_secs(3),
+            GUARD,
             || console.input_pending() == 0,
         );
         // 測試決定性（二）T5：以靜止判定（hub 已讀入並交給 actor、TX 已處理或停住）取代固定 100 ms。
@@ -3270,7 +3296,7 @@ fn run_issue311_partial_line_end_during_secret_write(
     }
 
     assert!(
-        rig.device.wait_paused(Duration::from_secs(3)),
+        rig.device.wait_paused(GUARD),
         "{label} writer 應在 UART 接受第一個行終止符後暫停"
     );
     let zero_timeout_reads_before = rig.device.zero_timeout_read_count();
@@ -3305,11 +3331,11 @@ fn run_issue311_partial_line_end_during_secret_write(
     console.push_input(ordinary_input);
     support::wait_until_within(
         "console hub 已讀取 drain 交錯期間的普通輸入",
-        Duration::from_secs(3),
+        GUARD,
         || console.input_pending() == 0,
     );
     let classified_secret_len = classification
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(GUARD)
         .expect("actor 已接收普通輸入並完成 secret 分類");
     assert_eq!(
         classified_secret_len, 0,
@@ -3449,7 +3475,7 @@ fn issue311_raw_after_secret_newline_is_logged_while_reader_drain_waits() {
     console.push_input(ordinary_input);
     support::wait_until_within(
         "console hub 已讀取 drain 等待期間的普通輸入",
-        Duration::from_secs(3),
+        GUARD,
         || console.input_pending() == 0,
     );
     console.hangup();
@@ -3504,10 +3530,10 @@ fn issue311_raw_after_secret_newline_control_without_disconnect_is_logged() {
     console.push_input(ordinary_input);
     support::wait_until_within(
         "console hub 已讀取 drain 等待期間的普通輸入",
-        Duration::from_secs(3),
+        GUARD,
         || console.input_pending() == 0,
     );
-    assert!(rig.service.mgr.wait_data_lane_barrier_for_test("COM0", Duration::from_secs(3)));
+    assert!(rig.service.mgr.wait_data_lane_barrier_for_test("COM0", GUARD));
     assert!(issue311_console_is_registered(&rig, &client_id));
     assert_eq!(rig.device.tx_len(), tx_start + secret_input.len());
 
@@ -3534,10 +3560,10 @@ fn issue311_raw_after_secret_newline_console_detach_rpc_preserves_backlog() {
     console.push_input(ordinary_input);
     support::wait_until_within(
         "console hub 已讀取 drain 等待期間的普通輸入",
-        Duration::from_secs(3),
+        GUARD,
         || console.input_pending() == 0,
     );
-    assert!(rig.service.mgr.wait_data_lane_barrier_for_test("COM0", Duration::from_secs(3)));
+    assert!(rig.service.mgr.wait_data_lane_barrier_for_test("COM0", GUARD));
     let detached = rig.service.call(
         "session.console_detach",
         &format!(r#"{{"selector":"COM0","client_id":"{client_id}"}}"#),
@@ -3598,7 +3624,7 @@ fn issue312_reconnect_prompt_prebuffered_before_reader_masks_retained_console_se
                 .call("session.clear", r#"{"selector":"COM0"}"#)
         });
         open_entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(GUARD)
             .expect("重建 bridge 已到受控開埠點");
         // 舊 bridge 已排空且新 reader 尚未啟動，DUT prompt 留在 UART receive buffer。
         rig.device.push_rx(b"Password: ");
@@ -3606,10 +3632,10 @@ fn issue312_reconnect_prompt_prebuffered_before_reader_masks_retained_console_se
             .send(())
             .expect("允許新 bridge 啟動 reader");
         prompt_seen
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(GUARD)
             .expect("reader 已先於 actor adopt 讀取預緩衝 Password prompt");
 
-        support::wait_until_within("新 bridge 已由 actor adopt", Duration::from_secs(5), || {
+        support::wait_until_within("新 bridge 已由 actor adopt", GUARD, || {
             rig.service
                 .session("COM0")
                 .and_then(|row| row.get("bridge_generation").cloned())
@@ -3698,7 +3724,7 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
 
     // 移除裝置令 actor 進入 DETACHED，同一個 console 保留供重連使用。
     rig.service.mgr.update_devices(&[]);
-    support::wait_until_within("裝置移除後 session 進入 DETACHED", Duration::from_secs(5), || {
+    support::wait_until_within("裝置移除後 session 進入 DETACHED", GUARD, || {
         matches!(
             rig.service.session("COM0"),
             Some(row)
@@ -3749,7 +3775,7 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
         let mgr = Arc::clone(&rig.service.mgr);
         let update_devices = scope.spawn(move || mgr.update_devices(&snapshot));
         profile_entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(GUARD)
             .expect("actor 已接受 t2 SetProfile，manager 鏡像仍是 t1");
 
         let bind = scope.spawn(|| {
@@ -3759,7 +3785,7 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
             )
         });
         open_entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(GUARD)
             .expect("profile rematerialize 期間的並行 bind/device-online 已發出 OpenBridge");
 
         // 新 reader 尚未啟動時，DUT 已把新 profile 的提示放進 UART RX buffer。
@@ -3774,7 +3800,7 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
             "新 reader 消費預緩衝 Passcode prompt",
         );
         wait_console_contains(&console, b"Passcode: ", "保留 console 收到新 profile prompt");
-        support::wait_until_within("新 bridge 已採用", Duration::from_secs(5), || {
+        support::wait_until_within("新 bridge 已採用", GUARD, || {
             rig.service
                 .session("COM0")
                 .and_then(|row| row.get("bridge_generation").cloned())
@@ -3820,7 +3846,7 @@ fn issue312_parallel_attach_uses_actor_accepted_password_profile() {
         rx_start + input.len(),
         "密碼回顯進入新 bridge reader",
     );
-    support::wait_until_within("human TX WAL 或 secret META 完成", Duration::from_secs(3), || {
+    support::wait_until_within("human TX WAL 或 secret META 完成", GUARD, || {
         !human_tx_payload(&rig, &client_id).is_empty()
             || !secret_meta_rows_for(&rig, &client_id).is_empty()
     });
@@ -3883,7 +3909,7 @@ fn issue312_unknown_zero_confirmed_keeps_retry_secret_across_all_rx_sinks() {
 
     let tx_start = rig.device.tx_len();
     console.push_input(&input);
-    support::wait_until_within("Unknown(confirmed=0) META 已完成", Duration::from_secs(3), || {
+    support::wait_until_within("Unknown(confirmed=0) META 已完成", GUARD, || {
         read_wal(&rig).lines().filter_map(|line| sw_proto::pyjson::loads(line).ok()).any(|row| {
             row.get("source").and_then(PyValue::as_str) == Some(source.as_str())
                 && row.get("meta").and_then(|meta| meta.get("event")).and_then(PyValue::as_str)
@@ -3959,22 +3985,23 @@ fn issue312_drain_timeout_recovers_and_masks_at_most_one_extra_line() {
     let console_start = console.written().len();
     rig.device.push_rx(b"X");
     entered
-        .recv_timeout(Duration::from_secs(3))
+        .recv_timeout(GUARD)
         .expect("reader 在已消耗 X、尚未完成 publish 時停住");
     let read_before_reply = rig.device.rx_bytes_read();
     let input = [RAW_SECRET.as_bytes(), b"\r"].concat();
     let tx_start = rig.device.tx_len();
     console.push_input(&input);
-    support::wait_until_within("兩秒 drain timeout 後 secret TX 完成", Duration::from_secs(5), || {
+    support::wait_until_within("兩秒 drain timeout 後 secret TX 完成", GUARD, || {
         rig.device.tx_len() >= tx_start + input.len()
     });
     assert_eq!(rig.device.tx_since(tx_start), input, "timeout 不得改變 UART TX");
-    support::wait_until_within("timeout 後 secret META 完成", Duration::from_secs(3), || {
+    support::wait_until_within("timeout 後 secret META 完成", GUARD, || {
         secret_meta_rows_for(&rig, &client_id).len() == 1
     });
 
     let reply = [RAW_SECRET.as_bytes(), b"\r\nfirst\r\nsecond\r\n"].concat();
-    rig.device.push_rx(&reply);
+    // reader 正停在 barrier 等放行，`push_rx` 會等它靜止而互相等待；競爭窗口由 barrier 保證，直接注入。
+    rig.device.push_rx_now(&reply);
     release.send(()).expect("reader 已恢復，開始追上 UART RX");
     wait_controlled_rx(
         &rig.device,
@@ -4045,7 +4072,7 @@ fn issue312_raw_loopback_records_each_secret_chunk_at_write_time() {
 
     let prompt_start = rig.device.rx_bytes_read();
     rig.device.push_rx(b"Password: ");
-    support::wait_until_within("reader 收到 password prompt", Duration::from_secs(3), || {
+    support::wait_until_within("reader 收到 password prompt", GUARD, || {
         rig.device.rx_bytes_read() >= prompt_start + b"Password: ".len()
     });
     wait_console_contains(&console, b"Password: ", "human console 收到提示 barrier");
@@ -4058,7 +4085,7 @@ fn issue312_raw_loopback_records_each_secret_chunk_at_write_time() {
     }
     console.push_input(b"\r");
     wait_tx(&rig, tx_start + RAW_SECRET.len() + 1, "raw password 換行送出");
-    support::wait_until_within("raw loopback echo 經 reader", Duration::from_secs(3), || {
+    support::wait_until_within("raw loopback echo 經 reader", GUARD, || {
         rig.device.rx_bytes_read() > prompt_start + b"Password: ".len() + RAW_SECRET.len()
     });
 
@@ -4089,7 +4116,7 @@ fn issue312_raw_loopback_records_each_secret_chunk_at_write_time() {
     )
     .expect("mirror UTF-8");
     let event_text = format!("{:?}", rig.service.call("event.tail", r#"{"n":-1}"#));
-    support::wait_until_within("agent log 收到 masked RX", Duration::from_secs(3), || {
+    support::wait_until_within("agent log 收到 masked RX", GUARD, || {
         std::fs::read_to_string(Path::new(&log_path)).is_ok_and(|text| text.contains("***"))
     });
     let agent_log = std::fs::read_to_string(Path::new(&log_path)).expect("agent log");
@@ -4201,15 +4228,55 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         .expect("設定隔離 profile 的 password_regex");
 
         let socket = env.socket.clone();
+        let manager_slot: Arc<std::sync::OnceLock<Arc<sw_core::session_manager::SessionManager>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let hook_slot = Arc::clone(&manager_slot);
         let _daemon = std::thread::spawn(move || {
             support::run_with_hooks(
                 vec!["serialwrapd".into()],
                 platform,
-                support::DaemonHooks::default(),
+                support::DaemonHooks {
+                    on_manager: Some(Box::new(move |manager| {
+                        let _ = hook_slot.set(manager);
+                    })),
+                    ..support::DaemonHooks::default()
+                },
             )
         });
         support::wait_socket(&socket, Duration::from_secs(30));
         support::wait_ready(&env, "COM0");
+        // 先等 ConsoleHub 把登入期間累積的 RX 都處理完：這個 PTY console 的 peer 就是本行程自己，hub 只給它約 5 秒
+        // 寬限期；hub 每筆處理被延遲（注入）時，積壓會讓提示字元晚到而 console 先被收掉。
+        let hub = manager_slot
+            .get()
+            .expect("on_manager 已提供 SessionManager")
+            .console_hub_for_test("COM0")
+            .expect("COM0 ConsoleHub");
+        {
+            // 佇列已空之後 hub 再完整跑過兩輪，代表先前入列的項目都已處理（每輪最多處理一個配額，注入延遲下以進展為準）。
+            let stall_limit = Duration::from_secs(30);
+            let mut deadline = Instant::now() + stall_limit;
+            let mut seen = (hub.status.loops.load(Ordering::Acquire), hub.rx.len(), hub.cmd.len());
+            let mut quiet_since: Option<u64> = None;
+            loop {
+                let loops = hub.status.loops.load(Ordering::Acquire);
+                let (rx, cmd) = (hub.rx.len(), hub.cmd.len());
+                if (loops, rx, cmd) != seen {
+                    seen = (loops, rx, cmd);
+                    deadline = Instant::now() + stall_limit;
+                }
+                if rx == 0 && cmd == 0 {
+                    let base = *quiet_since.get_or_insert(loops);
+                    if loops >= base + 2 {
+                        break;
+                    }
+                } else {
+                    quiet_since = None;
+                }
+                assert!(Instant::now() < deadline, "ConsoleHub 積壓 {stall_limit:?} 內沒有進展");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
 
         let attached = support::rpc_value(
             &socket,
@@ -4240,7 +4307,7 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         });
         device.push_rx(support::TARGET_PROMPT.as_bytes());
         prompt_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(GUARD)
             .expect("human 等待自己的 console 收到 shell prompt");
         let mut console = console_writer.open();
         console
@@ -4249,7 +4316,7 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         console.flush().expect("flush 隔離 human console PTY");
 
         let wal_path = wal_dir.join("raw.wal.ndjson");
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + GUARD;
         loop {
             assert!(
                 Instant::now() < deadline,
@@ -4292,10 +4359,27 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         .stderr(Stdio::from(stderr))
         .spawn()
         .expect("spawn isolated WAL writer process");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    // 實時安全網自 child 最後一次有進展起算（T2）：child 是另一個行程，注入延遲下啟動與 attach 要很久，但 stdout、
+    // stderr 或 WAL 目錄的檔案大小有變動就是仍在進行；固定 5 秒會把「慢」誤判成「卡住」。
+    let child_progress = || -> u64 {
+        let size = |path: &Path| fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let mut total = size(&stdout_path) + size(&stderr_path);
+        if let Ok(entries) = fs::read_dir(&wal_dir) {
+            total += entries.flatten().map(|entry| size(&entry.path())).sum::<u64>();
+        }
+        total
+    };
+    let stall_limit = Duration::from_secs(10);
+    let mut last_progress = child_progress();
+    let mut deadline = std::time::Instant::now() + stall_limit;
     loop {
         if marker.exists() {
             break;
+        }
+        let progress = child_progress();
+        if progress != last_progress {
+            last_progress = progress;
+            deadline = std::time::Instant::now() + stall_limit;
         }
         if let Some(status) = child.try_wait().expect("檢查 child 是否提早結束") {
             panic!(
@@ -4435,7 +4519,7 @@ fn issue312_prompt_after_raw_prefix_keeps_tx_and_rx_boundaries() {
         console.push_input(&[byte]);
         wait_tx(&rig, tx_start + index + 1, "提示前 raw 前綴逐鍵送出");
         rx_cursor += 1;
-        support::wait_until_within("DUT 提示前逐鍵回顯", Duration::from_secs(3), || {
+        support::wait_until_within("DUT 提示前逐鍵回顯", GUARD, || {
             rig.device.rx_bytes_read() >= rx_cursor
         });
     }
@@ -4443,7 +4527,7 @@ fn issue312_prompt_after_raw_prefix_keeps_tx_and_rx_boundaries() {
 
     let rx_before_prompt = rig.device.rx_bytes_read();
     rig.device.push_rx(b"Password: ");
-    support::wait_until_within("reader 讀到測試提示", Duration::from_secs(3), || {
+    support::wait_until_within("reader 讀到測試提示", GUARD, || {
         rig.device.rx_bytes_read() >= rx_before_prompt + b"Password: ".len()
     });
     wait_console_contains(&console, b"Password: ", "human console 收到提示 barrier");
@@ -4453,7 +4537,7 @@ fn issue312_prompt_after_raw_prefix_keeps_tx_and_rx_boundaries() {
         console.push_input(&[byte]);
         wait_tx(&rig, expected, "提示後 raw password 逐鍵送出");
         rx_cursor += 1;
-        support::wait_until_within("DUT 提示後逐鍵即時回顯", Duration::from_secs(3), || {
+        support::wait_until_within("DUT 提示後逐鍵即時回顯", GUARD, || {
             rig.device.rx_bytes_read() >= rx_cursor
         });
     }
@@ -4461,10 +4545,10 @@ fn issue312_prompt_after_raw_prefix_keeps_tx_and_rx_boundaries() {
     console.push_input(b"\r");
     wait_tx(&rig, expected, "raw password 換行送出");
     rx_cursor += 1;
-    support::wait_until_within("DUT echo 結束 RX 行", Duration::from_secs(3), || {
+    support::wait_until_within("DUT echo 結束 RX 行", GUARD, || {
         rig.device.rx_bytes_read() >= rx_cursor
     });
-    support::wait_until_within("提示後 echo 到達 console", Duration::from_secs(3), || {
+    support::wait_until_within("提示後 echo 到達 console", GUARD, || {
         let text = String::from_utf8_lossy(&console.written()).into_owned();
         text.contains(SECRET) || text.contains("***")
     });
@@ -4479,7 +4563,7 @@ fn issue312_prompt_after_raw_prefix_keeps_tx_and_rx_boundaries() {
             .expect("raw.mirror.log"),
     )
     .expect("mirror UTF-8");
-    support::wait_until_within("agent log 收到提示後 echo", Duration::from_secs(3), || {
+    support::wait_until_within("agent log 收到提示後 echo", GUARD, || {
         std::fs::read_to_string(Path::new(&log_path))
             .is_ok_and(|text| text.contains(SECRET) || text.contains("***"))
     });
@@ -4663,7 +4747,7 @@ fn issue312_manual_window_masks_bytewise_echo_and_async_output() {
         tx_start + RAW_SECRET.len() + 1,
         "raw secret 輸入者換行寫入 UART",
     );
-    support::wait_until_within("raw secret 換行 TX WAL 已結算", Duration::from_secs(3), || {
+    support::wait_until_within("raw secret 換行 TX WAL 已結算", GUARD, || {
         human_tx_payload(&rig, &client_id) == b"\r"
     });
 

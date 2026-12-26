@@ -280,3 +280,58 @@ mod reset_tests {
         assert_eq!(writes.bytes, [b"0", b"1"]);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn usb_posix_path_helpers_symlink_cycles_and_empty_names() {
+        assert_eq!(pjoin(b"/a", b"/abs"), b"/abs");
+        assert_eq!(psplit(b"/a/b///c"), (b"/a/b".to_vec(), b"c".to_vec()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let topo = SysfsUsbTopology::with_root(dir.path());
+        assert_eq!(topo.usb_busid(""), None);
+        assert_eq!(topo.usb_busid("/dev/"), None);
+
+        // join_realpath 覆蓋空基底的 ".."、多層 "../.."、已快取 symlink 與循環 symlink。
+        let (rel_up, ok_up) = join_realpath(Vec::new(), b"../../x", &mut HashMap::new());
+        assert!(ok_up);
+        assert_eq!(rel_up, b"../..".to_vec().into_iter().chain(b"/x".iter().copied()).collect::<Vec<u8>>());
+
+        let target_dir = dir.path().join("devices/1-2.3/1-2.3:1.0");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let cached_link = dir.path().join("link_to_target");
+        symlink(&target_dir, &cached_link).unwrap();
+        // 兩個連續引用同一 symlink 路徑觸發 seen 快取（先預填 seen 驗證快取命中路徑）。
+        let mut seen = HashMap::new();
+        let link_bytes = cached_link.as_os_str().as_encoded_bytes().to_vec();
+        let (first_res, ok1) = join_realpath(Vec::new(), &link_bytes, &mut seen);
+        assert!(ok1);
+        assert!(seen.get(&link_bytes).is_some());
+        let (second_res, ok2) = join_realpath(Vec::new(), &link_bytes, &mut seen);
+        assert!(ok2);
+        assert_eq!(first_res, second_res);
+
+        // 循環 symlink：a -> b，b -> a。
+        let loop_a = dir.path().join("loop_a");
+        let loop_b = dir.path().join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        let (_, ok_loop) = join_realpath(
+            Vec::new(),
+            loop_a.as_os_str().as_encoded_bytes(),
+            &mut HashMap::new(),
+        );
+        assert!(!ok_loop);
+
+        // 透過多層 .. 連到真實 sysfs 結構，確認正確擷取 busid。
+        let tty_dir = dir.path().join("class/tty/ttyUSB9");
+        std::fs::create_dir_all(&tty_dir).unwrap();
+        symlink("../../../devices/1-2.3/1-2.3:1.0", tty_dir.join("device")).unwrap();
+        assert_eq!(topo.usb_busid("/dev/ttyUSB9"), Some("1-2.3".into()));
+    }
+}

@@ -90,7 +90,27 @@ def _command_argv(command: str) -> list[str]:
     return argv
 
 
-def check_catalog_against_emissions(cat: Catalogs, res: ExtractionResult) -> list[Finding]:
+def _rust_code_referenced(entry: ErrorCodeEntry, repo_root: Path) -> bool:
+    """M6：只認指定 Rust 原始檔的碼字串或 enum 名稱，註解不作引用證據。"""
+    root = repo_root.resolve()
+    variant = "".join(part.title() for part in entry.code.split("_"))
+    for source in entry.sources:
+        path = (root / source.rsplit(":", 1)[0]).resolve()
+        if not path.is_relative_to(root) or path.suffix != ".rs":
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        tokens = re.finditer(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z0-9_]*', text, re.S)
+        if any(token.group() in (entry.code, variant, json.dumps(entry.code)) for token in tokens):
+            return True
+    return False
+
+
+def check_catalog_against_emissions(
+    cat: Catalogs, res: ExtractionResult, repo_root: Path | None = None,
+) -> list[Finding]:
     """比對契約目錄與程式碼抽出值（C02 C03 C04 C06）。"""
     findings: list[Finding] = []
 
@@ -150,7 +170,10 @@ def check_catalog_against_emissions(cat: Catalogs, res: ExtractionResult) -> lis
     emitted_codes = res.values("error_code", include_passthrough=False)
     for entry in cat.error_codes:
         if entry.reachable and entry.status in EFFECTIVE_STATUS:
-            if entry.code not in emitted_codes:
+            if entry.rust_only:
+                if not _rust_code_referenced(entry, repo_root or Path(__file__).resolve().parents[2]):
+                    findings.append(Finding("C04", "FAIL", entry.code, f"Rust-only 碼未由 sources 指定的 Rust 檔引用: {entry.code}"))
+            elif entry.code not in emitted_codes:
                 findings.append(Finding("C04", "FAIL", entry.code, f"目錄過期（宣告為 reachable 且生效，但未被抽出）: {entry.code}"))
 
     return findings
@@ -793,7 +816,7 @@ def run_all(repo_root: Path) -> tuple[list[Finding], dict[str, Any]]:
         return [Finding("C01", "FAIL", "contracts", p) for p in exc.problems], {}
 
     res = extract(repo_root, load_extraction_config(repo_root / "contracts" / "code_extraction.yaml"))
-    findings += check_catalog_against_emissions(cat, res)
+    findings += check_catalog_against_emissions(cat, res, repo_root)
     findings += check_extraction_hygiene(cat, res)
     findings += check_contract_tests(cat, repo_root)
     findings += check_cross_refs(cat)

@@ -61,6 +61,7 @@ impl sw_pal::FsRead for DummyFs {
 
 struct DummyClock;
 impl sw_pal::Clock for DummyClock {
+    fn subscribe_changes(&self) -> sw_pal::clock::ClockChanges { sw_pal::clock::never_changes() }
     fn wall_unix_us(&self) -> i64 { 0 }
     fn local_utc_offset_s(&self) -> i32 { 0 }
     fn mono_ns(&self) -> u64 { 0 }

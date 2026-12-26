@@ -186,7 +186,7 @@ def run_parser(argv: list[str], columns: int, platform: str) -> tuple[int, str, 
 # ── P4-T1：Rust-only 擴充（`--rust-only`）──────────────────────────────────────
 # 與 `crates/sw-cli/src/cli_spec.rs` 的 Rust-only 宣告逐項對應：Stage 1B 新增的旗標不屬於 Python 基線，
 # 因此 golden 以 Python 3.12.3 argparse 在相同 `add_argument` 擴充後擷取（計畫 Task 1 步驟 5）。
-RUST_ONLY_GROUPS = ("supervision-mode", "setup", "device", "event")
+RUST_ONLY_GROUPS = ("supervision-mode", "setup", "daemon", "device", "event")
 # 與平台 golden 的群組 `--help` 案例同一組欄寬（步驟 2），使黑箱 Rust 輪對 `setup`／`supervision-mode`
 # 的每個 `help_grp_*_col<N>` 案例都有 Rust-only oracle（P4 gate：原只擷取 80／120，其餘寬度無 oracle）。
 RUST_ONLY_COLUMNS = (20, 21, 25, 30, 40, 60, 80, 90, 120)
@@ -202,6 +202,14 @@ def _subparser_choices(parser: argparse.ArgumentParser) -> dict:
 def apply_rust_only(parser: argparse.ArgumentParser) -> None:
     """擴充 Rust-only 命令與旗標；不修改 Python 基線 parser。"""
     choices = _subparser_choices(parser)
+    daemon = choices["daemon"]
+    for action in daemon._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            action.add_parser(
+                "reload",
+                help="不斷線重讀 profile YAML（不含 config.yaml）；現有連線下次 clear／離線 attach 才套用",
+            )
+            break
     # SC-43：只擴充 Rust 的 help oracle，Python 0.4.x parser 與 golden 不變。
     action = next(a for a in choices["device"]._actions if isinstance(a, argparse._SubParsersAction))
     reset = action.add_parser("usb-reset", help="明確重置 Linux USB 裝置並等待恢復；忙碌或共用 USB 須 --force")
@@ -277,7 +285,7 @@ def apply_rust_only(parser: argparse.ArgumentParser) -> None:
 
 
 def write_rust_only(out_dir: Path) -> list[Path]:
-    """擷取 `contracts/cli_help/rust_only/{supervision-mode,setup,device,event}.<COLUMNS>.txt`（`RUST_ONLY_COLUMNS` 每個寬度；COLUMNS 決定 argparse 寬度）。"""
+    """擷取 `contracts/cli_help/rust_only/{supervision-mode,setup,daemon,device,event}.<COLUMNS>.txt`（`RUST_ONLY_COLUMNS` 每個寬度；COLUMNS 決定 argparse 寬度）。"""
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
     written: list[Path] = []

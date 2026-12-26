@@ -826,3 +826,26 @@ impl ServiceCtl for CompositeServiceCtl {
             .unwrap_or(Ok(None))
     }
 }
+
+#[cfg(test)]
+mod unit_tests {
+    use super::{error_summary, is_not_found};
+    use crate::traits::{PalError, PalErrorKind};
+
+    #[test]
+    fn error_summary_and_is_not_found_cover_fallbacks() {
+        let empty_py = PalError::new(PalErrorKind::Io, None, None, "raw strerror", "");
+        assert_eq!(error_summary(&empty_py), "raw strerror");
+
+        let by_errno = PalError::new(PalErrorKind::Io, Some(2), None, "x", "x");
+        assert!(is_not_found(&by_errno));
+        let by_winerr = PalError::new(PalErrorKind::Io, None, Some(3), "x", "x");
+        assert!(is_not_found(&by_winerr));
+        let by_msg1 = PalError::plain(PalErrorKind::Io, "No such file or directory");
+        assert!(is_not_found(&by_msg1));
+        let by_msg2 = PalError::plain(PalErrorKind::Io, "failed (os error 2)");
+        assert!(is_not_found(&by_msg2));
+        let other = PalError::plain(PalErrorKind::PermissionDenied, "denied");
+        assert!(!is_not_found(&other));
+    }
+}

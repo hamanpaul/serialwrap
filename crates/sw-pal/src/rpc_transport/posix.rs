@@ -482,4 +482,233 @@ mod review_regression_tests {
             PalErrorKind::TimedOut
         );
     }
+
+    #[test]
+    fn rpc_connector_unix_tcp_and_stream_edge_cases() {
+        use std::ffi::OsString;
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::net::UnixListener;
+
+        let conn = NativeRpcConnector;
+        assert!(conn.af_unix_available());
+        assert!(conn.resolve_tcp("127.0.0.1", 0).is_ok());
+        assert_eq!(
+            conn.resolve_tcp("bad\0host", 80).unwrap_err().kind,
+            PalErrorKind::InvalidInput
+        );
+        assert_eq!(poll_timeout_ms(None, Instant::now()), -1);
+
+        // connect_unix 錯誤邊界：空路徑、內嵌 NUL、過長路徑、抽象命名空間、不存在檔案。
+        assert_eq!(
+            connect_unix(OsStr::new(""), SockTimeout::NonBlocking)
+                .unwrap_err()
+                .os_code,
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            connect_unix(OsStr::new("a\0b"), SockTimeout::NonBlocking)
+                .unwrap_err()
+                .kind,
+            PalErrorKind::InvalidInput
+        );
+        let too_long = "x".repeat(200);
+        assert_eq!(
+            connect_unix(OsStr::new(&too_long), SockTimeout::NonBlocking)
+                .unwrap_err()
+                .kind,
+            PalErrorKind::InvalidInput
+        );
+        let abstract_missing = OsString::from_vec(b"\0sw-pal-cov-missing-abstract".to_vec());
+        assert_eq!(
+            connect_unix(&abstract_missing, SockTimeout::Blocking(Duration::from_secs(30)))
+                .unwrap_err()
+                .os_code,
+            Some(libc::ECONNREFUSED)
+        );
+
+        // connect_tcp：成功、NonBlocking 與連線遭拒。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = conn
+            .connect(
+                &EndpointSpec::Tcp {
+                    host: "127.0.0.1".into(),
+                    port,
+                },
+                SockTimeout::Blocking(Duration::from_secs(30)),
+            )
+            .expect("連到本機 TCP 監聽應成功");
+        let (mut server, _) = listener.accept().unwrap();
+        assert_eq!(client.recv(&mut []).unwrap(), 0);
+        client.send_all(b"ping").unwrap();
+        let mut got = [0u8; 4];
+        server.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ping");
+        drop(client);
+        drop(server);
+
+        drop(listener);
+        // 保留一個已 bind 但未 listen 的 loopback socket，防止其他測試或暫時埠自我連線搶佔該埠，確保必回 ECONNREFUSED。
+        let unlistening_fd = unsafe {
+            libc::socket(
+                libc::AF_INET,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        assert!(unlistening_fd >= 0);
+        let _unlistening = unsafe { std::os::fd::OwnedFd::from_raw_fd(unlistening_fd) };
+        let bind_sa = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
+        };
+        assert_eq!(
+            unsafe {
+                libc::bind(
+                    unlistening_fd,
+                    (&bind_sa as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                )
+            },
+            0
+        );
+        let mut bound_sa = unsafe { std::mem::zeroed::<libc::sockaddr_in>() };
+        let mut bound_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::getsockname(
+                    unlistening_fd,
+                    (&mut bound_sa as *mut libc::sockaddr_in).cast(),
+                    &mut bound_len,
+                )
+            },
+            0
+        );
+        let closed_port = u16::from_be(bound_sa.sin_port);
+
+        let refused = conn
+            .connect(
+                &EndpointSpec::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: closed_port,
+                },
+                SockTimeout::Blocking(Duration::from_secs(30)),
+            )
+            .err()
+            .expect("未監聽埠應回連線遭拒");
+        assert_eq!(refused.kind, PalErrorKind::ConnectionRefused);
+        let nb_err = conn
+            .connect(
+                &EndpointSpec::Tcp {
+                    host: "127.0.0.1".into(),
+                    port: closed_port,
+                },
+                SockTimeout::NonBlocking,
+            )
+            .err()
+            .expect("NonBlocking 連未監聽埠應回錯誤");
+        assert!(matches!(
+            nb_err.os_code,
+            Some(libc::EINPROGRESS) | Some(libc::ECONNREFUSED)
+        ));
+
+        // SocketStream::send_all 非阻塞寫滿緩衝（EAGAIN）、阻塞等 POLLOUT 與遠端關閉（EPIPE）。
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("rpc.sock");
+        let ulistener = UnixListener::bind(&sock_path).unwrap();
+        let mut nb_stream = conn
+            .connect(
+                &EndpointSpec::Unix(OsString::from(&sock_path)),
+                SockTimeout::NonBlocking,
+            )
+            .expect("連到本機 UDS 應成功");
+        let (peer, _) = ulistener.accept().unwrap();
+        // 無資料時非阻塞 recv 回 WouldBlock。
+        let mut rbuf = [0u8; 8];
+        assert_eq!(nb_stream.recv(&mut rbuf).unwrap_err().kind, PalErrorKind::WouldBlock);
+        // 塞滿 UDS 傳送緩衝區，不讀對端直到 NonBlocking send_all 回 WouldBlock。
+        let chunk = vec![b'A'; 65536];
+        let mut hit_would_block = false;
+        for _ in 0..256 {
+            match nb_stream.send_all(&chunk) {
+                Ok(()) => {}
+                Err(err) if err.kind == PalErrorKind::WouldBlock => {
+                    hit_would_block = true;
+                    break;
+                }
+                Err(err) => panic!("非預期寫入錯誤：{err:?}"),
+            }
+        }
+        assert!(hit_would_block, "非阻塞 UDS 寫滿後應回 WouldBlock");
+        drop(peer);
+        drop(nb_stream);
+
+        // 另建一條傳送緩衝區為空的 UDS 連線，對端關閉後再寫必然回 BrokenPipe（避免滿緩衝下 sk_wmem_alloc 尚未歸還先回 EAGAIN）。
+        let mut epipe_stream = conn
+            .connect(
+                &EndpointSpec::Unix(OsString::from(&sock_path)),
+                SockTimeout::NonBlocking,
+            )
+            .expect("連到本機 UDS 應成功");
+        let (epipe_peer, _) = ulistener.accept().unwrap();
+        drop(epipe_peer);
+        let epipe = epipe_stream.send_all(b"after-close").unwrap_err();
+        assert_eq!(epipe.kind, PalErrorKind::BrokenPipe);
+
+        // Blocking 模式寫入超過核心緩衝的大塊資料，由對端執行緒排空以覆蓋 POLLOUT 等待分支。
+        let mut blk_stream = conn
+            .connect(
+                &EndpointSpec::Unix(OsString::from(&sock_path)),
+                SockTimeout::Blocking(Duration::from_secs(30)),
+            )
+            .unwrap();
+        let (mut peer2, _) = ulistener.accept().unwrap();
+        let total = 2 * 1024 * 1024;
+        let reader = std::thread::spawn(move || {
+            let mut sum = 0usize;
+            let mut buf = [0u8; 32768];
+            while sum < total {
+                let n = peer2.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                sum += n;
+            }
+            sum
+        });
+        let big = vec![b'B'; total];
+        blk_stream.send_all(&big).unwrap();
+        assert_eq!(reader.join().unwrap(), total);
+
+        // wait_until：POLLNVAL（無效非負 fd）與逾時；wait_connect：非 socket fd 回 ENOTSOCK。
+        assert_eq!(
+            wait_until(999_999, libc::POLLIN, Some(Instant::now() + Duration::from_secs(30)))
+                .unwrap_err()
+                .os_code,
+            Some(libc::EBADF)
+        );
+        let mut pfds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pfds.as_mut_ptr()) }, 0);
+        let _r = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfds[0]) };
+        let _w = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfds[1]) };
+        assert_eq!(
+            wait_until(pfds[0], libc::POLLIN, Some(Instant::now()))
+                .unwrap_err()
+                .kind,
+            PalErrorKind::TimedOut
+        );
+        assert_eq!(
+            wait_connect(pfds[1], Duration::from_secs(30))
+                .unwrap_err()
+                .os_code,
+            Some(libc::ENOTSOCK)
+        );
+    }
 }

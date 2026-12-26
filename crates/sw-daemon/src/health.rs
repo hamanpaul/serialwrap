@@ -93,7 +93,8 @@ pub fn health(svc: &Service) -> PyDict {
     let sessions = svc.manager.list_sessions();
     let devices = svc.manager.list_devices();
     let mut warnings: Vec<PyValue> = Vec::new();
-    if svc.profile_count == 0 {
+    let catalog = svc.manager.profile_catalog();
+    if catalog.load.profiles.is_empty() {
         warnings.push(PyValue::from("no_profiles_loaded"));
     }
     if devices.is_empty() {
@@ -130,6 +131,9 @@ pub fn health(svc: &Service) -> PyDict {
             "newline_forbidden" => true,
         },
     };
+    for (key, value) in catalog.status().0.iter() {
+        result.insert(key, value.clone());
+    }
     if !warnings.is_empty() {
         result.insert("warnings", PyValue::List(warnings));
     }
@@ -163,4 +167,32 @@ pub fn health(svc: &Service) -> PyDict {
         );
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{status_rank, status_str};
+    use sw_pal::traits::HolderScanStatus;
+
+    #[test]
+    fn holder_scan_status_maps_to_contract_strings_and_priority() {
+        assert_eq!(status_str(HolderScanStatus::Ok), "ok");
+        assert_eq!(status_str(HolderScanStatus::PartialOtherUid), "permission");
+        assert_eq!(status_str(HolderScanStatus::Partial), "permission");
+        assert_eq!(status_str(HolderScanStatus::Permission), "permission");
+        assert_eq!(status_str(HolderScanStatus::Unknown), "unknown");
+        assert_eq!(status_str(HolderScanStatus::Unsupported), "unsupported");
+
+        assert!(status_rank(HolderScanStatus::Ok) < status_rank(HolderScanStatus::Unknown));
+        assert!(status_rank(HolderScanStatus::Unknown) < status_rank(HolderScanStatus::Unsupported));
+        assert!(status_rank(HolderScanStatus::Unsupported) < status_rank(HolderScanStatus::PartialOtherUid));
+        assert_eq!(
+            status_rank(HolderScanStatus::PartialOtherUid),
+            status_rank(HolderScanStatus::Partial)
+        );
+        assert_eq!(
+            status_rank(HolderScanStatus::Partial),
+            status_rank(HolderScanStatus::Permission)
+        );
+    }
 }

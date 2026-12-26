@@ -7,6 +7,56 @@
 
 use crate::traits::{PalError, PalErrorKind, ReadError, SerialConfig, TxOutcome};
 
+/// 以呼叫端提供的經過時間換算 Win32 等待毫秒數，向上取整並保留 INFINITE。
+pub fn remaining_timeout_ms(elapsed: std::time::Duration, timeout: Option<std::time::Duration>) -> u32 {
+    let Some(timeout) = timeout else { return u32::MAX; };
+    let nanos = timeout.saturating_sub(elapsed).as_nanos();
+    if nanos == 0 { return 0; }
+    ((nanos + 999_999) / 1_000_000).min((u32::MAX - 1) as u128) as u32
+}
+
+#[cfg(test)]
+mod coverage_v053 {
+    use super::remaining_timeout_ms;
+    use std::time::Duration;
+
+    #[test]
+    fn wait_timeout_rounding_expiry_and_infinite_are_distinct() {
+        for (elapsed, timeout, expected) in [
+            (Duration::MAX, None, u32::MAX),
+            (Duration::ZERO, Some(Duration::ZERO), 0),
+            (Duration::ZERO, Some(Duration::from_nanos(1)), 1),
+            (Duration::ZERO, Some(Duration::from_millis(1)), 1),
+            (Duration::ZERO, Some(Duration::from_nanos(1_000_001)), 2),
+            (Duration::from_secs(5), Some(Duration::from_secs(4)), 0),
+            (Duration::from_secs(4), Some(Duration::from_secs(4)), 0),
+            (Duration::from_secs(1), Some(Duration::from_secs(4)), 3000),
+            (Duration::ZERO, Some(Duration::MAX), u32::MAX - 1),
+        ] { assert_eq!(remaining_timeout_ms(elapsed, timeout), expected); }
+    }
+
+    #[test]
+    fn finite_wait_boundaries_never_become_infinite() {
+        let ceiling = u64::from(u32::MAX - 1);
+        for (remaining, expected) in [
+            (Duration::from_nanos(999_999), 1),
+            (Duration::from_nanos(1_000_000), 1),
+            (Duration::from_nanos(1_000_001), 2),
+            (Duration::from_millis(ceiling - 1), u32::MAX - 2),
+            (Duration::from_millis(ceiling), u32::MAX - 1),
+            (Duration::from_millis(ceiling) + Duration::from_nanos(1), u32::MAX - 1),
+            (Duration::from_millis(u64::from(u32::MAX)), u32::MAX - 1),
+        ] {
+            for elapsed in [Duration::ZERO, Duration::from_secs(17)] {
+                let timeout = elapsed + remaining;
+                assert_eq!(remaining_timeout_ms(elapsed, Some(timeout)), expected);
+                assert_eq!(remaining_timeout_ms(timeout, Some(timeout)), 0);
+                assert_eq!(remaining_timeout_ms(timeout + Duration::from_nanos(1), Some(timeout)), 0);
+            }
+        }
+    }
+}
+
 /// 等待 API 失敗時保留 `SELECT` 類來源，供 `SerialReader` 對齊 POSIX poll 語意。
 pub fn classify_wait_error(error: PalError) -> ReadError {
     ReadError::Wait(error)
@@ -230,4 +280,46 @@ pub fn map_overlapped_write_completion(
         return (TxOutcome::Completed(transferred), Some(kind));
     }
     map_overlapped_completion(get_result_ok, transferred as u32, win32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::{FlowControl, Parity};
+
+    #[test]
+    fn dcb_model_and_overlapped_write_edge_cases_work() {
+        let odd_rts = dcb_model(&SerialConfig {
+            baud: 9600,
+            data_bits: 7,
+            parity: Parity::Odd,
+            stop_bits: 2,
+            flow: FlowControl::RtsCts,
+            xonxoff: true,
+        });
+        assert_eq!(odd_rts.parity, 1);
+        assert_eq!(odd_rts.byte_size, 7);
+        assert_eq!(odd_rts.stop_bits, 2);
+        assert_eq!(odd_rts.rts_control, 2);
+        assert!(odd_rts.f_outx_cts_flow);
+        assert!(odd_rts.f_outx && odd_rts.f_inx);
+
+        let even = dcb_model(&SerialConfig {
+            baud: 115200,
+            data_bits: 8,
+            parity: Parity::Even,
+            stop_bits: 1,
+            flow: FlowControl::None,
+            xonxoff: false,
+        });
+        assert_eq!(even.parity, 2);
+        assert_eq!(even.rts_control, 1);
+        assert!(!even.f_outx_cts_flow);
+
+        // transferred > requested 視為異常短寫／不明結果。
+        assert_eq!(
+            map_overlapped_write_completion(true, 12, 8, 0, false),
+            (TxOutcome::Unknown { confirmed: 0 }, Some(PalErrorKind::Io))
+        );
+    }
 }

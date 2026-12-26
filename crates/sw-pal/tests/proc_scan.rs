@@ -562,14 +562,20 @@ fn windows_tty_holder_scan_is_unsupported_and_empty() {
 #[test]
 fn windows_scan_helper_hold() {
     if std::env::var_os("SW_PAL_HELPER_HOLD").is_some() {
-        std::thread::sleep(std::time::Duration::from_secs(10));
+        // 由父行程持有 stdin 管線決定生命週期，不依賴掃描在固定秒數內完成。
+        use std::io::Read;
+        let mut release = [0; 1];
+        assert_eq!(std::io::stdin().read(&mut release).unwrap(), 0);
     }
 }
 
 #[cfg(windows)]
 #[test]
 fn windows_scan_finds_self_spawned_fake_daemon() {
+    use std::os::windows::io::AsRawHandle;
     use sw_pal::proc_scan::WindowsProcScan;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
     let tmp = tempfile::tempdir().unwrap();
     let fake_exe = tmp.path().join("serialwrapd.exe");
     std::fs::copy(std::env::current_exe().unwrap(), &fake_exe).unwrap();
@@ -584,18 +590,29 @@ fn windows_scan_finds_self_spawned_fake_daemon() {
             "tcp://127.0.0.1:1",
         ])
         .env("SW_PAL_HELPER_HOLD", "1")
+        .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let child_pid = child.id();
 
     let scan = WindowsProcScan::new();
     let instances = scan.serialwrapd_instances();
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child.stdin.take());
+    // 只等待自己建立的行程；逾時僅作失敗保護，避免 helper 退化後掛住測試。
+    let wait = unsafe { WaitForSingleObject(child.as_raw_handle() as _, 30_000) };
+    if wait != WAIT_OBJECT_0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("自建行程收到 EOF 後未於 30 秒內結束：{wait}");
+    }
+    assert!(child.wait().unwrap().success(), "自建行程收到 EOF 後須正常結束");
     let instances = instances.unwrap();
-    let found = instances.iter().find(|d| d.pid == child_pid);
-    assert!(found.is_some());
-    assert_eq!(found.unwrap().socket.as_deref(), Some("tcp://127.0.0.1:1"));
+    let found = instances.iter().find(|d| d.pid == child_pid).expect("必須掃到自建 daemon");
+    assert_eq!(found.socket.as_deref(), Some("tcp://127.0.0.1:1"));
+    assert!(
+        found.tree.iter().any(|id| id.pid == child_pid),
+        "自建 daemon 的樹必須包含根 PID；不可依賴主機恰有其他 daemon"
+    );
 
     let instances_after = scan.serialwrapd_instances().unwrap();
     assert!(!instances_after.iter().any(|d| d.pid == child_pid));

@@ -1,21 +1,26 @@
 # 0.5.3 A4：Rust 產品碼行覆蓋率量測（規則 K1～K7，見 docs/rust-coverage-v053.md）。
 #
-# 三個 job（與 rust.yml 分開，插樁造成的時序失敗不會混進正式測試結果）：
-#   - coverage-linux：插樁建置＋逐一執行全部測試 binary（含 `--ignored cap_posix_pty__`），輸出 lcov 與 manifest。
-#   - coverage-windows：同上，Windows 工具鏈用 x86_64-pc-windows-msvc（windows-gnu 的 1.96.1 沒有 profiler runtime）。
-#     這個 job 尚未被 CI 證實能跑；跑不起來時不列為必要檢查，因此不擋 PR，合併判定會印出「Windows 未量」。
-#     不使用 continue-on-error：失敗以紅燈呈現，不默默放行（是否擋 PR 由「必要檢查」清單決定，不要把本 job 加進去，
-#     直到它第一次實跑成功）。
-#   - coverage-merge：合併兩平台資料、套豁免、與 base 分支的門檻比對（只能往下調）。缺 Windows 時以 Linux 暫時門檻判定，
-#     明確印出「Windows 未量」與「總數證據不足」，不把單一平台的數字當總數。Windows 證實可用後，移除
-#     `--allow-missing windows` 並在 thresholds.json 登記 union 基準。
+# 三組 job（與 rust.yml 分開，插樁造成的時序差異不會混進正式測試結果）：
+#   - coverage-linux：透過 RUSTC_WORKSPACE_WRAPPER 對工作區五個 crate 以 opt-level=0 插樁（外部相依不插樁、
+#     opt-level=3），逐一執行全部測試 binary（含 `--ignored cap_posix_pty__`），輸出 lcov 與 manifest。
+#   - coverage-windows：同上，Windows 工具鏈用 x86_64-pc-windows-msvc（windows-gnu 的 1.96.1 沒有 profiler runtime），
+#     先由 scripts/rust/gate_prereqs_windows.py 備齊 Stage 2 dev bundle 與 Python 釘版相依，再以 4 批矩陣分片
+#     （--shard 1/4..4/4）並行量測，使單批執行落在 90 分鐘內；四批產物在 coverage-merge 由 merge-shards 合併並
+#     嚴格核對涵蓋全部 257 個測試 binary、無重複、無漏跑、全批自檢與 run_ok 皆通過。
+#     不使用 continue-on-error：失敗以紅燈呈現，不默默放行（是否擋 PR 由「必要檢查」清單決定，在取得兩平台皆
+#     run_ok=true 並登記 union 基準前不列為必要檢查）。
+#   - coverage-merge：先合併 Windows 四批資料，再合併兩平台資料、套豁免、與 base 分支門檻比對（只能往下調）。
+#     缺 Windows 或 Windows 任一批失敗時，以 Linux 暫時門檻判定並明確印出「Windows 未量」與「總數證據不足」，
+#     不把單一平台數字當總數。待 sw-daemon::framing Windows 停止路徑產品問題修復且兩平台皆 run_ok=true 後，
+#     登記 union 基準、移除 `--allow-missing windows` 並加回 `pull_request` 觸發。
 #
 # 量測失敗（任何測試 binary 非 0、計數檔空檔或合併失敗）一律視為證據不足，不重跑。
 name: Coverage
 
 on:
-  # 目前只手動觸發：Windows job 還沒有備齊測試前置，窮舉類測試在插樁後也超過時限（docs/rust-coverage-v053.md「CI」）。
-  # 兩個平台都能完成量測後加回 `pull_request: types: [opened, synchronize, reopened]`。
+  # 目前手動觸發：Windows 測試前置（gate_prereqs_windows.py）、工作區專用插樁包裝程式與 4 批分片皆已就位；
+  # 尚待 sw-daemon::framing Windows 停止寫入產品問題修復並取得兩平台皆 run_ok=true 的實跑後，再登記 union 基準、
+  # 移除 `--allow-missing windows` 並加回 `pull_request: types: [opened, synchronize, reopened]`。
   workflow_dispatch:
 
 permissions:
@@ -66,9 +71,13 @@ jobs:
   coverage-windows:
     runs-on: windows-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     concurrency:
-      # 與 rust.yml 相同的規則：同一 PR 的新提交取代舊的；其他事件各自成組，不可被取消（tests/test_ci_concurrency.py）。
-      group: ${{ github.workflow }}-coverage-windows-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      # 與 rust.yml 相同的規則：同一 PR 的新提交取代舊的，各批不互相取消；其他事件各自成組，不可被取消（tests/test_ci_concurrency.py）。
+      group: ${{ github.workflow }}-coverage-windows-${{ matrix.shard }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       # 強制 MSVC host：rust-toolchain.toml 只釘 channel，不含 host；RUSTUP_TOOLCHAIN 優先序更高。
@@ -89,7 +98,18 @@ jobs:
           $ver = (rustc -vV | Out-String)
           Write-Output $ver
           if ($ver -notmatch '(?m)^host: x86_64-pc-windows-msvc\s*$') { throw "rustc host 不是 x86_64-pc-windows-msvc：$ver" }
-      - name: "插樁建置並量測（Windows）"
+      - name: "安裝測試前置（PyYAML、jsonschema 與 Windows gate 前置）"
+        shell: pwsh
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          PYTHONUTF8: "1"
+        run: |
+          python -m pip install --disable-pip-version-check pyyaml==6.0.3 jsonschema==4.10.3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/rust/gate_prereqs_windows.py --ci --github-env
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: "插樁建置並量測（Windows 分批 ${{ matrix.shard }}/${{ strategy.job-total }}）"
         shell: pwsh
         env:
           # hosted runner 工作目錄在 D:、預設暫存在 C:，跨磁碟算不出相對路徑（與 rust.yml 相同）
@@ -97,18 +117,18 @@ jobs:
           TEMP: ${{ runner.temp }}
           PYTHONUTF8: "1"  # hosted runner 預設 cp1252（與 tests.yml 相同）
         run: |
-          python -m scripts.rust.coverage_v053 run --platform windows --out target/coverage/windows
+          python -m scripts.rust.coverage_v053 run --platform windows --shard ${{ matrix.shard }}/${{ strategy.job-total }} --out target/coverage/windows-shard-${{ matrix.shard }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: "保存 Windows 量測資料"
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-data-windows
+          name: coverage-data-windows-shard-${{ matrix.shard }}
           path: |
-            target/coverage/windows/lcov.info
-            target/coverage/windows/meta.json
-            target/coverage/windows/run.tsv
-            target/coverage/windows/logs
+            target/coverage/windows-shard-${{ matrix.shard }}/lcov.info
+            target/coverage/windows-shard-${{ matrix.shard }}/meta.json
+            target/coverage/windows-shard-${{ matrix.shard }}/run.tsv
+            target/coverage/windows-shard-${{ matrix.shard }}/logs
           if-no-files-found: warn
 
   coverage-merge:
@@ -131,7 +151,7 @@ jobs:
           python-version: "3.12.3"
       - name: "覆蓋率工具自身的測試"
         run: |
-          python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3
+          python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 jsonschema==4.10.3 pytest==9.0.3
           python3 -m pytest -q tests/test_rust_coverage_v053.py tests/test_rust_coverage_v053_posix.py
       - name: "下載各平台量測資料"
         # 平台 job 沒有產出資料時下載會失敗；缺資料由判定工具印出「未量」，不在此步驟中止。
@@ -149,6 +169,8 @@ jobs:
           set -euo pipefail
           rm -f base-thresholds.json
           if [ "$EVENT_NAME" = "pull_request" ]; then
+            # K3：PR 模式改動的可執行行必須被測到或登記理由（與 base 比對）
+            echo "k3=--base-ref origin/$BASE_REF" >> "$GITHUB_OUTPUT"
             if git show "origin/$BASE_REF:scripts/rust/coverage_v053/data/thresholds.json" > base-thresholds.json 2>/dev/null; then
               echo "args=--base-thresholds base-thresholds.json" >> "$GITHUB_OUTPUT"
               exit 0
@@ -156,14 +178,29 @@ jobs:
           fi
           echo "base 分支沒有門檻檔（首次登記）或非 PR；略過「只能往下調」比對"
           echo "args=" >> "$GITHUB_OUTPUT"
-      - name: "合併判定（棘輪門檻；缺 Windows 時印出「Windows 未量」）"
+          if [ "$EVENT_NAME" != "pull_request" ]; then echo "k3=" >> "$GITHUB_OUTPUT"; fi
+      - name: "合併 Windows 各批覆蓋率並核對涵蓋完整"
+        if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
+          shards=()
+          for d in coverage-in/coverage-data-windows-shard-*; do
+            if [ -d "$d" ]; then shards+=(--input "$d"); fi
+          done
+          if [ "${#shards[@]}" -gt 0 ]; then
+            python3 -m scripts.rust.coverage_v053 merge-shards --expected-shards 4 --platform windows \
+              --out coverage-in/coverage-data-windows "${shards[@]}"
+          fi
+      - name: "合併判定（棘輪門檻；缺 Windows 時印出「Windows 未量」）"
+        if: ${{ !cancelled() }}
+        run: |
+          set -uo pipefail
+          mkdir -p target/coverage
           inputs=()
           for d in coverage-in/coverage-data-linux coverage-in/coverage-data-windows; do
             if [ -d "$d" ]; then inputs+=(--input "$d"); fi
           done
-          python3 -m scripts.rust.coverage_v053 gate --allow-missing windows ${{ steps.base.outputs.args }} \
+          python3 -m scripts.rust.coverage_v053 gate --allow-missing windows ${{ steps.base.outputs.args }} ${{ steps.base.outputs.k3 }} \
             --report-dir target/coverage/report "${inputs[@]}" | tee target/coverage-gate.txt
           rc=${PIPESTATUS[0]}
           { echo '## 覆蓋率判定'; echo '```'; cat target/coverage-gate.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -176,4 +213,13 @@ jobs:
           path: |
             target/coverage/report
             target/coverage-gate.txt
+          if-no-files-found: warn
+      - name: "保存 K5 未覆蓋行清單（逐檔、逐函式、行號；命令送出、登入與帳密、WAL、交接優先）"
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-k5-list
+          path: |
+            target/coverage/report/k5-uncovered.md
+            target/coverage/report/k5-uncovered.json
           if-no-files-found: warn

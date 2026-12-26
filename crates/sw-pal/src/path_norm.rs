@@ -365,3 +365,65 @@ fn normalize_components(path: &Path) -> PathBuf {
     }
     normalized
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_norm_covers_tcp_relative_cwd_components_and_user_home() {
+        assert_eq!(
+            normalize_for_compare("tcp://127.0.0.1:48700", Path::new("/srv"), None),
+            "tcp://127.0.0.1:48700"
+        );
+        // 相對 cwd 路徑會以 current_dir 為基準正規化。
+        let rel = normalize_for_compare("sock", Path::new("rel-sub"), None);
+        assert!(rel.ends_with("rel-sub/sock") || rel.ends_with("rel-sub\\sock"));
+
+        // normalize_components 覆蓋無根路徑的 ParentDir 與空結果退回 "."。
+        assert_eq!(normalize_components(Path::new("./a/../../b")), PathBuf::from("../b"));
+        assert_eq!(normalize_components(Path::new(".")), PathBuf::from("."));
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            assert_eq!(
+                absolute_path_from_cwd(r"C:rel\wal", crate::PalPathFlavor::Windows),
+                Some(r"C:rel\wal".to_string())
+            );
+            assert_eq!(
+                absolute_path_from_cwd("/srv/wal", crate::PalPathFlavor::Posix),
+                Some("/srv/wal".to_string())
+            );
+            assert!(
+                absolute_path_from_cwd("rel.wal", crate::PalPathFlavor::Posix)
+                    .unwrap()
+                    .ends_with("/rel.wal")
+            );
+            assert_eq!(
+                normalize_for_compare("//srv/sock", Path::new("/tmp"), None),
+                "//srv/sock"
+            );
+
+            // posix_user_home：自身 uid、root、不存在使用者與 NUL。
+            assert!(posix_user_home(None).is_some());
+            assert!(posix_user_home(Some("root")).is_some());
+            assert_eq!(posix_user_home(Some("sw-nonexistent-user-999999")), None);
+            assert_eq!(posix_user_home(Some("root\0bad")), None);
+            assert!(expanduser("~root/a", None).ends_with("/a"));
+            assert_eq!(
+                expanduser("~sw-nonexistent-user-999999/a", None),
+                "~sw-nonexistent-user-999999/a"
+            );
+
+            // endpoint_path_for_io：非 UTF-8 路徑與相對路徑。
+            let non_utf8 = PathBuf::from(OsString::from_vec(b"/tmp/sw-\xff.sock".to_vec()));
+            assert_eq!(endpoint_path_for_io(&non_utf8).unwrap(), non_utf8);
+            let rel_io = endpoint_path_for_io(Path::new("unix://rel.sock")).unwrap();
+            assert!(rel_io.is_absolute());
+            assert!(rel_io.ends_with("rel.sock"));
+        }
+    }
+}

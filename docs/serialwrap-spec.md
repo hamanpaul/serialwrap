@@ -41,6 +41,12 @@
 - human-visible 文字輸出不得污染 target
 - target UART 上不得插入 broker marker
 
+### 2.3 閒置喚醒（Rust 0.5.3）
+
+manager、reaper、matcher、ttyMCU 與送達者依事件或下一個期限醒來。送達者在讀義務前訂閱容量一的變動通知；新增、取代、取消義務與交接凍結結案均通知，無義務或交接尚未結案時不設重試期限，其餘沿用最早的 `next_at` 與既有退避。停止另以事件打斷等待，不延長關機期限。ttyMCU 第一次可讀到資料才算被開啟，只開啟而未寫入不必喚醒。
+
+正式版保留 30 秒保底重查，有工作就照常處理，透過既有日誌機制記一行 DEBUG；不推定是漏喚醒、不累計次數，也不記漏喚醒 WARNING。`test-fakes` 停用保底，漏通知必須由測試揭露。50 ms 測試以被測執行緒記下的事件時刻判定，觀測者讀取結果的排程延遲不計入，失敗後的清理亦須有期限。
+
 ## 3. 系統元件
 
 ### 3.1 元件清單
@@ -244,7 +250,7 @@ Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
   1. 用退格把字全部刪掉、或按方向鍵叫出歷史命令後，仍算半行在途，要按 Enter 或 Ctrl-U。
   2. human 在命令執行時先打了下一行的前半，而該 shell 不會在 prompt 之後重新顯示它時，agent 命令仍可能接在後面。
   3. 終端機自動送出的回覆（例如游標位置查詢的回應）也算 human 按鍵。
-  4. Rust 0.5.3 起（issue 415）：prompt 之後 Q 之內就重新顯示先打好的內容（即使隨後擦掉），或換行後出現未完成的行時，human 行重新分類後仍在途，不走 200 ms 的判定（0.5.2 只有與 prompt 同一批發布時如此）。human 在這個 prompt 上按 Enter 時照常開新行，閘門等新命令之後的 prompt；human 以 Ctrl-U 清行、板端回顯把畫面還原成 prompt 時自回顯起靜置 Q 開閘（重新分類之後才送出、不含 Enter 的其他按鍵一律算 prompt 上的半行，例如以退格刪除或按 `q` 離開 `less`）；都沒有時等 W 到期回 `SESSION_BUSY`。這些內容與 prompt 同一批發布時，按 Enter 的回顯整行仍會被當成候選，閘門可能在新命令執行中打開（0.5.2 起即如此）。human 輸出中的 prompt 樣式行之後停頓超過 Q，或輸出連續超過 C 時，閘門仍可能提早打開（見 `docs/command-completion.md` 的已知限制）。
+  4. Rust 0.5.3 起（issue 415 後續，C1～C5）：prompt 與重新顯示的半行、或換行後未完成的行，即使同批 RX 發布，也視同先足夠再重新分類，C 從該批發布時刻起算。human 行仍在途、不走 200 ms 判定；候選在足夠與不足間反覆、但相鄰 RX 間隔都小於 Q 時，C 起點不重設。候選不足期間曾靜置滿 Q（相鄰間隔 ≥ Q）時，下一個足夠候選以自己那批的發布時刻重新起算 C，並照常等滿 Q；human 行與 BC-22 pending 共用邏輯。因此 prompt 後 1 秒才按 Ctrl-U，清行回顯後等滿 Q；輸出半行停 2 秒再補完，補完後重新等 Q，連續輸出則等新的 C。Enter 先結掉舊行，以本筆 TX 位置開新行，回顯不算新行候選，等新命令之後的 prompt 靜置 Q。Ctrl-C 依半行規則 3，TX 邊界後出現 prompt 即結束半行，prompt 靜置 Q 開閘；退格、方向鍵、`q` 等其他按鍵維持半行，等 Enter、Ctrl-U、Ctrl-C 後 prompt 或 W。一般執行中的程式輸入與完整 prompt 樣式行分類不變。任意切分後相鄰 RX 間隔小於 Q 時結果一致；間隔 ≥ Q 時閘門可能已開，已送命令無法撤回，不在一致保證內。尚無任何 prompt 前綴時的分次 type-ahead 仍不加計行數；詳細時序見 `docs/command-completion.md`。 中間 prompt 後接著未完成 log 時，若 RX 持續到 C，仍在 C 採用中間候選，不受每批停在換行前後影響；若不足期間先靜置滿 Q，則等下一個新候選。本批內新 prompt 曾足夠、隨即接未完成 log，也以該批重新起算 C；只追加普通文字、重掃到舊 prompt 前綴不算新候選。Ctrl-U 回顯還原 prompt 後，尾端沒有 log 或只有完整 log 都等 Q，未完成 log 則依同一套 Q／C 規則處理，human 行與 pending 同步結清。
 
 Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifetime mirror lease，讓 self-test、human activity reprobe 暫緩與 agent interactive arbitration 看見 TCP human；EOF 僅移除該 client lifetime 的鏡像，不清除替換後 owner。鏡像只在內部 LeaseIndex 標記，不產生 `AdmissionFlag::Lease`，因此 handoff 不會只因 TCP console 持續連線而被阻擋。flash、handoff、release 等 guard 關閉期間不建立、不回放、不提升 TCP mirror lease；既有 mirror 簿記由同步路徑撤除，raw ownership、admission、suspend／resume、deferred input、回放及 raw／line 輸入路由維持修前 Rust 基線。guard 開放至下一次同步之間，TCP human 可能暫時沒有 mirror lease，agent command 依既有仲裁執行。PTY 路徑與 Python 基線語意不變。此鏡像不改變 agent 命令與 human 命令的來源政策：已有 human lease 時，bare `source: "human"` 的預設 line `command.submit` 在執行 gate 回 `SESSION_INTERACTIVE_BUSY` 且零 TX；`file.push`／`file.pull` 仍沿 RPC agent 路徑與既有傳輸 gate 執行。Windows 原生與 Tera Term smoke 不由此 Rust Linux 測試證明。
 
@@ -1068,6 +1074,8 @@ endpoint 解析失敗與崩潰仍回 1。**attach 回 `ok:true` 的情形**：�
 
 > **`command.submit` 入列前拒絕附 `session`（Rust 0.5.0 起，BC-44；Python 0.4.x 沒有）**：請求通過 RPC 層的輸入驗證、但在命令佇列入列前被拒時（`CMD_TOO_LONG`、`CMD_CONTAINS_NEWLINE`、`SESSION_QUEUE_FULL`，以及正常運作到不了的「佇列未註冊」`SESSION_NOT_READY`），Rust 回應另附 `session`（當下快照）；`error_code`、`hint`、CLI 結束碼與 Python 相同（`max_console_line_chars` 造成的 `CMD_TOO_LONG` 本身是 Rust-only，見 BC-10）。依 session 狀態與 quiet 閘門的拒絕，兩版本來就附 `session`。RPC 層驗證失敗（`INVALID_COMPLETION_REGEX`、`SOURCE_RESERVED`、`INVALID_EXPECT_REBOOT`、`EXPECT_REBOOT_MODE_UNSUPPORTED`、`INVALID_ARGS`、`SESSION_NOT_FOUND`）與停機交接凍結（`FLUSHED_BY_SHUTDOWN`，`reason=handoff_frozen`）兩版都不附。
 
+整數參數的範圍（Rust daemon）：介於 −2¹²⁷ 與 2¹²⁷−1 之間；超出時回 `EXCEPTION`，訊息為 `int too large to convert`，不截斷也不改成浮點數。Python 0.4.x 沒有這個上限。
+
 ## 12. `minicom_router.sh` 行為
 
 1. 確認 daemon 存活，必要時自動啟動
@@ -1222,6 +1230,22 @@ targets:
 - profiles 定義順序決定偵測優先級 → 把 specific（prpl/bcm）排在 generic（shell）前面
 - `max_sessions` 預設 16，超過則 log warning 並忽略新裝置
 
+### 13.6 不斷線重讀 profile（Rust 0.5.3，issue 182）
+
+`serialwrap daemon reload` 對應 RPC `daemon.reload`，無參數。來源固定為 daemon 啟動時的 `profile-dir`，不含外層的 `config.yaml`，不更動監管模式或 daemon 執行檔。舊 daemon 回 `METHOD_NOT_FOUND` 時，CLI 保留錯誤碼、加上升級訊息，exit 2；不自動重啟。
+
+只有 SessionManager 擁有不可變 catalog（templates、merged targets、上限、來源 refs）與單調遞增世代。啟動世代為 1；成功 reload 加一。`health.status`（CLI `daemon status`）選填欄位：`profile_generation`、UTC `profile_loaded_at`、`profile_refs`；每個 ref 有完整 `path`、整數奈秒 `mtime_ns` 與 SHA-256 `digest`。無 reload 也回報初次快照，無 profile 時 refs 為空。摘要不包含 YAML 內容或帳密。
+
+重讀依序取得排隊資格，讀檔、解析與樣式編譯不持有 session／catalog 鎖。檔案集合、mtime 與內容經兩次讀取核對；壞 YAML、無效 reference／regex、讀取期間消失或改寫都回 `PROFILE_RELOAD_INVALID`（`file`、`reason`）。已載入的檔案被移除也拒絕。全部成立後在 ownership 臨界區重新核對 session，新增 DETACHED target 並一次交換。新 target 受 `max_sessions` 限制；actor 建立失敗會撤銷新增列。所有新增 actor 成功才登錄 YAML alias；不送 presence，裝置日後出現時走既有熱插路徑。一次新增多筆 target 時，交換期間 `alias.list` 可能短暫只看到部分新 alias（已知 Low 限制）。`profiles` 支援與啟動 loader 相同的 mapping 或具名清單，`defaults` 仍須為 mapping。reload 不開 UART、不取得 lease、不送 TX，不修改既有連線世代、capture、背景命令或 RELEASED／FLASHING 狀態。
+
+主要用途是不斷線套用改過的 template。新增 target 只支援板子尚未插上的情況：宣告裝置（包含掃描已知的任何別名、實體路徑）不在裝置表、沒有 session 或動態預配擁有它、COM 未被使用或預配，且 alias 未指派給任何裝置或 session（含離線持久化指派），才接受。所有占用條件與新增／交換都在同一個 ownership 臨界區檢查。任一不成立，或既有 target 的 COM／原始裝置宣告被更改或刪除、重複 COM／裝置宣告，回 `PROFILE_RELOAD_CONFLICT`，附 `conflicts[{session,reason,files}]`，catalog 不變。不得藉 reload 自動接管既有 owner。在線板要換 template 時，改用 `session pin`＋`session clear`；要讓新增 target 生效則重啟 daemon。後兩種操作會中斷相應連線，請按目標安排。
+
+新設定只於 targeted clear 收尾，或沒有連線的 attach／recover 套用；已有連線的 attach／recover 不宣稱已套用。clear 會中斷所選 session。fallback 重新偵測，命中時依來源與 template 內容／世代重物化（同名也更新），完成才標記新世代；未命中則保留 fallback，並更新 self-test 建議所用的 template 快照；pin 依名稱取新 template（同名 revision 仍更新）；detected／sticky 維持既有 materialized profile；YAML target 依相同 COM／裝置 owner 找新 merged template。手動離線 attach 在第一次開埠前也先解析目前世代，RELEASED 的 binding override 保護維持。attach 作業攜帶開始時的 catalog；PROBE／正式 bridge 提交前檢查世代，過期的未交付 handle 確認關閉後以新 catalog 重試，沿用原請求全部選項（含 holder 預查與 force）；`force:false` 且已知有 holder 時，不進入序列埠後端開埠。已交付 bridge 的登入持續使用其既有 materialized profile，不混用新 catalog。
+
+重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫。任一 session 正在暫定偵測窗口（新 template 已重物化，bridge 尚未提交且尚未宣告 attach 失敗）時，整批回 `PROFILE_RELOAD_CONFLICT`；`conflicts` 列出該 COM 與「正在重新偵測 profile，完成後再重讀」，設定與世代不變。窗口檢查與設定交換在同一個 ownership 臨界區；提交、失敗、取消、session 移除或 actor 結束都會關閉窗口，完成後可再重讀。重物化之前若世代已變，依新設定重新偵測；未命中仍保留原 fallback。
+
+驗證由 `crates/sw-daemon/tests/profile_reload.rs` 承擔 L1～L9（含真 daemon 組裝／原生 RPC、記憶體 DUT、human console 與 capture），CLI 舊 daemon 行為見 `crates/sw-cli/tests/mgmt_daemon.rs` 的 `l9_reload_old_daemon_has_explicit_message_exit_and_no_spawn`。這不是實體 UART 或原生 Windows 驗證。
+
 ## 14. 驗收標準
 
 - line mode 命令完成後 `stdout` 正確回填
@@ -1274,7 +1298,6 @@ targets:
 - 再次引入 tmux / pane marker
 - 允許 broker 外部直接寫 `/dev/ttyUSB*`
 - 將 raw WAL 降格為非權威資料
-
 
 ## 停止診斷與復原（issue 228）
 

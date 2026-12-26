@@ -80,3 +80,27 @@ fn map_io_error(error: std::io::Error) -> PalError {
         PalError::plain(crate::traits::PalErrorKind::Io, error.to_string())
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::traits::PalErrorKind;
+
+    #[test]
+    fn map_io_error_and_unreadable_scan_dir_return_pal_error() {
+        let mapped = map_io_error(std::io::Error::from_raw_os_error(libc::ENOENT));
+        assert_eq!(mapped.kind, PalErrorKind::NotFound);
+        assert_eq!(mapped.os_code, Some(libc::ENOENT));
+
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let locked = dir.path().join("noaccess");
+            fs::create_dir_all(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let err = posix_scan(&[locked.clone()], None).unwrap_err();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(err.kind, PalErrorKind::PermissionDenied);
+        }
+    }
+}

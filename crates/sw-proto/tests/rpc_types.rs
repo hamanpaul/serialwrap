@@ -9,13 +9,16 @@ fn set<'a>(it: impl IntoIterator<Item = &'a str>) -> std::collections::BTreeSet<
 #[test]
 fn known_has_55_unique() {
     let k = Method::known();
-    // T3：保留 Python 基線的 55 個方法，另精確增加一個 Rust-only 方法。
-    let additions = set(["event.test"]);
-    assert_eq!(set(k.iter().copied()).intersection(&additions).copied().collect::<std::collections::BTreeSet<_>>(), additions);
-    assert_eq!(k.iter().filter(|m| !additions.contains(**m)).count(), 55);
-    assert_eq!(k.len(), 56);
+    // 歷史 nodeid 已凍結；分母依權威 schema（含 issue 182 與 SC-43）取得，仍要求完整數量與全數唯一。
+    let expected = common::rpc_schema_methods().len();
+    assert_eq!(k.len(), expected);
     let s: std::collections::BTreeSet<_> = k.iter().collect();
-    assert_eq!(s.len(), 56);
+    assert_eq!(s.len(), expected);
+    // Rust-only 方法精確只有這兩個，其餘是 Python 基線的 55 個。
+    let additions = set(["daemon.reload", "event.test"]);
+    let known = set(k.iter().copied());
+    assert!(additions.is_subset(&known));
+    assert_eq!(known.difference(&additions).count(), 55);
     assert!(!Method::DaemonHandoffStop.is_retryable_readonly() && !Method::DaemonHandoffStop.uses_long_timeout());
     for m in k {
         assert_eq!(Method::parse(m).as_str(), *m);

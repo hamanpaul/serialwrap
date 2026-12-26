@@ -278,3 +278,125 @@ fn report(pids: BTreeSet<u32>, status: HolderScanStatus) -> HolderReport {
         status,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CustomFs {
+        target_err: Option<io::ErrorKind>,
+        fd_stat_err: Option<io::ErrorKind>,
+        owner_uid: Option<u32>,
+        cur_uid: Option<u32>,
+    }
+
+    impl HolderFs for CustomFs {
+        fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {
+            if path == Path::new("/fakeproc") {
+                Ok(vec!["notpid".into(), "42".into()])
+            } else {
+                Ok(vec!["3".into()])
+            }
+        }
+        fn stat(&self, path: &Path) -> io::Result<TtyStat> {
+            if path == Path::new("/dev/target") {
+                if let Some(kind) = self.target_err {
+                    return Err(io::Error::new(kind, "target stat err"));
+                }
+                return Ok(TtyStat {
+                    dev: 1,
+                    ino: 10,
+                    is_char_device: true,
+                    rdev: 0,
+                });
+            }
+            if let Some(kind) = self.fd_stat_err {
+                return Err(io::Error::new(kind, "fd stat err"));
+            }
+            Ok(TtyStat {
+                dev: 1,
+                ino: 99,
+                is_char_device: false,
+                rdev: 0,
+            })
+        }
+        fn current_uid(&self) -> Option<u32> {
+            self.cur_uid
+        }
+        fn process_uid(&self, _proc_root: &Path, _pid: u32) -> Option<u32> {
+            self.owner_uid
+        }
+    }
+
+    #[test]
+    fn probe_holders_and_process_tree_cover_target_fd_errors_and_ancestry() {
+        // target stat 回 PermissionDenied -> Permission 且 holder_unknown=true。
+        let rep_perm = probe_holders_with(
+            &CustomFs {
+                target_err: Some(io::ErrorKind::PermissionDenied),
+                fd_stat_err: None,
+                owner_uid: None,
+                cur_uid: None,
+            },
+            Path::new("/fakeproc"),
+            "/dev/target",
+            None,
+        );
+        assert_eq!(rep_perm.status, HolderScanStatus::Permission);
+        assert!(rep_perm.holder_unknown);
+
+        // fd stat 回 PermissionDenied：他 uid -> PartialOtherUid；同 uid -> Permission；其他錯誤 -> Unknown。
+        let rep_other = probe_holders_with(
+            &CustomFs {
+                target_err: None,
+                fd_stat_err: Some(io::ErrorKind::PermissionDenied),
+                owner_uid: Some(2000),
+                cur_uid: Some(1000),
+            },
+            Path::new("/fakeproc"),
+            "/dev/target",
+            None,
+        );
+        assert_eq!(rep_other.status, HolderScanStatus::PartialOtherUid);
+        assert!(!rep_other.holder_unknown);
+
+        let rep_same = probe_holders_with(
+            &CustomFs {
+                target_err: None,
+                fd_stat_err: Some(io::ErrorKind::PermissionDenied),
+                owner_uid: Some(1000),
+                cur_uid: Some(1000),
+            },
+            Path::new("/fakeproc"),
+            "/dev/target",
+            None,
+        );
+        assert_eq!(rep_same.status, HolderScanStatus::Permission);
+
+        let rep_io = probe_holders_with(
+            &CustomFs {
+                target_err: None,
+                fd_stat_err: Some(io::ErrorKind::Other),
+                owner_uid: Some(1000),
+                cur_uid: Some(1000),
+            },
+            Path::new("/fakeproc"),
+            "/dev/target",
+            None,
+        );
+        assert_eq!(rep_io.status, HolderScanStatus::Unknown);
+
+        // process_tree_pids：略過非數字與缺 stat，完整收集父→子→孫行程樹。
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("abc")).unwrap();
+        fs::create_dir_all(dir.path().join("100")).unwrap();
+        fs::create_dir_all(dir.path().join("200")).unwrap();
+        fs::write(dir.path().join("200").join("stat"), "200 (child) S 100 0").unwrap();
+        fs::create_dir_all(dir.path().join("300")).unwrap();
+        fs::write(dir.path().join("300").join("stat"), "300 (grand) S 200 0").unwrap();
+        fs::create_dir_all(dir.path().join("400")).unwrap();
+        // 缺 stat 檔應安全略過。
+        let tree = process_tree_pids(dir.path(), 100);
+        assert_eq!(tree, BTreeSet::from([100, 200, 300]));
+    }
+}

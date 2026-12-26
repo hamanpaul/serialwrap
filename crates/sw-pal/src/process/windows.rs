@@ -575,3 +575,7 @@ fn environment_block(env_add: &[(String, String)]) -> Vec<u16> {
     }
     block
 }
+
+#[cfg(test)]
+#[path = "windows_coverage_tests.rs"]
+mod coverage_v053;

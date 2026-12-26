@@ -106,10 +106,11 @@ def tokenize(src: str) -> Tokens:
             q = src.find(closing, e)
             if q < 0:
                 toks.errors.append(f"第 {line} 行：raw string 沒有結尾")
-                q = n - len(closing)
-            end_pos = q + len(closing)
+                end_pos = n
+            else:
+                end_pos = q + len(closing)
             kind.append(STR)
-            text.append("<raw>")
+            text.append(src[s:end_pos])
             lines.append(line)
             line += src.count("\n", s, end_pos)
             ends.append(line)

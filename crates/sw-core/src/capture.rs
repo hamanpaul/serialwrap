@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sw_pal::traits::Clock;
-use sw_proto::pycompat::{PyErr, clean_text, decode_utf8_replace, strftime_local};
+use sw_proto::pycompat::{PyErr, clean_text_cow, decode_utf8_replace_cow, strftime_local};
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 
 use crate::Mono;
@@ -493,7 +493,8 @@ impl CaptureObserver {
         if self.foreground_busy.load(Ordering::SeqCst) {
             return;
         }
-        let chunk = clean_text(&decode_utf8_replace(data));
+        let decoded = decode_utf8_replace_cow(data);
+        let chunk = clean_text_cow(&decoded);
         if chunk.is_empty() {
             return;
         }

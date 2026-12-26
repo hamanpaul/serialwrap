@@ -168,6 +168,94 @@
       "occurrence": 1,
       "category": "unreachable_defensive",
       "reason": "locate_block_end 的位置超出檔案：last_end 取自該文字自身的行尾，不可能大於文字長度"
+    },
+    {
+      "file": "crates/sw-cli/src/cli_spec.rs",
+      "function": "root_spec",
+      "line_sha256": "21803a240072aed6759218258d78a8d07a772e5b96835ed41f91f858ca77573a",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "NATIVE_GROUPS 為靜態常數陣列，前 19 個 match 分支已窮舉其全部字面量，fallback unreachable! 不可達"
+    },
+    {
+      "file": "crates/sw-cli/src/argparse/parser.rs",
+      "function": "get_option_tuples",
+      "line_sha256": "1e1da11414157cf06a3127fcba1bb1755e641d67264b0260fa0dd69cbd15755f",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "get_option_tuples 為私有函式且僅由 parse_optional 呼叫；parse_optional 在前已對空字串、非 '-' 開頭及單字元 token 提早回傳 Positional，到此 chars.len() >= 2 且 chars[0] == '-'"
+    },
+    {
+      "file": "crates/sw-cli/src/argparse/parser.rs",
+      "function": "find_positional_match",
+      "line_sha256": "0bf37874b7af9907cc21dc845f1daf71d4f9392a2ca7a5b474c14db2db91e879",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "positional_action_match_lengths 僅切片 &pattern[start..]，回傳的每個 count 皆滿足 count <= pattern.len() - start，故 start + count > pattern.len() 不成立"
+    },
+    {
+      "file": "crates/sw-cli/src/argparse/parser.rs",
+      "function": "consume_positionals",
+      "line_sha256": "0bf37874b7af9907cc21dc845f1daf71d4f9392a2ca7a5b474c14db2db91e879",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "PositionalAction::Subparser 僅在 spec.sub.is_some() 時加入 positionals，故 consume_positionals 內 spec.sub 必為 Some"
+    },
+    {
+      "file": "crates/sw-cli/src/argparse/parser.rs",
+      "function": "consume_positionals",
+      "line_sha256": "0bf37874b7af9907cc21dc845f1daf71d4f9392a2ca7a5b474c14db2db91e879",
+      "occurrence": 2,
+      "category": "unreachable_defensive",
+      "reason": "PositionalAction::Subparser 的匹配長度要求 remaining[cursor] == 'A'，回傳 count >= 1，故 values 必非空且 values.first() 必為 Some"
+    },
+    {
+      "file": "crates/sw-cli/src/argparse/parser.rs",
+      "function": "parse_level",
+      "line_sha256": "42af036c740443455b79633c4ad8b5b729798d3a7a26ae1ca2f96dda0e1d266f",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "迴圈條件為 start <= max_option_index，其中 max_option_index 為 option_indices 的最大鍵，故 option_indices.range(start..).next() 必為 Some"
+    },
+    {
+      "file": "crates/sw-cli/src/argparse/help.rs",
+      "function": "wrap_help_text",
+      "line_sha256": "ff1338ad203d18e9fb384695d69c56a5090be16ea47b2b67d6432ef6bfe4eaa7",
+      "occurrence": 2,
+      "category": "unreachable_defensive",
+      "reason": "外層條件確保 chunk.chars().count() > width，而 end <= space_left <= width < chunk.chars().count()，因此 take_chars 切出的 tail 必非空"
+    },
+    {
+      "file": "crates/sw-cli/src/wslconf.rs",
+      "function": "merge_wsl_conf_systemd",
+      "line_sha256": "a3da5568a8a91f91ced1c374d958cb65a6229dc7dfa2bec5bf25bd6ea4e68093",
+      "occurrence": 4,
+      "category": "unreachable_defensive",
+      "reason": "last_option 在每次遇到 [section] 標頭時皆清空，且僅於 in_default=true 時寫入 is_default=true、於 current=Some 時寫入 is_default=false，故 is_default=false 時 current 必為 Some"
+    },
+    {
+      "file": "crates/sw-cli/src/wslconf.rs",
+      "function": "merge_wsl_conf_systemd",
+      "line_sha256": "42af036c740443455b79633c4ad8b5b729798d3a7a26ae1ca2f96dda0e1d266f",
+      "occurrence": 4,
+      "category": "unreachable_defensive",
+      "reason": "last_option 在每次遇到 [section] 標頭時皆清空，且僅於 in_default=true 時寫入 is_default=true、於 current=Some 時寫入 is_default=false，故 is_default=false 時 current 必為 Some"
+    },
+    {
+      "file": "crates/sw-cli/src/lib.rs",
+      "function": "run",
+      "line_sha256": "04b21e0e15f949b0e8efeb54c30ca575b0689130d3e5531fc71996a5adb0e9e4",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "root_spec 一律註冊 dest=\"verbose\" 且 ActionKind::Count、default=ArgValue::Count(0)，parse_level 與 apply_action 皆只會填入 ArgValue::Count，其他變體不可達"
+    },
+    {
+      "file": "crates/sw-cli/src/setup_cmd.rs",
+      "function": "run_setup",
+      "line_sha256": "62570732152db6815387c6fed214d7b92c3ccb873b15511ea38179537965d2f6",
+      "occurrence": 1,
+      "category": "unreachable_defensive",
+      "reason": "run_setup 開頭已由 flag(ns, \"rollback\") 決定 install_request=true 與 needs_install_lock=true，取鎖失敗已提早返回，走到此處 install_lock 必為 Some"
     }
   ]
 }

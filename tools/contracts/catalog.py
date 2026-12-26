@@ -108,7 +108,7 @@ _EC_REQUIRED: Final = frozenset({
     "agent_action", "extra_fields", "contract_tests", "behavior_change",
 })
 _EC_OPTIONAL: Final = frozenset({
-    "unreachable_reason", "constant", "sources", "ok_response", "exit_codes",
+    "unreachable_reason", "constant", "sources", "ok_response", "exit_codes", "rust_only",
 })
 _PT_REQUIRED: Final = frozenset({
     "id", "namespace_ref", "scope", "rule", "owner_confirmation", "reconciliation_refs",
@@ -190,6 +190,7 @@ class ErrorCodeEntry:
     contract_tests: tuple[str, ...]
     behavior_change: tuple[str, ...]
     sources: tuple[str, ...]
+    rust_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -579,6 +580,8 @@ def _check_code_entry(p: _Problems, loc: str, e: dict[Any, Any]) -> None:
     if "constant" in e and _check_str(p, f"{loc}.constant", e["constant"]):
         if _CONSTANT_RE.fullmatch(e["constant"]) is None:
             p.add(f"{loc}.constant", f"不符合 ^[A-Z_][A-Z0-9_]*$: {e['constant']!r}")
+    if "rust_only" in e:
+        _check_bool(p, f"{loc}.rust_only", e["rust_only"])
     if "sources" in e:
         _check_str_list(p, f"{loc}.sources", e["sources"])
     if "contract_tests" in e:
@@ -1229,6 +1232,7 @@ def _build_error_codes(doc: Mapping[str, Any]) -> tuple[tuple[ErrorCodeEntry, ..
             contract_tests=tuple(e["contract_tests"]),
             behavior_change=tuple(e["behavior_change"]),
             sources=tuple(e.get("sources", [])),
+            rust_only=e.get("rust_only", False),
         )
         for e in doc["codes"]
     )

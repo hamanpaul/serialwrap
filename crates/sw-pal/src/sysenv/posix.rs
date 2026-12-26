@@ -888,4 +888,222 @@ mod tests {
         assert_eq!(output.stdout, "firstsecondthird");
         assert!(output.stderr.is_empty());
     }
+
+    #[test]
+    fn posix_sysenv_user_group_and_metadata_queries() {
+        use super::{
+            default_search_path, errno_name, is_executable_file, is_wsl, passwd_by_uid,
+            passwd_name_by_uid, posix_spawn_error, which_posix,
+        };
+        use crate::traits::{PalErrorKind, RUN_TIMEOUT_STDERR};
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = NativeSysEnv;
+        let uid = unsafe { libc::getuid() };
+        let expected_home = passwd_by_uid(uid).expect("目前 uid 應有 passwd 家目錄");
+        assert!(expected_home.starts_with('/'));
+        assert_eq!(env.current_user_home().as_deref(), Some(expected_home.as_str()));
+        assert_eq!(passwd_by_uid(u32::MAX - 1), None);
+
+        let euid = unsafe { libc::geteuid() };
+        let uname = passwd_name_by_uid(euid).expect("目前 euid 應有使用者名稱");
+        assert!(!uname.is_empty());
+        assert_eq!(passwd_name_by_uid(u32::MAX - 1), None);
+
+        assert_eq!(env.user_home(&uname).as_deref(), Some(expected_home.as_str()));
+        assert_eq!(env.user_home("sw-nonexistent-user-999999"), None);
+        assert_eq!(env.user_home("root\0bad"), None);
+
+        assert_eq!(env.local_appdata(), None);
+        assert_eq!(
+            env.has_systemd(),
+            std::path::Path::new("/run/systemd/system").is_dir()
+        );
+
+        let osrelease = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let expected_wsl = osrelease.to_ascii_lowercase().contains("microsoft");
+        assert_eq!(is_wsl(), expected_wsl);
+        assert_eq!(env.is_wsl(), expected_wsl);
+
+        // 查詢目前有效群組名稱，驗證 user_in_group 正負例與 NUL 防護。
+        let egid = unsafe { libc::getegid() };
+        let grp_ptr = unsafe { libc::getgrgid(egid) };
+        if !grp_ptr.is_null() {
+            let gname = unsafe { std::ffi::CStr::from_ptr((*grp_ptr).gr_name) }
+                .to_string_lossy()
+                .into_owned();
+            assert!(env.user_in_group(&gname));
+        }
+        assert!(!env.user_in_group("sw-nonexistent-group-999999"));
+        assert!(!env.user_in_group("root\0bad"));
+
+        // terminal_columns 於非終端回 None，若為終端則必大於 0。
+        if let Some(cols) = env.terminal_columns() {
+            assert!(cols > 0);
+        }
+
+        // 空 argv 與非 OS spawn 錯誤。
+        let err_run = env.run(&[], None).unwrap_err();
+        assert_eq!(err_run.kind, PalErrorKind::InvalidInput);
+        let err_merged = env.run_merged(&[], None).unwrap_err();
+        assert_eq!(err_merged.kind, PalErrorKind::InvalidInput);
+
+        let non_os = posix_spawn_error(std::io::Error::other("自訂錯誤"), "demo");
+        assert_eq!(non_os.kind, PalErrorKind::Io);
+        assert_eq!(non_os.os_code, None);
+        assert_eq!(non_os.py_message, "自訂錯誤");
+
+        // run_merged 逾時（期限 0 立即終止長行程，不依賴固定等待時間）。
+        let timed = env
+            .run_merged(
+                &["/bin/sh".into(), "-c".into(), "exec sleep 60".into()],
+                Some(Duration::ZERO),
+            )
+            .expect("合併逾時應回傳 rc=-1 而非 Err");
+        assert_eq!(timed.rc, -1);
+        assert_eq!(timed.stderr, RUN_TIMEOUT_STDERR);
+
+        // is_executable_file、which_posix（含斜線）、default_search_path、errno_name 未知碼。
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_executable_file(dir.path()));
+        let non_exec = dir.path().join("plain");
+        std::fs::write(&non_exec, b"hi").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&non_exec));
+        assert_eq!(which_posix(&non_exec.to_string_lossy()), None);
+
+        let exec_file = dir.path().join("runme");
+        std::fs::write(&exec_file, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&exec_file));
+        assert_eq!(which_posix(&exec_file.to_string_lossy()), Some(exec_file));
+
+        let nul_path = std::ffi::OsStr::new("a\0b");
+        assert!(!is_executable_file(std::path::Path::new(nul_path)));
+
+        let cs_path = default_search_path().expect("Linux _CS_PATH 應有預設路徑");
+        assert!(!cs_path.is_empty());
+        assert_eq!(errno_name(999_999), None);
+        assert_eq!(env.errno_name(libc::ENOENT), Some("ENOENT"));
+    }
+
+    #[test]
+    fn posix_interrupt_scope_and_path_env_in_isolated_child() {
+        use super::{which_all_posix, which_posix};
+        use std::process::Command;
+
+        if let Some(mode) = std::env::var_os("SW_PAL_SYSENV_CHILD") {
+            let mode = mode.to_string_lossy();
+            if mode == "sigint" {
+                let mut before = unsafe { std::mem::zeroed::<libc::sigaction>() };
+                assert_eq!(
+                    unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut before) },
+                    0
+                );
+                {
+                    let scope = NativeSysEnv.interrupt_scope().expect("安裝 SIGINT scope");
+                    assert!(!scope.interrupted());
+                    assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+                    assert!(scope.interrupted());
+                }
+                let mut after = unsafe { std::mem::zeroed::<libc::sigaction>() };
+                assert_eq!(
+                    unsafe { libc::sigaction(libc::SIGINT, std::ptr::null(), &mut after) },
+                    0
+                );
+                assert_eq!(before.sa_sigaction, after.sa_sigaction);
+                return;
+            }
+            if mode == "unset_path" {
+                assert!(std::env::var_os("PATH").is_none());
+                let found = which_posix("sh").expect("無 PATH 時應回退 _CS_PATH 找到 sh");
+                assert!(found.ends_with("sh"));
+                assert!(which_all_posix("sh").is_empty());
+                return;
+            }
+            if mode == "empty_path" {
+                assert_eq!(which_posix("sh"), None);
+                return;
+            }
+            if mode == "leading_colon_path" {
+                let found = which_posix("sh").expect("含空目錄段時應繼續查找後續目錄");
+                assert!(found.ends_with("sh"));
+                return;
+            }
+            if mode == "pty_cols" {
+                assert_eq!(NativeSysEnv.terminal_columns(), Some(111));
+                return;
+            }
+            panic!("未知子行程模式：{mode}");
+        }
+
+        let exe = std::env::current_exe().expect("取得測試執行檔");
+        let run_child = |mode: &str, clear_env: bool, extra_env: &[(&str, &str)]| {
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "sysenv::posix::tests::posix_interrupt_scope_and_path_env_in_isolated_child",
+                "--nocapture",
+            ]);
+            if clear_env {
+                cmd.env_clear();
+                // 規則 N7：清空環境時必須轉遞 LLVM_PROFILE_FILE。
+                if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+                    cmd.env("LLVM_PROFILE_FILE", profile);
+                }
+            }
+            cmd.env("SW_PAL_SYSENV_CHILD", mode);
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("啟動子行程失敗");
+            assert!(
+                out.status.success(),
+                "子行程 {mode} 失敗：{:?}\nstdout={}\nstderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_child("sigint", false, &[]);
+        run_child("unset_path", true, &[]);
+        run_child("empty_path", true, &[("PATH", "")]);
+        run_child("leading_colon_path", true, &[("PATH", ":/bin:/usr/bin")]);
+
+        // 以自建 PTY 作為子行程 stdout，覆蓋 terminal_columns 回傳 Some(columns) 的路徑。
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, 0, "建立測試用 PTY 失敗");
+        let ws = libc::winsize {
+            ws_row: 24,
+            ws_col: 111,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(unsafe { libc::ioctl(slave_fd, libc::TIOCSWINSZ, &ws) }, 0);
+        use std::os::fd::FromRawFd;
+        let _master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+        let slave_file = unsafe { std::fs::File::from_raw_fd(slave_fd) };
+        let status = Command::new(&exe)
+            .args([
+                "--exact",
+                "sysenv::posix::tests::posix_interrupt_scope_and_path_env_in_isolated_child",
+                "--nocapture",
+            ])
+            .env("SW_PAL_SYSENV_CHILD", "pty_cols")
+            .stdout(std::process::Stdio::from(slave_file))
+            .status()
+            .expect("啟動 PTY 子行程失敗");
+        assert!(status.success(), "PTY terminal_columns 子行程失敗：{status:?}");
+    }
 }

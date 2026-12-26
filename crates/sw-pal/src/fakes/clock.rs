@@ -6,12 +6,33 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, TryLockError};
 use std::time::Duration;
 
+/// threaded 等待的固定交錯點；只存在於記憶體替身。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadedWaitEvent {
+    BeforeSelect,
+    SelectedWake,
+    SelectedAdvance,
+    WakeConsumed,
+}
+
+type ThreadedWaitCallback = Arc<dyn Fn(ThreadedWaitEvent) + Send + Sync>;
+
+#[derive(Default)]
+struct ThreadedWaitHook(Mutex<Option<ThreadedWaitCallback>>);
+
+impl std::fmt::Debug for ThreadedWaitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ThreadedWaitHook")
+    }
+}
+
 #[derive(Debug)]
 pub struct FakeClock {
     pub now_ns: AtomicU64,
     pub wall_us: AtomicI64,
     pub local_offset_s: AtomicI32,
     pub sleeps: Arc<Mutex<Vec<Duration>>>,
+    idle_waits: Mutex<(std::collections::HashMap<&'static str, Option<Duration>>, Vec<crossbeam_channel::Sender<(&'static str, Option<Duration>)>>)>,
     is_threaded: bool,
     wait_mutex: Mutex<()>,
     cond: Condvar,
@@ -20,6 +41,7 @@ pub struct FakeClock {
     settle: Arc<SettleTracker>,
     /// 測試台啟用後，測試執行緒每次 `advance` 之前先等到靜止（見 [`FakeClock::settle_on_advance`]）。
     settle_on_advance: AtomicBool,
+    threaded_wait_hook: ThreadedWaitHook,
 }
 
 impl Default for FakeClock {
@@ -29,12 +51,14 @@ impl Default for FakeClock {
             wall_us: AtomicI64::new(0),
             local_offset_s: AtomicI32::new(0),
             sleeps: Arc::new(Mutex::new(Vec::new())),
+            idle_waits: Mutex::new(Default::default()),
             is_threaded: false,
             wait_mutex: Mutex::new(()),
             cond: Condvar::new(),
             subscribers: Mutex::new(Vec::new()),
             settle: SettleTracker::new(),
             settle_on_advance: AtomicBool::new(false),
+            threaded_wait_hook: ThreadedWaitHook::default(),
         }
     }
 }
@@ -85,6 +109,17 @@ impl FakeClock {
     }
 
     /// 是否只由測試推進（`at` 建立）；否則等待者會自行推進時鐘。
+    /// C5：訂閱等待參數與最近一次等待，測試不靠 sleep 猜執行緒是否已停放。
+    pub fn subscribe_idle_waits(&self) -> crossbeam_channel::Receiver<(&'static str, Option<Duration>)> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut state = self.idle_waits.lock().unwrap();
+        for (&name, &timeout) in &state.0 {
+            tx.send((name, timeout)).unwrap();
+        }
+        state.1.push(tx);
+        rx
+    }
+
     pub fn is_threaded(&self) -> bool {
         self.is_threaded
     }
@@ -101,13 +136,27 @@ impl FakeClock {
             wall_us: AtomicI64::new(wall_unix_us),
             local_offset_s: AtomicI32::new(0),
             sleeps: Arc::new(Mutex::new(Vec::new())),
+            idle_waits: Mutex::new(Default::default()),
             is_threaded: true,
             wait_mutex: Mutex::new(()),
             cond: Condvar::new(),
             subscribers: Mutex::new(Vec::new()),
             settle: SettleTracker::new(),
             settle_on_advance: AtomicBool::new(false),
+            threaded_wait_hook: ThreadedWaitHook::default(),
         })
+    }
+
+    /// 逐實例設定交握；呼叫 callback 時不持有替身內部鎖。
+    pub fn set_threaded_wait_hook_for_test(&self, hook: Option<ThreadedWaitCallback>) {
+        *self.threaded_wait_hook.0.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn threaded_wait_event_for_test(&self, event: ThreadedWaitEvent) {
+        let hook = self.threaded_wait_hook.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook(event);
+        }
     }
 
     /// Slice 2.1：只改 wall 時間，不動 mono（Review Focus 4）。
@@ -191,6 +240,16 @@ impl FakeClock {
 }
 
 impl Clock for FakeClock {
+    fn subscribe_changes(&self) -> crossbeam_channel::Receiver<()> {
+        self.subscribe()
+    }
+
+    fn observe_idle_wait(&self, name: &'static str, timeout: Option<Duration>) {
+        let mut state = self.idle_waits.lock().unwrap();
+        state.0.insert(name, timeout);
+        state.1.retain(|tx| tx.send((name, timeout)).is_ok());
+    }
+
     fn wall_unix_us(&self) -> i64 {
         self.wall_us.load(Ordering::SeqCst)
     }
@@ -307,7 +366,7 @@ impl Clock for FakeClock {
                 self.advance_now(step);
             }
         }
-        let advanced = self.subscribe();
+        let advanced = self.subscribe_changes();
         loop {
             let now = self.mono_ns();
             if now >= deadline_ns {
@@ -316,6 +375,7 @@ impl Clock for FakeClock {
 
             let remaining = Duration::from_nanos(deadline_ns - now);
             self.record_sleep(remaining);
+            self.threaded_wait_event_for_test(ThreadedWaitEvent::BeforeSelect);
             // 停放期間只等「可讀」、不取出；醒來回到忙之後才取出，取消訊號已被取走卻仍記為停放的空窗不存在。
             let cancel_ready = {
                 let watched = cancel.clone();
@@ -329,9 +389,18 @@ impl Clock for FakeClock {
                 select.recv(&advanced);
                 select.ready() == cancel_index
             };
+            self.threaded_wait_event_for_test(if cancel_ready {
+                ThreadedWaitEvent::SelectedWake
+            } else {
+                ThreadedWaitEvent::SelectedAdvance
+            });
             if cancel_ready {
                 match cancel.try_recv() {
-                    Ok(()) | Err(crossbeam_channel::TryRecvError::Disconnected) => return false,
+                    Ok(()) => {
+                        self.threaded_wait_event_for_test(ThreadedWaitEvent::WakeConsumed);
+                        return false;
+                    }
+                    Err(crossbeam_channel::TryRecvError::Disconnected) => return false,
                     Err(crossbeam_channel::TryRecvError::Empty) => {}
                 }
             } else {
@@ -348,3 +417,6 @@ fn wait_cancel_ready(cancel: &crossbeam_channel::Receiver<()>, timeout: Duration
     select.recv(cancel);
     select.ready_timeout(timeout).is_ok()
 }
+
+#[cfg(test)]
+mod wait_tests;

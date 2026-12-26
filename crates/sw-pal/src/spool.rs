@@ -677,6 +677,43 @@ impl Spool {
     pub fn heap_trims(&self) -> u64 {
         self.heap_trims.load(Ordering::SeqCst)
     }
+
+    /// 只供測試：目前佇列中的 `(總工作數, 仍存活的 Output 數, 已失效的 Output 數)`。
+    #[cfg(feature = "test-fakes")]
+    pub fn queue_output_counts(&self) -> (usize, usize, usize) {
+        let q = lock(&self.q);
+        let mut live = 0usize;
+        let mut dead = 0usize;
+        for job in &q.jobs {
+            if let Job::Output(w) = job {
+                if w.strong_count() > 0 {
+                    live += 1;
+                } else {
+                    dead += 1;
+                }
+            }
+        }
+        (q.jobs.len(), live, dead)
+    }
+
+    /// 只供測試：以 Condvar 等待寫入執行緒收工（不依賴固定 sleep 輪詢）。
+    #[cfg(feature = "test-fakes")]
+    pub fn wait_writer_stopped(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut q = lock(&self.q);
+        while q.running {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            q = self
+                .cv
+                .wait_timeout(q, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
 }
 
 /// 每個 daemon 實例的檔名標記（同一目錄同一時間只有持鎖者寫入，標記只是避免與前一次的殘留同名）。

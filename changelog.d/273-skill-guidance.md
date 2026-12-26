@@ -1,5 +1,5 @@
 ---
-type: changed
+type: docs
 scope: docs
 ---
 

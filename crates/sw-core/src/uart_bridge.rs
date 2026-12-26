@@ -14,7 +14,7 @@ use sw_pal::traits::{
     CancelToken, Clock, CloseToken, IoWaker, PalError, PalErrorKind, ReadError, ReadOutcome,
     SerialHandle, SerialReader, SerialWriter, SubmitStep,
 };
-use sw_proto::pycompat::{clean_text, decode_utf8_replace};
+use sw_proto::pycompat::{clean_text, decode_utf8_replace_cow};
 use sw_proto::pyre::PyRegex;
 
 use crate::command_completion::CandidateScreen;
@@ -43,6 +43,19 @@ pub enum LineQuietEvent {
     /// 已有可採用候選，但仍有 raw RX 已讀到、尚未發布，故不採用舊快照。
     PublicationPending { at_ns: u64 },
 }
+
+/// 可取消等待的固定交錯點；不攜帶 RX 或憑證內容。
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancellableWaitEvent {
+    Snapshot,
+    Judged(bool),
+    WakeDrained,
+    BeforeSleep,
+}
+
+#[cfg(feature = "test-fakes")]
+type CancellableWaitHook = Arc<dyn Fn(CancellableWaitEvent) + Send + Sync>;
 
 #[cfg(feature = "test-fakes")]
 type LineQuietHook = Arc<dyn Fn(LineQuietEvent) + Send + Sync>;
@@ -296,11 +309,16 @@ struct ActorDispatchGateState {
     last_human_tx_rx_offset: u64,
     human_raw_line_open: bool,
     pending_human: bool,
+    /// D1 性質測試讀取實際結清時刻；不啟用完成擷取時也可觀察，不改產品事件歷史。
+    #[cfg(feature = "test-fakes")]
+    pending_settled_at_for_test: Option<Mono>,
     /// 最新已寫出 human TX 的 RX epoch 與絕對 RX 字元邊界。
     pending_human_epoch: Option<u64>,
     pending_human_rx_offset: Option<u64>,
     /// G-11：pending_human 邊界之後已確認不含 prompt 候選的完整行終點（續掃起點）。
     pending_human_scan: Option<u64>,
+    /// C3：最新 raw human TX 以 Ctrl-U 清行，允許回顯還原同一行上位於 TX 邊界前的 prompt。
+    pending_clear_echo: bool,
     /// issue 364（BC-27）：在途 human 行數。raw owner console／回放的 human TX 被 UART 接受時開啟，
     /// 邊界之後每個 prompt 候選依序關閉一條。
     human_lines: usize,
@@ -399,8 +417,8 @@ impl SettledPrompt {
 /// issue 415（BC-27）：候選已足以結案時的結案觀察，與一般 agent line 命令同一套時機（BC-30）：
 /// `現在 ≥ 最近一批 RX 的到達時刻＋Q`，或 `現在 ≥ 首個足夠的候選所在批的發布時刻＋C`，才結案。
 ///
-/// 觀察期間每批 RX 都重算靜置起點並重新分類（G2）；`first_at` 不重設。重新分類後候選不足時 `candidate` 為 `None`：
-/// 不在觀察期（閘門照常關閉、照常判到期），之後的 RX 再分類為足夠時沿用原 `first_at`。
+/// C1／C2：連續 RX（相鄰間隔小於 Q）保留 `first_at`，即使候選反覆不足。
+/// 候選不足期間靜置滿 Q 後，下一個足夠候選才以自己批次的發布時刻重新起算 C。
 #[derive(Clone, Debug)]
 struct GateQuiet {
     /// 觀察所屬的 RX 世代。
@@ -409,18 +427,40 @@ struct GateQuiet {
     first_at: Mono,
     /// 最近一批 RX 的到達時刻（靜置 Q 的起點）。
     last_rx_at: Mono,
-    /// 最近一次分類採用的候選；`None`＝候選不足。
+    /// 候選不足時曾靜置滿 Q；等下一個足夠候選重新起算 C。
+    restart_cap: bool,
+    /// 觀察中的 prompt 身分與目前資格；暫不可採用也保留身分，`None` 表示從未形成候選。
     candidate: Option<QuietCandidate>,
 }
 
 #[derive(Clone, Debug)]
 struct QuietCandidate {
-    /// 候選所在段的起點（絕對字元偏移）。
-    segment_start: u64,
+    /// 實際 prompt 在原始 RX 中的起點（絕對字元偏移，含 E1 的同列重畫）。
+    prompt_start: u64,
     /// issue 264 H3(d)：結案時交給半行判定的 prompt（發布時刻為此候選成為可採用的那批發布時刻，G5）。
     settled: Option<SettledPrompt>,
-    /// 此候選成為可採用的那批 RX 的到達時刻；結案時刻不早於此（飢餓上限已滿之後才足夠者，以此時照 Q=0 結案）。
+    /// 此候選最近成為可採用的 RX 到達時刻；包含由暫不可採用恢復，結案不得倒填至恢復之前。
     since: Mono,
+    /// 可採用方式與 prompt 身分分開；重新分類不改寫半行判定的發布時刻。
+    adoption: PromptAdoption,
+}
+
+/// D2：同一 prompt 的目前資格；暫不可採用時仍保留身分與半行判定資料。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptAdoption {
+    QuietOrCap,
+    CapOnly,
+    Unavailable,
+}
+
+impl QuietCandidate {
+    fn update_adoption(&mut self, adoption: PromptAdoption, rx_at: Mono) {
+        if self.adoption == PromptAdoption::Unavailable && adoption != PromptAdoption::Unavailable {
+            // D2：恢復資格只提高結案時刻下限，不改 prompt 發布時刻或已凍結的半行判定。
+            self.since = self.since.max(rx_at);
+        }
+        self.adoption = adoption;
+    }
 }
 
 impl GateQuiet {
@@ -429,14 +469,40 @@ impl GateQuiet {
             epoch,
             first_at,
             last_rx_at,
+            restart_cap: false,
             candidate: None,
         }
     }
 
-    /// 結案時刻：候選足夠時為 `min(最近 RX＋Q, 首個候選＋C)`；候選不足時為 `None`。
+    /// C1／C2：human 行與 pending 共用 RX 連續性記帳。補判同一批不會改變起點。
+    fn observe_rx(
+        &mut self, rx_at: Mono, published_at: Mono, quiet_ns: u64, sufficient: bool,
+    ) {
+        if self.candidate.as_ref().is_none_or(|candidate| candidate.adoption != PromptAdoption::QuietOrCap)
+            && rx_at.saturating_sub(self.last_rx_at) >= quiet_ns
+        {
+            self.restart_cap = true;
+        }
+        if sufficient && self.restart_cap {
+            self.first_at = published_at;
+            self.restart_cap = false;
+        }
+        self.last_rx_at = self.last_rx_at.max(rx_at);
+    }
+
+    /// 尾端候選等 Q 或 C；被未完成 log 暫緩的中間候選只在 RX 連續到 C 時採用。
+    /// 同一行的編輯半行沒有中間候選，仍不排期限。
     fn due(&self, quiet_ns: u64) -> Option<Mono> {
-        self.candidate.as_ref()?;
+        let candidate = self.candidate.as_ref()?;
         let cap = crate::line_quiet::starvation_cap_ns(quiet_ns);
+        if candidate.adoption == PromptAdoption::Unavailable {
+            return None;
+        }
+        if candidate.adoption == PromptAdoption::CapOnly {
+            let cap_at = self.first_at.saturating_add(cap);
+            // C2：不足期間若先靜置滿 Q 就沒有連續輸出；只在 C 早於該次靜置期限時排 C。
+            return (!self.restart_cap && cap_at < self.last_rx_at.saturating_add(quiet_ns)).then_some(cap_at);
+        }
         Some(
             self.last_rx_at
                 .saturating_add(quiet_ns)
@@ -1082,6 +1148,8 @@ pub struct RxShared {
     before_busy_login_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// issue 361：登入等待的命中來源（步驟與規則名稱），由登入執行緒寫入、取走。
     login_matches: Mutex<Vec<LoginMatch>>,
+    #[cfg(feature = "test-fakes")]
+    cancellable_wait_hook: Mutex<Option<CancellableWaitHook>>,
     /// 密碼提示狀態追蹤器；reader 在推給 console 前即更新，不依賴 actor 佇列時序。
     password_prompt: Mutex<PasswordPromptTracker>,
     /// TX writer 開啟手動密碼窗口前，要求唯一 RX reader 排空已到達的 bytes。
@@ -1124,6 +1192,9 @@ pub struct RxShared {
     /// 測試交錯：外層 deadline 已計算、內層等待器尚未建立期限時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_enter_hook: Mutex<Option<SnapshotWaitEnterHook>>,
+    /// 一次性觀察實際交給 Condvar 的等待長度；回呼只可傳送數值，不可回讀 RX。
+    #[cfg(feature = "test-fakes")]
+    snapshot_wait_sleep_hook: Mutex<Option<Arc<dyn Fn(Mono, Duration) + Send + Sync>>>,
     /// 測試交錯：predicate 已依 snapshot 完成評估、等待器尚未重取 RX 鎖時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_evaluated_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -1421,6 +1492,14 @@ impl RxShared {
         *self.line_quiet_override_ns.lock().unwrap()
     }
 
+    #[cfg(feature = "test-fakes")]
+    fn observe_snapshot_sleep_for_test(&self, at: Mono, wait_for: Duration) {
+        let hook = self.snapshot_wait_sleep_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(at, wait_for);
+        }
+    }
+
     /// 設定一次性 RX 視窗發布完成事件。
     #[cfg(feature = "test-fakes")]
     pub fn set_after_line_publication_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
@@ -1501,6 +1580,8 @@ impl RxShared {
             #[cfg(feature = "test-fakes")]
             before_busy_login_hook: Mutex::new(None),
             login_matches: Mutex::new(Vec::new()),
+            #[cfg(feature = "test-fakes")]
+            cancellable_wait_hook: Mutex::new(None),
             password_prompt: Mutex::new(PasswordPromptTracker::default()),
             reader_drain: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -1528,6 +1609,8 @@ impl RxShared {
             snapshot_wait_match_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_enter_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            snapshot_wait_sleep_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_evaluated_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -1775,6 +1858,13 @@ impl RxShared {
             drop(human);
             self.wake_all();
         }
+    }
+
+    /// D1 性質測試：BC-22 最近一次實際結清時刻（不是輪詢看見狀態的時刻）。
+    #[cfg(feature = "test-fakes")]
+    pub fn pending_settled_at_for_test(&self) -> Option<Mono> {
+        self.actor_dispatch_gate.state.lock().unwrap_or_else(|error| error.into_inner())
+            .pending_settled_at_for_test
     }
 
     /// 測試用（test-fakes，issue 415）：目前的結案觀察（human 行、pending_human）：
@@ -4377,16 +4467,17 @@ impl RxShared {
             // issue 415：到期的結案觀察先以到期時刻結案（依追加前的 RX），再定下已期滿的半行判定。
             settle_due_quiet_locked(&mut human, &window, now);
             freeze_due_half_line_judgement_locked(&mut human, &window, now);
-            let decoded = decode_utf8_replace(window_data);
+            let decoded = decode_utf8_replace_cow(window_data);
             let start_offset = window
                 .trimmed
                 .saturating_add(window.text.chars().count() as u64);
             if epoch_changed {
                 window.epoch_start = start_offset;
             }
-            window.text.push_str(&decoded);
+            append_human_gate_segments_locked(
+                &mut human, &mut window, &decoded, prompt_regex.as_deref(), epoch, now, line_published_at,
+            );
             window.push_login_publication(start_offset.saturating_add(decoded.chars().count() as u64));
-            window.trim_to_limit();
             if record_passive_rx {
                 Self::record_passive_rx_locked(&mut window, now, epoch);
             }
@@ -4407,17 +4498,9 @@ impl RxShared {
                     quiet_before,
                     watermark,
                     wal_seq,
-                    text: decoded,
+                    text: decoded.into_owned(),
                 });
             }
-        }
-        if !window_data.is_empty() {
-            let prompt = prompt_regex.as_deref();
-            settle_human_lines_locked(&mut human, &window, prompt, epoch, now, line_published_at);
-            settle_half_line_ctrl_c_locked(&mut human, &window, prompt, epoch);
-            settle_pending_human_locked(&mut human, &window, prompt, epoch, now, line_published_at);
-            // Q＝0（或飢餓上限已滿）時在這批 RX 當下結案。
-            settle_due_quiet_locked(&mut human, &window, now);
         }
         drop(window);
         drop(human);
@@ -4748,9 +4831,12 @@ impl RxShared {
             let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             // issue 415（G4）：命令邊界的 human 狀態以送出當下為準，已到期的結案觀察先結案。
             settle_due_quiet_locked(&mut human, &window, clock.mono_ns());
-            let mut boundary = command_op_id.filter(|_| !command_boundary_recorded).map(|_| {
+            let boundary = command_op_id.filter(|_| !command_boundary_recorded).map(|_| {
                 command_boundary(&human, &window)
             });
+            // 只有 test-fakes 的邊界反證測試需要修改，正式組態維持不可變。
+            #[cfg(feature = "test-fakes")]
+            let mut boundary = boundary;
             #[cfg(feature = "test-fakes")]
             if self
                 .command_tx_line_origin_unproven_for_test
@@ -5507,12 +5593,18 @@ impl RxShared {
                         self.emit_line_quiet_event_for_test(LineQuietEvent::Deferred { at_ns: now });
                         continue;
                     }
-                    let wake_at = deadline.min(due).min(cap_at.unwrap_or(Mono::MAX));
+                    // V053-404692d-2：pending 的結清可能早於命令自己的 Q／C。
+                    // 已到期但 raw 尚未發布時沿用輪詢，避免以過期時刻空轉。
+                    let pending_at = pending_quiet_due(&human).filter(|at| *at > now);
+                    let wake_at = deadline.min(due).min(cap_at.unwrap_or(Mono::MAX))
+                        .min(pending_at.unwrap_or(Mono::MAX));
                     let wait_for = Duration::from_nanos(wake_at.saturating_sub(now))
                         .min(RX_WAIT_CLOCK_SLICE);
                     #[cfg(feature = "test-fakes")]
                     let _settle = self.settle_park("RxShared 靜置等待", now);
                     drop(human);
+                    #[cfg(feature = "test-fakes")]
+                    self.observe_snapshot_sleep_for_test(now, wait_for);
                     let (next, _) = self.changed.wait_timeout(window, wait_for)
                         .unwrap_or_else(|error| error.into_inner());
                     drop(next);
@@ -5731,7 +5823,10 @@ impl RxShared {
                 continue;
             }
             let checked_at = clock.mono_ns();
-            let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
+            // 命令自己的 C 已到、但 pending 尚未結清時，也須在 pending 到期時重判。
+            let wake_at = deadline.min(pending_quiet_due(&human)
+                .filter(|at| *at > checked_at).unwrap_or(Mono::MAX));
+            let remaining = Duration::from_nanos(wake_at.saturating_sub(checked_at));
             let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
             // 測試決定性（二）：在仍持有 gate 狀態與視窗鎖時讀取判定時刻的世代並停放。本輪若要先呼叫測試 hook
             // （會放掉鎖），hook 返回、重新取鎖之後才以同一組世代停放：hook 期間的任何變更都已推進世代，停放即視為
@@ -5758,6 +5853,8 @@ impl RxShared {
                 }
                 None => window,
             };
+            #[cfg(feature = "test-fakes")]
+            self.observe_snapshot_sleep_for_test(checked_at, wait_for);
             let (next, _) = self
                 .changed
                 .wait_timeout(window, wait_for)
@@ -6669,6 +6766,7 @@ fn advance_pending_human_boundary(
     let latest = current.map_or(candidate, |current| current.max(candidate));
     if current != Some(latest) {
         human.pending_human_scan = None;
+        human.pending_clear_echo = false;
         // issue 415（G8）：邊界移動（新的 human TX、連線世代變更）時結清觀察作廢。
         human.pending_quiet = None;
         sync_quiet_hint(human);
@@ -6687,6 +6785,7 @@ fn record_human_tx_locked(
 ) {
     human.human_tx_generation = human.human_tx_generation.saturating_add(1);
     human.pending_human = true;
+    human.pending_clear_echo = false;
     human.last_human_tx_mono = Some(mono_ns);
     // issue 415：新的 human TX 要等它自己之後的 prompt；先前的結清觀察作廢。
     human.pending_quiet = None;
@@ -6800,12 +6899,58 @@ fn clear_human_lines_locked(human: &mut ActorDispatchGateState) {
     }
 }
 
+/// D1／D4：只對需要仲裁的 RX 逐換行附加並重判。每段的視窗止於該段，時刻沿用原批次；
+/// 持有同一對鎖，外部等待者只看得到整批發布後的狀態。回傳仲裁段數供結構測試使用。
+fn append_human_gate_segments_locked(
+    human: &mut ActorDispatchGateState,
+    window: &mut RxWindow,
+    decoded: &str,
+    prompt: Option<&PyRegex>,
+    epoch: u64,
+    rx_at: Mono,
+    published_at: Mono,
+) -> usize {
+    if human.human_lines == 0 && !human.pending_human {
+        window.text.push_str(decoded);
+        window.trim_to_limit();
+        settle_half_line_ctrl_c_locked(human, window, prompt, epoch);
+        return 0;
+    }
+    let mut segments = 0;
+    let mut remaining = decoded;
+    for segment in decoded.split_inclusive('\n') {
+        // E4：前一段已結清時，剩餘內容一次附加／修剪，與進入函式時閒置的路徑相同。
+        if human.human_lines == 0 && !human.pending_human {
+            window.text.push_str(remaining);
+            window.trim_to_limit();
+            settle_half_line_ctrl_c_locked(human, window, prompt, epoch);
+            break;
+        }
+        remaining = &remaining[segment.len()..];
+        // 與零間隔分批相同：上一段可能在 Q=0 或已滿 C 時結案，先定下半行判定再追加。
+        settle_due_quiet_locked(human, window, rx_at);
+        freeze_due_half_line_judgement_locked(human, window, rx_at);
+        window.text.push_str(segment);
+        window.trim_to_limit();
+        settle_human_lines_locked(human, window, prompt, epoch, rx_at, published_at);
+        settle_half_line_ctrl_c_locked(human, window, prompt, epoch);
+        settle_pending_human_locked(human, window, prompt, epoch, rx_at, published_at);
+        settle_due_quiet_locked(human, window, rx_at);
+        segments += 1;
+    }
+    segments
+}
+
 /// issue 364 R2：一次 prompt 候選掃描的結果。
 struct PromptCandidateScan {
     /// 本次新採用的候選所在段的起點偏移（依序）。
     adopted: Vec<u64>,
     /// 是否有被暫緩的中間候選（其後仍有未完成的尾行）。
     held: bool,
+    /// C1：被未完成後綴暫緩的中間候選；只供 C 上限採用。
+    held_start: Option<u64>,
+    /// B1：存在 prompt 前綴或完整候選，但被未完成文字暫緩（同批也須記帳）。
+    reclassified: bool,
     /// 沒有暫緩候選時，最後一個已結算候選（本次採用，或先前已採用而跳過）的結束偏移。
     settled_end: Option<u64>,
     /// 新的續掃起點：已確認不含候選的完整段終點，不越過被暫緩的中間候選。
@@ -6828,9 +6973,24 @@ fn scan_prompt_candidates(
     prompt: &PyRegex,
     limit: usize,
 ) -> PromptCandidateScan {
+    scan_prompt_candidates_with_clear_echo(window, from, resume, adopted_before, prompt, limit, false)
+}
+
+/// C3：只有剛送 Ctrl-U 的 pending 可採用清行回顯還原的跨 TX 邊界候選。
+fn scan_prompt_candidates_with_clear_echo(
+    window: &RxWindow,
+    from: u64,
+    resume: Option<u64>,
+    adopted_before: &[u64],
+    prompt: &PyRegex,
+    limit: usize,
+    clear_echo: bool,
+) -> PromptCandidateScan {
     let mut scan = PromptCandidateScan {
         adopted: Vec::new(),
         held: false,
+        held_start: None,
+        reclassified: false,
         settled_end: None,
         resume,
     };
@@ -6882,11 +7042,35 @@ fn scan_prompt_candidates(
             if !scan.held {
                 scan.settled_end = Some(segment_end);
             }
+        } else if clear_echo && index == 0 && !first_eligible && start < end_offset
+            && {
+                // C3：只有 Ctrl-U 的新回顯確實把原編輯列還原為 prompt，才跨過 TX 邊界採用。
+                // 只比對此行；其後的完整／未完成 log 仍由共同的後綴規則判定。
+                let line_start = window.text[..byte].rfind('\n').map_or(0, |at| at + 1);
+                let before = &window.text[line_start..byte];
+                let line_end = byte + segment.len();
+                let restored = window.text[line_start..line_end].trim_end_matches(['\r', '\n']);
+                crate::command_completion::human_line_reclassified_candidate(before, prompt)
+                    && crate::command_completion::human_line_prompt_candidate(
+                        restored, prompt,
+                    )
+            }
+        {
+            if complete && !rx_complete {
+                scan.held = true;
+                scan.held_start = Some(segment_start);
+                scan.reclassified = true;
+            } else {
+                scan.adopted.push(segment_start);
+                return scan;
+            }
         } else if (index > 0 || first_eligible)
             && crate::command_completion::human_line_prompt_candidate(segment, prompt)
         {
             if complete && !rx_complete {
                 scan.held = true;
+                scan.held_start.get_or_insert(segment_start);
+                scan.reclassified = true;
             } else {
                 scan.adopted.push(segment_start);
                 if !scan.held {
@@ -6897,6 +7081,11 @@ fn scan_prompt_candidates(
                     return scan;
                 }
             }
+        }
+        if !complete && (index > 0 || first_eligible)
+            && crate::command_completion::human_line_reclassified_candidate(segment, prompt)
+        {
+            scan.reclassified = true;
         }
         if complete && !scan.held {
             scan.resume = Some(segment_end);
@@ -6913,6 +7102,22 @@ fn scan_prompt_candidates(
 /// （Q 的起點），`published_at` 為發布時刻（C 的起點，與半行 200 ms 的起點，G5）；不是 RX 發布的補判以最近一次 RX
 /// 的時刻代替，只會多等、不會提早。
 fn settle_human_lines_locked(
+    human: &mut ActorDispatchGateState,
+    window: &RxWindow,
+    prompt: Option<&PyRegex>,
+    epoch: u64,
+    rx_at: Mono,
+    published_at: Mono,
+) {
+    let was_due = line_quiet_due(human).is_some();
+    classify_human_lines_locked(human, window, prompt, epoch, rx_at, published_at);
+    // D3：看可用期限的轉換，不看候選物件是否還存在。
+    if was_due && line_quiet_due(human).is_none() && human.human_lines > 0 {
+        human.line_quiet_rejudged_at = Some(rx_at);
+    }
+}
+
+fn classify_human_lines_locked(
     human: &mut ActorDispatchGateState,
     window: &RxWindow,
     prompt: Option<&PyRegex>,
@@ -6951,20 +7156,22 @@ fn settle_human_lines_locked(
     let Some((_, boundary)) = human.human_line_boundary else {
         return;
     };
-    let scan = scan_prompt_candidates(
-        window,
-        boundary,
-        human.human_line_scan,
-        &human.human_line_adopted,
-        prompt,
-        1,
+    let scan = scan_prompt_candidates_with_clear_echo(
+        window, boundary, human.human_line_scan, &human.human_line_adopted, prompt, 1, false,
     );
-    let Some(&segment_start) = scan.adopted.first() else {
-        // G2：重新分類後候選不足，觀察暫停（閘門照常關閉）；續掃記帳照舊。
+    let adoption = if scan.adopted.is_empty() { PromptAdoption::CapOnly } else { PromptAdoption::QuietOrCap };
+    let Some(segment_start) = scan.adopted.first().copied().or(scan.held_start) else {
+        // B1：同批的 prompt＋半行視同足夠後重新分類；只記住狀態，不授予結案候選。
+        if scan.reclassified {
+            human.line_quiet.get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
+            sync_quiet_hint(human);
+        }
+        // G2／C2：候選不足時仍記住是否靜置滿 Q，恢復足夠時才決定 C 起點。
+        let quiet_ns = gate_quiet_ns(human);
         if let Some(quiet) = human.line_quiet.as_mut() {
-            quiet.last_rx_at = quiet.last_rx_at.max(rx_at);
-            if quiet.candidate.take().is_some() {
-                human.line_quiet_rejudged_at = Some(rx_at);
+            quiet.observe_rx(rx_at, published_at, quiet_ns, false);
+            if let Some(candidate) = quiet.candidate.as_mut() {
+                candidate.adoption = PromptAdoption::Unavailable;
             }
         }
         apply_open_line_scan_locked(human, boundary_epoch, scan);
@@ -6976,18 +7183,23 @@ fn settle_human_lines_locked(
             .raw_human_submit
             .as_ref()
             .is_some_and(|submit| submit.lines_in_flight && submit.boundary.0 == epoch);
+    let quiet_ns = gate_quiet_ns(human);
     let quiet = human
         .line_quiet
         .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
-    quiet.last_rx_at = quiet.last_rx_at.max(rx_at);
-    if quiet.candidate.as_ref().map(|candidate| candidate.segment_start) != Some(segment_start) {
+    quiet.observe_rx(rx_at, published_at, quiet_ns, adoption == PromptAdoption::QuietOrCap);
+    let prompt_start = prompt_segment(window, segment_start, prompt).map_or(segment_start, |(start, _)| start);
+    if quiet.candidate.as_ref().map(|candidate| candidate.prompt_start) != Some(prompt_start) {
         quiet.candidate = Some(QuietCandidate {
-            segment_start,
+            prompt_start,
             settled: needs_settled
                 .then(|| settled_prompt(window, segment_start, prompt, epoch, published_at))
                 .flatten(),
             since: rx_at,
+            adoption,
         });
+    } else if let Some(candidate) = quiet.candidate.as_mut() {
+        candidate.update_adoption(adoption, rx_at);
     }
     human.quiet_hint.store(true, Ordering::Release);
 }
@@ -7027,15 +7239,18 @@ fn observing_last_line(human: &ActorDispatchGateState) -> bool {
         && human
             .line_quiet
             .as_ref()
-            .is_some_and(|quiet| quiet.candidate.is_some())
+            .is_some_and(|quiet| quiet.candidate.as_ref().is_some_and(|candidate| {
+                candidate.adoption == PromptAdoption::QuietOrCap || quiet.due(gate_quiet_ns(human)).is_some()
+            }))
 }
 
-/// issue 415：最後一條 human 行曾有足夠的候選（觀察中，或觀察中的候選經重新分類後不足；`line_quiet` 只在採用候選時
-/// 建立），0.5.2 會在該候選當下結案。只給 human TX 判斷在途行數用；閘門與到期一律看 [`observing_last_line`]。
+/// issue 415：最後一條 human 行曾有足夠的候選（觀察中，或重新分類後不足；B1 把同批的 prompt 前綴遭未完成文字
+/// 暫緩也視同先足夠再重新分類）。只給 human TX 判斷在途行數用；閘門與到期一律看
+/// [`observing_last_line`]。
 ///
 /// V053-404692d-1：重新分類後不足時也算，否則 human 在這個 prompt 上按 Enter 不開新行，板端回顯的整行
 /// （`root@t:/# <命令>`）會成為舊行的中間候選而在新命令執行中開閘。從頭就被暫緩的中間候選（`cat` 印出的樣式行）
-/// 不建立觀察，不受影響。
+/// 仍照原有候選規則結案；B1 只讓其後的 human TX 與分批情形一致。
 fn last_line_settled_for_tx(human: &ActorDispatchGateState) -> bool {
     human.human_lines == 1 && human.line_quiet.is_some()
 }
@@ -7131,8 +7346,11 @@ fn close_observed_line_locked(human: &mut ActorDispatchGateState) {
 
 /// issue 415（G4）：pending_human 在到期時刻 `at` 結清；`PromptSettled` 的事件時間為到期時刻（不早於已記錄的事件）。
 fn settle_pending_at_locked(human: &mut ActorDispatchGateState, at: Mono) {
+    #[cfg(feature = "test-fakes")]
+    { human.pending_settled_at_for_test = Some(at); }
     human.pending_quiet = None;
     human.pending_human = false;
+    human.pending_clear_echo = false;
     human.pending_human_epoch = None;
     human.pending_human_rx_offset = None;
     human.pending_human_scan = None;
@@ -7171,25 +7389,41 @@ fn settle_pending_human_locked(
     }
     // G-11：與 human 行結案（R2）同一個 prompt 候選分類器、同一個 RX 發布時點。
     // 只需一個候選即結清（limit=1），不必記錄已採用的候選。
-    let scan = scan_prompt_candidates(window, rx_offset, human.pending_human_scan, &[], prompt, 1);
-    let Some(&segment_start) = scan.adopted.first() else {
+    let scan = scan_prompt_candidates_with_clear_echo(
+        window, rx_offset, human.pending_human_scan, &[], prompt, 1, human.pending_clear_echo,
+    );
+    let adoption = if scan.adopted.is_empty() { PromptAdoption::CapOnly } else { PromptAdoption::QuietOrCap };
+    let Some(segment_start) = scan.adopted.first().copied().or(scan.held_start) else {
         human.pending_human_scan = scan.resume;
+        // B1／B5：與 human 行共用同一個掃描結果，批次切分不影響 pending 狀態。
+        if scan.reclassified {
+            human.pending_quiet.get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
+            sync_quiet_hint(human);
+        }
+        let quiet_ns = gate_quiet_ns(human);
         if let Some(quiet) = human.pending_quiet.as_mut() {
-            quiet.last_rx_at = quiet.last_rx_at.max(rx_at);
-            quiet.candidate = None;
+            quiet.observe_rx(rx_at, published_at, quiet_ns, false);
+            if let Some(candidate) = quiet.candidate.as_mut() {
+                candidate.adoption = PromptAdoption::Unavailable;
+            }
         }
         return;
     };
+    let quiet_ns = gate_quiet_ns(human);
     let quiet = human
         .pending_quiet
         .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
-    quiet.last_rx_at = quiet.last_rx_at.max(rx_at);
-    if quiet.candidate.as_ref().map(|candidate| candidate.segment_start) != Some(segment_start) {
+    quiet.observe_rx(rx_at, published_at, quiet_ns, adoption == PromptAdoption::QuietOrCap);
+    let prompt_start = prompt_segment(window, segment_start, prompt).map_or(segment_start, |(start, _)| start);
+    if quiet.candidate.as_ref().map(|candidate| candidate.prompt_start) != Some(prompt_start) {
         quiet.candidate = Some(QuietCandidate {
-            segment_start,
+            prompt_start,
             settled: None,
             since: rx_at,
+            adoption,
         });
+    } else if let Some(candidate) = quiet.candidate.as_mut() {
+        candidate.update_adoption(adoption, rx_at);
     }
     human.quiet_hint.store(true, Ordering::Release);
 }
@@ -7204,6 +7438,7 @@ fn record_human_tx_unknown_locked(
 ) {
     human.human_tx_generation = human.human_tx_generation.saturating_add(1);
     human.pending_human = true;
+    human.pending_clear_echo = false;
     human.last_human_tx_mono = Some(mono_ns);
     human.pending_quiet = None;
     let (boundary_epoch, boundary_offset) =
@@ -7308,6 +7543,7 @@ fn apply_half_line_bytes_locked(
     human.raw_human_tx_seq = human.raw_human_tx_seq.saturating_add(1);
     let last_clear = bytes.iter().rposition(|byte| is_half_line_clear_byte(*byte));
     let tail = last_clear.map_or(bytes, |index| &bytes[index + 1..]);
+    human.pending_clear_echo = bytes.last() == Some(&0x15);
     if tail.is_empty() {
         end_half_line_locked(human);
         return;
@@ -7324,6 +7560,7 @@ fn apply_half_line_bytes_locked(
     human.half_line.program_input =
         lines_open_for_tx(human) > 0 || observed_since_submit || closed.is_some();
     human.half_line.settled = closed;
+    // C4：Ctrl-C 沿用半行規則 3，等此 TX 邊界之後的 prompt，不受 B4 重新分類影響。
     human.half_line.ctrl_c = (tail.last() == Some(&CTRL_C)).then_some(submit.boundary);
     human.half_line.ctrl_c_scan = None;
 }
@@ -7389,7 +7626,7 @@ fn freeze_due_half_line_judgement_locked(
 /// issue 264 H3(d)：由讓 human 行結案的候選段取得 prompt 字面。
 ///
 /// 候選一律由批 0 分類器認定。同一段的 prompt 之後可能已接著先打好的內容，而且內容本身也以 prompt 符號結尾（例如
-/// `echo # `），使整段都被採用；因此取分類器單獨也會採用的最短前綴。只看段內最後一次 CR 重畫之後的部分。
+/// `echo # `），使整段都被採用；因此取分類器單獨也會採用的最短前綴。E1 的身分與字面共用實際含 prompt 的重畫起點。
 fn settled_prompt(
     window: &RxWindow,
     segment_start: u64,
@@ -7397,14 +7634,7 @@ fn settled_prompt(
     epoch: u64,
     published_at: Mono,
 ) -> Option<SettledPrompt> {
-    let skipped = usize::try_from(segment_start.checked_sub(window.trimmed)?).ok()?;
-    let (start, _) = window.text.char_indices().nth(skipped)?;
-    let segment = window.text[start..]
-        .split('\n')
-        .next()?
-        .trim_end_matches('\r');
-    let redraw = segment.rfind('\r').map_or(0, |index| index + 1);
-    let line = &segment[redraw..];
+    let (prompt_start, line) = prompt_segment(window, segment_start, prompt)?;
     let blank = |ch: char| matches!(ch, ' ' | '\t');
     let symbol = |ch: char| matches!(ch, '#' | '$' | '>' | '%');
     let shortest = line
@@ -7421,17 +7651,47 @@ fn settled_prompt(
     let (literal, end) = match shortest {
         Some(end) => {
             let end = line.len() - line[end..].trim_start_matches(blank).len();
-            (displayed_line(&line[..end]), redraw + end)
+            (displayed_line(&line[..end]), end)
         }
-        None => (displayed_line(segment), segment.len()),
+        // 沒有獨立 prompt 前綴時，字面仍限於實際採用的重畫範圍。
+        None => (displayed_line(line), line.len()),
     };
     Some(SettledPrompt {
         epoch,
-        end: segment_start.saturating_add(segment[..end].chars().count() as u64),
+        end: prompt_start.saturating_add(line[..end].chars().count() as u64),
         literal,
         published_at,
         redisplayed: None,
     })
+}
+
+/// E1／E2：掃描仍以換行段記帳，human 行與 pending 的身分取最後一個含 prompt 的重畫起點。
+/// 行首、非行尾 CR、CSI G／1G 之後皆可起畫；最後的 log 重畫沒有 prompt 時沿用前一個，
+/// 保留該 prompt 的發布時刻與已定下的半行判定。字面相同但原始 RX 位置不同仍是新身分。
+/// 相鄰起點界定各次重畫的範圍，不跨重畫拼接文字作為 prompt 證據。
+fn prompt_segment<'a>(window: &'a RxWindow, segment_start: u64, prompt: &PyRegex) -> Option<(u64, &'a str)> {
+    let skipped = usize::try_from(segment_start.checked_sub(window.trimmed)?).ok()?;
+    let (start, _) = window.text.char_indices().nth(skipped)?;
+    let segment = window.text[start..]
+        .split('\n')
+        .next()?
+        .trim_end_matches('\r');
+    let mut end = segment.len();
+    let (redraw, text) = segment.char_indices().rev().filter_map(|(index, ch)| {
+        match ch {
+            '\r' => Some(index + 1),
+            '\u{1b}' if segment[index..].starts_with("\x1b[G") => Some(index + 3),
+            '\u{1b}' if segment[index..].starts_with("\x1b[1G") => Some(index + 4),
+            _ => None,
+        }
+    }).chain(std::iter::once(0)).find_map(|start| {
+        let text = &segment[start..end];
+        end = start;
+        (crate::command_completion::human_line_reclassified_candidate(text, prompt)
+            || crate::command_completion::human_line_prompt_candidate(text, prompt))
+            .then_some((start, text))
+    })?;
+    Some((segment_start.saturating_add(segment[..redraw].chars().count() as u64), text))
 }
 
 /// [`settled_prompt`] 試切的次數上限：呼叫端持有 RX window 鎖，沒有換行的長行不得逐一試完。
@@ -8934,13 +9194,20 @@ impl RxShared {
                     window.revision,
                 )
             };
-            if re.search(&snapshot).is_some() {
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Snapshot);
+            let matched = re.search(&snapshot).is_some();
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Judged(matched));
+            if matched {
                 return WaitOutcome::Matched;
             }
             if clock.mono_ns() >= deadline {
                 return WaitOutcome::TimedOut;
             }
             while wake_rx.try_recv().is_ok() {}
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::WakeDrained);
             let changed = self
                 .inner
                 .lock()
@@ -8953,6 +9220,8 @@ impl RxShared {
             {
                 continue;
             }
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::BeforeSleep);
             clock.wait_until_or_cancel(deadline, &wake_rx);
         }
     }
@@ -8998,8 +9267,13 @@ impl RxShared {
             }
             let secret_revision = self.secret_echo_revision.load(Ordering::Acquire);
             let (mut window, revision) = self.login_window(from.unwrap_or(0), seen);
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Snapshot);
             seen = window.publications.last().copied().unwrap_or(seen);
-            if judge(&window) {
+            let matched = judge(&window);
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Judged(matched));
+            if matched {
                 return WaitOutcome::Matched;
             }
             if cancel.is_triggered() {
@@ -9015,6 +9289,8 @@ impl RxShared {
                 };
             }
             while wake_rx.try_recv().is_ok() {}
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::WakeDrained);
             let changed = self
                 .inner
                 .lock()
@@ -9027,7 +9303,23 @@ impl RxShared {
             {
                 continue;
             }
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::BeforeSleep);
             clock.wait_until_or_cancel(deadline, &wake_rx);
+        }
+    }
+
+    /// 設定每個 RX 實例獨立的交握鉤子；呼叫時不持有視窗或鉤子鎖。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_cancellable_wait_hook_for_test(&self, hook: Option<CancellableWaitHook>) {
+        *self.cancellable_wait_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-fakes")]
+    fn cancellable_wait_event_for_test(&self, event: CancellableWaitEvent) {
+        let hook = self.cancellable_wait_hook.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(hook) = hook {
+            hook(event);
         }
     }
 
@@ -9240,6 +9532,8 @@ impl RxShared {
             if !final_check && clock.mono_ns() >= deadline {
                 return WaitMatchOutcome::TimedOut;
             }
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Snapshot);
             let base = from.max(trimmed);
             let found = if let Some(after_end) = after_end {
                 let snapshot_len = snapshot.chars().count();
@@ -9269,6 +9563,8 @@ impl RxShared {
                 base.saturating_add(snapshot.chars().count() as u64),
                 Ordering::Release,
             );
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::Judged(found.is_some()));
             if let Some(found) = found {
                 return if self.shutdown_waits_cancelled.load(Ordering::Acquire) {
                     WaitMatchOutcome::Cancelled
@@ -9285,6 +9581,8 @@ impl RxShared {
                 return WaitMatchOutcome::TimedOut;
             }
             while wake_rx.try_recv().is_ok() {}
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::WakeDrained);
             let changed = self
                 .inner
                 .lock()
@@ -9294,6 +9592,8 @@ impl RxShared {
             if changed || self.shutdown_waits_cancelled.load(Ordering::Acquire) {
                 continue;
             }
+            #[cfg(feature = "test-fakes")]
+            self.cancellable_wait_event_for_test(CancellableWaitEvent::BeforeSleep);
             let _ = clock.wait_until_or_cancel(deadline, &wake_rx);
         }
     }
@@ -10048,6 +10348,260 @@ mod issue264_half_line_tests {
         HumanLineTx { op_id, client_id: Some("c"), opens_lines: true }
     }
 
+    /// V053-6744bd9-3：pending 比輪詢早到期時，實際睡眠只到 pending，而不是再多等 50 ms。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn i415_pending_deadline_shortens_actual_snapshot_sleep() {
+        let rig = Rig::new(4096);
+        rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
+        rig.human(b"ls\r");
+        rig.publish("\r\nroot@t:/# ");
+        let due = rig.clock.mono_ns() + 40 * MS;
+        rig.advance(30 * MS);
+        let (tx, seen) = crossbeam_channel::bounded(1);
+        *rig.rx.snapshot_wait_sleep_hook.lock().unwrap() = Some(Arc::new(move |at, wait_for| {
+            tx.send((at, wait_for)).unwrap();
+        }));
+        let rx = rig.rx.clone();
+        let clock = rig.clock.clone();
+        let waiter = std::thread::spawn(move || {
+            rx.wait_for_snapshot_from(0, Duration::from_secs(2), &*clock, |snapshot| {
+                (!snapshot.human_tx_state.pending_human).then_some(())
+            })
+        });
+        let observed = seen.recv_timeout(Duration::from_secs(30));
+        // 即使斷言失敗也先通知並收回本測試的執行緒。
+        rig.advance(10 * MS);
+        rig.rx.wake_all();
+        assert!(matches!(waiter.join().unwrap(), super::SnapshotWaitResult::Matched { .. }));
+        let (at, sleep) = observed.expect("等待實際 Condvar 睡眠事件");
+        assert_eq!(at + sleep.as_nanos() as u64, due, "應在 pending 到期重判");
+        assert_eq!(sleep, Duration::from_millis(10), "舊實作會睡 50 ms");
+    }
+
+    /// C2：不足期間的間隔 Q−1 不重設，Q 與 Q＋1 重設；之後先有不足 RX 也等真正足夠的那批。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn i415_c2_insufficient_gap_boundary_and_sufficient_publish_time() {
+        for gap in [40 * MS - 1, 40 * MS, 40 * MS + 1] {
+            let rig = Rig::new(4096);
+            rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
+            rig.human(b"sh job.sh\r");
+            rig.publish("\r\nroot@t:/# \r\npartial");
+            let first = rig.clock.mono_ns();
+            rig.advance(gap);
+            rig.publish("more");
+            rig.advance(MS);
+            rig.publish("end\r\n");
+            let restored = rig.clock.mono_ns();
+            let [line, pending] = rig.rx.human_gate_quiet_for_test();
+            assert_eq!(line, pending, "gap={gap}：同一份邏輯");
+            let expected = if gap < 40 * MS { first } else { restored };
+            assert_eq!(line.unwrap().0, expected, "gap={gap}：C 起點");
+            assert_eq!(line.unwrap().2, Some(restored + 40 * MS), "恢復後等滿 Q");
+        }
+    }
+
+    /// V053-1dc74e3-2：實際 PromptSettled 事件及完成擷取的歷史快照都不得倒填。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn i415_restored_candidate_preserves_pending_history() {
+        let rig = Rig::new(4096);
+        rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
+        rig.rx.begin_command_completion_observation(1);
+        rig.human(b"sh job.sh\r");
+        let before = rig.rx.human_tx_state();
+        rig.publish("\r\nroot@t:/# ");
+        let first = rig.clock.mono_ns();
+        for _ in 1..40 {
+            rig.advance(20 * MS);
+            rig.publish("x");
+        }
+        assert!(rig.rx.human_tx_state().pending_human);
+        rig.advance(20 * MS);
+        let restored = rig.clock.mono_ns();
+        assert_eq!(restored, first + 800 * MS);
+        rig.publish("\r\n");
+        assert!(!rig.rx.human_tx_state().pending_human);
+        let settled = rig.history().into_iter()
+            .find(|(_, kind, _)| *kind == HumanStateEventKind::PromptSettled).unwrap();
+        assert_eq!(settled.0, restored, "事件不得倒填 C");
+        let gate = rig.rx.actor_dispatch_gate();
+        let human = gate.state.lock().unwrap();
+        let window = rig.rx.inner.lock().unwrap();
+        for (at, pending) in [(restored - 1, true), (restored, false)] {
+            let snapshot = super::snapshot_from_window_at(
+                &window, 0, at, before, window.watermark, &human, gate.prompt_regex(),
+            );
+            assert_eq!(snapshot.human_tx_state.pending_human, pending, "deadline={at}");
+        }
+    }
+
+    /// 115200 8N1 持續 log、每行 80 bytes；每段 40 行以批次實際線速推時鐘，只量 RX 發布成本。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn i415_rx_cost_115200() {
+        for lines in [1, 10] {
+            let batch = format!("{}log:", format!("{}\r\n", "x".repeat(78)).repeat(lines));
+            let batches_per_trace = 40 / lines;
+            for active in [false, true] {
+                let mut elapsed = Duration::ZERO;
+                let samples = 400;
+                for _ in 0..samples / batches_per_trace {
+                    let rig = Rig::new(4096);
+                    rig.rx.set_line_quiet_override_for_test(Some(crate::line_quiet::quiet_ns(115_200, 8, false, 1)));
+                    if active { rig.human(b"sh job.sh\r"); }
+                    rig.publish("\r\nroot@t:/# \r\nlog:");
+                    for _ in 0..batches_per_trace {
+                        rig.advance(batch.len() as u64 * 10 * 1_000_000_000 / 115_200);
+                        let started = std::time::Instant::now();
+                        rig.publish(&batch);
+                        elapsed += started.elapsed();
+                    }
+                    if active {
+                        assert_eq!(rig.lines(), 1, "取樣期間須持續有 human 行在途");
+                        assert!(rig.rx.human_tx_state().pending_human);
+                    }
+                }
+                println!("115200 lines={lines} active={active} samples={samples} ns_per_batch={}", elapsed.as_nanos() / samples as u128);
+            }
+        }
+    }
+
+    /// D4：閒置 RX 不進 split／掃描；在途時只有共同 helper 處理各段，每段都沿用原批次時刻。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn i415_d4_idle_skips_segments_and_active_uses_batch_times() {
+        let rig = Rig::new(4096);
+        let gate = rig.rx.actor_dispatch_gate();
+        {
+            let mut human = gate.state.lock().unwrap();
+            let mut window = rig.rx.inner.lock().unwrap();
+            assert_eq!(super::append_human_gate_segments_locked(
+                &mut human, &mut window, "a\nb\nc", None, rig.epoch, 5 * MS, 7 * MS,
+            ), 0, "沒有在途行與 pending，不切段也不掃描");
+        }
+        rig.human(b"less f\r");
+        rig.human(b"q");
+        let prompt = gate.prompt_regex();
+        let mut human = gate.state.lock().unwrap();
+        let mut window = rig.rx.inner.lock().unwrap();
+        human.line_quiet_override_for_test = Some(40 * MS);
+        assert_eq!(super::append_human_gate_segments_locked(
+            &mut human, &mut window, "\r\nroot@t:/# \r\nlog:", prompt.as_deref(), rig.epoch, 10 * MS, 12 * MS,
+        ), 3);
+        let quiet = human.line_quiet.as_ref().unwrap();
+        assert_eq!((quiet.first_at, quiet.last_rx_at), (12 * MS, 10 * MS));
+        assert_eq!(quiet.candidate.as_ref().unwrap().settled.as_ref().unwrap().published_at, 12 * MS);
+    }
+
+    /// E1：human 行與 pending 使用同一個實際 prompt 起點；單純 log 重畫不換身分。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn i415_e1_human_and_pending_share_redraw_identity() {
+        for (before, after) in [
+            ("\r\n", "root@t:/# \rlog\r\n"),
+            ("\r\nroot@t:/old# \r", "\x1b[2Kroot@t:/new# "),
+            ("\r\nroot@t:/old# \x1b[1G", "\x1b[2Kroot@t:/new# "),
+            ("\r\nroot@t:/old# \x1b[G", "\x1b[2Kroot@t:/new# \rlog\r\n"),
+            ("\r\n雜訊\r\n", "root@t:/# \rlog\r\n"),
+        ] {
+            let rig = Rig::new(4096);
+            rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
+            rig.human(b"less f\r");
+            rig.human(b"q");
+            let base = {
+                let window = rig.rx.inner.lock().unwrap();
+                window.trimmed + window.text.chars().count() as u64
+            };
+            rig.publish(&format!("{before}{after}"));
+            let expected = base + before.chars().count() as u64;
+            let gate = rig.rx.actor_dispatch_gate();
+            let human = gate.state.lock().unwrap();
+            for quiet in [&human.line_quiet, &human.pending_quiet] {
+                assert_eq!(quiet.as_ref().unwrap().candidate.as_ref().unwrap().prompt_start,
+                    expected, "before={before:?} after={after:?}");
+            }
+        }
+    }
+
+    /// V053-c9c2508-1：每個重畫範圍獨立判定；片段不能拼成 prompt，真正的新 prompt 才換身分。
+    #[test]
+    fn i415_e1_prompt_segment_uses_independent_redraw_ranges() {
+        let prompt = sw_proto::pyre::compile("(?m)^root@t:.*# ", sw_proto::pyre::PyFlags(0)).unwrap();
+        for home in ["\r", "\x1b[G", "\x1b[1G"] {
+            for prefix in ["", "root@t:/# q", "雜訊"] {
+                let rig = Rig::new(4096);
+                let base = rig.rx.inner.lock().unwrap().text.chars().count() as u64 + 2;
+                rig.publish(&format!("\r\n{prefix}{home}\x1b[2Kroot@{home}\x1b[2Kt:/# \r\n"));
+                {
+                    let window = rig.rx.inner.lock().unwrap();
+                    let found = super::prompt_segment(&window, base, &prompt);
+                    assert_eq!(found.map(|(start, _)| start),
+                        (prefix == "root@t:/# q").then_some(base), "home={home:?} prefix={prefix:?}");
+                    if let Some((_, text)) = found {
+                        assert!(!text.contains("t:/# \r\n"), "採用範圍不能包含後來的重畫");
+                        assert!(!text.contains("\x1b[2Kroot@"), "字面不能跨下一次重畫");
+                    }
+                }
+                let new_base = rig.rx.inner.lock().unwrap().text.chars().count() as u64;
+                rig.publish(&format!("{home}\x1b[2Kroot@t:/new# {home}\x1b[2Klog\r\n"));
+                let window = rig.rx.inner.lock().unwrap();
+                assert_eq!(super::prompt_segment(&window, new_base, &prompt).map(|(start, _)| start),
+                    Some(new_base + home.chars().count() as u64), "真的印出新 prompt 後，log 重畫不換身分");
+            }
+        }
+    }
+
+    /// E4：批次中途兩種仲裁皆結清，後綴直接走一次附加／修剪的閒置路徑。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn i415_e4_mid_batch_idle_appends_remainder_once() {
+        let rig = Rig::new(4096);
+        rig.rx.set_line_quiet_override_for_test(Some(0));
+        rig.human(b"sh job.sh\r");
+        let gate = rig.rx.actor_dispatch_gate();
+        let prompt = gate.prompt_regex();
+        let mut human = gate.state.lock().unwrap();
+        let mut window = rig.rx.inner.lock().unwrap();
+        let before = window.text.clone();
+        let batch = "\r\nroot@t:/# \r\nlog1\nlog2\nend";
+        assert_eq!(super::append_human_gate_segments_locked(
+            &mut human, &mut window, batch, prompt.as_deref(), rig.epoch, 10 * MS, 12 * MS,
+        ), 2, "結清後不再逐段仲裁後綴");
+        assert_eq!(human.human_lines, 0);
+        assert!(!human.pending_human);
+        assert_eq!(window.text, format!("{before}{batch}"));
+    }
+
+    /// D2：暫不可採用、只能 C 與 Q／C 三種資格切換，仍交出原 prompt 的半行資料。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn i415_d2_unavailable_keeps_prompt_identity() {
+        let rig = Rig::new(4096);
+        rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
+        rig.human(b"less f\r");
+        rig.human(b"q");
+        rig.publish("\r\nroot@t:/# ");
+        let first = rig.clock.mono_ns();
+        rig.advance(MS);
+        rig.publish("ec");
+        {
+            let gate = rig.rx.actor_dispatch_gate();
+            let human = gate.state.lock().unwrap();
+            let candidate = human.line_quiet.as_ref().unwrap().candidate.as_ref().unwrap();
+            assert_eq!(candidate.adoption, super::PromptAdoption::Unavailable);
+            assert_eq!(candidate.settled.as_ref().unwrap().published_at, first);
+        }
+        rig.advance(MS);
+        rig.publish("\r\nlog:");
+        let gate = rig.rx.actor_dispatch_gate();
+        let human = gate.state.lock().unwrap();
+        let candidate = human.line_quiet.as_ref().unwrap().candidate.as_ref().unwrap();
+        assert_eq!(candidate.adoption, super::PromptAdoption::CapOnly);
+        assert_eq!(candidate.settled.as_ref().unwrap().published_at, first);
+    }
+
     #[test]
     fn i264_pending_write_ctrl_c_prompt_before_completion() {
         let rig = Rig::new(4096);
@@ -10674,3 +11228,6 @@ mod issue264_half_line_tests {
         assert!(changed.is_empty(), "{} 格被舊回報改寫：\n{}", changed.len(), changed.join("\n"));
     }
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod cancellable_wait_tests;

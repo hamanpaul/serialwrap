@@ -21,6 +21,11 @@ LEASE_KEYS = ["interactive_owner", "human_attached", "human_active", "recovery_m
 ST_EXTRA_KEYS = ["suggested_profile", "hint", "matched_prompt", "rx_tail", "rx_bytes_last_10s"]
 
 
+# 只有 Rust 提供的方法（0.5.3：SC-42 issue 182、SC-43 issue 233）。Python 0.4.x 已凍結，與 Python 原始碼逐項對照時排除；
+# 契約本身的形狀檢查照樣涵蓋它們。
+RUST_ONLY_METHODS = frozenset({"daemon.reload", "event.test"})
+
+
 def _schema() -> dict[str, Any]:
     """載入 RPC 契約 schema JSON 檔案。"""
     schema_path = ROOT / "contracts" / "rpc_schema.json"
@@ -112,7 +117,8 @@ def _load_behavior_changes():
 @pytest.mark.memory_only
 def test_methods_equal_dispatch_plus_daemon_stop():
     """驗證 RPC 契約中的 x-methods 集合恰為 service._dispatch 處理的 method 加上 daemon.stop 與 daemon.handoff_stop。"""
-    assert set(_schema()["x-methods"]) == _dispatch_methods() | {"daemon.stop", "daemon.handoff_stop"}
+    assert not RUST_ONLY_METHODS & _dispatch_methods()
+    assert set(_schema()["x-methods"]) == _dispatch_methods() | {"daemon.stop", "daemon.handoff_stop"} | RUST_ONLY_METHODS
 
 
 @pytest.mark.core_portable
@@ -138,7 +144,8 @@ def test_rpc_schema_is_valid_draft2020():
 def test_blocking_flags_match_daemon():
     """驗證 x-methods 中標註 blocking 的方法與 daemon 端 BLOCKING_RPC_METHODS 完全一致。"""
     flagged = {m for m, v in _schema()["x-methods"].items() if v["blocking"]}
-    assert flagged == _literal_set("sw_core/daemon.py", "BLOCKING_RPC_METHODS")
+    assert flagged - RUST_ONLY_METHODS == _literal_set("sw_core/daemon.py", "BLOCKING_RPC_METHODS")
+    assert flagged & RUST_ONLY_METHODS == {"daemon.reload"}
 
 
 @pytest.mark.core_portable
@@ -637,6 +644,8 @@ def _dispatch_param_names() -> dict[str, set[str]]:
 def test_coercion_expression_matches_default_for_missing_and_none():
     """機械檢查（不執行產品碼）：x-coercion 對省略與 None 求值必須等於 default（且型別相同）。"""
     for m, spec in _schema()["x-methods"].items():
+        if m in RUST_ONLY_METHODS:
+            continue
         for k, p in spec.get("params", {}).items():
             assert "x-coercion" in p, (m, k)
             for value in (MISSING, None):
@@ -652,7 +661,7 @@ def test_params_names_match_dispatch_reads():
     schema = _schema()
     ast_names = _dispatch_param_names()
     for m, spec in schema["x-methods"].items():
-        if m in {"daemon.stop", "daemon.handoff_stop"}:
+        if m in {"daemon.stop", "daemon.handoff_stop"} | RUST_ONLY_METHODS:
             continue
         expected = set(spec.get("params", {}))
         for p in spec.get("params", {}).values():
@@ -729,7 +738,7 @@ def test_selector_chain_match_runtime():
     checked = 0
     for m, spec in _schema()["x-methods"].items():
         chain_spec = spec.get("selector_chain")
-        if chain_spec is None:
+        if chain_spec is None or m in RUST_ONLY_METHODS:
             continue
         checked += 1
         if chain_spec == "raw_selector":
@@ -819,7 +828,7 @@ def test_error_order_precedence():
     svc = _svc()
     schema = _schema()
     covered: set[str] = set()
-    multi = {m for m, s in schema["x-methods"].items() if len(s.get("error_order", [])) >= 2}
+    multi = {m for m, s in schema["x-methods"].items() if len(s.get("error_order", [])) >= 2} - RUST_ONLY_METHODS
     for m in sorted(multi):
         eo = schema["x-methods"][m]["error_order"]
         if eo[0] != "INVALID_ARGS":
