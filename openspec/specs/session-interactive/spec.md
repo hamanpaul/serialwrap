@@ -92,8 +92,9 @@
 
 ### Requirement: banner 與 login recovery lease 的共同屬性與 TX
 
-當 `allow_attached == True` 時，`interactive_open` SHALL 改用以下 gate 邏輯（在 `_lock` 內以原子方式執行）：
+當 `allow_attached == True` 時，`interactive_open` SHALL
 
+`session.state == "ATTACHED"` 且 `bridge.snapshot()["running"]` 與 `["serial_alive"]` 與 `["vtty_alive"]` 皆 True →
 banner／login 命中所授予的 lease 與 prompt 命中者相同（`recovery_mode=True`、`owner` 沿用 `--owner`，預設 `agent`、human lease stash/restore 行為一致）；差異僅在回應的 `boot_interrupt` / `login_required` 欄位（兩者互斥、additive，向後相容）。此 lease 的 TX 不受 #130 boot quiet window gate（human/lease TX 永不 gate），故 agent 可於倒數窗連打按鍵中斷 autoboot，或於 login lease 下用 `interactive-send` 打帳密。
 
 #### Scenario: banner 與 login lease 保持 recovery 屬性
@@ -129,6 +130,8 @@ banner／login 命中所授予的 lease 與 prompt 命中者相同（`recovery_m
 ### Requirement: recovery 開啟時原子 suspend 並建立 agent lease
 
 當 `interactive_open(allow_attached=True)` 在 ATTACHED + bootloader 命中下開 lease 時，若 `_refresh_interactive_locked(session)` 回非 None 且 owner 以 `"human:"` 開頭，daemon SHALL 採 **stash-and-restore** 機制——
+
+具體步驟（在 `_lock` 內以原子方式執行）：
 
 3. 呼叫 `bridge.suspend_interactive()`（與 self_test 共用機制）。
 4. 開出新的 agent recovery lease（`recovery_mode=True`、`suspended_human=True`）並置入 `self._interactive`、`session.interactive_session_id` 指向此 lease、`bridge.set_interactive_owner("agent")`。
