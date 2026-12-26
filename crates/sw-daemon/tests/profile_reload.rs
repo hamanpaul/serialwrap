@@ -366,16 +366,18 @@ impl sw_pal::traits::Clock for FreezeClock {
 fn l2_daemon_reload_preserves_console_lease_capture_then_only_clear_applies() {
     // daemon 與 PAL 替身放在隔離子行程；父測試前景等待，原有 RPC／世代／lease／capture 斷言全部保留。
     if std::env::var("SW_PROFILE_RELOAD_CHILD").as_deref() != Ok("1") {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        // 子行程也是測試執行檔：輸出要收下來，否則它的「test result」會混進主輸出，CI 的執行核對會當成重複執行。
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "l2_daemon_reload_preserves_console_lease_capture_then_only_clear_applies",
                 "--nocapture",
             ])
             .env("SW_PROFILE_RELOAD_CHILD", "1")
-            .status()
+            .output()
             .expect("啟動隔離 daemon 測試子行程");
-        assert!(status.success(), "daemon 測試子行程失敗：{status:?}");
+        assert!(output.status.success(), "daemon 測試子行程失敗：{:?}\n{}\n{}", output.status,
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         return;
     }
 
