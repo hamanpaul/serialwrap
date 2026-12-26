@@ -143,6 +143,10 @@ pub trait ConsoleTransportFactory: Send + Sync {
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
         None
     }
+    /// X15：只供 RX 的快速查詢；事件監看退回時回未知，避免加快全機掃描。
+    fn rx_held_slave_paths(&self) -> Option<HashSet<String>> {
+        self.held_slave_paths()
+    }
     /// 計畫 C1：console 持有者掃描事件開關的累計數字（診斷與測試）；沒有掛開關（CLI、Windows、替身）為 `None`。
     fn scan_gate_stats(&self) -> Option<scan_gate::GateStats> {
         None
@@ -249,6 +253,10 @@ impl ConsoleTransportFactory for GatedConsoleFactory {
     /// （內層的 `held_slave_paths`）。
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
         self.gate.held_with(&|| self.inner.held_slave_paths())
+    }
+
+    fn rx_held_slave_paths(&self) -> Option<HashSet<String>> {
+        self.gate.held_for_rx(&|| self.inner.held_slave_paths())
     }
 
     fn scan_gate_stats(&self) -> Option<scan_gate::GateStats> {

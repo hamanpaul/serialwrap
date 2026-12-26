@@ -137,6 +137,8 @@ C6_NATIVE_DIR="$TMPDIR/pipeline" C6_TRACE_WORKERS=1 python3 scripts/rust/c6_trac
 
 配置計數涵蓋區段內所有工作執行緒的 `alloc`、`alloc_zeroed`、`realloc` 請求，排除協調執行緒；包含替身與靜止判定的工作執行緒成本。syscall 的 `C6_SYSCALLS` 為所有受追蹤執行緒加總（包含協調端），`C6_SYSCALL_WORKERS` 另按 Linux 執行緒名稱列出 reader／actor／hub，避免把測試協調成本誤認為產品成本。futex 依操作碼拆分；`hub_wakes` 為正式 HubTap 的呼叫次數，`condvar_notifies` 為正式 RX 視窗通知次數。`trim_scanned` 只計截斷維護的掃描，不代表 regex／prompt 比對的掃描。配置與 syscall 都包含同步、替身及觀測成本，應以同一測試台比較起點／候選，不可視為原生 UART 的絕對成本。
 
+C6 收尾（X14～X17）：hub 空閒時第一塊 RX 立即喚醒；處理後開啟 50 ms 尾端合併視窗，到期沒有新 RX 就關閉，沒有 RX 不額外排定 50 ms 週期。關窗與入列共用排序鎖。快速 holder 查詢僅在處理 RX 時執行、每 50 ms 最多一次；事件開關退回時視為有人，逐塊喚醒，實際掃描仍由既有 3 秒 peer scan 負責。控制前後共用每輪 64 塊 RX 配額，未達界線的控制保留於隊首；`hub_batches` 只有當輪確實處理 RX 才增加。`console_hub` 的 `c6_x14`、`c6_x15`、`c6_x17` 與 `c6_batch` 回歸以假時鐘及交握驗證這些條件。
+
 tracer 會交付受測程式的訊號（含 SIGTRAP），明確拒絕缺段、巢狀、多段與未結束標記；Python `-O` 不會停用這些檢查。受測程式失敗時保留其退出碼，資料不能當作通過證據。
 
 X2 的查詢預算由獨立 `x2_append_file_status_query_budget` 斷言驗證；保留全部即時觀測的現況會失敗，不能用刪檔重建相容性測試通過取代成本上限。X4 另有原始碼守門；只把 `trim_to_limit` 的快取讀取還原成 `self.text.chars().count()`，該守門就必須失敗。

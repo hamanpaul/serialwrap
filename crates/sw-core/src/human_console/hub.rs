@@ -7,9 +7,10 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
+use std::num::NonZeroU64;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -40,8 +41,9 @@ pub use crate::mailbox::DataSender;
 const SERIAL_READ_CHUNK: usize = 8192;
 /// `HubStatus.warnings` 保留筆數。
 const HUB_WARNINGS_MAX: usize = 256;
+/// X14：處理 RX 後的尾端合併視窗；空閒時不安排此期限。
+const RX_WINDOW: Duration = Duration::from_millis(50);
 /// `mux.wait` 錯誤後的退避（`uart_io.py:1386-1390`，parity-amendments #37）。
-const RX_POLL: Duration = Duration::from_millis(50);
 const MUX_ERROR_BACKOFF: Duration = Duration::from_millis(20);
 
 /// actor→hub 控制命令（bounded `CONSOLE_HUB_CTRL_QUEUE`）。
@@ -108,13 +110,20 @@ pub struct HubCritical {
     pub input_barrier: Option<u64>,
 }
 
+/// RX 入列、控制界線與視窗關閉共用鎖，避免 reader 在關窗交界漏喚醒。
+#[derive(Default)]
+struct RxOrder { produced: u64, batching: bool }
+
 /// hub 對外可讀的狀態。
 pub struct HubStatus {
     /// X11：未知 holder 或 grace 內保守地立即喚醒。
     rx_immediate: AtomicBool,
-    rx_order: Mutex<u64>,
+    rx_order: Mutex<RxOrder>,
     #[cfg(feature = "test-fakes")]
     pub c6_rx_batches: AtomicU64,
+    /// X17：單輪實際處理的 RX 塊數上限。
+    #[cfg(feature = "test-fakes")]
+    pub c6_max_rx_batch: AtomicU64,
     /// C6：正式 reader 向 hub 發出的喚醒次數。
     #[cfg(feature = "test-fakes")]
     pub c6_rx_wakes: AtomicU64,
@@ -175,12 +184,20 @@ impl Default for HubStatus {
 }
 
 impl HubStatus {
+    // 排序鎖的中毒處理由各條 RX／控制路徑共用，避免在執行檔重複展開。
+    #[inline(never)]
+    fn lock_rx_order(&self) -> MutexGuard<'_, RxOrder> {
+        self.rx_order.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn new() -> HubStatus {
         HubStatus {
             rx_immediate: AtomicBool::new(true),
-            rx_order: Mutex::new(0),
+            rx_order: Mutex::new(RxOrder::default()),
             #[cfg(feature = "test-fakes")]
             c6_rx_batches: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            c6_max_rx_batch: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             c6_rx_wakes: AtomicU64::new(0),
             endpoint: Mutex::new(None),
@@ -254,8 +271,8 @@ pub struct HubCmdSender {
 }
 impl HubCmdSender {
     pub fn try_send(&self, cmd: HubCmd) -> Result<(), TrySendError<HubCmd>> {
-        let rx_before = self.status.rx_order.lock().unwrap_or_else(|e| e.into_inner());
-        self.tx.try_send(QueuedCmd { cmd, rx_before: *rx_before }).map_err(|e| match e {
+        let rx_before = self.status.lock_rx_order();
+        self.tx.try_send(QueuedCmd { cmd, rx_before: rx_before.produced }).map_err(|e| match e {
             TrySendError::Full(q) => TrySendError::Full(q.cmd),
             TrySendError::Disconnected(q) => TrySendError::Disconnected(q.cmd),
         })
@@ -379,15 +396,21 @@ impl HubTap {
     #[inline(never)]
     pub fn push(&self, bytes: &[u8], warning_sink: &dyn Fn(&str)) -> bool {
         // 成功入列與界線發布不可被控制訊息穿插；失敗不消耗序號。
-        let mut order = self.status.rx_order.lock().unwrap_or_else(|e| e.into_inner());
+        let mut order = self.status.lock_rx_order();
         let sent = self.rx.try_send(Arc::from(bytes));
-        if sent.is_ok() { *order += 1; }
+        let wake = if sent.is_ok() {
+            order.produced += 1;
+            let wake = self.status.rx_immediate.load(Ordering::Acquire) || !order.batching
+                || self.rx.len() == CONSOLE_HUB_LOOP_QUOTA;
+            order.batching = true;
+            wake
+        } else { false };
         drop(order);
         match sent {
             Ok(()) => {
                 self.status.rx_full.store(false, Ordering::Release);
                 // 佇列接近 quota 時提早喚醒，避免全速 RX 因合併而額外溢位。
-                if self.status.rx_immediate.load(Ordering::Acquire) || self.rx.len() >= CONSOLE_HUB_LOOP_QUOTA {
+                if wake {
                     #[cfg(feature = "test-fakes")]
                     self.status.c6_rx_wakes.fetch_add(1, Ordering::Relaxed);
                     self.waker.wake();
@@ -469,7 +492,10 @@ pub fn spawn_hub_with(
         pending: VecDeque::new(),
         pending_full_warned: false,
         next_scan: now.saturating_add(secs_ns(HUMAN_PEER_GRACE_S)),
-        next_rx_poll: now,
+        next_holder_check: now,
+        rx_deadline: None,
+        deferred_cmd: None,
+        continue_rx: false,
         rx_holders: None,
         rx_consumed: 0,
         stream_lifetime: 1 << 40,
@@ -554,7 +580,11 @@ struct Hub {
     pending: VecDeque<Pending>,
     pending_full_warned: bool,
     next_scan: Mono,
-    next_rx_poll: Mono,
+    next_holder_check: Mono,
+    // 視窗期限至少為 50 ms；非零表示讓無期限狀態不另占一個 Mono 欄位。
+    rx_deadline: Option<NonZeroU64>,
+    deferred_cmd: Option<QueuedCmd>,
+    continue_rx: bool,
     rx_holders: Option<HashSet<String>>,
     rx_consumed: u64,
     stream_lifetime: u64,
@@ -599,8 +629,7 @@ impl Hub {
             }
             // (b)
             let now = self.clock.mono_ns();
-            self.refresh_rx_holders(now);
-            let to_rx_poll = Duration::from_nanos(self.next_rx_poll.saturating_sub(now));
+            let to_rx = self.rx_wait(now);
             let to_scan = Duration::from_nanos(self.next_scan.saturating_sub(now));
             let idle = if self.pending.is_empty() {
                 Duration::from_millis(200)
@@ -613,7 +642,7 @@ impl Hub {
                 // 測試決定性（二）：10 ms 重試睡眠也是停放點（喚醒條件同 mux 等待）。
                 #[cfg(feature = "test-fakes")]
                 let settle_park = sw_pal::fakes::settle::park(self.settle_spec("hub pending 滿載重試"));
-                std::thread::sleep(to_scan.min(to_rx_poll).min(Duration::from_millis(10)));
+                std::thread::sleep(to_scan.min(to_rx).min(Duration::from_millis(10)));
                 #[cfg(feature = "test-fakes")]
                 drop(settle_park);
                 if self.process_critical() {
@@ -631,9 +660,9 @@ impl Hub {
             #[cfg(feature = "test-fakes")]
             let settle_hint = sw_pal::fakes::settle::hint(self.settle_spec("hub 附加條件"));
             // close-all 後已無目的地時沿用等待步調，不為剩餘 RX 連續空轉。
-            let waited = self.mux.wait(if !self.clients.is_empty() && self.rx_rx.len() >= CONSOLE_HUB_LOOP_QUOTA {
+            let waited = self.mux.wait(if self.deferred_cmd.is_some() || !self.cmd_rx.is_empty() || self.continue_rx {
                 Duration::ZERO
-            } else { to_scan.min(idle).min(to_rx_poll) });
+            } else { to_scan.min(idle).min(to_rx) });
             #[cfg(feature = "test-fakes")]
             drop(settle_hint);
             let events = match waited {
@@ -674,36 +703,68 @@ impl Hub {
         self.status.exited.store(true, Ordering::Release);
     }
 
+    /// 關窗與 reader 入列共用 rx_order：先入列者由到期輪處理，後入列者自己喚醒。
+    fn rx_wait(&mut self, now: Mono) -> Duration {
+        if self.rx_deadline.is_some_and(|at| now >= at.get()) {
+            let mut order = self.status.lock_rx_order();
+            if self.rx_rx.is_empty() {
+                self.rx_deadline = None;
+                order.batching = false;
+            }
+        }
+        self.rx_deadline.map_or(Duration::MAX, |at| Duration::from_nanos(at.get().saturating_sub(now)))
+    }
+
     fn process_queues(&mut self) {
-        self.note_rx_batch();
+        let before = self.rx_consumed;
+        let mut rx_left = CONSOLE_HUB_LOOP_QUOTA;
         for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
-            let Ok(queued) = self.cmd_rx.try_recv() else { break; };
-            // 僅交付這筆控制成功入列之前的 RX；較晚到的 RX 留給其後的控制或本輪 quota。
-            while self.rx_consumed < queued.rx_before {
+            let Some(queued) = self.deferred_cmd.take().or_else(|| self.cmd_rx.try_recv().ok()) else { break; };
+            // 前後共用配額；界線未到時保留隊首控制，先讓可寫 ring 排空。
+            while self.rx_consumed < queued.rx_before && rx_left > 0 {
                 let Ok(chunk) = self.rx_rx.try_recv() else { break; };
-                self.rx_consumed += 1;
-                self.fanout(&chunk);
+                self.consume_rx(&chunk);
+                rx_left -= 1;
+            }
+            if self.rx_consumed < queued.rx_before {
+                self.deferred_cmd = Some(queued);
+                break;
             }
             self.process_cmd(queued.cmd);
         }
-        for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
+        while rx_left > 0 && self.deferred_cmd.is_none() {
             let next = {
-                let _order = self.status.rx_order.lock().unwrap_or_else(|e| e.into_inner());
-                // 控制若已入列，就不能讓其後的 RX 越過它（含 quota 用盡與並發入列）。
+                let _order = self.status.lock_rx_order();
                 if !self.cmd_rx.is_empty() { break; }
                 self.rx_rx.try_recv()
             };
             match next {
-                Ok(chunk) => { self.rx_consumed += 1; self.fanout(&chunk); }
+                Ok(chunk) => { self.consume_rx(&chunk); rx_left -= 1; }
                 Err(_) => break,
+            }
+        }
+        self.continue_rx = rx_left == 0 && !self.rx_rx.is_empty() && !self.clients.is_empty();
+        if self.rx_consumed != before {
+            self.rx_deadline = NonZeroU64::new(self.clock.mono_ns().saturating_add(RX_WINDOW.as_nanos() as u64));
+            #[cfg(feature = "test-fakes")]
+            {
+                self.status.c6_rx_batches.fetch_add(1, Ordering::Relaxed);
+                self.status.c6_max_rx_batch.fetch_max(self.rx_consumed - before, Ordering::Relaxed);
             }
         }
     }
 
+    fn consume_rx(&mut self, chunk: &[u8]) {
+        self.refresh_rx_holders(self.clock.mono_ns());
+        self.rx_consumed += 1;
+        self.fanout(chunk);
+    }
+
     fn refresh_rx_holders(&mut self, now: Mono) {
-        if now >= self.next_rx_poll {
-            self.rx_holders = self.factory.held_slave_paths();
-            self.next_rx_poll = now.saturating_add(RX_POLL.as_nanos() as u64);
+        if now >= self.next_holder_check {
+            self.rx_holders = if self.clients.is_empty() { Some(HashSet::new()) }
+                else { self.factory.rx_held_slave_paths() };
+            self.next_holder_check = now.saturating_add(RX_WINDOW.as_nanos() as u64);
         }
         let immediate = self.rx_holders.as_ref().is_none_or(|held| {
             self.clients.values().any(|c| c.kind != ConsoleTransportKind::Pty
@@ -711,13 +772,6 @@ impl Hub {
                 || c.pty_path.as_ref().is_none_or(|p| held.contains(p)))
         });
         self.status.rx_immediate.store(immediate, Ordering::Release);
-    }
-
-    fn note_rx_batch(&self) {
-        #[cfg(feature = "test-fakes")]
-        if !self.rx_rx.is_empty() {
-            self.status.c6_rx_batches.fetch_add(1, Ordering::Relaxed);
-        }
     }
 
     fn take_critical_shutdown(&self) -> bool {
@@ -738,8 +792,9 @@ impl Hub {
         let critical = Arc::clone(&self.critical);
         let status = Arc::clone(&self.status);
         let waker = Arc::clone(&self.settle_waker);
+        let continue_queues = self.deferred_cmd.is_some() || self.continue_rx;
         sw_pal::fakes::settle::ParkSpec::new(what)
-            .wake_at(self.next_scan.min(self.next_rx_poll))
+            .wake_at(self.next_scan.min(self.rx_deadline.map_or(u64::MAX, NonZeroU64::get)))
             .pending(move || {
                 let flushable = match front {
                     Some(true) => !data.is_full(),
@@ -754,7 +809,7 @@ impl Hub {
                         || c.shutdown
                         || c.input_barrier.is_some()
                 });
-                !cmd.is_empty() || (!rx.is_empty() && (status.rx_immediate.load(Ordering::Acquire)
+                continue_queues || !cmd.is_empty() || (!rx.is_empty() && (status.rx_immediate.load(Ordering::Acquire)
                     || rx.len() >= CONSOLE_HUB_LOOP_QUOTA)) || flushable || critical
             })
             .poke(move || waker.wake())

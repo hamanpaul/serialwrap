@@ -652,6 +652,13 @@ impl ConsoleTransportFactory for FakeConsoleFactory {
         }
     }
 
+    fn rx_held_slave_paths(&self) -> Option<HashSet<String>> {
+        match self.fake_gate() {
+            Some(gate) => gate.gate.held_for_rx(&|| self.scan_held()),
+            None => self.scan_held(),
+        }
+    }
+
     fn new_mux(&self) -> PalResult<Box<dyn ConsoleMux>> {
         Ok(Box::new(FakeConsoleMux {
             entries: BTreeMap::new(),

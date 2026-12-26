@@ -637,8 +637,10 @@ fn c6_x11_no_holder_batches_and_holder_transition_preserves_order() {
     t.advance(Duration::from_secs(4)); // 超過既有 grace；Display 清空時點不改。
     t.settle();
     let before = t.status().c6_rx_wakes.load(Ordering::Relaxed);
-    assert!(t.reader_push(b"first")); assert!(t.reader_push(b"last"));
-    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before, "X11：無 holder 不逐塊喚醒");
+    assert!(t.reader_push(b"first")); c6_wait(&t);
+    assert_eq!(c.written(), b"first", "X14 取代 X11：前緣立即交付");
+    assert!(t.reader_push(b"last"));
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before + 1, "X14：前緣喚醒一次，視窗內後續塊合併");
     // 不靠後續 RX：50 ms 的期限本身足以送出最後一段。
     t.clock.advance_now(Duration::from_millis(50));
     t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
@@ -679,7 +681,9 @@ fn c6_x11_grace_control_and_close_keep_existing_rules() {
     t.hub.out(c.client_id(), OutItem::Control(b"control".to_vec()));
     t.settle();
     assert_eq!(c.written(), b"gracependingcontrol", "X11：控制訊息前送完累積 RX");
-    assert!(t.reader_push(b"discard")); t.hub.close_all(); t.settle();
+    // 固定 close-all 先於下一輪消費 RX，避免排程較快時先交付 discard。
+    t.stall();
+    assert!(t.reader_push(b"discard")); t.hub.close_all(); t.unstall(); t.settle();
     assert_eq!(c.written(), b"gracependingcontrol", "X11：close-all 依既有規則丟棄");
 }
 
@@ -833,6 +837,7 @@ fn c6_x17_telnet_129_iac_chunks_and_controls_share_quota_and_fifo() {
     let cid = connected_cid(&t);
     let mut expected = TELNET_GREETING.to_vec();
     for round in 0..3u8 {
+        let batches = t.status().c6_rx_batches.load(Ordering::Relaxed);
         t.stall();
         for _ in 0..129 {
             assert!(t.reader_push(&[0xff; 4096]));
@@ -846,6 +851,8 @@ fn c6_x17_telnet_129_iac_chunks_and_controls_share_quota_and_fifo() {
         assert!(t.reader_push(b"after")); expected.extend_from_slice(b"after");
         t.hub.out(cid.clone(), OutItem::Control(b"end".to_vec())); expected.extend_from_slice(b"end");
         t.unstall(); t.settle();
+        assert_eq!(t.status().c6_rx_batches.load(Ordering::Relaxed) - batches, 3, "X17：130 塊共用每輪 64 塊配額");
+        assert!(t.status().c6_max_rx_batch.load(Ordering::Relaxed) <= 64, "X17：任何單輪均不超過 64 塊");
         assert_eq!(c.written().len(), expected.len(), "X17：可寫 Telnet 不得因單輪溢位掉資料");
         assert_eq!(c.written(), expected, "X17：完整逸出位元組與控制輸出逐輪 FIFO");
         assert_eq!(t.status().ring_dropped.lock().unwrap().get(&cid).copied().unwrap_or(0), 0);

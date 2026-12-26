@@ -292,11 +292,23 @@ impl ScanGate {
     /// 再讀會吃掉事件，使已關閉的 vtty 一直被當成持有）。退回狀態下每次都掃（0.5.2 行為）；恢復在掃描之後嘗試，恢復後
     /// 先標為未穩定，讓之後的查詢補掃到穩定。
     pub fn held_with(&self, scan: &dyn Fn() -> Option<HashSet<String>>) -> Option<HashSet<String>> {
+        self.held_with_policy(scan, true)
+    }
+
+    /// X15：快速 RX 查詢遇到退回狀態即視為未知，掃描與恢復留給原有 3 秒查詢。
+    pub fn held_for_rx(&self, scan: &dyn Fn() -> Option<HashSet<String>>) -> Option<HashSet<String>> {
+        self.held_with_policy(scan, false)
+    }
+
+    // 一般查詢與 RX 快速查詢共用掃描流程，避免將整段恢復／穩定判斷各自展開。
+    #[inline(never)]
+    fn held_with_policy(&self, scan: &dyn Fn() -> Option<HashSet<String>>, allow_fallback: bool) -> Option<HashSet<String>> {
         let (now, backstop_only) = {
             let mut guard = self.lock();
             let st: &mut State = &mut guard;
             self.ensure_source(st);
             self.drain(st);
+            if !allow_fallback && st.fallback.is_some() { return None; }
             // 掃描開始時間：鎖內、讀乾事件之後（時間戳規則）。
             let now = (self.now)();
             let backstop_due = st
