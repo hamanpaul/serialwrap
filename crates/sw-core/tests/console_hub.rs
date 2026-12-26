@@ -643,6 +643,11 @@ fn c6_x11_no_holder_batches_and_holder_transition_preserves_order() {
     t.clock.advance_now(Duration::from_millis(50));
     t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
     assert_eq!(c.written(), b"firstlast");
+    assert!(t.reader_push(b"opening"));
+    t.fake.set_held(Some(["/fake/pts/0".to_string()].into_iter().collect()));
+    t.clock.advance_now(Duration::from_millis(50));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    assert_eq!(c.written(), b"firstlastopening", "X11：剛開啟的 holder 在期限內收到累積內容");
     // 掃描未知保守視為有人；下一個 50 ms 內切回逐塊。
     t.fake.set_held(None);
     t.clock.advance_now(Duration::from_millis(50));
@@ -650,7 +655,14 @@ fn c6_x11_no_holder_batches_and_holder_transition_preserves_order() {
     let before = t.status().c6_rx_wakes.load(Ordering::Relaxed);
     assert!(t.reader_push(b"open"));
     assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before + 1);
-    t.settle(); assert_eq!(c.written(), b"firstlastopen");
+    t.settle(); assert_eq!(c.written(), b"firstlastopeningopen");
+    t.fake.set_held(Some(["/fake/pts/0".to_string()].into_iter().collect()));
+    t.clock.advance_now(Duration::from_millis(50));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    let before = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"held"));
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before + 1, "X11：已知 holder 逐塊喚醒");
+    t.settle(); assert_eq!(c.written(), b"firstlastopeningopenheld");
 }
 
 #[test]
@@ -663,9 +675,23 @@ fn c6_x11_grace_control_and_close_keep_existing_rules() {
     assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before + 1, "X11：grace 內立即喚醒");
     t.settle(); t.advance(Duration::from_secs(4)); t.settle();
     assert!(t.reader_push(b"pending"));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
     t.hub.out(c.client_id(), OutItem::Control(b"control".to_vec()));
     t.settle();
-    assert_eq!(c.written(), b"gracecontrolpending", "X11：維持既有 cmd 先於 RX 的順序");
+    assert_eq!(c.written(), b"gracependingcontrol", "X11：控制訊息前送完累積 RX");
     assert!(t.reader_push(b"discard")); t.hub.close_all(); t.settle();
-    assert_eq!(c.written(), b"gracecontrolpending", "X11：close-all 依既有規則丟棄");
+    assert_eq!(c.written(), b"gracependingcontrol", "X11：close-all 依既有規則丟棄");
+}
+
+#[test]
+fn c6_x11_adopt_does_not_replay_accumulated_rx_to_new_client() {
+    let t = HubHarness::pty("COM0");
+    let old = t.adopt_pty_with(FakeIo::unbounded());
+    t.fake.set_held(Some(Default::default())); t.settle();
+    t.advance(Duration::from_secs(4)); t.settle();
+    assert!(t.reader_push(b"before-adopt"));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    let new = t.adopt_pty_with(FakeIo::unbounded()); t.settle();
+    assert_eq!(old.written(), b"before-adopt");
+    assert!(new.written().is_empty(), "X11：新 client 不重複回放先前 RX");
 }
