@@ -1244,6 +1244,37 @@ pub trait ReaperCallback: Send + Sync + 'static {
     fn handle_worker_stopped(&self, receipt: WorkerStoppedReceipt);
 }
 
+/// I3：保底醒來時判斷是否有已可推進、卻沒有喚醒的工作。
+fn reaper_wait_overdue(
+    commands: &Receiver<ReaperCmd>,
+    events: &ControlReceiver,
+    stopped: &AtomicBool,
+    _allow_exit: &AtomicBool,
+    stopping: bool,
+    _pending_receipts: usize,
+) -> bool {
+    !commands.is_empty() || !events.is_empty() || stopped.load(Ordering::Acquire) && !stopping
+}
+
+#[cfg(test)]
+mod idle_wait_tests {
+    use super::*;
+
+    #[test]
+    fn i3_reaper_exit_permission_without_notification_is_counted() {
+        let (_command_tx, commands) = crossbeam_channel::unbounded();
+        let (_event_tx, events) = crate::mailbox::control_channel_unbounded();
+        let stopped = AtomicBool::new(true);
+        let allow_exit = AtomicBool::new(false);
+        let missed = sw_pal::clock::MissedWakeCounter::default();
+        assert_eq!(missed.record(reaper_wait_overdue(&commands, &events, &stopped, &allow_exit, true, 0)), None);
+        // 模擬已停放在 drain 模式、允許退出的通知遺失；沒有回條欠帳時已可退出。
+        allow_exit.store(true, Ordering::Release);
+        assert_eq!(missed.record(reaper_wait_overdue(&commands, &events, &stopped, &allow_exit, true, 1)), None);
+        assert_eq!(missed.record(reaper_wait_overdue(&commands, &events, &stopped, &allow_exit, true, 0)), Some(1));
+    }
+}
+
 /// 回收者執行緒：專職消費 DrainDataBarrier 與 WorkerStopped。
 pub struct ReaperThread {
     stopped: Arc<AtomicBool>,
@@ -1370,9 +1401,10 @@ impl ReaperThread {
                             }
                         }
                         recv(safety) -> _ => {
-                            if let Some(count) = missed.record(!reaper_cmd_rx.is_empty()
-                                || !reaper_event_rx.is_empty()
-                                || thread_stopped.load(Ordering::Acquire) && !stopping)
+                            if let Some(count) = missed.record(reaper_wait_overdue(
+                                &reaper_cmd_rx, &reaper_event_rx, &thread_stopped, &thread_allow_exit,
+                                stopping, pending_receipts,
+                            ))
                             {
                                 crate::daemon_log::line(crate::daemon_log::Level::Warning,
                                     &format!("reaper 保底發現漏喚醒，累計 {count} 次"));

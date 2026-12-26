@@ -145,7 +145,6 @@ const PLACEHOLDER_ATTACH_TIMEOUT: Duration = Duration::from_secs(60);
 const DETECT_PROBE: Duration = Duration::from_secs(3);
 /// 既有 attach op 取消後的等待上限（Python `bind_session` 的 `DRAIN_TIMEOUT_MS / 1000`，#26）。
 const ATTACH_OP_WAIT: Duration = Duration::from_millis(DRAIN_TIMEOUT_MS);
-/// manager thread 單次等待事件的上限（期間持有事件處理鎖）。
 /// 偵測 PROBE 的 WAL com。
 const PROBE_COM: &str = "PROBE";
 
@@ -8961,7 +8960,7 @@ impl SessionManager {
                     #[cfg(feature = "test-fakes")]
                     drop(settle_park);
                     if ready.is_none() {
-                        if let Some(count) = missed.record(!watcher_rx.is_empty() || !note_rx.is_empty()) {
+                        if let Some(count) = missed.record(manager_wait_overdue(&watcher_rx, &note_rx, &shared.closed)) {
                             shared.warn(format!("session-manager 保底發現漏喚醒，累計 {count} 次"));
                         }
                     }
@@ -12374,6 +12373,32 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn set_adopt_after_claim_hook_for_test(&self, sid: &str, hook: Box<dyn FnOnce() + Send>) {
         *lock(&self.shared.adopt_after_claim_hook) = Some((sid.to_string(), hook));
+    }
+}
+
+/// I3：保底醒來時的工作判斷；此函式不發通知，也不改變任何關閉預算。
+fn manager_wait_overdue(
+    watcher: &Receiver<WatcherEvent>,
+    notes: &Receiver<ManagerNote>,
+    _closed: &AtomicBool,
+) -> bool {
+    !watcher.is_empty() || !notes.is_empty()
+}
+
+#[cfg(test)]
+mod idle_wait_tests {
+    use super::*;
+
+    #[test]
+    fn i3_closed_manager_without_notification_is_counted() {
+        let (_watcher_tx, watcher) = crossbeam_channel::unbounded();
+        let (_note_tx, notes) = crossbeam_channel::unbounded();
+        let closed = AtomicBool::new(false);
+        let missed = sw_pal::clock::MissedWakeCounter::default();
+        assert_eq!(missed.record(manager_wait_overdue(&watcher, &notes, &closed)), None);
+        // 模擬漏發停止通知：只有旗標變動，兩個工作佇列仍為空。
+        closed.store(true, Ordering::SeqCst);
+        assert_eq!(missed.record(manager_wait_overdue(&watcher, &notes, &closed)), Some(1));
     }
 }
 
