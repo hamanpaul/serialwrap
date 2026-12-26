@@ -95,15 +95,14 @@ impl Watch {
     }
 }
 
-/// J15：父目錄、別名及 `..` 交由核心解析；父目錄缺少時只退到最近存在的上層。
+/// J15：父目錄、別名及 `..` 交由核心解析；祖先也納入，才能察覺整層替換。
 fn collect_parents(path: &Path, dirs: &mut BTreeSet<PathBuf>) {
     let mut item = path.to_path_buf();
     for _ in 0..40 {
         let parent = item.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        let resolved = parent.ancestors().find_map(|p| std::fs::canonicalize(
+        for dir in parent.ancestors().filter_map(|p| std::fs::canonicalize(
             if p.as_os_str().is_empty() { Path::new(".") } else { p }
-        ).ok().filter(|p| p.is_dir()));
-        if let Some(dir) = resolved { dirs.insert(dir); }
+        ).ok().filter(|p| p.is_dir())) { dirs.extend(dir.ancestors().map(Path::to_path_buf)); }
         let Ok(parent) = std::fs::canonicalize(parent) else { break; };
         let Some(name) = item.file_name() else { break; };
         let Ok(link) = std::fs::read_link(parent.join(name)) else { break; };
