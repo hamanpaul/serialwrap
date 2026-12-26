@@ -8946,10 +8946,10 @@ impl SessionManager {
                     sel.recv(&pump_stopped);
                     #[cfg(feature = "test-fakes")]
                     let settle_park = {
-                        let (watcher, note) = (watcher_rx.clone(), note_rx.clone());
+                        let (watcher, note, stopped) = (watcher_rx.clone(), note_rx.clone(), pump_stopped.clone());
                         sw_pal::fakes::settle::park(
                             sw_pal::fakes::settle::ParkSpec::new("session-manager 等事件")
-                                .pending(move || !watcher.is_empty() || !note.is_empty()),
+                                .pending(move || !watcher.is_empty() || !note.is_empty() || !stopped.is_empty()),
                         )
                     };
                     #[cfg(feature = "test-fakes")]
@@ -8971,6 +8971,8 @@ impl SessionManager {
                         drain_events(&shared, &watcher_rx, &note_rx)
                     };
                 }
+                #[cfg(feature = "test-fakes")]
+                shared.clock.observe_idle_wait("session-manager-stopped", None);
             });
         mgr
     }
@@ -10964,6 +10966,13 @@ impl SessionManager {
     pub fn watcher_sender(&self) -> Sender<WatcherEvent> {
         self.watcher_tx.clone()
     }
+
+    /// C5：直接測 manager note 的事件喚醒，不經同步 pump 代為處理。
+    #[cfg(feature = "test-fakes")]
+    pub fn note_sender_for_test(&self) -> Sender<ManagerNote> {
+        self.shared.note_tx.clone()
+    }
+
 
     /// 只供測試（test-fakes）：之後的偵測 PROBE 以凍結的 Fence 送出（驗證 PROBE TX 經 Fence：零 TX）。
     #[cfg(feature = "test-fakes")]

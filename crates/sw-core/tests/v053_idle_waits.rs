@@ -45,7 +45,7 @@ struct ReaperEvents { waits: Sender<Option<Duration>>, commands: Sender<()> }
 impl ReaperCallback for ReaperEvents {
     fn observe_idle_wait(&self, timeout: Option<Duration>) { self.waits.send(timeout).unwrap(); }
     fn handle_cmd(&self, _: ReaperCmd, _: &ControlSender) -> usize { self.commands.send(()).unwrap(); 0 }
-    fn handle_worker_stopped(&self, _: WorkerStoppedReceipt) {}
+    fn handle_worker_stopped(&self, _: WorkerStoppedReceipt) { self.commands.send(()).unwrap(); }
 }
 
 #[test]
@@ -70,6 +70,14 @@ fn i2_i4_i5_i6_reaper_wait_command_receipt_and_stop() {
     assert_eq!(ack.recv_timeout(GUARD), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
     assert!(expired.load(Ordering::Acquire));
     assert!(t.elapsed() <= LATENCY, "I5：收件喚醒過慢");
+    recv(&waits);
+    let t = Instant::now();
+    events.send(ControlEvent::WorkerStopped(WorkerStoppedReceipt {
+        epoch: 1, stop_id: sw_core::drain::StopId(0), ledger: Default::default(),
+        unrecorded: vec![], wal_error: None, handle_closed: true, close_error: None,
+    })).unwrap();
+    recv(&done);
+    assert!(t.elapsed() <= LATENCY, "I5：WorkerStopped 喚醒過慢");
     recv(&waits);
     let (stopped, stopped_rx) = bounded(1);
     let t = Instant::now();
@@ -103,6 +111,10 @@ fn i2_i4_i5_i6_i7_matcher_empty_rules_add_feed_and_stop() {
 fn i2_i4_i5_i6_endpoint_waits_for_io_or_shutdown() {
     let rig = Arc::new(support::flash_rig::FlashRig::posix_fake());
     assert_eq!(rig.next_endpoint_wait(), None, "I2／I4：端點不得輪詢");
+    let t = Instant::now();
+    rig.flasher_write(b"x");
+    assert!(rig.next_endpoint_read().duration_since(t) <= LATENCY, "I5：flasher 寫入未喚醒端點");
+    assert_eq!(rig.next_endpoint_wait(), None);
     let (stopped, done) = bounded(1);
     let owned = rig.clone();
     let t = Instant::now();
@@ -117,4 +129,29 @@ fn i8_windows_endpoint_remains_absent() {
     let rig = support::flash_rig::FlashRig::windows_fake();
     assert!(!rig.endpoint_started());
     assert_eq!(rig.pty_creates(), 0);
+}
+
+#[test]
+fn i5_manager_note_wakes_without_synchronous_pump() {
+    let rig = support::ManagerRig::templates_only();
+    let waits = rig.clock.subscribe_idle_waits();
+    recv(&waits);
+    let t = Instant::now();
+    rig.mgr.note_sender_for_test().send(sw_core::session_core::ManagerNote::InteractiveClosed {
+        interactive_id: "idle-test".into(),
+    }).unwrap();
+    assert_eq!(recv(&waits), ("session-manager", None));
+    assert!(t.elapsed() <= LATENCY);
+}
+
+#[test]
+fn i5_i6_manager_drop_wakes_parked_thread() {
+    let rig = support::ManagerRig::templates_only();
+    let clock = rig.clock.clone();
+    let waits = clock.subscribe_idle_waits();
+    recv(&waits);
+    let t = Instant::now();
+    drop(rig);
+    assert_eq!(recv(&waits), ("session-manager-stopped", None));
+    assert!(t.elapsed() <= LATENCY);
 }
