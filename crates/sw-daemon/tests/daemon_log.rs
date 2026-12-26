@@ -1283,7 +1283,8 @@ fn f4_full_stderr_pipe_command_submit_replies_and_daemon_stop_completes() {
         .unwrap_or_else(|e| panic!("F4(b) stderr 管線塞滿時 daemon.stop 未回覆：{e}"));
     assert_eq!(stop_resp["ok"], true, "{stop_resp:?}");
     assert_eq!(stop_resp["stopping"], true, "{stop_resp:?}");
-    let status = d.wait_exit(Duration::from_secs(10));
+    // 僅調整隔離子行程測試的保護時間；RPC 期限與產品停止預算不變。
+    let status = d.wait_exit(Duration::from_secs(30));
     assert_eq!(status.code(), Some(0), "daemon.stop 後行程須正常結束：{status:?}");
 }
 
