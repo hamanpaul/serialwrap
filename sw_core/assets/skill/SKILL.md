@@ -17,7 +17,7 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 
 reload 不斷線、不送 UART TX，保留 human console、lease、capture 與背景命令。新設定在所選 session 下一次 clear 或無連線的 attach／recover 才套用；clear 會中斷該 session，請按目標逐一操作。fallback 重偵測、pin 同名也更新、detected／sticky 保留；YAML target 保留 COM／裝置 owner。主要用途是不斷線套用 template 修改。新 target 只在板子尚未插上、裝置（含已知別名與實體路徑）及 COM 均無 session／動態預配占用，且 alias 未指派（含離線持久化指派）時接受；只建 DETACHED，不送 presence，日後插入走既有熱插路徑。任一衝突整批回 `PROFILE_RELOAD_CONFLICT`，設定不變。在線板請用 `session pin`＋`session clear` 套用 template，或重啟 daemon 讓新增 target 生效；這些操作會中斷相應連線。同名 fallback 命中也會更新內容與來源，重試保留 holder 預查與 force。一次新增多筆 target 時，`alias.list` 在交換期間可能短暫只看到部分新 alias（已知 Low 限制）。
 
-重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫；fallback 偵測在 bridge 提交前若再遇重讀，會撤回暫定結果並依最新世代重偵測，未命中仍保留原 fallback。
+重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫。任一 session 正在暫定偵測窗口（新 template 已重物化，bridge 尚未提交且尚未宣告 attach 失敗）時，整批回 `PROFILE_RELOAD_CONFLICT`；`conflicts` 列出該 COM 與「正在重新偵測 profile，完成後再重讀」，設定與世代不變。窗口檢查與設定交換在同一個 ownership 臨界區；提交、失敗、取消、session 移除或 actor 結束都會關閉窗口，完成後可再重讀。重物化之前若世代已變，依新設定重新偵測；未命中仍保留原 fallback。
 
 `PROFILE_RELOAD_INVALID`：依 file／reason 修正檔案後重試；`PROFILE_RELOAD_CONFLICT`：依 conflicts 的 session／files 排除 owner、重複宣告或上限衝突。兩者均保留舊 catalog。舊 daemon 回 `METHOD_NOT_FOUND` 時 CLI 提示升級並 exit 2，不會代為重啟。
 

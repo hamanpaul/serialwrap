@@ -1036,16 +1036,18 @@ fn m1_concurrent_alias_assignment_and_reload_preserve_owner() {
     let assign = std::thread::spawn(move || mgr.alias_assign("/offline/A", "scope", None).unwrap());
     paused_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
-    r.mgr.set_alias_pre_lock_hook_for_test(Box::new(move || { entered_tx.send(()).unwrap(); }));
+    r.mgr.set_reload_alias_blocked_hook_for_test(Box::new(move || { entered_tx.send(()).unwrap(); }));
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
     let mgr = r.mgr.clone();
     let reload_worker = std::thread::spawn(move || { done_tx.send(mgr.reload_profiles()).unwrap(); });
-    entered_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-    // 等待已抵達鎖前的 reload；舊程式會在 assign 仍暫停時完成。修正後由操作鎖阻擋。
-    let early = done_rx.recv_timeout(Duration::from_secs(1)).ok();
+    crossbeam_channel::select! {
+        recv(entered_rx) -> event => event.expect("reload 實際取鎖得到 WouldBlock"),
+        recv(done_rx) -> result => panic!("reload 未等待 assign：{result:?}"),
+        default(Duration::from_secs(30)) => panic!("未收到取鎖阻擋事件"),
+    }
     resume_tx.send(()).unwrap();
     assert_ok(&assign.join().unwrap());
-    let result = early.unwrap_or_else(|| done_rx.recv_timeout(Duration::from_secs(30)).unwrap());
+    let result = done_rx.recv_timeout(Duration::from_secs(30)).unwrap();
     reload_worker.join().unwrap();
     assert_eq!(result.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"), "{result:?}");
     assert!(r.session("COM2").is_none());
@@ -1129,10 +1131,10 @@ fn m3_same_name_hit_preserves_offline_owner_and_automatic_alias() {
     assert_eq!(r.mgr.profile_for_test("board:COM0").unwrap().alias, "board+2");
 }
 
-/// V053-c053581-3：SetProfile 與 bridge 提交之間再次 reload，必須重偵測並以最新鮑率提交。
+/// M9／L3：manager 尚未重物化時世代改變，須以新設定重試；命中與未命中皆無暫定狀態。
 #[test]
-fn m3_second_reload_before_bridge_retries_fallback_with_latest_uart() {
-    for (after_rematerialize, hit) in [(false, true), (true, true), (true, false)] {
+fn m9_reload_before_rematerialize_retries_fallback_with_latest_uart() {
+    for hit in [true, false] {
         let (r, source, dev) = fallback_board();
         attach_fallback(&r);
         *source.0.lock().unwrap() = detected_board_yaml(57600);
@@ -1144,11 +1146,7 @@ fn m3_second_reload_before_bridge_retries_fallback_with_latest_uart() {
             };
             assert_ok(&mgr.reload_profiles());
         });
-        if after_rematerialize {
-            r.mgr.set_open_bridge_post_take_hook_for_test(hook);
-        } else {
-            r.mgr.set_rematerialize_after_set_profile_hook_for_test("board:COM0", hook);
-        }
+        r.mgr.set_rematerialize_after_set_profile_hook_for_test("board:COM0", hook);
         dev.take_tx();
         install_shell_replies(&dev);
         dev.on_tx_match(r"^$", Box::new(|_| b"root@t:/# ".to_vec()));

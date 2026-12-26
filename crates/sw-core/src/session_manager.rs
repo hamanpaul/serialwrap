@@ -309,8 +309,8 @@ struct SessionIo {
     sid: Mutex<String>,
     profile: Mutex<SessionProfile>,
     profile_generation: AtomicU64,
-    /// fallback 偵測尚未由 bridge 提交；世代重試須從原 template 再偵測，不能當成既有 detected。
-    pending_fallback_template: Mutex<Option<ProfileTemplate>>,
+    /// M8：fallback 已重物化但 bridge 尚未提交；reload 在 ownership 鎖內拒絕這個窗口。
+    pending_detection: AtomicBool,
     /// 穩定的 actor gate；每個 bridge epoch 的 RxShared 都共用此 instance。
     actor_dispatch_gate: Arc<crate::uart_bridge::ActorDispatchGate>,
     #[cfg(feature = "test-fakes")]
@@ -1057,6 +1057,8 @@ struct Shared {
     /// 只供測試（test-fakes）：alias.set 進入序列化操作鎖前的受控交錯點。
     #[cfg(feature = "test-fakes")]
     alias_pre_lock_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(feature = "test-fakes")]
+    reload_alias_blocked_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 只供測試（test-fakes）：計畫 C1（Q6）——RPC 路徑送給各 actor 的 `ConsoleScan{source: Rpc}`（sid, taken_at）紀錄。
     #[cfg(feature = "test-fakes")]
     rpc_console_scans: Mutex<Vec<(String, crate::Mono)>>,
@@ -2016,6 +2018,8 @@ impl Shared {
         Option<(String, HandleParts)>,
     ) {
         use crate::mailbox::CustodyClaimOutcome;
+        // 停止者接手後本次 attach 只能取消，不會再提交 bridge。
+        if let Some(io) = io { io.pending_detection.store(false, Ordering::SeqCst); }
         let Some((by_id, rec)) = inner
             .custody
             .custody
@@ -2912,7 +2916,7 @@ impl Shared {
             sid: Mutex::new(sid.clone()),
             profile: Mutex::new(profile.clone()),
             profile_generation: AtomicU64::new(self.catalog().generation),
-            pending_fallback_template: Mutex::new(None),
+            pending_detection: AtomicBool::new(false),
             actor_dispatch_gate,
             #[cfg(feature = "test-fakes")]
             current_rx: Mutex::new(rx.clone()),
@@ -5417,24 +5421,6 @@ impl Shared {
             self.send_attached(by_id);
             return;
         }
-        // bridge 尚未提交就遇到新 catalog：撤回上次暫定偵測，保留 fallback 的重偵測資格。
-        let fallback = {
-            let inner = lock(&self.inner);
-            inner.sessions.get(sid).and_then(|e| {
-                (e.io.profile_generation.load(Ordering::SeqCst) != catalog.generation)
-                    .then(|| lock(&e.io.pending_fallback_template).clone()).flatten()
-            })
-        };
-        if let Some(template) = fallback {
-            match self.rematerialize(sid, &template, "fallback", catalog.generation, None) {
-                Some(restored) if restored != sid => {
-                    self.reattach_existing(&restored, by_id, op);
-                    return;
-                }
-                Some(_) => {}
-                None => { self.catalog_current(op); return; }
-            }
-        }
         // 只有這次離線套用更新 self-test 的建議快照；reload 不觸碰現有連線。
         let updated = self.request(sid, SessionRequest::SetSuggestionTemplates {
             templates: Arc::new(catalog.load.templates.clone()),
@@ -5578,6 +5564,9 @@ impl Shared {
             self.abort_external_attach(sid, by_id, token, Some(parts));
             return;
         }
+        let mut detection_window = PendingDetectionGuard(
+            lock(&self.inner).sessions.get(sid).map(|e| e.io.clone()),
+        );
         let mut sid_now = sid.to_string();
         if let Some(t) = detected {
             // M3：命中看來源、內容及世代；同名 fallback 命中也必須完成重物化。
@@ -5626,7 +5615,10 @@ impl Shared {
             }
         };
         match offered {
-            Ok(Ok(())) | Ok(Err(crossbeam_channel::TrySendError::Full(_))) => {}
+            Ok(Ok(())) | Ok(Err(crossbeam_channel::TrySendError::Full(_))) => {
+                // actor 已接受（或將由 PollCustody 補收）；關閉責任交給開埠工作／停止／actor 結束。
+                detection_window.0.take();
+            }
             Ok(Err(crossbeam_channel::TrySendError::Disconnected(_))) => {
                 self.close_unoffered_custody(by_id, token);
             }
@@ -5844,6 +5836,8 @@ impl Shared {
         let (old_profile, old_source, new_sid, alias, alias_kind, stale_automatic_alias, stale_yaml_alias) = {
             let inner = lock(&self.inner);
             let e = inner.sessions.get(sid)?;
+            // M9：尚未改動 actor／alias 前已過期，直接由呼叫端按 L3 重偵測。
+            if self.catalog().generation != generation { return None; }
             let old = e.profile.clone();
             let new_sid = format!("{}:{}", tpl.profile_name, old.com);
             if new_sid != sid && inner.sessions.contains_key(&new_sid) {
@@ -5985,9 +5979,8 @@ impl Shared {
                         inner.deliverer.cancel_obligation(sid, None);
                     }
                     if source == "detected" && e.profile_source == "fallback" {
-                        *lock(&e.io.pending_fallback_template) = Some(e.profile.template.clone());
-                    } else if source != "detected" {
-                        *lock(&e.io.pending_fallback_template) = None;
+                        // 與 reload 的檢查／交換持有同一把 ownership 鎖。
+                        e.io.pending_detection.store(true, Ordering::SeqCst);
                     }
                     e.profile = profile.clone();
                     e.profile_source = source.to_string();
@@ -6478,6 +6471,14 @@ struct ManagerExec {
     actor_id: crate::custody::ActorId,
     /// transition 實際輸出的 HumanTx effect 對應 guard，依 effect 順序交給 pump。
     prepared_human_guards: VecDeque<crate::uart_bridge::HumanInFlightGuard>,
+}
+
+/// M8：未交付的偵測／開埠工作在任何 return 或 unwind 都關閉窗口；成功 offer 才移交責任。
+struct PendingDetectionGuard(Option<Arc<SessionIo>>);
+impl Drop for PendingDetectionGuard {
+    fn drop(&mut self) {
+        if let Some(io) = &self.0 { io.pending_detection.store(false, Ordering::SeqCst); }
+    }
 }
 
 /// actor 外的單執行緒 FIFO 工作者（有界佇列；延遲建立，executor 卸除即結束）。
@@ -7262,8 +7263,8 @@ impl OpenCtx {
                 });
             }
         }
-        // 世代檢查與 bridge 接手都完成，才消耗 fallback 的暫定偵測身分。
-        lock(&self.io.pending_fallback_template).take();
+        // M8：bridge 已在 ownership 鎖內提交，才允許下一次 reload。
+        self.io.pending_detection.store(false, Ordering::SeqCst);
         drop(catalog_commit);
         let observers = lock(&self.shared.rx_observers).clone();
         // Python 每次 attach 新建 `UARTBridge`：RX 視窗、速率、總量、最後 RX 時刻一律歸零（審查 F51）。
@@ -7637,6 +7638,7 @@ impl ManagerExec {
         let control = tx.clone();
         let opened_rx = self.opened_rx.clone();
         let opened_listener = self.opened_listener.clone();
+        let detection_window = PendingDetectionGuard(Some(self.io.clone()));
         let submitted = self.open_jobs.submit(Box::new(move || {
             let result = match kind {
                 OpenJobKind::Plain {
@@ -7682,6 +7684,8 @@ impl ManagerExec {
                     }
                 }
             }
+            // 結果已確定；必須在 actor 接收結果並開始下一次 attach 之前關閉舊窗口。
+            drop(detection_window);
             let sent = control.send(ControlEvent::BridgeOpened {
                 epoch_hint: 0,
                 result,
@@ -8763,6 +8767,9 @@ impl Shared {
                 let jobs = {
                     let mut inner = lock(&self.inner);
                     inner.deliverer.cancel_obligations_for_actor(actor);
+                    for entry in inner.sessions.values().filter(|entry| entry.actor_id == actor) {
+                        entry.io.pending_detection.store(false, Ordering::SeqCst);
+                    }
                     inner.custody.handle_actor_exited(actor)
                 };
                 for job in jobs {
@@ -9070,6 +9077,8 @@ impl SessionManager {
             placeholder_retire_post_persist_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             alias_pre_lock_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            reload_alias_blocked_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             rpc_console_scans: Mutex::new(Vec::new()),
             #[cfg(feature = "test-fakes")]
@@ -12242,6 +12251,12 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn unconfirmed_close_for_test(&self, by_id: &str) -> bool {
         self.shared.unconfirmed_closes.contains(by_id)
+    }
+
+    /// 只供測試（test-fakes）：reload 實際被 alias 操作鎖阻擋後的一次性事件。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_reload_alias_blocked_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        *lock(&self.shared.reload_alias_blocked_hook) = Some(hook);
     }
 
     /// 只供測試（test-fakes）：模擬 manager 移除 session，並讓既有 actor 走正常停止收尾。

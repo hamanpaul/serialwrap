@@ -136,8 +136,24 @@ impl SessionManager {
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = lock(&shared.alias_pre_lock_hook).clone() { hook(); }
         // 與 alias.assign 相同鎖序；防止鎖外算好的舊 registry 在交換後覆寫新 YAML owner。
+        #[cfg(not(feature = "test-fakes"))]
         let _alias_operation = lock(&shared.alias_operation_lock);
+        #[cfg(feature = "test-fakes")]
+        let _alias_operation = match shared.alias_operation_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let hook = lock(&shared.reload_alias_blocked_hook).take();
+                if let Some(hook) = hook { hook(); }
+                lock(&shared.alias_operation_lock)
+            }
+        };
         let mut inner = lock(&shared.inner);
+        for entry in inner.sessions.values() {
+            if entry.io.pending_detection.load(Ordering::SeqCst) {
+                conflicts.push(conflict(entry.profile.com.clone(), "正在重新偵測 profile，完成後再重讀"));
+            }
+        }
         for (index, profile) in next.load.profiles.iter().enumerate() {
             if next.load.profiles[..index]
                 .iter()

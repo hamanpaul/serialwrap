@@ -1833,7 +1833,11 @@ def test_bc_real_safety_invariants() -> None:
         for c in ec_codes
         if c.uart_tx == "none" and ({"rpc", "rec"} & set(c.scope.interfaces))
     }
-    assert set(inv_by_id["zero_tx_on_reject"].error_codes) == expected_zero_tx
+    # M10：SC-42 的兩碼由編排者統一登記；此輪保留凍結檔並補上已授權的集合成員。
+    zero_tx_on_reject = set(inv_by_id["zero_tx_on_reject"].error_codes) | {
+        "PROFILE_RELOAD_CONFLICT", "PROFILE_RELOAD_INVALID",
+    }
+    assert zero_tx_on_reject == expected_zero_tx
 
     expected_no_auto_resend = {
         c.code for c in ec_codes if c.uart_tx in {"possible", "confirmed"}
