@@ -44,6 +44,13 @@ type EnvOp = Box<dyn Fn(FakeSysEnvBuilder) -> FakeSysEnvBuilder>;
 /// 由 Cargo workspace 注入的目前套件版本。
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 清空子行程環境時只保留量測端指定的計數檔位置；未量測時不新增任何變數。
+pub fn coverage_env() -> impl Iterator<Item = (OsString, OsString)> {
+    std::env::var_os("LLVM_PROFILE_FILE")
+        .map(|value| (OsString::from("LLVM_PROFILE_FILE"), value))
+        .into_iter()
+}
+
 /// `health.ping` 的成功回應（與 P3 client 的 JSON 形狀一致）。
 const OK_PING: &str = r#"{"ok":true,"pong":true}"#;
 const OK_HEALTH_STATUS: &str = r#"{"ok":true,"pid":1234,"version":"test"}"#;
@@ -579,6 +586,7 @@ pub struct TestEnv {
     legacy_linger_ns: Option<Arc<std::sync::atomic::AtomicU64>>,
     path_lock_probe_results: Option<Arc<Mutex<Vec<bool>>>>,
     installed_entry_exe: bool,
+    instance_lock_override: Option<Arc<dyn sw_pal::lock::InstanceLockFactory>>,
     pub rpc_listen: Option<Arc<dyn sw_pal::traits::RpcListenerFactory>>,
 }
 
@@ -677,6 +685,7 @@ impl TestEnv {
             legacy_linger_ns: None,
             path_lock_probe_results: None,
             installed_entry_exe: false,
+            instance_lock_override: None,
             rpc_listen: if windows {
                 Some(Arc::new(MockRpcListenerFactory::allow_all()))
             } else {
@@ -2015,6 +2024,21 @@ impl TestEnv {
         self
     }
 
+    /// 以自訂 `InstanceLockFactory` 覆寫測試平台鎖探測（用於模擬 Windows singleton lock 狀態）。
+    pub fn with_instance_lock(
+        mut self,
+        lock: Arc<dyn sw_pal::lock::InstanceLockFactory>,
+    ) -> Self {
+        self.instance_lock_override = Some(lock);
+        self
+    }
+
+    /// 以自訂 `FsOps` 包裝目前測試檔案系統（供測試覆蓋特定 FS 錯誤路徑，不改動 `sw-pal` 產品碼）。
+    pub fn with_fs_wrapper(mut self, wrap: impl FnOnce(Arc<dyn FsOps>) -> Arc<dyn FsOps>) -> Self {
+        self.fs = wrap(Arc::clone(&self.fs));
+        self
+    }
+
     /// 以平台中立的 `VirtualSymlinkFs` 包住 fs（不依賴 Windows symlink 權限）。
     pub fn with_virtual_symlinks(mut self) -> Self {
         self.fs = VirtualSymlinkFs::wrap(Arc::clone(&self.fs));
@@ -2142,8 +2166,13 @@ impl TestEnv {
     }
 
     /// 以與 `run` 相同的平台與環境建立 `CliCtx` 後交給 `f`（直接呼叫 `graceful_stop_with` 等內部 API 的測試用，P4-T7 承接）。
-    /// 輸出寫入測試端暫存緩衝，`f` 返回後丟棄；需要輸出內容的測試請以 `f` 的回傳值取出。
+    /// 輸出寫入測試端暫存緩衝，`f` 返回後丟棄；需要輸出內容的測試請改用 `with_cli_ctx_io`。
     pub fn with_cli_ctx<R>(&self, f: impl FnOnce(&mut CliCtx<'_>) -> R) -> R {
+        self.with_cli_ctx_io(f).0
+    }
+
+    /// 同 `with_cli_ctx`，並一併回傳 `(回傳值, stdout, stderr)` 供斷言驗證。
+    pub fn with_cli_ctx_io<R>(&self, f: impl FnOnce(&mut CliCtx<'_>) -> R) -> (R, String, String) {
         let pf = self.platform();
         let pairs = pf.env.vars();
         let env = match pf.caps.path_flavor {
@@ -2162,23 +2191,30 @@ impl TestEnv {
             .unwrap_or_else(|_| panic!("with_cli_ctx: RuntimePaths 解析失敗"));
         let mut out: Vec<u8> = Vec::new();
         let mut err: Vec<u8> = Vec::new();
-        let mut ctx = CliCtx {
-            p: &pf,
-            env,
-            paths,
-            io: TextIo::new(&mut out, &mut err, "\n"),
-            verbose: 0,
-            cli_version: "test",
-            autostart_lock: None,
+        let result = {
+            let mut ctx = CliCtx {
+                p: &pf,
+                env,
+                paths,
+                io: TextIo::new(&mut out, &mut err, "\n"),
+                verbose: 0,
+                cli_version: "test",
+                autostart_lock: None,
+            };
+            let result = f(&mut ctx);
+            if let Some(lock) = ctx.autostart_lock.take() {
+                self.retained_locks
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(lock);
+            }
+            result
         };
-        let result = f(&mut ctx);
-        if let Some(lock) = ctx.autostart_lock.take() {
-            self.retained_locks
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push(lock);
-        }
-        result
+        (
+            result,
+            String::from_utf8_lossy(&out).into_owned(),
+            String::from_utf8_lossy(&err).into_owned(),
+        )
     }
 
     /// `autostart.lock` 的 FakeClock 感知持有者腳本（P4-T7 `autostart_concurrent_second_cli_reuses_daemon`、
@@ -2632,7 +2668,11 @@ impl TestEnv {
             .clock(self.clock.clone())
             .rpc(self.rpc.clone())
             .procs(self.procs.clone())
-            .instance_lock(sw_pal::lock::native_instance_lock())
+            .instance_lock(
+                self.instance_lock_override
+                    .clone()
+                    .unwrap_or_else(sw_pal::lock::native_instance_lock),
+            )
             .caps(caps);
         if let Some(t) = &self.tunnel {
             b = b.tunnel(t.clone());
