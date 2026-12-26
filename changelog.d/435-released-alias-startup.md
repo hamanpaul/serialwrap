@@ -11,3 +11,5 @@ scope: session
 - E4：明確 `device attach` 開啟 target 目前宣告的裝置，與未搬移的列相同；不要求舊名與宣告名仍屬同板，成功後整個釋出狀態結束。
 
 初掃在 RELEASED 實體化前執行，rank、update 與 watcher baseline 共用結果；console 診斷仍在原成功啟動階段輸出。沒有新 RPC、CLI、錯誤碼、設定鍵或相依，Python 0.4.x 基線不變。Windows 沒有 DeviceInfo.aliases 的一般 COM 名稱沿用字串相等規則。以記憶體 UART、真 state.json 及正式 watcher 覆蓋回歸，無須實機 case。
+
+正式 watcher 的逐輪回歸先確認 manager 接受 Delta 並已列出該輪裝置，再等待 actor 與背景開埠工作結算才取樣；消費端拒收不得推進測試 baseline。另以可控制的開埠暫停與拒收 ack 驗證測試本身，避免把尚未完成開埠或尚未收到上線快照誤認為既有行為。

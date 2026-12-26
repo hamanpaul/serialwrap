@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use support::*;
 use sw_core::session_manager::SessionManager;
@@ -84,6 +84,20 @@ impl DeviceSource for WatchSource {
 fn watch_scan(m: &SessionManager, baseline: Vec<(String, DeviceInfo)>, snapshot: &[(String, DeviceInfo)])
     -> Vec<PyDict>
 {
+    watch_scan_with(m, baseline, snapshot, |delta| {
+        m.watcher_sender().send(delta).unwrap();
+    }, |_| {})
+}
+
+/// 消費端與首次取樣回呼只供本檔回歸注入拒收、開埠延遲；一般案例仍走正式 manager。
+fn watch_scan_with(
+    m: &SessionManager,
+    baseline: Vec<(String, DeviceInfo)>,
+    snapshot: &[(String, DeviceInfo)],
+    consume: impl FnOnce(WatcherEvent),
+    sampled: impl FnOnce(&[PyDict]),
+) -> Vec<PyDict>
+{
     let (source_tx, source_rx) = crossbeam_channel::unbounded();
     let (event_tx, event_rx) = crossbeam_channel::unbounded();
     source_tx.send(snapshot.to_vec()).unwrap();
@@ -92,24 +106,53 @@ fn watch_scan(m: &SessionManager, baseline: Vec<(String, DeviceInfo)>, snapshot:
     let watcher = sw_pal::device_watcher::DeviceWatcher::start_with_baseline(
         Box::new(WatchSource(source_rx)), Duration::from_secs(3600), event_tx, sw_pal::native().clock, baseline,
     );
+    let mut accepted = true;
     if !added.is_empty() || !removed.is_empty() {
         let delta = event_rx.recv_timeout(GUARD).unwrap();
-        assert!(matches!(delta, WatcherEvent::Delta { ack: Some(_), .. }), "掃描變更應先送帶 ack 的 Delta");
-        m.watcher_sender().send(delta).unwrap();
+        let WatcherEvent::Delta { added, removed, snapshot, ack: Some(watcher_ack) } = delta
+            else { panic!("掃描變更應先送帶 ack 的 Delta"); };
+        // 代理 ack：先觀察 manager 的實際回覆，再原值轉交 watcher；false 時 watcher 仍會送 Tick。
+        let (manager_ack, manager_reply) = crossbeam_channel::bounded(1);
+        consume(WatcherEvent::Delta { added, removed, snapshot, ack: Some(manager_ack) });
         m.on_tick();
+        accepted = manager_reply.recv_timeout(GUARD).expect("manager 必須回覆 Delta ack");
+        watcher_ack.send(accepted).unwrap();
     }
     let tick = event_rx.recv_timeout(GUARD).unwrap();
     assert!(matches!(tick, WatcherEvent::Tick), "每輪掃描最後必須送 Tick");
     m.watcher_sender().send(tick).unwrap();
     m.on_tick();
+    watcher.stop();
+    assert!(accepted, "Delta 未被 manager 接受，不得前移 baseline 或取樣上線結果");
+    let mut expected: Vec<_> = snapshot.iter().map(|(_, d)| (d.by_id.clone(), d.real_path.clone())).collect();
+    expected.sort();
+    expected.dedup();
+    let visible: Vec<_> = m.list_devices().iter().map(|d| (
+        d.get("by_id").and_then(PyValue::as_str).unwrap().to_string(),
+        d.get("real_path").and_then(PyValue::as_str).unwrap().to_string(),
+    )).collect();
+    assert_eq!(visible, expected, "manager 必須已看見本輪裝置，零開埠才有意義");
     for (name, info) in snapshot {
         for key in std::iter::once(name).chain(info.aliases.iter()) {
             assert!(m.wait_attach_idle_for_test(key, GUARD), "掃描後開埠作業必須結算：{key}");
         }
     }
-    let states = m.list_sessions();
-    watcher.stop();
-    states
+    let mut states = m.list_sessions();
+    sampled(&states);
+    // GetState 是每個 actor 的 control lane 屏障，但不等待其背景開埠。兩者都結算後才能回傳本輪樣本。
+    // ATTACHING 會持續到 BridgeOpened 被 actor 消費；不能只看 inflight 表或 worker 已返回。
+    let deadline = Instant::now() + GUARD;
+    loop {
+        states = m.list_sessions();
+        let transitioning = states.iter().any(|r| matches!(
+            r.get("state").and_then(PyValue::as_str), Some("ATTACHING" | "RECOVERING")
+        ));
+        if m.background_idle_for_test() && !transitioning {
+            return states;
+        }
+        assert!(Instant::now() < deadline, "本輪 actor 與背景開埠未結算：{states:?}，工作數 {}", m.background_jobs_for_test());
+        std::thread::yield_now();
+    }
 }
 
 struct Run {
@@ -159,6 +202,21 @@ fn scenario(
     extra_target: bool,
     placeholder: bool,
     reclaim: bool,
+) -> Run {
+    scenario_with_scan(env, declared, devices, fail_first, late, extra_target, placeholder, reclaim,
+        |m, baseline, snapshot| watch_scan(m, baseline, snapshot))
+}
+
+fn scenario_with_scan(
+    env: &IsolatedEnv,
+    declared: &str,
+    devices: Vec<(String, DeviceInfo)>,
+    fail_first: bool,
+    late: Vec<Vec<(String, DeviceInfo)>>,
+    extra_target: bool,
+    placeholder: bool,
+    reclaim: bool,
+    scan: impl Fn(&Arc<SessionManager>, Vec<(String, DeviceInfo)>, &[(String, DeviceInfo)]) -> Vec<PyDict> + Send + Sync + 'static,
 ) -> Run {
     let (mut platform, mut handles) = in_process_platform_with_handles(&env.vars, devices.clone(), Fixture::None);
     // 初次離線的板也登錄可觀察的假裝置，避免「沒有受測 handle」使零開埠斷言空泛成立。
@@ -219,7 +277,7 @@ fn scenario(
                 // 每輪各啟動一次正式 watcher，以上一輪結果為 baseline；避免快照間有未結算工作。
                 let mut previous = baseline.clone();
                 for snapshot in &late {
-                    result.1 = watch_scan(&m, previous, snapshot);
+                    result.1 = scan(&m, previous, snapshot);
                     late_states_hook.lock().unwrap().push(result.1.clone());
                     late_opens_hook.lock().unwrap().push(probes.iter().map(|d| d.open_attempts()).collect());
                     previous = snapshot.clone();
@@ -434,6 +492,64 @@ fn e3_declared_name_before_released_name_matches_baseline() {
     assert!(r.state.released.contains_key(OLD));
     assert!(!r.state.released.contains_key(NEW));
     assert_eq!(r.tx, vec![0]);
+}
+
+/// finding V053-7943d40-1：首次查詢時開埠 worker 尚未開始，取樣必須等到 actor 收到成功結果。
+#[test]
+fn watcher_sample_waits_for_yaml_actor_open_completion() {
+    let env = isolated_env();
+    let id = env.by_id_dir.join("usb-A").display().to_string();
+    let path = env.by_path_dir.join("port-A").display().to_string();
+    seed(&env, &path);
+    let r = scenario_with_scan(&env, &id, vec![], false,
+        vec![vec![board(&id, "", REAL)]], false, false, false, |m, baseline, snapshot| {
+            let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+            let (resume_tx, resume_rx) = crossbeam_channel::bounded(1);
+            m.set_open_bridge_pre_take_hook_for_test(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(GUARD).unwrap();
+            }));
+            watch_scan_with(m, baseline, snapshot, |delta| {
+                m.watcher_sender().send(delta).unwrap();
+            }, |states| {
+                entered_rx.recv_timeout(GUARD).unwrap();
+                assert_eq!(state_of(states, NEW).as_deref(), Some("ATTACHING"), "首次查詢必須發生於開埠完成之前");
+                assert!(!m.background_idle_for_test(), "actor 開埠必須仍在背景執行");
+                resume_tx.send(()).unwrap();
+            })
+        });
+    assert_eq!(state_of(&r.late_states[0], NEW).as_deref(), Some("ATTACHED"));
+    assert_eq!(r.late_opens, vec![vec![1]], "取樣必須等真正開埠後才完成");
+}
+
+/// finding V053-7943d40-2：消費端拒收仍有 Tick，helper 必須報錯，不得當成上線快照取樣。
+#[test]
+fn watcher_sample_rejects_unaccepted_delta() {
+    let env = isolated_env();
+    let id = env.by_id_dir.join("usb-A").display().to_string();
+    let path = env.by_path_dir.join("port-A").display().to_string();
+    seed(&env, &path);
+    let rejected = Arc::new(Mutex::new(None));
+    let observed = rejected.clone();
+    let r = scenario_with_scan(&env, &id, vec![], false,
+        vec![vec![board(&id, &path, REAL)]], false, false, false, move |m, baseline, snapshot| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                watch_scan_with(m, baseline, snapshot, |delta| {
+                    let WatcherEvent::Delta { ack: Some(ack), .. } = delta else { panic!("必須收到 Delta"); };
+                    // 模擬正式 manager 在 update_devices panic 時的回覆；不套用該快照。
+                    ack.send(false).unwrap();
+                }, |_| {});
+            }));
+            *observed.lock().unwrap() = Some(result.err().map(|e| {
+                e.downcast_ref::<String>().cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()
+            }));
+            assert!(m.list_devices().is_empty(), "拒收時 manager 尚未看見上線裝置");
+            m.list_sessions()
+        });
+    assert!(rejected.lock().unwrap().as_ref().unwrap().as_ref()
+        .is_some_and(|message| message.contains("Delta 未被 manager 接受")), "拒收必須由 helper 明確報錯");
+    assert_eq!(r.opens, vec![0]);
 }
 
 /// D3／finding 2：即使字串相等，首掃已知多板共名也不得搬移。
