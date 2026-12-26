@@ -1606,10 +1606,13 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     });
     hooks.trace(Stage::InitialScan);
     let initial = DeviceWatcher::initial_scan(&mut *src).unwrap_or_default(); // DF-14：先掃描
+    let console_ports = cfg.windows_console_ports(match &ep { EndpointSpec::Tcp { port, .. } => Some(*port), _ => None });
+    for message in &console_ports.warnings { warn(message.clone()); }
     let manager = SessionManager::new_with_initial_devices(ManagerDeps {
         serial: p.serial.clone(),
         uart_excl: p.uart_excl.clone(),
         console: p.console.clone(),
+        console_ports,
         windows_serial_console: if p.caps.com0com_console {
             cfg.windows_serial_console().and_then(Result::ok)
         } else {

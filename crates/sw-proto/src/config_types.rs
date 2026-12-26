@@ -1147,3 +1147,45 @@ impl RuntimeConfig {
         Some(Ok(SerialConsoleMap(out)))
     }
 }
+
+/// SC-40 P1：只保留逐筆驗證成功的固定 TCP console port；診斷由 daemon 與 doctor 共用。
+#[derive(Debug, Clone, Default)]
+pub struct ConsolePorts {
+    pub ports: std::collections::BTreeMap<String, u16>,
+    pub warnings: Vec<String>,
+}
+
+impl RuntimeConfig {
+    pub fn windows_console_ports(&self, rpc_port: Option<u16>) -> ConsolePorts {
+        let mut out = ConsolePorts::default();
+        let Some(YValue::Map(windows)) = self.data.get_str("windows") else { return out; };
+        let Some(value) = windows.get_str("console_ports") else { return out; };
+        let YValue::Map(rows) = value else {
+            out.warnings.push("windows.console_ports 須為 <by_id>: <port> mapping，已忽略".into());
+            return out;
+        };
+        let port_of = |value: &YValue| match value {
+            YValue::Int(crate::pyjson::PyInt::Small(n)) if (1024..=65535).contains(n) => Some(*n as u16),
+            _ => None,
+        };
+        for (key, value) in &rows.0 {
+            let YValue::Str(by_id) = key else {
+                out.warnings.push("windows.console_ports 的 by_id 須為非空字串，已忽略該筆".into());
+                continue;
+            };
+            let reason = match port_of(value) {
+                _ if by_id.is_empty() => Some("by_id 不可為空"),
+                None => Some("port 須為 1024～65535 的整數"),
+                Some(port) if Some(port) == rpc_port => Some("與 daemon RPC port 相同"),
+                Some(port) if rows.0.iter().filter(|(k, v)| {
+                    matches!(k, YValue::Str(key) if !key.is_empty()) && port_of(v) == Some(port)
+                }).count() > 1 => Some("同一個 port 設給多個裝置"),
+                Some(port) => { out.ports.insert(by_id.clone(), port); None }
+            };
+            if let Some(reason) = reason {
+                out.warnings.push(format!("windows.console_ports {by_id}：{reason}，已忽略該筆"));
+            }
+        }
+        out
+    }
+}

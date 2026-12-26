@@ -448,7 +448,7 @@ fn telnet_second_client_line_mode() {
 
 /// clear 會重建 bridge listener；舊 socket 仍由相同 session hub 服務，新 endpoint 使用不同 ephemeral port。
 #[test]
-fn telnet_listener_ephemeral_per_bridge() {
+fn telnet_listener_stable_per_session() {
     let r = ServiceRig::with_native_tcp_console();
     let response = attach(&r);
     let first_endpoint = text(&response, "endpoint");
@@ -476,7 +476,7 @@ fn telnet_listener_ephemeral_per_bridge() {
         j(&cleared)
     );
     let mut next_endpoint = String::new();
-    wait_for("clear 後新 bridge listener", || {
+    wait_for("clear 後同一個 session listener", || {
         r.clock.advance(Duration::from_millis(250));
         next_endpoint = r
             .session("COM0")
@@ -486,14 +486,14 @@ fn telnet_listener_ephemeral_per_bridge() {
                     .map(str::to_string)
             })
             .unwrap_or_default();
-        next_endpoint != first_endpoint
+        next_endpoint == first_endpoint
             && r.session("COM0").is_some_and(|row| {
                 row.get("state")
                     .and_then(PyValue::as_str)
                     .is_some_and(|state| state == "READY" || state == "ATTACHED")
             })
     });
-    assert_ne!(first_endpoint, next_endpoint);
+    assert_eq!(first_endpoint, next_endpoint, "SC-40 P4：同 session 固定 listener");
     let mut new = connect(&next_endpoint);
     greeting(&mut new);
     wait_for("新 endpoint client 已登記", || {
@@ -521,7 +521,7 @@ fn telnet_listener_ephemeral_per_bridge() {
                     _ => false,
                 })
             }),
-        "bridge listener 重建時既有 socket client 必須保留"
+        "SC-40 P4：重新 attach 時既有 socket client 必須保留"
     );
 }
 

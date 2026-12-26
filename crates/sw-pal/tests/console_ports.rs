@@ -22,10 +22,10 @@ fn p5_exclusive_and_p6_immediate_restart() {
     let client = TcpStream::connect(address).unwrap();
     let (server, _) = listener.accept(Duration::from_secs(30)).unwrap().unwrap();
     server.close();
-    drop(client);
     drop(listener);
     let restarted = bind_loopback_console_at(address.port()).unwrap();
-    assert_eq!(restarted.endpoint(), address.to_string(), "P6 已連線再停止也立即重綁");
+    assert_eq!(restarted.endpoint(), address.to_string(), "P6 對端尚未關閉也立即重綁");
+    drop(client);
 }
 #[cfg(windows)]
 #[test]

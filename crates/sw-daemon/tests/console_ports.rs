@@ -82,9 +82,9 @@ fn p2_configured_port_and_p6_shutdown_releases_it() {
     assert_eq!(address, format!("127.0.0.1:{port}"));
     let client = greeting(&address);
     assert!(r.mgr.shutdown(Duration::from_secs(30)).iter().all(|(_, ok)| *ok));
-    drop(client);
     let restarted = sw_pal::console_tcp::bind_loopback_console_at(port).unwrap();
     assert_eq!(restarted.endpoint(), address);
+    drop(client);
 }
 
 #[test]
@@ -123,4 +123,53 @@ fn cap_windows_native__p2_p3_p4_p6_console_ports() {
     p4_clear_retains_listener_and_new_connections();
     p6_released_session_shutdown_releases_listener();
     p6_removed_session_releases_listener();
+    p4_template_change_and_device_reattach_keep_port();
+}
+
+// 以既有 catalog API 直接提供記憶體 profile，不讀取操作者的任何設定。
+struct Templates(String);
+impl sw_proto::config_types::ProfileFs for Templates {
+    fn flavor(&self) -> sw_proto::pypath::PathFlavor { sw_proto::pypath::PathFlavor::Posix }
+    fn is_dir(&self, _: &str) -> bool { true }
+    fn list_dir(&self, _: &str) -> Result<Vec<String>, sw_proto::pycompat::PyOsError> { Ok(vec!["console.yaml".into()]) }
+    fn read_bytes(&self, _: &str) -> Result<Vec<u8>, sw_proto::pycompat::PyOsError> { Ok(self.0.as_bytes().to_vec()) }
+    fn expanduser(&self, path: &str) -> String { path.into() }
+}
+struct TemplateSource(std::sync::Mutex<String>);
+impl sw_core::profile_catalog::ProfileSource for TemplateSource {
+    fn read(&self) -> Result<sw_core::profile_catalog::ProfileCandidate, sw_core::profile_catalog::ReloadError> {
+        Ok(sw_core::profile_catalog::ProfileCandidate {
+            load: sw_proto::config_types::load_profiles("/profiles", &Templates(self.0.lock().unwrap().clone())).unwrap(),
+            refs: vec![],
+        })
+    }
+}
+#[test]
+fn p4_template_change_and_device_reattach_keep_port() {
+    use sw_core::profile_catalog::ProfileSource;
+    let r = ServiceRig::with_native_tcp_console();
+    let address = endpoint(&r);
+    let client = greeting(&address);
+    let yaml = |profile| format!("profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\n  changed:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 3.0\ntargets:\n  - {{com: COM0, profile: {profile}, device_by_id: {BY_ID_A}}}\n");
+    let source = std::sync::Arc::new(TemplateSource(std::sync::Mutex::new(yaml("t"))));
+    r.mgr.set_profile_source(source.clone(), source.read().unwrap());
+    *source.0.lock().unwrap() = yaml("changed");
+    let reloaded = r.call("daemon.reload", "{}");
+    assert_eq!(reloaded.get("ok"), Some(&PyValue::Bool(true)), "{reloaded:?}");
+    assert_eq!(r.call("session.clear", r#"{"selector":"COM0"}"#).get("ok"), Some(&PyValue::Bool(true)));
+    wait_until_within("P4 換 template 已採用", Duration::from_secs(30), || {
+        r.clock.advance(Duration::from_millis(250));
+        r.session("COM0").is_some_and(|s| s.get("profile").and_then(PyValue::as_str) == Some("changed") && s.get("console_endpoint").and_then(PyValue::as_str) == Some(address.as_str()) && matches!(s.get("state").and_then(PyValue::as_str), Some("READY" | "ATTACHED")))
+    });
+    assert_eq!(endpoint(&r), address);
+    assert_eq!(r.call("device.release", r#"{"selector":"COM0"}"#).get("ok"), Some(&PyValue::Bool(true)));
+    let attached = r.call("device.attach", r#"{"selector":"COM0"}"#);
+    assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{attached:?}");
+    wait_until_within("P4 device attach 已完成", Duration::from_secs(30), || {
+        r.clock.advance(Duration::from_millis(250));
+        r.session("COM0").is_some_and(|s| matches!(s.get("state").and_then(PyValue::as_str), Some("READY" | "ATTACHED")))
+    });
+    assert_eq!(endpoint(&r), address, "P4 device attach 沿用同一埠");
+    let _new = greeting(&address);
+    drop(client);
 }

@@ -2,7 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/cli_schema.json",
   "title": "serialwrap CLI contract",
-  "x-catalog-revision": 13,
+  "x-catalog-revision": 14,
+  "x-console-ports": {"rust_only": true,"config_key": "windows.console_ports","key": "裝置 by_id；Windows 為實體 COM 名","value": {"type": "integer","minimum": 1024,"maximum": 65535},"invalid_entries": "逐筆忽略並 WARNING；重複 port 的所有相關筆目與有效 RPC port 衝突的筆目均拒絕","bind": "127.0.0.1；未設定使用隨機 port；綁定失敗退回隨機 port 並只 WARNING 一次","lifetime": "session；reattach、clear、換 template 保留；session 移除或 daemon 停止釋放"},
+  "x-console-ports-doctor": {"check": "console_ports", "failure": "逐筆設定錯誤，或設定的 port 沒綁到及其原因與實際端點；無 session 清單時無法確認", "session_list_fields": ["console_port_configured", "console_port_fallback", "console_port_error"]},
   "x-prog": "serialwrap",
   "x-conventions": {
     "params_source": "rpc.params 的值為來源：字串為該子命令 argparse namespace 的 dest，送出 args.<dest> 原值；\"selector|com\" 表示 args.selector or args.com（盤點 01 §6.6 stream tail、§6.7 log tail-raw／tail-text）；{\"$document\": \"file\"} 表示 --file 讀入的整份 JSON 物件即為 RPC params（event add）。",

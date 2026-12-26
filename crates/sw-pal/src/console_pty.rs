@@ -134,6 +134,10 @@ pub trait ConsoleTransportFactory: Send + Sync {
     fn bind_tcp_console(&self) -> PalResult<Box<dyn ConsoleListener>> {
         Err(unsupported("bind_tcp_console"))
     }
+    /// SC-40：指定 loopback TCP 埠；既有替身不需實作固定埠。
+    fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn ConsoleListener>> {
+        if port == 0 { self.bind_tcp_console() } else { Err(unsupported("bind_tcp_console_at")) }
+    }
     /// OD-01 選配；2.2 承接。
     fn open_com0com_console(&self, _port: &str) -> PalResult<Box<dyn ConsoleIo>> {
         Err(unsupported("open_com0com_console"))
@@ -241,6 +245,10 @@ impl ConsoleTransportFactory for GatedConsoleFactory {
         self.inner.bind_tcp_console()
     }
 
+    fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn ConsoleListener>> {
+        self.inner.bind_tcp_console_at(port)
+    }
+
     fn open_com0com_console(&self, port: &str) -> PalResult<Box<dyn ConsoleIo>> {
         self.inner.open_com0com_console(port)
     }
@@ -303,6 +311,10 @@ impl ConsoleTransportFactory for NativeConsoleFactory {
 
     fn bind_tcp_console(&self) -> PalResult<Box<dyn ConsoleListener>> {
         crate::console_tcp::bind_loopback_console()
+    }
+
+    fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn ConsoleListener>> {
+        crate::console_tcp::bind_loopback_console_at(port)
     }
 
     fn open_com0com_console(&self, port: &str) -> PalResult<Box<dyn ConsoleIo>> {

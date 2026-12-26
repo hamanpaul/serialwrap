@@ -1,4 +1,5 @@
 //! SC-40 P1／P3：doctor 顯示逐筆設定錯誤與實際綁定失敗原因，不查詢正式 daemon。
+mod support;
 use sw_cli::doctor_cmd::console_ports_check;
 use sw_proto::{config_types::RuntimeConfig, pydict, pyjson::PyValue};
 #[test]
@@ -19,4 +20,29 @@ fn p3_doctor_exposes_reason_and_actual_endpoint() {
     assert!(check.detail.contains("10048"));
     assert!(check.detail.contains("127.0.0.1:4040"));
     assert!(!console_ports_check(&cfg, None, None).unwrap().ok, "daemon 不可達不能宣稱綁定成功");
+}
+
+#[test]
+fn p1_p3_doctor_and_session_list_wire_diagnostics() {
+    let endpoint = "tcp://127.0.0.1:48700";
+    let response = r#"{"ok":true,"sessions":[{"com":"COM0","console_port_configured":3030,"console_port_fallback":true,"console_port_error":"Address in use (10048)","console_endpoint":"127.0.0.1:4040"}]}"#;
+    let t = support::TestEnv::posix()
+        .with_config("socket_path: tcp://127.0.0.1:48700\nwindows: {console_ports: {COM20: 48700, COM21: 3030}}\n")
+        .with_rpc_ok(endpoint, "health.ping", r#"{"ok":true}"#)
+        .with_rpc_ok(endpoint, "session.list", response);
+    let (rc, output, _) = t.run(&["doctor"]);
+    assert_eq!(rc, 0);
+    let PyValue::Dict(doc) = support::json(&output) else { panic!("doctor 須回 JSON 物件") };
+    let checks = doc.get("checks").and_then(PyValue::as_array).unwrap();
+    let check = checks.iter().find_map(|value| match value {
+        PyValue::Dict(row) if row.get("check").and_then(PyValue::as_str) == Some("console_ports") => Some(row),
+        _ => None,
+    }).expect("P3 doctor 必須接上 console_ports 診斷");
+    assert_eq!(check.get("ok"), Some(&PyValue::Bool(false)));
+    let detail = check.get("detail").and_then(PyValue::as_str).unwrap();
+    for expected in ["RPC", "設定的 port 沒綁到", "10048", "127.0.0.1:4040"] { assert!(detail.contains(expected), "{detail}"); }
+    assert_eq!(t.rpc().request_count(endpoint, "session.list"), 1);
+    let (rc, output, _) = t.run(&["session", "list"]);
+    assert_eq!(rc, 0);
+    assert_eq!(support::json(&output), support::json(response), "P3 CLI 原樣保留綁定診斷");
 }

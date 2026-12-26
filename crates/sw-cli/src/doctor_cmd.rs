@@ -2181,6 +2181,49 @@ fn check_to_dict(check: &Check) -> PyDict {
     dict
 }
 
+/// SC-40 P1／P3：設定錯誤與 runtime fallback 使用同一項 doctor 診斷。
+pub fn console_ports_check(cfg: &RuntimeConfig, rpc_port: Option<u16>, sessions: Option<&[PyValue]>) -> Option<Check> {
+    let parsed = cfg.windows_console_ports(rpc_port);
+    if parsed.ports.is_empty() && parsed.warnings.is_empty() { return None; }
+    let mut problems = parsed.warnings;
+    if let Some(sessions) = sessions {
+        for session in sessions {
+            let PyValue::Dict(row) = session else { continue; };
+            if row.get("console_port_fallback").and_then(PyValue::as_bool) == Some(true) {
+                problems.push(format!("{}：設定的 port 沒綁到：{}；目前端點 {}",
+                    row.get("com").map(py_str).unwrap_or_default(),
+                    row.get("console_port_error").map(py_str).unwrap_or_default(),
+                    row.get("console_endpoint").map(py_str).unwrap_or_default()));
+            }
+        }
+    } else if !parsed.ports.is_empty() {
+        problems.push("尚未取得 daemon session 清單，無法確認設定的 port 是否綁到".into());
+    }
+    let ok = problems.is_empty();
+    Some(Check { check: "console_ports", ok,
+        detail: if ok { "固定 console port 設定有效；已取得 session 清單".into() } else { problems.join("；") },
+        fix: Some(if ok { String::new() } else { "修正 windows.console_ports 或排除占用／系統保留埠後重啟 daemon".into() }),
+        advisory: false, extra: PyDict::new() })
+}
+
+fn check_console_ports(ctx: &mut CliCtx) -> Option<Check> {
+    let cfg = endpoint_resolve::safe_runtime_config(ctx)?;
+    // SC-40 P2：完全未設定時，不額外探測 endpoint 或呼叫 RPC。
+    let configured = cfg.windows_console_ports(None);
+    if configured.ports.is_empty() && configured.warnings.is_empty() { return None; }
+    let endpoint = endpoint_resolve::resolve_endpoint_info(ctx, &EndpointArgs { endpoint: None, socket: None, bench: None })
+        .ok().map(|r| r.endpoint).unwrap_or_else(|| plain_endpoint(ctx));
+    let port = endpoint.strip_prefix("tcp://").and_then(|s| s.rsplit(':').next()?.parse().ok());
+    // 沒有設定時維持原有 doctor 表面，也不增加 RPC。
+    let parsed = cfg.windows_console_ports(port);
+    if parsed.ports.is_empty() && parsed.warnings.is_empty() { return None; }
+    let response = client::call(ctx, &endpoint, "session.list", &PyValue::Dict(PyDict::new()),
+        30.0, &PyInt::Small(0)).ok().map(|out| out.resp);
+    let sessions = response.as_ref().filter(|r| truthy(r.get("ok")))
+        .and_then(|r| r.get("sessions")).and_then(PyValue::as_array);
+    console_ports_check(&cfg, port, sessions.map(Vec::as_slice))
+}
+
 /// 執行全部檢查（平台清單以 `caps.path_flavor` 選擇；只有找到 manifest 時才附加 `version_pairing`）。
 pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
     let windows = ctx.p.caps.path_flavor == PalPathFlavor::Windows;
@@ -2251,6 +2294,7 @@ pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
             check_wsl_systemd(ctx),
         ]
     };
+    if let Some(check) = check_console_ports(ctx) { checks.push(check); }
     if let Some(pairing) = check_version_pairing(ctx, &state) {
         checks.push(pairing);
     }

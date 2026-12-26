@@ -1,4 +1,4 @@
-//! POSIX TCP console listener（P6 Task 8）：`127.0.0.1:0`、SO_REUSEADDR（bind 前）、`listen(fd, 8)`、nonblocking；
+//! POSIX TCP console listener（P6 Task 8）：`127.0.0.1:<port>`、SO_REUSEADDR（bind 前）、`listen(fd, 8)`、nonblocking；
 //! accept 後 TCP_NODELAY（失敗忽略）與 nonblocking。寫入一律 `send(MSG_NOSIGNAL)`。
 use std::collections::HashSet;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -12,8 +12,8 @@ use crate::console_pty::{ConsoleIo, ConsoleListener};
 use crate::console_tcp::CONSOLE_TCP_BACKLOG;
 use crate::traits::{posix_io_error, IoWaker, PalError, PalResult, ReadOutcome};
 
-pub fn bind() -> PalResult<Box<dyn ConsoleListener>> {
-    let listener = bind_raw().map_err(PalError::from_errno)?;
+pub fn bind_at(port: u16) -> PalResult<Box<dyn ConsoleListener>> {
+    let listener = bind_raw(port).map_err(PalError::from_errno)?;
     let addr = listener.local_addr().map_err(posix_io_error)?;
     Ok(Box::new(TcpConsoleListener {
         endpoint: format!("{}:{}", addr.ip(), addr.port()),
@@ -21,8 +21,8 @@ pub fn bind() -> PalResult<Box<dyn ConsoleListener>> {
     }))
 }
 
-/// socket → SO_REUSEADDR → bind 127.0.0.1:0 → listen(8) → nonblocking（std 的 `TcpListener::bind` 固定 backlog 128）。
-fn bind_raw() -> Result<TcpListener, i32> {
+/// socket → SO_REUSEADDR → bind 127.0.0.1:<port> → listen(8) → nonblocking（std 的 `TcpListener::bind` 固定 backlog 128）。
+fn bind_raw(port: u16) -> Result<TcpListener, i32> {
     // SAFETY: socket 不接收指標；回傳 fd 立即由 TcpListener 接管（失敗路徑亦由其 Drop 關閉）。
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     if fd < 0 {
@@ -35,7 +35,7 @@ fn bind_raw() -> Result<TcpListener, i32> {
     // SAFETY: sockaddr_in 以 0 初始化後逐欄填值。
     let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
     sa.sin_family = libc::AF_INET as libc::sa_family_t;
-    sa.sin_port = 0;
+    sa.sin_port = port.to_be();
     sa.sin_addr = libc::in_addr {
         s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
     };

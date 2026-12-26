@@ -17,3 +17,11 @@ fn p1_bad_mapping_and_absent() {
     }
     assert!(RuntimeConfig::from_text(None).unwrap().windows_console_ports(None).warnings.is_empty());
 }
+#[test]
+fn p1_invalid_device_keys_do_not_reserve_ports() {
+    let cfg = RuntimeConfig::from_text(Some("windows: {console_ports: {1: 2020, '': 3030, COM20: 2020, COM21: 3030}}" )).unwrap();
+    let parsed = cfg.windows_console_ports(None);
+    assert_eq!(parsed.ports.get("COM20"), Some(&2020));
+    assert_eq!(parsed.ports.get("COM21"), Some(&3030));
+    assert_eq!(parsed.warnings.len(), 2, "P1 忽略格式錯誤的 key，不應阻擋其他有效筆目");
+}

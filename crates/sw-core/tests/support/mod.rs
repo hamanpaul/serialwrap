@@ -3527,6 +3527,7 @@ fn assemble_manager(
         serial: serial.clone(),
         uart_excl: Arc::new(RigExcl::for_serial(&serial)),
         console,
+        console_ports: Default::default(),
         windows_serial_console: None,
         caps: sw_pal::fakes::posix_caps(),
         wal: wal.clone(),
