@@ -81,3 +81,56 @@ fn i8_default_clock_contract_is_platform_independent() {
     let rx = clock.subscribe_changes();
     assert_eq!(rx.try_recv(), Err(crossbeam_channel::TryRecvError::Empty));
 }
+
+/// I1／I5／I6：直接覆蓋 trait 的預設等待，固定舊時間讀取與 select 之間的空窗。
+#[test]
+fn i1_i5_i6_default_wait_retains_advance_after_old_time_read() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use crossbeam_channel::{bounded, Receiver, Sender};
+
+    struct PausedRead {
+        inner: Arc<FakeClock>,
+        first: AtomicBool,
+        read: Sender<()>,
+        resume: Receiver<()>,
+    }
+    impl Clock for PausedRead {
+        fn subscribe_changes(&self) -> sw_pal::clock::ClockChanges { self.inner.subscribe_changes() }
+        fn mono_ns(&self) -> u64 {
+            let old = self.inner.mono_ns();
+            if self.first.swap(false, Ordering::SeqCst) {
+                self.read.send(()).unwrap();
+                self.resume.recv_timeout(GUARD).expect("放行第一次舊時間讀取");
+            }
+            old
+        }
+        fn sleep(&self, _: Duration) { unreachable!("預設等待不得依賴 sleep"); }
+        fn wall_unix_us(&self) -> i64 { self.inner.wall_unix_us() }
+        fn local_utc_offset_s(&self) -> i32 { self.inner.local_utc_offset_s() }
+        // 刻意不覆寫 wait_until_or_cancel，必須測到本輪新增的 recv(changed)。
+    }
+    let fake = FakeClock::at(0, 0);
+    let (read, old_read) = bounded(1);
+    let (resume, paused) = bounded(1);
+    let clock = PausedRead { inner: fake.clone(), first: AtomicBool::new(true), read, resume: paused };
+    let (cancel, cancelled) = bounded(1);
+    let (finished, done) = bounded(1);
+    // 300 秒牆鐘期限大於失敗保護；通過只能來自假時鐘通知。
+    let deadline = Duration::from_secs(300);
+    let worker = std::thread::spawn(move || {
+        let reached = clock.wait_until_or_cancel(deadline.as_nanos() as u64, &cancelled);
+        finished.send((reached, Instant::now())).unwrap();
+    });
+    old_read.recv_timeout(GUARD).unwrap();
+    let advanced = Instant::now();
+    fake.advance(deadline);
+    resume.send(()).unwrap();
+    let observed = done.recv_timeout(GUARD);
+    // 即使通知被移除，仍先取消並 join，再斷言，避免紅燈遺留 300 秒等待者。
+    if observed.is_err() { cancel.send(()).unwrap(); }
+    worker.join().unwrap();
+    let (reached, at) = observed.expect("I1：預設等待漏掉空窗內的時鐘通知");
+    assert!(reached, "I6：假時鐘已到期限應回 true");
+    assert!(at.duration_since(advanced) <= Duration::from_millis(50), "I5：期限喚醒過慢");
+    assert_eq!(fake.mono_ns(), deadline.as_nanos() as u64, "I6：不得額外推進時間");
+}
