@@ -592,3 +592,17 @@ fn close_intake_stops_feed_and_stop_reports() {
     let _: &Path = h.dir.path();
     let _ = HandlerOutcome::TimedOut;
 }
+
+/// T1、T3：新種類只接受兩個事件名稱，舊規則仍可載入與列出。
+#[test]
+fn t1_t3_session_event_schema_and_list() {
+    let h = harness(&["COM0"]);
+    for name in ["transport_stall", "transport_recovered"] {
+        let r = rule(&format!(r#"{{"kind":"session_event","pattern":{{"kind":"event","value":"{name}"}}}}"#));
+        h.engine.rule_set(&r).expect("T1：session_event 規則應載入");
+        assert_eq!(h.engine.rule_list(None, None).unwrap()[0]["kind"], PyValue::from("session_event"));
+    }
+    assert!(h.engine.rule_set(&rule(r#"{"kind":"session_event","pattern":{"kind":"event","value":"unknown"}}"#)).is_err());
+    h.engine.rule_set(&rule("{}")).unwrap();
+    h.engine.stop(Instant::now()+Duration::from_secs(30));
+}

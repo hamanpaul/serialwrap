@@ -157,3 +157,37 @@ fn probe_with_rx_delta_is_not_stall() {
     assert_eq!(s(&h.public(), "last_error"), Some("LOGIN_PROMPT_TIMEOUT"));
     assert_eq!(stall_metas(&fx), 0);
 }
+
+/// T2：同次 STALL 的三次重探不得重送；RX 恢復後才重新武裝。
+#[test]
+fn t2_session_events_survive_three_reprobes_and_error_rewrite() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_attached(Some("SHELL_PROMPT_TIMEOUT"));
+    let first = stalled_manual_reprobe(&mut h, 1);
+    let names = |fx: &[Effect]| fx.iter().filter_map(|e| match e {
+        Effect::SessionEvent(name) => Some(*name), _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(names(&first), ["transport_stall"]);
+    for _ in 0..3 {
+        let (_, fx) = h.rpc_deferred(SessionRequest::Recover { force: false, timeout_s: 10.0 });
+        let run = start_login(&fx).unwrap();
+        h.advance(Duration::from_secs(35));
+        assert!(names(&finish(&mut h, run)).is_empty());
+    }
+    let recovered = h.rx(b"x");
+    assert_eq!(names(&recovered), ["transport_recovered"]);
+    assert_eq!(names(&stalled_manual_reprobe(&mut h, 2)), ["transport_stall"]);
+}
+
+/// T6：READY 拒絕重置預約；force 才准許，且預約期間拒絕其他修改。
+#[test]
+fn t6_usb_reset_reservation_gates_ready_and_concurrent_requests() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.to_ready();
+    let r = h.rpc(SessionRequest::UsbResetBegin { force: false, real_path: None }).unwrap();
+    assert_eq!(r["ok"], PyValue::Bool(false));
+    let r = h.rpc(SessionRequest::UsbResetBegin { force: true, real_path: None }).unwrap();
+    assert_eq!(r["ok"], PyValue::Bool(true));
+    assert_eq!(h.rpc(SessionRequest::Recover { force: true, timeout_s: 10.0 }).unwrap()["ok"], PyValue::Bool(false));
+    assert_eq!(h.rpc(SessionRequest::UsbResetEnd).unwrap()["ok"], PyValue::Bool(true));
+}

@@ -1,0 +1,56 @@
+//! issue 233：T4、T5、T7、T8。所有寫入只指向本測試建立的假 sysfs。
+#![cfg(unix)]
+use sw_pal::device_source::usb_posix::SysfsUsbTopology;
+use sw_pal::traits::UsbTopology;
+use std::os::unix::fs::{symlink, PermissionsExt};
+fn fixture() -> (tempfile::TempDir, SysfsUsbTopology, std::path::PathBuf) {
+    let d = tempfile::tempdir().unwrap();
+    let dev = d.path().join("devices/usb1/1-2");
+    std::fs::create_dir_all(dev.join("1-2:1.0/ttyFAKE")).unwrap();
+    std::fs::create_dir_all(d.path().join("class/tty/ttyFAKE")).unwrap();
+    std::fs::create_dir_all(d.path().join("bus/usb/devices")).unwrap();
+    symlink(dev.join("1-2:1.0/ttyFAKE"), d.path().join("class/tty/ttyFAKE/device")).unwrap();
+    symlink(&dev, d.path().join("bus/usb/devices/1-2")).unwrap();
+    let auth = dev.join("authorized");
+    std::fs::write(&auth, "1").unwrap();
+    let usb = SysfsUsbTopology::with_root(d.path());
+    (d, usb, auth)
+}
+#[test]
+fn t4_only_explicit_reset_toggles_authorized() {
+    let (_d, usb, auth) = fixture();
+    let mut reset = usb.prepare_reset("/dev/ttyFAKE").unwrap();
+    assert_eq!(std::fs::read_to_string(&auth).unwrap(), "1");
+    assert_eq!(reset.busid(), "1-2");
+    reset.reset().unwrap();
+    assert_eq!(std::fs::read_to_string(auth).unwrap(), "1");
+}
+#[test]
+fn t5_permission_denied_changes_nothing_and_gives_exact_sudo_command() {
+    let (_d, usb, auth) = fixture();
+    std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let err = usb.prepare_reset("/dev/ttyFAKE").err().unwrap();
+    assert!(err.message.contains("sudo sh -c"));
+    assert!(err.message.contains(auth.to_str().unwrap()));
+    assert_eq!(err.exit_code, 1);
+    assert_eq!(std::fs::read_to_string(auth).unwrap(), "1");
+}
+#[test]
+fn t7_non_usb_and_missing_sysfs_fail_without_guessing() {
+    let (d, usb, auth) = fixture();
+    assert!(usb.prepare_reset("/dev/ttyMISSING").is_err());
+    assert!(usb.prepare_reset("COM20").is_err());
+    std::fs::remove_file(d.path().join("class/tty/ttyFAKE/device")).unwrap();
+    assert!(usb.prepare_reset("/dev/ttyFAKE").is_err());
+    assert_eq!(std::fs::read_to_string(auth).unwrap(), "1");
+}
+#[test]
+fn t8_rejects_topology_escape_and_wrong_usb_device() {
+    let (d, usb, auth) = fixture();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::remove_file(d.path().join("bus/usb/devices/1-2")).unwrap();
+    symlink(other.path(), d.path().join("bus/usb/devices/1-2")).unwrap();
+    assert!(usb.prepare_reset("/dev/ttyFAKE").is_err());
+    assert!(usb.prepare_reset("/dev/../../etc/passwd").is_err());
+    assert_eq!(std::fs::read_to_string(auth).unwrap(), "1");
+}
