@@ -352,8 +352,11 @@ struct Entry {
 
 impl Entry {
     /// BC-50：按需組列，身分取既有鏡像，非空純量取 actor 最後發布值，其餘未知值明確為 null。
-    fn stale_public(&self) -> PyDict {
+    fn stale_public(&self, released: Option<&crate::state_store::ReleasedRow>) -> PyDict {
         let status = *lock(&self.actor.list_status);
+        // 只沿用同一 SID、同一裝置且最後狀態仍為 RELEASED 的已提交紀錄。
+        let released = released.filter(|row| status.state.as_str() == "RELEASED"
+            && row.by_id_str() == Some(self.profile.device_by_id.as_str()));
         pydict! {
             "session_id" => self.sid.clone(),
             "profile" => self.profile.template.profile_name.clone(),
@@ -396,9 +399,9 @@ impl Entry {
             "rx_rate_bps" => PyValue::Null,
             "outstanding_commands" => PyValue::Int(PyInt::Small(status.outstanding_commands as i128)),
             "activity_classification" => status.activity_classification,
-            "released_by" => PyValue::Null,
-            "released_at" => PyValue::Null,
-            "released_reason" => PyValue::Null,
+            "released_by" => released.map_or(PyValue::Null, |row| row.released_by.clone()),
+            "released_at" => released.map_or(PyValue::Null, |row| row.released_at.clone()),
+            "released_reason" => released.map_or(PyValue::Null, |row| row.reason.clone()),
             "capture" => PyValue::Null,
             "drain_stalled" => status.drain_stalled,
             "drain_timeout_epoch" => PyValue::Null,
@@ -407,6 +410,16 @@ impl Entry {
             "stale_reason" => "actor_unresponsive"
         }
     }
+}
+
+/// BC-50：只接受與登記身分同版的 actor 回覆；同一 handle 在重物化途中也可能已換 profile。
+fn merge_list_response(registered: &mut PyDict, mut response: PyDict) {
+    for key in ["session_id", "profile", "com", "act_no", "device_by_id", "platform", "profile_source", "command_capable"] {
+        if registered.get(key) != response.get(key) { return; }
+    }
+    // alias 的權威在 manager，且必須與本次登記取樣同版，不能在等待後重新讀取。
+    response.insert("alias", registered.get("alias").cloned().unwrap_or(PyValue::Null));
+    *registered = response;
 }
 
 static NEXT_ATTACH_OP_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -9670,15 +9683,21 @@ impl SessionManager {
 
     /// 依 session_id 排序；actor 失聯保留已登記的列，全部送出與回覆共用一個期限。
     pub fn list_sessions(&self) -> Vec<PyDict> {
-        let deadline = Instant::now() + self.shared.query_timeout();
         // 同一個登記快照同時保留列與 actor；查詢途中退休或移除也不得無聲少列。
-        let mut entries: Vec<_> = lock(&self.shared.inner).sessions.values()
-            .map(|entry| (entry.sid.clone(), entry.actor.clone(), entry.stale_public()))
-            .collect();
+        let mut entries: Vec<_> = {
+            let inner = lock(&self.shared.inner);
+            let model = lock(&self.shared.model);
+            inner.sessions.values().map(|entry| (
+                entry.sid.clone(), entry.actor.clone(),
+                entry.stale_public(model.materialized_release(&entry.sid)),
+            )).collect()
+        };
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let sids: Vec<_> = entries.iter().map(|(sid, _, _)| sid.clone()).collect();
         // 計畫 C1（Q6）：一次請求只掃一次 `/proc`，全部 session 共用同一份快照。
         self.shared.send_console_scan_all(&sids);
+        // holder 掃描仍先於 GetState；actor 的共用預算由可開始送出請求時起算。
+        let deadline = Instant::now() + self.shared.query_timeout();
         let channels: Vec<_> = entries.iter().map(|_| crossbeam_channel::bounded(1)).collect();
         // 0＝待送，1＝待回覆，2＝完成。滿載 mailbox 也參與 Select，不阻擋其他 actor。
         let mut states = vec![0; entries.len()];
@@ -9710,23 +9729,17 @@ impl SessionManager {
             };
             let Some((i, state, row)) = completed else { break; };
             states[i] = state;
-            if let Some(row) = row { entries[i].2 = row; }
+            if let Some(row) = row { merge_list_response(&mut entries[i].2, row); }
         }
         // 期限到時仍收下已排入回覆通道的正常列，不再等未回應的 actor。
         for (i, (_, _, row)) in entries.iter_mut().enumerate() {
             if states[i] == 1 {
                 if let Some(response) = channels[i].1.try_recv().ok().and_then(Result::ok).and_then(|reply| session_of(&reply)) {
-                    *row = response;
+                    merge_list_response(row, response);
                 }
             }
         }
-        let inner = lock(&self.shared.inner);
-        entries.into_iter().map(|(sid, _, mut row)| {
-            if let Some(entry) = inner.sessions.get(&sid) {
-                row.insert("alias", PyValue::from(entry.profile.alias.clone()));
-            }
-            row
-        }).collect()
+        entries.into_iter().map(|(_, _, row)| row).collect()
     }
 
     /// 交接專用完整 session 快照；任何 actor 查詢失敗都回傳該 session 的 COM，呼叫端必須 fail closed。

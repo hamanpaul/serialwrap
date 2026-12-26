@@ -524,7 +524,7 @@
         "stale": {
           "type": "boolean",
           "const": true,
-          "x-conditional": "僅 Rust session.list 的 actor 未回應列；正常回覆不出現"
+          "x-conditional": "僅 Rust session.list 在期限內未取得符合登記身分的 actor 回覆時出現；正常回覆不出現"
         },
         "stale_reason": {
           "type": "string",

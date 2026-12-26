@@ -834,6 +834,8 @@ impl Service {
             .manager
             .list_sessions()
             .into_iter()
+            // BC-50：owner 仍優先查；非 owner 若本輪已未回應，不再追加一次路由期限。
+            .filter(|s| s.get("stale") != Some(&PyValue::Bool(true)))
             .filter_map(|s| s.get("session_id").and_then(PyValue::as_str).map(str::to_string))
             .filter(|sid| Some(sid) != owner.as_ref());
         for sid in owner.clone().into_iter().chain(others) {
