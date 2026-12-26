@@ -325,6 +325,16 @@
       "source": "w4/run.tsv",
       "status": "0"
     },
+    "sw-cli::test::startup_c8": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-cli::test::stop_diagnostics": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-cli::test::support_selftest": {
       "seconds": 0.1,
       "source": "w3/job.log",
@@ -339,6 +349,11 @@
       "seconds": 44.6,
       "source": "w3/job.log",
       "status": "0"
+    },
+    "sw-cli::test::usb_reset_i233": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-cli::test::wintask_scoped_stop": {
       "seconds": 0.1,
@@ -800,6 +815,11 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-core::test::session_event_feedback_i233": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::session_manager": {
       "seconds": 25.4,
       "source": "w4/run.tsv",
@@ -870,6 +890,11 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-core::test::v053_idle_waits": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::v053_mem_command_record": {
       "seconds": 1.2,
       "source": "w4/run.tsv",
@@ -884,6 +909,11 @@
       "seconds": 0.2,
       "source": "w4/run.tsv",
       "status": "0"
+    },
+    "sw-core::test::v053_session_list": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-core::test::v053_single_handle": {
       "seconds": 32.7,
@@ -1126,6 +1156,11 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-daemon::test::profile_reload": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-daemon::test::reattach_retry_rpc": {
       "seconds": 0.3,
       "source": "w4/run.tsv",
@@ -1170,6 +1205,16 @@
       "seconds": 0.2,
       "source": "w4/run.tsv",
       "status": "0"
+    },
+    "sw-daemon::test::usb_reset_i233": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-daemon::test::v053_list_clients": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-daemon::test::v053_spool_rpc": {
       "seconds": 16.0,
@@ -1379,10 +1424,20 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-pal::test::usb_reset_i233": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-pal::test::usb_topology": {
       "seconds": 0.0,
       "source": "w4/run.tsv",
       "status": "0"
+    },
+    "sw-pal::test::v053_idle_clock": {
+      "seconds": 10.0,
+      "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-pal::test::wal_fs": {
       "seconds": 5.0,

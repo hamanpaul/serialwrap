@@ -534,6 +534,7 @@ fn stop_bounds_total_write_time_with_trickle_reader() {
     let mut c = connect(port);
     c.write_all(b"{\"id\":1,\"method\":\"huge\"}\n").unwrap();
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (first_tx, first_rx) = crossbeam_channel::bounded::<()>(1);
     let reader = {
         let done = done.clone();
         let mut c2 = c.try_clone().unwrap();
@@ -542,17 +543,16 @@ fn stop_bounds_total_write_time_with_trickle_reader() {
             while !done.load(Ordering::SeqCst) {
                 match c2.read(&mut buf) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => std::thread::sleep(Duration::from_millis(200)),
+                    Ok(_) => {
+                        let _ = first_tx.try_send(());
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
                 }
             }
         })
     };
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while h.0.lock().unwrap().is_empty() {
-        assert!(Instant::now() < deadline, "handler 未被呼叫");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(Duration::from_millis(300));
+    // 等到回應真的開始傳送才停止：覆蓋率插樁下編碼這筆大回應就要數秒，那段時間不屬於「正在寫」。
+    first_rx.recv_timeout(Duration::from_secs(60)).expect("讀取端應開始收到 huge 回應");
     let t0 = Instant::now();
     let converged = server.stop(Duration::from_secs(5));
     let took = t0.elapsed();
@@ -761,7 +761,7 @@ fn s1_stop_bounds_write_when_reader_drains_512kib_every_50ms() {
     let (first_tx, first_rx) = crossbeam_channel::bounded::<()>(1);
     let reader = {
         let mut c2 = c.try_clone().unwrap();
-        c2.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(60))).unwrap();  // 覆蓋率插樁下，第一個位元組可能要等數秒的編碼
         std::thread::spawn(move || -> usize {
             let mut total = 0usize;
             let mut buf = vec![0u8; 64 * 1024];
@@ -788,7 +788,7 @@ fn s1_stop_bounds_write_when_reader_drains_512kib_every_50ms() {
         })
     };
     first_rx
-        .recv_timeout(Duration::from_secs(15))
+        .recv_timeout(Duration::from_secs(60))
         .expect("讀取端應開始收到 huge 回應");
     let t0 = Instant::now();
     let converged = server.stop(Duration::from_secs(5));
@@ -815,7 +815,7 @@ fn s1_stop_bounds_write_when_reader_never_reads() {
     let mut c = connect(port);
     c.write_all(b"{\"id\":1,\"method\":\"huge\"}\n").unwrap();
     backpressure
-        .recv_timeout(Duration::from_secs(15))
+        .recv_timeout(Duration::from_secs(60))
         .expect("S1：48 MiB 回應在讀取端不收時，伺服器端必須遇到寫入背壓");
     let t0 = Instant::now();
     let converged = server.stop(Duration::from_secs(5));
@@ -977,7 +977,7 @@ fn s4_unstopped_slow_reader_and_large_response_keep_behavior_and_throughput() {
         .write_all(b"{\"id\":1,\"method\":\"huge\"}\n{\"id\":2,\"method\":\"ping\"}\n")
         .unwrap();
     backpressure
-        .recv_timeout(Duration::from_secs(15))
+        .recv_timeout(Duration::from_secs(60))
         .expect("S4：慢讀客戶端下伺服器端必須先遇到寫入背壓");
     std::thread::sleep(Duration::from_millis(2400));
     // 48 MiB 單行不能逐位元組讀：改用大緩衝 BufRead。

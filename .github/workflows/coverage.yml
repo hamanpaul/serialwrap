@@ -131,6 +131,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/rust/gate_prereqs_windows.py --ci --github-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # sw-core 與 sw-proto 沒有平台條件編譯，Linux 已量到同一份程式碼；Windows 再跑它們的插樁測試只會逾時，不增加平台專屬的行。
       - name: "插樁建置並量測（Windows 分批 ${{ matrix.shard }}/${{ strategy.job-total }}）"
         shell: pwsh
         env:
@@ -139,7 +140,7 @@ jobs:
           TEMP: ${{ runner.temp }}
           PYTHONUTF8: "1"  # hosted runner 預設 cp1252（與 tests.yml 相同）
         run: |
-          python -m scripts.rust.coverage_v053 run --max-seconds 4200 --deadline-epoch $env:SW_COVERAGE_DEADLINE_EPOCH --platform windows --shard ${{ matrix.shard }}/${{ strategy.job-total }} --out target/coverage/windows-shard-${{ matrix.shard }}
+          python -m scripts.rust.coverage_v053 run --max-seconds 4200 --deadline-epoch $env:SW_COVERAGE_DEADLINE_EPOCH --platform windows --package sw-pal --package sw-cli --package sw-daemon --package sw-com0com-helper --shard ${{ matrix.shard }}/${{ strategy.job-total }} --out target/coverage/windows-shard-${{ matrix.shard }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: "補齊中斷或前置失敗的紀錄"
         if: ${{ always() }}
