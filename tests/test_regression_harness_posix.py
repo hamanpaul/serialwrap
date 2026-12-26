@@ -124,3 +124,80 @@ def test_i282_echo_watcher_freezes_shell_then_releases_on_done_signal(tmp_path):
         while f"I282_ECHO_RESTORED_{nonce}".encode() not in proc.output and time.monotonic() < deadline:
             proc.pump(0.2)
         assert f"I282_ECHO_RESTORED_{nonce}".encode() in proc.output
+
+
+def test_i282_echo_watcher_cancels_guard_so_later_rounds_keep_full_hold(tmp_path):
+    """連跑 4 輪（預設 hold_s=3）：每輪解凍後須取消當輪失效保險，第 3、4 輪凍結不得被前輪保險縮短。"""
+    work_dir = tmp_path / "dut_tmp"
+    work_dir.mkdir()
+    nonce = os.urandom(4).hex()
+    hold_s = 3
+    max_rounds = 4
+    chunk_size = 8
+    upload = work_dir / f".sw_upload_{os.urandom(6).hex()}"
+    done_path = work_dir / f".i282-echo-watcher-{nonce}.done"
+    script_path = tmp_path / "watcher.sh"
+    script_path.write_text(
+        f07._echo_stall_watcher_script(
+            nonce=nonce, chunk_size=chunk_size, hold_s=hold_s, max_rounds=max_rounds,
+            tmp_dir=str(work_dir),
+        ),
+        encoding="utf-8",
+    )
+
+    rounds: list[tuple[int, float, float]] = []
+    with _spawn_watcher_on_pty(script_path) as proc:
+        proc.pump(0.5)
+        assert proc.state() != "T"
+
+        for round_idx in range(1, max_rounds + 1):
+            upload.write_bytes(b"x" * (chunk_size * 2 * round_idx))
+            # 等待進入第 round_idx 輪凍結狀態 'T'
+            freeze_deadline = time.monotonic() + 6.0
+            last_running = time.monotonic()
+            freeze_start: float | None = None
+            while time.monotonic() < freeze_deadline:
+                proc.drain_nowait()
+                now = time.monotonic()
+                if proc.state() == "T":
+                    freeze_start = now
+                    break
+                last_running = now
+                time.sleep(0.02)
+            assert freeze_start is not None, f"第 {round_idx} 輪未進入凍結狀態"
+
+            # 等待自動解凍（離開 'T'）
+            thaw_deadline = freeze_start + hold_s + 5.0
+            thaw_at: float | None = None
+            while time.monotonic() < thaw_deadline:
+                proc.drain_nowait()
+                now = time.monotonic()
+                if proc.state() != "T":
+                    thaw_at = now
+                    break
+                time.sleep(0.02)
+            assert thaw_at is not None, f"第 {round_idx} 輪逾時未解凍"
+
+            # 標記應已寫到 PTY
+            marker_deadline = time.monotonic() + 6.0
+            marker = f"I282_ECHO_OFF_{nonce}_{round_idx}".encode()
+            while marker not in proc.output and time.monotonic() < marker_deadline:
+                proc.pump(0.05)
+            assert marker in proc.output, f"缺少第 {round_idx} 輪標記"
+
+            upper = thaw_at - last_running
+            observed = thaw_at - freeze_start
+            rounds.append((round_idx, round(upper, 3), round(observed, 3)))
+            assert upper >= hold_s and observed >= hold_s - 0.25, (
+                f"第 {round_idx} 輪凍結時間短於 hold_s={hold_s}s："
+                f"upper={upper:.3f}s、observed={observed:.3f}s（已記錄輪次：{rounds}）"
+            )
+
+        # 觸發復原並確認 watcher 正常退出
+        done_path.touch()
+        deadline = time.monotonic() + 6.0
+        while f"I282_ECHO_RESTORED_{nonce}".encode() not in proc.output and time.monotonic() < deadline:
+            proc.pump(0.1)
+        assert f"I282_ECHO_RESTORED_{nonce}".encode() in proc.output
+
+    assert len(rounds) == max_rounds

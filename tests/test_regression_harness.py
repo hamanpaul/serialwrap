@@ -497,12 +497,17 @@ def test_i282_echo_watcher_waits_for_restore_signal_and_has_fallback_cleanup():
     assert 'kill -CONT "$shell_pid"' in script
     assert "I282_ECHO_OFF_%s_%s" in script
     assert "sleep 9; kill -CONT" in script, "watcher 被殺時 shell 不得永久凍結"
+    assert "guard_pid=$!" in script, "每輪須記錄失效保險 PID，正常解凍後取消"
     assert '[ -e "$done_path" ] && break 2' in script, "凍結過後收到 done 仍須印出復原標記"
     assert '[ "$shell_pid" -gt 1 ] || exit 1' in script, "PPID 不可能是 init"
-    # echo 只在核心回顯時才動，且必須先復原再解凍，否則與行編輯器競爭 tty 模式。
-    assert script.index('stty echo </dev/tty\n    echo_off=') < script.index(
-        'kill -CONT "$shell_pid"\n    target_size'
-    )
+    # echo 只在核心回顯時才動，且必須先復原再解凍，否則與行編輯器競爭 tty 模式；
+    # 下一輪門檻亦須在解凍前算妥，避免 shell 恢復執行後的寫入混入基準。
+    loop_next_target = script.index('    target_size=$(( $(size_of "$first")')
+    loop_echo_restore = script.index('stty echo </dev/tty\n    echo_off=')
+    loop_cont = script.index('    kill -CONT "$shell_pid"\n')
+    loop_cancel = script.index('kill "$guard_pid"', loop_cont)
+    loop_end = script.index('  done\nfi\n', loop_cont)
+    assert loop_next_target < loop_echo_restore < loop_cont < loop_cancel < loop_end
 
 
 def test_i282_echo_watcher_rejects_non_positive_parameters():

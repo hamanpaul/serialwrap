@@ -628,9 +628,11 @@ shell_pid=$PPID
 [ "$shell_pid" -gt 1 ] || exit 1
 done_path={done_path_expr}
 echo_off=
+guard_pid=
 cleanup() {{
   [ -z "$echo_off" ] || stty echo </dev/tty >/dev/null 2>&1 || :
   kill -CONT "$shell_pid" >/dev/null 2>&1 || :
+  [ -z "$guard_pid" ] || kill "$guard_pid" >/dev/null 2>&1 || :
   rm -f "$0" "$done_path"
 }}
 trap cleanup EXIT
@@ -666,7 +668,8 @@ if [ -n "$first" ]; then
     done
     [ "$(size_of "$first")" -ge "$target_size" ] || break
     round=$((round + 1))
-    ( sleep {guard_s}; kill -CONT "$shell_pid" ) >/dev/null 2>&1 </dev/null &
+    ( trap - EXIT HUP INT TERM; sleep {guard_s}; kill -CONT "$shell_pid" ) >/dev/null 2>&1 </dev/null &
+    guard_pid=$!
     kill -STOP "$shell_pid" || exit 1
     # 只有 tty 目前開著 ECHO（核心回顯的 shell）才需要關；行編輯器讀取中 ECHO 本來就是關的，
     # 此時再開關會讓之後的字元被核心與編輯器各回顯一次。
@@ -685,11 +688,17 @@ if [ -n "$first" ]; then
       sleep 1
       held=$((held + 1))
     done
+    # 趁 shell 仍在凍結中先算下一輪門檻，避免解凍後（或等待 guard 收屍期間）已寫入的 chunk 被吃進基準。
+    target_size=$(( $(size_of "$first") + {chunk_size * 2} ))
     # 先復原 echo 再解凍：shell 解凍後會立刻改動 tty 模式，順序反過來會與它競爭。
     [ -z "$echo_off" ] || stty echo </dev/tty
     echo_off=
     kill -CONT "$shell_pid"
-    target_size=$(( $(size_of "$first") + {chunk_size * 2} ))
+    if [ -n "$guard_pid" ]; then
+      kill "$guard_pid" >/dev/null 2>&1 || :
+      wait "$guard_pid" >/dev/null 2>&1 || :
+      guard_pid=
+    fi
   done
 fi
 if [ "$round" -gt 0 ]; then
