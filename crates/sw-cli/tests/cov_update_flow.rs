@@ -969,6 +969,7 @@ fn fresh_wsl_without_systemd() -> TestEnv {
         .with_new_daemon_reporting_version(CURRENT_VERSION)
         .with_wsl(true)
         .with_systemd(false)
+        .with_fs_read_override("/etc/wsl.conf", b"[network]\ngenerateResolvConf=false\n")
 }
 
 #[test]
@@ -977,7 +978,8 @@ fn first_install_on_wsl_without_systemd_lists_the_wsl_conf_command_it_did_not_ru
     let (rc, out, _) = t.run_from_bundle(&["setup", "--user"]);
     assert_eq!(rc, 0, "{out}");
     let j = json(&out);
-    let staged = t.home().join(".local/share/serialwrap/wsl.conf").to_string_lossy().into_owned();
+    let staged_path = t.home().join(".local/share/serialwrap/wsl.conf");
+    let staged = staged_path.to_string_lossy().into_owned();
     assert_eq!(
         j["wsl_pending"],
         PyValue::List(vec![PyValue::List(
@@ -985,6 +987,9 @@ fn first_install_on_wsl_without_systemd_lists_the_wsl_conf_command_it_did_not_ru
         )]),
         "沒有 --with-sudo 時只列出待執行命令"
     );
+    let merged = std::fs::read_to_string(&staged_path).unwrap();
+    assert!(merged.contains("[network]") && merged.contains("generateResolvConf = false"), "既有區段必須保留：{merged}");
+    assert!(merged.contains("[boot]") && merged.contains("systemd = true"), "必須補入 systemd = true：{merged}");
     assert_eq!((j["wsl_systemd_enabled"].clone(), j["needs_restart"].clone()), (PyValue::Bool(false), PyValue::Bool(false)));
     assert!(j.get_key("hint").is_none());
     assert!(!t.calls().iter().any(|c| c.get(1).map(String::as_str) == Some("install")), "不得自行執行 sudo：{:?}", t.calls());
@@ -996,6 +1001,10 @@ fn first_install_on_wsl_with_sudo_writes_wsl_conf_and_asks_for_a_restart() {
     let (rc, out, _) = t.run_from_bundle(&["setup", "--user", "--with-sudo"]);
     assert_eq!(rc, 0, "{out}");
     let j = json(&out);
+    let staged_path = t.home().join(".local/share/serialwrap/wsl.conf");
+    let merged = std::fs::read_to_string(&staged_path).unwrap();
+    assert!(merged.contains("[network]") && merged.contains("generateResolvConf = false"), "既有區段必須保留：{merged}");
+    assert!(merged.contains("[boot]") && merged.contains("systemd = true"), "必須補入 systemd = true：{merged}");
     assert_eq!((j["wsl_systemd_enabled"].clone(), j["needs_restart"].clone()), (PyValue::Bool(true), PyValue::Bool(true)));
     assert!(s(&j, "hint").contains("wsl --shutdown"), "{j:?}");
     assert!(j.get_key("wsl_pending").is_none());
@@ -1103,16 +1112,26 @@ fn cross_mode_update_reverts_when_the_config_cannot_be_loaded_to_record_the_new_
 
 #[test]
 fn update_snapshot_skips_task_export_when_no_task_is_registered() {
-    let t = win_idle_update();
+    let t = win_idle_update().with_crash_at("snapshot_taken:after_effect");
     t.service().query_script(vec![sw_pal::service_ctl::TaskQuery::NotFound]);
-    let (_rc, _j, _) = run_json(&t, &["setup"]);
+    let (rc, _, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 137, "必須停在 snapshot_taken 完成後的中斷點以驗證快照內容");
+    let journal = t.journal_json().expect("必須已寫入 snapshot_taken journal");
+    assert_eq!(journal["step"], "snapshot_taken", "{journal:?}");
+    let snapshot_dir = t.install_root().join("install-journal.snapshot");
+    let original_path = snapshot_dir.join("original.json");
+    assert!(original_path.exists(), "快照必須寫出 original.json");
+    let original = json(&std::fs::read_to_string(&original_path).unwrap());
+    assert_eq!(original["supervisor"]["mode"], "windows-task");
+    assert_eq!(original["supervisor"]["enabled"], PyValue::Null);
+    assert_eq!(original["supervisor"]["running"], false);
     assert!(
         !t.calls().iter().any(|c| c.first().map(String::as_str) == Some("schtasks") && c.get(1).map(String::as_str) == Some("/Query")),
         "沒有註冊也沒在跑：不得匯出 Task XML：{:?}",
         t.calls()
     );
     assert!(
-        !t.install_root().join("install-journal.snapshot").join("registered.task.xml").exists(),
+        !snapshot_dir.join("registered.task.xml").exists(),
         "快照裡不得有 Task XML"
     );
 }
@@ -1215,4 +1234,72 @@ fn first_install_on_a_selected_port_reverts_when_a_released_session_is_not_liste
     assert_eq!(j["install"]["reverted"], true, "{j:?}");
     assert_eq!(j["install"]["revert_pending"], false, "{j:?}");
     assert!(sw_cli::install_layout::read_current(&t.root()).unwrap().is_none(), "首次安裝驗證失敗必須回退");
+}
+
+#[test]
+fn rollback_refuses_when_previous_version_directory_disappears_after_manifest_read() {
+    // Previous 與 Current 的 manifest 皆可讀且 schema 相容，但在讀完 Previous manifest 後版本目錄被移走：
+    // 後續 `is_dir(&target_dir)` 必須攔截並回報 Previous 版本目錄不存在，不得啟動交易或改動 current。
+    let probe = rb();
+    let prev_dir = probe.root().versions.join("0.4.0");
+    let t = probe.with_fs_after_read_suffix("versions/0.4.0/release-manifest.json", move || {
+        std::fs::remove_dir_all(&prev_dir).expect("移除 Previous 版本目錄失敗");
+    });
+    let current_before = std::fs::read(&t.root().current_file).unwrap();
+    let (rc, j, _) = run_json(&t, &["setup", "--rollback"]);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INVALID_ARGS", "rollback_verify", "rollback_unavailable")
+    );
+    assert_eq!(s(&j, "message"), "沒有可回滾的 Previous 版本（Previous 版本目錄不存在）");
+    assert!(acts(&t).is_empty(), "不得動監管項");
+    assert_eq!(std::fs::read(&t.root().current_file).unwrap(), current_before, "current 不得被改");
+    assert!(t.journal_json().is_none(), "驗證階段拒絕不得留下 journal");
+}
+
+#[test]
+fn windows_install_refuses_non_loopback_unix_socket_and_unavailable_explicit_port() {
+    // 沒有執行中的 daemon、目標模式為 WindowsTask 但 target_endpoint 為 Unix socket：
+    // safety_check 以 AF_UNIX 確認無 daemon 後，Windows 埠選用邏輯必須以 invalid_loopback_endpoint 拒絕。
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("on-demand", false, false)
+        .with_process();
+    let bundle = t.bundle_dir();
+    let report = t.with_cli_ctx(|ctx| {
+        sw_cli::rollback::run_update(ctx, &bundle, &sw_pal::traits::SupervisionMode::WindowsTask, false, false)
+    });
+    assert!(!report.ok, "{report:?}");
+    assert_eq!(
+        (report.error_code, report.phase, report.reason.as_deref(), report.message.as_deref()),
+        (
+            Some("INVALID_ARGS"),
+            Some("update_safety_check"),
+            Some("invalid_loopback_endpoint"),
+            Some("Windows setup 需要本機 loopback TCP socket_path"),
+        )
+    );
+    assert!(t.journal_json().is_none(), "拒絕後 journal 必須清除");
+    assert!(sw_cli::install_layout::read_current(&t.root()).unwrap().is_none());
+
+    // 明確指定 TCP 埠但該埠無法 bind：須以 explicit_port_unavailable 拒絕，不得自動換埠。
+    let mock_listen = std::sync::Arc::new(MockRpcListenerFactory::with_filter(|port| port != 48799));
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_bundle(CURRENT_VERSION)
+        .with_config("supervision_mode: on-demand\nsocket_path: tcp://127.0.0.1:48799\n")
+        .with_supervisor_state("on-demand", false, false)
+        .with_process()
+        .with_rpc_listen(mock_listen);
+    let (rc, j, _) = run_json(&t, &["setup", "--on-demand"]);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INVALID_ARGS", "update_safety_check", "explicit_port_unavailable")
+    );
+    assert!(s(&j, "message").contains("netsh int ipv4"), "{j:?}");
+    assert!(t.journal_json().is_none(), "拒絕後 journal 必須清除");
+    assert!(sw_cli::install_layout::read_current(&t.root()).unwrap().is_none());
 }

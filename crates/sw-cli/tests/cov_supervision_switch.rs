@@ -331,3 +331,97 @@ fn switch_reports_failed_hard_stop_after_a_handoff_the_daemon_never_honours() {
     assert!(acts(&t).iter().any(|a| a.starts_with("release_autostart")), "失敗後必須撤銷 hold：{:?}", acts(&t));
     assert!(!hold_file(&t).exists(), "撤銷成功後 hold 紀錄必須清掉");
 }
+
+#[test]
+fn switch_releases_hold_when_writing_persisted_hold_record_fails() {
+    // 第 1 次寫入 autostart-hold.json（placeholder）成功，取得 hold 後第 2 次寫入（persisted）失敗：
+    // 必須撤銷 hold、移除 hold 紀錄並回報 autostart_hold_record。
+    let t = wintask_env()
+        .with_idle_daemon(EP, 4242)
+        .with_fs_fault_write_suffix_after("autostart-hold.json", 1);
+    let (rc, out, _) = t.run(&["supervision-mode", "set", "on-demand"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "supervision_set_safety_check", "autostart_hold_record")
+    );
+    assert!(s(&j, "message").contains("fake write fault"), "{j:?}");
+    assert_eq!(t.fs_write_fault_hits(), 1);
+    assert_eq!(acts(&t), ["hold_autostart", "release_autostart:true"], "寫入失敗必須撤銷剛取得的 hold");
+    assert!(!hold_file(&t).exists(), "撤銷後必須移除 placeholder hold 紀錄");
+    assert!(t.rpc().requests().iter().all(|r| r.1 != "daemon.handoff_stop"), "不得繼續送交接");
+}
+
+#[test]
+fn switch_finishes_hold_when_updating_hold_record_after_handoff_fails() {
+    // 交接成功後第 3 次寫入 autostart-hold.json 失敗：必須附 previous_mode、撤銷 hold 並清掉 hold 紀錄。
+    let t = wintask_env()
+        .with_idle_daemon(EP, 4242)
+        .with_fs_fault_write_suffix_after("autostart-hold.json", 2);
+    let (rc, out, _) = t.run(&["supervision-mode", "set", "on-demand"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason"), s(&j, "previous_mode")),
+        ("INTERNAL_ERROR", "supervision_set_safety_check", "autostart_hold_record", "windows-task")
+    );
+    assert!(s(&j, "message").contains("fake write fault"), "{j:?}");
+    assert_eq!(t.fs_write_fault_hits(), 1);
+    assert!(acts(&t).iter().any(|a| a.starts_with("release_autostart")), "必須撤銷 hold：{:?}", acts(&t));
+    assert!(!hold_file(&t).exists(), "撤銷成功後必須清掉 hold 紀錄");
+}
+
+#[test]
+fn switch_without_initial_daemon_reports_relaunched_instance_appearing_before_reconcile() {
+    // safety_check 時沒有 daemon（snapshot=None），進入 ensure_released_or_rehandoff 時行程掃描出現新實例
+    // 且交接連線被拒：必須回報失敗並附 relaunched.pid，同時撤銷 hold。
+    let appeared = DaemonProc::win(8181, EP);
+    let t = TestEnv::windows()
+        .with_supervisor_state("windows-task", true, true)
+        .with_config("supervision_mode: windows-task\n")
+        .with_rpc_refused(EP);
+    t.procs().script(vec![vec![], vec![appeared.clone()], vec![appeared]]);
+    let (rc, out, _) = t.run(&["supervision-mode", "set", "on-demand"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!((s(&j, "phase"), s(&j, "previous_mode")), ("supervision_set_safety_check", "windows-task"));
+    assert_eq!(j["relaunched"]["pid"], 8181, "必須附帶新出現實例的 pid：{j:?}");
+    assert!(acts(&t).iter().any(|a| a.starts_with("release_autostart")), "失敗後必須撤銷 hold：{:?}", acts(&t));
+    assert!(!hold_file(&t).exists());
+}
+
+#[test]
+fn switch_reports_hold_release_failure_after_reconcile_and_notes_force_ignored() {
+    let t = wintask_env().with_idle_daemon(EP, 4242);
+    t.service().respond(refusal("windows-task", "hold_autostart", true));
+    t.service().respond(refusal("windows-task", "release_autostart", false));
+    let (rc, out, _) = t.run(&["supervision-mode", "set", "on-demand", "--force"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "previous_mode"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "supervision_set_release", "windows-task", "autostart_release_failed")
+    );
+    assert_eq!(j["force_ignored"], true, "--force 不適用時必須標記 force_ignored：{j:?}");
+    assert_eq!(j["autostart_release_error"]["release"]["hint"], "service refused");
+    assert_eq!(j["autostart_release_error"]["release"]["rc"], 1);
+    assert!(hold_file(&t).exists(), "撤銷失敗時必須保留 autostart-hold.json 供下次復原");
+}
+
+#[test]
+fn switch_reports_hold_file_removal_failure_after_releasing_hold() {
+    let t = wintask_env()
+        .with_idle_daemon(EP, 4242)
+        .with_fs_fault_remove_suffix("autostart-hold.json");
+    let (rc, out, _) = t.run(&["supervision-mode", "set", "on-demand"]);
+    assert_eq!(rc, 2, "{out}");
+    let j = json(&out);
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "supervision_set_release", "autostart_release_failed")
+    );
+    assert!(s(&j, "autostart_release_error").contains("fake remove fault"), "{j:?}");
+    assert!(acts(&t).iter().any(|a| a.starts_with("release_autostart")), "必須已完成監管 hold 撤銷：{:?}", acts(&t));
+    assert!(hold_file(&t).exists(), "刪除失敗時檔案仍在磁碟上");
+}

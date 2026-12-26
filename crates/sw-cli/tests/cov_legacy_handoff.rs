@@ -352,3 +352,108 @@ fn relaunched_daemon_with_a_busy_session_is_refused_after_the_first_stop() {
     assert_eq!(j["legacy_daemon_stopped"], true, "第一個舊 daemon 已停止");
     assert_eq!(methods(&t).iter().filter(|m| *m == "daemon.stop").count(), 1, "忙碌的重拉實例不得被停");
 }
+
+#[test]
+fn legacy_systemctl_stop_failure_when_daemon_already_exited_reports_stopped() {
+    // systemctl stop 回錯，但目標舊 daemon 實際已不在：回報 legacy_stop_failed 且標註 legacy_daemon_stopped=true，不重啟任何 daemon。
+    let base = TestEnv::posix()
+        .with_install_root()
+        .with_bundle("0.4.0")
+        .with_systemd(true)
+        .with_var("USER", "alice")
+        .with_supervisor_state("systemd-user", true, true);
+    let ep = base.default_socket();
+    let t = base.with_legacy_daemon(&ep, 4242).with_legacy_main_pid("systemd-user").with_new_daemon_after_legacy("0.4.0");
+    t.service().respond(ServiceResult { ok: true, mode: "systemd-user".into(), action: "hold_autostart".into(), rc: Some(0), stdout: None, stderr: None, error_code: None, hint: None, phase: None });
+    t.service().respond(ServiceResult { ok: false, mode: "systemd-user".into(), action: "stop".into(), rc: Some(5), stdout: None, stderr: None, error_code: Some("INTERNAL_ERROR"), hint: Some("unit disappeared".into()), phase: None });
+    // 送出 stop（service.action(Stop)）後舊行程即消失，alive 檢查為 false。
+    let stopped = t.service().stop_signal();
+    t.procs().alive_while(4242, std::sync::Arc::new(move || !stopped.load(std::sync::atomic::Ordering::SeqCst)));
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--user"]);
+    let j = json(&out);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("INTERNAL_ERROR", "legacy_stop_failed"), "{j:?}");
+    assert_eq!(j["legacy_daemon_stopped"], true, "行程已結束時必須標記 legacy_daemon_stopped=true：{j:?}");
+    assert!(s(&j, "restart_hint").contains("systemctl --user start serialwrap"), "{j:?}");
+    assert_eq!(t.process().spawn_count(), 0, "不得重啟任何 daemon");
+}
+
+#[test]
+fn legacy_journal_write_failure_at_stop_sent_and_stopped_stages_reports_journal_write_failed() {
+    // 放行前 7 次 install-journal.json（Lock／Verify／SafetyCheck／SnapshotTaken／StopSupervisor／hold／captured），
+    // 第 8 次（stop_sent）寫入失敗：pending=true、保留 journal、legacy_daemon_stopped=false。
+    let t = legacy_on_demand_install().with_fs_fault_write_suffix_after("install-journal.json", 7);
+    let (rc, j) = run(&t);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("INTERNAL_ERROR", "update_confirm_released", "journal_write_failed"),
+        "{j:?}"
+    );
+    assert_eq!(t.fs_write_fault_hits(), 1);
+    assert_eq!(j["legacy_daemon_stopped"], false, "stop_sent 寫入失敗時尚無法確認已停：{j:?}");
+    assert_eq!(j["journal_kept"], true, "pending=true 必須保留 journal：{j:?}");
+    assert!(t.journal_json().is_some(), "磁碟 journal 必須保留");
+    assert!(sw_cli::install_layout::read_current(&t.root()).unwrap().is_none(), "不得切換");
+
+    // 放行前 8 次（含 stop_sent），第 9 次（stopped）寫入失敗：舊 daemon 已停止，回報 legacy_daemon_stopped=true 與 restart_hint。
+    let t = legacy_on_demand_install().with_fs_fault_write_suffix_after("install-journal.json", 8);
+    let (rc, j) = run(&t);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!((s(&j, "error_code"), s(&j, "reason")), ("INTERNAL_ERROR", "journal_write_failed"), "{j:?}");
+    assert_eq!(t.fs_write_fault_hits(), 1);
+    assert_eq!(j["legacy_daemon_stopped"], true, "stopped 階段失敗時舊 daemon 已停止：{j:?}");
+    assert!(s(&j, "restart_hint").contains("serialwrapd"), "{j:?}");
+    assert!(sw_cli::install_layout::read_current(&t.root()).unwrap().is_none(), "不得切換");
+}
+
+#[test]
+fn legacy_install_reverts_when_unexpected_daemon_appears_before_starting_new_version() {
+    // 舊 daemon 停止並完成切換後、啟動新版前，另一個 socket 上出現未預期的 serialwrapd：
+    // ensure_released_or_rehandoff 只比對 target socket，最後閘門以 D3 基準差分攔截（relaunched_before_start）、回退且不啟動任何 daemon。
+    let probe = legacy_on_demand_install();
+    let procs = std::sync::Arc::clone(probe.procs());
+    let other_socket = probe.run_dir().join("unexpected-other.sock").to_string_lossy().into_owned();
+    let t = probe.with_hook_at("entries_switching:after_effect", move || {
+        procs.add_instance(DaemonProc {
+            pid: 9876,
+            socket: Some(other_socket.clone()),
+            tree: vec![ProcIdentity { pid: 9876, start_ticks: Some(9876) }],
+        });
+    });
+    let (rc, j) = run(&t);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "phase"), s(&j, "reason")),
+        ("DEVICE_STILL_HELD", "update_start_and_verify", "relaunched_before_start"),
+        "{j:?}"
+    );
+    assert_eq!(j["pids"], PyValue::List(vec![PyValue::Int(sw_proto::pyjson::PyInt::Small(9876))]), "{j:?}");
+    assert_eq!(j["legacy_daemon_stopped"], true, "{j:?}");
+    assert_eq!(t.process().spawn_count(), 0, "最後閘門攔截後不得啟動新版 daemon");
+    assert!(sw_cli::install_layout::read_current(&t.root()).unwrap().is_none(), "首次安裝失敗必須回退");
+}
+
+#[test]
+fn relaunched_daemon_that_refuses_handoff_as_busy_aborts_as_relaunched_daemon_refused() {
+    // 停止後重新出現的實例對 daemon.handoff_stop 回覆 SESSION_BUSY（非 METHOD_NOT_FOUND／SocketError）：
+    // restop 必須以 relaunched_daemon_refused 中止、不再送 daemon.stop、不啟動新版。
+    let t = legacy_on_demand_install().with_legacy_relaunches(&[5001]);
+    relaunch_template(
+        &t,
+        "daemon.handoff_stop",
+        &[5001],
+        r#"{"ok":false,"error_code":"SESSION_BUSY","busy":[{"com":"COM0","ops":["command"]}]}"#,
+    );
+    let (rc, j) = run(&t);
+    assert_eq!(rc, 2, "{j:?}");
+    assert_eq!(
+        (s(&j, "error_code"), s(&j, "reason")),
+        ("DEVICE_STILL_HELD", "relaunched_daemon_refused"),
+        "{j:?}"
+    );
+    assert!(s(&j, "handoff_error").contains("SESSION_BUSY"), "{j:?}");
+    assert_eq!(j["legacy_daemon_stopped"], true);
+    assert_eq!(methods(&t).iter().filter(|m| *m == "daemon.stop").count(), 1, "不得對拒絕交接的重拉實例送 daemon.stop");
+    assert_eq!(t.process().spawn_count(), 0);
+}
