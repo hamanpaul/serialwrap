@@ -1235,6 +1235,9 @@ pub trait ReaperCallback: Send + Sync + 'static {
     /// C5：只觀察等待參數，不改變等待條件。
     #[cfg(feature = "test-fakes")]
     fn observe_idle_wait(&self, _timeout: Option<Duration>) {}
+    /// C5：觀察真正註冊到 select 的指令來源，測試不得靠 sleep 推測是否空轉。
+    #[cfg(feature = "test-fakes")]
+    fn observe_command_wait(&self, _stopping: bool, _commands: &Receiver<ReaperCmd>) {}
 
     /// 執行命令並回報本次啟動、預期送回的 `WorkerStopped` 數量。
     fn handle_cmd(&self, cmd: ReaperCmd, event_tx: &ControlSender) -> usize;
@@ -1326,6 +1329,8 @@ impl ReaperThread {
                     }
                     #[cfg(feature = "test-fakes")]
                     callback.observe_idle_wait(sw_pal::clock::idle_safety_interval());
+                    #[cfg(feature = "test-fakes")]
+                    callback.observe_command_wait(stopping, &reaper_cmd_rx);
                     let safety = sw_pal::clock::idle_safety_interval()
                         .map(crossbeam_channel::after).unwrap_or_else(crossbeam_channel::never);
                     crossbeam_channel::select! {

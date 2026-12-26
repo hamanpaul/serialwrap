@@ -155,3 +155,44 @@ fn i5_i6_manager_drop_wakes_parked_thread() {
     assert_eq!(recv(&waits), ("session-manager-stopped", None));
     assert!(t.elapsed() <= LATENCY);
 }
+
+/// I2／I6：指令來源消失時仍要收完回條，等待集合不能保留「永遠就緒」的斷線來源。
+#[test]
+fn i2_reaper_disconnected_command_source_waits_for_receipt() {
+    struct Pending {
+        accepted: Sender<()>,
+        observed: Sender<bool>,
+    }
+    impl ReaperCallback for Pending {
+        fn handle_cmd(&self, _: ReaperCmd, _: &ControlSender) -> usize {
+            self.accepted.send(()).unwrap();
+            1
+        }
+        fn handle_worker_stopped(&self, _: WorkerStoppedReceipt) {}
+        fn observe_command_wait(&self, stopping: bool, commands: &Receiver<ReaperCmd>) {
+            if stopping {
+                // 此時唯一指令已處理、唯一 sender 已消失，不會消費產品工作。
+                let disconnected = matches!(commands.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected));
+                let _ = self.observed.send(disconnected);
+            }
+        }
+    }
+    let (command, commands) = unbounded();
+    let (events, event_rx) = control_channel_unbounded();
+    let (accepted, ack) = bounded(1);
+    let (observed, waits) = unbounded();
+    let mut reaper = ReaperThread::start(commands, event_rx, events.clone(), Arc::new(Pending {
+        accepted, observed,
+    }));
+    command.send(ReaperCmd::ActorExited { actor: ActorId::allocate() }).unwrap();
+    recv(&ack);
+    drop(command);
+    let disconnected_wait = recv(&waits);
+    // 先完成回條並收尾，再斷言；即使紅燈也不會留下 Drop 等待不存在的回條。
+    events.send(ControlEvent::WorkerStopped(WorkerStoppedReceipt {
+        epoch: 1, stop_id: sw_core::drain::StopId(0), ledger: Default::default(),
+        unrecorded: vec![], wal_error: None, handle_closed: true, close_error: None,
+    })).unwrap();
+    reaper.stop();
+    assert!(!disconnected_wait, "I2：已斷線的指令來源仍註冊到 select，等待回條時會空轉");
+}
