@@ -5507,7 +5507,11 @@ impl RxShared {
                         self.emit_line_quiet_event_for_test(LineQuietEvent::Deferred { at_ns: now });
                         continue;
                     }
-                    let wake_at = deadline.min(due).min(cap_at.unwrap_or(Mono::MAX));
+                    // V053-404692d-2：pending 的結清可能早於命令自己的 Q／C。
+                    // 已到期但 raw 尚未發布時沿用輪詢，避免以過期時刻空轉。
+                    let pending_at = pending_quiet_due(&human).filter(|at| *at > now);
+                    let wake_at = deadline.min(due).min(cap_at.unwrap_or(Mono::MAX))
+                        .min(pending_at.unwrap_or(Mono::MAX));
                     let wait_for = Duration::from_nanos(wake_at.saturating_sub(now))
                         .min(RX_WAIT_CLOCK_SLICE);
                     #[cfg(feature = "test-fakes")]
@@ -5731,7 +5735,10 @@ impl RxShared {
                 continue;
             }
             let checked_at = clock.mono_ns();
-            let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
+            // 命令自己的 C 已到、但 pending 尚未結清時，也須在 pending 到期時重判。
+            let wake_at = deadline.min(pending_quiet_due(&human)
+                .filter(|at| *at > checked_at).unwrap_or(Mono::MAX));
+            let remaining = Duration::from_nanos(wake_at.saturating_sub(checked_at));
             let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
             // 測試決定性（二）：在仍持有 gate 狀態與視窗鎖時讀取判定時刻的世代並停放。本輪若要先呼叫測試 hook
             // （會放掉鎖），hook 返回、重新取鎖之後才以同一組世代停放：hook 期間的任何變更都已推進世代，停放即視為
