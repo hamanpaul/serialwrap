@@ -1371,6 +1371,31 @@ fn scan_names<'a>(by_id: &'a str, info: &'a DeviceInfo) -> Vec<&'a str> {
     names
 }
 
+/// issue 435：同一次掃描中的名稱證據。Err 表示已知多板共名；Ok(None) 表示離線或資訊不足。
+/// 不做名稱集合的傳遞合併，也不額外解析檔案系統。
+fn scan_identity<'a>(snapshot: &'a [(String, DeviceInfo)], name: &str) -> Result<Option<&'a str>, ()> {
+    let mut real = None;
+    let mut incomplete = false;
+    for (key, info) in snapshot {
+        if !scan_names(key, info).contains(&name) { continue; }
+        if info.real_path.is_empty() {
+            incomplete = true;
+        } else if real.is_some_and(|r| r != info.real_path.as_str()) {
+            return Err(());
+        } else {
+            real = Some(info.real_path.as_str());
+        }
+    }
+    Ok(if incomplete { None } else { real })
+}
+
+fn same_scanned_device(snapshot: &[(String, DeviceInfo)], a: &str, b: &str) -> bool {
+    match (scan_identity(snapshot, a), scan_identity(snapshot, b)) {
+        (Ok(left), Ok(right)) => a == b || left.is_some() && left == right,
+        _ => false,
+    }
+}
+
 /// BC-34 Y7 的啟動 WARNING：COM、session id、宣告值、現值與還原命令。宣告不是 COM 名稱時另寫明 override 也可能是
 /// 同一塊板的另一個路徑（Y12e）：`scanned` 為 `false` 時尚未掃描裝置；`true` 時初次掃描無法確認兩者是同一塊板。
 fn stale_override_warning(
@@ -3689,9 +3714,11 @@ impl Shared {
         if let Some(name) = names.iter().find(|n| released.contains(**n)) {
             // issue 435：搬移後列內的舊名稱與 target 的名稱不同。優先以已實體化的 RELEASED 擁有者稱呼裝置，
             // 既不自動 attach，也讓操作者的 device.attach 能在裝置表找到目前 target。
-            if let Some(owner) = names.iter()
-                .filter(|n| released.contains(**n))
-                .find_map(|n| inner.session_by_id(n))
+            let snap = self.model_snapshot();
+            if let Some(owner) = snap.released.iter()
+                .filter(|(_, row)| row.by_id_str().is_some_and(|n| names.contains(&n)))
+                .filter_map(|(sid, _)| inner.sessions.get(sid))
+                .find(|e| names.contains(&e.profile.device_by_id.as_str()))
             {
                 return (owner.profile.device_by_id.clone(), DeviceClaim::Released);
             }
@@ -3968,9 +3995,26 @@ impl Shared {
     /// `_spawn_attach`：stopping gate、released／inflight 去重；需要再解析或尚無 session 時起 attach worker。自動路徑
     /// （掃描、bootstrap、關閉後補排）用；等待名稱穩定（BC-34 H1）的裝置略過，由 `scan_completed` 結束等待時再排。
     fn spawn_attach(self: &Arc<Self>, by_id: &str) {
-        if lock(&self.inner).settling.values().any(|s| s.key == by_id) {
+        let snap = self.model_snapshot();
+        let inner = lock(&self.inner);
+        if inner.settling.values().any(|s| s.key == by_id) {
             return;
         }
+        // D2：改 profile 後仍由舊 sid 保護的同 COM，不能因舊名稱尚未列舉就自動開新 target。
+        // 只有同次快照已唯一證明是兩塊不同板時才放行；之後看見同板別名也不重試搬移。
+        if let Some(target) = inner.session_by_id(by_id).filter(|e| self.yaml_declared.contains_key(&e.sid)) {
+            if snap.released.iter().any(|(sid, row)| {
+                !self.yaml_declared.contains_key(sid)
+                    && sid.rsplit_once(':').is_some_and(|(_, com)| com == target.profile.com)
+                    && row.by_id_str().is_some_and(|old| {
+                        !matches!((scan_identity(&inner.raw_devices, old), scan_identity(&inner.raw_devices, by_id)),
+                            (Ok(Some(a)), Ok(Some(b))) if a != b)
+                    })
+            }) {
+                return;
+            }
+        }
+        drop(inner);
         self.spawn_attach_with(by_id, false, false, None);
     }
 
@@ -5963,24 +6007,8 @@ impl Shared {
         raw_bindings: &IndexMap<String, String>,
         initial_devices: &[(String, DeviceInfo)],
     ) -> ReleasedMigration {
-        // issue 435 D1～D3：只使用啟動既有的同一次掃描。名稱若出現在不同實體裝置，或缺少實體路徑，便不能當作別名證據。
-        // 不合併有交集的名稱集合，避免歧義名稱把兩塊板串在一起；字串相等仍沿用既有離線搬移規則。
-        let mut identities: HashMap<&str, Option<&str>> = HashMap::new();
-        for (key, info) in initial_devices {
-            let identity = (!info.real_path.is_empty()).then_some(info.real_path.as_str());
-            for name in scan_names(key, info) {
-                identities.entry(name)
-                    .and_modify(|old| {
-                        if *old != identity { *old = None; }
-                    })
-                    .or_insert(identity);
-            }
-        }
-        let same_device = |a: &str, b: &str| {
-            a == b || identities.get(a).copied().flatten().is_some_and(|id| {
-                identities.get(b).copied().flatten() == Some(id)
-            })
-        };
+        // D1～D3：同字串沿用離線規則，但不能略過已知的多板歧義。
+        let same_device = |a: &str, b: &str| same_scanned_device(initial_devices, a, b);
         let target_sids: HashSet<String> = profiles.iter().map(target_sid).collect();
         let mut out = ReleasedMigration::default();
         for (old_sid, row) in unmaterialized {
@@ -9242,12 +9270,15 @@ impl SessionManager {
                 // S2-PAR-wp510r R5（G-8、P8-3786805-1）：帶 manager 在鎖內取得的裝置快照與呼叫者原 selector；OD-63 佔位的 W1
                 // 也經 actor（設計 §3.1.4 W1 第 1 步），不再有 manager 專用的交接路徑。
                 let device = {
+                    let snap = self.shared.model_snapshot();
                     let inner = lock(&self.shared.inner);
-                    inner
-                        .sessions
-                        .get(sid)
-                        .map(|entry| entry.profile.device_by_id.clone())
-                        .and_then(|by_id| inner.device_path(&by_id).map(str::to_string))
+                    inner.sessions.get(sid).and_then(|entry| {
+                        let by_id = &entry.profile.device_by_id;
+                        // D3：保護名稱集合不等於可收回的實體。列內舊名與目前 target 必須仍屬同板。
+                        let permitted = snap.released.get(sid).and_then(ReleasedRow::by_id_str)
+                            .is_none_or(|old| same_scanned_device(&inner.raw_devices, old, by_id));
+                        permitted.then(|| inner.device_path(by_id)).flatten().map(str::to_string)
+                    })
                 };
                 SessionRequest::DeviceAttachRouted {
                     force,

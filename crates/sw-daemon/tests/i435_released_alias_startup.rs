@@ -168,6 +168,7 @@ fn scenario(
                 result.2 = scans_hook.load(Ordering::SeqCst);
                 if reclaim {
                     *reclaim_hook.lock().unwrap() = Some(m.route(NEW, sw_core::session_core::SessionRequest::DeviceAttach { force: false }, GUARD).unwrap());
+                    result.1 = m.list_sessions();
                 }
                 for snapshot in &late {
                     m.update_devices(snapshot);
@@ -373,7 +374,11 @@ fn d3_equal_but_ambiguous_name_keeps_old_row() {
     assert!(r.state.released.contains_key(OLD));
     assert!(!r.state.released.contains_key(NEW));
     assert!(r.opens.iter().all(|n| *n == 0));
-    let wal = fs::read_to_string(env.wal_dir.join("raw.wal.ndjson")).unwrap();
+    let wal = match fs::read_to_string(env.wal_dir.join("raw.wal.ndjson")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => panic!("讀取 WAL 失敗：{error}"),
+    };
     assert!(!wal.contains("released_row_migrated"));
 }
 
@@ -409,6 +414,8 @@ fn d1_released_sid_wins_over_placeholder_binding() {
     assert_eq!(state_of(&r.sessions, NEW).as_deref(), Some("RELEASED"));
     assert_eq!(state_of(&r.sessions, "new:COM1").as_deref(), Some("DETACHED"));
     assert_eq!(r.reclaim.as_ref().unwrap().get("ok"), Some(&PyValue::Bool(true)), "{:?}", r.reclaim);
+    assert_eq!(state_of(&r.late_sessions, "new:COM1").as_deref(), Some("DETACHED"));
+    assert_eq!(state_of(&r.late_sessions, NEW).as_deref(), Some("ATTACHED"));
     assert_eq!(r.opens, vec![1], "唯一開埠來自 COM0 明確收回");
 }
 

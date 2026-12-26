@@ -1545,13 +1545,14 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         after_release: hooks.after_release_commit.clone(),
     });
     // issue 435 D5：沿用這一次初次掃描，在 RELEASED 列實體化前提供別名；rank、update 與 watcher baseline 共用它。
+    let scan_warnings = std::cell::RefCell::new(Vec::new());
     let mut src = (p.devices)(DeviceSelection {
         by_id_dir: PathBuf::from(&dirs.by_id_dir),
         by_path_dir: PathBuf::from(&dirs.by_path_dir),
         exclude_coms: {
             // D-12：com0com Console-side pair 永不被列舉成受管 UART。
             let mut coms = cfg.windows_exclude_coms();
-            for port in serial_console_excludes(&cfg, &p.caps, &|m: String| warn(m)) {
+            for port in serial_console_excludes(&cfg, &p.caps, &|m: String| scan_warnings.borrow_mut().push(m)) {
                 if !coms.contains(&port) {
                     coms.push(port);
                 }
@@ -1669,6 +1670,10 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     };
     manager.add_rx_observer(engine.clone());
 
+    // issue 435：只提前計算排除清單；診斷仍在原本進入初掃的成功啟動階段發布。
+    for message in scan_warnings.into_inner() {
+        warn(message);
+    }
     hooks.trace(Stage::Rank);
     // BC-34 Y12：以掃描結果（含別名）排序，YAML target 經別名宣告的板不占動態 COM。
     manager.prepare_dynamic_rank_devices(&initial);
