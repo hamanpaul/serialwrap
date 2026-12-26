@@ -7,7 +7,8 @@
 - `cd9aaf6c` test(session): 先鎖定已釋出列別名搬移規則（issue 435）
 - `133d655d` test(session): 固定重啟時鐘並驗證明確收回（issue 435）
 - `b3bb9570` fix(session): 以首次掃描辨認已釋出列的同板別名（issue 435）
-- 本報告所在的文件提交：同步 README 中英文、規格、SKILL 與補充的 D2 不可判斷案例。
+- `a6356010d` docs(session): 同步已釋出列別名搬移規格與驗證（issue 435）
+- 本報告所屬後續文件提交：驗證環境以可分享路徑記錄（R-21），實際執行位置未變。
 
 ## High／Medium 處理
 
@@ -41,7 +42,7 @@ none。沒有略過任何已提供的 High／Medium。
 - `python3 tests/acceptance/regen_lock.py --check`：案例鎖及 L1 鎖兩項皆 OK；未寫入 acceptance、behavior_changes 或 coverage_map。
 - `python3 -m policy_check --repo .`：25 pass／0 fail／2 warn（既有 R-19 CI 偵測提示及 R-22 懸空引用 advisory）；無豁免。
 - 沒有修改 Python 程式或 Python 測試。未跑 pytest：一般 conftest 會主動探測 production daemon 與 live 路徑，本輪硬性禁止；SKILL 受管區段由契約檢查器驗證。
-- 測試均經指定 light-slot／heavy-slot、PATH 移除 /mnt/*、TMPDIR=/tmp/sw.dWuXIS、CARGO_TARGET_DIR=/home/paul_chen/.cache/serialwrap-cargo/v053-feat，在前景等待完成；未跑 workspace tests、pytest 全套、slice gate、黑箱 suite、Docker、Windows 程式或出口 driver。
+- 測試均經指定 light-slot／heavy-slot、PATH 移除 /mnt/*、TMPDIR=/tmp/sw.dWuXIS、CARGO_TARGET_DIR=~/.cache/serialwrap-cargo/v053-feat，在前景等待完成；未跑 workspace tests、pytest 全套、slice gate、黑箱 suite、Docker、Windows 程式或出口 driver。
 
 原始命令記錄保留於 `/tmp/sw.dWuXIS`（本輪暫存證據，非版控成品）：red.log、red-reclaim.log、green-final.log、crates.log、daemon-complete.log、windows-check.log、cfg.log、contracts.log、error-codes.log、lock.log、policy-final.log、release-before.log、release-after.log、sizes.json、baseline-known-failures.log、green-restored.log、core-doc-tests.log。
 
