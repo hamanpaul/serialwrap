@@ -120,3 +120,57 @@ fn l9_reload_uses_profile_source_only() {
     let (r, s) = rig(); *s.0.lock().unwrap() = yaml(23, ""); assert_ok(&reload(&r));
     assert_eq!(r.mgr.profile_catalog().load.templates[0].timeout_s, 23.0);
 }
+
+#[test]
+fn l3_reload_during_plain_open_discards_uncommitted_handle_and_retries() {
+    let (r, s) = rig();
+    let (entered, at_open) = crossbeam_channel::bounded(1);
+    let (resume, resume_rx) = crossbeam_channel::bounded(1);
+    r.mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
+        entered.send(()).unwrap();
+        sw_pal::fakes::settle::stall_until_ready("L3 暫停開埠", &resume_rx);
+        resume_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("釋放開埠");
+    }));
+    assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
+    at_open.recv_timeout(std::time::Duration::from_secs(30)).expect("開埠已開始");
+    *s.0.lock().unwrap() = yaml(29, "");
+    assert_ok(&reload(&r));
+    resume.send(()).unwrap();
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    assert_eq!(r.mgr.profile_for_test("t:COM0").unwrap().template.timeout_s, 29.0);
+    assert_eq!(r.mgr.profile_for_test("t:COM1").unwrap().template.timeout_s, 2.0);
+}
+
+/// L1：來源在讀取過程中消失或被改寫，不得以第一份讀到的資料交換。
+#[test]
+fn l1_disappearing_and_rewritten_file_rejects_entire_snapshot() {
+    use std::cell::Cell;
+    struct Changing { reads: Cell<usize>, disappear: bool }
+    impl ProfileFs for Changing {
+        fn flavor(&self) -> PathFlavor { PathFlavor::Posix }
+        fn is_dir(&self, _: &str) -> bool { true }
+        fn list_dir(&self, _: &str) -> Result<Vec<String>, PyOsError> { Ok(vec!["test.yaml".into()]) }
+        fn expanduser(&self, p: &str) -> String { p.into() }
+        fn read_bytes(&self, p: &str) -> Result<Vec<u8>, PyOsError> {
+            let n = self.reads.get(); self.reads.set(n + 1);
+            if n > 0 && self.disappear { return Err(PyOsError { errno: Some(2), winerror: None, strerror: Some("檔案已消失".into()), filename: Some(p.into()), plain: None }); }
+            Ok(yaml(if n == 0 { 10 } else { 20 }, "").into_bytes())
+        }
+    }
+    for disappear in [true, false] {
+        let fs = Changing { reads: Cell::new(0), disappear };
+        let result = sw_core::profile_catalog::read_candidate("/profiles", &fs, &|_| Ok(42));
+        let error = result.err().expect("不能接受不一致 snapshot");
+        assert_eq!(error.file, "/profiles/test.yaml");
+    }
+}
+
+#[test]
+fn l5_session_limit_rejects_additions_atomically() {
+    let (r, s) = rig(); let before = generation(&r);
+    *s.0.lock().unwrap() = format!("defaults:\n  max_sessions: 2\n{}", yaml(10, &target_line("COM2", BY_ID_C)));
+    let response = reload(&r);
+    assert_eq!(response.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"));
+    assert_eq!(generation(&r), before);
+    assert!(r.mgr.profile_for_test("t:COM2").is_none());
+}
