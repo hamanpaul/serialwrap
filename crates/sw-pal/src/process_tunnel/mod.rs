@@ -64,3 +64,21 @@ pub(super) fn read_stderr_tail(log: &Path, max: usize) -> String {
     }
     String::from_utf8_lossy(&bytes).into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::read_stderr_tail;
+
+    #[test]
+    fn read_stderr_tail_handles_zero_missing_truncation_and_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tunnel.log");
+        assert_eq!(read_stderr_tail(&log, 64), "");
+
+        std::fs::write(&log, b"abcdef\xffghij").unwrap();
+        assert_eq!(read_stderr_tail(&log, 0), "");
+        assert_eq!(read_stderr_tail(&log, 64), "abcdef\u{FFFD}ghij");
+        assert_eq!(read_stderr_tail(&log, 5), "\u{FFFD}ghij");
+        assert_eq!(read_stderr_tail(&log, 4), "ghij");
+    }
+}

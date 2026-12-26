@@ -2270,42 +2270,51 @@ mod tests {
         ops.open().unwrap();
         ops.flock().unwrap();
         ops.excl().unwrap();
-        let raw_fd = ops.fd().unwrap();
+        assert!(ops.fd().is_ok());
         drop(ops);
-        assert_eq!(unsafe { libc::fcntl(raw_fd, libc::F_GETFD) }, -1);
 
-        // PosixOpenOps::nxcl 成功與非 tty（ENOTTY）+ Drop 警告分支；close_fd(None) 回 Ok。
+        // drop 應已釋放 flock 與 TIOCEXCL，立即再次開埠並獨占必須成功（避免多執行緒下檢查舊 fd 號碼造成重用競態）。
         let mut ops2 = PosixOpenOps::new(c_path, pair.slave_path.clone(), &cfg, &excl, None);
         assert_eq!(ops2.close_fd(), Ok(()));
         ops2.open().unwrap();
+        ops2.flock().unwrap();
         ops2.excl().unwrap();
         ops2.nxcl().unwrap();
         ops2.close_fd().unwrap();
 
+        let assert_pipe_reader_closed = |write_fd: libc::c_int| {
+            let mut p = libc::pollfd {
+                fd: write_fd,
+                events: 0,
+                revents: 0,
+            };
+            assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 1);
+            assert_ne!(
+                p.revents & libc::POLLERR,
+                0,
+                "管線讀端關閉後，寫端 poll 應回報 POLLERR"
+            );
+        };
+
         let mut pfd = [-1; 2];
         assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
-        let _keep_w = unsafe { OwnedFd::from_raw_fd(pfd[1]) };
+        let keep_w = unsafe { OwnedFd::from_raw_fd(pfd[1]) };
         let mut pipe_ops = PosixOpenOps::new(CString::new("/pipe").unwrap(), "/pipe".into(), &cfg, &excl, None);
         pipe_ops.fd = Some(pfd[0]);
         pipe_ops.excl_armed = true;
         assert_eq!(pipe_ops.nxcl(), Err(libc::ENOTTY));
         // excl_armed 仍為 true → drop 執行 TIOCNXCL(ENOTTY) 記警告並關閉 fd。
         drop(pipe_ops);
-        assert_eq!(unsafe { libc::fcntl(pfd[0], libc::F_GETFD) }, -1);
+        assert_pipe_reader_closed(keep_w.as_raw_fd());
 
         // close_partial_open 關閉 fd 與 wake channel 並清除 holder_unknown。
-        let c_slave = CString::new(pair.slave_path.as_bytes()).unwrap();
-        let fd = unsafe {
-            libc::open(
-                c_slave.as_ptr(),
-                libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        assert!(fd >= 0);
+        let mut pfd2 = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pfd2.as_mut_ptr()) }, 0);
+        let keep_w2 = unsafe { OwnedFd::from_raw_fd(pfd2[1]) };
         crate::serial::set_holder_unknown(&pair.slave_path, true);
         let wake_r = WakeChannel::new().unwrap();
-        close_partial_open(fd, pair.slave_path.clone(), Some(wake_r), None);
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1);
+        close_partial_open(pfd2[0], pair.slave_path.clone(), Some(wake_r), None);
+        assert_pipe_reader_closed(keep_w2.as_raw_fd());
         assert!(!crate::serial::unknown_holder_devices().contains(&pair.slave_path));
     }
 
