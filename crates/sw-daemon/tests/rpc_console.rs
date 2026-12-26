@@ -319,6 +319,9 @@ fn attach_timeout_rollback_with_full_lanes(fill_data_lane: bool) {
     assert!(factory.created().last().expect("human PTY").1.closed());
 
     actor_resume.send(()).expect("讓 actor 處理遲到的 attach");
+    // 灌滿的 control／data lane 由 actor 逐筆處理：注入延遲下要很久，等兩條 lane 自己排空（長度有變動即進展），
+    // 不能用固定時間的屏障逾時去等。排空之後才追加屏障，確認 actor 已處理完 timeout attach 與此前的積壓。
+    wait_len_drained("control lane 排空", || control.len());
     let (reply, response) = crossbeam_channel::bounded(1);
     control
         .send_timeout(
@@ -329,6 +332,7 @@ fn attach_timeout_rollback_with_full_lanes(fill_data_lane: bool) {
     response
         .recv_timeout(Duration::from_secs(10))
         .expect("actor 已處理 timeout attach 與此前 control backlog");
+    wait_len_drained("data lane 排空", || data.len());
     assert!(
         r.mgr
             .wait_data_lane_barrier_for_test("COM0", Duration::from_secs(10)),

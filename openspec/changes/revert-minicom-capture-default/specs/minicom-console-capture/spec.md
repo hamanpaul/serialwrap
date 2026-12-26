@@ -22,12 +22,6 @@
 2. 其次為 legacy `MINICOM_CAPTURE_WRAPPER`：曾被設定為 `1` SHALL 等同 `script`、設定為其他值（如 `0`）SHALL 等同 `minicom`。
 3. 兩者皆未設定時，最終 fallback SHALL 為 `minicom`（原生 `-C`）。
 
-`script` 模式（顯式 `MINICOM_CAPTURE_MODE=script` 或 legacy `MINICOM_CAPTURE_WRAPPER=1`）SHALL 維持為**顯式 opt-in** 的全終端 transcript（`script -qef`）。使用者自帶 `-C`/`--capturefile` 時 SHALL NOT 重複注入 auto transcript。`off` 模式 SHALL 不建立任何 log、不使用 `script`、不注入 `-C`。
-
-#### Scenario: 顯式 MODE=script 仍走全終端 transcript
-- **WHEN** 設 `MINICOM_CAPTURE_MODE=script`
-- **THEN** SHALL 以 `script -qef` 包裹 minicom 並產生全終端 transcript（行為與本 change 前一致）
-
 #### Scenario: legacy WRAPPER=1 仍等同 script
 - **WHEN** 設 `MINICOM_CAPTURE_WRAPPER=1` 且未設 `MINICOM_CAPTURE_MODE`
 - **THEN** 解析出的模式 SHALL 為 `script`
@@ -36,14 +30,29 @@
 - **WHEN** 設 `MINICOM_CAPTURE_WRAPPER=0` 且未設 `MINICOM_CAPTURE_MODE`
 - **THEN** 解析出的模式 SHALL 為 `minicom`（原生 `-C`）
 
-#### Scenario: 使用者自帶 -C 不重複注入
-- **WHEN** 使用者在 minicom 引數自帶 `-C <file>` 或 `--capturefile`
-- **THEN** SHALL NOT 額外注入 auto transcript（無重複 `-C`、無 auto `mini_*.log`）
+### Requirement: script 擷取模式為明示選擇
 
-#### Scenario: off 模式不擷取
-- **WHEN** 設 `MINICOM_CAPTURE_MODE=off`
-- **THEN** SHALL NOT 建立 log、SHALL NOT 以 `script` 包裹、SHALL NOT 注入 `-C`
+`script` 模式（顯式 `MINICOM_CAPTURE_MODE=script` 或 legacy `MINICOM_CAPTURE_WRAPPER=1`）SHALL 維持為**顯式 opt-in** 的全終端 transcript（`script -qef`）。
+
+#### Scenario: 顯式 MODE=script 仍走全終端 transcript
+- **WHEN** 設 `MINICOM_CAPTURE_MODE=script`
+- **THEN** SHALL 以 `script -qef` 包裹 minicom 並產生全終端 transcript（行為與本 change 前一致）
 
 #### Scenario: script 不可用時的顯式降級
 - **WHEN** 模式解析為 `script`（顯式 MODE 或 WRAPPER=1）但系統無 `script` 指令
 - **THEN** SHALL 印出 warning 並改為不帶 `-C` 直接執行 minicom（維持既有降級行為）
+### Requirement: 使用者指定擷取檔時不重複注入
+
+使用者自帶 `-C`/`--capturefile` 時 SHALL NOT 重複注入 auto transcript。
+
+#### Scenario: 使用者自帶 -C 不重複注入
+- **WHEN** 使用者在 minicom 引數自帶 `-C <file>` 或 `--capturefile`
+- **THEN** SHALL NOT 額外注入 auto transcript（無重複 `-C`、無 auto `mini_*.log`）
+
+### Requirement: off 模式不擷取
+
+`off` 模式 SHALL 不建立任何 log、不使用 `script`、不注入 `-C`。
+
+#### Scenario: off 模式不擷取
+- **WHEN** 設 `MINICOM_CAPTURE_MODE=off`
+- **THEN** SHALL NOT 建立 log、SHALL NOT 以 `script` 包裹、SHALL NOT 注入 `-C`

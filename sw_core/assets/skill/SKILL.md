@@ -52,8 +52,8 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 6. `line` 前景命令：`serialwrap cmd status --cmd-id <cmd_id>` 直接讀 stdout。
 7. `background` 命令：`serialwrap cmd result-tail --cmd-id <cmd_id> --from-chunk 0 --limit 100` 增量取回 chunk。
 8. `interactive` 任務：用 `session interactive-open/-send/-status/-close`，不要拿 `cmd submit` 硬跑全螢幕互動程式。
-9. 需要完整證據時：`serialwrap log tail-raw --selector COM0`（預設 latest 模式回最新 N 筆；要增量讀取帶 `--from-seq N`，回應附 `last_seq`/`current_seq`/`truncated` 等 metadata，#124。注意 `truncated` 僅以現行 WAL 檔為範圍——輪替歸檔 `raw.wal.ndjson.<ts>` 不列入，需要更舊紀錄直接讀歸檔檔）／`serialwrap wal export`；只要查目前 WAL seq 用 `serialwrap wal current-seq`。
-   - **範圍模式的輪替欄位（Rust 0.5.3 起，BC-36，issue 272；Python 0.4.x 沒有）**：帶 `--from-seq N` 時回應另附 `available_from_seq`（現行 WAL 檔第一筆記錄的 seq，沒有記錄時為 null）與 `rotated_out`；`rotated_out:true` 表示 N 之後有記錄已輪替到歸檔檔、這次沒有回傳，要補齊就讀歸檔檔 `raw.wal.ndjson.<ts>`。語意同 `wal range`；latest 模式不附這兩欄。`log tail-text` 相同。
+9. 需要完整證據時：`serialwrap log tail-raw --selector COM0` 預設只讀現行 WAL 的最新資料；增量讀取帶 `--from-seq N`，回應的 `last_seq`、`current_seq`、`truncated` 用於續讀。Rust 0.5.3 起（issue 272），範圍模式另回 `available_from_seq`（現行檔第一筆可解析的 seq，無資料為 null）及 `rotated_out`：當 `N + 1` 小於該值時為 true，表示要求的起點已早於現行檔；latest 模式沒有這兩欄。`truncated` 只描述現行檔的截斷，不能用來判斷歸檔是否缺段。seq 由所有 COM 共用，單一 COM 的相鄰回傳 seq 不連續是正常的。`rotated_out` 為 true 時，從回應的 `wal_path` 所在目錄讀取 `raw.wal.ndjson.<UTC 時間戳>` 歸檔檔（同名可能帶數字後綴），依各行 JSON 的 `seq` 與 COM 篩選並合併現行資料；歸檔可能已被移走或刪除。舊版可用相同起點檢查：例如原查詢是 `--from-seq 150` 時執行 `serialwrap wal export --from-seq 150 --limit 1`，有區間終點則再加 `--to-seq`；依這次回應的 `rotated_out`／`available_from_seq` 決定是否讀歸檔，它也只回現行檔。只查目前 seq 用 `serialwrap wal current-seq`。
+   - **範圍模式的輪替欄位（Rust 0.5.3 起，BC-36，issue 272；Python 0.4.x 沒有）**：帶 `--from-seq N` 時回應另附 `available_from_seq`（現行 WAL 檔第一筆記錄的 seq，沒有記錄時為 null）與 `rotated_out`；`rotated_out:true` 表示 N + 1 早於現行檔第一個可解析 seq；可能缺少更早的記錄，要補齊就讀歸檔檔 `raw.wal.ndjson.<ts>`。語意同 `wal range`；latest 模式不附這兩欄。`log tail-text` 相同。
    - **`error_code: WAL_MISSING`（#189）**：已寫過紀錄但現行 WAL 檔不存在＝稽核紀錄在 daemon 運行期間被刪掉（常見於外部工具 rmtree 掉 WAL 目錄），該區段**無法復原**。不要當成「這段時間沒有輸出」。daemon 會在下一次寫入自動重建目錄續寫；用 `serialwrap doctor` 的 `wal_writable` 檢查確認目錄狀態。所有回應都帶 `wal_path` / `wal_file_exists`，可據此分辨「查得到但沒資料」與「檔案不見了」。
 
 ## command_capable 與 READY 判定（#51）
@@ -157,12 +157,25 @@ serialwrap 另提供原生 MCU flash 端點（與上面 device handoff 互補）
 - **逾時恢復**：依 profile 的 `timeout_recovery_keys` 順序送鍵；Rust 0.5.1 語言層預設只送 Ctrl-C，`[]` 不送鍵。每個已送按鍵最多等 `min(--cmd-timeout, 2s)` 比對 profile 的 `prompt_regex`。任一次比到 prompt 回 `ok: true`、`error_code: PROMPT_TIMEOUT_RECOVERED`、`partial: true` 與實際 `recovery_action`；若清單用盡仍未恢復，session 轉 `ATTACHED` 並回 `PROMPT_TIMEOUT`。開機靜默窗內不送救援鍵。
 - **送哪些鍵看 profile 的 `timeout_recovery_keys`（Rust 0.5.1，BC-09）**：語言層預設與出貨的 `prpl-template` 都是 `[CTRL_C]`。template 省略或設 `null` 時使用預設；target 省略或設 `null` 時繼承 template。明確清單完整覆蓋繼承值，只有列出 `CTRL_D` 才會送 Ctrl-D；`[]` 完全不送鍵。一般 recovery 都會使 deferred human 輸入失效；救不回 prompt 時回 `PROMPT_TIMEOUT`、session 轉 `ATTACHED`。`READY` 時的 `session recover` 使用同一清單。setup 只對管理目錄中缺欄位的 prpl template（包含改名 template）精確補 `[CTRL_C]`；已有值與其他 bytes 保留，降級也不移除此欄位。
 - **Ctrl-C 會中斷前景程式；Ctrl-D 落在已登入 shell 的空提示符上＝EOF＝登出**，console 變回 login 畫面、session 要重新登入——所以別讓會靜默的命令走到恢復流程。
-- **建議做法**：長時間或會靜默的命令，不要靠 `--cmd-timeout`／`--expected-duration` 硬撐；在板上丟背景（新 session 不吃 Ctrl-C、輸出不灌 console），再用短命令輪詢：
+- **建議做法**：在板端先用 `command -v setsid` 判斷；有則以 `setsid` 啟動，沒有則使用 `sh` 的 `trap` 忽略 INT／HUP（issue 273）。以下是以 `sleep 5` 模擬工作的可貼上範例，須有 READY 的 COM0 與可寫的板端 `/tmp`；換成實際工作前先確認命令與路徑。每次啟動先清空結果檔，避免誤讀上次結果，不要同時啟動多份使用相同路徑的工作：
   ```bash
-  serialwrap cmd submit --selector COM0 --source agent:diag \
-    --cmd "setsid sh -c 'long_cmd >/tmp/job.log 2>&1; echo \$? >/tmp/job.rc' </dev/null >/dev/null 2>&1 &"
-  serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'cat /tmp/job.rc; tail -n 20 /tmp/job.log'
+  serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'command -v setsid'
+  serialwrap cmd submit --selector COM0 --source agent:diag --cmd ': > /tmp/sw-job.rc'
   ```
+  每次提交後以回應的 cmd_id 用 `cmd status` 讀取終態與 stdout。確認探測結果後，只擇一執行：
+
+  ```bash
+  # 有 setsid
+  serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'setsid sh -c '"'"'trap "" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo $? >/tmp/sw-job.rc'"'"' </dev/null >/dev/null 2>&1 &'
+  # 沒有 setsid
+  serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'sh -c '"'"'trap "" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo $? >/tmp/sw-job.rc'"'"' </dev/null >/dev/null 2>&1 &'
+  ```
+  反覆提交以下短命令，並以 `cmd status` 讀取每次的終態與 stdout，直到 stdout 第一行是數字狀態碼（工作結束後，板端互動 shell 可能在後面多印一行 `[1]+ Done …`，不要拿整段 stdout 比對）：
+
+  ```bash
+  serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'if [ -s /tmp/sw-job.rc ]; then cat /tmp/sw-job.rc; else echo running; fi'
+  ```
+  0 表示工作成功，非零表示失敗。`cmd submit` 的回應不代表背景工作成功。可讀板端 `/tmp/sw-job.log` 排查。忽略訊號不能保證工作在重開機或其他終止情況下存活。此組範例由測試以真 daemon 與假板逐條執行；實機證據（issue 273，prplOS）只涵蓋不使用 `setsid` 的寫法。
 
 ### `--completion-regex`（console 持續吐 log、等不到 prompt 時）
 `cmd submit --completion-regex <regex>`（限 `line`／`background`）把「等什麼」從 profile 的 `prompt_regex` 換成呼叫端自訂的完成標記。完整契約見 `docs/command-completion.md`，要點：
@@ -318,12 +331,16 @@ serialwrap file pull --selector COM0 --remote /etc/config/wireless --local ./wir
 - 其他沒見過的前綴（`codex`、`cli`、`agent`、`agent-A`…）維持 agent 行為，不報錯。打錯 `agent:` 不會被攔——為了追蹤性仍請照 `agent:<名>` 寫。
 - 想確認顯示分類：`cmd submit` 的回應與 `cmd status` 的 `command` 記錄帶 `source_class`（`human`／`agent`）。它是顯示欄位，不代表授權結果。
 
+## stdout 混入 prompt 的排查（issue 271、273）
+
+stdout 結尾出現 `user@host:/` 等 prompt 殘片，或輸出與 prompt 黏在同一行時，先確認**執行中 daemon 實際載入的 profile 目錄**：檢查其啟動參數 `--profile-dir`、啟動環境與監管服務設定；systemd-system 常見為 `/etc/serialwrap/profiles/`，不應假設目前 shell 的設定就是 daemon 使用的設定。再檢查該 target 的有效 `prompt_regex`，target 設定可覆蓋 template；舊的未錨定規則可能只匹配 prompt 尾端，留下前綴。自行維護的 target YAML 需自行更新並依部署方式重新載入。輸出結尾沒有換行的處理已於 Rust 0.5.1 修正（issue 271）；若仍異常，保留原始輸出和有效 profile 供排查。
+
 ## 短命令原則（Best Practice）
 - **避免 heredoc**：heredoc 經 UART 傳輸時容易遺失字元或打亂 prompt，改用 `echo ... > file` 分步寫入。
 - **單行盡量短**：每條命令控制在 2 KB 以內；UTF-8 位元組 > 4 KB 會 warning、> 16 KB 會被 reject（`CMD_TOO_LONG`）。命令不得含 `\n` 換行字元，否則回 `CMD_CONTAINS_NEWLINE`。broker 不截斷；但 broker 上限與 target 端 tty line buffer（常見 4096 bytes）的物理單行限制是兩回事，過長單行仍可能在 target 端被截斷。Rust daemon 中，profile 設了 `max_console_line_chars` 的 session，超過的 `cmd submit` 在提交時就回 `CMD_TOO_LONG`（零 TX，`limit` 為該 profile 的值）；收到時縮短命令，或把內容寫成腳本 `file push` 上去再執行。broker 的全域上限（4 KB warning／16 KB reject）可由 `serialwrap daemon status` 的 `limits` 欄位執行期查詢，不需硬編碼；profile 的 `max_console_line_chars` 不在 `limits` 中，以 profile 設定為準。
 - **避免 base64 inline**：不要將整個檔案 base64 編碼塞進 `cmd submit`。小檔（數十 KB 內）改用 `serialwrap file push`；firmware image 這類大檔在 DUT 有網路通道時一律走 SCP／TFTP，不要交給 `file push`（界線見「透過 UART 推送／拉取檔案」）。
 - **長命令拆分**：管線命令過長時，先寫成 script 檔再 `source` 或 `sh /tmp/script.sh`。
-- **長命令**：`--expected-duration <秒>` 只延長總期限、不延長靜默上限（見「`cmd submit` 的期限語意」）；會靜默的長命令在板上 `setsid … &` 丟背景再用短命令輪詢，不要靠它硬撐。
+- **長命令**：`--expected-duration <秒>` 只延長總期限、不延長靜默上限（見「`cmd submit` 的期限語意」）；會靜默的長命令依上節先檢查 `setsid`，或使用不依賴它的 `trap` 替代寫法，再用短命令輪詢。
 - **line vs background**：`line` 命令直接看 `cmd status`，不要用 `cmd result-tail`（那是給 `background` capture 用的）。
 
 ## 最小可用範例

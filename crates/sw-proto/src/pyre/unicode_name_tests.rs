@@ -60,6 +60,37 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
+/// 平行驗證的工作執行緒數：配合 `RUST_TEST_THREADS` 與可用核心數（上限 4），消除大型唯讀窮舉迴圈在
+/// 尾段只佔單核的閒置，不改動任何測試案例、隨機種子或斷言集合。
+fn verification_workers() -> usize {
+    let avail = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, 4);
+    match std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(n) if n >= 1 => n.min(avail),
+        _ => avail,
+    }
+}
+
+/// 將唯讀切片等分為 `verification_workers()` 份於 `std::thread::scope` 平行驗證；任一執行緒 panic 即失敗。
+fn for_each_chunk_parallel<T: Sync>(items: &[T], work: impl Fn(&[T]) + Sync) {
+    let workers = verification_workers();
+    if workers <= 1 || items.len() < workers * 64 {
+        work(items);
+        return;
+    }
+    let chunk_size = items.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for chunk in items.chunks(chunk_size) {
+            scope.spawn(|| work(chunk));
+        }
+    });
+}
+
 #[test]
 fn every_tsv_name_resolves_to_its_codepoint() {
     let text = tsv_text();
@@ -88,21 +119,30 @@ fn ascii_case_is_folded_like_the_current_table() {
     // 現行實作只做 ASCII 大寫化（含 CJK／韓文等推導名稱）；大小寫混用的名稱必須解析到同一碼位。
     let text = tsv_text();
     let mut rng = Rng(0x5eed_0001);
-    for (name, expected) in tsv_rows(&text) {
-        let lower = name.to_ascii_lowercase();
-        assert_eq!(unicode_name(&lower), Some(expected), "{lower}");
-        let mixed: String = name
-            .chars()
-            .map(|ch| {
-                if rng.below(2) == 0 {
-                    ch.to_ascii_lowercase()
-                } else {
-                    ch
-                }
-            })
-            .collect();
-        assert_eq!(unicode_name(&mixed), Some(expected), "{mixed}");
-    }
+    // 先依原種子決定性產生與單執行緒完全相同的測試對，再平行驗證每一筆。
+    let cases: Vec<(String, String, char)> = tsv_rows(&text)
+        .into_iter()
+        .map(|(name, expected)| {
+            let lower = name.to_ascii_lowercase();
+            let mixed: String = name
+                .chars()
+                .map(|ch| {
+                    if rng.below(2) == 0 {
+                        ch.to_ascii_lowercase()
+                    } else {
+                        ch
+                    }
+                })
+                .collect();
+            (lower, mixed, expected)
+        })
+        .collect();
+    for_each_chunk_parallel(&cases, |chunk| {
+        for (lower, mixed, expected) in chunk {
+            assert_eq!(unicode_name(lower), Some(*expected), "{lower}");
+            assert_eq!(unicode_name(mixed), Some(*expected), "{mixed}");
+        }
+    });
 }
 
 #[test]
@@ -160,25 +200,27 @@ fn whitespace_and_underscore_variants_are_rejected() {
     let text = tsv_text();
     let rows = tsv_rows(&text);
     let known: HashSet<&str> = rows.iter().map(|(name, _)| *name).collect();
-    for (name, _) in &rows {
-        let mut variants = vec![
-            format!(" {name}"),
-            format!("{name} "),
-            format!("{name}\t"),
-            format!("{name}\n"),
-            format!("\u{a0}{name}"),
-            name.replace(' ', "_"),
-            name.replace(' ', "  "),
-            name.replace(' ', "\t"),
-            name.replace(' ', ""),
-            name.replace('-', " "),
-            name.replace('-', "_"),
-        ];
-        variants.retain(|variant| variant != name && !known.contains(variant.as_str()));
-        for variant in variants {
-            assert_eq!(unicode_name(&variant), None, "{variant:?}");
+    for_each_chunk_parallel(&rows, |chunk| {
+        for (name, _) in chunk {
+            let mut variants = vec![
+                format!(" {name}"),
+                format!("{name} "),
+                format!("{name}\t"),
+                format!("{name}\n"),
+                format!("\u{a0}{name}"),
+                name.replace(' ', "_"),
+                name.replace(' ', "  "),
+                name.replace(' ', "\t"),
+                name.replace(' ', ""),
+                name.replace('-', " "),
+                name.replace('-', "_"),
+            ];
+            variants.retain(|variant| variant != name && !known.contains(variant.as_str()));
+            for variant in variants {
+                assert_eq!(unicode_name(&variant), None, "{variant:?}");
+            }
         }
-    }
+    });
 }
 
 #[test]
@@ -208,8 +250,8 @@ fn random_names_are_rejected() {
         .map(|(name, _)| name.to_string())
         .collect();
     let mut rng = Rng(0x5eed_0002);
-    let mut checked = 0usize;
-    while checked < 200_000 {
+    let mut probes = Vec::with_capacity(200_000);
+    while probes.len() < 200_000 {
         let length = 1 + rng.below(48);
         let name: String = (0..length)
             .map(|_| NAME_ALPHABET[rng.below(NAME_ALPHABET.len())] as char)
@@ -217,9 +259,13 @@ fn random_names_are_rejected() {
         if known.contains(&name) {
             continue;
         }
-        assert_eq!(unicode_name(&name), None, "{name:?}");
-        checked += 1;
+        probes.push(name);
     }
+    for_each_chunk_parallel(&probes, |chunk| {
+        for name in chunk {
+            assert_eq!(unicode_name(name), None, "{name:?}");
+        }
+    });
 }
 
 #[test]
@@ -229,7 +275,7 @@ fn single_character_edits_are_rejected() {
     let rows = tsv_rows(&text);
     let known: HashSet<&str> = rows.iter().map(|(name, _)| *name).collect();
     let mut rng = Rng(0x5eed_0003);
-    let mut rejected = 0usize;
+    let mut probes: Vec<(&str, String)> = Vec::with_capacity(rows.len() * 3);
     for (name, _) in &rows {
         let bytes = name.as_bytes();
         let position = rng.below(bytes.len());
@@ -251,11 +297,15 @@ fn single_character_edits_are_rejected() {
             if known.contains(edited.as_str()) {
                 continue;
             }
-            assert_eq!(unicode_name(&edited), None, "{name} → {edited:?}");
-            rejected += 1;
+            probes.push((*name, edited));
         }
     }
-    assert!(rejected > 400_000, "實際檢查的變造名稱太少：{rejected}");
+    assert!(probes.len() > 400_000, "實際檢查的變造名稱太少：{}", probes.len());
+    for_each_chunk_parallel(&probes, |chunk| {
+        for (name, edited) in chunk {
+            assert_eq!(unicode_name(edited), None, "{name} → {edited:?}");
+        }
+    });
 }
 
 #[test]

@@ -5,7 +5,7 @@ scope: core
 
 background 命令的擷取內容與完成命令的大輸出改放磁碟（0.5.3 記憶體計畫 D2）。`command.result_tail`、`command.get` 的回應與修正前逐位元組相同：cursor、`dropped_chunks`、`lost`、上限、截斷、多位元組字元與換行全部不變，只換存放位置。
 
-- 落地檔放在 `<state_dir>/spool/`（預設 `~/.local/state/serialwrap/spool/`，不放 `/run`、`/tmp`；WAL 目錄改放別處時跟著放在 `<wal_dir>/spool/`），目錄 0700、檔案 0600，檔名 `swsp-<實例>-<c|o><序號>.spool`。目錄已存在而權限較寬時收緊為 0700。目錄本身是符號連結、不是目錄或不屬於本人時拒用，全部留在記憶體。所有操作都相對於開啟後的目錄 handle，不跟隨符號連結，建檔一律 `O_EXCL`。
+- 落地檔放在 `<state_dir>/spool/`（預設 `~/.local/state/serialwrap/spool/`，不放 `/run`、`/tmp`；WAL 目錄改放別處時跟著放在 `<wal_dir>/spool/`），目錄 0700、檔案 0600（Windows 的落地檔建立當下即只有擁有者可讀，不繼承父目錄的 ACL），檔名 `swsp-<實例>-<c|o><序號>.spool`。目錄已存在而權限較寬時收緊為 0700。目錄本身是符號連結、不是目錄或不屬於本人時拒用，全部留在記憶體。所有操作都相對於開啟後的目錄 handle，不跟隨符號連結，建檔一律 `O_EXCL`。
 - capture 的每段 RX 依約 1 MiB 一個檔寫出，記憶體只留每段的檔案、位置、bytes 與字元數（每段 32 bytes）、計數與尚未寫出的段。完成命令的 `stdout` 超過 1024 bytes（UTF-8）才落地，小輸出照舊放記憶體。
 - 門檻依據：落地紀錄每筆固定留 146 bytes，與輸出大小無關（`v053_spool_mem` 以計數配置器量測 1,025～100,000 bytes 各 512 筆）。1024 bytes 時記憶體省 86%。門檻再低，省下的不到 1 KB，每筆命令卻要多一次建檔、寫入與刪檔。
 - 寫入只在一條寫入執行緒上做，有工作才建立，閒置 10 秒收回。RX 與 session actor 只把內容放進記憶體並排工作。慢磁碟時來不及寫的內容留在記憶體，仍受原本的上限約束（注入每次寫入停 1 秒：RX 不漏，另一個 session 不受影響）。

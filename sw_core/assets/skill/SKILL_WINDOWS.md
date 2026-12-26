@@ -292,6 +292,37 @@ serialwrap device attach --selector COM0
 - 連線失敗時加 `-v`：錯誤行之後多一行 `serialwrap: 連線失敗 endpoint=127.0.0.1:<port> ...`，
   顯示實際連的 endpoint、來源與 errno。
 
+### 背景工作、WAL 與 stdout 排查（issue 271、272、273）
+
+板端是 POSIX shell 時，以下範例要求 PowerShell 7.3 以上、COM0 為 READY 且板端 `/tmp` 可寫；先將原生程式參數傳遞模式設為 Standard，保留傳給板端的雙引號。每次提交後以回應的 cmd_id 用 `serialwrap cmd status --cmd-id <cmd_id>` 查終態與 stdout。先探測並清空舊結果，避免誤讀；不要同時啟動多份使用相同路徑的工作：
+
+```powershell
+$PSNativeCommandArgumentPassing = 'Standard'
+serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'command -v setsid'
+serialwrap cmd submit --selector COM0 --source agent:diag --cmd ': > /tmp/sw-job.rc'
+```
+
+依探測結果只選一條啟動（`sleep 5` 是示範工作）：
+
+```powershell
+# 有 setsid
+serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'setsid sh -c ''trap "" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo $? >/tmp/sw-job.rc'' </dev/null >/dev/null 2>&1 &'
+# 沒有 setsid
+serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'sh -c ''trap "" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo $? >/tmp/sw-job.rc'' </dev/null >/dev/null 2>&1 &'
+```
+
+反覆提交並查狀態，直到 stdout 第一行是數字（後面可能多一行板端 shell 的 `[1]+ Done …`）；0 表示成功，非零表示失敗。提交成功不代表工作成功；可讀板端 `/tmp/sw-job.log` 排查，忽略 INT／HUP 也不保證重開機後存活。
+
+```powershell
+serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'if [ -s /tmp/sw-job.rc ]; then cat /tmp/sw-job.rc; else echo running; fi'
+```
+
+板端命令與 Linux 版相同，已在 Linux 以真 daemon 與假板執行；PowerShell 的引號寫法只做過語法檢查，沒有在 Windows 實跑。
+
+Rust 0.5.3 的 `log tail-raw`／`tail-text` 成功的範圍模式回 `rotated_out` 與 `available_from_seq`；latest 模式沒有這兩欄。`--from-seq N` 的 N + 1 小於現行檔第一筆可解析 seq 時 `rotated_out` 為 true；無資料時 `available_from_seq` 為 null。seq 由所有 COM 共用，不能從單一 COM 的 seq 間隔判斷缺段。輪替後依回應 `wal_path` 的目錄讀取 `raw.wal.ndjson.<UTC 時間戳>` 歸檔（同名可能有數字後綴），依 JSON 的 seq 和 COM 篩選；歸檔可能已被移走或刪除。`truncated` 僅描述現行檔。舊版用相同起點檢查，例如 `serialwrap wal export --from-seq 150 --limit 1`；有終點則加 `--to-seq`，依這次回應決定是否讀歸檔。
+
+stdout 混入 prompt 時，先查執行中 daemon 實際載入的 profile 目錄與該 target 的有效 `prompt_regex`，target 可覆蓋 template；舊的未錨定規則可能留下 prompt 前綴。自行維護的 YAML 須自行更新並重新載入。輸出結尾沒有換行的問題自 Rust 0.5.1 起已修正；詳見 Linux 版「stdout 混入 prompt 的排查」。
+
 ### 板子停在 bootloader（BC-37，issue 326）
 
 - Rust 0.5.3 起，RX 視窗最後一個非空行符合該 profile 的 `bootloader_prompts`（未設定時用內建 `^=> $`、`^U-Boot> $`、`^CFE> $`；出貨的 `prpl-template`、`brcm-template`、`smart4R-profile` 都含這三式加各自原有的）時，attach、`session recover`、自動重探與 READY 再確認都不會判 READY：session 停在 `ATTACHED`、`last_error=BOOTLOADER_STUCK`（`last_error_detail=matched_prompt=<pattern>`），不再送帳號、`post_login_cmd` 或 ready probe。`ATTACHED` 且 `last_error` 可自動重探時，任何一塊 RX 處理完尾行是 bootloader 尾行也立即改為 `BOOTLOADER_STUCK`。

@@ -1,7 +1,8 @@
 # runtime-paths Specification
 
 ## Purpose
-TBD - created by archiving change install-flow-systemd-pipx. Update Purpose after archive.
+定義各平台的執行期、狀態及設定路徑，包含 XDG 預設、環境變數覆寫、系統範圍路徑、RPC endpoint 預設與舊狀態遷移。
+
 ## Requirements
 ### Requirement: XDG 路徑解析（脫離 /tmp）
 未設 env 覆寫時，user 範圍的 runtime/state/config/data SHALL 解析到 XDG 位置，且 socket/lock MUST NOT 預設落在 `/tmp`。

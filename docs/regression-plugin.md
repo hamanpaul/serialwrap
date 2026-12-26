@@ -1,5 +1,36 @@
 # serialwrap_regression——已修 bug 的實機回歸 TestPilot plugin（#155）
 
+## pytest-bdd 試點（issue 270）
+
+0.5.3 僅新增免實機 Linux 試點，既有測試、nodeid、YAML 與 runner 均保留。
+既有測試須等 **1.0.0 之後**才評估轉換；本試點不取代 TestPilot 實機回歸，
+也不改變 BLOCKED-OWNER 的擁有者／硬體驗收項目。
+
+- 安裝：`python3 -m pip install ".[test]"`，固定 `pytest-bdd==8.1.0`；
+  未安裝時收集會失敗並顯示安裝方式，不以 SKIP 掩蓋。
+- 原始情境：`func-test/scenarios/`；白名單在 `tools/bdd_pilot.py` 的 `PILOT_CASES`。
+  本輪選 `l15-half-prompt`、`l15-reject-zero-tx`、`l15-dut-silent`，均以
+  既有 runner 的 `--mode bridge --scenarios --case <名稱>` 執行。
+- 產生物：`tests/bdd/features/*.feature` 必須提交。
+  執行 `python3 -m tools.bdd_pilot` 重新產生，
+  `python3 -m tools.bdd_pilot --check` 與 `tests/test_bdd_pilot_tools.py` 檢查同步。
+  每個 YAML step 的完整參數與 expect 以 JSON docstring 保留，檔首摘要也涵蓋 target、profile、plan、
+  pre_daemon_steps 與 metadata；不要手改產生檔。
+- 寫法：新增試點時先用既有 runner 確認 PASS，再將情境加入白名單，產生 feature，
+  在 `tests/bdd/test_yaml_pilot.py` 以 `@scenario` 綁定明確、穩定的新增函式名稱。
+  `Given` 準備 target/profile，`When` 啟動隔離 daemon 並依序執行原 YAML step，
+  `Then` 使用原 expect／assert handler，最後核對完整結果。
+  共用 step 位於 `tools/bdd_steps.py`；`ScenarioSession` 只在頂層步驟間等待 Gherkin 呼叫，
+  不重寫 daemon 管理；pre-daemon、settle、關閉、wire/WAL 比較與 verdict 全交給原 runner。
+  測試只接受真正的 PASS，SKIP／INSUFFICIENT_EVIDENCE／FAIL 都會失敗。
+- 執行：`python3 -m pytest -q tests/bdd/`，或
+  `python3 -m pytest -q tests/bdd/ -m "posix_pty and process_rpc"`。
+  能力由 YAML capabilities 轉成 feature tags，另加 `posix_only` 平台 tag；
+  Windows 用既有 collection hook 排除試點模組，沒有新增平台 SKIP。
+  產生物同步檢查是 `core_portable`，Windows 仍會執行。
+
+本項斷言可由隔離 PTY／process RPC 與既有 bridge 覆蓋，無需新增實機 regression case。
+
 > 定位一句話：**以 TestPilot 為殼，把已 CLOSED 且有實際修正的 issue 寫成實機回歸 case，常跑防回歸。**
 > 與 `serialwrap-reliability`（穩定性／soak，#122）刻意分開：那邊問「跑久了會不會壞？」，這邊問「以前修好的，有沒有壞回去？」
 
@@ -206,7 +237,7 @@ Stage 0 行為變更（BC-02、BC-03、BC-04／SC-04、SC-35）的實機 case �
 
 | case id | family | 行為 | 實跑入口 | 狀態 |
 |---|---|---|---|---|
-| `f7-push-stop-midline-clean-restart` | F7 | echo-paced push 的半行中止後，DUT 輸入列恰收一組 Ctrl-U＋換行；throwaway daemon 重啟回 READY、self-test 通過，目的檔不存在且 push 暫存檔未增長、沒有額外 chunk | TestPilot（`allow_destructive: true`，以 `--case` 單獨執行）；Linux/WSL 接板 bench | BLOCKED-OWNER（尚待真板確認 shell 的 Ctrl-U 相容性與線路行收尾時間；PTY／in-process 測試只證明邏輯路徑） |
+| `f7-push-stop-midline-clean-restart` | F7 | echo-paced push 的半行中止後，DUT 輸入列恰收一組 Ctrl-U＋換行；throwaway daemon 重啟回 READY、self-test 通過，目的檔不存在且 push 暫存檔未增長、沒有額外 chunk | TestPilot（`allow_destructive: true`，以 `--case` 單獨執行）；Linux/WSL 接板 bench；容器假板也能跑（`scripts/docker/run-testpilot.sh --suite regression --case f7-push-stop-midline-clean-restart`） | BLOCKED-OWNER（尚待真板確認 shell 的 Ctrl-U 相容性與線路行收尾時間；PTY／in-process 測試只證明邏輯路徑）。板端停住回顯的做法：DUT 上的 watcher 在暫存檔每長出兩個 chunk 時凍結（SIGSTOP）互動 shell 3 秒，只用 busybox／POSIX sh 的工具；沒落在半行的一輪自動解凍重試（最多 6 輪）。不用 `stty -echo` 單獨關回顯，因為 busybox ash 的行編輯器自己回顯。略過時看 `f7-stop-midline-skip-diagnostics.json`（push 回覆、輪次標記、關回顯後是否仍在回顯、WAL chunk 數） |
 
 ### 需擁有者實跑的 F8 case（#257）
 

@@ -22,6 +22,9 @@ use sw_pal::traits::{
 use sw_proto::pycompat::a2b_base64_lenient;
 use sw_proto::pyjson::PyValue;
 
+/// 測試決定性（二）T2：等待 reader 事件／barrier 的安全網總上限（非邏輯判定依據）。
+const SAFETY: Duration = sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+
 enum ReadStep {
     Bytes(Vec<u8>),
     Outcome(ReadOutcome),
@@ -55,7 +58,7 @@ impl SerialReader for ScriptedReader {
         let _ = self.entered.try_send(());
         if self.gate_armed.swap(false, Ordering::SeqCst) {
             self.gate
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(SAFETY)
                 .expect("測試放行停在 read 入口的 reader");
         }
         match self.steps.recv().expect("測試提供下一個 reader outcome") {
@@ -196,7 +199,7 @@ const FIVE_SECONDS_NS: u64 = 5_000_000_000;
 /// 非空資料不需要它：`next_rx` 收到的 DataEvent 是發布的最後一步，此時狀態、WAL、RxWindow 都已更新。
 fn wait_next_read(rig: &ReaderRig, what: &str) {
     rig.entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .unwrap_or_else(|_| panic!("{what}"));
 }
 
@@ -207,14 +210,14 @@ fn rx_window(harness: &CoreHarness, from: u64) -> Vec<u8> {
 
 fn start(rig: &ReaderRig) {
     rig.entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("reader 已進入可控 read barrier");
 }
 
 fn next_rx(rig: &ReaderRig) -> Vec<u8> {
     match rig
         .data
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("reader 發布 RX event")
     {
         DataEvent::UartRxChunk { bytes, .. } => bytes,
@@ -306,7 +309,7 @@ fn r2f4_bc16_reader_timeout_before_deadline_keeps_window() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("送入 timeout");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 已處理 D 前 TimedOut");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
@@ -339,7 +342,7 @@ fn r2f4_bc16_reader_deadline_timeout_releases_following_data() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("送入 deadline timeout");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 已處理 D 的 TimedOut");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
@@ -375,7 +378,7 @@ fn r2f4_bc16_late_echo_after_deadline_idle_is_plain() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("送入 D 後有效空讀");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("窗口在有效空讀事件結算");
     assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
     rig.steps
@@ -401,7 +404,7 @@ fn r2f4_bc16_reader_data_zero_releases_without_rx() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::Data(0)))
         .expect("送入 Data(0)");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 已處理 D+1ns 的 Data(0)");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
@@ -412,7 +415,7 @@ fn r2f4_bc16_reader_data_zero_releases_without_rx() {
     assert!(rx_wal_payloads(&harness).is_empty());
     assert_eq!(
         rig.sleep_requested
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(SAFETY)
             .expect("Data(0) 觸發 reader 的既有 idle sleep"),
         Duration::from_millis(200)
     );
@@ -454,7 +457,7 @@ fn r2f4_bc16_zero_timeout_drain_uses_deadline_idle_rule() {
             done_tx.send(drained).expect("回傳 drain 結果");
         });
         wake_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(SAFETY)
             .expect("drain request 已排入並喚醒 reader");
         rig.steps
             .send(ReadStep::Outcome(ReadOutcome::Woken))
@@ -464,7 +467,7 @@ fn r2f4_bc16_zero_timeout_drain_uses_deadline_idle_rule() {
             .expect("零期限 drain 回傳有效 idle outcome");
         assert!(
             done_rx
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(SAFETY)
                 .expect("reader 回覆 drain request"),
             "drain {label} 應成功完成"
         );
@@ -548,7 +551,7 @@ fn r2f4_bc16_reader_data_return_pause_keeps_mask() {
         .send(ReadStep::Bytes(b"abc".to_vec()))
         .expect("reader 取得非空資料");
     entered_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("資料已 read-return 且停在遮罩前");
     assert!(harness.clock.mono_ns() < deadline, "read 返回時尚未到 D");
     harness.clock.advance(Duration::from_secs(6));
@@ -601,7 +604,7 @@ fn r2f4_bc16_reader_woken_does_not_settle() {
         .send(ReadStep::Outcome(ReadOutcome::Woken))
         .expect("送入 Woken");
     rig.entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("Woken 後主 reader 回到下一次 read，且未結算窗口");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
@@ -636,7 +639,7 @@ fn r2f4_bc16_open_input_idle_does_not_release() {
         .expect("送入 input-open Data(0)");
     assert_eq!(
         rig.sleep_requested
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(SAFETY)
             .expect("Data(0) 已處理並進入既有 idle sleep"),
         Duration::from_millis(200)
     );
@@ -690,7 +693,7 @@ fn r2f4_bc16_early_prompt_survives_idle_and_clock_advance() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("writer 回報前送入 idle outcome");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 已處理 writer 回報前的讀空");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
@@ -743,7 +746,7 @@ fn r2f4_bc16_continuous_rx_crosses_time_and_byte_budgets() {
         );
         if index != 8 {
             rig.entered
-                .recv_timeout(Duration::from_secs(5))
+                .recv_timeout(SAFETY)
                 .expect("正式 reader 已進入下一次 read，期間沒有空結果");
         }
         harness.clock.advance(Duration::from_secs(4));
@@ -762,7 +765,7 @@ fn r2f4_bc16_continuous_rx_crosses_time_and_byte_budgets() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("D 後排入有效 read-empty");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("D 後有效讀空已由主 reader 處理");
     assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
     rig.steps
@@ -805,7 +808,7 @@ fn r2f4_bc16_stale_idle_cannot_close_new_window() {
             .send(ReadStep::Outcome(ReadOutcome::TimedOut))
             .expect("新期限已到後回傳舊 read 的 idle outcome");
         rig.entered
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(SAFETY)
             .expect("舊 token 被 reader 拒絕後進入下一次 read");
         assert_eq!(
             harness.rx.r2f4_human_state_for_test(),
@@ -824,7 +827,7 @@ fn r2f4_bc16_stale_idle_cannot_close_new_window() {
         rig.steps
             .send(ReadStep::Outcome(ReadOutcome::TimedOut))
             .expect("以新 read token 提交有效空結果");
-        idle.recv_timeout(Duration::from_secs(5))
+        idle.recv_timeout(SAFETY)
             .expect("新 token 的有效空結果結算窗口");
         assert_eq!(
             harness.rx.r2f4_human_state_for_test(),
@@ -854,7 +857,7 @@ fn r2f4_bc16_terminal_outcomes_do_not_settle_idle() {
     assert_eq!(
         eof_rig
             .sleep_requested
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(SAFETY)
             .expect("EOF 路徑保留既有 IO poll sleep"),
         Duration::from_millis(200)
     );
@@ -953,7 +956,7 @@ fn r2f4_bc16_drain_empty_preserves_resync_budget_until_deadline() {
         done_tx.send(drained).expect("回傳 resync drain 結果");
     });
     wake_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("resync drain request 已排入並喚醒 reader");
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::Woken))
@@ -962,7 +965,7 @@ fn r2f4_bc16_drain_empty_preserves_resync_budget_until_deadline() {
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("resync drain 回傳有效 idle outcome");
     assert!(done_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("drain 完成"));
     request
         .join()
@@ -1002,7 +1005,7 @@ fn r2f4_bc16_wall_forward_jump_before_deadline_keeps_mask() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("wall 前跳、mono=D−1ns 時回傳有效空結果");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 處理 wall 前跳後的 D−1ns 空結果");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
@@ -1037,7 +1040,7 @@ fn r2f4_bc16_wall_backward_jump_before_deadline_keeps_mask() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("wall 倒退、mono=D−1ns 時回傳有效空結果");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 處理 wall 倒退後的 D−1ns 空結果");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
@@ -1072,7 +1075,7 @@ fn r2f4_bc16_wall_forward_jump_at_deadline_allows_idle_settlement() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("wall 前跳、mono=D 時回傳有效空結果");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 在 mono=D 結算 wall 前跳後的空結果");
     assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
     assert!(rx_wal_payloads(&harness).is_empty(), "讀空不產生 WAL RX");
@@ -1105,7 +1108,7 @@ fn r2f4_bc16_wall_backward_jump_at_deadline_allows_idle_settlement() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("wall 倒退、mono=D 時回傳有效空結果");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 在 mono=D 結算 wall 倒退後的空結果");
     assert_eq!(harness.rx.r2f4_human_state_for_test(), WINDOW_CLOSED);
     assert!(rx_wal_payloads(&harness).is_empty(), "讀空不產生 WAL RX");
@@ -1137,7 +1140,7 @@ fn r2f4_bc16_reader_idle_settles_unmatched_prompt_candidate_without_republicatio
         "candidate 外部 bytes 只發布一次遮罩"
     );
     rig.entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("正式 reader 已完成候選資料處理並進入下一次 read");
     assert_eq!(harness.rx.text_from(rx_start).as_bytes(), b"\r");
     assert_eq!(rx_wal_payloads(&harness), [b"\r*********".to_vec()]);
@@ -1152,13 +1155,13 @@ fn r2f4_bc16_reader_idle_settles_unmatched_prompt_candidate_without_republicatio
         .send(ReadStep::Outcome(ReadOutcome::Woken))
         .expect("舊 read generation 收到 Woken，不得結算窗口");
     rig.entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("Woken 後主 reader 以新窗口 token 開始下一次 read");
     assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("deadline 後以新 token 的有效空結果結算窗口");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("主 reader 完成 idle settlement 後送出事件");
 
     assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
@@ -1189,7 +1192,7 @@ fn r2f4_bc16_reader_idle_does_not_disarm_login_matcher_prefix() {
         .send(ReadStep::Bytes(b"sec".to_vec()))
         .expect("auto-login matcher 收到未決 secret prefix");
     rig.entered
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("正式 reader 已處理 secret prefix 並進入下一次 read");
     assert_eq!(harness.rx.issue311_test_pending_secret_echo_len(), 3);
     assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 1, false));
@@ -1200,7 +1203,7 @@ fn r2f4_bc16_reader_idle_does_not_disarm_login_matcher_prefix() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("D 後 human idle settlement");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("正式 reader 完成 human idle settlement");
     assert_eq!(harness.rx.r2f4_human_state_for_test(), (false, 0, 0, false));
     assert_eq!(harness.rx.issue311_test_pending_secret_echo_len(), 3);
@@ -1240,7 +1243,7 @@ fn run_drain(
         done_tx.send(drained).expect("回傳 drain 結果");
     });
     wake_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("drain request 已排入並喚醒 reader");
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::Woken))
@@ -1249,7 +1252,7 @@ fn run_drain(
         rig.steps.send(outcome).expect("送入 drain 迴圈的讀取結果");
     }
     let drained = done_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(SAFETY)
         .expect("reader 回覆 drain request");
     request.join().expect("drain request thread 正常結束");
     drained
@@ -1287,7 +1290,7 @@ fn r2f4_bc16_open_input_with_expired_deadline_ignores_idle() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("送入 InputOpen 期間、門檻已過的 TimedOut");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 已處理 TimedOut");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
@@ -1536,7 +1539,7 @@ fn r2f4_bc16_finished_line_sets_five_second_idle_threshold() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("行尾確認後 5s−1ns 的讀空");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 已處理 5s−1ns 的讀空");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
@@ -1548,7 +1551,7 @@ fn r2f4_bc16_finished_line_sets_five_second_idle_threshold() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("行尾確認後剛好 5s 的讀空");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 已處理 5s 的讀空");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),
@@ -1648,7 +1651,7 @@ fn r2f4_bc16_idle_read_started_before_line_finish_cannot_settle() {
     rig.steps
         .send(ReadStep::Outcome(ReadOutcome::TimedOut))
         .expect("行尾確認後才開始的 read 回傳空結果");
-    idle.recv_timeout(Duration::from_secs(5))
+    idle.recv_timeout(SAFETY)
         .expect("reader 已處理新 read 的空結果");
     assert_eq!(
         harness.rx.r2f4_human_state_for_test(),

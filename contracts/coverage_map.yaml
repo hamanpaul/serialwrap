@@ -1389,6 +1389,22 @@ entries:
     - cargo:sw-daemon::i420_yaml_target_authority_rpc::i420_rpc_hotplugged_other_board_gets_no_target_credentials
     - cargo:sw-daemon::i420_yaml_target_authority_rpc::i420_rpc_renamed_target_released_row_attach_uses_yaml_profile
     - cargo:sw-daemon::i420_yaml_target_authority_rpc::i420_rpc_startup_other_board_gets_no_target_credentials
+    - cargo:sw-daemon::i435_released_alias_startup::d1_all_six_alias_directions_keep_released_without_open
+    - cargo:sw-daemon::i435_released_alias_startup::d1_explicit_reclaim_uses_current_yaml_target
+    - cargo:sw-daemon::i435_released_alias_startup::d1_released_sid_wins_over_placeholder_binding
+    - cargo:sw-daemon::i435_released_alias_startup::d2_offline_or_failed_scan_never_migrates_on_later_online
+    - cargo:sw-daemon::i435_released_alias_startup::d3_ambiguous_name_on_either_side_is_not_equivalent
+    - cargo:sw-daemon::i435_released_alias_startup::d3_different_boards_are_not_equivalent
+    - cargo:sw-daemon::i435_released_alias_startup::d3_equal_but_ambiguous_name_keeps_old_row
+    - cargo:sw-daemon::i435_released_alias_startup::d3_two_yaml_declarers_do_not_take_over_old_row
+    - cargo:sw-daemon::i435_released_alias_startup::d4_real_state_file_survives_three_restarts_unchanged
+    - cargo:sw-daemon::i435_released_alias_startup::d5_migration_uses_exactly_one_startup_scan
+    - cargo:sw-daemon::i435_released_alias_startup::d5_rpc_backend_failure_has_no_early_console_warning
+    - cargo:sw-daemon::i435_released_alias_startup::e3_declared_name_before_released_name_matches_baseline
+    - cargo:sw-daemon::i435_released_alias_startup::e3_offline_then_watcher_names_keep_old_release
+    - cargo:sw-daemon::i435_released_alias_startup::e4_explicit_attach_opens_current_target_and_ends_release
+    - cargo:sw-daemon::i435_released_alias_startup::watcher_sample_rejects_unaccepted_delta
+    - cargo:sw-daemon::i435_released_alias_startup::watcher_sample_waits_for_yaml_actor_open_completion
     owner_phase: P7
   bc:BC-35:
     nodeids:
@@ -1934,6 +1950,7 @@ entries:
   bc:SC-11:
     nodeids:
     - cargo:sw-cli::mgmt_graceful_stop::on_demand_handoff_waits_for_granted_instance_ordered_shutdown
+    - cargo:sw-core::event_dispatcher::stop_waits_for_slow_reap_within_grace
     owner_phase: P5
   bc:SC-12:
     nodeids:

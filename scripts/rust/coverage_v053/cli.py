@@ -1,4 +1,4 @@
-"""命令列：judge（100% 判定）、gate（CI 棘輪門檻）、suggest（產生豁免條目）、run（建置＋量測，Linux／Windows）、selfcheck。"""
+"""命令列：judge（95%/90% 目標判定）、gate（CI 棘輪門檻）、suggest（產生豁免條目）、run（建置＋量測，Linux／Windows）、selfcheck。"""
 
 from __future__ import annotations
 
@@ -21,7 +21,9 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--input", action="append", default=[], help="平台輸出目錄（內含 lcov.info 與 meta.json；可重複）")
     p.add_argument("--exemptions", help="豁免登記檔（預設 <root>/%s/exemptions.json，不存在則視為沒有豁免）" % DATA_DIR)
     p.add_argument("--allow-dirty", action="store_true", help="容許量測時工作樹不乾淨（僅開發用；CI 不得使用）")
-    p.add_argument("--report-dir", help="寫出 report.json／lines.tsv／report.md")
+    p.add_argument("--report-dir", help="寫出 report.json／lines.tsv／report.md／k5-uncovered.{json,md}")
+    p.add_argument("--base-ref", help="PR 模式（K3）：與此 base 參照比對，改動的可執行行未覆蓋又沒有登記理由即失敗；不給則不檢查 K3")
+    p.add_argument("--head-ref", default=None, help="PR 模式（K3）受測 commit 參照（須搭配 --base-ref，預設 HEAD；離線判定歷史資料可指定該次受測 SHA）")
 
 
 def _default(root: Path, given: str | None, name: str) -> Path | None:
@@ -44,6 +46,8 @@ def _judge_like(args: argparse.Namespace, mode: str) -> int:
         base_thresholds_path=Path(args.base_thresholds) if getattr(args, "base_thresholds", None) else None,
         allow_dirty=args.allow_dirty,
         allow_missing=tuple(getattr(args, "allow_missing", None) or ()),
+        base_ref=args.base_ref,
+        head_ref=args.head_ref,
     )
     sys.stdout.write(render(v))
     if args.report_dir:
@@ -74,9 +78,9 @@ def _suggest(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python3 -m scripts.rust.coverage_v053", description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    j = sub.add_parser("judge", help="100%% 判定（K2～K5）：退出碼 0 達標／1 未滿 100%%／3 證據不足")
+    j = sub.add_parser("judge", help="95%%/90%% 目標判定（K1、K2）：退出碼 0 達標（合併 ≥95%% 且每個 crate ≥90%%）/1 未達/3 證據不足")
     _common(j)
-    g = sub.add_parser("gate", help="CI 棘輪門檻（K4）：退出碼 0 通過／1 失敗／3 證據不足；通過不代表 100%%")
+    g = sub.add_parser("gate", help="CI 棘輪門檻（K4）：退出碼 0 通過／1 失敗／3 證據不足；通過不代表已達 95%%/90%% 目標")
     _common(g)
     g.add_argument("--thresholds", help="已登記的未覆蓋數（預設 <root>/%s/thresholds.json）" % DATA_DIR)
     g.add_argument("--base-thresholds", help="base 分支上的門檻檔；本檔任何數字比它大即失敗（只能往下調）")
@@ -91,6 +95,8 @@ def build_parser() -> argparse.ArgumentParser:
     from . import runner
 
     runner.add_run_arguments(r)
+    ms = sub.add_parser("merge-shards", help="合併同一平台多批 shard 的 lcov.info 與 meta.json，並核對涵蓋完整")
+    runner.add_merge_shards_arguments(ms)
     c = sub.add_parser("selfcheck", help="證明被 abort 的子行程計數仍會留在計數檔內（K6）")
     c.add_argument("--workdir", help="暫存目錄（預設 TMPDIR 下新建）")
     return ap
@@ -106,7 +112,16 @@ def _utf8_console() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     _utf8_console()
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd in ("judge", "gate"):
+        if args.base_ref is not None and not args.base_ref.strip():
+            parser.error("--base-ref 不得為空")
+        if args.head_ref is not None:
+            if not args.head_ref.strip():
+                parser.error("--head-ref 不得為空")
+            if not args.base_ref:
+                parser.error("--head-ref 只能搭配 --base-ref（PR 模式 K3）使用")
     if args.cmd == "judge":
         return _judge_like(args, "judge")
     if args.cmd == "gate":
@@ -117,4 +132,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "run":
         return runner.cmd_run(args)
+    if args.cmd == "merge-shards":
+        return runner.cmd_merge_shards(args)
     return runner.cmd_selfcheck(args)

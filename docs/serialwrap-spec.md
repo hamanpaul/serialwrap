@@ -782,7 +782,7 @@ background mode 的 `command.result_tail` 在 capture 尚未建立時，會回�
 
 background capture 的每段 RX，以及完成命令超過門檻的 `stdout`，改放 daemon 自己的落地檔；記憶體只留索引（每段的檔案、位置、bytes 與字元數）、計數與尚未寫出的段。讀取端（`command.result_tail`、`command.get`、`result.tail`）的回應與修正前逐位元組相同：cursor、`dropped_chunks`、`lost`、上限、截斷、多位元組字元與換行完全照舊，只換存放位置。Python 0.4.x 不變（全放記憶體）。
 
-- **位置**：`<state_dir>/spool/`（`SERIALWRAP_STATE_DIR`；預設 `~/.local/state/serialwrap/spool/`）。WAL 目錄改放別處時（`SERIALWRAP_WAL_DIR` 或 `wal_dir`）改為 `<wal_dir>/spool/`：落地內容和 WAL 同源，不會多寫到 WAL 所在以外的磁碟。不放 `/run`、`/tmp`（可能是 tmpfs，等於仍佔記憶體）。目錄 0700、檔案 0600；目錄已存在而權限較寬時收緊為 0700；目錄本身是符號連結、不是目錄或不屬於本人時拒用（全部留記憶體並記一次 WARNING）。所有檔案操作都相對於開啟後的目錄 handle、不跟隨符號連結、建檔一律 `O_EXCL`（Windows 為 `CREATE_NEW` 並拒絕 reparse point）。
+- **位置**：`<state_dir>/spool/`（`SERIALWRAP_STATE_DIR`；預設 `~/.local/state/serialwrap/spool/`）。WAL 目錄改放別處時（`SERIALWRAP_WAL_DIR` 或 `wal_dir`）改為 `<wal_dir>/spool/`：落地內容和 WAL 同源，不會多寫到 WAL 所在以外的磁碟。不放 `/run`、`/tmp`（可能是 tmpfs，等於仍佔記憶體）。目錄 0700、檔案 0600（Windows：每個落地檔建立當下即為只含目前使用者、SYSTEM、Administrators 的受保護 DACL，不繼承父目錄；目錄本身沿用父目錄的 ACL）；目錄已存在而權限較寬時收緊為 0700；目錄本身是符號連結、不是目錄或不屬於本人時拒用（全部留記憶體並記一次 WARNING）。所有檔案操作都相對於開啟後的目錄 handle、不跟隨符號連結、建檔一律 `O_EXCL`（Windows 為 `CREATE_NEW` 並拒絕 reparse point）。
 - **檔名**：`swsp-<實例 hex>-<c|o><序號 hex>.spool`（`c`＝capture 的段，約 1 MiB 換一個檔；`o`＝一筆命令輸出）。同一實例的序號只增不減，前後實例的實例標記不同，檔名不重用。
 - **門檻**：`stdout` 為字串且 UTF-8 超過 1024 bytes 才落地；等於或小於者、非字串者照舊放記憶體。
 - **目錄鎖**：目錄內 `lock` 檔的非阻塞獨占鎖（POSIX `flock`、Windows `LockFileEx`）。拿不到鎖（另一個 daemon 共用同一個 state 目錄）就不寫、不清、不刪，本 daemon 的內容全部留記憶體，並記一次 WARNING。daemon 停止時清完落地檔即交出目錄鎖（不等行程結束），交出後不再建立、刪除或列出目錄內的檔案。
@@ -1034,6 +1034,8 @@ gate、`REMOTE_NOT_SUPPORTED`、`INVALID_ARGS`）且 exit code 非零時：
 endpoint 解析失敗與崩潰仍回 1。**attach 回 `ok:true` 的情形**：達 `READY`、`ATTACHING`（fresh attach 進行中／async accept）、`RELEASED`（裝置已 release／`released_by_id`，回 `released:true` + `recommended_action=device_attach`，需 `device attach` 重取）、`platform=passthrough`（不論 `ready_probe`，停 `ATTACHED` 即成功）。
 
 > **`command.submit` 入列前拒絕附 `session`（Rust 0.5.0 起，BC-44；Python 0.4.x 沒有）**：請求通過 RPC 層的輸入驗證、但在命令佇列入列前被拒時（`CMD_TOO_LONG`、`CMD_CONTAINS_NEWLINE`、`SESSION_QUEUE_FULL`，以及正常運作到不了的「佇列未註冊」`SESSION_NOT_READY`），Rust 回應另附 `session`（當下快照）；`error_code`、`hint`、CLI 結束碼與 Python 相同（`max_console_line_chars` 造成的 `CMD_TOO_LONG` 本身是 Rust-only，見 BC-10）。依 session 狀態與 quiet 閘門的拒絕，兩版本來就附 `session`。RPC 層驗證失敗（`INVALID_COMPLETION_REGEX`、`SOURCE_RESERVED`、`INVALID_EXPECT_REBOOT`、`EXPECT_REBOOT_MODE_UNSUPPORTED`、`INVALID_ARGS`、`SESSION_NOT_FOUND`）與停機交接凍結（`FLUSHED_BY_SHUTDOWN`，`reason=handoff_frozen`）兩版都不附。
+
+整數參數的範圍（Rust daemon）：介於 −2¹²⁷ 與 2¹²⁷−1 之間；超出時回 `EXCEPTION`，訊息為 `int too large to convert`，不截斷也不改成浮點數。Python 0.4.x 沒有這個上限。
 
 ## 12. `minicom_router.sh` 行為
 

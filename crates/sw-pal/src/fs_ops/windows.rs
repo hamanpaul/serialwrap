@@ -24,7 +24,8 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, CreateSymbolicLinkW, GetFileAttributesW, GetFileInformationByHandle, GetFileType,
+    CreateFileW, CreateSymbolicLinkW, GetFileAttributesW, GetFileInformationByHandle, GetFileType, CREATE_NEW,
+    FILE_GENERIC_WRITE,
     LockFileEx, MoveFileExW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
     FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
@@ -612,6 +613,36 @@ where
     tighten(file.as_raw_handle() as HANDLE, &dacl, p).map_err(PrivateOpenError::Other)?;
     let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
     Ok((file, size))
+}
+
+/// 建立只有擁有者可讀的新檔（落地檔用，issue 444 同一套受保護 DACL）：`CREATE_NEW`，名稱已存在（含 reparse point 與
+/// delete pending）一律失敗。建檔當下即套用，不繼承父目錄的 ACL；共用旗標與 std 開檔預設相同（可在開著時刪除）。
+pub(crate) fn create_new_private_file(p: &Path) -> PalResult<File> {
+    let dacl = OwnerOnlyDacl::build()?;
+    let mut sd = dacl.make_protected_sd()?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: (&mut sd as *mut SECURITY_DESCRIPTOR).cast(),
+        bInheritHandle: 0,
+    };
+    let wide = wide_path(p);
+    // SAFETY: wide 為 NUL 結尾 UTF-16，sa／sd／dacl 在 CreateFileW 期間皆保持有效。
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(file_error(io::Error::last_os_error()));
+    }
+    // SAFETY: handle 由 CreateFileW 剛配置，移交給 File 唯一持有。
+    Ok(unsafe { File::from_raw_handle(handle as _) })
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1233,6 +1264,31 @@ mod tests {
 
     /// issue 444 V1（Windows 原生）：新建檔在收緊動作執行之前就已是受保護的擁有者限定 DACL，且收緊被注入為失敗時
     /// 仍是（證明建檔當下就對，不是先寬後緊）。
+    /// 落地檔（D2）：父目錄給 Users、Everyone 讀取權時，新檔仍只有擁有者可讀；名稱已存在時失敗、不取代；檔案可寫、可讀回、
+    /// 開著時可刪除。
+    #[test]
+    fn windows_spool_files_are_owner_only_under_permissive_parent() {
+        let root = tempfile::tempdir().unwrap();
+        set_permissive_dacl(
+            root.path(),
+            true,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        );
+        let dir = root.path().join("spool");
+        let spool = match crate::spool_fs::native().open_dir(&dir) {
+            Ok(spool) => spool,
+            Err(error) => panic!("open_dir 失敗：{error:?}"),
+        };
+        let mut file = spool.create("swsp-1-c1.spool").expect("建立落地檔");
+        file.append(b"secret").unwrap();
+        let path = dir.join("swsp-1-c1.spool");
+        assert_owner_only_dacl(&path, "落地檔不得繼承父目錄的讀取權");
+        assert!(spool.create("swsp-1-c1.spool").is_err(), "名稱已存在不得取代");
+        assert_eq!(spool.read_at("swsp-1-c1.spool", 0, 6).unwrap(), b"secret");
+        fs::remove_file(&path).expect("寫入 handle 仍開著時可刪除");
+        drop(file);
+    }
+
     #[test]
     fn v1_windows_new_file_is_owner_only_before_tighten_runs() {
         use crate::wal_fs::WindowsWalFs;

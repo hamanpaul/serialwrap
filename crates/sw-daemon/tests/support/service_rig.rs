@@ -427,6 +427,45 @@ pub fn install_shell_replies(dev: &FakeDevice) {
     );
 }
 
+/// 等佇列長度降到 0。實時安全網自長度最後一次變動起算 [`STALL_LIMIT`]（長度只會減少，不需要總上限）：注入延遲下 actor
+/// 逐筆處理積壓時每少一筆就是進展，只有完全沒有進展才算卡住；不是固定秒數。
+pub fn wait_len_drained(what: &str, len: impl Fn() -> usize) {
+    const STALL_LIMIT: Duration = Duration::from_secs(30);
+    let mut last = len();
+    let mut deadline = Instant::now() + STALL_LIMIT;
+    while last != 0 {
+        std::thread::sleep(Duration::from_millis(2));
+        let now = len();
+        if now != last {
+            last = now;
+            deadline = Instant::now() + STALL_LIMIT;
+        }
+        assert!(Instant::now() < deadline, "{what}：{STALL_LIMIT:?} 內沒有進展，剩 {now} 筆");
+    }
+}
+
+/// 等產品端送來的明確事件（`rx`）。實時安全網自 `progress()` 最後一次變動起算 30 秒：actor 逐筆處理積壓（注入延遲下
+/// 要很久）時，積壓長度每變動一次就是進展；完全沒有進展才算卡住。不是固定秒數。
+pub fn recv_while_progress<T>(what: &str, rx: &crossbeam_channel::Receiver<T>, progress: impl Fn() -> usize) -> T {
+    const STALL_LIMIT: Duration = Duration::from_secs(30);
+    let mut last = progress();
+    let mut deadline = Instant::now() + STALL_LIMIT;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(value) => return value,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                let now = progress();
+                if now != last {
+                    last = now;
+                    deadline = Instant::now() + STALL_LIMIT;
+                }
+                assert!(Instant::now() < deadline, "{what}：{STALL_LIMIT:?} 內沒有進展（進展計數 {now}）");
+            }
+            Err(error) => panic!("{what}：通道中斷：{error:?}"),
+        }
+    }
+}
+
 /// 測試決定性（二）T2：ServiceRig 的進展觀察點（WAL 序號、state 寫入次數、假裝置的 TX／RX 位元組數）。
 ///
 /// 等待函式的實時安全網自最後一次進展起算（總計以 [`SETTLE_HARD_LIMIT`] 為限）：注入延遲（T4）或主機忙時，產品

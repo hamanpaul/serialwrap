@@ -1,6 +1,7 @@
 //! Windows 落地檔目錄：以「不是 reparse point 的一般檔案／目錄」代替符號連結檢查；鎖用 `LockFileEx`。
 //!
-//! Windows 沒有 POSIX 權限位元；目錄位於使用者自己的 `%LOCALAPPDATA%`，沿用其 ACL。刪除前由 sw-core 的寫入執行緒
+//! Windows 沒有 POSIX 權限位元：每個落地檔建立當下即帶受保護的擁有者限定 DACL（和 WAL 同一套），不繼承父目錄的 ACL——
+//! WAL 目錄改放別處時落地檔跟著 WAL，父目錄可能給其他帳號讀取權。目錄本身沿用父目錄的 ACL（檔名不含內容）。刪除前由 sw-core 的寫入執行緒
 //! 先關掉自己的寫入 handle；讀取端每次開檔讀完即關。std 開檔預設允許共用刪除，刪除時若仍有讀取 handle，名稱會保留到
 //! handle 關閉（delete pending），sw-core 的檔名不重複使用，所以不影響之後建立新檔。
 
@@ -122,11 +123,7 @@ impl SpoolDir for WindowsSpoolDir {
         self.lock.check(&self.path)?;
         check_name(name)?;
         // CREATE_NEW：名稱已存在（含 reparse point 與 delete pending）一律失敗。
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(join(&self.path, name))
-            .map_err(map_file_error)?;
+        let file = crate::fs_ops::windows::create_new_private_file(&join(&self.path, name))?;
         Ok(Box::new(WindowsSpoolWrite(file)))
     }
 

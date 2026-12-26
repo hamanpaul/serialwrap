@@ -281,7 +281,7 @@ jobs:
 
       - name: Install test dependencies (default install, no re2)
         # 與 tests.yml 的 pytest-shard job 逐字相同（pyserial、jsonschema 的理由見該 job）。
-        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 pytest-bdd==8.1.0 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
 
       - name: Build Rust CLI and daemon (prerequisite of some black-box tests)
         # 理由見 tests.yml 的 pytest-shard。
@@ -358,7 +358,7 @@ jobs:
 
       - name: Install test dependencies (same as publish-pytest-shard)
         # 與 publish-pytest-shard 的測試相依逐字相同；google-re2 於下一步另裝。
-        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 pytest-bdd==8.1.0 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
 
       - name: Install google-re2 (redos extra)
         run: python3 -m pip install --disable-pip-version-check google-re2

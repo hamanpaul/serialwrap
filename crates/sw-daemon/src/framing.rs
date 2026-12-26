@@ -57,7 +57,19 @@ const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
 /// stop 後「正在寫出的回應」的總期限（停止時刻起算；計畫 Task 17 Produces ③）。平時寫入不設期限
 /// （Python `writer.drain()` 無逾時；審查 F06）。PAL 只設短輪詢的 send 逾時，讓寫迴圈能定期檢查停止旗標。
+///
+/// 期限語意（V053-04c1eff-1 裁決＋R1／R2 編排者裁決）：
+/// - R1：每一筆已進入寫出的回應不論停止期限到了沒有，都至少嘗試送一次；`write_line_with` 迴圈開頭的
+///   期限檢查只從第二次嘗試起適用，因此停止超過 2 s 後才完成的小回應（≤ [`WRITE_CHUNK_MAX`]）仍能一次送達。
+/// - R2：期限已過時，一筆回應最多再用一次寫入嘗試（單次上限 [`WRITE_CHUNK_MAX`]＝64 KiB，緩衝已滿時
+///   POSIX `SO_SNDTIMEO`＝100 ms、Windows 一次 `WSAPoll` 短輪詢＝100 ms），送不完即關線；多條連線各有獨立
+///   thread 並行收尾，並受 `join_handlers(deadline)` 的外層期限約束，不隨連線數線性累積。
+/// - 期限內已在寫出者，最壞於期限前一刻進入一次 100 ms 短輪詢，故最壞耗時約「停止時刻 + 2.1 s」（測試容差以此為準）。
 pub const STOP_WRITE_BUDGET: Duration = Duration::from_secs(2);
+
+/// 單次 `stream.write` 分塊上限（S1／S3）：避免單次送出數十 MiB 回應時，因對端持續慢讀使阻塞寫入
+/// 跨過 [`STOP_WRITE_BUDGET`]；64 KiB 讓迴圈每寫出一小塊即重檢停止期限，同時平時大回應吞吐幾乎零損耗（S4）。
+pub const WRITE_CHUNK_MAX: usize = 64 * 1024;
 
 /// 連線停止旗標與「本連線是否正在 handler 內」（stop 時的分級關閉依據）。
 pub struct ConnStop {
@@ -83,11 +95,15 @@ impl ConnStop {
     }
 
     /// 要求本連線結束：閒置／半行時讀迴圈醒來即結束；handler 內的請求寫完回應後結束（寫出總期限
-    /// [`STOP_WRITE_BUDGET`]，自第一次要求停止起算）。
+    /// [`STOP_WRITE_BUDGET`]，自第一次要求停止起算；期限已過時仍至少嘗試送一次，送不完即關線，見 R1／R2）。
     pub fn request(&self) {
+        self.request_at(Instant::now());
+    }
+
+    fn request_at(&self, when: Instant) {
         let mut at = self.stopped_at.lock().unwrap_or_else(|e| e.into_inner());
         if at.is_none() {
-            *at = Some(Instant::now());
+            *at = Some(when);
         }
         self.stopping.store(true, Ordering::SeqCst);
     }
@@ -166,12 +182,19 @@ fn wire(d: &PyDict) -> Vec<u8> {
 }
 
 /// 寫出一整行。PAL 的短輪詢 send 逾時（`WouldBlock`／可重試的 `TimedOut`）不是失敗：未要求停止時持續重試
-/// （Python `drain()` 無逾時），要求停止後以「停止時刻 + 2 s」為總期限，到期即放棄並關閉連線。
+/// （Python `drain()` 無逾時），要求停止後以「停止時刻 + 2 s」為總期限；每筆回應至少嘗試送一次（R1），
+/// 期限已過時最多再用一次寫入嘗試（POSIX 100 ms／Windows 一次 100 ms 輪詢），送不完即放棄並關閉連線（R2）。
 fn write_line(stream: &mut dyn RpcServerStream, bytes: &[u8], stop: &ConnStop) -> bool {
     write_line_with(stream, bytes, stop, sw_pal::rpc_transport::SEND_TIMEOUT_RETRYABLE)
 }
 
 /// `write_line` 本體；`timeout_retryable` 為 false 時 `TimedOut` 即放棄（Winsock 逾時後 socket 狀態未定義，審查 F102）。
+///
+/// S1～S4／R1～R3：每次送出不超過 [`WRITE_CHUNK_MAX`]；不論停止期限是否已到，每筆回應皆至少嘗試呼叫
+/// 一次 `stream.write`（R1），自第二次寫入嘗試起於迴圈開頭檢查 `stop.write_deadline()`。一旦停止期限到達
+/// 即回 `false` 由呼叫端關閉連線——不因對端持續少量讀取（每次 `write` 回 `Ok(n)`）而寫完整筆大回應，
+/// 期限已過時亦最多再用一次寫入嘗試即關線（R2）。無停止要求時 `write_deadline()` 為 `None`，
+/// 行為與平時吞吐不變（S4／R3）。
 fn write_line_with(
     stream: &mut dyn RpcServerStream,
     bytes: &[u8],
@@ -179,18 +202,19 @@ fn write_line_with(
     timeout_retryable: bool,
 ) -> bool {
     let mut off = 0;
+    let mut attempted = false;
     while off < bytes.len() {
-        match stream.write(&bytes[off..]) {
+        if attempted && stop.write_deadline().is_some_and(|deadline| Instant::now() >= deadline) {
+            return false;
+        }
+        attempted = true;
+        let end = (off + WRITE_CHUNK_MAX).min(bytes.len());
+        match stream.write(&bytes[off..end]) {
             Ok(0) => return false,
             Ok(n) => off += n,
             Err(e)
                 if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock)
-                    || (timeout_retryable && e.kind() == ErrorKind::TimedOut) =>
-            {
-                if stop.write_deadline().is_some_and(|deadline| Instant::now() >= deadline) {
-                    return false;
-                }
-            }
+                    || (timeout_retryable && e.kind() == ErrorKind::TimedOut) => {}
             Err(_) => return false,
         }
     }
@@ -552,7 +576,7 @@ impl RpcServer {
 
     /// P8 Task 12 停止序步驟 4（arch §6.2 停止流程 ③④）：以 `deadline` 為上限 join 全部連線 thread（隱含
     /// `stop_accept`）。全部結束回空清單；逾時仍未結束者不再等待（detach），依 accept 順序回傳其 method（不在 handler
-    /// 內者記 `<connection>`）。handler 內的回應寫出期限仍為停止時刻 + [`STOP_WRITE_BUDGET`]。
+    /// 內者記 `<connection>`）。handler 內的回應寫出期限為停止時刻 + [`STOP_WRITE_BUDGET`]（期限已過時每筆回應仍至多嘗試寫入一次，見 R1／R2）。
     pub fn join_handlers(self, deadline: Instant) -> Vec<String> {
         self.stop_accept();
         let mut remaining: Vec<ConnEntry> = std::mem::take(&mut *self.conns.lock().unwrap_or_else(|e| e.into_inner()));
@@ -597,9 +621,10 @@ impl Drop for RpcServer {
 
 #[cfg(test)]
 mod tests {
-    use super::{trim_py_bytes, write_line_with, ConnStop};
+    use super::{trim_py_bytes, write_line_with, ConnStop, STOP_WRITE_BUDGET, WRITE_CHUNK_MAX};
     use std::io::{ErrorKind, Read, Write};
-    use std::time::Duration;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use sw_pal::traits::{PalResult, RpcServerStream};
 
     #[test]
@@ -653,5 +678,263 @@ mod tests {
         assert!(!write_line_with(&mut no_retry, b"{\"ok\":true}\n", &stop, false));
         assert_eq!(no_retry.calls, 1, "不可重試時逾時即放棄、不再寫");
         assert!(no_retry.out.is_empty());
+    }
+
+    /// 每次 `write` 都成功回 `Ok(buf.len())`，記錄每次分塊大小與 flush 次數，並可在第 1 次寫入後觸發回呼。
+    struct ChunkAuditStream {
+        chunk_lens: Vec<usize>,
+        out: Vec<u8>,
+        flushed: usize,
+        on_first_write: Option<Box<dyn FnOnce() + Send>>,
+    }
+    impl Read for ChunkAuditStream {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+    impl Write for ChunkAuditStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.chunk_lens.push(buf.len());
+            self.out.extend_from_slice(buf);
+            if let Some(cb) = self.on_first_write.take() {
+                cb();
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushed += 1;
+            Ok(())
+        }
+    }
+    impl RpcServerStream for ChunkAuditStream {
+        fn shutdown_read(&mut self) -> PalResult<()> {
+            Ok(())
+        }
+        fn set_read_timeout(&mut self, _d: Option<Duration>) -> PalResult<()> {
+            Ok(())
+        }
+    }
+
+    /// 第一次 `write` 內觸發「停止期限已過」並回 `WouldBlock`（模擬 Windows 短輪詢等待可寫跨過期限）；
+    /// 之後若再被呼叫就會成功，用來證明 framing 不會在期限後再發起一次傳送。
+    struct WouldBlockPastDeadline {
+        calls: usize,
+        out: Vec<u8>,
+        stop: Arc<ConnStop>,
+    }
+    impl Read for WouldBlockPastDeadline {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+    impl Write for WouldBlockPastDeadline {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 1 {
+                self.stop
+                    .request_at(Instant::now() - STOP_WRITE_BUDGET - Duration::from_millis(1));
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl RpcServerStream for WouldBlockPastDeadline {
+        fn shutdown_read(&mut self) -> PalResult<()> {
+            Ok(())
+        }
+        fn set_read_timeout(&mut self, _d: Option<Duration>) -> PalResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_line_does_not_resend_after_deadline_passed_during_would_block() {
+        // V053-04c1eff-1：等待可寫期間越過停止期限後，PAL 以 WouldBlock 交回控制權；framing 必須重查期限並放棄，
+        // 不得再發起第二次 write（即使對端此時已可寫）。
+        let stop = Arc::new(ConnStop::new());
+        let mut stream = WouldBlockPastDeadline {
+            calls: 0,
+            out: Vec::new(),
+            stop: Arc::clone(&stop),
+        };
+        assert!(!write_line_with(&mut stream, b"{\"ok\":true}\n", &stop, true));
+        assert_eq!(stream.calls, 1, "期限後不得再發起第二次 write");
+        assert!(stream.out.is_empty());
+    }
+
+    /// 每次 `write` 依序回傳預設結果並計次，用來驗證 R1／R2 在期限已過時最多嘗試一次寫入。
+    struct ScriptedStream {
+        outcomes: std::collections::VecDeque<std::io::Result<usize>>,
+        calls: usize,
+        out: Vec<u8>,
+        flushed: usize,
+    }
+    impl Read for ScriptedStream {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+    impl Write for ScriptedStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            match self.outcomes.pop_front().unwrap_or(Ok(buf.len())) {
+                Ok(n) => {
+                    let n = n.min(buf.len());
+                    self.out.extend_from_slice(&buf[..n]);
+                    Ok(n)
+                }
+                Err(e) => Err(e),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushed += 1;
+            Ok(())
+        }
+    }
+    impl RpcServerStream for ScriptedStream {
+        fn shutdown_read(&mut self) -> PalResult<()> {
+            Ok(())
+        }
+        fn set_read_timeout(&mut self, _d: Option<Duration>) -> PalResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_line_pre_expired_tries_once_then_stops_on_would_block_timeout_or_partial() {
+        // R1／R2：停止期限已過時，仍至少嘗試寫入一次；若這一次無法送完（WouldBlock、可重試的 TimedOut
+        // 或只寫出部分位元組），第二輪迴圈頭即檢查停止期限並關線，不得發起第二次 write。
+        let stop = ConnStop::new();
+        stop.request_at(Instant::now() - STOP_WRITE_BUDGET - Duration::from_millis(500));
+        let line = b"{\"id\":1,\"ok\":true}\n";
+
+        // 1. Windows 一次短輪詢回 WouldBlock（第二次本來會成功）：只嘗試 1 次即關線。
+        let mut s_wb = ScriptedStream {
+            outcomes: std::collections::VecDeque::from([Err(ErrorKind::WouldBlock.into()), Ok(line.len())]),
+            calls: 0,
+            out: Vec::new(),
+            flushed: 0,
+        };
+        assert!(!write_line_with(&mut s_wb, line, &stop, false));
+        assert_eq!(s_wb.calls, 1, "R2：期限已過遇 WouldBlock 最多嘗試 1 次");
+        assert!(s_wb.out.is_empty());
+        assert_eq!(s_wb.flushed, 0);
+
+        // 2. POSIX 一次 SO_SNDTIMEO 回 TimedOut（timeout_retryable=true，第二次本來會成功）：只嘗試 1 次即關線。
+        let mut s_to = ScriptedStream {
+            outcomes: std::collections::VecDeque::from([Err(ErrorKind::TimedOut.into()), Ok(line.len())]),
+            calls: 0,
+            out: Vec::new(),
+            flushed: 0,
+        };
+        assert!(!write_line_with(&mut s_to, line, &stop, true));
+        assert_eq!(s_to.calls, 1, "R2：期限已過遇可重試 TimedOut 最多嘗試 1 次");
+        assert!(s_to.out.is_empty());
+        assert_eq!(s_to.flushed, 0);
+
+        // 3. 第一次只寫出部分位元組：期限已過時不發起第二次 write、不 flush。
+        let mut s_partial = ScriptedStream {
+            outcomes: std::collections::VecDeque::from([Ok(5), Ok(line.len() - 5)]),
+            calls: 0,
+            out: Vec::new(),
+            flushed: 0,
+        };
+        assert!(!write_line_with(&mut s_partial, line, &stop, true));
+        assert_eq!(s_partial.calls, 1, "R2：期限已過部分寫出後不得再發起第二次 write");
+        assert_eq!(s_partial.out, &line[..5]);
+        assert_eq!(s_partial.flushed, 0);
+    }
+
+    #[test]
+    fn write_line_enforces_chunk_cap_and_deadline_on_ok_writes() {
+        let payload = vec![b'a'; WRITE_CHUNK_MAX * 4 + 17];
+
+        // 1. S3／S4：無停止要求時完整寫出，且每次 write 分塊皆不超過 WRITE_CHUNK_MAX。
+        let stop_none = ConnStop::new();
+        let mut s_ok = ChunkAuditStream {
+            chunk_lens: Vec::new(),
+            out: Vec::new(),
+            flushed: 0,
+            on_first_write: None,
+        };
+        assert!(write_line_with(&mut s_ok, &payload, &stop_none, false));
+        assert_eq!(s_ok.out, payload);
+        assert_eq!(s_ok.flushed, 1);
+        assert!(
+            s_ok.chunk_lens.len() >= 5 && s_ok.chunk_lens.iter().all(|&n| n <= WRITE_CHUNK_MAX),
+            "每次 write 分塊須不超過 WRITE_CHUNK_MAX（{WRITE_CHUNK_MAX}）：{:?}",
+            s_ok.chunk_lens
+        );
+
+        // 2a-1. R1：進入寫入前停止期限已過期，小回應（≤ WRITE_CHUNK_MAX）仍須至少嘗試送一次並完整送達。
+        let stop_pre_expired = ConnStop::new();
+        stop_pre_expired.request_at(Instant::now() - STOP_WRITE_BUDGET - Duration::from_millis(500));
+        let small = b"{\"id\":1,\"ok\":true}\n";
+        let mut s_small = ChunkAuditStream {
+            chunk_lens: Vec::new(),
+            out: Vec::new(),
+            flushed: 0,
+            on_first_write: None,
+        };
+        assert!(
+            write_line_with(&mut s_small, small, &stop_pre_expired, false),
+            "R1：期限已過時小回應仍須嘗試送出並完整送達"
+        );
+        assert_eq!(s_small.chunk_lens, vec![small.len()], "R1：小回應應一次寫完");
+        assert_eq!(s_small.out, small);
+        assert_eq!(s_small.flushed, 1);
+
+        // 2a-2. R2：進入寫入前停止期限已過期，大回應（> WRITE_CHUNK_MAX）最多嘗試送一塊即關線，不寫完整筆。
+        let mut s_pre = ChunkAuditStream {
+            chunk_lens: Vec::new(),
+            out: Vec::new(),
+            flushed: 0,
+            on_first_write: None,
+        };
+        assert!(
+            !write_line_with(&mut s_pre, &payload, &stop_pre_expired, false),
+            "R2：期限已過時大回應一次送不完須回 false 關線"
+        );
+        assert_eq!(s_pre.chunk_lens, vec![WRITE_CHUNK_MAX], "R2：期限已過最多只發起一次寫入嘗試");
+        assert_eq!(s_pre.flushed, 0);
+
+        // 2b. S1（部分寫出後）：即使每次 write 都回 Ok(n)，只要寫完第一塊時停止期限已到，立即中止並回 false（不寫完整筆）。
+        let stop_expired = Arc::new(ConnStop::new());
+        let stop_cb = Arc::clone(&stop_expired);
+        let mut s_cut = ChunkAuditStream {
+            chunk_lens: Vec::new(),
+            out: Vec::new(),
+            flushed: 0,
+            on_first_write: Some(Box::new(move || {
+                // 以已過期的停止時刻模擬寫入期間越過停止時刻 + 2 s 總期限。
+                stop_cb.request_at(Instant::now() - STOP_WRITE_BUDGET - Duration::from_millis(1));
+            })),
+        };
+        assert!(
+            !write_line_with(&mut s_cut, &payload, &stop_expired, false),
+            "S1：期限到達時即使每次 write 皆 Ok(n) 也須中止並關閉連線"
+        );
+        assert_eq!(s_cut.chunk_lens, vec![WRITE_CHUNK_MAX], "到期後不得再發起下一次 write");
+        assert_eq!(s_cut.flushed, 0, "中止寫入不應 flush");
+
+        // 3. S2：停止要求已發出但仍在 2 s 期限內，回應須完整送達。
+        let stop_within = ConnStop::new();
+        stop_within.request();
+        let mut s_in_budget = ChunkAuditStream {
+            chunk_lens: Vec::new(),
+            out: Vec::new(),
+            flushed: 0,
+            on_first_write: None,
+        };
+        assert!(
+            write_line_with(&mut s_in_budget, &payload, &stop_within, false),
+            "S2：期限內寫得完的回應須完整送達"
+        );
+        assert_eq!(s_in_budget.out, payload);
+        assert_eq!(s_in_budget.flushed, 1);
     }
 }

@@ -12,6 +12,7 @@ use sw_core::human_console::hub::{spawn_hub, HubCmd, HubHandle, HubStatus, HubTa
 use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::console::{FakeConsoleFactory, FakeConsoleRef, FakeIo};
+use sw_pal::fakes::settle::{SETTLE_HARD_LIMIT, SETTLE_LIMIT};
 use sw_pal::traits::Clock;
 use sw_pal::ConsoleKind;
 
@@ -181,31 +182,49 @@ impl HubHarness {
             warnings.lock().unwrap().push(line.to_string())
         })
     }
-    /// 等 hub 處理完目前所有 channel 內容（上限 2 s）。
+    /// 等 hub 處理完目前所有 channel 內容。
+    ///
+    /// 實時安全網自「最後一次進展」起算 [`SETTLE_LIMIT`]（總計以 [`SETTLE_HARD_LIMIT`] 為限），不是固定秒數：hub 逐筆
+    /// 處理（含注入延遲）時每筆都是進展，只有 hub 真的停住才算逾時。靜止由假時鐘的靜止追蹤器判定（hub 是其中一個單位；
+    /// mux 內尚未讀取的 console 輸入、cmd／rx 佇列、pending 隊首可送出都算忙），不再每毫秒戳醒 hub——注入延遲下
+    /// 每次戳醒都會多出一筆要處理的喚醒事件，hub 永遠清不完。另外要求 pending 已送完（或 data lane 被測試刻意擋住），
+    /// 因為 pump thread 不在追蹤範圍內。
     pub fn settle(&self) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let tracker = self.clock.settle_tracker().clone();
+        let now = || self.clock.mono_ns();
         let status = &self.hub.status;
-        let mut quiet_loops = 0;
-        let mut last = status.loops.load(Ordering::Acquire);
+        let started = Instant::now();
+        let hard = started + SETTLE_HARD_LIMIT;
+        let mut deadline = started + SETTLE_LIMIT;
+        let mut seen = None;
+        self.hub.waker.wake();
         loop {
-            self.hub.waker.wake();
-            std::thread::sleep(Duration::from_millis(1));
-            let now = status.loops.load(Ordering::Acquire);
+            if let Err(busy) = tracker.wait_settled(&now, SETTLE_LIMIT) {
+                panic!("HubHarness::settle 逾時（{SETTLE_LIMIT:?} 內沒有進展）：{busy}");
+            }
             let drained = self.hub.cmd.is_empty()
                 && self.hub.rx.is_empty()
                 && (self.blocked.load(Ordering::Acquire)
                     || status.pending.load(Ordering::Acquire) == 0);
-            if now > last && drained {
-                quiet_loops += 1;
-                if quiet_loops >= 3 {
-                    break;
-                }
-            }
-            last = now;
-            if self.gate.lock().unwrap().is_some() || status.exited.load(Ordering::Acquire) {
+            if drained || self.gate.lock().unwrap().is_some() || status.exited.load(Ordering::Acquire) {
                 break;
             }
-            assert!(Instant::now() < deadline, "HubHarness::settle 逾時");
+            // pending 尚未送完：等 pump thread 騰出 channel 空間；hub 自己的 10 ms 重試會再處理。
+            let key = (
+                status.loops.load(Ordering::Acquire),
+                tracker.activity(),
+                status.pending.load(Ordering::Acquire),
+            );
+            if seen != Some(key) {
+                seen = Some(key);
+                deadline = (Instant::now() + SETTLE_LIMIT).min(hard);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "HubHarness::settle 逾時（{SETTLE_LIMIT:?} 內沒有進展）：pending={}",
+                status.pending.load(Ordering::Acquire)
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
         std::thread::sleep(Duration::from_millis(5)); // pump thread 收取
     }
@@ -238,6 +257,29 @@ impl HubHarness {
             .get(cid)
             .copied()
             .unwrap_or(0)
+    }
+    /// 等 hub 的 `pending` 長度達 `target`。實時安全網自 pending 最後一次變動起算 [`SETTLE_LIMIT`]（總計以
+    /// [`SETTLE_HARD_LIMIT`] 為限）：hub 逐筆處理（含注入延遲）時每多一筆就是進展，不是固定秒數。
+    pub fn wait_pending_at_least(&self, target: u64) {
+        let started = Instant::now();
+        let hard = started + SETTLE_HARD_LIMIT;
+        let mut deadline = started + SETTLE_LIMIT;
+        let mut last = self.hub.status.pending.load(Ordering::Acquire);
+        loop {
+            let now = self.hub.status.pending.load(Ordering::Acquire);
+            if now >= target {
+                return;
+            }
+            if now != last {
+                last = now;
+                deadline = (Instant::now() + SETTLE_LIMIT).min(hard);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pending 未達 {target}（{SETTLE_LIMIT:?} 內沒有進展，目前 {now}）"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
     pub fn block_mailbox(&self, on: bool) {
         self.blocked.store(on, Ordering::Release);

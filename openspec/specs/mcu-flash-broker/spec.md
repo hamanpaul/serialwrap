@@ -1,7 +1,8 @@
 # mcu-flash-broker Specification
 
 ## Purpose
-TBD - created by archiving change mcu-fw-upgrade-flash-broker. Update Purpose after archive.
+定義 MCU 線路的偵測與燒錄端點、原樣雙向資料轉送、裝置仲裁及恢復行為，讓外部燒錄工具使用穩定端點而 daemon 維持裝置讀取權。
+
 ## Requirements
 ### Requirement: byte-transparent flash 端點 `/dev/ttyMCU`
 

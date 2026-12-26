@@ -217,37 +217,100 @@ fn file_pull_local_write_error_matches_python_via_rpc() {
     }
 }
 
+/// 向同機 Python 取得 `os.makedirs(log_dir, exist_ok=True)` 的實際 `str(OSError)` 與 `repr(log_dir)`。
+/// 強制 UTF-8 輸出，避免繁中 Windows（cp950）管線解碼失敗。
+fn python_makedirs_error_and_repr(log_dir: &str) -> (String, String) {
+    let python = std::env::var("SW_TEST_PYTHON")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "python3".to_string());
+    let out = std::process::Command::new(&python)
+        .env("PYTHONUTF8", "1")
+        .args([
+            "-X",
+            "utf8",
+            "-c",
+            "import json, os, sys\ntry:\n os.makedirs(sys.argv[1], exist_ok=True)\nexcept OSError as e:\n sys.stdout.buffer.write(json.dumps([str(e), repr(sys.argv[1])], ensure_ascii=False).encode('utf-8'))",
+            log_dir,
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("啟動 Python ({python:?}) 比對 os.makedirs 錯誤失敗：{e}"));
+    assert!(
+        out.status.success(),
+        "Python 比對命令非零退出：{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).expect("Python OSError 須為 UTF-8");
+    let PyValue::List(items) = pyjson::loads(&text).expect("Python 輸出應為 JSON 陣列") else {
+        panic!("Python 輸出應為陣列：{text:?}");
+    };
+    assert_eq!(items.len(), 2, "Python 輸出應含 [str(e), repr(path)]：{text:?}");
+    let py_err = items[0].as_str().expect("str(e)").to_string();
+    let py_repr = items[1].as_str().expect("repr(path)").to_string();
+    (py_err, py_repr)
+}
+
+fn assert_log_dir_create_error_matches_python(log_dir: &str) -> String {
+    let rig = ServiceRig::ready_shell();
+    // 走 env fallback 提供原生路徑，避免這個錯誤格式案例依賴尚未承接的 ProfileFs Windows flavor。
+    rig.set_env("SERIALWRAP_LOG_DIR", log_dir);
+    let error = rig.call_err("session.log_start", r#"{"selector":"COM0"}"#);
+    let (py_expected, py_repr) = python_makedirs_error_and_repr(log_dir);
+    let expected_suffix = format!(": {py_repr}");
+    if sw_pal::native().caps.path_flavor == sw_pal::PalPathFlavor::Windows {
+        assert!(
+            py_expected.starts_with("[WinError 183] "),
+            "Python 須回傳 WinError 183，實際：{py_expected:?}"
+        );
+        assert!(
+            error.message.starts_with("[WinError 183] ") && error.message.ends_with(&expected_suffix),
+            "session.log_start 錯誤應維持 WinError 183 與同機 Python repr(log_dir) 後綴：{:?} vs {expected_suffix:?}",
+            error.message
+        );
+    } else {
+        assert!(
+            error.message.contains("File exists") && error.message.ends_with(&expected_suffix),
+            "POSIX session.log_start 錯誤應維持 File exists 與 Python repr(log_dir) 後綴：{:?} vs {expected_suffix:?}",
+            error.message
+        );
+    }
+    assert_eq!(
+        error.message, py_expected,
+        "session.log_start 的 os.makedirs 應與同機 Python OSError 逐字元一致"
+    );
+    py_repr
+}
+
 #[test]
 fn session_log_dir_create_error_matches_python_via_rpc() {
+    // 獨立驗證 contracts/golden/p7/windows_os_errors.json 的固定範例契約（不假設隨機系統暫存目錄不含單引號；
+    // V053-e4151c9-4）。
+    let golden = pyjson::loads(include_str!("../../../contracts/golden/p7/windows_os_errors.json"))
+        .expect("Python 3.12 Windows OSError golden");
+    let golden_msg = golden["log_dir_create_error"]
+        .as_str()
+        .expect("golden 須包含 log_dir_create_error 字串");
+    assert!(
+        golden_msg.starts_with("[WinError 183] ")
+            && golden_msg.ends_with(": '<tmp>\\\\not-a-directory'"),
+        "golden log_dir_create_error 固定範例結構契約異常：{golden_msg:?}"
+    );
+
     let tmp = Tmp::new();
     let blocker = std::path::Path::new(&tmp.0).join("not-a-directory");
     std::fs::write(&blocker, b"file blocks directory creation").unwrap();
     let log_dir = blocker.to_string_lossy().into_owned();
-    let rig = ServiceRig::ready_shell();
-    // 走 env fallback 提供原生 Windows 路徑，避免這個錯誤格式案例依賴尚未承接的 ProfileFs Windows flavor。
-    rig.set_env("SERIALWRAP_LOG_DIR", &log_dir);
+    let _ = assert_log_dir_create_error_matches_python(&log_dir);
 
-    let error = rig.call_err("session.log_start", r#"{"selector":"COM0"}"#);
-
-    if sw_pal::native().caps.path_flavor == sw_pal::PalPathFlavor::Windows {
-        let root = json_string(&tmp.0.to_string_lossy());
-        let root = &root[1..root.len() - 1];
-        let got = error.message.replace(root, "<tmp>");
-        let golden = pyjson::loads(include_str!("../../../contracts/golden/p7/windows_os_errors.json"))
-            .expect("Python 3.12 Windows OSError golden");
-        assert_eq!(
-            got,
-            golden["log_dir_create_error"].as_str().unwrap(),
-            "session.log_start 的 os.makedirs 應保留 Python WinError、訊息與 filename repr"
-        );
-    }
-    else {
-        assert!(
-            error.message.contains("File exists") && error.message.contains(&log_dir),
-            "{}",
-            error.message
-        );
-    }
+    // V053-e4151c9-4：路徑含單引號時 Python 與 Rust 的 repr 皆改以雙引號包住，不得以固定單引號後綴拒絕合法表示。
+    let quoted_parent = std::path::Path::new(&tmp.0).join("O'Brien");
+    std::fs::create_dir_all(&quoted_parent).unwrap();
+    let quoted_blocker = quoted_parent.join("not-a-directory");
+    std::fs::write(&quoted_blocker, b"file blocks directory creation").unwrap();
+    let quoted_log_dir = quoted_blocker.to_string_lossy().into_owned();
+    // 完整 oracle 比對由 helper 內的同機 Python 逐字元比對負責；不另對絕對路徑外層引號做斷言，
+    // 因為系統暫存根本身可能含 `"`，使 Python 改用單引號並跳脫內部單引號（V053-04c1eff-4）。
+    let _ = assert_log_dir_create_error_matches_python(&quoted_log_dir);
 }
 
 #[test]
@@ -363,13 +426,17 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
     let fs: Fs = Arc::new(Mutex::new(BTreeMap::new()));
     let f = Arc::clone(&fs);
     let d = dev.clone();
+    let feeder_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let feeder_slot = Arc::clone(&feeder_handle);
     dev.on_tx_match(
         "SW_XFER_",
         Box::new(move |line: &[u8]| {
             let cmd = String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']).to_string();
             let w = words(&cmd);
             if w.first().map(String::as_str) == Some("printf") && w.iter().any(|x| x == "<") {
-                // 大檔 pull：背景 thread 分段送出，間隔留給原生 Windows reader 排空 RX；總回應仍超過 RX 視窗。
+                // 大檔 pull：FakeDevice 沒有 baudrate 限速，而產品 collect_until_prompt 以 PULL_POLL_SLICE（250 ms）
+                // 輪詢搬移 RX 視窗（131072 字元，詳見 crates/sw-core/src/file_transfer.rs 設計取捨）；
+                // 故背景 thread 分段送出並等 reader 讀空，模擬實體序列埠流速，總回應仍超過 RX 視窗。
                 let at = w.iter().position(|x| x == "<").expect("pull 命令含 <");
                 let data = f.lock().unwrap().get(&w[at + 1]).cloned().unwrap_or_default();
                 let b64 = t::b64encode(&data);
@@ -381,12 +448,26 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
                 let full = format!("{}\r\n{body}{}\r\nroot@t:/# ", t::SENTINEL_BEGIN, t::SENTINEL_END);
                 let full_bytes = full.into_bytes();
                 let dev_thread = d.clone();
-                std::thread::spawn(move || {
+                let handle = std::thread::spawn(move || {
                     for chunk in full_bytes.chunks(8192) {
                         dev_thread.push_rx(chunk);
-                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        let wait_limit =
+                            std::time::Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+                        while dev_thread.rx_bytes_pending() > 0
+                            && std::time::Instant::now() < wait_limit
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        assert_eq!(
+                            dev_thread.rx_bytes_pending(),
+                            0,
+                            "背景餵流等待 reader 讀空逾時（仍殘留 {} bytes）",
+                            dev_thread.rx_bytes_pending()
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(150));
                     }
                 });
+                *feeder_slot.lock().unwrap() = Some(handle);
                 return Vec::new();
             }
             format!("{}root@t:/# ", mini_shell(&f, &cmd)).into_bytes()
@@ -402,6 +483,9 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
         "file.pull",
         &format!(r#"{{"selector":"COM0","remote_path":"/tmp/large.bin","local_path":{}}}"#, json_string(&out)),
     );
+    if let Some(handle) = feeder_handle.lock().unwrap().take() {
+        handle.join().expect("大檔 pull 背景餵流執行緒不得逾時或 panic");
+    }
     assert_eq!(keys(&r), ["ok", "bytes", "md5", "local_path", "version"], "{}", wire(&r));
     assert_eq!(r.get("ok"), Some(&PyValue::Bool(true)));
     assert_eq!(r.get("bytes"), Some(&PyValue::Int(PyInt::Small(data.len() as i128))));

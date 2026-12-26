@@ -10,16 +10,240 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use support::*;
-use sw_core::daemon_log::{self, counters, FileSink, Level};
+use sw_core::daemon_log::{self, counters, FileSink, Level, Q};
 use sw_daemon::framing::{serve_connection, ConnStop, RpcHandler};
 use sw_pal::fakes::mem_stream::MemStream;
-use sw_pal::traits::{AppendFile, FsOps, FsRead, PalResult};
+use sw_pal::traits::{AppendFile, DeviceInfo, FsOps, FsRead, PalResult};
 use sw_proto::pyjson::{PyDict, PyValue};
+
+/// Windows 無 POSIX PTY（`bb_faketarget.py` 依賴 `pty.openpty()`），L1／L4／L6 改以自產子行程
+/// 執行真實 `run_with_hooks`＋`FakeSerialBackend`（含登入與密碼流程）；POSIX 仍走原本 PTY 假 DUT。
+const LOG_CHILD_ENV: &str = "S21_LOG_CHILD";
+static INPROC_LOG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn use_inproc_log_daemon() -> bool {
+    sw_pal::native().caps.native_backend != sw_pal::BackendKind::Posix
+        || std::env::var_os("SW_TEST_FORCE_INPROC_LOG").is_some_and(|v| !v.is_empty())
+}
+
+fn process_vars() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+fn in_process_log_child() {
+    if std::env::var(LOG_CHILD_ENV).as_deref() != Ok("1") {
+        return;
+    }
+    let vars = process_vars();
+    let config_dir = PathBuf::from(
+        vars.get("SERIALWRAP_CONFIG_DIR")
+            .expect("vars 須含 SERIALWRAP_CONFIG_DIR"),
+    );
+    let profile_dir = config_dir.join("profiles");
+    fs::create_dir_all(&profile_dir).expect("建立 profiles 目錄");
+    let yaml = format!(
+        r#"profiles:
+  shell-test:
+    platform: shell
+    prompt_regex: "(?m)^root@fake:~# "
+    login_regex: "(?mi)login:\\s*$"
+    password_regex: "(?mi)password:\\s*$"
+    user_env: "SW_TEST_USER"
+    pass_env: "SW_TEST_PASS"
+    ready_probe: "echo __READY__${{nonce}}"
+    timeout_s: 15
+targets:
+  - com: COM0
+    profile: shell-test
+    device_by_id: "{TARGET_BY_ID}"
+"#
+    );
+    fs::write(profile_dir.join("target.yaml"), yaml).expect("寫入 profiles/target.yaml");
+
+    let password = vars
+        .get("SW_TEST_PASS")
+        .cloned()
+        .unwrap_or_else(|| "pw".to_string());
+    let real_path = "/fake/serialwrap-daemon-log";
+    let serial = sw_pal::fakes::FakeSerialBackend::new();
+    let dev = serial.add_device(real_path);
+    let stage = Arc::new(AtomicU8::new(0));
+    dev.on_tx_match(
+        r".*",
+        Box::new(move |line: &[u8]| {
+            let trimmed = String::from_utf8_lossy(line)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            match stage.load(Ordering::SeqCst) {
+                0 => {
+                    stage.store(1, Ordering::SeqCst);
+                    b"\r\nfake-dut login: ".to_vec()
+                }
+                1 => {
+                    if trimmed == "root" {
+                        stage.store(2, Ordering::SeqCst);
+                        b"root\r\nPassword: ".to_vec()
+                    } else {
+                        b"\r\nfake-dut login: ".to_vec()
+                    }
+                }
+                2 => {
+                    if trimmed == password {
+                        stage.store(3, Ordering::SeqCst);
+                        b"\r\nroot@fake:~# ".to_vec()
+                    } else {
+                        stage.store(1, Ordering::SeqCst);
+                        b"\r\nLogin incorrect\r\nfake-dut login: ".to_vec()
+                    }
+                }
+                _ => {
+                    if let Some(rest) = trimmed.strip_prefix("echo ") {
+                        format!("{trimmed}\r\n{rest}\r\nroot@fake:~# ").into_bytes()
+                    } else {
+                        format!("{trimmed}\r\nroot@fake:~# ").into_bytes()
+                    }
+                }
+            }
+        }),
+    );
+
+    let env = sw_pal::fakes::FakeEnv::default();
+    *env.vars.lock().unwrap() = vars;
+    let mut platform = sw_pal::native();
+    platform.env = Arc::new(env);
+    platform.serial = serial;
+    platform.uart_excl = Arc::new(sw_pal::fakes::FakeUartExclusive {
+        report: Default::default(),
+    });
+    let snapshot = vec![(
+        TARGET_BY_ID.to_string(),
+        DeviceInfo {
+            by_id: TARGET_BY_ID.to_string(),
+            real_path: real_path.to_string(),
+            aliases: Vec::new(),
+        },
+    )];
+    platform.devices = Box::new(
+        move |_sel: sw_pal::traits::DeviceSelection| -> Box<dyn sw_pal::traits::DeviceSource> {
+            let (source, _handle) = sw_pal::fakes::FakeDeviceSource::new(snapshot.clone());
+            Box::new(source)
+        },
+    );
+    let code = sw_daemon::daemon_main::run(vec!["serialwrapd".to_string()], platform);
+    std::process::exit(code);
+}
+
+struct InProcLogDaemon {
+    child: Child,
+    stderr_path: PathBuf,
+}
+
+impl InProcLogDaemon {
+    fn spawn_with(test_name: &str, env: &IsolatedEnv, vars: &BTreeMap<String, String>) -> Self {
+        support::require_test_daemon_allowlist(sw_pal::native().caps, vars)
+            .unwrap_or_else(|message| panic!("{message}"));
+        let stderr_path = env.root.join(format!(
+            "log-child-{}.stderr",
+            INPROC_LOG_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let stderr_file = fs::File::create(&stderr_path).expect("建立子行程 stderr 檔");
+        let child = Command::new(std::env::current_exe().expect("測試執行檔路徑"))
+            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
+            .envs(vars)
+            .env(LOG_CHILD_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("啟動 in-process daemon_log 子行程");
+        Self { child, stderr_path }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait().expect("查詢子行程狀態") {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "in-process daemon_log 子行程未在 {timeout:?} 內退出；stderr={:?}",
+                self.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn stderr(&self) -> String {
+        fs::read_to_string(&self.stderr_path).unwrap_or_default()
+    }
+}
+
+impl Drop for InProcLogDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+enum SessionDaemon {
+    Pty(DaemonProc),
+    InProc(InProcLogDaemon),
+}
+
+impl SessionDaemon {
+    fn start(
+        test_name: &str,
+        password: &str,
+        extra_vars: impl FnOnce(&IsolatedEnv) -> BTreeMap<String, String>,
+    ) -> (IsolatedEnv, Self) {
+        if use_inproc_log_daemon() {
+            let mut env = isolated_env();
+            env.vars.insert("SW_TEST_USER".to_string(), "root".to_string());
+            env.vars.insert("SW_TEST_PASS".to_string(), password.to_string());
+            let vars = extra_vars(&env);
+            let d = InProcLogDaemon::spawn_with(test_name, &env, &vars);
+            (env, Self::InProc(d))
+        } else {
+            let env = isolated_env_with_pty_target_password(password);
+            let vars = extra_vars(&env);
+            let d = DaemonProc::spawn_with(&env, &vars, &[]);
+            (env, Self::Pty(d))
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        match self {
+            Self::Pty(d) => d.pid(),
+            Self::InProc(d) => d.pid(),
+        }
+    }
+
+    fn stop_and_wait(&mut self, env: &IsolatedEnv) {
+        rpc_once(&env.socket, STOP);
+        match self {
+            Self::Pty(d) => assert_eq!(d.wait(LONG).code(), Some(0), "{}", d.stderr()),
+            Self::InProc(d) => assert_eq!(d.wait_exit(LONG).code(), Some(0), "{}", d.stderr()),
+        }
+    }
+
+    fn stderr(&self) -> String {
+        match self {
+            Self::Pty(d) => d.stderr(),
+            Self::InProc(d) => d.stderr(),
+        }
+    }
+}
 
 fn log_path(env: &IsolatedEnv) -> PathBuf {
     env.state_dir.join("serialwrapd.log")
@@ -94,8 +318,12 @@ fn baseline_session_stderr(env: &IsolatedEnv) -> [String; 2] {
 
 #[test]
 fn l1_default_level_stderr_byte_identical_over_session_lifecycle() {
-    let env = isolated_env_with_pty_target();
-    let mut d = DaemonProc::spawn(&env, &[]);
+    in_process_log_child();
+    let (env, mut d) = SessionDaemon::start(
+        "l1_default_level_stderr_byte_identical_over_session_lifecycle",
+        "pw",
+        |env| env.vars.clone(),
+    );
     wait_socket(&env.socket, SHORT);
     wait_ready(&env, "COM0");
     assert!(rpc_value(&env.socket, "health.ping", "{}")["ok"] == true);
@@ -103,7 +331,7 @@ fn l1_default_level_stderr_byte_identical_over_session_lifecycle() {
         .as_array()
         .is_some_and(|l| !l.is_empty()));
     submit_done(&env, r#"{"selector":"COM0","cmd":"echo l1-lifecycle"}"#);
-    stop_and_wait(&env, &mut d);
+    d.stop_and_wait(&env);
     let stderr = d.stderr();
     assert!(
         baseline_session_stderr(&env).contains(&stderr),
@@ -401,12 +629,16 @@ fn l3_allowlist_rejection_leaves_existing_state_dir_untouched() {
 
 #[test]
 fn l4_info_records_lifecycle_endpoint_lock_session_and_device() {
-    let env = isolated_env_with_pty_target();
-    let mut d = DaemonProc::spawn_with(&env, &with_level(&env, "INFO"), &[]);
+    in_process_log_child();
+    let (env, mut d) = SessionDaemon::start(
+        "l4_info_records_lifecycle_endpoint_lock_session_and_device",
+        "pw",
+        |env| with_level(env, "INFO"),
+    );
     wait_socket(&env.socket, SHORT);
     wait_ready(&env, "COM0");
     let pid = d.pid();
-    stop_and_wait(&env, &mut d);
+    d.stop_and_wait(&env);
     let recs = log_records(&env);
     let has =
         |lvl: &str, pred: &dyn Fn(&str) -> bool| recs.iter().any(|(l, b)| l == lvl && pred(b));
@@ -417,16 +649,10 @@ fn l4_info_records_lifecycle_endpoint_lock_session_and_device() {
             && b.contains(" supervision=on-demand")),
         "{text}"
     );
-    assert!(
-        has("INFO", &|b| b
-            == format!("daemon_lock lock=\"{}\"", env.lock.display())),
-        "{text}"
-    );
-    assert!(
-        has("INFO", &|b| b
-            == format!("daemon_listening endpoint=\"{}\"", env.endpoint)),
-        "{text}"
-    );
+    let expected_lock = format!("daemon_lock lock={}", Q(&env.lock.to_string_lossy()));
+    assert!(has("INFO", &|b| b == expected_lock), "{text}");
+    let expected_ep = format!("daemon_listening endpoint={}", Q(&env.endpoint));
+    assert!(has("INFO", &|b| b == expected_ep), "{text}");
     assert!(
         has("INFO", &|b| b.starts_with("device_added by_id=")
             && b.contains(TARGET_BY_ID)),
@@ -499,11 +725,17 @@ fn l5_debug_records_rpc_method_elapsed_result_and_connections() {
 
 #[test]
 fn l6_debug_logs_carry_no_credentials_commands_uart_or_env_values() {
+    in_process_log_child();
     let password = "PwMark-7c41e";
-    let env = isolated_env_with_pty_target_password(password);
-    let mut vars = with_level(&env, "DEBUG");
-    vars.insert("SW_TEST_ENV_MARK".to_string(), "EnvMark-3391".to_string());
-    let mut d = DaemonProc::spawn_with(&env, &vars, &[]);
+    let (env, mut d) = SessionDaemon::start(
+        "l6_debug_logs_carry_no_credentials_commands_uart_or_env_values",
+        password,
+        |env| {
+            let mut vars = with_level(env, "DEBUG");
+            vars.insert("SW_TEST_ENV_MARK".to_string(), "EnvMark-3391".to_string());
+            vars
+        },
+    );
     wait_socket(&env.socket, SHORT);
     wait_ready(&env, "COM0");
     submit_done(
@@ -511,7 +743,7 @@ fn l6_debug_logs_carry_no_credentials_commands_uart_or_env_values() {
         r#"{"selector":"COM0","cmd":"echo CmdMark-5521","completion_regex":"RxDoneMark-88[0-9]2|root@fake"}"#,
     );
     submit_done(&env, r#"{"selector":"COM0","cmd":"echo CmdMark-second"}"#);
-    stop_and_wait(&env, &mut d);
+    d.stop_and_wait(&env);
     let all = format!("{}\n{}", d.stderr(), log_text(&env));
     assert!(
         log_text(&env).contains("rpc method=command.submit "),

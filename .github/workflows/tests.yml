@@ -46,7 +46,7 @@ jobs:
         # pyserial：讓 #84 PORT-1 的 pyserial 後端單元測試（_PySerialPort read/write/例外轉譯）
         # 在 Linux CI 亦可執行（生產 Linux 預設走 termios 後端，但 CI 需覆蓋 Windows 後端邏輯）。
         # jsonschema：contracts/ 契約測試（tests/test_contracts_*.py）以 Draft 2020-12 驗證 schema，僅 tests/ 使用。
-        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 pytest-bdd==8.1.0 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
       - name: 建置 Rust CLI／daemon（部分黑箱測試的前置）
         # tests/contract_blackbox/test_p7_latency_noise.py 等要用 target/debug 的 Rust 執行檔。整套序列跑時是由更早的測試順便建好；
         # 分批後不能依賴別批的副作用，每批都先建。工具鏈由 rust-toolchain.toml 釘版。
@@ -97,7 +97,7 @@ jobs:
         # pyserial：讓 #84 PORT-1 的 pyserial 後端單元測試（_PySerialPort read/write/例外轉譯）
         # 在 Linux CI 亦可執行（生產 Linux 預設走 termios 後端，但 CI 需覆蓋 Windows 後端邏輯）。
         # jsonschema：contracts/ 契約測試（tests/test_contracts_*.py）以 Draft 2020-12 驗證 schema，僅 tests/ 使用。
-        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 pytest-bdd==8.1.0 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
       - name: 下載各批報告
         if: ${{ !cancelled() }}
         uses: actions/download-artifact@v4
@@ -798,7 +798,7 @@ jobs:
           python-version: "3.12.3"
       - name: 安裝測試相依（預設安裝，不含 [redos] extra）
         # 與 pytest-shard job 的測試相依逐字相同（pyserial、jsonschema 的理由見該 job）；google-re2 於下一步另裝。
-        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+        run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 pytest-bdd==8.1.0 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
       - name: 安裝 google-re2（[redos] 可選依賴）
         run: python3 -m pip install --disable-pip-version-check google-re2
       - name: 建置 Rust CLI／daemon（部分黑箱測試的前置）
@@ -920,7 +920,7 @@ jobs:
           toolchain: "1.96.1"
           targets: x86_64-unknown-linux-gnu,x86_64-pc-windows-gnu
       - name: 安裝免驅動 Windows L1 相依
-        run: python -m pip install --disable-pip-version-check pytest==9.0.3 PyYAML==6.0.3 jsonschema==4.10.3 pyserial==3.5 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+        run: python -m pip install --disable-pip-version-check pytest==9.0.3 pytest-bdd==8.1.0 PyYAML==6.0.3 jsonschema==4.10.3 pyserial==3.5 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
       - name: 執行免驅動 Windows L1 的一批（含資源報告與 junit）
         env:
           SW_RESOURCE_REPORT: ${{ runner.temp }}/shard/resource-report-windows.json

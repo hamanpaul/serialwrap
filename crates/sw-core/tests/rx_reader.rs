@@ -1575,6 +1575,14 @@ fn reader_sends_to_hub_after_wal() {
 
 #[test]
 fn reader_hub_full_does_not_block() {
+    // 規則甲：本測試量的是 hub 佇列滿時 reader 仍在 10 ms 內把 chunk 送進 data lane（門檻不改）；reader 每筆處理前
+    // 延遲 N ms，耗時必然超過門檻。
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &[sw_pal::fakes::settle::DelayPoint::Reader],
+        "量的是 hub 滿時 reader 在 10 ms 內送進 data lane；reader 每筆都被延遲",
+    ) {
+        return;
+    }
     let port = fake_port();
     let clock = FakeClock::at(1, 0);
     let (wal, _wfs) = fake_wal(Arc::clone(&clock) as Arc<dyn Clock>);
