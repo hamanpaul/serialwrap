@@ -14,7 +14,7 @@ use sw_pal::traits::{
     CancelToken, Clock, CloseToken, IoWaker, PalError, PalErrorKind, ReadError, ReadOutcome,
     SerialHandle, SerialReader, SerialWriter, SubmitStep,
 };
-use sw_proto::pycompat::{clean_text, decode_utf8_replace};
+use sw_proto::pycompat::{clean_text, decode_utf8_replace_cow};
 use sw_proto::pyre::PyRegex;
 
 use crate::command_completion::CandidateScreen;
@@ -4450,7 +4450,7 @@ impl RxShared {
             // issue 415：到期的結案觀察先以到期時刻結案（依追加前的 RX），再定下已期滿的半行判定。
             settle_due_quiet_locked(&mut human, &window, now);
             freeze_due_half_line_judgement_locked(&mut human, &window, now);
-            let decoded = decode_utf8_replace(window_data);
+            let decoded = decode_utf8_replace_cow(window_data);
             let start_offset = window
                 .trimmed
                 .saturating_add(window.text.chars().count() as u64);
@@ -4481,7 +4481,7 @@ impl RxShared {
                     quiet_before,
                     watermark,
                     wal_seq,
-                    text: decoded,
+                    text: decoded.into_owned(),
                 });
             }
         }
