@@ -2409,3 +2409,122 @@ fn i415_b6_running_output_and_idle_path_unchanged() {
     wait_agent_tx(h, &id);
     assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
 }
+
+/// V053-6744bd9-1／B3、B5：重新顯示到清行超過 C，仍須從清行回顯重新觀察完整 Q。
+#[test]
+fn i415_review_late_ctrl_u_waits_full_quiet() {
+    each_cell([("同批".into(), false), ("分批".into(), true)], |what, split| {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        g.human(b"ec");
+        let id = submit(h, "printf X");
+        advance_to(h, th + SEC);
+        if split {
+            h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+            advance_tick(h, Duration::from_millis(2));
+            h.inject_rx_reader_processed(b"ec");
+        } else {
+            h.inject_rx_reader_processed(b"\r\nroot@t:/# ec");
+        }
+        advance_to(h, th + 2 * SEC);
+        g.human(b"\x15");
+        let te = h.clock.mono_ns();
+        h.inject_rx_reader_processed(b"\x08\x08\x1b[K");
+        assert_waiting(h, &id, &format!("{what}：清行回顯當下"));
+        let [line, pending] = h.rx.human_gate_quiet_for_test();
+        assert_eq!(line, pending, "{what}：兩邊須重設同一觀察");
+        assert_eq!(line.unwrap().0, te, "{what}：C 從恢復候選的發布時刻起算");
+        advance_to(h, te + q_ns() - 1);
+        assert_waiting(h, &id, &format!("{what}：清行回顯＋Q−1 ns"));
+        advance_to(h, te + q_ns());
+        wait_agent_tx(h, &id);
+        assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+    });
+}
+
+/// V053-6744bd9-1／B6：未完成的輸出不是 C 起點；補成候選後的連續輸出須等新的 C。
+#[test]
+fn i415_review_first_sufficient_output_starts_cap() {
+    let cells = [
+        ("shell", "(?m)^root@t:.*# ", "root@t:/# make all", " -j4\r\n"),
+        ("op3", ".*[$#] $", "# checking deps...", "ok\r\n"),
+    ].map(|(name, regex, partial, end)| (name.into(), (regex, partial, end)));
+    each_cell(cells, |what, (regex, partial, end)| {
+        let g = shipped_rig(regex, READY_PROMPT);
+        let h = &g.h;
+        let th = g.human(b"sh job.sh\r");
+        advance_to(h, th + 10 * MS);
+        h.inject_rx_reader_processed(partial.as_bytes());
+        let id = submit(h, "printf X");
+        advance_to(h, th + 2 * SEC);
+        let tp = h.clock.mono_ns();
+        h.inject_rx_reader_processed(end.as_bytes());
+        assert_waiting(h, &id, &format!("{what}：首次足夠的候選當下"));
+        let [line, pending] = h.rx.human_gate_quiet_for_test();
+        assert_eq!(line, pending, "{what}：pending 與閘門須用同一觀察");
+        assert_eq!(line.unwrap().0, tp, "{what}：未完成輸出不得消耗 C");
+        let cap = sw_core::line_quiet::starvation_cap_ns(q_ns());
+        for k in 1..=(cap / (45 * MS)) {
+            advance_to(h, tp + k * 45 * MS);
+            h.inject_rx_reader_processed(noise(k as usize).as_bytes());
+            assert_waiting(h, &id, &format!("{what}：連續輸出第 {k} 批"));
+        }
+        advance_to(h, tp + cap - 1);
+        assert_waiting(h, &id, &format!("{what}：新的 C−1 ns"));
+        advance_to(h, tp + cap);
+        wait_agent_tx(h, &id);
+        assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+    });
+}
+
+/// V053-6744bd9-2／B6：Ctrl-C 取消重新顯示的半行，prompt＋Q 結清，分批與同批一致。
+#[test]
+fn i415_review_ctrl_c_cancels_redisplayed_half_line() {
+    each_cell([("同批".into(), false), ("分批".into(), true)], |what, split| {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        g.human(b"ec");
+        let id = submit(h, "printf X");
+        advance_to(h, th + SEC);
+        if split {
+            h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+            advance_tick(h, Duration::from_millis(2));
+            h.inject_rx_reader_processed(b"ec");
+        } else {
+            h.inject_rx_reader_processed(b"\r\nroot@t:/# ec");
+        }
+        advance_to(h, th + SEC + 300 * MS);
+        g.human(b"\x03");
+        let tp = h.clock.mono_ns();
+        h.inject_rx_reader_processed(b"^C\r\nroot@t:/# ");
+        assert!(!h.rx.human_tx_state().raw_line_open, "{what}：Ctrl-C 後的 prompt 結束半行");
+        advance_to(h, tp + q_ns() - 1);
+        assert_waiting(h, &id, &format!("{what}：Ctrl-C prompt＋Q−1 ns"));
+        advance_to(h, tp + q_ns());
+        wait_agent_tx(h, &id);
+        assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+    });
+}
+
+/// V053-6744bd9-2／B6：執行中 cat 的樣式行加未完成尾行，仍能以 Ctrl-C 與新 prompt 結束。
+#[test]
+fn i415_review_ctrl_c_interrupts_partial_program_output() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"cat f\r");
+    let id = submit(h, "printf X");
+    advance_to(h, th + 10 * MS);
+    h.inject_rx_reader_processed(b"root@t:/# ls\r\npartial");
+    advance_to(h, th + 300 * MS);
+    g.human(b"\x03");
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(b"^C\r\nroot@t:/# ");
+    assert!(!h.rx.human_tx_state().raw_line_open, "執行中程式的 Ctrl-C 仍結束半行");
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "cat：Ctrl-C prompt＋Q−1 ns");
+    advance_to(h, tp + q_ns());
+    wait_agent_tx(h, &id);
+    assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+}
