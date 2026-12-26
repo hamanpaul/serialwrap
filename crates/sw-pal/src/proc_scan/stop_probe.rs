@@ -151,6 +151,37 @@ mod tests {
     }
 
     #[test]
+    fn w1_w3_final_stat_dead_state_in_same_generation_is_stopped() {
+        // V053-26ae292-1：兩次 status 都是 D，最後一筆 stat 才看到終止狀態。
+        for dead in ['Z', 'X', 'x'] {
+            let mut reads = Vec::new();
+            let mut stat_reads = 0;
+            let probe = read_identity_stop_probe(Some(123), |name| {
+                reads.push(name.to_string());
+                Ok(match name {
+                    "stat" => {
+                        stat_reads += 1;
+                        if stat_reads == 2 {
+                            stat(123).replacen(") D", &format!(") {dead}"), 1)
+                        } else {
+                            stat(123)
+                        }
+                    }
+                    "status" => "State: D (disk sleep)\nSigPnd: 100\n".into(),
+                    "wchan" => "usb_kill_urb".into(),
+                    _ => panic!("非預期的 proc 欄位"),
+                })
+            });
+            assert_eq!(reads, ["stat", "status", "wchan", "status", "stat"]);
+            assert_eq!(probe.status, "stopped", "stat 最後狀態為 {dead}");
+            assert_eq!(probe.state, None);
+            assert_eq!(probe.wchan, None);
+            assert_eq!(probe.sigkill_sent, None);
+            assert!(!probe.stuck_after_kill());
+        }
+    }
+
+    #[test]
     fn w1_w3_identity_change_before_or_during_snapshot_is_stopped() {
         for change_at in [0, 1] {
             let mut stat_reads = 0;
@@ -256,6 +287,7 @@ mod tests {
         assert_eq!(d.unavailable, Some("permission_denied"));
     }
 
+    #[cfg(feature = "test-fakes")]
     #[test]
     fn w3_default_windows_probe_is_unavailable() {
         use crate::proc_scan::ProcScan;
@@ -263,5 +295,21 @@ mod tests {
         assert_eq!(probe.status, "unavailable");
         assert_eq!(probe.unavailable, Some("unsupported"));
         assert_eq!(probe.state, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w3_native_windows_stop_probe_is_explicitly_unsupported() {
+        use crate::proc_scan::{ProcIdentity, ProcScan, WindowsProcScan};
+        let scan = WindowsProcScan::new();
+        for probe in [
+            scan.stop_probe(228),
+            scan.stop_probe_identity(&ProcIdentity { pid: 228, start_ticks: Some(123) }),
+        ] {
+            assert_eq!(probe.status, "unavailable");
+            assert_eq!(probe.unavailable, Some("unsupported"));
+            assert_eq!(probe.state, None);
+            assert!(!probe.stuck_after_kill());
+        }
     }
 }

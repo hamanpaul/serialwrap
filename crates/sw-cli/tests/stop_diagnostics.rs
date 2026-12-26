@@ -1,4 +1,5 @@
 //! issue 228：W1～W5 的假 proc 回歸；不接觸主機 daemon 或 UART。
+#![cfg(feature = "test-fakes")]
 mod support;
 
 use std::ffi::OsString;
@@ -6,14 +7,28 @@ use std::fs;
 use std::sync::Arc;
 use std::path::PathBuf;
 use support::*;
-use sw_pal::proc_scan::{PosixProcScan, ProcScan};
+use sw_pal::proc_scan::PosixProcScan;
 use sw_pal::service_ctl::ServiceResult;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 use tempfile::TempDir;
 
 const PID: u32 = 22801;
+const UID: u32 = 999999;
 
-fn fixture(t: &TestEnv, state: &str, pending: &str) -> TempDir {
+struct ProcFixture {
+    root: TempDir,
+    uid: u32,
+}
+
+impl ProcFixture {
+    fn path(&self) -> &std::path::Path { self.root.path() }
+}
+
+fn fixture(t: &TestEnv, state: &str, pending: &str) -> ProcFixture {
+    fixture_with_uid(t, state, pending, UID)
+}
+
+fn fixture_with_uid(t: &TestEnv, state: &str, pending: &str, uid: u32) -> ProcFixture {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join(PID.to_string());
     fs::create_dir(&dir).unwrap();
@@ -23,7 +38,6 @@ fn fixture(t: &TestEnv, state: &str, pending: &str) -> TempDir {
     )
     .unwrap();
     fs::write(dir.join("comm"), "serialwrapd\n").unwrap();
-    let uid = PosixProcScan::new().current_uid().unwrap_or(1000);
     fs::write(dir.join("cgroup"), user_cgroup(uid)).unwrap();
     fs::write(
         dir.join("status"),
@@ -42,7 +56,7 @@ fn fixture(t: &TestEnv, state: &str, pending: &str) -> TempDir {
         ),
     )
     .unwrap();
-    root
+    ProcFixture { root, uid }
 }
 
 fn failed_stop(t: &TestEnv) {
@@ -59,11 +73,11 @@ fn failed_stop(t: &TestEnv) {
     });
 }
 
-fn run(t: &TestEnv, root: &TempDir, args: &[&str]) -> (i32, PyDict, String) {
+fn run(t: &TestEnv, root: &ProcFixture, args: &[&str]) -> (i32, PyDict, String) {
     run_with_service(t, root, args, None)
 }
 
-fn run_with_service(t: &TestEnv, root: &TempDir, args: &[&str], service: Option<Arc<dyn ServiceCtl>>) -> (i32, PyDict, String) {
+fn run_with_service(t: &TestEnv, root: &ProcFixture, args: &[&str], service: Option<Arc<dyn ServiceCtl>>) -> (i32, PyDict, String) {
     let mut platform = t.platform();
     if let Some(service) = service { platform.service = service; }
     platform.procs = Arc::new(PosixProcScan::with_root(root.path()));
@@ -284,6 +298,65 @@ fn user_cgroup(uid: u32) -> String {
 }
 
 #[test]
+fn w1_w3_fake_proc_uid_is_independent_of_host() {
+    // V053-26ae292-3：fixture 與讀取端共用身分，不採主機 UID 或平台預設。
+    for uid in [0, 1000, UID, u32::MAX] {
+        let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
+        let root = fixture_with_uid(&t, "D (disk sleep)", "0000000000000100", uid);
+        failed_stop(&t);
+        let (rc, doc, err) = run(&t, &root, &["service", "stop"]);
+        assert_eq!(rc, 2);
+        assert_eq!(diagnostics(&doc).get("pid"), Some(&PyValue::Int(PyInt::Small(PID.into()))), "UID={uid}");
+        assert_eq!(diagnostics(&doc).get("state"), Some(&PyValue::Str("D".into())));
+        assert!(err.contains("再送 SIGKILL 無效"));
+
+        fs::write(root.path().join(PID.to_string()).join("cgroup"), user_cgroup(uid.wrapping_add(1))).unwrap();
+        failed_stop(&t);
+        let (rc, doc, err) = run(&t, &root, &["service", "stop"]);
+        assert_eq!(rc, 2);
+        assert_eq!(diagnostics(&doc).get("pid"), Some(&PyValue::Null));
+        assert_eq!(diagnostics(&doc).get("status"), Some(&PyValue::Str("unavailable".into())));
+        assert!(!err.contains("再送 SIGKILL 無效"));
+    }
+}
+
+#[test]
+fn w1_w4_system_unit_accepts_only_slice_ancestors() {
+    // V053-26ae292-2：system manager 可在根或巢狀 slice，不能穿過別的 manager／service／scope。
+    for hierarchy in ["0::", "1:name=systemd:"] {
+        for (path, accepted) in [
+            ("/serialwrap.service".to_string(), true),
+            ("/system.slice/serialwrap.service".to_string(), true),
+            ("/lab.slice/serialwrap.service".to_string(), true),
+            ("/lab.slice/lab-uart.slice/serialwrap.service".to_string(), true),
+            (user_cgroup(UID).trim().trim_start_matches("0::").to_string(), false),
+            (user_cgroup(UID.wrapping_add(1)).trim().trim_start_matches("0::").to_string(), false),
+            ("/lab.slice/other.service/serialwrap.service".to_string(), false),
+            ("/lab.slice/other.scope/serialwrap.service".to_string(), false),
+            ("/lab.slice/serialwrap.service/child.scope".to_string(), false),
+            ("/lab.slice/other.service".to_string(), false),
+        ] {
+            let mut t = TestEnv::posix().with_supervisor_state("systemd-system", true, true)
+                .with_command_raw(&["sudo", "systemctl", "stop", "serialwrap"], 1, b"", b"stop timed out\n");
+            t.use_real_service();
+            let root = fixture(&t, "D (disk sleep)", "0000000000000100");
+            let dir = root.path().join(PID.to_string());
+            fs::write(dir.join("cmdline"), b"serialwrapd\0").unwrap();
+            fs::write(dir.join("cgroup"), format!("{hierarchy}{path}\n")).unwrap();
+            let (rc, doc, err) = run(&t, &root, &["service", "stop", "--with-sudo"]);
+            assert_eq!(rc, 2);
+            let d = diagnostics(&doc);
+            let expected_pid = if accepted { PyValue::Int(PyInt::Small(PID.into())) } else { PyValue::Null };
+            assert_eq!(d.get("pid"), Some(&expected_pid), "{hierarchy}{path}");
+            assert_eq!(d.get("state"), Some(&if accepted { PyValue::Str("D".into()) } else { PyValue::Null }));
+            assert_eq!(err.contains("再送 SIGKILL 無效"), accepted);
+            assert_eq!(t.calls(), vec![vec!["sudo", "systemctl", "stop", "serialwrap"]]);
+            assert_eq!(t.sysenv_timeouts(), vec![None]);
+        }
+    }
+}
+
+#[test]
 fn w1_w4_installed_unit_without_socket_still_has_diagnostics() {
     // V053-a6c3bf4-1：setup 的 ExecStart 只有執行檔，診斷須以 unit 辨識。
     for mode in ["systemd-user", "systemd-system"] {
@@ -334,7 +407,7 @@ fn w1_unit_diagnostic_ignores_explicit_socket_of_other_daemon() {
 fn w3_unproven_unit_or_scope_degrades_without_socket_fallback() {
     for cgroup in [
         "0::/system.slice/serialwrap.service\n".to_string(),
-        user_cgroup(999999),
+        user_cgroup(UID.wrapping_add(1)),
         "0::/user.slice/serialwrap.service/child.scope\n".to_string(),
         "0::/unknown\n".to_string(),
         String::new(),
