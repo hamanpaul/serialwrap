@@ -2981,7 +2981,10 @@ fn i415_e1_separate_redraws_cannot_form_new_prompt() {
         inject_prompt_identity_rx(h, &redraws, split);
         advance_to(h, first + 501 * MS);
         assert_waiting(h, &id, what);
-        assert!(h.rx.human_tx_state().pending_human, "半行仍在途");
+        // BC-22 的 prompt 觀察可已結清；阻擋 agent 的是 issue 264 的重顯半行。
+        let state = h.rx.human_tx_state();
+        assert!(state.raw_line_open, "重顯半行仍在途");
+        assert!(!state.pending_human, "BC-22 已依舊 prompt 靜置結清");
         g.human(b"\x15");
         h.inject_rx_reader_processed(b"\r\x1b[2Kroot@t:/# ");
         advance_to(h, first + 501 * MS + q_ns());

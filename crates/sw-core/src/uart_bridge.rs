@@ -7636,8 +7636,8 @@ fn settled_prompt(
             let end = line.len() - line[end..].trim_start_matches(blank).len();
             (displayed_line(&line[..end]), end)
         }
-        // 沒有獨立 prompt 前綴時維持原本的整段畫面（CR 移游標不一定清掉舊文字）。
-        None => (displayed_line(window.text_from(segment_start).split('\n').next()?.trim_end_matches('\r')), line.len()),
+        // 沒有獨立 prompt 前綴時，字面仍限於實際採用的重畫範圍。
+        None => (displayed_line(line), line.len()),
     };
     Some(SettledPrompt {
         epoch,
@@ -7651,6 +7651,7 @@ fn settled_prompt(
 /// E1／E2：掃描仍以換行段記帳，human 行與 pending 的身分取最後一個含 prompt 的重畫起點。
 /// 行首、非行尾 CR、CSI G／1G 之後皆可起畫；最後的 log 重畫沒有 prompt 時沿用前一個，
 /// 保留該 prompt 的發布時刻與已定下的半行判定。字面相同但原始 RX 位置不同仍是新身分。
+/// 相鄰起點界定各次重畫的範圍，不跨重畫拼接文字作為 prompt 證據。
 fn prompt_segment<'a>(window: &'a RxWindow, segment_start: u64, prompt: &PyRegex) -> Option<(u64, &'a str)> {
     let skipped = usize::try_from(segment_start.checked_sub(window.trimmed)?).ok()?;
     let (start, _) = window.text.char_indices().nth(skipped)?;
@@ -7658,19 +7659,22 @@ fn prompt_segment<'a>(window: &'a RxWindow, segment_start: u64, prompt: &PyRegex
         .split('\n')
         .next()?
         .trim_end_matches('\r');
-    let redraw = segment.char_indices().rev().filter_map(|(index, ch)| {
+    let mut end = segment.len();
+    let (redraw, text) = segment.char_indices().rev().filter_map(|(index, ch)| {
         match ch {
             '\r' => Some(index + 1),
             '\u{1b}' if segment[index..].starts_with("\x1b[G") => Some(index + 3),
             '\u{1b}' if segment[index..].starts_with("\x1b[1G") => Some(index + 4),
             _ => None,
         }
-    }).chain(std::iter::once(0)).find(|start| {
-        let suffix = &segment[*start..];
-        crate::command_completion::human_line_reclassified_candidate(suffix, prompt)
-            || crate::command_completion::human_line_prompt_candidate(suffix, prompt)
+    }).chain(std::iter::once(0)).find_map(|start| {
+        let text = &segment[start..end];
+        end = start;
+        (crate::command_completion::human_line_reclassified_candidate(text, prompt)
+            || crate::command_completion::human_line_prompt_candidate(text, prompt))
+            .then_some((start, text))
     })?;
-    Some((segment_start.saturating_add(segment[..redraw].chars().count() as u64), &segment[redraw..]))
+    Some((segment_start.saturating_add(segment[..redraw].chars().count() as u64), text))
 }
 
 /// [`settled_prompt`] 試切的次數上限：呼叫端持有 RX window 鎖，沒有換行的長行不得逐一試完。
