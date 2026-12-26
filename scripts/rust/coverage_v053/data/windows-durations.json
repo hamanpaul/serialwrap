@@ -570,6 +570,11 @@
       "source": "w4/run.tsv",
       "status": "0"
     },
+    "sw-core::test::i322_usb_sessions": {
+      "seconds": 10.0,
+      "source": "第二十批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::i325_boot_interrupt_lease": {
       "seconds": 5.0,
       "source": "linux/run.tsv",
@@ -1211,9 +1216,19 @@
       "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
+    "sw-daemon::test::v053_idle_reference": {
+      "seconds": 10.0,
+      "source": "第二十批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-daemon::test::v053_list_clients": {
       "seconds": 10.0,
       "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-daemon::test::v053_rpc_waits": {
+      "seconds": 10.0,
+      "source": "第二十批新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
     "sw-daemon::test::v053_spool_rpc": {
@@ -1318,6 +1333,16 @@
       "seconds": 0.0,
       "source": "w4/run.tsv",
       "status": "0"
+    },
+    "sw-pal::test::i322_usb_exclusion": {
+      "seconds": 10.0,
+      "source": "第二十批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-pal::test::i322_usb_native": {
+      "seconds": 10.0,
+      "source": "第二十批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-pal::test::legacy_supervision": {
       "seconds": 5.0,
@@ -1503,6 +1528,11 @@
       "seconds": 0.0,
       "source": "w4/run.tsv",
       "status": "0"
+    },
+    "sw-proto::test::i322_usb_config": {
+      "seconds": 10.0,
+      "source": "第二十批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-proto::test::pycompat_blocks": {
       "linux_seconds": 2.51,
