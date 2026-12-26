@@ -689,7 +689,15 @@ fn empty_rig() -> (ServiceRig, Arc<Source>) {
 /// V053-4b3c7eb-2，L6：預配與 reload 都在 ownership 鎖判定，預配保留到裝置繼續偵測。
 #[test]
 fn l6_reload_cannot_take_pending_dynamic_com() {
-    let (r, source) = empty_rig();
+    let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
+    let dev = serial.add_device(REAL_A);
+    install_shell_replies(&dev);
+    let initial = yaml(10, "").split("targets:").next().unwrap().to_string();
+    let r = ServiceRig::build_with_serial_backend(RigSpec {
+        yaml: initial.clone(), devices: Vec::new(), explicit_target_count: 0,
+        allowlist: None, wait_ready: Vec::new(),
+    }, Some(serial));
+    let source = Arc::new(Source(Mutex::new(initial)));
     let snapshot = vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
         by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
     })];
@@ -791,17 +799,28 @@ fn l4_fallback_self_test_uses_new_templates_after_clear() {
     let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
     let dev = serial.add_device(REAL_A);
     let initial = "profiles:\n  fallback:\n    platform: passthrough\n    prompt_regex: '$^'\n    login_regex: '$^'\n    password_regex: '$^'\n    ready_probe: ''\n";
-    let r = ServiceRig::build_with_serial_backend(RigSpec {
-        yaml: initial.into(), devices: vec![(BY_ID_A.into(), REAL_A.into())],
+    let clock = sw_pal::fakes::clock::FakeClock::at(0, 0);
+    let r = ServiceRig::build_with_env_serial_console_observers_and_clock(RigSpec {
+        yaml: initial.into(), devices: Vec::new(),
         explicit_target_count: 0, allowlist: None, wait_ready: Vec::new(),
-    }, Some(serial));
-    r.wait_state("COM0", "ATTACHED");
+    }, Arc::new(sw_pal::fakes::env::FakeEnv::default()), serial, Vec::new(), clock.clone());
+    r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
+    })]);
+    r.settle();
+    clock.advance(std::time::Duration::from_secs(3));
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
     let source = Arc::new(Source(Mutex::new(initial.into())));
     r.mgr.set_profile_source(source.clone(), source.read().unwrap());
     *source.0.lock().unwrap() = format!("{initial}  board-v2:\n    platform: shell\n    prompt_regex: 'board-v2>'\n");
     assert_ok(&reload(&r));
     assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
     r.settle();
+    clock.advance(std::time::Duration::from_secs(3));
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
+    assert_eq!(r.session("COM0").unwrap().get("state").and_then(PyValue::as_str), Some("ATTACHED"));
     assert_eq!(r.session("COM0").unwrap().get("profile_source").and_then(PyValue::as_str), Some("fallback"));
     dev.push_rx(b"\r\nboard-v2>");
     r.settle();
