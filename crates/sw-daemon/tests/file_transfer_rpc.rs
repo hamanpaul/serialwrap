@@ -448,6 +448,9 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
                 let full = format!("{}\r\n{body}{}\r\nroot@t:/# ", t::SENTINEL_BEGIN, t::SENTINEL_END);
                 let full_bytes = full.into_bytes();
                 let dev_thread = d.clone();
+                // 插樁後產品處理一段 RX 慢一個數量級；餵流跟著放慢，模擬的仍是「產品來得及搬移視窗」的序列埠流速。
+                let instrumented = std::env::var("SW_COVERAGE_INSTRUMENTED").as_deref() == Ok("1");
+                let pace = std::time::Duration::from_millis(if instrumented { 800 } else { 150 });
                 let handle = std::thread::spawn(move || {
                     for chunk in full_bytes.chunks(8192) {
                         dev_thread.push_rx(chunk);
@@ -464,7 +467,7 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
                             "背景餵流等待 reader 讀空逾時（仍殘留 {} bytes）",
                             dev_thread.rx_bytes_pending()
                         );
-                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        std::thread::sleep(pace);
                     }
                 });
                 *feeder_slot.lock().unwrap() = Some(handle);

@@ -63,7 +63,7 @@ fn greeting(stream: &mut TcpStream) {
 }
 
 fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !condition() {
         assert!(Instant::now() < deadline, "等待逾時：{what}");
         std::thread::sleep(Duration::from_millis(5));
@@ -539,15 +539,22 @@ fn telnet_slow_client_bounded() {
     });
     let device = r.device(REAL_A);
     let chunk = vec![b'x'; 4096];
-    for _ in 0..1024 {
-        device.push_rx(&chunk);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    wait_for("慢速 socket 出向 ring 超額後丟棄", || {
+    let dropped = || {
         r.console_hub_diagnostics("COM0")
             .iter()
             .any(|(_, displayed, dropped)| *displayed <= 1024 * 1024 && *dropped > 0)
-    });
+    };
+    // 插樁後處理 4 MiB 要十幾分鐘：確認 ring 已滿並開始丟棄就停止餵入，要驗證的狀態相同。
+    let instrumented = std::env::var("SW_COVERAGE_INSTRUMENTED").as_deref() == Ok("1");
+    for round in 1..=1024 {
+        device.push_rx(&chunk);
+        std::thread::sleep(Duration::from_millis(1));
+        if instrumented && round % 32 == 0 {
+            wait_for("已餵入的資料讀完", || device.rx_bytes_pending() == 0);
+            if dropped() { break; }
+        }
+    }
+    wait_for("慢速 socket 出向 ring 超額後丟棄", dropped);
 
     device.on_tx_reply(b"echo OK\n", b"OK\r\nroot@t:/# ");
     let started = Instant::now();
