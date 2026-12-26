@@ -195,33 +195,31 @@ fn r3_r5_partial_eof_interrupted_and_reset() {
 fn r5_accept_resource_error_backs_off() {
     struct Fail {
         tx: mpsc::Sender<Instant>,
-        release: mpsc::Receiver<()>,
+        stop: RpcStopAccept,
+        calls: usize,
     }
     impl RpcListener for Fail {
         fn accept(&mut self, _: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
-            self.release.recv_timeout(GUARD).unwrap();
+            self.calls += 1;
             self.tx.send(Instant::now()).unwrap();
+            if self.calls == 2 {
+                self.stop.request();
+            }
+            // 不等觀測者放行，排除觀測者延遲混入退避時長的假綠。
             Err(PalError::from_errno(24))
         }
         fn close(self: Box<Self>) {}
     }
     let (tx, rx) = mpsc::channel();
-    let (release, gate) = mpsc::channel();
     let stop_accept = RpcStopAccept::new();
     let server = RpcServer::start_with_stop_accept(
-        Box::new(Fail { tx, release: gate }),
+        Box::new(Fail { tx, stop: stop_accept.clone(), calls: 0 }),
         Arc::new(Echo),
-        stop_accept.clone(),
+        stop_accept,
     );
-    release.send(()).unwrap();
     let a = rx.recv_timeout(GUARD).unwrap();
-    release.send(()).unwrap();
     let b = rx.recv_timeout(GUARD).unwrap();
-    stop_accept.request();
-    let j = std::thread::spawn(move || server.stop(GUARD));
-    // 若停止與第三次 accept 並行，仍放行它；沒有第三次時 send 也可成功。
-    let _ = release.send(());
-    assert!(j.join().unwrap());
+    assert!(server.stop(GUARD));
     assert!(b.duration_since(a) >= Duration::from_millis(50));
 }
 
