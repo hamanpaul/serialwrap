@@ -604,6 +604,10 @@ fn t1_t3_session_event_schema_and_list() {
         assert_eq!(h.engine.rule_list(None, None).unwrap()[0]["kind"], PyValue::from("session_event"));
     }
     assert!(h.engine.rule_set(&rule(r#"{"kind":"session_event","pattern":{"kind":"event","value":"unknown"}}"#)).is_err());
+    // 錯誤訊息要指出 session_event 真正接受的值，不能叫人改成 contains／regex。
+    let wrong = h.engine.rule_set(&rule(r#"{"kind":"session_event","pattern":{"kind":"contains","value":"transport_stall"}}"#));
+    let text = format!("{:?}", wrong.err().expect("session_event 不接受 contains"));
+    assert!(text.contains("'event'") && !text.contains("regex"), "{text}");
     h.engine.rule_set(&rule("{}")).unwrap();
     h.engine.stop(Instant::now()+Duration::from_secs(30));
 }

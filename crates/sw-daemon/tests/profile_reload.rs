@@ -39,6 +39,7 @@ impl ProfileSource for Source {
                 path: "/profiles/test.yaml".into(),
                 mtime_ns: 42,
                 digest: sw_proto::digest::sha256_hex(text.as_bytes()),
+                targets: Vec::new(),
             }],
         })
     }
@@ -156,6 +157,55 @@ fn l6_changed_deleted_duplicate_and_claimed_owners_rollback() {
         );
         assert_eq!(generation(&r), before);
     }
+}
+/// 多個 profile 檔時，衝突只列出有關的檔（PR 449 審查）；看得出要改哪一個。
+#[test]
+fn l6_conflict_lists_only_the_files_that_declare_the_target() {
+    struct Dir(Mutex<Vec<(&'static str, String)>>);
+    impl ProfileFs for Dir {
+        fn flavor(&self) -> PathFlavor { PathFlavor::Posix }
+        fn is_dir(&self, _: &str) -> bool { true }
+        fn list_dir(&self, _: &str) -> Result<Vec<String>, PyOsError> {
+            Ok(self.0.lock().unwrap().iter().map(|(n, _)| n.to_string()).collect())
+        }
+        fn read_bytes(&self, p: &str) -> Result<Vec<u8>, PyOsError> {
+            let files = self.0.lock().unwrap();
+            let (_, text) = files.iter().find(|(n, _)| p == format!("/profiles/{n}")).expect("只讀列出的檔");
+            Ok(text.clone().into_bytes())
+        }
+        fn expanduser(&self, p: &str) -> String { p.into() }
+    }
+    struct DirSource(Arc<Dir>);
+    impl ProfileSource for DirSource {
+        fn read(&self) -> Result<ProfileCandidate, ReloadError> {
+            sw_core::profile_catalog::read_candidate("/profiles", &*self.0, &|_| Ok(42))
+        }
+    }
+    let own = |com: &str, by_id: &str| yaml(10, "").split("targets:").next().unwrap().to_string() + "targets:\n" + &target_line(com, by_id);
+    let base = || vec![("a.yaml", own("COM0", BY_ID_A)), ("b.yaml", own("COM1", BY_ID_B)), ("c.yaml", "targets: []\n".to_string())];
+    let r = ServiceRig::two_shells();
+    let dir = Arc::new(Dir(Mutex::new(base())));
+    let initial = sw_core::profile_catalog::read_initial_candidate("/profiles", &*dir, &|_| Ok(42)).unwrap();
+    r.mgr.set_profile_source(Arc::new(DirSource(dir.clone())), initial);
+    let files_for = |files: Vec<(&'static str, String)>| {
+        *dir.0.lock().unwrap() = files;
+        let reply = reload(&r);
+        assert_eq!(reply.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"), "{reply:?}");
+        let Some(PyValue::List(conflicts)) = reply.get("conflicts") else { panic!("{reply:?}") };
+        let PyValue::Dict(first) = &conflicts[0] else { panic!("{reply:?}") };
+        let Some(PyValue::List(files)) = first.get("files") else { panic!("{reply:?}") };
+        files.iter().map(|f| f.as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    // c.yaml 重複宣告 COM1：列 b 與 c，不列無關的 a。
+    let mut dup = base();
+    dup[2].1 = own("COM1", BY_ID_C);
+    assert_eq!(files_for(dup), ["/profiles/b.yaml", "/profiles/c.yaml"]);
+    // b.yaml 不再宣告 COM1：列出原本宣告它的 b。
+    let mut removed = base();
+    removed[1].1 = "targets: []\n".to_string();
+    assert_eq!(files_for(removed), ["/profiles/b.yaml"]);
+    *dir.0.lock().unwrap() = base();
+    assert_ok(&reload(&r));
 }
 #[test]
 fn l7_initial_status_has_source_mtime_and_digest() {

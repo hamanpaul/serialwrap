@@ -98,24 +98,32 @@ impl SessionManager {
         }
         let mut next = ProfileCatalog::new(candidate, old.generation + 1, shared.now_iso());
         let mut conflicts = Vec::new();
-        let files = || {
-            PyValue::List(
-                next.refs
-                    .iter()
-                    .map(|r| PyValue::from(r.path.clone()))
-                    .collect(),
-            )
+        // 只列出與這筆衝突有關的檔；`hit` 判斷某個 target（COM、裝置）是否相關。
+        let files_in = |refs: &[&[crate::profile_catalog::ProfileRef]], hit: &dyn Fn(&str, &str) -> bool| {
+            let mut paths: Vec<String> = Vec::new();
+            for r in refs.iter().flat_map(|refs| refs.iter()) {
+                if !paths.contains(&r.path) && r.targets.iter().any(|(com, device)| hit(com, device)) {
+                    paths.push(r.path.clone());
+                }
+            }
+            paths
         };
-        let conflict = |session: String, reason: &str| {
+        let conflict_in = |session: String, reason: &str, files: Vec<String>| {
             PyValue::Dict(pydict! {
-                "session" => session, "reason" => reason.to_string(), "files" => files()
+                "session" => session, "reason" => reason.to_string(),
+                "files" => PyValue::List(files.into_iter().map(PyValue::from).collect())
             })
+        };
+        // 新設定裡宣告 `com` 的檔。
+        let conflict = |session: String, reason: &str, com: &str| {
+            conflict_in(session, reason, files_in(&[&next.refs], &|c, _| c == com))
         };
         let mut coms = HashSet::new();
         let mut devices = HashSet::new();
         for p in &next.load.profiles {
             if !coms.insert(&p.com) || !devices.insert(&p.device_by_id) {
-                conflicts.push(conflict(p.com.clone(), "重複 COM 或裝置宣告"));
+                let files = files_in(&[&next.refs], &|com, device| com == p.com || device == p.device_by_id);
+                conflicts.push(conflict_in(p.com.clone(), "重複 COM 或裝置宣告", files));
             }
         }
         // 既有 YAML owner 不得刪除或改指；template 欄位可修改，但 owner 用 COM＋原始裝置判斷。
@@ -129,7 +137,9 @@ impl SessionManager {
                 .iter()
                 .any(|n| n.com == p.com && n.device_by_id == p.device_by_id)
             {
-                conflicts.push(conflict(p.com.clone(), "既有 target 被刪除或 owner 改變"));
+                // 原本宣告它的檔，以及新設定裡改用同一個 COM 或裝置的檔。
+                let files = files_in(&[&old.refs, &next.refs], &|com, device| com == p.com || device == p.device_by_id);
+                conflicts.push(conflict_in(p.com.clone(), "既有 target 被刪除或 owner 改變", files));
             }
         }
         // 結構驗證已在鎖外完成；此後只重驗會隨 attach／bind 改變的 ownership。
@@ -151,15 +161,16 @@ impl SessionManager {
         let mut inner = lock(&shared.inner);
         for entry in inner.sessions.values() {
             if entry.io.pending_detection.load(Ordering::SeqCst) {
-                conflicts.push(conflict(entry.profile.com.clone(), "正在重新偵測 profile，完成後再重讀"));
+                conflicts.push(conflict(entry.profile.com.clone(), "正在重新偵測 profile，完成後再重讀", &entry.profile.com));
             }
         }
         for (index, profile) in next.load.profiles.iter().enumerate() {
-            if next.load.profiles[..index]
+            if let Some(other) = next.load.profiles[..index]
                 .iter()
-                .any(|other| same_device_claim(&inner, &profile.device_by_id, &other.device_by_id))
+                .find(|other| same_device_claim(&inner, &profile.device_by_id, &other.device_by_id))
             {
-                conflicts.push(conflict(profile.com.clone(), "重複宣告同一裝置的不同名稱"));
+                let files = files_in(&[&next.refs], &|com, _| com == profile.com || com == other.com);
+                conflicts.push(conflict_in(profile.com.clone(), "重複宣告同一裝置的不同名稱", files));
             }
         }
         let model = shared.model_snapshot();
@@ -167,7 +178,9 @@ impl SessionManager {
             if inner.session_by_id(device).is_some()
                 && !next.load.templates.iter().any(|t| &t.profile_name == pin)
             {
-                conflicts.push(conflict(device.clone(), "既有 pin 的 template 已不存在"));
+                // template 可能原本在任何一個檔，無法歸到單一檔案時列出全部。
+                let files = next.refs.iter().map(|r| r.path.clone()).collect();
+                conflicts.push(conflict_in(device.clone(), "既有 pin 的 template 已不存在", files));
             }
         }
         let mut additions = Vec::new();
@@ -193,21 +206,21 @@ impl SessionManager {
                 *com == &p.com || same_device_claim(&inner, device, &p.device_by_id)
             }).collect();
             for (device, com) in &reserved {
-                conflicts.push(conflict(format!("pending:{com}:{device}"), "新 target 的 COM 或裝置已由動態偵測預配；請選擇未預配的 COM／裝置，或重啟 daemon 讓新 target 生效"));
+                conflicts.push(conflict(format!("pending:{com}:{device}"), "新 target 的 COM 或裝置已由動態偵測預配；請選擇未預配的 COM／裝置，或重啟 daemon 讓新 target 生效", &p.com));
             }
             let online = inner.devices.iter().any(|(key, info)| {
                 scan_names(key, info).contains(&p.device_by_id.as_str())
             });
             if online {
                 conflicts.push(conflict(p.com.clone(),
-                    "新 target 的裝置已在線；請改用 session pin＋session clear 套用 template，或重啟 daemon 讓新 target 生效"));
+                    "新 target 的裝置已在線；請改用 session pin＋session clear 套用 template，或重啟 daemon 讓新 target 生效", &p.com));
             }
             let alias_taken = model.aliases.contains_key(&p.alias)
                 || inner.sessions.values().any(|e| e.profile.alias == p.alias)
                 || next.load.profiles.iter().any(|other| other.com != p.com && other.alias == p.alias);
             if alias_taken {
                 conflicts.push(conflict(p.com.clone(),
-                    "新 target 的 alias 已有指派（含離線持久化指派）；請選擇未指派的 alias 或明確解除既有指派後重讀"));
+                    "新 target 的 alias 已有指派（含離線持久化指派）；請選擇未指派的 alias 或明確解除既有指派後重讀", &p.com));
             }
             if holders.is_empty() && reserved.is_empty() && !online && !alias_taken {
                 additions.push(p.clone());
@@ -216,15 +229,14 @@ impl SessionManager {
                     conflicts.push(conflict(
                         holder.sid.clone(),
                         "新 target 的 COM 或裝置已有 owner；請選擇未占用的 COM／裝置，或重啟 daemon 讓新 target 生效",
+                        &p.com,
                     ));
                 }
             }
         }
         if inner.sessions.len() + additions.len() > next.max_sessions {
-            conflicts.push(conflict(
-                "max_sessions".into(),
-                "新增 target 超過 session 上限",
-            ));
+            let files = files_in(&[&next.refs], &|com, _| additions.iter().any(|p| p.com == com));
+            conflicts.push(conflict_in("max_sessions".into(), "新增 target 超過 session 上限", files));
         }
         if !conflicts.is_empty() {
             return pydict! { "ok" => false, "error_code" => sw_proto::error_codes::ErrorCode::ProfileReloadConflict.as_str(), "conflicts" => PyValue::List(conflicts) };

@@ -316,7 +316,11 @@ pub fn validate_rule_dict(obj: &PyValue) -> Result<Rule, RuleError> {
     let pflags = str_or(pat_raw.get("flags"), "");
     require(
         in_str_set(pat_raw.get("kind"), if kind == "session_event" { &["event"] } else { &VALID_PATTERN_KIND })?,
-        "pattern.kind must be 'contains' or 'regex'",
+        if kind == "session_event" {
+            "pattern.kind must be 'event' for session_event"
+        } else {
+            "pattern.kind must be 'contains' or 'regex'"
+        },
     )?;
     let pkind = pat_raw["kind"].as_str().unwrap_or_default().to_string();
     let pvalue = match pat_raw.get("value") {

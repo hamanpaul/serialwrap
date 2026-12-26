@@ -145,11 +145,21 @@ fn write_completion_preserves_prefix_and_cancellation_provenance() {
             TxOutcome::Completed(4),
             PalErrorKind::TimedOut,
         ),
+        // 要求過取消、但 CancelIoEx 沒有成功（local=false）：不歸因於取消，仍是逾時的部分寫入。
         (
             1,
             2,
             0,
             false,
+            true,
+            TxOutcome::Completed(4),
+            PalErrorKind::TimedOut,
+        ),
+        (
+            1,
+            2,
+            0,
+            true,
             true,
             TxOutcome::Completed(4),
             PalErrorKind::Cancelled,

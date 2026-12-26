@@ -179,10 +179,27 @@ def _rpc_of(gname: str, scname: str) -> dict:
     raise AssertionError(f"x-groups 中找不到 {gname} {scname}")
 
 
+# 0.5.3 起只有 Rust CLI 提供的子命令（SC-42 issue 182、SC-43 issue 233）；Python 0.4.x 已凍結，對照 Python parser 時排除。
+RUST_ONLY_SUBCOMMANDS = frozenset({("daemon", "reload"), ("device", "usb-reset"), ("event", "test")})
+
+
+def _python_schema() -> dict:
+    """契約中 Python CLI 也有的部分：只拿掉上列三個子命令，而且它們必須都在契約裡。"""
+    schema = json.loads(json.dumps(_schema()))
+    removed = set()
+    for g in schema.get("x-groups", []):
+        for sc in list(g.get("subcommands") or []):
+            if (g["name"], sc["name"]) in RUST_ONLY_SUBCOMMANDS:
+                g["subcommands"].remove(sc)
+                removed.add((g["name"], sc["name"]))
+    assert removed == RUST_ONLY_SUBCOMMANDS, sorted(RUST_ONLY_SUBCOMMANDS - removed)
+    return schema
+
+
 def _rpc_cases() -> list:
     """所有 rpc 非 null 的子命令，供參數化使用（不寫死數量）。"""
     cases = []
-    for g in _schema().get("x-groups", []):
+    for g in _python_schema().get("x-groups", []):
         for sc in g.get("subcommands") or []:
             if sc.get("rpc") is not None:
                 cases.append(pytest.param(g["name"], sc["name"], id=f"{g['name']} {sc['name']}"))
@@ -426,7 +443,7 @@ def test_every_subcommand_options_match():
     from sw_core.cli import build_parser
 
     parser = build_parser()
-    schema = _schema()
+    schema = _python_schema()
     groups_by_name = {g["name"]: g for g in schema.get("x-groups", [])}
 
     sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))

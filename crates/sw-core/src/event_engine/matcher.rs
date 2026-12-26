@@ -432,14 +432,20 @@ impl MatcherWorker {
         };
         let dropped = {
             let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            // session 事件（卡死／恢復）每次只送一筆、不會重送，因此不參與丟棄：滿了就丟最舊的 RX 行；
+            // 佇列裡全是 session 事件時，新的 session 事件照樣排入（筆數受 session 狀態變化次數限制），RX 行則丟新的。
             if q.len() < self.shared.queue_max {
                 q.push_back(item);
                 None
-            } else if let Some(oldest) = q.pop_front() {
+            } else if let Some(i) = q.iter().position(|queued| !queued.session_event) {
+                let oldest = q.remove(i).expect("position 剛找到");
                 q.push_back(item);
                 Some((oldest.selector, oldest.wal_seq))
+            } else if item.session_event {
+                q.push_back(item);
+                None
             } else {
-                // queue_max == 0：新 item 自身被丟棄（Python 第二次 put_nowait 仍 Full）。
+                // 含 queue_max == 0：新 item 自身被丟棄（Python 第二次 put_nowait 仍 Full）。
                 Some((item.selector, item.wal_seq))
             }
         };

@@ -10,6 +10,8 @@ pub struct ProfileRef {
     pub path: String,
     pub mtime_ns: i128,
     pub digest: String,
+    /// 這個檔宣告的 target（COM、裝置）；重讀衝突時用來指出是哪個檔，不經 RPC 暴露。
+    pub targets: Vec<(String, String)>,
 }
 #[derive(Clone)]
 pub struct ProfileCandidate {
@@ -173,6 +175,13 @@ fn read_snapshot(
         if before != after {
             return Err(ReloadError::invalid(path, "讀取期間 mtime 改變"));
         }
+        let mut one = Snapshot {
+            source: fs,
+            files: BTreeMap::new(),
+            dir,
+        };
+        one.files.insert(name.clone(), bytes.clone());
+        let parsed = load_profiles(dir, &one);
         if validate {
             // 逐檔解析以保留精確錯誤來源，拒絕 loader 的寬鬆略過分支。
             let text = std::str::from_utf8(&bytes)
@@ -195,14 +204,9 @@ fn read_snapshot(
                 Some(sw_proto::yaml11::YValue::Seq(targets)) => targets.len(),
                 _ => return Err(ReloadError::invalid(path, "targets 必須為清單")),
             };
-            let mut one = Snapshot {
-                source: fs,
-                files: BTreeMap::new(),
-                dir,
-            };
-            one.files.insert(name.clone(), bytes.clone());
-            let parsed =
-                load_profiles(dir, &one).map_err(|e| ReloadError::invalid(&path, e.to_string()))?;
+            let parsed = parsed
+                .as_ref()
+                .map_err(|e| ReloadError::invalid(&path, e.to_string()))?;
             if parsed.profiles.len() != expected_targets {
                 return Err(ReloadError::invalid(
                     path,
@@ -236,6 +240,10 @@ fn read_snapshot(
             path,
             mtime_ns: after,
             digest: sw_proto::digest::sha256_hex(&bytes),
+            targets: parsed.map_or_else(
+                |_| Vec::new(),
+                |load| load.profiles.into_iter().map(|p| (p.com, p.device_by_id)).collect(),
+            ),
         });
         snapshot.files.insert(name.clone(), bytes);
     }

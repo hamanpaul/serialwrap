@@ -63,10 +63,9 @@ def test_stage1b_behavior_changes_implemented_with_frozen_case_ids() -> None:
 
 
 def test_stage1b_adds_no_error_codes() -> None:
-    codes = {
-        e["code"]
-        for e in yaml.safe_load((ROOT / "contracts/error_codes.yaml").read_text(encoding="utf-8"))["codes"]
-    }
+    entries = yaml.safe_load((ROOT / "contracts/error_codes.yaml").read_text(encoding="utf-8"))["codes"]
+    # 0.5.3 起只有 Rust 發出的碼（`rust_only: true`，C04 另核對 Rust 原始碼）不屬 Stage 1B 的凍結範圍。
+    codes = {e["code"] for e in entries if not e.get("rust_only")}
     for forbidden in [
         "DAEMON_STILL_RUNNING",
         "ROLLBACK_UNAVAILABLE",

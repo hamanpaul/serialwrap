@@ -97,8 +97,8 @@ impl UsbResetHost {
             proc_root: "/proc".into(),
         }
     }
-    /// 僅供 test-fakes 的暫存拓樸；不以正式環境變數覆寫系統根目錄。
-    #[cfg(feature = "test-fakes")]
+    /// 測試用的暫存拓樸。正式建置沒有呼叫端：只有 sw-cli 以 `test-fakes` 建置時才會由環境變數選用，
+    /// 而該建置（開發用 bundle）不會同時打開本 crate 的 `test-fakes`，所以這裡不能再加功能條件。
     pub fn with_root(root: &Path) -> Self {
         Self {
             sys: root.join("sys"),
