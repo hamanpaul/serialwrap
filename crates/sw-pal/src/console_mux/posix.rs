@@ -467,8 +467,25 @@ mod unit_tests {
             write_fd: wpipe[1],
             eventfd: false,
         };
+        let mut wake_probe = [0u8; 4];
+        assert_eq!(
+            read_nonblocking(fake_pipe_wake.read_fd(), &mut wake_probe).unwrap(),
+            ReadOutcome::TimedOut
+        );
         fake_pipe_wake.wake();
+        let mut wpoll = libc::pollfd {
+            fd: fake_pipe_wake.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut wpoll, 1, 0) }, 1);
+        assert_ne!(wpoll.revents & libc::POLLIN, 0, "pipe wake 應寫入可讀訊號");
         fake_pipe_wake.drain();
+        assert_eq!(
+            read_nonblocking(fake_pipe_wake.read_fd(), &mut wake_probe).unwrap(),
+            ReadOutcome::TimedOut,
+            "pipe drain 應讀乾所有喚醒位元組"
+        );
         drop(fake_pipe_wake);
         assert_eq!(timeout_ms(Instant::now(), None), -1);
 
@@ -535,7 +552,27 @@ mod unit_tests {
         assert!(evs.contains(&MuxEvent::Writable(2)));
         mux.set_write_interest(2, false);
         drop(client);
-        let _ = mux.wait(Duration::from_secs(30)).unwrap();
+        let evs = mux.wait(Duration::from_secs(30)).unwrap();
+        assert!(
+            evs.contains(&MuxEvent::Readable(2)),
+            "TCP client 關閉後應回報可讀 EOF：{evs:?}"
+        );
+        assert_eq!(mux.read(2, &mut buf).unwrap(), ReadOutcome::Eof);
+
+        // PTY slave 全關（無待讀資料）時 poll 僅回 POLLHUP，驗證 MuxEvent::Hangup 產生路徑。
+        let pty = crate::console_pty::posix::create_pty().expect("建立自用 PTY");
+        drop(pty.slave_keepalive);
+        mux.add_io(3, pty.master).unwrap();
+        let evs = mux.wait(Duration::from_secs(30)).unwrap();
+        assert!(
+            evs.contains(&MuxEvent::Hangup(3)),
+            "關閉 PTY slave 後應回報 Hangup(3)：{evs:?}"
+        );
+        assert!(
+            !evs.contains(&MuxEvent::Readable(3)),
+            "純 POLLHUP 不應誤報為 Readable(3)：{evs:?}"
+        );
+        assert!(mux.remove(3).is_some());
         assert!(mux.remove(2).is_some());
         assert!(mux.remove(1).is_some());
     }
