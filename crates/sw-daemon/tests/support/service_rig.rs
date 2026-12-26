@@ -331,6 +331,10 @@ impl ConsoleTransportFactory for RigPtyFactory {
             self.fake.bind_tcp_console()
         }
     }
+    fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn sw_pal::console_pty::ConsoleListener>> {
+        assert!(self.native_tcp, "指定埠案例必須使用原生 TCP listener");
+        sw_pal::console_tcp::bind_loopback_console_at(port)
+    }
     fn held_slave_paths(&self) -> Option<std::collections::HashSet<String>> {
         self.fake.held_slave_paths()
     }
