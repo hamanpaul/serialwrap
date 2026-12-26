@@ -47,7 +47,7 @@ fn target_line(com: &str, by_id: &str) -> String {
     format!("  - {{com: {com}, profile: t, device_by_id: {by_id}}}\n")
 }
 fn yaml(timeout: u32, extra: &str) -> String {
-    format!("profiles:\n  t:\n    platform: shell\n    prompt_regex: 'root@fake:~# '\n    ready_probe: 'echo {{nonce}}'\n    timeout_s: {timeout}\ntargets:\n{}{}{}", target_line("COM0", BY_ID_A), target_line("COM1", BY_ID_B), extra)
+    format!("profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    ready_probe: 'echo __READY__${{nonce}}'\n    timeout_s: {timeout}\ntargets:\n{}{}{}", target_line("COM0", BY_ID_A), target_line("COM1", BY_ID_B), extra)
 }
 fn rig() -> (ServiceRig, Arc<Source>) {
     let rig = ServiceRig::two_shells();
@@ -514,4 +514,32 @@ fn l4_yaml_target_alias_revision_is_deferred_until_clear() {
     assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
     r.settle();
     assert_eq!(r.mgr.profile_for_test("t:COM0").unwrap().alias, "reload-target");
+}
+
+#[test]
+fn l3_reload_during_manual_device_attach_replies_after_retry() {
+    let (r, s) = rig();
+    assert_ok(&r.call("device.release", r#"{"selector":"COM0"}"#));
+    let released = r.session("COM0").unwrap();
+    assert_ok(&reload(&r));
+    assert_eq!(r.session("COM0").unwrap(), released);
+    let (entered, at_open) = crossbeam_channel::bounded(1);
+    let (resume, resume_rx) = crossbeam_channel::bounded(1);
+    r.mgr.set_open_bridge_post_take_hook_for_test(Box::new(move || {
+        entered.send(()).unwrap();
+        sw_pal::fakes::settle::stall_until_ready("L3 暫停手動 attach", &resume_rx);
+        resume_rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    }));
+    let svc = r.svc.clone();
+    let (done, result) = crossbeam_channel::bounded(1);
+    let worker = std::thread::spawn(move || {
+        done.send(svc.rpc("device.attach", &sw_proto::pydict! { "selector" => "COM0" })).unwrap();
+    });
+    at_open.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    *s.0.lock().unwrap() = yaml(29, ""); assert_ok(&reload(&r));
+    resume.send(()).unwrap(); r.settle();
+    let reply = result.recv_timeout(std::time::Duration::from_secs(30)).expect("重試仍須回覆原本 attach 呼叫").unwrap();
+    worker.join().unwrap();
+    assert_ok(&reply);
+    assert_eq!(r.mgr.profile_for_test("t:COM0").unwrap().template.timeout_s, 29.0);
 }
