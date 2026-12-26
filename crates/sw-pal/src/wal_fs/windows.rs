@@ -548,4 +548,44 @@ mod coverage_v053 {
         assert_eq!(wal_win32_error(5).kind, PalErrorKind::AccessDenied);
         assert_eq!(wal_win32_error(2).kind, PalErrorKind::NotFound);
     }
+
+    #[test]
+    fn rotation_exhaustion_preserves_source_and_every_destination() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.wal");
+        let base = root.path().join("archive.wal");
+        std::fs::write(&source, b"source bytes").unwrap();
+        for suffix in 0..1000 {
+            let path = suffixed_path(&base, suffix);
+            std::fs::write(path, suffix.to_string()).unwrap();
+        }
+        let error = WindowsWalFs.rename_noreplace_or_suffix(&source, &base).unwrap_err();
+        assert_eq!(error.winerror, Some(ERROR_ALREADY_EXISTS as i32));
+        assert_eq!(std::fs::read(&source).unwrap(), b"source bytes");
+        for suffix in 0..1000 {
+            assert_eq!(std::fs::read_to_string(suffixed_path(&base, suffix)).unwrap(), suffix.to_string());
+        }
+        assert!(!suffixed_path(&base, 1000).exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1001);
+    }
+
+    #[test]
+    fn invalid_paths_and_handles_keep_error_provenance() {
+        let bad = Path::new("invalid\0path");
+        for error in [
+            WindowsWalFs.path_identity(bad).unwrap_err(),
+            WindowsWalFs.tail_needs_termination(bad).unwrap_err(),
+            WindowsWalFs.rename_noreplace_or_suffix(bad, Path::new("unused")).unwrap_err(),
+        ] {
+            assert_eq!(error.kind, PalErrorKind::InvalidInput);
+            assert_eq!(error.py_message, "path contains NUL");
+        }
+        let error = file_identity(std::ptr::null_mut()).unwrap_err();
+        assert_eq!(error.winerror, Some(6));
+        let error = standard_info(std::ptr::null_mut()).err().unwrap();
+        assert_eq!(error.winerror, Some(6));
+        let fallback = file_error(io::Error::other("no OS code"));
+        assert_eq!(fallback.os_code, Some(13));
+        assert_eq!(fallback.py_message, "[Errno 13] Permission denied");
+    }
 }

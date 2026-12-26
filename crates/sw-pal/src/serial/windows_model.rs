@@ -34,6 +34,27 @@ mod coverage_v053 {
             (Duration::ZERO, Some(Duration::MAX), u32::MAX - 1),
         ] { assert_eq!(remaining_timeout_ms(elapsed, timeout), expected); }
     }
+
+    #[test]
+    fn finite_wait_boundaries_never_become_infinite() {
+        let ceiling = u64::from(u32::MAX - 1);
+        for (remaining, expected) in [
+            (Duration::from_nanos(999_999), 1),
+            (Duration::from_nanos(1_000_000), 1),
+            (Duration::from_nanos(1_000_001), 2),
+            (Duration::from_millis(ceiling - 1), u32::MAX - 2),
+            (Duration::from_millis(ceiling), u32::MAX - 1),
+            (Duration::from_millis(ceiling) + Duration::from_nanos(1), u32::MAX - 1),
+            (Duration::from_millis(u64::from(u32::MAX)), u32::MAX - 1),
+        ] {
+            for elapsed in [Duration::ZERO, Duration::from_secs(17)] {
+                let timeout = elapsed + remaining;
+                assert_eq!(remaining_timeout_ms(elapsed, Some(timeout)), expected);
+                assert_eq!(remaining_timeout_ms(timeout, Some(timeout)), 0);
+                assert_eq!(remaining_timeout_ms(timeout + Duration::from_nanos(1), Some(timeout)), 0);
+            }
+        }
+    }
 }
 
 /// 等待 API 失敗時保留 `SELECT` 類來源，供 `SerialReader` 對齊 POSIX poll 語意。

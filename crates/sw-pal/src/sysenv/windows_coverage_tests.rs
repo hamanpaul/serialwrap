@@ -51,6 +51,51 @@ fn decode_codepages_and_precise_failures() {
 }
 
 #[test]
+fn dbcs_decode_advances_over_valid_pairs_before_reporting_failure() {
+    for (page, valid, expected) in [
+        (932, &b"\x93\xfa"[..], "日"),
+        (936, &b"\xd6\xd0"[..], "中"),
+        (949, &b"\xb0\xa1"[..], "가"),
+    ] {
+        assert_eq!(decode_with_code_page(valid, page).unwrap(), expected);
+        let bytes = [valid, &[0x81]].concat();
+        let failure = find_decode_error(page, &bytes);
+        assert_eq!((failure.start, failure.end), (2, 3));
+        assert_eq!(failure.reason, "incomplete multibyte sequence");
+        assert_eq!(failure.encoding, format!("cp{page}"));
+        let error = decode_with_code_page(&bytes, page).unwrap_err();
+        assert_eq!(error.py_message, format!("'cp{page}' codec can't decode byte 0x81 in position 2: incomplete multibyte sequence"));
+    }
+    assert!(!can_decode(u32::MAX, b"x"));
+    let error = decode_with_code_page(b"x", u32::MAX).unwrap_err();
+    assert_eq!(error.kind, PalErrorKind::Io);
+    assert_eq!(error.py_message, "'charmap' codec can't decode byte 0x78 in position 0: character maps to <undefined>");
+}
+
+#[test]
+fn lexical_paths_keep_roots_parents_and_unpaired_wide_units() {
+    for (input, expected) in [
+        (r"C:\..\a\.\b\..", r"C:\a"),
+        (r"..\a\..\b", r"..\b"),
+        (r"a\..\..\b", r"..\b"),
+        (r"\\server\share\..\a", r"\\server\share\a"),
+    ] {
+        assert_eq!(normalize_lexically(Path::new(input)), PathBuf::from(expected));
+    }
+    let tail = [0xd800, b'X' as u16];
+    let mut input: Vec<u16> = r"\\?\uNc\server\share\".encode_utf16().collect();
+    input.extend(tail);
+    let mut expected: Vec<u16> = r"\\server\share\".encode_utf16().collect();
+    expected.extend(tail);
+    assert_eq!(
+        strip_verbatim_prefix(PathBuf::from(OsString::from_wide(&input))).as_os_str().encode_wide().collect::<Vec<_>>(),
+        expected
+    );
+    let plain = PathBuf::from(OsString::from_wide(&tail));
+    assert_eq!(strip_verbatim_prefix(plain.clone()), plain);
+}
+
+#[test]
 fn errno_names_match_checked_in_windows_golden() {
     let root = std::env::var_os("SW_TEST_DATA_DIR")
         .map(PathBuf::from)

@@ -84,6 +84,36 @@ fn read_completion_prioritizes_confirmed_bytes_then_timeout_and_wake() {
 }
 
 #[test]
+fn aborted_read_requires_local_cancel_for_timeout_or_wake() {
+    let mut reader = reader();
+    let guard = Some(Duration::from_secs(30));
+    for local in [false, true] {
+        for wake in [false, true] {
+            for timeout in [false, true] {
+                let result = reader.read_result(completion(false, 0, 995, local), wake, timeout);
+                if local && (wake || timeout) {
+                    assert_eq!(
+                        result.unwrap(),
+                        if timeout { ReadOutcome::TimedOut } else { ReadOutcome::Woken }
+                    );
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind, PalErrorKind::Io);
+                    assert_eq!(error.winerror, Some(995));
+                    assert_eq!(error.py_message, win32_error(995).py_message);
+                }
+            }
+        }
+    }
+    // 只用空 handle 讓 ReadFile 明確回報無效控制代碼，不曾開啟序列埠。
+    let error = reader.read(&mut [0; 1], guard).unwrap_err();
+    assert!(matches!(error, ReadError::Read(_)));
+    let ReadError::Read(error) = error else { unreachable!() };
+    assert_eq!(error.winerror, Some(6));
+    assert_eq!(error.py_message, win32_error(6).py_message);
+}
+
+#[test]
 fn write_completion_preserves_prefix_and_cancellation_provenance() {
     let mut writer = writer();
     let mut sent = 3;
