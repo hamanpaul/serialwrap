@@ -874,3 +874,117 @@ fn l8_concurrent_reload_preserves_second_contents_and_digest() {
     assert_eq!(final_catalog.load.templates[0].timeout_s, 37.0);
     assert_eq!(final_catalog.refs[0].digest, sw_proto::digest::sha256_hex(yaml(37, "").as_bytes()));
 }
+
+/// B-1／M2：世代重試保留手動 holder 預查，force=false 不進後端。
+#[test]
+fn m2_generation_retry_preserves_holder_precheck_and_force() {
+    let (r, s) = rig();
+    assert_ok(&r.call("device.release", r#"{"selector":"COM0"}"#));
+    *s.0.lock().unwrap() = yaml(27, "");
+    assert_ok(&reload(&r));
+    r.excl.hold(REAL_A, vec![999]);
+    let dev = &r.devices[REAL_A];
+    let before = dev.open_attempts();
+    let blocked = r.call("device.attach", r#"{"selector":"COM0","force":false}"#);
+    assert_eq!(blocked.get("ok"), Some(&PyValue::Bool(false)), "{blocked:?}");
+    assert_eq!(dev.open_attempts(), before, "已知 holder 時不得進入後端");
+    assert_ok(&r.call("device.attach", r#"{"selector":"COM0","force":true}"#));
+    r.settle();
+    assert_eq!(dev.open_attempts(), before + 1);
+}
+
+fn assert_online_conflict(r: &ServiceRig, source: &Source, device: &str) {
+    let before = generation(r);
+    let sessions = r.call("session.list", "{}");
+    *source.0.lock().unwrap() = yaml(19, "").replace(&target_line("COM1", BY_ID_B), "")
+        .replace(BY_ID_A, device);
+    let reply = reload(r);
+    assert_eq!(reply.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"), "{reply:?}");
+    let reasons = format!("{:?}", reply.get("conflicts"));
+    for hint in ["在線", "session pin", "session clear", "重啟"] {
+        assert!(reasons.contains(hint), "缺少原因或做法 {hint}: {reply:?}");
+    }
+    assert_eq!(generation(r), before);
+    assert_eq!(r.call("session.list", "{}"), sessions);
+}
+
+/// B-2／M1：A 已在線，依正式啟動的 rank → update → bootstrap 順序建立無 template 起點。
+#[test]
+fn m1_initial_online_device_rejects_new_target_with_guidance() {
+    let (r, s) = empty_rig();
+    let snapshot = vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
+    })];
+    r.mgr.prepare_dynamic_rank_devices(&snapshot);
+    r.mgr.update_devices(&snapshot);
+    r.mgr.bootstrap_attach();
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
+    assert!(r.mgr.list_sessions().is_empty());
+    assert_online_conflict(&r, &s, BY_ID_A);
+}
+
+/// B-3／M1：別名與實體路徑均代表在線裝置，不接受新 target。
+#[test]
+fn m1_online_alias_and_real_path_reject_new_target() {
+    let (r, s) = empty_rig();
+    let alias = "/s/by-path/board-a";
+    r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: vec![alias.into()],
+    })]);
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
+    for name in [alias, REAL_A] {
+        assert_online_conflict(&r, &s, name);
+    }
+}
+
+/// B-5／M1：離線持久化 alias 也有 owner，失敗不得覆寫指派或半套用 template。
+#[test]
+fn m1_offline_alias_assignment_rejects_entire_reload() {
+    let (r, s) = rig();
+    assert_ok(&r.call("alias.assign", r#"{"by_id":"/offline/A","alias":"scope"}"#));
+    let aliases = r.call("alias.list", "{}");
+    let sessions = r.call("session.list", "{}");
+    let before = generation(&r);
+    *s.0.lock().unwrap() = yaml(29, &target_line("COM2", BY_ID_C).replace("}", ", alias: scope}"));
+    let reply = reload(&r);
+    assert_eq!(reply.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"), "{reply:?}");
+    assert!(format!("{reply:?}").contains("alias"));
+    assert_eq!(r.call("alias.list", "{}"), aliases);
+    assert_eq!(r.call("session.list", "{}"), sessions);
+    assert_eq!(generation(&r), before);
+    assert_eq!(r.mgr.profile_catalog().load.templates[0].timeout_s, 10.0);
+}
+
+/// B-6／M3：fallback 同名命中新世代 shell 時必須重物化，不能只推進世代。
+#[test]
+fn m3_same_name_fallback_hit_rematerializes_source_and_contents() {
+    let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
+    let dev = serial.add_device(REAL_A);
+    let initial = "profiles:\n  board:\n    platform: passthrough\n    prompt_regex: '$^'\n    login_regex: '$^'\n    password_regex: '$^'\n    ready_probe: ''\n";
+    let r = ServiceRig::build_with_serial_backend(RigSpec {
+        yaml: initial.into(), devices: Vec::new(), explicit_target_count: 0,
+        allowlist: None, wait_ready: Vec::new(),
+    }, Some(serial));
+    r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
+    })]);
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
+    assert_eq!(r.session("COM0").unwrap().get("profile_source").and_then(PyValue::as_str), Some("fallback"));
+    let source = Arc::new(Source(Mutex::new(initial.into())));
+    r.mgr.set_profile_source(source.clone(), source.read().unwrap());
+    *source.0.lock().unwrap() = "profiles:\n  board:\n    platform: shell\n    prompt_regex: 'root@t:.*# '\n    ready_probe: 'echo __READY__${nonce}'\n    timeout_s: 31\n".into();
+    assert_ok(&reload(&r));
+    install_shell_replies(&dev);
+    assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
+    r.settle();
+    let row = r.session("COM0").unwrap();
+    assert_eq!(row.get("profile_source").and_then(PyValue::as_str), Some("detected"), "{row:?}");
+    assert_eq!(row.get("state").and_then(PyValue::as_str), Some("READY"), "shell 必須執行登入與 ready probe");
+    let profile = r.mgr.profile_for_test("board:COM0").unwrap();
+    assert_eq!(profile.template.platform, "shell");
+    assert_eq!(profile.template.timeout_s, 31.0);
+}
