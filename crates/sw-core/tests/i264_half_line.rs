@@ -2248,3 +2248,164 @@ fn i264_writer_reports_carry_sending_epoch() {
     wait_agent_tx(h, &id);
     assert!(h.rx.human_tx_state().raw_line_open, "舊命令的換行不得清掉新世代的半行");
 }
+
+/// B1：同批的 prompt＋未完成文字也留下「足夠後重分類」狀態，不能進入 200 ms 判定。
+#[test]
+fn i415_b1_same_batch_prompt_and_unfinished_tail() {
+    for tail in ["ec", "\r\nKDBG:tick:"] {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        g.human(b"ec");
+        let id = submit(h, "printf X");
+        advance_to(h, th + SEC);
+        h.inject_rx_reader_processed(format!("\r\nroot@t:/# {tail}").as_bytes());
+        let [line, pending] = h.rx.human_gate_quiet_for_test();
+        assert!(line.is_some() && pending.is_some(), "B1：同批須記住被重分類的候選：{line:?} {pending:?}");
+        assert_eq!(line.unwrap().2, None, "B1：候選不足，不排 Q 結案");
+        assert_eq!(pending.unwrap().2, None, "B1：pending 與閘門共用分類結果");
+        advance_to(h, th + SEC + SETTLE + 900 * MS);
+        assert_eq!(h.rx.human_lines_open_for_test(), 1);
+        assert_waiting(h, &id, "B1：不走 200 ms、不開閘");
+    }
+}
+
+/// 每批使用相同的假時鐘時刻；seed=0 不切分，seed=1 逐位元組，其餘由固定種子的亂數決定。
+fn b5_inject(h: &ActorRig, bytes: &[u8], seed: &mut u64, mode: u64) {
+    let mut from = 0;
+    while from < bytes.len() {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let n = match mode {
+            0 => bytes.len(),
+            1 => 1,
+            _ => 1 + (*seed >> 32) as usize % 11,
+        };
+        let to = (from + n).min(bytes.len());
+        h.inject_rx_reader_processed(&bytes[from..to]);
+        from = to;
+    }
+}
+
+/// B2／B5：同一串 RX 任意切分，Enter 與回顯不開閘；新 prompt＋Q 才送 agent，結果一致。
+fn b2_enter_scenario(tail: &str, mode: u64) -> (u64, String, String) {
+    let g = gate_rig();
+    let h = &g.h;
+    let mut seed = mode + 415;
+    let th = g.human(b"sleep 5\r");
+    g.human(b"ec");
+    let id = submit(h, "printf X");
+    advance_to(h, th + SEC);
+    b5_inject(h, format!("\r\nroot@t:/# {tail}").as_bytes(), &mut seed, mode);
+    advance_to(h, th + SEC + 300 * MS);
+    let tn = g.human(b"ho hi; sleep 10\r");
+    b5_inject(h, b"ho hi; sleep 10\r\nhi\r\n", &mut seed, mode);
+    advance_to(h, tn + 900 * MS);
+    assert_waiting(h, &id, &format!("B2/B5：mode={mode} tail={tail:?}，新命令執行中零 TX"));
+    let tf = tn + SEC;
+    advance_to(h, tf);
+    b5_inject(h, b"root@t:/# ", &mut seed, mode);
+    advance_to(h, tf + q_ns() - 1);
+    assert_waiting(h, &id, "B2/B5：Q−1 ns");
+    advance_to(h, tf + q_ns());
+    wait_agent_tx(h, &id);
+    let elapsed = h.clock.mono_ns() - tf;
+    advance_tick(h, Duration::from_millis(1));
+    let tr = h.clock.mono_ns();
+    b5_inject(h, R, &mut seed, mode);
+    advance_to(h, tr + 900 * MS);
+    let record = h.wait_done(&id);
+    (elapsed, record.get("status").and_then(PyValue::as_str).unwrap().to_string(), stdout_of(&record))
+}
+
+#[test]
+fn i415_b2_same_batch_enter_opens_new_line() {
+    for tail in ["ec", "\r\nKDBG:tick:"] {
+        assert_eq!(b2_enter_scenario(tail, 0), (q_ns(), "done".into(), "X".into()));
+    }
+}
+
+#[test]
+fn i415_b5_random_rx_partitions_preserve_gate_and_result() {
+    for tail in ["ec", "\r\nKDBG:tick:"] {
+        let expected = (q_ns(), "done".to_string(), "X".to_string());
+        // 同批、逐 byte、24 組隨機切分；也切分 Enter 回顯、新 prompt 與 agent 結果。
+        for mode in 0..26 {
+            assert_eq!(b2_enter_scenario(tail, mode), expected, "B5：mode={mode} tail={tail:?}");
+        }
+    }
+}
+
+/// B3：Ctrl-U 的回顯恢復 prompt 後，自回顯起滿 Q 開閘（兩種 shell）。
+#[test]
+fn i415_b3_same_batch_ctrl_u_echo_reopens_after_quiet() {
+    for echo in [b"\x08\x08\x1b[K".as_slice(), b"\rroot@t:/# \x1b[J".as_slice()] {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        g.human(b"ec");
+        let id = submit(h, "printf X");
+        advance_to(h, th + SEC);
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# ec");
+        advance_to(h, th + SEC + 300 * MS);
+        g.human(b"\x15");
+        let te = h.clock.mono_ns();
+        h.inject_rx_reader_processed(echo);
+        advance_to(h, te + q_ns() - 1);
+        assert_waiting(h, &id, "B3：回顯＋Q−1 ns");
+        advance_to(h, te + q_ns());
+        wait_agent_tx(h, &id);
+        let record = reply_and_finish(h, &id, R);
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")));
+        assert_eq!(stdout_of(&record), "X");
+    }
+}
+
+/// B4：被重分類後的非 Enter 按鍵（含 q、退格、方向鍵與 Ctrl-C）是 prompt 上的半行，不能以 200 ms 結束。
+#[test]
+fn i415_b4_same_batch_non_enter_keys_wait_until_w() {
+    for key in [b"q".as_slice(), b"\x08\x08".as_slice(), b"\x1b[A".as_slice(), b"\x03".as_slice()] {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"less f\r");
+        let id = submit(h, "printf X");
+        advance_to(h, th + SEC);
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# ls (END)");
+        advance_to(h, th + SEC + 300 * MS);
+        let tk = g.human(key);
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+        advance_to(h, tk + SETTLE + 900 * MS);
+        assert_waiting(h, &id, "B4：半行不能走程式輸入判定");
+        advance_to(h, tk + w_ns());
+        assert_busy(h, &id, "B4：W 到期", tk + w_ns());
+    }
+}
+
+/// B6：cat 完整樣式行照舊等 Q；真正給 less 的 q 照舊在 prompt＋200 ms 開閘。
+#[test]
+fn i415_b6_running_output_and_idle_path_unchanged() {
+    let g = gate_rig();
+    let h = &g.h;
+    assert_eq!(h.rx.human_gate_quiet_for_test(), [None, None]);
+    h.inject_rx_reader_processed(b"\r\nroot@t:/# ec\r\nKDBG:tick:");
+    assert_eq!(h.rx.human_gate_quiet_for_test(), [None, None], "B6：沒有 human 不做候選觀察");
+    assert_eq!(human_gate_timer_at(h), None);
+    g.human(b"cat f\r");
+    let id = submit(h, "printf X");
+    h.inject_rx_reader_processed(b"\r\nroot@t:/# ls\r\nlog\r\n");
+    let tp = h.clock.mono_ns();
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "B6：cat 完整樣式行＋Q−1 ns");
+    advance_to(h, tp + q_ns());
+    wait_agent_tx(h, &id);
+    assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+    let g = gate_rig();
+    let h = &g.h;
+    let (tq, id) = less_quit_waiting(&g);
+    h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+    let tp = tq + MS;
+    advance_to(h, tp + SETTLE - 1);
+    assert_waiting(h, &id, "B6：less 原本的 200 ms−1 ns");
+    advance_to(h, tp + SETTLE);
+    wait_agent_tx(h, &id);
+    assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+}
