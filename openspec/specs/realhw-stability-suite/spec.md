@@ -19,7 +19,7 @@
 - **THEN** 僅執行 remote 族 7 case（rm-topo ×4＋rm-live ×3）
 
 ### Requirement: preflight 守門
-套件 SHALL 於任何 case 執行前完成 preflight，並區分**兩級判決**：**suite-refuse** 檢查任一不過 MUST 拒跑整場並列出缺項——(1) 部署新鮮度（git 比對 origin/main 落後即警告、記錄 `serialwrap --version`）；(2) `serialwrap doctor` 通過；(3) 兩板 READY 且 by-id serial 與組態相符；(4) `tmux`、`usbipd.exe`、`sudo -n` 可用；(5) 環境乾淨（無殘留 throwaway daemon、無其他 pytest 行程、live state.json 無污染哨兵）；(6) `benchlock`——取得 `~/.local/state/serialwrap/bench.lock` flock 且 pgrep 無進行中的外部 `testpilot run`，拿不到即拒跑。**family-gate** 檢查（`capabilities`）缺項 MUST NOT 擋整場，只使宣告對應 `requires` 的 case 執行期 SKIP 並標 `FailEnv` reason：`remote` 子命令存在性（`remote_capability`）、部署版本 ≥0.2.3（`deployed_daemon_stale`）、docker 可達（`docker_unavailable`）。另 SHALL 以 `WinSwCli` 探測 Windows 端 serialwrapd（存在與裝置持有清單烙進 run meta）；Windows 端持有目標 busid 時，兩板 READY 的缺項訊息 SHALL 歸因為 `windows_daemon_holds_device`。preflight SHALL 印出本輪將執行的破壞性動作清單（板卡 reboot／daemon restart／usbipd 插拔）。
+套件 SHALL 於任何 case 執行前完成 preflight，並區分**兩級判決**：**suite-refuse** 檢查任一不過 MUST 拒跑整場並列出缺項——(1) 部署新鮮度（git 比對 origin/main 落後即警告、記錄 `serialwrap --version`）；(2) `serialwrap doctor` 通過；(3) 兩板 READY 且 by-id serial 與組態相符；(4) `tmux`、`usbipd.exe`、`sudo -n` 可用；(5) 環境乾淨（無殘留 throwaway daemon、無其他 pytest 行程、live state.json 無污染哨兵）；(6) `benchlock`——取得 `~/.local/state/serialwrap/bench.lock` flock 且 pgrep 無進行中的外部 `testpilot run`，拿不到即拒跑。
 
 #### Scenario: 環境不滿足即拒跑
 - **WHEN** tmux 不可用或兩板未全 READY 時執行套件
@@ -33,9 +33,26 @@
 - **WHEN** wifi_llapi 的 `testpilot run` 進行中（或 bench.lock 被他者持有）時執行套件
 - **THEN** 整場拒跑並說明互斥來源
 
+### Requirement: preflight 能力缺項只擋對應案例
+**family-gate** 檢查（`capabilities`）缺項 MUST NOT 擋整場，只使宣告對應 `requires` 的 case 執行期 SKIP 並標 `FailEnv` reason：`remote` 子命令存在性（`remote_capability`）、部署版本 ≥0.2.3（`deployed_daemon_stale`）、docker 可達（`docker_unavailable`）。
+
 #### Scenario: 能力缺項只擋對應族
 - **WHEN** 部署 CLI 無 `remote` 子命令但其餘檢查通過
 - **THEN** p0/p1 照跑；standalone `python3 -m realhw` 讓 rm-live 族 case 執行期 SKIP＝`FailEnv/remote_capability_missing`，testpilot plugin 前端則於 `prepare_run()` 排除並列於報告「環境不支援：remote_capability」（執行中才發現的 SKIP 維持 `FailEnv` 與非 0 結束碼），整場不拒跑
+
+### Requirement: preflight 記錄 Windows 持有狀態
+另 SHALL 以 `WinSwCli` 探測 Windows 端 serialwrapd（存在與裝置持有清單烙進 run meta）；Windows 端持有目標 busid 時，兩板 READY 的缺項訊息 SHALL 歸因為 `windows_daemon_holds_device`。
+
+#### Scenario: Windows 端持有目標 busid
+- **WHEN** Windows 端持有目標 busid
+- **THEN** 兩板 READY 的缺項訊息歸因為 `windows_daemon_holds_device`
+
+### Requirement: preflight 印出破壞性動作清單
+preflight SHALL 印出本輪將執行的破壞性動作清單（板卡 reboot／daemon restart／usbipd 插拔）。
+
+#### Scenario: preflight 印出本輪破壞性動作
+- **WHEN** 執行 preflight
+- **THEN** 印出本輪將執行的破壞性動作清單（板卡 reboot／daemon restart／usbipd 插拔）
 
 ### Requirement: 測試部署後系統
 所有 case 的驅動 SHALL 經由已安裝的 `serialwrap` CLI（subprocess）操作 live daemon 與真板；CLI 執行檔 SHALL 可由呼叫端注入路徑（`SwCli` 建構子參數，預設 `"serialwrap"` 走 PATH，既有行為不變），供在 PATH 受污染環境（如綁 stale client 的 venv，#154）中 pin 定部署版執行檔。套件 MUST NOT import `sw_core`、MUST NOT 直接修改 daemon 的 state/config 檔案。破壞性 case SHALL 帶 `destructive` 標記並自行還原（release 後收回、reboot 後等 READY）；harness SHALL 於 case 之間驗證兩板 READY，不 READY 時嘗試恢復一次，仍失敗則後續依賴板卡的 case 記 SKIP。
