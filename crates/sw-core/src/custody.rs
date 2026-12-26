@@ -1249,11 +1249,13 @@ fn reaper_wait_overdue(
     commands: &Receiver<ReaperCmd>,
     events: &ControlReceiver,
     stopped: &AtomicBool,
-    _allow_exit: &AtomicBool,
+    allow_exit: &AtomicBool,
     stopping: bool,
-    _pending_receipts: usize,
+    pending_receipts: usize,
 ) -> bool {
-    !commands.is_empty() || !events.is_empty() || stopped.load(Ordering::Acquire) && !stopping
+    !commands.is_empty() || !events.is_empty()
+        || stopped.load(Ordering::Acquire) && !stopping
+        || stopping && pending_receipts == 0 && allow_exit.load(Ordering::Acquire)
 }
 
 #[cfg(test)]

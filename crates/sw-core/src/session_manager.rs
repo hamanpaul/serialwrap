@@ -12380,9 +12380,9 @@ impl SessionManager {
 fn manager_wait_overdue(
     watcher: &Receiver<WatcherEvent>,
     notes: &Receiver<ManagerNote>,
-    _closed: &AtomicBool,
+    closed: &AtomicBool,
 ) -> bool {
-    !watcher.is_empty() || !notes.is_empty()
+    !watcher.is_empty() || !notes.is_empty() || closed.load(Ordering::SeqCst)
 }
 
 #[cfg(test)]
