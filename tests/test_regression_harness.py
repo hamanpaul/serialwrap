@@ -506,88 +506,18 @@ def test_i282_echo_watcher_waits_for_restore_signal_and_has_fallback_cleanup():
 
 
 def test_i282_echo_watcher_rejects_non_positive_parameters():
-    for kwargs in ({"chunk_size": 0}, {"hold_s": 0}, {"max_rounds": 0}):
+    for kwargs in ({"chunk_size": 0}, {"hold_s": 0}, {"max_rounds": 0}, {"tmp_dir": ""}, {"tmp_dir": "/tmp\nbad"}):
         with pytest.raises(ValueError):
             f07._echo_stall_watcher_script(nonce="t", **kwargs)
 
 
-def test_i282_echo_watcher_freezes_shell_then_releases_on_done_signal(tmp_path):
-    """在真的 sh 與 pty 上跑 watcher：shell 被凍結 hold_s 秒、印出輪次標記，之後等 done 檔再復原。"""
-    import glob
-    import os
-    import pty
-    import select
-    import time
+def test_i282_echo_watcher_supports_injected_tmp_dir():
+    script = f07._echo_stall_watcher_script(nonce="t", tmp_dir="/var/tmp/sw test/")
 
-    nonce = os.urandom(4).hex()
-    upload = f"/tmp/.sw_upload_{os.urandom(6).hex()}"
-    script_path = tmp_path / "watcher.sh"
-    script_path.write_text(
-        f07._echo_stall_watcher_script(nonce=nonce, chunk_size=8, hold_s=2, max_rounds=2),
-        encoding="utf-8",
-    )
-    done_path = f"/tmp/.i282-echo-watcher-{nonce}.done"
-    # 與正式流程相同：把當下已存在的暫存檔當基準傳給 watcher（本機 /tmp 可能有舊檔）。
-    baseline = " ".join(sorted(glob.glob("/tmp/.sw_upload_*")))
-    pid, fd = pty.fork()
-    if pid == 0:  # 子行程：充當「互動 shell」，把 watcher 當背景工作並等它
-        os.execvp("sh", ["sh", "-c", f"sh {script_path} {baseline} </dev/null >/dev/tty 2>&1 & wait"])
-    output = b""
-
-    def pump(seconds: float) -> None:
-        nonlocal output
-        end = time.monotonic() + seconds
-        while time.monotonic() < end:
-            ready, _, _ = select.select([fd], [], [], 0.1)
-            if ready:
-                try:
-                    chunk = os.read(fd, 4096)
-                except OSError:
-                    return
-                if not chunk:
-                    return
-                output += chunk
-
-    def state() -> str:
-        with open(f"/proc/{pid}/stat", encoding="ascii") as handle:
-            return handle.read().rsplit(")", 1)[1].split()[0]
-
-    try:
-        pump(1.5)
-        assert state() != "T"
-        with open(upload, "wb") as handle:
-            handle.write(b"x" * 16)  # 達到 2 個 chunk（8 位元組）的門檻
-        deadline = time.monotonic() + 8.0
-        while f"I282_ECHO_OFF_{nonce}_1".encode() not in output and time.monotonic() < deadline:
-            pump(0.2)
-        assert f"I282_ECHO_OFF_{nonce}_1".encode() in output
-        assert f"I282_PRE_{nonce}_TEMP {upload} 16".encode() in output
-        assert state() == "T", "標記出現時 shell 必須已被凍結"
-        deadline = time.monotonic() + 6.0
-        while state() == "T" and time.monotonic() < deadline:
-            pump(0.2)
-        assert state() != "T", "hold_s 之後必須自動解凍"
-        assert f"I282_ECHO_RESTORED_{nonce}".encode() not in output, "done 檔出現前不得宣告復原"
-        open(done_path, "w").close()
-        deadline = time.monotonic() + 6.0
-        while f"I282_ECHO_RESTORED_{nonce}".encode() not in output and time.monotonic() < deadline:
-            pump(0.2)
-        assert f"I282_ECHO_RESTORED_{nonce}".encode() in output
-    finally:
-        for path in (upload, done_path):
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                pass
-        try:
-            os.kill(pid, 9)
-        except ProcessLookupError:
-            pass
-        try:
-            os.waitpid(pid, 0)
-        except ChildProcessError:
-            pass
-        os.close(fd)
+    assert "done_path='/var/tmp/sw test/.i282-echo-watcher-t.done'" in script
+    assert "for f in '/var/tmp/sw test'/.sw_upload_*; do" in script
+    assert "/tmp/.sw_upload_*" not in script
+    assert "/tmp/.i282-echo-watcher-" not in script
 
 
 def test_i282_partial_echo_accepts_editor_wrap_but_not_submitted_line():

@@ -593,6 +593,7 @@ def _changed_upload_temps(before: dict[str, int], after: dict[str, int]) -> list
 
 def _echo_stall_watcher_script(
     *, nonce: str, chunk_size: int = 512, hold_s: int = 3, max_rounds: int = 6,
+    tmp_dir: str = "/tmp",
 ) -> str:
     """在 DUT 上讓互動 shell 的 echo 停在半行：暫存檔每長出兩個 chunk 就凍結一次 shell，
     停機重啟訊號（done 檔）出現後復原。
@@ -614,12 +615,18 @@ def _echo_stall_watcher_script(
         raise ValueError("chunk_size 必須為正數")
     if hold_s <= 0 or max_rounds <= 0:
         raise ValueError("hold_s 與 max_rounds 必須為正數")
+    if not tmp_dir or "\n" in tmp_dir or "\r" in tmp_dir or "\x00" in tmp_dir:
+        raise ValueError("tmp_dir 不得為空或含控制字元")
+    clean_tmp_dir = tmp_dir.rstrip("/") or "/"
+    tmp_prefix = "" if clean_tmp_dir == "/" else clean_tmp_dir
+    done_path_expr = shlex.quote(f"{tmp_prefix}/.i282-echo-watcher-{nonce}.done")
+    upload_glob_expr = "/.sw_upload_*" if not tmp_prefix else f"{shlex.quote(tmp_prefix)}/.sw_upload_*"
     guard_s = hold_s * 3
     return f"""#!/bin/sh
 trap '' TTOU
 shell_pid=$PPID
 [ "$shell_pid" -gt 1 ] || exit 1
-done_path=/tmp/.i282-echo-watcher-{nonce}.done
+done_path={done_path_expr}
 echo_off=
 cleanup() {{
   [ -z "$echo_off" ] || stty echo </dev/tty >/dev/null 2>&1 || :
@@ -629,7 +636,7 @@ cleanup() {{
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 find_new_upload() {{
-  for f in /tmp/.sw_upload_*; do
+  for f in {upload_glob_expr}; do
     [ -f "$f" ] || continue
     is_old=
     for old in "$@"; do [ "$f" = "$old" ] && is_old=1 && break; done
@@ -668,7 +675,7 @@ if [ -n "$first" ]; then
       *" echo "*) stty -echo </dev/tty && echo_off=1 ;;
     esac
     printf '\\nI282_ECHO_OFF_%s_%s\\n' '{nonce}' "$round"
-    for f in /tmp/.sw_upload_*; do
+    for f in {upload_glob_expr}; do
       [ -f "$f" ] || continue
       printf 'I282_PRE_{nonce}_TEMP %s ' "$f"
       size_of "$f"
