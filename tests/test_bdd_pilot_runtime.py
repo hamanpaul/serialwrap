@@ -18,7 +18,7 @@ pytestmark = [pytest.mark.posix_only, pytest.mark.process_rpc]
 def _collection_env():
     """收集子行程使用自己的環境，保留外層 session 的證據檔所有權。"""
     env = dict(os.environ)
-    for name in ("SW_STAGE3_CLI_LOG", "SW_RESOURCE_REPORT"):
+    for name in ("SW_STAGE3_CLI_LOG", "SW_RESOURCE_REPORT", "PYTEST_ADDOPTS"):
         env.pop(name, None)
     return env
 

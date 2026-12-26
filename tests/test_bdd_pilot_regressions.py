@@ -6,6 +6,7 @@ import runpy
 import shlex
 import subprocess
 import sys
+from xml.etree import ElementTree
 
 import pytest
 from packaging.requirements import Requirement
@@ -16,19 +17,25 @@ from tools.bdd_pilot import ROOT
 @pytest.mark.posix_only
 @pytest.mark.process_rpc
 class TestRuntime:
-    def test_optimized_steps_preserve_rejection_checks(self):
+    @pytest.mark.parametrize("outer_options", ["", "-q", "-k optimized_steps_preserve_rejection_checks"],
+                             ids=["none", "quiet", "selector"])
+    def test_optimized_steps_preserve_rejection_checks(self, outer_options, monkeypatch, tmp_path):
+        monkeypatch.setenv("PYTEST_ADDOPTS", outer_options)
         env = dict(os.environ)
-        for name in ("SW_STAGE3_CLI_LOG", "SW_RESOURCE_REPORT"):
+        for name in ("SW_STAGE3_CLI_LOG", "SW_RESOURCE_REPORT", "PYTEST_ADDOPTS"):  # 子行程的選項由這裡決定
             env.pop(name, None)
+        report = tmp_path / "optimized.xml"
         run = subprocess.run(
-            [sys.executable, "-O", "-m", "pytest", "-q",
+            [sys.executable, "-O", "-m", "pytest", "-p", "no:cacheprovider", f"--junitxml={report}",
              "tests/test_bdd_pilot_runtime.py::test_non_pass_runner_verdict_cannot_pass",
              "tests/test_bdd_pilot_runtime.py::test_original_expect_failure_cannot_pass",
              "tests/test_bdd_pilot_runtime.py::test_changed_or_removed_expect_rejected_and_runner_closed"],
-            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=120,
         )
         assert run.returncode == 0, run.stdout + run.stderr
-        assert "6 passed" in run.stdout
+        suite = ElementTree.parse(report).getroot().find("testsuite")
+        counts = {name: int(suite.get(name)) for name in ("tests", "failures", "errors", "skipped")}
+        assert counts == {"tests": 6, "failures": 0, "errors": 0, "skipped": 0}, run.stdout
 
     @pytest.mark.parametrize("collection", ["selectors", "windows_hook"])
     def test_collection_children_leave_parent_evidence_untouched(self, collection, monkeypatch, tmp_path):
