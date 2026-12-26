@@ -15,7 +15,9 @@
 
 - 以 `serialwrap event add --file rule.json` 註冊 `kind:"session_event"` 規則，`pattern:{"kind":"event","value":"transport_stall"}`；離開事件用 `transport_recovered`。沿用既有 handler／逾時／停用機制；重探與 daemon 重啟不重複通知，收到 RX 後才重新武裝。完整格式見 `docs/serialwrap-spec.md` 8.7。
 - `serialwrap event list` 列出規則；`serialwrap event test --selector COM0 --event transport_stall` 只預覽名稱與 selector 符合的規則，不執行 handler。0.5.2 拒絕新增此種類，載入時跳過並記錄規則錯誤；降版前另存規則檔。
-- 只有操作者明確要求才執行 `serialwrap device usb-reset --selector COM0`。Linux 由 PAL 解析 USB 拓樸，release／drain 後切換 authorized 0／1，最多等 30 秒恢復；READY、前景命令、human 使用或共用 USB 須明確 `--force`。先讀取 `affected_sessions`，force 仍不略過關閉確認、FLASHING 與拓樸安全檢查。
+- 通知保存失敗由既有 actor tick 重試，交付成功後才清除待送事件；不新增執行緒。
+- 只有操作者明確要求才執行 `serialwrap device usb-reset --selector COM0`。Linux 由 PAL 解析 USB 拓樸，release／drain 後切換 authorized 0／1，最多等 30 秒恢復；READY、前景命令、human 使用或共用 USB 須明確 `--force`。重置前核對 attach 身分，僅在新列舉世代 attach 後確認恢復；未知身分或 tty 重用會拒絕。無人開啟的 internal primary 不計 human 使用，未知 holder 仍保守拒絕。RPC force 只接受 JSON 布林。先讀取 `affected_sessions`，force 仍不略過關閉確認、FLASHING 與拓樸安全檢查。
+- sudo shell 提示尚未具備再次驗證 session 與裝置身分的受保護入口；T5/T6/T8 相容方案維持 BLOCKED-OWNER。
 - 權限不足回 `USB_RESET_PERMISSION_DENIED`、確切 sudo 命令與結束碼 1，不改變裝置、不提權。只將命令交給操作者判斷，不自行執行 sudo。非 USB、sysfs 不可讀及 Windows 回 `USB_RESET_UNAVAILABLE`；Windows 不做裝置重設。
 - 只有全部受影響 session 回 READY 才是恢復。`USB_RESET_NOT_RECOVERED`／`recovered:false` 仍是失敗，保留 sessions 證據；不重試 USB 重置、不把它改成 PASS。通知不等於重置授權，daemon 也不自動重置或監看 kernel log。
 
