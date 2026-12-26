@@ -561,7 +561,7 @@ impl Parser<'_> {
                 let name_pos = self.pos;
                 let name = self.read_until(')');
                 if self.peek() != Some(')') {
-                    return Err(self.error("missing ), unterminated name reference", Some(open)));
+                    return Err(self.error("missing ), unterminated name", Some(name_pos)));
                 }
                 self.pos += 1;
                 let Some(index) = self.group_names.get(&name).copied() else {
@@ -600,24 +600,35 @@ impl Parser<'_> {
         let group_pos = self.pos;
         let group_text = self.read_until(')');
         if self.peek() != Some(')') {
-            return Err(self.error("missing ), unterminated name reference", Some(open)));
+            return Err(self.error("missing ), unterminated name", Some(group_pos)));
         }
         self.pos += 1;
         let group = if !group_text.is_empty() && group_text.chars().all(|c| c.is_ascii_digit()) {
             let index = group_text.parse::<usize>().unwrap_or(usize::MAX);
             if index == 0 {
-                return Err(self.error("bad group number", Some(self.pos)));
+                return Err(self.error("bad group number", Some(group_pos)));
             }
             self.group_ref_positions.entry(index).or_insert(group_pos);
             index
         } else if let Some(index) = self.group_names.get(&group_text).copied() {
             index
         } else {
+            if !valid_group_name(&group_text) {
+                return Err(self.error(
+                    &format!("bad character in group name {}", python_repr(&group_text)),
+                    Some(group_pos),
+                ));
+            }
             return Err(self.error(
                 &format!("unknown group name {}", python_repr(&group_text)),
                 Some(group_pos),
             ));
         };
+        if self.lookbehind_groups.is_some()
+            && (self.open_groups.contains(&group) || group >= self.group_widths.len())
+        {
+            return Err(self.error("cannot refer to an open group", Some(self.pos)));
+        }
         if self.lookbehind_groups.is_some_and(|limit| group > limit) {
             return Err(self.error(
                 "cannot refer to group defined in the same lookbehind subpattern",
@@ -975,7 +986,10 @@ impl Parser<'_> {
         if (0xd800..=0xdfff).contains(&value) {
             return Err(CompileError::Untranslatable("surrogate".to_string()));
         }
-        char::from_u32(value).ok_or_else(|| self.error("bad escape \\U", Some(slash)))
+        char::from_u32(value).ok_or_else(|| {
+            let escape: String = self.chars[slash..self.pos].iter().collect();
+            self.error(&format!("bad escape {escape}"), Some(slash))
+        })
     }
 
     fn parse_named_character(&mut self, slash: usize) -> Result<char, CompileError> {
@@ -983,11 +997,15 @@ impl Parser<'_> {
             return Err(self.error("missing { in character name", Some(slash)));
         }
         self.pos += 1;
+        let name_pos = self.pos;
         let name = self.read_until('}');
         if self.peek() != Some('}') {
             return Err(self.error("missing } in character name", Some(slash)));
         }
         self.pos += 1;
+        if name.is_empty() {
+            return Err(self.error("missing character name", Some(name_pos)));
+        }
         super::unicode_tables::unicode_name(&name).ok_or_else(|| {
             self.error(
                 &format!("undefined character name {}", python_repr(&name)),
