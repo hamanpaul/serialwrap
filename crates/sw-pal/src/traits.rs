@@ -472,6 +472,10 @@ pub trait FsRead: Send + Sync {
 }
 
 pub trait Clock: Send + Sync {
+    /// C5 測試觀察等待參數；正式版不含此入口。
+    #[cfg(feature = "test-fakes")]
+    fn observe_idle_wait(&self, _name: &'static str, _timeout: Option<Duration>) {}
+
     fn mono_ns(&self) -> u64;
     fn sleep(&self, d: Duration);
     /// 等到單調時鐘期限或取消；回 `true` 表示期限已到，`false` 表示取消。

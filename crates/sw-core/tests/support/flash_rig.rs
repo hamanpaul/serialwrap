@@ -196,6 +196,7 @@ struct MasterState {
     write_attempts: u64,
     closed: bool,
     last_flasher: Vec<u8>,
+    waits: VecDeque<Option<Duration>>,
 }
 
 #[derive(Default)]
@@ -355,6 +356,8 @@ impl ConsoleIo for RigMaster {
     }
 
     fn wait_readable(&mut self, timeout: Option<Duration>) -> PalResult<Readiness> {
+        lock(&self.sh.st).waits.push_back(timeout);
+        self.sh.cv.notify_all();
         let mut none: [u8; 0] = [];
         match self.wait(timeout, false, &mut none)? {
             Err(r) => Ok(r),
@@ -1266,6 +1269,19 @@ impl FlashRig {
 
     pub fn endpoint(&self) -> EndpointRef<'_> {
         EndpointRef(lock(&self.s().endpoint))
+    }
+
+    /// C5：等待端點實際呼叫 wait_readable，逾時僅作失敗保護。
+    pub fn next_endpoint_wait(&self) -> Option<Duration> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let master = self.master();
+        let mut st = lock(&master.st);
+        loop {
+            if let Some(timeout) = st.waits.pop_front() { return timeout; }
+            let (next, timeout) = master.cv.wait_timeout(st, deadline.saturating_duration_since(Instant::now())).unwrap();
+            st = next;
+            assert!(!timeout.timed_out(), "端點未進入等待");
+        }
     }
 
     pub fn endpoint_started(&self) -> bool {

@@ -1,0 +1,120 @@
+//! C5 第一段 I2～I8：由實際等待點回報參數，再送事件；不以 sleep 猜測停放。
+#![cfg(feature = "test-fakes")]
+mod support;
+mod common;
+#[path = "common/matcher_ctx.rs"]
+mod matcher_ctx;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use sw_core::custody::{ActorId, ReaperCallback, ReaperCmd, ReaperThread};
+use sw_core::drain::WorkerStoppedReceipt;
+use sw_core::mailbox::{control_channel_unbounded, ControlEvent, ControlSender};
+use sw_core::event_engine::matcher::MatcherWorker;
+use sw_pal::traits::WatcherEvent;
+
+const GUARD: Duration = Duration::from_secs(30);
+const LATENCY: Duration = Duration::from_millis(50);
+
+fn recv<T>(rx: &Receiver<T>) -> T { rx.recv_timeout(GUARD).expect("明確事件未到達") }
+
+#[test]
+fn i2_i4_manager_waits_without_periodic_timeout() {
+    let rig = support::ManagerRig::templates_only();
+    let waits = rig.clock.subscribe_idle_waits();
+    assert_eq!(recv(&waits), ("session-manager", None));
+}
+
+#[test]
+fn i5_manager_watcher_delta_wakes_within_50ms() {
+    let rig = support::ManagerRig::templates_only();
+    let waits = rig.clock.subscribe_idle_waits();
+    recv(&waits);
+    let (tx, ack) = bounded(1);
+    let t = Instant::now();
+    rig.mgr.watcher_sender().send(WatcherEvent::Delta {
+        added: vec![], removed: vec![], snapshot: vec![], ack: Some(tx),
+    }).unwrap();
+    assert!(recv(&ack));
+    assert!(t.elapsed() <= LATENCY);
+}
+
+struct ReaperEvents { waits: Sender<Option<Duration>>, commands: Sender<()> }
+impl ReaperCallback for ReaperEvents {
+    fn observe_idle_wait(&self, timeout: Option<Duration>) { self.waits.send(timeout).unwrap(); }
+    fn handle_cmd(&self, _: ReaperCmd, _: &ControlSender) -> usize { self.commands.send(()).unwrap(); 0 }
+    fn handle_worker_stopped(&self, _: WorkerStoppedReceipt) {}
+}
+
+#[test]
+fn i2_i4_i5_i6_reaper_wait_command_receipt_and_stop() {
+    let (cmd, commands) = unbounded();
+    let (events, event_rx) = control_channel_unbounded();
+    let (wait_tx, waits) = unbounded();
+    let (handled, done) = unbounded();
+    let mut reaper = ReaperThread::start(commands, event_rx, events.clone(), Arc::new(ReaperEvents {
+        waits: wait_tx, commands: handled,
+    }));
+    assert_eq!(recv(&waits), None, "I2／I4：回收者不得輪詢");
+    let t = Instant::now();
+    cmd.send(ReaperCmd::ActorExited { actor: ActorId::allocate() }).unwrap();
+    recv(&done);
+    assert!(t.elapsed() <= LATENCY, "I5：命令喚醒過慢");
+    recv(&waits);
+    let (reply, ack) = bounded(1);
+    let expired = Arc::new(AtomicBool::new(false));
+    let t = Instant::now();
+    events.send(ControlEvent::DrainDataBarrier { epoch: 1, rx_seq: 1, reply, expired: expired.clone() }).unwrap();
+    assert_eq!(ack.recv_timeout(GUARD), Err(crossbeam_channel::RecvTimeoutError::Disconnected));
+    assert!(expired.load(Ordering::Acquire));
+    assert!(t.elapsed() <= LATENCY, "I5：收件喚醒過慢");
+    recv(&waits);
+    let (stopped, stopped_rx) = bounded(1);
+    let t = Instant::now();
+    let worker = std::thread::spawn(move || { reaper.stop(); stopped.send(()).unwrap(); });
+    recv(&stopped_rx);
+    assert!(t.elapsed() <= LATENCY, "I6：停止不得等保底");
+    worker.join().unwrap();
+}
+
+#[test]
+fn i2_i4_i5_i6_i7_matcher_empty_rules_add_feed_and_stop() {
+    let ctx = matcher_ctx::RecordingMatcherCtx::new();
+    let waits = ctx.observe_waits();
+    let worker = MatcherWorker::start(vec![], ctx.clone(), 8).unwrap();
+    assert_eq!(recv(&waits), None, "I2／I4／I7：無規則時不可輪詢");
+    worker.replace_rules(vec![matcher_ctx::rule_contains("x", &["ALL"])]).unwrap();
+    let t = Instant::now();
+    worker.feed_line("COM0", "x".into(), 1);
+    recv(&waits); // 回到等待必定已完成此行的求值。
+    assert_eq!(ctx.fires().len(), 1);
+    assert!(t.elapsed() <= LATENCY, "I5：收行喚醒過慢");
+    let (stopped, done) = bounded(1);
+    let t = Instant::now();
+    let thread = std::thread::spawn(move || { worker.stop(); stopped.send(()).unwrap(); });
+    recv(&done);
+    assert!(t.elapsed() <= LATENCY, "I6：停止不得等保底");
+    thread.join().unwrap();
+}
+
+#[test]
+fn i2_i4_i5_i6_endpoint_waits_for_io_or_shutdown() {
+    let rig = Arc::new(support::flash_rig::FlashRig::posix_fake());
+    assert_eq!(rig.next_endpoint_wait(), None, "I2／I4：端點不得輪詢");
+    let (stopped, done) = bounded(1);
+    let owned = rig.clone();
+    let t = Instant::now();
+    let thread = std::thread::spawn(move || { stopped.send(owned.stop_endpoint()).unwrap(); });
+    assert!(recv(&done).joined);
+    assert!(t.elapsed() <= LATENCY, "I5／I6：端點停止不得等保底");
+    thread.join().unwrap();
+}
+
+#[test]
+fn i8_windows_endpoint_remains_absent() {
+    let rig = support::flash_rig::FlashRig::windows_fake();
+    assert!(!rig.endpoint_started());
+    assert_eq!(rig.pty_creates(), 0);
+}

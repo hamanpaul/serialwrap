@@ -205,6 +205,9 @@ pub fn apply_profile(rule: &Rule, com_profile: Option<&str>) -> bool {
 
 pub trait MatcherContext: Send + Sync {
     fn active_cmd_id(&self, com: &str) -> Option<String>;
+    /// C5：只觀察等待參數，不改變等待條件。
+    #[cfg(feature = "test-fakes")]
+    fn observe_idle_wait(&self, _timeout: Option<Duration>) {}
     fn com_profile(&self, com: &str) -> Option<String>;
     fn now_ms(&self) -> i64;
     fn emit_fire(&self, fire: MatcherFire);
@@ -291,6 +294,8 @@ impl Shared {
                                 .pending(move || me.queue.try_lock().map_or(true, |q| !q.is_empty())),
                         )
                     };
+                    #[cfg(feature = "test-fakes")]
+                    self.ctx.observe_idle_wait(Some(WORKER_POLL));
                     q = self
                         .ready
                         .wait_timeout(q, WORKER_POLL)

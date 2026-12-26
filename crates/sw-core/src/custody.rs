@@ -1232,6 +1232,10 @@ impl Deliverer {
 
 /// 回收者命令與事件回呼介面。
 pub trait ReaperCallback: Send + Sync + 'static {
+    /// C5：只觀察等待參數，不改變等待條件。
+    #[cfg(feature = "test-fakes")]
+    fn observe_idle_wait(&self, _timeout: Option<Duration>) {}
+
     /// 執行命令並回報本次啟動、預期送回的 `WorkerStopped` 數量。
     fn handle_cmd(&self, cmd: ReaperCmd, event_tx: &ControlSender) -> usize;
     fn handle_worker_stopped(&self, receipt: WorkerStoppedReceipt);
@@ -1317,6 +1321,8 @@ impl ReaperThread {
                             Err(_) => {}
                         }
                     }
+                    #[cfg(feature = "test-fakes")]
+                    callback.observe_idle_wait(Some(Duration::from_millis(50)));
                     crossbeam_channel::select! {
                         recv(wake_rx) -> _ => {}
                         recv(reaper_cmd_rx) -> msg => {

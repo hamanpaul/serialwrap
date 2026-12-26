@@ -12,6 +12,7 @@ pub struct FakeClock {
     pub wall_us: AtomicI64,
     pub local_offset_s: AtomicI32,
     pub sleeps: Arc<Mutex<Vec<Duration>>>,
+    idle_waits: Mutex<(std::collections::HashMap<&'static str, Option<Duration>>, Vec<crossbeam_channel::Sender<(&'static str, Option<Duration>)>>)>,
     is_threaded: bool,
     wait_mutex: Mutex<()>,
     cond: Condvar,
@@ -29,6 +30,7 @@ impl Default for FakeClock {
             wall_us: AtomicI64::new(0),
             local_offset_s: AtomicI32::new(0),
             sleeps: Arc::new(Mutex::new(Vec::new())),
+            idle_waits: Mutex::new(Default::default()),
             is_threaded: false,
             wait_mutex: Mutex::new(()),
             cond: Condvar::new(),
@@ -85,6 +87,17 @@ impl FakeClock {
     }
 
     /// 是否只由測試推進（`at` 建立）；否則等待者會自行推進時鐘。
+    /// C5：訂閱等待參數與最近一次等待，測試不靠 sleep 猜執行緒是否已停放。
+    pub fn subscribe_idle_waits(&self) -> crossbeam_channel::Receiver<(&'static str, Option<Duration>)> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut state = self.idle_waits.lock().unwrap();
+        for (&name, &timeout) in &state.0 {
+            tx.send((name, timeout)).unwrap();
+        }
+        state.1.push(tx);
+        rx
+    }
+
     pub fn is_threaded(&self) -> bool {
         self.is_threaded
     }
@@ -101,6 +114,7 @@ impl FakeClock {
             wall_us: AtomicI64::new(wall_unix_us),
             local_offset_s: AtomicI32::new(0),
             sleeps: Arc::new(Mutex::new(Vec::new())),
+            idle_waits: Mutex::new(Default::default()),
             is_threaded: true,
             wait_mutex: Mutex::new(()),
             cond: Condvar::new(),
@@ -191,6 +205,12 @@ impl FakeClock {
 }
 
 impl Clock for FakeClock {
+    fn observe_idle_wait(&self, name: &'static str, timeout: Option<Duration>) {
+        let mut state = self.idle_waits.lock().unwrap();
+        state.0.insert(name, timeout);
+        state.1.retain(|tx| tx.send((name, timeout)).is_ok());
+    }
+
     fn wall_unix_us(&self) -> i64 {
         self.wall_us.load(Ordering::SeqCst)
     }

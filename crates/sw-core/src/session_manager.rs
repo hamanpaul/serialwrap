@@ -8948,6 +8948,8 @@ impl SessionManager {
                                 .pending(move || !watcher.is_empty() || !note.is_empty()),
                         )
                     };
+                    #[cfg(feature = "test-fakes")]
+                    shared.clock.observe_idle_wait("session-manager", Some(PUMP_POLL));
                     let ready = sel.ready_timeout(PUMP_POLL);
                     #[cfg(feature = "test-fakes")]
                     drop(settle_park);
