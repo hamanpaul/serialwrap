@@ -9746,6 +9746,7 @@ fn wp510_rpc_failed_close_keeps_placeholder_drain_stalled() {
         j(&attached)
     );
     assert_eq!(dev.close_count(), 1, "晚到 handle 必須恰好嘗試關閉一次");
+    assert!(!release_reply_follows_drain(&backend, &dev), "close 失敗、handle 仍開著時，不得判為已排空");
     assert!(dev.is_open(), "closed:false 回條表示 handle 仍開啟");
     assert_eq!(dev.open_count(), 1, "首次交接只開埠一次");
 
@@ -15298,4 +15299,6 @@ fn coverage_release_rejects_early_reply_with_delayed_forwarding() {
 fn release_reply_follows_drain(backend: &Wp510BlockingOpenBackend, dev: &FakeDevice) -> bool {
     *backend.gate.0.lock().unwrap_or_else(|e| e.into_inner())
         && dev.open_count() == 1 && dev.close_count() == 1
+        // 只呼叫過 close 不算：close 可能失敗，或已計數但 handle 還開著。
+        && !dev.is_open()
 }

@@ -335,14 +335,19 @@ fn run_console_input_flood_probe_with(
         // 必須在產生器與控制負載結束前取樣；結束後排空的資料不能證明競爭期間有進展。
         let flood_tx_bytes = count_flood_payload_bytes(&rig.dev.tx_since(tx_before_flood));
         stop.store(true, Ordering::Relaxed);
+        if delivery == FloodDelivery::HoldUntilLoadStops {
+            // 負對照：負載一停就放行，而且等 UART 真的收到才往下走。取樣若被移到停止之後，這裡必定讀到正值而轉紅。
+            rig.dev.release_pause();
+            let deadline = Instant::now() + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+            while count_flood_payload_bytes(&rig.dev.tx_since(tx_before_flood)) == 0 {
+                assert!(Instant::now() < deadline, "負對照放行後 UART 必須收到 payload");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         flood.join().unwrap();
         if let Some(controls) = keep_controls { controls.join().unwrap(); }
         flood_tx_bytes
     });
-    if delivery == FloodDelivery::HoldUntilLoadStops {
-        rig.dev.release_pause();
-        rig.settle("負對照只在負載結束後送出 TX");
-    }
 
     let entries = probe.entries("Request");
     let flood_entries = &entries[req_before.min(entries.len())..];
