@@ -52,11 +52,22 @@ impl SessionManager {
             .get(sid)
             .map(|e| e.profile.clone())
     }
+    /// L8 測試同步點：確認指定數量的請求已取得 ticket，不以經過時間推測到達順序。
+    #[cfg(feature = "test-fakes")]
+    pub fn wait_reload_requests_for_test(&self, expected: u64) {
+        let queue = lock(&self.shared.reload_queue);
+        let (queue, timeout) = self.shared.reload_cv.wait_timeout_while(
+            queue, Duration::from_secs(30), |q| q.0 < expected,
+        ).unwrap_or_else(|e| e.into_inner());
+        assert!(!timeout.timed_out() && queue.0 >= expected, "reload 請求尚未到達");
+    }
     pub fn reload_profiles(&self) -> PyDict {
         let shared = &self.shared;
         let mut queue = lock(&shared.reload_queue);
         let ticket = queue.0;
         queue.0 += 1;
+        #[cfg(feature = "test-fakes")]
+        shared.reload_cv.notify_all();
         while queue.1 != ticket {
             queue = shared
                 .reload_cv

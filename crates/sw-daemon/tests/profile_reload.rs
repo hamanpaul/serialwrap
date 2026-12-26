@@ -626,3 +626,233 @@ fn l6_two_new_targets_cannot_declare_aliases_of_the_same_unowned_device() {
     assert!(r.mgr.list_sessions().is_empty());
     assert_eq!(device.open_count(), 0);
 }
+
+
+/// V053-4b3c7eb-1，L3／L4：先 reload 再收回 RELEASED，不能先嘗試後端已拒絕的舊 UART。
+#[test]
+fn l4_manual_attach_uses_new_uart_before_first_open() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use sw_pal::traits::*;
+    struct RejectOld {
+        serial: Arc<sw_pal::fakes::serial::FakeSerialBackend>,
+        reject: AtomicBool,
+        attempts: Mutex<Vec<u32>>,
+    }
+    impl SerialBackend for RejectOld {
+        fn open_exclusive(&self, dev: &DevicePath, cfg: &SerialConfig) -> Result<Box<dyn SerialHandle>, OpenError> {
+            self.attempts.lock().unwrap().push(cfg.baud);
+            if self.reject.load(Ordering::SeqCst) && cfg.baud != 57600 {
+                return Err(OpenError::Other(PalError::plain(PalErrorKind::Io, "舊 UART 已不適用")));
+            }
+            self.serial.open_exclusive(dev, cfg)
+        }
+    }
+    let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
+    let dev = serial.add_device(REAL_A);
+    install_shell_replies(&dev);
+    let backend = Arc::new(RejectOld { serial, reject: AtomicBool::new(false), attempts: Mutex::new(Vec::new()) });
+    let initial = yaml(10, "").replace(&target_line("COM1", BY_ID_B), "");
+    let r = ServiceRig::build_with_serial_backend(RigSpec {
+        yaml: initial.clone(), devices: vec![(BY_ID_A.into(), REAL_A.into())],
+        explicit_target_count: 1, allowlist: None, wait_ready: vec!["COM0".into()],
+    }, Some(backend.clone()));
+    let source = Arc::new(Source(Mutex::new(initial)));
+    r.mgr.set_profile_source(source.clone(), source.read().unwrap());
+    assert_ok(&r.call("device.release", r#"{"selector":"COM0"}"#));
+    let released = r.session("COM0").unwrap();
+
+    *source.0.lock().unwrap() = yaml(25, "").replace(&target_line("COM1", BY_ID_B), "")
+        .replace("    timeout_s: 25", "    timeout_s: 25\n    uart: {baud: 57600}");
+    backend.reject.store(true, Ordering::SeqCst);
+    backend.attempts.lock().unwrap().clear();
+    assert_ok(&reload(&r));
+    assert_eq!(r.session("COM0").unwrap(), released);
+    assert!(backend.attempts.lock().unwrap().is_empty());
+    assert_ok(&r.call("device.attach", r#"{"selector":"COM0"}"#));
+    r.settle();
+    assert_eq!(*backend.attempts.lock().unwrap(), vec![57600]);
+    assert_eq!(r.mgr.profile_for_test("t:COM0").unwrap().template.timeout_s, 25.0);
+}
+
+fn empty_rig() -> (ServiceRig, Arc<Source>) {
+    let r = ServiceRig::build(RigSpec {
+        yaml: "profiles: {}\n".into(), devices: Vec::new(), explicit_target_count: 0,
+        allowlist: None, wait_ready: Vec::new(),
+    });
+    let source = Arc::new(Source(Mutex::new("profiles: {}\n".into())));
+    let mut initial = source.read().unwrap();
+    initial.load.templates.clear();
+    r.mgr.set_profile_source(source.clone(), initial);
+    (r, source)
+}
+
+/// V053-4b3c7eb-2，L6：預配與 reload 都在 ownership 鎖判定，預配保留到裝置繼續偵測。
+#[test]
+fn l6_reload_cannot_take_pending_dynamic_com() {
+    let (r, source) = empty_rig();
+    let snapshot = vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
+    })];
+    *source.0.lock().unwrap() = yaml(10, "").split("targets:").next().unwrap().into();
+    r.mgr.set_profile_source(source.clone(), source.read().unwrap());
+    r.mgr.prepare_dynamic_rank_devices(&snapshot);
+    assert_eq!(r.mgr.com_for_by_id(BY_ID_A).as_deref(), Some("COM0"));
+    let before = generation(&r);
+    *source.0.lock().unwrap() = yaml(10, "").replace(BY_ID_A, BY_ID_C);
+    let reply = reload(&r);
+    assert_eq!(reply.get("error_code").and_then(PyValue::as_str), Some("PROFILE_RELOAD_CONFLICT"), "{reply:?}");
+    assert_eq!(generation(&r), before);
+    assert!(r.mgr.list_sessions().is_empty());
+    assert_eq!(r.mgr.com_for_by_id(BY_ID_A).as_deref(), Some("COM0"));
+    r.mgr.update_devices(&snapshot);
+    r.settle();
+    let rows = r.mgr.list_sessions();
+    assert_eq!(rows.iter().filter(|s| s.get("com").and_then(PyValue::as_str) == Some("COM0")).count(), 1);
+}
+
+/// V053-4b3c7eb-3，L1：同一份具名序列設定走正式啟動快照與 reload 讀取器。
+#[test]
+fn l1_named_profile_sequence_roundtrips_startup_and_reload() {
+    let text = "profiles: [{name: t, platform: passthrough}]\ntargets: [{com: COM0, profile: t, device_by_id: /fake/A}]\n";
+    let fs = TextFs(text.into());
+    let initial = sw_core::profile_catalog::read_initial_candidate("/profiles", &fs, &|_| Ok(42)).unwrap();
+    let candidate = sw_core::profile_catalog::read_candidate("/profiles", &fs, &|_| Ok(42)).unwrap();
+    assert_eq!(candidate.load.templates, initial.load.templates);
+    assert_eq!(candidate.load.profiles, initial.load.profiles);
+    assert_eq!(candidate.refs, initial.refs);
+}
+
+/// V053-4b3c7eb-4，L5：裝置已掃到、沒有 template 時，reload 不開埠但明確 attach 立即可用。
+#[test]
+fn l5_new_online_target_attaches_before_next_device_event() {
+    let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
+    let dev = serial.add_device(REAL_A);
+    install_shell_replies(&dev);
+    let r = ServiceRig::build_with_serial_backend(RigSpec {
+        yaml: "profiles: {}\n".into(), devices: Vec::new(), explicit_target_count: 0,
+        allowlist: None, wait_ready: Vec::new(),
+    }, Some(serial));
+    let source = Arc::new(Source(Mutex::new("profiles: {}\n".into())));
+    let mut initial = source.read().unwrap();
+    initial.load.templates.clear();
+    r.mgr.set_profile_source(source.clone(), initial);
+    r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+        by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
+    })]);
+    r.settle();
+    assert!(r.mgr.list_sessions().is_empty());
+    *source.0.lock().unwrap() = yaml(10, "").replace(&target_line("COM1", BY_ID_B), "");
+    assert_ok(&reload(&r));
+    r.settle();
+    assert_eq!(dev.open_attempts(), 0);
+    assert_eq!(r.session("COM0").unwrap().get("state").and_then(PyValue::as_str), Some("DETACHED"));
+    assert_ok(&r.call("session.attach", r#"{"selector":"COM0"}"#));
+    r.settle();
+    assert_eq!(dev.open_count(), 1);
+}
+
+/// V053-4b3c7eb-5，L5／L6：首次 attach 前，session.list 與 alias.list 必須同時可見 YAML alias。
+#[test]
+fn l5_new_target_alias_is_registered_atomically() {
+    let (r, source) = rig();
+    let aliases_before = r.call("alias.list", "{}");
+    *source.0.lock().unwrap() = yaml(10, &target_line("COM0", BY_ID_C).replace("}", ", alias: scope-c}"));
+    assert_eq!(reload(&r).get("ok"), Some(&PyValue::Bool(false)));
+    assert_eq!(r.call("alias.list", "{}"), aliases_before);
+    *source.0.lock().unwrap() = yaml(10, &target_line("COM2", BY_ID_C).replace("}", ", alias: scope-c}"));
+    assert_ok(&reload(&r));
+    let rows = r.mgr.list_sessions();
+    assert!(rows.iter().any(|s| s.get("alias").and_then(PyValue::as_str) == Some("scope-c")));
+    let aliases = r.call("alias.list", "{}");
+    let found = aliases.get("aliases").and_then(PyValue::as_array).unwrap().iter()
+        .any(|v| matches!(v, PyValue::Dict(d) if d.get("alias").and_then(PyValue::as_str) == Some("scope-c")
+            && d.get("effective") == Some(&PyValue::Bool(true))));
+    assert!(found, "{aliases:?}");
+}
+
+/// V053-4b3c7eb-6，L7：告警仍只計 explicit target，但必須來自回應使用的目前 catalog。
+#[test]
+fn l7_status_warning_tracks_current_catalog_targets() {
+    let (r, source) = empty_rig();
+    assert!(format!("{:?}", r.call("health.status", "{}")).contains("no_profiles_loaded"));
+    *source.0.lock().unwrap() = yaml(10, "").split("targets:").next().unwrap().into();
+    assert_ok(&reload(&r));
+    assert!(format!("{:?}", r.call("health.status", "{}")).contains("no_profiles_loaded"));
+    *source.0.lock().unwrap() = yaml(10, "");
+    assert_ok(&reload(&r));
+    let status = r.call("health.status", "{}");
+    assert!(!format!("{status:?}").contains("no_profiles_loaded"), "{status:?}");
+    assert_eq!(status.get("profile_generation"), Some(&PyValue::from(3i64)));
+}
+
+/// V053-4b3c7eb-7，L4：clear 後仍為 fallback；延後 RX 的 self-test 建議使用新 catalog。
+#[test]
+fn l4_fallback_self_test_uses_new_templates_after_clear() {
+    let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
+    let dev = serial.add_device(REAL_A);
+    let initial = "profiles:\n  fallback:\n    platform: passthrough\n    prompt_regex: '$^'\n    login_regex: '$^'\n    password_regex: '$^'\n    ready_probe: ''\n";
+    let r = ServiceRig::build_with_serial_backend(RigSpec {
+        yaml: initial.into(), devices: vec![(BY_ID_A.into(), REAL_A.into())],
+        explicit_target_count: 0, allowlist: None, wait_ready: Vec::new(),
+    }, Some(serial));
+    r.wait_state("COM0", "ATTACHED");
+    let source = Arc::new(Source(Mutex::new(initial.into())));
+    r.mgr.set_profile_source(source.clone(), source.read().unwrap());
+    *source.0.lock().unwrap() = format!("{initial}  board-v2:\n    platform: shell\n    prompt_regex: 'board-v2>'\n");
+    assert_ok(&reload(&r));
+    assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
+    r.settle();
+    assert_eq!(r.session("COM0").unwrap().get("profile_source").and_then(PyValue::as_str), Some("fallback"));
+    dev.push_rx(b"\r\nboard-v2>");
+    r.settle();
+    let result = r.call("session.self_test", r#"{"selector":"COM0"}"#);
+    assert_eq!(result.get("suggested_profile").and_then(PyValue::as_str), Some("board-v2"), "{result:?}");
+}
+
+/// V053-4b3c7eb-8，L8：第一個 reader 停在舊內容；第二個請求必須依序讀到新內容。
+#[test]
+fn l8_concurrent_reload_preserves_second_contents_and_digest() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    struct OrderedSource {
+        reads: AtomicUsize,
+        entered: crossbeam_channel::Sender<usize>,
+        resume: crossbeam_channel::Receiver<()>,
+    }
+    impl ProfileSource for OrderedSource {
+        fn read(&self) -> Result<ProfileCandidate, ReloadError> {
+            let n = self.reads.fetch_add(1, Ordering::SeqCst);
+            self.entered.send(n).unwrap();
+            if n == 0 {
+                self.resume.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            Source(Mutex::new(yaml(if n == 0 { 21 } else { 37 }, ""))).read()
+        }
+    }
+    let (r, original) = rig();
+    let (entered, at_read) = crossbeam_channel::unbounded();
+    let (resume, resume_rx) = crossbeam_channel::bounded(1);
+    let source = Arc::new(OrderedSource { reads: AtomicUsize::new(0), entered, resume: resume_rx });
+    r.mgr.set_profile_source(source, original.read().unwrap());
+    let mgr = r.mgr.clone();
+    let first = std::thread::spawn(move || mgr.reload_profiles());
+    assert_eq!(at_read.recv_timeout(Duration::from_secs(30)).unwrap(), 0);
+    let mgr = r.mgr.clone();
+    let (started, requested) = crossbeam_channel::bounded(1);
+    let second = std::thread::spawn(move || {
+        started.send(()).unwrap();
+        mgr.reload_profiles()
+    });
+    requested.recv_timeout(Duration::from_secs(30)).unwrap();
+    // 等到第二個執行緒停在 queue 或 source；逾時只作失敗安全網。
+    r.mgr.wait_reload_requests_for_test(2);
+    assert!(at_read.try_recv().is_err(), "第二個 reader 不得越過第一個請求");
+    resume.send(()).unwrap();
+    assert_ok(&first.join().unwrap());
+    assert_eq!(at_read.recv_timeout(Duration::from_secs(30)).unwrap(), 1);
+    assert_ok(&second.join().unwrap());
+    let final_catalog = r.mgr.profile_catalog();
+    assert_eq!(final_catalog.generation, 3);
+    assert_eq!(final_catalog.load.templates[0].timeout_s, 37.0);
+    assert_eq!(final_catalog.refs[0].digest, sw_proto::digest::sha256_hex(yaml(37, "").as_bytes()));
+}
