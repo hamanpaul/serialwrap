@@ -134,7 +134,7 @@ fn gap_daemon_cmd_client_crash_restart_start_env_and_locate_fallback() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        joined_calls.contains(&pw_home.join("OPI.env").display().to_string()),
+        joined_calls.contains(&format!("{}/OPI.env", pw_home.display())),
         "應經由 EnvHome::current_user_home 展開 ~/OPI.env：{joined_calls}"
     );
 

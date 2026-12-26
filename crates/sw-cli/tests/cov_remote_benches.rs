@@ -456,7 +456,7 @@ fn run_remote_validates_flags_local_range_endpoint_and_catches_panic() {
 fn open_tunnel_covers_probe_timeout_non_loopback_bind_interrupt_and_cleanup_failures() {
     // 1) probe timeout (rc == -1 → 124) 與 run_merged Err → 清理並回報錯誤
     let t_to = TestEnv::posix().with_tunnel_ready();
-    let cm = t_to.run_dir().join("remote/cm-7801").display().to_string();
+    let cm = t_to.run_dir().join("remote").join("cm-7801").display().to_string();
     let cm_opt = format!("ControlPath={cm}");
     let t_to = t_to
         .with_command_merged(
@@ -470,7 +470,7 @@ fn open_tunnel_covers_probe_timeout_non_loopback_bind_interrupt_and_cleanup_fail
 
     // 2) control_master=true 時 ss 回 0.0.0.0:7802 → REMOTE_BIND_UNVERIFIED 並觸發 cleanup_spawn
     let t_pub = TestEnv::posix().with_tunnel_ready();
-    let cm2 = t_pub.run_dir().join("remote/cm-7802").display().to_string();
+    let cm2 = t_pub.run_dir().join("remote").join("cm-7802").display().to_string();
     let cm2_opt = format!("ControlPath={cm2}");
     let t_pub = t_pub
         .with_command_merged(
@@ -498,7 +498,7 @@ fn open_tunnel_covers_probe_timeout_non_loopback_bind_interrupt_and_cleanup_fail
 
     // 3) run_merged 回 PAL Err → INTERNAL_ERROR
     let t_pe = TestEnv::posix().with_tunnel_ready();
-    let cm3 = t_pe.run_dir().join("remote/cm-7803").display().to_string();
+    let cm3 = t_pe.run_dir().join("remote").join("cm-7803").display().to_string();
     let cm3_opt = format!("ControlPath={cm3}");
     let t_pe = t_pe.with_command_err(
         &["ssh", "-O", "check", "-o", &cm3_opt, "tester@relay.example"],

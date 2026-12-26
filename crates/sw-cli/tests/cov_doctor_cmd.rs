@@ -381,7 +381,7 @@ fn doctor_covers_wal_types_python_errors_other_installs_wsl_devices_and_profile_
     assert_eq!(s(py5, "detail"), "not-a-semver");
 
     let t6 = TestEnv::posix();
-    let rt_path = t6.bundle_dir().join("py/bin/python3").display().to_string();
+    let rt_path = t6.bundle_dir().join("py").join("bin").join("python3").display().to_string();
     let t6 = t6
         .with_command(
             &[

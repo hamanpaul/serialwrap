@@ -539,7 +539,8 @@ fn daemon_env_loading_covers_empty_override_windows_parser_read_fault_and_posix_
     let tp_err = TestEnv::posix();
     let opi = tp_err.home().join("OPI.env");
     tp_err.write_file(&opi, b"A=1\n");
-    let opi_s = opi.display().to_string();
+    // `~/` 以 POSIX 規則展開（`/` 相接），Windows 主機上也一樣。
+    let opi_s = format!("{}/OPI.env", tp_err.home().display());
     let bash_argv = [
         "bash",
         "-lc",
@@ -556,7 +557,7 @@ fn daemon_env_loading_covers_empty_override_windows_parser_read_fault_and_posix_
     let tp_rc = TestEnv::posix();
     let opi2 = tp_rc.home().join("OPI.env");
     tp_rc.write_file(&opi2, b"A=1\n");
-    let opi2_s = opi2.display().to_string();
+    let opi2_s = format!("{}/OPI.env", tp_rc.home().display());
     let tp_rc = tp_rc.with_command_raw(
         &[
             "bash",
