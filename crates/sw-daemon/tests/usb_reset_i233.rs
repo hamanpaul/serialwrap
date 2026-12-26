@@ -74,3 +74,37 @@ fn t7_unavailable_usb_is_non_success_without_write() {
     assert_eq!(result.get("error_code"), Some(&PyValue::from("USB_RESET_UNAVAILABLE")));
     assert_eq!(writes.load(Ordering::SeqCst), 0);
 }
+
+/// T6：JSON 型別錯誤不可啟用 force；拒絕發生在任何 release 或寫入之前。
+#[test]
+fn t6_force_requires_json_boolean() {
+    let r = ServiceRig::ready_shell();
+    let writes = install(&r, false, true);
+    let before = r.side_effect_fingerprint();
+    for value in [r#""false""#, r#""true""#, "1", "null", "[]", "{}"] {
+        let result = r.call("device.usb_reset", &format!(r#"{{"selector":"COM0","force":{value}}}"#));
+        assert_eq!(result.get("error_code"), Some(&PyValue::from("INVALID_ARGS")), "{value}: {result:?}");
+        assert_eq!(r.side_effect_fingerprint(), before);
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+    }
+}
+/// T6：共用裝置未授權 force 時，無權限也不能先給直接切換命令。
+#[test]
+fn t6_shared_denied_checks_force_before_permission() {
+    let r = ServiceRig::two_shells();
+    let writes = install(&r, true, true);
+    let result = r.call("device.usb_reset", r#"{"selector":"COM0"}"#);
+    assert_eq!(result.get("error_code"), Some(&PyValue::from("USB_RESET_SHARED")));
+    assert!(!format!("{result:?}").contains("sudo"));
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+}
+
+/// T4/T8：沒有 attach 世代證據時，單憑相同 tty 名稱不能授權寫入。
+#[test]
+fn t8_same_tty_without_attached_identity_must_not_reset() {
+    let r = ServiceRig::ready_shell();
+    let writes = install(&r, false, true);
+    let result = r.call("device.usb_reset", r#"{"selector":"COM0","force":true}"#);
+    assert_eq!(result.get("error_code"), Some(&PyValue::from("USB_RESET_UNAVAILABLE")));
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+}

@@ -217,3 +217,33 @@ fn t6_attached_human_requires_force() {
     assert_eq!(h.rpc(SessionRequest::UsbResetBegin { force: false, real_path: None }).unwrap()["error_code"], PyValue::from("USB_RESET_BUSY"));
     assert_eq!(h.rpc(SessionRequest::UsbResetBegin { force: true, real_path: None }).unwrap()["ok"], PyValue::Bool(true));
 }
+
+/// T2：通知尚未獲得交付確認時，actor 的既有 tick 必須保留重試機會。
+#[test]
+fn t2_unacknowledged_stall_is_retried_without_rx_or_reprobe() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.core.set_usb_topology(std::sync::Arc::new(sw_pal::fakes::usb::FakeUsb(None)));
+    h.to_attached(Some("SHELL_PROMPT_TIMEOUT"));
+    stalled_manual_reprobe(&mut h, 1);
+    let fx = h.advance(Duration::from_secs(1));
+    assert!(fx.iter().any(|e| matches!(e, Effect::SessionEvent("transport_stall"))));
+}
+
+/// T6：只有無人開啟的 internal primary 可救援；有人持有時仍須 force。
+#[test]
+fn t6_internal_primary_uses_observed_holder_presence() {
+    for present in [false, true] {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.attach_device();
+        let mut opened = h.opened_bridge(REAL_PATH);
+        opened.sentinel = Some(sw_core::session_core::PtyInfo { token: 10, slave_path: "/fake/primary".into(), client_id: "primary".into() });
+        h.feed(ControlEvent::BridgeOpened { epoch_hint: 0, result: Ok(opened) });
+        h.force_state(SessionState::Attached);
+        h.feed(ControlEvent::ConsoleScan {
+            scan: sw_core::human_console::ConsoleScanSnapshot { held: Some(if present { ["/fake/primary".to_string()].into_iter().collect() } else { Default::default() }), taken_at: h.clock.mono_ns() },
+            source: sw_core::human_console::ScanSource::Hub,
+        });
+        let r = h.rpc(SessionRequest::UsbResetBegin { force: false, real_path: None }).unwrap();
+        assert_eq!(r["ok"], PyValue::Bool(!present), "{r:?}");
+    }
+}
