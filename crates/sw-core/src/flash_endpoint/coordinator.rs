@@ -864,3 +864,7 @@ enum Matched {
     Rejected,
     Unknown,
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "../../tests/coverage/flash_coordinator.rs"]
+mod coverage_tests;
