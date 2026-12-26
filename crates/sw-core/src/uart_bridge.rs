@@ -4748,9 +4748,12 @@ impl RxShared {
             let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
             // issue 415（G4）：命令邊界的 human 狀態以送出當下為準，已到期的結案觀察先結案。
             settle_due_quiet_locked(&mut human, &window, clock.mono_ns());
-            let mut boundary = command_op_id.filter(|_| !command_boundary_recorded).map(|_| {
+            let boundary = command_op_id.filter(|_| !command_boundary_recorded).map(|_| {
                 command_boundary(&human, &window)
             });
+            // 只有 test-fakes 的邊界反證測試需要修改，正式組態維持不可變。
+            #[cfg(feature = "test-fakes")]
+            let mut boundary = boundary;
             #[cfg(feature = "test-fakes")]
             if self
                 .command_tx_line_origin_unproven_for_test
