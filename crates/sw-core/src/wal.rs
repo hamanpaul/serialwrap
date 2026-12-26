@@ -636,6 +636,8 @@ impl WalWriter {
         let rx = req.dir == "RX" && req.source == "device";
         let mut full_check = !rx || inner.pending_recreate.is_some()
             || inner.last_full_check_ns.is_none_or(|last| now.saturating_sub(last) >= IDENTITY_CHECK_INTERVAL_NS)
+            // 非 RX 的完整健康檢查未必執行身分比對，不能延後真正的身分期限。
+            || inner.last_identity_check_ns.is_none_or(|last| now.saturating_sub(last) >= IDENTITY_CHECK_INTERVAL_NS)
             || !self.health_snapshot.read().unwrap_or_else(|e| e.into_inner()).healthy;
         let mut rotation_failed = false;
         if inner.pending_recreate.is_none() {
@@ -748,6 +750,13 @@ impl WalWriter {
             ok: wal_ok && mirror_ok,
             loss_flag: req.loss_flag || !wal_ok,
         }
+    }
+
+    /// 受 WAL 健康狀態保護的 TX 必須同步觀察現況；不沿用 RX 延後通知的快照。
+    /// 呼叫者不得持有 fence 鎖（WAL 通知依既有鎖序取得 fence）。
+    pub(crate) fn refresh_tx_health(&self) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_health_locked(&inner);
     }
 
     pub fn current_seq(&self) -> u64 {

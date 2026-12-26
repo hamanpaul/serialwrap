@@ -1040,6 +1040,26 @@ impl SubmitGate for FenceSubmitGate<'_> {
     }
 }
 
+/// 同步刷新受保護 TX 的 WAL 健康狀態後，仍交由原 fence 在 OS 提交點重驗。
+struct WalCheckedSubmitGate<'a> {
+    inner: FenceSubmitGate<'a>,
+    wal: &'a WalWriter,
+}
+impl WalCheckedSubmitGate<'_> {
+    fn refresh_health(&self) {
+        if matches!(self.inner.permit.class, TxClass::LoginProbe | TxClass::ReadyReconfirm
+            | TxClass::SystemRecoverKey | TxClass::SelfTestProbe) {
+            self.wal.refresh_tx_health();
+        }
+    }
+}
+impl SubmitGate for WalCheckedSubmitGate<'_> {
+    fn submit(&self, os_submit: &mut dyn FnMut() -> SubmitStep) -> Result<SubmitStep, SubmitRevoked> {
+        self.refresh_health();
+        self.inner.submit(os_submit)
+    }
+}
+
 /// fence 已准許後、OS submit 前記錄可信 human TX 或 agent command RX 邊界。
 struct ObservedTxSubmitGate<'a, 'b> {
     inner: &'b FenceSubmitGate<'a>,
@@ -1839,6 +1859,12 @@ impl TxWriter {
             let overflow = append_key
                 .as_ref()
                 .and_then(|key| self.aggregate_overflow(key, job.payload.len()));
+            // RX 允許延後通知；TX 出列前須刷新，且每次 OS 提交仍重驗。
+            let gate = WalCheckedSubmitGate {
+                inner: FenceSubmitGate { fence: &self.fence, permit: &job.permit, last_reject: Cell::new(None) },
+                wal: &self.wal,
+            };
+            gate.refresh_health();
             // 出列檢查用來快速拒絕；真正授權仍由每次 OS 提交的 gate 在 Fence 鎖內重驗。
             let precheck = match overflow {
                 Some(error) => Precheck::AggregateOverflow(error),
@@ -1869,11 +1895,6 @@ impl TxWriter {
                         .passive_rx
                         .as_ref()
                         .and_then(|rx| rx.begin_passive_tx(self.epoch));
-                    let gate = FenceSubmitGate {
-                        fence: &self.fence,
-                        permit: &job.permit,
-                        last_reject: Cell::new(None),
-                    };
                     let human_tx = !job.payload.is_empty()
                         && is_trusted_human_tx(job.permit.class);
                     let command_tx = !job.payload.is_empty()
@@ -1887,7 +1908,7 @@ impl TxWriter {
                     let mut write = || {
                         let result = if human_tx || command_tx {
                             let observed_gate = ObservedTxSubmitGate {
-                                inner: &gate,
+                                inner: &gate.inner,
                                 rx: &self.rx,
                                 clock: &*self.clock,
                                 human_payload: human_tx.then_some(job.payload.as_slice()),
@@ -1959,8 +1980,8 @@ impl TxWriter {
                     // 0 byte 即被 cancel（drain 先凍結 fence 再 cancel）時，重驗授權並以 fence 原因收斂。
                     let recheck = self.fence.with(|state| Fence::admit(state, &job.permit));
                     let (result, reject) =
-                        reclassify_unsubmitted(result, gate.last_reject.get(), recheck);
-                    gate.last_reject.set(reject);
+                        reclassify_unsubmitted(result, gate.inner.last_reject.get(), recheck);
+                    gate.inner.last_reject.set(reject);
                     if let (Some(rx), Some(started)) =
                         (self.passive_rx.as_ref(), passive_tx_start)
                     {
@@ -1990,7 +2011,7 @@ impl TxWriter {
                             state.reconfirm_pending = true;
                         }
                     });
-                    (result, gate.last_reject.get(), human_secret_len)
+                    (result, gate.inner.last_reject.get(), human_secret_len)
                 }
             };
 
