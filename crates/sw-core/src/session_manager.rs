@@ -1371,6 +1371,31 @@ fn scan_names<'a>(by_id: &'a str, info: &'a DeviceInfo) -> Vec<&'a str> {
     names
 }
 
+/// issue 435：同一次掃描中的名稱證據。Err 表示已知多板共名；Ok(None) 表示離線或資訊不足。
+/// 不做名稱集合的傳遞合併，也不額外解析檔案系統。
+fn scan_identity<'a>(snapshot: &'a [(String, DeviceInfo)], name: &str) -> Result<Option<&'a str>, ()> {
+    let mut real = None;
+    let mut incomplete = false;
+    for (key, info) in snapshot {
+        if !scan_names(key, info).contains(&name) { continue; }
+        if info.real_path.is_empty() {
+            incomplete = true;
+        } else if real.is_some_and(|r| r != info.real_path.as_str()) {
+            return Err(());
+        } else {
+            real = Some(info.real_path.as_str());
+        }
+    }
+    Ok(if incomplete { None } else { real })
+}
+
+fn same_scanned_device(snapshot: &[(String, DeviceInfo)], a: &str, b: &str) -> bool {
+    match (scan_identity(snapshot, a), scan_identity(snapshot, b)) {
+        (Ok(left), Ok(right)) => a == b || left.is_some() && left == right,
+        _ => false,
+    }
+}
+
 /// BC-34 Y7 的啟動 WARNING：COM、session id、宣告值、現值與還原命令。宣告不是 COM 名稱時另寫明 override 也可能是
 /// 同一塊板的另一個路徑（Y12e）：`scanned` 為 `false` 時尚未掃描裝置；`true` 時初次掃描無法確認兩者是同一塊板。
 fn stale_override_warning(
@@ -2598,7 +2623,17 @@ impl Shared {
     }
 
     fn released_by_ids(&self) -> HashSet<String> {
-        lock(&self.model).released_by_ids()
+        let model = lock(&self.model);
+        let mut names = model.released_by_ids();
+        // issue 435：磁碟列保留原始 by_id，但已改歸 YAML target 的列也保護 target 目前使用的名稱。
+        // 不需要保存別名表；沿用 bootstrap 的 binding > 宣告值優先序，讓重啟後的保護相同。
+        let snap = model.snapshot();
+        for sid in snap.released.keys() {
+            if let Some(declared) = self.yaml_declared.get(sid) {
+                names.insert(snap.bindings.get(sid).unwrap_or(declared).clone());
+            }
+        }
+        names
     }
 
     fn model_snapshot(&self) -> LoadedState {
@@ -3677,6 +3712,16 @@ impl Shared {
             }
         }
         if let Some(name) = names.iter().find(|n| released.contains(**n)) {
+            // issue 435：搬移後列內的舊名稱與 target 的名稱不同。優先以已實體化的 RELEASED 擁有者稱呼裝置，
+            // 既不自動 attach，也讓操作者的 device.attach 能在裝置表找到目前 target。
+            let snap = self.model_snapshot();
+            if let Some(owner) = snap.released.iter()
+                .filter(|(_, row)| row.by_id_str().is_some_and(|n| names.contains(&n)))
+                .filter_map(|(sid, _)| inner.sessions.get(sid))
+                .find(|e| names.contains(&e.profile.device_by_id.as_str()))
+            {
+                return (owner.profile.device_by_id.clone(), DeviceClaim::Released);
+            }
             return (name.to_string(), DeviceClaim::Released);
         }
         if let Some(name) = names.iter().find(|n| {
@@ -5931,7 +5976,7 @@ impl Shared {
     }
 
     /// BC-34（rulings v053 Y9～Y11）：未實體化的 released 列，其 by_id 恰由一個 sid 不同的 YAML target 以真實宣告值
-    /// 宣告（比對 YAML 原始宣告值），且該 target 沒有 override 或 override 也等於該裝置時，改歸該 target：目標沒有
+    /// 宣告（比對 YAML 原始宣告值或初次掃描確認的同板別名），且該 target 沒有 override 或 override 也屬於該裝置時，改歸該 target：目標沒有
     /// 自己的列時搬移（保留 released_by／released_at／reason），已有時保留目標的、丟棄舊列。兩者都移除舊 sid 的
     /// released、bindings 與自動 alias（自訂 alias 與 profile_pins 不動），並記一筆 WARNING 與一筆 WAL META
     /// `released_row_migrated`。沒有宣告者、宣告者不只一個或 override 指到別的裝置時不動（照舊由舊列重建）。
@@ -5943,7 +5988,10 @@ impl Shared {
         profiles: &[SessionProfile],
         unmaterialized: &IndexMap<String, ReleasedRow>,
         raw_bindings: &IndexMap<String, String>,
+        initial_devices: &[(String, DeviceInfo)],
     ) -> ReleasedMigration {
+        // E1：同字串沿用離線規則，但不能略過已知的多板歧義。
+        let same_device = |a: &str, b: &str| same_scanned_device(initial_devices, a, b);
         let target_sids: HashSet<String> = profiles.iter().map(target_sid).collect();
         let mut out = ReleasedMigration::default();
         for (old_sid, row) in unmaterialized {
@@ -5956,7 +6004,7 @@ impl Shared {
             let mut declarers: Vec<(String, &SessionProfile)> = Vec::new();
             for p in profiles {
                 let sid = target_sid(p);
-                if p.device_by_id == by_id
+                if same_device(&p.device_by_id, by_id)
                     && is_real_device_declaration(&p.device_by_id, &self.device_dirs)
                     && !declarers.iter().any(|(s, _)| *s == sid)
                 {
@@ -5966,7 +6014,7 @@ impl Shared {
             let [(to_sid, target)] = declarers.as_slice() else {
                 continue;
             };
-            if raw_bindings.get(to_sid).is_some_and(|o| o != by_id) {
+            if raw_bindings.get(to_sid).is_some_and(|o| !same_device(o, by_id)) {
                 out.blocked
                     .entry(to_sid.clone())
                     .or_insert_with(|| old_sid.clone());
@@ -6029,7 +6077,11 @@ impl Shared {
 
     /// `SessionManager.__init__`：YAML targets（#186 override 清理、BC-34 的占用紀錄 WARNING）、BC-34 的 released 列
     /// 搬移、RELEASED 實體化（含動態 session）、啟動存檔。
-    fn bootstrap_sessions(self: &Arc<Self>, profiles: &[SessionProfile]) {
+    fn bootstrap_sessions(
+        self: &Arc<Self>,
+        profiles: &[SessionProfile],
+        initial_devices: &[(String, DeviceInfo)],
+    ) {
         let snap = self.model_snapshot();
         let unmaterialized: IndexMap<String, ReleasedRow> =
             lock(&self.model).unmaterialized_released().clone();
@@ -6038,7 +6090,7 @@ impl Shared {
             .map(|p| p.device_by_id.as_str())
             .filter(|b| !b.is_empty())
             .collect();
-        let migration = self.migrate_released_rows(profiles, &unmaterialized, &snap.bindings);
+        let migration = self.migrate_released_rows(profiles, &unmaterialized, &snap.bindings, initial_devices);
         let now = self.now_iso();
         let mut inner = lock(&self.inner);
         for p in profiles {
@@ -8730,6 +8782,14 @@ impl crate::custody::DelivererCallback for WeakSharedDeliverer {
 
 impl SessionManager {
     pub fn new(deps: ManagerDeps) -> Arc<SessionManager> {
+        Self::new_with_initial_devices(deps, &[])
+    }
+
+    /// issue 435：建構 RELEASED session 前使用既有初次掃描辨認同板別名；不掃描、不 attach，也不保存別名到 state.json。
+    pub fn new_with_initial_devices(
+        deps: ManagerDeps,
+        initial_devices: &[(String, DeviceInfo)],
+    ) -> Arc<SessionManager> {
         let ManagerDeps {
             serial,
             uart_excl,
@@ -8911,7 +8971,7 @@ impl SessionManager {
         let deliverer_thread = crate::custody::DelivererThread::start(Arc::new(
             WeakSharedDeliverer(Arc::downgrade(&shared)),
         ));
-        shared.bootstrap_sessions(&load.profiles);
+        shared.bootstrap_sessions(&load.profiles, initial_devices);
         let mgr = Arc::new(SessionManager {
             shared: shared.clone(),
             watcher_tx,
