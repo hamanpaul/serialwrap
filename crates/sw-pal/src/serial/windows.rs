@@ -1213,16 +1213,15 @@ fn overlapped_for(event: Option<HANDLE>) -> OVERLAPPED {
 }
 
 fn remaining_timeout_ms(start: Instant, timeout: Option<Duration>) -> u32 {
-    let Some(timeout) = timeout else {
+    if timeout.is_none() {
         return INFINITE;
-    };
-    let remaining = timeout.saturating_sub(start.elapsed());
-    let nanos = remaining.as_nanos();
-    if nanos == 0 {
-        return 0;
     }
-    ((nanos + 999_999) / 1_000_000).min((INFINITE - 1) as u128) as u32
+    super::windows_model::remaining_timeout_ms(start.elapsed(), timeout)
 }
+
+#[cfg(test)]
+#[path = "windows_coverage_tests.rs"]
+mod coverage_v053;
 
 fn retry_idle_read_timeout(timeout: Option<Duration>, elapsed: Duration) -> bool {
     timeout.map_or(true, |deadline| elapsed < deadline)

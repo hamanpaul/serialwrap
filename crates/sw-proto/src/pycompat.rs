@@ -732,7 +732,24 @@ mod tests {
     #[test]
     fn predicates_match_cpython_for_every_codepoint() {
         let t = golden_tables();
-        for cp in 0..=0x10_ffffu32 {
+        let mut points: Vec<u32> = (0..=0x10_ffffu32).collect();
+        if std::env::var("SW_COVERAGE_INSTRUMENTED").as_deref() == Ok("1") {
+            points = (0..=0x7f).chain([0xd7ff, 0xd800, 0xdfff, 0xe000, 0x10ffff]).collect();
+            for &(start, end) in t.space.iter().chain(&t.digit).chain(&t.nonprint) {
+                points.extend([start.saturating_sub(1), start, end, end + 1]);
+            }
+            for &zero in &t.decimal_zero {
+                points.extend([zero - 1, zero, zero + 9, zero + 10]);
+            }
+            let mut seed = 0x5eed_c053u64;
+            for _ in 0..1024 {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                points.push((seed % 0x110000) as u32);
+            }
+            points.sort_unstable(); points.dedup();
+            eprintln!("SW_COVERAGE_INSTRUMENTED: Unicode 屬性抽樣 {}", points.len());
+        }
+        for cp in points {
             let Some(c) = char::from_u32(cp) else {
                 continue;
             };

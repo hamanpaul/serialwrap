@@ -194,6 +194,7 @@ fn keys(v: &PyValue) -> Vec<String> {
 
 #[test]
 fn i329_daemon_release_attach_keeps_same_pty_fd_bidirectional() {
+    if !require_posix_pty("i329_daemon_release_attach_keeps_same_pty_fd_bidirectional") { return; }
     let mut env = isolated_env_with_pty_target();
     let mut daemon = DaemonProc::spawn(&env, &[]);
     wait_socket(&env.socket, LONG);
@@ -320,6 +321,7 @@ fn console_list_rows(env: &IsolatedEnv) -> Vec<(String, String)> {
 /// `console_list` 不得清掉它；B 正常離開（console-detach）後 session 仍 READY、vtty 有效。
 #[test]
 fn i329_daemon_unheld_sentinel_kept_with_router_console_vtty_unchanged() {
+    if !require_posix_pty("i329_daemon_unheld_sentinel_kept_with_router_console_vtty_unchanged") { return; }
     unheld_sentinel_flow(true);
 }
 
@@ -327,6 +329,7 @@ fn i329_daemon_unheld_sentinel_kept_with_router_console_vtty_unchanged() {
 /// PTY，不會停在 B 已消失的路徑。
 #[test]
 fn i329_daemon_retained_console_killed_after_reclaim_leaves_live_vtty() {
+    if !require_posix_pty("i329_daemon_retained_console_killed_after_reclaim_leaves_live_vtty") { return; }
     unheld_sentinel_flow(false);
 }
 

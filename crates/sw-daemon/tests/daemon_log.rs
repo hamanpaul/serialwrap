@@ -1233,6 +1233,7 @@ fn flood_pings(
 /// F4(a)＋F4(b)：stderr 管線塞滿（無人消費）時，`command.submit` 仍在期限內回覆且完成，`daemon.stop` 仍回覆且行程結束。
 #[test]
 fn f4_full_stderr_pipe_command_submit_replies_and_daemon_stop_completes() {
+    if !require_posix_pty("f4_full_stderr_pipe_command_submit_replies_and_daemon_stop_completes") { return; }
     let env = isolated_env_with_pty_target();
     let vars = with_level(&env, "DEBUG");
     let mut d = PipedDaemon::spawn(&vars);
