@@ -74,6 +74,8 @@ loads = [
     "a: |2+\n  x\n\n", "a: |+2\n  x\n\n", "\ufeffa: x\r\n",
     "a: [\n b,\n c\n]\n", "a: {\n b: c\n}\n", "a: [\n -\n]\n",
     "'\\'", '"x\\u0041"', "a: x\x01", "a: x\u007f", "a: x\ufffe",
+    '"a\x85b"', '"a\\Nb"', "a: first\x85b: second\n",
+    "{<<: !!str {a: b}}", "{<<: [!!str {a: b}]}",
 ]
 for text in loads:
     try:
@@ -100,6 +102,9 @@ dump_inputs = [
     "[null, true, false, 1.0, -0.0, .nan, .inf, -.inf, 1.0e+20, 1.0e-10]",
     "[[], {}, [a, [b, c]], {a: [b, c]}, {'': [a, b]}]",
     "!!binary " + "YWFh" * 40,
+    "{!!binary '': a}", "!!set {!!binary '': null}",
+    "- {!!binary YQ==: {a: 1, b: 2}}",
+    "{!!binary YQ==: [1, 2]}",
 ]
 for value in ["", "x\n", "\0\a\b\t\v\f\r\x1b\x85\xa0\u2028\u2029", "中😀", "'\"\\", " ", "x " * 90]:
     dump_inputs.append(json.dumps(value, ensure_ascii=False))

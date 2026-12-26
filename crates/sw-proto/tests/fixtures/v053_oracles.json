@@ -691,6 +691,89 @@
     }
   },
   {
+    "op": "yaml_load",
+    "input": "\"a\u0085b\"",
+    "expected": {
+      "t": "str",
+      "v": "a b"
+    }
+  },
+  {
+    "op": "yaml_load",
+    "input": "\"a\\Nb\"",
+    "expected": {
+      "t": "str",
+      "v": "a\u0085b"
+    }
+  },
+  {
+    "op": "yaml_load",
+    "input": "a: first\u0085b: second\n",
+    "expected": {
+      "t": "map",
+      "v": [
+        [
+          {
+            "t": "str",
+            "v": "a"
+          },
+          {
+            "t": "str",
+            "v": "first"
+          }
+        ],
+        [
+          {
+            "t": "str",
+            "v": "b"
+          },
+          {
+            "t": "str",
+            "v": "second"
+          }
+        ]
+      ]
+    }
+  },
+  {
+    "op": "yaml_load",
+    "input": "{<<: !!str {a: b}}",
+    "expected": {
+      "t": "map",
+      "v": [
+        [
+          {
+            "t": "str",
+            "v": "a"
+          },
+          {
+            "t": "str",
+            "v": "b"
+          }
+        ]
+      ]
+    }
+  },
+  {
+    "op": "yaml_load",
+    "input": "{<<: [!!str {a: b}]}",
+    "expected": {
+      "t": "map",
+      "v": [
+        [
+          {
+            "t": "str",
+            "v": "a"
+          },
+          {
+            "t": "str",
+            "v": "b"
+          }
+        ]
+      ]
+    }
+  },
+  {
     "op": "yaml_dump",
     "input": "{'': {a: 1, b: 2}}",
     "expected": "? ''\n: a: 1\n  b: 2\n",
@@ -1205,6 +1288,104 @@
     "op": "yaml_dump",
     "input": "!!binary YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh",
     "expected": "!!binary |\n  YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh\n  YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFh\n  YWFhYWFh\n",
+    "unicode": true,
+    "sort": true
+  },
+  {
+    "op": "yaml_dump",
+    "input": "{!!binary '': a}",
+    "expected": "? !!binary \"\"\n: a\n",
+    "unicode": false,
+    "sort": false
+  },
+  {
+    "op": "yaml_dump",
+    "input": "{!!binary '': a}",
+    "expected": "? !!binary \"\"\n: a\n",
+    "unicode": false,
+    "sort": true
+  },
+  {
+    "op": "yaml_dump",
+    "input": "{!!binary '': a}",
+    "expected": "? !!binary \"\"\n: a\n",
+    "unicode": true,
+    "sort": false
+  },
+  {
+    "op": "yaml_dump",
+    "input": "{!!binary '': a}",
+    "expected": "? !!binary \"\"\n: a\n",
+    "unicode": true,
+    "sort": true
+  },
+  {
+    "op": "yaml_dump",
+    "input": "!!set {!!binary '': null}",
+    "expected": "!!set\n? !!binary \"\"\n: null\n",
+    "unicode": false,
+    "sort": true
+  },
+  {
+    "op": "yaml_dump",
+    "input": "!!set {!!binary '': null}",
+    "expected": "!!set\n? !!binary \"\"\n: null\n",
+    "unicode": true,
+    "sort": true
+  },
+  {
+    "op": "yaml_dump",
+    "input": "- {!!binary YQ==: {a: 1, b: 2}}",
+    "expected": "- ? !!binary |\n    YQ==\n  : a: 1\n    b: 2\n",
+    "unicode": false,
+    "sort": false
+  },
+  {
+    "op": "yaml_dump",
+    "input": "- {!!binary YQ==: {a: 1, b: 2}}",
+    "expected": "- ? !!binary |\n    YQ==\n  : a: 1\n    b: 2\n",
+    "unicode": false,
+    "sort": true
+  },
+  {
+    "op": "yaml_dump",
+    "input": "- {!!binary YQ==: {a: 1, b: 2}}",
+    "expected": "- ? !!binary |\n    YQ==\n  : a: 1\n    b: 2\n",
+    "unicode": true,
+    "sort": false
+  },
+  {
+    "op": "yaml_dump",
+    "input": "- {!!binary YQ==: {a: 1, b: 2}}",
+    "expected": "- ? !!binary |\n    YQ==\n  : a: 1\n    b: 2\n",
+    "unicode": true,
+    "sort": true
+  },
+  {
+    "op": "yaml_dump",
+    "input": "{!!binary YQ==: [1, 2]}",
+    "expected": "? !!binary |\n  YQ==\n: - 1\n  - 2\n",
+    "unicode": false,
+    "sort": false
+  },
+  {
+    "op": "yaml_dump",
+    "input": "{!!binary YQ==: [1, 2]}",
+    "expected": "? !!binary |\n  YQ==\n: - 1\n  - 2\n",
+    "unicode": false,
+    "sort": true
+  },
+  {
+    "op": "yaml_dump",
+    "input": "{!!binary YQ==: [1, 2]}",
+    "expected": "? !!binary |\n  YQ==\n: - 1\n  - 2\n",
+    "unicode": true,
+    "sort": false
+  },
+  {
+    "op": "yaml_dump",
+    "input": "{!!binary YQ==: [1, 2]}",
+    "expected": "? !!binary |\n  YQ==\n: - 1\n  - 2\n",
     "unicode": true,
     "sort": true
   },
