@@ -1356,6 +1356,8 @@ pub(crate) struct LedgerGaugeCells {
     saturated: AtomicBool,
     /// P5-T14：writer thread 已結束收尾（之後送入的 job 不會再被回覆；crossbeam array channel 在仍有 Sender 時不丟棄緩衝訊息）。
     closed: AtomicBool,
+    #[cfg(feature = "test-fakes")]
+    last_empty: Mutex<Option<(u64, std::time::Instant)>>,
 }
 
 impl LedgerGaugeCells {
@@ -1371,6 +1373,13 @@ impl LedgerGaugeCells {
     }
 
     fn publish(&self, ledger: &TxLedger) {
+        #[cfg(feature = "test-fakes")]
+        if ledger.ops.is_empty() && ledger.settled_total > 0 {
+            let mut last = self.last_empty.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_ref().map(|(total, _)| *total) != Some(ledger.settled_total) {
+                *last = Some((ledger.settled_total, std::time::Instant::now()));
+            }
+        }
         self.live_ops.store(ledger.ops.len(), Ordering::Release);
         self.unresolved_gaps
             .store(ledger.unresolved_gaps.len(), Ordering::Release);
@@ -1522,6 +1531,12 @@ impl TxWriterHandle {
 
     pub fn ledger_gauge(&self) -> TxLedgerGauge {
         self.gauge.load()
+    }
+
+    /// 測試用：最近一次結算導致帳本歸零的單調時間。
+    #[cfg(feature = "test-fakes")]
+    pub fn ledger_last_empty_at(&self) -> Option<(u64, std::time::Instant)> {
+        *self.gauge.last_empty.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// P5-T14：等待某筆 job 的 `TxReport`；writer 已結束（stop 後才排入、未被回覆）時回 `None`，不會永久阻塞。
