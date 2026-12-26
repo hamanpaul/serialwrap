@@ -4424,6 +4424,68 @@ entries:
     nodeids:
     - cargo:sw-proto::wal_types_golden::test_wal_record_to_line_golden
     owner_phase: P0
+  error_code:PROFILE_RELOAD_CONFLICT:
+    nodeids:
+    - cargo:sw-daemon::profile_reload::l6_changed_deleted_duplicate_and_claimed_owners_rollback
+    - cargo:sw-daemon::profile_reload::l5_new_online_target_is_rejected_without_open
+    owner_phase: P7
+  error_code:PROFILE_RELOAD_INVALID:
+    nodeids:
+    - cargo:sw-daemon::profile_reload::l1_invalid_yaml_preserves_catalog_and_names_file
+    - cargo:sw-daemon::profile_reload::l1_disappearing_and_rewritten_file_rejects_entire_snapshot
+    owner_phase: P7
+  error_code:USB_RESET_BUSY:
+    nodeids:
+    - cargo:sw-cli::usb_reset_i233::u3_busy_states_and_external_holder_are_zero_write
+    owner_phase: P7
+  error_code:USB_RESET_FAILED:
+    nodeids:
+    - cargo:sw-pal::sw_pal::device_source::usb_posix::reset_tests::t4_failed_off_still_attempts_on_and_returns_failure
+    owner_phase: P7
+  error_code:USB_RESET_NOT_RECOVERED:
+    nodeids:
+    - cargo:sw-cli::usb_reset_i233::u5_old_by_id_without_reenumeration_is_not_success
+    owner_phase: P7
+  error_code:USB_RESET_PERMISSION_DENIED:
+    nodeids:
+    - cargo:sw-cli::usb_reset_i233::u4_denied_only_suggests_same_cli_and_endpoint
+    - cargo:sw-cli::usb_reset_i233::u12_fd_permission_denied_gives_full_sudo_command_and_zero_write
+    owner_phase: P7
+  error_code:USB_RESET_SHARED:
+    nodeids:
+    - cargo:sw-cli::usb_reset_i233::u3_shared_port_lists_names_and_force_is_explicit
+    owner_phase: P7
+  error_code:USB_RESET_UNAVAILABLE:
+    nodeids:
+    - cargo:sw-cli::usb_reset_i233::u10_forwarder_with_matching_pid_and_namespaces_is_zero_write
+    - cargo:sw-cli::usb_reset_i233::u6_non_usb_or_unreadable_sysfs_are_zero_write
+    owner_phase: P7
+  rpc_method:daemon.reload:
+    nodeids:
+    - cargo:sw-daemon::profile_reload::l2_daemon_reload_preserves_console_lease_capture_then_only_clear_applies
+    rust_only: true
+    owner_phase: P7
+  rpc_method:event.test:
+    nodeids:
+    - cargo:sw-daemon::event_rpc::t3_session_event_rpc_list_and_preview
+    rust_only: true
+    owner_phase: P7
+  cli_cmd:daemon reload:
+    nodeids:
+    - cargo:sw-cli::event_params::reload_sends_empty_params
+    - cargo:sw-cli::mgmt_daemon::l9_reload_old_daemon_has_explicit_message_exit_and_no_spawn
+    rust_only: true
+    owner_phase: P7
+  cli_cmd:device usb-reset:
+    nodeids:
+    - cargo:sw-cli::event_params::t4_t6_usb_reset_cli_wire
+    rust_only: true
+    owner_phase: P7
+  cli_cmd:event test:
+    nodeids:
+    - cargo:sw-cli::event_params::t3_session_event_test_wire
+    rust_only: true
+    owner_phase: P7
 schema_version: 1
 # 參數化基底 nodeid 的必要參數完整集合（P8X-24c6b39-3）：判定器把基底展開成全部參數節點，
 # 每個都要收集且通過；集合須與 pytest 實際收集一致（tests/test_rust_contract_coverage.py 把關）。
@@ -4675,6 +4737,11 @@ legacy_l1_only_approvals:
 legacy_rust_only_approvals:
   case:sc36-win-installer-com0com-optional: "既有 Windows 安裝案例只覆蓋 Rust com0com 選用元件，沒有 Python 實作。"
   error_code:ECHO_ACK_UNSUPPORTED: "P8X-24c6b39-4 既有例外：ECHO_ACK_UNSUPPORTED 僅由 Rust L1 契約驗證。"
+  "rpc_method:daemon.reload": "0.5.3 只有 Rust 提供（SC-42，issue 182）；Python 0.4.x 已凍結（OD-111），沒有可對照的 A/B 節點，由 Rust L1 契約驗證。"
+  "rpc_method:event.test": "0.5.3 只有 Rust 提供（SC-43，issue 233）；Python 0.4.x 已凍結（OD-111），沒有可對照的 A/B 節點，由 Rust L1 契約驗證。"
+  "cli_cmd:daemon reload": "0.5.3 只有 Rust 提供（SC-42，issue 182）；Python 0.4.x 已凍結（OD-111），沒有可對照的 A/B 節點，由 Rust L1 契約驗證。"
+  "cli_cmd:device usb-reset": "0.5.3 只有 Rust 提供（SC-43，issue 233）；Python 0.4.x 已凍結（OD-111），沒有可對照的 A/B 節點，由 Rust L1 契約驗證。"
+  "cli_cmd:event test": "0.5.3 只有 Rust 提供（SC-43，issue 233）；Python 0.4.x 已凍結（OD-111），沒有可對照的 A/B 節點，由 Rust L1 契約驗證。"
 od99_ab_nodeids:
   cli_cmd:alias list:
     nodeids:

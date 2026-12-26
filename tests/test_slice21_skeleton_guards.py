@@ -106,13 +106,15 @@ def _block_names(text: str, header: str) -> list[str]:
 @pytest.mark.memory_only
 def test_rust_method_catalog_partitions_into_served_deferred_unsupported():
     known = _block_names(RPC_TYPES.read_text(encoding="utf-8"), "static KNOWN:")
-    assert len(known) == len(set(known)) == 55
+    # 0.5.3 起只有 Rust 提供的方法（SC-42 issue 182、SC-43 issue 233）不屬 Python 基線的切片歸屬；基線仍是 55 個。
+    rust_only = {"daemon.reload", "event.test"}
+    assert rust_only <= set(known) and len(known) == len(set(known)) == 55 + len(rust_only)
     scope = yaml.safe_load(SCOPE.read_text(encoding="utf-8"))
     served = set(scope["served_methods"])
     deferred = {row["method"] for row in scope["deferred_methods"]}
     unsupported = {row["method"] for row in scope["unsupported_catalog_methods"]}
     assert served.isdisjoint(deferred) and served.isdisjoint(unsupported) and deferred.isdisjoint(unsupported)
-    assert served | deferred | unsupported == set(known)
+    assert served | deferred | unsupported == set(known) - rust_only
 
 
 # `.write(` 呼叫且參數中出現以 `cancel` 開頭的識別字（含 `&self.cancel_token`）；`;` 結束搜尋以免跨語句誤判。

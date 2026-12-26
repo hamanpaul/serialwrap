@@ -31,7 +31,8 @@ def _mutating_methods() -> list[str]:
     out = [
         m for m, s in schema.get("x-methods", {}).items()
         if s.get("side_effects") and not s.get("retryable_readonly", False)
-        and m not in {"daemon.stop", "daemon.handoff_stop"}
+        # daemon.reload 只有 Rust 提供（SC-42，issue 182）；這裡驗的是 Python service。
+        and m not in {"daemon.stop", "daemon.handoff_stop", "daemon.reload"}
     ]
     return sorted(out) or ["command.submit", "file.push", "session.recover", "device.release"]
 

@@ -28,7 +28,9 @@ REV = {
 }
 
 # 0.5.1 起依 OD-111 新增、owner_phase 在 P0～P7 的契約 ID（例如 bc:BC-06）；各工作包只加入自己的 ID，多包合併取聯集。
-_V051_ADDED_CONTRACT_IDS: frozenset[str] = frozenset({"bc:BC-06", "bc:BC-07", "bc:BC-08", "bc:BC-09", "bc:BC-10", "bc:BC-11", "bc:BC-12", "bc:BC-13", "bc:BC-14", "bc:BC-15", "bc:BC-16", "bc:BC-17", "bc:BC-18", "bc:BC-19", "bc:BC-20", "bc:BC-21", "bc:BC-22", "bc:BC-23", "bc:BC-24", "bc:BC-25", "bc:BC-26", "bc:BC-27", "bc:BC-28", "bc:BC-30", "bc:BC-31", "bc:BC-32", "bc:BC-33", "bc:BC-35", "bc:BC-40", "bc:BC-41", "bc:BC-42", "bc:BC-36", "bc:BC-34", "bc:BC-43", "bc:BC-44", "bc:BC-45", "bc:BC-37", "bc:BC-38", "bc:BC-47", "bc:BC-48", "bc:BC-46", "bc:BC-39", "bc:BC-49", "bc:SC-42", "bc:SC-43"})
+# 0.5.3 只有 Rust 提供的 RPC 方法與 CLI 命令（SC-42 issue 182、SC-43 issue 233）：Python 0.4.x 已凍結，沒有可對照的 A/B 節點。
+_V053_RUST_ONLY_API_IDS: frozenset[str] = frozenset({"rpc_method:daemon.reload", "rpc_method:event.test", "cli_cmd:daemon reload", "cli_cmd:device usb-reset", "cli_cmd:event test"})
+_V051_ADDED_CONTRACT_IDS: frozenset[str] = frozenset({"bc:BC-06", "bc:BC-07", "bc:BC-08", "bc:BC-09", "bc:BC-10", "bc:BC-11", "bc:BC-12", "bc:BC-13", "bc:BC-14", "bc:BC-15", "bc:BC-16", "bc:BC-17", "bc:BC-18", "bc:BC-19", "bc:BC-20", "bc:BC-21", "bc:BC-22", "bc:BC-23", "bc:BC-24", "bc:BC-25", "bc:BC-26", "bc:BC-27", "bc:BC-28", "bc:BC-30", "bc:BC-31", "bc:BC-32", "bc:BC-33", "bc:BC-35", "bc:BC-40", "bc:BC-41", "bc:BC-42", "bc:BC-36", "bc:BC-34", "bc:BC-43", "bc:BC-44", "bc:BC-45", "bc:BC-37", "bc:BC-38", "bc:BC-47", "bc:BC-48", "bc:BC-46", "bc:BC-39", "bc:BC-49", "bc:SC-42", "bc:SC-43", "error_code:PROFILE_RELOAD_CONFLICT", "error_code:PROFILE_RELOAD_INVALID", "error_code:USB_RESET_BUSY", "error_code:USB_RESET_FAILED", "error_code:USB_RESET_NOT_RECOVERED", "error_code:USB_RESET_PERMISSION_DENIED", "error_code:USB_RESET_SHARED", "error_code:USB_RESET_UNAVAILABLE"}) | _V053_RUST_ONLY_API_IDS
 
 
 def _module():
@@ -164,7 +166,8 @@ def test_extractors_match_real_contracts():
     kinds = {value["kind"] for value in universe.values()}
     assert {"error_code", "last_error", "rpc_method", "cli_cmd", "bc", "schema", "case"} <= kinds
     rpc_ids = [item for item in universe if item.startswith("rpc_method:")]
-    assert len(rpc_ids) == 55 and "rpc_method:daemon.handoff_stop" in universe
+    assert len(rpc_ids) == 55 + len({i for i in _V053_RUST_ONLY_API_IDS if i.startswith("rpc_method:")})
+    assert "rpc_method:daemon.handoff_stop" in universe
     assert "rpc_method:mcu.status" in universe and "error_code:FLASHING_BUSY" in universe
     assert "bc:SC-32" in universe
     assert "bc:SC-33" not in universe, "OD-79 已撤回 SC-33"
@@ -1367,6 +1370,7 @@ def test_od99_real_universe_has_adjudicated_l1_or_python_nodes(tmp_path):
         and item.get("nodeids")
         and all(nodeid.startswith("cargo:") for nodeid in item["nodeids"])
         and not item.get("python_nodeids")
+        and contract_id not in _V053_RUST_ONLY_API_IDS
     }
     assert set(ab_nodeids) == expected_api_ids, (
         f"OD-99 A/B 對應必須且只能涵蓋未有 Python 節點的 API ID；"
@@ -1456,7 +1460,9 @@ def test_od99_real_universe_has_adjudicated_l1_or_python_nodes(tmp_path):
     legacy_l1 = map_doc.get("legacy_l1_only_approvals", {})
     legacy_rust = map_doc.get("legacy_rust_only_approvals", {})
     assert set(legacy_l1) == {"error_code:ECHO_ACK_UNSUPPORTED"}
-    assert set(legacy_rust) == {"error_code:ECHO_ACK_UNSUPPORTED", "case:sc36-win-installer-com0com-optional"}
+    assert set(legacy_rust) == {
+        "error_code:ECHO_ACK_UNSUPPORTED", "case:sc36-win-installer-com0com-optional",
+    } | _V053_RUST_ONLY_API_IDS
     assert universe["error_code:ECHO_ACK_UNSUPPORTED"]["l1_only_reason"] == legacy_l1["error_code:ECHO_ACK_UNSUPPORTED"]
     assert universe["case:sc36-win-installer-com0com-optional"]["rust_only_reason"] == legacy_rust[
         "case:sc36-win-installer-com0com-optional"

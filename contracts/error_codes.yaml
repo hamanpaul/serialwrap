@@ -859,7 +859,7 @@ codes:
     uart_tx: none
     agent_action: "依 session 與檔案清單排除 ownership 衝突後再 reload"
     extra_fields: ["conflicts"]
-    contract_tests: ["tests/test_profile_reload_contract.py"]
+    contract_tests: ["tests/test_profile_reload_contract.py::test_l1_l6_reload_errors_are_declared_and_leave_catalog_unchanged"]
     behavior_change: ["SC-42"]
     sources: ["crates/sw-core/src/profile_reload_manager.rs:178"]
 
@@ -874,7 +874,7 @@ codes:
     uart_tx: none
     agent_action: "修正回報的檔案與原因後再 reload"
     extra_fields: ["file", "reason"]
-    contract_tests: ["tests/test_profile_reload_contract.py"]
+    contract_tests: ["tests/test_profile_reload_contract.py::test_l1_l6_reload_errors_are_declared_and_leave_catalog_unchanged"]
     behavior_change: ["SC-42"]
     sources: ["crates/sw-core/src/profile_catalog.rs:34"]
 
