@@ -311,13 +311,13 @@ serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'setsid sh -c ''
 serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'sh -c ''trap "" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo $? >/tmp/sw-job.rc'' </dev/null >/dev/null 2>&1 &'
 ```
 
-反覆提交並查狀態，直到 stdout 出現數字；0 表示成功，非零表示失敗。提交成功不代表工作成功；可讀板端 `/tmp/sw-job.log` 排查，忽略 INT／HUP 也不保證重開機後存活。
+反覆提交並查狀態，直到 stdout 第一行是數字（後面可能多一行板端 shell 的 `[1]+ Done …`）；0 表示成功，非零表示失敗。提交成功不代表工作成功；可讀板端 `/tmp/sw-job.log` 排查，忽略 INT／HUP 也不保證重開機後存活。
 
 ```powershell
 serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'if [ -s /tmp/sw-job.rc ]; then cat /tmp/sw-job.rc; else echo running; fi'
 ```
 
-此組範例尚未以 Windows PowerShell、拋棄式 daemon 與假板逐條驗證；issue 273 的實機證據只涵蓋不使用 `setsid` 的板端寫法。
+板端命令與 Linux 版相同，已在 Linux 以真 daemon 與假板執行；PowerShell 的引號寫法只做過語法檢查，沒有在 Windows 實跑。
 
 Rust 0.5.3 的 `log tail-raw`／`tail-text` 成功的範圍模式回 `rotated_out` 與 `available_from_seq`；latest 模式沒有這兩欄。`--from-seq N` 的 N + 1 小於現行檔第一筆可解析 seq 時 `rotated_out` 為 true；無資料時 `available_from_seq` 為 null。seq 由所有 COM 共用，不能從單一 COM 的 seq 間隔判斷缺段。輪替後依回應 `wal_path` 的目錄讀取 `raw.wal.ndjson.<UTC 時間戳>` 歸檔（同名可能有數字後綴），依 JSON 的 seq 和 COM 篩選；歸檔可能已被移走或刪除。`truncated` 僅描述現行檔。舊版用相同起點檢查，例如 `serialwrap wal export --from-seq 150 --limit 1`；有終點則加 `--to-seq`，依這次回應決定是否讀歸檔。
 

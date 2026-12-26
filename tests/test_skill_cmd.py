@@ -80,9 +80,29 @@ def test_background_examples_fit_256_byte_limit() -> None:
     assert any(cmd.startswith("sh ") for cmd in launches)
 
 
-def test_windows_has_powershell_background_examples() -> None:
+def _powershell_single_quoted(argument: str) -> str:
+    """整個引數必須是 PowerShell 單引號字串（不展開變數）；回傳解開成對單引號後、實際傳給板端的內容。"""
+    assert argument.startswith("'") and argument.endswith("'") and len(argument) >= 2, argument
+    body = argument[1:-1]
+    assert "'" not in body.replace("''", ""), f"單引號沒有成對：{argument}"
+    return body.replace("''", "'")
+
+
+def test_windows_background_examples_do_not_expand_on_host() -> None:
     text = _asset_text("SKILL_WINDOWS.md")
     section = text.split("### 背景工作、WAL 與 stdout 排查", 1)[1].split("### 板子停在 bootloader", 1)[0]
-    assert "```powershell" in section
-    assert "echo $? >/tmp/sw-job.rc" in section
     assert "serialwrap wal export --from-seq 150 --limit 1" in section
+    blocks = section.split("```powershell")[1:]
+    lines = [line for block in blocks for line in block.split("```", 1)[0].splitlines() if " --cmd " in line]
+    commands = [_powershell_single_quoted(line.split(" --cmd ", 1)[1].strip()) for line in lines]
+    launches = {cmd.split()[0]: cmd for cmd in commands if "sleep 5" in cmd}
+    assert set(launches) == {"setsid", "sh"}
+    for cmd in launches.values():
+        assert 'trap "" INT HUP' in cmd and "echo $? >/tmp/sw-job.rc" in cmd
+        assert len(cmd.encode()) <= 256
+
+
+def test_windows_example_check_rejects_expandable_strings() -> None:
+    """雙引號會讓 PowerShell 先在本機展開 `$?`（審查 V053-04d84ba-1 的變體）。"""
+    with pytest.raises(AssertionError):
+        _powershell_single_quoted('"sh -c \'sleep 5; echo $? >/tmp/sw-job.rc\' &"')

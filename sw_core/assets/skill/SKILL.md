@@ -170,12 +170,12 @@ serialwrap 另提供原生 MCU flash 端點（與上面 device handoff 互補）
   # 沒有 setsid
   serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'sh -c '"'"'trap "" INT HUP; sleep 5 >/tmp/sw-job.log 2>&1; echo $? >/tmp/sw-job.rc'"'"' </dev/null >/dev/null 2>&1 &'
   ```
-  反覆提交以下短命令，並以 `cmd status` 讀取每次的終態與 stdout，直到 stdout 出現數字狀態碼：
+  反覆提交以下短命令，並以 `cmd status` 讀取每次的終態與 stdout，直到 stdout 第一行是數字狀態碼（工作結束後，板端互動 shell 可能在後面多印一行 `[1]+ Done …`，不要拿整段 stdout 比對）：
 
   ```bash
   serialwrap cmd submit --selector COM0 --source agent:diag --cmd 'if [ -s /tmp/sw-job.rc ]; then cat /tmp/sw-job.rc; else echo running; fi'
   ```
-  0 表示工作成功，非零表示失敗。`cmd submit` 的回應不代表背景工作成功。可讀板端 `/tmp/sw-job.log` 排查。忽略訊號不能保證工作在重開機或其他終止情況下存活。此組範例尚未以拋棄式 daemon 與假板逐條驗證；issue 273 的實機證據只涵蓋不使用 `setsid` 的寫法。
+  0 表示工作成功，非零表示失敗。`cmd submit` 的回應不代表背景工作成功。可讀板端 `/tmp/sw-job.log` 排查。忽略訊號不能保證工作在重開機或其他終止情況下存活。此組範例由測試以真 daemon 與假板逐條執行；實機證據（issue 273，prplOS）只涵蓋不使用 `setsid` 的寫法。
 
 ### `--completion-regex`（console 持續吐 log、等不到 prompt 時）
 `cmd submit --completion-regex <regex>`（限 `line`／`background`）把「等什麼」從 profile 的 `prompt_regex` 換成呼叫端自訂的完成標記。完整契約見 `docs/command-completion.md`，要點：
