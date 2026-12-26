@@ -555,17 +555,20 @@ mod coverage_v053 {
         let source = root.path().join("source.wal");
         let base = root.path().join("archive.wal");
         std::fs::write(&source, b"source bytes").unwrap();
-        for suffix in 0..1000 {
-            let path = suffixed_path(&base, suffix);
-            std::fs::write(path, suffix.to_string()).unwrap();
+        // 檔名由測試自己列出（本名、.1～.999），不借用產品的組名函式。
+        let archives: Vec<_> = std::iter::once(base.clone())
+            .chain((1..1000).map(|n| root.path().join(format!("archive.wal.{n}"))))
+            .collect();
+        for (n, path) in archives.iter().enumerate() {
+            std::fs::write(path, n.to_string()).unwrap();
         }
         let error = WindowsWalFs.rename_noreplace_or_suffix(&source, &base).unwrap_err();
         assert_eq!(error.winerror, Some(ERROR_ALREADY_EXISTS as i32));
         assert_eq!(std::fs::read(&source).unwrap(), b"source bytes");
-        for suffix in 0..1000 {
-            assert_eq!(std::fs::read_to_string(suffixed_path(&base, suffix)).unwrap(), suffix.to_string());
+        for (n, path) in archives.iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), n.to_string());
         }
-        assert!(!suffixed_path(&base, 1000).exists());
+        assert!(!root.path().join("archive.wal.1000").exists());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1001);
     }
 
