@@ -1045,6 +1045,12 @@ struct Shared {
     #[cfg(feature = "test-fakes")]
     ready_notifications: Mutex<Vec<Sender<String>>>,
     watcher_changed: (Sender<()>, Receiver<()>),
+    /// 單元測試專用：不耗盡主機資源即可注入關閉工作者建立失敗。
+    #[cfg(all(test, feature = "test-fakes"))]
+    reject_custody_closer: AtomicBool,
+    /// 單元測試專用：固定在 open 已認領、adopt 尚未提交的交錯點。
+    #[cfg(all(test, feature = "test-fakes"))]
+    open_before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 在途的背景工作數：開埠／持久化工作者已受理、尚未執行完的工作，以及已建立、尚未結束的 attach worker 執行緒。工作
     /// 送出最後一個事件（`BridgeOpened`、`StateCommitted`、收尾後的重新 attach）之後才減一；測試台以它判定靜止。
     background_jobs: Arc<AtomicUsize>,
@@ -1186,6 +1192,17 @@ struct Shared {
     /// 暫停點（重現「先取消、後登記」：停止者在登記前送達，`ClaimForStop` 寫入 tombstone）。
     #[cfg(feature = "test-fakes")]
     external_attach_pre_register_hook: Mutex<Option<ByIdTestHook>>,
+    /// 只供單元測試：再偵測完成、交回 actor 前的交錯點。
+    #[cfg(all(test, feature = "test-fakes"))]
+    reattach_pre_offer_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// 只供單元測試：模擬 bind 持久化執行緒無法建立。
+    #[cfg(all(test, feature = "test-fakes"))]
+    reject_bind_persist_spawn: AtomicBool,
+    /// 只供單元測試：bind 的等待時鐘與釋放條件變數鎖前的通知點。
+    #[cfg(all(test, feature = "test-fakes"))]
+    bind_wait_clock: Mutex<Option<Arc<dyn Fn() -> Instant + Send + Sync>>>,
+    #[cfg(all(test, feature = "test-fakes"))]
+    bind_pre_wait_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 只供測試（test-fakes）：W6 rematerialize 的 SetProfile 已由 actor 接受、manager 改名之前的一次性暫停點。
     #[cfg(feature = "test-fakes")]
     rematerialize_after_set_profile_hook: Mutex<Option<SidTestHook>>,
@@ -2210,7 +2227,7 @@ impl Shared {
         let key = by_id.clone();
         let slot = Arc::new(Mutex::new(Some((parts, notify))));
         let thread_slot = Arc::clone(&slot);
-        let spawned = std::thread::Builder::new()
+        let spawn = || std::thread::Builder::new()
             .name(format!("serialwrap-custody-close-{by_id}"))
             .spawn(move || {
                 // 建構者可能仍在持鎖撤銷預留：越過這個屏障後才碰 UART。
@@ -2220,6 +2237,14 @@ impl Shared {
                     shared.finish_custody_close(&key, token, parts.close(), notify);
                 }
             });
+        #[cfg(all(test, feature = "test-fakes"))]
+        let spawned = if self.reject_custody_closer.swap(false, Ordering::SeqCst) {
+            Err(std::io::Error::other("測試拒絕建立關閉工作者"))
+        } else {
+            spawn()
+        };
+        #[cfg(not(all(test, feature = "test-fakes")))]
+        let spawned = spawn();
         if let Err(error) = spawned {
             let work = lock(&slot).take();
             if let Some((parts, notify)) = work {
@@ -5685,6 +5710,13 @@ impl Shared {
         // 第 3 步：鎖內存回 `Held{Session}`，以不變的 ActorId 寫入 owner，再 `try_send CustodyOffer`；送不出去（Full）
         // 由 actor 的 `CustodyPoll` 補收，actor 已結束（Disconnected）就由此關閉並結算（設計 §3.1.5）。Python 再偵測不寫
         // sticky（`_maybe_persist_sticky` 只在動態 attach；審查 F65）。
+        #[cfg(all(test, feature = "test-fakes"))]
+        {
+            let hook = lock(&self.reattach_pre_offer_hook).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let offered = {
             let mut inner = lock(&self.inner);
             let actor = inner
@@ -7308,6 +7340,13 @@ impl OpenCtx {
                 OpenFailure::CloseBlocked,
             ));
         }
+        #[cfg(all(test, feature = "test-fakes"))]
+        {
+            let hook = lock(&self.shared.open_before_commit).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         // L3：catalog 的提交與 bridge 的提交使用同一 ownership 鎖。
         let mut catalog_commit = lock(&self.shared.inner);
         if self.profile_generation != self.shared.catalog().generation {
@@ -8749,16 +8788,30 @@ impl EffectExecutor for ManagerExec {
                         .clock
                         .settle_tracker()
                         .map(|tracker| tracker.unit("bind-persist"));
-                    let submitted = std::thread::Builder::new()
-                        .name("serialwrap-bind-persist".into())
-                        .spawn(move || {
-                            #[cfg(feature = "test-fakes")]
-                            let _settle_bound =
-                                settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
-                            let result = shared.commit_sync_kind(|_| {}, false);
-                            let _ =
-                                control.send(ControlEvent::StateCommitted { commit_id, result });
-                        });
+                    let spawn = move || {
+                        std::thread::Builder::new()
+                            .name("serialwrap-bind-persist".into())
+                            .spawn(move || {
+                                #[cfg(feature = "test-fakes")]
+                                let _settle_bound =
+                                    settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
+                                let result = shared.commit_sync_kind(|_| {}, false);
+                                let _ =
+                                    control.send(ControlEvent::StateCommitted { commit_id, result });
+                            })
+                    };
+                    #[cfg(all(test, feature = "test-fakes"))]
+                    let submitted = if self
+                        .shared
+                        .reject_bind_persist_spawn
+                        .swap(false, Ordering::SeqCst)
+                    {
+                        Err(std::io::Error::other("測試注入 bind 持久化執行緒建立失敗"))
+                    } else {
+                        spawn()
+                    };
+                    #[cfg(not(all(test, feature = "test-fakes")))]
+                    let submitted = spawn();
                     if submitted.is_err() {
                         let _ = failed.send(ControlEvent::StateCommitted {
                             commit_id,
@@ -9197,6 +9250,10 @@ impl SessionManager {
             placeholder_retire_pre_commit_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             placeholder_retire_post_persist_hook: Mutex::new(None),
+            #[cfg(all(test, feature = "test-fakes"))]
+            reject_custody_closer: AtomicBool::new(false),
+            #[cfg(all(test, feature = "test-fakes"))]
+            open_before_commit: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             alias_pre_lock_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -9229,6 +9286,14 @@ impl SessionManager {
             shutdown_pre_retired_check_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             external_attach_pre_register_hook: Mutex::new(None),
+            #[cfg(all(test, feature = "test-fakes"))]
+            reattach_pre_offer_hook: Mutex::new(None),
+            #[cfg(all(test, feature = "test-fakes"))]
+            reject_bind_persist_spawn: AtomicBool::new(false),
+            #[cfg(all(test, feature = "test-fakes"))]
+            bind_wait_clock: Mutex::new(None),
+            #[cfg(all(test, feature = "test-fakes"))]
+            bind_pre_wait_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             rematerialize_after_set_profile_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -10094,7 +10159,14 @@ impl SessionManager {
         }
 
         self.pump();
-        let deadline = Instant::now() + ATTACH_OP_WAIT;
+        let wait_now = || {
+            #[cfg(all(test, feature = "test-fakes"))]
+            if let Some(clock) = lock(&self.shared.bind_wait_clock).clone() {
+                return clock();
+            }
+            Instant::now()
+        };
+        let deadline = wait_now() + ATTACH_OP_WAIT;
         if let Some(sid) = self.resolve(selector) {
             if !lock(&self.shared.inner).stopping {
                 if let Some(public) = self.shared.session_public(&sid) {
@@ -10149,7 +10221,14 @@ impl SessionManager {
                     }
                     continue;
                 }
-                let now = Instant::now();
+                #[cfg(all(test, feature = "test-fakes"))]
+                {
+                    let hook = lock(&self.shared.bind_pre_wait_hook).take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                }
+                let now = wait_now();
                 if now >= deadline {
                     drop(inner);
                     return Ok(self.attach_op_stalled_reply(&sid));
@@ -13110,3 +13189,7 @@ impl Shared {
         names.into_iter().chain(retry_at).min()
     }
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "../tests/coverage/session_manager.rs"]
+mod coverage_tests;

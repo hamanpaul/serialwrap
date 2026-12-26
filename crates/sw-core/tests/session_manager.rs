@@ -1304,6 +1304,36 @@ fn alias_set_persists_but_not_applied_after_restart() {
 }
 
 #[test]
+fn alias_by_id_offline_persists_and_unassign_removes_row() {
+    let m = ManagerRig::templates_only();
+    let assigned = rpc(m.mgr.alias_assign("/s/by-id/offline", "bench", Some("shell")));
+    assert!(is_ok(&assigned), "{assigned:?}");
+    assert_eq!(s_of(&assigned, "alias").as_deref(), Some("bench"));
+    assert_eq!(s_of(&assigned, "device_by_id").as_deref(), Some("/s/by-id/offline"));
+
+    let restarted = m.restart();
+    let loaded = restarted.load_state_now();
+    let row = loaded.aliases.get("bench").expect("重啟後應保留 alias");
+    assert_eq!(row.get("device_by_id"), Some(&PyValue::from("/s/by-id/offline")));
+    assert_eq!(row.get("profile"), Some(&PyValue::from("shell")));
+
+    let spare = rpc(restarted.mgr.alias_assign("/s/by-id/spare", "spare", Some("shell")));
+    assert!(is_ok(&spare), "{spare:?}");
+    let mut expected = restarted.load_state_now().aliases;
+    assert!(expected.remove("bench").is_some());
+    assert!(expected.contains_key("spare"));
+    let removed = rpc(restarted.mgr.alias_unassign("bench"));
+    assert!(is_ok(&removed), "{removed:?}");
+    assert_eq!(s_of(&removed, "alias").as_deref(), Some("bench"));
+    assert_eq!(restarted.load_state_now().aliases, expected);
+    let missing = rpc(restarted.mgr.alias_unassign("bench"));
+    assert_eq!(missing, sw_proto::pydict! {
+        "ok" => false, "error_code" => "ALIAS_NOT_FOUND", "alias" => "bench"
+    });
+    assert_eq!(restarted.load_state_now().aliases, expected);
+}
+
+#[test]
 fn alias_unassign_saves_before_check() {
     let m = ManagerRig::single_target(SHELL_PROFILE).ready();
     let before = m.state_writes();
