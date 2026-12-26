@@ -2915,6 +2915,94 @@ fn i415_review_redrawn_prompt_gets_own_half_line_deadline() {
     }
 }
 
+/// E1：整批與換行零間隔切開皆走相同發布入口。
+fn inject_prompt_identity_rx(h: &ActorRig, text: &str, split: bool) {
+    if split {
+        for part in text.split_inclusive('\n') {
+            h.inject_rx_reader_processed(part.as_bytes());
+        }
+    } else {
+        h.inject_rx_reader_processed(text.as_bytes());
+    }
+}
+
+/// V053-8ac6347-1：log 的 CR 沒有新 prompt，不能丟掉已定下的重顯半行判定。
+#[test]
+fn i415_e1_log_cr_preserves_redisplayed_half_line() {
+    for split in [false, true] {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"less f\r");
+        h.inject_rx_reader_processed(b"less f\r\n(END)");
+        g.human(b"q");
+        let id = submit(h, "printf X");
+        let first = th + MS;
+        advance_to(h, first);
+        inject_prompt_identity_rx(h, "\r\nroot@t:/# ", split);
+        advance_to(h, first + MS);
+        h.inject_rx_reader_processed(b"q");
+        advance_to(h, first + SETTLE);
+        assert_waiting(h, &id, "已定下重顯 q 的半行判定");
+        advance_to(h, first + 300 * MS);
+        inject_prompt_identity_rx(h, "\rlog\r\n", split);
+        advance_to(h, first + 501 * MS);
+        assert_waiting(h, &id, "log 的 CR 不是新 prompt，半行仍受保護");
+        g.human(b"\x15");
+        h.inject_rx_reader_processed(b"\r\x1b[2Kroot@t:/# ");
+        advance_to(h, first + 501 * MS + q_ns());
+        wait_agent_tx(h, &id);
+        assert_eq!(cmd_tx_rows(h, &id).len(), 1, "split={split}：清行後恰一筆 TX");
+        assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+    }
+}
+
+fn redrawn_prompt_identity_pair(home: &str) {
+    for prompt in ["root@t:/new# ", "root@t:/old# "] {
+        for split in [false, true] {
+            let g = gate_rig();
+            let h = &g.h;
+            let th = g.human(b"less f\r");
+            h.inject_rx_reader_processed(b"less f\r\n(END)");
+            g.human(b"q");
+            let id = submit(h, "printf X");
+            let first = th + MS;
+            advance_to(h, first);
+            inject_prompt_identity_rx(h, "\r\nroot@t:/old# ", split);
+            advance_to(h, first + MS);
+            h.inject_rx_reader_processed(format!("output{home}\x1b[2K").as_bytes());
+            let redrawn = first + 300 * MS;
+            advance_to(h, redrawn);
+            assert_waiting(h, &id, "清行後沒有候選");
+            h.inject_rx_reader_processed(prompt.as_bytes());
+            advance_to(h, redrawn + q_ns());
+            assert_waiting(h, &id, "新 prompt 滿 Q 仍須等 200 ms");
+            advance_to(h, redrawn + SETTLE - 1);
+            assert_waiting(h, &id, "新 prompt＋200 ms−1 ns");
+            advance_to(h, redrawn + SETTLE);
+            wait_agent_tx(h, &id);
+            let rows = cmd_tx_rows(h, &id);
+            assert_eq!(rows.len(), 1, "home={home:?} split={split} prompt={prompt}");
+            assert_eq!(rows[0].get("mono_ts_ns").and_then(PyValue::as_i64), Some((redrawn + SETTLE) as i64));
+            assert!(!h.rx.human_tx_state().pending_human);
+            assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+        }
+    }
+}
+
+/// V053-1dc74e3-1：CSI 1G／G 回第一欄清行後的新 prompt 有自己的 200 ms。
+#[test]
+fn i415_e1_cursor_home_redraw_gets_new_identity() {
+    for home in ["\x1b[1G", "\x1b[G"] {
+        redrawn_prompt_identity_pair(home);
+    }
+}
+
+/// E1 反方向：CR 清行後真的出現新 prompt 時，同字面也不能沿用舊判定。
+#[test]
+fn i415_e1_cr_redraw_gets_new_identity() {
+    redrawn_prompt_identity_pair("\r");
+}
+
 /// V053-1dc74e3-2：C 已過之後補換行才恢復候選，結清不能倒填成舊 C。
 #[test]
 fn i415_review_restored_candidate_settles_at_restoring_rx() {
