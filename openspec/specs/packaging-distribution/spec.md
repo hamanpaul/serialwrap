@@ -1,7 +1,8 @@
 # packaging-distribution Specification
 
 ## Purpose
-TBD - created by archiving change install-flow-systemd-pipx. Update Purpose after archive.
+定義 serialwrap 套件的安裝方式、命令入口點、依賴與資產打包，以及跨平台發行所需的相容介面與 Windows 建置。
+
 ## Requirements
 ### Requirement: pipx + git+SHA 安裝
 serialwrap SHALL 可透過 `pipx install "git+https://github.com/hamanpaul/serialwrap@<tag或SHA>"` 安裝，並把依賴隔離於 pipx 管理的 venv。

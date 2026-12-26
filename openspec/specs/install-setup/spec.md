@@ -1,7 +1,8 @@
 # install-setup Specification
 
 ## Purpose
-TBD - created by archiving change install-flow-systemd-pipx. Update Purpose after archive.
+定義安裝後 setup 的資產物化、監管模式轉換、環境診斷與舊版遷移行為，並規範既有設定保護及切換時的忙碌護欄。
+
 ## Requirements
 ### Requirement: setup 物化資產到使用者可寫位置
 `serialwrap setup` SHALL 把套件內預設 profiles、agent skill、minicom wrappers 物化到使用者可寫位置，且 MUST NOT 覆蓋使用者已存在的 profiles（除非 `--force`）。
