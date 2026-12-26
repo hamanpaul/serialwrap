@@ -36,7 +36,7 @@ fn whitelist_method_retries_socket_error_with_backoff() {
 
 #[test]
 fn non_whitelist_never_retries() {
-    // 由權威契約取得非白名單集合（含 issue 182 的 reload），逐一驗證三種 transient 失敗只連線一次。
+    // 由權威契約取得非白名單集合（含 issue 182 的 reload、SC-43 的 event.test），逐一驗證三種 transient 失敗只連線一次。
     let wl = sw_proto::constants::RETRYABLE_READONLY_METHODS;
     let methods: Vec<&str> = sw_proto::rpc_types::Method::known()
         .iter()

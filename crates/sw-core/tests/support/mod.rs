@@ -305,6 +305,9 @@ pub struct CoreHarness {
     pub release_claim_requests: Vec<(String, Instant)>,
     /// 單次事件的帳本替身輸入；預設空帳本，與無 manager 的 executor 相同。
     pub custody_observation: Option<sw_core::custody::CustodyBarrier>,
+    /// SC-43：模擬正式 executor 的交付確認；故障案例可關閉後自行送負面確認。
+    pub auto_ack_session_events: bool,
+    pub session_event_observer: Option<Arc<dyn sw_core::uart_bridge::RxObserver>>,
 }
 
 struct HarnessWorkers {
@@ -410,7 +413,9 @@ impl CoreHarness {
             bg_index: sw_core::capture::BackgroundIndex::new(),
             unconfirmed_closes: unconfirmed.clone(),
         };
-        let core = SessionCore::new(profile, "yaml-target", deps);
+        let mut core = SessionCore::new(profile, "yaml-target", deps);
+        // 測試只用假拓樸，STALL 通知不得碰主機 sysfs。
+        core.set_usb_topology(std::sync::Arc::new(sw_pal::fakes::usb::FakeUsb(None)));
 
         CoreHarness {
             core,
@@ -444,6 +449,8 @@ impl CoreHarness {
             p6: P6HarnessState::new(input_epoch_pub),
             next_release_claims: Vec::new(),
             release_claim_requests: Vec::new(),
+            auto_ack_session_events: true,
+            session_event_observer: None,
             custody_observation: None,
         }
     }
@@ -926,6 +933,18 @@ impl CoreHarness {
                 }
             }
             for effect in effects {
+                if let Effect::PrepareSessionEvent(name) = &effect {
+                    if let Some(observer) = &self.session_event_observer {
+                        observer.prepare_session_event("COM0", name);
+                    }
+                }
+                if self.auto_ack_session_events {
+                    if let Effect::SessionEvent(name) = &effect {
+                        let delivered = self.session_event_observer.as_ref()
+                            .is_none_or(|o| o.on_session_event("COM0", name));
+                        pending.insert(0, MailboxItem::Control(ControlEvent::SessionEventDelivered { name, delivered }));
+                    }
+                }
                 // P6：記錄 console／human TX 效果；auto-complete 的結算排在本批之後投遞。
                 if let Some(ev) = self.record_p6(&effect) {
                     pending.insert(0, MailboxItem::Control(ev));
@@ -1675,7 +1694,7 @@ impl EffectExecutor for RigExec {
                     let _ = tx.try_send(ControlEvent::HumanTxCompleted { tag, report });
                 }
             }
-            Effect::PollCustody { .. } => {}
+            Effect::SessionEvent(_) | Effect::PrepareSessionEvent(_) | Effect::PollCustody { .. } => {}
             // S2-PAR-wp510r R5：ActorRig 不驅動 OD-63 佔位的 W1（佔位測試走 ManagerRig／ServiceRig）。
             Effect::PrepareHandoffWorker
             | Effect::OpenPlaceholderRaw { .. }
@@ -2093,6 +2112,8 @@ impl ActorRig {
         let exec_profile = profile.clone();
         let rig_profile = exec_profile.clone();
         let mut core = SessionCore::new(profile, "yaml-target", deps);
+        // actor 測試也只從假拓樸取得通知 busid。
+        core.set_usb_topology(std::sync::Arc::new(sw_pal::fakes::usb::FakeUsb(None)));
         setup(&mut core);
         let current_tx: Arc<Mutex<Option<TxWriterHandle>>> = Arc::new(Mutex::new(None));
         let mailbox = Mailbox::new(256, 1024);
@@ -4217,6 +4238,8 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::OpenPlaceholderRaw { .. } => "OpenPlaceholderRaw",
         Effect::RetirePlaceholder { .. } => "RetirePlaceholder",
         Effect::DiscardHandoffWorker { .. } => "DiscardHandoffWorker",
+        Effect::SessionEvent(_) => "SessionEvent",
+        Effect::PrepareSessionEvent(_) => "PrepareSessionEvent",
     }
 }
 

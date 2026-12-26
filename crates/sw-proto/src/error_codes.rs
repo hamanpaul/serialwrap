@@ -209,6 +209,18 @@ pub enum ErrorCode {
     UnknownEventCmd,
     /// profile 名稱不存在
     UnknownProfile,
+    /// session 有命令、lease、human 使用或 tty 外部持有者；拒絕重置
+    UsbResetBusy,
+    /// authorized 切換失敗；不宣稱重置成功
+    UsbResetFailed,
+    /// authorized 已切換，但 15 秒內未確認同 by-id 重新列舉或 TRANSPORT_STALL 未清除
+    UsbResetNotRecovered,
+    /// authorized 不可寫；未 release、未寫入、不提權
+    UsbResetPermissionDenied,
+    /// 同一 USB 裝置有其他序列埠（含未綁定埠），未明確允許共同重置
+    UsbResetShared,
+    /// Windows、非 USB、sysfs 無法讀取或拓樸改變，無法安全解析 USB 裝置
+    UsbResetUnavailable,
     /// WAL 曾寫入過（current_seq 大於 0）但目前的 WAL 檔不存在
     WalMissing,
 }
@@ -959,6 +971,48 @@ impl ErrorCode {
             status: Status::Existing,
         },
         ErrorMeta {
+            code: "USB_RESET_BUSY",
+            interfaces: &[Interface::CliLocal],
+            retryable: Retryable::No,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
+            code: "USB_RESET_FAILED",
+            interfaces: &[Interface::CliLocal],
+            retryable: Retryable::No,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
+            code: "USB_RESET_NOT_RECOVERED",
+            interfaces: &[Interface::CliLocal],
+            retryable: Retryable::No,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
+            code: "USB_RESET_PERMISSION_DENIED",
+            interfaces: &[Interface::CliLocal],
+            retryable: Retryable::No,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
+            code: "USB_RESET_SHARED",
+            interfaces: &[Interface::CliLocal],
+            retryable: Retryable::No,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
+            code: "USB_RESET_UNAVAILABLE",
+            interfaces: &[Interface::CliLocal],
+            retryable: Retryable::No,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
             code: "WAL_MISSING",
             interfaces: &[Interface::Rpc],
             retryable: Retryable::Conditional,
@@ -1071,6 +1125,12 @@ impl ErrorCode {
             ErrorCode::UnknownBenchCode => "UNKNOWN_BENCH_CODE",
             ErrorCode::UnknownEventCmd => "UNKNOWN_EVENT_CMD",
             ErrorCode::UnknownProfile => "UNKNOWN_PROFILE",
+            ErrorCode::UsbResetBusy => "USB_RESET_BUSY",
+            ErrorCode::UsbResetFailed => "USB_RESET_FAILED",
+            ErrorCode::UsbResetNotRecovered => "USB_RESET_NOT_RECOVERED",
+            ErrorCode::UsbResetPermissionDenied => "USB_RESET_PERMISSION_DENIED",
+            ErrorCode::UsbResetShared => "USB_RESET_SHARED",
+            ErrorCode::UsbResetUnavailable => "USB_RESET_UNAVAILABLE",
             ErrorCode::WalMissing => "WAL_MISSING",
         }
     }
@@ -1179,6 +1239,12 @@ impl ErrorCode {
             "UNKNOWN_BENCH_CODE" => Some(ErrorCode::UnknownBenchCode),
             "UNKNOWN_EVENT_CMD" => Some(ErrorCode::UnknownEventCmd),
             "UNKNOWN_PROFILE" => Some(ErrorCode::UnknownProfile),
+            "USB_RESET_BUSY" => Some(ErrorCode::UsbResetBusy),
+            "USB_RESET_FAILED" => Some(ErrorCode::UsbResetFailed),
+            "USB_RESET_NOT_RECOVERED" => Some(ErrorCode::UsbResetNotRecovered),
+            "USB_RESET_PERMISSION_DENIED" => Some(ErrorCode::UsbResetPermissionDenied),
+            "USB_RESET_SHARED" => Some(ErrorCode::UsbResetShared),
+            "USB_RESET_UNAVAILABLE" => Some(ErrorCode::UsbResetUnavailable),
             "WAL_MISSING" => Some(ErrorCode::WalMissing),
             _ => None,
         }

@@ -307,6 +307,9 @@ impl sw_pal::traits::Clock for FreezeClock {
     fn sleep(&self, d: std::time::Duration) {
         self.native.sleep(d);
     }
+    fn subscribe_changes(&self) -> sw_pal::clock::ClockChanges {
+        self.native.subscribe_changes()
+    }
 }
 /// L1／L2／L4／L7：真 daemon 組裝、原生 RPC、兩個記憶體 DUT、開著的 human console 與 capture。
 #[test]

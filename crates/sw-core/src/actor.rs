@@ -985,6 +985,7 @@ fn dispatch(
         MailboxItem::Control(ControlEvent::LoginFinished { .. }) => (None, "LoginFinished"),
         MailboxItem::Control(ControlEvent::Timer(_)) => (None, "Timer"),
         MailboxItem::Control(ControlEvent::StateCommitted { .. }) => (None, "StateCommitted"),
+        MailboxItem::Control(ControlEvent::SessionEventDelivered { .. }) => (None, "SessionEventDelivered"),
         MailboxItem::Control(ControlEvent::Tick) => (None, "Tick"),
         // P8 Task 8：flash 事件的 `FlashReply` 隨事件移入 core；panic 時被丟棄，呼叫端以通道斷線收斂。
         MailboxItem::Control(ControlEvent::FlashSyncProbeStart { .. }) => {
@@ -1070,6 +1071,7 @@ fn dispatch(
                 | ControlEvent::DrainDataBarrier { .. }
                 | ControlEvent::OpFinished { .. }
                 | ControlEvent::LoginFinished { .. }
+                | ControlEvent::SessionEventDelivered { .. }
                 | ControlEvent::Tick
                 | ControlEvent::ShutdownGate { .. }
                 | ControlEvent::ShutdownFlushWaiters

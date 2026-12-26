@@ -4047,6 +4047,7 @@ impl Shared {
         inner.end_name_wait(by_id);
         let unused_handle_token = inner.custody.alloc_token();
         if inner.stopping {
+            let reason = "shutdown";
             drop(inner);
             if let Some(pre) = preopened {
                 self.enqueue_custody_job(crate::custody::ActorExitedJob::CloseHeld {
@@ -4055,7 +4056,7 @@ impl Shared {
                     parts: Some(pre.parts),
                 });
             }
-            self.warn(format!("shutdown 中，略過 attach {by_id}"));
+            self.warn(format!("{reason} 中，略過 attach {by_id}"));
             return;
         }
         // wp510 第 13 項：未確認關閉的 by_id 不再 attach（Python `_spawn_attach` 見 `_draining_by_ids` 即早退，
@@ -8265,6 +8266,21 @@ impl EffectExecutor for ManagerExec {
         feedback: &mut std::collections::VecDeque<ControlEvent>,
     ) {
         match e {
+            Effect::PrepareSessionEvent(event) => {
+                let com = self.com();
+                for observer in lock(&self.shared.rx_observers).iter() {
+                    observer.prepare_session_event(&com, event);
+                }
+            }
+            Effect::SessionEvent(event) => {
+                let com = self.com();
+                let mut delivered = true;
+                for observer in lock(&self.shared.rx_observers).iter() {
+                    delivered &= observer.on_session_event(&com, event);
+                }
+                feedback.push_back(ControlEvent::SessionEventDelivered { name: event, delivered });
+            }
+
             Effect::ConsoleAdopt {
                 token,
                 client_id,
@@ -8598,6 +8614,7 @@ impl EffectExecutor for ManagerExec {
             Effect::Schedule { .. } => {
                 // actor 迴圈自行排程（dispatch 不會把 Schedule 交給 executor）。
             }
+            Effect::SessionEvent(_) | Effect::PrepareSessionEvent(_) => unreachable!("SessionEvent 必須經立即回饋佇列處理"),
             Effect::WalMeta { cmd_id, meta } => {
                 let com = self.com();
                 let _ = self.shared.wal.append(WalAppendReq {
@@ -9539,8 +9556,9 @@ impl SessionManager {
             // T-1：RPC 進入時先算絕對期限，隨 request 傳入 actor，再記在被等待的對象上；actor 受理較晚不會重設期限。
             // `WaitAck::Release` 告知 RPC 執行緒同一期限，逾時時送 `ReleaseDeadlineElapsed`；Python 在取得 lock 前起算並保存
             // 首次期限（`origin/main:sw_core/session_manager.py:3084-3086`、`:3122-3124`）。
-            let SessionRequest::Release { source, reason } = req else {
-                unreachable!("is_release 已確認");
+            let (source, reason) = match req {
+                SessionRequest::Release { source, reason } => (source, reason),
+                _ => unreachable!("is_release 已確認"),
             };
             match self.shared.actor_of(sid) {
                 Some(actor) => actor.request_with_ack_notice(
@@ -9816,8 +9834,7 @@ impl SessionManager {
         ack.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()
     }
 
-    /// `{by_id, real_path}`，依 by_id 排序。`by_id` 照舊是掃描來源保留的名稱（BC-34 Y12 的改名只在 manager 內部，
-    /// 不改變 `device.list` 的輸出）。
+    /// `{by_id, real_path}` 依 by_id 排序；保留掃描來源名稱。
     pub fn list_devices(&self) -> Vec<PyDict> {
         let mut devices: Vec<(String, String)> = lock(&self.shared.inner)
             .devices

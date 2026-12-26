@@ -709,6 +709,13 @@ impl Service {
                 Ok(pydict! { "ok" => true, "cleared" => int(cleared) })
             }
             "event.reload" => Ok(spread(engine.reload()?)),
+            "event.test" => {
+                let selector = p.str_or("selector", "")?;
+                let name = p.str_or("event", "")?;
+                if selector.is_empty() || !matches!(name.as_str(), "transport_stall" | "transport_recovered") { return Ok(invalid_args()); }
+                let rules = engine.test_session_event(&selector, &name)?;
+                Ok(pydict! { "ok" => true, "event" => name, "selector" => selector, "matched_rules" => PyValue::List(rules.into_iter().map(PyValue::from).collect()) })
+            }
             _ => {
                 let entries =
                     engine.tail(raw("rule_id"), raw("selector"), raw("since_ts"), raw("n"))?;
@@ -1431,7 +1438,7 @@ impl Service {
             // `catch_unwind` 轉 `EXCEPTION` 且 daemon 存活。產品 build 不編譯此分支（落入 METHOD_NOT_FOUND）。
             "event.rule_set" | "event.rule_delete" | "event.rule_list" | "event.rule_get"
             | "event.com_enable" | "event.com_disable" | "event.com_status" | "event.reset"
-            | "event.reload" | "event.tail"
+            | "event.reload" | "event.tail" | "event.test"
                 if self.engine.get().is_some() =>
             {
                 let engine = Arc::clone(self.engine.get().expect("guarded"));

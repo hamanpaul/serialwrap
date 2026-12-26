@@ -366,3 +366,24 @@ fn event_rpc_does_not_block_other_sessions() {
     assert_eq!(got.get("entries").unwrap().as_array().unwrap().len(), 1);
     engine.stop(Instant::now() + Duration::from_secs(1));
 }
+
+/// T3：新規則透過 RPC 可註冊、列出與預覽；預覽不執行 handler、不改 edge。
+#[test]
+fn t3_session_event_rpc_list_and_preview() {
+    let r = rig();
+    let body = RULE.replace("\"kind\":\"tool\"", "\"kind\":\"session_event\"")
+        .replace("\"kind\":\"contains\",\"value\":\"x\"", "\"kind\":\"event\",\"value\":\"transport_stall\"");
+    assert_eq!(r.rig.call("event.rule_set", &body)["ok"], PyValue::Bool(true));
+    let listed = r.rig.call("event.rule_list", "{}");
+    assert!(j(&listed).contains("session_event"));
+    let matched = r.rig.call("event.test", r#"{"selector":"COM0","event":"transport_stall"}"#);
+    assert_eq!(matched["matched_rules"], PyValue::List(vec![PyValue::from("o.n")]));
+    let missed = r.rig.call("event.test", r#"{"selector":"COM1","event":"transport_stall"}"#);
+    assert_eq!(missed["matched_rules"], PyValue::List(vec![]));
+    assert_eq!(r.rig.call("event.test", r#"{"selector":"COM0","event":"unknown"}"#)["ok"], PyValue::Bool(false));
+    let log = std::fs::read_to_string(r.dir.path().join("events.ndjson")).unwrap();
+    assert!(!log.contains("match_recorded"));
+    assert!(!log.contains("fire_completed"));
+    assert!(!r.dir.path().join("rt/transport-stalls.json").exists());
+    r.engine.stop(Instant::now() + Duration::from_secs(30));
+}

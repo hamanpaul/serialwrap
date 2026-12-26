@@ -3,7 +3,10 @@ type: feat
 scope: daemon
 ---
 
-- Rust daemon 支援 `daemon.reload`／`serialwrap daemon reload`，以不可變 catalog 整批重讀 profile YAML（不含 config.yaml），失敗保留舊設定；status 回報世代、來源 mtime 與 SHA-256 摘要。重讀不動既有 UART、lease、console、capture 或背景命令，下一次指定 session 的 clear／無連線 attach 才套用新設定（issue 182）。
-- 新增 target 限板子尚未插上，裝置（含已知別名、實體路徑）、COM 或 alias 被占用（含離線持久化指派）時整批拒絕。在線板可用 session pin＋session clear 套用 template，或重啟 daemon 讓新增 target 生效；重讀與 alias 指派共用操作鎖，保留既有指派及有效自動 alias。
-- fallback 偵測重物化至 bridge 提交／attach 失敗之間，重讀回 `PROFILE_RELOAD_CONFLICT` 並列出 COM，完成後可重試；移除跨世代撤回路徑，避免與 pin／alias 指派交錯而用錯鮑率或覆寫指派。提交、失敗、取消、session 移除與 actor 結束均關閉窗口；重物化之前的世代改變仍依新設定重偵測。
-- 修正離線手動 attach 的 UART 套用、動態 COM 預配衝突、具名 profile 清單、新 target YAML alias、status 告警與 fallback self-test 世代同步；世代重試保留 holder 預查及 force，同名命中也重物化。daemon help 使用 Rust-only golden，C04 核對 Rust-only 錯誤碼來源；並行 alias 回歸以實際取鎖阻擋事件交握。
+新增 `serialwrap daemon reload`（RPC `daemon.reload`，issue 182）：改完 profile YAML 不必再重啟 daemon。
+
+- 整批讀取並驗證後一次套用；任何一個檔有誤或與現有裝置衝突時，全部保留舊設定並說明是哪個檔、哪個 COM。
+- 重讀本身不送任何資料到板子，既有連線、lease、console、擷取與背景命令都不受影響。各 session 在下一次 `session clear` 或沒有連線時的 attach 才套用新設定。
+- 新增 target 只在板子還沒插上，而且裝置、COM 與 alias 都沒有被占用時接受。板子已經在線時，請用 session pin 加 `session clear` 套用，或重啟 daemon。
+- 有 session 正在自動偵測 profile 時會請你稍後重試，並列出是哪個 COM。
+- `daemon status` 多了設定的世代、載入時間與來源檔摘要。`config.yaml` 不在重讀範圍。

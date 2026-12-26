@@ -22,7 +22,7 @@ CASES = sorted(p for p in GOLDEN.glob("*.json") if p.name != "_meta.json")
 # Stage 1B Rust-only 擴充（SC-22／SC-23／SC-24／SC-36／SC-42，absolute_only）使這些群組的 `--help` 與 Python 基線必然不同；
 # Rust 輪改以 `capture_cli_help.py --rust-only`（Python 3.12.3 argparse＋同一組擴充）擷取的 golden 為 oracle。
 RUST_ONLY_HELP = repo_root() / "contracts" / "cli_help" / "rust_only"
-RUST_ONLY_HELP_GROUPS = ("setup", "supervision-mode", "daemon")
+RUST_ONLY_HELP_GROUPS = ("setup", "supervision-mode", "daemon", "device", "event")
 pytestmark = [pytest.mark.core_portable, pytest.mark.process_rpc]
 
 

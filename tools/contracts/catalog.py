@@ -51,6 +51,7 @@ APPROVAL_OWNER_BY_BASIS: Final[Mapping[str, str]] = types.MappingProxyType({
 CLI_CONTEXTS: Final[tuple[str, ...]] = (
     "_run_rpc", "daemon start", "daemon status", "daemon stop", "daemon restart", "event", "connect", "benches", "remote", "setup",
     "service <action>", "cmd submit", "profile test", "doctor", "argparse-boundary", "fallthrough",
+    "device usb-reset",
 )
 # §11.3 六項不變量；ID 與 P2 cases.yaml 的 invariants 欄一致
 SAFETY_INVARIANTS: Final[tuple[str, ...]] = (

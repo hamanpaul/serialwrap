@@ -138,12 +138,18 @@ fn long_timeout_floor() {
         ("session recover --selector A", 45.0),
         ("session self-test --selector A", 45.0),
         ("session console-attach --selector A", 45.0),
+        ("device usb-reset --selector A", 45.0), // U1：改由 CLI 執行，以下斷言不產生 RPC。
+        ("--timeout 2 device usb-reset --selector A", 2.0),
         ("file push --selector A --local l --remote r", 5.0),
         ("--timeout 2 session attach --selector A", 2.0),
     ] {
         let n = ns(argv);
-        let (m, _) = request_for(&n).unwrap();
-        assert_eq!(effective_timeout_s(&n, m), want, "{argv}");
+        if argv.contains("device usb-reset") {
+            assert_eq!(request_for(&n), None, "本地重置不得產生 RPC：{argv}");
+        } else {
+            let (m, _) = request_for(&n).expect("既有命令應產生 RPC");
+            assert_eq!(effective_timeout_s(&n, m), want, "{argv}");
+        }
     }
 }
 

@@ -278,7 +278,7 @@ pub fn validate_rule_dict(obj: &PyValue) -> Result<Rule, RuleError> {
     require(rid_ok, format!("rule_id must equal '{derived_id}'"))?;
 
     require(
-        in_str_set(d.get("kind"), &VALID_KIND)?,
+        d.get("kind").and_then(PyValue::as_str) == Some("session_event") || in_str_set(d.get("kind"), &VALID_KIND)?,
         format!("kind must be one of {}", sorted_repr(&VALID_KIND)),
     )?;
     let kind = d["kind"].as_str().unwrap_or_default().to_string();
@@ -315,7 +315,7 @@ pub fn validate_rule_dict(obj: &PyValue) -> Result<Rule, RuleError> {
     };
     let pflags = str_or(pat_raw.get("flags"), "");
     require(
-        in_str_set(pat_raw.get("kind"), &VALID_PATTERN_KIND)?,
+        in_str_set(pat_raw.get("kind"), if kind == "session_event" { &["event"] } else { &VALID_PATTERN_KIND })?,
         "pattern.kind must be 'contains' or 'regex'",
     )?;
     let pkind = pat_raw["kind"].as_str().unwrap_or_default().to_string();
@@ -327,6 +327,10 @@ pub fn validate_rule_dict(obj: &PyValue) -> Result<Rule, RuleError> {
             ))
         }
     };
+    if kind == "session_event" {
+        require(["transport_stall", "transport_recovered"].contains(&pvalue.as_str()), "session_event 僅支援 transport_stall 或 transport_recovered")?;
+        require(pflags.is_empty(), "session_event 不接受 pattern.flags")?;
+    }
     if pkind == "regex" {
         require(
             pvalue.chars().count() <= REGEX_MAX_LEN,
@@ -355,6 +359,8 @@ pub fn validate_rule_dict(obj: &PyValue) -> Result<Rule, RuleError> {
         VALID_SCOPE.contains(&scope.as_str()),
         format!("scope must be one of {}", sorted_repr(&VALID_SCOPE)),
     )?;
+
+    require(kind != "session_event" || scope == "spontaneous", "session_event scope must be spontaneous")?;
 
     let max_fires = match d.get("max_fires") {
         None | Some(PyValue::Null) => None,

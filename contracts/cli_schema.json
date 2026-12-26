@@ -305,6 +305,41 @@
             "local_reject_empty": [],
             "send_null": []
           }
+        },
+        {
+          "name": "usb-reset",
+          "options": [
+            {
+              "flags": [
+                "--selector"
+              ],
+              "action": "store",
+              "dest": "selector",
+              "type": "str",
+              "default": null,
+              "required": true
+            },
+            {
+              "flags": [
+                "--force"
+              ],
+              "action": "store_true",
+              "dest": "force",
+              "default": false
+            }
+          ],
+          "mutex": [],
+          "rpc": null,
+          "x-rust-only": true,
+          "x-errors": [
+            "USB_RESET_UNAVAILABLE",
+            "USB_RESET_PERMISSION_DENIED",
+            "USB_RESET_SHARED",
+            "USB_RESET_BUSY",
+            "USB_RESET_FAILED",
+            "USB_RESET_NOT_RECOVERED"
+          ],
+          "x-note": "CLI 本程序以 session.list／session.get_state 與 health.status 讀取資訊，PAL 檢查並重置；不 release、不 attach，等待同 by-id 最多 15 秒。"
         }
       ]
     },
@@ -2244,6 +2279,44 @@
               "since_ts"
             ]
           }
+        },
+        {
+          "name": "test",
+          "options": [
+            {
+              "flags": [
+                "--selector"
+              ],
+              "action": "store",
+              "dest": "selector",
+              "type": "str",
+              "default": null,
+              "required": true
+            },
+            {
+              "flags": [
+                "--event"
+              ],
+              "action": "store",
+              "dest": "event",
+              "type": "str",
+              "default": null,
+              "required": true
+            }
+          ],
+          "mutex": [],
+          "rpc": {
+            "method": "event.test",
+            "params": {
+              "selector": "selector",
+              "event": "event"
+            },
+            "omit_when_none": [],
+            "omit_when_falsy": [],
+            "local_reject_empty": [],
+            "send_null": []
+          },
+          "x-rust-only": true
         }
       ]
     },
@@ -2650,6 +2723,20 @@
         "INVALID_ARGS": 2
       },
       "note": "無 context：serialwrap: failed: INVALID_ARGS，exit 2"
+    },
+    {
+      "context": "device usb-reset",
+      "success": 0,
+      "failure": 1,
+      "codes": {
+        "USB_RESET_BUSY": 1,
+        "USB_RESET_FAILED": 1,
+        "USB_RESET_NOT_RECOVERED": 1,
+        "USB_RESET_PERMISSION_DENIED": 1,
+        "USB_RESET_SHARED": 1,
+        "USB_RESET_UNAVAILABLE": 1
+      },
+      "note": "CLI 本程序重置；重列舉或 session 尚未恢復均回非零。"
     }
   ],
   "x-exit-codes-simple": [

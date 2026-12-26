@@ -1,6 +1,6 @@
 //! RPC 方法表與型別（P3-T7）。
 //!
-//! 方法名稱以 `contracts/rpc_schema.json` 為權威來源（`x-methods` 與 `x-pending`，含 SC-11 及 issue 182）。
+//! 方法名稱以 `contracts/rpc_schema.json` 為權威來源（`x-methods` 與 `x-pending`，含 SC-11、issue 182 與 SC-43 的 Rust-only 方法）。
 //! 重試白名單與長逾時集合分別取自 [`crate::constants`]，測試 `tests/rpc_types.rs` 以集合比對。
 
 use crate::constants::{LONG_RPC_METHODS, RETRYABLE_READONLY_METHODS};
@@ -64,6 +64,7 @@ pub enum Method {
     EventReset,
     EventReload,
     EventTail,
+    EventTest,
     Unknown(String),
 }
 
@@ -125,6 +126,7 @@ static KNOWN: &[&str] = &[
     "event.reset",
     "event.reload",
     "event.tail",
+    "event.test",
 ];
 
 impl Method {
@@ -187,6 +189,7 @@ impl Method {
             Method::EventReset => "event.reset",
             Method::EventReload => "event.reload",
             Method::EventTail => "event.tail",
+            Method::EventTest => "event.test",
             Method::Unknown(s) => s.as_str(),
         }
     }
@@ -250,6 +253,7 @@ impl Method {
             "event.reset" => Method::EventReset,
             "event.reload" => Method::EventReload,
             "event.tail" => Method::EventTail,
+            "event.test" => Method::EventTest,
             _ => Method::Unknown(s.to_string()),
         }
     }
@@ -264,7 +268,7 @@ impl Method {
         RETRYABLE_READONLY_METHODS.contains(&self.as_str())
     }
 
-    /// 是否使用長 RPC 逾時（`LONG_RPC_METHODS`）。
+    /// 是否使用長 RPC 逾時（含 Rust-only 擴充）。
     pub fn uses_long_timeout(&self) -> bool {
         LONG_RPC_METHODS.contains(&self.as_str())
     }

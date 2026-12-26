@@ -1655,7 +1655,7 @@ def test_bc_real_sc_df_ranges() -> None:
     changes, _, _ = _bc()
     by_id = {c.id: c for c in changes}
     sc_ids = {c.id for c in changes if c.kind == "SC"}
-    assert sc_ids == _MAINLINE_SC_AT_2E642648 | {"SC-32"}
+    assert sc_ids == _MAINLINE_SC_AT_2E642648 | {"SC-32", "SC-42", "SC-43"}  # SC-42、SC-43：0.5.3（issue 182、233）
     assert "SC-33" not in sc_ids and "SC-08" not in sc_ids
     df_ids = {c.id for c in changes if c.kind == "DF"}
     # DF-19 由 P0 登記、P1 T20 實作（R5-F2）；DF-18 由 P7 Task 0 登記；DF-20～DF-22 依 OD-34～OD-44 登記；

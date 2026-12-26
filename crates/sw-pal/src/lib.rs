@@ -325,3 +325,5 @@ pub fn native_daemon() -> Platform {
     };
     p
 }
+
+pub mod usb_reset;

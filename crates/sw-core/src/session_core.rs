@@ -362,6 +362,9 @@ pub enum SessionRequest {
     /// 只供測試（test-fakes）：替換 USB busid 解析結果，驗證 BC-21 的平台提示。
     #[cfg(feature = "test-fakes")]
     SetUsbBusidForTest(Option<String>),
+    /// U7：只在測試送出通知，走正式 executor 與有界 control lane。
+    #[cfg(feature = "test-fakes")]
+    EmitSessionEventForTest,
     /// 只供測試（test-fakes）：查詢 passive witness 與 writer 結算屏障。
     #[cfg(feature = "test-fakes")]
     PassiveTransportSnapshotForTest,
@@ -450,6 +453,9 @@ pub enum Effect {
     Notify(ManagerNote),
     /// daemon stderr WARNING（GAP-G-01 模板）。
     Warn(String),
+    SessionEvent(&'static str),
+    /// 首次排入即固定通知決定；即使前方事件尚未保存，也不延後到交付時才決定。
+    PrepareSessionEvent(&'static str),
     /// R1-F8：op 終態處理點產生；executor 只對現行 worker epoch 呼叫 `tx().settle`（非阻塞）。
     SettleTx {
         epoch: u64,
@@ -788,6 +794,7 @@ pub struct SessionCore {
     login_rx_before: Option<u64>,
     /// `transport_stall_warned`：transport stall 一次性告警去重；每筆 RX 重臂（Python `_mark_session_rx`）。
     transport_stall_warned: bool,
+    pending_session_events: VecDeque<&'static str>,
     /// `resolve_usb_busid` 來源（transport stall 提示的 busid）；預設原生實作，測試可替換。
     usb: Arc<dyn sw_pal::traits::UsbTopology>,
     console_count: usize,
@@ -1392,6 +1399,7 @@ impl SessionCore {
             pending_not_found_retry: None,
             login_rx_before: None,
             transport_stall_warned: false,
+            pending_session_events: VecDeque::new(),
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
             console_count: 0,
             queue: SessionQueue::new(),
@@ -2053,6 +2061,13 @@ impl SessionCore {
             MailboxItem::Control(ControlEvent::Timer(timer)) => {
                 effects.0.extend(self.timer(timer, now));
             }
+            MailboxItem::Control(ControlEvent::SessionEventDelivered { name, delivered }) => {
+                if delivered && self.pending_session_events.front() == Some(&name) {
+                    self.pending_session_events.pop_front();
+                }
+                // 失敗不立刻自旋；等既有 actor tick 或下一筆事件。
+                return effects;
+            }
             MailboxItem::Control(ControlEvent::Tick) => {
                 effects.0.extend(self.tick(now));
             }
@@ -2068,6 +2083,10 @@ impl SessionCore {
                 wal_seq,
                 bytes,
             }) => {
+                if !bytes.is_empty() && self.generations.conn_epoch == Some(epoch) {
+                    // 引擎持久化的 edge latch 決定是否發出恢復；新 actor 的第一筆 RX 也能解除舊 STALL。
+                    effects.0.push(Effect::SessionEvent("transport_recovered"));
+                }
                 effects
                     .0
                     .extend(self.rx_chunk(epoch, rx_seq, &bytes, wal_seq, received_at, now));
@@ -2174,6 +2193,21 @@ impl SessionCore {
         // P7 Task 10／16-wire：發布命令或有效 replay_hold 的忙碌狀態（合併裁決 D8、EVT-D-L1）。
         // interactive open／send 本身不計前景命令；狀態供 reader agent log 與 EventEngine 共用。
         self.publish_foreground_busy();
+        // 通知與 WARNING 各自去重。保存失敗時保留順序，恢復通知不得越過尚未交付的 STALL。
+        let mut first_events = Vec::new();
+        effects.0.retain(|effect| {
+            if let Effect::SessionEvent(name) = effect {
+                if self.pending_session_events.back() != Some(name) {
+                    self.pending_session_events.push_back(name);
+                    first_events.push(Effect::PrepareSessionEvent(name));
+                }
+                false
+            } else { true }
+        });
+        // 先固定決定，再發布同事件的 RPC 回覆；避免呼叫端收到回覆後啟停搶在快照之前。
+        first_events.append(&mut effects.0);
+        effects.0 = first_events;
+        if let Some(name) = self.pending_session_events.front() { effects.0.push(Effect::SessionEvent(name)); }
         effects
     }
 
@@ -4639,6 +4673,8 @@ impl SessionCore {
                 self.set_state_with(state, now, LeaveReadyQueue::Untouched);
                 vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
             }
+            #[cfg(feature = "test-fakes")]
+            SessionRequest::EmitSessionEventForTest => vec![Effect::SessionEvent("transport_stall"), Effect::Reply(reply, Ok(self.ok_session(now)))],
             #[cfg(feature = "test-fakes")]
             SessionRequest::SetUsbBusidForTest(busid) => {
                 self.set_usb_topology(Arc::new(sw_pal::fakes::usb::FakeUsb(busid)));
@@ -7663,6 +7699,7 @@ impl SessionCore {
         );
         if let Some(warning) = refined.stall_warning {
             self.transport_stall_warned = true;
+            effects.push(Effect::SessionEvent("transport_stall"));
             effects.push(Effect::Warn(warning.log_line));
             effects.push(Effect::WalMeta {
                 cmd_id: None,

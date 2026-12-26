@@ -39,7 +39,7 @@ impl PatternMatcher {
     pub fn new(p: &Pattern) -> Result<Self, RuleError> {
         let raw = match p.kind.as_str() {
             "regex" => p.value.clone(),
-            "contains" => escape(&p.value),
+            "contains" | "event" => escape(&p.value),
             other => return Err(RuleError::Value(format!("unknown pattern kind: {other}"))),
         };
         let flags = flags_from_string(&p.flags)?;
@@ -232,6 +232,7 @@ pub struct MatcherFire {
 }
 
 struct Item {
+    session_event: bool,
     selector: String,
     line: String,
     wal_seq: u64,
@@ -331,12 +332,14 @@ impl Shared {
         };
         let ctx = &self.ctx;
         for rule in rules {
+            if (rule.kind == "session_event") != item.session_event { continue; }
+            if item.session_event && rule.pattern.value != item.line { continue; }
             if !rule.selectors.iter().any(|s| s == "ALL" || *s == item.selector) {
                 continue;
             }
             let counter = ctx.counter_for(&rule.rule_id);
             let now = ctx.now_ms();
-            let active = ctx.active_cmd_id(&item.selector);
+            let active = if item.session_event { None } else { ctx.active_cmd_id(&item.selector) };
             let profile = ctx.com_profile(&item.selector);
             let Some(pm) = compiled.get(&rule.rule_id) else {
                 continue;
@@ -413,7 +416,16 @@ impl MatcherWorker {
     }
 
     pub fn feed_line(&self, selector: &str, line: String, wal_seq: u64) {
+        self.feed(selector, line, wal_seq, false);
+    }
+
+    pub fn feed_session_event(&self, selector: &str, event: &str) {
+        self.feed(selector, event.to_string(), 0, true);
+    }
+
+    fn feed(&self, selector: &str, line: String, wal_seq: u64, session_event: bool) {
         let item = Item {
+            session_event,
             selector: selector.to_string(),
             line,
             wal_seq,

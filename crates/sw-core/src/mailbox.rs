@@ -95,6 +95,8 @@ pub struct BarrierDrop {
 
 /// 控制 lane 事件。
 pub enum ControlEvent {
+    /// SC-43：通知持久化與交付的確認；失敗留待既有 tick 重試。
+    SessionEventDelivered { name: &'static str, delivered: bool },
     Request {
         req: SessionRequest,
         reply: Reply,
