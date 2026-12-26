@@ -186,13 +186,19 @@ fn i2_reaper_disconnected_command_source_waits_for_receipt() {
     }));
     command.send(ReaperCmd::ActorExited { actor: ActorId::allocate() }).unwrap();
     recv(&ack);
+    let changed = Instant::now();
     drop(command);
     let disconnected_wait = recv(&waits);
+    let latency = changed.elapsed();
     // 先完成回條並收尾，再斷言；即使紅燈也不會留下 Drop 等待不存在的回條。
     events.send(ControlEvent::WorkerStopped(WorkerStoppedReceipt {
         epoch: 1, stop_id: sw_core::drain::StopId(0), ledger: Default::default(),
         unrecorded: vec![], wal_error: None, handle_closed: true, close_error: None,
     })).unwrap();
-    reaper.stop();
+    let (stopped, done) = bounded(1);
+    let thread = std::thread::spawn(move || { reaper.stop(); stopped.send(()).unwrap(); });
+    recv(&done);
+    thread.join().unwrap();
     assert!(!disconnected_wait, "I2：已斷線的指令來源仍註冊到 select，等待回條時會空轉");
+    assert!(latency <= LATENCY, "I5：指令來源關閉後喚醒過慢：{latency:?}");
 }
