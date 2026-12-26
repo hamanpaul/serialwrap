@@ -739,3 +739,115 @@ fn c6_x11_adopt_then_rx_delivers_to_new_client() {
     assert_eq!(old.written(), b"after-adopt");
     assert_eq!(new.written(), b"after-adopt", "Adopt 之後的 RX 屬於新 client");
 }
+
+
+// X14～X17：假時鐘只推進產品期限，靜止交握不替 hub 主動發 wake。
+fn c6_wait(t: &HubHarness) {
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+}
+
+#[test]
+fn c6_x14_idle_has_no_rx_deadline_or_holder_queries() {
+    let t = HubHarness::pty("COM0");
+    c6_wait(&t);
+    let loops = t.loops();
+    let scans = t.fake.held_calls();
+    for _ in 0..200 {
+        t.clock.advance_now(Duration::from_millis(50));
+        c6_wait(&t);
+    }
+    // 只有原有每 3 秒 peer scan；替身不以假時鐘推進既有 200 ms OS 等待。
+    assert!(t.loops() - loops <= 3, "X14：沒有 RX 仍因 50 ms 期限醒來：{}", t.loops() - loops);
+    assert_eq!(t.fake.held_calls() - scans, 3, "X15：僅保留既有 peer scan");
+}
+
+#[test]
+fn c6_x14_leading_edge_trailing_edge_and_close_enqueue_orders() {
+    for enqueue_before_close in [true, false] {
+        let t = HubHarness::pty("COM0");
+        let c = t.adopt_pty_with(FakeIo::unbounded());
+        t.fake.set_held(Some(Default::default()));
+        t.settle(); t.advance(Duration::from_secs(4)); t.settle();
+        let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+        assert!(t.reader_push(b"first")); c6_wait(&t);
+        assert_eq!(c.written(), b"first", "X14：閒置後第一塊立即處理");
+        assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1);
+        for _ in 0..49 {
+            t.clock.advance_now(Duration::from_millis(1));
+            assert!(t.reader_push(b"x")); c6_wait(&t);
+        }
+        assert_eq!(c.written(), b"first", "X14：視窗內不逐塊喚醒");
+        assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1);
+        t.clock.advance_now(Duration::from_millis(1)); c6_wait(&t);
+        let expected = [b"first".as_slice(), &[b'x'; 49]].concat();
+        assert_eq!(c.written(), expected, "X14：最後一塊不靠後續 RX 也會交付");
+        // TestStall 的 entered/released 交握固定 reader 先於 hub 關窗的順序。
+        if enqueue_before_close {
+            t.stall();
+            t.clock.advance_now(Duration::from_millis(50));
+            assert!(t.reader_push(b"tail"));
+            t.unstall(); c6_wait(&t);
+        } else {
+            // wait_settled 確認 hub 已判斷到期且佇列空，再讓 reader 入列。
+            t.clock.advance_now(Duration::from_millis(50)); c6_wait(&t);
+            let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+            assert!(t.reader_push(b"tail")); c6_wait(&t);
+            assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1);
+        }
+        assert_eq!(c.written(), [expected.as_slice(), b"tail"].concat(), "X14：兩種關窗交錯都不漏尾段");
+    }
+}
+
+#[test]
+fn c6_x15_no_rx_does_not_query_and_open_holder_sees_tail_within_window() {
+    let t = HubHarness::pty("COM0");
+    let c = t.adopt_pty_with(FakeIo::unbounded());
+    t.fake.set_held(Some(Default::default()));
+    t.settle(); t.advance(Duration::from_secs(4)); t.settle();
+    let scans = t.fake.held_calls();
+    for _ in 0..19 {
+        t.clock.advance_now(Duration::from_millis(50)); c6_wait(&t);
+    }
+    assert_eq!(t.fake.held_calls(), scans, "X15：沒有 RX 不做快速 holder 查詢");
+    assert!(t.reader_push(b"lead")); c6_wait(&t);
+    let scans = t.fake.held_calls();
+    t.fake.set_held(Some(["/fake/pts/0".to_string()].into_iter().collect()));
+    for _ in 0..49 {
+        t.clock.advance_now(Duration::from_millis(1));
+        assert!(t.reader_push(b"x")); c6_wait(&t);
+    }
+    assert_eq!(t.fake.held_calls(), scans, "X15：50 ms 內最多一次查詢");
+    t.clock.advance_now(Duration::from_millis(1)); c6_wait(&t);
+    assert_eq!(c.written(), [b"lead".as_slice(), &[b'x'; 49]].concat());
+    let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"open")); c6_wait(&t);
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1);
+    assert!(c.written().ends_with(b"open"));
+}
+
+#[test]
+fn c6_x17_telnet_129_iac_chunks_and_controls_share_quota_and_fifo() {
+    let t = HubHarness::tcp("COM0");
+    t.hub.cmd.try_send(HubCmd::StartListener).unwrap(); t.settle();
+    let c = t.fake.connect(); t.settle();
+    let cid = connected_cid(&t);
+    let mut expected = TELNET_GREETING.to_vec();
+    for round in 0..3u8 {
+        t.stall();
+        for _ in 0..129 {
+            assert!(t.reader_push(&[0xff; 4096]));
+            expected.extend_from_slice(&[0xff; 8192]);
+        }
+        for marker in [vec![b'A', round], vec![b'B', round]] {
+            t.hub.out(cid.clone(), OutItem::Control(marker.clone()));
+            expected.extend(marker);
+        }
+        // 控制之後也有 RX：前後共用 64 塊，而非各算一份 quota。
+        assert!(t.reader_push(b"after")); expected.extend_from_slice(b"after");
+        t.hub.out(cid.clone(), OutItem::Control(b"end".to_vec())); expected.extend_from_slice(b"end");
+        t.unstall(); t.settle();
+        assert_eq!(c.written().len(), expected.len(), "X17：可寫 Telnet 不得因單輪溢位掉資料");
+        assert_eq!(c.written(), expected, "X17：完整逸出位元組與控制輸出逐輪 FIFO");
+        assert_eq!(t.status().ring_dropped.lock().unwrap().get(&cid).copied().unwrap_or(0), 0);
+    }
+}
