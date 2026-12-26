@@ -81,7 +81,7 @@ fn map_io_error(error: std::io::Error) -> PalError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::traits::PalErrorKind;
