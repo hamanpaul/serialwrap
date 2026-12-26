@@ -9,6 +9,14 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 impl RpcServerStream for std::net::TcpStream {
+    fn read_with_wake(&mut self, buf: &mut [u8], wake: &super::RpcWake) -> std::io::Result<usize> {
+        use std::os::windows::io::AsRawSocket;
+        if wake.readable(&[self.as_raw_socket() as _], self.read_timeout()?)
+            .map_err(|e| std::io::Error::other(e.py_message))?.is_none() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        std::io::Read::read(self, buf)
+    }
     fn shutdown_read(&mut self) -> PalResult<()> {
         self.shutdown(std::net::Shutdown::Read)
             .map_err(map_std_io_error)

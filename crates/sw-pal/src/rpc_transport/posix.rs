@@ -13,6 +13,14 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 impl RpcServerStream for std::net::TcpStream {
+    fn read_with_wake(&mut self, buf: &mut [u8], wake: &super::RpcWake) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        if wake.readable(&[self.as_raw_fd()], self.read_timeout()?)
+            .map_err(|e| io::Error::other(e.py_message))?.is_none() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        read_ready(self.as_raw_fd(), buf)
+    }
     fn shutdown_read(&mut self) -> PalResult<()> {
         self.shutdown(std::net::Shutdown::Read)
             .map_err(posix_io_error)
@@ -24,6 +32,14 @@ impl RpcServerStream for std::net::TcpStream {
 }
 
 impl RpcServerStream for std::os::unix::net::UnixStream {
+    fn read_with_wake(&mut self, buf: &mut [u8], wake: &super::RpcWake) -> io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        if wake.readable(&[self.as_raw_fd()], self.read_timeout()?)
+            .map_err(|e| io::Error::other(e.py_message))?.is_none() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        read_ready(self.as_raw_fd(), buf)
+    }
     fn shutdown_read(&mut self) -> PalResult<()> {
         self.shutdown(std::net::Shutdown::Read)
             .map_err(posix_io_error)
@@ -31,6 +47,32 @@ impl RpcServerStream for std::os::unix::net::UnixStream {
 
     fn set_read_timeout(&mut self, duration: Option<Duration>) -> PalResult<()> {
         std::os::unix::net::UnixStream::set_read_timeout(self, duration).map_err(posix_io_error)
+    }
+}
+
+/// poll 與 recv 之間可讀狀態可能失效；不能再進入無法由停止通知取消的阻塞 read。
+fn read_ready(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+    if buf.is_empty() { return Ok(0); }
+    // SAFETY: fd 由呼叫端存活的 socket 持有，buf 在 recv 期間獨占且有效。
+    let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+    if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+}
+
+#[cfg(test)]
+mod ready_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// R2／R5：注入「poll 已回報、資料卻已不在」的空 socket 狀態，不得卡住或忙轉。
+    #[test]
+    fn r2_r5_stale_readiness_returns_would_block() {
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let j = std::thread::spawn(move || {
+            tx.send(read_ready(stream.as_raw_fd(), &mut [0; 1]).unwrap_err().kind()).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), io::ErrorKind::WouldBlock);
+        j.join().unwrap();
     }
 }
 

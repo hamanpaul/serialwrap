@@ -174,6 +174,11 @@ struct UnixRpcListener {
 }
 
 impl RpcListener for UnixRpcListener {
+    fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        let sockets = [self.listener.as_ref().unwrap().as_raw_fd()];
+        if wake.readable(&sockets, None)?.is_none() { return Ok(None); }
+        self.accept(Duration::ZERO)
+    }
     fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         let Some(listener) = self.listener.as_ref() else {
             return Ok(None);
@@ -208,6 +213,11 @@ struct TcpRpcListener {
 }
 
 impl RpcListener for TcpRpcListener {
+    fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        let sockets = self.listeners.iter().map(|l| l.as_raw_fd()).collect::<Vec<_>>();
+        if wake.readable(&sockets, None)?.is_none() { return Ok(None); }
+        self.accept(Duration::ZERO)
+    }
     fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         let fds: Vec<RawFd> = self.listeners.iter().map(|l| l.as_raw_fd()).collect();
         let Some(index) = poll_readable(&fds, timeout)? else {

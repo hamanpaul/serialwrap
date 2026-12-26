@@ -1107,6 +1107,12 @@ pub trait SignalWait: Send + Sync {
 
 /// RPC 伺服端連線（arch §4.6；P3 `RpcStream` 維持 client 專用）。
 pub trait RpcServerStream: std::io::Read + std::io::Write + Send {
+    /// C5：原生後端等可讀或通知；未實作此能力的自訂串流沿用 100 ms 輪詢。
+    fn read_with_wake(&mut self, buf: &mut [u8], _wake: &crate::rpc_transport::RpcWake) -> std::io::Result<usize> {
+        self.set_read_timeout(Some(Duration::from_millis(100)))
+            .map_err(|e| std::io::Error::other(e.py_message))?;
+        self.read(buf)
+    }
     fn shutdown_read(&mut self) -> PalResult<()>;
     fn set_read_timeout(&mut self, d: Option<Duration>) -> PalResult<()>;
 }
@@ -1126,6 +1132,10 @@ pub trait RpcListenerFactory: Send + Sync {
 
 /// RPC listener（arch §4.6）。
 pub trait RpcListener: Send {
+    /// C5：原生後端同等等待 listener 與通知；舊自訂 listener 沿用有界等待。
+    fn accept_with_wake(&mut self, _wake: &crate::rpc_transport::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        self.accept(Duration::from_millis(50))
+    }
     /// 有界等待，供 stop 檢查。
     fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>>;
     /// Unix：移除 socket 檔。

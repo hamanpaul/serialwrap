@@ -9,6 +9,9 @@ pub mod posix;
 #[cfg(windows)]
 pub mod windows;
 
+mod wake;
+pub use wake::RpcWake;
+
 use crate::traits::{PalError, PalErrorKind, PalResult};
 use std::time::Duration;
 

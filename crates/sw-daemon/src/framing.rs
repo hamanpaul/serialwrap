@@ -11,7 +11,7 @@
 //!   （Python `_rpc_after_write` 位於 `finally`：寫失敗也會呼叫）。
 //! - 同連線依序處理（允許 pipelining）。
 
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 
 use sw_core::daemon_log::{Code, Level};
 use sw_core::dlog;
-use sw_pal::traits::{RpcListener, RpcServerStream};
+use sw_pal::traits::{PalResult, RpcListener, RpcServerStream};
+use sw_pal::rpc_transport::RpcWake;
 use sw_proto::pycompat::{decode_utf8_replace, PyErr};
 use sw_proto::pyjson::{self, JsonError, PyDict, PyValue, RPC_EARLY, RPC_WIRE};
 
@@ -49,11 +50,8 @@ pub const MAX_LINE_BYTES: usize = 65_536;
 /// 連線數上限：達上限時 acceptor 暫停 accept（不拒絕、不斷線；NC-08，Python 無上限）。
 pub const MAX_CONNECTIONS: usize = 128;
 
-/// stop 時用來喚醒讀迴圈的讀取逾時（Produces ②）。
-const STOP_POLL: Duration = Duration::from_millis(100);
-
-/// acceptor 每次 accept 的有界等待。
-const ACCEPT_POLL: Duration = Duration::from_millis(50);
+/// accept／建立通知失敗時的可中斷退避；不是正常閒置輪詢。
+const ACCEPT_RETRY: Duration = Duration::from_millis(50);
 
 /// stop 後「正在寫出的回應」的總期限（停止時刻起算；計畫 Task 17 Produces ③）。平時寫入不設期限
 /// （Python `writer.drain()` 無逾時；審查 F06）。PAL 只設短輪詢的 send 逾時，讓寫迴圈能定期檢查停止旗標。
@@ -73,6 +71,7 @@ pub const WRITE_CHUNK_MAX: usize = 64 * 1024;
 
 /// 連線停止旗標與「本連線是否正在 handler 內」（stop 時的分級關閉依據）。
 pub struct ConnStop {
+    wake: Arc<RpcWake>,
     stopping: AtomicBool,
     in_handler: AtomicBool,
     stopped_at: Mutex<Option<Instant>>,
@@ -85,13 +84,18 @@ pub struct ConnStop {
 impl ConnStop {
     /// 建立停止旗標（測試與 `RpcServer` 共用同一個實例）。
     pub fn new() -> ConnStop {
-        ConnStop {
+        Self::try_new().expect("建立 RPC 連線停止通知")
+    }
+
+    fn try_new() -> PalResult<ConnStop> {
+        Ok(ConnStop {
+            wake: RpcWake::new()?,
             stopping: AtomicBool::new(false),
             in_handler: AtomicBool::new(false),
             stopped_at: Mutex::new(None),
             method: Mutex::new(None),
             log_debug: sw_core::daemon_log::enabled(Level::Debug),
-        }
+        })
     }
 
     /// 要求本連線結束：閒置／半行時讀迴圈醒來即結束；handler 內的請求寫完回應後結束（寫出總期限
@@ -106,6 +110,7 @@ impl ConnStop {
             *at = Some(when);
         }
         self.stopping.store(true, Ordering::SeqCst);
+        self.wake.notify();
     }
 
     /// 停止後寫出回應的期限；未要求停止時為 `None`（不設期限）。
@@ -402,7 +407,7 @@ pub fn serve_connection(mut stream: Box<dyn RpcServerStream>, handler: &dyn RpcH
         if stop.is_stopping() {
             return;
         }
-        match stream.read(&mut buf) {
+        match stream.read_with_wake(&mut buf, &stop.wake) {
             Ok(0) => {
                 // EOF：殘行（無 `\n`）仍處理一次（asyncio readline 於 EOF 回傳部分資料）。
                 if !pending.is_empty() {
@@ -431,16 +436,17 @@ struct ConnEntry {
 
 /// 可由 RPC handler 於停止回應寫出後立即關閉新連線入口的共享旗標。
 #[derive(Clone, Debug)]
-pub struct RpcStopAccept(Arc<AtomicBool>);
+pub struct RpcStopAccept(Arc<AtomicBool>, Arc<RpcWake>);
 
 impl RpcStopAccept {
     pub fn new() -> RpcStopAccept {
-        RpcStopAccept(Arc::new(AtomicBool::new(false)))
+        RpcStopAccept(Arc::new(AtomicBool::new(false)), RpcWake::new().expect("建立 RPC accept 停止通知"))
     }
 
     /// 停止 acceptor；實際 join 與既有連線收尾仍由 daemon main 的停止序負責。
     pub fn request(&self) {
         self.0.store(true, Ordering::SeqCst);
+        self.1.notify();
     }
 }
 
@@ -453,6 +459,7 @@ impl Default for RpcStopAccept {
 /// RPC acceptor（連線上限 128；每連線 thread 與停止旗標）。
 pub struct RpcServer {
     stopping: Arc<AtomicBool>,
+    wake: Arc<RpcWake>,
     acceptor: Mutex<Option<JoinHandle<()>>>,
     conns: Arc<Mutex<Vec<ConnEntry>>>,
 }
@@ -470,6 +477,16 @@ fn reap(conns: &Mutex<Vec<ConnEntry>>) {
     }
 }
 
+/// 資源不足與永久性 accept 錯誤必須真的退避；連線結束通知不重設期限，停止則立即返回。
+fn accept_retry(wake: &RpcWake, stopping: &AtomicBool) {
+    let deadline = Instant::now() + ACCEPT_RETRY;
+    while !stopping.load(Ordering::SeqCst) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { break; }
+        if wake.wait(Some(left)).is_err() { break; }
+    }
+}
+
 impl RpcServer {
     pub fn start(listener: Box<dyn RpcListener>, handler: Arc<dyn RpcHandler>) -> RpcServer {
         Self::start_with_stop_accept(listener, handler, RpcStopAccept::new())
@@ -481,10 +498,12 @@ impl RpcServer {
         stop_accept: RpcStopAccept,
     ) -> RpcServer {
         let stopping = Arc::clone(&stop_accept.0);
+        let wake = Arc::clone(&stop_accept.1);
         let conns: Arc<Mutex<Vec<ConnEntry>>> = Arc::new(Mutex::new(Vec::new()));
         let active = Arc::new(AtomicUsize::new(0));
         let acceptor = {
             let stopping = Arc::clone(&stopping);
+            let wake = Arc::clone(&wake);
             let conns = Arc::clone(&conns);
             std::thread::Builder::new()
                 .name("rpc-acceptor".into())
@@ -495,14 +514,14 @@ impl RpcServer {
                         reap(&conns);
                         if active.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                             // NC-08：達上限暫停 accept（不拒絕、不斷線），任一連線結束後恢復。
-                            std::thread::sleep(Duration::from_millis(10));
+                            let _ = wake.wait(None);
                             continue;
                         }
-                        let mut stream = match listener.accept(ACCEPT_POLL) {
+                        let mut stream = match listener.accept_with_wake(&wake) {
                             Ok(Some(s)) => s,
                             Ok(None) => continue,
                             Err(_) => {
-                                std::thread::sleep(ACCEPT_POLL);
+                                accept_retry(&wake, &stopping);
                                 continue;
                             }
                         };
@@ -511,24 +530,33 @@ impl RpcServer {
                             drop(stream);
                             break;
                         }
-                        // 讀逾時讓讀迴圈定期醒來檢查停止旗標（Produces ②）。
-                        let _ = stream.set_read_timeout(Some(STOP_POLL));
-                        let stop = Arc::new(ConnStop::new());
+                        // 原生後端直接等 socket 與停止通知，不改寫回期限。
+                        if stream.set_read_timeout(None).is_err() { continue; }
+                        let stop = match ConnStop::try_new() {
+                            Ok(stop) => Arc::new(stop),
+                            Err(_) => {
+                                drop(stream);
+                                accept_retry(&wake, &stopping);
+                                continue;
+                            }
+                        };
                         let handler = Arc::clone(&handler);
                         let thread_stop = Arc::clone(&stop);
                         let thread_active = Arc::clone(&active);
+                        let thread_wake = Arc::clone(&wake);
                         let conn_id = seq + 1;
                         active.fetch_add(1, Ordering::SeqCst);
                         let spawned = std::thread::Builder::new()
                             .name("rpc-conn".into())
                             .spawn(move || {
-                                struct Release(Arc<AtomicUsize>);
+                                struct Release(Arc<AtomicUsize>, Arc<RpcWake>);
                                 impl Drop for Release {
                                     fn drop(&mut self) {
                                         self.0.fetch_sub(1, Ordering::SeqCst);
+                                        self.1.notify();
                                     }
                                 }
-                                let _release = Release(thread_active);
+                                let _release = Release(thread_active, thread_wake);
                                 if thread_stop.log_debug() {
                                     dlog!(Level::Debug, "rpc_conn_open", "conn={conn_id}");
                                 }
@@ -555,15 +583,17 @@ impl RpcServer {
         };
         RpcServer {
             stopping,
+            wake,
             acceptor: Mutex::new(Some(acceptor)),
             conns,
         }
     }
 
     /// P8 Task 12 停止序步驟 1（arch §6.2 停止流程 ①②）：停 accept 並 close listener、對全部連線設停止旗標；
-    /// **不等**進行中的 handler（閒置／半行的讀迴圈 100 ms 內醒來結束；handler 內的連線寫完該筆回應後結束）。冪等。
+    /// **不等**進行中的 handler（閒置／半行的讀迴圈由通知立即醒來結束；handler 內的連線寫完該筆回應後結束）。冪等。
     pub fn stop_accept(&self) {
         self.stopping.store(true, Ordering::SeqCst);
+        self.wake.notify();
         let acceptor = self.acceptor.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(acceptor) = acceptor {
             let _ = acceptor.join();

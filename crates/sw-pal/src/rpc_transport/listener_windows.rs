@@ -239,6 +239,16 @@ impl Write for WinRpcServerStream {
 }
 
 impl RpcServerStream for WinRpcServerStream {
+    fn read_with_wake(&mut self, buf: &mut [u8], wake: &super::RpcWake) -> io::Result<usize> {
+        if self.read_shutdown || buf.is_empty() { return Ok(0); }
+        let socket = self.stream.as_raw_socket() as SOCKET;
+        if wake.readable(&[socket], self.read_timeout)
+            .map_err(|e| io::Error::other(e.py_message))?.is_none() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        // 不呼叫內含另一層等待的 Read::read；失去可讀性時交回 framing 重新等通知。
+        self.stream.read(buf)
+    }
     fn shutdown_read(&mut self) -> PalResult<()> {
         self.stream
             .shutdown(Shutdown::Read)
@@ -260,6 +270,11 @@ impl RpcServerStream for WinRpcServerStream {
 }
 
 impl RpcListener for WinTcpRpcListener {
+    fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        let sockets = self.listeners.iter().map(|l| l.as_raw_socket() as SOCKET).collect::<Vec<_>>();
+        if wake.readable(&sockets, None)?.is_none() { return Ok(None); }
+        self.accept(Duration::ZERO)
+    }
     fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         let sockets: Vec<SOCKET> = self
             .listeners
