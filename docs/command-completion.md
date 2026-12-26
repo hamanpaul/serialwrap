@@ -254,3 +254,7 @@ NUL 與其餘控制字元是否保留沿用各介面既有規則；WAL mirror �
 
 `crates/sw-proto/tests/pycompat_blocks.rs` 以固定種子的 100,000 組位元組串流逐批比對起點實作，
 另檢查所有切割位置、既有 Python golden 及配置次數。逐字元參照只在 `test-fakes` 編譯。
+
+prompt 候選分類器也直接借用不需清理的輸入，不先將借用結果轉成 `String`。
+`c3_t2_classifier_does_not_copy_clean_plain_input` 直接呼叫分類器，檢查 ASCII 與多位元組純文字
+不配置整段原文的副本；分類器其他判定所需的資料結構沿用原有行為。

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use sw_proto::pycompat::{clean_text, clean_text_with_source_ranges};
+use sw_proto::pycompat::{clean_text, clean_text_cow, clean_text_with_source_ranges};
 use sw_proto::pyre::{LineMatcher, PyRegex};
 
 use crate::op_runner::{
@@ -1828,7 +1828,7 @@ fn prompt_symbol_split(line: &[char]) -> Option<usize> {
 /// prompt 候選分類器（純函式）：依邊界後 RX 原文、prompt regex、可選字面與 human 脈絡，
 /// 找出尾端候選、中間候選（prompt 後同一批夾帶 log）、`=>` 行否決，以及純符號 prompt 與寬鬆 regex 候選。
 pub(crate) fn classify_prompt_candidates(input: &PromptClassifierInput<'_>) -> PromptClassification {
-    let cleaned = clean_text(input.raw);
+    let cleaned = clean_text_cow(input.raw);
     let prompt = input.prompt;
     let from = input.from;
 
