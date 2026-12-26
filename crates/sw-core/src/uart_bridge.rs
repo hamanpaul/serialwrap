@@ -10297,6 +10297,40 @@ mod issue264_half_line_tests {
         }
     }
 
+    /// V053-1dc74e3-2：實際 PromptSettled 事件及完成擷取的歷史快照都不得倒填。
+    #[test]
+    fn i415_restored_candidate_preserves_pending_history() {
+        let rig = Rig::new(4096);
+        rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
+        rig.rx.begin_command_completion_observation(1);
+        rig.human(b"sh job.sh\r");
+        let before = rig.rx.human_tx_state();
+        rig.publish("\r\nroot@t:/# ");
+        let first = rig.clock.mono_ns();
+        for _ in 1..40 {
+            rig.advance(20 * MS);
+            rig.publish("x");
+        }
+        assert!(rig.rx.human_tx_state().pending_human);
+        rig.advance(20 * MS);
+        let restored = rig.clock.mono_ns();
+        assert_eq!(restored, first + 800 * MS);
+        rig.publish("\r\n");
+        assert!(!rig.rx.human_tx_state().pending_human);
+        let settled = rig.history().into_iter()
+            .find(|(_, kind, _)| *kind == HumanStateEventKind::PromptSettled).unwrap();
+        assert_eq!(settled.0, restored, "事件不得倒填 C");
+        let gate = rig.rx.actor_dispatch_gate();
+        let human = gate.state.lock().unwrap();
+        let window = rig.rx.inner.lock().unwrap();
+        for (at, pending) in [(restored - 1, true), (restored, false)] {
+            let snapshot = super::snapshot_from_window_at(
+                &window, 0, at, before, window.watermark, &human, gate.prompt_regex(),
+            );
+            assert_eq!(snapshot.human_tx_state.pending_human, pending, "deadline={at}");
+        }
+    }
+
     /// 115200 8N1 持續 log、每行 80 bytes；每段 40 行以批次實際線速推時鐘，只量 RX 發布成本。
     #[test]
     fn i415_rx_cost_115200() {

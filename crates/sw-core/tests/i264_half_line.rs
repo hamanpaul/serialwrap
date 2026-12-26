@@ -2875,6 +2875,80 @@ fn i415_d2_less_quit_prompt_identity_pair() {
 }
 
 
+/// V053-1dc74e3-1：同一行清除後的新 prompt（連字面相同也算）必須重新等滿 200 ms。
+#[test]
+fn i415_review_redrawn_prompt_gets_own_half_line_deadline() {
+    for prompt in ["root@t:/new# ", "root@t:/old# "] {
+        for split in [false, true] {
+            let g = gate_rig();
+            let h = &g.h;
+            let th = g.human(b"less f\r");
+            h.inject_rx_reader_processed(b"less f\r\n(END)");
+            g.human(b"q");
+            let id = submit(h, "printf X");
+            let first = th + MS;
+            advance_to(h, first);
+            if split {
+                h.inject_rx_reader_processed(b"\r\n");
+                h.inject_rx_reader_processed(b"root@t:/old# ");
+            } else {
+                h.inject_rx_reader_processed(b"\r\nroot@t:/old# ");
+            }
+            advance_to(h, first + MS);
+            h.inject_rx_reader_processed(b"output\r\x1b[2K");
+            let redrawn = first + 300 * MS;
+            advance_to(h, redrawn);
+            assert_waiting(h, &id, "清行後沒有候選");
+            h.inject_rx_reader_processed(prompt.as_bytes());
+            advance_to(h, redrawn + q_ns());
+            assert_waiting(h, &id, "新 prompt 滿 Q 仍須等 200 ms");
+            advance_to(h, redrawn + SETTLE - 1);
+            assert_waiting(h, &id, "新 prompt＋200 ms−1 ns");
+            advance_to(h, redrawn + SETTLE);
+            wait_agent_tx(h, &id);
+            let rows = cmd_tx_rows(h, &id);
+            assert_eq!(rows.len(), 1, "split={split} prompt={prompt}");
+            assert_eq!(rows[0].get("mono_ts_ns").and_then(PyValue::as_i64), Some((redrawn + SETTLE) as i64));
+            assert!(!h.rx.human_tx_state().pending_human);
+            assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+        }
+    }
+}
+
+/// V053-1dc74e3-2：C 已過之後補換行才恢復候選，結清不能倒填成舊 C。
+#[test]
+fn i415_review_restored_candidate_settles_at_restoring_rx() {
+    for split in [false, true] {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"sh job.sh\r");
+        let id = submit(h, "printf X");
+        let first = th + MS;
+        advance_to(h, first);
+        if split {
+            h.inject_rx_reader_processed(b"\r\n");
+            h.inject_rx_reader_processed(READY_PROMPT.as_bytes());
+        } else {
+            h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+        }
+        for k in 1..40 {
+            advance_to(h, first + k * 20 * MS);
+            h.inject_rx_reader_processed(b"x");
+            assert_waiting(h, &id, "未完成 log 沒有可用候選");
+            assert!(h.rx.human_tx_state().pending_human);
+        }
+        let restored = first + 800 * MS;
+        advance_to(h, restored);
+        assert_waiting(h, &id, "補換行之前");
+        h.inject_rx_reader_processed(b"\r\n");
+        wait_agent_tx(h, &id);
+        assert_eq!(cmd_tx_rows(h, &id).len(), 1);
+        assert!(!h.rx.human_tx_state().pending_human);
+        assert_eq!(h.rx.pending_settled_at_for_test(), Some(restored), "split={split}：只能在恢復當批結清");
+        assert_eq!(reply_and_finish(h, &id, R).get("status"), Some(&PyValue::from("done")));
+    }
+}
+
 /// D1／D5：固定種子組合 prompt、完整／未完 log、Q 兩側停頓與 less／q，實際比較 TX、終態及 pending 事件。
 #[test]
 fn i415_d1_seeded_partition_property_200() {
