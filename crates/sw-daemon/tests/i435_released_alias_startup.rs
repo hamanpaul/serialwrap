@@ -79,6 +79,7 @@ struct Run {
     opens: Vec<usize>,
     tx: Vec<usize>,
     reclaim: Option<PyDict>,
+    late_opens: Vec<Vec<usize>>,
 }
 
 /// 在 WatcherStart 明確事件取樣（尚未啟動 watcher）；EndpointWritten 事件通知 client 停機。
@@ -103,12 +104,27 @@ fn run_with_reclaim(
     extra_target: bool,
     reclaim: bool,
 ) -> Run {
+    scenario(env, declared, devices, fail_first, late.into_iter().collect(), extra_target, false, reclaim)
+}
+
+fn scenario(
+    env: &IsolatedEnv,
+    declared: &str,
+    devices: Vec<(String, DeviceInfo)>,
+    fail_first: bool,
+    late: Vec<Vec<(String, DeviceInfo)>>,
+    extra_target: bool,
+    placeholder: bool,
+    reclaim: bool,
+) -> Run {
     let (mut platform, mut handles) = in_process_platform_with_handles(&env.vars, devices.clone(), Fixture::None);
     // 初次離線的板也登錄可觀察的假裝置，避免「沒有受測 handle」使零開埠斷言空泛成立。
-    if let Some(snapshot) = &late {
+    let mut registered: Vec<String> = devices.iter().map(|(_, d)| d.real_path.clone()).collect();
+    for snapshot in &late {
         for (_, info) in snapshot {
-            if !devices.iter().any(|(_, d)| d.real_path == info.real_path) {
+            if !registered.contains(&info.real_path) {
                 handles.devices.push(handles.serial.add_device(&info.real_path));
+                registered.push(info.real_path.clone());
             }
         }
     }
@@ -116,6 +132,8 @@ fn run_with_reclaim(
     platform.clock = sw_pal::fakes::FakeClock::at(0, 1_798_243_200_000_000);
     let extra = if extra_target {
         format!("  - {{com: COM1, profile: new, alias: second, device_by_id: {}}}\n", devices[0].0)
+    } else if placeholder {
+        "  - {com: COM1, profile: new, alias: second, device_by_id: placeholder}\n".into()
     } else { String::new() };
     fs::write(env.profile_dir.join("inproc.yaml"), format!(
         "profiles:\n  old:\n    platform: passthrough\n  new:\n    platform: passthrough\ntargets:\n  - {{com: COM0, profile: new, alias: lab, device_by_id: {declared}}}\n{extra}"
@@ -129,6 +147,9 @@ fn run_with_reclaim(
     }));
     let manager: Arc<Mutex<Option<Arc<SessionManager>>>> = Arc::new(Mutex::new(None));
     let slot = manager.clone();
+    let probes = handles.devices.clone();
+    let late_opens = Arc::new(Mutex::new(Vec::new()));
+    let late_opens_hook = late_opens.clone();
     let observed = Arc::new(Mutex::new((Vec::new(), Vec::new(), 0)));
     let observed_hook = observed.clone();
     let scans_hook = scans.clone();
@@ -148,13 +169,14 @@ fn run_with_reclaim(
                 if reclaim {
                     *reclaim_hook.lock().unwrap() = Some(m.route(NEW, sw_core::session_core::SessionRequest::DeviceAttach { force: false }, GUARD).unwrap());
                 }
-                if let Some(snapshot) = &late {
+                for snapshot in &late {
                     m.update_devices(snapshot);
                     m.bootstrap_attach();
                     for (name, _) in snapshot {
                         assert!(m.wait_attach_idle_for_test(name, GUARD), "上線通知必須完成，不能留下自動開埠在途");
                     }
                     result.1 = m.list_sessions();
+                    late_opens_hook.lock().unwrap().push(probes.iter().map(|d| d.open_attempts()).collect());
                 }
             }
             if event == TraceEvent::EndpointWritten { ready_tx.send(()).unwrap(); }
@@ -167,10 +189,11 @@ fn run_with_reclaim(
     let bytes = fs::read(env.state_dir.join("state.json")).unwrap();
     let (state, _) = load_state(&env.state_dir.join("state.json"), &*sw_pal::native().fs).unwrap();
     let reclaim = reclaim_reply.lock().unwrap().clone();
+    let late_opens = late_opens.lock().unwrap().clone();
     Run { sessions, late_sessions, state, bytes, scans_before_watcher,
         opens: handles.devices.iter().map(|d| d.open_attempts()).collect(),
         tx: handles.devices.iter().map(|d| d.tx_len()).collect(),
-        reclaim }
+        reclaim, late_opens }
 }
 
 fn state_of(rows: &[PyDict], sid: &str) -> Option<String> {
@@ -320,4 +343,87 @@ fn d1_explicit_reclaim_uses_current_yaml_target() {
     assert_eq!(state_of(&r.sessions, NEW).as_deref(), Some("RELEASED"));
     assert_eq!(r.reclaim.as_ref().unwrap().get("ok"), Some(&PyValue::Bool(true)), "{:?}", r.reclaim);
     assert_eq!(r.opens, vec![1]);
+}
+
+/// D2／finding 1：舊名比 YAML 宣告名晚一輪出現；每輪開埠作業結算後都必須零開埠。
+#[test]
+fn d2_old_released_name_arriving_last_never_auto_opens() {
+    for failed in [false, true] {
+        let env = isolated_env();
+        let id = env.by_id_dir.join("usb-A").display().to_string();
+        let path = env.by_path_dir.join("port-A").display().to_string();
+        seed(&env, &path);
+        let r = scenario(&env, &id, vec![], failed,
+            vec![vec![board(&id, "", REAL)], vec![board(&id, &path, REAL)]], false, false, false);
+        assert_eq!(r.late_opens, vec![vec![0], vec![0]]);
+        assert_eq!(state_of(&r.late_sessions, OLD).as_deref(), Some("RELEASED"));
+        assert_eq!(state_of(&r.late_sessions, NEW).as_deref(), Some("DETACHED"));
+        assert!(r.state.released.contains_key(OLD));
+        assert!(r.tx.iter().all(|n| *n == 0));
+    }
+}
+
+/// D3／finding 2：即使字串相等，首掃已知多板共名也不得搬移。
+#[test]
+fn d3_equal_but_ambiguous_name_keeps_old_row() {
+    let env = isolated_env();
+    let path = env.by_path_dir.join("shared").display().to_string();
+    seed(&env, &path);
+    let r = run(&env, &path, vec![board("a", &path, REAL), board("b", &path, "/dev/sw-435-b")], false, None, false);
+    assert!(r.state.released.contains_key(OLD));
+    assert!(!r.state.released.contains_key(NEW));
+    assert!(r.opens.iter().all(|n| *n == 0));
+    let wal = fs::read_to_string(env.wal_dir.join("raw.wal.ndjson")).unwrap();
+    assert!(!wal.contains("released_row_migrated"));
+}
+
+/// D3／D4／finding 3：搬移後換插槽，三次真檔重啟及明確收回都不能開到另一塊板。
+#[test]
+fn d3_migrated_names_split_between_boards_reject_reclaim() {
+    let env = isolated_env();
+    let id = env.by_id_dir.join("usb-A").display().to_string();
+    let path = env.by_path_dir.join("port-A").display().to_string();
+    seed(&env, &id);
+    assert_moved(&run(&env, &path, vec![board(&id, &path, REAL)], false, None, false), &id);
+    for _ in 0..3 {
+        let r = run_with_reclaim(&env, &path,
+            vec![board(&id, "moved-slot", REAL), board("b", &path, "/dev/sw-435-b")], false, None, false, true);
+        assert_eq!(r.reclaim.as_ref().unwrap().get("ok"), Some(&PyValue::Bool(false)), "{:?}", r.reclaim);
+        assert_eq!(r.opens, vec![0, 0], "不得開到 B，也不得擅自改收回 A");
+        assert_eq!(r.state.released.get(NEW), Some(&row(&id)));
+    }
+}
+
+/// D1／單板歸屬／finding 4：其他 target 的 binding 不得冒充 released 列的 sid 擁有者。
+#[test]
+fn d1_released_sid_wins_over_placeholder_binding() {
+    let env = isolated_env();
+    let id = env.by_id_dir.join("usb-A").display().to_string();
+    let path = env.by_path_dir.join("port-A").display().to_string();
+    seed(&env, &id);
+    let file = env.state_dir.join("state.json");
+    let (mut state, _) = load_state(&file, &*sw_pal::native().fs).unwrap();
+    state.bindings.insert("new:COM1".into(), id.clone());
+    fs::write(&file, serialize_state(&state)).unwrap();
+    let r = scenario(&env, &path, vec![board(&id, &path, REAL)], false, vec![], false, true, true);
+    assert_eq!(state_of(&r.sessions, NEW).as_deref(), Some("RELEASED"));
+    assert_eq!(state_of(&r.sessions, "new:COM1").as_deref(), Some("DETACHED"));
+    assert_eq!(r.reclaim.as_ref().unwrap().get("ok"), Some(&PyValue::Bool(true)), "{:?}", r.reclaim);
+    assert_eq!(r.opens, vec![1], "唯一開埠來自 COM0 明確收回");
+}
+
+/// D5／finding 5：提前沿用掃描不得增加原本 RPC 後端啟動失敗的完整 stderr。
+#[test]
+fn d5_rpc_backend_failure_has_no_early_console_warning() {
+    if sw_pal::native().caps.com0com_console { return; }
+    let env = isolated_env();
+    fs::write(env.profile_dir.join("valid.yaml"), "profiles:\n  generic:\n    platform: passthrough\n").unwrap();
+    let config = env.config_dir.join("config.yaml");
+    fs::write(&config, "windows:\n  serial_console: {}\n").unwrap();
+    let mut vars = env.vars.clone();
+    vars.insert("SERIALWRAP_CONFIG".into(), config.display().to_string());
+    vars.insert("SERIALWRAP_RPC_BACKEND".into(), "bogus".into());
+    let out = run_to_exit(&env, &vars, &[]);
+    assert_eq!(out.code, Some(1));
+    assert_eq!(out.stderr, "serialwrapd: unsupported backend: 'bogus'\n");
 }
