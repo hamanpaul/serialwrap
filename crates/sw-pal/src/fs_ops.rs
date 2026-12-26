@@ -467,21 +467,27 @@ mod unit_tests {
 
 /// C8 Y2：只在完整取得檔案身分與變更時間時允許快取；失敗不影響原讀取錯誤。
 pub fn native_digest_stamp(path: &Path) -> Option<crate::traits::DigestStamp> {
-    digest_handle_stamp(&std::fs::File::open(path).ok()?)
+    // POSIX 只查 metadata、不開檔：路徑若剛被換成沒有寫方的 FIFO，開檔會無限等待。
+    #[cfg(unix)]
+    { std::fs::metadata(path).ok().map(|m| unix_digest_stamp(&m)) }
+    #[cfg(not(unix))]
+    { digest_handle_stamp(&std::fs::File::open(path).ok()?) }
+}
+
+#[cfg(unix)]
+fn unix_digest_stamp(m: &std::fs::Metadata) -> crate::traits::DigestStamp {
+    use std::os::unix::fs::MetadataExt;
+    crate::traits::DigestStamp { device: m.dev(), inode: m.ino(), size: m.len(),
+        mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
+        ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()) }
 }
 
 fn digest_handle_stamp(file: &std::fs::File) -> Option<crate::traits::DigestStamp> {
-    use crate::traits::DigestStamp;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = file.metadata().ok()?;
-        Some(DigestStamp { device: m.dev(), inode: m.ino(), size: m.len(),
-            mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
-            ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()) })
-    }
+    { file.metadata().ok().map(|m| unix_digest_stamp(&m)) }
     #[cfg(windows)]
     {
+        use crate::traits::DigestStamp;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,
             GetFileInformationByHandleEx, FileBasicInfo, BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO};
@@ -545,5 +551,26 @@ mod digest_handle_tests {
         assert_eq!(bytes, b"AAAA");
         assert_eq!(stamp, native_digest_stamp(&a));
         assert!(stamp.is_some());
+    }
+
+    /// 讀完之後路徑被換成沒有寫方的 FIFO：複查身分不得開檔等待，只是不快取。
+    #[cfg(unix)]
+    #[test]
+    fn y2_path_swapped_to_fifo_never_blocks_recheck() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (file, fifo) = (tmp.path().join("f"), tmp.path().join("fifo"));
+        std::fs::write(&file, b"DATA").unwrap();
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name 是有效的 NUL 結尾路徑，指向本測試的暫存目錄。
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stamp = None;
+            let bytes = read_stamped_handle(&fifo, std::fs::File::open(&file).unwrap(), &mut stamp).unwrap();
+            let _ = tx.send((bytes, stamp.is_none()));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("複查身分不得等待 FIFO 寫方");
+        assert_eq!(got, (b"DATA".to_vec(), true));
     }
 }

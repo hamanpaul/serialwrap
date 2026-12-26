@@ -97,7 +97,9 @@ fn y4_y6_setup_keeps_durable_journal_and_crash_recovery() {
     let recovery = t.recover().expect("Y6：必須實際執行 journal 復原");
     assert!(recovery.ok, "Y6：復原必須成功：{recovery:?}");
     assert!(!recovery.journal_kept, "Y6：成功復原不得保留 journal");
-    assert!(t.journal_json().is_none(), "Y6：journal 必須清除");
+    // 直接看檔案在不在：留下空檔或壞檔也算沒清除。
+    let journal = std::fs::symlink_metadata(t.install_root().join("install-journal.json"));
+    assert_eq!(journal.err().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound), "Y6：journal 必須清除");
     assert_eq!(t.config_bytes(), config, "Y6：復原保留原設定");
     assert!(t.lifecycle_locks_available());
 }
