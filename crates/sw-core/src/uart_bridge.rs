@@ -296,6 +296,9 @@ struct ActorDispatchGateState {
     last_human_tx_rx_offset: u64,
     human_raw_line_open: bool,
     pending_human: bool,
+    /// D1 性質測試讀取實際結清時刻；不啟用完成擷取時也可觀察，不改產品事件歷史。
+    #[cfg(feature = "test-fakes")]
+    pending_settled_at_for_test: Option<Mono>,
     /// 最新已寫出 human TX 的 RX epoch 與絕對 RX 字元邊界。
     pending_human_epoch: Option<u64>,
     pending_human_rx_offset: Option<u64>,
@@ -413,10 +416,8 @@ struct GateQuiet {
     last_rx_at: Mono,
     /// 候選不足時曾靜置滿 Q；等下一個足夠候選重新起算 C。
     restart_cap: bool,
-    /// 最近一次分類的候選；可能僅供 C 採用，`None` 表示連中間候選也沒有。
+    /// 觀察中的 prompt 身分與目前資格；暫不可採用也保留身分，`None` 表示從未形成候選。
     candidate: Option<QuietCandidate>,
-    /// 上次分類的視窗終點；重掃舊 prompt 不算本批的新候選證據。
-    scanned_to: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -427,8 +428,16 @@ struct QuietCandidate {
     settled: Option<SettledPrompt>,
     /// 此候選成為可採用的那批 RX 的到達時刻；結案時刻不早於此（飢餓上限已滿之後才足夠者，以此時照 Q=0 結案）。
     since: Mono,
-    /// 中間 prompt 後仍有未完成 log，只能在 C 採用，不得在 Q 採用。
-    cap_only: bool,
+    /// 可採用方式與 prompt 身分分開；重新分類不改寫半行判定的發布時刻。
+    adoption: PromptAdoption,
+}
+
+/// D2：同一 prompt 的目前資格；暫不可採用時仍保留身分與半行判定資料。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptAdoption {
+    QuietOrCap,
+    CapOnly,
+    Unavailable,
 }
 
 impl GateQuiet {
@@ -439,15 +448,14 @@ impl GateQuiet {
             last_rx_at,
             restart_cap: false,
             candidate: None,
-            scanned_to: 0,
         }
     }
 
     /// C1／C2：human 行與 pending 共用 RX 連續性記帳。補判同一批不會改變起點。
     fn observe_rx(
-        &mut self, rx_at: Mono, published_at: Mono, quiet_ns: u64, sufficient: bool, scanned_to: u64,
+        &mut self, rx_at: Mono, published_at: Mono, quiet_ns: u64, sufficient: bool,
     ) {
-        if self.candidate.as_ref().is_none_or(|candidate| candidate.cap_only)
+        if self.candidate.as_ref().is_none_or(|candidate| candidate.adoption != PromptAdoption::QuietOrCap)
             && rx_at.saturating_sub(self.last_rx_at) >= quiet_ns
         {
             self.restart_cap = true;
@@ -457,7 +465,6 @@ impl GateQuiet {
             self.restart_cap = false;
         }
         self.last_rx_at = self.last_rx_at.max(rx_at);
-        self.scanned_to = self.scanned_to.max(scanned_to);
     }
 
     /// 尾端候選等 Q 或 C；被未完成 log 暫緩的中間候選只在 RX 連續到 C 時採用。
@@ -465,7 +472,10 @@ impl GateQuiet {
     fn due(&self, quiet_ns: u64) -> Option<Mono> {
         let candidate = self.candidate.as_ref()?;
         let cap = crate::line_quiet::starvation_cap_ns(quiet_ns);
-        if candidate.cap_only {
+        if candidate.adoption == PromptAdoption::Unavailable {
+            return None;
+        }
+        if candidate.adoption == PromptAdoption::CapOnly {
             let cap_at = self.first_at.saturating_add(cap);
             // C2：不足期間若先靜置滿 Q 就沒有連續輸出；只在 C 早於該次靜置期限時排 C。
             return (!self.restart_cap && cap_at < self.last_rx_at.saturating_add(quiet_ns)).then_some(cap_at);
@@ -1821,6 +1831,13 @@ impl RxShared {
             drop(human);
             self.wake_all();
         }
+    }
+
+    /// D1 性質測試：BC-22 最近一次實際結清時刻（不是輪詢看見狀態的時刻）。
+    #[cfg(feature = "test-fakes")]
+    pub fn pending_settled_at_for_test(&self) -> Option<Mono> {
+        self.actor_dispatch_gate.state.lock().unwrap_or_else(|error| error.into_inner())
+            .pending_settled_at_for_test
     }
 
     /// 測試用（test-fakes，issue 415）：目前的結案觀察（human 行、pending_human）：
@@ -4430,9 +4447,10 @@ impl RxShared {
             if epoch_changed {
                 window.epoch_start = start_offset;
             }
-            window.text.push_str(&decoded);
+            append_human_gate_segments_locked(
+                &mut human, &mut window, &decoded, prompt_regex.as_deref(), epoch, now, line_published_at,
+            );
             window.push_login_publication(start_offset.saturating_add(decoded.chars().count() as u64));
-            window.trim_to_limit();
             if record_passive_rx {
                 Self::record_passive_rx_locked(&mut window, now, epoch);
             }
@@ -4456,14 +4474,6 @@ impl RxShared {
                     text: decoded,
                 });
             }
-        }
-        if !window_data.is_empty() {
-            let prompt = prompt_regex.as_deref();
-            settle_human_lines_locked(&mut human, &window, prompt, epoch, now, line_published_at);
-            settle_half_line_ctrl_c_locked(&mut human, &window, prompt, epoch);
-            settle_pending_human_locked(&mut human, &window, prompt, epoch, now, line_published_at);
-            // Q＝0（或飢餓上限已滿）時在這批 RX 當下結案。
-            settle_due_quiet_locked(&mut human, &window, now);
         }
         drop(window);
         drop(human);
@@ -6862,6 +6872,39 @@ fn clear_human_lines_locked(human: &mut ActorDispatchGateState) {
     }
 }
 
+/// D1／D4：只對需要仲裁的 RX 逐換行附加並重判。每段的視窗止於該段，時刻沿用原批次；
+/// 持有同一對鎖，外部等待者只看得到整批發布後的狀態。回傳仲裁段數供結構測試使用。
+fn append_human_gate_segments_locked(
+    human: &mut ActorDispatchGateState,
+    window: &mut RxWindow,
+    decoded: &str,
+    prompt: Option<&PyRegex>,
+    epoch: u64,
+    rx_at: Mono,
+    published_at: Mono,
+) -> usize {
+    if human.human_lines == 0 && !human.pending_human {
+        window.text.push_str(decoded);
+        window.trim_to_limit();
+        settle_half_line_ctrl_c_locked(human, window, prompt, epoch);
+        return 0;
+    }
+    let mut segments = 0;
+    for segment in decoded.split_inclusive('\n') {
+        // 與零間隔分批相同：上一段可能在 Q=0 或已滿 C 時結案，先定下半行判定再追加。
+        settle_due_quiet_locked(human, window, rx_at);
+        freeze_due_half_line_judgement_locked(human, window, rx_at);
+        window.text.push_str(segment);
+        window.trim_to_limit();
+        settle_human_lines_locked(human, window, prompt, epoch, rx_at, published_at);
+        settle_half_line_ctrl_c_locked(human, window, prompt, epoch);
+        settle_pending_human_locked(human, window, prompt, epoch, rx_at, published_at);
+        settle_due_quiet_locked(human, window, rx_at);
+        segments += 1;
+    }
+    segments
+}
+
 /// issue 364 R2：一次 prompt 候選掃描的結果。
 struct PromptCandidateScan {
     /// 本次新採用的候選所在段的起點偏移（依序）。
@@ -6870,8 +6913,6 @@ struct PromptCandidateScan {
     held: bool,
     /// C1：被未完成後綴暫緩的中間候選；只供 C 上限採用。
     held_start: Option<u64>,
-    /// C2：本批新形成足夠候選（含隨後被暫緩者），不是重掃舊 prompt。
-    new_sufficient: bool,
     /// B1：存在 prompt 前綴或完整候選，但被未完成文字暫緩（同批也須記帳）。
     reclassified: bool,
     /// 沒有暫緩候選時，最後一個已結算候選（本次採用，或先前已採用而跳過）的結束偏移。
@@ -6896,7 +6937,7 @@ fn scan_prompt_candidates(
     prompt: &PyRegex,
     limit: usize,
 ) -> PromptCandidateScan {
-    scan_prompt_candidates_with_clear_echo(window, from, resume, adopted_before, prompt, limit, false, from)
+    scan_prompt_candidates_with_clear_echo(window, from, resume, adopted_before, prompt, limit, false)
 }
 
 /// C3：只有剛送 Ctrl-U 的 pending 可採用清行回顯還原的跨 TX 邊界候選。
@@ -6908,13 +6949,11 @@ fn scan_prompt_candidates_with_clear_echo(
     prompt: &PyRegex,
     limit: usize,
     clear_echo: bool,
-    evidence_after: u64,
 ) -> PromptCandidateScan {
     let mut scan = PromptCandidateScan {
         adopted: Vec::new(),
         held: false,
         held_start: None,
-        new_sufficient: false,
         reclassified: false,
         settled_end: None,
         resume,
@@ -6981,7 +7020,6 @@ fn scan_prompt_candidates_with_clear_echo(
                     )
             }
         {
-            scan.new_sufficient |= segment_end > evidence_after;
             if complete && !rx_complete {
                 scan.held = true;
                 scan.held_start = Some(segment_start);
@@ -6993,7 +7031,6 @@ fn scan_prompt_candidates_with_clear_echo(
         } else if (index > 0 || first_eligible)
             && crate::command_completion::human_line_prompt_candidate(segment, prompt)
         {
-            scan.new_sufficient |= segment_end > evidence_after;
             if complete && !rx_complete {
                 scan.held = true;
                 scan.held_start.get_or_insert(segment_start);
@@ -7013,9 +7050,6 @@ fn scan_prompt_candidates_with_clear_echo(
             && crate::command_completion::human_line_reclassified_candidate(segment, prompt)
         {
             scan.reclassified = true;
-            // 同批 prompt＋文字也曾足夠；只在舊前綴尚無此證據時算新候選。
-            let before: String = segment.chars().take(evidence_after.saturating_sub(segment_start) as usize).collect();
-            scan.new_sufficient |= !crate::command_completion::human_line_reclassified_candidate(&before, prompt);
         }
         if complete && !scan.held {
             scan.resume = Some(segment_end);
@@ -7032,6 +7066,22 @@ fn scan_prompt_candidates_with_clear_echo(
 /// （Q 的起點），`published_at` 為發布時刻（C 的起點，與半行 200 ms 的起點，G5）；不是 RX 發布的補判以最近一次 RX
 /// 的時刻代替，只會多等、不會提早。
 fn settle_human_lines_locked(
+    human: &mut ActorDispatchGateState,
+    window: &RxWindow,
+    prompt: Option<&PyRegex>,
+    epoch: u64,
+    rx_at: Mono,
+    published_at: Mono,
+) {
+    let was_due = line_quiet_due(human).is_some();
+    classify_human_lines_locked(human, window, prompt, epoch, rx_at, published_at);
+    // D3：看可用期限的轉換，不看候選物件是否還存在。
+    if was_due && line_quiet_due(human).is_none() && human.human_lines > 0 {
+        human.line_quiet_rejudged_at = Some(rx_at);
+    }
+}
+
+fn classify_human_lines_locked(
     human: &mut ActorDispatchGateState,
     window: &RxWindow,
     prompt: Option<&PyRegex>,
@@ -7072,10 +7122,8 @@ fn settle_human_lines_locked(
     };
     let scan = scan_prompt_candidates_with_clear_echo(
         window, boundary, human.human_line_scan, &human.human_line_adopted, prompt, 1, false,
-        human.line_quiet.as_ref().map_or(boundary, |quiet| quiet.scanned_to),
     );
-    let scanned_to = window.trimmed.saturating_add(window.text.chars().count() as u64);
-    let cap_only = scan.adopted.is_empty();
+    let adoption = if scan.adopted.is_empty() { PromptAdoption::CapOnly } else { PromptAdoption::QuietOrCap };
     let Some(segment_start) = scan.adopted.first().copied().or(scan.held_start) else {
         // B1：同批的 prompt＋半行視同足夠後重新分類；只記住狀態，不授予結案候選。
         if scan.reclassified {
@@ -7085,9 +7133,9 @@ fn settle_human_lines_locked(
         // G2／C2：候選不足時仍記住是否靜置滿 Q，恢復足夠時才決定 C 起點。
         let quiet_ns = gate_quiet_ns(human);
         if let Some(quiet) = human.line_quiet.as_mut() {
-            quiet.observe_rx(rx_at, published_at, quiet_ns, scan.new_sufficient, scanned_to);
-            if quiet.candidate.take().is_some() {
-                human.line_quiet_rejudged_at = Some(rx_at);
+            quiet.observe_rx(rx_at, published_at, quiet_ns, false);
+            if let Some(candidate) = quiet.candidate.as_mut() {
+                candidate.adoption = PromptAdoption::Unavailable;
             }
         }
         apply_open_line_scan_locked(human, boundary_epoch, scan);
@@ -7103,16 +7151,18 @@ fn settle_human_lines_locked(
     let quiet = human
         .line_quiet
         .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
-    quiet.observe_rx(rx_at, published_at, quiet_ns, !cap_only || scan.new_sufficient, scanned_to);
-    if quiet.candidate.as_ref().map(|candidate| (candidate.segment_start, candidate.cap_only)) != Some((segment_start, cap_only)) {
+    quiet.observe_rx(rx_at, published_at, quiet_ns, adoption == PromptAdoption::QuietOrCap);
+    if quiet.candidate.as_ref().map(|candidate| candidate.segment_start) != Some(segment_start) {
         quiet.candidate = Some(QuietCandidate {
             segment_start,
             settled: needs_settled
                 .then(|| settled_prompt(window, segment_start, prompt, epoch, published_at))
                 .flatten(),
             since: rx_at,
-            cap_only,
+            adoption,
         });
+    } else if let Some(candidate) = quiet.candidate.as_mut() {
+        candidate.adoption = adoption;
     }
     human.quiet_hint.store(true, Ordering::Release);
 }
@@ -7153,7 +7203,7 @@ fn observing_last_line(human: &ActorDispatchGateState) -> bool {
             .line_quiet
             .as_ref()
             .is_some_and(|quiet| quiet.candidate.as_ref().is_some_and(|candidate| {
-                !candidate.cap_only || quiet.due(gate_quiet_ns(human)).is_some()
+                candidate.adoption == PromptAdoption::QuietOrCap || quiet.due(gate_quiet_ns(human)).is_some()
             }))
 }
 
@@ -7259,6 +7309,8 @@ fn close_observed_line_locked(human: &mut ActorDispatchGateState) {
 
 /// issue 415（G4）：pending_human 在到期時刻 `at` 結清；`PromptSettled` 的事件時間為到期時刻（不早於已記錄的事件）。
 fn settle_pending_at_locked(human: &mut ActorDispatchGateState, at: Mono) {
+    #[cfg(feature = "test-fakes")]
+    { human.pending_settled_at_for_test = Some(at); }
     human.pending_quiet = None;
     human.pending_human = false;
     human.pending_clear_echo = false;
@@ -7302,10 +7354,8 @@ fn settle_pending_human_locked(
     // 只需一個候選即結清（limit=1），不必記錄已採用的候選。
     let scan = scan_prompt_candidates_with_clear_echo(
         window, rx_offset, human.pending_human_scan, &[], prompt, 1, human.pending_clear_echo,
-        human.pending_quiet.as_ref().map_or(rx_offset, |quiet| quiet.scanned_to),
     );
-    let scanned_to = window.trimmed.saturating_add(window.text.chars().count() as u64);
-    let cap_only = scan.adopted.is_empty();
+    let adoption = if scan.adopted.is_empty() { PromptAdoption::CapOnly } else { PromptAdoption::QuietOrCap };
     let Some(segment_start) = scan.adopted.first().copied().or(scan.held_start) else {
         human.pending_human_scan = scan.resume;
         // B1／B5：與 human 行共用同一個掃描結果，批次切分不影響 pending 狀態。
@@ -7315,8 +7365,10 @@ fn settle_pending_human_locked(
         }
         let quiet_ns = gate_quiet_ns(human);
         if let Some(quiet) = human.pending_quiet.as_mut() {
-            quiet.observe_rx(rx_at, published_at, quiet_ns, scan.new_sufficient, scanned_to);
-            quiet.candidate = None;
+            quiet.observe_rx(rx_at, published_at, quiet_ns, false);
+            if let Some(candidate) = quiet.candidate.as_mut() {
+                candidate.adoption = PromptAdoption::Unavailable;
+            }
         }
         return;
     };
@@ -7324,14 +7376,16 @@ fn settle_pending_human_locked(
     let quiet = human
         .pending_quiet
         .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
-    quiet.observe_rx(rx_at, published_at, quiet_ns, !cap_only || scan.new_sufficient, scanned_to);
-    if quiet.candidate.as_ref().map(|candidate| (candidate.segment_start, candidate.cap_only)) != Some((segment_start, cap_only)) {
+    quiet.observe_rx(rx_at, published_at, quiet_ns, adoption == PromptAdoption::QuietOrCap);
+    if quiet.candidate.as_ref().map(|candidate| candidate.segment_start) != Some(segment_start) {
         quiet.candidate = Some(QuietCandidate {
             segment_start,
             settled: None,
             since: rx_at,
-            cap_only,
+            adoption,
         });
+    } else if let Some(candidate) = quiet.candidate.as_mut() {
+        candidate.adoption = adoption;
     }
     human.quiet_hint.store(true, Ordering::Release);
 }
@@ -10241,6 +10295,82 @@ mod issue264_half_line_tests {
             assert_eq!(line.unwrap().0, expected, "gap={gap}：C 起點");
             assert_eq!(line.unwrap().2, Some(restored + 40 * MS), "恢復後等滿 Q");
         }
+    }
+
+    /// 115200 8N1、每行 80 bytes 的單批成本取樣；只量 RX 發布，不含建台與 human TX。
+    #[test]
+    fn i415_rx_cost_115200() {
+        for lines in [1, 10] {
+            let batch = format!("{}log:", format!("{}\r\n", "x".repeat(78)).repeat(lines));
+            for active in [false, true] {
+                let mut elapsed = Duration::ZERO;
+                let samples = 400;
+                for _ in 0..samples {
+                    let rig = Rig::new(4096);
+                    rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
+                    if active { rig.human(b"sh job.sh\r"); }
+                    rig.publish("\r\nroot@t:/# \r\nlog:");
+                    rig.advance(batch.len() as u64 * 10 * 1_000_000_000 / 115_200);
+                    let started = std::time::Instant::now();
+                    rig.publish(&batch);
+                    elapsed += started.elapsed();
+                }
+                println!("115200 lines={lines} active={active} samples={samples} ns_per_batch={}", elapsed.as_nanos() / samples);
+            }
+        }
+    }
+
+    /// D4：閒置 RX 不進 split／掃描；在途時只有共同 helper 處理各段，每段都沿用原批次時刻。
+    #[test]
+    fn i415_d4_idle_skips_segments_and_active_uses_batch_times() {
+        let rig = Rig::new(4096);
+        let gate = rig.rx.actor_dispatch_gate();
+        {
+            let mut human = gate.state.lock().unwrap();
+            let mut window = rig.rx.inner.lock().unwrap();
+            assert_eq!(super::append_human_gate_segments_locked(
+                &mut human, &mut window, "a\nb\nc", None, rig.epoch, 5 * MS, 7 * MS,
+            ), 0, "沒有在途行與 pending，不切段也不掃描");
+        }
+        rig.human(b"less f\r");
+        rig.human(b"q");
+        let prompt = gate.prompt_regex();
+        let mut human = gate.state.lock().unwrap();
+        let mut window = rig.rx.inner.lock().unwrap();
+        human.line_quiet_override_for_test = Some(40 * MS);
+        assert_eq!(super::append_human_gate_segments_locked(
+            &mut human, &mut window, "\r\nroot@t:/# \r\nlog:", prompt.as_deref(), rig.epoch, 10 * MS, 12 * MS,
+        ), 3);
+        let quiet = human.line_quiet.as_ref().unwrap();
+        assert_eq!((quiet.first_at, quiet.last_rx_at), (12 * MS, 10 * MS));
+        assert_eq!(quiet.candidate.as_ref().unwrap().settled.as_ref().unwrap().published_at, 12 * MS);
+    }
+
+    /// D2：暫不可採用、只能 C 與 Q／C 三種資格切換，仍交出原 prompt 的半行資料。
+    #[test]
+    fn i415_d2_unavailable_keeps_prompt_identity() {
+        let rig = Rig::new(4096);
+        rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
+        rig.human(b"less f\r");
+        rig.human(b"q");
+        rig.publish("\r\nroot@t:/# ");
+        let first = rig.clock.mono_ns();
+        rig.advance(MS);
+        rig.publish("ec");
+        {
+            let gate = rig.rx.actor_dispatch_gate();
+            let human = gate.state.lock().unwrap();
+            let candidate = human.line_quiet.as_ref().unwrap().candidate.as_ref().unwrap();
+            assert_eq!(candidate.adoption, super::PromptAdoption::Unavailable);
+            assert_eq!(candidate.settled.as_ref().unwrap().published_at, first);
+        }
+        rig.advance(MS);
+        rig.publish("\r\nlog:");
+        let gate = rig.rx.actor_dispatch_gate();
+        let human = gate.state.lock().unwrap();
+        let candidate = human.line_quiet.as_ref().unwrap().candidate.as_ref().unwrap();
+        assert_eq!(candidate.adoption, super::PromptAdoption::CapOnly);
+        assert_eq!(candidate.settled.as_ref().unwrap().published_at, first);
     }
 
     #[test]

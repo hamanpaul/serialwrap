@@ -2831,7 +2831,13 @@ fn segmented_review_pair(program_input: bool) {
         let id = submit(h, "printf X");
         let first = th + 10 * MS;
         advance_to(h, first);
-        h.inject_rx_reader_processed(b"\r\nroot@t:/# \r\nlog:");
+        if split {
+            for part in "\r\nroot@t:/# \r\nlog:".split_inclusive('\n') {
+                h.inject_rx_reader_processed(part.as_bytes());
+            }
+        } else {
+            h.inject_rx_reader_processed(b"\r\nroot@t:/# \r\nlog:");
+        }
         let start = if program_input { first } else { first + SEC };
         advance_to(h, start);
         let cap = sw_core::line_quiet::starvation_cap_ns(q_ns());
@@ -2866,4 +2872,104 @@ fn i415_d1_old_log_completed_after_gap_pair() {
 #[test]
 fn i415_d2_less_quit_prompt_identity_pair() {
     segmented_review_pair(true);
+}
+
+
+/// D1／D5：固定種子組合 prompt、完整／未完 log、Q 兩側停頓與 less／q，實際比較 TX、終態及 pending 事件。
+#[test]
+fn i415_d1_seeded_partition_property_200() {
+    fn next(seed: &mut u64) -> u64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        *seed >> 32
+    }
+    fn run(case: u64, mode: u64) -> (i64, Option<u64>, PyValue) {
+        let mut seed = 0x415_d1_d2_d3 ^ case;
+        let (regex, prompt) = if next(&mut seed) % 2 == 0 {
+            ("(?m)^root@t:.*# ", READY_PROMPT)
+        } else { (".*[$#] $", "op3# ") };
+        let g = shipped_rig(regex, prompt);
+        let h = &g.h;
+        let program = next(&mut seed) % 2 == 0;
+        let th = g.human(if program { b"less f\r" } else { b"sh job.sh\r" });
+        if program {
+            h.inject_rx_reader_processed(b"less f\r\n(END)");
+            g.human(b"q");
+        }
+        let mut req = agent_submit("printf X");
+        req.timeout_s = 30.0;
+        let response = h.request(SessionRequest::Submit(req));
+        let id = cmd_id_of(&response);
+        let mut at = th + MS;
+        let mut events = vec![(at, format!("\r\n{prompt}\r\nlog:"))];
+        for _ in 0..6 {
+            at += match next(&mut seed) % 4 {
+                0 => q_ns() + 3 * MS,
+                1 => SEC,
+                _ => 1 + next(&mut seed) % (q_ns() - 1),
+            };
+            let text = match next(&mut seed) % 5 {
+                0 => format!("x\r\n{prompt}\r\nlog:"),
+                1 => "x\r\ncomplete\r\n".into(),
+                2 => "more".into(),
+                _ => "x\r\nlog:".into(),
+            };
+            events.push((at, text));
+        }
+        if case < 2 {
+            let start = th + if program { MS } else { SEC };
+            events.truncate(1);
+            for k in 0..25 {
+                events.push((start + k * 20 * MS, "x\r\nlog:".into()));
+            }
+            at = start + 500 * MS;
+        }
+        // 最後補完半行並提供明確 prompt；即使前段沒有可用候選，也須在 W 前完成。
+        at += q_ns() + MS;
+        events.push((at, format!("end\r\n{prompt}")));
+        let mut cuts = 0x415_cafe ^ case;
+        for (at, text) in events {
+            advance_to(h, at);
+            match mode {
+                0 => h.inject_rx_reader_processed(text.as_bytes()),
+                1 => for part in text.split_inclusive('\n') { h.inject_rx_reader_processed(part.as_bytes()); },
+                _ => {
+                    let mut from = 0;
+                    while from < text.len() {
+                        let to = (from + 1 + next(&mut cuts) as usize % 7).min(text.len());
+                        h.inject_rx_reader_processed(&text.as_bytes()[from..to]);
+                        from = to;
+                    }
+                }
+            }
+        }
+        advance_to(h, at + q_ns() + SETTLE);
+        wait_agent_tx(h, &id);
+        let rows = cmd_tx_rows(h, &id);
+        assert_eq!(rows.len(), 1, "case={case} mode={mode}：恰一次 TX");
+        let tx = rows[0].get("mono_ts_ns").and_then(PyValue::as_i64).expect("TX 時刻");
+        assert!(!h.rx.human_tx_state().pending_human, "case={case} mode={mode}");
+        let record = reply_and_finish(h, &id, format!("\r\nprintf X\r\nX\r\n{prompt}").as_bytes());
+        assert_eq!(record.get("status"), Some(&PyValue::from("done")), "case={case} mode={mode}：{record:?}");
+        (tx, h.rx.pending_settled_at_for_test(), record.get("status").unwrap().clone())
+    }
+    let started = std::time::Instant::now();
+    // 彼此獨立的純替身測試台；四條測試執行緒只縮短牆鐘時間，不共享時鐘或 RX。
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4).map(|worker| scope.spawn(move || {
+            for case in (worker..200).step_by(4) {
+                let whole = run(case, 0);
+                let newline = run(case, 1);
+                let arbitrary = run(case, 2);
+                assert_eq!(whole, newline, "seed=0x415_d1_d2_d3 case={case}：換行切分完全一致");
+                assert_eq!(whole.2, arbitrary.2, "case={case}：命令終態");
+                // D5：任意切分不得提早送出；至多延遲 Q＋200 ms。
+                assert!(arbitrary.0 >= whole.0 && arbitrary.0 - whole.0 <= (q_ns() + SETTLE) as i64,
+                    "case={case}：TX whole={whole:?} arbitrary={arbitrary:?}");
+                let (Some(a), Some(b)) = (whole.1, arbitrary.1) else { panic!("case={case}：必須有 pending 清除事件") };
+                assert!(a.abs_diff(b) <= q_ns() + SETTLE, "case={case}：pending whole={a} arbitrary={b}");
+            }
+        })).collect();
+        for worker in workers { worker.join().unwrap(); }
+    });
+    assert!(started.elapsed() < Duration::from_secs(10), "200 組須在 10 秒內：{:?}", started.elapsed());
 }
