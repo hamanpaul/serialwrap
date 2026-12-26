@@ -221,3 +221,134 @@ fn j11_scan_panic_reports_failure_and_backs_off_past_expired_maintenance() {
     assert_eq!(scans.load(Ordering::SeqCst), 2, "連續 panic 仍須遵守下一秒期限");
     handle.stop();
 }
+
+
+/// J14～J16：以正式掃描器觀察事件，不讓假時鐘推進到保底。
+fn j14_change(dirs: Vec<std::path::PathBuf>, change: impl FnOnce(), expected: &Path) {
+    let (tx, rx) = bounded(32);
+    let handle = DeviceWatcher::start(Box::new(PosixDeviceSource::new(dirs, None)), Duration::from_secs(1), tx, FakeClock::at(0, 0));
+    tick(&rx);
+    change();
+    let limit = std::time::Instant::now() + Duration::from_secs(2);
+    let found = loop {
+        match rx.recv_timeout(limit.saturating_duration_since(std::time::Instant::now())) {
+            Ok(WatcherEvent::Delta { snapshot, ack, .. }) => {
+                ack.unwrap().send(true).unwrap();
+                if snapshot.iter().any(|(_, d)| Path::new(&d.real_path) == expected) { break true; }
+            }
+            Ok(_) => {},
+            Err(_) => break false,
+        }
+    };
+    handle.stop();
+    assert!(found, "J14：不得等保底才發現 {expected:?}");
+}
+
+#[test]
+fn j14_relative_directory_observes_new_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let byid = dir.path().join("by-id");
+    std::fs::create_dir(&byid).unwrap();
+    let node = dir.path().join("node");
+    std::fs::write(&node, "a").unwrap();
+    let cwd = std::env::current_dir().unwrap();
+    let mut relative = std::path::PathBuf::new();
+    for _ in cwd.ancestors().skip(1) { relative.push(".."); }
+    relative.push(byid.strip_prefix("/").unwrap());
+    j14_change(vec![relative], || symlink(&node, byid.join("dut")).unwrap(), &node);
+}
+
+#[test]
+fn j15_kernel_resolves_parent_after_directory_symlink_before_dotdot() {
+    let dir = tempfile::tempdir().unwrap();
+    let byid = dir.path().join("by-id");
+    let boards = dir.path().join("boards");
+    std::fs::create_dir(&byid).unwrap();
+    std::fs::create_dir_all(boards.join("sub")).unwrap();
+    symlink(boards.join("sub"), dir.path().join("hop")).unwrap();
+    symlink(dir.path().join("hop/../node"), byid.join("dut")).unwrap();
+    let node = boards.join("node");
+    j14_change(vec![byid], || std::fs::write(&node, "a").unwrap(), &node);
+}
+
+#[test]
+fn j14_directory_alias_never_filters_other_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let byid = dir.path().join("by-id");
+    let alias = dir.path().join("alias");
+    std::fs::create_dir(&byid).unwrap();
+    symlink(&byid, &alias).unwrap();
+    symlink(alias.join("fixed"), byid.join("dut")).unwrap();
+    let node = dir.path().join("node");
+    std::fs::write(&node, "a").unwrap();
+    j14_change(vec![byid.clone()], || symlink(&node, byid.join("other")).unwrap(), &node);
+}
+
+#[test]
+fn j16_changing_directory_set_rescans_then_yields_after_five() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Growing { root: std::path::PathBuf, scans: Arc<AtomicUsize> }
+    impl DeviceSource for Growing {
+        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![self.root.join("a/b/c/d/e/f/g/h/by-id")]) }
+        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> {
+            let count = self.scans.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut path = self.root.clone();
+            for part in ["a", "b", "c", "d", "e", "f", "g", "h", "by-id"].iter().take(count) { path.push(part); }
+            std::fs::create_dir_all(path).unwrap();
+            Ok(vec![])
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let scans = Arc::new(AtomicUsize::new(0));
+    let clock = FakeClock::at(0, 0);
+    let waits = clock.subscribe_idle_waits();
+    let (tx, _rx) = bounded(64);
+    let handle = DeviceWatcher::start(Box::new(Growing { root: dir.path().into(), scans: scans.clone() }), Duration::from_secs(1), tx, clock);
+    let wait = waits.recv_timeout(Duration::from_secs(2)).unwrap();
+    let count = scans.load(Ordering::SeqCst);
+    handle.stop();
+    assert_eq!(count, 5, "J16：目錄集合改變後必須重掃，連續最多五次");
+    assert_eq!(wait, ("device-watcher", Some(Duration::from_millis(50))), "J16：持續變動時須讓出合併間隔");
+}
+
+#[test]
+fn j17_scan_failure_at_2800ms_preserves_3000ms_deadline() {
+    struct Fails(std::path::PathBuf);
+    impl DeviceSource for Fails {
+        fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { Some(vec![self.0.clone()]) }
+        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> { Err(crate::traits::PalError::from_errno(5)) }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::at(2_800_000_000, 0);
+    let waits = clock.subscribe_idle_waits();
+    let (tx, rx) = bounded(32);
+    let (_notify, changed) = bounded(1);
+    let handle = DeviceWatcher::start_with_maintenance(Box::new(Fails(dir.path().into())), Duration::from_secs(1), tx, clock.clone(), vec![], Some((changed, Box::new(|_| Some(3_000_000_000)))));
+    assert!(matches!(rx.recv_timeout(GUARD).unwrap(), WatcherEvent::ScanFailed(_)));
+    let first = waits.recv_timeout(GUARD).unwrap();
+    if first.1 != Some(Duration::from_millis(200)) { handle.stop(); panic!("J17：應保留 3.0 秒期限：{first:?}"); }
+    clock.advance(Duration::from_millis(200));
+    assert!(matches!(rx.recv_timeout(GUARD).unwrap(), WatcherEvent::ScanFailed(_)));
+    wait_duration(&waits, Duration::from_secs(1));
+    assert!(rx.try_recv().is_err(), "已過期的期限不能忙迴圈");
+    handle.stop();
+}
+
+
+#[test]
+fn j14_parent_unrelated_name_and_attributes_are_events() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let byid = dir.path().join("by-id");
+    std::fs::create_dir(&byid).unwrap();
+    let watch = inotify::Watch::new(vec![byid]).unwrap();
+    // 父目錄已監看；無關名稱也必須通知，不重建路徑名稱判斷。
+    let unrelated = dir.path().join("unrelated");
+    std::fs::write(&unrelated, "a").unwrap();
+    let created = watch.events.recv_timeout(Duration::from_secs(1));
+    std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let attributed = watch.events.recv_timeout(Duration::from_secs(1));
+    drop(watch);
+    assert!(created.is_ok(), "J14：新增事件不依名稱過濾");
+    assert!(attributed.is_ok(), "J14：屬性事件不依名稱過濾");
+}

@@ -1134,6 +1134,51 @@ mod idle_deadline_tests {
     use sw_pal::fakes::clock::FakeClock;
     const GUARD: Duration = Duration::from_secs(30);
 
+    #[test]
+    fn j18_only_head_barrier_can_wake_settle_or_native_wait() {
+        use sw_pal::fakes::settle::SettleTracker;
+        for tracked in [false, true] {
+            let tracker = SettleTracker::new();
+            let unit = tracker.unit("J18 信箱");
+            let clock = FakeClock::at(0, 0);
+            let waits = clock.subscribe_idle_waits();
+            let mut mailbox = Mailbox::new(4, 4);
+            let safety = mailbox.safety_sender();
+            let flags: Vec<_> = (0..2).map(|_| Arc::new(DrainExpiry::new())).collect();
+            for (i, flag) in flags.iter().enumerate() {
+                let (reply, _rx) = crossbeam_channel::bounded(1);
+                mailbox.drain_barriers.push_back(Box::new(ControlEvent::DrainDataBarrier {
+                    epoch: 1, rx_seq: i as u64 + 1, reply, expired: flag.clone(),
+                }));
+            }
+            let (done, finished) = crossbeam_channel::bounded(2);
+            let actor = std::thread::spawn(move || {
+                let _bound = tracked.then(|| unit.bind());
+                for _ in 0..2 {
+                    let item = mailbox.recv_next((1, 0), Some(1), None, &*clock);
+                    done.send(match item {
+                        Some(MailboxItem::Control(ControlEvent::DrainDataBarrier { rx_seq, .. })) => rx_seq,
+                        _ => 0,
+                    }).unwrap();
+                }
+            });
+            waits.recv_timeout(GUARD).unwrap();
+            flags[1].store(true, std::sync::atomic::Ordering::Release);
+            let extra = waits.recv_timeout(Duration::from_millis(100));
+            let settled = !tracked || tracker.wait_settled(&|| 0, Duration::from_millis(100)).is_ok();
+            let premature = finished.try_recv();
+            flags[0].store(true, std::sync::atomic::Ordering::Release);
+            let first = finished.recv_timeout(GUARD).unwrap();
+            let second = finished.recv_timeout(GUARD).unwrap();
+            actor.join().unwrap();
+            drop(safety);
+            assert!(extra.is_err(), "J18：不得訂閱非隊首屏障 tracked={tracked}");
+            assert!(settled, "J18：非隊首到期後仍須能靜止");
+            assert!(premature.is_err());
+            assert_eq!((first, second), (1, 2));
+        }
+    }
+
     // J9：同一等待入口接收 actor 已選好的最早期限；假時鐘到期即返回。
     fn deadline(name: &str, ns: u64) {
         let clock = FakeClock::at(0, 0);
