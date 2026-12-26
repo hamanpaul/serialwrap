@@ -35,7 +35,10 @@ def test_collecting_ci_jobs_install_pinned_bdd(workflow, jobs):
 
 
 def test_test_extra_pins_bdd():
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
 
     doc = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert "pytest-bdd==8.1.0" in doc["project"]["optional-dependencies"]["test"]

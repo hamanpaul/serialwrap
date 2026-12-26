@@ -21,7 +21,12 @@ redos = ["google-re2"]
 # Windows one-file 打包工具（Task 12，#84 PORT-4）；僅開發/CI 建置時需要。
 dev = ["pyinstaller>=6"]
 # issue 270：只新增的 BDD 試點；缺少相依時收集必須失敗。
-test = ["pytest==9.0.3", "pytest-bdd==8.1.0", "jsonschema==4.10.3"]
+test = [
+    "pytest==9.0.3",
+    "pytest-bdd==8.1.0",
+    "jsonschema==4.10.3",
+    "tomli>=2; python_version < '3.11'",
+]
 
 [project.scripts]
 serialwrap = "sw_core.cli:main"

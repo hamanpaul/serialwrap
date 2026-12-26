@@ -22,7 +22,7 @@ RUN apt-get update \
 
 WORKDIR /opt/serialwrap
 COPY . /opt/serialwrap
-RUN python3 -m pip install --no-cache-dir . \
+RUN python3 -m pip install --no-cache-dir '.[test]' \
     && python3 -m pip install --no-cache-dir pytest==9.0.3 PyYAML==6.0.3 jsonschema==4.10.3 \
     && python3 -m pip install --no-cache-dir -e 'tools/uart_stdio_bridge[dev]' \
     && python3 -m pip install --no-cache-dir --no-deps -e regression/ \

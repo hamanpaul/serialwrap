@@ -51,7 +51,8 @@ class ScenarioSession:
         self.executed = 0
 
     def start(self) -> None:
-        assert self.thread is None, "daemon 不可重複啟動"
+        if self.thread is not None:
+            raise AssertionError("daemon 不可重複啟動")
         original = self.runner._exec_step
         depth = 0
 
@@ -93,27 +94,35 @@ class ScenarioSession:
             self.assert_pass()
 
     def execute(self, index: int, action: str, payload: dict) -> None:
-        assert not self.finished and self.pending == index, "BDD 步驟順序與 YAML 不符"
+        if self.finished or self.pending != index:
+            raise AssertionError("BDD 步驟順序與 YAML 不符")
         step = self.runner.tc.steps[index]
-        assert step["action"] == action and step == payload, "BDD 步驟參數／斷言與 YAML 不符"
+        if step["action"] != action or step != payload:
+            raise AssertionError("BDD 步驟參數／斷言與 YAML 不符")
         self.executed += 1
         self.permits.put(True)
         self._advance()
 
     def assert_pass(self) -> None:
-        assert self.finished, "BDD 尚有未執行的 YAML 步驟"
+        # helper 不受 pytest 的 assert rewriting 保護；-O 下也必須保留完整判定。
+        if not self.finished:
+            raise AssertionError("BDD 尚有未執行的 YAML 步驟")
         if self.error is not None:
             raise self.error
-        assert self.result and self.result[0] is True, self.result
-        assert self.runner.last_result.get("verdict") == "PASS", self.runner.last_result
-        assert self.executed == len(self.runner.tc.steps), "不可漏掉 YAML 步驟"
+        if not self.result or self.result[0] is not True:
+            raise AssertionError(self.result)
+        if self.runner.last_result.get("verdict") != "PASS":
+            raise AssertionError(self.runner.last_result)
+        if self.executed != len(self.runner.tc.steps):
+            raise AssertionError("不可漏掉 YAML 步驟")
 
     def close(self) -> None:
         if self.thread is not None:
             # Given／When／Then 失敗也必須讓原 runner 走 finally 回收，而非另寫停止流程。
             self.permits.put(False)
             self.thread.join(timeout=120)
-            assert not self.thread.is_alive(), "既有 runner 未在期限內回收"
+            if self.thread.is_alive():
+                raise AssertionError("既有 runner 未在期限內回收")
 
 
 @pytest.fixture
@@ -126,7 +135,8 @@ def bdd_session():
 
 @given(parsers.parse('準備 YAML 情境 "{name}" 的 target 與 profile'), target_fixture="pilot")
 def prepare_target(name, tmp_path, bdd_session):
-    assert name in PILOT_CASES, "只允許試點白名單，不可指定實機案例"
+    if name not in PILOT_CASES:
+        raise AssertionError("只允許試點白名單，不可指定實機案例")
     module = load_runner()
     from lib.yaml_loader import load_test_case
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -12,6 +13,14 @@ from tools.bdd_pilot import ROOT
 from tools.bdd_steps import ScenarioSession
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.process_rpc]
+
+
+def _collection_env():
+    """收集子行程使用自己的環境，保留外層 session 的證據檔所有權。"""
+    env = dict(os.environ)
+    for name in ("SW_STAGE3_CLI_LOG", "SW_RESOURCE_REPORT"):
+        env.pop(name, None)
+    return env
 
 
 class FakeRunner:
@@ -105,7 +114,7 @@ def test_changed_or_removed_expect_rejected_and_runner_closed(payload):
 def test_feature_tags_drive_real_pytest_selection(selector, expected):
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "tests/bdd/test_yaml_pilot.py", "-m", selector],
-        cwd=ROOT, capture_output=True, text=True, timeout=60,
+        cwd=ROOT, env=_collection_env(), capture_output=True, text=True, timeout=60,
     )
     assert run.returncode == (0 if expected else 5), run.stdout + run.stderr
     nodes = [line for line in run.stdout.splitlines() if line.startswith("tests/bdd/") and "::test_" in line]
@@ -137,7 +146,8 @@ resource_report_plugin.rr._FORCE_OS = "nt"
 import pytest
 raise SystemExit(pytest.main(["--collect-only", "-q", "tests/bdd/test_yaml_pilot.py"]))
 '''
-    run = subprocess.run([sys.executable, "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=60)
+    run = subprocess.run([sys.executable, "-c", script], cwd=ROOT, env=_collection_env(),
+                         capture_output=True, text=True, timeout=60)
     assert run.returncode == 5, run.stdout + run.stderr
     assert "no tests collected" in run.stdout
     assert "skipped" not in run.stdout and "ERROR" not in run.stdout
