@@ -5140,3 +5140,21 @@ git commit -m "chore(rust): Slice 2.1 出口 gate 腳本、報告 schema 與擁�
 | BO-S21-14 | Spike 3：第三方 EDR 開啟下 Rust `WalFs` 的寫入／rotate／unlink／外部 reader 結果，與 Stage 0 Python 結果並列 | `win-wal-av-rotate`、`win-wal-av-unlink`、`win-wal-av-reader-handle` | 6、22 |
 | BO-S21-15 | 藍牙 SPP 虛擬 COM 實際存在時的 SERIALCOMM 排除證據（需配對藍牙裝置的 Windows 機台） | — | 5 |
 | BO-S21-16 | Windows L2：EDR 開啟下以實體 UART 驗證 F12 WAL 進展 oracle | `win-wal-f12-progress` | 20、22 |
+
+## 0.5.3 C5：RPC 資源順序、actor 信箱與裝置事件等待
+
+RPC 接受迴圈先等 listener 可讀或停止通知，再配置該連線的通知資源，最後做非阻塞 accept。通知資源耗盡時保留 backlog，退避 50 ms；停止通知可提前解除退避。沒有待接連線時不配置、也不重試額外描述元。啟動先綁正式 endpoint，再配置停止通知；配置失敗時明確關閉 listener、移除 UDS 路徑，再走既有啟動失敗收尾。
+
+Actor 信箱等待訊息、通道關閉、時鐘變動或最早的期限，取消固定 50 ms 切片。登入、靜置、lease 與停止預算沿用原期限。每秒 Tick 保留（issue 233 通知重試），RX reader 與 console hub 的等待由後續工作處理。
+
+Linux 的裝置來源提供 by-id、by-path 監看目錄。inotify 先掛監看再掃描；目錄尚不存在時監看存在的祖先，逐層建立或刪除重建後重新掛載再掃描。祖先事件只處理通往指定目錄的名稱；連續事件可合併，最後一個事件仍保留下一次掃描。另有 30 秒保底掃描，掛載或事件來源失敗時記一次 WARNING，退回每秒輪詢。Windows 維持每秒掃描；裝置變更事件等待列為後續建議。
+
+原本依賴掃描次數或每秒掃描的工作如下：
+
+- 未知板名稱穩定：改為名稱集合維持一秒相同，名稱持續改變仍以初見起三秒為上限。宣告名稱出現即處理，手動接上與拔除仍解除等待。
+- 開埠或停止在途後的名稱重判：有待重判名稱時保留一秒重試期限。
+- 同板舊 override 尚未完成改綁：只在原本具備補排資格時保留一秒重試期限。
+- WAL 延後輪替：待辦新增或清空時通知 watcher；有待輪替工作時保留每秒 tick，沒有待辦不為它額外醒來。
+- 掃描失敗、panic 或 Delta 被拒收：一秒後重試，不等 30 秒保底；成功回條才推進快照基線。掃描失敗不使用已過期的穩定期限反覆重掃，仍保留初見起三秒的等待上限。
+
+回歸測試使用假時鐘與暫存目錄，不接觸實體裝置。`v053_idle_reference` 提供單獨執行的閒置參考量測，以假序列埠、真實時鐘及暫存目錄 inotify 列出各執行緒自願切換率與 CPU 毫秒；這些參考值不代替編排者的正式 CPU 與 Windows 原生時間證據。
