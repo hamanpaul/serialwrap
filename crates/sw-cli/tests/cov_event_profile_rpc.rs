@@ -38,6 +38,7 @@ fn skill_cmd_platform_flags_and_dispatch_reserved_sources_and_unknown_path() {
     let (rc_l, out_l, _) = t.run(&["skill", "--platform", "linux"]);
     assert_eq!(rc_l, 0);
     assert_eq!(out_l, sw_proto::pycompat::universal_newlines(sw_cli::assets::SKILL_MD));
+    assert_ne!(out_w, out_l, "兩平台出貨文件必須保持各自內容");
 
     // 2) device release / session interactive-open 拒絕保留來源（system:* → SOURCE_RESERVED）
     let (rc_dr, out_dr, _) = t.run(&[

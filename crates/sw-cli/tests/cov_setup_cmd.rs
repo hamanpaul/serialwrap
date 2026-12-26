@@ -172,7 +172,16 @@ impl FsOps for SetupFaultFs {
     }
     fn symlink_or_copy_dir(&self, link: &Path, target: &Path) -> PalResult<LinkKind> {
         if let Some(res) = self.symlink_dir_result {
-            return res.map_err(|kind| PalError::plain(kind, "injected symlink_or_copy_dir fault"));
+            // 成功時仍建立可讀目錄；摘要種類由替身固定，不依賴宿主的連結權限。
+            let kind = res.map_err(|kind| PalError::plain(kind, "injected symlink_or_copy_dir fault"))?;
+            let actual = self.inner.symlink_or_copy_dir(link, target)?;
+            let expected = if self.inner.read_link(link)?.is_some() {
+                LinkKind::Symlink
+            } else {
+                LinkKind::Copied
+            };
+            assert_eq!(actual, expected, "PAL 回報須符合實際建立的目錄種類");
+            return Ok(kind);
         }
         self.inner.symlink_or_copy_dir(link, target)
     }
@@ -358,7 +367,12 @@ fn materialize_assets_reports_mkdir_write_symlink_remove_and_chmod_failures() {
     assert_eq!(report8.skill_link_kind, LinkKind::Copied);
 
     // 7) 預先建立目錄佔住 agents_skill_link（覆蓋 is_dir -> remove_tree）與既有 symlink 失敗
-    let t9 = TestEnv::posix();
+    // 固定 PAL 的成功回報，分別核對 Symlink 與上方 Copied 的摘要。
+    let t9 = TestEnv::posix().with_fs_wrapper(|inner| {
+        let mut f = SetupFaultFs::new(inner);
+        f.symlink_dir_result = Some(Ok(LinkKind::Symlink));
+        Arc::new(f)
+    });
     std::fs::create_dir_all(t9.home().join(".agents/skills/serialwrap/sub")).unwrap();
     let report9 = t9
         .with_cli_ctx(|ctx| {
@@ -366,7 +380,7 @@ fn materialize_assets_reports_mkdir_write_symlink_remove_and_chmod_failures() {
             materialize_assets(ctx, &dirs, false)
         })
         .expect("既有目錄應被替換");
-    assert!(matches!(report9.skill_link_kind, LinkKind::Symlink | LinkKind::Copied));
+    assert_eq!(report9.skill_link_kind, LinkKind::Symlink);
     assert!(!t9.home().join(".agents/skills/serialwrap/sub").exists());
     assert!(t9.home().join(".agents/skills/serialwrap/SKILL.md").is_file());
 

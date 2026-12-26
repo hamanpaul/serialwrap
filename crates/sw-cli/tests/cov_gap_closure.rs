@@ -22,7 +22,15 @@ use sw_pal::traits::{
     CmdOutput, CmdOutputRaw, InterruptScope, PalError, PalErrorKind, PalResult, SysEnv,
 };
 use sw_proto::pyfmt::escape_surrogate;
+use sw_proto::pypath::{join, normpath, PathFlavor};
 use sw_proto::pyjson::{dumps, loads, PyDict, PyInt, PyValue, DISK_STABLE};
+
+fn out_bs_codes(out: &str) -> Vec<String> {
+    json(out).get("benches").unwrap().as_array().unwrap()
+        .iter()
+        .map(|row| s(row, "code").to_string())
+        .collect()
+}
 
 fn tainted_byte(byte: u8) -> String {
     let mut out = String::new();
@@ -153,11 +161,12 @@ fn gap_daemon_cmd_client_crash_restart_start_env_and_locate_fallback() {
     let spawned = t_loc.process().spawns();
     assert_eq!(spawned.len(), 1);
     assert_eq!(spawned[0].0, vec![
-        rt_path.to_string_lossy().into_owned(), "-I".into(), "-B".into(),
+        // runtime 由模擬 POSIX realpath 正規化；不以宿主平台的路徑規則推算。
+        normpath(PathFlavor::Posix, &rt_path.to_string_lossy()), "-I".into(), "-B".into(),
         "-m".into(), "sw_core.daemon".into(), "--profile-dir".into(),
         t_loc.config_dir().join("profiles").to_string_lossy().into_owned(),
         "--socket".into(), ep_loc, "--lock".into(),
-        t_loc.run_dir().join("serialwrapd.lock").to_string_lossy().into_owned(),
+        join(PathFlavor::Posix, &t_loc.run_dir().to_string_lossy(), &["serialwrapd.lock"]),
     ]);
 }
 
@@ -503,7 +512,20 @@ fn gap_remote_connect_service_event_rpc_and_bench_state_paths() {
         assert_eq!(rc_sc, 1, "cfg={bad_cfg} out={out_sc}");
         let result = json(&out_sc);
         assert_eq!(s(&result, "error_code"), "INTERNAL_ERROR");
-        assert!(s(&result, "message").contains(expected_type), "{result:?}");
+        assert_eq!(s(&result, "message"),
+            format!("Object of type {expected_type} is not JSON serializable"));
+    }
+
+    // 無關欄位的特殊 YAML 值不會進入 service 回應，不得序列化整份設定。
+    for extra in ["2026-01-01 12:00:00", "!!set {a: null}", "!!binary R0lGODlh"] {
+        let cfg = format!("supervision_mode: on-demand\nextra: {extra}\n");
+        let t = TestEnv::posix().with_config(&cfg);
+        let (rc, out, _) = t.run(&["service", "status"]);
+        assert_eq!(rc, 2, "cfg={cfg} out={out}");
+        let result = json(&out);
+        assert_eq!(result.get("ok"), Some(&PyValue::Bool(false)));
+        assert_eq!(s(&result, "error_code"), "NO_SYSTEMD");
+        assert_eq!(s(&result, "mode"), "on-demand");
     }
 
     // 4) rpc_cmds：--bench 含非 UTF-8 位元組且回顯於錯誤訊息 → internal_error (exit 1, stdout 空)
@@ -534,7 +556,17 @@ fn gap_remote_connect_service_event_rpc_and_bench_state_paths() {
     assert_eq!(rc_bs, 0, "{out_bs} {err_bs}");
     assert!(err_bs.is_empty(), "{err_bs}");
     assert_eq!(json(&out_bs).get("ok"), Some(&PyValue::Bool(true)));
-    assert!(out_bs.contains("unique_bench"), "{out_bs}");
+    assert_eq!(out_bs_codes(&out_bs), vec!["unique_bench"]);
+
+    // 保留上方 HOME 缺席的 passwd fallback，另從正式 CLI 分派驗證同一份設定。
+    let t_bs = t_bs
+        .with_var("HOME", &pw_home.to_string_lossy())
+        .with_var("SERIALWRAP_BENCHES_FILE", "~/cfg/benches.yaml");
+    let (rc, out, err) = t_bs.run(&["benches"]);
+    assert_eq!(rc, 0, "{out} {err}");
+    assert!(err.is_empty(), "{err}");
+    assert_eq!(json(&out).get("ok"), Some(&PyValue::Bool(true)));
+    assert_eq!(out_bs_codes(&out), vec!["unique_bench"]);
 
 }
 
@@ -591,11 +623,20 @@ fn gap_setup_cmd_assets_staging_rollback_args_and_daemon_verify() {
     let (rc_sys, out_sys, _) = t_sys.run(&["setup", "--system", "--with-sudo"]);
     assert_eq!(rc_sys, 0, "out={out_sys}");
     let staged = std::fs::read_to_string(&staging_def).unwrap();
-    assert!(staged.contains("p1:"), "{staged}");
-    assert!(staged.contains("timeout_recovery_keys: [CTRL_C]"), "{staged}");
+    let parsed = sw_proto::yaml11::safe_load(&staged).unwrap();
+    let sw_proto::yaml11::YValue::Map(root) = parsed else { panic!("{staged}") };
+    let Some(sw_proto::yaml11::YValue::Map(profiles)) = root.get_str("profiles") else { panic!("{staged}") };
+    let expected = sw_proto::yaml11::safe_load("platform: prpl\ntimeout_recovery_keys: [CTRL_C]\n").unwrap();
+    assert_eq!(profiles.get_str("p1"), Some(&expected), "{staged}");
     let calls = t_sys.calls();
-    assert!(calls.iter().any(|argv| argv.first().map(String::as_str) == Some("sudo")
-        && argv.iter().any(|arg| arg == "SW_INTERNAL_P290_MIGRATE_SYSTEM_PROFILES=1")), "{calls:?}");
+    let migration_argv = vec![
+        "sudo".to_string(), "env".to_string(),
+        "SW_INTERNAL_P290_MIGRATE_SYSTEM_PROFILES=1".to_string(),
+        std::env::current_exe().unwrap().to_string_lossy().into_owned(),
+    ];
+    let migrations: Vec<_> = calls.iter().filter(|argv|
+        argv.iter().any(|arg| arg == "SW_INTERNAL_P290_MIGRATE_SYSTEM_PROFILES=1")).collect();
+    assert_eq!(migrations, vec![&migration_argv], "{calls:?}");
 
     // 4) 外部 bundle 執行 setup 時 current-release.json 損壞 → current_read_failed
     let t_ext = TestEnv::posix()
@@ -653,6 +694,13 @@ fn gap_setup_cmd_assets_staging_rollback_args_and_daemon_verify() {
         assert_eq!(s(code, "action"), "restarted");
         assert_eq!(s(code, "after"), expected_after);
         assert_eq!(t.rpc().request_count(&ep, "health.ping"), 2);
+        let calls = t.calls();
+        let restart_argv = vec!["systemctl".to_string(), "--user".to_string(),
+            "restart".to_string(), "serialwrap".to_string()];
+        assert_eq!(calls.iter().filter(|argv| **argv == restart_argv).count(), 1,
+            "after={expected_after} calls={calls:?}");
+        assert!(!calls.iter().any(|argv| argv == &vec!["systemctl", "--user", "start", "serialwrap"]),
+            "after={expected_after} calls={calls:?}");
         if expected_after == "mismatch" {
             assert!(err.contains("after=mismatch"), "{err}");
         } else {
