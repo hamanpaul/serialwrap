@@ -281,6 +281,16 @@ impl HubHarness {
         }
         *self.gate.lock().unwrap() = Some(gate);
     }
+    /// 安裝關窗交握；不送 HubCmd、不改 rx_immediate，也不喚醒 mux。
+    pub fn stall_before_rx_close(&self) {
+        let gate = Arc::new(StallGate::default());
+        *self.hub.status.c6_rx_wait_gate.lock().unwrap() = Some(gate.clone());
+        *self.gate.lock().unwrap() = Some(gate);
+    }
+    pub fn assert_stalled(&self) {
+        assert!(self.gate.lock().unwrap().as_ref().unwrap().entered.load(Ordering::Acquire),
+            "hub 尚未抵達關窗交握");
+    }
     pub fn unstall(&self) {
         if let Some(gate) = self.gate.lock().unwrap().take() {
             *gate.released.lock().unwrap() = true;

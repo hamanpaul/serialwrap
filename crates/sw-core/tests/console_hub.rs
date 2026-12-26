@@ -785,10 +785,11 @@ fn c6_x14_leading_edge_trailing_edge_and_close_enqueue_orders() {
         t.clock.advance_now(Duration::from_millis(1)); c6_wait(&t);
         let expected = [b"first".as_slice(), &[b'x'; 49]].concat();
         assert_eq!(c.written(), expected, "X14：最後一塊不靠後續 RX 也會交付");
-        // TestStall 的 entered/released 交握固定 reader 先於 hub 關窗的順序。
+        // 不經控制入口的交握固定 reader 先於 hub 關窗；靜默入列不得額外 wake。
+        t.stall_before_rx_close();
+        t.clock.advance_now(Duration::from_millis(50)); c6_wait(&t);
+        t.assert_stalled();
         if enqueue_before_close {
-            t.stall();
-            t.clock.advance_now(Duration::from_millis(50));
             let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
             assert!(t.reader_push(b"tail"));
             assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes,
@@ -796,7 +797,7 @@ fn c6_x14_leading_edge_trailing_edge_and_close_enqueue_orders() {
             t.unstall(); c6_wait(&t);
         } else {
             // wait_settled 確認 hub 已判斷到期且佇列空，再讓 reader 入列。
-            t.clock.advance_now(Duration::from_millis(50)); c6_wait(&t);
+            t.unstall(); c6_wait(&t);
             let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
             assert!(t.reader_push(b"tail")); c6_wait(&t);
             assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1);

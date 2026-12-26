@@ -92,6 +92,24 @@ pub struct StallGate {
     pub entered: AtomicBool,
 }
 
+#[cfg(feature = "test-fakes")]
+impl StallGate {
+    fn wait(self: &Arc<Self>) {
+        self.entered.store(true, Ordering::Release);
+        let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        // T3：測試刻意停住 hub；放行之前不計入靜止（放行即改旗標，旗標成立即算忙）。
+        let watched = Arc::clone(self);
+        let _settle = sw_pal::fakes::settle::park(
+            sw_pal::fakes::settle::ParkSpec::new("hub 測試暫停").stall().pending(move || {
+                watched.released.try_lock().map_or(true, |released| *released)
+            }),
+        );
+        while !*released {
+            released = self.cond.wait(released).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// channel 滿時的關閉旁路（07 D-17(4)）。
 #[derive(Default)]
 pub struct HubCritical {
@@ -127,6 +145,9 @@ pub struct HubStatus {
     /// C6：正式 reader 向 hub 發出的喚醒次數。
     #[cfg(feature = "test-fakes")]
     pub c6_rx_wakes: AtomicU64,
+    /// 不經控制佇列或 mux wake，停在到期關窗判定之前。
+    #[cfg(feature = "test-fakes")]
+    pub c6_rx_wait_gate: Mutex<Option<Arc<StallGate>>>,
     pub endpoint: Mutex<Option<String>>,
     pub listener_up: AtomicBool,
     pub rx_dropped_chunks: AtomicU64,
@@ -190,6 +211,10 @@ impl HubStatus {
         self.rx_order.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// 跨輪界線共用一次取鎖與釋鎖；與 reader 的成功入列保持同一排序。
+    #[inline(never)]
+    fn rx_boundary(&self) -> u64 { self.lock_rx_order().produced }
+
     pub fn new() -> HubStatus {
         HubStatus {
             rx_immediate: AtomicBool::new(true),
@@ -200,6 +225,8 @@ impl HubStatus {
             c6_max_rx_batch: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             c6_rx_wakes: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            c6_rx_wait_gate: Mutex::new(None),
             endpoint: Mutex::new(None),
             listener_up: AtomicBool::new(false),
             rx_dropped_chunks: AtomicU64::new(0),
@@ -538,6 +565,8 @@ fn secs_ns(s: f64) -> u64 {
 }
 
 struct HubClient {
+    /// 只接收此成功入列序號之後的 RX；跨輪仍保留 accept／清空時的歸屬。
+    rx_after: u64,
     cid: String,
     lifetime: u64,
     kind: ConsoleTransportKind,
@@ -614,18 +643,7 @@ impl Hub {
             let epoch_snapshot = self.input_epoch.load(Ordering::Acquire);
             #[cfg(feature = "test-fakes")]
             if let Some(gate) = self.stall_next.take() {
-                gate.entered.store(true, Ordering::Release);
-                let mut released = gate.released.lock().unwrap_or_else(|e| e.into_inner());
-                // T3：測試刻意停住 hub；放行之前不計入靜止（放行即改旗標，旗標成立即算忙）。
-                let watched = Arc::clone(&gate);
-                let _settle = sw_pal::fakes::settle::park(
-                    sw_pal::fakes::settle::ParkSpec::new("hub 測試暫停").stall().pending(move || {
-                        watched.released.try_lock().map_or(true, |released| *released)
-                    }),
-                );
-                while !*released {
-                    released = gate.cond.wait(released).unwrap_or_else(|e| e.into_inner());
-                }
+                gate.wait();
             }
             // (b)
             let now = self.clock.mono_ns();
@@ -704,8 +722,14 @@ impl Hub {
     }
 
     /// 關窗與 reader 入列共用 rx_order：先入列者由到期輪處理，後入列者自己喚醒。
+    #[inline(never)]
     fn rx_wait(&mut self, now: Mono) -> Duration {
         if self.rx_deadline.is_some_and(|at| now >= at.get()) {
+            #[cfg(feature = "test-fakes")]
+            {
+                let gate = self.status.c6_rx_wait_gate.lock().unwrap().take();
+                if let Some(gate) = gate { gate.wait(); }
+            }
             let mut order = self.status.lock_rx_order();
             if self.rx_rx.is_empty() {
                 self.rx_deadline = None;
@@ -715,6 +739,8 @@ impl Hub {
         self.rx_deadline.map_or(Duration::MAX, |at| Duration::from_nanos(at.get().saturating_sub(now)))
     }
 
+    // 兩種等待分支共用排空流程，避免 release daemon 重複展開整段配額處理。
+    #[inline(never)]
     fn process_queues(&mut self) {
         let before = self.rx_consumed;
         let mut rx_left = CONSOLE_HUB_LOOP_QUOTA;
@@ -761,9 +787,13 @@ impl Hub {
     }
 
     fn refresh_rx_holders(&mut self, now: Mono) {
+        if self.clients.is_empty() {
+            // 沒有目的地時直接合併，不建立臨時 holder 集合。
+            self.status.rx_immediate.store(false, Ordering::Release);
+            return;
+        }
         if now >= self.next_holder_check {
-            self.rx_holders = if self.clients.is_empty() { Some(HashSet::new()) }
-                else { self.factory.rx_held_slave_paths() };
+            self.rx_holders = self.factory.rx_held_slave_paths();
             self.next_holder_check = now.saturating_add(RX_WINDOW.as_nanos() as u64);
         }
         let immediate = self.rx_holders.as_ref().is_none_or(|held| {
@@ -1053,6 +1083,7 @@ impl Hub {
                         ring: OutRing::new(CONSOLE_OUT_RING_BYTES),
                         telnet: None,
                         attached_at: now,
+                        rx_after: 0,
                         pty_path: Some(slave_path),
                         _keepalive: Some(slave_keepalive),
                     },
@@ -1118,6 +1149,7 @@ impl Hub {
                                 ring: OutRing::new(CONSOLE_OUT_RING_BYTES),
                                 telnet: None,
                                 attached_at: now,
+                                rx_after: 0,
                                 pty_path: None,
                                 _keepalive: None,
                             },
@@ -1257,6 +1289,7 @@ impl Hub {
                 ring,
                 telnet: Some(TelnetFilter::new()),
                 attached_at: now,
+                rx_after: self.status.rx_boundary(),
                 pty_path: None,
                 _keepalive: None,
             };
@@ -1288,7 +1321,9 @@ impl Hub {
         let ids: Vec<MuxId> = self.clients.keys().copied().collect();
         let mut escaped: Option<Vec<u8>> = None;
         for id in ids {
-            let telnet = self.clients.get(&id).is_some_and(|c| c.telnet.is_some());
+            let Some(client) = self.clients.get(&id) else { continue; };
+            if self.rx_consumed <= client.rx_after { continue; }
+            let telnet = client.telnet.is_some();
             let item = if telnet {
                 let bytes = escaped
                     .get_or_insert_with(|| escape_iac(chunk).into_owned())
@@ -1429,6 +1464,7 @@ impl Hub {
         // 合併期限撞上 scan 時，先給既有可寫端一次送出機會，避免尾段在 ring 中被清掉。
         self.flush_rings();
         let held: Option<HashSet<String>> = self.factory.held_slave_paths();
+        let rx_before = self.status.rx_boundary();
         // D-05：無外部 holder 且已過 grace 的 PTY console 清空 Display（Control 保留）。
         if let Some(h) = held.as_ref() {
             for client in self.clients.values_mut() {
@@ -1439,7 +1475,12 @@ impl Hub {
                 if !held_now
                     && now.saturating_sub(client.attached_at) >= secs_ns(STALE_CONSOLE_GRACE_S)
                 {
-                    client.ring.clear_display();
+                    // flush 後仍受阻的端點：清空範圍也涵蓋尚未 fan-out 的 RX。
+                    // 可寫端已排空，不越過配額強制處理，下一輪仍有送出舊 RX 的機會。
+                    if !client.ring.is_empty() {
+                        client.rx_after = rx_before;
+                        client.ring.clear_display();
+                    }
                 }
             }
         }
