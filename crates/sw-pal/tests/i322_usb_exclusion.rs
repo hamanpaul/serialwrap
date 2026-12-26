@@ -152,3 +152,14 @@ fn cap_windows_native__u2_usb_registry_lookup_does_not_open_ports() {
         assert!(id.instance.starts_with("USB\\") || id.instance.starts_with("FTDIBUS\\"));
     }
 }
+
+#[test]
+fn u2_usb_lookup_only_returns_com_port_names() {
+    let reg = Registry::default();
+    for (instance, port) in [("printer", "USB001"), ("parallel", "LPT1"), ("bad", "COMport"), ("valid", "com20")] {
+        reg.device("USB", "VID_10C4&PID_EA60", instance, port);
+    }
+    let ids = read_usb_identities(&reg);
+    assert_eq!(ids.len(), 1, "U2 只反查 COM，不混入其他 USB 裝置的 PortName");
+    assert_eq!(ids["COM20"].serial.as_deref(), Some("valid"));
+}
