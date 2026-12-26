@@ -743,6 +743,17 @@ def test_k2_commit_mismatch_is_insufficient(tmp_path, capsys):
     assert "達標" not in out
 
 
+def test_k2_line_endings_do_not_count_as_a_source_change(tmp_path):
+    """Windows checkout 的 CRLF 與 Linux 的 LF 是同一份原始碼；內容真的不同仍要抓到。"""
+    digest = _sub("rustsrc").source_sha256
+    assert digest(b"fn a() {}\r\nfn b() {}\r\n") == digest(b"fn a() {}\nfn b() {}\n")
+    assert digest(b"fn a() {}\n") != digest(b"fn a() { }\n")
+    source = tmp_path / "crates" / "sw-x" / "src" / "lib.rs"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"pub fn f() {\r\n}\r\n")
+    assert _sub("runner")._sources(tmp_path, ("sw-x",)) == {"crates/sw-x/src/lib.rs": digest(b"pub fn f() {\n}\n")}
+
+
 def test_k2_source_changed_after_measurement_is_insufficient(tmp_path, capsys):
     full = _basic_tree(tmp_path)
     inputs = _both_platforms(tmp_path, tmp_path, full)

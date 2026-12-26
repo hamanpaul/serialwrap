@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -32,7 +31,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .lcovfile import EXPORT_WARNING_PREFIX, STRAY_PROBLEM_MARK, normalize_path, parse_lcov
-from .rustsrc import DEFAULT_CRATES
+from .rustsrc import DEFAULT_CRATES, source_sha256
 
 SELFCHECK_RS = r"""use std::process::Command;
 
@@ -593,7 +592,7 @@ def _sources(root: Path, crates: tuple[str, ...]) -> dict[str, str]:
     out: dict[str, str] = {}
     for c in crates:
         for p in sorted((root / "crates" / c / "src").rglob("*.rs")):
-            out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+            out[p.relative_to(root).as_posix()] = source_sha256(p.read_bytes())
     return out
 
 
