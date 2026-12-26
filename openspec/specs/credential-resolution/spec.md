@@ -66,7 +66,7 @@ daemon SHALL 於進入此態時輸出一次清楚的警告（log 與 WAL），�
 #### Scenario: CREDENTIALS_UNRESOLVED 警告不含帳密
 
 - **WHEN** daemon 進入 `CREDENTIALS_UNRESOLVED`
-- **THEN** log 與 WAL 各有一次清楚警告，包含 env_file 實際解析的絕對路徑與失敗原因，但不包含帳密值
+- **THEN** log 與 WAL 各有一次清楚警告，包含失敗原因；profile 有宣告 `env_file` 時另含實際解析的絕對路徑；兩種情況都不包含帳密值
 
 #### Scenario: 未宣告帳密來源不受影響
 
