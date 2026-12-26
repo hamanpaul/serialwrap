@@ -2,6 +2,23 @@
 use pj::{PyDict, PyValue as V};
 use sw_proto::{endpoint, pycompat as pc, pyjson as pj, pyre, rpc_types::Params, yaml11};
 
+fn equivalent(actual: &V, expected: &V) -> bool {
+    match (actual, expected) {
+        (V::Float(a), V::Float(b)) => a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+        (V::List(a), V::List(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equivalent(a, b))
+        }
+        (V::Dict(a), V::Dict(b)) => {
+            a.0.len() == b.0.len()
+                && a.0.iter().all(|(key, value)| {
+                    b.get(key)
+                        .is_some_and(|expected| equivalent(value, expected))
+                })
+        }
+        _ => actual == expected,
+    }
+}
+
 fn verify(prefix: &str, run: impl Fn(&V) -> V) {
     let rows = pj::loads(include_str!("fixtures/v053_oracles.json")).unwrap();
     let mut failures = Vec::new();
@@ -12,8 +29,8 @@ fn verify(prefix: &str, run: impl Fn(&V) -> V) {
         }
         count += 1;
         let got = run(row);
-        // NaN 不能用浮點 PartialEq；固定 JSON 表示同時驗證型別與巢狀結構。
-        if pj::dumps(&got, &pj::CLI_STDOUT) != pj::dumps(&row["expected"], &pj::CLI_STDOUT) {
+        // 不透過受測 serializer 比較；NaN、型別、正負零與巢狀結構各自驗證。
+        if !equivalent(&got, &row["expected"]) {
             failures.push(format!(
                 "列 {index} {} {:?}: 實際 {got:?}，期望 {:?}",
                 row["op"].as_str().unwrap(),
