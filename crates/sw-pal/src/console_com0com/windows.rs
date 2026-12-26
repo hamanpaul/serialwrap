@@ -35,6 +35,10 @@ const READER_SEND_RETRY: Duration = Duration::from_millis(100);
 const WRITER_CHANNEL_CAPACITY: usize = 64;
 const WRITER_BUFFER_BYTES: usize = 4096;
 
+#[cfg(test)]
+#[path = "windows_coverage_tests.rs"]
+mod coverage_v053;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static IO_REGISTRY: OnceLock<Mutex<HashMap<u64, Weak<Com0comState>>>> = OnceLock::new();
 

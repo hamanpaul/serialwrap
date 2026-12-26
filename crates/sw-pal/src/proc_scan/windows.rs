@@ -398,3 +398,56 @@ mod tests {
         assert!(!identity_query_means_alive(true, 0, Some(10), Some(10)));
     }
 }
+
+#[cfg(test)]
+mod coverage_v053 {
+    use super::*;
+
+    #[test]
+    fn current_process_identity_command_line_and_readonly_snapshot() {
+        let scan = WindowsProcScan::new();
+        let pid = std::process::id();
+        assert!(scan.pid_alive(pid));
+        let details = scan.proc_details(pid).expect("本行程可查詢");
+        assert_eq!(details.pid, pid);
+        assert_eq!(details.ppid, snapshot_entry(pid).map(|row| row.0));
+        assert_eq!(details.exe, full_image_path(pid));
+        assert_eq!(details.argv, std::env::args().collect::<Vec<_>>());
+        let created = details.start_ticks.expect("本行程建立時間");
+        assert!(scan.identity_alive(&ProcIdentity {
+            pid,
+            start_ticks: Some(created)
+        }));
+        assert!(!scan.identity_alive(&ProcIdentity {
+            pid,
+            start_ticks: Some(created.wrapping_add(1))
+        }));
+        assert!(scan.identity_alive(&ProcIdentity {
+            pid,
+            start_ticks: None
+        }));
+        assert!(!scan.pid_alive(u32::MAX));
+        assert!(scan.proc_details(u32::MAX).is_none());
+        let (holders, status) = scan.serialwrapd_tty_holders(&[]);
+        assert!(holders.is_empty());
+        assert_eq!(status, HolderScanStatus::Unsupported);
+        let holders = scan.uart_holders_same_uid(&[]);
+        assert!(holders.holders.is_empty());
+        assert_eq!(holders.outcome, HolderScanOutcome::Unsupported);
+        // 唯讀枚舉的輸出必須維持每棵樹都包含根 pid，不對主機 daemon 做 RPC 或終止。
+        for daemon in scan.serialwrapd_instances().unwrap() {
+            assert!(daemon.tree.iter().any(|id| id.pid == daemon.pid));
+        }
+        assert_eq!(decode_wide_nul(&[65, 0, 66]), "A");
+        assert_eq!(decode_wide_nul(&[0xd800]), "�");
+        assert_eq!(
+            filetime_value(FILETIME {
+                dwHighDateTime: 3,
+                dwLowDateTime: 7
+            }),
+            (3u64 << 32) | 7
+        );
+        assert_eq!(aligned_buffer(0), Some(vec![]));
+        assert_eq!(aligned_buffer(9), Some(vec![0, 0]));
+    }
+}

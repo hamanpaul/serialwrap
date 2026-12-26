@@ -452,3 +452,100 @@ mod tests {
         assert_eq!(error.py_message, "[Errno 28] No space left on device");
     }
 }
+
+#[cfg(test)]
+mod coverage_v053 {
+    use super::*;
+
+    #[test]
+    fn append_read_identity_rotate_and_delete_in_own_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = WindowsWalFs;
+        let dir = root.path().join("nested");
+        fs.ensure_dir(&dir).unwrap();
+        assert!(fs.dir_writable(&dir));
+        let path = dir.join("wal");
+        assert_eq!(fs.size(&path).unwrap(), None);
+        assert_eq!(fs.read_all(&path).unwrap(), None);
+        assert!(fs.open_read(&path).unwrap().is_none());
+        assert_eq!(fs.path_identity(&path).unwrap(), None);
+        assert!(!fs.dir_writable(&path));
+        let mut writer = fs.open_append(&path).unwrap();
+        assert!(!fs.tail_needs_termination(&path).unwrap());
+        writer.write_all_flush(b"first").unwrap();
+        assert!(fs.tail_needs_termination(&path).unwrap());
+        writer.write_all_flush(b"\nsecond\n").unwrap();
+        writer.sync().unwrap();
+        assert!(!fs.tail_needs_termination(&path).unwrap());
+        assert_eq!(fs.size(&path).unwrap(), Some(13));
+        assert!(!writer.unlinked().unwrap());
+        let identity = writer.identity().unwrap();
+        assert_eq!(fs.path_identity(&path).unwrap().as_ref(), Some(&identity));
+        let reader = fs.open_read(&path).unwrap().unwrap();
+        assert_eq!(reader.identity().unwrap(), identity);
+        assert_eq!(reader.len().unwrap(), 13);
+        let mut buf = [0u8; 6];
+        assert_eq!(reader.read_at(6, &mut buf).unwrap(), 6);
+        assert_eq!(&buf, b"second");
+        assert_eq!(reader.read_at(100, &mut buf).unwrap(), 0);
+        assert_eq!(fs.read_all(&path).unwrap().unwrap(), b"first\nsecond\n");
+        writer.close().unwrap();
+        drop(reader);
+        let base = dir.join("rotated");
+        std::fs::write(&base, b"keep").unwrap();
+        let rotated = fs.rename_noreplace_or_suffix(&path, &base).unwrap();
+        assert_ne!(rotated, base);
+        assert_eq!(std::fs::read(&base).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&rotated).unwrap(), b"first\nsecond\n");
+        assert_eq!(
+            fs.path_identity(&rotated).unwrap().as_ref(),
+            Some(&identity)
+        );
+        assert_eq!(fs.path_identity(&path).unwrap(), None);
+        let mut writer = fs.open_append(&path).unwrap();
+        writer.write_all_flush(b"new\n").unwrap();
+        assert_ne!(writer.identity().unwrap(), identity);
+        std::fs::remove_file(&path).unwrap();
+        assert!(writer.unlinked().unwrap());
+        writer.close().unwrap();
+        fs.sync_dir(&dir).unwrap();
+        assert!(fs.tail_needs_termination(&path).is_err());
+        assert!(fs.rename_noreplace_or_suffix(&path, &base).is_err());
+        for invalid in ["nul\0path"] {
+            let error = wide_path(Path::new(invalid)).unwrap_err();
+            assert_eq!(error.kind, PalErrorKind::InvalidInput);
+            assert_eq!(error.py_message, "path contains NUL");
+            assert!(!fs.dir_writable(Path::new(invalid)));
+        }
+    }
+
+    #[test]
+    fn legacy_append_close_and_readonly_handle_write_error() {
+        use std::os::windows::io::IntoRawHandle;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("legacy");
+        let handle = open_append_legacy(&path).unwrap();
+        let mut writer = Box::new(WindowsWalFile {
+            handle: Some(handle),
+        });
+        writer.write_all_flush(b"legacy").unwrap();
+        writer.sync().unwrap();
+        writer.close().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"legacy");
+        let handle = std::fs::File::open(&path).unwrap().into_raw_handle() as HANDLE;
+        let mut readonly = Box::new(WindowsWalFile {
+            handle: Some(handle),
+        });
+        let error = readonly.write_all_flush(b"forbidden").unwrap_err();
+        assert_eq!(error.sent, 0);
+        assert_eq!(error.error.os_code, Some(13));
+        assert_eq!(error.error.py_message, "[Errno 13] Permission denied");
+        readonly.close().unwrap();
+        Box::new(WindowsWalFile { handle: None }).close().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"legacy");
+        assert!(WindowsWalFs.read_all(root.path()).is_err());
+        assert!(WindowsWalFs.open_read(root.path()).is_err());
+        assert_eq!(wal_win32_error(5).kind, PalErrorKind::AccessDenied);
+        assert_eq!(wal_win32_error(2).kind, PalErrorKind::NotFound);
+    }
+}

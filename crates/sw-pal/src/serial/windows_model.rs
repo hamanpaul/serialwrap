@@ -7,6 +7,35 @@
 
 use crate::traits::{PalError, PalErrorKind, ReadError, SerialConfig, TxOutcome};
 
+/// 以呼叫端提供的經過時間換算 Win32 等待毫秒數，向上取整並保留 INFINITE。
+pub fn remaining_timeout_ms(elapsed: std::time::Duration, timeout: Option<std::time::Duration>) -> u32 {
+    let Some(timeout) = timeout else { return u32::MAX; };
+    let nanos = timeout.saturating_sub(elapsed).as_nanos();
+    if nanos == 0 { return 0; }
+    ((nanos + 999_999) / 1_000_000).min((u32::MAX - 1) as u128) as u32
+}
+
+#[cfg(test)]
+mod coverage_v053 {
+    use super::remaining_timeout_ms;
+    use std::time::Duration;
+
+    #[test]
+    fn wait_timeout_rounding_expiry_and_infinite_are_distinct() {
+        for (elapsed, timeout, expected) in [
+            (Duration::MAX, None, u32::MAX),
+            (Duration::ZERO, Some(Duration::ZERO), 0),
+            (Duration::ZERO, Some(Duration::from_nanos(1)), 1),
+            (Duration::ZERO, Some(Duration::from_millis(1)), 1),
+            (Duration::ZERO, Some(Duration::from_nanos(1_000_001)), 2),
+            (Duration::from_secs(5), Some(Duration::from_secs(4)), 0),
+            (Duration::from_secs(4), Some(Duration::from_secs(4)), 0),
+            (Duration::from_secs(1), Some(Duration::from_secs(4)), 3000),
+            (Duration::ZERO, Some(Duration::MAX), u32::MAX - 1),
+        ] { assert_eq!(remaining_timeout_ms(elapsed, timeout), expected); }
+    }
+}
+
 /// 等待 API 失敗時保留 `SELECT` 類來源，供 `SerialReader` 對齊 POSIX poll 語意。
 pub fn classify_wait_error(error: PalError) -> ReadError {
     ReadError::Wait(error)
