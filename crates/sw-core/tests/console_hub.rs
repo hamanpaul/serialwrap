@@ -789,7 +789,10 @@ fn c6_x14_leading_edge_trailing_edge_and_close_enqueue_orders() {
         if enqueue_before_close {
             t.stall();
             t.clock.advance_now(Duration::from_millis(50));
+            let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
             assert!(t.reader_push(b"tail"));
+            assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes,
+                "V053-8cb89bb-3：關窗前入列必須靜默，不能以額外 wake 掩蓋漏喚醒");
             t.unstall(); c6_wait(&t);
         } else {
             // wait_settled 確認 hub 已判斷到期且佇列空，再讓 reader 入列。
@@ -913,4 +916,44 @@ fn c6_batch_does_not_count_rx_behind_full_control_quota() {
     t.unstall(); c6_wait(&t);
     assert_eq!(t.status().c6_rx_batches.load(Ordering::Relaxed) - batches, 1,
         "V053-20db01f-3：零 RX 的一輪不能多算一批");
+}
+
+
+#[test]
+fn c6_x17_accept_boundary_excludes_rx_deferred_across_rounds() {
+    let t = HubHarness::tcp("COM0");
+    t.hub.cmd.try_send(HubCmd::StartListener).unwrap(); t.settle();
+    let old = t.fake.connect(); t.settle();
+    let cid = connected_cid(&t);
+    t.stall();
+    for _ in 0..65 { assert!(t.reader_push(b"R")); }
+    t.hub.out(cid, OutItem::Control(b"C".to_vec()));
+    let new = t.fake.connect();
+    t.unstall(); t.settle();
+    assert_eq!(old.written(), [TELNET_GREETING.as_slice(), &[b'R'; 65], b"C"].concat());
+    assert_eq!(new.written(), TELNET_GREETING,
+        "V053-8cb89bb-1：accept 前入列的第 65 塊也不得回放給新連線");
+    assert!(t.reader_push(b"after")); t.settle();
+    assert_eq!(new.written(), [TELNET_GREETING.as_slice(), b"after"].concat());
+}
+
+#[test]
+fn c6_x17_scan_boundary_discards_deferred_display_but_keeps_control() {
+    let t = HubHarness::pty("COM0");
+    let fast = t.adopt_pty_with(FakeIo::unbounded());
+    let slow = t.adopt_pty_with(FakeIo::stalled());
+    t.fake.set_held(Some(Default::default())); t.settle();
+    t.advance(Duration::from_millis(5950)); t.settle(); t.stall();
+    for _ in 0..65 { assert!(t.reader_push(b"R")); }
+    t.hub.out(slow.client_id(), OutItem::Control(b"C".to_vec()));
+    t.clock.advance_now(Duration::from_millis(50));
+    t.unstall(); t.settle();
+    assert_eq!(fast.written(), vec![b'R'; 65], "掃描前後都保留可寫端的交付機會");
+    assert_eq!(t.ring_display_bytes(&slow.client_id()), 0,
+        "V053-8cb89bb-2：掃描清空涵蓋尚未 fan-out 的第 65 塊");
+    assert!(slow.written().is_empty());
+    slow.set_tx_capacity(1024); t.settle();
+    assert_eq!(slow.written(), b"C", "只清 Display，保留跨輪控制");
+    assert!(t.reader_push(b"after")); t.settle();
+    assert_eq!(slow.written(), b"Cafter", "清空界線之後的新 RX 仍交付");
 }

@@ -250,6 +250,12 @@ impl Drop for FakeIo {
 }
 
 impl FakeConsoleRef {
+    /// 切換受阻端的可寫容量，驗證 peer scan 清空後的線上輸出。
+    pub fn set_tx_capacity(&self, cap: usize) {
+        lock(&self.shared.st).mode = Mode::AcceptN(cap);
+        bump();
+    }
+
     /// hub 指派的 client_id（測試以 `set_client_id` 或 hub 的 `ConsoleConnected` 事件回填）。
     pub fn client_id(&self) -> String {
         lock(&self.shared.st)
