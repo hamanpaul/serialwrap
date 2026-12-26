@@ -135,5 +135,6 @@
   "feature/v053-rx": "5247d67",
   "feature/v053-feat": "81c071f",
   "feature/v053-docs": "6512bc8",
-  "feature/v053-idle": "99651e4"
+  "feature/v053-idle": "99651e4",
+  "feature/v053-startup": "5798f3b"
 }
