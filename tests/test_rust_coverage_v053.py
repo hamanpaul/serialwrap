@@ -2606,10 +2606,8 @@ def test_run_skips_only_execution_of_named_crates(tmp_path, monkeypatch, capsys,
     """略過的 crate 仍照常建置；名稱打錯要失敗，不得悄悄少跑。"""
     runner = _sub("runner")
     calls = _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
-    tests = [runner.TestBinary(c, "t", tmp_path / c, kind="test") for c in ("sw-a", "sw-b")]
-    for t in tests:
-        t.path.write_text("#!/bin/sh\necho 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n", encoding="utf-8")
-        t.path.chmod(0o755)
+    # 只看選了誰，不看結果：用兩個平台都能啟動的 Python 當測試執行檔（不認得測試參數，立即結束）。
+    tests = [runner.TestBinary(c, "t", Path(sys.executable), kind="test") for c in ("sw-a", "sw-b")]
     monkeypatch.setattr(runner, "plan_binaries", lambda lines: runner.Plan(tests=tests, bins=[]))
     _write(tmp_path, f"crates/{C1}/src/lib.rs", "pub fn f() {\n}\n")
     meta = _run_cli_in(tmp_path, "windows", "--shard", "1/1", *[x for c in skip for x in ("--skip-tests-of", c)])
