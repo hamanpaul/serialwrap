@@ -2193,7 +2193,8 @@ pub fn console_ports_check(cfg: &RuntimeConfig, rpc_port: Option<u16>, sessions:
                 problems.push(format!("{}：設定的 port 沒綁到：{}；目前端點 {}",
                     row.get("com").map(py_str).unwrap_or_default(),
                     row.get("console_port_error").map(py_str).unwrap_or_default(),
-                    row.get("console_endpoint").map(py_str).unwrap_or_default()));
+                    row.get("console_port_endpoint").or_else(|| row.get("console_endpoint"))
+                        .filter(|v| !matches!(v, PyValue::Null)).map(py_str).unwrap_or_else(|| "尚無 listener".into())));
             }
         }
     } else if !parsed.ports.is_empty() {
@@ -2213,7 +2214,10 @@ fn check_console_ports(ctx: &mut CliCtx) -> Option<Check> {
     if configured.ports.is_empty() && configured.warnings.is_empty() { return None; }
     let endpoint = endpoint_resolve::resolve_endpoint_info(ctx, &EndpointArgs { endpoint: None, socket: None, bench: None })
         .ok().map(|r| r.endpoint).unwrap_or_else(|| plain_endpoint(ctx));
-    let port = endpoint.strip_prefix("tcp://").and_then(|s| s.rsplit(':').next()?.parse().ok());
+    let port = match sw_proto::endpoint::parse_endpoint(&endpoint).ok() {
+        Some(sw_proto::endpoint::Endpoint::Tcp { port, .. }) => Some(port),
+        _ => None,
+    };
     // 沒有設定時維持原有 doctor 表面，也不增加 RPC。
     let parsed = cfg.windows_console_ports(port);
     if parsed.ports.is_empty() && parsed.warnings.is_empty() { return None; }

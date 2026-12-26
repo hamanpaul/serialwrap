@@ -6686,9 +6686,11 @@ impl OpenCtx {
         if self.shared.console.kind() != sw_pal::ConsoleKind::TcpTelnet {
             return None;
         }
-        let mut binding = lock(&self.io.console_binding);
-        if let Some(bound) = binding.as_ref() { return Some(bound.endpoint.clone()); }
         let by_id = lock(&self.io.profile).device_by_id.clone();
+        let mut binding = lock(&self.io.console_binding);
+        if let Some(bound) = binding.as_ref() {
+            if bound.by_id == by_id && bound.endpoint.is_some() { return bound.endpoint.clone(); }
+        }
         let requested = self.shared.console_ports.ports.get(&by_id).copied();
         let mut reason = None;
         let attempt = match requested {
@@ -6704,6 +6706,9 @@ impl OpenCtx {
             Ok(listener) => listener,
             Err(e) => {
                 self.shared.warn(format!("console listener 建立失敗（com={}）：{}", self.com, e.py_message));
+                let error = format!("{}（os_code={:?}）", e.py_message, e.os_code);
+                let detail = reason.map(|first| format!("指定 port：{first}；隨機 port：{error}")).unwrap_or(error);
+                *binding = Some(ConsoleBinding { by_id, endpoint: None, requested, reason: Some(detail) });
                 return None;
             }
         };
@@ -6713,14 +6718,13 @@ impl OpenCtx {
             .try_send(crate::human_console::hub::HubCmd::AdoptListener { listener })
             .is_err()
         {
-            self.shared.warn(format!(
-                "console listener 交給 hub 失敗（com={}）",
-                self.com
-            ));
+            let detail = format!("console listener 交給 hub 失敗（com={}）", self.com);
+            self.shared.warn(detail.clone());
+            *binding = Some(ConsoleBinding { by_id, endpoint: None, requested, reason: Some(detail) });
             return None;
         }
         hub.waker.wake();
-        *binding = Some(ConsoleBinding { endpoint: endpoint.clone(), requested, reason });
+        *binding = Some(ConsoleBinding { by_id, endpoint: Some(endpoint.clone()), requested, reason });
         Some(endpoint)
     }
 
@@ -8522,6 +8526,10 @@ impl EffectExecutor for ManagerExec {
                 let _ = reply.try_send(result);
             }
             Effect::PublishBinding { by_id, bind_gen } => {
+                // 異板改綁先完成舊 listener 與 clients 的關閉，再公開新裝置身分。
+                if lock(&self.io.profile).device_by_id != by_id {
+                    if let Some(hub) = &self.hub { retire_console_binding(&self.io, hub); }
+                }
                 let mut inner = lock(&self.shared.inner);
                 // 只接受本世代 actor 的事實；舊 actor 不得覆寫同 sid 的後繼。
                 if let Some(entry) = inner
@@ -9707,7 +9715,7 @@ impl SessionManager {
             let model = lock(&self.shared.model);
             inner.sessions.values().map(|entry| (
                 entry.sid.clone(), entry.actor.clone(),
-                entry.stale_public(model.materialized_release(&entry.sid), &inner.raw_devices),
+                entry.stale_public(model.materialized_release(&entry.sid), &inner.raw_devices), entry.io.clone(),
             )).collect()
         };
         #[cfg(feature = "test-fakes")]
@@ -9716,9 +9724,7 @@ impl SessionManager {
             if let Some(hook) = hook { hook(); }
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let console_ios: HashMap<_, _> = lock(&self.shared.inner).sessions.values()
-            .map(|e| (e.sid.clone(), e.io.clone())).collect();
-        let sids: Vec<_> = entries.iter().map(|(sid, _, _)| sid.clone()).collect();
+        let sids: Vec<_> = entries.iter().map(|(sid, _, _, _)| sid.clone()).collect();
         // 計畫 C1（Q6）：一次請求只掃一次 `/proc`，全部 session 共用同一份快照。
         self.shared.send_console_scan_all(&sids);
         // holder 掃描仍先於 GetState；actor 的共用預算由可開始送出請求時起算。
@@ -9730,7 +9736,7 @@ impl SessionManager {
             let completed = {
                 let mut select = crossbeam_channel::Select::new();
                 let mut operations = Vec::new();
-                for (i, (_, actor, _)) in entries.iter().enumerate() {
+                for (i, (_, actor, _, _)) in entries.iter().enumerate() {
                     match states[i] {
                         0 => { select.send(actor.control.raw()); operations.push((i, true)); }
                         1 => { select.recv(&channels[i].1); operations.push((i, false)); }
@@ -9772,15 +9778,15 @@ impl SessionManager {
             if let Some(row) = row { merge_list_response(&mut entries[i].2, row); }
         }
         // 期限到時仍收下已排入回覆通道的正常列，不再等未回應的 actor。
-        for (i, (_, _, row)) in entries.iter_mut().enumerate() {
+        for (i, (_, _, row, _)) in entries.iter_mut().enumerate() {
             if states[i] == 1 {
                 if let Some(response) = channels[i].1.try_recv().ok().and_then(Result::ok).and_then(|reply| session_of(&reply)) {
                     merge_list_response(row, response);
                 }
             }
         }
-        entries.into_iter().map(|(sid, _, mut row)| {
-            if let Some(io) = console_ios.get(&sid) { annotate_console_port(&mut row, io); }
+        entries.into_iter().map(|(_, _, mut row, io)| {
+            annotate_console_port(&mut row, &io);
             row
         }).collect()
     }
@@ -12953,10 +12959,26 @@ mod shutdown_line_settle_tests {
 mod profile_reload_manager;
 
 /// 固定埠未綁到時仍保留原始原因，重新 attach 不重試或重複警告。
-struct ConsoleBinding { endpoint: String, requested: Option<u16>, reason: Option<String> }
+struct ConsoleBinding { by_id: String, endpoint: Option<String>, requested: Option<u16>, reason: Option<String> }
+
+/// 不持有 manager ownership 鎖等待 hub；回條確認舊 listener、parked listener 與 clients 全部釋放。
+fn retire_console_binding(io: &SessionIo, hub: &crate::human_console::hub::HubHandle) {
+    let mut binding = lock(&io.console_binding);
+    if binding.is_none() { return; }
+    let (done, reply) = crossbeam_channel::bounded(1);
+    hub.waker.wake();
+    if hub.cmd.send(crate::human_console::hub::HubCmd::RetireDevice { done }).is_ok() {
+        hub.waker.wake();
+        #[cfg(feature = "test-fakes")]
+        sw_pal::fakes::settle::stall_until_ready("SC-40 舊裝置 console 已退休", &reply);
+        let _ = reply.recv();
+    }
+    *binding = None;
+}
 fn annotate_console_port(row: &mut PyDict, io: &SessionIo) {
     if let Some(binding) = lock(&io.console_binding).as_ref() {
         if let Some(port) = binding.requested {
+            row.insert("console_port_endpoint", binding.endpoint.clone().map(PyValue::from).unwrap_or(PyValue::Null));
             row.insert("console_port_configured", PyValue::from(i64::from(port)));
             row.insert("console_port_fallback", PyValue::Bool(binding.reason.is_some()));
             row.insert("console_port_error", binding.reason.clone().map(PyValue::from).unwrap_or(PyValue::Null));

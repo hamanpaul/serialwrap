@@ -61,6 +61,8 @@ pub enum HubCmd {
     },
     /// bridge 停止時（ephemeral port，UIO-12.8-c）。
     StopListener,
+    /// SC-40：異板改綁提交前結束舊裝置的 listener 與全部 clients。
+    RetireDevice { done: crossbeam_channel::Sender<()> },
     /// 07 D-12。
     OpenCom0com {
         port: String,
@@ -914,6 +916,14 @@ impl Hub {
                 }
                 self.parked_listener = None;
                 self.install_listener(listener);
+            }
+            HubCmd::RetireDevice { done } => {
+                self.close_everything();
+                if let Some(id) = self.listener.take() { let _ = self.mux.remove(id); }
+                self.parked_listener = None;
+                *self.status.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                self.status.listener_up.store(false, Ordering::Release);
+                let _ = done.try_send(());
             }
             HubCmd::StopListener => {
                 if let Some(id) = self.listener.take() {

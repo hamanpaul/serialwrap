@@ -3,7 +3,7 @@
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/rpc_schema.json",
   "title": "serialwrap RPC contract",
   "x-catalog-revision": 26,
-  "x-console-ports": {"rust_only": true,"config_key": "windows.console_ports","key": "裝置 by_id；Windows 為實體 COM 名","value": {"type": "integer","minimum": 1024,"maximum": 65535},"invalid_entries": "逐筆忽略並 WARNING；重複 port 的所有相關筆目與有效 RPC port 衝突的筆目均拒絕","windows_close": "SO_EXCLUSIVEADDRUSE；accepted socket 零 linger，關閉以 TCP reset 丟棄未送出的 console 輸出，避免等待狀態阻擋立即重綁", "bind": "127.0.0.1；未設定使用隨機 port；綁定失敗退回隨機 port 並只 WARNING 一次","lifetime": "session；reattach、clear、換 template 保留；session 移除或 daemon 停止釋放"},
+  "x-console-ports": {"rust_only": true,"config_key": "windows.console_ports","key": "裝置 by_id；Windows 為實體 COM 名","value": {"type": "integer","minimum": 1024,"maximum": 65535},"invalid_entries": "逐筆忽略並 WARNING；重複 port 的所有相關筆目與有效 RPC port 衝突的筆目均拒絕","windows_close": "SO_EXCLUSIVEADDRUSE；accepted socket 零 linger，關閉以 TCP reset 丟棄未送出的 console 輸出，避免等待狀態阻擋立即重綁", "bind": "127.0.0.1；未設定使用隨機 port；綁定失敗退回隨機 port 並只 WARNING 一次","lifetime": "session；同裝置 reattach、clear、換 template 保留；異板改綁先關舊 listener 與 clients，再依新裝置設定重建；session 移除或 daemon 停止釋放"},
   "x-wire": {
     "framing": "ndjson",
     "line_strip": true,
@@ -532,9 +532,10 @@
           "enum": ["actor_unresponsive"],
           "x-conditional": "與 stale: true 同時出現；整列目前狀態未知，不能授權 READY 或閒置操作"
         },
-        "console_port_configured": {"type": "integer", "minimum": 1024, "maximum": 65535, "x-conditional": "Rust SC-40：僅有有效固定 port 設定且 listener 已建立的 session"},
+        "console_port_configured": {"type": "integer", "minimum": 1024, "maximum": 65535, "x-conditional": "Rust SC-40：有有效固定 port 設定且已嘗試 bind 的 session；兩次失敗也保留診斷"},
         "console_port_fallback": {"type": "boolean", "x-conditional": "與 console_port_configured 同時出現；true 代表設定的 port 沒綁到"},
-        "console_port_error": {"type": ["string", "null"], "x-conditional": "與 console_port_configured 同時出現；fallback 原因，成功為 null"},
+        "console_port_endpoint": {"type": ["string", "null"], "x-conditional": "與 console_port_configured 同時出現；session listener 實際端點，RELEASED 也保留；兩次 bind 都失敗為 null"},
+        "console_port_error": {"type": ["string", "null"], "x-conditional": "與 console_port_configured 同時出現；指定 port 的失敗原因；隨機 bind 也失敗時一併保留，成功為 null"},
         "console_endpoint": {
           "type": [
             "string",

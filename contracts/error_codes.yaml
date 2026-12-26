@@ -6,6 +6,7 @@
 # extra_fields 不含共通欄位 ok、error_code、id、version（見盤點 03 §1.1）。
 # retryable：yes＝可在條件滿足後重送；no＝不可直接重送；conditional＝視條件；fix_args＝修正參數或設定後再送。
 # Rust SC-40（issue 280）：windows.console_ports 設定／bind 失敗使用 WARNING、session.list 與 doctor 診斷，無新增 error_code。
+# console_port_endpoint 提供 RELEASED listener 地址；兩次 bind 失敗以 null 地址與合併原因回報。
 schema_version: 1
 revision: 9
 namespace: error_code
