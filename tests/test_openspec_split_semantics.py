@@ -10,6 +10,7 @@ pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
 REPO = Path(__file__).resolve().parents[1]
 INTERACTIVE = REPO / "openspec/specs/session-interactive/spec.md"
+LIFECYCLE = REPO / "openspec/changes/minicom-console-lifecycle-robustness/specs/session-interactive/spec.md"
 
 
 def _requirements(path: Path) -> list[str]:
@@ -60,3 +61,15 @@ def test_missing_session_scenario_does_not_add_recovering_rejection():
     assert "或" not in before_then
     assert "RECOVERING" not in scenario
     assert "SESSION_NOT_READY" in result
+
+def test_peer_scan_scope_is_periodic_self_heal_and_reaper():
+    """V053-732dca7-3：鎖外掃描規則不擴張到 recovery close。"""
+    requirement = next(r for r in _requirements(LIFECYCLE) if r.startswith("peer-liveness SHALL"))
+    body = requirement.split("#### Scenario:", 1)[0]
+    scenario = _scenario(LIFECYCLE, "peer 掃描在兩鎖外共用")
+    for scope in (body, scenario.split("- **THEN**", 1)[0]):
+        assert "週期 self-heal 與 reaper" in scope
+        assert "週期 readiness tick" in scope
+        assert "ownership" in scope
+    assert "在**兩個鎖之外**單獨計算" in body
+    assert "與 reaper 共用同一次 `/proc` 掃描" in scenario
