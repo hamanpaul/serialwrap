@@ -26,11 +26,8 @@ plugin SHALL 於 editable 環境下以 repo 相對位置（`__file__` 上溯至 
 - **THEN** 以 repo 相對位置（`__file__` 上溯至 repo root 後插入 `sys.path`）載入，MUST NOT 要求 realhw 被打包
 
 ### Requirement: 生命週期映射（Thin Adapter）
-plugin SHALL 將 testpilot SDK 2.0 生命週期映射到 realhw 引擎：`prepare_run()` 驗證 testbed（缺 `serialwrap_reliability` 區段時於碰觸 daemon 前整場拒跑）並執行 realhw preflight 當 gate（任一 suite-refuse 缺項 → 放開 benchlock 並拋出終止整場，仿 PreflightGate），同時依預設破壞性門檻與事先可判定能力缺項排除不執行案例（缺能力者列為「環境不支援：<能力>」、預設未解鎖破壞性列為「未執行：破壞性未解鎖」）；`discover_cases()` 自 realhw REGISTRY 產出全部 case dicts（tier/destructive/requires 進 metadata；預設破壞性排除與顯式 `--case` 納管在 `prepare_run()` 進行）；`execute_step()` black-box 呼叫 realhw `case.run(ctx)` 並顯式宣告 `outcome="completed"`（realhw 刻意製造的逾時不得轉成 `OutcomeUnknown`）；`evaluate()` 依 CaseResult verdict 回傳布林並於 FAIL/SKIP 時透過 `testpilot.api.fail()` 回報結果類型（`FailTest`/`FailEnv`/`FailConfig`/`Inconclusive`，無 category 者明確指定 `Inconclusive`）與 `reason_code`（`evidence` 與額外 `metadata` 留在 plugin 報告，不寫入 `agent_trace`）；`teardown()` 自行處理例外（找不到 `tmux` 略過清掃、`recover_boards()` 失敗設 `_broken_by` 讓後續相依 case 執行期 SKIP，不中斷整場）。plugin MUST NOT 以 testpilot transport 執行 case 動作（tmux/usbipd/systemd/CLI 皆由 realhw drivers 自理）。核心邏輯 SHALL 位於不 import testpilot 的模組（`core.py`），`plugin.py` 僅做 PluginBase glue。
 
-#### Scenario: 分類抄寫落桶
-- **WHEN** 某 case 回 `CaseResult("FAIL", category="environment", reason_code="docker_unavailable")`
-- **THEN** `evaluate()` 呼叫 `fail(case, "FailEnv", ..., reason_code="docker_unavailable")` 回 False，core 產 `diagnostic_status=="FailEnv"`，trace 含 `reason_code`
+plugin SHALL 將 testpilot SDK 2.0 生命週期映射到 realhw 引擎：`prepare_run()` 驗證 testbed（缺 `serialwrap_reliability` 區段時於碰觸 daemon 前整場拒跑）並執行 realhw preflight 當 gate（任一 suite-refuse 缺項 → 放開 benchlock 並拋出終止整場，仿 PreflightGate），同時依預設破壞性門檻與事先可判定能力缺項排除不執行案例（缺能力者列為「環境不支援：<能力>」、預設未解鎖破壞性列為「未執行：破壞性未解鎖」）；
 
 #### Scenario: 破壞性 case 選擇期排除
 - **WHEN** 未帶 `--case` 直接 `testpilot run serialwrap_reliability`
@@ -39,6 +36,59 @@ plugin SHALL 將 testpilot SDK 2.0 生命週期映射到 realhw 引擎：`prepar
 #### Scenario: 事先可判定缺能力排除與執行中略過
 - **WHEN** preflight 偵測缺少 `docker` 或 `second_board` 等能力
 - **THEN** 宣告對應 `requires` 的 case 於 `prepare_run()` 排除並列為「環境不支援：<能力>」，exit code 只反映實際執行的案例（全部被排除時 exit code 非 0）；執行中才發現的 SKIP 維持 `FailEnv` 與非 0 exit code
+
+### Requirement: 生命週期映射的案例探索
+
+plugin SHALL 將 testpilot SDK 2.0 生命週期映射到 realhw 引擎：`discover_cases()` 自 realhw REGISTRY 產出全部 case dicts（tier/destructive/requires 進 metadata；預設破壞性排除與顯式 `--case` 納管在 `prepare_run()` 進行）；
+
+#### Scenario: 探索產出全部案例與 metadata
+
+- **WHEN** 呼叫 `discover_cases()`
+- **THEN** 自 realhw REGISTRY 產出全部 case dicts，tier/destructive/requires 進 metadata；預設破壞性排除與顯式 `--case` 納管在 `prepare_run()` 進行
+
+### Requirement: 生命週期映射的案例執行
+
+plugin SHALL 將 testpilot SDK 2.0 生命週期映射到 realhw 引擎：`execute_step()` black-box 呼叫 realhw `case.run(ctx)` 並顯式宣告 `outcome="completed"`（realhw 刻意製造的逾時不得轉成 `OutcomeUnknown`）；
+
+#### Scenario: 刻意逾時仍回報執行完成
+
+- **WHEN** `execute_step()` black-box 呼叫 realhw `case.run(ctx)`，且 realhw 刻意製造逾時
+- **THEN** 顯式宣告 `outcome="completed"`，不得轉成 `OutcomeUnknown`
+
+### Requirement: 生命週期映射的結果分類
+
+plugin SHALL 將 testpilot SDK 2.0 生命週期映射到 realhw 引擎：`evaluate()` 依 CaseResult verdict 回傳布林並於 FAIL/SKIP 時透過 `testpilot.api.fail()` 回報結果類型（`FailTest`/`FailEnv`/`FailConfig`/`Inconclusive`，無 category 者明確指定 `Inconclusive`）與 `reason_code`（`evidence` 與額外 `metadata` 留在 plugin 報告，不寫入 `agent_trace`）；
+
+#### Scenario: 分類抄寫落桶
+- **WHEN** 某 case 回 `CaseResult("FAIL", category="environment", reason_code="docker_unavailable")`
+- **THEN** `evaluate()` 呼叫 `fail(case, "FailEnv", ..., reason_code="docker_unavailable")` 回 False，core 產 `diagnostic_status=="FailEnv"`，trace 含 `reason_code`
+
+### Requirement: 生命週期映射的例外清掃
+
+plugin SHALL 將 testpilot SDK 2.0 生命週期映射到 realhw 引擎：`teardown()` 自行處理例外（找不到 `tmux` 略過清掃、`recover_boards()` 失敗設 `_broken_by` 讓後續相依 case 執行期 SKIP，不中斷整場）。
+
+#### Scenario: 清掃例外不中斷整場
+
+- **WHEN** `teardown()` 找不到 `tmux` 或 `recover_boards()` 失敗
+- **THEN** 找不到 `tmux` 略過清掃；`recover_boards()` 失敗設 `_broken_by` 讓後續相依 case 執行期 SKIP，不中斷整場
+
+### Requirement: 案例動作由 realhw drivers 執行
+
+plugin MUST NOT 以 testpilot transport 執行 case 動作（tmux/usbipd/systemd/CLI 皆由 realhw drivers 自理）。
+
+#### Scenario: 案例動作不經 testpilot transport
+
+- **WHEN** 執行 case 的 tmux/usbipd/systemd/CLI 動作
+- **THEN** 由 realhw drivers 自理，不以 testpilot transport 執行
+
+### Requirement: 核心邏輯與 PluginBase glue 分離
+
+核心邏輯 SHALL 位於不 import testpilot 的模組（`core.py`），`plugin.py` 僅做 PluginBase glue。
+
+#### Scenario: 核心模組不匯入 testpilot
+
+- **WHEN** 載入核心邏輯模組 `core.py`
+- **THEN** 不 import testpilot，`plugin.py` 僅做 PluginBase glue
 
 ### Requirement: 組態來源與雙來源等價
 plugin SHALL 自 testpilot `testbed.yaml` 讀 bench 事實（boards 的 com/serial/busid/platform/profile、`usbipd_exe`、Windows 端 serialwrap.exe 路徑、timeouts、longrun 參數）並合成 realhw cfg dict；realhw SHALL 提供單一 loader 介面使 config.json（standalone）與 testbed.yaml（plugin）兩來源對同一 bench 事實產出等價 cfg。
