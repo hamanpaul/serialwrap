@@ -135,6 +135,20 @@ serialwrap-minicom COM0          # human console through the broker
 
 Reload and alias assignment are serialized, preserving existing offline assignments and valid automatic aliases. While any session has applied a detected template but has neither committed its bridge nor declared attach failure, reload returns PROFILE_RELOAD_CONFLICT with the COM and a request to retry after detection completes; the catalog and generation remain unchanged. The window check and catalog swap share the ownership lock. Commit, failure, cancellation, session removal, and actor exit close the window. A generation change before rematerialization still restarts detection with the new catalog; a miss retains the original fallback.
 
+### Fixed TCP console ports (Rust 0.5.3, issue 280)
+
+To keep a saved Tera Term connection usable, set physical device IDs in `config.yaml` (Windows IDs are physical COM names, independent of session COM numbers):
+
+```yaml
+windows:
+  console_ports:
+    COM20: 5020
+```
+
+Ports must be integers from 1024 through 65535. Invalid entries, every entry sharing a duplicate port, and entries equal to the daemon RPC port are ignored with a WARNING and reported by `doctor`. Unconfigured devices keep random ports. TCP consoles bind only to `127.0.0.1`; Windows uses an exclusive bind; accepted sockets use zero linger, so disconnecting a console may send a TCP reset and discard unsent console output, allowing immediate port reuse on shutdown. If the requested port is occupied or reserved by the system, the session falls back to a random port and logs one WARNING. `session list` exposes `console_port_configured`, `console_port_fallback`, and `console_port_error` (null on success); `doctor` reports the failure reason and actual endpoint. Use `console_endpoint` as the connection address.
+
+The listener belongs to the session: reattach, clear, and template changes retain its port, including a fallback port. Existing clients keep their session ownership across clear; connections made during reattach belong to that same listener and cannot write to a retired bridge. Removing the session or stopping the daemon closes its listener. Changes to `config.yaml` require a daemon restart; `daemon reload` reads profiles only. Python 0.4.x is unchanged.
+
 ## Key concepts
 
 ### Sessions
@@ -386,6 +400,20 @@ Rust 0.5.3 起（BC-50），`session list` 一定依 session ID 排序列出所�
 `serialwrap daemon reload`（Rust 0.5.3，issue 182）重讀 daemon 啟動時指定的 profile YAML 目錄，不重讀 `config.yaml`。全部解析與驗證成立才交換 catalog；失敗會指出檔案或衝突 session，保留舊設定。reload 零 UART TX，保留現有連線、lease、human console、capture、背景命令與 RELEASED／FLASHING 狀態；主要用途是不斷線套用改過的 template。新增 target 只支援板子尚未插上：裝置表中沒有宣告裝置（含已知別名與實體路徑）、沒有 session 或動態預配擁有該裝置或 COM，且 alias 沒有任何指派（含離線裝置的持久化指派），才建立 DETACHED session，不送 presence；日後插入走既有熱插路徑。任一衝突整批拒絕。在線板要換 template，使用 `session pin`＋`session clear`；要啟用新 target 則重啟 daemon，這些操作會中斷相應連線。一次新增多筆 target 時，交換期間 `alias.list` 可能短暫只看到部分新 alias（已知 Low 限制）。啟動可接受的具名 profile 清單同樣支援 reload。新設定在該 session 下一次 `clear`，或無連線時的 attach／recover 才套用；`clear` 會中斷該 session。fallback 重新偵測且同名命中也重物化，重試保留 holder 預查與 force 選項；pin 按名稱重新解析（同名也更新），detected／sticky 保留既有設定，YAML target 保留原 COM／裝置 owner。刪除 target、改變裝置身分、重複 owner 或占用其他 session 裝置，整次 reload 都會被拒絕。`daemon status` 從啟動起就提供 `profile_generation`、`profile_loaded_at` 與 `profile_refs`（`path`、`mtime_ns`、SHA-256 `digest`）；舊 daemon 會收到明確的升級訊息，exit 2。
 
 重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫。任一 session 正在暫定偵測窗口（新 template 已重物化，bridge 尚未提交且尚未宣告 attach 失敗）時，整批回 `PROFILE_RELOAD_CONFLICT`；`conflicts` 列出該 COM 與「正在重新偵測 profile，完成後再重讀」，設定與世代不變。窗口檢查與設定交換在同一個 ownership 臨界區；提交、失敗、取消、session 移除或 actor 結束都會關閉窗口，完成後可再重讀。重物化之前若世代已變，依新設定重新偵測；未命中仍保留原 fallback。
+
+### 固定 TCP console 埠（Rust 0.5.3，issue 280）
+
+要保留 Tera Term 儲存的連線，在 `config.yaml` 依實體裝置 by_id 設定（Windows 是實體 COM 名，與 session COM 編號無關）：
+
+```yaml
+windows:
+  console_ports:
+    COM20: 5020
+```
+
+port 必須是 1024～65535 的整數。格式錯誤、重複 port 的所有相關筆目、與 daemon RPC port 相同的筆目會被忽略，記 WARNING 並由 `doctor` 指出。未設定的裝置維持隨機 port。TCP console 只綁 `127.0.0.1`，Windows 採獨占綁定；已接受的 socket 使用零 linger，因此 console 關閉時可能送 TCP reset 並丟棄尚未送出的 console 輸出，讓停止後可立即重用埠。指定 port 被占用或系統保留時，該 session 退回隨機 port、只記一次 WARNING。`session list` 提供 `console_port_configured`、`console_port_fallback`、`console_port_error`（成功時為 null）；`doctor` 顯示失敗原因與實際端點。連線地址以 `console_endpoint` 為準。
+
+listener 屬於 session：重新 attach、clear、換 template 都保留原 port，退回的隨機 port 也保留。clear 前的連線仍屬原 session；重新 attach 期間的新連線也進同一個 listener，不能寫入已退休的 bridge。移除 session 或停止 daemon 才關閉 listener。修改 `config.yaml` 須重啟 daemon；`daemon reload` 只重讀 profiles。Python 0.4.x 不變。
 
 ## 關鍵概念
 

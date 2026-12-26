@@ -1263,3 +1263,18 @@ targets:
 重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫。任一 session 正在暫定偵測窗口（新 template 已重物化，bridge 尚未提交且尚未宣告 attach 失敗）時，整批回 `PROFILE_RELOAD_CONFLICT`；`conflicts` 列出該 COM 與「正在重新偵測 profile，完成後再重讀」，設定與世代不變。窗口檢查與設定交換在同一個 ownership 臨界區；提交、失敗、取消、session 移除或 actor 結束都會關閉窗口，完成後可再重讀。重物化之前若世代已變，依新設定重新偵測；未命中仍保留原 fallback。
 
 驗證由 `crates/sw-daemon/tests/profile_reload.rs` 承擔 L1～L9（含真 daemon 組裝／原生 RPC、記憶體 DUT、human console 與 capture），CLI 舊 daemon 行為見 `crates/sw-cli/tests/mgmt_daemon.rs` 的 `l9_reload_old_daemon_has_explicit_message_exit_and_no_spawn`。這不是實體 UART 或原生 Windows 驗證。
+
+### SC-40：依裝置固定 TCP console 埠（Rust 0.5.3，issue 280）
+
+`config.yaml` 新增 `windows.console_ports: {<by_id>: <port>}`，Windows key 為實體 COM 名，與 broker 的 session COM 編號無關。此設定同樣適用 POSIX 的 TCP console 後端；PTY 後端不使用。
+
+| 規則 | 行為 |
+|---|---|
+| P1 | port 僅接受 1024～65535 的整數，不接受字串、布林或浮點數。格式錯誤、重複 port 的所有相關筆目、與實際 daemon RPC port 衝突的筆目不採用，各記 WARNING；doctor 逐筆指出。其他有效筆目繼續使用。 |
+| P2 | 有效設定綁指定 port；未設定維持隨機 port。地址固定 127.0.0.1，不接受外部介面地址。 |
+| P3 | 指定 port 綁定失敗（含占用或系統保留）就退回隨機 port，每個 session listener 只記一次 WARNING。session.list 的 console_port_configured 為原設定整數、console_port_fallback 為是否退回、console_port_error 為失敗原因（成功時 null）；console_endpoint 為實際端點。doctor 的 console_ports 檢查失敗時列出原因與端點；拿不到 session 清單時不能宣稱綁定成功。 |
+| P4 | listener 由 session 持有，獨立於 bridge epoch。重新 attach、clear、換 template 沿用原 listener，包括 fallback port。clear 保留既有 TCP clients 的 session 歸屬；重新 attach 期間接入者使用同一 listener，UART 寫入仍受既有 epoch fence 保護。 |
+| P5 | Windows 在 bind 前設定 SO_EXCLUSIVEADDRUSE，accepted socket 使用 SO_LINGER={1,0}，關閉以 TCP reset 避免等待狀態阻擋立即重綁（尚未送出的 console 輸出會丟棄）；POSIX 不啟用 SO_REUSEPORT，拒絕第二個 listener。 |
+| P6 | session actor 結束時停止並等待 hub 回收 listener；daemon 停止與移除 session 均釋放 port。 |
+
+設定於 daemon 啟動時載入；daemon.reload 不重讀 config.yaml。未設定固定 port 的 session 不增加診斷欄位。此功能不新增 CLI 子命令、RPC 方法或 error_code，綁定失敗以 WARNING 與 session／doctor 診斷表示。Python 0.4.x 與其 CLI help golden 不變。POSIX loopback 實跑見 sw-pal、sw-daemon 的 console_ports 測試；Windows 專用綁定仍須原生 cap_windows 案例驗收。
