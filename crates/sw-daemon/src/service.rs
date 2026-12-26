@@ -56,7 +56,6 @@ const ADMISSION_METHODS: &[&str] = &[
     "command.cancel",
     "command.result_tail",
     "device.attach",
-    "device.usb_reset",
     "device.release",
     "event.com_disable",
     "event.com_enable",
@@ -170,8 +169,6 @@ pub struct Service {
     lease_tickets: Mutex<HashMap<String, Ticket>>,
     /// P8 Task 14：交接判定串行化（Python 在 manager lock 內完成整個判定）；內容為上次發布過旗標的 COM（下次先清除）。
     handoff: Mutex<BTreeSet<String>>,
-    usb_reset: Mutex<()>,
-    usb: std::sync::OnceLock<Arc<dyn sw_pal::traits::UsbTopology>>,
     /// 測試用（test-fakes）：拉長 TX fence 等待，穩定安排重探結果與失敗交接的交錯。
     #[cfg(feature = "test-fakes")]
     handoff_tx_fence_timeout_override: Mutex<Option<Duration>>,
@@ -392,8 +389,6 @@ impl Service {
             admission,
             lease_tickets: Mutex::new(HashMap::new()),
             handoff: Mutex::new(BTreeSet::new()),
-            usb_reset: Mutex::new(()),
-            usb: std::sync::OnceLock::new(),
             #[cfg(feature = "test-fakes")]
             handoff_tx_fence_timeout_override: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -667,9 +662,6 @@ impl Service {
         })
     }
 
-    /// 組裝點注入 PAL 拓樸，測試不接觸主機 sysfs。
-    pub fn attach_usb_topology(&self, usb: Arc<dyn sw_pal::traits::UsbTopology>) -> bool { self.usb.set(usb).is_ok() }
-
     /// 掛上 Event Engine（只可一次；回 `false` 表示已掛上）。
     pub fn attach_engine(&self, engine: Arc<EventEngine>) -> bool {
         self.engine.set(engine).is_ok()
@@ -919,19 +911,6 @@ impl Service {
                     ROUTE_TIMEOUT,
                 )
                 .map(|result| annotate_source(result, &source_check, false))
-            }
-            "device.usb_reset" => {
-                let selector = p.str_or("selector", "")?;
-                if selector.is_empty() { return Ok(invalid_args()); }
-                let Ok(_guard) = self.usb_reset.try_lock() else { return Ok(error("USB_RESET_BUSY")); };
-                let native = sw_pal::device_source::NativeUsbTopology;
-                let usb = self.usb.get().map(|u| &**u).unwrap_or(&native);
-                let force = match p.raw("force") {
-                    None => false,
-                    Some(PyValue::Bool(value)) => *value,
-                    _ => return Ok(invalid_args()),
-                };
-                self.manager.usb_reset(&selector, force, usb)
             }
             "device.attach" => {
                 let selector = p.str_or("selector", "")?;

@@ -1,0 +1,37 @@
+usage: serialwrap device
+       [-h]
+       <command>
+       ...
+
+管理實體 UART
+裝置：列舉裝置，以及把 raw
+device
+暫時交給外部工具獨佔再收回。
+
+positional arguments:
+  <command>
+    list
+    列出實體 UART
+    裝置（real_path 與
+    by-id）
+    release
+    釋放 raw
+    裝置給外部工具獨佔（如
+    MCU 燒錄），進入
+    RELEASED 不自動搶回
+    attach
+    收回先前 release
+    的裝置並重建 console
+    （--force 只略過開檔
+    前預檢，不會搶占已識別的外部
+    持有者）
+    usb-reset
+    明確重置 Linux USB
+    裝置並等待恢復；忙碌或共用
+    USB 須 --force
+
+options:
+  -h, --help
+    show this help
+    message and
+    exit

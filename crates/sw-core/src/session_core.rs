@@ -179,10 +179,6 @@ impl SessionState {
 #[derive(Clone, Debug)]
 pub enum SessionRequest {
     GetState,
-    UsbResetBegin { force: bool, real_path: Option<String> },
-    UsbResetRelease,
-    UsbResetReleaseWithAck { ack: crossbeam_channel::Sender<crate::mailbox::WaitAck>, deadline: Option<std::time::Instant> },
-    UsbResetEnd,
     Activity,
     Submit(SubmitReq),
     Release {
@@ -362,8 +358,6 @@ pub enum SessionRequest {
     /// 只供測試（test-fakes）：替換 USB busid 解析結果，驗證 BC-21 的平台提示。
     #[cfg(feature = "test-fakes")]
     SetUsbBusidForTest(Option<String>),
-    #[cfg(feature = "test-fakes")]
-    SetUsbIdentityForTest(Option<String>),
     /// U7：只在測試送出通知，走正式 executor 與有界 control lane。
     #[cfg(feature = "test-fakes")]
     EmitSessionEventForTest,
@@ -688,7 +682,6 @@ pub struct SessionCore {
     detached_at: Option<String>,
     last_ready_at: Option<String>,
     attached_real_path: Option<String>,
-    attached_usb_identity: Option<String>,
     last_state_change_at: Option<String>,
     last_rx_at: Option<String>,
     last_tx_at: Option<String>,
@@ -794,7 +787,6 @@ pub struct SessionCore {
     /// `transport_stall_warned`：transport stall 一次性告警去重；每筆 RX 重臂（Python `_mark_session_rx`）。
     transport_stall_warned: bool,
     pending_session_events: VecDeque<&'static str>,
-    usb_reset_reserved: bool,
     /// `resolve_usb_busid` 來源（transport stall 提示的 busid）；預設原生實作，測試可替換。
     usb: Arc<dyn sw_pal::traits::UsbTopology>,
     console_count: usize,
@@ -1349,7 +1341,6 @@ impl SessionCore {
             detached_at: None,
             last_ready_at: None,
             attached_real_path: None,
-            attached_usb_identity: None,
             last_state_change_at: None,
             last_rx_at: None,
             last_tx_at: None,
@@ -1399,7 +1390,6 @@ impl SessionCore {
             login_rx_before: None,
             transport_stall_warned: false,
             pending_session_events: VecDeque::new(),
-            usb_reset_reserved: false,
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
             console_count: 0,
             queue: SessionQueue::new(),
@@ -4131,39 +4121,7 @@ impl SessionCore {
     }
 
     fn handle_request(&mut self, req: SessionRequest, reply: Reply, now: Mono) -> Vec<Effect> {
-        if self.usb_reset_reserved && !matches!(&req, SessionRequest::GetState | SessionRequest::Activity | SessionRequest::UsbResetEnd | SessionRequest::UsbResetRelease | SessionRequest::UsbResetReleaseWithAck { .. }) {
-            return vec![Effect::Reply(reply, Ok(self.selector_error("USB_RESET_BUSY")))];
-        }
         match req {
-            SessionRequest::UsbResetBegin { force, real_path } => {
-                let current = self.attached_real_path.as_ref().or(self.known_real_path.as_ref());
-                let changed = real_path.as_ref().is_some_and(|p| Some(p) != current);
-                let busy = self.state == SessionState::Ready || self.foreground_busy()
-                    || self.lease.is_some() || self.console_count > 0
-                    || self.human.consoles.values().any(|c| !c.internal || self.human.peer_present.get(&c.client_id).copied().unwrap_or(true));
-                if changed || self.drain_in_progress() || self.flash_busy() || self.shutdown_requested || (busy && !force) {
-                    vec![Effect::Reply(reply, Ok(self.selector_error("USB_RESET_BUSY")))]
-                } else {
-                    self.usb_reset_reserved = true;
-                    let mut result = self.ok_session(now);
-                    result.insert("usb_identity", option_string(self.attached_usb_identity.as_deref()));
-                    vec![Effect::Reply(reply, Ok(result))]
-                }
-            }
-            SessionRequest::UsbResetEnd => {
-                self.usb_reset_reserved = false;
-                vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
-            }
-            SessionRequest::UsbResetReleaseWithAck { ack, deadline } => {
-                if !self.usb_reset_reserved { return vec![Effect::Reply(reply, Ok(self.selector_error("USB_RESET_BUSY")))]; }
-                self.release_request_with_ack("cli".into(), PyValue::from("usb-reset"), reply, Some(ack), deadline, now)
-            }
-            SessionRequest::UsbResetRelease => {
-                if !self.usb_reset_reserved {
-                    return vec![Effect::Reply(reply, Ok(self.selector_error("USB_RESET_BUSY")))];
-                }
-                self.release_request_with_ack("cli".into(), PyValue::from("usb-reset"), reply, None, None, now)
-            }
             SessionRequest::GetState => vec![Effect::Reply(reply, Ok(self.ok_session(now)))],
             SessionRequest::Activity => {
                 let mut result = self.ok_session(now);
@@ -4695,11 +4653,6 @@ impl SessionCore {
             }
             #[cfg(feature = "test-fakes")]
             SessionRequest::EmitSessionEventForTest => vec![Effect::SessionEvent("transport_stall"), Effect::Reply(reply, Ok(self.ok_session(now)))],
-            #[cfg(feature = "test-fakes")]
-            SessionRequest::SetUsbIdentityForTest(identity) => {
-                self.attached_usb_identity = identity;
-                vec![Effect::Reply(reply, Ok(self.ok_session(now)))]
-            }
             #[cfg(feature = "test-fakes")]
             SessionRequest::SetUsbBusidForTest(busid) => {
                 self.set_usb_topology(Arc::new(sw_pal::fakes::usb::FakeUsb(busid)));
@@ -5513,7 +5466,7 @@ impl SessionCore {
         if by_id != self.profile.device_by_id {
             return Vec::new();
         }
-        if self.shutdown_requested || self.usb_reset_reserved {
+        if self.shutdown_requested {
             return Vec::new();
         }
         if self.open_removal.is_some() && self.removable_open_in_flight() {
@@ -7500,7 +7453,6 @@ impl SessionCore {
             rx.set_capture(Some(self.capture_observer.clone()));
         }
         self.deps.rx = rx;
-        self.attached_usb_identity = self.usb.usb_identity(&real_path);
         self.attached_real_path = Some(real_path.clone());
         self.known_real_path = Some(real_path.clone());
         if self.is_passthrough() {
@@ -8419,7 +8371,6 @@ impl SessionCore {
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
         self.finalize_due_background_captures(now);
-        if self.usb_reset_reserved { return Vec::new(); }
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => return Vec::new(),
             crate::admission::HandoffFreezeState::Permanent => return Vec::new(),

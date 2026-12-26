@@ -124,7 +124,12 @@ fn native_paths_match_python_3_12_golden() {
             ParseResult::Ok(_) => (0, String::new(), String::new()),
             ParseResult::Delegated => (-1, String::new(), String::new()),
         };
-        if c.parse_only_expected() != (rc, out.as_str(), err.as_str()) {
+        // U8：新增命令的群組 help 用相同 Python 產生器的 Rust-only oracle；不改基線 golden。
+        let rust_help = if c.argv.len()==2 && c.argv[1]=="--help" && ["device","event"].contains(&c.argv[0].as_str()) {
+            Some(std::fs::read_to_string(common::data_root().join(format!("contracts/cli_help/rust_only/{}.{}.txt",c.argv[0],c.columns))).unwrap())
+        } else { None };
+        let expected=rust_help.as_deref().map(|s|(0,s,"")).unwrap_or_else(||c.parse_only_expected());
+        if expected != (rc, out.as_str(), err.as_str()) {
             fails.push(format!(
                 "{}:\n--- got rc={rc}\n{out}{err}\n--- want rc={}\n{}{}",
                 path.display(),
@@ -190,7 +195,12 @@ fn stage1b_group_help_goldens_match_python_at_every_width() {
             ParseResult::Ok(_) => (0, String::new(), String::new()),
             ParseResult::Delegated => (-1, String::new(), String::new()),
         };
-        if c.parse_only_expected() != (rc, out.as_str(), err.as_str()) {
+        // U8：新增命令的群組 help 用相同 Python 產生器的 Rust-only oracle；不改基線 golden。
+        let rust_help = if c.argv.len()==2 && c.argv[1]=="--help" && ["device","event"].contains(&c.argv[0].as_str()) {
+            Some(std::fs::read_to_string(common::data_root().join(format!("contracts/cli_help/rust_only/{}.{}.txt",c.argv[0],c.columns))).unwrap())
+        } else { None };
+        let expected=rust_help.as_deref().map(|s|(0,s,"")).unwrap_or_else(||c.parse_only_expected());
+        if expected != (rc, out.as_str(), err.as_str()) {
             fails.push(format!("{name}: got rc={rc}\n{out}{err}"));
         }
     }

@@ -1956,9 +1956,6 @@ impl SessionCore {
         close_gen: u64,
         now: Mono,
     ) -> Vec<Effect> {
-        if self.usb_reset_reserved {
-            return vec![Effect::ConsoleClose { client_id }];
-        }
         if close_gen < self.human.close_gen {
             // hub 於 close-all 之前 accept、事件晚於 release Phase 1 到達：Python accept 與 begin_drain 同鎖，release
             // 必關閉此 client；不登記、不授 owner，並要求 hub 關閉（hub 處理 close-all 時多半已關，重送為 no-op）。

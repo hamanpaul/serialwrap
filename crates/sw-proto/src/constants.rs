@@ -62,7 +62,7 @@ pub const LONG_RPC_METHODS: [&str; 8] = [
 ];
 
 /// SC-43：Rust-only 長操作；Python 基線的 [`LONG_RPC_METHODS`] 維持原集合。
-pub const RUST_LONG_RPC_METHODS: [&str; 1] = ["device.usb_reset"];
+
 
 /// daemon 端 `file.push`／`file.pull` 的回覆等待上限秒數（arch §6.3；Rust-only，Python 無此上限）。
 pub const FILE_TRANSFER_REPLY_TIMEOUT_S: u64 = 600;

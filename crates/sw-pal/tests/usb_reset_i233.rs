@@ -1,7 +1,6 @@
 //! issue 233：T4、T5、T7、T8。所有寫入只指向本測試建立的假 sysfs。
 #![cfg(unix)]
 use sw_pal::device_source::usb_posix::SysfsUsbTopology;
-use sw_pal::traits::UsbTopology;
 use std::os::unix::fs::{symlink, PermissionsExt};
 fn fixture() -> (tempfile::TempDir, SysfsUsbTopology, std::path::PathBuf) {
     let d = tempfile::tempdir().unwrap();
@@ -31,8 +30,9 @@ fn t5_permission_denied_changes_nothing_and_gives_exact_sudo_command() {
     let (_d, usb, auth) = fixture();
     std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o444)).unwrap();
     let err = usb.prepare_reset("/dev/ttyFAKE").err().unwrap();
-    assert!(err.message.contains("sudo sh -c"));
-    assert!(err.message.contains(auth.to_str().unwrap()));
+    assert_eq!(err.code, "USB_RESET_PERMISSION_DENIED");
+    assert!(!err.message.contains("sudo"));
+    assert!(!err.message.contains("/sys"));
     assert_eq!(err.exit_code, 1);
     assert_eq!(std::fs::read_to_string(auth).unwrap(), "1");
 }

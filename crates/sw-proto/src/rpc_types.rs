@@ -3,7 +3,7 @@
 //! 方法名稱以 `contracts/rpc_schema.json` 為權威來源（含 SC-43 的 Rust-only 方法）。
 //! 重試白名單與長逾時集合分別取自 [`crate::constants`]，測試 `tests/rpc_types.rs` 以集合比對。
 
-use crate::constants::{LONG_RPC_METHODS, RUST_LONG_RPC_METHODS, RETRYABLE_READONLY_METHODS};
+use crate::constants::{LONG_RPC_METHODS, RETRYABLE_READONLY_METHODS};
 
 /// RPC 方法；未知名稱落入 [`Method::Unknown`]（保留原字串，不拋錯）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,7 +15,6 @@ pub enum Method {
     DeviceList,
     DeviceRelease,
     DeviceAttach,
-    DeviceUsbReset,
     SessionList,
     SessionGetState,
     SessionClear,
@@ -69,7 +68,7 @@ pub enum Method {
 }
 
 /// 方法名稱表，與 [`Method`] 的已知變體一一對應。
-static KNOWN: [&str; 57] = [
+static KNOWN: [&str; 56] = [
     "health.ping",
     "health.status",
     "daemon.stop",
@@ -77,7 +76,6 @@ static KNOWN: [&str; 57] = [
     "device.list",
     "device.release",
     "device.attach",
-    "device.usb_reset",
     "session.list",
     "session.get_state",
     "session.clear",
@@ -140,7 +138,6 @@ impl Method {
             Method::DeviceList => "device.list",
             Method::DeviceRelease => "device.release",
             Method::DeviceAttach => "device.attach",
-            Method::DeviceUsbReset => "device.usb_reset",
             Method::SessionList => "session.list",
             Method::SessionGetState => "session.get_state",
             Method::SessionClear => "session.clear",
@@ -204,7 +201,6 @@ impl Method {
             "device.list" => Method::DeviceList,
             "device.release" => Method::DeviceRelease,
             "device.attach" => Method::DeviceAttach,
-            "device.usb_reset" => Method::DeviceUsbReset,
             "session.list" => Method::SessionList,
             "session.get_state" => Method::SessionGetState,
             "session.clear" => Method::SessionClear,
@@ -270,7 +266,7 @@ impl Method {
 
     /// 是否使用長 RPC 逾時（含 Rust-only 擴充）。
     pub fn uses_long_timeout(&self) -> bool {
-        LONG_RPC_METHODS.contains(&self.as_str()) || RUST_LONG_RPC_METHODS.contains(&self.as_str())
+        LONG_RPC_METHODS.contains(&self.as_str())
     }
 }
 

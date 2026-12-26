@@ -15,7 +15,7 @@
 //!   （`serialwrap-attach-<by_id>`）處理：**先獨占開埠一次**，PROBE 偵測直接在該 handle 上做，命中後把同一 handle
 //!   原樣交給正式 bridge（Python P1 T10 凍結「PROBE 與正式 bridge 共用同一預開 port」，parity #51）。
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -958,7 +958,6 @@ impl LineQuietTestMode {
 
 /// manager 與各 executor／worker 共用的依賴與狀態。
 struct Shared {
-    usb_reset_by_ids: Mutex<BTreeSet<String>>,
     /// 在途的背景工作數：開埠／持久化工作者已受理、尚未執行完的工作，以及已建立、尚未結束的 attach worker 執行緒。工作
     /// 送出最後一個事件（`BridgeOpened`、`StateCommitted`、收尾後的重新 attach）之後才減一；測試台以它判定靜止。
     background_jobs: Arc<AtomicUsize>,
@@ -3966,14 +3965,13 @@ impl Shared {
         dynamic_only: bool,
         mut preopened: Option<Preopened>,
     ) {
-        let usb_reserved = lock(&self.usb_reset_by_ids).contains(by_id);
         let released = self.released_by_ids();
         let pins = self.model_snapshot().profile_pins;
         let mut inner = lock(&self.inner);
         inner.end_name_wait(by_id);
         let unused_handle_token = inner.custody.alloc_token();
-        if inner.stopping || usb_reserved {
-            let reason = if inner.stopping { "shutdown" } else { "USB 重置保留" };
+        if inner.stopping {
+            let reason = "shutdown";
             drop(inner);
             if let Some(pre) = preopened {
                 self.enqueue_custody_job(crate::custody::ActorExitedJob::CloseHeld {
@@ -8057,6 +8055,15 @@ impl EffectExecutor for ManagerExec {
         feedback: &mut std::collections::VecDeque<ControlEvent>,
     ) {
         match e {
+            Effect::SessionEvent(event) => {
+                let com = self.com();
+                let mut delivered = true;
+                for observer in lock(&self.shared.rx_observers).iter() {
+                    delivered &= observer.on_session_event(&com, event);
+                }
+                feedback.push_back(ControlEvent::SessionEventDelivered { name: event, delivered });
+            }
+
             Effect::ConsoleAdopt {
                 token,
                 client_id,
@@ -8390,14 +8397,7 @@ impl EffectExecutor for ManagerExec {
             Effect::Schedule { .. } => {
                 // actor 迴圈自行排程（dispatch 不會把 Schedule 交給 executor）。
             }
-            Effect::SessionEvent(event) => {
-                let com = self.com();
-                let mut delivered = true;
-                for observer in lock(&self.shared.rx_observers).iter() {
-                    delivered &= observer.on_session_event(&com, event);
-                }
-                let _ = tx.send(ControlEvent::SessionEventDelivered { name: event, delivered });
-            }
+            Effect::SessionEvent(_) => unreachable!("SessionEvent 必須經立即回饋佇列處理"),
             Effect::WalMeta { cmd_id, meta } => {
                 let com = self.com();
                 let _ = self.shared.wal.append(WalAppendReq {
@@ -8787,7 +8787,6 @@ impl SessionManager {
                 .or_insert_with(|| p.device_by_id.clone());
         }
         let shared = Arc::new(Shared {
-            usb_reset_by_ids: Mutex::new(BTreeSet::new()),
             background_jobs: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-fakes")]
             line_quiet_override_ns: Mutex::new(LineQuietTestMode::Product),
@@ -9190,13 +9189,7 @@ impl SessionManager {
         timeout: Duration,
         request_selector: Option<&str>,
     ) -> Result<PyDict, PyErr> {
-        let by_id = lock(&self.shared.inner).sessions.get(sid).map(|e| e.profile.device_by_id.clone());
-        if by_id.as_ref().is_some_and(|p| lock(&self.shared.usb_reset_by_ids).contains(p))
-            && !matches!(&req, SessionRequest::GetState | SessionRequest::Activity | SessionRequest::UsbResetBegin { .. } | SessionRequest::UsbResetRelease | SessionRequest::UsbResetEnd)
-        {
-            return Ok(pydict! { "ok" => false, "error_code" => "USB_RESET_BUSY" });
-        }
-        let release_deadline = matches!(&req, SessionRequest::Release { .. } | SessionRequest::UsbResetRelease)
+        let release_deadline = matches!(&req, SessionRequest::Release { .. })
             .then(|| Instant::now() + Duration::from_millis(crate::resources::DRAIN_TIMEOUT_MS));
         self.pump();
         match &req {
@@ -9256,7 +9249,7 @@ impl SessionManager {
         timeout: Duration,
         release_deadline: Option<Instant>,
     ) -> Result<PyDict, PyErr> {
-        let is_release = matches!(req, SessionRequest::Release { .. } | SessionRequest::UsbResetRelease);
+        let is_release = matches!(req, SessionRequest::Release { .. });
         let result = self.route_after_release_settle(sid, req, timeout, release_deadline);
         if is_release && result.as_ref().is_ok_and(is_ok) {
             // DR-7(k)：release 受理後取消該 session 尚未送達的 DeviceAttached 義務（帳本紀錄由 actor 的停止收尾結算）。
@@ -9299,7 +9292,7 @@ impl SessionManager {
             _ => {}
         }
         let is_open = matches!(req, SessionRequest::InteractiveOpen { .. });
-        let is_release = matches!(req, SessionRequest::Release { .. } | SessionRequest::UsbResetRelease);
+        let is_release = matches!(req, SessionRequest::Release { .. });
         if matches!(
             req,
             SessionRequest::GetState
@@ -9321,20 +9314,18 @@ impl SessionManager {
             // T-1：RPC 進入時先算絕對期限，隨 request 傳入 actor，再記在被等待的對象上；actor 受理較晚不會重設期限。
             // `WaitAck::Release` 告知 RPC 執行緒同一期限，逾時時送 `ReleaseDeadlineElapsed`；Python 在取得 lock 前起算並保存
             // 首次期限（`origin/main:sw_core/session_manager.py:3084-3086`、`:3122-3124`）。
-            let usb_reset = matches!(req, SessionRequest::UsbResetRelease);
             let (source, reason) = match req {
                 SessionRequest::Release { source, reason } => (source, reason),
-                SessionRequest::UsbResetRelease => ("cli".into(), PyValue::from("usb-reset")),
                 _ => unreachable!("is_release 已確認"),
             };
             match self.shared.actor_of(sid) {
                 Some(actor) => actor.request_with_ack_notice(
-                    |ack| if usb_reset { SessionRequest::UsbResetReleaseWithAck { ack, deadline: release_deadline } } else { SessionRequest::ReleaseWithAck {
+                    |ack| SessionRequest::ReleaseWithAck {
                         source: source.clone(),
                         reason: reason.clone(),
                         ack,
                         deadline: release_deadline,
-                    } },
+                    },
                     timeout,
                 )?,
                 None => {
@@ -9601,129 +9592,6 @@ impl SessionManager {
         ack.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()
     }
 
-    /// SC-43：明確要求才切換 USB authorized；先保留全部受影響 actor，再排空 UART。
-    pub fn usb_reset(&self, selector: &str, force: bool, usb: &dyn sw_pal::traits::UsbTopology) -> Result<PyDict, PyErr> {
-        use sw_pal::device_source::UsbResetError;
-        let fail = |e: UsbResetError| pydict! { "ok" => false, "error_code" => e.code, "error" => e.message, "exit_code" => i64::from(e.exit_code) };
-        let Some(sid) = self.resolve(selector) else {
-            return Ok(pydict! { "ok" => false, "error_code" => "SESSION_NOT_FOUND", "selector" => selector });
-        };
-        let snapshot = self.list_sessions_checked().map_err(PyErr::value_error)?;
-        let devices = self.list_devices();
-        let path_of = |row: &PyDict| -> Option<String> {
-            str_of(row, "attached_real_path").filter(|s| !s.is_empty()).or_else(|| {
-                let by_id = str_of(row, "device_by_id")?;
-                devices.iter().find(|d| str_of(d, "by_id").as_deref() == Some(&by_id)).and_then(|d| str_of(d, "real_path"))
-            })
-        };
-        let Some(row) = snapshot.iter().find(|s| str_of(s, "session_id").as_deref() == Some(&sid)) else {
-            return Ok(fail(UsbResetError::unavailable("session 快照已改變")));
-        };
-        let Some(path) = path_of(row) else {
-            return Ok(fail(UsbResetError::unavailable("沒有可解析的線上 USB 序列埠；不猜測 busid")));
-        };
-        let Some(busid) = usb.usb_busid(&path) else { return Ok(fail(UsbResetError::unavailable("無法解析 USB busid"))); };
-        let mut affected: Vec<(String, String, String)> = snapshot.iter().filter_map(|row| {
-            let path = path_of(row)?;
-            if usb.usb_busid(&path).as_deref() != Some(&busid) { return None; }
-            Some((str_of(row, "session_id")?, str_of(row, "com")?, path))
-        }).collect();
-        if !affected.iter().any(|(s, _, _)| s == &sid) {
-            return Ok(fail(UsbResetError::unavailable("USB 拓樸不一致；取消重置")));
-        }
-        affected.sort();
-        let coms = PyValue::List(affected.iter().map(|(_, c, _)| PyValue::from(c.clone())).collect());
-        let usb_ports: BTreeSet<_> = devices.iter().filter_map(|d| str_of(d, "real_path"))
-            .filter(|p| usb.usb_busid(p).as_deref() == Some(&busid)).collect();
-        if (affected.len() > 1 || usb_ports.len() > 1) && !force {
-            return Ok(pydict! { "ok" => false, "error_code" => "USB_RESET_SHARED", "busid" => busid, "affected_sessions" => coms, "error" => "同一 USB 裝置有多個序列埠或 session，請確認後加 --force" });
-        }
-        // RAII：包含錯誤與例外路徑都解除保留；整個重置期間不接新命令／console。
-        struct Reservations<'a> { mgr: &'a SessionManager, sids: Vec<String> }
-        impl Drop for Reservations<'_> {
-            fn drop(&mut self) { for sid in &self.sids { let _ = self.mgr.route(sid, SessionRequest::UsbResetEnd, Duration::from_secs(30)); } }
-        }
-        struct Names<'a>(&'a Mutex<BTreeSet<String>>);
-        impl Drop for Names<'_> { fn drop(&mut self) { lock(self.0).clear(); } }
-        {
-            let mut names = lock(&self.shared.usb_reset_by_ids);
-            if !names.is_empty() { return Ok(pydict! { "ok" => false, "error_code" => "USB_RESET_BUSY" }); }
-            for (sid, _, _) in &affected {
-                if let Some(row) = snapshot.iter().find(|r| str_of(r, "session_id").as_ref() == Some(sid)) {
-                    if let Some(by_id) = str_of(row, "device_by_id") { names.insert(by_id); }
-                }
-            }
-        }
-        let names = Names(&self.shared.usb_reset_by_ids);
-        let mut held = Reservations { mgr: self, sids: Vec::new() };
-        let mut identities = BTreeMap::new();
-        for (s, _, path) in &affected {
-            let reply = self.route(s, SessionRequest::UsbResetBegin { force, real_path: Some(path.clone()) }, Duration::from_secs(30))?;
-            if !is_ok(&reply) { return Ok(reply); }
-            held.sids.push(s.clone());
-            if let Some(identity) = str_of(&reply, "usb_identity") { identities.insert(s.clone(), identity); }
-        }
-        for (s, _, path) in &affected {
-            let Some(identity) = identities.get(s) else {
-                return Ok(fail(UsbResetError::unavailable("缺少 attach 時的 USB 身分；請重新 attach 後再試")));
-            };
-            if usb.usb_identity(path).as_ref() != Some(identity) {
-                return Ok(fail(UsbResetError::unavailable("tty 已不屬於 attach 時的 USB 裝置；取消重置")));
-            }
-        }
-        // T6 完成後才開啟寫入 handle；權限失敗不 release、不變更裝置。
-        let mut reset = match usb.prepare_reset(&path) { Ok(r) => r, Err(e) => return Ok(fail(e)) };
-        if reset.busid() != busid || (reset.ports().len() > 1 && !force) {
-            return Ok(pydict! { "ok" => false, "error_code" => "USB_RESET_SHARED", "busid" => busid, "affected_sessions" => coms });
-        }
-        for (s, _, _) in &affected {
-            let reply = self.route(s, SessionRequest::UsbResetRelease, Duration::from_secs(30))?;
-            if !is_ok(&reply) { return Ok(reply); }
-        }
-        // 預檢後若多出共用埠，不在既有快照之外寫入；操作者重試即可看到完整影響名單。
-        let latest = self.list_sessions_checked().map_err(PyErr::value_error)?;
-        if latest.iter().any(|row| path_of(row).is_some_and(|p| usb.usb_busid(&p).as_deref() == Some(&busid))
-            && !affected.iter().any(|(sid, _, _)| str_of(row, "session_id").as_ref() == Some(sid)))
-        { return Ok(pydict! { "ok" => false, "error_code" => "USB_RESET_BUSY", "error" => "受影響 session 集合已改變，取消重置" }); }
-        // 已開啟的 PAL handle 重核拓樸與 inode，使用者參數從未組成 sysfs 路徑。
-        if affected.iter().any(|(s, _, p)| usb.usb_identity(p).as_ref() != identities.get(s)) {
-            return Ok(fail(UsbResetError::unavailable("重置前 USB 列舉身分已變更")));
-        }
-        if let Err(e) = reset.reset() { return Ok(fail(e)); }
-        drop(held);
-        drop(names);
-        let deadline = self.shared.clock.mono_ns().saturating_add(30_000_000_000);
-        let mut submitted = BTreeSet::new();
-        loop {
-            let mut states = Vec::new();
-            let mut recovered = true;
-            for (s, _, _) in &affected {
-                let reply = self.route(s, SessionRequest::GetState, Duration::from_secs(30))?;
-                let state = match reply.get("session") { Some(PyValue::Dict(d)) => d.clone(), _ => PyDict::default() };
-                let ready = submitted.contains(s) && str_of(&state, "state").as_deref() == Some("READY");
-                recovered &= ready;
-                states.push(PyValue::Dict(state.clone()));
-                if !ready && !submitted.contains(s) {
-                    let devices = self.list_devices();
-                    let by_id = str_of(&state, "device_by_id").unwrap_or_default();
-                    let enumerated = devices.iter().filter(|d| str_of(d, "by_id").as_deref() == Some(&by_id))
-                        .filter_map(|d| str_of(d, "real_path")).any(|p| usb.usb_busid(&p).as_deref() == Some(&busid)
-                            && usb.usb_identity(&p).is_some_and(|id| Some(&id) != identities.get(s)));
-                    if enumerated {
-                        let attach = self.route(s, SessionRequest::DeviceAttach { force: false }, Duration::from_secs(30))?;
-                        if is_ok(&attach) { submitted.insert(s.clone()); }
-                    }
-                }
-            }
-            if recovered || self.shared.clock.mono_ns() >= deadline {
-                let mut result = pydict! { "ok" => recovered, "busid" => busid, "affected_sessions" => coms, "recovered" => recovered, "sessions" => PyValue::List(states) };
-                if !recovered { result.insert("error_code", PyValue::from("USB_RESET_NOT_RECOVERED")); }
-                return Ok(result);
-            }
-            self.shared.clock.sleep(Duration::from_millis(50));
-        }
-    }
-
     /// `{by_id, real_path}` 依 by_id 排序；保留掃描來源名稱。
     pub fn list_devices(&self) -> Vec<PyDict> {
         let mut devices: Vec<(String, String)> = lock(&self.shared.inner)
@@ -9740,12 +9608,6 @@ impl SessionManager {
 
     /// `bind_session`：`state.json` 寫入失敗 → `Err`（framing 轉 EXCEPTION）。
     pub fn bind(&self, selector: &str, by_id: &str) -> Result<PyDict, PyErr> {
-        let current = self.resolve(selector).and_then(|sid| lock(&self.shared.inner).sessions.get(&sid).map(|e| e.profile.device_by_id.clone()));
-        let names = lock(&self.shared.usb_reset_by_ids);
-        if names.contains(by_id) || current.as_ref().is_some_and(|p| names.contains(p)) {
-            return Ok(pydict! { "ok" => false, "error_code" => "USB_RESET_BUSY" });
-        }
-        drop(names);
         let mut requested = None;
         let result = self.bind_with(selector, by_id, &mut requested);
         // 0.5.3 收斂（Q5）：關閉舊綁定的預開 handle 期間登記在該作業上的插回或再解析要求，改綁有結果之後才補排：改綁成功時
@@ -12289,13 +12151,6 @@ impl SessionManager {
                 SessionRequest::ForceStateForTest(state),
                 QUERY_TIMEOUT,
             );
-        }
-    }
-
-    #[cfg(feature = "test-fakes")]
-    pub fn set_usb_identity_for_test(&self, selector: &str, identity: Option<String>) {
-        if let Some(sid) = self.resolve(selector) {
-            let _ = self.shared.request(&sid, SessionRequest::SetUsbIdentityForTest(identity), QUERY_TIMEOUT);
         }
     }
 

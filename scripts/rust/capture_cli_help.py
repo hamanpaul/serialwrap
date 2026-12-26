@@ -186,7 +186,7 @@ def run_parser(argv: list[str], columns: int, platform: str) -> tuple[int, str, 
 # ── P4-T1：Rust-only 擴充（`--rust-only`）──────────────────────────────────────
 # 與 `crates/sw-cli/src/cli_spec.rs` 的 Rust-only 宣告逐項對應：Stage 1B 新增的旗標不屬於 Python 基線，
 # 因此 golden 以 Python 3.12.3 argparse 在相同 `add_argument` 擴充後擷取（計畫 Task 1 步驟 5）。
-RUST_ONLY_GROUPS = ("supervision-mode", "setup")
+RUST_ONLY_GROUPS = ("supervision-mode", "setup", "device", "event")
 # 與平台 golden 的群組 `--help` 案例同一組欄寬（步驟 2），使黑箱 Rust 輪對 `setup`／`supervision-mode`
 # 的每個 `help_grp_*_col<N>` 案例都有 Rust-only oracle（P4 gate：原只擷取 80／120，其餘寬度無 oracle）。
 RUST_ONLY_COLUMNS = (20, 21, 25, 30, 40, 60, 80, 90, 120)
@@ -200,8 +200,17 @@ def _subparser_choices(parser: argparse.ArgumentParser) -> dict:
 
 
 def apply_rust_only(parser: argparse.ArgumentParser) -> None:
-    """把 Stage 1B 的 Rust-only 旗標加到 `supervision-mode`／`setup` 子 parser（計畫 Task 1 步驟 4 逐字）。"""
+    """擴充 Rust-only 命令與旗標；不修改 Python 基線 parser。"""
     choices = _subparser_choices(parser)
+    # SC-43：只擴充 Rust 的 help oracle，Python 0.4.x parser 與 golden 不變。
+    action = next(a for a in choices["device"]._actions if isinstance(a, argparse._SubParsersAction))
+    reset = action.add_parser("usb-reset", help="明確重置 Linux USB 裝置並等待恢復；忙碌或共用 USB 須 --force")
+    reset.add_argument("--selector", required=True)
+    reset.add_argument("--force", action="store_true")
+    action = next(a for a in choices["event"]._actions if isinstance(a, argparse._SubParsersAction))
+    preview = action.add_parser("test", help="預覽 session 事件比對，不執行 handler")
+    preview.add_argument("--selector", required=True)
+    preview.add_argument("--event", required=True)
     sup = choices["supervision-mode"]
     sup.add_argument(
         "words",
@@ -268,7 +277,7 @@ def apply_rust_only(parser: argparse.ArgumentParser) -> None:
 
 
 def write_rust_only(out_dir: Path) -> list[Path]:
-    """擷取 `contracts/cli_help/rust_only/{supervision-mode,setup}.<COLUMNS>.txt`（`RUST_ONLY_COLUMNS` 每個寬度；COLUMNS 決定 argparse 寬度）。"""
+    """擷取 `contracts/cli_help/rust_only/{supervision-mode,setup,device,event}.<COLUMNS>.txt`（`RUST_ONLY_COLUMNS` 每個寬度；COLUMNS 決定 argparse 寬度）。"""
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
     written: list[Path] = []

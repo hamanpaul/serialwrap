@@ -412,7 +412,9 @@ impl CoreHarness {
             bg_index: sw_core::capture::BackgroundIndex::new(),
             unconfirmed_closes: unconfirmed.clone(),
         };
-        let core = SessionCore::new(profile, "yaml-target", deps);
+        let mut core = SessionCore::new(profile, "yaml-target", deps);
+        // 測試只用假拓樸，STALL 通知不得碰主機 sysfs。
+        core.set_usb_topology(std::sync::Arc::new(sw_pal::fakes::usb::FakeUsb(None)));
 
         CoreHarness {
             core,
@@ -2097,6 +2099,8 @@ impl ActorRig {
         let exec_profile = profile.clone();
         let rig_profile = exec_profile.clone();
         let mut core = SessionCore::new(profile, "yaml-target", deps);
+        // actor 測試也只從假拓樸取得通知 busid。
+        core.set_usb_topology(std::sync::Arc::new(sw_pal::fakes::usb::FakeUsb(None)));
         setup(&mut core);
         let current_tx: Arc<Mutex<Option<TxWriterHandle>>> = Arc::new(Mutex::new(None));
         let mailbox = Mailbox::new(256, 1024);

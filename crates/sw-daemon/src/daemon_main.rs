@@ -1713,7 +1713,6 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         pid: p.env.pid(),
     }));
     svc.attach_engine(engine.clone());
-    svc.attach_usb_topology(p.usb.clone());
     svc.attach_flash(flash.0.clone());
     // P8 Task 14：flash sync-probe 與 RPC 分派共用 Service 的 admission 邊界（T9 裁決：sync-probe 的 ticket 屬本 Task）。
     flash_coord.set_admission(svc.admission().clone());

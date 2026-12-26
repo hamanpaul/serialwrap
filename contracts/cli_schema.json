@@ -315,18 +315,17 @@
             }
           ],
           "mutex": [],
-          "rpc": {
-            "method": "device.usb_reset",
-            "params": {
-              "selector": "selector",
-              "force": "force"
-            },
-            "omit_when_none": [],
-            "omit_when_falsy": [],
-            "local_reject_empty": [],
-            "send_null": []
-          },
-          "x-rust-only": true
+          "rpc": null,
+          "x-rust-only": true,
+          "x-errors": [
+            "USB_RESET_UNAVAILABLE",
+            "USB_RESET_PERMISSION_DENIED",
+            "USB_RESET_SHARED",
+            "USB_RESET_BUSY",
+            "USB_RESET_FAILED",
+            "USB_RESET_NOT_RECOVERED"
+          ],
+          "x-note": "CLI 本程序以 session.list／session.get_state 與 health.status 讀取資訊，PAL 檢查並重置；不 release、不 attach，等待同 by-id 最多 15 秒。"
         }
       ]
     },
@@ -2710,6 +2709,20 @@
         "INVALID_ARGS": 2
       },
       "note": "無 context：serialwrap: failed: INVALID_ARGS，exit 2"
+    },
+    {
+      "context": "device usb-reset",
+      "success": 0,
+      "failure": 1,
+      "codes": {
+        "USB_RESET_BUSY": 1,
+        "USB_RESET_FAILED": 1,
+        "USB_RESET_NOT_RECOVERED": 1,
+        "USB_RESET_PERMISSION_DENIED": 1,
+        "USB_RESET_SHARED": 1,
+        "USB_RESET_UNAVAILABLE": 1
+      },
+      "note": "CLI 本程序重置；重列舉或 session 尚未恢復均回非零。"
     }
   ],
   "x-exit-codes-simple": [
@@ -2781,8 +2794,7 @@
       "device.release",
       "device.attach",
       "session.clear",
-      "session.bind",
-      "device.usb_reset"
+      "session.bind"
     ],
     "known_gap_methods": {
       "methods": [

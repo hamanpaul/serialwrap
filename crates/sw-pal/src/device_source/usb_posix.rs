@@ -135,8 +135,8 @@ fn realpath_lenient(path: &Path) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(resolved))
 }
 
-impl UsbTopology for SysfsUsbTopology {
-    fn usb_identity(&self, real_path: &str) -> Option<String> {
+impl SysfsUsbTopology {
+    pub(crate) fn usb_identity(&self, real_path: &str) -> Option<String> {
         use std::os::unix::fs::MetadataExt;
         let name = real_path.strip_prefix("/dev/").filter(|s| !s.is_empty() && !s.contains('/'))?;
         let root = self.root.canonicalize().ok()?;
@@ -151,9 +151,9 @@ impl UsbTopology for SysfsUsbTopology {
         let serial = std::fs::read_to_string(device.join("serial")).unwrap_or_default();
         Some(format!("{busid}:{}:{}:{}:{}:{}", metadata.dev(), metadata.ino(), tty_meta.ino(), number.trim(), serial.trim()))
     }
-    fn prepare_reset(&self, real_path: &str) -> Result<Box<dyn super::UsbReset>, super::UsbResetError> {
+    pub fn prepare_reset(&self, real_path: &str) -> Result<Box<dyn crate::usb_reset::UsbReset>, crate::usb_reset::UsbResetError> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        use super::UsbResetError;
+        use crate::usb_reset::UsbResetError;
         // 重置與提示不同：不能沿用 lenient realpath，也不能接受懸空連結或由名稱猜 busid。
         let unavailable = || UsbResetError::unavailable("找不到可驗證的 USB busid（非 USB 或 sysfs 不可讀）");
         let name = real_path.strip_prefix("/dev/").filter(|s| !s.is_empty() && !s.contains('/') && *s != "." && *s != "..").ok_or_else(unavailable)?;
@@ -178,9 +178,7 @@ impl UsbTopology for SysfsUsbTopology {
         let auth = device.join("authorized");
         let metadata = std::fs::symlink_metadata(&auth).map_err(|_| unavailable())?;
         if !metadata.is_file() || metadata.file_type().is_symlink() { return Err(unavailable()); }
-        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-        let command = format!("sudo sh -c {}", quote(&format!("printf 0 > {0} && printf 1 > {0}", quote(&auth.to_string_lossy()))));
-        let denied = || super::UsbResetError { code: "USB_RESET_PERMISSION_DENIED", message: format!("沒有 authorized 寫入權限；未變更裝置。請明確執行：{command}"), exit_code: 1 };
+        let denied = || crate::usb_reset::UsbResetError { code: "USB_RESET_PERMISSION_DENIED", message: "沒有 authorized 寫入權限；未變更裝置".into(), exit_code: 1 };
         if metadata.permissions().mode() & 0o222 == 0 { return Err(denied()); }
         let file = std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&auth).map_err(|e| {
             if e.kind() == std::io::ErrorKind::PermissionDenied { denied() } else { UsbResetError::failed(e.to_string()) }
@@ -190,6 +188,9 @@ impl UsbTopology for SysfsUsbTopology {
             topology: self.clone(), real_path: real_path.to_string(), identity }))
     }
 
+}
+
+impl UsbTopology for SysfsUsbTopology {
     fn usb_busid(&self, real_path: &str) -> Option<String> {
         if real_path.is_empty() {
             return None;
@@ -220,20 +221,20 @@ struct AuthorizedReset {
     busid: String,
     ports: Vec<String>,
 }
-impl super::UsbReset for AuthorizedReset {
+impl crate::usb_reset::UsbReset for AuthorizedReset {
     fn busid(&self) -> &str { &self.busid }
     fn ports(&self) -> &[String] { &self.ports }
-    fn reset(&mut self) -> Result<(), super::UsbResetError> {
+    fn reset(&mut self) -> Result<(), crate::usb_reset::UsbResetError> {
         use std::os::unix::fs::MetadataExt;
-        let fail = |e: std::io::Error| super::UsbResetError::failed(e.to_string());
+        let fail = |e: std::io::Error| crate::usb_reset::UsbResetError::failed(e.to_string());
         if self.topology.usb_identity(&self.real_path).as_ref() != Some(&self.identity)
             || self.link.canonicalize().ok().as_ref() != Some(&self.device) {
-            return Err(super::UsbResetError::unavailable("USB 拓樸已改變，取消重置"));
+            return Err(crate::usb_reset::UsbResetError::unavailable("USB 拓樸已改變，取消重置"));
         }
         let current = std::fs::symlink_metadata(&self.auth).map_err(fail)?;
         let opened = self.file.metadata().map_err(fail)?;
         if current.file_type().is_symlink() || current.dev() != opened.dev() || current.ino() != opened.ino() {
-            return Err(super::UsbResetError::unavailable("authorized 已被替換，取消重置"));
+            return Err(crate::usb_reset::UsbResetError::unavailable("authorized 已被替換，取消重置"));
         }
         toggle_authorized(&mut self.file).map_err(fail)
     }

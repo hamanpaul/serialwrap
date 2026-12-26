@@ -181,6 +181,7 @@ pub struct EventEngine {
     buffers: Mutex<HashMap<String, LineBuffer>>,
     session_stalls: Mutex<BTreeSet<String>>,
     session_stalls_path: PathBuf,
+    pending_session_decisions: Mutex<std::collections::BTreeMap<(String,String),bool>>,
 }
 
 impl EventEngine {
@@ -226,6 +227,7 @@ impl EventEngine {
             buffers: Mutex::new(HashMap::new()),
             session_stalls: Mutex::new(session_stalls),
             session_stalls_path,
+            pending_session_decisions: Mutex::new(Default::default()),
         })
     }
 
@@ -417,13 +419,16 @@ impl EventEngine {
         let mut stalls = self.session_stalls.lock().unwrap_or_else(|e| e.into_inner());
         let active = match name { "transport_stall" => true, "transport_recovered" => false, _ => return Err(PyErr::value_error("不支援的 session event")) };
         if stalls.contains(com) == active { return Ok(()); }
+        let mut decisions=self.pending_session_decisions.lock().unwrap_or_else(|e|e.into_inner());
+        let key=(com.to_string(),name.to_string());
+        let notify=*decisions.entry(key.clone()).or_insert_with(||{let inner=self.inner();!inner.intake_closed && inner.enabled.contains(com)});
         let mut next = stalls.clone();
         if active { next.insert(com.to_string()); } else { next.remove(com); }
         let data = sw_proto::pyjson::dumps(&PyValue::List(next.iter().map(|c| PyValue::from(c.as_str())).collect()), &sw_proto::pyjson::RPC_WIRE);
         self.platform.fs.atomic_write(&self.session_stalls_path, data.as_bytes(), Some(0o600)).map_err(pal_err)?;
         *stalls = next;
-        let inner = self.inner();
-        if !inner.intake_closed && inner.enabled.contains(com) {
+        decisions.remove(&key);
+        if notify {
             if let Some(matcher) = self.matcher.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 matcher.feed_session_event(com, name);
             }

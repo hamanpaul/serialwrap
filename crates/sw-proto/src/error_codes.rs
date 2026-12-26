@@ -205,15 +205,15 @@ pub enum ErrorCode {
     UnknownEventCmd,
     /// profile 名稱不存在
     UnknownProfile,
-    /// session 正在使用或另一重置已保留；拒絕重置
+    /// session 有命令、lease、human 使用或 tty 外部持有者；拒絕重置
     UsbResetBusy,
     /// authorized 切換失敗；不宣稱重置成功
     UsbResetFailed,
-    /// authorized 已切換，但 30 秒內受影響 session 尚未全部 READY
+    /// authorized 已切換，但 15 秒內未確認同 by-id 重新列舉或 TRANSPORT_STALL 未清除
     UsbResetNotRecovered,
     /// authorized 不可寫；未 release、未寫入、不提權
     UsbResetPermissionDenied,
-    /// 同一 USB 裝置有多個 session，未明確允許共同重置
+    /// 同一 USB 裝置有其他序列埠（含未綁定埠），未明確允許共同重置
     UsbResetShared,
     /// Windows、非 USB、sysfs 無法讀取或拓樸改變，無法安全解析 USB 裝置
     UsbResetUnavailable,
@@ -954,42 +954,42 @@ impl ErrorCode {
         },
         ErrorMeta {
             code: "USB_RESET_BUSY",
-            interfaces: &[Interface::Rpc],
+            interfaces: &[Interface::CliLocal],
             retryable: Retryable::No,
             reachable: true,
             status: Status::Implemented,
         },
         ErrorMeta {
             code: "USB_RESET_FAILED",
-            interfaces: &[Interface::Rpc],
+            interfaces: &[Interface::CliLocal],
             retryable: Retryable::No,
             reachable: true,
             status: Status::Implemented,
         },
         ErrorMeta {
             code: "USB_RESET_NOT_RECOVERED",
-            interfaces: &[Interface::Rpc],
+            interfaces: &[Interface::CliLocal],
             retryable: Retryable::No,
             reachable: true,
             status: Status::Implemented,
         },
         ErrorMeta {
             code: "USB_RESET_PERMISSION_DENIED",
-            interfaces: &[Interface::Rpc],
+            interfaces: &[Interface::CliLocal],
             retryable: Retryable::No,
             reachable: true,
             status: Status::Implemented,
         },
         ErrorMeta {
             code: "USB_RESET_SHARED",
-            interfaces: &[Interface::Rpc],
+            interfaces: &[Interface::CliLocal],
             retryable: Retryable::No,
             reachable: true,
             status: Status::Implemented,
         },
         ErrorMeta {
             code: "USB_RESET_UNAVAILABLE",
-            interfaces: &[Interface::Rpc],
+            interfaces: &[Interface::CliLocal],
             retryable: Retryable::No,
             reachable: true,
             status: Status::Implemented,

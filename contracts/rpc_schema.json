@@ -1370,12 +1370,37 @@
           "minimum": 0
         },
         "cooldown_ms": {
-          "type": "integer",
-          "minimum": 0
+          "anyOf": [
+            {
+              "type": "number",
+              "exclusiveMinimum": -1
+            },
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "pattern": "(?:^\\s*\\+?(?![0٠۰߀०০੦૦୦௦౦೦൦෦๐໐༠၀႐០᠐᥆᧐᪀᪐᭐᮰᱀᱐꘠꣐꤀꧐꧰꩐꯰０𐒠𐴰𑁦𑃰𑄶𑇐𑋰𑑐𑓐𑙐𑛀𑜰𑣠𑥐𑱐𑵐𑶠𑽐𖩠𖫀𖭐𝟎𝟘𝟢𝟬𝟶𞅀𞋰𞓰𞥐🯰_]*\\s*$)\\d(?:_?\\d)*\\s*$)|(?:^\\s*[+-]?[0٠۰߀०০੦૦୦௦౦೦൦෦๐໐༠၀႐០᠐᥆᧐᪀᪐᭐᮰᱀᱐꘠꣐꤀꧐꧰꩐꯰０𐒠𐴰𑁦𑃰𑄶𑇐𑋰𑑐𑓐𑙐𑛀𑜰𑣠𑥐𑱐𑵐𑶠𑽐𖩠𖫀𖭐𝟎𝟘𝟢𝟬𝟶𞅀𞋰𞓰𞥐🯰](?:_?[0٠۰߀०০੦૦୦௦౦೦൦෦๐໐༠၀႐០᠐᥆᧐᪀᪐᭐᮰᱀᱐꘠꣐꤀꧐꧰꩐꯰０𐒠𐴰𑁦𑃰𑄶𑇐𑋰𑑐𑓐𑙐𑛀𑜰𑣠𑥐𑱐𑵐𑶠𑽐𖩠𖫀𖭐𝟎𝟘𝟢𝟬𝟶𞅀𞋰𞓰𞥐🯰])*\\s*$)"
+            }
+          ],
+          "x-coercion": "int(value)；timeout_ms > 0，cooldown_ms >= 0；與 rule_set 共用案例"
         },
         "timeout_ms": {
-          "type": "integer",
-          "exclusiveMinimum": 0
+          "anyOf": [
+            {
+              "type": "number",
+              "minimum": 1
+            },
+            {
+              "type": "boolean",
+              "const": true
+            },
+            {
+              "type": "string",
+              "pattern": "^\\s*\\+?(?![0٠۰߀०০੦૦୦௦౦೦൦෦๐໐༠၀႐០᠐᥆᧐᪀᪐᭐᮰᱀᱐꘠꣐꤀꧐꧰꩐꯰０𐒠𐴰𑁦𑃰𑄶𑇐𑋰𑑐𑓐𑙐𑛀𑜰𑣠𑥐𑱐𑵐𑶠𑽐𖩠𖫀𖭐𝟎𝟘𝟢𝟬𝟶𞅀𞋰𞓰𞥐🯰_]*\\s*$)\\d(?:_?\\d)*\\s*$"
+            }
+          ],
+          "x-coercion": "int(value)；timeout_ms > 0，cooldown_ms >= 0；與 rule_set 共用案例"
         }
       },
       "required": [
@@ -8907,99 +8932,6 @@
       "selector_chain": null,
       "status": "EXISTING",
       "source": "sw_core/service.py:1045-1046 → wal.py:242-253"
-    },
-    "device.usb_reset": {
-      "params": {
-        "selector": {
-          "type": "string",
-          "default": ""
-        },
-        "force": {
-          "type": "boolean",
-          "default": false,
-          "x-coercion": "僅接受 JSON boolean；省略為 false，其他型別回 INVALID_ARGS"
-        }
-      },
-      "result": {
-        "type": "object",
-        "properties": {
-          "ok": {
-            "const": true
-          },
-          "busid": {
-            "type": "string"
-          },
-          "affected_sessions": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "recovered": {
-            "const": true
-          },
-          "sessions": {
-            "type": "array",
-            "items": {
-              "$ref": "#/$defs/SessionPublic"
-            }
-          }
-        },
-        "required": [
-          "ok",
-          "busid",
-          "affected_sessions",
-          "recovered",
-          "sessions"
-        ]
-      },
-      "errors": [
-        "INVALID_ARGS",
-        "SESSION_NOT_FOUND",
-        "USB_RESET_UNAVAILABLE",
-        "USB_RESET_PERMISSION_DENIED",
-        "USB_RESET_SHARED",
-        "USB_RESET_BUSY",
-        "SESSION_RECOVERING",
-        "USB_RESET_FAILED",
-        "USB_RESET_NOT_RECOVERED",
-        "DEVICE_NOT_PRESENT",
-        "DEVICE_STILL_HELD"
-      ],
-      "error_order": [
-        "INVALID_ARGS",
-        "SESSION_NOT_FOUND",
-        "USB_RESET_UNAVAILABLE",
-        "USB_RESET_PERMISSION_DENIED",
-        "USB_RESET_SHARED",
-        "USB_RESET_BUSY",
-        "SESSION_RECOVERING",
-        "USB_RESET_FAILED",
-        "USB_RESET_NOT_RECOVERED",
-        "DEVICE_NOT_PRESENT",
-        "DEVICE_STILL_HELD"
-      ],
-      "side_effects": [
-        {
-          "what": "明確命令才由 PAL 解析並預檢 USB authorized；保留／release 同 USB 全部 session，寫 0 再 1，等待重新列舉並 attach，最多等恢復 30 秒。權限不足零寫入、零 release，不提權。",
-          "when": "explicit_request_only",
-          "idempotent": false
-        }
-      ],
-      "retryable_readonly": false,
-      "blocking": true,
-      "long_timeout": true,
-      "selector_chain": "selector",
-      "status": "IMPLEMENTED",
-      "source": "crates/sw-daemon/src/service.rs → crates/sw-core/src/session_manager.rs::usb_reset → crates/sw-pal/src/device_source/usb_posix.rs",
-      "x-platforms": [
-        "posix"
-      ],
-      "x-notes": {
-        "windows": "USB_RESET_UNAVAILABLE；不做裝置重設",
-        "force": "READY、前景命令或 human 使用、同 USB 多個 session 需明確 force；未確認排空不重置",
-        "permission": "USB_RESET_PERMISSION_DENIED 附 error（確切 sudo 命令）與 exit_code=1；不自行執行 sudo"
-      }
     },
     "event.test": {
       "params": {
