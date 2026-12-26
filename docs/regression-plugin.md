@@ -206,7 +206,7 @@ Stage 0 行為變更（BC-02、BC-03、BC-04／SC-04、SC-35）的實機 case �
 
 | case id | family | 行為 | 實跑入口 | 狀態 |
 |---|---|---|---|---|
-| `f7-push-stop-midline-clean-restart` | F7 | echo-paced push 的半行中止後，DUT 輸入列恰收一組 Ctrl-U＋換行；throwaway daemon 重啟回 READY、self-test 通過，目的檔不存在且 push 暫存檔未增長、沒有額外 chunk | TestPilot（`allow_destructive: true`，以 `--case` 單獨執行）；Linux/WSL 接板 bench | BLOCKED-OWNER（尚待真板確認 shell 的 Ctrl-U 相容性與線路行收尾時間；PTY／in-process 測試只證明邏輯路徑） |
+| `f7-push-stop-midline-clean-restart` | F7 | echo-paced push 的半行中止後，DUT 輸入列恰收一組 Ctrl-U＋換行；throwaway daemon 重啟回 READY、self-test 通過，目的檔不存在且 push 暫存檔未增長、沒有額外 chunk | TestPilot（`allow_destructive: true`，以 `--case` 單獨執行）；Linux/WSL 接板 bench；容器假板也能跑（`scripts/docker/run-testpilot.sh --suite regression --case f7-push-stop-midline-clean-restart`） | BLOCKED-OWNER（尚待真板確認 shell 的 Ctrl-U 相容性與線路行收尾時間；PTY／in-process 測試只證明邏輯路徑）。板端停住回顯的做法：DUT 上的 watcher 在暫存檔每長出兩個 chunk 時凍結（SIGSTOP）互動 shell 3 秒，只用 busybox／POSIX sh 的工具；沒落在半行的一輪自動解凍重試（最多 6 輪）。不用 `stty -echo` 單獨關回顯，因為 busybox ash 的行編輯器自己回顯。略過時看 `f7-stop-midline-skip-diagnostics.json`（push 回覆、輪次標記、關回顯後是否仍在回顯、WAL chunk 數） |
 
 ### 需擁有者實跑的 F8 case（#257）
 
