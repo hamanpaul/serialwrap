@@ -650,17 +650,17 @@ Rust 0.5.3 新增 `session_event` 規則種類，第一版只支援精確名稱 
 
 同一次 STALL 只入列一次，三次重探、last_error 重寫、actor 重連或 daemon 重啟不重複。edge 狀態存於 events runtime 目錄的 `transport-stalls.json`，由 PAL 原子更新；收到 RX 的離開事件才清除。通知交付與 WARNING 各自去重：首次保存失敗時，actor 保留待送事件，由既有 tick 重試，成功確認後才移出待送佇列；恢復事件保持在先前 STALL 之後，不新增執行緒。停用期間也更新 edge，不補發停用期間的通知；佇列上限與 handler 停用、逾時語意沿用既有 Event Engine。`event list`／`event.rule_list` 保留新種類與格式；`serialwrap event test --selector COM0 --event transport_stall`／`event.test` 只預覽事件名稱及 selector 符合的規則 ID，不執行 handler、不更新計數與 edge，也不模擬 cooldown／profile gate。0.5.2 的 schema 不認識 `session_event`：`event add` 回 `INVALID_RULE_SCHEMA`，載入／reload 時跳過該檔並記錄規則錯誤，舊種類照常載入。
 
-`serialwrap device usb-reset --selector <COM> [--force]` 是 CLI 本程序的明確重置入口。daemon 只通知；`device.usb_reset` RPC、manager／actor 重置預約及 attach USB 身分記錄均已移除。CLI 以既有 `session.list`、`session.get_state` 取得 session 裝置與狀態，以 `health.status` 取得 daemon PID，PAL 負責所有 sysfs 與 `/proc` 存取。CLI 不接受 busid 或 sysfs 路徑參數，不從 selector 猜裝置。
+`serialwrap device usb-reset --selector <COM> [--force]` 是 CLI 本程序的明確重置入口。daemon 只通知；`device.usb_reset` RPC、manager／actor 重置預約及 attach USB 身分記錄均已移除。CLI 以既有 `session.list`、`session.get_state` 取得 session 裝置與狀態，以 `health.status` 取得 daemon PID，PAL 負責所有 sysfs 與 `/proc` 存取。CLI 不接受 busid 或 sysfs 路徑參數，不從 selector 猜裝置。只接受本機 Unix socket，PAL 核對核心提供的對端 PID 與 health PID 相同，且 PID／mount／user namespace 與 root／dev／sys 掛載身分一致；TCP（含 loopback、bench 轉送）與無法驗證者回 `USB_RESET_UNAVAILABLE`，即使 force 也零寫入，提示在 daemon 主機以本機 socket 執行。
 
-Linux PAL 從當下 by-id 連結解析 tty，再由嚴格 sysfs 拓樸取得最近 USB busid、列舉身分與同裝置的全部序列埠，核對 USB bus 連結。非 Linux、非 USB、by-id 不在、sysfs 不可讀或無法完整取得持有者資訊，皆明確失敗、非零結束。預檢與寫入由同一程序完成、不快取或跨程序傳遞；開啟既有 authorized（不建立、不截斷）後，寫入前最後再核對 by-id → tty → busid 與列舉身分；authorized inode 被替換亦拒絕。`--force` 不略過身分核對。
+Linux PAL 從當下 by-id 連結解析 tty，再由嚴格 sysfs 拓樸取得最近 USB busid、列舉身分與同裝置的全部序列埠，核對 USB bus 連結。非 Linux、非 USB、by-id 不在、sysfs 不可讀或無法完整取得持有者資訊，皆明確失敗、非零結束。預檢與寫入由同一程序完成、不快取或跨程序傳遞；開啟既有 authorized（不建立、不截斷）後，寫入前最後再核對 by-id → tty → busid 與列舉身分；authorized inode 被替換亦拒絕。`--force` 不略過身分核對。session 回報 attached tty 時，首次檢查與最後寫入前均以 inode／裝置號確認它與 by-id 指向同一裝置；矛盾或不可讀一律拒絕。
 
-下列任一成立時回 `USB_RESET_BUSY` 或 `USB_RESET_SHARED`、零寫入，除非操作者明確帶 `--force`：READY、有前景／背景命令、有 lease、human 正在使用主控 console、同一 USB 裝置有其他序列埠（含未綁定埠）、tty 被 daemon 以外的行程開啟。以當次狀態與當次 `/proc` 掃描判斷，不沿用 actor 的 holder 快照；主控 console 路徑也掃持有者，無人開啟的 internal primary 不算使用中。`affected_ports` 列出各埠及對應 session，重置會影響整個 USB 裝置，不只 selector 指定的埠。
+下列任一成立時回 `USB_RESET_BUSY` 或 `USB_RESET_SHARED`、零寫入，除非操作者明確帶 `--force`：READY／FLASHING、有前景／背景命令、有 lease、human 正在使用主控 console、同一 USB 裝置有其他序列埠（含未綁定埠）、tty 被 daemon 以外的行程開啟。holder 沿用 PAL 的 `same_tty` 以 inode／實體字元裝置號比對，不以路徑文字判斷，且 devpts 不只憑裝置號認定相同。以當次狀態與當次 `/proc` 掃描判斷，不沿用 actor 的 holder 快照；主控 console 路徑也掃持有者，無人開啟的 internal primary 不算使用中。`affected_ports` 列出各埠及對應 session，重置會影響整個 USB 裝置，不只 selector 指定的埠。
 
 權限不足回專用 `USB_RESET_PERMISSION_DENIED`、結束碼 1、零寫入，提示完整的 `sudo <目前 CLI 絕對路徑> --socket <目前使用 endpoint> device usb-reset --selector <COM>`；只有原命令帶 `--force` 才附上。不能確認 CLI 絕對路徑就明確失敗。命令不自動提權、不印直接寫 sysfs 的命令；使用者執行 sudo 時重新做全部檢查。
 
 寫入 authorized 0 再 1 後，最多等待 15 秒讓同一 by-id 重新出現；必須看到消失後出現或列舉身分改變，原本仍在的連結不算完成。再讀 session 狀態並回報 `reenumerated`、`session_state`、`last_error`；只有重新列舉完成、session 身分未變且 `TRANSPORT_STALL` 已清除才回 `ok:true,recovered:true`。否則回 `USB_RESET_NOT_RECOVERED`、非零結束與「已重置，session 尚未恢復」，附明確檢查／recover 下一步。不主動 release 或 attach、不重試重置；切換失敗回 `USB_RESET_FAILED`，可能已有部分寫入，不能宣稱恢復。
 
-通知是否入列於事件第一次收到時決定；持久化失敗後的重試沿用該決定，之後啟停不補發或漏發。observer 的交付回條走 actor 既有立即回饋佇列，不阻塞送回自己的信箱。`timeout_ms`、`cooldown_ms` 接受既有 `rule_set` 的整數轉換（含數字字串），由同一組案例核對 schema 與實作。`device`、`event` 群組 help 使用相同 Python 產生器的 `contracts/cli_help/rust_only`，Python 0.4.x golden 不變。
+每筆通知於 actor 首次排入時固定啟停決定，包含排在未保存 STALL 後方的恢復事件；持久化失敗後的重試沿用該決定，之後啟停不補發或漏發。observer 的交付回條走 actor 既有立即回饋佇列，不阻塞送回自己的信箱。`timeout_ms`、`cooldown_ms` 接受既有 `rule_set` 的整數轉換（含數字字串），由同一組案例核對 schema 與實作。`device`、`event` 群組 help 使用相同 Python 產生器的 `contracts/cli_help/rust_only`，Python 0.4.x golden 不變。
 
 實體 USB reset、真實拔插／重新列舉、sudo 權限差異與 Windows 實機驗收仍未執行，維持 BLOCKED-OWNER。本輪僅有暫存 sysfs／proc 與假 RPC 測試。最後核對到寫入之間（毫秒級）換板的競態為已知限制；不宣稱原子地排除所有使用中狀態變化。
 

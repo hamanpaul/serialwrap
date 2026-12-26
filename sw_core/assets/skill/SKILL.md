@@ -14,6 +14,7 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 - `serialwrap event list` 列出規則；`serialwrap event test --selector COM0 --event transport_stall` 只預覽名稱與 selector 符合的規則，不執行 handler。0.5.2 拒絕新增此種類，載入時跳過並記錄規則錯誤；降版前另存規則檔。
 - 通知保存失敗由既有 actor tick 重試，交付成功後才清除待送事件；不新增執行緒。
 - 只有操作者明確要求才執行 `serialwrap device usb-reset --selector COM0`。daemon 只通知，重置在 CLI 同一次程序內執行；PAL 由當下 by-id → tty → busid 核對 USB 身分，寫入前再核對一次，不使用 attach 快取。
+- 重置只接受本機 Unix socket；TCP／bench 轉送即使為 loopback 也拒絕，請在 daemon 主機執行。PAL 核對核心對端 PID、PID／mount／user namespace 及 root／dev／sys 掛載；attached tty 與 by-id 身分矛盾時，force 也不可略過。FLASHING 同 READY 須明確 force；holder 以 inode／裝置號比對，換路徑名稱仍會擋下。每筆通知在 actor 首次排入時固定啟停決定，恢復事件排在保存失敗的 STALL 後方也不例外。
 - READY、前景／背景命令、lease、正在使用的主控 human console、共用 USB 的其他埠（含未綁定埠）及外部 tty holder，須明確 `--force`；先檢查 `affected_ports` 的埠名與對應 session。holder 由當次 `/proc` 掃描取得，空的 internal primary 不算使用中；force 不略過 by-id／busid 身分核對。
 - 權限不足回 `USB_RESET_PERMISSION_DENIED`、結束碼 1，零寫入、不自行提權；只交給使用者完整的 `sudo <CLI 絕對路徑> --socket <目前 endpoint> device usb-reset --selector COM0`（原命令有 `--force` 才帶）。sudo 重新執行全部檢查，沒有直接寫 sysfs 的 shell 提示。
 - CLI 寫入後最多等 15 秒讓同一 by-id 重新列舉，再回報 `reenumerated`、`session_state`、`last_error`。只有 `TRANSPORT_STALL` 清除才說已恢復；否則回「已重置，session 尚未恢復」、`USB_RESET_NOT_RECOVERED`、非零結束及下一步。不主動 attach、不自動重置或重試。非 Linux（含 Windows）、非 USB、by-id 不在、sysfs 不可讀明確失敗。
