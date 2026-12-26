@@ -145,9 +145,9 @@ windows:
     COM20: 5020
 ```
 
-Ports must be integers from 1024 through 65535. Invalid entries, every entry sharing a duplicate port, and entries equal to the daemon RPC port are ignored with a WARNING and reported by `doctor`. Unconfigured devices keep random ports. TCP consoles bind only to `127.0.0.1`; Windows uses an exclusive bind; accepted sockets use zero linger, so disconnecting a console may send a TCP reset and discard unsent console output, allowing immediate port reuse on shutdown. If the requested port is occupied or reserved by the system, the session falls back to a random port and logs one WARNING. `session list` exposes `console_port_configured`, `console_port_fallback`, and `console_port_error` (null on success); `doctor` reports the failure reason and actual endpoint. Use `console_endpoint` as the connection address.
+Ports must be integers from 1024 through 65535. Invalid entries, every entry sharing a duplicate port, and entries equal to the daemon RPC port are ignored with a WARNING and reported by `doctor`. Unconfigured devices keep random ports. TCP consoles bind only to `127.0.0.1`; Windows uses an exclusive bind; accepted sockets use zero linger, so disconnecting a console may send a TCP reset and discard unsent console output, allowing immediate port reuse on shutdown. If the requested port is occupied or reserved by the system, the session falls back to a random port and logs one WARNING. `session list` exposes `console_port_configured`, `console_port_fallback`, and `console_port_error` (null on success); `doctor` reports the failure reason and actual endpoint. Use `console_endpoint` as the connection address. The diagnostic field `console_port_endpoint` reports the retained listener address even after device release, when `console_endpoint` is null. If both the configured and random binds fail, the diagnostic endpoint is null and the reason contains both failures; a later successful attach updates the diagnostics.
 
-The listener belongs to the session: reattach, clear, and template changes retain its port, including a fallback port. Existing clients keep their session ownership across clear; connections made during reattach belong to that same listener and cannot write to a retired bridge. Removing the session or stopping the daemon closes its listener. Changes to `config.yaml` require a daemon restart; `daemon reload` reads profiles only. Python 0.4.x is unchanged.
+The listener belongs to the session: reattach, clear, and template changes retain its port, including a fallback port. Existing clients keep their session ownership across clear; connections made during reattach belong to that same listener and cannot write to a retired bridge. Rebinding the session to a different device closes the old listener and all its clients before publishing the new binding, then applies the new device's port setting. Removing the session or stopping the daemon closes its listener. Changes to `config.yaml` require a daemon restart; `daemon reload` reads profiles only. Python 0.4.x is unchanged.
 
 ## Key concepts
 
@@ -411,9 +411,9 @@ windows:
     COM20: 5020
 ```
 
-port 必須是 1024～65535 的整數。格式錯誤、重複 port 的所有相關筆目、與 daemon RPC port 相同的筆目會被忽略，記 WARNING 並由 `doctor` 指出。未設定的裝置維持隨機 port。TCP console 只綁 `127.0.0.1`，Windows 採獨占綁定；已接受的 socket 使用零 linger，因此 console 關閉時可能送 TCP reset 並丟棄尚未送出的 console 輸出，讓停止後可立即重用埠。指定 port 被占用或系統保留時，該 session 退回隨機 port、只記一次 WARNING。`session list` 提供 `console_port_configured`、`console_port_fallback`、`console_port_error`（成功時為 null）；`doctor` 顯示失敗原因與實際端點。連線地址以 `console_endpoint` 為準。
+port 必須是 1024～65535 的整數。格式錯誤、重複 port 的所有相關筆目、與 daemon RPC port 相同的筆目會被忽略，記 WARNING 並由 `doctor` 指出。未設定的裝置維持隨機 port。TCP console 只綁 `127.0.0.1`，Windows 採獨占綁定；已接受的 socket 使用零 linger，因此 console 關閉時可能送 TCP reset 並丟棄尚未送出的 console 輸出，讓停止後可立即重用埠。指定 port 被占用或系統保留時，該 session 退回隨機 port、只記一次 WARNING。`session list` 提供 `console_port_configured`、`console_port_fallback`、`console_port_error`（成功時為 null）；`doctor` 顯示失敗原因與實際端點。連線地址以 `console_endpoint` 為準。診斷欄位 `console_port_endpoint` 在 device release 後仍提供保留的 listener 地址，此時 `console_endpoint` 維持 null。指定埠與隨機埠都綁不到時，診斷端點為 null，原因包含兩次失敗；後續 attach 成功才更新診斷。
 
-listener 屬於 session：重新 attach、clear、換 template 都保留原 port，退回的隨機 port 也保留。clear 前的連線仍屬原 session；重新 attach 期間的新連線也進同一個 listener，不能寫入已退休的 bridge。移除 session 或停止 daemon 才關閉 listener。修改 `config.yaml` 須重啟 daemon；`daemon reload` 只重讀 profiles。Python 0.4.x 不變。
+listener 屬於 session：重新 attach、clear、換 template 都保留原 port，退回的隨機 port 也保留。clear 前的連線仍屬原 session；重新 attach 期間的新連線也進同一個 listener，不能寫入已退休的 bridge。改綁不同裝置時，先關閉舊 listener 與全部 clients，再公開新綁定並依新裝置設定重建。移除 session 或停止 daemon 也會關閉 listener。修改 `config.yaml` 須重啟 daemon；`daemon reload` 只重讀 profiles。Python 0.4.x 不變。
 
 ## 關鍵概念
 

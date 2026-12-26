@@ -1270,10 +1270,10 @@ targets:
 
 | 規則 | 行為 |
 |---|---|
-| P1 | port 僅接受 1024～65535 的整數，不接受字串、布林或浮點數。格式錯誤、重複 port 的所有相關筆目、與實際 daemon RPC port 衝突的筆目不採用，各記 WARNING；doctor 逐筆指出。其他有效筆目繼續使用。 |
+| P1 | port 僅接受 1024～65535 的整數，不接受字串、布林或浮點數。格式錯誤、重複 port 的所有相關筆目、與實際 daemon RPC port 衝突的筆目不採用，各記 WARNING；doctor 與 daemon 共用 endpoint parser（包含大寫 TCP scheme），逐筆指出。其他有效筆目繼續使用。 |
 | P2 | 有效設定綁指定 port；未設定維持隨機 port。地址固定 127.0.0.1，不接受外部介面地址。 |
-| P3 | 指定 port 綁定失敗（含占用或系統保留）就退回隨機 port，每個 session listener 只記一次 WARNING。session.list 的 console_port_configured 為原設定整數、console_port_fallback 為是否退回、console_port_error 為失敗原因（成功時 null）；console_endpoint 為實際端點。doctor 的 console_ports 檢查失敗時列出原因與端點；拿不到 session 清單時不能宣稱綁定成功。 |
-| P4 | listener 由 session 持有，獨立於 bridge epoch。重新 attach、clear、換 template 沿用原 listener，包括 fallback port。clear 保留既有 TCP clients 的 session 歸屬；重新 attach 期間接入者使用同一 listener，UART 寫入仍受既有 epoch fence 保護。 |
+| P3 | 指定 port 綁定失敗（含占用或系統保留）就退回隨機 port，每個 session listener 只記一次 WARNING。session.list 的 console_port_configured 為原設定整數、console_port_fallback 為是否退回、console_port_error 為失敗原因（成功時 null）；console_port_endpoint 為 listener 實際端點，RELEASED 也保留（既有 console_endpoint 維持 null）；指定與隨機 bind 都失敗時仍保留三個診斷欄位，console_port_endpoint 為 null，原因包含兩次失敗，下次 attach 成功更新診斷。doctor 的 console_ports 檢查失敗時列出原因與端點，沒有端點時明示「尚無 listener」；拿不到 session 清單時不能宣稱綁定成功。 |
+| P4 | listener 由 session 持有，獨立於 bridge epoch。同裝置重新 attach、clear、換 template 沿用原 listener，包括 fallback port。異板改綁提交前先等待舊 listener 與全部 clients 關閉，再公開新裝置身分並依新裝置設定重建 listener。clear 保留既有 TCP clients 的 session 歸屬；重新 attach 期間接入者使用同一 listener，UART 寫入仍受既有 epoch fence 保護。 |
 | P5 | Windows 在 bind 前設定 SO_EXCLUSIVEADDRUSE，accepted socket 使用 SO_LINGER={1,0}，關閉以 TCP reset 避免等待狀態阻擋立即重綁（尚未送出的 console 輸出會丟棄）；POSIX 不啟用 SO_REUSEPORT，拒絕第二個 listener。 |
 | P6 | session actor 結束時停止並等待 hub 回收 listener；daemon 停止與移除 session 均釋放 port。 |
 
