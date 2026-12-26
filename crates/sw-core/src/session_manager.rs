@@ -146,7 +146,6 @@ const DETECT_PROBE: Duration = Duration::from_secs(3);
 /// 既有 attach op 取消後的等待上限（Python `bind_session` 的 `DRAIN_TIMEOUT_MS / 1000`，#26）。
 const ATTACH_OP_WAIT: Duration = Duration::from_millis(DRAIN_TIMEOUT_MS);
 /// manager thread 單次等待事件的上限（期間持有事件處理鎖）。
-const PUMP_POLL: Duration = Duration::from_millis(20);
 /// 偵測 PROBE 的 WAL com。
 const PROBE_COM: &str = "PROBE";
 
@@ -1177,6 +1176,7 @@ pub struct SessionManager {
     watcher_rx: Receiver<WatcherEvent>,
     note_rx: Receiver<ManagerNote>,
     pump_lock: Arc<Mutex<()>>,
+    pump_stop: Sender<()>,
     /// S2-PAR-wp510r：回收者與送達者背景執行緒（`shutdown` 第二階段停止並 join）。
     reaper: Mutex<Option<crate::custody::ReaperThread>>,
     deliverer: Mutex<Option<crate::custody::DelivererThread>>,
@@ -8912,12 +8912,14 @@ impl SessionManager {
             WeakSharedDeliverer(Arc::downgrade(&shared)),
         ));
         shared.bootstrap_sessions(&load.profiles);
+        let (pump_stop, pump_stopped) = crossbeam_channel::bounded(1);
         let mgr = Arc::new(SessionManager {
             shared: shared.clone(),
             watcher_tx,
             watcher_rx: watcher_rx.clone(),
             note_rx: note_rx.clone(),
             pump_lock: Arc::new(Mutex::new(())),
+            pump_stop,
             reaper: Mutex::new(Some(reaper_thread)),
             deliverer: Mutex::new(Some(deliverer_thread)),
             _console: console,
@@ -8935,11 +8937,13 @@ impl SessionManager {
             .spawn(move || {
                 #[cfg(feature = "test-fakes")]
                 let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
+                let missed = sw_pal::clock::MissedWakeCounter::default();
                 while !shared.closed.load(Ordering::SeqCst) {
                     // 只等「有事件可讀」，不在等待期間持鎖（std Mutex 非公平，持鎖等待會餓死同步呼叫端的 pump）。
                     let mut sel = crossbeam_channel::Select::new();
                     sel.recv(&watcher_rx);
                     sel.recv(&note_rx);
+                    sel.recv(&pump_stopped);
                     #[cfg(feature = "test-fakes")]
                     let settle_park = {
                         let (watcher, note) = (watcher_rx.clone(), note_rx.clone());
@@ -8949,21 +8953,23 @@ impl SessionManager {
                         )
                     };
                     #[cfg(feature = "test-fakes")]
-                    shared.clock.observe_idle_wait("session-manager", Some(PUMP_POLL));
-                    let ready = sel.ready_timeout(PUMP_POLL);
+                    shared.clock.observe_idle_wait("session-manager", sw_pal::clock::idle_safety_interval());
+                    let ready = match sw_pal::clock::idle_safety_interval() {
+                        Some(interval) => sel.ready_timeout(interval).ok(),
+                        None => Some(sel.ready()),
+                    };
                     #[cfg(feature = "test-fakes")]
                     drop(settle_park);
-                    if ready.is_err() {
-                        continue;
+                    if ready.is_none() {
+                        if let Some(count) = missed.record(!watcher_rx.is_empty() || !note_rx.is_empty()) {
+                            shared.warn(format!("session-manager 保底發現漏喚醒，累計 {count} 次"));
+                        }
                     }
-                    let handled = {
+                    if shared.closed.load(Ordering::SeqCst) { break; }
+                    {
                         let _guard = lock(&pump_lock);
                         drain_events(&shared, &watcher_rx, &note_rx)
                     };
-                    if !handled {
-                        // 事件已被同步呼叫端取走，或通道已斷線（manager 正在釋放）：短暫讓出。
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
                 }
             });
         mgr
@@ -12387,6 +12393,7 @@ fn drain_events(
 impl Drop for SessionManager {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
+        let _ = self.pump_stop.try_send(());
         self.stop_background_threads();
     }
 }

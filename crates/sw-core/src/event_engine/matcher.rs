@@ -21,8 +21,6 @@ use super::schema::{flags_from_string, Pattern, Rule, RuleError};
 
 /// `schema.REGEX_MATCH_INPUT_MAX`。
 const REGEX_MATCH_INPUT_MAX: usize = 4096;
-/// worker `queue.get(timeout=0.1)`。
-const WORKER_POLL: Duration = Duration::from_millis(100);
 /// `stop()` 的 `join(timeout=2.0)`。
 const STOP_JOIN: Duration = Duration::from_secs(2);
 
@@ -281,10 +279,11 @@ fn compile_all(rules: &[Arc<Rule>]) -> Result<HashMap<String, Arc<PatternMatcher
 
 impl Shared {
     fn run(self: &Arc<Self>) {
+        let missed = sw_pal::clock::MissedWakeCounter::default();
         while !self.stop.load(Ordering::Acquire) {
             let item = {
                 let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-                if q.is_empty() {
+                while q.is_empty() && !self.stop.load(Ordering::Acquire) {
                     // 測試決定性（二）：等工作時停放（佇列非空即待處理；佇列鎖被持有時保守視為待處理）。
                     #[cfg(feature = "test-fakes")]
                     let _settle = {
@@ -295,12 +294,20 @@ impl Shared {
                         )
                     };
                     #[cfg(feature = "test-fakes")]
-                    self.ctx.observe_idle_wait(Some(WORKER_POLL));
-                    q = self
-                        .ready
-                        .wait_timeout(q, WORKER_POLL)
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
+                    self.ctx.observe_idle_wait(sw_pal::clock::idle_safety_interval());
+                    q = match sw_pal::clock::idle_safety_interval() {
+                        None => self.ready.wait(q).unwrap_or_else(|e| e.into_inner()),
+                        Some(interval) => {
+                            let (next, timeout) = self.ready.wait_timeout(q, interval)
+                                .unwrap_or_else(|e| e.into_inner());
+                            if timeout.timed_out() {
+                                if let Some(count) = missed.record(!next.is_empty() || self.stop.load(Ordering::Acquire)) {
+                                    self.ctx.warn(&format!("event matcher 保底發現漏喚醒，累計 {count} 次"));
+                                }
+                            }
+                            next
+                        }
+                    };
                 }
                 q.pop_front()
             };
@@ -442,8 +449,12 @@ impl MatcherWorker {
     }
 
     pub fn stop(self) {
-        self.shared.stop.store(true, Ordering::Release);
-        self.shared.ready.notify_all();
+        {
+            // stop 條件與 wait 共用 queue 鎖，通知不能落在檢查條件與進入等待之間。
+            let _queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.stop.store(true, Ordering::Release);
+            self.shared.ready.notify_all();
+        }
         if self.done.recv_timeout(STOP_JOIN).is_err() {
             self.shared.ctx.warn(
                 "event-matcher thread did not exit within 2s; context may receive late callbacks",

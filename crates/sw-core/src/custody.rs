@@ -1293,6 +1293,9 @@ impl ReaperThread {
                 let _wake_guard = thread_wake;
                 let mut pending_receipts = 0usize;
                 let mut stopping = false;
+                let mut events_connected = true;
+                let no_events = crossbeam_channel::never();
+                let missed = sw_pal::clock::MissedWakeCounter::default();
                 loop {
                     #[cfg(feature = "test-fakes")]
                     thread_loop_iterations.fetch_add(1, Ordering::Relaxed);
@@ -1322,7 +1325,9 @@ impl ReaperThread {
                         }
                     }
                     #[cfg(feature = "test-fakes")]
-                    callback.observe_idle_wait(Some(Duration::from_millis(50)));
+                    callback.observe_idle_wait(sw_pal::clock::idle_safety_interval());
+                    let safety = sw_pal::clock::idle_safety_interval()
+                        .map(crossbeam_channel::after).unwrap_or_else(crossbeam_channel::never);
                     crossbeam_channel::select! {
                         recv(wake_rx) -> _ => {}
                         recv(reaper_cmd_rx) -> msg => {
@@ -1337,7 +1342,7 @@ impl ReaperThread {
                                 Err(_) => stopping = true,
                             }
                         }
-                        recv(reaper_event_rx.raw()) -> msg => {
+                        recv(if events_connected { reaper_event_rx.raw() } else { &no_events }) -> msg => {
                             match msg.map(|ev| *ev) {
                                 Ok(ControlEvent::DrainDataBarrier { expired, reply, .. }) => {
                                     // 不確認：設 expired=true 並立即丟棄 reply
@@ -1352,10 +1357,18 @@ impl ReaperThread {
                                     thread_active.store(false, Ordering::Release);
                                 }
                                 Ok(_) => {}
-                                Err(_) => stopping = true,
+                                Err(_) => { stopping = true; events_connected = false; }
                             }
                         }
-                        default(Duration::from_millis(50)) => {}
+                        recv(safety) -> _ => {
+                            if let Some(count) = missed.record(!reaper_cmd_rx.is_empty()
+                                || !reaper_event_rx.is_empty()
+                                || thread_stopped.load(Ordering::Acquire) && !stopping)
+                            {
+                                crate::daemon_log::line(crate::daemon_log::Level::Warning,
+                                    &format!("reaper 保底發現漏喚醒，累計 {count} 次"));
+                            }
+                        }
                     }
                 }
                 #[cfg(feature = "test-fakes")]

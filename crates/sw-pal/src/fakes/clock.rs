@@ -205,6 +205,10 @@ impl FakeClock {
 }
 
 impl Clock for FakeClock {
+    fn subscribe_changes(&self) -> crossbeam_channel::Receiver<()> {
+        self.subscribe()
+    }
+
     fn observe_idle_wait(&self, name: &'static str, timeout: Option<Duration>) {
         let mut state = self.idle_waits.lock().unwrap();
         state.0.insert(name, timeout);
@@ -327,7 +331,7 @@ impl Clock for FakeClock {
                 self.advance_now(step);
             }
         }
-        let advanced = self.subscribe();
+        let advanced = self.subscribe_changes();
         loop {
             let now = self.mono_ns();
             if now >= deadline_ns {

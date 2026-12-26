@@ -476,6 +476,11 @@ pub trait Clock: Send + Sync {
     #[cfg(feature = "test-fakes")]
     fn observe_idle_wait(&self, _name: &'static str, _timeout: Option<Duration>) {}
 
+    /// 時鐘離散前進的廣播通知；先訂閱、再檢查期限，避免檢查與等待之間漏喚醒。
+    /// 正式時鐘自然流動、不發此通知；替身每次 advance 都通知所有訂閱者（可合併尚未消費的通知）。
+    fn subscribe_changes(&self) -> crossbeam_channel::Receiver<()> {
+        crossbeam_channel::never()
+    }
     fn mono_ns(&self) -> u64;
     fn sleep(&self, d: Duration);
     /// 等到單調時鐘期限或取消；回 `true` 表示期限已到，`false` 表示取消。
@@ -485,6 +490,7 @@ pub trait Clock: Send + Sync {
         deadline_ns: u64,
         cancel: &crossbeam_channel::Receiver<()>,
     ) -> bool {
+        let changed = self.subscribe_changes();
         loop {
             let now = self.mono_ns();
             if now >= deadline_ns {
@@ -494,6 +500,7 @@ pub trait Clock: Send + Sync {
             let remaining = Duration::from_nanos(deadline_ns - now);
             crossbeam_channel::select! {
                 recv(cancel) -> _ => return false,
+                recv(changed) -> _ => {},
                 recv(crossbeam_channel::after(remaining)) -> _ => {}
             }
         }
