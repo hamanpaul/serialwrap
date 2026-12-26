@@ -15,7 +15,9 @@ struct Data {
     keys: HashMap<String, Vec<String>>,
     values: HashMap<(String, String), String>,
     usb_reads: usize,
-    denied: bool,
+    pnp_denied: bool,
+    usb_denied: bool,
+    pnp_reads: usize,
     present: HashSet<String>,
 }
 #[derive(Clone, Default)]
@@ -62,8 +64,9 @@ fn u3_u4_present_instance_wins_over_historical_com_conflict() {
 }
 impl RegistryView for Registry {
     fn present_instances(&self) -> PalResult<Vec<String>> {
-        let d = self.0.lock().unwrap();
-        if d.denied { return Err(PalError::plain(PalErrorKind::PermissionDenied, "PnP denied")); }
+        let mut d = self.0.lock().unwrap();
+        d.pnp_reads += 1;
+        if d.pnp_denied { return Err(PalError::plain(PalErrorKind::PermissionDenied, "PnP denied")); }
         Ok(d.present.iter().cloned().collect())
     }
     fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
@@ -73,7 +76,7 @@ impl RegistryView for Registry {
         let mut d = self.0.lock().unwrap();
         if key == format!("{ENUM}\\USB") || key == format!("{ENUM}\\FTDIBUS") {
             d.usb_reads += 1;
-            if d.denied { return Err(PalError::plain(PalErrorKind::PermissionDenied, "denied")); }
+            if d.usb_denied { return Err(PalError::plain(PalErrorKind::PermissionDenied, "denied")); }
         }
         Ok(d.keys.get(key).cloned().unwrap_or_default())
     }
@@ -129,12 +132,12 @@ fn u4_unreadable_or_non_usb_is_kept_u5_identity_is_optional_u6_no_rules() {
     let reg = Registry::default();
     reg.device("USB", "VID_10C4&PID_EA60", "ABC", "COM20");
     reg.ports(&["COM20", "COM21"]);
-    let mut src = source(&reg, vec![]);
+    let mut src = source(&reg, vec![rule(None, Some("OTHER"), None)]);
     let rows = src.scan().unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].1.usb.as_ref().unwrap().instance, "USB\\VID_10C4&PID_EA60\\ABC");
     assert!(rows[1].1.usb.is_none());
-    reg.0.lock().unwrap().denied = true;
+    reg.0.lock().unwrap().pnp_denied = true;
     let mut src = source(&reg, vec![rule(Some("10c4:ea60"), None, None)]);
     assert_eq!(src.scan().unwrap().len(), 2);
 }
@@ -215,4 +218,106 @@ fn u2_usb_lookup_only_returns_com_port_names() {
     let ids = read_usb_identities(&reg);
     assert_eq!(ids.len(), 1, "U2 只反查 COM，不混入其他 USB 裝置的 PortName");
     assert_eq!(ids["COM20"].serial.as_deref(), Some("valid"));
+}
+
+
+/// U8：COM 號從未消失，A 與 B 的在場 instance 才是快取失效依據。
+#[test]
+fn u8_same_com_excluded_to_allowed() {
+    assert_same_com_replacement("A");
+}
+
+#[test]
+fn u8_same_com_allowed_to_excluded() {
+    assert_same_com_replacement("B");
+}
+
+fn assert_same_com_replacement(excluded: &str) {
+    {
+        let reg = Registry::default();
+        reg.device("USB", "VID_10C4&PID_EA60", "A", "COM20");
+        reg.ports(&["COM20"]);
+        let mut src = source(&reg, vec![rule(None, Some(excluded), None)]);
+        let first = src.scan().unwrap();
+        assert_eq!(first.is_empty(), excluded == "A");
+        reg.0.lock().unwrap().present.clear();
+        reg.device("USB", "VID_10C4&PID_EA60", "B", "COM20");
+        let next = src.scan().unwrap();
+        assert_eq!(next.is_empty(), excluded == "B", "同號換板必須套用 B 的規則");
+        if excluded == "A" {
+            assert_eq!(next[0].1.usb.as_ref().unwrap().serial.as_deref(), Some("B"));
+        }
+        assert_eq!(reg.0.lock().unwrap().pnp_reads, 2, "每輪恰好一次 PnP 清單");
+    }
+}
+
+#[test]
+fn u8_same_presence_reuses_tree_but_queries_pnp_once_per_scan() {
+    let reg = Registry::default();
+    reg.device("USB", "VID_10C4&PID_EA60", "A", "COM20");
+    reg.ports(&["COM20", "COM21"]); // 未知身分也應快取。
+    let mut src = source(&reg, vec![rule(None, Some("A"), None)]);
+    assert_eq!(src.scan().unwrap()[0].0, "COM21");
+    let reads = reg.0.lock().unwrap().usb_reads;
+    assert!(reads > 0);
+    for _ in 0..3 {
+        assert_eq!(src.scan().unwrap()[0].0, "COM21");
+    }
+    let d = reg.0.lock().unwrap();
+    assert_eq!(d.pnp_reads, 4);
+    assert_eq!(d.usb_reads, reads, "清單相同不可重新掃 USB 樹");
+}
+
+#[test]
+fn u6_u8_no_rules_performs_zero_usb_or_pnp_queries() {
+    let reg = Registry::default();
+    reg.device("USB", "VID_10C4&PID_EA60", "A", "COM20");
+    reg.ports(&["COM20"]);
+    let mut src = source(&reg, vec![]);
+    for _ in 0..2 {
+        let rows = src.scan().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].1.usb.is_none());
+    }
+    let d = reg.0.lock().unwrap();
+    assert_eq!(d.pnp_reads, 0);
+    assert_eq!(d.usb_reads, 0);
+}
+
+/// U4：兩種錯誤分開驗證，USB 拒讀案例必須確實走過 USB 樹。
+#[test]
+fn u4_pnp_failure_and_usb_tree_denial_keep_unknown_com() {
+    for pnp_denied in [true, false] {
+        let reg = Registry::default();
+        reg.device("USB", "VID_10C4&PID_EA60", "A", "COM20");
+        reg.ports(&["COM20"]);
+        {
+            let mut d = reg.0.lock().unwrap();
+            d.pnp_denied = pnp_denied;
+            d.usb_denied = !pnp_denied;
+        }
+        let rows = source(&reg, vec![rule(None, Some("A"), None)]).scan().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "COM20");
+        assert!(rows[0].1.usb.is_none());
+        let d = reg.0.lock().unwrap();
+        assert_eq!(d.pnp_reads, 1);
+        assert_eq!(d.usb_reads > 0, !pnp_denied);
+    }
+}
+
+#[test]
+fn u4_u8_failed_presence_discards_warm_identity_and_recovers() {
+    let reg = Registry::default();
+    reg.device("USB", "VID_10C4&PID_EA60", "A", "COM20");
+    reg.ports(&["COM20"]);
+    let mut src = source(&reg, vec![rule(None, Some("A"), None)]);
+    assert!(src.scan().unwrap().is_empty());
+    reg.0.lock().unwrap().pnp_denied = true;
+    let rows = src.scan().unwrap();
+    assert_eq!(rows.len(), 1, "PnP 失敗不可沿用舊板身分誤排");
+    assert!(rows[0].1.usb.is_none());
+    reg.0.lock().unwrap().pnp_denied = false;
+    assert!(src.scan().unwrap().is_empty());
+    assert_eq!(reg.0.lock().unwrap().pnp_reads, 3);
 }

@@ -59,3 +59,11 @@ def test_u7_judge_rejects_reversed_handoff_order(heading, before, after):
     section = text[start:end].replace(before, "__BEFORE__").replace(after, before).replace("__BEFORE__", after)
     with pytest.raises(AssertionError):
         assert_handoff(text[:start] + section + text[end:])
+
+
+
+def test_u8_spec_requires_presence_refresh_instead_of_pending_ruling():
+    text = (Path(__file__).resolve().parents[1] / "docs/serialwrap-spec.md").read_text(encoding="utf-8")
+    section = text[text.index("## Windows USB 排除與 WSL 交接"): ]
+    assert "待裁決的規格缺口：同號 COM" not in section
+    assert "每次掃描" in section and "PnP" in section and "U8" in section

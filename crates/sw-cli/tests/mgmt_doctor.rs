@@ -1589,7 +1589,7 @@ fn i322_u6_doctor_excludes_both_serial_console_ports() {
     let doc = json(&out);
     let check = find_check(&doc, "devices");
     assert_eq!(list(check, "usb_unknown"), &[PyValue::from("COM20")]);
-    assert_eq!(s(check, "detail"), "1（COM20）；排除 2（藍牙/exclude_coms）");
+    assert_eq!(s(check, "detail"), "1（COM20）；排除 2（藍牙/exclude_coms/serial_console）");
 }
 
 /// issue 322 U1：格式錯的排除項必須由 doctor 指出，不能無聲忽略。
