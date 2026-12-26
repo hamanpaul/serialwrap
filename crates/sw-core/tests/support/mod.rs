@@ -1696,7 +1696,8 @@ pub struct ActorRig {
     current_tx: Arc<Mutex<Option<TxWriterHandle>>>,
     wal: Arc<WalWriter>,
     wfs: Arc<FakeWalFs>,
-    reg: Arc<CommandRegistry>,
+    /// 供案例以完成事件同步，避免輪詢命令狀態。
+    pub reg: Arc<CommandRegistry>,
     stderr: Arc<Mutex<Vec<String>>>,
     files: Arc<Mutex<BTreeMap<String, String>>>,
     drain_pause: Arc<Mutex<Option<DrainPauseState>>>,
@@ -3200,7 +3201,7 @@ impl ConsoleTransportFactory for RigConsole {
 }
 
 /// 只用於 drop 的 reader／writer（`CloseToken::close` 需要實體；真正的 reader／writer 已由外層先行 drop）。
-struct NoopReader;
+pub struct NoopReader;
 
 impl SerialReader for NoopReader {
     fn read(
@@ -3212,7 +3213,7 @@ impl SerialReader for NoopReader {
     }
 }
 
-struct NoopWriter;
+pub struct NoopWriter;
 
 impl SerialWriter for NoopWriter {
     fn write_gated(
@@ -3393,6 +3394,14 @@ impl RigSerial {
             .unwrap_or(0)
     }
 
+    /// 等開埠進入事件；實時期限只用於測試失敗保護，不推進產品時鐘。
+    pub fn wait_open_attempts(&self, real_path: &str, count: usize, timeout: Duration) {
+        let gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        let (_guard, elapsed) = self.gate_cv.wait_timeout_while(gates, timeout,
+            |_| self.open_attempts(real_path) < count).unwrap_or_else(|e| e.into_inner());
+        assert!(!elapsed.timed_out(), "等待開埠進入事件逾時");
+    }
+
     /// 依序注入該路徑後續開埠結果；用盡後回到 FakeSerialBackend。
     pub fn fail_next_open(&self, real_path: &str, error: OpenError) {
         self.next_open_errors
@@ -3440,6 +3449,7 @@ impl SerialBackend for RigSerial {
             .or_insert(0) += 1;
         {
             let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+            self.gate_cv.notify_all();
             while gates.contains(&key) {
                 // T3：測試刻意擋住開埠；`release_open` 推進世代之前不計入靜止。
                 let seen = self.gate_gen.load(Ordering::SeqCst);

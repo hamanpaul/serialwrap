@@ -956,6 +956,12 @@ impl LineQuietTestMode {
 
 /// manager 與各 executor／worker 共用的依賴與狀態。
 struct Shared {
+    /// 單元測試專用：不耗盡主機資源即可注入關閉工作者建立失敗。
+    #[cfg(all(test, feature = "test-fakes"))]
+    reject_custody_closer: AtomicBool,
+    /// 單元測試專用：固定在 open 已認領、adopt 尚未提交的交錯點。
+    #[cfg(all(test, feature = "test-fakes"))]
+    open_before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 在途的背景工作數：開埠／持久化工作者已受理、尚未執行完的工作，以及已建立、尚未結束的 attach worker 執行緒。工作
     /// 送出最後一個事件（`BridgeOpened`、`StateCommitted`、收尾後的重新 attach）之後才減一；測試台以它判定靜止。
     background_jobs: Arc<AtomicUsize>,
@@ -2103,7 +2109,7 @@ impl Shared {
         let key = by_id.clone();
         let slot = Arc::new(Mutex::new(Some((parts, notify))));
         let thread_slot = Arc::clone(&slot);
-        let spawned = std::thread::Builder::new()
+        let spawn = || std::thread::Builder::new()
             .name(format!("serialwrap-custody-close-{by_id}"))
             .spawn(move || {
                 // 建構者可能仍在持鎖撤銷預留：越過這個屏障後才碰 UART。
@@ -2113,6 +2119,14 @@ impl Shared {
                     shared.finish_custody_close(&key, token, parts.close(), notify);
                 }
             });
+        #[cfg(all(test, feature = "test-fakes"))]
+        let spawned = if self.reject_custody_closer.swap(false, Ordering::SeqCst) {
+            Err(std::io::Error::other("測試拒絕建立關閉工作者"))
+        } else {
+            spawn()
+        };
+        #[cfg(not(all(test, feature = "test-fakes")))]
+        let spawned = spawn();
         if let Err(error) = spawned {
             let work = lock(&slot).take();
             if let Some((parts, notify)) = work {
@@ -7070,6 +7084,13 @@ impl OpenCtx {
             ));
         }
         let epoch = self.shared.epochs.next();
+        #[cfg(all(test, feature = "test-fakes"))]
+        {
+            let hook = lock(&self.shared.open_before_commit).take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if let Some(token) = handle_custody {
             // adopt 提交點（manager 鎖內，設計 §3.1.4 W3 → W3′）：紀錄已有取消（release、bind、shutdown、改指）就轉 Closing、
             // 關閉而不接手（不啟動 IoWorker、零 TX），關閉終態另以 `CustodyTerminal` 回報；否則提交（`Bridged`），之後的
@@ -8906,6 +8927,10 @@ impl SessionManager {
             placeholder_retire_pre_commit_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             placeholder_retire_post_persist_hook: Mutex::new(None),
+            #[cfg(all(test, feature = "test-fakes"))]
+            reject_custody_closer: AtomicBool::new(false),
+            #[cfg(all(test, feature = "test-fakes"))]
+            open_before_commit: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             alias_pre_lock_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -12612,3 +12637,7 @@ mod shutdown_line_settle_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "../tests/coverage/session_manager.rs"]
+mod coverage_tests;

@@ -1,5 +1,8 @@
 //! Stage 2 承接：daemon 核心狀態機、I/O 協調與 Python 相容行為。
 
+#[cfg(all(test, feature = "test-fakes"))]
+extern crate self as sw_core;
+
 /// `Clock::mono_ns()` 的單位（納秒）。
 pub type Mono = u64;
 
@@ -50,3 +53,11 @@ pub mod transport_stall;
 pub mod tx_writer;
 pub mod uart_bridge;
 pub mod wal;
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "../tests/coverage/auxiliary.rs"]
+mod coverage_auxiliary;
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "../tests/coverage/command_runner.rs"]
+mod coverage_command_runner;

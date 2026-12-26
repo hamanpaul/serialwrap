@@ -1,0 +1,2380 @@
+//! 用既有 ManagerRig 的 PAL 替身驗證交接拒絕、關閉回條與晚到作業；不開啟主機裝置。
+#[path = "../support/mod.rs"]
+mod support;
+
+use super::*;
+use crate::custody::{CustodyOwner, CustodyPhase, CustodyTaker, TerminalHandle};
+use crate::human_console::human_tx::HumanTxTag;
+use crate::mailbox::CustodyClaimOutcome;
+use support::{ManagerRig, SHELL_PROFILE};
+use sw_pal::traits::HolderReport;
+
+const BY: &str = "/s/by-id/usb-A";
+const REAL: &str = "/fake/coverage-uart";
+const WAIT: Duration = Duration::from_secs(30);
+
+fn publish_device(m: &ManagerRig) {
+    lock(&m.mgr.shared.inner).devices.insert(
+        BY.into(),
+        DeviceInfo {
+            by_id: BY.into(),
+            real_path: REAL.into(),
+            aliases: vec![],
+        },
+    );
+}
+
+fn register_open(m: &ManagerRig, ctx: &OpenCtx) -> u64 {
+    lock(&m.mgr.shared.inner)
+        .custody
+        .register(
+            BY,
+            REAL,
+            CustodyOwner::Session {
+                actor: ctx.actor_id,
+            },
+            CustodyTaker::OpenJob {
+                actor: ctx.actor_id,
+            },
+        )
+        .unwrap()
+}
+
+fn serial_cfg() -> SerialConfig {
+    SerialConfig::from_uart_profile(115200, 8, "N", 1, "none", false)
+}
+
+#[test]
+fn fresh_open_denial_settles_no_handle_and_preserves_failure() {
+    for cause in ["stopping", "unconfirmed", "holder", "open"] {
+        let m = rig();
+        let (ctx, mailbox) = context(&m);
+        let token = register_open(&m, &ctx);
+        match cause {
+            "stopping" => lock(&ctx.shared.inner).stopping = true,
+            "unconfirmed" => ctx.shared.unconfirmed_closes.insert(BY),
+            "holder" => m.serial.set_probe_holders(
+                REAL,
+                HolderReport {
+                    pids: vec![71],
+                    holder_unknown: false,
+                    status: sw_pal::HolderScanStatus::Ok,
+                },
+            ),
+            "open" => m.serial.fail_next_open(
+                REAL,
+                OpenError::Other(PalError::plain(PalErrorKind::Io, "open refused")),
+            ),
+            _ => unreachable!(),
+        }
+        let result = ctx.open_bridge_with(
+            DevicePath(REAL.into()),
+            serial_cfg(),
+            true,
+            None,
+            None,
+            &mailbox.control_sender(),
+            None,
+            Some(token),
+        );
+        match (cause, result) {
+            ("stopping", Err(OpenFailure::Other(e))) => assert_eq!(e.py_message, "daemon stopping"),
+            ("unconfirmed", Err(OpenFailure::CloseBlocked)) => {}
+            ("holder", Err(OpenFailure::Held(report))) => assert_eq!(report.pids, [71]),
+            ("open", Err(OpenFailure::Other(e))) => assert_eq!(e.py_message, "open refused"),
+            _ => panic!("拒絕原因必須保留"),
+        }
+        assert!(matches!(
+            lock(&ctx.shared.inner).custody.terminals[&token].handle,
+            TerminalHandle::NoHandle
+        ));
+        assert_eq!(m.serial.open_attempts(REAL), usize::from(cause == "open"));
+        assert_eq!(m.device(REAL).close_count(), 0);
+        assert!(m.device(REAL).take_tx().is_empty());
+        lock(&ctx.shared.inner).stopping = false;
+    }
+}
+
+#[test]
+fn mismatched_preopened_close_failure_prevents_new_open() {
+    let m = rig();
+    let (ctx, mailbox) = context(&m);
+    let p = pre(&m);
+    m.device(REAL)
+        .fail_close(PalError::plain(PalErrorKind::Io, "close refused"));
+    let result = ctx.open_bridge_with(
+        DevicePath("/fake/new-uart".into()),
+        serial_cfg(),
+        true,
+        None,
+        None,
+        &mailbox.control_sender(),
+        Some(p),
+        None,
+    );
+    assert!(matches!(result, Err(OpenFailure::CloseUnconfirmed(ref e))
+        if matches!(**e, OpenFailure::Other(ref error) if error.py_message == "預開 UART handle 未確認關閉")));
+    assert_eq!(m.serial.open_attempts("/fake/new-uart"), 0);
+    assert_eq!(m.device(REAL).close_count(), 1);
+    assert!(ctx.shared.unconfirmed_closes.contains(BY));
+    assert!(m.device(REAL).take_tx().is_empty());
+}
+
+#[test]
+fn open_return_rechecks_stop_unconfirmed_and_cancelled_custody() {
+    for cause in ["stopping", "unconfirmed", "cancel", "cancel-close-fails"] {
+        let m = rig();
+        let (ctx, mailbox) = context(&m);
+        publish_device(&m);
+        let token = cause.starts_with("cancel").then(|| register_open(&m, &ctx));
+        m.serial.block_open(REAL);
+        if cause.ends_with("fails") {
+            m.device(REAL)
+                .fail_close(PalError::plain(PalErrorKind::Io, "close refused"));
+        }
+        // 事件閘門把交錯固定在 open 進入之後、返回之前，不用 sleep。
+        std::thread::scope(|scope| {
+            struct ReleaseGate<'a>(&'a support::RigSerial);
+            impl Drop for ReleaseGate<'_> {
+                fn drop(&mut self) {
+                    self.0.release_open(REAL);
+                }
+            }
+            let sender = mailbox.control_sender();
+            let ctx_ref = &ctx;
+            let opened = scope.spawn(move || {
+                ctx_ref.open_bridge_with(
+                    DevicePath(REAL.into()),
+                    serial_cfg(),
+                    false,
+                    None,
+                    None,
+                    &sender,
+                    None,
+                    token,
+                )
+            });
+            let _release = ReleaseGate(&m.serial);
+            m.serial.wait_open_attempts(REAL, 1, WAIT);
+            match cause {
+                "stopping" => lock(&ctx.shared.inner).stopping = true,
+                "unconfirmed" => ctx.shared.unconfirmed_closes.insert(BY),
+                _ => {
+                    lock(&ctx.shared.inner)
+                        .custody
+                        .custody
+                        .get_mut(BY)
+                        .unwrap()
+                        .cancel = Some(crate::custody::CustodyCancel::Release)
+                }
+            }
+            m.serial.release_open(REAL);
+            match (cause, opened.join().unwrap()) {
+                ("stopping", Err(OpenFailure::Other(e))) => {
+                    assert_eq!(e.py_message, "daemon stopping")
+                }
+                ("unconfirmed", Err(OpenFailure::CloseBlocked))
+                | ("cancel", Err(OpenFailure::Cancelled)) => {}
+                ("cancel-close-fails", Err(OpenFailure::CloseUnconfirmed(e))) => {
+                    assert!(matches!(*e, OpenFailure::Cancelled))
+                }
+                _ => panic!("開埠期間取消必須收回 handle"),
+            }
+        });
+        assert_eq!(m.device(REAL).close_count(), 1);
+        assert!(m.device(REAL).take_tx().is_empty());
+        if let Some(token) = token {
+            let inner = lock(&ctx.shared.inner);
+            assert!(matches!(
+                inner.custody.terminals[&token].handle,
+                TerminalHandle::Closed | TerminalHandle::Failed { .. }
+            ));
+        }
+        lock(&ctx.shared.inner).stopping = false;
+    }
+}
+
+#[test]
+fn custody_taken_slot_rejects_changed_path_and_keeps_close_receipt() {
+    for fails in [false, true] {
+        let m = rig();
+        let (ctx, mailbox) = context(&m);
+        let p = pre(&m);
+        let token = register_open(&m, &ctx);
+        lock(&ctx.shared.inner)
+            .custody
+            .custody
+            .get_mut(BY)
+            .unwrap()
+            .phase = CustodyPhase::Taken {
+            taker: CustodyTaker::OpenJob {
+                actor: ctx.actor_id,
+            },
+        };
+        *lock(&ctx.io.preopened) = Some(Preopened::claimed(REAL.into(), p.parts, token));
+        if fails {
+            m.device(REAL)
+                .fail_close(PalError::plain(PalErrorKind::Io, "close refused"));
+        }
+        let result = ctx.open_bridge_custody(
+            token,
+            DevicePath("/fake/new-uart".into()),
+            serial_cfg(),
+            None,
+            None,
+            &mailbox.control_sender(),
+        );
+        if fails {
+            assert!(matches!(result, Err(OpenFailure::CloseUnconfirmed(_))));
+        } else {
+            assert!(matches!(result, Err(OpenFailure::Cancelled)));
+        }
+        assert!(lock(&ctx.io.preopened).is_none());
+        assert_eq!(m.device(REAL).close_count(), 1);
+        assert_eq!(m.serial.open_attempts("/fake/new-uart"), 0);
+        assert!(m.device(REAL).take_tx().is_empty());
+        assert_eq!(ctx.shared.unconfirmed_closes.contains(BY), fails);
+    }
+}
+
+#[test]
+fn executor_binding_reply_persistence_and_console_barrier_keep_their_payloads() {
+    let m = rig();
+    let (mut exec, mailbox) = executor(&m);
+    let (tx, events) = crate::mailbox::control_channel(32);
+    exec.execute(
+        Effect::PublishBinding {
+            by_id: "/fake/rebound".into(),
+            bind_gen: 17,
+        },
+        &tx,
+        &tx,
+    );
+    {
+        let inner = lock(&exec.shared.inner);
+        let e = &inner.sessions["t:COM0"];
+        assert_eq!(e.binding_generation, 17);
+        assert_eq!(e.profile.device_by_id, "/fake/rebound");
+        assert_eq!(lock(&e.io.profile).device_by_id, "/fake/rebound");
+    }
+    let (reply, received) = crossbeam_channel::bounded(1);
+    exec.execute(
+        Effect::Reply(reply, Ok(pydict! { "ok" => false, "marker" => "原回應" })),
+        &tx,
+        &tx,
+    );
+    assert_eq!(
+        received.recv_timeout(WAIT).unwrap().unwrap(),
+        pydict! { "ok" => false, "marker" => "原回應" }
+    );
+    // 用斷線的本案例 queue 模擬拒收，避免依賴 OS thread 建立失敗。
+    let (dead_tx, dead_rx) = crossbeam_channel::unbounded();
+    drop(dead_rx);
+    exec.persist_jobs.tx = Some(dead_tx);
+    exec.execute(
+        Effect::Persist {
+            commit_id: 93,
+            delta: StateDelta::Binding {
+                sid: "t:COM0".into(),
+                by_id: Some("/fake/rebound".into()),
+            },
+        },
+        &tx,
+        &tx,
+    );
+    let ControlEvent::StateCommitted { commit_id, result } = events.recv_timeout(WAIT).unwrap()
+    else {
+        panic!("提交回條")
+    };
+    assert_eq!(commit_id, 93);
+    assert_eq!(result.unwrap_err().py_message, "持久化工作者無法受理");
+    assert_eq!(
+        exec.shared.model_snapshot().bindings["t:COM0"],
+        "/fake/rebound"
+    );
+    exec.execute(Effect::ConsoleInputBarrier { token: 81 }, &tx, &tx);
+    let data = mailbox.data_receiver_for_test().recv_timeout(WAIT).unwrap();
+    assert!(
+        matches!(data, DataEvent::ConsoleInputBarrier { token: 81, dropped } if dropped.is_empty())
+    );
+    exec.execute(Effect::Warn("可觀察警告".into()), &tx, &tx);
+    assert!(m.warnings().iter().any(|line| line == "可觀察警告"));
+}
+
+#[test]
+fn bind_validation_and_placeholder_return_before_side_effects() {
+    let m = rig();
+    let mut requested = None;
+    assert_eq!(
+        m.mgr.bind_with("COM0", "  ", &mut requested).unwrap(),
+        pydict! { "ok" => false, "error_code" => "INVALID_ARGS" }
+    );
+    assert_eq!(
+        m.mgr.bind_with("missing", BY, &mut requested).unwrap(),
+        pydict! { "ok" => false, "error_code" => "SESSION_NOT_FOUND", "selector" => "missing" }
+    );
+    lock(&m.mgr.shared.inner)
+        .sessions
+        .get_mut("t:COM0")
+        .unwrap()
+        .released_placeholder = true;
+    lock(&m.mgr.shared.inner).stopping = true;
+    let before = m.load_state_now();
+    let public = m.session("COM0");
+    let result = m
+        .mgr
+        .bind_with("COM0", "/fake/other", &mut requested)
+        .unwrap();
+    assert_eq!(
+        result,
+        pydict! { "ok" => true, "released" => true,
+        "recommended_action" => "device_attach", "session" => public }
+    );
+    assert!(requested.is_none());
+    assert_eq!(m.load_state_now().bindings, before.bindings);
+    assert_eq!(m.serial.open_attempts(REAL), 0);
+    lock(&m.mgr.shared.inner).stopping = false;
+}
+
+#[test]
+fn bind_cancels_parked_handle_before_changing_binding() {
+    let m = rig();
+    let shared = &m.mgr.shared;
+    let op = AttachOp::new(BY, &shared.unconfirmed_closes, true, false, Some(pre(&m)));
+    op.parked.store(true, Ordering::SeqCst);
+    op.reattach_waiting.store(true, Ordering::SeqCst);
+    lock(&shared.inner).inflight.insert(BY.into(), op.clone());
+    let mut requested = None;
+    let result = m
+        .mgr
+        .bind_with("COM0", " /fake/rebound ", &mut requested)
+        .unwrap();
+    assert!(is_ok(&result), "{result:?}");
+    assert_eq!(requested, Some((BY.into(), true)));
+    assert!(op.cancelled.load(Ordering::SeqCst));
+    close_done(&m, 1);
+    assert_eq!(
+        lock(&shared.inner).sessions["t:COM0"].profile.device_by_id,
+        "/fake/rebound"
+    );
+    assert_eq!(m.load_state_now().bindings["t:COM0"], "/fake/rebound");
+}
+
+#[test]
+fn released_bootstrap_restores_sources_and_preserves_malformed_rows() {
+    let mut loaded = LoadedState::default();
+    for (sid, by) in [
+        ("t:COM8", "pin-board"),
+        ("t:COM9", "detected-board"),
+        ("unknown:port", "unknown-board"),
+        (
+            "COM999999999999999999999999999999999999999999",
+            "large-board",
+        ),
+        ("t:", "no-com"),
+        ("t:COM7", ""),
+    ] {
+        loaded.released.insert(
+            sid.into(),
+            ReleasedRow {
+                by_id: PyValue::from(by),
+                released_by: PyValue::from("tester"),
+                released_at: PyValue::Null,
+                reason: PyValue::Null,
+            },
+        );
+    }
+    loaded.profile_pins.insert("pin-board".into(), "t".into());
+    loaded
+        .profile_detected
+        .insert("detected-board".into(), "t".into());
+    let m = ManagerRig::with(SHELL_PROFILE, loaded.clone(), None);
+    let inner = lock(&m.mgr.shared.inner);
+    assert_eq!(inner.sessions["t:COM8"].profile_source, "pin");
+    assert_eq!(inner.sessions["t:COM9"].profile_source, "detected");
+    assert!(inner.sessions["unknown:port"].released_placeholder);
+    assert!(!inner.sessions.contains_key("t:"));
+    assert!(!inner.sessions.contains_key("t:COM7"));
+    assert!(inner.sessions.values().all(|entry| entry.sid == "t:COM0"
+        || entry.released_placeholder
+        || entry.profile_source != "yaml-target"));
+    drop(inner);
+    assert_eq!(m.state_of("COM8").as_deref(), Some("RELEASED"));
+    assert_eq!(m.load_state_now().released, loaded.released);
+    assert!(m.warnings().iter().any(|line| line.contains("缺少 COM")));
+    assert!(m.warnings().iter().any(|line| line.contains("缺少 by_id")));
+}
+
+#[test]
+fn retire_invalid_placeholder_returns_device_cause_and_closes_owned_handle() {
+    let m = rig();
+    let (mut exec, _mailbox) = executor(&m);
+    let p = pre(&m);
+    let token = {
+        let mut inner = lock(&m.mgr.shared.inner);
+        inner
+            .sessions
+            .get_mut("t:COM0")
+            .unwrap()
+            .released_placeholder = true;
+        let token = inner
+            .custody
+            .register(
+                BY,
+                REAL,
+                CustodyOwner::Session {
+                    actor: exec.actor_id,
+                },
+                CustodyTaker::Worker("placeholder".into()),
+            )
+            .unwrap();
+        inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Held {
+            parts: Some(p.parts),
+        };
+        token
+    };
+    let (tx, _events) = crate::mailbox::control_channel(32);
+    let mut feedback = VecDeque::new();
+    exec.retire_placeholder(
+        token,
+        crate::session_core::RetireKind::Opened,
+        REAL,
+        &tx,
+        &mut feedback,
+    );
+    assert!(
+        matches!(feedback.pop_front(), Some(ControlEvent::RetireResult { token: actual,
+        outcome: crate::mailbox::RetireOutcome::Invalid { device: true, closing: true } }) if actual == token)
+    );
+    close_done(&m, 1);
+    assert!(lock(&m.mgr.shared.inner).sessions.contains_key("t:COM0"));
+    assert!(matches!(
+        lock(&m.mgr.shared.inner).custody.terminals[&token].handle,
+        TerminalHandle::Closed
+    ));
+}
+
+fn pre(m: &ManagerRig) -> Preopened {
+    let h = m
+        .serial
+        .open_exclusive(&DevicePath(REAL.into()), &serial_cfg())
+        .unwrap();
+    Preopened::new(REAL.into(), HandleParts::split(h))
+}
+
+fn rig() -> ManagerRig {
+    let m = ManagerRig::with(SHELL_PROFILE, LoadedState::default(), None);
+    m.add_device_at(BY, REAL);
+    m
+}
+
+fn context(m: &ManagerRig) -> (OpenCtx, Mailbox) {
+    let inner = lock(&m.mgr.shared.inner);
+    let e = inner.sessions.values().next().unwrap();
+    let mailbox = Mailbox::new(64, 64);
+    (
+        OpenCtx {
+            shared: m.mgr.shared.clone(),
+            io: e.io.clone(),
+            fence: e.fence.clone(),
+            data: mailbox.data_sender(),
+            com: e.profile.com.clone(),
+            hub: None,
+            opened_listener: Arc::new(Mutex::new(HashSet::new())),
+            actor_id: e.actor_id,
+        },
+        mailbox,
+    )
+}
+
+fn close_done(m: &ManagerRig, count: usize) {
+    let inner = lock(&m.mgr.shared.inner);
+    let (_guard, elapsed) = m
+        .mgr
+        .shared
+        .cv
+        .wait_timeout_while(inner, WAIT, |_| m.device(REAL).close_count() < count)
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(!elapsed.timed_out(), "等待替身 handle 關閉事件逾時");
+    assert_eq!(m.device(REAL).close_count(), count);
+    assert!(!m.device(REAL).is_open());
+    assert!(m.device(REAL).take_tx().is_empty());
+}
+
+#[test]
+fn open_rejects_stop_and_unconfirmed_before_using_preopened_handle() {
+    for stopping in [true, false] {
+        let m = rig();
+        let (ctx, mailbox) = context(&m);
+        let p = pre(&m);
+        if stopping {
+            lock(&ctx.shared.inner).stopping = true;
+        } else {
+            ctx.shared.unconfirmed_closes.insert(BY);
+        }
+        let result = ctx.open_bridge_with(
+            DevicePath(REAL.into()),
+            serial_cfg(),
+            false,
+            None,
+            None,
+            &mailbox.control_sender(),
+            Some(p),
+            None,
+        );
+        match result {
+            Err(OpenFailure::Other(e)) if stopping => assert_eq!(e.py_message, "daemon stopping"),
+            Err(OpenFailure::CloseBlocked) if !stopping => {}
+            _ => panic!("應拒絕並關閉預開 handle"),
+        }
+        close_done(&m, 1);
+        assert_eq!(m.serial.open_attempts(REAL), 1);
+        lock(&ctx.shared.inner).stopping = false;
+    }
+}
+
+#[test]
+fn custody_changed_path_closes_once_and_reports_terminal() {
+    let m = rig();
+    let (ctx, mailbox) = context(&m);
+    let p = pre(&m);
+    let token = {
+        let mut inner = lock(&ctx.shared.inner);
+        let token = inner
+            .custody
+            .register(
+                BY,
+                REAL,
+                CustodyOwner::Session {
+                    actor: ctx.actor_id,
+                },
+                CustodyTaker::OpenJob {
+                    actor: ctx.actor_id,
+                },
+            )
+            .unwrap();
+        inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Held {
+            parts: Some(p.parts),
+        };
+        token
+    };
+    let result = ctx.open_bridge_custody(
+        token,
+        DevicePath("/fake/changed".into()),
+        serial_cfg(),
+        None,
+        None,
+        &mailbox.control_sender(),
+    );
+    assert!(matches!(result, Err(OpenFailure::Cancelled)));
+    close_done(&m, 1);
+    assert!(matches!(
+        lock(&ctx.shared.inner).custody.terminals[&token].handle,
+        TerminalHandle::Closed
+    ));
+    assert!(matches!(
+        ctx.open_bridge_custody(
+            token,
+            DevicePath(REAL.into()),
+            serial_cfg(),
+            None,
+            None,
+            &mailbox.control_sender()
+        ),
+        Err(OpenFailure::CloseBlocked)
+    ));
+}
+
+#[test]
+fn spawn_rejects_preopened_on_each_admission_gate_and_closes_it() {
+    for gate in [
+        "stop",
+        "unconfirmed",
+        "released",
+        "placeholder",
+        "inflight",
+        "offline",
+        "closing",
+    ] {
+        let m = rig();
+        let shared = &m.mgr.shared;
+        let p = pre(&m);
+        {
+            let mut inner = lock(&shared.inner);
+            match gate {
+                "stop" => inner.stopping = true,
+                "unconfirmed" => shared.unconfirmed_closes.insert(BY),
+                "released" => {
+                    shared.model_apply(StateDelta::Released {
+                        sid: "gone:COM9".into(),
+                        row: ReleasedRow {
+                            by_id: PyValue::from(BY),
+                            released_by: PyValue::from("agent"),
+                            released_at: PyValue::Null,
+                            reason: PyValue::Null,
+                        },
+                    });
+                }
+                "placeholder" => {
+                    inner
+                        .sessions
+                        .values_mut()
+                        .next()
+                        .unwrap()
+                        .released_placeholder = true
+                }
+                "inflight" => {
+                    inner.inflight.insert(
+                        BY.into(),
+                        AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None),
+                    );
+                }
+                "offline" => {}
+                "closing" => {
+                    let token = inner
+                        .custody
+                        .register(
+                            BY,
+                            REAL,
+                            CustodyOwner::Reaper,
+                            CustodyTaker::Worker("close".into()),
+                        )
+                        .unwrap();
+                    inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Closing {
+                        job: token.to_string(),
+                    };
+                }
+                _ => unreachable!(),
+            }
+        }
+        shared.spawn_attach_with(BY, false, false, Some(p));
+        close_done(&m, 1);
+        assert_eq!(m.serial.open_attempts(REAL), 1, "{gate} 不重開");
+        assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
+        let mut inner = lock(&shared.inner);
+        inner.stopping = false;
+        inner.inflight.clear();
+        inner.custody.custody.clear();
+    }
+}
+
+#[test]
+fn parked_release_returns_handle_or_settles_explicit_empty_record() {
+    for has_parts in [true, false] {
+        let m = rig();
+        let shared = &m.mgr.shared;
+        let parts = has_parts.then(|| pre(&m).parts);
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        op.parked.store(true, Ordering::SeqCst);
+        let mut inner = lock(&shared.inner);
+        inner
+            .custody
+            .register_with_token(
+                BY,
+                op.token,
+                REAL,
+                CustodyOwner::Parked,
+                CustodyTaker::Worker("park".into()),
+            )
+            .unwrap();
+        inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Held { parts };
+        inner.inflight.insert(BY.into(), op.clone());
+        let deadline = Instant::now() + WAIT;
+        let (claims, p) =
+            Shared::claim_by_id_for_release_locked(&mut inner, "t:COM0", BY, deadline);
+        assert!(!inner.inflight.contains_key(BY));
+        assert!(!op.parked.load(Ordering::SeqCst));
+        if has_parts {
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].token, op.token);
+            assert_eq!(claims[0].outcome, CustodyClaimOutcome::Closing);
+            assert_eq!(claims[0].deadline, deadline);
+            assert_eq!(inner.custody.custody[BY].watchers, ["t:COM0"]);
+            drop(inner);
+            assert!(p.unwrap().parts.close().closed);
+            close_done(&m, 1);
+        } else {
+            assert!(claims.is_empty() && p.is_none());
+            assert!(matches!(
+                inner.custody.terminals[&op.token].handle,
+                TerminalHandle::NoHandle
+            ));
+        }
+    }
+}
+
+#[test]
+fn failed_worker_release_reuses_first_deadline_with_or_without_record() {
+    for with_record in [true, false] {
+        let m = rig();
+        let shared = &m.mgr.shared;
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        op.close_failed.store(true, Ordering::SeqCst);
+        let mut inner = lock(&shared.inner);
+        let token = with_record.then(|| {
+            inner
+                .custody
+                .register(
+                    BY,
+                    REAL,
+                    CustodyOwner::Reaper,
+                    CustodyTaker::Worker("failed".into()),
+                )
+                .unwrap()
+        });
+        inner.inflight.insert(BY.into(), op);
+        let first = Instant::now() + WAIT;
+        for candidate in [first, first + WAIT] {
+            let (claims, p) =
+                Shared::claim_by_id_for_release_locked(&mut inner, "t:COM0", BY, candidate);
+            assert!(p.is_none());
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].outcome, CustodyClaimOutcome::Failed);
+            assert_eq!(claims[0].deadline, first);
+            if let Some(token) = token {
+                assert_eq!(claims[0].token, token);
+            }
+        }
+        inner.inflight.clear();
+        inner.custody.custody.clear();
+    }
+}
+
+#[test]
+fn worker_finish_publishes_failure_and_success_without_losing_replacement() {
+    let m = rig();
+    let shared = &m.mgr.shared;
+    let failed = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+    lock(&shared.inner)
+        .inflight
+        .insert(BY.into(), failed.clone());
+    assert!(!shared.finish_worker_op(
+        BY,
+        &failed,
+        Some(CloseReceipt {
+            closed: false,
+            excl_cleared: false,
+            error: Some(PalError::plain(PalErrorKind::Io, "close denied"))
+        })
+    ));
+    assert!(shared.unconfirmed_closes.contains(BY));
+    assert!(m.warnings().iter().any(|w| w.contains("close denied")));
+    let replacement = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+    lock(&shared.inner)
+        .inflight
+        .insert(BY.into(), replacement.clone());
+    let old = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+    assert!(!shared.finish_worker_op(BY, &old, None));
+    assert_eq!(lock(&shared.inner).inflight[BY].token, replacement.token);
+    assert!(!shared.finish_worker_op(BY, &replacement, None));
+    assert!(!lock(&shared.inner).inflight.contains_key(BY));
+}
+
+#[test]
+fn worker_custody_reuses_claimed_token_and_refuses_unknown_claim() {
+    let m = rig();
+    let shared = &m.mgr.shared;
+    let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+    let p = pre(&m);
+    let mut inner = lock(&shared.inner);
+    let token = Shared::place_worker_custody_locked(&mut inner, BY, &op, p)
+        .unwrap_or_else(|_| panic!("登記"));
+    let rec = inner.custody.custody.get_mut(BY).unwrap();
+    let CustodyPhase::Held { parts } = &mut rec.phase else {
+        panic!("Held")
+    };
+    let p = Preopened::claimed(REAL.into(), parts.take().unwrap(), token);
+    rec.cancel = Some(crate::custody::CustodyCancel::Release);
+    assert_eq!(
+        Shared::place_worker_custody_locked(&mut inner, BY, &op, p)
+            .unwrap_or_else(|_| panic!("重用")),
+        token
+    );
+    let rec = inner.custody.custody.get_mut(BY).unwrap();
+    assert_eq!(
+        rec.owner,
+        CustodyOwner::Worker(format!("attach-{}", op.token))
+    );
+    assert!(rec.cancel.is_none());
+    let CustodyPhase::Held { parts } = &mut rec.phase else {
+        panic!("Held")
+    };
+    let p = Preopened::claimed(REAL.into(), parts.take().unwrap(), token + 999);
+    let rejected = Shared::place_worker_custody_locked(&mut inner, BY, &op, p)
+        .err()
+        .expect("未知 token 拒絕");
+    inner.custody.custody.clear();
+    drop(inner);
+    assert!(rejected.parts.close().closed);
+    close_done(&m, 1);
+}
+
+#[test]
+fn stalled_reply_preserves_error_fields_for_missing_and_live_actor() {
+    let m = rig();
+    let missing = m.mgr.attach_op_stalled_reply("missing");
+    assert_eq!(
+        missing,
+        pydict! { "ok" => false, "error_code" => "SESSION_NOT_FOUND", "selector" => "missing" }
+    );
+    let live = m.mgr.attach_op_stalled_reply("t:COM0");
+    assert_eq!(live.get("ok"), Some(&PyValue::Bool(false)));
+    assert_eq!(
+        live.get("error_code"),
+        Some(&PyValue::from("SESSION_RECOVERING"))
+    );
+    assert_eq!(live.get("drain_stalled"), Some(&PyValue::Bool(true)));
+    assert_eq!(live.get("drain_timeout_epoch"), Some(&PyValue::from(0)));
+}
+
+fn executor(m: &ManagerRig) -> (ManagerExec, Mailbox) {
+    let (ctx, mailbox) = context(m);
+    let rx = lock(&ctx.io.current_rx).clone();
+    let exec = ManagerExec {
+        shared: ctx.shared.clone(),
+        io: ctx.io,
+        rx,
+        fence: ctx.fence,
+        data: ctx.data,
+        workers: Arc::new(Mutex::new(HashMap::new())),
+        runners: HashMap::new(),
+        hub: None,
+        serial_console_port: None,
+        pumps: HashMap::new(),
+        listener_epoch: None,
+        open_jobs: JobQueue::new(
+            "coverage-open",
+            &ctx.shared.clock,
+            ctx.shared.background_jobs.clone(),
+        ),
+        persist_jobs: JobQueue::new(
+            "coverage-persist",
+            &ctx.shared.clock,
+            ctx.shared.background_jobs.clone(),
+        ),
+        opened_rx: Arc::new(Mutex::new(HashMap::new())),
+        opened_listener: ctx.opened_listener,
+        actor_id: ctx.actor_id,
+        prepared_human_guards: VecDeque::new(),
+    };
+    (exec, mailbox)
+}
+
+#[test]
+fn executor_updates_lease_index_and_reports_unsent_human_bytes() {
+    use crate::human_console::human_tx::HumanTxTag;
+    use crate::session_core::LeaseIndexOp;
+    let m = rig();
+    let (mut exec, _mailbox) = executor(&m);
+    let (control, events) = crate::mailbox::control_channel(32);
+    for op in [
+        LeaseIndexOp::Insert {
+            interactive_id: "a".into(),
+        },
+        LeaseIndexOp::InsertTcpMirror {
+            interactive_id: "b".into(),
+        },
+    ] {
+        exec.execute(Effect::LeaseIndex(op), &control, &control);
+    }
+    {
+        let inner = lock(&exec.shared.inner);
+        assert_eq!(
+            inner.interactive.get("a").map(String::as_str),
+            Some("t:COM0")
+        );
+        assert_eq!(
+            inner.interactive.get("b").map(String::as_str),
+            Some("t:COM0")
+        );
+        assert!(inner.tcp_mirror_leases.contains("b"));
+    }
+    exec.execute(
+        Effect::LeaseIndex(LeaseIndexOp::Remove {
+            interactive_id: "b".into(),
+        }),
+        &control,
+        &control,
+    );
+    assert!(!lock(&exec.shared.inner).interactive.contains_key("b"));
+    assert!(!lock(&exec.shared.inner).tcp_mirror_leases.contains("b"));
+    let tag = HumanTxTag::new_for_test(1, "human", 1, 0, TxClass::HumanRaw, 3);
+    let permit = TxPermit {
+        op_id: OpId(555),
+        epoch: 999,
+        owner_gen: 0,
+        fsm_gen: 0,
+        class: TxClass::HumanRaw,
+        source: "human".into(),
+        cmd_id: None,
+        log: true,
+        secret_tx: None,
+        input_epoch: None,
+        replay_hold: None,
+        probe_id: None,
+    };
+    exec.prepared_human_guards
+        .push_back(exec.rx.begin_human_submit());
+    exec.human_tx(tag.clone(), permit, b"key".to_vec(), &control);
+    let event = events.recv_timeout(WAIT).unwrap();
+    let ControlEvent::HumanTxCompleted {
+        tag: actual,
+        report,
+    } = event
+    else {
+        panic!("完成回條")
+    };
+    assert_eq!(actual, tag);
+    assert_eq!(report.epoch, 999);
+    assert_eq!(report.op_id, OpId(555));
+    assert_eq!(report.result.outcome, TxOutcome::NotSubmitted);
+    assert!(report.wal.is_none() && report.reject.is_none());
+    assert!(m.device(REAL).take_tx().is_empty());
+}
+
+#[test]
+fn preopened_configure_failure_keeps_original_error_and_close_evidence() {
+    for close_fails in [false, true] {
+        let m = rig();
+        let (ctx, mailbox) = context(&m);
+        let p = pre(&m);
+        m.device(REAL)
+            .fail_configure(PalError::plain(PalErrorKind::Io, "configure refused"));
+        if close_fails {
+            m.device(REAL)
+                .fail_close(PalError::plain(PalErrorKind::Io, "close refused"));
+        }
+        let result = ctx.open_bridge_with(
+            DevicePath(REAL.into()),
+            serial_cfg(),
+            false,
+            None,
+            None,
+            &mailbox.control_sender(),
+            Some(p),
+            None,
+        );
+        match result {
+            Err(OpenFailure::Other(error)) if !close_fails => {
+                assert_eq!(error.py_message, "configure refused")
+            }
+            Err(OpenFailure::CloseUnconfirmed(error)) if close_fails => {
+                assert!(
+                    matches!(*error, OpenFailure::Other(ref e) if e.py_message == "configure refused")
+                );
+                assert!(ctx.shared.unconfirmed_closes.contains(BY));
+            }
+            _ => panic!("設定失敗必須關閉並保留錯誤"),
+        }
+        assert_eq!(m.device(REAL).close_count(), 1);
+        assert!(m.device(REAL).take_tx().is_empty());
+        assert_eq!(m.serial.open_attempts(REAL), 1);
+    }
+}
+
+#[test]
+fn rematerialize_moves_custom_alias_and_binding_to_new_identity() {
+    let m = rig();
+    let shared = &m.mgr.shared;
+    // YAML target 的 alias 優先；本案例模擬已偵測 session 的自訂 alias。
+    let profile = lock(&shared.inner).sessions["t:COM0"].profile.clone();
+    assert!(is_ok(
+        &shared
+            .request(
+                "t:COM0",
+                SessionRequest::SetProfile {
+                    profile,
+                    profile_source: "detected".into(),
+                },
+                WAIT
+            )
+            .unwrap()
+    ));
+    lock(&shared.inner)
+        .sessions
+        .get_mut("t:COM0")
+        .unwrap()
+        .profile_source = "detected".into();
+    assert!(is_ok(&m.mgr.alias_set("t:COM0", "bench").unwrap()));
+    shared.model_apply(StateDelta::Binding {
+        sid: "t:COM0".into(),
+        by_id: Some(BY.into()),
+    });
+    let mut tpl = lock(&shared.inner).sessions["t:COM0"]
+        .profile
+        .template
+        .clone();
+    tpl.profile_name = "replacement".into();
+    assert_eq!(
+        shared.rematerialize("t:COM0", &tpl, "pin"),
+        Some("replacement:COM0".into())
+    );
+    assert_eq!(m.mgr.resolve("bench"), Some("replacement:COM0".into()));
+    let state = m.load_state_now();
+    assert!(!state.bindings.contains_key("t:COM0"));
+    assert_eq!(
+        state.bindings.get("replacement:COM0").map(String::as_str),
+        Some(BY)
+    );
+    assert_eq!(
+        state.aliases["bench"].get("session_id"),
+        Some(&PyValue::from("replacement:COM0"))
+    );
+    assert_eq!(m.state_of("COM0").as_deref(), Some("DETACHED"));
+    assert_eq!(shared.rematerialize("missing", &tpl, "pin"), None);
+}
+
+#[test]
+fn release_claim_handles_parked_without_ledger_and_foreign_closing() {
+    let m = rig();
+    let shared = &m.mgr.shared;
+    let p = pre(&m);
+    let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, Some(p));
+    op.parked.store(true, Ordering::SeqCst);
+    let mut inner = lock(&shared.inner);
+    inner.inflight.insert(BY.into(), op);
+    let (claims, p) =
+        Shared::claim_by_id_for_release_locked(&mut inner, "t:COM0", BY, Instant::now() + WAIT);
+    assert!(claims.is_empty());
+    assert!(p.is_some());
+    drop(inner);
+    assert!(p.unwrap().parts.close().closed);
+    close_done(&m, 1);
+    let mut inner = lock(&shared.inner);
+    assert!(
+        Shared::claim_by_id_for_release_locked(&mut inner, "t:COM0", "", Instant::now())
+            .0
+            .is_empty()
+    );
+    let token = inner
+        .custody
+        .register(
+            BY,
+            REAL,
+            CustodyOwner::Reaper,
+            CustodyTaker::Worker("close".into()),
+        )
+        .unwrap();
+    inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Closing {
+        job: "close".into(),
+    };
+    let deadline = Instant::now() + WAIT;
+    for candidate in [deadline, deadline + WAIT] {
+        let (claims, p) =
+            Shared::claim_by_id_for_release_locked(&mut inner, "t:COM0", BY, candidate);
+        assert!(p.is_none());
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].token, token);
+        assert_eq!(claims[0].outcome, CustodyClaimOutcome::Closing);
+        assert_eq!(claims[0].deadline, deadline);
+        assert_eq!(inner.custody.custody[BY].watchers, ["t:COM0"]);
+    }
+    inner.custody.custody.clear();
+}
+
+#[test]
+fn weak_reaper_without_manager_still_closes_owned_handle() {
+    use crate::custody::{ActorExitedJob, ActorId, ReaperCallback, ReaperCmd};
+    let m = rig();
+    let mut p = pre(&m);
+    struct CloseSignal(
+        sw_pal::traits::CloseToken,
+        crossbeam_channel::Sender<CloseReceipt>,
+    );
+    impl sw_pal::traits::CloseImpl for CloseSignal {
+        fn is_alive(&self) -> bool {
+            self.0.is_alive()
+        }
+        fn close(self: Box<Self>) -> CloseReceipt {
+            let receipt = self
+                .0
+                .close(Box::new(support::NoopReader), Box::new(support::NoopWriter));
+            self.1.send(receipt.clone()).unwrap();
+            receipt
+        }
+    }
+    let (closed, receipt) = crossbeam_channel::bounded(1);
+    p.parts.close = sw_pal::traits::CloseToken::new(Box::new(CloseSignal(p.parts.close, closed)));
+    let reaper = WeakSharedReaper(std::sync::Weak::new());
+    let (tx, _rx) = crate::mailbox::control_channel(8);
+    assert_eq!(
+        reaper.handle_cmd(
+            ReaperCmd::RunJob {
+                job: Box::new(ActorExitedJob::CloseHeld {
+                    token: 7,
+                    by_id: BY.into(),
+                    parts: Some(p.parts),
+                })
+            },
+            &tx
+        ),
+        0
+    );
+    let receipt = receipt.recv_timeout(WAIT).unwrap();
+    assert!(receipt.closed && receipt.excl_cleared);
+    close_done(&m, 1);
+    assert_eq!(
+        reaper.handle_cmd(
+            ReaperCmd::ActorExited {
+                actor: ActorId::allocate()
+            },
+            &tx
+        ),
+        0
+    );
+}
+
+#[test]
+fn parked_and_worker_offers_deliver_the_existing_handle_without_reopening() {
+    for parked in [true, false] {
+        let m = ManagerRig::with(support::PASSTHROUGH_PROFILE, LoadedState::default(), None);
+        m.add_device_at(BY, REAL);
+        let shared = &m.mgr.shared;
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        let p = pre(&m);
+        {
+            let mut inner = lock(&shared.inner);
+            inner.devices.insert(
+                BY.into(),
+                DeviceInfo {
+                    by_id: BY.into(),
+                    real_path: REAL.into(),
+                    aliases: vec![],
+                },
+            );
+            inner
+                .custody
+                .register_with_token(
+                    BY,
+                    op.token,
+                    REAL,
+                    if parked {
+                        CustodyOwner::Parked
+                    } else {
+                        CustodyOwner::Worker("coverage".into())
+                    },
+                    CustodyTaker::Worker("coverage".into()),
+                )
+                .unwrap();
+            inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Held {
+                parts: Some(p.parts),
+            };
+            if parked {
+                op.parked.store(true, Ordering::SeqCst);
+                inner.inflight.insert(BY.into(), op.clone());
+            }
+        }
+        if parked {
+            shared.offer_parked_to_session("p:COM0", BY, op.token, REAL);
+        } else {
+            assert!(shared.offer_worker_custody("p:COM0", BY, op.token, REAL, &op));
+        }
+        m.wait_state("COM0", "ATTACHED");
+        assert_eq!(m.serial.open_attempts(REAL), 1);
+        assert!(m.device(REAL).take_tx().is_empty());
+        assert!(!op.parked.load(Ordering::SeqCst));
+        assert!(!lock(&shared.inner).inflight.contains_key(BY));
+        assert!(
+            !lock(&shared.inner).custody.custody.contains_key(BY),
+            "正式 worker 接手後移除保管紀錄"
+        );
+        assert_eq!(m.device(REAL).close_count(), 0);
+    }
+}
+
+#[test]
+fn cancelled_worker_offer_closes_handle_and_settles_actor_waiter() {
+    let m = ManagerRig::with(support::PASSTHROUGH_PROFILE, LoadedState::default(), None);
+    m.add_device_at(BY, REAL);
+    let shared = &m.mgr.shared;
+    let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+    op.cancel();
+    let p = pre(&m);
+    {
+        let mut inner = lock(&shared.inner);
+        inner
+            .custody
+            .register_with_token(
+                BY,
+                op.token,
+                REAL,
+                CustodyOwner::Worker("cancelled".into()),
+                CustodyTaker::Worker("cancelled".into()),
+            )
+            .unwrap();
+        inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Held {
+            parts: Some(p.parts),
+        };
+    }
+    assert!(shared.offer_worker_custody("p:COM0", BY, op.token, REAL, &op));
+    close_done(&m, 1);
+    let inner = lock(&shared.inner);
+    let (inner, elapsed) = shared
+        .cv
+        .wait_timeout_while(inner, WAIT, |inner| {
+            !inner.custody.terminals.contains_key(&op.token)
+        })
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(!elapsed.timed_out(), "取消的交接沒有安全終態");
+    drop(inner);
+    assert!(matches!(
+        lock(&shared.inner).custody.terminals[&op.token].handle,
+        TerminalHandle::Closed
+    ));
+    assert!(!shared.unconfirmed_closes.contains(BY));
+    assert_eq!(m.serial.open_attempts(REAL), 1);
+}
+
+#[test]
+fn parked_offer_respects_close_in_progress_and_failed_terminal() {
+    for phase in ["closing", "failed", "empty", "missing"] {
+        let m = rig();
+        let shared = &m.mgr.shared;
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        op.parked.store(true, Ordering::SeqCst);
+        {
+            let mut inner = lock(&shared.inner);
+            if phase != "missing" {
+                inner
+                    .custody
+                    .register_with_token(
+                        BY,
+                        op.token,
+                        REAL,
+                        CustodyOwner::Parked,
+                        CustodyTaker::Worker("parked".into()),
+                    )
+                    .unwrap();
+                inner.custody.custody.get_mut(BY).unwrap().phase = match phase {
+                    "closing" => CustodyPhase::Closing {
+                        job: "other".into(),
+                    },
+                    "failed" => CustodyPhase::CloseFailed {
+                        error: "close refused".into(),
+                    },
+                    _ => CustodyPhase::Held { parts: None },
+                };
+            }
+            inner.inflight.insert(BY.into(), op.clone());
+        }
+        shared.offer_parked_to_session("t:COM0", BY, op.token, REAL);
+        if phase == "closing" {
+            assert!(matches!(
+                lock(&shared.inner).custody.custody[BY].phase,
+                CustodyPhase::Closing { .. }
+            ));
+            shared.finish_custody_close(
+                BY,
+                op.token,
+                CloseReceipt {
+                    closed: true,
+                    excl_cleared: true,
+                    error: None,
+                },
+                None,
+            );
+        }
+        let state = shared
+            .request("t:COM0", SessionRequest::GetState, WAIT)
+            .unwrap();
+        assert!(is_ok(&state));
+        assert_eq!(m.serial.open_attempts(REAL), 0, "{phase} 不可開埠");
+        assert!(op.parked.load(Ordering::SeqCst));
+        let mut inner = lock(&shared.inner);
+        inner.inflight.clear();
+        inner.custody.custody.clear();
+    }
+}
+
+#[test]
+fn alias_plan_preserves_by_id_priority_and_records_selector_conflict() {
+    let yaml = format!("{SHELL_PROFILE}  - {{com: COM1, profile: t, act_no: 2, alias: other, device_by_id: /s/by-id/B}}\n");
+    let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+    let inner = lock(&m.mgr.shared.inner);
+    let profile = inner.sessions["t:COM0"].profile.clone();
+    let now = "2026-01-01T00:00:00Z";
+    let by_row = pydict! { "device_by_id" => BY, "assigned_at" => now };
+    let registry = AliasRegistry::load([("bench".into(), by_row.clone())].into_iter().collect());
+    let (active, changed) = alias_set_plan(
+        &inner,
+        registry,
+        AliasSetInput {
+            sid: "t:COM0",
+            by_id: BY,
+            source: "detected",
+            profile: &profile,
+            requested_alias: "bench",
+            now_iso: now,
+        },
+    );
+    assert_eq!(active, "bench");
+    assert!(
+        changed.is_empty(),
+        "同板 by-id 指派不能降級為 session alias"
+    );
+    let registry = AliasRegistry::load(
+        [("COM1".into(), alias_row("elsewhere:COM9", "COM1", now))]
+            .into_iter()
+            .collect(),
+    );
+    let (active, changed) = alias_set_plan(
+        &inner,
+        registry,
+        AliasSetInput {
+            sid: "t:COM0",
+            by_id: BY,
+            source: "detected",
+            profile: &profile,
+            requested_alias: "COM1",
+            now_iso: now,
+        },
+    );
+    assert_ne!(active, "COM1");
+    let row = changed
+        .iter()
+        .find(|(name, _)| name == "COM1")
+        .expect("衝突必須落盤");
+    assert_eq!(
+        row.1.get("conflicting_session_ids"),
+        Some(&PyValue::List(vec![PyValue::from("t:COM0")]))
+    );
+    assert_eq!(
+        row.1.get("session_id").and_then(PyValue::as_str),
+        Some("elsewhere:COM9")
+    );
+}
+
+#[test]
+fn retirement_persists_before_worker_start_and_preserves_failed_handoff_custody() {
+    for mode in ["success", "park", "cancel", "waiter", "no-handle"] {
+        let m = rig();
+        publish_device(&m);
+        let (mut exec, mailbox) = executor(&m);
+        let shared = m.mgr.shared.clone();
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, true, None);
+        if mode == "waiter" {
+            op.reattach_waiting.store(true, Ordering::SeqCst);
+        }
+        let (go, started) = crossbeam_channel::bounded(1);
+        let opened = mode != "no-handle";
+        let parts = opened.then(|| pre(&m).parts);
+        {
+            let mut inner = lock(&shared.inner);
+            inner
+                .sessions
+                .get_mut("t:COM0")
+                .unwrap()
+                .released_placeholder = true;
+            if let Some(parts) = parts {
+                inner
+                    .custody
+                    .register_with_token(
+                        BY,
+                        op.token,
+                        REAL,
+                        CustodyOwner::Session {
+                            actor: exec.actor_id,
+                        },
+                        CustodyTaker::OpenJob {
+                            actor: exec.actor_id,
+                        },
+                    )
+                    .unwrap();
+                inner.custody.custody.get_mut(BY).unwrap().phase =
+                    CustodyPhase::Held { parts: Some(parts) };
+            }
+            inner.prepared.insert(
+                op.token,
+                PreparedHandoff {
+                    op: op.clone(),
+                    worker: PreparedAttachWorker { go },
+                    watch_path: Some(REAL.into()),
+                    device_cancelled: false,
+                },
+            );
+        }
+        if mode != "success" {
+            m.fs.fail_next_atomic_write(PalError::plain(PalErrorKind::Io, "退休落盤拒絕"));
+        }
+        if mode == "cancel" {
+            let cancelled = op.cancelled.clone();
+            m.fs.before_next_atomic_write(Box::new(move || {
+                cancelled.store(true, Ordering::SeqCst);
+            }));
+        }
+        let mut feedback = VecDeque::new();
+        exec.retire_placeholder(
+            op.token,
+            if opened {
+                crate::session_core::RetireKind::Opened
+            } else {
+                crate::session_core::RetireKind::OsError
+            },
+            REAL,
+            &mailbox.control_sender(),
+            &mut feedback,
+        );
+        let ControlEvent::RetireResult { token, outcome } = feedback.pop_front().unwrap() else {
+            panic!("退休回條")
+        };
+        assert_eq!(token, op.token);
+        match outcome {
+            crate::mailbox::RetireOutcome::Retired if mode == "success" => {}
+            crate::mailbox::RetireOutcome::PersistFailed(error) if mode != "success" => {
+                assert_eq!(error.message, "退休落盤拒絕")
+            }
+            _ => panic!("退休結果與落盤結果不一致"),
+        }
+        assert!(feedback.is_empty());
+        assert!(
+            !lock(&shared.inner).sessions.contains_key("t:COM0"),
+            "落盤失敗也不回滾退休"
+        );
+        assert_eq!(
+            lock(&shared.inner).pending_com.get(BY).map(String::as_str),
+            Some("COM0")
+        );
+        assert!(!shared.model_snapshot().released.contains_key("t:COM0"));
+        if matches!(mode, "success" | "waiter") {
+            started
+                .recv_timeout(WAIT)
+                .expect("有等待者或落盤成功才放行 worker");
+            let mut inner = lock(&shared.inner);
+            assert!(inner.inflight.contains_key(BY));
+            assert_eq!(
+                inner.custody.custody[BY].owner,
+                CustodyOwner::Worker(format!("placeholder-handoff:{}", op.token))
+            );
+            let CustodyPhase::Held { parts: Some(parts) } = std::mem::replace(
+                &mut inner.custody.custody.get_mut(BY).unwrap().phase,
+                CustodyPhase::Held { parts: None },
+            ) else {
+                panic!("交接前 handle 必須留在帳本")
+            };
+            drop(inner);
+            assert!(parts.close().closed);
+        } else {
+            assert!(
+                matches!(
+                    started.recv_timeout(WAIT),
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+                ),
+                "失敗且無等待者不可啟動 worker"
+            );
+            if mode == "park" {
+                assert!(op.parked.load(Ordering::SeqCst));
+                assert_eq!(op.custody_token(), Some(op.token));
+                let mut inner = lock(&shared.inner);
+                assert_eq!(inner.custody.custody[BY].owner, CustodyOwner::Parked);
+                let CustodyPhase::Held { parts: Some(parts) } = std::mem::replace(
+                    &mut inner.custody.custody.get_mut(BY).unwrap().phase,
+                    CustodyPhase::Held { parts: None },
+                ) else {
+                    panic!("parked 必須保存 handle")
+                };
+                drop(inner);
+                assert!(parts.close().closed);
+            } else {
+                assert!(!lock(&shared.inner).inflight.contains_key(BY));
+                if opened {
+                    close_done(&m, 1);
+                }
+            }
+        }
+        assert!(m.device(REAL).take_tx().is_empty());
+        let mut inner = lock(&shared.inner);
+        inner.inflight.clear();
+        inner.custody.custody.clear();
+    }
+}
+
+#[test]
+fn closer_creation_failure_retains_handle_and_reports_unknown_terminal() {
+    let m = rig();
+    let shared = &m.mgr.shared;
+    let (ctx, _) = context(&m);
+    let token = register_open(&m, &ctx);
+    let parts = pre(&m).parts;
+    let (tx, events) = crate::mailbox::control_channel(4);
+    shared.reject_custody_closer.store(true, Ordering::SeqCst);
+    shared.spawn_custody_closer(BY.into(), token, parts, Some(tx));
+    assert_eq!(m.device(REAL).close_count(), 0, "建立失敗不可假稱關閉");
+    assert!(m.device(REAL).is_open());
+    assert_eq!(
+        lock(&shared.failed_closes).len(),
+        1,
+        "保留所有權以免 handle 掉落"
+    );
+    assert!(shared.unconfirmed_closes.contains(BY));
+    let inner = lock(&shared.inner);
+    let TerminalHandle::Failed { error } = &inner.custody.terminals[&token].handle else {
+        panic!("未知終態必須阻擋")
+    };
+    assert!(error.contains("測試拒絕建立關閉工作者"));
+    drop(inner);
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(), ControlEvent::CustodyTerminal { token: got, .. } if got == token)
+    );
+    assert_eq!(
+        m.warnings()
+            .iter()
+            .filter(|w| w.contains("測試拒絕建立關閉工作者"))
+            .count(),
+        1
+    );
+    let parts = lock(&shared.failed_closes).pop().unwrap();
+    assert!(parts.close().closed);
+}
+
+#[test]
+fn custody_cancel_between_take_and_adopt_closes_without_starting_bridge() {
+    for cause in ["cancel", "missing", "close-fails"] {
+        let m = rig();
+        publish_device(&m);
+        let (ctx, mailbox) = context(&m);
+        let token = register_open(&m, &ctx);
+        if cause == "close-fails" {
+            m.device(REAL)
+                .fail_close(PalError::plain(PalErrorKind::Io, "提交取消關閉失敗"));
+        }
+        let weak = Arc::downgrade(&ctx.shared);
+        *lock(&ctx.shared.open_before_commit) = Some(Box::new(move || {
+            let shared = weak.upgrade().unwrap();
+            let mut inner = lock(&shared.inner);
+            assert!(matches!(
+                inner.custody.custody[BY].phase,
+                CustodyPhase::Taken { .. }
+            ));
+            if cause == "missing" {
+                inner.custody.custody.remove(BY);
+            } else {
+                inner.custody.custody.get_mut(BY).unwrap().cancel =
+                    Some(crate::custody::CustodyCancel::Release);
+            }
+        }));
+        let result = ctx.open_bridge_with(
+            DevicePath(REAL.into()),
+            serial_cfg(),
+            false,
+            None,
+            None,
+            &mailbox.control_sender(),
+            None,
+            Some(token),
+        );
+        match result {
+            Err(OpenFailure::Cancelled) if cause != "close-fails" => {}
+            Err(OpenFailure::CloseUnconfirmed(error)) if cause == "close-fails" => {
+                assert!(matches!(*error, OpenFailure::Cancelled))
+            }
+            _ => panic!("adopt 前取消必須關閉，不得啟動 bridge"),
+        }
+        assert_eq!(m.device(REAL).close_count(), 1);
+        assert_eq!(m.serial.open_attempts(REAL), 1);
+        assert!(m.device(REAL).take_tx().is_empty());
+        assert_eq!(
+            ctx.shared.unconfirmed_closes.contains(BY),
+            cause == "close-fails"
+        );
+        assert!(matches!(
+            lock(&ctx.shared.inner).custody.terminals[&token].handle,
+            TerminalHandle::Closed | TerminalHandle::Failed { .. }
+        ));
+    }
+}
+
+#[test]
+fn adopt_claims_real_worker_and_drain_returns_matching_receipt() {
+    let m = rig();
+    let (mut exec, _) = executor(&m);
+    let epoch = 83;
+    let rx = RxShared::new(RX_WINDOW_MAX_CHARS, 0);
+    lock(&exec.opened_rx).insert(epoch, rx.clone());
+    lock(&exec.opened_listener).insert(epoch);
+    exec.serial_console_port = Some("/fake/console".into());
+    let token = {
+        let mut inner = lock(&exec.shared.inner);
+        let token = inner
+            .custody
+            .register(
+                BY,
+                REAL,
+                CustodyOwner::Session {
+                    actor: exec.actor_id,
+                },
+                CustodyTaker::OpenJob {
+                    actor: exec.actor_id,
+                },
+            )
+            .unwrap();
+        inner
+            .custody
+            .adopt_bridged(
+                token,
+                epoch,
+                IoWorker::dummy(epoch, exec.shared.wal.clone(), exec.fence.clone()),
+            )
+            .unwrap();
+        token
+    };
+    let (tx, events) = crate::mailbox::control_channel(8);
+    exec.execute(
+        Effect::AdoptBridge {
+            epoch,
+            real_path: REAL.into(),
+            worker: IoWorker::dummy(epoch, exec.shared.wal.clone(), exec.fence.clone()),
+        },
+        &tx,
+        &tx,
+    );
+    assert!(Arc::ptr_eq(&exec.rx, &rx));
+    assert!(Arc::ptr_eq(&lock(&exec.io.current_rx), &rx));
+    assert!(lock(&exec.workers).contains_key(&epoch));
+    assert!(!lock(&exec.shared.inner).custody.custody.contains_key(BY));
+    assert!(
+        !lock(&exec.shared.inner)
+            .custody
+            .terminals
+            .contains_key(&token),
+        "接手不是關閉回條"
+    );
+    assert_eq!(exec.listener_epoch, Some(epoch));
+    assert!(m
+        .warnings()
+        .iter()
+        .any(|w| w.contains("沒有可用的 ConsoleHub") && w.contains("/fake/console")));
+    exec.execute(
+        Effect::BeginDrain {
+            stop_id: crate::drain::StopId(17),
+            epoch,
+        },
+        &tx,
+        &tx,
+    );
+    assert!(!lock(&exec.workers).contains_key(&epoch));
+    assert_eq!(exec.listener_epoch, None);
+    let ControlEvent::WorkerStopped(receipt) = events.recv_timeout(WAIT).unwrap() else {
+        panic!("排空回條")
+    };
+    assert_eq!(receipt.epoch, epoch);
+    assert_eq!(receipt.stop_id, crate::drain::StopId(17));
+}
+
+#[test]
+fn finish_worker_settles_taken_close_and_abandoned_external_open() {
+    for taken in [false, true] {
+        let m = rig();
+        let shared = &m.mgr.shared;
+        let (ctx, _) = context(&m);
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        {
+            let mut inner = lock(&shared.inner);
+            let token = inner
+                .custody
+                .register(
+                    BY,
+                    REAL,
+                    CustodyOwner::Session {
+                        actor: ctx.actor_id,
+                    },
+                    CustodyTaker::Worker("external".into()),
+                )
+                .unwrap();
+            op.set_custody_token(token);
+            if taken {
+                inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::Taken {
+                    taker: CustodyTaker::Worker("external".into()),
+                };
+                op.handle_closed.store(true, Ordering::SeqCst);
+            }
+            inner.inflight.insert(BY.into(), op.clone());
+        }
+        assert!(!shared.finish_worker_op(BY, &op, None));
+        let inner = lock(&shared.inner);
+        assert!(!inner.inflight.contains_key(BY));
+        assert!(!inner.custody.custody.contains_key(BY));
+        assert!(matches!(
+            (
+                &inner.custody.terminals[&op.custody_token().unwrap()].handle,
+                taken
+            ),
+            (TerminalHandle::Closed, true) | (TerminalHandle::NoHandle, false)
+        ));
+        assert_eq!(m.serial.open_attempts(REAL), 0);
+    }
+}
+
+#[test]
+fn rematerialize_updates_secondary_indexes_and_keeps_committed_model_on_disk_failure() {
+    for race in [
+        "normal",
+        "changed-device",
+        "removed",
+        "write-fails",
+        "collision",
+    ] {
+        let yaml = format!("{SHELL_PROFILE}  - {{com: COM1, profile: t, act_no: 2, alias: replacement+1, device_by_id: other-board}}\n");
+        let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+        let shared = &m.mgr.shared;
+        let mut tpl = lock(&shared.inner).sessions["t:COM0"]
+            .profile
+            .template
+            .clone();
+        tpl.profile_name = "replacement".into();
+        shared.model_apply(StateDelta::AliasSet {
+            alias: "t+1".into(),
+            row: Some(alias_row("t:COM0", "t+1", "now")),
+        });
+        {
+            let mut inner = lock(&shared.inner);
+            inner.probe_paths.insert("t:COM0".into(), REAL.into());
+            inner.interactive.insert("lease-A".into(), "t:COM0".into());
+            inner.interactive.insert("lease-B".into(), "t:COM1".into());
+            if race == "collision" {
+                let mut other = inner.sessions.shift_remove("t:COM1").unwrap();
+                other.sid = "replacement:COM0".into();
+                inner.sessions.insert(other.sid.clone(), other);
+            }
+        }
+        if race == "write-fails" {
+            m.fs.fail_next_atomic_write(PalError::plain(PalErrorKind::Io, "改名落盤拒絕"));
+        }
+        if matches!(race, "changed-device" | "removed") {
+            let weak = Arc::downgrade(shared);
+            *lock(&shared.rematerialize_after_set_profile_hook) = Some((
+                "t:COM0".into(),
+                Box::new(move || {
+                    let shared = weak.upgrade().unwrap();
+                    if race == "removed" {
+                        let old = lock(&shared.inner).sessions.shift_remove("t:COM0");
+                        drop(old);
+                    } else {
+                        lock(&shared.inner)
+                            .sessions
+                            .get_mut("t:COM0")
+                            .unwrap()
+                            .profile
+                            .device_by_id = "raced-board".into();
+                    }
+                }),
+            ));
+        }
+        let result = shared.rematerialize("t:COM0", &tpl, "pin");
+        if race == "collision" {
+            assert_eq!(result, None);
+            assert!(lock(&shared.inner).sessions.contains_key("t:COM0"));
+            assert_eq!(
+                lock(&shared.inner)
+                    .probe_paths
+                    .get("t:COM0")
+                    .map(String::as_str),
+                Some(REAL)
+            );
+            continue;
+        }
+        assert_eq!(result.as_deref(), Some("replacement:COM0"));
+        let inner = lock(&shared.inner);
+        assert!(!inner.probe_paths.contains_key("t:COM0"));
+        assert_eq!(
+            inner
+                .probe_paths
+                .get("replacement:COM0")
+                .map(String::as_str),
+            Some(REAL)
+        );
+        assert_eq!(inner.interactive["lease-A"], "replacement:COM0");
+        assert_eq!(inner.interactive["lease-B"], "t:COM1");
+        if race != "removed" {
+            let entry = &inner.sessions["replacement:COM0"];
+            assert_ne!(
+                entry.profile.alias, "replacement+1",
+                "不得搶走其他 session 的 alias"
+            );
+            assert_eq!(entry.profile.device_by_id, BY);
+            assert_eq!(*lock(&entry.io.sid), "replacement:COM0");
+        }
+        drop(inner);
+        assert!(
+            !shared.model_snapshot().aliases.contains_key("t+1"),
+            "舊 automatic alias 必須移除"
+        );
+        if race == "write-fails" {
+            assert!(m.warnings().iter().any(|w| w.contains("改名落盤拒絕")));
+            assert!(
+                m.load_state_now().aliases.contains_key("t+1"),
+                "磁碟保留失敗前版本"
+            );
+        }
+        if race == "removed" {
+            assert!(m.warnings().iter().any(|w| w.contains("保管身分改名失敗")));
+        }
+    }
+}
+
+#[test]
+fn alias_plan_falls_back_when_requested_alias_is_already_active_elsewhere() {
+    let yaml = format!("{SHELL_PROFILE}  - {{com: COM1, profile: t, act_no: 2, alias: bench, device_by_id: other-board}}\n");
+    let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+    let inner = lock(&m.mgr.shared.inner);
+    let registry = AliasRegistry::load(
+        [(
+            "bench".into(),
+            pydict! { "device_by_id" => BY, "assigned_at" => "now" },
+        )]
+        .into_iter()
+        .collect(),
+    );
+    let (active, changes) = alias_set_plan(
+        &inner,
+        registry,
+        AliasSetInput {
+            sid: "t:COM0",
+            by_id: BY,
+            source: "detected",
+            profile: &inner.sessions["t:COM0"].profile,
+            requested_alias: "bench",
+            now_iso: "later",
+        },
+    );
+    assert_ne!(active, "bench");
+    assert_eq!(active, "t+1");
+    assert!(
+        !changes.iter().any(|(name, _)| name == "bench"),
+        "同板的 by-id 指派必須完整保留"
+    );
+    assert!(changes.iter().any(|(name, row)| name == &active
+        && row.get("session_id").and_then(PyValue::as_str) == Some("t:COM0")));
+}
+
+#[test]
+fn weak_reaper_without_manager_drains_real_workers_and_emits_receipts() {
+    use crate::custody::{ActorExitedJob, ReaperCallback, ReaperCmd, ReclaimWorker};
+    let m = rig();
+    let callback = WeakSharedReaper(std::sync::Weak::new());
+    let (ctx, _) = context(&m);
+    let (tx, events) = crate::mailbox::control_channel(8);
+    for direct in [false, true] {
+        let epoch = if direct { 92 } else { 91 };
+        let worker = IoWorker::dummy(epoch, ctx.shared.wal.clone(), ctx.fence.clone());
+        let pending = callback.handle_cmd(
+            if direct {
+                ReaperCmd::Reclaim {
+                    actor: ctx.actor_id,
+                    token: epoch,
+                    epoch,
+                    worker: Box::new(ReclaimWorker::Real(worker)),
+                }
+            } else {
+                ReaperCmd::RunJob {
+                    job: Box::new(ActorExitedJob::DrainBridge {
+                        token: epoch,
+                        by_id: BY.into(),
+                        epoch,
+                        stop_id: crate::drain::StopId(19),
+                        worker: Some(ReclaimWorker::Real(worker)),
+                    }),
+                }
+            },
+            &tx,
+        );
+        assert_eq!(pending, usize::from(direct));
+        let ControlEvent::WorkerStopped(receipt) = events.recv_timeout(WAIT).unwrap() else {
+            panic!("弱回收者必須完成排空")
+        };
+        assert_eq!(receipt.epoch, epoch);
+        assert_eq!(
+            receipt.stop_id,
+            crate::drain::StopId(if direct { 0 } else { 19 })
+        );
+    }
+    assert!(m.device(REAL).take_tx().is_empty());
+}
+
+#[test]
+fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
+    use crate::human_console::hub::{HubCmd, HubCritical, HubHandle, HubStatus};
+    use crate::human_console::out_ring::OutItem;
+    use sw_pal::console_pty::ConsoleTransportFactory;
+    for disconnected in [false, true] {
+        let m = rig();
+        let (mut exec, _) = executor(&m);
+        let factory = sw_pal::fakes::console::FakeConsoleFactory::new(sw_pal::ConsoleKind::Pty);
+        let mux = factory.new_mux().unwrap();
+        let (cmd, received) = crossbeam_channel::bounded(8);
+        let (rx, _rx_receiver) = crossbeam_channel::bounded(8);
+        let status = Arc::new(HubStatus::new());
+        let critical = Arc::new(Mutex::new(HubCritical::default()));
+        exec.hub = Some(Arc::new(HubHandle {
+            cmd,
+            rx,
+            critical: critical.clone(),
+            waker: mux.waker(),
+            status: status.clone(),
+            input_epoch: Arc::new(AtomicU64::new(0)),
+            join: Mutex::new(None),
+        }));
+        let (tx, events) = crate::mailbox::control_channel(8);
+        let received = if disconnected {
+            drop(received);
+            None
+        } else {
+            Some(received)
+        };
+        exec.serial_console_port = Some("/fake/console".into());
+        lock(&exec.opened_listener).insert(5);
+        exec.execute(
+            Effect::AdoptBridge {
+                epoch: 5,
+                real_path: REAL.into(),
+                worker: IoWorker::dummy(5, exec.shared.wal.clone(), exec.fence.clone()),
+            },
+            &tx,
+            &tx,
+        );
+        if let Some(received) = &received {
+            assert!(
+                matches!(received.recv_timeout(WAIT).unwrap(), HubCmd::OpenCom0com { port, close_generation: 0 } if port == "/fake/console")
+            );
+            assert_eq!(status.open_com0com_enqueued.load(Ordering::Acquire), 1);
+            exec.execute(
+                Effect::ConsoleOut {
+                    client_id: "client-A".into(),
+                    item: OutItem::Control(b"reply".to_vec()),
+                },
+                &tx,
+                &tx,
+            );
+            assert!(
+                matches!(received.recv_timeout(WAIT).unwrap(), HubCmd::Out { client_id, item: OutItem::Control(bytes) } if client_id == "client-A" && bytes == b"reply")
+            );
+        }
+        exec.execute(
+            Effect::ConsoleClose {
+                client_id: "client-A".into(),
+            },
+            &tx,
+            &tx,
+        );
+        assert!(lock(&critical).close.contains(&"client-A".to_string()));
+        exec.execute(
+            Effect::ConsoleCloseAllExcept {
+                keep: vec!["client-B".into()],
+            },
+            &tx,
+            &tx,
+        );
+        assert_eq!(
+            lock(&critical).close_all_keep,
+            Some(vec!["client-B".into()])
+        );
+        exec.execute(Effect::ConsoleCloseAll, &tx, &tx);
+        assert!(lock(&critical).close_all);
+        assert!(lock(&critical).close_all_keep.is_none());
+        exec.execute(
+            Effect::BeginDrain {
+                stop_id: crate::drain::StopId(20),
+                epoch: 5,
+            },
+            &tx,
+            &tx,
+        );
+        if let Some(received) = &received {
+            assert!(matches!(
+                received.recv_timeout(WAIT).unwrap(),
+                HubCmd::StopListener
+            ));
+        } else {
+            assert_eq!(status.open_com0com_enqueued.load(Ordering::Acquire), 0);
+            assert!(m
+                .warnings()
+                .iter()
+                .any(|w| w.contains("serial console 開啟命令送不進 hub")));
+            assert!(m
+                .warnings()
+                .iter()
+                .any(|w| w.contains("console listener 停止命令送不進 hub")));
+        }
+        assert!(
+            matches!(events.recv_timeout(WAIT).unwrap(), ControlEvent::WorkerStopped(receipt) if receipt.stop_id == crate::drain::StopId(20) && receipt.epoch == 5)
+        );
+        assert_eq!(exec.listener_epoch, None);
+    }
+}
+
+#[test]
+fn human_pump_capacity_refusal_is_reported_without_losing_first_submission() {
+    let m = rig();
+    let (mut exec, _) = executor(&m);
+    let (entered, arrival) = crossbeam_channel::bounded(1);
+    let (resume, released) = crossbeam_channel::bounded(1);
+    struct Resume(crossbeam_channel::Sender<()>);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(());
+        }
+    }
+    exec.rx
+        .set_human_pump_before_take_hook_for_test(Some(Arc::new(move || {
+            entered.send(()).unwrap();
+            released.recv_timeout(WAIT).expect("等待 pump 放行逾時");
+        })));
+    let _resume = Resume(resume.clone());
+    let (tx, events) = crate::mailbox::control_channel(8);
+    lock(&exec.workers).insert(
+        7,
+        IoWorker::dummy(7, exec.shared.wal.clone(), exec.fence.clone()),
+    );
+    let make_permit = |id| TxPermit {
+        op_id: OpId(id),
+        epoch: 7,
+        owner_gen: 0,
+        fsm_gen: 0,
+        class: TxClass::HumanRaw,
+        source: "human".into(),
+        cmd_id: None,
+        log: true,
+        secret_tx: None,
+        input_epoch: None,
+        replay_hold: None,
+        probe_id: None,
+    };
+    let first = HumanTxTag::new_for_test(1, "human", 1, 0, TxClass::HumanRaw, 1);
+    let second = HumanTxTag::new_for_test(2, "human", 1, 0, TxClass::HumanRaw, 1);
+    exec.prepared_human_guards
+        .push_back(exec.rx.begin_human_submit());
+    exec.human_tx(first.clone(), make_permit(101), b"a".to_vec(), &tx);
+    arrival.recv_timeout(WAIT).expect("pump 尚未到達取件閘門");
+    exec.prepared_human_guards
+        .push_back(exec.rx.begin_human_submit());
+    exec.human_tx(second.clone(), make_permit(102), b"b".to_vec(), &tx);
+    let ControlEvent::HumanTxCompleted { tag, report } = events.recv_timeout(WAIT).unwrap() else {
+        panic!("滿載拒收回條")
+    };
+    assert_eq!(tag, second);
+    assert_eq!(report.op_id, OpId(102));
+    assert_eq!(report.result.outcome, TxOutcome::NotSubmitted);
+    assert!(report.wal.is_none());
+    assert!(m
+        .warnings()
+        .iter()
+        .any(|w| w.contains("human TX pump 已滿")));
+    resume.send(()).unwrap();
+    let ControlEvent::HumanTxCompleted { tag, report } = events.recv_timeout(WAIT).unwrap() else {
+        panic!("第一筆工作仍須結算")
+    };
+    assert_eq!(tag, first);
+    assert_eq!(report.op_id, OpId(101));
+    assert_eq!(report.epoch, 7);
+    assert!(m.device(REAL).take_tx().is_empty());
+    exec.pumps.remove(&7).unwrap().stop();
+    let worker = lock(&exec.workers).remove(&7).unwrap();
+    worker.finish_async(crate::drain::StopId(21), tx);
+    assert!(
+        matches!(events.recv_timeout(WAIT).unwrap(), ControlEvent::WorkerStopped(receipt) if receipt.stop_id == crate::drain::StopId(21))
+    );
+}
+
+#[test]
+fn release_pending_worker_claim_keeps_token_deadline_and_cancellation() {
+    for ledger in [false, true] {
+        let m = rig();
+        let shared = &m.mgr.shared;
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        let mut inner = lock(&shared.inner);
+        let token = ledger.then(|| {
+            let actor = inner.actor_id("t:COM0").unwrap();
+            inner
+                .custody
+                .register(
+                    BY,
+                    REAL,
+                    CustodyOwner::Session { actor },
+                    CustodyTaker::Worker("pending".into()),
+                )
+                .unwrap()
+        });
+        if let Some(token) = token {
+            op.set_custody_token(token);
+        }
+        inner.inflight.insert(BY.into(), op.clone());
+        let first = Instant::now() + WAIT;
+        let mut claimed = None;
+        for candidate in [first, first + WAIT] {
+            let (claims, parts) =
+                Shared::claim_by_id_for_release_locked(&mut inner, "t:COM0", BY, candidate);
+            assert!(parts.is_none());
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].outcome, CustodyClaimOutcome::Cancelled);
+            assert_eq!(claims[0].deadline, first);
+            assert_eq!(*claimed.get_or_insert(claims[0].token), claims[0].token);
+            assert!(op.cancelled.load(Ordering::SeqCst));
+            assert_eq!(lock(&op.release_watch).as_ref().unwrap().sids, ["t:COM0"]);
+            if ledger {
+                let record = &inner.custody.custody[BY];
+                assert_eq!(record.cancel, Some(crate::custody::CustodyCancel::Release));
+                assert_eq!(record.release_deadline, Some(first));
+            }
+        }
+        inner.inflight.clear();
+        inner.custody.custody.clear();
+        assert_eq!(m.serial.open_attempts(REAL), 0);
+    }
+}
+
+#[test]
+fn release_owned_custody_tracks_opening_and_failed_close_without_reopening() {
+    for failed in [false, true] {
+        let m = rig();
+        let mut inner = lock(&m.mgr.shared.inner);
+        let actor = inner.actor_id("t:COM0").unwrap();
+        let token = inner
+            .custody
+            .register(
+                BY,
+                REAL,
+                CustodyOwner::Session { actor },
+                CustodyTaker::OpenJob { actor },
+            )
+            .unwrap();
+        if failed {
+            inner.custody.custody.get_mut(BY).unwrap().phase = CustodyPhase::CloseFailed {
+                error: "關閉未確認".into(),
+            };
+        }
+        let first = Instant::now() + WAIT;
+        for candidate in [first, first + WAIT] {
+            let (claims, parts) =
+                Shared::claim_by_id_for_release_locked(&mut inner, "t:COM0", BY, candidate);
+            assert!(parts.is_none());
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].token, token);
+            assert_eq!(claims[0].deadline, first);
+            assert_eq!(
+                claims[0].outcome,
+                if failed {
+                    CustodyClaimOutcome::Failed
+                } else {
+                    CustodyClaimOutcome::Cancelled
+                }
+            );
+            if !failed {
+                assert_eq!(
+                    inner.custody.custody[BY].cancel,
+                    Some(crate::custody::CustodyCancel::Release)
+                );
+            }
+        }
+        inner.custody.custody.clear();
+        assert_eq!(m.serial.open_attempts(REAL), 0);
+    }
+}
+
+#[test]
+fn reattach_preconditions_preserve_binding_and_never_probe() {
+    for gate in [
+        "cancelled",
+        "placeholder",
+        "missing",
+        "released",
+        "detected",
+        "pin",
+        "pin-change",
+    ] {
+        let yaml = SHELL_PROFILE.replace(
+            "targets:",
+            "  replacement:\n    platform: passthrough\ntargets:",
+        );
+        let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+        m.add_device_at(BY, REAL);
+        let shared = &m.mgr.shared;
+        let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+        let mut sid = "t:COM0";
+        match gate {
+            "cancelled" => op.cancel(),
+            "placeholder" => {
+                lock(&shared.inner)
+                    .sessions
+                    .get_mut(sid)
+                    .unwrap()
+                    .released_placeholder = true
+            }
+            "missing" => sid = "missing",
+            "released" => shared.model_apply(StateDelta::Released {
+                sid: sid.into(),
+                row: ReleasedRow {
+                    by_id: BY.into(),
+                    released_by: "測試".into(),
+                    released_at: PyValue::Null,
+                    reason: PyValue::Null,
+                },
+            }),
+            "pin" | "pin-change" => {
+                lock(&shared.inner)
+                    .sessions
+                    .get_mut(sid)
+                    .unwrap()
+                    .profile_source = "fallback".into();
+                let name = if gate == "pin-change" {
+                    "replacement"
+                } else {
+                    "t"
+                };
+                shared.model_apply(StateDelta::Pin {
+                    device_key: BY.into(),
+                    profile: Some(name.into()),
+                });
+            }
+            "detected" => {
+                lock(&shared.inner)
+                    .sessions
+                    .get_mut(sid)
+                    .unwrap()
+                    .profile_source = "detected".into()
+            }
+            _ => unreachable!(),
+        }
+        shared.reattach_existing(sid, BY, &op);
+        assert_eq!(m.serial.open_attempts(REAL), 0, "{gate} 不可另開 PROBE");
+        assert!(m.device(REAL).take_tx().is_empty());
+        let inner = lock(&shared.inner);
+        assert!(inner.custody.custody.is_empty());
+        if gate == "pin-change" {
+            assert!(inner.sessions.contains_key("replacement:COM0"));
+            assert!(!inner.sessions.contains_key("t:COM0"));
+        } else {
+            assert_eq!(inner.sessions["t:COM0"].profile.device_by_id, BY);
+        }
+    }
+}
+
+#[test]
+fn bootstrap_restores_automatic_suffix_and_avoids_live_alias_collision() {
+    for collision in [false, true] {
+        let mut loaded = LoadedState::default();
+        loaded.released.insert(
+            "t:COM8".into(),
+            ReleasedRow {
+                by_id: "released-board".into(),
+                released_by: "測試".into(),
+                released_at: PyValue::Null,
+                reason: PyValue::Null,
+            },
+        );
+        loaded
+            .aliases
+            .insert("t+12".into(), alias_row("t:COM8", "t+12", "now"));
+        let yaml = if collision {
+            format!("{SHELL_PROFILE}  - {{com: COM1, profile: t, act_no: 2, alias: t+12, device_by_id: other-board}}\n")
+        } else {
+            SHELL_PROFILE.into()
+        };
+        let m = ManagerRig::with(&yaml, loaded, None);
+        let inner = lock(&m.mgr.shared.inner);
+        let profile = &inner.sessions["t:COM8"].profile;
+        assert_eq!(pyint_i128(&profile.act_no), if collision { 9 } else { 12 });
+        assert_eq!(profile.alias, if collision { "t+9" } else { "t+12" });
+        assert_eq!(profile.device_by_id, "released-board");
+        drop(inner);
+        assert_eq!(m.state_of("COM8").as_deref(), Some("RELEASED"));
+        let saved = m.load_state_now();
+        assert!(saved.released.contains_key("t:COM8"));
+        if collision {
+            assert_eq!(
+                saved.aliases["t+12"].get("session_id"),
+                Some(&PyValue::from("t:COM1"))
+            );
+        }
+    }
+}
+
+#[test]
+fn bind_rejects_direct_and_scanned_alias_conflicts_without_persisting() {
+    let yaml = format!("{SHELL_PROFILE}  - {{com: COM1, profile: t, act_no: 2, alias: t+2, device_by_id: other-board}}\n");
+    let m = ManagerRig::with(&yaml, LoadedState::default(), None);
+    lock(&m.mgr.shared.inner).devices.insert(
+        "other-board".into(),
+        DeviceInfo {
+            by_id: "other-board".into(),
+            real_path: "/fake/other".into(),
+            aliases: vec!["other-alias".into()],
+        },
+    );
+    let before = m.load_state_now();
+    for requested in ["other-board", "other-alias"] {
+        let result = m.mgr.bind_with("COM0", requested, &mut None).unwrap();
+        assert_eq!(
+            result,
+            pydict! { "ok" => false, "error_code" => "DEVICE_ALREADY_BOUND", "device_by_id" => requested, "session_id" => "t:COM1" }
+        );
+        assert_eq!(m.load_state_now(), before);
+        assert_eq!(
+            lock(&m.mgr.shared.inner).sessions["t:COM0"]
+                .profile
+                .device_by_id,
+            BY
+        );
+    }
+}
+
+#[test]
+fn fallback_reattach_cancelled_before_registration_never_opens_or_probes() {
+    let m = rig();
+    publish_device(&m);
+    let shared = &m.mgr.shared;
+    lock(&shared.inner)
+        .sessions
+        .get_mut("t:COM0")
+        .unwrap()
+        .profile_source = "fallback".into();
+    let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+    let cancel = op.clone();
+    m.mgr
+        .set_external_attach_pre_register_hook_for_test(BY, Box::new(move || cancel.cancel()));
+    shared.reattach_existing("t:COM0", BY, &op);
+    assert!(op.cancelled.load(Ordering::SeqCst));
+    assert_eq!(op.custody_token(), None);
+    assert_eq!(m.serial.open_attempts(REAL), 0);
+    assert!(m.device(REAL).take_tx().is_empty());
+    assert!(lock(&shared.inner).custody.custody.is_empty());
+    let state = shared.session_public("t:COM0").unwrap();
+    assert_eq!(str_of(&state, "state").as_deref(), Some("DETACHED"));
+}
+
+#[test]
+fn fallback_reattach_cancelled_during_open_closes_without_probe_or_reopen() {
+    let m = rig();
+    publish_device(&m);
+    let shared = &m.mgr.shared;
+    lock(&shared.inner)
+        .sessions
+        .get_mut("t:COM0")
+        .unwrap()
+        .profile_source = "fallback".into();
+    let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
+    m.serial.block_open(REAL);
+    std::thread::scope(|scope| {
+        struct Release<'a>(&'a support::RigSerial);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.release_open(REAL);
+            }
+        }
+        let _release = Release(&m.serial);
+        let worker_op = op.clone();
+        let worker = scope.spawn(move || shared.reattach_existing("t:COM0", BY, &worker_op));
+        m.serial.wait_open_attempts(REAL, 1, WAIT);
+        op.cancel();
+        m.serial.release_open(REAL);
+        worker.join().unwrap();
+    });
+    let token = op.custody_token().expect("開埠前已登記保管 token");
+    assert!(matches!(
+        lock(&shared.inner).custody.terminals[&token].handle,
+        TerminalHandle::Closed
+    ));
+    assert_eq!(m.serial.open_attempts(REAL), 1);
+    assert_eq!(m.device(REAL).close_count(), 1);
+    assert!(!m.device(REAL).is_open());
+    assert!(m.device(REAL).take_tx().is_empty());
+    assert!(!shared.unconfirmed_closes.contains(BY));
+}
