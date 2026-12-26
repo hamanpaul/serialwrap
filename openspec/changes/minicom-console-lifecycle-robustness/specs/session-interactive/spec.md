@@ -86,9 +86,7 @@ bridge SHALL 提供一個 public 存取面，於**單次 `_state_lock` critical 
 
 ### Requirement: peer-liveness SHALL 在兩個鎖之外計算
 
-`SessionManager` 的週期 self-heal 與 reaper 在週期 readiness tick（`reconcile_readiness`）需判斷 bridge ownership/agent/flash 狀態時：
-
-peer-liveness（`console_has_external_peer`，需掃 `/proc`）SHALL 在**兩個鎖之外**單獨計算（與 reaper 共用同一次 `/proc` 掃描），SHALL NOT 在持 `_state_lock` 或 `SessionManager._lock` 時執行。
+`SessionManager` 的週期 self-heal 與 reaper 在週期 readiness tick（`reconcile_readiness`）需判斷 bridge ownership/agent/flash 狀態時：peer-liveness（`console_has_external_peer`，需掃 `/proc`）SHALL 在**兩個鎖之外**單獨計算（與 reaper 共用同一次 `/proc` 掃描），SHALL NOT 在持 `_state_lock` 或 `SessionManager._lock` 時執行。
 
 #### Scenario: peer 掃描在兩鎖外共用
 
