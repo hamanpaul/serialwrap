@@ -139,6 +139,8 @@ fn poll_readable(fds: &[RawFd], timeout: Duration) -> PalResult<Option<usize>> {
         for p in &mut pfds {
             p.revents = 0;
         }
+        #[cfg(feature = "test-fakes")]
+        super::test_hooks::polling(timeout_ms(remaining));
         // SAFETY: pfds 為有效的 pollfd 陣列，長度與傳入一致。
         let n = unsafe {
             libc::poll(
@@ -237,4 +239,49 @@ impl RpcListener for TcpRpcListener {
     }
 
     fn close(self: Box<Self>) {}
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod idle_wait_tests {
+    use super::*;
+    use crate::traits::RpcServerStream;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    fn verify(ep: EndpointSpec) {
+        let wake = super::super::RpcWake::new().unwrap();
+        let mut listener = bind(&ep, &ListenOptions { mode: 0o600, group: None, ensure_dir_mode: None }).unwrap();
+        let mut peer: Box<dyn RpcServerStream> = match &ep {
+            EndpointSpec::Unix(path) => Box::new(std::os::unix::net::UnixStream::connect(path).unwrap()),
+            EndpointSpec::Tcp { host, port } => Box::new(std::net::TcpStream::connect((host.as_str(), *port)).unwrap()),
+        };
+        peer.write_all(b"x").unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let out = log.clone();
+        super::super::test_hooks::observe_poll(Some(Box::new(move |ms| out.lock().unwrap().push(ms))));
+        let mut stream = listener.accept_with_wake(&wake).unwrap().unwrap();
+        let accept = std::mem::take(&mut *log.lock().unwrap());
+        let mut b = [0; 1];
+        stream.read_with_wake(&mut b, &wake).unwrap();
+        let read = std::mem::take(&mut *log.lock().unwrap());
+        super::super::test_hooks::observe_poll(None);
+        listener.close();
+        assert_eq!(accept.first(), Some(&-1), "R1：原生 accept 的第一次 OS poll 必須無期限");
+        assert_eq!(read, [-1], "R1：原生 read 必須進入無期限 OS poll，不能退回讀取 timeout");
+        assert_eq!(b, *b"x");
+    }
+    /// R1（V053-43a1987-4）：原生 UDS 的 accept 與 read 各核對真正 poll 參數。
+    #[test]
+    fn r1_native_uds_has_no_idle_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        verify(EndpointSpec::Unix(dir.path().join("rpc.sock").into_os_string()));
+    }
+    /// R1（V053-43a1987-4）：TCP 同樣不得只靠替身自行宣稱沒有 timeout。
+    #[test]
+    fn r1_native_tcp_has_no_idle_deadline() {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        verify(EndpointSpec::Tcp { host: "127.0.0.1".into(), port });
+    }
 }

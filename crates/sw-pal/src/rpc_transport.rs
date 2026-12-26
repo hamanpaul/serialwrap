@@ -9,6 +9,8 @@ pub mod posix;
 #[cfg(windows)]
 pub mod windows;
 
+#[cfg(feature = "test-fakes")]
+pub mod test_hooks;
 mod wake;
 pub use wake::RpcWake;
 

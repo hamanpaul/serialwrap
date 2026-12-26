@@ -199,8 +199,8 @@ fn r5_accept_resource_error_backs_off() {
     }
     impl RpcListener for Fail {
         fn accept(&mut self, _: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
-            self.tx.send(Instant::now()).unwrap();
             self.release.recv_timeout(GUARD).unwrap();
+            self.tx.send(Instant::now()).unwrap();
             Err(PalError::from_errno(24))
         }
         fn close(self: Box<Self>) {}
@@ -213,12 +213,14 @@ fn r5_accept_resource_error_backs_off() {
         Arc::new(Echo),
         stop_accept.clone(),
     );
+    release.send(()).unwrap();
     let a = rx.recv_timeout(GUARD).unwrap();
     release.send(()).unwrap();
     let b = rx.recv_timeout(GUARD).unwrap();
     stop_accept.request();
     let j = std::thread::spawn(move || server.stop(GUARD));
-    release.send(()).unwrap();
+    // 若停止與第三次 accept 並行，仍放行它；沒有第三次時 send 也可成功。
+    let _ = release.send(());
     assert!(j.join().unwrap());
     assert!(b.duration_since(a) >= Duration::from_millis(50));
 }
@@ -357,15 +359,61 @@ fn r5_stop_interrupts_resource_error_backoff() {
     struct Fail(mpsc::Sender<()>);
     impl RpcListener for Fail {
         fn accept(&mut self, _: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
-            self.0.send(()).unwrap();
+            let tx = self.0.clone();
+            sw_pal::rpc_transport::test_hooks::observe_wait(Some(Box::new(move |timeout| {
+                assert!(timeout.is_some(), "R5：必須已登記錯誤退避");
+                tx.send(()).unwrap();
+            })));
             Err(PalError::from_errno(24))
         }
         fn close(self: Box<Self>) {}
     }
     let (tx, rx) = mpsc::channel();
     let server = RpcServer::start(Box::new(Fail(tx)), Arc::new(Echo));
+    // pending 鎖內的事件證明退避已登記；stop 通知不能從檢查與等待間漏掉。
     rx.recv_timeout(GUARD).unwrap();
     let started = Instant::now();
     assert!(server.stop(GUARD));
     assert!(started.elapsed() < Duration::from_millis(50));
+}
+
+/// R2／R5（V053-43a1987-1）：accept 成功後通知配置耗盡，已收請求仍須回覆。
+#[test]
+fn r2_r5_wake_exhaustion_does_not_discard_accepted_request() {
+    struct LastSlot(Option<Box<dyn RpcServerStream>>);
+    impl RpcListener for LastSlot {
+        fn accept(&mut self, _: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+            unreachable!("本替身必須使用通知等待")
+        }
+        fn accept_with_wake(&mut self, wake: &sw_pal::rpc_transport::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+            if let Some(stream) = self.0.take() {
+                // 精確注入 accept 用掉最後描述元後的 eventfd EMFILE。
+                sw_pal::rpc_transport::test_hooks::fail_next_wake();
+                Ok(Some(stream))
+            } else {
+                wake.wait(None)?;
+                Ok(None)
+            }
+        }
+        fn close(self: Box<Self>) {}
+    }
+    let (mut peer, stream) = MemStream::pair();
+    peer.write_all(b"{\"id\":1,\"method\":\"health.ping\"}\n").unwrap();
+    peer.set_read_timeout(Some(GUARD)).unwrap();
+    let server = RpcServer::start(Box::new(LastSlot(Some(Box::new(stream)))), Arc::new(Echo));
+    let mut reply = [0; 19];
+    let got = peer.read_exact(&mut reply);
+    assert!(server.stop(GUARD));
+    got.expect("R2：不能因 accept 後的通知配置失敗而丟棄請求");
+    assert_eq!(&reply, b"{\"id\":1,\"ok\":true}\n");
+}
+/// R2／R4（V053-43a1987-3）：裸 Windows stream 必須使用有界讀取相容路徑。
+/// 本輪禁止 Windows 程式；原始碼守衛另由 Windows 原生雙讀者案例承接。
+#[test]
+fn r2_r4_raw_windows_stream_keeps_bounded_compatibility_read() {
+    let source = include_str!("../../sw-pal/src/rpc_transport/windows.rs");
+    let implementation = source.split("impl RpcServerStream for std::net::TcpStream {").nth(1).unwrap()
+        .split("fn shutdown_read").next().unwrap();
+    assert!(!implementation.contains("fn read_with_wake"),
+        "裸阻塞 TcpStream 不可在 WSAPoll 後進入無期限 read；須繼承 100 ms 相容路徑");
 }

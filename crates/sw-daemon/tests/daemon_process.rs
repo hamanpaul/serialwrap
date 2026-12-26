@@ -2815,3 +2815,14 @@ fn windows_ctrl_parent() {
     run_event(ConsoleControlEvent::CtrlC, "CTRL_C_EVENT");
     run_event(ConsoleControlEvent::CtrlBreak, "CTRL_BREAK_EVENT");
 }
+
+/// R2／R5（V053-43a1987-2）：停止通知配置失敗必須正常收尾，不能留下 UDS 路徑。
+#[test]
+fn r2_r5_rpc_wake_startup_failure_leaves_no_listener() {
+    let env = isolated_env();
+    let platform = in_process_platform(&env.vars, Vec::new(), Fixture::None);
+    sw_pal::rpc_transport::test_hooks::fail_next_wake();
+    let rc = run_with_hooks(vec!["serialwrapd".into()], platform, DaemonHooks::default());
+    assert_eq!(rc, 1);
+    assert!(!env.socket.exists(), "通知配置失敗後不得留下已 bind 的 socket");
+}

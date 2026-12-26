@@ -479,11 +479,20 @@ fn reap(conns: &Mutex<Vec<ConnEntry>>) {
 
 /// 資源不足與永久性 accept 錯誤必須真的退避；連線結束通知不重設期限，停止則立即返回。
 fn accept_retry(wake: &RpcWake, stopping: &AtomicBool) {
-    let deadline = Instant::now() + ACCEPT_RETRY;
+    accept_retry_with(stopping, Instant::now, |left| wake.wait(Some(left)));
+}
+
+// 與正式入口共用的時鐘／等待接點，測試只推進假時鐘，不靠觀測者排程湊出退避。
+fn accept_retry_with(
+    stopping: &AtomicBool,
+    mut now: impl FnMut() -> Instant,
+    mut wait: impl FnMut(Duration) -> PalResult<()>,
+) {
+    let deadline = now() + ACCEPT_RETRY;
     while !stopping.load(Ordering::SeqCst) {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.saturating_duration_since(now());
         if left.is_zero() { break; }
-        if wake.wait(Some(left)).is_err() { break; }
+        if wait(left).is_err() { break; }
     }
 }
 
@@ -966,5 +975,40 @@ mod tests {
         );
         assert_eq!(s_in_budget.out, payload);
         assert_eq!(s_in_budget.flushed, 1);
+    }
+}
+
+#[cfg(test)]
+mod retry_clock_tests {
+    use super::*;
+    use std::cell::Cell;
+    /// R5（V053-43a1987-5）：通知只能重查，不能提早重試或延長固定的 50 ms 期限。
+    #[test]
+    fn r5_retry_uses_exact_deadline_despite_early_notifications() {
+        let stopping = AtomicBool::new(false);
+        let base = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let mut waits = Vec::new();
+        accept_retry_with(&stopping, || base + elapsed.get(), |left| {
+            waits.push(left);
+            elapsed.set(elapsed.get() + left.min(Duration::from_millis(20)));
+            Ok(())
+        });
+        assert_eq!(waits, [50, 30, 10].map(Duration::from_millis));
+        assert_eq!(elapsed.get(), Duration::from_millis(50));
+    }
+    /// R2／R5：已登記等待後收到停止，假時鐘還在期限之前就必須返回。
+    #[test]
+    fn r2_r5_retry_stop_does_not_wait_for_deadline() {
+        let stopping = AtomicBool::new(false);
+        let now = Instant::now();
+        let mut calls = 0;
+        accept_retry_with(&stopping, || now, |left| {
+            assert_eq!(left, Duration::from_millis(50));
+            calls += 1;
+            stopping.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert_eq!(calls, 1);
     }
 }

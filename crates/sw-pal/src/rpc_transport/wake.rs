@@ -28,6 +28,8 @@ impl std::fmt::Debug for RpcWake {
 }
 impl RpcWake {
     pub fn new() -> PalResult<Arc<Self>> {
+        #[cfg(feature = "test-fakes")]
+        super::test_hooks::creating_wake()?;
         Ok(Arc::new(Self {
             pending: Mutex::new(false),
             changed: Condvar::new(),
@@ -46,6 +48,8 @@ impl RpcWake {
     pub fn wait(&self, timeout: Option<Duration>) -> PalResult<()> {
         // 退避不依賴可能失敗的 poll：即使 OS 回 ENOMEM／EBADF，也不會變成忙迴圈。
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "test-fakes")]
+        super::test_hooks::waiting(timeout);
         let mut pending = match timeout {
             Some(d) => {
                 self.changed
@@ -100,6 +104,8 @@ impl RpcWake {
                 fd.revents = 0;
             }
             let ms = timeout.map_or(-1, |d| super::timeout_ms(d.saturating_sub(start.elapsed())));
+            #[cfg(feature = "test-fakes")]
+            super::test_hooks::polling(ms);
             let rc = match poll(&mut fds, ms) {
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(crate::traits::posix_io_error(e)),
