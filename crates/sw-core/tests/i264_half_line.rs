@@ -2601,3 +2601,199 @@ fn i415_c1_continuous_partial_logs_keep_first_cap() {
         }
     }
 }
+
+/// V053-9daecc9-1／C1、C5：同流在換行兩側切分，C 前不補換行，批末半行也必須在 C 開閘。
+#[test]
+fn i415_review_continuous_log_partition_at_cap() {
+    for (regex, prompt) in [("(?m)^root@t:.*# ", READY_PROMPT), (".*[$#] $", "op3# ")] {
+        for mode in 0..3 {
+            for (period, width) in [(13 * MS, 4), (20 * MS, 1), (31 * MS, 12), (49 * MS, 37)] {
+                let g = shipped_rig(regex, prompt);
+                let h = &g.h;
+                let th = g.human(b"sh job.sh\r");
+                let id = submit(h, "printf X");
+                let tp = th + SEC;
+                advance_to(h, tp);
+                h.inject_rx_reader_processed(format!("\r\n{prompt}\r\nlog:").as_bytes());
+                let cap = sw_core::line_quiet::starvation_cap_ns(q_ns());
+                let mut at = tp;
+                let initial_seed = 0x415_9daecc9_u64;
+                let mut seed = initial_seed;
+                while at + period < tp + cap {
+                    at += period;
+                    advance_to(h, at);
+                    let line = format!("{}\r\n", "x".repeat(width));
+                    let batch = format!("{line}log:");
+                    match mode {
+                        0 => h.inject_rx_reader_processed(batch.as_bytes()),
+                        1 => {
+                            h.inject_rx_reader_processed(line.as_bytes());
+                            h.inject_rx_reader_processed(b"log:");
+                        }
+                        _ => {
+                            // 隨機切分全部使用 0 ns 間隔，同一資料流與發布時間只改切分位置。
+                            let mut from = 0;
+                            while from < batch.len() {
+                                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                                let to = (from + 1 + (seed >> 32) as usize % 9).min(batch.len());
+                                h.inject_rx_reader_processed(&batch.as_bytes()[from..to]);
+                                from = to;
+                            }
+                        }
+                    }
+                    assert_waiting(
+                        h,
+                        &id,
+                        &format!("mode={mode} period={period} width={width} seed={initial_seed}"),
+                    );
+                }
+                advance_to(h, tp + cap - 1);
+                assert_waiting(h, &id, "批末半行：C−1 ns");
+                advance_to(h, tp + cap);
+                let record = h.command_get(&id);
+                assert_eq!(record.get("status"), Some(&PyValue::from("running")),
+                "C：prompt={prompt} mode={mode} period={period} width={width} seed={initial_seed}：{record:?}");
+                wait_agent_tx(h, &id);
+                assert!(!h.rx.human_tx_state().pending_human, "C：pending 同時結清");
+                while at + period < tp + 3 * SEC {
+                    at = (at + period).max(h.clock.mono_ns() + period);
+                    advance_to(h, at);
+                    h.inject_rx_reader_processed(b"x\r\nlog:");
+                }
+                assert_eq!(cmd_tx_rows(h, &id).len(), 1, "三秒持續輸出只送一次 agent");
+                assert_eq!(
+                    reply_and_finish(h, &id, format!("\r\nprintf X\r\nX\r\n{prompt}").as_bytes())
+                        .get("status"),
+                    Some(&PyValue::from("done"))
+                );
+            }
+        }
+    }
+}
+
+/// V053-9daecc9-2／C2、C5：停頓後同批新 prompt＋半行，C 起點與零間隔分批一致。
+#[test]
+fn i415_review_restart_cap_uses_new_prompt_inside_batch() {
+    for split in [false, true] {
+        for (regex, prompt) in [("(?m)^root@t:.*# ", "root@t:/# "), (".*[$#] $", "op3# ")] {
+            let g = shipped_rig(regex, prompt);
+            let h = &g.h;
+            let th = g.human(b"sh job.sh\r");
+            let id = submit(h, "printf X");
+            advance_to(h, th + 10 * MS);
+            h.inject_rx_reader_processed(format!("{prompt}ec").as_bytes());
+            let tp = th + SEC;
+            advance_to(h, tp);
+            if split {
+                h.inject_rx_reader_processed(format!("\r\n{prompt}").as_bytes());
+                h.inject_rx_reader_processed(b"\r\nlog:");
+            } else {
+                h.inject_rx_reader_processed(format!("\r\n{prompt}\r\nlog:").as_bytes());
+            }
+            let [line, pending] = h.rx.human_gate_quiet_for_test();
+            assert_eq!(
+                line.unwrap().0,
+                tp,
+                "split={split} prompt={prompt}：新候選當批重啟 C"
+            );
+            assert_eq!(pending.unwrap().0, tp, "pending 同一起點");
+            let cap = sw_core::line_quiet::starvation_cap_ns(q_ns());
+            for k in 1..=(cap / (20 * MS) - 1) {
+                advance_to(h, tp + k * 20 * MS);
+                // 完成尾行前只有普通文字，不能把舊 prompt 重掃成新起點。
+                h.inject_rx_reader_processed(if k < 15 { b"more" } else { b"x\r\nlog:" });
+                assert_waiting(h, &id, "新 C 之前");
+                for quiet in h.rx.human_gate_quiet_for_test().into_iter().flatten() {
+                    assert_eq!(quiet.0, tp, "普通輸出不得再次重啟 C");
+                }
+            }
+            advance_to(h, tp + cap - 1);
+            assert_waiting(h, &id, "新 C−1 ns");
+            advance_to(h, tp + cap);
+            wait_agent_tx(h, &id);
+            assert!(!h.rx.human_tx_state().pending_human);
+            let response = format!("\r\nprintf X\r\nX\r\n{prompt}");
+            assert_eq!(
+                reply_and_finish(h, &id, response.as_bytes()).get("status"),
+                Some(&PyValue::from("done"))
+            );
+        }
+    }
+}
+
+/// V053-9daecc9-3：Ctrl-U 的跨 TX 清行候選，尾端／完整 log／未完成 log 兩份觀察必須同步。
+#[test]
+fn i415_review_ctrl_u_echo_with_log_keeps_pending_in_sync() {
+    for suffix in [b"".as_slice(), b"\r\nlog\r\n", b"\r\nlog:"] {
+        let g = gate_rig();
+        let h = &g.h;
+        let th = g.human(b"sleep 5\r");
+        g.human(b"ec");
+        let id = submit(h, "printf X");
+        advance_to(h, th + SEC);
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# ec");
+        advance_to(h, th + 2 * SEC);
+        g.human(b"\x15");
+        let te = h.clock.mono_ns();
+        let mut echo = b"\x08\x08\x1b[K".to_vec();
+        echo.extend_from_slice(suffix);
+        h.inject_rx_reader_processed(&echo);
+        let [line, pending] = h.rx.human_gate_quiet_for_test();
+        assert_eq!(line, pending, "suffix={suffix:?}：清行後觀察同步");
+        assert_eq!(line.unwrap().0, te, "清行當批重新起算 C");
+        advance_to(h, te + q_ns() - 1);
+        assert_waiting(h, &id, "Ctrl-U＋Q−1 ns");
+        advance_to(h, te + q_ns());
+        if suffix == b"\r\nlog:" {
+            assert_waiting(h, &id, "未完成 log 不得僅因靜置 Q 開閘");
+            assert!(h.rx.human_tx_state().pending_human);
+            h.inject_rx_reader_processed(b"end\r\n");
+            advance_tick(h, Duration::from_nanos(q_ns()));
+        }
+        wait_agent_tx(h, &id);
+        assert!(
+            !h.rx.human_tx_state().pending_human,
+            "開閘時 pending 必須結清"
+        );
+        assert_eq!(
+            reply_and_finish(h, &id, R).get("status"),
+            Some(&PyValue::from("done"))
+        );
+    }
+}
+
+/// C2 的反向防線：普通文字只是延長舊 prompt 半行，不得消耗 restart_cap 或啟用舊 C。
+#[test]
+fn i415_review_old_prompt_prefix_cannot_restart_cap() {
+    let g = gate_rig();
+    let h = &g.h;
+    let th = g.human(b"sh job.sh\r");
+    let id = submit(h, "printf X");
+    let old = th + 10 * MS;
+    advance_to(h, old);
+    h.inject_rx_reader_processed(b"root@t:/# ec");
+    let resume = th + 2 * SEC;
+    for k in 0..=35 {
+        advance_to(h, resume + k * 20 * MS);
+        h.inject_rx_reader_processed(b"more");
+        assert_waiting(h, &id, "靜置後普通文字不能充當新 prompt");
+        for quiet in h.rx.human_gate_quiet_for_test().into_iter().flatten() {
+            assert_eq!(quiet.0, old, "舊前綴不是新證據");
+            assert_eq!(quiet.2, None, "編輯半行不排 Q 或 C");
+        }
+    }
+    let tp = h.clock.mono_ns();
+    h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+    for quiet in h.rx.human_gate_quiet_for_test().into_iter().flatten() {
+        assert_eq!(quiet.0, tp, "新 prompt 才重新起算");
+    }
+    advance_to(h, tp + q_ns() - 1);
+    assert_waiting(h, &id, "新 prompt＋Q−1 ns");
+    advance_to(h, tp + q_ns());
+    wait_agent_tx(h, &id);
+    assert!(!h.rx.human_tx_state().pending_human);
+    assert_eq!(
+        reply_and_finish(h, &id, R).get("status"),
+        Some(&PyValue::from("done"))
+    );
+}
