@@ -418,10 +418,12 @@ fn j7_idle_accept_preserves_last_fd_for_existing_wal_reader() {
     const CHILD: &str = "SW_J7_FD_CHILD";
     if std::env::var_os(CHILD).is_none() {
         for spare in ["1", "0"] {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            // 收下輸出：子程序的「test result」混進主輸出會讓 CI 的執行核對當成重複執行。
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "posix_j7::j7_idle_accept_preserves_last_fd_for_existing_wal_reader", "--nocapture"])
-                .env(CHILD, spare).status().unwrap();
-            assert!(status.success(), "J7：受限描述元子程序失敗，剩餘空位 {spare}");
+                .env(CHILD, spare).output().unwrap();
+            assert!(output.status.success(), "J7：受限描述元子程序失敗，剩餘空位 {spare}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
         }
         return;
     }
