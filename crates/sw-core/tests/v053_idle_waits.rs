@@ -4,6 +4,8 @@ mod support;
 mod common;
 #[path = "common/matcher_ctx.rs"]
 mod matcher_ctx;
+#[path = "common/login_rig.rs"]
+mod login_rig;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,6 +131,24 @@ fn i8_windows_endpoint_remains_absent() {
     let rig = support::flash_rig::FlashRig::windows_fake();
     assert!(!rig.endpoint_started());
     assert_eq!(rig.pty_creates(), 0);
+}
+
+#[test]
+fn i1_wrapped_flash_clock_forwards_advance_notification() {
+    let rig = support::flash_rig::FlashRig::posix_fake();
+    let clock: Arc<dyn sw_pal::traits::Clock> = rig.clock.clone();
+    let changed = clock.subscribe_changes();
+    rig.clock.advance(Duration::from_secs(1));
+    changed.recv_timeout(GUARD).expect("I1：包裝假時鐘必須轉送內層的前進通知");
+}
+
+#[test]
+fn i1_script_clock_broadcasts_self_advance() {
+    let rig = login_rig::LoginRig::new().build();
+    let clock: Arc<dyn sw_pal::traits::Clock> = rig.clock.clone();
+    let changed = clock.subscribe_changes();
+    clock.sleep(Duration::from_millis(10));
+    changed.recv_timeout(GUARD).expect("I1：腳本化時鐘自行前進後必須通知等待者");
 }
 
 #[test]
