@@ -2963,9 +2963,29 @@ pub struct EventOrder {
 impl EventOrder {
     /// 指定檔案經 PAL 讀取的次數與位元組數，包含失敗前已成功完成的讀取。
     pub fn read_stats(&self, path: &Path) -> (usize, u64) {
-        let prefix = format!("fs:read:{}:", path.display());
-        self.events.iter().filter_map(|event| event.strip_prefix(&prefix))
-            .map(|bytes| bytes.parse::<u64>().unwrap()).fold((0, 0), |(n, b), size| (n + 1, b + size))
+        let want = Self::comparable(path);
+        self.events.iter().filter_map(|event| event.strip_prefix("fs:read:")?.rsplit_once(':'))
+            .filter(|(read, _)| Self::comparable(Path::new(read)) == want)
+            .map(|(_, bytes)| bytes.parse::<u64>().unwrap()).fold((0, 0), |(n, b), size| (n + 1, b + size))
+    }
+
+    /// Windows 主機上同一個檔可寫成不同字串（正斜線與反斜線、8.3 短檔名、verbatim 前綴）：解析最近一層存在的上層後再比。
+    /// 其他主機逐字比對，不解析符號連結（經連結讀與直接讀要分開計數）。
+    fn comparable(path: &Path) -> PathBuf {
+        if !cfg!(windows) {
+            return path.to_path_buf();
+        }
+        let (mut rest, mut cur) = (Vec::new(), path);
+        loop {
+            if let Ok(mut base) = std::fs::canonicalize(cur) {
+                base.extend(rest.iter().rev());
+                return base;
+            }
+            match (cur.file_name(), cur.parent()) {
+                (Some(name), Some(parent)) => { rest.push(name.to_owned()); cur = parent; }
+                _ => return path.to_path_buf(),
+            }
+        }
     }
 
     /// 第一次出現位置；找不到即 panic（計畫 Task 1）。
