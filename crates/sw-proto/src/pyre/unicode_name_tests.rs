@@ -55,9 +55,10 @@ fn select_coverage_rows<'a>(rows: &[(&'a str, char)], instrumented: bool) -> Vec
         if index > 0 { selected.insert(index - 1); }
     }
     selected.extend([0, rows.len() - 1]);
+    let max_len = rows.iter().map(|(name, _)| name.len()).max().expect("名稱表非空");
     for (index, (name, ch)) in rows.iter().enumerate() {
         let cp = *ch as u32;
-        if name.starts_with("CJK UNIFIED IDEOGRAPH-") &&
+        if name.len() == max_len || name.starts_with("CJK UNIFIED IDEOGRAPH-") &&
             super::unicode_names::CJK_UNIFIED_RANGES.iter().any(|&(a,b)| cp == a || cp == b)
             || name.starts_with("HANGUL SYLLABLE ") &&
                 ((cp - 0xac00) % 28 <= 1 || cp < 0xac00 + 28 || cp == 0xd7a3)
@@ -77,6 +78,13 @@ fn coverage_sample_is_stable_and_keeps_all_index_and_algorithm_boundaries() {
     assert_eq!(select_coverage_rows(&rows, false), rows);
     assert!(sampled.len() < rows.len() / 10);
     let names: HashSet<_> = sampled.iter().map(|(name, _)| *name).collect();
+    // 從獨立 TSV 求出合法長度上限，不能沿用產品常數而漏驗同時改壞的邊界。
+    let max_len = rows.iter().map(|(name, _)| name.len()).max().unwrap();
+    for &(name, expected) in rows.iter().filter(|(name, _)| name.len() == max_len) {
+        assert!(names.contains(name), "抽樣遺漏最長合法名稱：{name}");
+        assert_eq!(unicode_name(name), Some(expected), "上限長度仍須可解析");
+        assert_eq!(unicode_name(&format!("{name}A")), None, "超出上限須拒收");
+    }
     for name in std::str::from_utf8(super::unicode_names::NAME_DATA.first_names).unwrap().lines() {
         let index = rows.binary_search_by_key(&name, |(name, _)| *name).unwrap();
         assert!(names.contains(name));

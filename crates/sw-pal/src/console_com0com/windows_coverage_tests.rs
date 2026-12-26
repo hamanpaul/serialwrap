@@ -26,9 +26,11 @@ fn state() -> (Arc<Com0comState>, Sender<ReaderEvent>) {
 #[test]
 fn bounded_chunks_partial_reads_failure_once_then_eof() {
     let (state, tx) = state();
+    // 即使 closed 轉移退化，錯誤與 EOF 斷言也會在有限期限後失敗。
+    let guard = Some(Duration::from_secs(30));
     assert!(!state.collect());
     assert_eq!(state.read_ready(&mut [0; 1]).unwrap(), None);
-    assert_eq!(state.read(&mut [], None).unwrap(), ReadOutcome::Data(0));
+    assert_eq!(state.read(&mut [], guard).unwrap(), ReadOutcome::Data(0));
     assert_eq!(
         state.read(&mut [0; 1], Some(Duration::ZERO)).unwrap(),
         ReadOutcome::TimedOut
@@ -52,17 +54,17 @@ fn bounded_chunks_partial_reads_failure_once_then_eof() {
         Readiness::Ready
     );
     let mut part = [0; 2];
-    assert_eq!(state.read(&mut part, None).unwrap(), ReadOutcome::Data(2));
+    assert_eq!(state.read(&mut part, guard).unwrap(), ReadOutcome::Data(2));
     assert_eq!(&part, b"fi");
     let mut rest = [0; 8];
-    assert_eq!(state.read(&mut rest, None).unwrap(), ReadOutcome::Data(3));
+    assert_eq!(state.read(&mut rest, guard).unwrap(), ReadOutcome::Data(3));
     assert_eq!(&rest[..3], b"rst");
-    assert_eq!(state.read(&mut rest, None).unwrap(), ReadOutcome::Data(6));
+    assert_eq!(state.read(&mut rest, guard).unwrap(), ReadOutcome::Data(6));
     assert_eq!(&rest[..6], b"second");
-    let error = state.read(&mut rest, None).unwrap_err();
+    let error = state.read(&mut rest, guard).unwrap_err();
     assert_eq!(error.kind, PalErrorKind::Io);
     assert_eq!(error.py_message, "read failure");
-    assert_eq!(state.read(&mut rest, None).unwrap(), ReadOutcome::Eof);
+    assert_eq!(state.read(&mut rest, guard).unwrap(), ReadOutcome::Eof);
     drop(tx);
     assert!(state.collect());
 }

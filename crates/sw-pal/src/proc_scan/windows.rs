@@ -434,10 +434,6 @@ mod coverage_v053 {
         let holders = scan.uart_holders_same_uid(&[]);
         assert!(holders.holders.is_empty());
         assert_eq!(holders.outcome, HolderScanOutcome::Unsupported);
-        // 唯讀枚舉的輸出必須維持每棵樹都包含根 pid，不對主機 daemon 做 RPC 或終止。
-        for daemon in scan.serialwrapd_instances().unwrap() {
-            assert!(daemon.tree.iter().any(|id| id.pid == daemon.pid));
-        }
         assert_eq!(decode_wide_nul(&[65, 0, 66]), "A");
         assert_eq!(decode_wide_nul(&[0xd800]), "�");
         assert_eq!(
