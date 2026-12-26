@@ -1230,6 +1230,22 @@ targets:
 - profiles 定義順序決定偵測優先級 → 把 specific（prpl/bcm）排在 generic（shell）前面
 - `max_sessions` 預設 16，超過則 log warning 並忽略新裝置
 
+### 13.6 不斷線重讀 profile（Rust 0.5.3，issue 182）
+
+`serialwrap daemon reload` 對應 RPC `daemon.reload`，無參數。來源固定為 daemon 啟動時的 `profile-dir`，不含外層的 `config.yaml`，不更動監管模式或 daemon 執行檔。舊 daemon 回 `METHOD_NOT_FOUND` 時，CLI 保留錯誤碼、加上升級訊息，exit 2；不自動重啟。
+
+只有 SessionManager 擁有不可變 catalog（templates、merged targets、上限、來源 refs）與單調遞增世代。啟動世代為 1；成功 reload 加一。`health.status`（CLI `daemon status`）選填欄位：`profile_generation`、UTC `profile_loaded_at`、`profile_refs`；每個 ref 有完整 `path`、整數奈秒 `mtime_ns` 與 SHA-256 `digest`。無 reload 也回報初次快照，無 profile 時 refs 為空。摘要不包含 YAML 內容或帳密。
+
+重讀依序取得排隊資格，讀檔、解析與樣式編譯不持有 session／catalog 鎖。檔案集合、mtime 與內容經兩次讀取核對；壞 YAML、無效 reference／regex、讀取期間消失或改寫都回 `PROFILE_RELOAD_INVALID`（`file`、`reason`）。已載入的檔案被移除也拒絕。全部成立後在 ownership 臨界區重新核對 session，新增 DETACHED target 並一次交換。新 target 受 `max_sessions` 限制；actor 建立失敗會撤銷新增列。所有新增 actor 成功才登錄 YAML alias；不送 presence，裝置日後出現時走既有熱插路徑。一次新增多筆 target 時，交換期間 `alias.list` 可能短暫只看到部分新 alias（已知 Low 限制）。`profiles` 支援與啟動 loader 相同的 mapping 或具名清單，`defaults` 仍須為 mapping。reload 不開 UART、不取得 lease、不送 TX，不修改既有連線世代、capture、背景命令或 RELEASED／FLASHING 狀態。
+
+主要用途是不斷線套用改過的 template。新增 target 只支援板子尚未插上的情況：宣告裝置（包含掃描已知的任何別名、實體路徑）不在裝置表、沒有 session 或動態預配擁有它、COM 未被使用或預配，且 alias 未指派給任何裝置或 session（含離線持久化指派），才接受。所有占用條件與新增／交換都在同一個 ownership 臨界區檢查。任一不成立，或既有 target 的 COM／原始裝置宣告被更改或刪除、重複 COM／裝置宣告，回 `PROFILE_RELOAD_CONFLICT`，附 `conflicts[{session,reason,files}]`，catalog 不變。不得藉 reload 自動接管既有 owner。在線板要換 template 時，改用 `session pin`＋`session clear`；要讓新增 target 生效則重啟 daemon。後兩種操作會中斷相應連線，請按目標安排。
+
+新設定只於 targeted clear 收尾，或沒有連線的 attach／recover 套用；已有連線的 attach／recover 不宣稱已套用。clear 會中斷所選 session。fallback 重新偵測，命中時依來源與 template 內容／世代重物化（同名也更新），完成才標記新世代；未命中則保留 fallback，並更新 self-test 建議所用的 template 快照；pin 依名稱取新 template（同名 revision 仍更新）；detected／sticky 維持既有 materialized profile；YAML target 依相同 COM／裝置 owner 找新 merged template。手動離線 attach 在第一次開埠前也先解析目前世代，RELEASED 的 binding override 保護維持。attach 作業攜帶開始時的 catalog；PROBE／正式 bridge 提交前檢查世代，過期的未交付 handle 確認關閉後以新 catalog 重試，沿用原請求全部選項（含 holder 預查與 force）；`force:false` 且已知有 holder 時，不進入序列埠後端開埠。已交付 bridge 的登入持續使用其既有 materialized profile，不混用新 catalog。
+
+重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫。任一 session 正在暫定偵測窗口（新 template 已重物化，bridge 尚未提交且尚未宣告 attach 失敗）時，整批回 `PROFILE_RELOAD_CONFLICT`；`conflicts` 列出該 COM 與「正在重新偵測 profile，完成後再重讀」，設定與世代不變。窗口檢查與設定交換在同一個 ownership 臨界區；提交、失敗、取消、session 移除或 actor 結束都會關閉窗口，完成後可再重讀。重物化之前若世代已變，依新設定重新偵測；未命中仍保留原 fallback。
+
+驗證由 `crates/sw-daemon/tests/profile_reload.rs` 承擔 L1～L9（含真 daemon 組裝／原生 RPC、記憶體 DUT、human console 與 capture），CLI 舊 daemon 行為見 `crates/sw-cli/tests/mgmt_daemon.rs` 的 `l9_reload_old_daemon_has_explicit_message_exit_and_no_spawn`。這不是實體 UART 或原生 Windows 驗證。
+
 ## 14. 驗收標準
 
 - line mode 命令完成後 `stdout` 正確回填
@@ -1283,18 +1299,28 @@ targets:
 - 允許 broker 外部直接寫 `/dev/ttyUSB*`
 - 將 raw WAL 降格為非權威資料
 
-### 13.6 不斷線重讀 profile（Rust 0.5.3，issue 182）
+## 停止診斷與復原（issue 228）
 
-`serialwrap daemon reload` 對應 RPC `daemon.reload`，無參數。來源固定為 daemon 啟動時的 `profile-dir`，不含外層的 `config.yaml`，不更動監管模式或 daemon 執行檔。舊 daemon 回 `METHOD_NOT_FOUND` 時，CLI 保留錯誤碼、加上升級訊息，exit 2；不自動重啟。
+### RX STALL 與停止卡住的界線
 
-只有 SessionManager 擁有不可變 catalog（templates、merged targets、上限、來源 refs）與單調遞增世代。啟動世代為 1；成功 reload 加一。`health.status`（CLI `daemon status`）選填欄位：`profile_generation`、UTC `profile_loaded_at`、`profile_refs`；每個 ref 有完整 `path`、整數奈秒 `mtime_ns` 與 SHA-256 `digest`。無 reload 也回報初次快照，無 profile 時 refs 為空。摘要不包含 YAML 內容或帳密。
+`TRANSPORT_STALL` 是確認 TX 後沒有 RX 的疑似傳輸異常；靜默的 DUT 也可能符合條件，不能單憑此判定 USB/IP 或核心故障。先核對 session、裝置身分、供電與線路，透過 broker console 觀察；確定無人使用且需要重置時才依前述 `device usb-reset` 程序操作。重置後須確認同一 by-id 已重新列舉、session 與 `last_error` 恢復，不能把「完成重置」當成「已恢復」。
 
-重讀依序取得排隊資格，讀檔、解析與樣式編譯不持有 session／catalog 鎖。檔案集合、mtime 與內容經兩次讀取核對；壞 YAML、無效 reference／regex、讀取期間消失或改寫都回 `PROFILE_RELOAD_INVALID`（`file`、`reason`）。已載入的檔案被移除也拒絕。全部成立後在 ownership 臨界區重新核對 session，新增 DETACHED target 並一次交換。新 target 受 `max_sessions` 限制；actor 建立失敗會撤銷新增列。所有新增 actor 成功才登錄 YAML alias；不送 presence，裝置日後出現時走既有熱插路徑。一次新增多筆 target 時，交換期間 `alias.list` 可能短暫只看到部分新 alias（已知 Low 限制）。`profiles` 支援與啟動 loader 相同的 mapping 或具名清單，`defaults` 仍須為 mapping。reload 不開 UART、不取得 lease、不送 TX，不修改既有連線世代、capture、背景命令或 RELEASED／FLASHING 狀態。
+停止卡住則指停止要求後行程仍未結束。WSL2 的 USB/IP 異常可能在 `exit_group` 關閉 tty 時卡於 `usb_kill_urb` 等核心等待。D 代表不可中斷等待，不單獨證明 USB 根因；等待解除前再送 SIGKILL 無效。0.5.x 已在既有五秒停止預算內明確關閉每個 UART，逾時列出未收斂 session 並以 1 結束；核心 close 或最終退出仍可能卡住，userspace 無法根治。
 
-主要用途是不斷線套用改過的 template。新增 target 只支援板子尚未插上的情況：宣告裝置（包含掃描已知的任何別名、實體路徑）不在裝置表、沒有 session 或動態預配擁有它、COM 未被使用或預配，且 alias 未指派給任何裝置或 session（含離線持久化指派），才接受。所有占用條件與新增／交換都在同一個 ownership 臨界區檢查。任一不成立，或既有 target 的 COM／原始裝置宣告被更改或刪除、重複 COM／裝置宣告，回 `PROFILE_RELOAD_CONFLICT`，附 `conflicts[{session,reason,files}]`，catalog 不變。不得藉 reload 自動接管既有 owner。在線板要換 template 時，改用 `session pin`＋`session clear`；要讓新增 target 生效則重啟 daemon。後兩種操作會中斷相應連線，請按目標安排。
+### 唯讀診斷與限制
 
-新設定只於 targeted clear 收尾，或沒有連線的 attach／recover 套用；已有連線的 attach／recover 不宣稱已套用。clear 會中斷所選 session。fallback 重新偵測，命中時依來源與 template 內容／世代重物化（同名也更新），完成才標記新世代；未命中則保留 fallback，並更新 self-test 建議所用的 template 快照；pin 依名稱取新 template（同名 revision 仍更新）；detected／sticky 維持既有 materialized profile；YAML target 依相同 COM／裝置 owner 找新 merged template。手動離線 attach 在第一次開埠前也先解析目前世代，RELEASED 的 binding override 保護維持。attach 作業攜帶開始時的 catalog；PROBE／正式 bridge 提交前檢查世代，過期的未交付 handle 確認關閉後以新 catalog 重試，沿用原請求全部選項（含 holder 預查與 force）；`force:false` 且已知有 holder 時，不進入序列埠後端開埠。已交付 bridge 的登入持續使用其既有 materialized profile，不混用新 catalog。
+Rust CLI 在 systemd `service stop`／`restart` 失敗及其 `daemon stop` 轉送路徑、既有 Windows 停止等待逾時、on-demand restart 的既有退出等待逾時，附加選填 `stop_diagnostics` 陣列。每項含 `pid`、`status`（`observed`／`stopped`／`unavailable`）、`state`、`wchan`、`sigkill_sent`、`unavailable` 原因及 `message`。未知值為 null，不猜測。讀 `/proc/<pid>/status` 與 `wchan`，結尾再確認 status；途中消失或 Z／X 視為已停止。這是診斷快照，原失敗回應與結束碼仍保留，不把監管停止失敗改成成功。
 
-重讀與 alias 指派會序列化，既有離線指派及仍有效的自動 alias 不會被覆寫。任一 session 正在暫定偵測窗口（新 template 已重物化，bridge 尚未提交且尚未宣告 attach 失敗）時，整批回 `PROFILE_RELOAD_CONFLICT`；`conflicts` 列出該 COM 與「正在重新偵測 profile，完成後再重讀」，設定與世代不變。窗口檢查與設定交換在同一個 ownership 臨界區；提交、失敗、取消、session 移除或 actor 結束都會關閉窗口，完成後可再重讀。重物化之前若世代已變，依新設定重新偵測；未命中仍保留原 fallback。
+`sigkill_sent=true` 僅表示 SigPnd 或 ShdPnd 存在 SIGKILL 位元；否則為 null（未知），不是 false。沒有讀取 journal、沒有永久訊號歷史，也不因 unit 設有 SendSIGKILL 就推定實際已送出。wchan 為 0、權限不足、proc 不可用及原生 Windows 均明確降級；不增加依賴、重試、等待或 kill。systemd 停止前以 proc 命令列確認 daemon，再從 cgroup 的葉節點 `serialwrap.service` 與所選 system／目前使用者的 user manager 範圍辨識目標；無參數 ExecStart 也適用，不以 CLI 的 `--socket` 選取另一個 daemon。只接受 v2 或 v1 的 systemd 階層；無法證明 unit／scope 歸屬時回 unavailable。不另查 systemd MainPID、不增加命令逾時。
 
-驗證由 `crates/sw-daemon/tests/profile_reload.rs` 承擔 L1～L9（含真 daemon 組裝／原生 RPC、記憶體 DUT、human console 與 capture），CLI 舊 daemon 行為見 `crates/sw-cli/tests/mgmt_daemon.rs` 的 `l9_reload_old_daemon_has_explicit_message_exit_and_no_spawn`。這不是實體 UART 或原生 Windows 驗證。
+停止前保留 PID 與 stat 的 `start_ticks`；systemd 停止後及 on-demand restart 逾時的快照前後都核對世代。PID 被重用表示原行程已停止，不讀新行程的 D state 作為舊 daemon 證據；世代缺失、權限不足或格式無法解析時明確降級。快照不是核心原子快照，不保證診斷完成後行程狀態仍相同。
+
+`doctor` 的 `single_daemon` 將 D 且 pending SIGKILL 的殘留獨立列出，不將它算入一般多開。退出中的 Rust daemon 即使 cmdline 已清空，comm 仍為 serialwrapd 時也能辨識。只有 D、沒有 pending SIGKILL 不足以宣稱停不掉；名稱已不可辨識的舊 Python 行程可能無法發現。on-demand `daemon stop` 沿用 Python 基線，只回停止 RPC、不等待 PID 消失，故無新增退出診斷時點。
+
+### 復原步驟與尚未實測項目
+
+1. 保存診斷中的 PID、state、wchan 與 SIGKILL 證據，確認是 RX STALL 還是停止卡住。不要反覆 kill、另起 daemon 或讓外部工具直接開啟 UART。
+2. 若確認為 WSL USB/IP 異常，由 Windows 擁有者確認正確 BUSID 與裝置，再執行 `usbipd detach --busid <BUSID>`；確認 Windows 裝置重新列舉，對已正確 bind 的裝置執行 `usbipd attach --wsl --busid <BUSID>`。回 WSL 確認相同裝置的 by-id／by-path、殘留 PID 是否已退出及 session 狀態；重新列舉不保證核心等待一定解除。只有確認舊行程退出後才依原監管模式重啟服務。
+3. 若仍無法退出，保存所有 WSL 工作後由 Windows 執行 `wsl --shutdown`。它會關掉所有 WSL 發行版及其中的行程，影響其他專案與服務；恢復 WSL 後重新 attach USB、核對裝置與服務，不保證每種 USB/IP／驅動異常皆可由此修復。
+
+本項只以假 proc 與假監管器測試 D／Z／R、消失及權限錯誤。真正 USB/IP 異常不在測試範圍；detach／attach、實體重新列舉、wsl shutdown 及原生 Windows 均未實測，維持 BLOCKED-OWNER，不能將交叉編譯當成硬體復原證據。

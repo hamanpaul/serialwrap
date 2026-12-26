@@ -933,7 +933,11 @@ fn restart_on_demand_timeout_is_p1_shape() {
         .with_process();
     let (rc, out, _) = t.run(&["daemon", "restart"]);
     assert_eq!(rc, 1);
-    assert_eq!(out, "{\"error_code\":\"TIMEOUT\",\"ok\":false,\"phase\":\"restart_wait_old_exit\"}\n");
+    // W4：只增加選填診斷；仍逐位元組驗證原 TIMEOUT 欄位與緊湊 JSON。
+    assert_eq!(out, concat!(
+        r#"{"error_code":"TIMEOUT","ok":false,"phase":"restart_wait_old_exit","stop_diagnostics":[{"message":"行程狀態=未知，等待位置=未知，是否已送過 SIGKILL=未知（沒有可確認的送出紀錄）；/proc 診斷不完整或平台不支援","pid":4321,"sigkill_sent":null,"state":null,"status":"unavailable","unavailable":"unsupported","wchan":null}]}"#,
+        "\n"
+    ));
     assert_eq!(t.process().spawn_count(), 0);
     assert!(t.clock().elapsed() >= Duration::from_secs(10));
 }
@@ -966,7 +970,11 @@ fn restart_waits_for_process_when_ping_is_already_down() {
         .with_rpc_refused(&sock);
     let (rc, out, _) = t.run(&["daemon", "restart"]);
     assert_eq!(rc, 1);
-    assert_eq!(out, "{\"error_code\":\"TIMEOUT\",\"ok\":false,\"phase\":\"restart_wait_old_exit\"}\n");
+    // W4：只增加選填診斷；仍逐位元組驗證原 TIMEOUT 欄位與緊湊 JSON。
+    assert_eq!(out, concat!(
+        r#"{"error_code":"TIMEOUT","ok":false,"phase":"restart_wait_old_exit","stop_diagnostics":[{"message":"行程狀態=未知，等待位置=未知，是否已送過 SIGKILL=未知（沒有可確認的送出紀錄）；/proc 診斷不完整或平台不支援","pid":4321,"sigkill_sent":null,"state":null,"status":"unavailable","unavailable":"unsupported","wchan":null}]}"#,
+        "\n"
+    ));
     assert_eq!(t.process().spawn_count(), 0, "舊行程仍存活時不得啟動新 daemon");
     assert!(t.clock().elapsed() >= Duration::from_secs(10));
 }

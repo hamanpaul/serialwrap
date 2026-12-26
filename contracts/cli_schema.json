@@ -3341,6 +3341,22 @@
       ]
     }
   },
+  "x-stop-diagnostics": {
+    "rust_only": true,
+    "field": "stop_diagnostics",
+    "type": "array",
+    "contexts": ["service stop failure", "service restart failure", "daemon stop routed to service", "daemon restart exit timeout", "doctor.single_daemon"],
+    "item_fields": {
+      "pid": "integer|null",
+      "status": "observed|stopped|unavailable",
+      "state": "string|null",
+      "wchan": "string|null",
+      "sigkill_sent": "true|null；只有 pending SIGKILL 為正向證據，沒有 pending 不證明從未送出",
+      "unavailable": "string|null；權限、平台、PID 或 proc 資訊不足原因",
+      "message": "string；D state 說明 SIGKILL 無效並指向復原文件"
+    },
+    "note": "選填診斷，不新增 CLI／RPC／錯誤碼，不改既有退出碼、停止步驟與逾時。on-demand daemon stop 只回 RPC 確認，不加等待。doctor 只有 D 且 pending SIGKILL 才分類為停不掉的殘留。"
+  },
   "x-setup-output": {
     "top_level": {
       "daemon_code": "僅 daemon_code_assessment.checked=true 時輸出；不含內部 checked 欄"

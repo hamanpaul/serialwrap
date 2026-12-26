@@ -555,6 +555,9 @@ pub fn run_daemon_restart(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
         );
         resp.insert("ok", PyValue::Bool(false));
         put_str(&mut resp, "phase", "restart_wait_old_exit");
+        let pids = crate::stop_diagnostics::identities(&id);
+        crate::stop_diagnostics::attach(ctx, &mut resp, &pids);
+        crate::stop_diagnostics::print(ctx, &resp);
         emit(ctx, &resp, Some("daemon.restart"), 1);
         return 1;
     }

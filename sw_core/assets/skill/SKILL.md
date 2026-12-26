@@ -615,3 +615,12 @@ Python 0.4.x 的 `PROMPT_TIMEOUT`：命令送出後等不到 prompt，且 CTRL_C
 - `openspec/specs/session-interactive/spec.md`（#53）
 - `openspec/specs/device-handoff/spec.md`（#54）
 - `openspec/specs/mcu-flash-broker/spec.md`（#55）
+
+
+## 停止診斷（issue 228）
+
+RX STALL（`TRANSPORT_STALL`）只表示疑似無 RX，與停止行程卡在核心 D state 分開處理。監管停止失敗的 `stop_diagnostics` 及 doctor 的殘留行程說明含 state、wchan 與 SIGKILL 證據；權限不足或 Windows 不支援 proc 時為未知。殭屍與讀取途中消失為已停止，原結束碼不變；on-demand `daemon stop` 仍不等待退出。D 等待解除前再送 SIGKILL 無效，不能靠反覆 kill 或另起 daemon 根治。
+
+systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 manager 範圍選取目標（含無參數 ExecStart），不依顯式 socket 推測另一個 daemon。停止前保留 PID 與建立時間，快照前後核對；PID 重用視為原行程已停止，無法證明身分則標未知。原生 Windows 沒有 proc 證據，維持明確降級。
+
+依 `docs/serialwrap-spec.md`「停止診斷與復原」先確認正確裝置；WSL USB/IP 才由 Windows 擁有者執行 usbipd detach／attach，確認重新列舉與舊 PID 退出後再啟動。必要時先保存工作再執行 `wsl --shutdown`，它會關閉所有 WSL 發行版。原生 Windows 不套用 Linux D state 判讀。真實 USB/IP 故障、硬體復原及 Windows 原生均未在本項實測（BLOCKED-OWNER）；不要把重置完成當作已恢復。
