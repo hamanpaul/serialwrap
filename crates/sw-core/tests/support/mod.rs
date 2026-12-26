@@ -2403,15 +2403,6 @@ impl ActorRig {
             .expect("尚未開出 bridge")
     }
 
-    pub fn tx_ledger_last_empty_at(&self) -> Option<(u64, std::time::Instant)> {
-        self.current_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .expect("尚未開出 bridge")
-            .ledger_last_empty_at()
-    }
-
     /// Task 14：WAL 全部紀錄（dict）。
     pub fn wal_all_rows(&self) -> Vec<PyDict> {
         self.wal_rows()

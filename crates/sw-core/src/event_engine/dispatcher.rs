@@ -25,7 +25,8 @@ use super::pyops::{py_time_ms, py_time_s};
 /// dispatcher `_STDIO_TAIL_BYTES`（stdout／stderr tail 與 `SERIALWRAP_EVENT_MATCHED_TEXT` 字元上限）。
 const STDIO_TAIL_BYTES: usize = 4096;
 /// abort 後等待 worker 的 `run` 回收子行程樹返回的寬限。
-const ABORT_GRACE: Duration = Duration::from_millis(100);
+/// 終止 handler 之後等行程樹回收的上限；全部回收就立即返回。主機忙碌時回收真行程常超過 100 ms（實測最長約 2.6 秒）。
+const ABORT_GRACE: Duration = Duration::from_secs(3);
 /// 閒置 worker 收回期限（v053 M4）。取 60 秒：週期性事件（心跳、定時 log，常見間隔 ≤30 秒）會一直重用同一條
 /// worker、不反覆建立；一陣大量事件過後一分鐘內把多出的執行緒（堆疊與 TLS）還回去。重建一條執行緒只多約數十 µs，
 /// 期限再短省不了多少、再長則閒置執行緒留得更久。
@@ -637,7 +638,7 @@ impl Dispatcher {
             .closed = true;
     }
 
-    /// 先 close_intake；等到 deadline；逾時 `HandlerAbort::trigger()`，之後最多再等 100 ms。
+    /// 先 close_intake；等到 deadline；逾時 `HandlerAbort::trigger()`，之後等到全部回收，最多 [`ABORT_GRACE`]。
     pub fn stop(self, deadline: Instant) -> DispatcherStopReport {
         self.close_intake();
         // 閒置 worker 立即結束；忙碌 worker 跑完當前 handler（與已排入的 job）後結束。
@@ -704,7 +705,7 @@ impl Drop for Dispatcher {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DispatcherStopReport {
     pub aborted: usize,
-    /// 100 ms 寬限後 run 仍未返回的 rule_id，依 rule_id 排序。
+    /// 寬限（[`ABORT_GRACE`]）後 run 仍未返回的 rule_id，依 rule_id 排序。
     pub unreaped: Vec<String>,
 }
 

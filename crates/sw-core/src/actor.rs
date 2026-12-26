@@ -52,7 +52,6 @@ pub struct ActorHandle {
 pub struct ActorLatencyProbe {
     inner: std::sync::Mutex<ProbeInner>,
     human_tx_completed_handled: AtomicU64,
-    human_tx_completed_at: std::sync::Mutex<Option<Instant>>,
     /// issue 364（唯讀觀察）：actor 計時器清單中目前排定的 `HumanGateExpiry` 筆數。
     human_gate_timers_scheduled: AtomicUsize,
 }
@@ -163,11 +162,6 @@ impl ActorLatencyProbe {
     /// 測試用：actor 完成處理的 `HumanTxCompleted` 數，包含該事件產生效果的執行。
     pub fn human_tx_completed_handled(&self) -> u64 {
         self.human_tx_completed_handled.load(Ordering::Acquire)
-    }
-
-    /// 測試用：最近一筆人工 TX 完成事件的處理完成時間。
-    pub fn human_tx_completed_at(&self) -> Option<Instant> {
-        *self.human_tx_completed_at.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// 測試用（issue 364，唯讀）：actor 計時器清單中排定的 `HumanGateExpiry` 筆數。
@@ -845,8 +839,6 @@ pub fn try_spawn_actor_with_reaper(
                 }
                 #[cfg(feature = "test-fakes")]
                 if is_human_tx_completed {
-                    *thread_probe.human_tx_completed_at.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(Instant::now());
                     thread_probe
                         .human_tx_completed_handled
                         .fetch_add(1, Ordering::AcqRel);

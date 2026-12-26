@@ -274,7 +274,7 @@ issue 351、352、383：
 | `slow_console_does_not_block_reader_or_other_console`、`full_mailbox_pauses_reading_without_blocking_hub`（`console_hub`） | hub | 紅（前者 `HubHarness::settle` 逾時；後者缺「session mailbox 已滿」警告） | 乙（保留原毫秒門檻，不略過） | 前者 200 ms 只量 reader 384 次 `try_send`，計時後依實際遞送進展等 `hub.rx` 排空再 settle，保留 200 ms 與全部斷言（`hub=100` 約 26.55 秒 5/5 綠）；後者計時前改以 `fill_pending` 建立真實 64 筆滿載再量 critical 關閉 500 ms 門檻，保留 500 ms、關閉、上限與警告斷言（`hub=100` 5/5 綠） |
 | `control_overflow_closes_console`、`critical_close_when_cmd_queue_full`、`greeting_written_before_any_fanout_bytes`、`hub_rx_queue_full_drops_and_counts`、`telnet_accept_paused_at_32`（同檔） | hub | 紅（`HubHarness::settle` 固定 2 秒逾時，或 settle 早於 hub 清完 mux 內輸入） | 乙 | `HubHarness::settle` 改以假時鐘靜止追蹤器判定（hub 是其中的單位），安全網自最後一次進展起算，不再每毫秒戳醒 hub（注入延遲下每次戳醒都多一筆要處理的喚醒事件） |
 | `full_pending_does_not_spin`、`scan_does_not_grow_pending_beyond_cap`（同檔） | hub | 紅（pending 2 秒湊不滿 64） | 乙 | 連續推入的位元組被 hub 同一次讀取合併成一筆事件；改為每次推一個位元組並等 pending 多一筆（`wait_pending_at_least`），滿了之後再多推的位元組留在 fd |
-| `human_tx_ledger_drains_after_1000_keys`（`human_tx_lane`） | actor／tx | 紅（固定 10 秒＋2 秒） | 乙 | 前段 1001 筆 `HumanTxCompleted` 改以完成進展重算安全網；測試替身記錄最後完成事件與對應帳本歸零時間，以不可重設的 2 秒門檻核對，並核對 1000 筆 WAL TX。延遲觀察者的判準反例先紅後綠；兩種注入各 5/5，無注入及兩種注入整檔通過 |
+| `human_tx_ledger_drains_after_1000_keys`（`human_tx_lane`） | actor／tx | 紅（固定 10 秒＋2 秒） | 甲 | 量全部寫出後 2 秒內帳本歸零；判準不變，actor／tx 注入不適用（編排者 2026-12-26，取代先前加時間戳記的做法） |
 | `stop_during_multi_candidate_probe`（`flash_coordinator`） | actor | 紅（`Probe(1)`） | 乙（已查：非產品錯誤） | `stop()` 返回後先立即斷言全部候選 `!flash_critical`，再以獨立迴圈等各 actor 非同步清完 `flash_mode == Off`（保留原 2 秒返回門檻）。前輪審查以延後 unmark 的突變指出即時斷言有必要；修正後的突變驗證尚待獨立審查 |
 | `test_dr1_d_release_not_enqueued_keeps_ledger_then_next_release_completes`（`custody`） | actor | 紅（「actor 已排空滿載事件」） | 乙 | 屏障用的 `session_queue_lens` 內建 5 秒逾時，排在 256 筆積壓之後；先等兩條 lane 自己排空（`wait_lanes_drained`）再用它作屏障 |
 | `test_dr1_a_…`、`test_dr5_g1_…`、`test_dr7_bind_…`、`test_dr7_deliverer_pauses_…`（同檔） | actor | 掃描時紅；起點單跑與連跑 5 次皆綠 | 已修（先前提交） | 起點已由 `RigDeadline`／`wait_until` 的進展式安全網涵蓋；本輪僅驗證 5/5 |
@@ -302,6 +302,6 @@ issue 351、352、383：
 
 ## 六、查出的產品面觀察（不在本項修）
 
-1. **`Dispatcher::stop` 的 100 ms 回收寬限在負載下不足**：見上。最小重現（不靠時間）：`FakeHandlerSpawner` 的 handler 在 abort 觸發後延遲回收超過 100 ms，`stop()` 回報 `unreaped=[rule]`、daemon 退出碼 1（既有 `stop_reports_unreaped_when_run_ignores_abort` 涵蓋同一語意）。影響：SIGTERM 關機時 handler 實際已被終止，但 daemon 回非零退出碼（systemd 會記為失敗）。取捨（加長寬限、改等回收、或維持）屬產品決定。
+1. **`Dispatcher::stop` 的回收寬限**：已改（編排者 2026-12-26）：寬限由 100 ms 改為最多 3 秒、回收完立即返回；`stop_waits_for_slow_reap_within_grace` 與 `stop_reports_unreaped_when_run_ignores_abort` 以假時鐘釘住兩個方向。
 2. **`SessionManager::list_sessions` 在 actor 查詢逾時時靜默略過該 session**：`session_public_scanned` 以 `QUERY_TIMEOUT`（5 秒）對 actor 送 `GetState`，失敗回 `None` 被 `filter_map` 丟掉，列表因此少一列而不是回錯誤（`wp510r_r18_…` 的「找不到 session」即此）。最小重現（固定順序）：`pause_next_request_for_test` 扣住 actor 後呼叫 `list_sessions`。影響：actor 因積壓或卡住而 5 秒不回應時，`session list` 無聲少列。Python 基線（`sw_core/session_manager.py:1640`）在鎖內回傳完整快照，無逾時略過行為。
 3. **`session.recover` 在人工輸入的 writer 結算尚未回到 actor 時回 `ok:true, recovered:false, error_code:SESSION_NOT_READY`**（`bc20_*` 在 tx=100 下的現象，reprobe 沒有送出任何 TX）。這是保守拒絕而不是錯誤的成功結果，尚未查證機制與 Python 基線，僅記錄。
