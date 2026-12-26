@@ -15,7 +15,7 @@ plugin SHALL 以 `reliability/pyproject.toml` 為獨立發行單位（dist 名 `
 - **THEN** wheel 內容與本 change 之前相同（不含 realhw 與 serialwrap_reliability）
 
 ### Requirement: 生命週期映射（Thin Adapter）
-plugin SHALL 將 testpilot SDK 2.0 生命週期映射到 realhw 引擎：`prepare_run()` 驗證 testbed（缺 `serialwrap_reliability` 區段時於碰觸 daemon 前整場拒跑）並執行 realhw preflight 當 gate（任一 suite-refuse 缺項 → 放開 benchlock 並拋出終止整場，仿 PreflightGate），同時依預設破壞性門檻與事先可判定能力缺項排除不執行案例（缺能力者列為「環境不支援：<能力>」、預設未解鎖破壞性列為「未執行：破壞性未解鎖」）；`discover_cases()` 自 realhw REGISTRY 產 case dicts（tier/destructive/requires 進 metadata；destructive case 預設過濾、僅 `--case` 顯式點名才納入）；`execute_step()` black-box 呼叫 realhw `case.run(ctx)` 並顯式宣告 `outcome="completed"`（realhw 刻意製造的逾時不得轉成 `OutcomeUnknown`）；`evaluate()` 依 CaseResult verdict 回傳布林並於 FAIL/SKIP 時透過 `testpilot.api.fail()` 回報結果類型（`FailTest`/`FailEnv`/`FailConfig`/`Inconclusive`，無 category 者明確指定 `Inconclusive`）與 `reason_code`（`evidence` 與額外 `metadata` 留在 plugin 報告，不寫入 `agent_trace`）；`teardown()` 自行處理例外（找不到 `tmux` 略過清掃、`recover_boards()` 失敗設 `_broken_by` 讓後續相依 case 執行期 SKIP，不中斷整場）。plugin MUST NOT 以 testpilot transport 執行 case 動作（tmux/usbipd/systemd/CLI 皆由 realhw drivers 自理）。核心邏輯 SHALL 位於不 import testpilot 的模組（`core.py`），`plugin.py` 僅做 PluginBase glue。
+plugin SHALL 將 testpilot SDK 2.0 生命週期映射到 realhw 引擎：`prepare_run()` 驗證 testbed（缺 `serialwrap_reliability` 區段時於碰觸 daemon 前整場拒跑）並執行 realhw preflight 當 gate（任一 suite-refuse 缺項 → 放開 benchlock 並拋出終止整場，仿 PreflightGate），同時依預設破壞性門檻與事先可判定能力缺項排除不執行案例（缺能力者列為「環境不支援：<能力>」、預設未解鎖破壞性列為「未執行：破壞性未解鎖」）；`discover_cases()` 自 realhw REGISTRY 產出全部 case dicts（tier/destructive/requires 進 metadata；預設破壞性排除與顯式 `--case` 納管在 `prepare_run()` 進行）；`execute_step()` black-box 呼叫 realhw `case.run(ctx)` 並顯式宣告 `outcome="completed"`（realhw 刻意製造的逾時不得轉成 `OutcomeUnknown`）；`evaluate()` 依 CaseResult verdict 回傳布林並於 FAIL/SKIP 時透過 `testpilot.api.fail()` 回報結果類型（`FailTest`/`FailEnv`/`FailConfig`/`Inconclusive`，無 category 者明確指定 `Inconclusive`）與 `reason_code`（`evidence` 與額外 `metadata` 留在 plugin 報告，不寫入 `agent_trace`）；`teardown()` 自行處理例外（找不到 `tmux` 略過清掃、`recover_boards()` 失敗設 `_broken_by` 讓後續相依 case 執行期 SKIP，不中斷整場）。plugin MUST NOT 以 testpilot transport 執行 case 動作（tmux/usbipd/systemd/CLI 皆由 realhw drivers 自理）。核心邏輯 SHALL 位於不 import testpilot 的模組（`core.py`），`plugin.py` 僅做 PluginBase glue。
 
 #### Scenario: 分類抄寫落桶
 - **WHEN** 某 case 回 `CaseResult("FAIL", category="environment", reason_code="docker_unavailable")`
@@ -52,7 +52,7 @@ plugin SHALL 覆寫 `create_runner()` 與 `create_reporter()`（不實作 SDK 2.
 
 #### Scenario: 五類加總不符即失敗
 - **WHEN** 五類加總不等於本次應處理的案例總數
-- **THEN** runner 中止執行且 reporter 拋出 `SummaryCountMismatchError`，exit code 非 0、報告不得顯示通過
+- **THEN** runner 以 `summary_count_mismatch` 中止執行（exit code 非 0、報告標示 `overall=FAIL` 與 `run_status=aborted`）；於非中斷狀態（或重複／超額）呼叫 reporter 時則直接拋出 `SummaryCountMismatchError`
 
 ### Requirement: 雙前端一致性
 同一部署上，standalone `python3 -m realhw` 與 plugin 對同一批非破壞性 case 的逐案 verdict SHALL 一致；不一致 SHALL 先歸因（adapter 缺陷 vs 真機偶發）並重跑確認，無法歸因者視為 adapter 缺陷。

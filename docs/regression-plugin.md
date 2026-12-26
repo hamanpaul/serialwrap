@@ -32,6 +32,43 @@ testpilot run serialwrap_regression --case f3-fail-error-code  # 單一 case（�
 - **Windows 能力式執行**：Windows preflight 檢查 pinned CLI、daemon／doctor／WAL／板卡 READY、版本及 bench lock。缺少 `tmux`、`usbipd`、systemd、POSIX throwaway daemon 或 POSIX PTY 孤兒回收能力，會讓相依 case 以 `cap_missing:<capability>` 記為 SKIP；不相依的 case 照常執行。`human_frontend: auto` 在 Windows 選 loopback Telnet frontend，因此一般 F5 console、U-Boot、realhw console 與長跑 human 輸入可使用 Telnet；POSIX PTY 孤兒語意案例會能力式 SKIP。#224 的 WAL range 模式 `truncated=true` 代表**還有下一頁**，不是紀錄遺失。
 - **背景啟動注意**：preflight 以平台行程快照掃描 pytest、serialwrapd 與 testpilot；Windows 使用 ToolHelp 與 CIM／WMIC 命令列資料。相關行程的命令列無法取得時會回報證據不足並拒跑；`testpilot.exe run` 也會辨識為進行中的測試。
 
+## 沒有實機時怎麼跑（容器假板）
+
+沒有接上真實板卡，或不想中斷主機正式 `serialwrap` daemon 時，可使用封閉容器假板對任一候選 release bundle（例如 0.5.2＋）重複執行 `serialwrap_regression`、`serialwrap_reliability`（realhw）與 `rm-topo` 全部案例並彙整：
+
+```bash
+# 全部案例（自動分片執行容器假板與主機側 rm-topo 五拓樸，產出 JSON 與 Markdown 總報表）
+scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite all --out <報告目錄>
+
+# 只跑單一套件或指定案例（支援重複帶 --case）
+scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite regression --case f1-limits-queryable
+scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite realhw --case p0-console-raw
+scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite rm-topo
+
+# 僅檢查參數、C8 bundle 雜湊與隔離指令而不啟動容器
+scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite all --dry-run
+```
+
+- **架構與保真**：
+  - 映像 `tools/docker/testpilot.Dockerfile` 以 digest 固定 `ubuntu:24.04` 基底，以 SHA-256 釘住 `testpilot-core` 1.0.0 release wheel，安裝兩個 plugin、busybox-static、tmux、minicom、openssl、jq，且**不預裝 `serialwrap` 主套件**；執行期將候選包以唯讀掛載至 `/opt/sw-bundle`，優先採用候選包內出貨 `profiles/default.yaml` 與 minicom 工具並核對 `assets.profiles_sha256`。
+  - 兩塊獨立行程假板（`scripts/docker/fake_board.py`）於容器內建立 `/dev/serial/by-id/` 符號連結，另一端為真實 `busybox ash -i`（COM0 免登入 prpl、COM1 登入型 BDK＋`sh`），雙向 115200 鮑率節流（10 bits/byte = 11,520 B/s），支援動態背景雜訊、Tab 補完與非 root `TIOCEXCL` 獨佔。預設濾掉 Ubuntu `busybox-static` 編譯帶入的 `\x1b[6n` 游標位置查詢（`--cpr-query strip`）。
+  - 全量執行依耗時自動切為五個隔離容器分片（`regression`、`regression-f7`、`regression-f7-large`、`regression-f11`、`realhw`，每片各自全新假板與 daemon，單片皆遠低於 20 分鐘上限）加上主機端 `rm-topo`（`tools/docker/remote_tunnel.Dockerfile`、glibc 2.39）。
+- **隔離與清理**：
+  - 容器採 `--init`、`--network none`、`--pids-limit 2000`、`--memory 8g`，不掛載 `/dev`、`/run/user`、`docker.sock` 或家目錄，不加 `--privileged` 或任何 capability；完全不碰主機 `/dev/tty*`、正式 daemon 或 `~/.config/serialwrap`。
+  - 所有映像、容器、網路一律以全小寫 `sw-v053-tp-` 隨機名稱建立並附加精確標籤 `sw.v053.tp.run_id=<run_id>`；`rm-topo` 另自產 16 碼十六進位 `SW_STAGE3_RESOURCE_TAG`。收尾只依確切名稱與本輪精確標籤清理，不影響同機其他容器與網路。
+  - 未指定 `--out` 時預設輸出在 `$TMPDIR/sw-v053-tp-out/run-<run_id>`（repo 工作樹外）；輸出目錄只給最小必要權限：新建目錄一律從 0700 建立（不受呼叫者 umask 影響，既有目錄不改權限）；只有會把輸出目錄掛進容器的分片才要求容器內 UID 1000 可寫——本機非 UID 1000 時僅對該 UID 加一筆 ACL（`setfacl -m u:1000:rwx`，做不到就拒跑，exit 3），純 `rm-topo`（log 與子報告由主機端寫入）不要求 ACL；不再使用 0777。輸出目錄已有舊報表或殘留子報告時直接拒跑（exit 2）；彙整器核對每份子報告的 `run_id`、各子步驟結束碼與 C8 live daemon 身分，任何缺漏、重複、未知案例、執行中 `SKIP` 或 0 PASS 皆判 `overall=FAIL`。
+- **彙整核對（防「意外」，不防刻意竄改子報告）**：
+  - 彙整端以固定的「分片 → 案例」清單核對：每個預定分片恰有一份子報告，宣告的分片必須在清單內，案例集合必須與清單完全相同；放錯分片、多報、少報、重複、未宣告分片名稱一律 `FAIL`。
+  - `rm-topo` 每個拓樸各自量測（不借用旁案或其他分片）：候選包出貨 profiles 樹摘要（須等於 manifest 的 `assets.profiles_sha256`），加上該拓樸 daemon 實際使用的測試 profile（`--profile-dir` 內由 `DaemonHarness` 生成的 `func-test.yaml` 的雜湊與生成來源）；量不到就 `FAIL`。
+  - 比對 `runtime_sha256`（固定啟動檔）或 `image_sha256`（Rust、Python 直譯器複本）由受測 bundle 的 manifest 決定，子報告的欄位模式不符即 `FAIL`。
+  - 候選必須在 manifest 的 `components.assets.profiles_sha256` 宣告 64 碼小寫十六進位的 profiles 樹摘要：`verify-bundle`、`measure-profiles`、容器分片、`rm-topo` 與彙整任一入口發現缺漏或格式不符一律 `FAIL`，核對時預期值為空也不略過。
+  - 實機案例：`p1-con-busy` 送出 `echo …` 加 Enter 後，不讀 WAL、不查 profile，只反覆呼叫 `session interactive-open` 由 daemon 的回覆判定（單一 30 秒截止時間，每次呼叫逾時不超過剩餘時間）：`SESSION_INTERACTIVE_BUSY`＝PASS（回覆處理時須仍在截止時間內，逾期才處理到則 FAIL「human 行沒有結束」）；`SESSION_BUSY`（原因 `human_line_in_flight` 或未附原因）每 0.2 秒再問，到期仍如此＝FAIL「human 行沒有結束」；`ok:true`（agent 搶到操作權）＝FAIL 並收回 lease；其他錯誤碼＝FAIL 並附原始回覆。`p1-ho-cycle` 先證明本次 minicom 持有該 tty（`/proc/<pid>/fd`）才開始交接，`DEVICE_STILL_HELD.pids` 必須與已觀測持有者相符，證明不了就 `FAIL` 並寫明。
+- **容器環境先天不支援的 18 支案例**：
+  - 需要真實核心重開（`boot_id` 改變，C4 禁止假造）或 U-Boot 提示符（11 支）：`f5-deferred-dropped-after-reboot`、F9 重開機 8 支、`p1-rst-reboot`、`p1-rst-bootwindow`。
+  - 需要實體硬體／Windows／舊版 systemd（4 支）：`f4-usb-fast-reattach`（Windows com0com）、`f8-legacy-attached-upgrade`（0.3.x＋真實 `systemd --user`）、`p1-hp-cycle`／`p1-hp-reorder`（USB-UART＋`usbipd`）。
+  - 受 `--network none` 與禁掛 `docker.sock` 隔離限制（3 支）：`rm-live-e2e`、`rm-live-orphan`、`rm-live-cycle`。
+  - 上述 18 支之外，其餘 68 支皆於容器內實跑；執行中發生的 `SKIP` 維持 `SKIP（未通過）`，絕不改寫成環境不支援。
+
 ## testbed 組態
 
 預設讀 `regression/serialwrap_regression/testbed.yaml.example`；同目錄放 `testbed.yaml` 即覆蓋（不入版控）。

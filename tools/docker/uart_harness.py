@@ -97,11 +97,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--env-out", default="/home/tester/sw-uart.env", help="寫出 shell-sourceable env 檔路徑")
     args = parser.parse_args(argv)
 
+    # 依 E-1 與 BC-22，首行應回顯實際命令原文（不帶 EXEC: 前綴），以貼近真實串口 shell。
     target_cfg = TargetConfig(
         platform="prpl",
         boot_banner="boot done\r\nroot@prplOS:/# ",
         noise_enabled=False,
-        default_response="EXEC:{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# ",
+        default_response="{cmd}\r\nRESULT:{cmd}:OK\r\nroot@prplOS:/# ",
     )
     harness = DaemonHarness(HarnessConfig(target_config=target_cfg, com=args.selector, alias="docker-remote-tunnel"))
     stop = False

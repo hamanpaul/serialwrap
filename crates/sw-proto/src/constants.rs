@@ -61,6 +61,13 @@ pub const LONG_RPC_METHODS: [&str; 8] = [
     "session.bind",
 ];
 
+/// daemon 端 `file.push`／`file.pull` 的回覆等待上限秒數（arch §6.3；Rust-only，Python 無此上限）。
+pub const FILE_TRANSFER_REPLY_TIMEOUT_S: u64 = 600;
+/// issue 441（BC-46 P6，Rust-only）：`file pull` 沒有指定 `--timeout` 時 CLI 的等待秒數＝daemon 回覆上限＋30 秒餘裕。
+/// daemon 的回覆（含它自己到上限時的逾時錯誤）一定先到；仍是有限值，daemon 卡住而連線不斷時 CLI 不會永遠等待。
+/// Python 0.4.x 照舊用 [`DEFAULT_RPC_TIMEOUT_S`]（已知缺口 issue 123）。
+pub const FILE_PULL_CLI_TIMEOUT_S: f64 = FILE_TRANSFER_REPLY_TIMEOUT_S as f64 + 30.0;
+
 /// endpoint 存活探測逾時秒數（`cli.ENDPOINT_PROBE_TIMEOUT_S`）。
 pub const ENDPOINT_PROBE_TIMEOUT_S: f64 = 0.2;
 

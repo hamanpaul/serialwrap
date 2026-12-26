@@ -1623,6 +1623,32 @@ entries:
     - cargo:sw-core::v053_single_handle::v053_rig_is_not_quiet_while_retired_handle_is_closing
     - cargo:sw-core::v053_single_handle::v053_retarget_interrupting_open_is_not_reopened_by_late_actor
     owner_phase: P7
+  bc:BC-46:
+    nodeids:
+    - cargo:sw-cli::file_pull_wait::bc46_p6_pull_with_timeout_uses_user_value
+    - cargo:sw-cli::file_pull_wait::bc46_p6_pull_without_timeout_waits_longer_than_daemon_reply_cap
+    - cargo:sw-cli::file_pull_wait::bc46_p6_push_default_timeout_unchanged
+    - cargo:sw-cli::file_pull_wait::real_socket::bc46_p6_real_pull_connection_closed_returns_immediately
+    - cargo:sw-cli::file_pull_wait::real_socket::bc46_p6_real_pull_with_timeout_one_second_times_out
+    - cargo:sw-cli::file_pull_wait::real_socket::bc46_p6_real_pull_without_timeout_waits_past_default_rpc_timeout
+    - cargo:sw-core::file_pull_idle_mem::bc46_p7_pull_1m_peak_independent_of_transfer_time
+    - cargo:sw-core::file_transfer_engine::bc46_cap_endless_base64_source_times_out_at_reply_cap
+    - cargo:sw-core::file_transfer_engine::bc46_cap_legit_pull_beyond_600s_depends_on_n
+    - cargo:sw-core::file_transfer_engine::bc46_cap_not_shorter_than_n
+    - cargo:sw-core::file_transfer_engine::bc46_cap_stall_then_periodic_base64_like_line_times_out_at_reply_cap
+    - cargo:sw-core::file_transfer_engine::bc46_p1_pull_1m_at_115200_succeeds
+    - cargo:sw-core::file_transfer_engine::bc46_p1_pull_256k_at_115200_succeeds
+    - cargo:sw-core::file_transfer_engine::bc46_p2a_no_output_times_out_n_after_send
+    - cargo:sw-core::file_transfer_engine::bc46_p2b_log_flood_only_times_out_n_after_send
+    - cargo:sw-core::file_transfer_engine::bc46_p2c_stall_midway_then_logs_times_out_n_after_last_content
+    - cargo:sw-core::file_transfer_engine::bc46_p3_interleaved_logs_keep_verdict_of_unlimited_budget
+    - cargo:sw-core::file_transfer_engine::bc46_p4_md5_after_long_receive_keeps_total_timeout
+    - cargo:sw-core::file_transfer_engine::bc46_p4_probe_and_md5_keep_total_timeout
+    - cargo:sw-core::file_transfer_engine::bc46_p5_cancel_after_old_total_limit_aborts_at_that_wait
+    - cargo:sw-core::file_transfer_session::bc46_p5_recover_during_pull_receive_aborts_immediately
+    - cargo:sw-core::file_transfer_session::bc46_p5_release_during_pull_receive_aborts_immediately
+    - cargo:sw-core::file_transfer_session::bc46_p5_shutdown_during_pull_receive_aborts_immediately
+    owner_phase: P7
   bc:BC-47:
     nodeids:
     - cargo:sw-core::v053_fr_core::c1_after_joined_auto_reprobe_rescue_lease_opens
@@ -4328,6 +4354,7 @@ l1_only_approvals:
   "bc:BC-43": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-43 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-44": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-44 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-45": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-45 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-46": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-46 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-47": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-47 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-48": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-48 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

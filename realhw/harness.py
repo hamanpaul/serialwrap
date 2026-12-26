@@ -94,16 +94,27 @@ def build_run_summary(
     }
 
 
+_DIAGNOSTIC_TO_CATEGORY: dict[str, str] = {
+    "FailTest": "test",
+    "FailEnv": "environment",
+    "FailConfig": "configuration",
+    "Inconclusive": "",
+}
+
+
 def reconcile_results_with_run(
     results: list[tuple[str, CaseResult]],
     run_result: Any,
 ) -> list[tuple[str, CaseResult]]:
-    """將 testpilot RunResult 的終態（例如 teardown 例外覆寫為 FailEnv/aborted）同步回結果清單。
+    """將 testpilot RunResult 的終態（例如 teardown 例外、adapter_no_result 或 setup 失敗）同步回結果清單。
 
-    避免案例在 evaluate 回 PASS、但 teardown 拋出未處理例外被 core 中斷時，plugin 報告仍顯示 PASS。
+    避免兩種落差：
+    - 案例在 evaluate 回 PASS、但 teardown 拋出未處理例外被 core 中斷時，plugin 報告仍顯示 PASS；
+    - V053-e6a6562-3：core 判失敗但 plugin.run_results 沒有該案列（例如 execute_step 未回寫結果），
+      補回對應 FAIL 列使 plugin 報告與 core 終態一致。
     """
     records = getattr(run_result, "cases", None) or []
-    failed_by_id: dict[str, tuple[str, str]] = {}
+    failed_by_id: dict[str, tuple[str, str, str]] = {}
     for rec in records:
         retry = getattr(rec, "retry", None)
         cid = str(getattr(rec, "case_id", "") or "")
@@ -118,12 +129,16 @@ def reconcile_results_with_run(
                 if isinstance(snap, dict):
                     reason_code = str(snap.get("reason_code", "") or "")
             comment = str(getattr(retry, "comment", "") or "testpilot 執行失敗")
-            failed_by_id[cid] = (reason_code or "teardown_error", comment)
+            diag = str(getattr(retry, "diagnostic_status", "") or "")
+            category = _DIAGNOSTIC_TO_CATEGORY.get(diag, "environment")
+            failed_by_id[cid] = (reason_code or "teardown_error", comment, category)
 
     out: list[tuple[str, CaseResult]] = []
+    seen: set[str] = set()
     for cid, res in results:
+        seen.add(cid)
         if cid in failed_by_id and getattr(res, "verdict", "") == "PASS":
-            reason_code, comment = failed_by_id[cid]
+            reason_code, comment, category = failed_by_id[cid]
             out.append(
                 (
                     cid,
@@ -132,13 +147,27 @@ def reconcile_results_with_run(
                         reason=f"執行／收尾失敗：{comment}",
                         evidence=dict(getattr(res, "evidence", {}) or {}),
                         duration_s=float(getattr(res, "duration_s", 0.0) or 0.0),
-                        category="environment",
+                        category=category,
                         reason_code=reason_code,
                     ),
                 )
             )
         else:
             out.append((cid, res))
+
+    for cid, (reason_code, comment, category) in failed_by_id.items():
+        if cid not in seen:
+            out.append(
+                (
+                    cid,
+                    CaseResult(
+                        "FAIL",
+                        reason=f"執行／收尾失敗：{comment}",
+                        category=category,
+                        reason_code=reason_code,
+                    ),
+                )
+            )
     return out
 
 
