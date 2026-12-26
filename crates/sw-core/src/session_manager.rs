@@ -1196,6 +1196,9 @@ struct Shared {
     /// 只供測試（test-fakes）：覆寫 session 公開查詢期限，以可控期限重現 handoff 的 actor timeout。
     #[cfg(feature = "test-fakes")]
     query_timeout_override: Mutex<Option<Duration>>,
+    /// 只供測試：在無就緒通道時以假時鐘推進清單等待。
+    #[cfg(feature = "test-fakes")]
+    list_wait_hook: Mutex<Option<Box<dyn FnMut(Duration) + Send>>>,
     /// 只供測試（test-fakes）：覆寫傳檔 RPC 等待期限，驗證 actor timeout 後仍由操作持有 admission。
     #[cfg(feature = "test-fakes")]
     file_transfer_timeout_override: Mutex<Option<Duration>>,
@@ -9192,6 +9195,8 @@ impl SessionManager {
             #[cfg(feature = "test-fakes")]
             query_timeout_override: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            list_wait_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             file_transfer_timeout_override: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             executor_unwind_hook: Mutex::new(None),
@@ -9697,11 +9702,11 @@ impl SessionManager {
         // 計畫 C1（Q6）：一次請求只掃一次 `/proc`，全部 session 共用同一份快照。
         self.shared.send_console_scan_all(&sids);
         // holder 掃描仍先於 GetState；actor 的共用預算由可開始送出請求時起算。
-        let deadline = Instant::now() + self.shared.query_timeout();
+        let deadline = self.shared.clock.mono_ns().saturating_add(self.shared.query_timeout().as_nanos() as u64);
         let channels: Vec<_> = entries.iter().map(|_| crossbeam_channel::bounded(1)).collect();
         // 0＝待送，1＝待回覆，2＝完成。滿載 mailbox 也參與 Select，不阻擋其他 actor。
         let mut states = vec![0; entries.len()];
-        while states.iter().any(|state| *state != 2) && Instant::now() < deadline {
+        while states.iter().any(|state| *state != 2) && self.shared.clock.mono_ns() < deadline {
             let completed = {
                 let mut select = crossbeam_channel::Select::new();
                 let mut operations = Vec::new();
@@ -9712,8 +9717,18 @@ impl SessionManager {
                         _ => {}
                     }
                 }
-                match select.select_deadline(deadline) {
-                    Ok(operation) => {
+                let remaining = Duration::from_nanos(deadline.saturating_sub(self.shared.clock.mono_ns()));
+                #[cfg(feature = "test-fakes")]
+                let operation = if let Some(wait) = lock(&self.shared.list_wait_hook).as_mut() {
+                    match select.try_select() {
+                        Ok(operation) => Some(operation),
+                        Err(_) => { wait(remaining); None }
+                    }
+                } else { select.select_timeout(remaining).ok() };
+                #[cfg(not(feature = "test-fakes"))]
+                let operation = select.select_timeout(remaining).ok();
+                match operation {
+                    Some(operation) => {
                         let (i, send) = operations[operation.index()];
                         if send {
                             let event = ControlEvent::Request { req: SessionRequest::GetState, reply: channels[i].0.clone() };
@@ -9724,7 +9739,7 @@ impl SessionManager {
                             Some((i, 2, row))
                         }
                     }
-                    Err(_) => None,
+                    None => None,
                 }
             };
             let Some((i, state, row)) = completed else { break; };
@@ -12545,6 +12560,12 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn set_query_timeout_for_test(&self, timeout: Duration) {
         *lock(&self.shared.query_timeout_override) = Some(timeout);
+    }
+
+    /// 只供測試：替代清單的空通道等待；就緒的送出與回覆仍由正式 Select 處理。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_list_wait_for_test(&self, hook: Box<dyn FnMut(Duration) + Send>) {
+        *lock(&self.shared.list_wait_hook) = Some(hook);
     }
 
     /// 只供測試（test-fakes）：暫停下一筆 actor request，用來確定性重現 session 查詢逾時。

@@ -269,3 +269,25 @@ fn bc50_slow_console_scan_does_not_mark_healthy_actors_unresponsive() {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row.get("stale").is_none()), "健康 actor 必須實際收到 GetState 並回覆：{rows:?}");
 }
+
+/// L7：真正送出兩個 GetState 後才推進時間；一次等待即耗盡正式的三秒共用預算。
+#[test]
+fn bc50_default_three_seconds_shared_by_two_paused_actors_with_fake_clock() {
+    let m = two_sessions();
+    let _first = PausedActor::new(&m.mgr, "COM0");
+    let _second = PausedActor::new(&m.mgr, "COM1");
+    let clock = m.clock.clone();
+    let start = clock.elapsed();
+    let waits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = waits.clone();
+    m.mgr.set_list_wait_for_test(Box::new(move |remaining| {
+        observed.lock().unwrap().push(remaining);
+        // 兩個 actor 均由 PausedActor 交握扣住，不等它們靜止。
+        clock.advance_now(remaining);
+    }));
+    let rows = m.mgr.list_sessions();
+    assert_eq!(*waits.lock().unwrap(), vec![Duration::from_secs(3)]);
+    assert_eq!(m.clock.elapsed() - start, Duration::from_secs(3));
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.get("stale") == Some(&PyValue::Bool(true))));
+}
