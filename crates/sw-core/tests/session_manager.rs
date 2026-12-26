@@ -1304,6 +1304,28 @@ fn alias_set_persists_but_not_applied_after_restart() {
 }
 
 #[test]
+fn alias_by_id_offline_persists_and_unassign_removes_row() {
+    let m = ManagerRig::templates_only();
+    let assigned = rpc(m.mgr.alias_assign("/s/by-id/offline", "bench", Some("shell")));
+    assert!(is_ok(&assigned), "{assigned:?}");
+    assert_eq!(s_of(&assigned, "alias").as_deref(), Some("bench"));
+    assert_eq!(s_of(&assigned, "device_by_id").as_deref(), Some("/s/by-id/offline"));
+
+    let restarted = m.restart();
+    let loaded = restarted.load_state_now();
+    let row = loaded.aliases.get("bench").expect("重啟後應保留 alias");
+    assert_eq!(row.get("device_by_id"), Some(&PyValue::from("/s/by-id/offline")));
+    assert_eq!(row.get("profile"), Some(&PyValue::from("shell")));
+
+    let removed = rpc(restarted.mgr.alias_unassign("bench"));
+    assert!(is_ok(&removed), "{removed:?}");
+    assert_eq!(s_of(&removed, "alias").as_deref(), Some("bench"));
+    assert!(!restarted.load_state_now().aliases.contains_key("bench"));
+    let missing = rpc(restarted.mgr.alias_unassign("bench"));
+    assert_eq!(code_of(&missing).as_deref(), Some("ALIAS_NOT_FOUND"));
+}
+
+#[test]
 fn alias_unassign_saves_before_check() {
     let m = ManagerRig::single_target(SHELL_PROFILE).ready();
     let before = m.state_writes();
