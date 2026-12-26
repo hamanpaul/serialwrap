@@ -46,7 +46,7 @@ Python 0.4.x 基線照舊關閉所有 console。
 
 #### Scenario: RELEASED 期間保留的 console 收到輸入
 
-- **WHEN** `RELEASED` 期間人在保留的 console 打字
+- **WHEN** Rust 0.5.3 在 `RELEASED` 期間人在保留的 console 打字
 - **THEN** 保留的 console 顯示一行說明，輸入丟棄並依 BC-28 記 `console_input_rejected`（reason=release），收回後不補送
 
 ### Requirement: RELEASED 裝置 SHALL 被所有自動 attach 路徑略過
@@ -100,9 +100,6 @@ session_id 為鍵）。`_load_state` SHALL 在 `bootstrap_attach` 之前還原�
 released 狀態與 released by-id 集合、persist，然後重新 attach 該裝置（重建一個乾淨的 primary
 console），使 session 回到 `ATTACHED`／`READY`。
 
-attach 失敗（外部仍占用、裝置不在）期間 session 仍是 `RELEASED`、console 照樣保留；
-`RELEASED` 期間人全部離開 console 後再 attach，行為與沒有保留時相同（新建 primary console）。
-
 #### Scenario: attach 收回並恢復 console
 
 - **WHEN** session 為 `RELEASED` 且外部已無持有者，release 時沒有保留 console
@@ -110,17 +107,15 @@ attach 失敗（外部仍占用、裝置不在）期間 session 仍是 `RELEASED
 - **THEN** released 狀態被清除、persist
 - **AND** 裝置重新 attach、session 進入 `ATTACHING`→`ATTACHED`/`READY`，並有一個新的 primary console
 
-#### Scenario: 外部仍占用時 attach 失敗
-
-- **WHEN** attach 因外部仍占用而失敗
-- **THEN** session 仍是 `RELEASED`、console 照樣保留
-
 ### Requirement: device.attach 沿用 release 保留的 console
 
 Rust 0.5.3 起（BC-39），release 有保留 console 時，`device.attach` SHALL 沿用保留的 PTY、不為它們另建 console（`session list` 的 vtty
 與 release 前相同），收回時再依最新持有者判定關閉已沒人開著的；UART 輸出恢復後照常送到原本的 console，
 console 顯示一行已收回，並以新的 `interactive_id` 把 human 的 raw 操作權交還原本的 console。收回前（含 hub 尚未讀取、
 還在 PTY 內的）輸入一律丟棄、不補送。
+
+attach 失敗（外部仍占用、裝置不在）期間 session 仍是 `RELEASED`、console 照樣保留；
+`RELEASED` 期間人全部離開 console 後再 attach，行為與沒有保留時相同（新建 primary console）。
 
 #### Scenario: attach 沿用保留的 console（Rust 0.5.3 起，BC-39）
 
@@ -138,13 +133,18 @@ console 顯示一行已收回，並以新的 `interactive_id` 把 human 的 raw 
 - **AND** 收回時不另建 console
 - **AND** 保留的 console 之後不論以 detach 或直接關閉離開，session 仍是 `READY`、`session list` 的 vtty 仍指向存在的 PTY
 
-### Requirement: release 前移除 primary 時收回另建 primary
+#### Scenario: 外部仍占用時 attach 失敗
+
+- **WHEN** release 時保留了 console，且 attach 因外部仍占用而失敗
+- **THEN** session 仍是 `RELEASED`、console 照樣保留
+
+### Requirement: Rust 0.5.3 release 有保留 console 且先前移除 primary 時收回另建 primary
 
 release 之前 primary 已被 `console-detach` 移除時，收回 SHALL 另建新的 internal primary console 並由它接手 `session list` 的 vtty。
 
 #### Scenario: release 前 primary 已被移除
 
-- **WHEN** release 之前 primary 已被 `console-detach` 移除
+- **WHEN** Rust 0.5.3 的 release 有保留 console，且 release 之前 primary 已被 `console-detach` 移除
 - **THEN** 收回另建新的 internal primary console 並由它接手 `session list` 的 vtty
 
 ### Requirement: device.attach SHALL 預設拒絕外部仍持有的收回
