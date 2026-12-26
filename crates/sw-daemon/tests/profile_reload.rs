@@ -713,6 +713,7 @@ fn l6_reload_cannot_take_pending_dynamic_com() {
     assert!(r.mgr.list_sessions().is_empty());
     assert_eq!(r.mgr.com_for_by_id(BY_ID_A).as_deref(), Some("COM0"));
     r.mgr.update_devices(&snapshot);
+    assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
     r.settle();
     let rows = r.mgr.list_sessions();
     assert_eq!(rows.iter().filter(|s| s.get("com").and_then(PyValue::as_str) == Some("COM0")).count(), 1);
@@ -799,7 +800,7 @@ fn l4_fallback_self_test_uses_new_templates_after_clear() {
     let serial = sw_pal::fakes::serial::FakeSerialBackend::new();
     let dev = serial.add_device(REAL_A);
     let initial = "profiles:\n  fallback:\n    platform: passthrough\n    prompt_regex: '$^'\n    login_regex: '$^'\n    password_regex: '$^'\n    ready_probe: ''\n";
-    let clock = sw_pal::fakes::clock::FakeClock::at(0, 0);
+    let clock = sw_pal::fakes::clock::FakeClock::new();
     let r = ServiceRig::build_with_env_serial_console_observers_and_clock(RigSpec {
         yaml: initial.into(), devices: Vec::new(),
         explicit_target_count: 0, allowlist: None, wait_ready: Vec::new(),
@@ -807,8 +808,6 @@ fn l4_fallback_self_test_uses_new_templates_after_clear() {
     r.mgr.update_devices(&[(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
         by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new(),
     })]);
-    r.settle();
-    clock.advance(std::time::Duration::from_secs(3));
     assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
     r.settle();
     let source = Arc::new(Source(Mutex::new(initial.into())));
@@ -816,8 +815,6 @@ fn l4_fallback_self_test_uses_new_templates_after_clear() {
     *source.0.lock().unwrap() = format!("{initial}  board-v2:\n    platform: shell\n    prompt_regex: 'board-v2>'\n");
     assert_ok(&reload(&r));
     assert_ok(&r.call("session.clear", r#"{"selector":"COM0"}"#));
-    r.settle();
-    clock.advance(std::time::Duration::from_secs(3));
     assert!(r.mgr.wait_attach_idle_for_test(BY_ID_A, std::time::Duration::from_secs(30)));
     r.settle();
     assert_eq!(r.session("COM0").unwrap().get("state").and_then(PyValue::as_str), Some("ATTACHED"));
@@ -865,11 +862,13 @@ fn l8_concurrent_reload_preserves_second_contents_and_digest() {
     requested.recv_timeout(Duration::from_secs(30)).unwrap();
     // 等到第二個執行緒停在 queue 或 source；逾時只作失敗安全網。
     r.mgr.wait_reload_requests_for_test(2);
-    assert!(at_read.try_recv().is_err(), "第二個 reader 不得越過第一個請求");
+    let overtook = at_read.try_recv().ok();
     resume.send(()).unwrap();
     assert_ok(&first.join().unwrap());
-    assert_eq!(at_read.recv_timeout(Duration::from_secs(30)).unwrap(), 1);
+    let second_read = overtook.unwrap_or_else(|| at_read.recv_timeout(Duration::from_secs(30)).unwrap());
     assert_ok(&second.join().unwrap());
+    assert!(overtook.is_none(), "第二個 reader 不得越過第一個請求");
+    assert_eq!(second_read, 1);
     let final_catalog = r.mgr.profile_catalog();
     assert_eq!(final_catalog.generation, 3);
     assert_eq!(final_catalog.load.templates[0].timeout_s, 37.0);
