@@ -2650,6 +2650,26 @@ fn update_revert_keeps_journal_when_previous_tty_holder_remains() {
 }
 
 #[test]
+fn bc50_update_new_daemon_stale_released_session_reverts() {
+    let t = TestEnv::windows()
+        .with_install_root()
+        .with_installed("0.4.0")
+        .with_current("0.4.0", None)
+        .with_bundle(CURRENT_VERSION)
+        .with_supervisor_state("windows-task", true, true)
+        .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+        .with_rpc_ok(TestEnv::win_endpoint(), "session.list", r#"{"ok":true,"sessions":[{"com":"COM1","state":"RELEASED","foreground_busy":false,"outstanding_commands":0,"interactive_session_id":null,"recovering":false}]}"#)
+        .with_new_daemon_reporting_version(CURRENT_VERSION)
+        .with_rpc_after_relaunch("session.list", r#"{"ok":true,"sessions":[{"com":"COM1","state":"RELEASED","foreground_busy":false,"outstanding_commands":0,"interactive_session_id":null,"recovering":false,"stale":true,"stale_reason":"actor_unresponsive"}]}"#);
+    t.write_file(&t.state_dir().join("state.json"), b"{\"released\":{\"COM1\":{\"released_by\":\"test\"}}}\n");
+    let (rc, out, _) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2, "未回應的 RELEASED 列不能通過新版狀態驗證：{out}");
+    let j = json(&out);
+    assert_eq!(s(&j, "reason"), "state_incompatible");
+    assert!(b(&dict(&j, "update"), "reverted"));
+}
+
+#[test]
 fn update_released_session_auto_attached_reverts() {
     let t = TestEnv::windows()
         .with_install_root()
