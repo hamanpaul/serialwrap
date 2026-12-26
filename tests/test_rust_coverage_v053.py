@@ -35,6 +35,8 @@ COVERAGE_YML = ROOT / ".github" / "workflows" / "coverage.yml"
 C1 = "sw-proto"
 C2 = "sw-core"
 CRATES = (C1, C2)
+OTHER_CRATES = ("sw-pal", "sw-cli", "sw-daemon")
+FILLER_RS = "pub fn ok() -> u32 {\n    1\n}\n"
 COMMIT = "a" * 40
 OTHER_COMMIT = "b" * 40
 
@@ -145,7 +147,8 @@ def _exemptions(path: Path, entries: list[dict]) -> Path:
 
 
 def _thresholds(path: Path, baseline: dict[str, dict[str, int]]) -> Path:
-    path.write_text(json.dumps({"schema": 1, "baseline": baseline}, ensure_ascii=False), encoding="utf-8")
+    norm = {b: {**{c: 0 for c in OTHER_CRATES}, **per} for b, per in baseline.items()}
+    path.write_text(json.dumps({"schema": 1, "baseline": norm}, ensure_ascii=False), encoding="utf-8")
     return path
 
 
@@ -168,8 +171,6 @@ def _run(argv: list[str], capsys) -> tuple[int, str]:
 
 def _judge_args(root: Path, inputs: list[Path], exemptions: Path | None = None, thresholds: Path | None = None, *extra: str) -> list[str]:
     argv = ["judge", "--root", str(root)]
-    for c in CRATES:
-        argv += ["--crate", c]
     for d in inputs:
         argv += ["--input", str(d)]
     if exemptions is not None:
@@ -177,6 +178,15 @@ def _judge_args(root: Path, inputs: list[Path], exemptions: Path | None = None, 
     if thresholds is not None:
         argv += ["--thresholds", str(thresholds)]
     return argv + list(extra)
+
+
+def _add_other_crates(root: Path, *lcovs: dict[str, dict[int, int]]) -> None:
+    """補齊另外三個 K1 crate（各 1 行已覆蓋產品碼），讓完整五 crate 判定能真實執行。"""
+    for c in OTHER_CRATES:
+        rel = f"crates/{c}/src/lib.rs"
+        _write(root, rel, FILLER_RS)
+        for lc in lcovs:
+            lc[rel] = {2: 1}
 
 
 # 兩個 crate、兩個檔案的基本假樹：lib.rs 全為產品碼，work.rs 有 if/else（兩個 `}` 內容相同）。
@@ -203,15 +213,17 @@ CORE_RS = """pub fn core_fn() -> u32 {
 
 
 def _basic_tree(root: Path) -> dict[str, dict[int, int]]:
-    """建立基本假樹並回傳「全覆蓋」的 lcov 內容。"""
+    """建立基本假樹並回傳「全覆蓋」的 lcov 內容（含完整五個 K1 crate，共 18 行）。"""
     _write(root, f"crates/{C1}/src/lib.rs", LIB_RS)
     _write(root, f"crates/{C1}/src/work.rs", WORK_RS)
     _write(root, f"crates/{C2}/src/lib.rs", CORE_RS)
-    return {
+    lcov = {
         f"crates/{C1}/src/lib.rs": {3: 1, 4: 1, 5: 1, 6: 1},
         f"crates/{C1}/src/work.rs": {1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1},
         f"crates/{C2}/src/lib.rs": {1: 1, 2: 1, 3: 1, 4: 1},
     }
+    _add_other_crates(root, lcov)
+    return lcov
 
 
 def _both_platforms(tmp_path: Path, root: Path, linux: dict, windows: dict | None = None, **kw) -> list[Path]:
@@ -607,11 +619,13 @@ mod tests {
         f"crates/{C1}/src/lib.rs": {1: 1, 2: 1, 3: 1, 8: 0, 9: 0, 10: 0},
         f"crates/{C2}/src/lib.rs": {1: 1, 2: 1, 3: 1, 4: 1},
     }
+    _add_other_crates(tmp_path, linux)
     inputs = _both_platforms(tmp_path, tmp_path, linux)
     code, out = _run(_judge_args(tmp_path, inputs), capsys)
     assert code == 0, out
     assert "判定：達標" in out
-    assert re.search(r"未扣豁免：覆蓋 7/7", out), out
+    assert re.search(r"未扣豁免：覆蓋 10/10", out), out
+    assert re.search(rf"crate {C1}：總行數 3，覆蓋 3，未覆蓋 0", out), out
 
 
 # --------------------------------------------------------------------------------------
@@ -648,6 +662,7 @@ def _union_tree(root: Path) -> tuple[dict, dict]:
         f"crates/{C1}/src/lib.rs": {8: 1, 9: 1, 10: 1, 13: 4, 14: 0, 15: 0},
         **core,
     }
+    _add_other_crates(root, linux, windows)
     return linux, windows
 
 
@@ -655,11 +670,11 @@ def test_k1_union_of_unix_and_windows_lines_is_the_denominator(tmp_path, capsys)
     linux, windows = _union_tree(tmp_path)
     inputs = _both_platforms(tmp_path, tmp_path, linux, windows)
     code, out = _run(_judge_args(tmp_path, inputs), capsys)
-    # sw-proto：unix 3 行＋windows 3 行＋共用 3 行＝9；sw-core 4 行
+    # sw-proto：unix 3 行＋windows 3 行＋共用 3 行＝9；sw-core 4 行；其餘三個 crate 各 1 行
     assert code == 0, out
-    assert re.search(r"未扣豁免：覆蓋 13/13", out), out
-    assert re.search(r"平台 linux：覆蓋 9/10", out), out
-    assert re.search(r"平台 windows：覆蓋 8/10", out), out
+    assert re.search(r"未扣豁免：覆蓋 16/16", out), out
+    assert re.search(r"平台 linux：覆蓋 12/13", out), out
+    assert re.search(r"平台 windows：覆蓋 11/13", out), out
 
 
 def test_k1_line_covered_on_either_platform_counts_as_covered(tmp_path, capsys):
@@ -677,7 +692,7 @@ def test_k1_windows_only_uncovered_line_is_not_hidden_by_linux(tmp_path, capsys)
     code, out = _run(_judge_args(tmp_path, inputs), capsys)
     assert code == 1, out
     assert "達標" not in out
-    assert re.search(r"未扣豁免：覆蓋 12/13", out), out
+    assert re.search(r"未扣豁免：覆蓋 15/16", out), out
 
 
 def test_k2_windows_backslash_source_paths_are_normalised(tmp_path, capsys):
@@ -693,7 +708,7 @@ def test_k2_windows_backslash_source_paths_are_normalised(tmp_path, capsys):
     lcov_path.write_text(text, encoding="utf-8")
     code, out = _run(_judge_args(tmp_path, inputs), capsys)
     assert code == 0, out
-    assert re.search(r"平台 windows：覆蓋 8/10", out), out
+    assert re.search(r"平台 windows：覆蓋 11/13", out), out
 
 
 # --------------------------------------------------------------------------------------
@@ -800,8 +815,8 @@ def test_k5_full_coverage_passes_with_exit_zero(tmp_path, capsys):
     code, out = _run(_judge_args(tmp_path, inputs), capsys)
     assert code == 0, out
     assert "判定：達標" in out
-    assert "未扣豁免：覆蓋 15/15（100.00%）" in out
-    assert "扣除後：覆蓋 15/15（100.00%）" in out
+    assert "未扣豁免：覆蓋 18/18（100.00%）" in out
+    assert "扣除後：覆蓋 18/18（100.00%）" in out
     assert "豁免：0 行" in out
 
 
@@ -813,11 +828,11 @@ def test_k5_unmet_prints_all_four_numbers_and_never_the_pass_word(tmp_path, caps
     code, out = _run(_judge_args(tmp_path, inputs), capsys)
     assert code == 1, out
     assert "達標" not in out
-    assert "判定：未滿 100%" in out
-    assert re.search(r"未扣豁免：覆蓋 13/15（86\.67%）", out), out
-    assert re.search(r"扣除後：覆蓋 13/15（86\.67%）", out), out
-    assert re.search(r"平台 linux：覆蓋 13/15", out), out
-    assert re.search(r"平台 windows：覆蓋 13/15", out), out
+    assert "判定：未達 95%／90% 目標" in out
+    assert re.search(r"未扣豁免：覆蓋 16/18（88\.88%）", out), out
+    assert re.search(r"扣除後：覆蓋 16/18（88\.88%）", out), out
+    assert re.search(r"平台 linux：覆蓋 16/18", out), out
+    assert re.search(r"平台 windows：覆蓋 16/18", out), out
     assert re.search(r"豁免：0 行", out), out
     assert re.search(r"crate sw-proto：.*未覆蓋 2", out), out
 
@@ -862,6 +877,7 @@ mod tests {
         f"crates/{C1}/src/lib.rs": {1: 1, 2: 1, 3: 1, 8: 0},
         f"crates/{C2}/src/lib.rs": {1: 1, 2: 1, 3: 1, 4: 1},
     }
+    _add_other_crates(tmp_path, linux)
     inputs = _both_platforms(tmp_path, tmp_path, linux)
     report_dir = tmp_path / "report"
     code, _ = _run(_judge_args(tmp_path, inputs, None, None, "--report-dir", str(report_dir)), capsys)
@@ -885,14 +901,14 @@ def _uncovered_brace_setup(tmp_path: Path):
 
 def test_k3_valid_exemption_removes_the_line_from_net_uncovered(tmp_path, capsys):
     _, inputs = _uncovered_brace_setup(tmp_path)
-    # 分母只有 15 行時 0.25% 上限為 0；把門檻放寬的測試見 test_k4_*。這裡先確認「有效豁免」被計入且仍受上限約束。
+    # 分母只有 18 行時 0.25% 上限為 0；把門檻放寬的測試見 test_k4_*。這裡先確認「有效豁免」被計入且仍受上限約束。
     ex = _exemptions(tmp_path / "ex.json", [_entry(f"crates/{C1}/src/work.rs", "pick", "}", occurrence=2)])
     code, out = _run(_judge_args(tmp_path, inputs, ex), capsys)
-    assert re.search(r"未扣豁免：覆蓋 14/15", out), out
-    assert re.search(r"扣除後：覆蓋 15/15", out), out
+    assert re.search(r"未扣豁免：覆蓋 17/18", out), out
+    assert re.search(r"扣除後：覆蓋 18/18", out), out
     assert re.search(r"豁免：1 行", out), out
     assert "豁免超過分母的 0.25%" in out
-    assert code == 1, "分母只有 15 行時 1 行豁免已超過 0.25%"
+    assert code == 1, "分母只有 18 行時 1 行豁免已超過 0.25%"
 
 
 def test_k3_exemption_within_budget_reaches_pass(tmp_path, capsys):
@@ -908,6 +924,7 @@ def test_k3_exemption_within_budget_reaches_pass(tmp_path, capsys):
         f"crates/{C1}/src/filler.rs": {n: 1 for n in range(1, 403)},
         f"crates/{C2}/src/lib.rs": {1: 1, 2: 1, 3: 1, 4: 1},
     }
+    _add_other_crates(tmp_path, full)
     inputs = _both_platforms(tmp_path, tmp_path, full)
     ex = _exemptions(tmp_path / "ex.json", [_entry(f"crates/{C1}/src/work.rs", "pick", "}", occurrence=2)])
     code, out = _run(_judge_args(tmp_path, inputs, ex), capsys)
@@ -942,8 +959,8 @@ def test_k3_changed_line_content_invalidates_the_exemption(tmp_path, capsys):
     code, out = _run(_judge_args(tmp_path, inputs, ex), capsys)
     assert code == 1, out
     assert "失效豁免" in out
-    assert re.search(r"未扣豁免：覆蓋 14/15", out), out
-    assert re.search(r"扣除後：覆蓋 14/15", out), out
+    assert re.search(r"未扣豁免：覆蓋 17/18", out), out
+    assert re.search(r"扣除後：覆蓋 17/18", out), out
 
 
 def test_k3_wrong_function_invalidates_the_exemption(tmp_path, capsys):
@@ -1030,6 +1047,7 @@ mod tests {
         f"crates/{C1}/src/lib.rs": {1: 1, 2: 1, 3: 1, 8: 0},
         f"crates/{C2}/src/lib.rs": {1: 1, 2: 1, 3: 1, 4: 1},
     }
+    _add_other_crates(tmp_path, linux)
     inputs = _both_platforms(tmp_path, tmp_path, linux)
     ex = _exemptions(tmp_path / "ex.json", [_entry(f"crates/{C1}/src/lib.rs", "t", "let _ = 1;", category="unreachable_defensive")])
     code, out = _run(_judge_args(tmp_path, inputs, ex), capsys)
@@ -1050,14 +1068,16 @@ def test_k3_helper_suggests_a_ready_to_paste_entry(tmp_path):
 # K4：0.25% 上限與棘輪
 # --------------------------------------------------------------------------------------
 def _big_tree(root: Path, n: int = 1000) -> dict:
-    """sw-proto 一個函式 n 行；回傳全覆蓋 lcov。第 1 行為簽名。"""
+    """sw-proto 一個函式 n 行；回傳全覆蓋 lcov（含完整五個 K1 crate）。第 1 行為簽名。"""
     text = "pub fn big() {\n" + "".join(f"    let v{i} = {i};\n" for i in range(n - 2)) + "}\n"
     _write(root, f"crates/{C1}/src/lib.rs", text)
     _write(root, f"crates/{C2}/src/lib.rs", "pub fn c() {\n}\n")
-    return {
+    lcov = {
         f"crates/{C1}/src/lib.rs": {i: 1 for i in range(1, n + 1)},
         f"crates/{C2}/src/lib.rs": {1: 1, 2: 1},
     }
+    _add_other_crates(root, lcov)
+    return lcov
 
 
 def test_k4_exemptions_over_a_quarter_percent_of_denominator_fail_even_when_net_zero(tmp_path, capsys):
@@ -1090,16 +1110,16 @@ def test_k4_ratchet_gate_passes_at_registered_count_and_fails_above(tmp_path, ca
     full[f"crates/{C1}/src/lib.rs"][5] = 0
     inputs = _both_platforms(tmp_path, tmp_path, full)
     ok = _thresholds(tmp_path / "t.json", {"union": {C1: 2, C2: 0}})
-    argv = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(ok)]
+    argv = ["gate", "--root", str(tmp_path), "--thresholds", str(ok)]
     for d in inputs:
         argv += ["--input", str(d)]
     code, out = _run(argv, capsys)
     assert code == 0, out
-    assert "達標" not in out, "棘輪通過不等於 100%"
-    assert "判定：未滿 100%" in out
+    assert "達標" not in out, "棘輪通過不等於達到 95%／90% 目標"
+    assert "判定：未達 95%／90% 目標" in out
     assert "門檻（棘輪）：通過" in out
     tight = _thresholds(tmp_path / "t2.json", {"union": {C1: 1, C2: 0}})
-    argv2 = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(tight)]
+    argv2 = ["gate", "--root", str(tmp_path), "--thresholds", str(tight)]
     for d in inputs:
         argv2 += ["--input", str(d)]
     code2, out2 = _run(argv2, capsys)
@@ -1112,21 +1132,24 @@ def test_k4_ratchet_net_uncovered_subtracts_valid_exemptions(tmp_path, capsys):
     _, inputs = _uncovered_brace_setup(tmp_path)
     ex = _exemptions(tmp_path / "ex.json", [_entry(f"crates/{C1}/src/work.rs", "pick", "}", occurrence=2)])
     th = _thresholds(tmp_path / "t.json", {"union": {C1: 0, C2: 0}})
-    argv = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(th), "--exemptions", str(ex)]
+    argv = ["gate", "--root", str(tmp_path), "--thresholds", str(th), "--exemptions", str(ex)]
     for d in inputs:
         argv += ["--input", str(d)]
     code, out = _run(argv, capsys)
-    # 淨未覆蓋 0 ≤ 門檻 0；但豁免超過 0.25% 上限仍使 100% 判定失敗，棘輪亦須反映（豁免不合規不得放行）
+    # 淨未覆蓋 0 ≤ 門檻 0；但豁免超過 0.25% 上限仍使目標判定失敗，棘輪亦須反映（豁免不合規不得放行）
     assert "豁免超過分母的 0.25%" in out
     assert code == 1
 
 
 def test_k4_ratchet_can_only_be_lowered_against_base(tmp_path, capsys):
     full = _basic_tree(tmp_path)
+    # 留 2 行未覆蓋（sw-proto 81.81% < 90%），處於達標前棘輪階段
+    full[f"crates/{C1}/src/lib.rs"][4] = 0
+    full[f"crates/{C1}/src/lib.rs"][5] = 0
     inputs = _both_platforms(tmp_path, tmp_path, full)
     cur = _thresholds(tmp_path / "cur.json", {"union": {C1: 5, C2: 0}})
     base = _thresholds(tmp_path / "base.json", {"union": {C1: 3, C2: 0}})
-    argv = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(cur), "--base-thresholds", str(base)]
+    argv = ["gate", "--root", str(tmp_path), "--thresholds", str(cur), "--base-thresholds", str(base)]
     for d in inputs:
         argv += ["--input", str(d)]
     code, out = _run(argv, capsys)
@@ -1134,7 +1157,7 @@ def test_k4_ratchet_can_only_be_lowered_against_base(tmp_path, capsys):
     assert "門檻被調高" in out
     assert C1 in out
     lowered = _thresholds(tmp_path / "cur2.json", {"union": {C1: 3, C2: 0}})
-    argv2 = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(lowered), "--base-thresholds", str(base)]
+    argv2 = ["gate", "--root", str(tmp_path), "--thresholds", str(lowered), "--base-thresholds", str(base)]
     for d in inputs:
         argv2 += ["--input", str(d)]
     code2, out2 = _run(argv2, capsys)
@@ -1143,10 +1166,12 @@ def test_k4_ratchet_can_only_be_lowered_against_base(tmp_path, capsys):
 
 def test_k4_new_basis_key_is_first_registration_not_a_raise(tmp_path, capsys):
     full = _basic_tree(tmp_path)
+    full[f"crates/{C1}/src/lib.rs"][4] = 0
+    full[f"crates/{C1}/src/lib.rs"][5] = 0
     inputs = _both_platforms(tmp_path, tmp_path, full)
-    cur = _thresholds(tmp_path / "cur.json", {"linux": {C1: 0, C2: 0}, "union": {C1: 0, C2: 0}})
-    base = _thresholds(tmp_path / "base.json", {"linux": {C1: 0, C2: 0}})
-    argv = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(cur), "--base-thresholds", str(base)]
+    cur = _thresholds(tmp_path / "cur.json", {"linux": {C1: 2, C2: 0}, "union": {C1: 2, C2: 0}})
+    base = _thresholds(tmp_path / "base.json", {"linux": {C1: 2, C2: 0}})
+    argv = ["gate", "--root", str(tmp_path), "--thresholds", str(cur), "--base-thresholds", str(base)]
     for d in inputs:
         argv += ["--input", str(d)]
     code, out = _run(argv, capsys)
@@ -1158,7 +1183,7 @@ def test_k4_gate_without_registered_basis_for_the_measured_platforms_is_insuffic
     full = _basic_tree(tmp_path)
     inputs = _both_platforms(tmp_path, tmp_path, full)
     th = _thresholds(tmp_path / "t.json", {"linux": {C1: 0, C2: 0}})  # 只登記 linux，兩平台都有時要 union
-    argv = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(th)]
+    argv = ["gate", "--root", str(tmp_path), "--thresholds", str(th)]
     for d in inputs:
         argv += ["--input", str(d)]
     code, out = _run(argv, capsys)
@@ -1171,7 +1196,7 @@ def test_k7_gate_allow_missing_windows_uses_linux_basis_and_says_windows_unmeasu
     full[f"crates/{C1}/src/lib.rs"][4] = 0
     linux = _platform(tmp_path / "in-linux", tmp_path, "linux", full)
     th = _thresholds(tmp_path / "t.json", {"linux": {C1: 1, C2: 0}})
-    argv = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(th), "--input", str(linux), "--allow-missing", "windows"]
+    argv = ["gate", "--root", str(tmp_path), "--thresholds", str(th), "--input", str(linux), "--allow-missing", "windows"]
     code, out = _run(argv, capsys)
     assert code == 0, out
     assert "Windows 未量" in out
@@ -1179,7 +1204,7 @@ def test_k7_gate_allow_missing_windows_uses_linux_basis_and_says_windows_unmeasu
     assert "達標" not in out
     # 超過 linux 基準仍失敗
     th2 = _thresholds(tmp_path / "t2.json", {"linux": {C1: 0, C2: 0}})
-    argv2 = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(th2), "--input", str(linux), "--allow-missing", "windows"]
+    argv2 = ["gate", "--root", str(tmp_path), "--thresholds", str(th2), "--input", str(linux), "--allow-missing", "windows"]
     code2, out2 = _run(argv2, capsys)
     assert code2 == 1, out2
     assert "Windows 未量" in out2
@@ -1189,7 +1214,7 @@ def test_k7_gate_without_allow_missing_is_insufficient_when_windows_missing(tmp_
     full = _basic_tree(tmp_path)
     linux = _platform(tmp_path / "in-linux", tmp_path, "linux", full)
     th = _thresholds(tmp_path / "t.json", {"linux": {C1: 0, C2: 0}})
-    argv = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(th), "--input", str(linux)]
+    argv = ["gate", "--root", str(tmp_path), "--thresholds", str(th), "--input", str(linux)]
     code, out = _run(argv, capsys)
     assert code == 3, out
     assert "Windows 未量" in out
@@ -1199,7 +1224,7 @@ def test_k7_allow_missing_never_makes_a_total_claim(tmp_path, capsys):
     full = _basic_tree(tmp_path)
     linux = _platform(tmp_path / "in-linux", tmp_path, "linux", full)
     th = _thresholds(tmp_path / "t.json", {"linux": {C1: 0, C2: 0}})
-    argv = ["gate", "--root", str(tmp_path), "--crate", C1, "--crate", C2, "--thresholds", str(th), "--input", str(linux), "--allow-missing", "windows"]
+    argv = ["gate", "--root", str(tmp_path), "--thresholds", str(th), "--input", str(linux), "--allow-missing", "windows"]
     code, out = _run(argv, capsys)
     assert code == 0, out
     assert "總計" not in out
@@ -1293,6 +1318,244 @@ def test_k6_selfcheck_source_calls_abort_in_the_child_to_prove_counters_survive(
     assert "Command" in src
 
 
+def test_k6_slow_exhaustive_libs_get_extended_timeout_while_others_keep_default():
+    """opt-level=1 在 Linux 實證造成函式計數不符，故維持 opt-level=0，只調高窮舉 binary 的逾時；v053_convergence 實測 121.5 秒已回到預設。"""
+    runner = _sub("runner")
+    for platform in ("linux", "windows"):
+        assert "opt-level" not in runner.rustflags(platform)
+    proto_lib = runner.TestBinary(crate="sw-proto", name="sw_proto", path=Path("/x/sw_proto"), kind="lib")
+    core_lib = runner.TestBinary(crate="sw-core", name="sw_core", path=Path("/x/sw_core"), kind="lib")
+    conv = runner.TestBinary(crate="sw-core", name="v053_convergence", path=Path("/x/v053_convergence"), kind="test")
+    core_it = runner.TestBinary(crate="sw-core", name="wal_writer", path=Path("/x/wal_writer"), kind="test")
+    cli_lib = runner.TestBinary(crate="sw-cli", name="sw_cli", path=Path("/x/sw_cli"), kind="lib")
+    assert runner.binary_timeout(proto_lib, 900) == 2400
+    assert runner.binary_timeout(core_lib, 900) == 2400
+    assert runner.binary_timeout(conv, 900) == 900
+    assert runner.binary_timeout(conv, 4000) == 4000
+    assert runner.binary_timeout(core_lib, 3000) == 3000
+    assert runner.binary_timeout(core_it, 900) == 900
+    assert runner.binary_timeout(cli_lib, 900) == 900
+
+
+def test_k6_workspace_wrapper_source_targets_only_workspace_crates_at_opt_level_0():
+    """工作區插樁包裝程式原始碼由 rustflags() 產生，且 build_invocation 正確接線 wrapper、清掉 RUSTFLAGS 並對外部相依設 opt-level=3。"""
+    import shlex
+
+    runner = _sub("runner")
+    assert runner.EXTERNAL_DEPS_OPT_LEVEL == 3
+    for platform in ("linux", "windows"):
+        src = runner.workspace_wrapper_source(platform)
+        assert "build_script_build" in src
+        assert "proc-macro" in src
+        assert "--print" in src
+        # 包裝程式植入的插樁旗標須與 rustflags(platform) 完全一致（單一事實來源）
+        embedded = re.findall(r'cmd\.arg\("([^"]+)"\)', src)
+        assert embedded == shlex.split(runner.rustflags(platform)), (platform, embedded)
+
+    wrapper_exe = Path("/tmp/fake-wrap/ws-cov-wrap")
+    dirty_env = {
+        "PATH": "/usr/bin",
+        "RUSTFLAGS": "-C opt-level=1",
+        "CARGO_ENCODED_RUSTFLAGS": "-C\x1fopt-level=1",
+    }
+    env, cmd = runner.build_invocation(wrapper_exe, None, base_env=dirty_env)
+    assert env.get("RUSTC_WORKSPACE_WRAPPER") == str(wrapper_exe)
+    assert "RUSTFLAGS" not in env
+    assert "CARGO_ENCODED_RUSTFLAGS" not in env
+    assert "--config" in cmd
+    cfg_idx = cmd.index("--config")
+    assert cmd[cfg_idx + 1] == f'profile.dev.package."*".opt-level={runner.EXTERNAL_DEPS_OPT_LEVEL}'
+    assert "--workspace" in cmd
+
+    env_pkg, cmd_pkg = runner.build_invocation(wrapper_exe, ["sw-proto", "sw-core"], base_env=dirty_env)
+    assert env_pkg.get("RUSTC_WORKSPACE_WRAPPER") == str(wrapper_exe)
+    assert "RUSTFLAGS" not in env_pkg
+    assert "CARGO_ENCODED_RUSTFLAGS" not in env_pkg
+    assert "--workspace" not in cmd_pkg
+    assert cmd_pkg[-4:] == ["-p", "sw-proto", "-p", "sw-core"]
+
+    # 確保 _run 實際呼叫 build_invocation（避免測到未接線的孤立函式）
+    import ast
+
+    tree = ast.parse((PKG_DIR / "runner.py").read_text(encoding="utf-8"))
+    run_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "_run")
+    called = {
+        node.func.id
+        for node in ast.walk(run_fn)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "build_invocation" in called, "_run 須經由 build_invocation 組裝建置環境與命令"
+
+
+def test_k6_binary_env_sets_coverage_instrumented_marker():
+    """覆蓋率執行期透過專屬環境變數通知 T9 延遲測試切換可計數模式，一般 CI 不設該變數。"""
+    runner = _sub("runner")
+    assert runner.COVERAGE_INSTRUMENTED_ENV == "SW_COVERAGE_INSTRUMENTED"
+    b = runner.TestBinary(crate="sw-core", name="console_echo_latency", path=Path("/x/t"), kind="test", cwd=Path("/repo/crates/sw-core"))
+    env = runner.binary_env({"PATH": "/usr/bin", "RUSTFLAGS": "-C x", "RUSTC_WORKSPACE_WRAPPER": "/w"}, b, threads="4")
+    assert env[runner.COVERAGE_INSTRUMENTED_ENV] == "1"
+    assert "RUSTFLAGS" not in env
+    assert "RUSTC_WORKSPACE_WRAPPER" not in env
+    assert env["RUST_TEST_THREADS"] == "4"
+    assert env["CARGO_PKG_NAME"] == "sw-core"
+    assert env["CARGO_MANIFEST_DIR"] == str(Path("/repo/crates/sw-core"))
+
+
+def test_k6_console_echo_latency_enables_show_output_for_t9_logs(tmp_path):
+    """V053-e4151c9-2：T9 通過案例的延遲數字須留在 CI 產物 log，故對 console_echo_latency 啟用 --show-output。"""
+    import os
+
+    runner = _sub("runner")
+    t9_bin = runner.TestBinary(crate="sw-core", name="console_echo_latency", path=Path("/x/echo"), kind="test")
+    other_bin = runner.TestBinary(crate="sw-core", name="wal_writer", path=Path("/x/wal"), kind="test")
+    assert "--show-output" in runner.binary_args(t9_bin, ignored=None)
+    assert "--show-output" not in runner.binary_args(other_bin, ignored=None)
+    # 真實呼叫 run_binary（以模擬 libtest 行為的小腳本驗證：有 --show-output 才印出成功案例的延遲數字）
+    if os.name == "posix":
+        fake = tmp_path / "fake-echo"
+        fake.write_text(
+            "#!/bin/sh\n"
+            "echo 'running 1 test'\n"
+            "echo 'test console_input_flood_keeps_control_latency ... ok'\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$a\" = '--show-output' ]; then\n"
+            "    echo 'successes:'\n"
+            "    echo '---- console_input_flood_keeps_control_latency stdout ----'\n"
+            "    echo '[T9 instrumented=true] p50=1.2ms p95=2.3ms p99=3.4ms max=4.5ms'\n"
+            "  fi\n"
+            "done\n"
+            "echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+    else:
+        fake = tmp_path / "fake-echo.cmd"
+        fake.write_text(
+            "@echo off\r\n"
+            "echo running 1 test\r\n"
+            "echo test console_input_flood_keeps_control_latency ... ok\r\n"
+            "if \"%1\"==\"--show-output\" (\r\n"
+            "  echo successes:\r\n"
+            "  echo ---- console_input_flood_keeps_control_latency stdout ----\r\n"
+            "  echo [T9 instrumented=true] p50=1.2ms p95=2.3ms p99=3.4ms max=4.5ms\r\n"
+            ")\r\n"
+            "echo test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\r\n",
+            encoding="utf-8",
+        )
+    real_bin = runner.TestBinary(crate="sw-core", name="console_echo_latency", path=fake, kind="test", cwd=tmp_path)
+    res = runner.run_binary(real_bin, dict(os.environ), tmp_path, timeout=30, ignored=None, threads="1")
+    assert res.returncode == 0
+    log_text = res.log.read_text(encoding="utf-8")
+    for needle in ("p50=", "p95=", "p99=", "max="):
+        assert needle in log_text, f"通過案例的 log 須含 {needle}：{log_text!r}"
+
+
+def test_k6_run_validates_shard_before_building(tmp_path, capsys):
+    """--shard 格式不合法時須於自檢與建置之前立即以退出碼 2 失敗。"""
+    cli = _sub("cli")
+    rc = cli.main(["run", "--root", str(tmp_path), "--out", str(tmp_path / "out"), "--shard", "bad"])
+    assert rc == 2
+    assert "shard" in capsys.readouterr().err.lower()
+
+
+def test_k6_run_rejects_explicit_empty_shard(tmp_path, capsys):
+    """顯式 `--shard ''`（含只有空白）不得被當成未指定而跑全部測試；須以退出碼 2 失敗。"""
+    cli = _sub("cli")
+    for spec in ("", "  "):
+        out = tmp_path / ("out" + str(len(spec)))
+        rc = cli.main(["run", "--root", str(tmp_path), "--out", str(out), "--shard", spec])
+        assert rc == 2, spec
+        assert "shard" in capsys.readouterr().err.lower()
+        assert not out.exists(), "格式錯誤須在建立輸出目錄之前失敗"
+
+
+def test_k6_shard_partition_covers_every_binary_once_and_separates_heavy_targets():
+    runner = _sub("runner")
+    bins = [
+        runner.TestBinary(crate="sw-proto", name="sw_proto", path=Path("/x/1"), kind="lib"),
+        runner.TestBinary(crate="sw-core", name="v053_convergence", path=Path("/x/2"), kind="test"),
+        runner.TestBinary(crate="sw-core", name="sw_core", path=Path("/x/3"), kind="lib"),
+        runner.TestBinary(crate="sw-core", name="command_exec", path=Path("/x/4"), kind="test"),
+        runner.TestBinary(crate="sw-core", name="arbiter", path=Path("/x/5"), kind="test"),
+        runner.TestBinary(crate="sw-daemon", name="handoff_stop", path=Path("/x/6"), kind="test"),
+        runner.TestBinary(crate="sw-cli", name="mgmt_daemon", path=Path("/x/7"), kind="test"),
+        runner.TestBinary(crate="sw-pal", name="lock", path=Path("/x/8"), kind="test"),
+    ]
+    parts = [runner.select_shard_binaries(bins, i, 4) for i in range(1, 5)]
+    ids = [runner.binary_id(b) for part in parts for b in part]
+    assert len(ids) == len(bins)
+    assert set(ids) == {runner.binary_id(b) for b in bins}
+    # 最重的三個窮舉 binary 必須分散在不同 shard
+    heavy = {"sw-proto::lib::sw_proto", "sw-core::test::v053_convergence", "sw-core::lib::sw_core"}
+    heavy_shards = {i for i, part in enumerate(parts) if any(runner.binary_id(b) in heavy for b in part)}
+    assert len(heavy_shards) == 3
+
+
+def test_k6_merge_shards_sums_counts_and_rejects_missing_or_incomplete_shards(tmp_path, capsys):
+    runner = _sub("runner")
+    root = tmp_path / "repo"
+    full = _basic_tree(root)
+    rel1 = f"crates/{C1}/src/lib.rs"
+    rel2 = f"crates/{C2}/src/lib.rs"
+    all_bins = ["sw-proto::lib::sw_proto", "sw-core::lib::sw_core"]
+
+    def make_shard(name: str, idx: int, total: int, bins: list[str], data: dict, **meta_extra) -> Path:
+        d = _platform(tmp_path / name, root, "windows", data)
+        meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+        meta["target"] = "x86_64-pc-windows-msvc"
+        meta["toolchain"] = "rustc 1.96.1"
+        meta["rustflags"] = runner.rustflags("windows")
+        meta["profraw"] = {"good": 2, "empty": 0, "stray": 0}
+        meta["shard"] = {"index": idx, "total": total, "binaries": bins, "all_binaries": all_bins}
+        meta.update(meta_extra)
+        (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        return d
+
+    d1_data = {k: {ln: (1 if k == rel1 else 0) for ln in v} for k, v in full.items()}
+    d2_data = {k: {ln: (2 if k == rel2 else 0) for ln in v} for k, v in full.items()}
+    s1 = make_shard("s1", 1, 2, [all_bins[0]], d1_data)
+    s2 = make_shard("s2", 2, 2, [all_bins[1]], d2_data)
+
+    merged = tmp_path / "merged-ok"
+    ok, meta = runner.merge_shards([s1, s2], merged, expected_shards=2)
+    assert ok is True, meta
+    assert meta["run_ok"] is True
+    lcov, stats = _sub("lcovfile").parse_lcov((merged / "lcov.info").read_text(encoding="utf-8"))
+    assert stats["bad_lines"] == 0
+    assert lcov[rel1] == {ln: 1 for ln in full[rel1]}
+    assert lcov[rel2] == {ln: 2 for ln in full[rel2]}
+
+    # 缺批必須失敗
+    ok_miss, meta_miss = runner.merge_shards([s1], tmp_path / "merged-miss", expected_shards=2)
+    assert ok_miss is False
+    assert any("缺少 shard" in p for p in meta_miss["problems"])
+    assert not (tmp_path / "merged-miss" / "lcov.info").exists()
+
+    # 重複 binary 必須失敗
+    s2_dup = make_shard("s2-dup", 2, 2, [all_bins[0]], d2_data)
+    ok_dup, meta_dup = runner.merge_shards([s1, s2_dup], tmp_path / "merged-dup", expected_shards=2)
+    assert ok_dup is False
+    assert any("重複執行" in p for p in meta_dup["problems"])
+    assert any("漏跑" in p for p in meta_dup["problems"])
+
+    # 任一批 run_ok 為假必須失敗
+    s2_fail = make_shard("s2-fail", 2, 2, [all_bins[1]], d2_data, run_ok=False, failed_binaries=["sw-core::sw_core[tests] rc=101"])
+    ok_fail, meta_fail = runner.merge_shards([s1, s2_fail], tmp_path / "merged-fail", expected_shards=2)
+    assert ok_fail is False
+    assert meta_fail["failed_binaries"] == ["[shard-2] sw-core::sw_core[tests] rc=101"]
+
+    # 各批的 target／toolchain／rustflags 不一致必須失敗
+    for field_name, bad_val in (
+        ("target", "x86_64-pc-windows-gnu"),
+        ("toolchain", "rustc 1.95.0"),
+        ("rustflags", "-C instrument-coverage"),
+    ):
+        s2_bad = make_shard(f"s2-bad-{field_name}", 2, 2, [all_bins[1]], d2_data, **{field_name: bad_val})
+        ok_bad, meta_bad = runner.merge_shards([s1, s2_bad], tmp_path / f"merged-bad-{field_name}", expected_shards=2)
+        assert ok_bad is False, (field_name, meta_bad)
+        assert any(field_name in p for p in meta_bad["problems"]), (field_name, meta_bad["problems"])
+
+
 def test_k4_registered_thresholds_file_is_valid_and_covers_the_five_crates():
     """起始門檻檔必須能被 gate 載入：linux 基準登記五個 crate 的淨未覆蓋數（非負整數）；不登記未量到的 union 基準。"""
     judge = _sub("judge")
@@ -1361,6 +1624,83 @@ def test_k7_windows_job_uses_msvc_and_llvm_tools_and_does_not_block_via_continue
     assert "continue-on-error" not in text, "不用 continue-on-error 默默放行；Windows job 不列為必要檢查即不擋 PR"
 
 
+def test_k7_windows_job_installs_same_python_pins_and_gate_prereqs(tmp_path):
+    """Windows 量測 job 必須裝齊與 Linux 相同的 pyyaml／jsonschema 釘版並執行 gate_prereqs_windows.py。"""
+    import yaml
+
+    rust = yaml.safe_load((ROOT / ".github" / "workflows" / "rust.yml").read_text(encoding="utf-8"))
+    pins = lambda steps: {p for s in steps for p in re.findall(r"(?:pyyaml|jsonschema)==[\d.]+", str(s.get("run", "")))}  # noqa: E731
+    want = pins(rust["jobs"]["rust-linux-cargo"]["steps"])
+    assert len(want) == 2
+    win_steps = _workflow()["jobs"]["coverage-windows"]["steps"]
+    assert pins(win_steps) == want
+    assert any("gate_prereqs_windows.py" in str(s.get("run", "")) for s in win_steps)
+
+    # 驗證 gate_prereqs_windows.assemble_stage2_dev_bundle 產出的 manifest 與 Linux gate_prereqs.sh（Stage 2 dev）
+    # 形狀一致（含 state_schema，否則 rollback.rs::schemas_incompatible(None, None) 會拒絕更新）、並通過 schema 與 SHA256SUMS。
+    spec = importlib.util.spec_from_file_location("gate_prereqs_windows_under_test", ROOT / "scripts" / "rust" / "gate_prereqs_windows.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    cli_bin = tmp_path / "serialwrap.exe"
+    daemon_bin = tmp_path / "serialwrapd.exe"
+    py_bin = tmp_path / "python.exe"
+    cli_bin.write_bytes(b"MZ-fake-cli")
+    daemon_bin.write_bytes(b"MZ-fake-daemon")
+    py_bin.write_bytes(b"MZ-fake-python")
+    out = tmp_path / "win-dev-bundle"
+    vdir = mod.assemble_stage2_dev_bundle(
+        repo=ROOT,
+        out_dir=out,
+        version="0.5.2",
+        cli_exe=cli_bin,
+        daemon_exe=daemon_bin,
+        target_triple="x86_64-pc-windows-msvc",
+        git_revision="a" * 40,
+        contract_revision="b" * 40,
+        python_exe=py_bin,
+        python_version="3.12.3",
+    )
+    manifest = json.loads((vdir / "release-manifest.json").read_text(encoding="utf-8"))
+    # 與 Linux scripts/rust/gate_prereqs.sh（mkbundle.sh --dev --stage 2）同形狀：rust-2-dev、無 retirement、具 state_schema
+    linux_prereqs = (ROOT / "scripts" / "rust" / "gate_prereqs.sh").read_text(encoding="utf-8")
+    assert "--dev --stage 2" in linux_prereqs
+    assert manifest["stage"] == "rust-2-dev"
+    assert "retirement" not in manifest
+    assert set(manifest.keys()) == {
+        "schema_version", "bundle_version", "stage", "created_at", "target",
+        "git_revision", "contract_revision", "components", "pairing",
+    }
+    assert set(manifest["components"].keys()) == {"cli", "python_cli_delegate", "daemon", "assets", "supervisor"}
+    daemon = manifest["components"]["daemon"]
+    assert daemon["implementation"] == "rust"
+    assert daemon["entry"] == ["bin/serialwrapd.exe"]
+    assert daemon["state_schema"] == "python-state-v0"
+    assert daemon["code_fingerprint"] == hashlib.sha256(b"MZ-fake-daemon").hexdigest()[:12]
+    assert daemon["runtime"] == {
+        "path": "py/python.exe",
+        "python_version": "3.12.3",
+        "sha256": hashlib.sha256(b"MZ-fake-python").hexdigest(),
+    }
+    assert daemon["package"]["tree_sha256"] == manifest["components"]["python_cli_delegate"]["tree_sha256"]
+    assert (out / "bin" / "serialwrap.exe").is_file()
+    assert (out / "bin" / "current-release.json").is_file()
+    sums = (vdir / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    listed = {line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in sums}
+    for rel in (
+        "bin/serialwrap.exe",
+        "bin/serialwrapd.exe",
+        "py/python.exe",
+        "py/sw_core/assets/skill/SKILL.md",
+        "py/sw_core/assets/skill/SKILL_WINDOWS.md",
+        "py/sw_core/systemd_units.py",
+    ):
+        assert rel in listed, f"SHA256SUMS 缺列 {rel}"
+    assert listed["bin/serialwrap.exe"] == hashlib.sha256(b"MZ-fake-cli").hexdigest()
+    assert listed["bin/serialwrapd.exe"] == hashlib.sha256(b"MZ-fake-daemon").hexdigest()
+    assert listed["py/python.exe"] == hashlib.sha256(b"MZ-fake-python").hexdigest()
+
+
 def test_k7_merge_job_runs_the_gate_with_allow_missing_windows_and_uploads_report():
     wf = _workflow()
     steps = wf["jobs"]["coverage-merge"]["steps"]
@@ -1368,6 +1708,8 @@ def test_k7_merge_job_runs_the_gate_with_allow_missing_windows_and_uploads_repor
     assert "scripts.rust.coverage_v053" in runs and " gate " in runs
     assert "--allow-missing windows" in runs
     assert "--base-thresholds" in runs
+    assert "mkdir -p target/coverage" in runs
+    assert runs.index("mkdir -p target/coverage") < runs.index("tee target/coverage-gate.txt")
     assert any("upload-artifact" in str(s.get("uses", "")) for s in steps)
 
 
@@ -1377,7 +1719,12 @@ def test_k7_linux_and_windows_jobs_upload_their_lcov_and_manifest():
         steps = wf["jobs"][job]["steps"]
         uploads = [s for s in steps if "upload-artifact" in str(s.get("uses", ""))]
         assert uploads, job
-        assert uploads[0]["with"]["name"] == job.replace("coverage-", "coverage-data-")
+        expected_prefix = job.replace("coverage-", "coverage-data-")
+        actual_name = uploads[0]["with"]["name"]
+        if "matrix" in wf["jobs"][job].get("strategy", {}):
+            assert actual_name == f"{expected_prefix}-shard-${{{{ matrix.shard }}}}"
+        else:
+            assert actual_name == expected_prefix
         assert uploads[0].get("if") is not None and "always()" in str(uploads[0]["if"]), "量測失敗時也要上傳 manifest 供合併判定顯示「量測失敗」"
 
 
@@ -1393,7 +1740,7 @@ def test_k7_workflow_does_not_use_pull_request_target_or_secrets():
 # 審查回歸：共行扣除、lcov 完整性、逐平台缺檔、子行程自檢
 # --------------------------------------------------------------------------------------
 def _gate_argv(root: Path, inputs: list[Path], thresholds: Path, *extra: str) -> list[str]:
-    argv = ["gate", "--root", str(root), "--crate", C1, "--crate", C2, "--thresholds", str(thresholds)]
+    argv = ["gate", "--root", str(root), "--thresholds", str(thresholds)]
     for d in inputs:
         argv += ["--input", str(d)]
     return argv + list(extra)
@@ -1427,20 +1774,21 @@ SHARED_LIB = """pub fn f(x: bool) -> i32 {
 
 
 def test_k1_test_hook_sharing_a_line_with_product_code_keeps_the_line(tmp_path, capsys):
-    """同一行在扣除區段之後還有產品敘述：整行保留在分母，未覆蓋就是未覆蓋（不得判 100%）。"""
+    """同一行在扣除區段之後還有產品敘述：整行保留在分母，未覆蓋就是未覆蓋（不得判達標）。"""
     _write(tmp_path, f"crates/{C1}/src/lib.rs", SHARED_LIB)
     _write(tmp_path, f"crates/{C2}/src/lib.rs", CORE_RS)
     lcov = {
         f"crates/{C1}/src/lib.rs": {1: 1, 2: 1, 3: 0, 5: 1},
         f"crates/{C2}/src/lib.rs": {1: 1, 2: 1, 3: 1, 4: 1},
     }
+    _add_other_crates(tmp_path, lcov)
     inputs = _both_platforms(tmp_path, tmp_path, lcov)
     scan = _sub("rustsrc").scan_tree(tmp_path, crates=CRATES)
     assert scan.exclusion(f"crates/{C1}/src/lib.rs", 3) is None
     code, out = _run(_judge_args(tmp_path, inputs), capsys)
     assert code == 1, out
     assert "達標" not in out
-    assert re.search(r"未扣豁免：覆蓋 7/8", out), out
+    assert re.search(r"未扣豁免：覆蓋 10/11", out), out
 
 
 def test_k1_product_code_before_or_after_a_region_on_the_same_line_is_not_excluded(tmp_path):
@@ -1625,6 +1973,7 @@ def _platform_gated_tree(root: Path) -> tuple[dict, dict]:
         f"crates/{C1}/src/nonlinux.rs": {2: 1},
         **core,
     }
+    _add_other_crates(root, linux, windows)
     return linux, windows
 
 
@@ -1655,6 +2004,7 @@ def test_k2_module_behind_an_unknown_cfg_is_still_required(tmp_path, capsys):
     _write(tmp_path, f"crates/{C1}/src/dbg.rs", "pub fn d() {}\n")
     _write(tmp_path, f"crates/{C2}/src/lib.rs", CORE_RS)
     lcov = {f"crates/{C1}/src/lib.rs": {3: 1}, f"crates/{C2}/src/lib.rs": {1: 1, 2: 1, 3: 1, 4: 1}}
+    _add_other_crates(tmp_path, lcov)
     inputs = _both_platforms(tmp_path, tmp_path, lcov)
     code, out = _run(_judge_args(tmp_path, inputs), capsys)
     assert code == 3, out

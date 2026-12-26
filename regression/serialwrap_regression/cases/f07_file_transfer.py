@@ -398,6 +398,9 @@ def _uart_partial_chunk_echo(bridge_rx_bytes: bytes, marker: str) -> bytes | Non
         partial = partial[:-2]
     elif partial.endswith(b"\n"):
         partial = partial[:-1]
+    # busybox ash 的行編輯器在行寬滿時換行回顯為 ``\r\r\n``（假板 160 欄，實板視終端寬度），
+    # 那不是命令送出；送出的 Enter 回顯是 ``\r\n``。只容許前者，其餘行尾一律視為行已結束。
+    partial = partial.replace(b"\r\r\n", b"")
     if b"\n" in partial or b"\r" in partial:
         return None
     # 正式 chunk 樣板經 shlex.quote(encoded) 產生未加引號的 base64；至少需觀察一個
@@ -405,6 +408,14 @@ def _uart_partial_chunk_echo(bridge_rx_bytes: bytes, marker: str) -> bytes | Non
     if re.match(rb"^printf '%s' [A-Za-z0-9+/=]+", partial) is None:
         return None
     return partial
+
+
+def _latest_echo_off_marker(bridge_rx_bytes: bytes, nonce: str) -> str | None:
+    """DUT watcher 每輪凍結 shell 都印一個 ``I282_ECHO_OFF_<nonce>_<輪次>``；回傳最新一輪的標記。"""
+    rounds = re.findall(rb"I282_ECHO_OFF_" + re.escape(nonce.encode("ascii")) + rb"_(\d+)", bridge_rx_bytes)
+    if not rounds:
+        return None
+    return f"I282_ECHO_OFF_{nonce}_{rounds[-1].decode('ascii')}"
 
 
 def _midline_push_observed(
@@ -437,6 +448,56 @@ def _midline_push_observed(
         and b"\n" in chunks[cmd_id]
     }
     return len(completed) >= 2
+
+
+def _midline_skip_diagnostics(
+    wal_text: str, *, bridge_rx_bytes: bytes, nonce: str, push_reply: Any,
+    foreground_busy: bool | None,
+) -> dict[str, Any]:
+    """push 未進入半行狀態時留下的診斷，讓 SKIP 原因看得出來（不參與任何判定）。"""
+    records = _decode_wal_records(wal_text)
+    tx_chunks: dict[str, bytearray] = {}
+    for row in records:
+        cmd_id = str(row.get("cmd_id") or "")
+        if row.get("dir") == "TX" and _TRANSFER_CMD_ID.fullmatch(cmd_id):
+            tx_chunks.setdefault(cmd_id, bytearray()).extend(row["_payload"])
+    rx_stream = _rx_payload(wal_text)
+    marker = (_latest_echo_off_marker(bridge_rx_bytes, nonce)
+              or f"I282_ECHO_OFF_{nonce}").encode("ascii")
+    echo_off_rounds = len(re.findall(rb"I282_ECHO_OFF_" + re.escape(nonce.encode("ascii")) + rb"_\d+",
+                                     bridge_rx_bytes))
+    # 依 WAL seq 序判斷 echo 關閉標記出現時，已送出幾個 chunk 命令、其後板端是否仍回顯 chunk 本文。
+    tx_chunk_ids_seen: list[str] = []
+    rx_before = bytearray()
+    chunks_before_marker: int | None = None
+    for row in records:
+        cmd_id = str(row.get("cmd_id") or "")
+        if row.get("dir") == "TX" and _TRANSFER_CMD_ID.fullmatch(cmd_id):
+            if cmd_id not in tx_chunk_ids_seen:
+                tx_chunk_ids_seen.append(cmd_id)
+        elif row.get("dir") == "RX" and chunks_before_marker is None:
+            rx_before.extend(row["_payload"])
+            if marker in rx_before:
+                chunks_before_marker = len(tx_chunk_ids_seen)
+    after_marker = rx_stream.split(marker, 1)[1] if marker in rx_stream else b""
+    temp_marker = f"I282_PRE_{nonce}_TEMP ".encode("ascii")
+    return {
+        "push_reply": push_reply,
+        "foreground_busy_last": foreground_busy,
+        "wal_transfer_chunk_commands": len(tx_chunks),
+        "wal_completed_chunk_lines": sum(1 for data in tx_chunks.values() if b"\n" in data),
+        "wal_tx_chunk_cmd_ids": sorted(tx_chunks)[:4] + sorted(tx_chunks)[-2:],
+        "echo_off_rounds_in_bridge_rx": echo_off_rounds,
+        "echo_off_marker_in_wal_rx": marker in rx_stream,
+        "echo_off_marker_in_bridge_rx": marker in bridge_rx_bytes,
+        "watcher_temp_markers_in_wal_rx": rx_stream.count(temp_marker),
+        "chunk_commands_sent_before_echo_off_marker": chunks_before_marker,
+        "chunk_echo_bodies_in_rx_after_echo_off_marker": after_marker.count(b"printf '%s' "),
+        "chunk_ack_lines_in_rx_after_echo_off_marker": after_marker.count(b"SW_XFER_CHUNK_"),
+        "bridge_rx_bytes": len(bridge_rx_bytes),
+        "bridge_rx_head_repr": repr(bridge_rx_bytes[:1500]),
+        "partial_chunk_echo_bytes": len(_uart_partial_chunk_echo(bridge_rx_bytes, marker.decode("ascii")) or b""),
+    }
 
 
 def _midline_shutdown_verdict(clear_count: int) -> CaseResult | None:
@@ -530,25 +591,62 @@ def _changed_upload_temps(before: dict[str, int], after: dict[str, int]) -> list
     )
 
 
-def _echo_stall_watcher_script(*, nonce: str, chunk_size: int = 512) -> str:
-    """在 DUT 的第二個完整 chunk 後關 echo，等停機重啟訊號後復原。"""
+def _echo_stall_watcher_script(
+    *, nonce: str, chunk_size: int = 512, hold_s: int = 3, max_rounds: int = 6,
+    tmp_dir: str = "/tmp",
+) -> str:
+    """在 DUT 上讓互動 shell 的 echo 停在半行：暫存檔每長出兩個 chunk 就凍結一次 shell，
+    停機重啟訊號（done 檔）出現後復原。
+
+    只用 busybox／POSIX sh 都有的工具（kill、stty、wc、sleep、printf）。
+
+    為什麼凍結 shell 而不是只有 ``stty -echo``：busybox ash 互動模式的行編輯器自己回顯字元，
+    tty 的 ECHO 旗標關掉並不會讓回顯停止（容器假板實測：關掉 ECHO 後 120 個 chunk 照常回顯、
+    push 完整成功）。凍結（SIGSTOP）互動 shell 則兩種板子都有效：行編輯器停止回顯，
+    只有核心回顯的 shell 則靠先行的 ``stty -echo``。收到的字元留在 tty 輸入佇列，不回顯也不執行。
+
+    凍結的落點是隨機的：剛好落在兩行之間（尚未回顯任何字元）的那一輪不構成半行，
+    case 端看不到半行證據。因此每輪只凍結 ``hold_s`` 秒就解凍並復原 echo（小於 daemon
+    的 5 秒 echo 逾時，push 不受影響），等暫存檔再長兩個 chunk 後重來，最多 ``max_rounds`` 輪。
+    每輪的標記為 ``I282_ECHO_OFF_<nonce>_<輪次>``。成功的那一輪由 case 在 ``hold_s`` 內送出 SIGTERM；
+    解凍後 shell 先處理佇列中的殘段與停機清行（Ctrl-U＋換行），再等 done 檔。
+    """
     if chunk_size <= 0:
         raise ValueError("chunk_size 必須為正數")
+    if hold_s <= 0 or max_rounds <= 0:
+        raise ValueError("hold_s 與 max_rounds 必須為正數")
+    if not tmp_dir or "\n" in tmp_dir or "\r" in tmp_dir or "\x00" in tmp_dir:
+        raise ValueError("tmp_dir 不得為空或含控制字元")
+    clean_tmp_dir = tmp_dir.rstrip("/") or "/"
+    tmp_prefix = "" if clean_tmp_dir == "/" else clean_tmp_dir
+    done_path_expr = shlex.quote(f"{tmp_prefix}/.i282-echo-watcher-{nonce}.done")
+    upload_glob_expr = "/.sw_upload_*" if not tmp_prefix else f"{shlex.quote(tmp_prefix)}/.sw_upload_*"
+    guard_s = hold_s * 3
     return f"""#!/bin/sh
 trap '' TTOU
-done_path=/tmp/.i282-echo-watcher-{nonce}.done
+shell_pid=$PPID
+[ "$shell_pid" -gt 1 ] || exit 1
+done_path={done_path_expr}
+echo_off=
+guard_pid=
 cleanup() {{
-  stty echo </dev/tty >/dev/null 2>&1 || :
+  [ -z "$echo_off" ] || stty echo </dev/tty >/dev/null 2>&1 || :
+  kill -CONT "$shell_pid" >/dev/null 2>&1 || :
+  [ -z "$guard_pid" ] || kill "$guard_pid" >/dev/null 2>&1 || :
   rm -f "$0" "$done_path"
 }}
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 find_new_upload() {{
-  for f in /tmp/.sw_upload_*; do
+  for f in {upload_glob_expr}; do
     [ -f "$f" ] || continue
     is_old=
     for old in "$@"; do [ "$f" = "$old" ] && is_old=1 && break; done
     [ -n "$is_old" ] || {{ printf '%s\\n' "$f"; return; }}
   done
+}}
+size_of() {{
+  {{ wc -c < "$1"; }} 2>/dev/null || echo 0
 }}
 elapsed=0
 first=
@@ -557,30 +655,59 @@ while [ -z "$first" ] && [ "$elapsed" -lt 30 ]; do
   first=$(find_new_upload "$@")
   [ -n "$first" ] || {{ sleep 1; elapsed=$((elapsed + 1)); }}
 done
+round=0
 if [ -n "$first" ]; then
   target_size={chunk_size * 2}
-  elapsed=0
-  while [ "$(wc -c < "$first")" -lt "$target_size" ] && [ "$elapsed" -lt 30 ]; do
-    [ -e "$done_path" ] && exit 0
-    sleep 1
-    elapsed=$((elapsed + 1))
-  done
-  if [ "$(wc -c < "$first")" -ge "$target_size" ]; then
-    stty -echo </dev/tty || exit 1
-    printf '\\nI282_ECHO_OFF_%s\\n' '{nonce}'
-    for f in /tmp/.sw_upload_*; do
-      [ -f "$f" ] || continue
-      printf 'I282_PRE_{nonce}_TEMP %s ' "$f"
-      wc -c < "$f"
-    done
+  while [ "$round" -lt {max_rounds} ]; do
     elapsed=0
-    while [ ! -e "$done_path" ] && [ "$elapsed" -lt 180 ]; do
+    while [ "$(size_of "$first")" -lt "$target_size" ] && [ "$elapsed" -lt 30 ]; do
+      # 已凍結過的輪次之後收到 done：離開迴圈，走下方的復原標記，不能直接 exit。
+      [ -e "$done_path" ] && break 2
       sleep 1
       elapsed=$((elapsed + 1))
     done
-    stty echo </dev/tty
-    printf '\\nI282_ECHO_RESTORED_%s\\n' '{nonce}'
-  fi
+    [ "$(size_of "$first")" -ge "$target_size" ] || break
+    round=$((round + 1))
+    ( trap - EXIT HUP INT TERM; sleep {guard_s}; kill -CONT "$shell_pid" ) >/dev/null 2>&1 </dev/null &
+    guard_pid=$!
+    kill -STOP "$shell_pid" || exit 1
+    # 只有 tty 目前開著 ECHO（核心回顯的 shell）才需要關；行編輯器讀取中 ECHO 本來就是關的，
+    # 此時再開關會讓之後的字元被核心與編輯器各回顯一次。
+    case "$(stty -a </dev/tty 2>/dev/null)" in
+      *" -echo "*) ;;
+      *" echo "*) stty -echo </dev/tty && echo_off=1 ;;
+    esac
+    printf '\\nI282_ECHO_OFF_%s_%s\\n' '{nonce}' "$round"
+    for f in {upload_glob_expr}; do
+      [ -f "$f" ] || continue
+      printf 'I282_PRE_{nonce}_TEMP %s ' "$f"
+      size_of "$f"
+    done
+    held=0
+    while [ "$held" -lt {hold_s} ]; do
+      sleep 1
+      held=$((held + 1))
+    done
+    # 趁 shell 仍在凍結中先算下一輪門檻，避免解凍後（或等待 guard 收屍期間）已寫入的 chunk 被吃進基準。
+    target_size=$(( $(size_of "$first") + {chunk_size * 2} ))
+    # 先復原 echo 再解凍：shell 解凍後會立刻改動 tty 模式，順序反過來會與它競爭。
+    [ -z "$echo_off" ] || stty echo </dev/tty
+    echo_off=
+    kill -CONT "$shell_pid"
+    if [ -n "$guard_pid" ]; then
+      kill "$guard_pid" >/dev/null 2>&1 || :
+      wait "$guard_pid" >/dev/null 2>&1 || :
+      guard_pid=
+    fi
+  done
+fi
+if [ "$round" -gt 0 ]; then
+  elapsed=0
+  while [ ! -e "$done_path" ] && [ "$elapsed" -lt 180 ]; do
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  printf '\\nI282_ECHO_RESTORED_%s\\n' '{nonce}'
 fi
 rm -f "$0"
 """
@@ -723,26 +850,31 @@ def _body_push_stop_midline_clean_restart(ctx: Any, ta: Any, ta_com: str, board:
                 "--chunk-size", str(chunk_size),
                 timeout=210.0,
             )
-            deadline = time.monotonic() + 30.0
+            # watcher 每輪凍結 shell 只有 hold_s 秒；這一輪沒有落在半行就等下一輪（最多 max_rounds 輪）。
+            # 失敗保護期限涵蓋所有輪次；push 本身約 20 秒，期限不是判定依據，到期只代表沒有觀察到。
+            deadline = time.monotonic() + 60.0
             observed_inflight = False
+            last_foreground_busy: bool | None = None
             while time.monotonic() < deadline and not push.done():
                 session = _session_by_com(ta.run("session", "list", timeout=10.0), ta_com)
-                if _midline_push_observed(
+                last_foreground_busy = session.get("foreground_busy") is True
+                bridge_bytes = uart_observer.bytes()
+                round_marker = _latest_echo_off_marker(bridge_bytes, nonce)
+                if round_marker is not None and _midline_push_observed(
                     ta.wal_text(),
-                    bridge_rx_bytes=uart_observer.bytes(),
-                    echo_off_marker=f"I282_ECHO_OFF_{nonce}",
-                    foreground_busy=session.get("foreground_busy") is True,
+                    bridge_rx_bytes=bridge_bytes,
+                    echo_off_marker=round_marker,
+                    foreground_busy=last_foreground_busy,
                 ):
                     observed_inflight = True
-                    partial_line = _uart_partial_chunk_echo(
-                        uart_observer.bytes(), f"I282_ECHO_OFF_{nonce}",
-                    )
+                    partial_line = _uart_partial_chunk_echo(bridge_bytes, round_marker)
                     ctx.note(
                         "f7-stop-midline-uart-cutpoint.json",
                         json.dumps({
                             "observer": "throwaway console PTY RX",
-                            "captured_bytes": len(uart_observer.bytes()),
+                            "captured_bytes": len(bridge_bytes),
                             "partial_line_bytes": len(partial_line or b""),
+                            "echo_off_marker": round_marker,
                             "echo_off_marker_seen": True,
                             "foreground_busy": True,
                         }, ensure_ascii=False, sort_keys=True),
@@ -750,8 +882,15 @@ def _body_push_stop_midline_clean_restart(ctx: Any, ta: Any, ta_com: str, board:
                     break
                 time.sleep(0.1)
             if not observed_inflight:
+                ctx.note(
+                    "f7-stop-midline-skip-diagnostics.json",
+                    json.dumps(_midline_skip_diagnostics(
+                        ta.wal_text(), bridge_rx_bytes=uart_observer.bytes(), nonce=nonce,
+                        push_reply=push.result() if push.done() else None,
+                        foreground_busy=last_foreground_busy,
+                    ), ensure_ascii=False, sort_keys=True, default=str),
+                )
                 if push.done():
-                    push.result()
                     restore_target_echo(ta_com, expect_marker=False)
                     return CaseResult("SKIP", reason="push 未進入兩個已送達 chunk 的在途狀態，未觸發停機",
                                       category="environment", reason_code="push_not_observed_inflight")
@@ -841,6 +980,14 @@ def _body_push_stop_midline_clean_restart(ctx: Any, ta: Any, ta_com: str, board:
         current_com = restarted_com
 
         if not restore_target_echo(restarted_com, expect_marker=True):
+            # 留下板端 watcher 狀態與最近的 RX，才看得出是 watcher 已死、標記漏收還是 done 檔沒生效。
+            board_state = _throwaway_line_command(
+                ta, restarted_com, "ls -la /tmp/.i282* 2>&1; ps 2>&1 | grep i282 | grep -v grep",
+            )
+            ctx.note("f7-stop-midline-restore-failure.json", json.dumps({
+                "board_state": board_state,
+                "wal_rx_tail": repr(_rx_payload(ta.wal_text())[-1200:]),
+            }, ensure_ascii=False, sort_keys=True, default=str))
             return CaseResult("FAIL", reason="DUT echo watcher 未確認復原並自行退出",
                               category="test", reason_code="echo_state_restore_unconfirmed")
 
@@ -891,7 +1038,7 @@ def _body_push_stop_midline_clean_restart(ctx: Any, ta: Any, ta_com: str, board:
     requires=("posix_throwaway_daemon",),
     destructive=True,
     hints=(
-        "只在擁有者 bench 執行：DUT watcher 在兩個完整 chunk 後關閉 echo，確認下一個 chunk TX 停在無換行半行才 SIGTERM。",
+        "只在擁有者 bench 執行：DUT watcher 在兩個完整 chunk 後凍結互動 shell（行編輯器自己回顯，單關 tty echo 無效），確認下一個 chunk 的回顯停在無換行半行才 SIGTERM；沒落在半行的一輪自動解凍重試。",
         "以 DUT 回報的停機前暫存檔位元組數對照重啟後大小，並驗證停機 TX 恰有一次 Ctrl-U＋換行、沒有額外 chunk 或目的檔。",
         "此 case 會先由既有 F10 交接骨架 release 正式 session，finally 以 device attach 收回；需 allow_destructive: true。",
     ),

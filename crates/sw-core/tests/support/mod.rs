@@ -1791,7 +1791,8 @@ pub fn teardown_hub(hub: &sw_core::human_console::hub::HubHandle) {
     }
 }
 
-const RIG_WAIT: Duration = Duration::from_secs(5);
+/// 測試決定性（二）T2：無進展停滯上限須 ≥ 10 秒；插樁下大視窗正規掃描單次可逾 5 秒，故設 30 秒。
+pub const RIG_WAIT: Duration = Duration::from_secs(30);
 /// [`RigDeadline`] 讀取進展鍵、以及同步請求等待回覆的切片長度。
 const RIG_PROGRESS_POLL: Duration = Duration::from_millis(20);
 
@@ -2350,6 +2351,15 @@ impl ActorRig {
         self.actor.probe.clone()
     }
 
+    /// P6 Task 9：ConsoleHub 狀態快照（需以 `ActorRig::new_with_hub` 建立）。
+    pub fn hub_status(&self) -> Arc<sw_core::human_console::hub::HubStatus> {
+        self.hub
+            .as_ref()
+            .expect("ActorRig::new_with_hub 才有 hub")
+            .status
+            .clone()
+    }
+
     /// Task 12b：actor data lane 的送出端（滿載測試直接注入 RX chunk）。
     pub fn data_sender(&self) -> sw_core::mailbox::DataSender {
         self.actor.data.clone()
@@ -2885,8 +2895,8 @@ pub const STATE_PATH: &str = "/fake/state/state.json";
 const RIG_WAL_DIR: &str = "/fake/wal";
 /// 管理者測試用模板：`prpl-template`（prpl，prompt `root@prpl:`）、`others-template`（passthrough，SC-35 等價）、`t`（shell，prompt `root@t:`）。
 const MANAGER_TEMPLATES: &str = "profiles:\n  prpl-template:\n    platform: prpl\n    prompt_regex: '(?m)^root@prpl:.*# '\n    timeout_s: 2.0\n  others-template:\n    platform: passthrough\n    prompt_regex: '.*'\n    login_regex: '$^'\n    password_regex: '$^'\n    ready_probe: ''\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\n";
-/// 一般 RPC 等待上限（真實時間；FakeClock 不影響 actor 等待）。
-const RIG_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// 一般 RPC 與 `wait_until` 無進展停滯上限（真實時間；對齊 T2 的 [`RIG_WAIT`]＝30 秒，避免插樁慢機誤逾時）。
+pub const RIG_RPC_TIMEOUT: Duration = RIG_WAIT;
 
 /// YAML：`MANAGER_TEMPLATES` 加上給定的 target 列（`{...}` 行內字典字串）；無 target 時省略 `targets:`。
 pub fn manager_yaml(targets: &[&str]) -> String {
@@ -4006,6 +4016,11 @@ impl ManagerRig {
     pub fn session(&self, sel: &str) -> PyDict {
         self.find_session(sel)
             .unwrap_or_else(|| panic!("找不到 session {sel}"))
+    }
+
+    /// 同 [`ManagerRig::session`]，但查不到時回 `None`（actor 忙到快照查詢逾時時用於輪詢）。
+    pub fn try_session(&self, sel: &str) -> Option<PyDict> {
+        self.find_session(sel)
     }
 
     fn find_session(&self, sel: &str) -> Option<PyDict> {

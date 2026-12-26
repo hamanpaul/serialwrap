@@ -261,19 +261,22 @@ fn writer_panic_wakes_full_queue_human_waiter_and_keeps_panic_receipt() {
 
 #[test]
 fn begin_stop_not_blocked_by_inflight_completion_wait() {
+    let safety = sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
     let (h, worker, device, epoch) = worker_fixture();
     device.script_write(vec![FakeWriteStep::BlockForever]);
     let report_rx = job(&worker, epoch, 1, b"blocked");
-    assert!(wait_until(Duration::from_secs(2), || device.os_submits() == 1));
+    assert!(wait_until(safety, || device.os_submits() == 1));
+    // `os_submits()` 在 `FenceSubmitGate::submit`（仍持 Fence）內遞增；待 writer 離開 submit 進入
+    // `BlockForever` 完成等待時必須已釋放 Fence（若在等待期間持有 Fence，此處會一直拿不到直到逾時）。
     assert!(
-        h.fence.try_with(|_| ()).is_some(),
+        wait_until(safety, || h.fence.try_with(|_| ()).is_some()),
         "writer 不得在完成等待期間持有 Fence"
     );
 
     let (tx, rx) = sw_core::mailbox::control_channel(1);
-    let start = Instant::now();
     h.fence.with(|state| state.frozen = true);
     thread::sleep(Duration::from_millis(20));
+    let start = Instant::now();
     worker.begin_stop();
     assert!(start.elapsed() < Duration::from_millis(50));
     assert!(h.fence.with(|state| state.frozen));
@@ -284,8 +287,8 @@ fn begin_stop_not_blocked_by_inflight_completion_wait() {
     assert!(rx.try_recv().is_err());
 
     device.release_block();
-    let _ = report_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    let receipt = stopped(&rx, Duration::from_secs(2));
+    let _ = report_rx.recv_timeout(safety).unwrap();
+    let receipt = stopped(&rx, safety);
     assert!(receipt.handle_closed);
     assert_eq!(device.close_count(), 1);
 }

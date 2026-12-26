@@ -61,7 +61,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-mingw-w64-x86-64 bubblewrap python3.12 python3.12-venv
       - name: "安裝 Python 相依（PyYAML、pytest、jsonschema、policy_check）"
-        run: python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3 jsonschema==4.10.3 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+        run: python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3 pytest-bdd==8.1.0 jsonschema==4.10.3 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
       - name: "架構邊界：cfg 邊界檢查"
         run: python3 scripts/rust/check_cfg_boundary.py
       - name: "架構邊界：crate 依賴方向檢查"
@@ -114,7 +114,7 @@ jobs:
           actual="$(/usr/bin/python3.12 -I -c 'import platform; print(platform.python_version())')"
           test "$actual" = "$expected"
           /usr/bin/python3.12 -m venv target/ci-system-python
-          target/ci-system-python/bin/python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3 jsonschema==4.10.3 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+          target/ci-system-python/bin/python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3 pytest-bdd==8.1.0 jsonschema==4.10.3 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
       - name: "建置 Stage 1A 開發 bundle"
         if: ${{ !cancelled() }}
         run: PATH="$PWD/target/ci-system-python/bin:$PATH" scripts/rust/mkbundle.sh --dev --out target/dev-bundle
@@ -180,7 +180,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-mingw-w64-x86-64 bubblewrap python3.12 python3.12-venv
       - name: "安裝 Python 相依（PyYAML、pytest、jsonschema、policy_check）"
-        run: python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3 jsonschema==4.10.3 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+        run: python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3 pytest-bdd==8.1.0 jsonschema==4.10.3 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
       - name: "準備與 Ubuntu Docker 相同 base 路徑的黑箱 Python"
         if: ${{ !cancelled() }}
         # 與 release／run-upgrade 一致；setup-python 的 /opt/hostedtoolcache 不存在於 systemd 容器。
@@ -189,7 +189,7 @@ jobs:
           actual="$(/usr/bin/python3.12 -I -c 'import platform; print(platform.python_version())')"
           test "$actual" = "$expected"
           /usr/bin/python3.12 -m venv target/ci-system-python
-          target/ci-system-python/bin/python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3 jsonschema==4.10.3 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+          target/ci-system-python/bin/python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3 pytest-bdd==8.1.0 jsonschema==4.10.3 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
       - name: "準備黑箱 AppArmor 與 tmpfs 隔離環境"
         if: ${{ !cancelled() }}
         run: |

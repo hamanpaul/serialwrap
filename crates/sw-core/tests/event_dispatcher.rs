@@ -886,30 +886,60 @@ fn close_intake_rejects_new_dispatch() {
 
 #[test]
 fn stop_reports_unreaped_when_run_ignores_abort() {
-    let _serial = TIMING.lock().unwrap_or_else(|e| e.into_inner());
-    let r = rig();
+    // 期限 200 ms 後終止；寬限 3 s 用完仍未回收才列為 unreaped（假時鐘，不看實際時間）。
+    let (clock, sp, done_rx, stop_thread) = stop_past_deadline_with_ignored_abort();
+    clock.advance(Duration::from_millis(2_999));
+    wait_for_clock_wait(&clock, &done_rx, 3);
+    assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "寬限未用完不應返回");
+    clock.advance(Duration::from_millis(1));
+    let rep = done_rx.recv_timeout(Duration::from_secs(30)).expect("寬限用完後 stop 應返回");
+    stop_thread.join().unwrap();
+    assert_eq!(rep, DispatcherStopReport { aborted: 1, unreaped: vec!["o.r1".into()] });
+    sp.release_all(ok(b""));
+}
+
+/// 主機忙碌時，行程被終止到回收完成常超過 100 ms：寬限內回收完就立即返回，不列為 unreaped（daemon 因此不會以 1 結束）。
+#[test]
+fn stop_waits_for_slow_reap_within_grace() {
+    let (clock, sp, done_rx, stop_thread) = stop_past_deadline_with_ignored_abort();
+    clock.advance(Duration::from_millis(2_600));
+    wait_for_clock_wait(&clock, &done_rx, 3);
+    assert!(matches!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty)), "尚未回收不應返回");
+    sp.release_all(ok(b""));
+    let rep = done_rx.recv_timeout(Duration::from_secs(30)).expect("回收後應立即返回，不必等寬限用完");
+    stop_thread.join().unwrap();
+    assert_eq!(rep, DispatcherStopReport { aborted: 1, unreaped: vec![] });
+}
+
+/// 一個忽略 abort 的 handler 執行中呼叫 `stop`（期限 200 ms），推進到期限並確認已進入寬限等待。
+#[allow(clippy::type_complexity)]
+fn stop_past_deadline_with_ignored_abort() -> (
+    std::sync::Arc<FakeClock>,
+    std::sync::Arc<FakeHandlerSpawner>,
+    mpsc::Receiver<DispatcherStopReport>,
+    std::thread::JoinHandle<()>,
+) {
+    let clock = FakeClock::at(0, 1_000_000_000);
+    let r = rig_with_clock(clock.clone());
     let sp = FakeHandlerSpawner::ignore_abort();
     let d = r.start(8, sp.clone());
     d.dispatch(fire("o.r1", "COM0", 1), "x".into());
+    let end = Instant::now() + Duration::from_secs(30);
     while sp.spawn_count() < 1 {
+        assert!(Instant::now() < end, "handler 未啟動");
         std::thread::sleep(Duration::from_millis(2));
     }
-    let t0 = Instant::now();
-    let rep = d.stop(Instant::now() + Duration::from_millis(200));
-    // ignore_abort：deadline 200 ms＋abort 寬限 100 ms 本身即 300 ms，再加 100 ms 排程餘裕（審查 96b28dd_06c61d0 91109e7-3）。
-    assert!(
-        t0.elapsed() <= Duration::from_millis(300) + Duration::from_millis(100),
-        "{:?}",
-        t0.elapsed()
-    );
-    assert_eq!(
-        rep,
-        DispatcherStopReport {
-            aborted: 1,
-            unreaped: vec!["o.r1".into()]
-        }
-    );
-    sp.release_all(ok(b""));
+    let (done_tx, done_rx) = mpsc::channel();
+    let stop_thread = std::thread::spawn(move || {
+        done_tx.send(d.stop(Instant::now() + Duration::from_millis(200))).unwrap();
+        drop(r);
+    });
+    wait_for_clock_wait(&clock, &done_rx, 1);
+    let first_wait = clock.sleeps.lock().unwrap()[0];
+    clock.advance(first_wait);
+    wait_for_clock_wait(&clock, &done_rx, 2);
+    // 第二次等待只發生在送出 abort 之後；結果的 aborted=1 由呼叫端核對。
+    (clock, sp, done_rx, stop_thread)
 }
 
 #[test]

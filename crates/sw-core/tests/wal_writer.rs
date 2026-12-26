@@ -2943,3 +2943,390 @@ fn no_tighten_warning_when_tighten_succeeds() {
     assert!(w.append(req("RX", "uart", b"x")).ok);
     assert!(warnings.lock().unwrap().is_empty());
 }
+
+/// 覆蓋 `validate_command_prompt_decision_meta_dict` 的欄位結構、型別、原因枚舉與靜置觀測不變式。
+#[test]
+fn command_prompt_decision_meta_rejects_schema_and_rule_violations() {
+    let base_plain = || {
+        build_command_prompt_decision_meta(
+            "exact_literal",
+            false,
+            true,
+            &[],
+            1,
+            1,
+            2,
+            100,
+            150,
+            20,
+            23,
+            30,
+            50,
+            Some(30),
+            false,
+        )
+    };
+    let base_obs = |reasons: &[&str], heuristic: bool, pos: &str, kind: &str, decided_at: i128| {
+        let mut meta = build_command_prompt_decision_meta(
+            "exact_literal",
+            heuristic,
+            true,
+            reasons,
+            1,
+            1,
+            2,
+            100,
+            150,
+            20,
+            23,
+            30,
+            50,
+            Some(30),
+            false,
+        );
+        meta.insert("observation_mode", PyValue::from("line_quiet"));
+        meta.insert("quiet_required_ns", PyValue::Int(PyInt::Small(55)));
+        meta.insert("quiet_anchor_mono_ns", PyValue::Int(PyInt::Small(100)));
+        meta.insert("decision_mono_ns", PyValue::Int(PyInt::Small(decided_at)));
+        meta.insert("rx_activity_generation", PyValue::Int(PyInt::Small(7)));
+        meta.insert("candidate_position", PyValue::from(pos));
+        meta.insert("decision_kind", PyValue::from(kind));
+        meta
+    };
+
+    let mut invalid_cases: Vec<(&str, PyDict, &str)> = Vec::new();
+    let mut partial_obs = base_plain();
+    partial_obs.insert("observation_mode", PyValue::from("line_quiet"));
+    invalid_cases.push(("partial_obs_fields", partial_obs, "全缺或成套"));
+
+    let mut extra_field = base_plain();
+    extra_field.insert("unexpected_key", PyValue::Int(PyInt::Small(1)));
+    invalid_cases.push(("extra_field_count", extra_field, "欄位數必須為 17"));
+
+    let mut bad_version = base_plain();
+    bad_version.insert("version", PyValue::Int(PyInt::Small(2)));
+    invalid_cases.push(("bad_version", bad_version, "version 必須為 1"));
+
+    let mut bad_method = base_plain();
+    bad_method.insert("method", PyValue::from("bogus"));
+    invalid_cases.push(("bad_method", bad_method, "非法 method"));
+
+    let mut bad_heuristic = base_plain();
+    bad_heuristic.insert("heuristic", PyValue::from("yes"));
+    invalid_cases.push(("bad_heuristic_type", bad_heuristic, "heuristic 須為布林"));
+
+    let mut bad_boundary = base_plain();
+    bad_boundary.insert("boundary_proven", PyValue::Int(PyInt::Small(1)));
+    invalid_cases.push(("bad_boundary_type", bad_boundary, "boundary_proven 須為布林"));
+
+    let mut bad_partial = base_plain();
+    bad_partial.insert("partial", PyValue::Null);
+    invalid_cases.push(("bad_partial_type", bad_partial, "partial 須為布林"));
+
+    let mut bad_reasons_type = base_plain();
+    bad_reasons_type.insert("reasons", PyValue::from("not-list"));
+    invalid_cases.push(("bad_reasons_type", bad_reasons_type, "reasons 須為陣列"));
+
+    let mut bad_reason_item = base_plain();
+    bad_reason_item.insert("reasons", PyValue::List(vec![PyValue::Int(PyInt::Small(1))]));
+    invalid_cases.push(("bad_reason_item", bad_reason_item, "reason 須為字串"));
+
+    let mut unknown_reason = base_plain();
+    unknown_reason.insert("reasons", PyValue::List(vec![PyValue::from("made_up")]));
+    invalid_cases.push(("unknown_reason", unknown_reason, "非法 reason"));
+
+    let mut dup_reason = build_command_prompt_decision_meta(
+        "regex_tail",
+        true,
+        false,
+        &["regex_only", "regex_only"],
+        1, 1, 2, 100, 150, 20, 23, 30, 50, Some(30), false,
+    );
+    let _ = &mut dup_reason;
+    invalid_cases.push(("dup_reason", dup_reason, "重複 reason"));
+
+    let mut bad_cut_start = base_plain();
+    bad_cut_start.insert("cut_start", PyValue::from("thirty"));
+    invalid_cases.push(("bad_cut_start_type", bad_cut_start, "cut_start 須為非負整數或 null"));
+
+    invalid_cases.push((
+        "tx_assumed_with_unknown_origin",
+        build_command_prompt_decision_meta(
+            "exact_literal",
+            true,
+            false,
+            &["tx_boundary_echo_assumed", "unknown_origin"],
+            1, 1, 2, 100, 150, 20, 23, 30, 50, Some(30), false,
+        ),
+        "unknown_origin",
+    ));
+    invalid_cases.push((
+        "tx_assumed_needs_heuristic_and_unproven",
+        build_command_prompt_decision_meta(
+            "exact_literal",
+            false,
+            true,
+            &["tx_boundary_echo_assumed"],
+            1, 1, 2, 100, 150, 20, 23, 30, 50, Some(30), false,
+        ),
+        "heuristic=true",
+    ));
+    invalid_cases.push((
+        "regex_tail_not_heuristic",
+        build_command_prompt_decision_meta(
+            "regex_tail",
+            false,
+            false,
+            &["regex_only"],
+            1, 1, 2, 100, 150, 20, 23, 30, 50, Some(30), false,
+        ),
+        "regex_tail 必須",
+    ));
+    invalid_cases.push((
+        "mutual_echo_heuristic_true",
+        build_command_prompt_decision_meta(
+            "mutual_echo",
+            true,
+            true,
+            &[],
+            1, 1, 2, 100, 150, 20, 23, 30, 50, Some(30), false,
+        ),
+        "mutual_echo 的 heuristic 必須為 false",
+    ));
+    invalid_cases.push((
+        "exact_literal_heuristic_without_reason",
+        build_command_prompt_decision_meta(
+            "exact_literal",
+            true,
+            false,
+            &["regex_only"],
+            1, 1, 2, 100, 150, 20, 23, 30, 50, Some(30), false,
+        ),
+        "exact_literal 的 heuristic 必須為 false",
+    ));
+    invalid_cases.push((
+        "boundary_proven_with_uncertainty_reason",
+        build_command_prompt_decision_meta(
+            "exact_literal",
+            false,
+            true,
+            &["rx_trimmed"],
+            1, 1, 2, 100, 150, 20, 23, 30, 50, Some(30), false,
+        ),
+        "boundary_proven=true 只允許靜置原因",
+    ));
+    invalid_cases.push((
+        "boundary_unproven_empty_reasons",
+        build_command_prompt_decision_meta(
+            "exact_literal",
+            false,
+            false,
+            &[],
+            1, 1, 2, 100, 150, 20, 23, 30, 50, Some(30), false,
+        ),
+        "boundary_proven=false 時 reasons 不得為空",
+    ));
+    invalid_cases.push((
+        "middle_prompt_without_post_prompt_lines",
+        base_obs(&["middle_prompt", "quiet_settled"], true, "middle", "completed", 160),
+        "middle_prompt 與 post_prompt_lines 必須同時出現",
+    ));
+    invalid_cases.push((
+        "quiet_settled_with_quiet_not_reached",
+        base_obs(&["quiet_settled", "quiet_not_reached"], false, "tail", "deadline", 160),
+        "quiet_settled 與 quiet_not_reached 不得並存",
+    ));
+    invalid_cases.push((
+        "obs_reason_without_obs_fields",
+        build_command_prompt_decision_meta(
+            "exact_literal",
+            false,
+            true,
+            &["quiet_settled"],
+            1, 1, 2, 100, 150, 20, 23, 30, 50, Some(30), false,
+        ),
+        "缺少 line 決策觀測",
+    ));
+
+    let mut bad_obs_mode = base_obs(&["quiet_settled"], false, "tail", "completed", 160);
+    bad_obs_mode.insert("observation_mode", PyValue::from("other"));
+    invalid_cases.push(("bad_obs_mode", bad_obs_mode, "observation_mode 必須為 line_quiet"));
+
+    let mut bad_pos = base_obs(&["quiet_settled"], false, "head", "completed", 160);
+    let _ = &mut bad_pos;
+    invalid_cases.push(("bad_candidate_position", bad_pos, "非法 candidate_position"));
+
+    let mut bad_kind = base_obs(&["quiet_settled"], false, "tail", "timeout", 160);
+    let _ = &mut bad_kind;
+    invalid_cases.push(("bad_decision_kind", bad_kind, "非法 decision_kind"));
+
+    invalid_cases.push((
+        "pos_middle_without_middle_reason",
+        base_obs(&["quiet_settled"], false, "middle", "completed", 160),
+        "candidate_position=middle 必須與 middle_prompt 一致",
+    ));
+    invalid_cases.push((
+        "middle_prompt_heuristic_false",
+        base_obs(&["middle_prompt", "post_prompt_lines", "quiet_settled"], false, "middle", "completed", 160),
+        "middle_prompt 必須為 heuristic=true",
+    ));
+    invalid_cases.push((
+        "deadline_without_quiet_not_reached",
+        base_obs(&["quiet_settled"], false, "tail", "deadline", 160),
+        "deadline 必須含 quiet_not_reached",
+    ));
+    invalid_cases.push((
+        "completed_with_quiet_not_reached",
+        base_obs(&["quiet_not_reached"], false, "tail", "completed", 160),
+        "completed 不得含 quiet_not_reached",
+    ));
+    invalid_cases.push((
+        "middle_completed_without_quiet_reason",
+        base_obs(&["middle_prompt", "post_prompt_lines"], true, "middle", "completed", 160),
+        "middle 候選必須符合結算點的靜置原因",
+    ));
+
+    for (label, bad_meta, expected_err_substr) in invalid_cases {
+        let (w, fs, _clock) = writer(DEFAULT_ROTATE);
+        let res = w.append(WalAppendReq {
+            com: "COM0",
+            dir: "META",
+            source: "system",
+            payload: b"",
+            cmd_id: Some(label),
+            loss_flag: false,
+            meta: Some(bad_meta),
+        });
+        assert!(!res.ok && res.loss_flag, "{label} 必須拒收：{res:?}");
+        assert_eq!(w.current_seq(), 0, "{label} 不得推進 seq");
+        assert!(fs.contents(p(WAL)).unwrap_or_default().is_empty(), "{label} 不得寫入 WAL");
+        let health = w.health();
+        assert!(!health.healthy && health.unhealthy_reason == Some("write_failed"), "{label}");
+        assert_eq!(health.write_failures, 1, "{label}");
+        assert!(
+            health.last_write_error.as_deref().unwrap_or("").contains(expected_err_substr),
+            "{label}: 預期含 {expected_err_substr:?}，實際 {:?}",
+            health.last_write_error
+        );
+    }
+}
+
+/// 覆蓋 `WalWriter::reset` 與啟動重載失敗路徑（關閉後 reset、sync／size／rename 失敗、啟動讀失敗後重試仍失敗）。
+#[test]
+fn wal_reset_and_startup_reload_error_paths() {
+    let expect_reset_err = |res: Result<_, PalError>, msg: &str| match res {
+        Err(err) => err,
+        Ok(_) => panic!("{msg}"),
+    };
+
+    // 1. writer 關閉後 reset 必回 WalClosed
+    let (w, _fs, _clock) = writer(DEFAULT_ROTATE);
+    w.shutdown().expect("shutdown");
+    let err = expect_reset_err(w.reset(), "已關閉的 writer 不得 reset");
+    assert!(err.py_message.contains("WalClosed"), "{}", err.py_message);
+
+    // 2. reset 時 handle sync 失敗 → 回錯誤且重新開回 handle，後續 append 仍可寫入
+    let (w, fs, _clock) = writer(DEFAULT_ROTATE);
+    assert!(w.append(req("RX", "device", b"before-sync-fail")).ok);
+    fs.fail_next_handle_syncs(p(WAL), 1, PalError::io(5, "[Errno 5] sync fail"));
+    let err = expect_reset_err(w.reset(), "sync 失敗時 reset 應回錯誤");
+    assert!(err.py_message.contains("sync fail"), "{}", err.py_message);
+    assert!(w.append(req("RX", "device", b"after-sync-fail")).ok);
+
+    // 3. reset 時 rename 失敗 → 回錯誤，舊檔保留
+    let (w, fs, _clock) = writer(DEFAULT_ROTATE);
+    assert!(w.append(req("RX", "device", b"before-rename-fail")).ok);
+    fs.fail_next_renames(1, PalError::io(13, "[Errno 13] rename denied"));
+    let err = expect_reset_err(w.reset(), "rename 失敗時 reset 應回錯誤");
+    assert!(err.py_message.contains("rename denied"), "{}", err.py_message);
+    assert!(read_text(&fs, WAL).contains("YmVmb3JlLXJlbmFtZS1mYWls"));
+
+    // 4. 啟動讀失敗後，append 時重新載入仍失敗 → ok=false、loss_flag=true、write_failures 遞增
+    struct ConfigurableFailFs {
+        inner: Arc<FakeWalFs>,
+        fail_read: AtomicUsize,
+        fail_size: AtomicUsize,
+    }
+    impl WalFs for ConfigurableFailFs {
+        fn open_append(&self, path: &Path) -> sw_pal::PalResult<Box<dyn sw_pal::WalFile>> {
+            self.inner.open_append(path)
+        }
+        fn path_identity(&self, path: &Path) -> sw_pal::PalResult<Option<FileIdentity>> {
+            self.inner.path_identity(path)
+        }
+        fn size(&self, path: &Path) -> sw_pal::PalResult<Option<u64>> {
+            if self.fail_size.load(Ordering::SeqCst) > 0 {
+                return Err(PalError::io(5, "[Errno 5] size fail"));
+            }
+            self.inner.size(path)
+        }
+        fn tail_needs_termination(&self, path: &Path) -> sw_pal::PalResult<bool> {
+            Ok(self.inner.tail_needs_termination(path))
+        }
+        fn read_all(&self, path: &Path) -> sw_pal::PalResult<Option<Vec<u8>>> {
+            if self.fail_read.load(Ordering::SeqCst) > 0 {
+                return Err(PalError::io(5, "[Errno 5] read fail"));
+            }
+            self.inner.read_all(path)
+        }
+        fn open_read(&self, path: &Path) -> sw_pal::PalResult<Option<Box<dyn sw_pal::WalReadFile>>> {
+            if self.fail_read.load(Ordering::SeqCst) > 0 {
+                return Err(PalError::io(5, "[Errno 5] open_read fail"));
+            }
+            self.inner.open_read(path)
+        }
+        fn rename_noreplace_or_suffix(&self, from: &Path, base_to: &Path) -> sw_pal::PalResult<PathBuf> {
+            self.inner.rename_noreplace_or_suffix(from, base_to)
+        }
+        fn sync_dir(&self, dir: &Path) -> sw_pal::PalResult<()> {
+            self.inner.sync_dir(dir)
+        }
+        fn ensure_dir(&self, dir: &Path) -> sw_pal::PalResult<()> {
+            self.inner.ensure_dir(dir)
+        }
+        fn dir_writable(&self, dir: &Path) -> bool {
+            self.inner.dir_writable(dir)
+        }
+    }
+    let inner = FakeWalFs::new();
+    inner.seed(p(WAL), b"{\"seq\":1}\n");
+    let failing = Arc::new(ConfigurableFailFs {
+        inner: inner.clone(),
+        fail_read: AtomicUsize::new(1),
+        fail_size: AtomicUsize::new(0),
+    });
+    let w_fail = WalWriter::open(
+        WalConfig {
+            dir: PathBuf::from(DIR),
+            rotate_bytes: DEFAULT_ROTATE,
+        },
+        failing.clone(),
+        FakeClock::at(MONO_1, WALL_1),
+    );
+    let r = w_fail.append(req("RX", "device", b"x"));
+    assert!(!r.ok && r.loss_flag, "啟動讀失敗且重載失敗時應拒絕寫入：{r:?}");
+    let h = w_fail.health();
+    assert_eq!(h.unhealthy_reason, Some("write_failed"));
+    assert_eq!(h.write_failures, 1);
+    assert!(h.last_write_error.as_deref().unwrap_or("").contains("open_read fail"));
+
+    // 5. reset 時 fs.size 失敗 → 回錯誤且重新開回 handle
+    let inner2 = FakeWalFs::new();
+    let failing2 = Arc::new(ConfigurableFailFs {
+        inner: inner2.clone(),
+        fail_read: AtomicUsize::new(0),
+        fail_size: AtomicUsize::new(0),
+    });
+    let w2 = WalWriter::open(
+        WalConfig {
+            dir: PathBuf::from(DIR),
+            rotate_bytes: DEFAULT_ROTATE,
+        },
+        failing2.clone(),
+        FakeClock::at(MONO_1, WALL_1),
+    );
+    assert!(w2.append(req("RX", "device", b"ok")).ok);
+    failing2.fail_size.store(1, Ordering::SeqCst);
+    let err = expect_reset_err(w2.reset(), "size 查詢失敗時 reset 應回錯誤");
+    assert!(err.py_message.contains("size fail"), "{}", err.py_message);
+}

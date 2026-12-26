@@ -864,8 +864,9 @@ fn collect_merge_pairs(
         });
     }
     match v_node {
-        AstNode::Mapping { .. } => {
-            let val = eval_node(v_node, depth + 1)?;
+        AstNode::Mapping { pairs, .. } => {
+            // PyYAML flatten_mapping 直接取 mapping pairs，不執行 merge 值本身的 tag constructor。
+            let val = eval_mapping(&None, pairs, depth + 1)?;
             if let YValue::Map(m) = val {
                 merge_pairs.extend(m.0);
                 Ok(())
@@ -878,13 +879,13 @@ fn collect_merge_pairs(
         }
         AstNode::Sequence { items, .. } => {
             for item in items.iter().rev() {
-                if !matches!(item, AstNode::Mapping { .. }) {
+                let AstNode::Mapping { pairs, .. } = item else {
                     return Err(YamlError {
                         position: None,
                         message: "expected a mapping or list of mappings for merging".into(),
                     });
-                }
-                let val = eval_node(item, depth + 1)?;
+                };
+                let val = eval_mapping(&None, pairs, depth + 1)?;
                 if let YValue::Map(m) = val {
                     merge_pairs.extend(m.0);
                 } else {
@@ -1387,6 +1388,14 @@ fn last_idx_col(chars: &[char], idx: usize) -> usize {
 
 /// 由事件流建出單一文件的 `YValue`。
 pub(super) fn build_document(text: &str) -> Result<YValue, YamlError> {
+    // YAML 1.1 的原始 NEL 是換行；跳脫的 `\N` 仍由 scalar constructor 保留。
+    let normalized: std::borrow::Cow<'_, str> = if text.contains('\u{85}') {
+        // 先合併原始 CRLF，再轉換單獨 CR 與 NEL，避免 CR＋NEL 意外變成 CRLF。
+        text.replace("\r\n", "\n").replace(['\r', '\u{85}'], "\n").into()
+    } else {
+        text.into()
+    };
+    let text = normalized.as_ref();
     let clean_text = text.strip_prefix('\u{feff}').unwrap_or(text);
     check_printable(clean_text)?;
     let relaxed = relax_flow_indent(clean_text);
