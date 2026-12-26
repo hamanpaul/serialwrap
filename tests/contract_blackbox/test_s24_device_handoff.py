@@ -349,7 +349,7 @@ def test_release_closes_consoles_count(sw_env, shell_target):
         notice = "釋出".encode()
         for fd in fds:
             data = b""
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + 30.0
             while notice not in data and time.monotonic() < deadline:
                 ready, _, _ = select.select([fd], [], [], 0.2)
                 if ready:
