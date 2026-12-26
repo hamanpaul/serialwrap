@@ -3,4 +3,6 @@ type: fix
 scope: stop
 ---
 
-停止失敗時附加行程狀態、核心等待位置與 SIGKILL 證據；doctor 區分 D state 且有 pending SIGKILL 的殘留與一般多開。讀取失敗明確降級，殭屍或途中消失視為已停止；既有停止步驟、逾時與結束碼不變。補上 RX STALL、停止卡住與 WSL USB/IP 復原界線及未實測限制，不宣稱 userspace 能根治核心等待（issue 228）。
+daemon 停不下來時會說明原因（issue 228）：`daemon stop`、`service stop` 等不到行程結束時，附上行程狀態、卡在核心的哪裡，以及復原步驟。卡在核心等待（狀態 D）時會明講再送 SIGKILL 沒有用。`doctor` 也把這種殘留和「開了多個 daemon」分開說明。
+
+停止的步驟、等待時間與結束碼都不變。這類卡死多半來自 WSL2 的 USB/IP 異常，使用者空間無法根治；文件寫明 `usbipd` 重新連接與 `wsl --shutdown` 的影響，以及哪些還沒有實測。

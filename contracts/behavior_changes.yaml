@@ -1305,6 +1305,84 @@ changes:
     compatibility_impact: "Rust 0.5.3 起，raw.wal.ndjson、raw.mirror.log 與輪替、外部刪檔後重建的新檔只有擁有者可讀：POSIX 建檔當下即為 0600（不受 umask 與目錄預設 ACL 影響，V1）；Windows 第一級開檔建立的新檔為只含目前使用者、SYSTEM、Administrators 的受保護 DACL。WAL 會記錄人在登入提示輸入的密碼，之前同機其他帳號可直接讀取。既有檔在 daemon 開檔時就地收緊，內容與 inode 不變；收緊失敗（擁有者不同、檔案系統不支援）照常寫入，daemon 生命週期只記一筆 WARNING（V2）。POSIX 的檔案本身是符號連結、FIFO 或目錄時拒絕，沿用既有的開檔失敗處理與 errno（V3）。Windows 只有兩級：先以能收緊權限的存取權開檔，被拒絕時改用 0.5.2 原本的開檔參數照常寫入並記為收緊失敗（V4）。已知限制（V5）：升級後尚未追加就執行 wal reset 時，現行檔以原權限歸檔；升級前已存在的歸檔不改；讀取端、wal export、wal reset、WAL 格式與寫入熱路徑不變。行為變更：同機其他帳號不能再直接讀 WAL，需要時由擁有者用 serialwrap wal export 匯出。Python 0.4.x 基線不改。"
     approval_conditions: "只修改 Rust：sw-pal 的 WalFs 新增 open_append_private（POSIX、Windows 與測試替身）、與 serialwrapd.log 共用的私有開檔函式，sw-core WalWriter 的開檔與一次性告警。由 crates/sw-pal/tests/wal_fs_private.rs、crates/sw-core/tests/wal_private.rs 與 wal_writer.rs 的 tighten_* 驗證；Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111"]
+  - id: "BC-50"
+    kind: "BC"
+    title: "session list 不再無聲少列（rulings v053 L1～L10）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-26"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 76
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md", "README.md"]
+    reconciliation_refs: ["v053-session-list"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc50-every-registered-session-listed", "bc50-unresponsive-row-marked-stale", "bc50-shared-three-second-deadline", "bc50-stale-not-treated-as-ready", "bc50-released-fields-same-board-only"]
+    compatibility_impact: "Rust 0.5.3 起，某個 session 的執行緒沒有在期限內回應時，session.list 仍列出該 session，並多兩個選填欄位 stale: true 與 stale_reason: actor_unresponsive；之前會無聲少一列，看起來像板子不見了。該列只用 daemon 已登記的資料，無法確認的欄位給空值。所有 session 共用 3 秒期限（之前逐一累加 5 秒），因此預設期限 5 秒的 CLI、minicom 連線腳本與 doctor 都收得到清單。沒回應的列不會被當成 READY、可燒錄或可安全更新。正常回應時輸出與 0.5.2 相同。"
+    approval_conditions: "只修改 Rust 與 minicom_router.sh 的選列；不新增常駐快照快取（L4）。由 crates/sw-core/tests/v053_session_list.rs、crates/sw-daemon 的 dispatch bc50_ 與 i435 案例、minicom router 的 pytest 驗證；Python 基線與 golden 不變（OD-111）。"
+    related_decisions: ["OD-111"]
+  - id: "BC-51"
+    kind: "BC"
+    title: "daemon start 立即詢問、doctor 健康查詢期限 2 秒、同一命令內檔案只雜湊一次（計畫 C8，rulings v053 Y1～Y6）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-26"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 76
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md", "README.md"]
+    reconciliation_refs: ["v053-startup"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc51-start-polls-immediately-with-backoff", "bc51-early-exit-never-reported-ready", "bc51-digest-cache-full-identity", "bc51-reverify-after-copy", "bc51-doctor-health-timeout"]
+    compatibility_impact: "Rust 0.5.3 起，daemon start、自動啟動、service start 與更新流程送出後立即問第一次，之後間隔由 5 ms 起加倍、上限 50 ms；0.5.2 固定每 200 ms 問一次。總期限、判定條件與輸出不變；接受健康結果前會再確認子行程還活著，因此剛回應就結束的 daemon 會回 DAEMON_EXITED，不再誤報啟動成功。setup、doctor、更新在同一次命令內，同一個檔案（路徑、裝置、inode、大小、mtime、ctime 都相同）只雜湊一次；複製到新位置後仍從新位置重新讀出來驗證。doctor 查詢 daemon 健康狀態的期限由 0.5 秒改為 2 秒，session 多時不再誤報連不上。"
+    approval_conditions: "只修改 Rust；fsync、journal、crash point 與復原行為不變（Y4、Y6）。由 crates/sw-cli/tests/startup_c8.rs、mgmt_daemon.rs、mgmt_legacy_handoff.rs 與 sw-pal fs_ops 案例驗證；Python 基線與 golden 不變（OD-111）。"
+    related_decisions: ["OD-111"]
+  - id: "BC-52"
+    kind: "BC"
+    title: "daemon 停不下來時附上行程狀態、等待位置與復原說明（issue 228，rulings v053 W1～W5）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-26"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 76
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md", "README.md"]
+    reconciliation_refs: ["issue-228"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc52-stop-timeout-reports-state-and-wchan", "bc52-zombie-or-reused-pid-is-stopped", "bc52-unit-ownership", "bc52-doctor-stuck-not-multi-open", "bc52-exit-code-and-steps-unchanged"]
+    compatibility_impact: "Rust 0.5.3 起，daemon stop、service stop 等不到行程結束時，輸出多一個選填的 stop_diagnostics：行程狀態、卡在核心的哪裡、是否已有待處理的 SIGKILL，以及復原步驟的文件位置。狀態為 D 時明講再送 SIGKILL 無效。doctor 把這種殘留與「開了多個 daemon」分開說明。結束碼、停止步驟與等待時間不變；讀不到 /proc 或在 Windows 上明確說明無法診斷。WSL2 的 USB/IP 異常仍無法由使用者空間根治。"
+    approval_conditions: "只修改 Rust CLI；不得把已停止或別的行程說成卡住，不得改變停止行為（W4）。由 crates/sw-cli/tests/stop_diagnostics.rs、mgmt_daemon.rs 與 sw-pal stop_probe 案例驗證（假 /proc）；真正的 USB/IP 異常未實測。Python 基線與 golden 不變（OD-111）。"
+    related_decisions: ["OD-111"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"
