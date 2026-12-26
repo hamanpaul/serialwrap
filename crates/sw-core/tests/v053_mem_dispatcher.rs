@@ -220,10 +220,15 @@ fn wait_spawn_count(sp: &FakeHandlerSpawner, n: usize) {
 }
 
 /// 等到 stop 進入假時鐘等待，再精確推進期限；實時 30 秒只防測試掛住。
-fn controlled_stop(d: Dispatcher, clock: &Arc<FakeClock>, expire_grace: bool) -> DispatcherStopReport {
+/// 回傳報告與 `stop()` **返回當下**的 `fire_timeout` 筆數：在呼叫 stop 的執行緒內立即取樣，之後才補發的不算。
+/// 停止期限給一小時：只有推進假時鐘才會到期，執行緒被排程延後時第一段等待也不會先過期。
+fn controlled_stop(d: Dispatcher, r: &Rig, expire_grace: bool) -> (DispatcherStopReport, usize) {
     let (done, result) = crossbeam_channel::bounded(1);
+    let emit = r.emit.clone();
+    let clock = &r.clock;
     let stopped = std::thread::spawn(move || {
-        done.send(d.stop(Instant::now() + Duration::from_millis(50))).unwrap();
+        let report = d.stop(Instant::now() + Duration::from_secs(3600));
+        done.send((report, emit.count("fire_timeout", None))).unwrap();
     });
     for count in 1..=if expire_grace { 2 } else { 1 } {
         let guard = Instant::now() + Duration::from_secs(30);
@@ -237,9 +242,9 @@ fn controlled_stop(d: Dispatcher, clock: &Arc<FakeClock>, expire_grace: bool) ->
         };
         clock.advance(wait);
     }
-    let report = result.recv_timeout(Duration::from_secs(30)).expect("期限後 stop 必須返回");
+    let out = result.recv_timeout(Duration::from_secs(30)).expect("期限後 stop 必須返回");
     stopped.join().unwrap();
-    report
+    out
 }
 
 /// M4「無規則」：沒有事件規則的 engine 啟動後不建立任何 dispatcher worker。
@@ -496,10 +501,10 @@ fn m4_stop_with_running_handler_aborts_and_worker_exits() {
     d.dispatch(fire("o.a", "COM0", 1), "x".into());
     d.dispatch(fire("o.b", "COM0", 2), "x".into());
     wait_spawn_count(&sp, 2);
-    let rep = controlled_stop(d, &clock, false);
+    let (rep, timeouts) = controlled_stop(d, &r, false);
     assert_eq!(rep.aborted, 2);
     assert!(rep.unreaped.is_empty(), "{rep:?}");
-    r.emit.wait_for("fire_timeout", 2);
+    assert_eq!(timeouts, 2, "stop 返回時兩筆 fire_timeout 都必須已發布");
     assert_eq!(r.emit.count("fire_timeout", None), 2);
     wait_live(&probe, 0, "abort 之後");
 }
@@ -514,7 +519,7 @@ fn m4_stop_with_ignoring_handler_reports_unreaped_then_worker_exits() {
     let probe = d.worker_probe_for_test();
     d.dispatch(fire("o.a", "COM0", 1), "x".into());
     wait_spawn_count(&sp, 1);
-    let rep = controlled_stop(d, &clock, true);
+    let (rep, _) = controlled_stop(d, &r, true);
     assert_eq!(rep.aborted, 1);
     assert_eq!(rep.unreaped, vec!["o.a".to_string()]);
     assert_eq!(probe.live(), 1, "handler 未返回前 worker 仍在");

@@ -2823,8 +2823,11 @@ fn j20_coalesce_scans_at_deadline_while_manager_pump_is_held() {
     entered.recv_timeout(Duration::from_secs(30)).unwrap();
     while scans.try_recv().is_ok() {}
     std::fs::write(root.path().join("event"), "a").unwrap();
-    // 先確認已開始等 manager，再驗證不釋放 pump 仍有下一次掃描。
-    while waits.recv_timeout(Duration::from_secs(30)).unwrap().0 != "watcher-maintenance-response" {}
+    // 先確認已開始等 manager，再驗證不釋放 pump 仍有下一次掃描。等待額度取自固定截止，不得超過 50 ms 的合併窗口。
+    let budget = loop {
+        if let ("watcher-maintenance-response", Some(left)) = waits.recv_timeout(Duration::from_secs(30)).unwrap() { break left; }
+    };
+    assert!(budget <= Duration::from_millis(50), "J20：等 manager 的額度須在 50 ms 合併窗口內：{budget:?}");
     let result = scans.recv_timeout(Duration::from_secs(1));
     watcher.stop();
     release.send(()).unwrap();
