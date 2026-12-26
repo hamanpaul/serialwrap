@@ -105,10 +105,17 @@ fn regex_flags_conditionals_width_and_captures() {
     verify("regex", |row| {
         let pattern = row["input"].as_str().unwrap();
         match pyre::compile_capturing(pattern, pyre::PyFlags::default()) {
-            Err(pyre::CompileError::Re(error)) => error.to_string().into(),
-            Err(pyre::CompileError::Overflow(error)) => error.into(),
+            Err(pyre::CompileError::Re(error)) => {
+                assert_eq!(row["op"].as_str(), Some("regex_error"), "{pattern:?}");
+                error.to_string().into()
+            }
+            Err(pyre::CompileError::Overflow(error)) => {
+                assert_eq!(row["op"].as_str(), Some("regex_overflow"), "{pattern:?}");
+                error.into()
+            }
             Err(error) => format!("{error:?}").into(),
             Ok(regex) => {
+                assert_eq!(row["op"].as_str(), Some("regex"), "{pattern:?}");
                 let Some(hay) = row["hay"].as_str() else {
                     return "非預期的編譯成功".into();
                 };
