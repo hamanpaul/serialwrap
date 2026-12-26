@@ -1049,6 +1049,9 @@ impl Deliverer {
         self.delivered.get(sid).copied().unwrap_or(0)
     }
 
+    /// J1：送達義務的變動訂閱（紅燈階段僅建立介面）。
+    pub fn subscribe_changes(&self) -> Receiver<()> { crossbeam_channel::never() }
+
     pub fn obligation_count(&self) -> usize {
         self.obligations.len()
     }
@@ -1523,7 +1526,10 @@ impl Drop for ReaperThread {
 /// 送達者回呼介面。
 pub trait DelivererCallback: Send + Sync + 'static {
     /// 回傳下一次需要檢查的間隔；退避期間不重取 manager 鎖。
-    fn step_delivery(&self) -> Duration;
+    fn step_delivery(&self) -> Option<Duration>;
+    fn subscribe_changes(&self) -> Receiver<()> { crossbeam_channel::never() }
+    #[cfg(feature = "test-fakes")]
+    fn observe_delivery_wait(&self, _wait: Option<Duration>) {}
 }
 
 /// 送達者背景執行緒：定期以退避策略執行 DeviceAttached 送達義務。
@@ -1542,7 +1548,9 @@ impl DelivererThread {
             .spawn(move || {
                 while !thread_stopped.load(Ordering::Relaxed) {
                     let wait = callback.step_delivery();
-                    std::thread::sleep(wait);
+                    #[cfg(feature = "test-fakes")]
+                    callback.observe_delivery_wait(wait);
+                    std::thread::sleep(wait.unwrap_or(Duration::from_millis(20)));
                 }
             })
             .expect("建立 deliverer thread");

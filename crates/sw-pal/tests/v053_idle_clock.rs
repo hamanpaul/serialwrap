@@ -124,6 +124,7 @@ fn i1_i5_i6_default_wait_retains_advance_after_old_time_read() {
     old_read.recv_timeout(GUARD).unwrap();
     let advanced = Instant::now();
     fake.advance(deadline);
+    std::thread::sleep(Duration::from_millis(80)); // J4：放行前的觀測者延遲不得計入。
     resume.send(()).unwrap();
     let observed = done.recv_timeout(GUARD);
     // 即使通知被移除，仍先取消並 join，再斷言，避免紅燈遺留 300 秒等待者。

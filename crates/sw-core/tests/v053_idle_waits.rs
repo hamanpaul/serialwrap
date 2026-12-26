@@ -317,6 +317,7 @@ fn i5_i6_reaper_request_stop_and_allow_exit_wake_independently() {
     let requested = Instant::now();
     reaper.request_stop();
     let stopping = waits.recv_timeout(GUARD);
+    std::thread::sleep(Duration::from_millis(80)); // J4：模擬觀測者延遲。
     let stop_latency = requested.elapsed();
     let still_running = !reaper.is_finished_for_test() && exit.try_recv().is_err();
     // 上一個 stopping 回報就在 select 註冊前；尚未開放退出，已再次停放。
@@ -331,4 +332,121 @@ fn i5_i6_reaper_request_stop_and_allow_exit_wake_independently() {
     assert!(stop_latency <= LATENCY, "I5：request_stop 喚醒過慢：{stop_latency:?}");
     assert!(exited.is_ok(), "I5：allow_exit 單獨發出後沒有退出");
     assert!(exit_latency <= LATENCY, "I5／I6：allow_exit 喚醒過慢：{exit_latency:?}");
+}
+
+/// J1：使用真正的義務與閘門；等待回報來自被測執行緒，清理也有期限。
+struct DeliveryRig {
+    delivery: std::sync::Mutex<sw_core::custody::Deliverer>,
+    tx: ControlSender,
+    waits: Sender<(Option<Duration>, Instant, usize)>,
+    pause: std::sync::Mutex<Option<Receiver<()>>>,
+}
+impl sw_core::custody::DelivererCallback for DeliveryRig {
+    fn subscribe_changes(&self) -> Receiver<()> { self.delivery.lock().unwrap().subscribe_changes() }
+    fn step_delivery(&self) -> Option<Duration> {
+        let mut d = self.delivery.lock().unwrap();
+        let now = Instant::now();
+        d.step_delivery("COM0", ActorId::for_test(1), &self.tx, now);
+        if d.gate.handoff_freeze_state() != sw_core::admission::HandoffFreezeState::Open { return None; }
+        d.obligations.values().map(|o| o.next_at.saturating_duration_since(now)).min()
+    }
+    fn observe_delivery_wait(&self, wait: Option<Duration>) {
+        let attempts = self.delivery.lock().unwrap().attempts("COM0");
+        self.waits.send((wait, Instant::now(), attempts)).unwrap();
+        if let Some(resume) = self.pause.lock().unwrap().take() { let _ = resume.recv_timeout(GUARD); }
+    }
+}
+fn delivery_rig() -> (Arc<DeliveryRig>, Receiver<(Option<Duration>, Instant, usize)>, sw_core::mailbox::ControlReceiver) {
+    let (tx, rx) = sw_core::mailbox::control_channel(1);
+    let (waits, observed) = unbounded();
+    (Arc::new(DeliveryRig { delivery: std::sync::Mutex::new(sw_core::custody::Deliverer::default()),
+        tx, waits, pause: std::sync::Mutex::new(None) }), observed, rx)
+}
+fn add_delivery(rig: &DeliveryRig, gen: u64) {
+    rig.delivery.lock().unwrap().add_obligation("COM0", "fake-id", "fake-port", gen, ActorId::for_test(1));
+}
+fn stop_delivery(worker: &mut sw_core::custody::DelivererThread) {
+    assert!(worker.stop_until(Instant::now() + GUARD), "J1／I6：停止逾時");
+}
+#[test]
+fn j1_no_obligation_does_not_step_again_and_stop_wakes() {
+    let (rig, waits, _rx) = delivery_rig();
+    let mut worker = sw_core::custody::DelivererThread::start(rig);
+    assert_eq!(recv(&waits).0, None);
+    let extra = waits.recv_timeout(Duration::from_millis(100));
+    stop_delivery(&mut worker);
+    assert!(extra.is_err(), "J1：沒有義務仍定期 step");
+}
+#[test]
+fn j1_new_obligation_between_state_read_and_sleep_wakes() {
+    let (rig, waits, rx) = delivery_rig();
+    let (resume, paused) = bounded(1);
+    *rig.pause.lock().unwrap() = Some(paused);
+    let mut worker = sw_core::custody::DelivererThread::start(rig.clone());
+    recv(&waits);
+    let t = Instant::now();
+    add_delivery(&rig, 1);
+    resume.send(()).unwrap();
+    let delivered = rx.recv_timeout(GUARD);
+    let observed = waits.recv_timeout(GUARD);
+    stop_delivery(&mut worker);
+    assert!(delivered.is_ok(), "J1：新義務漏喚醒");
+    assert!(observed.unwrap().1.duration_since(t) <= LATENCY);
+}
+#[test]
+fn j1_pending_settlement_all_paths_wake() {
+    use sw_core::admission::FreezeOutcome;
+    for path in ["thaw", "commit", "freeze", "freeze_if_idle"] {
+        let (rig, waits, rx) = delivery_rig();
+        let gate = rig.delivery.lock().unwrap().gate.clone();
+        let token = match gate.freeze_if_idle("J1") { FreezeOutcome::Frozen { token, .. } => token, _ => panic!() };
+        add_delivery(&rig, 1);
+        let mut worker = sw_core::custody::DelivererThread::start(rig.clone());
+        assert_eq!(recv(&waits).0, None);
+        let t = Instant::now();
+        match path {
+            "thaw" => { assert!(gate.thaw(&token)); }
+            "commit" => { assert!(gate.commit_handoff(&token)); }
+            "freeze" => gate.freeze(),
+            _ => { gate.freeze_if_idle("接手"); }
+        }
+        let observed = waits.recv_timeout(GUARD);
+        stop_delivery(&mut worker);
+        let (_, at, _) = observed.expect("J1：凍結結案沒有喚醒");
+        assert!(at.duration_since(t) <= LATENCY, "J1：{path} 喚醒過慢");
+        assert_eq!(rig.delivery.lock().unwrap().obligation_count(), 0);
+        assert_eq!(rx.try_recv().is_ok(), path == "thaw");
+    }
+}
+#[test]
+fn j1_replace_cancel_and_due_retry_preserve_backoff() {
+    let (rig, waits, rx) = delivery_rig();
+    rig.tx.send(ControlEvent::DeviceAttached { by_id: "佔滿".into(), real_path: "佔滿".into() }).unwrap();
+    add_delivery(&rig, 1);
+    let mut worker = sw_core::custody::DelivererThread::start(rig.clone());
+    let first = recv(&waits);
+    assert_eq!(first.2, 1);
+    let next = recv(&waits);
+    assert!(next.1.duration_since(first.1) >= Duration::from_millis(8), "J1：不得提早重試");
+    assert_eq!(next.2, 2);
+    add_delivery(&rig, 2);
+    // 取代後新義務重新開始 attempts，必須由事件立即叫醒。
+    let replaced = recv(&waits);
+    let count = rig.delivery.lock().unwrap().obligations["COM0"].bind_gen;
+    rig.delivery.lock().unwrap().cancel_obligation("COM0", Some(2));
+    let cancelled = waits.recv_timeout(GUARD);
+    rx.try_recv().unwrap();
+    stop_delivery(&mut worker);
+    assert_eq!(count, 2);
+    assert_eq!(replaced.2, 1);
+    assert_eq!(cancelled.unwrap().0, None);
+}
+#[test]
+fn j1_stop_interrupts_long_retry_deadline() {
+    struct LongRetry;
+    impl sw_core::custody::DelivererCallback for LongRetry {
+        fn step_delivery(&self) -> Option<Duration> { Some(Duration::from_secs(300)) }
+    }
+    let mut worker = sw_core::custody::DelivererThread::start(Arc::new(LongRetry));
+    stop_delivery(&mut worker);
 }

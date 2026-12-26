@@ -8676,7 +8676,7 @@ impl Shared {
 }
 
 impl crate::custody::DelivererCallback for Shared {
-    fn step_delivery(&self) -> Duration {
+    fn step_delivery(&self) -> Option<Duration> {
         let mut inner = lock(&self.inner);
         let snap = inner.deliverer.gate.snapshot();
         let retry_now = Instant::now();
@@ -8705,16 +8705,16 @@ impl crate::custody::DelivererCallback for Shared {
             }
         }
         if snap.freeze_state != crate::admission::HandoffFreezeState::Open {
-            return Duration::from_millis(20);
+            return Some(Duration::from_millis(20));
         }
-        inner
+        Some(inner
             .deliverer
             .obligations
             .values()
             .map(|ob| ob.next_at.saturating_duration_since(retry_now))
             .min()
             .unwrap_or(Duration::from_millis(20))
-            .max(Duration::from_millis(1))
+            .max(Duration::from_millis(1)))
     }
 }
 
@@ -8766,11 +8766,11 @@ impl crate::custody::ReaperCallback for WeakSharedReaper {
 struct WeakSharedDeliverer(std::sync::Weak<Shared>);
 
 impl crate::custody::DelivererCallback for WeakSharedDeliverer {
-    fn step_delivery(&self) -> Duration {
+    fn step_delivery(&self) -> Option<Duration> {
         if let Some(shared) = self.0.upgrade() {
             shared.step_delivery()
         } else {
-            Duration::from_millis(20)
+            Some(Duration::from_millis(20))
         }
     }
 }
