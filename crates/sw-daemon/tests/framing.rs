@@ -90,6 +90,13 @@ fn run(input: &[u8]) -> (Vec<u8>, Vec<String>) {
     (out, calls)
 }
 
+/// 會編碼數十 MiB 回應、或在同一時間量停止耗時的測試輪流執行：覆蓋率插樁下每個位元組都更新共用計數器，數支同時編碼會互相拖慢到一分鐘以上，
+/// 量到的就不是停止時限。中毒的鎖照用，前一支失敗不連累後面。
+fn huge_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn framing_byte_table() {
     let cases: &[(&[u8], &str)] = &[
@@ -420,6 +427,7 @@ fn idle_connection_does_not_block_stop() {
 
 #[test]
 fn half_line_and_unread_response_do_not_block_stop() {
+    let _turn = huge_turn();
     let h = new_h();
     let (server, port) = tcp_server(h.clone());
     let mut c = connect(port);
@@ -492,6 +500,7 @@ impl RpcServerStream for SlowReaderStream {
 
 #[test]
 fn slow_reader_large_response_is_not_truncated() {
+    let _turn = huge_turn();
     // 審查 F06（2fcdbbf）：Python `writer.drain()` 無逾時——client 超過 2 s 不讀，回應仍完整寫出，同連線後續
     // 請求照常處理。舊實作每次 send 套 2 s 寫逾時、`write_all` 遇逾時即關閉 → 截斷並斷線。
     let out = Arc::new(Mutex::new(Vec::new()));
@@ -527,6 +536,7 @@ fn slow_reader_large_response_is_not_truncated() {
 
 #[test]
 fn stop_bounds_total_write_time_with_trickle_reader() {
+    let _turn = huge_turn();
     // 審查 F06（High）：stop 後對「正在寫的回應」套用總期限 2 s（停止時刻起算），不因 client 持續少量讀取
     // 而一再重設。舊實作每次部分寫出重新計時 → stop 用完 5 s budget 仍未收斂。
     let h = new_h();
@@ -706,6 +716,7 @@ impl RpcHandler for Stall {
 
 #[test]
 fn stop_accept_does_not_wait_for_handlers() {
+    let _turn = huge_turn();
     let h = Stall::new();
     let (server, port) = tcp_server(h.clone());
     let mut c = connect(port);
@@ -754,6 +765,7 @@ fn join_handlers_returns_running_methods_at_deadline() {
 /// 每次 write 皆回 Ok(n)）；停止要求發出後仍須在停止時刻 + 2 s 內中止寫入並關閉連線。
 #[test]
 fn s1_stop_bounds_write_when_reader_drains_512kib_every_50ms() {
+    let _turn = huge_turn();
     let h = new_h();
     let (server, port) = tcp_server(h.clone());
     let mut c = connect(port);
@@ -810,6 +822,7 @@ fn s1_stop_bounds_write_when_reader_drains_512kib_every_50ms() {
 /// 先等到伺服器端實際遇到寫入背壓才發停止（V053-04c1eff-2），確保期限是對「已被擋住的寫入」生效。
 #[test]
 fn s1_stop_bounds_write_when_reader_never_reads() {
+    let _turn = huge_turn();
     let h = new_h();
     let (server, port, backpressure) = tcp_server_with_backpressure_events(h.clone());
     let mut c = connect(port);
@@ -849,6 +862,7 @@ fn s1_stop_bounds_write_when_reader_never_reads() {
 /// S1（情況 3）：讀取端正常全速讀取時，停止要求發出後進行中的回應完整送達後才關閉連線。
 #[test]
 fn s1_stop_allows_normal_reader_to_receive_complete_response() {
+    let _turn = huge_turn();
     let h = new_h();
     let (server, port) = tcp_server(h.clone());
     let mut c = connect(port);
@@ -908,6 +922,7 @@ impl RpcServerStream for StopOnFirstWriteStream {
 /// S2：停止要求發出當下正在回 `daemon.stop`（以及同時進行中的一般回應），期限內寫得完者須完整送達。
 #[test]
 fn s2_in_flight_daemon_stop_reply_delivered_completely_within_budget() {
+    let _turn = huge_turn();
     // 1. 確定性驗證：寫出 daemon.stop 回應中途（寫完前 4 bytes）即觸發 ConnStop::request()，整筆回應仍完整送達。
     let (mut client, server_end) = MemStream::pair();
     let stop = Arc::new(ConnStop::new());
@@ -965,6 +980,7 @@ fn s2_in_flight_daemon_stop_reply_delivered_completely_within_budget() {
 /// S4：沒有停止要求時，慢速客戶端（延遲 > 2 s 才開始讀）不截斷、同連線續用，且 48 MiB 大回應完整送達、吞吐不劣化。
 #[test]
 fn s4_unstopped_slow_reader_and_large_response_keep_behavior_and_throughput() {
+    let _turn = huge_turn();
     let h = new_h();
     let (server, port, backpressure) = tcp_server_with_backpressure_events(h.clone());
 
@@ -1223,6 +1239,7 @@ fn drain_until_closed(c: &mut TcpStream) -> usize {
 /// 同一連線排在後面的第二筆請求不得再被處理。
 #[test]
 fn r1_small_response_delivered_when_handler_finishes_past_stop_deadline() {
+    let _turn = huge_turn();
     let h = DelayedReplyHandler::new(0);
     let (server, port) = tcp_server(h.clone());
     let mut c = connect(port);
@@ -1257,6 +1274,7 @@ fn r1_small_response_delivered_when_handler_finishes_past_stop_deadline() {
 /// 仍嘗試送出一次（≤ WRITE_CHUNK_MAX），送不完立即關線，不得續寫整筆回應或無界等待。
 #[test]
 fn r2_large_response_past_stop_deadline_closes_after_single_write_when_peer_never_reads() {
+    let _turn = huge_turn();
     let blob_len = 4 * 1024 * 1024;
     let h = DelayedReplyHandler::new(blob_len);
     let (server, port, audits) = tcp_server_with_write_audits(h.clone());
@@ -1306,6 +1324,7 @@ fn r2_large_response_past_stop_deadline_closes_after_single_write_when_peer_neve
 /// 各連線並行只嘗試一次即關線，停止總耗時維持有界、不隨連線數線性累積。
 #[test]
 fn r2_multiple_connections_large_responses_past_stop_deadline_remain_bounded() {
+    let _turn = huge_turn();
     const CONNS: usize = 8;
     let blob_len = 256 * 1024;
     let h = DelayedReplyHandler::new(blob_len);
@@ -1367,6 +1386,7 @@ fn r2_multiple_connections_large_responses_past_stop_deadline_remain_bounded() {
 /// 區分並行與以共用鎖串行的實作；整段收尾的耗時由上一支不經閘門的案例核對。
 #[test]
 fn r2_multiple_connections_enter_first_write_in_parallel() {
+    let _turn = huge_turn();
     const CONNS: usize = 8;
     let h = DelayedReplyHandler::new(256 * 1024);
     let gate = WriteGate::new();
