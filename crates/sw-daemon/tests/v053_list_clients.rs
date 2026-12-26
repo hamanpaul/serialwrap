@@ -5,7 +5,7 @@ mod support;
 #[path = "support/handoff_cli.rs"]
 mod handoff_cli;
 
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::*;
@@ -57,8 +57,12 @@ fn bc50_default_cli_and_posix_router_receive_list_with_unresponsive_com0() {
     }).unwrap();
     let server = RpcServer::start(listener, handler.clone());
     let cli = handoff_cli::feature_cli_path();
-    let list = Command::new(&cli).args(["--socket", &env.endpoint, "session", "list"])
-        .envs(&env.vars).output().unwrap();
+    // 同一隔離服務同時承接兩筆預設五秒查詢；不得被測試掛鉤表的鎖串行化。
+    let start_list = || Command::new(&cli).args(["--socket", &env.endpoint, "session", "list"])
+        .envs(&env.vars).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let first = start_list();
+    let second = start_list();
+    let mut lists = vec![first.wait_with_output().unwrap(), second.wait_with_output().unwrap()];
     // 先收尾 actor／server 再斷言，紅燈也不得留下暫停的工作。
     let mut router_results = Vec::new();
     if platform.caps.path_flavor == sw_pal::PalPathFlavor::Posix {
@@ -66,6 +70,8 @@ fn bc50_default_cli_and_posix_router_receive_list_with_unresponsive_com0() {
         std::fs::write(&minicom, "#!/bin/sh\nexit 0\n").unwrap();
         assert!(Command::new("chmod").arg("+x").arg(&minicom).status().unwrap().success());
         for selector in [Some("COM0"), None] {
+            // 明確選列與自動選列也必須在另一筆清單查詢進行中收到回覆。
+            let concurrent = start_list();
             let mut command = Command::new("bash");
             command.arg(data_root().join("sw_core/assets/tools/minicom_router.sh"));
             if let Some(selector) = selector { command.arg(selector); }
@@ -75,11 +81,23 @@ fn bc50_default_cli_and_posix_router_receive_list_with_unresponsive_com0() {
                 .env("MINICOM_BIN", &minicom).env("MINICOM_AUTO_CAPTURE", "0")
                 .env("BLOG_DIR", &env.log_dir).env("TMPDIR", &env.root)
                 .output().unwrap());
+            lists.push(concurrent.wait_with_output().unwrap());
         }
     }
     resume.send(()).unwrap();
     paused.join().unwrap().unwrap();
     assert!(server.join_handlers(Instant::now() + Duration::from_secs(10)).is_empty());
+    for list in &lists { assert_list(list); }
+    if !router_results.is_empty() {
+        let explicit = &router_results[0];
+        assert_eq!(explicit.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&explicit.stderr).contains("未回應"), "{}", String::from_utf8_lossy(&explicit.stderr));
+        assert!(router_results[1].status.success(), "{}", String::from_utf8_lossy(&router_results[1].stderr));
+        assert_eq!(*handler.attached.lock().unwrap(), vec!["COM1"]);
+    }
+}
+
+fn assert_list(list: &Output) {
     assert!(list.status.success(), "預設五秒 CLI 應收到清單：{}", String::from_utf8_lossy(&list.stdout));
     let reply = loads(std::str::from_utf8(&list.stdout).unwrap()).unwrap();
     let rows = reply["sessions"].as_array().unwrap();
@@ -90,11 +108,4 @@ fn bc50_default_cli_and_posix_router_receive_list_with_unresponsive_com0() {
     assert_eq!(rows[1]["state"], "READY");
     let PyValue::Dict(healthy) = &rows[1] else { panic!("正常列應為物件"); };
     assert!(healthy.get("stale").is_none());
-    if !router_results.is_empty() {
-        let explicit = &router_results[0];
-        assert_eq!(explicit.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&explicit.stderr).contains("未回應"), "{}", String::from_utf8_lossy(&explicit.stderr));
-        assert!(router_results[1].status.success(), "{}", String::from_utf8_lossy(&router_results[1].stderr));
-        assert_eq!(*handler.attached.lock().unwrap(), vec!["COM1"]);
-    }
 }
