@@ -689,3 +689,160 @@ pub fn tty_holders_fail_closed_with(
     }
     (holders.into_iter().collect(), status)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posix_proc_scan_error_paths_stat_parsing_and_holder_outcomes() {
+        assert_eq!(PosixProcScan::default().proc_root, Path::new("/proc"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_proc = dir.path().join("no-such-proc");
+        let missing_scan = PosixProcScan::with_root(&missing_proc);
+        assert_eq!(missing_scan.serialwrapd_instances(), Err(ScanFailure));
+        assert_eq!(
+            missing_scan.serialwrapd_tty_holders(&[]),
+            (Vec::new(), HolderScanStatus::Unknown)
+        );
+        assert_eq!(
+            missing_scan.multi_open_tty_holders(&[]),
+            (Vec::new(), HolderScanStatus::Unknown)
+        );
+        assert_eq!(
+            missing_scan.uart_holders_same_uid(&[]).status(),
+            HolderScanStatus::Unknown
+        );
+
+        // 建立假 proc_root 測試畸形 pid、無效 stat、zombie 行程。
+        let fake_proc = dir.path().join("proc");
+        fs::create_dir_all(&fake_proc).unwrap();
+        // 超過 u32 上限的數字目錄名。
+        fs::create_dir_all(fake_proc.join("99999999999999999999")).unwrap();
+        // stat 為目錄（Unreadable）、stat 無右括號（Unreadable）、stat 狀態欄異常（Unreadable）。
+        fs::create_dir_all(fake_proc.join("101").join("stat")).unwrap();
+        fs::create_dir_all(fake_proc.join("102")).unwrap();
+        fs::write(fake_proc.join("102").join("stat"), b"no-paren-here").unwrap();
+        fs::create_dir_all(fake_proc.join("103")).unwrap();
+        fs::write(fake_proc.join("103").join("stat"), b"103 (x) 999 1").unwrap();
+        // zombie 行程。
+        fs::create_dir_all(fake_proc.join("104")).unwrap();
+        fs::write(
+            fake_proc.join("104").join("stat"),
+            b"104 (dead) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 555",
+        )
+        .unwrap();
+
+        let scan = PosixProcScan::with_root(&fake_proc);
+        assert!(scan.serialwrapd_instances().unwrap().is_empty());
+        assert!(matches!(read_proc_stat(&fake_proc, 101), ProcStatRead::Unreadable));
+        assert!(matches!(read_proc_stat(&fake_proc, 102), ProcStatRead::Unreadable));
+        assert!(matches!(read_proc_stat(&fake_proc, 103), ProcStatRead::Unreadable));
+        assert_eq!(scan.proc_details(104), None);
+        assert!(!scan.identity_alive(&ProcIdentity {
+            pid: 104,
+            start_ticks: Some(555),
+        }));
+
+        // worst_status 與 FdScan::holder_outcome 組合。
+        assert_eq!(worst_status(None), HolderScanStatus::Ok);
+        assert_eq!(worst_status(Some(ReadFailure::Unknown)), HolderScanStatus::Unknown);
+        assert_eq!(
+            worst_status(Some(ReadFailure::Permission)),
+            HolderScanStatus::Permission
+        );
+        let fd_scan = FdScan {
+            holders: vec![],
+            findings: vec![
+                Finding::ProcListFailed,
+                Finding::TargetVanished,
+                Finding::ProcVanished,
+                Finding::ProcUninspectable(9, UninspectableReason::FdDirDenied),
+            ],
+        };
+        let outcome = fd_scan.holder_outcome(|pid, reason| UninspectableProc {
+            pid,
+            start_ticks: None,
+            comm: None,
+            reason,
+            uid_match: UidMatch::Unknown,
+            uids: None,
+        });
+        assert!(matches!(outcome, HolderScanOutcome::Permission(ref v) if v.len() == 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_fd_and_uart_holders_same_uid_cover_denied_mixed_and_unknown_errors() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_proc = dir.path().join("proc");
+        fs::create_dir_all(&fake_proc).unwrap();
+        let target = dir.path().join("fake-tty");
+        fs::write(&target, b"").unwrap();
+        let other = dir.path().join("other-file");
+        fs::write(&other, b"").unwrap();
+
+        let my_uid = unsafe { libc::getuid() };
+        let other_uid = my_uid.wrapping_add(1);
+
+        // 非數字檔名略過；他 uid 行程略過；同 uid 行程的 fd 為一般檔（非目錄 -> ProcFailed(Unknown)）。
+        fs::write(fake_proc.join("not-a-pid"), b"").unwrap();
+        fs::create_dir_all(fake_proc.join("200").join("fd")).unwrap();
+        fs::write(
+            fake_proc.join("200").join("status"),
+            format!("Uid:\t{other_uid}\t{other_uid}\t{other_uid}\t{other_uid}\n"),
+        )
+        .unwrap();
+        fs::create_dir_all(fake_proc.join("201")).unwrap();
+        fs::write(
+            fake_proc.join("201").join("status"),
+            format!("Uid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"),
+        )
+        .unwrap();
+        fs::write(fake_proc.join("201").join("fd"), b"not-a-dir").unwrap();
+
+        let scan = PosixProcScan::with_root(&fake_proc);
+        let res = scan.uart_holders_same_uid(&[target.clone(), dir.path().join("vanished")]);
+        assert_eq!(res.status(), HolderScanStatus::Unknown);
+
+        // 移除 201 後測試權限拒絕場景（非 root）：目標不可讀、fd 條目全拒（FdEntriesDenied）、混合（Permission）。
+        fs::remove_dir_all(fake_proc.join("201")).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            let locked = dir.path().join("locked");
+            fs::create_dir_all(&locked).unwrap();
+            let hidden = locked.join("secret");
+            fs::write(&hidden, b"").unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+            // 1. 目標路徑 stat 回 PermissionDenied -> TargetUnreadable(Permission)。
+            let target_perm = scan_fd(&fake_proc, &[], &[hidden.clone()]);
+            assert!(matches!(
+                target_perm.findings.first(),
+                Some(Finding::TargetUnreadable(ReadFailure::Permission))
+            ));
+
+            // 2. pid 202：fd 含一個可讀與一個 PermissionDenied -> ProcFailed(Permission)。
+            let fd202 = fake_proc.join("202").join("fd");
+            fs::create_dir_all(&fd202).unwrap();
+            symlink(&other, fd202.join("0")).unwrap();
+            symlink(&hidden, fd202.join("1")).unwrap();
+            let mixed = scan_fd(&fake_proc, &[202], &[target.clone()]);
+            assert!(matches!(
+                mixed.findings.first(),
+                Some(Finding::ProcFailed(ReadFailure::Permission))
+            ));
+
+            // 3. 目標路徑的父路徑是一般檔（ENOTDIR，非 NotFound/PermissionDenied）-> TargetUnreadable(Unknown)。
+            let notdir = scan_fd(&fake_proc, &[], &[other.join("child")]);
+            assert!(matches!(
+                notdir.findings.first(),
+                Some(Finding::TargetUnreadable(ReadFailure::Unknown))
+            ));
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}

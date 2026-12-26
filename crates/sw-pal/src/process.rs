@@ -201,3 +201,46 @@ impl HandlerSpawner for NativeHandlerSpawner {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Read};
+    use std::time::Duration;
+
+    #[test]
+    fn handler_abort_already_triggered_and_tail_reader_edge_cases() {
+        let abort = HandlerAbort::new();
+        abort.trigger();
+        assert!(abort.wait_timeout(Duration::from_secs(30)));
+
+        // 自訂 Reader 依序回傳：Interrupted、>8192 bytes（觸發迴圈內截斷）、Other 錯誤。
+        struct ScriptedReader {
+            step: usize,
+        }
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 => Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                    2 => {
+                        buf[..6000].fill(b'a');
+                        Ok(6000)
+                    }
+                    3 => {
+                        buf[..3000].fill(b'b');
+                        Ok(3000)
+                    }
+                    _ => Err(io::Error::other("read boom")),
+                }
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = spawn_tail_reader(ScriptedReader { step: 0 }, 16, tx);
+        let tail = handle.join().unwrap();
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("reader 完成時應通知 channel");
+        assert_eq!(tail, vec![b'b'; 16]);
+    }
+}

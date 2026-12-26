@@ -232,3 +232,18 @@ impl Drop for WatcherHandle {
         self.stop_and_join();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_message_handles_str_string_and_non_string_payloads() {
+        let s: Box<dyn Any + Send> = Box::new("boom-str");
+        assert_eq!(panic_message(s.as_ref()), "boom-str");
+        let owned: Box<dyn Any + Send> = Box::new(String::from("boom-string"));
+        assert_eq!(panic_message(owned.as_ref()), "boom-string");
+        let num: Box<dyn Any + Send> = Box::new(42_u32);
+        assert_eq!(panic_message(num.as_ref()), "非字串 panic payload");
+    }
+}

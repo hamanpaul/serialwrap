@@ -213,3 +213,100 @@ fn process_io_error(error: std::io::Error) -> PalError {
         posix_io_error(error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::ChildHandle;
+    use std::path::Path;
+
+    #[test]
+    fn native_process_ctl_error_paths_signal_exit_and_helpers() {
+        let ctl = NativeProcessCtl;
+
+        // 1. spawn_elevated 於 POSIX 回 Unsupported。
+        let elev = ctl
+            .spawn_elevated(Path::new("/bin/true"), &[])
+            .unwrap_err();
+        assert_eq!(elev.kind, PalErrorKind::Unsupported);
+
+        // 2. exec_or_wait：空 argv、argv 含 NUL、env 含 NUL、不存在執行檔。
+        assert_eq!(ctl.exec_or_wait(&[], &[]).os_code, Some(libc::EINVAL));
+        assert_eq!(
+            ctl.exec_or_wait(&[OsString::from("bad\0bin")], &[]).kind,
+            PalErrorKind::InvalidInput
+        );
+        assert_eq!(
+            ctl.exec_or_wait(
+                &[OsString::from("/nonexistent-sw-exec-bin")],
+                &[("KEY".into(), "val\0bad".into())],
+            )
+            .kind,
+            PalErrorKind::InvalidInput
+        );
+        assert_eq!(
+            ctl.exec_or_wait(&[OsString::from("/nonexistent-sw-exec-bin")], &[])
+                .kind,
+            PalErrorKind::NotFound
+        );
+
+        // 3. spawn_daemon 空 argv 與不存在執行檔。
+        assert_eq!(
+            ctl.spawn_daemon(&[], &[], true).unwrap_err().os_code,
+            Some(libc::EINVAL)
+        );
+        assert_eq!(
+            ctl.spawn_daemon(&["/nonexistent-sw-daemon-bin".into()], &[], false)
+                .unwrap_err()
+                .kind,
+            PalErrorKind::NotFound
+        );
+
+        // 4. call_foreground 空 argv 與被訊號終止的子行程（回傳 -signum）。
+        assert_eq!(
+            ctl.call_foreground(&[], &[]).unwrap_err().os_code,
+            Some(libc::EINVAL)
+        );
+        let sig_rc = ctl
+            .call_foreground(
+                &["/bin/sh".into(), "-c".into(), "kill -KILL $$".into()],
+                &[],
+            )
+            .expect("前景子行程遭訊號終止應回負訊號值");
+        assert_eq!(sig_rc, -i64::from(libc::SIGKILL));
+
+        // 5. poll 邊界：pid=0、pid>MAX、非子行程（ECHILD 快取 0）、訊號終止的子行程。
+        assert_eq!(ctl.poll(&ChildHandle::new(0)), None);
+        assert_eq!(ctl.poll(&ChildHandle::new(u32::MAX)), None);
+        let non_child = ChildHandle::new(1);
+        assert_eq!(ctl.poll(&non_child), Some(0));
+        assert_eq!(ctl.poll(&non_child), Some(0));
+
+        let killed = ctl
+            .spawn_daemon(
+                &["/bin/sh".into(), "-c".into(), "kill -KILL $$".into()],
+                &[],
+                false,
+            )
+            .expect("啟動會自送 SIGKILL 的子行程");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let code = loop {
+            if let Some(c) = ctl.poll(&killed) {
+                break c;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "子行程應於保護期限內結束"
+            );
+            std::thread::yield_now();
+        };
+        assert_eq!(code, -i64::from(libc::SIGKILL));
+
+        // 6. process_io_error 與 max_open_fd。
+        let inv = process_io_error(io::Error::new(io::ErrorKind::InvalidInput, "bad"));
+        assert_eq!(inv.kind, PalErrorKind::InvalidInput);
+        let eno = process_io_error(io::Error::from_raw_os_error(libc::ENOENT));
+        assert_eq!(eno.kind, PalErrorKind::NotFound);
+        assert!(max_open_fd().unwrap() > 3);
+    }
+}

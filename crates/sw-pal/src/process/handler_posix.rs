@@ -283,3 +283,115 @@ fn timed_out(
     let _ = child.wait();
     HandlerOutcome::TimedOut
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handler_posix_covers_empty_nul_path_overflow_and_sigkill_abort() {
+        let abort = HandlerAbort::new();
+
+        // 1. 空 argv 與 NUL 參數。
+        let empty = run(
+            &HandlerSpec {
+                argv: vec![],
+                env: vec![],
+                stdin: vec![],
+                timeout: Duration::from_secs(30),
+                tail_bytes: 64,
+            },
+            &abort,
+        );
+        assert!(matches!(empty, HandlerOutcome::SpawnFailed(e) if e.os_code == Some(libc::EINVAL)));
+
+        let nul = run(
+            &HandlerSpec {
+                argv: vec!["bad\0cmd".into()],
+                env: vec![],
+                stdin: vec![],
+                timeout: Duration::from_secs(30),
+                tail_bytes: 64,
+            },
+            &abort,
+        );
+        assert!(matches!(
+            nul,
+            HandlerOutcome::SpawnFailed(e) if e.kind == PalErrorKind::InvalidInput && e.py_message == "embedded null byte"
+        ));
+
+        // 2. PATH 含空目錄段與尾端斜線（ExecPlan::new），透過 PATH 找到 sh 並正常執行。
+        let ok = run(
+            &HandlerSpec {
+                argv: vec!["sh".into(), "-c".into(), "printf ok".into()],
+                env: vec![("PATH".into(), ":/bin/:/usr/bin".into())],
+                stdin: vec![],
+                timeout: Duration::from_secs(30),
+                tail_bytes: 64,
+            },
+            &abort,
+        );
+        match ok {
+            HandlerOutcome::Completed {
+                exit_code,
+                stdout_tail,
+                ..
+            } => {
+                assert_eq!(exit_code, 0);
+                assert_eq!(stdout_tail, b"ok");
+            }
+            other => panic!("預期 Completed，收到 {other:?}"),
+        }
+
+        // 3. communicate 逾時超過 INT_MAX ms 時回報 OverflowError（timeout is too large）。
+        let overflow = run(
+            &HandlerSpec {
+                argv: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+                env: vec![],
+                stdin: vec![],
+                timeout: Duration::from_secs(3_000_000),
+                tail_bytes: 64,
+            },
+            &abort,
+        );
+        assert!(matches!(
+            overflow,
+            HandlerOutcome::SpawnFailed(e) if e.kind == PalErrorKind::InvalidInput && e.py_message == "timeout is too large"
+        ));
+
+        // 4. killpg 無效 pgid 保護（0 與超界直接返回）。
+        killpg(0, libc::SIGTERM);
+        killpg(u32::MAX, libc::SIGTERM);
+
+        // 5. 透過命名管線等待子行程裝好 trap '' TERM 後才觸發 abort，確保必經 timed_out 的 SIGKILL 強制終止路徑。
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("ready.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let abort_kill = HandlerAbort::new();
+        let abort_bg = abort_kill.clone();
+        let fifo_bg = fifo.clone();
+        let signaler = std::thread::spawn(move || {
+            if std::fs::File::open(&fifo_bg).is_ok() {
+                abort_bg.trigger();
+            }
+        });
+        let script = format!("trap '' TERM; : > '{}'; exec sleep 60", fifo.display());
+        let killed = run(
+            &HandlerSpec {
+                argv: vec!["/bin/sh".into(), "-c".into(), script],
+                env: vec![],
+                stdin: vec![],
+                timeout: Duration::from_secs(30),
+                tail_bytes: 64,
+            },
+            &abort_kill,
+        );
+        // 若 spawn 失敗防呆：確保讀取執行緒不阻塞。
+        if !abort_kill.is_triggered() {
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        signaler.join().unwrap();
+        assert!(matches!(killed, HandlerOutcome::TimedOut));
+    }
+}
