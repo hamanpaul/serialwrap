@@ -291,6 +291,8 @@ fn safety_rpc(
 
 fn busy_session(value: &PyValue) -> Result<Option<PyValue>, ()> {
     let PyValue::Dict(session) = value else { return Err(()); };
+    // BC-50：最後已知狀態不能證明目前閒置；更新許可必須有 actor 的正常回覆。
+    if session.get("stale") == Some(&PyValue::Bool(true)) { return Err(()); }
     // 明確可辨識的忙碌訊號優先拒絕；其餘欄位缺漏或型別錯誤仍 fail closed。
     if session.get("foreground_busy") == Some(&PyValue::Bool(true))
         || session.get("recovering") == Some(&PyValue::Bool(true))
@@ -3008,6 +3010,9 @@ fn start_and_verify(
         Some(PyValue::List(items)) => items,
         _ => return Err(OpFailure { code: ErrorCode::InvalidResponse.as_str(), phase: "update_start_and_verify", reason: Some("state_incompatible"), message: Some("新版 daemon session.list 格式無效".into()), detail: sessions }),
     };
+    if session_list.iter().any(|item| dict_value(Some(item)).is_some_and(|session| session.get("stale") == Some(&PyValue::Bool(true)))) {
+        return Err(OpFailure { code: ErrorCode::InvalidResponse.as_str(), phase: "update_start_and_verify", reason: Some("state_incompatible"), message: Some("新版 daemon 有未回應的 session".into()), detail: sessions });
+    }
     let mut expected = Vec::<(String, bool)>::new();
     if let Some(snapshot) = daemon_snapshot {
         for old in &snapshot.sessions {

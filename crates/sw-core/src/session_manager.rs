@@ -350,6 +350,65 @@ struct Entry {
     history: Arc<Mutex<Vec<String>>>,
 }
 
+impl Entry {
+    /// BC-50：按需組列，身分取既有鏡像，非空純量取 actor 最後發布值，其餘未知值明確為 null。
+    fn stale_public(&self) -> PyDict {
+        let status = *lock(&self.actor.list_status);
+        pydict! {
+            "session_id" => self.sid.clone(),
+            "profile" => self.profile.template.profile_name.clone(),
+            "com" => self.profile.com.clone(),
+            "alias" => self.profile.alias.clone(),
+            "act_no" => self.profile.act_no.clone(),
+            "device_by_id" => self.profile.device_by_id.clone(),
+            "platform" => self.profile.template.platform.clone(),
+            "profile_source" => self.profile_source.clone(),
+            "command_capable" => self.profile.template.command_capable(),
+            "state" => status.state.as_str(),
+            "last_error" => PyValue::Null,
+            "last_error_detail" => PyValue::Null,
+            "detached_at" => PyValue::Null,
+            "last_ready_at" => PyValue::Null,
+            "vtty" => PyValue::Null,
+            "attached_real_path" => PyValue::Null,
+            "bridge_generation" => PyValue::Int(PyInt::Small(status.bridge_generation as i128)),
+            "recovering" => status.recovering,
+            "interactive_session_id" => PyValue::Null,
+            "foreground_busy" => status.foreground_busy,
+            "fg_cmd_expected_duration_s" => PyValue::Null,
+            "console_count" => PyValue::Int(PyInt::Small(status.console_count as i128)),
+            "last_state_change_at" => PyValue::Null,
+            "last_rx_at" => PyValue::Null,
+            "last_tx_at" => PyValue::Null,
+            "last_probe_at" => PyValue::Null,
+            "reprobe_attempts" => PyValue::Int(PyInt::Small(status.reprobe_attempts as i128)),
+            "next_reprobe_at" => PyValue::Null,
+            "reprobe_exhausted" => status.reprobe_exhausted,
+            "boot_quiet_remaining_s" => PyValue::Null,
+            "ready_reconfirm_pending" => status.ready_reconfirm_pending,
+            "ready_reconfirm_failed" => status.ready_reconfirm_failed,
+            "ready_reconfirm_remaining_s" => PyValue::Null,
+            "boot_evidence_wait_remaining_s" => PyValue::Null,
+            "idle_for_ms" => PyValue::Null,
+            "last_rx_age_s" => PyValue::Null,
+            "last_tx_age_s" => PyValue::Null,
+            "rx_bytes_last_10s" => PyValue::Null,
+            "rx_rate_bps" => PyValue::Null,
+            "outstanding_commands" => PyValue::Int(PyInt::Small(status.outstanding_commands as i128)),
+            "activity_classification" => status.activity_classification,
+            "released_by" => PyValue::Null,
+            "released_at" => PyValue::Null,
+            "released_reason" => PyValue::Null,
+            "capture" => PyValue::Null,
+            "drain_stalled" => status.drain_stalled,
+            "drain_timeout_epoch" => PyValue::Null,
+            "console_endpoint" => PyValue::Null,
+            "stale" => true,
+            "stale_reason" => "actor_unresponsive"
+        }
+    }
+}
+
 static NEXT_ATTACH_OP_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// Python `sw_core/session_manager.py:412-429` 的 `_AttachOp` 對照：
@@ -9609,15 +9668,65 @@ impl SessionManager {
         Ok(result)
     }
 
-    /// 依 session_id 排序的 session 公開欄位。
+    /// 依 session_id 排序；actor 失聯保留已登記的列，全部送出與回覆共用一個期限。
     pub fn list_sessions(&self) -> Vec<PyDict> {
-        let mut sids: Vec<String> = lock(&self.shared.inner).sessions.keys().cloned().collect();
-        sids.sort();
+        let deadline = Instant::now() + self.shared.query_timeout();
+        // 同一個登記快照同時保留列與 actor；查詢途中退休或移除也不得無聲少列。
+        let mut entries: Vec<_> = lock(&self.shared.inner).sessions.values()
+            .map(|entry| (entry.sid.clone(), entry.actor.clone(), entry.stale_public()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let sids: Vec<_> = entries.iter().map(|(sid, _, _)| sid.clone()).collect();
         // 計畫 C1（Q6）：一次請求只掃一次 `/proc`，全部 session 共用同一份快照。
         self.shared.send_console_scan_all(&sids);
-        sids.iter()
-            .filter_map(|sid| self.shared.session_public_scanned(sid))
-            .collect()
+        let channels: Vec<_> = entries.iter().map(|_| crossbeam_channel::bounded(1)).collect();
+        // 0＝待送，1＝待回覆，2＝完成。滿載 mailbox 也參與 Select，不阻擋其他 actor。
+        let mut states = vec![0; entries.len()];
+        while states.iter().any(|state| *state != 2) && Instant::now() < deadline {
+            let completed = {
+                let mut select = crossbeam_channel::Select::new();
+                let mut operations = Vec::new();
+                for (i, (_, actor, _)) in entries.iter().enumerate() {
+                    match states[i] {
+                        0 => { select.send(actor.control.raw()); operations.push((i, true)); }
+                        1 => { select.recv(&channels[i].1); operations.push((i, false)); }
+                        _ => {}
+                    }
+                }
+                match select.select_deadline(deadline) {
+                    Ok(operation) => {
+                        let (i, send) = operations[operation.index()];
+                        if send {
+                            let event = ControlEvent::Request { req: SessionRequest::GetState, reply: channels[i].0.clone() };
+                            let sent = operation.send(entries[i].1.control.raw(), Box::new(event)).is_ok();
+                            Some((i, if sent { 1 } else { 2 }, None))
+                        } else {
+                            let row = operation.recv(&channels[i].1).ok().and_then(Result::ok).and_then(|reply| session_of(&reply));
+                            Some((i, 2, row))
+                        }
+                    }
+                    Err(_) => None,
+                }
+            };
+            let Some((i, state, row)) = completed else { break; };
+            states[i] = state;
+            if let Some(row) = row { entries[i].2 = row; }
+        }
+        // 期限到時仍收下已排入回覆通道的正常列，不再等未回應的 actor。
+        for (i, (_, _, row)) in entries.iter_mut().enumerate() {
+            if states[i] == 1 {
+                if let Some(response) = channels[i].1.try_recv().ok().and_then(Result::ok).and_then(|reply| session_of(&reply)) {
+                    *row = response;
+                }
+            }
+        }
+        let inner = lock(&self.shared.inner);
+        entries.into_iter().map(|(sid, _, mut row)| {
+            if let Some(entry) = inner.sessions.get(&sid) {
+                row.insert("alias", PyValue::from(entry.profile.alias.clone()));
+            }
+            row
+        }).collect()
     }
 
     /// 交接專用完整 session 快照；任何 actor 查詢失敗都回傳該 session 的 COM，呼叫端必須 fail closed。
@@ -11022,6 +11131,7 @@ impl SessionManager {
             .collect();
         self.list_sessions()
             .into_iter()
+            .filter(|s| s.get("stale") != Some(&PyValue::Bool(true)))
             .filter(|s| s.get("command_capable") != Some(&PyValue::Bool(true)))
             .filter(|s| matches!(str_of(s, "state").as_deref(), Some("READY" | "ATTACHED")))
             .map(|s| {

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/rpc_schema.json",
   "title": "serialwrap RPC contract",
-  "x-catalog-revision": 24,
+  "x-catalog-revision": 25,
   "x-wire": {
     "framing": "ndjson",
     "line_strip": true,
@@ -141,6 +141,12 @@
     },
     "SessionPublic": {
       "type": "object",
+      "x-order-stale-suffix": ["stale", "stale_reason"],
+      "x-order-note": "x-order 保留正常列與 Python 基線順序；Rust session.list 未回應列在最後追加 x-order-stale-suffix，未知的可空欄位為 null。",
+      "dependentRequired": {
+        "stale": ["stale_reason"],
+        "stale_reason": ["stale"]
+      },
       "x-order": [
         "session_id",
         "profile",
@@ -514,6 +520,16 @@
             "integer",
             "null"
           ]
+        },
+        "stale": {
+          "type": "boolean",
+          "const": true,
+          "x-conditional": "僅 Rust session.list 的 actor 未回應列；正常回覆不出現"
+        },
+        "stale_reason": {
+          "type": "string",
+          "enum": ["actor_unresponsive"],
+          "x-conditional": "與 stale: true 同時出現；整列目前狀態未知，不能授權 READY 或閒置操作"
         },
         "console_endpoint": {
           "type": [

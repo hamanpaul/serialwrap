@@ -183,6 +183,12 @@ sequenceDiagram
 
 #### 5.1.1 活動欄位與「板子沒反應」的判斷
 
+Rust 0.5.3（BC-50）的 `session.list` 以 manager 登記快照決定列數，依 `session_id` 排序；actor 忙碌、失聯或回覆失敗均不得少列。全部送出與回覆共用一次五秒期限，滿載的 mailbox 不阻擋其他 session 的查詢。正常回覆內容不變；未回應列附 `stale: true`、`stale_reason: "actor_unresponsive"`，正常列省略這兩欄。
+
+未回應列以 manager 既有 profile／身分鏡像組成，`state` 與 schema 不允許空值的執行期欄位取 actor 在事件之間發布的最後已知純量。此固定大小結構不保存字串內容、capture 或完整公開字典；完整列只在這次呼叫中組成。未知且 schema 允許空值的欄位填 `null`，不能把它解讀為確定沒有錯誤、沒有 lease 或沒有活動。`transport_health` 為可省略的未知欄位，未回應列不輸出。
+
+整個 stale 列均為目前狀態未知，不得把最後已知 `READY`／`ATTACHED`／`RELEASED` 或活動分類用作操作許可。`mcu.status` 不把它列為燒錄候選，CLI 更新前的閒置檢查與新版 daemon 狀態驗證會拒絕它。`health.status.sessions` 仍計入這一列；結果擷取只用身分定位，不以 stale 狀態授權。需要完整成功快照的 `list_sessions_checked` 與交接流程維持既有的失敗時拒絕。CLI `session list` 原樣轉交 JSON；`doctor` 目前只讀健康摘要、不逐列列出 session。Python 0.4.x 的鎖內完整快照不變。
+
 `session.list`／`session.get_state` 的 session 物件帶下列活動欄位（`*_age_s` 是距今秒數、取到小數一位；從未發生為 `null`）：
 
 - `last_rx_at`／`last_rx_age_s`：最後一次從 UART 收到資料。
