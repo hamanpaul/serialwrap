@@ -410,6 +410,7 @@ pub struct FakeConsoleFactory {
     held_calls: Arc<AtomicU64>,
     /// 計畫 C1（Q7）：啟用時 `held_slave_paths` 經事件開關，`set_held` 對被監看路徑的變化送事件。
     gate: Arc<Mutex<Option<FakeGate>>>,
+    fail_tcp_binds: Arc<std::sync::atomic::AtomicUsize>,
     fail_com0com: Arc<AtomicBool>,
     com0com: Arc<Mutex<Vec<(String, FakeConsoleRef)>>>,
     /// P6 Task 9（#37）：之後幾次 `ConsoleMux::wait` 回錯誤。
@@ -420,6 +421,16 @@ impl FakeConsoleFactory {
     /// 指定 `kind` 的替身工廠。
     pub fn new(kind: ConsoleKind) -> FakeConsoleFactory {
         Self::with_flash(kind, kind == ConsoleKind::Pty)
+    }
+
+    /// SC-40 P3：按呼叫次數注入失敗，後續 bind 自動恢復。
+    pub fn fail_next_tcp_binds(&self, count: usize) {
+        self.fail_tcp_binds.store(count, Ordering::SeqCst);
+    }
+    pub fn check_tcp_bind_failure(&self) -> PalResult<()> {
+        if self.fail_tcp_binds.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            Err(PalError::plain(PalErrorKind::Io, "測試注入：socket 資源不足"))
+        } else { Ok(()) }
     }
 
     /// 明確指定 flash 能力，保留 P6 單參數建構入口與 P8 平台能力替身。
@@ -438,6 +449,7 @@ impl FakeConsoleFactory {
             held: Arc::new(Mutex::new(None)),
             held_calls: Arc::new(AtomicU64::new(0)),
             gate: Arc::new(Mutex::new(None)),
+            fail_tcp_binds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_com0com: Arc::new(AtomicBool::new(false)),
             com0com: Arc::new(Mutex::new(Vec::new())),
             mux_wait_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

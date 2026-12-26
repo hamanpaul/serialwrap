@@ -46,3 +46,33 @@ fn p1_p3_doctor_and_session_list_wire_diagnostics() {
     assert_eq!(rc, 0);
     assert_eq!(support::json(&output), support::json(response), "P3 CLI 原樣保留綁定診斷");
 }
+
+
+/// P1：合法的大寫 scheme 必須與 daemon 共用相同 RPC port 判定。
+#[test]
+fn p1_uppercase_rpc_scheme_reports_conflict() {
+    let endpoint = "TCP://127.0.0.1:48700";
+    let t = support::TestEnv::posix()
+        .with_config("socket_path: TCP://127.0.0.1:48700\nwindows: {console_ports: {COM20: 48700}}\n")
+        .with_rpc_ok(endpoint, "health.ping", r#"{"ok":true}"#)
+        .with_rpc_ok(endpoint, "session.list", r#"{"ok":true,"sessions":[]}"#);
+    let (_, output, _) = t.run(&["doctor"]);
+    assert!(output.contains("RPC"), "P1 必須指出 RPC port 衝突：{output}");
+}
+
+/// P3：release 後 bridge 欄位為 null，doctor 應取 listener 的診斷端點。
+#[test]
+fn p3_doctor_released_listener_and_failed_listener() {
+    let cfg = RuntimeConfig::from_text(Some("windows: {console_ports: {COM20: 3030}}")).unwrap();
+    let rows = [PyValue::Dict(pydict! {"com" => "COM0", "console_port_fallback" => true,
+        "console_port_error" => "Address in use", "console_endpoint" => PyValue::Null,
+        "console_port_endpoint" => "127.0.0.1:4040"})];
+    let check = console_ports_check(&cfg, None, Some(&rows)).unwrap();
+    assert!(!check.ok);
+    assert!(check.detail.contains("127.0.0.1:4040"), "{}", check.detail);
+    let rows = [PyValue::Dict(pydict! {"com" => "COM0", "console_port_fallback" => true,
+        "console_port_error" => "指定 port 失敗；隨機 port 失敗", "console_port_endpoint" => PyValue::Null})];
+    let check = console_ports_check(&cfg, None, Some(&rows)).unwrap();
+    assert!(!check.ok);
+    assert!(check.detail.contains("尚無 listener"), "{}", check.detail);
+}

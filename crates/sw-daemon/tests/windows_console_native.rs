@@ -694,3 +694,16 @@ fn cap_windows_com__serial_console_end_to_end() {
         "release 關閉 console hub 不得等待 overlapped COM write"
     );
 }
+
+
+// P4：此 helper 暫時重現原案例依端點兩次查 any 的判準，紅燈後再補強。
+fn retained_clients(rows: &[PyValue], old_id: &str, endpoint: &str) -> bool {
+    let _ = old_id;
+    let found = || rows.iter().any(|v| matches!(v, PyValue::Dict(row) if row.get("vtty").and_then(PyValue::as_str) == Some(endpoint)));
+    found() && found()
+}
+#[test]
+fn p4_single_replacement_client_cannot_prove_old_client_survives() {
+    let rows = [PyValue::Dict(sw_proto::pydict! {"client_id" => "new", "vtty" => "127.0.0.1:5020"})];
+    assert!(!retained_clients(&rows, "old", "127.0.0.1:5020"), "P4 單一新 client 不能證明舊 client 還活著");
+}

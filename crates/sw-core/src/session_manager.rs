@@ -1208,6 +1208,9 @@ struct Shared {
     /// 只供測試：在無就緒通道時以假時鐘推進清單等待。
     #[cfg(feature = "test-fakes")]
     list_wait_hook: Mutex<Option<Arc<Mutex<Box<dyn FnMut(Duration) + Send>>>>>,
+    /// 只供測試：第一個登記快照之後的單次交握。
+    #[cfg(feature = "test-fakes")]
+    list_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 只供測試（test-fakes）：覆寫傳檔 RPC 等待期限，驗證 actor timeout 後仍由操作持有 admission。
     #[cfg(feature = "test-fakes")]
     file_transfer_timeout_override: Mutex<Option<Duration>>,
@@ -9205,6 +9208,8 @@ impl SessionManager {
             #[cfg(feature = "test-fakes")]
             list_wait_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            list_snapshot_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             file_transfer_timeout_override: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             executor_unwind_hook: Mutex::new(None),
@@ -9705,6 +9710,11 @@ impl SessionManager {
                 entry.stale_public(model.materialized_release(&entry.sid), &inner.raw_devices),
             )).collect()
         };
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = lock(&self.shared.list_snapshot_hook).take();
+            if let Some(hook) = hook { hook(); }
+        }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let console_ios: HashMap<_, _> = lock(&self.shared.inner).sessions.values()
             .map(|e| (e.sid.clone(), e.io.clone())).collect();
@@ -12585,6 +12595,19 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn set_list_wait_for_test(&self, hook: Box<dyn FnMut(Duration) + Send>) {
         *lock(&self.shared.list_wait_hook) = Some(Arc::new(Mutex::new(hook)));
+    }
+
+    /// 只供測試：在清單第一份快照後執行一次操作。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_list_snapshot_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        *lock(&self.shared.list_snapshot_hook) = Some(hook);
+    }
+
+    /// 只供測試：經正式重物化流程改變 SID，保留同一個 actor 與 SessionIo。
+    #[cfg(feature = "test-fakes")]
+    pub fn rematerialize_for_test(&self, selector: &str, template: &ProfileTemplate) -> Option<String> {
+        let sid = self.resolve(selector)?;
+        self.shared.rematerialize(&sid, template, "detected", self.shared.catalog().generation, None)
     }
 
     /// 只供測試（test-fakes）：暫停下一筆 actor request，用來確定性重現 session 查詢逾時。

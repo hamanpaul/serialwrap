@@ -324,6 +324,7 @@ impl ConsoleTransportFactory for RigPtyFactory {
         Ok(pair)
     }
     fn bind_tcp_console(&self) -> PalResult<Box<dyn sw_pal::console_pty::ConsoleListener>> {
+        self.fake.check_tcp_bind_failure()?;
         if self.native_tcp {
             sw_pal::console_pty::NativeConsoleFactory::new(ConsoleKind::TcpTelnet)
                 .bind_tcp_console()
@@ -332,6 +333,7 @@ impl ConsoleTransportFactory for RigPtyFactory {
         }
     }
     fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn sw_pal::console_pty::ConsoleListener>> {
+        self.fake.check_tcp_bind_failure()?;
         assert!(self.native_tcp, "指定埠案例必須使用原生 TCP listener");
         sw_pal::console_tcp::bind_loopback_console_at(port)
     }
@@ -1082,13 +1084,22 @@ impl ServiceRig {
 
     /// SC-40：固定 TCP port；只用 FakeSerialBackend 與原生 loopback。
     pub fn with_console_ports(port: u16) -> ServiceRig {
+        Self::with_console_port_map(&[(BY_ID_A, port)], false)
+    }
+
+    /// SC-40：兩塊假板及可控 bind 失敗，不開啟真實序列埠。
+    pub fn with_console_port_map(ports: &[(&str, u16)], fail: bool) -> ServiceRig {
         let factory = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
             created: Mutex::new(Vec::new()), native_tcp: true, native_com0com: false,
             serial_console: None, opened_serial_consoles: Mutex::new(Vec::new()),
         });
         let mut options = ServiceRigBuildOptions::legacy(Some(factory), None, None, None, LoadedState::default(), None);
-        options.console_ports.ports.insert(BY_ID_A.into(), port);
+        for (by_id, port) in ports { options.console_ports.ports.insert((*by_id).into(), *port); }
+        if fail { options.console.as_ref().unwrap().fake.fail_next_tcp_binds(2); }
+        let serial = FakeSerialBackend::new();
+        for path in [REAL_A, REAL_B] { install_shell_replies(&serial.add_device(path)); }
+        options.serial_backend = Some(serial);
         Self::build_with_code_identity_and_state_fs_and_observers(
             RigSpec { yaml: format!("{TEMPLATES}targets:\n{}", target_line("COM0", BY_ID_A)),
                 devices: vec![(BY_ID_A.into(), REAL_A.into())], explicit_target_count: 1,
