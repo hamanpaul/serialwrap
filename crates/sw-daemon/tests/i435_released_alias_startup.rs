@@ -1,0 +1,256 @@
+//! issue 435：D1～D5。以正式啟動流程、真 state.json 與純記憶體 UART 驗證；不開實體裝置。
+#![cfg(feature = "test-fakes")]
+
+mod support;
+
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use support::*;
+use sw_core::session_manager::SessionManager;
+use sw_core::state_store::{load_state, serialize_state, LoadedState, ReleasedRow};
+use sw_pal::traits::{DeviceInfo, DeviceSource, PalError, PalResult};
+use sw_proto::pyjson::{loads, PyDict, PyValue};
+
+const OLD: &str = "old:COM0";
+const NEW: &str = "new:COM0";
+const REAL: &str = "/dev/sw-435-a";
+const GUARD: Duration = Duration::from_secs(30);
+
+fn row(name: &str) -> ReleasedRow {
+    ReleasedRow {
+        by_id: name.into(),
+        released_by: "agent:flash".into(),
+        released_at: "2026-12-26T00:00:00Z".into(),
+        reason: "flash".into(),
+    }
+}
+
+fn seed(env: &IsolatedEnv, name: &str) {
+    let mut state = LoadedState::default();
+    state.released.insert(OLD.into(), row(name));
+    state.bindings.insert(OLD.into(), name.into());
+    fs::write(env.state_dir.join("state.json"), serialize_state(&state)).unwrap();
+}
+
+fn board(id: &str, alias: &str, real: &str) -> (String, DeviceInfo) {
+    (id.into(), DeviceInfo { by_id: id.into(), real_path: real.into(), aliases: vec![alias.into()] })
+}
+
+/// 計數的是 DeviceSource::scan 本身；第一次可注入錯誤，其後回傳同一快照。
+struct Source {
+    devices: Vec<(String, DeviceInfo)>,
+    scans: Arc<AtomicUsize>,
+    fail_first: bool,
+}
+
+impl DeviceSource for Source {
+    fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> {
+        let n = self.scans.fetch_add(1, Ordering::SeqCst);
+        if n == 0 && self.fail_first {
+            return Err(PalError::io(5, "issue 435 掃描失敗"));
+        }
+        Ok(self.devices.clone())
+    }
+}
+
+struct Run {
+    sessions: Vec<PyDict>,
+    late_sessions: Vec<PyDict>,
+    state: LoadedState,
+    bytes: Vec<u8>,
+    scans_before_watcher: usize,
+    opens: Vec<usize>,
+    tx: Vec<usize>,
+}
+
+/// 在 WatcherStart 明確事件取樣（尚未啟動 watcher）；EndpointWritten 事件通知 client 停機。
+/// late 由測試直接送完整掃描，模擬離線或首掃失敗後才上線，不靠 sleep 猜進度。
+fn run(
+    env: &IsolatedEnv,
+    declared: &str,
+    devices: Vec<(String, DeviceInfo)>,
+    fail_first: bool,
+    late: Option<Vec<(String, DeviceInfo)>>,
+    extra_target: bool,
+) -> Run {
+    let (mut platform, handles) = in_process_platform_with_handles(&env.vars, devices.clone(), Fixture::None);
+    let extra = if extra_target {
+        format!("  - {{com: COM1, profile: new, alias: second, device_by_id: {}}}\n", devices[0].0)
+    } else { String::new() };
+    fs::write(env.profile_dir.join("inproc.yaml"), format!(
+        "profiles:\n  old:\n    platform: passthrough\n  new:\n    platform: passthrough\ntargets:\n  - {{com: COM0, profile: new, alias: lab, device_by_id: {declared}}}\n{extra}"
+    )).unwrap();
+    let scans = Arc::new(AtomicUsize::new(0));
+    let count = scans.clone();
+    platform.devices = Box::new(move |_| Box::new(Source {
+        devices: devices.clone(), scans: count.clone(), fail_first,
+    }));
+    let manager: Arc<Mutex<Option<Arc<SessionManager>>>> = Arc::new(Mutex::new(None));
+    let slot = manager.clone();
+    let observed = Arc::new(Mutex::new((Vec::new(), Vec::new(), 0)));
+    let observed_hook = observed.clone();
+    let scans_hook = scans.clone();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let socket = env.socket.clone();
+    let client = std::thread::spawn(move || {
+        if ready_rx.recv_timeout(GUARD).is_ok() { rpc_once(&socket, STOP); }
+    });
+    let code = run_with_hooks(vec!["serialwrapd".into()], platform, DaemonHooks {
+        on_manager: Some(Box::new(move |m| { *slot.lock().unwrap() = Some(m); })),
+        trace: Some(Box::new(move |event| {
+            if event == TraceEvent::WatcherStart {
+                let m = manager.lock().unwrap().as_ref().unwrap().clone();
+                let mut result = observed_hook.lock().unwrap();
+                result.0 = m.list_sessions();
+                result.2 = scans_hook.load(Ordering::SeqCst);
+                if let Some(snapshot) = &late {
+                    m.update_devices(snapshot);
+                    m.bootstrap_attach();
+                    result.1 = m.list_sessions();
+                }
+            }
+            if event == TraceEvent::EndpointWritten { ready_tx.send(()).unwrap(); }
+        })),
+        ..DaemonHooks::default()
+    });
+    client.join().unwrap();
+    assert_eq!(code, 0, "隔離 daemon 必須正常結束");
+    let (sessions, late_sessions, scans_before_watcher) = observed.lock().unwrap().clone();
+    let bytes = fs::read(env.state_dir.join("state.json")).unwrap();
+    let (state, _) = load_state(&env.state_dir.join("state.json"), &*sw_pal::native().fs).unwrap();
+    Run { sessions, late_sessions, state, bytes, scans_before_watcher,
+        opens: handles.devices.iter().map(|d| d.open_attempts()).collect(),
+        tx: handles.devices.iter().map(|d| d.tx_len()).collect() }
+}
+
+fn state_of(rows: &[PyDict], sid: &str) -> Option<String> {
+    rows.iter().find(|r| r.get("session_id").and_then(PyValue::as_str) == Some(sid))
+        .and_then(|r| r.get("state")).and_then(PyValue::as_str).map(str::to_string)
+}
+
+fn assert_moved(r: &Run, name: &str) {
+    assert_eq!(state_of(&r.sessions, NEW).as_deref(), Some("RELEASED"), "{:?}", r.sessions);
+    assert_eq!(state_of(&r.sessions, OLD), None, "舊 session 不得重建");
+    assert_eq!(r.sessions.len(), 1, "同板只有一個 session");
+    assert_eq!(r.state.released.get(NEW), Some(&row(name)), "保留原始 released 欄位與路徑");
+    assert!(!r.state.released.contains_key(OLD));
+    assert!(!r.state.bindings.contains_key(OLD));
+    assert!(r.opens.iter().all(|n| *n == 0), "RELEASED 不得開埠：{:?}", r.opens);
+    assert!(r.tx.iter().all(|n| *n == 0), "RELEASED 零 TX");
+}
+
+/// D1：by-id↔by-path、by-id↔實體路徑、by-path↔實體路徑，三組含反向。
+#[test]
+fn d1_all_six_alias_directions_keep_released_without_open() {
+    for (a, b) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
+        let env = isolated_env();
+        let id = env.by_id_dir.join("usb-A").display().to_string();
+        let path = env.by_path_dir.join("port-A").display().to_string();
+        let names = [id.as_str(), path.as_str(), REAL];
+        seed(&env, names[a]);
+        let r = run(&env, names[b], vec![board(&id, &path, REAL)], false, None, false);
+        assert_moved(&r, names[a]);
+        let wal = fs::read_to_string(env.wal_dir.join("raw.wal.ndjson")).unwrap();
+        let metas: Vec<_> = wal.lines().map(|s| loads(s).unwrap())
+            .filter(|r| r["meta"]["event"] == "released_row_migrated").collect();
+        assert_eq!(metas.len(), 1, "同字串搬移的既有 META 只記一次");
+        assert_eq!(metas[0]["meta"]["from_session_id"], OLD);
+        assert_eq!(metas[0]["meta"]["to_session_id"], NEW);
+        assert_eq!(metas[0]["meta"]["action"], "moved");
+    }
+}
+
+/// D2：離線或初次掃描失敗時不猜測；之後上線仍保留舊 RELEASED、不得自動開埠。
+#[test]
+fn d2_offline_or_failed_scan_never_migrates_on_later_online() {
+    for failed in [false, true] {
+        let env = isolated_env();
+        let id = env.by_id_dir.join("usb-A").display().to_string();
+        let path = env.by_path_dir.join("port-A").display().to_string();
+        seed(&env, &id);
+        let online = vec![board(&id, &path, REAL)];
+        let initial = if failed { online.clone() } else { Vec::new() };
+        let r = run(&env, &path, initial, failed, Some(online), false);
+        assert_eq!(state_of(&r.sessions, OLD).as_deref(), Some("RELEASED"));
+        assert_eq!(state_of(&r.late_sessions, OLD).as_deref(), Some("RELEASED"));
+        assert_eq!(state_of(&r.late_sessions, NEW).as_deref(), Some("DETACHED"));
+        assert!(r.state.released.contains_key(OLD));
+        assert!(!r.state.released.contains_key(NEW));
+        assert!(r.opens.iter().all(|n| *n == 0));
+        assert!(r.tx.iter().all(|n| *n == 0));
+    }
+}
+
+/// D3：另一塊板的名稱不得用來搬移。
+#[test]
+fn d3_different_boards_are_not_equivalent() {
+    let env = isolated_env();
+    let id = env.by_id_dir.join("usb-A").display().to_string();
+    let path = env.by_path_dir.join("port-B").display().to_string();
+    seed(&env, &id);
+    let r = run(&env, &path, vec![board(&id, "a", REAL), board("other", &path, "/dev/sw-435-b")], false, None, false);
+    assert_eq!(state_of(&r.sessions, OLD).as_deref(), Some("RELEASED"));
+    assert!(r.state.released.contains_key(OLD));
+    assert!(!r.state.released.contains_key(NEW));
+    assert_eq!(r.opens[0], 0);
+}
+
+/// D3：舊列或 target 名稱出現在多塊板的掃描集合時均不得搬移。
+#[test]
+fn d3_ambiguous_name_on_either_side_is_not_equivalent() {
+    for ambiguous_old in [false, true] {
+        let env = isolated_env();
+        let id = env.by_id_dir.join("usb-A").display().to_string();
+        let path = env.by_path_dir.join("port-A").display().to_string();
+        seed(&env, &id);
+        let shared = if ambiguous_old { &id } else { &path };
+        let r = run(&env, &path, vec![board(&id, &path, REAL), board("other", shared, "/dev/sw-435-b")], false, None, false);
+        assert_eq!(state_of(&r.sessions, OLD).as_deref(), Some("RELEASED"));
+        assert!(r.state.released.contains_key(OLD));
+        assert!(!r.state.released.contains_key(NEW));
+    }
+}
+
+/// D4：同一份磁碟 state.json 接續三次完整重啟，位元組、歸屬與 RELEASED 保護不變。
+#[test]
+fn d4_real_state_file_survives_three_restarts_unchanged() {
+    let env = isolated_env();
+    let id = env.by_id_dir.join("usb-A").display().to_string();
+    let path = env.by_path_dir.join("port-A").display().to_string();
+    seed(&env, &id);
+    let first = run(&env, &path, vec![board(&id, &path, REAL)], false, None, false);
+    assert_moved(&first, &id);
+    for _ in 0..3 {
+        let r = run(&env, &path, vec![board(&id, &path, REAL)], false, None, false);
+        assert_moved(&r, &id);
+        assert_eq!(r.bytes, first.bytes, "重啟不改 state.json 的格式或內容");
+    }
+}
+
+/// D5：搬移與 rank／update 共用既有首次 scan；watcher 啟動前恰好掃一次。
+#[test]
+fn d5_migration_uses_exactly_one_startup_scan() {
+    let env = isolated_env();
+    let id = env.by_id_dir.join("usb-A").display().to_string();
+    let path = env.by_path_dir.join("port-A").display().to_string();
+    seed(&env, &id);
+    let r = run(&env, &path, vec![board(&id, &path, REAL)], false, None, false);
+    assert_eq!(r.scans_before_watcher, 1);
+    assert_moved(&r, &id);
+}
+
+/// D3／Y11：兩個 target 以不同別名宣告同板時，不自行選一個接手。
+#[test]
+fn d3_two_yaml_declarers_do_not_take_over_old_row() {
+    let env = isolated_env();
+    let id = env.by_id_dir.join("usb-A").display().to_string();
+    let path = env.by_path_dir.join("port-A").display().to_string();
+    seed(&env, &id);
+    let r = run(&env, &path, vec![board(&id, &path, REAL)], false, None, true);
+    assert!(r.state.released.contains_key(OLD));
+    assert!(!r.state.released.contains_key(NEW));
+    assert!(r.opens.iter().all(|n| *n == 0));
+}
