@@ -76,6 +76,9 @@ loads = [
     "'\\'", '"x\\u0041"', "a: x\x01", "a: x\u007f", "a: x\ufffe",
     '"a\x85b"', '"a\\Nb"', "a: first\x85b: second\n",
     "{<<: !!str {a: b}}", "{<<: [!!str {a: b}]}",
+    # CR 與 NEL 各自是換行，只有原始 CRLF 合併為一次。
+    "x: |\n  a\r\x85  b\n", "x: |\n  a\r\n  b\n",
+    "x: |\n  a\x85\r  b\n", "x: |\n  a\r\r\x85  b\n",
 ]
 for text in loads:
     try:
@@ -162,6 +165,7 @@ patterns = [
     "(?<=(?i:ab))x", "(?P<bad\\\\name>a)", "(?P<bad\nname>a)",
     "(?P<bad\rname>a)", "(?P<bad\x01name>a)", "(?P<bad'\"name>a)",
     "(?P<bad\x85name>a)",
+    "(?P=", "(?(", "(?()a)", "(?P=)",
 ]
 for pattern in patterns:
     try:

@@ -774,6 +774,82 @@
     }
   },
   {
+    "op": "yaml_load",
+    "input": "x: |\n  a\r\u0085  b\n",
+    "expected": {
+      "t": "map",
+      "v": [
+        [
+          {
+            "t": "str",
+            "v": "x"
+          },
+          {
+            "t": "str",
+            "v": "a\n\nb\n"
+          }
+        ]
+      ]
+    }
+  },
+  {
+    "op": "yaml_load",
+    "input": "x: |\n  a\r\n  b\n",
+    "expected": {
+      "t": "map",
+      "v": [
+        [
+          {
+            "t": "str",
+            "v": "x"
+          },
+          {
+            "t": "str",
+            "v": "a\nb\n"
+          }
+        ]
+      ]
+    }
+  },
+  {
+    "op": "yaml_load",
+    "input": "x: |\n  a\u0085\r  b\n",
+    "expected": {
+      "t": "map",
+      "v": [
+        [
+          {
+            "t": "str",
+            "v": "x"
+          },
+          {
+            "t": "str",
+            "v": "a\n\nb\n"
+          }
+        ]
+      ]
+    }
+  },
+  {
+    "op": "yaml_load",
+    "input": "x: |\n  a\r\r\u0085  b\n",
+    "expected": {
+      "t": "map",
+      "v": [
+        [
+          {
+            "t": "str",
+            "v": "x"
+          },
+          {
+            "t": "str",
+            "v": "a\n\n\nb\n"
+          }
+        ]
+      ]
+    }
+  },
+  {
     "op": "yaml_dump",
     "input": "{'': {a: 1, b: 2}}",
     "expected": "? ''\n: a: 1\n  b: 2\n",
@@ -6176,6 +6252,26 @@
     "op": "regex_error",
     "input": "(?P<bad\u0085name>a)",
     "expected": "bad character in group name 'bad\\x85name' at position 4"
+  },
+  {
+    "op": "regex_error",
+    "input": "(?P=",
+    "expected": "missing group name at position 4"
+  },
+  {
+    "op": "regex_error",
+    "input": "(?(",
+    "expected": "missing group name at position 3"
+  },
+  {
+    "op": "regex_error",
+    "input": "(?()a)",
+    "expected": "missing group name at position 3"
+  },
+  {
+    "op": "regex_error",
+    "input": "(?P=)",
+    "expected": "missing group name at position 4"
   },
   {
     "op": "endpoint",
