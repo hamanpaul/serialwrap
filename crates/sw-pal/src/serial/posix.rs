@@ -2178,4 +2178,306 @@ mod tests {
             "Reject 時不得進 termios"
         );
     }
+
+    fn default_serial_cfg() -> SerialConfig {
+        raw_cfg(8, Parity::None, 1, FlowControl::None, false)
+    }
+
+    #[test]
+    fn mapped_speeds_and_open_errors_and_cleanup_warnings_match_contract() {
+        for (baud, expected) in [
+            (9600, libc::B9600),
+            (19200, libc::B19200),
+            (38400, libc::B38400),
+            (57600, libc::B57600),
+            (115200, libc::B115200),
+            (230400, libc::B230400),
+            (460800, libc::B460800),
+            (921600, libc::B921600),
+            (12345, libc::B115200),
+        ] {
+            assert_eq!(speed_for_baud(baud), expected, "baud={baud}");
+        }
+
+        // open_exclusive 拒絕含 NUL 路徑。
+        let backend = PosixSerialBackend::new();
+        let err = backend
+            .open_exclusive(&DevicePath("/dev/bad\0tty".into()), &default_serial_cfg())
+            .err()
+            .expect("含 NUL 應回錯誤");
+        assert!(matches!(err, OpenError::Other(e) if e.kind == PalErrorKind::InvalidInput));
+
+        // open_sequence：flock 回非 EAGAIN／EACCES（例如 EBADF）→ OpenError::Other 且關閉 fd。
+        let mut ops = RecOpen {
+            flock_err: Some(libc::EBADF),
+            ..RecOpen::default()
+        };
+        assert!(matches!(
+            open_sequence(&mut ops, "/dev/pts/9"),
+            Err(OpenError::Other(e)) if e.os_code == Some(libc::EBADF)
+        ));
+        assert_eq!(ops.ops, vec![OpenOp::Open, OpenOp::Flock, OpenOp::CloseFd]);
+
+        // cleanup_open_failure：nxcl 非 hangup 錯誤記 WARNING，hangup 錯誤靜默。
+        struct CleanupOps {
+            nxcl_err: Option<i32>,
+            closed: bool,
+            warns: Vec<String>,
+        }
+        impl TtyOpenOps for CleanupOps {
+            fn open(&mut self) -> Result<(), i32> { Ok(()) }
+            fn flock(&mut self) -> Result<(), i32> { Ok(()) }
+            fn excl(&mut self) -> Result<(), i32> { Ok(()) }
+            fn probe_holders(&mut self) -> HolderReport {
+                HolderReport { pids: vec![], holder_unknown: false, status: HolderScanStatus::Ok }
+            }
+            fn termios(&mut self) -> Result<(), i32> { Ok(()) }
+            fn nxcl(&mut self) -> Result<(), i32> {
+                match self.nxcl_err { Some(c) => Err(c), None => Ok(()) }
+            }
+            fn close_fd(&mut self) -> Result<(), i32> { self.closed = true; Ok(()) }
+            fn warn(&mut self, line: &str) { self.warns.push(line.to_string()); }
+        }
+        let mut c1 = CleanupOps { nxcl_err: Some(libc::EINVAL), closed: false, warns: vec![] };
+        cleanup_open_failure(&mut c1, "/dev/pts/9");
+        assert!(c1.closed && c1.warns.len() == 1 && c1.warns[0].contains("TIOCNXCL failed"));
+        let mut c2 = CleanupOps { nxcl_err: Some(libc::EIO), closed: false, warns: vec![] };
+        cleanup_open_failure(&mut c2, "/dev/pts/9");
+        assert!(c2.closed && c2.warns.is_empty());
+
+        // close_raw(-1)、apply_termios 與 is_pty_slave_fd 對 pipe 回錯誤／false、classify_read_result 邊界。
+        assert_eq!(close_raw(-1), Err(libc::EBADF));
+        let mut pfd = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let rfd = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wfd = unsafe { OwnedFd::from_raw_fd(pfd[1]) };
+        assert_eq!(apply_termios(rfd.as_raw_fd(), &default_serial_cfg()), Err(libc::ENOTTY));
+        assert!(!is_pty_slave_fd(rfd.as_raw_fd()));
+        assert_eq!(classify_read_result(0, None, false).unwrap(), Some(ReadOutcome::Eof));
+        assert_eq!(classify_read_result(-1, Some(libc::EAGAIN), false).unwrap(), None);
+        drop((rfd, wfd));
+    }
+
+    #[test]
+    fn posix_open_ops_drop_nxcl_and_close_partial_open_release_fds() {
+        let pair = crate::console_pty::posix::create_pty().expect("建立自用 PTY");
+        let cfg = default_serial_cfg();
+        let excl = PosixUartExclusive;
+
+        // PosixOpenOps::drop（已 excl_armed）：自動 TIOCNXCL + flock unlock + close。
+        let c_path = CString::new(pair.slave_path.as_bytes()).unwrap();
+        let mut ops = PosixOpenOps::new(c_path.clone(), pair.slave_path.clone(), &cfg, &excl, None);
+        ops.open().unwrap();
+        ops.flock().unwrap();
+        ops.excl().unwrap();
+        assert!(ops.fd().is_ok());
+        drop(ops);
+
+        // drop 應已釋放 flock 與 TIOCEXCL，立即再次開埠並獨占必須成功（避免多執行緒下檢查舊 fd 號碼造成重用競態）。
+        let mut ops2 = PosixOpenOps::new(c_path, pair.slave_path.clone(), &cfg, &excl, None);
+        assert_eq!(ops2.close_fd(), Ok(()));
+        ops2.open().unwrap();
+        ops2.flock().unwrap();
+        ops2.excl().unwrap();
+        ops2.nxcl().unwrap();
+        ops2.close_fd().unwrap();
+
+        let assert_pipe_reader_closed = |write_fd: libc::c_int| {
+            let mut p = libc::pollfd {
+                fd: write_fd,
+                events: 0,
+                revents: 0,
+            };
+            assert_eq!(unsafe { libc::poll(&mut p, 1, 0) }, 1);
+            assert_ne!(
+                p.revents & libc::POLLERR,
+                0,
+                "管線讀端關閉後，寫端 poll 應回報 POLLERR"
+            );
+        };
+
+        let mut pfd = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        let keep_w = unsafe { OwnedFd::from_raw_fd(pfd[1]) };
+        let mut pipe_ops = PosixOpenOps::new(CString::new("/pipe").unwrap(), "/pipe".into(), &cfg, &excl, None);
+        pipe_ops.fd = Some(pfd[0]);
+        pipe_ops.excl_armed = true;
+        assert_eq!(pipe_ops.nxcl(), Err(libc::ENOTTY));
+        // excl_armed 仍為 true → drop 執行 TIOCNXCL(ENOTTY) 記警告並關閉 fd。
+        drop(pipe_ops);
+        assert_pipe_reader_closed(keep_w.as_raw_fd());
+
+        // close_partial_open 關閉 fd 與 wake channel 並清除 holder_unknown。
+        let mut pfd2 = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pfd2.as_mut_ptr()) }, 0);
+        let keep_w2 = unsafe { OwnedFd::from_raw_fd(pfd2[1]) };
+        crate::serial::set_holder_unknown(&pair.slave_path, true);
+        let wake_r = WakeChannel::new().unwrap();
+        close_partial_open(pfd2[0], pair.slave_path.clone(), Some(wake_r), None);
+        assert_pipe_reader_closed(keep_w2.as_raw_fd());
+        assert!(!crate::serial::unknown_holder_devices().contains(&pair.slave_path));
+    }
+
+    #[test]
+    fn posix_serial_handle_line_control_reader_writer_and_wake_paths() {
+        use crate::traits::{AlwaysOpen, CancelToken, SubmitGate, SubmitRevoked, SubmitStep};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1) signal_fd / drain_fd：-1 無操作、eventfd 與 pipe 雙模式皆驗證可讀與讀乾狀態。
+        let fd_readable = |fd: RawFd| -> bool {
+            let mut p = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut p, 1, 0) > 0 && (p.revents & libc::POLLIN) != 0 }
+        };
+        signal_fd(-1, true);
+        let ev = WakeChannel::new().unwrap();
+        assert!(!fd_readable(ev.read_fd));
+        signal_fd(ev.write_fd, true);
+        assert!(fd_readable(ev.read_fd), "signal_fd(eventfd) 應使 read_fd 可讀");
+        drain_fd(ev.read_fd, true);
+        assert!(!fd_readable(ev.read_fd), "drain_fd(eventfd) 應讀乾 read_fd");
+
+        let mut pfd = [-1; 2];
+        assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
+        for fd in pfd {
+            let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) };
+        }
+        let rpipe = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
+        let wpipe = unsafe { OwnedFd::from_raw_fd(pfd[1]) };
+        assert!(!fd_readable(rpipe.as_raw_fd()));
+        signal_fd(wpipe.as_raw_fd(), false);
+        assert!(fd_readable(rpipe.as_raw_fd()), "signal_fd(pipe) 應寫入可讀訊號");
+        drain_fd(rpipe.as_raw_fd(), false);
+        assert!(!fd_readable(rpipe.as_raw_fd()), "drain_fd(pipe) 應讀乾管線");
+
+        // poll_out_or_wake：可寫 pipe → Ok；已滿 pipe + 預先喚醒 → Ok 且消耗 wake fd；未開啟的正數 fd → POLLNVAL → Err(EIO)。
+        poll_out_or_wake(wpipe.as_raw_fd(), ev.read_fd, true).unwrap();
+        let chunk = [b'x'; 4096];
+        while unsafe { libc::write(wpipe.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) } > 0 {}
+        signal_fd(ev.write_fd, true);
+        assert!(fd_readable(ev.read_fd));
+        poll_out_or_wake(wpipe.as_raw_fd(), ev.read_fd, true).unwrap();
+        assert!(!fd_readable(ev.read_fd), "poll_out_or_wake 喚醒後應讀乾 wake fd");
+        drop(wpipe);
+        drop(rpipe);
+        // 非負未開啟 fd：poll 立即回 POLLNVAL，無跨執行緒 fd 重用風險。
+        assert_eq!(poll_out_or_wake(999_999, ev.read_fd, true).unwrap_err().os_code, Some(libc::EIO));
+
+        // 2) 真實自建 PTY：PosixSerialBackend::open_exclusive → is_alive → set_baud → mirror_termios_from → split → configure → read/write_gated → close。
+        let mut pty_dut = crate::console_pty::posix::create_pty().expect("建立 DUT PTY");
+        let pty_console = crate::console_pty::posix::create_pty().expect("建立 console PTY");
+        let backend = PosixSerialBackend::new();
+        let handle = backend
+            .open_exclusive(&DevicePath(pty_dut.slave_path.clone()), &default_serial_cfg())
+            .expect("開啟自建 PTY slave");
+        // 透過已開啟的 PTY master fd 讀取同一 tty 的 termios（不受 slave TIOCEXCL 阻擋），驗證各項設定實質生效。
+        let crate::console_mux::MuxHandleInner::Posix(dut_master_fd) = pty_dut.master.mux_handle().0
+        else {
+            panic!("POSIX PTY master 應回傳 Posix MuxHandle");
+        };
+        let read_termios = || -> libc::termios {
+            let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(dut_master_fd, &mut tio) }, 0);
+            tio
+        };
+
+        assert!(handle.is_alive());
+        handle.set_baud(57600).unwrap();
+        let tio_57600 = read_termios();
+        assert_eq!(unsafe { libc::cfgetispeed(&tio_57600) }, libc::B57600);
+        assert_eq!(unsafe { libc::cfgetospeed(&tio_57600) }, libc::B57600);
+        let line_ctl = handle.line_control();
+        line_ctl
+            .mirror_termios_from(&pty_console.slave_ref, Some(38400))
+            .unwrap();
+        let tio_38400 = read_termios();
+        assert_eq!(unsafe { libc::cfgetispeed(&tio_38400) }, libc::B38400);
+        assert_eq!(unsafe { libc::cfgetospeed(&tio_38400) }, libc::B38400);
+
+        let (mut reader, mut writer, waker, close_token) = handle.split();
+        assert!(close_token.is_alive());
+        let mut cfg7 = default_serial_cfg();
+        cfg7.baud = 19200;
+        cfg7.data_bits = 7;
+        cfg7.parity = Parity::Even;
+        close_token.configure(&cfg7).unwrap();
+        let tio_cfg7 = read_termios();
+        // Linux PTY 驅動會將 CSIZE/PARENB 強制維持 CS8，速率與 raw 旗標（iflag/oflag/lflag=0）則如實反映。
+        assert_eq!(unsafe { libc::cfgetispeed(&tio_cfg7) }, libc::B19200);
+        assert_eq!(unsafe { libc::cfgetospeed(&tio_cfg7) }, libc::B19200);
+        assert_eq!(tio_cfg7.c_iflag, 0);
+        assert_eq!(tio_cfg7.c_oflag, 0);
+        assert_eq!(tio_cfg7.c_lflag, 0);
+
+        // PosixSerialReader::read：空 buf、TimedOut、Data、Woken。
+        let mut empty = [];
+        assert_eq!(reader.read(&mut empty, Some(Duration::ZERO)).unwrap(), ReadOutcome::Data(0));
+        let mut buf = [0u8; 32];
+        assert_eq!(reader.read(&mut buf, Some(Duration::ZERO)).unwrap(), ReadOutcome::TimedOut);
+        assert_eq!(pty_dut.master.try_write(b"hi").unwrap(), 2);
+        assert_eq!(reader.read(&mut buf, Some(Duration::from_secs(30))).unwrap(), ReadOutcome::Data(2));
+        assert_eq!(&buf[..2], b"hi");
+        waker.wake();
+        assert_eq!(reader.read(&mut buf, Some(Duration::from_secs(30))).unwrap(), ReadOutcome::Woken);
+
+        // PosixSerialWriter::write_gated：已取消、送出前撤銷、部分後撤銷、Accepted(0)、Failed、正常寫出。
+        let cancelled = CancelToken::new(Arc::clone(&waker));
+        cancelled.cancel();
+        let r = writer.write_gated(b"abc", &cancelled, &AlwaysOpen);
+        assert_eq!(r.outcome, TxOutcome::Completed(0));
+        assert_eq!(r.error.as_ref().unwrap().kind, PalErrorKind::Cancelled);
+
+        struct ScriptGate {
+            step: AtomicUsize,
+            mode: &'static str,
+        }
+        impl SubmitGate for ScriptGate {
+            fn submit(&self, os_submit: &mut dyn FnMut() -> SubmitStep) -> Result<SubmitStep, SubmitRevoked> {
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                match self.mode {
+                    "revoke0" => Err(SubmitRevoked),
+                    "revoke_after_one" => if n == 0 { Ok(SubmitStep::Accepted(1)) } else { Err(SubmitRevoked) },
+                    "zero" => Ok(SubmitStep::Accepted(0)),
+                    "fail" => Ok(SubmitStep::Failed(PalError::from_errno(libc::EIO))),
+                    _ => Ok(os_submit()),
+                }
+            }
+        }
+        let open_cancel = CancelToken::new(Arc::clone(&waker));
+        let r = writer.write_gated(b"abc", &open_cancel, &ScriptGate { step: AtomicUsize::new(0), mode: "revoke0" });
+        assert_eq!(r.outcome, TxOutcome::NotSubmitted);
+        assert!(r.error.is_none());
+
+        let r = writer.write_gated(b"abc", &open_cancel, &ScriptGate { step: AtomicUsize::new(0), mode: "revoke_after_one" });
+        assert_eq!(r.outcome, TxOutcome::Completed(1));
+        assert_eq!(r.error.as_ref().unwrap().kind, PalErrorKind::Cancelled);
+
+        let r = writer.write_gated(b"abc", &open_cancel, &ScriptGate { step: AtomicUsize::new(0), mode: "zero" });
+        assert_eq!(r.outcome, TxOutcome::Completed(0));
+        assert_eq!(r.error.as_ref().unwrap().kind, PalErrorKind::Io);
+
+        let r = writer.write_gated(b"abc", &open_cancel, &ScriptGate { step: AtomicUsize::new(0), mode: "fail" });
+        assert_eq!(r.outcome, TxOutcome::Completed(0));
+        assert_eq!(r.error.as_ref().unwrap().os_code, Some(libc::EIO));
+
+        let r = writer.write_gated(b"ping", &open_cancel, &AlwaysOpen);
+        assert_eq!(r.outcome, TxOutcome::Completed(4));
+        assert!(r.error.is_none());
+        let mut rx = [0u8; 16];
+        let got = pty_dut.master.read(&mut rx, Some(Duration::from_secs(30))).unwrap();
+        assert_eq!(got, ReadOutcome::Data(4));
+        assert_eq!(&rx[..4], b"ping");
+
+        // close 後 line_control 回 EBADF、收據確認已釋放獨占鎖。
+        let receipt = close_token.close(reader, writer);
+        assert!(receipt.closed);
+        assert!(receipt.excl_cleared);
+        assert!(receipt.error.is_none());
+        assert_eq!(line_ctl.set_baud(115200).unwrap_err().os_code, Some(libc::EBADF));
+        drop((pty_dut, pty_console));
+    }
 }

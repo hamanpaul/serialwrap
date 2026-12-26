@@ -231,3 +231,45 @@ pub fn map_overlapped_write_completion(
     }
     map_overlapped_completion(get_result_ok, transferred as u32, win32)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::{FlowControl, Parity};
+
+    #[test]
+    fn dcb_model_and_overlapped_write_edge_cases_work() {
+        let odd_rts = dcb_model(&SerialConfig {
+            baud: 9600,
+            data_bits: 7,
+            parity: Parity::Odd,
+            stop_bits: 2,
+            flow: FlowControl::RtsCts,
+            xonxoff: true,
+        });
+        assert_eq!(odd_rts.parity, 1);
+        assert_eq!(odd_rts.byte_size, 7);
+        assert_eq!(odd_rts.stop_bits, 2);
+        assert_eq!(odd_rts.rts_control, 2);
+        assert!(odd_rts.f_outx_cts_flow);
+        assert!(odd_rts.f_outx && odd_rts.f_inx);
+
+        let even = dcb_model(&SerialConfig {
+            baud: 115200,
+            data_bits: 8,
+            parity: Parity::Even,
+            stop_bits: 1,
+            flow: FlowControl::None,
+            xonxoff: false,
+        });
+        assert_eq!(even.parity, 2);
+        assert_eq!(even.rts_control, 1);
+        assert!(!even.f_outx_cts_flow);
+
+        // transferred > requested 視為異常短寫／不明結果。
+        assert_eq!(
+            map_overlapped_write_completion(true, 12, 8, 0, false),
+            (TxOutcome::Unknown { confirmed: 0 }, Some(PalErrorKind::Io))
+        );
+    }
+}

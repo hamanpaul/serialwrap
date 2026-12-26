@@ -116,3 +116,23 @@ pub fn exclude_bluetooth(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::PalErrorKind;
+
+    #[test]
+    fn registry_view_default_path_methods_return_unsupported() {
+        let view = NullRegistryView;
+        assert_eq!(view.user_path().unwrap_err().kind, PalErrorKind::Unsupported);
+        assert_eq!(
+            view.set_user_path(None).unwrap_err().kind,
+            PalErrorKind::Unsupported
+        );
+        assert_eq!(
+            view.broadcast_environment_change().unwrap_err().kind,
+            PalErrorKind::Unsupported
+        );
+    }
+}

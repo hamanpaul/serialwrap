@@ -44,3 +44,20 @@ impl Clock for NativeClock {
         std::thread::sleep(duration);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_clock_reports_monotonic_wall_and_valid_utc_offset() {
+        let clock = NativeClock;
+        assert!(clock.wall_unix_us() > 0);
+        let offset = clock.local_utc_offset_s();
+        assert!((-50400..=50400).contains(&offset));
+        let t1 = clock.mono_ns();
+        clock.sleep(Duration::ZERO);
+        let t2 = clock.mono_ns();
+        assert!(t2 >= t1);
+    }
+}

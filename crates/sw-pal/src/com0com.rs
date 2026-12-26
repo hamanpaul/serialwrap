@@ -328,4 +328,77 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn install_remove_list_and_parse_edge_cases_work() {
+        let setupc = std::path::Path::new("/opt/com0com/setupc.exe");
+
+        // 無效埠名與大小寫相同的兩端點皆應回 InvalidInput。
+        assert_eq!(
+            super::install_pair(setupc, "BAD", "COM21").unwrap_err().kind,
+            PalErrorKind::InvalidInput
+        );
+        assert_eq!(
+            super::install_pair(setupc, "COM20", "COM").unwrap_err().kind,
+            PalErrorKind::InvalidInput
+        );
+        assert_eq!(
+            super::install_pair(setupc, "COM20", "com20").unwrap_err().kind,
+            PalErrorKind::InvalidInput
+        );
+
+        // Unix 平台不支援 setupc：install/remove/list 皆回 Unsupported。
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                super::install_pair(setupc, "COM20", "COM21").unwrap_err().kind,
+                PalErrorKind::Unsupported
+            );
+            assert_eq!(
+                super::remove_pair(setupc, 0).unwrap_err().kind,
+                PalErrorKind::Unsupported
+            );
+            assert_eq!(
+                super::list_pairs(setupc).unwrap_err().kind,
+                PalErrorKind::Unsupported
+            );
+        }
+
+        // parse_pairs 忽略無空白、非 CNCA/B、無 PortName= 行。
+        let parsed = parse_pairs(
+            "SINGLETOKEN\nOTHER0 PortName=COM20\nCNCA0 FlagOnly=1\nCNCA1 PortName=COM20\nCNCB1 PortName=COM21\n",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].index, 1);
+
+        // list_pairs_from_registry 忽略非 CNCA/B、非數字索引、缺 PortName 鍵。
+        struct SparseRegistry;
+        impl RegistryView for SparseRegistry {
+            fn enum_values(&self, _key: &str) -> PalResult<Vec<(String, String)>> {
+                Ok(Vec::new())
+            }
+            fn enum_subkeys(&self, _key: &str) -> PalResult<Vec<String>> {
+                Ok(vec![
+                    "OTHER".into(),
+                    "CNCAxyz".into(),
+                    "CNCA9".into(),
+                    "CNCA0".into(),
+                    "CNCB0".into(),
+                ])
+            }
+            fn query_string(&self, key: &str, _name: &str) -> PalResult<Option<String>> {
+                if key.ends_with("\\CNCA0") {
+                    Ok(Some("COM20".into()))
+                } else if key.ends_with("\\CNCB0") {
+                    Ok(Some("COM21".into()))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+        let reg_pairs = super::list_pairs_from_registry(&SparseRegistry).unwrap();
+        assert_eq!(reg_pairs.len(), 1);
+        assert_eq!(reg_pairs[0].a_name, "COM20");
+        assert_eq!(reg_pairs[0].b_name, "COM21");
+    }
 }

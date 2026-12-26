@@ -382,9 +382,78 @@ fn launch(argv: Vec<OsString>, platform: &sw_pal::Platform) -> Result<i32, Launc
 
 #[cfg(test)]
 mod tests {
-    use super::current_release_manifest_path;
+    use super::{
+        as_dict, current_release_manifest_path, is_relative_entry, is_windows_absolute,
+        launcher_argv, load_manifest, manifest_absent, manifest_error_detail, resolve_launch,
+        LaunchError, LaunchPlan, LauncherError,
+    };
+    use std::ffi::OsString;
     use std::path::{Path, PathBuf};
-    use sw_pal::fakes::MemFs;
+    use std::sync::Arc;
+    use sw_pal::fakes::{platform, real_fs, FakeEnv, FaultFs, MemFs};
+    use sw_pal::traits::{
+        CmdOutput, CmdOutputRaw, InterruptScope, PalError, PalErrorKind, PalResult, SysEnv,
+    };
+    use sw_proto::pydict;
+    use sw_proto::pyjson::{PyDict, PyValue};
+    use sw_proto::release_manifest::{ManifestError, ReleaseManifest, Retirement, RETIRED_PYTHON_DAEMON};
+    use std::time::Duration;
+
+    struct ScriptedExeEnv {
+        inner: FakeEnv,
+        exe: PalResult<PathBuf>,
+        realpath_err: Option<PalError>,
+    }
+
+    impl SysEnv for ScriptedExeEnv {
+        fn var(&self, k: &str) -> Option<String> { self.inner.var(k) }
+        fn vars(&self) -> Vec<(String, String)> { self.inner.vars() }
+        fn system_config_dir(&self) -> String { self.inner.system_config_dir() }
+        fn current_user_home(&self) -> Option<String> { self.inner.current_user_home() }
+        fn user_home(&self, u: &str) -> Option<String> { self.inner.user_home(u) }
+        fn current_exe(&self) -> PalResult<PathBuf> { self.exe.clone() }
+        fn realpath(&self, p: &Path) -> PalResult<PathBuf> {
+            if let Some(err) = &self.realpath_err {
+                return Err(err.clone());
+            }
+            Ok(p.to_path_buf())
+        }
+        fn terminal_columns(&self) -> Option<u16> { self.inner.terminal_columns() }
+        fn stdout_is_terminal(&self) -> bool { self.inner.stdout_is_terminal() }
+        fn errno_name(&self, c: i32) -> Option<&'static str> { self.inner.errno_name(c) }
+        fn pid(&self) -> u32 { self.inner.pid() }
+        fn run(&self, a: &[String], t: Option<Duration>) -> PalResult<CmdOutput> { self.inner.run(a, t) }
+        fn run_merged(&self, a: &[String], t: Option<Duration>) -> PalResult<CmdOutput> { self.inner.run_merged(a, t) }
+        fn interrupt_scope(&self) -> PalResult<Box<dyn InterruptScope>> { self.inner.interrupt_scope() }
+        fn run_raw(&self, a: &[String], e: Option<&[(OsString, OsString)]>, t: Option<Duration>) -> PalResult<CmdOutputRaw> {
+            self.inner.run_raw(a, e, t)
+        }
+        fn which(&self, n: &str) -> Option<PathBuf> { self.inner.which(n) }
+        fn which_all(&self, n: &str) -> Vec<PathBuf> { self.inner.which_all(n) }
+        fn has_systemd(&self) -> bool { self.inner.has_systemd() }
+        fn is_wsl(&self) -> bool { self.inner.is_wsl() }
+        fn user_in_group(&self, g: &str) -> bool { self.inner.user_in_group(g) }
+        fn user_identity(&self) -> String { self.inner.user_identity() }
+        fn local_appdata(&self) -> Option<PathBuf> { self.inner.local_appdata() }
+    }
+
+    fn fake_manifest(raw: PyDict, retired: bool) -> ReleaseManifest {
+        ReleaseManifest {
+            schema_version: 1,
+            bundle_version: "0.5.3".to_string(),
+            stage: if retired { "3" } else { "2" }.to_string(),
+            target: "linux-x86_64".to_string(),
+            git_revision: "abcdef123456".to_string(),
+            python_cli_delegate_entry: None,
+            state_schema: None,
+            code_fingerprint: None,
+            task_xml_template_sha256: None,
+            retirement: retired.then(|| Retirement {
+                python_daemon: "removed".to_string(),
+            }),
+            raw,
+        }
+    }
 
     #[test]
     fn current_release_resolves_manifest_from_memfs() {
@@ -409,5 +478,295 @@ mod tests {
             Ok(br#"{"bundle_version":"0.4.0","dir":"../../outside"}"#.to_vec()),
         );
         assert!(current_release_manifest_path(&fs, exe_dir).is_err());
+    }
+
+    #[test]
+    fn current_release_reports_read_utf8_and_root_parent_errors() {
+        let fs = MemFs::default();
+        let exe_dir = Path::new("/install/bin");
+
+        fs.files.lock().unwrap().insert(
+            exe_dir.join("current-release.json"),
+            Err(PalError::plain(PalErrorKind::PermissionDenied, "permission denied")),
+        );
+        let err = current_release_manifest_path(&fs, exe_dir).unwrap_err();
+        assert!(matches!(err, LauncherError::ManifestInvalid(ref m) if m.contains("無法讀取")));
+
+        fs.files
+            .lock()
+            .unwrap()
+            .insert(exe_dir.join("current-release.json"), Ok(vec![0xff, 0xfe]));
+        let err = current_release_manifest_path(&fs, exe_dir).unwrap_err();
+        assert!(matches!(err, LauncherError::ManifestInvalid(ref m) if m.contains("不是 UTF-8")));
+
+        let root = Path::new("/");
+        fs.files.lock().unwrap().insert(
+            root.join("current-release.json"),
+            Ok(br#"{"bundle_version":"0.4.0","dir":"versions/0.4.0"}"#.to_vec()),
+        );
+        let err = current_release_manifest_path(&fs, root).unwrap_err();
+        assert!(matches!(err, LauncherError::ManifestNotFound(ref m) if m.contains("上層目錄不足")));
+    }
+
+    #[test]
+    fn launcher_error_messages_and_manifest_error_details_match_contract() {
+        assert_eq!(
+            LauncherError::ManifestNotFound("/opt/m.json".into()).message(),
+            "release manifest 不存在：/opt/m.json"
+        );
+        assert_eq!(
+            LauncherError::DevBuildNoManifest.message(),
+            "release manifest 不存在（開發 build）"
+        );
+        assert_eq!(
+            LauncherError::ManifestInvalid("壞掉".into()).message(),
+            "release manifest 無效：壞掉"
+        );
+        assert_eq!(
+            LauncherError::ProcessStart {
+                program: "/opt/py".into(),
+                reason: "ENOENT".into(),
+            }
+            .message(),
+            "無法啟動 daemon 程序 /opt/py：ENOENT"
+        );
+        assert_eq!(
+            LauncherError::UnsupportedImplementation("go".into()).message(),
+            "不支援 daemon implementation：go"
+        );
+        assert_eq!(
+            LauncherError::PythonDaemonRetired.message(),
+            format!("INTERNAL_ERROR: {RETIRED_PYTHON_DAEMON}")
+        );
+        assert_eq!(
+            manifest_error_detail(ManifestError::InvalidJson("bad json".into())),
+            "bad json"
+        );
+        assert_eq!(
+            manifest_error_detail(ManifestError::Schema("bad schema".into())),
+            "bad schema"
+        );
+        assert_eq!(
+            manifest_error_detail(ManifestError::RetirementInconsistent(RETIRED_PYTHON_DAEMON)),
+            RETIRED_PYTHON_DAEMON
+        );
+        assert!(as_dict(&PyValue::Null).is_none());
+    }
+
+    #[test]
+    fn resolve_launch_validates_schema_retirement_and_entries() {
+        let m_no_daemon = fake_manifest(pydict! {}, false);
+        assert!(matches!(
+            resolve_launch(&m_no_daemon),
+            Err(LaunchError::ManifestInvalid(msg)) if msg.contains("components.daemon")
+        ));
+
+        let m_no_impl = fake_manifest(
+            pydict! { "components" => pydict! { "daemon" => pydict! {} } },
+            false,
+        );
+        assert!(matches!(
+            resolve_launch(&m_no_impl),
+            Err(LaunchError::ManifestInvalid(msg)) if msg.contains("implementation")
+        ));
+
+        let m_retired_py = fake_manifest(
+            pydict! { "components" => pydict! { "daemon" => pydict! { "implementation" => "python" } } },
+            true,
+        );
+        assert_eq!(
+            resolve_launch(&m_retired_py),
+            Err(LaunchError::PythonDaemonRetired)
+        );
+
+        let m_rust = fake_manifest(
+            pydict! { "components" => pydict! { "daemon" => pydict! { "implementation" => "rust" } } },
+            true,
+        );
+        assert_eq!(resolve_launch(&m_rust), Ok(LaunchPlan::RustNative));
+
+        let m_no_entry = fake_manifest(
+            pydict! { "components" => pydict! { "daemon" => pydict! { "implementation" => "python" } } },
+            false,
+        );
+        assert!(matches!(
+            resolve_launch(&m_no_entry),
+            Err(LaunchError::ManifestInvalid(msg)) if msg.contains("entry")
+        ));
+
+        let m_empty_entry = fake_manifest(
+            pydict! { "components" => pydict! { "daemon" => pydict! { "implementation" => "python", "entry" => PyValue::List(vec![]) } } },
+            false,
+        );
+        assert!(matches!(
+            resolve_launch(&m_empty_entry),
+            Err(LaunchError::ManifestInvalid(msg)) if msg.contains("不得為空")
+        ));
+
+        let m_bad_elem = fake_manifest(
+            pydict! { "components" => pydict! { "daemon" => pydict! { "implementation" => "python", "entry" => PyValue::List(vec![PyValue::Bool(true)]) } } },
+            false,
+        );
+        assert!(matches!(
+            resolve_launch(&m_bad_elem),
+            Err(LaunchError::ManifestInvalid(msg)) if msg.contains("非字串")
+        ));
+
+        let m_other = fake_manifest(
+            pydict! { "components" => pydict! { "daemon" => pydict! { "implementation" => "ruby" } } },
+            false,
+        );
+        assert!(matches!(
+            resolve_launch(&m_other),
+            Err(LaunchError::ManifestInvalid(msg)) if msg.contains("ruby")
+        ));
+
+        let m_py = fake_manifest(
+            pydict! { "components" => pydict! { "daemon" => pydict! {
+                "implementation" => "python",
+                "entry" => PyValue::List(vec![PyValue::from("rt/python"), PyValue::from("-u")])
+            } } },
+            false,
+        );
+        assert_eq!(
+            resolve_launch(&m_py),
+            Ok(LaunchPlan::PythonChild {
+                argv: vec!["rt/python".into(), "-u".into()]
+            })
+        );
+    }
+
+    #[test]
+    fn launcher_argv_rejects_malformed_manifests_and_classifies_paths() {
+        let dir = Path::new("/install/versions/0.5.3");
+        let tail = [OsString::from("--socket"), OsString::from("/tmp/s.sock")];
+
+        let err = launcher_argv(dir, &fake_manifest(pydict! {}, false), &tail).unwrap_err();
+        assert!(matches!(err, LauncherError::ManifestInvalid(m) if m.contains("components 物件")));
+
+        let err = launcher_argv(
+            dir,
+            &fake_manifest(pydict! { "components" => pydict! {} }, false),
+            &tail,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LauncherError::ManifestInvalid(m) if m.contains("components.daemon")));
+
+        let err = launcher_argv(
+            dir,
+            &fake_manifest(
+                pydict! { "components" => pydict! { "daemon" => pydict! {} } },
+                false,
+            ),
+            &tail,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LauncherError::ManifestInvalid(m) if m.contains("implementation")));
+
+        let err = launcher_argv(
+            dir,
+            &fake_manifest(
+                pydict! { "components" => pydict! { "daemon" => pydict! { "implementation" => "python" } } },
+                false,
+            ),
+            &tail,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LauncherError::ManifestInvalid(m) if m.contains("entry 缺少")));
+
+        let err = launcher_argv(
+            dir,
+            &fake_manifest(
+                pydict! { "components" => pydict! { "daemon" => pydict! { "implementation" => "python", "entry" => PyValue::List(vec![]) } } },
+                false,
+            ),
+            &tail,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LauncherError::ManifestInvalid(m) if m.contains("不得為空")));
+
+        let err = launcher_argv(
+            dir,
+            &fake_manifest(
+                pydict! { "components" => pydict! { "daemon" => pydict! { "implementation" => "python", "entry" => PyValue::List(vec![PyValue::Null]) } } },
+                false,
+            ),
+            &tail,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LauncherError::ManifestInvalid(m) if m.contains("非字串")));
+
+        assert!(is_windows_absolute(r"C:\py\python.exe"));
+        assert!(is_windows_absolute("D:/py/python.exe"));
+        assert!(is_windows_absolute(r"\\server\share\python.exe"));
+        assert!(!is_windows_absolute("rt/python"));
+        assert!(!is_relative_entry("C:/py/python.exe"));
+        assert!(!is_relative_entry("-m"));
+        assert!(!is_relative_entry("a/b c"));
+        assert!(is_relative_entry("rt/bin/python"));
+
+        let win_manifest = fake_manifest(
+            pydict! { "components" => pydict! { "daemon" => pydict! {
+                "implementation" => "python",
+                "entry" => PyValue::List(vec![
+                    PyValue::from("C:/py/python.exe"),
+                    PyValue::from("rt/daemon.py"),
+                    PyValue::from("-u"),
+                ])
+            } } },
+            false,
+        );
+        let argv = launcher_argv(dir, &win_manifest, &tail).unwrap();
+        assert_eq!(
+            argv,
+            vec![
+                OsString::from("C:/py/python.exe"),
+                dir.join("rt/daemon.py").into_os_string(),
+                OsString::from("-u"),
+                OsString::from("--socket"),
+                OsString::from("/tmp/s.sock"),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_manifest_fails_closed_on_exe_parent_and_realpath_errors() {
+        let fs = FaultFs::wrap(real_fs());
+
+        let env = ScriptedExeEnv {
+            inner: FakeEnv::default(),
+            exe: Err(PalError::plain(PalErrorKind::Io, "no current_exe")),
+            realpath_err: None,
+        };
+        let p = platform().env(Arc::new(env)).fs(fs.clone()).build();
+        assert!(matches!(load_manifest(&p), Err(LauncherError::ManifestInvalid(m)) if m.contains("no current_exe")));
+        assert!(!manifest_absent(&p));
+
+        let env = ScriptedExeEnv {
+            inner: FakeEnv::default(),
+            exe: Ok(PathBuf::from("/")),
+            realpath_err: None,
+        };
+        let p = platform().env(Arc::new(env)).fs(fs.clone()).build();
+        assert!(matches!(load_manifest(&p), Err(LauncherError::ManifestNotFound(m)) if m.contains("上層目錄不足")));
+        assert!(!manifest_absent(&p));
+
+        let env = ScriptedExeEnv {
+            inner: FakeEnv::default(),
+            exe: Ok(PathBuf::from("/nonexistent-sw-install/bin/serialwrapd")),
+            realpath_err: Some(PalError::plain(PalErrorKind::PermissionDenied, "realpath denied")),
+        };
+        let p = platform().env(Arc::new(env)).fs(fs.clone()).build();
+        assert!(matches!(load_manifest(&p), Err(LauncherError::ManifestNotFound(m)) if m.contains("realpath denied")));
+        assert!(!manifest_absent(&p));
+
+        let env = ScriptedExeEnv {
+            inner: FakeEnv::default(),
+            exe: Ok(PathBuf::from("/nonexistent-sw-bin")),
+            realpath_err: None,
+        };
+        let p = platform().env(Arc::new(env)).fs(fs).build();
+        assert!(matches!(load_manifest(&p), Err(LauncherError::ManifestNotFound(m)) if m.contains("上層目錄不足")));
+        assert!(!manifest_absent(&p));
     }
 }

@@ -42,3 +42,20 @@ fn python_repr(value: &str) -> String {
     result.push(quote);
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_backend_formats_invalid_values_like_python_repr() {
+        assert_eq!(
+            select_backend(Some("a'b"), BackendKind::Posix).unwrap_err(),
+            "unsupported backend: \"a'b\""
+        );
+        assert_eq!(
+            select_backend(Some("a'\"b\\c\nd\re\tf"), BackendKind::Posix).unwrap_err(),
+            "unsupported backend: 'a\\'\"b\\\\c\\nd\\re\\tf'"
+        );
+    }
+}

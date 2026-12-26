@@ -228,3 +228,119 @@ impl RpcListener for TcpRpcListener {
 
     fn close(self: Box<Self>) {}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::fd::FromRawFd;
+
+    #[test]
+    fn unix_and_tcp_listeners_cover_dir_creation_group_accept_and_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_sock = dir.path().join("sub").join("rpc.sock");
+
+        // 1. ensure_dir_mode 建立父目錄 + 既有群組名稱 chgrp 路徑。
+        let egid = unsafe { libc::getegid() };
+        let grp_ptr = unsafe { libc::getgrgid(egid) };
+        let existing_group = if grp_ptr.is_null() {
+            None
+        } else {
+            Some(
+                unsafe { std::ffi::CStr::from_ptr((*grp_ptr).gr_name) }
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
+        let opts = ListenOptions {
+            mode: 0o600,
+            group: existing_group,
+            ensure_dir_mode: Some(0o700),
+        };
+        let mut listener = bind(&EndpointSpec::Unix(OsString::from(&nested_sock)), &opts)
+            .expect("應自動建立父目錄並綁定 Unix socket");
+        let dir_mode = std::fs::metadata(nested_sock.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert!(listener.accept(Duration::ZERO).unwrap().is_none());
+        listener.close();
+        assert!(!nested_sock.exists());
+
+        // 2. 不存在群組與 NUL 群組名皆安全忽略。
+        let stale_sock = dir.path().join("stale.sock");
+        std::fs::write(&stale_sock, b"stale").unwrap();
+        let listener2 = bind(
+            &EndpointSpec::Unix(OsString::from(&stale_sock)),
+            &ListenOptions {
+                mode: 0o600,
+                group: Some("sw-nonexistent-group-999999".into()),
+                ensure_dir_mode: None,
+            },
+        )
+        .expect("既有過期檔應被移除並重新綁定");
+        assert!(stale_sock.exists());
+        listener2.close();
+        assert!(!stale_sock.exists());
+        assert_eq!(lookup_gid("bad\0group"), None);
+
+        // 3. listener 為 None 時 accept 回 Ok(None)。
+        let mut closed_unix = UnixRpcListener {
+            listener: None,
+            path: dir.path().join("none.sock"),
+        };
+        assert!(closed_unix.accept(Duration::ZERO).unwrap().is_none());
+
+        // 4. TCP listener：非 loopback 拒絕；合法 loopback bind + accept 逾時 + 連線接受 + close。
+        let bad_tcp = bind_tcp("0.0.0.0", 0).err().expect("非 loopback 必須被拒");
+        assert_eq!(bad_tcp.kind, PalErrorKind::InvalidInput);
+
+        let tcp_bound = bind(
+            &EndpointSpec::Tcp {
+                host: "127.0.0.1".into(),
+                port: 0,
+            },
+            &ListenOptions {
+                mode: 0,
+                group: None,
+                ensure_dir_mode: None,
+            },
+        )
+        .expect("127.0.0.1:0 應可綁定");
+        tcp_bound.close();
+
+        let raw_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        raw_tcp.set_nonblocking(true).unwrap();
+        let port = raw_tcp.local_addr().unwrap().port();
+        let mut tcp_listener = Box::new(TcpRpcListener {
+            listeners: vec![raw_tcp],
+        });
+        assert!(tcp_listener.accept(Duration::ZERO).unwrap().is_none());
+        let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let server_stream = tcp_listener
+            .accept(Duration::from_secs(30))
+            .unwrap()
+            .expect("應接受 TCP 連線");
+        drop(server_stream);
+        tcp_listener.close();
+
+        // 5. is_transient_accept_error 與 poll_readable。
+        for code in [libc::EAGAIN, libc::EINTR, libc::ECONNABORTED, libc::EPROTO] {
+            assert!(is_transient_accept_error(&std::io::Error::from_raw_os_error(code)));
+        }
+        assert!(!is_transient_accept_error(&std::io::Error::from_raw_os_error(libc::EINVAL)));
+
+        let mut pfds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pfds.as_mut_ptr()) }, 0);
+        let _r = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfds[0]) };
+        let _w = unsafe { std::os::fd::OwnedFd::from_raw_fd(pfds[1]) };
+        assert_eq!(poll_readable(&[pfds[0]], Duration::ZERO).unwrap(), None);
+        assert_eq!(unsafe { libc::write(pfds[1], b"x".as_ptr().cast(), 1) }, 1);
+        assert_eq!(
+            poll_readable(&[pfds[0]], Duration::from_secs(30)).unwrap(),
+            Some(0)
+        );
+    }
+}

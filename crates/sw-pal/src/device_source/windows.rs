@@ -80,3 +80,35 @@ impl DeviceSource for WindowsDeviceSource {
         Ok(devices)
     }
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod tests {
+    use super::*;
+    use crate::traits::{PalError, PalResult};
+
+    struct DeniedRegistry;
+    impl RegistryView for DeniedRegistry {
+        fn enum_values(&self, _key: &str) -> PalResult<Vec<(String, String)>> {
+            Err(PalError::plain(PalErrorKind::PermissionDenied, "denied"))
+        }
+        fn enum_subkeys(&self, _key: &str) -> PalResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn query_string(&self, _key: &str, _name: &str) -> PalResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn scan_propagates_non_not_found_registry_error() {
+        let clock = crate::fakes::clock::FakeClock::new();
+        let mut src = WindowsDeviceSource::new(
+            Box::new(DeniedRegistry),
+            clock,
+            HashSet::new(),
+            None,
+        );
+        let err = src.scan().unwrap_err();
+        assert_eq!(err.kind, PalErrorKind::PermissionDenied);
+    }
+}

@@ -938,3 +938,378 @@ mod tests {
         assert_eq!(s_in_budget.flushed, 1);
     }
 }
+
+#[cfg(test)]
+mod cov_tests {
+    use super::{
+        panic_message, serve_connection, write_line_with, ConnStop, RpcHandler,
+        RpcServer, RpcStopAccept, HANDOFF_DRAIN_GRACE, MAX_LINE_BYTES,
+    };
+    use std::collections::VecDeque;
+    use std::io::{ErrorKind, Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use sw_pal::traits::{PalError, PalErrorKind, PalResult, RpcListener, RpcServerStream};
+    use sw_proto::pycompat::PyErr;
+    use sw_proto::pydict;
+    use sw_proto::pyjson::{self, PyDict, PyValue};
+
+    /// 寫入回 `Ok(0)` 的串流：驗證 write_line_with 立即回 false 不重試。
+    struct ZeroWriteStream {
+        writes: usize,
+    }
+
+    impl Read for ZeroWriteStream {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for ZeroWriteStream {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            Ok(0)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl RpcServerStream for ZeroWriteStream {
+        fn shutdown_read(&mut self) -> PalResult<()> {
+            Ok(())
+        }
+        fn set_read_timeout(&mut self, _d: Option<Duration>) -> PalResult<()> {
+            Ok(())
+        }
+    }
+
+    /// 可控制讀取區塊、讀錯與寫錯的記憶體串流。
+    struct ScriptedStream {
+        reads: VecDeque<std::io::Result<Vec<u8>>>,
+        fail_write: bool,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl ScriptedStream {
+        fn from_input(input: &[u8], fail_write: bool) -> (Box<Self>, Arc<Mutex<Vec<u8>>>) {
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let mut reads = VecDeque::new();
+            if !input.is_empty() {
+                reads.push_back(Ok(input.to_vec()));
+            }
+            (
+                Box::new(Self {
+                    reads,
+                    fail_write,
+                    written: Arc::clone(&written),
+                }),
+                written,
+            )
+        }
+    }
+
+    impl Read for ScriptedStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(next) = self.reads.pop_front() else {
+                return Ok(0);
+            };
+            let data = next?;
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            if n < data.len() {
+                self.reads.push_front(Ok(data[n..].to_vec()));
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for ScriptedStream {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_write {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            self.written.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl RpcServerStream for ScriptedStream {
+        fn shutdown_read(&mut self) -> PalResult<()> {
+            Ok(())
+        }
+        fn set_read_timeout(&mut self, _d: Option<Duration>) -> PalResult<()> {
+            Ok(())
+        }
+    }
+
+    struct DefaultTraitHandler {
+        calls: Mutex<Vec<String>>,
+        stops: AtomicUsize,
+    }
+
+    impl RpcHandler for DefaultTraitHandler {
+        fn call(&self, method: &str, _params: &PyDict) -> Result<PyDict, PyErr> {
+            self.calls.lock().unwrap().push(method.to_string());
+            Ok(pydict! { "ok" => true, "seen" => method })
+        }
+        fn request_stop(&self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct HandoffBehaviorHandler {
+        mode: &'static str,
+        calls: AtomicUsize,
+        stops: AtomicUsize,
+        stop_after: Mutex<Vec<Duration>>,
+    }
+
+    impl RpcHandler for HandoffBehaviorHandler {
+        fn call(&self, _method: &str, _params: &PyDict) -> Result<PyDict, PyErr> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(pydict! { "ok" => true })
+        }
+        fn request_stop(&self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+        fn handoff_stop(&self, _params: &PyDict) -> Result<PyDict, PyErr> {
+            match self.mode {
+                "err" => Err(PyErr::value_error("handoff boom")),
+                "panic_string" => panic!("{}", String::from("owned handoff panic")),
+                "panic_any" => std::panic::panic_any(42u32),
+                _ => Ok(pydict! { "ok" => true, "stopping" => true }),
+            }
+        }
+        fn request_stop_after(&self, delay: Duration) {
+            self.stop_after.lock().unwrap().push(delay);
+        }
+    }
+
+    #[test]
+    fn rpc_handler_defaults_and_conn_stop_defaults_work() {
+        let handler = DefaultTraitHandler {
+            calls: Mutex::new(Vec::new()),
+            stops: AtomicUsize::new(0),
+        };
+        let resp = handler.handoff_stop(&PyDict::new()).unwrap();
+        assert_eq!(resp.get("seen"), Some(&PyValue::from("daemon.handoff_stop")));
+        assert_eq!(handler.calls.lock().unwrap().as_slice(), ["daemon.handoff_stop"]);
+        handler.request_stop_after(Duration::from_secs(3));
+        assert_eq!(handler.stops.load(Ordering::SeqCst), 1);
+
+        let stop = ConnStop::default();
+        assert!(!stop.is_stopping());
+        assert!(!stop.in_handler());
+        assert!(stop.current_method().is_none());
+
+        let stop_accept = RpcStopAccept::default();
+        assert!(!stop_accept.0.load(Ordering::SeqCst));
+        stop_accept.request();
+        assert!(stop_accept.0.load(Ordering::SeqCst));
+
+        let mut zero = ZeroWriteStream { writes: 0 };
+        assert!(!write_line_with(&mut zero, b"x\n", &stop, true));
+        assert_eq!(zero.writes, 1);
+
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("owned-msg"));
+        assert_eq!(panic_message(owned.as_ref()), "owned-msg");
+        let non_str: Box<dyn std::any::Any + Send> = Box::new(99u32);
+        assert_eq!(panic_message(non_str.as_ref()), "panic");
+    }
+
+    #[test]
+    fn serve_connection_tracks_in_handler_and_handles_write_failures_and_handoff_errors() {
+        // 驗證 in_handler 期間為 true、結束後回 false。
+        let stop = Arc::new(ConnStop::new());
+        let seen_in_handler = Arc::new(AtomicBool::new(false));
+        struct ObserveInHandler {
+            stop: Arc<ConnStop>,
+            seen: Arc<AtomicBool>,
+        }
+        impl RpcHandler for ObserveInHandler {
+            fn call(&self, _method: &str, _params: &PyDict) -> Result<PyDict, PyErr> {
+                self.seen.store(self.stop.in_handler(), Ordering::SeqCst);
+                Ok(pydict! { "ok" => true })
+            }
+            fn request_stop(&self) {}
+        }
+        let (stream, out) = ScriptedStream::from_input(b"{\"id\":1,\"method\":\"health.ping\"}\n", false);
+        serve_connection(
+            stream,
+            &ObserveInHandler {
+                stop: Arc::clone(&stop),
+                seen: Arc::clone(&seen_in_handler),
+            },
+            &stop,
+        );
+        assert!(seen_in_handler.load(Ordering::SeqCst));
+        assert!(!stop.in_handler());
+        assert!(String::from_utf8_lossy(&out.lock().unwrap()).contains("\"ok\":true"));
+
+        // 早期錯誤與 INVALID_METHOD 寫出失敗即關閉，不續讀後續管線請求。
+        for bad in [
+            b"{bad\n{\"id\":2,\"method\":\"x\"}\n".as_slice(),
+            b"[1,2]\n{\"id\":2,\"method\":\"x\"}\n".as_slice(),
+            b"{\"id\":1,\"method\":123}\n{\"id\":2,\"method\":\"x\"}\n".as_slice(),
+        ] {
+            let h = HandoffBehaviorHandler {
+                mode: "ok",
+                calls: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+                stop_after: Mutex::new(Vec::new()),
+            };
+            let (stream, _) = ScriptedStream::from_input(bad, true);
+            serve_connection(stream, &h, &ConnStop::new());
+            assert_eq!(h.calls.load(Ordering::SeqCst), 0, "寫出失敗後不得續讀下一筆");
+        }
+
+        // daemon.stop 寫出失敗仍須呼叫 request_stop，且不續讀下一筆。
+        let h = HandoffBehaviorHandler {
+            mode: "ok",
+            calls: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            stop_after: Mutex::new(Vec::new()),
+        };
+        let (stream, _) = ScriptedStream::from_input(
+            b"{\"id\":1,\"method\":\"daemon.stop\"}\n{\"id\":2,\"method\":\"x\"}\n",
+            true,
+        );
+        serve_connection(stream, &h, &ConnStop::new());
+        assert_eq!(h.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+
+        // daemon.handoff_stop 寫出失敗仍須排程 HANDOFF_DRAIN_GRACE 停止，且不續讀下一筆。
+        let h = HandoffBehaviorHandler {
+            mode: "ok",
+            calls: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            stop_after: Mutex::new(Vec::new()),
+        };
+        let (stream, _) = ScriptedStream::from_input(
+            b"{\"id\":1,\"method\":\"daemon.handoff_stop\"}\n{\"id\":2,\"method\":\"x\"}\n",
+            true,
+        );
+        serve_connection(stream, &h, &ConnStop::new());
+        assert_eq!(h.stop_after.lock().unwrap().as_slice(), [HANDOFF_DRAIN_GRACE]);
+        assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+
+        // daemon.handoff_stop 的 Err 與 panic 皆回 EXCEPTION，不排程停止。
+        for (mode, expected_msg) in [
+            ("err", "handoff boom"),
+            ("panic_string", "owned handoff panic"),
+            ("panic_any", "panic"),
+        ] {
+            let h = HandoffBehaviorHandler {
+                mode,
+                calls: AtomicUsize::new(0),
+                stops: AtomicUsize::new(0),
+                stop_after: Mutex::new(Vec::new()),
+            };
+            let (stream, out) =
+                ScriptedStream::from_input(b"{\"id\":7,\"method\":\"daemon.handoff_stop\"}\n", false);
+            serve_connection(stream, &h, &ConnStop::new());
+            let parsed = pyjson::loads(std::str::from_utf8(&out.lock().unwrap()).unwrap().trim()).unwrap();
+            let PyValue::Dict(dict) = parsed else {
+                panic!("預期 JSON 物件：{parsed:?}");
+            };
+            assert_eq!(dict.get("ok"), Some(&PyValue::Bool(false)));
+            assert_eq!(dict.get("error_code"), Some(&PyValue::from("EXCEPTION")));
+            assert_eq!(dict.get("message"), Some(&PyValue::from(expected_msg)));
+            assert!(h.stop_after.lock().unwrap().is_empty());
+        }
+
+        // 單次讀取即超過 MAX_LINE_BYTES 且含換行（serve_connection 內層 pos > MAX_LINE_BYTES）：直接斷線。
+        let mut huge = vec![b'a'; MAX_LINE_BYTES + 1];
+        huge.push(b'\n');
+        let mut reads = VecDeque::new();
+        reads.push_back(Ok(huge[..40_000].to_vec()));
+        reads.push_back(Ok(huge[40_000..].to_vec()));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let stream = Box::new(ScriptedStream {
+            reads,
+            fail_write: false,
+            written: Arc::clone(&written),
+        });
+        let h = HandoffBehaviorHandler {
+            mode: "ok",
+            calls: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            stop_after: Mutex::new(Vec::new()),
+        };
+        serve_connection(stream, &h, &ConnStop::new());
+        assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+        assert!(written.lock().unwrap().is_empty());
+
+        // 不可重試讀取錯誤直接結束連線。
+        let mut reads = VecDeque::new();
+        reads.push_back(Err(ErrorKind::ConnectionReset.into()));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let stream = Box::new(ScriptedStream {
+            reads,
+            fail_write: false,
+            written: Arc::clone(&written),
+        });
+        serve_connection(stream, &h, &ConnStop::new());
+        assert!(written.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rpc_server_recovers_after_transient_accept_error() {
+        struct FlakyListener {
+            step: AtomicUsize,
+            served: Arc<Mutex<Vec<u8>>>,
+            done_tx: crossbeam_channel::Sender<()>,
+            closed: Arc<AtomicBool>,
+        }
+        impl RpcListener for FlakyListener {
+            fn accept(&mut self, _timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+                match self.step.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err(PalError::plain(PalErrorKind::Io, "transient accept error")),
+                    1 => {
+                        let mut reads = VecDeque::new();
+                        reads.push_back(Ok(b"{\"id\":9,\"method\":\"health.ping\"}\n".to_vec()));
+                        Ok(Some(Box::new(ScriptedStream {
+                            reads,
+                            fail_write: false,
+                            written: Arc::clone(&self.served),
+                        })))
+                    }
+                    _ => {
+                        let _ = self.done_tx.try_send(());
+                        Ok(None)
+                    }
+                }
+            }
+            fn close(self: Box<Self>) {
+                self.closed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let served = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let listener = Box::new(FlakyListener {
+            step: AtomicUsize::new(0),
+            served: Arc::clone(&served),
+            done_tx,
+            closed: Arc::clone(&closed),
+        });
+        let handler: Arc<dyn RpcHandler> = Arc::new(DefaultTraitHandler {
+            calls: Mutex::new(Vec::new()),
+            stops: AtomicUsize::new(0),
+        });
+        let server = RpcServer::start(listener, handler);
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("acceptor 應於錯誤後恢復並服務下一連線");
+        assert!(server.stop(Duration::from_secs(30)));
+        assert!(closed.load(Ordering::SeqCst));
+        let line = String::from_utf8(served.lock().unwrap().clone()).unwrap();
+        assert!(line.contains("\"seen\":\"health.ping\""));
+    }
+}
