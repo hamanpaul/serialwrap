@@ -714,6 +714,8 @@ impl Hub {
 
     /// issue 329（BC-39 L3）：讀完每個 PTY console 當下可讀的輸入（非阻塞，每個 client 至多 `BARRIER_DRAIN_READS` 次），
     /// 內容丟棄、只回報 bytes 數。這些是收回前打的字，不得在收回後送出；EOF／讀取錯誤照一般規則移除並通知。
+    /// 次數上限只防止對端持續寫入時不返回：Linux 的 PTY 最多只能積約 12 KB（2026-12-26 實測 11,776 bytes），前兩次就讀完
+    /// 收回前的全部輸入；之後讀到的都是收回之後才打的字。
     fn drain_input_for_barrier(&mut self) -> Vec<crate::mailbox::BarrierDrop> {
         const BARRIER_DRAIN_READS: usize = 64;
         let epoch = self.input_epoch.load(Ordering::Acquire);

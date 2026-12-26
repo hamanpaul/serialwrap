@@ -1149,7 +1149,10 @@ try:
         conn, _ = server.accept()
         with conn:
             conn.settimeout(10)
-            line = conn.makefile("rb").readline()
+            try:
+                line = conn.makefile("rb").readline()
+            except ConnectionError:         # 啟動探測連上就斷線；Windows 會回 WSAECONNRESET 而不是 EOF
+                continue
             if not line:
                 continue
             stopping = json.loads(line).get("method") == "daemon.stop"
