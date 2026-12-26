@@ -430,6 +430,7 @@ fn p11_new_reader_never_fans_out_to_old_hub() {
     r.mgr.update_devices(&[scan_device(BY_ID_B, REAL_B, &[])]);
     wait_until_within("P11 B 開埠即讀到首批 RX", Duration::from_secs(30),
         || board_b.rx_bytes_read() >= marker.len());
+    r.settle(); // reader 已完成 fan-out 入列，不能只等 fake read 計數。
     drop(paused);
     r.wait_state("COM0", "READY");
     let mut bytes = Vec::new();
