@@ -2040,6 +2040,12 @@ fn check_devices_windows(ctx: &CliCtx) -> Check {
     };
     let bt_ports = read_bt_ports(&*ctx.p.registry);
     let manual = cfg.windows_device_excludes(ctx.p.caps.com0com_console, &|_| {}).into_iter().collect();
+    let console = cfg.windows_console_excludes(ctx.p.caps.com0com_console, &|_| {});
+    let explicit = cfg.windows_exclude_coms();
+    let console_excluded = serialcomm.iter().any(|(device, com)| {
+        console.contains(com) && !explicit.contains(com)
+            && !bt_ports.contains(com) && !device.to_ascii_lowercase().contains("bthmodem")
+    });
     let mut filter = WindowsUsbFilter::default();
     filter.rules = rules.into_iter().map(|r| UsbExclusion {
         vid_pid: r.vid_pid, serial: r.serial, location: r.location,
@@ -2073,7 +2079,9 @@ fn check_devices_windows(ctx: &CliCtx) -> Check {
         "0".to_string()
     };
     if excluded > 0 {
-        let reason = if filter.excluded.is_empty() { "藍牙/exclude_coms" } else { "藍牙/exclude_coms/exclude_usb" };
+        let mut reason = "藍牙/exclude_coms".to_string();
+        if console_excluded { reason.push_str("/serial_console"); }
+        if !filter.excluded.is_empty() { reason.push_str("/exclude_usb"); }
         detail.push_str(&format!("；排除 {excluded}（{reason}）"));
     }
     Check {

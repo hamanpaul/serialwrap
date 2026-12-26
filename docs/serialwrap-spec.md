@@ -1333,11 +1333,11 @@ Rust CLI 在 systemd `service stop`／`restart` 失敗及其 `daemon stop` 轉�
 
 ## Windows USB 排除與 WSL 交接（SC-41，issue 322）
 
-待裁決的規格缺口：同號 COM 在兩次輪詢間換板且沒有消失快照時，U2 的「只在新 COM 查詢」無法更新身分，U3 因而無法保證；需裝置事件失效或裁決放寬查詢條件。現階段可重新啟動 daemon 重建快取。
+U8 取代 U2 的查詢時機限制：有有效的 `windows.exclude_usb` 設定時，每次掃描取一次在場 PnP instance 清單（單次系統清單查詢），以不分大小寫的集合比較；清單改變就重新反查候選 COM 的 USB 身分，相同才沿用快取（含未知身分）。新 COM 出現仍須反查。同號 COM 由 A 換為 B，即使中間沒有空快照，下一次掃描也套用 B 的規則。PnP 清單查詢失敗時丟棄舊身分，本輪依 U4 保留接管，恢復後重建快取；沒有設定時依 U6 不增加任何 PnP／USB 查詢。
 
 Rust Windows daemon 的 `config.yaml` 新增選填 `windows.exclude_usb` 清單，啟動時讀取；每筆為非空 mapping，只接受 `vid_pid`、`serial`、`location` 非空字串，VID:PID 固定四位十六進位加冒號再四位。無效項整筆忽略並 WARNING，`doctor` 的裝置項透過 `usb_warnings` 揭露。值大小寫不敏感、同筆 AND、多筆 OR；沒有此鍵不改變接管集合。設定修改須重新啟動 daemon。
 
-PAL 純函式 `read_usb_identities(RegistryView)` 先經同一 seam 的 `present_instances()` 核對目前在場的 PnP instance，再由 `Enum\USB`、`Enum\FTDIBUS` 的 `Device Parameters\PortName` 反查 COM，回傳 VID:PID、完整 instance 與可選序號、位置（`LocationInformation`）。FTDI 通道序號只在 USB 父 instance 唯一可核對時採用；CH340 等位置型 instance 不當作硬體序號。離線 instance 的歷史 PortName 不採用；在場清單無法讀取時全部視為未知。同一 COM 有衝突的在場 instance 時不猜測。Windows 原生以 System32 的 cfgmgr32 `CM_Get_Device_ID_ListW`（PRESENT）讀取清單，不新增相依、不開 COM。USB 快取含查不到的結果，只有新 COM 出現才掃 USB 樹；COM 消失時移除。若同 COM 拔插全程未被輪詢觀察到，無法判定身分已變，須重啟以重查。
+PAL 純函式 `read_usb_identities(RegistryView)` 先經同一 seam 的 `present_instances()` 核對目前在場的 PnP instance，再由 `Enum\USB`、`Enum\FTDIBUS` 的 `Device Parameters\PortName` 反查 COM，回傳 VID:PID、完整 instance 與可選序號、位置（`LocationInformation`）。FTDI 通道序號只在 USB 父 instance 唯一可核對時採用；CH340 等位置型 instance 不當作硬體序號。離線 instance 的歷史 PortName 不採用；在場清單無法讀取時全部視為未知。同一 COM 有衝突的在場 instance 時不猜測。Windows 原生以 System32 的 cfgmgr32 `CM_Get_Device_ID_ListW`（PRESENT）讀取清單，不新增相依、不開 COM。USB 快取含查不到的結果，PnP 在場集合改變或新 COM 出現才掃 USB 樹；COM 消失時移除，集合相同時沿用快取。
 
 `WindowsUsbFilter` 供 daemon 與 doctor 共用：共用 `RuntimeConfig.windows_device_excludes` 依平台能力合併 exclude_coms 與 serial_console 兩端，原有藍牙與有效 COM 排除後，再套 USB 規則；匹配者在送給 watcher／manager 前即被移除，因此自動接管路徑不開埠、不建立 session。查不到識別（含權限、非 USB、歧義）依 U4 保留自動接管；要求的序號或位置缺值即不匹配。`session.list` 對可辨識裝置附帶選填 `usb: {vid_pid,instance,serial,location}`；doctor 裝置項加 `usb_devices`、`usb_unknown`、`usb_excluded`、`usb_warnings`、`usb_identity_note`。SERIALCOMM 讀取失敗仍回報獨立解析的 `usb_warnings`。非 Windows 不增加這些欄位；沒有新增 CLI／RPC 方法或錯誤碼，Python 0.4.x 與 CLI help golden 不變。
 
@@ -1346,4 +1346,4 @@ PAL 純函式 `read_usb_identities(RegistryView)` 先經同一 seam 的 `present
 Windows 原生登錄、真實 USB 拔插及 usbipd 交接驗收保持 BLOCKED-OWNER；Linux 假登錄測試與 Windows target 編譯不能替代實跑。
 
 
-原生只讀案例分為一般格式檢查與 `cap_windows_native__u2_known_usb_adapter_identity`。後者維持 ignored／BLOCKED-OWNER，擁有者須設定 `SW_TEST_USB_COM` 與 `SW_TEST_USB_VID_PID` 後明確執行；缺能力即失敗，不以空 map 通過，先確認指定 COM 存在、VID:PID 相符，再檢查 instance 格式。兩者都不開埠；USB 重插、同號換板與 usbipd 交接仍需另行驗收。
+原生只讀案例分為一般格式檢查與 `cap_windows_usb_adapter__u2_known_usb_adapter_identity`。後者位於不依賴 `test-fakes` 的 `i322_usb_native.rs`，屬獨立 `windows_usb_adapter` 能力，不會被既有 `windows_native` gate 選中；點名時以 `--ignored --exact cap_windows_usb_adapter__u2_known_usb_adapter_identity --list` 確認恰好收集一項。`win-runner.sh` 轉送兩個 USB 硬體參數。後者維持 ignored／BLOCKED-OWNER，擁有者須設定 `SW_TEST_USB_COM` 與 `SW_TEST_USB_VID_PID` 後明確執行；缺能力即失敗，不以空 map 通過，先確認指定 COM 存在、VID:PID 相符，再檢查 instance 格式。兩者都不開埠；USB 重插、同號換板與 usbipd 交接仍需另行驗收。

@@ -50,6 +50,11 @@ fn vid_pid(id: &str) -> Option<String> {
 pub fn read_usb_identities(view: &dyn RegistryView) -> HashMap<String, UsbIdentity> {
     let Ok(present) = view.present_instances() else { return HashMap::new(); };
     let present: HashSet<_> = present.into_iter().map(|id| id.to_ascii_uppercase()).collect();
+    read_usb_identities_present(view, &present)
+}
+
+// 掃描器將本輪的 PnP 快照傳入，避免讀樹時再次查詢、混用兩輪身分。
+fn read_usb_identities_present(view: &dyn RegistryView, present: &HashSet<String>) -> HashMap<String, UsbIdentity> {
     let mut nodes = Vec::new();
     for bus in ["USB", "FTDIBUS"] {
         let root = format!("{ENUM}\\{bus}");
@@ -106,12 +111,13 @@ pub fn read_usb_identities(view: &dyn RegistryView) -> HashMap<String, UsbIdenti
     found
 }
 
-/// daemon 與 doctor 共用的篩選器；快取也保存「查不到」，只在新 COM 出現時讀 USB 登錄。
+/// daemon 與 doctor 共用的篩選器；U8 以本輪在場 PnP 集合使 USB 身分快取失效。
 #[derive(Default)]
 pub struct WindowsUsbFilter {
     pub rules: Vec<UsbExclusion>,
     pub identities: HashMap<String, Option<UsbIdentity>>,
     pub excluded: Vec<String>,
+    present: Option<HashSet<String>>,
 }
 
 impl WindowsUsbFilter {
@@ -123,11 +129,31 @@ impl WindowsUsbFilter {
         self.identities.retain(|com, _| current.contains(com));
         let kept = exclude_bluetooth(serialcomm, bt, manual);
         let candidates: Vec<_> = kept.into_iter().filter(|com| allowlist.is_none_or(|a| a.contains(com))).collect();
-        if candidates.iter().any(|com| !self.identities.contains_key(&com.to_ascii_uppercase())) {
-            let mut ids = read_usb_identities(view);
-            for com in &candidates {
-                let key = com.to_ascii_uppercase();
-                if !self.identities.contains_key(&key) { self.identities.insert(key.clone(), ids.remove(&key)); }
+        if self.rules.is_empty() {
+            // U6：未設定排除時不增加 PnP 或 USB 查詢。
+            self.identities.clear();
+            self.present = None;
+        } else {
+            match view.present_instances() {
+                Ok(present) => {
+                    let present: HashSet<_> = present.into_iter().map(|id| id.to_ascii_uppercase()).collect();
+                    if self.present.as_ref() != Some(&present) {
+                        self.identities.clear();
+                    }
+                    if candidates.iter().any(|com| !self.identities.contains_key(&com.to_ascii_uppercase())) {
+                        let mut ids = read_usb_identities_present(view, &present);
+                        for com in &candidates {
+                            let key = com.to_ascii_uppercase();
+                            if !self.identities.contains_key(&key) { self.identities.insert(key.clone(), ids.remove(&key)); }
+                        }
+                    }
+                    self.present = Some(present);
+                }
+                Err(_) => {
+                    // U4：本輪無法證明身分時不可沿用舊板，也不能快取失敗快照。
+                    self.identities.clear();
+                    self.present = None;
+                }
             }
         }
         self.excluded.clear();

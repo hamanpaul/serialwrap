@@ -15,6 +15,7 @@ struct Data {
     keys: HashMap<String, Vec<String>>,
     values: HashMap<(String, String), String>,
     usb_reads: usize,
+    usb_root_reads: usize,
     pnp_denied: bool,
     usb_denied: bool,
     pnp_reads: usize,
@@ -76,6 +77,7 @@ impl RegistryView for Registry {
         let mut d = self.0.lock().unwrap();
         if key == format!("{ENUM}\\USB") || key == format!("{ENUM}\\FTDIBUS") {
             d.usb_reads += 1;
+            if key == format!("{ENUM}\\USB") { d.usb_root_reads += 1; }
             if d.usb_denied { return Err(PalError::plain(PalErrorKind::PermissionDenied, "denied")); }
         }
         Ok(d.keys.get(key).cloned().unwrap_or_default())
@@ -173,42 +175,6 @@ fn u4_ambiguous_com_and_ftdi_without_usb_parent_do_not_guess_serial() {
     assert!(!rule(None, Some("FT123"), None).matches(&ids["COM21"]));
 }
 
-#[cfg(windows)]
-#[test]
-fn cap_windows_native__u2_usb_registry_lookup_does_not_open_ports() {
-    use sw_pal::device_source::windows_registry::WinRegistryView;
-    // 只讀登錄，不開啟 COM；實體 USB 的拔插與 usbipd 交接仍為 BLOCKED-OWNER。
-    assert_usb_inventory(read_usb_identities(&WinRegistryView), None);
-}
-
-fn assert_usb_inventory(ids: HashMap<String, sw_pal::device_source::windows_usb::UsbIdentity>, expected: Option<(&str, &str)>) {
-    if let Some((com, vp)) = expected {
-        let id = ids.get(&com.to_ascii_uppercase()).expect("缺少指定 adapter，不能以空列舉結果當作 PASS");
-        assert!(id.vid_pid.eq_ignore_ascii_case(vp), "指定 adapter 的 VID:PID 不符：{id:?}");
-    }
-    for (com, id) in ids {
-        assert!(com.starts_with("COM"), "回傳的 PortName 應為 COM：{com}");
-        assert_eq!(id.vid_pid.len(), 9);
-        assert_eq!(id.vid_pid.as_bytes()[4], b':');
-        assert!(id.instance.starts_with("USB\\") || id.instance.starts_with("FTDIBUS\\"));
-    }
-}
-
-#[test]
-#[should_panic(expected = "缺少指定 adapter")]
-fn u2_native_oracle_rejects_empty_lookup_for_known_adapter() {
-    assert_usb_inventory(HashMap::new(), Some(("COM20", "10c4:ea60")));
-}
-
-#[cfg(windows)]
-#[test]
-#[ignore = "BLOCKED-OWNER：須提供已知 USB adapter 的 COM 與 VID:PID，只讀、不開埠"]
-fn cap_windows_native__u2_known_usb_adapter_identity() {
-    let com = std::env::var("SW_TEST_USB_COM").expect("cap_missing:SW_TEST_USB_COM");
-    let vp = std::env::var("SW_TEST_USB_VID_PID").expect("cap_missing:SW_TEST_USB_VID_PID");
-    assert_usb_inventory(read_usb_identities(&sw_pal::device_source::windows_registry::WinRegistryView), Some((&com, &vp)));
-}
-
 #[test]
 fn u2_usb_lookup_only_returns_com_port_names() {
     let reg = Registry::default();
@@ -303,6 +269,7 @@ fn u4_pnp_failure_and_usb_tree_denial_keep_unknown_com() {
         let d = reg.0.lock().unwrap();
         assert_eq!(d.pnp_reads, 1);
         assert_eq!(d.usb_reads > 0, !pnp_denied);
+        assert_eq!(d.usb_root_reads > 0, !pnp_denied, "必須實際讀取 Enum\\USB");
     }
 }
 

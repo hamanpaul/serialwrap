@@ -57,20 +57,16 @@ impl RegistryView for WinRegistryView {
                 .ok_or_else(|| PalError::plain(PalErrorKind::Unsupported, "缺少 PnP 裝置列舉能力"))?;
             // SAFETY: 此匯出的 ABI 與 cfgmgr32 CM_Get_Device_ID_ListW 相同。
             let list: DeviceList = unsafe { std::mem::transmute(address) };
-            let mut buffer = vec![0u16; 4096];
-            loop {
-                // SAFETY: buffer 可寫且長度正確；0x100 = CM_GETIDLIST_FILTER_PRESENT。
-                let status = unsafe { list(std::ptr::null(), buffer.as_mut_ptr(), buffer.len() as u32, 0x100) };
-                if status == 0 {
-                    return Ok(buffer.split(|c| *c == 0).take_while(|s| !s.is_empty())
-                        .map(String::from_utf16_lossy).collect());
-                }
-                // CR_BUFFER_SMALL：裝置清單可能在列舉間增加，擴大緩衝區後重讀。
-                if status != 26 || buffer.len() >= 4_194_304 {
-                    return Err(PalError::plain(PalErrorKind::Io, format!("PnP 裝置列舉失敗：CONFIGRET={status}")));
-                }
-                buffer.resize(buffer.len() * 2, 0);
+            // U8：直接使用既有容量上限，一輪只呼叫一次清單 API，不另查大小或重試。
+            // 清單超過上限仍回傳失敗，讓呼叫端依 U4 將身分視為未知。
+            let mut buffer = vec![0u16; 4_194_304];
+            // SAFETY: buffer 可寫且長度正確；0x100 = CM_GETIDLIST_FILTER_PRESENT。
+            let status = unsafe { list(std::ptr::null(), buffer.as_mut_ptr(), buffer.len() as u32, 0x100) };
+            if status != 0 {
+                return Err(PalError::plain(PalErrorKind::Io, format!("PnP 裝置列舉失敗：CONFIGRET={status}")));
             }
+            Ok(buffer.split(|c| *c == 0).take_while(|s| !s.is_empty())
+                .map(String::from_utf16_lossy).collect())
         })();
         // SAFETY: 此呼叫釋放本函式取得的唯一載入參考，函式指標不再使用。
         unsafe { FreeLibrary(module); }
