@@ -10297,25 +10297,32 @@ mod issue264_half_line_tests {
         }
     }
 
-    /// 115200 8N1、每行 80 bytes 的單批成本取樣；只量 RX 發布，不含建台與 human TX。
+    /// 115200 8N1 持續 log、每行 80 bytes；每段 40 行以批次實際線速推時鐘，只量 RX 發布成本。
     #[test]
     fn i415_rx_cost_115200() {
         for lines in [1, 10] {
             let batch = format!("{}log:", format!("{}\r\n", "x".repeat(78)).repeat(lines));
+            let batches_per_trace = 40 / lines;
             for active in [false, true] {
                 let mut elapsed = Duration::ZERO;
                 let samples = 400;
-                for _ in 0..samples {
+                for _ in 0..samples / batches_per_trace {
                     let rig = Rig::new(4096);
-                    rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
+                    rig.rx.set_line_quiet_override_for_test(Some(crate::line_quiet::quiet_ns(115_200, 8, false, 1)));
                     if active { rig.human(b"sh job.sh\r"); }
                     rig.publish("\r\nroot@t:/# \r\nlog:");
-                    rig.advance(batch.len() as u64 * 10 * 1_000_000_000 / 115_200);
-                    let started = std::time::Instant::now();
-                    rig.publish(&batch);
-                    elapsed += started.elapsed();
+                    for _ in 0..batches_per_trace {
+                        rig.advance(batch.len() as u64 * 10 * 1_000_000_000 / 115_200);
+                        let started = std::time::Instant::now();
+                        rig.publish(&batch);
+                        elapsed += started.elapsed();
+                    }
+                    if active {
+                        assert_eq!(rig.lines(), 1, "取樣期間須持續有 human 行在途");
+                        assert!(rig.rx.human_tx_state().pending_human);
+                    }
                 }
-                println!("115200 lines={lines} active={active} samples={samples} ns_per_batch={}", elapsed.as_nanos() / samples);
+                println!("115200 lines={lines} active={active} samples={samples} ns_per_batch={}", elapsed.as_nanos() / samples as u128);
             }
         }
     }
