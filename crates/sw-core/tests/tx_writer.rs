@@ -2621,3 +2621,25 @@ fn c6_delayed_rx_health_is_refreshed_before_protected_tx() {
         assert_eq!(report.reject, Some(FenceReject::WalUnhealthy));
     }
 }
+
+#[test]
+fn c6_wal_health_changes_after_dequeue_are_rechecked_at_os_submit() {
+    let r = rig();
+    let sink = WalHealthFanout::new();
+    r.wal.set_health_sink(sink.clone()); sink.register(r.fence.clone());
+    assert!(r.wal.append(WalAppendReq { com: "COM0", dir: "RX", source: "device",
+        payload: b"rx", cmd_id: None, loss_flag: false, meta: None }).ok);
+    r.dev.script_write(vec![FakeWriteStep::PauseBeforeSubmit]);
+    let report = send_async(&r, TxClass::LoginProbe, 1, 0, b"probe\n");
+    assert!(r.dev.wait_paused(Duration::from_secs(2)), "出列已通過，尚未提交 OS");
+    r.wfs.set_dir_writable(Path::new("/w"), false);
+    assert!(r.wal.append(WalAppendReq { com: "COM0", dir: "RX", source: "device",
+        payload: b"rx", cmd_id: None, loss_flag: false, meta: None }).ok);
+    assert!(!r.fence.with(|s| s.wal_unhealthy));
+    r.dev.release_pause();
+    let report = report.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(r.dev.take_tx().is_empty(), "提交點不能沿用出列時的健康狀態");
+    assert_eq!(r.dev.os_submits(), 0);
+    assert_eq!(report.result.outcome, TxOutcome::NotSubmitted);
+    assert_eq!(report.reject, Some(FenceReject::WalUnhealthy));
+}
