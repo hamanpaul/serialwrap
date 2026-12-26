@@ -29,6 +29,10 @@ targets:
 
 #[test]
 fn i326_daemon_pty_uboot_no_command_after_first_probe() {
+    if std::path::MAIN_SEPARATOR != '/' {
+        eprintln!("略過：假 U-Boot 以 POSIX PTY 模擬，本主機沒有 PTY");
+        return;
+    }
     let mut env = isolated_env_with_pty_uboot(PROFILE);
     let mut daemon = DaemonProc::spawn(&env, &[]);
     wait_socket(&env.socket, LONG);
