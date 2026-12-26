@@ -578,6 +578,7 @@ def add_run_arguments(p) -> None:
     p.add_argument("--bin-timeout", type=int, default=DEFAULT_BIN_TIMEOUT, help="單一 binary 逾時秒數（sw-proto／sw-core lib 下限 2400 秒）")
     p.add_argument("--shard", default=None, help="分批執行，格式 I/N（1 起算）；省略則執行全部測試 binary")
     p.add_argument("--max-seconds", type=float, default=4200, help="整次量測預算秒數（含建置）；耗盡時保存部分紀錄並失敗退出")
+    p.add_argument("--deadline-epoch", type=float, help="job 開始即設定的絕對截止秒數；扣除前置耗時並保留上傳時間")
     p.add_argument("--no-isolate", action="store_true", help="不建立拋棄式 HOME／XDG 與替身（不建議）")
     p.add_argument("--skip-selfcheck", action="store_true", help="略過子行程計數自檢（僅開發用；run_ok 為假，judge／gate 拒收）")
     p.add_argument("--allow-dirty", action="store_true", help="允許工作樹不乾淨（結果在 meta 標記 dirty，judge 預設不接受）")
@@ -620,7 +621,14 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
     if not math.isfinite(args.max_seconds) or args.max_seconds <= 0:
         print("--max-seconds 必須為有限正數", file=sys.stderr)
         return 2
-    deadline = time.monotonic() + args.max_seconds
+    budget = args.max_seconds
+    job_deadline = getattr(args, "deadline_epoch", None)
+    if job_deadline is not None:
+        if not math.isfinite(job_deadline):
+            print("--deadline-epoch 必須為有限數", file=sys.stderr)
+            return 2
+        budget = min(budget, job_deadline - time.time())
+    deadline = time.monotonic() + max(0, budget)
 
     def remaining() -> float:
         left = deadline - time.monotonic()
@@ -641,6 +649,7 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
     pool.mkdir()
     (out / "run.tsv").touch()
     _write_meta(out, {"schema": 1, "platform": platform, "run_ok": False, "problems": ["量測尚未完成"], "failed_binaries": []})
+    remaining()
     prof, cov, host = llvm_tools(deadline=deadline)
     commit = _git(root, "rev-parse", "HEAD").strip()
     dirty = bool(_git(root, "status", "--porcelain").strip())
@@ -667,6 +676,8 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
     }
     t_start = time.time()
     meta["max_seconds"] = args.max_seconds
+    meta["deadline_epoch"] = job_deadline
+    meta["effective_budget_seconds"] = max(0, budget)
     _write_meta(out, meta)
     if not args.skip_selfcheck:
         ok, msg = selfcheck(out / "selfcheck", platform, deadline=deadline)

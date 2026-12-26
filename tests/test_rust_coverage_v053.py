@@ -2611,3 +2611,44 @@ def test_v1_workflow_preserves_records_after_cancel_or_prerequisite_failure():
         assert "--max-seconds 4200" in "\n".join(s.get("run", "") for s in steps)
         assert job["timeout-minutes"] * 60 > 4200 + 600
         assert all(part in steps[upload]["with"]["path"] for part in ("run.tsv", "meta.json", "/logs"))
+
+
+def test_v1_job_deadline_deducts_25_minute_prerequisites(tmp_path, monkeypatch):
+    """共同期限從 job 第一個步驟起算，前置 25 分鐘須扣掉。"""
+    _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    monkeypatch.setattr(runner.time, "time", lambda: 1500.0)
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 100.0)
+
+    def build(*args, **kw):
+        assert kw["timeout"] == 2700
+        raise runner.subprocess.TimeoutExpired("cargo", kw["timeout"])
+
+    monkeypatch.setattr(runner, "build_with_timeout", build)
+    meta = _run_cli_in(tmp_path, "windows", "--max-seconds", "4200", "--deadline-epoch", "4200")
+    assert meta["run_ok"] is False
+    assert meta["budget_exhausted"] is True
+    assert (tmp_path / "out" / "run.tsv").exists()
+
+
+def test_v1_windows_deadline_precedes_checkout_and_bounds_prerequisites():
+    steps = _workflow()["jobs"]["coverage-windows"]["steps"]
+    assert "SW_COVERAGE_DEADLINE_EPOCH" in steps[0]["run"]
+    assert "AddSeconds(4200)" in steps[0]["run"]
+    assert all(s.get("timeout-minutes", 0) > 0 for s in steps[1:5])
+    run = next(s["run"] for s in steps if "coverage_v053 run" in s.get("run", ""))
+    assert "--deadline-epoch" in run and "$env:SW_COVERAGE_DEADLINE_EPOCH" in run
+
+
+def test_v1_expired_job_deadline_keeps_records_without_starting_tools(tmp_path, monkeypatch):
+    """前置已用盡預算時，仍保留未完成紀錄且不再啟動工具。"""
+    _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    monkeypatch.setattr(runner.time, "time", lambda: 5000.0)
+    monkeypatch.setattr(runner, "llvm_tools", lambda **kw: pytest.fail("已過共同截止時刻"))
+    meta = _run_cli_in(tmp_path, "windows", "--deadline-epoch", "4200")
+    assert meta["run_ok"] is False
+    assert meta["budget_exhausted"] is True
+    assert (tmp_path / "out" / "run.tsv").exists()
+    assert (tmp_path / "out" / "logs").is_dir()

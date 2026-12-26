@@ -95,15 +95,24 @@ jobs:
       # 強制 MSVC host：rust-toolchain.toml 只釘 channel，不含 host；RUSTUP_TOOLCHAIN 優先序更高。
       RUSTUP_TOOLCHAIN: 1.96.1-x86_64-pc-windows-msvc
     steps:
+      - name: "設定量測共同期限（預留 20 分鐘收尾與上傳）"
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $deadline = [DateTimeOffset]::UtcNow.AddSeconds(4200).ToUnixTimeSeconds()
+          "SW_COVERAGE_DEADLINE_EPOCH=$deadline" >> $env:GITHUB_ENV
       - uses: actions/checkout@v4
+        timeout-minutes: 5
         with:
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
+        timeout-minutes: 5
         with:
           python-version: "3.12.3"
       - name: "安裝 Rust 1.96.1（x86_64-pc-windows-msvc，含 llvm-tools-preview）"
         shell: pwsh
+        timeout-minutes: 10
         run: |
           rustup toolchain install 1.96.1-x86_64-pc-windows-msvc --profile minimal --component llvm-tools-preview --no-self-update
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -111,6 +120,7 @@ jobs:
           Write-Output $ver
           if ($ver -notmatch '(?m)^host: x86_64-pc-windows-msvc\s*$') { throw "rustc host 不是 x86_64-pc-windows-msvc：$ver" }
       - name: "安裝測試前置（PyYAML、jsonschema 與 Windows gate 前置）"
+        timeout-minutes: 15
         shell: pwsh
         env:
           TMP: ${{ runner.temp }}
@@ -129,7 +139,7 @@ jobs:
           TEMP: ${{ runner.temp }}
           PYTHONUTF8: "1"  # hosted runner 預設 cp1252（與 tests.yml 相同）
         run: |
-          python -m scripts.rust.coverage_v053 run --max-seconds 4200 --platform windows --shard ${{ matrix.shard }}/${{ strategy.job-total }} --out target/coverage/windows-shard-${{ matrix.shard }}
+          python -m scripts.rust.coverage_v053 run --max-seconds 4200 --deadline-epoch $env:SW_COVERAGE_DEADLINE_EPOCH --platform windows --shard ${{ matrix.shard }}/${{ strategy.job-total }} --out target/coverage/windows-shard-${{ matrix.shard }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: "補齊中斷或前置失敗的紀錄"
         if: ${{ always() }}
