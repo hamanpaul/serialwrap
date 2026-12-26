@@ -1,0 +1,1597 @@
+{
+  "binaries": {
+    "sw-cli::bin::serialwrap": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::lib::sw_cli": {
+      "seconds": 0.2,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::argparse_golden": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::argparse_synth": {
+      "seconds": 0.3,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::argv_taint": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cli_spec_schema": {
+      "seconds": 0.5,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cli_trace": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::client_retry": {
+      "seconds": 1.8,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cov_argparse_misc": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cov_daemon_cmd": {
+      "seconds": 1.2,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cov_delegate_endpoint": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cov_doctor_cmd": {
+      "seconds": 7.9,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cov_event_profile_rpc": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cov_gap_closure": {
+      "seconds": 15.0,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cov_graceful_stop": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cov_install_layout": {
+      "seconds": 1.0,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cov_journal_recovery": {
+      "seconds": 1.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cov_legacy_handoff": {
+      "seconds": 31.8,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cov_profile_migration": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cov_recover_flow": {
+      "seconds": 82.7,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cov_remote_benches": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cov_rollback_units": {
+      "seconds": 3.4,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cov_service_supervision": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cov_setup_cmd": {
+      "seconds": 12.0,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cov_setup_misc": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cov_supervision_switch": {
+      "seconds": 5.6,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::cov_system_update": {
+      "seconds": 0.7,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::cov_update_flow": {
+      "seconds": 165.9,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::daemon_log_cli": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::delegate_resolve": {
+      "seconds": 0.1,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::delegate_route": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::emitted_codes": {
+      "seconds": 9.5,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::endpoint_resolve": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::event_add_document": {
+      "seconds": 1.6,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::event_cmd": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::event_params": {
+      "seconds": 0.2,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::expect_reboot_parity": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::file_pull_wait": {
+      "seconds": 0.1,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_com0com": {
+      "seconds": 1.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_connect": {
+      "seconds": 16.3,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_daemon": {
+      "seconds": 0.4,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_doctor": {
+      "seconds": 107.6,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_graceful_stop": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_layout": {
+      "seconds": 1.5,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_legacy_handoff": {
+      "seconds": 4.8,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_remote": {
+      "seconds": 0.9,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_service": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_setup": {
+      "seconds": 111.0,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_supervision_switch": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_terminal": {
+      "seconds": 0.1,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::mgmt_update": {
+      "seconds": 11.6,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::output_format": {
+      "seconds": 0.0,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::parser_mgmt": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::pending_exit": {
+      "seconds": 0.3,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::profile_checks": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::profile_cmd": {
+      "seconds": 0.0,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::recover_exit": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::retired_manifest": {
+      "seconds": 3.6,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::rollback_entry_symlink": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::rollback_holders_p7": {
+      "seconds": 0.7,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::rpc_params": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::run_process": {
+      "seconds": 0.1,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::service_wintask": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::skill_cmd": {
+      "seconds": 0.0,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::source_policy_parity": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::support_selftest": {
+      "seconds": 0.1,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::text_io": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-cli::test::update_guard": {
+      "seconds": 44.6,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-cli::test::wintask_scoped_stop": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-com0com-helper::bin::sw-com0com-helper": {
+      "seconds": 0.0,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::lib::sw_core": {
+      "seconds": 522.8,
+      "source": "w1/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::actor_liveness": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::admission": {
+      "seconds": 34.9,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::arbiter": {
+      "seconds": 14.1,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::bc16_window": {
+      "seconds": 122.9,
+      "source": "w3/job.log",
+      "status": "101"
+    },
+    "sw-core::test::bc43_session_activity": {
+      "seconds": 0.4,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::bc44_submit_reject_session": {
+      "seconds": 1.7,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::capture_p7": {
+      "seconds": 5.6,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::command_exec": {
+      "seconds": 99.8,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::console_echo_latency": {
+      "seconds": 340.17,
+      "source": "w3/logs/sw-core.test.console_echo_latency.log",
+      "status": "101"
+    },
+    "sw-core::test::console_hub": {
+      "seconds": 0.8,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::console_line_limit": {
+      "seconds": 0.5,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::custody": {
+      "seconds": 54.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::daemon_log": {
+      "seconds": 0.6,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::daemon_log_cost": {
+      "seconds": 9.4,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::deferred_bc02": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::drain_release": {
+      "seconds": 16.5,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::drain_release_e2e": {
+      "seconds": 75.6,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::echo_paced": {
+      "seconds": 1.8,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::event_dispatcher": {
+      "seconds": 3.5,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::event_engine": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::event_line_buffer": {
+      "seconds": 88.8,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::event_matcher": {
+      "seconds": 2.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::event_schema": {
+      "seconds": 5.8,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::event_scope_p7": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::event_store": {
+      "seconds": 1.4,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::expect_reboot_chained": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::f2_log_permissions": {
+      "seconds": 0.2,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::fence_human_raw": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::file_pull_idle_mem": {
+      "seconds": 8.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::file_transfer_engine": {
+      "seconds": 82.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::file_transfer_golden": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::file_transfer_session": {
+      "seconds": 1.5,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::flash_coordinator": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::flash_session_core": {
+      "seconds": 0.6,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::handoff": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::hub_close_before_adopt": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::human_line_mode": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::human_tx_lane": {
+      "seconds": 1.5,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::i264_half_line": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::i294_r9_baseline_diff": {
+      "seconds": 1.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::i325_boot_interrupt_lease": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::i326_bootloader_lock": {
+      "seconds": 1.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::i326_bootloader_login": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::i326_bootloader_session": {
+      "seconds": 0.8,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::i329_hub_keep": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::i329_release_keeps_pty": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::i353_recover_reprobe": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::i355_orphan_input": {
+      "seconds": 0.8,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::i356_login_wait_cleaned": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::i361_login_prompt_under_log": {
+      "seconds": 3.4,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::i363_364_guards": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::i363_quiet_starvation": {
+      "seconds": 906.4,
+      "source": "w3/job.log",
+      "status": "TIMEOUT"
+    },
+    "sw-core::test::i364_gate": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::i364_pending": {
+      "seconds": 0.5,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::i384_rebound_convergence": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::i418_cancel_recovery_key": {
+      "seconds": 0.5,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::i420_device_declaration": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::i420_yaml_target_authority": {
+      "seconds": 2.4,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::io_worker": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::lease_p6": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::lease_selftest": {
+      "seconds": 394.5,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-core::test::line_editor": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::login_fsm_full": {
+      "seconds": 1.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::login_quiet": {
+      "seconds": 19.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::mailbox": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::mcu_patterns_golden": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::out_ring": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::ownership": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::p7_skeleton": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::p8_upstream_interfaces": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::quiet_gate_p7": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::reattach_retry_i300": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::recover_p7": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::repo_path": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::reprobe": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::rescue": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::rx_observer_wiring": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::rx_reader": {
+      "seconds": 0.6,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::self_test_deadline_recheck": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::self_test_safety": {
+      "seconds": 1.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::session_auth_golden": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::session_core": {
+      "seconds": 0.5,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::session_core_console": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::session_core_lease": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::session_core_login": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::session_core_login_exc_p7": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::session_core_login_retention": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::session_core_quiet_p7": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::session_core_reprobe_p7": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::session_manager": {
+      "seconds": 25.4,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::shutdown_pending_waits": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::slice21_prereqs": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::state_store": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::tcp_console_lease": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::tcp_guard_off_baseline": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::telnet_filter": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::timeout_recovery_keys": {
+      "seconds": 0.4,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::transport_health_i267": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::transport_stall": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::transport_stall_wiring_p7": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::tx_writer": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::v053_convergence": {
+      "seconds": 902.5,
+      "source": "w3/job.log",
+      "status": "TIMEOUT"
+    },
+    "sw-core::test::v053_fr_core": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::v053_mem_command_record": {
+      "seconds": 1.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::v053_mem_dispatcher": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::v053_mem_queues": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::v053_single_handle": {
+      "seconds": 32.7,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::v053_spool": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::v053_spool_mem": {
+      "seconds": 2.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::v053_spool_parity": {
+      "seconds": 88.7,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::wal_f5_mem": {
+      "seconds": 55.8,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-core::test::wal_private": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-core::test::wal_writer": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::bin::serialwrapd": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::lib::sw_daemon": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::bc16_window": {
+      "seconds": 7.7,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::bc22_line_quiet_rpc": {
+      "seconds": 1.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::bc44_submit_reject_session": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::c1_console_gate_rpc": {
+      "seconds": 0.5,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::c1_console_scan_rpc": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::c2_regex_compile_once": {
+      "seconds": 0.7,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::cap_windows_com_p7": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::cov_posix_pty_capability": {
+      "linux_seconds": 0.0,
+      "seconds": 5.0,
+      "source": "本輪 Linux 未插樁實測；估計權重下限 5 秒",
+      "status": "WINDOWS_NOT_RUN"
+    },
+    "sw-daemon::test::daemon_log": {
+      "seconds": 20.1,
+      "source": "w4/run.tsv",
+      "status": "101"
+    },
+    "sw-daemon::test::daemon_process": {
+      "seconds": 11.7,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::deferred_methods": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::dispatch": {
+      "seconds": 372.5,
+      "source": "w3/job.log",
+      "status": "101"
+    },
+    "sw-daemon::test::event_lifecycle": {
+      "seconds": 7.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::event_rpc": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::f3_panic_log_file": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::file_transfer_rpc": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::framing": {
+      "seconds": 15.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::handoff_stop": {
+      "seconds": 295.5,
+      "source": "w3/job.log",
+      "status": "101"
+    },
+    "sw-daemon::test::health_multi_open_p7": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::i264_half_line_rpc": {
+      "seconds": 1.6,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::i309_capture": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::i325_boot_interrupt_pty_daemon": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "101"
+    },
+    "sw-daemon::test::i326_uboot_pty_daemon": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::i329_release_keeps_pty_daemon": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "101"
+    },
+    "sw-daemon::test::i329_release_keeps_pty_rig": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::i354_console_close_before_adopt": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::i361_busy_reprobe_e2e": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::i364_gate_rpc": {
+      "seconds": 0.8,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::i364_pending_rpc": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::i418_cancel_recovery_key_rpc": {
+      "seconds": 0.4,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::i419_rpc": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::i420_yaml_target_authority_rpc": {
+      "seconds": 1.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::i435_released_alias_startup": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::issue311_secret_echo": {
+      "seconds": 9.5,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::issue311_window_regression": {
+      "seconds": 6.5,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::launcher": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::launcher_retired": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::login_retention_rpc": {
+      "seconds": 3.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::mcu_rpc": {
+      "seconds": 5.2,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::reattach_retry_rpc": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::restart_after_commit": {
+      "seconds": 15.6,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::rpc_console": {
+      "seconds": 1.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::self_test_safety": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::serial_console_excludes": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::session_rpc_p7": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::shutdown_order": {
+      "seconds": 9.4,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::tcp_console_lease": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::transport_health_rpc_i267": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::v053_spool_rpc": {
+      "seconds": 16.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::windows_bind_error": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-daemon::test::windows_console_native": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::wintask_staging_isolation": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::lib::sw_pal": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::com0com": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::console_conformance": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::console_scan_gate": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::cov_service_ctl": {
+      "linux_seconds": 0.0,
+      "seconds": 5.0,
+      "source": "本輪 Linux 未插樁實測；估計權重下限 5 秒",
+      "status": "WINDOWS_NOT_RUN"
+    },
+    "sw-pal::test::cov_spool": {
+      "linux_seconds": 0.01,
+      "seconds": 5.0,
+      "source": "本輪 Linux 未插樁實測；估計權重下限 5 秒",
+      "status": "WINDOWS_NOT_RUN"
+    },
+    "sw-pal::test::cov_windows_service": {
+      "linux_seconds": 0.0,
+      "seconds": 5.0,
+      "source": "本輪 Linux 未插樁實測；估計權重下限 5 秒",
+      "status": "WINDOWS_NOT_RUN"
+    },
+    "sw-pal::test::device_source": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::exec_delegate": {
+      "seconds": 2.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::fakes_selftest": {
+      "seconds": 15.5,
+      "source": "w3/job.log",
+      "status": "0"
+    },
+    "sw-pal::test::flash_pty": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::fs_lock": {
+      "seconds": 1.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::fs_ops_p7": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::fs_read": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::handler_spawner": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::holder_shape": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::legacy_supervision": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::lock": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::oserror_golden": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::osstr": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::proc_holders_namespace": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::proc_scan": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::process_ctl": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::process_tunnel": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::registry_view": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::review_regressions": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::rpc_client_conformance": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::rpc_listener": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::select": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::serial_posix": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::serial_posix_process": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::serial_windows": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::service_ctl": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::slice21_additions": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::spool_fs": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::sysenv": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::sysenv_mgmt": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::usb_topology": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::wal_fs": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::wal_fs_private": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::windows_bind_probe": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::wintask_runtime": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-pal::test::wintask_staging": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::lib::sw_proto": {
+      "seconds": 2405.0,
+      "source": "w2/run.tsv",
+      "status": "TIMEOUT"
+    },
+    "sw-proto::test::bench_registry": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::config_types_golden": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::constants_slice22": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::constants_sync": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::endpoint_golden": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::error_codes_sync": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::expect_reboot_chained_golden": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::pycompat_blocks": {
+      "linux_seconds": 2.51,
+      "seconds": 5.0,
+      "source": "本輪 Linux 未插樁實測；估計權重下限 5 秒",
+      "status": "WINDOWS_NOT_RUN"
+    },
+    "sw-proto::test::pycompat_golden": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::pyjson_golden": {
+      "seconds": 0.7,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::pyre_escape_golden": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::pyre_golden": {
+      "seconds": 0.3,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::redos": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::regex_engine_fallback": {
+      "seconds": 4.4,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::regex_engine_marker": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::regex_no_unicode_classes": {
+      "seconds": 0.6,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::release_manifest": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::release_manifest_retirement": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::rpc_types": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::runtime_config_write": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::runtime_paths_golden": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::serial_console_config": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::shlex_golden": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::slice21_additions": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::source_policy_parity": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::timeout_recovery_keys": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::unicode_name_python_parity": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::unicode_names_alloc": {
+      "seconds": 0.1,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::unicode_names_table": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::v053_oracles": {
+      "seconds": 1.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::v053_validation": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::v053_values": {
+      "seconds": 0.0,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::wal_types_golden": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::yaml11_golden": {
+      "seconds": 0.2,
+      "source": "w4/run.tsv",
+      "status": "0"
+    },
+    "sw-proto::test::yaml_emit": {
+      "seconds": 5.0,
+      "source": "linux/run.tsv",
+      "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    }
+  },
+  "build_seconds": 698.3,
+  "schema": 1,
+  "source": "cov-main-1226，main 2fce519e，Windows 插樁；逾時為下限；Windows 未執行者明列 Linux 實測估計，不代表 Windows 成功"
+}

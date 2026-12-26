@@ -1563,6 +1563,12 @@ fn i363_quiet_settled_midline_keeps_tc() {
 /// 期限結算前補檢查積壓的工作量上限（產品常數的對照值），外加最後一批的零頭。
 const DEADLINE_WORK_LIMIT: u64 = 4_000_000;
 
+/// 插樁抽樣仍超過三次第 64／65 批的固定工作量邊界（兩次靜默 cutoff 加絕對期限）；
+/// 長行、工作上限及邊界兩側的案例不縮小。
+fn deadline_backlog_rounds() -> usize {
+    if std::env::var("SW_COVERAGE_INSTRUMENTED").as_deref() == Ok("1") { 256 } else { 600 }
+}
+
 /// 含 lookahead、無法逐字元延續比對的 prompt_regex。
 const LOOKAHEAD_SHELL: &str = r"(?m)^root@t:.*# (?!x)";
 
@@ -1585,7 +1591,8 @@ fn backlog_before_deadline(regex: &str, batches: &[&str]) -> (Rig, u64) {
 fn bounded_deadline_row(prompt_first: bool) {
     let head = if prompt_first { "X\r\nroot@t:/# KDBG:tick:0\r\n" } else { "X\r\n" };
     let long = format!("{head}{}", "ab#".repeat(20_000));
-    let mut batches = vec!["ab#"; 601];
+    let rounds = deadline_backlog_rounds();
+    let mut batches = vec!["ab#"; rounds + 1];
     batches[0] = &long;
     let (mut r, deadline) = backlog_before_deadline(LOOKAHEAD_SHELL, &batches);
     let record = r.times_out_at(deadline);
@@ -1594,7 +1601,8 @@ fn bounded_deadline_row(prompt_first: bool) {
     // 沒有候選證據，stdout 完整保留，不去掉 prompt。
     assert!(decision_metas(&r.h, &r.id).is_empty(), "沒有候選證據，不寫 decision META");
     let head = if prompt_first { "X\nroot@t:/# KDBG:tick:0\n" } else { "X\n" };
-    r.assert_uncertain(&record, &format!("{head}{}", "ab#".repeat(20_600)));
+    assert!(work >= DEADLINE_WORK_LIMIT, "抽樣仍必須耗盡工作量：{work}");
+    r.assert_uncertain(&record, &format!("{head}{}", "ab#".repeat(20_000 + rounds)));
     r.assert_tx_only(b"printf X\n");
 }
 
@@ -1645,7 +1653,7 @@ fn late_candidate_row(flood: usize) {
 
 #[test]
 fn i363_deadline_unfinished_scan_late_candidate_no_rescue() {
-    late_candidate_row(600);
+    late_candidate_row(deadline_backlog_rounds());
 }
 
 /// 對照：補檢查做得完，結果不變。
@@ -1681,7 +1689,7 @@ fn i363_deadline_scan_finished_just_within_limit_still_rescues() {
 #[test]
 fn i363_deadline_unfinished_scan_after_epoch_change_still_rescues() {
     let long = format!("X\r\n{}", "ab#".repeat(20_000));
-    let mut batches = vec!["ab#"; 601];
+    let mut batches = vec!["ab#"; deadline_backlog_rounds() + 1];
     batches[0] = &long;
     let (mut r, deadline) = backlog_before_deadline(LOOKAHEAD_SHELL, &batches);
     let epoch = r.h.rx.watermark().0;
@@ -1703,7 +1711,8 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
     assert!(!r.publish(t0 + MS, b"printf X\r\n"));
     let long = format!("X\r\n{}", "ab#".repeat(20_000));
     r.h.inject_rx_reader_processed(long.as_bytes());
-    for _ in 0..600 {
+    let rounds = deadline_backlog_rounds();
+    for _ in 0..rounds {
         r.h.inject_rx_reader_processed(b"ab#");
     }
     // 每段等待開始時都停住，讓下一個到期時刻先到，等待者在一般輪次裡來不及把積壓檢查完。
@@ -1746,6 +1755,6 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
     go.send(()).expect("放行第三段等待");
     r.wait_event(LineQuietEvent::DeadlineClassified { at_ns: t0 + 2_000 * MS });
     let record = r.h.wait_done(&r.id);
-    r.assert_uncertain(&record, &format!("X\n{}", "ab#".repeat(20_600)));
+    r.assert_uncertain(&record, &format!("X\n{}", "ab#".repeat(20_000 + rounds)));
     r.assert_tx_only(b"printf X\n");
 }

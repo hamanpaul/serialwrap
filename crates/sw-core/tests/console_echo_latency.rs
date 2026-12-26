@@ -232,6 +232,12 @@ fn run_console_input_flood_probe_with(
 ) -> FloodControlObservation {
     let rig = ActorRig::new_with_hub(SHELL_PROFILE).ready();
     let c1 = rig.attach_pty_console("c1");
+    let instrumented = is_coverage_instrumented();
+    // 插樁只縮小每個事件搬運的位元組數；仍透過真正的 hub→mailbox→TX，容量與判準不變。
+    let chunk_bytes = if instrumented { 8 } else { 8192 };
+    if instrumented {
+        c1.set_read_limit(chunk_bytes);
+    }
     let hub_status = rig.hub_status();
     let probe = rig.actor_probe();
     let req_before = probe.entries("Request").len();
@@ -248,8 +254,8 @@ fn run_console_input_flood_probe_with(
         let stop = stop.clone();
         let flood_chunks = flood_chunks.clone();
         std::thread::spawn(move || {
-            // 約 1 MiB/s：每 8 ms 8 KiB
-            let chunk = vec![FLOOD_PAYLOAD_BYTE; 8192];
+            // 一般模式約 1 MiB/s；插樁模式以相同週期送出較小批次。
+            let chunk = vec![FLOOD_PAYLOAD_BYTE; chunk_bytes];
             while !stop.load(Ordering::Relaxed) {
                 if delivery != FloodDelivery::DropKeystrokes {
                     c1.push_input(&chunk);
@@ -295,6 +301,9 @@ fn run_console_input_flood_probe_with(
 
     stop.store(true, Ordering::Relaxed);
     flood.join().unwrap();
+    if instrumented {
+        rig.settle("插樁洪流停止後，等已排程的 hub／actor／TX 工作靜止再取樣");
+    }
 
     let entries = probe.entries("Request");
     let flood_entries = &entries[req_before.min(entries.len())..];
@@ -323,9 +332,9 @@ fn run_console_input_flood_probe_with(
             .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
             .expect("actor 須於安全網內進入 Request 暫停點");
 
-        // 每次 ConsoleHub 最多讀 8192 bytes；推入足夠填滿 1024（data lane）＋64（hub pending）＋32（超額）塊。
+        // 以替身每次 read 的批次推入足夠填滿 1024（data lane）＋64（hub pending）＋32（超額）塊。
         let burst_chunks = MAILBOX_DATA_CHUNKS_CAP + CONSOLE_HUB_PENDING_EVENTS + 32;
-        c1.push_input(&vec![b'g'; 8192 * burst_chunks]);
+        c1.push_input(&vec![b'g'; chunk_bytes * burst_chunks]);
 
         // V053-e4151c9-6：data == CAP、pending == CAP 與之後 hub 至少再跑完兩輪皆為必須完成的交握，
         // 任一項逾時即以精確計數記錄並於判定端失敗，絕不以尚未完成的快照判過。

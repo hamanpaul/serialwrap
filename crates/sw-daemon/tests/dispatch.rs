@@ -9581,8 +9581,22 @@ fn wp510_rpc_general_oserror_handoff_with_and_without_fallback() {
 /// 之後 placeholder 維持 RELEASED，dynamic 偵測與 UART TX 均不得啟動。
 #[test]
 fn wp510_rpc_release_cancels_inflight_placeholder_attach() {
+    wp510_rpc_release_cancels_inflight_placeholder_attach_with_delay(Duration::ZERO);
+}
+
+/// 固定讓 release 執行緒晚於舊測試的 100 ms 觀察窗開始，重現插樁時的排程順序。
+#[test]
+fn coverage_release_cancellation_does_not_assume_thread_started() {
+    wp510_rpc_release_cancels_inflight_placeholder_attach_with_delay(Duration::from_millis(250));
+}
+
+fn wp510_rpc_release_cancels_inflight_placeholder_attach_with_delay(start_delay: Duration) {
     let (r, backend, entered, dev) = wp510_b_placeholder_blocking_rig();
     let r = Arc::new(r);
+    let (cancel_tx, cancel_rx) = crossbeam_channel::bounded(1);
+    r.mgr.set_placeholder_release_cancel_hook_for_test(Box::new(move || {
+        let _ = cancel_tx.try_send(());
+    }));
     let before = r
         .session(WP510_PLACEHOLDER_SID)
         .expect("release 測試前置佔位");
@@ -9605,13 +9619,18 @@ fn wp510_rpc_release_cancels_inflight_placeholder_attach() {
     let release_rig = Arc::clone(&r);
     let (release_tx, release_rx) = crossbeam_channel::bounded(1);
     let release = std::thread::spawn(move || {
+        std::thread::sleep(start_delay);
         let response = release_rig.call(
             "device.release",
             &format!(r#"{{"selector":"{WP510_PLACEHOLDER_SID}"}}"#),
         );
         let _ = release_tx.send(response);
     });
-    let early_release = release_rx.recv_timeout(Duration::from_millis(100));
+    // hook 發生於撤銷登記之後；不能以執行緒已 spawn 或固定 100 ms 推測 release 已執行。
+    cancel_rx
+        .recv_timeout(sw_pal::fakes::settle::SETTLE_HARD_LIMIT)
+        .expect("release 已撤銷在途開埠，才可放行 backend");
+    let early_release = release_rx.try_recv();
     let release_waited = early_release.is_err();
     backend.release();
     let released = match early_release {

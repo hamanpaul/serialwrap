@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -120,14 +121,14 @@ def workspace_wrapper_source(platform: str) -> str:
 WORKSPACE_WRAPPER_RS = workspace_wrapper_source("linux")
 
 
-def build_workspace_wrapper(workdir: Path, platform: str) -> Path:
+def build_workspace_wrapper(workdir: Path, platform: str, *, timeout: float = 120) -> Path:
     """編譯供 RUSTC_WORKSPACE_WRAPPER 使用的原生小執行檔（只對工作區 crate 加插樁旗標）。"""
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     src = workdir / "ws_cov_wrap.rs"
     src.write_text(workspace_wrapper_source(platform), encoding="utf-8")
     exe = workdir / ("ws-cov-wrap.exe" if platform == "windows" else "ws-cov-wrap")
-    r = subprocess.run(["rustc", "-O", str(src), "-o", str(exe)], capture_output=True, text=True)
+    r = subprocess.run(["rustc", "-O", str(src), "-o", str(exe)], capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(f"工作區插樁包裝程式編譯失敗：{r.stderr.strip()[:300]}")
     return exe
@@ -297,10 +298,13 @@ def export_command(llvm_cov: Path, profdata: Path, rsp: Path) -> list[str]:
 # ---------------------------------------------------------------------------------------
 # 工具與環境
 # ---------------------------------------------------------------------------------------
-def llvm_tools(rustc: str = "rustc") -> tuple[Path, Path, str]:
+def llvm_tools(rustc: str = "rustc", *, deadline: float | None = None) -> tuple[Path, Path, str]:
     """（llvm-profdata, llvm-cov, host triple）；缺少 llvm-tools-preview 時丟 RuntimeError。"""
-    sysroot = subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True, check=True).stdout.strip()
-    vv = subprocess.run([rustc, "-vV"], capture_output=True, text=True, check=True).stdout
+    def timeout():
+        return max(0.001, deadline - time.monotonic()) if deadline is not None else 120
+
+    sysroot = subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True, check=True, timeout=timeout()).stdout.strip()
+    vv = subprocess.run([rustc, "-vV"], capture_output=True, text=True, check=True, timeout=timeout()).stdout
     host = re.search(r"^host: (\S+)", vv, re.M).group(1)  # type: ignore[union-attr]
     exe = ".exe" if "windows" in host else ""
     bindir = Path(sysroot) / "lib" / "rustlib" / host / "bin"
@@ -417,51 +421,72 @@ def run_binary(b: TestBinary, env: dict[str, str], log_dir: Path, *, timeout: in
         try:
             rc: int | str = p.wait(timeout)
         except subprocess.TimeoutExpired:
-            if posix:
-                os.killpg(p.pid, signal.SIGTERM)
-                time.sleep(1)
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            else:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
-            p.wait()
+            stop_process_tree(p)
             rc = "TIMEOUT"
+        except BaseException:
+            stop_process_tree(p)
+            raise
     passed, failed = _summ(log)
     return BinaryResult(b.name, rc, time.time() - t0, passed, failed, log, "ignored" if ignored else "tests", b.crate)
+
+
+def stop_process_tree(p) -> None:
+    """只終止本次啟動的行程群，並等父行程回收後才繼續。"""
+    if os.name == "posix":
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        killed = subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, timeout=30)
+        if killed.returncode != 0 and p.poll() is None:
+            raise RuntimeError(f"無法終止本次行程樹 pid={p.pid}")
+    p.wait()
+
+
+def build_with_timeout(cmd, *, cwd, env, stdout, stderr, timeout) -> int:
+    kw = {"process_group": 0} if os.name == "posix" else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=stdout, stderr=stderr, **kw)
+    try:
+        return p.wait(timeout=timeout)
+    except BaseException:
+        stop_process_tree(p)
+        raise
 
 
 # ---------------------------------------------------------------------------------------
 # 自檢
 # ---------------------------------------------------------------------------------------
-def selfcheck(workdir: Path, platform: str = "linux") -> tuple[bool, str]:
+def selfcheck(workdir: Path, platform: str = "linux", *, deadline: float | None = None) -> tuple[bool, str]:
     """編譯並執行會 abort 子行程的小程式，確認子行程的計數留在計數檔內。回傳（通過, 說明）。"""
-    prof, cov, _host = llvm_tools()
+    prof, cov, _host = llvm_tools(deadline=deadline)
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     src = workdir / "selfcheck.rs"
     src.write_text(SELFCHECK_RS, encoding="utf-8")
     exe = workdir / ("selfcheck.exe" if platform == "windows" else "selfcheck")
     cmd = ["rustc", *rustflags(platform).split(), str(src), "-o", str(exe)]
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    def remaining():
+        return max(0.001, deadline - time.monotonic()) if deadline is not None else 120
+
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=remaining())
     if r.returncode != 0:
         return False, f"自檢程式編譯失敗：{r.stderr.strip()[:300]}"
     pool = workdir / "pool"
     shutil.rmtree(pool, ignore_errors=True)
     pool.mkdir()
     env = dict(os.environ, **profile_env(pool, platform))
-    subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+    subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=remaining())
     files = [p for p in pool.glob("*.profraw") if p.stat().st_size > 0]
     if not files:
         return False, "自檢沒有產生任何計數檔"
     lst = workdir / "files.txt"
     lst.write_text("\n".join(str(p) for p in files), encoding="utf-8")
-    m = subprocess.run(merge_command(prof, lst, workdir / "m.profdata"), capture_output=True, text=True)
+    m = subprocess.run(merge_command(prof, lst, workdir / "m.profdata"), capture_output=True, text=True, timeout=remaining())
     if m.returncode != 0:
         return False, f"自檢合併失敗：{m.stderr.strip()[:300]}"
     ex = subprocess.run(
-        [str(cov), "export", "-format=lcov", f"-instr-profile={workdir / 'm.profdata'}", str(exe)], capture_output=True, text=True
+        [str(cov), "export", "-format=lcov", f"-instr-profile={workdir / 'm.profdata'}", str(exe)], capture_output=True, text=True, timeout=remaining()
     )
     if ex.returncode != 0:
         return False, f"自檢匯出失敗：{ex.stderr.strip()[:300]}"
@@ -495,27 +520,11 @@ SLOW_LIB_TIMEOUTS: dict[tuple[str, str, str], int] = {
     ("sw-proto", "lib", "sw_proto"): 2400,
     ("sw-core", "lib", "sw_core"): 2400,
 }
-# 分批權重（LPT 貪婪分配，讓重型 binary 分散到不同 shard）：
-# 依 Windows MSVC 工作區插樁 run 51724412772 各批 run.tsv 實測秒數校正（四捨五入至整數）。
+# 實測資料隨版本保存；逾時值是保守下限，不能當成成功或零成本。
+WINDOWS_DURATIONS = json.loads((Path(__file__).parent / "data" / "windows-durations.json").read_text(encoding="utf-8"))
 SHARD_WEIGHTS: dict[tuple[str, str, str], int] = {
-    ("sw-core", "lib", "sw_core"): 1493,
-    ("sw-proto", "lib", "sw_proto"): 1482,
-    ("sw-core", "test", "v053_convergence"): 122,
-    ("sw-core", "test", "command_exec"): 106,
-    ("sw-core", "test", "custody"): 54,
-    ("sw-daemon", "test", "dispatch"): 46,
-    ("sw-core", "test", "i361_login_prompt_under_log"): 44,
-    ("sw-core", "test", "lease_selftest"): 43,
-    ("sw-core", "test", "drain_release_e2e"): 34,
-    ("sw-core", "test", "i363_quiet_starvation"): 33,
-    ("sw-core", "test", "v053_single_handle"): 33,
-    ("sw-daemon", "test", "handoff_stop"): 28,
-    ("sw-core", "test", "session_manager"): 26,
-    ("sw-core", "test", "bc16_window"): 24,
-    ("sw-core", "test", "arbiter"): 23,
-    ("sw-core", "test", "login_quiet"): 19,
-    ("sw-daemon", "test", "daemon_log"): 18,
-    ("sw-pal", "test", "fakes_selftest"): 16,
+    tuple(ident.split("::")): max(1, math.ceil(row["seconds"]))
+    for ident, row in WINDOWS_DURATIONS["binaries"].items()
 }
 
 
@@ -568,6 +577,7 @@ def add_run_arguments(p) -> None:
     p.add_argument("--threads", default="4", help="RUST_TEST_THREADS（一般輪；ignored 輪固定為 1）。預設 4＝GitHub 託管 runner 的核心數；依賴實時處理速度的測試插樁後仍可能紅燈（目前清單見 docs/rust-coverage-v053.md）")
     p.add_argument("--bin-timeout", type=int, default=DEFAULT_BIN_TIMEOUT, help="單一 binary 逾時秒數（sw-proto／sw-core lib 下限 2400 秒）")
     p.add_argument("--shard", default=None, help="分批執行，格式 I/N（1 起算）；省略則執行全部測試 binary")
+    p.add_argument("--max-seconds", type=float, default=4200, help="整次量測預算秒數（含建置）；耗盡時保存部分紀錄並失敗退出")
     p.add_argument("--no-isolate", action="store_true", help="不建立拋棄式 HOME／XDG 與替身（不建議）")
     p.add_argument("--skip-selfcheck", action="store_true", help="略過子行程計數自檢（僅開發用；run_ok 為假，judge／gate 拒收）")
     p.add_argument("--allow-dirty", action="store_true", help="允許工作樹不乾淨（結果在 meta 標記 dirty，judge 預設不接受）")
@@ -590,6 +600,14 @@ def cmd_run(args) -> int:
     private_tmp = Path(tempfile.mkdtemp(prefix="swcov-"))
     try:
         return _run(args, private_tmp)
+    except subprocess.TimeoutExpired:
+        out = Path(args.out).resolve()
+        meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+        meta["run_ok"] = False
+        meta["budget_exhausted"] = True
+        meta["problems"].append("量測預算耗盡，已保存完成部分")
+        _write_meta(out, meta)
+        return 4
     finally:
         shutil.rmtree(private_tmp, ignore_errors=True)
 
@@ -599,6 +617,16 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
     out = Path(args.out).resolve()
     platform = args.platform
     crates = tuple(args.crates) if args.crates else DEFAULT_CRATES
+    if not math.isfinite(args.max_seconds) or args.max_seconds <= 0:
+        print("--max-seconds 必須為有限正數", file=sys.stderr)
+        return 2
+    deadline = time.monotonic() + args.max_seconds
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired("coverage budget", args.max_seconds)
+        return left
     try:
         shard = parse_shard(args.shard) if getattr(args, "shard", None) is not None else None
     except ValueError as exc:
@@ -611,13 +639,15 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
     (out / "logs").mkdir(exist_ok=True)
     pool = out / "profraw"
     pool.mkdir()
-    prof, cov, host = llvm_tools()
+    (out / "run.tsv").touch()
+    _write_meta(out, {"schema": 1, "platform": platform, "run_ok": False, "problems": ["量測尚未完成"], "failed_binaries": []})
+    prof, cov, host = llvm_tools(deadline=deadline)
     commit = _git(root, "rev-parse", "HEAD").strip()
     dirty = bool(_git(root, "status", "--porcelain").strip())
     if dirty and not args.allow_dirty:
         print("工作樹不乾淨：量測結果會被 judge 拒收；先提交，或加 --allow-dirty 僅作開發用途", file=sys.stderr)
         return 2
-    toolchain = subprocess.run(["rustc", "-vV"], capture_output=True, text=True).stdout.splitlines()[0]
+    toolchain = subprocess.run(["rustc", "-vV"], capture_output=True, text=True, timeout=remaining()).stdout.splitlines()[0]
     meta: dict = {
         "schema": 1,
         "platform": platform,
@@ -636,8 +666,10 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
         "problems": [],
     }
     t_start = time.time()
+    meta["max_seconds"] = args.max_seconds
+    _write_meta(out, meta)
     if not args.skip_selfcheck:
-        ok, msg = selfcheck(out / "selfcheck", platform)
+        ok, msg = selfcheck(out / "selfcheck", platform, deadline=deadline)
         meta["selfcheck"] = {"ok": ok, "message": msg}
         print(("自檢通過：" if ok else "自檢失敗：") + msg, flush=True)
         if not ok:
@@ -649,7 +681,7 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
     # ---- 建置 ----
     # 工作區 crate 經 RUSTC_WORKSPACE_WRAPPER 以 opt-level=0 插樁；外部相依不插樁且以 opt-level=3 編譯。
     try:
-        wrapper_exe = build_workspace_wrapper(out / "wrapper", platform)
+        wrapper_exe = build_workspace_wrapper(out / "wrapper", platform, timeout=remaining())
     except RuntimeError as exc:
         meta["problems"].append(str(exc))
         _write_meta(out, meta)
@@ -659,7 +691,7 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
     print("建置：" + " ".join(cmd), flush=True)
     t0 = time.time()
     with open(out / "cargo-build.jsonl", "wb") as jf, open(out / "logs" / "build.log", "wb") as ef:
-        rc = subprocess.run(cmd, cwd=root, env=env, stdout=jf, stderr=ef).returncode
+        rc = build_with_timeout(cmd, cwd=root, env=env, stdout=jf, stderr=ef, timeout=remaining())
     meta["build_seconds"] = round(time.time() - t0, 1)
     if rc != 0:
         meta["problems"].append(f"cargo 建置失敗（rc={rc}），見 logs/build.log")
@@ -695,25 +727,38 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
 
     def do(b: TestBinary, ignored: str | None) -> BinaryResult:
         threads = "1" if ignored else args.threads
-        timeout = args.bin_timeout if ignored else binary_timeout(b, args.bin_timeout)
+        timeout = min(remaining(), args.bin_timeout if ignored else binary_timeout(b, args.bin_timeout))
         r = run_binary(b, run_env, logs, timeout=timeout, ignored=ignored, threads=threads)
         tag = f"{b.crate}::{b.name}" + (f"[--ignored {ignored}]" if ignored else "")
         print(f"  {'OK ' if r.returncode == 0 else 'FAIL'} {tag} rc={r.returncode} {r.seconds:.1f}s passed={r.passed} failed={r.failed}", flush=True)
         return r
 
     t0 = time.time()
-    outcome = run_all(selected_tests, lambda b: do(b, None))
-    results += outcome.results
-    failed = list(outcome.failed)
-    for pre in prefixes:
-        o2 = run_all(selected_tests, lambda b, pre=pre: do(b, pre))
-        results += o2.results
-        failed += o2.failed
+    pending = [(b, pre) for pre in [None, *prefixes] for b in selected_tests]
+    meta["unrun_binaries"] = [binary_id(b) for b, _ in pending]
+    _write_meta(out, meta)
+    failed: list[BinaryResult] = []
+    for index, (b, pre) in enumerate(pending):
+        if time.monotonic() >= deadline:
+            meta["budget_exhausted"] = True
+            meta["problems"].append("量測預算耗盡，停止派發測試")
+            break
+        r = do(b, pre)
+        results.append(r)
+        if r.returncode != 0:
+            failed.append(r)
+        # 每支程式結束即落盤；取消或下一支啟動失敗仍保留先前結果。
+        with open(out / "run.tsv", "a", encoding="utf-8") as f:
+            f.write(f"{r.crate}\t{r.name}\t{r.phase}\t{r.returncode}\t{r.seconds:.1f}\t{r.passed}\t{r.failed}\t{r.log.name}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        meta["failed_binaries"] = [f"{r.crate}::{r.name}[{r.phase}] rc={r.returncode}" for r in failed]
+        meta["unrun_binaries"] = [binary_id(b) for b, _ in pending[index + 1:]]
+        _write_meta(out, meta)
     meta["run_seconds"] = round(time.time() - t0, 1)
     meta["failed_binaries"] = [f"{r.crate}::{r.name}[{r.phase}] rc={r.returncode}" for r in failed]
-    with open(out / "run.tsv", "w", encoding="utf-8") as f:
-        for r in results:
-            f.write(f"{r.crate}\t{r.name}\t{r.phase}\t{r.returncode}\t{r.seconds:.1f}\t{r.passed}\t{r.failed}\t{r.log.name}\n")
+    _write_meta(out, meta)
+    remaining()
     # ---- 計數檔 ----
     rep = collect_profraw(pool, [root / "crates", private_tmp])
     meta["problems"].extend(rep.problems)
@@ -724,7 +769,7 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
         lst = out / "profraw.list"
         lst.write_text("\n".join(str(p) for p in rep.good) + "\n", encoding="utf-8")
         t0 = time.time()
-        m = subprocess.run(merge_command(prof, lst, out / "merged.profdata"), capture_output=True, text=True)
+        m = subprocess.run(merge_command(prof, lst, out / "merged.profdata"), capture_output=True, text=True, timeout=remaining())
         (out / "logs" / "merge.log").write_text(m.stdout + m.stderr, encoding="utf-8")
         meta["merge_seconds"] = round(time.time() - t0, 1)
         if m.returncode != 0:
@@ -738,7 +783,7 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
         objs = [b.path for b in plan.tests + plan.bins]
         rsp.write_text("\n".join(f"-object={p}" for p in objs) + "\n", encoding="utf-8")
         t0 = time.time()
-        e = subprocess.run(export_command(cov, out / "merged.profdata", rsp), capture_output=True, text=True)
+        e = subprocess.run(export_command(cov, out / "merged.profdata", rsp), capture_output=True, text=True, timeout=remaining())
         (out / "logs" / "export.log").write_text(e.stderr, encoding="utf-8")
         meta["export_seconds"] = round(time.time() - t0, 1)
         if e.returncode != 0:
@@ -774,7 +819,12 @@ def _run(args, private_tmp: Path) -> int:  # noqa: C901 - 流程式腳本，逐�
 
 
 def _write_meta(out: Path, meta: dict) -> None:
-    (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    pending = out / "meta.json.tmp"
+    with pending.open("w", encoding="utf-8") as f:
+        f.write(json.dumps(meta, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    pending.replace(out / "meta.json")
 
 
 # ---------------------------------------------------------------------------------------

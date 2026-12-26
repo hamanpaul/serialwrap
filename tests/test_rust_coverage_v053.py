@@ -2176,10 +2176,10 @@ def _fake_toolchain(monkeypatch, runner, *, selfcheck_ok: bool, export_text: str
 
     calls: list[list[str]] = []
     monkeypatch.setattr(
-        runner, "llvm_tools", lambda rustc="rustc": (Path("/llvm/llvm-profdata"), Path("/llvm/llvm-cov"), "x86_64-pc-windows-msvc")
+        runner, "llvm_tools", lambda rustc="rustc", **kw: (Path("/llvm/llvm-profdata"), Path("/llvm/llvm-cov"), "x86_64-pc-windows-msvc")
     )
     monkeypatch.setattr(runner, "_git", lambda root, *a: f"{COMMIT}\n" if a[0] == "rev-parse" else "")
-    monkeypatch.setattr(runner, "selfcheck", lambda work, platform="linux": (selfcheck_ok, "假自檢"))
+    monkeypatch.setattr(runner, "selfcheck", lambda work, platform="linux", **kw: (selfcheck_ok, "假自檢"))
     monkeypatch.setattr(runner, "collect_profraw", lambda pool, stray_roots=None: runner.PoolReport([Path(pool) / "a.profraw"], [], [], []))
 
     def fake_run(cmd, **kw):
@@ -2188,6 +2188,7 @@ def _fake_toolchain(monkeypatch, runner, *, selfcheck_ok: bool, export_text: str
         return subprocess.CompletedProcess(cmd, 0, stdout, "")
 
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner, "build_with_timeout", lambda cmd, **kw: fake_run(cmd, **kw).returncode)
     return calls
 
 
@@ -2500,3 +2501,113 @@ def test_k6_run_removes_its_private_temp_dir_when_a_step_raises(tmp_path, monkey
         _run_cli_in(tmp_path, "windows")
     assert made and made[0].parent == system_tmp
     assert not made[0].exists()
+
+
+def test_v1_completed_binary_is_durable_before_the_next_binary(tmp_path, monkeypatch):
+    """取消下一支程式時，上一支結果與失敗 manifest 已在磁碟，不等整批結束。"""
+    _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    bins = [runner.TestBinary(C1, n, tmp_path / n) for n in ("first", "second")]
+    monkeypatch.setattr(runner, "plan_binaries", lambda lines: runner.Plan(tests=bins))
+    out = tmp_path / "out"
+
+    def execute(b, env, logs, **kw):
+        meta = json.loads((out / "meta.json").read_text())
+        assert meta["run_ok"] is False
+        if b.name == "second":
+            assert "first\ttests\t0" in (out / "run.tsv").read_text()
+            raise KeyboardInterrupt("模擬取消")
+        log = logs / "first.log"
+        log.write_text("test result: ok. 1 passed; 0 failed\n")
+        return runner.BinaryResult(b.name, 0, 1.0, 1, 0, log, "tests", b.crate)
+
+    monkeypatch.setattr(runner, "run_binary", execute)
+    with pytest.raises(KeyboardInterrupt):
+        _run_cli_in(tmp_path, "windows")
+    assert "first\ttests\t0" in (out / "run.tsv").read_text()
+    assert json.loads((out / "meta.json").read_text())["run_ok"] is False
+
+
+def test_v1_budget_stops_before_next_binary_and_keeps_failure(tmp_path, monkeypatch):
+    """預算耗盡停止派發，不能把未執行的程式算成成功。"""
+    _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    bins = [runner.TestBinary(C1, n, tmp_path / n) for n in ("first", "second")]
+    monkeypatch.setattr(runner, "plan_binaries", lambda lines: runner.Plan(tests=bins))
+    now = [0.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: now[0])
+    seen = []
+
+    def execute(b, env, logs, **kw):
+        seen.append(b.name)
+        assert 0 < kw["timeout"] <= 10
+        now[0] = 11.0
+        return runner.BinaryResult(b.name, 101, 11.0, 0, 1, logs / "first.log", "tests", b.crate)
+
+    monkeypatch.setattr(runner, "run_binary", execute)
+    meta = _run_cli_in(tmp_path, "windows", "--max-seconds", "10")
+    assert seen == ["first"]
+    assert meta["run_ok"] is False
+    assert meta["budget_exhausted"] is True
+    assert meta["failed_binaries"] and "rc=101" in meta["failed_binaries"][0]
+    assert meta["unrun_binaries"] == [runner.binary_id(bins[1])]
+
+
+def test_v1_build_budget_retains_incomplete_records(tmp_path, monkeypatch):
+    """預算亦涵蓋建置，不能只限制每支測試程式。"""
+    _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+
+    def build(*args, **kw):
+        assert 0 < kw["timeout"] <= 10
+        raise runner.subprocess.TimeoutExpired("cargo", kw["timeout"])
+
+    monkeypatch.setattr(runner, "build_with_timeout", build)
+    meta = _run_cli_in(tmp_path, "windows", "--max-seconds", "10")
+    assert meta["run_ok"] is False
+    assert meta["budget_exhausted"] is True
+    assert (tmp_path / "out" / "run.tsv").read_text() == ""
+    assert (tmp_path / "out" / "logs").is_dir()
+
+
+def test_v2_observed_plan_is_complete_balanced_and_order_independent():
+    runner = _sub("runner")
+    data = runner.WINDOWS_DURATIONS
+    bins = [runner.TestBinary(crate, name, Path(name), kind=kind)
+            for crate, kind, name in (ident.split("::") for ident in data["binaries"])]
+    parts = [runner.select_shard_binaries(bins, index, 4) for index in range(1, 5)]
+    ids = [runner.binary_id(b) for part in parts for b in part]
+    assert len(ids) == len(set(ids)) == len(bins)
+    assert set(ids) == set(data["binaries"])
+    for index, part in enumerate(parts, 1):
+        assert sum(runner.SHARD_WEIGHTS[(b.crate, b.kind, b.name)] for b in part) + data["build_seconds"] <= 3600
+        assert part == runner.select_shard_binaries(list(reversed(bins)), index, 4)
+    assert data["binaries"]["sw-core::test::i363_quiet_starvation"]["seconds"] >= 900
+    assert data["binaries"]["sw-core::test::v053_convergence"]["seconds"] >= 900
+
+
+def test_v2_observed_plan_includes_every_integration_test_source():
+    """接續分支新增測試程式時，不能只驗證舊清單自身完整。"""
+    root = Path(__file__).resolve().parents[1]
+    required = {
+        f"{crate.name}::test::{source.stem}"
+        for crate in (root / "crates").glob("sw-*")
+        for source in (crate / "tests").glob("*.rs")
+    }
+    assert required <= set(_sub("runner").WINDOWS_DURATIONS["binaries"])
+
+
+def test_v1_workflow_preserves_records_after_cancel_or_prerequisite_failure():
+    for name in ("coverage-linux", "coverage-windows"):
+        job = _workflow()["jobs"][name]
+        steps = job["steps"]
+        upload = next(i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", "")))
+        fallback = steps[upload - 1]
+        assert "always()" in str(fallback["if"])
+        assert all(part in fallback["run"] for part in ("run.tsv", "meta.json", '"logs"', '"run_ok": False'))
+        assert "--max-seconds 4200" in "\n".join(s.get("run", "") for s in steps)
+        assert job["timeout-minutes"] * 60 > 4200 + 600
+        assert all(part in steps[upload]["with"]["path"] for part in ("run.tsv", "meta.json", "/logs"))
