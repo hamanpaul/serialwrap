@@ -422,7 +422,7 @@ struct GateQuiet {
 
 #[derive(Clone, Debug)]
 struct QuietCandidate {
-    /// 候選在原始 RX 中的起點（絕對字元偏移，含同一行 CR 重畫後的新位置）。
+    /// 實際 prompt 在原始 RX 中的起點（絕對字元偏移，含 E1 的同列重畫）。
     prompt_start: u64,
     /// issue 264 H3(d)：結案時交給半行判定的 prompt（發布時刻為此候選成為可採用的那批發布時刻，G5）。
     settled: Option<SettledPrompt>,
@@ -6900,7 +6900,16 @@ fn append_human_gate_segments_locked(
         return 0;
     }
     let mut segments = 0;
+    let mut remaining = decoded;
     for segment in decoded.split_inclusive('\n') {
+        // E4：前一段已結清時，剩餘內容一次附加／修剪，與進入函式時閒置的路徑相同。
+        if human.human_lines == 0 && !human.pending_human {
+            window.text.push_str(remaining);
+            window.trim_to_limit();
+            settle_half_line_ctrl_c_locked(human, window, prompt, epoch);
+            break;
+        }
+        remaining = &remaining[segment.len()..];
         // 與零間隔分批相同：上一段可能在 Q=0 或已滿 C 時結案，先定下半行判定再追加。
         settle_due_quiet_locked(human, window, rx_at);
         freeze_due_half_line_judgement_locked(human, window, rx_at);
@@ -7162,7 +7171,7 @@ fn classify_human_lines_locked(
         .line_quiet
         .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
     quiet.observe_rx(rx_at, published_at, quiet_ns, adoption == PromptAdoption::QuietOrCap);
-    let prompt_start = prompt_segment(window, segment_start).map_or(segment_start, |(start, _)| start);
+    let prompt_start = prompt_segment(window, segment_start, prompt).map_or(segment_start, |(start, _)| start);
     if quiet.candidate.as_ref().map(|candidate| candidate.prompt_start) != Some(prompt_start) {
         quiet.candidate = Some(QuietCandidate {
             prompt_start,
@@ -7388,7 +7397,7 @@ fn settle_pending_human_locked(
         .pending_quiet
         .get_or_insert_with(|| GateQuiet::new(epoch, published_at, rx_at));
     quiet.observe_rx(rx_at, published_at, quiet_ns, adoption == PromptAdoption::QuietOrCap);
-    let prompt_start = prompt_segment(window, segment_start).map_or(segment_start, |(start, _)| start);
+    let prompt_start = prompt_segment(window, segment_start, prompt).map_or(segment_start, |(start, _)| start);
     if quiet.candidate.as_ref().map(|candidate| candidate.prompt_start) != Some(prompt_start) {
         quiet.candidate = Some(QuietCandidate {
             prompt_start,
@@ -7600,7 +7609,7 @@ fn freeze_due_half_line_judgement_locked(
 /// issue 264 H3(d)：由讓 human 行結案的候選段取得 prompt 字面。
 ///
 /// 候選一律由批 0 分類器認定。同一段的 prompt 之後可能已接著先打好的內容，而且內容本身也以 prompt 符號結尾（例如
-/// `echo # `），使整段都被採用；因此取分類器單獨也會採用的最短前綴。只看段內最後一次 CR 重畫之後的部分。
+/// `echo # `），使整段都被採用；因此取分類器單獨也會採用的最短前綴。E1 的身分與字面共用實際含 prompt 的重畫起點。
 fn settled_prompt(
     window: &RxWindow,
     segment_start: u64,
@@ -7608,7 +7617,7 @@ fn settled_prompt(
     epoch: u64,
     published_at: Mono,
 ) -> Option<SettledPrompt> {
-    let (prompt_start, line) = prompt_segment(window, segment_start)?;
+    let (prompt_start, line) = prompt_segment(window, segment_start, prompt)?;
     let blank = |ch: char| matches!(ch, ' ' | '\t');
     let symbol = |ch: char| matches!(ch, '#' | '$' | '>' | '%');
     let shortest = line
@@ -7639,16 +7648,28 @@ fn settled_prompt(
     })
 }
 
-/// D2：掃描仍以換行段記帳，身分與半行判定共用 CR 重畫後的原始 RX 起點。
-/// 行尾 CR 屬於換行，不建立新身分；畫面相同但位置不同的 prompt 仍是新候選。
-fn prompt_segment(window: &RxWindow, segment_start: u64) -> Option<(u64, &str)> {
+/// E1／E2：掃描仍以換行段記帳，human 行與 pending 的身分取最後一個含 prompt 的重畫起點。
+/// 行首、非行尾 CR、CSI G／1G 之後皆可起畫；最後的 log 重畫沒有 prompt 時沿用前一個，
+/// 保留該 prompt 的發布時刻與已定下的半行判定。字面相同但原始 RX 位置不同仍是新身分。
+fn prompt_segment<'a>(window: &'a RxWindow, segment_start: u64, prompt: &PyRegex) -> Option<(u64, &'a str)> {
     let skipped = usize::try_from(segment_start.checked_sub(window.trimmed)?).ok()?;
     let (start, _) = window.text.char_indices().nth(skipped)?;
     let segment = window.text[start..]
         .split('\n')
         .next()?
         .trim_end_matches('\r');
-    let redraw = segment.rfind('\r').map_or(0, |index| index + 1);
+    let redraw = segment.char_indices().rev().filter_map(|(index, ch)| {
+        match ch {
+            '\r' => Some(index + 1),
+            '\u{1b}' if segment[index..].starts_with("\x1b[G") => Some(index + 3),
+            '\u{1b}' if segment[index..].starts_with("\x1b[1G") => Some(index + 4),
+            _ => None,
+        }
+    }).chain(std::iter::once(0)).find(|start| {
+        let suffix = &segment[*start..];
+        crate::command_completion::human_line_reclassified_candidate(suffix, prompt)
+            || crate::command_completion::human_line_prompt_candidate(suffix, prompt)
+    })?;
     Some((segment_start.saturating_add(segment[..redraw].chars().count() as u64), &segment[redraw..]))
 }
 
@@ -10404,6 +10425,55 @@ mod issue264_half_line_tests {
         let quiet = human.line_quiet.as_ref().unwrap();
         assert_eq!((quiet.first_at, quiet.last_rx_at), (12 * MS, 10 * MS));
         assert_eq!(quiet.candidate.as_ref().unwrap().settled.as_ref().unwrap().published_at, 12 * MS);
+    }
+
+    /// E1：human 行與 pending 使用同一個實際 prompt 起點；單純 log 重畫不換身分。
+    #[test]
+    fn i415_e1_human_and_pending_share_redraw_identity() {
+        for (before, after) in [
+            ("\r\n", "root@t:/# \rlog\r\n"),
+            ("\r\nroot@t:/old# \r", "\x1b[2Kroot@t:/new# "),
+            ("\r\nroot@t:/old# \x1b[1G", "\x1b[2Kroot@t:/new# "),
+            ("\r\nroot@t:/old# \x1b[G", "\x1b[2Kroot@t:/new# \rlog\r\n"),
+            ("\r\n雜訊\r\n", "root@t:/# \rlog\r\n"),
+        ] {
+            let rig = Rig::new(4096);
+            rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
+            rig.human(b"less f\r");
+            rig.human(b"q");
+            let base = {
+                let window = rig.rx.inner.lock().unwrap();
+                window.trimmed + window.text.chars().count() as u64
+            };
+            rig.publish(&format!("{before}{after}"));
+            let expected = base + before.chars().count() as u64;
+            let gate = rig.rx.actor_dispatch_gate();
+            let human = gate.state.lock().unwrap();
+            for quiet in [&human.line_quiet, &human.pending_quiet] {
+                assert_eq!(quiet.as_ref().unwrap().candidate.as_ref().unwrap().prompt_start,
+                    expected, "before={before:?} after={after:?}");
+            }
+        }
+    }
+
+    /// E4：批次中途兩種仲裁皆結清，後綴直接走一次附加／修剪的閒置路徑。
+    #[test]
+    fn i415_e4_mid_batch_idle_appends_remainder_once() {
+        let rig = Rig::new(4096);
+        rig.rx.set_line_quiet_override_for_test(Some(0));
+        rig.human(b"sh job.sh\r");
+        let gate = rig.rx.actor_dispatch_gate();
+        let prompt = gate.prompt_regex();
+        let mut human = gate.state.lock().unwrap();
+        let mut window = rig.rx.inner.lock().unwrap();
+        let before = window.text.clone();
+        let batch = "\r\nroot@t:/# \r\nlog1\nlog2\nend";
+        assert_eq!(super::append_human_gate_segments_locked(
+            &mut human, &mut window, batch, prompt.as_deref(), rig.epoch, 10 * MS, 12 * MS,
+        ), 2, "結清後不再逐段仲裁後綴");
+        assert_eq!(human.human_lines, 0);
+        assert!(!human.pending_human);
+        assert_eq!(window.text, format!("{before}{batch}"));
     }
 
     /// D2：暫不可採用、只能 C 與 Q／C 三種資格切換，仍交出原 prompt 的半行資料。
