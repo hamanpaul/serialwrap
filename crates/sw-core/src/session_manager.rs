@@ -3995,26 +3995,9 @@ impl Shared {
     /// `_spawn_attach`：stopping gate、released／inflight 去重；需要再解析或尚無 session 時起 attach worker。自動路徑
     /// （掃描、bootstrap、關閉後補排）用；等待名稱穩定（BC-34 H1）的裝置略過，由 `scan_completed` 結束等待時再排。
     fn spawn_attach(self: &Arc<Self>, by_id: &str) {
-        let snap = self.model_snapshot();
-        let inner = lock(&self.inner);
-        if inner.settling.values().any(|s| s.key == by_id) {
+        if lock(&self.inner).settling.values().any(|s| s.key == by_id) {
             return;
         }
-        // D2：改 profile 後仍由舊 sid 保護的同 COM，不能因舊名稱尚未列舉就自動開新 target。
-        // 只有同次快照已唯一證明是兩塊不同板時才放行；之後看見同板別名也不重試搬移。
-        if let Some(target) = inner.session_by_id(by_id).filter(|e| self.yaml_declared.contains_key(&e.sid)) {
-            if snap.released.iter().any(|(sid, row)| {
-                !self.yaml_declared.contains_key(sid)
-                    && sid.rsplit_once(':').is_some_and(|(_, com)| com == target.profile.com)
-                    && row.by_id_str().is_some_and(|old| {
-                        !matches!((scan_identity(&inner.raw_devices, old), scan_identity(&inner.raw_devices, by_id)),
-                            (Ok(Some(a)), Ok(Some(b))) if a != b)
-                    })
-            }) {
-                return;
-            }
-        }
-        drop(inner);
         self.spawn_attach_with(by_id, false, false, None);
     }
 
@@ -6007,7 +5990,7 @@ impl Shared {
         raw_bindings: &IndexMap<String, String>,
         initial_devices: &[(String, DeviceInfo)],
     ) -> ReleasedMigration {
-        // D1～D3：同字串沿用離線規則，但不能略過已知的多板歧義。
+        // E1：同字串沿用離線規則，但不能略過已知的多板歧義。
         let same_device = |a: &str, b: &str| same_scanned_device(initial_devices, a, b);
         let target_sids: HashSet<String> = profiles.iter().map(target_sid).collect();
         let mut out = ReleasedMigration::default();
@@ -9270,15 +9253,12 @@ impl SessionManager {
                 // S2-PAR-wp510r R5（G-8、P8-3786805-1）：帶 manager 在鎖內取得的裝置快照與呼叫者原 selector；OD-63 佔位的 W1
                 // 也經 actor（設計 §3.1.4 W1 第 1 步），不再有 manager 專用的交接路徑。
                 let device = {
-                    let snap = self.shared.model_snapshot();
                     let inner = lock(&self.shared.inner);
-                    inner.sessions.get(sid).and_then(|entry| {
-                        let by_id = &entry.profile.device_by_id;
-                        // D3：保護名稱集合不等於可收回的實體。列內舊名與目前 target 必須仍屬同板。
-                        let permitted = snap.released.get(sid).and_then(ReleasedRow::by_id_str)
-                            .is_none_or(|old| same_scanned_device(&inner.raw_devices, old, by_id));
-                        permitted.then(|| inner.device_path(by_id)).flatten().map(str::to_string)
-                    })
+                    inner
+                        .sessions
+                        .get(sid)
+                        .map(|entry| entry.profile.device_by_id.clone())
+                        .and_then(|by_id| inner.device_path(&by_id).map(str::to_string))
                 };
                 SessionRequest::DeviceAttachRouted {
                     force,

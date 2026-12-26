@@ -1,4 +1,4 @@
-//! issue 435：D1～D5。以正式啟動流程、真 state.json 與純記憶體 UART 驗證；不開實體裝置。
+//! issue 435：E1～E4。以正式啟動流程、真 state.json 與純記憶體 UART 驗證；不開實體裝置。
 #![cfg(feature = "test-fakes")]
 
 mod support;
@@ -12,7 +12,7 @@ use std::time::Duration;
 use support::*;
 use sw_core::session_manager::SessionManager;
 use sw_core::state_store::{load_state, serialize_state, LoadedState, ReleasedRow};
-use sw_pal::traits::{DeviceInfo, DeviceSource, PalError, PalResult, SockTimeout};
+use sw_pal::traits::{DeviceInfo, DeviceSource, PalError, PalResult, SockTimeout, WatcherEvent};
 use sw_proto::pyjson::{loads, PyDict, PyValue};
 
 const OLD: &str = "old:COM0";
@@ -70,6 +70,48 @@ impl DeviceSource for Source {
     }
 }
 
+/// 每次由測試提供一輪掃描；無新快照時的有界等待只供 watcher 停止，不以時間判定成功。
+struct WatchSource(crossbeam_channel::Receiver<Vec<(String, DeviceInfo)>>);
+
+impl DeviceSource for WatchSource {
+    fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> {
+        self.0.recv_timeout(Duration::from_millis(100))
+            .map_err(|_| PalError::io(5, "測試掃描來源沒有下一輪"))
+    }
+}
+
+/// 正式 watcher 完成一輪 Delta（含 ack）→ Tick；處理完才觀察開埠與 session。
+fn watch_scan(m: &SessionManager, baseline: Vec<(String, DeviceInfo)>, snapshot: &[(String, DeviceInfo)])
+    -> Vec<PyDict>
+{
+    let (source_tx, source_rx) = crossbeam_channel::unbounded();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded();
+    source_tx.send(snapshot.to_vec()).unwrap();
+    let (added, removed) = sw_pal::device_watcher::DeviceWatcher::diff(&baseline, snapshot);
+    // 每次只觀察一輪；下一輪輪詢前由 stop 取消長等待，沒有掃描來源逾時或額外 Tick。
+    let watcher = sw_pal::device_watcher::DeviceWatcher::start_with_baseline(
+        Box::new(WatchSource(source_rx)), Duration::from_secs(3600), event_tx, sw_pal::native().clock, baseline,
+    );
+    if !added.is_empty() || !removed.is_empty() {
+        let delta = event_rx.recv_timeout(GUARD).unwrap();
+        assert!(matches!(delta, WatcherEvent::Delta { ack: Some(_), .. }), "掃描變更應先送帶 ack 的 Delta");
+        m.watcher_sender().send(delta).unwrap();
+        m.on_tick();
+    }
+    let tick = event_rx.recv_timeout(GUARD).unwrap();
+    assert!(matches!(tick, WatcherEvent::Tick), "每輪掃描最後必須送 Tick");
+    m.watcher_sender().send(tick).unwrap();
+    m.on_tick();
+    for (name, info) in snapshot {
+        for key in std::iter::once(name).chain(info.aliases.iter()) {
+            assert!(m.wait_attach_idle_for_test(key, GUARD), "掃描後開埠作業必須結算：{key}");
+        }
+    }
+    let states = m.list_sessions();
+    watcher.stop();
+    states
+}
+
 struct Run {
     sessions: Vec<PyDict>,
     late_sessions: Vec<PyDict>,
@@ -80,10 +122,11 @@ struct Run {
     tx: Vec<usize>,
     reclaim: Option<PyDict>,
     late_opens: Vec<Vec<usize>>,
+    late_states: Vec<Vec<PyDict>>,
 }
 
 /// 在 WatcherStart 明確事件取樣（尚未啟動 watcher）；EndpointWritten 事件通知 client 停機。
-/// late 由測試直接送完整掃描，模擬離線或首掃失敗後才上線，不靠 sleep 猜進度。
+/// late 透過正式 watcher 產生 Delta（含 ack）→ Tick，不額外呼叫 bootstrap_attach。
 fn run(
     env: &IsolatedEnv,
     declared: &str,
@@ -140,6 +183,7 @@ fn scenario(
     )).unwrap();
     let scans = Arc::new(AtomicUsize::new(0));
     let count = scans.clone();
+    let baseline = if fail_first { vec![] } else { devices.clone() };
     let reclaim_reply = Arc::new(Mutex::new(None));
     let reclaim_hook = reclaim_reply.clone();
     platform.devices = Box::new(move |_| Box::new(Source {
@@ -150,6 +194,8 @@ fn scenario(
     let probes = handles.devices.clone();
     let late_opens = Arc::new(Mutex::new(Vec::new()));
     let late_opens_hook = late_opens.clone();
+    let late_states = Arc::new(Mutex::new(Vec::new()));
+    let late_states_hook = late_states.clone();
     let observed = Arc::new(Mutex::new((Vec::new(), Vec::new(), 0)));
     let observed_hook = observed.clone();
     let scans_hook = scans.clone();
@@ -170,14 +216,13 @@ fn scenario(
                     *reclaim_hook.lock().unwrap() = Some(m.route(NEW, sw_core::session_core::SessionRequest::DeviceAttach { force: false }, GUARD).unwrap());
                     result.1 = m.list_sessions();
                 }
+                // 每輪各啟動一次正式 watcher，以上一輪結果為 baseline；避免快照間有未結算工作。
+                let mut previous = baseline.clone();
                 for snapshot in &late {
-                    m.update_devices(snapshot);
-                    m.bootstrap_attach();
-                    for (name, _) in snapshot {
-                        assert!(m.wait_attach_idle_for_test(name, GUARD), "上線通知必須完成，不能留下自動開埠在途");
-                    }
-                    result.1 = m.list_sessions();
+                    result.1 = watch_scan(&m, previous, snapshot);
+                    late_states_hook.lock().unwrap().push(result.1.clone());
                     late_opens_hook.lock().unwrap().push(probes.iter().map(|d| d.open_attempts()).collect());
+                    previous = snapshot.clone();
                 }
             }
             if event == TraceEvent::EndpointWritten { ready_tx.send(()).unwrap(); }
@@ -191,10 +236,11 @@ fn scenario(
     let (state, _) = load_state(&env.state_dir.join("state.json"), &*sw_pal::native().fs).unwrap();
     let reclaim = reclaim_reply.lock().unwrap().clone();
     let late_opens = late_opens.lock().unwrap().clone();
+    let late_states = late_states.lock().unwrap().clone();
     Run { sessions, late_sessions, state, bytes, scans_before_watcher,
         opens: handles.devices.iter().map(|d| d.open_attempts()).collect(),
         tx: handles.devices.iter().map(|d| d.tx_len()).collect(),
-        reclaim, late_opens }
+        reclaim, late_opens, late_states }
 }
 
 fn state_of(rows: &[PyDict], sid: &str) -> Option<String> {
@@ -346,22 +392,48 @@ fn d1_explicit_reclaim_uses_current_yaml_target() {
     assert_eq!(r.opens, vec![1]);
 }
 
-/// D2／finding 1：舊名比 YAML 宣告名晚一輪出現；每輪開埠作業結算後都必須零開埠。
+/// E3：離線啟動，兩名同輪出現或未知名先到時，正式 watcher 與既有 Y12／H1 保持零開埠。
 #[test]
-fn d2_old_released_name_arriving_last_never_auto_opens() {
-    for failed in [false, true] {
+fn e3_offline_then_watcher_names_keep_old_release() {
+    for unknown_first in [false, true] {
         let env = isolated_env();
         let id = env.by_id_dir.join("usb-A").display().to_string();
         let path = env.by_path_dir.join("port-A").display().to_string();
         seed(&env, &path);
-        let r = scenario(&env, &id, vec![], failed,
-            vec![vec![board(&id, "", REAL)], vec![board(&id, &path, REAL)]], false, false, false);
-        assert_eq!(r.late_opens, vec![vec![0], vec![0]]);
-        assert_eq!(state_of(&r.late_sessions, OLD).as_deref(), Some("RELEASED"));
-        assert_eq!(state_of(&r.late_sessions, NEW).as_deref(), Some("DETACHED"));
+        let online = vec![board(&id, &path, REAL)];
+        let mut rounds = Vec::new();
+        if unknown_first { rounds.push(vec![board("temporary", "", REAL)]); }
+        rounds.push(online.clone());
+        rounds.push(online);
+        let r = scenario(&env, &id, vec![], false, rounds, false, false, false);
+        assert_eq!(r.late_opens, vec![vec![0]; if unknown_first { 3 } else { 2 }]);
+        for states in &r.late_states {
+            assert_eq!(state_of(states, OLD).as_deref(), Some("RELEASED"));
+            assert_eq!(state_of(states, NEW).as_deref(), Some("DETACHED"));
+        }
         assert!(r.state.released.contains_key(OLD));
-        assert!(r.tx.iter().all(|n| *n == 0));
+        assert!(!r.state.released.contains_key(NEW));
+        assert_eq!(r.tx, vec![0]);
     }
+}
+
+/// E3：宣告名先到時照 0.5.2 接上 target；舊名下一輪才出現，不自動搬移舊列。
+#[test]
+fn e3_declared_name_before_released_name_matches_baseline() {
+    let env = isolated_env();
+    let id = env.by_id_dir.join("usb-A").display().to_string();
+    let path = env.by_path_dir.join("port-A").display().to_string();
+    seed(&env, &path);
+    let r = scenario(&env, &id, vec![], false,
+        vec![vec![board(&id, "", REAL)], vec![board(&id, &path, REAL)]], false, false, false);
+    assert_eq!(r.late_opens, vec![vec![1], vec![1]]);
+    for states in &r.late_states {
+        assert_eq!(state_of(states, OLD).as_deref(), Some("RELEASED"));
+        assert_eq!(state_of(states, NEW).as_deref(), Some("ATTACHED"));
+    }
+    assert!(r.state.released.contains_key(OLD));
+    assert!(!r.state.released.contains_key(NEW));
+    assert_eq!(r.tx, vec![0]);
 }
 
 /// D3／finding 2：即使字串相等，首掃已知多板共名也不得搬移。
@@ -382,21 +454,20 @@ fn d3_equal_but_ambiguous_name_keeps_old_row() {
     assert!(!wal.contains("released_row_migrated"));
 }
 
-/// D3／D4／finding 3：搬移後換插槽，三次真檔重啟及明確收回都不能開到另一塊板。
+/// E4：搬移後兩名改指不同板，明確 device attach 仍開 target 目前宣告的板，成功即結束整個釋出狀態。
 #[test]
-fn d3_migrated_names_split_between_boards_reject_reclaim() {
+fn e4_explicit_attach_opens_current_target_and_ends_release() {
     let env = isolated_env();
     let id = env.by_id_dir.join("usb-A").display().to_string();
     let path = env.by_path_dir.join("port-A").display().to_string();
     seed(&env, &id);
     assert_moved(&run(&env, &path, vec![board(&id, &path, REAL)], false, None, false), &id);
-    for _ in 0..3 {
-        let r = run_with_reclaim(&env, &path,
-            vec![board(&id, "moved-slot", REAL), board("b", &path, "/dev/sw-435-b")], false, None, false, true);
-        assert_eq!(r.reclaim.as_ref().unwrap().get("ok"), Some(&PyValue::Bool(false)), "{:?}", r.reclaim);
-        assert_eq!(r.opens, vec![0, 0], "不得開到 B，也不得擅自改收回 A");
-        assert_eq!(r.state.released.get(NEW), Some(&row(&id)));
-    }
+    let r = run_with_reclaim(&env, &path,
+        vec![board(&id, "moved-slot", REAL), board("b", &path, "/dev/sw-435-b")], false, None, false, true);
+    assert_eq!(r.reclaim.as_ref().unwrap().get("ok"), Some(&PyValue::Bool(true)), "{:?}", r.reclaim);
+    assert_eq!(r.opens, vec![0, 1], "明確開啟目前宣告的 B");
+    assert_eq!(state_of(&r.late_sessions, NEW).as_deref(), Some("ATTACHED"));
+    assert!(r.state.released.is_empty(), "成功收回應清除整個 released 列");
 }
 
 /// D1／單板歸屬／finding 4：其他 target 的 binding 不得冒充 released 列的 sid 擁有者。
