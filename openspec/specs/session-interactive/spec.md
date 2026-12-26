@@ -369,9 +369,9 @@ mirror SHALL 隨目前存活的 TCP raw owner（active、suspended 或 pending�
 
 ### Requirement: Rust TCP human lease 明確撤權與 lifetime 清除
 
-明確 `interactive_close` 關閉仍登記 TCP client 的 human lease（不論是 mirror 或普通 lease）後，同步不得立即補回 mirror。self-heal、retained／stash 還原與 `interactive_open` 等既有授權路徑重新授予該 client 時，以目前 console lifetime 清除撤權，並維持各路徑修前的 Lease／LeaseIndex 記法；`interactive_open` 的普通 human lease 仍是 `Insert`，不帶 mirror 標記。`console_detach`、EOF、stale prune 與 release close-all 會在該 lifetime 離開 console table 時立即清除撤權，不等待 EOF。
-
 EOF 與 detach SHALL 依 `(client_id, client_lifetime)` 精確移除 mirror，不呼叫清 owner 的路徑。
+
+明確 `interactive_close` 關閉仍登記 TCP client 的 human lease（不論是 mirror 或普通 lease）後，同步不得立即補回 mirror。self-heal、retained／stash 還原與 `interactive_open` 等既有授權路徑重新授予該 client 時，以目前 console lifetime 清除撤權，並維持各路徑修前的 Lease／LeaseIndex 記法；`interactive_open` 的普通 human lease 仍是 `Insert`，不帶 mirror 標記。`console_detach`、EOF、stale prune 與 release close-all 會在該 lifetime 離開 console table 時立即清除撤權，不等待 EOF。
 
 #### Scenario: 明確 close 不立即補回 mirror
 

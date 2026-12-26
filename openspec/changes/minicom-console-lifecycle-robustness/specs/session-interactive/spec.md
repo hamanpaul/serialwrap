@@ -120,14 +120,19 @@ bridge SHALL 另提供一個**原子條件式 grant** primitive：於單次 `_st
 - **WHEN** session READY、原子快照顯示無 owner/無 suspended owner/非 agent/非 flash、無 lease、有活 primary console
 - **THEN** 下一次 readiness tick SHALL 透過原子條件式 grant 設 bridge owner 並開出對應 `human:<primary_cid>` lease，使該 console 後續鍵入走 raw 透傳
 
-### Requirement: raw ownership SHALL 永遠由 session lease 背書
-
-daemon SHALL NOT 在 bridge 層設定 `_interactive_owner` 而無對應 lease（ownership 必須永遠由 lease 背書，以確保 agent 命令路徑能正確 suspend、不致 human 鍵入污染命令）。
-
 #### Scenario: 第二個活 console 不奪 owner
 
 - **WHEN** 已有一個持 lease 的活 human owner，第二個活 console 連入
 - **THEN** 自癒/接管 SHALL NOT 把 ownership 從第一個活 owner 奪走（原子條件式 grant 因 `interactive_owner` 非 None 而失敗；維持既有「第二 console 不奪權」契約）
+
+### Requirement: raw ownership SHALL 永遠由 session lease 背書
+
+daemon SHALL NOT 在 bridge 層設定 `_interactive_owner` 而無對應 lease（ownership 必須永遠由 lease 背書，以確保 agent 命令路徑能正確 suspend、不致 human 鍵入污染命令）。
+
+#### Scenario: raw owner 與 session lease 成對
+
+- **WHEN** daemon 在 bridge 層設定 `_interactive_owner`
+- **THEN** 有對應 session-layer lease，ownership 永遠由 lease 背書
 
 ### Requirement: 自癒 grant 失敗 SHALL 留待下次 tick 重評
 

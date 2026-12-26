@@ -119,10 +119,10 @@ self_test 的所有 return SHALL 在最外層 dict 包含：
 
 ### Requirement: ATTACHED 排除既有子分類並命中 bootloader 後的 self_test 證據欄位
 
+`BOOTLOADER_RX_TAIL_BYTES` SHALL 為 daemon 內部常數（`sw_core/constants.py`，初值 512），不暴露為 RPC 入參。
+
 - `matched_prompt: str` — 命中的 regex 字面值。
 - `rx_tail: str` — `clean_text(bridge.rx_tail(BOOTLOADER_RX_TAIL_BYTES))` 的結果，作為 agent 判斷階段（kernel banner / boot menu / U-Boot prompt）的證據。
-
-`BOOTLOADER_RX_TAIL_BYTES` SHALL 為 daemon 內部常數（`sw_core/constants.py`，初值 512），不暴露為 RPC 入參。
 
 #### Scenario: bootloader prompt visible in RX tail
 
