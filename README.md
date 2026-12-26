@@ -165,6 +165,8 @@ Reload and alias assignment are serialized, preserving existing offline assignme
 For chained or self-rebooting commands such as `firstboot -y && reboot` or
 `sysupgrade`, use `cmd submit --expect-reboot`; see [explicit reboot](docs/expect-reboot.md).
 
+Since Rust 0.5.3 (BC-50), `session list` always includes every registered session in session ID order. All actors share one three-second query deadline starting after the shared console-holder scan; the scan has its own existing timing. Identity and alias stay fixed to that request's registration snapshot; an actor reply from a different profile or binding is not used. An actor that does not reply keeps its row with `stale: true` and `stale_reason: "actor_unresponsive"`: identity comes from the manager, non-null runtime fields show their last known values, and unknown nullable fields are `null`. A matching committed release record retains `released_by`, `released_at`, and `released_reason`. `serialwrap-minicom` skips stale rows for automatic selection, waiting, and reconnection; an explicit stale selector reports that it is unresponsive. Background result lookup keeps owner priority and skips unresponsive non-owners. Treat the entire stale row as unknown, even if its last known state says `READY` or `RELEASED`; it cannot prove that a session is idle or safe to flash or update. Healthy rows omit both stale fields, and the CLI forwards the JSON unchanged. The default five-second client timeout leaves time for the fallback reply. `health.status` counts all registered sessions; `doctor` does not list individual sessions. Safety checks requiring every actor to reply still fail closed. Python 0.4.x is unchanged.
+
 ### Human consoles
 
 - The first human console on an `ATTACHED` or `READY` session gets raw interactive ownership, so arrow keys, Tab, and escape sequences work as in plain minicom. Later consoles use the line buffer.
@@ -395,6 +397,8 @@ serialwrap cmd submit --selector COM0 --mode line --source agent:diag --cmd "ifc
 serialwrap cmd status --cmd-id <cmd_id>
 serialwrap-minicom COM0          # 經 broker 開 human console
 ```
+
+Rust 0.5.3 起（BC-50），`session list` 一定依 session ID 排序列出所有已登記的 session，所有 actor 在共用的 console 持有者掃描結束後，共用三秒查詢期限；掃描沿用既有計時。身分與 alias 固定取本次登記快照，actor 回覆若已換成另一版 profile 或綁定則不採用。未回應的 actor 保留一列，附 `stale: true` 與 `stale_reason: "actor_unresponsive"`：身分取 manager 資料，非空執行期欄位為最後已知值，未知且可空的欄位為 `null`。同 SID、同裝置且最後狀態為 RELEASED 的已提交紀錄會保留 `released_by`、`released_at` 與 `released_reason`。`serialwrap-minicom` 自動選列、等待與重接均略過 stale 列，明確指定時回報未回應；背景結果查詢保留 owner 優先，但略過未回應的非 owner。整列目前狀態應視為未知，即使最後已知狀態為 `READY` 或 `RELEASED`，也不能據此判為閒置、允許燒錄或更新。正常列不帶這兩個欄位，CLI 原樣轉交 JSON。用戶端預設五秒期限保留了取得 fallback 回覆的時間。`health.status` 計入所有已登記的 session；`doctor` 不逐列顯示 session。需要所有 actor 成功回覆的安全檢查維持失敗時拒絕。Python 0.4.x 不變。
 
 - 不要直接開 tty（`minicom -D /dev/ttyUSBx`）：daemon 持有裝置時會獨占鎖住，直接開啟會失敗或與 daemon 搶 tty。請用 `serialwrap-minicom` 或 `session console-attach`，要交給外部工具則用 `device release`。
 - 用 `/dev/serial/by-id/` 路徑綁定。多塊板子用同款 USB-serial 晶片時 by-id 會相同，改用 `/dev/serial/by-path/`。不要綁 `/dev/ttyUSB*`。

@@ -137,6 +137,8 @@ pub fn device_sort_key(by_id: &str, by_path: Option<&str>) -> (String, String) {
 
 /// actor 請求的一般等待上限（manager 內部查詢）。
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// BC-50 L7：清單留兩秒給預設五秒用戶端的掃描與回覆成本。
+const LIST_QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 /// issue 282：停機最多等待 echo-paced 命令列收尾的共用期限。
 const SHUTDOWN_LINE_SETTLE_BUDGET: Duration = Duration::from_millis(1250);
 /// `SessionManager::attach_released_placeholder` 的回覆上限（佔位開埠可能阻塞；同 sw-daemon 的 RPC 路由上限）。
@@ -346,6 +348,80 @@ struct Entry {
     hub: Option<Arc<crate::human_console::hub::HubHandle>>,
     #[cfg(feature = "test-fakes")]
     history: Arc<Mutex<Vec<String>>>,
+}
+
+impl Entry {
+    /// BC-50：按需組列，身分取既有鏡像，非空純量取 actor 最後發布值，其餘未知值明確為 null。
+    fn stale_public(&self, released: Option<&ReleasedRow>, devices: &[(String, DeviceInfo)]) -> PyDict {
+        let status = *lock(&self.actor.list_status);
+        // 只沿用同一 SID、同一裝置且最後狀態仍為 RELEASED 的已提交紀錄。
+        let released = released.filter(|row| status.state.as_str() == "RELEASED"
+            && row.by_id_str().is_some_and(|name| same_scanned_device(devices, name, &self.profile.device_by_id)));
+        let (released_by, released_at, released_reason) = released
+            .map(release_public_fields).unwrap_or((None, None, PyValue::Null));
+        pydict! {
+            "session_id" => self.sid.clone(),
+            "profile" => self.profile.template.profile_name.clone(),
+            "com" => self.profile.com.clone(),
+            "alias" => self.profile.alias.clone(),
+            "act_no" => self.profile.act_no.clone(),
+            "device_by_id" => self.profile.device_by_id.clone(),
+            "platform" => self.profile.template.platform.clone(),
+            "profile_source" => self.profile_source.clone(),
+            "command_capable" => self.profile.template.command_capable(),
+            "state" => status.state.as_str(),
+            "last_error" => PyValue::Null,
+            "last_error_detail" => PyValue::Null,
+            "detached_at" => PyValue::Null,
+            "last_ready_at" => PyValue::Null,
+            "vtty" => PyValue::Null,
+            "attached_real_path" => PyValue::Null,
+            "bridge_generation" => PyValue::Int(PyInt::Small(status.bridge_generation as i128)),
+            "recovering" => status.recovering,
+            "interactive_session_id" => PyValue::Null,
+            "foreground_busy" => status.foreground_busy,
+            "fg_cmd_expected_duration_s" => PyValue::Null,
+            "console_count" => PyValue::Int(PyInt::Small(status.console_count as i128)),
+            "last_state_change_at" => PyValue::Null,
+            "last_rx_at" => PyValue::Null,
+            "last_tx_at" => PyValue::Null,
+            "last_probe_at" => PyValue::Null,
+            "reprobe_attempts" => PyValue::Int(PyInt::Small(status.reprobe_attempts as i128)),
+            "next_reprobe_at" => PyValue::Null,
+            "reprobe_exhausted" => status.reprobe_exhausted,
+            "boot_quiet_remaining_s" => PyValue::Null,
+            "ready_reconfirm_pending" => status.ready_reconfirm_pending,
+            "ready_reconfirm_failed" => status.ready_reconfirm_failed,
+            "ready_reconfirm_remaining_s" => PyValue::Null,
+            "boot_evidence_wait_remaining_s" => PyValue::Null,
+            "idle_for_ms" => PyValue::Null,
+            "last_rx_age_s" => PyValue::Null,
+            "last_tx_age_s" => PyValue::Null,
+            "rx_bytes_last_10s" => PyValue::Null,
+            "rx_rate_bps" => PyValue::Null,
+            "outstanding_commands" => PyValue::Int(PyInt::Small(status.outstanding_commands as i128)),
+            "activity_classification" => status.activity_classification,
+            "released_by" => released_by,
+            "released_at" => released_at,
+            "released_reason" => released_reason,
+            "capture" => PyValue::Null,
+            "drain_stalled" => status.drain_stalled,
+            "drain_timeout_epoch" => PyValue::Null,
+            "console_endpoint" => PyValue::Null,
+            "stale" => true,
+            "stale_reason" => "actor_unresponsive"
+        }
+    }
+}
+
+/// BC-50：只接受與登記身分同版的 actor 回覆；同一 handle 在重物化途中也可能已換 profile。
+fn merge_list_response(registered: &mut PyDict, mut response: PyDict) {
+    for key in ["session_id", "profile", "com", "act_no", "device_by_id", "platform", "profile_source", "command_capable"] {
+        if registered.get(key) != response.get(key) { return; }
+    }
+    // alias 的權威在 manager，且必須與本次登記取樣同版，不能在等待後重新讀取。
+    response.insert("alias", registered.get("alias").cloned().unwrap_or(PyValue::Null));
+    *registered = response;
 }
 
 static NEXT_ATTACH_OP_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -1122,6 +1198,9 @@ struct Shared {
     /// 只供測試（test-fakes）：覆寫 session 公開查詢期限，以可控期限重現 handoff 的 actor timeout。
     #[cfg(feature = "test-fakes")]
     query_timeout_override: Mutex<Option<Duration>>,
+    /// 只供測試：在無就緒通道時以假時鐘推進清單等待。
+    #[cfg(feature = "test-fakes")]
+    list_wait_hook: Mutex<Option<Arc<Mutex<Box<dyn FnMut(Duration) + Send>>>>>,
     /// 只供測試（test-fakes）：覆寫傳檔 RPC 等待期限，驗證 actor timeout 後仍由操作持有 admission。
     #[cfg(feature = "test-fakes")]
     file_transfer_timeout_override: Mutex<Option<Duration>>,
@@ -1651,7 +1730,23 @@ fn is_ok(d: &PyDict) -> bool {
     d.get("ok") == Some(&PyValue::Bool(true))
 }
 
+/// 已載入 release 紀錄的公開轉換；正常 actor 與 stale 列共用，保留既有非字串文字化行為。
+fn release_public_fields(row: &ReleasedRow) -> (Option<String>, Option<String>, PyValue) {
+    let text = |value: &PyValue| match value {
+        PyValue::Str(s) => Some(s.clone()),
+        PyValue::Null => None,
+        other => Some(format!("{other:?}")),
+    };
+    (text(&row.released_by), text(&row.released_at), row.reason.clone())
+}
+
 impl Shared {
+    fn list_query_timeout(&self) -> Duration {
+        #[cfg(feature = "test-fakes")]
+        if let Some(timeout) = *lock(&self.query_timeout_override) { return timeout; }
+        LIST_QUERY_TIMEOUT
+    }
+
     fn query_timeout(&self) -> Duration {
         #[cfg(feature = "test-fakes")]
         if let Some(timeout) = *lock(&self.query_timeout_override) {
@@ -2847,16 +2942,8 @@ impl Shared {
             core.init_session_id(sid.clone());
         }
         if let Some(row) = released {
-            let text = |v: &PyValue| match v {
-                PyValue::Str(s) => Some(s.clone()),
-                PyValue::Null => None,
-                other => Some(format!("{other:?}")),
-            };
-            core.init_released(
-                text(&row.released_by),
-                text(&row.released_at),
-                row.reason.clone(),
-            );
+            let (by, at, reason) = release_public_fields(row);
+            core.init_released(by, at, reason);
         }
         if released_placeholder {
             // S2-PAR-wp510r R5：佔位的 `device.attach` 由佔位 actor 走 W1（設計 §3.1.4 W1）。
@@ -9135,6 +9222,8 @@ impl SessionManager {
             #[cfg(feature = "test-fakes")]
             query_timeout_override: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            list_wait_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             file_transfer_timeout_override: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             executor_unwind_hook: Mutex::new(None),
@@ -9634,15 +9723,80 @@ impl SessionManager {
         Ok(result)
     }
 
-    /// 依 session_id 排序的 session 公開欄位。
+    /// 依 session_id 排序；actor 失聯保留已登記的列，全部送出與回覆共用一個期限。
     pub fn list_sessions(&self) -> Vec<PyDict> {
-        let mut sids: Vec<String> = lock(&self.shared.inner).sessions.keys().cloned().collect();
-        sids.sort();
+        // 同一個登記快照同時保留列與 actor；查詢途中退休或移除也不得無聲少列。
+        let mut entries: Vec<_> = {
+            let inner = lock(&self.shared.inner);
+            let model = lock(&self.shared.model);
+            inner.sessions.values().map(|entry| (
+                entry.sid.clone(), entry.actor.clone(),
+                entry.stale_public(model.materialized_release(&entry.sid), &inner.raw_devices),
+            )).collect()
+        };
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let sids: Vec<_> = entries.iter().map(|(sid, _, _)| sid.clone()).collect();
         // 計畫 C1（Q6）：一次請求只掃一次 `/proc`，全部 session 共用同一份快照。
         self.shared.send_console_scan_all(&sids);
-        sids.iter()
-            .filter_map(|sid| self.shared.session_public_scanned(sid))
-            .collect()
+        // holder 掃描仍先於 GetState；actor 的共用預算由可開始送出請求時起算。
+        let deadline = self.shared.clock.mono_ns().saturating_add(self.shared.list_query_timeout().as_nanos() as u64);
+        let channels: Vec<_> = entries.iter().map(|_| crossbeam_channel::bounded(1)).collect();
+        // 0＝待送，1＝待回覆，2＝完成。滿載 mailbox 也參與 Select，不阻擋其他 actor。
+        let mut states = vec![0; entries.len()];
+        while states.iter().any(|state| *state != 2) && self.shared.clock.mono_ns() < deadline {
+            let completed = {
+                let mut select = crossbeam_channel::Select::new();
+                let mut operations = Vec::new();
+                for (i, (_, actor, _)) in entries.iter().enumerate() {
+                    match states[i] {
+                        0 => { select.send(actor.control.raw()); operations.push((i, true)); }
+                        1 => { select.recv(&channels[i].1); operations.push((i, false)); }
+                        _ => {}
+                    }
+                }
+                #[cfg(feature = "test-fakes")]
+                let wait_hook = lock(&self.shared.list_wait_hook).clone();
+                let remaining = Duration::from_nanos(deadline.saturating_sub(self.shared.clock.mono_ns()));
+                // 掛鉤表的鎖只保護複製，不得跨越阻塞等待而串行化不同清單請求。
+                #[cfg(feature = "test-fakes")]
+                let injected_wait = if let Some(wait) = wait_hook {
+                    match select.try_select() {
+                        Ok(operation) => Some(Some(operation)),
+                        Err(_) => { lock(&wait)(remaining); Some(None) }
+                    }
+                } else { None };
+                #[cfg(not(feature = "test-fakes"))]
+                let injected_wait = None;
+                // 沒有安裝掛鉤時與正式版共用同一條等待路徑。
+                let operation = injected_wait.unwrap_or_else(|| select.select_timeout(remaining).ok());
+                match operation {
+                    Some(operation) => {
+                        let (i, send) = operations[operation.index()];
+                        if send {
+                            let event = ControlEvent::Request { req: SessionRequest::GetState, reply: channels[i].0.clone() };
+                            let sent = operation.send(entries[i].1.control.raw(), Box::new(event)).is_ok();
+                            Some((i, if sent { 1 } else { 2 }, None))
+                        } else {
+                            let row = operation.recv(&channels[i].1).ok().and_then(Result::ok).and_then(|reply| session_of(&reply));
+                            Some((i, 2, row))
+                        }
+                    }
+                    None => None,
+                }
+            };
+            let Some((i, state, row)) = completed else { break; };
+            states[i] = state;
+            if let Some(row) = row { merge_list_response(&mut entries[i].2, row); }
+        }
+        // 期限到時仍收下已排入回覆通道的正常列，不再等未回應的 actor。
+        for (i, (_, _, row)) in entries.iter_mut().enumerate() {
+            if states[i] == 1 {
+                if let Some(response) = channels[i].1.try_recv().ok().and_then(Result::ok).and_then(|reply| session_of(&reply)) {
+                    merge_list_response(row, response);
+                }
+            }
+        }
+        entries.into_iter().map(|(_, _, row)| row).collect()
     }
 
     /// 交接專用完整 session 快照；任何 actor 查詢失敗都回傳該 session 的 COM，呼叫端必須 fail closed。
@@ -11046,6 +11200,7 @@ impl SessionManager {
             .collect();
         self.list_sessions()
             .into_iter()
+            .filter(|s| s.get("stale") != Some(&PyValue::Bool(true)))
             .filter(|s| s.get("command_capable") != Some(&PyValue::Bool(true)))
             .filter(|s| matches!(str_of(s, "state").as_deref(), Some("READY" | "ATTACHED")))
             .map(|s| {
@@ -12453,6 +12608,12 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn set_query_timeout_for_test(&self, timeout: Duration) {
         *lock(&self.shared.query_timeout_override) = Some(timeout);
+    }
+
+    /// 只供測試：替代清單的空通道等待；就緒的送出與回覆仍由正式 Select 處理。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_list_wait_for_test(&self, hook: Box<dyn FnMut(Duration) + Send>) {
+        *lock(&self.shared.list_wait_hook) = Some(Arc::new(Mutex::new(hook)));
     }
 
     /// 只供測試（test-fakes）：暫停下一筆 actor request，用來確定性重現 session 查詢逾時。

@@ -241,6 +241,35 @@ def test_session_public_instance_validates():
 
 @pytest.mark.core_portable
 @pytest.mark.memory_only
+def test_session_public_stale_fields_are_paired_and_strict():
+    """BC-50 只允許明確的未回應標記，保留正常列與原有型別約束。"""
+    import jsonschema
+    from sw_core.session_manager import SessionRuntime
+    from sw_core.config import SessionProfile
+
+    schema = _schema()
+    validator = jsonschema.Draft202012Validator({
+        "$schema": schema["$schema"], "$defs": schema["$defs"], "$ref": "#/$defs/SessionPublic",
+    })
+    profile = SessionProfile(profile_name="p", com="COM0", act_no=1, alias="test", device_by_id="usb-test", platform="shell")
+    normal = SessionRuntime(session_id="p:COM0", profile=profile).to_public_dict()
+    validator.validate(normal)
+    stale = dict(normal, stale=True, stale_reason="actor_unresponsive")
+    validator.validate(stale)
+    for invalid in (
+        dict(normal, stale=True),
+        dict(normal, stale_reason="actor_unresponsive"),
+        dict(stale, stale=False),
+        dict(stale, stale_reason="unknown"),
+        dict(stale, state=None),
+        dict(stale, foreground_busy=None),
+        dict(stale, outstanding_commands=None),
+    ):
+        assert list(validator.iter_errors(invalid)), invalid
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_python_alias_list_actual_response_validates_rpc_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """以隔離的 Python Service RPC 輸出驗證舊版 alias.list 列仍符合契約。"""
     import jsonschema

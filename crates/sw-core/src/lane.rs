@@ -89,6 +89,11 @@ fn unbox_send_timeout<T>(e: SendTimeoutError<Box<T>>) -> SendTimeoutError<T> {
 }
 
 impl<T> BoxSender<T> {
+    /// 讓多個 lane 的送出與回覆共用同一個 Select 期限。
+    pub(crate) fn raw(&self) -> &Sender<Box<T>> {
+        &self.0
+    }
+
     #[inline]
     pub fn send(&self, msg: T) -> Result<(), SendError<T>> {
         self.0.send(Box::new(msg)).map_err(|SendError(b)| SendError(*b))

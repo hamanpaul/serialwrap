@@ -313,3 +313,21 @@ def test_ctrl_c_does_not_reconnect(make_rig) -> None:
     assert len(rig.calls("console-detach")) == 1
     assert Path(dev1).exists()
     rig.assert_group_empty()
+
+
+def test_bc50_reconnect_waits_for_responsive_row(make_rig) -> None:
+    rig = make_rig(timeout_s=30)
+    rig.wait_for("minicom 啟動", lambda: len(rig.starts()) == 1)
+    _pid, dev = rig.starts()[0]
+    count = len(rig.calls("session list"))
+    stale = {**READY["sessions"][0], "stale": True, "stale_reason": "actor_unresponsive"}
+    rig.set_state({"ok": True, "sessions": [stale]})
+    Path(dev).unlink()
+    rig.wait_for("重接查詢已讀到新清單", lambda: len(rig.calls("console-attach")) > 1 or len(rig.calls("session list")) >= count + 2)
+    assert len(rig.calls("console-attach")) == 1, "stale READY 不能證明可重接"
+    rig.set_state(READY)
+    rig.wait_for("健康列恢復後重接", lambda: len(rig.starts()) == 2)
+    rig.quit.touch()
+    rc, err = rig.wait_exit()
+    assert rc == 0, err
+    rig.assert_group_empty()

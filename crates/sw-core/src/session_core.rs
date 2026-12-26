@@ -149,6 +149,23 @@ pub enum ManagerNote {
     },
 }
 
+/// BC-50：只有 schema 不允許空值的執行期純量；不持有動態字串、capture 或完整公開快照。
+#[derive(Clone, Copy)]
+pub(crate) struct SessionListStatus {
+    pub state: SessionState,
+    pub bridge_generation: u64,
+    pub recovering: bool,
+    pub foreground_busy: bool,
+    pub console_count: usize,
+    pub reprobe_attempts: u32,
+    pub reprobe_exhausted: bool,
+    pub ready_reconfirm_pending: bool,
+    pub ready_reconfirm_failed: bool,
+    pub outstanding_commands: usize,
+    pub activity_classification: &'static str,
+    pub drain_stalled: bool,
+}
+
 /// session 狀態（02 §6.1 `state` 欄位）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionState {
@@ -2449,6 +2466,24 @@ impl SessionCore {
             out.insert("console_endpoint", option_string(endpoint.as_deref()));
         }
         out
+    }
+
+    /// actor 在事件之間發布，停住時仍可讀取最後已知的非空欄位。
+    pub(crate) fn list_status(&self, now: Mono) -> SessionListStatus {
+        SessionListStatus {
+            state: self.state,
+            bridge_generation: self.generations.bridge_generation,
+            recovering: self.recovering,
+            foreground_busy: self.foreground_busy(),
+            console_count: self.public_console_count(),
+            reprobe_attempts: self.reprobe.attempts,
+            reprobe_exhausted: self.reprobe.exhausted,
+            ready_reconfirm_pending: self.quiet.pending,
+            ready_reconfirm_failed: self.quiet.failed,
+            outstanding_commands: self.background_cmd_ids.len() + usize::from(self.foreground_busy()),
+            activity_classification: self.activity_classification(now),
+            drain_stalled: self.drain_stalled,
+        }
     }
 
     pub fn state(&self) -> SessionState {
@@ -9521,15 +9556,18 @@ impl SessionCore {
     /// `to_public_dict` 的 console 三欄（07 Task 10 Step 3 第 3 點）：有 bridge 時 console 數＝哨兵計數＋human
     /// console；無 bridge 時為保留的 console 數。`vtty` 取 D-20 快取，無快取且無 bridge 時取保留 console 的 primary。
     /// `console_endpoint` 只在 TCP console 後端或有端點時輸出（PTY 後端不輸出）。
-    fn public_ctx(&self) -> PublicCtx {
+    fn public_console_count(&self) -> usize {
         // Python `len(bridge.list_consoles())` 含 internal 哨兵；`console_count` 為 06 測試替身的哨兵計數。
         // issue 416：清理程序移除、仍在結算佇列的 console 不計入 console_count。
         let consoles = self.human.consoles.len() - self.hidden_console_count();
-        let console_count = if self.generations.conn_epoch.is_some() {
+        if self.generations.conn_epoch.is_some() {
             self.console_count + consoles
         } else {
             consoles
-        };
+        }
+    }
+
+    fn public_ctx(&self) -> PublicCtx {
         let vtty = self.human.vtty_cache.clone().or_else(|| {
             if self.generations.conn_epoch.is_some() {
                 return None;
@@ -9541,7 +9579,7 @@ impl SessionCore {
                 .map(|c| c.vtty.clone())
         });
         PublicCtx {
-            console_count: console_count as i128,
+            console_count: self.public_console_count() as i128,
             vtty,
             // Python `if console_endpoint is not None or not _pty_available()`：TCP 後端恆輸出（無端點為 null）。
             console_endpoint: (self.human.tcp_console || self.human.console_endpoint.is_some())
