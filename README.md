@@ -240,6 +240,15 @@ and `serialwrap benches` lists the codes. Details: [previous README](https://git
 
 ### Testing
 
+The additive pytest-bdd pilot (issue 270) lives in `tests/bdd/`; install its
+dependencies with `python3 -m pip install ".[test]"` and run
+`python3 -m pytest -q tests/bdd/`. Generated `.feature` files use capability
+tags (`posix_pty`, `process_rpc`, `posix_only`), so existing `-m` selectors apply.
+Regenerate them with `python3 -m tools.bdd_pilot`; `--check` verifies YAML sync.
+Shared steps in `tools/bdd_steps.py` reuse the existing func-test runner and
+harness in bridge mode. See [the writing guide](docs/regression-plugin.md#pytest-bdd-試點issue-270).
+Existing tests and nodeids remain unchanged until after 1.0.0.
+
 - `python3 -m pytest -q tests/` is the reference test run.
 - Real-hardware stability suite: `python3 -m realhw --tier p0,p1`; see the [checklist](docs/func-test/realhw-stability-checklist.md).
 
@@ -470,6 +479,15 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 - `serialwrap event add --file rule.json` 在 RX 行符合 JSON 規則時執行有時限的 handler，見 [event trigger 設計](docs/design-event-trigger.md)。
 
 ### 測試
+
+只新增的 pytest-bdd 試點（issue 270）位於 `tests/bdd/`；以
+`python3 -m pip install ".[test]"` 安裝相依，再執行
+`python3 -m pytest -q tests/bdd/`。產生的 `.feature` 以能力 tag
+（`posix_pty`、`process_rpc`、`posix_only`）沿用既有 `-m` 選取方式。
+`python3 -m tools.bdd_pilot` 重新產生，`--check` 核對 YAML 同步。
+共用步驟 `tools/bdd_steps.py` 以 bridge 模式沿用既有 func-test runner 與 harness；
+寫法見[撰寫說明](docs/regression-plugin.md#pytest-bdd-試點issue-270)。
+既有測試與 nodeid 在 1.0.0 之後才評估轉換。
 
 - 參考測試命令為 `python3 -m pytest -q tests/`。
 - 實機穩定性套件：`python3 -m realhw --tier p0,p1`，見[檢查清單](docs/func-test/realhw-stability-checklist.md)。
