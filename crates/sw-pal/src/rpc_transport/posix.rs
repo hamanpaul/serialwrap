@@ -637,9 +637,19 @@ mod review_regression_tests {
             }
         }
         assert!(hit_would_block, "非阻塞 UDS 寫滿後應回 WouldBlock");
-        // 對端關閉後再寫回 BrokenPipe。
         drop(peer);
-        let epipe = nb_stream.send_all(b"after-close").unwrap_err();
+        drop(nb_stream);
+
+        // 另建一條傳送緩衝區為空的 UDS 連線，對端關閉後再寫必然回 BrokenPipe（避免滿緩衝下 sk_wmem_alloc 尚未歸還先回 EAGAIN）。
+        let mut epipe_stream = conn
+            .connect(
+                &EndpointSpec::Unix(OsString::from(&sock_path)),
+                SockTimeout::NonBlocking,
+            )
+            .expect("連到本機 UDS 應成功");
+        let (epipe_peer, _) = ulistener.accept().unwrap();
+        drop(epipe_peer);
+        let epipe = epipe_stream.send_all(b"after-close").unwrap_err();
         assert_eq!(epipe.kind, PalErrorKind::BrokenPipe);
 
         // Blocking 模式寫入超過核心緩衝的大塊資料，由對端執行緒排空以覆蓋 POLLOUT 等待分支。

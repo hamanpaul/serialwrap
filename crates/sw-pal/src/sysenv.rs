@@ -222,7 +222,20 @@ mod tests {
         let past = Instant::now() - Duration::from_secs(1);
         assert_eq!(receive_pipe(&rx1, Some(past)).unwrap(), None);
 
-        // 尚未過期但逾時（使用足夠長緩衝不影響結果，這裡直接以已到期的 0ms 等待無資料 channel）。
+        // 已到期限但仍有資料可讀 vs 無資料立即逾時，以及錯誤傳播。
+        let (tx_ok, rx_ok) = mpsc::channel::<io::Result<Vec<u8>>>();
+        tx_ok.send(Ok(b"pipe-ok".to_vec())).unwrap();
+        assert_eq!(
+            receive_pipe(&rx_ok, Some(Instant::now() + Duration::from_secs(30))).unwrap(),
+            Some(b"pipe-ok".to_vec())
+        );
+
+        let (tx_err, rx_err) = mpsc::channel::<io::Result<Vec<u8>>>();
+        tx_err.send(Err(io::Error::other("pipe read fail"))).unwrap();
+        let err_read = receive_pipe(&rx_err, Some(Instant::now() + Duration::from_secs(30)))
+            .unwrap_err();
+        assert_eq!(err_read.to_string(), "pipe read fail");
+
         let (_tx2, rx2) = mpsc::channel::<io::Result<Vec<u8>>>();
         let soon = Instant::now() + Duration::from_millis(1);
         assert_eq!(receive_pipe(&rx2, Some(soon)).unwrap(), None);

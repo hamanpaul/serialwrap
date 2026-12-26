@@ -329,13 +329,17 @@ mod tests {
             },
             sin_zero: [0; 8],
         };
-        let _ = unsafe {
+        let rc1 = unsafe {
             libc::connect(
                 sock.as_raw_fd(),
                 (&sa as *const libc::sockaddr_in).cast(),
                 std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
             )
         };
+        assert!(
+            rc1 == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EINPROGRESS),
+            "非阻塞 connect 應立即成功或回 EINPROGRESS"
+        );
         assert!(wait_for_connect(sock.as_raw_fd(), Duration::from_secs(30)).unwrap());
 
         // 2. 連到已 bind 但未 listen 的 loopback 埠 -> SO_ERROR 非零（ECONNREFUSED），避免埠重用競態。
@@ -388,13 +392,21 @@ mod tests {
         };
         assert!(raw_fd2 >= 0);
         let sock2 = unsafe { OwnedFd::from_raw_fd(raw_fd2) };
-        let _ = unsafe {
+        let rc2 = unsafe {
             libc::connect(
                 sock2.as_raw_fd(),
                 (&closed_sa as *const libc::sockaddr_in).cast(),
                 std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
             )
         };
+        assert!(
+            rc2 == -1
+                && matches!(
+                    io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EINPROGRESS) | Some(libc::ECONNREFUSED)
+                ),
+            "非阻塞 connect 到未監聽埠應回 EINPROGRESS 或 ECONNREFUSED"
+        );
         let refused = wait_for_connect(sock2.as_raw_fd(), Duration::from_secs(30)).unwrap_err();
         assert_eq!(refused.raw_os_error(), Some(libc::ECONNREFUSED));
 

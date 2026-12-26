@@ -2323,11 +2323,22 @@ mod tests {
         use crate::traits::{AlwaysOpen, CancelToken, SubmitGate, SubmitRevoked, SubmitStep};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        // 1) signal_fd / drain_fd：-1 無操作、eventfd 與 pipe 雙模式。
+        // 1) signal_fd / drain_fd：-1 無操作、eventfd 與 pipe 雙模式皆驗證可讀與讀乾狀態。
+        let fd_readable = |fd: RawFd| -> bool {
+            let mut p = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe { libc::poll(&mut p, 1, 0) > 0 && (p.revents & libc::POLLIN) != 0 }
+        };
         signal_fd(-1, true);
         let ev = WakeChannel::new().unwrap();
+        assert!(!fd_readable(ev.read_fd));
         signal_fd(ev.write_fd, true);
+        assert!(fd_readable(ev.read_fd), "signal_fd(eventfd) 應使 read_fd 可讀");
         drain_fd(ev.read_fd, true);
+        assert!(!fd_readable(ev.read_fd), "drain_fd(eventfd) 應讀乾 read_fd");
 
         let mut pfd = [-1; 2];
         assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
@@ -2337,15 +2348,20 @@ mod tests {
         }
         let rpipe = unsafe { OwnedFd::from_raw_fd(pfd[0]) };
         let wpipe = unsafe { OwnedFd::from_raw_fd(pfd[1]) };
+        assert!(!fd_readable(rpipe.as_raw_fd()));
         signal_fd(wpipe.as_raw_fd(), false);
+        assert!(fd_readable(rpipe.as_raw_fd()), "signal_fd(pipe) 應寫入可讀訊號");
         drain_fd(rpipe.as_raw_fd(), false);
+        assert!(!fd_readable(rpipe.as_raw_fd()), "drain_fd(pipe) 應讀乾管線");
 
-        // poll_out_or_wake：可寫 pipe → Ok；已滿 pipe + 預先喚醒 → Ok；已關閉的正數 fd → POLLNVAL → Err(EIO)。
+        // poll_out_or_wake：可寫 pipe → Ok；已滿 pipe + 預先喚醒 → Ok 且消耗 wake fd；未開啟的正數 fd → POLLNVAL → Err(EIO)。
         poll_out_or_wake(wpipe.as_raw_fd(), ev.read_fd, true).unwrap();
         let chunk = [b'x'; 4096];
         while unsafe { libc::write(wpipe.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) } > 0 {}
         signal_fd(ev.write_fd, true);
+        assert!(fd_readable(ev.read_fd));
         poll_out_or_wake(wpipe.as_raw_fd(), ev.read_fd, true).unwrap();
+        assert!(!fd_readable(ev.read_fd), "poll_out_or_wake 喚醒後應讀乾 wake fd");
         drop(wpipe);
         drop(rpipe);
         // 非負未開啟 fd：poll 立即回 POLLNVAL，無跨執行緒 fd 重用風險。
@@ -2358,12 +2374,29 @@ mod tests {
         let handle = backend
             .open_exclusive(&DevicePath(pty_dut.slave_path.clone()), &default_serial_cfg())
             .expect("開啟自建 PTY slave");
+        // 透過已開啟的 PTY master fd 讀取同一 tty 的 termios（不受 slave TIOCEXCL 阻擋），驗證各項設定實質生效。
+        let crate::console_mux::MuxHandleInner::Posix(dut_master_fd) = pty_dut.master.mux_handle().0
+        else {
+            panic!("POSIX PTY master 應回傳 Posix MuxHandle");
+        };
+        let read_termios = || -> libc::termios {
+            let mut tio: libc::termios = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::tcgetattr(dut_master_fd, &mut tio) }, 0);
+            tio
+        };
+
         assert!(handle.is_alive());
         handle.set_baud(57600).unwrap();
+        let tio_57600 = read_termios();
+        assert_eq!(unsafe { libc::cfgetispeed(&tio_57600) }, libc::B57600);
+        assert_eq!(unsafe { libc::cfgetospeed(&tio_57600) }, libc::B57600);
         let line_ctl = handle.line_control();
         line_ctl
             .mirror_termios_from(&pty_console.slave_ref, Some(38400))
             .unwrap();
+        let tio_38400 = read_termios();
+        assert_eq!(unsafe { libc::cfgetispeed(&tio_38400) }, libc::B38400);
+        assert_eq!(unsafe { libc::cfgetospeed(&tio_38400) }, libc::B38400);
 
         let (mut reader, mut writer, waker, close_token) = handle.split();
         assert!(close_token.is_alive());
@@ -2372,6 +2405,13 @@ mod tests {
         cfg7.data_bits = 7;
         cfg7.parity = Parity::Even;
         close_token.configure(&cfg7).unwrap();
+        let tio_cfg7 = read_termios();
+        // Linux PTY 驅動會將 CSIZE/PARENB 強制維持 CS8，速率與 raw 旗標（iflag/oflag/lflag=0）則如實反映。
+        assert_eq!(unsafe { libc::cfgetispeed(&tio_cfg7) }, libc::B19200);
+        assert_eq!(unsafe { libc::cfgetospeed(&tio_cfg7) }, libc::B19200);
+        assert_eq!(tio_cfg7.c_iflag, 0);
+        assert_eq!(tio_cfg7.c_oflag, 0);
+        assert_eq!(tio_cfg7.c_lflag, 0);
 
         // PosixSerialReader::read：空 buf、TimedOut、Data、Woken。
         let mut empty = [];
@@ -2432,9 +2472,11 @@ mod tests {
         assert_eq!(got, ReadOutcome::Data(4));
         assert_eq!(&rx[..4], b"ping");
 
-        // close 後 line_control 回 EBADF、is_alive 為 false。
+        // close 後 line_control 回 EBADF、收據確認已釋放獨占鎖。
         let receipt = close_token.close(reader, writer);
         assert!(receipt.closed);
+        assert!(receipt.excl_cleared);
+        assert!(receipt.error.is_none());
         assert_eq!(line_ctl.set_baud(115200).unwrap_err().os_code, Some(libc::EBADF));
         drop((pty_dut, pty_console));
     }

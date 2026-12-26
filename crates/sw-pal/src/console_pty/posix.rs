@@ -718,7 +718,16 @@ mod tests {
             }
         }
         assert!(hit_zero, "寫滿 PTY 緩衝區應回 Ok(0)");
-        assert_eq!(writer.try_write(&fill).unwrap(), 0);
+        // Linux PTY 的 flush_to_ldisc 工作佇列可能在兩次寫入間清出部分 flip buffer，
+        // 迴圈寫入至 clone_writer 同樣觸及 EAGAIN（Ok(0)）以保持決定性。
+        let mut writer_hit_zero = false;
+        for _ in 0..256 {
+            if writer.try_write(&fill).unwrap() == 0 {
+                writer_hit_zero = true;
+                break;
+            }
+        }
+        assert!(writer_hit_zero, "clone_writer 寫滿 PTY 緩衝區應回 Ok(0)");
 
         // 關閉所有 slave fd → master read 收到 EIO 轉為 Eof。
         drop(slave);
@@ -735,13 +744,29 @@ mod tests {
         assert_eq!(unsafe { libc::pipe(pfd.as_mut_ptr()) }, 0);
         set_nonblocking(pfd[0]).unwrap();
         set_cloexec(pfd[0]).unwrap();
+        assert_eq!(unsafe { libc::write(pfd[1], b"1".as_ptr().cast(), 1) }, 1);
+        let mut pre = libc::pollfd {
+            fd: pfd[0],
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut pre, 1, 0) }, 1);
+        assert_ne!(pre.revents & libc::POLLIN, 0);
+        drain_wake(pfd[0], false);
+        let mut check = [0u8; 1];
+        assert_eq!(unsafe { libc::read(pfd[0], check.as_mut_ptr().cast(), 1) }, -1);
+        assert_eq!(errno(), libc::EAGAIN, "drain_wake 應讀乾管線所有喚醒位元組");
         unsafe {
-            libc::write(pfd[1], b"1".as_ptr().cast(), 1);
-            drain_wake(pfd[0], false);
             libc::close(pfd[0]);
             libc::close(pfd[1]);
         }
-        assert_eq!(remaining_timeout_ms(Instant::now() - Duration::from_millis(5), Some(Duration::from_millis(1))), Some(0));
+        assert_eq!(
+            remaining_timeout_ms(
+                Instant::now() - Duration::from_secs(1),
+                Some(Duration::from_millis(1))
+            ),
+            Some(0)
+        );
 
         // 3) link／unlink 對目錄失敗、unlink 不存在成功、open_slave／tty_setraw／tcgetattr_speed／configure_slave／set_* 錯誤。
         let tmp = tempfile::tempdir().unwrap();

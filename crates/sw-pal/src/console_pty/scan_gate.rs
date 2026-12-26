@@ -530,15 +530,15 @@ fn add_ref(wds: &mut Vec<(i32, usize)>, wd: i32) {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     struct ScriptSource {
-        fail_watch: bool,
+        fail_watch: Arc<AtomicBool>,
         rm_count: Arc<AtomicUsize>,
     }
     impl HeldEventSource for ScriptSource {
         fn add_watch(&mut self, _path: &str) -> Result<i32, String> {
-            if self.fail_watch {
+            if self.fail_watch.load(Ordering::SeqCst) {
                 Err("watch denied".into())
             } else {
                 Ok(7)
@@ -572,7 +572,7 @@ mod unit_tests {
         let rm_count = Arc::new(AtomicUsize::new(0));
         let rm_c = Arc::clone(&rm_count);
         let gate_shared = ScanGate::new(
-            Some(Box::new(move || Ok(Box::new(ScriptSource { fail_watch: false, rm_count: Arc::clone(&rm_c) })))),
+            Some(Box::new(move || Ok(Box::new(ScriptSource { fail_watch: Arc::new(AtomicBool::new(false)), rm_count: Arc::clone(&rm_c) })))),
             Box::new(|| 1_000),
             Box::new(|_| {}),
         );
@@ -588,6 +588,8 @@ mod unit_tests {
         let now_c = Arc::clone(&now);
         let open_step = Arc::new(AtomicUsize::new(0));
         let open_c = Arc::clone(&open_step);
+        let fail_watch_flag = Arc::new(AtomicBool::new(true));
+        let fail_watch_c = Arc::clone(&fail_watch_flag);
         let rm2 = Arc::new(AtomicUsize::new(0));
         let gate_rec = ScanGate::new(
             Some(Box::new(move || {
@@ -595,8 +597,10 @@ mod unit_tests {
                 match s {
                     0 => Err("init fail 1".into()),
                     1 => Err("init fail 2".into()),
-                    2 => Ok(Box::new(ScriptSource { fail_watch: true, rm_count: Arc::clone(&rm2) })),
-                    _ => Ok(Box::new(ScriptSource { fail_watch: false, rm_count: Arc::clone(&rm2) })),
+                    _ => Ok(Box::new(ScriptSource {
+                        fail_watch: Arc::clone(&fail_watch_c),
+                        rm_count: Arc::clone(&rm2),
+                    })),
                 }
             })),
             Box::new(move || now_c.load(Ordering::SeqCst)),
@@ -604,17 +608,29 @@ mod unit_tests {
         );
         let _w = gate_rec.watch("/dev/pts/2");
         assert!(matches!(gate_rec.fallback_reason(), Some(FallbackReason::InitFailed(_))));
-        // 到期後 retry 仍 InitFailed。
+        assert_eq!(open_step.load(Ordering::SeqCst), 1);
+        // 到期後 retry 仍 InitFailed，且退回狀態下 held_with 回傳掃描結果。
         now.fetch_add(RETRY_NS + 1, Ordering::SeqCst);
-        let _ = gate_rec.held_with(&|| Some(HashSet::new()));
+        let held1 = gate_rec.held_with(&|| Some(HashSet::from(["/dev/pts/2".to_string()])));
+        assert_eq!(held1, Some(HashSet::from(["/dev/pts/2".to_string()])));
+        assert_eq!(open_step.load(Ordering::SeqCst), 2);
         assert!(matches!(gate_rec.fallback_reason(), Some(FallbackReason::InitFailed(_))));
         // 下一次 retry：open 成功但 add_watch 失敗 → WatchFailed。
         now.fetch_add(RETRY_NS + 1, Ordering::SeqCst);
-        let _ = gate_rec.held_with(&|| Some(HashSet::new()));
+        let held2 = gate_rec.held_with(&|| Some(HashSet::new()));
+        assert_eq!(held2, Some(HashSet::new()));
+        assert_eq!(open_step.load(Ordering::SeqCst), 3);
         assert!(matches!(gate_rec.fallback_reason(), Some(FallbackReason::WatchFailed(_))));
-        // 再一次：source 已是 Open 且仍是 fail_watch=true → 透過直接切到新 gate 驗 watch 階段 add_watch 失敗。
+        // 解除 watch 失敗後再次 retry：沿用已開啟的 source 重掛監看並退出 fallback。
+        fail_watch_flag.store(false, Ordering::SeqCst);
+        now.fetch_add(RETRY_NS + 1, Ordering::SeqCst);
+        let held3 = gate_rec.held_with(&|| Some(HashSet::new()));
+        assert_eq!(held3, Some(HashSet::new()));
+        assert_eq!(gate_rec.fallback_reason(), None, "恢復成功後應退出 fallback");
+        assert_eq!(gate_rec.stats().recoveries, 1);
+        // watch 階段 add_watch 失敗直接進入 WatchFailed。
         let gate_wf = ScanGate::new(
-            Some(Box::new(|| Ok(Box::new(ScriptSource { fail_watch: true, rm_count: Arc::new(AtomicUsize::new(0)) })))),
+            Some(Box::new(|| Ok(Box::new(ScriptSource { fail_watch: Arc::new(AtomicBool::new(true)), rm_count: Arc::new(AtomicUsize::new(0)) })))),
             Box::new(|| 100),
             Box::new(|_| {}),
         );
