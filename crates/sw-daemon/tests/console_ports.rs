@@ -150,6 +150,9 @@ fn p4_template_change_and_device_reattach_keep_port() {
     let r = ServiceRig::with_native_tcp_console();
     let address = endpoint(&r);
     let client = greeting(&address);
+    r.settle();
+    let original_ids = console_ids(&r);
+    assert_eq!(original_ids.len(), 1);
     let yaml = |profile| format!("profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\n  changed:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 3.0\ntargets:\n  - {{com: COM0, profile: {profile}, device_by_id: {BY_ID_A}}}\n");
     let source = std::sync::Arc::new(TemplateSource(std::sync::Mutex::new(yaml("t"))));
     r.mgr.set_profile_source(source.clone(), source.read().unwrap());
@@ -162,6 +165,8 @@ fn p4_template_change_and_device_reattach_keep_port() {
         r.session("COM0").is_some_and(|s| s.get("profile").and_then(PyValue::as_str) == Some("changed") && s.get("console_endpoint").and_then(PyValue::as_str) == Some(address.as_str()) && matches!(s.get("state").and_then(PyValue::as_str), Some("READY" | "ATTACHED")))
     });
     assert_eq!(endpoint(&r), address);
+    r.settle();
+    assert_eq!(console_ids(&r), original_ids, "P4 換 template 與 clear 保留原連線");
     assert_eq!(r.call("device.release", r#"{"selector":"COM0"}"#).get("ok"), Some(&PyValue::Bool(true)));
     let attached = r.call("device.attach", r#"{"selector":"COM0"}"#);
     assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{attached:?}");
@@ -373,7 +378,7 @@ impl Drop for PausedHub {
 fn p9_list_does_not_wait_for_paused_hub_during_bind() {
     let r = ServiceRig::with_console_ports(free_port());
     r.mgr.update_devices(&[scan_device(BY_ID_A, REAL_A, &[]), scan_device(BY_ID_B, REAL_B, &[])]);
-    r.wait_state("COM1", "ATTACHED");
+    r.wait_state("COM1", "READY");
     let hub = r.mgr.console_hub_for_test("COM0").unwrap();
     let gate = std::sync::Arc::new(sw_core::human_console::hub::StallGate::default());
     let paused = PausedHub(gate.clone());

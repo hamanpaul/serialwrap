@@ -1107,7 +1107,12 @@ impl ServiceRig {
         for (by_id, port) in ports { options.console_ports.ports.insert((*by_id).into(), *port); }
         if fail { options.console.as_ref().unwrap().fake.fail_next_tcp_binds(2); }
         let serial = FakeSerialBackend::new();
-        for path in [REAL_A, REAL_B] { install_shell_replies(&serial.add_device(path)); }
+        for path in [REAL_A, REAL_B] {
+            let device = serial.add_device(path);
+            install_shell_replies(&device);
+            // P7／P8 反覆重連時，假 DUT 每次空行都回 prompt。
+            device.on_tx_match("^$", Box::new(|_| b"root@t:/# ".to_vec()));
+        }
         options.serial_backend = Some(serial);
         options.initial_devices = Some(devices.clone());
         let r = Self::build_with_code_identity_and_state_fs_and_observers(

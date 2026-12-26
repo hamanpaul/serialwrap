@@ -2439,13 +2439,7 @@ impl SessionCore {
             if keep.is_empty() {
                 // 一律送出（含 core 尚無 console 時）：hub 可能已 accept、事件仍在途（sol 補審 High #2）。
                 fx.push(Effect::ConsoleCloseAll);
-                self.human.close_gen += 1;
-                self.human.consoles.clear();
-                self.pending_console_removals.clear();
-                self.prune_tcp_mirror_revocations();
-                self.human.peer_present.clear();
-                self.human.primary_client_id = None;
-                self.retained_human = None;
+                self.clear_console_registration();
             } else {
                 // 其餘 console 與已 accept、尚未登記的連線照樣撤銷（close 世代照常遞增）；保留者的 fd、路徑、client id、
                 // label、順序不變，primary 不在保留之列時轉給第一個保留者（`remove_console`）。
@@ -2497,6 +2491,18 @@ impl SessionCore {
             .as_ref()
             .and_then(|p| self.human.consoles.get(p))
             .map(|c| c.vtty.clone());
+    }
+
+    /// P7：沿用全部關閉的 actor 清理，拒絕關閉前仍在途的連線事件。
+    pub(super) fn clear_console_registration(&mut self) {
+        self.human.close_gen += 1;
+        self.human.consoles.clear();
+        self.pending_console_removals.clear();
+        self.prune_tcp_mirror_revocations();
+        self.human.peer_present.clear();
+        self.human.primary_client_id = None;
+        self.retained_human = None;
+        self.human.vtty_cache = None;
     }
 
     /// 06 命令出列時的前景 hook（D-10：只有 `SubmitOrigin::HumanConsole` 不 suspend）。

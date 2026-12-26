@@ -194,7 +194,7 @@ serialwrap session list
 
 在 `config.yaml` 設定 `windows.console_ports: {COM20: 5020}`，key 是實體裝置 by_id（Windows 為實體 COM 名），不是 session 的 COM 編號。只接受 1024～65535 的整數；格式錯、重複或等於 daemon RPC port 的相關筆目會被忽略並記 WARNING，由 `doctor` 指出。未設定仍隨機；TCP 只綁 `127.0.0.1`，Windows 採獨占綁定，已接受的 socket 關閉時以零 linger 送 TCP reset，可能丟棄尚未送出的 console 輸出，以免等待狀態阻擋停止後立即重綁。
 
-指定埠綁不到時只記一次 WARNING 並退回隨機埠。以 `session list` 的 `console_endpoint` 連線，同時檢查 `console_port_configured`、`console_port_fallback` 與 `console_port_error`；`console_port_endpoint` 為 listener 的診斷地址，RELEASED 時仍保留（`console_endpoint` 維持 null）；指定與隨機 bind 都失敗時端點為 null，原因包含兩次失敗，後續 attach 成功更新診斷。`doctor` 顯示原因與實際端點，無 listener 時明示，無法取得清單時不宣稱成功。reattach、clear、換 template 保留同一個 session listener 與 port（含 fallback）；異板改綁先關閉舊 listener 與全部 clients，再依新裝置設定重建；session 移除或 daemon 停止也會關閉 listener。修改這項設定需重啟 daemon，`daemon reload` 不讀 config.yaml。Python 0.4.x 不變。
+指定埠綁不到時只記一次 WARNING 並退回隨機埠。以 `session list` 的 `console_endpoint` 連線，同時檢查 `console_port_configured`、`console_port_fallback` 與 `console_port_error`；`console_port_endpoint` 為 listener 的診斷地址，RELEASED 時仍保留（`console_endpoint` 維持 null）；指定與隨機 bind 都失敗時端點為 null，原因包含兩次失敗，後續 attach 成功更新診斷。`doctor` 顯示原因與實際端點，無 listener 時明示，無法取得清單時不宣稱成功。reattach、clear、換 template 保留同一個 session listener 與 port（含 fallback）；保留範圍限同一個 session、同一個 `device_by_id`。與 0.5.2 相同，`session bind` 改變裝置名稱會斷開全部 console、清掉清單與 primary 並關閉 listener，下次 attach 重建；同次掃描確認的 `COM20`／`\\.\COM20` 均可查到設定，兩者間改綁仍斷線重連、固定 port 不變。名稱歧義時不採用並以 WARNING 說明原因。清單只短暫讀取裝置相符的不可變診斷快照，不等 hub 或改綁作業；session 移除或 daemon 停止也會關閉 listener。修改這項設定需重啟 daemon，`daemon reload` 不讀 config.yaml。Python 0.4.x 不變。
 
 ## 6. Tera Term 連線（建議走 Telnet）
 

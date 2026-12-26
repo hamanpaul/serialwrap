@@ -4588,6 +4588,8 @@ impl SessionCore {
                 self.profile_source = profile_source;
                 let mut effects = Vec::new();
                 if binding_changed {
+                    self.clear_console_registration();
+                    self.human.console_endpoint = None;
                     effects.push(self.publish_binding());
                 }
                 effects.push(Effect::Reply(reply, Ok(self.ok_session(now))));
@@ -5379,6 +5381,10 @@ impl SessionCore {
         waiters: Vec<Reply>,
         persist: bool,
     ) -> Vec<Effect> {
+        if self.profile.device_by_id != target {
+            self.clear_console_registration();
+            self.human.console_endpoint = None;
+        }
         self.cancel_not_found_retry();
         // 0.5.3 收斂（Q5）：bind 等待期間同一 by_id 拔除又插回（拔除標記記下了插回，或已欠一次重開：開埠在途時插回為
         // `Reattach`、舊 handle 關閉中插回為 `Direct`）。成功時由 manager 的 `DeviceOnline` 接回；落盤失敗時由
@@ -5404,21 +5410,15 @@ impl SessionCore {
         self.known_real_path = None;
         self.set_last_error(Some("DEVICE_NOT_FOUND".into()), None);
         self.set_state(SessionState::Detached, now);
-        let published = self.publish_binding();
+        let mut closed = vec![self.publish_binding()];
         let response = self.ok_session(now);
         if !persist {
             let orphaned = waiters.is_empty();
-            let mut effects: Vec<Effect> = std::iter::once(published)
-                .chain(
-                    waiters
-                        .into_iter()
-                        .map(|reply| Effect::Reply(reply, Ok(response.clone()))),
-                )
-                .collect();
+            closed.extend(waiters.into_iter().map(|reply| Effect::Reply(reply, Ok(response.clone()))));
             if orphaned {
-                effects.extend(self.reattach_after_orphaned_bind());
+                closed.extend(self.reattach_after_orphaned_bind());
             }
-            return effects;
+            return closed;
         }
         let id = self.next_commit();
         self.pending_bind_commit = Some(PendingBindCommit {
@@ -5427,16 +5427,14 @@ impl SessionCore {
             response,
             replugged,
         });
-        vec![
-            published,
-            Effect::Persist {
-                commit_id: id,
-                delta: StateDelta::Bind {
-                    sid: self.sid.clone(),
-                    by_id: self.profile.device_by_id.clone(),
-                },
+        closed.push(Effect::Persist {
+            commit_id: id,
+            delta: StateDelta::Bind {
+                sid: self.sid.clone(),
+                by_id: self.profile.device_by_id.clone(),
             },
-        ]
+        });
+        closed
     }
 
     /// 0.5.3 收斂（Q5）：改綁在 bind 的等待者都已回覆（停止期限回 SESSION_RECOVERING）之後才完成，或 bind 等待期間曾插回

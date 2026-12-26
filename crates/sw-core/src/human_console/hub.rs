@@ -55,14 +55,10 @@ pub enum HubCmd {
     },
     /// TcpTelnet：bridge 起來時。
     StartListener,
-    /// TcpTelnet：executor 開埠時已綁定的 listener（端點隨 `OpenedBridge` 交給 core）；取代既有 listener。
-    AdoptListener {
-        listener: Box<dyn ConsoleListener>,
-    },
+    /// SC-40：先處理既有停止流程，再綁定 listener；不讓重連撞到自己的固定埠。
+    BindListener { bind: Box<dyn FnOnce() -> Option<Box<dyn ConsoleListener>> + Send> },
     /// bridge 停止時（ephemeral port，UIO-12.8-c）。
     StopListener,
-    /// SC-40：異板改綁提交前結束舊裝置的 listener 與全部 clients。
-    RetireDevice { done: crossbeam_channel::Sender<()> },
     /// 07 D-12。
     OpenCom0com {
         port: String,
@@ -94,6 +90,7 @@ pub struct HubCritical {
     /// ≤ console 數。
     pub close: Vec<String>,
     pub close_all: bool,
+    pub stop_listener: bool,
     /// issue 329（BC-39 L1）：待處理的 close-all 要保留的 client（`None`＝全部關閉）。多筆請求合併：任一筆不保留即全部
     /// 關閉，都帶保留清單時取交集。
     pub close_all_keep: Option<Vec<String>>,
@@ -258,8 +255,14 @@ impl HubHandle {
             }
         });
     }
-    pub fn close_all(&self) {
+    pub fn close_all(&self) { self.close_all_inner(false); }
+
+    /// P7：既有 close-all 世代與 listener 停止原子提交，不等 hub。
+    pub fn stop_listener(&self) { self.close_all_inner(true); }
+
+    fn close_all_inner(&self, stop_listener: bool) {
         self.critical(|c| {
+            c.stop_listener |= stop_listener;
             c.close_all = true;
             c.close_all_keep = None;
             c.close_all_requests += 1;
@@ -619,7 +622,7 @@ impl Hub {
             self.publish();
             self.status.loops.fetch_add(1, Ordering::AcqRel);
         }
-        self.close_everything();
+        self.close_everything(false);
         if let Some(id) = self.listener.take() {
             let _ = self.mux.remove(id);
         }
@@ -671,6 +674,7 @@ impl Hub {
             HubCritical {
                 close: std::mem::take(&mut critical.close),
                 close_all: std::mem::replace(&mut critical.close_all, false),
+                stop_listener: std::mem::replace(&mut critical.stop_listener, false),
                 close_all_keep: critical.close_all_keep.take(),
                 close_all_requests: std::mem::replace(&mut critical.close_all_requests, 0),
                 close_generation: critical.close_generation,
@@ -681,12 +685,13 @@ impl Hub {
         if taken.shutdown {
             return true;
         }
+        if taken.stop_listener { self.process_cmd(HubCmd::StopListener); }
         if taken.close_all {
             match taken.close_all_keep.as_deref() {
                 Some(keep) => self.close_everything_except(keep, taken.close_generation),
                 None => {
                     self.keep_unadopted.clear();
-                    self.close_everything();
+                    self.close_everything(taken.stop_listener);
                 }
             }
         }
@@ -760,10 +765,10 @@ impl Hub {
         dropped
     }
 
-    fn close_everything(&mut self) {
+    fn close_everything(&mut self, notify: bool) {
         let ids: Vec<MuxId> = self.clients.keys().copied().collect();
         for id in ids {
-            self.remove_client(id, false);
+            self.remove_client(id, notify);
         }
     }
 
@@ -910,20 +915,11 @@ impl Hub {
                 );
             }
             HubCmd::StartListener => self.start_listener(),
-            HubCmd::AdoptListener { listener } => {
-                if let Some(id) = self.listener.take() {
-                    let _ = self.mux.remove(id);
+            HubCmd::BindListener { bind } => {
+                // 途中到達的停止請求也必須先處理，才可重用同一個 port。
+                if !self.process_critical() {
+                    if let Some(listener) = bind() { self.install_listener(listener); }
                 }
-                self.parked_listener = None;
-                self.install_listener(listener);
-            }
-            HubCmd::RetireDevice { done } => {
-                self.close_everything();
-                if let Some(id) = self.listener.take() { let _ = self.mux.remove(id); }
-                self.parked_listener = None;
-                *self.status.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                self.status.listener_up.store(false, Ordering::Release);
-                let _ = done.try_send(());
             }
             HubCmd::StopListener => {
                 if let Some(id) = self.listener.take() {
@@ -931,6 +927,7 @@ impl Hub {
                 }
                 self.parked_listener = None;
                 self.status.listener_up.store(false, Ordering::Release);
+                *self.status.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             HubCmd::OpenCom0com { port, .. }
                 if self

@@ -1277,4 +1277,8 @@ targets:
 | P5 | Windows 在 bind 前設定 SO_EXCLUSIVEADDRUSE，accepted socket 使用 SO_LINGER={1,0}，關閉以 TCP reset 避免等待狀態阻擋立即重綁（尚未送出的 console 輸出會丟棄）；POSIX 不啟用 SO_REUSEPORT，拒絕第二個 listener。 |
 | P6 | session actor 結束時停止並等待 hub 回收 listener；daemon 停止與移除 session 均釋放 port。 |
 
+P7～P9 收斂（優先於上表 P4 的保留範圍）：listener 只在同一個 session、同一個 `device_by_id` 內跨 attach／clear／換 template 保留。與 0.5.2 相同，`session.bind` 改變 `device_by_id` 時使用既有斷線流程：關閉全部 console、清掉 primary 與清單、遞增關閉世代並關閉 listener，下次 attach 依新裝置設定重建。設定 port 只以同一次裝置掃描確認的名稱集合比對，`COM20` 與 `\\.\COM20` 任一種設定名稱均有效；切換這兩個名稱仍斷線重連，但固定 port 不變。名稱歧義或同板名稱設定衝突時不採用並記 WARNING 原因。
+
+設定 port、實際端點、失敗原因與所屬 `device_by_id` 以一份不可變資料整份替換；清單在登記取樣時短暫取用一次，不等待 hub 或在途作業。只有列的裝置相同時才補入這份診斷；不同時不帶出診斷欄位（尚無有效設定時亦省略），不得將 B 的 port 或端點列於 A 名下。既有全部 actor 共用三秒期限不因 console 診斷而延長。
+
 設定於 daemon 啟動時載入；daemon.reload 不重讀 config.yaml。未設定固定 port 的 session 不增加診斷欄位。此功能不新增 CLI 子命令、RPC 方法或 error_code，綁定失敗以 WARNING 與 session／doctor 診斷表示。Python 0.4.x 與其 CLI help golden 不變。POSIX loopback 實跑見 sw-pal、sw-daemon 的 console_ports 測試；Windows 專用綁定仍須原生 cap_windows 案例驗收。
