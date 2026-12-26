@@ -1564,6 +1564,35 @@ fn devices_windows_registry_error() {
     assert_eq!(s(check, "detail"), "無法讀取 SERIALCOMM");
 }
 
+/// issue 322 U1：格式錯的排除項必須由 doctor 指出，不能無聲忽略。
+#[test]
+fn i322_u1_doctor_reports_invalid_usb_exclusion() {
+    let t = TestEnv::windows()
+        .with_fake_registry(FakeRegistry::new(vec![("Device0", "COM20")], &[]))
+        .with_config("windows:\n  exclude_usb: [{vid_pid: bad}, {}]\n");
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    let check = find_check(&doc, "devices");
+    assert_eq!(list(check, "usb_warnings").len(), 2);
+}
+
+/// issue 322 U4、U5、U6：識別未知仍接管，doctor 說明；POSIX 不增加 Windows 欄位。
+#[test]
+fn i322_u4_u5_u6_doctor_reports_unknown_usb_only_on_windows() {
+    let t = TestEnv::windows()
+        .with_fake_registry(FakeRegistry::new(vec![("Device0", "COM20")], &[]));
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    let check = find_check(&doc, "devices");
+    assert!(b(check, "ok"));
+    assert_eq!(list(check, "usb_unknown"), &[PyValue::from("COM20")]);
+    assert!(s(check, "detail").contains("維持自動接管"));
+    let t = TestEnv::posix();
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    assert!(!find_check(&doc, "devices").contains_key("usb_unknown"));
+}
+
 #[test]
 fn python_runtime_missing_manifest() {
     let t = TestEnv::posix();
