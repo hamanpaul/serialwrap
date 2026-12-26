@@ -548,6 +548,8 @@ fn legacy_k_relaunch_inside_stability_window_is_not_stopped() {
     let waited = match legacy.get_key("waited_ms") { Some(PyValue::Int(PyInt::Small(ms))) => *ms, other => panic!("{other:?}") };
     assert!(waited >= 9_000, "重拉後必須重新計穩定窗：{waited}");
     assert_eq!(methods(&t).iter().filter(|m| *m == "daemon.stop").count(), 2);
+    assert_eq!(t.clock().sleeps_s().iter().filter(|sleep| **sleep == 0.005).count(), 2,
+        "Y1：再次送出停止後，退避必須重新從 5 ms 起算");
 }
 
 /// 2026-11-06 實機的掃描形狀：`systemd --user`（fd 目錄可讀、條目全部 PermissionDenied）與 `(sd-pam)`（fd 目錄讀不到）。

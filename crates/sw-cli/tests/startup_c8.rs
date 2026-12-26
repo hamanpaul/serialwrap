@@ -14,10 +14,13 @@ fn y1_spawn_immediately_checks_and_uses_exponential_polling() {
     let mut times = vec![0_u64];
     for seconds in &sleeps { times.push(times.last().unwrap() + (seconds * 1000.0).round() as u64); }
     eprintln!("Y1 輪詢計數：{}，等待時刻（ms）：{times:?}", times.len());
-    assert_eq!(&times[..7], &[0, 5, 15, 35, 75, 125, 175]);
+    let mut expected_sleeps = vec![0.005, 0.01, 0.02, 0.04];
+    expected_sleeps.extend(std::iter::repeat_n(0.05, 58));
+    expected_sleeps.push(0.025);
+    assert_eq!(sleeps, expected_sleeps, "Y1：逐次驗證完整輪詢序列");
     assert_eq!(*times.last().unwrap(), 3000, "Y1：POSIX 總期限維持 3 秒");
     let asks: Vec<_> = t.rpc().connect_times_ns(&endpoint).into_iter().map(|n| n / 1_000_000).collect();
-    // 兩次送出前的既有探測仍保留；送出後的詢問必須立即開始。
+    // 送出前的既有探測仍保留；送出後的詢問必須立即開始。
     eprintln!("Y1 實際詢問時刻（ms）：{asks:?}");
     assert_eq!(&asks[asks.len() - times.len()..], times.as_slice());
 }
@@ -98,7 +101,10 @@ fn y5_windows_uses_same_backoff_and_ten_second_deadline() {
     let (rc, out, _) = t.run(&["daemon", "start"]);
     assert_eq!(rc, 2, "{out}");
     let sleeps = t.clock().sleeps_s();
-    assert_eq!(&sleeps[..4], &[0.005, 0.01, 0.02, 0.04]);
+    let mut expected_sleeps = vec![0.005, 0.01, 0.02, 0.04];
+    expected_sleeps.extend(std::iter::repeat_n(0.05, 198));
+    expected_sleeps.push(0.025);
+    assert_eq!(sleeps, expected_sleeps);
     assert!((sleeps.iter().sum::<f64>() - Duration::from_secs(10).as_secs_f64()).abs() < 1e-8);
 }
 
@@ -142,6 +148,9 @@ fn y2_y6_recovery_hashes_unchanged_config_snapshot_once() {
     let before = t.event_order().read_stats(&snapshot);
     let bytes = std::fs::metadata(&snapshot).unwrap().len();
     t.clear_crash();
+    // 從既有安裝入口執行，只復原及 reconcile，避免另起安裝交易重建同名快照。
+    let entry = t.root().versions.join("0.4.0/bin/serialwrap");
+    let t = t.with_current_exe_path(&entry);
     let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
     assert_eq!(rc, 0, "{out}");
     let after = t.event_order().read_stats(&snapshot);
