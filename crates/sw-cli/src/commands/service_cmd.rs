@@ -117,11 +117,12 @@ pub fn run_service(ns: &Namespace, ctx: &mut CliCtx) -> i32 {
         no_systemd_result(&mode, action)
     };
 
-    let mut resp = result_to_pydict(&result);
+    let mut resp = stop_result_with_diagnostics(ctx, &result, &mode, action);
     if let Some(raw) = raw_mode_json {
         resp.insert("mode", raw);
     }
     let code = if result.ok { 0 } else { 2 };
+    crate::stop_diagnostics::print(ctx, &resp);
     let _ = output::print_json(&mut ctx.io, &resp);
     let _ = output::mirror_err(&mut ctx.io, &resp, Some(&context));
     code
@@ -433,6 +434,7 @@ fn emit_service_action_response(
     if let Some(route) = routed_to {
         response.insert("_routed_to", PyValue::Str(route.to_string()));
     }
+    crate::stop_diagnostics::print(ctx, &response);
     let _ = output::print_json(&mut ctx.io, &response);
     let _ = output::mirror_err(&mut ctx.io, &response, Some(context));
     code
@@ -526,9 +528,11 @@ fn service_action_response_unlocked(
                 }
                 return (resp, 0);
             }
-            Err(crate::graceful_stop::StopFailure::Timeout { phase, .. }) => {
+            Err(crate::graceful_stop::StopFailure::Timeout { phase, id, .. }) => {
                 let mut resp = service_failure(mode, action, "daemon 未在期限內結束", phase);
                 resp.insert("graceful", PyValue::Bool(false));
+                let pids = id.tree.iter().map(|id| id.pid).chain(id.pid).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+                crate::stop_diagnostics::attach(ctx, &mut resp, &pids);
                 if keep_disabled {
                     resp.insert(
                         "hint",
@@ -589,7 +593,21 @@ fn service_action_response_unlocked(
         no_systemd_result(mode, action)
     };
     let code = if result.ok { 0 } else { 2 };
-    (result_to_pydict(&result), code)
+    (stop_result_with_diagnostics(ctx, &result, mode, action), code)
+}
+
+fn stop_result_with_diagnostics(
+    ctx: &CliCtx<'_>, result: &ServiceResult, mode: &SupervisionMode, action: ServiceAction,
+) -> PyDict {
+    let mut response = result_to_pydict(result);
+    // systemctl 已完成原有停止等待後才讀診斷；不增加等待、不重試、不送訊號。
+    if !result.ok && matches!(action, ServiceAction::Stop | ServiceAction::Restart)
+        && matches!(mode, SupervisionMode::SystemdUser | SupervisionMode::SystemdSystem)
+        && result.rc.is_some() {
+        let pids = ctx.p.service.main_pid(mode).ok().flatten().into_iter().collect::<Vec<_>>();
+        crate::stop_diagnostics::attach(ctx, &mut response, &pids);
+    }
+    response
 }
 
 fn service_failure(

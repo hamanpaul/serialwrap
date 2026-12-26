@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub mod posix;
+pub mod stop_probe;
 #[cfg(windows)]
 pub mod windows;
 
@@ -503,6 +504,13 @@ pub trait ProcScan: Send + Sync {
     fn multi_open_tty_holders_among(&self, _daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
         self.multi_open_tty_holders(paths)
     }
+    /// issue 228：唯讀停止診斷；Windows 或替身未提供 proc 時明確降級。
+    fn stop_probe(&self, _pid: u32) -> stop_probe::StopProbe {
+        stop_probe::StopProbe::unavailable("unsupported")
+    }
+    /// 只供 doctor：找出 cmdline 已清空、但 comm 仍為 serialwrapd 且有 D＋SIGKILL 證據的殘留。
+    /// 不加入一般實例掃描，避免變更停止／更新流程的候選集合。
+    fn stopping_serialwrapd(&self) -> Vec<u32> { Vec::new() }
     fn pid_alive(&self, pid: u32) -> bool;
     fn identity_alive(&self, id: &ProcIdentity) -> bool;
     /// OD-48 D1／D3：指定 pid 的辨識資訊；行程不存在或平台不支援 → `None`。

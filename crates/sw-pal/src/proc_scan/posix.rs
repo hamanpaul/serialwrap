@@ -109,6 +109,28 @@ pub fn held_tty_paths_with(
 }
 
 impl ProcScan for PosixProcScan {
+    fn stop_probe(&self, pid: u32) -> crate::proc_scan::stop_probe::StopProbe {
+        if !self.proc_root.is_dir() {
+            return crate::proc_scan::stop_probe::StopProbe::unavailable("proc_unavailable");
+        }
+        let dir = self.proc_root.join(pid.to_string());
+        crate::proc_scan::stop_probe::read_stop_probe(|name| fs::read_to_string(dir.join(name)))
+    }
+
+    fn stopping_serialwrapd(&self) -> Vec<u32> {
+        let Ok(entries) = fs::read_dir(&self.proc_root) else { return Vec::new(); };
+        let mut pids = Vec::new();
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else { continue; };
+            if fs::read_to_string(entry.path().join("comm")).is_ok_and(|comm| comm.trim() == "serialwrapd")
+                && self.stop_probe(pid).stuck_after_kill() {
+                pids.push(pid);
+            }
+        }
+        pids.sort_unstable();
+        pids
+    }
+
     fn serialwrapd_instances(&self) -> Result<Vec<DaemonProc>, ScanFailure> {
         let entries = fs::read_dir(&self.proc_root).map_err(|_| ScanFailure)?;
         let mut daemons = Vec::new();

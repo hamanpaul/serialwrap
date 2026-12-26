@@ -1168,22 +1168,32 @@ fn check_supervision_mode(ctx: &CliCtx) -> Check {
 
 /// `single_daemon`：同機 serialwrapd 多開（>1）即 not ok。
 fn check_single_daemon(ctx: &CliCtx) -> Check {
-    let count = daemon_instances(ctx).len();
+    let mut pids = daemon_instances(ctx).into_iter().map(|d| d.pid).collect::<Vec<_>>();
+    pids.extend(ctx.p.procs.stopping_serialwrapd());
+    pids.sort_unstable();
+    pids.dedup();
+    let probes = pids.into_iter().map(|pid| (pid, ctx.p.procs.stop_probe(pid)))
+        .filter(|(_, probe)| probe.status != "stopped").collect::<Vec<_>>();
+    let stuck = probes.iter().filter(|(_, probe)| probe.stuck_after_kill()).collect::<Vec<_>>();
+    let count = probes.len() - stuck.len();
     let multi_open = count > 1;
+    let mut extra = PyDict::new();
+    let mut detail = format!("{count} 個 serialwrapd 在跑{}", if multi_open { DETAIL_MULTI_OPEN } else { "" });
+    let fix = if stuck.is_empty() {
+        if multi_open { FIX_SINGLE_DAEMON.to_string() } else { String::new() }
+    } else {
+        let messages = stuck.iter().map(|(pid, probe)| format!("PID {pid}：{}", crate::stop_diagnostics::message(probe))).collect::<Vec<_>>().join("；");
+        detail.push_str(&format!("；殘留行程停止卡住：{messages}"));
+        extra.insert("stop_diagnostics", PyValue::List(stuck.iter().map(|(pid, probe)| crate::stop_diagnostics::entry(Some(*pid), probe)).collect()));
+        format!("復原：{}", crate::stop_diagnostics::RECOVERY)
+    };
     Check {
         check: "single_daemon",
-        ok: !multi_open,
-        detail: format!(
-            "{count} 個 serialwrapd 在跑{}",
-            if multi_open { DETAIL_MULTI_OPEN } else { "" }
-        ),
-        fix: Some(if multi_open {
-            FIX_SINGLE_DAEMON.to_string()
-        } else {
-            String::new()
-        }),
+        ok: !multi_open && stuck.is_empty(),
+        detail,
+        fix: Some(fix),
         advisory: false,
-        extra: PyDict::new(),
+        extra,
     }
 }
 
