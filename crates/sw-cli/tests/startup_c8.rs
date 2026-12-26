@@ -6,13 +6,20 @@ use std::time::Duration;
 #[test]
 fn y1_spawn_immediately_checks_and_uses_exponential_polling() {
     let t = TestEnv::posix().with_manifest_launcher().with_process();
+    let endpoint = t.default_socket();
+    t.rpc().observe_clock(t.clock().clone());
     let (rc, out, _) = t.run(&["daemon", "start"]);
     assert_eq!(rc, 2, "{out}");
     let sleeps = t.clock().sleeps_s();
     let mut times = vec![0_u64];
     for seconds in &sleeps { times.push(times.last().unwrap() + (seconds * 1000.0).round() as u64); }
+    eprintln!("Y1 輪詢計數：{}，等待時刻（ms）：{times:?}", times.len());
     assert_eq!(&times[..7], &[0, 5, 15, 35, 75, 125, 175]);
     assert_eq!(*times.last().unwrap(), 3000, "Y1：POSIX 總期限維持 3 秒");
+    let asks: Vec<_> = t.rpc().connect_times_ns(&endpoint).into_iter().map(|n| n / 1_000_000).collect();
+    // 兩次送出前的既有探測仍保留；送出後的詢問必須立即開始。
+    eprintln!("Y1 實際詢問時刻（ms）：{asks:?}");
+    assert_eq!(&asks[asks.len() - times.len()..], times.as_slice());
 }
 
 #[test]
@@ -28,15 +35,38 @@ fn y1_exited_child_wins_over_successful_health() {
 #[test]
 fn y2_setup_reads_each_unchanged_binary_once_at_each_location() {
     let t = TestEnv::posix().with_bundle(CURRENT_VERSION).with_process();
+    let started = std::time::Instant::now();
     let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+    eprintln!("參考：隔離替身 setup {:?}", started.elapsed());
     assert_eq!(rc, 0, "{out}");
+    for location in [t.bundle_dir(), t.root().versions.join(format!("{CURRENT_VERSION}.staging")), t.root().versions.join(CURRENT_VERSION)] {
+        for name in ["serialwrap", "serialwrapd"] {
+            let path = location.join("bin").join(name);
+            eprintln!("Y2 計數 {}：{:?}（次、位元組）", path.display(), t.event_order().read_stats(&path));
+        }
+    }
+    let mutations = t.fs_mutations();
+    eprintln!("Y4 首次同步計數：file={} dir={}", mutations.iter().filter(|s| s.starts_with("sync_file:")).count(), mutations.iter().filter(|s| s.starts_with("sync_dir:")).count());
+    let source = t.bundle_dir();
+    let before = t.event_order();
+    let started = std::time::Instant::now();
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+    eprintln!("參考：隔離替身 setup 重跑 {:?}", started.elapsed());
+    assert_eq!(rc, 0, "{out}");
+    let after = t.event_order();
+    let rerun_mutations = t.fs_mutations();
+    let rerun_mutations = &rerun_mutations[mutations.len()..];
+    eprintln!("Y4 重跑同步計數：file={} dir={}", rerun_mutations.iter().filter(|s| s.starts_with("sync_file:")).count(), rerun_mutations.iter().filter(|s| s.starts_with("sync_dir:")).count());
     for name in ["serialwrap", "serialwrapd"] {
-        let path = t.bundle_dir().join("bin").join(name);
-        let n = t.event_order().count_prefix(&format!("fs:read:{}:", path.display()));
-        assert_eq!(n, 1, "Y2：來源 {name} 的雜湊讀取不得重複");
-        let path = t.root().versions.join(CURRENT_VERSION).join("bin").join(name);
-        assert_eq!(t.event_order().count_prefix(&format!("fs:read:{}:", path.display())), 1,
-            "Y2：安裝位置仍必須重新讀取 {name}");
+        let path = source.join("bin").join(name);
+        let first = before.read_stats(&path);
+        let total = after.read_stats(&path);
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        eprintln!("Y2 重跑 {name}：{:?}（次、位元組）", (total.0 - first.0, total.1 - first.1));
+        assert_eq!(first, (1, bytes), "Y2：來源 {name} 的雜湊讀取不得重複");
+        assert_eq!((total.0 - first.0, total.1 - first.1), (1, bytes), "Y2：下一次命令重新驗證來源 {name}");
+        let installed = t.root().versions.join(format!("{CURRENT_VERSION}.staging")).join("bin").join(name);
+        assert_eq!(before.read_stats(&installed), (1, bytes), "Y2：安裝位置仍必須重新讀取 {name}");
     }
 }
 
@@ -70,4 +100,51 @@ fn y5_windows_uses_same_backoff_and_ten_second_deadline() {
     let sleeps = t.clock().sleeps_s();
     assert_eq!(&sleeps[..4], &[0.005, 0.01, 0.02, 0.04]);
     assert!((sleeps.iter().sum::<f64>() - Duration::from_secs(10).as_secs_f64()).abs() < 1e-8);
+}
+
+#[test]
+fn y1_ready_at_twenty_ms_is_observed_at_thirty_five_ms() {
+    let t = TestEnv::posix().with_manifest_launcher().with_process();
+    let endpoint = t.default_socket();
+    t.rpc().observe_clock(t.clock().clone());
+    t.rpc().respond_at(&endpoint, "health.ping", t.clock().clone(), Duration::from_millis(20), r#"{"ok":true,"pong":true}"#);
+    let (rc, out, _) = t.run(&["daemon", "start"]);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(t.clock().elapsed(), Duration::from_millis(35));
+    assert_eq!(t.clock().sleeps_s(), vec![0.005, 0.01, 0.02]);
+    let times = t.rpc().connect_times_ns(&endpoint);
+    assert_eq!(times, vec![0, 0, 5_000_000, 15_000_000, 35_000_000, 35_000_000]);
+}
+
+#[test]
+fn y2_y5_windows_setup_verifies_source_and_copied_binaries_once() {
+    let t = TestEnv::windows().with_bundle(CURRENT_VERSION).with_process();
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(rc, 0, "{out}");
+    for name in ["serialwrap.exe", "serialwrapd.exe"] {
+        let source = t.bundle_dir().join("bin").join(name);
+        let installed = t.root().versions.join(format!("{CURRENT_VERSION}.staging")).join("bin").join(name);
+        let bytes = std::fs::metadata(&source).unwrap().len();
+        assert_eq!(t.event_order().read_stats(&source), (1, bytes), "Y2/Y5：Windows 來源只讀一次");
+        assert_eq!(t.event_order().read_stats(&installed), (1, bytes), "Y2/Y5：Windows 複製後仍重新讀取");
+    }
+}
+
+#[test]
+fn y2_y6_recovery_hashes_unchanged_config_snapshot_once() {
+    let mut t = TestEnv::posix().with_bundle(CURRENT_VERSION).with_installed("0.4.0")
+        .with_current("0.4.0", None).with_process()
+        .with_config("supervision_mode: on-demand\n")
+        .with_crash_at("entries_switching:before_effect");
+    assert_eq!(t.run_from_bundle(&["setup", "--on-demand"]).0, 137);
+    let journal = t.journal_json().unwrap();
+    let snapshot = std::path::PathBuf::from(s(&journal, "snapshot_dir")).join("config.yaml");
+    let before = t.event_order().read_stats(&snapshot);
+    let bytes = std::fs::metadata(&snapshot).unwrap().len();
+    t.clear_crash();
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+    assert_eq!(rc, 0, "{out}");
+    let after = t.event_order().read_stats(&snapshot);
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, bytes),
+        "Y2/Y6：同一復原命令的未變更設定快照只雜湊一次，還原驗證仍保留");
 }
