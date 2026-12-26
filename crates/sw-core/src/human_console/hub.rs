@@ -106,6 +106,9 @@ pub struct HubCritical {
 
 /// hub 對外可讀的狀態。
 pub struct HubStatus {
+    /// C6：正式 reader 向 hub 發出的喚醒次數。
+    #[cfg(feature = "test-fakes")]
+    pub c6_rx_wakes: AtomicU64,
     pub endpoint: Mutex<Option<String>>,
     pub listener_up: AtomicBool,
     pub rx_dropped_chunks: AtomicU64,
@@ -165,6 +168,8 @@ impl Default for HubStatus {
 impl HubStatus {
     pub fn new() -> HubStatus {
         HubStatus {
+            #[cfg(feature = "test-fakes")]
+            c6_rx_wakes: AtomicU64::new(0),
             endpoint: Mutex::new(None),
             listener_up: AtomicBool::new(false),
             rx_dropped_chunks: AtomicU64::new(0),
@@ -331,6 +336,8 @@ impl HubTap {
         match self.rx.try_send(Arc::from(bytes)) {
             Ok(()) => {
                 self.status.rx_full.store(false, Ordering::Release);
+                #[cfg(feature = "test-fakes")]
+                self.status.c6_rx_wakes.fetch_add(1, Ordering::Relaxed);
                 self.waker.wake();
                 true
             }

@@ -32,7 +32,12 @@ live = {child}
 active = None
 counts = collections.Counter()
 records = []
+worker_records = []
+workers = collections.defaultdict(collections.Counter)
+roles = {}
 child_rc = None
+mark_error = None
+newborn = set()
 names = {0:'read', 1:'write', 3:'close', 5:'fstat', 9:'mmap', 10:'mprotect', 11:'munmap', 12:'brk', 20:'writev', 21:'access', 25:'mremap', 28:'madvise', 39:'getpid', 202:'futex', 262:'newfstatat', 277:'sync_file_range', 332:'statx'}
 while live:
     pid, status = os.waitpid(-1, 0x40000000)
@@ -57,26 +62,54 @@ while live:
                 if b'C6_TRACE_BEGIN' in data: marker = 'begin'
                 if b'C6_TRACE_END' in data: marker = 'end'
             if marker == 'begin':
-                assert active is None
-                active, counts = pid, collections.Counter()
+                if active is not None or len(records) >= 4:
+                    mark_error = '巢狀或多餘的 BEGIN'
+                else:
+                    active, counts = pid, collections.Counter()
+                    workers = collections.defaultdict(collections.Counter)
             elif marker == 'end':
-                assert active == pid
-                records.append(dict(sorted(counts.items())))
-                active = None
-            elif active == pid:
+                if active != pid:
+                    mark_error = '未配對或跨執行緒的 END'
+                else:
+                    records.append(dict(sorted(counts.items())))
+                    worker_records.append({role: dict(sorted(row.items())) for role, row in sorted(workers.items())})
+                    active = None
+            elif active is not None:
+                # 標記仍由同一協調執行緒發出，區段內彙總所有受追蹤執行緒。
                 name = names.get(regs.orig_rax, f'sys_{regs.orig_rax}')
                 if name == 'futex': name += f'_{regs.rsi & 127}'
                 counts[name] += 1
+                if pid not in roles:
+                    try:
+                        with open(f'/proc/{pid}/comm') as comm:
+                            roles[pid] = comm.read().strip()
+                    except FileNotFoundError:
+                        roles[pid] = '已結束'
+                role = roles[pid]
+                if role.startswith(('serialwrap-rx-', 'serialwrap-sess', 'serialwrap-cons')):
+                    workers[role][name] += 1
     elif event == 3:
         new = c.c_ulonglong()
         ptr(0x4201, pid, 0, c.addressof(new))
         live.add(new.value)
-    elif sig not in (signal.SIGTRAP, signal.SIGSTOP):
+        newborn.add(new.value)
+    elif event:
+        # TRACEEXEC 等 ptrace event stop 不是子程序收到的訊號。
+        pass
+    elif sig == signal.SIGSTOP and pid in newborn:
+        newborn.discard(pid)
+    else:
+        # 一般 signal-delivery stop（包含真正的 SIGTRAP）必須照原訊號交付。
         deliver = sig
     try: ptr(24, pid, 0, deliver)
     except OSError as e:
         if e.errno != 3: raise
-print('C6_SYSCALLS ' + json.dumps(records, sort_keys=True))
 if child_rc != 0:
+    print('C6_SYSCALLS ' + json.dumps(records, sort_keys=True))
     raise SystemExit(child_rc if child_rc and child_rc > 0 else 128 - child_rc if child_rc else 1)
-assert len(records) == 4, records
+if mark_error or active is not None or len(records) != 4:
+    raise SystemExit('C6 標記不完整：' + (mark_error or f'完整區段={len(records)}，未結束={active is not None}'))
+print('C6_SYSCALLS ' + json.dumps(records, sort_keys=True))
+
+if os.environ.get('C6_TRACE_WORKERS'):
+    print('C6_SYSCALL_WORKERS ' + json.dumps(worker_records, sort_keys=True))
