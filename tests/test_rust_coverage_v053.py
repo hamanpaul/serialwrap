@@ -85,7 +85,8 @@ def _ln(text: str, needle: str, nth: int = 1) -> int:
 
 
 def _sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # 與量測工具同一套規則：換行視為 LF（Windows 上 write_text 會寫成 CRLF）。
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def _line_hash(text: str) -> str:
