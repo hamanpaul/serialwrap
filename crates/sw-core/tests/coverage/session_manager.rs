@@ -3052,11 +3052,12 @@ fn settle_bind_wait_notification(
     shared: &Shared,
     elapsed: &AtomicU64,
     notified: Result<(), crossbeam_channel::RecvTimeoutError>,
+    notify_all: impl Fn(),
 ) -> Result<(), crossbeam_channel::RecvTimeoutError> {
     if notified.is_err() {
         let _inner = lock(&shared.inner);
         elapsed.store(ATTACH_OP_WAIT.as_nanos() as u64 + 1, Ordering::SeqCst);
-        shared.cv.notify_all();
+        notify_all();
     }
     notified
 }
@@ -3081,12 +3082,18 @@ fn bind_wait_notification_failure_advances_clock_and_wakes_before_returning_erro
             });
             let entered = entered.recv_timeout(WAIT);
             // 即使測試自己的同步失敗，仍先收尾，最後才斷言。
-            let result = settle_bind_wait_notification(shared, &elapsed, Err(failure));
+            // 記下通知當下的時鐘：等候端睡滿保護時間後重查條件也會成立，只看它是否醒來抓不到漏掉通知。
+            let notified_at = Mutex::new(Vec::new());
+            let result = settle_bind_wait_notification(shared, &elapsed, Err(failure), || {
+                lock(&notified_at).push(elapsed.load(Ordering::SeqCst));
+                shared.cv.notify_all();
+            });
             let advanced = elapsed.load(Ordering::SeqCst);
             let woke = waiter.join().unwrap();
             assert_eq!(entered, Ok(()));
             assert_eq!(result, Err(failure));
             assert!(advanced > ATTACH_OP_WAIT.as_nanos() as u64);
+            assert_eq!(*lock(&notified_at), vec![advanced], "先越過期限，再恰好通知一次");
             assert!(woke, "錯誤回報前必須通知等候端退出");
         });
     }
@@ -3094,14 +3101,23 @@ fn bind_wait_notification_failure_advances_clock_and_wakes_before_returning_erro
 
 #[test]
 fn bind_wait_uses_controlled_completion_or_deadline_and_preserves_cancelled_operation() {
-    for (timeout, notification_failed) in [(false, false), (true, false), (false, true)] {
+    // 最後一例：通知失敗的收尾早於 bind 第一次讀時鐘。
+    for (timeout, notification_failed, settled_first) in
+        [(false, false, false), (true, false, false), (false, true, false), (false, true, true)]
+    {
         let m = rig();
         let shared = &m.mgr.shared;
         let base = Instant::now();
         let elapsed = Arc::new(AtomicU64::new(0));
         let clock = elapsed.clone();
+        let started = AtomicBool::new(false);
+        // 第一次讀取用來起算期限，固定回 base：收尾若已先把時鐘推過期限，期限不得跟著往後移。
         *lock(&shared.bind_wait_clock) = Some(Arc::new(move || {
-            base + Duration::from_nanos(clock.load(Ordering::SeqCst))
+            if started.swap(true, Ordering::SeqCst) {
+                base + Duration::from_nanos(clock.load(Ordering::SeqCst))
+            } else {
+                base
+            }
         }));
         let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, false, None);
         lock(&shared.inner).inflight.insert(BY.into(), op.clone());
@@ -3118,14 +3134,14 @@ fn bind_wait_uses_controlled_completion_or_deadline_and_preserves_cancelled_oper
         let result = std::thread::scope(|scope| {
             let finisher = (!timeout).then(|| {
                 scope.spawn(|| {
-                    let notified = entered.recv_timeout(WAIT);
+                    let notified = if settled_first { Ok(()) } else { entered.recv_timeout(WAIT) };
                     // 已抵達等待點後注入通知失敗，驗證真正的 bind 與 finisher 都可退出。
                     let notified = if notification_failed {
                         notified.and(Err(crossbeam_channel::RecvTimeoutError::Timeout))
                     } else {
                         notified
                     };
-                    settle_bind_wait_notification(shared, &elapsed, notified)?;
+                    settle_bind_wait_notification(shared, &elapsed, notified, || shared.cv.notify_all())?;
                     let mut inner = lock(&shared.inner);
                     let done = inner.inflight.remove(BY).expect("保留至等待開始才收尾");
                     assert!(done.cancelled.load(Ordering::SeqCst));
@@ -3134,6 +3150,9 @@ fn bind_wait_uses_controlled_completion_or_deadline_and_preserves_cancelled_oper
                     Ok::<(), crossbeam_channel::RecvTimeoutError>(())
                 })
             });
+            if settled_first {
+                while elapsed.load(Ordering::SeqCst) == 0 { std::thread::yield_now(); }
+            }
             let result = m
                 .mgr
                 .bind_with("COM0", "offline-after-wait", &mut None)

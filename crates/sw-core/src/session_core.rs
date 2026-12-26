@@ -7780,7 +7780,7 @@ impl SessionCore {
             return effects;
         }
         let run = self.login_run.take();
-        let mut waiters = run.map(|run| run.waiters).unwrap_or_default();
+        let waiters = run.map(|run| run.waiters).unwrap_or_default();
         let mut effects = Vec::new();
         // issue 326（BC-37 U7 改版 L2／L5）：鎖定中的手動確認沒有到 READY 時，`last_error` 維持 BOOTLOADER_STUCK、鎖定不變。
         let locked_reprobe = reprobe && self.bootloader_locked();
