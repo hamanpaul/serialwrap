@@ -10348,6 +10348,7 @@ mod issue264_half_line_tests {
 
     /// V053-6744bd9-3：pending 比輪詢早到期時，實際睡眠只到 pending，而不是再多等 50 ms。
     #[test]
+    #[cfg(feature = "test-fakes")]
     fn i415_pending_deadline_shortens_actual_snapshot_sleep() {
         let rig = Rig::new(4096);
         rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
@@ -10378,6 +10379,7 @@ mod issue264_half_line_tests {
 
     /// C2：不足期間的間隔 Q−1 不重設，Q 與 Q＋1 重設；之後先有不足 RX 也等真正足夠的那批。
     #[test]
+    #[cfg(feature = "test-fakes")]
     fn i415_c2_insufficient_gap_boundary_and_sufficient_publish_time() {
         for gap in [40 * MS - 1, 40 * MS, 40 * MS + 1] {
             let rig = Rig::new(4096);
@@ -10400,6 +10402,7 @@ mod issue264_half_line_tests {
 
     /// V053-1dc74e3-2：實際 PromptSettled 事件及完成擷取的歷史快照都不得倒填。
     #[test]
+    #[cfg(feature = "test-fakes")]
     fn i415_restored_candidate_preserves_pending_history() {
         let rig = Rig::new(4096);
         rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
@@ -10434,6 +10437,7 @@ mod issue264_half_line_tests {
 
     /// 115200 8N1 持續 log、每行 80 bytes；每段 40 行以批次實際線速推時鐘，只量 RX 發布成本。
     #[test]
+    #[cfg(feature = "test-fakes")]
     fn i415_rx_cost_115200() {
         for lines in [1, 10] {
             let batch = format!("{}log:", format!("{}\r\n", "x".repeat(78)).repeat(lines));
@@ -10464,6 +10468,7 @@ mod issue264_half_line_tests {
 
     /// D4：閒置 RX 不進 split／掃描；在途時只有共同 helper 處理各段，每段都沿用原批次時刻。
     #[test]
+    #[cfg(feature = "test-fakes")]
     fn i415_d4_idle_skips_segments_and_active_uses_batch_times() {
         let rig = Rig::new(4096);
         let gate = rig.rx.actor_dispatch_gate();
@@ -10490,6 +10495,7 @@ mod issue264_half_line_tests {
 
     /// E1：human 行與 pending 使用同一個實際 prompt 起點；單純 log 重畫不換身分。
     #[test]
+    #[cfg(feature = "test-fakes")]
     fn i415_e1_human_and_pending_share_redraw_identity() {
         for (before, after) in [
             ("\r\n", "root@t:/# \rlog\r\n"),
@@ -10547,6 +10553,7 @@ mod issue264_half_line_tests {
 
     /// E4：批次中途兩種仲裁皆結清，後綴直接走一次附加／修剪的閒置路徑。
     #[test]
+    #[cfg(feature = "test-fakes")]
     fn i415_e4_mid_batch_idle_appends_remainder_once() {
         let rig = Rig::new(4096);
         rig.rx.set_line_quiet_override_for_test(Some(0));
@@ -10567,6 +10574,7 @@ mod issue264_half_line_tests {
 
     /// D2：暫不可採用、只能 C 與 Q／C 三種資格切換，仍交出原 prompt 的半行資料。
     #[test]
+    #[cfg(feature = "test-fakes")]
     fn i415_d2_unavailable_keeps_prompt_identity() {
         let rig = Rig::new(4096);
         rig.rx.set_line_quiet_override_for_test(Some(40 * MS));
