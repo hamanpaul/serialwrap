@@ -41,6 +41,48 @@ pub struct UsbResetHost {
     proc_root: PathBuf,
 }
 impl UsbResetHost {
+    /// 僅接受直接連線的本機 Unix daemon；loopback TCP 也可能是遠端 bench 的轉送。
+    #[cfg(target_os = "linux")]
+    pub fn verify_local_daemon(&self, rpc: &dyn crate::traits::RpcConnector,
+        endpoint: &crate::traits::EndpointSpec, daemon_pid: u32) -> Result<(), UsbResetError> {
+        use std::os::unix::fs::MetadataExt;
+        let fail = || UsbResetError::unavailable("無法確認 RPC daemon 與 CLI 共用本機裝置空間；請在 daemon 主機使用本機 Unix socket 重試");
+        if !matches!(endpoint, crate::traits::EndpointSpec::Unix(_)) { return Err(fail()); }
+        let peer = rpc.connect(endpoint, crate::traits::SockTimeout::Blocking(std::time::Duration::from_secs(5)))
+            .map_err(|_| fail())?;
+        if peer.local_peer_pid() != Some(daemon_pid) { return Err(fail()); }
+        // PID 必須可在同一 PID namespace 解讀，裝置掛載與 root 也必須一致。
+        for ns in ["pid", "mnt", "user"] {
+            let own = std::fs::read_link(self.proc_root.join("self/ns").join(ns)).map_err(|_| fail())?;
+            let remote = std::fs::read_link(self.proc_root.join(daemon_pid.to_string()).join("ns").join(ns)).map_err(|_| fail())?;
+            if own != remote { return Err(fail()); }
+        }
+        for path in ["root", "root/dev", "root/sys"] {
+            let own = std::fs::metadata(self.proc_root.join("self").join(path)).map_err(|_| fail())?;
+            let remote = std::fs::metadata(self.proc_root.join(daemon_pid.to_string()).join(path)).map_err(|_| fail())?;
+            if (own.dev(), own.ino()) != (remote.dev(), remote.ino()) { return Err(fail()); }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub fn verify_local_daemon(&self, _: &dyn crate::traits::RpcConnector,
+        _: &crate::traits::EndpointSpec, _: u32) -> Result<(), UsbResetError> {
+        Err(UsbResetError::unavailable("USB 重置只支援 Linux"))
+    }
+    /// attached tty 與當下 by-id 必須指向同一裝置；force 不能略過身分矛盾。
+    #[cfg(unix)]
+    pub fn verify_attached(&self, target: &ResetTarget, attached: &str) -> Result<(), UsbResetError> {
+        use crate::proc_holders::posix::{same_tty, TtyStat};
+        let fail = || UsbResetError::unavailable("session 的 attached tty 與 by-id 不一致或無法確認；取消重置");
+        let tty = std::fs::metadata(&target.tty).map_err(|_| fail())?;
+        let attached = std::fs::metadata(attached).map_err(|_| fail())?;
+        if same_tty(&TtyStat::from_metadata(&tty), &TtyStat::from_metadata(&attached)) { Ok(()) }
+        else { Err(fail()) }
+    }
+    #[cfg(not(unix))]
+    pub fn verify_attached(&self, _: &ResetTarget, _: &str) -> Result<(), UsbResetError> {
+        Err(UsbResetError::unavailable("USB 重置只支援 Linux"))
+    }
     pub fn native() -> Self {
         Self {
             sys: "/sys".into(),
@@ -119,8 +161,13 @@ impl UsbResetHost {
         Err(UsbResetError::unavailable("USB 重置只支援 Linux"))
     }
     /// 無法完整掃描時回錯，不把權限不足當作無人使用。忽略的只有本次 RPC 回報之 daemon PID。
+    #[cfg(unix)]
     pub fn holders(&self, paths: &[String], daemon_pid: u32) -> Result<Vec<u32>, UsbResetError> {
+        use crate::proc_holders::posix::{same_tty, TtyStat};
         let fail = || UsbResetError::unavailable("無法完整讀取 /proc holder；請確認權限後重試");
+        let targets = paths.iter().map(|path| std::fs::metadata(path)
+            .map(|m| TtyStat::from_metadata(&m)).map_err(|_| fail()))
+            .collect::<Result<Vec<_>, _>>()?;
         let mut pids = Vec::new();
         for ent in std::fs::read_dir(&self.proc_root).map_err(|_| fail())? {
             let ent = ent.map_err(|_| fail())?;
@@ -137,8 +184,8 @@ impl UsbResetHost {
             };
             for fd in fds {
                 let fd = fd.map_err(|_| fail())?;
-                match std::fs::read_link(fd.path()) {
-                    Ok(link) if paths.iter().any(|p| Path::new(p) == link) => {
+                match std::fs::metadata(fd.path()) {
+                    Ok(meta) if targets.iter().any(|t| same_tty(&TtyStat::from_metadata(&meta), t)) => {
                         pids.push(pid);
                         break;
                     }
@@ -152,13 +199,22 @@ impl UsbResetHost {
         pids.dedup();
         Ok(pids)
     }
+    #[cfg(not(unix))]
+    pub fn holders(&self, _: &[String], _: u32) -> Result<Vec<u32>, UsbResetError> {
+        Err(UsbResetError::unavailable("USB 重置只支援 Linux"))
+    }
     #[cfg(target_os = "linux")]
     pub fn reset(&self, target: &ResetTarget) -> Result<(), UsbResetError> {
+        self.reset_attached(target, None)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn reset_attached(&self, target: &ResetTarget, attached: Option<&str>) -> Result<(), UsbResetError> {
         let check = || {
             self.inspect(&target.by_id.to_string_lossy())
                 .and_then(|now| {
                     if now == *target {
-                        Ok(())
+                        if let Some(attached) = attached { self.verify_attached(&now, attached) }
+                        else { Ok(()) }
                     } else {
                         Err(UsbResetError::unavailable(
                             "by-id → tty → busid 已改變；取消重置",
@@ -179,6 +235,10 @@ impl UsbResetHost {
     }
     #[cfg(not(target_os = "linux"))]
     pub fn reset(&self, _: &ResetTarget) -> Result<(), UsbResetError> {
+        Err(UsbResetError::unavailable("USB 重置只支援 Linux"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub fn reset_attached(&self, _: &ResetTarget, _: Option<&str>) -> Result<(), UsbResetError> {
         Err(UsbResetError::unavailable("USB 重置只支援 Linux"))
     }
     /// 必須看到消失後回來，或同 by-id 的列舉身分改變；舊連結仍在不算重新列舉。

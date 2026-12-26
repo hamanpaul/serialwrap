@@ -528,6 +528,8 @@ pub trait RpcConnector: Send + Sync {
 }
 
 pub trait RpcStream: Send {
+    /// 核心提供的本機 Unix 對端 PID；TCP、無法驗證或替身預設皆不宣稱本機身分。
+    fn local_peer_pid(&self) -> Option<u32> { None }
     /// sendall；`Blocking(d)` 為整體上限。
     fn send_all(&mut self, data: &[u8]) -> PalResult<()>;
     /// 每次呼叫各自套 timeout；0 = EOF。

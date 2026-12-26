@@ -9310,6 +9310,7 @@ impl RxShared {
 /// 經 [`spawn_reader_observed`]／[`IoWorker::start_observed`] 傳入（06 `ReaderCtx` 欄位不變）。
 pub trait RxObserver: Send + Sync {
     fn on_rx(&self, com: &str, data: &[u8], wal_seq: u64);
+    fn prepare_session_event(&self, _com: &str, _event: &str) {}
     fn on_session_event(&self, _com: &str, _event: &str) -> bool { true }
 }
 

@@ -37,7 +37,7 @@ fn state(ctx: &CliCtx, endpoint: &str, selector: &str) -> Result<PyDict, PyDict>
     }
 }
 fn busy(d: &PyDict) -> bool {
-    text(d, "state").is_some_and(|s| s.eq_ignore_ascii_case("ready"))
+    text(d, "state").is_some_and(|s| s.eq_ignore_ascii_case("ready") || s.eq_ignore_ascii_case("flashing"))
         || d.get("foreground_busy") == Some(&PyValue::Bool(true))
         || d.get("outstanding_commands").and_then(PyValue::as_i64).unwrap_or(0) > 0
         // POSIX 的 console_count 含 internal primary；是否有人開著由本次 proc 掃描判定。
@@ -89,6 +89,10 @@ pub fn run(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
         let target = host
             .inspect(by)
             .map_err(|e| pal_error(ctx, &endpoint, selector, force, e))?;
+        if let Some(attached) = text(&initial, "attached_real_path") {
+            host.verify_attached(&target, attached)
+                .map_err(|e| pal_error(ctx, &endpoint, selector, force, e))?;
+        }
         let rows = list
             .get("sessions")
             .and_then(PyValue::as_array)
@@ -141,6 +145,13 @@ pub fn run(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
                     "缺少 daemon PID，無法排除其 holder",
                 )
             })?;
+        let spec = match sw_proto::endpoint::parse_endpoint(&endpoint) {
+            Ok(sw_proto::endpoint::Endpoint::Unix(path)) => sw_pal::traits::EndpointSpec::Unix(crate::argv::decode(&path)),
+            _ => return Err(fail(ErrorCode::UsbResetUnavailable,
+                "USB 重置須在 daemon 主機使用本機 Unix socket；TCP／bench 端點無法確認裝置空間")),
+        };
+        host.verify_local_daemon(&*ctx.p.rpc, &spec, pid)
+            .map_err(|e| pal_error(ctx, &endpoint, selector, force, e))?;
         let current = state(ctx, &endpoint, selector)?;
         if text(&current, "device_by_id") != Some(by)
             || text(&current, "session_id") != text(&initial, "session_id")
@@ -150,10 +161,14 @@ pub fn run(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
                 "session 裝置已變更；取消重置",
             ));
         }
+        if let Some(attached) = text(&current, "attached_real_path") {
+            host.verify_attached(&target, attached)
+                .map_err(|e| pal_error(ctx, &endpoint, selector, force, e))?;
+        }
         if busy(&current) && !force {
             return Err(fail(
                 ErrorCode::UsbResetBusy,
-                "session 為 READY、有前景／背景命令、lease 或 human console；請確認後加 --force",
+                "session 為 READY／FLASHING、有前景／背景命令、lease 或 human console；請確認後加 --force",
             ));
         }
         let mut paths = target.ports.clone();
@@ -170,7 +185,7 @@ pub fn run(ctx: &mut CliCtx, ns: &Namespace) -> i32 {
             Err(e) if !force => return Err(pal_error(ctx, &endpoint, selector, force, e)),
             _ => {}
         }
-        host.reset(&target)
+        host.reset_attached(&target, text(&current, "attached_real_path"))
             .map_err(|e| pal_error(ctx, &endpoint, selector, force, e))?;
         let reenumerated = host.wait_reenumerated(&target, &*ctx.p.clock);
         let after = state(ctx, &endpoint, selector);

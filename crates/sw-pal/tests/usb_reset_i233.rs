@@ -80,3 +80,16 @@ fn t6_topology_counts_unbound_sibling_ports() {
     let reset = usb.prepare_reset("/dev/ttyFAKE").unwrap();
     assert_eq!(reset.ports(), &["/dev/ttyFAKE", "/dev/ttyOTHER"]);
 }
+
+/// 以測試自己的 Unix listener 驗證核心 peer PID，不接觸 daemon、sysfs 或 tty。
+#[cfg(target_os = "linux")]
+#[test]
+fn local_unix_peer_pid_comes_from_kernel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("peer.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let p = sw_pal::native();
+    let stream = p.rpc.connect(&sw_pal::traits::EndpointSpec::Unix(path.into_os_string()),
+        sw_pal::traits::SockTimeout::Blocking(std::time::Duration::from_secs(1))).unwrap();
+    assert_eq!(stream.local_peer_pid(), Some(std::process::id()));
+}

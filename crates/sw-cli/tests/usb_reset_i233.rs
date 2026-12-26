@@ -26,6 +26,8 @@ struct F {
     swap_generation: bool,
     extra_sessions: Vec<String>,
     endpoint: String,
+    peer_pid: Option<u32>,
+    current_extra: String,
 }
 impl F {
     fn new() -> Self {
@@ -53,6 +55,13 @@ impl F {
         symlink(r.join("dev/ttyFAKE"), &by).unwrap();
         let auth = dev.join("authorized");
         std::fs::write(&auth, "9").unwrap();
+        for pid in ["self", "42"] {
+            std::fs::create_dir_all(r.join("proc").join(pid).join("ns")).unwrap();
+            symlink(r, r.join("proc").join(pid).join("root")).unwrap();
+            for ns in ["pid", "mnt", "user"] {
+                symlink(format!("{ns}:[1]"), r.join("proc").join(pid).join("ns").join(ns)).unwrap();
+            }
+        }
         Self {
             dir,
             by,
@@ -61,6 +70,8 @@ impl F {
             swap_generation: false,
             extra_sessions: Vec::new(),
             endpoint: "/fake/rpc.sock".into(),
+            peer_pid: Some(42),
+            current_extra: String::new(),
         }
     }
     fn state(&self, extra: &str) -> String {
@@ -82,11 +93,13 @@ impl F {
             .collect::<Vec<_>>()
             .join(",");
         let reply = |s: String| FakeConn::stream(vec![StreamStep::Reply(s.into_bytes())]);
+        let current = self.state(&format!("{extra}{}", self.current_extra));
         let (mut p, conn, _) = fake_platform(vec![
             reply(format!(r#"{{"ok":true,"sessions":[{rows}]}}"#)),
             reply(format!(r#"{{"ok":true,"session":{state}}}"#)),
             reply(r#"{"ok":true,"pid":42}"#.into()),
-            reply(format!(r#"{{"ok":true,"session":{state}}}"#)),
+            reply(String::new()), // 核心對端身分驗證，不送 RPC。
+            reply(format!(r#"{{"ok":true,"session":{current}}}"#)),
             reply(format!(r#"{{"ok":true,"session":{last}}}"#)),
         ]);
         struct Swap {
@@ -96,6 +109,7 @@ impl F {
             other: PathBuf,
             swap: bool,
             generation: Option<PathBuf>,
+            peer_pid: Option<u32>,
         }
         impl RpcConnector for Swap {
             fn af_unix_available(&self) -> bool {
@@ -114,7 +128,13 @@ impl F {
                         std::fs::write(p, "22").unwrap();
                     }
                 }
-                self.inner.connect(e, t)
+                struct Peer { inner: Box<dyn RpcStream>, pid: Option<u32> }
+                impl RpcStream for Peer {
+                    fn local_peer_pid(&self) -> Option<u32> { self.pid }
+                    fn send_all(&mut self, data: &[u8]) -> PalResult<()> { self.inner.send_all(data) }
+                    fn recv(&mut self, data: &mut [u8]) -> PalResult<usize> { self.inner.recv(data) }
+                }
+                self.inner.connect(e, t).map(|inner| Box::new(Peer { inner, pid: self.peer_pid }) as Box<dyn RpcStream>)
             }
         }
         p.rpc = Arc::new(Swap {
@@ -126,6 +146,7 @@ impl F {
             generation: self
                 .swap_generation
                 .then(|| self.auth.with_file_name("devnum")),
+            peer_pid: self.peer_pid,
         });
         // 重置後第一次輪詢睡眠才模擬 devnum 改變，交握不靠背景競速。
         struct Enumerate {
@@ -224,6 +245,23 @@ fn remote_loopback_session_never_resets_local_usb() {
         f.untouched();
     }
 }
+#[test]
+fn unverified_peer_and_other_mount_namespace_are_zero_write() {
+    for peer_pid in [None, Some(77)] {
+        let mut f = F::new();
+        f.peer_pid = peer_pid;
+        let (rc, out) = f.run("", true, false, true);
+        assert_ne!(rc, 0, "{out}");
+        f.untouched();
+    }
+    let f = F::new();
+    let ns = f.dir.path().join("proc/42/ns/mnt");
+    std::fs::remove_file(&ns).unwrap();
+    symlink("mnt:[2]", ns).unwrap();
+    let (rc, out) = f.run("", true, false, true);
+    assert_ne!(rc, 0, "{out}");
+    f.untouched();
+}
 /// session 兩次都相同，仍不能把 A 的 session 套用到當下指向 B 的 by-id。
 #[test]
 fn attached_tty_mismatch_is_zero_write_even_with_force() {
@@ -236,6 +274,25 @@ fn attached_tty_mismatch_is_zero_write_even_with_force() {
         assert!(out.contains("USB_RESET_UNAVAILABLE"), "{out}");
         f.untouched();
     }
+}
+#[test]
+fn attached_tty_changed_in_final_state_is_zero_write() {
+    let mut f = F::new();
+    let old = f.dir.path().join("dev/ttyOLD");
+    std::fs::write(&old, "").unwrap();
+    f.current_extra = format!(r#", "attached_real_path":"{}""#, old.display());
+    let (rc, out) = f.run("", true, false, true);
+    assert_ne!(rc, 0, "{out}");
+    f.untouched();
+}
+#[test]
+fn attached_alias_with_same_inode_can_reset() {
+    let f = F::new();
+    let alias = f.dir.path().join("dev/attached-alias");
+    std::fs::hard_link(f.dir.path().join("dev/ttyFAKE"), &alias).unwrap();
+    let (rc, out) = f.run(&format!(r#", "attached_real_path":"{}""#, alias.display()), false, false, true);
+    assert_eq!(rc, 0, "{out}");
+    assert_eq!(std::fs::read_to_string(&f.auth).unwrap(), "1");
 }
 #[test]
 fn external_holder_using_another_name_is_zero_write() {
@@ -389,6 +446,7 @@ fn u3_primary_console_holder_blocks_but_empty_pty_does_not() {
     for opened in [false, true] {
         let f = F::new();
         let vtty = f.dir.path().join("dev/primary-console");
+        std::fs::write(&vtty, "").unwrap();
         if opened {
             std::fs::create_dir_all(f.dir.path().join("proc/71/fd")).unwrap();
             symlink(&vtty, f.dir.path().join("proc/71/fd/6")).unwrap();

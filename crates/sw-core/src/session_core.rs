@@ -448,6 +448,8 @@ pub enum Effect {
     /// daemon stderr WARNING（GAP-G-01 模板）。
     Warn(String),
     SessionEvent(&'static str),
+    /// 首次排入即固定通知決定；即使前方事件尚未保存，也不延後到交付時才決定。
+    PrepareSessionEvent(&'static str),
     /// R1-F8：op 終態處理點產生；executor 只對現行 worker epoch 呼叫 `tx().settle`（非阻塞）。
     SettleTx {
         epoch: u64,
@@ -2184,12 +2186,19 @@ impl SessionCore {
         // interactive open／send 本身不計前景命令；狀態供 reader agent log 與 EventEngine 共用。
         self.publish_foreground_busy();
         // 通知與 WARNING 各自去重。保存失敗時保留順序，恢復通知不得越過尚未交付的 STALL。
+        let mut first_events = Vec::new();
         effects.0.retain(|effect| {
             if let Effect::SessionEvent(name) = effect {
-                if self.pending_session_events.back() != Some(name) { self.pending_session_events.push_back(name); }
+                if self.pending_session_events.back() != Some(name) {
+                    self.pending_session_events.push_back(name);
+                    first_events.push(Effect::PrepareSessionEvent(name));
+                }
                 false
             } else { true }
         });
+        // 先固定決定，再發布同事件的 RPC 回覆；避免呼叫端收到回覆後啟停搶在快照之前。
+        first_events.append(&mut effects.0);
+        effects.0 = first_events;
         if let Some(name) = self.pending_session_events.front() { effects.0.push(Effect::SessionEvent(name)); }
         effects
     }

@@ -933,6 +933,11 @@ impl CoreHarness {
                 }
             }
             for effect in effects {
+                if let Effect::PrepareSessionEvent(name) = &effect {
+                    if let Some(observer) = &self.session_event_observer {
+                        observer.prepare_session_event("COM0", name);
+                    }
+                }
                 if self.auto_ack_session_events {
                     if let Effect::SessionEvent(name) = &effect {
                         let delivered = self.session_event_observer.as_ref()
@@ -1686,7 +1691,7 @@ impl EffectExecutor for RigExec {
                     let _ = tx.try_send(ControlEvent::HumanTxCompleted { tag, report });
                 }
             }
-            Effect::SessionEvent(_) | Effect::PollCustody { .. } => {}
+            Effect::SessionEvent(_) | Effect::PrepareSessionEvent(_) | Effect::PollCustody { .. } => {}
             // S2-PAR-wp510r R5：ActorRig 不驅動 OD-63 佔位的 W1（佔位測試走 ManagerRig／ServiceRig）。
             Effect::PrepareHandoffWorker
             | Effect::OpenPlaceholderRaw { .. }
@@ -4215,6 +4220,7 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::RetirePlaceholder { .. } => "RetirePlaceholder",
         Effect::DiscardHandoffWorker { .. } => "DiscardHandoffWorker",
         Effect::SessionEvent(_) => "SessionEvent",
+        Effect::PrepareSessionEvent(_) => "PrepareSessionEvent",
     }
 }
 

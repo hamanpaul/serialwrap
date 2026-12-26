@@ -740,6 +740,8 @@ fn queued_recovery_keeps_decision_before_stall_persistence_recovers() {
             let id = format!("ops.{name}");
             let matches = log.lines().map(loads).filter(|v| v.get("type")==Some(&PyValue::from("match_recorded")) && v.get("rule_id")==Some(&PyValue::from(id.clone()))).count();
             assert_eq!(matches, usize::from(initially_enabled), "{id} 首次通知決定遺失：{log}");
+            let completed = log.lines().map(loads).filter(|v| v.get("type")==Some(&PyValue::from("fire_completed")) && v.get("rule_id")==Some(&PyValue::from(id.clone()))).count();
+            assert_eq!(completed, usize::from(initially_enabled), "{id} handler 次數錯誤：{log}");
         }
     }
 }

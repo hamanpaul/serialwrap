@@ -8055,6 +8055,12 @@ impl EffectExecutor for ManagerExec {
         feedback: &mut std::collections::VecDeque<ControlEvent>,
     ) {
         match e {
+            Effect::PrepareSessionEvent(event) => {
+                let com = self.com();
+                for observer in lock(&self.shared.rx_observers).iter() {
+                    observer.prepare_session_event(&com, event);
+                }
+            }
             Effect::SessionEvent(event) => {
                 let com = self.com();
                 let mut delivered = true;
@@ -8397,7 +8403,7 @@ impl EffectExecutor for ManagerExec {
             Effect::Schedule { .. } => {
                 // actor 迴圈自行排程（dispatch 不會把 Schedule 交給 executor）。
             }
-            Effect::SessionEvent(_) => unreachable!("SessionEvent 必須經立即回饋佇列處理"),
+            Effect::SessionEvent(_) | Effect::PrepareSessionEvent(_) => unreachable!("SessionEvent 必須經立即回饋佇列處理"),
             Effect::WalMeta { cmd_id, meta } => {
                 let com = self.com();
                 let _ = self.shared.wal.append(WalAppendReq {

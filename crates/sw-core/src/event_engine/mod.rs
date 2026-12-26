@@ -181,7 +181,7 @@ pub struct EventEngine {
     buffers: Mutex<HashMap<String, LineBuffer>>,
     session_stalls: Mutex<BTreeSet<String>>,
     session_stalls_path: PathBuf,
-    pending_session_decisions: Mutex<std::collections::BTreeMap<(String,String),bool>>,
+    pending_session_decisions: Mutex<std::collections::BTreeMap<String, std::collections::VecDeque<(String, bool)>>>,
 }
 
 impl EventEngine {
@@ -414,20 +414,38 @@ impl EventEngine {
         }
     }
 
+    /// actor 首次排入時固定啟停；每筆 edge 各留一份決定，不讓後續同名事件覆蓋。
+    pub fn prepare_session_event(&self, com: &str, name: &str) {
+        let mut decisions = self.pending_session_decisions.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.inner();
+        let notify = !inner.intake_closed && inner.enabled.contains(com);
+        decisions.entry(com.into()).or_default().push_back((name.into(), notify));
+    }
+
     /// T2：先保存 edge 再交給既有 matcher；停用期間也更新 edge，不補送歷史通知。
     pub fn feed_session_event(&self, com: &str, name: &str) -> Result<(), PyErr> {
         let mut stalls = self.session_stalls.lock().unwrap_or_else(|e| e.into_inner());
         let active = match name { "transport_stall" => true, "transport_recovered" => false, _ => return Err(PyErr::value_error("不支援的 session event")) };
-        if stalls.contains(com) == active { return Ok(()); }
         let mut decisions=self.pending_session_decisions.lock().unwrap_or_else(|e|e.into_inner());
-        let key=(com.to_string(),name.to_string());
-        let notify=*decisions.entry(key.clone()).or_insert_with(||{let inner=self.inner();!inner.intake_closed && inner.enabled.contains(com)});
+        let queue = decisions.entry(com.into()).or_default();
+        if stalls.contains(com) == active {
+            if queue.front().is_some_and(|(queued, _)| queued == name) { queue.pop_front(); }
+            return Ok(());
+        }
+        // 直接呼叫引擎的既有入口也保留首次決定，失敗重試不重新讀 enabled。
+        if queue.is_empty() {
+            let inner = self.inner();
+            queue.push_back((name.into(), !inner.intake_closed && inner.enabled.contains(com)));
+        }
+        let (queued, notify) = queue.front().unwrap();
+        if queued != name { return Err(PyErr::value_error("session event 交付順序不一致")); }
+        let notify = *notify;
         let mut next = stalls.clone();
         if active { next.insert(com.to_string()); } else { next.remove(com); }
         let data = sw_proto::pyjson::dumps(&PyValue::List(next.iter().map(|c| PyValue::from(c.as_str())).collect()), &sw_proto::pyjson::RPC_WIRE);
         self.platform.fs.atomic_write(&self.session_stalls_path, data.as_bytes(), Some(0o600)).map_err(pal_err)?;
         *stalls = next;
-        decisions.remove(&key);
+        queue.pop_front();
         if notify {
             if let Some(matcher) = self.matcher.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 matcher.feed_session_event(com, name);
@@ -717,6 +735,9 @@ impl EventEngine {
 
 /// reader 端 RX 觀察者（Task 16-wire，DF-15）：轉呼 [`EventEngine::feed_rx`]。
 impl crate::uart_bridge::RxObserver for EventEngine {
+    fn prepare_session_event(&self, com: &str, name: &str) {
+        EventEngine::prepare_session_event(self, com, name);
+    }
     fn on_session_event(&self, com: &str, name: &str) -> bool {
         match self.feed_session_event(com, name) {
             Ok(()) => true,
