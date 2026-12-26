@@ -7880,47 +7880,27 @@ impl SessionCore {
                 effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
                 return effects;
             }
-        } else if self.state != SessionState::Attaching
-            || !self.login_run.as_ref().is_some_and(|run| {
-                run.epoch == epoch && run.kind == LoginRunKind::Attach && run.fsm_gen == fsm_gen
-            })
-        {
-            // 只丟棄「不屬於現行 attach run」的事件（已被新 run 取代或世代不符）；quiet arm 推進的 core
-            // `fsm_gen` 不使現行 run 失效（審查 F15；Python `_attach_by_id` 照常寫 ATTACHED／READY／DETACHED）。
+        } else if self.state != SessionState::Attaching {
+            // 事件身分已於入口核對，AutoReprobe／RebootRecovery 已返回，非 reprobe 的 run 必為 Attach。
+            // quiet arm 推進的 core `fsm_gen` 不使現行 run 失效（審查 F15）。
             // C1（BC-47）：函式開頭已確認事件屬於現行 run；session 已離開 ATTACHING（例如 bind 的 attach 作業逾時寫成
             // RECOVERING，#26）時結果不套用，run 仍要取走。
-            let mut effects = if self.login_run.as_ref().is_some_and(|run| {
-                run.epoch == epoch && run.kind == LoginRunKind::Attach && run.fsm_gen == fsm_gen
-            }) {
-                self.take_login_run_replying(now)
-            } else {
-                Vec::new()
-            };
+            let mut effects = self.take_login_run_replying(now);
             effects.extend(self.finish_login_probe_guard(epoch, fsm_gen, now));
             return effects;
         }
         let run = self.login_run.take();
-        let mut waiters = run.map(|run| run.waiters).unwrap_or_default();
+        let waiters = run.map(|run| run.waiters).unwrap_or_default();
         let mut effects = Vec::new();
         // issue 326（BC-37 U7 改版 L2／L5）：鎖定中的手動確認沒有到 READY 時，`last_error` 維持 BOOTLOADER_STUCK、鎖定不變。
         let locked_reprobe = reprobe && self.bootloader_locked();
         match result {
             // 審查 F16：非 quiet／非 stale_login_gen 的 TX 失敗＝Python 例外上拋。
-            crate::login_fsm::LoginOutcome::Raised { exc, message } => {
-                if reprobe {
-                    // `_probe_existing_bridge` 例外穿出 attach_session／recover_session：state、last_error 不變，
-                    // RPC 回 `EXCEPTION`（message＝`str(exc)`）。
-                    for (waiter, _) in std::mem::take(&mut waiters) {
-                        effects.push(Effect::Reply(
-                            waiter,
-                            Err(sw_proto::pycompat::PyErr::value_error(message.clone())),
-                        ));
-                    }
-                } else {
-                    // `_attach_by_id` 外層 except：關 bridge、DETACHED、`ATTACH_FAILED:<ExcType>`。
-                    self.set_last_error(Some(format!("ATTACH_FAILED:{exc}")), None);
-                    effects.extend(self.begin_stop(StopKind::LoginFailed, None, now).0);
-                }
+            crate::login_fsm::LoginOutcome::Raised { exc, .. } => {
+                // reprobe 的例外已在正規化前回覆首位等待者並重派，其餘 reprobe 在非 ATTACHED 時也已返回。
+                // `_attach_by_id` 外層 except：關 bridge、DETACHED、`ATTACH_FAILED:<ExcType>`。
+                self.set_last_error(Some(format!("ATTACH_FAILED:{exc}")), None);
+                effects.extend(self.begin_stop(StopKind::LoginFailed, None, now).0);
             }
             crate::login_fsm::LoginOutcome::Ready => {
                 if !reprobe {
@@ -12982,3 +12962,7 @@ fn legacy_login_outcome(result: crate::login_fsm::LoginOutcome) -> crate::login_
         other => other,
     }
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "../tests/coverage/session_core.rs"]
+mod coverage_tests;

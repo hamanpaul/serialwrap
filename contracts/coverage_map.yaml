@@ -2184,6 +2184,33 @@ entries:
     nodeids:
     - cargo:sw-cli::mgmt_legacy_handoff::legacy_a_on_demand_install_stops_with_rpc_and_setup_starts_new_daemon
     owner_phase: P4
+  bc:SC-41:
+    nodeids:
+    - cargo:sw-cli::mgmt_doctor::i322_u1_doctor_reports_invalid_usb_exclusion
+    - cargo:sw-cli::mgmt_doctor::i322_u1_registry_error_preserves_usb_config_warning
+    - cargo:sw-cli::mgmt_doctor::i322_u1_u3_u5_doctor_identifies_kept_usb_and_reports_excluded_com
+    - cargo:sw-cli::mgmt_doctor::i322_u4_u5_u6_doctor_reports_unknown_usb_only_on_windows
+    - cargo:sw-cli::mgmt_doctor::i322_u6_doctor_excludes_both_serial_console_ports
+    - cargo:sw-core::i322_usb_sessions::u3_excluded_usb_never_reaches_manager_or_serial_backend
+    - cargo:sw-core::i322_usb_sessions::u5_session_list_exposes_usb_identity_and_posix_omits_it
+    - cargo:sw-pal::i322_usb_exclusion::u1_all_fields_and_case_insensitive_u2_usb_and_ftdi_instances
+    - cargo:sw-pal::i322_usb_exclusion::u2_scan_only_on_new_com_u3_replug_and_renumber_remain_excluded
+    - cargo:sw-pal::i322_usb_exclusion::u2_usb_lookup_only_returns_com_port_names
+    - cargo:sw-pal::i322_usb_exclusion::u3_different_device_reusing_com_is_not_excluded_and_bluetooth_stays_filtered
+    - cargo:sw-pal::i322_usb_exclusion::u3_u4_cold_start_ignores_offline_usb_with_reused_com
+    - cargo:sw-pal::i322_usb_exclusion::u3_u4_present_instance_wins_over_historical_com_conflict
+    - cargo:sw-pal::i322_usb_exclusion::u4_ambiguous_com_and_ftdi_without_usb_parent_do_not_guess_serial
+    - cargo:sw-pal::i322_usb_exclusion::u4_pnp_failure_and_usb_tree_denial_keep_unknown_com
+    - cargo:sw-pal::i322_usb_exclusion::u4_u8_failed_presence_discards_warm_identity_and_recovers
+    - cargo:sw-pal::i322_usb_exclusion::u4_unreadable_or_non_usb_is_kept_u5_identity_is_optional_u6_no_rules
+    - cargo:sw-pal::i322_usb_exclusion::u6_u8_no_rules_performs_zero_usb_or_pnp_queries
+    - cargo:sw-pal::i322_usb_exclusion::u8_same_com_allowed_to_excluded
+    - cargo:sw-pal::i322_usb_exclusion::u8_same_com_excluded_to_allowed
+    - cargo:sw-pal::i322_usb_exclusion::u8_same_presence_reuses_tree_but_queries_pnp_once_per_scan
+    - cargo:sw-pal::i322_usb_native::u2_native_oracle_rejects_empty_lookup_for_known_adapter
+    - cargo:sw-proto::i322_usb_config::u1_invalid_rows_are_warned_and_dropped_individually
+    - cargo:sw-proto::i322_usb_config::u1_wrong_container_is_reported_and_u6_absence_is_empty
+    owner_phase: P7
   bc:SC-42:
     nodeids:
     - cargo:sw-cli::event_params::reload_sends_empty_params
@@ -4802,6 +4829,7 @@ l1_only_approvals:
   "bc:SC-36": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:SC-36 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-37": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:SC-37 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-39": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:SC-39 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:SC-41": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-41 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-42": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-42 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-43": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-43 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "case:sc14-flash-probe-eligibility": {l1_only: true, reason: "OD-99（2026-11-17）裁決：case:sc14-flash-probe-eligibility 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

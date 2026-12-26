@@ -891,6 +891,7 @@ impl FlashRig {
             snapshot.push((
                 t.by_id.clone(),
                 DeviceInfo {
+                    usb: None,
                     by_id: t.by_id.clone(),
                     real_path: real,
                     aliases: Vec::new(),

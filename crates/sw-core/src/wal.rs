@@ -378,6 +378,7 @@ pub struct WalWriter {
     seq: AtomicU64,
     health_snapshot: RwLock<WalHealth>,
     health_sink: OnceLock<Arc<WalHealthFanout>>,
+    maintenance: Mutex<(bool, Vec<crossbeam_channel::Sender<()>>)>,
     warn_sink: RwLock<Arc<dyn Fn(&str) + Send + Sync>>,
     /// 帶位移讀取的塊大小（issue 272）。
     read_block: usize,
@@ -432,6 +433,7 @@ impl WalWriter {
             });
 
         let writer = WalWriter {
+            maintenance: Mutex::new((false, Vec::new())),
             dir: cfg.dir.clone(),
             dir_identity_known: AtomicBool::new(dir_identity_known),
             tighten_warned: AtomicBool::new(false),
@@ -1756,7 +1758,24 @@ impl WalWriter {
         }
     }
 
+    /// J11：待輪替工作新增／清空時叫醒裝置監看的期限計算，不需要常態 Tick。
+    pub fn subscribe_maintenance(&self) -> crossbeam_channel::Receiver<()> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.maintenance.lock().unwrap_or_else(|e| e.into_inner()).1.push(tx);
+        rx
+    }
+    pub fn has_maintenance(&self) -> bool {
+        self.maintenance.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
     fn refresh_health_locked(&self, inner: &WalInner) {
+        {
+            let mut state = self.maintenance.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = !inner.closed && inner.rotate_pending.iter().any(Option::is_some);
+            if pending != state.0 {
+                state.0 = pending;
+                state.1.retain(|tx| !matches!(tx.try_send(()), Err(crossbeam_channel::TrySendError::Disconnected(_))));
+            }
+        }
         let dir_writable = self.fs.dir_writable(&self.dir);
         let wal_file_exists = self.fs.size(&self.wal_path).ok().flatten().is_some()
             || self

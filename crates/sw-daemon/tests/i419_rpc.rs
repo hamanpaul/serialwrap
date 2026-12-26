@@ -730,6 +730,7 @@ fn run_cancel_then(end: End) {
             r.mgr.update_devices(&[(
                 BY_ID_A.into(),
                 DeviceInfo {
+                    usb: None,
                     by_id: BY_ID_A.into(),
                     real_path: REAL_A.into(),
                     aliases: Vec::new(),

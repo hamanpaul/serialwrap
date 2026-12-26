@@ -1564,6 +1564,103 @@ fn devices_windows_registry_error() {
     assert_eq!(s(check, "detail"), "無法讀取 SERIALCOMM");
 }
 
+/// U1：SERIALCOMM 不可讀也必須保留獨立的設定警告。
+#[test]
+fn i322_u1_registry_error_preserves_usb_config_warning() {
+    let reg = FakeRegistry::new(vec![], &[]);
+    reg.fail();
+    let t = TestEnv::windows().with_fake_registry(reg)
+        .with_config("windows:\n  exclude_usb: [{vid_pid: bad}]\n");
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    let check = find_check(&doc, "devices");
+    assert!(!b(check, "ok"));
+    assert_eq!(s(check, "detail"), "無法讀取 SERIALCOMM");
+    assert_eq!(list(check, "usb_warnings").len(), 1);
+}
+
+/// U6：doctor 與 daemon 都應排除 console 兩端，不能把 peer 列為接管候選。
+#[test]
+fn i322_u6_doctor_excludes_both_serial_console_ports() {
+    let t = TestEnv::windows()
+        .with_fake_registry(FakeRegistry::new(vec![("Device0", "COM22"), ("Device1", "COM23"), ("Device2", "COM20")], &[]))
+        .with_config("windows:\n  exclude_coms: [COM22]\n  serial_console:\n    COM20: {console_port: COM22, peer_port: COM23}\n");
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    let check = find_check(&doc, "devices");
+    assert_eq!(list(check, "usb_unknown"), &[PyValue::from("COM20")]);
+    assert_eq!(s(check, "detail"), "1（COM20）；排除 2（藍牙/exclude_coms/serial_console）");
+}
+
+/// issue 322 U1：格式錯的排除項必須由 doctor 指出，不能無聲忽略。
+#[test]
+fn i322_u1_doctor_reports_invalid_usb_exclusion() {
+    let t = TestEnv::windows()
+        .with_fake_registry(FakeRegistry::new(vec![("Device0", "COM20")], &[]))
+        .with_config("windows:\n  exclude_usb: [{vid_pid: bad}, {}]\n");
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    let check = find_check(&doc, "devices");
+    assert_eq!(list(check, "usb_warnings").len(), 2);
+}
+
+/// issue 322 U4、U5、U6：識別未知仍接管，doctor 說明；POSIX 不增加 Windows 欄位。
+#[test]
+fn i322_u4_u5_u6_doctor_reports_unknown_usb_only_on_windows() {
+    let t = TestEnv::windows()
+        .with_fake_registry(FakeRegistry::new(vec![("Device0", "COM20")], &[]));
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    let check = find_check(&doc, "devices");
+    assert!(b(check, "ok"));
+    assert_eq!(list(check, "usb_unknown"), &[PyValue::from("COM20")]);
+    assert!(s(check, "usb_identity_note").contains("維持自動接管"));
+    let t = TestEnv::posix();
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    assert!(!find_check(&doc, "devices").contains_key("usb_unknown"));
+}
+
+/// issue 322 U1、U3、U5：doctor 與來源共用 AND 比對，相同 VID:PID 的另一序號仍可接管。
+#[test]
+fn i322_u1_u3_u5_doctor_identifies_kept_usb_and_reports_excluded_com() {
+    use sw_pal::device_source::windows_model::{RegistryView, SERIALCOMM_KEY};
+    use sw_pal::traits::PalResult;
+    struct UsbRegistry;
+    impl RegistryView for UsbRegistry {
+        fn present_instances(&self) -> PalResult<Vec<String>> { Ok(vec!["USB\\VID_10C4&PID_EA60\\ABC".into(), "USB\\VID_10C4&PID_EA60\\OTHER".into()]) }
+        fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
+            Ok(if key == SERIALCOMM_KEY {
+                vec![("Device0".into(), "COM20".into()), ("Device1".into(), "COM21".into())]
+            } else { vec![] })
+        }
+        fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
+            Ok(if key.ends_with("Enum\\USB") { vec!["VID_10C4&PID_EA60".into()] }
+            else if key.ends_with("USB\\VID_10C4&PID_EA60") { vec!["ABC".into(), "OTHER".into()] }
+            else { vec![] })
+        }
+        fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>> {
+            Ok(if name != "PortName" { None }
+            else if key.ends_with("\\ABC\\Device Parameters") { Some("COM20".into()) }
+            else if key.ends_with("\\OTHER\\Device Parameters") { Some("COM21".into()) }
+            else { None })
+        }
+    }
+    let t = TestEnv::windows().with_config("windows:\n  exclude_usb: [{vid_pid: '10c4:ea60', serial: abc}]\n");
+    let mut p = t.platform();
+    p.registry = std::sync::Arc::new(UsbRegistry);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(sw_cli::run(vec!["serialwrap".into(), "doctor".into()], &p, &mut out, &mut err), 0);
+    let doc = json(std::str::from_utf8(&out).unwrap());
+    let check = find_check(&doc, "devices");
+    assert_eq!(list(check, "usb_excluded"), &[PyValue::from("COM20")]);
+    let identified = list(check, "usb_devices");
+    assert_eq!(identified.len(), 1);
+    assert_eq!(s(identified[0].as_dict(), "com"), "COM21");
+    assert_eq!(s(identified[0].as_dict(), "vid_pid"), "10c4:ea60");
+    assert_eq!(s(identified[0].as_dict(), "instance"), "USB\\VID_10C4&PID_EA60\\OTHER");
+}
+
 #[test]
 fn python_runtime_missing_manifest() {
     let t = TestEnv::posix();

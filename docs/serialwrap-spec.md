@@ -674,7 +674,7 @@ Linux PAL 從當下 by-id 連結解析 tty，再由嚴格 sysfs 拓樸取得最�
 
 每筆通知於 actor 首次排入時固定啟停決定，包含排在未保存 STALL 後方的恢復事件；持久化失敗後的重試沿用該決定，之後啟停不補發或漏發。observer 的交付回條走 actor 既有立即回饋佇列，不阻塞送回自己的信箱。`timeout_ms`、`cooldown_ms` 接受既有 `rule_set` 的整數轉換（含數字字串），由同一組案例核對 schema 與實作。`device`、`event` 群組 help 使用相同 Python 產生器的 `contracts/cli_help/rust_only`，Python 0.4.x golden 不變。
 
-實體 USB reset、真實拔插／重新列舉、sudo 權限差異與 Windows 實機驗收仍未執行，維持 BLOCKED-OWNER。本輪僅有暫存 sysfs／proc 與假 RPC 測試。最後核對到寫入之間（毫秒級）換板的競態為已知限制；不宣稱原子地排除所有使用中狀態變化。
+實體 USB reset、真實拔插／重新列舉、sudo 權限差異與 Windows 實機驗收尚未執行。本輪僅有暫存 sysfs／proc 與假 RPC 測試。最後核對到寫入之間（毫秒級）換板的競態為已知限制；不宣稱原子地排除所有使用中狀態變化。
 
 ### 9.1 `session.self_test`
 
@@ -1329,4 +1329,21 @@ Rust CLI 在 systemd `service stop`／`restart` 失敗及其 `daemon stop` 轉�
 2. 若確認為 WSL USB/IP 異常，由 Windows 擁有者確認正確 BUSID 與裝置，再執行 `usbipd detach --busid <BUSID>`；確認 Windows 裝置重新列舉，對已正確 bind 的裝置執行 `usbipd attach --wsl --busid <BUSID>`。回 WSL 確認相同裝置的 by-id／by-path、殘留 PID 是否已退出及 session 狀態；重新列舉不保證核心等待一定解除。只有確認舊行程退出後才依原監管模式重啟服務。
 3. 若仍無法退出，保存所有 WSL 工作後由 Windows 執行 `wsl --shutdown`。它會關掉所有 WSL 發行版及其中的行程，影響其他專案與服務；恢復 WSL 後重新 attach USB、核對裝置與服務，不保證每種 USB/IP／驅動異常皆可由此修復。
 
-本項只以假 proc 與假監管器測試 D／Z／R、消失及權限錯誤。真正 USB/IP 異常不在測試範圍；detach／attach、實體重新列舉、wsl shutdown 及原生 Windows 均未實測，維持 BLOCKED-OWNER，不能將交叉編譯當成硬體復原證據。
+本項只以假 proc 與假監管器測試 D／Z／R、消失及權限錯誤。真正 USB/IP 異常不在測試範圍；detach／attach、實體重新列舉、wsl shutdown 及原生 Windows 均尚未實測，不能將交叉編譯當成硬體復原證據。
+
+## Windows USB 排除與 WSL 交接（SC-41，issue 322）
+
+U8 取代 U2 的查詢時機限制：有有效的 `windows.exclude_usb` 設定時，每次掃描取一次在場 PnP instance 清單（單次系統清單查詢），以不分大小寫的集合比較；清單改變就重新反查候選 COM 的 USB 身分，相同才沿用快取（含未知身分）。新 COM 出現仍須反查。同號 COM 由 A 換為 B，即使中間沒有空快照，下一次掃描也套用 B 的規則。PnP 清單查詢失敗時丟棄舊身分，本輪依 U4 保留接管，恢復後重建快取；沒有設定時依 U6 不增加任何 PnP／USB 查詢。
+
+Rust Windows daemon 的 `config.yaml` 新增選填 `windows.exclude_usb` 清單，啟動時讀取；每筆為非空 mapping，只接受 `vid_pid`、`serial`、`location` 非空字串，VID:PID 固定四位十六進位加冒號再四位。無效項整筆忽略並 WARNING，`doctor` 的裝置項透過 `usb_warnings` 揭露。值大小寫不敏感、同筆 AND、多筆 OR；沒有此鍵不改變接管集合。設定修改須重新啟動 daemon。
+
+PAL 純函式 `read_usb_identities(RegistryView)` 先經同一 seam 的 `present_instances()` 核對目前在場的 PnP instance，再由 `Enum\USB`、`Enum\FTDIBUS` 的 `Device Parameters\PortName` 反查 COM，回傳 VID:PID、完整 instance 與可選序號、位置（`LocationInformation`）。FTDI 通道序號只在 USB 父 instance 唯一可核對時採用；CH340 等位置型 instance 不當作硬體序號。離線 instance 的歷史 PortName 不採用；在場清單無法讀取時全部視為未知。同一 COM 有衝突的在場 instance 時不猜測。Windows 原生以 System32 的 cfgmgr32 `CM_Get_Device_ID_ListW`（PRESENT）讀取清單，不新增相依、不開 COM。USB 快取含查不到的結果，PnP 在場集合改變或新 COM 出現才掃 USB 樹；COM 消失時移除，集合相同時沿用快取。
+
+`WindowsUsbFilter` 供 daemon 與 doctor 共用：共用 `RuntimeConfig.windows_device_excludes` 依平台能力合併 exclude_coms 與 serial_console 兩端，原有藍牙與有效 COM 排除後，再套 USB 規則；匹配者在送給 watcher／manager 前即被移除，因此自動接管路徑不開埠、不建立 session。查不到識別（含權限、非 USB、歧義）依 U4 保留自動接管；要求的序號或位置缺值即不匹配。`session.list` 對可辨識裝置附帶選填 `usb: {vid_pid,instance,serial,location}`；doctor 裝置項加 `usb_devices`、`usb_unknown`、`usb_excluded`、`usb_warnings`、`usb_identity_note`。SERIALCOMM 讀取失敗仍回報獨立解析的 `usb_warnings`。非 Windows 不增加這些欄位；沒有新增 CLI／RPC 方法或錯誤碼，Python 0.4.x 與 CLI help golden 不變。
+
+交給 WSL：Windows 仍持有時先 `device release --selector <Windows-session>`，設定排除並重新啟動 Windows daemon，再 `usbipd attach --wsl --busid <BUSID>`。還給 Windows：`usbipd detach --busid <BUSID>`，移除相應排除並重新啟動 Windows daemon，再對保留的 RELEASED session `device attach --selector <Windows-session>`；沒有舊 session 的新裝置可自動接管。已排除、未建立 session 者不必先 release。
+
+Windows 原生登錄、真實 USB 拔插及 usbipd 交接尚未驗收；Linux 假登錄測試與 Windows target 編譯不能替代實跑。
+
+
+原生只讀案例分為一般格式檢查與 `cap_windows_usb_adapter__u2_known_usb_adapter_identity`。後者位於不依賴 `test-fakes` 的 `i322_usb_native.rs`，屬獨立 `windows_usb_adapter` 能力，不會被既有 `windows_native` gate 選中；點名時以 `--ignored --exact cap_windows_usb_adapter__u2_known_usb_adapter_identity --list` 確認恰好收集一項。`win-runner.sh` 轉送兩個 USB 硬體參數。後者平時不執行，須先設定 `SW_TEST_USB_COM` 與 `SW_TEST_USB_VID_PID` 後明確執行；缺能力即失敗，不以空 map 通過，先確認指定 COM 存在、VID:PID 相符，再檢查 instance 格式。兩者都不開埠；USB 重插、同號換板與 usbipd 交接仍需另行驗收。

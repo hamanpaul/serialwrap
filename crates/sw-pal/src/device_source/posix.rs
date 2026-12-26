@@ -65,6 +65,9 @@ impl PosixDeviceSource {
 }
 
 impl DeviceSource for PosixDeviceSource {
+    #[cfg(target_os = "linux")]
+    fn watch_dirs(&self) -> Option<Vec<PathBuf>> { Some(self.dirs.clone()) }
+
     fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> {
         posix_scan(&self.dirs, self.allowlist.as_deref())
     }

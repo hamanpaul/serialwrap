@@ -2537,6 +2537,75 @@ mod tests {
     use sw_pal::fakes::{FakeClock, FakeWalFs};
     use sw_pal::WalFs;
 
+    /// 無效的完成判定必須指出實際違反的規則，不能寫成可信的 WAL 記錄。
+    #[test]
+    fn decision_invariants_report_specific_invalid_fields() {
+        use crate::command_completion::CandidatePosition;
+        let valid = CompletionDecision {
+            method: DecisionMethod::ExactLiteral,
+            heuristic: false,
+            boundary_proven: true,
+            reasons: vec![],
+            candidate_start: 3,
+            candidate_end: 8,
+            cut_start: Some(3),
+            partial: false,
+            candidate_position: CandidatePosition::Tail,
+        };
+        let check = |d: &CompletionDecision| {
+            validate_command_prompt_decision_invariants(0, 10, 1, 2, d, None, DecisionKind::Completed)
+        };
+        assert_eq!(check(&valid), Ok(()));
+        let cases: Vec<(CompletionDecision, &str)> = vec![
+            (CompletionDecision { candidate_start: 9, cut_start: None, ..valid.clone() }, "candidate_start (9) > candidate_end (8)"),
+            (CompletionDecision { cut_start: Some(4), ..valid.clone() }, "cut_start"),
+            (CompletionDecision { method: DecisionMethod::MutualEcho, heuristic: true, ..valid.clone() }, "mutual_echo"),
+            (CompletionDecision { method: DecisionMethod::RegexTail, ..valid.clone() }, "regex_tail"),
+            (CompletionDecision { heuristic: true, ..valid.clone() }, "exact_literal"),
+            (CompletionDecision { boundary_proven: false, ..valid.clone() }, "reasons 不得為空"),
+            (CompletionDecision { reasons: vec![DecisionReason::MiddlePrompt], ..valid.clone() }, "必須同時出現"),
+            (CompletionDecision { candidate_position: CandidatePosition::Middle, ..valid.clone() }, "candidate_position"),
+            (CompletionDecision { reasons: vec![DecisionReason::QuietSettled], ..valid.clone() }, "缺少 line 決策觀測"),
+            (CompletionDecision { reasons: vec![DecisionReason::TxBoundaryEchoAssumed], ..valid.clone() }, "tx_boundary_echo_assumed"),
+        ];
+        // 每個反例只改變合法輸入的一項條件，避免其他條件掩蓋缺陷。
+        let regex_valid = CompletionDecision {
+            method: DecisionMethod::RegexTail,
+            heuristic: true,
+            boundary_proven: false,
+            reasons: vec![DecisionReason::PromptChanged],
+            ..valid.clone()
+        };
+        let tx_valid = CompletionDecision {
+            method: DecisionMethod::ExactLiteral,
+            heuristic: true,
+            boundary_proven: false,
+            reasons: vec![DecisionReason::TxBoundaryEchoAssumed],
+            ..valid.clone()
+        };
+        assert_eq!(check(&regex_valid), Ok(()));
+        assert_eq!(check(&tx_valid), Ok(()));
+        let independent_cases = [
+            (CompletionDecision { heuristic: false, ..regex_valid.clone() }, "regex_tail 必須 heuristic=true、boundary_proven=false 且 reasons 非空"),
+            (CompletionDecision { boundary_proven: true, ..regex_valid.clone() }, "regex_tail 必須 heuristic=true、boundary_proven=false 且 reasons 非空"),
+            (CompletionDecision { reasons: vec![], ..regex_valid.clone() }, "regex_tail 必須 heuristic=true、boundary_proven=false 且 reasons 非空"),
+            (CompletionDecision { heuristic: false, ..tx_valid.clone() }, "tx_boundary_echo_assumed 必須搭配 heuristic=true 且 boundary_proven=false"),
+            (CompletionDecision { boundary_proven: true, ..tx_valid }, "tx_boundary_echo_assumed 必須搭配 heuristic=true 且 boundary_proven=false"),
+        ];
+        for (decision, expected) in independent_cases {
+            let err = check(&decision).expect_err("無效判定應拒絕");
+            assert!(err.ends_with(expected), "預期 {expected}，實際 {err}");
+        }
+        for (decision, expected) in cases {
+            let err = check(&decision).expect_err("無效判定應拒絕");
+            assert!(err.contains(expected), "預期 {expected}，實際 {err}");
+        }
+        let err = validate_command_prompt_decision_invariants(11, 10, 1, 2, &valid, None, DecisionKind::Completed).unwrap_err();
+        assert!(err.contains("rx_from"), "{err}");
+        let err = validate_command_prompt_decision_invariants(0, 10, 3, 2, &valid, None, DecisionKind::Completed).unwrap_err();
+        assert!(err.contains("wal_after_seq"), "{err}");
+    }
+
     /// V051-5e51be4-4：產品寫出 `command_prompt_decision` META 前須檢查跨欄位關係；
     /// 違反（如 candidate_start=30, candidate_end=50, cut_start=31）時不得寫出錯誤記號，
     /// 並沿既有 WAL 健康與 loss 機制回報。

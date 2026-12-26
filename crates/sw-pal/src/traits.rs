@@ -645,6 +645,8 @@ pub trait ProcessCtl: Send + Sync {
 /// 單一裝置的識別資訊（arch §4.3）：`by_id` 為掃描到的路徑（Windows 為 `COMx`），`real_path` 為解析後實體路徑。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceInfo {
+    /// SC-41：僅 Windows 列舉能解析時提供；非 USB 與非 Windows 為 None。
+    pub usb: Option<crate::device_source::windows_usb::UsbIdentity>,
     pub by_id: String,
     pub real_path: String,
     /// 同一次掃描中解析到同一個實體路徑、因去重而略過的其他連結（掃描順序；rulings v053 Y12，BC-34）。POSIX 掃描器
@@ -659,6 +661,7 @@ impl DeviceInfo {
             by_id: by_id.into(),
             real_path: real_path.into(),
             aliases: Vec::new(),
+            usb: None,
         }
     }
 }
@@ -669,12 +672,16 @@ pub struct DeviceSelection {
     pub by_id_dir: PathBuf,
     pub by_path_dir: PathBuf,
     pub exclude_coms: Vec<String>,
+    pub exclude_usb: Vec<crate::device_source::windows_usb::UsbExclusion>,
     /// SC-19（OD-11）：存在時只保留清單內的 by_id。
     pub test_allowlist: Option<Vec<String>>,
 }
 
 /// 裝置來源（arch §4.3）：保留列舉順序。
 pub trait DeviceSource: Send {
+    /// J10：只有原生 Linux 目錄來源提供監看路徑；Windows 與替身沿用輪詢。
+    fn watch_dirs(&self) -> Option<Vec<std::path::PathBuf>> { None }
+
     fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>>;
 }
 
@@ -1130,6 +1137,12 @@ pub trait SignalWait: Send + Sync {
 
 /// RPC 伺服端連線（arch §4.6；P3 `RpcStream` 維持 client 專用）。
 pub trait RpcServerStream: std::io::Read + std::io::Write + Send {
+    /// C5：原生後端等可讀或通知；未實作此能力的自訂串流沿用 100 ms 輪詢。
+    fn read_with_wake(&mut self, buf: &mut [u8], _wake: &crate::rpc_transport::RpcWake) -> std::io::Result<usize> {
+        self.set_read_timeout(Some(Duration::from_millis(100)))
+            .map_err(|e| std::io::Error::other(e.py_message))?;
+        self.read(buf)
+    }
     fn shutdown_read(&mut self) -> PalResult<()>;
     fn set_read_timeout(&mut self, d: Option<Duration>) -> PalResult<()>;
 }
@@ -1149,6 +1162,17 @@ pub trait RpcListenerFactory: Send + Sync {
 
 /// RPC listener（arch §4.6）。
 pub trait RpcListener: Send {
+    /// J7：只等可讀或停止；自訂記憶體 listener 預設已有可取項目。
+    fn wait_ready(&mut self, _wake: &crate::rpc_transport::RpcWake) -> PalResult<bool> { Ok(true) }
+    /// J7：原生後端覆寫成非阻塞 accept；舊替身維持原有接點。
+    fn accept_ready(&mut self, wake: &crate::rpc_transport::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        self.accept_with_wake(wake)
+    }
+
+    /// C5：原生後端同等等待 listener 與通知；舊自訂 listener 沿用有界等待。
+    fn accept_with_wake(&mut self, _wake: &crate::rpc_transport::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+        self.accept(Duration::from_millis(50))
+    }
     /// 有界等待，供 stop 檢查。
     fn accept(&mut self, timeout: Duration) -> PalResult<Option<Box<dyn RpcServerStream>>>;
     /// Unix：移除 socket 檔。

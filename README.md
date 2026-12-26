@@ -238,6 +238,32 @@ and `serialwrap benches` lists the codes. Details: [previous README](https://git
 `tools/bench-issue.sh` issues a code on the management side and
 `tools/bench-enroll.sh` enrolls the bench. Details: [previous README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#發代號與入列tools).
 
+### Sharing USB adapters between Windows and WSL (Rust 0.5.3, issue 322)
+
+Set `windows.exclude_usb` in the Windows daemon's `config.yaml` to reserve adapters for WSL even when their COM numbers change:
+
+```yaml
+windows:
+  exclude_usb:
+    - vid_pid: "10c4:ea60"
+      serial: "ADAPTER_SERIAL"
+    # A location-only rule is also supported:
+    - location: "Port_#0002.Hub_#0001"
+```
+
+Each entry requires at least one of `vid_pid` (`VVVV:PPPP`), `serial`, or `location`. All fields within an entry must match; entries are alternatives, and values are case insensitive. A VID:PID-only entry excludes every matching adapter. Invalid entries are ignored individually with a WARNING, and `doctor` lists them in `usb_warnings`. Restart the Windows daemon after editing this setting. No setting preserves existing automatic takeover. USB identity is read from Enum USB/FTDIBUS only when a new COM appears; a COM disappearing clears its cache. Unknown identity (permission denial, non-USB, or conflicting registry instances) keeps automatic takeover and is listed in `doctor.usb_unknown` within its `devices` check. Unknown serial/location cannot match a rule requiring that field. `location` matches registry `LocationInformation`; a generated CH340 instance is not a serial number. FTDI serials are verified against the USB parent rather than guessed from a channel suffix.
+
+USB identity lookup first checks the currently present PnP instances; historical `PortName` entries for offline adapters cannot identify the current COM device. If that check fails, identity stays unknown and automatic takeover continues under U4.
+
+Use `session list`'s optional `usb` object (`vid_pid`, `instance`, `serial`, `location`) and the `doctor` devices check's `usb_devices` to compare managed adapters with `usbipd list`. Non-Windows output omits these fields.
+
+If a different board takes over the same COM number (the set of present USB devices changes), the next scan re-identifies it and applies the rules. Restart the Windows daemon only after changing `exclude_usb` itself.
+
+1. Give the adapter to WSL: on Windows, run `serialwrap device release --selector <Windows-session>` while Windows still owns it, add its exclusion and restart the Windows daemon, then run `usbipd attach --wsl --busid <BUSID>`. If Windows already excludes it and has no session, the release step is unnecessary.
+2. Return it to Windows: run `usbipd detach --busid <BUSID>`, remove its exclusion if present and restart the Windows daemon, then run `serialwrap device attach --selector <Windows-session>` for the retained RELEASED session. A newly discovered adapter can be taken over automatically instead. Use each daemon's session selector; it need not equal the physical Windows COM number.
+
+Native Windows registry behavior, physical replugging and usbipd handoff have not been verified on real hardware yet; so far they are covered by fake-registry tests and cross compilation only.
+
 ### Other features
 
 - `serialwrap file push` / `file pull` move files over the UART in checksummed base64 chunks; see [file transfer](docs/design-file-transfer.md).
@@ -245,7 +271,7 @@ and `serialwrap benches` lists the codes. Details: [previous README](https://git
 - `serialwrap event add --file rule.json` runs a bounded handler when an RX line matches a JSON rule; see [event triggers](docs/design-event-trigger.md).
 
 - Rust 0.5.3 (SC-43, issue 233): `session_event` rules notify on `transport_stall` and `transport_recovered`. Each stall is notified once across retries and daemon restarts; receiving bytes rearms the next stall. Use `serialwrap event test --selector COM0 --event transport_stall` to preview matching rule IDs without running a handler, and `event list` to inspect registered rules. Existing RX rules are unchanged. Version 0.5.2 rejects this new kind on add and skips such files on load with a rule error; keep these files separate when downgrading.
-- On Linux, explicitly run `serialwrap device usb-reset --selector COM0`. The CLI reads the current session and resolves by-id → tty → USB busid, checks usage, then rechecks that identity immediately before writing `authorized` 0 then 1 in the same process. The daemon only notifies and has no USB reset RPC. READY or FLASHING, foreground/background commands, a lease, an open primary human console, other ports on the same USB device (including unbound ports), or external tty holders require `--force`; refusals list the affected ports and sessions. Force never bypasses identity checks. Reset requires a local Unix socket: the kernel peer PID, PID/mount/user namespaces and root/device/sysfs mounts must match the CLI host; TCP and forwarded bench endpoints are refused, even on loopback. Run the command on the daemon host. A reported attached tty must match the current by-id device both initially and immediately before writing. Holder detection compares inode/device identity, so another name for the same tty still blocks reset. Permission denial returns `USB_RESET_PERMISSION_DENIED` and a complete `sudo /absolute/path/serialwrap --socket <current endpoint> device usb-reset --selector COM0` command (with `--force` only if supplied), with no write or automatic elevation. A sudo retry repeats every check. Non-Linux, non-USB, missing by-id and unreadable sysfs fail without guessing. The CLI waits up to 15 seconds for the same by-id to re-enumerate, then reports `reenumerated`, `session_state` and `last_error`; it reports recovery only after `TRANSPORT_STALL` clears. Otherwise it returns nonzero, “已重置，session 尚未恢復”, and a next step. It never attaches a session. Each notification keeps the enable decision made when first queued by the actor, including recovery queued behind a STALL whose persistence failed; and actor feedback uses the immediate queue. Hardware reset and real re-enumeration remain unverified (BLOCKED-OWNER); a board swap in the milliseconds between the final check and write is a known limit. See [the SC-43 specification](docs/serialwrap-spec.md#87-stall-通知與明確-usb-重置sc-43issue-233).
+- On Linux, explicitly run `serialwrap device usb-reset --selector COM0`. The CLI reads the current session and resolves by-id → tty → USB busid, checks usage, then rechecks that identity immediately before writing `authorized` 0 then 1 in the same process. The daemon only notifies and has no USB reset RPC. READY or FLASHING, foreground/background commands, a lease, an open primary human console, other ports on the same USB device (including unbound ports), or external tty holders require `--force`; refusals list the affected ports and sessions. Force never bypasses identity checks. Reset requires a local Unix socket: the kernel peer PID, PID/mount/user namespaces and root/device/sysfs mounts must match the CLI host; TCP and forwarded bench endpoints are refused, even on loopback. Run the command on the daemon host. A reported attached tty must match the current by-id device both initially and immediately before writing. Holder detection compares inode/device identity, so another name for the same tty still blocks reset. Permission denial returns `USB_RESET_PERMISSION_DENIED` and a complete `sudo /absolute/path/serialwrap --socket <current endpoint> device usb-reset --selector COM0` command (with `--force` only if supplied), with no write or automatic elevation. A sudo retry repeats every check. Non-Linux, non-USB, missing by-id and unreadable sysfs fail without guessing. The CLI waits up to 15 seconds for the same by-id to re-enumerate, then reports `reenumerated`, `session_state` and `last_error`; it reports recovery only after `TRANSPORT_STALL` clears. Otherwise it returns nonzero, “已重置，session 尚未恢復”, and a next step. It never attaches a session. Each notification keeps the enable decision made when first queued by the actor, including recovery queued behind a STALL whose persistence failed; and actor feedback uses the immediate queue. Hardware reset and real re-enumeration have not been verified on real hardware yet; a board swap in the milliseconds between the final check and write is a known limit. See [the SC-43 specification](docs/serialwrap-spec.md#87-stall-通知與明確-usb-重置sc-43issue-233).
 
 
 ### Stop diagnostics (issue 228)
@@ -254,7 +280,7 @@ RX STALL (`TRANSPORT_STALL`) is a suspicion based on missing RX after TX; it doe
 
 After a failed supervised stop, `service stop` and routed `daemon stop` add optional `stop_diagnostics`: state, wait location and SIGKILL evidence. `doctor` reports D with pending SIGKILL as a stuck residual process separately from ordinary multiple instances. Missing information is unknown; a zombie or a process disappearing during the read is reported stopped. No additional signals or waits are introduced. On-demand `daemon stop` still returns its RPC acknowledgement without waiting for exit. Pending SIGKILL proves it was sent; its absence does not prove it was never sent. Systemd diagnostics select the actual unit and manager scope from proc cgroups, including units whose ExecStart has no arguments; an explicit `--socket` does not select another daemon. PID start time is checked before and after the snapshot: reuse means the original process stopped, while an unverifiable identity is reported as unknown.
 
-See [recovery steps](docs/serialwrap-spec.md#停止診斷與復原issue-228): distinguish RX STALL recovery from stuck-stop recovery, verify USB re-enumeration after Windows-side `usbipd detach` / `attach`, and use `wsl --shutdown` only after saving work: it stops **all WSL distributions**. Real USB/IP faults, physical recovery and native Windows have not been tested here (BLOCKED-OWNER); this change is verified using fake proc contents only.
+See [recovery steps](docs/serialwrap-spec.md#停止診斷與復原issue-228): distinguish RX STALL recovery from stuck-stop recovery, verify USB re-enumeration after Windows-side `usbipd detach` / `attach`, and use `wsl --shutdown` only after saving work: it stops **all WSL distributions**. Real USB/IP faults, physical recovery and native Windows have not been tested on real hardware yet; this change is verified using fake proc contents only.
 
 ### Testing
 
@@ -496,6 +522,32 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 
 管理端以 `tools/bench-issue.sh` 發代號，bench 端以 `tools/bench-enroll.sh` 入列。細節見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#發代號與入列tools)。
 
+### Windows 與 WSL 共用 USB adapter（Rust 0.5.3，issue 322）
+
+在 Windows daemon 的 `config.yaml` 設定 `windows.exclude_usb`，即可在 COM 換號後仍把指定 adapter 留給 WSL：
+
+```yaml
+windows:
+  exclude_usb:
+    - vid_pid: "10c4:ea60"
+      serial: "ADAPTER_SERIAL"
+    # 也可只依位置排除：
+    - location: "Port_#0002.Hub_#0001"
+```
+
+每筆至少指定 `vid_pid`（`VVVV:PPPP`）、`serial`、`location` 之一；同筆全部符合，多筆任一符合，值不分大小寫。只填 VID:PID 會排除所有相符 adapter。格式錯的項目整筆不採用並記 WARNING，`doctor` 的 `usb_warnings` 逐筆列出。編輯後重新啟動 Windows daemon；未設定時沿用原有自動接管。只有新 COM 出現才讀 Enum USB／FTDIBUS，COM 消失即清除該筆快取。識別未知（權限不足、非 USB 或登錄 instance 衝突）仍自動接管，列在 `doctor` 的 `devices` 項之 `usb_unknown`；序號／位置未知時不匹配要求該欄位的條件。`location` 比對登錄 `LocationInformation`；CH340 的位置型 instance 不當序號，FTDI 序號由 USB 父節點核對，不猜通道後綴。
+
+USB 識別反查先核對目前在場的 PnP instance；離線 adapter 留下的歷史 `PortName` 不會套給目前的 COM。核對失敗時身分維持未知，依 U4 保留自動接管。
+
+`session list` 的選填 `usb` 物件（`vid_pid`、`instance`、`serial`、`location`），以及 `doctor` 裝置項的 `usb_devices` 可與 `usbipd list` 對照自動接管的 adapter；非 Windows 不輸出這些欄位。
+
+同一個 COM 號換成另一塊板（在場的 USB 裝置清單改變）時，下一次掃描就會重新辨識並套用規則；只有修改 `exclude_usb` 設定才須重新啟動 Windows daemon。
+
+1. 交給 WSL：在 Windows 仍持有時執行 `serialwrap device release --selector <Windows-session>`，新增該 adapter 的排除設定並重新啟動 Windows daemon，再執行 `usbipd attach --wsl --busid <BUSID>`。若 Windows 已排除且未建立 session，就不必 release。
+2. 還給 Windows：執行 `usbipd detach --busid <BUSID>`，若仍有排除條件先移除並重新啟動 Windows daemon，再對保留的 RELEASED session 執行 `serialwrap device attach --selector <Windows-session>`；全新裝置則可自動接管。selector 用各 daemon 的 session 名稱，不一定等於 Windows 實體 COM 號。
+
+原生 Windows 登錄行為、實體拔插與 usbipd 交接，尚未在實機驗證；目前只有假登錄測試與交叉編譯。
+
 ### 其他功能
 
 - `serialwrap file push`／`file pull` 以附校驗的 base64 分塊經 UART 傳檔，見[檔案傳輸設計](docs/design-file-transfer.md)。
@@ -503,7 +555,7 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 - `serialwrap event add --file rule.json` 在 RX 行符合 JSON 規則時執行有時限的 handler，見 [event trigger 設計](docs/design-event-trigger.md)。
 
 - Rust 0.5.3（SC-43，issue 233）：`session_event` 規則在 `transport_stall` 與 `transport_recovered` 時通知；同次 STALL 經重探或 daemon 重啟仍只通知一次，收到 RX 後才重新武裝下一次 STALL。`serialwrap event test --selector COM0 --event transport_stall` 只預覽符合的規則 ID、不執行 handler；用 `event list` 查看已註冊規則。既有 RX 規則不變。0.5.2 新增規則時拒絕此種類，載入時跳過該檔並記錄規則錯誤；降版時請將新規則檔另存。
-- Linux 可明確執行 `serialwrap device usb-reset --selector COM0`。CLI 讀取當下 session，解析 by-id → tty → USB busid、檢查使用狀態，並在同一次程序內於寫入前重核身分，再將 `authorized` 寫 0／1。daemon 只通知，沒有 USB 重置 RPC。READY／FLASHING、前景／背景命令、lease、有人開啟的主控 human console、同 USB 的其他序列埠（含未綁定埠）或外部 tty 持有者均須 `--force`；拒絕時列出受影響埠與 session。force 不能略過身分核對。重置只接受本機 Unix socket，核心對端 PID、PID／mount／user namespace 及 root／dev／sys 掛載必須與 CLI 主機一致；TCP 與轉送的 bench 端點即使是 loopback 也拒絕，請在 daemon 主機執行。session 回報的 attached tty 在首次檢查與寫入前均須符合 by-id 的裝置身分；holder 以 inode／裝置號判定，使用另一名稱開啟同一 tty 仍會擋下。權限不足回 `USB_RESET_PERMISSION_DENIED` 及完整的 `sudo /絕對路徑/serialwrap --socket <目前 endpoint> device usb-reset --selector COM0`（原命令有 `--force` 才帶），零寫入、不自行提權；sudo 重跑全部檢查。非 Linux、非 USB、by-id 不在或 sysfs 不可讀均失敗、不猜測。CLI 最多等 15 秒讓同一 by-id 重新列舉，再回報 `reenumerated`、`session_state`、`last_error`；只有 `TRANSPORT_STALL` 清除才說恢復。否則非零結束、回報「已重置，session 尚未恢復」並附下一步，不主動 attach。每筆通知在 actor 首次排入時固定啟停決定，包含排在保存失敗 STALL 後方的恢復事件；保存重試沿用該決定，actor 回條走立即回饋佇列。實體 USB 重置與真實重新列舉尚未驗證（BLOCKED-OWNER）；最後核對到寫入間毫秒級換板列為已知限制。見 [SC-43 規格](docs/serialwrap-spec.md#87-stall-通知與明確-usb-重置sc-43issue-233)。
+- Linux 可明確執行 `serialwrap device usb-reset --selector COM0`。CLI 讀取當下 session，解析 by-id → tty → USB busid、檢查使用狀態，並在同一次程序內於寫入前重核身分，再將 `authorized` 寫 0／1。daemon 只通知，沒有 USB 重置 RPC。READY／FLASHING、前景／背景命令、lease、有人開啟的主控 human console、同 USB 的其他序列埠（含未綁定埠）或外部 tty 持有者均須 `--force`；拒絕時列出受影響埠與 session。force 不能略過身分核對。重置只接受本機 Unix socket，核心對端 PID、PID／mount／user namespace 及 root／dev／sys 掛載必須與 CLI 主機一致；TCP 與轉送的 bench 端點即使是 loopback 也拒絕，請在 daemon 主機執行。session 回報的 attached tty 在首次檢查與寫入前均須符合 by-id 的裝置身分；holder 以 inode／裝置號判定，使用另一名稱開啟同一 tty 仍會擋下。權限不足回 `USB_RESET_PERMISSION_DENIED` 及完整的 `sudo /絕對路徑/serialwrap --socket <目前 endpoint> device usb-reset --selector COM0`（原命令有 `--force` 才帶），零寫入、不自行提權；sudo 重跑全部檢查。非 Linux、非 USB、by-id 不在或 sysfs 不可讀均失敗、不猜測。CLI 最多等 15 秒讓同一 by-id 重新列舉，再回報 `reenumerated`、`session_state`、`last_error`；只有 `TRANSPORT_STALL` 清除才說恢復。否則非零結束、回報「已重置，session 尚未恢復」並附下一步，不主動 attach。每筆通知在 actor 首次排入時固定啟停決定，包含排在保存失敗 STALL 後方的恢復事件；保存重試沿用該決定，actor 回條走立即回饋佇列。實體 USB 重置與真實重新列舉尚未在實機驗證；最後核對到寫入間毫秒級換板列為已知限制。見 [SC-43 規格](docs/serialwrap-spec.md#87-stall-通知與明確-usb-重置sc-43issue-233)。
 
 
 ### 停止診斷（issue 228）
@@ -512,7 +564,7 @@ RX STALL（`TRANSPORT_STALL`）是 TX 後沒有 RX 的疑似異常，不代表�
 
 監管停止失敗後，`service stop` 與轉送至它的 `daemon stop` 附選填 `stop_diagnostics`，列出行程狀態、等待位置及 SIGKILL 證據。`doctor` 將 D 且有 pending SIGKILL 的殘留行程與一般多開分開說明。缺資訊標未知；殭屍或讀取途中消失標已停止。不增加訊號或等待；on-demand `daemon stop` 仍只回 RPC 確認、不等待退出。pending SIGKILL 可證明已送過，沒有 pending 不能證明從未送過。systemd 診斷依 proc cgroup 辨識實際 unit 與 manager 範圍，適用無參數 ExecStart；顯式 `--socket` 不會選到別的 daemon。快照前後核對 PID 建立時間，重用視為原行程已停止，身分無法核對時標未知。
 
-[復原步驟](docs/serialwrap-spec.md#停止診斷與復原issue-228) 分開處理 RX STALL 與停止卡住：從 Windows 執行 `usbipd detach`／`attach` 後確認重新列舉；使用 `wsl --shutdown` 前保存工作，它會關閉**所有 WSL 發行版**。真正 USB/IP 異常、實體復原及 Windows 原生行為本輪未實測（BLOCKED-OWNER）；本項以假 proc 內容驗證。
+[復原步驟](docs/serialwrap-spec.md#停止診斷與復原issue-228) 分開處理 RX STALL 與停止卡住：從 Windows 執行 `usbipd detach`／`attach` 後確認重新列舉；使用 `wsl --shutdown` 前保存工作，它會關閉**所有 WSL 發行版**。真正 USB/IP 異常、實體復原及 Windows 原生行為尚未在實機驗證；本項以假 proc 內容驗證。
 
 ### 測試
 
