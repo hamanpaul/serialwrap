@@ -634,3 +634,36 @@ fn t1_t2_session_event_dispatch_and_persistent_latch() {
     restarted.stop(Instant::now() + Duration::from_secs(30));
     assert_eq!(h.sp.spawn_count(), 3);
 }
+
+/// T3：schema 與 RPC 使用同一份完整規則，各必填欄位刪除後一律拒絕。
+#[test]
+fn t3_required_rule_fields_match_schema_fixture() {
+    let h = harness(&["COM0"]);
+    let rule = loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json"));
+    h.engine.rule_set(&rule).unwrap();
+    for field in ["schema_version", "owner", "name", "kind", "selectors", "pattern", "handler"] {
+        let PyValue::Dict(mut incomplete) = rule.clone() else { unreachable!() };
+        incomplete.0.shift_remove(field);
+        assert!(h.engine.rule_set(&PyValue::Dict(incomplete)).is_err(), "{field}");
+    }
+    h.engine.stop(Instant::now() + Duration::from_secs(30));
+}
+
+/// T2：首次 atomic_write 失敗不取得 latch，既有 actor 重試後 handler 恰執行一次。
+#[test]
+fn t2_first_persistence_failure_then_success_delivers_once() {
+    use sw_core::uart_bridge::RxObserver;
+    let h = harness(&["COM0"]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.sp.set_hook(Arc::new(move |_| { tx.send(()).unwrap(); }));
+    h.engine.rule_set(&loads(include_str!("../../../tests/fixtures/i233-session-event-rule.json"))).unwrap();
+    let latch = h.dir.path().join("rt/transport-stalls.json");
+    std::fs::create_dir(&latch).unwrap();
+    assert!(!h.engine.on_session_event("COM0", "transport_stall"));
+    std::fs::remove_dir(&latch).unwrap();
+    assert!(h.engine.on_session_event("COM0", "transport_stall"));
+    rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    for _ in 0..3 { assert!(h.engine.on_session_event("COM0", "transport_stall")); }
+    h.engine.stop(Instant::now() + Duration::from_secs(30));
+    assert_eq!(h.sp.spawn_count(), 1);
+}

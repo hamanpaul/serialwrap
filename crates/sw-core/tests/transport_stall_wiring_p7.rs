@@ -44,6 +44,7 @@ fn rx_now(h: &mut CoreHarness, bytes: &[u8], seq: u64) {
     let epoch = h.epoch();
     h.rx.append(bytes, now, epoch, seq);
     h.rx(bytes);
+    h.feed(ControlEvent::SessionEventDelivered { name: "transport_recovered", delivered: true });
 }
 
 fn finish(h: &mut CoreHarness, (epoch, gen): (u64, u64)) -> Vec<Effect> {
@@ -168,6 +169,7 @@ fn t2_session_events_survive_three_reprobes_and_error_rewrite() {
         Effect::SessionEvent(name) => Some(*name), _ => None,
     }).collect::<Vec<_>>();
     assert_eq!(names(&first), ["transport_stall"]);
+    h.feed(ControlEvent::SessionEventDelivered { name: "transport_stall", delivered: true });
     for _ in 0..3 {
         let (_, fx) = h.rpc_deferred(SessionRequest::Recover { force: false, timeout_s: 10.0 });
         let run = start_login(&fx).unwrap();
@@ -176,6 +178,7 @@ fn t2_session_events_survive_three_reprobes_and_error_rewrite() {
     }
     let recovered = h.rx(b"x");
     assert_eq!(names(&recovered), ["transport_recovered"]);
+    h.feed(ControlEvent::SessionEventDelivered { name: "transport_recovered", delivered: true });
     assert_eq!(names(&stalled_manual_reprobe(&mut h, 2)), ["transport_stall"]);
 }
 
@@ -225,6 +228,7 @@ fn t2_unacknowledged_stall_is_retried_without_rx_or_reprobe() {
     h.core.set_usb_topology(std::sync::Arc::new(sw_pal::fakes::usb::FakeUsb(None)));
     h.to_attached(Some("SHELL_PROMPT_TIMEOUT"));
     stalled_manual_reprobe(&mut h, 1);
+    h.feed(ControlEvent::SessionEventDelivered { name: "transport_stall", delivered: false });
     let fx = h.advance(Duration::from_secs(1));
     assert!(fx.iter().any(|e| matches!(e, Effect::SessionEvent("transport_stall"))));
 }

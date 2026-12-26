@@ -32,7 +32,7 @@ def test_usb_reset_error_catalog():
 def test_session_event_schema_rejects_unknown_events():
     schema = json.loads((ROOT / "contracts/rpc_schema.json").read_text())["$defs"]["SessionEventRule"]
     validator = Draft202012Validator(schema)
-    rule = {"schema_version": 1, "kind": "session_event", "pattern": {"kind": "event", "value": "transport_stall"}}
+    rule = json.loads((ROOT / "tests/fixtures/i233-session-event-rule.json").read_text())
     validator.validate(rule)
     rule["pattern"]["value"] = "transport_recovered"
     validator.validate(rule)
@@ -46,9 +46,7 @@ def test_t3_session_event_required_fields_match_rpc():
     """T3：schema 與正式規則驗證器共用完整有效案例及必要欄位。"""
     schema = json.loads((ROOT / "contracts/rpc_schema.json").read_text())["$defs"]["SessionEventRule"]
     validator = Draft202012Validator(schema)
-    rule = {"schema_version": 1, "owner": "ops", "name": "stall", "kind": "session_event",
-            "selectors": ["COM0"], "pattern": {"kind": "event", "value": "transport_stall"},
-            "handler": {"exec": ["/fake/notify"]}}
+    rule = json.loads((ROOT / "tests/fixtures/i233-session-event-rule.json").read_text())
     validator.validate(rule)
     for field in rule:
         incomplete = {k: v for k, v in rule.items() if k != field}

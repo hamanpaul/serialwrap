@@ -13,6 +13,7 @@ fn fixture() -> (tempfile::TempDir, SysfsUsbTopology, std::path::PathBuf) {
     symlink(&dev, d.path().join("bus/usb/devices/1-2")).unwrap();
     let auth = dev.join("authorized");
     std::fs::write(&auth, "1").unwrap();
+    std::fs::write(dev.join("devnum"), "7\n").unwrap();
     let usb = SysfsUsbTopology::with_root(d.path());
     (d, usb, auth)
 }

@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "owner": "ops",
+  "name": "stall",
+  "kind": "session_event",
+  "selectors": [
+    "COM0"
+  ],
+  "pattern": {
+    "kind": "event",
+    "value": "transport_stall"
+  },
+  "handler": {
+    "exec": [
+      "/fake/notify"
+    ]
+  }
+}

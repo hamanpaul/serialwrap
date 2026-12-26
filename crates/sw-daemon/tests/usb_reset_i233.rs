@@ -6,13 +6,14 @@ use support::ServiceRig;
 use sw_pal::device_source::{UsbReset, UsbResetError};
 use sw_pal::traits::UsbTopology;
 use sw_proto::pyjson::PyValue;
-struct Usb { writes: Arc<AtomicUsize>, denied: bool, present: bool, devices: Vec<sw_pal::fakes::serial::FakeDevice> }
+struct Usb { enumerates: bool, writes: Arc<AtomicUsize>, denied: bool, present: bool, devices: Vec<sw_pal::fakes::serial::FakeDevice> }
 struct Reset(Arc<AtomicUsize>, Vec<sw_pal::fakes::serial::FakeDevice>);
 impl UsbReset for Reset {
     fn busid(&self) -> &str { "1-2" }
     fn reset(&mut self) -> Result<(), UsbResetError> { self.0.fetch_add(1, Ordering::SeqCst); for dev in &self.1 { dev.take_tx(); dev.push_rx(b"root@t:/# "); dev.on_tx_reply(b"\n", b"root@t:/# "); } Ok(()) }
 }
 impl UsbTopology for Usb {
+    fn usb_identity(&self, _: &str) -> Option<String> { self.present.then(|| format!("1-2:{}", if self.enumerates { self.writes.load(Ordering::SeqCst) } else { 0 })) }
     fn usb_busid(&self, _: &str) -> Option<String> { self.present.then(|| "1-2".into()) }
     fn prepare_reset(&self, _: &str) -> Result<Box<dyn UsbReset>, UsbResetError> {
         if !self.present { return Err(UsbResetError::unavailable("非 USB 或 sysfs 無法讀取")); }
@@ -22,7 +23,8 @@ impl UsbTopology for Usb {
 }
 fn install(r: &ServiceRig, denied: bool, present: bool) -> Arc<AtomicUsize> {
     let writes = Arc::new(AtomicUsize::new(0));
-    assert!(r.svc.attach_usb_topology(Arc::new(Usb { writes: writes.clone(), denied, present, devices: r.devices.values().cloned().collect() })));
+    for selector in ["COM0", "COM1"] { r.mgr.set_usb_identity_for_test(selector, Some("1-2:0".into())); }
+    assert!(r.svc.attach_usb_topology(Arc::new(Usb { enumerates: true, writes: writes.clone(), denied, present, devices: r.devices.values().cloned().collect() })));
     writes
 }
 #[test]
@@ -104,7 +106,31 @@ fn t6_shared_denied_checks_force_before_permission() {
 fn t8_same_tty_without_attached_identity_must_not_reset() {
     let r = ServiceRig::ready_shell();
     let writes = install(&r, false, true);
+    r.mgr.set_usb_identity_for_test("COM0", None);
     let result = r.call("device.usb_reset", r#"{"selector":"COM0","force":true}"#);
     assert_eq!(result.get("error_code"), Some(&PyValue::from("USB_RESET_UNAVAILABLE")));
     assert_eq!(writes.load(Ordering::SeqCst), 0);
+}
+
+/// T8：watcher 尚未更新、tty 已被另一塊板重用時，不得寫入新板。
+#[test]
+fn t8_reused_tty_generation_is_rejected_before_write() {
+    let r = ServiceRig::ready_shell();
+    let writes = install(&r, false, true);
+    r.mgr.set_usb_identity_for_test("COM0", Some("1-2:previous-device".into()));
+    let result = r.call("device.usb_reset", r#"{"selector":"COM0","force":true}"#);
+    assert_eq!(result.get("error_code"), Some(&PyValue::from("USB_RESET_UNAVAILABLE")));
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+}
+/// T4：切換成功與舊快照仍在都不能當作本次重新列舉成功。
+#[test]
+fn t4_old_enumeration_cannot_report_recovered() {
+    let r = ServiceRig::ready_shell();
+    let writes = Arc::new(AtomicUsize::new(0));
+    r.mgr.set_usb_identity_for_test("COM0", Some("1-2:0".into()));
+    assert!(r.svc.attach_usb_topology(Arc::new(Usb { enumerates: false, writes: writes.clone(), denied: false, present: true, devices: r.devices.values().cloned().collect() })));
+    let result = r.call("device.usb_reset", r#"{"selector":"COM0","force":true}"#);
+    assert_eq!(result.get("error_code"), Some(&PyValue::from("USB_RESET_NOT_RECOVERED")));
+    assert_eq!(result.get("recovered"), Some(&PyValue::Bool(false)));
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
 }
