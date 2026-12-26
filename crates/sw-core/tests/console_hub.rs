@@ -68,14 +68,6 @@ fn greeting_written_before_any_fanout_bytes() {
 
 #[test]
 fn slow_console_does_not_block_reader_or_other_console() {
-    // 規則甲：本測試量的是 384 塊（3 MiB）洪流下 reader 不被阻塞，並核對 hub 收下與丟棄的總數；hub 每筆延遲 100 ms 時
-    // 光是清空 256 塊的 rx 佇列就要 25 秒以上，洪流的前提（佇列在 reader 推完之前就已吃滿）已不成立。
-    if sw_pal::fakes::settle::not_applicable_under_injection(
-        &[sw_pal::fakes::settle::DelayPoint::Hub],
-        "量的是 hub 吞吐下 reader 不阻塞的洪流（384 塊）；hub 每筆延遲 100 ms 時清空 rx 佇列需 25 秒以上",
-    ) {
-        return;
-    }
     let t = HubHarness::pty("COM0");
     let slow = t.adopt_pty_with(FakeIo::stalled()); // try_write 永遠 Ok(0)
     let fast = t.adopt_pty_with(FakeIo::unbounded());
@@ -87,6 +79,28 @@ fn slow_console_does_not_block_reader_or_other_console() {
         start.elapsed() < Duration::from_millis(200),
         "reader 不得因 console 背壓阻塞"
     );
+    // 200 ms 門檻只量 reader 的 try_send；其後 hub 逐塊 fanout（注入 hub 延遲下每塊慢 N ms，但每處理一塊都有進展）。
+    // 先依實際遞送進展等 rx 佇列排空，再以 settle 收尾並核對原斷言。
+    let started = Instant::now();
+    let hard = started + sw_pal::fakes::settle::SETTLE_HARD_LIMIT;
+    let mut stall_deadline = started + sw_pal::fakes::settle::SETTLE_LIMIT;
+    let mut last_progress = (fast.written_len(), t.hub.rx.len(), t.loops());
+    while !t.hub.rx.is_empty() {
+        let now = Instant::now();
+        let progress = (fast.written_len(), t.hub.rx.len(), t.loops());
+        if progress != last_progress {
+            last_progress = progress;
+            stall_deadline = (now + sw_pal::fakes::settle::SETTLE_LIMIT).min(hard);
+        }
+        assert!(
+            now < stall_deadline,
+            "hub rx 佇列未排空（{:?} 內沒有進展）：rx_len={} fast_written={}",
+            sw_pal::fakes::settle::SETTLE_LIMIT,
+            t.hub.rx.len(),
+            fast.written_len()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     t.settle();
     assert_eq!(
         fast.written_len(),
@@ -97,25 +111,9 @@ fn slow_console_does_not_block_reader_or_other_console() {
 
 #[test]
 fn full_mailbox_pauses_reading_without_blocking_hub() {
-    // D-17(1)
-    // 規則甲：本測試量的是 data lane 塞住時 hub 仍在 500 ms 內處理 critical 關閉；hub 每筆延遲 100 ms 時，
-    // 輸入事件逐筆處理的耗時本身就超過該門檻，且 pending 要 64 筆才會出現「session mailbox 已滿」警告。
-    if sw_pal::fakes::settle::not_applicable_under_injection(
-        &[sw_pal::fakes::settle::DelayPoint::Hub],
-        "量的是 hub 在 500 ms 內處理 critical 關閉的延遲；hub 每筆延遲 100 ms 時必然超過",
-    ) {
-        return;
-    }
+    // D-17(1)：以 `fill_pending` 確認 pending 已真的填滿 64 筆並切入暫停讀取狀態，再開始量測 critical 關閉的 500 ms 門檻。
     let t = HubHarness::tcp("COM0");
-    t.hub.cmd.try_send(HubCmd::StartListener).unwrap();
-    t.settle();
-    let c = t.fake.connect();
-    t.settle();
-    t.block_mailbox(true); // data lane try_send 一律 Full
-    for _ in 0..200 {
-        c.push_input(b"k");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let c = fill_pending(&t);
     let start = Instant::now();
     t.hub.close_all(); // critical 旁路仍被處理
     t.settle();
