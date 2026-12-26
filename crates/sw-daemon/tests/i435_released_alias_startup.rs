@@ -4,6 +4,7 @@
 mod support;
 
 use std::fs;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -11,13 +12,26 @@ use std::time::Duration;
 use support::*;
 use sw_core::session_manager::SessionManager;
 use sw_core::state_store::{load_state, serialize_state, LoadedState, ReleasedRow};
-use sw_pal::traits::{DeviceInfo, DeviceSource, PalError, PalResult};
+use sw_pal::traits::{DeviceInfo, DeviceSource, PalError, PalResult, SockTimeout};
 use sw_proto::pyjson::{loads, PyDict, PyValue};
 
 const OLD: &str = "old:COM0";
 const NEW: &str = "new:COM0";
 const REAL: &str = "/dev/sw-435-a";
 const GUARD: Duration = Duration::from_secs(30);
+
+/// 收到 EndpointWritten 事件後才連線，30 秒只保護失敗，不用輪詢等待啟動。
+fn stop(socket: &Path) {
+    let mut stream = sw_pal::native().rpc.connect(&endpoint_spec(socket), SockTimeout::Blocking(GUARD)).unwrap();
+    stream.send_all(format!("{STOP}\n").as_bytes()).unwrap();
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !reply.contains(&b'\n') {
+        let n = stream.recv(&mut buf).unwrap();
+        assert!(n > 0, "停機 RPC 應有完整回應");
+        reply.extend_from_slice(&buf[..n]);
+    }
+}
 
 fn row(name: &str) -> ReleasedRow {
     ReleasedRow {
@@ -121,7 +135,7 @@ fn run_with_reclaim(
     let (ready_tx, ready_rx) = mpsc::channel();
     let socket = env.socket.clone();
     let client = std::thread::spawn(move || {
-        if ready_rx.recv_timeout(GUARD).is_ok() { rpc_once(&socket, STOP); }
+        if ready_rx.recv_timeout(GUARD).is_ok() { stop(&socket); }
     });
     let code = run_with_hooks(vec!["serialwrapd".into()], platform, DaemonHooks {
         on_manager: Some(Box::new(move |m| { *slot.lock().unwrap() = Some(m); })),
@@ -197,17 +211,23 @@ fn d1_all_six_alias_directions_keep_released_without_open() {
     }
 }
 
-/// D2：離線或初次掃描失敗時不猜測；之後上線仍保留舊 RELEASED、不得自動開埠。
+/// D2：離線、初次掃描失敗、缺別名或缺實體路徑時不猜測；之後上線仍保留舊 RELEASED、不得自動開埠。
 #[test]
 fn d2_offline_or_failed_scan_never_migrates_on_later_online() {
-    for failed in [false, true] {
+    for case in ["offline", "scan_failed", "missing_alias", "missing_real"] {
         let env = isolated_env();
         let id = env.by_id_dir.join("usb-A").display().to_string();
         let path = env.by_path_dir.join("port-A").display().to_string();
         seed(&env, &id);
         let online = vec![board(&id, &path, REAL)];
-        let initial = if failed { online.clone() } else { Vec::new() };
-        let r = run(&env, &path, initial, failed, Some(online), false);
+        let mut initial = online.clone();
+        match case {
+            "offline" => initial.clear(),
+            "missing_alias" => initial[0].1.aliases.clear(),
+            "missing_real" => initial[0].1.real_path.clear(),
+            _ => {}
+        }
+        let r = run(&env, &path, initial, case == "scan_failed", Some(online), false);
         assert_eq!(state_of(&r.sessions, OLD).as_deref(), Some("RELEASED"));
         assert_eq!(state_of(&r.late_sessions, OLD).as_deref(), Some("RELEASED"));
         assert_eq!(state_of(&r.late_sessions, NEW).as_deref(), Some("DETACHED"));

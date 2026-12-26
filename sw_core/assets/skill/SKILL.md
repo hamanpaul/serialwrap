@@ -84,6 +84,8 @@ description: 透過 serialwrap broker + CLI 進行多 agent UART 存取，提供
 5. 被遺忘的 release 可由 self-test 的 `reclaimable=true` 辨識（裝置不會永久卡住，但需明確 `device attach` 收回）。
 6. 若 `device release` 回 `DRAIN_STALLED`（drain 逾 3 秒仍無成功的 handle 關閉回條）：session 維持 `RECOVERING`，**不要**讓外部工具開啟該裝置；以 `session list` 輪詢，只有 `RELEASED` 才交接，上限到期仍為 `RECOVERING` 時交由操作員檢查 daemon 與 handle。`DRAIN_STALLED` 不可盲目重試；晚到的成功回條仍會完成 release。
 
+Rust 0.5.3（issue 435）：YAML target 改 profile 名稱後，首次啟動掃描確認舊 RELEASED 列與宣告是同板的唯一別名（by-id／by-path／實體路徑）時，舊列改歸目前 target，仍維持 RELEASED、零自動開埠與 TX，記 WARNING 與 `released_row_migrated` META。用目前 target 的 selector 明確 `device attach` 收回。離線、掃描失敗、無法判斷、名稱歧義或多 target 宣告時保留舊列，之後上線不會自動搬移或收回。原始 binding 指向別板仍不搬移；不增加掃描、不改 state.json 格式，Python 0.4.x 不變。
+
 ## UART 獨占、socket 權限與設定探索（BC-04、SC-09）
 - **BC-04**：daemon 持有裝置時**不可再直接開 tty**（勿 `minicom -D /dev/ttyUSBx`、勿在外部腳本 `open()` 同一 tty）。POSIX 以 `flock`＋`TIOCEXCL` 獨占，並在任何 I/O 前重掃 holder；衝突時 `session attach`／`device attach` 回 `DEVICE_STILL_HELD`（附 `pids` 與 `holder_unknown`；`holder_unknown: true` 代表查不到 PID 不等於無 holder，不可視為可收回）。人類 console 走 `serialwrap session console-attach`（或 `serialwrap-minicom`），外部工具獨佔走上方 `device release`／`device attach`。
 - **POSIX socket 權限基線**：Unix socket 維持 `0660`；新建執行期目錄權限依 process umask 決定。可設定 `SERIALWRAP_SOCKET_GROUP` 將 socket 設為指定群組。
