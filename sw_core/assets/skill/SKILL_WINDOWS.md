@@ -89,6 +89,7 @@ template）精確插入 `[CTRL_C]`，不覆寫已有值，也不改其他位元�
 ## 重讀 profile（Rust 0.5.3，issue 182）
 
 修改啟動時 profile-dir 內的 YAML 後執行 `serialwrap daemon reload`，再以 `serialwrap daemon status` 的 `profile_generation`、`profile_loaded_at` 與 `profile_refs`（路徑、mtime_ns、SHA-256 digest）確認載入版本。`config.yaml` 不在範圍，修改監管／socket 等設定仍須依原程序處理。
+新 target 的 YAML alias 與 session 同時可見，已掃描到的裝置可立即明確 attach；動態 COM 預配也受 owner 衝突保護。離線手動 attach 先取新世代 UART，fallback clear 後的 self-test 使用新 template 清單。
 
 reload 不斷線、不送 UART TX，保留 human console、lease、capture 與背景命令。新設定在所選 session 下一次 clear 或無連線的 attach／recover 才套用；clear 會中斷該 session，請按目標逐一操作。fallback 重偵測、pin 同名也更新、detected／sticky 保留；YAML target 保留 COM／裝置 owner。新 target 為 DETACHED，不會自動開埠。
 
