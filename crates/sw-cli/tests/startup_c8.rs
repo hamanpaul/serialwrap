@@ -89,8 +89,15 @@ fn y4_y6_setup_keeps_durable_journal_and_crash_recovery() {
     let config = t.config_bytes();
     assert_eq!(t.run_from_bundle(&["setup", "--on-demand"]).0, 137);
     assert!(t.journal_json().is_some(), "Y4：中斷前 journal 已持久化");
+    let order = t.event_order();
+    assert!(order.index_of("journal:entries_switching")
+        < order.last_index_of(&format!("fs:sync_dir:{}", t.root().root.display())),
+        "Y4：entries_switching journal 寫入後、crash point 前必須同步安裝目錄");
     t.clear_crash();
-    let _ = t.recover();
+    let recovery = t.recover().expect("Y6：必須實際執行 journal 復原");
+    assert!(recovery.ok, "Y6：復原必須成功：{recovery:?}");
+    assert!(!recovery.journal_kept, "Y6：成功復原不得保留 journal");
+    assert!(t.journal_json().is_none(), "Y6：journal 必須清除");
     assert_eq!(t.config_bytes(), config, "Y6：復原保留原設定");
     assert!(t.lifecycle_locks_available());
 }
@@ -156,4 +163,52 @@ fn y2_y6_recovery_hashes_unchanged_config_snapshot_once() {
     let after = t.event_order().read_stats(&snapshot);
     assert_eq!((after.0 - before.0, after.1 - before.1), (1, bytes),
         "Y2/Y6：同一復原命令的未變更設定快照只雜湊一次，還原驗證仍保留");
+}
+
+#[test]
+fn y1_child_exiting_during_health_is_never_ready() {
+    for windows in [false, true] {
+        let t = if windows { TestEnv::windows() } else { TestEnv::posix() };
+        let endpoint = t.default_socket();
+        let t = t.with_manifest_launcher().with_process()
+            .with_rpc_after_spawn(&endpoint, &["health.ping", "health.status"]);
+        // 第一次 poll 存活，健康查詢期間因 singleton lock 衝突退出。
+        t.process().poll_script(vec![None, Some(7)]);
+        let (rc, out, err) = t.run(&["daemon", "start"]);
+        assert_eq!(rc, 2, "Y1/Y5：不可回報已退出的 PID：{out}");
+        let j = json(&out);
+        assert_eq!(s(&j, "error_code"), "DAEMON_EXITED");
+        assert_eq!(j["returncode"], 7);
+        assert_eq!(err, "serialwrap: daemon start failed: DAEMON_EXITED\n");
+        assert!(t.clock().sleeps_s().is_empty());
+    }
+}
+
+#[test]
+fn y1_update_child_exiting_during_health_rolls_back() {
+    for windows in [false, true] {
+        let t = if windows { TestEnv::windows() } else { TestEnv::posix() };
+        let endpoint = if windows { TestEnv::win_endpoint().to_string() } else { t.default_socket() };
+        let t = t.with_install_root().with_installed("0.4.0")
+            .with_current("0.4.0", None).with_bundle(CURRENT_VERSION)
+            .with_config("supervision_mode: on-demand\n")
+            .with_idle_daemon(&endpoint, 4242).with_new_daemon_reporting_version(CURRENT_VERSION);
+        t.process().poll_script(vec![None, Some(7)]);
+        let (rc, out, _) = t.run_from_bundle(&["setup", "--on-demand"]);
+        assert_eq!(rc, 2, "Y1/Y6：新版子行程退出須失敗並復原：{out}");
+        let j = json(&out);
+        let failure = json(&std::fs::read_to_string(t.backup_dir_of(&j).join("failure.json")).unwrap());
+        assert_eq!(failure["error_code"], "DAEMON_EXITED");
+        assert_eq!(failure["returncode"], 7);
+        assert_eq!(t.entry_bytes(if windows { "serialwrap.exe" } else { "serialwrap" }),
+            t.version_bytes("0.4.0", if windows { "bin/serialwrap.exe" } else { "bin/serialwrap" }));
+    }
+}
+
+#[test]
+fn y1_frozen_start_nodes_remain_collectable() {
+    let source = include_str!("mgmt_daemon.rs");
+    for name in ["start_not_ready_posix_15_attempts", "start_not_ready_windows_50_attempts"] {
+        assert!(source.contains(&format!("fn {name}()")), "Y1：凍結必跑節點須保留：{name}");
+    }
 }

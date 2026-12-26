@@ -101,12 +101,13 @@ mod tests {
         stamp: Mutex<Option<DigestStamp>>,
         reads: Mutex<(usize, usize)>,
         change_during_read: bool,
+        swap_during_read: bool,
         fail: bool,
     }
     impl CountFs {
         fn new() -> Self {
             Self { stamp: Mutex::new(Some(DigestStamp { device: 1, inode: 2, size: 4, mtime_ns: 3, ctime_ns: 4 })),
-                reads: Mutex::new((0, 0)), change_during_read: false, fail: false }
+                reads: Mutex::new((0, 0)), change_during_read: false, swap_during_read: false, fail: false }
         }
     }
     impl FsRead for CountFs {
@@ -117,12 +118,37 @@ mod tests {
             if self.fail { return Err(PalError::plain(PalErrorKind::Io, "注入讀取失敗")); }
             counts.1 += 4;
             if self.change_during_read { self.stamp.lock().unwrap().as_mut().unwrap().ctime_ns += 1; }
-            Ok(b"test".to_vec())
+            Ok(if self.swap_during_read && counts.0 == 1 { b"swap" } else { b"test" }.to_vec())
         }
         fn exists(&self, _: &Path) -> bool { true }
         fn is_dir(&self, _: &Path) -> bool { false }
         fn is_file(&self, _: &Path) -> bool { true }
         fn list_dir(&self, _: &Path) -> PalResult<Vec<String>> { Ok(Vec::new()) }
+    }
+
+    #[test]
+    fn y2_path_swap_back_does_not_poison_later_digest() {
+        let mut fs = CountFs::new();
+        fs.swap_during_read = true;
+        let _scope = CommandDigests::enter();
+        let path = Path::new("parent/config.yaml");
+        assert_eq!(file(&fs, path).unwrap(), sha256_hex(b"swap"));
+        assert_eq!(file(&fs, path).unwrap(), sha256_hex(b"test"),
+            "Y2：讀取時 A→B→A，B 的內容不可掛在 A 的身分上");
+        assert_eq!(fs.reads.lock().unwrap().0, 2);
+    }
+
+    #[test]
+    fn y2_digest_only_entries_retain_no_payload() {
+        let fs = CountFs::new();
+        let _scope = CommandDigests::enter();
+        for name in ["bundle/a", "bundle/b", "staging/a", "staging/b"] {
+            file(&fs, Path::new(name)).unwrap();
+        }
+        let retained = DIGESTS.with(|cache| cache.borrow().as_ref().unwrap().files.iter()
+            .map(|(_, _, content)| content.bytes.len()).sum::<usize>());
+        assert_eq!(retained, 0, "Y2：純摘要驗證不保留整包原文");
+        assert_eq!(*fs.reads.lock().unwrap(), (4, 16));
     }
 
     #[test]

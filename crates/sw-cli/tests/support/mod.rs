@@ -315,7 +315,9 @@ impl FsOps for EventFs {
     }
     fn sync_dir(&self, path: &Path) -> PalResult<()> {
         self.record_mutation("sync_dir", path);
-        self.inner.sync_dir(path)
+        self.inner.sync_dir(path)?;
+        self.record_event(format!("fs:sync_dir:{}", path.display()));
+        Ok(())
     }
     fn symlink_file(&self, link: &Path, target: &Path) -> PalResult<()> {
         self.record_mutation("symlink_file", link);
@@ -2975,6 +2977,10 @@ impl EventOrder {
                     self.events
                 )
             })
+    }
+
+    pub fn last_index_of(&self, label: &str) -> usize {
+        self.events.iter().rposition(|event| event == label).unwrap_or_else(|| panic!("缺少事件 {label}：{:?}", self.events))
     }
 
     /// 以 `prefix` 開頭的事件數。
