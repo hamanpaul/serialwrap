@@ -77,3 +77,23 @@ for _ in range(4):
     assert result.returncode == 0, result.stderr
     rows = json.loads(result.stdout.split("C6_SYSCALLS ")[1])
     assert [row.get("sys_110", 0) for row in rows] == [3] * 4, rows
+
+
+def test_c6_trace_rejects_two_begins_in_one_write():
+    result = trace_child("import os\nfor _ in range(4):\n os.write(2,b'C6_TRACE_BEGIN\\nC6_TRACE_BEGIN\\n'); os.write(2,b'C6_TRACE_END\\n')\n")
+    assert result.returncode != 0, result
+
+
+def test_c6_trace_retains_partial_lines_and_combined_markers():
+    result = trace_child("""import os
+for _ in range(4):
+ os.write(2,b'C6_TRACE_BE')
+ os.write(2,b'GIN\\n')
+ os.getpid()
+ os.write(2,b'C6_TRACE_END\\n')
+""")
+    assert result.returncode == 0, result.stderr
+    rows = json.loads(result.stdout.split("C6_SYSCALLS ")[1])
+    assert [row.get("getpid", 0) for row in rows] == [1] * 4
+    result = trace_child("import os\nfor _ in range(4):\n os.write(2,b'C6_TRACE_BEGIN\\nC6_TRACE_END\\n')\n")
+    assert result.returncode == 0, result.stderr

@@ -46,6 +46,9 @@ fn c6_full_rx_pipeline_counts() {
             let settle = || rig.clock.settle_tracker().wait_settled(
                 &|| rig.clock.mono_ns(), Duration::from_secs(30)).expect("X6/X7：正式路徑未完成");
             settle();
+            if std::env::var_os("C6_INJECT_WAL_FAILURE").is_some() {
+                rig.c6_fail_wal_write();
+            }
             let (_, seq_before, wakes_before) = rig.c6_counts();
             let (scan_before, notify_before) = rig.rx.c6_cost_counts();
             let written_before = console.as_ref().map_or(0, |c| c.written_len());
@@ -77,11 +80,26 @@ fn c6_full_rx_pipeline_counts() {
             let (queries, seq, wakes) = rig.c6_counts();
             let (scan, notify) = rig.rx.c6_cost_counts();
             assert_eq!(seq - seq_before, chunks as u64, "X1/X6：每塊一筆 WAL");
-            assert_eq!(wakes - wakes_before, chunks as u64, "X5：未省略 hub 喚醒");
+            if opened {
+                assert_eq!(wakes - wakes_before, chunks as u64, "X11：有人時逐塊立即喚醒");
+            } else {
+                assert!((wakes - wakes_before) as f64 / chunks as f64 <= 0.15, "X11：無人時合併喚醒");
+            }
             if let Some(c) = &console {
                 assert!(c.written()[written_before..].iter().all(|b| *b == b'x'), "X7：console 位元組一致");
             }
             eprintln!("C6_PIPELINE full={full} console={opened} chunks={chunks} bytes={total} allocations={allocations:?} queries={queries:?} hub_wakes={} condvar_notifies={} trim_scanned={} cpu_ticks={} wall_us={}", wakes-wakes_before, notify-notify_before, scan-scan_before, ticks()-cpu_before, start.elapsed().as_micros());
         }
     }
+}
+
+
+#[test]
+fn c6_rejects_wal_failure_after_warmup() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "c6_full_rx_pipeline_counts", "--nocapture"])
+        .env("C6_INJECT_WAL_FAILURE", "1").env_remove("C6_NATIVE_DIR")
+        .output().unwrap();
+    assert!(!output.status.success(), "暖身後 WAL 失敗必須讓計數驗收失敗");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("WAL 寫入失敗"), "失敗必須來自 WAL 驗證：{output:?}");
 }

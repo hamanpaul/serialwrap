@@ -11,7 +11,7 @@ use sw_core::human_console::out_ring::OutItem;
 use sw_core::human_console::{ConsoleTransportKind, ScanSource};
 use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_pal::fakes::console::FakeIo;
-use sw_pal::ConsoleKind;
+use sw_pal::{Clock, ConsoleKind};
 use sw_proto::constants::{telnet::TELNET_GREETING, CONSOLE_HUB_RX_QUEUE, CONSOLE_OUT_RING_BYTES};
 
 const IAC: u8 = 0xFF;
@@ -626,4 +626,46 @@ fn console_connected_carries_processed_close_gen() {
         })
         .collect();
     assert_eq!(gens, vec![0, 1]);
+}
+
+#[test]
+fn c6_x11_no_holder_batches_and_holder_transition_preserves_order() {
+    let t = HubHarness::pty("COM0");
+    let c = t.adopt_pty_with(FakeIo::unbounded());
+    t.fake.set_held(Some(Default::default()));
+    t.settle();
+    t.advance(Duration::from_secs(4)); // 超過既有 grace；Display 清空時點不改。
+    t.settle();
+    let before = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"first")); assert!(t.reader_push(b"last"));
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before, "X11：無 holder 不逐塊喚醒");
+    // 不靠後續 RX：50 ms 的期限本身足以送出最後一段。
+    t.clock.advance_now(Duration::from_millis(50));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    assert_eq!(c.written(), b"firstlast");
+    // 掃描未知保守視為有人；下一個 50 ms 內切回逐塊。
+    t.fake.set_held(None);
+    t.clock.advance_now(Duration::from_millis(50));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    let before = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"open"));
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before + 1);
+    t.settle(); assert_eq!(c.written(), b"firstlastopen");
+}
+
+#[test]
+fn c6_x11_grace_control_and_close_keep_existing_rules() {
+    let t = HubHarness::pty("COM0");
+    t.fake.set_held(Some(Default::default()));
+    let c = t.adopt_pty_with(FakeIo::unbounded()); t.settle();
+    let before = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"grace"));
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before + 1, "X11：grace 內立即喚醒");
+    t.settle(); t.advance(Duration::from_secs(4)); t.settle();
+    assert!(t.reader_push(b"pending"));
+    t.hub.out(c.client_id(), OutItem::Control(b"control".to_vec()));
+    t.settle();
+    assert_eq!(c.written(), b"gracecontrolpending", "X11：維持既有 cmd 先於 RX 的順序");
+    assert!(t.reader_push(b"discard")); t.hub.close_all(); t.settle();
+    assert_eq!(c.written(), b"gracecontrolpending", "X11：close-all 依既有規則丟棄");
 }

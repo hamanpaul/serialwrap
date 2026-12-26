@@ -2280,16 +2280,51 @@ mod c6_health_cost {
         fs.set_dir_writable(Path::new("/c6"), true); append(&w);
         assert!(!sink.current()); assert!(w.health().healthy);
     }
-    /// X2：預算與相容性分開判定；沒有擁有者新裁決時超額必須保持紅燈。
+    /// X8：正常 RX 只查兩條路徑；到期、缺檔當筆恢復完整檢查。
     #[test]
     fn x2_append_file_status_query_budget() {
         let fs = FakeWalFs::new();
+        let clock = FakeClock::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), clock.clone());
+        append(&w); fs.take_query_counts(); append(&w);
+        let queries = fs.take_query_counts();
+        assert_eq!(queries, [2, 0, 0, 0, 0], "X8：正常 RX 只查兩個路徑");
+        clock.advance_now(std::time::Duration::from_millis(50)); append(&w);
+        let queries = fs.take_query_counts();
+        assert!(queries.iter().sum::<u64>() > 2, "X8：50 ms 到期當筆完整檢查 {queries:?}");
+        fs.external_unlink(Path::new("/c6/raw.wal.ndjson")); append(&w);
+        let queries = fs.take_query_counts();
+        assert!(queries.iter().sum::<u64>() > 2, "X8：缺檔當筆完整檢查");
+        let bytes = fs.contents(Path::new("/c6/raw.wal.ndjson")).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("WAL_RECREATED_AFTER_EXTERNAL_UNLINK"));
+    }
+    #[test]
+    fn x9_non_rx_and_health_remain_immediate() {
+        let fs = FakeWalFs::new();
         let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());
         append(&w);
-        fs.take_query_counts();
+        let sink = WalHealthFanout::new(); w.set_health_sink(sink.clone());
+        for dir in ["TX", "META"] {
+            fs.set_dir_writable(Path::new("/c6"), false); fs.take_query_counts();
+            assert!(w.append(WalAppendReq { com: "COM0", dir, source: "agent", payload: b"x",
+                cmd_id: None, loss_flag: false, meta: None }).ok);
+            assert!(fs.take_query_counts().iter().sum::<u64>() > 2, "X9：非 RX 每筆完整檢查");
+            assert!(sink.current(), "X9：TX/META 健康狀態即時");
+            fs.set_dir_writable(Path::new("/c6"), true); append(&w);
+            assert!(!sink.current(), "X8：不健康時即使 RX 也完整檢查");
+        }
+    }
+    #[test]
+    fn x10_rx_permission_notification_within_50ms() {
+        let fs = FakeWalFs::new(); let clock = FakeClock::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), clock.clone());
+        append(&w); let sink = WalHealthFanout::new(); w.set_health_sink(sink.clone());
+        fs.set_dir_writable(Path::new("/c6"), false);
         append(&w);
-        let queries = fs.take_query_counts();
-        assert!(queries.iter().sum::<u64>() <= 2, "X2：每筆最多兩次檔案狀態查詢，實際 {queries:?}");
+        assert!(!sink.current(), "X10：RX 完整檢查尚未到期");
+        assert!(!w.health().healthy, "X9：health 查詢仍即時");
+        clock.advance_now(std::time::Duration::from_millis(50)); append(&w);
+        assert!(sink.current(), "X10：最晚 50 ms 的 RX 當筆通知");
     }
     #[test]
     fn x2_next_append_recreates_unlink_and_measures_queries() {

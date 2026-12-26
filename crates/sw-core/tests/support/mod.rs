@@ -2045,6 +2045,11 @@ impl ActorRig {
             sw_core::capture::BackgroundIndex::new(), u64::MAX, FakeClock::at(0, 0), native_dir)
     }
 
+    pub fn c6_fail_wal_write(&self) {
+        self.wfs.fail_next_writes(std::path::Path::new("/fake/wal/raw.wal.ndjson"), 1,
+            sw_pal::PalError::plain(sw_pal::PalErrorKind::Io, "C6 注入 WAL 寫入失敗"));
+    }
+
     /// C6：不發 RPC、不掃檔，只讀計數；呼叫端先等正式路徑靜止。
     pub fn c6_counts(&self) -> ([u64; 5], u64, u64) {
         (self.wfs.take_query_counts(), self.wal.current_seq(),
