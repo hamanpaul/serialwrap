@@ -1274,3 +1274,28 @@ targets:
 - 再次引入 tmux / pane marker
 - 允許 broker 外部直接寫 `/dev/ttyUSB*`
 - 將 raw WAL 降格為非權威資料
+
+
+## 停止診斷與復原（issue 228）
+
+### RX STALL 與停止卡住的界線
+
+`TRANSPORT_STALL` 是確認 TX 後沒有 RX 的疑似傳輸異常；靜默的 DUT 也可能符合條件，不能單憑此判定 USB/IP 或核心故障。先核對 session、裝置身分、供電與線路，透過 broker console 觀察；確定無人使用且需要重置時才依前述 `device usb-reset` 程序操作。重置後須確認同一 by-id 已重新列舉、session 與 `last_error` 恢復，不能把「完成重置」當成「已恢復」。
+
+停止卡住則指停止要求後行程仍未結束。WSL2 的 USB/IP 異常可能在 `exit_group` 關閉 tty 時卡於 `usb_kill_urb` 等核心等待。D 代表不可中斷等待，不單獨證明 USB 根因；等待解除前再送 SIGKILL 無效。0.5.x 已在既有五秒停止預算內明確關閉每個 UART，逾時列出未收斂 session 並以 1 結束；核心 close 或最終退出仍可能卡住，userspace 無法根治。
+
+### 唯讀診斷與限制
+
+Rust CLI 在 systemd `service stop`／`restart` 失敗及其 `daemon stop` 轉送路徑、既有 Windows 停止等待逾時、on-demand restart 的既有退出等待逾時，附加選填 `stop_diagnostics` 陣列。每項含 `pid`、`status`（`observed`／`stopped`／`unavailable`）、`state`、`wchan`、`sigkill_sent`、`unavailable` 原因及 `message`。未知值為 null，不猜測。讀 `/proc/<pid>/status` 與 `wchan`，結尾再確認 status；途中消失或 Z／X 視為已停止。這是診斷快照，原失敗回應與結束碼仍保留，不把監管停止失敗改成成功。
+
+`sigkill_sent=true` 僅表示 SigPnd 或 ShdPnd 存在 SIGKILL 位元；否則為 null（未知），不是 false。沒有讀取 journal、沒有永久訊號歷史，也不因 unit 設有 SendSIGKILL 就推定實際已送出。wchan 為 0、權限不足、proc 不可用及原生 Windows 均明確降級；不增加依賴、重試、等待或 kill。停止前只讀 proc 命令列，擷取 endpoint 相符的 PID，避免退出中 cmdline 清空而遺失身分；停止後才讀狀態診斷。不另查 systemd MainPID、不增加命令逾時；無法正向辨識目標 PID（含沒有明示 socket 的命令列）時回 unavailable，不拿其他 daemon 猜測。
+
+`doctor` 的 `single_daemon` 將 D 且 pending SIGKILL 的殘留獨立列出，不將它算入一般多開。退出中的 Rust daemon 即使 cmdline 已清空，comm 仍為 serialwrapd 時也能辨識。只有 D、沒有 pending SIGKILL 不足以宣稱停不掉；名稱已不可辨識的舊 Python 行程可能無法發現。on-demand `daemon stop` 沿用 Python 基線，只回停止 RPC、不等待 PID 消失，故無新增退出診斷時點。
+
+### 復原步驟與尚未實測項目
+
+1. 保存診斷中的 PID、state、wchan 與 SIGKILL 證據，確認是 RX STALL 還是停止卡住。不要反覆 kill、另起 daemon 或讓外部工具直接開啟 UART。
+2. 若確認為 WSL USB/IP 異常，由 Windows 擁有者確認正確 BUSID 與裝置，再執行 `usbipd detach --busid <BUSID>`；確認 Windows 裝置重新列舉，對已正確 bind 的裝置執行 `usbipd attach --wsl --busid <BUSID>`。回 WSL 確認相同裝置的 by-id／by-path、殘留 PID 是否已退出及 session 狀態；重新列舉不保證核心等待一定解除。只有確認舊行程退出後才依原監管模式重啟服務。
+3. 若仍無法退出，保存所有 WSL 工作後由 Windows 執行 `wsl --shutdown`。它會關掉所有 WSL 發行版及其中的行程，影響其他專案與服務；恢復 WSL 後重新 attach USB、核對裝置與服務，不保證每種 USB/IP／驅動異常皆可由此修復。
+
+本項只以假 proc 與假監管器測試 D／Z／R、消失及權限錯誤。真正 USB/IP 異常不在測試範圍；detach／attach、實體重新列舉、wsl shutdown 及原生 Windows 均未實測，維持 BLOCKED-OWNER，不能將交叉編譯當成硬體復原證據。
