@@ -3046,9 +3046,55 @@ fn bind_delivery_failure_registers_current_obligation_and_success_cancels_it() {
         }
     }
 }
+
+// 通知失敗也要先解除等待，再由呼叫端回報；錯誤不得使假時鐘永久停住。
+fn settle_bind_wait_notification(
+    shared: &Shared,
+    elapsed: &AtomicU64,
+    notified: Result<(), crossbeam_channel::RecvTimeoutError>,
+) -> Result<(), crossbeam_channel::RecvTimeoutError> {
+    if notified.is_err() {
+        let _inner = lock(&shared.inner);
+        elapsed.store(ATTACH_OP_WAIT.as_nanos() as u64 + 1, Ordering::SeqCst);
+        shared.cv.notify_all();
+    }
+    notified
+}
+
+#[test]
+fn bind_wait_notification_failure_advances_clock_and_wakes_before_returning_error() {
+    use crossbeam_channel::RecvTimeoutError::{Disconnected, Timeout};
+    for failure in [Timeout, Disconnected] {
+        let m = rig();
+        let shared = &m.mgr.shared;
+        let elapsed = AtomicU64::new(0);
+        let (waiting, entered) = crossbeam_channel::bounded(1);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let inner = lock(&shared.inner);
+                waiting.send(()).unwrap();
+                let (_inner, timed) = shared
+                    .cv
+                    .wait_timeout_while(inner, WAIT, |_| elapsed.load(Ordering::SeqCst) == 0)
+                    .unwrap();
+                !timed.timed_out()
+            });
+            let entered = entered.recv_timeout(WAIT);
+            // 即使測試自己的同步失敗，仍先收尾，最後才斷言。
+            let result = settle_bind_wait_notification(shared, &elapsed, Err(failure));
+            let advanced = elapsed.load(Ordering::SeqCst);
+            let woke = waiter.join().unwrap();
+            assert_eq!(entered, Ok(()));
+            assert_eq!(result, Err(failure));
+            assert!(advanced > ATTACH_OP_WAIT.as_nanos() as u64);
+            assert!(woke, "錯誤回報前必須通知等候端退出");
+        });
+    }
+}
+
 #[test]
 fn bind_wait_uses_controlled_completion_or_deadline_and_preserves_cancelled_operation() {
-    for timeout in [false, true] {
+    for (timeout, notification_failed) in [(false, false), (true, false), (false, true)] {
         let m = rig();
         let shared = &m.mgr.shared;
         let base = Instant::now();
@@ -3061,9 +3107,10 @@ fn bind_wait_uses_controlled_completion_or_deadline_and_preserves_cancelled_oper
         lock(&shared.inner).inflight.insert(BY.into(), op.clone());
         let before = m.load_state_now();
         let (waiting, entered) = crossbeam_channel::bounded(1);
+        let hook_elapsed = elapsed.clone();
         *lock(&shared.bind_pre_wait_hook) = Some(Box::new(move || {
             if timeout {
-                elapsed.store(ATTACH_OP_WAIT.as_nanos() as u64 + 1, Ordering::SeqCst);
+                hook_elapsed.store(ATTACH_OP_WAIT.as_nanos() as u64 + 1, Ordering::SeqCst);
             } else {
                 waiting.send(()).unwrap();
             }
@@ -3071,12 +3118,20 @@ fn bind_wait_uses_controlled_completion_or_deadline_and_preserves_cancelled_oper
         let result = std::thread::scope(|scope| {
             let finisher = (!timeout).then(|| {
                 scope.spawn(|| {
-                    entered.recv_timeout(WAIT).expect("等待 bind 取消通知逾時");
+                    let notified = entered.recv_timeout(WAIT);
+                    // 已抵達等待點後注入通知失敗，驗證真正的 bind 與 finisher 都可退出。
+                    let notified = if notification_failed {
+                        notified.and(Err(crossbeam_channel::RecvTimeoutError::Timeout))
+                    } else {
+                        notified
+                    };
+                    settle_bind_wait_notification(shared, &elapsed, notified)?;
                     let mut inner = lock(&shared.inner);
                     let done = inner.inflight.remove(BY).expect("保留至等待開始才收尾");
                     assert!(done.cancelled.load(Ordering::SeqCst));
                     drop(inner);
                     shared.cv.notify_all();
+                    Ok::<(), crossbeam_channel::RecvTimeoutError>(())
                 })
             });
             let result = m
@@ -3084,7 +3139,12 @@ fn bind_wait_uses_controlled_completion_or_deadline_and_preserves_cancelled_oper
                 .bind_with("COM0", "offline-after-wait", &mut None)
                 .unwrap();
             if let Some(finisher) = finisher {
-                finisher.join().unwrap();
+                let finished = finisher.join().unwrap();
+                if notification_failed {
+                    assert_eq!(finished, Err(crossbeam_channel::RecvTimeoutError::Timeout));
+                } else {
+                    finished.expect("等待 bind 取消通知失敗（已解除等待）");
+                }
             }
             result
         });
@@ -3092,7 +3152,7 @@ fn bind_wait_uses_controlled_completion_or_deadline_and_preserves_cancelled_oper
         let Some(PyValue::Dict(session)) = result.get("session") else {
             panic!("等待結果必須帶 session")
         };
-        if timeout {
+        if timeout || notification_failed {
             assert_eq!(result.get("ok"), Some(&PyValue::Bool(false)));
             assert_eq!(
                 result.get("error_code"),

@@ -864,12 +864,51 @@ fn stop_without_worker_revokes_only_its_pending_self_test_probe() {
 
 #[test]
 fn drain_data_barrier_acknowledges_after_detaching_capture() {
+    use crate::capture::{LogFile, LogFs, StdLogFs};
+
+    struct ObservedFile {
+        file: Box<dyn LogFile>,
+        reply: crossbeam_channel::Receiver<()>,
+        dropped: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+    impl LogFile for ObservedFile {
+        fn append_flush(&mut self, data: &[u8]) -> std::io::Result<()> {
+            self.file.append_flush(data)
+        }
+    }
+    impl Drop for ObservedFile {
+        fn drop(&mut self) {
+            self.dropped.lock().unwrap().push(self.reply.is_empty());
+        }
+    }
+    struct ObservedFs {
+        reply: crossbeam_channel::Receiver<()>,
+        dropped: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+    impl LogFs for ObservedFs {
+        fn makedirs(&self, dir: &str) -> std::io::Result<()> {
+            StdLogFs.makedirs(dir)
+        }
+        fn open_append(&self, path: &str) -> std::io::Result<Box<dyn LogFile>> {
+            Ok(Box::new(ObservedFile {
+                file: StdLogFs.open_append(path)?,
+                reply: self.reply.clone(),
+                dropped: self.dropped.clone(),
+            }))
+        }
+    }
+
     let mut h = CoreHarness::new(SHELL_PROFILE);
     let tmp = tempfile::tempdir().unwrap();
+    let (reply, received) = bounded(1);
+    let dropped = Arc::new(std::sync::Mutex::new(Vec::new()));
     h.core.set_capture_env(crate::capture::CaptureEnv {
+        fs: Arc::new(ObservedFs {
+            reply: received.clone(),
+            dropped: dropped.clone(),
+        }),
         default_log_dir: Some(tmp.path().to_string_lossy().into_owned()),
         clock: Some(h.clock.clone()),
-        ..crate::capture::CaptureEnv::default()
     });
     h.to_ready();
     let start = h.core.log_start(0).unwrap();
@@ -879,7 +918,7 @@ fn drain_data_barrier_acknowledges_after_detaching_capture() {
     // RX reader 的 capture 寫入與 data lane 分離，使用同一 observer 驗證停止邊界。
     h.core.capture_observer.write_rx(b"before\n");
     assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
-    let (reply, received) = bounded(1);
+    assert!(dropped.lock().unwrap().is_empty());
     h.core.dispatch_event(
         MailboxItem::Control(ControlEvent::DrainDataBarrier {
             reply,
@@ -890,7 +929,10 @@ fn drain_data_barrier_acknowledges_after_detaching_capture() {
         10,
         false,
     );
+    // 在解除當下觀察通道，不依賴 dispatch 返回後的執行緒排程。
+    assert_eq!(*dropped.lock().unwrap(), vec![true]);
     assert_eq!(received.try_recv(), Ok(()));
+    assert!(received.is_empty());
     assert_eq!(h.core.now_cache, 10);
     assert!(h.core.log_capture.is_none());
     h.rx(b"after\n");
@@ -1071,8 +1113,8 @@ fn reprobe_exception_restarts_second_waiter_and_replaced_run_is_untouched() {
     h.core.state = SessionState::Attached;
     h.core.generations.conn_epoch = Some(7);
     h.core.last_error = Some("preserved".into());
-    let (a, _) = bounded(1);
-    let (b, _) = bounded(1);
+    let (a, a_received) = bounded(1);
+    let (b, b_received) = bounded(1);
     h.core.login_run = Some(LoginRun {
         epoch: 7,
         fsm_gen: 3,
@@ -1093,20 +1135,42 @@ fn reprobe_exception_restarts_second_waiter_and_replaced_run_is_untouched() {
         },
         10,
     );
-    assert_eq!(reply_result(effects).unwrap_err().message, "probe refused");
+    let mut starts = Vec::new();
+    for effect in effects {
+        match effect {
+            Effect::Reply(reply, result) => reply.try_send(result).unwrap(),
+            Effect::StartLogin { epoch, fsm_gen, .. } => starts.push((epoch, fsm_gen)),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        a_received.try_recv().unwrap().unwrap_err().message,
+        "probe refused"
+    );
+    assert!(b_received.is_empty(), "第二位等待者必須等新一輪探測");
+    assert_eq!(starts.len(), 1, "必須恰好派送一筆新的登入工作");
+    let (epoch, generation) = starts[0];
+    assert_ne!((epoch, generation), (7, 3));
     let run = h.core.login_run.as_ref().expect("其餘等待者重新探測");
     assert_eq!(run.waiters.len(), 1);
-    let generation = run.fsm_gen;
+    assert_eq!((epoch, generation), (run.epoch, run.fsm_gen));
     assert_eq!(h.core.state, SessionState::Attached);
     assert_eq!(h.core.last_error.as_deref(), Some("preserved"));
-    let result = reply_result(h.core.login_finished(
-        7,
+    let completed = h.core.login_finished(
+        epoch,
         generation,
         crate::login_fsm::LoginOutcome::Ready,
         11,
-    ))
-    .unwrap();
+    );
+    for effect in completed {
+        if let Effect::Reply(reply, result) = effect {
+            reply.try_send(result).unwrap();
+        }
+    }
+    let result = b_received.try_recv().unwrap().unwrap();
     assert_eq!(result["ok"], PyValue::Bool(true));
+    assert!(a_received.is_empty(), "第一位等待者不可再收到成功");
+    assert!(b_received.is_empty(), "第二位等待者只能收到一次成功");
     assert!(h.core.login_run.is_none());
     assert_eq!(h.core.state, SessionState::Ready);
     assert!(h.fake_device.take_tx().is_empty());
