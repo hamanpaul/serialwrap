@@ -1832,6 +1832,78 @@ entries:
     - cargo:sw-pal::wal_fs_private::v3_symlink_file_is_rejected
     - cargo:sw-pal::wal_fs_private::v3_symlinked_directory_still_works
     owner_phase: P7
+  bc:BC-50:
+    nodeids:
+    - cargo:sw-cli::mgmt_update::bc50_update_new_daemon_stale_released_session_reverts
+    - cargo:sw-cli::mgmt_update::bc50_update_safety_stale_idle_session_refuses
+    - cargo:sw-cli::support_selftest::bc50_session_list_json_preserves_stale_rows
+    - cargo:sw-core::v053_session_list::bc50_checked_snapshot_still_fails_closed
+    - cargo:sw-core::v053_session_list::bc50_default_three_seconds_shared_by_two_paused_actors_with_fake_clock
+    - cargo:sw-core::v053_session_list::bc50_one_unresponsive_keeps_sorted_rows_and_healthy_content
+    - cargo:sw-core::v053_session_list::bc50_rematerialize_keeps_registered_identity_and_order
+    - cargo:sw-core::v053_session_list::bc50_slow_console_scan_does_not_mark_healthy_actors_unresponsive
+    - cargo:sw-core::v053_session_list::bc50_stale_attached_session_is_not_a_flash_candidate
+    - cargo:sw-core::v053_session_list::bc50_stale_busy_session_preserves_nondefault_values_without_invented_telemetry
+    - cargo:sw-core::v053_session_list::bc50_stale_released_preserves_matching_manager_record
+    - cargo:sw-core::v053_session_list::bc50_stopped_actors_do_not_remove_registered_rows
+    - cargo:sw-core::v053_session_list::bc50_two_unresponsive_share_one_deadline
+    - cargo:sw-daemon::dispatch::bc50_list_and_health_keep_unresponsive_session
+    - cargo:sw-daemon::dispatch::bc50_result_tail_skips_unresponsive_nonowner
+    - cargo:sw-daemon::i435_released_alias_startup::bc50_persisted_release_types_match_stale_after_startup
+    - cargo:sw-daemon::i435_released_alias_startup::bc50_stale_release_rejects_different_or_ambiguous_snapshot
+    - cargo:sw-daemon::v053_list_clients::bc50_default_cli_and_posix_router_receive_list_with_unresponsive_com0
+    owner_phase: P7
+  bc:BC-51:
+    nodeids:
+    - cargo:sw-cli::mgmt_daemon::start_not_ready_posix_15_attempts
+    - cargo:sw-cli::mgmt_daemon::start_not_ready_windows_50_attempts
+    - cargo:sw-cli::startup_c8::y1_child_exiting_during_health_is_never_ready
+    - cargo:sw-cli::startup_c8::y1_exited_child_wins_over_successful_health
+    - cargo:sw-cli::startup_c8::y1_frozen_start_nodes_remain_collectable
+    - cargo:sw-cli::startup_c8::y1_ready_at_twenty_ms_is_observed_at_thirty_five_ms
+    - cargo:sw-cli::startup_c8::y1_spawn_immediately_checks_and_uses_exponential_polling
+    - cargo:sw-cli::startup_c8::y1_update_child_exiting_during_health_rolls_back
+    - cargo:sw-cli::startup_c8::y2_setup_reads_each_unchanged_binary_once_at_each_location
+    - cargo:sw-cli::startup_c8::y2_y5_windows_setup_verifies_source_and_copied_binaries_once
+    - cargo:sw-cli::startup_c8::y2_y6_recovery_hashes_unchanged_config_snapshot_once
+    - cargo:sw-cli::startup_c8::y3_doctor_health_uses_two_seconds_without_starting_daemon
+    - cargo:sw-cli::startup_c8::y4_y6_setup_keeps_durable_journal_and_crash_recovery
+    - cargo:sw-cli::startup_c8::y5_windows_uses_same_backoff_and_ten_second_deadline
+    - cargo:sw-cli::sw_cli::file_digest::tests::y2_all_six_key_fields_invalidate_and_commands_do_not_share
+    - cargo:sw-cli::sw_cli::file_digest::tests::y2_digest_only_entries_retain_no_payload
+    - cargo:sw-cli::sw_cli::file_digest::tests::y2_path_swap_back_does_not_poison_later_digest
+    - cargo:sw-cli::sw_cli::file_digest::tests::y2_read_mutation_missing_identity_and_failures_never_cache
+    - cargo:sw-cli::sw_cli::file_digest::tests::y2_y5_component_reuses_bytes_and_invalidates_each_input
+    - cargo:sw-pal::sw_pal::fs_ops::digest_handle_tests::y2_handle_for_b_cannot_be_cached_under_path_a
+    - cargo:sw-pal::sw_pal::fs_ops::digest_handle_tests::y2_path_swapped_to_fifo_never_blocks_recheck
+    owner_phase: P7
+  bc:BC-52:
+    nodeids:
+    - cargo:sw-cli::stop_diagnostics::w1_service_and_routed_daemon_stop_report_d_state
+    - cargo:sw-cli::stop_diagnostics::w1_unit_diagnostic_ignores_explicit_socket_of_other_daemon
+    - cargo:sw-cli::stop_diagnostics::w1_w3_fake_proc_uid_is_independent_of_host
+    - cargo:sw-cli::stop_diagnostics::w1_w3_reused_pid_is_stopped_and_unverifiable_identity_is_unknown
+    - cargo:sw-cli::stop_diagnostics::w1_w4_installed_unit_without_socket_still_has_diagnostics
+    - cargo:sw-cli::stop_diagnostics::w1_w4_system_unit_accepts_only_slice_ancestors
+    - cargo:sw-cli::stop_diagnostics::w2_doctor_d_without_pending_kill_and_zombie_are_not_stuck
+    - cargo:sw-cli::stop_diagnostics::w2_doctor_reports_kill_pending_d_separately_from_multi_open
+    - cargo:sw-cli::stop_diagnostics::w3_failed_stop_with_unknown_pid_explicitly_degrades
+    - cargo:sw-cli::stop_diagnostics::w3_missing_wchan_with_live_status_is_not_stopped
+    - cargo:sw-cli::stop_diagnostics::w3_unproven_unit_or_scope_degrades_without_socket_fallback
+    - cargo:sw-cli::stop_diagnostics::w3_zombie_and_vanished_are_stopped_and_unreadable_is_unknown
+    - cargo:sw-cli::stop_diagnostics::w4_diagnostics_preserve_stop_result_clock_and_actions
+    - cargo:sw-cli::stop_diagnostics::w4_failed_stop_does_not_add_systemctl_query_or_timeout
+    - cargo:sw-cli::stop_diagnostics::w4_success_has_no_diagnostic_or_extra_stop
+    - cargo:sw-cli::stop_diagnostics::w5_recovery_documents_separate_stall_from_stuck_stop
+    - cargo:sw-pal::sw_pal::proc_scan::stop_probe::tests::w1_identity_unchanged_retains_full_diagnostic
+    - cargo:sw-pal::sw_pal::proc_scan::stop_probe::tests::w1_w3_final_stat_dead_state_in_same_generation_is_stopped
+    - cargo:sw-pal::sw_pal::proc_scan::stop_probe::tests::w1_w3_identity_change_before_or_during_snapshot_is_stopped
+    - cargo:sw-pal::sw_pal::proc_scan::stop_probe::tests::w1_w3_partial_wchan_and_no_pending_are_explicit
+    - cargo:sw-pal::sw_pal::proc_scan::stop_probe::tests::w3_default_windows_probe_is_unavailable
+    - cargo:sw-pal::sw_pal::proc_scan::stop_probe::tests::w3_disappearance_during_each_read_is_stopped
+    - cargo:sw-pal::sw_pal::proc_scan::stop_probe::tests::w3_identity_missing_or_unreadable_never_reports_new_process
+    - cargo:sw-pal::sw_pal::proc_scan::stop_probe::tests::w3_permission_denied_is_not_stopped
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -4667,6 +4739,9 @@ l1_only_approvals:
   "bc:BC-47": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-47 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-48": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-48 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-49": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-49 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-50": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-50 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-51": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-51 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-52": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-52 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
