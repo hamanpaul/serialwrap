@@ -1034,6 +1034,8 @@ endpoint 解析失敗與崩潰仍回 1。**attach 回 `ok:true` 的情形**：�
 
 > **`command.submit` 入列前拒絕附 `session`（Rust 0.5.0 起，BC-44；Python 0.4.x 沒有）**：請求通過 RPC 層的輸入驗證、但在命令佇列入列前被拒時（`CMD_TOO_LONG`、`CMD_CONTAINS_NEWLINE`、`SESSION_QUEUE_FULL`，以及正常運作到不了的「佇列未註冊」`SESSION_NOT_READY`），Rust 回應另附 `session`（當下快照）；`error_code`、`hint`、CLI 結束碼與 Python 相同（`max_console_line_chars` 造成的 `CMD_TOO_LONG` 本身是 Rust-only，見 BC-10）。依 session 狀態與 quiet 閘門的拒絕，兩版本來就附 `session`。RPC 層驗證失敗（`INVALID_COMPLETION_REGEX`、`SOURCE_RESERVED`、`INVALID_EXPECT_REBOOT`、`EXPECT_REBOOT_MODE_UNSUPPORTED`、`INVALID_ARGS`、`SESSION_NOT_FOUND`）與停機交接凍結（`FLUSHED_BY_SHUTDOWN`，`reason=handoff_frozen`）兩版都不附。
 
+整數參數的範圍（Rust daemon）：介於 −2¹²⁷ 與 2¹²⁷−1 之間；超出時回 `EXCEPTION`，訊息為 `int too large to convert`，不截斷也不改成浮點數。Python 0.4.x 沒有這個上限。
+
 ## 12. `minicom_router.sh` 行為
 
 1. 確認 daemon 存活，必要時自動啟動

@@ -209,6 +209,9 @@ for value in [True, False, None, 0, 1, -1, 1.25, [], [1], {}, {"a": 1}, "", "１
         except (ValueError, TypeError, OverflowError) as error:
             result = str(error)
             op += "_error"
+        if op == "rpc_int" and not -(1 << 127) <= result < 1 << 127:
+            # 唯一不照 Python 的列：Rust 的 RPC 整數參數上限為 128 位元，超出時回錯誤（docs/serialwrap-spec.md 11.2）。
+            op, result = "rpc_int_limit", "int too large to convert"
         add(op, json.dumps(value), result)
 
 for text in ['"\u0000\u0001\b\f\n\r\t\\\"中😀"', '"\\ud800"', "1.e2", "1e+", "1e-", "-", "01", "[1,]", '{"a":}', '{"a" 1}', '"\\x00"', '"\\uZZZZ"', "true false", "[-NaN]", "[Infinity,-Infinity,NaN]", "1e-999", "1e999"]:
