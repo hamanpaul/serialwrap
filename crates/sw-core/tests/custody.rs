@@ -1816,6 +1816,22 @@ struct ActorHold {
     query: std::thread::JoinHandle<()>,
 }
 
+/// 等佇列長度降到 0。實時安全網自長度最後一次變動起算 [`RIG_WAIT`]（長度只會減少，不需要總上限）：
+/// 注入延遲下 actor 逐筆處理積壓時每少一筆就是進展，只有完全沒有進展才算卡住。
+fn wait_lanes_drained(what: &str, len: impl Fn() -> usize) {
+    let mut last = len();
+    let mut deadline = Instant::now() + RIG_WAIT;
+    while last != 0 {
+        std::thread::sleep(Duration::from_millis(2));
+        let now = len();
+        if now != last {
+            last = now;
+            deadline = Instant::now() + RIG_WAIT;
+        }
+        assert!(Instant::now() < deadline, "{what}：{RIG_WAIT:?} 內沒有進展，剩 {now} 筆");
+    }
+}
+
 /// H-actor-hold：令 `sid` 的 actor 停在一筆無關的查詢 Request（之後排入的 DeviceOnline 不會被取出）；再以完整 sid
 /// 取得 control sender 灌滿 lane（H-deliver-fail），使之後的 DeviceOnline 入列逾時、送達者的 `try_send` 回 Full。
 fn hold_actor_and_fill_control(
@@ -3092,7 +3108,10 @@ fn test_dr1_d_release_not_enqueued_keeps_ledger_then_next_release_completes() {
 
     hold.resume.send(()).expect("放行 actor");
     hold.query.join().expect("查詢執行緒不應 panic");
-    // 同一 control lane 的同步查詢排在灌入事件之後；回覆時兩條 lane 均已排空，才開始量下一個 release。
+    // 灌入的事件逐筆處理：注入延遲下要很久，不能用固定時間的同步查詢等它（查詢逾時 5 秒）。先等兩條 lane 自己排空
+    // （長度有變動即進展），再用同一 control lane 的同步查詢作屏障；回覆時兩條 lane 均已排空，才開始量下一個 release。
+    let control = m.mgr.actor_control_for_test(&full_sid).expect("control lane");
+    wait_lanes_drained("actor 排空滿載事件", || control.len() + safety.len());
     m.mgr.session_queue_lens(&full_sid).expect("actor 已排空滿載事件");
     assert!(safety.is_empty(), "下一個 release 前 safety lane 已排空");
     let released = m

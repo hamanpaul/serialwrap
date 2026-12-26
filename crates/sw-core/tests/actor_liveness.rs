@@ -39,6 +39,14 @@ fn key(rig: &ActorRig, b: u8) {
 
 #[test]
 fn blocked_uart_does_not_freeze_actor() {
+    // 規則甲：本測試量的是 UART 寫入卡住時 actor 仍在 50 ms 內回應 get_state（門檻不改）；actor 每筆處理前延遲 N ms，
+    // 回應時間必然超過門檻。
+    if sw_pal::fakes::settle::not_applicable_under_injection(
+        &[sw_pal::fakes::settle::DelayPoint::Actor],
+        "量的是 UART 寫入卡住時 get_state 在 50 ms 內回應；actor 每筆都被延遲",
+    ) {
+        return;
+    }
     let rig = ready_with_owner();
     rig.dev.script_write(vec![FakeWriteStep::BlockForever]);
     for i in 0..100u8 {

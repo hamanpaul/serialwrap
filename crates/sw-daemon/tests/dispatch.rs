@@ -13815,6 +13815,9 @@ fn wp510r_i21_rpc_own_custody_terminal_full_poll_completes_release() {
     assert_eq!(r.mgr.terminal_for_test(record.token).unwrap().handle, sw_core::custody::TerminalHandle::Closed);
     actor_go.send(()).unwrap();
     query.join().unwrap().unwrap();
+    // 灌滿的 control lane 由 actor 逐筆處理：注入延遲下要很久，而 `custody_awaits_for_test` 是排在積壓之後的 actor 查詢
+    // （逾時 5 秒就回空清單，不代表等待已補收）。先等 lane 自己排空（長度有變動即進展），再讀取。
+    support::wait_len_drained("COM1 actor 排空 control lane", || control.len());
     bind_go.send(()).unwrap();
     assert_eq!(bind.join().unwrap().get("ok"), Some(&PyValue::Bool(true)));
     assert_eq!(r.mgr.custody_awaits_for_test(&sid), vec![record.token], "補收前保留自身等待");
@@ -13894,7 +13897,8 @@ fn wp510r_i23_rpc_offline_invalid_retire_terminal_full_poll_completes_attach() {
     ));
     dev.pause_next_close();
     retire_go.send(()).unwrap();
-    actor_paused.recv_timeout(Duration::from_secs(5)).expect("退休驗證失敗後 actor 暫停");
+    // 退休驗證失敗後 actor 要先逐筆處理灌滿的 control lane，才會取到暫停的查詢；等到這個事件，不用固定 5 秒。
+    support::recv_while_progress("退休驗證失敗後 actor 暫停", &actor_paused, || control.len());
     assert!(dev.wait_paused(Duration::from_secs(5)), "retire-invalid closer 已啟動");
     let closing = r.mgr.custody_for_test(WP510_PLACEHOLDER_BY_ID).unwrap();
     assert_eq!(closing.token, record.token);
@@ -13909,6 +13913,8 @@ fn wp510r_i23_rpc_offline_invalid_retire_terminal_full_poll_completes_attach() {
     actor_go.send(()).unwrap();
     query.join().unwrap().unwrap();
     watcher.join().unwrap();
+    // `custody_awaits_for_test` 是排在 control 積壓之後的 actor 查詢（逾時 5 秒就回空清單）；先等 lane 排空再讀取。
+    support::wait_len_drained("佔位 actor 排空 control lane", || control.len());
     assert_eq!(r.mgr.custody_awaits_for_test(WP510_PLACEHOLDER_SID), vec![record.token]);
 
     r.clock.advance(Duration::from_millis(600));

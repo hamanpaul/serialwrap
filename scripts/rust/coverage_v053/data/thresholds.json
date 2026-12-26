@@ -2,12 +2,12 @@
  "schema": 1,
  "baseline": {
   "linux": {
-   "sw-cli": 2875,
-   "sw-core": 2694,
-   "sw-daemon": 366,
-   "sw-pal": 1532,
-   "sw-proto": 973
+   "sw-cli": 2852,
+   "sw-core": 2513,
+   "sw-daemon": 354,
+   "sw-pal": 1529,
+   "sw-proto": 937
   }
  },
- "note": "起始門檻＝2026-12-24 本機 Linux 兩次完整量測（commit bf953f01 與 0c47d576，產品碼相同，--all-features）逐 crate 淨未覆蓋行數的較大值：同一份產品碼兩次量測的時序路徑有十餘行波動，登記較低值會讓程式沒變的 CI 判退步。兩次都因插樁後三項測試紅燈而 run_ok 為假，紅燈測試 panic 後未執行的部分可能少計覆蓋。只能往下調（K4）；union 基準待兩平台都量到後再登記。"
+ "note": "Linux 門檻下調至 2026-12-25 編排者裁決 4 指定之大值（對應 CI coverage.yml run 51724412772，commit 3391ac5a，run_ok=true，--all-features，較起始門檻 973/1532/2875/366/2694 全面往下調）。只能往下調（K4）；union 基準待 sw-daemon::framing Windows 停止路徑產品問題修復並取得兩平台皆 run_ok=true 的 CI run 後再登記。"
 }

@@ -519,6 +519,28 @@ fn wait_controlled_rx(
     });
 }
 
+/// reader 讀到的 bytes 已發布給 actor（reader 沒有在途的讀取）且 actor 已處理完先前入 data lane 的事件。
+/// `wait_controlled_rx` 只保證 reader「讀到」；reader 每筆處理被延遲（注入）時，讀到與發布之間可以相隔很久，
+/// 需要「新 generation 已生效」的測試必須等這一步。
+fn wait_rx_published_and_processed(rig: &WindowRig, label: &str) {
+    let sid = rig.service.mgr.resolve("COM0").expect("COM0 session id");
+    let (rx, _, _, _) = rig
+        .service
+        .mgr
+        .actor_snapshot_for_test(&sid)
+        .expect("COM0 actor RX snapshot");
+    assert!(
+        rx.wait_for_reader_idle_for_test(sw_pal::fakes::settle::SETTLE_HARD_LIMIT),
+        "{label}：reader 的在途讀取未在安全網內發布"
+    );
+    assert!(
+        rig.service
+            .mgr
+            .wait_data_lane_barrier_for_test("COM0", sw_pal::fakes::settle::SETTLE_HARD_LIMIT),
+        "{label}：actor 未在安全網內處理完先前入 data lane 的事件"
+    );
+}
+
 fn wait_event_rule_completed(rig: &WindowRig, rule_id: &str, expected: usize) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -2326,6 +2348,7 @@ fn issue312_f7_overflow_protection_survives_prompt_generation_change() {
         rx_start + prompt.len(),
         "舊 secret TX 在途時 reader 收到新 password generation",
     );
+    wait_rx_published_and_processed(&rig, "舊 secret TX 在途時新 password generation 已生效");
 
     rig.device.release_block();
     wait_tx(
@@ -4201,15 +4224,55 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         .expect("設定隔離 profile 的 password_regex");
 
         let socket = env.socket.clone();
+        let manager_slot: Arc<std::sync::OnceLock<Arc<sw_core::session_manager::SessionManager>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let hook_slot = Arc::clone(&manager_slot);
         let _daemon = std::thread::spawn(move || {
             support::run_with_hooks(
                 vec!["serialwrapd".into()],
                 platform,
-                support::DaemonHooks::default(),
+                support::DaemonHooks {
+                    on_manager: Some(Box::new(move |manager| {
+                        let _ = hook_slot.set(manager);
+                    })),
+                    ..support::DaemonHooks::default()
+                },
             )
         });
         support::wait_socket(&socket, Duration::from_secs(30));
         support::wait_ready(&env, "COM0");
+        // 先等 ConsoleHub 把登入期間累積的 RX 都處理完：這個 PTY console 的 peer 就是本行程自己，hub 只給它約 5 秒
+        // 寬限期；hub 每筆處理被延遲（注入）時，積壓會讓提示字元晚到而 console 先被收掉。
+        let hub = manager_slot
+            .get()
+            .expect("on_manager 已提供 SessionManager")
+            .console_hub_for_test("COM0")
+            .expect("COM0 ConsoleHub");
+        {
+            // 佇列已空之後 hub 再完整跑過兩輪，代表先前入列的項目都已處理（每輪最多處理一個配額，注入延遲下以進展為準）。
+            let stall_limit = Duration::from_secs(30);
+            let mut deadline = Instant::now() + stall_limit;
+            let mut seen = (hub.status.loops.load(Ordering::Acquire), hub.rx.len(), hub.cmd.len());
+            let mut quiet_since: Option<u64> = None;
+            loop {
+                let loops = hub.status.loops.load(Ordering::Acquire);
+                let (rx, cmd) = (hub.rx.len(), hub.cmd.len());
+                if (loops, rx, cmd) != seen {
+                    seen = (loops, rx, cmd);
+                    deadline = Instant::now() + stall_limit;
+                }
+                if rx == 0 && cmd == 0 {
+                    let base = *quiet_since.get_or_insert(loops);
+                    if loops >= base + 2 {
+                        break;
+                    }
+                } else {
+                    quiet_since = None;
+                }
+                assert!(Instant::now() < deadline, "ConsoleHub 積壓 {stall_limit:?} 內沒有進展");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
 
         let attached = support::rpc_value(
             &socket,
@@ -4292,10 +4355,27 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         .stderr(Stdio::from(stderr))
         .spawn()
         .expect("spawn isolated WAL writer process");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    // 實時安全網自 child 最後一次有進展起算（T2）：child 是另一個行程，注入延遲下啟動與 attach 要很久，但 stdout、
+    // stderr 或 WAL 目錄的檔案大小有變動就是仍在進行；固定 5 秒會把「慢」誤判成「卡住」。
+    let child_progress = || -> u64 {
+        let size = |path: &Path| fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let mut total = size(&stdout_path) + size(&stderr_path);
+        if let Ok(entries) = fs::read_dir(&wal_dir) {
+            total += entries.flatten().map(|entry| size(&entry.path())).sum::<u64>();
+        }
+        total
+    };
+    let stall_limit = Duration::from_secs(10);
+    let mut last_progress = child_progress();
+    let mut deadline = std::time::Instant::now() + stall_limit;
     loop {
         if marker.exists() {
             break;
+        }
+        let progress = child_progress();
+        if progress != last_progress {
+            last_progress = progress;
+            deadline = std::time::Instant::now() + stall_limit;
         }
         if let Some(status) = child.try_wait().expect("檢查 child 是否提早結束") {
             panic!(

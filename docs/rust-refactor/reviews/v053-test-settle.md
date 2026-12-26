@@ -246,3 +246,62 @@ issue 351、352、383：
 ### state store 單元測試（真檔案系統替身，實時）（1）
 
 - `crates/sw-core/tests/state_store.rs`：`startup_always_rewrites_state_json`
+
+## 五、整包放慢掃描的後續處理
+
+整套測試以 `SERIALWRAP_TEST_SETTLE_DELAY_MS`（`actor=30`、`hub=100`、`reader=100`、`tx=100`、`matcher=100`）各掃一次，約 3,860 支中 39 支（加上 `shutdown_aborts_long_handler_within_budget` 的單獨回報）在放慢下失敗。本節逐支記錄類別、成因與處理；「修正前」為第一輪起點（`3117e84b`）在同一注入下單獨重跑的結果（掃描當時的紀錄與起點不完全相同，差異見備註）。第一輪已修案例的原注入五次與無注入一次紀錄見 `b-log` 的 `integ/slow2/verify5.log`；甲類不適用與第二輪新修改不可直接套用該紀錄。
+
+### 規則
+
+1. **甲**：測試本來就在量延遲或吞吐，放慢後必然失敗。**不改、不放寬門檻**，改為在測試開頭以 `sw_pal::fakes::settle::not_applicable_under_injection(&[來源…], 理由)` 登記「對這幾個注入來源不適用」。函式只比對呼叫端明列的來源：注入落在其中且非零時印一行 `settle: 略過 <測試>：不適用此來源的注入（…）：<理由>` 並回 `true`（測試隨即 `return`）；沒有注入、或注入其他來源時回 `false`，測試完整執行。沒有全域清單、不使用 `#[ignore]`，未登記的測試與已登記測試的其他來源都不受影響。
+2. **乙**：等待上限固定、或檢查時點太早。改等明確事件，或以「自最後一次進展起算」的安全網（`HubHarness::settle`、`wait_len_drained`、`recv_while_progress` 等）；斷言與門檻不變。
+3. **丙**：放慢後產品給出錯的結果。逐支查證，結論見第六節；產品不在本項修。
+
+### 逐支表
+
+| 測試（檔案） | 注入 | 修正前（起點） | 類別 | 成因與處理 |
+|---|---|---|---|---|
+| `console_keystroke_echo_p99_under_10ms`（`console_echo_latency`） | actor／hub／reader／tx | 紅（p99 100～300 ms） | 甲 | 量按鍵到回顯 p99（10 ms）；登記 actor、reader、tx、hub（matcher 不在路徑上，仍執行） |
+| `console_input_flood_keeps_control_latency`（同檔） | actor | 紅（p99 81 ms） | 甲 | 量洪流下 get_state p99（20 ms）；登記 actor |
+| `console_input_flood_uninstrumented_enforces_ms_threshold`（同檔，整檔 hub=100 掃描才現形） | hub | 紅（`enqueued_bytes=0`） | 甲 | 真實洪流、取樣窗口約 0.1 秒，hub 每筆 100 ms 時洪流來不及過 hub；登記 hub |
+| `console_echo_sample_rejects_local_echo`（同檔） | hub | 紅 | 乙 | 負對照的本地回顯由 hub 寫出，晚於 300 ms 取樣期限才到；改以 `echo_sample_until` 在**同一次取樣**中確實觀察到本地回顯 `z`（`console_seen=true`）並經 actor 屏障確認 UART 無 `z`（`uart_seen=false`）後才拒絕，不以「尚未到達」逾時代替拒絕結果。修正後的突變驗證尚待獨立審查 |
+| `blocked_uart_does_not_freeze_actor`（`actor_liveness`） | actor | 紅（61 ms） | 甲 | 量 UART 卡住時 get_state ≤ 50 ms；登記 actor |
+| `actor_answers_get_state_while_drain_pending`（`drain_release_e2e`） | actor | 紅（61 ms） | 甲 | 量 drain 中 get_state ≤ 50 ms；登記 actor |
+| `release_handled_within_one_data_item_under_flood`、`shutdown_and_drain_receipt_handled_within_one_data_item_under_flood`（同檔） | actor | 前者於 10 分鐘短測逾時、後者 195 秒（掃描時紅，起點已不紅：`04c1effd` 修過收尾洩漏） | 乙（保留，不略過） | 判準為 control／receipt 被 data 超越的**筆數**（OD-45／OD-64），非吞吐；不登記略過，保留 `wait_full`、`wait_flowing(200)` 與重複次數，補齊 `release_flood_round` 顯式關機。第二輪 `actor=30` 逐支各 5/5，無注入整檔 15 passed；注入整檔超過快速道 10 分鐘限制，未以逐支結果代算 |
+| `reader_hub_full_does_not_block`（`rx_reader`） | reader | 紅（100 ms > 10 ms） | 甲 | 量 hub 滿時 reader 10 ms 內送進 data lane；登記 reader |
+| `event_rpc_does_not_block_other_sessions`（`event_rpc`） | actor | 紅（61 ms） | 甲 | 量慢 event RPC 期間另一 session get_state ≤ 50 ms；登記 actor |
+| `selftest_probe_drain_race_golden`（`lease_selftest`） | actor／tx | 原掃描 actor 為 `1000/0`、tx 為 `0/1000` | 乙（T7 交握，不略過） | 依 T7 新增兩條決定性交握，確認提交前拒絕與零提交、提交後的分類與提交次數；無 actor／tx 注入時保留原 1000 輪高頻競態迴圈。另以 `rpc_self_test_drain_before_submit_matches_golden` 經 daemon framing 比對 golden 錯誤碼與訊息。兩種注入各 5/5，無注入與注入整檔通過 |
+| `slow_console_does_not_block_reader_or_other_console`、`full_mailbox_pauses_reading_without_blocking_hub`（`console_hub`） | hub | 紅（前者 `HubHarness::settle` 逾時；後者缺「session mailbox 已滿」警告） | 乙（保留原毫秒門檻，不略過） | 前者 200 ms 只量 reader 384 次 `try_send`，計時後依實際遞送進展等 `hub.rx` 排空再 settle，保留 200 ms 與全部斷言（`hub=100` 約 26.55 秒 5/5 綠）；後者計時前改以 `fill_pending` 建立真實 64 筆滿載再量 critical 關閉 500 ms 門檻，保留 500 ms、關閉、上限與警告斷言（`hub=100` 5/5 綠） |
+| `control_overflow_closes_console`、`critical_close_when_cmd_queue_full`、`greeting_written_before_any_fanout_bytes`、`hub_rx_queue_full_drops_and_counts`、`telnet_accept_paused_at_32`（同檔） | hub | 紅（`HubHarness::settle` 固定 2 秒逾時，或 settle 早於 hub 清完 mux 內輸入） | 乙 | `HubHarness::settle` 改以假時鐘靜止追蹤器判定（hub 是其中的單位），安全網自最後一次進展起算，不再每毫秒戳醒 hub（注入延遲下每次戳醒都多一筆要處理的喚醒事件） |
+| `full_pending_does_not_spin`、`scan_does_not_grow_pending_beyond_cap`（同檔） | hub | 紅（pending 2 秒湊不滿 64） | 乙 | 連續推入的位元組被 hub 同一次讀取合併成一筆事件；改為每次推一個位元組並等 pending 多一筆（`wait_pending_at_least`），滿了之後再多推的位元組留在 fd |
+| `human_tx_ledger_drains_after_1000_keys`（`human_tx_lane`） | actor／tx | 紅（固定 10 秒＋2 秒） | 甲 | 量全部寫出後 2 秒內帳本歸零；判準不變，actor／tx 注入不適用（編排者 2026-12-26，取代先前加時間戳記的做法） |
+| `stop_during_multi_candidate_probe`（`flash_coordinator`） | actor | 紅（`Probe(1)`） | 乙（已查：非產品錯誤） | `stop()` 返回後先立即斷言全部候選 `!flash_critical`，再以獨立迴圈等各 actor 非同步清完 `flash_mode == Off`（保留原 2 秒返回門檻）。前輪審查以延後 unmark 的突變指出即時斷言有必要；修正後的突變驗證尚待獨立審查 |
+| `test_dr1_d_release_not_enqueued_keeps_ledger_then_next_release_completes`（`custody`） | actor | 紅（「actor 已排空滿載事件」） | 乙 | 屏障用的 `session_queue_lens` 內建 5 秒逾時，排在 256 筆積壓之後；先等兩條 lane 自己排空（`wait_lanes_drained`）再用它作屏障 |
+| `test_dr1_a_…`、`test_dr5_g1_…`、`test_dr7_bind_…`、`test_dr7_deliverer_pauses_…`（同檔） | actor | 掃描時紅；起點單跑與連跑 5 次皆綠 | 已修（先前提交） | 起點已由 `RigDeadline`／`wait_until` 的進展式安全網涵蓋；本輪僅驗證 5/5 |
+| `wp510r_r18_repeated_panic_claims_real_w6_held_handle`（`session_manager`） | actor | 紅（找不到 session） | 乙 | actor 仍在處理灌滿的 control lane 時，manager 的公開快照查詢逾時而查無 session；輪詢改用 `try_session`（查不到視為尚未收斂） |
+| `wp510r_i21_…`、`wp510r_i23_…`（`dispatch`） | actor | 紅（等待清單為空；暫停點 5 秒） | 乙 | `custody_awaits_for_test` 是排在積壓之後的 actor 查詢（5 秒逾時即回空清單），先等 control lane 排空再讀；i23 的 actor 暫停點改 `recv_while_progress` |
+| `attach_timeout_rollback_survives_full_control_lane`、`…_and_data_lanes`（`rpc_console`） | actor | 紅（data lane 排空屏障 10 秒） | 乙 | 1023～1024 筆 data × 30 ms，屏障固定逾時；先 `wait_len_drained` 兩條 lane |
+| `bc20_dynamic_…`、`bc20_explicit_login_timeout_console_rx_and_manual_recovery`（`login_retention_rpc`） | tx | 紅（recover 回 `recovered:false`，之後等 READY 逾時） | 乙 | 人工輸入的 writer 結算回報（TX ledger）尚未回到 actor 就 recover；先等 human TX lane 靜止 |
+| `rpc_any_line_prompt_after_marker_confirms_ready`（`self_test_safety`） | reader | 紅（`TARGET_UNRESPONSIVE`） | 乙（已查：非產品錯誤） | DUT 假回覆缺 probe 指令 `printf '\n__SW_ST_…'` 先輸出的換行，只在「probe 起點後第一個位元組就是 marker」時成立；reader 被延遲時起點後先收進前一輪遺留位元組，marker 落在行中，`(?m)^` 比對不到。回覆改在 TX 寫出當下由 DUT 觸發，並補上真實輸出的換行；marker 與 any-line prompt 仍在同一 chunk |
+| `issue312_f7_overflow_protection_survives_prompt_generation_change`（`issue311_window_regression`） | reader | 紅（META 等 3 秒） | 乙 | `wait_controlled_rx` 只保證 reader「讀到」，新 password generation 尚未發布給 actor 就放行舊 TX；改等 reader 無在途讀取且 actor 處理完 data lane |
+| `issue312_unfinished_wal_record_survives_abrupt_process_exit`（同檔） | hub | 紅（子行程 5 秒內沒收到提示字元，console 被 peer 寬限收掉） | 乙 | 登入期間累積的 RX 要逐筆經 hub（每筆 100 ms）才輪到提示字元；子行程改在 attach 前先等 ConsoleHub 佇列清空並多跑完兩輪；父行程的 5 秒固定等待改為子行程輸出／WAL 大小有變動即重算 |
+| `file_pull_over_rx_window_succeeds_od80_df26`（`file_transfer_rpc`） | reader | 掃描時紅（`PULL_PARSE_FAILED`）；起點 5/5 綠 | 丙，已由產品修正 | file pull 的接收時限原為固定時間，reader 落後時資料還沒收完就判定解析失敗；`c15b1a9c`／`bd5a87f7`（issue 441）改為距上次有效進展多久。非本輪修改 |
+| `p287_rx_then_success_clears_never_rx_detail`（`login_quiet`） | tx | 掃描時紅（internal timeout）；起點 5/5 綠 | 已修（先前提交） | 同 `RigDeadline` 進展式安全網；本輪僅驗證 5/5 |
+| `begin_stop_not_blocked_by_inflight_completion_wait`（`io_worker`，掃描時只在整包 matcher=100 紅） | matcher | 起點單跑與連跑 5 次皆綠 | 已修（先前提交） | `bf21c7c1`「io_worker Fence 競態」 |
+
+備註：掃描後到本輪起點之間，`04c1effd`、`bf21c7c1`、`c15b1a9c`／`bd5a87f7` 等提交已修掉其中數支，因此「修正前（起點）」欄對這幾支是綠，不能把它們算成本輪修正。
+
+### 沒有注入時偶發紅過的三支與 `shutdown_aborts_long_handler_within_budget`
+
+四支都先以注入（actor／reader／tx／hub 各數種毫秒、全部同時）、單核綁定（`taskset`，整檔連跑）與連跑重現；結果如下。
+
+- `idle_probe_reserves_slot_before_tx`（`self_test_safety`）：前輪回報 7 種注入、整檔連跑皆綠，**未重現，原失敗訊息已不在**。`wait_paused` 在 actor=200 ms 的該次實跑通過，不能據此排除所有排程延遲；未修改。
+- `i326_u5_recover_with_credentials_bootloader_stuck`（`i326_bootloader_session`）：8 種注入皆綠，**未重現**。診斷行顯示該測試使用受控時鐘（`new_with_controlled_clock`），`h.request(Recover)` 之間不推進假時間，`op_finished=0`、`fake_sleeps=7` 表示 reprobe 停在需要假時間前進的等待點，且此前最後一筆 RX 的時間戳可能晚於前置推進迴圈的最後一步（reader 晚發布）；這是推測，沒有重現證據，未修改。
+- `both_keys_fail_prompt_timeout_to_attached`（`command_exec`）：6 種注入、整檔連跑 3 次、單核綁定整檔 2 次、單核加 `tx=5,actor=3,reader=3` 整檔 1 次皆綠，**未重現**。CI 紀錄的徵狀是「tx COM0#1 單位 10 秒內一直在『執行中』、上次停在 TxWriter 等 job」；`TxWriter::settle_wait_ready` 的 `Select::ready()` 文件允許虛假就緒，若發生後解除停放並在下一個選取阻塞，與此診斷相容。該次是否如此仍無重現證據，不能下結論。未修改。
+- `shutdown_aborts_long_handler_within_budget`（`event_lifecycle`）：**已重現**：不注入連跑 8 次中 2 次紅（`event handlers not reaped: o.long`，`intake_to_exit_ms` 5612／7677），主機另有其他工作在跑時發生；主機安靜時連跑 10 次皆綠（約 5.02 秒）。成因：`Dispatcher::stop` 在 5 秒期限後觸發 abort，之後只再等 `ABORT_GRACE`（100 ms，`event_engine/dispatcher.rs`）；真實 `sh -c 'sleep 60'` 行程樹被 kill 後的回收在負載下超過 100 ms 就列為 unreaped，daemon 以 1 結束。這是 SC-11 規定的 100 ms 寬限與真行程回收時間的衝突，不是測試等待太短；測試量的就是該期限，不放寬。列入第六節。
+
+## 六、查出的產品面觀察（不在本項修）
+
+1. **`Dispatcher::stop` 的回收寬限**：已改（編排者 2026-12-26）：寬限由 100 ms 改為最多 3 秒、回收完立即返回；`stop_waits_for_slow_reap_within_grace` 與 `stop_reports_unreaped_when_run_ignores_abort` 以假時鐘釘住兩個方向。
+2. **`SessionManager::list_sessions` 在 actor 查詢逾時時靜默略過該 session**：`session_public_scanned` 以 `QUERY_TIMEOUT`（5 秒）對 actor 送 `GetState`，失敗回 `None` 被 `filter_map` 丟掉，列表因此少一列而不是回錯誤（`wp510r_r18_…` 的「找不到 session」即此）。最小重現（固定順序）：`pause_next_request_for_test` 扣住 actor 後呼叫 `list_sessions`。影響：actor 因積壓或卡住而 5 秒不回應時，`session list` 無聲少列。Python 基線（`sw_core/session_manager.py:1640`）在鎖內回傳完整快照，無逾時略過行為。
+3. **`session.recover` 在人工輸入的 writer 結算尚未回到 actor 時回 `ok:true, recovered:false, error_code:SESSION_NOT_READY`**（`bc20_*` 在 tx=100 下的現象，reprobe 沒有送出任何 TX）。這是保守拒絕而不是錯誤的成功結果，尚未查證機制與 Python 基線，僅記錄。
