@@ -1351,6 +1351,22 @@ fn retirement_persists_before_worker_start_and_preserves_failed_handoff_custody(
         publish_device(&m);
         let (mut exec, mailbox) = executor(&m);
         let shared = m.mgr.shared.clone();
+        shared.commit_sync(|model| {
+            for (sid, by) in [("t:COM0", BY), ("spare:COM9", "offline-spare")] {
+                model.apply(StateDelta::Released {
+                    sid: sid.into(),
+                    row: ReleasedRow {
+                        by_id: PyValue::from(by),
+                        released_by: PyValue::from("agent"),
+                        released_at: PyValue::Null,
+                        reason: PyValue::Null,
+                    },
+                });
+            }
+        }).unwrap();
+        let before = m.load_state_now().released;
+        assert!(before.contains_key("t:COM0"));
+        assert!(before.contains_key("spare:COM9"));
         let op = AttachOp::new(BY, &shared.unconfirmed_closes, false, true, None);
         if mode == "waiter" {
             op.reattach_waiting.store(true, Ordering::SeqCst);
@@ -1392,6 +1408,13 @@ fn retirement_persists_before_worker_start_and_preserves_failed_handoff_custody(
                     device_cancelled: false,
                 },
             );
+        }
+        if mode == "success" {
+            let started = started.clone();
+            m.fs.before_next_atomic_write(Box::new(move || {
+                assert!(matches!(started.try_recv(), Err(crossbeam_channel::TryRecvError::Empty)),
+                    "落盤前不可放行 worker");
+            }));
         }
         if mode != "success" {
             m.fs.fail_next_atomic_write(PalError::plain(PalErrorKind::Io, "退休落盤拒絕"));
@@ -1435,6 +1458,12 @@ fn retirement_persists_before_worker_start_and_preserves_failed_handoff_custody(
             Some("COM0")
         );
         assert!(!shared.model_snapshot().released.contains_key("t:COM0"));
+        let mut expected = before;
+        if mode == "success" {
+            expected.shift_remove("t:COM0");
+        }
+        assert_eq!(m.load_state_now().released, expected,
+            "成功只刪退休列；失敗則磁碟維持原表");
         if matches!(mode, "success" | "waiter") {
             started
                 .recv_timeout(WAIT)

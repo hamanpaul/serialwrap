@@ -865,6 +865,20 @@ fn stop_without_worker_revokes_only_its_pending_self_test_probe() {
 #[test]
 fn drain_data_barrier_acknowledges_after_detaching_capture() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
+    let tmp = tempfile::tempdir().unwrap();
+    h.core.set_capture_env(crate::capture::CaptureEnv {
+        default_log_dir: Some(tmp.path().to_string_lossy().into_owned()),
+        clock: Some(h.clock.clone()),
+        ..crate::capture::CaptureEnv::default()
+    });
+    h.to_ready();
+    let start = h.core.log_start(0).unwrap();
+    assert_eq!(start["ok"], PyValue::Bool(true));
+    let path = h.core.log_capture.as_ref().unwrap().log_path.clone();
+    h.rx(b"before\n");
+    // RX reader 的 capture 寫入與 data lane 分離，使用同一 observer 驗證停止邊界。
+    h.core.capture_observer.write_rx(b"before\n");
+    assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
     let (reply, received) = bounded(1);
     h.core.dispatch_event(
         MailboxItem::Control(ControlEvent::DrainDataBarrier {
@@ -878,6 +892,10 @@ fn drain_data_barrier_acknowledges_after_detaching_capture() {
     );
     assert_eq!(received.try_recv(), Ok(()));
     assert_eq!(h.core.now_cache, 10);
+    assert!(h.core.log_capture.is_none());
+    h.rx(b"after\n");
+    h.core.capture_observer.write_rx(b"after\n");
+    assert_eq!(std::fs::read(&path).unwrap(), b"before\n");
     assert!(h.fake_device.take_tx().is_empty());
 }
 
