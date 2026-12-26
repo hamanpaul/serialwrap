@@ -2972,7 +2972,7 @@ impl EventOrder {
     /// Windows 主機上同一個檔可寫成不同字串（正斜線與反斜線、8.3 短檔名、verbatim 前綴）：解析最近一層存在的上層後再比。
     /// 其他主機逐字比對，不解析符號連結（經連結讀與直接讀要分開計數）。
     fn comparable(path: &Path) -> PathBuf {
-        if !cfg!(windows) {
+        if std::path::MAIN_SEPARATOR != '\\' {
             return path.to_path_buf();
         }
         let (mut rest, mut cur) = (Vec::new(), path);
