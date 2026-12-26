@@ -237,6 +237,8 @@ struct RpcState {
     delayed_responses: BTreeMap<(String, String), (Arc<super::clock::FakeClock>, u64, String)>,
     connects: BTreeMap<String, usize>,
     connect_timeouts_s: Vec<f64>,
+    observe_clock: Option<Arc<super::clock::FakeClock>>,
+    connect_times: Vec<(String, u64)>,
     supervisor_hold: Option<Arc<std::sync::atomic::AtomicBool>>,
     ignore_supervisor_hold: bool,
     live: BTreeSet<String>,
@@ -409,6 +411,17 @@ impl FakeRpcConnector {
             .unwrap_or_else(|e| e.into_inner())
             .connect_timeouts_s
             .clone()
+    }
+
+    /// C8 Y1：記錄真正發出連線的假時鐘時刻，包含被拒絕的詢問。
+    pub fn observe_clock(&self, clock: Arc<super::clock::FakeClock>) {
+        self.state.lock().unwrap().observe_clock = Some(clock);
+    }
+
+    pub fn connect_times_ns(&self, endpoint: &str) -> Vec<u64> {
+        let key = canonical_endpoint(endpoint);
+        self.state.lock().unwrap().connect_times.iter()
+            .filter(|(ep, _)| ep == &key).map(|(_, time)| *time).collect()
     }
 
     /// 接上假監管 hold 狀態，讓 restart-on-failure 模型只在 hold 失效時重拉。
@@ -712,6 +725,10 @@ impl RpcConnector for FakeRpcConnector {
     ) -> PalResult<Box<dyn RpcStream>> {
         let key = endpoint_key(endpoint);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(clock) = &st.observe_clock {
+            let now = clock.mono_ns();
+            st.connect_times.push((key.clone(), now));
+        }
         st.connect_timeouts_s.push(match timeout {
             SockTimeout::Blocking(value) => value.as_secs_f64(),
             SockTimeout::NonBlocking => 0.0,

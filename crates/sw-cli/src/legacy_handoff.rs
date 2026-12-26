@@ -23,7 +23,6 @@ use crate::graceful_stop::{HandoffError, StopFailure, MAX_HANDOFF_CHAIN};
 pub(crate) const STABILITY_WINDOW: Duration = Duration::from_secs(5);
 /// D5：等待上限（涵蓋 0.3.2 在 Python 3.12 的 executor 收尾，約 300 s）。
 pub(crate) const STOP_WAIT_LIMIT: Duration = Duration::from_secs(330);
-const POLL: Duration = Duration::from_millis(200);
 /// D3.5：legacy 擷取檔（獨立於 install-journal.snapshot，sha256 記進 journal）。
 pub(crate) const CAPTURE_FILE: &str = "install-journal.legacy.json";
 
@@ -573,6 +572,7 @@ fn wait_stopped(
     versions_dir: &Path,
     persist: &mut dyn LegacyPersist,
 ) -> Result<Waited, LegacyFailure> {
+    let mut backoff = crate::startup_poll::Backoff::new();
     let started = ctx.p.clock.mono_ns();
     let limit = STOP_WAIT_LIMIT.as_nanos() as u64;
     let window = STABILITY_WINDOW.as_nanos() as u64;
@@ -667,6 +667,7 @@ fn wait_stopped(
                 targets.extend(ids);
             }
             stops += 1;
+            backoff = crate::startup_poll::Backoff::new();
             continue;
         }
         if reasons.is_empty() {
@@ -704,7 +705,11 @@ fn wait_stopped(
                 stopped: false,
             });
         }
-        ctx.p.clock.sleep(POLL);
+        let mut remaining = limit.saturating_sub(ctx.p.clock.mono_ns().saturating_sub(started));
+        if let Some(since) = stable_since {
+            remaining = remaining.min(window.saturating_sub(ctx.p.clock.mono_ns().saturating_sub(since)));
+        }
+        backoff.sleep(ctx.p.clock.as_ref(), Duration::from_nanos(remaining));
     }
 }
 

@@ -464,3 +464,44 @@ mod unit_tests {
         );
     }
 }
+
+/// C8 Y2：只在完整取得檔案身分與變更時間時允許快取；失敗不影響原讀取錯誤。
+pub fn native_digest_stamp(path: &Path) -> Option<crate::traits::DigestStamp> {
+    use crate::traits::DigestStamp;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(DigestStamp { device: m.dev(), inode: m.ino(), size: m.len(),
+            mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
+            ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()) })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle,
+            GetFileInformationByHandleEx, FileBasicInfo, BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO};
+        let file = std::fs::File::open(path).ok()?;
+        let mut identity: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: handle 由 file 持有；兩個結構與緩衝大小皆符合 Windows API。
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut identity) } == 0
+            || unsafe { GetFileInformationByHandleEx(file.as_raw_handle() as HANDLE, FileBasicInfo,
+                &mut basic as *mut _ as *mut _, std::mem::size_of::<FILE_BASIC_INFO>() as u32) } == 0 { return None; }
+        Some(DigestStamp { device: u64::from(identity.dwVolumeSerialNumber),
+            inode: (u64::from(identity.nFileIndexHigh) << 32) | u64::from(identity.nFileIndexLow),
+            size: (u64::from(identity.nFileSizeHigh) << 32) | u64::from(identity.nFileSizeLow),
+            mtime_ns: i128::from(basic.LastWriteTime) * 100,
+            ctime_ns: i128::from(basic.ChangeTime) * 100 })
+    }
+    #[cfg(not(any(unix, windows)))]
+    { let _ = path; None }
+}
+
+/// 提供原生唯讀檔案系統，供沒有 CLI 上下文的配對驗證共用摘要快取。
+pub fn native_reader() -> &'static dyn FsRead {
+    #[cfg(unix)]
+    { &posix::NativeFsRead }
+    #[cfg(windows)]
+    { &windows::NativeFsRead }
+}

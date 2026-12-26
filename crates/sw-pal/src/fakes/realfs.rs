@@ -79,6 +79,9 @@ fn make_symlink(target: &Path, link: &Path, is_dir: bool) -> std::io::Result<()>
 }
 
 impl FsRead for RealFs {
+    fn digest_stamp(&self, path: &Path) -> Option<crate::traits::DigestStamp> {
+        crate::fs_ops::native_digest_stamp(path)
+    }
     fn read(&self, p: &Path) -> PalResult<Vec<u8>> {
         std::fs::read(p).map_err(io_error)
     }

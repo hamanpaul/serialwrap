@@ -4,14 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sw_pal::fs_ops::FsOps;
-use sw_proto::digest::sha256_hex;
+use sw_proto::pycompat::sha256_hex;
 
 /// 樹遍歷所需的最小檔案系統介面。
 pub(crate) trait TreeSource {
     fn list_dir(&self, path: &Path) -> Result<Vec<String>, String>;
     fn is_dir(&self, path: &Path) -> bool;
     fn is_symlink(&self, path: &Path) -> Result<bool, String>;
-    fn read(&self, path: &Path) -> Result<Vec<u8>, String>;
+    fn digest(&self, path: &Path) -> Result<String, String>;
 }
 
 /// 使用 `FsOps` 的產品與測試路徑。
@@ -35,9 +35,8 @@ impl TreeSource for PalTreeSource<'_> {
             .map_err(|err| format!("{}: {}", path.display(), pal_message(&err)))
     }
 
-    fn read(&self, path: &Path) -> Result<Vec<u8>, String> {
-        self.0
-            .read(path)
+    fn digest(&self, path: &Path) -> Result<String, String> {
+        crate::file_digest::file(self.0, path)
             .map_err(|err| format!("{}: {}", path.display(), pal_message(&err)))
     }
 }
@@ -67,8 +66,8 @@ impl TreeSource for NativeTreeSource {
             .map_err(|err| format!("{}: {err}", path.display()))
     }
 
-    fn read(&self, path: &Path) -> Result<Vec<u8>, String> {
-        fs::read(path).map_err(|err| format!("{}: {err}", path.display()))
+    fn digest(&self, path: &Path) -> Result<String, String> {
+        crate::file_digest::native(path).map_err(|err| format!("{}: {err}", path.display()))
     }
 }
 
@@ -77,14 +76,17 @@ pub(crate) fn digest_file_pairs(mut files: Vec<(String, String)>) -> String {
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let mut material = String::new();
     for (relative, digest) in files {
-        material.push_str(&format!("{relative}\0{digest}\n"));
+        material.push_str(&relative);
+        material.push('\0');
+        material.push_str(&digest);
+        material.push('\n');
     }
     sha256_hex(material.as_bytes())
 }
 
 /// 共用列舉器；package hash 排除 Python bytecode，SHA256SUMS 呼叫端則保留全部檔案。
-pub(crate) fn collect_file_paths<S: TreeSource>(
-    source: &S,
+pub(crate) fn collect_file_paths(
+    source: &dyn TreeSource,
     root: &Path,
     rel_root: &str,
     exclude_python_cache: bool,
@@ -94,8 +96,8 @@ pub(crate) fn collect_file_paths<S: TreeSource>(
     Ok(files)
 }
 
-fn collect_into<S: TreeSource>(
-    source: &S,
+fn collect_into(
+    source: &dyn TreeSource,
     root: &Path,
     rel_root: &str,
     exclude_python_cache: bool,
@@ -131,8 +133,8 @@ fn collect_into<S: TreeSource>(
 }
 
 /// 依共用遍歷規則計算樹摘要。
-pub(crate) fn digest_tree<S: TreeSource>(
-    source: &S,
+pub(crate) fn digest_tree(
+    source: &dyn TreeSource,
     root: &Path,
     rel_root: &str,
     exclude_python_cache: bool,
@@ -140,7 +142,7 @@ pub(crate) fn digest_tree<S: TreeSource>(
     let files = collect_file_paths(source, root, rel_root, exclude_python_cache)?;
     let mut digests = Vec::with_capacity(files.len());
     for (relative, path) in files {
-        digests.push((relative, sha256_hex(&source.read(&path)?)));
+        digests.push((relative, source.digest(&path)?));
     }
     Ok(digest_file_pairs(digests))
 }

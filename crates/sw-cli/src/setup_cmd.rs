@@ -2045,7 +2045,7 @@ pub fn verify_daemon_code_after_restart(
     installed_fingerprint: Option<&str>,
 ) -> &'static str {
     const TIMEOUT_NS: u64 = 10_000_000_000;
-    const POLL_INTERVAL: Duration = Duration::from_millis(500);
+    let mut backoff = crate::startup_poll::Backoff::new();
 
     let deadline = ctx.p.clock.mono_ns().saturating_add(TIMEOUT_NS);
     loop {
@@ -2081,7 +2081,7 @@ pub fn verify_daemon_code_after_restart(
         if ctx.p.clock.mono_ns() >= deadline {
             return "unreachable";
         }
-        ctx.p.clock.sleep(POLL_INTERVAL);
+        backoff.sleep(ctx.p.clock.as_ref(), Duration::from_nanos(deadline.saturating_sub(ctx.p.clock.mono_ns())));
     }
 }
 

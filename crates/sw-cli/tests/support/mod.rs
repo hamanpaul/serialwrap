@@ -186,6 +186,11 @@ impl EventFs {
 }
 
 impl FsRead for EventFs {
+    fn digest_stamp(&self, path: &Path) -> Option<sw_pal::traits::DigestStamp> {
+        if self.read_fault.lock().unwrap().is_some() || self.config_rewrite_on_read.lock().unwrap().is_some() { return None; }
+        self.inner.digest_stamp(path)
+    }
+
     fn read(&self, path: &Path) -> PalResult<Vec<u8>> {
         let fault = self
             .read_fault
@@ -2944,6 +2949,13 @@ pub struct EventOrder {
 }
 
 impl EventOrder {
+    /// 指定檔案經 PAL 讀取的次數與位元組數，包含失敗前已成功完成的讀取。
+    pub fn read_stats(&self, path: &Path) -> (usize, u64) {
+        let prefix = format!("fs:read:{}:", path.display());
+        self.events.iter().filter_map(|event| event.strip_prefix(&prefix))
+            .map(|bytes| bytes.parse::<u64>().unwrap()).fold((0, 0), |(n, b), size| (n + 1, b + size))
+    }
+
     /// 第一次出現位置；找不到即 panic（計畫 Task 1）。
     pub fn index_of(&self, s: &str) -> usize {
         self.index_of_nth(s, 0)

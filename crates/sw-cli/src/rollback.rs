@@ -13,7 +13,7 @@ use crate::install_layout::{self, CurrentRelease, InstallRoot, LayoutError};
 use sw_pal::proc_scan::ProcIdentity;
 use sw_pal::fs_ops::FileLockGuard;
 use sw_pal::service_ctl::{AutostartHoldKind, AutostartHoldRecord, HoldState, ServiceAction, SupervisionMode, TaskQuery};
-use sw_proto::digest::sha256_hex;
+use sw_proto::pycompat::sha256_hex;
 use sw_proto::error_codes::ErrorCode;
 use sw_proto::pyjson::{self, DumpOpts, PyDict, PyInt, PyValue, Sep};
 use sw_proto::yaml11::{py_str_of, py_truthy_of};
@@ -1022,8 +1022,7 @@ fn record_transaction_config(ctx: &CliCtx<'_>, root: &InstallRoot, journal: &mut
     let exists = ctx.p.fs.exists(&recorded);
     original.config_written_existed = Some(exists);
     original.config_written_sha256 = if exists {
-        let bytes = ctx.p.fs.read(&recorded).map_err(|error| layout_io(&recorded, error.py_message))?;
-        Some(sha256_hex(&bytes))
+        Some(hash_path(ctx, &recorded)?)
     } else {
         None
     };
@@ -1080,10 +1079,10 @@ pub fn persist_original_snapshot(
     let config_path = absolute_config_write_path(ctx)?;
     let config_existed = ctx.p.fs.exists(&config_path);
     let config_sha256 = if ctx.p.fs.exists(&config_path) {
-        let bytes = ctx.p.fs.read(&config_path).map_err(|error| layout_io(&config_path, error.py_message))?;
+        let digest = hash_path(ctx, &config_path)?;
         let path = dir.join("config.yaml");
         copy_file_owner_group(ctx, &config_path, &path)?;
-        Some(sha256_hex(&bytes))
+        Some(digest)
     } else { None };
     let config_original_metadata = if config_existed {
         config_metadata_fingerprint(&config_path, false)?
@@ -2924,9 +2923,9 @@ fn start_and_verify(
     }
     let mut ping = None;
     if should_start {
-        let attempts = if ctx.p.caps.path_flavor == sw_pal::PalPathFlavor::Windows { 50 } else { 15 };
-        for _ in 0..attempts {
-            ctx.p.clock.sleep(Duration::from_millis(200));
+        let seconds = if ctx.p.caps.path_flavor == sw_pal::PalPathFlavor::Windows { 10 } else { 3 };
+        let mut polls = crate::startup_poll::PollWindow::new(ctx.p.clock.as_ref(), Duration::from_secs(seconds));
+        while polls.next(ctx.p.clock.as_ref()) {
             if let Some(child) = child.as_ref() {
                 if let Some(returncode) = ctx.p.process.poll(child) {
                     let mut detail = PyDict::new();
@@ -3994,8 +3993,8 @@ fn original_install_state_matches(
     match (original.config_existed, original.config_sha256.as_deref(), ctx.p.fs.exists(&config_path)) {
         (Some(false), None, false) => Ok(true),
         (Some(true), Some(expected), true) => {
-            let bytes = ctx.p.fs.read(&config_path).map_err(|error| error.py_message)?;
-            Ok(sha256_hex(&bytes) == *expected)
+            Ok(crate::file_digest::file(ctx.p.fs.as_ref(), &config_path)
+                .map_err(|error| error.py_message)? == *expected)
         }
         _ => Ok(false),
     }
@@ -4112,8 +4111,7 @@ fn restore_original(ctx: &mut CliCtx<'_>, root: &InstallRoot, journal: &mut Jour
             if !ctx.p.fs.exists(&original_config) {
                 return Err("原始 config.yaml 快照不存在".into());
             }
-            let original_bytes = ctx.p.fs.read(&original_config).map_err(|error| error.py_message)?;
-            if sha256_hex(&original_bytes) != expected {
+            if crate::file_digest::file(ctx.p.fs.as_ref(), &original_config).map_err(|error| error.py_message)? != expected {
                 return Err("原始 config.yaml 還原來源與 journal SHA-256 不一致".into());
             }
             let snapshot_metadata = config_metadata_fingerprint(&original_config, false)
@@ -4121,15 +4119,14 @@ fn restore_original(ctx: &mut CliCtx<'_>, root: &InstallRoot, journal: &mut Jour
             if snapshot_metadata != original.config_original_metadata {
                 return Err("原始 config snapshot owner/group/mode 與 journal 不一致".into());
             }
-            let current_bytes = ctx.p.fs.read(&config_path).map_err(|error| error.py_message)?;
+            let current_digest = crate::file_digest::file(ctx.p.fs.as_ref(), &config_path).map_err(|error| error.py_message)?;
             let current_metadata = config_access_metadata_fingerprint(&config_path)
                 .map_err(|error| error.to_string())?;
-            if sha256_hex(&current_bytes) != expected
+            if current_digest != expected
                 || !config_access_metadata_matches(current_metadata.as_deref(), original.config_original_metadata.as_deref())
             {
                 copy_replace_owner_group(ctx, &original_config, &config_path).map_err(|error| error.to_string())?;
-                let restored = ctx.p.fs.read(&config_path).map_err(|error| error.py_message)?;
-                if sha256_hex(&restored) != expected {
+                if crate::file_digest::file(ctx.p.fs.as_ref(), &config_path).map_err(|error| error.py_message)? != expected {
                     return Err("還原後的 config.yaml 與原始快照不一致".into());
                 }
                 let restored_metadata = config_access_metadata_fingerprint(&config_path)
@@ -4392,8 +4389,7 @@ fn verify_original_config(ctx: &CliCtx<'_>, original: &OriginalSnapshot) -> Resu
         (Some(false), None, true) => Err("原始安裝沒有 config.yaml，但回復後檔案仍存在".into()),
         (Some(true), Some(_), false) => Err("原始安裝的 config.yaml 在回復後遺失".into()),
         (Some(true), Some(expected), true) => {
-            let restored = ctx.p.fs.read(&config_path).map_err(|error| error.py_message)?;
-            if sha256_hex(&restored) == expected {
+            if crate::file_digest::file(ctx.p.fs.as_ref(), &config_path).map_err(|error| error.py_message)? == expected {
                 Ok(())
             } else {
                 Err("還原後的 config.yaml 與原始 SHA-256 不一致".into())
@@ -4455,8 +4451,7 @@ fn write_json(ctx: &CliCtx<'_>, path: &Path, value: &PyValue) -> Result<(), Layo
 }
 
 fn hash_path(ctx: &CliCtx<'_>, path: &Path) -> Result<String, LayoutError> {
-    let bytes = ctx.p.fs.read(path).map_err(|error| layout_io(path, error.py_message))?;
-    Ok(sha256_hex(&bytes))
+    crate::file_digest::file(ctx.p.fs.as_ref(), path).map_err(|error| layout_io(path, error.py_message))
 }
 
 fn copy_file(ctx: &CliCtx<'_>, from: &Path, to: &Path) -> Result<(), LayoutError> {
@@ -4694,8 +4689,9 @@ fn capture_entries(ctx: &CliCtx<'_>, root: &InstallRoot) -> Result<Vec<EntrySnap
         match ctx.p.fs.read_link(&path).map_err(|error| layout_io(&path, error.py_message))? {
             Some(target) => entries.push(EntrySnapshot::Symlink { name: name.clone(), target: target.to_string_lossy().into_owned() }),
             None if ctx.p.fs.exists(&path) && ctx.p.fs.is_file(&path) => {
-                let bytes = ctx.p.fs.read(&path).map_err(|error| layout_io(&path, error.py_message))?;
-                entries.push(EntrySnapshot::Copy { name: name.clone(), sha256: sha256_hex(&bytes), size: bytes.len() as u64 });
+                let content = crate::file_digest::content(ctx.p.fs.as_ref(), &path)
+                    .map_err(|error| layout_io(&path, error.py_message))?;
+                entries.push(EntrySnapshot::Copy { name: name.clone(), sha256: content.digest.clone(), size: content.bytes.len() as u64 });
             }
             None => entries.push(EntrySnapshot::Absent { name: name.clone() }),
         }
@@ -4831,8 +4827,10 @@ fn legacy_capture_path(root: &InstallRoot) -> PathBuf {
 fn read_legacy_capture(ctx: &CliCtx<'_>, root: &InstallRoot, journal: &Journal) -> Result<Option<PyDict>, String> {
     let Some(legacy) = journal.legacy.as_ref() else { return Ok(None); };
     let path = legacy_capture_path(root);
-    let bytes = ctx.p.fs.read(&path).map_err(|error| format!("legacy 擷取檔無法讀取：{}", error.py_message))?;
-    if sha256_hex(&bytes) != legacy.sha256 {
+    let content = crate::file_digest::content(ctx.p.fs.as_ref(), &path)
+        .map_err(|error| format!("legacy 擷取檔無法讀取：{}", error.py_message))?;
+    let bytes = &content.bytes;
+    if content.digest != legacy.sha256 {
         return Err("legacy 擷取檔的 SHA-256 與 journal 不符".into());
     }
     match pyjson::loads(&String::from_utf8_lossy(&bytes)) {

@@ -492,6 +492,7 @@ pub fn wait_handoff_gone(
     let limit = timeout.as_nanos().min(u64::MAX as u128) as u64;
     let exit_limit = HANDOFF_EXIT_WAIT.as_nanos().min(u64::MAX as u128) as u64;
     let mut exiting_since: Option<u64> = None;
+    let mut backoff = crate::startup_poll::Backoff::new();
     loop {
         let (ping, listener_closed) = match client::call_with_failure(
             ctx,
@@ -588,7 +589,8 @@ pub fn wait_handoff_gone(
         if timed_out {
             return HandoffWait::TimedOut;
         }
-        ctx.p.clock.sleep(Duration::from_millis(200));
+        let remaining = if listener_closed { exit_limit.saturating_sub(now.saturating_sub(exiting_since.unwrap())) } else { limit.saturating_sub(now.saturating_sub(started)) };
+        backoff.sleep(ctx.p.clock.as_ref(), Duration::from_nanos(remaining));
     }
 }
 

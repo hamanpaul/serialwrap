@@ -272,9 +272,8 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
         endpoint: socket.clone(),
         source,
     };
-    let attempts = if is_win { 50 } else { 15 };
-    for _ in 0..attempts {
-        ctx.p.clock.sleep(Duration::from_millis(200));
+    let mut polls = crate::startup_poll::PollWindow::new(ctx.p.clock.as_ref(), Duration::from_secs(if is_win { 10 } else { 3 }));
+    while polls.next(ctx.p.clock.as_ref()) {
         if let Some(rc) = ctx.p.process.poll(&child) {
             let mut resp = output::error_resp(ErrorCode::DaemonExited, None);
             put_int(&mut resp, "pid", i64::from(child.pid));
@@ -869,7 +868,7 @@ pub fn maybe_autostart_on_demand(
 /// 外層 `None` 代表期限內未就緒；`Some(None)` 代表已就緒，但 status 未提供可用 PID。
 fn wait_for_daemon_ready(ctx: &mut CliCtx<'_>, resolved: &ResolvedEndpoint) -> Option<Option<u32>> {
     const WAIT_LIMIT: Duration = Duration::from_secs(10);
-    const POLL_INTERVAL: Duration = Duration::from_millis(200);
+    let mut backoff = crate::startup_poll::Backoff::new();
     let started_ns = ctx.p.clock.mono_ns();
     loop {
         let elapsed_ns = ctx.p.clock.mono_ns().saturating_sub(started_ns);
@@ -900,7 +899,7 @@ fn wait_for_daemon_ready(ctx: &mut CliCtx<'_>, resolved: &ResolvedEndpoint) -> O
             return None;
         }
         let remaining = Duration::from_nanos(WAIT_LIMIT.as_nanos() as u64 - elapsed_ns);
-        ctx.p.clock.sleep(POLL_INTERVAL.min(remaining));
+        backoff.sleep(ctx.p.clock.as_ref(), remaining);
     }
 }
 
@@ -1179,6 +1178,7 @@ pub(crate) fn wait_daemon_gone(
 ) -> bool {
     let started = ctx.p.clock.mono_ns();
     let limit = timeout.as_nanos().min(u64::MAX as u128) as u64;
+    let mut backoff = crate::startup_poll::Backoff::new();
     loop {
         let alive = ping(ctx, endpoint, 0.5);
         let process_alive = id
@@ -1191,7 +1191,7 @@ pub(crate) fn wait_daemon_gone(
         if ctx.p.clock.mono_ns().saturating_sub(started) >= limit {
             return false;
         }
-        ctx.p.clock.sleep(Duration::from_millis(200));
+        backoff.sleep(ctx.p.clock.as_ref(), Duration::from_nanos(limit.saturating_sub(ctx.p.clock.mono_ns().saturating_sub(started))));
     }
 }
 
