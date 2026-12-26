@@ -66,6 +66,10 @@ pub fn read_usb_identities(view: &dyn RegistryView) -> HashMap<String, UsbIdenti
     for (bus, id, instance, vp, location, port) in &nodes {
         let Some(port) = port.as_ref().filter(|p| !p.is_empty()) else { continue; };
         let port = port.to_ascii_uppercase();
+        // USB 印表機等裝置也可能有 PortName；U2 的反查只接受 COM 加數字。
+        if port.strip_prefix("COM").is_none_or(|n| n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
         if ambiguous.contains(&port) { continue; }
         let mut serial = None;
         let mut location = location.clone();
