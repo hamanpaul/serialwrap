@@ -75,6 +75,9 @@ pub enum HubCmd {
     /// 測試用：hub 在下一輪頂端（取 `input_epoch` 快照之後、`mux.wait` 之前）停住直到 gate 釋放。
     #[cfg(feature = "test-fakes")]
     TestStall(Arc<StallGate>),
+    /// 測試用：在佇列消費中交握，固定並發入列的順序。
+    #[cfg(feature = "test-fakes")]
+    TestRun(Box<dyn FnOnce() + Send>),
 }
 
 /// 測試用：`HubCmd::TestStall` 的閘門。
@@ -1099,6 +1102,8 @@ impl Hub {
             }
             #[cfg(feature = "test-fakes")]
             HubCmd::TestStall(gate) => self.stall_next = Some(gate),
+            #[cfg(feature = "test-fakes")]
+            HubCmd::TestRun(run) => run(),
         }
     }
 

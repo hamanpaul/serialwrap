@@ -371,6 +371,7 @@ struct FakeGateEvents {
     next_wd: i32,
     live: HashMap<String, i32>,
     queue: Vec<HeldEvent>,
+    fail_drain: bool,
 }
 
 struct FakeGateSource(Arc<Mutex<FakeGateEvents>>);
@@ -397,7 +398,9 @@ impl HeldEventSource for FakeGateSource {
     }
 
     fn drain(&mut self, out: &mut Vec<HeldEvent>) -> Result<(), String> {
-        out.append(&mut lock(&self.0).queue);
+        let mut ev = lock(&self.0);
+        if ev.fail_drain { return Err("X15 測試事件來源故障".to_string()); }
+        out.append(&mut ev.queue);
         Ok(())
     }
 }
@@ -532,6 +535,11 @@ impl FakeConsoleFactory {
             events,
             warnings,
         });
+    }
+
+    /// X15：讓已啟用的事件來源持續失敗，驗證 fallback 的掃描成本。
+    pub fn fail_scan_gate_source(&self) {
+        lock(&self.fake_gate().expect("先啟用事件開關").events).fail_drain = true;
     }
 
     fn fake_gate(&self) -> Option<FakeGate> {

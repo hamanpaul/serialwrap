@@ -851,3 +851,59 @@ fn c6_x17_telnet_129_iac_chunks_and_controls_share_quota_and_fifo() {
         assert_eq!(t.status().ring_dropped.lock().unwrap().get(&cid).copied().unwrap_or(0), 0);
     }
 }
+
+
+#[test]
+fn c6_x15_fallback_rx_does_not_add_proc_scans() {
+    let t = HubHarness::pty("COM0");
+    let clock = t.clock.clone();
+    t.fake.enable_scan_gate(Box::new(move || clock.mono_ns()));
+    let c = t.adopt_pty_with(FakeIo::unbounded());
+    t.fake.set_held(Some(Default::default()));
+    t.settle(); t.advance(Duration::from_secs(4)); t.settle();
+    t.fake.fail_scan_gate_source();
+    let scans = t.fake.held_calls();
+    for _ in 0..200 {
+        t.clock.advance_now(Duration::from_millis(10));
+        assert!(t.reader_push(b"x")); c6_wait(&t);
+    }
+    assert!(t.fake.scan_gate_stats().unwrap().fallbacks > 0);
+    assert!(t.fake.held_calls() - scans <= 1, "X15：fallback 只沿用每 3 秒掃描，實際新增 {}", t.fake.held_calls() - scans);
+    assert_eq!(c.written(), vec![b'x'; 200]);
+    let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"now")); c6_wait(&t);
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1, "X15：fallback 立即逐塊喚醒");
+    assert!(c.written().ends_with(b"now"));
+}
+
+#[test]
+fn c6_batch_counts_rx_arriving_during_queue_processing() {
+    let t = HubHarness::pty("COM0");
+    c6_wait(&t);
+    let batches = t.status().c6_rx_batches.load(Ordering::Relaxed);
+    let tap = t.hub.tap();
+    // 入場時 RX 仍為空；回呼在正式 process_queues 內才讓 reader 入列。
+    t.hub.cmd.try_send(HubCmd::TestRun(Box::new(move || {
+        assert!(tap.push(b"during", &|_| {}));
+    }))).unwrap();
+    t.hub.waker.wake(); c6_wait(&t);
+    assert_eq!(t.status().c6_rx_batches.load(Ordering::Relaxed) - batches, 1,
+        "V053-20db01f-3：依實際處理的 RX 計批數");
+}
+
+#[test]
+fn c6_batch_does_not_count_rx_behind_full_control_quota() {
+    let t = HubHarness::pty("COM0");
+    t.settle(); t.stall();
+    let batches = t.status().c6_rx_batches.load(Ordering::Relaxed);
+    let cmd = t.hub.cmd.clone();
+    t.hub.cmd.try_send(HubCmd::TestRun(Box::new(move || {
+        // 第 65 筆控制在 RX 之後；前 64 筆的界線均為 0。
+        cmd.try_send(HubCmd::TestRun(Box::new(|| {}))).unwrap();
+    }))).unwrap();
+    for _ in 1..64 { t.hub.cmd.try_send(HubCmd::TestRun(Box::new(|| {}))).unwrap(); }
+    assert!(t.reader_push(b"after-controls"));
+    t.unstall(); c6_wait(&t);
+    assert_eq!(t.status().c6_rx_batches.load(Ordering::Relaxed) - batches, 1,
+        "V053-20db01f-3：零 RX 的一輪不能多算一批");
+}
