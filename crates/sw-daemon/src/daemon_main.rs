@@ -1544,7 +1544,25 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         before_release: hooks.before_release_commit.clone(),
         after_release: hooks.after_release_commit.clone(),
     });
-    let manager = SessionManager::new(ManagerDeps {
+    // issue 435 D5：沿用這一次初次掃描，在 RELEASED 列實體化前提供別名；rank、update 與 watcher baseline 共用它。
+    let mut src = (p.devices)(DeviceSelection {
+        by_id_dir: PathBuf::from(&dirs.by_id_dir),
+        by_path_dir: PathBuf::from(&dirs.by_path_dir),
+        exclude_coms: {
+            // D-12：com0com Console-side pair 永不被列舉成受管 UART。
+            let mut coms = cfg.windows_exclude_coms();
+            for port in serial_console_excludes(&cfg, &p.caps, &|m: String| warn(m)) {
+                if !coms.contains(&port) {
+                    coms.push(port);
+                }
+            }
+            coms
+        },
+        test_allowlist: allow.enabled.then(|| allow.coms.clone()),
+    });
+    hooks.trace(Stage::InitialScan);
+    let initial = DeviceWatcher::initial_scan(&mut *src).unwrap_or_default(); // DF-14：先掃描
+    let manager = SessionManager::new_with_initial_devices(ManagerDeps {
         serial: p.serial.clone(),
         uart_excl: p.uart_excl.clone(),
         console: p.console.clone(),
@@ -1564,16 +1582,15 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         fs: p.fs.clone(),
         warn: warn.clone(),
         device_dirs: sw_core::device_declaration::DeviceDirs::from(&dirs),
-        // BC-34 Y7／Y12d：建構後緊接初次掃描與 `update_devices`（見下方 `Stage::InitialScan`～`Stage::UpdateDevices`），
-        // Y7 WARNING 延到初次掃描分類。
+        // BC-34 Y7／Y12d：Y7 WARNING 延到下方 `update_devices` 依同一份初次掃描分類。
         defer_override_warnings_to_first_scan: true,
-    });
+    }, &initial);
     if let Some(hook) = &hooks.on_manager {
         hook(manager.clone());
     }
     if let Some(msg) = manager.startup_error() {
         // Python `SessionManager.__init__` 的 `_save_state` 拋出未捕捉例外（孤立 surrogate 的 UnicodeEncodeError）：
-        // 尚未掃描／attach、state.json 不動、rc 1（審查 47c7b25 #1）。
+        // 尚未 attach、state.json 不動、rc 1（審查 47c7b25 #1）。
         let text = format!("{}\n{msg}\n", sw_core::state_store::PY_TRACEBACK_HEAD);
         daemon_log::fatal(&text, &text);
         manager.begin_shutdown();
@@ -1601,7 +1618,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     stage0.kill_after_save(false);
     manager.set_persist_observer(stage0);
     if let Err(e) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_RPC_BACKEND") {
-        // Python `_build_server` 於 service 建構後、`service.start()` 前拋出：尚未掃描／attach。
+        // Python `_build_server` 於 service 建構後、`service.start()` 前拋出：尚未 attach。
         backend_env_error(&e);
         manager.begin_shutdown();
         let _ = manager.shutdown(DRAIN_BUDGET);
@@ -1652,23 +1669,6 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     };
     manager.add_rx_observer(engine.clone());
 
-    let mut src = (p.devices)(DeviceSelection {
-        by_id_dir: PathBuf::from(&dirs.by_id_dir),
-        by_path_dir: PathBuf::from(&dirs.by_path_dir),
-        exclude_coms: {
-            // D-12：com0com Console-side pair 永不被列舉成受管 UART。
-            let mut coms = cfg.windows_exclude_coms();
-            for port in serial_console_excludes(&cfg, &p.caps, &|m: String| warn(m)) {
-                if !coms.contains(&port) {
-                    coms.push(port);
-                }
-            }
-            coms
-        },
-        test_allowlist: allow.enabled.then(|| allow.coms.clone()),
-    });
-    hooks.trace(Stage::InitialScan);
-    let initial = DeviceWatcher::initial_scan(&mut *src).unwrap_or_default(); // DF-14：先掃描
     hooks.trace(Stage::Rank);
     // BC-34 Y12：以掃描結果（含別名）排序，YAML target 經別名宣告的板不占動態 COM。
     manager.prepare_dynamic_rank_devices(&initial);
@@ -2107,7 +2107,7 @@ pub struct DaemonHooks {
     pub trace: Option<Box<dyn Fn(TraceEvent) + Send + Sync>>,
     pub block_flash_endpoint_stop: bool,
     pub rpc_call: Option<Box<dyn Fn(&str) + Send + Sync>>,
-    /// `SessionManager` 建立後（任何掃描／attach 之前）呼叫一次，供停止序測試直接注入 watcher 事件與 control 事件。
+    /// `SessionManager` 建立後（任何 attach 之前）呼叫一次，供停止序測試直接注入 watcher 事件與 control 事件。
     pub on_manager: Option<Box<dyn Fn(Arc<SessionManager>) + Send + Sync>>,
 }
 
