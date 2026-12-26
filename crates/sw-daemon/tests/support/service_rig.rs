@@ -773,6 +773,7 @@ struct ServiceRigBuildOptions {
     line_quiet_override: RigLineQuiet,
     /// `true`＝時鐘只由測試推進（threaded FakeClock）；`false`＝既有的非 threaded 時鐘（`sleep` 自行推進）。
     controlled_clock: bool,
+    console_ports: sw_proto::config_types::ConsolePorts,
 }
 
 impl ServiceRigBuildOptions {
@@ -796,6 +797,7 @@ impl ServiceRigBuildOptions {
             clock: None,
             line_quiet_override: RigLineQuiet::Fixed(0),
             controlled_clock: false,
+            console_ports: Default::default(),
         }
     }
 }
@@ -1072,6 +1074,22 @@ impl ServiceRig {
     /// 原生 loopback TCP listener 與 ConsoleMux，UART 仍使用 FakeSerialBackend。
     pub fn with_native_tcp_console() -> ServiceRig {
         Self::with_native_tcp_console_config(None, false)
+    }
+
+    /// SC-40：固定 TCP port；只用 FakeSerialBackend 與原生 loopback。
+    pub fn with_console_ports(port: u16) -> ServiceRig {
+        let factory = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
+            created: Mutex::new(Vec::new()), native_tcp: true, native_com0com: false,
+            serial_console: None, opened_serial_consoles: Mutex::new(Vec::new()),
+        });
+        let mut options = ServiceRigBuildOptions::legacy(Some(factory), None, None, None, LoadedState::default(), None);
+        options.console_ports.ports.insert(BY_ID_A.into(), port);
+        Self::build_with_code_identity_and_state_fs_and_observers(
+            RigSpec { yaml: format!("{TEMPLATES}targets:\n{}", target_line("COM0", BY_ID_A)),
+                devices: vec![(BY_ID_A.into(), REAL_A.into())], explicit_target_count: 1,
+                allowlist: None, wait_ready: vec!["COM0".into()] },
+            options, Arc::new(RigFs::default()), Vec::new())
     }
 
     /// 原生 TCP listener 加 `windows.serial_console` map；測試可選擇 fake 或實際 com0com console 埠。
@@ -1446,6 +1464,7 @@ impl ServiceRig {
             clock,
             line_quiet_override,
             controlled_clock,
+            console_ports,
         } = options;
         let env = env.unwrap_or_else(|| Arc::new(FakeEnv::default()));
         let serial = FakeSerialBackend::new();
@@ -1500,6 +1519,7 @@ impl ServiceRig {
                 Some(f) => f.clone() as Arc<dyn ConsoleTransportFactory>,
                 None => Arc::new(RigConsole),
             },
+            console_ports,
             windows_serial_console: console
                 .as_ref()
                 .and_then(|factory| factory.serial_console.clone()),
@@ -2075,6 +2095,7 @@ impl ServiceRig {
             uart_excl: excl.clone(),
             console: Arc::new(RigConsole),
             caps: sw_pal::fakes::posix_caps(),
+            console_ports: Default::default(),
             windows_serial_console: None,
             wal: wal.clone(),
             registry: registry.clone(),
