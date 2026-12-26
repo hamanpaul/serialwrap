@@ -6,19 +6,19 @@ use std::fs;
 use std::sync::Arc;
 use support::*;
 use sw_pal::proc_scan::PosixProcScan;
-use sw_pal::service_ctl::{ServiceResult, SupervisionMode};
+use sw_pal::service_ctl::ServiceResult;
 use sw_proto::pyjson::{PyDict, PyValue};
 use tempfile::TempDir;
 
 const PID: u32 = 22801;
 
-fn fixture(state: &str, pending: &str) -> TempDir {
+fn fixture(t: &TestEnv, state: &str, pending: &str) -> TempDir {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join(PID.to_string());
     fs::create_dir(&dir).unwrap();
     fs::write(
         dir.join("cmdline"),
-        b"serialwrapd\0--socket\0/tmp/issue228.sock\0",
+        format!("serialwrapd\0--socket\0{}\0", t.default_socket()).as_bytes(),
     )
     .unwrap();
     fs::write(dir.join("comm"), "serialwrapd\n").unwrap();
@@ -43,8 +43,6 @@ fn fixture(state: &str, pending: &str) -> TempDir {
 }
 
 fn failed_stop(t: &TestEnv) {
-    t.service()
-        .set_main_pid(&SupervisionMode::SystemdUser, Ok(Some(PID)));
     t.service().respond(ServiceResult {
         ok: false,
         mode: "systemd-user".into(),
@@ -85,7 +83,7 @@ fn diagnostics(doc: &PyDict) -> &PyDict {
 fn w1_service_and_routed_daemon_stop_report_d_state() {
     for args in [vec!["service", "stop"], vec!["daemon", "stop"]] {
         let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
-        let root = fixture("D (disk sleep)", "0000000000000100");
+        let root = fixture(&t, "D (disk sleep)", "0000000000000100");
         failed_stop(&t);
         let (rc, doc, err) = run(&t, &root, &args);
         assert_eq!(rc, 2);
@@ -101,7 +99,7 @@ fn w1_service_and_routed_daemon_stop_report_d_state() {
 #[test]
 fn w2_doctor_reports_kill_pending_d_separately_from_multi_open() {
     let t = TestEnv::posix();
-    let root = fixture("D (disk sleep)", "0000000000000100");
+    let root = fixture(&t, "D (disk sleep)", "0000000000000100");
     // exit_group 期間 cmdline 可能已清空，仍須以 comm 找到殘留的 Rust daemon。
     fs::write(root.path().join(PID.to_string()).join("cmdline"), b"").unwrap();
     let (_, doc, _) = run(&t, &root, &["doctor"]);
@@ -131,7 +129,7 @@ fn w2_doctor_reports_kill_pending_d_separately_from_multi_open() {
 fn w3_zombie_and_vanished_are_stopped_and_unreadable_is_unknown() {
     for state in ["Z (zombie)", "R (running)"] {
         let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
-        let root = fixture(state, "0000000000000000");
+        let root = fixture(&t, state, "0000000000000000");
         if state.starts_with('R') {
             fs::remove_file(root.path().join(PID.to_string()).join("status")).unwrap();
         }
@@ -144,7 +142,7 @@ fn w3_zombie_and_vanished_are_stopped_and_unreadable_is_unknown() {
         assert!(!err.contains("再送 SIGKILL 無效"));
     }
     let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
-    let root = fixture("R (running)", "0000000000000000");
+    let root = fixture(&t, "R (running)", "0000000000000000");
     let status = root.path().join(PID.to_string()).join("status");
     fs::remove_file(&status).unwrap();
     fs::create_dir(&status).unwrap();
@@ -160,7 +158,7 @@ fn w3_zombie_and_vanished_are_stopped_and_unreadable_is_unknown() {
 #[test]
 fn w4_diagnostics_preserve_stop_result_clock_and_actions() {
     let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
-    let root = fixture("R (running)", "0000000000000000");
+    let root = fixture(&t, "R (running)", "0000000000000000");
     failed_stop(&t);
     let before = t.clock().elapsed();
     let (rc, doc, err) = run(&t, &root, &["service", "stop"]);
@@ -183,7 +181,7 @@ fn w4_diagnostics_preserve_stop_result_clock_and_actions() {
 #[test]
 fn w4_success_has_no_diagnostic_or_extra_stop() {
     let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
-    let root = fixture("R (running)", "0000000000000000");
+    let root = fixture(&t, "R (running)", "0000000000000000");
     let (rc, doc, _) = run(&t, &root, &["service", "stop"]);
     assert_eq!(rc, 0);
     assert!(doc.get("stop_diagnostics").is_none());
@@ -208,7 +206,7 @@ fn w5_recovery_documents_separate_stall_from_stuck_stop() {
 #[test]
 fn w3_missing_wchan_with_live_status_is_not_stopped() {
     let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
-    let root = fixture("R (running)", "0000000000000000");
+    let root = fixture(&t, "R (running)", "0000000000000000");
     fs::remove_file(root.path().join(PID.to_string()).join("wchan")).unwrap();
     failed_stop(&t);
     let (_, doc, _) = run(&t, &root, &["service", "stop"]);
@@ -226,7 +224,7 @@ fn w3_missing_wchan_with_live_status_is_not_stopped() {
 fn w2_doctor_d_without_pending_kill_and_zombie_are_not_stuck() {
     for state in ["D (disk sleep)", "Z (zombie)"] {
         let t = TestEnv::posix();
-        let root = fixture(state, "0000000000000000");
+        let root = fixture(&t, state, "0000000000000000");
         let (_, doc, _) = run(&t, &root, &["doctor"]);
         let text = format!("{doc:?}");
         assert!(!text.contains("再送 SIGKILL 無效"));
@@ -238,10 +236,9 @@ fn w2_doctor_d_without_pending_kill_and_zombie_are_not_stuck() {
 #[test]
 fn w3_failed_stop_with_unknown_pid_explicitly_degrades() {
     let t = TestEnv::posix().with_supervisor_state("systemd-user", true, true);
-    let root = fixture("D (disk sleep)", "0000000000000100");
+    let root = fixture(&t, "D (disk sleep)", "0000000000000100");
     failed_stop(&t);
-    t.service()
-        .set_main_pid(&SupervisionMode::SystemdUser, Err("permission".into()));
+    fs::remove_file(root.path().join(PID.to_string()).join("cmdline")).unwrap();
     let (rc, doc, err) = run(&t, &root, &["service", "stop"]);
     assert_eq!(rc, 2);
     let d = diagnostics(&doc);
@@ -258,12 +255,17 @@ fn w4_failed_stop_does_not_add_systemctl_query_or_timeout() {
         .with_supervisor_state("systemd-user", true, true)
         .with_command_raw(
             &["systemctl", "--user", "stop", "serialwrap"],
-            1, b"", b"stop timed out\n",
+            1,
+            b"",
+            b"stop timed out\n",
         );
     t.use_real_service();
-    let root = fixture("D (disk sleep)", "0000000000000100");
+    let root = fixture(&t, "D (disk sleep)", "0000000000000100");
     let (rc, _, _) = run(&t, &root, &["service", "stop"]);
     assert_eq!(rc, 2);
-    assert_eq!(t.calls(), vec![vec!["systemctl", "--user", "stop", "serialwrap"]]);
+    assert_eq!(
+        t.calls(),
+        vec![vec!["systemctl", "--user", "stop", "serialwrap"]]
+    );
     assert_eq!(t.sysenv_timeouts(), vec![None]);
 }

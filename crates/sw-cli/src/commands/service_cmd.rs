@@ -111,13 +111,14 @@ pub fn run_service(ns: &Namespace, ctx: &mut CliCtx) -> i32 {
         return finish_service_action_response(ctx, response, request, |_, _, _, _| None);
     }
     // on-demand／未知模式不呼叫任何監管後端（Python `service_action` 亦不呼叫 systemctl）；結果與 NO_SYSTEMD 相同。
+    let stop_pids = stop_diagnostic_pids(ctx, &mode, action, local_endpoint.as_deref());
     let result = if mode.is_supervised() {
         ctx.p.service.action(&mode, action, with_sudo)
     } else {
         no_systemd_result(&mode, action)
     };
 
-    let mut resp = stop_result_with_diagnostics(ctx, &result, &mode, action);
+    let mut resp = stop_result_with_diagnostics(ctx, &result, &mode, action, &stop_pids);
     if let Some(raw) = raw_mode_json {
         resp.insert("mode", raw);
     }
@@ -587,25 +588,76 @@ fn service_action_response_unlocked(
         }
     }
 
+    let stop_pids = stop_diagnostic_pids(ctx, mode, action, endpoint);
     let result = if mode.is_supervised() {
         ctx.p.service.action(mode, action, with_sudo)
     } else {
         no_systemd_result(mode, action)
     };
     let code = if result.ok { 0 } else { 2 };
-    (stop_result_with_diagnostics(ctx, &result, mode, action), code)
+    (stop_result_with_diagnostics(ctx, &result, mode, action, &stop_pids), code)
+}
+
+// 停止前只讀 proc 的命令列身分，保留退出途中 cmdline 消失前的 PID。
+// 不查 systemctl MainPID（其既有實作可另等五秒），也不以其他 endpoint 的 daemon 猜測目標。
+fn stop_diagnostic_pids(
+    ctx: &CliCtx<'_>,
+    mode: &SupervisionMode,
+    action: ServiceAction,
+    endpoint: Option<&str>,
+) -> Vec<u32> {
+    if !matches!(
+        mode,
+        SupervisionMode::SystemdUser | SupervisionMode::SystemdSystem
+    ) || !matches!(action, ServiceAction::Stop | ServiceAction::Restart)
+    {
+        return Vec::new();
+    }
+    let Some(endpoint) = endpoint else {
+        return Vec::new();
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let normalize = |endpoint: &str| {
+        crate::commands::daemon_cmd::normalize_endpoint_for_context(ctx, endpoint, &cwd)
+    };
+    let target = normalize(endpoint);
+    let mut pids = ctx
+        .p
+        .procs
+        .serialwrapd_instances()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|daemon| {
+            daemon
+                .socket
+                .as_deref()
+                .is_some_and(|socket| normalize(socket) == target)
+        })
+        .map(|daemon| daemon.pid)
+        .collect::<Vec<_>>();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
 fn stop_result_with_diagnostics(
-    ctx: &CliCtx<'_>, result: &ServiceResult, mode: &SupervisionMode, action: ServiceAction,
+    ctx: &CliCtx<'_>,
+    result: &ServiceResult,
+    mode: &SupervisionMode,
+    action: ServiceAction,
+    pids: &[u32],
 ) -> PyDict {
     let mut response = result_to_pydict(result);
     // systemctl 已完成原有停止等待後才讀診斷；不增加等待、不重試、不送訊號。
-    if !result.ok && matches!(action, ServiceAction::Stop | ServiceAction::Restart)
-        && matches!(mode, SupervisionMode::SystemdUser | SupervisionMode::SystemdSystem)
-        && result.rc.is_some() {
-        let pids = ctx.p.service.main_pid(mode).ok().flatten().into_iter().collect::<Vec<_>>();
-        crate::stop_diagnostics::attach(ctx, &mut response, &pids);
+    if !result.ok
+        && matches!(action, ServiceAction::Stop | ServiceAction::Restart)
+        && matches!(
+            mode,
+            SupervisionMode::SystemdUser | SupervisionMode::SystemdSystem
+        )
+        && result.rc.is_some()
+    {
+        crate::stop_diagnostics::attach(ctx, &mut response, pids);
     }
     response
 }
