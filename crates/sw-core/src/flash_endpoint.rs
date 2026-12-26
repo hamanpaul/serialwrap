@@ -30,7 +30,7 @@ pub use detect::{detect_mcu_line, DetectResult, DetectStatus, ProbeTransport};
 pub use holder_watch::watch_flasher_disconnect;
 pub use pump::pump_endpoint_to_sink;
 
-/// 端點 thread 等可讀的上限（Python `FlashEndpoint(grace=0.3)`）。
+/// 保留既有建構入口的相容值；閒置已改等事件，正式版另有 30 秒診斷保底。
 pub const ENDPOINT_GRACE: Duration = Duration::from_millis(300);
 /// `stop()` join 端點 thread 的上限（Python `self._thread.join(timeout=2.0)`）。
 pub const ENDPOINT_JOIN: Duration = Duration::from_secs(2);
