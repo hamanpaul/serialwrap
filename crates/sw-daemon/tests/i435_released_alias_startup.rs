@@ -64,6 +64,7 @@ struct Run {
     scans_before_watcher: usize,
     opens: Vec<usize>,
     tx: Vec<usize>,
+    reclaim: Option<PyDict>,
 }
 
 /// 在 WatcherStart 明確事件取樣（尚未啟動 watcher）；EndpointWritten 事件通知 client 停機。
@@ -76,7 +77,29 @@ fn run(
     late: Option<Vec<(String, DeviceInfo)>>,
     extra_target: bool,
 ) -> Run {
-    let (mut platform, handles) = in_process_platform_with_handles(&env.vars, devices.clone(), Fixture::None);
+    run_with_reclaim(env, declared, devices, fail_first, late, extra_target, false)
+}
+
+fn run_with_reclaim(
+    env: &IsolatedEnv,
+    declared: &str,
+    devices: Vec<(String, DeviceInfo)>,
+    fail_first: bool,
+    late: Option<Vec<(String, DeviceInfo)>>,
+    extra_target: bool,
+    reclaim: bool,
+) -> Run {
+    let (mut platform, mut handles) = in_process_platform_with_handles(&env.vars, devices.clone(), Fixture::None);
+    // 初次離線的板也登錄可觀察的假裝置，避免「沒有受測 handle」使零開埠斷言空泛成立。
+    if let Some(snapshot) = &late {
+        for (_, info) in snapshot {
+            if !devices.iter().any(|(_, d)| d.real_path == info.real_path) {
+                handles.devices.push(handles.serial.add_device(&info.real_path));
+            }
+        }
+    }
+    // D4 固定牆鐘，讓既有 YAML alias 的 updated_at 不掩蓋 state.json 的逐位元組比較。
+    platform.clock = sw_pal::fakes::FakeClock::at(0, 1_798_243_200_000_000);
     let extra = if extra_target {
         format!("  - {{com: COM1, profile: new, alias: second, device_by_id: {}}}\n", devices[0].0)
     } else { String::new() };
@@ -85,6 +108,8 @@ fn run(
     )).unwrap();
     let scans = Arc::new(AtomicUsize::new(0));
     let count = scans.clone();
+    let reclaim_reply = Arc::new(Mutex::new(None));
+    let reclaim_hook = reclaim_reply.clone();
     platform.devices = Box::new(move |_| Box::new(Source {
         devices: devices.clone(), scans: count.clone(), fail_first,
     }));
@@ -106,9 +131,15 @@ fn run(
                 let mut result = observed_hook.lock().unwrap();
                 result.0 = m.list_sessions();
                 result.2 = scans_hook.load(Ordering::SeqCst);
+                if reclaim {
+                    *reclaim_hook.lock().unwrap() = Some(m.route(NEW, sw_core::session_core::SessionRequest::DeviceAttach { force: false }, GUARD).unwrap());
+                }
                 if let Some(snapshot) = &late {
                     m.update_devices(snapshot);
                     m.bootstrap_attach();
+                    for (name, _) in snapshot {
+                        assert!(m.wait_attach_idle_for_test(name, GUARD), "上線通知必須完成，不能留下自動開埠在途");
+                    }
                     result.1 = m.list_sessions();
                 }
             }
@@ -121,9 +152,11 @@ fn run(
     let (sessions, late_sessions, scans_before_watcher) = observed.lock().unwrap().clone();
     let bytes = fs::read(env.state_dir.join("state.json")).unwrap();
     let (state, _) = load_state(&env.state_dir.join("state.json"), &*sw_pal::native().fs).unwrap();
+    let reclaim = reclaim_reply.lock().unwrap().clone();
     Run { sessions, late_sessions, state, bytes, scans_before_watcher,
         opens: handles.devices.iter().map(|d| d.open_attempts()).collect(),
-        tx: handles.devices.iter().map(|d| d.tx_len()).collect() }
+        tx: handles.devices.iter().map(|d| d.tx_len()).collect(),
+        reclaim }
 }
 
 fn state_of(rows: &[PyDict], sid: &str) -> Option<String> {
@@ -135,6 +168,7 @@ fn assert_moved(r: &Run, name: &str) {
     assert_eq!(state_of(&r.sessions, NEW).as_deref(), Some("RELEASED"), "{:?}", r.sessions);
     assert_eq!(state_of(&r.sessions, OLD), None, "舊 session 不得重建");
     assert_eq!(r.sessions.len(), 1, "同板只有一個 session");
+    assert_eq!(r.sessions[0].get("last_error"), Some(&PyValue::Null), "在線板應仍可由 target 收回，不得誤報離線");
     assert_eq!(r.state.released.get(NEW), Some(&row(name)), "保留原始 released 欄位與路徑");
     assert!(!r.state.released.contains_key(OLD));
     assert!(!r.state.bindings.contains_key(OLD));
@@ -253,4 +287,17 @@ fn d3_two_yaml_declarers_do_not_take_over_old_row() {
     assert!(r.state.released.contains_key(OLD));
     assert!(!r.state.released.contains_key(NEW));
     assert!(r.opens.iter().all(|n| *n == 0));
+}
+
+/// D1／Y9：搬移後仍可明確用新 target 的 YAML profile 收回，啟動本身維持 RELEASED。
+#[test]
+fn d1_explicit_reclaim_uses_current_yaml_target() {
+    let env = isolated_env();
+    let id = env.by_id_dir.join("usb-A").display().to_string();
+    let path = env.by_path_dir.join("port-A").display().to_string();
+    seed(&env, &id);
+    let r = run_with_reclaim(&env, &path, vec![board(&id, &path, REAL)], false, None, false, true);
+    assert_eq!(state_of(&r.sessions, NEW).as_deref(), Some("RELEASED"));
+    assert_eq!(r.reclaim.as_ref().unwrap().get("ok"), Some(&PyValue::Bool(true)), "{:?}", r.reclaim);
+    assert_eq!(r.opens, vec![1]);
 }
