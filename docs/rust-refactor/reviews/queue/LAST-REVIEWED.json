@@ -131,5 +131,6 @@
   "feature/v053-c1-console-scan": "8afdb82",
   "feature/329-release-keeps-pty": "8ea4bb0",
   "fix/415-gate-quiet": "16b30d2",
-  "feature/v053-coverage-cli": "1974084"
+  "feature/v053-coverage-cli": "1974084",
+  "feature/v053-rx": "6744bd9"
 }
