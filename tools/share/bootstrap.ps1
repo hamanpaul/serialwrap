@@ -134,6 +134,8 @@ function Invoke-Program([string]$Program, [string[]]$Arguments) {
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $Program
     $info.UseShellExecute = $false
+    # cd 不會改變 PowerShell 行程本身的工作目錄；相對的 --keep-log 要以使用者看到的目錄為準。
+    $info.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
     $info.Arguments = (@($Arguments | ForEach-Object { ConvertTo-Argument $_ })) -join ' '
     $process = [Diagnostics.Process]::Start($info)
     # Ctrl+C 會同時送到子程序；一定等它撤權並釋放 COM 後才往下清理。
