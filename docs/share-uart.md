@@ -87,11 +87,14 @@ PS> serialwrap share stop --discard-log
 
 **清理。** 分享結束且沒有 `journal.json` 時刪除自己的 `bundle-*`；還有紀錄待處置時保留，`-Stop` 核對後重用同一份，不必重新下載。清理前先獨占開啟清單內的每個檔案，任一個使用中就整包不動；清單以外的檔案、不符命名的目錄與連結一律保留。
 
+**重開機後的補清。** 記下的 pid 可能已由系統服務使用，目前使用者連查詢都不允許。這時改由 Windows 的行程清單取得建立時間，不需要該行程的權限：建立時間不同或已沒有這個 pid，就證明原本的行程已結束；相同或取不到清單則保留並說明。取用前先以自己的行程核對清單與正常查詢的建立時間一致。不以開機時間推算，它會隨系統校時改變，可能把仍在執行的行程當成已結束。
+
 **打包。** Linux bundle 納入 `serialwrap-share-client`，Windows bundle 納入 `serialwrap-share.exe`，都放在 `versions/<版本>/bin/`，並記入 manifest 的 `components.share`。Windows 另記錄 cloudflared 的固定版本、位址與 SHA-256，bundle 本身不含它。固定版本的唯一來源是 `tools/share/provider.json`。下載檔名不寫進 manifest，由位址的最後一段取得。
 
 **驗證界線。** `tests/test_share_bootstrap.py` 在 Linux 以 PowerShell 7 執行正式腳本，只替換「平台」區段。以下須在原生 Windows 執行，尚無證據：
 
 - `scripts/stage0/win-pytest.sh -m windows_native tests/test_share_bootstrap.py`：Windows PowerShell 5.1 與 pwsh 執行未替換的腳本，核對路徑含空白與非 ASCII、目錄 ACL、摘要不符、執行中的檔案不被刪除。使用假執行檔與本機 mirror，不開 COM。
+- `sw_pal-<hash>.exe share_host::`：含把自己的子行程設為無權限開啟後，依建立時間判定已結束或保留，以及行程清單的建立時間與正常查詢完全相同。不開 COM。
 - 乾淨 Windows 11 標準使用者、Ctrl+C 在 Windows 主控台的行為、防毒對一行命令的反應，屬 W7。
 
 ## WSL／Linux 連線端（W4）

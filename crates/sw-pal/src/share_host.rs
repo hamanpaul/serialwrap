@@ -17,6 +17,8 @@ use posix as native;
 mod windows;
 #[cfg(windows)]
 use windows as native;
+#[cfg(any(windows, test))]
+mod listed;
 
 /// 本使用者專用的分享工作目錄位置；只回路徑，不建立。非 Windows 沒有正式位置。
 pub fn base_dir() -> io::Result<PathBuf> {
@@ -64,6 +66,7 @@ pub enum Ending {
     /// 確認是同一個行程，已終止並等到它結束。
     Ended,
     /// 仍在執行但無法證明就是它，或無法終止；呼叫端必須保留資源並說明。
+    /// 沒有權限查看的行程，只要建立時間不同就是 [`Ending::Gone`]，不會落到這裡。
     Unproven,
 }
 impl ProcessMark {

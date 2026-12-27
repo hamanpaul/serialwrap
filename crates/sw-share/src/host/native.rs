@@ -804,8 +804,14 @@ fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
         }
     };
     let done = dispose(&home, choice, &Stop::default());
-    if matches!(choice, LogChoice::Keep(_)) && done.as_ref().is_ok_and(|v| v["log"].is_null()) {
-        say("沒有可匯出的 RX 紀錄。");
+    if let (LogChoice::Keep(wanted), Ok(done)) = (choice, &done) {
+        // 之前已匯出並確認過的那一份仍在時，不會再依這次的位置另存。
+        let same = |kept: &str| matches!((share_host::identity(Path::new(kept)), share_host::identity(wanted)), (Ok(a), Ok(b)) if a == b);
+        match done["log"].as_str() {
+            None => say("沒有可匯出的 RX 紀錄。"),
+            Some(kept) if !same(kept) => say(&format!("RX 紀錄先前已保留在 {kept}，沒有另存到 {}。", wanted.display())),
+            Some(_) => {}
+        }
     }
     done.map_err(|f| if f.message.contains(HOW) { Failure::new(f.code, format!("分享已停止，但{}", f.message)) } else { f })
 }

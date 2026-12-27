@@ -1,5 +1,5 @@
 //! Windows 正式實作：限使用者 DACL、kill-on-close Job Object、named pipe 控制通道。
-use super::{Ending, ProcessMark};
+use super::{listed, Ending, ProcessMark};
 use crate::fs_ops::windows as acl;
 use std::{
     fs::File,
@@ -14,10 +14,12 @@ use std::{
     ptr,
     time::{Duration, Instant},
 };
+use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows_sys::Win32::{
     Foundation::{
         CloseHandle, SetHandleInformation, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY,
-        ERROR_PIPE_CONNECTED, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        ERROR_PIPE_CONNECTED, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
+        WAIT_OBJECT_0,
     },
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::{
@@ -38,6 +40,7 @@ use windows_sys::Win32::{
             CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
+        WindowsProgramming::SYSTEM_PROCESS_INFORMATION,
     },
 };
 
@@ -122,6 +125,33 @@ fn open_process(pid: u32, access: u32) -> io::Result<Option<File>> {
     // SAFETY: 剛取得的 handle 由此唯一持有；只借用它的關閉行為，不當成檔案讀寫。
     Ok(Some(unsafe { File::from_raw_handle(handle) }))
 }
+// 公開宣告把建立時間放在保留區段內：工作集大小、缺頁數、執行緒數上限與週期數共 24 位元組之後。
+const _: () = assert!(
+    listed::CREATED == std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, Reserved1) + 24
+        && listed::PID == std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessId)
+);
+/// 不開啟行程就取得它的建立時間；意義見 [`listed::created`]。
+fn created_unopened(pid: u32) -> Option<Option<u64>> {
+    // 從 512 KB 開始，每次加倍，最多 64 MB。
+    for shift in 0..8 {
+        let mut list = vec![0u64; (64 << 10) << shift];
+        let size = u32::try_from(list.len() * 8).ok()?;
+        // SAFETY: list 對齊 8 位元組，可寫入 size 個位元組；不需要實際長度時最後一個參數可為 null。
+        let status = unsafe { NtQuerySystemInformation(SystemProcessInformation, list.as_mut_ptr().cast(), size, ptr::null_mut()) };
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            continue;
+        }
+        // 先以本行程對照兩種來源的建立時間；對不上就不採用，不得把仍在執行的行程當成已結束。
+        // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
+        let own = created(unsafe { GetCurrentProcess() });
+        return if status >= 0 && own.is_some() && listed::created(&list, std::process::id()) == Some(own) {
+            listed::created(&list, pid)
+        } else {
+            None
+        };
+    }
+    None
+}
 pub fn end(mark: &ProcessMark, limit: Duration) -> Ending {
     let query = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     // 沒有終止權限時仍要分辨「pid 已換人」與「無法處理」。
@@ -131,7 +161,8 @@ pub fn end(mark: &ProcessMark, limit: Duration) -> Ending {
         Err(_) => match open_process(mark.pid, query) {
             Ok(None) => return Ending::Gone,
             Ok(Some(held)) => (held, false),
-            Err(_) => return Ending::Unproven,
+            // 重開機後 pid 常由系統服務使用，連查詢都不允許；改用不需要權限的來源判斷是不是同一個。
+            Err(_) => return listed::verdict(mark, created_unopened(mark.pid)),
         },
     };
     let process = held.as_raw_handle();
@@ -361,6 +392,8 @@ mod tests {
     fn a_process_that_cannot_be_opened_is_judged_by_its_creation_time() {
         let mut child = worker();
         let mark = mark(&child).unwrap();
+        assert_eq!(created_unopened(mark.pid), Some(Some(mark.created)), "兩種來源的建立時間必須完全相同");
+        assert_eq!(created_unopened(u32::MAX - 3), Some(None), "沒有這個 pid");
         lock_out(&child);
         assert!(open_process(mark.pid, PROCESS_QUERY_LIMITED_INFORMATION).is_err(), "前提：這個行程確實開不了");
         let limit = Duration::from_secs(5);
