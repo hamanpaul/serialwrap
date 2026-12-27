@@ -42,7 +42,7 @@ fn invalid_handles_duplicates_and_wrong_slot_kinds_are_rejected_and_dropped() {
         assert!(dropped.load(Ordering::SeqCst));
         assert!(mux.remove(1).is_none());
     }
-    let listener = crate::console_tcp::windows::bind().unwrap();
+    let listener = crate::console_tcp::windows::bind_at(0).unwrap();
     let endpoint = listener.endpoint();
     mux.add_listener(1, listener).unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
@@ -79,7 +79,7 @@ fn invalid_handles_duplicates_and_wrong_slot_kinds_are_rejected_and_dropped() {
 #[test]
 fn loopback_events_payload_and_coalesced_wake_are_observed() {
     let mut mux = WinConsoleMux::create().unwrap();
-    let listener = crate::console_tcp::windows::bind().unwrap();
+    let listener = crate::console_tcp::windows::bind_at(0).unwrap();
     let endpoint = listener.endpoint().parse().unwrap();
     mux.add_listener(1, listener).unwrap();
     let mut peer = TcpStream::connect_timeout(&endpoint, Duration::from_secs(120)).unwrap();
