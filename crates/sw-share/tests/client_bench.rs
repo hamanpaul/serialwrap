@@ -16,6 +16,9 @@ use sw_share::{
     wire::{Client, Identity, Server},
     Daemon, DaemonError, Gateway, MonotonicClock,
 };
+#[path = "support/binaries.rs"]
+mod binaries;
+
 struct FakeDaemon {
     calls: Arc<Mutex<Vec<String>>>,
     fail_submit: Arc<AtomicBool>,
@@ -109,7 +112,10 @@ impl Fixture {
             while !quit.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut downstream, _)) => {
-                        let mut upstream = TcpStream::connect(address).unwrap();
+                        let Ok(mut upstream) = TcpStream::connect(address) else {
+                            let _ = downstream.shutdown(Shutdown::Both);
+                            continue;
+                        };
                         let mut d = downstream.try_clone().unwrap();
                         let mut u = upstream.try_clone().unwrap();
                         let ctrl = downstream.try_clone().unwrap();
@@ -153,13 +159,7 @@ impl Fixture {
         }
     }
     fn cli(&self, args: &[&str], input: &[u8]) -> std::process::Output {
-        let cli = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("serialwrap");
+        let cli = binaries::cli();
         let mut child = Command::new(cli)
             .args(args)
             .env_clear()

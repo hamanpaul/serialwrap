@@ -4,6 +4,9 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "../../sw-share/tests/support/binaries.rs"]
+mod binaries;
+
 fn cli_at(exe: &std::path::Path, args: &[&str], input: &[u8]) -> std::process::Output {
     let root = tempfile::tempdir().unwrap();
     let mut child = Command::new(exe)
@@ -23,7 +26,7 @@ fn cli_at(exe: &std::path::Path, args: &[&str], input: &[u8]) -> std::process::O
 }
 
 fn cli(args: &[&str], input: &[u8]) -> std::process::Output {
-    cli_at(std::path::Path::new(env!("CARGO_BIN_EXE_serialwrap")), args, input)
+    cli_at(binaries::cli(), args, input)
 }
 
 #[test]
@@ -53,7 +56,7 @@ fn used_invite_and_url_only_have_no_authority_code_stdin() {
 #[test]
 fn disconnect_diagnosis_requires_authenticated_evidence_missing_helper() {
     let bundle = tempfile::tempdir().unwrap();
-    let exe = bundle.path().join(if cfg!(windows) { "serialwrap.exe" } else { "serialwrap" });
+    let exe = bundle.path().join(format!("serialwrap{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(env!("CARGO_BIN_EXE_serialwrap"), &exe).unwrap();
     let result = cli_at(&exe, &["connect", "--code-stdin"], b"sw1:missing-helper-canary\n");
     assert_eq!(result.status.code(), Some(1));
