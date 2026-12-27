@@ -336,6 +336,23 @@ def test_relative_paths_are_resolved_where_the_user_is(scene: Scene, tmp_path: P
     _runs_where_the_user_is(scene, tmp_path)
 
 
+def _adds_tls12_to_an_old_default(scene: Scene) -> None:
+    """較舊的 .NET 預設只有 TLS 1.0，連不上 GitHub；補上 1.2。由系統決定（0）時維持不變，不替使用者縮小範圍。"""
+    for before, after in (("Tls", 192 | 3072), ("SystemDefault", 0)):
+        argv = scene.argv("COM5")
+        shown = ";[Console]::Error.WriteLine('tls=' + [int][Net.ServicePointManager]::SecurityProtocol)"
+        argv[-1] = f"[Net.ServicePointManager]::SecurityProtocol='{before}';" + argv[-1].replace(";exit ", shown + ";exit ")
+        result = subprocess.run(argv, env=scene.env({}), cwd=scene.cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False)
+        assert result.returncode == 0, _text(result)
+        assert re.findall(r"tls=(\d+)", _text(result)) == [str(after)], before
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_old_tls_default_is_extended_for_the_download_only_when_needed(scene: Scene) -> None:
+    _adds_tls12_to_an_old_default(scene)
+
+
 @pytest.mark.posix_only
 @pytest.mark.process_rpc
 def test_exit_code_of_the_share_is_passed_through(scene: Scene) -> None:
@@ -603,6 +620,9 @@ class TestNativeWindows:
 
     def test_relative_paths_are_resolved_where_the_user_is(self, native: Scene, tmp_path: Path) -> None:
         _runs_where_the_user_is(native, tmp_path)
+
+    def test_old_tls_default_is_extended_for_the_download_only_when_needed(self, native: Scene) -> None:
+        _adds_tls12_to_an_old_default(native)
 
     @pytest.mark.parametrize("which", [ZIP_NAME, PINNED["file"]])
     def test_bad_download_runs_nothing_and_leaves_no_partial_files(self, native: Scene, which: str) -> None:
