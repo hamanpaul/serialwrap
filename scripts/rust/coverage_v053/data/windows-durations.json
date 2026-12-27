@@ -40,6 +40,11 @@
       "source": "w3/job.log",
       "status": "0"
     },
+    "sw-cli::test::console_ports": {
+      "seconds": 10.0,
+      "source": "第二十一批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-cli::test::cov_argparse_misc": {
       "seconds": 0.1,
       "source": "w4/run.tsv",
@@ -399,6 +404,16 @@
       "seconds": 1.7,
       "source": "w3/job.log",
       "status": "0"
+    },
+    "sw-core::test::c6_rx_counts": {
+      "seconds": 10.0,
+      "source": "第二十一批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-core::test::c6_rx_pipeline_counts": {
+      "seconds": 10.0,
+      "source": "第二十一批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-core::test::capture_p7": {
       "seconds": 5.6,
@@ -1000,6 +1015,11 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-daemon::test::console_ports": {
+      "seconds": 10.0,
+      "source": "第二十一批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-daemon::test::cov_posix_pty_capability": {
       "linux_seconds": 0.0,
       "seconds": 5.0,
@@ -1266,6 +1286,11 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-pal::test::console_ports": {
+      "seconds": 10.0,
+      "source": "第二十一批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-pal::test::console_scan_gate": {
       "seconds": 0.3,
       "source": "w4/run.tsv",
@@ -1499,10 +1524,20 @@
       "source": "w4/run.tsv",
       "status": "0"
     },
+    "sw-proto::test::c6_wal_line": {
+      "seconds": 10.0,
+      "source": "第二十一批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-proto::test::config_types_golden": {
       "seconds": 5.0,
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-proto::test::console_ports": {
+      "seconds": 10.0,
+      "source": "第二十一批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-proto::test::constants_slice22": {
       "seconds": 0.0,
