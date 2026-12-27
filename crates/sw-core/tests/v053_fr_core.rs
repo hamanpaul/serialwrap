@@ -421,16 +421,17 @@ fn c1_reboot_recovery_run_never_residual() {
             confirmed_bytes: 7,
             unknown: false,
         });
-        h.feed(ControlEvent::OpFinished {
+        let mut fx = h.feed(ControlEvent::OpFinished {
             op_id: started.op_id,
             epoch,
             outcome: sw_core::op_runner::OpOutcome::RebootExpected,
             after_rx_seq: None,
         });
         assert_eq!(h.core.state(), SessionState::Recovering);
-        h.rx(b"\r\nroot@prplOS:/# ");
-        let mut run = None;
+        fx.extend(h.rx(b"\r\nroot@prplOS:/# "));
+        let mut run = start_login(&fx);
         for _ in 0..30 {
+            if run.is_some() { break; }
             let fx = h.advance(Duration::from_secs(1));
             if let Some(found) = start_login(&fx) {
                 run = Some(found);

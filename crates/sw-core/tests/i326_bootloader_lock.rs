@@ -778,16 +778,15 @@ fn i326_t17_shutdown_during_reboot_recovery_probe_not_reclassified() {
         confirmed_bytes: 7,
         unknown: false,
     });
-    h.feed(ControlEvent::OpFinished {
+    let mut fx = h.feed(ControlEvent::OpFinished {
         op_id: started.op_id,
         epoch,
         outcome: OpOutcome::RebootExpected,
         after_rx_seq: None,
     });
     assert_eq!(h.core.state(), SessionState::Recovering, "前置");
-    // reboot 之後的 quiet 由 prompt 解除，下一個 tick 起恢復迴圈的 probe。
-    h.rx(b"\r\nroot@prplOS:/# ");
-    let mut fx = Vec::new();
+    // reboot 之後的 quiet 由 prompt 解除，事件當下即可起恢復迴圈的 probe。
+    fx.extend(h.rx(b"\r\nroot@prplOS:/# "));
     for _ in 0..10 {
         fx.extend(h.advance(Duration::from_secs(1)));
         if start_login(&fx).is_some() {
