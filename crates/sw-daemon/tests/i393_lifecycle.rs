@@ -67,7 +67,7 @@ fn o3_o4_removed_dut_cancels_retry_until_next_adopt_and_releases_handle() {
 #[test]
 fn o1_o5_bind_scanned_alias_reopens_same_pair_and_different_board_uses_own_pair() {
     for (configured, alias) in [("COM20", r"\\.\COM20"), (r"\\.\COM20", "COM20")] {
-        let devices = vec![scan("COM20", REAL_A, &[r"\\.\COM20"]), scan("COM21", REAL_B, &[])];
+        let devices = vec![scan("COM20", REAL_A, &[r"\\.\COM20"])];
         let r = ServiceRig::with_i393_serial_devices(configured,
             &[(configured, "COM22", "COM23"), ("COM21", "COM24", "COM25")], devices, false);
         let factory = r.console.as_ref().unwrap();
@@ -85,6 +85,7 @@ fn o1_o5_bind_scanned_alias_reopens_same_pair_and_different_board_uses_own_pair(
         assert_pair(&r, "COM22", "COM23");
         let current = factory.fake.com0com_opened()[1].1.clone();
         assert_eq!(r.call("session.bind", r#"{"selector":"COM0","device_by_id":"COM21"}"#).get("ok"), Some(&PyValue::Bool(true)));
+        r.mgr.update_devices(&[scan("COM21", REAL_B, &[])]);
         wait("異板 pair 已開啟", || factory.opened_serial_consoles().len() == 3);
         assert!(current.closed());
         assert_eq!(factory.opened_serial_consoles(), ["COM22", "COM22", "COM24"]);
