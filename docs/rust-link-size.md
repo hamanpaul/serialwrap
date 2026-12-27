@@ -134,7 +134,7 @@ serialwrap：剝符號後 3,544,992 B，上限 3,610,910 B（0.98 倍上限）�
 
 **E6 單次參考（E14）**
 
-以下只比較本段起點 `e68189dcd` 與候選 `7fb5fedd9`。每個既有情境、每版各執行一個 worker，保留情境內取樣；所有 worker 均無錯誤，沒有追加輪次。狀態維持 **INSUFFICIENT**，不作正式效能通過判定：16 KB 命令與 console 回顯的單次比值高於 1.10，正式數字由編排者統一量測。第 7～13 節的舊基準與輪次不能替代本次參考值。
+先保留第 1 輪的分支前後比較：本段起點 `e68189dcd` 對候選 `7fb5fedd9`，六個情境、每版各一個 worker，保留情境內取樣，所有 worker 均無錯誤。這組資料未涵蓋 160 條 regex 與長行遮罩，也未使用 E6 指定的 0.5.2 基準。狀態維持 **INSUFFICIENT**，不作正式效能通過判定：16 KB 命令與 console 回顯的單次比值高於 1.10，正式數字由編排者統一量測。第 7～13 節的舊基準與輪次不能替代本次參考值。
 
 | 指標 | 單位 | 起點 | 候選 | 候選／起點 |
 |---|---|---:|---:|---:|
@@ -147,7 +147,26 @@ serialwrap：剝符號後 3,544,992 B，上限 3,610,910 B（0.98 倍上限）�
 | 115200 RX | CPU ms／MB | 2545.256481 | 2573.552818 | 1.011117 |
 | bootquiet RX | CPU ms／MB | 2696.910856 | 2720.463084 | 1.008733 |
 
-原始證據檔為 `artifact-sizes.json`、`size-gate.log`、`stable-counts.json`、`repro-comparison.json` 與 `e6/raw.json`、`e6/summary.json`；完整產物位置列於本輪交付訊息。Windows workspace 已分別帶與不帶 `test-fakes` 交叉檢查通過，本段沒有建置 Windows release 或原生 bundle。
+第 2 輪補齊 E6 指定基準與情境（審查項 `V053-ab3fc06-1`）。下表的一般情境以 `bench-bins/v052` 的 0.5.2 正式執行檔為基準；115200／bootquiet 沿用上表本段起點的原始樣本，沒有重跑。候選仍是同一份 `7fb5fedd9` 正式 bundle，兩支執行檔雜湊與上列體積證據相同。新執行的六個情境、兩版共 12 個 worker 均無錯誤，每側各一次，未追加輪次。狀態仍為 **INSUFFICIENT**；console 回顯的單次比值高於 1.10，既有分支前後比較的超限值也全部保留。
+
+| 指標 | 單位 | 基準 | 基準值 | 候選 | 候選／基準 |
+|---|---|---|---:|---:|---:|
+| 命令額外延遲 | ms | 0.5.2 | 0.650360 | 0.654689 | 1.006656 |
+| 命令總時間 p50 | ms | 0.5.2 | 57.211207 | 56.752194 | 0.991977 |
+| 16 KB 命令 | CPU ms／命令 | 0.5.2 | 7.100934 | 7.607225 | 1.071299 |
+| console 回顯 | ms | 0.5.2 | 0.579817 | 0.682972 | 1.177910 |
+| 全速 RX | CPU ms／MB | 0.5.2 | 54.797122 | 48.642583 | 0.887685 |
+| 131,072 字元視窗（前景 4 MB 輸出） | CPU ms／MB | 0.5.2 | 88.099339 | 91.157226 | 1.034710 |
+| 160 條 regex 規則 | CPU ms／MB | 0.5.2 | 12888.127538 | 12020.377174 | 0.932671 |
+| 長行遮罩（64 KiB 一列，8 MiB 輸出） | CPU ms／MB | 0.5.2 | 83.878306 | 89.282903 | 1.064434 |
+| 115200 RX | CPU ms／MB | `e68189dcd` | 2545.256481 | 2573.552818 | 1.011117 |
+| bootquiet RX | CPU ms／MB | `e68189dcd` | 2696.910856 | 2720.463084 | 1.008733 |
+
+補充入口為 `python3 -m scripts.rust.bench_v053.reference run --v052-bin "$V052_BIN" --candidate-bin "$CANDIDATE_BIN" --branch-bin "$BRANCH_BIN" --prior-raw "$PRIOR_RAW" --out "$E6_OUT"`，執行時依本項規則包進 heavy-slot。入口固定各列基準與情境，不呼叫正式 judge；缺樣本或 worker 錯誤保留在原始資料。0.5.2 兩支執行檔先依 `baselines.json` 核對 SHA-256；沿用的 RX 樣本則核對起點、候選雙方雜湊，結束後再檢查三組執行檔身分。0.5.2 SHA-256：daemon `aec89de8f9761565721e3e4479a340e99a01de8278a05b866bc1a214b2e7f798`、CLI `f10bce552272b64212b83b22f1d245e8f56e2754d56c17d05f891b44c9ce04c0`。
+
+負載沿用先前 E6 的固定種子長行及規則組合。事件情境以 230400 baud 傳送 690,000 bytes，核對 160 條負載規則及一條 canary 全部載入、canary 恰完成一次、零丟行／失敗，CPU 包含 matcher 排空。長行情境逐位元組核對 WAL 全量，並依 Python 基線核對 131,072 字元視窗的 stdout 與 partial；一般視窗數字取自既有 `rx_full` 的 4 MB 大輸出指標，不另跑相同負載。命令延遲仍是 5 次暖機加 100 次取樣，沒有量到超過 512 筆命令後的歷史淘汰排序；本項僅以既有順序／複雜度測試約束該路徑，不宣稱已量得其效能。
+
+原始證據檔為 `artifact-sizes.json`、`size-gate.log`、`stable-counts.json`、`repro-comparison.json` 與原分支比較的 `e6/raw.json`、`e6/summary.json`；第 2 輪補充為 `e6-complete/raw.json`、`e6-complete/summary.json`，包含三組執行檔身分、量測程式 SHA-256、沿用原始檔 SHA-256 與逐 worker 沙箱位置。完整產物位置列於本輪交付訊息。這次只改量測工具、回歸測試與文件，未改產品 Rust 碼，沿用上述正式體積與 5/5 重建證據。Windows workspace 已分別帶與不帶 `test-fakes` 交叉檢查通過，本段沒有建置 Windows release 或原生 bundle。
 
 **E5、E9 歷史結果（由上述 E10 結果取代目前大小）**
 
