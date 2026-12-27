@@ -1558,17 +1558,19 @@ fn block_hub(m: &ManagerRig, then: impl FnOnce() + Send + 'static) -> crossbeam_
     release
 }
 
-/// COM0 有一個開著的 console 並已釋出：console 保留到接回。
-fn released_with_console(console: &Arc<HubConsole>) -> ManagerRig {
+/// COM0 有一個開著的 console 並已釋出：console 保留到接回。一併回傳它的 client id。
+fn released_with_console(console: &Arc<HubConsole>) -> (ManagerRig, String) {
     let m = hub_rig(console);
-    assert!(is_ok(&attach(&m)));
+    let reply = attach(&m);
+    assert!(is_ok(&reply), "{reply:?}");
+    let client_id = s_of(&reply, "client_id").expect("client_id");
     m.settle("console 交給 ConsoleHub");
     let sid = m.mgr.resolve(COM).expect("COM0");
     assert!(is_ok(&release(&m.mgr, &sid)));
     m.wait_state(COM, "RELEASED");
     m.settle("釋出之後");
     assert!(!console.last_pty().closed(), "前置：console 保留");
-    m
+    (m, client_id)
 }
 
 fn device_attach(m: &ManagerRig) {
@@ -1577,16 +1579,21 @@ fn device_attach(m: &ManagerRig) {
     assert!(is_ok(&reply.expect("device_attach")));
 }
 
-/// 新的 console 打的字送得到 `dev`（操作權可能還在釋出前的 console，此時走整行輸入）。
-fn assert_typing_reaches_uart(m: &ManagerRig, console: &HubConsole, dev: &FakeDevice) {
-    let reply = attach(m);
-    assert!(is_ok(&reply), "{reply:?}");
-    m.settle("console 交給 ConsoleHub");
-    let sent = dev.tx_len();
-    console.last_pty().push_input(b"typed-by-human\r");
-    wait_until("輸入送到 UART", || {
-        dev.tx_since(sent).windows(14).any(|w| w == b"typed-by-human")
-    });
+/// 讓釋出前的 console 放掉操作權，新的 console 才拿得到。已斷線者要等寬限期滿；檢查在 console-detach 開頭進行。
+fn retire_old_console(m: &ManagerRig, client_id: &str) {
+    let detach = || {
+        let client_id = client_id.to_string();
+        let req = SessionRequest::ConsoleDetach { client_id };
+        m.mgr.console_request(COM, req, RPC).expect("console_detach");
+    };
+    detach();
+    m.advance(Duration::from_secs_f64(HUMAN_PEER_GRACE_S + 1.0));
+    detach();
+    assert_eq!(
+        row(m).get("interactive_session_id"),
+        Some(&PyValue::Null),
+        "前置：操作權已放掉"
+    );
 }
 
 fn wait_hub_closed(closed: &crossbeam_channel::Receiver<()>) {
@@ -1601,7 +1608,7 @@ fn wait_hub_closed(closed: &crossbeam_channel::Receiver<()>) {
 fn g5_hub_ending_after_the_barrier_request_does_not_block_input() {
     for panic in [true, false] {
         let console = HubConsole::new(ConsoleKind::Pty, false);
-        let m = released_with_console(&console);
+        let (m, old) = released_with_console(&console);
         let hub = m.mgr.console_hub_for_test(COM).expect("前置：有 ConsoleHub");
         let release = block_hub(&m, move || assert!(!panic, "測試注入：ConsoleHub 未攔截的 panic"));
         device_attach(&m);
@@ -1613,14 +1620,15 @@ fn g5_hub_ending_after_the_barrier_request_does_not_block_input() {
         release.send(()).expect("ConsoleHub 在等");
         wait_hub_closed(&hub.closed);
         m.settle("ConsoleHub 結束");
-        assert_typing_reaches_uart(&m, &console, &m.dev);
+        retire_old_console(&m, &old);
+        assert_attach_usable(&m, &console, "ConsoleHub 沒有回答就結束");
     }
 }
 
 #[test]
 fn g5_hub_ended_before_the_barrier_request_does_not_block_input() {
     let console = HubConsole::new(ConsoleKind::Pty, false);
-    let m = released_with_console(&console);
+    let (m, old) = released_with_console(&console);
     let opens = m.serial.open_attempts(A_REAL);
     m.serial.block_open(A_REAL);
     let sid = m.mgr.resolve(COM).expect("COM0");
@@ -1634,13 +1642,14 @@ fn g5_hub_ended_before_the_barrier_request_does_not_block_input() {
     });
     m.wait_state(COM, "READY");
     m.settle("接回之後");
-    assert_typing_reaches_uart(&m, &console, &m.dev);
+    retire_old_console(&m, &old);
+    assert_attach_usable(&m, &console, "ConsoleHub 在開埠途中結束");
 }
 
 #[test]
 fn g5_rebind_before_the_barrier_answer_does_not_block_input() {
     let console = HubConsole::new(ConsoleKind::Pty, false);
-    let m = released_with_console(&console);
+    let (m, _) = released_with_console(&console);
     let hub = m.mgr.console_hub_for_test(COM).expect("前置：有 ConsoleHub");
     let release = block_hub(&m, || ());
     device_attach(&m);
@@ -1659,5 +1668,12 @@ fn g5_rebind_before_the_barrier_answer_does_not_block_input() {
     wait_hub_closed(&hub.closed);
     m.wait_state(COM, "READY");
     m.settle("改綁之後");
-    assert_typing_reaches_uart(&m, &console, &other);
+    let reply = attach(&m);
+    assert!(is_ok(&reply), "{reply:?}");
+    m.settle("console 交給新的 ConsoleHub");
+    let sent = other.tx_len();
+    console.last_pty().push_input(b"typed-by-human\r");
+    wait_until("輸入送到新板的 UART", || {
+        other.tx_since(sent).windows(14).any(|w| w == b"typed-by-human")
+    });
 }
