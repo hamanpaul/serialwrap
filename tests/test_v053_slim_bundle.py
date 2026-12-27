@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.util
 import json
+import marshal
 import os
 import shutil
 import signal
@@ -354,6 +356,28 @@ def test_p7_assembling_py_twice_gives_same_tree(tmp_path):
     first = _build_launcher_py(tmp_path / "a" / "py")
     time.sleep(1.1)  # 讓檔案時間不同，證明結果不受建置時刻影響
     second = _build_launcher_py(tmp_path / "b" / "py")
+    assert _tree(first) == _tree(second)
+
+
+@pytest.mark.process_rpc
+def test_yd3_yaml_bytecode_is_unchecked_hash_and_reproducible(tmp_path):
+    """YD3：只預編譯 yaml，雜湊旗標、來源雜湊與整棵輸出均須可重現。"""
+    first = _build_launcher_py(tmp_path / "first" / "py")
+    second = _build_launcher_py(tmp_path / "second" / "py")
+    yaml = first / SITE_REL / "yaml"
+    expected = set()
+    for source in yaml.rglob("*.py"):
+        cache = Path(importlib.util.cache_from_source(str(source)))
+        expected.add(cache.relative_to(first).as_posix())
+        assert cache.is_file(), f"缺少 yaml 編譯檔：{cache}"
+        data = cache.read_bytes()
+        assert data[:4] == importlib.util.MAGIC_NUMBER
+        assert int.from_bytes(data[4:8], "little") == 1, "必須為 unchecked-hash"
+        assert data[8:16] == importlib.util.source_hash(source.read_bytes())
+        code = marshal.loads(data[16:])
+        assert code.co_filename == source.relative_to(first).as_posix()
+    actual = {p.relative_to(first).as_posix() for p in first.rglob("*.pyc")}
+    assert actual == expected and expected
     assert _tree(first) == _tree(second)
 
 
