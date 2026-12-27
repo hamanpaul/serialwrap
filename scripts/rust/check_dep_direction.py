@@ -41,7 +41,8 @@ ALLOWED_WORKSPACE_DEPS: dict[str, frozenset[str]] = {
     DAEMON: frozenset({CORE, PROTO, PAL}),
     CLI: frozenset({PROTO, PAL}),
     COM0COM_HELPER: frozenset({PAL}),
-    "sw-share": frozenset(),  # issue 414：獨立 TLS／WebSocket helper，不連入主程式。
+    # issue 414：獨立 TLS／WebSocket helper。只重用協定型別與平台層；主程式不得反向依賴它。
+    "sw-share": frozenset({PROTO, PAL}),
 }
 
 
