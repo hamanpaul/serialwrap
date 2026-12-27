@@ -606,8 +606,8 @@ fn i300_close_barriers_and_frozen_admission_prevent_open() {
     assert!(!blocked.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
     assert_eq!(retired.public()["reprobe_attempts"], PyValue::from(1));
     let (epoch, stop) = retired.pending_stop();
-    retired.receipt(epoch, stop).handle_closed(true).feed();
-    let after_receipt = retired.advance(Duration::from_secs(1));
+    let mut after_receipt = retired.receipt(epoch, stop).handle_closed(true).feed();
+    after_receipt.extend(retired.advance(Duration::from_secs(1)));
     assert!(after_receipt.iter().any(|effect| matches!(effect, Effect::OpenBridge { .. })));
 
 }

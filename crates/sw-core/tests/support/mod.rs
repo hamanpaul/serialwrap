@@ -157,6 +157,7 @@ pub fn pause_on_snapshot_accepted(
         resume_rx,
     });
     rx.set_snapshot_wait_accepted_hook_for_test(Some(watch.hook()));
+    rx.wake_snapshot_observer_for_test();
     (matched_rx, resume_tx)
 }
 
@@ -187,6 +188,7 @@ pub fn pause_on_snapshot_evaluated(
         resume_rx,
     });
     rx.set_snapshot_wait_evaluated_hook_for_test(Some(watch.hook()));
+    rx.wake_snapshot_observer_for_test();
     (matched_rx, resume_tx)
 }
 
@@ -841,6 +843,8 @@ impl CoreHarness {
         while left > Duration::ZERO {
             let step = left.min(Duration::from_secs(1));
             left -= step;
+            // sans-IO core 要先代收 reader 的完成通知，才可等待所有執行緒靜止。
+            self.settle_pending_reader_finalize_for_test();
             self.clock.settle("CoreHarness::advance 推進前");
             self.clock.advance(step);
             let now = self.clock.mono_ns();

@@ -351,14 +351,13 @@ fn bc20_rpc_tcp_accept_replacement_during_probe_defers_and_replays_current_owner
     let attached = rig.call("session.console_attach", r#"{"selector":"COM0","label":"probe owner"}"#);
     assert_eq!(attached.get("ok"), Some(&PyValue::Bool(true)), "{attached:?}");
     let endpoint = text(&attached["endpoint"]).to_string();
-    // 初次登入只送出 `\n`，而且沒有任何 RX，故失敗後的任何一個 Tick 都會開始重探，可能早於這裡。
-    // 觀察起點取「初次 probe 之後」這個固定位置，不取「此刻」；也不推進時鐘，以免吃掉已開始的 nonce 等待期限。
+    // 初次登入只送出 `\n`，而且沒有任何 RX；觀察起點取「初次 probe 之後」的固定位置。
+    // 自動重探已改由明確期限喚醒，下面只推進至首次重探期限，不投遞週期 Tick。
     const INITIAL_PROBE: &[u8] = b"\n";
     assert!(dev.tx_since(0).starts_with(INITIAL_PROBE), "初次登入送出 prompt probe");
     let tx_mark = INITIAL_PROBE.len();
 
-    // 以 DeviceWatcher 的正式 Tick control event 進入 ATTACHED 自動重探，避免同步 Recover RPC 持有測試呼叫端。
-    assert!(rig.mgr.send_control("COM0", ControlEvent::Tick), "送出自動重探 Tick");
+    rig.clock.advance(Duration::from_secs(1));
     let probe_line = probe_entered_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("ATTACHED 自動 nonce probe 應進入受控在途點");
