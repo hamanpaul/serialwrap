@@ -19,22 +19,36 @@ pub fn suffix() -> &'static str {
 pub fn built(name: &str, cargo: &str) -> PathBuf {
     std::env::var_os("SW_TEST_SHARE_HOST_DIR").map_or_else(|| cargo.into(), |dir| Path::new(&dir).join(format!("{name}{}", suffix())))
 }
-impl Site {
-    pub fn new() -> Self {
-        Self::with_daemon(&built("share_host_fakes", env!("CARGO_BIN_EXE_share_host_fakes")))
+/// 真 daemon 的偵錯版超過 100 MB，每支測試各複製一份會塞住磁碟，使 daemon 的回應超過閘道期限；
+/// 同一個檔案系統就用硬連結。只用在之後不會被覆寫的位置：寫入連結會改到建置產物。
+pub fn place(program: &Path, to: &Path) {
+    if fs::hard_link(program, to).is_err() {
+        fs::copy(program, to).unwrap();
     }
-    /// `daemon` 扮演隔離 daemon；隧道一律用本機替身。
-    pub fn with_daemon(daemon: &Path) -> Self {
+}
+impl Site {
+    /// 隔離 daemon 與隧道都是本機替身。
+    pub fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        fs::copy(daemon, bin.join(format!("serialwrapd{}", suffix()))).unwrap();
-        fs::copy(built("share_host_fakes", env!("CARGO_BIN_EXE_share_host_fakes")), bin.join(format!("cloudflared{}", suffix()))).unwrap();
+        let fake = built("share_host_fakes", env!("CARGO_BIN_EXE_share_host_fakes"));
+        for name in ["serialwrapd", "cloudflared"] {
+            fs::copy(&fake, bin.join(format!("{name}{}", suffix()))).unwrap();
+        }
         fs::write(bin.join("plan.json"), json!({"com":"COM5"}).to_string()).unwrap();
         let site = Self(temp);
         site.board("BOARD-A17");
         let digest: String = Sha256::digest(fs::read(bin.join(format!("cloudflared{}", suffix()))).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
         site.describe(&digest);
+        site
+    }
+    /// 以 `daemon` 擔任隔離 daemon；隧道仍是本機替身。
+    pub fn with_daemon(daemon: &Path) -> Self {
+        let site = Self::new();
+        let to = site.at("bin").join(format!("serialwrapd{}", suffix()));
+        fs::remove_file(&to).unwrap();
+        place(daemon, &to);
         site
     }
     pub fn at(&self, name: &str) -> PathBuf {

@@ -436,7 +436,7 @@ fn named_tunnel_fixed_bench_and_a_local_com5_are_left_alone() {
     keep(&root, "ports.json", "{\"COM5\":\"LOCAL-Z99\"}");
     let bin = root.join("bin");
     fs::create_dir(&bin).unwrap();
-    fs::copy(binaries::isolated_daemon(), bin.join("serialwrapd")).unwrap();
+    place(binaries::isolated_daemon(), &bin.join("serialwrapd"));
     fs::write(bin.join("ttys.json"), json!({"COM5": local_board.port}).to_string()).unwrap();
     let _local = Local(guest.command(&bin.join("serialwrapd")).args(["--profile-dir", root.join("profiles").to_str().unwrap()])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
