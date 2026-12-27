@@ -1,6 +1,46 @@
 # 0.5.3 daemon 記憶體收尾
 
-本次從 `feature/v053-mem-3` 的 `0aaec9db7` 接續；保留中斷前的修正與證據，不重做候選篩選。產品配置提交為 `5ff002e32`。下方為目前定案與本次驗證；舊候選四輪表全部移至附錄，其未完成狀態只描述當時情況。
+第 2 輪從 `feature/v053-mem-3` 的 `5b8135a5d` 接續，只補強配置器測試缺口。第 1 輪由 `0aaec9db7` 接續中斷前工作，產品配置提交為 `5ff002e32`；下方保留其定案、單次參考與驗證。舊候選四輪表全部移至附錄，其未完成狀態只描述當時情況。
+
+## 第 2 輪：獨立守住 arena 歸還與 mmap 分界
+
+起點為 `5b8135a5d`，工作樹乾淨；本輪只補強配置器回歸與交付文件，產品配置仍為 mmap 16 KiB／trim 32 KiB／pad 4 KiB。以下為測試自身的配置器統計，不是 memory／command 效能量測；未追加任何效能樣本，17 列 INSUFFICIENT 與 N12 未證實的結論維持原樣。
+
+- **V053-5b8135a-1（Medium）**：fixed `d2cb54fcd`。頂端歸還回歸改成 128 份 8 KiB，總量仍為 1 MiB，逆序釋放，保留原本至少 960 KiB 的實際峰值與至多 64 KiB 殘留斷言。另以 `mallinfo2` 確認 `hblks`／`hblkhd` 不變、arena 的 `uordblks` 至少增加 1 MiB，避免靠 `munmap` 通過。故障注入僅把 trim 提高至 2 MiB，保留正式 mmap 分界時，匿名頁為 332→1,360→1,360 KiB，回歸於殘留上限轉紅（Cargo rc=101）；恢復正式設定後為 332→1,360→344 KiB，通過。
+- **V053-5b8135a-2（Medium）**：fixed `d2cb54fcd`。新增全新子程序回歸，先設定 2 MiB 分界，再呼叫正式 `native_daemon()`。依 `mallinfo2().fordblks` 決定足以用完啟動空洞的 32 KiB 暫存數量，同時持有全部配置，以 mmap 筆數與 bytes 核對至少 32 份、1 MiB 確實走 mmap，並確認釋放後映射統計回到原值。單獨略過產品 `M_MMAP_THRESHOLD` 設定時，70 份暫存的 mmap 筆數仍為 0，新增回歸轉紅（Cargo rc=101）；恢復後為 0→67 筆、0→2,469,888 bytes，通過。
+
+兩次故障注入均先確認紅燈，再還原產品原始碼並執行完整配置器回歸：6 passed、0 failed。產品檔與起點逐位元組相同；未新增產品測試開關或改動正式歸還事件。
+
+不成立主張：無。SPEC-GAPS：無新增；擁有者／硬體項目維持 BLOCKED-OWNER。
+
+### 第 2 輪驗證
+
+| 驗證 | 實際結果 |
+|---|---|
+| 配置器 focused 回歸 | 6 passed、0 failed；兩項故障注入各 0 passed、1 failed，rc=101 |
+| sw-pal，test-fakes | 713 passed、0 failed、45 ignored |
+| sw-core，test-fakes | 3,677 passed、0 failed、1 ignored |
+| sw-daemon，test-fakes | 953 passed、3 failed、10 ignored |
+| 三 crate 合計 | 5,343 passed、3 failed、56 ignored |
+| workspace，test-fakes、no-fail-fast | 6,915 passed、3 failed、60 ignored，Cargo rc=101 |
+| Windows workspace（含 tests），無／有 test-fakes | 兩者 rc=0 |
+| cfg boundary／contracts／regen_lock --check | 全部 rc=0；contracts findings=[]，未修改凍結鎖 |
+| policy_check | 25 pass、0 fail、2 warn（R-19、R-22），rc=0 |
+| 觸及的 Python 測試 | 未改動 Python；fragment 回歸 1 passed，rc=0 |
+
+整包失敗 ID 為：
+
+- `default_cli_update_scope_cannot_bypass_foreign_daemon`：缺 `SW_TEST_SERIALWRAP_NO_FAKES` 特製 CLI。
+- `handoff_then_successor_never_double_held`：缺 feature CLI 的 release manifest。
+- `issue312_parallel_attach_uses_actor_accepted_password_profile`：`session.log_start` 回 `SESSION_NOT_FOUND`，位於 `issue311_window_regression.rs:3823`。
+
+前兩項是 brief 明列的 fixture 例外，已在所有 Rust 建置輸入與 `5b8135a5d` 完全相同時逐支重現。issue 312 單檔基準先跑一次、再連跑 20 次，均為 44 passed；沒有以隔離重跑通過抵銷整包 FAIL，也不歸因為環境或把「已知 flaky」當成放行理由。
+
+完整起點 workspace 另跑一次，為 6,915 passed、2 failed、60 ignored（rc=101），兩個失敗仍是上述 handoff fixture，issue 312 通過。起點執行前以 `git diff --exit-code 5b8135a5d -- crates vendor Cargo.toml Cargo.lock .cargo` 確認全部 Rust 建置輸入相同；出錯工作版與起點建置的 issue 312 測試執行檔 SHA-256 均為 `775efec72dd80683285dac68947831ee7d05fc220476c7331ec871431aaceedc`。因此能證實該失敗所執行的是起點既有碼；本輪未在起點重現同一失敗，不宣稱已定位競態或完成修復。原始整包結果維持 3 failed。
+
+既有碼待辦：兩個 handoff fixture 缺項，以及同一基準執行檔出現的 issue 312 競態；本輪不改動相關程式。正式低負載量測由編排者處理，不列本線待辦。本輪 REMAINING: none。
+
+命令、紅綠原始記錄、逐 crate 數字與基準身分收於 [第 2 輪證據](rust-refactor/reviews/evidence/v053-memory-r2.json)，完整 log 留在 `target/d5-close-r2/`。本輪最後指令明確要求 workspace 整包，因此執行 `cargo test --locked --workspace --features test-fakes --no-fail-fast`；未執行全套 pytest、量測、slice gate、Docker、Windows 程式或出口證據 driver。
 
 ## 配置器定案與歸還時機
 
@@ -30,7 +70,7 @@ N11 的紅燈已在 `0aaec9db7` 提交：主執行緒 helper 完成 32 輪小配
 
 不成立主張：無。SPEC-GAPS：無新增；本線未處理其他分支的 graceful_stop 等項目。實機與擁有者驗收維持 BLOCKED-OWNER，未以假板結果替代。
 
-## 本次單次參考值
+## 第 1 輪單次參考值
 
 每個情境每側一次，完整參數，沒有多輪、額外整輪暖機或 rx／rpc 組量測；大輸出只重用既有 rx_full 的命令片段與全部工作量／WAL／完成驗證。23 個 worker 與三筆大輸出輔助樣本皆無執行或 cleanup 錯誤、無殘留程序。原 judge 保留 memory 13 列、command 4 列 INSUFFICIENT（每側僅一輪）；以下只是參考數字，不是正式 PASS。
 
@@ -63,7 +103,7 @@ N11 的紅燈已在 `0aaec9db7` 提交：主執行緒 helper 完成 32 輪小配
 
 可隨提交取得的原始數據、原 judge 判定、重用腳本、前次紅燈與本次測試摘要收在 [收尾證據](rust-refactor/reviews/evidence/v053-memory-close.json)。完整本次 log 留在 `target/d5-close-resume/`；不依賴重開機前的 `/tmp` 內容。
 
-## 本次驗證與交付
+## 第 1 輪驗證與交付
 
 | 驗證 | 實際結果 |
 |---|---|
