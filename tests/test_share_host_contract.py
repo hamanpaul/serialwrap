@@ -59,3 +59,16 @@ def test_provider_pin_matches_documented_release():
     guide = _read("docs/share-uart.md")
     assert digest in guide
     assert f"cloudflared {version}" in guide
+
+
+def test_provider_pin_cannot_be_bypassed_in_shipped_binaries():
+    """測試用的位置覆寫會連同摘要一起替換，只能存在於 test-fakes 建置。"""
+    hook = "SERIALWRAP_TEST_SHARE_SITE"
+    found = []
+    for path in sorted((ROOT / "crates").glob("*/src/**/*.rs")):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for i, line in enumerate(lines):
+            if hook in line:
+                assert lines[i - 1].strip() == '#[cfg(feature = "test-fakes")]', f"{path.name}:{i + 1}"
+                found.append(path.name)
+    assert found == ["native.rs"]

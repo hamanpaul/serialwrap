@@ -240,7 +240,13 @@ fn network_recovers_with_same_alias_and_console_url_fixed_console_follows_curren
     assert!(!String::from_utf8_lossy(&seen.lock().unwrap()).contains("typed"));
     relay.stop();
     assert!(matches!(again.read(&mut buf), Ok(0) | Err(_)), "停止後既有連線也要關閉");
-    assert!(TcpStream::connect(address).is_err());
+    buf = [0; 3];
+    // 埠可能立刻被其他測試重用，因此確認的是不再轉到這個 daemon。
+    let reached = TcpStream::connect(address).and_then(|mut socket| {
+        socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+        socket.read_exact(&mut buf)
+    });
+    assert!(reached.is_err() || &buf != b"two", "停止後不得再接受本機連線");
 }
 #[test]
 fn fixed_console_prefers_com_port_and_falls_back_when_taken() {

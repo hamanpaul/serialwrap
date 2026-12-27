@@ -215,7 +215,15 @@ impl DaemonChild for NativeDaemon {
     }
     fn connect(&self) -> Result<Box<dyn Daemon>, DaemonError> {
         let address = (*held(&self.endpoint)).ok_or(DaemonError::Unavailable)?;
-        Ok(Box::new(TcpDaemon::connect(address)?))
+        // 子程序結束後，其他程式可能接手同一個埠；前後都存活才證明對方就是它。
+        if self.state() != DaemonState::Up {
+            return Err(DaemonError::Unavailable);
+        }
+        let rpc = TcpDaemon::connect(address)?;
+        if self.state() != DaemonState::Up {
+            return Err(DaemonError::Unavailable);
+        }
+        Ok(Box::new(rpc))
     }
     fn busy(&self) -> bool {
         std::mem::take(&mut held(&self.notes).busy)

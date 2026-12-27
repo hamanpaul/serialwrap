@@ -100,12 +100,7 @@ impl Daemon for LinkedDaemon {
         };
         if self.rpc.as_ref().is_none_or(|(e, _)| *e != epoch) {
             self.rpc = None;
-            let rpc = child.connect()?;
-            // 連上之後子程序仍存活，才能確定不是別人接手了同一個埠。
-            if child.state() != DaemonState::Up {
-                return Err(DaemonError::Unavailable);
-            }
-            self.rpc = Some((epoch, rpc));
+            self.rpc = Some((epoch, child.connect()?));
         }
         let (_, rpc) = self.rpc.as_mut().ok_or(DaemonError::Unavailable)?;
         let reply = rpc.call(method, params);
@@ -189,6 +184,7 @@ impl Host<'_> {
         self.stopped()?;
         let row = self.launch()?;
         self.session = row.session;
+        self.admit();
         self.p.screen.progress(&format!("已取得 {}，profile={}，狀態={}。", self.plan.com, self.plan.profile, row.state));
 
         let com = self.plan.com.strip_prefix("COM").and_then(|n| n.parse::<u16>().ok()).unwrap_or(0);
@@ -240,7 +236,14 @@ impl Host<'_> {
         self.p.screen.invite(&invitation);
         Ok(())
     }
-    /// 啟動隔離 daemon 並等到所選 COM 可用；第一次啟動與重建共用。
+    /// 開始讓閘道與本機 console 使用目前的 daemon；重建時必須先完成所有核對。
+    fn admit(&mut self) {
+        if let Some(child) = self.daemon.clone() {
+            self.epoch += 1;
+            self.link.set(Phase::Up(child, self.epoch));
+        }
+    }
+    /// 啟動隔離 daemon 並等到所選 COM 可用，但還不開放使用；第一次啟動與重建共用。
     fn launch(&mut self) -> Result<Row, Halt> {
         let child = self.p.daemons.start()?;
         self.daemon = Some(child.clone());
@@ -275,8 +278,6 @@ impl Host<'_> {
                         Some(Ok(reply)) => {
                             if let Some(row) = find(&reply, &self.plan.com) {
                                 if usable(&row.state) {
-                                    self.epoch += 1;
-                                    self.link.set(Phase::Up(child, self.epoch));
                                     return Ok(row);
                                 }
                                 last = row.state;
@@ -407,23 +408,30 @@ impl Host<'_> {
                     return Err(self.down("裝置沒有在期限內回來"));
                 }
                 Device::Missing => {}
-                Device::Same => match self.launch() {
-                    Ok(row) if row.session == self.session => {
+                Device::Same => {
+                    let started = match self.launch() {
+                        Ok(row) => Some(row),
+                        Err(Halt::Failed(_)) => None,
+                        Err(end) => return Err(end),
+                    };
+                    // 開埠期間仍可能換板；接上之後再核對一次，通過前閘道一律不派送。
+                    let same_session = started.as_ref().map(|row| row.session == self.session);
+                    if same_session == Some(true) && self.p.daemons.device() == Device::Same {
+                        self.admit();
                         self.phase("sharing");
                         self.p.screen.progress(&format!("{} 已重新接上，沿用同一個本機入口。", self.plan.com));
                         return Ok(());
                     }
-                    Ok(_) => return Err(self.down("重新啟動後的 session 與原本不同")),
-                    Err(Halt::Failed(_)) => {
-                        // 這一個 daemon 可能仍存活（逾時），先確認結束才能再開同一個 COM。
-                        if !self.stop_daemon() {
-                            return Err(self.down("無法確認前一個隔離 daemon 已結束"));
-                        }
-                        strikes += 1;
-                        begun = self.p.timer.now();
+                    // 不採用的 daemon 可能仍持有 COM；先確認結束，才能回報或再開同一個 COM。
+                    if !self.stop_daemon() {
+                        return Err(self.down("無法確認前一個隔離 daemon 已結束"));
                     }
-                    Err(end) => return Err(end),
-                },
+                    if same_session == Some(false) {
+                        return Err(self.down("重新啟動後的 session 與原本不同"));
+                    }
+                    strikes += 1;
+                    begun = self.p.timer.now();
+                }
             }
             self.tick(POLL)?;
         }

@@ -45,7 +45,7 @@ PS> serialwrap share stop --discard-log
 
 **停止。** Ctrl+C、`serialwrap share stop`、八小時到期都走同一個順序：先撤銷邀請、續連權與現有連線，再停隧道、本機 console 與 daemon，最後才詢問 RX 紀錄。supervisor 被強制結束時，閘道隨行程消失，其餘子程序由 Job Object 結束；留下的 RX 紀錄用 `serialwrap share stop` 處置。不能確認子程序已結束時回 `SHARE_CLEANUP_PENDING`，不宣稱 COM 已釋放。
 
-**執行中異常。** 隧道程式結束時撤銷遠端授權並保留本機 console，要恢復遠端須重新分享（新隧道的 hostname 不同）。隔離 daemon 結束時，只有 USB 序號足以辨識而且相同，才用原 URL 與原授權重新接上；沒有可辨識序號、換了板子、五分鐘內沒回來或反覆結束時不沿用授權，受邀者會看到 `SHARE_DAEMON_DOWN`，五分鐘後自動停止。
+**執行中異常。** 隧道程式結束時撤銷遠端授權並保留本機 console，要恢復遠端須重新分享（新隧道的 hostname 不同）。隔離 daemon 結束時，只有 USB 序號足以辨識而且相同，才用原 URL 與原授權重新接上；接上之後會再核對一次，通過前不派送任何遠端命令；沒有可辨識序號、換了板子、五分鐘內沒回來或反覆結束時不沿用授權，受邀者會看到 `SHARE_DAEMON_DOWN`，五分鐘後自動停止。
 
 | 結束碼 | 意義 |
 |---|---|
@@ -69,9 +69,10 @@ PS> serialwrap share stop --discard-log
 
 ### W5 驗證界線
 
-`crates/sw-share/tests/host.rs` 以假 daemon、假隧道、假時鐘固定狀態機順序；`host_process.rs` 以真的 `serialwrap-share` 行程配假 daemon 與假隧道，檢查停止、被殺、秘密外流與殘留行程。兩者都不連公網、不啟動 cloudflared。以下兩項須在原生 Windows 執行，尚無證據：
+`crates/sw-share/tests/host.rs` 以假 daemon、假隧道、假時鐘固定狀態機順序；`host_process.rs` 以真的 `serialwrap-share` 行程配假 daemon 與假隧道，檢查停止、被殺、秘密外流與殘留行程。兩者都不連公網、不啟動 cloudflared。以下三項須在原生 Windows 執行，尚無證據：
 
 - `sw_pal-<hash>.exe --ignored --test-threads=1 cap_interactive_desktop__`：Ctrl+C／Ctrl+Break 只由 supervisor 處理，子程序不受影響。
+- `host_process.exe --ignored --test-threads=1 --nocapture cap_interactive_desktop__`：經由 `serialwrap.exe` 啟動，核對結束碼原樣轉回，而且主 CLI 被強制結束時整場分享一併結束。使用假 daemon 與假隧道，不開 COM；需設 `SW_TEST_SHARE_HOST_DIR` 與 `SW_TEST_SERIALWRAP`。
 - `host_process.exe --ignored --test-threads=1 --nocapture cap_windows_com__`：以 com0com 接真的 `serialwrapd`，核對只開所選 COM、停止後可重新開啟。需設 `SW_TEST_SHARE_HOST_DIR`（放 `serialwrap-share.exe` 與 `share_host_fakes.exe`）、`SW_TEST_SERIALWRAPD`、`SW_TEST_COM_PAIR=COM20:COM21`、`SW_TEST_CONSOLE_PAIR=COM22:COM23`。
 
 真公網、真 cloudflared、實體 UART 與 Tera Term 同步觀看屬 W7，維持 **BLOCKED-OWNER**。

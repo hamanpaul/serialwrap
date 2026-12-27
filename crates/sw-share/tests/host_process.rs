@@ -49,7 +49,10 @@ impl Site {
         fs::write(self.at("ports.json"), json!({"COM5":serial,"COM8":"OTHER-B02"}).to_string()).unwrap();
     }
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")));
+        self.command_of(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")), args)
+    }
+    fn command_of(&self, program: PathBuf, args: &[&str]) -> Command {
+        let mut command = Command::new(program);
         command.arg("share").args(args).env("SERIALWRAP_TEST_SHARE_SITE", self.at("site.json"))
             .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         command
@@ -65,7 +68,10 @@ impl Site {
         serde_json::from_str(&out).unwrap()
     }
     fn share(&self, args: &[&str]) -> Share {
-        let mut child = self.command(args).spawn().unwrap();
+        self.start(self.command(args))
+    }
+    fn start(&self, mut command: Command) -> Share {
+        let mut child = command.spawn().unwrap();
         let errors = child.stderr.take().unwrap();
         let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let sink = log.clone();
@@ -307,6 +313,27 @@ fn busy_com_waits_then_shares_and_same_board_keeps_console_url() {
     assert_eq!(exit, Some(1), "{log}");
     site.everything_ended();
 }
+#[test]
+fn stop_never_sends_anything_to_whoever_took_over_the_old_daemon_port() {
+    let site = Site::new();
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    share.invitation();
+    site.board("BOARD-B02");
+    fs::write(site.at("bin/daemon-exit"), "").unwrap();
+    eventually("回報 daemon 已退出", || site.json(&["status"])["phase"] == "daemon_down");
+    // 另一個程式接手了已結束 daemon 的埠，例如使用者的正式 daemon。
+    let other = std::net::TcpListener::bind(site.daemons()[0]).unwrap();
+    other.set_nonblocking(true).unwrap();
+    assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+    share.finish();
+    while let Ok((socket, _)) = other.accept() {
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut line = String::new();
+        let _ = BufReader::new(socket).read_line(&mut line);
+        assert_eq!(line, "", "停止時不得送出任何內容給接手舊埠的其他程式");
+    }
+}
 
 #[cfg(all(test, unix))]
 mod signals {
@@ -349,12 +376,13 @@ mod signals {
     }
 }
 
-/// 真的 `serialwrapd.exe` 與 com0com，不連外網。原生執行：
+/// 只在原生 Windows 執行，不連外網。
 ///
 /// ```text
-/// $env:SW_TEST_SHARE_HOST_DIR = '<放三個 exe 的目錄>'; $env:SW_TEST_SERIALWRAPD = '<serialwrapd.exe>'
+/// $env:SW_TEST_SHARE_HOST_DIR = '<放三個 exe 的目錄>'
+/// $env:SW_TEST_SERIALWRAPD = '<serialwrapd.exe>'; $env:SW_TEST_SERIALWRAP = '<serialwrap.exe>'
 /// $env:SW_TEST_COM_PAIR = 'COM20:COM21'; $env:SW_TEST_CONSOLE_PAIR = 'COM22:COM23'
-/// .\host_process.exe --ignored --test-threads=1 --nocapture cap_windows_com__
+/// .\host_process.exe --ignored --test-threads=1 --nocapture cap_
 /// ```
 #[cfg(all(test, windows))]
 mod native {
@@ -393,5 +421,27 @@ mod native {
         assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
         assert_eq!(share.finish().0, Some(0));
         drop(port("COM20"));
+    }
+    /// 使用者執行的是 `serialwrap.exe`：它要原樣轉回結果與結束碼，被強制結束時整場分享也必須結束。
+    /// 使用假 daemon 與假隧道，不開 COM；另需 `SW_TEST_SERIALWRAP`（`serialwrap.exe`）。
+    #[test]
+    #[ignore = "cap:interactive_desktop"]
+    #[allow(non_snake_case)]
+    fn cap_interactive_desktop__killing_the_main_cli_ends_the_whole_share() {
+        let site = Site::new();
+        let cli = site.at("bin/serialwrap.exe");
+        fs::copy(std::env::var_os("SW_TEST_SERIALWRAP").unwrap(), &cli).unwrap();
+        fs::copy(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")), site.at("bin/serialwrap-share.exe")).unwrap();
+        let refused = site.command_of(cli.clone(), &["COM9"]).output().unwrap();
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&refused.stdout).contains("DEVICE_NOT_FOUND"));
+        let mut share = site.start(site.command_of(cli.clone(), &["COM5", "--json"]));
+        let (_, code) = code_of(&share.invitation());
+        share.child.kill().unwrap();
+        share.child.wait().unwrap();
+        site.everything_ended();
+        assert!(dial(&site, &code).is_err());
+        assert_eq!(site.json(&["status"])["active"], false, "supervisor 不得在主 CLI 結束後繼續分享");
+        assert!(site.command_of(cli, &["stop", "--discard-log"]).status().unwrap().success());
     }
 }

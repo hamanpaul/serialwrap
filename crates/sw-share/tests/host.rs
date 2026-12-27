@@ -48,6 +48,7 @@ struct Inner {
     origin: Option<SocketAddr>,
     route: Route,
     on_reply: Option<Event>,
+    on_daemon_start: Option<Event>,
     on_daemon_stop: Option<Event>,
     on_provider_stop: Option<Event>,
     on_invite: Option<Event>,
@@ -84,6 +85,7 @@ impl World {
                 origin: None,
                 route: Route::Good,
                 on_reply: None,
+                on_daemon_start: None,
                 on_daemon_stop: None,
                 on_provider_stop: None,
                 on_invite: None,
@@ -174,7 +176,7 @@ impl World {
         let count = |name: &str| inner.log.iter().filter(|l| *l == name).count();
         assert_eq!(count("provider.start"), count("provider.stop"), "{:?}", inner.log);
         if let Some(origin) = inner.origin {
-            assert!(TcpStream::connect(origin).is_err(), "閘道仍在受理");
+            assert!(!stays_open(origin), "閘道仍在受理");
         }
     }
     fn assert_never_published(&self) {
@@ -271,7 +273,11 @@ impl Daemons for World {
         assert!(inner.alive.iter().all(|a| !a), "同時存在兩個 daemon");
         inner.alive.push(true);
         let index = inner.alive.len() - 1;
+        let hook = inner.on_daemon_start.take();
         drop(inner);
+        if let Some(hook) = hook {
+            hook(self);
+        }
         Ok(Arc::new(Child(self.clone(), index)))
     }
     fn device(&mut self) -> Device {
@@ -357,6 +363,28 @@ impl Screen for World {
     }
 }
 /// 假的 daemon Telnet 端：先送出 banner，之後原樣回送。
+/// 只看埠能否連線不夠：平行執行的其他測試可能已重用剛釋放的埠，因此確認對方是否以分享閘道的身分回應。
+fn is_gateway(address: SocketAddr) -> bool {
+    let upgrade = || -> std::io::Result<bool> {
+        let mut socket = TcpStream::connect(address)?;
+        socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+        socket.write_all(b"GET /v1/share HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n")?;
+        let mut head = [0; 12];
+        socket.read_exact(&mut head)?;
+        Ok(&head == b"HTTP/1.1 101")
+    };
+    upgrade().unwrap_or(false)
+}
+/// 其他測試的閘道很快就會結束；沒有關閉的閘道會一直回應。
+fn stays_open(address: SocketAddr) -> bool {
+    (0..100).all(|_| {
+        let open = is_gateway(address);
+        if open {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        open
+    })
+}
 fn echo_console(banner: &'static [u8]) -> SocketAddr {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = listener.local_addr().unwrap();
@@ -539,6 +567,8 @@ fn stop_revokes_live_and_resuming_peers_before_com_is_released() {
     w.after_invite(1, |w| {
         w.claim();
         assert_eq!(w.submit().unwrap()["ok"], true);
+        let origin = w.lock().origin.unwrap();
+        assert!(is_gateway(origin), "對照：分享期間必須辨識得出閘道");
         let check = |w: &World| {
             // provider 與 daemon 收到停止之前，已認證的連線就已失效，且不再派送。
             assert!(w.lock().alive.iter().any(|a| *a), "COM 不得早於撤權釋放");
@@ -676,10 +706,29 @@ fn rebuilt_daemon_with_another_session_is_not_adopted() {
         w.lock().events.push((due, Box::new(|w: &World| {
             assert_ne!(w.submit().unwrap()["ok"], true);
             assert!(w.lock().calls.is_empty());
+            assert_eq!(w.lock().alive, [false, false], "不採用的 daemon 必須立即釋放 COM");
         })));
     });
     assert_eq!(w.run(true).unwrap_err().code, "SHARE_DAEMON_DOWN");
     assert_eq!(w.lock().alive.len(), 2, "應先重建一次，再因 session 不符而拒絕");
+    w.assert_reclaimed();
+}
+#[test]
+fn board_swapped_while_rebuilding_receives_no_remote_dispatch() {
+    let w = World::new();
+    w.after_invite(1, |w| {
+        w.claim();
+        // 啟動前核對時還是原板，daemon 開埠期間換成另一塊。
+        w.lock().on_daemon_start = Some(Box::new(|w: &World| w.lock().device = Device::Unproven));
+        w.kill_daemon();
+        let due = w.lock().now + Duration::from_secs(5);
+        w.lock().events.push((due, Box::new(|w: &World| {
+            assert_eq!(w.submit().unwrap()["ok"], false);
+            assert!(w.lock().calls.is_empty(), "未再次核對身分的板子不得收到遠端命令");
+            assert_eq!(w.lock().alive, [false, false], "不採用的 daemon 必須立即釋放 COM");
+        })));
+    });
+    assert_eq!(w.run(true).unwrap_err().code, "SHARE_DAEMON_DOWN");
     w.assert_reclaimed();
 }
 #[test]
