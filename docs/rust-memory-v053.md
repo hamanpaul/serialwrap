@@ -92,3 +92,11 @@
 ## 原始資料
 
 本 worktree 的 `target/v053-mem-round1/` 保留 `before-bin/`、`before-sha256.txt`、建置紀錄、`profile-<session數>-False.{smaps,maps,status,rollup.json}`、`profile-<session數>-True.heap`、`heap-symbols.json`、`sources-smaps.json`、`sources-heap.json`。量測輔助原始碼同放此目錄：`heap_probe.c`、`profile.py`、`classify_heap.py`。每份 heap dump 的 `missed=0`；此追蹤僅涵蓋攔截的配置 API，並非完整的 allocator 內部帳本。
+
+## 第 2 輪：探針位址重用修正
+
+前輪 heap 表撤回作為定量結論的依據：舊 `realloc` 在 glibc 返回後才分別刪舊、登記新位址，另一條執行緒能先重用並登記舊位址，隨後被錯刪；`missed=0` 不能排除此情況。smaps 與未插樁 benchmark 不依賴探針，原始數字仍保留。
+
+探針原始碼與分類程式現保存在 `scripts/rust/memory_probe/`。`malloc`、`calloc`、`realloc`、`free` 的配置器呼叫與追蹤表更新，以及 dump 的表格讀取，都在同一 mutex 下；回呼的內部配置以 thread-local `inside` 排除，避免 backtrace／stdio 遞迴。`realloc` 失敗保留舊紀錄；零長度依限定的 Linux glibc 語意移除。探針只用於來源歸因，不連入 daemon、不參與正式 memory／CPU 數字。
+
+`tests/test_v053_heap_probe.py::test_realloc_address_reuse_is_atomic` 以假配置器固定安排 A 搬移後、B 重用舊位址的順序。舊探針穩定得到「重用配置 0 bytes、搬移配置 44 bytes、missed=0」而轉紅；修正後為 22／44 bytes，另驗證失敗、原址與零長度 `realloc`，1 passed。與 fragment 測試合跑為 2 passed。紅綠紀錄保存在 `target/v053-mem-round2/probe-{red,green}.log`。既有前輪探針與 dump 原樣保留，不覆寫基準。
