@@ -2444,6 +2444,32 @@ changes:
     compatibility_impact: "Rust 0.5.3 的 Event Engine 多一種規則 session_event（transport_stall、transport_recovered）：同一次卡死只通知一次，重探與 daemon 重啟不重複，收到資料後才重新武裝；新增 RPC event.test 與 `event test` 預覽比對、不執行 handler。daemon 不重置 USB。新增 `serialwrap device usb-reset --selector <COM> [--force]`（僅 Linux）：由 CLI 在同一次執行內核對 by-id、tty 與 busid，確認回應者是本機的 serialwrapd，再寫入並等待重新列舉；session 忙碌、human 使用中、同一 USB 還有其他埠或 tty 另有持有者時須明確 --force，身分不符時 --force 也不能略過。權限不足時零寫入並印出完整的 sudo 命令。TCP 端點、Windows、非 USB 一律明確拒絕。最後核對到寫入之間（毫秒級）換板為已知限制。0.5.2 不接受新的規則種類。"
     approval_conditions: "只修改 Rust；沒有使用者明確命令不得重置，daemon 內不得有重置入口（U1），不得自行提權（U4）。由 crates/sw-cli/tests/usb_reset_i233.rs、crates/sw-pal/tests/usb_reset_i233.rs、crates/sw-daemon/tests/usb_reset_i233.rs、crates/sw-core 的 i233 案例與 tests/test_usb_reset_contract_i233.py 驗證（假 sysfs）；實體 USB 重新列舉於實機窗口另驗。Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111"]
+  - id: "SC-44"
+    kind: "SC"
+    title: "com0com console 常駐與退避重開，擴充 SC-29（issue 393，rulings v053 CK1～CK9〔com0com console 常駐〕）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-27"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 76
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md", "README.md"]
+    reconciliation_refs: ["issue-393", "SC-29"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["sc44-absent-peer-keeps-console", "sc44-io-error-reopens-with-backoff", "sc44-close-cancels-reopen", "sc44-removed-device-releases-port", "sc44-same-board-alias-keeps-pair", "sc44-ambiguous-pair-not-opened", "sc44-list-shows-peer-and-error"]
+    compatibility_impact: "設定 windows.serial_console 後，session 有連線期間一直持有 console 埠；peer 端沒人開或開了又關只丟棄該段顯示內容，不移除 console，也不影響 UART、WAL 與其他 console（0.5.2 會在寫入逾時後移除）。真正的 I/O 錯誤才關閉，並以 1、2、4、8、16、30 秒退避重開。拔除裝置（含停止途中拔除）、session 結束與 daemon 停止都會釋放埠並取消重開。session list 與 console_list 新增選填的 serial_console／transport、peer 埠與失敗原因；同板名稱或設定有歧義時不開啟並警告。sw-com0com-helper 失敗時帶出 setupc 的原因，並可用 install --physical-port 設定兩端 FriendlyName。沒有設定時行為不變。Python 不受影響。"
+    approval_conditions: "只修改 Rust；丟棄顯示不得影響 UART、WAL 與其他 console，也不得無限占用記憶體（CK2），關閉後不得復活（CK4），daemon 不寫登錄（CK8）。由 crates/sw-core/tests/i393_com0com_keep.rs、crates/sw-core/tests/drain_release.rs、crates/sw-daemon/tests/i393_lifecycle.rs、crates/sw-pal/tests/i393_policy.rs 與 crates/sw-pal/tests/i393_native.rs 驗證；真實 com0com 為獨立能力 windows_com，於 Windows 實機窗口另驗。"
+    related_decisions: ["OD-01", "OD-111"]
   - id: "DF-01"
     kind: "DF"
     title: "event rule_id 路徑穿越防護"

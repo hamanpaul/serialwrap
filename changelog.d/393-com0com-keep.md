@@ -2,8 +2,10 @@
 type: fix
 scope: console
 ---
-設定 `windows.serial_console` 後持續持有 console 埠；peer 未開或關閉造成的寫入逾時只丟棄有界顯示佇列，不中斷 UART、WAL 或其他 console。真正 I/O 錯誤以遞增間隔重開，主動關閉取消重開；session／console 清單提供 com0com、peer 與失敗原因。
+Windows 的 com0com console（`windows.serial_console`）不再因為對端沒人開而消失：
 
-辨識 Win32 原生逾時碼；寫入中止只有在本次逾時已成功要求取消時才保留 handle，其他中止仍依真正 I/O 錯誤處理。
-
-`sw-com0com-helper` 保留 setupc 的 stdout 錯誤原因，並支援 `install --physical-port` 設定兩端 FriendlyName；需要管理員權限，名稱更新失敗只警告。
+- session 有連線期間一直持有 console 埠；對端沒開或中途關閉時只丟棄那段畫面，之後再開就會繼續顯示，UART、WAL 與其他 console 不受影響。
+- 埠真的出錯才關閉，並以 1～30 秒遞增的間隔自動重開；同樣的錯誤只記一次。
+- 拔掉板子（包括清除 session 途中拔掉）會放開埠，重新接上後再開。
+- `session list` 與 `console-list` 會顯示 com0com console、對端埠名與開不成的原因；設定有歧義時不開啟並警告。
+- `sw-com0com-helper` 失敗時會帶出 setupc 的原因，`install --physical-port` 可替兩端設定容易辨認的名稱（需要系統管理員權限）。
