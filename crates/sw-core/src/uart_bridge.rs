@@ -1731,6 +1731,9 @@ impl RxShared {
                     if let Some(rx) = weak.as_ref().and_then(Weak::upgrade) {
                         let _window = rx.inner.try_lock();
                         rx.changed.notify_all();
+                        rx.wakers.lock().unwrap_or_else(|e| e.into_inner()).retain(|tx| {
+                            !matches!(tx.try_send(()), Err(crossbeam_channel::TrySendError::Disconnected(())))
+                        });
                     }
                 }),
         )
@@ -2993,7 +2996,7 @@ impl RxShared {
         let pause = RxTestReaderPause { rx: self };
         self.wake_reader();
         let mut gate = self.reader_gate.lock().unwrap_or_else(|error| error.into_inner());
-        while gate.finalizing || gate.in_flight > 0 {
+        while gate.in_flight > 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() { return None; }
             let (next, _) = self.reader_gate_changed.wait_timeout(gate, remaining)
@@ -3119,6 +3122,10 @@ impl RxShared {
             }
         }
     }
+
+    /// 測試觀察者註冊後要求重看目前 snapshot；不依賴週期輪詢。
+    #[cfg(feature = "test-fakes")]
+    pub fn wake_snapshot_observer_for_test(&self) { self.wake_all(); }
 
     #[cfg(feature = "test-fakes")]
     pub fn set_snapshot_wait_match_hook_for_test(
