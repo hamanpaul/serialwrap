@@ -5417,20 +5417,27 @@ impl RxShared {
     }
 
     /// 先訂閱 RX 與 gate，再檢查狀態；容量一的通知保留檢查到停放間發生的變更。
-    fn subscribe_rx_events(&self) -> crossbeam_channel::Receiver<()> {
+    fn subscribe_rx_events(&self, clock: &dyn Clock) -> (crossbeam_channel::Receiver<()>, sw_pal::clock::ClockChanges) {
         let (tx, rx) = bounded(1);
         self.wakers.lock().unwrap_or_else(|e| e.into_inner()).push(tx.clone());
         self.actor_dispatch_gate.event_wakers.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
-        rx
+        (rx, clock.subscribe_changes())
     }
 
     fn wait_rx_event<'a>(
         &'a self, window: MutexGuard<'a, RxWindow>, at: Mono, clock: &dyn Clock,
-        events: &crossbeam_channel::Receiver<()>,
+        events: &(crossbeam_channel::Receiver<()>, sw_pal::clock::ClockChanges),
     ) -> MutexGuard<'a, RxWindow> {
         drop(window);
-        // Clock 自己先訂閱時間變更再讀時鐘；假時鐘跨過 at 不靠真實逾時補救。
-        clock.wait_until_or_cancel(at, events);
+        // 命令只觀察時間，不能使用會自行推進假時鐘的 sleep／wait_until_or_cancel。
+        // 時鐘與 RX 均在判定前訂閱；任一事件到來即回上層重新判定 Q／C／D。
+        let remaining = Duration::from_nanos(at.saturating_sub(clock.mono_ns()));
+        let mut select = crossbeam_channel::Select::new();
+        select.recv(&events.0);
+        select.recv(&events.1);
+        let _ = select.ready_timeout(remaining);
+        let _ = events.0.try_recv();
+        let _ = events.1.try_recv();
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -5550,7 +5557,7 @@ impl RxShared {
         evidence_of: impl Fn(&T) -> Option<&str>,
         authority: impl Fn() -> OpAuthority,
     ) -> SnapshotWaitResult<T> {
-        let events = self.subscribe_rx_events();
+        let events = self.subscribe_rx_events(clock);
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = self
             .snapshot_wait_enter_hook
@@ -6027,7 +6034,7 @@ impl RxShared {
     where
         F: Fn(&str) -> bool,
     {
-        let events = self.subscribe_rx_events();
+        let events = self.subscribe_rx_events(clock);
         #[cfg(feature = "test-fakes")]
         self.regex_wait_starts.fetch_add(1, Ordering::AcqRel);
         #[cfg(feature = "test-fakes")]
@@ -10422,6 +10429,31 @@ mod issue264_half_line_tests {
     }
 
     /// J23：沒有 RX 或控制事件時只等命令期限，不以 50 ms 定時重查。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn j23_command_wait_does_not_advance_injected_clock() {
+        let rx = RxShared::new(1024, 0);
+        let clock = FakeClock::new();
+        let waiting_rx = rx.clone();
+        let waiting_clock = clock.clone();
+        let (finished, result) = crossbeam_channel::bounded(1);
+        let waiter = std::thread::spawn(move || {
+            let found = waiting_rx.wait_for_match_from(0, Duration::from_millis(50),
+                &*waiting_clock, |_| false);
+            finished.send(found.is_some()).unwrap();
+        });
+        // 負面觀察的真實安全窗；假時間只能由測試推進，不能由命令等待者自行消耗。
+        let early = result.recv_timeout(Duration::from_millis(100));
+        let before = clock.mono_ns();
+        clock.advance(Duration::from_millis(50));
+        rx.wake_all();
+        let done = early.as_ref().copied().unwrap_or_else(|_| result.recv_timeout(Duration::from_secs(5)).unwrap());
+        waiter.join().unwrap();
+        assert!(early.is_err(), "未推進假時鐘前不得逾時");
+        assert_eq!(before, 0, "命令等待者不得推進注入的時鐘");
+        assert!(!done, "期限當下才回逾時");
+    }
+
     #[test]
     #[cfg(feature = "test-fakes")]
     fn j23_command_wait_has_no_fifty_ms_poll() {
