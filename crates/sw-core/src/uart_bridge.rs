@@ -6154,7 +6154,7 @@ impl Drop for RxReaderInFlight<'_> {
         self.rx.reader_gate_changed.notify_all();
         drop(gate);
         if let Some(sender) = wake_actor {
-            let _ = sender.send(ControlEvent::Tick);
+            let _ = sender.send(ControlEvent::CheckDeadlines);
         }
     }
 }

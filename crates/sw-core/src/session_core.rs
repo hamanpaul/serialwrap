@@ -933,6 +933,8 @@ pub struct SessionCore {
     last_rx_dispatched: (u64, u64),
     /// Tick 遇到 reader 在途或尚未 dispatch 的 RX 後，等 reader／data lane 事件重新判斷收尾。
     capture_finalize_pending: bool,
+    /// 明確 Tick 已要求收尾、但仍受 reader 屏障阻擋的 capture；不得擴及後來的新 capture。
+    capture_finalize_explicit: HashSet<String>,
     pending_release: Option<PendingRelease>,
     /// issue 329（BC-39 L1）：release 受理時算好的保留 console，交給同一事件的 Phase 1（`human_phase1`）取用。
     release_keep: Option<Vec<String>>,
@@ -1493,6 +1495,7 @@ impl SessionCore {
             self_test_probes: SelfTestProbes::default(),
             last_rx_dispatched: (0, 0),
             capture_finalize_pending: false,
+            capture_finalize_explicit: HashSet::new(),
             pending_release: None,
             release_keep: None,
             released_input_gate: ReleasedInputGate::Off,
@@ -2111,7 +2114,7 @@ impl SessionCore {
                     }
                 }
             }
-            MailboxItem::Control(ControlEvent::Tick | ControlEvent::AdmissionChanged) => {
+            MailboxItem::Control(ControlEvent::Tick | ControlEvent::CheckDeadlines | ControlEvent::AdmissionChanged) => {
                 // 與其他喚醒共用下方的期限推進，單次事件只處理一次。
             }
             MailboxItem::Control(ControlEvent::StateCommitted { commit_id, result }) => {
@@ -2753,6 +2756,7 @@ impl SessionCore {
             self.cancel_not_found_retry();
         }
         self.capture_finalize_pending = false;
+        self.capture_finalize_explicit.clear();
         self.deps.rx.cancel_pending_reader_finalize();
         if kind != StopKind::Clear {
             self.custody_clear_retry_token = None;
@@ -8163,7 +8167,7 @@ impl SessionCore {
         self.finalize_background_captures(received_at, Some(rx_seq), false);
         if bytes.is_empty() {
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(received_at, false);
+                self.finalize_due_background_captures(received_at, true);
             }
             return Vec::new();
         }
@@ -8183,13 +8187,13 @@ impl SessionCore {
                 self.capture_rx(&chunk, wal_seq, received_at);
             }
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(received_at, false);
+                self.finalize_due_background_captures(received_at, true);
             }
             return Vec::new();
         }
         if chunk.is_empty() {
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(received_at, false);
+                self.finalize_due_background_captures(received_at, true);
             }
             // issue 326（BC-37 L4）：這塊單獨清理後是空的（例如 U-Boot 的退格回顯 `\x08 \x08`），視窗的尾行仍可能因此
             // 變回 bootloader 尾行；同樣只在 ATTACHED 判斷。
@@ -8206,7 +8210,7 @@ impl SessionCore {
             .on_rx_text_with(&chunk, &self.profile, &self.patterns, now);
         self.capture_rx(&chunk, wal_seq, received_at);
         if self.capture_finalize_pending {
-            self.finalize_due_background_captures(received_at, false);
+            self.finalize_due_background_captures(received_at, true);
         }
         // issue 326（BC-37 U7 改版 L3／L4）：只在 ATTACHED 計算；READY 與其他狀態的每塊 RX 不多做任何正規化或比對。
         if self.state == SessionState::Attached {
@@ -10577,7 +10581,8 @@ impl SessionCore {
             if let Some(capture) = self.background.get_mut(&id) {
                 if let Some(receive_seq) = before_rx_seq {
                     capture.finalize_before_rx(now, receive_seq);
-                } else if !scheduled || capture.deadline().is_some_and(|at| now >= at) {
+                } else if !scheduled || self.capture_finalize_explicit.contains(&id)
+                    || capture.deadline().is_some_and(|at| now >= at) {
                     capture.maybe_finalize(now);
                 }
             }
@@ -10585,13 +10590,18 @@ impl SessionCore {
         }
     }
 
-    /// 封口前以非阻塞閘門收斂 reader；在途 RX 完成後由 reader Tick 或 RX dispatch 重新判斷。
+    /// 封口前以非阻塞閘門收斂 reader；在途 RX 完成後由期限通知或 RX dispatch 重新判斷。
     fn finalize_due_background_captures(&mut self, now: Mono, scheduled: bool) {
+        if !scheduled {
+            self.capture_finalize_explicit.extend(self.background.iter()
+                .filter(|(_, capture)| capture.is_due_at(now)).map(|(id, _)| id.clone()));
+        }
         let capture_due = self
             .background
-            .values()
-            .any(|capture| capture.is_due_at(now)
-                && (!scheduled || capture.deadline().is_some_and(|at| now >= at)));
+            .iter()
+            .any(|(id, capture)| capture.is_due_at(now)
+                && (self.capture_finalize_explicit.contains(id)
+                    || capture.deadline().is_some_and(|at| now >= at)));
         if !capture_due && !self.capture_finalize_pending {
             return;
         }
@@ -10600,9 +10610,10 @@ impl SessionCore {
         let attempt = rx.try_with_reader_quiescent(|watermark| {
             let capture_due = self
                 .background
-                .values()
-                .any(|capture| capture.is_due_at(now)
-                && (!scheduled || capture.deadline().is_some_and(|at| now >= at)));
+                .iter()
+                .any(|(id, capture)| capture.is_due_at(now)
+                    && (self.capture_finalize_explicit.contains(id)
+                        || capture.deadline().is_some_and(|at| now >= at)));
             if !capture_due {
                 return None;
             }
@@ -10616,6 +10627,8 @@ impl SessionCore {
             None | Some(Some(false)) => true,
             Some(None) | Some(Some(true)) => false,
         };
+        self.capture_finalize_explicit.retain(|id| self.background.get(id)
+            .is_some_and(|capture| capture.status == "active"));
     }
 
     /// `_set_terminal_capture_locked`：未掛載者建立並回填 chunks；設定終態。

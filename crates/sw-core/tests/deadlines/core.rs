@@ -281,6 +281,51 @@ fn j24_other_due_capture_does_not_close_zero_capture_at_same_instant() {
     assert!(!h.core.idle_work_overdue(now), "零秒窗口未到真正期限，不是保底漏接工作");
 }
 
+/// actor 的真正期限與零秒終態同時發生時，各 capture 仍須分別判定到期。
+#[test]
+fn j24_actor_deadline_does_not_close_zero_capture_at_same_instant() {
+    let index = Arc::new(Mutex::new(None));
+    let h = DeadlineRig::new(|c, now| {
+        c.last_error = None;
+        // 預置邊界狀態：older 在下一奈秒到期，zero 的最後活動恰為該時刻。
+        for (id, terminal, quiet) in [("older", now, 0.000000001), ("zero", now + 1, 0.0)] {
+            c.create_background_capture(id, terminal);
+            let cap = c.background.get_mut(id).unwrap();
+            cap.quiet_window_s = quiet;
+            cap.mark_terminal(terminal, None, 0);
+        }
+        *index.lock().unwrap() = Some(c.deps.bg_index.clone());
+    });
+    let index = index.lock().unwrap().clone().unwrap();
+    let at = h.clock.mono_ns() + 1;
+    h.at(at);
+    assert_eq!(index.active_for_test("older"), Some(false));
+    assert_eq!(index.active_for_test("zero"), Some(true), "其他期限不得提早封口零秒窗口");
+    h.at(at + 1);
+    assert_eq!(index.active_for_test("zero"), Some(false));
+}
+
+#[test]
+fn j24_pending_reader_finalize_keeps_same_time_zero_capture_active() {
+    let mut h = support::CoreHarness::new(support::SHELL_PROFILE);
+    h.clock.advance(Duration::from_secs(1));
+    let now = h.clock.mono_ns();
+    h.core.generations.conn_epoch = Some(1);
+    for (id, terminal, quiet) in [("older", now - 1, 0.000000001), ("zero", now, 0.0)] {
+        h.core.create_background_capture(id, terminal);
+        let cap = h.core.background.get_mut(id).unwrap();
+        cap.quiet_window_s = quiet;
+        cap.mark_terminal(terminal, None, 1);
+    }
+    // 先前期限曾遇到在途 reader；這筆 RX 在終態序號快照內，不能視為終態後的新 RX。
+    h.core.capture_finalize_pending = true;
+    h.core.on_event(MailboxItem::Data(DataEvent::UartRxChunk {
+        epoch: 1, rx_seq: 1, received_at: now, wal_seq: 1, bytes: Vec::new(),
+    }), now);
+    assert_ne!(h.core.background["older"].status, "active");
+    assert_eq!(h.core.background["zero"].status, "active");
+}
+
 #[test]
 fn j24_stall_delivery_retry_and_rearm_before_one_ns_and_at_deadline() {
     let h = DeadlineRig::new(|c, now| {
