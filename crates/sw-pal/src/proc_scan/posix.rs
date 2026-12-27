@@ -239,15 +239,11 @@ impl ProcScan for PosixProcScan {
         }
     }
 
-    fn multi_open_holders_by_path(&self, daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<Option<u32>>, HolderScanStatus) {
-        let mut holders = vec![None; paths.len()];
+    fn visit_multi_open_holders(&self, daemon_pids: &[u32], paths: &[PathBuf], found: &mut dyn FnMut(usize, u32)) -> HolderScanStatus {
         #[cfg(unix)]
-        let status = visit_tty_holders_with(&RealHolderFs, &self.proc_root, daemon_pids, paths, &mut |index, pid| {
-            holders[index] = Some(holders[index].unwrap_or(0).max(pid));
-        });
+        { visit_tty_holders_with(&RealHolderFs, &self.proc_root, daemon_pids, paths, found) }
         #[cfg(not(unix))]
-        let status = { let _ = daemon_pids; HolderScanStatus::Unknown };
-        (holders, status)
+        { let _ = (daemon_pids, paths, found); HolderScanStatus::Unknown }
     }
 
     fn proc_details(&self, pid: u32) -> Option<ProcDetails> {

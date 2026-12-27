@@ -493,10 +493,13 @@ impl ProcScan for FakeProcScan {
         self.multi_open_result(paths)
     }
 
-    fn multi_open_holders_by_path(&self, _daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<Option<u32>>, HolderScanStatus) {
+    fn visit_multi_open_holders(&self, _daemon_pids: &[u32], paths: &[PathBuf], found: &mut dyn FnMut(usize, u32)) -> HolderScanStatus {
         self.multi_open_fd_scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (pids, status) = self.multi_open_result(paths);
-        (vec![pids.into_iter().max(); paths.len()], status)
+        for index in 0..paths.len() {
+            for pid in &pids { found(index, *pid); }
+        }
+        status
     }
 
     fn pid_alive(&self, pid: u32) -> bool {

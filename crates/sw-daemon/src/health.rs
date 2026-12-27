@@ -60,7 +60,10 @@ fn detect_multi_open(
     let mut holders = PyDict::new();
     // C8：同一請求共用已列舉的 pid 與 fd 身分；不跨請求沿用掃描。
     let daemon_pids: Vec<u32> = daemons.iter().map(|d| d.pid).collect();
-    let (pids, status) = svc.procs.multi_open_holders_by_path(&daemon_pids, tty_paths);
+    let mut pids = vec![None; tty_paths.len()];
+    let status = svc.procs.visit_multi_open_holders(&daemon_pids, tty_paths, &mut |index, pid| {
+        pids[index] = Some(pids[index].unwrap_or(0).max(pid));
+    });
     for (tty, pid) in tty_paths.iter().zip(pids) {
         // Python `holders[tty] = pid`：同一 tty 多個持有者時保留最後一個（pid 升冪掃描）。
         if let Some(pid) = pid {
