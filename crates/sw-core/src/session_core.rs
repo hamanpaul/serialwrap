@@ -332,6 +332,13 @@ pub enum SessionRequest {
         ack: crossbeam_channel::Sender<crate::mailbox::WaitAck>,
         opening_token: Option<u64>,
     },
+    /// manager 的改綁請求另外取得實際舊 hub 的關閉回條，不使用 RPC 事前快照。
+    BindWithConsoleAck {
+        by_id: String,
+        ack: crossbeam_channel::Sender<crate::mailbox::WaitAck>,
+        opening_token: Option<u64>,
+        receipt: crossbeam_channel::Sender<Option<Arc<crate::session_manager::ConsoleRetirement>>>,
+    },
     /// S2-PAR-wp510r R3（設計 C7、§3.1.4 W6 協定的同步接受）：manager 把預開 handle（帳本紀錄 `token`）交給既有 session
     /// 之前先同步詢問。actor 可接受時（by_id 相符、非 RELEASED、無停止、無 bridge、無其他保管在途）記下
     /// `external_attach{token}` 並發 `Effect::ClaimOffered` 把紀錄轉為本 session 所有，`open_now` 時立即以
@@ -390,6 +397,11 @@ pub enum SessionRequest {
 /// `SessionCore::on_event` 的輸出效果；由 actor executor 執行（sans-IO）。
 pub enum Effect {
     Reply(Reply, Result<PyDict, PyErr>),
+    /// 綁定請求與內部關閉回條配對；不改變對外 RPC 回應。
+    WatchBindConsole {
+        reply: Reply,
+        receipt: crossbeam_channel::Sender<Option<Arc<crate::session_manager::ConsoleRetirement>>>,
+    },
     /// actor 已套用的綁定事實；先於 RPC 回覆同步 manager，回覆逾時也不撤銷。
     /// T14：只同步既成事實與撤銷舊義務，Open／Pending／Permanent 均執行，不啟動 I/O。
     PublishBinding {
@@ -489,6 +501,8 @@ pub enum Effect {
     },
     /// P6 增補 #10：release 時關閉全部 console。
     ConsoleCloseAll,
+    /// issue 393 O3/O4：DUT 移除時撤銷 serial console 的重開資格並釋放 handle。
+    ConsoleStopSerial,
     /// issue 329（BC-39 L1）：release 時關閉 `keep` 以外的全部 console；`keep` 為外部仍開著（或掃描失敗而不知道）的
     /// PTY console，fd、路徑與 client id 不變。close 世代照 `ConsoleCloseAll` 遞增。沒有任何保留時仍送 `ConsoleCloseAll`。
     ConsoleCloseAllExcept {
@@ -2800,6 +2814,8 @@ impl SessionCore {
             {
                 // 0.5.3 收斂（Q6 優先於 Q5）：停止期間的裝置事件以最後一個為準；例如改指 → 拔除又插回 → 再改指，收尾
                 // 照改指，不因中間的插回而接回新路徑。
+                // issue 393 O4：停止途中拔除也要放開 com0com console；直接拔除時由 `human_phase1` 送出。
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 stop.post_kind = Some(kind);
                 return effects;
             }
@@ -2811,6 +2827,7 @@ impl SessionCore {
                 kind,
                 StopKind::Removed | StopKind::Rebound | StopKind::IoError
             ) {
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 stop.post_kind = Some(kind);
             } else if let Some(waiter) = waiter {
                 effects.push(Effect::Reply(
@@ -2859,6 +2876,7 @@ impl SessionCore {
                 )
             {
                 // 同上：停止期間的裝置事件以最後一個為準（Q6 優先於 Q5）。
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 pending.post_kind = Some(kind);
                 return effects;
             }
@@ -2870,6 +2888,7 @@ impl SessionCore {
                 kind,
                 StopKind::Removed | StopKind::Rebound | StopKind::IoError
             ) {
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 pending.post_kind = Some(kind);
             } else if let Some(waiter) = waiter {
                 effects.push(Effect::Reply(
@@ -4193,6 +4212,11 @@ impl SessionCore {
                 ack,
                 deadline,
             } => self.release_request_with_ack(source, reason, reply, Some(ack), deadline, now),
+            SessionRequest::BindWithConsoleAck { by_id, ack, opening_token, receipt } => {
+                let mut effects = vec![Effect::WatchBindConsole { reply: reply.clone(), receipt }];
+                effects.extend(self.handle_request(SessionRequest::BindWithAck { by_id, ack, opening_token }, reply, now));
+                effects
+            }
             SessionRequest::BindWithAck { .. } if self.drain_in_progress() => {
                 vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))]
             }
@@ -4622,6 +4646,8 @@ impl SessionCore {
                 self.profile_source = profile_source;
                 let mut effects = Vec::new();
                 if binding_changed {
+                    self.clear_console_registration();
+                    self.human.console_endpoint = None;
                     effects.push(self.publish_binding());
                 }
                 effects.push(Effect::Reply(reply, Ok(self.ok_session(now))));
@@ -5415,6 +5441,10 @@ impl SessionCore {
         waiters: Vec<Reply>,
         persist: bool,
     ) -> Vec<Effect> {
+        if self.profile.device_by_id != target {
+            self.clear_console_registration();
+            self.human.console_endpoint = None;
+        }
         self.cancel_not_found_retry();
         // 0.5.3 收斂（Q5）：bind 等待期間同一 by_id 拔除又插回（拔除標記記下了插回，或已欠一次重開：開埠在途時插回為
         // `Reattach`、舊 handle 關閉中插回為 `Direct`）。成功時由 manager 的 `DeviceOnline` 接回；落盤失敗時由
@@ -5440,21 +5470,15 @@ impl SessionCore {
         self.known_real_path = None;
         self.set_last_error(Some("DEVICE_NOT_FOUND".into()), None);
         self.set_state(SessionState::Detached, now);
-        let published = self.publish_binding();
+        let mut closed = vec![self.publish_binding()];
         let response = self.ok_session(now);
         if !persist {
             let orphaned = waiters.is_empty();
-            let mut effects: Vec<Effect> = std::iter::once(published)
-                .chain(
-                    waiters
-                        .into_iter()
-                        .map(|reply| Effect::Reply(reply, Ok(response.clone()))),
-                )
-                .collect();
+            closed.extend(waiters.into_iter().map(|reply| Effect::Reply(reply, Ok(response.clone()))));
             if orphaned {
-                effects.extend(self.reattach_after_orphaned_bind());
+                closed.extend(self.reattach_after_orphaned_bind());
             }
-            return effects;
+            return closed;
         }
         let id = self.next_commit();
         self.pending_bind_commit = Some(PendingBindCommit {
@@ -5463,16 +5487,14 @@ impl SessionCore {
             response,
             replugged,
         });
-        vec![
-            published,
-            Effect::Persist {
-                commit_id: id,
-                delta: StateDelta::Bind {
-                    sid: self.sid.clone(),
-                    by_id: self.profile.device_by_id.clone(),
-                },
+        closed.push(Effect::Persist {
+            commit_id: id,
+            delta: StateDelta::Bind {
+                sid: self.sid.clone(),
+                by_id: self.profile.device_by_id.clone(),
             },
-        ]
+        });
+        closed
     }
 
     /// 0.5.3 收斂（Q5）：改綁在 bind 的等待者都已回覆（停止期限回 SESSION_RECOVERING）之後才完成，或 bind 等待期間曾插回

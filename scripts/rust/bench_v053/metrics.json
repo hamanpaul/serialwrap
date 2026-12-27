@@ -743,7 +743,7 @@
   },
   {
    "id": "mgmt.setup_rerun_ms",
-   "title": "CLI setup 重跑",
+   "title": "外部安裝包 setup 再安裝",
    "unit": "ms",
    "subcommand": "mgmt",
    "owner_target": 100,
@@ -756,6 +756,17 @@
    "deterministic": false,
    "pidns": false,
    "note": "0.5.2 實測 600～870 ms",
+   "scenario": "mgmt_main"
+  },
+  {
+   "id": "mgmt.setup_installed_ms",
+   "title": "已安裝入口 setup 重跑",
+   "unit": "ms",
+   "subcommand": "mgmt",
+   "owner_target": null,
+   "threshold": {"kind": "publish", "text": "僅公布"},
+   "deterministic": false,
+   "pidns": false,
    "scenario": "mgmt_main"
   },
   {

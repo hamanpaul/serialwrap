@@ -4,6 +4,7 @@
 //! 鍵排序、緊湊分隔、非 ASCII 原樣輸出。golden：`contracts/golden/wal_line.tsv`（`scripts/rust/goldens/gen_wal_line.py`）。
 
 use crate::pyjson::{self, PyDict, PyInt, PyValue, DISK_STABLE};
+use std::fmt::Write;
 
 /// 單筆 WAL 紀錄（欄位與 Python record dict 對應；`crc32_hex` 對應鍵 `crc32`）。
 pub struct WalRecord {
@@ -23,6 +24,7 @@ pub struct WalRecord {
     pub rotation_failed: Option<bool>,
 }
 
+#[cfg(feature = "test-fakes")]
 fn opt_str(v: &Option<String>) -> PyValue {
     match v {
         Some(s) => PyValue::Str(s.clone()),
@@ -33,6 +35,34 @@ fn opt_str(v: &Option<String>) -> PyValue {
 impl WalRecord {
     /// 序列化為一行（不含換行）。`rotation_failed` 為 `None` 時不輸出該鍵。
     pub fn to_line(&self) -> String {
+        // X1：依 DISK_STABLE 的鍵序直接輸出，字串仍共用既有跳脫器。
+        let mut out = String::with_capacity(256 + self.payload_b64.len() + self.source.len()
+            + self.dir.len() + self.wall_ts.len() + self.com.as_ref().map_or(0, String::len)
+            + self.cmd_id.as_ref().map_or(0, String::len));
+        out.push_str("{\"cmd_id\":");
+        optional_string(&mut out, self.cmd_id.as_deref());
+        out.push_str(",\"com\":");
+        optional_string(&mut out, self.com.as_deref());
+        out.push_str(",\"crc32\":");
+        pyjson::dump_str(&self.crc32_hex, false, &mut out);
+        out.push_str(",\"dir\":");
+        pyjson::dump_str(&self.dir, false, &mut out);
+        write!(out, ",\"len\":{},\"loss_flag\":{},\"meta\":", self.len, self.loss_flag).unwrap();
+        if self.meta.0.is_empty() { out.push_str("{}"); }
+        else { out.push_str(&pyjson::dumps_dict(&self.meta, &DISK_STABLE)); }
+        write!(out, ",\"mono_ts_ns\":{},\"payload_b64\":", self.mono_ts_ns).unwrap();
+        pyjson::dump_str(&self.payload_b64, false, &mut out);
+        if let Some(value) = self.rotation_failed { write!(out, ",\"rotation_failed\":{}", value).unwrap(); }
+        write!(out, ",\"seq\":{},\"source\":", self.seq).unwrap();
+        pyjson::dump_str(&self.source, false, &mut out);
+        out.push_str(",\"wall_ts\":");
+        pyjson::dump_str(&self.wall_ts, false, &mut out);
+        out.push('}');
+        out
+    }
+    /// X1：保留 C6 起點的 map 組行，僅供逐位元組對打。
+    #[cfg(feature = "test-fakes")]
+    pub fn reference_line(&self) -> String {
         let mut fields: Vec<(String, PyValue)> = vec![
             (
                 "seq".into(),
@@ -103,4 +133,8 @@ pub fn wal_recreated_meta(
 /// WAL 列的 CRC32（小寫 8 位十六進位；Task 0c，arch §1.2）。
 pub fn crc32_hex(bytes: &[u8]) -> String {
     format!("{:08x}", crc32fast::hash(bytes))
+}
+
+fn optional_string(out: &mut String, value: Option<&str>) {
+    match value { Some(s) => pyjson::dump_str(s, false, out), None => out.push_str("null") }
 }

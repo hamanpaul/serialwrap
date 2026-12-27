@@ -38,7 +38,9 @@ mf = os.path.join(here, "MODE")
 mode = open(mf).read().strip() if os.path.exists(mf) else "normal"
 if mode == "hang":
     time.sleep(600)
-n = len(re.findall(r"^  - act_no:", open(os.path.join(prof, "p.yaml")).read(), re.M))
+profile = open(os.path.join(prof, "p.yaml")).read()
+devices = re.findall(r"^    device_by_id: (.*)$", profile, re.M)
+n = len(devices)
 if mode == "leak":
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", sock_path], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -48,7 +50,7 @@ srv.bind(sock_path)
 srv.listen(8)
 def reply(m):
     if m == "session.list":
-        return {{"ok": True, "sessions": [{{"com": "COM%d" % i, "state": "READY"}} for i in range(n)]}}
+        return {{"ok": True, "sessions": [{{"com": "COM%d" % i, "state": "READY", "device_by_id": devices[i]}} for i in range(n)]}}
     if m == "wal.current_seq":
         return {{"ok": True, "seq": 1}}
     return {{"ok": True}}

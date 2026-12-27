@@ -674,13 +674,17 @@ fn i262_rpc_arrow_output_is_complete() {
         .expect("RPC completion deadline 與 waiter 已建立");
     let first = format!("{command}\r\nA => \r\n");
     let rx_before = rpc_rx_bytes(&r);
+    let base = rx_baseline(&rx);
     dev.push_rx(first.as_bytes());
-    wait_for("第一段箭頭輸出已到 RX", || {
+    wait_reply_published(&rx, &base, first.as_bytes(), "第一段箭頭輸出已發布");
+    wait_until_within("第一段箭頭輸出已到 RX", Duration::from_secs(30), || {
         rpc_rx_bytes(&r) >= rx_before.saturating_add(first.len() as u64)
     });
     let rx_before = rpc_rx_bytes(&r);
+    let base = rx_baseline(&rx);
     dev.push_rx(b"B => ");
-    wait_for("B =>  已由 RX reader 處理", || {
+    wait_reply_published(&rx, &base, b"B => ", "B =>  已發布");
+    wait_until_within("B =>  已由 RX reader 處理", Duration::from_secs(30), || {
         rpc_rx_bytes(&r) >= rx_before.saturating_add(b"B => ".len() as u64)
     });
     let running = r.call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));
@@ -1389,7 +1393,7 @@ fn tcp_release_clears_console_endpoint() {
     );
 }
 
-/// 07 Task 12 `telnet_listener_ephemeral_per_bridge`（Linux 可驗部分）：bridge 重建後 listener 換新 port。
+/// SC-40 P4 取代逐 bridge 的 ephemeral port：bridge 重建仍保留 session listener。
 #[test]
 fn tcp_listener_ephemeral_per_bridge() {
     let r = ServiceRig::with_console_backend("tcp");
@@ -1398,14 +1402,15 @@ fn tcp_listener_ephemeral_per_bridge() {
     let c = r.call("session.clear", r#"{"selector":"COM0"}"#);
     assert_eq!(c.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&c));
     let mut second = String::new();
-    wait_for("新 bridge 的端點", || {
+    wait_until_within("P4 新 bridge 沿用端點", Duration::from_secs(30), || {
         r.clock.advance(Duration::from_millis(250));
         let row = session_row(&r);
         second = s(&row, "console_endpoint");
         is_loopback_endpoint(&second)
-            && second != first
+            && second == first
             && matches!(s(&row, "state").as_str(), "READY" | "ATTACHED")
     });
+    assert_eq!(second, first, "P4 clear 不可更換 session listener");
     let resp = attach(&r, r#"{"selector":"COM0"}"#);
     assert_eq!(s(&resp, "endpoint"), second);
 }
@@ -1745,8 +1750,7 @@ fn second_console_local_echo_reaches_its_console() {
     );
 }
 
-/// 接線＋端到端（§5）：release（BeginDrain）停止 TCP console listener——之後連入的 client 不被 accept
-/// （無 Telnet greeting；Python `uart_io.py:1113-1115` 關閉 listener）。
+/// SC-40 P4：release 保留 session listener；新 client 可連入，但 RELEASED 不可寫入 UART。
 #[test]
 fn tcp_release_stops_listener_accepting() {
     let r = ServiceRig::with_console_backend("tcp");
@@ -1756,12 +1760,14 @@ fn tcp_release_stops_listener_accepting() {
     )));
     let rel = r.call("device.release", r#"{"selector":"COM0"}"#);
     assert_eq!(rel.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&rel));
+    let dev = r.device(REAL_A);
+    let _ = dev.take_tx();
     let late = r.console.as_ref().unwrap().fake.connect();
-    std::thread::sleep(Duration::from_millis(400));
-    assert!(
-        late.written().is_empty(),
-        "release 後 listener 已停止，不得 accept 並送 greeting"
-    );
+    wait_until_within("P4 RELEASED 仍接受新 console", Duration::from_secs(30), || !late.written().is_empty());
+    assert_eq!(late.written()[0], 255, "P4 同一 listener 仍送 Telnet greeting");
+    late.push_input(b"RELEASED\n");
+    r.settle();
+    assert!(dev.take_tx().is_empty(), "P4 RELEASED 的新連線不得送 UART");
 }
 
 /// 接線＋端到端（§5；07 D-09）：`console_attach` 前的 RPC ConsoleScan——既有 human console 的 peer 消失並經

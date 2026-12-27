@@ -469,6 +469,13 @@ fn rig() -> ManagerRig {
     m
 }
 
+/// 同 `rig()`，另設定本裝置的 com0com console 對。
+fn rig_with_serial_console(port: &str) -> ManagerRig {
+    let pair = sw_proto::config_types::SerialConsolePair { console_port: port.into(), peer_port: "/fake/peer".into() };
+    support::NEXT_SERIAL_CONSOLE.with(|next| *next.borrow_mut() = Some(sw_proto::config_types::SerialConsoleMap([(BY.to_string(), pair)].into_iter().collect())));
+    rig()
+}
+
 fn context(m: &ManagerRig) -> (OpenCtx, Mailbox) {
     let inner = lock(&m.mgr.shared.inner);
     let e = inner.sessions.values().next().unwrap();
@@ -481,7 +488,6 @@ fn context(m: &ManagerRig) -> (OpenCtx, Mailbox) {
             data: mailbox.data_sender(),
             com: e.profile.com.clone(),
             hub: None,
-            opened_listener: Arc::new(Mutex::new(HashSet::new())),
             actor_id: e.actor_id,
             profile_generation: m.mgr.shared.catalog().generation,
         },
@@ -841,9 +847,10 @@ fn executor(m: &ManagerRig) -> (ManagerExec, Mailbox) {
         workers: Arc::new(Mutex::new(HashMap::new())),
         runners: HashMap::new(),
         hub: None,
-        serial_console_port: None,
         pumps: HashMap::new(),
-        listener_epoch: None,
+        hub_input_epoch: Arc::new(AtomicU64::new(0)),
+        hub_generation: 0,
+        bind_console_watches: Vec::new(),
         open_jobs: JobQueue::new(
             "coverage-open",
             &ctx.shared.clock,
@@ -855,7 +862,6 @@ fn executor(m: &ManagerRig) -> (ManagerExec, Mailbox) {
             ctx.shared.background_jobs.clone(),
         ),
         opened_rx: Arc::new(Mutex::new(HashMap::new())),
-        opened_listener: ctx.opened_listener,
         actor_id: ctx.actor_id,
         prepared_human_guards: VecDeque::new(),
     };
@@ -1617,13 +1623,11 @@ fn custody_cancel_between_take_and_adopt_closes_without_starting_bridge() {
 
 #[test]
 fn adopt_claims_real_worker_and_drain_returns_matching_receipt() {
-    let m = rig();
+    let m = rig_with_serial_console("/fake/console");
     let (mut exec, _) = executor(&m);
     let epoch = 83;
     let rx = RxShared::new(RX_WINDOW_MAX_CHARS, 0);
     lock(&exec.opened_rx).insert(epoch, rx.clone());
-    lock(&exec.opened_listener).insert(epoch);
-    exec.serial_console_port = Some("/fake/console".into());
     let token = {
         let mut inner = lock(&exec.shared.inner);
         let token = inner
@@ -1670,7 +1674,6 @@ fn adopt_claims_real_worker_and_drain_returns_matching_receipt() {
             .contains_key(&token),
         "接手不是關閉回條"
     );
-    assert_eq!(exec.listener_epoch, Some(epoch));
     assert!(m
         .warnings()
         .iter()
@@ -1684,7 +1687,6 @@ fn adopt_claims_real_worker_and_drain_returns_matching_receipt() {
         &tx,
     );
     assert!(!lock(&exec.workers).contains_key(&epoch));
-    assert_eq!(exec.listener_epoch, None);
     let ControlEvent::WorkerStopped(receipt) = events.recv_timeout(WAIT).unwrap() else {
         panic!("排空回條")
     };
@@ -1928,13 +1930,13 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
     use crate::human_console::out_ring::OutItem;
     use sw_pal::console_pty::ConsoleTransportFactory;
     for disconnected in [false, true] {
-        let m = rig();
+        let m = rig_with_serial_console("/fake/console");
         let (mut exec, _) = executor(&m);
         let factory = sw_pal::fakes::console::FakeConsoleFactory::new(sw_pal::ConsoleKind::Pty);
         let mux = factory.new_mux().unwrap();
-        let (cmd, received) = crossbeam_channel::bounded(8);
         let (rx, _rx_receiver) = crossbeam_channel::bounded(8);
         let status = Arc::new(HubStatus::new());
+        let (cmd, received) = crate::human_console::hub::HubCmdSender::observed(8, status.clone());
         let critical = Arc::new(Mutex::new(HubCritical::default()));
         exec.hub = Some(Arc::new(HubHandle {
             cmd,
@@ -1944,6 +1946,7 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
             status: status.clone(),
             input_epoch: Arc::new(AtomicU64::new(0)),
             join: Mutex::new(None),
+            closed: crossbeam_channel::never(),
         }));
         let (tx, events) = crate::mailbox::control_channel(8);
         let received = if disconnected {
@@ -1956,8 +1959,6 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
             exec.execute(Effect::ConsoleInputBarrier { token }, &tx, &tx);
         }
         assert_eq!(lock(&critical).input_barrier, Some(91));
-        exec.serial_console_port = Some("/fake/console".into());
-        lock(&exec.opened_listener).insert(5);
         exec.execute(
             Effect::AdoptBridge {
                 epoch: 5,
@@ -1969,7 +1970,7 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
         );
         if let Some(received) = &received {
             assert!(
-                matches!(received.recv_timeout(WAIT).unwrap(), HubCmd::OpenCom0com { port, close_generation: 0 } if port == "/fake/console")
+                matches!(received.recv_timeout(WAIT).unwrap(), HubCmd::OpenCom0com { port, close_generation: 0, serial_generation: 0 } if port == "/fake/console")
             );
             assert_eq!(status.open_com0com_enqueued.load(Ordering::Acquire), 1);
             exec.execute(
@@ -2015,25 +2016,17 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
             &tx,
         );
         if let Some(received) = &received {
-            assert!(matches!(
-                received.recv_timeout(WAIT).unwrap(),
-                HubCmd::StopListener
-            ));
+            assert!(received.try_recv().is_err(), "listener 跟著 session 保留，bridge 排空不得送出停止命令");
         } else {
             assert_eq!(status.open_com0com_enqueued.load(Ordering::Acquire), 0);
             assert!(m
                 .warnings()
                 .iter()
                 .any(|w| w.contains("serial console 開啟命令送不進 hub")));
-            assert!(m
-                .warnings()
-                .iter()
-                .any(|w| w.contains("console listener 停止命令送不進 hub")));
         }
         assert!(
             matches!(events.recv_timeout(WAIT).unwrap(), ControlEvent::WorkerStopped(receipt) if receipt.stop_id == crate::drain::StopId(20) && receipt.epoch == 5)
         );
-        assert_eq!(exec.listener_epoch, None);
     }
 }
 
@@ -2532,7 +2525,6 @@ fn executor_discards_only_selected_console_and_drains_unadopted_listener() {
         PendingPtyOutcome::Pending
     ));
     assert!(lock(&spare.state).pair.is_some());
-    lock(&exec.opened_listener).extend([31, 32]);
     exec.execute(
         Effect::BeginDrain {
             stop_id: crate::drain::StopId(71),
@@ -2541,8 +2533,6 @@ fn executor_discards_only_selected_console_and_drains_unadopted_listener() {
         &tx,
         &tx,
     );
-    assert_eq!(exec.listener_epoch, None);
-    assert_eq!(*lock(&exec.opened_listener), [32].into_iter().collect());
     assert!(lock(&exec.workers).is_empty());
     assert_eq!(m.serial.open_attempts(REAL), 0);
 }

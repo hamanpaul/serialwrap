@@ -296,9 +296,14 @@ pub struct RigPtyFactory {
     native_com0com: bool,
     serial_console: Option<SerialConsoleMap>,
     opened_serial_consoles: Mutex<Vec<String>>,
+    mux_failure: Mutex<Option<sw_pal::traits::PalError>>,
 }
 
 impl RigPtyFactory {
+    /// 下一次 new_mux 模擬資源不足，之後自動恢復。
+    pub fn fail_next_mux(&self) {
+        *self.mux_failure.lock().unwrap() = Some(sw_pal::traits::PalError::plain(sw_pal::traits::PalErrorKind::Io, "測試 mux 資源不足"));
+    }
     /// 依建立順序的 (slave_path, io 參照)。
     pub fn created(&self) -> Vec<(String, sw_pal::fakes::console::FakeConsoleRef)> {
         self.created.lock().unwrap().clone()
@@ -324,12 +329,18 @@ impl ConsoleTransportFactory for RigPtyFactory {
         Ok(pair)
     }
     fn bind_tcp_console(&self) -> PalResult<Box<dyn sw_pal::console_pty::ConsoleListener>> {
+        self.fake.check_tcp_bind_failure()?;
         if self.native_tcp {
             sw_pal::console_pty::NativeConsoleFactory::new(ConsoleKind::TcpTelnet)
                 .bind_tcp_console()
         } else {
             self.fake.bind_tcp_console()
         }
+    }
+    fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn sw_pal::console_pty::ConsoleListener>> {
+        self.fake.check_tcp_bind_failure()?;
+        assert!(self.native_tcp, "指定埠案例必須使用原生 TCP listener");
+        sw_pal::console_tcp::bind_loopback_console_at(port)
     }
     fn held_slave_paths(&self) -> Option<std::collections::HashSet<String>> {
         self.fake.held_slave_paths()
@@ -338,6 +349,7 @@ impl ConsoleTransportFactory for RigPtyFactory {
         self.fake.slave_path_exists(path)
     }
     fn new_mux(&self) -> PalResult<Box<dyn sw_pal::console_mux::ConsoleMux>> {
+        if let Some(error) = self.mux_failure.lock().unwrap().take() { return Err(error); }
         if self.native_tcp {
             sw_pal::console_pty::NativeConsoleFactory::new(ConsoleKind::TcpTelnet).new_mux()
         } else {
@@ -572,8 +584,8 @@ pub fn wait_until(what: &str, cond: impl FnMut() -> bool) {
     wait_until_within(what, Duration::from_secs(10), cond);
 }
 
-/// 同 [`wait_until`]，由呼叫端指定真實時間上限。目前沒有需要較長上限的呼叫點（原本唯一的 60 秒例外，根因是
-/// 測試推 FakeClock 的節奏而非等待太短，已改掉）。等待逾時先查「測試推時鐘的節奏是否把產品的假時間預算吃掉」，
+/// 同 [`wait_until`]，由呼叫端指定真實時間上限；RX 發布依 issue 383 使用 30 秒安全網。
+/// 等待逾時先查「測試推時鐘的節奏是否把產品的假時間預算吃掉」，
 /// 不要因單次失敗就放寬上限（PR #278 十輪審查：10→60 秒曾一次套用到全部呼叫者）。
 pub fn wait_until_within(what: &str, limit: Duration, cond: impl FnMut() -> bool) {
     assert!(poll_until(limit, cond), "等待逾時（{limit:?} 內沒有進展）：{what}");
@@ -621,7 +633,7 @@ pub fn drive_clock_step(what: &str, clock: &FakeClock, manager: &SessionManager)
 }
 
 /// 等整段 RX 發布的安全網（不是判定依據）。
-pub const RX_PUBLISH_SAFETY: Duration = Duration::from_secs(10);
+pub const RX_PUBLISH_SAFETY: Duration = Duration::from_secs(30);
 
 /// 命令送出前 RX 的發布基準（reader 沒有在途發布時的已計數位元組與視窗字元數）。
 pub struct RxBaseline {
@@ -632,7 +644,7 @@ pub struct RxBaseline {
 /// 取發布基準。reader 對一筆 RX 分兩步：先累計 `total_bytes` 並登記在途發布（`record_rx_activity`），
 /// 再把文字追加進視窗並結清（`append_with_time`）；先等沒有在途發布，兩個數字才指的是同一個狀態。
 pub fn rx_baseline(rx: &sw_core::uart_bridge::RxShared) -> RxBaseline {
-    wait_until("RX 沒有在途發布", || rx.raw_publication_pending_for_test() == 0);
+    wait_until_within("RX 沒有在途發布", RX_PUBLISH_SAFETY, || rx.raw_publication_pending_for_test() == 0);
     RxBaseline { total_bytes: rx.total_bytes(), window_end: rx.snapshot_len() }
 }
 
@@ -812,6 +824,8 @@ struct ServiceRigBuildOptions {
     line_quiet_override: RigLineQuiet,
     /// `true`＝時鐘只由測試推進（threaded FakeClock）；`false`＝既有的非 threaded 時鐘（`sleep` 自行推進）。
     controlled_clock: bool,
+    console_ports: sw_proto::config_types::ConsolePorts,
+    initial_devices: Option<Vec<(String, DeviceInfo)>>,
 }
 
 impl ServiceRigBuildOptions {
@@ -835,6 +849,8 @@ impl ServiceRigBuildOptions {
             clock: None,
             line_quiet_override: RigLineQuiet::Fixed(0),
             controlled_clock: false,
+            console_ports: Default::default(),
+            initial_devices: None,
         }
     }
 }
@@ -873,6 +889,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_console(spec, Some(console))
     }
@@ -908,6 +925,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity(
             spec,
@@ -952,6 +970,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity_and_observers(
             spec,
@@ -1001,6 +1020,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         Self::build_with_code_identity_and_observers_and_clock(
             spec,
@@ -1060,6 +1080,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1087,6 +1108,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         Self::build_with_code_identity_and_observers_and_clock(
             RigSpec {
@@ -1111,6 +1133,58 @@ impl ServiceRig {
     /// 原生 loopback TCP listener 與 ConsoleMux，UART 仍使用 FakeSerialBackend。
     pub fn with_native_tcp_console() -> ServiceRig {
         Self::with_native_tcp_console_config(None, false)
+    }
+
+    /// SC-40：固定 TCP port；只用 FakeSerialBackend 與原生 loopback。
+    pub fn with_console_ports(port: u16) -> ServiceRig {
+        Self::with_console_port_map(&[(BY_ID_A, port)], false)
+    }
+
+    /// SC-40：兩塊假板及可控 bind 失敗，不開啟真實序列埠。
+    pub fn with_console_port_map(ports: &[(&str, u16)], fail: bool) -> ServiceRig {
+        Self::with_console_port_devices(ports, fail, BY_ID_A, vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+            by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: vec![], usb: None,
+        })])
+    }
+
+    /// P8：同次掃描提供名稱證據；所有 UART 仍由 FakeSerialBackend 處理。
+    pub fn with_console_port_devices(ports: &[(&str, u16)], fail: bool, target: &str, devices: Vec<(String, sw_pal::traits::DeviceInfo)>) -> ServiceRig {
+        Self::with_console_port_boot_rx(ports, fail, target, devices, b"").0
+    }
+
+    /// P11：B 的首批 RX 在開埠前就已排入；回傳真正的 B 替身供確認 reader 已讀取。
+    pub fn with_console_port_boot_rx(ports: &[(&str, u16)], fail: bool, target: &str,
+        devices: Vec<(String, sw_pal::traits::DeviceInfo)>, boot_rx: &[u8]) -> (ServiceRig, FakeDevice) {
+        let factory = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
+            created: Mutex::new(Vec::new()), native_tcp: true, native_com0com: false,
+            serial_console: None, opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
+        });
+        let mut options = ServiceRigBuildOptions::legacy(Some(factory), None, None, None, LoadedState::default(), None);
+        for (by_id, port) in ports { options.console_ports.ports.insert((*by_id).into(), *port); }
+        if fail { options.console.as_ref().unwrap().fake.fail_next_tcp_binds(2); }
+        let serial = FakeSerialBackend::new();
+        let mut board_b = None;
+        for path in [REAL_A, REAL_B] {
+            let device = serial.add_device(path);
+            if path == REAL_B {
+                device.push_rx_now(boot_rx);
+                board_b = Some(device.clone());
+            }
+            install_shell_replies(&device);
+            // P7／P8 反覆重連時，假 DUT 每次空行都回 prompt。
+            device.on_tx_match("^$", Box::new(|_| b"root@t:/# ".to_vec()));
+        }
+        options.serial_backend = Some(serial);
+        options.initial_devices = Some(devices.clone());
+        let r = Self::build_with_code_identity_and_state_fs_and_observers(
+            RigSpec { yaml: format!("{TEMPLATES}targets:\n{}", target_line("COM0", target)),
+                devices: devices.iter().map(|(key, info)| (key.clone(), info.real_path.clone())).collect(), explicit_target_count: 1,
+                allowlist: None, wait_ready: vec!["COM0".into()] },
+            options, Arc::new(RigFs::default()), Vec::new());
+        r.mgr.update_devices(&devices);
+        (r, board_b.unwrap())
     }
 
     /// 原生 TCP listener 加 `windows.serial_console` map；測試可選擇 fake 或實際 com0com console 埠。
@@ -1150,6 +1224,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: Some(map),
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1164,6 +1239,38 @@ impl ServiceRig {
             },
             Some(factory),
         )
+    }
+
+    /// issue 393：同次掃描的別名與初次拒絕開埠；所有 UART／console 都是記憶體替身。
+    pub fn with_i393_serial_devices(target: &str, pairs: &[(&str, &str, &str)],
+        devices: Vec<(String, DeviceInfo)>, fail_first: bool) -> ServiceRig {
+        let map = sw_proto::config_types::SerialConsoleMap(pairs.iter().map(|(name, console, peer)| {
+            ((*name).into(), sw_proto::config_types::SerialConsolePair {
+                console_port: (*console).into(), peer_port: (*peer).into(),
+            })
+        }).collect());
+        let factory = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
+            created: Mutex::new(Vec::new()), native_tcp: false, native_com0com: false,
+            serial_console: Some(map), opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
+        });
+        if fail_first { factory.fake.fail_next_com0com(); }
+        let mut options = ServiceRigBuildOptions::legacy(Some(factory), None,
+            Some("/fake/bundle".into()), None, LoadedState::default(), None);
+        let serial = FakeSerialBackend::new();
+        let board_a = serial.add_device(REAL_A);
+        let board_b = serial.add_device(REAL_B);
+        options.serial_backend = Some(serial);
+        options.initial_devices = Some(devices.clone());
+        let mut rig = Self::build_with_code_identity_and_state_fs_and_observers(RigSpec {
+            yaml: format!("profiles:\n  t:\n    platform: passthrough\ntargets:\n{}", target_line("COM0", target)),
+            devices: devices.iter().map(|(name, info)| (name.clone(), info.real_path.clone())).collect(),
+            explicit_target_count: 1, allowlist: None, wait_ready: Vec::new(),
+        }, options, Arc::new(RigFs::default()), Vec::new());
+        rig.devices.insert(REAL_A.into(), board_a);
+        rig.devices.insert(REAL_B.into(), board_b);
+        rig
     }
 
     /// Fake TCP hub 與 fake com0com，shell 假 DUT 可完成 force recover 的 reattach／READY 流程。
@@ -1187,6 +1294,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: Some(map),
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1211,6 +1319,7 @@ impl ServiceRig {
             native_com0com,
             serial_console,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1241,6 +1350,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         Self::build_formula_line_quiet_with_console(spec, Some(console))
     }
@@ -1342,6 +1452,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity(
             spec,
@@ -1485,6 +1596,8 @@ impl ServiceRig {
             clock,
             line_quiet_override,
             controlled_clock,
+            console_ports,
+            initial_devices,
         } = options;
         let env = env.unwrap_or_else(|| Arc::new(FakeEnv::default()));
         let serial = FakeSerialBackend::new();
@@ -1504,6 +1617,7 @@ impl ServiceRig {
                 },
             ));
         }
+        if let Some(initial) = initial_devices { snapshot = initial; }
         let profile_fs = MemProfileFs::new(spec.yaml, paths);
         let load = load_profiles(profile_fs.dir, &profile_fs).expect("測試 YAML 應可載入");
         let wfs = FakeWalFs::new();
@@ -1540,6 +1654,7 @@ impl ServiceRig {
                 Some(f) => f.clone() as Arc<dyn ConsoleTransportFactory>,
                 None => Arc::new(RigConsole),
             },
+            console_ports,
             windows_serial_console: console
                 .as_ref()
                 .and_then(|factory| factory.serial_console.clone()),
@@ -2116,6 +2231,7 @@ impl ServiceRig {
             uart_excl: excl.clone(),
             console: Arc::new(RigConsole),
             caps: sw_pal::fakes::posix_caps(),
+            console_ports: Default::default(),
             windows_serial_console: None,
             wal: wal.clone(),
             registry: registry.clone(),

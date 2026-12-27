@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 
 #[test]
 fn loopback_listener_data_wake_eof_and_socket_errors() {
-    let mut listener = bind().unwrap();
+    let mut listener = bind_at(0).unwrap();
     assert!(listener.endpoint().starts_with("127.0.0.1:"));
     assert!(listener.accept(Duration::ZERO).unwrap().is_none());
     let mut peer = TcpStream::connect(listener.endpoint()).unwrap();
@@ -54,13 +54,17 @@ fn loopback_listener_data_wake_eof_and_socket_errors() {
         io.read(&mut buf, Some(Duration::from_secs(30))).unwrap(),
         ReadOutcome::Woken
     );
-    peer.shutdown(Shutdown::Write).unwrap();
+    peer.shutdown(std::net::Shutdown::Write).unwrap();
     assert_eq!(
         io.read(&mut buf, Some(Duration::from_secs(30))).unwrap(),
         ReadOutcome::Eof
     );
     io.close();
-    assert_eq!(peer.read(&mut buf).unwrap(), 0);
+    // P5：accepted socket 以零 linger 關閉，對端收到的是連線重設，固定 port 才能立即重綁。
+    assert_eq!(
+        peer.read(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
     assert_eq!(
         read_socket(INVALID_SOCKET, &mut buf).unwrap_err().winerror,
         Some(10038)

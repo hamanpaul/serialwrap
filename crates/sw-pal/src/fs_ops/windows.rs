@@ -1472,3 +1472,105 @@ mod tests {
         assert_eq!(delays[4], Duration::from_millis(160));
     }
 }
+
+#[cfg(test)]
+mod coverage_v053 {
+    use super::*;
+
+    #[test]
+    fn native_metadata_read_stamps_and_directory_removal_preserve_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("data");
+        fs::write(&path, b"contents").unwrap();
+        let native = NativeFsOps;
+        assert!(native.is_file(&path));
+        assert!(NativeFsRead.is_file(&path));
+        assert!(!native.is_file(root.path()));
+        assert!(!native.is_file(&root.path().join("absent")));
+        let expected = native.digest_stamp(&path).expect("Windows 檔案身分");
+        let mut stamp = None;
+        assert_eq!(native.read_stamped(&path, &mut stamp).unwrap(), b"contents");
+        assert_eq!(stamp, Some(expected));
+        assert!(NativeFsRead.modified_ns(&path).unwrap() > 0);
+        assert_eq!(native.read_link(&path).unwrap(), None);
+        assert_eq!(native.read_link(&root.path().join("absent")).unwrap(), None);
+        let dir = root.path().join("empty");
+        fs::create_dir(&dir).unwrap();
+        native.remove_dir(&dir).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(
+            native.remove_dir(&dir).unwrap_err().kind,
+            PalErrorKind::NotFound
+        );
+        assert_eq!(native.file_size(&root.path().join("absent")).unwrap(), None);
+        assert!(!native
+            .remove_file_if_exists(&root.path().join("absent"))
+            .unwrap());
+    }
+
+    #[test]
+    fn tree_copy_rejects_existing_destination_and_file_source_without_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("destination");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/data"), b"payload").unwrap();
+        copy_tree(&source, &destination).unwrap();
+        assert_eq!(
+            fs::read(destination.join("nested/data")).unwrap(),
+            b"payload"
+        );
+        let error = copy_tree(&source, &destination).unwrap_err();
+        assert_eq!(error.kind, PalErrorKind::InvalidInput);
+        assert_eq!(error.py_message, "copy_tree 目的路徑已存在");
+        let rejected = root.path().join("rejected");
+        let error = copy_tree(&source.join("nested/data"), &rejected).unwrap_err();
+        assert_eq!(error.kind, PalErrorKind::InvalidInput);
+        assert_eq!(error.py_message, "copy_tree 來源不是目錄");
+        assert!(!rejected.exists());
+        assert_eq!(
+            fs::read(destination.join("nested/data")).unwrap(),
+            b"payload"
+        );
+        let error = link_or_copy(&rejected, &source, || Err(5)).unwrap_err();
+        assert_eq!(error.kind, PalErrorKind::PermissionDenied);
+        assert_eq!(error.winerror, Some(5));
+        assert!(!rejected.exists());
+    }
+
+    #[test]
+    fn readonly_attributes_are_cleared_and_temporary_paths_are_cleaned() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("readonly");
+        fs::write(&path, b"preserved").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+        clear_readonly(&path).unwrap();
+        assert!(!fs::metadata(&path).unwrap().permissions().readonly());
+        assert_eq!(fs::read(&path).unwrap(), b"preserved");
+        clear_readonly(&path).unwrap();
+        assert_eq!(
+            clear_readonly(&root.path().join("absent"))
+                .unwrap_err()
+                .winerror,
+            Some(2)
+        );
+        let (mut file, temporary) = create_temp_file(&path).unwrap();
+        file.write_all(b"temporary").unwrap();
+        drop(file);
+        {
+            let _cleanup = TempPath::new(temporary.clone());
+        }
+        assert!(!temporary.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"preserved");
+        let missing_parent = root.path().join("missing/file");
+        assert!(
+            matches!(create_temp_file(&missing_parent), Err(error) if error.kind == PalErrorKind::NotFound)
+        );
+        remove_path(&path).unwrap();
+        assert!(!path.exists());
+        remove_path(&path).unwrap();
+    }
+}

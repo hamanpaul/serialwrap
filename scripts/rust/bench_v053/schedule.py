@@ -73,6 +73,7 @@ def collect(scenario: str, metric_ids: Sequence[str], variant: str, rounds: int,
             l1 = load_fn()
             if err:
                 log["run_errors"].append(f"{r}:{side}:{'；'.join(err)}")
+            log.setdefault("run_details", []).append({"round": r, "side": side, "extras": res.extras})
             loads = tuple(x for x in (l0, *res.load, l1) if x is not None)
             for m in metric_ids:
                 val = res.values.get(m)
