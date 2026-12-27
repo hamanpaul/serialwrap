@@ -7,19 +7,20 @@
 //! - `opens.txt`：每次進入底層開埠的 COM，成功與失敗都記；「其他 COM 零開埠」以此為準。
 //! - `scans.txt`：每一輪裝置列舉看到的全部 COM；證明 daemon 看過熱插的埠，仍沒有開它。
 //! - `rpc.txt`：daemon 收到的每一筆 RPC；「零派送」以此為準，不由客戶端的錯誤推論。
+//! - `linger`：存在時，開始停止之後仍照常服務既有連線一秒。真 daemon 很快就自己拒收，會遮住「先停 daemon、後撤權」的錯誤。
 use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use sw_daemon::daemon_main::{run_with_hooks, DaemonHooks, TraceEvent};
+use sw_daemon::daemon_main::{run_with_hooks, DaemonHooks};
 use sw_pal::{traits::*, ConsoleKind, DeviceBackendKind, RegistryView};
 use sw_proto::pyjson::{self, PyValue};
 
 const ENUM_USB: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\USB";
 const MODEL: &str = "VID_10C4&PID_EA60";
-/// `daemon.stop` 由傳輸層直接處理，不經分派掛鉤；改在停止序第一步寫一行，之後的行就是停止後才到的請求。
+/// `daemon.stop` 由傳輸層直接處理，不經分派掛鉤；改在收到停止要求、尚未拒收請求時寫一行，之後的行就是停止後才到的請求。
 const STOPPING: &str = "(stopping)";
 
 #[derive(Clone)]
@@ -120,9 +121,15 @@ fn main() {
     p.uart_excl = Arc::new(Holders { bench, native: p.uart_excl });
     let rpc = Log::new(&dir.join("rpc.txt"));
     let stopped = rpc.clone();
+    let linger = dir.join("linger");
     let hooks = DaemonHooks {
         rpc_call: Some(Box::new(move |method| rpc.line(method))),
-        trace: Some(Box::new(move |stage| if stage == TraceEvent::ServerStopAccept { stopped.line(STOPPING) })),
+        before_server_stop_accept: Some(Box::new(move || {
+            stopped.line(STOPPING);
+            if linger.exists() {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        })),
         ..Default::default()
     };
     std::process::exit(run_with_hooks(std::env::args().collect(), p, hooks));

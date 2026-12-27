@@ -1,7 +1,7 @@
 #![cfg(all(test, unix))]
 #![cfg(feature = "test-fakes")]
-//! issue 414 W7：分享端到端。真的 supervisor、閘道、`serialwrap connect`、helper 與 daemon 主迴圈；
-//! 板子是 PTY，隧道是本機替身，不連外網、不開真實序列埠。
+//! issue 414 W7：分享端到端。supervisor、閘道、`serialwrap connect` 與 helper 是同一份程式的 `test-fakes` 建置；
+//! daemon 走正式入口，只替換列舉、登錄與開埠後端。板子是 PTY，隧道是本機替身，不連外網、不開真實序列埠。
 //!
 //! 證據一律取自作業層：`opens.txt` 是 daemon 進入底層開埠的每一次嘗試，`rpc.txt` 是 daemon 收到的每一筆 RPC，
 //! 板子自己記下收到的每一個 byte；不以客戶端看到的錯誤推論「沒有派送」。
@@ -75,7 +75,7 @@ impl Bench {
         assert_eq!(self.six.received(), "", "其他 COM 上的板子不得收到任何 byte");
     }
 }
-/// 受邀者的 Linux 使用者環境；每一個指令都是正式的 `serialwrap`。
+/// 受邀者的 Linux 使用者環境；每一個指令都由 `serialwrap` 主程式執行。
 struct Guest {
     root: tempfile::TempDir,
     provider: String,
@@ -309,9 +309,11 @@ fn an_invite_left_unused_for_five_minutes_is_never_dispatched() {
     assert_eq!(bench.five.ran("sum 6 6"), 0);
 }
 /// 停止時仍有請求不斷湧入：撤權之後 daemon 收到的只剩 supervisor 的停止命令。
+/// daemon 開始停止後還會服務既有連線一秒，所以零派送只能來自先撤權，不是 daemon 自己拒收。
 #[test]
 fn a_busy_stream_is_cut_off_before_the_daemon_is_told_to_stop() {
     let bench = Bench::new();
+    bench.flag("linger", true);
     let mut share = bench.site.share(&PROFILE);
     let (_, code) = code_of(&share.invitation());
     let resume = "a1".repeat(32);
