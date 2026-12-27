@@ -15,13 +15,13 @@ def test_gateway_errors_are_private_rust_only():
     cli = json.loads((ROOT / "contracts/cli_schema.json").read_text(encoding="utf-8"))
     codes = yaml.safe_load((ROOT / "contracts/error_codes.yaml").read_text(encoding="utf-8"))["codes"]
     helper = rpc["x-rust-share-gateway"]
-    assert set(helper["errors"]) == {"SHARE_INVITE_INVALID", "SHARE_FORBIDDEN", "SHARE_DAEMON_DOWN", "SHARE_OUTCOME_UNKNOWN"}
+    assert set(helper["errors"]) == {"SHARE_INVITE_INVALID", "SHARE_FORBIDDEN", "SHARE_DAEMON_DOWN", "SHARE_OUTCOME_UNKNOWN", "SHARE_ENDED"}
     assert helper["errors"] == cli["x-rust-share-helper"]["errors"]
     for name in helper["errors"]:
         entry = next(c for c in codes if c["code"] == name)
         assert entry["rust_only"] is True
         assert entry["scope"]["interfaces"] == ["proc"]
-        assert entry["scope"]["methods"] == ["serialwrap-share"]
+        assert entry["scope"]["methods"] == (["serialwrap-share", "serialwrap-share-client"] if name == "SHARE_ENDED" else ["serialwrap-share"])
         assert all(name not in method.get("errors", []) for method in rpc["x-methods"].values())
 
 

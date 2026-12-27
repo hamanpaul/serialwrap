@@ -16,7 +16,7 @@ use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -56,7 +56,10 @@ impl<S: Read + Write> Read for WsIo<S> {
             if n > 0 {
                 return Ok(n);
             }
-            match self.socket.read().map_err(ioerr)? {
+            match self.socket.read().map_err(|e| match e {
+                tungstenite::Error::Io(e) => e,
+                other => ioerr(other),
+            })? {
                 Message::Binary(data) => self.pending = std::io::Cursor::new(data.to_vec()),
                 Message::Ping(_) | Message::Pong(_) => self.socket.flush().map_err(ioerr)?,
                 Message::Close(_) => return Ok(0),
@@ -222,9 +225,33 @@ impl<S: Read + Write> Client<S> {
             return Err(());
         }
         // 本方法永不重送；遺失 submit 回覆由上層呈現 outcome unknown。
-        write_frame(&mut self.tls, request).map_err(|_| ())?;
+        if write_frame(&mut self.tls, request).is_err() {
+            // 閘道可已送出 ended 後關閉；寫入失敗仍可讀取已抵達的認證通知。
+            // 直接驅動 TLS 讀端，不能讓待寫資料再次阻止讀取，更不可重送請求。
+            let mut incoming = ReceiveOnly { conn: &mut self.tls.conn, socket: &mut self.tls.sock };
+            let reply: Value = serde_json::from_slice(&read_frame(&mut incoming, MAX_REPLY).map_err(|_| ())?).map_err(|_| ())?;
+            return if reply["error_code"] == "SHARE_ENDED" { Ok(reply) } else { Err(()) };
+        }
         serde_json::from_slice(&read_frame(&mut self.tls, MAX_REPLY).map_err(|_| ())?)
             .map_err(|_| ())
+    }
+}
+/// 僅在送出失敗後讀取停止證據；不 flush 或重送任何待寫請求。
+struct ReceiveOnly<'a, S> {
+    conn: &'a mut rustls::ClientConnection,
+    socket: &'a mut WsIo<S>,
+}
+impl<S: Read + Write> Read for ReceiveOnly<'_, S> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.conn.reader().read(out) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if self.conn.read_tls(self.socket)? == 0 { return Ok(0); }
+                    self.conn.process_new_packets().map_err(ioerr)?;
+                }
+                result => return result,
+            }
+        }
     }
 }
 struct Peer {
@@ -238,6 +265,7 @@ pub struct Server {
     pub address: SocketAddr,
     run: Arc<AtomicBool>,
     gateway: Arc<Gateway>,
+    ending_peer: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
 }
 impl Server {
@@ -247,6 +275,8 @@ impl Server {
         let address = listener.local_addr().map_err(|_| ())?;
         let run = Arc::new(AtomicBool::new(true));
         let r = run.clone();
+        let ending_peer = Arc::new(AtomicU64::new(0));
+        let ending = ending_peer.clone();
         let g = gateway.clone();
         let worker = thread::spawn(move || {
             let mut peers: Vec<Peer> = Vec::new();
@@ -270,7 +300,9 @@ impl Server {
                         || (!p.authenticated.load(Ordering::SeqCst)
                             && p.born.elapsed() >= Duration::from_secs(5))
                     {
-                        let _ = p.socket.shutdown(Shutdown::Both);
+                        if r.load(Ordering::SeqCst) {
+                            let _ = p.socket.shutdown(Shutdown::Both);
+                        }
                     }
                     i += 1;
                 }
@@ -293,8 +325,10 @@ impl Server {
                         let config = identity.config.clone();
                         let authenticated = Arc::new(AtomicBool::new(false));
                         let a = authenticated.clone();
+                        let running = r.clone();
+                        let end = ending.clone();
                         let worker = thread::spawn(move || {
-                            let _ = serve(socket, g, id, config, a);
+                            let _ = serve(socket, g, id, config, a, running, end);
                         });
                         peers.push(Peer {
                             id,
@@ -310,6 +344,12 @@ impl Server {
                     Err(_) => break,
                 }
             }
+            // 已撤權；讓已認證 worker 有短暫機會送出 TLS 內的 ended。
+            // 慢速／不讀取的 peer 不能拖住關閉或恢復派送。
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while peers.iter().any(|p| !p.worker.is_finished()) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
             for p in peers {
                 let _ = p.socket.shutdown(Shutdown::Both);
                 let _ = p.worker.join();
@@ -319,12 +359,16 @@ impl Server {
             address,
             run,
             gateway,
+            ending_peer,
             worker: Some(worker),
         })
     }
     pub fn stop(&mut self) {
-        self.gateway.revoke();
-        self.run.store(false, Ordering::SeqCst);
+        if self.worker.is_none() { return; }
+        self.gateway.revoke_peer(|peer| {
+            self.ending_peer.store(peer.unwrap_or(0), Ordering::SeqCst);
+            self.run.store(false, Ordering::SeqCst);
+        });
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -335,12 +379,37 @@ impl Drop for Server {
         self.stop();
     }
 }
+/// 讀取逾時保留 header／body 進度，避免停止輪詢截斷分批抵達的 frame。
+fn read_interruptible_frame(reader: &mut impl Read, run: &AtomicBool) -> io::Result<Option<Vec<u8>>> {
+    let mut raw = vec![0; 4];
+    let mut used = 0;
+    let mut body = false;
+    loop {
+        if !run.load(Ordering::SeqCst) { return Ok(None); }
+        match reader.read(&mut raw[used..]) {
+            Ok(0) => return Err(ioerr(())),
+            Ok(n) => used += n,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted) => continue,
+            Err(e) => return Err(e),
+        }
+        if used == raw.len() {
+            if body { return Ok(Some(raw)); }
+            let n = u32::from_be_bytes(raw.try_into().map_err(ioerr)?) as usize;
+            if n == 0 || n > MAX_REQUEST { return Err(ioerr(())); }
+            raw = vec![0; n];
+            used = 0;
+            body = true;
+        }
+    }
+}
 fn serve(
     socket: TcpStream,
     gateway: Arc<Gateway>,
     id: u64,
     config: Arc<rustls::ServerConfig>,
     authenticated: Arc<AtomicBool>,
+    run: Arc<AtomicBool>,
+    ending_peer: Arc<AtomicU64>,
 ) -> Result<(), ()> {
     let ws = tungstenite::accept_hdr_with_config(
         socket,
@@ -362,11 +431,22 @@ fn serve(
         WsIo::new(ws),
     );
     loop {
-        let body = read_frame(&mut tls, MAX_REQUEST).map_err(|_| ())?;
-        let reply = gateway.handle(id, &body);
+        let Some(body) = read_interruptible_frame(&mut tls, &run).map_err(|_| ())? else {
+            // ending_peer 在認證／派送鎖內取得，亦涵蓋 claim 回覆與停止交錯。
+            if ending_peer.load(Ordering::SeqCst) == id {
+                let notice = serde_json::json!({"ok":false,"error_code":"SHARE_ENDED"});
+                write_frame(&mut tls, &serde_json::to_vec(&notice).map_err(|_| ())?).map_err(|_| ())?;
+            }
+            return Ok(());
+        };
+        let mut reply = gateway.handle(id, &body);
+        if !run.load(Ordering::SeqCst) && ending_peer.load(Ordering::SeqCst) == id
+        {
+            reply = serde_json::json!({"ok":false,"error_code":"SHARE_ENDED"});
+        }
         if gateway.active(id) {
-            // 五秒僅限制握手／認證；已認證閒置讀取由監管迴圈的撤權 shutdown 中止。
-            tls.sock.socket.get_ref().set_read_timeout(None).map_err(|_| ())?;
+            // 逾時只用來檢查停止；部分 frame 保留，閒置不撤銷認證。
+            tls.sock.socket.get_ref().set_read_timeout(Some(Duration::from_millis(50))).map_err(|_| ())?;
             authenticated.store(true, Ordering::SeqCst);
         }
         write_frame(&mut tls, &serde_json::to_vec(&reply).map_err(|_| ())?).map_err(|_| ())?;
@@ -430,5 +510,33 @@ impl Drop for ConnectionCode {
     fn drop(&mut self) {
         use zeroize::Zeroize;
         self.invite.zeroize();
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::*;
+
+    #[test]
+    fn stop_revokes_live_and_resuming_peers_partial_frame_survives_poll_timeout() {
+        struct Fragmented {
+            data: std::io::Cursor<Vec<u8>>,
+            timeout: bool,
+        }
+        impl Read for Fragmented {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.timeout = !self.timeout;
+                if self.timeout { return Err(io::ErrorKind::TimedOut.into()); }
+                self.data.read(&mut out[..1])
+            }
+        }
+        let payload = b"authenticated request";
+        let mut wire = (payload.len() as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(payload);
+        let mut reader = Fragmented { data: std::io::Cursor::new(wire), timeout: false };
+        let run = AtomicBool::new(true);
+        assert_eq!(read_interruptible_frame(&mut reader, &run).unwrap().unwrap(), payload);
+        run.store(false, Ordering::SeqCst);
+        assert!(read_interruptible_frame(&mut reader, &run).unwrap().is_none());
     }
 }

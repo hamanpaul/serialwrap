@@ -276,8 +276,16 @@ impl Gateway {
     }
     /// 撤銷與派送共用一把鎖；返回後不會再有新 daemon 呼叫。
     pub fn revoke(&self) {
+        self.revoke_peer(|_| ());
+    }
+    /// 同一撤權鎖內取得可收結束通知的連線；通知本身不延後撤權。
+    pub(crate) fn revoke_peer(&self, stopped: impl FnOnce(Option<u64>)) {
         if let Ok(mut s) = self.state.lock() {
+            let peer = s.peer;
             Self::clear(&mut s);
+            stopped(peer);
+        } else {
+            stopped(None);
         }
     }
     fn clear(s: &mut State) {

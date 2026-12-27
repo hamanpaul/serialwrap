@@ -91,9 +91,8 @@ fn public_self_probe_required_before_publish() {
     }
     assert_eq!(calls.lock().unwrap().len(), n);
     server.stop();
-    assert!(replacement
-        .call(request("session.list", json!({})))
-        .is_err());
+    assert_eq!(replacement.call(request("session.list", json!({}))).unwrap()["error_code"], "SHARE_ENDED");
+    assert_eq!(calls.lock().unwrap().len(), n);
 }
 /// provider 可觀察的明文邊界，負向對照必須證明可捕捉 URI 與 headers。
 fn accept_provider<S: Read + Write>(socket: S, capture: &Arc<Mutex<Vec<u8>>>) -> tungstenite::WebSocket<S> {
@@ -149,7 +148,7 @@ fn network_recovers_with_same_alias_and_console_url_authenticated_idle() {
     assert_eq!(client.call(request("session.list", json!({}))).unwrap()["ok"], true);
     assert_eq!(calls.lock().unwrap().len(), n + 1);
     server.stop();
-    assert!(client.call(request("session.list", json!({}))).is_err());
+    assert_eq!(client.call(request("session.list", json!({}))).unwrap()["error_code"], "SHARE_ENDED");
 }
 
 /// 本機假 provider 終止外層 TLS，捕捉解密後的 WS 流量；不得看見內層秘密。
@@ -401,6 +400,13 @@ fn connection_code_rejects_extra_duplicate_host_and_oversize() {
 }
 #[test]
 fn helper_control_uses_stdin_and_never_logs_secrets() {
+    helper_stop_evidence(false);
+}
+#[test]
+fn disconnect_diagnosis_requires_authenticated_evidence_killed_helper_is_not_ended() {
+    helper_stop_evidence(true);
+}
+fn helper_stop_evidence(killed: bool) {
     let private = tempfile::tempdir().unwrap();
     let daemon = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = daemon.local_addr().unwrap();
@@ -473,14 +479,25 @@ fn helper_control_uses_stdin_and_never_logs_secrets() {
     let code = ConnectionCode::decode(published["code"].as_str().unwrap()).unwrap();
     let mut peer = connect(ready["endpoint"].as_str().unwrap().parse().unwrap(), ready["fingerprint"].as_str().unwrap()).unwrap();
     assert_eq!(peer.call(request("claim", json!({"share_id":code.share_id,"invite":code.invite,"resume_secret":"b".repeat(64)}))).unwrap()["ok"], true);
-    writeln!(control, "{{\"op\":\"revoke\"}}").unwrap();
-    drop(control);
-    line.clear();
-    output.read_line(&mut line).unwrap();
-    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ok"], true);
-    assert!(helper.wait().unwrap().success());
-    assert_eq!(peer.call(request("session.list", json!({}))).unwrap()["error_code"], "SHARE_ENDED");
-    assert!(probe.call(request("session.list", json!({}))).is_err(), "未認證的 probe 不得收到 ended");
+    if killed {
+        helper.kill().unwrap();
+        assert!(!helper.wait().unwrap().success());
+        assert!(peer.call(request("session.list", json!({}))).is_err(), "行程被殺沒有已認證停止證據");
+    } else {
+        // 另留未完成握手的 peer，不能延後撤權或停止。
+        let _silent = TcpStream::connect(ready["endpoint"].as_str().unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        writeln!(control, "{{\"op\":\"revoke\"}}").unwrap();
+        drop(control);
+        line.clear();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ok"], true);
+        assert!(helper.wait().unwrap().success());
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_eq!(peer.call(request("session.list", json!({}))).unwrap()["error_code"], "SHARE_ENDED");
+        assert!(peer.call(request("session.list", json!({}))).is_err(), "停止後不能派送工作");
+        assert!(probe.call(request("session.list", json!({}))).is_err(), "未認證的 probe 不得收到 ended");
+    }
     let mut stderr = String::new();
     helper
         .stderr

@@ -171,7 +171,7 @@ pub enum ErrorCode {
     ShareDaemonDown,
     /// 私有分享目標命中排除條件，或無法完整驗證限制；初掃前拒絕啟動
     ShareDeviceExcluded,
-    /// 僅在內層已認證回覆明確通知結束時使用；傳輸中斷不能推論分享已停止
+    /// 僅依內層已認證的結束通知回報；傳輸中斷不能推論分享已停止
     ShareEnded,
     /// 分享方法、欄位、selector、ticket 或能力不允許；沒有 profile 或未 READY 時零 submit
     ShareForbidden,

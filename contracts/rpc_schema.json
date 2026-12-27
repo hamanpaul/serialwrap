@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/rpc_schema.json",
   "title": "serialwrap RPC contract",
-  "x-catalog-revision": 27,
+  "x-catalog-revision": 28,
   "x-wire": {
     "framing": "ndjson",
     "line_strip": true,
@@ -9205,8 +9205,10 @@
       "SHARE_INVITE_INVALID",
       "SHARE_FORBIDDEN",
       "SHARE_DAEMON_DOWN",
-      "SHARE_OUTCOME_UNKNOWN"
+      "SHARE_OUTCOME_UNKNOWN",
+      "SHARE_ENDED"
     ],
+    "stop_evidence": "正式停止在派送鎖內撤權，僅對當時已認證的連線經內層 TLS 傳送 SHARE_ENDED；最多等待 300 ms 後關閉通道。未認證、已被 resume 取代或單獨撤權的連線不發停止通知；傳送失敗不延後撤權。",
     "unauthenticated_error": "SHARE_INVITE_INVALID",
     "failure_evidence": "僅 supervisor 提供 ConfirmedExit 證據才回 SHARE_DAEMON_DOWN；W3 的 TCP adapter 無此證據；缺少目標、格式錯誤與傳輸失敗均回 SHARE_FORBIDDEN；submit 明確入列前拒絕的 SESSION_RECOVERING／SESSION_NOT_READY／FLASHING_BUSY／PROFILE_NOT_COMMAND_CAPABLE 回 SHARE_FORBIDDEN，其他無法確認的答覆回 SHARE_OUTCOME_UNKNOWN，不重送",
     "transport_limits": {

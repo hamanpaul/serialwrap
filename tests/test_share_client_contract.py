@@ -20,5 +20,16 @@ def test_private_client_contract():
     for name in rpc["x-rust-share-client"]["errors"]:
         entry = next(row for row in codes if row["code"] == name)
         assert entry["rust_only"] is True
-        assert entry["scope"]["methods"] == ["serialwrap-share-client"]
+        assert entry["scope"]["methods"] == (["serialwrap-share", "serialwrap-share-client"] if name == "SHARE_ENDED" else ["serialwrap-share-client"])
         assert all(name not in method.get("errors", []) for method in rpc["x-methods"].values())
+
+
+def test_stop_evidence_is_authenticated_and_bounded():
+    """正式停止已有發送端；故障仍不得推論結束。"""
+    rpc = json.loads((ROOT / "contracts/rpc_schema.json").read_text(encoding="utf-8"))
+    cli = json.loads((ROOT / "contracts/cli_schema.json").read_text(encoding="utf-8"))["x-rust-share-client"]
+    gateway = rpc["x-rust-share-gateway"]
+    assert "SHARE_ENDED" in gateway["errors"]
+    assert "300 ms" in gateway["stop_evidence"]
+    assert "內層 TLS" in gateway["stop_evidence"]
+    assert "不推論 ended" in cli["stop_evidence"]
