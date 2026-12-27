@@ -92,6 +92,8 @@ impl DeviceSource for ShareSource {
         // 限制失效後送出移除快照並要求 daemon 停止，不能沿用最後一次在線快照。
         if self.guard.check().is_err() { return Ok(Vec::new()); }
         let selected: Vec<_> = self.inner.scan()?.into_iter().filter(|(_, d)| self.guard.matches(&d.real_path)).collect();
+        // 來源與登錄並非同一次列舉；任一來源曾見過板子，後續空快照都必須撤銷。
+        if !selected.is_empty() { self.guard.seen.store(true, Ordering::SeqCst); }
         if selected.is_empty() && self.guard.seen.load(Ordering::SeqCst) { self.guard.revoke(); }
         Ok(selected)
     }

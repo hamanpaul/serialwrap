@@ -312,6 +312,11 @@ pub fn parse_args(argv: &[String], paths: &RuntimePaths) -> Result<DaemonArgs, (
 }
 
 fn parse_args_width(argv: &[String], paths: &RuntimePaths, width: usize) -> Result<DaemonArgs, (i32, String)> {
+    parse_args_tracking_share(argv, paths, width, &mut false)
+}
+
+/// 模式判定與正式解析共用消耗順序；help／解析錯誤之後的參數不再影響環境選擇。
+fn parse_args_tracking_share(argv: &[String], paths: &RuntimePaths, width: usize, share_seen: &mut bool) -> Result<DaemonArgs, (i32, String)> {
     let mut profile_dir = paths.profile_dir.clone();
     let mut socket = paths.default_endpoint.clone();
     let mut lock = paths.lock_path.clone();
@@ -339,6 +344,7 @@ fn parse_args_width(argv: &[String], paths: &RuntimePaths, width: usize) -> Resu
         }
         let (private, explicit) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
         if matches!(private, "--share-device" | "--share-root" | "--share-report-pipe" | "--share-generation") {
+            if private == "--share-device" { *share_seen = true; }
             let value = match explicit {
                 Some(v) => v.to_string(),
                 None => match args.get(i).filter(|v| !v.starts_with('-')) {
@@ -1426,17 +1432,21 @@ fn run_inner(argv: Vec<String>, mut p: Platform, hooks: &Hooks) -> i32 {
             default_endpoint_is_tcp: p.caps.native_backend == BackendKind::Win,
             path_flavor: flavor_of(&p.caps),
         }, &SysEnvHome(&*p.env)) { Ok(v) => v, Err(_) => return 2 };
-        let parsed = match parse_args_width(&argv, &base, help_width(&*p.env)) {
-            Ok(v) => v, Err((HELP_EXIT, help)) => { print!("{help}"); return 0; }
-            Err((code, msg)) => { eprint!("{msg}"); return code; }
-        };
-        let Some(root) = parsed.share_root else { eprintln!("{PROG}: --share-root 必填"); return 2; };
-        if parsed.share_report_pipe.is_none() || parsed.share_generation.is_none() {
-            eprintln!("{PROG}: 分享模式必須指定繼承 pipe 與世代"); return 2;
+        let mut share_seen = false;
+        let parsed = parse_args_tracking_share(&argv, &base, help_width(&*p.env), &mut share_seen);
+        if share_seen {
+            let parsed = match parsed {
+                Ok(v) => v, Err((HELP_EXIT, help)) => { print!("{help}"); return 0; }
+                Err((code, msg)) => { eprint!("{msg}"); return code; }
+            };
+            let Some(root) = parsed.share_root else { eprintln!("{PROG}: --share-root 必填"); return 2; };
+            if parsed.share_report_pipe.is_none() || parsed.share_generation.is_none() {
+                eprintln!("{PROG}: 分享模式必須指定繼承 pipe 與世代"); return 2;
+            }
+            p.env = match crate::share_startup::ShareEnv::new(p.env.clone(), root) {
+                Ok(v) => v, Err(msg) => { eprintln!("{PROG}: {msg}"); return 2; }
+            };
         }
-        p.env = match crate::share_startup::ShareEnv::new(p.env.clone(), root) {
-            Ok(v) => v, Err(msg) => { eprintln!("{PROG}: {msg}"); return 2; }
-        };
     }
     // main.rs 已在建立任何 thread 之前呼叫 p.signals.install()。
     let env = snapshot_of(&p.caps, p.env.vars());
