@@ -124,3 +124,202 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 回歸測試保留 16 份交錯的 4 KiB 配置，釋放其間的 64 KiB 暫存，驗證不是只能回收 arena 頂端。原程式匿名頁 344 → 1,432 → 1,432 → 1,432 KiB（配置前／峰值／暫存釋放／結案後），超過配置前加 256 KiB 而轉紅；候選為 344 → 1,432 → 1,432 → 472 KiB，歸還 960 KiB，所有小配置與 capture 保留內容仍完整。測試位於 Linux/glibc 的 PAL 測試檔；紅綠紀錄為 `late-trim-pal-red.log`、`late-trim-green.log`。
 
 產品在原有 capture 結案收縮索引之後，解除索引鎖，再以原有佇列鎖設一個請求旗標。只喚醒已有的 spool writer，不新增工作、不占資料佇列、不建立執行緒。writer 先處理原有工作，佇列清空後沿用一秒最短間隔整理；整理前先清旗標，期間抵達的新請求留到下次。writer 已停止時不做此 best-effort 回收。沒有調整期限、stack、落地檔格式或失敗／丟棄規則。
+
+## 第 2 輪：最終候選比較與驗證結論
+
+本節更新前文第 1 輪「未派工／未量測」及中間候選的狀態，歷史資料原樣保留。產品候選為 `ca4778a92`，修正前為 `8af0f4fc3`。arena 上限單獨候選 `a752d4c45` 的四組資料在 `comparison/`，頂端空頁候選 `9eec96f2d` 在 `final-comparison/`；最終四組資料為 `compact-comparison/`，以下相對路徑均位於 `target/v053-mem-round2/`。沒有修改 judge 或把 INVALID／INSUFFICIENT 改成 PASS。
+
+### 執行檔與取樣
+
+| 角色 | commit | daemon SHA-256 | CLI SHA-256 |
+|---|---|---|---|
+| 修正前 | 8af0f4fc3 | `d3a8d4410a84490e63a4b872d54db213e1a5c168790f62437b4e6880ab08e52d` | `ebc09fff31d45dada716658dd8297a976f0c721642d8ba28c02eb18ece74803f` |
+| arena 上限 | a752d4c45 | `65031665f83befe30891bcedeb530983c31f270396ee726be116b22d02b0009e` | `05418f1ab880a68a85ad7820166f747a03503c4c40555c84ec411fb3c466b165` |
+| 頂端空頁 | 9eec96f2d | `3f399337110037e8a2352173614f4087e78cbec04de1b9e4219362a235943957` | `05418f1ab880a68a85ad7820166f747a03503c4c40555c84ec411fb3c466b165` |
+| 最終候選 | ca4778a92 | `2ec75107376d83968bdd8dff5f05d6e7033f07ad4035cb580b0e8eaced891656` | `495986e02c3033debd7b8ad50072fb5be58fb0c56c9b657255ad99f01a2255bc` |
+
+每側四輪 ABBA，完整量測參數，使用相同隔離環境與 PTY 假板，release 建置與正式量測均經指定 heavy-slot。`compact-comparison/<group>/<group>.json` 保留四輪原始值、二進位雜湊、時間及負載。工具預設 `base_label=0.5.2`，但此組以 `--base-sha256` 指定的是實際起點 `8af0f4fc3`；真正的 0.5.2 比較是前文與 `target/v053-mem-round1/before-memory/`。
+
+### memory
+
+| metric | 修正前 | 最終候選 | 候選／修正前 | 原始判定 |
+|---|---:|---:|---:|---|
+| `memory.rss_kb.idle0` | 7,274.000 | 6,970.000 | 0.9582 | INVALID |
+| `memory.anon_kb.idle0` | 1,084.000 | 702.000 | 0.6476 | INVALID |
+| `memory.rss_kb.ready1` | 9,870.000 | 8,842.000 | 0.8958 | INVALID |
+| `memory.anon_kb.ready1` | 2,542.000 | 1,562.000 | 0.6145 | INVALID |
+| `memory.rss_kb.ready4` | 11,530.000 | 10,154.000 | 0.8807 | INVALID |
+| `memory.anon_kb.ready4` | 4,158.000 | 2,850.000 | 0.6854 | INVALID |
+| `memory.rss_kb.ready8` | 14,116.000 | 11,992.000 | 0.8495 | INVALID |
+| `memory.anon_kb.ready8` | 6,732.000 | 4,728.000 | 0.7023 | INVALID |
+| `memory.rss_kb.cmd1000` | 11,000.000 | 10,272.000 | 0.9338 | INVALID |
+| `memory.anon_kb.cmd1000` | 3,508.000 | 2,786.000 | 0.7942 | INVALID |
+| `memory.rss_kb.capture5` | 14,090.000 | 10,138.000 | 0.7195 | INVALID |
+| `memory.anon_kb.capture5` | 6,622.000 | 2,624.000 | 0.3963 | INVALID |
+| `memory.rss_kb.restart_peak` | 9,828.000 | 8,882.000 | 0.9037 | INVALID |
+
+### rx
+
+| metric | 修正前 | 最終候選 | 候選／修正前 | 原始判定 |
+|---|---:|---:|---:|---|
+| `rx.cpu_ms_per_mb.baud115200` | 4,756.662 | 4,844.374 | 1.0184 | INVALID |
+| `rx.cpu_ms_per_mb.bootquiet` | 5,080.342 | 4,655.253 | 0.9163 | INVALID |
+| `guard.rx_fullspeed_cpu_ms_per_mb` | 82.429 | 80.828 | 0.9806 | INVALID |
+| `guard.cmd_bigout_cpu_ms_per_mb` | 107.191 | 117.768 | 1.0987 | INVALID |
+
+### command
+
+| metric | 修正前 | 最終候選 | 候選／修正前 | 原始判定 |
+|---|---:|---:|---:|---|
+| `command.extra_latency_ms` | 0.771 | 0.772 | 1.0013 | INVALID |
+| `command.total_p50_ms` | 57.004 | 56.995 | 0.9999 | INVALID |
+| `guard.cmd16k_cpu_ms` | 7.108 | 8.983 | 1.2638 | INVALID |
+| `guard.console_echo_ms` | 0.661 | 0.663 | 1.0031 | INVALID |
+
+### rpc
+
+| metric | 修正前 | 最終候選 | 候選／修正前 | 原始判定 |
+|---|---:|---:|---:|---|
+| `rpc.session_list_p50_ms.s1` | 0.263 | 0.250 | 0.9516 | INVALID |
+| `cli.daemon_status_p50_ms.s1` | 11.271 | 10.644 | 0.9443 | INVALID |
+| `guard.rpc_ping_p50_us` | 118.263 | 115.901 | 0.9800 | INVALID |
+| `rpc.session_list_p50_ms.s8` | 0.781 | 0.823 | 1.0539 | INVALID |
+| `rpc.health_status_p50_ms.s8` | 13.564 | 14.010 | 1.0329 | INVALID |
+| `cli.daemon_status_p50_ms.s8` | 15.230 | 16.350 | 1.0736 | INVALID |
+
+原始判定計數：{"INVALID": 27}。RSS／匿名頁為 KiB；RX CPU 為 ms/MB；命令與 RPC 為 ms，ping 為 µs。以下以 brief 允許的四輪中位數作參考，不另行宣告正式 PASS。
+
+### 匿名與 RSS 門檻
+
+| 情境 | 候選匿名 KiB | 匿名門檻 | 候選減門檻 KiB | 候選 RSS KiB | RSS 門檻 |
+|---|---:|---:|---:|---:|---:|
+| 0 session | 702 | 830 | -128 | 6,970 | 7300 |
+| 1 READY | 1,562 | 1,560 | +2 | 8,842 | 8350 |
+| 4 READY | 2,850 | 3,150 | -300 | 10,154 | 10050 |
+| 8 READY | 4,728 | 4,950 | -222 | 11,992 | 11800 |
+| capture5 | 2,624 | 2,970 | -346 | 10,138 | 僅公布 |
+| 重啟峰值 | — | — | — | 8,882 | 9,000 |
+
+N4 四項參考比值：全速 RX 0.9806、大輸出 CPU 1.0987、console 回顯 1.0031、命令總時間 0.9999；各項門檻為 1.05。工具額外的 16 KiB 命令 CPU 比值為 1.2638（工具門檻 1.1）。原始 INVALID 與數值超標須分開記錄。
+
+### 修正探針重新取得的起點來源
+
+以下為修正過位址重用競態的探針與另行未插樁 smaps；取代初次 heap 表作為定量依據。起點仍使用保留的 `8af0f4fc3` release 執行檔，沒有重建或覆寫。兩組獨立行程不能以差值推估碎片。
+
+| 起點匿名頁 KiB | 0 session | 1 READY | 4 READY | 8 READY |
+|---|---:|---:|---:|---:|
+| 主 heap | 540 | 544 | 556 | 628 |
+| glibc 其他 arena | 136 | 1,168 | 2,520 | 4,288 |
+| pthread stack 常駐頁 | 168 | 384 | 888 | 1,584 |
+| 主 stack | 48 | 64 | 64 | 64 |
+| 檔案映射私有匿名頁 | 156 | 156 | 156 | 156 |
+| 其他匿名映射 | 40 | 40 | 40 | 40 |
+| 合計 | 1,088 | 2,356 | 4,224 | 6,760 |
+
+| 起點存活配置 bytes | 0 session | 1 READY | 4 READY | 8 READY |
+|---|---:|---:|---:|---:|
+| regex 編譯／搜尋快取 | 76,916 | 139,728 | 224,064 | 336,512 |
+| 有界佇列 | 25,216 | 55,344 | 145,728 | 266,240 |
+| 按需成長佇列 | 5,792 | 12,376 | 22,048 | 35,360 |
+| RX／登入視窗 | 0 | 1,469 | 5,876 | 11,752 |
+| console 其餘 | 0 | 11,089 | 41,401 | 81,828 |
+| 其他存活配置 | 36,741 | 77,951 | 153,722 | 260,086 |
+| 合計 | 144,665 | 297,957 | 592,839 | 991,778 |
+
+這組 1 至 8 READY 的 smaps 增量約 629 KiB/session，其中其他 arena 約 446 KiB、stack 常駐頁約 171 KiB、主 heap 約 12 KiB。存活配置約增加 97 KiB/session；arena 剩餘包含 metadata、tcache、混用頁與空頁，未以不同取樣相減硬分攤。原始檔在 `target/v053-mem-round2/before-profile/`。
+
+### 最終候選來源表
+
+未插樁單次 smaps，單位 KiB，同列可加總。這是獨立來源取樣，不取代四輪 benchmark。2 MiB pthread 映射常駐頁包含仍存活與 glibc 快取的 stack，不是最深 stack 使用量；本輪未縮 stack。
+
+| 來源 | 0 session | 1 READY | 4 READY | 8 READY | capture5 |
+|---|---:|---:|---:|---:|---:|
+| 主 heap | 252 | 672 | 1,236 | 1,824 | 1,336 |
+| 其他 glibc arena | 16 | 188 | 444 | 1,152 | 604 |
+| pthread stack 常駐頁 | 168 | 384 | 848 | 1,456 | 452 |
+| 主 stack | 52 | 64 | 68 | 64 | 64 |
+| 檔案映射私有匿名頁 | 156 | 156 | 156 | 156 | 156 |
+| 其他匿名映射 | 40 | 40 | 40 | 40 | 312 |
+| 合計 | 684 | 1,504 | 2,792 | 4,692 | 2,924 |
+
+修正後探針在獨立行程追蹤的存活配置，單位 bytes；regex 優先於佇列及 RX／console 分類，同一配置只計一次。不得與未插樁 smaps 相減估計碎片，也不能把其他呼叫 frame 的 bytes 再加進總額。
+
+| 存活配置 | 0 session | 1 READY | 4 READY | 8 READY | capture5 |
+|---|---:|---:|---:|---:|---:|
+| regex 編譯／搜尋快取 | 76,916 | 139,728 | 224,064 | 336,512 | 174,279 |
+| 有界佇列 | 25,216 | 55,344 | 145,728 | 266,240 | 55,328 |
+| 按需成長佇列 | 5,792 | 12,280 | 22,048 | 35,072 | 26,120 |
+| RX／登入視窗 | 0 | 1,469 | 5,876 | 11,752 | 411,483 |
+| 結案 capture 索引 | 0 | 0 | 0 | 0 | 166,080 |
+| console 其餘配置 | 0 | 11,089 | 42,333 | 81,850 | 63,856 |
+| 其他存活配置 | 37,636 | 78,954 | 155,689 | 261,845 | 180,914 |
+| 合計 | 145,560 | 298,864 | 595,738 | 993,271 | 1,078,060 |
+
+capture 的原粗分類 `rx_window` 包含經 RX 終態路徑呼叫的索引配置；本表由完整符號抽出 166,080 bytes 列於 capture 索引，原 RX 桶 577,563 減為 411,483 bytes。原始粗分類不覆寫，排他明細及符號保存在 `compact-profile/capture-detailed-sources.json`、`capture-all-symbols.json`。這不是另加一份配置。
+
+所有 heap dump 的 `missed=0` 僅表示追蹤表未溢位，不代表涵蓋 pthread stack、libc 私有 API 等未攔截配置。
+
+### 驗證
+
+`sw-pal`、`sw-core`、`sw-daemon` 整包以 `--features test-fakes --no-fail-fast` 執行，合計 {"passed": 5257, "failed": 2, "ignored": 54}；實際失敗 id 為 `default_cli_update_scope_cannot_bypass_foreign_daemon`、`handoff_then_successor_never_double_held`。原始紀錄 `crates-compact.log`，摘要 `crates-compact-summary.json`。
+
+Windows workspace `--tests` 交叉編譯與整包 gate 的原始結果為 `gates-compact.json`：`{   "cli_build": 0,   "crates": 101,   "windows_plain": 0,   "windows_fakes": 0 }`。
+
+
+### 未採用的配置器試驗
+
+原始結果位於 `mmap-trial-1048576/`、`mmap-trial-4194304/` 及 `mmap-trial.log`。試驗只在獨立子行程以 LD_PRELOAD 包裝 `mallopt`，實際底層執行檔為保留的 `9eec96f2d`，沒有改動產品或替換 glibc；wrapper 與底層二進位雜湊分開保留。
+
+固定 mmap 門檻為 1 MiB／4 MiB 時，16 KiB 命令 CPU 四輪參考比值為 1.1583／1.1317，仍超過工具 1.1 守門。單次 1 READY 匿名頁分別為 1,552／1,772 KiB；4 MiB 試驗超過 1,560 KiB。另一個保留 16 KiB top pad 的試驗，CPU 比值 1.2712，1 READY 匿名頁 1,612 KiB。這些試驗都未提供同時滿足 CPU 與記憶體的證據，因此未採用，沒有放寬 judge 或重新解讀 INVALID。
+
+最終 cfg 邊界、`tools.contracts check`、凍結鎖 `regen_lock.py --check`、policy 均 rc=0，原始紀錄為 `final-{cfg,contracts,lock,policy}.log`。Python 探針及 resource marker 10 passed，fragment 1 passed，分別為 `final-python-probe-markers.log`、`final-python-fragment.log`。初次把三檔一起交給 light-slot 被以 rc=125 拒絕，未啟動 pytest；拆成兩次允許的小測試後均完成。此拒絕不是測試失敗。
+
+本輪程式與測試提交範圍為 `a752d4c45..ca4778a92`；性能基準保留分支起點 `8af0f4fc3`，兩者用途不同。N3 的容量、背壓、丟棄、chunk／cursor 與 quiet deadline 斷言未放寬；索引預留失敗仍保留全部舊槽。N6 未觸發 stack 尺寸調整。未修改 N5 三檔、契約／比較器／judge、驗收案例或凍結鎖。
+
+### 剩餘來源、限制與未採用試驗
+
+最終四輪匿名參考值只有 1 READY 未達：1,562 − 1,560 = 2 KiB。0／4／8 READY 與 capture5 分別為 702／2,850／4,728／2,624 KiB，低於 830／3,150／4,950／2,970 KiB。N4 大輸出 CPU 仍為 1.0987 > 1.05；16 KiB 命令 CPU 的工具額外守門也為 1.2638 > 1.1。以上保留原始 INVALID，並不改成 PASS。
+
+1／4／8 READY 的 RSS 參考值超出門檻 492／104／192 KiB。1 READY 獨立來源快照的非匿名 RSS 為 7,384 KiB，其中本候選 executable 5,276、libc 1,792、loader 216、libgcc 96、vdso 4 KiB；數字來自同一份 `profile-1-False.smaps` 的逐映射 `Rss − Anonymous`，不能與四輪不同樣本的 RSS 差額直接相減。此項尚未完成縮減。
+
+| 剩餘來源 | 已量到的大小 | 本輪停止於此的理由 |
+|---|---:|---|
+| 1 READY 的主 heap／其他 arena | 672／188 KiB 匿名頁 | 包含存活配置、metadata、tcache、混用及空頁；不同取樣的 live bytes 不能從 smaps 直接扣掉。單一 arena 可再降記憶體，但試驗的 CPU 守門未同時達成，未採用 |
+| 1／8 READY 的 pthread stack 常駐頁 | 384／1,456 KiB | 尚未量最深 stack 使用量，不能把常駐頁當作 N6 的尺寸依據；未縮 stack |
+| 1／8 READY 的 regex 編譯／搜尋快取 | 139,728／336,512 bytes 存活配置 | 未證明哪部分可在不重編譯／增加 CPU 下移除，依 N1 不做無數據的生命週期改動 |
+| 1 READY 的有界／按需成長佇列 | 55,344／12,280 bytes 存活配置 | N3 不允許縮邏輯容量、改背壓或丟棄規則；尚無進一步延遲配置在尖峰保證不失敗的證據 |
+| capture5 的受保護 UART／hub 呼叫鏈 | 466,995／80,240 bytes 存活配置 | 排他分類，已先抽出結案索引，不再重複計算；N5 禁止修改這兩檔，僅列來源與建議 |
+
+這不是「已證明無法再減」的結論；剩餘項需要下一輪來源定位與符合 N3／N4／N6 的方案。不能用這些理由將未達標數字視為完成。
+
+受保護來源的具體大配置為 human gate 暫存 264,544 bytes、RX activity 段索引 131,072 bytes、hub 主配置 42,496 bytes（各為前述呼叫鏈中的一部分，不能再加總到總數）。交另一條線的建議：在 gate 真正封口、沒有 deferred bytes／讀取者引用後歸還閒置容量；RX activity 索引可評估以相同邏輯上限保留實際使用槽。必須先證明按鍵、RX 段、cursor、期限與尖峰配置失敗行為不變；本輪沒有修改 N5 檔案。
+
+以 `ca4778a92` 不變執行檔測試下列 glibc 參數，皆使用完整參數、每側四輪 ABBA；僅選所需情境，原始狀態保持 INVALID，未執行情境不補成 PASS。LD_PRELOAD wrapper 與底層執行檔的身分分別記在各 `identity.json`。試驗沒有進入產品。
+
+| 試驗 | 1 READY 四輪匿名 KiB | 全速 RX 比值 | 大輸出 CPU 比值 | 16 KiB 命令 CPU 比值 | capture5 單次匿名 KiB |
+|---|---:|---:|---:|---:|---:|
+| arena=1，其餘維持候選 | 1,408 | 0.9623 | 1.1151 | 1.3223 | 未取樣 |
+| arena=1、trim=64 KiB、mmap=1 MiB | 1,534 | 0.9919 | 1.0591 | 1.1841 | 3,036 |
+| arena=1、trim=64 KiB、mmap=4 MiB | 1,418 | 1.0510 | 1.1021 | 1.1730 | 3,096 |
+
+原始資料分別為 `arena-one-trial/`、`reuse-trial-1048576/`、`reuse-trial-4194304/`；capture 單次來源快照不是四輪驗收。三種配置均未提供同時滿足匿名與 CPU 門檻的證據，因此不採用。
+
+### 審查處理與驗證邊界
+
+- `V053-a752d4c-2`：fixed `e2c2b2baf`。探針的配置器呼叫、表格更新與 dump 在同一鎖內，固定順序位址重用回歸已確認紅轉綠；以修正探針重新取得起點及候選來源。
+- `V053-a752d4c-1`：本次文件提交補齊候選 release、兩側雜湊、四組完整原始資料、四輪表與整包結果；「缺少數據」已處理，數據顯示整體驗收仍未達成。不得將補齊證據寫成效能已通過。
+- 不成立主張：無。
+- SPEC-GAPS：無新增契約缺口；N5 來源與建議只作交接，未擴權實作。擁有者／硬體 BLOCKED-OWNER 項目未變動。
+
+整包兩個最終失敗均為 brief 明列的特製 CLI fixture 例外，尚未進入交接行為斷言：`default_cli_update_scope_cannot_bypass_foreign_daemon` 缺 `SW_TEST_SERIALWRAP_NO_FAKES`；`handoff_then_successor_never_double_held` 缺對應的 `release-manifest.json`。未改案例或斷言。
+
+既有碼待辦另有中間候選 `9eec96f2d` 整包的 `issue312_parallel_attach_uses_actor_accepted_password_profile`：在本輪起點 `a752d4c45` 的 repo 內隔離 archive 重跑完整 `issue311_window_regression`，第六輪同一行重現 `SESSION_NOT_FOUND` 與預期 `ok=true` 不符（43 passed、1 failed）；前五輪各 44 passed。原始紀錄為 `issue311-baseline-{1..6}.log`、`issue311-baseline-repeats.json`。這是同一起點反例證據，不以「已知 flaky」放行；最終 `ca4778a92` 整包未重現。中間整包為 5,253 passed、3 failed、54 ignored；不能混為最終的 5,257／2／54。
+
+配置器三支測試、capture／parity 34 支、索引配置失敗保留原資料的單元測試、spool 覆蓋與 Python 探針／marker／fragment 均有各自原始紀錄。Rust 記憶體回歸使用自己子行程及暫存 spool，不需實機；未新增實機 regression case。Windows 證據僅為交叉編譯，沒有執行 Windows 程式、實體 UART、Docker、全套 pytest、workspace cargo test 或出口 driver。
+
+REMAINING:
+
+- 1 READY 匿名參考中位數仍高 2 KiB；保留來源表，須再提出同時滿足 CPU 守門的方案。
+- N4 大輸出 CPU 參考比值 1.0987 高於 1.05；額外 16 KiB 命令 CPU 工具守門也超標。
+- 1／4／8 READY 的 RSS 仍超標 492／104／192 KiB。
+- 四組 27 列仍為 INVALID，未取得正式 PASS；不能以主機負載替代通過證據。
