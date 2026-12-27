@@ -59,6 +59,8 @@ fn o3_o4_removed_dut_cancels_retry_until_next_adopt_and_releases_handle() {
     let handle = factory.fake.com0com_opened()[0].1.clone();
     r.mgr.update_devices(&[]);
     wait("O4：DUT 移除釋放 console handle", || handle.closed());
+    assert!(!r.stderr_lines.lock().unwrap().iter().any(|s| s.contains("serial console I/O 失敗")),
+        "V053-abebd83-1：拔除板子不是 console 的 I/O 失敗");
     r.clock.advance(Duration::from_secs(60));
     barrier(&hub);
     assert_eq!(factory.fake.com0com_opened().len(), 1);

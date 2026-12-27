@@ -2780,6 +2780,8 @@ impl SessionCore {
             {
                 // 0.5.3 收斂（Q6 優先於 Q5）：停止期間的裝置事件以最後一個為準；例如改指 → 拔除又插回 → 再改指，收尾
                 // 照改指，不因中間的插回而接回新路徑。
+                // issue 393 O4：停止途中拔除也要放開 com0com console；直接拔除時由 `human_phase1` 送出。
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 stop.post_kind = Some(kind);
                 return effects;
             }
@@ -2791,6 +2793,7 @@ impl SessionCore {
                 kind,
                 StopKind::Removed | StopKind::Rebound | StopKind::IoError
             ) {
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 stop.post_kind = Some(kind);
             } else if let Some(waiter) = waiter {
                 effects.push(Effect::Reply(
@@ -2839,6 +2842,7 @@ impl SessionCore {
                 )
             {
                 // 同上：停止期間的裝置事件以最後一個為準（Q6 優先於 Q5）。
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 pending.post_kind = Some(kind);
                 return effects;
             }
@@ -2850,6 +2854,7 @@ impl SessionCore {
                 kind,
                 StopKind::Removed | StopKind::Rebound | StopKind::IoError
             ) {
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 pending.post_kind = Some(kind);
             } else if let Some(waiter) = waiter {
                 effects.push(Effect::Reply(

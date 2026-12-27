@@ -7982,3 +7982,19 @@ fn attach_failure_keeps_last_error_behaviour() {
     assert_eq!(other.public()["state"], PyValue::from("DETACHED"));
     assert_eq!(other.public()["last_error"], PyValue::from("ATTACH_FAILED:OSError"));
 }
+
+/// issue 393（V053-e63bac8-1）：停止途中才拔除板子，也必須放開 com0com console；直接拔除的路徑已另有測試。
+#[test]
+fn i393_removal_during_a_pending_stop_stops_the_serial_console() {
+    for request in [SessionRequest::Clear, release()] {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_ready();
+        let (_rx, _) = h.rpc_deferred(request);
+        let _ = h.pending_stop();
+        for reason in [DetachReason::Rebound, DetachReason::Removed] {
+            let removed = matches!(reason, DetachReason::Removed);
+            let effects = h.feed(ControlEvent::DeviceDetached { by_id: DEVICE_BY_ID.into(), reason });
+            assert_eq!(effects.iter().filter(|e| matches!(e, Effect::ConsoleStopSerial)).count(), usize::from(removed));
+        }
+    }
+}

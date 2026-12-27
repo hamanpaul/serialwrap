@@ -758,9 +758,10 @@ impl Hub {
             return true;
         }
         if taken.stop_serial {
+            // 先取消重開再移除：板子拔除不是 console 的 I/O 失敗，不得記成失敗或排重試；仍要通知 actor 連線已結束。
+            self.cancel_serial();
             let ids: Vec<_> = self.active_serial_consoles.keys().copied().collect();
             for id in ids { self.remove_client(id, true); }
-            self.cancel_serial();
         }
         if taken.close_all {
             match taken.close_all_keep.as_deref() {
