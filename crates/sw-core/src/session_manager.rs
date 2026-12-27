@@ -4110,12 +4110,13 @@ impl Shared {
 
     /// 手動接上（`device.attach`、`session.attach`、`session.recover`）送進 actor 之前（BC-34）：
     /// - H6：DETACHED 的 target 仍沿用舊同板 override → 先改用宣告值。
-    /// - H1：裝置在等待名稱穩定時，actor 還沒收到裝置在線的通知；`notify` 者先送 `DevicePresent`（與請求同一條 control
-    ///   lane、先進先出），由請求自行開埠，回應不受開埠快慢影響。`device.attach` 自帶裝置快照，不送。等待由開埠的登記點
-    ///   結束（`register_plain_open`）。
-    /// - 0.5.3 收斂（Q4）：綁定的裝置有未消費的預開 handle（OD-63 parked，改綁落盤失敗後留下）時同樣先送：actor 改綁後不
-    ///   知道裝置在線，請求會以 DEVICE_NOT_FOUND 被拒，parked handle 就沒有人接手（Python `attach_session` 直接查
-    ///   `_devices`）。
+    /// - 裝置表有這個綁定的裝置（在線）時，`notify` 者先送 `DevicePresent`（與請求同一條 control lane、先進先出），由請求
+    ///   自行開埠，回應不受開埠快慢影響：是否在線以裝置表為準（Python `attach_session`／`recover_session` 直接查
+    ///   `_devices`，`origin/main:sw_core/session_manager.py:3933`）。actor 記的是上一次通知，兩種情況會落後而以
+    ///   DEVICE_NOT_FOUND 拒絕在線的裝置：改綁落盤失敗之後（bind 回例外，不送 `DeviceOnline`；含留下未消費預開 handle 的
+    ///   OD-63 parked），與等待名稱穩定期間（H1）。等待由開埠的登記點結束（`register_plain_open`）。`device.attach` 自帶
+    ///   裝置快照，不送。仍受 RELEASED 保護的裝置（含紀錄屬於別的 session）不送，否則會不經 `device.attach` 就打開它。
+    /// - 改綁到在線裝置的別名而落盤失敗時，裝置表還是舊名稱 → 先改用綁定的名稱（`name_device_as_bound`）。
     fn before_manual_attach(&self, sid: &str, notify: bool) {
         let legacy = {
             let inner = lock(&self.inner);
@@ -4125,9 +4126,11 @@ impl Shared {
                         && self.declared_alias_locked(&inner, e).is_some()
                 })
         };
-        let switched = legacy
-            && self.session_state(sid).as_deref() == Some("DETACHED")
-            && self.switch_to_declared(sid).is_some();
+        if legacy && self.session_state(sid).as_deref() == Some("DETACHED") {
+            let _ = self.switch_to_declared(sid);
+        }
+        let released = self.released_by_ids();
+        self.name_device_as_bound(sid, &released);
         if !notify {
             return;
         }
@@ -4135,18 +4138,47 @@ impl Shared {
             let inner = lock(&self.inner);
             inner.sessions.get(sid).and_then(|e| {
                 let by_id = &e.profile.device_by_id;
-                let parked = inner
-                    .inflight
-                    .get(by_id)
-                    .is_some_and(|op| op.parked.load(Ordering::SeqCst));
-                (switched || parked || inner.settling.values().any(|s| s.key == *by_id))
-                    .then(|| inner.device_path(by_id))
-                    .flatten()
+                inner
+                    .device_path(by_id)
+                    .filter(|_| !released.contains(by_id))
                     .map(|real| (by_id.clone(), real.to_string()))
             })
         };
         if let Some((by_id, real_path)) = present {
             self.send_control(sid, ControlEvent::DevicePresent { by_id, real_path });
+        }
+    }
+
+    /// 綁定的名稱不在裝置表、卻是表中某個裝置的其他路徑時，把該項改用綁定的名稱（改綁成功時由 `rename_for_bound_alias`
+    /// 處理；改綁落盤失敗時不自動接回，留到手動接上才改名）。下一次掃描依同一個綁定命名，結果相同。由另一個 session 持有、
+    /// 仍受 RELEASED 保護或關閉未確認的裝置不改名，否則會繞過以 by_id 登記的保護（同 `switch_to_declared`）。
+    fn name_device_as_bound(&self, sid: &str, released: &HashSet<String>) {
+        let mut inner = lock(&self.inner);
+        let Some(bound) = inner.sessions.get(sid).map(|e| e.profile.device_by_id.clone()) else {
+            return;
+        };
+        if inner.stopping || bound.is_empty() || inner.devices.contains_key(&bound) {
+            return;
+        }
+        let Some(key) = inner
+            .devices
+            .iter()
+            .find(|(_, info)| device_names(info).contains(&bound.as_str()))
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        if released.contains(&key)
+            || inner.session_by_id(&key).is_some()
+            || inner.inflight.contains_key(&key)
+            || self.unconfirmed_closes.contains(&key)
+            || inner.custody.is_open_blocked(&key)
+        {
+            return;
+        }
+        inner.end_name_wait(&key);
+        if let Some(info) = inner.devices.remove(&key) {
+            inner.devices.insert(bound, info);
         }
     }
 

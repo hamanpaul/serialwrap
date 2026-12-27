@@ -9,8 +9,9 @@
 //! |---|---|---|
 //! | 在線（同一塊板，之前開埠失敗停在 DETACHED） | `session.attach`、`session.recover` | 以目前路徑開一次、進 READY |
 //! | 在線（另一塊沒有 session 的板） | 同上 | 同上，開的是新目標 |
-//! | 在線裝置的另一個路徑（別名） | 同上 | 同上 |
+//! | 在線裝置的另一個路徑（別名） | 同上，加上 `device.attach` | 同上 |
 //! | 不在線 | `session.attach` | 照舊 `DEVICE_NOT_FOUND`，不開埠 |
+//! | 在線，但受另一個 session 的 RELEASED 紀錄保護 | `session.attach`、`session.recover` | 照舊拒絕，不開埠 |
 //! | 在線，但沒有任何操作 | — | 照舊停在 DETACHED，不自動接回（`docs/session-convergence.md` §8） |
 
 #![cfg(feature = "test-fakes")]
@@ -20,9 +21,10 @@ mod support;
 use std::time::Duration;
 
 use support::*;
+use sw_core::session_core::SessionRequest;
+use sw_core::state_store::{LoadedState, ReleasedRow};
 use sw_pal::fakes::serial::FakeDevice;
 use sw_pal::traits::DeviceInfo;
-use sw_core::session_core::SessionRequest;
 use sw_pal::traits::{OpenError, PalError, PalErrorKind};
 use sw_proto::pyjson::{PyDict, PyValue};
 
@@ -134,8 +136,8 @@ fn rebind_commit_fails(kind: Rebind) -> (ManagerRig, &'static str) {
     (m, real)
 }
 
-fn attach_requests() -> [(&'static str, SessionRequest); 2] {
-    [
+fn attach_requests(kind: Rebind) -> Vec<(&'static str, SessionRequest)> {
+    let mut requests = vec![
         ("session.attach", SessionRequest::SessionAttach),
         (
             "session.recover",
@@ -144,11 +146,19 @@ fn attach_requests() -> [(&'static str, SessionRequest); 2] {
                 force: false,
             },
         ),
-    ]
+    ];
+    if kind == Rebind::Alias {
+        // 其餘情形 `device.attach` 自帶裝置快照，本來就接得上。
+        requests.push((
+            "device.attach",
+            SessionRequest::DeviceAttach { force: false },
+        ));
+    }
+    requests
 }
 
 fn assert_manual_attach_opens(kind: Rebind) {
-    for (name, req) in attach_requests() {
+    for (name, req) in attach_requests(kind) {
         let (m, real) = rebind_commit_fails(kind);
         let before = m.serial.open_attempts(real);
         let sid = m.mgr.resolve(COM).expect("COM0");
@@ -202,4 +212,42 @@ fn f4_offline_target_and_idle_session_keep_existing_behavior() {
     m.advance(Duration::from_secs(10));
     assert_eq!(m.state_of(COM).as_deref(), Some("DETACHED"));
     assert_eq!(m.serial.open_attempts(real), before, "沒有操作時不自動接回");
+}
+
+/// COM0 綁定的板子 `B` 在線，但由另一個 session（COM3）的 RELEASED 紀錄保護：重啟後讀回的 `state.json`。
+fn board_released_by_other_session() -> (ManagerRig, FakeDevice) {
+    let mut loaded = LoadedState::default();
+    loaded.bindings.insert("t:COM0".into(), B.into());
+    loaded.released.insert(
+        "t:COM3".to_string(),
+        ReleasedRow {
+            by_id: PyValue::from(B),
+            released_by: PyValue::from("agent"),
+            released_at: PyValue::from("2026-10-21T00:00:00"),
+            reason: PyValue::from("manual"),
+        },
+    );
+    let m = ManagerRig::with(&manager_yaml(&[SHELL]), loaded, None);
+    let dev = m.add_device_at(B, B_REAL);
+    persistent_shell(&dev);
+    m.mgr.update_devices(&m.snapshot());
+    m.mgr.bootstrap_attach();
+    m.settle("啟動");
+    assert_eq!(m.state_of(COM).as_deref(), Some("DETACHED"));
+    assert_eq!(m.state_of("COM3").as_deref(), Some("RELEASED"));
+    (m, dev)
+}
+
+/// 裝置在線但仍受 RELEASED 保護（紀錄屬於另一個 session）：手動接上不得因為裝置在線就打開它，要用 `device.attach` 解除。
+#[test]
+fn f4_manual_attach_does_not_open_board_released_by_other_session() {
+    for (name, req) in attach_requests(Rebind::Other) {
+        let (m, dev) = board_released_by_other_session();
+        let sid = m.mgr.resolve(COM).expect("COM0");
+        let reply = m.mgr.route(&sid, req, RPC).expect("RPC 應回覆");
+        m.settle("手動接上之後");
+        assert!(!is_ok(&reply), "{name}：{reply:?}");
+        assert_eq!(dev.open_count(), 0, "{name}：受保護的板子不得開埠");
+        assert_eq!(m.state_of("COM3").as_deref(), Some("RELEASED"), "{name}");
+    }
 }

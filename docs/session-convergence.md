@@ -101,7 +101,7 @@ manager 的單一收尾點是 `finish_worker_op`。作業結束時是否要重�
 
 由這次更新自己關閉的預開 handle 也不送改指：它的帳本紀錄還在時，session 不會有舊路徑的 handle 或開埠在途，沒有東西要停止；關閉後以新路徑通知一次即可。若仍送改指，會取消剛發出、還在等關閉的開埠再開一次，不符合 Q5 的「恰好一次」。
 
-**手動 attach 遇到未消費預開**：改綁落盤失敗之後 actor 不知道裝置在線。`before_manual_attach` 在綁定的裝置有 parked 作業時，先告知 actor 裝置在線，`session.attach` 才會受理並接手 parked handle。
+**改綁落盤失敗之後的手動 attach**：改綁落盤失敗之後 actor 不知道裝置在線。`session.attach`、`session.recover` 送進 actor 之前，`before_manual_attach` 以 manager 的裝置表為準，裝置在線就先告知 actor（`DevicePresent`），請求才會受理：有未消費預開時接手 parked handle，沒有時以目前路徑開一次；裝置不在線、或仍受 RELEASED 保護（含紀錄屬於別的 session）時照舊拒絕，後者要用 `device.attach` 解除。改綁的目標是在線裝置的另一個路徑（別名）時，裝置表還是舊名稱，先改用綁定的名稱（`name_device_as_bound`；改綁成功時由 `rename_for_bound_alias` 處理）。沒有手動操作時照舊停在 `DETACHED`，不自動接回（第 8 節第 5 項）。
 
 manager 的 clear（審查 F98 的再解析）：actor 回覆 `DETACHED` 時，除非 `last_error` 是 `DEVICE_REBOUND_REQUIRED`（issue 384，改指後不自動開新路徑），否則再解析一次；同一 by_id 有作業在途時，要求記在該作業的 `reattach_waiting` 上，不因去重而遺失。
 
