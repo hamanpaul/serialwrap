@@ -294,7 +294,7 @@ fn wal_line(com: &str, dir: &str, payload: &[u8]) -> String {
 /// 建立一場已結束、紀錄待處置的分享：輪替檔、目前檔、TX、其他 COM 與未寫完的最後一行。
 fn ended(base: &Path) -> (Home, PathBuf) {
     let home = Home::open(base).unwrap();
-    let journal = Journal { generation: "a".repeat(32), com: "COM5".into(), exported: None };
+    let journal = Journal { generation: "a".repeat(32), com: "COM5".into(), ..Journal::default() };
     let root = home.create(&journal).unwrap();
     home.save(&journal).unwrap();
     let wal = root.join("wal");

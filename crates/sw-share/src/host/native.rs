@@ -117,6 +117,7 @@ impl Site {
     fn fake(path: &Path) -> Option<Self> {
         let site: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
         let at = |key: &str| site[key].as_str().map(PathBuf::from);
+        super::record::DIE_AFTER.store(site["die_after"].as_u64().unwrap_or(0) as u32, Ordering::SeqCst);
         Some(Self {
             base: at("base")?, bin: at("bin")?, config: at("config"), registry: Arc::new(TestPorts(at("ports")?)),
             digest: site["digest"].as_str()?.into(), fake: Some(at("public")?),
@@ -643,9 +644,8 @@ fn ask_log(stop: &Stop) -> LogChoice {
 }
 fn dispose(home: &Home, choice: &LogChoice, stop: &Stop) -> Result<Value, Failure> {
     match home.finish(choice) {
-        Err(_) if *choice == LogChoice::Ask && home.journal()?.is_some_and(|j| j.exported.is_none()) && io::stdin().is_terminal() => {
-            home.finish(&ask_log(stop))
-        }
+        // 只有使用者選擇就能續做的失敗才詢問；其他失敗換個選項也不會不同。
+        Err(f) if *choice == LogChoice::Ask && f.message.contains(HOW) && io::stdin().is_terminal() => home.finish(&ask_log(stop)),
         result => result,
     }
 }
@@ -687,7 +687,7 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
     let signalled = stop.clone();
     share_host::on_stop_signal(move || signalled.request()).map_err(|_| Failure::new(DAEMON_DOWN, "無法接管 Ctrl+C，未開啟任何 COM"))?;
 
-    let journal = Journal { generation: generation()?, com: com.clone(), exported: None };
+    let journal = Journal { generation: generation()?, com: com.clone(), ..Journal::default() };
     home.save(&journal)?;
     let stuck = Stuck::default();
     let asked = Arc::new(Asked::default());

@@ -26,6 +26,10 @@ pub fn base_dir() -> io::Result<PathBuf> {
 pub fn owner_dir(path: &Path) -> io::Result<()> {
     native::owner_dir(path)
 }
+/// 檔案系統中的唯一識別（磁碟、索引）；同一個目錄不論以哪個名稱或網路路徑開啟都相同。
+pub fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    native::identity(path)
+}
 /// 讓之後啟動的子孫行程與本行程同生共死；Windows 為 kill-on-close Job Object。
 /// 必須在啟動任何子程序之前呼叫：子程序出生即在 Job 內，沒有事後指派的空窗。
 pub fn bind_lifetime() -> io::Result<()> {
@@ -150,6 +154,16 @@ mod tests {
             assert_eq!(&reply, b"pong");
         }
         server.join().unwrap();
+    }
+    #[test]
+    fn identity_follows_the_directory_not_its_name() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("a"), root.path().join("b"));
+        owner_dir(&a).unwrap();
+        owner_dir(&b).unwrap();
+        assert_eq!(identity(&a).unwrap(), identity(&b.join("..").join("a")).unwrap());
+        assert_ne!(identity(&a).unwrap(), identity(&b).unwrap());
+        assert!(identity(&root.path().join("missing")).is_err());
     }
     #[test]
     fn report_pipe_reaches_eof_when_writer_is_released() {

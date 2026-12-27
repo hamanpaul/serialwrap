@@ -404,7 +404,9 @@ fn stop_log_disposition_is_retryable_after_a_discard_was_killed_at_any_step() {
                 assert!(ended.saved("rx.log"), "{place}：不得把剩下的部分當成完整紀錄");
             }
             // 一旦開始刪除來源，丟棄就會做完；還沒開始時沒有指定就再問一次。
-            assert!(code == 0 || (whole && again == "ask") || (!whole && again == "keep"), "{place}");
+            // 已記下開始丟棄之後才改要保留時，無法證明來源完整：不匯出，也不再刪除任何東西。
+            assert!(code == 0 || (whole && again == "ask") || again == "keep", "{place}");
+            assert!(code == 0 || ended.source() == whole, "{place}：回錯時不得再刪除來源");
             assert_eq!(code == 0, ended.clean(), "{place}");
             if code != 0 {
                 assert_eq!(ended.stop(0, &["--discard-log"]).0, 0, "{place}");

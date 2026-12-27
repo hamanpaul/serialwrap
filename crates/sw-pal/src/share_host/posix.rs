@@ -20,6 +20,10 @@ pub fn base_dir() -> io::Result<PathBuf> {
 pub fn owner_dir(path: &Path) -> io::Result<()> {
     crate::share_client::private_dir(path)
 }
+pub fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map(|m| (m.dev(), m.ino()))
+}
 /// Linux 以 [`isolate`] 的 parent-death signal 取代 Job Object，這裡不需要動作。
 pub fn bind_lifetime() -> io::Result<()> {
     Ok(())

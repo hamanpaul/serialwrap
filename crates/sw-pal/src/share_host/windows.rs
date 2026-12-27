@@ -19,7 +19,10 @@ use windows_sys::Win32::{
         HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
     },
     Security::SECURITY_ATTRIBUTES,
-    Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_SHARE_READ, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION},
+    Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    },
     System::{
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -44,6 +47,15 @@ pub fn base_dir() -> io::Result<PathBuf> {
 }
 pub fn owner_dir(path: &Path) -> io::Result<()> {
     acl::owner_dir(path).map_err(plain)
+}
+pub fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    let file = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: handle 由 file 持有，info 可寫。
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((info.dwVolumeSerialNumber.into(), (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
 }
 pub fn bind_lifetime() -> io::Result<()> {
     // SAFETY: 建立匿名、不可繼承的 Job Object。
