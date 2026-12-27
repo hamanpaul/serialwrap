@@ -8,6 +8,7 @@
 # SC-41（issue 322）：windows.exclude_usb 的無效項為 WARNING，doctor 以 usb_warnings 揭露；不新增 RPC／CLI 錯誤碼。
 # Rust SC-40（issue 280）：windows.console_ports 設定／bind 失敗使用 WARNING、session.list 與 doctor 診斷，無新增 error_code。
 # console_port_endpoint 提供 RELEASED listener 地址；兩次 bind 失敗以 null 地址與合併原因回報。
+# Rust SC-29（issue 393）：serial_console.error 為診斷文字、helper 失敗保留 setupc stdout／stderr，無新增 error_code。
 schema_version: 1
 revision: 9
 namespace: error_code

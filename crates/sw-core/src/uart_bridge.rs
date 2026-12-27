@@ -1140,6 +1140,8 @@ pub struct RxShared {
     #[cfg(feature = "test-fakes")]
     before_wal_hook: Mutex<Option<BeforeWatermarkHook>>,
     #[cfg(feature = "test-fakes")]
+    reader_snapshot_wait_hook: Mutex<Option<SnapshotWaitEnterHook>>,
+    #[cfg(feature = "test-fakes")]
     before_receive_sequence_hook: Mutex<Option<BeforeWatermarkHook>>,
     #[cfg(feature = "test-fakes")]
     before_terminal_snapshot_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1578,6 +1580,8 @@ impl RxShared {
             before_op_finished_watermark_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             before_wal_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            reader_snapshot_wait_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             before_receive_sequence_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -3043,6 +3047,12 @@ impl RxShared {
         true
     }
 
+    /// issue 383：等待 RX 發布前的單次事件，供測試固定 reader 與 RPC 的先後順序。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_reader_snapshot_wait_hook_for_test(&self, hook: Option<SnapshotWaitEnterHook>) {
+        *self.reader_snapshot_wait_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
     #[cfg(feature = "test-fakes")]
     pub fn wait_for_reader_snapshot_for_test(
         &self,
@@ -3050,6 +3060,10 @@ impl RxShared {
         expected_snapshot_end: u64,
         timeout: Duration,
     ) -> bool {
+        let hook = self.reader_snapshot_wait_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(hook) = hook {
+            hook();
+        }
         let deadline = Instant::now() + timeout;
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         loop {

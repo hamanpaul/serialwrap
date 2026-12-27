@@ -469,6 +469,13 @@ fn rig() -> ManagerRig {
     m
 }
 
+/// 同 `rig()`，另設定本裝置的 com0com console 對。
+fn rig_with_serial_console(port: &str) -> ManagerRig {
+    let pair = sw_proto::config_types::SerialConsolePair { console_port: port.into(), peer_port: "/fake/peer".into() };
+    support::NEXT_SERIAL_CONSOLE.with(|next| *next.borrow_mut() = Some(sw_proto::config_types::SerialConsoleMap([(BY.to_string(), pair)].into_iter().collect())));
+    rig()
+}
+
 fn context(m: &ManagerRig) -> (OpenCtx, Mailbox) {
     let inner = lock(&m.mgr.shared.inner);
     let e = inner.sessions.values().next().unwrap();
@@ -840,7 +847,6 @@ fn executor(m: &ManagerRig) -> (ManagerExec, Mailbox) {
         workers: Arc::new(Mutex::new(HashMap::new())),
         runners: HashMap::new(),
         hub: None,
-        serial_console_port: None,
         pumps: HashMap::new(),
         hub_input_epoch: Arc::new(AtomicU64::new(0)),
         hub_generation: 0,
@@ -1617,12 +1623,11 @@ fn custody_cancel_between_take_and_adopt_closes_without_starting_bridge() {
 
 #[test]
 fn adopt_claims_real_worker_and_drain_returns_matching_receipt() {
-    let m = rig();
+    let m = rig_with_serial_console("/fake/console");
     let (mut exec, _) = executor(&m);
     let epoch = 83;
     let rx = RxShared::new(RX_WINDOW_MAX_CHARS, 0);
     lock(&exec.opened_rx).insert(epoch, rx.clone());
-    exec.serial_console_port = Some("/fake/console".into());
     let token = {
         let mut inner = lock(&exec.shared.inner);
         let token = inner
@@ -1925,7 +1930,7 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
     use crate::human_console::out_ring::OutItem;
     use sw_pal::console_pty::ConsoleTransportFactory;
     for disconnected in [false, true] {
-        let m = rig();
+        let m = rig_with_serial_console("/fake/console");
         let (mut exec, _) = executor(&m);
         let factory = sw_pal::fakes::console::FakeConsoleFactory::new(sw_pal::ConsoleKind::Pty);
         let mux = factory.new_mux().unwrap();
@@ -1954,7 +1959,6 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
             exec.execute(Effect::ConsoleInputBarrier { token }, &tx, &tx);
         }
         assert_eq!(lock(&critical).input_barrier, Some(91));
-        exec.serial_console_port = Some("/fake/console".into());
         exec.execute(
             Effect::AdoptBridge {
                 epoch: 5,
@@ -1966,7 +1970,7 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
         );
         if let Some(received) = &received {
             assert!(
-                matches!(received.recv_timeout(WAIT).unwrap(), HubCmd::OpenCom0com { port, close_generation: 0 } if port == "/fake/console")
+                matches!(received.recv_timeout(WAIT).unwrap(), HubCmd::OpenCom0com { port, close_generation: 0, serial_generation: 0 } if port == "/fake/console")
             );
             assert_eq!(status.open_com0com_enqueued.load(Ordering::Acquire), 1);
             exec.execute(

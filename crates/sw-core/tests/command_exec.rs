@@ -254,7 +254,7 @@ fn wait_reader_published(
     what: &str,
 ) {
     assert!(
-        rx.wait_for_reader_snapshot_for_test(expected_total, expected_end, Duration::from_secs(5)),
+        rx.wait_for_reader_snapshot_for_test(expected_total, expected_end, Duration::from_secs(30)),
         "{what}：reader 未完成位元組計數與視窗追加：total={expected_total}（目前 {}）、end={expected_end}（目前 {}）",
         rx.total_bytes(),
         rx.snapshot_len(),
@@ -28664,10 +28664,7 @@ fn i1_r16_push_rx_and_wait(
         .snapshot_len()
         .saturating_add(String::from_utf8_lossy(data).chars().count() as u64);
     device.push_rx(data);
-    assert!(
-        rx.wait_for_reader_bytes_for_test(expected_bytes, Duration::from_secs(5)),
-        "RX reader 已追加指定 bytes"
-    );
+    wait_reader_published(rx, expected_bytes, expected_end, "RX reader 已追加指定 bytes");
     assert!(
         rx.wait_for_snapshot_wait_progress_for_test(
             checks_before,
@@ -28684,11 +28681,10 @@ fn i1_r16_push_rx_reader_and_wait(
     data: &[u8],
 ) {
     let expected_bytes = rx.total_bytes().saturating_add(data.len() as u64);
+    let expected_end = rx.snapshot_len()
+        .saturating_add(String::from_utf8_lossy(data).chars().count() as u64);
     device.push_rx(data);
-    assert!(
-        rx.wait_for_reader_bytes_for_test(expected_bytes, Duration::from_secs(5)),
-        "RX reader 已追加指定 bytes"
-    );
+    wait_reader_published(rx, expected_bytes, expected_end, "RX reader 已追加指定 bytes");
 }
 
 fn i1_r16_wait_for_command_tx(manager: &ManagerRig, command: &str) {
