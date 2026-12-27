@@ -1185,8 +1185,8 @@ fn find_command_echo(
     wraps: &WrapEvidence,
     metrics: &mut EchoSearchMetrics,
 ) -> Option<EchoRange> {
-    let command_chars: Vec<char> = command.chars().collect();
-    let chars: Vec<char> = cleaned.chars().collect();
+    let command_chars: Vec<char> = char_vec(command);
+    let chars: Vec<char> = char_vec(cleaned);
     if command_chars.is_empty() {
         return None;
     }
@@ -1358,8 +1358,8 @@ fn echo_prompt_prefix(chars: &[char], line_start: usize, command_start: usize) -
 }
 
 fn starts_with_multiwrapped_command(cleaned: &str, command: &str, wraps: &WrapEvidence) -> bool {
-    let input: Vec<char> = cleaned.chars().collect();
-    let command: Vec<char> = command.chars().collect();
+    let input: Vec<char> = char_vec(cleaned);
+    let command: Vec<char> = char_vec(command);
     if command.is_empty() {
         return false;
     }
@@ -1403,7 +1403,7 @@ fn validate_echo_prompt_prefix(
 
 fn prompt_evidence_tail_range(cleaned: &str, evidence: Option<&str>) -> Option<Range<usize>> {
     let range = prompt_evidence_suffix_range(cleaned, evidence)?;
-    let chars = cleaned.chars().collect::<Vec<_>>();
+    let chars = char_vec(cleaned);
     let line_start = chars[..range.start]
         .iter()
         .rposition(|ch| *ch == '\n')
@@ -1423,7 +1423,7 @@ fn prompt_evidence_line_start_tail_range(
     evidence: Option<&str>,
 ) -> Option<Range<usize>> {
     let range = prompt_evidence_suffix_range(cleaned, evidence)?;
-    let chars = cleaned.chars().collect::<Vec<_>>();
+    let chars = char_vec(cleaned);
     let line_start = chars[..range.start]
         .iter()
         .rposition(|ch| *ch == '\n')
@@ -1432,11 +1432,11 @@ fn prompt_evidence_line_start_tail_range(
 }
 
 fn prompt_evidence_suffix_range(cleaned: &str, evidence: Option<&str>) -> Option<Range<usize>> {
-    let evidence_chars = evidence?.chars().collect::<Vec<_>>();
+    let evidence_chars = char_vec(evidence?);
     if evidence_chars.is_empty() {
         return None;
     }
-    let chars = cleaned.chars().collect::<Vec<_>>();
+    let chars = char_vec(cleaned);
     let start = chars.len().checked_sub(evidence_chars.len())?;
     if chars.get(start..)? != evidence_chars {
         return None;
@@ -1520,7 +1520,7 @@ fn prompt_is_symbol_only(literal: &str) -> bool {
 }
 
 fn short_prompt_suffix_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
-    let chars = cleaned.chars().collect::<Vec<_>>();
+    let chars = char_vec(cleaned);
     let line_start = chars
         .iter()
         .rposition(|ch| *ch == '\n')
@@ -1596,6 +1596,16 @@ fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize
         && !prefix.chars().any(char::is_alphanumeric)
         && !prefix.trim_end().ends_with('='))
         .then_some(line_start + matched.start..cleaned.chars().count())
+}
+
+#[inline(never)]
+pub(crate) fn char_vec(text: &str) -> Vec<char> {
+    if text.is_ascii() {
+        // 位元組迭代器長度精確，ASCII 不需逐字解碼或多次擴容。
+        text.as_bytes().iter().map(|&byte| char::from(byte)).collect()
+    } else {
+        text.chars().collect()
+    }
 }
 
 pub(crate) fn char_slice(text: &str, range: Range<usize>) -> String {
@@ -1845,7 +1855,7 @@ pub(crate) fn classify_prompt_candidates(input: &PromptClassifierInput<'_>) -> P
     if input.line_scan != PromptLineScan::Off && cleaned.ends_with('\n') {
         let find_middle = input.line_scan == PromptLineScan::Full
             && middle_candidates_admissible(input.human, input.raw_half_line);
-        let chars: Vec<char> = cleaned.chars().collect();
+        let chars: Vec<char> = char_vec(&cleaned);
         let mut start = 0;
         for end in 0..chars.len() {
             if chars[end] != '\n' {
@@ -2373,7 +2383,7 @@ fn line_has_middle_candidate(line: &str, prompt: &PyRegex, evidence: Option<&str
     if evidence.is_some_and(|literal| !literal.is_empty() && line.contains(literal)) {
         return true;
     }
-    let chars: Vec<char> = line.chars().collect();
+    let chars: Vec<char> = char_vec(line);
     let split = prompt_symbol_split(&chars);
     std::iter::once(chars.len()).chain(split).any(|end| {
         let fragment: String = chars[..end].iter().collect();
@@ -2467,6 +2477,25 @@ mod tests {
     }
     #[global_allocator]
     static CLASSIFIER_ALLOCATOR: ClassifierAllocationProbe = ClassifierAllocationProbe;
+
+    #[test]
+    fn ascii_character_vector_uses_one_allocation() {
+        let input = "x".repeat(131072);
+        SLICE_ALLOCATIONS.with(|probe| probe.set(Some(0)));
+        let output = char_vec(&input);
+        let allocations = SLICE_ALLOCATIONS.with(|probe| probe.replace(None).unwrap());
+        assert_eq!(output.len(), input.len());
+        assert!(output.iter().all(|&ch| ch == 'x'));
+        assert_eq!(allocations, 1, "ASCII 字元陣列應一次配置");
+    }
+
+    #[test]
+    fn character_vector_matches_unicode_iteration() {
+        let ascii: String = (0..=127).map(char::from).collect();
+        for text in ["", ascii.as_str(), "中🙂a界", "a\u{301}🙂b"] {
+            assert_eq!(char_vec(text), text.chars().collect::<Vec<_>>());
+        }
+    }
 
     #[test]
     fn ascii_character_slice_uses_one_allocation() {

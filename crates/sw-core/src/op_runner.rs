@@ -430,9 +430,9 @@ fn strip_wrapped_command_echo_producer(
     if command.is_empty() || lines.is_empty() {
         return None;
     }
-    let cmd: Vec<char> = command.chars().collect();
+    let cmd: Vec<char> = crate::command_completion::char_vec(command);
     let window = &lines[..lines.len().min(cmd.len() / WRAP_MIN_SEGMENT + 2)];
-    let text: Vec<char> = window.join("\n").chars().collect();
+    let text: Vec<char> = crate::command_completion::char_vec(&window.join("\n"));
     for start in 0..lines[0].chars().count() {
         if let Some(end) = match_wrapped_echo_producer(&text, start, &cmd, wraps) {
             if end == text.len() || text[end] == '\n' {
@@ -496,7 +496,7 @@ pub(crate) fn match_wrapped_echo_ending_at(
 /// Python `str.encode("ascii")` 的 `UnicodeEncodeError` 訊息：回報第一段連續非 ASCII 字元（以 code point 計位置），
 /// 單一字元時附 repr 跳脫（`\xNN`／`\uNNNN`／`\UNNNNNNNN`，小寫 hex；審查 F38）。
 fn ascii_encode_error_message(data: &str) -> String {
-    let chars: Vec<char> = data.chars().collect();
+    let chars: Vec<char> = crate::command_completion::char_vec(data);
     let start = chars.iter().position(|c| !c.is_ascii()).unwrap_or(0);
     let end = chars[start..]
         .iter()
