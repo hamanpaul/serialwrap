@@ -41,6 +41,8 @@
 //! |---|---|
 //! | 任何一次成功的存檔（例如 `alias.set`） | `state.json` 仍有這筆釋出紀錄，重啟後仍是 RELEASED |
 //! | 落盤途中收到 `device.release` 或 shutdown | 同上 |
+//! | 補回這筆紀錄的存檔也失敗（G6） | 發一筆 WARNING；記憶體已補回，下一次成功的存檔寫入 |
+//! | 補回成功 | 不發 WARNING |
 //!
 //! F5「`file.push`／`file.pull` 的工具探測還沒有結果就回工具缺少」。純逾時（始終沒有命中 prompt）本來就回
 //! `TRANSFER_TIMEOUT`；混在一起的是另一種情形：出貨的 brcm prompt 樣式會命中探測命令回顯中的 `2>`，RX 剛好停在那裡時
@@ -847,6 +849,28 @@ fn f1_recover_force_after_bind_timeout_keeps_release_everywhere() {
     m.advance(PAST_DRAIN);
     assert_release_persisted(&m, &sid, &before, "期限都過去之後");
     assert_eq!(m.serial.open_attempts(A_REAL), opens, "不得開埠");
+}
+
+/// G6：補回釋出紀錄沒有等待者，失敗時只有告警看得到；成功時不告警。
+#[test]
+fn g6_failed_release_row_restore_warns() {
+    for failures in [1, 2] {
+        let m = ready_rig();
+        let sid = m.mgr.resolve(COM).expect("COM0");
+        assert!(is_ok(&release(&m.mgr, &sid)));
+        let before = released_fields(&m.session(COM));
+        m.fs.fail_next_atomic_writes(no_space(), failures);
+        let attach = SessionRequest::DeviceAttach { force: true };
+        assert!(m.mgr.route(&sid, attach, RPC).is_err(), "前置：落盤失敗");
+        m.settle("補回紀錄之後");
+        let warned = m.warnings().into_iter().filter(|line| line.contains("釋出紀錄")).collect::<Vec<_>>();
+        assert_eq!(warned.len(), failures - 1, "失敗 {failures} 次：{warned:?}");
+        for line in &warned {
+            assert!(line.contains(&sid) && line.contains("No space left"), "{line}");
+        }
+        assert!(is_ok(&m.mgr.alias_set(&sid, "renamed").expect("alias")));
+        assert_release_persisted(&m, &sid, &before, "之後的存檔");
+    }
 }
 
 // ───────────────────────────── F5 ─────────────────────────────
