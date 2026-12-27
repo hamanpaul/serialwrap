@@ -51,7 +51,7 @@ impl RpcServerStream for std::os::unix::net::UnixStream {
 }
 
 /// poll 與 recv 之間可讀狀態可能失效；不能再進入無法由停止通知取消的阻塞 read。
-fn read_ready(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
+pub(super) fn read_ready(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     if buf.is_empty() { return Ok(0); }
     // SAFETY: fd 由呼叫端存活的 socket 持有，buf 在 recv 期間獨占且有效。
     let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };

@@ -37,9 +37,7 @@ impl Rig {
         gate.cond.notify_all();
     }
     fn open(&self) {
-        self.hub.cmd.try_send(HubCmd::OpenCom0com { port: "COM22".into(),
-            serial_generation: self.hub.serial_generation(),
-            close_generation: self.hub.close_generation() }).ok().unwrap();
+        assert!(self.hub.open_serial("COM22"));
         self.barrier();
     }
     fn advance(&self, seconds: u64) {

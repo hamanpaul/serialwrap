@@ -398,3 +398,30 @@ fn posix_spool_dir_enforces_symlink_type_mode_and_lock_security_checks() {
     assert_eq!(sdir.remove("swsp-1-c1.spool").unwrap_err().kind, PalErrorKind::PermissionDenied);
     assert_eq!(sdir.list_owned_files().unwrap_err().kind, PalErrorKind::PermissionDenied);
 }
+
+/// D6／G3、G4：讀回大量內容之後歸還空頁：writer 還在就由它整理，不在就由呼叫端整理；都不另建執行緒，停止後不做事。
+#[test]
+fn releasing_read_back_memory_never_starts_a_writer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let spool = Spool::open(&*sw_pal::spool_fs::native(), &tmp.path().join("spool"), Arc::new(|_| {})).unwrap();
+    spool.release_heap();
+    assert_eq!((spool.heap_trims(), spool.writer_spawn_count()), (1, 0), "沒有 writer：呼叫端直接整理");
+
+    let store = ChunkStore::new("read-back", Some(spool.clone()));
+    store.push("保留的內容", 5);
+    assert!(spool.wait_idle(Duration::from_secs(30)));
+    assert!(spool.writer_running(), "閒置收回時間（10 秒）未到");
+    assert_eq!(spool.heap_trims(), 1, "少量內容不會自行整理");
+    spool.release_heap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while spool.heap_trims() < 2 {
+        assert!(std::time::Instant::now() < deadline, "等不到 writer 整理");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(spool.writer_spawn_count(), 1, "沿用同一個 writer");
+    assert_eq!(store.read(0, 1).unwrap(), vec!["保留的內容"]);
+
+    spool.shutdown();
+    spool.release_heap();
+    assert_eq!((spool.heap_trims(), spool.writer_spawn_count()), (2, 1), "停止後不整理");
+}

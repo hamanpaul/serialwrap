@@ -14,6 +14,7 @@
   # 依 CI 的實測耗時重產權重（先把各批 artifact 下載到 <目錄>/<artifact 名稱>/；一次 run 一個目錄，給多個時逐檔取最慢的一次）：
   python3 scripts/ci/shard_tests.py weights --env linux --reports <目錄>... --source "<run 編號或說明>"
 
+re2 輪（`--scope re2`）用自己的環境 `linux-re2`，報告取自 `re2-shard-*`。
 權重檔（`scripts/ci/test_weights.json`）過期只影響各批是否平均，不影響涵蓋：不在檔內的測試用預設權重照樣分到；已刪除的條目略過。
 同一檔案原則上放同一批；只有單檔超過一批的平均負載時才依收集順序切成連續幾段，且只在頂層類別或函式之間切
 （類別與同一函式的全部參數不拆開）。

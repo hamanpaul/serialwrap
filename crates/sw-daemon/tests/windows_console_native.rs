@@ -271,8 +271,8 @@ fn gpx_release_then_reattach_reopens_com0com_console_exactly_once() {
 }
 
 /// S2-GP-gpz M1：recover 排入的 COM22 開埠仍待 hub 處理時 release，舊命令不得在 RELEASED 後重開 console。
-/// 接線：`Service::rpc(session.recover)` → actor `AdoptBridge` → `HubCmd::OpenCom0com`；release 的 critical close-all
-/// 必須先讓同 hub 的舊 generation 命令失效（Python `uart_io.py:1115-1122,1140-1159,1189-1190`）。
+/// 接線：`Service::rpc(session.recover)` → actor `AdoptBridge` → `HubHandle::open_serial`；release 的 critical close-all
+/// 必須先讓同 hub 的舊 generation 要求失效（Python `uart_io.py:1115-1122,1140-1159,1189-1190`）。
 #[test]
 fn recover_queued_com0com_open_is_discarded_after_release() {
     let r = std::sync::Arc::new(ServiceRig::with_fake_tcp_console_and_serial_console_shell(
@@ -337,7 +337,7 @@ fn recover_queued_com0com_open_is_discarded_after_release() {
         "{}",
         j(&recovered)
     );
-    wait_for("recover 的 OpenCom0com 留在 hub queue", || {
+    wait_for("recover 的 com0com 開啟要求留待 hub 處理", || {
         hub.status
             .open_com0com_enqueued
             .load(std::sync::atomic::Ordering::Acquire)
@@ -391,7 +391,26 @@ fn recover_queued_com0com_open_is_discarded_after_release() {
         "{}",
         j(&released)
     );
-    wait_for("release 後 hub queue 清空", || hub.cmd.is_empty());
+    // 只看到要求被取走還不夠：hub 可能正要開埠。由同一條 hub 執行緒回條，才確定舊要求已處理完。
+    let (handled_tx, handled_rx) = std::sync::mpsc::channel();
+    assert!(hub
+        .cmd
+        .send(sw_core::human_console::hub::HubCmd::TestRun(Box::new(
+            move || {
+                let _ = handled_tx.send(());
+            }
+        )))
+        .is_ok());
+    hub.waker.wake();
+    handled_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("release 後 hub 必須處理完舊的開啟要求");
+    assert!(hub
+        .critical
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .open_serial
+        .is_none());
     assert_eq!(
         r.console.as_ref().unwrap().opened_serial_consoles(),
         ["COM22"],

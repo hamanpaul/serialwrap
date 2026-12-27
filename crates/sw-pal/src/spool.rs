@@ -331,12 +331,30 @@ impl Spool {
         format!("{NAME_PREFIX}{}-{kind}{id:x}{NAME_SUFFIX}", self.instance)
     }
 
-    /// 結案後請既有 writer 在工作清空時整理空頁；沒有 writer 就不另外建立。
-    fn request_heap_release(&self) {
+    /// 請既有 writer 在工作清空時整理空頁；沒有 writer 就不另外建立。回傳是否已交給 writer。
+    fn request_heap_release(&self) -> bool {
         let mut q = lock(&self.q);
-        if q.running && !self.is_closed() {
+        let accepted = q.running && !self.is_closed();
+        if accepted {
             q.heap_release_pending = true;
             self.cv.notify_all();
+        }
+        accepted
+    }
+
+    /// 大量讀回的內容釋放之後歸還空頁：writer 還在就交給它（沿用整理間隔），否則由呼叫端直接整理，不另建執行緒。
+    pub fn release_heap(&self) {
+        if !self.request_heap_release() && !self.is_closed() {
+            self.trim_heap();
+        }
+    }
+
+    fn trim_heap(&self) {
+        crate::spool_fs::release_free_heap();
+        #[cfg(feature = "test-fakes")]
+        {
+            lock(&self.trim_times).push(Instant::now());
+            self.heap_trims.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -425,12 +443,7 @@ impl Spool {
                                 // 解鎖前消費請求；整理期間的新請求仍留給下一輪。
                                 q.heap_release_pending = false;
                                 drop(q);
-                                crate::spool_fs::release_free_heap();
-                                #[cfg(feature = "test-fakes")]
-                                {
-                                    lock(&self.trim_times).push(Instant::now());
-                                    self.heap_trims.fetch_add(1, Ordering::SeqCst);
-                                }
+                                self.trim_heap();
                                 last_trim = Some(Instant::now());
                                 moved = 0;
                                 q = lock(&self.q);
@@ -450,12 +463,7 @@ impl Spool {
                                 continue;
                             }
                             drop(q);
-                            crate::spool_fs::release_free_heap();
-                            #[cfg(feature = "test-fakes")]
-                            {
-                                    lock(&self.trim_times).push(Instant::now());
-                                    self.heap_trims.fetch_add(1, Ordering::SeqCst);
-                                }
+                            self.trim_heap();
                             #[cfg(feature = "test-fakes")]
                             if let Some(hook) = lock(&self.idle_trim_hook).take() { hook(); }
                             last_trim = Some(Instant::now());
@@ -1071,6 +1079,21 @@ mod compact_index_tests {
             assert_eq!(slots.iter().map(Slot::chars).collect::<Vec<_>>(), (0..len).collect::<Vec<_>>());
             assert_eq!(slots.capacity(), if should_move { len } else { capacity });
         }
+    }
+
+    /// N7：10 MB 的擷取結案時約保留 1,050 段、索引容量 2,048 格。空槽雖近一半，但只有約 30 KiB、不足 64 KiB，
+    /// 不得持鎖配置或搬移。（函式名沿用第 1 輪，供以舊名定向重跑；斷言是恢復下限之後的「留在原處」。）
+    #[test]
+    fn finished_ten_megabyte_capture_returns_its_unused_index() {
+        let mut slots = VecDeque::with_capacity(2048);
+        for chars in 0..1074 { slots.push_back(Slot::Mem { text: Arc::from("中"), chars }); }
+        let before = slots.as_slices().0.as_ptr();
+        let mut reserved = false;
+        compact_slots(&mut slots, |dst, n| { reserved = true; dst.try_reserve_exact(n) });
+        assert!(!reserved, "不足 64 KiB 不得配置第二份索引");
+        assert_eq!(slots.capacity(), 2048);
+        assert_eq!(slots.as_slices().0.as_ptr(), before, "槽位留在原處");
+        assert_eq!(slots.iter().map(Slot::chars).collect::<Vec<_>>(), (0..1074).collect::<Vec<_>>());
     }
 
     #[test]

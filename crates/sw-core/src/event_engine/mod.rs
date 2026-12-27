@@ -390,13 +390,7 @@ impl EventEngine {
 
     /// per-COM LineBuffer（永不重設，EVT-D-S5）→ enabled 才 feed_line（Python service `_engine_rx_observer`＋`feed_line`）。
     pub fn feed_rx(&self, com: &str, data: &[u8], wal_seq: u64) {
-        let lines = {
-            let mut b = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-            b.entry(com.to_string())
-                .or_insert_with(|| LineBuffer::new(LINE_MAX_BYTES))
-                .feed(data)
-        };
-        for line in lines {
+        for line in self.split_lines(com, data) {
             {
                 let inner = self.inner();
                 if inner.intake_closed || !inner.enabled.contains(com) {
@@ -412,6 +406,16 @@ impl EventEngine {
                 m.feed_line(com, line, wal_seq);
             }
         }
+    }
+
+    fn split_lines(&self, com: &str, data: &[u8]) -> Vec<String> {
+        let mut b = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buffer) = b.get_mut(com) {
+            return buffer.feed(data);
+        }
+        b.entry(com.to_string())
+            .or_insert_with(|| LineBuffer::new(LINE_MAX_BYTES))
+            .feed(data)
     }
 
     /// actor 首次排入時固定啟停；每筆 edge 各留一份決定，不讓後續同名事件覆蓋。
@@ -746,5 +750,13 @@ impl crate::uart_bridge::RxObserver for EventEngine {
     }
     fn on_rx(&self, com: &str, data: &[u8], wal_seq: u64) {
         self.feed_rx(com, data, wal_seq);
+    }
+    fn needs_immediate_rx(&self, com: &str) -> bool {
+        let inner = self.inner();
+        !inner.intake_closed && inner.enabled.contains(com)
+    }
+    /// 到達時這個 COM 沒有啟用規則：只接續行緩衝。之後才啟用也不拿這段去比對，與逐段發布相同。
+    fn on_held_rx(&self, com: &str, data: &[u8], _wal_seq: u64) {
+        self.split_lines(com, data);
     }
 }

@@ -126,6 +126,91 @@ fn p3_rpc_read_failure_is_exception_not_empty_success() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// D6／G3：真的 capture 由 framing 分頁讀回。writer 已收工時，讀到空頁即整理一次空頁、不另建 writer；讀回前後的
+/// 內容、游標與丟棄計數完全相同。
+#[test]
+fn d6_read_back_releases_heap_without_changing_the_capture() {
+    use sw_daemon::framing::{serve_connection, ConnStop, RpcStopAccept};
+    use sw_proto::pyjson;
+    struct Requests(std::io::Cursor<Vec<u8>>, Arc<Mutex<Vec<u8>>>);
+    impl std::io::Read for Requests {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.0.read(buf) }
+    }
+    impl std::io::Write for Requests {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> { self.1.lock().unwrap().write(buf) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    impl sw_pal::traits::RpcServerStream for Requests {
+        fn shutdown_read(&mut self) -> sw_pal::traits::PalResult<()> { Ok(()) }
+        fn set_read_timeout(&mut self, _d: Option<Duration>) -> sw_pal::traits::PalResult<()> { Ok(()) }
+    }
+
+    let root = unique_root("d6");
+    let spool = Spool::open_with(
+        &*sw_pal::spool_fs::native(),
+        &spool_dir_for(&root),
+        Arc::new(|m| panic!("不應有警告：{m}")),
+        sw_core::spool::SpoolOptions { writer_idle: Duration::from_millis(20), ..Default::default() },
+    )
+    .expect("開啟落地檔目錄");
+    let rig = ServiceRig::build(RigSpec {
+        yaml: format!(
+            "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 20.0\ntargets:\n  - {{com: COM0, profile: t, device_by_id: {BY_ID_A}}}\n"
+        ),
+        devices: vec![(BY_ID_A.to_string(), REAL_A.to_string())],
+        explicit_target_count: 1,
+        allowlist: None,
+        wait_ready: vec!["COM0".into()],
+    });
+    assert!(rig.registry.set_spool(spool.clone()));
+    rig.mgr.set_capture_spool(spool.clone());
+    rig.clock.advance(Duration::from_millis(100));
+    let output: String = (0..6000).map(|i| format!("row-{i:05} {}\r\n", "c".repeat(48))).collect();
+    rig.device(REAL_A).on_tx_reply(b"dmesg\n", format!("dmesg\r\n{output}root@t:/# ").as_bytes());
+    let bg = cmd_id(&rig.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"dmesg","mode":"bg","timeout_s":20.0}"#,
+    ));
+    wait_done(&rig, &bg);
+    let page = |from: u64| format!(r#"{{"cmd_id":"{bg}","from_chunk":{from},"limit":1000000}}"#);
+    wait_until("capture 結案", || {
+        rig.clock.advance(Duration::from_millis(100));
+        rig.call("command.result_tail", &page(0)).get("status") == Some(&PyValue::from("done"))
+    });
+    assert!(spool.wait_writer_stopped(Duration::from_secs(30)), "寫入執行緒應已收工");
+    let before = rig.call("command.result_tail", &page(0));
+    let trims = (spool.heap_trims(), spool.writer_spawn_count());
+
+    let (stop, _stopped) = crossbeam_channel::bounded(1);
+    let handler = sw_daemon::service::ServiceHandler::new(rig.svc.clone(), stop, RpcStopAccept::new());
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let input: String = [0, 1_000_000]
+        .map(|from| format!("{{\"method\":\"command.result_tail\",\"params\":{}}}\n", page(from)))
+        .concat();
+    let stream = Requests(std::io::Cursor::new(input.into_bytes()), written.clone());
+    serve_connection(Box::new(stream), &handler, &ConnStop::new());
+    assert_eq!((spool.heap_trims(), spool.writer_spawn_count()), (trims.0 + 1, trims.1));
+
+    let text = String::from_utf8(written.lock().unwrap().clone()).unwrap();
+    let mut pages = text.lines().map(|line| match pyjson::loads(line).unwrap() {
+        PyValue::Dict(page) => page,
+        other => panic!("回應不是物件：{other:?}"),
+    });
+    let (first, last) = (pages.next().unwrap(), pages.next().unwrap());
+    let content: String = first.get("chunks").and_then(PyValue::as_array).unwrap()
+        .iter().filter_map(PyValue::as_str).collect();
+    // capture 存的是換行正規化後的內容。
+    assert!(content.contains(&output.replace("\r\n", "\n")), "內容不完整：{} bytes", content.len());
+    assert!(last.get("chunks").and_then(PyValue::as_array).unwrap().is_empty());
+    for key in ["chunks", "next_chunk", "dropped_chunks", "status", "from_seq", "last_seq"] {
+        assert_eq!(first.get(key), before.get(key), "{key}");
+    }
+    assert_eq!(rig.call("command.result_tail", &page(0)), before, "讀回之後再查，結果相同");
+    drop(rig);
+    spool.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// 標準 base64 解碼（測試用；不引入相依套件）。
 #[cfg(all(test, unix))]
 fn b64(s: &str) -> Vec<u8> {

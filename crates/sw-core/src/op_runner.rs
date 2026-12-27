@@ -15,7 +15,7 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use sw_pal::traits::{Clock, TxOutcome};
 use sw_proto::config_types::{ProfileTemplate, SessionProfile};
 use sw_proto::pycompat::{
-    a2b_base64_lenient, clean_text, py_strip, splitlines, PyErr,
+    a2b_base64_lenient, clean_controls_with_marks, clean_text, py_strip, splitlines, PyErr,
 };
 use sw_proto::pydict;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
@@ -311,26 +311,53 @@ fn prompt_cut_lines(
 /// 終端折行後每段回顯至少約 20 字元（80 欄扣掉 prompt；修正 PR `_WRAP_MIN_SEGMENT`），也以此保守估計回顯最多佔幾行。
 pub(crate) const WRAP_MIN_SEGMENT: usize = 20;
 
-/// 清理後字元索引對應的原始串流折行證據。
-#[derive(Clone, Default)]
+/// 清理後字元索引對應的原始串流折行證據：換行來自 `\r\r\n`，或空白緊接 readline 折行用的 CR。
+/// 只存有標記的位置（遞增），不為每個輸出字元配置索引；是哪一種由該位置的字元決定。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WrapEvidence {
-    wrap_kinds: Vec<u8>,
-    wrap_prefix: Vec<usize>,
-    wrap_positions: Vec<usize>,
+    marks: Vec<usize>,
 }
 
 impl WrapEvidence {
+    /// 清理 `raw`（結果與 `clean_text` 相同）並找出其中的折行標記。
+    pub(crate) fn clean(raw: &str) -> (String, Self) {
+        let bytes = raw.as_bytes();
+        let mut marks = Vec::new();
+        let mut normalized = String::with_capacity(raw.len());
+        let (mut start, mut chars) = (0usize, 0usize);
+        while let Some(offset) = raw[start..].find('\r') {
+            let cr = start + offset;
+            let piece = &raw[start..cr];
+            normalized.push_str(piece);
+            chars += piece.chars().count();
+            if piece.ends_with(' ') && bytes.get(cr..cr + 3) != Some(b"\r\r\n") {
+                marks.push(chars - 1);
+            }
+            start = cr + 1;
+            if bytes.get(start) == Some(&b'\n') {
+                if cr > 0 && bytes[cr - 1] == b'\r' {
+                    marks.push(chars);
+                }
+                normalized.push('\n');
+                chars += 1;
+                start += 1;
+            }
+        }
+        normalized.push_str(&raw[start..]);
+        if normalized.contains(['\u{1b}', '\u{07}', '\u{08}', '\u{7f}']) {
+            normalized = clean_controls_with_marks(&normalized, &mut marks);
+        }
+        (normalized, Self { marks })
+    }
+
+    /// 依每個輸出字元的來源範圍逐一判斷；作為 [`WrapEvidence::clean`] 的對照。
+    #[cfg(test)]
     pub(crate) fn from_raw(
         raw: &str,
         cleaned: &str,
         source_ranges: &[std::ops::Range<usize>],
     ) -> Self {
-        let char_count = cleaned.chars().count();
-        let mut evidence = Self {
-            wrap_kinds: vec![0; char_count],
-            wrap_prefix: vec![0; char_count.saturating_add(1)],
-            wrap_positions: Vec::new(),
-        };
+        let mut evidence = Self::default();
         let bytes = raw.as_bytes();
         debug_assert_eq!(cleaned.chars().count(), source_ranges.len());
         for (position, (ch, source)) in cleaned.chars().zip(source_ranges).enumerate() {
@@ -338,38 +365,40 @@ impl WrapEvidence {
                 && source.start > 0
                 && bytes.get(source.start - 1..source.end) == Some(b"\r\r\n")
             {
-                evidence.wrap_kinds[position] = 1;
+                evidence.marks.push(position);
             }
             if ch == ' '
                 && bytes.get(source.start..source.end.saturating_add(1)) == Some(b" \r")
                 && bytes.get(source.end..source.end.saturating_add(3)) != Some(b"\r\r\n")
             {
-                evidence.wrap_kinds[position] = 2;
+                evidence.marks.push(position);
             }
-            if evidence.wrap_kinds[position] != 0 {
-                evidence.wrap_positions.push(position);
-            }
-            evidence.wrap_prefix[position + 1] = evidence.wrap_positions.len();
         }
         evidence
     }
 
+    /// 標記總數。
+    pub(crate) fn len(&self) -> usize {
+        self.marks.len()
+    }
+
     pub(crate) fn has_wraps(&self) -> bool {
-        !self.wrap_positions.is_empty()
+        !self.marks.is_empty()
     }
 
+    /// `ch` 是清理後文字在 `position` 的字元。
     pub(crate) fn is_wrap_at(&self, position: usize, ch: char) -> bool {
-        matches!(
-            (self.wrap_kinds.get(position), ch),
-            (Some(1), '\n') | (Some(2), ' ')
-        )
+        matches!(ch, '\n' | ' ') && self.marks.binary_search(&position).is_ok()
     }
 
-    /// 回傳半開區間內的局部折行標記數；用線性前綴索引避免逐行反覆掃完整命令長度。
+    /// `position` 之前（不含）的標記數。
+    fn before(&self, position: usize) -> usize {
+        self.marks.partition_point(|at| *at < position)
+    }
+
+    /// 回傳半開區間內的局部折行標記數；標記依位置排序，二分查詢而不掃描命令長度。
     pub(crate) fn wrap_count(&self, start: usize, end: usize) -> usize {
-        let start = start.min(self.wrap_kinds.len());
-        let end = end.min(self.wrap_kinds.len()).max(start);
-        self.wrap_prefix[end].saturating_sub(self.wrap_prefix[start])
+        self.before(end).saturating_sub(self.before(start))
     }
 
     /// 半開區間恰有一個標記時，回傳該標記的位置。
@@ -377,16 +406,12 @@ impl WrapEvidence {
         if self.wrap_count(start, end) != 1 {
             return None;
         }
-        let start = start.min(self.wrap_kinds.len());
-        self.wrap_positions.get(self.wrap_prefix[start]).copied()
+        self.marks.get(self.before(start)).copied()
     }
 
     #[cfg(test)]
     pub(crate) fn index_slots(&self) -> usize {
-        self.wrap_kinds
-            .len()
-            .saturating_add(self.wrap_prefix.len())
-            .saturating_add(self.wrap_positions.len())
+        self.marks.len()
     }
 }
 

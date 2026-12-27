@@ -471,9 +471,14 @@ fn rig() -> ManagerRig {
 
 /// 同 `rig()`，另設定本裝置的 com0com console 對。
 fn rig_with_serial_console(port: &str) -> ManagerRig {
+    set_next_serial_console(port);
+    rig()
+}
+
+/// 本執行緒下一個 rig 採用的 com0com console 對。
+fn set_next_serial_console(port: &str) {
     let pair = sw_proto::config_types::SerialConsolePair { console_port: port.into(), peer_port: "/fake/peer".into() };
     support::NEXT_SERIAL_CONSOLE.with(|next| *next.borrow_mut() = Some(sw_proto::config_types::SerialConsoleMap([(BY.to_string(), pair)].into_iter().collect())));
-    rig()
 }
 
 fn context(m: &ManagerRig) -> (OpenCtx, Mailbox) {
@@ -1959,7 +1964,7 @@ fn weak_reaper_without_manager_drains_real_workers_and_emits_receipts() {
 
 #[test]
 fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
-    use crate::human_console::hub::{HubCmd, HubCritical, HubHandle, HubStatus};
+    use crate::human_console::hub::{HubCmd, HubCritical, HubHandle, HubStatus, SerialOpen};
     use crate::human_console::out_ring::OutItem;
     use sw_pal::console_pty::ConsoleTransportFactory;
     for disconnected in [false, true] {
@@ -1971,6 +1976,9 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
         let status = Arc::new(HubStatus::new());
         let (cmd, received) = crate::human_console::hub::HubCmdSender::observed(8, status.clone());
         let critical = Arc::new(Mutex::new(HubCritical::default()));
+        // hub 執行緒結束時卸除送端；`disconnected` 模擬 hub 已結束。
+        let (closed_tx, closed) = crossbeam_channel::bounded(0);
+        let _closed_tx = (!disconnected).then_some(closed_tx);
         exec.hub = Some(Arc::new(HubHandle {
             cmd,
             rx,
@@ -1979,7 +1987,7 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
             status: status.clone(),
             input_epoch: Arc::new(AtomicU64::new(0)),
             join: Mutex::new(None),
-            closed: crossbeam_channel::never(),
+            closed,
         }));
         let (tx, events) = crate::mailbox::control_channel(8);
         let received = if disconnected {
@@ -2003,8 +2011,9 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
         );
         if let Some(received) = &received {
             assert!(
-                matches!(received.recv_timeout(WAIT).unwrap(), HubCmd::OpenCom0com { port, close_generation: 0, serial_generation: 0 } if port == "/fake/console")
+                matches!(lock(&critical).open_serial.take(), Some(SerialOpen { port, close_generation: 0, serial_generation: 0, .. }) if port == "/fake/console")
             );
+            assert!(received.try_recv().is_err(), "開啟要求不得占用控制佇列");
             assert_eq!(status.open_com0com_enqueued.load(Ordering::Acquire), 1);
             exec.execute(
                 Effect::ConsoleOut {
@@ -2052,6 +2061,7 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
             assert!(received.try_recv().is_err(), "listener 跟著 session 保留，bridge 排空不得送出停止命令");
         } else {
             assert_eq!(status.open_com0com_enqueued.load(Ordering::Acquire), 0);
+            assert!(lock(&critical).open_serial.is_none());
             assert!(m
                 .warnings()
                 .iter()
@@ -3227,5 +3237,357 @@ fn bind_wait_uses_controlled_completion_or_deadline_and_preserves_cancelled_oper
         }
         assert_eq!(m.serial.open_attempts(REAL), 0);
         assert!(m.device(REAL).take_tx().is_empty());
+    }
+}
+
+// ---- hub 控制佇列滿時，com0com 開啟與 PTY 收養不得遺失 ----
+
+/// 真的 hub 執行緒，停在迴圈頂端：測試決定佇列內容與各效果的先後，再放行。
+struct StalledHub {
+    hub: Arc<crate::human_console::hub::HubHandle>,
+    factory: sw_pal::fakes::console::FakeConsoleFactory,
+    gate: Arc<crate::human_console::hub::StallGate>,
+    tx: ControlSender,
+    _events: crate::mailbox::ControlReceiver,
+    _data: Mailbox,
+}
+
+impl StalledHub {
+    fn install(exec: &mut ManagerExec, kind: sw_pal::ConsoleKind) -> StalledHub {
+        let factory = sw_pal::fakes::console::FakeConsoleFactory::new(kind);
+        let (tx, events) = crate::mailbox::control_channel(256);
+        let data = Mailbox::new(64, 64);
+        let hub = Arc::new(
+            crate::human_console::hub::spawn_hub_with(
+                "COM0".into(), Arc::new(factory.clone()), tx.clone(), data.data_sender(),
+                exec.shared.clock.clone(), Arc::new(AtomicU64::new(0)),
+            )
+            .unwrap(),
+        );
+        exec.hub = Some(hub.clone());
+        let gate = Self::stall(&hub);
+        StalledHub { hub, factory, gate, tx, _events: events, _data: data }
+    }
+
+    /// 等 hub 做完目前這一輪並停在下一輪頂端。
+    fn stall(hub: &crate::human_console::hub::HubHandle) -> Arc<crate::human_console::hub::StallGate> {
+        let gate = Arc::new(crate::human_console::hub::StallGate::default());
+        hub.cmd.send(crate::human_console::hub::HubCmd::TestStall(gate.clone())).ok().unwrap();
+        hub.waker.wake();
+        hub_wait("hub 停在迴圈頂端", || gate.entered.load(Ordering::Acquire));
+        gate
+    }
+
+    fn open_gate(gate: &crate::human_console::hub::StallGate) {
+        *lock(&gate.released) = true;
+        gate.cond.notify_all();
+    }
+
+    /// 以對象不存在的顯示資料填滿控制佇列，直到真的回 `Full`。
+    fn fill(&self) {
+        let mut sent = 0;
+        loop {
+            let filler = crate::human_console::hub::HubCmd::Out {
+                client_id: "nobody".into(),
+                item: crate::human_console::out_ring::OutItem::Control(b"x".to_vec()),
+            };
+            match self.hub.cmd.try_send(filler) {
+                Ok(()) => sent += 1,
+                Err(crossbeam_channel::TrySendError::Full(_)) => break,
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => panic!("hub 不應結束"),
+            }
+        }
+        assert!(sent > 0);
+    }
+
+    fn adopt_bridge(&self, exec: &mut ManagerExec, epoch: u64) {
+        let worker = IoWorker::dummy(epoch, exec.shared.wal.clone(), exec.fence.clone());
+        exec.execute(Effect::AdoptBridge { epoch, real_path: REAL.into(), worker }, &self.tx, &self.tx);
+    }
+
+    /// 放行，等 hub 跑完兩整輪（已送出的要求都處理過）後再停住。
+    fn release_and_drain(&mut self) {
+        for _ in 0..2 {
+            Self::open_gate(&self.gate);
+            self.gate = Self::stall(&self.hub);
+        }
+    }
+
+    fn opened(&self) -> Vec<String> {
+        self.factory.com0com_opened().into_iter().map(|(port, _)| port).collect()
+    }
+
+    fn rx(&self, bytes: &[u8]) {
+        assert!(self.hub.tap().push(bytes, &|_| {}));
+    }
+}
+
+impl Drop for StalledHub {
+    fn drop(&mut self) {
+        Self::open_gate(&self.gate);
+    }
+}
+
+fn hub_wait(what: &str, mut ready: impl FnMut() -> bool) {
+    let limit = Instant::now() + WAIT;
+    while !ready() {
+        assert!(Instant::now() < limit, "等待逾時：{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// 佇列滿時觸發 AdoptBridge：放行後 console 必須開起來，且只開一次。
+#[test]
+fn com0com_open_survives_full_hub_queue() {
+    let m = rig_with_serial_console("COM22");
+    let (mut exec, _mailbox) = executor(&m);
+    let mut h = StalledHub::install(&mut exec, sw_pal::ConsoleKind::TcpTelnet);
+    h.fill();
+    h.adopt_bridge(&mut exec, 5);
+    assert!(h.opened().is_empty(), "hub 停住期間不應開埠");
+    h.release_and_drain();
+    assert_eq!(h.opened(), ["COM22"]);
+    let status = lock(&h.hub.status.serial_console).clone().expect("serial console 狀態");
+    assert!(status.connected, "{status:?}");
+    // 同一世代重複要求：已開著，不重開。
+    h.fill();
+    h.adopt_bridge(&mut exec, 6);
+    h.release_and_drain();
+    assert_eq!(h.opened(), ["COM22"]);
+}
+
+/// 開啟要求送出後才發生的關閉、撤銷或退役，一律使它失效；之後新的要求照常開一次。佇列滿與不滿兩種情形相同。
+#[test]
+fn com0com_open_requested_before_close_never_takes_effect() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Stop { DeviceRemoved, CloseAll, CloseAllExceptKept, Shutdown, Rebound }
+    for full in [false, true] {
+        for renew_before_release in [false, true] {
+            for stop in [Stop::DeviceRemoved, Stop::CloseAll, Stop::CloseAllExceptKept, Stop::Shutdown, Stop::Rebound] {
+                let case = format!("{stop:?} full={full} renew_before_release={renew_before_release}");
+                let rebound = sw_pal::fakes::console::FakeConsoleFactory::new(sw_pal::ConsoleKind::TcpTelnet);
+                set_next_serial_console("COM22");
+                let m = ManagerRig::with_console(SHELL_PROFILE, LoadedState::default(), None, Arc::new(rebound.clone()));
+                m.add_device_at(BY, REAL);
+                let (mut exec, _mailbox) = executor(&m);
+                let mut h = StalledHub::install(&mut exec, sw_pal::ConsoleKind::TcpTelnet);
+                if full { h.fill(); }
+                h.adopt_bridge(&mut exec, 5);
+                let effect = match stop {
+                    Stop::DeviceRemoved => Some(Effect::ConsoleStopSerial),
+                    Stop::CloseAll => Some(Effect::ConsoleCloseAll),
+                    Stop::CloseAllExceptKept => Some(Effect::ConsoleCloseAllExcept { keep: vec!["kept".into()] }),
+                    Stop::Shutdown => { h.hub.shutdown(); None }
+                    Stop::Rebound => Some(Effect::PublishBinding { by_id: "/s/by-id/usb-B".into(), bind_gen: 2 }),
+                };
+                if let Some(effect) = effect { exec.execute(effect, &h.tx.clone(), &h.tx.clone()); }
+                if matches!(stop, Stop::Shutdown | Stop::Rebound) {
+                    StalledHub::open_gate(&h.gate);
+                    h.hub.closed.recv_timeout(WAIT).unwrap_err();
+                    assert!(h.hub.status.exited.load(Ordering::Acquire), "{case}：舊 hub 未結束");
+                    assert!(h.opened().is_empty(), "{case}：退役的 hub 不得開埠");
+                    if stop == Stop::Rebound {
+                        // 換成沒有設定 com0com 的板子：新 hub 不得承接舊板的要求。
+                        let new = exec.hub.clone().expect("新 hub");
+                        assert!(!Arc::ptr_eq(&new, &h.hub));
+                        h.adopt_bridge(&mut exec, 6);
+                        StalledHub::open_gate(&StalledHub::stall(&new));
+                        assert!(lock(&new.status.serial_console).is_none(), "{case}：新 hub 不得開舊板的埠");
+                        assert!(rebound.com0com_opened().is_empty(), "{case}");
+                    }
+                    continue;
+                }
+                if renew_before_release {
+                    // hub 還沒處理關閉，新的要求就到了：只有新的生效。
+                    h.adopt_bridge(&mut exec, 6);
+                } else {
+                    h.release_and_drain();
+                    assert!(h.opened().is_empty(), "{case}：舊要求不得生效");
+                    h.adopt_bridge(&mut exec, 6);
+                }
+                h.release_and_drain();
+                assert_eq!(h.opened(), ["COM22"], "{case}：新要求必須恰好開一次");
+                assert!(!h.factory.com0com_opened()[0].1.closed(), "{case}：新要求開的埠不得被舊的關閉帶走");
+            }
+        }
+    }
+}
+
+/// 要求送出前的 RX 不顯示、送出後的都顯示；佇列滿時、以及 hub 正要處理 RX 時才到的要求也一樣。
+#[test]
+fn com0com_console_shows_exactly_the_rx_after_the_request() {
+    for (full, before_rx) in [(false, false), (true, false), (false, true)] {
+        let case = format!("full={full} before_rx={before_rx}");
+        let m = rig_with_serial_console("COM22");
+        let (mut exec, _mailbox) = executor(&m);
+        let mut h = StalledHub::install(&mut exec, sw_pal::ConsoleKind::TcpTelnet);
+        if before_rx {
+            let gate = Arc::new(crate::human_console::hub::StallGate::default());
+            h.hub.cmd.try_send(crate::human_console::hub::HubCmd::TestBeforeRx(gate.clone())).ok().unwrap();
+            StalledHub::open_gate(&h.gate);
+            h.gate = gate.clone();
+            hub_wait("hub 停在取 RX 之前", || gate.entered.load(Ordering::Acquire));
+        }
+        h.rx(b"old;");
+        if full { h.fill(); }
+        h.adopt_bridge(&mut exec, 5);
+        h.rx(b"new-1;");
+        h.rx(b"new-2;");
+        if before_rx {
+            // 先讓 hub 在同一輪把 RX 取完，再送下一筆命令：命令一到，hub 就會中斷取 RX。
+            StalledHub::open_gate(&h.gate);
+            hub_wait("RX 已取完", || h.hub.rx.is_empty());
+        }
+        h.release_and_drain();
+        let opened = h.factory.com0com_opened();
+        assert_eq!(opened.len(), 1, "{case}");
+        assert_eq!(String::from_utf8(opened[0].1.written()).unwrap(), "new-1;new-2;", "{case}");
+    }
+}
+
+/// 第一筆開啟要求還沒被 hub 取走，同埠、同世代又要求一次：只開一次，兩筆之間的 RX 照常顯示。
+/// 中間隔著關閉或換埠時，後一筆是新的要求，只顯示它之後的 RX。
+#[test]
+fn com0com_repeated_request_keeps_the_rx_between_requests() {
+    for full in [false, true] {
+        for (between, shown) in [("nothing", "A;B;"), ("stop_serial", "B;"), ("close_all", "B;"), ("other_port", "B;")] {
+            let case = format!("full={full} between={between}");
+            let m = rig_with_serial_console("COM22");
+            let (mut exec, _mailbox) = executor(&m);
+            let mut h = StalledHub::install(&mut exec, sw_pal::ConsoleKind::TcpTelnet);
+            if full { h.fill(); }
+            h.rx(b"old;");
+            h.adopt_bridge(&mut exec, 5);
+            h.rx(b"A;");
+            match between {
+                "stop_serial" => exec.execute(Effect::ConsoleStopSerial, &h.tx.clone(), &h.tx.clone()),
+                "close_all" => exec.execute(Effect::ConsoleCloseAll, &h.tx.clone(), &h.tx.clone()),
+                "other_port" => assert!(h.hub.open_serial("COM23")),
+                _ => {}
+            }
+            h.adopt_bridge(&mut exec, 6);
+            h.rx(b"B;");
+            h.release_and_drain();
+            assert_eq!(h.opened(), ["COM22"], "{case}");
+            assert_eq!(String::from_utf8(h.factory.com0com_opened()[0].1.written()).unwrap(), shown, "{case}");
+        }
+    }
+}
+
+/// `mux.wait` 出錯的那一輪不處理交付，已提出的開啟要求仍在下一輪處理。
+#[test]
+fn com0com_open_survives_a_failed_mux_wait() {
+    let m = rig_with_serial_console("COM22");
+    let (mut exec, _mailbox) = executor(&m);
+    let h = StalledHub::install(&mut exec, sw_pal::ConsoleKind::TcpTelnet);
+    h.adopt_bridge(&mut exec, 5);
+    h.factory.fail_next_mux_waits(1);
+    StalledHub::open_gate(&h.gate);
+    hub_wait("mux 出錯後仍開啟 com0com", || h.opened() == ["COM22"]);
+}
+
+/// 沒有設定 com0com 的 session：AdoptBridge 不送命令、不寫 critical、不喚醒 hub。
+#[test]
+fn bridge_adoption_without_com0com_never_touches_the_hub() {
+    use crate::human_console::hub::{HubCmdSender, HubCritical, HubHandle, HubStatus};
+    struct CountingWaker(AtomicU64);
+    impl sw_pal::traits::IoWaker for CountingWaker {
+        fn wake(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let m = rig();
+    let (mut exec, _mailbox) = executor(&m);
+    let status = Arc::new(HubStatus::new());
+    let (cmd, received) = HubCmdSender::observed(8, status.clone());
+    let waker = Arc::new(CountingWaker(AtomicU64::new(0)));
+    let critical = Arc::new(Mutex::new(HubCritical::default()));
+    let (rx, _rx_receiver) = crossbeam_channel::bounded(8);
+    exec.hub = Some(Arc::new(HubHandle {
+        cmd,
+        rx,
+        critical: critical.clone(),
+        waker: waker.clone(),
+        status: status.clone(),
+        input_epoch: Arc::new(AtomicU64::new(0)),
+        join: Mutex::new(None),
+        closed: crossbeam_channel::never(),
+    }));
+    let (tx, _events) = crate::mailbox::control_channel(8);
+    let worker = IoWorker::dummy(5, exec.shared.wal.clone(), exec.fence.clone());
+    exec.execute(Effect::AdoptBridge { epoch: 5, real_path: REAL.into(), worker }, &tx, &tx);
+    assert!(received.try_recv().is_err());
+    assert!(lock(&critical).open_serial.is_none());
+    assert_eq!(waker.0.load(Ordering::SeqCst), 0);
+    assert_eq!(status.open_com0com_enqueued.load(Ordering::Acquire), 0);
+}
+
+fn adopt_pty_effect(exec: &mut ManagerExec, h: &StalledHub, token: u64, response: Option<PyDict>) -> (sw_pal::fakes::console::FakeConsoleRef, VecDeque<ControlEvent>) {
+    let io = sw_pal::fakes::console::FakeIo::unbounded();
+    let console = io.reference();
+    let pending = Arc::new(PendingPty::new(h.factory.pty_pair_from(io)));
+    lock(&exec.io.pending_pty).insert(token, pending.clone());
+    let mut feedback = VecDeque::new();
+    exec.execute_with_feedback(
+        Effect::ConsoleAdopt {
+            token,
+            client_id: format!("pty-{token}"),
+            client_lifetime: token,
+            label: format!("pty-{token}"),
+            response,
+        },
+        &h.tx,
+        &h.tx,
+        &mut feedback,
+    );
+    (console, feedback)
+}
+
+/// 佇列滿時收養的 PTY（哨兵 primary 與使用者 attach 皆然）仍掛上 hub：不回報失敗、不移除登記，之後的 RX 照常顯示。
+#[test]
+fn pty_adoption_survives_full_hub_queue() {
+    for full in [false, true] {
+        for response in [None, Some(pydict! { "ok" => true })] {
+            let case = format!("full={full} sentinel={}", response.is_none());
+            let m = rig();
+            let (mut exec, _mailbox) = executor(&m);
+            let mut h = StalledHub::install(&mut exec, sw_pal::ConsoleKind::Pty);
+            h.rx(b"old;");
+            if full { h.fill(); }
+            let (console, feedback) = adopt_pty_effect(&mut exec, &h, 7, response);
+            assert!(feedback.is_empty(), "{case}：收養成功不得 detach");
+            h.rx(b"new;");
+            h.release_and_drain();
+            assert!(!console.closed(), "{case}");
+            assert_eq!(String::from_utf8(console.written()).unwrap(), "new;", "{case}");
+        }
+    }
+}
+
+/// 佇列滿時收養、hub 尚未處理就被關閉的 PTY 一律丟棄；只有保留清單內的留下。
+#[test]
+fn pty_adoption_requested_before_close_is_dropped_unless_kept() {
+    for full in [false, true] {
+        for (stop, survives) in [("close", false), ("close_all", false), ("except_other", false), ("except_self", true)] {
+            let case = format!("full={full} {stop}");
+            let m = rig();
+            let (mut exec, _mailbox) = executor(&m);
+            let mut h = StalledHub::install(&mut exec, sw_pal::ConsoleKind::Pty);
+            if full { h.fill(); }
+            let (console, _) = adopt_pty_effect(&mut exec, &h, 7, None);
+            let effect = match stop {
+                "close" => Effect::ConsoleClose { client_id: "pty-7".into() },
+                "close_all" => Effect::ConsoleCloseAll,
+                "except_other" => Effect::ConsoleCloseAllExcept { keep: vec!["pty-8".into()] },
+                _ => Effect::ConsoleCloseAllExcept { keep: vec!["pty-7".into()] },
+            };
+            exec.execute(effect, &h.tx.clone(), &h.tx.clone());
+            h.release_and_drain();
+            h.rx(b"later;");
+            h.release_and_drain();
+            assert_eq!(console.closed(), !survives, "{case}");
+            assert_eq!(console.written(), if survives { b"later;".to_vec() } else { Vec::new() }, "{case}");
+            assert_eq!(h.hub.status.closed_markers.load(Ordering::Acquire), 0, "{case}：不得留下標記");
+        }
     }
 }

@@ -1,0 +1,2880 @@
+{
+ "說明": "D7 原始計數。start 是本段起點的產品碼，rejected 是量測後撤回的做法，cand 是交付版。毫秒與 KiB 是單次或少數幾次的參考值，不是正式量測；正式數字由編排者在安靜時量。",
+ "binaries": {
+  "v052": {
+   "用途": "0.5.2 正式版",
+   "git_revision": "bc1044d6903d24141c4a7d6f90e6c583f0e9bf2a",
+   "daemon_sha256": "aec89de8f9761565721e3e4479a340e99a01de8278a05b866bc1a214b2e7f798",
+   "cli_sha256": "f10bce552272b64212b83b22f1d245e8f56e2754d56c17d05f891b44c9ce04c0",
+   "created_at": "2026-12-23T15:09:23Z"
+  },
+  "start": {
+   "用途": "本段起點產品碼（起點 c6040afdd 之後到此只差測試與文件）",
+   "git_revision": "abc2f5fd5039f08585268e93736d88be3d419109",
+   "daemon_sha256": "d9a87017ee228a1d54745fb133c90af3d996adb180def548b015b71201ac3086",
+   "cli_sha256": "71f36d7cd3da6242038fcfc43b4ebf3728c8802341a45fc62c03f5f90ba76e68",
+   "created_at": "2026-12-27T17:52:23Z"
+  },
+  "rejected": {
+   "用途": "直接阻塞在 recv 的做法；已撤回",
+   "git_revision": "b9c110cf8129a943899e033d5e1fde266634cfd8",
+   "daemon_sha256": "7fe3326309933fe58e6eb925b122a14fe9b9780db493926b9f65028528be8aae",
+   "cli_sha256": "933217c7d346100b28d1443d1dae895435f400ee747580f46b5bd7404d337d8b",
+   "created_at": "2026-12-27T18:59:08Z"
+  },
+  "cand": {
+   "用途": "交付版",
+   "git_revision": "bcfb6619600cf76984bafc4bcc3fc11b865a7bd6",
+   "daemon_sha256": "1d3308f7499759f6fffbe5de954bbf02597d670f38205a1cbc9301d25aeb63f3",
+   "cli_sha256": "58865f68ba7602f8a3ba9aecd7fe8b154c25e054e9b0c70f4c43b737d18bc328",
+   "created_at": "2026-12-27T19:08:29Z"
+  }
+ },
+ "echo_命令_每命令呼叫": {
+  "v052": {
+   "次數": 16,
+   "執行緒": {
+    "serialwrap-cons": {
+     "自願切換": 3.562,
+     "呼叫": {
+      "readlink": {
+       "每次": 128.75,
+       "來源": {
+        "proc_scan/posix.rs:90": 128.75
+       }
+      },
+      "poll": {
+       "每次": 3.5,
+       "來源": {
+        "console_mux/posix.rs:330": 3.5
+       }
+      },
+      "statx": {
+       "每次": 2.0,
+       "來源": {
+        "tty_identity.rs:40": 2.0
+       }
+      },
+      "send": {
+       "每次": 1.5,
+       "來源": {
+        "console_mux/posix.rs:191": 1.5
+       }
+      },
+      "write": {
+       "每次": 1.5,
+       "來源": {
+        "console_mux/posix.rs:193": 1.5
+       }
+      },
+      "read": {
+       "每次": 1.0,
+       "來源": {
+        "console_mux/posix.rs:68": 1.0
+       }
+      },
+      "futex_wake": {
+       "每次": 0.25,
+       "來源": {
+        "hub.rs:1146": 0.25
+       }
+      }
+     }
+    },
+    "serialwrap-sess": {
+     "自願切換": 27.125,
+     "呼叫": {
+      "sched_yield": {
+       "每次": 102.0,
+       "來源": {
+        "session_manager.rs:7399": 102.0
+       }
+      },
+      "futex_wait": {
+       "每次": 27.12,
+       "來源": {
+        "mailbox.rs:777": 14.25,
+        "session_manager.rs:7399": 12.88
+       }
+      },
+      "futex_wake": {
+       "每次": 7.81,
+       "來源": {
+        "uart_bridge.rs:622": 4.75,
+        "op_runner.rs:206": 1.0,
+        "session_manager.rs:6717": 1.0,
+        "tx_writer.rs:1498": 1.0,
+        "mailbox.rs:777": 0.06
+       }
+      }
+     }
+    },
+    "serialwrap-deli": {
+     "自願切換": 12.75,
+     "呼叫": {
+      "clock_nanosleep": {
+       "每次": 12.81,
+       "來源": {
+        "custody.rs:1480": 12.81
+       }
+      }
+     }
+    },
+    "rpc-conn": {
+     "自願切換": 17.0,
+     "呼叫": {
+      "recv": {
+       "每次": 9.44,
+       "來源": {
+        "framing.rs:336": 9.44
+       }
+      },
+      "send": {
+       "每次": 8.0,
+       "來源": {
+        "framing.rs:173": 8.0
+       }
+      },
+      "sched_yield": {
+       "每次": 4.0,
+       "來源": {
+        "actor.rs:337": 4.0
+       }
+      },
+      "futex_wake": {
+       "每次": 1.06,
+       "來源": {
+        "actor.rs:325": 1.06
+       }
+      },
+      "futex_wait": {
+       "每次": 1.0,
+       "來源": {
+        "actor.rs:337": 1.0
+       }
+      }
+     }
+    },
+    "rpc-acceptor": {
+     "自願切換": 5.25,
+     "呼叫": {
+      "poll": {
+       "每次": 5.25,
+       "來源": {
+        "listener_posix.rs:144": 5.25
+       }
+      }
+     }
+    },
+    "serialwrap-reap": {
+     "自願切換": 5.125,
+     "呼叫": {
+      "futex_wait": {
+       "每次": 5.12,
+       "來源": {
+        "custody.rs:1317": 5.12
+       }
+      }
+     }
+    },
+    "serialwrap-op-C": {
+     "自願切換": 4.625,
+     "呼叫": {
+      "statx": {
+       "每次": 12.0,
+       "來源": {
+        "wal_fs/posix.rs:138": 4.0,
+        "wal_fs/posix.rs:149": 3.0,
+        "wal_fs/posix.rs:102": 2.0,
+        "wal_fs/posix.rs:97": 2.0,
+        "wal_fs/posix.rs:201": 1.0
+       }
+      },
+      "sched_yield": {
+       "每次": 8.0,
+       "來源": {
+        "tx_writer.rs:1515": 4.0,
+        "op_runner.rs:171": 4.0
+       }
+      },
+      "futex_wait": {
+       "每次": 4.56,
+       "來源": {
+        "uart_bridge.rs:5152": 2.56,
+        "op_runner.rs:171": 1.0,
+        "tx_writer.rs:1515": 1.0
+       }
+      },
+      "futex_wake": {
+       "每次": 3.0,
+       "來源": {
+        "uart_bridge.rs:3834": 1.0,
+        "tx_writer.rs:1425": 1.0,
+        "op_runner.rs:176": 1.0
+       }
+      },
+      "write": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 1.0
+       }
+      },
+      "access": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:208": 1.0
+       }
+      }
+     }
+    },
+    "serialwrap-rx-C": {
+     "自願切換": 3.375,
+     "呼叫": {
+      "futex_wake": {
+       "每次": 7.38,
+       "來源": {
+        "uart_bridge.rs:5582": 3.38,
+        "uart_bridge.rs:3834": 3.0,
+        "uart_bridge.rs:7717": 1.0
+       }
+      },
+      "statx": {
+       "每次": 6.0,
+       "來源": {
+        "wal_fs/posix.rs:149": 3.0,
+        "wal_fs/posix.rs:138": 2.0,
+        "wal_fs/posix.rs:201": 1.0
+       }
+      },
+      "poll": {
+       "每次": 3.38,
+       "來源": {
+        "serial/posix.rs:1084": 3.38
+       }
+      },
+      "write": {
+       "每次": 3.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 2.0,
+        "console_mux/posix.rs:91": 1.0
+       }
+      },
+      "access": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:208": 1.0
+       }
+      },
+      "read": {
+       "每次": 1.0,
+       "來源": {
+        "serial/posix.rs:1105": 1.0
+       }
+      }
+     }
+    },
+    "event-matcher": {
+     "自願切換": 2.562,
+     "呼叫": {
+      "futex_wait": {
+       "每次": 2.56,
+       "來源": {
+        "matcher.rs:282": 2.56
+       }
+      }
+     }
+    },
+    "serialwrap-open": {
+     "自願切換": 2.0,
+     "呼叫": {
+      "statx": {
+       "每次": 12.0,
+       "來源": {
+        "wal_fs/posix.rs:138": 4.0,
+        "wal_fs/posix.rs:149": 3.0,
+        "wal_fs/posix.rs:97": 2.0,
+        "wal_fs/posix.rs:102": 2.0,
+        "wal_fs/posix.rs:201": 1.0
+       }
+      },
+      "futex_wake": {
+       "每次": 5.0,
+       "來源": {
+        "uart_bridge.rs:3834": 2.0,
+        "tx_writer.rs:2086": 1.0,
+        "tx_writer.rs:2103": 1.0,
+        "tx_writer.rs:1183": 1.0
+       }
+      },
+      "write": {
+       "每次": 3.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 2.0,
+        "serial/posix.rs:1314": 1.0
+       }
+      },
+      "futex_wait": {
+       "每次": 2.0,
+       "來源": {
+        "tx_writer.rs:1735": 2.0
+       }
+      },
+      "access": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:208": 1.0
+       }
+      }
+     }
+    },
+    "serialwrap-ttyM": {
+     "自願切換": 0.812,
+     "呼叫": {
+      "poll": {
+       "每次": 0.81,
+       "來源": {
+        "console_pty/posix.rs:276": 0.81
+       }
+      }
+     }
+    },
+    "serialwrap-devi": {
+     "自願切換": 0.25,
+     "呼叫": {
+      "statx": {
+       "每次": 0.5,
+       "來源": {
+        "device_source/posix.rs:17": 0.5
+       }
+      },
+      "futex_wake": {
+       "每次": 0.25,
+       "來源": {
+        "device_watcher.rs:187": 0.25
+       }
+      },
+      "futex_wait": {
+       "每次": 0.25,
+       "來源": {
+        "traits.rs:491": 0.25
+       }
+      }
+     }
+    },
+    "serialwrapd": {
+     "自願切換": 0,
+     "呼叫": {
+      "syscall_other": {
+       "每次": 0.06,
+       "來源": {
+        "signal/posix.rs:49": 0.06
+       }
+      }
+     }
+    }
+   }
+  },
+  "start": {
+   "次數": 16,
+   "執行緒": {
+    "serialwrap-op-C": {
+     "自願切換": 5.75,
+     "呼叫": {
+      "sched_yield": {
+       "每次": 28.25,
+       "來源": {
+        "uart_bridge.rs:5479": 20.25,
+        "tx_writer.rs:1562": 4.0,
+        "op_runner.rs:191": 4.0
+       }
+      },
+      "statx": {
+       "每次": 12.0,
+       "來源": {
+        "wal_fs/posix.rs:158": 4.0,
+        "wal_fs/posix.rs:169": 3.0,
+        "wal_fs/posix.rs:102": 2.0,
+        "wal_fs/posix.rs:97": 2.0,
+        "wal_fs/posix.rs:235": 1.0
+       }
+      },
+      "futex_wait": {
+       "每次": 5.75,
+       "來源": {
+        "uart_bridge.rs:5479": 3.75,
+        "tx_writer.rs:1562": 1.0,
+        "op_runner.rs:191": 1.0
+       }
+      },
+      "futex_wake": {
+       "每次": 2.06,
+       "來源": {
+        "lane.rs:99": 2.0,
+        "uart_bridge.rs:5479": 0.06
+       }
+      },
+      "write": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 1.0
+       }
+      },
+      "access": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:242": 1.0
+       }
+      }
+     }
+    },
+    "rpc-conn": {
+     "自願切換": 9.0,
+     "呼叫": {
+      "recv": {
+       "每次": 8.0,
+       "來源": {
+        "rpc_transport/posix.rs:57": 8.0
+       }
+      },
+      "getsockopt": {
+       "每次": 8.0,
+       "來源": {
+        "rpc_transport/posix.rs:37": 8.0
+       }
+      },
+      "poll": {
+       "每次": 8.0,
+       "來源": {
+        "wake.rs:78": 8.0
+       }
+      },
+      "send": {
+       "每次": 8.0,
+       "來源": {
+        "framing.rs:219": 8.0
+       }
+      },
+      "sched_yield": {
+       "每次": 4.0,
+       "來源": {
+        "actor.rs:351": 4.0
+       }
+      },
+      "futex_wake": {
+       "每次": 1.0,
+       "來源": {
+        "lane.rs:109": 1.0
+       }
+      },
+      "futex_wait": {
+       "每次": 1.0,
+       "來源": {
+        "actor.rs:351": 1.0
+       }
+      }
+     }
+    },
+    "serialwrap-sess": {
+     "自願切換": 4.25,
+     "呼叫": {
+      "futex_wake": {
+       "每次": 9.38,
+       "來源": {
+        "uart_bridge.rs:599": 5.25,
+        "uart_bridge.rs:601": 1.12,
+        "session_manager.rs:8735": 1.0,
+        "session_manager.rs:9024": 1.0,
+        "op_runner.rs:246": 1.0
+       }
+      },
+      "futex_wait": {
+       "每次": 4.25,
+       "來源": {
+        "mailbox.rs:904": 4.25
+       }
+      }
+     }
+    },
+    "serialwrap-cons": {
+     "自願切換": 2.25,
+     "呼叫": {
+      "poll": {
+       "每次": 2.25,
+       "來源": {
+        "console_mux/posix.rs:347": 2.25
+       }
+      },
+      "read": {
+       "每次": 2.25,
+       "來源": {
+        "inotify.rs:66": 1.25,
+        "console_mux/posix.rs:68": 1.0
+       }
+      },
+      "write": {
+       "每次": 1.5,
+       "來源": {
+        "console_mux/posix.rs:193": 1.5
+       }
+      },
+      "send": {
+       "每次": 1.5,
+       "來源": {
+        "console_mux/posix.rs:191": 1.5
+       }
+      },
+      "futex_wake": {
+       "每次": 0.25,
+       "來源": {
+        "lane.rs:104": 0.25
+       }
+      }
+     }
+    },
+    "serialwrap-open": {
+     "自願切換": 2.125,
+     "呼叫": {
+      "statx": {
+       "每次": 12.0,
+       "來源": {
+        "wal_fs/posix.rs:158": 4.0,
+        "wal_fs/posix.rs:169": 3.0,
+        "wal_fs/posix.rs:102": 2.0,
+        "wal_fs/posix.rs:97": 2.0,
+        "wal_fs/posix.rs:235": 1.0
+       }
+      },
+      "write": {
+       "每次": 3.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 2.0,
+        "serial/posix.rs:1314": 1.0
+       }
+      },
+      "futex_wake": {
+       "每次": 3.0,
+       "來源": {
+        "tx_writer.rs:1203": 1.0,
+        "lane.rs:99": 1.0,
+        "tx_writer.rs:2178": 1.0
+       }
+      },
+      "futex_wait": {
+       "每次": 2.0,
+       "來源": {
+        "tx_writer.rs:1803": 2.0
+       }
+      },
+      "access": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:242": 1.0
+       }
+      }
+     }
+    },
+    "serialwrap-rx-C": {
+     "自願切換": 1.0,
+     "呼叫": {
+      "futex_wake": {
+       "每次": 3.62,
+       "來源": {
+        "uart_bridge.rs:4332": 1.62,
+        "uart_bridge.rs:6181": 1.0,
+        "lane.rs:369": 1.0
+       }
+      },
+      "write": {
+       "每次": 3.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 2.0,
+        "console_mux/posix.rs:91": 1.0
+       }
+      },
+      "statx": {
+       "每次": 2.0,
+       "來源": {
+        "wal_fs/posix.rs:169": 2.0
+       }
+      },
+      "read": {
+       "每次": 1.0,
+       "來源": {
+        "serial/posix.rs:1105": 1.0
+       }
+      },
+      "poll": {
+       "每次": 1.0,
+       "來源": {
+        "serial/posix.rs:1084": 1.0
+       }
+      }
+     }
+    },
+    "device-inotify": {
+     "自願切換": 0,
+     "呼叫": {
+      "poll": {
+       "每次": 0.12,
+       "來源": {
+        "inotify.rs:47": 0.12
+       }
+      },
+      "read": {
+       "每次": 0.12,
+       "來源": {
+        "inotify.rs:53": 0.12
+       }
+      }
+     }
+    },
+    "serialwrapd": {
+     "自願切換": 0,
+     "呼叫": {
+      "syscall_other": {
+       "每次": 0.06,
+       "來源": {
+        "signal/posix.rs:49": 0.06
+       }
+      }
+     }
+    }
+   }
+  },
+  "cand": {
+   "次數": 16,
+   "執行緒": {
+    "serialwrap-op-C": {
+     "自願切換": 5.562,
+     "呼叫": {
+      "sched_yield": {
+       "每次": 27.75,
+       "來源": {
+        "uart_bridge.rs:5479": 19.75,
+        "tx_writer.rs:1562": 4.0,
+        "op_runner.rs:191": 4.0
+       }
+      },
+      "statx": {
+       "每次": 12.0,
+       "來源": {
+        "wal_fs/posix.rs:158": 4.0,
+        "wal_fs/posix.rs:169": 3.0,
+        "wal_fs/posix.rs:97": 2.0,
+        "wal_fs/posix.rs:102": 2.0,
+        "wal_fs/posix.rs:235": 1.0
+       }
+      },
+      "futex_wait": {
+       "每次": 5.56,
+       "來源": {
+        "uart_bridge.rs:5479": 3.56,
+        "op_runner.rs:191": 1.0,
+        "tx_writer.rs:1562": 1.0
+       }
+      },
+      "futex_wake": {
+       "每次": 2.0,
+       "來源": {
+        "lane.rs:99": 2.0
+       }
+      },
+      "access": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:242": 1.0
+       }
+      },
+      "write": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 1.0
+       }
+      }
+     }
+    },
+    "rpc-conn": {
+     "自願切換": 9.0,
+     "呼叫": {
+      "send": {
+       "每次": 8.0,
+       "來源": {
+        "framing.rs:219": 8.0
+       }
+      },
+      "poll": {
+       "每次": 8.0,
+       "來源": {
+        "wake.rs:78": 8.0
+       }
+      },
+      "recv": {
+       "每次": 8.0,
+       "來源": {
+        "rpc_transport/posix.rs:57": 8.0
+       }
+      },
+      "sched_yield": {
+       "每次": 4.0,
+       "來源": {
+        "actor.rs:351": 4.0
+       }
+      },
+      "futex_wait": {
+       "每次": 1.0,
+       "來源": {
+        "actor.rs:351": 1.0
+       }
+      },
+      "futex_wake": {
+       "每次": 1.0,
+       "來源": {
+        "lane.rs:109": 1.0
+       }
+      }
+     }
+    },
+    "serialwrap-sess": {
+     "自願切換": 4.438,
+     "呼叫": {
+      "futex_wake": {
+       "每次": 9.44,
+       "來源": {
+        "uart_bridge.rs:599": 5.25,
+        "uart_bridge.rs:601": 1.12,
+        "op_runner.rs:246": 1.0,
+        "session_manager.rs:9024": 1.0,
+        "session_manager.rs:8735": 1.0,
+        "mailbox.rs:904": 0.06
+       }
+      },
+      "futex_wait": {
+       "每次": 4.31,
+       "來源": {
+        "mailbox.rs:904": 4.31
+       }
+      }
+     }
+    },
+    "serialwrap-cons": {
+     "自願切換": 2.25,
+     "呼叫": {
+      "poll": {
+       "每次": 2.25,
+       "來源": {
+        "console_mux/posix.rs:347": 2.25
+       }
+      },
+      "read": {
+       "每次": 2.25,
+       "來源": {
+        "inotify.rs:66": 1.25,
+        "console_mux/posix.rs:68": 1.0
+       }
+      },
+      "send": {
+       "每次": 1.5,
+       "來源": {
+        "console_mux/posix.rs:191": 1.5
+       }
+      },
+      "write": {
+       "每次": 1.5,
+       "來源": {
+        "console_mux/posix.rs:193": 1.5
+       }
+      },
+      "futex_wake": {
+       "每次": 0.25,
+       "來源": {
+        "lane.rs:104": 0.25
+       }
+      }
+     }
+    },
+    "serialwrap-open": {
+     "自願切換": 2.062,
+     "呼叫": {
+      "statx": {
+       "每次": 12.0,
+       "來源": {
+        "wal_fs/posix.rs:158": 4.0,
+        "wal_fs/posix.rs:169": 3.0,
+        "wal_fs/posix.rs:102": 2.0,
+        "wal_fs/posix.rs:97": 2.0,
+        "wal_fs/posix.rs:235": 1.0
+       }
+      },
+      "futex_wake": {
+       "每次": 3.12,
+       "來源": {
+        "lane.rs:99": 1.06,
+        "tx_writer.rs:1203": 1.0,
+        "tx_writer.rs:2178": 1.0,
+        "wal.rs:755": 0.06
+       }
+      },
+      "write": {
+       "每次": 3.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 2.0,
+        "serial/posix.rs:1314": 1.0
+       }
+      },
+      "futex_wait": {
+       "每次": 2.0,
+       "來源": {
+        "tx_writer.rs:1803": 2.0
+       }
+      },
+      "access": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:242": 1.0
+       }
+      }
+     }
+    },
+    "serialwrap-rx-C": {
+     "自願切換": 1.062,
+     "呼叫": {
+      "futex_wake": {
+       "每次": 3.5,
+       "來源": {
+        "uart_bridge.rs:4332": 1.44,
+        "uart_bridge.rs:6181": 1.0,
+        "lane.rs:369": 1.0,
+        "wal.rs:755": 0.06
+       }
+      },
+      "write": {
+       "每次": 3.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 2.0,
+        "console_mux/posix.rs:91": 1.0
+       }
+      },
+      "statx": {
+       "每次": 2.0,
+       "來源": {
+        "wal_fs/posix.rs:169": 2.0
+       }
+      },
+      "read": {
+       "每次": 1.0,
+       "來源": {
+        "serial/posix.rs:1105": 1.0
+       }
+      },
+      "poll": {
+       "每次": 1.0,
+       "來源": {
+        "serial/posix.rs:1084": 1.0
+       }
+      },
+      "futex_wait": {
+       "每次": 0.06,
+       "來源": {
+        "wal.rs:581": 0.06
+       }
+      }
+     }
+    },
+    "device-inotify": {
+     "自願切換": 0.375,
+     "呼叫": {
+      "read": {
+       "每次": 0.44,
+       "來源": {
+        "inotify.rs:53": 0.44
+       }
+      },
+      "poll": {
+       "每次": 0.44,
+       "來源": {
+        "inotify.rs:47": 0.44
+       }
+      }
+     }
+    },
+    "serialwrapd": {
+     "自願切換": 0,
+     "呼叫": {
+      "syscall_other": {
+       "每次": 0.06,
+       "來源": {
+        "signal/posix.rs:49": 0.06
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "撤回做法_echo_命令_連線執行緒每命令呼叫": {
+  "rejected": {
+   "自願切換": 16.75,
+   "呼叫": {
+    "send": {
+     "每次": 8.0,
+     "來源": {
+      "framing.rs:219": 8.0
+     }
+    },
+    "recv": {
+     "每次": 8.0,
+     "來源": {
+      "rpc_transport/posix.rs:76": 8.0
+     }
+    },
+    "sched_yield": {
+     "每次": 4.0,
+     "來源": {
+      "actor.rs:351": 4.0
+     }
+    },
+    "futex_wait": {
+     "每次": 1.06,
+     "來源": {
+      "actor.rs:351": 1.0,
+      "actor.rs:360": 0.06
+     }
+    },
+    "futex_wake": {
+     "每次": 1.06,
+     "來源": {
+      "lane.rs:109": 1.0,
+      "actor.rs:360": 0.06
+     }
+    }
+   }
+  }
+ },
+ "新連線_health.status_每次呼叫": {
+  "v052": {
+   "次數": 3,
+   "執行緒": {
+    "rpc-conn": {
+     "自願切換": 6.0,
+     "呼叫": {
+      "read": {
+       "每次": 2193.0,
+       "來源": {
+        "proc_scan/posix.rs:125": 2127.0,
+        "proc_scan/posix.rs:543": 66.0
+       }
+      },
+      "readlink": {
+       "每次": 1104.67,
+       "來源": {
+        "proc_scan/posix.rs:90": 1104.67
+       }
+      },
+      "statx": {
+       "每次": 589.0,
+       "來源": {
+        "proc_scan/posix.rs:125": 444.0,
+        "proc_holders/posix.rs:74": 114.0,
+        "tty_identity.rs:40": 16.0,
+        "proc_scan/posix.rs:543": 12.0,
+        "wal_fs/posix.rs:138": 1.0,
+        "wal_fs/posix.rs:149": 1.0
+       }
+      },
+      "close": {
+       "每次": 457.0,
+       "來源": {
+        "proc_scan/posix.rs:125": 444.0,
+        "proc_scan/posix.rs:543": 12.0,
+        "framing.rs:354": 1.0
+       }
+      },
+      "open64": {
+       "每次": 456.0,
+       "來源": {
+        "proc_scan/posix.rs:125": 444.0,
+        "proc_scan/posix.rs:543": 12.0
+       }
+      },
+      "recv": {
+       "每次": 8.33,
+       "來源": {
+        "framing.rs:336": 8.33
+       }
+      },
+      "sched_yield": {
+       "每次": 8.0,
+       "來源": {
+        "actor.rs:337": 8.0
+       }
+      },
+      "futex_wake": {
+       "每次": 2.0,
+       "來源": {
+        "session_manager.rs:2373": 2.0
+       }
+      },
+      "futex_wait": {
+       "每次": 2.0,
+       "來源": {
+        "actor.rs:337": 2.0
+       }
+      },
+      "access": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:208": 1.0
+       }
+      },
+      "send": {
+       "每次": 1.0,
+       "來源": {
+        "framing.rs:173": 1.0
+       }
+      }
+     }
+    },
+    "serialwrap-sess": {
+     "自願切換": 60.0,
+     "呼叫": {
+      "sched_yield": {
+       "每次": 260.0,
+       "來源": {
+        "session_manager.rs:7399": 260.0
+       }
+      },
+      "futex_wait": {
+       "每次": 60.0,
+       "來源": {
+        "session_manager.rs:7399": 32.67,
+        "mailbox.rs:777": 27.33
+       }
+      },
+      "futex_wake": {
+       "每次": 6.67,
+       "來源": {
+        "uart_bridge.rs:622": 4.67,
+        "session_manager.rs:6717": 2.0
+       }
+      }
+     }
+    },
+    "serialwrap-deli": {
+     "自願切換": 32.667,
+     "呼叫": {
+      "clock_nanosleep": {
+       "每次": 32.67,
+       "來源": {
+        "custody.rs:1480": 32.67
+       }
+      }
+     }
+    },
+    "rpc-acceptor": {
+     "自願切換": 13.667,
+     "呼叫": {
+      "poll": {
+       "每次": 13.67,
+       "來源": {
+        "listener_posix.rs:144": 13.67
+       }
+      },
+      "setsockopt": {
+       "每次": 2.0,
+       "來源": {
+        "rpc_transport/listener_posix.rs:188": 1.0,
+        "framing.rs:446": 1.0
+       }
+      },
+      "ioctl": {
+       "每次": 1.0,
+       "來源": {
+        "rpc_transport/listener_posix.rs:186": 1.0
+       }
+      },
+      "accept4": {
+       "每次": 1.0,
+       "來源": {
+        "rpc_transport/listener_posix.rs:184": 1.0
+       }
+      }
+     }
+    },
+    "serialwrap-reap": {
+     "自願切換": 13.0,
+     "呼叫": {
+      "futex_wait": {
+       "每次": 13.33,
+       "來源": {
+        "custody.rs:1317": 13.33
+       }
+      }
+     }
+    },
+    "event-matcher": {
+     "自願切換": 6.333,
+     "呼叫": {
+      "futex_wait": {
+       "每次": 6.67,
+       "來源": {
+        "matcher.rs:282": 6.67
+       }
+      }
+     }
+    },
+    "serialwrap-rx-C": {
+     "自願切換": 6.0,
+     "呼叫": {
+      "poll": {
+       "每次": 6.0,
+       "來源": {
+        "serial/posix.rs:1084": 6.0
+       }
+      },
+      "futex_wake": {
+       "每次": 6.0,
+       "來源": {
+        "uart_bridge.rs:5582": 6.0
+       }
+      }
+     }
+    },
+    "serialwrap-cons": {
+     "自願切換": 6.0,
+     "呼叫": {
+      "poll": {
+       "每次": 6.0,
+       "來源": {
+        "console_mux/posix.rs:330": 6.0
+       }
+      }
+     }
+    },
+    "serialwrap-ttyM": {
+     "自願切換": 2.0,
+     "呼叫": {
+      "poll": {
+       "每次": 2.0,
+       "來源": {
+        "console_pty/posix.rs:276": 2.0
+       }
+      }
+     }
+    },
+    "serialwrap-devi": {
+     "自願切換": 0.333,
+     "呼叫": {
+      "statx": {
+       "每次": 0.67,
+       "來源": {
+        "device_source/posix.rs:17": 0.67
+       }
+      },
+      "futex_wake": {
+       "每次": 0.33,
+       "來源": {
+        "device_watcher.rs:187": 0.33
+       }
+      },
+      "futex_wait": {
+       "每次": 0.33,
+       "來源": {
+        "traits.rs:491": 0.33
+       }
+      }
+     }
+    },
+    "serialwrapd": {
+     "自願切換": 0,
+     "呼叫": {
+      "syscall_other": {
+       "每次": 0.33,
+       "來源": {
+        "signal/posix.rs:49": 0.33
+       }
+      }
+     }
+    }
+   }
+  },
+  "start": {
+   "次數": 3,
+   "執行緒": {
+    "rpc-conn": {
+     "自願切換": 0,
+     "呼叫": {
+      "read": {
+       "每次": 735.0,
+       "來源": {
+        "proc_scan/posix.rs:169": 712.0,
+        "proc_scan/posix.rs:611": 22.0,
+        "inotify.rs:66": 1.0
+       }
+      },
+      "statx": {
+       "每次": 223.0,
+       "來源": {
+        "proc_scan/posix.rs:169": 149.0,
+        "proc_holders/posix.rs:74": 67.0,
+        "proc_scan/posix.rs:611": 4.0,
+        "wal_fs/posix.rs:235": 1.0,
+        "wal_fs/posix.rs:158": 1.0,
+        "wal_fs/posix.rs:169": 1.0
+       }
+      },
+      "close": {
+       "每次": 154.0,
+       "來源": {
+        "proc_scan/posix.rs:169": 149.0,
+        "proc_scan/posix.rs:611": 4.0,
+        "framing.rs:461": 1.0
+       }
+      },
+      "open64": {
+       "每次": 153.0,
+       "來源": {
+        "proc_scan/posix.rs:169": 149.0,
+        "proc_scan/posix.rs:611": 4.0
+       }
+      },
+      "futex_wake": {
+       "每次": 3.0,
+       "來源": {
+        "lane.rs:104": 2.0,
+        "framing.rs:621": 1.0
+       }
+      },
+      "recv": {
+       "每次": 2.0,
+       "來源": {
+        "rpc_transport/posix.rs:57": 2.0
+       }
+      },
+      "getsockopt": {
+       "每次": 2.0,
+       "來源": {
+        "rpc_transport/posix.rs:37": 2.0
+       }
+      },
+      "poll": {
+       "每次": 2.0,
+       "來源": {
+        "wake.rs:78": 2.0
+       }
+      },
+      "access": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:242": 1.0
+       }
+      },
+      "write": {
+       "每次": 1.0,
+       "來源": {
+        "console_mux/posix.rs:91": 1.0
+       }
+      },
+      "send": {
+       "每次": 1.0,
+       "來源": {
+        "framing.rs:219": 1.0
+       }
+      },
+      "futex_wait": {
+       "每次": 1.0,
+       "來源": {
+        "session_manager.rs:10069": 1.0
+       }
+      }
+     }
+    },
+    "serialwrap-sess": {
+     "自願切換": 4.0,
+     "呼叫": {
+      "futex_wake": {
+       "每次": 5.0,
+       "來源": {
+        "uart_bridge.rs:599": 4.0,
+        "session_manager.rs:8735": 1.0
+       }
+      },
+      "futex_wait": {
+       "每次": 2.0,
+       "來源": {
+        "mailbox.rs:904": 2.0
+       }
+      }
+     }
+    },
+    "rpc-acceptor": {
+     "自願切換": 2.333,
+     "呼叫": {
+      "poll": {
+       "每次": 3.0,
+       "來源": {
+        "wake.rs:78": 2.0,
+        "listener_posix.rs:146": 1.0
+       }
+      },
+      "setsockopt": {
+       "每次": 2.0,
+       "來源": {
+        "rpc_transport/listener_posix.rs:201": 1.0,
+        "framing.rs:596": 1.0
+       }
+      },
+      "ioctl": {
+       "每次": 1.0,
+       "來源": {
+        "rpc_transport/listener_posix.rs:199": 1.0
+       }
+      },
+      "accept4": {
+       "每次": 1.0,
+       "來源": {
+        "rpc_transport/listener_posix.rs:197": 1.0
+       }
+      },
+      "close": {
+       "每次": 1.0,
+       "來源": {
+        "console_mux/posix.rs:105": 1.0
+       }
+      },
+      "read": {
+       "每次": 1.0,
+       "來源": {
+        "console_mux/posix.rs:68": 1.0
+       }
+      }
+     }
+    },
+    "device-inotify": {
+     "自願切換": 0,
+     "呼叫": {
+      "poll": {
+       "每次": 0.33,
+       "來源": {
+        "inotify.rs:47": 0.33
+       }
+      },
+      "read": {
+       "每次": 0.33,
+       "來源": {
+        "inotify.rs:53": 0.33
+       }
+      }
+     }
+    },
+    "serialwrapd": {
+     "自願切換": 0,
+     "呼叫": {
+      "syscall_other": {
+       "每次": 0.33,
+       "來源": {
+        "signal/posix.rs:49": 0.33
+       }
+      }
+     }
+    }
+   }
+  },
+  "cand": {
+   "次數": 3,
+   "執行緒": {
+    "rpc-conn": {
+     "自願切換": 0,
+     "呼叫": {
+      "read": {
+       "每次": 706.67,
+       "來源": {
+        "proc_scan/posix.rs:169": 683.67,
+        "proc_scan/posix.rs:611": 22.0,
+        "inotify.rs:66": 1.0
+       }
+      },
+      "statx": {
+       "每次": 218.33,
+       "來源": {
+        "proc_scan/posix.rs:169": 144.33,
+        "proc_holders/posix.rs:74": 67.0,
+        "proc_scan/posix.rs:611": 4.0,
+        "wal_fs/posix.rs:158": 1.0,
+        "wal_fs/posix.rs:169": 1.0,
+        "wal_fs/posix.rs:235": 1.0
+       }
+      },
+      "close": {
+       "每次": 149.33,
+       "來源": {
+        "proc_scan/posix.rs:169": 144.33,
+        "proc_scan/posix.rs:611": 4.0,
+        "framing.rs:461": 1.0
+       }
+      },
+      "open64": {
+       "每次": 148.33,
+       "來源": {
+        "proc_scan/posix.rs:169": 144.33,
+        "proc_scan/posix.rs:611": 4.0
+       }
+      },
+      "futex_wake": {
+       "每次": 3.0,
+       "來源": {
+        "lane.rs:104": 2.0,
+        "framing.rs:621": 1.0
+       }
+      },
+      "poll": {
+       "每次": 2.0,
+       "來源": {
+        "wake.rs:78": 2.0
+       }
+      },
+      "recv": {
+       "每次": 2.0,
+       "來源": {
+        "rpc_transport/posix.rs:57": 2.0
+       }
+      },
+      "futex_wait": {
+       "每次": 1.33,
+       "來源": {
+        "session_manager.rs:10069": 1.33
+       }
+      },
+      "write": {
+       "每次": 1.0,
+       "來源": {
+        "console_mux/posix.rs:91": 1.0
+       }
+      },
+      "send": {
+       "每次": 1.0,
+       "來源": {
+        "framing.rs:219": 1.0
+       }
+      },
+      "access": {
+       "每次": 1.0,
+       "來源": {
+        "wal_fs/posix.rs:242": 1.0
+       }
+      }
+     }
+    },
+    "serialwrap-sess": {
+     "自願切換": 3.0,
+     "呼叫": {
+      "futex_wake": {
+       "每次": 5.33,
+       "來源": {
+        "uart_bridge.rs:599": 4.0,
+        "session_manager.rs:8735": 1.33
+       }
+      },
+      "futex_wait": {
+       "每次": 2.0,
+       "來源": {
+        "mailbox.rs:904": 2.0
+       }
+      }
+     }
+    },
+    "rpc-acceptor": {
+     "自願切換": 2.667,
+     "呼叫": {
+      "poll": {
+       "每次": 2.0,
+       "來源": {
+        "wake.rs:78": 2.0
+       }
+      },
+      "setsockopt": {
+       "每次": 2.0,
+       "來源": {
+        "rpc_transport/posix.rs:30": 1.0,
+        "listener_posix.rs:235": 1.0
+       }
+      },
+      "close": {
+       "每次": 1.0,
+       "來源": {
+        "console_mux/posix.rs:105": 1.0
+       }
+      },
+      "accept4": {
+       "每次": 1.0,
+       "來源": {
+        "rpc_transport/listener_posix.rs:254": 1.0
+       }
+      },
+      "read": {
+       "每次": 1.0,
+       "來源": {
+        "console_mux/posix.rs:68": 1.0
+       }
+      },
+      "ioctl": {
+       "每次": 1.0,
+       "來源": {
+        "listener_posix.rs:234": 1.0
+       }
+      }
+     }
+    },
+    "device-inotify": {
+     "自願切換": 0,
+     "呼叫": {
+      "read": {
+       "每次": 0.67,
+       "來源": {
+        "inotify.rs:53": 0.67
+       }
+      },
+      "poll": {
+       "每次": 0.67,
+       "來源": {
+        "inotify.rs:47": 0.67
+       }
+      }
+     }
+    },
+    "serialwrapd": {
+     "自願切換": 0,
+     "呼叫": {
+      "syscall_other": {
+       "每次": 0.33,
+       "來源": {
+        "signal/posix.rs:49": 0.33
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "整批接收_5秒_每次呼叫": {
+  "v052": {
+   "次數": 1,
+   "執行緒": {
+    "serialwrap-cons": {
+     "自願切換": 1286.0,
+     "呼叫": {
+      "readlink": {
+       "每次": 2728.0,
+       "來源": {
+        "proc_scan/posix.rs:90": 2728.0
+       }
+      },
+      "poll": {
+       "每次": 1287.0,
+       "來源": {
+        "console_mux/posix.rs:330": 1287.0
+       }
+      },
+      "send": {
+       "每次": 1258.0,
+       "來源": {
+        "console_mux/posix.rs:191": 1258.0
+       }
+      },
+      "write": {
+       "每次": 1258.0,
+       "來源": {
+        "console_mux/posix.rs:193": 1258.0
+       }
+      },
+      "read": {
+       "每次": 1253.0,
+       "來源": {
+        "console_mux/posix.rs:68": 1253.0
+       }
+      },
+      "statx": {
+       "每次": 24.0,
+       "來源": {
+        "tty_identity.rs:40": 24.0
+       }
+      },
+      "futex_wake": {
+       "每次": 4.0,
+       "來源": {
+        "hub.rs:1146": 4.0
+       }
+      }
+     }
+    },
+    "serialwrap-sess": {
+     "自願切換": 1704.0,
+     "呼叫": {
+      "sched_yield": {
+       "每次": 2384.0,
+       "來源": {
+        "session_manager.rs:7399": 2384.0
+       }
+      },
+      "futex_wait": {
+       "每次": 1704.0,
+       "來源": {
+        "mailbox.rs:777": 1403.0,
+        "session_manager.rs:7399": 301.0
+       }
+      },
+      "futex_wake": {
+       "每次": 1273.0,
+       "來源": {
+        "uart_bridge.rs:622": 1269.0,
+        "mailbox.rs:777": 4.0
+       }
+      }
+     }
+    },
+    "serialwrap-rx-C": {
+     "自願切換": 1286.0,
+     "呼叫": {
+      "statx": {
+       "每次": 8100.0,
+       "來源": {
+        "wal_fs/posix.rs:149": 3759.0,
+        "wal_fs/posix.rs:138": 2700.0,
+        "wal_fs/posix.rs:201": 1253.0,
+        "wal_fs/posix.rs:97": 194.0,
+        "wal_fs/posix.rs:102": 194.0
+       }
+      },
+      "futex_wake": {
+       "每次": 6302.0,
+       "來源": {
+        "uart_bridge.rs:3834": 3759.0,
+        "uart_bridge.rs:5582": 1286.0,
+        "uart_bridge.rs:7717": 1257.0
+       }
+      },
+      "write": {
+       "每次": 3759.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 2506.0,
+        "console_mux/posix.rs:91": 1253.0
+       }
+      },
+      "poll": {
+       "每次": 1286.0,
+       "來源": {
+        "serial/posix.rs:1084": 1286.0
+       }
+      },
+      "read": {
+       "每次": 1253.0,
+       "來源": {
+        "serial/posix.rs:1105": 1253.0
+       }
+      },
+      "access": {
+       "每次": 1253.0,
+       "來源": {
+        "wal_fs/posix.rs:208": 1253.0
+       }
+      }
+     }
+    },
+    "serialwrap-deli": {
+     "自願切換": 299.0,
+     "呼叫": {
+      "clock_nanosleep": {
+       "每次": 300.0,
+       "來源": {
+        "custody.rs:1480": 300.0
+       }
+      }
+     }
+    },
+    "rpc-acceptor": {
+     "自願切換": 122.0,
+     "呼叫": {
+      "poll": {
+       "每次": 122.0,
+       "來源": {
+        "listener_posix.rs:144": 122.0
+       }
+      }
+     }
+    },
+    "serialwrap-reap": {
+     "自願切換": 120.0,
+     "呼叫": {
+      "futex_wait": {
+       "每次": 121.0,
+       "來源": {
+        "custody.rs:1317": 121.0
+       }
+      }
+     }
+    },
+    "event-matcher": {
+     "自願切換": 60.0,
+     "呼叫": {
+      "futex_wait": {
+       "每次": 61.0,
+       "來源": {
+        "matcher.rs:282": 61.0
+       }
+      }
+     }
+    },
+    "rpc-conn": {
+     "自願切換": 57.0,
+     "呼叫": {
+      "recv": {
+       "每次": 57.0,
+       "來源": {
+        "framing.rs:336": 57.0
+       }
+      }
+     }
+    },
+    "serialwrap-ttyM": {
+     "自願切換": 20.0,
+     "呼叫": {
+      "poll": {
+       "每次": 20.0,
+       "來源": {
+        "console_pty/posix.rs:276": 20.0
+       }
+      }
+     }
+    },
+    "serialwrap-devi": {
+     "自願切換": 6.0,
+     "呼叫": {
+      "statx": {
+       "每次": 12.0,
+       "來源": {
+        "device_source/posix.rs:17": 12.0
+       }
+      },
+      "futex_wait": {
+       "每次": 6.0,
+       "來源": {
+        "traits.rs:491": 6.0
+       }
+      },
+      "futex_wake": {
+       "每次": 6.0,
+       "來源": {
+        "device_watcher.rs:187": 6.0
+       }
+      }
+     }
+    },
+    "serialwrapd": {
+     "自願切換": 0,
+     "呼叫": {
+      "syscall_other": {
+       "每次": 1.0,
+       "來源": {
+        "signal/posix.rs:49": 1.0
+       }
+      }
+     }
+    }
+   }
+  },
+  "start": {
+   "次數": 1,
+   "執行緒": {
+    "serialwrap-sess": {
+     "自願切換": 1261.0,
+     "呼叫": {
+      "futex_wake": {
+       "每次": 2514.0,
+       "來源": {
+        "uart_bridge.rs:599": 2510.0,
+        "mailbox.rs:904": 4.0
+       }
+      },
+      "futex_wait": {
+       "每次": 1261.0,
+       "來源": {
+        "mailbox.rs:904": 1261.0
+       }
+      }
+     }
+    },
+    "serialwrap-rx-C": {
+     "自願切換": 1253.0,
+     "呼叫": {
+      "statx": {
+       "每次": 3476.0,
+       "來源": {
+        "wal_fs/posix.rs:169": 2603.0,
+        "wal_fs/posix.rs:158": 388.0,
+        "wal_fs/posix.rs:102": 194.0,
+        "wal_fs/posix.rs:97": 194.0,
+        "wal_fs/posix.rs:235": 97.0
+       }
+      },
+      "futex_wake": {
+       "每次": 2510.0,
+       "來源": {
+        "lane.rs:369": 1257.0,
+        "uart_bridge.rs:6181": 1253.0
+       }
+      },
+      "write": {
+       "每次": 2507.0,
+       "來源": {
+        "wal_fs/posix.rs:69": 2506.0,
+        "console_mux/posix.rs:91": 1.0
+       }
+      },
+      "poll": {
+       "每次": 1253.0,
+       "來源": {
+        "serial/posix.rs:1084": 1253.0
+       }
+      },
+      "read": {
+       "每次": 1253.0,
+       "來源": {
+        "serial/posix.rs:1105": 1253.0
+       }
+      },
+      "access": {
+       "每次": 97.0,
+       "來源": {
+        "wal_fs/posix.rs:242": 97.0
+       }
+      }
+     }
+    },
+    "serialwrap-cons": {
+     "自願切換": 107.0,
+     "呼叫": {
+      "write": {
+       "每次": 515.0,
+       "來源": {
+        "console_mux/posix.rs:193": 515.0
+       }
+      },
+      "send": {
+       "每次": 515.0,
+       "來源": {
+        "console_mux/posix.rs:191": 515.0
+       }
+      },
+      "poll": {
+       "每次": 107.0,
+       "來源": {
+        "console_mux/posix.rs:347": 107.0
+       }
+      },
+      "read": {
+       "每次": 107.0,
+       "來源": {
+        "inotify.rs:66": 106.0,
+        "console_mux/posix.rs:68": 1.0
+       }
+      },
+      "futex_wake": {
+       "每次": 4.0,
+       "來源": {
+        "lane.rs:104": 4.0
+       }
+      }
+     }
+    },
+    "device-inotify": {
+     "自願切換": 0,
+     "呼叫": {
+      "poll": {
+       "每次": 2.0,
+       "來源": {
+        "inotify.rs:47": 2.0
+       }
+      },
+      "read": {
+       "每次": 2.0,
+       "來源": {
+        "inotify.rs:53": 2.0
+       }
+      }
+     }
+    },
+    "serialwrapd": {
+     "自願切換": 0,
+     "呼叫": {
+      "syscall_other": {
+       "每次": 1.0,
+       "來源": {
+        "signal/posix.rs:49": 1.0
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ "16KB_命令_每命令系統呼叫": {
+  "v052": {
+   "n": 20,
+   "load": [3.00341796875, 2.693359375, 2.8046875],
+   "syscalls": {
+    "futex": 76.6,
+    "sendto": 58.65,
+    "recvfrom": 54.65,
+    "sched_yield": 43.45,
+    "statx": 42.5,
+    "write": 20.05,
+    "poll": 10.05,
+    "read": 8.0,
+    "access": 6.0,
+    "clock_nanosleep": 4.05,
+    "mprotect": 3.35,
+    "madvise": 2.0,
+    "readlink": 0.7,
+    "getdents64": 0.4,
+    "close": 0.2,
+    "fstat": 0.2,
+    "openat": 0.2
+   },
+   "minflt": 327.05
+  },
+  "start": {
+   "n": 20,
+   "load": [2.48486328125, 2.59326171875, 2.77001953125],
+   "syscalls": {
+    "futex": 86.65,
+    "poll": 54.0,
+    "sendto": 49.9,
+    "sched_yield": 48.85,
+    "getsockopt": 48.25,
+    "recvfrom": 48.2,
+    "statx": 26.3,
+    "write": 14.95,
+    "brk": 12.7,
+    "read": 5.65,
+    "mprotect": 3.95,
+    "access": 2.0,
+    "close": 1.65,
+    "mmap": 1.65,
+    "munmap": 1.65,
+    "openat": 1.65,
+    "fchmod": 1.0,
+    "mremap": 0.85,
+    "fstat": 0.65,
+    "pread64": 0.65
+   },
+   "minflt": 45.1
+  },
+  "cand": {
+   "n": 20,
+   "load": [2.28564453125, 2.5498046875, 2.7548828125],
+   "syscalls": {
+    "futex": 95.15,
+    "poll": 53.4,
+    "sched_yield": 49.55,
+    "sendto": 49.25,
+    "recvfrom": 47.6,
+    "statx": 26.2,
+    "write": 14.85,
+    "brk": 12.55,
+    "read": 5.75,
+    "mprotect": 3.95,
+    "access": 2.0,
+    "mmap": 1.5,
+    "munmap": 1.45,
+    "close": 1.35,
+    "openat": 1.35,
+    "fchmod": 1.0,
+    "mremap": 0.65,
+    "fstat": 0.35,
+    "pread64": 0.35
+   },
+   "minflt": 43.6
+  }
+ },
+ "連線_一問一答": {
+  "含撤回做法_間隔1ms": {
+   "間隔_us": 1000.0,
+   "每輪筆數": 1000,
+   "負載": [8.16943359375, 5.080078125, 3.4677734375],
+   "各輪 [CPU us／筆, 自願切換／筆, 往返 p50 us]": {
+    "v052": [
+     [54.88, 1.99, 138.32],
+     [55.67, 1.99, 139.93],
+     [53.23, 1.99, 136.19],
+     [59.36, 1.99, 151.27],
+     [66.22, 1.98, 163.85]
+    ],
+    "start": [
+     [68.09, 1.0, 132.18],
+     [55.64, 1.0, 127.54],
+     [52.6, 1.0, 126.12],
+     [52.09, 1.0, 121.58],
+     [52.87, 1.0, 121.69]
+    ],
+    "rejected": [
+     [61.3, 1.98, 144.96],
+     [57.79, 1.99, 145.62],
+     [58.15, 1.99, 142.43],
+     [58.67, 1.97, 141.98],
+     [55.13, 1.99, 125.49]
+    ]
+   }
+  },
+  "含撤回做法_間隔10ms": {
+   "間隔_us": 10000.0,
+   "每輪筆數": 200,
+   "負載": [5.5205078125, 4.79296875, 3.4326171875],
+   "各輪 [CPU us／筆, 自願切換／筆, 往返 p50 us]": {
+    "v052": [
+     [68.94, 1.93, 163.17],
+     [64.78, 2.0, 155.52],
+     [64.65, 2.0, 146.03],
+     [64.85, 1.98, 147.5],
+     [64.18, 1.99, 147.66]
+    ],
+    "start": [
+     [60.5, 1.0, 147.99],
+     [55.47, 1.0, 136.1],
+     [65.74, 1.0, 148.19],
+     [63.89, 1.0, 145.25],
+     [67.85, 1.0, 151.68]
+    ],
+    "rejected": [
+     [85.79, 2.0, 209.21],
+     [85.45, 1.99, 187.5],
+     [68.73, 1.99, 154.9],
+     [68.42, 2.0, 155.77],
+     [89.81, 2.0, 201.22]
+    ]
+   }
+  },
+  "交付版_間隔1ms": {
+   "間隔_us": 1000.0,
+   "每輪筆數": 1000,
+   "負載": [3.0908203125, 2.705078125, 2.80908203125],
+   "各輪 [CPU us／筆, 自願切換／筆, 往返 p50 us]": {
+    "v052": [
+     [45.87, 2.0, 110.04],
+     [47.8, 1.99, 116.81],
+     [47.87, 2.0, 113.66],
+     [46.92, 2.0, 113.47],
+     [44.89, 2.0, 110.63]
+    ],
+    "start": [
+     [56.65, 1.0, 122.14],
+     [48.47, 1.0, 108.19],
+     [45.78, 1.0, 98.0],
+     [48.19, 1.0, 104.17],
+     [47.55, 1.0, 104.45]
+    ],
+    "cand": [
+     [45.57, 1.0, 102.71],
+     [52.89, 1.0, 120.66],
+     [46.33, 1.0, 101.21],
+     [44.81, 1.0, 98.82],
+     [45.12, 1.0, 100.03]
+    ]
+   }
+  }
+ },
+ "等待方式比較_C程式": {
+  "有回覆": [
+   {
+    "socket": "UNIX",
+    "等待": "getsockopt+poll+recv",
+    "cpu_us": 33.08,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 60.7
+   },
+   {
+    "socket": "UNIX",
+    "等待": "poll+recv",
+    "cpu_us": 31.88,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 60.8
+   },
+   {
+    "socket": "UNIX",
+    "等待": "recv",
+    "cpu_us": 35.38,
+    "自願切換": 2.0,
+    "客戶端 p50 us": 74.1
+   },
+   {
+    "socket": "UNIX",
+    "等待": "epoll_wait+recv",
+    "cpu_us": 31.92,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 61.1
+   },
+   {
+    "socket": "TCP",
+    "等待": "getsockopt+poll+recv",
+    "cpu_us": 43.97,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 82.9
+   },
+   {
+    "socket": "TCP",
+    "等待": "poll+recv",
+    "cpu_us": 42.99,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 82.8
+   },
+   {
+    "socket": "TCP",
+    "等待": "recv",
+    "cpu_us": 41.21,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 81.3
+   },
+   {
+    "socket": "TCP",
+    "等待": "epoll_wait+recv",
+    "cpu_us": 42.51,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 82.9
+   }
+  ],
+  "只收不回覆": [
+   {
+    "socket": "UNIX",
+    "等待": "getsockopt+poll+recv",
+    "cpu_us": 13.2,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 18.4
+   },
+   {
+    "socket": "UNIX",
+    "等待": "poll+recv",
+    "cpu_us": 12.36,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 18.5
+   },
+   {
+    "socket": "UNIX",
+    "等待": "recv",
+    "cpu_us": 11.07,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 18.5
+   },
+   {
+    "socket": "UNIX",
+    "等待": "epoll_wait+recv",
+    "cpu_us": 12.47,
+    "自願切換": 1.0,
+    "客戶端 p50 us": 18.6
+   }
+  ]
+ },
+ "mixed_組成_ms每分": {
+  "v052": {
+   "idle": 388.9706,
+   "cmd×6": 14.147737906666658,
+   "list×1": 4.7934202783333335,
+   "status×1": 11.284639327777782,
+   "flood×0.2": 184.9387903,
+   "合計": 604.1351878127778
+  },
+  "start": {
+   "idle": 10.9156,
+   "cmd×6": 10.960657573333332,
+   "list×1": 0.5722919066666667,
+   "status×1": 4.9612753666666665,
+   "flood×0.2": 124.81742945333333,
+   "合計": 152.2272543
+  }
+ },
+ "mixed_main": [
+  {
+   "標籤": "start",
+   "負載": [
+    [3.11181640625, 3.13232421875, 3.48828125],
+    [1.44384765625, 2.76904296875, 3.27783203125]
+   ],
+   "cpu_ms_per_min": 157.16552286201286,
+   "每執行緒 [CPU ms, 自願切換, 缺頁]／分": {
+    "serialwrap-rx-C": [82.22, 1008.15, 10.0],
+    "serialwrap-sess": [41.55, 1087.94, 24.8],
+    "serialwrap-cons": [13.25, 133.19, 82.0],
+    "rpc-conn": [6.51, 73.6, 5.2],
+    "serialwrap-op-C": [6.24, 150.19, 8.2],
+    "serialwrap-open": [1.72, 12.2, 0.0],
+    "serialwrap-devi": [0.7, 5.0, 0.8],
+    "device-inotify": [0.28, 16.6, 0.0],
+    "serialwrap-deli": [0.19, 2.0, 0.2],
+    "rpc-acceptor": [0.12, 2.4, 0.2],
+    "daemon-log": [0.1, 2.0, 0.0],
+    "daemon-stderr": [0.08, 2.0, 0.0],
+    "serialwrap-reap": [0.08, 2.0, 0.0],
+    "serialwrap-ttyM": [0.06, 2.0, 0.0],
+    "event-matcher": [0.04, 2.0, 0.0],
+    "serialwrap-op-s": [0.04, 0.4, 1.8],
+    "serialwrapd": [0.0, 0.0, 0.0],
+    "serialwrap-sigw": [0.0, 0.0, 0.0],
+    "serialwrap-stat": [0.0, 0.0, 0.0]
+   },
+   "秒數": 300.015464342
+  },
+  {
+   "標籤": "v052",
+   "負載": [
+    [1.0390625, 2.0654296875, 2.91943359375],
+    [0.634765625, 1.46142578125, 2.44873046875]
+   ],
+   "cpu_ms_per_min": 652.2319599423602,
+   "每執行緒 [CPU ms, 自願切換, 缺頁]／分": {
+    "serialwrap-cons": [177.38, 1590.98, 7.2],
+    "serialwrap-sess": [176.77, 6393.3, 70.39],
+    "serialwrap-rx-C": [133.74, 1581.58, 12.0],
+    "serialwrap-deli": [48.03, 2985.18, 0.0],
+    "serialwrap-reap": [26.22, 1197.43, 0.0],
+    "rpc-acceptor": [24.48, 1217.43, 0.0],
+    "rpc-conn": [22.99, 705.3, 7.6],
+    "event-matcher": [10.98, 599.32, 0.0],
+    "serialwrap-devi": [7.72, 59.79, 0.4],
+    "serialwrap-op-C": [6.49, 106.19, 74.99],
+    "serialwrap-ttyM": [4.86, 198.97, 0.0],
+    "serialwrap-open": [1.18, 12.0, 1.2],
+    "serialwrap-op-s": [0.05, 0.4, 0.2],
+    "serialwrapd": [0.0, 0.0, 0.0],
+    "serialwrap-sigw": [0.0, 0.0, 0.0],
+    "serialwrap-stat": [0.0, 0.0, 0.0],
+    "event-dispatch-": [0.0, 0.0, 0.0]
+   },
+   "秒數": 300.042171833
+  },
+  {
+   "標籤": "start",
+   "負載": [
+    [7.99560546875, 4.5068359375, 3.42724609375],
+    [6.21142578125, 4.68505859375, 3.74560546875]
+   ],
+   "cpu_ms_per_min": 165.56093532299522,
+   "每執行緒 [CPU ms, 自願切換, 缺頁]／分": {
+    "serialwrap-rx-C": [87.05, 1007.72, 12.4],
+    "serialwrap-sess": [44.6, 1086.71, 24.6],
+    "serialwrap-cons": [12.91, 133.39, 76.39],
+    "serialwrap-op-C": [6.29, 149.59, 6.8],
+    "rpc-conn": [6.09, 72.59, 5.0],
+    "serialwrap-open": [1.76, 12.0, 0.0],
+    "serialwrap-devi": [0.73, 5.8, 4.4],
+    "device-inotify": [0.72, 38.4, 0.0],
+    "rpc-acceptor": [0.24, 2.4, 0.2],
+    "serialwrap-deli": [0.18, 2.0, 0.2],
+    "serialwrap-reap": [0.08, 2.0, 0.0],
+    "daemon-log": [0.07, 2.0, 0.0],
+    "daemon-stderr": [0.06, 2.0, 0.0],
+    "serialwrap-ttyM": [0.06, 2.0, 0.0],
+    "event-matcher": [0.04, 2.0, 0.0],
+    "serialwrap-op-s": [0.03, 0.4, 1.0],
+    "serialwrapd": [0.0, 0.0, 0.0],
+    "serialwrap-sigw": [0.0, 0.0, 0.0],
+    "serialwrap-stat": [0.0, 0.0, 0.0]
+   },
+   "秒數": 300.024757429
+  },
+  {
+   "標籤": "cand",
+   "負載": [
+    [5.20654296875, 4.57421875, 3.7373046875],
+    [1.349609375, 2.35791015625, 2.970703125]
+   ],
+   "cpu_ms_per_min": 160.09101147503767,
+   "每執行緒 [CPU ms, 自願切換, 缺頁]／分": {
+    "serialwrap-rx-C": [83.84, 1007.76, 15.2],
+    "serialwrap-sess": [43.04, 1088.16, 23.6],
+    "serialwrap-cons": [12.65, 133.4, 77.2],
+    "serialwrap-op-C": [6.5, 154.79, 6.8],
+    "rpc-conn": [5.97, 75.2, 4.4],
+    "serialwrap-open": [1.76, 12.0, 0.2],
+    "serialwrap-devi": [0.75, 5.8, 5.4],
+    "device-inotify": [0.58, 32.0, 0.0],
+    "serialwrap-deli": [0.17, 2.0, 0.2],
+    "rpc-acceptor": [0.13, 2.8, 0.2],
+    "daemon-log": [0.13, 2.0, 0.0],
+    "daemon-stderr": [0.11, 2.0, 0.0],
+    "serialwrap-reap": [0.08, 2.0, 0.0],
+    "serialwrap-ttyM": [0.06, 2.0, 0.0],
+    "event-matcher": [0.05, 2.0, 0.0],
+    "serialwrap-op-s": [0.03, 0.4, 1.0],
+    "serialwrapd": [0.0, 0.0, 0.0],
+    "serialwrap-sigw": [0.0, 0.0, 0.0],
+    "serialwrap-stat": [0.0, 0.0, 0.0]
+   },
+   "秒數": 300.010856309
+  }
+ ],
+ "單次參考": [
+  {
+   "情境": "memory_idle0",
+   "標籤": "start",
+   "負載": 7.39990234375,
+   "值": {
+    "memory.rss_kb.idle0": 6420.0,
+    "memory.anon_kb.idle0": 700.0
+   }
+  },
+  {
+   "情境": "memory_idle0",
+   "標籤": "cand",
+   "負載": 6.88720703125,
+   "值": {
+    "memory.rss_kb.idle0": 6416.0,
+    "memory.anon_kb.idle0": 712.0
+   }
+  },
+  {
+   "情境": "memory_ready1",
+   "標籤": "start",
+   "負載": 6.41552734375,
+   "值": {
+    "memory.rss_kb.ready1": 7280.0,
+    "memory.anon_kb.ready1": 1212.0
+   }
+  },
+  {
+   "情境": "memory_ready1",
+   "標籤": "cand",
+   "負載": 5.9013671875,
+   "值": {
+    "memory.rss_kb.ready1": 7280.0,
+    "memory.anon_kb.ready1": 1224.0
+   }
+  },
+  {
+   "情境": "memory_ready4",
+   "標籤": "start",
+   "負載": 5.07373046875,
+   "值": {
+    "memory.rss_kb.ready4": 8180.0,
+    "memory.anon_kb.ready4": 2236.0
+   }
+  },
+  {
+   "情境": "memory_ready4",
+   "標籤": "cand",
+   "負載": 4.373046875,
+   "值": {
+    "memory.rss_kb.ready4": 8240.0,
+    "memory.anon_kb.ready4": 2180.0
+   }
+  },
+  {
+   "情境": "memory_ready8",
+   "標籤": "start",
+   "負載": 3.7802734375,
+   "值": {
+    "memory.rss_kb.ready8": 9648.0,
+    "memory.anon_kb.ready8": 3572.0
+   }
+  },
+  {
+   "情境": "memory_ready8",
+   "標籤": "cand",
+   "負載": 3.51953125,
+   "值": {
+    "memory.rss_kb.ready8": 9600.0,
+    "memory.anon_kb.ready8": 3536.0
+   }
+  },
+  {
+   "情境": "command_latency",
+   "標籤": "start",
+   "負載": 2.23046875,
+   "值": {
+    "command.extra_latency_ms": 0.6351014444444445,
+    "command.total_p50_ms": 56.82182
+   }
+  },
+  {
+   "情境": "command_latency",
+   "標籤": "cand",
+   "負載": 2.041015625,
+   "值": {
+    "command.extra_latency_ms": 0.6782714444444409,
+    "command.total_p50_ms": 56.945821
+   }
+  },
+  {
+   "情境": "command_echo",
+   "標籤": "start",
+   "負載": 1.95751953125,
+   "值": {
+    "guard.console_echo_ms": 0.572692
+   }
+  },
+  {
+   "情境": "command_echo",
+   "標籤": "cand",
+   "負載": 1.88037109375,
+   "值": {
+    "guard.console_echo_ms": 0.63798
+   }
+  }
+ ],
+ "背景擷取_匿名KiB": {
+  "未掛探針": [
+   {
+    "標籤": "cand",
+    "anon": 2980,
+    "groups": {
+     "file_private": 164,
+     "other": 620,
+     "main_heap": 1028,
+     "arena": 624,
+     "pthread_stack": 468,
+     "main_stack": 76
+    }
+   },
+   {
+    "標籤": "start",
+    "anon": 2680,
+    "groups": {
+     "file_private": 164,
+     "other": 684,
+     "main_heap": 472,
+     "pthread_stack": 452,
+     "arena": 836,
+     "main_stack": 72
+    }
+   },
+   {
+    "標籤": "start",
+    "anon": 2676,
+    "groups": {
+     "file_private": 164,
+     "other": 684,
+     "main_heap": 444,
+     "pthread_stack": 460,
+     "arena": 852,
+     "main_stack": 72
+    }
+   },
+   {
+    "標籤": "cand",
+    "anon": 2964,
+    "groups": {
+     "file_private": 164,
+     "other": 620,
+     "main_heap": 1016,
+     "arena": 624,
+     "pthread_stack": 468,
+     "main_stack": 72
+    }
+   },
+   {
+    "標籤": "start",
+    "anon": 2680,
+    "groups": {
+     "file_private": 164,
+     "other": 616,
+     "main_heap": 484,
+     "arena": 876,
+     "pthread_stack": 468,
+     "main_stack": 72
+    }
+   },
+   {
+    "標籤": "cand",
+    "anon": 2948,
+    "groups": {
+     "file_private": 164,
+     "other": 688,
+     "main_heap": 1020,
+     "arena": 544,
+     "pthread_stack": 460,
+     "main_stack": 72
+    }
+   },
+   {
+    "標籤": "start",
+    "anon": 2636,
+    "groups": {
+     "file_private": 164,
+     "other": 684,
+     "main_heap": 1016,
+     "arena": 248,
+     "pthread_stack": 452,
+     "main_stack": 72
+    }
+   },
+   {
+    "標籤": "cand",
+    "anon": 2996,
+    "groups": {
+     "file_private": 164,
+     "other": 688,
+     "main_heap": 832,
+     "pthread_stack": 468,
+     "arena": 772,
+     "main_stack": 72
+    }
+   },
+   {
+    "標籤": "start",
+    "anon": 2992,
+    "groups": {
+     "file_private": 164,
+     "other": 616,
+     "main_heap": 932,
+     "pthread_stack": 468,
+     "arena": 740,
+     "main_stack": 72
+    }
+   },
+   {
+    "標籤": "cand",
+    "anon": 2628,
+    "groups": {
+     "file_private": 164,
+     "other": 688,
+     "main_heap": 472,
+     "arena": 780,
+     "pthread_stack": 452,
+     "main_stack": 72
+    }
+   }
+  ],
+  "記錄arena": [
+   {
+    "標籤": "start",
+    "anon": 3056,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "1",
+     "serialwrap-open": "1",
+     "serialwrap-ttyM": "0",
+     "device-inotify": "1",
+     "rpc-acceptor": "0",
+     "daemon-log": "0",
+     "daemon-stderr": "0",
+     "serialwrap-rx-C": "0",
+     "rpc-conn": "1",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "cand",
+    "anon": 2980,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "1",
+     "serialwrap-open": "1",
+     "serialwrap-ttyM": "0",
+     "rpc-acceptor": "0",
+     "device-inotify": "1",
+     "daemon-log": "0",
+     "daemon-stderr": "0",
+     "serialwrap-rx-C": "0",
+     "rpc-conn": "0",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "cand",
+    "anon": 2620,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "0",
+     "serialwrap-open": "0",
+     "serialwrap-ttyM": "0",
+     "rpc-acceptor": "0",
+     "device-inotify": "0",
+     "daemon-log": "1",
+     "daemon-stderr": "1",
+     "serialwrap-rx-C": "1",
+     "rpc-conn": "1",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "start",
+    "anon": 2680,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "1",
+     "serialwrap-open": "0",
+     "serialwrap-ttyM": "0",
+     "rpc-acceptor": "0",
+     "device-inotify": "1",
+     "daemon-log": "0",
+     "daemon-stderr": "0",
+     "serialwrap-rx-C": "0",
+     "rpc-conn": "1",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "start",
+    "anon": 2640,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "0",
+     "serialwrap-open": "0",
+     "serialwrap-ttyM": "0",
+     "rpc-acceptor": "0",
+     "device-inotify": "0",
+     "daemon-log": "1",
+     "daemon-stderr": "1",
+     "serialwrap-rx-C": "1",
+     "rpc-conn": "1",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "cand",
+    "anon": 2968,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "0",
+     "serialwrap-open": "1",
+     "serialwrap-ttyM": "0",
+     "rpc-acceptor": "0",
+     "device-inotify": "0",
+     "daemon-log": "1",
+     "daemon-stderr": "1",
+     "serialwrap-rx-C": "0",
+     "rpc-conn": "1",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "cand",
+    "anon": 2992,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "1",
+     "serialwrap-open": "1",
+     "device-inotify": "1",
+     "serialwrap-ttyM": "0",
+     "rpc-acceptor": "0",
+     "daemon-log": "0",
+     "daemon-stderr": "0",
+     "serialwrap-rx-C": "0",
+     "rpc-conn": "1",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "start",
+    "anon": 3028,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "0",
+     "serialwrap-open": "1",
+     "device-inotify": "0",
+     "serialwrap-ttyM": "0",
+     "rpc-acceptor": "0",
+     "daemon-log": "1",
+     "daemon-stderr": "1",
+     "serialwrap-rx-C": "1",
+     "rpc-conn": "0",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "start",
+    "anon": 2644,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "1",
+     "serialwrap-open": "0",
+     "serialwrap-ttyM": "0",
+     "device-inotify": "1",
+     "rpc-acceptor": "0",
+     "daemon-log": "0",
+     "daemon-stderr": "0",
+     "serialwrap-rx-C": "0",
+     "rpc-conn": "0",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "cand",
+    "anon": 2988,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "1",
+     "serialwrap-open": "1",
+     "serialwrap-ttyM": "0",
+     "device-inotify": "1",
+     "rpc-acceptor": "0",
+     "daemon-log": "0",
+     "daemon-stderr": "0",
+     "serialwrap-rx-C": "0",
+     "rpc-conn": "1",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "cand",
+    "anon": 2988,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "1",
+     "event-matcher": "0",
+     "serialwrap-devi": "1",
+     "serialwrap-open": "1",
+     "device-inotify": "1",
+     "serialwrap-ttyM": "0",
+     "rpc-acceptor": "0",
+     "daemon-log": "0",
+     "daemon-stderr": "0",
+     "serialwrap-rx-C": "0",
+     "rpc-conn": "1",
+     "serialwrap-op-s": "0",
+     "serialwrap-op-C": "0",
+     "serialwrap-spoo": "0"
+    }
+   },
+   {
+    "標籤": "start",
+    "anon": 2912,
+    "arena": {
+     "serialwrapd": "0",
+     "serialwrap-sigw": "0",
+     "serialwrap-stat": "0",
+     "serialwrap-reap": "0",
+     "serialwrap-deli": "0",
+     "serialwrap-cons": "0",
+     "serialwrap-sess": "0",
+     "event-matcher": "0",
+     "serialwrap-devi": "0",
+     "serialwrap-open": "0",
+     "device-inotify": "0",
+     "serialwrap-ttyM": "0",
+     "rpc-acceptor": "0",
+     "daemon-log": "1",
+     "daemon-stderr": "1",
+     "serialwrap-rx-C": "1",
+     "rpc-conn": "0",
+     "serialwrap-op-s": "1",
+     "serialwrap-op-C": "1",
+     "serialwrap-spoo": "1"
+    }
+   }
+  ],
+  "限制為一個arena": [
+   {
+    "標籤": "start",
+    "anon": 2700
+   },
+   {
+    "標籤": "cand",
+    "anon": 2692
+   },
+   {
+    "標籤": "cand",
+    "anon": 2732
+   },
+   {
+    "標籤": "start",
+    "anon": 2700
+   }
+  ],
+  "啟動60次_寫入執行緒落在第二個arena的次數": {
+   "start": 34,
+   "cand": 35
+  }
+ }
+}

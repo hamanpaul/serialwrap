@@ -559,6 +559,9 @@ impl crate::uart_bridge::RxObserver for CaptureObserver {
     fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
         self.write_rx(data);
     }
+    fn needs_immediate_rx(&self, _com: &str) -> bool {
+        self.lock().is_some()
+    }
 }
 
 /// `"{log_dir}/{com}_{%y%m%d-%H%M%S}.log"`（本地時間；`os.path.join`）。
