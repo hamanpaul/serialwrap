@@ -1138,7 +1138,7 @@ codes:
     extra_fields: []
     contract_tests: ["tests/test_share_client_contract.py::test_private_client_contract"]
     behavior_change: []
-    sources: ["crates/sw-share/src/client_main.rs", "crates/sw-share/src/wire.rs"]
+    sources: ["crates/sw-share/src/client_main.rs", "crates/sw-share/src/gateway.rs", "crates/sw-share/src/wire.rs"]
   - code: SHARE_FORBIDDEN
     status: IMPLEMENTED
     rust_only: true

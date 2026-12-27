@@ -126,6 +126,8 @@ chmod +x "$staging/$exe_name"
 
 # share_connect 需要同一次建置的 CLI 與 helper。建置留在 WSL 端，Windows 只執行配對產物。
 # 外層 Cargo 仍可能持有 target 鎖，因此使用獨立 target；不由測試內推算 triple/profile 路徑。
+# 測試只在收到 SW_TEST_SHARE_PAIR_DIR 時採用 staging 配對；外層殘留值不得流入其他測試執行檔。
+unset SW_TEST_SHARE_PAIR_DIR
 if [[ "$list_only" == "0" && "$exe_name" == share_connect-* ]]; then
   share_target="${CARGO_TARGET_DIR:-$ROOT/target}/share-e2e-windows"
   if ! (cd "$ROOT" && cargo build --locked -p sw-cli -p sw-share --bins \
@@ -156,6 +158,7 @@ PYPAIR
     exit 2
   fi
   rm -f -- "$staging/share-build.json"
+  export SW_TEST_SHARE_PAIR_DIR="$staging"
 fi
 
 copy_data() {
@@ -285,6 +288,7 @@ while IFS= read -r name; do
 done < <(compgen -e)
 append_wsl_env "SW_TEST_DATA_DIR/p"
 append_wsl_env "SW_TEST_PASSWD_FIXTURE_DIR/p"
+[[ -v SW_TEST_SHARE_PAIR_DIR ]] && append_wsl_env "SW_TEST_SHARE_PAIR_DIR/p"
 append_wsl_env "TMP/p"
 append_wsl_env "TEMP/p"
 export WSLENV="$wsl_env"

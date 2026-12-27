@@ -7,7 +7,7 @@ S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**WSL
 | W2：S1～S5 | 已實作 daemon 啟動限制、共用開埠守衛、排除規則、私有路徑、忙碌退避及 endpoint pipe；Rust 替身可驗證，原生 Windows／實機證據待補。 |
 | W3：S7～S9、S12、S14 | 獨立 `serialwrap-share` helper 已實作內層 TLS 1.3、一次性 probe／invite、續連替換、撤權與嚴格方法投影；本機假 provider／daemon 可驗證。 |
 | W1 | 原生可行性尚未完成。 |
-| W4 | WSL／Linux 臨時 bench 已接入獨立 helper：私有 pipe、owner-only Unix socket、benches、close、resume 與 submit 不重送。W3 尚無 authenticated ended 通知，故不能由斷線推論已結束。 |
+| W4 | WSL／Linux 臨時 bench 已接入獨立 helper：私有 pipe、owner-only Unix socket、benches、close、resume 與 submit 不重送。分享端正式停止時，閘道對已認證的連線送出 `ended`；沒有收到通知的斷線不能推論已結束。 |
 | W5、W6 | supervisor、限使用者 ACL、Job Object、固定 Telnet URL、bootstrap 與補清尚未實作。W2 要求呼叫者先建好私有根，拒絕其中的符號連結、reparse point 與檔案硬連結；ACL 與程序樹隔離仍由 W5／W6 提供。 |
 | W7：S6～S17 與發布門檻 | 尚未完成。其他 COM 零開埠、撤權後零派送、合法命令及本機 console 同步可見三者須同時有證據，才能宣告 issue 414 完成。 |
 
@@ -31,7 +31,7 @@ serialwrap benches
 serialwrap connect share-<代號> --close
 ```
 
-`benches` 的臨時列有 `temporary:true`、`alive` 與 `state`。`connected` 表示最近一次認證／健康查詢成功；`unreachable` 是傳輸失敗，`revoked` 是經認證收到續連拒絕，`daemon_down` 須由閘道提供子 daemon 退出證據，`ended` 須有已認證結束通知。現有 W3 只關閉撤權 stream，沒有 `ended` 通知；失聯不能當成已停止。`authorization_expired` 是本機代理已達八小時上限。
+`benches` 的臨時列有 `temporary:true`、`alive` 與 `state`。`connected` 表示最近一次認證／健康查詢成功；`unreachable` 是傳輸失敗，`revoked` 是經認證收到續連拒絕，`daemon_down` 須由閘道提供子 daemon 退出證據，`ended` 須有已認證結束通知，由閘道在正式停止時送出。單獨撤權、停止當下尚未完成認證或續連，或通知未送達時，只會看到 `revoked` 或 `unreachable`；失聯不能當成已停止。`authorization_expired` 是本機代理已達八小時上限。
 
 重複 connect 同一分享回同代號；續連秘密只留在原 helper 記憶體，程序崩潰後不能恢復該秘密。短暫斷線只重建傳輸及認證，1、2、4 秒倍增至 30 秒並加抖動；可能已送達的 submit 回 `SHARE_OUTCOME_UNKNOWN`，請勿自動重送。代號失效時不會連到本機 daemon。`--close` 拆除本機代理及仍屬於它的 endpoint 記憶；分享端授權仍由 owner 停止。崩潰補清須取得本次 lifetime lease，不能靠 PID 猜測。
 
@@ -269,4 +269,4 @@ wire 定義在 `contracts/share_wire.schema.json`；request／reply 使用 TLS �
 
 控制 pipe 的 `{"op":"revoke"}`、EOF、解碼或傳輸錯誤都會先撤權並關閉通道；revoke 成功回覆只表示 helper 已撤權，不代表 W2 daemon 已退出。撤權與每次派送共用同一鎖；READY 查詢回覆後、submit 派送前重驗八小時期限。成功認證後以短讀取逾時檢查停止，保留分批抵達的 frame，不以閒置時間撤銷認證；舊通道仍由撤權、resume 或期限到達時中止；已派送的板端副作用不能撤回。helper 不寫日誌、WAL、狀態檔或子程序 argv；秘密只在記憶體、主動交付碼與私有控制 pipe 出現；閘道同時攔截原始秘密與本代實際交付的完整 `sw1:` 碼，避免誤貼進命令後寫入 WAL。本機假 provider 同時終止外層 WSS 與 WebSocket，檢查 HTTP upgrade URI、headers 與解除 masking 後的 binary payload 均不含秘密；另以故意攜帶 sentinel 的握手驗證觀測範圍。假 daemon 的 marker 同時出現在 command.get 與本機假 console RX，僅證明 W3 轉送邊界；真實 daemon／Telnet 留待 W5。內層 TLS 由本機假 provider 轉送的測試驗證，不啟動 cloudflared、不連公網。
 
-上述證據僅涵蓋 W3 元件；W4 的 CLI／helper 與假 provider 測試見本頁連線端說明。正式控制 pipe 的 revoke／EOF 及 `Server::stop()` 先在派送鎖內撤權，再對當時已認證的通道送出內層 TLS 的 `SHARE_ENDED`，最多等候 300 ms 後強制關閉。通知失敗不延後撤權；單獨撤權、網路中斷或 helper 被殺都不能推論 ended。CLI＋helper＋本機假 provider 已涵蓋正式停止後的 ended 狀態，控制 pipe 另涵蓋停止及行程被殺的不同證據。W5 固定 Telnet URL 與板端 marker 同步、Windows 原生 ACL／程序監管與 A1～A9 完整發布驗收仍未交付，相關實機項維持 **BLOCKED-OWNER**。
+上述證據僅涵蓋 W3 元件；W4 的 CLI／helper 與假 provider 測試見本頁連線端說明。正式控制 pipe 的 revoke／EOF 及 `Server::stop()` 先在派送鎖內撤權，再對當時已認證的通道送出內層 TLS 的 `SHARE_ENDED`，最多等候 300 ms 後強制關閉。請求與停止依取得派送鎖的先後判定：請求先取得鎖就保留原結果，下一則訊息才是停止通知；停止先取得鎖時，該連線已讀入的請求不派送，直接收到 `SHARE_ENDED`（CLI 對 submit 一律回報 `SHARE_OUTCOME_UNKNOWN`，不重送）。通知失敗不延後撤權；單獨撤權、網路中斷或 helper 被殺都不能推論 ended。CLI＋helper＋本機假 provider 已涵蓋正式停止後的 ended 狀態，控制 pipe 另涵蓋停止及行程被殺的不同證據。W5 固定 Telnet URL 與板端 marker 同步、Windows 原生 ACL／程序監管與 A1～A9 完整發布驗收仍未交付，相關實機項維持 **BLOCKED-OWNER**。

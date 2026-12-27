@@ -14,6 +14,7 @@ pub const MAX_REQUEST: usize = 8192;
 pub const MAX_REPLY: usize = 65536;
 const INVALID: &str = "SHARE_INVITE_INVALID";
 const FORBIDDEN: &str = "SHARE_FORBIDDEN";
+pub(crate) const ENDED: &str = "SHARE_ENDED";
 /// `contracts/rpc_schema.json` 的 `command.submit` 錯誤：只有成功才入列，這些答覆都沒有派送（測試核對兩者一致）。
 const SUBMIT_REJECTIONS: [&str; 15] = [
     "INVALID_COMPLETION_REGEX", "SOURCE_RESERVED", "INVALID_EXPECT_REBOOT", "EXPECT_REBOOT_MODE_UNSUPPORTED",
@@ -182,6 +183,8 @@ struct State {
     invite_hash: [u8; 32],
     resume_hash: Option<[u8; 32]>,
     peer: Option<u64>,
+    /// 正式停止當下仍有效的連線；只有它能收到結束證據，單獨撤權與到期都不設定。
+    ended: Option<u64>,
     tickets: HashSet<String>,
     secrets: Vec<Zeroizing<String>>,
 }
@@ -227,6 +230,7 @@ impl Gateway {
             invite_hash: digest(&c.invite),
             resume_hash: None,
             peer: None,
+            ended: None,
             tickets: HashSet::new(),
             secrets: vec![
                 Zeroizing::new(c.invite.clone()),
@@ -276,13 +280,16 @@ impl Gateway {
     }
     /// 撤銷與派送共用一把鎖；返回後不會再有新 daemon 呼叫。
     pub fn revoke(&self) {
-        self.revoke_peer(|_| ());
+        if let Ok(mut s) = self.state.lock() {
+            Self::clear(&mut s);
+        }
     }
-    /// 同一撤權鎖內取得可收結束通知的連線；通知本身不延後撤權。
+    /// 正式停止：同一撤權鎖內選定可收結束通知的連線並關閉受理；通知本身不延後撤權。
     pub(crate) fn revoke_peer(&self, stopped: impl FnOnce(Option<u64>)) {
         if let Ok(mut s) = self.state.lock() {
             let peer = s.peer.filter(|peer| self.authorized(&s, *peer));
             Self::clear(&mut s);
+            s.ended = peer;
             stopped(peer);
         } else {
             stopped(None);
@@ -303,6 +310,9 @@ impl Gateway {
     }
     pub fn active(&self, peer: u64) -> bool {
         self.state.lock().is_ok_and(|s| self.authorized(&s, peer))
+    }
+    pub(crate) fn ended(&self, peer: u64) -> bool {
+        self.state.lock().is_ok_and(|s| s.ended == Some(peer))
     }
     fn session(&self, s: &mut State) -> Result<Value, SessionError> {
         let reply = s.daemon.call("session.list", json!({})).map_err(|e| match e {
@@ -347,6 +357,10 @@ impl Gateway {
         let Ok(mut s) = self.state.lock() else {
             return denied(INVALID);
         };
+        // 先取得鎖的請求保留原結果；停止先取得鎖時，選定連線的請求從未派送，直接回結束證據。
+        if s.ended == Some(peer) {
+            return denied(ENDED);
+        }
         if self.clock.now().saturating_sub(self.start) >= Duration::from_secs(28800) {
             Self::clear(&mut s);
         }
@@ -584,6 +598,36 @@ mod stop_deadline_tests {
             assert_eq!(g.active(7), expected.is_some());
             g.revoke_peer(|peer| assert_eq!(peer, expected));
             assert!(!g.active(7));
+            assert_eq!(g.ended(7), expected.is_some());
+        }
+    }
+    /// 情況表：停止前完成／停止先取鎖／未選定的連線／單獨撤權；UnusedDaemon 證明零派送。
+    #[test]
+    fn stop_revokes_live_and_resuming_peers_admission_order_decides_reply() {
+        let code = |g: &Gateway, peer: u64, raw: &[u8]| g.handle(peer, raw)["error_code"].as_str().unwrap().to_string();
+        let list: &[u8] = br#"{"method":"session.list","params":{}}"#;
+        let submit: &[u8] = br#"{"method":"command.submit","params":{"selector":"COM20","cmd":"x","source":"agent"}}"#;
+        let claim = json!({"method":"claim","params":{"share_id":"a","invite":"b","resume_secret":"c"}}).to_string();
+        let resume = json!({"method":"resume","params":{"share_id":"a","resume_secret":"c"}}).to_string();
+        for formal in [true, false] {
+            let clock = Arc::new(FakeClock(AtomicU64::new(0)));
+            let (g, _) = Gateway::new(Box::new(UnusedDaemon), clock.clone(), "COM20", "s", true);
+            g.state.lock().unwrap().peer = Some(7);
+            // 停止前已完成的請求保留原結果，包括對有效連線回覆的拒絕。
+            assert_eq!(code(&g, 7, claim.as_bytes()), INVALID);
+            assert_eq!(code(&g, 7, b"{}"), FORBIDDEN);
+            if formal { g.revoke_peer(|_| ()) } else { g.revoke() }
+            let expected = if formal { ENDED } else { INVALID };
+            for raw in [list, submit, claim.as_bytes(), b"{}"] {
+                assert_eq!(code(&g, 7, raw), expected);
+                assert_eq!(code(&g, 8, raw), INVALID, "未選定的連線不得取得結束證據");
+            }
+            assert_eq!(code(&g, 8, resume.as_bytes()), INVALID, "停止後續連一律拒絕");
+            // 結束證據不因之後到期或再次撤權而改變。
+            clock.0.store(28800, Ordering::SeqCst);
+            assert_eq!(code(&g, 7, list), expected);
+            g.revoke();
+            assert_eq!(code(&g, 7, list), expected);
         }
     }
 }

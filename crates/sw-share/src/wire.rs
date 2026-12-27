@@ -1,6 +1,6 @@
 //! 固定 WebSocket 路徑內承載 TLS 1.3；provider 只看見加密的 binary frames。
 use crate::{
-    gateway::{MAX_REPLY, MAX_REQUEST},
+    gateway::{ENDED, MAX_REPLY, MAX_REQUEST},
     Gateway,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -16,7 +16,7 @@ use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -230,7 +230,7 @@ impl<S: Read + Write> Client<S> {
             // 直接驅動 TLS 讀端，不能讓待寫資料再次阻止讀取，更不可重送請求。
             let mut incoming = ReceiveOnly { conn: &mut self.tls.conn, socket: &mut self.tls.sock };
             let reply: Value = serde_json::from_slice(&read_frame(&mut incoming, MAX_REPLY).map_err(|_| ())?).map_err(|_| ())?;
-            return if reply["error_code"] == "SHARE_ENDED" { Ok(reply) } else { Err(()) };
+            return if reply["error_code"] == ENDED { Ok(reply) } else { Err(()) };
         }
         serde_json::from_slice(&read_frame(&mut self.tls, MAX_REPLY).map_err(|_| ())?)
             .map_err(|_| ())
@@ -265,7 +265,6 @@ pub struct Server {
     pub address: SocketAddr,
     run: Arc<AtomicBool>,
     gateway: Arc<Gateway>,
-    ending_peer: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
 }
 #[cfg(feature = "test-fakes")]
@@ -300,8 +299,6 @@ impl Server {
         let address = listener.local_addr().map_err(|_| ())?;
         let run = Arc::new(AtomicBool::new(true));
         let r = run.clone();
-        let ending_peer = Arc::new(AtomicU64::new(0));
-        let ending = ending_peer.clone();
         let g = gateway.clone();
         let worker = thread::spawn(move || {
             let mut peers: Vec<Peer> = Vec::new();
@@ -351,11 +348,10 @@ impl Server {
                         let authenticated = Arc::new(AtomicBool::new(false));
                         let a = authenticated.clone();
                         let running = r.clone();
-                        let end = ending.clone();
                         #[cfg(feature = "test-fakes")]
                         let hooks = hooks.clone();
                         let worker = thread::spawn(move || {
-                            let _ = serve(socket, g, id, config, a, running, end, #[cfg(feature = "test-fakes")] hooks);
+                            let _ = serve(socket, g, id, config, a, running, #[cfg(feature = "test-fakes")] hooks);
                         });
                         peers.push(Peer {
                             id,
@@ -386,16 +382,13 @@ impl Server {
             address,
             run,
             gateway,
-            ending_peer,
             worker: Some(worker),
         })
     }
     pub fn stop(&mut self) {
         if self.worker.is_none() { return; }
-        self.gateway.revoke_peer(|peer| {
-            self.ending_peer.store(peer.unwrap_or(0), Ordering::SeqCst);
-            self.run.store(false, Ordering::SeqCst);
-        });
+        // 選定連線與停止輪詢在同一把鎖內生效，worker 不會看到只完成一半的停止。
+        self.gateway.revoke_peer(|_| self.run.store(false, Ordering::SeqCst));
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -436,7 +429,6 @@ fn serve(
     config: Arc<rustls::ServerConfig>,
     authenticated: Arc<AtomicBool>,
     run: Arc<AtomicBool>,
-    ending_peer: Arc<AtomicU64>,
     #[cfg(feature = "test-fakes")] hooks: Hooks,
 ) -> Result<(), ()> {
     let ws = tungstenite::accept_hdr_with_config(
@@ -460,9 +452,9 @@ fn serve(
     );
     loop {
         let Some(body) = read_interruptible_frame(&mut tls, &run).map_err(|_| ())? else {
-            // ending_peer 在認證／派送鎖內取得，亦涵蓋 claim 回覆與停止交錯。
-            if ending_peer.load(Ordering::SeqCst) == id {
-                let notice = serde_json::json!({"ok":false,"error_code":"SHARE_ENDED"});
+            // 選定連線由閘道在撤權鎖內記錄，亦涵蓋 claim 回覆與停止交錯。
+            if gateway.ended(id) {
+                let notice = serde_json::json!({"ok":false,"error_code":ENDED});
                 write_frame(&mut tls, &serde_json::to_vec(&notice).map_err(|_| ())?).map_err(|_| ())?;
             }
             return Ok(());
@@ -473,14 +465,14 @@ fn serve(
         let mut reply = gateway.handle(id, &body);
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = &hooks.reply { hook(&body, &mut reply); }
-        // 鎖內已完成的結果照常回覆；下一輪另送 ended，不覆寫 ticket 或結果未知。
+        // 停止前已完成的結果照常回覆，下一輪另送 ended；停止先取鎖時 reply 本身就是 ended。
         if gateway.active(id) {
             // 逾時只用來檢查停止；部分 frame 保留，閒置不撤銷認證。
             tls.sock.socket.get_ref().set_read_timeout(Some(Duration::from_millis(50))).map_err(|_| ())?;
             authenticated.store(true, Ordering::SeqCst);
         }
         write_frame(&mut tls, &serde_json::to_vec(&reply).map_err(|_| ())?).map_err(|_| ())?;
-        if reply["error_code"] == "SHARE_INVITE_INVALID" {
+        if reply["error_code"] == "SHARE_INVITE_INVALID" || reply["error_code"] == ENDED {
             return Ok(());
         }
     }

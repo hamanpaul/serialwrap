@@ -1,14 +1,14 @@
-//! 配對入口在建置端取得實際產物路徑；Windows staging 不需要 Cargo 或 workspace。
+//! 配對入口在建置端取得實際產物路徑；只有 WSL staging 由 runner 明確給路徑，不需要 Cargo 或 workspace。
 use std::{ffi::OsString, path::PathBuf, sync::OnceLock};
 use sw_pal::BackendKind;
 #[path = "../common/mod.rs"]
 mod common;
 static CLI: OnceLock<PathBuf> = OnceLock::new();
-/// 已備妥的（CLI, helper）配對；`None` 表示要由 Cargo 建置。
-pub fn staged(native: BackendKind, _configured: Option<OsString>) -> Option<(PathBuf, PathBuf)> {
-    let suffix = if native == BackendKind::Win { ".exe" } else { return None };
-    let test = std::env::current_exe().unwrap();
-    let dir = test.parent().unwrap();
+/// 已備妥的（CLI, helper）配對；`None` 表示要由 Cargo 建置。平台只決定副檔名，不決定來源：
+/// 原生 Windows CI 直接跑 `cargo test`，沒有 staging。給了路徑卻缺檔由呼叫端判為失敗，不改走 Cargo。
+pub fn staged(native: BackendKind, configured: Option<OsString>) -> Option<(PathBuf, PathBuf)> {
+    let dir = PathBuf::from(configured?);
+    let suffix = if native == BackendKind::Win { ".exe" } else { "" };
     Some((dir.join(format!("serialwrap{suffix}")), dir.join(format!("serialwrap-share-client{suffix}"))))
 }
 /// 目前行程實際採用的配對；環境變數只由 `win-runner.sh` 設定。
