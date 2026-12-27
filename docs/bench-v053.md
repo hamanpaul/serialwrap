@@ -313,7 +313,7 @@ X2 的查詢預算由獨立 `x2_append_file_status_query_budget` 斷言驗證；
 
 每塊資料都讓 reader 與 actor 各醒一次、寫 WAL 與 mirror 各一次。以占比換算，正式結果的 2,544 ms/MB 約有 1,660 在 reader、760 在 actor、120 在 hub。`read` 與 `poll` 各一次是立即讀走資料的底價，其餘都能隨處理次數減少，因此改為合併發布、不延後讀取。閒置時沒有這些成本，不需要改。
 
-**受測程式**（以 bundle 的 manifest 取 revision，並核對執行檔實際內容；每筆樣本都附上這兩項）：
+**受測程式**（以 bundle 的 manifest 取 revision，並核對執行檔實際內容；CPU 與指令數的樣本附上這兩項，計數樣本以腳本內的 bundle 路徑對回 manifest）：
 
 | | revision | `serialwrapd` 的 SHA-256 |
 |---|---|---|

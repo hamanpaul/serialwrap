@@ -73,7 +73,6 @@ pub fn data_channel(cap: usize) -> (DataSender, DataReceiver) {
     gated(cap)
 }
 
-/// 資料 lane（RX chunk）。
 /// C9：合併發布內的一次讀取。文字解碼與清理依賴讀取邊界（跨段的退格、ANSI、UTF-8），合併時不得改變。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RxSegment {
@@ -84,6 +83,7 @@ pub struct RxSegment {
     pub wal_seq: u64,
 }
 
+/// 資料 lane（RX chunk）。
 #[derive(Debug)]
 pub enum DataEvent {
     UartRxChunk {
