@@ -10460,13 +10460,24 @@ impl SessionCore {
             }
             Some(true)
         });
-        self.capture_finalize_pending = match attempt {
-            None | Some(Some(false)) => true,
-            Some(None) | Some(Some(true)) => false,
-        };
-        // try_with_reader_quiescent 已釋放 reader 閘門，這裡才容許與段數成正比的整理。
+        match attempt {
+            None | Some(Some(false)) => {
+                // reader 尚未靜止或水位尚未派送完：不得在重試路徑掃描全域索引。
+                self.capture_finalize_pending = true;
+                return;
+            }
+            Some(None) => {
+                self.capture_finalize_pending = false;
+                return;
+            }
+            Some(Some(true)) => self.capture_finalize_pending = false,
+        }
+        // 先發布這一批的全域終態，其他 session 才能在搬移期間淘汰正確的最舊結果。
+        for (id, capture) in &self.background {
+            if capture.compaction_pending() { self.sync_bg(id); }
+        }
+        // 成功封口已解除 reader 閘門；只整理本次變更的 capture。
         for capture in self.background.values_mut() { capture.compact_finalized_index(); }
-        for id in self.background.keys() { self.sync_bg(id); }
     }
 
     /// `_set_terminal_capture_locked`：未掛載者建立並回填 chunks；設定終態。

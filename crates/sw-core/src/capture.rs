@@ -292,6 +292,9 @@ impl BackgroundCapture {
         self.publish_final_status(now, false);
     }
 
+    /// 只有成功發布的新終態需要同步全域索引及整理。
+    pub(crate) fn compaction_pending(&self) -> bool { self.compact_pending }
+
     /// reader 閘門解除後才整理；結果讀取與 writer 更新仍共用 ChunkStore 的鎖。
     pub(crate) fn compact_finalized_index(&mut self) {
         if std::mem::take(&mut self.compact_pending) { self.chunks.compact_index(); }
