@@ -71,6 +71,13 @@
 //! | 重建之前綁到另一塊板 | 舊板的 reader 還有 RX | 不送進新板的 ConsoleHub |
 //! | TCP console，建立失敗或執行緒已結束 | `console-attach` | `SESSION_NOT_READY`；下次開埠時重建並換新端點 |
 //! | 沒有 ConsoleHub 期間 release，之後 attach | TCP client 連入 | 照常登記，不被當成 release 之前的連線 |
+//!
+//! G4「ConsoleHub 正常，但 TCP listener 沒有綁成（埠用盡、權限不足）」。沒有地址可以連，`ok:true` 加空的端點沒有用：
+//!
+//! | listener | 事件 | 預期 |
+//! |---|---|---|
+//! | 綁定失敗（指定的埠與隨機埠都失敗） | `console-attach` | `SESSION_NOT_READY`＋`selector`；session 不受影響，`vtty` 照舊為空 |
+//! | 同上，之後重新開埠且綁成 | `console-attach` | 照常回新端點，連得進去 |
 
 #![cfg(feature = "test-fakes")]
 
@@ -1161,6 +1168,7 @@ impl ConsoleTransportFactory for HubConsole {
         Ok(self.inner.pty_pair_from(io))
     }
     fn bind_tcp_console(&self) -> PalResult<Box<dyn ConsoleListener>> {
+        self.inner.check_tcp_bind_failure()?;
         self.inner.bind_tcp_console()
     }
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
@@ -1468,4 +1476,32 @@ fn assert_tcp_client_registers(m: &ManagerRig, console: &HubConsole) {
     wait_until("RX 送到 TCP client", || {
         user.written().windows(6).any(|w| w == b"tcp-rx")
     });
+}
+
+// ───────────────────────────── G4 ─────────────────────────────
+
+/// ConsoleHub 正常但 listener 綁不成：沒有地址可以連，不得回成功加上空的端點；下次開埠重新綁定。
+#[test]
+fn g4_tcp_attach_without_listener_is_refused_until_reopened() {
+    let console = HubConsole::new(ConsoleKind::TcpTelnet, false);
+    console.inner.fail_next_tcp_binds(1);
+    let m = hub_rig(&console);
+    assert!(m.mgr.console_hub_for_test(COM).is_some(), "前置：有 ConsoleHub");
+    for _ in 0..2 {
+        let reply = attach(&m);
+        assert_eq!(code(&reply).as_deref(), Some("SESSION_NOT_READY"), "{reply:?}");
+        assert_eq!(s_of(&reply, "selector").as_deref(), Some(COM), "{reply:?}");
+        assert_eq!(m.state_of(COM).as_deref(), Some("READY"), "session 不受影響");
+        assert_eq!(row(&m).get("vtty"), Some(&PyValue::Null));
+    }
+
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    let clear = m.mgr.route(&sid, SessionRequest::Clear, RPC).expect("clear");
+    assert!(is_ok(&clear), "{clear:?}");
+    m.wait_state(COM, "READY");
+    m.settle("重新開埠");
+    let reply = attach(&m);
+    assert!(is_ok(&reply), "{reply:?}");
+    assert!(s_of(&reply, "endpoint").is_some(), "{reply:?}");
+    assert_tcp_client_registers(&m, &console);
 }
