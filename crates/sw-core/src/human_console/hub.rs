@@ -289,6 +289,9 @@ impl HubStatus {
 
     /// 標記 critical 內有待處理的交付，回傳當下的 RX 界線。旗標與界線在同一次排序鎖內決定：hub 取到界線之後的 RX 時必定
     /// 看得到旗標。呼叫端持有 critical 鎖（鎖序固定為 critical → rx_order）。
+    ///
+    /// 這裡不用像 `rx_boundary` 那樣先發布保留的 RX（C9）：呼叫端是執行 effect 的 session actor，收養與開埠都來自非 RX
+    /// 事件；actor 處理這類事件之前已由 `settle_held_rx` 收回合併許可並取回保留的 RX，到下次等待事件才再給許可。
     #[cold]
     #[inline(never)]
     fn mark_handoff(&self) -> u64 {
