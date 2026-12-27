@@ -3383,7 +3383,6 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
-        self.wake_reader();
         self.wake_all();
     }
 
@@ -3901,7 +3900,6 @@ impl RxShared {
         window.human_window_generation = window.human_window_generation.saturating_add(1);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
-        self.wake_reader();
         self.wake_all();
         Some(MaskedRxChunk {
             bytes: Vec::new(),
@@ -4024,7 +4022,6 @@ impl RxShared {
         drop(window);
         if !data.is_empty() {
             self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
-        self.wake_reader();
             self.wake_all();
         }
         MaskedRxChunk {
@@ -4060,7 +4057,6 @@ impl RxShared {
         drop(window);
         if !rx_window.is_empty() {
             self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
-        self.wake_reader();
             self.wake_all();
         }
         MaskedRxChunk {
@@ -4087,7 +4083,6 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
-        self.wake_reader();
         self.wake_all();
         (
             MaskedRxChunk {
@@ -8281,7 +8276,9 @@ fn spawn_reader_inner(
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        if publisher.settle_human_window_if_idle(human_window_generation)
+                        // Woken 只有控制通知，並未證明裝置讀空；到期後下一次零期限讀取再結算。
+                        if matches!(_outcome, ReadOutcome::TimedOut)
+                            && publisher.settle_human_window_if_idle(human_window_generation)
                         {
                             break;
                         }
