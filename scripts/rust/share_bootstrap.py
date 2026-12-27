@@ -94,12 +94,16 @@ def render(bundle: bytes, *, tag: str, mirror: str | None = None, platform: str 
 
 
 def command(script: bytes, source: str) -> str:
-    """使用者貼上的一行：下載到記憶體、核對摘要，再執行同一份 bytes；不受執行原則影響，也沒有可替換的檔案。"""
+    """使用者貼上的一行：下載到記憶體、核對摘要，再執行同一份 bytes；不受執行原則影響，也沒有可替換的檔案。
+
+    較舊的 .NET 預設只有 TLS 1.0，連不上 GitHub：只在這個 PowerShell 行程補上 1.2；由系統決定（0）時不改。
+    """
     if not script.startswith(BOM):
         raise ValueError("腳本必須帶 UTF-8 BOM")
     digest = hashlib.sha256(script).hexdigest()
     return (
         "&{$ErrorActionPreference='Stop';"
+        "$p=[Net.ServicePointManager];if([int]$p::SecurityProtocol){$p::SecurityProtocol=$p::SecurityProtocol -bor 3072};"
         f"$b=(New-Object Net.WebClient).DownloadData('{_checked('URL', source)}');"
         "$h=[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-','');"
         f"if($h -ne '{digest}'){{throw 'SHA-256 不符，沒有執行任何內容'}};"
