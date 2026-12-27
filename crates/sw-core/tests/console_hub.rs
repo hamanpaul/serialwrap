@@ -764,6 +764,30 @@ fn c6_wait(t: &HubHarness) {
 }
 
 #[test]
+fn j23_hub_waits_until_peer_scan_without_idle_poll() {
+    let t = HubHarness::pty("COM0");
+    c6_wait(&t);
+    t.status().c6_min_wait_ns.store(u64::MAX, Ordering::Release);
+    t.settle();
+    assert_eq!(t.status().c6_min_wait_ns.load(Ordering::Acquire), 3_000_000_000,
+        "沒有 RX、命令或按鍵時，只等真正的 peer scan 期限");
+}
+
+#[test]
+fn j24_peer_scan_before_one_ns_and_at_deadline() {
+    let t = HubHarness::pty("COM0");
+    let _client = t.adopt_pty_with(FakeIo::unbounded());
+    c6_wait(&t);
+    let before = t.fake.held_calls();
+    t.clock.advance_now(Duration::from_nanos(2_999_999_999));
+    c6_wait(&t);
+    assert_eq!(t.fake.held_calls(), before, "peer scan 不得提早");
+    t.clock.advance_now(Duration::from_nanos(1));
+    c6_wait(&t);
+    assert_eq!(t.fake.held_calls(), before + 1, "peer scan 不得等保底");
+}
+
+#[test]
 fn c6_x14_idle_has_no_rx_deadline_or_holder_queries() {
     let t = HubHarness::pty("COM0");
     c6_wait(&t);

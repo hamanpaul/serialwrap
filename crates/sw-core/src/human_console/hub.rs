@@ -698,7 +698,8 @@ impl Hub {
             let to_rx = self.rx_wait(now);
             let to_scan = Duration::from_nanos(self.next_scan.saturating_sub(now));
             let idle = if self.pending.is_empty() {
-                Duration::from_millis(200)
+                // 已登記的 mux、佇列與停止事件負責喚醒；peer scan／RX 尾端有自己的期限。
+                Duration::MAX
             } else {
                 Duration::from_millis(10)
             };
