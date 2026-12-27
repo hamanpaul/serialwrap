@@ -1,6 +1,6 @@
 # 單一 UART 分享（issue 414）
 
-S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**WSL／Linux 已提供 `connect` 連線端；分享端入口尚未整合，整體功能未達發布門檻**。
+S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**WSL／Linux 已提供 `connect` 連線端，Windows 已提供 `share` 分享端；bootstrap、發行打包與真公網／實機證據仍缺，整體功能未達發布門檻**。
 
 | 範圍 | 狀態與界線 |
 |---|---|
@@ -8,7 +8,8 @@ S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**WSL
 | W3：S7～S9、S12、S14 | 獨立 `serialwrap-share` helper 已實作內層 TLS 1.3、一次性 probe／invite、續連替換、撤權與嚴格方法投影；本機假 provider／daemon 可驗證。 |
 | W1 | 原生可行性尚未完成。 |
 | W4 | WSL／Linux 臨時 bench 已接入獨立 helper：私有 pipe、owner-only Unix socket、benches、close、resume 與 submit 不重送。分享端正式停止時，閘道對已認證的連線送出 `ended`；沒有收到通知的斷線不能推論已結束。 |
-| W5、W6 | supervisor、限使用者 ACL、Job Object、固定 Telnet URL、bootstrap 與補清尚未實作。W2 要求呼叫者先建好私有根，拒絕其中的符號連結、reparse point 與檔案硬連結；ACL 與程序樹隔離仍由 W5／W6 提供。 |
+| W5 | Windows 分享端 `serialwrap share`／`share stop`／`share status` 已接入：supervisor 狀態機、限目前使用者的工作目錄與停止通道、Job Object、固定 Telnet URL、公開入口自測後才公布連線碼、RX 紀錄處置。Linux 以假 daemon／假隧道跑完整流程；Windows 專屬行為只做到交叉編譯，原生實跑待補（見〈W5 驗證界線〉）。 |
+| W6 | bootstrap、隨附元件打包、程式占檔與重開後補清尚未實作。目前需自行把 `serialwrap-share.exe`、`serialwrapd.exe`、`cloudflared.exe` 放在 `serialwrap.exe` 同目錄。 |
 | W7：S6～S17 與發布門檻 | 尚未完成。其他 COM 零開埠、撤權後零派送、合法命令及本機 console 同步可見三者須同時有證據，才能宣告 issue 414 完成。 |
 
 W2 的私有啟動介面為 `serialwrapd --share-device COM5 --share-root <既有絕對私有根> --share-report-pipe <繼承的寫入 pipe handle> --share-generation <32 位十六進位世代>`。四項必須一起提供；`--share-device` 只接受 `COM1`～`COM65535`，可忽略大小寫，不接受路徑或前置零。這些參數供 supervisor 使用，不改 Python 0.4.x CLI 或既有 help golden。
@@ -18,6 +19,62 @@ W2 的私有啟動介面為 `serialwrapd --share-device COM5 --share-root <既�
 daemon 自己持有 `127.0.0.1:0` 的 listener，綁定成功後僅透過私有 pipe 寫一行 `{"endpoint":"tcp://127.0.0.1:<實際非零埠>","generation":"<世代>"}`，再關閉該 pipe；不先探測空埠。每次開埠前重新比對同一個不可變 COM 與排除規則。已觀察到的裝置消失、USB 身分改變或排除查核失敗時撤銷這個 daemon 並停止，不把相同 COM 名稱的新裝置當成舊分享。忙碌退避從 100 ms 倍增到上限 2 秒，取消即停止；持有者未有可證關係時顯示「持有者未知」。
 
 Z3 要求 TLS／WebSocket 僅連入獨立 helper，兩支主執行檔體積增加合計不得超過 60 KB；TLS／WebSocket 相依只在 `sw-share` crate；主 CLI 與 daemon 不依賴 helper。Z4 要求測試只用本機假 provider，不出網、不啟動真正 cloudflared。契約的行為變更／覆蓋矩陣與 acceptance 凍結鎖留待整合階段統一登記，本輪不改動。
+
+## Windows 分享端（W5）
+
+同一目錄須有 `serialwrap.exe`、`serialwrapd.exe`、`serialwrap-share.exe` 與 `cloudflared.exe`。隧道程式固定為 cloudflared 2026.12.2 Windows amd64，SHA-256 必須是 `6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264`；不符就不執行，也不開啟任何 COM。
+
+```console
+PS> serialwrap share COM5 --profile prpl-template --baud 115200
+PS> serialwrap share status
+PS> serialwrap share stop --keep-log D:\logs\com5.txt
+PS> serialwrap share stop --discard-log
+```
+
+| 參數 | 行為 |
+|---|---|
+| `COMx` | 省略時列出可分享的 COM 供選擇；沒有終端時回 `INVALID_ARGS` 並列出候選，不猜測。排除規則沿用既有 `config.yaml`，只讀不寫；命中回 `SHARE_DEVICE_EXCLUDED`。 |
+| `--profile 名稱` | 內建 template 名稱（例如 `prpl-template`）。沒有指定就用 `others-template`，不登入、不探測，**遠端只能觀看**；指定後要等狀態為 `READY` 才接受遠端命令。 |
+| `--baud 數值` | 優先於 template 的 baud。 |
+| `--json` | stdout 只有一份成功或失敗物件；成功欄位為 `ok`、`com`、`state`、`capabilities`、`console_url`、`connect_command`、`expires_at`、`stop_command`。`connect_command` 本身就是秘密。進度一律在 stderr。 |
+| `--keep-log 檔案`／`--discard-log` | 結束時匯出或丟棄這次所選 COM 的 RX 文字。目的檔不可已存在，也不能是 `COM7`、`NUL` 等裝置名稱。`share stop` 明確給了選項時，以它取代啟動時的選項。都沒給時，有終端就詢問，沒有終端就保留待選，之後用 `serialwrap share stop` 加其中一個選項處置。 |
+
+**順序。** 核對隧道程式 → 啟動只開所選 COM 的隔離 daemon，等到 `READY` 或 `ATTACHED` → 本機 console 入口與閘道就緒 → 隧道就緒 → 從公開入口連回並查到同一個 COM → 確認 daemon、隧道與 console 仍可用 → 才印連線碼。COM 被占用時持續等候。任何一步失敗或取消都會撤權並停止子程序，不印連線碼。
+
+**本機 console。** 分享期間固定為 `telnet://127.0.0.1:<port>`，優先用 `47000 + COM 編號`，被占用就由系統配埠；公布後不再改變。Tera Term 可執行 `ttermpro.exe 127.0.0.1:<port> /nossh /T=1`。daemon 重建時現有連線會關閉，用同一個 URL 再連即可；未連上期間的按鍵不保留也不補送。
+
+**停止。** Ctrl+C、`serialwrap share stop`、八小時到期都走同一個順序：先撤銷邀請、續連權與現有連線，再停隧道、本機 console 與 daemon，最後才詢問 RX 紀錄。supervisor 被強制結束時，閘道隨行程消失，其餘子程序由 Job Object 結束；留下的 RX 紀錄用 `serialwrap share stop` 處置。不能確認子程序已結束時回 `SHARE_CLEANUP_PENDING`，不宣稱 COM 已釋放。
+
+**執行中異常。** 隧道程式結束時撤銷遠端授權並保留本機 console，要恢復遠端須重新分享（新隧道的 hostname 不同）。隔離 daemon 結束時，只有 USB 序號足以辨識而且相同，才用原 URL 與原授權重新接上；沒有可辨識序號、換了板子、五分鐘內沒回來或反覆結束時不沿用授權，受邀者會看到 `SHARE_DAEMON_DOWN`，五分鐘後自動停止。
+
+| 結束碼 | 意義 |
+|---|---|
+| `0` | 公布後正常停止或到期 |
+| `1` | 失敗；`error_code` 可分辨原因 |
+| `2` | 參數錯誤 |
+| `130` | 公布前取消 |
+
+| 錯誤碼 | 意義 |
+|---|---|
+| `SHARE_UNSUPPORTED` | 不是 Windows，或找不到同目錄的 `serialwrap-share.exe` |
+| `SHARE_DEVICE_EXCLUDED` | COM 被排除，或裝置已不是開始時的那一個 |
+| `DEVICE_NOT_FOUND` | 找不到指定的 COM，或沒有可分享的 COM |
+| `SHARE_PROVIDER_UNAVAILABLE` | 缺少隧道程式、無法啟動，或沒有取得公開入口 |
+| `SHARE_INTEGRITY_FAILED` | 隧道程式的 SHA-256 不符 |
+| `SHARE_PROBE_FAILED` | 公開入口、閘道或本機 console 驗證失敗 |
+| `SHARE_DAEMON_DOWN` | 隔離 daemon 無法啟動、未就緒或已結束 |
+| `SHARE_CLEANUP_PENDING` | 已有一場分享、RX 紀錄待處置，或無法確認清理完成 |
+
+工作目錄為 `%TEMP%\serialwrap-share-<使用者 SID>`，只允許目前使用者存取；其中的記錄檔不含連線碼或任何秘密。
+
+### W5 驗證界線
+
+`crates/sw-share/tests/host.rs` 以假 daemon、假隧道、假時鐘固定狀態機順序；`host_process.rs` 以真的 `serialwrap-share` 行程配假 daemon 與假隧道，檢查停止、被殺、秘密外流與殘留行程。兩者都不連公網、不啟動 cloudflared。以下兩項須在原生 Windows 執行，尚無證據：
+
+- `sw_pal-<hash>.exe --ignored --test-threads=1 cap_interactive_desktop__`：Ctrl+C／Ctrl+Break 只由 supervisor 處理，子程序不受影響。
+- `host_process.exe --ignored --test-threads=1 --nocapture cap_windows_com__`：以 com0com 接真的 `serialwrapd`，核對只開所選 COM、停止後可重新開啟。需設 `SW_TEST_SHARE_HOST_DIR`（放 `serialwrap-share.exe` 與 `share_host_fakes.exe`）、`SW_TEST_SERIALWRAPD`、`SW_TEST_COM_PAIR=COM20:COM21`、`SW_TEST_CONSOLE_PAIR=COM22:COM23`。
+
+真公網、真 cloudflared、實體 UART 與 Tera Term 同步觀看屬 W7，維持 **BLOCKED-OWNER**。
 
 ## WSL／Linux 連線端（W4）
 
@@ -257,7 +314,7 @@ $ serialwrap --bench share-7k2m9h cmd status --cmd-id <上一步的命令ID>
 
 ## W3 helper 介面與驗證界線
 
-`serialwrap-share` 不接受 argv。supervisor 透過私有 stdin pipe 傳一行設定：`endpoint`（W2 已持有的 `tcp://127.0.0.1:<port>`）、所選裸 `com`、該 daemon 的 `session_id`、明確的 `profile` 布林值。helper 只連一次，失敗即停用此 daemon 連線，永不 fallback 或重連到重用的埠。W5 必須以受限 ACL 的控制 pipe 持有 helper，監看 daemon 子程序並在其退出時撤權；本輪尚未整合 W5 程序監管。
+無參數啟動的 `serialwrap-share` 是私有 pipe helper（第一個參數為 `share` 時則是上述分享端）。呼叫端透過私有 stdin pipe 傳一行設定：`endpoint`（W2 已持有的 `tcp://127.0.0.1:<port>`）、所選裸 `com`、該 daemon 的 `session_id`、明確的 `profile` 布林值。helper 只連一次，失敗即停用此 daemon 連線，永不 fallback 或重連到重用的埠。W5 分享端不另外啟動這個 helper：supervisor 在同一行程內直接使用相同的閘道與傳輸，並監看 daemon 子程序。
 
 helper 綁定自己的 loopback port 0，透過私有 stdout pipe 回報 `endpoint`、`fingerprint`、`share_id` 與一次性 `probe`。provider 必須指向這個入口。client 在固定 `/v1/share` WebSocket binary stream 內建立 TLS 1.3，精確驗證 SHA-256 pin 與握手簽章，再送任何秘密。禁止 0-RTT、TLS session resumption 與 key log；每代重新產生憑證。WS 握手與認證期限為五秒、同時最多十六條連線，每秒最多接受三十二條，WS frame／message 上限 32768 bytes。
 
@@ -269,4 +326,4 @@ wire 定義在 `contracts/share_wire.schema.json`；request／reply 使用 TLS �
 
 控制 pipe 的 `{"op":"revoke"}`、EOF、解碼或傳輸錯誤都會先撤權並關閉通道；revoke 成功回覆只表示 helper 已撤權，不代表 W2 daemon 已退出。撤權與每次派送共用同一鎖；READY 查詢回覆後、submit 派送前重驗八小時期限。成功認證後以短讀取逾時檢查停止，保留分批抵達的 frame，不以閒置時間撤銷認證；舊通道仍由撤權、resume 或期限到達時中止；已派送的板端副作用不能撤回。helper 不寫日誌、WAL、狀態檔或子程序 argv；秘密只在記憶體、主動交付碼與私有控制 pipe 出現；閘道同時攔截原始秘密與本代實際交付的完整 `sw1:` 碼，避免誤貼進命令後寫入 WAL。本機假 provider 同時終止外層 WSS 與 WebSocket，檢查 HTTP upgrade URI、headers 與解除 masking 後的 binary payload 均不含秘密；另以故意攜帶 sentinel 的握手驗證觀測範圍。假 daemon 的 marker 同時出現在 command.get 與本機假 console RX，僅證明 W3 轉送邊界；真實 daemon／Telnet 留待 W5。內層 TLS 由本機假 provider 轉送的測試驗證，不啟動 cloudflared、不連公網。
 
-上述證據僅涵蓋 W3 元件；W4 的 CLI／helper 與假 provider 測試見本頁連線端說明。正式控制 pipe 的 revoke／EOF 及 `Server::stop()` 先在派送鎖內撤權，再對當時已認證的通道送出內層 TLS 的 `SHARE_ENDED`，最多等候 300 ms 後強制關閉。請求與停止依取得派送鎖的先後判定：請求先取得鎖就保留原結果，下一則訊息才是停止通知；停止先取得鎖時，該連線已讀入的請求不派送，直接收到 `SHARE_ENDED`（CLI 對 submit 一律回報 `SHARE_OUTCOME_UNKNOWN`，不重送）。通知失敗不延後撤權；單獨撤權、網路中斷或 helper 被殺都不能推論 ended。CLI＋helper＋本機假 provider 已涵蓋正式停止後的 ended 狀態，控制 pipe 另涵蓋停止及行程被殺的不同證據。W5 固定 Telnet URL 與板端 marker 同步、Windows 原生 ACL／程序監管與 A1～A9 完整發布驗收仍未交付，相關實機項維持 **BLOCKED-OWNER**。
+上述證據僅涵蓋 W3 元件；W4 的 CLI／helper 與假 provider 測試見本頁連線端說明。正式控制 pipe 的 revoke／EOF 及 `Server::stop()` 先在派送鎖內撤權，再對當時已認證的通道送出內層 TLS 的 `SHARE_ENDED`，最多等候 300 ms 後強制關閉。請求與停止依取得派送鎖的先後判定：請求先取得鎖就保留原結果，下一則訊息才是停止通知；停止先取得鎖時，該連線已讀入的請求不派送，直接收到 `SHARE_ENDED`（CLI 對 submit 一律回報 `SHARE_OUTCOME_UNKNOWN`，不重送）。通知失敗不延後撤權；單獨撤權、網路中斷或 helper 被殺都不能推論 ended。CLI＋helper＋本機假 provider 已涵蓋正式停止後的 ended 狀態，控制 pipe 另涵蓋停止及行程被殺的不同證據。固定 Telnet URL 已由 W5 提供；與真板 marker 同步、Windows 原生 ACL／程序監管的實跑與 A1～A9 完整發布驗收仍未交付，相關實機項維持 **BLOCKED-OWNER**。

@@ -8,10 +8,6 @@ import yaml
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 ROOT = Path(__file__).resolve().parents[1]
-HOST_ERRORS = {
-    "SHARE_CLEANUP_PENDING", "SHARE_DAEMON_DOWN", "SHARE_DEVICE_EXCLUDED", "SHARE_INTEGRITY_FAILED",
-    "SHARE_PROBE_FAILED", "SHARE_PROVIDER_UNAVAILABLE", "SHARE_UNSUPPORTED", "DEVICE_NOT_FOUND", "INVALID_ARGS",
-}
 
 
 def _read(path: str) -> str:
@@ -19,16 +15,20 @@ def _read(path: str) -> str:
 
 
 def test_host_contract_is_a_private_rust_surface():
+    host_errors = {
+        "SHARE_CLEANUP_PENDING", "SHARE_DAEMON_DOWN", "SHARE_DEVICE_EXCLUDED", "SHARE_INTEGRITY_FAILED",
+        "SHARE_PROBE_FAILED", "SHARE_PROVIDER_UNAVAILABLE", "SHARE_UNSUPPORTED", "DEVICE_NOT_FOUND", "INVALID_ARGS",
+    }
     cli = json.loads(_read("contracts/cli_schema.json"))
     host = cli["x-rust-share-host"]
     assert host["binary"] == "serialwrap-share"
-    assert set(host["errors"]) == HOST_ERRORS
+    assert set(host["errors"]) == host_errors
     assert host["success"]["required"] == ["ok", "com", "state", "capabilities", "console_url", "connect_command", "expires_at", "stop_command"]
     # helper 既有的私有 pipe 介面（無 argv）維持原樣。
     assert cli["x-rust-share-helper"]["argv"] == []
     rpc = json.loads(_read("contracts/rpc_schema.json"))
     codes = {row["code"]: row for row in yaml.safe_load(_read("contracts/error_codes.yaml"))["codes"]}
-    for name in HOST_ERRORS:
+    for name in host_errors:
         if not name.startswith("SHARE_"):
             continue
         assert codes[name]["rust_only"] is True

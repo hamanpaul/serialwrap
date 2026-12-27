@@ -273,7 +273,9 @@ with a `cloudflared access ssh` ProxyCommand. Step by step: [previous README](ht
 `~/.config/serialwrap/benches.yaml`, `serialwrap --bench <code> ...` addresses it,
 and `serialwrap benches` lists the codes. Details: [previous README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#bench-代號用-connect-code-取代那條長指令).
 
-On WSL/Linux, `serialwrap connect 'sw1:…'` or `serialwrap connect --code-stdin` starts a private temporary bench. Use the returned `share-…` alias with `--bench` for `session list`, `cmd submit` and `cmd status`; `benches` shows its state. `serialwrap connect <share-alias> --close` disconnects the local proxy. Network failures never fall back to the local daemon or replay a submit. The independent `serialwrap-share-client` helper must be beside the CLI. The Windows sharing entry point is still pending; see [UART sharing](docs/share-uart.md).
+On WSL/Linux, `serialwrap connect 'sw1:…'` or `serialwrap connect --code-stdin` starts a private temporary bench. Use the returned `share-…` alias with `--bench` for `session list`, `cmd submit` and `cmd status`; `benches` shows its state. `serialwrap connect <share-alias> --close` disconnects the local proxy. Network failures never fall back to the local daemon or replay a submit. The independent `serialwrap-share-client` helper must be beside the CLI. See [UART sharing](docs/share-uart.md).
+
+On Windows, `serialwrap share COM5 --profile prpl-template` shares that one COM port. An isolated daemon opens only the selected port, the public entry is verified first, and only then is a one-time code printed; the code is valid for five minutes. Without `--profile` the remote side can only watch. The local console stays at one `telnet://127.0.0.1:<port>` URL for the whole share, so Tera Term can watch at the same time. `serialwrap share status` shows the state. Ctrl+C or `serialwrap share stop` revokes access before releasing the COM port; add `--keep-log <file>` or `--discard-log` to choose what happens to the RX log. `serialwrap-share.exe`, `serialwrapd.exe` and the pinned `cloudflared.exe` must be beside the CLI. The release bundle does not include the sharing files yet, and native Windows and public-tunnel verification is still pending.
 
 #### Issuing and enrolling a bench (`tools/`)
 
@@ -601,7 +603,9 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 `serialwrap connect <code>` 依 `~/.config/serialwrap/benches.yaml` 開啟該 bench 的隧道，`serialwrap --bench <code> ...` 以代號定址，`serialwrap benches` 列出所有代號。細節見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#bench-代號用-connect-code-取代那條長指令)。
 
 
-WSL／Linux 可用 `serialwrap connect 'sw1:…'` 或 `serialwrap connect --code-stdin` 啟動私有臨時 bench。回傳的 `share-…` 代號可搭配 `--bench` 執行 `session list`、`cmd submit`、`cmd status`；`benches` 顯示狀態。`serialwrap connect <臨時代號> --close` 中斷本機代理。網路失敗不會改連本機 daemon，也不重送 submit。獨立的 `serialwrap-share-client` helper 須放在 CLI 同目錄。Windows 分享端入口尚待整合，見[單一 UART 分享](docs/share-uart.md)。
+WSL／Linux 可用 `serialwrap connect 'sw1:…'` 或 `serialwrap connect --code-stdin` 啟動私有臨時 bench。回傳的 `share-…` 代號可搭配 `--bench` 執行 `session list`、`cmd submit`、`cmd status`；`benches` 顯示狀態。`serialwrap connect <臨時代號> --close` 中斷本機代理。網路失敗不會改連本機 daemon，也不重送 submit。獨立的 `serialwrap-share-client` helper 須放在 CLI 同目錄。詳見[單一 UART 分享](docs/share-uart.md)。
+
+Windows 可用 `serialwrap share COM5 --profile prpl-template` 分享這一個 COM。隔離 daemon 只開所選的埠，先驗證公開入口，通過後才印出五分鐘內有效的一次性連線碼。沒有 `--profile` 時遠端只能觀看。本機 console 在整場分享中固定為同一個 `telnet://127.0.0.1:<port>`，Tera Term 可同時觀看。`serialwrap share status` 查看狀態；Ctrl+C 或 `serialwrap share stop` 會先撤銷授權再釋放 COM，加上 `--keep-log <檔案>` 或 `--discard-log` 決定 RX 紀錄去留。`serialwrap-share.exe`、`serialwrapd.exe` 與固定版本的 `cloudflared.exe` 須放在 CLI 同目錄。發行 bundle 尚未包含分享用的檔案，Windows 原生與公網驗證也仍待完成。
 
 #### 發代號與入列（`tools/`）
 
