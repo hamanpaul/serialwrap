@@ -117,6 +117,27 @@ mod isolated {
             assert!(report.is_empty());
         }
     }
+    #[test]
+    fn pick_com_cancel_opens_nothing_when_report_pipe_is_read_end() {
+        let root = tempfile::tempdir().unwrap();
+        let mut p = base(root.path());
+        let recording = Arc::new(RecordingSerial { raw: FakeSerialBackend::new(), attempts: Mutex::new(Vec::new()) });
+        p.serial = recording.clone();
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let trace = stages.clone();
+        let (read, writer) = sw_pal::share_pipe::test_pipe().unwrap();
+        let raw = sw_pal::share_pipe::test_pipe_read_handle(&read);
+        let code = run_with_hooks(args(root.path(), raw), p, DaemonHooks {
+            trace: Some(Box::new(move |s| trace.lock().unwrap().push(s))), ..Default::default()
+        });
+        let scanned = stages.lock().unwrap().contains(&TraceEvent::InitialScan);
+        // 錯誤實作接管讀端後可能已關閉它；避免測試重複關閉。
+        if scanned || root.path().join("state").exists() { std::mem::forget(read); }
+        drop(sw_pal::share_pipe::SharePipe::inherited(writer).unwrap());
+        assert_eq!(code, 2);
+        assert!(!scanned, "回報讀端必須在初掃前拒絕");
+        assert!(recording.attempts.lock().unwrap().is_empty(), "無論指定或其他 COM 都不得嘗試開埠");
+    }
     fn call(endpoint: &str, method: &str, params: &str) -> PyValue {
         let mut conn = std::net::TcpStream::connect(endpoint.strip_prefix("tcp://").unwrap()).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();

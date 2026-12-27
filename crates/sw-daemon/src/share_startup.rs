@@ -91,3 +91,17 @@ mod tests {
         assert_eq!(env.var("SERIALWRAP_ENDPOINT").as_deref(), Some("tcp://127.0.0.1:0"));
     }
 }
+
+/// 只在分享入口嚴格驗證；一般 daemon 保留原本寬鬆設定讀取。
+pub fn validate_exclusion_types(cfg: &sw_proto::config_types::RuntimeConfig) -> bool {
+    use sw_proto::yaml11::YValue;
+    let Some(windows) = cfg.data.get_str("windows") else { return true; };
+    let YValue::Map(windows) = windows else { return false; };
+    for key in ["exclude_coms", "exclude_usb"] {
+        if let Some(value) = windows.get_str(key) {
+            let YValue::Seq(items) = value else { return false; };
+            if key == "exclude_coms" && items.iter().any(|v| !matches!(v, YValue::Str(_))) { return false; }
+        }
+    }
+    true
+}

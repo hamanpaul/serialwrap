@@ -1419,14 +1419,17 @@ fn run_guarded(argv: Vec<String>, platform: Platform, hooks: Hooks) -> i32 {
 
 fn run_inner(argv: Vec<String>, mut p: Platform, hooks: &Hooks) -> i32 {
     // 先以無 I/O 的路徑解析取得私有參數；分享模式不讀取既有 config。
-    if argv.iter().any(|s| s == "--share-device" || s.starts_with("--share-device=")) {
+    if argv.iter().skip(1).take_while(|s| s.as_str() != "--").any(|s| s == "--share-device" || s.starts_with("--share-device=")) {
         // 不讓一般程序繼承的非法 endpoint／目錄值干擾私有參數解析。
         let clean = EnvSnapshot::from_pairs(Vec::<(String, String)>::new());
         let base = match RuntimePaths::resolve(&clean, NativeTraits {
             default_endpoint_is_tcp: p.caps.native_backend == BackendKind::Win,
             path_flavor: flavor_of(&p.caps),
         }, &SysEnvHome(&*p.env)) { Ok(v) => v, Err(_) => return 2 };
-        let parsed = match parse_args(&argv, &base) { Ok(v) => v, Err((code, msg)) => { eprint!("{msg}"); return code; } };
+        let parsed = match parse_args_width(&argv, &base, help_width(&*p.env)) {
+            Ok(v) => v, Err((HELP_EXIT, help)) => { print!("{help}"); return 0; }
+            Err((code, msg)) => { eprint!("{msg}"); return code; }
+        };
         let Some(root) = parsed.share_root else { eprintln!("{PROG}: --share-root 必填"); return 2; };
         if parsed.share_report_pipe.is_none() || parsed.share_generation.is_none() {
             eprintln!("{PROG}: 分享模式必須指定繼承 pipe 與世代"); return 2;
@@ -1505,7 +1508,7 @@ fn run_inner(argv: Vec<String>, mut p: Platform, hooks: &Hooks) -> i32 {
         let (usb, warnings) = cfg.windows_exclude_usb();
         let warn = std::cell::RefCell::new(warnings);
         let excluded = cfg.windows_device_excludes(true, &|m| warn.borrow_mut().push(m));
-        if cfg_error.is_some() || !warn.borrow().is_empty() {
+        if cfg_error.is_some() || !crate::share_startup::validate_exclusion_types(&cfg) || !warn.borrow().is_empty() {
             eprintln!("{PROG}: SHARE_DEVICE_EXCLUDED: 排除設定無法完整驗證"); return 2;
         }
         let usb = usb.into_iter().map(|r| sw_pal::device_source::windows_usb::UsbExclusion { vid_pid: r.vid_pid, serial: r.serial, location: r.location }).collect();

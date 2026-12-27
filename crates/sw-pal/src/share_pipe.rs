@@ -28,6 +28,16 @@ impl SharePipe {
             let raw = usize::try_from(raw).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))? as *mut std::ffi::c_void;
             // SAFETY: GetFileType 不解參考 handle；只有有效 pipe 才接管。
             if unsafe { GetFileType(raw) } != FILE_TYPE_PIPE { return Err(io::ErrorKind::InvalidInput.into()); }
+            // PUBLIC_OBJECT_BASIC_INFORMATION 的固定前四欄及十個保留欄位。
+            // 查詢 GrantedAccess，不以寫零 bytes 探測，避免污染回報協定。
+            #[link(name = "ntdll")]
+            unsafe extern "system" {
+                fn NtQueryObject(handle: *mut std::ffi::c_void, class: i32, info: *mut std::ffi::c_void, len: u32, returned: *mut u32) -> i32;
+            }
+            let mut info = [0u32; 14];
+            // SAFETY: ObjectBasicInformation=0，info 為完整可寫緩衝區；不移交 handle。
+            let status = unsafe { NtQueryObject(raw, 0, info.as_mut_ptr().cast(), std::mem::size_of_val(&info) as u32, std::ptr::null_mut()) };
+            if status < 0 || info[1] & 2 == 0 { return Err(io::ErrorKind::InvalidInput.into()); } // FILE_WRITE_DATA
             Ok(Self(unsafe { File::from_raw_handle(raw) }))
         }
     }
@@ -59,4 +69,13 @@ pub fn test_pipe() -> io::Result<(File, u64)> {
         }
         Ok((unsafe { File::from_raw_handle(read) }, write as usize as u64))
     }
+}
+
+/// 測試刻意把讀端當成回報端；僅借用 handle，不移交所有權。
+#[cfg(feature = "test-fakes")]
+pub fn test_pipe_read_handle(read: &File) -> u64 {
+    #[cfg(unix)]
+    { use std::os::fd::AsRawFd; read.as_raw_fd() as u64 }
+    #[cfg(windows)]
+    { use std::os::windows::io::AsRawHandle; read.as_raw_handle() as usize as u64 }
 }

@@ -226,3 +226,11 @@ $ serialwrap --bench share-7k2m9h cmd status --cmd-id <上一步的命令ID>
 | W7 端到端、契約及發布判定 | 1–2 天 | 合流後跑 A1–A9、Windows 原生測試、release 體積與政策門檻；逐項附證據或保留未驗。 |
 
 發布判定以三個結果為準：**其他 COM 零開埠嘗試、未授權或已撤銷連線零派送、合法受邀者能在正常 `--bench … cmd` 路徑取得板子輸出且 Tera Term 同步可見**。這三項任何一項缺證據，都不應把 #414 列為 0.5.3 已完成。
+
+## W2 增量驗證界線
+
+分享入口會嚴格驗證已出現的 Windows 排除設定型別；一般 daemon 保留原解析行為。
+排除 COM、虛擬 console 對埠與開埠要求以同一實體 COM 鍵比對，接受設定中的 `COM5` 與 `\\.\COM5` 別名；`--share-device` 仍要求裸 `COM<n>`。
+裝置來源觀察到選定裝置消失即撤銷世代。已見過但身分未知者不能在後來接受另一身分；首次嘗試後若仍無法核對原板，拒絕再次開埠並要求重開分享。
+忙碌退避同時觀察 daemon 停止與該次 attach 作業取消；release 後不再增加底層 open 嘗試。Windows 繼承回報 handle 必須具備 pipe 寫入權限，驗證在初掃前完成。
+上述自動化案例只使用本機替身。Windows 原生 pipe、com0com、ACL、Job Object 與完整 Z2 發布證據仍為 **BLOCKED-OWNER**，交叉編譯不代表實跑。

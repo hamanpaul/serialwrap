@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/rpc_schema.json",
   "title": "serialwrap RPC contract",
-  "x-catalog-revision": 25,
+  "x-catalog-revision": 26,
   "x-wire": {
     "framing": "ndjson",
     "line_strip": true,
@@ -9174,7 +9174,7 @@
         "properties": {
           "endpoint": {
             "type": "string",
-            "pattern": "^tcp://127\\.0\\.0\\.1:[1-9][0-9]{0,4}$"
+            "pattern": "^tcp://127\\.0\\.0\\.1:(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
           },
           "generation": {
             "type": "string",

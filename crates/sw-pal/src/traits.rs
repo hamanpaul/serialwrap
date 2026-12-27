@@ -908,6 +908,13 @@ pub trait SerialBackend: Send + Sync {
         dev: &DevicePath,
         cfg: &SerialConfig,
     ) -> Result<Box<dyn SerialHandle>, OpenError>;
+    /// 分享退避可觀察作業取消；一般後端仍沿用單次 open 的既有語意。
+    fn open_exclusive_cancellable(
+        &self, dev: &DevicePath, cfg: &SerialConfig, _cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn SerialHandle>, OpenError> {
+        self.open_exclusive(dev, cfg)
+    }
+
 }
 
 pub trait SerialHandle: Send {
