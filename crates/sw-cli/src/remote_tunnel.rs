@@ -338,7 +338,7 @@ impl Registry {
                     .is_some_and(|name| name.ends_with(".json"))
             })
             .collect();
-        paths.sort();
+        sw_proto::sort::stable_sort(&mut paths);
         paths
             .into_iter()
             .filter_map(|path| {
@@ -595,7 +595,7 @@ pub fn status(ctx: &CliCtx<'_>, run_dir: &Path) -> PyDict {
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|name| name.starts_with("cm-"))
             .collect();
-        names.sort();
+        sw_proto::sort::stable_sort(&mut names);
         for name in names {
             let port = name
                 .strip_prefix("cm-")

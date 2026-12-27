@@ -61,12 +61,13 @@ def scenario_timeout(scenario: str, params: dict[str, Any]) -> float:
 
 class WorkerRunner:
     def __init__(self, base_bin: str | Path, cand_bin: str | Path, params: dict[str, Any], bench_root: Path,
-                 keep: bool = False) -> None:
+                 keep: bool = False, *, worker_module: str = "scripts.rust.bench_v053") -> None:
         # 一律絕對路徑：worker 與 daemon 會改變工作目錄（沙箱），相對路徑在雜湊核對通過後仍會失效
         self.bins = {"base": Path(os.path.abspath(base_bin)), "cand": Path(os.path.abspath(cand_bin))}
         self.params = params
         self.bench_root = Path(bench_root)
         self.keep = keep
+        self.worker_module = worker_module
         self.leftovers: list[int] = []
         self._wal_tpl: Path | None = None
         self.exes = [str(self.bins[s] / n) for s in self.bins for n in identity.EXE_NAMES]
@@ -93,7 +94,7 @@ class WorkerRunner:
             return RunResult(errors=["無法建立空的 user＋pid＋mount＋net namespace，不以未隔離方式替代"])
         result_path = root / "result.json"
         os.sync()  # 前一次 worker 的寫回（WAL 樣板複製、刪沙箱）不得拖累這次量測；兩側每次都做，所以對稱
-        argv = [sys.executable, "-u", "-m", "scripts.rust.bench_v053", "_worker", "--scenario", scenario,
+        argv = [sys.executable, "-u", "-m", self.worker_module, "_worker", "--scenario", scenario,
                 "--bin-dir", str(self.bins[side]), "--root", str(root), "--result", str(result_path), "--side", side,
                 "--params", json.dumps(params), "--bench-root", str(self.bench_root)]
         env = isolation.build_env(root)

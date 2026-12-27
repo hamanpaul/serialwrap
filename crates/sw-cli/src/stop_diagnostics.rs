@@ -83,7 +83,7 @@ pub fn identities(id: &crate::graceful_stop::DaemonIdentity) -> Vec<ProcIdentity
             identities.push(ProcIdentity { pid, start_ticks: None });
         }
     }
-    identities.sort_by_key(|id| id.pid);
+    sw_proto::sort::stable_sort_by_key(&mut identities, |id| id.pid);
     identities.dedup_by_key(|id| id.pid);
     identities
 }

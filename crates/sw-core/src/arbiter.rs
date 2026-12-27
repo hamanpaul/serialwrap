@@ -1020,7 +1020,7 @@ fn evict_history_locked(inner: &mut RegistryInner) {
             completed.push((done_at, cmd_id.clone()));
         }
     }
-    completed.sort_by(|left, right| left.0.cmp(&right.0));
+    sw_proto::sort::stable_sort_by(&mut completed, |left, right| left.0.cmp(&right.0));
 
     let excess = inner.records.len().saturating_sub(CMD_HISTORY_MAX);
     for (_, cmd_id) in completed.into_iter().take(excess) {

@@ -664,7 +664,7 @@ fn load_templates(
     }
 
     // passthrough 排最後，其餘維持 YAML 定義順序（穩定排序）
-    ordered.sort_by_key(|t| if t.platform == "passthrough" { 1 } else { 0 });
+    crate::sort::stable_sort_by_key(&mut ordered, |t| if t.platform == "passthrough" { 1 } else { 0 });
 
     Ok((templates, ordered, actual_default_name))
 }
@@ -841,7 +841,7 @@ pub fn load_profiles(profile_dir: &str, fs: &dyn ProfileFs) -> Result<LoadResult
     }
 
     let mut file_names = fs.list_dir(profile_dir).map_err(ConfigError::Os)?;
-    file_names.sort();
+    crate::sort::stable_sort(&mut file_names);
 
     for file_name in file_names {
         if !(file_name.ends_with(".yaml") || file_name.ends_with(".yml")) {

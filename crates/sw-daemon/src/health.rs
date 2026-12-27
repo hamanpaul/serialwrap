@@ -34,7 +34,7 @@ fn detect_multi_open(
     let Ok(mut daemons) = svc.procs.serialwrapd_instances() else {
         return (false, Vec::new(), PyDict::new(), "unknown");
     };
-    daemons.sort_by_key(|d| d.pid);
+    sw_proto::sort::stable_sort_by_key(&mut daemons, |d| d.pid);
     let multi_open = daemons.len() > 1;
     let rows: Vec<PyValue> = daemons
         .iter()

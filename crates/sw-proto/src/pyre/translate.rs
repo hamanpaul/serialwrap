@@ -41,11 +41,10 @@ fn translate_inner(parsed: &ParsedPattern, keep_all_groups: bool) -> Result<Stri
     if keep_all_groups {
         collect_captures(&parsed.expression, &mut used_groups);
     }
-    let group_map: BTreeMap<usize, usize> = used_groups
+    let group_map: BTreeMap<usize, usize> = crate::sort::collect_btree_map(used_groups
         .into_iter()
         .enumerate()
-        .map(|(index, original)| (original, index + 1))
-        .collect();
+        .map(|(index, original)| (original, index + 1)));
     let mut out = global_flag_prefix(parsed.global_flags);
     write_expr(
         &parsed.expression,

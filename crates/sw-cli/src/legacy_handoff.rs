@@ -270,7 +270,7 @@ pub(crate) fn identify(
             item.start_ticks = ctx.p.procs.proc_details(item.pid).and_then(|details| details.start_ticks);
         }
     }
-    tree.sort_by_key(|item| item.pid);
+    sw_proto::sort::stable_sort_by_key(&mut tree, |item| item.pid);
     Ok(LegacyDaemon { endpoint: endpoint.to_string(), version, pid: instance.pid, tree, details: root })
 }
 

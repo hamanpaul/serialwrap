@@ -222,14 +222,8 @@ impl DeviceWatcher {
         prev: &[(String, DeviceInfo)],
         cur: &[(String, DeviceInfo)],
     ) -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
-        let prev_by_id: BTreeMap<&str, &DeviceInfo> = prev
-            .iter()
-            .map(|(by_id, info)| (by_id.as_str(), info))
-            .collect();
-        let cur_by_id: BTreeMap<&str, &DeviceInfo> = cur
-            .iter()
-            .map(|(by_id, info)| (by_id.as_str(), info))
-            .collect();
+        let prev_by_id = snapshot_by_id(prev);
+        let cur_by_id = snapshot_by_id(cur);
 
         let mut added = Vec::new();
         let mut changed_added = Vec::new();
@@ -306,6 +300,15 @@ impl DeviceWatcher {
     }
 }
 
+// 逐筆插入保持鍵序與重複 by_id 後者勝，避免兩份收集器各產生泛型穩定排序。
+fn snapshot_by_id(rows: &[(String, DeviceInfo)]) -> BTreeMap<&str, &DeviceInfo> {
+    let mut by_id = BTreeMap::new();
+    for (id, info) in rows {
+        by_id.insert(id.as_str(), info);
+    }
+    by_id
+}
+
 /// 同一 by_id 的前後兩次掃描是否不同：實體路徑改指，或別名集合不同（順序不計）。
 fn device_changed(old: &DeviceInfo, new: &DeviceInfo) -> bool {
     if old.real_path != new.real_path {
@@ -365,6 +368,36 @@ impl Drop for WatcherHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_index_keeps_sorted_ids_and_last_duplicate() {
+        for ids in [vec![], vec!["a"], vec!["a", "b"], vec!["b", "a"], vec!["b", "a", "b"]] {
+            let rows: Vec<_> = ids.iter().enumerate().map(|(i, id)| {
+                ((*id).to_string(), DeviceInfo::new(*id, format!("fake-{i}")))
+            }).collect();
+            let expected: BTreeMap<_, _> = rows.iter().map(|(id, info)| (id.as_str(), info)).collect();
+            assert_eq!(snapshot_by_id(&rows), expected);
+            let (added, removed) = DeviceWatcher::diff(&[], &rows);
+            assert_eq!(added, expected.values().map(|info| (*info).clone()).collect::<Vec<_>>());
+            assert!(removed.is_empty());
+            let (added, removed) = DeviceWatcher::diff(&rows, &[]);
+            assert!(added.is_empty());
+            assert_eq!(removed, expected.values().map(|info| (*info).clone()).collect::<Vec<_>>());
+        }
+        let prev = vec![
+            ("b".into(), DeviceInfo::new("b", "old-b")),
+            ("a".into(), DeviceInfo::new("a", "old-a")),
+            ("b".into(), DeviceInfo::new("b", "last-b")),
+        ];
+        let cur = vec![
+            ("b".into(), DeviceInfo::new("b", "discarded-b")),
+            ("c".into(), DeviceInfo::new("c", "new-c")),
+            ("b".into(), DeviceInfo::new("b", "new-b")),
+        ];
+        let (added, removed) = DeviceWatcher::diff(&prev, &cur);
+        assert_eq!(added, vec![cur[1].1.clone(), cur[2].1.clone()]);
+        assert_eq!(removed, vec![prev[1].1.clone(), prev[2].1.clone()]);
+    }
 
     #[test]
     fn panic_message_handles_str_string_and_non_string_payloads() {

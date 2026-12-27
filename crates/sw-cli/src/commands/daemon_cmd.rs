@@ -1202,7 +1202,7 @@ fn capture_daemon_identity_with_status(
             }
         }
     }
-    tree.sort_by_key(|item| item.pid);
+    sw_proto::sort::stable_sort_by_key(&mut tree, |item| item.pid);
     tree.dedup_by_key(|item| item.pid);
     (
         crate::graceful_stop::DaemonIdentity {
@@ -1279,7 +1279,7 @@ pub(crate) fn capture_reconcile_daemon_identity(
             });
         }
     }
-    identity.tree.sort_by_key(|item| item.pid);
+    sw_proto::sort::stable_sort_by_key(&mut identity.tree, |item| item.pid);
     identity.tree.dedup_by_key(|item| item.pid);
     identity.known = !identity.tree.is_empty();
     Ok(identity)

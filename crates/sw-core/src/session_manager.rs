@@ -3433,10 +3433,9 @@ impl Shared {
             // BC-34 Y12：裝置表的鍵改用 manager 稱呼該裝置的名稱（同一塊板的其他路徑對回宣告它的 target），與 session 的
             // `device_by_id` 在同一臨界區比對，之後所有以 by_id 字串相等判斷的路徑照常成立。
             let classified = self.classify_devices_locked(&inner, snapshot, &released, &idle);
-            let new: BTreeMap<String, DeviceInfo> = classified
+            let new: BTreeMap<String, DeviceInfo> = sw_proto::sort::collect_btree_map(classified
                 .iter()
-                .map(|(key, _, info)| (key.clone(), info.clone()))
-                .collect();
+                .map(|(key, _, info)| (key.clone(), info.clone())));
             inner.raw_devices = snapshot.to_vec();
             if inner.stopping {
                 // SC-11：stopping 後熱插不 open、不建 session（自動路徑只記 log）。
@@ -3658,10 +3657,9 @@ impl Shared {
         snapshot: &[(String, DeviceInfo)],
         released: &HashSet<String>,
     ) -> BTreeMap<String, DeviceInfo> {
-        self.classify_devices_locked(inner, snapshot, released, &HashSet::new())
+        sw_proto::sort::collect_btree_map(self.classify_devices_locked(inner, snapshot, released, &HashSet::new())
             .into_iter()
-            .map(|(key, _, info)| (key, info))
-            .collect()
+            .map(|(key, _, info)| (key, info)))
     }
 
     /// `named_devices_locked` 加上每個裝置的歸屬（`DeviceClaim`），依鍵排序；同名者以掃描順序第一個為準。`idle` 見
@@ -3731,7 +3729,7 @@ impl Shared {
                 wait_allowed && matches!(claim, DeviceClaim::Unknown | DeviceClaim::Session);
             let mut names: Vec<String> =
                 device_names(info).into_iter().map(str::to_string).collect();
-            names.sort();
+            sw_proto::sort::stable_sort(&mut names);
             match old.remove(id) {
                 Some(mut s) if waitable => {
                     if s.names != names {
@@ -4684,7 +4682,7 @@ impl Shared {
                 .into_iter()
                 .filter(|(sid, _)| self.session_state(sid).as_deref() == Some("DETACHED"))
                 .collect();
-            detached.sort_by_key(|(_, act)| *act);
+            sw_proto::sort::stable_sort_by_key(&mut detached, |(_, act)| *act);
             if let Some((sid, _)) = detached.into_iter().next() {
                 if !op.cancelled.load(Ordering::SeqCst) {
                     self.rebind_detached(&sid, by_id, op);
@@ -9662,7 +9660,7 @@ impl SessionManager {
                         .any(|e| &e.profile.device_by_id == *b)
             })
             .collect();
-        ordered.sort_by_key(|b| device_sort_key(b, None));
+        sw_proto::sort::stable_sort_by_key(&mut ordered, |b| device_sort_key(b, None));
         let mut idx = 0usize;
         for b in ordered {
             if inner.pending_com.contains_key(b) {
@@ -10034,7 +10032,7 @@ impl SessionManager {
             let hook = lock(&self.shared.list_snapshot_hook).take();
             if let Some(hook) = hook { hook(); }
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        sw_proto::sort::stable_sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
         let sids: Vec<_> = entries.iter().map(|(sid, _, _, _)| sid.clone()).collect();
         // 計畫 C1（Q6）：一次請求只掃一次 `/proc`，全部 session 共用同一份快照。
         self.shared.send_console_scan_all(&sids);
@@ -10128,7 +10126,7 @@ impl SessionManager {
             .values()
             .map(|entry| (entry.sid.clone(), entry.profile.com.clone()))
             .collect();
-        sessions.sort_by(|a, b| a.0.cmp(&b.0));
+        sw_proto::sort::stable_sort_by(&mut sessions, |a, b| a.0.cmp(&b.0));
         // 計畫 C1（Q6）：同 `list_sessions`，一次快照共用。
         let sids: Vec<String> = sessions.iter().map(|(sid, _)| sid.clone()).collect();
         self.shared.send_console_scan_all(&sids);
@@ -10320,7 +10318,7 @@ impl SessionManager {
             .values()
             .map(|d| (d.by_id.clone(), d.real_path.clone()))
             .collect();
-        devices.sort();
+        sw_proto::sort::stable_sort(&mut devices);
         devices
             .into_iter()
             .map(|(by_id, real_path)| pydict! { "by_id" => by_id, "real_path" => real_path })
@@ -12545,7 +12543,7 @@ impl SessionManager {
                 fence.thaw_handoff();
             }
         }
-        unconverged.sort();
+        sw_proto::sort::stable_sort(&mut unconverged);
         unconverged.dedup();
         unconverged
     }
@@ -12771,7 +12769,7 @@ impl SessionManager {
             .iter()
             .map(|(by_id, rec)| (by_id.clone(), rec.token))
             .collect();
-        custody.sort();
+        sw_proto::sort::stable_sort(&mut custody);
         for (by_id, token) in custody {
             if reported.contains(&by_id) {
                 continue;
@@ -12817,7 +12815,7 @@ impl SessionManager {
             .filter(|by_id| !reported.contains(*by_id))
             .cloned()
             .collect();
-        late.sort();
+        sw_proto::sort::stable_sort(&mut late);
         let mut late_inflight_settled = true;
         for by_id in late {
             let settled = wait_attach(&by_id);
@@ -12836,7 +12834,7 @@ impl SessionManager {
     /// 目前全部 session 的 id（排序；不查詢 actor，停機收尾時 actor 可能已結束）。
     pub fn session_ids(&self) -> Vec<String> {
         let mut sids: Vec<String> = lock(&self.shared.inner).sessions.keys().cloned().collect();
-        sids.sort();
+        sw_proto::sort::stable_sort(&mut sids);
         sids
     }
 
@@ -13356,7 +13354,7 @@ impl crate::event_engine::BridgeQueries for SessionManager {
             .values()
             .map(|e| e.profile.com.clone())
             .collect();
-        coms.sort();
+        sw_proto::sort::stable_sort(&mut coms);
         coms
     }
 }

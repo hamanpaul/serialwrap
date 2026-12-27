@@ -499,17 +499,25 @@ def test_idle_conn4_records_raw_counters_without_weakening_missing_thread_guard(
 
         def call(self, method):
             calls.append(method)
-            return {"ok": True}
+            return {"ok": True, "pong": True}
 
         def close(self):
             pass
+
+    # 取樣結束後的成果核對也要經過替身，兩個查詢都必須發生。
+    checked = []
+
+    def final_rpc(method):
+        checked.append(method)
+        return {"health.status": {"ok": True, "pid": 123, "running": True, "sessions": 1},
+                "session.list": {"ok": True, "sessions": [{"com": "COM0", "state": "READY"}]}}[method]
 
     monkeypatch.setattr(scenarios.time, "sleep", lambda _: None)
     monkeypatch.setattr(rig, "RpcConn", Conn)
     monkeypatch.setattr(rig, "snap", lambda _: next(snaps))
     monkeypatch.setattr(rig, "status_kb", lambda *_: 0)
     ctx = SimpleNamespace(scenario="idle_conn4", boards=lambda _: None,
-                          daemon=lambda *_: SimpleNamespace(pid=123, sock="/fake/sw.sock"),
+                          daemon=lambda *_: SimpleNamespace(pid=123, sock="/fake/sw.sock", rpc=final_rpc),
                           params={"idle_warmup": 15, "idle_duration": 60}, note_procs=lambda: None,
                           cleanup=rig.Cleanup(), extras={})
     scenarios.idle(ctx)
@@ -518,6 +526,7 @@ def test_idle_conn4_records_raw_counters_without_weakening_missing_thread_guard(
     assert raw["delta"] == rig.delta(a, b)
     assert raw["wake_per_s"] == (None if gone else 5.0)
     assert calls == ["health.ping"] * 4
+    assert checked == ["health.status", "session.list"]
 
 
 def test_delta_rejects_a_counter_that_went_backwards():

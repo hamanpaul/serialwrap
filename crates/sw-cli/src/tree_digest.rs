@@ -73,7 +73,7 @@ impl TreeSource for NativeTreeSource {
 
 /// 依相對路徑位元組序彙總 relpath、NUL、檔案 SHA-256 與換行。
 pub(crate) fn digest_file_pairs(mut files: Vec<(String, String)>) -> String {
-    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    sw_proto::sort::stable_sort_by(&mut files, |a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     let mut material = String::new();
     for (relative, digest) in files {
         material.push_str(&relative);
@@ -104,7 +104,7 @@ fn collect_into(
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), String> {
     let mut names = source.list_dir(root)?;
-    names.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    sw_proto::sort::stable_sort_by(&mut names, |a, b| a.as_bytes().cmp(b.as_bytes()));
     for name in names {
         let path = root.join(&name);
         let is_symlink = source.is_symlink(&path)?;
