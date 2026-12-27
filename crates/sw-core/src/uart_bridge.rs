@@ -6276,10 +6276,26 @@ impl RxSnapshot {
     /// 同一快照在較早一批發布當下的內容：只保留到該批為止的文字與其水位。
     pub(crate) fn as_published_at(&self, batch: &PublishedBatch) -> RxSnapshot {
         let chars = usize::try_from(batch.end_offset.saturating_sub(self.base)).unwrap_or(usize::MAX);
+        // 逐欄位複製：`..self.clone()` 會先複製整份 `text` 再丟掉。
         RxSnapshot {
-            text: self.text.chars().take(chars).collect(),
+            base: self.base,
+            line_prefix_before_from: self.line_prefix_before_from.clone(),
+            line_prefix_fresh_for_evidence: self.line_prefix_fresh_for_evidence,
+            text: crate::command_completion::char_slice(&self.text, 0..chars),
             watermark: batch.watermark,
-            ..self.clone()
+            last_wal_seq: self.last_wal_seq,
+            line_activity_mono: self.line_activity_mono,
+            line_activity_generation: self.line_activity_generation,
+            active_epoch: self.active_epoch,
+            active_prompt_regex: self.active_prompt_regex.clone(),
+            human_tx_state: self.human_tx_state.clone(),
+            human_submit_start_count: self.human_submit_start_count,
+            human_in_flight: self.human_in_flight,
+            tx_submit_pending: self.tx_submit_pending,
+            trimmed_before_from: self.trimmed_before_from,
+            revision: self.revision,
+            prompt_revision: self.prompt_revision,
+            prompt_evidence: self.prompt_evidence.clone(),
         }
     }
 }
@@ -10312,6 +10328,37 @@ mod issue364_resume_scan_tests {
             1,
         );
         assert_eq!(scan.adopted, vec![11]);
+    }
+}
+
+#[cfg(test)]
+mod published_snapshot_tests {
+    use super::{ActorDispatchGate, PublishedBatch, RxShared, RxSnapshot};
+    use crate::command_completion::allocation_bytes;
+
+    /// D6／G2：取較早一批發布當下的內容時，只複製到該批為止的文字，其餘欄位與原快照相同。
+    #[test]
+    fn earlier_published_view_copies_only_the_text_it_keeps() {
+        for unit in ["x", "中"] {
+            let gate = ActorDispatchGate::new_for_session(r"(?m)^root@t:.*# ");
+            let rx = RxShared::new_with_actor_dispatch_gate(65_536, 0, gate);
+            rx.activate_epoch(1);
+            rx.append(unit.repeat(32_000).as_bytes(), 1, 1, 1);
+            let snapshot = rx.snapshot_from(0);
+            assert_eq!(snapshot.text.chars().count(), 32_000);
+            for kept in [0usize, 10, 32_000, 40_000] {
+                let batch = PublishedBatch {
+                    end_offset: snapshot.base + kept as u64,
+                    watermark: (1, 7),
+                    published_at: 1,
+                };
+                let (view, total, _) = allocation_bytes::measure(|| snapshot.as_published_at(&batch));
+                let text: String = snapshot.text.chars().take(kept).collect();
+                assert!(total <= text.len() + 256, "保留 {} bytes 卻配置 {total}", text.len());
+                let expected = RxSnapshot { text, watermark: (1, 7), ..snapshot.clone() };
+                assert_eq!(format!("{view:?}"), format!("{expected:?}"));
+            }
+        }
     }
 }
 
