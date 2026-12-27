@@ -22,6 +22,73 @@ pub fn wait(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// 先關閉同目錄暫存檔，再以 rename 一次發布完整 PID。
+pub fn publish_console_pid(root: &Path, pid: u32) {
+    assert!(pid != 0, "console 子行程 PID 不可為零");
+    let pending = root.join("console-child-pid.tmp");
+    {
+        let mut file = File::create(&pending).unwrap();
+        writeln!(file, "{pid}").unwrap();
+    }
+    fs::rename(pending, root.join("console-child-pid")).unwrap();
+}
+
+fn read_console_pid_for(path: &Path, limit: Duration) -> std::io::Result<u32> {
+    let end = Instant::now() + limit;
+    loop {
+        let last = fs::read_to_string(path);
+        if let Ok(text) = &last {
+            if let Some(line) = text.strip_suffix('\n') {
+                if let Ok(pid) = line.parse::<u32>() {
+                    if pid != 0 { return Ok(pid); }
+                }
+            }
+        }
+        if Instant::now() >= end {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,
+                format!("等待完整非零 PID {path:?} 逾時，最後 {last:?}")));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 正式入口與 fake 控制事件共用有界讀取；不存在、零值與部分內容皆不能當成成品。
+pub fn read_console_pid(path: &Path) -> u32 {
+    read_console_pid_for(path, LIMIT).expect("host 發布完整 PID")
+}
+
+#[cfg(test)]
+mod pid_tests {
+    use super::*;
+
+    #[test]
+    fn missing_partial_zero_and_malformed_pid_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("console-child-pid");
+        assert!(read_console_pid_for(&path, Duration::ZERO).is_err());
+        for text in ["", "123", "0\n", "oops\n", "12\n34\n", "4294967296\n"] {
+            fs::write(&path, text).unwrap();
+            assert!(read_console_pid_for(&path, Duration::ZERO).is_err(), "{text:?}");
+        }
+        publish_console_pid(root.path(), 123);
+        assert_eq!(read_console_pid(&path), 123);
+        assert!(!root.path().join("console-child-pid.tmp").exists());
+    }
+
+    #[test]
+    fn reader_waits_for_atomic_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("console-child-pid");
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let reader = std::thread::spawn(move || tx.send(read_console_pid(&path)).unwrap());
+        // 未發布時讀取不能提早返回；短 timeout 只用於此負面斷言，完整等待仍為 LIMIT。
+        assert!(matches!(rx.recv_timeout(Duration::from_millis(50)), Err(crossbeam_channel::RecvTimeoutError::Timeout)));
+        publish_console_pid(root.path(), 456);
+        assert_eq!(rx.recv_timeout(LIMIT).unwrap(), 456);
+        reader.join().unwrap();
+    }
+}
+
 /// 檔案建立不等於寫完；等待精確內容，保留最後讀值供忙碌 runner 診斷。
 pub fn wait_text(path: &Path, expected: &str) {
     let end = Instant::now() + LIMIT;

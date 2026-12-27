@@ -13,20 +13,34 @@ use win::*;
 fn console_child() -> bool {
     let Ok(mode) = std::env::var("SW_269_MODE") else { return false; };
     if mode == "console-host" {
-        // 私有 console 的 host 只回收子行程；真正的 daemon 另以 NEW_PROCESS_GROUP 建立。
+        // 私有 console 的 host 啟動正式 CLI 或回收 fake 子行程。
         let root = std::path::PathBuf::from(std::env::var_os("SW_269_ROOT").unwrap());
         let formal = std::env::var("SW_269_CHILD_MODE").as_deref() == Ok("formal");
-        let mut cmd = if formal {
-            std::process::Command::new(std::env::var_os("SW_TEST_SERIALWRAPD")
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_serialwrapd").into()))
-        } else { std::process::Command::new(std::env::current_exe().unwrap()) };
-        if !formal {
-            cmd.args(["--exact", &std::env::var("SW_269_NODE").unwrap(), "--nocapture", "--test-threads=1"])
-                .env("SW_269_MODE", std::env::var("SW_269_CHILD_MODE").unwrap());
+        if formal {
+            // 經正式 CLI 啟動 detached daemon；host 與 CLI 同屬本測試的私有 console。
+            let mut cmd = std::process::Command::new(root.join("bin/serialwrap.exe"));
+            cmd.args(["daemon", "start"]).stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(fs::File::create(root.join("starter.json")).unwrap()));
+            let mut starter = ChildGuard(cmd.spawn().unwrap());
+            let mut status = None;
+            wait("正式 daemon start 完成", || { status = starter.0.try_wait().unwrap(); status.is_some() });
+            assert!(status.unwrap().success(), "正式 CLI 啟動失敗");
+            let result = pyjson::loads(&fs::read_to_string(root.join("starter.json")).unwrap()).unwrap();
+            assert_eq!(result["ok"], true);
+            let pid = u32::try_from(result["pid"].as_i64().unwrap()).unwrap();
+            publish_console_pid(&root, pid);
+            wait("父行程要求關閉啟動終端", || root.join("host-stop").exists());
+            sw_pal::test_support::close_test_console().expect("關閉本測試的私有 console");
+            // WM_CLOSE 非同步；預設 console handler 應終止 host，禁止主動退出掩蓋未關窗。
+            wait("console 關閉應結束 host", || false);
+            unreachable!();
         }
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", &std::env::var("SW_269_NODE").unwrap(), "--nocapture", "--test-threads=1"])
+            .env("SW_269_MODE", std::env::var("SW_269_CHILD_MODE").unwrap());
         cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
         let mut daemon = ChildGuard(sw_pal::test_support::spawn_console_process_group(cmd).unwrap());
-        fs::write(root.join("console-child-pid"), daemon.0.id().to_string()).unwrap();
+        publish_console_pid(&root, daemon.0.id());
         let end = std::time::Instant::now() + Duration::from_secs(180);
         let code = loop {
             if let Some(status) = daemon.0.try_wait().unwrap() { break status.code().unwrap_or(1); }
@@ -57,19 +71,33 @@ fn send_break(env: &Sandbox, node: &str, pid: u32) {
     assert!(sender.exited().success(), "{}", sender.stderr());
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 #[test]
 fn formal_console_control_stops_and_releases_lock() {
     if console_child() { return; }
     let mut env = Sandbox::new();
     // 正式執行檔用不匹配任何裝置的 allowlist 隔離；不使用 fixture 替代正式 main。
     env.vars.insert("SERIALWRAP_TEST_DEVICE_ALLOWLIST".into(), "issue269-no-device".into());
+    fs::write(env.path("config/config.yaml"), format!("supervision_mode: on-demand\nsocket_path: {}\n", json(&env.endpoint))).unwrap();
+    let daemon_bin = std::env::var_os("SW_TEST_SERIALWRAPD")
+        .map(std::path::PathBuf::from).unwrap_or_else(|| env!("CARGO_BIN_EXE_serialwrapd").into());
+    let cli_bin = std::env::var_os("SW_TEST_SERIALWRAP").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| daemon_bin.parent().unwrap().join("serialwrap.exe"));
+    fs::create_dir_all(env.path("bin")).unwrap();
+    fs::copy(&daemon_bin, env.path("bin/serialwrapd.exe")).unwrap();
+    fs::copy(&cli_bin, env.path("bin/serialwrap.exe")).expect("需提供與 daemon 同版的正式 CLI");
     let node = "formal_console_control_stops_and_releases_lock";
-    let mut daemon = env.fixture(node, "formal", true);
+    let mut running = InstalledSuccessor::new(env.endpoint.clone(), &env.path(""));
+    let mut host = env.fixture(node, "formal", true);
+    let pid = read_console_pid(&env.path("console-child-pid"));
+    running.acquire(pid);
     env.wait_call("正式入口已啟動", "health.ping", "{}", |v| v["ok"] == true);
-    let pid = fs::read_to_string(env.path("console-child-pid")).unwrap().parse().unwrap();
-    send_break(&env, node, pid);
-    assert_eq!(daemon.exited().code(), Some(0), "{}", daemon.stderr());
+    assert_eq!(env.call("health.status", "{}")["pid"].as_i64(), Some(i64::from(pid)));
+    fs::write(env.path("host-stop"), b"").unwrap();
+    host.exited();
+    assert_eq!(env.call("health.ping", "{}")["ok"], true, "啟動終端關閉後原 daemon 必須繼續服務");
+    assert_eq!(env.call("health.status", "{}")["pid"].as_i64(), Some(i64::from(pid)), "不得由另一個 daemon 取代");
+    running.stop();
     assert!(stream(&env.endpoint).is_err());
     let mut successor = env.daemon();
     env.wait_call("正式入口可重新取得鎖", "health.ping", "{}", |v| v["ok"] == true);
@@ -77,7 +105,7 @@ fn formal_console_control_stops_and_releases_lock() {
     assert_eq!(successor.exited().code(), Some(0), "{}", successor.stderr());
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 #[test]
 fn endpoint_acl_write_failure_is_nonfatal() {
     if std::env::var("SW_269_MODE").as_deref() == Ok("endpoint") {
@@ -100,7 +128,7 @@ fn endpoint_acl_write_failure_is_nonfatal() {
     acl.restore();
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 #[test]
 fn acl_backup_failure_does_not_abort_cleanup() {
     if std::env::var("SW_269_MODE").as_deref() == Ok("acl-backup-failure") {
@@ -118,7 +146,7 @@ fn acl_backup_failure_does_not_abort_cleanup() {
 }
 
 /// Windows 不掃 UART holders；權限不足不是此平台可到達的狀態（serial.rs WindowsUartExclusive）。
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 #[test]
 fn native_holder_scan_is_explicitly_unsupported() {
     use sw_pal::traits::HolderScanStatus;
@@ -256,9 +284,10 @@ mod fake {
                 fs::write(grant_root.join("handoff-baseline-tx"), grant_dev.tx_since(0)).unwrap();
                 fs::write(grant_root.join("handoff-baseline-opens"), grant_dev.open_count().to_string()).unwrap();
             }) as Box<dyn Fn() + Send + Sync>),
-            // 延伸 handoff 排空窗口；背景事件完成以前，不能進入 shutdown_freeze。
-            before_shutdown_freeze: hooks_window.then(|| Box::new(move || {
-                wait("背景事件驗證完成才進入 shutdown freeze", || window_root.join("background-verified").exists());
+            // 計時執行緒在停止受理前等父行程驗證，避免三秒期限與背景刺激競速。
+            before_handoff_stop_accept: hooks_window.then(|| Box::new(move || {
+                fs::write(window_root.join("drain-expired"), b"").unwrap();
+                wait("背景事件驗證完成才停止受理", || window_root.join("background-verified").exists());
                 fs::write(window_root.join("window-verified"), b"").unwrap();
             }) as Box<dyn Fn() + Send + Sync>),
             before_state_commit: (mode == "before").then(|| commit_hook("before")),
@@ -316,7 +345,7 @@ mod fake {
         for line in wal.lines() { assert!(pyjson::loads(line).is_ok(), "不完整 WAL：{line}"); }
     }
 
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     #[test]
     fn state_acl_failure_exits_before_open() {
         if child() { return; }
@@ -331,7 +360,7 @@ mod fake {
         acl.restore();
     }
 
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     #[test]
     fn wal_acl_failure_blocks_login_probe() {
         if child() { return; }
@@ -352,7 +381,7 @@ mod fake {
         stop(&env, &mut d);
     }
 
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     #[test]
     fn wal_fault_splits_agent_and_auto_tx() {
         if child() { return; }
@@ -475,11 +504,11 @@ mod fake {
             id
         }).collect();
         if console {
-            send_break(&env, node, fs::read_to_string(env.path("console-child-pid")).unwrap().parse().unwrap());
+            send_break(&env, node, read_console_pid(&env.path("console-child-pid")));
         } else { assert_eq!(env.call("daemon.stop", "{}")["ok"], true); }
         if double {
             wait("第一個控制事件已進停止序", || env.path("stopping").exists());
-            send_break(&env, node, fs::read_to_string(env.path("console-child-pid")).unwrap().parse().unwrap());
+            send_break(&env, node, read_console_pid(&env.path("console-child-pid")));
             fs::write(env.path("go"), b"").unwrap();
         }
         assert_eq!(d.exited().code(), Some(0), "{}", d.stderr());
@@ -503,13 +532,13 @@ mod fake {
         control_stop("fake::rpc_stop_flushes_nonempty_queue", false, false);
     }
 
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     #[test]
     fn console_control_orderly_stop_flushes_and_releases_lock() {
         if child() { return; }
         control_stop("fake::console_control_orderly_stop_flushes_and_releases_lock", false, true);
     }
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     #[test]
     fn second_console_control_keeps_orderly_stop() {
         if child() { return; }
@@ -567,22 +596,34 @@ mod fake {
     #[test]
     fn handoff_drain_background_device_and_console_zero_tx() {
         if child() { return; }
+        handoff_window_case("fake::handoff_drain_background_device_and_console_zero_tx", false);
+    }
+
+    #[test]
+    fn handoff_drain_background_sampling_survives_delayed_parent() {
+        if child() { return; }
+        handoff_window_case("fake::handoff_drain_background_sampling_survives_delayed_parent", true);
+    }
+
+    fn handoff_window_case(node: &str, wait_deadline: bool) {
         let env = Sandbox::new();
-        let mut d = start(&env, "fake::handoff_drain_background_device_and_console_zero_tx", "handoff-window");
+        let mut d = start(&env, node, "handoff-window");
         wait("TCP console 已登記", || matches!(&env.call("session.console_list", RELEASE)["consoles"], PyValue::List(v) if v.len() == 1));
         let granted = env.call("daemon.handoff_stop", r#"{"reason":"update"}"#);
         let replied = std::time::Instant::now();
         assert_eq!(granted["ok"], true, "{granted:?}");
         assert_eq!(granted["stopping"], true);
         let before = fs::read(env.path("handoff-baseline-tx")).unwrap();
-        assert_eq!(env.call("health.ping", "{}")["ok"], true, "排空窗口仍接受唯讀 RPC");
+        // 強制讓計時執行緒先到期，重現父行程被換出的排程反例。
+        if wait_deadline { wait("計時執行緒抵達同步點", || env.path("drain-expired").exists()); }
+        assert_eq!(env.call("health.ping", "{}")["ok"], true, "刺激與取樣前仍須接受 RPC");
         fs::write(env.path("background-trigger"), b"").unwrap();
         wait("裝置移除、接回與 console 行均已觸發", || env.path("background-done").exists());
-        assert_eq!(fs::read(env.path("background-tx")).unwrap(), before, "shutdown freeze 前背景刺激零 TX");
-        assert_eq!(fs::read(env.path("background-opens")).unwrap(), fs::read(env.path("handoff-baseline-opens")).unwrap(), "shutdown freeze 前不重開裝置");
+        assert_eq!(fs::read(env.path("background-tx")).unwrap(), before, "停止受理前背景刺激零 TX");
+        assert_eq!(fs::read(env.path("background-opens")).unwrap(), fs::read(env.path("handoff-baseline-opens")).unwrap(), "停止受理前不重開裝置");
         fs::write(env.path("background-verified"), b"").unwrap();
         assert_eq!(d.exited().code(), Some(0), "{}", d.stderr());
-        assert!(env.path("window-verified").exists(), "所有刺激必須完成於 shutdown freeze 前");
+        assert!(env.path("window-verified").exists(), "所有刺激與取樣必須完成於停止受理前");
         // 對照 Python 的 3 秒排空窗口；只量測事件間隔，不靠固定 sleep 猜測背景作業完成。
         assert!(replied.elapsed() + Duration::from_millis(500) >= Duration::from_secs(3), "窗口結束前不得退出");
         assert_eq!(fs::read(env.path("final-tx")).unwrap(), before, "交接回覆後，背景重探與 console 行均零 TX");

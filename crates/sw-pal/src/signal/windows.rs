@@ -6,7 +6,7 @@ use crossbeam_channel::{Receiver, Sender};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::{
     Foundation::GetLastError,
-    System::Console::{AttachConsole, SetConsoleCtrlHandler, ATTACH_PARENT_PROCESS, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT},
+    System::Console::{SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT},
 };
 
 use crate::traits::{windows_win32_error, PalResult, SignalWait};
@@ -27,11 +27,6 @@ impl SignalWait for WindowsSignalWait {
         if *registered {
             return Ok(());
         }
-
-        // 正式 daemon 是 GUI subsystem，不會自動繼承父行程的 console。
-        // 僅附加父行程；無 console 的排程工作維持 headless，不建立視窗或改其他行程。
-        // 已附加時 API 回 ERROR_ACCESS_DENIED，仍保留原 console 並照常註冊 handler。
-        unsafe { AttachConsole(ATTACH_PARENT_PROCESS); }
 
         // 安全性：callback 只會將停止事件送進行程共用的 channel。
         if unsafe { SetConsoleCtrlHandler(Some(handle_console_control), 1) } == 0 {

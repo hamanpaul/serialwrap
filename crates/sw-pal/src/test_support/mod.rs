@@ -45,6 +45,11 @@ pub fn attach_test_console(pid: u32) -> io::Result<()> {
     platform::attach_test_console(pid)
 }
 
+/// 僅供已由 spawn_private_console 建立的 host：要求關閉自己的私有 console 視窗。
+pub fn close_test_console() -> io::Result<()> {
+    platform::close_test_console()
+}
+
 /// 以 RST 關閉測試持有的 TCP stream，確保 server 的回應寫入失敗。
 pub fn reset_tcp_stream(stream: std::net::TcpStream) -> io::Result<()> {
     platform::reset_tcp_stream(stream)
@@ -166,6 +171,17 @@ mod platform {
         Ok(())
     }
 
+    pub fn close_test_console() -> io::Result<()> {
+        use windows_sys::Win32::System::Console::GetConsoleWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        // 安全性：此函式只由測試的私有 host 呼叫，不尋找或關閉其他視窗。
+        let window = unsafe { GetConsoleWindow() };
+        if window.is_null() || unsafe { PostMessageW(window, WM_CLOSE, 0, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub fn reset_tcp_stream(stream: std::net::TcpStream) -> io::Result<()> {
         use std::os::windows::io::AsRawSocket;
         use windows_sys::Win32::Networking::WinSock::{setsockopt, WSAGetLastError, LINGER, SOL_SOCKET, SO_LINGER};
@@ -234,6 +250,8 @@ mod platform {
     pub fn attach_test_console(_pid: u32) -> io::Result<()> {
         Err(unsupported())
     }
+
+    pub fn close_test_console() -> io::Result<()> { Err(unsupported()) }
 
     #[cfg(unix)]
     pub fn reset_tcp_stream(stream: std::net::TcpStream) -> io::Result<()> {

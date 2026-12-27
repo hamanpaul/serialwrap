@@ -41,9 +41,32 @@ def test_control_stop_includes_formal_executable():
     assert "formal_console_control_stops_and_releases_lock" in text
 
 
-def test_gui_daemon_attaches_parent_console_before_handler():
-    text = source("crates/sw-pal/src/signal/windows.rs")
-    assert text.index("AttachConsole(ATTACH_PARENT_PROCESS)") < text.index("SetConsoleCtrlHandler(Some(handle_console_control)")
+def test_formal_start_closes_private_console_and_preserves_pid():
+    text = source("crates/sw-daemon/tests/windows_lifecycle.rs")
+    assert 'cmd.args(["daemon", "start"])' in text
+    assert "sw_pal::test_support::close_test_console()" in text
+    body = text.split("fn formal_console_control_stops_and_releases_lock()", 1)[1].split("#[cfg(", 1)[0]
+    assert body.index("host.exited()") < body.index('env.call("health.ping"') < body.index("running.stop()")
+    assert body.count('Some(i64::from(pid))') == 2
+
+
+def test_gui_daemon_never_attaches_starter_console():
+    for base in (ROOT / "crates").glob("*/src"):
+        for path in base.rglob("*.rs"):
+            if "test_support" not in path.parts:
+                assert "AttachConsole" not in path.read_text(encoding="utf-8"), str(path)
+    assert '#![windows_subsystem = "windows"]' in source("crates/sw-daemon/src/main.rs")
+    text = source("crates/sw-pal/src/process/windows.rs")
+    assert "DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP" in text
+
+
+def test_console_pid_uses_atomic_publisher_and_shared_reader():
+    text = source("crates/sw-daemon/tests/windows_lifecycle.rs")
+    assert "publish_console_pid(&root" in text
+    assert text.count('read_console_pid(&env.path("console-child-pid"))') == 3
+    support = source("crates/sw-daemon/tests/support/windows_native.rs")
+    assert "fs::rename" in support
+    assert "pid != 0" in support
 
 
 def test_recover_stop_preserves_twenty_five_second_budget():
@@ -57,12 +80,12 @@ def test_pause_marker_waits_for_complete_pid():
     assert 'wait_text(&pause.join("arrived"), &format!("pid={}\\n", d.child.id()))' in text
 
 
-def test_background_stimuli_precede_shutdown_freeze():
-    text = source("crates/sw-daemon/src/daemon_main.rs")
-    start = text.index('dlog!(Level::Info, "daemon_stopping")')
-    assert text.index("hooks.before_shutdown_freeze", start) < text.index("svc.shutdown_freeze()", start)
+def test_background_stimuli_precede_stop_accept_request():
+    text = source("crates/sw-daemon/src/service.rs")
+    body = text.split("fn request_stop_after", 1)[1].split("#[cfg(test)]", 1)[0]
+    assert body.index("before_handoff_stop_accept") < body.index("stop_accept.request()")
     text = source("crates/sw-daemon/tests/windows_lifecycle.rs")
-    assert "before_shutdown_freeze: hooks_window.then" in text
+    assert "before_handoff_stop_accept: hooks_window.then" in text
     assert '"handoff-baseline-opens"' in text
     assert "after_handoff_grant: hooks_window.then" in text
 

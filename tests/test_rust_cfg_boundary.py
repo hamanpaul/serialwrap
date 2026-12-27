@@ -137,12 +137,11 @@ def test_od95_allows_posix_gate_only_in_integration_tests(tmp_path):
     assert "crates/sw-cli/tests/posix_only.rs:" not in rejected.stdout
 
 
-def test_od95_does_not_allow_other_test_platform_gates(tmp_path):
-    """OD-95：邊界檢查仍拒絕其他測試平台條件。"""
-    _crate(tmp_path, "sw-cli", "tests/windows_only.rs", "#[cfg(all(test, windows))]\nfn windows_only() {}\n")
+def test_wn7_allows_exact_windows_gate_in_nested_integration_test(tmp_path):
+    """WN7：只新增與 POSIX 對稱的整合測試例外。"""
+    _crate(tmp_path, "sw-cli", "tests/nested/windows_only.rs", "#[cfg(all(test, windows))]\nfn windows_only() {}\n")
     r = _run(tmp_path)
-    assert r.returncode == 1
-    assert "crates/sw-cli/tests/windows_only.rs:" in r.stdout
+    assert r.returncode == 0, r.stdout + r.stderr
 
 
 def test_pal_exempt(tmp_path):
@@ -164,3 +163,26 @@ def test_build_script_and_target_section(tmp_path):
     r = _run(tmp_path)
     assert r.returncode == 1
     assert ": build-script: " in r.stdout and ": target-section: " in r.stdout
+
+
+@pytest.mark.parametrize("subdir", ["src", "benches", "examples"])
+def test_wn7_rejects_windows_gate_outside_integration_tests(tmp_path, subdir):
+    _crate(tmp_path, "sw-cli", f"{subdir}/bad.rs", "#[cfg(all(test, windows))]\nfn a() {}\n")
+    assert _run(tmp_path).returncode == 1
+
+
+@pytest.mark.parametrize("snippet", [
+    "#[cfg(all(windows, test))]",
+    "#[cfg(all(test,windows))]",
+    "#[cfg(all(test, windows,))]",
+    "# [cfg(all(test, windows))]",
+    "#![cfg(all(test, windows))]",
+    "#[cfg(any(test, windows))]",
+    "#[cfg(all(test, not(unix)))]",
+    "#[cfg(all(test, windows, feature = \"test-fakes\"))]",
+    "#[cfg_attr(all(test, windows), allow(dead_code))]",
+    "fn a() { if cfg!(all(test, windows)) {} }",
+])
+def test_wn7_rejects_other_windows_spellings(tmp_path, snippet):
+    _crate(tmp_path, "sw-cli", "tests/bad.rs", snippet + "\n")
+    assert _run(tmp_path).returncode == 1

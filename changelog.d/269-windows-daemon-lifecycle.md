@@ -1,6 +1,8 @@
 ---
-type: change
+type: fix
 scope: daemon
 ---
 
-補上 issue 269 的 Windows daemon 生命週期測試：隔離目錄 ACL、endpoint 寫入失敗、WAL 故障、release 提交前後終止與重啟、環境 hook 隔離、控制事件停止、recover 連線中斷與交接凍結。共用測試台使用記憶體 DUT、獨立 TCP endpoint 與測試專屬 console 行程群組；COM 關閉與繼任者獨占另列 `cap:windows_com` 待實機案例。
+修正 Windows 背景 daemon 重新附加啟動終端的問題：關閉啟動用終端後服務繼續運作，停止仍由 RPC 管理。補齊 issue 269 的隔離生命週期測試，涵蓋正式 CLI 啟動與關窗、控制事件停止、ACL 與 WAL 故障、release 終止與重啟、recover 中斷、更新後繼任者認領及非空佇列沖刷。
+
+私有 console 的子行程 PID 改為完整寫入後一次發布，所有讀取均有期限並拒絕零值及不完整內容。交接測試以同步點保證背景裝置與 console 刺激、零 TX 及零重開埠取樣先於停止受理，另保留正式三秒期限驗證。平台邊界檢查僅對整合測試新增精確的 Windows 測試屬性例外；真實 COM 關閉與交接互斥保留為待實機案例。
