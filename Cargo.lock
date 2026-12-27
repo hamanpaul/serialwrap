@@ -338,7 +338,6 @@ dependencies = [
  "crc32fast",
  "fancy-regex",
  "indexmap",
- "memchr",
  "regex-automata",
  "sha2",
  "tempfile",

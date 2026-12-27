@@ -30,7 +30,6 @@ libc = { version = "=0.2.186" }
 windows-sys = { version = "=0.61.2" }
 tempfile = { version = "=3.23.0" }
 md-5 = { version = "=0.10.6" }
-memchr = { version = "=2.8.3" }
 
 # v053 執行檔瘦身 R1：fancy-regex 0.16.2 在自己的 Cargo.toml 固定開啟 regex-automata 的 dfa／hybrid／nfa-backtrack。
 # vendor/fancy-regex 是 crates.io 0.16.2 的逐檔副本，只改 Cargo.toml 的特徵清單（tests/test_vendor_fancy_regex.py 以登記的 SHA-256 核對）。

@@ -34,13 +34,15 @@ pub fn to_printable_cow(bytes: &[u8]) -> Cow<'_, str> {
 
 /// 先移除所有 CR，保留既有「正規化後才解析 ANSI」的順序。
 pub fn clean_text_cow(text: &str) -> Cow<'_, str> {
-    let normalized = if let Some(first) = memchr::memchr(b'\r', text.as_bytes()) {
+    let normalized = if let Some(first) = text.find('\r') {
         let mut normalized = String::with_capacity(text.len());
         let mut start = 0;
-        for offset in memchr::memchr_iter(b'\r', &text.as_bytes()[first..]) {
-            let index = first + offset;
+        let mut scan = first;
+        while let Some(offset) = text[scan..].find('\r') {
+            let index = scan + offset;
             normalized.push_str(&text[start..index]);
             start = index + 1;
+            scan = start;
         }
         normalized.push_str(&text[start..]);
         Cow::Owned(normalized)
@@ -63,20 +65,13 @@ fn clean_normalized(text: &str, mode: AnsiMode) -> Cow<'_, str> {
     let clean = matches!(mode, AnsiMode::CleanText);
     let mut out: Option<String> = None;
     let mut start = 0;
-    // 各自保留下一個命中位置，避免 ANSI 密集但沒有 DEL 時重掃整個尾端。
-    let search = |bytes: &[u8]| if clean {
-        memchr::memchr3(0x1b, 0x07, 0x08, bytes)
-    } else {
-        memchr::memchr(0x1b, bytes)
-    };
-    let mut control = search(bytes);
-    let mut delete = if clean { memchr::memchr(0x7f, bytes) } else { None };
+    // 每種控制字元各自快取下一個位置，密集 ANSI 不會重掃沒有其他控制字元的尾端。
+    let controls = ['\x1b', '\x07', '\x08', '\x7f'];
+    let count = if clean { controls.len() } else { 1 };
+    let mut positions = [None; 4];
+    for index in 0..count { positions[index] = text.find(controls[index]); }
     loop {
-        let next = match (control, delete) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let Some(index) = next else { break; };
+        let Some(index) = positions[..count].iter().flatten().copied().min() else { break; };
         let byte = bytes[index];
         let end = if byte == 0x1b {
             ansi_sequence_end(text, index, mode)
@@ -92,11 +87,10 @@ fn clean_normalized(text: &str, mode: AnsiMode) -> Cow<'_, str> {
         } else {
             index + 1
         };
-        if control.is_some_and(|position| position < resume) {
-            control = search(&bytes[resume..]).map(|offset| resume + offset);
-        }
-        if delete.is_some_and(|position| position < resume) {
-            delete = memchr::memchr(0x7f, &bytes[resume..]).map(|offset| resume + offset);
+        for index in 0..count {
+            if positions[index].is_some_and(|position| position < resume) {
+                positions[index] = text[resume..].find(controls[index]).map(|offset| resume + offset);
+            }
         }
     }
     match out {
