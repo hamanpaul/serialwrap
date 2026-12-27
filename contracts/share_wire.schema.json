@@ -167,7 +167,7 @@
             },
             "source": {
               "type": "string",
-              "pattern": "^agent:[A-Za-z0-9_.:-]{1,64}$"
+              "pattern": "^(agent|agent:[A-Za-z0-9_.:-]{1,64})$"
             },
             "mode": {
               "const": "line",

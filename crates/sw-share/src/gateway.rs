@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use serde::Deserialize;
+use serde::{de::{MapAccess, Visitor, value::MapAccessDeserializer}, Deserialize, Deserializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -39,6 +39,8 @@ pub trait Daemon: Send {
 pub enum DaemonError {
     Unavailable,
     ReplyTooLarge,
+    /// 僅供持有子程序 handle 的 supervisor 提供已確認退出證據；I/O 失敗不得使用。
+    ConfirmedExit,
 }
 impl From<()> for DaemonError {
     fn from(_: ()) -> Self {
@@ -75,21 +77,36 @@ fn hex(text: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// 僅接受具名物件；不經 Value，以保留 Serde 對每層重複欄位的拒絕。
+fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("具名 JSON 物件")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    d.deserialize_map(Object(std::marker::PhantomData))
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "method", content = "params", deny_unknown_fields)]
 enum Request {
     #[serde(rename = "probe")]
-    Probe(Probe),
+    Probe(#[serde(deserialize_with = "object")] Probe),
     #[serde(rename = "claim")]
-    Claim(Claim),
+    Claim(#[serde(deserialize_with = "object")] Claim),
     #[serde(rename = "resume")]
-    Resume(Resume),
+    Resume(#[serde(deserialize_with = "object")] Resume),
     #[serde(rename = "session.list")]
-    List(Empty),
+    List(#[serde(deserialize_with = "object")] Empty),
     #[serde(rename = "command.submit")]
-    Submit(Submit),
+    Submit(#[serde(deserialize_with = "object")] Submit),
     #[serde(rename = "command.get")]
-    Get(Get),
+    Get(#[serde(deserialize_with = "object")] Get),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,6 +169,12 @@ struct State {
     peer: Option<u64>,
     tickets: HashSet<String>,
     secrets: Vec<Zeroizing<String>>,
+}
+enum SessionError {
+    Transport,
+    ConfirmedExit,
+    MalformedReply,
+    TargetUnavailable,
 }
 pub struct Gateway {
     state: Mutex<State>,
@@ -231,10 +254,10 @@ impl Gateway {
         }
         s.published = Some(self.clock.now());
         let code = json!({"v":1,"provider":"quick","host":host,"share_id":self.share_id,"server_cert_sha256":fingerprint,"invite":s.secrets[0].as_str(),"expires_at":expires_at});
-        Ok(format!(
-            "sw1:{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code).map_err(|_| ())?)
-        ))
+        let code = format!("sw1:{}", URL_SAFE_NO_PAD.encode(serde_json::to_vec(&code).map_err(|_| ())?));
+        // 保留實際主動交付的編碼形態，避免誤貼命令後經私有 daemon 寫入 WAL。
+        s.secrets.push(Zeroizing::new(code.clone()));
+        Ok(code)
     }
     /// 撤銷與派送共用一把鎖；返回後不會再有新 daemon 呼叫。
     pub fn revoke(&self) {
@@ -258,18 +281,21 @@ impl Gateway {
                 && self.clock.now().saturating_sub(self.start) < Duration::from_secs(28800)
         })
     }
-    fn session(&self, s: &mut State) -> Result<Value, ()> {
-        let reply = s.daemon.call("session.list", json!({})).map_err(|_| ())?;
+    fn session(&self, s: &mut State) -> Result<Value, SessionError> {
+        let reply = s.daemon.call("session.list", json!({})).map_err(|e| match e {
+            DaemonError::ConfirmedExit => SessionError::ConfirmedExit,
+            _ => SessionError::Transport,
+        })?;
         if reply["ok"] != true {
-            return Err(());
+            return Err(SessionError::MalformedReply);
         }
         let row = reply["sessions"]
             .as_array()
-            .ok_or(())?
+            .ok_or(SessionError::MalformedReply)?
             .iter()
             .find(|row| row["session_id"] == self.session && row["com"] == self.com)
             .cloned()
-            .ok_or(())?;
+            .ok_or(SessionError::TargetUnavailable)?;
         if ![
             "DETACHED",
             "ATTACHING",
@@ -279,18 +305,18 @@ impl Gateway {
             "RELEASED",
             "FLASHING",
         ]
-        .contains(&row["state"].as_str().ok_or(())?)
+        .contains(&row["state"].as_str().ok_or(SessionError::MalformedReply)?)
         {
-            return Err(());
+            return Err(SessionError::MalformedReply);
         }
-        let platform = row["platform"].as_str().ok_or(())?;
+        let platform = row["platform"].as_str().ok_or(SessionError::MalformedReply)?;
         if platform.len() > 32
             || platform.chars().any(|c| c.is_control())
             || s.secrets
                 .iter()
                 .any(|secret| platform.contains(secret.as_str()))
         {
-            return Err(());
+            return Err(SessionError::MalformedReply);
         }
         Ok(row)
     }
@@ -307,8 +333,10 @@ impl Gateway {
             return denied(reject);
         }
         // 直接具型別解碼：serde 拒絕重複欄位，不經會覆蓋同名鍵的 Value。
-        let Ok(request) = serde_json::from_slice::<Request>(raw) else {
-            return denied(reject);
+        let mut decoder = serde_json::Deserializer::from_slice(raw);
+        let request: Request = match object(&mut decoder) {
+            Ok(request) if decoder.end().is_ok() => request,
+            _ => return denied(reject),
         };
         match request {
             Request::Probe(p) => {
@@ -355,7 +383,8 @@ impl Gateway {
                 Ok(row) => {
                     json!({"ok":true,"sessions":[{"session_id":self.com,"com":self.com,"state":row["state"],"platform":row["platform"],"capabilities":{"command":self.profile && row["state"]=="READY"}}]})
                 }
-                Err(_) => denied("SHARE_DAEMON_DOWN"),
+                Err(SessionError::ConfirmedExit) => denied("SHARE_DAEMON_DOWN"),
+                Err(_) => denied(FORBIDDEN),
             },
             Request::Submit(c) => {
                 let source = c.source.strip_prefix("agent:").unwrap_or("");
@@ -364,11 +393,9 @@ impl Gateway {
                     || c.cmd.is_empty()
                     || c.cmd.len() > 4096
                     || c.cmd.chars().any(|c| c.is_control())
-                    || source.is_empty()
-                    || source.len() > 64
-                    || !source
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+                    || !(c.source == "agent" || (!source.is_empty()
+                        && source.len() <= 64
+                        && source.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))))
                     || c.mode != "line"
                     || c.priority != 10
                     || !c.timeout_s.is_finite()
@@ -383,13 +410,21 @@ impl Gateway {
                 if !self.session(&mut s).is_ok_and(|r| r["state"] == "READY") {
                     return denied(FORBIDDEN);
                 }
+                // READY 查詢可能跨過期限；仍持同一把鎖，在第二次派送前重驗。
+                if self.clock.now().saturating_sub(self.start) >= Duration::from_secs(28800) {
+                    Self::clear(&mut s);
+                    return denied(INVALID);
+                }
                 // 逐欄建立全新 request；指定 session id，而非外部 selector 或 JSON。
                 let params = json!({"selector":self.session,"cmd":c.cmd,"source":c.source,"mode":"line","priority":10,"timeout_s":c.timeout_s});
                 let Ok(reply) = s.daemon.call("command.submit", params) else {
                     return denied("SHARE_OUTCOME_UNKNOWN");
                 };
                 if reply["ok"] != true {
-                    return denied("SHARE_OUTCOME_UNKNOWN");
+                    // 只映射產品可證明在入列前拒絕的錯碼；未知答覆仍不推定零 TX。
+                    let rejected = reply["ok"] == false && matches!(reply["error_code"].as_str(),
+                        Some("SESSION_RECOVERING" | "SESSION_NOT_READY" | "FLASHING_BUSY" | "PROFILE_NOT_COMMAND_CAPABLE"));
+                    return denied(if rejected { FORBIDDEN } else { "SHARE_OUTCOME_UNKNOWN" });
                 }
                 let Some(ticket) = reply["cmd_id"]
                     .as_str()
@@ -412,7 +447,8 @@ impl Gateway {
                     Err(DaemonError::ReplyTooLarge) => {
                         return json!({"ok":false,"error_code":FORBIDDEN,"truncated":true})
                     }
-                    Err(DaemonError::Unavailable) => return denied("SHARE_DAEMON_DOWN"),
+                    Err(DaemonError::Unavailable) => return denied(FORBIDDEN),
+                    Err(DaemonError::ConfirmedExit) => return denied("SHARE_DAEMON_DOWN"),
                 };
                 if reply["ok"] != true || reply["command"]["cmd_id"] != g.cmd_id {
                     return denied(FORBIDDEN);
@@ -455,6 +491,42 @@ impl Gateway {
                             }
                             text.truncate(n);
                             truncated = true;
+                        }
+                    }
+                }
+                // 原文上限之外，再按最終 JSON 大小分配文字預算；控制字元會擴成六 bytes。
+                let mut empty = out.clone();
+                let mut text_fields = 0;
+                for key in ["output", "stdout", "stderr"] {
+                    if let Some(Value::String(text)) = empty.get_mut(key) {
+                        text.clear();
+                        text_fields += 1;
+                    }
+                }
+                let overhead = json!({"ok":true,"command":empty,"truncated":false}).to_string().len();
+                if overhead > MAX_REPLY {
+                    return denied(FORBIDDEN);
+                }
+                if text_fields > 0 {
+                    let budget = (MAX_REPLY - overhead) / text_fields;
+                    for key in ["output", "stdout", "stderr"] {
+                        if let Some(Value::String(text)) = out.get_mut(key) {
+                            let mut used = 0;
+                            let mut end = 0;
+                            for (offset, ch) in text.char_indices() {
+                                let cost = match ch {
+                                    '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+                                    '\u{0}'..='\u{1f}' => 6,
+                                    _ => ch.len_utf8(),
+                                };
+                                if used + cost > budget { break; }
+                                used += cost;
+                                end = offset + ch.len_utf8();
+                            }
+                            if end < text.len() {
+                                text.truncate(end);
+                                truncated = true;
+                            }
                         }
                     }
                 }

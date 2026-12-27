@@ -96,8 +96,17 @@ fn public_self_probe_required_before_publish() {
         .is_err());
 }
 /// provider 可觀察的明文邊界，負向對照必須證明可捕捉 URI 與 headers。
-fn accept_provider<S: Read + Write>(socket: S, _capture: &Arc<Mutex<Vec<u8>>>) -> tungstenite::WebSocket<S> {
-    tungstenite::accept(socket).map_err(|_| ()).unwrap()
+fn accept_provider<S: Read + Write>(socket: S, capture: &Arc<Mutex<Vec<u8>>>) -> tungstenite::WebSocket<S> {
+    tungstenite::accept_hdr(socket, |req: &tungstenite::handshake::server::Request,
+        response: tungstenite::handshake::server::Response| {
+        let mut bytes = capture.lock().unwrap();
+        bytes.extend_from_slice(req.uri().to_string().as_bytes());
+        for (name, value) in req.headers() {
+            bytes.extend_from_slice(name.as_str().as_bytes());
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        Ok(response)
+    }).map_err(|_| ()).unwrap()
 }
 
 #[test]
@@ -188,12 +197,14 @@ fn fake_provider_cannot_read_invite_or_commands() {
         back.get_mut()
             .set_read_timeout(Some(Duration::from_millis(30)))
             .unwrap();
+        let mut binary_frames = 0;
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
             match front.read() {
                 Ok(message) => {
                     if let tungstenite::Message::Binary(data) = &message {
                         capture.lock().unwrap().extend_from_slice(data);
+                        binary_frames += 1;
                     }
                     if back.send(message).is_err() {
                         break;
@@ -210,6 +221,7 @@ fn fake_provider_cannot_read_invite_or_commands() {
                 Ok(message) => {
                     if let tungstenite::Message::Binary(data) = &message {
                         capture.lock().unwrap().extend_from_slice(data);
+                        binary_frames += 1;
                     }
                     if front.send(message).is_err() {
                         break;
@@ -224,6 +236,7 @@ fn fake_provider_cannot_read_invite_or_commands() {
             }
         }
         let _ = back.get_mut().shutdown(Shutdown::Both);
+        binary_frames
     });
     let socket = TcpStream::connect(address).unwrap();
     socket
@@ -268,9 +281,10 @@ fn fake_provider_cannot_read_invite_or_commands() {
         true
     );
     drop(client);
-    provider.join().unwrap();
+    assert!(provider.join().unwrap() > 0, "必須捕捉解除 masking 後的 binary payload");
     server.stop();
     let bytes = captured.lock().unwrap();
+    assert!(!bytes.is_empty());
     assert!(String::from_utf8_lossy(&bytes).contains("/v1/share"));
     for secret in [&c.invite, &c.probe, &"b".repeat(64), cmd] {
         assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));

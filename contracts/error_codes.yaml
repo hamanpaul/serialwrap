@@ -1136,7 +1136,7 @@ codes:
     uart_tx: none
     agent_action: "由分享端確認授權與連線；不自動重送 submit"
     extra_fields: []
-    contract_tests: ["tests/test_share_gateway_contract.py::test_gateway_errors_are_private_rust_only"]
+    contract_tests: ["tests/test_share_gateway_contract.py::test_gateway_errors_are_private_rust_only", "tests/test_share_gateway_contract.py::test_wire_shapes_match_runtime_rejections"]
     behavior_change: []
     sources: ["crates/sw-share/src/gateway.rs"]
 

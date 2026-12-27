@@ -11,9 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_gateway_errors_are_private_rust_only():
-    rpc = json.loads((ROOT / "contracts/rpc_schema.json").read_text())
-    cli = json.loads((ROOT / "contracts/cli_schema.json").read_text())
-    codes = yaml.safe_load((ROOT / "contracts/error_codes.yaml").read_text())["codes"]
+    rpc = json.loads((ROOT / "contracts/rpc_schema.json").read_text(encoding="utf-8"))
+    cli = json.loads((ROOT / "contracts/cli_schema.json").read_text(encoding="utf-8"))
+    codes = yaml.safe_load((ROOT / "contracts/error_codes.yaml").read_text(encoding="utf-8"))["codes"]
     helper = rpc["x-rust-share-gateway"]
     assert set(helper["errors"]) == {"SHARE_INVITE_INVALID", "SHARE_FORBIDDEN", "SHARE_DAEMON_DOWN", "SHARE_OUTCOME_UNKNOWN"}
     assert helper["errors"] == cli["x-rust-share-helper"]["errors"]
@@ -26,7 +26,7 @@ def test_gateway_errors_are_private_rust_only():
 
 
 def test_share_wire_schema_rejects_extra_fields():
-    wire = json.loads((ROOT / "contracts/share_wire.schema.json").read_text())
+    wire = json.loads((ROOT / "contracts/share_wire.schema.json").read_text(encoding="utf-8"))
     valid = {"method": "command.submit", "params": {"selector": "COM20", "cmd": "echo x", "source": "agent:diag"}}
     jsonschema.validate(valid, wire)
     for invalid in [
@@ -45,7 +45,7 @@ def test_share_wire_schema_rejects_extra_fields():
 def test_helper_does_not_join_main_binary_dependency_graph():
     import tomllib
     for crate in ["sw-cli", "sw-daemon", "sw-proto", "sw-core", "sw-pal"]:
-        manifest = tomllib.loads((ROOT / "crates" / crate / "Cargo.toml").read_text())
+        manifest = tomllib.loads((ROOT / "crates" / crate / "Cargo.toml").read_text(encoding="utf-8"))
         assert not {"rustls", "rcgen", "tungstenite", "sw-share"}.intersection(manifest.get("dependencies", {}))
 
 
@@ -68,6 +68,8 @@ def test_gateway_files_use_explicit_utf8():
 
 
 def test_wire_shapes_match_runtime_rejections():
+    rpc = json.loads((ROOT / "contracts/rpc_schema.json").read_text(encoding="utf-8"))
+    assert "SHARE_FORBIDDEN" in rpc["x-rust-share-gateway"]["errors"]
     wire = json.loads((ROOT / "contracts/share_wire.schema.json").read_text(encoding="utf-8"))
     for raw in (ROOT / "crates/sw-share/tests/data/invalid-shapes.jsonl").read_text(encoding="utf-8").splitlines():
         with pytest.raises(jsonschema.ValidationError):
@@ -76,4 +78,6 @@ def test_wire_shapes_match_runtime_rejections():
 
 def test_wire_accepts_default_cli_agent_source():
     wire = json.loads((ROOT / "contracts/share_wire.schema.json").read_text(encoding="utf-8"))
-    jsonschema.validate({"method": "command.submit", "params": {"selector": "COM20", "cmd": "echo marker", "source": "agent", "mode": "line", "priority": 10, "timeout_s": 10.0}}, wire)
+    payload = json.loads((ROOT / "crates/sw-share/tests/data/default-cli-submit.json").read_text(encoding="utf-8"))
+    assert payload["params"]["source"] == "agent"
+    jsonschema.validate(payload, wire)

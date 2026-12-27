@@ -365,6 +365,8 @@ fn serve(
         let body = read_frame(&mut tls, MAX_REQUEST).map_err(|_| ())?;
         let reply = gateway.handle(id, &body);
         if gateway.active(id) {
+            // 五秒僅限制握手／認證；已認證閒置讀取由監管迴圈的撤權 shutdown 中止。
+            tls.sock.socket.get_ref().set_read_timeout(None).map_err(|_| ())?;
             authenticated.store(true, Ordering::SeqCst);
         }
         write_frame(&mut tls, &serde_json::to_vec(&reply).map_err(|_| ())?).map_err(|_| ())?;

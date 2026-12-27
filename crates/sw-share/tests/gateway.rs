@@ -570,9 +570,9 @@ fn bench_submit_and_local_telnet_observe_same_marker_default_cli_payload() {
     let r = Rig::new(true);
     r.publish();
     assert_eq!(r.claim(1)["ok"], true);
-    // rpc_cmds::request_for 的正常 line 預設參數，省略 --source 時為精確的 agent。
-    let params = json!({"selector":"COM20","cmd":"echo marker","source":"agent","mode":"line","priority":10,"timeout_s":10.0});
-    assert_eq!(r.send(1, json!({"method":"command.submit","params":params}))["ok"], true);
+    // 由隔離的正式 Rust CLI 對本機假 endpoint 產生，省略 --source 時為精確的 agent。
+    let payload: Value = serde_json::from_str(include_str!("data/default-cli-submit.json")).unwrap();
+    assert_eq!(r.send(1, payload)["ok"], true);
     let calls = r.calls.lock().unwrap();
     let sent = &calls.iter().find(|c| c.0 == "command.submit").unwrap().1;
     assert_eq!(sent["source"], "agent");
@@ -616,6 +616,11 @@ fn disconnect_diagnosis_requires_authenticated_evidence_live_or_unconfirmed_daem
     assert_eq!(r.submit(1)["ok"], true);
     r.overrides.lock().unwrap().insert("command.get".into(), Err(DaemonError::Unavailable));
     assert_eq!(r.send(1, json!({"method":"command.get","params":{"cmd_id":"own-ticket"}}))["error_code"], "SHARE_FORBIDDEN");
+    r.overrides.lock().unwrap().insert("session.list".into(), Err(DaemonError::ConfirmedExit));
+    assert_eq!(r.send(1, json!({"method":"session.list","params":{}}))["error_code"], "SHARE_DAEMON_DOWN");
+    r.overrides.lock().unwrap().insert("command.get".into(), Err(DaemonError::ConfirmedExit));
+    assert_eq!(r.send(1, json!({"method":"command.get","params":{"cmd_id":"own-ticket"}}))["error_code"], "SHARE_DAEMON_DOWN");
+
 }
 
 #[test]
