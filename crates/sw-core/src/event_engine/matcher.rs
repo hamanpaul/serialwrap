@@ -53,10 +53,11 @@ impl PatternMatcher {
 
     /// regex：只看前 4096 字元。
     pub fn eval(&self, line: &str) -> Option<MatchResult> {
-        let capped;
-        let target = if self.is_regex {
-            capped = line.chars().take(REGEX_MATCH_INPUT_MAX).collect::<String>();
-            capped.as_str()
+        let target = if self.is_regex && line.len() > REGEX_MATCH_INPUT_MAX {
+            // 位元組數不超限時，字元數也不會超限；長輸入仍以 Unicode 字元計算邊界。
+            let end = line.char_indices().nth(REGEX_MATCH_INPUT_MAX)
+                .map_or(line.len(), |(index, _)| index);
+            &line[..end]
         } else {
             line
         };
