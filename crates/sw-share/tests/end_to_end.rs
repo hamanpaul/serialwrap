@@ -1,7 +1,8 @@
 #![cfg(all(test, unix))]
 #![cfg(feature = "test-fakes")]
 //! issue 414 W7：分享端到端。supervisor、閘道、`serialwrap connect` 與 helper 是同一份程式的 `test-fakes` 建置；
-//! daemon 走正式入口，只替換列舉、登錄與開埠後端。板子是 PTY，隧道是本機替身，不連外網、不開真實序列埠。
+//! daemon 走正式入口，COM 的列舉、登錄、開埠、占用查詢與 console 後端換成測試檔、PTY 與 TCP。
+//! 板子是 PTY，隧道是本機替身，不連外網、不開真實序列埠。完整的替換清單見 `docs/share-uart.md`〈W7 驗收對照〉。
 //!
 //! 證據一律取自作業層：`opens.txt` 是 daemon 進入底層開埠的每一次嘗試，`rpc.txt` 是 daemon 收到的每一筆 RPC，
 //! 板子自己記下收到的每一個 byte；不以客戶端看到的錯誤推論「沒有派送」。

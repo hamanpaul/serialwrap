@@ -107,7 +107,7 @@ PS> serialwrap share stop --discard-log
 | A2 雙 NAT、兩端同畫面 | 同一段流程，沒有 NAT：`guest_command_and_local_console_share_the_same_rx_and_survive_a_transport_cut`、`share_runs_from_start_to_the_released_port`、`bench_submit_and_local_telnet_observe_same_marker_cli_helper_provider` | com0com 上的 Windows 分享端：只交叉編譯。雙 NAT、真公網與實體 UART：**BLOCKED-OWNER**，`f10-share-two-nat-same-screen` |
 | A3 Tera Term 5 開 `telnet://` | 無。以 TCP client 連固定 console 的測試不算這一項 | **BLOCKED-OWNER**，`f10-share-tera-term-opens-url` |
 | A4 其他 COM 從未開啟 | 每一次開埠嘗試都由 daemon 端記錄，含失敗、占用重試、熱插與惡意方法：`other_ports_get_no_open_attempt_through_retry_hotplug_and_hostile_methods`、`a_board_swapped_during_the_share_is_never_opened`；元件層：`all_open_attempts_stay_on_physical_com5_*`、換板守衛情況表 | com0com：只交叉編譯，而且只能證明 daemon 沒有持有其他埠，不能證明沒有嘗試。作業系統開檔追蹤：**BLOCKED-OWNER**，`f10-share-never-opens-other-com` |
-| A5 占用者名稱與自動接手 | 自動接手：`busy_com_waits_then_shares_and_same_board_keeps_console_url`、`busy_then_free_attaches_selected_only_waits_until_released`、A4 的占用重試段 | **占用者名稱尚未實作**：目前一律顯示「持有者未知」，A5 不能勾選完整達成，是否延期由擁有者決定。真 Tera Term 占用：**BLOCKED-OWNER**，`f10-share-busy-holder-and-takeover`（以目前版本執行會是 FAIL `share_holder_unnamed`） |
+| A5 占用者名稱與自動接手 | 自動接手：`busy_com_waits_then_shares_and_same_board_keeps_console_url`、`busy_then_free_attaches_selected_only_waits_until_released`、A4 的占用重試段。前兩支的占用由假 daemon 回報，第三支由 PTY 的獨占鎖造成，都不是 Windows 的 COM 占用 | **占用者名稱尚未實作**：目前一律顯示「持有者未知」，A5 不能勾選完整達成，是否延期由擁有者決定。真 Tera Term 占用：**BLOCKED-OWNER**，`f10-share-busy-holder-and-takeover`（以目前版本執行會是 FAIL `share_holder_unnamed`） |
 | A6 網路恢復、URL 與代號不變 | 傳輸中斷後恢復並執行第二筆命令：`guest_command_and_local_console_share_the_same_rx_and_survive_a_transport_cut`、`network_recovers_with_same_alias_and_console_url_proxy_resume`。隧道行程結束後要求重新分享、本機 console 仍可用、舊代號不會接到新分享：`losing_the_tunnel_process_asks_for_a_new_share_and_keeps_the_local_console` | 真 cloudflared 的斷線與重連：未執行 |
 | A7 用過、逾期、停止均失效 | 以 daemon 收到的請求數判定為零：`rejected_connections_are_never_dispatched_to_the_daemon`（未授權、用過、八小時到期、舊連線）、`an_invite_left_unused_for_five_minutes_is_never_dispatched`、`a_busy_stream_is_cut_off_before_the_daemon_is_told_to_stop`。期限邊界與並發領取：`invite_deadline_is_exclusive`、`self_probe_preserves_single_atomic_claim`、`stop_revokes_live_and_resuming_peers*` | com0com 上停止後舊碼與舊連線失效：只交叉編譯 |
 | A8 還原與補清 | 每個步驟被強制結束後再停止：`share_killed_at_any_step_leaves_no_process_and_is_cleaned_by_the_next_stop`、`stop_after_a_crash_ends_only_processes_proven_to_belong_to_the_share`、`stop_log_disposition_is_retryable_*`。停止後埠可重新獨占：`share_runs_from_start_to_the_released_port` | Job Object 與主 CLI 被結束：只交叉編譯。關窗、重開 VM、PATH 與使用者設定比對：**BLOCKED-OWNER**，`f10-share-restores-after-any-ending` |
@@ -117,12 +117,13 @@ PS> serialwrap share stop --discard-log
 
 | 部分 | 執行的程式 | 被替換的部分 |
 |---|---|---|
-| supervisor、閘道、`serialwrap connect`、helper | 同一份原始碼的 `test-fakes` 建置 | 工作目錄位置、隧道改連 loopback、可快轉的時鐘 |
-| 隔離 daemon | `share_e2e_daemon`：與 `serialwrapd` 同一個入口、主迴圈、分享守衛與 RPC | COM 列舉、USB 登錄與開埠後端（COM 接到 PTY） |
+| supervisor 與閘道 | `serialwrap-share` 的 `test-fakes` 建置 | 工作目錄與程式目錄、COM 登錄、使用者設定位置、隧道程式的預期 SHA-256、公開入口（改連 loopback，外層沒有公開 TLS）、可快轉的時鐘；平台後端是 Linux 版 |
+| `serialwrap connect` 與 helper | 同一份原始碼的 `test-fakes` 建置 | 公開入口改連 loopback，外層沒有公開 TLS；內層 TLS 與憑證核對不變 |
+| 隔離 daemon | `share_e2e_daemon`：與 `serialwrapd` 同一個入口、主迴圈、分享守衛與 RPC | COM 列舉、USB 登錄、開埠（COM 接到 PTY）、占用者查詢（改查 PTY）與 console 後端（指定 TCP）；另加記錄 RPC 與停止時點的掛鉤 |
 | 隧道 | 本機替身 | 全部；不連公網、不啟動 cloudflared |
 | 板子 | PTY 上的假 shell | 全部 |
 
-原生 Windows 的 `cap_windows_com__` 才使用正式建置的 `serialwrap.exe` 與 `serialwrapd.exe`；其中的 supervisor 與隧道仍是測試建置。
+原生 Windows 的 `cap_windows_com__` 才使用正式建置的 `serialwrap.exe` 與 `serialwrapd.exe`。其中的 supervisor 仍是測試建置，隧道是替身，supervisor 看到的 COM 登錄來自測試檔；因此即使通過，也不證明 supervisor 能從真實登錄選埠與認板；這兩支也沒有測 COM 被別的程式占用。
 
 daemon 端的紀錄由 `share_e2e_daemon` 寫出：`opens.txt` 是每一次底層開埠嘗試，`rpc.txt` 是收到的每一筆請求。其他 COM 有兩層守衛（列舉過濾與開埠核對），只拿掉一層時測試仍會通過，兩層都拿掉才會轉紅。停止測試讓 daemon 在收到停止要求後多服務一秒，所以先停 daemon、後關閘道的錯誤會在 `rpc.txt` 看到。閘道關閉時，撤權、結束標記與切斷連線三者同時生效，端到端測試分不出少了哪一項；少了撤權由閘道的 `stop_revokes_live_and_resuming_peers_*` 單元測試抓到。`connect` 只在 WSL／Linux 執行，所以 Windows 原生測試的受邀端直接使用線上協定的 client。
 
