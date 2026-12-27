@@ -54,6 +54,13 @@ C8 收尾的 `health.status` 保留一次 console 持有者全掃描與一次 da
 各連續兩次 RPC，要求每次 fd 掃描恰為一次；PAL 另驗證每個 fd 只 stat 一次、
 逐裝置結果與舊路徑一致，以及下一個請求立即反映目標與 fd 的變更。
 
+`holder_scan_status_maps_to_contract_strings_and_priority` 保留原有契約字串斷言，
+並以逐路徑輸入呼叫正式 `ProcScan::visit_multi_open_holders` 預設入口，驗證
+六種狀態的 36 組有序配對、同順位先到者及逐路徑 holder 回呼；測試不另寫
+排序實作。將正式入口的 Unknown 順位暫時改為高於 Permission 時，舊版鎖定
+節點仍通過，改接正式入口後同一節點會失敗。這項突變驗證只用於確認覆蓋
+能力，不改變發布版的掃描、排序或輸出行為。
+
 2026-12-27 的收尾量測以 `0d14e8202` 為起點、`9ce5235a0` 為候選，兩側
 均由 `mkbundle.sh --release-bundle --stage 3 --profile release` 產生完整 bundle。
 使用既有量測台的 `rpc_s8` 情境，每次建立獨立的 pid／mount／net namespace、

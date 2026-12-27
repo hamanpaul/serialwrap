@@ -26,18 +26,6 @@ fn status_str(s: HolderScanStatus) -> &'static str {
     }
 }
 
-/// 多次掃描的狀態合併：`permission` 優先於 `unknown`（Python：權限錯誤一律改寫，其餘只在 ok 時降級）。
-#[cfg(test)]
-fn status_rank(s: HolderScanStatus) -> u8 {
-    match s {
-        HolderScanStatus::Ok => 0,
-        HolderScanStatus::Unknown => 1,
-        HolderScanStatus::Unsupported => 2,
-        HolderScanStatus::PartialOtherUid | HolderScanStatus::Partial => 3,
-        HolderScanStatus::Permission => 3,
-    }
-}
-
 /// `detect_multi_open` 等價：`(multi_open, daemons, holders{tty: pid}, holders_status)`。
 fn detect_multi_open(
     svc: &Service,
@@ -162,8 +150,42 @@ pub fn health(svc: &Service) -> PyDict {
 
 #[cfg(test)]
 mod tests {
-    use super::{status_rank, status_str};
+    use super::status_str;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use sw_pal::proc_scan::{DaemonProc, ProcIdentity, ProcScan, ScanFailure};
     use sw_pal::traits::HolderScanStatus;
+
+    /// 只提供逐路徑結果；批次合併必須走正式 trait 預設入口，不在替身重寫排序。
+    struct PerPathScan {
+        statuses: [HolderScanStatus; 2],
+        calls: Mutex<Vec<PathBuf>>,
+    }
+
+    impl ProcScan for PerPathScan {
+        fn serialwrapd_instances(&self) -> Result<Vec<DaemonProc>, ScanFailure> {
+            panic!("同次請求的批次入口不得重新列舉 daemon")
+        }
+
+        fn serialwrapd_tty_holders(&self, paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+            assert_eq!(paths.len(), 1);
+            self.calls.lock().unwrap().push(paths[0].clone());
+            let index = match paths[0].to_str().unwrap() {
+                "/first" => 0,
+                "/second" => 1,
+                path => panic!("非預期的掃描路徑：{path}"),
+            };
+            (vec![11 * (index as u32 + 1)], self.statuses[index])
+        }
+
+        fn pid_alive(&self, _pid: u32) -> bool {
+            panic!("批次入口不得另查 pid 存活")
+        }
+
+        fn identity_alive(&self, _id: &ProcIdentity) -> bool {
+            panic!("批次入口不得另查行程身分")
+        }
+    }
 
     #[test]
     fn holder_scan_status_maps_to_contract_strings_and_priority() {
@@ -174,16 +196,34 @@ mod tests {
         assert_eq!(status_str(HolderScanStatus::Unknown), "unknown");
         assert_eq!(status_str(HolderScanStatus::Unsupported), "unsupported");
 
-        assert!(status_rank(HolderScanStatus::Ok) < status_rank(HolderScanStatus::Unknown));
-        assert!(status_rank(HolderScanStatus::Unknown) < status_rank(HolderScanStatus::Unsupported));
-        assert!(status_rank(HolderScanStatus::Unsupported) < status_rank(HolderScanStatus::PartialOtherUid));
-        assert_eq!(
-            status_rank(HolderScanStatus::PartialOtherUid),
-            status_rank(HolderScanStatus::Partial)
-        );
-        assert_eq!(
-            status_rank(HolderScanStatus::Partial),
-            status_rank(HolderScanStatus::Permission)
-        );
+        // 保留鎖定節點，直接驗正式批次入口。Python 權限錯誤優先於其他錯誤；
+        // Unsupported 與 Partial 系列為 PAL 擴充，維持既有順位與同順位先到者。
+        // 由高至低列出，先驗審查反例 Permission → Unknown。
+        let groups: &[&[HolderScanStatus]] = &[
+            &[HolderScanStatus::Permission, HolderScanStatus::PartialOtherUid, HolderScanStatus::Partial],
+            &[HolderScanStatus::Unsupported],
+            &[HolderScanStatus::Unknown],
+            &[HolderScanStatus::Ok],
+        ];
+        let paths = [PathBuf::from("/first"), PathBuf::from("/second")];
+        for (first_rank, first_group) in groups.iter().enumerate() {
+            for &first in *first_group {
+                for (second_rank, second_group) in groups.iter().enumerate() {
+                    for &second in *second_group {
+                        let scan = PerPathScan { statuses: [first, second], calls: Mutex::new(Vec::new()) };
+                        let procs: &dyn ProcScan = &scan;
+                        let mut holders = Vec::new();
+                        let actual = procs.visit_multi_open_holders(&[11, 22], &paths, &mut |index, pid| {
+                            holders.push((index, pid));
+                        });
+                        let expected = if second_rank < first_rank { second } else { first };
+                        assert_eq!(actual, expected, "正式批次合併：{first:?} → {second:?}");
+                        assert_eq!(status_str(actual), status_str(expected));
+                        assert_eq!(*scan.calls.lock().unwrap(), paths);
+                        assert_eq!(holders, [(0, 11), (1, 22)]);
+                    }
+                }
+            }
+        }
     }
 }
