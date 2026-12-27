@@ -166,3 +166,5 @@ Linux `doctor` 必須包含完整安裝入口的全部檢查，且必要項目�
 使用 console 的 worker（`idle_console1`、`command_echo`、`mixed_main`）強制建立私有 devpts；host 對照仍保留主機 PID 視野。既有 pidns 與 mgmt worker 同樣使用私有 devpts。user namespace 將啟動者映射為 namespace 內的 root，讓 devpts 掛載可執行；基準與候選使用相同身分。所有掛載步驟必須成功，缺少 namespace 能力即拒收。開啟 console 前核對 devpts 與外層不同、daemon 在同一 mount namespace，且該 PTY 的 master 確由該 daemon 持有；開啟後再次核對，才進入 raw 模式或寫入。HOME、XDG 與服務管理替身仍全部位於拋棄式沙箱。
 
 新增的送出時刻與靜默窗證據只放在原始資料的額外欄位；既有原始檔仍可用 `report` 重算。本節修正不會把舊資料的失敗或證據不足改成通過。
+
+管理情境在私有 `/run/systemd` tmpfs 建立 `system` 存在標記，供 WSL 的 on-demand setup 判定前置條件；manager socket 保持不存在，服務管理仍全部走替身。缺少這個標記時 setup 會提出修改 WSL 設定的 `pending_sudo`，該結果仍須拒收，不能產生量測數字。

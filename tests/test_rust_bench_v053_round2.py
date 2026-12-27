@@ -247,3 +247,19 @@ def test_mount_failure_stops_before_worker_execution(tmp_path):
     p = subprocess.run(['sh', '-c', runner.NS_SCRIPT, 'sh', '/usr/bin/touch', str(sentinel)],
                        env={**os.environ, 'PATH': f'{tmp_path}:/usr/bin:/bin'}, capture_output=True, timeout=5)
     assert p.returncode == 32 and not sentinel.exists()
+
+
+@pytest.mark.process_rpc
+def test_namespace_has_disposable_systemd_marker_without_host_manager_socket():
+    import subprocess
+    import sys
+    if not runner.pidns_available():
+        pytest.skip('環境無私有 namespace，量測同樣拒收')
+    code = '''
+from pathlib import Path
+assert Path('/run/systemd/system').is_dir(), '缺少拋棄式 systemd 存在標記'
+assert not Path('/run/systemd/private').exists(), '不可存取主機 systemd socket'
+'''
+    p = subprocess.run(['unshare', *runner.NS_FLAGS, 'sh', '-c', runner.NS_SCRIPT, 'sh',
+                        sys.executable, '-c', code], text=True, capture_output=True, timeout=15)
+    assert p.returncode == 0, p.stderr
