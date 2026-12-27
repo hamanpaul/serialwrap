@@ -3445,6 +3445,35 @@ fn com0com_console_shows_exactly_the_rx_after_the_request() {
     }
 }
 
+/// 第一筆開啟要求還沒被 hub 取走，同埠、同世代又要求一次：只開一次，兩筆之間的 RX 照常顯示。
+/// 中間隔著關閉或換埠時，後一筆是新的要求，只顯示它之後的 RX。
+#[test]
+fn com0com_repeated_request_keeps_the_rx_between_requests() {
+    for full in [false, true] {
+        for (between, shown) in [("nothing", "A;B;"), ("stop_serial", "B;"), ("close_all", "B;"), ("other_port", "B;")] {
+            let case = format!("full={full} between={between}");
+            let m = rig_with_serial_console("COM22");
+            let (mut exec, _mailbox) = executor(&m);
+            let mut h = StalledHub::install(&mut exec, sw_pal::ConsoleKind::TcpTelnet);
+            if full { h.fill(); }
+            h.rx(b"old;");
+            h.adopt_bridge(&mut exec, 5);
+            h.rx(b"A;");
+            match between {
+                "stop_serial" => exec.execute(Effect::ConsoleStopSerial, &h.tx.clone(), &h.tx.clone()),
+                "close_all" => exec.execute(Effect::ConsoleCloseAll, &h.tx.clone(), &h.tx.clone()),
+                "other_port" => assert!(h.hub.open_serial("COM23")),
+                _ => {}
+            }
+            h.adopt_bridge(&mut exec, 6);
+            h.rx(b"B;");
+            h.release_and_drain();
+            assert_eq!(h.opened(), ["COM22"], "{case}");
+            assert_eq!(String::from_utf8(h.factory.com0com_opened()[0].1.written()).unwrap(), shown, "{case}");
+        }
+    }
+}
+
 /// `mux.wait` 出錯的那一輪不處理交付，已提出的開啟要求仍在下一輪處理。
 #[test]
 fn com0com_open_survives_a_failed_mux_wait() {

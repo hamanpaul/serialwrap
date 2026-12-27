@@ -127,7 +127,7 @@ pub struct OverflowAdopt {
 /// channel 滿時的關閉旁路（07 D-17(4)）；不得遺失的開啟要求與收養也由此交付。
 #[derive(Default)]
 pub struct HubCritical {
-    /// 目前應開的 com0com 埠，只留最新一筆。
+    /// 目前應開的 com0com 埠，只留最新一筆（重複要求沿用原來的，見 `HubHandle::open_serial`）。
     pub open_serial: Option<SerialOpen>,
     /// ≤ console 數（關閉時移除）。
     pub adopt: Vec<OverflowAdopt>,
@@ -429,7 +429,8 @@ impl HubHandle {
         self.waker.wake();
     }
 
-    /// 要求開啟 com0com console；寫 critical＋wake，永不阻塞，只留最新一筆。回 false＝hub 已結束。
+    /// 要求開啟 com0com console；寫 critical＋wake，永不阻塞。只留最新一筆，但與待處理的那筆同埠、同世代時保留原來的：
+    /// 換成新的 RX 界線會讓兩筆之間的 RX 不顯示。回 false＝hub 已結束。
     pub fn open_serial(&self, port: &str) -> bool {
         if self.closed.try_recv() == Err(TryRecvError::Disconnected) {
             return false;
@@ -437,12 +438,14 @@ impl HubHandle {
         #[cfg(feature = "test-fakes")]
         self.status.open_com0com_enqueued.fetch_add(1, Ordering::AcqRel);
         self.critical(|c| {
-            c.open_serial = Some(SerialOpen {
-                port: port.to_string(),
-                serial_generation: c.serial_generation,
-                close_generation: c.close_generation,
-                rx_before: self.status.mark_handoff(),
+            let (serial_generation, close_generation) = (c.serial_generation, c.close_generation);
+            let repeated = c.open_serial.as_ref().is_some_and(|open| {
+                open.port == port && open.serial_generation == serial_generation && open.close_generation == close_generation
             });
+            if !repeated {
+                let rx_before = self.status.mark_handoff();
+                c.open_serial = Some(SerialOpen { port: port.to_string(), serial_generation, close_generation, rx_before });
+            }
         });
         true
     }

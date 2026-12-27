@@ -391,16 +391,26 @@ fn recover_queued_com0com_open_is_discarded_after_release() {
         "{}",
         j(&released)
     );
-    // 開啟要求在 critical：必須等 hub 取走它，之後的斷言才算看過舊要求的結果。
-    wait_for("release 後 hub 取走舊的開啟要求", || {
-        hub.cmd.is_empty()
-            && hub
-                .critical
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .open_serial
-                .is_none()
-    });
+    // 只看到要求被取走還不夠：hub 可能正要開埠。由同一條 hub 執行緒回條，才確定舊要求已處理完。
+    let (handled_tx, handled_rx) = std::sync::mpsc::channel();
+    assert!(hub
+        .cmd
+        .send(sw_core::human_console::hub::HubCmd::TestRun(Box::new(
+            move || {
+                let _ = handled_tx.send(());
+            }
+        )))
+        .is_ok());
+    hub.waker.wake();
+    handled_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("release 後 hub 必須處理完舊的開啟要求");
+    assert!(hub
+        .critical
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .open_serial
+        .is_none());
     assert_eq!(
         r.console.as_ref().unwrap().opened_serial_consoles(),
         ["COM22"],
