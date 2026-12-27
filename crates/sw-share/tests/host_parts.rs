@@ -268,7 +268,7 @@ fn options_accept_documented_forms_only() {
         Command::Start(Start { com: Some("COM5".into()), profile: Some("op3-template".into()), baud: Some(9600), json: true, log: LogChoice::Discard })
     );
     assert_eq!(parse(&args("stop")).unwrap(), Command::Stop(LogChoice::Ask));
-    assert_eq!(parse(&args("stop --keep-log out.log")).unwrap(), Command::Stop(LogChoice::Keep(PathBuf::from("out.log"))));
+    assert_eq!(parse(&args("stop --keep-log out.log")).unwrap(), Command::Stop(LogChoice::Keep(std::path::absolute("out.log").unwrap())));
     assert_eq!(parse(&args("status")).unwrap(), Command::Status);
     for help in ["--help", "-h", "stop --help"] {
         assert_eq!(parse(&args(help)).unwrap(), Command::Help);
@@ -288,7 +288,7 @@ fn wal_line(com: &str, dir: &str, payload: &[u8]) -> String {
 /// 建立一場已結束、紀錄待處置的分享：輪替檔、目前檔、TX、其他 COM 與未寫完的最後一行。
 fn ended(base: &Path) -> (Home, PathBuf) {
     let home = Home::open(base).unwrap();
-    let journal = Journal { generation: "a".repeat(32), com: "COM5".into(), control: "x".into(), exported: None };
+    let journal = Journal { generation: "a".repeat(32), com: "COM5".into(), exported: None };
     let root = home.create(&journal).unwrap();
     home.save(&journal).unwrap();
     let wal = root.join("wal");

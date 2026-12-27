@@ -4,13 +4,12 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
     time::{Duration, Instant},
 };
 use sw_pal::share_client::{self as local, LocalListener, LocalStream};
+use sw_share::link::{outer, Outer};
 use sw_share::wire::{Client, ConnectionCode};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -190,87 +189,12 @@ fn clean(i: &Input, r: &Record) -> Result<(), ()> {
     fs::remove_dir(dir).map_err(|_| ())?;
     state_result
 }
-/// 外層 WSS 採公開信任根；內層仍精確 pin 本次證書。只有 test-fakes 可改成 loopback。
-enum Outer {
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
-    #[cfg(feature = "test-fakes")]
-    Fake(TcpStream),
-}
-impl Read for Outer {
-    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Tls(s) => s.read(b),
-            #[cfg(feature = "test-fakes")]
-            Self::Fake(s) => s.read(b),
-        }
-    }
-}
-impl Write for Outer {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Tls(s) => s.write(b),
-            #[cfg(feature = "test-fakes")]
-            Self::Fake(s) => s.write(b),
-        }
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Tls(s) => s.flush(),
-            #[cfg(feature = "test-fakes")]
-            Self::Fake(s) => s.flush(),
-        }
-    }
-}
 fn transport(i: &Input, c: &ConnectionCode) -> Result<Client<Outer>, ()> {
     #[cfg(feature = "test-fakes")]
-    if let Some(fake) = &i.test_provider {
-        let addr: std::net::SocketAddr = fake.parse().map_err(|_| ())?;
-        if !addr.ip().is_loopback() {
-            return Err(());
-        }
-        let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| ())?;
-        s.set_read_timeout(Some(Duration::from_secs(2)))
-            .map_err(|_| ())?;
-        s.set_write_timeout(Some(Duration::from_secs(2)))
-            .map_err(|_| ())?;
-        return Client::connect(Outer::Fake(s), &c.host, &c.server_cert_sha256);
-    }
-    let _ = i;
-    let addresses = (c.host.as_str(), 443).to_socket_addrs().map_err(|_| ())?;
-    let mut connected = None;
-    for addr in addresses.take(8) {
-        if let Ok(s) = TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
-            connected = Some(s);
-            break;
-        }
-    }
-    let socket = connected.ok_or(())?;
-    socket
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|_| ())?;
-    socket
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|_| ())?;
-    let roots = rustls::RootCertStore {
-        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-    };
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|_| ())?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    let conn = rustls::ClientConnection::new(
-        Arc::new(config),
-        rustls::pki_types::ServerName::try_from(c.host.clone()).map_err(|_| ())?,
-    )
-    .map_err(|_| ())?;
-    Client::connect(
-        Outer::Tls(Box::new(rustls::StreamOwned::new(conn, socket))),
-        &c.host,
-        &c.server_cert_sha256,
-    )
+    let fake = i.test_provider.as_deref();
+    #[cfg(not(feature = "test-fakes"))]
+    let fake = { let _ = i; None };
+    Client::connect(outer(&c.host, fake)?, &c.host, &c.server_cert_sha256)
 }
 fn auth(
     client: &mut Client<Outer>,

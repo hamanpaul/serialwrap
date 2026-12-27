@@ -1,15 +1,15 @@
-//! 私有 supervisor 控制 pipe：設定與秘密均經 stdin/stdout，不接受 argv。
+//! 沒有參數時是私有 supervisor 控制 pipe：設定與秘密均經 stdin/stdout；有參數時是主 CLI 轉交的 `share` 命令。
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    io::{self, BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpStream},
+    io::{self, Write},
+    net::SocketAddr,
     sync::Arc,
-    time::Duration,
 };
 use sw_share::{
+    link::{read_line, TcpDaemon},
     wire::{Identity, Server},
-    Daemon, DaemonError, Gateway, MonotonicClock,
+    Gateway, MonotonicClock,
 };
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,59 +27,6 @@ enum Control {
     #[serde(rename = "revoke")]
     Revoke,
 }
-/// 只保留 supervisor 指定的既有連線；失敗不重連，防止埠重用串到其他 daemon。
-struct TcpDaemon {
-    stream: Option<BufReader<TcpStream>>,
-}
-impl Daemon for TcpDaemon {
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, DaemonError> {
-        let stream = self.stream.as_mut().ok_or(())?;
-        let result = (|| {
-            serde_json::to_writer(
-                stream.get_mut(),
-                &json!({"id":1,"method":method,"params":params}),
-            )
-            .map_err(|_| ())?;
-            stream.get_mut().write_all(b"\n").map_err(|_| ())?;
-            stream.get_mut().flush().map_err(|_| ())?;
-            read_daemon_reply(stream)
-        })();
-        if result.is_err() {
-            self.stream = None;
-        }
-        result
-    }
-}
-/// 私有回覆容許比公開 frame 大，先投影／截斷；仍限制配置量並在超限時關閉連線。
-const MAX_DAEMON_REPLY: usize = 1024 * 1024;
-fn read_daemon_reply(stream: &mut impl BufRead) -> Result<Value, DaemonError> {
-    let mut raw = Vec::new();
-    let n = stream
-        .take((MAX_DAEMON_REPLY + 1) as u64)
-        .read_until(b'\n', &mut raw)
-        .map_err(|_| DaemonError::Unavailable)?;
-    if n > MAX_DAEMON_REPLY {
-        return Err(DaemonError::ReplyTooLarge);
-    }
-    if n == 0 || !raw.ends_with(b"\n") {
-        return Err(DaemonError::Unavailable);
-    }
-    serde_json::from_slice(&raw).map_err(|_| DaemonError::Unavailable)
-}
-fn read_line(input: &mut impl BufRead, limit: usize) -> Result<Option<Vec<u8>>, ()> {
-    let mut raw = Vec::new();
-    let n = input
-        .take((limit + 1) as u64)
-        .read_until(b'\n', &mut raw)
-        .map_err(|_| ())?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if n > limit || !raw.ends_with(b"\n") {
-        return Err(());
-    }
-    Ok(Some(raw))
-}
 fn report(value: Value) -> Result<(), ()> {
     let mut output = io::stdout().lock();
     serde_json::to_writer(&mut output, &value).map_err(|_| ())?;
@@ -88,9 +35,6 @@ fn report(value: Value) -> Result<(), ()> {
         .map_err(|_| ())
 }
 fn run() -> Result<(), ()> {
-    if std::env::args_os().len() != 1 {
-        return Err(());
-    }
     let mut input = io::stdin().lock();
     let setup: Setup =
         serde_json::from_slice(&read_line(&mut input, 8192)?.ok_or(())?).map_err(|_| ())?;
@@ -117,17 +61,9 @@ fn run() -> Result<(), ()> {
     if setup.com != format!("COM{n}") {
         return Err(());
     }
-    let stream = TcpStream::connect_timeout(&address, Duration::from_secs(3)).map_err(|_| ())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|_| ())?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|_| ())?;
+    let daemon = TcpDaemon::connect(address).map_err(|_| ())?;
     let (gateway, c) = Gateway::new(
-        Box::new(TcpDaemon {
-            stream: Some(BufReader::new(stream)),
-        }),
+        Box::new(daemon),
         Arc::new(MonotonicClock::default()),
         &setup.com,
         &setup.session_id,
@@ -160,6 +96,11 @@ fn run() -> Result<(), ()> {
     Ok(())
 }
 fn main() {
+    // 主 CLI 轉交時第一個參數固定是 `share`；沒有參數才是既有的私有 pipe 模式。
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if !args.is_empty() {
+        std::process::exit(sw_share::host::native::main(&args));
+    }
     if run().is_err() {
         eprintln!("分享 helper 失敗");
         std::process::exit(1);
@@ -169,6 +110,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{io::BufReader, net::TcpStream, time::Duration};
+    use sw_share::{link::{read_daemon_reply, MAX_DAEMON_REPLY}, DaemonError};
     #[test]
     fn gateway_denies_cross_target_file_and_foreign_ticket_private_reply_limit() {
         let raw = vec![b'x'; MAX_DAEMON_REPLY + 1];

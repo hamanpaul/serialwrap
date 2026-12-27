@@ -12,6 +12,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub const MAX_REQUEST: usize = 8192;
 pub const MAX_REPLY: usize = 65536;
+/// 整場分享的上限，重連不延長。
+pub(crate) const MAX_SHARE: Duration = Duration::from_secs(28800);
 const INVALID: &str = "SHARE_INVITE_INVALID";
 const FORBIDDEN: &str = "SHARE_FORBIDDEN";
 pub(crate) const ENDED: &str = "SHARE_ENDED";
@@ -267,7 +269,7 @@ impl Gateway {
         if s.revoked
             || !s.probed
             || s.published.is_some()
-            || self.clock.now().saturating_sub(self.start) >= Duration::from_secs(28800)
+            || self.clock.now().saturating_sub(self.start) >= MAX_SHARE
         {
             return Err(());
         }
@@ -306,7 +308,7 @@ impl Gateway {
     }
     fn authorized(&self, s: &State, peer: u64) -> bool {
         !s.revoked && s.peer == Some(peer)
-            && self.clock.now().saturating_sub(self.start) < Duration::from_secs(28800)
+            && self.clock.now().saturating_sub(self.start) < MAX_SHARE
     }
     pub fn active(&self, peer: u64) -> bool {
         self.state.lock().is_ok_and(|s| self.authorized(&s, peer))
@@ -361,7 +363,7 @@ impl Gateway {
         if s.ended == Some(peer) {
             return denied(ENDED);
         }
-        if self.clock.now().saturating_sub(self.start) >= Duration::from_secs(28800) {
+        if self.clock.now().saturating_sub(self.start) >= MAX_SHARE {
             Self::clear(&mut s);
         }
         let auth = !s.revoked && s.peer == Some(peer);
@@ -448,7 +450,7 @@ impl Gateway {
                     return denied(FORBIDDEN);
                 }
                 // READY 查詢可能跨過期限；仍持同一把鎖，在第二次派送前重驗。
-                if self.clock.now().saturating_sub(self.start) >= Duration::from_secs(28800) {
+                if self.clock.now().saturating_sub(self.start) >= MAX_SHARE {
                     Self::clear(&mut s);
                     return denied(INVALID);
                 }

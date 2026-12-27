@@ -1,0 +1,397 @@
+//! issue 414 W5：真的 supervisor 執行檔搭配假 `serialwrapd`／假隧道；只用 loopback，不開序列埠、不連外網。
+//!
+//! 在 Windows 執行交叉編譯的測試檔時，把 `serialwrap-share.exe`、`share_host_fakes.exe` 與測試檔放在同一個
+//! Windows 本機目錄，並以 `SW_TEST_SHARE_HOST_DIR` 指定該目錄；未設定時使用 Cargo 建置的路徑。
+#![cfg(feature = "test-fakes")]
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read},
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdout, Command, Stdio},
+    time::{Duration, Instant},
+};
+use sw_share::wire::{Client, ConnectionCode};
+
+struct Site(tempfile::TempDir);
+fn suffix() -> &'static str {
+    std::env::consts::EXE_SUFFIX
+}
+fn built(name: &str, cargo: &str) -> PathBuf {
+    std::env::var_os("SW_TEST_SHARE_HOST_DIR").map_or_else(|| cargo.into(), |dir| Path::new(&dir).join(format!("{name}{}", suffix())))
+}
+impl Site {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        for name in ["serialwrapd", "cloudflared"] {
+            fs::copy(built("share_host_fakes", env!("CARGO_BIN_EXE_share_host_fakes")), bin.join(format!("{name}{}", suffix()))).unwrap();
+        }
+        fs::write(bin.join("plan.json"), json!({"com":"COM5"}).to_string()).unwrap();
+        let site = Self(temp);
+        site.board("BOARD-A17");
+        let digest: String = Sha256::digest(fs::read(bin.join(format!("cloudflared{}", suffix()))).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
+        site.describe(&digest);
+        site
+    }
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+    fn describe(&self, digest: &str) {
+        let site = json!({"base":self.at("work"),"bin":self.at("bin"),"config":self.at("config.yaml"),"ports":self.at("ports.json"),
+            "digest":digest,"public":self.at("bin/public")});
+        fs::write(self.at("site.json"), site.to_string()).unwrap();
+    }
+    fn board(&self, serial: &str) {
+        fs::write(self.at("ports.json"), json!({"COM5":serial,"COM8":"OTHER-B02"}).to_string()).unwrap();
+    }
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")));
+        command.arg("share").args(args).env("SERIALWRAP_TEST_SHARE_SITE", self.at("site.json"))
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+    }
+    /// 執行到結束；回傳（結束碼、stdout、stderr）。
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        let done = self.command(args).output().unwrap();
+        (done.status.code().unwrap_or(-1), String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap())
+    }
+    fn json(&self, args: &[&str]) -> Value {
+        let (code, out, err) = self.run(args);
+        assert_eq!(code, 0, "{args:?} {out} {err}");
+        serde_json::from_str(&out).unwrap()
+    }
+    fn share(&self, args: &[&str]) -> Share {
+        let mut child = self.command(args).spawn().unwrap();
+        let errors = child.stderr.take().unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = log.clone();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(errors).lines().map_while(Result::ok) {
+                sink.lock().unwrap().push_str(&format!("{line}\n"));
+            }
+        });
+        let out = BufReader::new(child.stdout.take().unwrap());
+        Share { child, out, log, reader: Some(reader) }
+    }
+    fn events(&self) -> Vec<String> {
+        fs::read_to_string(self.at("bin/events.txt")).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+    /// 假隧道的公開入口；隧道從未啟動時沒有。
+    fn public(&self) -> Option<SocketAddr> {
+        fs::read_to_string(self.at("bin/public")).ok()?.parse().ok()
+    }
+    fn daemons(&self) -> Vec<SocketAddr> {
+        self.events().iter().filter_map(|l| l.strip_prefix("daemon ").and_then(|a| a.parse().ok())).collect()
+    }
+    /// 子程序是否已結束：它們的 listener 是唯一可由外部觀察、且兩個平台相同的證據。
+    fn everything_ended(&self) {
+        let mut ports = self.daemons();
+        ports.extend(self.public());
+        for port in ports {
+            eventually(&format!("{port} 已關閉"), || TcpStream::connect(port).is_err());
+        }
+    }
+    /// 子程序看得到的 argv 與環境變數。
+    fn records(&self) -> String {
+        files(&self.at("bin")).into_iter().filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .map(|p| fs::read_to_string(p).unwrap()).collect()
+    }
+}
+struct Share {
+    child: Child,
+    out: BufReader<ChildStdout>,
+    log: std::sync::Arc<std::sync::Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+impl Share {
+    fn invitation(&mut self) -> Value {
+        let mut line = String::new();
+        self.out.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("{line:?}\n{}", self.log.lock().unwrap()))
+    }
+    /// 等到結束；回傳（結束碼、其餘 stdout、全部 stderr）。
+    fn finish(mut self) -> (Option<i32>, String, String) {
+        let mut rest = String::new();
+        self.out.read_to_string(&mut rest).unwrap();
+        let code = self.child.wait().unwrap().code();
+        self.reader.take().unwrap().join().unwrap();
+        let log = self.log.lock().unwrap().clone();
+        (code, rest, log)
+    }
+}
+impl Drop for Share {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(Instant::now() < end, "逾時：{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+fn files(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        if entry.path().is_dir() { found.extend(files(&entry.path())) } else { found.push(entry.path()) }
+    }
+    found
+}
+fn code_of(invitation: &Value) -> (String, ConnectionCode) {
+    let text = invitation["connect_command"].as_str().unwrap().strip_prefix("serialwrap connect '").unwrap().strip_suffix('\'').unwrap();
+    (text.to_string(), ConnectionCode::decode(text).unwrap())
+}
+fn dial(site: &Site, code: &ConnectionCode) -> Result<Client<TcpStream>, ()> {
+    let socket = TcpStream::connect(site.public().ok_or(())?).map_err(|_| ())?;
+    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    Client::connect(socket, &code.host, &code.server_cert_sha256)
+}
+fn banner(url: &Value) -> String {
+    let socket = TcpStream::connect(url.as_str().unwrap().strip_prefix("telnet://").unwrap()).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut line = String::new();
+    let _ = BufReader::new(socket).read_line(&mut line);
+    line.trim_end().to_string()
+}
+
+#[test]
+fn secret_never_in_argv_env_logs_state_or_diagnostics_and_stop_leaves_nothing() {
+    let site = Site::new();
+    let mut share = site.share(&["COM5", "--profile", "op3-template", "--json"]);
+    let invitation = share.invitation();
+    assert_eq!((&invitation["ok"], &invitation["com"], &invitation["state"]), (&json!(true), &json!("COM5"), &json!("READY")));
+    assert_eq!(invitation["capabilities"]["command"], true);
+    assert!(invitation["stop_command"].as_str().unwrap().ends_with("share stop"));
+    assert!(site.events().iter().any(|e| e == "public connection"), "公布之前必須已從公開入口回環驗證");
+    assert!(banner(&invitation["console_url"]).starts_with("board "));
+
+    let (text, code) = code_of(&invitation);
+    let mut remote = dial(&site, &code).unwrap();
+    let resume = "b".repeat(64);
+    let claim = json!({"method":"claim","params":{"share_id":code.share_id,"invite":code.invite,"resume_secret":resume}});
+    assert_eq!(remote.call(claim).unwrap()["ok"], true);
+    let listed = remote.call(json!({"method":"session.list","params":{}})).unwrap();
+    assert_eq!(listed["sessions"][0]["com"], "COM5");
+
+    let status = site.json(&["status"]);
+    assert_eq!((&status["active"], &status["com"], &status["phase"], &status["remote"]), (&json!(true), &json!("COM5"), &json!("sharing"), &json!(true)));
+    // 第二場分享在碰到任何 COM 之前就被拒絕。
+    let (refused, out, _) = site.run(&["COM8"]);
+    assert_eq!(refused, 1);
+    assert!(out.contains("SHARE_CLEANUP_PENDING"), "{out}");
+    assert_eq!(site.daemons().len(), 1);
+    let on_disk: String = files(&site.at("work")).iter().map(|p| String::from_utf8_lossy(&fs::read(p).unwrap_or_default()).into_owned()).collect();
+
+    let kept = site.at("rx.log");
+    let done = site.json(&["stop", "--keep-log", kept.to_str().unwrap()]);
+    assert_eq!(done["log"], kept.to_str().unwrap());
+    assert_eq!(fs::read(&kept).unwrap(), b"boot log\n");
+    let (exit, rest, log) = share.finish();
+    assert_eq!(exit, Some(0), "{log}");
+    assert_eq!(rest, "", "stdout 只有一份 JSON");
+    site.everything_ended();
+    assert!(dial(&site, &code).is_err());
+    assert_eq!(site.events().last().map(String::as_str), Some("release gateway_open=false"), "先撤權，才要求 daemon 釋放 COM");
+    let left: Vec<_> = files(&site.at("work")).into_iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(left, ["lock"], "只留下跨行程鎖檔");
+
+    for (place, content) in [("argv／環境變數", site.records()), ("工作目錄", on_disk), ("診斷", log), ("狀態", status.to_string()), ("停止結果", done.to_string())] {
+        for secret in [text.as_str(), &code.invite, &code.share_id, &resume, &code.host] {
+            assert!(!content.contains(secret), "{place} 不得含連線碼或其內容");
+        }
+    }
+    assert_eq!(site.json(&["stop"])["ok"], true, "重複停止是成功的無動作");
+    assert_eq!(site.json(&["status"])["active"], false);
+}
+#[test]
+fn killed_supervisor_leaves_no_process_and_log_can_be_settled_later() {
+    let site = Site::new();
+    let mut share = site.share(&["COM5", "--json"]);
+    let invitation = share.invitation();
+    assert_eq!(invitation["capabilities"]["command"], false, "未指定 profile 時遠端只能觀看");
+    let (_, code) = code_of(&invitation);
+    share.child.kill().unwrap();
+    share.child.wait().unwrap();
+    site.everything_ended();
+    assert!(dial(&site, &code).is_err());
+    let status = site.json(&["status"]);
+    assert_eq!((&status["active"], &status["log_pending"], &status["com"]), (&json!(false), &json!(true), &json!("COM5")));
+    let (refused, out, _) = site.run(&["COM5"]);
+    assert_eq!((refused, out.contains("SHARE_CLEANUP_PENDING")), (1, true), "{out}");
+    let (undecided, out, _) = site.run(&["stop"]);
+    assert_eq!((undecided, out.contains("--keep-log")), (1, true), "沒有終端時要說明怎麼選：{out}");
+    assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+    assert_eq!(site.daemons().len(), 1);
+    assert_eq!(site.json(&["status"])["log_pending"], false);
+}
+#[test]
+fn stop_log_disposition_is_retryable_latest_explicit_choice_wins() {
+    let site = Site::new();
+    let kept = site.at("late.log");
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    share.invitation();
+    let done = site.json(&["stop", "--keep-log", kept.to_str().unwrap()]);
+    assert_eq!(done["log"], kept.to_str().unwrap(), "停止時明確要求保留，不得依啟動時的選項丟棄：{done}");
+    assert_eq!(fs::read(&kept).unwrap(), b"boot log\n");
+    let (exit, _, log) = share.finish();
+    assert_eq!(exit, Some(0), "{log}");
+    // 停止時沒有指定，仍依啟動時的選項處置。
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    share.invitation();
+    assert_eq!(site.json(&["stop"])["ok"], true);
+    assert_eq!(share.finish().0, Some(0));
+    assert_eq!(site.json(&["status"])["log_pending"], false);
+    site.everything_ended();
+}
+#[test]
+fn failures_before_publishing_release_everything_and_are_distinguishable() {
+    let site = Site::new();
+    fs::write(site.at("bin/no-tunnel"), "").unwrap();
+    let (code, out, log) = site.run(&["COM5", "--json", "--discard-log"]);
+    assert_eq!(code, 1);
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error_code"], "SHARE_PROVIDER_UNAVAILABLE", "{log}");
+    assert!(!out.contains("sw1:") && !log.contains("sw1:"));
+    site.everything_ended();
+    assert_eq!(site.daemons().len(), 1);
+
+    site.describe(&"0".repeat(64));
+    let (code, out, _) = site.run(&["COM5", "--json"]);
+    assert_eq!((code, out.contains("SHARE_INTEGRITY_FAILED")), (1, true), "{out}");
+    fs::remove_file(site.at("bin").join(format!("cloudflared{}", suffix()))).unwrap();
+    let (code, out, _) = site.run(&["COM5", "--json"]);
+    assert_eq!((code, out.contains("SHARE_PROVIDER_UNAVAILABLE")), (1, true), "{out}");
+    fs::write(site.at("config.yaml"), "windows:\n  exclude_coms: [COM5]\n").unwrap();
+    let (code, out, _) = site.run(&["COM5", "--json"]);
+    assert_eq!((code, out.contains("SHARE_DEVICE_EXCLUDED")), (1, true), "{out}");
+    for (args, wanted) in [(&["COM9"][..], "DEVICE_NOT_FOUND"), (&["COM8", "--profile", "shell"], "INVALID_ARGS"), (&[], "INVALID_ARGS")] {
+        let (_, out, _) = site.run(args);
+        assert!(out.contains(wanted), "{args:?} {out}");
+    }
+    assert_eq!(site.daemons().len(), 1, "以上失敗都不得啟動 daemon，也就不會開 COM");
+    assert_eq!(site.json(&["status"])["log_pending"], false, "沒有 RX 的失敗不留下待處置紀錄");
+}
+#[test]
+fn busy_com_waits_then_shares_and_same_board_keeps_console_url() {
+    let site = Site::new();
+    fs::write(site.at("bin/hold"), "").unwrap();
+    let mut share = site.share(&["COM5", "--profile", "op3-template", "--json", "--discard-log"]);
+    let log = share.log.clone();
+    eventually("顯示正在等候", || log.lock().unwrap().contains("COM5 尚無法獨占"));
+    assert_eq!(site.json(&["status"])["phase"], "waiting");
+    assert!(!site.events().iter().any(|e| e.starts_with("tunnel ")), "取得 COM 之前不得建立公開入口");
+    fs::remove_file(site.at("bin/hold")).unwrap();
+    let invitation = share.invitation();
+    let first = banner(&invitation["console_url"]);
+    fs::write(site.at("bin/daemon-exit"), "").unwrap();
+    eventually("同一塊板重新接上", || site.daemons().len() == 2 && site.json(&["status"])["phase"] == "sharing");
+    let second = banner(&invitation["console_url"]);
+    assert!(second.starts_with("board ") && second != first, "固定入口接到新的 daemon：{first} {second}");
+    let (_, code) = code_of(&invitation);
+    let mut remote = dial(&site, &code).unwrap();
+    let claim = json!({"method":"claim","params":{"share_id":code.share_id,"invite":code.invite,"resume_secret":"c".repeat(64)}});
+    assert_eq!(remote.call(claim).unwrap()["ok"], true, "同一場授權沿用");
+    // 換成另一塊板：不重新開 COM，也不沿用授權。
+    site.board("BOARD-B02");
+    fs::write(site.at("bin/daemon-exit"), "").unwrap();
+    eventually("回報 daemon 已退出", || site.json(&["status"])["phase"] == "daemon_down");
+    assert_eq!(remote.call(json!({"method":"session.list","params":{}})).unwrap()["error_code"], "SHARE_DAEMON_DOWN");
+    assert_eq!(site.daemons().len(), 2);
+    assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+    let (exit, _, log) = share.finish();
+    assert_eq!(exit, Some(1), "{log}");
+    site.everything_ended();
+}
+
+#[cfg(all(test, unix))]
+mod signals {
+    use super::*;
+    fn interrupt(share: &Share) {
+        assert!(Command::new("kill").args(["-INT", &share.child.id().to_string()]).status().unwrap().success());
+    }
+    #[test]
+    fn ctrl_c_revokes_then_releases_and_reports_the_kept_log() {
+        let site = Site::new();
+        let kept = site.at("rx.log");
+        let mut share = site.share(&["COM5", "--keep-log", kept.to_str().unwrap()]);
+        let mut text = String::new();
+        while !text.contains("停止：") {
+            assert_ne!(share.out.read_line(&mut text).unwrap(), 0, "{text}");
+        }
+        for part in ["telnet://127.0.0.1:", "ttermpro.exe 127.0.0.1:", "serialwrap connect 'sw1:", "只能觀看"] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        interrupt(&share);
+        let (exit, _, log) = share.finish();
+        assert_eq!(exit, Some(0), "{log}");
+        assert!(log.contains("rx.log"), "{log}");
+        assert_eq!(fs::read(&kept).unwrap(), b"boot log\n");
+        assert_eq!(site.events().last().map(String::as_str), Some("release gateway_open=false"));
+        site.everything_ended();
+    }
+    #[test]
+    fn ctrl_c_while_waiting_cancels_without_opening_the_tunnel() {
+        let site = Site::new();
+        fs::write(site.at("bin/hold"), "").unwrap();
+        let share = site.share(&["COM5", "--json", "--discard-log"]);
+        let log = share.log.clone();
+        eventually("顯示正在等候", || log.lock().unwrap().contains("尚無法獨占"));
+        interrupt(&share);
+        let (exit, out, log) = share.finish();
+        assert_eq!((exit, out.as_str()), (Some(130), ""), "{log}");
+        assert!(!site.events().iter().any(|e| e.starts_with("tunnel ")));
+        site.everything_ended();
+    }
+}
+
+/// 真的 `serialwrapd.exe` 與 com0com，不連外網。原生執行：
+///
+/// ```text
+/// $env:SW_TEST_SHARE_HOST_DIR = '<放三個 exe 的目錄>'; $env:SW_TEST_SERIALWRAPD = '<serialwrapd.exe>'
+/// $env:SW_TEST_COM_PAIR = 'COM20:COM21'; $env:SW_TEST_CONSOLE_PAIR = 'COM22:COM23'
+/// .\host_process.exe --ignored --test-threads=1 --nocapture cap_windows_com__
+/// ```
+#[cfg(all(test, windows))]
+mod native {
+    use super::*;
+    use std::io::Write;
+    fn port(com: &str) -> fs::File {
+        fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\{com}")).unwrap_or_else(|e| panic!("{com}：{e}"))
+    }
+    #[test]
+    #[ignore = "cap:windows_com"]
+    #[allow(non_snake_case)]
+    fn cap_windows_com__real_daemon_opens_only_the_selected_port_and_releases_it() {
+        assert_eq!(std::env::var("SW_TEST_COM_PAIR").unwrap(), "COM20:COM21", "本案只授權這一對");
+        assert_eq!(std::env::var("SW_TEST_CONSOLE_PAIR").unwrap(), "COM22:COM23", "本案只授權這一對");
+        let site = Site::new();
+        fs::copy(std::env::var_os("SW_TEST_SERIALWRAPD").unwrap(), site.at("bin/serialwrapd.exe")).unwrap();
+        fs::write(site.at("ports.json"), json!({"COM20":""}).to_string()).unwrap();
+        let mut board = port("COM21");
+        let mut share = site.share(&["COM20", "--json", "--discard-log"]);
+        let invitation = share.invitation();
+        assert_eq!((&invitation["com"], &invitation["capabilities"]["command"]), (&json!("COM20"), &json!(false)));
+        // 其他埠仍可由別人獨占開啟，證明隔離 daemon 沒有持有它們；選定的埠則否。
+        drop(["COM22", "COM23"].map(port));
+        assert!(fs::OpenOptions::new().read(true).write(true).open(r"\\.\COM20").is_err());
+        let mut console = TcpStream::connect(invitation["console_url"].as_str().unwrap().strip_prefix("telnet://").unwrap()).unwrap();
+        console.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut seen = Vec::new();
+        let mut buf = [0; 256];
+        std::thread::sleep(Duration::from_millis(500));
+        board.write_all(b"hello from board\r\n").unwrap();
+        while !String::from_utf8_lossy(&seen).contains("hello from board") {
+            let n = console.read(&mut buf).unwrap();
+            assert_ne!(n, 0);
+            seen.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+        assert_eq!(share.finish().0, Some(0));
+        drop(port("COM20"));
+    }
+}

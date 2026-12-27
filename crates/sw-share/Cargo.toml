@@ -16,6 +16,14 @@ path = "src/main.rs"
 name = "serialwrap-share-client"
 path = "src/client_main.rs"
 
+# issue 414 W5：行程層測試的假 daemon／假隧道；正式建置不產生。
+[[bin]]
+name = "share_host_fakes"
+path = "src/test_support/share_host_fakes.rs"
+test = false
+bench = false
+required-features = ["test-fakes"]
+
 [dependencies]
 sw-pal = { path = "../sw-pal" }
 sw-proto = { path = "../sw-proto" }

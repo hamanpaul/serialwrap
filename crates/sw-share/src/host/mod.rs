@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+pub mod native;
 pub mod options;
 pub mod record;
 pub mod relay;

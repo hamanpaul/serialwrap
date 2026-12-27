@@ -1,40 +1,164 @@
-//! 選定實體 COM 與私有 daemon 設定（骨架）。
+//! 選定實體 COM 與私有 daemon 設定；只查登錄與寫私有根，不開任何序列埠。
 use super::{Failure, EXCLUDED};
-use std::path::Path;
-use sw_pal::{device_source::windows_usb::{UsbExclusion, UsbIdentity}, RegistryView};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
+use sw_pal::{
+    device_source::windows_usb::{UsbExclusion, UsbIdentity},
+    share_device::{canonical_com, ShareDevice},
+    traits::SERIALCOMM_KEY,
+    RegistryView,
+};
+use sw_proto::{
+    config_types::RuntimeConfig,
+    pyjson::PyInt,
+    yaml11::{emit::safe_dump, safe_load, YMap, YValue},
+};
 
 pub const NO_TARGET: &str = "DEVICE_NOT_FOUND";
+/// 未指定 profile 時使用：不登入、不探測，遠端只觀看。
+pub const PLAIN: &str = "others-template";
+const PROFILES: &str = include_str!("../../../../sw_core/assets/profiles/default.yaml");
+
 /// 使用者既有設定中，只取排除規則與虛擬 console 埠。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Exclusions {
     pub coms: Vec<String>,
     pub usb: Vec<UsbExclusion>,
 }
-fn todo() -> Failure {
-    Failure::new(EXCLUDED, "尚未實作")
+/// 規則讀不出來時一律拒絕，不得當成沒有排除。
+pub fn exclusions(config: Option<&str>) -> Result<Exclusions, Failure> {
+    let bad = || Failure::new(EXCLUDED, "無法讀取既有設定中的 COM 排除規則，未開啟任何 COM；請先修正 config.yaml 的 windows 區段");
+    let config = RuntimeConfig::from_text(config).map_err(|_| bad())?;
+    match config.data.get_str("windows") {
+        None => return Ok(Exclusions::default()),
+        Some(YValue::Map(windows)) => {
+            if let Some(value) = windows.get_str("exclude_coms") {
+                let YValue::Seq(items) = value else { return Err(bad()) };
+                if items.iter().any(|v| !matches!(v, YValue::Str(_))) {
+                    return Err(bad());
+                }
+            }
+        }
+        Some(_) => return Err(bad()),
+    }
+    let (usb, warnings) = config.windows_exclude_usb();
+    let refused = std::cell::Cell::new(!warnings.is_empty());
+    let coms = config.windows_device_excludes(true, &|_| refused.set(true));
+    if refused.get() {
+        return Err(bad());
+    }
+    let usb = usb.into_iter().map(|r| UsbExclusion { vid_pid: r.vid_pid, serial: r.serial, location: r.location }).collect();
+    Ok(Exclusions { coms, usb })
 }
-pub fn exclusions(_config: Option<&str>) -> Result<Exclusions, Failure> {
-    Err(todo())
+fn present(registry: &Arc<dyn RegistryView + Sync>) -> Result<Vec<String>, Failure> {
+    let rows = registry.enum_values(SERIALCOMM_KEY)
+        .map_err(|_| Failure::new(EXCLUDED, "無法讀取 Windows 序列埠清單，未開啟任何 COM"))?;
+    let mut coms: Vec<String> = rows.iter().filter_map(|(_, com)| canonical_com(com)).collect();
+    coms.sort_by_key(|com| com[3..].parse::<u32>().unwrap_or(u32::MAX));
+    coms.dedup();
+    Ok(coms)
 }
-pub fn candidates(_registry: &Arc<dyn RegistryView + Sync>, _rules: &Exclusions) -> Result<Vec<String>, Failure> {
-    Err(todo())
+/// 與隔離 daemon 啟動時使用同一套檢查，避免兩邊判斷不同。
+fn allowed(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> bool {
+    ShareDevice::new(com, registry.clone(), rules.coms.clone(), rules.usb.clone()).is_ok()
 }
-pub fn check(_com: &str, _registry: &Arc<dyn RegistryView + Sync>, _rules: &Exclusions) -> Result<String, Failure> {
-    Err(todo())
+pub fn candidates(registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<Vec<String>, Failure> {
+    Ok(present(registry)?.into_iter().filter(|com| allowed(com, registry, rules)).collect())
+}
+pub fn check(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<String, Failure> {
+    let com = canonical_com(com).ok_or_else(|| Failure::new("INVALID_ARGS", "COM 必須是 COM1 這類名稱"))?;
+    if !present(registry)?.contains(&com) {
+        let list = candidates(registry, rules)?;
+        let list = if list.is_empty() { "目前沒有可分享的 COM".into() } else { format!("可分享：{}", list.join("、")) };
+        return Err(Failure::new(NO_TARGET, format!("找不到 {com}；{list}")));
+    }
+    if !allowed(&com, registry, rules) {
+        return Err(Failure::new(EXCLUDED, format!("{com} 在排除清單中或是藍牙埠，未開啟；請改選其他 COM，或檢查 config.yaml 的 windows 區段")));
+    }
+    Ok(com)
 }
 /// 由候選清單挑選；空白、EOF 與不在清單內的輸入都是取消。
-pub fn pick(_input: &str, _candidates: &[String]) -> Option<String> {
-    None
+pub fn pick(input: &str, candidates: &[String]) -> Option<String> {
+    let input = input.trim();
+    if !input.is_empty() && input.bytes().all(|b| b.is_ascii_digit()) {
+        return candidates.get(input.parse::<usize>().ok()?.checked_sub(1)?).cloned();
+    }
+    canonical_com(input).filter(|com| candidates.contains(com))
 }
 /// 兩次觀察是否可證明為同一個裝置；沒有序號或序號沒有辨識力時為否。
-pub fn same_board(_first: Option<&UsbIdentity>, _now: Option<&UsbIdentity>) -> bool {
-    false
+pub fn same_board(first: Option<&UsbIdentity>, now: Option<&UsbIdentity>) -> bool {
+    let (Some(first), Some(now)) = (first, now) else { return false };
+    let Some(serial) = first.serial.as_deref().filter(|s| distinguishing(s)) else { return false };
+    first.vid_pid.eq_ignore_ascii_case(&now.vid_pid) && now.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(serial))
+}
+/// 晶片常見的出廠共用序號（全零、重複字元、連續數字）不能證明是同一塊板。
+fn distinguishing(serial: &str) -> bool {
+    let rest = serial.trim().trim_start_matches('0');
+    let bytes = rest.as_bytes();
+    let run = |step: i16| bytes.windows(2).all(|w| i16::from(w[1]) - i16::from(w[0]) == step);
+    bytes.len() >= 4 && !run(0) && !run(1) && !run(-1)
+}
+
+fn bundled() -> Vec<(YValue, YValue)> {
+    match safe_load(PROFILES) {
+        Ok(YValue::Map(map)) => match map.get_str("profiles") {
+            Some(YValue::Map(profiles)) => profiles.0.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 pub fn profile_names() -> Vec<String> {
-    Vec::new()
+    bundled().into_iter().filter_map(|(k, _)| if let YValue::Str(name) = k { Some(name) } else { None }).collect()
+}
+fn text(value: &str) -> YValue {
+    YValue::Str(value.into())
+}
+fn map(rows: Vec<(&str, YValue)>) -> YValue {
+    YValue::Map(YMap(rows.into_iter().map(|(k, v)| (text(k), v)).collect()))
+}
+fn put(map: &mut YMap, key: &str, value: YValue) {
+    map.0.retain(|(k, _)| !matches!(k, YValue::Str(s) if s == key));
+    map.0.push((text(key), value));
 }
 /// 在既有的空私有根建立 daemon 需要的設定；不複製使用者的 targets、bindings、hooks。
-pub fn write_root(_root: &Path, _com: &str, _profile: Option<&str>, _baud: Option<u32>, _rules: &Exclusions) -> Result<(), Failure> {
-    Err(todo())
+pub fn write_root(root: &Path, com: &str, profile: Option<&str>, baud: Option<u32>, rules: &Exclusions) -> Result<(), Failure> {
+    let name = profile.unwrap_or(PLAIN);
+    let template = bundled().into_iter().find(|(k, _)| matches!(k, YValue::Str(s) if s == name)).map(|(_, v)| v);
+    let Some(YValue::Map(mut template)) = template else {
+        return Err(Failure::new("INVALID_ARGS", format!("沒有 profile {name}；可用：{}", profile_names().join("、"))));
+    };
+    let log = text(&root.join("log").to_string_lossy());
+    // 帳密檔位於一般設定目錄；分享端只用目前環境變數，不把路徑帶進私有根。
+    template.0.retain(|(k, _)| !matches!(k, YValue::Str(s) if s == "env_file"));
+    put(&mut template, "log_dir", log.clone());
+    if let Some(baud) = baud {
+        let mut uart = match template.get_str("uart") {
+            Some(YValue::Map(uart)) => uart.clone(),
+            _ => YMap::default(),
+        };
+        put(&mut uart, "baud", YValue::Int(PyInt::Small(i128::from(baud))));
+        put(&mut template, "uart", YValue::Map(uart));
+    }
+    let profiles = map(vec![
+        ("defaults", map(vec![("log_dir", log)])),
+        ("profiles", YValue::Map(YMap(vec![(text(name), YValue::Map(template))]))),
+        ("targets", YValue::Seq(vec![map(vec![
+            ("act_no", YValue::Int(PyInt::Small(1))), ("com", text(com)), ("profile", text(name)), ("device_by_id", text(com)),
+        ])])),
+    ]);
+    let usb = rules.usb.iter().map(|rule| {
+        let fields = [("vid_pid", &rule.vid_pid), ("serial", &rule.serial), ("location", &rule.location)];
+        map(fields.into_iter().filter_map(|(k, v)| v.as_deref().map(|v| (k, text(v)))).collect())
+    }).collect();
+    let config = map(vec![("windows", map(vec![
+        ("exclude_coms", YValue::Seq(rules.coms.iter().map(|c| text(c)).collect())), ("exclude_usb", YValue::Seq(usb)),
+    ]))]);
+    let write = || -> std::io::Result<()> {
+        for (dir, file, value) in [("profiles", "share.yaml", &profiles), ("config", "config.yaml", &config)] {
+            std::fs::create_dir(root.join(dir))?;
+            std::fs::write(root.join(dir).join(file), safe_dump(value, true, false))?;
+        }
+        Ok(())
+    };
+    write().map_err(|_| Failure::new(super::CLEANUP_PENDING, "無法建立本次分享的私有設定"))
 }
