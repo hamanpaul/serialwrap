@@ -113,7 +113,7 @@ fn daemon_releases_top_pages_after_temporary_allocations() {
         return;
     }
     let _platform = sw_pal::native_daemon();
-    // 預熱統計本身的配置，再建立小於 mmap 門檻、確實寫入的暫存頁。
+    // 預熱統計本身的配置，再建立確實寫入的暫存頁（允許走 mmap）。
     for _ in 0..4 { std::hint::black_box(anonymous_kib()); }
     let before = anonymous_kib();
     let mut blocks = Vec::with_capacity(16);
@@ -153,12 +153,13 @@ fn finalized_capture_releases_fragmented_temporary_pages_on_existing_writer() {
     let store = ChunkStore::new("bg-fragment", Some(spool.clone()));
     store.push("retained", 8);
     assert!(spool.wait_idle(Duration::from_secs(5)));
-    let mut blocks = Vec::with_capacity(16);
+    let mut blocks = Vec::with_capacity(128);
     let mut pins = Vec::with_capacity(16);
     sw_pal::spool_fs::release_free_heap();
     let before = anonymous_kib();
+    // 每份小於 16 KiB mmap 分界，保留中段釘住頁，仍須由既有 writer 歸還碎片。
     for i in 0..16 {
-        blocks.push(vec![i as u8; 64 * 1024]);
+        for j in 0..8 { blocks.push(vec![(i * 8 + j) as u8; 8 * 1024]); }
         pins.push(vec![i as u8; 4096]);
     }
     let peak = anonymous_kib();
@@ -166,6 +167,7 @@ fn finalized_capture_releases_fragmented_temporary_pages_on_existing_writer() {
     for (i, block) in blocks.iter().enumerate() { assert!(block.iter().all(|b| *b == i as u8)); }
     blocks.clear();
     let fragmented = anonymous_kib();
+    assert!(fragmented >= before + 960, "中段空頁須仍留在 heap，不能靠 mmap 釋放通過：{before} -> {fragmented}");
     let trims = spool.heap_trims();
     assert!(spool.writer_running(), "沿用已有的落地檔執行緒");
     store.compact_index();
