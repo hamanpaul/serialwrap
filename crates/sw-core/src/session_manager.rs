@@ -11424,7 +11424,8 @@ impl SessionManager {
             if Instant::now() >= deadline {
                 return false;
             }
-            let settled = rx.try_with_reader_quiescent_for_test(|watermark| {
+            let settled = rx.with_reader_quiescent_for_test(
+                deadline.saturating_duration_since(Instant::now()), |watermark| {
                 if watermark.1 == 0 {
                     return true;
                 }
