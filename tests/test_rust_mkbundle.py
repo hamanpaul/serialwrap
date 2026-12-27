@@ -1171,7 +1171,7 @@ def test_formal_stage2_build_passes_version_to_rust_daemon(tmp_path: Path) -> No
 
 
 def _run_release_bundle_stage1_with_fake_cargo(tmp_path: Path, target_dir: str) -> tuple[subprocess.CompletedProcess, Path]:
-    """Stage 1 正式候選依序呼叫 daemon、CLI 兩次 cargo；假 cargo 不產生執行檔，只留下逐次的 argv 軌跡。"""
+    """Stage 1 正式候選依序呼叫 daemon、CLI、分享連線端三次 cargo；假 cargo 不產生執行檔，只留下逐次的 argv 軌跡。"""
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     trace = tmp_path / "cargo-trace"
@@ -1202,19 +1202,19 @@ def _run_release_bundle_stage1_with_fake_cargo(tmp_path: Path, target_dir: str) 
 
 def test_release_bundle_remaps_workspace_and_target_paths_in_every_cargo_call(tmp_path: Path) -> None:
     """R8（V053-16bb798-1）：除錯資訊（DW_AT_comp_dir 與行號表）會寫入絕對路徑，不同目錄建出的位元組因此不同。
-    正式候選的每一次 cargo 呼叫（daemon、CLI 各一）都要以 `--config` 把工作樹換成 /workspace、target 目錄換成 /target；
+    正式候選的每一次 cargo 呼叫（daemon、CLI、分享連線端各一）都要以 `--config` 把工作樹換成 /workspace、target 目錄換成 /target；
     設定用 `target.<host>.rustflags`（與 .cargo/config.toml 的 ICF／RELR 同一個鍵，陣列會合併；`build.rustflags` 會被前者蓋掉），
     且工作樹先於 target 目錄（target 在工作樹之內時，rustc 取最後符合的那條，較窄的 target 才不被工作樹吃掉）。"""
     target_dir = str(tmp_path / "cargo-target")
     result, trace = _run_release_bundle_stage1_with_fake_cargo(tmp_path, target_dir)
     assert trace.is_file(), result.stderr
     calls = trace.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 2, calls
+    assert len(calls) == 3, calls
     expected = (
         "--config target.x86_64-unknown-linux-gnu.rustflags="
         f'["--remap-path-prefix={REPO}=/workspace","--remap-path-prefix={target_dir}=/target"]'
     )
-    for call, package in zip(calls, ("sw-daemon", "sw-cli")):
+    for call, package in zip(calls, ("sw-daemon", "sw-cli", "sw-share --bin serialwrap-share-client")):
         assert call.startswith(f"ARGV=build -p {package} --release"), call
         assert expected in call, call
 
