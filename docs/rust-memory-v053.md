@@ -100,3 +100,11 @@
 探針原始碼與分類程式現保存在 `scripts/rust/memory_probe/`。`malloc`、`calloc`、`realloc`、`free` 的配置器呼叫與追蹤表更新，以及 dump 的表格讀取，都在同一 mutex 下；回呼的內部配置以 thread-local `inside` 排除，避免 backtrace／stdio 遞迴。`realloc` 失敗保留舊紀錄；零長度依限定的 Linux glibc 語意移除。探針只用於來源歸因，不連入 daemon、不參與正式 memory／CPU 數字。
 
 `tests/test_v053_heap_probe.py::test_realloc_address_reuse_is_atomic` 以假配置器固定安排 A 搬移後、B 重用舊位址的順序。舊探針穩定得到「重用配置 0 bytes、搬移配置 44 bytes、missed=0」而轉紅；修正後為 22／44 bytes，另驗證失敗、原址與零長度 `realloc`，1 passed。與 fragment 測試合跑為 2 passed。紅綠紀錄保存在 `target/v053-mem-round2/probe-{red,green}.log`。既有前輪探針與 dump 原樣保留，不覆寫基準。
+
+## 第 2 輪：arena 頂端空頁候選
+
+arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿名頁由 1,076／1,896／3,392／5,012 降至 776／1,368／2,808／4,480 KiB，呼叫執行緒 CPU 為 65～171 µs。這是獨立插樁子行程，並非產品增加 trim。另以 glibc 啟動參數 `trim_threshold=0:top_pad=0` 驗證自動歸還策略，未插樁單次匿名頁為 712／1,560／2,928／4,764 KiB；capture5 仍為 3,776 KiB。原始資料分別在 `target/v053-mem-round2/trim-*` 與 `auto-trim-profile/`，不能拿這些單次試驗當四輪驗收。
+
+因此新增候選：僅在原有 daemon 的 Linux glibc 組裝點設定 `M_TRIM_THRESHOLD=0` 與 `M_TOP_PAD=0`，沿用既有 free／arena 頂端回收，不加執行緒、不在 RX／RPC／命令路徑插入 trim。配置容量、佇列上限與期限未改，未縮小 stack。這同時停用 glibc 的動態 mmap／trim 門檻調整；是否增加尖峰 CPU 成本必須由後續量測判定。
+
+新增 `daemon_releases_top_pages_after_temporary_allocations`：全新子行程先建立平台能力包，以固定容量的索引保留 16 份各 64 KiB 暫存配置、逐位元組驗證，確認至少觸及 960 KiB 匿名頁，再逆序釋放。smaps 統計使用 stack buffer，避免統計自己的小配置卡住頂端；斷言釋放後最多比配置前多 64 KiB。原產品為 312 → 1,336 → 440 KiB，留下 128 KiB 而轉紅；候選為 312 → 1,336 → 312 KiB，留下 0 KiB 而轉綠，與 arena 容量測試合計 2 passed。紀錄為 `trim-red.log`、`trim-green.log`。這是空頁回歸證據，不代替整包測試與四組 benchmark。

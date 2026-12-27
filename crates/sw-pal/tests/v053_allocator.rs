@@ -66,3 +66,50 @@ fn daemon_parallel_allocations_keep_at_most_two_arenas() {
     for thread in threads { thread.join().unwrap(); }
     assert!((1..=2).contains(&arenas), "16 條 daemon 執行緒配置後有 {arenas} 個 arena，應不超過 2");
 }
+
+fn anonymous_kib() -> usize {
+    use std::io::Read;
+    // 以 stack buffer 讀取，避免統計自身的小配置卡住待測 arena 的頂端。
+    let mut file = std::fs::File::open("/proc/self/smaps_rollup").unwrap();
+    let mut buf = [0u8; 4096];
+    let len = file.read(&mut buf).unwrap();
+    assert!(len < buf.len(), "smaps_rollup 必須完整讀入");
+    let text = std::str::from_utf8(&buf[..len]).unwrap();
+    text.lines().find_map(|line| line.strip_prefix("Anonymous:"))
+        .unwrap().split_whitespace().next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn daemon_releases_top_pages_after_temporary_allocations() {
+    const CHILD: &str = "SW_V053_TRIM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon_releases_top_pages_after_temporary_allocations", "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("MALLOC_TRIM_THRESHOLD_")
+            .env_remove("MALLOC_TOP_PAD_")
+            .env_remove("MALLOC_MMAP_THRESHOLD_")
+            .env_remove("MALLOC_ARENA_MAX")
+            .env_remove("GLIBC_TUNABLES")
+            .output().unwrap();
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "隔離歸還測試失敗：\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let _platform = sw_pal::native_daemon();
+    // 預熱統計本身的配置，再建立小於 mmap 門檻、確實寫入的暫存頁。
+    for _ in 0..4 { std::hint::black_box(anonymous_kib()); }
+    let before = anonymous_kib();
+    let mut blocks = Vec::with_capacity(16);
+    for i in 0..16 { blocks.push(vec![i as u8; 64 * 1024]); }
+    for (i, block) in blocks.iter().enumerate() {
+        assert!(block.iter().all(|byte| *byte == i as u8));
+    }
+    let peak = anonymous_kib();
+    assert!(peak >= before + 960, "暫存配置必須實際觸及至少 960 KiB：{before} -> {peak}");
+    while blocks.pop().is_some() {}
+    let after = anonymous_kib();
+    eprintln!("匿名頁 KiB：配置前 {before}，峰值 {peak}，釋放後 {after}");
+    assert!(after <= before + 64, "釋放後仍留下超過 64 KiB 暫存頁：{before} -> {after}");
+}
