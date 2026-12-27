@@ -137,6 +137,8 @@ struct Queue {
     outputs: usize,
     running: bool,
     busy: bool,
+    /// 結案後才釋放的暫存頁；只喚醒既有 writer，不占資料工作佇列。
+    heap_release_pending: bool,
     /// 刪檔失敗（例如 Windows 上被其他程式開著）者，閒置與停止時重試。
     retry_deletes: Vec<String>,
 }
@@ -321,6 +323,15 @@ impl Spool {
         format!("{NAME_PREFIX}{}-{kind}{id:x}{NAME_SUFFIX}", self.instance)
     }
 
+    /// 結案後請既有 writer 在工作清空時整理空頁；沒有 writer 就不另外建立。
+    fn request_heap_release(&self) {
+        let mut q = lock(&self.q);
+        if q.running && !self.is_closed() {
+            q.heap_release_pending = true;
+            self.cv.notify_all();
+        }
+    }
+
     /// 排一個工作；需要時建立寫入執行緒。停止後不再接受（停止時會清掉整個目錄）。
     fn enqueue(self: &Arc<Self>, job: Job) {
         let mut q = lock(&self.q);
@@ -396,13 +407,15 @@ impl Spool {
                         q = lock(&self.q);
                         continue;
                     }
-                    // 佇列清空：搬出的內容夠多時把 malloc 留著的空頁還給系統，至多每 HEAP_TRIM_MIN_INTERVAL 一次；
+                    // 佇列清空：搬出的內容夠多或 capture 結案時，把 malloc 空頁還給系統，至多每 HEAP_TRIM_MIN_INTERVAL 一次；
                     // 還沒到間隔就等到間隔滿了再整理（之後沒有新工作時也會整理）。
                     let mut wait = self.opts.writer_idle;
-                    if moved >= HEAP_TRIM_AFTER_BYTES {
+                    if moved >= HEAP_TRIM_AFTER_BYTES || q.heap_release_pending {
                         match last_trim.map(|t| t.elapsed()) {
                             Some(since) if since < HEAP_TRIM_MIN_INTERVAL => wait = HEAP_TRIM_MIN_INTERVAL - since,
                             _ => {
+                                // 解鎖前消費請求；整理期間的新請求仍留給下一輪。
+                                q.heap_release_pending = false;
                                 drop(q);
                                 crate::spool_fs::release_free_heap();
                                 #[cfg(feature = "test-fakes")]
@@ -417,7 +430,7 @@ impl Spool {
                     self.cv.notify_all();
                     let (guard, timeout) = self.cv.wait_timeout(q, wait).unwrap_or_else(|e| e.into_inner());
                     q = guard;
-                    if timeout.timed_out() && q.jobs.is_empty() && !self.is_closed() && moved < HEAP_TRIM_AFTER_BYTES {
+                    if timeout.timed_out() && q.jobs.is_empty() && !self.is_closed() && moved < HEAP_TRIM_AFTER_BYTES && !q.heap_release_pending {
                         // 閒置收工前：灌入結束後其他執行緒才釋放的暫存（RX 佇列等）也一併還給系統。整理期間若又有
                         // 新工作就繼續處理（`running` 仍為 true，新工作不會另建執行緒）。
                         if moved > 0 {
@@ -855,7 +868,14 @@ impl ChunkStore {
 
     /// capture 結案後歸還索引空槽；不改動保留的段或序號，寫入執行緒仍以相同鎖更新槽位。
     pub fn compact_index(&self) {
-        compact_slots(&mut lock(&self.inner.st).slots, |slots, len| slots.try_reserve_exact(len));
+        {
+            let mut st = lock(&self.inner.st);
+            compact_slots(&mut st.slots, |slots, len| slots.try_reserve_exact(len));
+        }
+        // 先解除索引鎖，再取得工作佇列鎖；沿用原有整理間隔及 writer。
+        if let Some(spool) = &self.inner.spool {
+            spool.request_heap_release();
+        }
     }
 
     /// 加入一段（`chars`＝字元數）。有落地檔時排寫入工作，本執行緒不碰檔案。

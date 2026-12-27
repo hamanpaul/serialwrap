@@ -113,3 +113,72 @@ fn daemon_releases_top_pages_after_temporary_allocations() {
     eprintln!("匿名頁 KiB：配置前 {before}，峰值 {peak}，釋放後 {after}");
     assert!(after <= before + 64, "釋放後仍留下超過 64 KiB 暫存頁：{before} -> {after}");
 }
+
+/// 結案後才空出的 arena 中段頁也須歸還；保留交錯的小配置，不能只靠頂端 free。
+#[cfg(feature = "test-fakes")]
+#[test]
+fn finalized_capture_releases_fragmented_temporary_pages_on_existing_writer() {
+    const CHILD: &str = "SW_CAPTURE_FRAGMENT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "finalized_capture_releases_fragmented_temporary_pages_on_existing_writer", "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("GLIBC_TUNABLES")
+            .output().unwrap();
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "碎片頁回歸失敗：{}", String::from_utf8_lossy(&output.stdout));
+        return;
+    }
+    // 僅對本測試行程的 glibc 設定與自己的 spool 目錄操作。
+    let _platform = sw_pal::native_daemon();
+    use std::time::{Duration, Instant};
+    use sw_pal::spool::{ChunkStore, Spool};
+    let root = tempfile::tempdir().unwrap();
+    let spool = Spool::open(&*sw_pal::spool_fs::native(), &root.path().join("spool"), Arc::new(|_| {})).unwrap();
+    let store = ChunkStore::new("bg-fragment", Some(spool.clone()));
+    store.push("retained", 8);
+    assert!(spool.wait_idle(Duration::from_secs(5)));
+    let mut blocks = Vec::with_capacity(16);
+    let mut pins = Vec::with_capacity(16);
+    sw_pal::spool_fs::release_free_heap();
+    let before = anonymous_kib();
+    for i in 0..16 {
+        blocks.push(vec![i as u8; 64 * 1024]);
+        pins.push(vec![i as u8; 4096]);
+    }
+    let peak = anonymous_kib();
+    assert!(peak >= before + 960, "測試必須實際觸及暫存頁：{before} -> {peak}");
+    for (i, block) in blocks.iter().enumerate() { assert!(block.iter().all(|b| *b == i as u8)); }
+    blocks.clear();
+    let fragmented = anonymous_kib();
+    let trims = spool.heap_trims();
+    assert!(spool.writer_running(), "沿用已有的落地檔執行緒");
+    store.compact_index();
+    let until = Instant::now() + Duration::from_secs(2);
+    while spool.heap_trims() == trims && Instant::now() < until { std::thread::yield_now(); }
+    let after = anonymous_kib();
+    eprintln!("匿名頁 KiB：配置前 {before}，峰值 {peak}，中段釋放後 {fragmented}，結案後 {after}");
+    assert!(after <= before + 256, "結案後仍留下超過 256 KiB 的釘住頁與碎片：{before} -> {after}");
+    for (i, pin) in pins.iter().enumerate() { assert!(pin.iter().all(|b| *b == i as u8)); }
+    assert_eq!(store.read(0, 1).unwrap(), vec!["retained"]);
+    assert_eq!(spool.writer_spawn_count(), 1, "沿用原 writer");
+    let trims = spool.heap_trims();
+    let first = Instant::now();
+    store.compact_index();
+    store.compact_index();
+    while spool.heap_trims() == trims && first.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(spool.heap_trims(), trims + 1, "結案請求合併為一次整理");
+    assert!(first.elapsed() >= sw_pal::spool::HEAP_TRIM_MIN_INTERVAL - Duration::from_millis(20),
+        "沿用原有整理間隔");
+    spool.shutdown();
+    store.compact_index();
+    assert!(!spool.writer_running(), "停止後的請求不能另開 writer");
+    assert_eq!(spool.writer_spawn_count(), 1);
+    let cold = Spool::open(&*sw_pal::spool_fs::native(), &root.path().join("cold"), Arc::new(|_| {})).unwrap();
+    ChunkStore::new("cold", Some(cold.clone())).compact_index();
+    assert!(!cold.writer_running(), "沒有 writer 時不能只為整理空頁建立執行緒");
+    assert_eq!(cold.writer_spawn_count(), 0);
+    cold.shutdown();
+}

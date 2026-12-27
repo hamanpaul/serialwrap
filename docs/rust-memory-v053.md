@@ -116,3 +116,11 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 新回歸在原程式上形成 2,048 個實體槽、保留 1,024 個 chunk，結案後仍是 2,048 槽而轉紅。候選只在既有 active → done/error 轉換點，把實體索引收成 1,024 槽；有磁碟與純記憶體、強制與 quiet window 結案都檢查保留的 Unicode chunk、cursor、丟棄計數及字元總量不變，期限前維持原容量。`v053_spool` 25 passed、逐位元組 parity 9 passed。
 
 收縮先以 `try_reserve_exact` 取得完整的新索引；失敗立即保留舊索引，不搬移資料，也不讓命令／RX 走配置失敗路徑。額外單元測試注入預留失敗，確認跨越環形尾端的槽位、內容與容量原樣保留，1 passed。寫入執行緒與收縮共用原有索引 mutex，搬移不丟失檔案參考。未更改邏輯容量、段邊界或丟棄規則；匿名頁實際改善量仍須由後續 release 量測判定。原始紀錄為 `index-red.log`、`index-focused-final.log`、`index-oom-lib.log`。
+
+## 第 2 輪：結案後歸還碎片空頁
+
+9eec96f2d 的 capture5 單行程診斷中，在 capture 結案後再呼叫一次 `malloc_trim(0)`，匿名頁由 3,728 降至 2,732 KiB，呼叫執行緒 CPU 為 244 µs。這 996 KiB 可歸還空頁不能列成受保護 UART／console 檔案的不可縮減存活配置。原始資料為 `target/v053-mem-round2/capture-trim-final/`；不是正式量測。
+
+回歸測試保留 16 份交錯的 4 KiB 配置，釋放其間的 64 KiB 暫存，驗證不是只能回收 arena 頂端。原程式匿名頁 344 → 1,432 → 1,432 → 1,432 KiB（配置前／峰值／暫存釋放／結案後），超過配置前加 256 KiB 而轉紅；候選為 344 → 1,432 → 1,432 → 472 KiB，歸還 960 KiB，所有小配置與 capture 保留內容仍完整。測試位於 Linux/glibc 的 PAL 測試檔；紅綠紀錄為 `late-trim-pal-red.log`、`late-trim-green.log`。
+
+產品在原有 capture 結案收縮索引之後，解除索引鎖，再以原有佇列鎖設一個請求旗標。只喚醒已有的 spool writer，不新增工作、不占資料佇列、不建立執行緒。writer 先處理原有工作，佇列清空後沿用一秒最短間隔整理；整理前先清旗標，期間抵達的新請求留到下次。writer 已停止時不做此 best-effort 回收。沒有調整期限、stack、落地檔格式或失敗／丟棄規則。
