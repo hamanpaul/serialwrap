@@ -880,7 +880,7 @@ impl Hub {
         if let Some(port) = self.active_serial_consoles.remove(&id) {
             crate::daemon_log::line(crate::daemon_log::Level::Info,
                 &format!("serial console 關閉（com={} port={port}）", self.com));
-            if notify { self.serial_failed("console I/O 中斷或裝置消失".into()); }
+            if notify { self.serial_failed("console I/O 中斷或裝置消失".into(), false); }
             else { self.cancel_serial(); }
         }
         self.by_cid.remove(&client.cid);
@@ -1056,7 +1056,7 @@ impl Hub {
         self.cancel_serial();
     }
 
-    fn serial_failed(&mut self, error: String) {
+    fn serial_failed(&mut self, error: String, opening: bool) {
         let Some(retry) = self.serial_retry.as_mut() else { return; };
         retry.failures = retry.failures.saturating_add(1).min(6);
         let seconds = (1u64 << (retry.failures - 1)).min(30);
@@ -1067,7 +1067,8 @@ impl Hub {
         *self.status.serial_console.lock().unwrap_or_else(|e| e.into_inner()) = Some(SerialConsoleStatus {
             port: port.clone(), connected: false, error: Some(error.clone()),
         });
-        if changed { self.warn(format!("serial console 開啟／I/O 失敗（com={} port={port}）：{error}", self.com)); }
+        let phase = if opening { "開啟失敗" } else { "I/O 失敗" };
+        if changed { self.warn(format!("serial console {phase}（com={} port={port}）：{error}", self.com)); }
     }
 
     fn retry_serial(&mut self) {
@@ -1079,13 +1080,13 @@ impl Hub {
         let reopening = retry.ever_opened;
         let io = match self.factory.open_com0com_console(&port) {
             Ok(io) => io,
-            Err(error) => { self.serial_failed(error.py_message); return; }
+            Err(error) => { self.serial_failed(error.py_message, true); return; }
         };
         // 開埠期間若已要求關閉，尚未加入 mux 的唯一 handle 直接釋放。
         if self.process_critical() || self.serial_retry.is_none() { io.close(); return; }
         let id = self.alloc_id();
         if let Err(error) = self.mux.add_io(id, io) {
-            self.serial_failed(error.py_message); return;
+            self.serial_failed(error.py_message, true); return;
         }
         self.active_serial_consoles.insert(id, port.clone());
         let cid = self.new_client_id();
