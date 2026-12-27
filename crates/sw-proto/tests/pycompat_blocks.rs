@@ -144,3 +144,16 @@ fn c3_t3_python_golden_dispatch_stays_byte_identical() {
     }
     assert!(checked > 0, "T3 必須實際比對 golden");
 }
+
+#[test]
+fn control_search_preserves_dense_and_incomplete_ansi_sequences() {
+    for text in [
+        format!("{}尾端", "中\x1b[31m🙂\x1b[0m".repeat(1024)),
+        format!("{}\x7f尾端", "a\x1b[31m".repeat(1024)),
+        format!("{}\x1b]未完成\x08\x07", "中\x7f".repeat(1024)),
+        "a\x1b[3\r1m中\x08🙂\x7f尾\x07\x1b[".into(),
+    ] {
+        assert_eq!(pycompat::clean_text_cow(&text), old::clean_text(&text));
+        assert_eq!(pycompat::strip_ansi_cow(&text), old::strip_ansi(&text));
+    }
+}
