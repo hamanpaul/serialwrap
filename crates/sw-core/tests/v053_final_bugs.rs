@@ -33,6 +33,7 @@
 //! | 舊 handle 還在關閉、寬限中、舊 handle 關閉失敗 | `session.recover`（帶不帶 `--force`）、`session.clear` | `released:true`，立即回到 RELEASED；釋出者、時間、理由、`last_error` 不變；不開埠 |
 //! | 舊 handle 還在關閉、寬限中 | 拔除、清單判定消失、改指 | 同 RELEASED：不改狀態，寬限到期回到 RELEASED |
 //! | 同上 | 重試 `session.bind` | 照舊改綁；釋出欄位一起清掉 |
+//! | RELEASED 或同上，bind 還在等舊 handle 關閉 | 同一塊板拔除又插回，之後改綁落盤失敗 | 插回只通知一次，由 actor 交 manager 再解析；最後是改指或沒有拔插時照舊停在 DETACHED（§5.1） |
 //!
 //! 落盤失敗之後的 `state.json`（失敗的那次寫入沒有發生，釋出紀錄必須留著）：
 //!
@@ -610,6 +611,54 @@ fn f1_rebind_while_bind_stalled_clears_release() {
     assert_eq!(session["device_by_id"], PyValue::from(B));
     for key in ["released_by", "released_at", "released_reason"] {
         assert_eq!(session[key], PyValue::Null, "{key}");
+    }
+}
+
+/// 釋出中的 session 不處理拔插；bind 等待期間的插回仍要記住，改綁落盤失敗時才接得回來。
+#[test]
+fn f1_replug_while_bind_waits_is_not_lost_when_rebind_commit_fails() {
+    for stalled in [false, true] {
+        for (case, reattach) in [("拔除又插回", 1), ("改指", 0), ("沒有拔插", 0)] {
+            let what = format!("先前已有 bind 逾時={stalled} {case}");
+            let mut h = CoreHarness::new(SHELL_PROFILE);
+            let (epoch, stop) = if stalled {
+                let (_, closing) = stall_from_released(&mut h, Stalled::Closing);
+                closing.expect("舊 handle 還在關閉")
+            } else {
+                released_attach_commit_fails(&mut h)
+            };
+            let (ack, _ack_rx) = crossbeam_channel::bounded(1);
+            let (bind, _) = h.rpc_deferred(SessionRequest::BindWithAck {
+                by_id: DEVICE_BY_ID.into(),
+                ack,
+                opening_token: None,
+            });
+            let reason = match case {
+                "拔除又插回" => Some(DetachReason::Removed),
+                "改指" => Some(DetachReason::Rebound),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                h.feed(ControlEvent::DeviceDetached {
+                    by_id: DEVICE_BY_ID.into(),
+                    reason,
+                });
+                h.feed(ControlEvent::DeviceAttached {
+                    by_id: DEVICE_BY_ID.into(),
+                    real_path: "/fake/tty-moved".into(),
+                });
+            }
+            assert!(bind.try_recv().is_err(), "{what}：前置：bind 還在等");
+            h.state_store.fail_next_commit(no_space());
+            let effects = h.receipt(epoch, stop).handle_closed(true).feed();
+            assert!(
+                bind.try_recv().expect("改綁落盤失敗應回覆").is_err(),
+                "{what}"
+            );
+            assert_eq!(opens(&effects), reattach, "{what}：再解析次數");
+            assert_eq!(h.public()["state"], PyValue::from("DETACHED"), "{what}");
+            assert_eq!(h.public()["released_by"], PyValue::Null, "{what}");
+        }
     }
 }
 
