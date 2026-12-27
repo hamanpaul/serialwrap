@@ -1193,6 +1193,10 @@ struct Hooks {
     before_release_commit: Option<Hook>,
     after_release_commit: Option<Hook>,
     #[cfg(feature = "test-fakes")]
+    after_handoff_grant: Option<Hook>,
+    #[cfg(feature = "test-fakes")]
+    before_handoff_stop_accept: Option<Hook>,
+    #[cfg(feature = "test-fakes")]
     before_server_stop_accept: Option<Hook>,
     trace: Option<Box<dyn Fn(Stage) + Send + Sync>>,
     /// 每筆 RPC 分派前以 method 名呼叫（test-fakes `DaemonHooks::rpc_call`）。
@@ -1207,6 +1211,8 @@ struct Hooks {
 struct HookedHandler {
     inner: Arc<dyn RpcHandler>,
     hook: Arc<dyn Fn(&str) + Send + Sync>,
+    #[cfg(feature = "test-fakes")]
+    after_handoff_grant: Option<Hook>,
 }
 
 impl RpcHandler for HookedHandler {
@@ -1219,7 +1225,13 @@ impl RpcHandler for HookedHandler {
     }
     fn handoff_stop(&self, params: &sw_proto::pyjson::PyDict) -> Result<sw_proto::pyjson::PyDict, sw_proto::pycompat::PyErr> {
         (self.hook)("daemon.handoff_stop");
-        self.inner.handoff_stop(params)
+        let result = self.inner.handoff_stop(params)?;
+        // 授權完成、回應尚未寫出時取樣；避免把窗口內的副作用納入基準而漏驗。
+        #[cfg(feature = "test-fakes")]
+        if result.get("ok") == Some(&sw_proto::pyjson::PyValue::Bool(true)) {
+            if let Some(hook) = &self.after_handoff_grant { hook(); }
+        }
+        Ok(result)
     }
     fn request_stop_after(&self, delay: std::time::Duration) {
         self.inner.request_stop_after(delay);
@@ -1801,17 +1813,23 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         }
     };
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
-    let service_handler: Arc<dyn RpcHandler> = Arc::new(ServiceHandler::new(
-        svc.clone(),
-        stop_tx,
-        stop_accept.clone(),
-    ));
-    let handler: Arc<dyn RpcHandler> = match &hooks.rpc_call {
-        Some(hook) => Arc::new(HookedHandler {
+    let service_handler = ServiceHandler::new(svc.clone(), stop_tx, stop_accept.clone());
+    #[cfg(feature = "test-fakes")]
+    let service_handler = service_handler.with_before_handoff_stop_accept(hooks.before_handoff_stop_accept.clone());
+    let service_handler: Arc<dyn RpcHandler> = Arc::new(service_handler);
+    #[cfg(not(feature = "test-fakes"))]
+    let grant_hook_enabled = false;
+    #[cfg(feature = "test-fakes")]
+    let grant_hook_enabled = hooks.after_handoff_grant.is_some();
+    let handler: Arc<dyn RpcHandler> = if hooks.rpc_call.is_some() || grant_hook_enabled {
+        Arc::new(HookedHandler {
             inner: service_handler,
-            hook: hook.clone(),
-        }),
-        None => service_handler,
+            hook: hooks.rpc_call.clone().unwrap_or_else(|| Arc::new(|_| {})),
+            #[cfg(feature = "test-fakes")]
+            after_handoff_grant: hooks.after_handoff_grant.clone(),
+        })
+    } else {
+        service_handler
     };
     let server = RpcServer::start_with_stop_accept(listener, handler, stop_accept);
     hooks.trace(Stage::Bound);
@@ -2167,6 +2185,8 @@ impl From<Stage> for TraceEvent {
 pub struct DaemonHooks {
     pub before_state_commit: Option<Box<dyn Fn() + Send + Sync>>,
     pub after_state_commit: Option<Box<dyn Fn() + Send + Sync>>,
+    pub after_handoff_grant: Option<Box<dyn Fn() + Send + Sync>>,
+    pub before_handoff_stop_accept: Option<Box<dyn Fn() + Send + Sync>>,
     pub before_server_stop_accept: Option<Box<dyn Fn() + Send + Sync>>,
     pub trace: Option<Box<dyn Fn(TraceEvent) + Send + Sync>>,
     pub block_flash_endpoint_stop: bool,
@@ -2181,6 +2201,8 @@ pub fn run_with_hooks(argv: Vec<String>, platform: Platform, hooks: DaemonHooks)
     let DaemonHooks {
         before_state_commit,
         after_state_commit,
+        after_handoff_grant,
+        before_handoff_stop_accept,
         before_server_stop_accept,
         trace,
         block_flash_endpoint_stop,
@@ -2194,6 +2216,8 @@ pub fn run_with_hooks(argv: Vec<String>, platform: Platform, hooks: DaemonHooks)
     let inner = Hooks {
         before_release_commit: before_state_commit.map(Arc::from),
         after_release_commit: after_state_commit.map(Arc::from),
+        after_handoff_grant: after_handoff_grant.map(Arc::from),
+        before_handoff_stop_accept: before_handoff_stop_accept.map(Arc::from),
         before_server_stop_accept: before_server_stop_accept.map(Arc::from),
         trace: trace.map(|t| -> Box<dyn Fn(Stage) + Send + Sync> { Box::new(move |s| t(TraceEvent::from(s))) }),
         rpc_call: rpc_call.map(Arc::from),
@@ -2913,6 +2937,8 @@ mod tests {
         let inner = Arc::new(InnerHandler { stop_after: AtomicUsize::new(0) });
         let hooked = HookedHandler {
             inner: inner.clone(),
+            #[cfg(feature = "test-fakes")]
+            after_handoff_grant: None,
             hook: {
                 let seen = Arc::clone(&seen_methods);
                 Arc::new(move |m| seen.lock().unwrap().push(m.to_string()))

@@ -1543,6 +1543,8 @@ pub struct ServiceHandler {
     stop_accept: RpcStopAccept,
     /// P8 Task 14：交接排空窗口的停止計時已排程（只排一次）。
     drain_armed: AtomicBool,
+    #[cfg(feature = "test-fakes")]
+    before_handoff_stop_accept: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ServiceHandler {
@@ -1556,7 +1558,18 @@ impl ServiceHandler {
             stop,
             stop_accept,
             drain_armed: AtomicBool::new(false),
+            #[cfg(feature = "test-fakes")]
+            before_handoff_stop_accept: None,
         }
+    }
+}
+
+impl ServiceHandler {
+    /// 測試專用交握：刺激與取樣結束後才准許計時執行緒停止受理 RPC。
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn with_before_handoff_stop_accept(mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        self.before_handoff_stop_accept = hook;
+        self
     }
 }
 
@@ -1579,10 +1592,14 @@ impl RpcHandler for ServiceHandler {
         }
         let stop = self.stop.clone();
         let stop_accept = self.stop_accept.clone();
+        #[cfg(feature = "test-fakes")]
+        let before_handoff_stop_accept = self.before_handoff_stop_accept.clone();
         let spawned = std::thread::Builder::new()
             .name("serialwrap-handoff-drain".into())
             .spawn(move || {
                 std::thread::sleep(delay);
+                #[cfg(feature = "test-fakes")]
+                if let Some(hook) = before_handoff_stop_accept { hook(); }
                 stop_accept.request();
                 let _ = stop.try_send(());
             });

@@ -350,6 +350,22 @@ jobs:
         run: |
           cargo test --workspace --no-fail-fast
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: "Windows daemon 免 COM 生命週期回歸（issue 269）"
+        shell: pwsh
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: |
+          # 先建出同版的正式 CLI 與 daemon 並另存：下一行帶 test-fakes 的建置會覆蓋 target 內的 daemon。
+          cargo build --locked -p sw-cli -p sw-daemon --bin serialwrap --bin serialwrapd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $formal = Join-Path $env:RUNNER_TEMP 'issue269-formal'
+          New-Item -ItemType Directory -Force $formal | Out-Null
+          Copy-Item target/debug/serialwrap.exe, target/debug/serialwrapd.exe $formal
+          $env:SW_TEST_SERIALWRAP = Join-Path $formal 'serialwrap.exe'
+          $env:SW_TEST_SERIALWRAPD = Join-Path $formal 'serialwrapd.exe'
+          cargo test -p sw-daemon --features test-fakes --test windows_lifecycle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: "原生 release 建置與匯入 DLL allowlist 檢查"
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -363,7 +379,7 @@ jobs:
         run: |
           @"
           ## rust-windows-hosted 證據邊界
-          - 本 job 只證明免驅動 Windows L1（cargo test --workspace）與原生產物匯入 DLL 檢查。
+          - 本 job 只證明免驅動 Windows L1（cargo test --workspace）、daemon test-fakes 生命週期回歸與原生產物匯入 DLL 檢查。
           - cap_* ignored 測試（需桌面或實機資源）未於本 job 執行：證據不足。
           - 本 job 不計為 windows_com（OD-08）；Windows COM 證據見 rust-windows-com（自架 runner）。
           "@ | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
