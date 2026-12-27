@@ -577,6 +577,10 @@ PY
 
 Python 0.4.x 的 `PROMPT_TIMEOUT`：命令送出後等不到 prompt，且 CTRL_C／CTRL_D 皆未恢復（或 boot quiet 期間跳過強制按鍵）時，`_transition_to_attached` 會將 session 轉為 ATTACHED。
 
+## Windows com0com 序列 console（Rust 0.5.3，issue 393）
+
+在 `config.yaml` 的 `windows.serial_console` 以 DUT 的 COM 名對應 `{console_port: COM22, peer_port: COM23}`；daemon 持有 COM22，人類開 COM23。peer 未開或關閉只丟逾時顯示，保留 handle；真正 I/O 錯誤以遞增間隔重開。`session list`／`console-list` 的 `serial_console` 顯示 transport、peer 與失敗原因。建立專用 pair、選用 FriendlyName 與 ComDB 保留號碼的處理見 `SKILL_WINDOWS.md`「com0com 序列 console」與 README 同節。
+
 ## 參考檔案
 - `README.md`
 - `docs/command-completion.md`（`--completion-regex` 每命令完成條件）

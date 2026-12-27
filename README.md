@@ -115,6 +115,30 @@ serialwrap.exe doctor            # install root: %LOCALAPPDATA%\Programs\serialw
 - On Windows, `setup` and updates put the install root's `bin` first in the User PATH and keep the original value in `<install-root>\user-path-original.json`; `setup --rollback` leaves PATH unchanged.
 - Windows `setup` probes the local RPC port first. If the built-in `48700` cannot bind, it picks a free port in `48701`–`49151` and saves it to `socket_path`; a port you set yourself is never changed.
 
+### com0com serial console (Rust 0.5.3, issue 393)
+
+Install the optional driver with `serialwrap setup --with-com0com`. In an administrator PowerShell, use the bundle helper to create a **console-only** pair, separate from the DUT pair COM20:COM21:
+
+```powershell
+& '<bundle>\bin\sw-com0com-helper.exe' install --pair CNCA0=COM22,CNCB0=COM23 --physical-port COM3
+```
+
+`COM3` identifies the physical DUT; this command does not open it. The optional `--physical-port` sets COM22's FriendlyName to `c0c-COM3` and COM23's to `c0c-swrap-COM22-COM3`. Updating names requires administrator rights. Failure only warns and does not affect the pair or daemon; the daemon never writes the registry.
+
+Set this in `config.yaml`, then restart the daemon:
+
+```yaml
+windows:
+  serial_console:
+    COM3: {console_port: COM22, peer_port: COM23}
+```
+
+The daemon exclusively holds **COM22**. Open **COM23 in Serial mode** in Tera Term or PuTTY; do not open COM22 or the DUT directly. The console port opens only while its matching session is connected. It stays open when the peer is absent or closes. A write timeout without progress discards this console's display; new output is retried, without replaying discarded content. UART, WAL and other consoles remain independent. A real device I/O error closes the handle and retries after 1, 2, 4, 8, 16 and then 30 seconds. Success resets the delay. Explicit console removal, session termination and daemon shutdown cancel retries and release the handle.
+
+`serialwrap session list` and `serialwrap session console-list --selector COM0` expose `serial_console` with `transport: com0com`, `console_port`, `peer_port`, `connected` and `error`. Console rows also identify transport and peer; failed opens retain their reason. Opens, closes and reopens log at INFO; open failures log at WARNING, with identical errors suppressed until recovery.
+
+If setupc says a COM number is **reserved in ComDB / logged as in use**, enable “Show hidden devices” in Device Manager and check whether an active or offline device owns it. Prefer unused numbers and update the configuration accordingly. Only an administrator who has confirmed that an old device is retired should remove its hidden entry or release its reservation. Do not force a number, edit ComDB directly or remove an active port. The helper preserves setupc stdout and stderr for diagnosis.
+
 ## Usage
 
 ```bash
@@ -378,6 +402,30 @@ serialwrap.exe doctor            # 安裝根為 %LOCALAPPDATA%\Programs\serialwr
 
 - Windows 的 `setup` 與更新會把安裝根的 `bin` 放到使用者 PATH 最前面，原值保存在 `<安裝根>\user-path-original.json`；`setup --rollback` 不會改 PATH。
 - Windows `setup` 會先探測本機 RPC 埠。內建的 `48700` 無法 bind 時，改從 `48701`～`49151` 選一個可用埠並寫入 `socket_path`；你自己指定的埠不會被自動更換。
+
+### com0com 序列 console（Rust 0.5.3，issue 393）
+
+`serialwrap setup --with-com0com` 安裝選用驅動；另在系統管理員 PowerShell 以 bundle 的 helper 建立 **console 專用** pair（與 DUT 的 COM20:COM21 分開）：
+
+```powershell
+& '<bundle>\bin\sw-com0com-helper.exe' install --pair CNCA0=COM22,CNCB0=COM23 --physical-port COM3
+```
+
+`COM3` 是實體 DUT 的識別名稱，這個命令不會開啟它。`--physical-port` 可省略；指定時將 COM22 的 FriendlyName 設成 `c0c-COM3`、COM23 設成 `c0c-swrap-COM22-COM3`。更新名稱需要系統管理員；失敗只警告，不影響 pair 或 daemon。daemon 本身不寫登錄。
+
+在 `config.yaml` 設定，再重新啟動 daemon：
+
+```yaml
+windows:
+  serial_console:
+    COM3: {console_port: COM22, peer_port: COM23}
+```
+
+daemon 獨占 **COM22**；人類在 Tera Term／PuTTY 的 **Serial 模式開 COM23**，不要開 COM22 或直接開 DUT。只有連上的對應 session 才會開 console 埠；peer 未開或開後關閉時，daemon 仍持有 COM22。寫入逾時且沒有前進會丟棄該 console 的顯示，之後有新輸出再試，不重播已丟棄內容；UART、WAL 與其他 console 不受影響。真正裝置 I/O 錯誤才關閉並依 1、2、4、8、16、30 秒退避重開；成功歸零，主動移除 console、session 結束或 daemon 停止則取消重開並釋放 handle。
+
+`serialwrap session list` 與 `serialwrap session console-list --selector COM0` 的 `serial_console` 提供 `transport: com0com`、`console_port`、`peer_port`、`connected`、`error`；console 列也附 transport 與 peer，沒開成時可從 error 看原因。開啟／關閉／重開記 INFO，開不起來記 WARNING；相同錯誤在恢復前不重複記錄。
+
+若 setupc 回報 COM 號被 **ComDB 保留／logged as in use**，先在裝置管理員開啟「顯示隱藏的裝置」，確認號碼是否仍屬於有效或離線裝置。優先選另一組未占用號碼並同步修改設定；只在確認舊裝置已淘汰後，才由管理員移除其隱藏裝置／解除舊號碼保留。不要強制搶占、直接改寫 ComDB，或移除仍在使用的埠。helper 會保留 setupc stdout／stderr 的原因供判斷。
 
 ## 使用方式
 
