@@ -656,6 +656,35 @@ fn failures_before_publishing_release_everything_and_are_distinguishable() {
     assert_eq!(site.daemons().len(), 1, "以上失敗都不得啟動 daemon，也就不會開 COM");
     assert_eq!(site.json(&["status"])["log_pending"], false, "沒有 RX 的失敗不留下待處置紀錄");
 }
+/// 安裝版的程式目錄有完整性清單，不能放額外的檔案；核對過的隧道程式改放分享工作目錄。
+#[test]
+fn provider_may_be_placed_in_the_private_work_directory_instead_of_the_program_directory() {
+    let site = Site::new();
+    let name = format!("cloudflared{}", suffix());
+    let (beside, placed) = (site.at("bin").join(&name), site.at("work").join(&name));
+    sw_pal::share_host::owner_dir(&site.at("work")).unwrap();
+    fs::copy(&beside, &placed).unwrap();
+    fs::remove_file(&beside).unwrap();
+    fs::write(site.at("work").join("plan.json"), json!({"com":"COM5"}).to_string()).unwrap();
+    let mut described: Value = serde_json::from_slice(&fs::read(site.at("site.json")).unwrap()).unwrap();
+    described["public"] = json!(site.at("work/public"));
+    fs::write(site.at("site.json"), described.to_string()).unwrap();
+    let mut share = site.share(&["COM5", "--json"]);
+    assert_eq!(share.invitation()["ok"], true);
+    site.json(&["stop", "--discard-log"]);
+    assert_eq!(share.finish().0, Some(0));
+    assert!(placed.exists(), "使用者放置的檔案不隨清理移除");
+    // 內容不符時一樣不執行、也不開 COM；兩處都沒有時說明可以放在哪裡。
+    fs::write(&placed, b"other").unwrap();
+    let (code, out, _) = site.run(&["COM5", "--json"]);
+    assert!(code == 1 && out.contains("SHARE_INTEGRITY_FAILED"), "{out}");
+    fs::remove_file(&placed).unwrap();
+    let (code, out, _) = site.run(&["COM5", "--json"]);
+    assert!(code == 1 && out.contains("SHARE_PROVIDER_UNAVAILABLE"), "{out}");
+    let message = serde_json::from_str::<Value>(&out).unwrap()["message"].as_str().unwrap().to_string();
+    assert!(message.contains(beside.to_str().unwrap()) && message.contains(placed.to_str().unwrap()), "{message}");
+    assert_eq!(site.daemons().len(), 1, "失敗的兩次都沒有啟動 daemon");
+}
 #[test]
 fn busy_com_waits_then_shares_and_same_board_keeps_console_url() {
     let site = Site::new();
