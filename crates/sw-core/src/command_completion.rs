@@ -1598,7 +1598,12 @@ fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize
         .then_some(line_start + matched.start..cleaned.chars().count())
 }
 
-fn char_slice(text: &str, range: Range<usize>) -> String {
+pub(crate) fn char_slice(text: &str, range: Range<usize>) -> String {
+    if text.is_ascii() {
+        let start = range.start.min(text.len());
+        let end = range.end.max(range.start).min(text.len());
+        return text[start..end].to_owned();
+    }
     text.chars()
         .skip(range.start)
         .take(range.end.saturating_sub(range.start))
@@ -2430,10 +2435,14 @@ mod tests {
     thread_local! {
         // 只記錄本執行緒與原文同長的配置；其他測試執行緒不會影響結果。
         static RAW_COPY_PROBE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+        static SLICE_ALLOCATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
     // SAFETY：記錄大小後，所有配置與釋放均原樣委派 System。
     unsafe impl std::alloc::GlobalAlloc for ClassifierAllocationProbe {
         unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            SLICE_ALLOCATIONS.with(|probe| {
+                if let Some(count) = probe.get() { probe.set(Some(count + 1)); }
+            });
             RAW_COPY_PROBE.with(|probe| {
                 if let Some((size, count)) = probe.get() {
                     probe.set(Some((size, count + usize::from(layout.size() == size))));
@@ -2445,6 +2454,9 @@ mod tests {
             unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+            SLICE_ALLOCATIONS.with(|probe| {
+                if let Some(count) = probe.get() { probe.set(Some(count + 1)); }
+            });
             RAW_COPY_PROBE.with(|probe| {
                 if let Some((wanted, count)) = probe.get() {
                     probe.set(Some((wanted, count + usize::from(size == wanted))));
@@ -2455,6 +2467,28 @@ mod tests {
     }
     #[global_allocator]
     static CLASSIFIER_ALLOCATOR: ClassifierAllocationProbe = ClassifierAllocationProbe;
+
+    #[test]
+    fn ascii_character_slice_uses_one_allocation() {
+        let input = "x".repeat(131072);
+        SLICE_ALLOCATIONS.with(|probe| probe.set(Some(0)));
+        let output = char_slice(&input, 0..131072);
+        let allocations = SLICE_ALLOCATIONS.with(|probe| probe.replace(None).unwrap());
+        assert_eq!(output, input);
+        assert_eq!(allocations, 1, "ASCII 字元切片應一次配置並複製");
+    }
+
+    #[test]
+    fn character_slice_matches_codepoint_ranges() {
+        for text in ["", "ASCII\0\t\n\u{7f}", "中🙂a界", "a\u{301}🙂b"] {
+            for start in [0, 1, 2, 4, 32, usize::MAX] {
+                for end in [0, 1, 3, 6, 33, usize::MAX] {
+                    let expected: String = text.chars().skip(start).take(end.saturating_sub(start)).collect();
+                    assert_eq!(char_slice(text, start..end), expected, "{text:?} {start}..{end}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn c3_t2_classifier_does_not_copy_clean_plain_input() {

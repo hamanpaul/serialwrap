@@ -2187,7 +2187,7 @@ fn last_match_start(re: &PyRegex, text: &str) -> Option<usize> {
 }
 
 fn char_prefix(text: &str, chars: usize) -> String {
-    text.chars().take(chars).collect()
+    crate::command_completion::char_slice(text, 0..chars)
 }
 
 /// 寫出前檢查 `CompletionDecision` 與快照座標之跨欄位與規則不變式（V051-5e51be4-4）。
