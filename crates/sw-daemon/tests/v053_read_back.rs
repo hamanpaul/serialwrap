@@ -17,7 +17,7 @@ const CHUNK: usize = 4093;
 
 static CHUNK_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_CHUNKS: AtomicIsize = AtomicIsize::new(0);
-/// 配置計數是整個行程共用的，兩個以上的測試不得同時進行。
+/// 配置計數是整個行程共用的，兩個以上的測試不得同時進行；`serve` 持有它直到所有內容釋放。
 static TURN: Mutex<()> = Mutex::new(());
 
 struct CountChunks;
@@ -85,8 +85,25 @@ impl RpcServerStream for Script {
     fn set_read_timeout(&mut self, _d: Option<Duration>) -> PalResult<()> { Ok(()) }
 }
 
-/// 在一條連線上依序送出（狀態、段數）的讀取；回傳釋放通知、回應內容與內容段的配置次數。
-fn serve(reads: &[(&str, usize)]) -> (Vec<(usize, isize)>, Vec<PyValue>, usize) {
+/// 一次 `serve` 的摘要。內容段計入全行程的存活數，所以不得放進這裡帶出 `TURN` 之外。
+struct Served {
+    /// 每次釋放通知當下（已寫出的行數、還活著的內容段數）。
+    releases: Vec<(usize, isize)>,
+    /// 每筆回應的鍵順序、`id` 與內容段數。
+    responses: Vec<(Vec<String>, Option<PyValue>, usize)>,
+    /// 處理請求期間內容段的配置次數。
+    allocations: usize,
+}
+
+fn summarize(line: &str) -> (Vec<String>, Option<PyValue>, usize) {
+    let PyValue::Dict(response) = pyjson::loads(line).unwrap() else { panic!("回應不是物件") };
+    let Some(PyValue::List(chunks)) = response.get("chunks") else { panic!("回應沒有內容段") };
+    assert!(chunks.iter().all(|c| matches!(c, PyValue::Str(s) if s.len() == CHUNK && s.bytes().all(|b| b == b'y'))), "內容改變");
+    (response.0.keys().cloned().collect(), response.get("id").cloned(), chunks.len())
+}
+
+/// 在一條連線上依序送出（狀態、段數）的讀取。
+fn serve(reads: &[(&str, usize)]) -> Served {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let observed = Arc::new(Observed::default());
     let output = Arc::new(Mutex::new(Vec::new()));
@@ -105,39 +122,49 @@ fn serve(reads: &[(&str, usize)]) -> (Vec<(usize, isize)>, Vec<PyValue>, usize) 
     serve_connection(Box::new(stream), &Pages(observed.clone()), &ConnStop::new());
     let allocations = CHUNK_ALLOCATIONS.load(Ordering::SeqCst) - before;
     let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
-    let responses = text.lines().map(|line| pyjson::loads(line).unwrap()).collect();
+    let responses = text.lines().map(summarize).collect();
     let releases = observed.releases.lock().unwrap().clone();
-    (releases, responses, allocations)
+    assert_eq!(LIVE_CHUNKS.load(Ordering::SeqCst), 0, "內容必須在交還 TURN 之前全部釋放");
+    Served { releases, responses, allocations }
 }
 
 #[test]
 fn finished_read_back_is_released_after_the_last_page_is_written() {
     // 兩頁內容加一頁空的（讀完）：只在讀完時通知一次，當時三行都已寫出、內容全部釋放。
-    let (releases, responses, _) = serve(&[("done", 100), ("done", 20), ("done", 0), ("done", 0)]);
-    assert_eq!(releases, vec![(3, 0)]);
-    assert_eq!(responses.len(), 4);
+    let served = serve(&[("done", 100), ("done", 20), ("done", 0), ("done", 0)]);
+    assert_eq!(served.releases, vec![(3, 0)]);
+    assert_eq!(served.responses.iter().map(|r| r.2).collect::<Vec<_>>(), [100, 20, 0, 0]);
 }
 
 #[test]
 fn unfinished_read_back_is_released_when_the_connection_ends() {
-    let (releases, ..) = serve(&[("done", 100)]);
-    assert_eq!(releases, vec![(1, 0)], "只讀一頁就離開");
-    let (releases, ..) = serve(&[("active", 100), ("active", 0), ("active", 0)]);
-    assert_eq!(releases, vec![(3, 0)], "進行中的擷取沒有新內容不算讀完");
+    let served = serve(&[("done", 100)]);
+    assert_eq!(served.releases, vec![(1, 0)], "只讀一頁就離開");
+    let served = serve(&[("active", 100), ("active", 0), ("active", 0)]);
+    assert_eq!(served.releases, vec![(3, 0)], "進行中的擷取沒有新內容不算讀完");
 }
 
 #[test]
 fn small_read_back_never_triggers_a_release() {
-    let (releases, ..) = serve(&[("done", 10), ("done", 0), ("done", 10), ("done", 0)]);
-    assert_eq!(releases, vec![]);
+    let served = serve(&[("done", 10), ("done", 0), ("done", 10), ("done", 0)]);
+    assert_eq!(served.releases, vec![]);
+}
+
+/// 一支測試還留著 `serve` 的結果時，另一支測試已可取得 `TURN`；留下的結果不得算進它的存活段數。
+#[test]
+fn results_kept_by_one_test_are_not_counted_by_the_next() {
+    let kept = serve(&[("done", 100)]);
+    let served = serve(&[("done", 100), ("done", 20), ("done", 0), ("done", 0)]);
+    assert_eq!(served.releases, vec![(3, 0)]);
+    drop(kept);
 }
 
 #[test]
 fn response_assembly_moves_the_content() {
-    let (_, responses, allocations) = serve(&[("done", 100)]);
-    assert_eq!(allocations, 100, "內容只由 handler 配置一次，組裝回應時不得複製");
-    let PyValue::Dict(response) = &responses[0] else { panic!("回應不是物件") };
-    let keys: Vec<&str> = response.0.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["id", "ok", "status", "chunks"], "鍵順序不變");
-    assert_eq!(response.get("id"), Some(&PyValue::from("覆寫")), "handler 的同名鍵改值、位置不變");
+    let served = serve(&[("done", 100)]);
+    assert_eq!(served.allocations, 100, "內容只由 handler 配置一次，組裝回應時不得複製");
+    let (keys, id, chunks) = &served.responses[0];
+    assert_eq!(keys, &["id", "ok", "status", "chunks"], "鍵順序不變");
+    assert_eq!(id, &Some(PyValue::from("覆寫")), "handler 的同名鍵改值、位置不變");
+    assert_eq!(*chunks, 100);
 }
