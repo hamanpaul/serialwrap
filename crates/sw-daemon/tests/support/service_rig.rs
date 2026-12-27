@@ -1202,6 +1202,31 @@ impl ServiceRig {
         )
     }
 
+    /// issue 393：同次掃描的別名與初次拒絕開埠；所有 UART／console 都是記憶體替身。
+    pub fn with_i393_serial_devices(target: &str, pairs: &[(&str, &str, &str)],
+        devices: Vec<(String, DeviceInfo)>, fail_first: bool) -> ServiceRig {
+        let map = sw_proto::config_types::SerialConsoleMap(pairs.iter().map(|(name, console, peer)| {
+            ((*name).into(), sw_proto::config_types::SerialConsolePair {
+                console_port: (*console).into(), peer_port: (*peer).into(),
+            })
+        }).collect());
+        let factory = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
+            created: Mutex::new(Vec::new()), native_tcp: false, native_com0com: false,
+            serial_console: Some(map), opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
+        });
+        if fail_first { factory.fake.fail_next_com0com(); }
+        let mut options = ServiceRigBuildOptions::legacy(Some(factory), None,
+            Some("/fake/bundle".into()), None, LoadedState::default(), None);
+        options.initial_devices = Some(devices.clone());
+        Self::build_with_code_identity_and_state_fs_and_observers(RigSpec {
+            yaml: format!("profiles:\n  t:\n    platform: passthrough\ntargets:\n{}", target_line("COM0", target)),
+            devices: devices.iter().map(|(name, info)| (name.clone(), info.real_path.clone())).collect(),
+            explicit_target_count: 1, allowlist: None, wait_ready: Vec::new(),
+        }, options, Arc::new(RigFs::default()), Vec::new())
+    }
+
     /// Fake TCP hub 與 fake com0com，shell 假 DUT 可完成 force recover 的 reattach／READY 流程。
     pub fn with_fake_tcp_console_and_serial_console_shell(
         console_port: &str,
