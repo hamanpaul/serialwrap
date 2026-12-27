@@ -231,8 +231,10 @@ def test_windows_import_check_includes_the_share_host() -> None:
     plan = {"use_source_scripts": False, "has_symbols": True, "has_com0com": True, "version": "9.9.9"}
     argv = assets.backfill_command("imports", plan, repo_root=ROOT, source_root=ROOT, out=Path("b"))
     assert argv[-1] == str(Path("b") / "versions" / "9.9.9" / "bin" / "serialwrap-share.exe")
-    legacy = assets.backfill_command("imports", {**plan, "has_symbols": False}, repo_root=ROOT, source_root=ROOT, out=Path("b"))
-    assert not any("share" in item for item in legacy), "0.5.2 以前的 bundle 沒有這支執行檔"
+    # checkout 目錄名稱含 share 時（例如 feature 分支的 worktree）也只看檔名。
+    checkout = Path("work") / "v053-share"
+    legacy = assets.backfill_command("imports", {**plan, "has_symbols": False}, repo_root=checkout, source_root=checkout, out=Path("b"))
+    assert not any("share" in Path(item).name for item in legacy), "0.5.2 以前的 bundle 沒有這支執行檔"
 
 
 @pytest.mark.memory_only
