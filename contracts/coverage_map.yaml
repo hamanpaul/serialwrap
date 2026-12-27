@@ -2353,6 +2353,22 @@ entries:
     - cargo:sw-daemon::event_rpc::t3_session_event_rpc_list_and_preview
     - cargo:sw-core::event_matcher::queue_overflow_never_drops_session_events
     owner_phase: P7
+  bc:SC-44:
+    nodeids:
+    - cargo:sw-core::drain_release::i393_removal_during_a_pending_stop_stops_the_serial_console
+    - cargo:sw-core::i393_com0com_keep::o1_o2_o6_timeout_drops_display_keeps_handle_and_other_console_progresses
+    - cargo:sw-core::i393_com0com_keep::o3_o4_failed_open_close_all_cancels_retry_and_backoff_caps_at_thirty_seconds
+    - cargo:sw-core::i393_com0com_keep::o3_open_failure_retries_with_increasing_delays_and_deduplicates_warning
+    - cargo:sw-core::i393_com0com_keep::o4_explicit_close_close_all_and_shutdown_release_without_reopening
+    - cargo:sw-core::i393_com0com_keep::o4_explicit_close_during_io_retry_cancels_pending_reopen
+    - cargo:sw-daemon::i393_lifecycle::o1_o5_ambiguous_scan_or_conflicting_pairs_do_not_open
+    - cargo:sw-daemon::i393_lifecycle::o1_o5_bind_scanned_alias_reopens_same_pair_and_different_board_uses_own_pair
+    - cargo:sw-daemon::i393_lifecycle::o3_o4_removed_dut_cancels_retry_until_next_adopt_and_releases_handle
+    - cargo:sw-pal::i393_policy::o2_o3_o6_win32_timeouts_and_only_our_timeout_cancellation_keep_handle
+    - cargo:sw-pal::i393_policy::o2_o6_write_completion_classification
+    - cargo:sw-pal::i393_policy::o7_setupc_failure_keeps_stdout_and_stderr
+    - cargo:sw-pal::i393_policy::o8_friendly_names_are_validated_and_failed_updates_only_warn
+    owner_phase: P7
   case:bc02-deferred-context-switch-clear:
     nodeids: []
     owner_phase: P6
@@ -4871,6 +4887,7 @@ l1_only_approvals:
   "bc:SC-41": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-41 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-42": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-42 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-43": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-43 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:SC-44": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-44 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "case:sc14-flash-probe-eligibility": {l1_only: true, reason: "OD-99（2026-11-17）裁決：case:sc14-flash-probe-eligibility 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "case:sc35-passthrough-command-completion": {l1_only: true, reason: "OD-99（2026-11-17）裁決：case:sc35-passthrough-command-completion 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "case:sc35-passthrough-quiet-ready": {l1_only: true, reason: "OD-99（2026-11-17）裁決：case:sc35-passthrough-quiet-ready 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

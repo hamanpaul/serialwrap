@@ -137,6 +137,17 @@ def test_od95_allows_posix_gate_only_in_integration_tests(tmp_path):
     assert "crates/sw-cli/tests/posix_only.rs:" not in rejected.stdout
 
 
+def test_od95_does_not_allow_other_test_platform_gates(tmp_path):
+    """OD-95：除了 unix 與 WN7 核准的 windows 兩種精確寫法，整合測試檔仍不得使用其他平台條件。"""
+    gates = ['target_os = "linux"', 'target_os = "macos"', 'target_family = "windows"', 'target_env = "msvc"', 'not(windows)']
+    for i, gate in enumerate(gates):
+        _crate(tmp_path, "sw-cli", f"tests/other_{i}.rs", f"#[cfg(all(test, {gate}))]\nfn other() {{}}\n")
+    r = _run(tmp_path)
+    assert r.returncode == 1
+    for i, gate in enumerate(gates):
+        assert f"crates/sw-cli/tests/other_{i}.rs:" in r.stdout, gate
+
+
 def test_wn7_allows_exact_windows_gate_in_nested_integration_test(tmp_path):
     """WN7：只新增與 POSIX 對稱的整合測試例外。"""
     _crate(tmp_path, "sw-cli", "tests/nested/windows_only.rs", "#[cfg(all(test, windows))]\nfn windows_only() {}\n")
