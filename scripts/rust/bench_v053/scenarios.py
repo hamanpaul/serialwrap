@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import base64
 import json
 import re
 import shutil
@@ -147,8 +148,16 @@ class Console:
 
     def __init__(self, d: rig.DaemonProc, selector: str = "COM0", label: str = "human:bench", drain: bool = True) -> None:
         r = _check(d.rpc("session.console_attach", {"selector": selector, "label": label}), "session.console_attach")
-        self.fd = os.open(vtty_of(r), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-        tty.setraw(self.fd)
+        path = vtty_of(r)
+        verify.console_pty(d.pid, path)
+        self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            verify.console_pty(d.pid, path)
+            verify.require(os.fstat(self.fd).st_rdev == os.stat(path).st_rdev, 'console PTY 身分改變')
+            tty.setraw(self.fd)
+        except BaseException:
+            os.close(self.fd)
+            raise
         self.received = 0
         self.data = bytearray()
         self.error = None
@@ -346,10 +355,9 @@ def command_echo(ctx: Ctx) -> dict[str, float | None]:
     boards = ctx.boards(1)
     d = ctx.daemon(1, boards)
     time.sleep(0.5)
-    r = _check(d.rpc("session.console_attach", {"selector": "COM0", "label": "human:bench"}), "session.console_attach")
-    fd = os.open(vtty_of(r), os.O_RDWR | os.O_NOCTTY)
-    tty.setraw(fd)
-    ctx.cleanup.add(lambda: os.close(fd))
+    con = Console(d, drain=False)
+    fd = con.fd
+    ctx.cleanup.add(con.close)
     time.sleep(4)
     b = boards.boards[0]
     b.raw_echo = True
@@ -424,14 +432,20 @@ def rx_bootquiet(ctx: Ctx) -> dict[str, float | None]:
     def start() -> None:
         boards.send(0, rig.BANNER)
         time.sleep(0.5)
+        observed = time.monotonic()
         sess = (_check(d.rpc("session.list"), "session.list").get("sessions") or [{}])[0]
         ctx.extras["boot_quiet_remaining_s"] = sess.get("boot_quiet_remaining_s")
+        ctx.extras["boot_quiet_observed_mono"] = observed
         boards.flood(0, n)
 
     v = _rx_cpu_per_mb(ctx, d, boards, start, n)
     rem = ctx.extras.get("boot_quiet_remaining_s")
-    verify.require(isinstance(rem, (int, float)) and rem >= _p(ctx, "rx_seconds") * 0.5,
-                   "缺少或不足的開機靜默窗", rem)
+    last = boards.boards[0].last_sent_mono
+    observed = ctx.extras['boot_quiet_observed_mono']
+    ctx.extras['boot_quiet_last_sent_mono'] = last
+    verify.require(isinstance(rem, (int, float)) and rem >= _p(ctx, "rx_seconds")
+                   and isinstance(last, (int, float)) and observed <= last <= observed + rem,
+                   "缺少或不足的開機靜默窗", {'remaining': rem, 'observed': observed, 'last_sent': last})
     return {mid("rx.cpu_ms_per_mb.bootquiet"): v}
 
 
@@ -482,7 +496,6 @@ def wal_main(ctx: Ctx) -> dict[str, float | None]:
     startup_ms = (d.t_connect - d.t_spawn) / 1e6
     d.wait_ready()
     ctx.extras["wal_bytes"] = (wal_dir / "raw.wal.ndjson").stat().st_size
-    last = int(_check(d.rpc("wal.current_seq"), "wal.current_seq")["seq"])
     c = rig.RpcConn(d.sock)
     ctx.cleanup.add(c.close)
     # 一次性峰值必須在「全新 daemon 的第一次大查詢」上量：暖機或重複查詢會讓配置器保留的堆吃掉峰值，量成 0。
@@ -491,13 +504,16 @@ def wal_main(ctx: Ctx) -> dict[str, float | None]:
     if not rig.reset_hwm(d.pid):
         raise RuntimeError("無法重設 VmHWM（clear_refs）")
     rss_before = rig.status_kb(d.pid, "VmRSS")
+    rig.wait_wal_quiet(ctx.root)
     rows = verify.wal_rows(ctx.root)
+    rng_params = verify.wal_tail_params(d.rpc("wal.current_seq"), rows)
+    last = rng_params["to_seq"]
     peak_params = {"selector": "COM0", "from_seq": 1, "limit": 100}
     peak_result = c.call("wal.range", peak_params)
     peak_kb = max(0, rig.status_kb(d.pid, "VmHWM") - rss_before)
     verify.wal_result(peak_result, "wal.range", peak_params, rows)
     tail = ("log.tail_text", {"selector": "COM0", "limit": 50})
-    rng = ("wal.range", {"from_seq": last - 20, "to_seq": last, "limit": 1000})
+    rng = ("wal.range", rng_params)
 
     def timed(call: tuple[str, dict]) -> float:
         t = time.perf_counter_ns()
@@ -763,29 +779,48 @@ def memory_capture5(ctx: Ctx) -> dict[str, float | None]:
     ctx.cleanup.add(c.close)
     nbytes = int(_p(ctx, "capture_mb") * 1e6)
     for _ in range(_p(ctx, "capture_n")):
+        rig.wait_wal_quiet(ctx.root)
+        prior = verify.wal_rows(ctx.root)
+        before_seq = prior[-1]['seq'] if prior else 0
+        before = verify.rx_bytes(ctx.root)
+        board = boards.boards[0]
+        sent_before, log_before = board.sent_total, len(board.log)
         x = run_cmd(c, f"cat {nbytes}", timeout_s=120, mode="background")
+        wait_command(c, x['cmd_id'], timeout_s=300)
         deadline = time.monotonic() + 300
-        while not boards.idle(0):
-            if time.monotonic() > deadline:
-                raise RuntimeError("capture 的輸出送不完")
+        while not boards.idle(0) or len(board.log) == log_before:
+            verify.require(time.monotonic() <= deadline, "capture 的輸出送不完")
             time.sleep(0.05)
-        text, cursor = "", 0
+        rig.wait_wal_quiet(ctx.root)
+        sent = board.sent_total - sent_before
+        expected = len(f'cat {nbytes}\r\n'.encode()) + nbytes + len(rig.PROMPT)
+        verify.require(sent == expected and board.log[log_before:][0][0] == f'cat {nbytes}',
+                       "capture 送端紀錄或工作量不符", {'sent': sent, 'expected': expected})
+        verify.received(ctx.root, before, sent)
+        rows = [r for r in verify.wal_rows(ctx.root) if r['seq'] > before_seq]
+        data = b''.join(base64.b64decode(r['payload_b64']) for r in rows
+                        if r.get('dir') == 'RX' and r.get('com') == 'COM0')
+        verify.command({'status': 'done', 'partial': False, 'stdout': data.decode()}, f'cat {nbytes}')
+        # 先等 capture 收斂，再分頁讀保留尾段，避免跨頁時仍在淘汰。
+        pages, cursor = [], 0
         while True:
             t = _check(c.call("command.result_tail", {"cmd_id": x["cmd_id"], "from_chunk": cursor, "limit": 200}),
                        "command.result_tail")
-            verify.require(not t.get("error_code") and not t.get("lost") and not t.get("dropped_chunks"),
-                           "capture 有錯誤或遺失", t)
-            verify.require(t.get("status") in ("active", "done"), "capture 終態不符", t)
-            chunks, nxt = t.get("chunks"), t.get("next_chunk")
-            verify.require(isinstance(chunks, list) and isinstance(nxt, int) and nxt >= cursor,
-                           "capture 缺少頁面欄位", t)
-            text += "".join(chunks)
-            if t['status'] == 'done' and not chunks:
-                break
+            verify.require(not t.get('error_code') and t.get('status') in ('active', 'done'), "capture 終態不符", t)
             verify.require(time.monotonic() <= deadline, "capture 一直未完成")
+            if t['status'] == 'active':
+                verify.require(not pages, 'capture 終態倒退', t)
+                time.sleep(0.1)
+                continue
+            pages.append(t)
+            chunks, nxt = t.get('chunks'), t.get('next_chunk')
+            verify.require(isinstance(chunks, list) and isinstance(nxt, int) and nxt >= cursor,
+                           'capture 缺少頁面欄位', t)
+            if not chunks:
+                break
+            verify.require(nxt > cursor, 'capture 游標未推進', t)
             cursor = nxt
-            time.sleep(0.1)
-        verify.command({'status': 'done', 'error_code': None, 'partial': False, 'stdout': text}, f'cat {nbytes}')
+        verify.capture(pages, rows, x['cmd_id'])
     return _mem_values(ctx, d)
 
 

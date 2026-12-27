@@ -303,7 +303,10 @@ def test_mgmt_measures_installed_and_external_setup_separately(tmp_path, monkeyp
             else:
                 assert argv == [str(install_root / 'bin/serialwrap'), 'doctor']
                 r = {'ok': doctor_ok, 'checks': [{'check': c, 'ok': True, 'detail': '3.12.3'} for c in
-                     ('python', 'pyyaml', 'serialwrap_on_path', 'serialwrapd_on_path', 'endpoint_reachable', 'version_pairing')]}
+                     ('python', 'pyyaml', 'serialwrap_on_path', 'serialwrapd_on_path', 'endpoint_reachable', 'version_pairing',
+                      'dialout', 'wal_writable', 'supervision_mode', 'single_daemon', 'other_serialwrap_installs',
+                      'serialwrap_minicom_on_path', 'jq_on_path', 'minicom_on_path', 'systemd', 'daemon_code_current',
+                      'wal_dir', 'profile_bootloader_prompts', 'profile_template_fields', 'devices', 'wsl_systemd')]}
             validator(r)
             return 8.0 if Path(argv[0]).is_relative_to(local) else 2.0
         monkeypatch.setattr(scenarios, 'wall_ms', wall)
@@ -388,7 +391,10 @@ def test_mixed_rejects_skipped_middle_command_even_when_last_slot_ran():
 ])
 def test_capture_rejects_failed_unknown_empty_or_lost_output(tmp_path, monkeypatch, tail):
     ctx = scenarios.Ctx('memory_capture5', 'base', tmp_path, tmp_path, {}, {'capture_n': 1, 'capture_mb': 0.001})
-    monkeypatch.setattr(ctx, 'boards', lambda *_: SimpleNamespace(idle=lambda _: True))
+    board = SimpleNamespace(sent_total=0, log=[])
+    monkeypatch.setattr(ctx, 'boards', lambda *_: SimpleNamespace(idle=lambda _: True, boards=[board]))
+    monkeypatch.setattr(rig, 'wait_wal_quiet', lambda *_: None)
+    monkeypatch.setattr(scenarios, 'wait_command', lambda *_, **__: None)
     monkeypatch.setattr(ctx, 'daemon', lambda *_: SimpleNamespace(sock='unused'))
     class Conn:
         def __init__(self, *_):
@@ -398,7 +404,18 @@ def test_capture_rejects_failed_unknown_empty_or_lost_output(tmp_path, monkeypat
         def call(self, *_):
             return tail
     monkeypatch.setattr(rig, 'RpcConn', Conn)
-    monkeypatch.setattr(scenarios, 'run_cmd', lambda *_, **__: {'ok': True, 'cmd_id': 'capture'})
+    data = b'cat 1000\r\n' + (rig.ROW * 20)[:1000] + rig.PROMPT
+    rows = [{'seq': 1, 'dir': 'RX', 'com': 'COM0',
+             'payload_b64': __import__('base64').b64encode(data).decode()}]
+    snapshots = iter([[], rows])
+    monkeypatch.setattr(scenarios.verify, 'wal_rows', lambda *_: next(snapshots))
+    counts = iter([0, len(data)])
+    monkeypatch.setattr(scenarios.verify, 'rx_bytes', lambda *_: next(counts))
+    def send(*_, **__):
+        board.sent_total = len(data)
+        board.log.append(('cat 1000', 0, 1))
+        return {'ok': True, 'cmd_id': 'capture'}
+    monkeypatch.setattr(scenarios, 'run_cmd', send)
     monkeypatch.setattr(scenarios, '_mem_values', lambda *_: pytest.fail('不完整 capture 仍產生記憶體數字'))
     with pytest.raises(RuntimeError):
         scenarios.memory_capture5(ctx)
@@ -407,7 +424,7 @@ def test_capture_rejects_failed_unknown_empty_or_lost_output(tmp_path, monkeypat
 @pytest.mark.parametrize('remaining', [None, 0, 1])
 def test_bootquiet_requires_observed_quiet_window(tmp_path, monkeypatch, remaining):
     ctx = scenarios.Ctx('rx_bootquiet', 'base', tmp_path, tmp_path, {}, {'rx_seconds': 20})
-    boards = SimpleNamespace(send=lambda *_: None, flood=lambda *_: None)
+    boards = SimpleNamespace(send=lambda *_: None, flood=lambda *_: None, boards=[SimpleNamespace(last_sent_mono=None)])
     monkeypatch.setattr(ctx, 'boards', lambda *_, **__: boards)
     monkeypatch.setattr(ctx, 'daemon', lambda *_: SimpleNamespace(rpc=lambda *_: {
         'ok': True, 'sessions': [{'boot_quiet_remaining_s': remaining}]}))

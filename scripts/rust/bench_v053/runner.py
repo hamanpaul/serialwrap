@@ -20,8 +20,10 @@ from . import identity, isolation, rig, schedule
 from .schedule import RunResult
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-NS_FLAGS = ["--user", "--map-current-user", "--pid", "--fork", "--mount-proc", "--mount", "--net", "--ipc"]
-NS_SCRIPT = ('mount -t tmpfs tmpfs /run/user 2>/dev/null; mount -t tmpfs tmpfs /run/systemd 2>/dev/null; '
+NS_FLAGS = ["--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "--mount", "--net", "--ipc"]
+NS_SCRIPT = ('set -e; mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts; '
+             'if [ ! -L /dev/ptmx ]; then mount --bind /dev/pts/ptmx /dev/ptmx; fi; '
+             'mount -t tmpfs tmpfs /run/user; mount -t tmpfs tmpfs /run/systemd; '
              'exec "$@"')
 _PIDNS_OK: bool | None = None
 
@@ -34,7 +36,7 @@ def pidns_available() -> bool:
             _PIDNS_OK = False
         else:
             try:
-                r = subprocess.run([unshare, *NS_FLAGS, "true"], capture_output=True, timeout=15)
+                r = subprocess.run([unshare, *NS_FLAGS, "sh", "-c", NS_SCRIPT, "sh", "true"], capture_output=True, timeout=15)
                 _PIDNS_OK = r.returncode == 0
             except (OSError, subprocess.SubprocessError):
                 _PIDNS_OK = False
@@ -80,10 +82,12 @@ class WorkerRunner:
             return RunResult(errors=["缺少安裝包，mgmt 不得退回裸執行檔"])
         root = Path(tempfile.mkdtemp(prefix=isolation.SANDBOX_PREFIX, dir=isolation.SANDBOX_PARENT))
         in_ns = variant == "pidns" or scenario == "mgmt_main"
+        private_console = scenario in ('idle_console1', 'command_echo', 'mixed_main')
+        isolated = in_ns or private_console
         params = dict(self.params, in_namespace=in_ns)
         if scenario == "wal_main":
             params["wal_template"] = str(self._wal_template())
-        if in_ns and not pidns_available():
+        if isolated and not pidns_available():
             shutil.rmtree(root, ignore_errors=True)
             return RunResult(errors=["無法建立空的 user＋pid＋mount＋net namespace，不以未隔離方式替代"])
         result_path = root / "result.json"
@@ -93,8 +97,11 @@ class WorkerRunner:
                 "--params", json.dumps(params), "--bench-root", str(self.bench_root)]
         env = isolation.build_env(root)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        if in_ns:
-            argv = [shutil.which("unshare") or "unshare", *NS_FLAGS, "sh", "-c", NS_SCRIPT, "sh", *argv]
+        if isolated:
+            env['SW_BENCH_HOST_DEVPTS'] = str(os.stat('/dev/pts').st_dev)
+            # host 對照保留主機 PID 視野，只隔離 mount/user/net/ipc 與 devpts。
+            flags = NS_FLAGS if in_ns else [f for f in NS_FLAGS if f not in ('--pid', '--fork', '--mount-proc')]
+            argv = [shutil.which("unshare") or "unshare", *flags, "sh", "-c", NS_SCRIPT, "sh", *argv]
         (root / "tmp").mkdir(exist_ok=True)
         log_path = root / "worker.log"
         errors: list[str] = []

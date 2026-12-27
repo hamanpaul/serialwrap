@@ -25,7 +25,8 @@ def sessions(result, n, devices=None):
     require(all(s.get('state') == 'READY' for s in rows), 'session 未全部 READY', rows)
     require({s.get('com') for s in rows} == {f'COM{i}' for i in range(n)}, 'COM 集合不符', rows)
     if devices is not None:
-        require({s.get('device_by_id') for s in rows} == set(devices), '裝置集合不符', rows)
+        require({(s.get('com'), s.get('device_by_id')) for s in rows}
+                == {(f'COM{i}', device) for i, device in enumerate(devices)}, 'COM 與裝置配對不符', rows)
     return rows
 
 
@@ -51,7 +52,8 @@ def command(result, cmdline):
         n = int(cmdline.split()[1])
         # 假板的固定 ROW 不含空白行；命令擷取會正規化 CRLF。
         from .rig import ROW
-        expected = (ROW * (n // len(ROW)) + ROW[:n % len(ROW)]).decode().replace('\r\n', '\n')
+        block = (ROW * (65536 // len(ROW) + 1))[:65536]
+        expected = (block * (n // 65536) + block[:n % 65536]).decode().replace('\r\n', '\n')
         require(expected in out.replace('\r\n', '\n'), f'cat {n} 輸出截斷或不符', {'stdout_len': len(out)})
 
 
@@ -164,10 +166,17 @@ def doctor(result):
     checks = result.get('checks')
     require(isinstance(checks, list) and checks, 'doctor 缺少 checks', result)
     by_name = {c.get('check'): c for c in checks}
-    required = {'python', 'pyyaml', 'serialwrap_on_path', 'serialwrapd_on_path', 'endpoint_reachable', 'version_pairing'}
+    # Linux 完整安裝入口的固定檢查集合；advisory 不能由回應自行放寬。
+    advisory = {'other_serialwrap_installs', 'serialwrap_minicom_on_path', 'jq_on_path',
+                'minicom_on_path', 'systemd', 'daemon_code_current', 'wal_dir',
+                'profile_bootloader_prompts', 'profile_template_fields', 'devices', 'wsl_systemd'}
+    required = advisory | {'python', 'pyyaml', 'serialwrap_on_path', 'serialwrapd_on_path',
+                           'dialout', 'supervision_mode', 'single_daemon', 'endpoint_reachable',
+                           'wal_writable', 'version_pairing'}
+    require(len(by_name) == len(checks), 'doctor 檢查重複', result)
     require(required <= set(by_name), 'doctor 缺少必要檢查', result)
     for c in checks:
-        require(c.get('ok') is True or c.get('advisory') is True, 'doctor 必要檢查失敗', c)
+        require(c.get('ok') is True or (c.get('check') in advisory and c.get('advisory') is True), 'doctor 必要檢查失敗', c)
     for name in ('python', 'pyyaml'):
         c = by_name[name]
         require(c.get('ok') is True and re.fullmatch(r'\d+\.\d+(?:\.\d+)?', c.get('detail', '')),
@@ -217,3 +226,72 @@ def wal_result(result, method, params, rows):
         expected = rows_to_text_lines(selected)
         require(result.get('lines') == expected and result.get('returned') == len(expected),
                 'log.tail_text 筆數／內容不符', result)
+
+
+def wal_tail_params(result, rows):
+    """以穩定磁碟快照決定尾端，另驗 daemon 自報序號。"""
+    success(result, 'wal.current_seq')
+    require(len(rows) >= 20, 'WAL 尾端不足 20 筆')
+    last = rows[-1]['seq']
+    require(result.get('seq') == last, 'wal.current_seq 與磁碟快照不符', result)
+    require([r['seq'] for r in rows[-20:]] == list(range(last - 19, last + 1)), 'WAL 尾端序號不連續')
+    return {'from_seq': last - 20, 'to_seq': last, 'limit': 1000}
+
+
+def capture(pages, rows, cmd_id):
+    """按 Python 基線的 chunk 上限重播 WAL，精確核對尾段、游標與正常淘汰。"""
+    from sw_core.constants import BG_CAPTURE_MAX_BYTES
+    first = pages[0]
+    start, end = first.get('from_seq'), first.get('last_seq')
+    require(isinstance(start, int) and isinstance(end, int) and end >= start, 'capture 缺少序號範圍', first)
+    rx = [r for r in rows if r.get('dir') == 'RX' and r.get('com') == 'COM0']
+    require(bool(rx) and start <= rx[0]['seq'] and end >= rx[-1]['seq'],
+            'capture 範圍漏掉本次傳輸', first)
+    chunks = [base64.b64decode(r['payload_b64']).decode('utf-8', 'replace') for r in rx]
+    chunks = [c for c in chunks if c]
+    require(bool(chunks), 'capture 沒有對應 WAL RX')
+    total, dropped = sum(map(len, chunks)), 0
+    while total > BG_CAPTURE_MAX_BYTES and len(chunks) - dropped > 1:
+        total -= len(chunks[dropped])
+        dropped += 1
+    retained = chunks[dropped:]
+    cursor, actual = 0, []
+    for page in pages:
+        success(page, 'command.result_tail')
+        require(page.get('cmd_id') == cmd_id and page.get('status') == 'done'
+                and not page.get('error_code'), 'capture 終態或命令不符', page)
+        require(page.get('from_seq') == start and page.get('last_seq') == end
+                and page.get('dropped_chunks') == dropped, 'capture 範圍或淘汰紀錄不符', page)
+        part = page.get('chunks')
+        require(isinstance(part, list) and all(isinstance(c, str) for c in part), 'capture 缺少 chunks', page)
+        require(page.get('from_chunk') == cursor and page.get('lost') is (cursor < dropped)
+                and page.get('next_chunk') == max(cursor, dropped) + len(part), 'capture 游標或 lost 不符', page)
+        actual.extend(part)
+        cursor = page['next_chunk']
+    require(actual == retained and cursor == dropped + len(retained), 'capture 保留尾段不符')
+
+
+def console_pty(pid, path):
+    """開埠前證明私有 devpts 與該 daemon 持有的 master；外部／過期 PTY 一律拒絕。"""
+    import os
+    host_dev = os.environ.get('SW_BENCH_HOST_DEVPTS')
+    require(host_dev is not None and str(os.stat('/dev/pts').st_dev) != host_dev,
+            'console 缺少私有 devpts 隔離')
+    require(isinstance(pid, int) and pid > 0, 'console 缺少 daemon 身分')
+    try:
+        require(os.readlink(f'/proc/{pid}/ns/mnt') == os.readlink('/proc/self/ns/mnt'),
+                'console daemon 不在本 worker mount namespace')
+        dev = os.stat('/dev/pts').st_dev
+        mount_ids = {line.split()[0] for line in Path(f'/proc/{pid}/mountinfo').read_text().splitlines()
+                     if line.split()[2] == f'{os.major(dev)}:{os.minor(dev)}' and ' - devpts ' in line}
+        index = str(int(Path(path).name))
+        for fd in Path(f'/proc/{pid}/fdinfo').iterdir():
+            try:
+                fields = dict(line.split(':', 1) for line in fd.read_text().splitlines() if ':' in line)
+            except FileNotFoundError:
+                continue  # 列舉期間已關閉的 fd 不是所有權證據。
+            if fields.get('tty-index', '').strip() == index and fields.get('mnt_id', '').strip() in mount_ids:
+                return
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f'console 無法證明 PTY 歸屬：{e}') from e
+    raise RuntimeError('console PTY 並非本次 daemon 持有')

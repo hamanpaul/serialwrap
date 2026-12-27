@@ -156,3 +156,13 @@ python3 -m scripts.rust.bench_v053 report /tmp/sw.bench-out.X/wal-*.json --plan-
 通知資源在從 backlog 接受下一條連線前取得；若配置失敗，保留尚未接受的連線並進入可由停止中斷的 50 ms 退避，不會因額外通知配置而丟掉已接受的請求。daemon 在 bind 前以可失敗的介面建立 acceptor 通知；失敗走既有啟動收尾，不 panic、不留下 socket 路徑。
 
 UDS 與 TCP 的回歸各自記錄真正交給 OS 的 poll 期限；移除任一 accept／read 的事件覆寫均須轉紅。退避使用正式流程共用的時鐘接點，假時鐘驗證 50 ms 絕對期限不被提早通知縮短或重設；停止案例在 pending 鎖內回報已登記等待後才發通知。量測本段 ping 時另以候選／起點 ≤1.05 判定，通用量測台的 1.1 倍門檻不足以證明本段通過；不得據此修改通用 judge。
+
+## 成果核對與 console 隔離
+
+Linux `doctor` 必須包含完整安裝入口的全部檢查，且必要項目成功；只有產品既定的 advisory 項目可依 advisory 回報。runtime 的 Python／PyYAML 必須有實際版本。`READY` 同時核對每一組 COM 與裝置配對。WAL 尾端查詢以穩定磁碟快照決定範圍，另驗證 daemon 自報序號，必須讀到最後 20 筆及正確內容。
+
+假板大輸出沿用每 65,536 bytes 重新從固定列開頭填充的工作量。五次 10 MB capture 先以送端完成紀錄、實送量及 WAL 全量內容證明傳輸，再按 Python 基線的保留字元上限逐段重播，核對保留尾段、終態、絕對游標、`lost` 與 `dropped_chunks`。正常淘汰可通過，缺段或錯誤淘汰紀錄仍拒收。boot-quiet RX 記錄查詢前的單調時刻及最後一個 byte 的送出時刻，整段工作必須落在觀測期限內。
+
+使用 console 的 worker（`idle_console1`、`command_echo`、`mixed_main`）強制建立私有 devpts；host 對照仍保留主機 PID 視野。既有 pidns 與 mgmt worker 同樣使用私有 devpts。user namespace 將啟動者映射為 namespace 內的 root，讓 devpts 掛載可執行；基準與候選使用相同身分。所有掛載步驟必須成功，缺少 namespace 能力即拒收。開啟 console 前核對 devpts 與外層不同、daemon 在同一 mount namespace，且該 PTY 的 master 確由該 daemon 持有；開啟後再次核對，才進入 raw 模式或寫入。HOME、XDG 與服務管理替身仍全部位於拋棄式沙箱。
+
+新增的送出時刻與靜默窗證據只放在原始資料的額外欄位；既有原始檔仍可用 `report` 重算。本節修正不會把舊資料的失敗或證據不足改成通過。

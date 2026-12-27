@@ -53,6 +53,7 @@ class _Board:
         self.raw_echo = False
         self.raw_echo_t = 0
         self.sent_total = 0
+        self.last_sent_mono = None
 
     def has_output(self) -> bool:
         return bool(self.out) or self.flood_left > 0 or bool(self.tail)
@@ -167,6 +168,8 @@ class Boards:
         del b.out[:n]
         b.written += n
         b.sent_total += n
+        if n:
+            b.last_sent_mono = time.monotonic()
         if b.bps is not None:
             b.next_t = max(now, b.next_t) + n / b.bps
         t = time.monotonic_ns()
