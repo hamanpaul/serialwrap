@@ -212,6 +212,7 @@ impl HubStatus {
     }
 
     /// 跨輪界線共用一次取鎖與釋鎖；與 reader 的成功入列保持同一排序。
+    #[cold]
     #[inline(never)]
     fn rx_boundary(&self) -> u64 { self.lock_rx_order().produced }
 
