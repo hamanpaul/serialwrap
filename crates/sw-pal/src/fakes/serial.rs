@@ -323,6 +323,11 @@ pub(crate) struct FakeDeviceInner {
     os_submits: AtomicUsize,
     rx_bytes_read: AtomicUsize,
     zero_timeout_reads: AtomicUsize,
+    /// C9：腳本化短等待。開啟後 reader 可合併低速 RX，有限期限的 read 不隨實時逾時，只由 `expire_short_wait` 結束。
+    short_wait: AtomicBool,
+    short_wait_expired: AtomicBool,
+    /// 最近一次 `read` 的期限（ns；`u64::MAX`＝無期限）。
+    last_read_timeout_ns: AtomicU64,
     rx_reads_held: AtomicBool,
     blocked_release: Arc<AtomicBool>,
     /// 測試決定性（二）：每次喚醒 `cond` 等待者前遞增（reader 停放的喚醒條件）。
@@ -379,6 +384,9 @@ impl FakeDeviceInner {
             os_submits: AtomicUsize::new(0),
             rx_bytes_read: AtomicUsize::new(0),
             zero_timeout_reads: AtomicUsize::new(0),
+            short_wait: AtomicBool::new(false),
+            short_wait_expired: AtomicBool::new(false),
+            last_read_timeout_ns: AtomicU64::new(u64::MAX),
             rx_reads_held: AtomicBool::new(false),
             blocked_release: Arc::new(AtomicBool::new(false)),
             settle_gen: Arc::new(AtomicU64::new(0)),
@@ -706,6 +714,28 @@ impl FakeDevice {
         drop(rx);
         self.inner.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.inner.cond.notify_all();
+    }
+
+    /// C9：讓 reader 認為本裝置支援短等待；須在開埠之前呼叫。之後有限期限的 read 只在
+    /// [`FakeDevice::expire_short_wait`]、RX 或喚醒時返回，測試不依賴實時。
+    pub fn script_short_waits(&self) {
+        self.inner.short_wait.store(true, Ordering::SeqCst);
+    }
+
+    /// 讓目前（或下一次）有限期限的 read 逾時一次。
+    pub fn expire_short_wait(&self) {
+        let _g = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.short_wait_expired.store(true, Ordering::SeqCst);
+        self.inner.settle_gen.fetch_add(1, Ordering::SeqCst);
+        self.inner.cond.notify_all();
+    }
+
+    /// 最近一次 read 的期限；`None` 表示無期限等待。
+    pub fn last_read_timeout(&self) -> Option<Duration> {
+        match self.inner.last_read_timeout_ns.load(Ordering::SeqCst) {
+            u64::MAX => None,
+            ns => Some(Duration::from_nanos(ns)),
+        }
     }
 
     /// 暫停 fake reader 消耗 RX queue 中的 bytes，供受控 buffer 交錯測試使用。
@@ -1155,6 +1185,12 @@ impl SerialReader for FakeSerialReader {
         if timeout == Some(Duration::ZERO) {
             self.inner.zero_timeout_reads.fetch_add(1, Ordering::SeqCst);
         }
+        self.inner.last_read_timeout_ns.store(
+            timeout.map_or(u64::MAX, |d| d.as_nanos() as u64),
+            Ordering::SeqCst,
+        );
+        let scripted = self.inner.short_wait.load(Ordering::SeqCst)
+            && timeout.is_some_and(|d| !d.is_zero());
         let start = std::time::Instant::now();
         let mut guard = self.inner.cond_mutex.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -1209,7 +1245,10 @@ impl SerialReader for FakeSerialReader {
             let park = settle::park(
                 ParkSpec::new("FakeSerialReader::read").gen(&self.inner.settle_gen, seen),
             );
-            match timeout {
+            if scripted && self.inner.short_wait_expired.swap(false, Ordering::SeqCst) {
+                return Ok(ReadOutcome::TimedOut);
+            }
+            match timeout.filter(|_| !scripted) {
                 Some(d) => {
                     let elapsed = start.elapsed();
                     if elapsed >= d {
@@ -1229,6 +1268,10 @@ impl SerialReader for FakeSerialReader {
             }
             drop(park);
         }
+    }
+
+    fn supports_short_wait(&self) -> bool {
+        self.inner.short_wait.load(Ordering::SeqCst)
     }
 }
 
