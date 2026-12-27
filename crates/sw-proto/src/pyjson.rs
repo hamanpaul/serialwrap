@@ -172,7 +172,6 @@ impl PyDict {
     }
 
     /// 從鍵值對向量建立字典；重複 key 保留首次位置、值取後者。
-    #[inline(never)]
     pub fn from_pairs(v: Vec<(String, PyValue)>) -> Self {
         let mut map = IndexMap::with_capacity(v.len());
         for (k, val) in v {
@@ -186,7 +185,6 @@ impl PyDict {
     }
 
     /// 插入鍵值；已存在的 key 改值、位置不變。
-    #[inline(never)]
     pub fn insert(&mut self, k: &str, v: PyValue) {
         if let Some(slot) = self.0.get_mut(k) {
             *slot = v;
@@ -414,39 +412,60 @@ pub fn repr_float(x: f64) -> String {
 }
 
 /// 將字串以 JSON 跳脫格式寫入緩衝區。
+#[inline(never)]
 pub(crate) fn dump_str(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0C' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                write!(out, "\\u{:04x}", c as u32).unwrap();
-            }
-            c if ensure_ascii => {
-                if c.is_ascii() && c != '\x7f' {
-                    out.push(c);
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' && (!ensure_ascii || byte < 0x7f) {
+            index += 1;
+            continue;
+        }
+        out.push_str(&s[start..index]);
+        // ASCII 跳脫位元組必在 UTF-8 邊界；非 ASCII 則一次消費完整字元。
+        let c = s[index..].chars().next().unwrap();
+        dump_escaped_char(c, ensure_ascii, out);
+        index += c.len_utf8();
+        start = index;
+    }
+    out.push_str(&s[start..]);
+    out.push('"');
+}
+
+/// 共用跳脫輸出，純文字區段不逐字元附加。
+#[inline(never)]
+fn dump_escaped_char(c: char, ensure_ascii: bool, out: &mut String) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\x08' => out.push_str("\\b"),
+        '\x0C' => out.push_str("\\f"),
+        c if (c as u32) < 0x20 => {
+            write!(out, "\\u{:04x}", c as u32).unwrap();
+        }
+        c if ensure_ascii => {
+            if c.is_ascii() && c != '\x7f' {
+                out.push(c);
+            } else {
+                let cp = c as u32;
+                if cp <= 0xFFFF {
+                    write!(out, "\\u{:04x}", cp).unwrap();
                 } else {
-                    let cp = c as u32;
-                    if cp <= 0xFFFF {
-                        write!(out, "\\u{:04x}", cp).unwrap();
-                    } else {
-                        let u = cp - 0x10000;
-                        let high = 0xD800 + (u >> 10);
-                        let low = 0xDC00 + (u & 0x3FF);
-                        write!(out, "\\u{:04x}\\u{:04x}", high, low).unwrap();
-                    }
+                    let u = cp - 0x10000;
+                    let high = 0xD800 + (u >> 10);
+                    let low = 0xDC00 + (u & 0x3FF);
+                    write!(out, "\\u{:04x}\\u{:04x}", high, low).unwrap();
                 }
             }
-            c => out.push(c),
         }
+        c => out.push(c),
     }
-    out.push('"');
 }
 
 enum DumpFrame<'a> {
@@ -1254,7 +1273,6 @@ impl From<bool> for PyValue {
 }
 
 impl From<&str> for PyValue {
-    #[inline(never)]
     fn from(s: &str) -> Self {
         PyValue::Str(s.to_string())
     }
