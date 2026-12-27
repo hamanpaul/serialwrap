@@ -700,3 +700,37 @@ fn p4_single_replacement_client_cannot_prove_old_client_survives() {
     let rows = [PyValue::Dict(sw_proto::pydict! {"client_id" => "new", "vtty" => "127.0.0.1:5020"})];
     assert!(!retained_clients(&rows, "old", "127.0.0.1:5020"), "P4 單一新 client 不能證明舊 client 還活著");
 }
+
+/// issue 393，O5：設定的 serial console 在成功與失敗時都能由公開清單辨識。
+#[test]
+fn o5_com0com_listing_exposes_transport_peer_and_open_failure() {
+    for native_tcp in [false, true] {
+        let r = if native_tcp {
+            ServiceRig::with_native_tcp_console_and_serial_console("COM22", "COM23", false)
+        } else { ServiceRig::with_fake_tcp_console_and_serial_console("COM22", "COM23") };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let listing = r.call("session.console_list", r#"{"selector":"COM0"}"#);
+            if let Some(PyValue::Dict(serial)) = listing.get("serial_console") {
+                assert_eq!(text(serial, "transport"), "com0com");
+                assert_eq!(text(serial, "console_port"), "COM22");
+                assert_eq!(text(serial, "peer_port"), "COM23");
+                if native_tcp {
+                    assert!(!text(serial, "error").is_empty(), "O5：開不起來須有原因");
+                } else {
+                    let rows = listing.get("consoles").and_then(PyValue::as_array).unwrap();
+                    if !rows.iter().any(|row| matches!(row, PyValue::Dict(v) if text(v, "transport") == "com0com" && text(v, "peer_port") == "COM23")) {
+                        assert!(Instant::now() < deadline, "O5：console 列未標示 com0com 與 peer");
+                        std::thread::yield_now(); continue;
+                    }
+                }
+                let sessions = r.call("session.list", "{}");
+                let rows = sessions.get("sessions").and_then(PyValue::as_array).unwrap();
+                assert!(rows.iter().any(|row| matches!(row, PyValue::Dict(v) if v.get("serial_console") == Some(&PyValue::Dict(serial.clone())))), "O5：session list 同步診斷");
+                break;
+            }
+            assert!(Instant::now() < deadline, "O5：console-list 未提供 serial_console 診斷");
+            std::thread::yield_now();
+        }
+    }
+}
