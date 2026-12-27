@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/cli_schema.json",
   "title": "serialwrap CLI contract",
-  "x-catalog-revision": 13,
+  "x-catalog-revision": 14,
   "x-prog": "serialwrap",
   "x-conventions": {
     "params_source": "rpc.params 的值為來源：字串為該子命令 argparse namespace 的 dest，送出 args.<dest> 原值；\"selector|com\" 表示 args.selector or args.com（盤點 01 §6.6 stream tail、§6.7 log tail-raw／tail-text）；{\"$document\": \"file\"} 表示 --file 讀入的整份 JSON 物件即為 RPC params（event add）。",
@@ -3452,5 +3452,55 @@
     "isolation": "所有 SERIALWRAP_* 繼承值清除，目錄及設定只取 share-root 下的固定位置；--socket／--lock／--profile-dir 在此模式不可覆寫",
     "compatibility": "無 --share-device 的一般 daemon 與 Python 0.4.x、cli_help golden 維持原行為",
     "status": "W2 已實作；share／connect supervisor 尚未實作"
+  },
+  "x-rust-share-helper": {
+    "binary": "serialwrap-share",
+    "argv": [],
+    "control": "supervisor 私有 stdin/stdout NDJSON；EOF／錯誤先撤銷並關閉通道；不讀全域設定、不寫 state/WAL/log",
+    "setup": {
+      "required": [
+        "endpoint",
+        "com",
+        "session_id",
+        "profile"
+      ],
+      "endpoint": "已綁定的 tcp://127.0.0.1:<port>，只連一次、永不 fallback",
+      "com": "COM1..COM65535 裸名且大小寫精確",
+      "profile": "是否由 supervisor 明確提供 profile；不得由 READY 推導"
+    },
+    "ready": [
+      "endpoint",
+      "fingerprint",
+      "share_id",
+      "probe"
+    ],
+    "publish": {
+      "input": [
+        "op=publish",
+        "host",
+        "expires_at"
+      ],
+      "precondition": "先從 provider 公開路徑驗過本代一次性 probe；只允許合法 quick hostname",
+      "output": [
+        "ok",
+        "code"
+      ]
+    },
+    "revoke": {
+      "input": [
+        "op=revoke"
+      ],
+      "output": [
+        "ok"
+      ],
+      "order": "先關閉 admission、清秘密並關閉舊 stream，再回覆"
+    },
+    "secret_transport": "只有主動交付的連線碼與 supervisor 私有 pipe 可含秘密；不得 argv／檔案／診斷輸出",
+    "errors": [
+      "SHARE_INVITE_INVALID",
+      "SHARE_FORBIDDEN",
+      "SHARE_DAEMON_DOWN",
+      "SHARE_OUTCOME_UNKNOWN"
+    ]
   }
 }

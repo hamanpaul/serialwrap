@@ -10,9 +10,10 @@
 - ``sw-daemon``：只允許 ``sw-core``、``sw-proto``、``sw-pal``；
 - ``sw-cli``：只允許 ``sw-proto``、``sw-pal``（不得連結 ``sw-core``／``sw-daemon``）。
 - ``sw-com0com-helper``：只允許 ``sw-pal``；提權 helper 不得繞過 PAL 直接呼叫平台 API。
+- ``sw-share``：獨立 TLS／WebSocket helper，不依賴其他 workspace 成員；兩支主執行檔不得依賴它。
 
 另：``sw-pal`` 以外的 crate 不得直接依賴 ``libc``／``windows-sys``。
-六個必要成員缺一（名稱不符或未納入 workspace）為工具錯誤；未登錄於允許表的 workspace 成員視為違規。
+已登錄的必要成員缺一（名稱不符或未納入 workspace）為工具錯誤；未登錄於允許表的 workspace 成員視為違規。
 違規列出 ``<crate> -> <dep>: <rule>``；乾淨 exit 0，違規 exit 1，工具錯誤 exit 2。
 """
 from __future__ import annotations
@@ -40,6 +41,7 @@ ALLOWED_WORKSPACE_DEPS: dict[str, frozenset[str]] = {
     DAEMON: frozenset({CORE, PROTO, PAL}),
     CLI: frozenset({PROTO, PAL}),
     COM0COM_HELPER: frozenset({PAL}),
+    "sw-share": frozenset(),  # issue 414：獨立 TLS／WebSocket helper，不連入主程式。
 }
 
 

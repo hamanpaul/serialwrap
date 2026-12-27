@@ -5,7 +5,8 @@ S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**尚
 | 範圍 | 狀態與界線 |
 |---|---|
 | W2：S1～S5 | 已實作 daemon 啟動限制、共用開埠守衛、排除規則、私有路徑、忙碌退避及 endpoint pipe；Rust 替身可驗證，原生 Windows／實機證據待補。 |
-| W1、W3、W4 | 契約定案、分享授權閘道、WSL bench 尚未實作；不能把本輪私有 RPC 當成公開入口。 |
+| W3：S7～S9、S12、S14 | 獨立 `serialwrap-share` helper 已實作內層 TLS 1.3、一次性 probe／invite、續連替換、撤權與嚴格方法投影；本機假 provider／daemon 可驗證。 |
+| W1、W4 | 原生可行性與 WSL bench 尚未整合；W3 wire 已登記，但仍無使用者分享入口。 |
 | W5、W6 | supervisor、限使用者 ACL、Job Object、固定 Telnet URL、bootstrap 與補清尚未實作。W2 要求呼叫者先建好私有根，拒絕其中的符號連結、reparse point 與檔案硬連結；ACL 與程序樹隔離仍由 W5／W6 提供。 |
 | W7：S6～S17 與發布門檻 | 尚未完成。其他 COM 零開埠、撤權後零派送、合法命令及本機 console 同步可見三者須同時有證據，才能宣告 issue 414 完成。 |
 
@@ -15,7 +16,7 @@ W2 的私有啟動介面為 `serialwrapd --share-device COM5 --share-root <既�
 
 daemon 自己持有 `127.0.0.1:0` 的 listener，綁定成功後僅透過私有 pipe 寫一行 `{"endpoint":"tcp://127.0.0.1:<實際非零埠>","generation":"<世代>"}`，再關閉該 pipe；不先探測空埠。每次開埠前重新比對同一個不可變 COM 與排除規則。已觀察到的裝置消失、USB 身分改變或排除查核失敗時撤銷這個 daemon 並停止，不把相同 COM 名稱的新裝置當成舊分享。忙碌退避從 100 ms 倍增到上限 2 秒，取消即停止；持有者未有可證關係時顯示「持有者未知」。
 
-Z3 要求 TLS／WebSocket 僅連入獨立 helper，兩支主執行檔體積增加合計不得超過 60 KB；本輪未加入 TLS／WebSocket 相依。Z4 要求測試只用本機假 provider，不出網、不啟動真正 cloudflared。契約的行為變更／覆蓋矩陣與 acceptance 凍結鎖留待整合階段統一登記，本輪不改動。
+Z3 要求 TLS／WebSocket 僅連入獨立 helper，兩支主執行檔體積增加合計不得超過 60 KB；TLS／WebSocket 相依只在 `sw-share` crate；主 CLI 與 daemon 不依賴 helper。Z4 要求測試只用本機假 provider，不出網、不啟動真正 cloudflared。契約的行為變更／覆蓋矩陣與 acceptance 凍結鎖留待整合階段統一登記，本輪不改動。
 
 ## 1. 結論與範圍切分
 
@@ -234,3 +235,19 @@ $ serialwrap --bench share-7k2m9h cmd status --cmd-id <上一步的命令ID>
 裝置來源觀察到選定裝置消失即撤銷世代。已見過但身分未知者不能在後來接受另一身分；首次嘗試後若仍無法核對原板，拒絕再次開埠並要求重開分享。
 忙碌退避同時觀察 daemon 停止與該次 attach 作業取消；release 後不再增加底層 open 嘗試。Windows 繼承回報 handle 必須具備 pipe 寫入權限，驗證在初掃前完成。
 上述自動化案例只使用本機替身。Windows 原生 pipe、com0com、ACL、Job Object 與完整 Z2 發布證據仍為 **BLOCKED-OWNER**，交叉編譯不代表實跑。
+
+## W3 helper 介面與驗證界線
+
+`serialwrap-share` 不接受 argv。supervisor 透過私有 stdin pipe 傳一行設定：`endpoint`（W2 已持有的 `tcp://127.0.0.1:<port>`）、所選裸 `com`、該 daemon 的 `session_id`、明確的 `profile` 布林值。helper 只連一次，失敗即停用此 daemon 連線，永不 fallback 或重連到重用的埠。W5 必須以受限 ACL 的控制 pipe 持有 helper，監看 daemon 子程序並在其退出時撤權；本輪尚未整合 W5 程序監管。
+
+helper 綁定自己的 loopback port 0，透過私有 stdout pipe 回報 `endpoint`、`fingerprint`、`share_id` 與一次性 `probe`。provider 必須指向這個入口。client 在固定 `/v1/share` WebSocket binary stream 內建立 TLS 1.3，精確驗證 SHA-256 pin 與握手簽章，再送任何秘密。禁止 0-RTT、TLS session resumption 與 key log；每代重新產生憑證。WS 握手與認證期限為五秒、同時最多十六條連線，每秒最多接受三十二條，WS frame／message 上限 32768 bytes。
+
+從 provider 公開路徑完成 `probe` 才能透過控制 pipe 送 `{"op":"publish","host":"<合法 quick hostname>","expires_at":<UTC 顯示值>}`。這一步只允許一次，回傳 `sw1:` 連線碼；五分鐘期限從這一步的單調時鐘起算，UTC 值不參與授權。W5 負責實際公布及 UTC 顯示。probe 只驗本代目標狀態，不能取得 session／命令操作權。client 在已驗證的內層 TLS 上先送自己以 OS CSPRNG 產生的 256 位元 `resume_secret` 及 invite；claim 回覆遺失仍可用該秘密 resume。resume 只保留最新通道，整代上限八小時。
+
+wire 定義在 `contracts/share_wire.schema.json`；request／reply 使用 TLS 內四位元組 big-endian 長度加 UTF-8 JSON，分別上限 8192／65536 bytes。型別解碼拒絕重複鍵、未知欄位、大小寫變體與非白名單方法。submit 僅接受所選 COM、單行命令（UTF-8 最多 4096 bytes）、合法 `agent:` source、`mode=line`、priority 10、timeout 1～60 秒；沒有 profile 或非 READY 不派送 submit。正常 CLI 的預設 line payload 可直接映射；completion regex、背景執行與其他擴充欄位不在 W3 白名單。閘道以已綁定 session id 重建新 daemon request；外部不能指定另一個 session 或 cmd_id。
+
+`session.list` 對外以所選 COM 作為 session_id，只回狀態、平台與 capabilities。`command.get` 只接受同代成功 submit 的 ticket；回傳正常 CLI 使用的狀態、錯誤與文字純量欄位，移除本機路徑和任意巢狀資料。output／stdout／stderr 各截至 16000 UTF-8 bytes 並以 `truncated:true` 明示。私有 daemon 回覆另設 1 MiB 上限，容許超過公開 frame 的輸出先投影；超過私有上限則關閉該連線，回 `ok:false`、`SHARE_FORBIDDEN` 與 `truncated:true`，不捏造成功或命令結果。最多保留 4096 個 ticket，滿額後拒絕新 submit。submit 送達後若無法取得 ticket，回 `SHARE_OUTCOME_UNKNOWN`，不重送。錯誤細節不透出 daemon 回覆；未認證者統一收到 `SHARE_INVITE_INVALID`。
+
+控制 pipe 的 `{"op":"revoke"}`、EOF、解碼或傳輸錯誤都會先撤權並關閉通道；revoke 成功回覆只表示 helper 已撤權，不代表 W2 daemon 已退出。撤權與每次派送共用同一鎖；已派送的板端副作用不能撤回。helper 不寫日誌、WAL、狀態檔或子程序 argv；秘密只在記憶體、主動交付碼與私有控制 pipe 出現。本機假 provider 同時終止外層 WSS 與 WebSocket，檢查解除 masking 後的 binary payload 仍不含秘密。假 daemon 的 marker 同時出現在 command.get 與本機假 console RX，僅證明 W3 轉送邊界；真實 daemon／Telnet 留待 W5。內層 TLS 由本機假 provider 轉送的測試驗證，不啟動 cloudflared、不連公網。
+
+上述證據僅涵蓋 W3 元件。W4 自動重連／bench、W5 固定 Telnet URL 與板端 marker 同步、Windows 原生 ACL／程序監管與 A1～A9 完整發布驗收仍未交付，相關實機項維持 **BLOCKED-OWNER**。
