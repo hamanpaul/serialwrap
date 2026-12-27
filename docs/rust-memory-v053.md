@@ -1,8 +1,98 @@
-# 0.5.3 daemon 匿名記憶體來源
+# 0.5.3 daemon 記憶體收尾
+
+本次從 `feature/v053-mem-3` 的 `0aaec9db7` 接續；保留中斷前的修正與證據，不重做候選篩選。產品配置提交為 `5ff002e32`。下方為目前定案與本次驗證；舊候選四輪表全部移至附錄，其未完成狀態只描述當時情況。
+
+## 配置器定案與歸還時機
+
+Linux glibc daemon 在建立工作執行緒前設定 `M_ARENA_MAX=2`、`M_MMAP_THRESHOLD=16*1024`、`M_TRIM_THRESHOLD=32*1024`、`M_TOP_PAD=4*1024`。CLI、Windows 與其他 libc 不套用。沿用 glibc，不改 stack、佇列容量、期限或對外行為。
+
+理由是原本 trim／pad＝0 會使短命令反覆縮放主 heap；提高 trim threshold 並保留 4 KiB pad，讓小配置在命令間重用頂端頁。16 KiB mmap 分界減少中型暫存卡在 arena 中段；分界只影響配置器選擇，有適合的既有 arena 空洞時仍可重用，不保證所有大配置都使用 mmap。前次隔離單輪篩選的匿名五項為 696／1,412／2,864／4,676／2,744 KiB，全部低於門檻，依接續裁決直接採用，不再篩選其他組合。
+
+顯式 `malloc_trim` 保留原有 spool writer 佇列清空整理點與 capture 結案請求，整理間隔仍為一秒，不新增執行緒或週期性閒置喚醒。正常 `free` 仍可能自動整理頂端頁或釋放 mmap，不能宣稱尖峰期間絕不向 OS 歸還頁面。
+
+N11 的紅燈已在 `0aaec9db7` 提交：主執行緒 helper 完成 32 輪小配置後保留 0 bytes 而失敗；本次相同回歸保留 4,096 bytes，維持至少一頁、至多 64 KiB 斷言。碎片回歸保持 1 MiB 暫存與 16 份 4 KiB 釘住頁，將每份 64 KiB 拆成八份 8 KiB，均小於新 mmap 分界；新增釋放後仍須留下至少 960 KiB 的斷言，以免改成直接 munmap 而漏測 writer。實測匿名頁 356→1,444→1,444→484 KiB（配置前／峰值／釋放後／結案後）；五支配置器回歸全數通過。
+
+## 審查意見與 N7～N13
+
+| 項目 | 處理與證據 |
+|---|---|
+| V053-38c965c-1（High） | already fixed `f1472dcb5`：成功封口後先同步本批全域終態，再移動索引；`e3f6020e1` 屏障回歸在舊產品淘汰錯的 C，修正後淘汰 A |
+| V053-38c965c-2（Medium） | already fixed `f1472dcb5`：reader 尚未靜止或 RX 水位未追平時立即保留 pending 返回；舊產品被其他 session 的全域鎖卡住，修正後回歸通過 |
+| V053-38c965c-3（Medium） | already fixed `e3f6020e1`：測試登錄正式 RX 清單，先確認 active-marker 收到，再驗終態 late 不改內容、cursor、淘汰數與 last_seq；刪除產品終態防線時轉紅 |
+| V053-38c965c-4（Medium） | already fixed `e3f6020e1`：假 daemon 執行正式 profile.main，發布前不能 stop、成品出現後才 stop；永不發布時 TimeoutError 並回收程序；移除等待時兩支回歸轉紅 |
+| N7 | 固定屏障驗證搬移期間下一筆 RX 可發布、既有 cursor 可讀；ChunkStore 鎖保護搬移，少於四分之一或 64 KiB 的空槽不搬移 |
+| N8 | writer 回鎖同時檢查 jobs、closed、heap_release_pending；屏障讓結案落在整理完成與回鎖之間，確認原 writer 完成兩次整理後退出 |
+| N9 | 兩次整理時刻由 writer 記錄，間隔斷言至少一秒；不依觀測執行緒的喚醒時間 |
+| N10 | 本次專屬暫存檔關檔後改名；profile.main 等成品再停 daemon，逾時明確失敗 |
+| N11 | `5ff002e32` 採固定 16／32／4 KiB 配置，沿用既有歸還事件；主 heap 重用與碎片回歸通過 |
+| N12 | 本次單輪 memory／command 及大輸出片段的數字見下節；原 judge 判定原樣保留，正式數字由編排者在安靜主機統一量測 |
+| N13 | 1 READY 的 16 KiB 容差照實比較；RSS 超額交由瘦身線，正式低負載量測與 RSS 不列本線未完成項目 |
+
+不成立主張：無。SPEC-GAPS：無新增；本線未處理其他分支的 graceful_stop 等項目。實機與擁有者驗收維持 BLOCKED-OWNER，未以假板結果替代。
+
+## 本次單次參考值
+
+每個情境每側一次，完整參數，沒有多輪、額外整輪暖機或 rx／rpc 組量測；大輸出只重用既有 rx_full 的命令片段與全部工作量／WAL／完成驗證。23 個 worker 與三筆大輸出輔助樣本皆無執行或 cleanup 錯誤、無殘留程序。原 judge 保留 memory 13 列、command 4 列 INSUFFICIENT（每側僅一輪）；以下只是參考數字，不是正式 PASS。
+
+| 匿名記憶體（KiB） | v052 本次單筆 | 定案版本本次單筆 | 門檻 | 單筆對門檻 |
+|---|---:|---:|---:|---|
+| 0 READY | 992 | 684 | 830 | 低於 |
+| 1 READY | 2,596 | 1,312 | 1,560（N13 容差 16） | 低於 |
+| 4 READY | 7,612 | 2,576 | 3,150 | 低於 |
+| 8 READY | 14,204 | 4,132 | 4,950 | 低於 |
+| capture5 | 31,592 | 4,172 | 2,970 | 超出 1,202 |
+
+另有 cmd1000 匿名 2,624 KiB、restart RSS peak 9,116 KiB。RSS 的 0／1／4／8 READY、capture5 分別為 7,456／8,852／10,176／11,732／11,904 KiB；依 N13 由瘦身線處理，不列本線未完成項目。
+
+| CPU 指標 | 同程式 unset | 定案版本 | v052 | 定案／unset | 定案／v052 |
+|---|---:|---:|---:|---:|---:|
+| 大輸出 ms／MB | 84.340005 | 88.494031 | 131.713777 | 1.0493 | 0.6719 |
+| 16 KiB 命令 ms | 9.041012 | 14.726096 | 7.777455 | 1.6288 | 1.8934 |
+
+命令總時間 p50 為 56.893610 ms（unset 56.894300、v052 57.402656），console echo 為 0.648805 ms（unset 0.637281、v052 0.673878）。大輸出本次 load1 約 9.1～10.4，保留主機負載與逐筆數據，不將單筆或噪音結果當成穩定效能結論。
+
+**本次未證實 N12。** capture5 與 16 KiB 命令的單筆參考均超出規則中的界線，與前次含 preload 的單輪篩選不能視為同一份驗收。沒有宣稱匿名五項或 CPU 全部通過；依接續指令直接採定案值、不再篩選或追加量測，這些差異交由編排者正式低負載量測核對，該量測不列本線 REMAINING。
+
+本次候選入口是 `target/d5-close-resume/bins/`，v052 是指定 `bench-bins/v052`；同程式 unset 沿用中斷前保留的 `target/v053-mem-round4/mmap16/bins/unset/`，與本次產品同樣保留 arena＝2、mmap＝16 KiB，僅不設 trim／pad，沒有用舊 mmap 分界比較 N12。前次審查起點的修正前執行檔仍保留於 `target/v053-mem-round4/bins/start/`（38c965c4b），不覆蓋為本次候選。
+
+| 入口 | daemon SHA-256 | CLI SHA-256 |
+|---|---|---|
+| 定案產品 `5ff002e32` | `b30a8ebfa83726c390294503c8acb27240cd3360f5949e84a5b48461a1c147f4` | `fd045b462c43784cf10cdb45b0e011f4dbfe69041e0b947a433bc12f477af095` |
+| 同程式 unset trim／pad | `cf89869a50dcde539578768428fbed9f4ecb1bf74c18abd87aad6b8eae036977` | 同上 |
+| v052 | `aec89de8f9761565721e3e4479a340e99a01de8278a05b866bc1a214b2e7f798` | `f10bce552272b64212b83b22f1d245e8f56e2754d56c17d05f891b44c9ce04c0` |
+
+可隨提交取得的原始數據、原 judge 判定、重用腳本、前次紅燈與本次測試摘要收在 [收尾證據](rust-refactor/reviews/evidence/v053-memory-close.json)。完整本次 log 留在 `target/d5-close-resume/`；不依賴重開機前的 `/tmp` 內容。
+
+## 本次驗證與交付
+
+| 驗證 | 實際結果 |
+|---|---|
+| sw-pal 整包，test-fakes | 712 passed、0 failed、45 ignored |
+| sw-core 整包，test-fakes | 3,677 passed、0 failed、1 ignored |
+| sw-daemon 整包，test-fakes | 954 passed、2 failed、10 ignored |
+| 三 crate 合計 | 5,343 passed、2 failed、56 ignored，cargo rc=101 |
+| Windows workspace（含 tests），無／有 test-fakes | 兩者 rc=0 |
+| cfg boundary | rc=0 |
+| tools.contracts check | ok=true，findings=[]，rc=0 |
+| regen_lock --check | 兩項 OK，rc=0；沒有修改鎖檔 |
+| policy_check | 25 pass、0 fail、2 warn（R-19、R-22），rc=0 |
+| Python 探針與 changelog fragments | 6 passed，rc=0；保留 conftest 隔離與 live guard |
+| 配置器 focused 回歸 | 5 passed，rc=0 |
+| Release build | rc=0 |
+
+兩個失敗 ID 為 `default_cli_update_scope_cannot_bypass_foreign_daemon`（缺 `SW_TEST_SERIALWRAP_NO_FAKES` 特製 CLI）與 `handoff_then_successor_never_double_held`（缺 feature CLI 的 release manifest），均在 `handoff_stop`，屬 brief 明列例外，原始 FAIL 與 rc=101 保留。前次 `baseline-handoff.log` 已在 38c965c4b 重現同樣的 24 passed／2 failed；38c965c4b 到本次起點 0aaec9db7 的兩份 fixture 原始碼完全無差異，且本次同樣未提供這兩份 fixture。前次 issue 312 的單次失敗本輪未出現，`issue311_window_regression` 整檔通過；不將它當成忽略新失敗的理由。
+
+既有碼待辦：上述兩個 handoff fixture 例外；前次 issue 312 的 SESSION_NOT_FOUND 競態證據保留於附錄與收尾證據，本線未改動。SPEC-GAPS：無新增；擁有者／硬體驗收仍是 BLOCKED-OWNER。
+
+依執行環境的明文限制，本次不執行 cargo test --workspace、全套 pytest、contract_blackbox、slice gate、Docker、Windows 程式或出口證據 driver。全部測試在前景等待結束，slot wrapper 取得名額後才套用沙箱；HOME、XDG、SERIALWRAP 目錄與服務管理工具皆隔離，僅使用自建 PTY 假板。
+
+## 附錄：歷史候選與中斷前證據
+
+以下完整保留早期來源分析及候選四輪表，供比較取樣入口。各節的候選、未完成狀態與未採用方案均屬歷史，不是目前產品配置或本次待辦；`/tmp` 路徑若未還原則沒有證據，不據文字重建。
 
 本輪起點為 `8af0f4fc3`，分支 `feature/v053-mem-3`。本文件記錄量測方法與結論。
 
-## 方法
+### 方法
 
 - 正式候選使用 release profile、glibc、預設 unwind，各自建置 daemon 與 CLI，避免 CLI 因 Cargo feature 合併而帶入 daemon 的 regex 引擎。保留修正前執行檔與 SHA-256。
 - `python3 -m scripts.rust.bench_v053 memory` 比較指定的 0.5.2 執行檔與候選；四輪 ABBA，參數維持完整設定。主機負載超限仍保留 INVALID，以 `bench-ref.py` 重算中位數作參考，不改 judge。
@@ -11,7 +101,7 @@
 - 呼叫點以 ELF 的載入基址換算虛擬位址，再由保留符號的執行檔批次 `addr2line -aifCe` 解析。不得直接以映射的檔案位移作程式位址。
 - 2 MiB 匿名可讀寫映射另列為 pthread stack 映射常駐頁，包含仍存活與 glibc 快取的 stack；不是宣稱最深使用量。沒有調整執行緒 stack 大小，亦沒有以虛擬預留量推算節省量。
 
-## 初次來源結論
+### 初次來源結論
 
 未插樁單次快照，單位 KiB，列總和等於 smaps 的 Anonymous：
 
@@ -41,7 +131,7 @@
 
 1 至 8 session 平均存活配置僅增加約 97 KiB/session；現階段不能用縮小邏輯佇列上限解釋或解決約 635 KiB/session 的匿名頁成長。優先驗證 glibc 可歸還頁，再決定是否有具數據支持且不影響 N3 的修改。
 
-## 四輪起點參考值
+### 四輪起點參考值
 
 正式 release、完整 memory 設定、每側四輪 ABBA，中位數如下，單位 KiB。13 列均為 INVALID，負載超過既有 4.0 上限；以下依指定的 `bench-ref.py` 計算，僅供參考，不是正式 PASS。0.5.2 與起點使用相同量測台及假板。
 
@@ -57,7 +147,7 @@
 
 原始輸出為 `/tmp/sw.2s_vmpwq/before/memory/before.{json,md}`，另原樣保存在 `target/v053-mem-round1/before-memory/`；參考中位數為 `ref-before.txt`。這組樣本與夜間第十九批及前節單次來源快照不同，不能把差額全部視為程式變化。
 
-## glibc 歸還頁試驗
+### glibc 歸還頁試驗
 
 隔離 release 子行程另加一條探針執行緒；只在自己建立的 pid 收到 SIGUSR2 後呼叫一次 `malloc_trim(0)`。不是產品配置，也不計為正式四輪數字。保留相同行程的歸還前後 smaps、malloc_info 與呼叫執行緒 CPU 時間：
 
@@ -70,7 +160,7 @@
 
 單靠歸還空頁仍未達到 4／8 READY 的匿名門檻。8 READY 試驗的 glibc `uordblks` 為 2,781,552 bytes、`fordblks` 為 7,544,464 bytes；配置器統計含 tcache 等配置器帳目，不能把 `fordblks` 直接當作可歸還的常駐頁。優先檢驗 arena 的分散配置，而非新增高頻 trim。
 
-## arena 上限候選與驗證限制
+### arena 上限候選與驗證限制
 
 依 arena 映射的實測增量，候選只在 `sw_pal::native_daemon()` 建立平台能力包時設定 glibc `M_ARENA_MAX=2`；CLI 不套用，Windows 與其他 libc 平台不呼叫。配置器仍為 glibc，沒有調整 stack、佇列容量、資料格式、期限，也沒有加入執行期間的 trim。此設定限制 arena 數量，不限制可配置的總 bytes；配置仍由既有 glibc／Rust 路徑負責。
 
@@ -89,11 +179,11 @@
 
 目前可確認的剩餘來源只有起點快照：8 READY 的 arena 4,344 KiB、pthread stack 常駐頁 1,592 KiB、其餘來源合計 888 KiB；不能據此宣稱候選已達標或已無法再減。原有有界佇列容量保持不變；受保護的 UART／WAL／console hub 檔案沒有修改。是否需要後續縮減，須先補候選量測。stack 常駐頁不是最深 stack 使用量，未據此縮小 stack。
 
-## 原始資料
+### 原始資料
 
 本 worktree 的 `target/v053-mem-round1/` 保留 `before-bin/`、`before-sha256.txt`、建置紀錄、`profile-<session數>-False.{smaps,maps,status,rollup.json}`、`profile-<session數>-True.heap`、`heap-symbols.json`、`sources-smaps.json`、`sources-heap.json`。量測輔助原始碼同放此目錄：`heap_probe.c`、`profile.py`、`classify_heap.py`。每份 heap dump 的 `missed=0`；此追蹤僅涵蓋攔截的配置 API，並非完整的 allocator 內部帳本。
 
-## 第 2 輪：探針位址重用修正
+### 第 2 輪：探針位址重用修正
 
 前輪 heap 表撤回作為定量結論的依據：舊 `realloc` 在 glibc 返回後才分別刪舊、登記新位址，另一條執行緒能先重用並登記舊位址，隨後被錯刪；`missed=0` 不能排除此情況。smaps 與未插樁 benchmark 不依賴探針，原始數字仍保留。
 
@@ -101,7 +191,7 @@
 
 `tests/test_v053_heap_probe.py::test_realloc_address_reuse_is_atomic` 以假配置器固定安排 A 搬移後、B 重用舊位址的順序。舊探針穩定得到「重用配置 0 bytes、搬移配置 44 bytes、missed=0」而轉紅；修正後為 22／44 bytes，另驗證失敗、原址與零長度 `realloc`，1 passed。與 fragment 測試合跑為 2 passed。紅綠紀錄保存在 `target/v053-mem-round2/probe-{red,green}.log`。既有前輪探針與 dump 原樣保留，不覆寫基準。
 
-## 第 2 輪：arena 頂端空頁候選
+### 第 2 輪：arena 頂端空頁候選
 
 arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿名頁由 1,076／1,896／3,392／5,012 降至 776／1,368／2,808／4,480 KiB，呼叫執行緒 CPU 為 65～171 µs。這是獨立插樁子行程，並非產品增加 trim。另以 glibc 啟動參數 `trim_threshold=0:top_pad=0` 驗證自動歸還策略，未插樁單次匿名頁為 712／1,560／2,928／4,764 KiB；capture5 仍為 3,776 KiB。原始資料分別在 `target/v053-mem-round2/trim-*` 與 `auto-trim-profile/`，不能拿這些單次試驗當四輪驗收。
 
@@ -109,7 +199,7 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 
 新增 `daemon_releases_top_pages_after_temporary_allocations`：全新子行程先建立平台能力包，以固定容量的索引保留 16 份各 64 KiB 暫存配置、逐位元組驗證，確認至少觸及 960 KiB 匿名頁，再逆序釋放。smaps 統計使用 stack buffer，避免統計自己的小配置卡住頂端；斷言釋放後最多比配置前多 64 KiB。原產品為 312 → 1,336 → 440 KiB，留下 128 KiB 而轉紅；候選為 312 → 1,336 → 312 KiB，留下 0 KiB 而轉綠，與 arena 容量測試合計 2 passed。紀錄為 `trim-red.log`、`trim-green.log`。這是空頁回歸證據，不代替整包測試與四組 benchmark。
 
-## 第 2 輪：capture 結案索引
+### 第 2 輪：capture 結案索引
 
 修正探針的 capture5 呼叫堆疊顯示，`ChunkStore::push` 的五份索引配置合計 327,680 bytes；不是尚未落地的 50 MB 輸出內容。環形淘汰先加入再移除最舊段，因此成長後的 `VecDeque` 會保留空槽。
 
@@ -117,7 +207,7 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 
 收縮先以 `try_reserve_exact` 取得完整的新索引；失敗立即保留舊索引，不搬移資料，也不讓命令／RX 走配置失敗路徑。額外單元測試注入預留失敗，確認跨越環形尾端的槽位、內容與容量原樣保留，1 passed。寫入執行緒與收縮共用原有索引 mutex，搬移不丟失檔案參考。未更改邏輯容量、段邊界或丟棄規則；匿名頁實際改善量仍須由後續 release 量測判定。原始紀錄為 `index-red.log`、`index-focused-final.log`、`index-oom-lib.log`。
 
-## 第 2 輪：結案後歸還碎片空頁
+### 第 2 輪：結案後歸還碎片空頁
 
 9eec96f2d 的 capture5 單行程診斷中，在 capture 結案後再呼叫一次 `malloc_trim(0)`，匿名頁由 3,728 降至 2,732 KiB，呼叫執行緒 CPU 為 244 µs。這 996 KiB 可歸還空頁不能列成受保護 UART／console 檔案的不可縮減存活配置。原始資料為 `target/v053-mem-round2/capture-trim-final/`；不是正式量測。
 
@@ -125,11 +215,11 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 
 產品在原有 capture 結案收縮索引之後，解除索引鎖，再以原有佇列鎖設一個請求旗標。只喚醒已有的 spool writer，不新增工作、不占資料佇列、不建立執行緒。writer 先處理原有工作，佇列清空後沿用一秒最短間隔整理；整理前先清旗標，期間抵達的新請求留到下次。writer 已停止時不做此 best-effort 回收。沒有調整期限、stack、落地檔格式或失敗／丟棄規則。
 
-## 第 2 輪：最終候選比較與驗證結論
+### 第 2 輪：最終候選比較與驗證結論
 
 本節更新前文第 1 輪「未派工／未量測」及中間候選的狀態，歷史資料原樣保留。產品候選為 `ca4778a92`，修正前為 `8af0f4fc3`。arena 上限單獨候選 `a752d4c45` 的四組資料在 `comparison/`，頂端空頁候選 `9eec96f2d` 在 `final-comparison/`；最終四組資料為 `compact-comparison/`，以下相對路徑均位於 `target/v053-mem-round2/`。沒有修改 judge 或把 INVALID／INSUFFICIENT 改成 PASS。
 
-### 執行檔與取樣
+#### 執行檔與取樣
 
 | 角色 | commit | daemon SHA-256 | CLI SHA-256 |
 |---|---|---|---|
@@ -140,7 +230,7 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 
 每側四輪 ABBA，完整量測參數，使用相同隔離環境與 PTY 假板，release 建置與正式量測均經指定 heavy-slot。`compact-comparison/<group>/<group>.json` 保留四輪原始值、二進位雜湊、時間及負載。工具預設 `base_label=0.5.2`，但此組以 `--base-sha256` 指定的是實際起點 `8af0f4fc3`；真正的 0.5.2 比較是前文與 `target/v053-mem-round1/before-memory/`。
 
-### memory
+#### memory
 
 | metric | 修正前 | 最終候選 | 候選／修正前 | 原始判定 |
 |---|---:|---:|---:|---|
@@ -158,7 +248,7 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 | `memory.anon_kb.capture5` | 6,622.000 | 2,624.000 | 0.3963 | INVALID |
 | `memory.rss_kb.restart_peak` | 9,828.000 | 8,882.000 | 0.9037 | INVALID |
 
-### rx
+#### rx
 
 | metric | 修正前 | 最終候選 | 候選／修正前 | 原始判定 |
 |---|---:|---:|---:|---|
@@ -167,7 +257,7 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 | `guard.rx_fullspeed_cpu_ms_per_mb` | 82.429 | 80.828 | 0.9806 | INVALID |
 | `guard.cmd_bigout_cpu_ms_per_mb` | 107.191 | 117.768 | 1.0987 | INVALID |
 
-### command
+#### command
 
 | metric | 修正前 | 最終候選 | 候選／修正前 | 原始判定 |
 |---|---:|---:|---:|---|
@@ -176,7 +266,7 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 | `guard.cmd16k_cpu_ms` | 7.108 | 8.983 | 1.2638 | INVALID |
 | `guard.console_echo_ms` | 0.661 | 0.663 | 1.0031 | INVALID |
 
-### rpc
+#### rpc
 
 | metric | 修正前 | 最終候選 | 候選／修正前 | 原始判定 |
 |---|---:|---:|---:|---|
@@ -189,7 +279,7 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 
 原始判定計數：{"INVALID": 27}。RSS／匿名頁為 KiB；RX CPU 為 ms/MB；命令與 RPC 為 ms，ping 為 µs。以下以 brief 允許的四輪中位數作參考，不另行宣告正式 PASS。
 
-### 匿名與 RSS 門檻
+#### 匿名與 RSS 門檻
 
 | 情境 | 候選匿名 KiB | 匿名門檻 | 候選減門檻 KiB | 候選 RSS KiB | RSS 門檻 |
 |---|---:|---:|---:|---:|---:|
@@ -202,7 +292,7 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 
 N4 四項參考比值：全速 RX 0.9806、大輸出 CPU 1.0987、console 回顯 1.0031、命令總時間 0.9999；各項門檻為 1.05。工具額外的 16 KiB 命令 CPU 比值為 1.2638（工具門檻 1.1）。原始 INVALID 與數值超標須分開記錄。
 
-### 修正探針重新取得的起點來源
+#### 修正探針重新取得的起點來源
 
 以下為修正過位址重用競態的探針與另行未插樁 smaps；取代初次 heap 表作為定量依據。起點仍使用保留的 `8af0f4fc3` release 執行檔，沒有重建或覆寫。兩組獨立行程不能以差值推估碎片。
 
@@ -228,7 +318,7 @@ N4 四項參考比值：全速 RX 0.9806、大輸出 CPU 1.0987、console 回顯
 
 這組 1 至 8 READY 的 smaps 增量約 629 KiB/session，其中其他 arena 約 446 KiB、stack 常駐頁約 171 KiB、主 heap 約 12 KiB。存活配置約增加 97 KiB/session；arena 剩餘包含 metadata、tcache、混用頁與空頁，未以不同取樣相減硬分攤。原始檔在 `target/v053-mem-round2/before-profile/`。
 
-### 最終候選來源表
+#### 最終候選來源表
 
 未插樁單次 smaps，單位 KiB，同列可加總。這是獨立來源取樣，不取代四輪 benchmark。2 MiB pthread 映射常駐頁包含仍存活與 glibc 快取的 stack，不是最深 stack 使用量；本輪未縮 stack。
 
@@ -259,14 +349,14 @@ capture 的原粗分類 `rx_window` 包含經 RX 終態路徑呼叫的索引配�
 
 所有 heap dump 的 `missed=0` 僅表示追蹤表未溢位，不代表涵蓋 pthread stack、libc 私有 API 等未攔截配置。
 
-### 驗證
+#### 驗證
 
 `sw-pal`、`sw-core`、`sw-daemon` 整包以 `--features test-fakes --no-fail-fast` 執行，合計 {"passed": 5257, "failed": 2, "ignored": 54}；實際失敗 id 為 `default_cli_update_scope_cannot_bypass_foreign_daemon`、`handoff_then_successor_never_double_held`。原始紀錄 `crates-compact.log`，摘要 `crates-compact-summary.json`。
 
 Windows workspace `--tests` 交叉編譯與整包 gate 的原始結果為 `gates-compact.json`：`{   "cli_build": 0,   "crates": 101,   "windows_plain": 0,   "windows_fakes": 0 }`。
 
 
-### 未採用的配置器試驗
+#### 未採用的配置器試驗
 
 原始結果位於 `mmap-trial-1048576/`、`mmap-trial-4194304/` 及 `mmap-trial.log`。試驗只在獨立子行程以 LD_PRELOAD 包裝 `mallopt`，實際底層執行檔為保留的 `9eec96f2d`，沒有改動產品或替換 glibc；wrapper 與底層二進位雜湊分開保留。
 
@@ -276,7 +366,7 @@ Windows workspace `--tests` 交叉編譯與整包 gate 的原始結果為 `gates
 
 本輪程式與測試提交範圍為 `a752d4c45..ca4778a92`；性能基準保留分支起點 `8af0f4fc3`，兩者用途不同。N3 的容量、背壓、丟棄、chunk／cursor 與 quiet deadline 斷言未放寬；索引預留失敗仍保留全部舊槽。N6 未觸發 stack 尺寸調整。未修改 N5 三檔、契約／比較器／judge、驗收案例或凍結鎖。
 
-### 剩餘來源、限制與未採用試驗
+#### 剩餘來源、限制與未採用試驗
 
 最終四輪匿名參考值只有 1 READY 未達：1,562 − 1,560 = 2 KiB。0／4／8 READY 與 capture5 分別為 702／2,850／4,728／2,624 KiB，低於 830／3,150／4,950／2,970 KiB。N4 大輸出 CPU 仍為 1.0987 > 1.05；16 KiB 命令 CPU 的工具額外守門也為 1.2638 > 1.1。以上保留原始 INVALID，並不改成 PASS。
 
@@ -304,7 +394,7 @@ Windows workspace `--tests` 交叉編譯與整包 gate 的原始結果為 `gates
 
 原始資料分別為 `arena-one-trial/`、`reuse-trial-1048576/`、`reuse-trial-4194304/`；capture 單次來源快照不是四輪驗收。三種配置均未提供同時滿足匿名與 CPU 門檻的證據，因此不採用。
 
-### 審查處理與驗證邊界
+#### 審查處理與驗證邊界
 
 - `V053-a752d4c-2`：fixed `e2c2b2baf`。探針的配置器呼叫、表格更新與 dump 在同一鎖內，固定順序位址重用回歸已確認紅轉綠；以修正探針重新取得起點及候選來源。
 - `V053-a752d4c-1`：本次文件提交補齊候選 release、兩側雜湊、四組完整原始資料、四輪表與整包結果；「缺少數據」已處理，數據顯示整體驗收仍未達成。不得將補齊證據寫成效能已通過。
@@ -317,14 +407,14 @@ Windows workspace `--tests` 交叉編譯與整包 gate 的原始結果為 `gates
 
 配置器三支測試、capture／parity 34 支、索引配置失敗保留原資料的單元測試、spool 覆蓋與 Python 探針／marker／fragment 均有各自原始紀錄。Rust 記憶體回歸使用自己子行程及暫存 spool，不需實機；未新增實機 regression case。Windows 證據僅為交叉編譯，沒有執行 Windows 程式、實體 UART、Docker、全套 pytest、workspace cargo test 或出口 driver。
 
-REMAINING:
+當時未完成項目（已由本文定案狀態取代）：
 
 - 1 READY 匿名參考中位數仍高 2 KiB；保留來源表，須再提出同時滿足 CPU 守門的方案。
 - N4 大輸出 CPU 參考比值 1.0987 高於 1.05；額外 16 KiB 命令 CPU 工具守門也超標。
 - 1／4／8 READY 的 RSS 仍超標 492／104／192 KiB。
 - 四組 27 列仍為 INVALID，未取得正式 PASS；不能以主機負載替代通過證據。
 
-## 第 3 輪：D5 封口、退出與取樣競態（N7～N10）
+### 第 3 輪：D5 封口、退出與取樣競態（N7～N10）
 
 本輪起點為 `b0e4c276a`，保留的 release 執行檔在 `target/v053-mem-round3/bins/start/`；不以舊輪的候選代替本輪起點。以下證據根目錄為 `target/v053-mem-round3/`。紅燈測試先提交於 `c6512f4c1`，產品修正為 `b5e9ea462`。
 
@@ -341,7 +431,7 @@ REMAINING:
 本輪 Windows 只做 `x86_64-pc-windows-gnu` workspace 交叉編譯，未執行 Windows 程式；不帶與帶 `--features test-fakes` 皆成功，分別記在 `windows.log`、`windows-fakes.log`。Python 探針與 fragment 選測以 `--noconftest` 執行，避免載入一般 pytest 的 production live guard；`python-final.log` 為 4 passed。這些測試只操作自己的子行程、暫存檔與 fake RX／PTY，不需要實機回歸 case。
 
 
-## 第 3 輪：配置器候選交錯量測（N11～N13）
+### 第 3 輪：配置器候選交錯量測（N11～N13）
 
 四個候選的 `M_TRIM_THRESHOLD`、`M_TOP_PAD` 同設 0／32／64／128 KiB；對照 `unset` 使用同一份 N7～N10 修後程式，只移除這兩個 `mallopt` 呼叫，`M_ARENA_MAX=2` 不變。`start` 則是修改前 `b0e4c276a` 另建並保留的 release，`v052` 是 brief 指定的正式版。以下皆為 daemon 的 SHA-256；CLI 雜湊與全部組態另保存在 `target/v053-mem-round3/binaries.json`。
 
@@ -370,7 +460,7 @@ N12 的大輸出另外重用既有 `rx_full` 函式的大輸出命令段，完�
 原始紀錄為 `core-daemon.log`。未改案例、斷言、judge 或跳過條件，沒有其他失敗。測試父行程另建立自己的 HOME、XDG 與 SERIALWRAP 沙箱，PATH 不含 production CLI／daemon 的安裝目錄；不探測或管理 production daemon。
 
 
-### 同設 trim threshold／top pad 的四輪結果
+#### 同設 trim threshold／top pad 的四輪結果
 
 240 個 command／memory worker 全部完成，資料與工作量驗證錯誤為 0；大輸出及 v052 的 16 KiB 補測共 32 份，也無錯誤或 cleanup 錯誤。主組記錄的 load 範圍為 5.17～43.69，原 judge 的每組 17 列、共五組 85 列均保留 **INVALID**；下列為四輪中位數參考值，並非正式 PASS。`ref-{k0,k32,k64,k128,start}.txt` 是 brief 指定的 `bench-ref.py` 對各組原始報告的輸出。
 
@@ -399,7 +489,7 @@ N12 的大輸出另外重用既有 `rx_full` 函式的大輸出命令段，完�
 本輪起點本身的 1／4／8 READY、capture5 匿名參考值已分別超出門檻 70／30／314／560 KiB，與背景舊批 1,562／2,850／4,728／2,624 KiB 的入口與結果不同；不以舊批數字代替本輪起點，也不據此略過未達門檻。此組 0／0 的 1 READY 高 52 KiB，超過 N13 的 16 KiB 容差；其他正值候選沒有同時滿足五項匿名門檻。RSS 仍由瘦身線處理，依 N13 不列本線 REMAINING。
 
 
-### 固定 top pad＝0 的四輪補測
+#### 固定 top pad＝0 的四輪補測
 
 `k32-pad0` 僅把 `M_TRIM_THRESHOLD` 改為 32 KiB，保留兩個 arena 與 `M_TOP_PAD=0`；daemon SHA-256 為 `dd5f60a1b0423b1d73afdfbaaa484b321b54d750e18f8a6bcc50914b7b7756bc`。基準重新取相同兩 arena、unset trim/pad 的四輪，不與前組數值混合。此組 80 個 worker 與 16 份大輸出／v052 補測全部完成，資料及 cleanup 錯誤為 0；證據在 `target/v053-mem-round3/pad0/`。
 
@@ -411,7 +501,7 @@ N12 的大輸出另外重用既有 `rx_full` 函式的大輸出命令段，完�
 大輸出 CPU 為 94.706877 ms／MB，比同組 unset 為 1.0734、比 v052 為 0.8212；16 KiB 命令為 8.965614 ms，比 unset 為 1.2222、比 v052 為 0.9498。兩項均符合 v052 CPU 退路，但五項匿名門檻仍未同時達成；1 READY 高 32 KiB，仍超過 N13 容差。此組資料保持原 judge 的 INVALID。
 
 
-### 單 arena 的四輪補測與未採用決定
+#### 單 arena 的四輪補測與未採用決定
 
 單 arena 試驗只將 `M_ARENA_MAX` 改為 1，其餘程式與兩 arena 的 `k32-pad0` 相同；對照也重新建置為一個 arena、不設 trim／pad。`a1-unset`、`a1-k32-pad0` 的 daemon SHA-256 分別為 `76ab6142dc05da756db3ae460ffdd4768c01118f925dfa2119f16c3b37ee4f57`、`32dc7b01a7f96bfec65f5cbcf80bfd738ff8e70f5523acd7f60639fd25ae34b4`。仍只跑 command／memory，各四輪反轉交錯，完整參數及驗證不變，80 個 worker、16 份輔助資料均無錯誤；未增加 rx／rpc 組。原始資料位於 `target/v053-mem-round3/arena1/`。
 
@@ -426,7 +516,7 @@ N12 的大輸出另外重用既有 `rx_full` 函式的大輸出命令段，完�
 
 **配置器決定：保留原有兩 arena、trim＝0、pad＝0；未把任何試驗組態寫入產品。** 四個指定值及兩個補測都沒有提供五項匿名門檻與 CPU 同時達成的證據，不能挑一個正值後宣告 N11／N12 完成。現行 0／0 的五項匿名參考值為 702／1,612／3,218／5,288／3,484 KiB，只有 0 READY 達標；1 READY 高 52 KiB，超過 N13 的 16 KiB 容差。其兩項 CPU 低於 v052，但 16 KiB 命令仍為 unset 的 1.3116 倍。N11 所要求的執行中保留少量頁及 N12 的完整數字驗收仍未完成。沒有新增歸還點、執行緒或閒置喚醒，沒有用未測的配置取代候選。
 
-### 可隨提交取得的原始證據
+#### 可隨提交取得的原始證據
 
 [第 3 輪原始資料](rust-refactor/reviews/evidence/v053-memory-round3.json) 隨本次提交保留三階段全部逐輪數字、load、錯誤、工作量驗證 extras、輔助 CPU 資料、兩側 binary 雜湊、完整參數、原 metrics 身分及 judge 結果計數，亦包含實際建置／收集腳本與抽出的原大輸出函式。依 policy R-21，檔內收集腳本的本機 home 路徑前綴以 `${HOME}` 代換，數字、雜湊、參數與判定不變；原始腳本仍保留在本工作樹證據目錄。此檔與前述各 `target/` 紀錄互補；`target/` 不會跟隨 Git 提交，不能單靠它作送審的原始數據入口。起點執行檔與全部候選保留在本工作樹的證據目錄，未刪除或覆寫正式版。
 
@@ -435,7 +525,7 @@ N7～N10 的四項 Medium 均 fixed `b5e9ea462`，其紅燈回歸先於產品提
 不成立主張：無。SPEC-GAPS：無新增契約缺口或範圍外實作；擁有者／硬體項目維持 BLOCKED-OWNER。既有碼待辦只有本輪整包實際遇到的兩個 `handoff_stop` 特製 CLI fixture 缺項，依 brief 明列例外保留失敗；舊輪記錄的 issue 312 本輪未重現，未擴成修復工作。
 
 
-### 本輪最終驗證與交付邊界
+#### 本輪最終驗證與交付邊界
 
 整包均使用 `--features test-fakes --no-fail-fast`、指定的 CARGO_TARGET_DIR、heavy-slot 與 nice，沒有執行 workspace 全測。最終產品與先前 core／daemon 整包時相同，配置器試驗後已還原。
 
@@ -459,7 +549,100 @@ N7～N10 的四項 Medium 均 fixed `b5e9ea462`，其紅燈回歸先於產品提
 
 本輪 N7～N10 已完成；N11～N12 的實測沒有支持可採用的配置器變更，因此產品仍保留原設定。依 N13，RSS 及編排者之後的正式低負載量測不列為本線未完成項。
 
-REMAINING:
+當時未完成項目（已由本文定案狀態取代）：
 
 - N11：尚未取得可採用的正值配置，使執行中保留少量頁、安靜時歸還，同時維持所需匿名門檻；指定四值與兩個補測的完整數據已交付，沒有以未測組態替代成品。
 - N12：現行配置的 1／4／8 READY、capture5 匿名參考中位數仍分別高 52／68／338／514 KiB。16 KiB 命令 CPU 為同程式 unset 的 1.3116 倍；兩項 CPU 雖均低於 v052，匿名門檻尚未同時達成，不能宣告整體完成。
+
+### 第 4 輪：增量審查回歸（起點 38c965c4b）
+
+本輪保留前輪全部數據與 INVALID 判定；只處理本工作線的四個 High／Medium finding。`e3f6020e1` 先提交回歸測試，原始紀錄在 `target/v053-mem-round4/`。
+
+| finding | 回歸與修正 |
+|---|---|
+| V053-38c965c-1（N7） | 用固定屏障停住 B 的索引搬移，再由另一個 session 登錄第 65 份 capture。修正前錯淘汰 C，應淘汰 A；`n7-red.log`。成功封口後，現在先同步這一批的全域終態，再搬移索引 |
+| V053-38c965c-2（N7） | 固定其他 session 持有全域索引鎖，令 RX 水位尚未派送完。修正前封口重試卡住全域鎖；現在 reader 未靜止或水位未追平時立即保留 pending 返回，不掃描全域索引。紅燈合計 2 failed、1 passed；修正後 3 passed（`n7-green.log`） |
+| V053-38c965c-3 | 受測 capture 正式加入 `background_cmd_ids`，先以 `active-marker` 確認活動期 RX 可到達，再封口並送 `late`，同時核對內容、淘汰數與 `last_seq`。移除終態防線時 1 failed（`rx-mutation-red.log`）；保留防線時通過 |
+| V053-38c965c-4（N10） | 使用假 daemon 與假板執行正式 `profile.main()`。成品發布屏障前不得停止插樁 daemon，發布後檢查成品已就位才 stop；成品永不出現須拋 TimeoutError 且回收 daemon／板。移除等待時兩支流程測試轉紅（`sampler-mutation-red.log`）；正常流程與既有探針、fragment 測試共 6 passed（`python-before.log`） |
+
+產品未增加 reader、配置器或閒置執行緒。N8／N9 的 writer 回鎖、退出及由 writer 記錄時刻的間隔斷言原樣保留。N5 三個受保護檔案、契約、judge、案例分母與凍結鎖未修改。這些回歸可用純記憶體與假程序驗證，不需要新增實機 regression case；擁有者／硬體項目維持 BLOCKED-OWNER。
+
+產品修正為 `f1472dcb5`。`V053-38c965c-1`、`-2` fixed；`-3` 的測試缺口 fixed `e3f6020e1`，產品已有終態 RX 防線；`-4` 的流程回歸 fixed `e3f6020e1`，產品等待成品的順序已由 `b5e9ea462` 修正。不成立主張：無。
+
+#### 第 4 輪第一階段整包驗證與既有失敗
+
+依本輪最後指令執行 workspace 全測，使用 heavy-slot、nice、指定 CARGO_TARGET_DIR、`--features test-fakes --no-fail-fast`。所有命令均在前景等待結束，測試的 HOME、XDG、SERIALWRAP 目錄與服務管理命令都隔離至本次沙箱。未執行全套 pytest、Windows 程式或出口 driver。
+
+| 驗證 | 結果 | 本輪原始紀錄 |
+|---|---|---|
+| sw-pal 整包 | 711 passed、0 failed、45 ignored | `workspace.log` |
+| sw-core 整包 | 3,677 passed、0 failed、1 ignored | 同上 |
+| sw-daemon 整包 | 953 passed、3 failed、10 ignored | 同上 |
+| 受影響三個 crate 合計 | 5,341 passed、3 failed、56 ignored | `crate-totals.json` |
+| workspace 全測 | 6,913 passed、3 failed、60 ignored，rc=101 | `workspace.log`、`validation.json` |
+| Windows workspace（含 tests），無／有 test-fakes | 兩者 rc=0 | `windows.log`、`windows-fakes.log` |
+| cfg／contracts／凍結鎖 check | 全部 rc=0 | `cfg.log`、`contracts.log`、`lock.log` |
+| policy | 25 pass、0 fail、2 warn（R-19、R-22），rc=0 | `policy.log` |
+| Python 探針與 fragment | 6 passed，rc=0；保留 conftest 的隔離與 live guard | `python-final.log` |
+
+三個失敗都保留原始 FAIL，並在起點 `38c965c4b` 重現：
+
+- `default_cli_update_scope_cannot_bypass_foreign_daemon`：缺 `SW_TEST_SERIALWRAP_NO_FAKES` 特製 CLI，起點 `handoff_stop` 為 24 passed、2 failed（`baseline-handoff.log`）。
+- `handoff_then_successor_never_double_held`：缺 release manifest，同一起點整檔重現；兩者屬 brief 明列 fixture 例外。
+- `issue312_parallel_attach_uses_actor_accepted_password_profile`：`issue311_window_regression.rs:3823` 的 `session.log_start` 收到 `SESSION_NOT_FOUND`／`COM0`。起點相同整檔第 19 次重跑為 43 passed、1 failed，前 18 次各 44 passed；本輪產品隨後同檔為 44 passed。`issue312-reproduction.json` 保留每次結果，`issue312-start-19.log` 保留相同失敗斷言。這是已證明存在於本輪起點的既有失敗，沒有將後續通過改寫成整包通過，也沒有修改此項程式或測試。
+
+SPEC-GAPS：無新增契約缺口或範圍外修改需求。既有碼待辦為上述三項；issue 312 的重現只用於建立起點證據，不納入本線修復。
+
+#### 第 4 輪配置器第一階段比較
+
+起點 release 執行檔由 `38c965c4b` 的原始碼重建並保留；daemon SHA-256 為 `732328995632dd954b1ada8ae6fc470dc6165b27c484d0b5bbf27e3f7d256214`。本輪 N7 修正後的現行組為 `5334497d4a372e875553c80596345206410d0a771c2ddafa5db18564d6baa245`。同程式 unset 組只移除 `M_TRIM_THRESHOLD`／`M_TOP_PAD`，arena 仍為 2，SHA-256 為 `0ad39e7e42624724df8e510fa750302cd33888d205f9c268ac0a5d27ba07977f`。新增候選只設 trim＝32 KiB、pad＝4 KiB，SHA-256 為 `e99d73d3745e770f5cc3fde83dc72fa679e185131a8a55c2ee07b431b8c5ca62`。四側 CLI 相同，SHA-256 為 `fd045b462c43784cf10cdb45b0e011f4dbfe69041e0b947a433bc12f477af095`。
+
+前輪指定的 0／32／64／128 KiB 四值與兩個補測仍保留在第 3 輪證據；本輪沿用其有效結果，補測較小 top pad，沒有重跑 rx／rpc。command 與 memory 兩組各四輪，以輪次反轉候選順序，共用同輪 unset。共 120 個 worker、20 份大輸出／v052 輔助樣本，錯誤與 cleanup 錯誤全部為 0。原 judge 的 34 列 INVALID 完整保留；以下均為中位數參考值，另用指定的 `bench-ref.py` 產生 `reference-current.log`／`reference-k32-pad4.log`，沒有將 INVALID 轉成 PASS。
+
+| 組態 | 0 READY 匿名 KiB | 1 READY | 4 READY | 8 READY | capture5 |
+|---|---:|---:|---:|---:|---:|
+| 匿名門檻 | 830 | 1,560（N13 容差 16） | 3,150 | 4,950 | 2,970 |
+| 同程式 unset trim／pad | 1,068 | 2,074 | 3,344 | 5,316 | 5,736 |
+| 現行 trim 0／pad 0 | 714 | 1,586 | 3,304 | 5,288 | 3,794 |
+| trim 32／pad 4 KiB | 710 | 1,638 | 3,236 | 5,098 | 3,512 |
+
+| 組態 | 大輸出 CPU ms／MB | ／unset | ／v052 | 16 KiB 命令 CPU ms | ／unset | ／v052 |
+|---|---:|---:|---:|---:|---:|---:|
+| 同程式 unset | 100.001861 | 1.0000 | 0.8593 | 7.138263 | 1.0000 | 0.7625 |
+| 現行 0／0 | 91.783207 | 0.9178 | 0.7887 | 8.885490 | 1.2448 | 0.9492 |
+| 32／4 KiB | 92.022508 | 0.9202 | 0.7908 | 9.060579 | 1.2693 | 0.9679 |
+| v052 正式版 | 116.371995 | — | 1.0000 | 9.361261 | — | 1.0000 |
+
+現行與 32／4 KiB 的兩項 CPU 皆低於本輪 v052，但 16 KiB 命令超過同程式 unset 的 1.05 倍，五項匿名門檻也未同時達成，因此尚不足以完成 N11／N12。1 READY 現行高 26 KiB，仍超出 N13 的 16 KiB 容差；RSS 與正式低負載量測不列為本線待辦。
+
+#### 第 4 輪空頁來源診斷
+
+額外插樁行程只在自己的 SIGUSR2 後執行一次 trim；探針有一條額外執行緒，因此只用來辨識空頁，不混入上述四輪或 CPU 驗收。成品依 N10 先寫專屬暫存檔、關檔後改名，取樣器等成品再停 daemon。`diagnostic.json`、`diagnose.py`、`trim_probe.c` 保留原始數據與方法。
+
+| 組態 | 0 READY 匿名 KiB（前→後） | 1 READY | 4 READY | 8 READY | capture5 |
+|---|---:|---:|---:|---:|---:|
+| 現行 0／0 | 816→740 | 1,544→1,400 | 3,320→2,992 | 5,308→4,848 | 4,256→2,772 |
+| 32／4 KiB | 816→744 | 1,620→1,412 | 3,344→3,048 | 5,444→4,960 | 3,452→2,920 |
+
+現行 8 READY 的互斥 smaps 來源為主 heap 2,484 KiB、次 arena 1,112 KiB、2 MiB pthread stack 映射實際觸及 1,428 KiB、主 stack 68 KiB、檔案私有匿名頁 164 KiB、其他 52 KiB，共 5,308 KiB；其中本次 trim 可歸還 460 KiB。capture5 的 4,256 KiB 則包含主 heap 648 KiB、次 arena 2,568 KiB、pthread stack 480 KiB、主 stack 72 KiB、檔案私有匿名頁 164 KiB、其他 324 KiB，trim 可歸還 1,484 KiB。heap／arena 含存活配置與配置器空頁，不能全部宣稱為不可縮減的存活資料。N5 受保護緩衝與先前配置呼叫鏈表原樣保留；本輪沒有縮小堆疊或佇列，也沒有加入定時 trim。
+
+#### 中型暫存的 mmap 分界篩選
+
+依上述 arena 中段空頁再做隔離單輪篩選：只攔截 daemon 原有的 mallopt 設定，固定 trim＝32 KiB、pad＝4 KiB，另試較小 mmap 分界與 arena 數。`mmap_screen.c` 沒有新增執行緒，`mmap-screen.json`／`mmap-low-screen.json` 保留六組、共 36 個情境的完整工作量驗證、負載及 cleanup 結果，錯誤均為 0。這些是含 preload 映射的單輪來源證據，不充當四輪或 CPU 門檻驗收。
+
+| arena／mmap 分界 KiB | 0 READY 匿名 KiB | 1 READY | 4 READY | 8 READY | capture5 | 16 KiB 命令 CPU ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 2／32 | 720 | 1,408 | 2,840 | 4,804 | 3,408 | 10.020763 |
+| 2／64 | 732 | 1,548 | 3,424 | 4,960 | 4,220 | 9.171634 |
+| 1／32 | 696 | 1,408 | 2,800 | 4,564 | 4,004 | 10.187068 |
+| 2／16 | 696 | 1,412 | 2,864 | 4,676 | 2,744 | 9.701424 |
+| 1／16 | 688 | 1,396 | 2,872 | 4,476 | 4,240 | 10.056137 |
+| 2／8 | 716 | 1,444 | 2,852 | 4,876 | 2,956 | 10.255670 |
+
+重開機前曾規劃第二階段四值交錯比較，但未完成；接續指令已取消這項計畫，直接採兩 arena、mmap 分界 16 KiB、trim＝32 KiB、pad＝4 KiB，不再篩選或量測多輪。同一份程式的 unset 也保留相同 mmap 分界，僅移除 trim／pad，避免用不同配置的基準計算 N12。glibc 仍可在正常 free 時回收 mmap 配置；沒有宣稱所有 free 都只在安靜時發生。產品顯式的 `malloc_trim` 呼叫位置維持原 spool writer 的佇列清空整理與 capture 結案請求，沒有新增尖峰路徑的 trim 呼叫、執行緒或週期性喚醒。
+
+`0aaec9db7` 先提交 N11 回歸：由主執行緒 helper 固定中段錨點，32 輪各 16 份 8 KiB 小配置完成並驗證內容後，須保留至少一頁、至多 64 KiB 供下一輪重用。每份小於 mmap 分界，避免靠 mmap 代替 heap 重用。原配置保留 0 bytes 轉紅（`reuse-red-main-bursts.log`）；同設定的隔離攔截試驗保留 4,096 bytes 轉綠（`reuse-screen-green-cargo.log`），正式產品的結果另由最終整包驗證確認。最初試驗發現 test harness 的 worker 使用 secondary arena，會掩蓋主 heap 伸縮，因此正式回歸使用 test-fakes 專屬主執行緒 helper，不改產品程序入口。
+
+依接續指令，本線配置定案、單次參考取樣、審查回歸與指定驗證已交付；正式低負載效能量測由編排者統一進行，不列本線待辦。本次 N12 參考數據未達界線的事實保留於本文，沒有轉為 PASS。
+
+REMAINING: none
