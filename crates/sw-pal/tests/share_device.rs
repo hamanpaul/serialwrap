@@ -78,7 +78,7 @@ mod fake_cases {
     #[test]
     fn all_open_attempts_stay_on_physical_com5_source_only_seen_then_empty_revokes_before_replacement() {
         let reg = FakeRegistry::new(vec![], &[]);
-        let guard = ShareDevice::new("COM5", reg, vec![], vec![]).unwrap();
+        let guard = ShareDevice::new("COM5", reg.clone(), vec![], vec![]).unwrap();
         let (stop, stopped) = crossbeam_channel::bounded(1);
         guard.stop_on_invalidation(stop);
         let board = vec![("COM5".into(), DeviceInfo::new("COM5", "COM5"))];
@@ -90,6 +90,12 @@ mod fake_cases {
         let notified = stopped.try_recv();
         // 同號 B 晚到；不能把它當成這一世代的第一塊板。
         script.set(board);
+        // B 必須同時出現在來源與登錄，否則會誤靠登錄缺席擋下開埠。
+        assert!(reg.enum_values(SERIALCOMM_KEY).unwrap().iter().any(|(_, com)| com == "COM5"),
+            "替換板 B 的 COM5 必須已登記在 SERIALCOMM");
+        let identities = sw_pal::device_source::windows_usb::read_usb_identities(&*reg);
+        assert_eq!(identities.get("COM5").map(|id| id.instance.as_str()),
+            Some(r"USB\VID_10C4&PID_EA60\BOARD_B"), "替換板 B 必須有可辨識的身分");
         let raw = FakeSerialBackend::new();
         let replacement = raw.add_device("COM5");
         let (_cancel, cancelled) = crossbeam_channel::bounded(0);
