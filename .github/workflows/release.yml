@@ -247,8 +247,8 @@ jobs:
           fi
 
   # 整套 pytest 在發布前的測試 gate，與 tests.yml 相同的分批平行結構（原本無 re2／有 re2 兩遍各約 4 小時）：
-  # publish-pytest-shard（無 re2 整套的各批）→ publish-pytest（匯總核對）；publish-pytest-re2（re2 相關測試，自行核對）。
-  # 批數、測試相依、pytest 命令列（含全部 --deselect）與核對命令都與 tests.yml 對應步驟逐字相同；re2 輪只跑相關測試的理由與守門見 tests.yml 的 pytest-re2。
+  # publish-pytest-shard（無 re2 整套的各批）→ publish-pytest（匯總核對）；publish-pytest-re2-shard（re2 相關測試的各批）→ publish-pytest-re2（匯總核對）。
+  # 批數、測試相依、pytest 命令列（含全部 --deselect）與核對命令都與 tests.yml 對應步驟逐字相同；re2 輪只跑相關測試的理由與守門見 tests.yml 的 pytest-re2-shard。
   # 這些 job 的 `if` 與 publish 逐字相同（只在 tag push、無有效 RC 的 legacy fallback 路徑執行；workflow_dispatch 補件路徑不觸發）；
   # P4 證據測試要讀出口 driver 產生的 target/p4-evidence，CI 沒有；出口 driver 的 pytest_full_junit 步驟照常強制。
   # publish 的 needs 含 publish-pytest 與 publish-pytest-re2，整條鏈都不使用狀態函式（隱含 success()）：任何一批失敗、取消或被略過，
@@ -334,14 +334,18 @@ jobs:
           SHARD_RESULT: ${{ needs.publish-pytest-shard.result }}
         run: python3 scripts/ci/shard_tests.py verify --env linux --shards 8 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent --check-re2-scope --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
 
-  publish-pytest-re2:
+  publish-pytest-re2-shard:
     # 有 google-re2 的一輪（#91 re2 線性引擎路徑），與 publish-pytest-shard 平行執行、互不等待（不得 needs 其他測試 job）。
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
-    runs-on: ubuntu-24.04  # 與 tests.yml 的 pytest-re2 job 相同；ubuntu-latest 沒有釘死的 3.12.3
+    runs-on: ubuntu-24.04  # 與 tests.yml 的 pytest-re2-shard job 相同；ubuntu-latest 沒有釘死的 3.12.3
     needs: [project-policy, classify-tag, find-rc-assets]
     timeout-minutes: 60
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
 
     steps:
       - name: Check out repository
@@ -369,12 +373,51 @@ jobs:
           cargo build --locked -p sw-daemon
           cargo build --locked -p sw-cli
 
-      - name: Run re2-related tests (re2 linear engine)
+      - name: Run one shard of the re2-related tests (re2 linear engine)
         # 覆蓋 #91 re2 路徑：matcher 以 re2 線性引擎求值、免疫所有 catastrophic backtracking。
-        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close -p scripts.ci.pytest_shard --ci-shard 1/1 --ci-shard-env linux --ci-shard-scope re2 --ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"
+        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env linux --ci-shard-scope re2 --ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"
+
+      - name: Upload shard report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: re2-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  publish-pytest-re2:
+    # 匯總：每支 re2 相關測試恰好執行一次才通過。
+    if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
+    runs-on: ubuntu-24.04
+    needs: [project-policy, classify-tag, find-rc-assets, publish-pytest-re2-shard]
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          # 架構證據綁定歷史 revision，測試需讀取原始 Git blob。
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+
+      - name: Download shard reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: re2-shard-*
+          path: ${{ runner.temp }}/shards
 
       - name: Verify every re2-related test ran exactly once
-        run: python3 scripts/ci/shard_tests.py verify --env linux --scope re2 --shards 1 --reports "$RUNNER_TEMP/shard" --expect-re2 present --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
+        env:
+          SHARD_RESULT: ${{ needs.publish-pytest-re2-shard.result }}
+        run: python3 scripts/ci/shard_tests.py verify --env linux --scope re2 --shards 2 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 present --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
 
   publish:
     # OD-104：RC／promote 不走本 job；wheel 只保留無有效 RC 的 legacy fallback。

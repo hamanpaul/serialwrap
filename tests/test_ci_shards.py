@@ -536,6 +536,48 @@ def test_verify_re2_scope_runs_exactly_the_related_files(tmp_path):
 
 
 @pytest.mark.memory_only
+def test_verify_re2_shards_together_run_every_related_test_exactly_once(tmp_path):
+    """re2 輪分 2 批：合起來必須恰好各執行一次，少一批、漏跑、重複、挑錯範圍或 job 沒有成功都不得通過。"""
+    files = frozenset({"tests/test_f01.py", "tests/test_f05.py", "tests/test_f07.py"})
+    chosen = [n for n in SUITE if st.nodeid_file(n) in files]
+
+    def shards(selected=chosen, count=2):
+        docs = _shard_docs(count, selected)
+        for doc in docs:
+            doc.update(scope="re2", full=list(SUITE), re2_installed=True)
+        return docs
+
+    expect = {"scope": "re2", "shards": 2, "re2_installed": True, "re2_files": files}
+    docs = shards()
+    assert all(doc["results"] for doc in docs), "兩批都要有測試，否則下面的破壞驗不到東西"
+    outcome = st.verify(st.load_shard_inputs(_write(tmp_path / "ok", docs)), _expect(**expect))
+    assert outcome.problems == []
+    assert outcome.collected == outcome.executed == len(chosen) and outcome.duplicates == 0
+
+    assert any("第 2 批沒有上傳報告" in p for p in _problems(tmp_path / "missing", [docs[0], None], **expect))
+    assert any("第 1 批沒有上傳報告" in p for p in _problems(tmp_path / "missing-first", [None, docs[1]], **expect))
+    # 兩批都跑同一段：另一段沒有人執行。
+    assert _problems(tmp_path / "same-part", [docs[0], copy.deepcopy(docs[0])], **expect)
+    dropped = shards()
+    dropped[1]["results"].pop()
+    assert any("沒有任何一批執行" in p for p in _problems(tmp_path / "dropped", dropped, **expect))
+    repeated = shards()
+    repeated[1]["results"].append(copy.deepcopy(repeated[0]["results"][0]))
+    assert any("執行超過一次" in p for p in _problems(tmp_path / "repeated", repeated, **expect))
+    # 兩批都少選同一個相關檔：各批自己前後一致，只有與範圍比對才看得出來。
+    narrowed = shards([n for n in chosen if st.nodeid_file(n) != "tests/test_f05.py"])
+    assert _problems(tmp_path / "narrowed", narrowed, **expect)
+    # 只有一批裝了 re2。
+    absent = shards()
+    absent[1]["re2_installed"] = False
+    assert any("re2" in p for p in _problems(tmp_path / "absent", absent, **expect))
+    # 批數改了但匯總沒跟著改。
+    assert _problems(tmp_path / "three", shards(count=3), **expect)
+    for result in ("failure", "cancelled", "skipped"):
+        assert _problems(tmp_path / result, docs, needs_result=result, **expect)
+
+
+@pytest.mark.memory_only
 def test_verify_rejects_tests_that_touch_re2_outside_the_related_files(tmp_path):
     """re2 輪只跑相關測試檔；無 re2 輪在行程內實測「誰走到 re2 接縫」，名單外的檔案碰到就必須失敗。"""
     docs = _shard_docs()

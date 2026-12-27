@@ -456,8 +456,8 @@ def test_rc_tag_does_not_enter_any_build_or_fallback_job() -> None:
     with (ROOT / ".github/workflows/release.yml").open(encoding="utf-8") as handle:
         jobs = yaml.safe_load(handle)["jobs"]
     for name in (
-        "project-policy", "find-rc-assets", "publish-pytest-shard", "publish-pytest", "publish-pytest-re2", "publish",
-        "publish-windows-exe", "publish-linux-bundle",
+        "project-policy", "find-rc-assets", "publish-pytest-shard", "publish-pytest", "publish-pytest-re2-shard", "publish-pytest-re2",
+        "publish", "publish-windows-exe", "publish-linux-bundle",
     ):
         condition = str(jobs[name].get("if", ""))
         assert "github.event_name == 'push'" in condition
@@ -1086,7 +1086,7 @@ def test_g3_v053_formal_tag_without_rc_fails_and_blocks_all_release_jobs(tmp_pat
     assert mutating == {"promote-rc-assets", "publish", "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle"}
     executed_mutating = [name for name in sorted(mutating) if state[name]["result"] != "skipped"]
     assert executed_mutating == [], f"0.5.3 無 RC 時不得執行任何發布 job：{executed_mutating}"
-    for legacy_test in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2"):
+    for legacy_test in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2-shard", "publish-pytest-re2"):
         assert state[legacy_test]["result"] == "skipped"
 
 
@@ -1175,7 +1175,7 @@ def test_g3_v053_valid_rc_promotion_path_still_runs_and_skips_legacy_jobs(tmp_pa
         find_rc_outputs=outputs,
     )
     assert state["promote-rc-assets"]["result"] == "success"
-    for legacy in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2", "publish",
+    for legacy in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2-shard", "publish-pytest-re2", "publish",
                    "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle"):
         assert state[legacy]["result"] == "skipped"
 
@@ -1199,7 +1199,7 @@ def test_g3_v052_without_rc_preserves_legacy_fallback_and_publish_guard_blocks_v
         find_rc_outputs=outputs,
     )
     assert state["promote-rc-assets"]["result"] == "skipped"
-    for legacy in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2", "publish",
+    for legacy in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2-shard", "publish-pytest-re2", "publish",
                    "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle"):
         assert state[legacy]["result"] == "success"
 

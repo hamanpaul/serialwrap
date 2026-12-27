@@ -171,11 +171,11 @@ def _shards_share_a_group(docs):
 
 
 def _jobs_share_a_group(docs):
-    _job(docs, "tests.yml", "pytest-re2")["concurrency"]["group"] = _job(docs, "tests.yml", "bridge-tools")["concurrency"]["group"]
+    _job(docs, "tests.yml", "pytest-re2-shard")["concurrency"]["group"] = _job(docs, "tests.yml", "pytest-shard")["concurrency"]["group"]
 
 
 def _summary_joins_a_group(docs):
-    _job(docs, "tests.yml", "pytest")["concurrency"] = copy.deepcopy(_job(docs, "tests.yml", "pytest-re2")["concurrency"])
+    _job(docs, "tests.yml", "pytest")["concurrency"] = copy.deepcopy(_job(docs, "tests.yml", "pytest-re2-shard")["concurrency"])
 
 
 def _workflow_level_in_tests(docs):
