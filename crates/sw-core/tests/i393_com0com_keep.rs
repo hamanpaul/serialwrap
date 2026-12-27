@@ -108,3 +108,27 @@ fn o4_explicit_close_close_all_and_shutdown_release_without_reopening() {
         assert_eq!(r.fake.com0com_opened().len(), 1, "O4：主動關閉不重開");
     }
 }
+
+#[test]
+fn o3_o4_failed_open_close_all_cancels_retry_and_backoff_caps_at_thirty_seconds() {
+    let r = Rig::new(); r.fake.fail_next_com0com(); r.open();
+    for delay in [1, 2, 4, 8, 16, 30, 30] {
+        r.fake.fail_next_com0com(); r.advance(delay);
+        assert!(r.fake.com0com_opened().is_empty());
+    }
+    assert_eq!(r.hub.status.warnings.lock().unwrap().len(), 1);
+    r.advance(29);
+    assert!(r.fake.com0com_opened().is_empty(), "O3：上限退避尚未到期不能嘗試");
+    // 尚未開成也必須取消重開；長時間跳鐘不會把它復活。
+    r.hub.close_all(); r.barrier(); r.advance(3600);
+    assert!(r.fake.com0com_opened().is_empty());
+}
+
+#[test]
+fn o4_explicit_close_during_io_retry_cancels_pending_reopen() {
+    let r = Rig::new(); r.open();
+    let cid = r.hub.status.ring_display.lock().unwrap().keys().next().unwrap().clone();
+    r.console().hangup(); r.barrier();
+    r.hub.close(&cid); r.barrier(); r.advance(60);
+    assert_eq!(r.fake.com0com_opened().len(), 1, "O4：斷線後的明確移除仍須取消重開");
+}
