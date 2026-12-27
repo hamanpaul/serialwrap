@@ -279,6 +279,7 @@ impl BackgroundCapture {
             } else {
                 "done"
             };
+            self.chunks.compact_index();
         }
     }
 

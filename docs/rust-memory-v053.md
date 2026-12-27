@@ -108,3 +108,11 @@ arena 上限候選的單次 `malloc_trim(0)` 診斷，0／1／4／8 session 匿�
 因此新增候選：僅在原有 daemon 的 Linux glibc 組裝點設定 `M_TRIM_THRESHOLD=0` 與 `M_TOP_PAD=0`，沿用既有 free／arena 頂端回收，不加執行緒、不在 RX／RPC／命令路徑插入 trim。配置容量、佇列上限與期限未改，未縮小 stack。這同時停用 glibc 的動態 mmap／trim 門檻調整；是否增加尖峰 CPU 成本必須由後續量測判定。
 
 新增 `daemon_releases_top_pages_after_temporary_allocations`：全新子行程先建立平台能力包，以固定容量的索引保留 16 份各 64 KiB 暫存配置、逐位元組驗證，確認至少觸及 960 KiB 匿名頁，再逆序釋放。smaps 統計使用 stack buffer，避免統計自己的小配置卡住頂端；斷言釋放後最多比配置前多 64 KiB。原產品為 312 → 1,336 → 440 KiB，留下 128 KiB 而轉紅；候選為 312 → 1,336 → 312 KiB，留下 0 KiB 而轉綠，與 arena 容量測試合計 2 passed。紀錄為 `trim-red.log`、`trim-green.log`。這是空頁回歸證據，不代替整包測試與四組 benchmark。
+
+## 第 2 輪：capture 結案索引
+
+修正探針的 capture5 呼叫堆疊顯示，`ChunkStore::push` 的五份索引配置合計 327,680 bytes；不是尚未落地的 50 MB 輸出內容。環形淘汰先加入再移除最舊段，因此成長後的 `VecDeque` 會保留空槽。
+
+新回歸在原程式上形成 2,048 個實體槽、保留 1,024 個 chunk，結案後仍是 2,048 槽而轉紅。候選只在既有 active → done/error 轉換點，把實體索引收成 1,024 槽；有磁碟與純記憶體、強制與 quiet window 結案都檢查保留的 Unicode chunk、cursor、丟棄計數及字元總量不變，期限前維持原容量。`v053_spool` 25 passed、逐位元組 parity 9 passed。
+
+收縮先以 `try_reserve_exact` 取得完整的新索引；失敗立即保留舊索引，不搬移資料，也不讓命令／RX 走配置失敗路徑。額外單元測試注入預留失敗，確認跨越環形尾端的槽位、內容與容量原樣保留，1 passed。寫入執行緒與收縮共用原有索引 mutex，搬移不丟失檔案參考。未更改邏輯容量、段邊界或丟棄規則；匿名頁實際改善量仍須由後續 release 量測判定。原始紀錄為 `index-red.log`、`index-focused-final.log`、`index-oom-lib.log`。

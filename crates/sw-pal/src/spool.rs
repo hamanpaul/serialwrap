@@ -847,6 +847,17 @@ impl ChunkStore {
         self.len() == 0
     }
 
+    /// 只供測試：索引保留的實體槽數，不是 capture 的邏輯容量。
+    #[cfg(feature = "test-fakes")]
+    pub fn index_capacity_for_test(&self) -> usize {
+        lock(&self.inner.st).slots.capacity()
+    }
+
+    /// capture 結案後歸還索引空槽；不改動保留的段或序號，寫入執行緒仍以相同鎖更新槽位。
+    pub fn compact_index(&self) {
+        compact_slots(&mut lock(&self.inner.st).slots, |slots, len| slots.try_reserve_exact(len));
+    }
+
     /// 加入一段（`chars`＝字元數）。有落地檔時排寫入工作，本執行緒不碰檔案。
     pub fn push(&self, text: &str, chars: usize) {
         let schedule = {
@@ -964,6 +975,42 @@ impl ChunkStore {
             }
         }
         r
+    }
+}
+
+// 先以可失敗的預留取得全部空間，再搬移 Slot；記憶體吃緊時保留原索引與所有內容。
+fn compact_slots(
+    slots: &mut VecDeque<Slot>,
+    reserve: impl FnOnce(&mut VecDeque<Slot>, usize) -> Result<(), std::collections::TryReserveError>,
+) {
+    if slots.capacity() == slots.len() { return; }
+    let mut compacted = VecDeque::new();
+    if reserve(&mut compacted, slots.len()).is_err() { return; }
+    while let Some(slot) = slots.pop_front() { compacted.push_back(slot); }
+    *slots = compacted;
+}
+
+#[cfg(test)]
+mod compact_index_tests {
+    use super::*;
+
+    #[test]
+    fn reservation_failure_preserves_wrapped_slots_and_capacity() {
+        let mut slots = VecDeque::with_capacity(16);
+        for chars in 0..23 {
+            if slots.len() == 8 { slots.pop_front(); }
+            slots.push_back(Slot::Mem { text: Arc::from("中文"), chars });
+        }
+        assert!(!slots.as_slices().1.is_empty(), "必須覆蓋跨過環形尾端的索引");
+        let capacity = slots.capacity();
+        let before: Vec<_> = slots.iter().map(Slot::chars).collect();
+        compact_slots(&mut slots, |_, _| {
+            // 容量溢位和分配失敗走同一個 Err 分支；不耗盡主機記憶體。
+            Err(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err())
+        });
+        assert_eq!(slots.capacity(), capacity);
+        assert_eq!(slots.iter().map(Slot::chars).collect::<Vec<_>>(), before);
+        assert!(slots.iter().all(|slot| matches!(slot, Slot::Mem { text, .. } if &**text == "中文")));
     }
 }
 
