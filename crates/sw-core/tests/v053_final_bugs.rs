@@ -66,9 +66,9 @@
 //! | 建立失敗（例如 fd 用盡），還是建不起來 | `console-attach` | `SESSION_NOT_READY`；不留 console 與 human lease，PTY 關閉 |
 //! | 同上，資源恢復 | 再下 `console-attach` | 不必重新開埠就重建；新 PTY 收得到 RX、打得進 UART、拿到 raw 操作權 |
 //! | 執行緒已結束 | `console-attach` | 同上兩列 |
-//! | 執行緒因未攔截的 panic 結束 | — | 它持有的 console 當場視為斷線，操作權與 lease 一併釋放 |
+//! | 執行緒因未攔截的 panic 結束 | — | 它持有的 console 當場視為斷線；之後與一般斷線相同，lease 等 peer 寬限期滿才關閉 |
 //! | 重建之前綁到另一塊板 | 舊板的 reader 還有 RX | 不送進新板的 ConsoleHub |
-//! | TCP console，執行緒已結束 | `console-attach` | `SESSION_NOT_READY`；下次開埠時重建並換新端點 |
+//! | TCP console，建立失敗或執行緒已結束 | `console-attach` | `SESSION_NOT_READY`；下次開埠時重建並換新端點 |
 //! | 沒有 ConsoleHub 期間 release，之後 attach | TCP client 連入 | 照常登記，不被當成 release 之前的連線 |
 
 #![cfg(feature = "test-fakes")]
@@ -96,6 +96,7 @@ use sw_pal::fakes::serial::FakeDevice;
 use sw_pal::traits::DeviceInfo;
 use sw_pal::traits::{OpenError, PalError, PalErrorKind, PalResult};
 use sw_pal::ConsoleKind;
+use sw_proto::constants::HUMAN_PEER_GRACE_S;
 use sw_proto::pyjson::{PyDict, PyValue};
 use sw_proto::pypath::PathFlavor;
 
@@ -1348,15 +1349,51 @@ fn f3_hub_panic_releases_its_consoles_and_attach_rebuilds() {
     let m = hub_rig(&console);
     assert_attach_usable(&m, &console, "panic 之前");
     let old = console.last_pty();
+    assert!(
+        s_of(&row(&m), "interactive_session_id").is_some(),
+        "前置：持有 human lease"
+    );
     end_hub(&m, true);
     wait_until("持有的 console 視為斷線", || {
-        m.settle("斷線事件");
-        let row = row(&m);
-        row.get("console_count") == Some(&PyValue::from(0_i64))
-            && row.get("interactive_session_id") == Some(&PyValue::Null)
+        row(&m).get("console_count") == Some(&PyValue::from(0_i64))
     });
     assert!(old.closed(), "舊 PTY 已關閉");
+
+    // 與一般斷線相同：lease 檢查發現 peer 不在才起算寬限，期滿後的下一次檢查關閉（`_refresh_interactive_locked`）。
+    let check_lease = || {
+        // 只借用 console-detach 開頭的 lease 檢查：不建立 console，也不會重建 ConsoleHub。
+        let req = SessionRequest::ConsoleDetach {
+            client_id: "none".into(),
+        };
+        let reply = m
+            .mgr
+            .console_request(COM, req, RPC)
+            .expect("console_detach");
+        assert_eq!(code(&reply).as_deref(), Some("CONSOLE_NOT_FOUND"));
+    };
+    check_lease();
+    m.advance(Duration::from_secs_f64(HUMAN_PEER_GRACE_S + 1.0));
+    check_lease();
+    assert_eq!(
+        row(&m).get("interactive_session_id"),
+        Some(&PyValue::Null),
+        "寬限期滿後不得留下已關閉的 console 的 lease"
+    );
     assert_attach_usable(&m, &console, "panic 之後");
+}
+
+/// 沒有 ConsoleHub 就沒有 listener：不得回成功加上空的端點。
+#[test]
+fn f3_tcp_attach_without_hub_is_refused() {
+    let console = HubConsole::new(ConsoleKind::TcpTelnet, true);
+    let m = hub_rig(&console);
+    let reply = attach(&m);
+    assert_eq!(
+        code(&reply).as_deref(),
+        Some("SESSION_NOT_READY"),
+        "{reply:?}"
+    );
+    assert_eq!(s_of(&reply, "selector").as_deref(), Some(COM), "{reply:?}");
 }
 
 #[test]
