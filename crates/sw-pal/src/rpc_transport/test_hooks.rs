@@ -15,16 +15,9 @@ pub(crate) fn creating_wake() -> PalResult<()> {
     CREATE.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { f(); } });
     if FAIL_WAKE.with(|v| v.replace(false)) { Err(PalError::from_errno(24)) } else { Ok(()) }
 }
-/// 記錄真正交給 OS 的等待期限（-1 為無期限）：`poll` 的引數，或阻塞 `recv` 時 socket 當下的 `SO_RCVTIMEO`。
+/// 記錄真正交給 OS 的 poll 期限（-1 為無期限）。
 pub fn observe_poll(hook: Option<Box<dyn FnMut(i32)>>) { POLL.with(|v| *v.borrow_mut() = hook); }
 pub(crate) fn polling(ms: i32) { POLL.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { f(ms); } }); }
-/// 阻塞讀取沒有引數可看，期限由 socket 讀回；沒有觀測者時不查詢，不影響系統呼叫計數。
-#[cfg(unix)]
-pub(crate) fn blocking(timeout: impl Fn() -> std::io::Result<Option<Duration>>) {
-    if POLL.with(|v| v.borrow().is_some()) {
-        polling(timeout().expect("讀回 SO_RCVTIMEO").map_or(-1, super::timeout_ms));
-    }
-}
 /// 在持有 pending 鎖、進入 condvar 前回報；通知者須經同一把鎖，沒有登記空窗。
 pub fn observe_wait(hook: Option<Box<dyn FnMut(Option<Duration>)>>) { WAIT.with(|v| *v.borrow_mut() = hook); }
 pub(crate) fn waiting(d: Option<Duration>) { WAIT.with(|v| { if let Some(f) = v.borrow_mut().as_mut() { f(d); } }); }

@@ -83,9 +83,10 @@ fn accepted(kind: Kind) -> (Box<dyn RpcServerStream>, Box<dyn Peer>) {
     (stream, peer)
 }
 
-/// P2：一問一答（每次都要等下一筆）與一次送達多筆，讀取都不另外查詢可讀狀態或期限；0.5.2 的連線同樣是 0 次。
+/// P2：每次讀取只等一次（`poll`），不再向核心查詢期限（`getsockopt`）；一次送達多筆時只讀一次。
+/// 0.5.2 的連線兩者皆為 0 次，因為它阻塞在 `recv`；那在 Unix socket 上會多一次喚醒，見 `ServerStream` 的說明。
 #[test]
-fn p2_connection_reads_without_poll_or_getsockopt() {
+fn p2_connection_waits_once_per_read_without_querying_the_timeout() {
     for kind in KINDS {
         let (mut stream, mut peer) = accepted(kind);
         let wake = RpcWake::new().unwrap();
@@ -93,14 +94,16 @@ fn p2_connection_reads_without_poll_or_getsockopt() {
         std::thread::spawn(move || {
             let before = calls();
             let mut buf = [0; 64];
+            let mut reads = 0;
             loop {
+                reads += 1;
                 match stream.read_with_wake(&mut buf, &wake).unwrap() {
                     0 => break,
                     n => stream.write_all(&buf[..n]).unwrap(),
                 }
             }
             let after = calls();
-            done.send((after.0 - before.0, after.1 - before.1)).unwrap();
+            done.send((reads, after.0 - before.0, after.1 - before.1)).unwrap();
         });
         for request in [&b"command.get\n"[..]; 8].into_iter().chain([&b"a\nb\nc\n"[..]]) {
             peer.write_all(request).unwrap();
@@ -110,7 +113,8 @@ fn p2_connection_reads_without_poll_or_getsockopt() {
         }
         drop(peer);
         let counted = finished.recv_timeout(GUARD).expect("對端關閉後讀取必須回 EOF");
-        assert_eq!(counted, (0, 0), "P2：{kind:?} 連線的 (poll, getsockopt) 次數");
+        // 8 次一問一答、1 次送達三筆、1 次 EOF。
+        assert_eq!(counted, (10, 10, 0), "P2：{kind:?} 連線的 (讀取, poll, getsockopt) 次數");
     }
 }
 
@@ -170,7 +174,7 @@ fn p4_read_timeout_still_expires_and_keeps_the_connection_usable() {
     }
 }
 
-/// P4：呼叫端交來非阻塞的 socket 時改等可讀，不得忙轉；停止通知同樣能喚醒。
+/// P4：呼叫端交來非阻塞的 socket 時照樣等可讀，不得忙轉；停止通知同樣能喚醒。
 #[test]
 fn p4_nonblocking_socket_waits_instead_of_spinning() {
     let (mut stream, mut peer) = UnixStream::pair().unwrap();
@@ -187,8 +191,8 @@ fn p4_nonblocking_socket_waits_instead_of_spinning() {
             let _ = tx.send((got, calls().0 - before));
         }
     });
-    // 每次讀取依序回報兩個沒有期限的等待：先試的 `recv`，與它回報不能等待之後的 `poll`。第二個到了才送資料或通知。
-    let wait = || for _ in 0..2 { assert_eq!(waiting.recv_timeout(GUARD).unwrap(), -1); };
+    // 進入沒有期限的等待才送資料或通知。
+    let wait = || assert_eq!(waiting.recv_timeout(GUARD).unwrap(), -1);
     wait();
     peer.write_all(b"x").unwrap();
     assert_eq!(rx.recv_timeout(GUARD).unwrap(), (Ok(1), 1));

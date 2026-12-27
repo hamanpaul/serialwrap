@@ -13,19 +13,9 @@ type Socket = std::os::fd::RawFd;
 #[cfg(windows)]
 type Socket = windows_sys::Win32::Networking::WinSock::SOCKET;
 
-/// 直接阻塞在 `recv` 的讀取。通知先到時只留下 `notified`；讀取已登記時另關閉該 fd 的讀取方向喚醒它。
-#[cfg(unix)]
-#[derive(Default)]
-struct Reading {
-    notified: bool,
-    fd: Option<Socket>,
-}
-
 pub struct RpcWake {
     pending: Mutex<bool>,
     changed: Condvar,
-    #[cfg(unix)]
-    reading: Mutex<Reading>,
     #[cfg(unix)]
     inner: Arc<WakeFd>,
     #[cfg(windows)]
@@ -44,8 +34,6 @@ impl RpcWake {
             pending: Mutex::new(false),
             changed: Condvar::new(),
             #[cfg(unix)]
-            reading: Mutex::default(),
-            #[cfg(unix)]
             inner: WakeFd::new()?,
             #[cfg(windows)]
             inner: WinWakePair::new()?,
@@ -55,39 +43,6 @@ impl RpcWake {
         self.inner.wake();
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.changed.notify_one();
-        #[cfg(unix)]
-        {
-            let mut reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());
-            reading.notified = true;
-            if let Some(fd) = reading.fd {
-                // SAFETY: 讀取端要先取得這把鎖撤下登記才會返回，持鎖期間 fd 不會被關閉或重用。
-                unsafe { libc::shutdown(fd, libc::SHUT_RD) };
-            }
-        }
-    }
-    /// 在 `read` 阻塞期間登記 `fd`，讓通知能喚醒它；不必先查詢可讀狀態。通知在登記前、登記後或 `recv`
-    /// 途中送達都回 `Interrupted`：關閉讀取方向造成的 0 不是對端 EOF，不得讓呼叫端當成 EOF 處理殘行。
-    /// 沒有登記時（請求處理中）通知不動 socket，對端仍可寫入。
-    #[cfg(unix)]
-    pub(super) fn blocking_read(
-        &self,
-        fd: Socket,
-        read: impl FnOnce() -> std::io::Result<usize>,
-    ) -> std::io::Result<usize> {
-        {
-            let mut reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());
-            if std::mem::take(&mut reading.notified) {
-                return Err(std::io::ErrorKind::Interrupted.into());
-            }
-            reading.fd = Some(fd);
-        }
-        let result = read();
-        let mut reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());
-        reading.fd = None;
-        if matches!(result, Ok(0)) && std::mem::take(&mut reading.notified) {
-            return Err(std::io::ErrorKind::Interrupted.into());
-        }
-        result
     }
     /// 僅等通知或期限；供連線滿額與錯誤退避使用。
     pub fn wait(&self, timeout: Option<Duration>) -> PalResult<()> {
@@ -294,33 +249,6 @@ mod event_tests {
             assert_eq!(result, if source == 2 { None } else { Some(0) });
             j.join().unwrap();
         }
-    }
-    /// D7／P4：登記之後、進入 `recv` 之前送達的通知不遺失，也不冒充對端 EOF；讀取返回後 fd 已撤下，
-    /// 之後的通知不得再關閉它。
-    #[test]
-    fn p4_notification_between_registration_and_recv_interrupts_the_read() {
-        let recv = |fd: Socket, buf: &mut [u8]| {
-            // SAFETY: fd 由測試持有的 socket 提供，buf 在呼叫期間獨占且有效。
-            let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
-            if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
-        };
-        let wake = RpcWake::new().unwrap();
-        let (reader, _peer) = UnixStream::pair().unwrap();
-        let fd = reader.as_raw_fd();
-        let got = wake.blocking_read(fd, || {
-            wake.notify();
-            recv(fd, &mut [0; 8])
-        });
-        assert_eq!(got.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
-
-        let wake = RpcWake::new().unwrap();
-        let (reader, mut peer) = UnixStream::pair().unwrap();
-        let fd = reader.as_raw_fd();
-        peer.write_all(b"a").unwrap();
-        assert_eq!(wake.blocking_read(fd, || recv(fd, &mut [0; 8])).unwrap(), 1);
-        wake.notify();
-        peer.write_all(b"b").unwrap();
-        assert_eq!(recv(fd, &mut [0; 8]).unwrap(), 1);
     }
     /// R2：在登記 OS 等待之前已到達的停止通知不可遺失；容量／退避亦維持通知黏著性。
     #[test]

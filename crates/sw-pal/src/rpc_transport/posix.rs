@@ -15,7 +15,11 @@ use std::time::{Duration, Instant};
 impl RpcServerStream for std::net::TcpStream {
     fn read_with_wake(&mut self, buf: &mut [u8], wake: &super::RpcWake) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
-        read_or_wake(self.as_raw_fd(), buf, wake, || self.read_timeout())
+        if wake.readable(&[self.as_raw_fd()], self.read_timeout()?)
+            .map_err(|e| io::Error::other(e.py_message))?.is_none() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        read_ready(self.as_raw_fd(), buf)
     }
     fn shutdown_read(&mut self) -> PalResult<()> {
         self.shutdown(std::net::Shutdown::Read)
@@ -30,7 +34,11 @@ impl RpcServerStream for std::net::TcpStream {
 impl RpcServerStream for std::os::unix::net::UnixStream {
     fn read_with_wake(&mut self, buf: &mut [u8], wake: &super::RpcWake) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
-        read_or_wake(self.as_raw_fd(), buf, wake, || self.read_timeout())
+        if wake.readable(&[self.as_raw_fd()], self.read_timeout()?)
+            .map_err(|e| io::Error::other(e.py_message))?.is_none() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        read_ready(self.as_raw_fd(), buf)
     }
     fn shutdown_read(&mut self) -> PalResult<()> {
         self.shutdown(std::net::Shutdown::Read)
@@ -42,38 +50,11 @@ impl RpcServerStream for std::os::unix::net::UnixStream {
     }
 }
 
-/// 直接阻塞在 `recv`：資料已到就立即返回，沒有才由核心等待，不另外查詢可讀狀態或期限（`SO_RCVTIMEO` 由核心
-/// 套用，到期回 `WouldBlock`）。停止通知由 `wake` 喚醒，回 `Interrupted`；訊號中斷同樣回 `Interrupted`，
-/// 由呼叫端重查停止旗標後再讀。
-fn read_or_wake(
-    fd: RawFd,
-    buf: &mut [u8],
-    wake: &super::RpcWake,
-    timeout: impl Fn() -> io::Result<Option<Duration>>,
-) -> io::Result<usize> {
-    #[cfg(feature = "test-fakes")]
-    super::test_hooks::blocking(&timeout);
-    match wake.blocking_read(fd, || receive(fd, buf, 0)) {
-        // 沒有期限卻不能等待，表示呼叫端交來非阻塞的 socket：改等可讀或通知，不得忙轉。
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock && timeout()?.is_none() => {
-            if wake.readable(&[fd], None).map_err(|e| io::Error::other(e.py_message))?.is_none() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            read_ready(fd, buf)
-        }
-        result => result,
-    }
-}
-
 /// poll 與 recv 之間可讀狀態可能失效；不能再進入無法由停止通知取消的阻塞 read。
-fn read_ready(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
-    receive(fd, buf, libc::MSG_DONTWAIT)
-}
-
-fn receive(fd: RawFd, buf: &mut [u8], flags: libc::c_int) -> io::Result<usize> {
+pub(super) fn read_ready(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
     if buf.is_empty() { return Ok(0); }
     // SAFETY: fd 由呼叫端存活的 socket 持有，buf 在 recv 期間獨占且有效。
-    let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), flags) };
+    let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
     if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
 }
 

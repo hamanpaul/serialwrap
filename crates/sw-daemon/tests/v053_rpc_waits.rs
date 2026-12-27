@@ -496,7 +496,7 @@ fn j7_idle_accept_preserves_last_fd_for_existing_wal_reader() {
 
 }
 
-/// D7／P4：連線執行緒直接阻塞在讀取上之後，停止、處理中與半關閉的行為不變；Unix socket 與 TCP 各跑一次。
+/// D7／P4：正式 listener 接受的連線在停止、處理中與半關閉時的行為；Unix socket 與 TCP 各跑一次。
 #[cfg(all(test, unix))]
 mod posix_d7 {
 use super::*;
