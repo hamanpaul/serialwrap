@@ -143,9 +143,12 @@ def do_measure(args: argparse.Namespace, deps: Deps, out: Callable[[str], None],
         return _fail(f"--only 含未知 scenario：{', '.join(unknown)}", RC_USAGE, err)
     args.base_bin, args.cand_bin = os.path.abspath(args.base_bin), os.path.abspath(args.cand_bin)
     commit_start = identity.commit_info(REPO_ROOT)
-    expected_base = identity.pinned(args.base_label)
     try:
-        expected_base.update(_split_pairs(args.base_sha256))
+        explicit_base = _split_pairs(args.base_sha256)
+        # 兩個執行檔都明確指定時，基準可使用本輪的 commit 名稱；仍逐檔核對雜湊。
+        expected_base = (dict(explicit_base) if set(explicit_base) == set(identity.EXE_NAMES)
+                         else identity.pinned(args.base_label))
+        expected_base.update(explicit_base)
         base_info = identity.verify_dir("基準", args.base_bin, expected_base)
         cand_info = identity.verify_dir("候選", args.cand_bin, _split_pairs(args.cand_sha256))
     except identity.HashMismatch as e:

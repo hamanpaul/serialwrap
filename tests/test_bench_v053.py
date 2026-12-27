@@ -654,6 +654,31 @@ def test_cli_size_product_verdict_from_real_file_sizes(tmp_path):
     assert _report_rows(tmp_path)[("size.linux_daemon_bytes", "host")]["verdict"] == judge.VERDICT_MISSED
 
 
+def test_cli_custom_baseline_label_accepts_complete_explicit_hashes(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _measure_args(tmp_path, base, cand, "--base-label", "707226f95")
+    rc = cli.main(argv, cli.Deps(runner=_boom_runner, stripper=None), out=lambda m: None)
+    assert rc == 0
+    meta = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))["meta"]
+    assert meta["base_label"] == "707226f95"
+    assert all(info["verified"] for info in meta["artifacts"]["base"].values())
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_cli_custom_baseline_label_still_refuses_missing_or_wrong_hashes(tmp_path, incomplete):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _measure_args(tmp_path, base, cand, "--base-label", "707226f95")
+    idx = argv.index("--base-sha256")
+    if incomplete:
+        del argv[idx:idx + 2]
+    else:
+        argv[idx + 1] = "serialwrapd=" + "0" * 64
+    errs = []
+    assert cli.main(argv, cli.Deps(runner=_boom_runner), out=lambda m: None, err=errs.append) == cli.RC_HASH
+    assert errs
+    assert not (tmp_path / "out").exists()
+
+
 def test_cli_size_self_comparison_is_calibration_with_ratio_one(tmp_path):
     base = _bins(tmp_path, "base", b"x" * 999)
     rc = cli.main(_measure_args(tmp_path, base, base), cli.Deps(runner=_boom_runner, stripper=None), out=lambda m: None)
