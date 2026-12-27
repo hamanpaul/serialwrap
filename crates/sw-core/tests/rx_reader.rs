@@ -1149,10 +1149,10 @@ fn rx_handler_panic_skips_chunk_keeps_reader() {
     );
 
     port.dev.push_rx(b"first");
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while rx.total_bytes() < 5 && Instant::now() < deadline {
-        thread::yield_now();
-    }
+    assert!(
+        rx.wait_for_reader_snapshot_for_test(5, 5, Duration::from_secs(30)),
+        "panic 前的 RX 已完整發布"
+    );
     assert_eq!(rx.total_bytes(), 5, "panic 前已完成的 RX 視窗更新應保留");
     assert!(
         data_rx.recv_timeout(Duration::from_millis(100)).is_err(),

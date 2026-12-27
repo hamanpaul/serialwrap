@@ -670,13 +670,17 @@ fn i262_rpc_arrow_output_is_complete() {
         .expect("RPC completion deadline 與 waiter 已建立");
     let first = format!("{command}\r\nA => \r\n");
     let rx_before = rpc_rx_bytes(&r);
+    let base = rx_baseline(&rx);
     dev.push_rx(first.as_bytes());
-    wait_for("第一段箭頭輸出已到 RX", || {
+    wait_reply_published(&rx, &base, first.as_bytes(), "第一段箭頭輸出已發布");
+    wait_until_within("第一段箭頭輸出已到 RX", Duration::from_secs(30), || {
         rpc_rx_bytes(&r) >= rx_before.saturating_add(first.len() as u64)
     });
     let rx_before = rpc_rx_bytes(&r);
+    let base = rx_baseline(&rx);
     dev.push_rx(b"B => ");
-    wait_for("B =>  已由 RX reader 處理", || {
+    wait_reply_published(&rx, &base, b"B => ", "B =>  已發布");
+    wait_until_within("B =>  已由 RX reader 處理", Duration::from_secs(30), || {
         rpc_rx_bytes(&r) >= rx_before.saturating_add(b"B => ".len() as u64)
     });
     let running = r.call("command.get", &format!(r#"{{"cmd_id":"{cmd_id}"}}"#));

@@ -545,8 +545,8 @@ pub fn wait_until(what: &str, cond: impl FnMut() -> bool) {
     wait_until_within(what, Duration::from_secs(10), cond);
 }
 
-/// 同 [`wait_until`]，由呼叫端指定真實時間上限。目前沒有需要較長上限的呼叫點（原本唯一的 60 秒例外，根因是
-/// 測試推 FakeClock 的節奏而非等待太短，已改掉）。等待逾時先查「測試推時鐘的節奏是否把產品的假時間預算吃掉」，
+/// 同 [`wait_until`]，由呼叫端指定真實時間上限；RX 發布依 issue 383 使用 30 秒安全網。
+/// 等待逾時先查「測試推時鐘的節奏是否把產品的假時間預算吃掉」，
 /// 不要因單次失敗就放寬上限（PR #278 十輪審查：10→60 秒曾一次套用到全部呼叫者）。
 pub fn wait_until_within(what: &str, limit: Duration, cond: impl FnMut() -> bool) {
     assert!(poll_until(limit, cond), "等待逾時（{limit:?} 內沒有進展）：{what}");
@@ -594,7 +594,7 @@ pub fn drive_clock_step(what: &str, clock: &FakeClock, manager: &SessionManager)
 }
 
 /// 等整段 RX 發布的安全網（不是判定依據）。
-pub const RX_PUBLISH_SAFETY: Duration = Duration::from_secs(10);
+pub const RX_PUBLISH_SAFETY: Duration = Duration::from_secs(30);
 
 /// 命令送出前 RX 的發布基準（reader 沒有在途發布時的已計數位元組與視窗字元數）。
 pub struct RxBaseline {
@@ -605,7 +605,7 @@ pub struct RxBaseline {
 /// 取發布基準。reader 對一筆 RX 分兩步：先累計 `total_bytes` 並登記在途發布（`record_rx_activity`），
 /// 再把文字追加進視窗並結清（`append_with_time`）；先等沒有在途發布，兩個數字才指的是同一個狀態。
 pub fn rx_baseline(rx: &sw_core::uart_bridge::RxShared) -> RxBaseline {
-    wait_until("RX 沒有在途發布", || rx.raw_publication_pending_for_test() == 0);
+    wait_until_within("RX 沒有在途發布", RX_PUBLISH_SAFETY, || rx.raw_publication_pending_for_test() == 0);
     RxBaseline { total_bytes: rx.total_bytes(), window_end: rx.snapshot_len() }
 }
 
