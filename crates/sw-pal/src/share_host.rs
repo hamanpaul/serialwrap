@@ -48,6 +48,34 @@ pub fn bind_loopback(port: u16) -> io::Result<TcpListener> {
 pub fn open_pinned(path: &Path) -> io::Result<std::fs::File> {
     native::open_pinned(path)
 }
+/// 本次分享啟動的子程序。pid 會被重用，只有連同建立時間與映像路徑都相同才算同一個行程。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessMark {
+    pub pid: u32,
+    /// 平台原生的建立時間；只用來比對相等。
+    pub created: u64,
+    /// 由作業系統回報的執行檔完整路徑，不是啟動時傳入的字串。
+    pub image: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// 已經結束，或 pid 已由另一個行程使用；沒有終止任何行程。
+    Gone,
+    /// 確認是同一個行程，已終止並等到它結束。
+    Ended,
+    /// 仍在執行但無法證明就是它，或無法終止；呼叫端必須保留資源並說明。
+    Unproven,
+}
+impl ProcessMark {
+    /// 剛啟動、尚未回收的子程序；此時 pid 不可能被重用。
+    pub fn of(child: &std::process::Child) -> io::Result<Self> {
+        native::mark(child)
+    }
+    /// 終止同一個行程並等它結束。核對與終止使用同一個 handle，中間不會換成別的行程；不影響它的父子行程。
+    pub fn end(&self, limit: Duration) -> Ending {
+        native::end(self, limit)
+    }
+}
 /// 收到 Ctrl+C（Windows 另含 Ctrl+Break 與關閉視窗）時呼叫；Windows 每次都通知，POSIX 只通知第一次。
 pub fn on_stop_signal(notify: impl Fn() + Send + 'static) -> io::Result<()> {
     use crate::traits::SignalWait;
@@ -154,6 +182,32 @@ mod tests {
             assert_eq!(&reply, b"pong");
         }
         server.join().unwrap();
+    }
+    /// 只由下方測試以子程序執行；直接跑整套時立即返回。
+    #[test]
+    fn marked_child_process() {
+        if std::env::var_os("SW_TEST_SHARE_MARKED").is_some() {
+            std::thread::sleep(Duration::from_secs(120));
+        }
+    }
+    #[test]
+    fn only_the_same_process_is_ended() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "share_host::tests::marked_child_process", "--nocapture"]).env("SW_TEST_SHARE_MARKED", "1")
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = command.spawn().unwrap();
+        let mark = ProcessMark::of(&child).unwrap();
+        assert_eq!(mark.pid, child.id());
+        assert_eq!(Path::new(&mark.image).file_name(), std::env::current_exe().unwrap().file_name());
+        let limit = Duration::from_secs(10);
+        let reused = ProcessMark { created: mark.created + 1, ..mark.clone() };
+        assert_eq!(reused.end(limit), Ending::Gone, "pid 已由別的行程使用，原本的行程就已經結束");
+        let other = ProcessMark { image: format!("{}x", mark.image), ..mark.clone() };
+        assert_eq!(other.end(limit), Ending::Unproven);
+        assert!(child.try_wait().unwrap().is_none(), "身分不符時不得終止");
+        assert_eq!(mark.end(limit), Ending::Ended);
+        assert!(child.try_wait().unwrap().is_some());
+        assert_eq!(mark.end(limit), Ending::Gone);
     }
     #[test]
     fn identity_follows_the_directory_not_its_name() {

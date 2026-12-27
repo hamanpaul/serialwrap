@@ -13,6 +13,7 @@ use std::{
     process::{Child, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
 };
+use sw_pal::share_host::ProcessMark;
 use sw_share::{host::record::Home, wire::{Client, ConnectionCode}};
 
 struct Site(tempfile::TempDir);
@@ -43,6 +44,12 @@ impl Site {
     fn describe(&self, digest: &str) {
         let site = json!({"base":self.at("work"),"bin":self.at("bin"),"config":self.at("config.yaml"),"ports":self.at("ports.json"),
             "digest":digest,"public":self.at("bin/public")});
+        fs::write(self.at("site.json"), site.to_string()).unwrap();
+    }
+    /// 之後啟動的行程在第幾個步驟之後立即結束；0 為不中斷。
+    fn die_after(&self, step: u32) {
+        let mut site: Value = serde_json::from_slice(&fs::read(self.at("site.json")).unwrap()).unwrap();
+        site["die_after"] = step.into();
         fs::write(self.at("site.json"), site.to_string()).unwrap();
     }
     fn board(&self, serial: &str) {
@@ -437,6 +444,132 @@ fn stop_log_disposition_is_retryable_under_repeated_kills() {
         assert!(rounds < 200, "沒有進展");
     }
     assert!(rounds > 1 && ended.saved("rx.log") && ended.clean());
+}
+/// 只由補清測試以子程序執行，代表上一場分享留下、仍在執行的子程序；直接跑整套時立即返回。
+#[test]
+fn leftover_child_process() {
+    if std::env::var_os("SW_TEST_SHARE_LEFTOVER").is_some() {
+        std::thread::sleep(Duration::from_secs(120));
+    }
+}
+struct Leftover(Child);
+impl Leftover {
+    fn new() -> (Self, ProcessMark) {
+        let child = Command::new(std::env::current_exe().unwrap()).args(["--exact", "leftover_child_process", "--nocapture"])
+            .env("SW_TEST_SHARE_LEFTOVER", "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mark = ProcessMark::of(&child).unwrap();
+        (Self(child), mark)
+    }
+    fn alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+}
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+impl Ended {
+    fn children(&self, text: &str) {
+        fs::write(self.base().join("a".repeat(32)).join("processes.ndjson"), text).unwrap();
+    }
+}
+fn child(mark: &ProcessMark) -> String {
+    format!("{}\n", json!({"role":"serialwrapd","pid":mark.pid,"created":mark.created,"image":mark.image}))
+}
+/// 只終止建立時間與映像路徑都相同的行程；證明不了就全部保留並說明。
+#[test]
+fn stop_after_a_crash_ends_only_processes_proven_to_belong_to_the_share() {
+    // 仍在執行的同一個行程：結束它，再依選擇處置紀錄。
+    let ended = Ended::new();
+    let (mut left, mark) = Leftover::new();
+    ended.children(&child(&mark));
+    let out = ended.at("rx.log");
+    let (code, answer) = ended.stop(0, &["--keep-log", out.to_str().unwrap()]);
+    assert_eq!((code, &answer["log"]), (0, &json!(out)), "{answer}");
+    assert!(!left.alive() && ended.saved("rx.log") && ended.clean());
+    // 重開機或 pid 被重用：原本的行程已不在，現在使用這個 pid 的行程不能動。
+    let ended = Ended::new();
+    let (mut other, mark) = Leftover::new();
+    ended.children(&child(&ProcessMark { created: mark.created + 1, ..mark.clone() }));
+    assert_eq!(ended.stop(0, &["--discard-log"]).0, 0);
+    assert!(other.alive() && ended.clean());
+    // 無法證明：不終止、不刪除，連明確指定丟棄也一樣。
+    let ended = Ended::new();
+    ended.children(&child(&ProcessMark { image: format!("{}x", mark.image), ..mark.clone() }));
+    for args in [&["--discard-log"][..], &["--keep-log", out.to_str().unwrap()], &[]] {
+        let (code, answer) = ended.stop(0, args);
+        assert_eq!((code, &answer["error_code"]), (1, &json!("SHARE_CLEANUP_PENDING")), "{answer}");
+        assert!(answer["message"].as_str().unwrap().contains(&mark.pid.to_string()), "要指出是哪個行程：{answer}");
+        assert!(other.alive() && ended.source());
+    }
+    // 使用者自行結束那個行程之後，同一個命令就能做完。
+    drop(other);
+    assert_eq!(ended.stop(0, &["--discard-log"]).0, 0);
+    assert!(ended.clean());
+}
+#[test]
+fn stop_after_a_crash_keeps_everything_when_the_process_record_is_unreadable() {
+    let ended = Ended::new();
+    let (mut other, mark) = Leftover::new();
+    for bad in ["{}\n", "x\n", "{\"role\":\"serialwrapd\",\"pid\":0,\"created\":1,\"image\":\"x\"}\n"] {
+        ended.children(&format!("{}{bad}", child(&mark)));
+        assert_eq!(ended.stop(0, &["--discard-log"]).0, 1, "{bad}");
+        assert!(ended.source() && other.alive(), "{bad}：先看完整份記錄才決定要不要動手");
+    }
+    // 寫到一半的最後一列代表那個行程從未開始受管理，由作業系統隨 supervisor 一起結束。
+    ended.children("{\"role\":\"serialwrapd\",\"pi");
+    assert_eq!(ended.stop(0, &["--discard-log"]).0, 0);
+    assert!(ended.clean());
+}
+/// 上一場沒有清完，直接再開一場：留下的行程要先結束，才會碰 COM。
+#[test]
+fn share_after_a_crash_first_ends_leftovers_of_the_previous_share() {
+    let site = Site::new();
+    let mut share = site.share(&["COM5", "--json"]);
+    share.invitation();
+    share.child.kill().unwrap();
+    share.child.wait().unwrap();
+    site.everything_ended();
+    let journal: Value = serde_json::from_slice(&fs::read(site.at("work/journal.json")).unwrap()).unwrap();
+    let work = site.at("work").join(journal["generation"].as_str().unwrap());
+    // 正常啟動時就要記下兩個子程序。
+    let record = fs::read_to_string(work.join("processes.ndjson")).unwrap();
+    let roles: Vec<_> = record.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["role"].as_str().unwrap().to_string()).collect();
+    assert_eq!(roles, ["serialwrapd", "cloudflared"]);
+    let (mut left, mark) = Leftover::new();
+    fs::write(work.join("processes.ndjson"), format!("{record}{}", child(&mark))).unwrap();
+    let (code, out, _) = site.run(&["COM5", "--json"]);
+    assert_eq!((code, out.contains("SHARE_CLEANUP_PENDING")), (1, true), "RX 尚未處置：{out}");
+    assert!(!left.alive());
+    assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+}
+/// 分享在啟動、執行與收尾的每一個步驟之後被終止：子程序都要跟著結束，再執行一次 stop 就能清乾淨。
+#[test]
+fn share_killed_at_any_step_leaves_no_process_and_is_cleaned_by_the_next_stop() {
+    let site = Site::new();
+    let (mut before, mut after) = (0, 0);
+    for step in 1.. {
+        site.die_after(step);
+        let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+        let mut line = String::new();
+        share.out.read_line(&mut line).unwrap();
+        site.die_after(0);
+        if line.is_empty() { before += 1 } else { after += 1 }
+        let stopped = site.json(&["stop", "--discard-log"]);
+        let (code, _, log) = share.finish();
+        assert_eq!(stopped["ok"], true, "第 {step} 步：{log}");
+        site.everything_ended();
+        let left: Vec<_> = files(&site.at("work")).into_iter().filter(|p| p.file_name().unwrap() != "lock").collect();
+        assert!(left.is_empty(), "第 {step} 步之後留下 {left:?}");
+        if code != Some(DIED) {
+            assert!(!line.is_empty() && code == Some(0), "{log}");
+            break;
+        }
+    }
+    assert!(before >= 7, "建立記錄、目錄、啟動與記下子程序都要能在中間中止；目前只有 {before} 步");
+    assert!(after >= 1);
 }
 #[test]
 fn share_refuses_a_log_destination_inside_its_own_work_directory_before_opening_any_port() {

@@ -1,4 +1,5 @@
 //! 測試用 POSIX 實作；正式分享端不在此平台提供。
+use super::{Ending, ProcessMark};
 use crate::share_client::{LocalListener, LocalStream};
 use std::{
     fs::File,
@@ -9,6 +10,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
+    ptr,
     time::{Duration, Instant},
 };
 
@@ -40,6 +42,48 @@ pub fn isolate(command: &mut Command) {
             Ok(())
         });
     }
+}
+/// 建立時間（開機後的 tick）與執行檔路徑；行程不在或已是 zombie 時沒有映像路徑。
+fn look(pid: u32) -> Option<(u64, String)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // 行程名稱可含空白與括號，從最後一個右括號之後才開始數；建立時間是整列第 22 欄。
+    let created = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()?;
+    let image = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    Some((created, image.to_string_lossy().into_owned()))
+}
+pub fn mark(child: &std::process::Child) -> io::Result<ProcessMark> {
+    let (created, image) = look(child.id()).ok_or(io::ErrorKind::NotFound)?;
+    Ok(ProcessMark { pid: child.id(), created, image })
+}
+#[cfg(target_os = "linux")]
+pub fn end(mark: &ProcessMark, limit: Duration) -> Ending {
+    // SAFETY: 只取得指定 pid 的 pidfd；失敗時回負值。
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, mark.pid as libc::pid_t, 0) } as i32;
+    if fd < 0 {
+        return if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) { Ending::Gone } else { Ending::Unproven };
+    }
+    // SAFETY: fd 剛建立，由 File 唯一持有並關閉。
+    let held = unsafe { File::from_raw_fd(fd) };
+    let ended = |limit: Duration| {
+        let mut poll = libc::pollfd { fd: held.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: poll 為單一有效欄位；行程結束時 pidfd 變為可讀。
+        unsafe { libc::poll(&mut poll, 1, limit.as_millis().min(60_000) as i32) == 1 }
+    };
+    if ended(Duration::ZERO) {
+        return Ending::Gone;
+    }
+    match look(mark.pid) {
+        Some((created, _)) if created != mark.created => return Ending::Gone,
+        Some((_, image)) if image == mark.image => {}
+        _ => return if ended(Duration::ZERO) { Ending::Gone } else { Ending::Unproven },
+    }
+    // SAFETY: pidfd 固定指向上面核對過的行程，pid 之後被重用也不會送錯對象。
+    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, held.as_raw_fd(), libc::SIGKILL, ptr::null::<libc::siginfo_t>(), 0) };
+    if ended(limit) { Ending::Ended } else { Ending::Unproven }
+}
+#[cfg(not(target_os = "linux"))]
+pub fn end(_mark: &ProcessMark, _limit: Duration) -> Ending {
+    Ending::Unproven
 }
 pub fn report_pipe() -> io::Result<(File, File)> {
     let mut fds = [-1; 2];

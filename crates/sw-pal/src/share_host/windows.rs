@@ -1,4 +1,5 @@
 //! Windows 正式實作：限使用者 DACL、kill-on-close Job Object、named pipe 控制通道。
+use super::{Ending, ProcessMark};
 use crate::fs_ops::windows as acl;
 use std::{
     fs::File,
@@ -15,8 +16,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, SetHandleInformation, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE,
-        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        CloseHandle, SetHandleInformation, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY,
+        ERROR_PIPE_CONNECTED, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     },
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::{
@@ -32,7 +33,11 @@ use windows_sys::Win32::{
             ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
             PIPE_WAIT,
         },
-        Threading::{GetCurrentProcess, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW},
+        Threading::{
+            GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        },
     },
 };
 
@@ -86,6 +91,63 @@ pub fn bind_lifetime() -> io::Result<()> {
 }
 pub fn isolate(command: &mut Command) {
     command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+}
+fn created(process: HANDLE) -> Option<u64> {
+    let (mut created, mut other) = (FILETIME::default(), [FILETIME::default(); 3]);
+    let [exit, kernel, user] = &mut other;
+    // SAFETY: process 為呼叫端持有的有效 handle；四個輸出欄位可寫。
+    let known = unsafe { GetProcessTimes(process, &mut created, exit, kernel, user) } != 0;
+    known.then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+fn image(process: HANDLE) -> Option<String> {
+    let mut text = vec![0u16; 32_768];
+    let mut len = text.len() as u32;
+    // SAFETY: text 可寫入 len 個 u16；process 為有效 handle。
+    let known = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, text.as_mut_ptr(), &mut len) } != 0;
+    known.then(|| String::from_utf16(&text[..len as usize]).ok())?
+}
+pub fn mark(child: &std::process::Child) -> io::Result<ProcessMark> {
+    let process = child.as_raw_handle();
+    let (Some(created), Some(image)) = (created(process), image(process)) else { return Err(io::Error::last_os_error()) };
+    Ok(ProcessMark { pid: child.id(), created, image })
+}
+/// 開啟行程；`Ok(None)` 表示這個 pid 目前沒有行程。
+fn open_process(pid: u32, access: u32) -> io::Result<Option<File>> {
+    // SAFETY: 不繼承；失敗時回 null。
+    let handle = unsafe { OpenProcess(access, 0, pid) };
+    if handle.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) { Ok(None) } else { Err(error) };
+    }
+    // SAFETY: 剛取得的 handle 由此唯一持有；只借用它的關閉行為，不當成檔案讀寫。
+    Ok(Some(unsafe { File::from_raw_handle(handle) }))
+}
+pub fn end(mark: &ProcessMark, limit: Duration) -> Ending {
+    let query = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    // 沒有終止權限時仍要分辨「pid 已換人」與「無法處理」。
+    let (held, allowed) = match open_process(mark.pid, query | PROCESS_TERMINATE) {
+        Ok(None) => return Ending::Gone,
+        Ok(Some(held)) => (held, true),
+        Err(_) => match open_process(mark.pid, query) {
+            Ok(None) => return Ending::Gone,
+            Ok(Some(held)) => (held, false),
+            Err(_) => return Ending::Unproven,
+        },
+    };
+    let process = held.as_raw_handle();
+    // SAFETY: process 在 held 存活期間有效，且含 SYNCHRONIZE 權限。
+    let ended = |limit: Duration| unsafe { WaitForSingleObject(process, limit.as_millis().min(60_000) as u32) } == WAIT_OBJECT_0;
+    if ended(Duration::ZERO) {
+        return Ending::Gone;
+    }
+    match created(process) {
+        Some(now) if now != mark.created => return Ending::Gone,
+        Some(_) if allowed && image(process).as_ref() == Some(&mark.image) => {}
+        _ => return if ended(Duration::ZERO) { Ending::Gone } else { Ending::Unproven },
+    }
+    // SAFETY: 同一個 handle 剛核對過建立時間與映像路徑；失敗時由下方等待結果判斷。
+    unsafe { TerminateProcess(process, 1) };
+    if ended(limit) { Ending::Ended } else { Ending::Unproven }
 }
 pub fn open_pinned(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
@@ -186,11 +248,8 @@ mod tests {
     };
     use crate::share_host::on_stop_signal;
     use windows_sys::Win32::{
-        Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
-        System::{
-            Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT},
-            Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE},
-        },
+        Foundation::WAIT_TIMEOUT,
+        System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT},
     };
     const ROLE: &str = "SW_TEST_SHARE_HOST_ROLE";
     fn role(name: &str) -> Command {
