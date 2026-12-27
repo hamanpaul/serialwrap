@@ -501,6 +501,8 @@ pub enum Effect {
     },
     /// P6 增補 #10：release 時關閉全部 console。
     ConsoleCloseAll,
+    /// issue 393 O3/O4：DUT 移除時撤銷 serial console 的重開資格並釋放 handle。
+    ConsoleStopSerial,
     /// issue 329（BC-39 L1）：release 時關閉 `keep` 以外的全部 console；`keep` 為外部仍開著（或掃描失敗而不知道）的
     /// PTY console，fd、路徑與 client id 不變。close 世代照 `ConsoleCloseAll` 遞增。沒有任何保留時仍送 `ConsoleCloseAll`。
     ConsoleCloseAllExcept {
@@ -2841,6 +2843,8 @@ impl SessionCore {
             {
                 // 0.5.3 收斂（Q6 優先於 Q5）：停止期間的裝置事件以最後一個為準；例如改指 → 拔除又插回 → 再改指，收尾
                 // 照改指，不因中間的插回而接回新路徑。
+                // issue 393 O4：停止途中拔除也要放開 com0com console；直接拔除時由 `human_phase1` 送出。
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 stop.post_kind = Some(kind);
                 return effects;
             }
@@ -2852,6 +2856,7 @@ impl SessionCore {
                 kind,
                 StopKind::Removed | StopKind::Rebound | StopKind::IoError
             ) {
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 stop.post_kind = Some(kind);
             } else if let Some(waiter) = waiter {
                 effects.push(Effect::Reply(
@@ -2900,6 +2905,7 @@ impl SessionCore {
                 )
             {
                 // 同上：停止期間的裝置事件以最後一個為準（Q6 優先於 Q5）。
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 pending.post_kind = Some(kind);
                 return effects;
             }
@@ -2911,6 +2917,7 @@ impl SessionCore {
                 kind,
                 StopKind::Removed | StopKind::Rebound | StopKind::IoError
             ) {
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 pending.post_kind = Some(kind);
             } else if let Some(waiter) = waiter {
                 effects.push(Effect::Reply(

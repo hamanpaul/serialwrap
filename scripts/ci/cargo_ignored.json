@@ -9,6 +9,7 @@
   "cargo:sw-daemon::cap_windows_com_p7::cap_windows_com__p7_event_fire": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
   "cargo:sw-daemon::cap_windows_com_p7::cap_windows_com__p7_login_ready": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
   "cargo:sw-daemon::cap_windows_com_p7::cap_windows_com__p7_quiet_banner_zero_tx": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
+  "cargo:sw-daemon::console_ports::cap_windows_native__p2_p3_p4_p6_console_ports": "原生 Windows 專用；由 Windows gate 以 `--ignored cap_windows_native__` 執行。",
   "cargo:sw-daemon::daemon_process::cap_interactive_desktop__windows_console_ctrl_triggers_orderly_stop": "需要登入中的 Windows 桌面；由擁有者主機的互動桌面 gate 執行。",
   "cargo:sw-daemon::dispatch::cap_posix_pty__wp59_attach_health_shape": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
   "cargo:sw-daemon::launcher::cap_windows_native__launcher_gui_subsystem": "原生 Windows 專用；由 Windows gate 以 `--ignored cap_windows_native__` 執行。",

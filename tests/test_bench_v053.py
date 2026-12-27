@@ -396,7 +396,7 @@ def test_metrics_table_is_consistent_with_plan():
     for s in SPECS.values():
         assert s.owner_target in (10, 100, None), s.id
         assert s.threshold.text and s.scenario and s.subcommand, s.id
-        if s.id.startswith("guard.") or s.id == "command.total_p50_ms":
+        if s.id.startswith("guard.") or s.id in ("command.total_p50_ms", "mgmt.setup_installed_ms"):
             assert s.owner_target is None, s.id
         elif s.subcommand in ("size",) or s.id.startswith("memory."):
             assert s.owner_target == 10, s.id
@@ -593,6 +593,9 @@ def test_assert_inside_refuses_paths_outside_the_sandbox():
         isolation.assert_inside("/srv/x/sw.root", env)
     assert not isolation.is_sandbox_root("/tmp/other")
     assert not isolation.is_sandbox_root("/tmp/sw.")
+    # 非 POSIX 只整理字面：不加磁碟機代號，`..` 仍會被算出沙箱外
+    assert isolation.canonical(root, posix=False) == root
+    assert isolation.canonical(f"{root}/../other", posix=False) == "/tmp/other"
 
 
 # ------------------------------------------------------------------ size 子命令與 size-gate
@@ -1427,3 +1430,22 @@ def test_cli_long_idle_records_the_25_minute_window_in_the_snapshot(tmp_path):
     assert cli.main(argv, _deps(_fake_runner(cand_factor=500.0)), out=lambda m: None) == 0
     data = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))
     assert {m["params"]["idle_duration"] for m in data["metrics"]} == {cli.LONG_IDLE_S}
+
+
+def test_validation_evidence_is_additive_and_legacy_raw_can_be_rejudged():
+    legacy = _raw([1440.0] * 3, [14.0] * 3)
+    updated = json.loads(json.dumps(legacy))
+    updated['meta'] = {'collect_logs': [{'run_details': [
+        {'round': 0, 'side': 'base', 'extras': {'validated_outputs': [{'result': {'ok': True}}]}}
+    ]}]}
+    assert [r.to_dict() for r in judge.rejudge(legacy, SPECS)] == [
+        r.to_dict() for r in judge.rejudge(updated, SPECS)]
+
+
+def test_collect_keeps_output_summary_without_a_failed_metric_number():
+    def runner(*_):
+        return _result(values={}, extras={'unreported': {'mgmt.doctor_ms': 'rc=0 stdout={"ok":false}'}})
+    entries, log = schedule.collect('mgmt_main', ['mgmt.doctor_ms'], 'host', 1, runner,
+                                    load_fn=lambda: 1, warmup=False)
+    assert all(s['value'] is None and '"ok":false' in s['error'] for side in ('base', 'cand') for s in entries[0][side])
+    assert log['run_details'][0]['extras']['unreported']['mgmt.doctor_ms'] == 'rc=0 stdout={"ok":false}'

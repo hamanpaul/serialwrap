@@ -6,6 +6,7 @@ fn state() -> (Arc<Com0comState>, Sender<ReaderEvent>) {
     let (sender, receiver) = bounded(4);
     (
         Arc::new(Com0comState {
+            absent_completions: AtomicU32::new(0),
             reads: Mutex::new(ReadQueue {
                 receiver,
                 buffered: VecDeque::new(),

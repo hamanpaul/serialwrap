@@ -132,6 +132,8 @@ enum Mode {
 struct IoState {
     mode: Mode,
     read_limit: usize,
+    write_error: Option<PalErrorKind>,
+    write_attempts: usize,
     written: Vec<u8>,
     input: VecDeque<u8>,
     eof: bool,
@@ -189,6 +191,10 @@ impl IoShared {
 
     fn write_now(&self, data: &[u8]) -> PalResult<usize> {
         let mut st = lock(&self.st);
+        st.write_attempts += 1;
+        if let Some(kind) = st.write_error {
+            return Err(PalError::plain(kind, "測試注入的 console 寫入錯誤"));
+        }
         if st.closed {
             return Err(PalError::plain(
                 PalErrorKind::BrokenPipe,
@@ -227,6 +233,8 @@ impl FakeIo {
             st: Mutex::new(IoState {
                 mode,
                 read_limit: usize::MAX,
+                write_error: None,
+                write_attempts: 0,
                 written: Vec::new(),
                 input: VecDeque::new(),
                 eof: false,
@@ -304,6 +312,16 @@ impl FakeConsoleRef {
 
     pub fn set_client_id(&self, cid: &str) {
         lock(&self.shared.st).client_id = Some(cid.to_string());
+    }
+
+    /// issue 393：注入已完成但逾時／真正失敗的寫入，與尚在排隊的 Ok(0) 區分。
+    pub fn set_write_error(&self, kind: Option<PalErrorKind>) {
+        lock(&self.shared.st).write_error = kind;
+        bump();
+    }
+
+    pub fn write_attempts(&self) -> usize {
+        lock(&self.shared.st).write_attempts
     }
 
     pub fn written(&self) -> Vec<u8> {

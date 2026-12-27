@@ -209,7 +209,7 @@ mod unit_tests {
 
     #[test]
     fn tcp_console_listener_and_io_cover_accept_read_waker_write_and_errors() {
-        let mut listener = bind().expect("bind loopback console");
+        let mut listener = bind_at(0).expect("bind loopback console");
         // 無連線時 accept 零逾時回 Ok(None)。
         assert!(listener.accept(Duration::ZERO).unwrap().is_none());
 

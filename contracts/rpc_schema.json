@@ -3,6 +3,7 @@
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/rpc_schema.json",
   "title": "serialwrap RPC contract",
   "x-catalog-revision": 26,
+  "x-serial-console": {"rust_only":true,"config_key":"windows.serial_console","lifetime":"有 bridge 時持有 console_port；peer 不在的零進展完成／逾時只丟顯示。真正 I/O 錯誤關閉後以 1、2、4、8、16、30 秒退避重開，成功歸零；主動移除、session 結束、daemon 停止取消重開並釋放。","diagnostics":"session.list、session.console_list 的 serial_console；com0com console 列附 transport=com0com、peer_port。未開成時保留 error 原因。","helper":"sw-com0com-helper install --pair CNCA0=COM22,CNCB0=COM23 [--physical-port COM3]；需管理員，FriendlyName 失敗只 WARNING；daemon 不寫登錄。"},
   "x-console-ports": {"rust_only": true,"config_key": "windows.console_ports","key": "裝置 by_id；Windows 為實體 COM 名","value": {"type": "integer","minimum": 1024,"maximum": 65535},"invalid_entries": "逐筆忽略並 WARNING；重複 port 的所有相關筆目與有效 RPC port 衝突的筆目均拒絕","windows_close": "SO_EXCLUSIVEADDRUSE；accepted socket 零 linger，關閉以 TCP reset 丟棄未送出的 console 輸出，避免等待狀態阻擋立即重綁", "bind": "127.0.0.1；未設定使用隨機 port；綁定失敗退回隨機 port 並只 WARNING 一次","lifetime": "session；同裝置 reattach、clear、換 template 保留；異板改綁先關舊 listener 與 clients，再依新裝置設定重建；session 移除或 daemon 停止釋放"},
   "x-wire": {
     "framing": "ndjson",
@@ -140,6 +141,7 @@
         "hint"
       ]
     },
+    "SerialConsoleStatus": {"type":"object","x-rust-only":true,"properties":{"transport":{"const":"com0com"},"console_port":{"type":"string"},"peer_port":{"type":"string"},"connected":{"type":"boolean"},"error":{"type":["string","null"]}},"required":["transport","console_port","peer_port","connected","error"],"additionalProperties":false},
     "SessionPublic": {
       "type": "object",
       "x-order-stale-suffix": ["stale", "stale_reason"],
@@ -201,6 +203,7 @@
         "console_endpoint"
       ],
       "properties": {
+        "serial_console": {"$ref":"#/$defs/SerialConsoleStatus","x-rust-only":true},
         "session_id": {
           "type": "string"
         },
@@ -1018,6 +1021,8 @@
         "interactive_owner"
       ],
       "properties": {
+        "transport": {"const":"com0com","x-rust-only":true},
+        "peer_port": {"type":"string","x-rust-only":true},
         "client_id": {
           "type": "string",
           "pattern": "^[0-9a-f]{12}$"
@@ -5503,6 +5508,7 @@
           "session"
         ],
         "properties": {
+          "serial_console": {"$ref":"#/$defs/SerialConsoleStatus","x-rust-only":true},
           "ok": {
             "type": "boolean",
             "const": true

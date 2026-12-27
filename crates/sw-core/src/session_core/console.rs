@@ -2429,6 +2429,9 @@ impl SessionCore {
         let before = self.human.ownership.interactive_owner.clone();
         self.human.ownership.reset_for_stop();
         self.after_owner_change(before);
+        if *kind == StopKind::Removed {
+            fx.push(Effect::ConsoleStopSerial);
+        }
         if *kind == StopKind::Release {
             // issue 329：保留判定在 release 受理時算一次（回覆的 closed／retained 與此處一致）；已 RELEASED 再 release
             // 等沒有預先判定的路徑於此判定。

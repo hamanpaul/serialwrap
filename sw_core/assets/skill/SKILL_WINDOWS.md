@@ -210,6 +210,32 @@ serialwrap session list
 
 指定埠綁不到時只記一次 WARNING 並退回隨機埠。以 `session list` 的 `console_endpoint` 連線，同時檢查 `console_port_configured`、`console_port_fallback` 與 `console_port_error`；`console_port_endpoint` 為 listener 的診斷地址，RELEASED 時仍保留（`console_endpoint` 維持 null）；指定與隨機 bind 都失敗時端點為 null，原因包含兩次失敗，後續 attach 成功更新診斷。`doctor` 顯示原因與實際端點，無 listener 時明示，無法取得清單時不宣稱成功。reattach、clear、換 template 保留同一個 session listener 與 port（含 fallback）；保留範圍限同一個 session、同一個 `device_by_id`。與 0.5.2 相同，`session bind` 改變裝置名稱會斷開全部 console、清掉清單與 primary 並關閉 listener，新裝置使用全新 hub 與獨立 RX 通道，舊 hub 收不到新板資料。bind 最多等兩秒確認舊 clients 與 listener 關閉；逾時記一次 WARNING 並成功，舊 hub 自行收尾，清單照常回應。同固定 port 在等待後仍綁不到時退回隨機。下次 attach 重建；同次掃描確認的 `COM20`／`\\.\COM20` 均可查到設定，兩者間改綁仍斷線重連、固定 port 不變。名稱歧義時不採用並以 WARNING 說明原因。清單只短暫讀取裝置相符的不可變診斷快照，不等 hub 或改綁作業；診斷在查詢期間換版時該次留空；session 移除或 daemon 停止也會關閉 listener。修改這項設定需重啟 daemon，`daemon reload` 不讀 config.yaml。Python 0.4.x 不變。
 
+## com0com 序列 console（Rust 0.5.3，issue 393）
+
+`serialwrap setup --with-com0com` 安裝選用驅動；另在系統管理員 PowerShell 以 bundle 的 helper 建立 **console 專用** pair（與 DUT 的 COM20:COM21 分開）：
+
+```powershell
+& '<bundle>\bin\sw-com0com-helper.exe' install --pair CNCA0=COM22,CNCB0=COM23 --physical-port COM3
+```
+
+`COM3` 是實體 DUT 的識別名稱，這個命令不會開啟它。`--physical-port` 可省略；指定時將 COM22 的 FriendlyName 設成 `c0c-COM3`、COM23 設成 `c0c-swrap-COM22-COM3`。更新名稱需要系統管理員；失敗只警告，不影響 pair 或 daemon。daemon 本身不寫登錄。
+
+在 `config.yaml` 設定，再重新啟動 daemon：
+
+```yaml
+windows:
+  serial_console:
+    COM3: {console_port: COM22, peer_port: COM23}
+```
+
+daemon 獨占 **COM22**；人類在 Tera Term／PuTTY 的 **Serial 模式開 COM23**，不要開 COM22 或直接開 DUT。只有連上的對應 session 才會開 console 埠；peer 未開或開後關閉時，daemon 仍持有 COM22。寫入逾時且沒有前進會丟棄該 console 的顯示，之後有新輸出再試，不重播已丟棄內容；UART、WAL 與其他 console 不受影響。真正裝置 I/O 錯誤才關閉並依 1、2、4、8、16、30 秒退避重開；成功歸零，主動移除 console、session 結束或 daemon 停止則取消重開並釋放 handle。
+
+DUT 移除時會釋放 console handle 並取消尚未到期或仍在開啟中的重開；下次 bridge 接上才重新啟用。設定名稱會以同一次裝置掃描確認的同板名稱解析，`COM20` 與 `\\.\COM20` 可互查；同板別名改綁仍關閉舊 hub、建立新 hub 並重開同一 pair，異板只採用新板的 pair。名稱或 pair 有歧義時不開啟並記 WARNING。
+
+`serialwrap session list` 與 `serialwrap session console-list --selector COM0` 的 `serial_console` 提供 `transport: com0com`、`console_port`、`peer_port`、`connected`、`error`；console 列也附 transport 與 peer，沒開成時可從 error 看原因。開啟／關閉／重開記 INFO，開不起來記 WARNING；相同錯誤在恢復前不重複記錄。
+
+若 setupc 回報 COM 號被 **ComDB 保留／logged as in use**，先在裝置管理員開啟「顯示隱藏的裝置」，確認號碼是否仍屬於有效或離線裝置。優先選另一組未占用號碼並同步修改設定；只在確認舊裝置已淘汰後，才由管理員移除其隱藏裝置／解除舊號碼保留。不要強制搶占、直接改寫 ComDB，或移除仍在使用的埠。helper 會保留 setupc stdout／stderr 的原因供判斷。
+
 ## 6. Tera Term 連線（建議走 Telnet）
 
 console listener 講 **Telnet**（server 主動協商 char-mode + 遠端回顯，#131）：

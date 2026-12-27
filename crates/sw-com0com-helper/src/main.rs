@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 fn usage() -> ! {
-    eprintln!("用法：sw-com0com-helper install|remove --pair CNCA0=COM20,CNCB0=COM21");
+    eprintln!("用法：sw-com0com-helper install|remove --pair CNCA0=COM22,CNCB0=COM23 [--physical-port COM3（只限 install）]");
     std::process::exit(2);
 }
 
@@ -59,8 +59,16 @@ fn run() -> Result<(), String> {
         usage();
     }
     let pair = parse_pair(&args.next().unwrap_or_else(|| usage()))?;
-    if args.next().is_some() {
-        usage();
+    let physical = match args.next().as_deref() {
+        None => None,
+        Some("--physical-port") if action == "install" => Some(args.next().unwrap_or_else(|| usage())),
+        _ => usage(),
+    };
+    if args.next().is_some() { usage(); }
+    if let Some(physical) = &physical {
+        let info = sw_pal::com0com::PairInfo { index: 0, a_name: pair.0.clone(), b_name: pair.1.clone() };
+        sw_pal::com0com::set_friendly_names_with(&info, physical, &mut |_, _| Ok(()))
+            .map_err(|error| error.py_message)?;
     }
     let setupc = setupc_path()?;
 
@@ -75,7 +83,7 @@ fn run() -> Result<(), String> {
                 Ok(installed) => installed,
                 Err(install_error) => {
                     let after = sw_pal::com0com::list_pairs(&setupc)
-                        .map_err(|list_error| list_error.py_message)?;
+                        .map_err(|list_error| format!("{}；確認 pair 亦失敗：{}", install_error.py_message, list_error.py_message))?;
                     after
                         .into_iter()
                         .find(|item| {
@@ -90,6 +98,12 @@ fn run() -> Result<(), String> {
             "com0com pair 已就緒 {} / {}",
             installed.a_name, installed.b_name
         );
+        if let Some(physical) = physical {
+            match sw_pal::com0com::set_friendly_names(&installed, &physical) {
+                Ok(warnings) => for warning in warnings { eprintln!("WARNING: {warning}"); },
+                Err(error) => eprintln!("WARNING: FriendlyName 未更新：{}", error.py_message),
+            }
+        }
     } else {
         let installed = sw_pal::com0com::list_pairs(&setupc).map_err(|error| error.py_message)?;
         let Some(pair_info) = installed.into_iter().find(|item| {
