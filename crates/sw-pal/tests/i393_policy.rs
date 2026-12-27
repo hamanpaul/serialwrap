@@ -12,6 +12,22 @@ fn o2_o6_write_completion_classification() {
 }
 
 #[test]
+fn o2_o3_o6_win32_timeouts_and_only_our_timeout_cancellation_keep_handle() {
+    for code in [121, 1460] { // ERROR_SEM_TIMEOUT、ERROR_TIMEOUT。
+        let mut error = PalError::plain(PalErrorKind::InvalidInput, "Win32 write timeout");
+        error.winerror = Some(code);
+        assert_eq!(classify_write(&Err(error)), WriteDisposition::DropDisplay);
+    }
+    let mut aborted = PalError::plain(PalErrorKind::Io, "ERROR_OPERATION_ABORTED");
+    aborted.winerror = Some(995);
+    let own_timeout = sw_pal::console_com0com::write_completion_error(aborted.clone(), true);
+    assert_eq!(classify_write(&Err(own_timeout)), WriteDisposition::DropDisplay);
+    let external_abort = sw_pal::console_com0com::write_completion_error(aborted.clone(), false);
+    assert_eq!(external_abort, aborted, "O3：外部中止保留真正的 I/O 錯誤");
+    assert_eq!(classify_write(&Err(external_abort)), WriteDisposition::Remove);
+}
+
+#[test]
 fn o7_setupc_failure_keeps_stdout_and_stderr() {
     let error = sw_pal::com0com::setupc_result(false, 1, b"COM22 is logged as in use", b"install failed").unwrap_err();
     assert!(error.py_message.contains("COM22 is logged as in use"));
