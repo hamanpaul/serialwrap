@@ -15,7 +15,7 @@ from pathlib import Path
 
 TEMPLATE = Path(__file__).resolve().parents[2] / "tools" / "share" / "bootstrap.ps1"
 RELEASES = "https://github.com/hamanpaul/serialwrap/releases/download"
-GUIDE = "https://github.com/hamanpaul/serialwrap/blob/{tag}/docs/share-uart.md"
+GUIDE = "https://github.com/hamanpaul/serialwrap/blob/{tag}/docs/share.md"
 HELPER = "bin/serialwrap-share.exe"
 PROGRAMS = {"CLI_SHA256": "serialwrap.exe", "DAEMON_SHA256": "serialwrapd.exe", "HELPER_SHA256": "serialwrap-share.exe"}
 BOM = b"\xef\xbb\xbf"

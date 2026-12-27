@@ -1,6 +1,8 @@
 # 單一 UART 分享（issue 414）
 
-S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**WSL／Linux 已提供 `connect` 連線端，Windows 已提供 `share` 分享端；bootstrap、發行打包與真公網／實機證據仍缺，整體功能未達發布門檻**。
+怎麼分享、連線、停止與安全須知見[分享一條 UART](share.md)；本文是設計與驗證界線。
+
+S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**連線端、分享端、免安裝 bootstrap、發行打包與停止後補清都已實作；原生 Windows、真公網與實機證據仍缺，整體功能未達發布門檻**。
 
 | 範圍 | 狀態與界線 |
 |---|---|
@@ -9,7 +11,7 @@ S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**WSL
 | W1 | 原生可行性尚未完成。 |
 | W4 | WSL／Linux 臨時 bench 已接入獨立 helper：私有 pipe、owner-only Unix socket、benches、close、resume 與 submit 不重送。分享端正式停止時，閘道對已認證的連線送出 `ended`；沒有收到通知的斷線不能推論已結束。 |
 | W5 | Windows 分享端 `serialwrap share`／`share stop`／`share status` 已接入：supervisor 狀態機、限目前使用者的工作目錄與停止通道、Job Object、固定 Telnet URL、公開入口自測後才公布連線碼、RX 紀錄處置。Linux 以假 daemon／假隧道跑完整流程；Windows 專屬行為只做到交叉編譯，原生實跑待補（見〈W5 驗證界線〉）。 |
-| W6 | bootstrap、隨附元件打包、程式占檔與重開後補清尚未實作。目前需自行把 `serialwrap-share.exe`、`serialwrapd.exe`、`cloudflared.exe` 放在 `serialwrap.exe` 同目錄。 |
+| W6 | 免安裝 bootstrap、發行 bundle 納入分享用執行檔、行程身分核對與可續做的補清已實作。bootstrap 以本機假 mirror 與 Linux 的 PowerShell 7 執行；平台區段（ACL、Windows PowerShell 5.1）只有原生測試，尚未實跑（見〈W6 首次使用與打包〉）。 |
 | W7：S6～S17 與發布門檻 | 尚未完成。其他 COM 零開埠、撤權後零派送、合法命令及本機 console 同步可見三者須同時有證據，才能宣告 issue 414 完成。 |
 
 W2 的私有啟動介面為 `serialwrapd --share-device COM5 --share-root <既有絕對私有根> --share-report-pipe <繼承的寫入 pipe handle> --share-generation <32 位十六進位世代>`。四項必須一起提供；`--share-device` 只接受 `COM1`～`COM65535`，可忽略大小寫，不接受路徑或前置零。這些參數供 supervisor 使用，不改 Python 0.4.x CLI 或既有 help golden。
@@ -22,7 +24,7 @@ Z3 要求 TLS／WebSocket 僅連入獨立 helper，兩支主執行檔體積增�
 
 ## Windows 分享端（W5）
 
-同一目錄須有 `serialwrap.exe`、`serialwrapd.exe`、`serialwrap-share.exe` 與 `cloudflared.exe`。隧道程式固定為 cloudflared 2026.12.2 Windows amd64，SHA-256 必須是 `6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264`；不符就不執行，也不開啟任何 COM。
+`serialwrap.exe` 先找同目錄的 `serialwrap-share.exe`，沒有時改用同一安裝根、同版本的 `versions\<版本>\bin\`；`serialwrapd.exe` 與 `serialwrap-share.exe` 同目錄。`cloudflared.exe` 可放在程式同目錄，或分享工作目錄 `%TEMP%\serialwrap-share-<使用者 SID>\`（安裝版的程式目錄有完整性清單，不能放額外檔案）。隧道程式固定為 cloudflared 2026.12.2 Windows amd64，SHA-256 必須是 `6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264`；不符就不執行，也不開啟任何 COM。
 
 ```console
 PS> serialwrap share COM5 --profile prpl-template --baud 115200
@@ -45,7 +47,7 @@ PS> serialwrap share stop --discard-log
 
 **停止。** Ctrl+C、`serialwrap share stop`、八小時到期都走同一個順序：先撤銷邀請、續連權與現有連線，再停隧道、本機 console 與 daemon，最後才詢問 RX 紀錄。supervisor 被強制結束時，閘道隨行程消失，其餘子程序由 Job Object 結束；留下的 RX 紀錄用 `serialwrap share stop` 處置。不能確認子程序已結束時回 `SHARE_CLEANUP_PENDING`，不宣稱 COM 已釋放。
 
-**執行中異常。** 隧道程式結束時撤銷遠端授權並保留本機 console，要恢復遠端須重新分享（新隧道的 hostname 不同）。隔離 daemon 結束時，只有 USB 序號足以辨識而且相同，才用原 URL 與原授權重新接上；接上之後會再核對一次，通過前不派送任何遠端命令；沒有可辨識序號、換了板子、五分鐘內沒回來或反覆結束時不沿用授權，受邀者會看到 `SHARE_DAEMON_DOWN`，五分鐘後自動停止。
+**執行中異常。** 隧道程式結束時撤銷遠端授權並保留本機 console，要恢復遠端須重新分享（新隧道的 hostname 不同）。隔離 daemon 結束時，只有 USB 序號足以辨識而且相同，才用原 URL 與原授權重新接上；接上之後會再核對一次，通過前不派送任何遠端命令；沒有可辨識序號（例如 com0com 虛擬埠）、換了板子、五分鐘內沒回來或反覆結束時不沿用授權，受邀者會看到 `SHARE_DAEMON_DOWN`，五分鐘後自動停止。
 
 | 結束碼 | 意義 |
 |---|---|
@@ -56,7 +58,7 @@ PS> serialwrap share stop --discard-log
 
 | 錯誤碼 | 意義 |
 |---|---|
-| `SHARE_UNSUPPORTED` | 不是 Windows，或找不到同目錄的 `serialwrap-share.exe` |
+| `SHARE_UNSUPPORTED` | 不是 Windows，或找不到隨附的 `serialwrap-share.exe` |
 | `SHARE_DEVICE_EXCLUDED` | COM 被排除，或裝置已不是開始時的那一個 |
 | `DEVICE_NOT_FOUND` | 找不到指定的 COM，或沒有可分享的 COM |
 | `SHARE_PROVIDER_UNAVAILABLE` | 缺少隧道程式、無法啟動，或沒有取得公開入口 |
@@ -77,9 +79,24 @@ PS> serialwrap share stop --discard-log
 
 真公網、真 cloudflared、實體 UART 與 Tera Term 同步觀看屬 W7，維持 **BLOCKED-OWNER**。
 
+## W6 首次使用與打包
+
+**信任鏈。** Release 頁面的一行命令釘住 `serialwrap-share-<版本>.ps1` 的 SHA-256，下載到記憶體、核對後執行同一份 bytes。腳本由 `scripts/rust/share_bootstrap.py` 依實際發布的 Windows zip 與 tag 產生，釘住 zip、三支執行檔與 cloudflared 的固定版本位址和 SHA-256；`release_assets.py validate-assets` 會重新產生並逐位元組比對。沒有可改變下載來源的參數或環境變數。
+
+**執行。** 下載物全部在記憶體核對通過，才在分享工作目錄下建立只限目前使用者的 `bundle-<32 位十六進位>` 並寫入。寫入後以禁止改寫與刪除的 handle 重新核對，持有到 `serialwrap.exe share` 結束，核對與執行之間沒有可替換的空檔。核對失敗、下載中斷或寫入失敗都不執行，也不留半成品。
+
+**清理。** 分享結束且沒有 `journal.json` 時刪除自己的 `bundle-*`；還有紀錄待處置時保留，`-Stop` 核對後重用同一份，不必重新下載。清理前先獨占開啟清單內的每個檔案，任一個使用中就整包不動；清單以外的檔案、不符命名的目錄與連結一律保留。
+
+**打包。** Linux bundle 納入 `serialwrap-share-client`，Windows bundle 納入 `serialwrap-share.exe`，都放在 `versions/<版本>/bin/`，並記入 manifest 的 `components.share`。Windows 另記錄 cloudflared 的固定版本、位址與 SHA-256，bundle 本身不含它。固定版本的唯一來源是 `tools/share/provider.json`。
+
+**驗證界線。** `tests/test_share_bootstrap.py` 在 Linux 以 PowerShell 7 執行正式腳本，只替換「平台」區段。以下須在原生 Windows 執行，尚無證據：
+
+- `scripts/stage0/win-pytest.sh -m windows_native tests/test_share_bootstrap.py`：Windows PowerShell 5.1 與 pwsh 執行未替換的腳本，核對路徑含空白與非 ASCII、目錄 ACL、摘要不符、執行中的檔案不被刪除。使用假執行檔與本機 mirror，不開 COM。
+- 乾淨 Windows 11 標準使用者、Ctrl+C 在 Windows 主控台的行為、防毒對一行命令的反應，屬 W7。
+
 ## WSL／Linux 連線端（W4）
 
-同 bundle 的 `serialwrap-share-client` 必須與 `serialwrap` 放在同一目錄。以 `serialwrap connect 'sw1:…'` 領取；避免 shell history 與 argv 留碼時，執行 `serialwrap connect --code-stdin`，輸入一行碼（TTY 關閉回顯）。成功 JSON 含 `code`（`share-` 臨時代號）及 `com`。
+同 bundle 的 `serialwrap-share-client` 必須與 `serialwrap` 放在同一目錄（發行 bundle 已在 `versions/<版本>/bin/`）。以 `serialwrap connect 'sw1:…'` 領取；避免 shell history 與 argv 留碼時，執行 `serialwrap connect --code-stdin`，輸入一行碼（TTY 關閉回顯）。成功 JSON 含 `code`（`share-` 臨時代號）及 `com`。
 
 ```bash
 serialwrap --bench share-<代號> session list
