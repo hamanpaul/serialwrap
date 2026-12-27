@@ -29,3 +29,23 @@ pub fn bind_loopback_console_at(port: u16) -> PalResult<Box<dyn ConsoleListener>
         windows::bind_at(port)
     }
 }
+
+/// issue 414：分享端固定 console 入口用；與 daemon console 相同的獨占旗標與 loopback 限制，nonblocking。
+pub(crate) fn bind_loopback_listener(port: u16) -> std::io::Result<std::net::TcpListener> {
+    #[cfg(unix)]
+    {
+        posix::bind_raw(port).map_err(std::io::Error::from_raw_os_error)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+        let listener = windows::bind_raw(port).map_err(|e| std::io::Error::other(e.py_message))?;
+        // Winsock 建立的 socket 預設可繼承；supervisor 之後啟動的子程序不得留住這個埠。
+        // SAFETY: listener 持有有效 socket，只取消繼承旗標。
+        if unsafe { SetHandleInformation(listener.as_raw_socket() as _, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(listener)
+    }
+}

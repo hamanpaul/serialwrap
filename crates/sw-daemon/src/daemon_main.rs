@@ -100,6 +100,10 @@ pub struct DaemonArgs {
     pub profile_dir: PathBuf,
     pub socket: String,
     pub lock: PathBuf,
+    pub share_device: Option<String>,
+    pub share_root: Option<PathBuf>,
+    pub share_report_pipe: Option<u64>,
+    pub share_generation: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -308,9 +312,18 @@ pub fn parse_args(argv: &[String], paths: &RuntimePaths) -> Result<DaemonArgs, (
 }
 
 fn parse_args_width(argv: &[String], paths: &RuntimePaths, width: usize) -> Result<DaemonArgs, (i32, String)> {
+    parse_args_tracking_share(argv, paths, width, &mut false)
+}
+
+/// 模式判定與正式解析共用消耗順序；help／解析錯誤之後的參數不再影響環境選擇。
+fn parse_args_tracking_share(argv: &[String], paths: &RuntimePaths, width: usize, share_seen: &mut bool) -> Result<DaemonArgs, (i32, String)> {
     let mut profile_dir = paths.profile_dir.clone();
     let mut socket = paths.default_endpoint.clone();
     let mut lock = paths.lock_path.clone();
+    let mut share_device = None;
+    let mut share_root = None;
+    let mut share_report_pipe = None;
+    let mut share_generation = None;
     let mut extras: Vec<String> = Vec::new();
     let args: &[String] = argv.get(1..).unwrap_or(&[]);
     let mut i = 0;
@@ -327,6 +340,32 @@ fn parse_args_width(argv: &[String], paths: &RuntimePaths, width: usize) -> Resu
             // 一律留在 extras → `unrecognized arguments: -- ...`、rc 2（sol-backfill p5 #5）。
             only_positional = true;
             extras.push(arg.clone());
+            continue;
+        }
+        let (private, explicit) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+        if matches!(private, "--share-device" | "--share-root" | "--share-report-pipe" | "--share-generation") {
+            if private == "--share-device" { *share_seen = true; }
+            let value = match explicit {
+                Some(v) => v.to_string(),
+                None => match args.get(i).filter(|v| !v.starts_with('-')) {
+                    Some(v) => { i += 1; v.clone() }
+                    None => return Err(usage_error(width, &format!("argument {private}: expected one argument"))),
+                },
+            };
+            match private {
+                "--share-device" => {
+                    if share_device.is_some() { return Err(usage_error(width, "--share-device 不可重複")); }
+                    share_device = Some(sw_pal::share_device::canonical_com(&value)
+                        .ok_or_else(|| usage_error(width, "--share-device 必須為 COM 加正整數"))?);
+                }
+                "--share-root" => share_root = Some(PathBuf::from(value)),
+                "--share-report-pipe" => share_report_pipe = Some(value.parse::<u64>().map_err(|_| usage_error(width, "無效的繼承 pipe"))?),
+                "--share-generation" => {
+                    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(usage_error(width, "世代必須為 32 個 hex 字元")); }
+                    share_generation = Some(value);
+                }
+                _ => unreachable!(),
+            }
             continue;
         }
         if !is_optional_like(arg) {
@@ -379,6 +418,7 @@ fn parse_args_width(argv: &[String], paths: &RuntimePaths, width: usize) -> Resu
         profile_dir: PathBuf::from(profile_dir),
         socket,
         lock: PathBuf::from(lock),
+        share_device, share_root, share_report_pipe, share_generation,
     })
 }
 
@@ -1038,9 +1078,13 @@ struct ProfileDirectory {
     env: Arc<dyn SysEnv>,
     flavor: PathFlavor,
     windows: bool,
+    share: Option<(String, PathBuf)>,
 }
 impl ProfileDirectory {
     fn read_snapshot(&self, initial: bool) -> Result<sw_core::profile_catalog::ProfileCandidate, sw_core::profile_catalog::ReloadError> {
+        if let Some((_, root)) = &self.share {
+            sw_pal::share_root::validate(root).map_err(|_| sw_core::profile_catalog::ReloadError::invalid(&self.dir, "私有工作根含連結或無法驗證"))?;
+        }
         let env = match self.flavor {
             PathFlavor::Windows => EnvSnapshot::from_pairs_fold_upper(self.env.vars()),
             PathFlavor::Posix => EnvSnapshot::from_pairs(self.env.vars()),
@@ -1051,6 +1095,10 @@ impl ProfileDirectory {
             self.fs.modified_ns(Path::new(p)).map_err(|e| sw_core::profile_catalog::ReloadError::invalid(p, e.py_message))
         })?;
         if self.windows { inject_windows_passthrough(&mut candidate.load.templates); }
+        if let Some((com, root)) = &self.share {
+            crate::share_startup::validate_profiles(&candidate.load, com, root)
+                .map_err(|e| sw_core::profile_catalog::ReloadError::invalid(&self.dir, e))?;
+        }
         Ok(candidate)
     }
 }
@@ -1390,7 +1438,31 @@ fn run_guarded(argv: Vec<String>, platform: Platform, hooks: Hooks) -> i32 {
     catch_unwind(AssertUnwindSafe(|| run_inner(argv, platform, &hooks))).unwrap_or(1)
 }
 
-fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
+fn run_inner(argv: Vec<String>, mut p: Platform, hooks: &Hooks) -> i32 {
+    // 先以無 I/O 的路徑解析取得私有參數；分享模式不讀取既有 config。
+    if argv.iter().skip(1).take_while(|s| s.as_str() != "--").any(|s| s == "--share-device" || s.starts_with("--share-device=")) {
+        // 不讓一般程序繼承的非法 endpoint／目錄值干擾私有參數解析。
+        let clean = EnvSnapshot::from_pairs(Vec::<(String, String)>::new());
+        let base = match RuntimePaths::resolve(&clean, NativeTraits {
+            default_endpoint_is_tcp: p.caps.native_backend == BackendKind::Win,
+            path_flavor: flavor_of(&p.caps),
+        }, &SysEnvHome(&*p.env)) { Ok(v) => v, Err(_) => return 2 };
+        let mut share_seen = false;
+        let parsed = parse_args_tracking_share(&argv, &base, help_width(&*p.env), &mut share_seen);
+        if share_seen {
+            let parsed = match parsed {
+                Ok(v) => v, Err((HELP_EXIT, help)) => { print!("{help}"); return 0; }
+                Err((code, msg)) => { eprint!("{msg}"); return code; }
+            };
+            let Some(root) = parsed.share_root else { eprintln!("{PROG}: --share-root 必填"); return 2; };
+            if parsed.share_report_pipe.is_none() || parsed.share_generation.is_none() {
+                eprintln!("{PROG}: 分享模式必須指定繼承 pipe 與世代"); return 2;
+            }
+            p.env = match crate::share_startup::ShareEnv::new(p.env.clone(), root) {
+                Ok(v) => v, Err(msg) => { eprintln!("{PROG}: {msg}"); return 2; }
+            };
+        }
+    }
     // main.rs 已在建立任何 thread 之前呼叫 p.signals.install()。
     let env = snapshot_of(&p.caps, p.env.vars());
     let mut paths = match resolve_paths(&p) {
@@ -1401,7 +1473,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         }
     };
     let dirs = resolve_daemon_dirs(&env);
-    let args = match parse_args_width(&argv, &paths, help_width(&*p.env)) {
+    let mut args = match parse_args_width(&argv, &paths, help_width(&*p.env)) {
         Ok(a) => a,
         Err((HELP_EXIT, help)) => {
             print!("{help}");
@@ -1411,6 +1483,25 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
             eprint!("{err}");
             return code;
         }
+    };
+
+    let (share_cancel, share_stopped) = crossbeam_channel::bounded::<()>(0);
+    // 斷開唯一 sender 即廣播取消所有忙碌中的 open，不消耗單一停止訊息。
+    let mut share_cancel = Some(share_cancel);
+    let mut share_pipe = if args.share_device.is_some() {
+        args.profile_dir = PathBuf::from(&paths.profile_dir);
+        args.lock = PathBuf::from(&paths.lock_path);
+        args.socket = "tcp://127.0.0.1:0".into();
+        p.caps.flash_endpoint = false;
+        p.caps.com0com_console = false;
+        match sw_pal::share_pipe::SharePipe::inherited(args.share_report_pipe.unwrap()) {
+            Ok(v) => Some(v), Err(_) => { eprintln!("{PROG}: 無效的繼承私有 pipe"); return 2; }
+        }
+    } else {
+        if args.share_root.is_some() || args.share_report_pipe.is_some() || args.share_generation.is_some() {
+            eprintln!("{PROG}: 私有分享參數須搭配 --share-device"); return 2;
+        }
+        None
     };
 
     if let Some(warning) = sw_pal::serial::serial_backend_env_warning(
@@ -1438,6 +1529,20 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         eprint!("{PROG}: TEST_DEVICE_ALLOWLIST_REJECTED: {reason}\n"); // 未建目錄、未取鎖
         return 2;
     }
+    let share_guard = if let Some(com) = &args.share_device {
+        let (usb, warnings) = cfg.windows_exclude_usb();
+        let warn = std::cell::RefCell::new(warnings);
+        let excluded = cfg.windows_device_excludes(true, &|m| warn.borrow_mut().push(m));
+        if cfg_error.is_some() || !crate::share_startup::validate_exclusion_types(&cfg) || !warn.borrow().is_empty() {
+            eprintln!("{PROG}: SHARE_DEVICE_EXCLUDED: 排除設定無法完整驗證"); return 2;
+        }
+        let usb = usb.into_iter().map(|r| sw_pal::device_source::windows_usb::UsbExclusion { vid_pid: r.vid_pid, serial: r.serial, location: r.location }).collect();
+        let guard = match sw_pal::share_device::ShareDevice::new(com, p.registry.clone(), excluded, usb) {
+            Ok(v) => v, Err(_) => { eprintln!("{PROG}: SHARE_DEVICE_EXCLUDED"); return 2; }
+        };
+        p.serial = Arc::new(sw_pal::share_device::ShareSerial::new(p.serial.clone(), guard.clone(), p.clock.clone(), share_stopped));
+        Some(guard)
+    } else { None };
     paths.wal_dir = resolve_wal_dir(
         &env,
         flavor_of(&p.caps),
@@ -1488,6 +1593,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     let profile_source = Arc::new(ProfileDirectory {
         dir: args.profile_dir.to_string_lossy().into_owned(), fs: p.fs.clone(), env: p.env.clone(),
         flavor: flavor_of(&p.caps), windows: p.caps.native_device == DeviceBackendKind::Win,
+        share: args.share_device.clone().zip(args.share_root.clone()),
     });
     let mut load = match load_profiles(&args.profile_dir.to_string_lossy(), &profile_fs) {
         Ok(l) => l,
@@ -1512,6 +1618,11 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     } else { None };
     if adopt_initial_candidate(&mut load, initial_candidate.as_ref()) {
         daemon_log::line(Level::Warning, &format!("{PROG}: no profiles loaded"));
+    }
+    if let Some((com, root)) = &profile_source.share {
+        if let Err(reason) = crate::share_startup::validate_profiles(&load, com, root) {
+            eprintln!("{PROG}: SHARE_DEVICE_EXCLUDED: {reason}"); return 2;
+        }
     }
     if let Err(e) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_DEVICE_BACKEND") {
         backend_env_error(&e);
@@ -1623,6 +1734,9 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         }).collect(),
         test_allowlist: allow.enabled.then(|| allow.coms.clone()),
     });
+    if let Some(guard) = &share_guard {
+        src = Box::new(sw_pal::share_device::ShareSource { inner: src, guard: guard.clone() });
+    }
     hooks.trace(Stage::InitialScan);
     let initial = DeviceWatcher::initial_scan(&mut *src).unwrap_or_default(); // DF-14：先掃描
     let console_ports = cfg.windows_console_ports(match &ep { EndpointSpec::Tcp { port, .. } => Some(*port), _ => None });
@@ -1663,6 +1777,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         // 尚未 attach、state.json 不動、rc 1（審查 47c7b25 #1）。
         let text = format!("{}\n{msg}\n", sw_core::state_store::PY_TRACEBACK_HEAD);
         daemon_log::fatal(&text, &text);
+        drop(share_cancel.take());
         manager.begin_shutdown();
         let _ = manager.shutdown(DRAIN_BUDGET);
         let _ = wal.shutdown();
@@ -1690,6 +1805,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     if let Err(e) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_RPC_BACKEND") {
         // Python `_build_server` 於 service 建構後、`service.start()` 前拋出：尚未 attach。
         backend_env_error(&e);
+        drop(share_cancel.take());
         manager.begin_shutdown();
         let _ = manager.shutdown(DRAIN_BUDGET);
         let _ = wal.shutdown();
@@ -1730,6 +1846,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         Ok(e) => e,
         Err(msg) => {
             startup_error(&msg);
+            drop(share_cancel.take());
             manager.begin_shutdown();
             let _ = manager.shutdown(DRAIN_BUDGET);
             let _ = wal.shutdown();
@@ -1763,6 +1880,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
                 "{PROG}: /dev/ttyMCU 端點啟動失敗（{}）: {}",
                 paths.ttymcu_path, e.py_message
             ));
+            drop(share_cancel.take());
             manager.begin_shutdown();
             watcher.stop();
             engine.close_intake();
@@ -1804,6 +1922,7 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
                 &ep,
                 p.caps.native_backend,
             ));
+            drop(share_cancel.take());
             manager.begin_shutdown();
             watcher.stop();
             engine.close_intake();
@@ -1815,7 +1934,17 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
             return 1;
         }
     };
+    let mut report_failed = false;
+    if let Some(mut pipe) = share_pipe.take() {
+        let endpoint = match listener.bound_endpoint() {
+            Some(EndpointSpec::Tcp { host, port }) if host == "127.0.0.1" && port != 0 => format!("tcp://{host}:{port}"),
+            _ => String::new(),
+        };
+        report_failed = endpoint.is_empty() || pipe.report(&endpoint, args.share_generation.as_deref().unwrap()).is_err();
+        args.socket = endpoint;
+    }
     let (stop_tx, stop_rx) = crossbeam_channel::bounded(1);
+    if let Some(guard) = &share_guard { guard.stop_on_invalidation(stop_tx.clone()); }
     let service_handler = ServiceHandler::new(svc.clone(), stop_tx, stop_accept.clone());
     #[cfg(feature = "test-fakes")]
     let service_handler = service_handler.with_before_handoff_stop_accept(hooks.before_handoff_stop_accept.clone());
@@ -1837,15 +1966,17 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     let server = RpcServer::start_with_stop_accept(listener, handler, stop_accept);
     hooks.trace(Stage::Bound);
     dlog!(Level::Info, "daemon_listening", "endpoint={}", Q(&args.socket));
-    write_endpoint(&env, &paths, &p, &args.socket);
+    if args.share_device.is_none() { write_endpoint(&env, &paths, &p, &args.socket); }
     hooks.trace(Stage::EndpointWritten);
 
     // 只等第一次停止要求；之後的 SIGTERM／SIGINT 由 PAL 只記 log（P8 Task 12），`daemon.stop` 已無 listener 可達。
-    p.signals.wait_stop(stop_rx);
+    if !report_failed { p.signals.wait_stop(stop_rx); }
     dlog!(Level::Info, "daemon_stopping");
 
     // P8 Task 12 停止序（arch §6.1 的 1～7）：任一步逾時或失敗都不跳過後續步驟，只累積到 `incomplete`。
     let mut incomplete: Vec<String> = Vec::new();
+    if report_failed { incomplete.push("分享 endpoint 回報失敗".into()); }
+    drop(share_cancel.take());
     svc.set_running(false);
     // P8 Task 14：admission 凍結（Python `service.stop()` 的 `admission.freeze()`）：停止序開始後新操作一律 handoff_frozen；
     // 之後交接回滾不得撤銷此凍結。

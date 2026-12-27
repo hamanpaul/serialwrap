@@ -9,7 +9,8 @@
   3. bundle runtime 以 -I -B 載入 yaml／serial／sw_core，且都在 bundle 內；
   4. 隔離環境（config／state／run／WAL／log／install root／USERPROFILE／LOCALAPPDATA 皆指向 throwaway，
      SERIALWRAP_TEST_DEVICE_ALLOWLIST=COM999 使 daemon 不會接管任何真實 COM）：
-     setup --on-demand（versions\<V>\bin\serialwrap.exe）→ 安裝根 bin\serialwrap.exe --version → daemon start／status → doctor → daemon stop。
+     setup --on-demand（versions\<V>\bin\serialwrap.exe）→ 安裝根 bin\serialwrap.exe --version → share --help／status →
+     daemon start／status → doctor → daemon stop。
   daemon 與 CLI 使用 loopback 高位埠（-Port），不使用預設 48700。
 #>
 [CmdletBinding()]
@@ -94,6 +95,12 @@ try {
     if (-not (Test-Path -LiteralPath (Join-Path $dirs.SERIALWRAP_INSTALL_ROOT "versions\$Version\release-manifest.json"))) { Fail 'setup 後安裝根缺少 versions\<V>\release-manifest.json' }
     $installedVersion = ([string](& $installed --version)).Trim()
     if ($installedVersion -ne $versionLine) { Fail "安裝根的 --version '$installedVersion' 與 bundle '$versionLine' 不同" }
+
+    Step 'share：安裝後的 CLI 找得到同版本的 serialwrap-share.exe（只問用法與狀態，不開 COM、不需要隧道程式）'
+    $shareHelp = & $installed share --help | Out-String
+    if ($LASTEXITCODE -ne 0 -or $shareHelp -notmatch 'serialwrap share stop') { Fail "share --help 失敗（exit $LASTEXITCODE）：$shareHelp" }
+    $shareStatus = & $installed share status | Out-String
+    if ($LASTEXITCODE -ne 0 -or ($shareStatus | ConvertFrom-Json).ok -ne $true) { Fail "share status 失敗（exit $LASTEXITCODE）：$shareStatus" }
 
     Step 'daemon start／status／stop'
     & $installed daemon start | Out-Host

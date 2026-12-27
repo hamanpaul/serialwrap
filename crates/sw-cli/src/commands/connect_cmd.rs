@@ -57,6 +57,9 @@ fn run_connect_body(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
 
 /// 回傳要印出的回應；`Err` 由呼叫端轉為 `TunnelError` JSON（exit 1）。
 fn run_connect_inner(ctx: &mut CliCtx<'_>, code: &str, close: bool) -> Result<PyDict, TunnelError> {
+    if code.starts_with("sw1:") || (close && crate::share_client::is_temporary(ctx, code)) {
+        return crate::share_client::invoke(ctx, if close { "close" } else { "connect" }, code);
+    }
     let benches = bench_state::load_configured_benches(ctx)
         .map_err(|error| TunnelError::coded(error.code, Some(error.message)))?;
     let entry = bench_registry::resolve(&benches, code)

@@ -124,6 +124,43 @@ trap cleanup EXIT
 cp -- "$exe_source" "$staging/$exe_name"
 chmod +x "$staging/$exe_name"
 
+# share_connect 需要同一次建置的 CLI 與 helper。建置留在 WSL 端，Windows 只執行配對產物。
+# 外層 Cargo 仍可能持有 target 鎖，因此使用獨立 target；不由測試內推算 triple/profile 路徑。
+# 測試只在收到 SW_TEST_SHARE_PAIR_DIR 時採用 staging 配對；外層殘留值不得流入其他測試執行檔。
+unset SW_TEST_SHARE_PAIR_DIR
+if [[ "$list_only" == "0" && "$exe_name" == share_connect-* ]]; then
+  share_target="${CARGO_TARGET_DIR:-$ROOT/target}/share-e2e-windows"
+  if ! (cd "$ROOT" && cargo build --locked -p sw-cli -p sw-share --bins \
+      --target x86_64-pc-windows-gnu --target-dir "$share_target" --message-format=json \
+      > "$staging/share-build.json"); then
+    echo "win-runner.sh: 分享測試配對入口建置失敗" >&2
+    exit 2
+  fi
+  if ! python3 - "$staging/share-build.json" "$staging" <<'PYPAIR'
+import json
+import shutil
+import sys
+from pathlib import Path
+
+artifacts = {}
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    item = json.loads(line)
+    target = item.get("target", {})
+    if item.get("reason") == "compiler-artifact" and "bin" in target.get("kind", []) and item.get("executable"):
+        artifacts[target["name"]] = Path(item["executable"])
+for name in ("serialwrap", "serialwrap-share-client"):
+    source = artifacts.get(name)
+    if source is None or not source.is_file():
+        sys.exit(f"win-runner.sh: Cargo 未提供分享測試配對入口：{name}")
+    shutil.copy2(source, Path(sys.argv[2]) / (name + ".exe"))
+PYPAIR
+  then
+    exit 2
+  fi
+  rm -f -- "$staging/share-build.json"
+  export SW_TEST_SHARE_PAIR_DIR="$staging"
+fi
+
 copy_data() {
   local rel="$1"
   local source="$ROOT/$rel"
@@ -240,6 +277,21 @@ append_wsl_env() {
   wsl_env="${wsl_env//::/:}"
 }
 
+# 配對路徑的轉送完全由本次執行決定：先移除繼承的同名項目（任何旗標、任意重複），其他項目原樣保留。
+# 否則 append_wsl_env 見到同名即略過，Windows 端會收到未經 `/p` 轉換的 WSL 路徑。
+# 迴圈變數限定在函式內，不得改寫呼叫者匯出的同名環境變數。
+drop_inherited_share_pair() {
+  local entry kept=""
+  local -a entries
+  IFS=: read -r -a entries <<< "$wsl_env"
+  for entry in "${entries[@]}"; do
+    [[ -z "$entry" || "${entry%%/*}" == SW_TEST_SHARE_PAIR_DIR ]] && continue
+    kept="${kept:+$kept:}$entry"
+  done
+  wsl_env="$kept"
+}
+drop_inherited_share_pair
+
 # SW_TEST_PYTHON：Windows 端 JSON Schema 驗證器使用的 Python 直譯器（需含 jsonschema；Windows 的 `python3`
 # 常是 Store 別名樁）。只轉送、不預設；WSL 路徑先轉成 Windows 路徑，Windows 路徑原樣轉送。
 if [[ -n "${SW_TEST_PYTHON:-}" && "$SW_TEST_PYTHON" == /* ]]; then
@@ -259,6 +311,7 @@ while IFS= read -r name; do
 done < <(compgen -e)
 append_wsl_env "SW_TEST_DATA_DIR/p"
 append_wsl_env "SW_TEST_PASSWD_FIXTURE_DIR/p"
+[[ -v SW_TEST_SHARE_PAIR_DIR ]] && append_wsl_env "SW_TEST_SHARE_PAIR_DIR/p"
 append_wsl_env "TMP/p"
 append_wsl_env "TEMP/p"
 export WSLENV="$wsl_env"

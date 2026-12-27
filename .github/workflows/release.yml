@@ -212,6 +212,8 @@ jobs:
             --rc-tag "$RC_TAG" --rc-commit "$RC_COMMIT" --tag "$TAG_NAME" \
             --version-file VERSION --assets-dir "$assets" \
             --guide docs/rust-refactor/stage2-release-install.md --out-dir "$formal_assets"
+          # 免安裝分享的一行命令含腳本實際摘要，資產備妥後才接到頁面內容（issue 414）。
+          python3 scripts/rust/release_assets.py share-notes --tag "$TAG_NAME" --assets-dir "$formal_assets" >> "$RUNNER_TEMP/release-notes.md"
           gh release create "$TAG_NAME" --verify-tag --draft --title "$TAG_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
           gh release upload "$TAG_NAME" \
             "$formal_assets/serialwrap-${VERSION}-linux-x86_64.tar.gz" \
@@ -219,6 +221,7 @@ jobs:
             "$formal_assets/serialwrap-${VERSION}-windows-x86_64.zip" \
             "$formal_assets/serialwrap-${VERSION}-linux-x86_64-debug.tar.gz" \
             "$formal_assets/serialwrap-${VERSION}-windows-x86_64-debug.zip" \
+            "$formal_assets/serialwrap-share-${VERSION}.ps1" \
             "$formal_assets/SHA256SUMS" "$formal_assets/RELEASE-INSTALL.md"
 
       - name: Download and validate uploaded draft bytes before publication
@@ -859,13 +862,14 @@ jobs:
         run: |
           zip_name="serialwrap-${VERSION}-windows-x86_64.zip"
           symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"
+          share_name="serialwrap-share-${VERSION}.ps1"
           if ! asset_names="$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')"; then
             echo "::error::無法確認 release $TAG_NAME 現有資產；拒絕 workflow_dispatch"
             exit 1
           fi
           check_names=("$zip_name")
           if [ "${BACKFILL_HAS_SYMBOLS:-false}" = "true" ]; then
-            check_names+=("$symbols_name")
+            check_names+=("$symbols_name" "$share_name")
           fi
           for name in "${check_names[@]}"; do
             if printf '%s\n' "$asset_names" | grep -Fqx "$name"; then
@@ -984,6 +988,9 @@ jobs:
           # 0.5.3 起：符號資產必須與實際要發佈的 zip 內執行檔配對，且 zip 不含符號檔（舊版沒有符號資產，直接通過）。
           python scripts/rust/release_assets.py backfill-run --kind verify-symbols @common --zip-path "dist\$name.zip" --symbols-zip-path "dist\$name-debug.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # 0.5.3 起：免安裝分享腳本釘住這份 zip（issue 414）；補傳不改既有 Release 頁面，一行命令印在這裡。
+          python scripts/rust/release_assets.py backfill-run --kind share-script @common --zip-path "dist\$name.zip" --out "dist\serialwrap-share-$env:VERSION.ps1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test extracted bundle
         id: smoke
@@ -1003,6 +1010,7 @@ jobs:
         run: |
           zip_name="serialwrap-${VERSION}-windows-x86_64.zip"
           symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"
+          share_name="serialwrap-share-${VERSION}.ps1"
           linux_name="serialwrap-${VERSION}-linux-x86_64.tar.gz"
           # v053 E3／S3（G4）：依版本列舉必要資產；0.5.3 起另含 Linux tar.xz 與雙平台 debug 符號資產。
           linux_xz="serialwrap-${VERSION}-linux-x86_64.tar.xz"
@@ -1011,6 +1019,7 @@ jobs:
           has_symbols="$(python3 -c 'import sys; sys.path.insert(0, "scripts/rust"); import release_assets as ra; print("1" if ra.symbol_asset_name(sys.argv[1], "windows") in ra.backfill_required_assets(sys.argv[1])["windows"] else "0")' "$VERSION")"
           if [ "$has_symbols" = "1" ]; then
             test -f "dist/${symbols_name}"
+            test -f "dist/${share_name}"
           fi
           mkdir -p merge
           # 上傳前先核對既有 Release 資產與 SHA256SUMS 皆齊全，缺任一必要 Linux 資產立即中止。
@@ -1027,14 +1036,15 @@ jobs:
           sed -i "/  ${zip_name}$/d" merge/SHA256SUMS
           if [ "$has_symbols" = "1" ]; then
             sed -i "/  ${symbols_name}$/d" merge/SHA256SUMS
+            sed -i "/  ${share_name}$/d" merge/SHA256SUMS
             # LF 行尾、兩個空白，與 Linux 列同格式（msys 的 sha256sum 可能輸出 ' *' 二進位標記，一律正規化）。
-            (cd dist && sha256sum "${zip_name}" "${symbols_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
+            (cd dist && sha256sum "${zip_name}" "${symbols_name}" "${share_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
           else
             (cd dist && sha256sum "${zip_name}") | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /' >> merge/SHA256SUMS
           fi
           cat merge/SHA256SUMS
           if [ "$has_symbols" = "1" ]; then
-            gh release upload "$TAG_NAME" "dist/${symbols_name}" "dist/${zip_name}" merge/SHA256SUMS --clobber
+            gh release upload "$TAG_NAME" "dist/${symbols_name}" "dist/${share_name}" "dist/${zip_name}" merge/SHA256SUMS --clobber
           else
             gh release upload "$TAG_NAME" "dist/${zip_name}" merge/SHA256SUMS --clobber
           fi
@@ -1043,7 +1053,7 @@ jobs:
           if [ "$has_symbols" = "1" ]; then
             gh release download "$TAG_NAME" \
               --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${linux_debug}" \
-              --pattern "${zip_name}" --pattern "${symbols_name}" --pattern SHA256SUMS --dir verify-dl
+              --pattern "${zip_name}" --pattern "${symbols_name}" --pattern "${share_name}" --pattern SHA256SUMS --dir verify-dl
           else
             gh release download "$TAG_NAME" \
               --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${zip_name}" --pattern SHA256SUMS --dir verify-dl

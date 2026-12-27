@@ -1,0 +1,897 @@
+//! 分享端的原生接線：同目錄的 `serialwrapd` 與 `cloudflared`、控制通道、終端與命令流程。
+//!
+//! 連線碼只經 [`Terminal::invite`] 交給使用者；不寫檔、不進 argv、環境變數、狀態查詢或錯誤訊息。
+use super::{
+    options::{parse, Command, LogChoice, Start, USAGE},
+    record::{step, Children, Home, Journal, HOW},
+    run,
+    target::{self, Exclusions},
+    DaemonChild, DaemonState, Daemons, Device, End, Failure, Invitation, Parts, Plan, ProbeState, ProviderChild,
+    ProviderState, Providers, Public, Screen, Snapshot, Status, Stop, Timer, CLEANUP_PENDING, DAEMON_DOWN, EXCLUDED,
+    INTEGRITY_FAILED, PROVIDER_UNAVAILABLE,
+};
+use crate::{
+    link::{outer, read_line, TcpDaemon},
+    wire::Client,
+    Clock, Daemon, DaemonError,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Write},
+    net::{Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+    process::{Child, Command as Process, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex, MutexGuard,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use sw_pal::{
+    device_source::windows_usb::{read_usb_identities, UsbIdentity},
+    share_device::{canonical_com, WAITING_LINE},
+    share_host::{self, ControlListener, ControlStream, ReportPipe},
+    traits::SERIALCOMM_KEY,
+    PalErrorKind, RegistryView,
+};
+use sw_proto::{
+    pypath::{HomeLookup, PathFlavor},
+    runtime_paths::{resolve_config_path, EnvSnapshot, NativeTraits, RuntimePaths},
+};
+use zeroize::Zeroizing;
+
+const UNSUPPORTED: &str = "SHARE_UNSUPPORTED";
+/// 隨附的隧道程式版本與摘要；不符就不啟動，也不改抓其他來源。
+pub const PROVIDER_VERSION: &str = "2026.12.2";
+pub const PROVIDER_SHA256: &str = "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264";
+/// 只拿到 hostname、還沒看到連線登記時，多等這段時間才視為就緒。
+const HOST_SETTLE: Duration = Duration::from_secs(10);
+const MAX_LINE: u64 = 8192;
+
+fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+fn generation() -> Result<String, Failure> {
+    let mut raw = [0; 16];
+    getrandom::fill(&mut raw).map_err(|_| Failure::new(DAEMON_DOWN, "無法取得系統亂數"))?;
+    Ok(hex(&raw))
+}
+/// 持續讀到 EOF；過長或非 UTF-8 的行不會擋住後續內容，子程序也不會因 pipe 塞滿而停住。
+fn each_line(source: impl Read, mut f: impl FnMut(&str)) {
+    let mut source = BufReader::new(source);
+    let mut raw = Vec::new();
+    while source.by_ref().take(MAX_LINE).read_until(b'\n', &mut raw).is_ok_and(|n| n > 0) {
+        f(String::from_utf8_lossy(&raw).trim_end());
+        raw.clear();
+    }
+}
+/// 等到子程序確實結束；逾時回 `false`。
+fn reaped(child: &Mutex<Child>, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    loop {
+        if matches!(held(child).try_wait(), Ok(Some(_))) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+/// 記下剛啟動的子程序；記不下來就結束它，不留下日後無法證明身分的行程。
+fn recorded(children: &Children, role: &str, child: &mut Child) -> io::Result<()> {
+    step();
+    children.add(role, child).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })
+}
+fn killed(child: &Mutex<Child>) -> bool {
+    let _ = held(child).kill();
+    reaped(child, Duration::from_secs(5))
+}
+
+/// 本機元件與既有設定的位置。
+struct Site {
+    base: PathBuf,
+    bin: PathBuf,
+    config: Option<PathBuf>,
+    registry: Arc<dyn RegistryView + Sync>,
+    digest: String,
+    /// 只有 test-fakes 建置會有值：假隧道寫入 loopback 位址的檔案，代替公開入口。
+    fake: Option<PathBuf>,
+}
+impl Site {
+    fn native() -> Result<Self, Failure> {
+        #[cfg(feature = "test-fakes")]
+        if let Some(path) = std::env::var_os("SERIALWRAP_TEST_SHARE_SITE") {
+            return Self::fake(Path::new(&path)).ok_or_else(|| Failure::new(UNSUPPORTED, "測試位置無法讀取"));
+        }
+        let base = share_host::base_dir().map_err(|_| Failure::new(UNSUPPORTED, "share 只能在 Windows 執行"))?;
+        let bin = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+            .ok_or_else(|| Failure::new(UNSUPPORTED, "找不到安裝目錄"))?;
+        let platform = sw_pal::native_client();
+        let config = user_config(&platform)?;
+        Ok(Self { base, bin, config: Some(config), registry: platform.registry, digest: PROVIDER_SHA256.into(), fake: None })
+    }
+    #[cfg(feature = "test-fakes")]
+    fn fake(path: &Path) -> Option<Self> {
+        let site: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        let at = |key: &str| site[key].as_str().map(PathBuf::from);
+        super::record::DIE_AFTER.store(site["die_after"].as_u64().unwrap_or(0) as u32, Ordering::SeqCst);
+        Some(Self {
+            base: at("base")?, bin: at("bin")?, config: at("config"), registry: Arc::new(TestPorts(at("ports")?)),
+            digest: site["digest"].as_str()?.into(), fake: Some(at("public")?),
+        })
+    }
+    fn program(&self, name: &str) -> PathBuf {
+        self.bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+    }
+    /// 隧道程式可放在程式目錄，或本使用者專屬的分享工作目錄（安裝版的程式目錄有完整性清單，不能放額外檔案）。
+    /// 兩處都要通過同一個摘要核對才會執行。
+    fn provider(&self) -> [PathBuf; 2] {
+        let beside = self.program("cloudflared");
+        let placed = self.base.join(beside.file_name().unwrap_or_default());
+        [beside, placed]
+    }
+    fn exclusions(&self) -> Result<Exclusions, Failure> {
+        let text = match self.config.as_ref().map(fs::read_to_string) {
+            None => None,
+            Some(Ok(text)) => Some(text),
+            Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => None,
+            Some(Err(_)) => return Err(Failure::new(EXCLUDED, "無法讀取既有 config.yaml 的 COM 排除規則，未開啟任何 COM")),
+        };
+        target::exclusions(text.as_deref())
+    }
+}
+struct SysHome<'a>(&'a dyn sw_pal::SysEnv);
+impl HomeLookup for SysHome<'_> {
+    fn current_user_home(&self) -> Option<String> {
+        self.0.current_user_home()
+    }
+    fn user_home(&self, user: &str) -> Option<String> {
+        self.0.user_home(user)
+    }
+}
+/// 與 CLI 相同的設定檔尋找順序；只用來讀取排除規則。
+fn user_config(platform: &sw_pal::ClientPlatform) -> Result<PathBuf, Failure> {
+    let pairs = platform.env.vars();
+    let (env, flavor) = match platform.caps.path_flavor {
+        sw_pal::PalPathFlavor::Windows => (EnvSnapshot::from_pairs_fold_upper(pairs), PathFlavor::Windows),
+        sw_pal::PalPathFlavor::Posix => (EnvSnapshot::from_pairs(pairs), PathFlavor::Posix),
+    };
+    let home = SysHome(platform.env.as_ref());
+    let native = NativeTraits { default_endpoint_is_tcp: flavor == PathFlavor::Windows, path_flavor: flavor };
+    let paths = RuntimePaths::resolve(&env, native, &home)
+        .map_err(|_| Failure::new(EXCLUDED, "SERIALWRAP_TCP_PORT 不合法，無法確認既有設定位置，未開啟任何 COM"))?;
+    let path = resolve_config_path(&env, &paths, &paths.system_config_path, flavor, &home, &|p| Path::new(p).exists());
+    Ok(path.into())
+}
+#[cfg(feature = "test-fakes")]
+/// 每次查詢都重讀 `{"COM5":"BOARD-A17"}`，測試可在執行中換板或拔除；序號為空字串時沒有 USB 身分。
+struct TestPorts(PathBuf);
+#[cfg(feature = "test-fakes")]
+impl TestPorts {
+    fn rows(&self) -> Vec<(String, String)> {
+        let map: Value = fs::read(&self.0).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+        map.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect()
+    }
+}
+#[cfg(feature = "test-fakes")]
+impl RegistryView for TestPorts {
+    fn enum_values(&self, key: &str) -> sw_pal::PalResult<Vec<(String, String)>> {
+        let rows = self.rows().into_iter().map(|(com, _)| (format!("\\Device\\{com}"), com));
+        Ok(if key == SERIALCOMM_KEY { rows.collect() } else { Vec::new() })
+    }
+    fn enum_subkeys(&self, key: &str) -> sw_pal::PalResult<Vec<String>> {
+        Ok(match key.rsplit_once('\\') {
+            Some((_, "USB")) => vec!["VID_10C4&PID_EA60".into()],
+            Some((_, "VID_10C4&PID_EA60")) => self.rows().into_iter().map(|(_, s)| s).filter(|s| !s.is_empty()).collect(),
+            _ => Vec::new(),
+        })
+    }
+    fn query_string(&self, key: &str, name: &str) -> sw_pal::PalResult<Option<String>> {
+        Ok(self.rows().into_iter().find(|(_, s)| !s.is_empty() && name == "PortName" && key.contains(&format!("\\{s}\\"))).map(|(com, _)| com))
+    }
+    fn present_instances(&self) -> sw_pal::PalResult<Vec<String>> {
+        Ok(self.rows().into_iter().map(|(_, s)| format!("USB\\VID_10C4&PID_EA60\\{s}")).collect())
+    }
+}
+
+/// 有任何子程序無法確認結束時設定；這時不處置 RX 紀錄，避免匯出仍在寫入的檔案。
+type Stuck = Arc<AtomicBool>;
+
+#[derive(Default)]
+struct Notes {
+    busy: bool,
+    waited: bool,
+    excluded: bool,
+    last: String,
+}
+struct NativeDaemon {
+    child: Mutex<Child>,
+    endpoint: Arc<Mutex<Option<SocketAddr>>>,
+    notes: Arc<Mutex<Notes>>,
+    stuck: Stuck,
+}
+impl DaemonChild for NativeDaemon {
+    fn state(&self) -> DaemonState {
+        match held(&self.child).try_wait() {
+            Ok(Some(_)) => DaemonState::Exited,
+            _ if held(&self.endpoint).is_some() => DaemonState::Up,
+            _ => DaemonState::Starting,
+        }
+    }
+    fn connect(&self) -> Result<Box<dyn Daemon>, DaemonError> {
+        let address = (*held(&self.endpoint)).ok_or(DaemonError::Unavailable)?;
+        // 子程序結束後，其他程式可能接手同一個埠；前後都存活才證明對方就是它。
+        if self.state() != DaemonState::Up {
+            return Err(DaemonError::Unavailable);
+        }
+        let rpc = TcpDaemon::connect(address)?;
+        if self.state() != DaemonState::Up {
+            return Err(DaemonError::Unavailable);
+        }
+        Ok(Box::new(rpc))
+    }
+    fn busy(&self) -> bool {
+        std::mem::take(&mut held(&self.notes).busy)
+    }
+    fn reason(&self) -> Option<Failure> {
+        let notes = held(&self.notes);
+        if notes.excluded {
+            return Some(Failure::new(EXCLUDED, "所選 COM 被排除規則拒絕，或裝置已不是分享開始時的那一個"));
+        }
+        let last = if notes.last.is_empty() { String::new() } else { format!("：{}", notes.last) };
+        if notes.waited {
+            // 沒有 USB 身分的埠不能證明等候前後是同一個裝置，daemon 會拒絕接手。
+            return Some(Failure::new(DAEMON_DOWN, format!("等候被占用的 COM 時隔離 daemon 已結束；請先關閉占用的程式再重新分享{last}")));
+        }
+        (!last.is_empty()).then(|| Failure::new(DAEMON_DOWN, format!("隔離 daemon 已結束{last}")))
+    }
+    fn stop(&self) -> bool {
+        // 有序停止會先關閉序列埠再退出；沒有回報 endpoint 或逾時才強制終止。
+        let asked = self.connect().and_then(|mut rpc| rpc.call("daemon.stop", json!({}))).is_ok();
+        let done = (asked && reaped(&self.child, Duration::from_secs(10))) || killed(&self.child);
+        if !done {
+            self.stuck.store(true, Ordering::SeqCst);
+        }
+        done
+    }
+}
+struct NativeDaemons {
+    program: PathBuf,
+    root: PathBuf,
+    com: String,
+    registry: Arc<dyn RegistryView + Sync>,
+    first: Option<UsbIdentity>,
+    children: Children,
+    stuck: Stuck,
+}
+impl Daemons for NativeDaemons {
+    fn start(&mut self) -> Result<Arc<dyn DaemonChild>, Failure> {
+        let failed = |_: io::Error| Failure::new(DAEMON_DOWN, "無法啟動同目錄的 serialwrapd");
+        let generation = generation()?;
+        let pipe = ReportPipe::new().map_err(failed)?;
+        let mut command = Process::new(&self.program);
+        command.arg("--share-device").arg(&self.com).arg("--share-root").arg(&self.root)
+            .arg("--share-report-pipe").arg(pipe.raw().to_string()).arg("--share-generation").arg(&generation)
+            .current_dir(&self.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        share_host::isolate(&mut command);
+        let mut child = command.spawn().map_err(failed)?;
+        recorded(&self.children, "serialwrapd", &mut child).map_err(failed)?;
+        // 立即放掉本行程的寫端：後續啟動的子程序不會繼承，daemon 退出時讀端也能看到 EOF。
+        let reader = pipe.into_reader();
+        let errors = child.stderr.take();
+        let (endpoint, notes) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(Notes::default())));
+        let slot = endpoint.clone();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(reader);
+            if let Ok(Some(raw)) = read_line(&mut reader, 4096) {
+                *held(&slot) = reported(&raw, &generation);
+            }
+        });
+        let seen = notes.clone();
+        thread::spawn(move || {
+            if let Some(errors) = errors {
+                each_line(errors, |line| note(&mut held(&seen), line));
+            }
+        });
+        Ok(Arc::new(NativeDaemon { child: Mutex::new(child), endpoint, notes, stuck: self.stuck.clone() }))
+    }
+    fn chosen(&mut self) -> bool {
+        let now = read_usb_identities(&*self.registry).remove(&self.com);
+        now == self.first || target::same_board(self.first.as_ref(), now.as_ref())
+    }
+    fn device(&mut self) -> Device {
+        let Ok(rows) = self.registry.enum_values(SERIALCOMM_KEY) else { return Device::Missing };
+        if !rows.iter().any(|(_, com)| canonical_com(com).as_deref() == Some(self.com.as_str())) {
+            return Device::Missing;
+        }
+        let now = read_usb_identities(&*self.registry);
+        if target::same_board(self.first.as_ref(), now.get(&self.com)) { Device::Same } else { Device::Unproven }
+    }
+}
+/// 只接受本次世代回報的 loopback endpoint。
+fn reported(raw: &[u8], generation: &str) -> Option<SocketAddr> {
+    let value: Value = serde_json::from_slice(raw).ok()?;
+    let address: SocketAddr = value["endpoint"].as_str()?.strip_prefix("tcp://")?.parse().ok()?;
+    (value["generation"] == generation && address.ip() == Ipv4Addr::LOCALHOST && address.port() != 0).then_some(address)
+}
+fn note(notes: &mut Notes, line: &str) {
+    if line.contains(WAITING_LINE) {
+        notes.busy = true;
+        notes.waited = true;
+    } else if line.contains(EXCLUDED) {
+        notes.excluded = true;
+    } else if !line.trim().is_empty() {
+        notes.last = line.chars().filter(|c| !c.is_control()).take(200).collect();
+    }
+}
+
+struct NativeProvider {
+    child: Mutex<Child>,
+    seen: Arc<Mutex<Tunnel>>,
+    stuck: Stuck,
+}
+#[derive(Default)]
+struct Tunnel {
+    host: Option<(String, Instant)>,
+    registered: bool,
+}
+impl Tunnel {
+    fn read(&mut self, line: &str) {
+        if self.host.is_none() {
+            self.host = public_host(line).map(|host| (host, Instant::now()));
+        }
+        self.registered |= line.contains("Registered tunnel connection");
+    }
+}
+/// 由 provider 輸出取出本次公開 hostname；API 主機與其他網址不算。
+fn public_host(line: &str) -> Option<String> {
+    line.split("https://").skip(1).find_map(|rest| {
+        let host: String = rest.chars().take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.')).collect();
+        let label = host.strip_suffix(".trycloudflare.com")?;
+        (!label.is_empty() && !label.contains('.') && label != "api").then(|| host.clone())
+    })
+}
+impl ProviderChild for NativeProvider {
+    fn state(&mut self) -> ProviderState {
+        if matches!(held(&self.child).try_wait(), Ok(Some(_))) {
+            return ProviderState::Exited;
+        }
+        let seen = held(&self.seen);
+        match &seen.host {
+            Some((host, at)) if seen.registered || at.elapsed() >= HOST_SETTLE => ProviderState::Ready(host.clone()),
+            _ => ProviderState::Starting,
+        }
+    }
+    fn stop(&mut self) -> bool {
+        let done = killed(&self.child);
+        if !done {
+            self.stuck.store(true, Ordering::SeqCst);
+        }
+        done
+    }
+}
+struct NativeProviders {
+    /// 依序尋找的位置；核對通過後只剩實際使用的那一個。
+    places: Vec<PathBuf>,
+    dir: PathBuf,
+    digest: String,
+    /// 核對後保持開啟；Windows 上其他程序在分享期間不能改寫或替換這個檔案。
+    pinned: Option<File>,
+    children: Children,
+    stuck: Stuck,
+}
+impl Providers for NativeProviders {
+    fn verify(&mut self) -> Result<(), Failure> {
+        let places = self.places.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" 或 ");
+        let missing = |_: io::Error| Failure::new(PROVIDER_UNAVAILABLE, format!("找不到或無法讀取 cloudflared {PROVIDER_VERSION}，請放在 {places}；未開啟任何 COM"));
+        let program = self.places.iter().find(|p| p.exists()).or(self.places.first()).cloned().unwrap_or_default();
+        let mut file = share_host::open_pinned(&program).map_err(missing)?;
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash).map_err(missing)?;
+        if hex(&hash.finalize()) != self.digest {
+            return Err(Failure::new(INTEGRITY_FAILED, format!("{} 的 SHA-256 與 cloudflared {PROVIDER_VERSION} 不符，未執行也未開啟任何 COM", program.display())));
+        }
+        self.places = vec![program];
+        self.pinned = Some(file);
+        Ok(())
+    }
+    fn start(&mut self, origin: SocketAddr) -> Result<Box<dyn ProviderChild>, Failure> {
+        let failed = |_: io::Error| Failure::new(PROVIDER_UNAVAILABLE, "無法啟動隧道程式");
+        // 明確給私有設定檔，避免採用使用者既有的 tunnel 設定或憑證。
+        let config = self.dir.join("config.yml");
+        fs::write(&config, "no-autoupdate: true\n").map_err(failed)?;
+        let Some(program) = self.pinned.as_ref().and(self.places.first()) else { return Err(failed(io::ErrorKind::NotFound.into())) };
+        let mut command = Process::new(program);
+        command.args(["tunnel", "--config"]).arg(&config).args(["--no-autoupdate", "--url"]).arg(format!("http://{origin}"))
+            .env_clear().current_dir(&self.dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        for key in ["SystemRoot", "SystemDrive", "windir"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        for key in ["TEMP", "TMP", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+            command.env(key, &self.dir);
+        }
+        share_host::isolate(&mut command);
+        let mut child = command.spawn().map_err(failed)?;
+        recorded(&self.children, "cloudflared", &mut child).map_err(failed)?;
+        let seen = Arc::new(Mutex::new(Tunnel::default()));
+        let (errors, lines) = (child.stderr.take(), seen.clone());
+        thread::spawn(move || {
+            if let Some(errors) = errors {
+                each_line(errors, |line| held(&lines).read(line));
+            }
+        });
+        Ok(Box::new(NativeProvider { child: Mutex::new(child), seen, stuck: self.stuck.clone() }))
+    }
+}
+
+/// 每次驗證在獨立執行緒撥號，狀態機仍能即時處理停止；放棄等待時該執行緒自行逾時結束。
+struct Dial {
+    fake: Option<PathBuf>,
+    reply: Option<mpsc::Receiver<ProbeState>>,
+}
+impl Public for Dial {
+    fn start(&mut self, host: &str, pin: &str, request: Value) {
+        let (send, receive) = mpsc::channel();
+        let (host, pin, fake) = (host.to_string(), pin.to_string(), self.fake.as_ref().map(|p| fs::read_to_string(p).unwrap_or_default()));
+        self.reply = Some(receive);
+        thread::spawn(move || {
+            let state = match outer(&host, fake.as_deref()).and_then(|s| Client::connect(s, &host, &pin)) {
+                Err(()) => ProbeState::NotSent,
+                Ok(mut client) => client.call(request).map_or(ProbeState::Lost, ProbeState::Reply),
+            };
+            let _ = send.send(state);
+        });
+    }
+    fn poll(&mut self) -> ProbeState {
+        match self.reply.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Err(mpsc::TryRecvError::Empty)) => ProbeState::Pending,
+            Some(Ok(state)) => state,
+            _ => ProbeState::Lost,
+        }
+    }
+}
+struct WallTimer {
+    begun: Instant,
+    stop: Stop,
+    /// 測試把要快轉的秒數寫進這個檔案，不必真的等五分鐘或八小時。
+    #[cfg(feature = "test-fakes")]
+    ahead: Option<PathBuf>,
+}
+impl Clock for WallTimer {
+    fn now(&self) -> Duration {
+        #[cfg(feature = "test-fakes")]
+        if let Some(seconds) = self.ahead.as_ref().and_then(|p| fs::read_to_string(p).ok()?.trim().parse().ok()) {
+            return self.begun.elapsed() + Duration::from_secs(seconds);
+        }
+        self.begun.elapsed()
+    }
+}
+impl Timer for WallTimer {
+    fn unix_seconds(&self) -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    }
+    fn wait(&self, d: Duration) {
+        self.stop.wait_beyond(0, d);
+    }
+}
+
+/// 使用者看到的文字；進度一律走 stderr，stdout 只有分享內容或錯誤 JSON。
+struct Terminal {
+    json: bool,
+    stop_command: String,
+    invited: Arc<AtomicBool>,
+    stop: Stop,
+}
+fn say(line: &str) {
+    let _ = writeln!(io::stderr().lock(), "{line}");
+}
+/// 內含連線碼；只用於 stdout，輸出後清零。
+fn invitation_text(i: &Invitation, stop_command: &str, json: bool) -> Zeroizing<String> {
+    let port = i.console_url.rsplit(':').next().unwrap_or("");
+    let connect = Zeroizing::new(format!("serialwrap connect '{}'", i.code));
+    if json {
+        let mut value = json!({"ok":true,"com":i.com,"state":i.state,"capabilities":{"command":i.command},"console_url":i.console_url,
+            "connect_command":*connect,"expires_at":i.expires_at,"stop_command":stop_command});
+        let text = Zeroizing::new(format!("{value}\n"));
+        if let Value::String(code) = &mut value["connect_command"] {
+            zeroize::Zeroize::zeroize(code);
+        }
+        return text;
+    }
+    let power = if i.command { "可以執行命令與觀看" } else { "只能觀看（未指定 --profile，或裝置尚未 READY）" };
+    Zeroizing::new(format!(
+        "\n已分享 {com}（{state}）\n\
+         本機 console：{url}\n\
+         Tera Term：ttermpro.exe 127.0.0.1:{port} /nossh /T=1\n\
+         遠端權限：{power}\n\
+         請對方在 5 分鐘內執行（只能使用一次）：\n\n  {connect}\n\n\
+         停止：按 Ctrl+C，或在另一個 PowerShell 執行 {stop_command}\n",
+        com = i.com, state = i.state, url = i.console_url, connect = *connect,
+    ))
+}
+impl Screen for Terminal {
+    fn progress(&mut self, line: &str) {
+        say(line);
+    }
+    fn invite(&mut self, invitation: &Invitation) {
+        let text = invitation_text(invitation, &self.stop_command, self.json);
+        let mut out = io::stdout().lock();
+        self.invited.store(true, Ordering::SeqCst);
+        // 使用者拿不到連線碼時，這場分享沒有意義；直接停止並釋放 COM。
+        if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() {
+            self.stop.request();
+        }
+    }
+}
+
+fn snapshot(com: &str, s: &Snapshot) -> Value {
+    json!({"ok":true,"active":true,"com":com,"phase":s.phase,"remote":s.remote,"console_url":s.console_url,"expires_at":s.expires_at})
+}
+/// 由另一個終端的 `share stop` 提出的要求。
+#[derive(Default)]
+struct Asked {
+    stop: AtomicBool,
+    /// 對方明確指定了 RX 紀錄去留；以較晚的這個選擇為準，本行程不處置。
+    settles: AtomicBool,
+}
+/// 控制通道只有兩個動作；`stop` 只提出要求，實際收尾仍由狀態機的唯一路徑完成。
+fn serve_control(mut listener: ControlListener, com: String, status: Status, stop: Stop, asked: Arc<Asked>) {
+    thread::spawn(move || loop {
+        let Ok(stream) = listener.accept() else {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let (com, status, stop, asked) = (com.clone(), status.clone(), stop.clone(), asked.clone());
+        thread::spawn(move || {
+            let mut stream = BufReader::new(stream);
+            let Ok(Some(raw)) = read_line(&mut stream, 256) else { return };
+            let request: Value = serde_json::from_slice(&raw).unwrap_or_default();
+            let reply = match request["op"].as_str() {
+                Some("status") => snapshot(&com, &status.get()),
+                Some("stop") => {
+                    // 先記下再喚醒；狀態機醒來時就能看到由誰處置 RX 紀錄。
+                    asked.settles.fetch_or(request["log"] == true, Ordering::SeqCst);
+                    asked.stop.store(true, Ordering::SeqCst);
+                    stop.request();
+                    json!({"ok":true})
+                }
+                _ => json!({"ok":false}),
+            };
+            let _ = writeln!(stream.get_mut(), "{reply}").and_then(|()| stream.get_mut().flush());
+        });
+    });
+}
+/// 在獨立執行緒詢問：named pipe 的同步讀取沒有逾時，對方卡住時呼叫端仍要能回報。
+fn ask_running(home: &Home, journal: &Journal, request: Value) -> Option<Value> {
+    let (dir, generation) = (home.work(journal), journal.generation.clone());
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let ask = || -> Option<Value> {
+            let stream = ControlStream::connect(&dir, &generation, Duration::from_secs(3)).ok()?;
+            let mut stream = BufReader::new(stream);
+            writeln!(stream.get_mut(), "{request}").ok()?;
+            serde_json::from_slice(&read_line(&mut stream, 8192).ok()??).ok()
+        };
+        let _ = send.send(ask());
+    });
+    receive.recv_timeout(Duration::from_secs(5)).ok()?
+}
+/// 整場分享與紀錄處置共用的跨行程鎖；持有者結束時由作業系統釋放。
+fn lock(home: &Home, limit: Duration) -> Result<Option<sw_pal::fs_ops::FileLockGuard>, Failure> {
+    let platform = sw_pal::native_client();
+    let end = Instant::now() + limit;
+    loop {
+        match platform.fs.file_lock_exclusive(&home.path().join("lock"), false) {
+            Ok(guard) => return Ok(Some(guard)),
+            Err(e) if e.kind != PalErrorKind::WouldBlock => return Err(Failure::new(CLEANUP_PENDING, "無法鎖定分享工作目錄")),
+            Err(_) if Instant::now() >= end => return Ok(None),
+            Err(_) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// `serialwrap share …` 的入口；第一個參數固定是主 CLI 轉交時保留的 `share`。
+pub fn main(args: &[OsString]) -> i32 {
+    let args: Option<Vec<String>> = args.iter().map(|a| a.to_str().map(str::to_string)).collect();
+    let parsed = match args.as_deref() {
+        Some([first, rest @ ..]) if first == "share" => parse(rest),
+        _ => Err("請使用 serialwrap share".into()),
+    };
+    let invited = Arc::new(AtomicBool::new(false));
+    let result = match parsed {
+        Err(message) => Err(Failure::new("INVALID_ARGS", message)),
+        Ok(Command::Help) => {
+            let _ = writeln!(io::stdout().lock(), "{USAGE}");
+            return 0;
+        }
+        Ok(command) => Site::native().and_then(|site| match command {
+            Command::Start(options) => start(&site, options, &invited),
+            Command::Stop(choice) => stop(&site, &choice).map(|v| print(&v)),
+            _ => status(&site).map(|v| print(&v)),
+        }),
+    };
+    result.unwrap_or_else(|failure| {
+        // 已公布後 stdout 已有一份成功內容，錯誤只寫 stderr，避免呼叫端讀到兩個結果。
+        if !invited.load(Ordering::SeqCst) {
+            print(&json!({"ok":false,"error_code":failure.code,"message":failure.message}));
+        }
+        say(&format!("serialwrap: share failed: {}: {}", failure.code, failure.message));
+        if failure.code == "INVALID_ARGS" { 2 } else { 1 }
+    })
+}
+fn print(value: &Value) -> i32 {
+    i32::from(writeln!(io::stdout().lock(), "{value}").is_err())
+}
+
+/// 由候選清單選擇；沒有終端時不猜測。
+fn choose(site: &Site, rules: &Exclusions) -> Result<Option<String>, Failure> {
+    let ports = target::candidates(&site.registry, rules)?;
+    if ports.is_empty() {
+        return Err(Failure::new(target::NO_TARGET, "目前沒有可分享的 COM"));
+    }
+    if !io::stdin().is_terminal() {
+        return Err(Failure::new("INVALID_ARGS", format!("請指定要分享的 COM；可分享：{}", ports.join("、"))));
+    }
+    say("可分享的 COM：");
+    for (i, com) in ports.iter().enumerate() {
+        say(&format!("  {}. {com}", i + 1));
+    }
+    say("輸入編號或 COM 名稱（直接按 Enter 取消）：");
+    let mut line = String::new();
+    let _ = io::stdin().lock().read_line(&mut line);
+    Ok(target::pick(&line, &ports))
+}
+/// 收尾時詢問 RX 紀錄去留；再按一次 Ctrl+C、EOF 或空白都是稍後再決定。
+fn ask_log(stop: &Stop) -> LogChoice {
+    say("要保留這次的 RX 紀錄嗎？輸入檔案路徑保留，輸入 discard 丟棄，直接按 Enter 稍後再決定：");
+    let seen = stop.count();
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let mut line = String::new();
+        let _ = io::stdin().lock().read_line(&mut line);
+        let _ = send.send(line);
+    });
+    loop {
+        if let Ok(line) = receive.try_recv() {
+            return match line.trim() {
+                "" => LogChoice::Ask,
+                "discard" => LogChoice::Discard,
+                path => super::options::log_path(path).map_or_else(|e| { say(&e); LogChoice::Ask }, LogChoice::Keep),
+            };
+        }
+        if stop.wait_beyond(seen, Duration::from_millis(100)) {
+            return LogChoice::Ask;
+        }
+    }
+}
+fn dispose(home: &Home, choice: &LogChoice, stop: &Stop) -> Result<Value, Failure> {
+    match home.finish(choice) {
+        // 只有使用者選擇就能續做的失敗才詢問；其他失敗換個選項也不會不同。
+        Err(f) if *choice == LogChoice::Ask && f.message.contains(HOW) && io::stdin().is_terminal() => home.finish(&ask_log(stop)),
+        result => result,
+    }
+}
+
+fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, Failure> {
+    let profile = options.profile.clone().unwrap_or_else(|| target::PLAIN.into());
+    if !target::profile_names().contains(&profile) {
+        return Err(Failure::new("INVALID_ARGS", format!("沒有 profile {profile}；可用：{}", target::profile_names().join("、"))));
+    }
+    if let LogChoice::Keep(path) = &options.log {
+        if path.exists() || !path.parent().is_some_and(Path::is_dir) {
+            return Err(Failure::new("INVALID_ARGS", "--keep-log 的目的檔不可已存在，而且所在目錄必須存在"));
+        }
+    }
+    let home = Home::open(&site.base)?;
+    if let LogChoice::Keep(path) = &options.log {
+        if home.holds(path).unwrap_or(true) {
+            return Err(Failure::new("INVALID_ARGS", format!("--keep-log 的目的檔必須在分享的工作目錄 {} 之外", site.base.display())));
+        }
+    }
+    let Some(_lock) = lock(&home, Duration::from_secs(2))? else {
+        return Err(Failure::new(CLEANUP_PENDING, "已有一場分享正在執行，未開啟任何 COM；請先執行 serialwrap share stop"));
+    };
+    // 前一場沒有留下 RX 時直接清掉；有內容就必須先由使用者決定。
+    home.finish(&LogChoice::Ask).map_err(|f| Failure::new(f.code, format!("前一場分享尚未處置，未開啟任何 COM。{}", f.message)))?;
+    share_host::bind_lifetime().map_err(|_| Failure::new(DAEMON_DOWN, "無法綁定子程序壽命，未開啟任何 COM"))?;
+    let rules = site.exclusions()?;
+    let com = match &options.com {
+        Some(com) => target::check(com, &site.registry, &rules)?,
+        None => match choose(site, &rules)? {
+            Some(com) => com,
+            None => {
+                say("已取消，未開啟任何 COM。");
+                return Ok(130);
+            }
+        },
+    };
+    let stop = Stop::default();
+    let signalled = stop.clone();
+    share_host::on_stop_signal(move || signalled.request()).map_err(|_| Failure::new(DAEMON_DOWN, "無法接管 Ctrl+C，未開啟任何 COM"))?;
+
+    let journal = Journal { generation: generation()?, com: com.clone(), ..Journal::default() };
+    home.save(&journal)?;
+    let stuck = Stuck::default();
+    let asked = Arc::new(Asked::default());
+    let share = || -> Result<End, Failure> {
+        let root = home.create(&journal)?;
+        target::write_root(&root, &com, Some(&profile), options.baud, &rules, &|name| std::env::var(name).is_ok_and(|v| !v.is_empty()))?;
+        let work = home.work(&journal);
+        let dir = work.join("provider");
+        share_host::owner_dir(&dir).map_err(|_| Failure::new(CLEANUP_PENDING, "無法建立本次分享的私有目錄"))?;
+        let status = Status::default();
+        let listener = ControlListener::bind(&work, &journal.generation)
+            .map_err(|_| Failure::new(CLEANUP_PENDING, "無法建立停止通道，未開啟任何 COM"))?;
+        serve_control(listener, com.clone(), status.clone(), stop.clone(), asked.clone());
+        let first = read_usb_identities(&*site.registry).remove(&com);
+        let stop_command = format!("& '{}' share stop", site.program("serialwrap").display().to_string().replace('\'', "''"));
+        let parts = Parts {
+            daemons: Box::new(NativeDaemons { program: site.program("serialwrapd"), root, com: com.clone(), registry: site.registry.clone(), first, children: home.children(&journal), stuck: stuck.clone() }),
+            providers: Box::new(NativeProviders { places: site.provider().into(), dir, digest: site.digest.clone(), pinned: None, children: home.children(&journal), stuck: stuck.clone() }),
+            public: Box::new(Dial { fake: site.fake.clone(), reply: None }),
+            timer: Arc::new(WallTimer {
+                begun: Instant::now(), stop: stop.clone(),
+                #[cfg(feature = "test-fakes")]
+                ahead: site.fake.as_ref().map(|public| public.with_file_name("clock")),
+            }),
+            screen: Box::new(Terminal { json: options.json, stop_command, invited: invited.clone(), stop: stop.clone() }),
+            stop: stop.clone(), status,
+        };
+        // 使用者明確給了 profile 才開放遠端命令；預設 profile 只觀看。
+        run(&Plan { com: com.clone(), commands: options.profile.is_some(), profile: profile.clone() }, parts)
+    };
+    let result = share();
+    if matches!(result, Ok(End::Expired)) {
+        say("已達單次分享的八小時上限。");
+    }
+    // 走到這裡時已撤權，子程序也都結束；接下來只剩本機檔案。
+    let stuck = stuck.load(Ordering::SeqCst);
+    let released = if stuck { format!("已撤銷授權，但無法確認 {com} 已釋放") } else { format!("已撤銷授權並釋放 {com}") };
+    let settles = asked.settles.load(Ordering::SeqCst);
+    let choice = if settles { &LogChoice::Ask } else { &options.log };
+    let log = if stuck {
+        Err(Failure::new(CLEANUP_PENDING, "RX 紀錄先保留，請稍後再執行 serialwrap share stop"))
+    } else if asked.stop.load(Ordering::SeqCst) && *choice == LogChoice::Ask {
+        // 由另一個終端的 share stop 接手選擇，這裡不重複詢問；它需要先拿到鎖。
+        home.finish(choice)
+    } else {
+        dispose(&home, choice, &stop)
+    };
+    match &log {
+        Ok(done) => match done["log"].as_str() {
+            Some(path) => say(&format!("{released}；RX 紀錄存放於 {path}")),
+            None => say(&format!("{released}，沒有保留 RX 紀錄。")),
+        },
+        Err(_) if settles && !stuck => say(&format!("{released}；RX 紀錄由 share stop 依指定的選項處置。")),
+        Err(failure) => say(&format!("{released}。{}", failure.message)),
+    }
+    match (result?, log) {
+        (End::Cancelled, _) => Ok(130),
+        // 使用者要求的處置沒有完成才算失敗；沒有選擇時保留待選是正常結果。
+        (_, Err(failure)) if *choice != LogChoice::Ask || stuck => Err(failure),
+        _ => Ok(0),
+    }
+}
+
+fn exists(site: &Site) -> bool {
+    fs::symlink_metadata(&site.base).is_ok()
+}
+fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
+    if !exists(site) {
+        return Ok(json!({"ok":true}));
+    }
+    let home = Home::open(&site.base)?;
+    let end = Instant::now() + Duration::from_secs(60);
+    let mut asked: Option<String> = None;
+    let _lock = loop {
+        if let Some(lock) = lock(&home, Duration::from_millis(300))? {
+            break lock;
+        }
+        if let Ok(Some(journal)) = home.journal() {
+            match &asked {
+                Some(generation) if *generation == journal.generation => {}
+                // 要停的那一場已經結束並處置完畢，現在持有鎖的是之後才開始的另一場。
+                Some(_) => return Ok(json!({"ok":true})),
+                None => {
+                    let request = json!({"op":"stop","log":*choice != LogChoice::Ask});
+                    if ask_running(&home, &journal, request).is_some() {
+                        say("已要求停止，正在撤銷授權並釋放 COM……");
+                        asked = Some(journal.generation);
+                    }
+                }
+            }
+        }
+        if Instant::now() >= end {
+            return Err(Failure::new(CLEANUP_PENDING, "分享尚未在期限內停止；請回到分享的視窗按 Ctrl+C，或關閉該視窗後再執行一次 share stop"));
+        }
+    };
+    let done = dispose(&home, choice, &Stop::default());
+    if let (LogChoice::Keep(wanted), Ok(done)) = (choice, &done) {
+        // 之前已匯出並確認過的那一份仍在時，不會再依這次的位置另存。
+        let same = |kept: &str| matches!((share_host::identity(Path::new(kept)), share_host::identity(wanted)), (Ok(a), Ok(b)) if a == b);
+        match done["log"].as_str() {
+            None => say("沒有可匯出的 RX 紀錄。"),
+            Some(kept) if !same(kept) => say(&format!("RX 紀錄先前已保留在 {kept}，沒有另存到 {}。", wanted.display())),
+            Some(_) => {}
+        }
+    }
+    done.map_err(|f| if f.message.contains(HOW) { Failure::new(f.code, format!("分享已停止，但{}", f.message)) } else { f })
+}
+fn status(site: &Site) -> Result<Value, Failure> {
+    let idle = json!({"ok":true,"active":false,"log_pending":false});
+    if !exists(site) {
+        return Ok(idle);
+    }
+    let home = Home::open(&site.base)?;
+    let journal = home.journal()?;
+    if lock(&home, Duration::ZERO)?.is_some() {
+        return Ok(journal.map_or(idle, |j| json!({"ok":true,"active":false,"log_pending":true,"com":j.com})));
+    }
+    let answer = journal.as_ref().and_then(|j| ask_running(&home, j, json!({"op":"status"})));
+    Ok(answer.unwrap_or_else(|| json!({"ok":true,"active":true,"phase":"starting","com":journal.map(|j| j.com)})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn public_host_accepts_only_this_quick_tunnel() {
+        let banner = "2026-12-28T00:00:00Z INF |  https://calm-river-demo.trycloudflare.com                 |";
+        assert_eq!(public_host(banner).as_deref(), Some("calm-river-demo.trycloudflare.com"));
+        for other in [
+            "Requesting new quick Tunnel on trycloudflare.com...", "POST https://api.trycloudflare.com/tunnel",
+            "https://developers.cloudflare.com/x", "https://a.b.trycloudflare.com", "https://.trycloudflare.com",
+            "https://evil.example/?u=x.trycloudflare.com", "http://plain.trycloudflare.com", "https://x.trycloudflare.com.evil.example",
+        ] {
+            assert_eq!(public_host(other), None, "{other}");
+        }
+        let mut tunnel = Tunnel::default();
+        for line in ["https://first-one.trycloudflare.com", "https://second-one.trycloudflare.com"] {
+            tunnel.read(line);
+        }
+        assert_eq!(tunnel.host.as_ref().unwrap().0, "first-one.trycloudflare.com", "同一場分享的 hostname 不變");
+        assert!(!tunnel.registered);
+        tunnel.read("INF Registered tunnel connection connIndex=0");
+        assert!(tunnel.registered);
+    }
+    #[test]
+    fn daemon_report_must_match_generation_and_loopback() {
+        let g = "c".repeat(32);
+        let line = |endpoint: &str, g: &str| json!({"endpoint":endpoint,"generation":g}).to_string();
+        assert_eq!(reported(line("tcp://127.0.0.1:5000", &g).as_bytes(), &g), Some("127.0.0.1:5000".parse().unwrap()));
+        for (endpoint, other) in [("tcp://127.0.0.1:5000", "d"), ("tcp://192.0.2.1:5000", &*g), ("tcp://127.0.0.1:0", &*g), ("/run/x.sock", &*g)] {
+            assert_eq!(reported(line(endpoint, other).as_bytes(), &g), None, "{endpoint}");
+        }
+        assert_eq!(reported(b"{", &g), None);
+    }
+    #[test]
+    fn invitation_formats_carry_every_operator_field_once() {
+        let invitation = Invitation {
+            com: "COM5".into(), state: "READY".into(), command: true, console_url: "telnet://127.0.0.1:47005".into(),
+            code: "sw1:abc".into(), expires_at: 1_798_416_300,
+        };
+        let text = invitation_text(&invitation, "& 'C:\\x\\serialwrap.exe' share stop", false);
+        for part in ["telnet://127.0.0.1:47005", "ttermpro.exe 127.0.0.1:47005 /nossh /T=1", "serialwrap connect 'sw1:abc'", "'C:\\x\\serialwrap.exe' share stop"] {
+            assert_eq!(text.matches(part).count(), 1, "{part}\n{}", *text);
+        }
+        let line = invitation_text(&invitation, "x", true);
+        assert_eq!(line.lines().count(), 1);
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["capabilities"]["command"], true);
+        assert_eq!(value["connect_command"], "serialwrap connect 'sw1:abc'");
+        assert_eq!(value["expires_at"], 1_798_416_300);
+    }
+}

@@ -4,6 +4,7 @@
 - mode=warn：超限輸出 `::warning::`，結束碼 0；mode=fail：超限結束碼 1。
 - 缺檔、strip 失敗屬基礎設施錯誤，不論 mode 一律結束碼 2（不得靜默略過）。
 - E4 定案後只需把 size_limits.json 的 mode 改成 fail。
+- `listed` 的執行檔只列出體積，不判定；目錄裡沒有也只說明（基準版本還沒有這些檔案）。
 """
 from __future__ import annotations
 
@@ -48,15 +49,29 @@ def run(bin_dir: Path | str, *, config_path: Path | str | None = None, platform:
     cfg = load_config(config_path)
     limits: dict[str, int] = cfg["limits"][platform]
     over: list[str] = []
+
+    def measure(name: str) -> int | None:
+        try:
+            return sizer(Path(os.path.realpath(Path(bin_dir) / name)), list(cfg["strip_cmd"]))
+        except (OSError, subprocess.SubprocessError) as e:
+            out(f"::error title=體積上限::{name} 剝符號失敗：{e}")
+            return None
+
+    for name in cfg.get("listed", {}).get(platform, []):
+        if not (Path(bin_dir) / name).is_file():
+            out(f"{name}：目錄裡沒有這支執行檔，未列出體積")
+            continue
+        size = measure(name)
+        if size is None:
+            return EXIT_ERROR
+        out(f"{name}：剝符號後 {size:,} B，沒有上限，不計入主執行檔")
     for name, limit in limits.items():
         exe = Path(bin_dir) / name
         if not exe.is_file():
             out(f"::error title=體積上限::找不到 {exe}")
             return EXIT_ERROR
-        try:
-            size = sizer(Path(os.path.realpath(exe)), list(cfg["strip_cmd"]))
-        except (OSError, subprocess.SubprocessError) as e:
-            out(f"::error title=體積上限::{name} 剝符號失敗：{e}")
+        size = measure(name)
+        if size is None:
             return EXIT_ERROR
         ratio = size / limit
         line = f"{name}：剝符號後 {size:,} B，上限 {limit:,} B（{ratio:.2f} 倍上限）"

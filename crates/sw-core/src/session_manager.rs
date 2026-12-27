@@ -4948,6 +4948,13 @@ impl Shared {
         }
     }
 
+    /// issue 414：分享退避沿用該次開埠的帳本取消，release 不必等整個 daemon 停止。
+    fn open_cancelled(&self, by_id: &str, token: Option<u64>) -> bool {
+        let inner = lock(&self.inner);
+        inner.stopping || token.is_some_and(|token| inner.custody.get_custody(by_id)
+            .is_none_or(|rec| rec.token != token || rec.cancel.is_some()))
+    }
+
     /// 開埠 gate（R1-F2）：持 manager 鎖檢查 stopping／取消／裝置路徑，通過後才 `open_exclusive`
     /// （PROBE 以 `UartProfile` 預設值開啟）。`None`＝gate 拒絕（未呼叫 open）。
     fn gated_open(
@@ -4959,9 +4966,10 @@ impl Shared {
         if !self.still_valid(by_id, real, op) {
             return None;
         }
-        Some(self.serial.open_exclusive(
+        Some(self.serial.open_exclusive_cancellable(
             &DevicePath(real.to_string()),
             &serial_config(&UartProfile::default()),
+            &|| !self.still_valid(by_id, real, op),
         ))
     }
 
@@ -5788,9 +5796,10 @@ impl Shared {
             self.abort_external_attach(sid, by_id, token, None);
             return;
         }
-        let opened = self.serial.open_exclusive(
+        let opened = self.serial.open_exclusive_cancellable(
             &DevicePath(real.clone()),
             &serial_config(&UartProfile::default()),
+            &|| !self.external_still_valid(by_id, &real, op, token),
         );
         let handle = match opened {
             Ok(h) => h,
@@ -7308,7 +7317,7 @@ impl OpenCtx {
                 return no_handle(OpenFailure::Held(report));
             }
         }
-        let handle = match self.shared.serial.open_exclusive(&dev, &cfg) {
+        let handle = match self.shared.serial.open_exclusive_cancellable(&dev, &cfg, &|| self.shared.open_cancelled(&by_id, Some(token))) {
             Ok(handle) => handle,
             Err(error) => return no_handle(open_failure(error)),
         };
@@ -7472,7 +7481,7 @@ impl OpenCtx {
                         return Err(OpenFailure::Held(report));
                     }
                 }
-                match self.shared.serial.open_exclusive(&dev, &cfg) {
+                match self.shared.serial.open_exclusive_cancellable(&dev, &cfg, &|| self.shared.open_cancelled(&by_id, custody_token)) {
                     Ok(handle) => handle,
                     Err(error) => {
                         if fresh_open {

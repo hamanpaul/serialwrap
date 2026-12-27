@@ -19,6 +19,15 @@ boards:
     alias: com1-brcm
     serial: AQ00OAQ7
     platform: bcm
+# f10-share-*（issue 414）：原生 Windows 的分享測試台；未設定時五支案例都是「環境不支援」。
+# 欄位與 helper 動作見 docs/regression-plugin.md。
+# share_bench:
+#   com: COM5                               # 要分享的埠；不可由受測 daemon 持有
+#   profile: op3-template
+#   other_com: COM6                         # A4 對照用的另一個實體埠
+#   guest_argv: [ssh, guest-behind-nat, serialwrap]   # A2 受邀端的 serialwrap
+#   helper_argv: ['C:\bench\share-helper.exe']
+#   helper_actions: [nat, tera-term, other-user, io-trace, vm]   # helper 實際提供的類別
 # f8-legacy-attached-upgrade（SC-39 D5.2，PR 250）：擁有者備妥 0.3.x bench 後才設定；未設定時該 case SKIP。
 # legacy_upgrade:
 #   bundle: ~/sw-candidate/serialwrap-0.4.1   # 候選 release bundle 目錄（含 bin/serialwrap）

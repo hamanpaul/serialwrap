@@ -108,13 +108,14 @@ def test_list_covers_the_dependency_graph(platform, target):
     metadata = json.loads(done.stdout)
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
-    shipped = {"sw-cli", "sw-daemon"} | ({"sw-com0com-helper"} if platform == "windows" else set())
+    shipped = {"sw-cli", "sw-daemon", "sw-share"} | ({"sw-com0com-helper"} if platform == "windows" else set())
     pending = [ident for ident, package in packages.items() if package["name"] in shipped and package["source"] is None]
     assert len(pending) == len(shipped)
     linked = set()
     while pending:
         ident = pending.pop()
-        if ident in linked:
+        # 程序巨集只在編譯期執行，不會連進執行檔；它的相依也一樣。
+        if ident in linked or any("proc-macro" in target["kind"] for target in packages[ident]["targets"]):
             continue
         linked.add(ident)
         active = _active_optional_dependencies(packages[ident], nodes[ident])
@@ -141,7 +142,7 @@ def test_vendored_copy_is_listed_and_labelled_as_a_copy(platform):
 
 def test_platform_specific_packages():
     linux, windows = _listed("linux"), _listed("windows")
-    assert "用於：serialwrap、serialwrapd" in linux["libc", "0.2.186"]
+    assert "用於：serialwrap、serialwrap-share-client、serialwrapd" in linux["libc", "0.2.186"]
     assert "libc" not in {name for name, _ in windows}
     assert "windows-sys" not in {name for name, _ in linux}
     helper = {name for (name, _), entry in windows.items() if "sw-com0com-helper.exe" in entry}
@@ -224,6 +225,22 @@ def test_package_without_license_text_is_rejected(monkeypatch, texts):
         module.render(ROOT, "linux")
 
 
+@pytest.mark.parametrize("damage", ["text", "commit", "crate_sha256"])
+def test_supplied_license_must_match_the_packaged_crate(repo_copy, damage):
+    """發行檔沒附授權全文時才用補充檔；全文、套件校驗碼與上游 commit 任一不符就拒絕。"""
+    module = _load()
+    assert "commit b7e65f9a4c317494cce2d18ea02b3d6eaaea7985" in _listed("linux")["yasna", "0.5.2"]
+    directory = repo_copy / "packaging/third-party/supplied/yasna-0.5.2"
+    if damage == "text":
+        (directory / "LICENSE-MIT").write_text("x" * 600, encoding="utf-8")
+    else:
+        entry = json.loads((directory / "SOURCE.json").read_text(encoding="utf-8"))
+        entry[damage] = "0" * len(entry[damage])
+        (directory / "SOURCE.json").write_text(json.dumps(entry), encoding="utf-8")
+    with pytest.raises(module.LicenseError, match="補充授權檔"):
+        module.render(repo_copy, "linux")
+
+
 def test_bundle_scripts_check_before_touching_the_output():
     """清單不符時要在清空輸出目錄之前停止，並把核對過的同一份檔案放進版本根。"""
     linux = (ROOT / "scripts/rust/mkbundle.sh").read_text(encoding="utf-8")
@@ -243,11 +260,12 @@ def test_bundle_scripts_check_before_touching_the_output():
 @pytest.mark.parametrize(
     ("platform", "targets", "binaries"),
     [
-        ("linux", ("x86_64-unknown-linux-gnu",), {"sw-cli": "serialwrap", "sw-daemon": "serialwrapd"}),
+        ("linux", ("x86_64-unknown-linux-gnu",), {"sw-cli": "serialwrap", "sw-daemon": "serialwrapd", "sw-share": "serialwrap-share-client"}),
         (
             "windows",
             ("x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc"),
-            {"sw-cli": "serialwrap.exe", "sw-daemon": "serialwrapd.exe", "sw-com0com-helper": "sw-com0com-helper.exe"},
+            {"sw-cli": "serialwrap.exe", "sw-daemon": "serialwrapd.exe", "sw-com0com-helper": "sw-com0com-helper.exe",
+             "sw-share": "serialwrap-share.exe"},
         ),
     ],
 )
@@ -294,4 +312,5 @@ def test_g8_binary_attribution_matches_independent_cargo_tree_per_binary(platfor
         matches = {k: v for k, v in actual_by_pkg.items() if k[0] == daemon_only}
         assert matches, f"預期 {daemon_only} 在清單內"
         for pkg_key, owners in matches.items():
-            assert owners == {daemon_bin}, f"{pkg_key} 不應標給 {cli_bin}：{owners}"
+            # 分享用執行檔自己的相依也會用到 memchr；這裡守的是主 CLI 不得被標上。
+            assert owners - {binaries["sw-share"]} == {daemon_bin}, f"{pkg_key} 不應標給 {cli_bin}：{owners}"

@@ -117,7 +117,9 @@ pub fn remembered_bench_endpoint(benches: &PyDict, code: &str) -> Result<Option<
             "bench \"{code}\" 的 endpoint 記憶損壞；請重新執行 serialwrap connect {code}"
         ));
     }
-    if !is_loopback_tcp(stripped) {
+    let temporary = crate::share_client::valid_alias(code) && Path::new(stripped).is_absolute()
+        && Path::new(stripped).ends_with(format!("shares/{code}/rpc.sock"));
+    if !is_loopback_tcp(stripped) && !temporary {
         return Err(format!(
             "bench \"{code}\" 的 endpoint 記憶損壞；請重新執行 serialwrap connect {code}"
         ));

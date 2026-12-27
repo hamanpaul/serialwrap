@@ -375,12 +375,12 @@ def test_container_unsupported_list_only_names_known_cases_and_covers_boot_famil
 @pytest.mark.core_portable
 @pytest.mark.memory_only
 def test_aggregator_discovers_every_case_and_renders_exact_one_row_each(tmp_path: Path):
-    """預設動態盤點 88 支（51 regression + 37 realhw）；全數為 PASS 或附理由 ENV_UNSUPPORTED 時才 overall=PASS。"""
+    """預設動態盤點 93 支（56 regression + 37 realhw）；全數為 PASS 或附理由 ENV_UNSUPPORTED 時才 overall=PASS。"""
     mod = _load_report_mod()
     catalog = _all_entries(mod)
-    assert len(catalog) == 88
-    assert len({c["id"] for c in catalog}) == 88
-    assert sum(1 for c in catalog if c["plugin"] == "serialwrap_regression") == 51
+    assert len(catalog) == 93
+    assert len({c["id"] for c in catalog}) == 93
+    assert sum(1 for c in catalog if c["plugin"] == "serialwrap_regression") == 56
     assert sum(1 for c in catalog if c["plugin"] == "serialwrap_reliability") == 37
 
     unsupported = {"f4-usb-fast-reattach", "p1-hp-cycle"}
@@ -397,11 +397,11 @@ def test_aggregator_discovers_every_case_and_renders_exact_one_row_each(tmp_path
     )
     assert report["overall"] == "PASS"
     assert report["integrity_errors"] == []
-    assert len(report["cases"]) == 88
-    assert len({r["id"] for r in report["cases"]}) == 88
+    assert len(report["cases"]) == 93
+    assert len({r["id"] for r in report["cases"]}) == 93
     assert report["summary"] == {
-        "total": 88,
-        "passed": 86,
+        "total": 93,
+        "passed": 91,
         "failed": 0,
         "skipped": 0,
         "env_unsupported": 2,

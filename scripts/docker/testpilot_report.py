@@ -83,6 +83,26 @@ CONTAINER_UNSUPPORTED_REASONS: dict[str, tuple[str, str]] = {
         "env_unsupported:container_no_uboot",
         "環境不支援：需要實板重開並在倒數窗內中斷 autoboot（容器內 boot_id 不變，C4）",
     ),
+    "f10-share-two-nat-same-screen": (
+        "env_unsupported:share_bench",
+        "環境不支援：分享端只在原生 Windows 執行，另需要另一個 NAT 後面的受邀端",
+    ),
+    "f10-share-tera-term-opens-url": (
+        "env_unsupported:share_bench",
+        "環境不支援：分享端只在原生 Windows 執行，另需要Tera Term 5 桌面",
+    ),
+    "f10-share-never-opens-other-com": (
+        "env_unsupported:share_bench",
+        "環境不支援：分享端只在原生 Windows 執行，另需要第二個實體 COM 與 OS 開檔追蹤",
+    ),
+    "f10-share-busy-holder-and-takeover": (
+        "env_unsupported:share_bench",
+        "環境不支援：分享端只在原生 Windows 執行，另需要Tera Term 5 桌面與另一個使用者",
+    ),
+    "f10-share-restores-after-any-ending": (
+        "env_unsupported:share_bench",
+        "環境不支援：分享端只在原生 Windows 執行，另需要可重開的乾淨 Windows VM",
+    ),
     "p1-rst-reboot": (
         "env_unsupported:container_no_real_reboot",
         "環境不支援：需要實板重開證明（容器內 boot_id 不變，C4）",

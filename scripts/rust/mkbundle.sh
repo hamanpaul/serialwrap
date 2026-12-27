@@ -274,6 +274,10 @@ fi
 # 合併建置會讓 CLI 跟著帶上 lazy DFA。建完後以 check_regex_engine.py 核對兩支執行檔的引擎標記。
 DAEMON_BUILD_ARGS=(build -p sw-daemon)
 CLI_BUILD_ARGS=(build -p sw-cli)
+# 分享連線端（issue 414）：TLS／WebSocket 只在這支執行檔，同樣獨立建置；只放進正式候選，不帶測試 feature。
+SHARE_BUILD_ARGS=(build -p sw-share --bin serialwrap-share-client)
+SHARE_NAME=serialwrap-share-client
+SHARE_SRC=""
 # 更新 race barrier 與安裝故障注入僅編入 `--dev` bundle；正式候選不帶測試 feature。
 if [[ "$DEV" -eq 1 ]]; then
   DAEMON_BUILD_ARGS+=(--features test-fakes)
@@ -285,10 +289,12 @@ fi
 if [[ "$PROFILE" == release ]]; then
   DAEMON_BUILD_ARGS+=(--release)
   CLI_BUILD_ARGS+=(--release)
+  SHARE_BUILD_ARGS+=(--release)
 fi
 if [[ "$TARGET" != "$HOST_TRIPLE" ]]; then
   DAEMON_BUILD_ARGS+=(--target "$TARGET")
   CLI_BUILD_ARGS+=(--target "$TARGET")
+  SHARE_BUILD_ARGS+=(--target "$TARGET")
 fi
 # 呼叫端可指定隔離的 Cargo target dir；相對路徑一律相對 repo root 解讀。
 BUILD_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
@@ -331,6 +337,7 @@ if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   done
   DAEMON_BUILD_ARGS+=(--config "target.${TARGET}.rustflags=[${remap_toml}]")
   CLI_BUILD_ARGS+=(--config "target.${TARGET}.rustflags=[${remap_toml}]")
+  SHARE_BUILD_ARGS+=(--config "target.${TARGET}.rustflags=[${remap_toml}]")
 fi
 
 # Stage 1 編譯期嵌入 Python daemon 的程式碼指紋（#241）；Stage 2／3 先建 Rust daemon，
@@ -418,6 +425,14 @@ if [[ "$STAGE" == 1 ]]; then
 fi
 (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${CLI_BUILD_ARGS[@]}" --quiet)
 restore_code_fingerprint_stamp
+if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
+  (cd "$REPO_ROOT" && SW_BUNDLE_VERSION="$VERSION" CARGO_TARGET_DIR="$BUILD_ROOT" cargo "${SHARE_BUILD_ARGS[@]}" --quiet)
+  SHARE_SRC="$BUILD_DIR/$SHARE_NAME"
+  if [[ ! -x "$SHARE_SRC" ]]; then
+    echo "mkbundle.sh: cargo build 後找不到分享連線端：$SHARE_SRC" >&2
+    exit 1
+  fi
+fi
 require_clean_release_source
 
 BIN_SRC="$BUILD_DIR/serialwrap"
@@ -462,6 +477,13 @@ if [[ "$RELEASE_BUNDLE" -eq 1 ]]; then
   python3 -I -B "$REPO_ROOT/scripts/rust/check_link_profile.py" --platform linux \
     "${REMAP_FORBID[@]}" --binary "$BIN_SRC" --binary "$DAEMON_SRC" \
     --debug-file "$SYMBOL_STAGE/$CLI_NAME.debug" --debug-file "$SYMBOL_STAGE/$DAEMON_NAME.debug" >&2
+  # 分享連線端走同一組核對：剝除前後的測試鉤子、連結設定與建置路徑。
+  python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" --binary "$SHARE_SRC" >&2
+  split_release_symbols "$SHARE_SRC"
+  SHARE_SRC="$SYMBOL_STAGE/$SHARE_NAME"
+  python3 "$REPO_ROOT/scripts/rust/check_test_hook_markers.py" --binary "$SHARE_SRC" >&2
+  python3 -I -B "$REPO_ROOT/scripts/rust/check_link_profile.py" --platform linux \
+    "${REMAP_FORBID[@]}" --binary "$SHARE_SRC" --debug-file "$SYMBOL_STAGE/$SHARE_NAME.debug" >&2
 fi
 if [[ -n "$EARLY_FP" ]]; then
   # 複製到沒有 manifest 的目錄再問 --version，確認指紋在執行檔裡，而不是靠旁邊的 manifest。
@@ -688,6 +710,12 @@ assemble_bundle() {
   cp "$DAEMON_SRC" "$VERSION_DIR/bin/$DAEMON_NAME"
   chmod +x "$VERSION_DIR/bin/$CLI_NAME"
   chmod +x "$VERSION_DIR/bin/$DAEMON_NAME"
+  SHARE_SHA=""
+  if [[ -n "$SHARE_SRC" ]]; then
+    cp "$SHARE_SRC" "$VERSION_DIR/bin/$SHARE_NAME"
+    chmod +x "$VERSION_DIR/bin/$SHARE_NAME"
+    SHARE_SHA="$(sha256_file "$VERSION_DIR/bin/$SHARE_NAME")"
+  fi
   cp "$REPO_ROOT/packaging/third-party/THIRD-PARTY-LICENSES-$LICENSE_PLATFORM.txt" "$VERSION_DIR/THIRD-PARTY-LICENSES.txt"
 
   HELPER_NAME=sw-com0com-helper
@@ -754,7 +782,7 @@ PY
   # v053 E3 P7：created_at 取 HEAD 的 commit 時間（UTC），同一組執行檔重組時 manifest 位元組不變。
   BUNDLE_CREATED_EPOCH="$(git -C "$REPO_ROOT" log -1 --format=%ct HEAD)"
 
-  BUNDLE_CREATED_EPOCH="$BUNDLE_CREATED_EPOCH" python3 - "$MANIFEST" "$VERSION" "$TARGET" "$GIT_REVISION" "$CONTRACT_REVISION" \
+  BUNDLE_CREATED_EPOCH="$BUNDLE_CREATED_EPOCH" SHARE_HELPER="bin/$SHARE_NAME" SHARE_SHA="$SHARE_SHA" python3 - "$MANIFEST" "$VERSION" "$TARGET" "$GIT_REVISION" "$CONTRACT_REVISION" \
     "$CLI_NAME" "$CLI_SHA" "$PACKAGE_TREE_SHA" "$PYTHON_VERSION" "$LAUNCHER_SHA" \
     "$RUNTIME_SHA" "$SKILL_SHA" "$SKILL_WINDOWS_SHA" "$PROFILE_TREE_SHA" "$SUPERVISOR_SHA" \
     "$TASK_XML_TEMPLATE_SHA" "$COM0COM_SHA" "$HELPER_MANIFEST_PATH" "${COM0COM_HELPER_SHA:-}" "$SENTINEL_ENTRY" \
@@ -888,6 +916,8 @@ if com0com_sha:
         "helper": {"path": com0com_helper, "sha256": com0com_helper_sha},
         "default_pair": ["COM20", "COM21"],
     }
+if os.environ["SHARE_SHA"]:
+    manifest["components"]["share"] = {"helper": {"path": os.environ["SHARE_HELPER"], "sha256": os.environ["SHARE_SHA"]}}
 if sentinel_entry:
     # sentinel 佈局：組成與 dev 相同，僅委派入口改為 sentinel；stage 標示 rust-1b-dev 供管理面測試辨識。
     manifest["stage"] = "rust-1b-dev"
