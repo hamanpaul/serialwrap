@@ -15,7 +15,7 @@ use sw_core::quiet_gate::QuietState;
 use sw_core::rx_hold::{RX_HOLD_BYTES_MAX, RX_HOLD_CHUNK_MAX, RX_HOLD_WINDOW_NS};
 use sw_core::session_core::SessionRequest;
 use sw_core::uart_bridge::{spawn_reader_observed, ReaderCtx, ReaderExit, RxObserver, RxShared};
-use sw_core::wal::{WalConfig, WalWriter};
+use sw_core::wal::{WalAppendReq, WalConfig, WalWriter};
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
 use sw_pal::fakes::wal_fs::FakeWalFs;
@@ -456,6 +456,66 @@ fn tcp_client_boundary_covers_held_rx() {
 
 // ---------------------------------------------------------------- reader 端（不經 actor）
 
+/// 一份 WAL 與它的時鐘；多個 COM 可以共用，同正式的 daemon。
+#[derive(Clone)]
+struct Disk {
+    clock: Arc<FakeClock>,
+    fs: Arc<FakeWalFs>,
+    wal: Arc<WalWriter>,
+}
+
+impl Disk {
+    fn new() -> Disk {
+        Self::rotating_at(1 << 26)
+    }
+
+    fn rotating_at(rotate_bytes: u64) -> Disk {
+        let clock = FakeClock::at(1_000_000_000, 0);
+        let fs = FakeWalFs::new();
+        let config = WalConfig { dir: "/w".into(), rotate_bytes };
+        let wal = Arc::new(WalWriter::open(config, fs.clone(), clock.clone()));
+        Disk { clock, fs, wal }
+    }
+
+    fn append(&self, com: &str, dir: &str, payload: &[u8]) {
+        let appended = self.wal.append(WalAppendReq {
+            com,
+            dir,
+            source: "agent:a",
+            payload,
+            cmd_id: None,
+            loss_flag: false,
+            meta: None,
+        });
+        assert!(appended.ok);
+    }
+
+    /// 檔內每一列的 COM、方向與內容，依檔案順序；`seq` 一定遞增。
+    fn rows_at(&self, path: &std::path::Path) -> Vec<(String, String, Vec<u8>)> {
+        let text = String::from_utf8(self.fs.contents(path).unwrap_or_default()).unwrap();
+        let mut last = i64::MIN;
+        text.lines()
+            .map(|line| {
+                let PyValue::Dict(row) = loads(line).unwrap() else { panic!("{line}") };
+                let seq = row.get("seq").and_then(|v| v.as_i64()).unwrap();
+                assert!(seq > last, "seq 應遞增：{text}");
+                last = seq;
+                let com = row.get("com").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                (com, dir(&row).to_string(), payload(&row))
+            })
+            .collect()
+    }
+
+    /// 兩個 COM 的前置 `seed` 之後的內容。
+    fn rows(&self) -> Vec<(String, String, Vec<u8>)> {
+        self.rows_at(&self.wal.wal_path()).into_iter().filter(|row| row.2 != b"seed").collect()
+    }
+}
+
+fn row(com: &str, dir: &str, payload: &[u8]) -> (String, String, Vec<u8>) {
+    (com.to_string(), dir.to_string(), payload.to_vec())
+}
+
 struct ReaderRig {
     epoch: u64,
     dev: FakeDevice,
@@ -493,15 +553,21 @@ impl ReaderRig {
         lane: usize,
         short_waits: bool,
     ) -> ReaderRig {
-        Self::connect(hub, observers, lane, short_waits, RxShared::new(4096, 0), EPOCH)
+        Self::connect(hub, observers, lane, short_waits, RxShared::new(4096, 0), EPOCH, "COM0", Disk::new())
+    }
+
+    /// 共用同一份 WAL 的另一個 COM；已許可合併。
+    fn on_disk(disk: &Disk, com: &str) -> ReaderRig {
+        Self::connect(None, Vec::new(), 16, true, RxShared::new(4096, 0), EPOCH, com, disk.clone()).primed()
     }
 
     /// 同一個 session 的下一次連線：沿用 RX 視窗，換新的裝置 handle、reader 與 epoch。
     fn reconnect(self) -> (ReaderExit, ReaderRig) {
         let (rx, epoch) = (self.rx.clone(), self.epoch + 1);
-        (self.stop(), Self::connect(None, Vec::new(), 16, true, rx, epoch))
+        (self.stop(), Self::connect(None, Vec::new(), 16, true, rx, epoch, "COM0", Disk::new()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn connect(
         hub: Option<sw_core::human_console::hub::HubTap>,
         observers: Vec<Arc<dyn RxObserver>>,
@@ -509,6 +575,8 @@ impl ReaderRig {
         short_waits: bool,
         rx: Arc<RxShared>,
         epoch: u64,
+        com: &str,
+        Disk { clock, fs, wal }: Disk,
     ) -> ReaderRig {
         let backend = FakeSerialBackend::new();
         let dev = backend.add_device("/dev/f");
@@ -522,13 +590,6 @@ impl ReaderRig {
             )
             .unwrap();
         let (reader, _writer, waker, close) = handle.split();
-        let clock = FakeClock::at(1_000_000_000, 0);
-        let fs = FakeWalFs::new();
-        let wal = Arc::new(WalWriter::open(
-            WalConfig { dir: "/w".into(), rotate_bytes: 1 << 26 },
-            fs.clone(),
-            clock.clone(),
-        ));
         let (data_tx, data) = sw_core::mailbox::data_channel(lane);
         let (control_tx, control) = sw_core::mailbox::control_channel(16);
         rx.install_reader_drain_for_test(epoch, waker.clone());
@@ -536,7 +597,7 @@ impl ReaderRig {
         let worker = spawn_reader_observed(
             reader,
             ReaderCtx {
-                com: "COM0".into(),
+                com: com.into(),
                 epoch,
                 wal: wal.clone(),
                 rx: rx.clone(),
@@ -785,6 +846,130 @@ fn wal_failure_of_held_rx_is_reported_as_a_gap() {
     port.settle();
     let exit = port.stop();
     assert!(exit.unrecorded.iter().any(|gap| gap.dir == "RX" && gap.len == 4), "{:?}", exit.unrecorded);
+}
+
+// ---------------------------------------------------------------- 共用 WAL 的先後（K4）
+
+#[test]
+fn another_writer_never_gets_ahead_of_rx_that_arrived_first() {
+    let disk = Disk::new();
+    let [a, b] = ["COM0", "COM1"].map(|com| ReaderRig::on_disk(&disk, com));
+    // 另一個 COM 的 TX、不屬於任何 session 的 META、另一個 COM 逐段發布的 RX。
+    a.push(b"A1");
+    disk.append("COM1", "TX", b"tx");
+    a.push(b"A2");
+    disk.append("", "META", b"");
+    a.push(b"A3");
+    let large = vec![b'x'; RX_HOLD_CHUNK_MAX + 1];
+    b.push(&large);
+    assert_eq!(a.rx.held_rx_len_for_test(), 6, "寫入 WAL 不必提早喚醒 actor");
+    let expected = [
+        row("COM0", "RX", b"A1"),
+        row("COM1", "TX", b"tx"),
+        row("COM0", "RX", b"A2"),
+        row("", "META", b""),
+        row("COM0", "RX", b"A3"),
+        row("COM1", "RX", &large),
+    ];
+    assert_eq!(disk.rows(), expected);
+
+    a.dev.expire_short_wait();
+    a.settle();
+    assert_eq!(disk.rows(), expected, "窗口到期不重複寫入");
+    assert_eq!(a.events(), [b"A1A2A3".to_vec()], "actor 仍只處理一次、內容完整");
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn rx_of_two_coms_keeps_the_arrival_order() {
+    let disk = Disk::new();
+    let [a, b] = ["COM0", "COM1"].map(|com| ReaderRig::on_disk(&disk, com));
+    a.push(b"A1");
+    b.push(b"B1");
+    disk.clock.advance_now(MS);
+    a.push(b"A2");
+    a.push(b"A3");
+    b.push(b"B2");
+    // 後到的先到期。
+    b.dev.expire_short_wait();
+    b.settle();
+    a.dev.expire_short_wait();
+    a.settle();
+    assert_eq!(
+        disk.rows(),
+        [
+            row("COM0", "RX", b"A1"),
+            row("COM1", "RX", b"B1"),
+            row("COM0", "RX", b"A2A3"),
+            row("COM1", "RX", b"B2"),
+        ]
+    );
+    let Ok(DataEvent::UartRxMerged { segments, bytes, .. }) = a.data.try_recv() else { panic!("應為合併事件") };
+    assert_eq!(bytes, b"A1A2A3");
+    // 兩個 seed 為 1、2；每一段對應到它實際寫入的那一列。
+    let rows: Vec<_> = segments.iter().map(|segment| (segment.end, segment.wal_seq)).collect();
+    assert_eq!(rows, [(2, 3), (4, 5), (6, 5)]);
+    let first = segments[0].received_at;
+    let later: Vec<_> = segments.iter().map(|segment| segment.received_at - first).collect();
+    assert_eq!(later, [0, 1_000_000, 1_000_000], "各段保留自己的到達時間");
+    assert_eq!(b.events(), [b"B1B2".to_vec()]);
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn reset_and_shutdown_keep_rx_that_arrived_before_them() {
+    let disk = Disk::new();
+    let a = ReaderRig::on_disk(&disk, "COM0");
+    a.push(b"old");
+    let reset = disk.wal.reset().unwrap();
+    let mut archive = disk.wal.wal_path().into_os_string();
+    archive.push(format!(".{}", reset.rotated_suffix));
+    let archived = disk.rows_at(std::path::Path::new(&archive));
+    assert_eq!(archived.last(), Some(&row("COM0", "RX", b"old")), "先到的 RX 進歸檔檔");
+    assert_eq!(reset.previous_seq, archived.len() as u64);
+    a.push(b"new");
+    assert_eq!(a.rx.held_rx_len_for_test(), 6);
+    disk.wal.shutdown().unwrap();
+    assert_eq!(disk.rows(), [row("COM0", "RX", b"new")], "關閉前寫入");
+    let exit = a.stop();
+    assert!(exit.unrecorded.is_empty(), "{:?}", exit.unrecorded);
+}
+
+#[test]
+fn delayed_rotation_does_not_write_its_mark_before_earlier_rx() {
+    // 輪替遇暫時性失敗而延後；RX 保留期間由 `tick` 補做。門檻大於一列、小於兩列。
+    let disk = Disk::rotating_at(300);
+    let a = ReaderRig::on_disk(&disk, "COM0");
+    let busy = sw_pal::PalError::io(13, "[Errno 13] Permission denied");
+    disk.append("COM0", "META", b"");
+    disk.fs.fail_next_renames(1, busy);
+    disk.append("COM0", "META", b"");
+    assert!(disk.wal.has_maintenance(), "前置：輪替已延後");
+    a.push(b"early");
+    assert_eq!(a.rx.held_rx_len_for_test(), 5);
+    disk.clock.advance_now(11 * MS);
+    assert!(!disk.wal.tick());
+    assert!(!disk.wal.has_maintenance(), "輪替已完成");
+    assert_eq!(disk.rows(), [row("COM0", "RX", b"early")]);
+    a.stop();
+    assert_eq!(disk.rows(), [row("COM0", "RX", b"early")], "不重複寫入");
+}
+
+#[test]
+fn loss_written_by_another_com_is_reported_by_the_owner_once() {
+    let disk = Disk::new();
+    let [a, b] = ["COM0", "COM1"].map(|com| ReaderRig::on_disk(&disk, com));
+    a.push(b"lost");
+    let error = sw_pal::PalError::plain(sw_pal::PalErrorKind::Io, "注入 WAL 寫入失敗");
+    disk.fs.fail_next_writes(&disk.wal.wal_path(), 2, error);
+    disk.append("COM1", "TX", b"tx");
+    a.push(b"kept");
+    let lost = |exit: ReaderExit| exit.unrecorded.iter().map(|gap| (gap.dir, gap.len)).collect::<Vec<_>>();
+    assert_eq!(lost(a.stop()), [("RX", 4)]);
+    assert_eq!(lost(b.stop()), []);
+    assert_eq!(disk.rows(), [row("COM1", "TX", b"tx"), row("COM0", "RX", b"kept")]);
 }
 
 // ---------------------------------------------------------------- 事件規則

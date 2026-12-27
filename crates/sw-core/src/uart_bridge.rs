@@ -8348,6 +8348,7 @@ fn spawn_reader_inner(
                 ctx.rx.install_rx_hold(crate::rx_hold::HoldSink {
                     com: ctx.com.clone(),
                     epoch: ctx.epoch,
+                    wal_owner: ctx.wal.rx_owner(),
                     wal: ctx.wal.clone(),
                     clock: ctx.clock.clone(),
                     hub: ctx.hub.as_ref().map(|hub| hub.share()),
@@ -9074,16 +9075,8 @@ impl ReaderPublisher<'_> {
     }
 }
 
-pub(crate) fn append_rx_wal(wal: &WalWriter, com: &str, payload: &[u8]) -> crate::wal::WalAppend {
-    wal.append(WalAppendReq {
-        com,
-        dir: "RX",
-        source: "device",
-        payload,
-        cmd_id: None,
-        loss_flag: false,
-        meta: None,
-    })
+fn append_rx_wal(wal: &WalWriter, com: &str, payload: &[u8]) -> crate::wal::WalAppend {
+    wal.append(WalAppendReq::device_rx(com, payload))
 }
 
 fn drain_sentinel_input(sentinel: &mut Option<Box<dyn ConsoleIo>>) {

@@ -2,7 +2,7 @@
 //!
 //! reader 照常立即讀取並記下到達時間；沒有人在等這些資料時，相隔很近的小段先留在這裡，最多
 //! [`RX_HOLD_WINDOW_NS`] 才一次寫入 WAL、通知 observer、寫入 RX 視窗、送 hub 與 actor。距上次發布已滿一個窗口的
-//! 第一段一律立即發布。情況表見 `docs/serialwrap-spec.md` 的「低速接收合併」。
+//! 第一段一律立即發布。保留的內容到達當下就排進 WAL 的先後（`wal::staged`），別的寫入者一定排在它之後。情況表見 `docs/serialwrap-spec.md` 的「低速接收合併」。
 //!
 //! 預設不合併：actor 每次停下來等事件之前才發許可（[`RxShared::permit_rx_hold`]），處理任何非 RX 事件之前先收回許可
 //! 並把保留的資料拿走（[`RxShared::settle_held_rx`]）。許可、保留內容與發布都在同一把鎖內，由需要資料的執行緒自己
@@ -24,7 +24,7 @@ use crate::mailbox::{DataEvent, DataSender, RxSegment};
 use crate::quiet_gate::QuietState;
 use crate::template_patterns::TemplatePatterns;
 use crate::tx_writer::EvidenceGap;
-use crate::uart_bridge::{RawPublicationToken, RxObserver, RxShared, append_rx_wal};
+use crate::uart_bridge::{RawPublicationToken, RxObserver, RxShared};
 use crate::wal::WalWriter;
 
 /// 合併窗口：自上次發布起算，保留的資料最晚在此之後發布。`poll` 以毫秒進位，實際等待不超過 20 ms。
@@ -42,6 +42,8 @@ pub(crate) struct HoldSink {
     pub(crate) com: String,
     pub(crate) epoch: u64,
     pub(crate) wal: Arc<WalWriter>,
+    /// 本次連線在 WAL 內保留列的擁有者編號。
+    pub(crate) wal_owner: u64,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) hub: Option<HubTap>,
     pub(crate) data: DataSender,
@@ -167,23 +169,27 @@ impl HoldState {
         let sink = self.sink.clone()?;
         self.published_seq = held.rx_seq();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let entry = append_rx_wal(&sink.wal, &sink.com, &held.bytes);
-            if entry.loss_flag {
-                let message = sink
-                    .wal
-                    .health()
-                    .last_write_error
-                    .unwrap_or_else(|| "RX WAL append failed".to_string());
-                self.gap(held.bytes.len(), message);
+            let rows = sink.wal.settle_rx(sink.wal_owner);
+            for row in &rows {
+                if let Some(message) = &row.error {
+                    self.gap(row.len, message.clone());
+                }
             }
+            // 每一段完整落在一列之內；別的寫入者代寫過時會有多列。
+            let mut rows = rows.iter();
+            let (mut row_end, mut wal_seq) = (0, 0);
             let mut start = 0;
             for (segment, publication) in held.segments.iter_mut().zip(&mut held.publications) {
                 let data = &held.bytes[start..segment.end];
                 start = segment.end;
-                segment.wal_seq = entry.seq;
+                if let Some(row) = (segment.end > row_end).then(|| rows.next()).flatten() {
+                    row_end += row.len;
+                    wal_seq = row.seq;
+                }
+                segment.wal_seq = wal_seq;
                 for obs in &sink.observers {
                     let _ = catch_unwind(AssertUnwindSafe(|| {
-                        obs.on_held_rx(&sink.com, data, entry.seq)
+                        obs.on_held_rx(&sink.com, data, wal_seq)
                     }));
                 }
                 rx.append_held(
@@ -191,7 +197,7 @@ impl HoldState {
                     segment.received_at,
                     sink.epoch,
                     segment.rx_seq,
-                    entry.seq,
+                    wal_seq,
                     publication.as_mut(),
                 );
             }
@@ -360,7 +366,8 @@ impl RxShared {
         mut arrival: Arrival<'_>,
     ) -> Result<(), Option<RawPublicationToken>> {
         let waiting = self.has_rx_waiters();
-        let mut state = self.hold.lock();
+        let mut guard = self.hold.lock();
+        let state = &mut *guard;
         let recent = state
             .last_publish
             .is_some_and(|at| arrival.at.saturating_sub(at) < RX_HOLD_WINDOW_NS);
@@ -373,7 +380,11 @@ impl RxShared {
             .last_publish
             .unwrap_or(arrival.at)
             .saturating_add(RX_HOLD_WINDOW_NS);
-        let HoldState { permit, held, .. } = &mut *state;
+        let HoldState { sink, permit, held, .. } = state;
+        if let Some(sink) = sink {
+            // 到達當下就排進 WAL 的先後；任何較晚的寫入都排在它之後。
+            sink.wal.stage_rx(sink.wal_owner, &sink.com, arrival.raw);
+        }
         let held = held.get_or_insert_with(|| Held {
             bytes: Vec::with_capacity(RX_HOLD_CHUNK_MAX),
             segments: Vec::with_capacity(RX_HOLD_SEGMENTS),

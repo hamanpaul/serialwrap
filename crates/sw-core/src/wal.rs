@@ -162,6 +162,26 @@ pub struct WalAppendReq<'a> {
     pub meta: Option<PyDict>,
 }
 
+impl<'a> WalAppendReq<'a> {
+    /// 板端送來的 RX。
+    pub(crate) fn device_rx(com: &'a str, payload: &'a [u8]) -> WalAppendReq<'a> {
+        WalAppendReq { com, dir: "RX", source: "device", payload, cmd_id: None, loss_flag: false, meta: None }
+    }
+}
+
+/// payload 的三種編碼；一般寫入在取得主鎖之前先算好。
+struct EncodedPayload<'a> {
+    b64: String,
+    crc: String,
+    printable: std::borrow::Cow<'a, str>,
+}
+
+impl<'a> EncodedPayload<'a> {
+    fn new(payload: &'a [u8]) -> EncodedPayload<'a> {
+        EncodedPayload { b64: b2a_base64(payload), crc: crc32_hex(payload), printable: to_printable(payload) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct WalAppend {
     pub seq: u64,
@@ -295,6 +315,8 @@ struct WalInner {
     unhealthy_reason: Option<&'static str>,
     dir_exists: bool,
     closed: bool,
+    /// C9：低速接收合併中尚未寫出的 RX 列。
+    staged: staged::StagedRx,
 }
 
 impl WalInner {
@@ -474,6 +496,7 @@ impl WalWriter {
                 unhealthy_reason,
                 dir_exists,
                 closed: false,
+                staged: staged::StagedRx::default(),
             }),
             seq: AtomicU64::new(seq),
             health_snapshot: RwLock::new(WalHealth {
@@ -575,16 +598,26 @@ impl WalWriter {
 
     /// 追加一筆 WAL；失敗時仍消耗序號，但不保留待寫資料。
     pub fn append(&self, req: WalAppendReq<'_>) -> WalAppend {
-        let payload_b64 = b2a_base64(req.payload);
-        let crc = crc32_hex(req.payload);
-        let printable = to_printable(req.payload);
+        let encoded = EncodedPayload::new(req.payload);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // C9：先寫出更早到達、仍保留中的 RX。
+        self.write_staged_locked(&mut inner);
+        self.append_locked(&mut inner, req, encoded)
+    }
+
+    fn append_locked(
+        &self,
+        inner: &mut WalInner,
+        req: WalAppendReq<'_>,
+        encoded: EncodedPayload<'_>,
+    ) -> WalAppend {
+        let EncodedPayload { b64: payload_b64, crc, printable } = encoded;
 
         if inner.closed {
-            let seq = self.next_seq_locked(&mut inner);
+            let seq = self.next_seq_locked(inner);
             inner.write_failures += 1;
             inner.last_write_error = Some("WalClosed: writer closed".to_string());
-            self.refresh_health_locked(&inner);
+            self.refresh_health_locked(inner);
             return WalAppend {
                 seq,
                 ok: false,
@@ -596,14 +629,14 @@ impl WalWriter {
             if let Some(meta) = req.meta.as_ref() {
                 if meta.get("event").and_then(PyValue::as_str) == Some("command_prompt_decision") {
                     if let Err(reason) = validate_command_prompt_decision_meta_dict(meta) {
-                        return self.record_validation_failure_locked(&mut inner, &reason);
+                        return self.record_validation_failure_locked(inner, &reason);
                     }
                 }
             }
         }
 
         if inner.startup_read_failed {
-            if let Err(error) = self.reload_startup_state_locked(&mut inner) {
+            if let Err(error) = self.reload_startup_state_locked(inner) {
                 inner.write_failures += 1;
                 inner.last_write_error = Some(write_error_text(&error));
                 inner.unhealthy_reason = Some("write_failed");
@@ -611,7 +644,7 @@ impl WalWriter {
                     "WAL append 寫入失敗（best-effort 略過）：{}",
                     error.py_message
                 ));
-                self.refresh_health_locked(&inner);
+                self.refresh_health_locked(inner);
                 return WalAppend {
                     seq: inner.seq,
                     ok: false,
@@ -625,7 +658,7 @@ impl WalWriter {
             inner.last_write_error = Some("OverflowError: WAL sequence exceeds u64".into());
             inner.unhealthy_reason = Some("write_failed");
             self.warn("WAL append 寫入失敗（best-effort 略過）：WAL sequence exceeds u64");
-            self.refresh_health_locked(&inner);
+            self.refresh_health_locked(inner);
             return WalAppend {
                 seq: inner.seq,
                 ok: false,
@@ -655,29 +688,29 @@ impl WalWriter {
             full_check |= sizes.wal.is_none() || sizes.mirror.is_none()
                 || sizes.wal_error || sizes.mirror_error || rotation_due;
             let (recreate_reason, rotation_skip) = if full_check {
-                self.check_identity_locked(&mut inner, &sizes, now, rotation_due || rx)
+                self.check_identity_locked(inner, &sizes, now, rotation_due || rx)
             } else {
                 (None, HashSet::new())
             };
             if let Some(reason) = recreate_reason {
-                self.begin_recreate_locked(&mut inner, reason);
+                self.begin_recreate_locked(inner, reason);
             }
-            rotation_failed = self.rotate_if_needed_locked(&mut inner, &sizes, &rotation_skip);
+            rotation_failed = self.rotate_if_needed_locked(inner, &sizes, &rotation_skip);
             if inner.pending_recreate.is_some() {
-                self.attempt_recreate_locked(&mut inner, now);
+                self.attempt_recreate_locked(inner, now);
             }
         } else {
-            self.attempt_recreate_locked(&mut inner, now);
+            self.attempt_recreate_locked(inner, now);
         }
 
         if inner.pending_recreate.is_some() {
-            let seq = self.next_seq_locked(&mut inner);
+            let seq = self.next_seq_locked(inner);
             inner.write_failures += 1;
             if inner.last_write_error.is_none() {
                 inner.last_write_error = Some("WAL recreation is pending".to_string());
             }
             inner.unhealthy_reason = Some("recreate_failed");
-            self.refresh_health_locked(&inner);
+            self.refresh_health_locked(inner);
             return WalAppend {
                 seq,
                 ok: false,
@@ -685,7 +718,7 @@ impl WalWriter {
             };
         }
 
-        let seq = self.next_seq_locked(&mut inner);
+        let seq = self.next_seq_locked(inner);
         let record = WalRecord {
             seq,
             mono_ts_ns: now,
@@ -704,7 +737,7 @@ impl WalWriter {
 
         let mut line = record.to_line().into_bytes();
         line.push(b'\n');
-        let wal_result = self.write_target_locked(&mut inner, Target::Wal, &line);
+        let wal_result = self.write_target_locked(inner, Target::Wal, &line);
         let wal_ok = wal_result.is_ok();
         self.note_wal_row(seq, &line, wal_ok);
         if wal_ok && inner.file_first_seq_pending {
@@ -723,10 +756,10 @@ impl WalWriter {
         }
 
         let mirror_result = if req.payload.is_empty() {
-            let _ = self.open_handle_locked(&mut inner, Target::Mirror);
+            let _ = self.open_handle_locked(inner, Target::Mirror);
             Ok(())
         } else {
-            self.write_target_locked(&mut inner, Target::Mirror, printable.as_bytes())
+            self.write_target_locked(inner, Target::Mirror, printable.as_bytes())
         };
         let mirror_ok = mirror_result.is_ok();
         if !mirror_ok {
@@ -744,7 +777,7 @@ impl WalWriter {
         }
         if full_check || !wal_ok || !mirror_ok {
             inner.last_full_check_ns = Some(now);
-            self.refresh_health_locked(&inner);
+            self.refresh_health_locked(inner);
         }
         // 寫入錯誤不會改變已序列化在 WAL 行內的 loss_flag。
         WalAppend {
@@ -808,6 +841,8 @@ impl WalWriter {
                 "WalClosed: writer closed",
             ));
         }
+        // C9：重設之前到達的 RX 屬於歸檔檔。
+        self.write_staged_locked(&mut inner);
         let previous_seq = inner.seq;
         let timestamp = strftime_utc(self.clock.wall_unix_us(), "%Y%m%d-%H%M%S");
 
@@ -1001,6 +1036,9 @@ impl WalWriter {
     /// 同步並各自關閉常駐 handle；呼叫後不再接受寫入。
     pub fn shutdown(&self) -> PalResult<()> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !inner.closed {
+            self.write_staged_locked(&mut inner);
+        }
         inner.closed = true;
         let mut first_error = None;
         for target in [Target::Wal, Target::Mirror] {
@@ -1534,6 +1572,8 @@ impl WalWriter {
         if inner.closed || inner.rotate_pending.iter().all(Option::is_none) {
             return false;
         }
+        // C9：較早到達的 RX 排在連續性 META 之前；這次寫入可能順帶完成輪替，與一般寫入相同。
+        self.write_staged_locked(inner);
         let wal_expected_before = inner.wal_path_expected;
         let sizes = self.observe_sizes();
         let failed = self.rotate_if_needed_locked(inner, &sizes, &HashSet::new());
@@ -2286,6 +2326,7 @@ fn validate_command_prompt_decision_meta_dict(meta: &PyDict) -> Result<(), Strin
 }
 
 mod read;
+mod staged;
 
 #[cfg(test)]
 mod reference;
