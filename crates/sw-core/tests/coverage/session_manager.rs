@@ -493,6 +493,7 @@ fn context(m: &ManagerRig) -> (OpenCtx, Mailbox) {
             data: mailbox.data_sender(),
             com: e.profile.com.clone(),
             hub: None,
+            hub_tap: None,
             actor_id: e.actor_id,
             profile_generation: m.mgr.shared.catalog().generation,
         },
@@ -855,6 +856,7 @@ fn executor(m: &ManagerRig) -> (ManagerExec, Mailbox) {
         pumps: HashMap::new(),
         hub_input_epoch: Arc::new(AtomicU64::new(0)),
         hub_generation: 0,
+        hub_waiting: None,
         bind_console_watches: Vec::new(),
         open_jobs: JobQueue::new(
             "coverage-open",
@@ -3590,4 +3592,121 @@ fn pty_adoption_requested_before_close_is_dropped_unless_kept() {
             assert_eq!(h.hub.status.closed_markers.load(Ordering::Acquire), 0, "{case}：不得留下標記");
         }
     }
+}
+
+/// F3：hub 重建時，bridge 沒有重開的 reader 仍拿著舊入口。同一塊板的 RX 由重建的 hub 接手；換綁到另一塊板之後，舊板的 RX
+/// 不得送進新板的 hub（P11）。
+#[test]
+fn rebuilt_hub_takes_over_the_old_tap_only_for_the_same_board() {
+    use crate::human_console::hub::HubStatus;
+    for start in ["建立失敗", "已結束", "已結束後又建立失敗"] {
+        for rebound in [false, true] {
+            let case = format!("{start} rebound={rebound}");
+            let console = sw_pal::fakes::console::FakeConsoleFactory::new(sw_pal::ConsoleKind::Pty);
+            let m = ManagerRig::with_console(SHELL_PROFILE, LoadedState::default(), None, Arc::new(console));
+            m.add_device_at(BY, REAL);
+            let (mut exec, _mailbox) = executor(&m);
+            let (tx, _events) = crate::mailbox::control_channel(32);
+            if start == "建立失敗" {
+                exec.hub_waiting = Some(Arc::new(HubStatus::new()));
+            } else {
+                exec.ensure_console_hub(&tx);
+                let hub = exec.hub.clone().expect("前置：建立 hub");
+                hub.shutdown();
+                assert!(hub.closed.recv_timeout(WAIT).is_err_and(|e| e.is_disconnected()), "{case}：前置：hub 結束");
+            }
+            let old_board = exec.reader_tap().expect("前置：有入口");
+            assert!(!old_board.push(b"no-hub", &|_| {}), "{case}：前置：沒有 hub 可收");
+            if start == "已結束後又建立失敗" {
+                exec.hub_waiting = exec.hub.take().map(|ended| ended.status.clone());
+            }
+
+            if rebound {
+                exec.execute(Effect::PublishBinding { by_id: "/s/by-id/usb-B".into(), bind_gen: 2 }, &tx, &tx);
+            } else {
+                exec.ensure_console_hub(&tx);
+            }
+
+            let hub = exec.hub.clone().expect("重建");
+            assert!(!hub.has_ended(), "{case}");
+            assert!(exec.hub_waiting.is_none(), "{case}");
+            assert_eq!(old_board.push(b"old-reader", &|_| {}), !rebound, "{case}");
+            assert!(hub.tap().push(b"new-reader", &|_| {}), "{case}：新 bridge 的入口");
+            hub.shutdown();
+        }
+    }
+}
+
+/// F3：actor 每次關閉全部 console 都前進一代，不論當時有沒有 hub；重建的 hub 必須從同一代起算，否則它登記的 console 會被
+/// 當成關閉之前的連線而拒收。
+#[test]
+fn rebuilt_hub_continues_the_console_close_generation() {
+    for (start, ended) in [("沒有 hub", false), ("已結束的 hub", true)] {
+        for keep in [None, Some(vec!["kept".to_string()])] {
+            let case = format!("{start} keep={keep:?}");
+            let console = sw_pal::fakes::console::FakeConsoleFactory::new(sw_pal::ConsoleKind::Pty);
+            let m = ManagerRig::with_console(SHELL_PROFILE, LoadedState::default(), None, Arc::new(console));
+            m.add_device_at(BY, REAL);
+            let (mut exec, _mailbox) = executor(&m);
+            let (tx, _events) = crate::mailbox::control_channel(32);
+            if ended {
+                exec.ensure_console_hub(&tx);
+                let hub = exec.hub.clone().expect("前置：建立 hub");
+                hub.shutdown();
+                assert!(hub.closed.recv_timeout(WAIT).is_err_and(|e| e.is_disconnected()), "{case}：前置：hub 結束");
+            }
+            let close = keep.map_or(Effect::ConsoleCloseAll, |keep| Effect::ConsoleCloseAllExcept { keep });
+            exec.execute(close, &tx, &tx);
+
+            exec.ensure_console_hub(&tx);
+
+            let hub = exec.hub.clone().expect("重建");
+            assert_eq!(hub.close_generation(), 1, "{case}");
+            hub.shutdown();
+        }
+    }
+}
+
+/// F3：hub 因 panic 結束、斷線通知還卡在滿載的 data lane 時就已經可以重建；這段期間的 RX 也要送到新的 hub，不得送進沒有人
+/// 讀的舊佇列。通知在 data lane 有空位後照樣送達。
+#[test]
+fn panicked_hub_hands_over_rx_before_its_disconnects_are_delivered() {
+    use crate::human_console::hub::HubCmd;
+    let console = sw_pal::fakes::console::FakeConsoleFactory::new(sw_pal::ConsoleKind::Pty);
+    let m = ManagerRig::with_console(SHELL_PROFILE, LoadedState::default(), None, Arc::new(console.clone()));
+    m.add_device_at(BY, REAL);
+    let (mut exec, mailbox) = executor(&m);
+    let (tx, _events) = crate::mailbox::control_channel(32);
+    let adopt = |hub: &crate::human_console::hub::HubHandle, lifetime: u64| {
+        let io = sw_pal::fakes::console::FakeIo::unbounded();
+        let user = io.reference();
+        assert!(hub.adopt_pty(format!("pty-{lifetime}"), lifetime, String::new(), console.pty_pair_from(io)));
+        user
+    };
+    exec.ensure_console_hub(&tx);
+    let old = exec.hub.clone().expect("前置：建立 hub");
+    let old_tap = old.tap();
+    let old_user = adopt(&old, 1);
+    while exec.data.try_send(DataEvent::ConsoleInputBarrier { token: 0, dropped: Vec::new() }).is_ok() {}
+    assert!(old.cmd.try_send(HubCmd::TestRun(Box::new(|| panic!("測試注入：ConsoleHub 未攔截的 panic")))).is_ok());
+    old.waker.wake();
+    hub_wait("hub 標記結束", || old.has_ended());
+    assert_eq!(old.closed.try_recv(), Err(crossbeam_channel::TryRecvError::Empty), "前置：斷線通知還沒送出");
+    assert!(old_user.closed(), "舊 PTY 已關閉");
+    // 正式路徑重建時就放掉舊 hub 的最後一個 handle，通知不得因此遺失。
+    let old_closed = old.closed.clone();
+    drop(old);
+
+    exec.ensure_console_hub(&tx);
+    let new = exec.hub.clone().expect("重建");
+    let new_user = adopt(&new, 2);
+    assert!(old_tap.push(b"after-panic", &|_| {}));
+    hub_wait("RX 送到重建的 hub", || new_user.written() == b"after-panic");
+
+    let data = mailbox.data_receiver_for_test();
+    hub_wait("舊 console 的斷線通知", || {
+        data.try_iter().any(|event| matches!(event, DataEvent::ConsoleDisconnected { client_lifetime: 1, .. }))
+    });
+    assert!(old_closed.recv_timeout(WAIT).is_err_and(|e| e.is_disconnected()));
+    new.shutdown();
 }

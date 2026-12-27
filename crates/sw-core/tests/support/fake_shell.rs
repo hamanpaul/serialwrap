@@ -59,6 +59,28 @@ pub struct ShellCaps {
     pub log_period_waits: Option<usize>,
     /// issue 441：第 n 次（1 起算）`wait_for_regex_from` 回 `TxRejected`（等待被取消）。
     pub reject_wait_on_n: Option<(usize, TxRejection)>,
+    /// final-bugs F5：cmd_id 以該後綴結尾的命令不解譯，改依腳本分段進 RX（見 [`RxScript`]）。
+    pub rx_script: Option<(&'static str, RxScript)>,
+}
+
+/// final-bugs F5：一筆命令送出後的 RX（含回顯與 prompt）逐段抵達的情形。等待先看目前的 RX，沒命中才收下一段，
+/// 所以停在回顯中途的那個時點看得到。
+#[derive(Clone, Default)]
+pub struct RxScript {
+    /// `(距前一段的虛擬時間, 文字)`；第一段在送出時立即進 RX。
+    pub segments: Vec<(Duration, String)>,
+    /// 第一次命中的等待返回之後、引擎讀 RX 之前才抵達的文字。
+    pub after_first_hit: Option<String>,
+}
+
+impl RxScript {
+    /// 各段依序抵達，不計時間。
+    pub fn of(segments: &[&str]) -> Self {
+        RxScript {
+            segments: segments.iter().map(|s| (Duration::ZERO, s.to_string())).collect(),
+            after_first_hit: None,
+        }
+    }
 }
 
 impl ShellCaps {
@@ -90,6 +112,7 @@ impl ShellCaps {
             log_per_wait: None,
             log_period_waits: None,
             reject_wait_on_n: None,
+            rx_script: None,
         }
     }
     pub fn openssl_only() -> Self {
@@ -139,6 +162,9 @@ pub struct FakeShell {
     prerendered: Option<(String, String, String)>,
     /// 目前這一行命令不回 prompt（`run` 內設定，`execute` 讀取後清除）。
     suppress_prompt: bool,
+    /// final-bugs F5：尚未抵達的腳本 RX（[`ShellCaps::rx_script`]）。
+    script: VecDeque<(Duration, String)>,
+    script_after_hit: Option<String>,
 }
 
 impl FakeShell {
@@ -161,6 +187,8 @@ impl FakeShell {
             flood_waits: 0,
             prerendered: None,
             suppress_prompt: false,
+            script: VecDeque::new(),
+            script_after_hit: None,
         }
     }
     pub fn put_file(&mut self, path: &str, data: &[u8]) {
@@ -247,6 +275,34 @@ impl FakeShell {
         }
     }
 
+    /// 腳本 RX 的等待：先比對再收下一段；時間推進到命中那一刻，或整個 `timeout`。
+    fn wait_script(&mut self, re: &PyRegex, from_offset: u64, timeout: Duration) -> bool {
+        let mut left = timeout;
+        loop {
+            if re.search(&self.rx_text_from(from_offset)).is_some() {
+                if let Some(late) = self.script_after_hit.take() {
+                    self.append_rx(&late);
+                }
+                return true;
+            }
+            match self.script.front_mut() {
+                Some((delay, _)) if *delay <= left => {
+                    let (delay, text) = self.script.pop_front().expect("剛看過第一段");
+                    left -= delay;
+                    self.now_ns += delay.as_nanos() as u64;
+                    self.append_rx(&text);
+                }
+                front => {
+                    if let Some((delay, _)) = front {
+                        *delay -= left;
+                    }
+                    self.now_ns += left.as_nanos() as u64;
+                    return false;
+                }
+            }
+        }
+    }
+
     fn check_reject(&mut self) -> Result<(), TransferAbort> {
         self.attempts += 1;
         if let Some((n, r)) = self.caps.reject_on_send_n {
@@ -261,6 +317,20 @@ impl FakeShell {
         self.commands.push(cmd.to_string());
         if let Some(id) = cmd_id {
             self.cmd_ids.push(id.to_string());
+        }
+        assert!(
+            self.script.is_empty() && self.script_after_hit.is_none(),
+            "上一筆命令的 RX 還沒到齊就送出 {cmd_id:?}"
+        );
+        if let Some((suffix, script)) = &self.caps.rx_script {
+            if cmd_id.is_some_and(|id| id.ends_with(suffix)) {
+                self.script = script.segments.clone().into();
+                self.script_after_hit = script.after_first_hit.clone();
+                if let Some((_, first)) = self.script.pop_front() {
+                    self.append_rx(&first);
+                }
+                return;
+            }
         }
         if let Some(limit) = self.caps.line_limit {
             if cmd.chars().count() > limit {
@@ -567,6 +637,10 @@ impl TransferPort for FakeShell {
         Ok(())
     }
 
+    fn mono_ns(&self) -> u64 {
+        self.now_ns
+    }
+
     fn rx_snapshot_len(&self) -> u64 {
         self.trimmed + self.rx.chars().count() as u64
     }
@@ -598,6 +672,9 @@ impl TransferPort for FakeShell {
         }
         if timeout.is_zero() {
             return Ok(false);
+        }
+        if !self.script.is_empty() || self.script_after_hit.is_some() {
+            return Ok(self.wait_script(re, from_offset, timeout));
         }
         let released = self.release(timeout);
         if let Some((suffix, log)) = self.caps.log_per_wait.clone() {

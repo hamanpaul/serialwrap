@@ -168,6 +168,8 @@ pub struct HubStatus {
     rx_order: Mutex<RxOrder>,
     /// C9：目前 reader 可能保留低速 RX 的視窗；取 RX 界線之前要先發布。
     held_rx: Mutex<Weak<crate::uart_bridge::RxShared>>,
+    /// 本 hub 結束後在原地接手的 hub 的入口（[`HubStatus::succeed`]）；reader 仍拿著本 hub 的入口時由此轉送。
+    successor: Mutex<Option<HubTap>>,
     #[cfg(feature = "test-fakes")]
     pub c6_rx_batches: AtomicU64,
     /// X17：單輪實際處理的 RX 塊數上限。
@@ -268,6 +270,21 @@ impl HubStatus {
         self.rx_immediate.load(Ordering::Acquire)
     }
 
+    /// `next` 在原地接手（同一塊板、bridge 不重開）：之後送不進本 hub 的 RX 改送 `next`。須在 `next` 對外可見之前呼叫，
+    /// `next` 的第一個 RX 界線才會涵蓋 reader 仍保留的內容。
+    pub(crate) fn succeed(&self, next: HubTap) {
+        next.status.set_held_rx(self.held_rx.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        *self.successor.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+        // 本 hub 不再更新旗標；reader 之後逐段立即送出。
+        self.rx_immediate.store(true, Ordering::Release);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn successor(&self) -> Option<HubTap> {
+        self.successor.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(HubTap::share)
+    }
+
     /// 標記 critical 內有待處理的交付，回傳當下的 RX 界線。旗標與界線在同一次排序鎖內決定：hub 取到界線之後的 RX 時必定
     /// 看得到旗標。呼叫端持有 critical 鎖（鎖序固定為 critical → rx_order）。
     #[cold]
@@ -284,6 +301,7 @@ impl HubStatus {
             handoff: AtomicBool::new(false),
             rx_order: Mutex::new(RxOrder::default()),
             held_rx: Mutex::new(Weak::new()),
+            successor: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             c6_rx_batches: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
@@ -448,10 +466,15 @@ impl HubHandle {
         self.waker.wake();
     }
 
+    /// hub 是否已結束（或正因 panic 收尾）；之後交給它的 console 沒有人讀寫。
+    pub fn has_ended(&self) -> bool {
+        self.status.exited.load(Ordering::Acquire) || self.closed.try_recv() == Err(TryRecvError::Disconnected)
+    }
+
     /// 要求開啟 com0com console；寫 critical＋wake，永不阻塞。只留最新一筆，但與待處理的那筆同埠、同世代時保留原來的：
     /// 換成新的 RX 界線會讓兩筆之間的 RX 不顯示。回 false＝hub 已結束。
     pub fn open_serial(&self, port: &str) -> bool {
-        if self.closed.try_recv() == Err(TryRecvError::Disconnected) {
+        if self.has_ended() {
             return false;
         }
         #[cfg(feature = "test-fakes")]
@@ -480,7 +503,8 @@ impl HubHandle {
             }),
             Err(_) => return false,
         }
-        true
+        // 入列之後才確認：hub 先標記結束再清空佇列，所以此時仍未結束者，這筆收養一定會被處理或回報斷線。
+        !self.has_ended()
     }
 
     /// 寫 critical＋wake，永不阻塞。
@@ -582,7 +606,19 @@ pub struct HubTap {
     pub status: Arc<HubStatus>,
 }
 
+/// [`HubTap::vacant`] 用：沒有 hub 可喚醒。
+struct NoHubWaker;
+
+impl IoWaker for NoHubWaker {
+    fn wake(&self) {}
+}
+
 impl HubTap {
+    /// 還沒有 hub 時的入口：什麼都送不進去，直到重建的 hub 以 [`HubStatus::succeed`] 接手 `status`。
+    pub(crate) fn vacant(status: Arc<HubStatus>) -> HubTap {
+        HubTap { rx: bounded(0).0, waker: Arc::new(NoHubWaker), status }
+    }
+
     /// 同一個 hub 的另一個入口（C9：合併發布與 reader 共用 hub）。
     pub(crate) fn share(&self) -> HubTap {
         HubTap { rx: self.rx.clone(), waker: self.waker.clone(), status: self.status.clone() }
@@ -625,7 +661,10 @@ impl HubTap {
                 }
                 false
             }
-            Err(TrySendError::Disconnected(_)) => false,
+            // hub 已結束或還沒建成：改送原地接手的 hub（沒有就丟棄，內容仍在 WAL）。
+            Err(TrySendError::Disconnected(bytes)) => {
+                self.status.successor().is_some_and(|next| next.push(&bytes, warning_sink))
+            }
         }
     }
 }
@@ -681,7 +720,7 @@ pub(crate) fn spawn_hub_with_generation(
     let status = Arc::new(HubStatus::new());
     let _ = status.com.set(com.clone());
     let now = clock.mono_ns();
-    let hub = Hub {
+    let mut hub = Hub {
         com: com.clone(),
         factory,
         mux,
@@ -733,7 +772,10 @@ pub(crate) fn spawn_hub_with_generation(
         .spawn(move || {
             #[cfg(feature = "test-fakes")]
             let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
-            hub.run();
+            if catch_unwind(AssertUnwindSafe(|| hub.run())).is_err() {
+                let _ = catch_unwind(AssertUnwindSafe(|| hub.abandon()));
+            }
+            drop(hub);
             drop(closed_tx);
         })
         .map_err(|error| sw_pal::traits::PalError::plain(sw_pal::traits::PalErrorKind::Io, &format!("建立 ConsoleHub thread：{error}")))?;
@@ -830,7 +872,7 @@ impl Hub {
         self.status.warn(line);
     }
 
-    fn run(mut self) {
+    fn run(&mut self) {
         loop {
             // (a) D-17(5)：每輪 wait 之前取一次 input_epoch 快照。
             let epoch_snapshot = self.input_epoch.load(Ordering::Acquire);
@@ -918,6 +960,41 @@ impl Hub {
         }
         self.status.listener_up.store(false, Ordering::Release);
         self.status.exited.store(true, Ordering::Release);
+    }
+
+    /// `run` 因未攔截的 panic 結束：console 隨之全部關閉。逐一通知 session（與對端斷線相同），操作權與 lease 才不會留在
+    /// 已關閉的 console 上；已交出、尚未收養的 PTY 也算在內。
+    fn abandon(&mut self) {
+        self.warn(format!("ConsoleHub 因 panic 結束，console 全部關閉（com={}）；下次 console-attach 重建", self.com));
+        self.close_everything(true);
+        if let Some(id) = self.listener.take() {
+            let _ = self.mux.remove(id);
+        }
+        self.parked_listener = None;
+        self.status.listener_up.store(false, Ordering::Release);
+        self.flush_pending();
+        // 標記結束之後隨時可能重建：先關閉 RX 佇列，之後的 RX 才會改送新的 hub；控制佇列則在標記之後才清空（見
+        // [`HubHandle::adopt_pty`]）。
+        self.rx_rx = bounded(0).1;
+        self.status.exited.store(true, Ordering::Release);
+        let overflow = std::mem::take(&mut self.critical.lock().unwrap_or_else(|e| e.into_inner()).adopt);
+        let queued = self.deferred_cmd.take().into_iter().chain(self.cmd_rx.try_iter());
+        let unadopted: Vec<_> = queued
+            .filter_map(|queued| match queued.cmd {
+                HubCmd::AdoptPty { client_id, client_lifetime, .. } => Some((client_id, client_lifetime)),
+                _ => None,
+            })
+            .chain(overflow.into_iter().map(|adopt| (adopt.client_id, adopt.client_lifetime)))
+            .collect();
+        for (client_id, client_lifetime) in unadopted {
+            self.pending.push_back(Pending::Data(DataEvent::ConsoleDisconnected { client_id, client_lifetime }));
+        }
+        while !self.pending.is_empty() && !self.take_critical_shutdown() {
+            self.flush_pending();
+            if !self.pending.is_empty() {
+                std::thread::sleep(MUX_ERROR_BACKOFF);
+            }
+        }
     }
 
     /// 關窗與 reader 入列共用 rx_order：先入列者由到期輪處理，後入列者自己喚醒。

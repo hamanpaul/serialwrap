@@ -23,7 +23,7 @@ use crate::tx_writer::{AggregateKey, AggregateOp, FenceReject, TxClass, TxJob, T
 use crate::uart_bridge::{RunCancel, WaitOutcome};
 
 /// 「有任何新 RX」的固定樣式（計畫 C2：行程內編譯一次）。
-static ANY_RX: LazyLock<PyRegex> =
+pub(super) static ANY_RX: LazyLock<PyRegex> =
     LazyLock::new(|| compile(r"[\s\S]", PyFlags(0)).expect("固定 pattern 必可編譯"));
 
 /// 停機時允許目前 echo-paced 行收尾的最長時間。
@@ -366,6 +366,10 @@ impl TransferPort for OpTransferPort<'_> {
         let report = self.submit(b"\x15\n", source, None, true, None);
         self.close_line();
         if fully_sent(&report, 2) { Ok(()) } else { Err(rejection(&report)) }
+    }
+
+    fn mono_ns(&self) -> u64 {
+        self.ctx.clock.mono_ns()
     }
 
     fn rx_snapshot_len(&self) -> u64 {

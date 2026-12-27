@@ -80,6 +80,8 @@ pub trait TransferPort {
         echo_timeout: Duration,
     ) -> Result<EchoPaced, TransferAbort>;
     fn cancel_input_line(&mut self, source: &str) -> Result<(), TransferAbort>;
+    /// 等待所用時鐘的單調時間（ns）；分段等待共用同一個期限時使用。
+    fn mono_ns(&self) -> u64;
     /// RX 絕對偏移（字元計）。
     fn rx_snapshot_len(&self) -> u64;
     /// 自絕對偏移 `from_offset` 起的 RX 文字；偏移已被視窗修剪時回整個視窗。
@@ -242,8 +244,11 @@ impl<'a> Session<'a> {
     }
 
     fn wait(&mut self, from: u64, chunks: Option<(usize, usize)>) -> Res<bool> {
-        let timeout = self.timeout;
         let re = self.re()?;
+        self.wait_re(re, from, self.timeout, chunks)
+    }
+
+    fn wait_re(&mut self, re: &PyRegex, from: u64, timeout: Duration, chunks: Option<(usize, usize)>) -> Res<bool> {
         let r = self.port.wait_for_regex_from(re, from, timeout);
         r.map_err(|e| self.tag.with(e, chunks))
     }
@@ -272,6 +277,9 @@ impl<'a> Session<'a> {
     }
 
     /// `_probe_decoder`／`_probe_encoder`：回 `(工具, 錯誤碼)`。
+    ///
+    /// prompt 樣式可能命中命令自己的回顯（brcm 的樣式命中 `2>`）。只有回顯之後的 prompt 才代表探測做完、可以斷定
+    /// 目標沒有工具；其餘情形在同一個總期限內等更多 RX，到期回 `TRANSFER_TIMEOUT`。
     fn probe(&mut self, decoder: bool, prefix: &str) -> Res<Result<&'static str, &'static str>> {
         let (cmd, sentinels, missing) = if decoder {
             (
@@ -286,19 +294,38 @@ impl<'a> Session<'a> {
                 "TARGET_ENCODER_MISSING",
             )
         };
-        let Some(raw) = self.run(&cmd, &format!("{prefix}-probe"), None)? else {
-            return Ok(Err("TRANSFER_TIMEOUT"));
-        };
-        if m::runtime_sentinel_seen(&raw, sentinels[0], Some(&cmd)) {
-            return Ok(Ok("base64"));
+        let pre = self.port.rx_snapshot_len();
+        self.send(&cmd, &format!("{prefix}-probe"), None)?;
+        let prompt = self.re()?;
+        let deadline = self.port.mono_ns().saturating_add(self.timeout.as_nanos().min(u64::MAX as u128) as u64);
+        let mut left = self.timeout;
+        while self.wait_re(prompt, pre, left, None)? {
+            // 先取長度再讀文字：之後抵達的 RX 一定在 `seen` 之後，喚醒不會遺失。
+            let seen = self.port.rx_snapshot_len();
+            let raw = self.port.rx_text_from(pre);
+            let verdict = if m::runtime_sentinel_seen(&raw, sentinels[0], Some(&cmd)) {
+                Ok("base64")
+            } else if m::runtime_sentinel_seen(&raw, sentinels[1], Some(&cmd)) {
+                Ok("openssl")
+            } else if m::probe_shell_error(&raw, &cmd) {
+                Err("TRANSFER_PROBE_FAILED")
+            } else {
+                Err(missing)
+            };
+            match m::prompt_hit(&raw, prompt, &cmd) {
+                m::PromptHit::AfterEcho => return Ok(verdict),
+                // 命中之後又來了輸出：已有結果就照舊採用，沒有結果則還不能斷定。
+                m::PromptHit::Gone if verdict != Err(missing) => return Ok(verdict),
+                m::PromptHit::InEcho | m::PromptHit::Gone => {}
+            }
+            let remaining = |port: &dyn TransferPort| Duration::from_nanos(deadline.saturating_sub(port.mono_ns()));
+            left = remaining(&*self.port);
+            if !self.wait_re(&op_port::ANY_RX, seen, left, None)? {
+                break;
+            }
+            left = remaining(&*self.port);
         }
-        if m::runtime_sentinel_seen(&raw, sentinels[1], Some(&cmd)) {
-            return Ok(Ok("openssl"));
-        }
-        if m::probe_shell_error(&raw, &cmd) {
-            return Ok(Err("TRANSFER_PROBE_FAILED"));
-        }
-        Ok(Err(missing))
+        Ok(Err("TRANSFER_TIMEOUT"))
     }
 }
 

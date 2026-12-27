@@ -867,6 +867,9 @@ pub struct SessionCore {
     /// `BindStallSettle` 計時器離開（`settle_bind_stall`、`bind_stall_settle`）；其他操作把 session 帶離 `RECOVERING`、
     /// 停止接手或 shutdown 時清除。
     bind_stall: Option<BindStall>,
+    /// 目前的 `RECOVERING` 是由 `RELEASED` 直接轉入（bind 等在途工作逾時、關閉失敗，或 attach 作業逾時）：釋出沒有解除，
+    /// 只有 `set_state_with` 設定與清除，見 `release_protected`。
+    released_hold: bool,
     next_op_id: u64,
     next_uuid: u64,
     quiet_since: Option<Mono>,
@@ -1339,13 +1342,22 @@ struct BindWait {
     /// 等待期間有 release 加入（Python 作業的 `release_request` 已設）：終態到時不改綁、回 SESSION_RECOVERING＋當下的
     /// session（`origin/main:sw_core/session_manager.py:3716-3726`；DR-6 b）。
     release_joined: bool,
+    /// 釋出中（`release_protected`）的 session 不處理拔插；改綁落盤失敗時仍須知道目標是否拔除後又插回（見 `apply_bind`）。
+    replug: Replug,
+}
+
+/// bind 等待期間目標裝置的拔插（只在 `release_protected` 時記錄）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replug {
+    /// 沒有拔除，或最後的裝置事件是改指（Q6：不自動開新路徑）。
+    None,
+    Unplugged,
+    Replugged,
 }
 
 /// bind 等在途工作逾時後停在 `RECOVERING` 的紀錄（見 `SessionCore::bind_stall`）。
 #[derive(Clone, Copy, Debug)]
 struct BindStall {
-    /// bind 之前是 `RELEASED`：離開時回到 `RELEASED`，不自動接回（`RELEASED` 保護，Q6）。
-    from_released: bool,
     /// 已排程的寬限計時器（`TimerEvent::BindStallSettle` 的 `id`）；在途工作還沒都結算時為 `None`。
     timer: Option<u64>,
 }
@@ -1463,6 +1475,7 @@ impl SessionCore {
             bind_waits: Vec::new(),
             next_bind_wait_id: 0,
             bind_stall: None,
+            released_hold: false,
             next_op_id: 0,
             next_uuid: 0,
             quiet_since: None,
@@ -2630,7 +2643,7 @@ impl SessionCore {
             bind_waits_release_joined: self.bind_waits.iter().any(|wait| wait.release_joined),
             bind_stall: self
                 .bind_stall
-                .map(|stall| (stall.from_released, stall.timer.is_some())),
+                .map(|stall| (self.released_hold, stall.timer.is_some())),
             custody_clear_retry: self.custody_clear_retry_token.is_some(),
             reprobe: (self.reprobe.attempts, self.reprobe.exhausted),
             open_removal: self
@@ -3460,6 +3473,17 @@ impl SessionCore {
         self.next_commit_id
     }
 
+    /// Python `_save_state` 的 released 列直接取 session 欄位（`origin/main:sw_core/session_manager.py:1453-1461`）；
+    /// 首次 release 已由 `finish_release` 寫入，已 RELEASED（含佔位）的重試沿用既有或補齊後的值。
+    fn released_row(&self) -> ReleasedRow {
+        ReleasedRow {
+            by_id: PyValue::from(self.profile.device_by_id.clone()),
+            released_by: option_string(self.released_by.as_deref()),
+            released_at: option_string(self.released_at.as_deref()),
+            reason: self.released_reason.clone(),
+        }
+    }
+
     fn persist_release(&mut self, waiters: Vec<(Reply, bool)>) -> Vec<Effect> {
         if let Some(PendingCommit::Release {
             waiters: pending, ..
@@ -3472,14 +3496,7 @@ impl SessionCore {
         let owner = waiters.next();
         let waiters = waiters.collect();
         let id = self.next_commit();
-        // Python `_save_state` 的 released 列直接取 session 欄位（`origin/main:sw_core/session_manager.py:1453-1461`）；
-        // 首次 release 已由 `finish_release` 寫入，已 RELEASED（含佔位）的重試沿用既有或補齊後的值。
-        let row = ReleasedRow {
-            by_id: PyValue::from(self.profile.device_by_id.clone()),
-            released_by: option_string(self.released_by.as_deref()),
-            released_at: option_string(self.released_at.as_deref()),
-            reason: self.released_reason.clone(),
-        };
+        let row = self.released_row();
         self.pending_commit = Some(PendingCommit::Release { id, owner, waiters });
         vec![Effect::Persist {
             commit_id: id,
@@ -3697,9 +3714,13 @@ impl SessionCore {
                     effects
                 }
                 Err(error) => {
+                    // 釋出沒有解除（停止途中也一樣）：先補回 manager 已拿掉的釋出紀錄。
+                    let restored = (previous_state == SessionState::Released)
+                        .then(|| self.restore_released_row());
                     if let Some(pending_stop) = self.pending_open_stop.take() {
                         self.pending_attach = None;
-                        let mut effects = self.drain_opened_bridge(pending_stop, opened, now);
+                        let mut effects: Vec<Effect> = restored.into_iter().collect();
+                        effects.extend(self.drain_opened_bridge(pending_stop, opened, now));
                         effects.push(Effect::Reply(
                             reply,
                             Err(PyErr::value_error(error.py_message.clone())),
@@ -3709,7 +3730,8 @@ impl SessionCore {
                     self.pending_attach = None;
                     // 還原同樣經 setter 語意：狀態若在開埠期間改變，還原即為一次狀態變更（`:617-620`）。
                     self.set_state(previous_state, now);
-                    let mut effects = self.retire_opened_bridge(opened);
+                    let mut effects: Vec<Effect> = restored.into_iter().collect();
+                    effects.extend(self.retire_opened_bridge(opened));
                     effects.push(Effect::Reply(
                         reply,
                         Err(PyErr::value_error(error.py_message.clone())),
@@ -3783,7 +3805,7 @@ impl SessionCore {
             self.note_open_removal(false);
             return;
         }
-        if self.state == SessionState::Released {
+        if self.release_protected() {
             return;
         }
         self.reattach_pending = false;
@@ -3801,7 +3823,13 @@ impl SessionCore {
         if by_id != self.profile.device_by_id {
             return Vec::new();
         }
-        if self.state == SessionState::Released {
+        if self.release_protected() {
+            for wait in self.bind_waits.iter_mut().filter(|wait| wait.target == by_id) {
+                wait.replug = match reason {
+                    DetachReason::Removed => Replug::Unplugged,
+                    DetachReason::Rebound | DetachReason::ReboundInterrupted => Replug::None,
+                };
+            }
             if self.removable_open_in_flight() {
                 // BC-40（O2）：RELEASED 上的 `device.attach` 開埠在途：拔除或改指後不接手，結算時關閉 handle、維持 RELEASED
                 // （Python `attach_device` 取得 handle 後重驗裝置，`origin/main:sw_core/session_manager.py:3576-3631`）。
@@ -3899,6 +3927,11 @@ impl SessionCore {
                 self.detached_at = Some(self.wall_iso());
             }
         }
+        if state != SessionState::Recovering {
+            self.released_hold = false;
+        } else if self.state == SessionState::Released {
+            self.released_hold = true;
+        }
         if state == SessionState::Attached && self.is_passthrough() {
             if self.state != SessionState::Attached || self.quiet_since.is_none() {
                 self.quiet_since = Some(now);
@@ -3941,6 +3974,40 @@ impl SessionCore {
                 LeaveReadyQueue::Untouched => {}
             }
             self.queue_registered = false;
+        }
+    }
+
+    /// 釋出仍有效：狀態是 `RELEASED`，或只是暫時停在 `RECOVERING`（`released_hold`）而沒有停止在收尾。後者的釋出者、時間、
+    /// 理由與 `state.json` 的紀錄都還在，拔插、recover、clear 一律比照 `RELEASED`，不得只解除一半
+    /// （`docs/session-convergence.md` §5.5）。
+    fn release_protected(&self) -> bool {
+        self.state == SessionState::Released || self.released_hold && !self.drain_in_progress()
+    }
+
+    /// 由暫時的 `RECOVERING` 回到 `RELEASED`（寬限到期，或 recover、clear）；已是 `RELEASED` 時不動。關閉未確認（D1 iii）是要人處理的證據，
+    /// 保留 `drain_stalled`。
+    fn return_to_released(&mut self, now: Mono) {
+        if !self.released_hold {
+            return;
+        }
+        self.bind_stall = None;
+        if !self.close_unconfirmed() {
+            self.drain_stalled = false;
+            self.drain_timeout_epoch = None;
+        }
+        self.set_state(SessionState::Released, now);
+    }
+
+    /// `device.attach` 的落盤失敗而狀態還原為 `RELEASED`：manager 送出落盤時已把釋出紀錄從記憶體 model 拿掉（存檔寫的是整份
+    /// model），再送一次讓 model 與 `state.json` 補回這筆紀錄。沒有等待者；若又失敗，磁碟上仍是原本的內容，model 也已補回，由
+    /// 下一次存檔寫入。
+    fn restore_released_row(&mut self) -> Effect {
+        Effect::Persist {
+            commit_id: self.next_commit(),
+            delta: StateDelta::Released {
+                sid: self.sid.clone(),
+                row: self.released_row(),
+            },
         }
     }
 
@@ -4623,11 +4690,9 @@ impl SessionCore {
             }
             // manager 的 clear 先查狀態才送出這筆請求，release 走優先通道、可能在其間完成：已 RELEASED 且沒有停止待決時照
             // Python `clear_session`（同一把鎖內的檢查）只回覆，不解除釋出、不重新開埠。
-            SessionRequest::Clear
-                if self.state == SessionState::Released
-                    && self.stop.is_none()
-                    && self.pending_open_stop.is_none() =>
-            {
+            // bind 逾時而暫時停在 RECOVERING 者相同（`release_protected`），並立即回到 RELEASED。
+            SessionRequest::Clear if self.release_protected() && !self.drain_in_progress() => {
+                self.return_to_released(now);
                 let response = pydict! {
                     "ok" => true,
                     "released" => true,
@@ -4679,7 +4744,7 @@ impl SessionCore {
                 profile,
                 profile_source,
             } => {
-                if (profile_source == "yaml-target" && self.state == SessionState::Released)
+                if (profile_source == "yaml-target" && self.release_protected())
                     || self.generations.conn_epoch.is_some()
                     || self.drain_in_progress()
                     || self.open_real_path.is_some()
@@ -5343,6 +5408,7 @@ impl SessionCore {
             persist,
             deadline_rt,
             release_joined: false,
+            replug: Replug::None,
         });
         vec![Effect::Schedule {
             at: now.saturating_add(crate::resources::DRAIN_TIMEOUT_MS.saturating_mul(1_000_000)),
@@ -5368,10 +5434,7 @@ impl SessionCore {
         if self.bind_stall.is_none() {
             // 0.5.3 收斂（Q1）：記下這個 RECOVERING 由 bind 逾時造成，在途工作結算後要離開（`settle_bind_stall`）。關閉未確認
             // 的路徑（`fail_bind_waits`、`bind_wait_retired_drains`）不記：D1 iii 由人處理。
-            self.bind_stall = Some(BindStall {
-                from_released: self.state == SessionState::Released,
-                timer: None,
-            });
+            self.bind_stall = Some(BindStall { timer: None });
         }
         vec![Effect::Reply(wait.reply, Ok(self.bind_stalled_reply(now)))]
     }
@@ -5411,10 +5474,7 @@ impl SessionCore {
         }
         self.next_bind_wait_id = self.next_bind_wait_id.saturating_add(1);
         let id = self.next_bind_wait_id;
-        self.bind_stall = Some(BindStall {
-            timer: Some(id),
-            ..stall
-        });
+        self.bind_stall = Some(BindStall { timer: Some(id) });
         vec![Effect::Schedule {
             at: now.saturating_add(crate::resources::DRAIN_TIMEOUT_MS.saturating_mul(1_000_000)),
             ev: TimerEvent::BindStallSettle { id },
@@ -5424,24 +5484,21 @@ impl SessionCore {
     /// 寬限到期：離開 bind 逾時的 `RECOVERING`。原本 `RELEASED` 者回到 `RELEASED`；其餘為 `DETACHED`，裝置在線時記為欠重開
     /// （`converge` 隨後交 manager 再解析，Q5），最後的裝置事件是改指時不自動開新路徑（Q6，issue 384）。
     fn bind_stall_settle(&mut self, id: u64, now: Mono) {
-        let Some(stall) = self.bind_stall.filter(|stall| stall.timer == Some(id)) else {
+        if self.bind_stall.is_none_or(|stall| stall.timer != Some(id)) {
             return;
-        };
+        }
         if self.bind_stall_blocked() {
             // 寬限期間又有新的在途工作：它結算後由 `settle_bind_stall` 重排。
-            self.bind_stall = Some(BindStall {
-                timer: None,
-                ..stall
-            });
+            self.bind_stall = Some(BindStall { timer: None });
+            return;
+        }
+        if self.released_hold {
+            self.return_to_released(now);
             return;
         }
         self.bind_stall = None;
         self.drain_stalled = false;
         self.drain_timeout_epoch = None;
-        if stall.from_released {
-            self.set_state(SessionState::Released, now);
-            return;
-        }
         self.set_state(SessionState::Detached, now);
         if self.last_error.as_deref() == Some("DEVICE_REBOUND_REQUIRED") {
             return;
@@ -5484,6 +5541,10 @@ impl SessionCore {
                     Ok(self.session_recovering_reply(now)),
                 ));
             } else {
+                if wait.replug == Replug::Replugged {
+                    // 釋出中的拔插沒有記成欠重開；`apply_bind` 隨即據此記下插回並清除。
+                    self.owe_reopen(OwedReopen::Reattach);
+                }
                 effects.extend(self.bind_request(wait.target, wait.reply, None, wait.persist, now));
             }
         }
@@ -5517,7 +5578,7 @@ impl SessionCore {
         // BC-40：拔除標記屬於舊綁定。
         self.open_removal = None;
         self.cancel_owed(OwedReopen::Reattach);
-        if self.state == SessionState::Released {
+        if self.state == SessionState::Released || self.released_hold {
             self.release_persist_pending = false;
             self.pending_release = None;
         }
@@ -5613,7 +5674,12 @@ impl SessionCore {
             self.note_open_replugged(real_path);
             return Vec::new();
         }
-        if self.state == SessionState::Released {
+        if self.release_protected() {
+            for wait in self.bind_waits.iter_mut().filter(|wait| wait.target == by_id) {
+                if wait.replug == Replug::Unplugged {
+                    wait.replug = Replug::Replugged;
+                }
+            }
             return Vec::new();
         }
         let awaiting = self.reattach_pending && self.state == SessionState::Attaching;
@@ -6272,9 +6338,7 @@ impl SessionCore {
         let Some(removal) = self.open_removal.take() else {
             return;
         };
-        if self.state == SessionState::Released
-            || self.bind_stall.is_some_and(|stall| stall.from_released)
-        {
+        if self.state == SessionState::Released || self.released_hold {
             // bind 逾時前是 RELEASED 者同樣維持 RELEASED 保護，由 `bind_stall_settle` 收尾。
             return;
         }
@@ -11611,7 +11675,7 @@ impl SessionCore {
             self.generations.conn_epoch.is_some(),
             self.drain_in_progress(),
             self.device_present,
-            false,
+            self.release_protected(),
             flash_busy,
             &self.profile.com,
             &RecoverRequest { timeout_s, force },
@@ -11636,6 +11700,9 @@ impl SessionCore {
                 vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))]
             }
             RecoverPlan::Reply(mut out) => {
+                if out.get("released").is_some() {
+                    self.return_to_released(now);
+                }
                 out.insert("session", self.session_value(now));
                 vec![Effect::Reply(reply, Ok(out))]
             }
