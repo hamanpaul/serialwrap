@@ -7783,7 +7783,10 @@ impl ManagerExec {
             self.com(), self.shared.console.clone(), tx.clone(), self.data.clone(),
             self.shared.clock.clone(), self.hub_input_epoch.clone(), self.hub_generation,
         ).map(Arc::new).map_err(|error| {
-            self.shared.warn(format!("console hub 建立失敗：{error:?}；下次 attach 重試"));
+            // 未提供 console 的 PAL 以 Unsupported 表示能力缺席，沿用初建時的靜默行為。
+            if error.kind != PalErrorKind::Unsupported {
+                self.shared.warn(format!("console hub 建立失敗：{error:?}；下次 attach 重試"));
+            }
         }).ok();
         *lock(&self.io.hub) = self.hub.clone();
     }
