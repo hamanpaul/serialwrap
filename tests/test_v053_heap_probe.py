@@ -51,3 +51,13 @@ def test_dump_publishes_only_after_close(tmp_path):
     finally:
         proc.terminate()
         proc.communicate(timeout=5)
+
+
+def test_sampler_times_out_on_partial_dump(tmp_path):
+    from scripts.rust.memory_probe.profile import wait_dump
+    final = tmp_path / "unique.heap"
+    (tmp_path / "unique.heap.tmp.partial").write_text("mallinfo missed=0\n")
+    with pytest.raises(TimeoutError, match="未完整發布"):
+        wait_dump(final, timeout=0)
+    final.write_text("mallinfo missed=0\n")
+    wait_dump(final, timeout=0)

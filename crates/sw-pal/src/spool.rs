@@ -445,6 +445,10 @@ impl Spool {
                         // 閒置收工前：灌入結束後其他執行緒才釋放的暫存（RX 佇列等）也一併還給系統。整理期間若又有
                         // 新工作就繼續處理（`running` 仍為 true，新工作不會另建執行緒）。
                         if moved > 0 {
+                            if last_trim.is_some_and(|t| t.elapsed() < HEAP_TRIM_MIN_INTERVAL) {
+                                q.heap_release_pending = true;
+                                continue;
+                            }
                             drop(q);
                             crate::spool_fs::release_free_heap();
                             #[cfg(feature = "test-fakes")]
@@ -454,9 +458,10 @@ impl Spool {
                                 }
                             #[cfg(feature = "test-fakes")]
                             if let Some(hook) = lock(&self.idle_trim_hook).take() { hook(); }
+                            last_trim = Some(Instant::now());
                             moved = 0;
                             q = lock(&self.q);
-                            if !q.jobs.is_empty() || self.is_closed() {
+                            if !q.jobs.is_empty() || self.is_closed() || q.heap_release_pending {
                                 continue;
                             }
                         }
@@ -898,6 +903,9 @@ impl ChunkStore {
 
     /// capture 結案後歸還索引空槽；不改動保留的段或序號，寫入執行緒仍以相同鎖更新槽位。
     #[cfg(feature = "test-fakes")]
+    pub fn shared_for_test(&self) -> Self { Self { inner: self.inner.clone() } }
+
+    #[cfg(feature = "test-fakes")]
     pub fn set_compact_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *lock(&self.inner.compact_hook) = Some(hook);
     }
@@ -1040,7 +1048,8 @@ fn compact_slots(
     slots: &mut VecDeque<Slot>,
     reserve: impl FnOnce(&mut VecDeque<Slot>, usize) -> Result<(), std::collections::TryReserveError>,
 ) {
-    if slots.capacity() == slots.len() { return; }
+    let spare = slots.capacity() - slots.len();
+    if spare.saturating_mul(4) < slots.capacity() || spare * std::mem::size_of::<Slot>() < 64 * 1024 { return; }
     let mut compacted = VecDeque::new();
     if reserve(&mut compacted, slots.len()).is_err() { return; }
     while let Some(slot) = slots.pop_front() { compacted.push_back(slot); }
@@ -1052,10 +1061,23 @@ mod compact_index_tests {
     use super::*;
 
     #[test]
+    fn small_savings_skip_allocation_but_large_savings_preserve_order() {
+        for (capacity, len, should_move) in [(4096, 4095, false), (1024, 512, false), (8192, 6145, false), (8192, 4096, true)] {
+            let mut slots = VecDeque::with_capacity(capacity);
+            for chars in 0..len { slots.push_back(Slot::Mem { text: Arc::from("中"), chars }); }
+            let mut moved = false;
+            compact_slots(&mut slots, |dst, n| { moved = true; dst.try_reserve_exact(n) });
+            assert_eq!(moved, should_move);
+            assert_eq!(slots.iter().map(Slot::chars).collect::<Vec<_>>(), (0..len).collect::<Vec<_>>());
+            assert_eq!(slots.capacity(), if should_move { len } else { capacity });
+        }
+    }
+
+    #[test]
     fn reservation_failure_preserves_wrapped_slots_and_capacity() {
-        let mut slots = VecDeque::with_capacity(16);
-        for chars in 0..23 {
-            if slots.len() == 8 { slots.pop_front(); }
+        let mut slots = VecDeque::with_capacity(4096);
+        for chars in 0..6143 {
+            if slots.len() == 2048 { slots.pop_front(); }
             slots.push_back(Slot::Mem { text: Arc::from("中文"), chars });
         }
         assert!(!slots.as_slices().1.is_empty(), "必須覆蓋跨過環形尾端的索引");

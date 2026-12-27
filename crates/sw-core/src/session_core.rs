@@ -10455,13 +10455,18 @@ impl SessionCore {
             if self.last_rx_dispatched < watermark {
                 return Some(false);
             }
-            self.finalize_background_captures(now, None);
+            for capture in self.background.values_mut() {
+                capture.publish_due_status(now);
+            }
             Some(true)
         });
         self.capture_finalize_pending = match attempt {
             None | Some(Some(false)) => true,
             Some(None) | Some(Some(true)) => false,
         };
+        // try_with_reader_quiescent 已釋放 reader 閘門，這裡才容許與段數成正比的整理。
+        for capture in self.background.values_mut() { capture.compact_finalized_index(); }
+        for id in self.background.keys() { self.sync_bg(id); }
     }
 
     /// `_set_terminal_capture_locked`：未掛載者建立並回填 chunks；設定終態。

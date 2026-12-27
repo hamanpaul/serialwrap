@@ -215,7 +215,7 @@ fn finalized_capture_releases_unused_index_slots_without_changing_retained_chunk
     for (disk, forced) in [(false, true), (false, false), (true, true), (true, false)] {
         let env = Env::new(if disk { "index-disk" } else { "index-memory" });
         let mut cap = if disk { env.capture("bg-index") } else { mem_capture("bg-index") };
-        let keep = 1024;
+        let keep = 4096;
         let chunk_chars = 64;
         for i in 0..keep * 5 {
             let text = format!("{i:08}中{}", "x".repeat(chunk_chars - 9));

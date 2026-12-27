@@ -159,6 +159,8 @@ pub struct BackgroundCapture {
     pub dropped_chunks: usize,
     /// 建立順序（淘汰時依 `created_at` 排序的 tie-break）。
     pub seq_no: u64,
+    /// 終態已發布，索引整理留到 reader 閘門外且只做一次。
+    compact_pending: bool,
 }
 
 impl BackgroundCapture {
@@ -189,6 +191,7 @@ impl BackgroundCapture {
             total_bytes: 0,
             dropped_chunks: 0,
             seq_no,
+            compact_pending: false,
         }
     }
 
@@ -273,13 +276,28 @@ impl BackgroundCapture {
 
     /// 唯一的 active → done/error 狀態轉換點。
     fn finalize(&mut self, now: Mono, force: bool) {
+        self.publish_final_status(now, force);
+        self.compact_finalized_index();
+    }
+
+    /// 封口區只發布終態；不得在 reader 被擋住時搬移索引。
+    pub(crate) fn publish_due_status(&mut self, now: Mono) {
+        self.publish_final_status(now, false);
+    }
+
+    /// reader 閘門解除後才整理；結果讀取與 writer 更新仍共用 ChunkStore 的鎖。
+    pub(crate) fn compact_finalized_index(&mut self) {
+        if std::mem::take(&mut self.compact_pending) { self.chunks.compact_index(); }
+    }
+
+    fn publish_final_status(&mut self, now: Mono, force: bool) {
         if self.status == "active" && (force || (self.command_terminal && self.quiet_elapsed(now))) {
             self.status = if self.error_code.is_some() {
                 "error"
             } else {
                 "done"
             };
-            self.chunks.compact_index();
+            self.compact_pending = true;
         }
     }
 

@@ -68,7 +68,15 @@ static void *dump(void *arg) {
  (void)arg; inside=1; char c;
  while(read(channel[0],&c,1)==1) {
   const char *path=getenv("SW_HEAP_DUMP");
-  FILE *out=fopen(path,"w"); if(!out) continue;
+  if(!path) continue;
+  /* 每次請求用自己的暫存檔，只有完整關檔成功才發布成品。 */
+  size_t len=strlen(path)+16;
+  char *temp=__libc_malloc(len); if(!temp) continue;
+  snprintf(temp,len,"%s.tmp.XXXXXX",path);
+  int fd=mkstemp(temp);
+  if(fd<0) { __libc_free(temp); continue; }
+  FILE *out=fdopen(fd,"w");
+  if(!out) { close(fd); unlink(temp); __libc_free(temp); continue; }
   pthread_mutex_lock(&lock);
   struct mallinfo2 m=mallinfo2();
   fprintf(out,"mallinfo arena=%zu used=%zu free=%zu mmap=%zu metadata=%zu missed=%zu\n",m.arena,m.uordblks,m.fordblks,m.hblkhd,sizeof(struct entry)*N,missed);
@@ -77,7 +85,12 @@ static void *dump(void *arg) {
    for(int k=0;k<entries[i].depth;k++) fprintf(out," %p",entries[i].frames[k]);
    fputc('\n',out);
   }
-  pthread_mutex_unlock(&lock); fclose(out);
+  pthread_mutex_unlock(&lock);
+  int failed=ferror(out);
+  if(fclose(out)!=0) failed=1;
+  if(!failed && rename(temp,path)!=0) failed=1;
+  if(failed) unlink(temp);
+  __libc_free(temp);
  }
  return NULL;
 }

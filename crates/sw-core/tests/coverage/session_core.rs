@@ -1206,13 +1206,15 @@ fn dispatched_worker_timeout_answers_release_once_and_keeps_stop_until_receipt()
 #[test]
 fn capture_compaction_releases_reader_gate_before_moving_slots() {
     use std::sync::{Arc, Barrier};
-    use std::time::Duration;
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.core.create_background_capture("compact-gate", 0);
     let cap = h.core.background.get_mut("compact-gate").unwrap();
     for _ in 0..8193 { cap.add_chunk("中", 8192); }
     cap.mark_terminal(0, None, 0);
     let before = cap.result_checked(7, 3).unwrap();
+    let shared = cap.chunks.shared_for_test();
+    let cursor_before = shared.read(7, 3).unwrap();
+    let counts = (cap.total_bytes, cap.dropped_chunks);
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
     let (a, b) = (entered.clone(), release.clone());
@@ -1227,13 +1229,16 @@ fn capture_compaction_releases_reader_gate_before_moving_slots() {
     let published = rx.try_with_reader_quiescent_for_test(|_| {
         rx.append(b"late", 3_000_000_001, 0, 1);
     }).is_some();
+    let cursor_during = shared.read(7, 3).unwrap();
     release.wait();
-    let h = worker.join().unwrap();
+    let mut h = worker.join().unwrap();
     assert!(published, "索引整理不可封住下一筆 RX");
+    assert_eq!(cursor_during, cursor_before, "整理屏障中既有 cursor 仍可讀");
+    h.core.capture_rx("late", 1, 3_000_000_001);
     let cap = h.core.background.get("compact-gate").unwrap();
     assert_eq!(cap.status, "done");
     assert_eq!(cap.result_checked(7, 3).unwrap(), before.map(|mut d| {
         d.insert("status".into(), PyValue::from("done")); d
     }));
-    let _ = Duration::from_secs(1);
+    assert_eq!((cap.total_bytes, cap.dropped_chunks), counts, "終態後 RX 不得再改內容或淘汰數");
 }
