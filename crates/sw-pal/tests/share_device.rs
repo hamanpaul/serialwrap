@@ -42,6 +42,22 @@ mod fake_cases {
             Ok(self.0.lock().unwrap().iter().map(|id| format!("USB\\VID_10C4&PID_EA60\\{id}")).collect())
         }
     }
+    /// 同一個守衛依步驟讀取空登錄或具身分的替換板快照。
+    struct SnapshotRegistry(Mutex<Arc<dyn RegistryView + Sync>>);
+    impl RegistryView for SnapshotRegistry {
+        fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
+            self.0.lock().unwrap().enum_values(key)
+        }
+        fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
+            self.0.lock().unwrap().enum_subkeys(key)
+        }
+        fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>> {
+            self.0.lock().unwrap().query_string(key, name)
+        }
+        fn present_instances(&self) -> PalResult<Vec<String>> {
+            self.0.lock().unwrap().present_instances()
+        }
+    }
     #[test]
     fn excluded_target_fails_before_open() {
         for (ports, bt, excluded) in [
@@ -77,18 +93,22 @@ mod fake_cases {
     }
     #[test]
     fn all_open_attempts_stay_on_physical_com5_source_only_seen_then_empty_revokes_before_replacement() {
-        let reg = FakeRegistry::new(vec![], &[]);
+        let reg = Arc::new(SnapshotRegistry(Mutex::new(FakeRegistry::new(vec![], &[]))));
         let guard = ShareDevice::new("COM5", reg.clone(), vec![], vec![]).unwrap();
         let (stop, stopped) = crossbeam_channel::bounded(1);
         guard.stop_on_invalidation(stop);
         let board = vec![("COM5".into(), DeviceInfo::new("COM5", "COM5"))];
         let (inner, script) = FakeDeviceSource::new(board.clone());
         let mut source = ShareSource { inner: Box::new(inner), guard: guard.clone() };
+        assert!(reg.enum_values(SERIALCOMM_KEY).unwrap().is_empty(), "A 出現時登錄仍為空");
         assert_eq!(source.scan().unwrap().len(), 1, "登錄尚未看到 A，只有來源看到 A");
         script.set(vec![]);
         assert!(source.scan().unwrap().is_empty());
-        let notified = stopped.try_recv();
+        assert_eq!(stopped.try_recv(), Ok(()), "空快照當下就必須通知停止");
         // 同號 B 晚到；不能把它當成這一世代的第一塊板。
+        let replacement_registry = KnownRegistry::new();
+        *replacement_registry.0.lock().unwrap() = Some("BOARD_B".into());
+        *reg.0.lock().unwrap() = replacement_registry;
         script.set(board);
         // B 必須同時出現在來源與登錄，否則會誤靠登錄缺席擋下開埠。
         assert!(reg.enum_values(SERIALCOMM_KEY).unwrap().iter().any(|(_, com)| com == "COM5"),
@@ -103,7 +123,6 @@ mod fake_cases {
         let opened = serial.open_exclusive(&DevicePath("COM5".into()), &cfg());
         assert_eq!(replacement.open_attempts(), 0, "B 的底層開埠次數必須為零");
         assert!(opened.is_err());
-        assert_eq!(notified, Ok(()), "空快照當下就必須通知停止");
         assert!(source.scan().unwrap().is_empty(), "B 不得恢復已撤銷的世代");
     }
     #[test]
