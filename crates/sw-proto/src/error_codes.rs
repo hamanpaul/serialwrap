@@ -167,6 +167,8 @@ pub enum ErrorCode {
     SessionQueueFull,
     /// session 恢復中（RECOVERING），操作暫不可用
     SessionRecovering,
+    /// 前一場分享仍在執行，或 RX 紀錄尚未處置
+    ShareCleanupPending,
     /// 已認證分享的私有 daemon 無法提供狀態或命令結果
     ShareDaemonDown,
     /// 私有分享目標命中排除條件，或無法完整驗證限制；初掃前拒絕啟動
@@ -175,12 +177,20 @@ pub enum ErrorCode {
     ShareEnded,
     /// 分享方法、欄位、selector、ticket 或能力不允許；沒有 profile 或未 READY 時零 submit
     ShareForbidden,
+    /// 隨附 cloudflared 的 SHA-256 不符
+    ShareIntegrityFailed,
     /// 未認證、邀請無效或過期、重放、世代撤銷；未認證者一律相同回覆
     ShareInviteInvalid,
     /// submit 可能已抵達私有 daemon，但未取得可確認結果；不可自動重送
     ShareOutcomeUnknown,
+    /// 無法從公開入口或本機 console 驗證分享
+    ShareProbeFailed,
+    /// cloudflared 缺少、結束或逾時
+    ShareProviderUnavailable,
     /// 無法取得代理或已認證分享的傳輸；沒有遠端停止證據，不會改連本機 daemon
     ShareTunnelUnreachable,
+    /// share 只支援 Windows，或缺少同目錄 helper
+    ShareUnsupported,
     /// 連線失敗（connect 或 send／recv 的 OS 錯誤，或平台不支援 AF_UNIX）
     SocketError,
     /// socket 路徑存在但 connect 失敗（非 ENOENT 與 ECONNREFUSED），非 JSON 回應，以 stderr 行與 exit 2 表示
@@ -838,6 +848,13 @@ impl ErrorCode {
             status: Status::Implemented,
         },
         ErrorMeta {
+            code: "SHARE_CLEANUP_PENDING",
+            interfaces: &[Interface::Proc],
+            retryable: Retryable::Conditional,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
             code: "SHARE_DAEMON_DOWN",
             interfaces: &[Interface::Proc],
             retryable: Retryable::Conditional,
@@ -866,6 +883,13 @@ impl ErrorCode {
             status: Status::Implemented,
         },
         ErrorMeta {
+            code: "SHARE_INTEGRITY_FAILED",
+            interfaces: &[Interface::Proc],
+            retryable: Retryable::No,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
             code: "SHARE_INVITE_INVALID",
             interfaces: &[Interface::Proc],
             retryable: Retryable::Conditional,
@@ -880,9 +904,30 @@ impl ErrorCode {
             status: Status::Implemented,
         },
         ErrorMeta {
+            code: "SHARE_PROBE_FAILED",
+            interfaces: &[Interface::Proc],
+            retryable: Retryable::Conditional,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
+            code: "SHARE_PROVIDER_UNAVAILABLE",
+            interfaces: &[Interface::Proc],
+            retryable: Retryable::Conditional,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
             code: "SHARE_TUNNEL_UNREACHABLE",
             interfaces: &[Interface::Proc],
             retryable: Retryable::Conditional,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
+            code: "SHARE_UNSUPPORTED",
+            interfaces: &[Interface::Proc],
+            retryable: Retryable::No,
             reachable: true,
             status: Status::Implemented,
         },
@@ -1167,13 +1212,18 @@ impl ErrorCode {
             ErrorCode::SessionNotReady => "SESSION_NOT_READY",
             ErrorCode::SessionQueueFull => "SESSION_QUEUE_FULL",
             ErrorCode::SessionRecovering => "SESSION_RECOVERING",
+            ErrorCode::ShareCleanupPending => "SHARE_CLEANUP_PENDING",
             ErrorCode::ShareDaemonDown => "SHARE_DAEMON_DOWN",
             ErrorCode::ShareDeviceExcluded => "SHARE_DEVICE_EXCLUDED",
             ErrorCode::ShareEnded => "SHARE_ENDED",
             ErrorCode::ShareForbidden => "SHARE_FORBIDDEN",
+            ErrorCode::ShareIntegrityFailed => "SHARE_INTEGRITY_FAILED",
             ErrorCode::ShareInviteInvalid => "SHARE_INVITE_INVALID",
             ErrorCode::ShareOutcomeUnknown => "SHARE_OUTCOME_UNKNOWN",
+            ErrorCode::ShareProbeFailed => "SHARE_PROBE_FAILED",
+            ErrorCode::ShareProviderUnavailable => "SHARE_PROVIDER_UNAVAILABLE",
             ErrorCode::ShareTunnelUnreachable => "SHARE_TUNNEL_UNREACHABLE",
+            ErrorCode::ShareUnsupported => "SHARE_UNSUPPORTED",
             ErrorCode::SocketError => "SOCKET_ERROR",
             ErrorCode::SocketUnavailable => "SOCKET_UNAVAILABLE",
             ErrorCode::SourceReserved => "SOURCE_RESERVED",
@@ -1288,13 +1338,18 @@ impl ErrorCode {
             "SESSION_NOT_READY" => Some(ErrorCode::SessionNotReady),
             "SESSION_QUEUE_FULL" => Some(ErrorCode::SessionQueueFull),
             "SESSION_RECOVERING" => Some(ErrorCode::SessionRecovering),
+            "SHARE_CLEANUP_PENDING" => Some(ErrorCode::ShareCleanupPending),
             "SHARE_DAEMON_DOWN" => Some(ErrorCode::ShareDaemonDown),
             "SHARE_DEVICE_EXCLUDED" => Some(ErrorCode::ShareDeviceExcluded),
             "SHARE_ENDED" => Some(ErrorCode::ShareEnded),
             "SHARE_FORBIDDEN" => Some(ErrorCode::ShareForbidden),
+            "SHARE_INTEGRITY_FAILED" => Some(ErrorCode::ShareIntegrityFailed),
             "SHARE_INVITE_INVALID" => Some(ErrorCode::ShareInviteInvalid),
             "SHARE_OUTCOME_UNKNOWN" => Some(ErrorCode::ShareOutcomeUnknown),
+            "SHARE_PROBE_FAILED" => Some(ErrorCode::ShareProbeFailed),
+            "SHARE_PROVIDER_UNAVAILABLE" => Some(ErrorCode::ShareProviderUnavailable),
             "SHARE_TUNNEL_UNREACHABLE" => Some(ErrorCode::ShareTunnelUnreachable),
+            "SHARE_UNSUPPORTED" => Some(ErrorCode::ShareUnsupported),
             "SOCKET_ERROR" => Some(ErrorCode::SocketError),
             "SOCKET_UNAVAILABLE" => Some(ErrorCode::SocketUnavailable),
             "SOURCE_RESERVED" => Some(ErrorCode::SourceReserved),

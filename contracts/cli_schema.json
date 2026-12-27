@@ -3454,7 +3454,7 @@
     "requires": "四個旗標一併指定；缺值、非法值或排除設定不完整時，初掃前 exit 2",
     "isolation": "所有 SERIALWRAP_* 繼承值清除，目錄及設定只取 share-root 下的固定位置；--socket／--lock／--profile-dir 在此模式不可覆寫",
     "compatibility": "無 --share-device 的一般 daemon 與 Python 0.4.x、cli_help golden 維持原行為",
-    "status": "W2 已實作；share／connect supervisor 尚未實作"
+    "status": "W2 已實作；W5 由 serialwrap-share 的分享端啟動"
   },
   "x-rust-share-helper": {
     "binary": "serialwrap-share",
@@ -3507,6 +3507,108 @@
       "SHARE_OUTCOME_UNKNOWN",
       "SHARE_ENDED"
     ]
+  },
+  "x-rust-share-host": {
+    "binary": "serialwrap-share",
+    "argv": [
+      "share [COM<n>] [--profile NAME] [--baud N] [--json] [--keep-log FILE | --discard-log]",
+      "share stop [--keep-log FILE | --discard-log]",
+      "share status"
+    ],
+    "dispatch": "主 CLI 只看第一個參數是否為 share；Windows 上把含 share 的完整參數原樣轉交同目錄的 serialwrap-share.exe 並回傳其結束碼，不解析內容。其他平台或缺檔回 SHARE_UNSUPPORTED。serialwrap-share 無參數時仍是 x-rust-share-helper。",
+    "order": [
+      "verify provider digest",
+      "isolated daemon READY or ATTACHED",
+      "local console and gateway",
+      "provider ready",
+      "probe through public entry",
+      "recheck daemon, provider and console",
+      "print invitation"
+    ],
+    "stop_order": [
+      "revoke invitation, resume and live peers",
+      "provider",
+      "local console",
+      "daemon",
+      "RX log disposition"
+    ],
+    "success": {
+      "required": [
+        "ok",
+        "com",
+        "state",
+        "capabilities",
+        "console_url",
+        "connect_command",
+        "expires_at",
+        "stop_command"
+      ],
+      "capabilities": {
+        "command": "true 只在明確給 --profile 且狀態為 READY"
+      },
+      "console_url": "telnet://127.0.0.1:<port>；同一場分享內不變",
+      "connect_command": "含一次性連線碼，只寫 stdout；不得進入 argv、環境變數、日誌、state、status 或錯誤訊息",
+      "expires_at": "UTC 秒，只供顯示；授權以單調時鐘計五分鐘"
+    },
+    "status": {
+      "running": [
+        "ok",
+        "active",
+        "com",
+        "phase",
+        "remote",
+        "console_url",
+        "expires_at"
+      ],
+      "idle": [
+        "ok",
+        "active",
+        "log_pending"
+      ],
+      "idle_optional": [
+        "com"
+      ],
+      "phase": [
+        "starting",
+        "waiting",
+        "connecting",
+        "sharing",
+        "reconnecting",
+        "daemon_down",
+        "stopping"
+      ],
+      "unanswered": "分享仍持有鎖但沒有回答時只回 ok、active、com、phase=starting"
+    },
+    "stop": {
+      "required": [
+        "ok"
+      ],
+      "optional": [
+        "com",
+        "log",
+        "skipped_records"
+      ]
+    },
+    "exit_codes": {
+      "0": "公布後停止或到期；stop／status 成功",
+      "1": "失敗",
+      "2": "INVALID_ARGS",
+      "130": "公布前取消"
+    },
+    "streams": "stdout 只有一份成功或失敗內容；進度與公布後的錯誤走 stderr",
+    "state": "%TEMP%\\serialwrap-share-<使用者 SID>，限目前使用者；journal 只含世代、COM 與匯出位置，不含秘密",
+    "errors": [
+      "SHARE_CLEANUP_PENDING",
+      "SHARE_DAEMON_DOWN",
+      "SHARE_DEVICE_EXCLUDED",
+      "SHARE_INTEGRITY_FAILED",
+      "SHARE_PROBE_FAILED",
+      "SHARE_PROVIDER_UNAVAILABLE",
+      "SHARE_UNSUPPORTED",
+      "DEVICE_NOT_FOUND",
+      "INVALID_ARGS"
+    ],
+    "compatibility": "Rust 擴充；Python 0.4.x CLI 與 cli_help golden 不變"
   },
   "x-rust-share-client": {
     "binary": "serialwrap-share-client",

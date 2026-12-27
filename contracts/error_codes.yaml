@@ -1098,6 +1098,21 @@ codes:
     contract_tests: ["tests/test_attach_error_surface.py::TestAttachErrorSurface::test_attach_human_lease_recovering_maps_session_recovering", "tests/test_attach_error_surface.py::TestAttachErrorSurface::test_attach_recovering_bridge_surfaces_error", "tests/test_stage0_gate_codes.py::test_submit_time_state_codes", "tests/test_stage0_gate_codes.py::test_interactive_open_state_codes", "tests/test_stage0_gate_codes.py::test_gate_reject_zero_side_effects"]
     behavior_change: ["SC-01", "SC-04"]
     sources: ["sw_core/session_manager.py:2145", "sw_core/session_manager.py:3660"]
+  - code: SHARE_CLEANUP_PENDING
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [windows]}
+    meaning: "前一場分享仍在執行，或 RX 紀錄尚未處置"
+    side_effect: "不開 COM；保留既有紀錄"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "執行 share stop --keep-log 或 --discard-log"
+    extra_fields: []
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/host/mod.rs"]
+
   - code: SHARE_DAEMON_DOWN
     status: IMPLEMENTED
     rust_only: true
@@ -1157,6 +1172,21 @@ codes:
     behavior_change: []
     sources: ["crates/sw-share/src/gateway.rs"]
 
+  - code: SHARE_INTEGRITY_FAILED
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [windows]}
+    meaning: "隨附 cloudflared 的 SHA-256 不符"
+    side_effect: "不執行該檔、不開 COM"
+    retryable: "no"
+    uart_tx: none
+    agent_action: "重新安裝；不要略過核對"
+    extra_fields: []
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/host/mod.rs"]
+
   - code: SHARE_INVITE_INVALID
     status: IMPLEMENTED
     rust_only: true
@@ -1186,6 +1216,36 @@ codes:
     contract_tests: ["tests/test_share_gateway_contract.py::test_gateway_errors_are_private_rust_only"]
     behavior_change: []
     sources: ["crates/sw-share/src/gateway.rs"]
+  - code: SHARE_PROBE_FAILED
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [windows]}
+    meaning: "無法從公開入口或本機 console 驗證分享"
+    side_effect: "不公布連線碼，已釋放 COM"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "檢查網路後重新分享"
+    extra_fields: []
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/host/mod.rs"]
+
+  - code: SHARE_PROVIDER_UNAVAILABLE
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [windows]}
+    meaning: "cloudflared 缺少、結束或逾時"
+    side_effect: "不公布連線碼，已釋放 COM"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "檢查安裝與對外連線後重新分享"
+    extra_fields: []
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/host/mod.rs"]
+
   - code: SHARE_TUNNEL_UNREACHABLE
     status: IMPLEMENTED
     rust_only: true
@@ -1200,6 +1260,21 @@ codes:
     contract_tests: ["tests/test_share_client_contract.py::test_private_client_contract"]
     behavior_change: []
     sources: ["crates/sw-share/src/client_main.rs"]
+  - code: SHARE_UNSUPPORTED
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [posix, windows]}
+    meaning: "share 只支援 Windows，或缺少同目錄 helper"
+    side_effect: "不啟動行程、不開 COM"
+    retryable: "no"
+    uart_tx: none
+    agent_action: "在接著 UART 的 Windows 執行"
+    extra_fields: []
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface"]
+    behavior_change: []
+    sources: ["crates/sw-cli/src/share_client.rs", "crates/sw-share/src/host/native.rs"]
+
   - code: SOCKET_ERROR
     status: EXISTING
     reachable: true

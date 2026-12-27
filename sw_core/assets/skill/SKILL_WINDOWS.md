@@ -512,13 +512,18 @@ systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 
 | `SESSION_NOT_READY` | rpc、rec／posix、windows | 視情況 | session 狀態不符（非 READY，或 bridge 不存在）；session.attach／session.recover 失敗時另附 last_error、last_error_detail；passthrough ATTACHED 時附 passthrough_ready_in_s | session.attach／session.recover 失敗時先讀 last_error、last_error_detail 並依 Session last_error 表處置；終態值勿反覆重試，其他暫時狀況可等待 READY 後再重試 |
 | `SESSION_QUEUE_FULL` | rpc／posix、windows | 是 | session 已接受或執行中的命令（含已 cancel 但 worker 仍執行）達 256 筆上限 | 等待排隊命令完成後重試 |
 | `SESSION_RECOVERING` | rpc、rec／posix、windows | 是 | session 恢復中（RECOVERING），操作暫不可用 | 等待恢復完成（session get_state 不再顯示 RECOVERING）後重試 |
+| `SHARE_CLEANUP_PENDING` | proc／windows | 視情況 | 前一場分享仍在執行，或 RX 紀錄尚未處置 | 執行 share stop --keep-log 或 --discard-log |
 | `SHARE_DAEMON_DOWN` | proc／posix、windows | 視情況 | 已認證分享的私有 daemon 無法提供狀態或命令結果 | 由分享端確認授權與連線；不自動重送 submit |
 | `SHARE_DEVICE_EXCLUDED` | proc／posix、windows | 修正參數後 | 私有分享目標命中排除條件，或無法完整驗證限制；初掃前拒絕啟動 | 檢查私有設定中的排除規則與實體 COM；不可停用排除規則來繼續分享 |
 | `SHARE_ENDED` | proc／posix、windows | 視情況 | 僅依內層已認證的結束通知回報；傳輸中斷不能推論分享已停止 | 檢查 benches 的證據狀態；重新取得分享或 connect <代號> --close |
 | `SHARE_FORBIDDEN` | proc／posix、windows | 視情況 | 分享方法、欄位、selector、ticket 或能力不允許；沒有 profile 或未 READY 時零 submit | 由分享端確認授權與連線；不自動重送 submit |
+| `SHARE_INTEGRITY_FAILED` | proc／windows | 否 | 隨附 cloudflared 的 SHA-256 不符 | 重新安裝；不要略過核對 |
 | `SHARE_INVITE_INVALID` | proc／posix、windows | 視情況 | 未認證、邀請無效或過期、重放、世代撤銷；未認證者一律相同回覆 | 由分享端確認授權與連線；不自動重送 submit |
 | `SHARE_OUTCOME_UNKNOWN` | proc／posix、windows | 視情況 | submit 可能已抵達私有 daemon，但未取得可確認結果；不可自動重送 | 由分享端確認授權與連線；不自動重送 submit |
+| `SHARE_PROBE_FAILED` | proc／windows | 視情況 | 無法從公開入口或本機 console 驗證分享 | 檢查網路後重新分享 |
+| `SHARE_PROVIDER_UNAVAILABLE` | proc／windows | 視情況 | cloudflared 缺少、結束或逾時 | 檢查安裝與對外連線後重新分享 |
 | `SHARE_TUNNEL_UNREACHABLE` | proc／posix | 視情況 | 無法取得代理或已認證分享的傳輸；沒有遠端停止證據，不會改連本機 daemon | 檢查 benches 的證據狀態；重新取得分享或 connect <代號> --close |
+| `SHARE_UNSUPPORTED` | proc／posix、windows | 否 | share 只支援 Windows，或缺少同目錄 helper | 在接著 UART 的 Windows 執行 |
 | `SOCKET_ERROR` | cli_client／posix、windows | 視情況 | 連線失敗（connect 或 send／recv 的 OS 錯誤，或平台不支援 AF_UNIX） | 僅白名單唯讀方法可由 CLI 自動重試；其他方法先以 health.ping 確認 daemon 狀態再決定 |
 | `SOCKET_UNAVAILABLE` | proc／posix | 否 | socket 路徑存在但 connect 失敗（非 ENOENT 與 ECONNREFUSED），非 JSON 回應，以 stderr 行與 exit 2 表示 | 檢查 socket 路徑的權限與殘留檔案後重試 |
 | `SOURCE_RESERVED` | rpc、cli_local／posix、windows | 修正參數後 | 外部來源或 owner 使用 daemon 內部保留的 system 前綴 | 自動化使用 agent:<名>；人工操作使用 human:<名>，不可使用 system 或 system:* |

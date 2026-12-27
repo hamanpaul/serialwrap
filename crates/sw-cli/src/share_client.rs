@@ -110,3 +110,18 @@ pub(crate) fn stdin_connect(ctx: &mut CliCtx<'_>) -> i32 {
         1
     }
 }
+/// 分享端狀態機在同目錄 helper；這裡只原樣轉交參數，成功時由 helper 決定結束碼。
+#[inline(never)]
+pub(crate) fn share(ctx: &mut CliCtx<'_>, tail: &[std::ffi::OsString]) -> i32 {
+    if ctx.p.caps.native_backend == sw_pal::BackendKind::Win {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut argv = vec![exe.with_file_name("serialwrap-share.exe").into_os_string()];
+            argv.extend_from_slice(tail);
+            let _ = ctx.p.process.exec_or_wait(&argv, &[]);
+        }
+    }
+    let resp = output::error_resp(ErrorCode::ShareUnsupported, Some("只能在 Windows 執行，並需要同目錄的 serialwrap-share.exe"));
+    let _ = output::print_json(&mut ctx.io, &resp);
+    let _ = output::mirror_err(&mut ctx.io, &resp, Some("share"));
+    1
+}

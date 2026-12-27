@@ -45,8 +45,11 @@ fn share_hands_over_to_the_sibling_helper_without_interpreting_arguments() {
     let (argv, env) = &calls[0];
     let expected = std::env::current_exe().unwrap().with_file_name("serialwrap-share.exe");
     assert_eq!(argv[0], expected.as_os_str(), "只用同目錄 helper，不查 PATH");
-    assert_eq!(argv[1..], ["COM5", "--profile", "op3-template", "--json"].map(OsString::from));
+    assert_eq!(argv[1..], ["share", "COM5", "--profile", "op3-template", "--json"].map(OsString::from));
     assert_eq!(*env, 0, "不得以環境變數傳遞任何內容");
+    // 不帶 COM 時 helper 仍要收到 `share`，否則會被當成沒有參數的私有 pipe 模式。
+    let (_, _, _, calls) = run(BackendKind::Win, &["share"]);
+    assert_eq!(calls[0].0[1..], ["share"].map(OsString::from));
     // helper 不存在時也要有明確錯誤。
     assert_eq!(code, 1);
     assert!(out.contains("SHARE_UNSUPPORTED"), "{out}");
