@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "cases_revision": "2026-12-25.2",
+  "cases_revision": "2026-12-28.1",
   "sets": {
     "stage0": [
       "brcm-01-login-flow",
@@ -148,6 +148,11 @@
       "f10-creds-fixed-then-ready",
       "f10-release-aborts-inflight-command",
       "f10-release-drain-receipt",
+      "f10-share-busy-holder-and-takeover",
+      "f10-share-never-opens-other-com",
+      "f10-share-restores-after-any-ending",
+      "f10-share-tera-term-opens-url",
+      "f10-share-two-nat-same-screen",
       "f10-unresolved-creds-terminal",
       "f11-flood-probe-classified",
       "f11-last-rx-age-sane",
@@ -321,6 +326,11 @@
       "f10-creds-fixed-then-ready",
       "f10-release-aborts-inflight-command",
       "f10-release-drain-receipt",
+      "f10-share-busy-holder-and-takeover",
+      "f10-share-never-opens-other-com",
+      "f10-share-restores-after-any-ending",
+      "f10-share-tera-term-opens-url",
+      "f10-share-two-nat-same-screen",
       "f10-unresolved-creds-terminal",
       "f11-flood-probe-classified",
       "f11-last-rx-age-sane",
@@ -1737,6 +1747,66 @@
       ],
       "expected": "PASS",
       "necessity": "required",
+      "daemon_slice": "2.3",
+      "cli_stage": "1A",
+      "stage0_required": false
+    },
+    "f10-share-busy-holder-and-takeover": {
+      "suite": "regression",
+      "layer": "L2",
+      "platforms": [
+        "windows"
+      ],
+      "expected": "PASS",
+      "necessity": "conditional",
+      "daemon_slice": "2.3",
+      "cli_stage": "1A",
+      "stage0_required": false
+    },
+    "f10-share-never-opens-other-com": {
+      "suite": "regression",
+      "layer": "L2",
+      "platforms": [
+        "windows"
+      ],
+      "expected": "PASS",
+      "necessity": "conditional",
+      "daemon_slice": "2.3",
+      "cli_stage": "1A",
+      "stage0_required": false
+    },
+    "f10-share-restores-after-any-ending": {
+      "suite": "regression",
+      "layer": "L2",
+      "platforms": [
+        "windows"
+      ],
+      "expected": "PASS",
+      "necessity": "conditional",
+      "daemon_slice": "2.3",
+      "cli_stage": "1A",
+      "stage0_required": false
+    },
+    "f10-share-tera-term-opens-url": {
+      "suite": "regression",
+      "layer": "L2",
+      "platforms": [
+        "windows"
+      ],
+      "expected": "PASS",
+      "necessity": "conditional",
+      "daemon_slice": "2.3",
+      "cli_stage": "1A",
+      "stage0_required": false
+    },
+    "f10-share-two-nat-same-screen": {
+      "suite": "regression",
+      "layer": "L2",
+      "platforms": [
+        "windows"
+      ],
+      "expected": "PASS",
+      "necessity": "conditional",
       "daemon_slice": "2.3",
       "cli_stage": "1A",
       "stage0_required": false
