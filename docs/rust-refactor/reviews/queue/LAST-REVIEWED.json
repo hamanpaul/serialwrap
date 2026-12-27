@@ -137,5 +137,6 @@
   "feature/v053-docs": "8c2231b",
   "feature/v053-idle": "8061a6b",
   "feature/v053-startup": "76b6ce7",
-  "feature/v053-mem-3": "a752d4c"
+  "feature/v053-mem-3": "a752d4c",
+  "feature/v053-bench-verify": "dfdfcd5"
 }
