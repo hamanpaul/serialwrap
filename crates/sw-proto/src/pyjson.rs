@@ -194,6 +194,7 @@ impl PyDict {
     }
 
     /// 取得鍵對應的值。
+    #[inline(never)]
     pub fn get(&self, k: &str) -> Option<&PyValue> {
         self.0.get(k)
     }
