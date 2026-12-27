@@ -581,6 +581,9 @@ def test_assert_inside_refuses_paths_outside_the_sandbox():
         isolation.assert_inside("/srv/x/sw.root", env)
     assert not isolation.is_sandbox_root("/tmp/other")
     assert not isolation.is_sandbox_root("/tmp/sw.")
+    # 非 POSIX 只整理字面：不加磁碟機代號，`..` 仍會被算出沙箱外
+    assert isolation.canonical(root, posix=False) == root
+    assert isolation.canonical(f"{root}/../other", posix=False) == "/tmp/other"
 
 
 # ------------------------------------------------------------------ size 子命令與 size-gate
