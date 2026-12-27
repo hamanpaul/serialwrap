@@ -2508,6 +2508,8 @@ impl SessionCore {
         self.human.primary_client_id = None;
         self.retained_human = None;
         self.human.vtty_cache = None;
+        // 保留的 console 都沒了，閘門沒有要保護的對象；換板時舊 hub 也不會再送回屏障。
+        self.released_input_gate = ReleasedInputGate::Off;
     }
 
     /// 06 命令出列時的前景 hook（D-10：只有 `SubmitOrigin::HumanConsole` 不 suspend）。

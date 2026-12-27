@@ -7964,6 +7964,20 @@ impl ManagerExec {
         *lock(&self.io.hub) = self.hub.clone();
     }
 
+    /// 代替 hub 送回輸入屏障。data lane 滿時由另一條執行緒等空位：本執行緒就是 data lane 的消費者，不能在這裡等；
+    /// 不送則 console 的輸入會一直被丟棄。
+    fn answer_input_barrier(&self, token: u64) {
+        let answer = DataEvent::ConsoleInputBarrier { token, dropped: Vec::new() };
+        let Err(crossbeam_channel::TrySendError::Full(answer)) = self.data.try_send(answer) else { return };
+        let data = self.data.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("serialwrap-barrier-{}", self.com()))
+            .spawn(move || { let _ = data.send(answer); });
+        if let Err(error) = spawned {
+            self.shared.warn(format!("console 輸入屏障送不出去（com={}）：{error}；重新開埠後恢復輸入", self.com()));
+        }
+    }
+
     /// 新 bridge 的 reader 要用的 ConsoleHub 入口。
     fn reader_tap(&self) -> Option<crate::human_console::hub::HubTap> {
         use crate::human_console::hub::HubTap;
@@ -9114,16 +9128,12 @@ impl EffectExecutor for ManagerExec {
                 Some(hub) => hub.close_all_except(&keep),
                 None => self.hub_generation += 1,
             },
-            Effect::ConsoleInputBarrier { token } => match self.hub.as_ref() {
-                Some(hub) => hub.input_barrier(token),
-                // 沒有 hub 就沒有 console 輸入在途：直接在 data lane 尾端送回屏障。
-                None => {
-                    let _ = self.data.try_send(DataEvent::ConsoleInputBarrier {
-                        token,
-                        dropped: Vec::new(),
-                    });
+            Effect::ConsoleInputBarrier { token } => {
+                // 沒有 hub 或它已離開，就沒有未讀的 console 輸入：直接在 data lane 尾端送回屏障。
+                if !self.hub.as_ref().is_some_and(|hub| hub.input_barrier(token)) {
+                    self.answer_input_barrier(token);
                 }
-            },
+            }
             Effect::ConsoleAdopt {
                 ..
             } => unreachable!("ConsoleAdopt 必須經 execute_with_feedback 處理"),

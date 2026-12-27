@@ -509,7 +509,7 @@ pub enum Effect {
         keep: Vec<String>,
     },
     /// issue 329（BC-39 L3）：收回 release 保留的 console 時，請 hub 讀完各 console 當下可讀的輸入後在 data lane 送
-    /// `DataEvent::ConsoleInputBarrier{token}`（hub critical 旁路，永不阻塞）；沒有 hub 時 executor 直接送該事件。
+    /// `DataEvent::ConsoleInputBarrier{token}`（hub critical 旁路，永不阻塞）；沒有 hub 或 hub 已結束時 executor 直接送該事件。
     ConsoleInputBarrier {
         token: u64,
     },
