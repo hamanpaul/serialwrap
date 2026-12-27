@@ -326,6 +326,8 @@ windows:
 
 daemon 獨占 **COM22**；人類在 Tera Term／PuTTY 的 **Serial 模式開 COM23**，不要開 COM22 或直接開 DUT。只有連上的對應 session 才會開 console 埠；peer 未開或開後關閉時，daemon 仍持有 COM22。寫入逾時且沒有前進會丟棄該 console 的顯示，之後有新輸出再試，不重播已丟棄內容；UART、WAL 與其他 console 不受影響。真正裝置 I/O 錯誤才關閉並依 1、2、4、8、16、30 秒退避重開；成功歸零，主動移除 console、session 結束或 daemon 停止則取消重開並釋放 handle。
 
+DUT 移除時會釋放 console handle 並取消尚未到期或仍在開啟中的重開；下次 bridge 接上才重新啟用。設定名稱會以同一次裝置掃描確認的同板名稱解析，`COM20` 與 `\\.\COM20` 可互查；同板別名改綁仍關閉舊 hub、建立新 hub 並重開同一 pair，異板只採用新板的 pair。名稱或 pair 有歧義時不開啟並記 WARNING。
+
 `serialwrap session list` 與 `serialwrap session console-list --selector COM0` 的 `serial_console` 提供 `transport: com0com`、`console_port`、`peer_port`、`connected`、`error`；console 列也附 transport 與 peer，沒開成時可從 error 看原因。開啟／關閉／重開記 INFO，開不起來記 WARNING；相同錯誤在恢復前不重複記錄。
 
 若 setupc 回報 COM 號被 **ComDB 保留／logged as in use**，先在裝置管理員開啟「顯示隱藏的裝置」，確認號碼是否仍屬於有效或離線裝置。優先選另一組未占用號碼並同步修改設定；只在確認舊裝置已淘汰後，才由管理員移除其隱藏裝置／解除舊號碼保留。不要強制搶占、直接改寫 ComDB，或移除仍在使用的埠。helper 會保留 setupc stdout／stderr 的原因供判斷。

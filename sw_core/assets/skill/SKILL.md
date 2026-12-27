@@ -579,6 +579,8 @@ Python 0.4.x 的 `PROMPT_TIMEOUT`：命令送出後等不到 prompt，且 CTRL_C
 
 ## Windows com0com 序列 console（Rust 0.5.3，issue 393）
 
+DUT 移除時會釋放 console handle 並取消尚未到期或仍在開啟中的重開；下次 bridge 接上才重新啟用。設定名稱會以同一次裝置掃描確認的同板名稱解析，`COM20` 與 `\\.\COM20` 可互查；同板別名改綁仍關閉舊 hub、建立新 hub 並重開同一 pair，異板只採用新板的 pair。名稱或 pair 有歧義時不開啟並記 WARNING。
+
 在 `config.yaml` 的 `windows.serial_console` 以 DUT 的 COM 名對應 `{console_port: COM22, peer_port: COM23}`；daemon 持有 COM22，人類開 COM23。peer 未開或關閉只丟逾時顯示，保留 handle；真正 I/O 錯誤以遞增間隔重開。`session list`／`console-list` 的 `serial_console` 顯示 transport、peer 與失敗原因。建立專用 pair、選用 FriendlyName 與 ComDB 保留號碼的處理見 `SKILL_WINDOWS.md`「com0com 序列 console」與 README 同節。
 
 ## 參考檔案

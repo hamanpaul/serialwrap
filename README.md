@@ -135,6 +135,8 @@ windows:
 
 The daemon exclusively holds **COM22**. Open **COM23 in Serial mode** in Tera Term or PuTTY; do not open COM22 or the DUT directly. The console port opens only while its matching session is connected. It stays open when the peer is absent or closes. A write timeout without progress discards this console's display; new output is retried, without replaying discarded content. UART, WAL and other consoles remain independent. A real device I/O error closes the handle and retries after 1, 2, 4, 8, 16 and then 30 seconds. Success resets the delay. Explicit console removal, session termination and daemon shutdown cancel retries and release the handle.
 
+Removing the DUT releases the console handle and cancels pending or in-flight reopen attempts; the next bridge adoption enables it again. Configuration names are resolved using identities confirmed by the same device scan, so `COM20` and `\\.\COM20` can match each other. Rebinding to an alias of the same board still closes the old hub and creates a new hub with the same pair; a different board uses its own pair. Ambiguous names or conflicting pairs are rejected with a WARNING.
+
 `serialwrap session list` and `serialwrap session console-list --selector COM0` expose `serial_console` with `transport: com0com`, `console_port`, `peer_port`, `connected` and `error`. Console rows also identify transport and peer; failed opens retain their reason. Opens, closes and reopens log at INFO; open failures log at WARNING, with identical errors suppressed until recovery.
 
 If setupc says a COM number is **reserved in ComDB / logged as in use**, enable “Show hidden devices” in Device Manager and check whether an active or offline device owns it. Prefer unused numbers and update the configuration accordingly. Only an administrator who has confirmed that an old device is retired should remove its hidden entry or release its reservation. Do not force a number, edit ComDB directly or remove an active port. The helper preserves setupc stdout and stderr for diagnosis.
@@ -422,6 +424,8 @@ windows:
 ```
 
 daemon 獨占 **COM22**；人類在 Tera Term／PuTTY 的 **Serial 模式開 COM23**，不要開 COM22 或直接開 DUT。只有連上的對應 session 才會開 console 埠；peer 未開或開後關閉時，daemon 仍持有 COM22。寫入逾時且沒有前進會丟棄該 console 的顯示，之後有新輸出再試，不重播已丟棄內容；UART、WAL 與其他 console 不受影響。真正裝置 I/O 錯誤才關閉並依 1、2、4、8、16、30 秒退避重開；成功歸零，主動移除 console、session 結束或 daemon 停止則取消重開並釋放 handle。
+
+DUT 移除時會釋放 console handle 並取消尚未到期或仍在開啟中的重開；下次 bridge 接上才重新啟用。設定名稱會以同一次裝置掃描確認的同板名稱解析，`COM20` 與 `\\.\COM20` 可互查；同板別名改綁仍關閉舊 hub、建立新 hub 並重開同一 pair，異板只採用新板的 pair。名稱或 pair 有歧義時不開啟並記 WARNING。
 
 `serialwrap session list` 與 `serialwrap session console-list --selector COM0` 的 `serial_console` 提供 `transport: com0com`、`console_port`、`peer_port`、`connected`、`error`；console 列也附 transport 與 peer，沒開成時可從 error 看原因。開啟／關閉／重開記 INFO，開不起來記 WARNING；相同錯誤在恢復前不重複記錄。
 
