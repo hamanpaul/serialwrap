@@ -239,6 +239,29 @@ fn release_publishes_held_rx_before_stopping() {
     assert_eq!(rx_rows(&rig)[before..], [b"t1 ".to_vec(), b"t2".to_vec()]);
 }
 
+/// 合併發布過之後 release、重新 attach，板端沒有任何輸出時再次 release：不得等一筆永遠不會到的 RX。
+#[test]
+fn release_of_a_silent_reattached_board_does_not_wait_for_old_rx() {
+    let rig = ready_rig();
+    hold(&rig, b"a ", &[b"b"], 4 * MS);
+    rig.dev.expire_short_wait();
+    rig.settle("合併發布");
+    let release = || SessionRequest::Release { source: "agent:a".into(), reason: PyValue::Null };
+    let resp = rig.request(release());
+    assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+    rig.wait_state("RELEASED");
+    let before = rx_rows(&rig).len();
+    let resp = rig.request(SessionRequest::DeviceAttach { force: false });
+    assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+    rig.settle("重新 attach，板端沉默");
+    assert_eq!(rx_rows(&rig).len(), before, "前置：新連線沒有任何 RX");
+    let resp = rig.request(release());
+    assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+    rig.wait_state("RELEASED");
+    let waited: Vec<_> = rig.stderr_lines().into_iter().filter(|l| l.contains("RX drain barrier")).collect();
+    assert!(waited.is_empty(), "收尾不得等到期限：{waited:?}");
+}
+
 // ---------------------------------------------------------------- 判定以到達時間為準（K6）
 
 /// 開機判定期間的 session：banner 已到、quiet 生效中。
@@ -359,6 +382,7 @@ fn tcp_client_boundary_covers_held_rx() {
 // ---------------------------------------------------------------- reader 端（不經 actor）
 
 struct ReaderRig {
+    epoch: u64,
     dev: FakeDevice,
     waker: Arc<dyn IoWaker>,
     clock: Arc<FakeClock>,
@@ -394,6 +418,23 @@ impl ReaderRig {
         lane: usize,
         short_waits: bool,
     ) -> ReaderRig {
+        Self::connect(hub, observers, lane, short_waits, RxShared::new(4096, 0), EPOCH)
+    }
+
+    /// 同一個 session 的下一次連線：沿用 RX 視窗，換新的裝置 handle、reader 與 epoch。
+    fn reconnect(self) -> (ReaderExit, ReaderRig) {
+        let (rx, epoch) = (self.rx.clone(), self.epoch + 1);
+        (self.stop(), Self::connect(None, Vec::new(), 16, true, rx, epoch))
+    }
+
+    fn connect(
+        hub: Option<sw_core::human_console::hub::HubTap>,
+        observers: Vec<Arc<dyn RxObserver>>,
+        lane: usize,
+        short_waits: bool,
+        rx: Arc<RxShared>,
+        epoch: u64,
+    ) -> ReaderRig {
         let backend = FakeSerialBackend::new();
         let dev = backend.add_device("/dev/f");
         if short_waits {
@@ -413,16 +454,15 @@ impl ReaderRig {
             fs.clone(),
             clock.clone(),
         ));
-        let rx = RxShared::new(4096, 0);
         let (data_tx, data) = sw_core::mailbox::data_channel(lane);
         let (control_tx, control) = sw_core::mailbox::control_channel(16);
-        rx.install_reader_drain_for_test(EPOCH, waker.clone());
+        rx.install_reader_drain_for_test(epoch, waker.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let worker = spawn_reader_observed(
             reader,
             ReaderCtx {
                 com: "COM0".into(),
-                epoch: EPOCH,
+                epoch,
                 wal: wal.clone(),
                 rx: rx.clone(),
                 sentinel: None,
@@ -434,7 +474,7 @@ impl ReaderRig {
             stop.clone(),
             observers,
         );
-        ReaderRig { dev, waker, clock, wal, fs, rx, data, data_tx, control, stop, worker, _keep: (backend, close) }
+        ReaderRig { epoch, dev, waker, clock, wal, fs, rx, data, data_tx, control, stop, worker, _keep: (backend, close) }
     }
 
     fn settle(&self) {
@@ -537,6 +577,31 @@ fn reader_without_short_wait_support_never_merges() {
     port.push(b"w1");
     port.push(b"w2");
     assert_eq!(port.rows(), [b"seed".to_vec(), b"w1".to_vec(), b"w2".to_vec()], "Windows 維持逐段處理");
+    port.stop();
+}
+
+#[test]
+fn a_new_connection_starts_without_the_previous_ones_progress() {
+    let port = ReaderRig::new().primed();
+    port.push(b"merged");
+    port.dev.expire_short_wait();
+    port.settle();
+    assert_eq!(port.events(), [b"merged".to_vec()], "前一次連線確實合併發布過");
+    let (exit, port) = port.reconnect();
+    assert!(exit.rx_seq > 0);
+    port.settle();
+    assert_eq!(port.rx.rx_hold_progress_for_test(), (0, 0), "新連線還沒有任何合併發布");
+
+    // 板端沒有任何輸出：結束時不得帶著前一次連線的序號，否則收尾會等一筆永遠不會到的 RX。
+    let (silent, port) = port.reconnect();
+    assert_eq!(silent.rx_seq, 0);
+    // 之後的連線照常合併。
+    let port = port.primed();
+    port.push(b"again");
+    assert_eq!(port.rx.held_rx_len_for_test(), 5);
+    port.dev.expire_short_wait();
+    port.settle();
+    assert_eq!(port.events(), [b"again".to_vec()]);
     port.stop();
 }
 

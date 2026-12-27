@@ -983,8 +983,9 @@ fn take_settled_rx(core: &SessionCore, mailbox: &mut Mailbox, processed: (u64, u
     if let Some(event) = settled.event {
         return Some(MailboxItem::Data(event));
     }
-    let behind = core.generations().conn_epoch.is_some_and(|epoch| processed < (epoch, settled.lane_seq));
-    if settled.lane_seq > 0 && behind { mailbox.try_take_data() } else { None }
+    // 只看目前這次連線送進 data lane 的；前一次連線的序號不得讓其他 data 提前處理。
+    let behind = core.generations().conn_epoch == Some(settled.lane.0) && processed < settled.lane;
+    if behind { mailbox.try_take_data() } else { None }
 }
 
 #[allow(clippy::too_many_arguments)]

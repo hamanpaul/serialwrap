@@ -76,8 +76,8 @@ struct HoldState {
     last_publish: Option<Mono>,
     /// 最後一筆合併發布的 RX 序號。
     published_seq: u64,
-    /// 最後一筆已送進 data lane 的合併發布序號。
-    lane_seq: u64,
+    /// 最後一筆已送進 data lane 的合併發布：（epoch, 序號）。序號在 session 內跨連線遞增，要連同 epoch 一起比較。
+    lane: (u64, u64),
     gaps: Vec<EvidenceGap>,
 }
 
@@ -100,8 +100,8 @@ pub(crate) struct Arrival<'a> {
 pub(crate) struct SettledRx {
     /// 保留中的資料，已完成 WAL 與視窗發布，由 actor 直接處理。
     pub(crate) event: Option<DataEvent>,
-    /// 已送進 data lane 的合併發布序號；actor 要先處理到這裡。
-    pub(crate) lane_seq: u64,
+    /// 已送進 data lane 的合併發布（epoch, 序號）；同一連線時 actor 要先處理到這裡。
+    pub(crate) lane: (u64, u64),
 }
 
 /// reader 結束時交回的帳。
@@ -200,7 +200,7 @@ impl HoldState {
         };
         match sink.data.try_send(event) {
             Ok(()) => {
-                self.lane_seq = self.published_seq;
+                self.lane = (sink.epoch, self.published_seq);
                 false
             }
             Err(crossbeam_channel::TrySendError::Full(event)) => {
@@ -231,12 +231,15 @@ impl HoldState {
 }
 
 impl RxShared {
-    /// reader 啟動時裝上發布依賴；只有支援短等待的平台會呼叫。
+    /// reader 啟動時裝上發布依賴，前一次連線留下的狀態全部作廢；只有支援短等待的平台會呼叫。
     pub(crate) fn install_rx_hold(self: &Arc<Self>, sink: HoldSink) {
         if let Some(hub) = &sink.hub {
             hub.status.set_held_rx(Arc::downgrade(self));
         }
-        self.hold.lock().sink = Some(Arc::new(sink));
+        *self.hold.lock() = HoldState {
+            sink: Some(Arc::new(sink)),
+            ..HoldState::default()
+        };
     }
 
     /// reader 結束：取下依賴。呼叫前 reader 已發布並交付保留的內容。
@@ -245,7 +248,7 @@ impl RxShared {
         state.sink = None;
         state.permit = None;
         HoldExit {
-            lane_seq: state.lane_seq,
+            lane_seq: state.lane.1,
             gaps: std::mem::take(&mut state.gaps),
         }
     }
@@ -290,7 +293,7 @@ impl RxShared {
         let event = state.undelivered.take().or_else(|| state.publish(self));
         SettledRx {
             event,
-            lane_seq: state.lane_seq,
+            lane: state.lane,
         }
     }
 
@@ -392,6 +395,13 @@ impl RxShared {
     #[cfg(feature = "test-fakes")]
     pub fn flush_held_rx_for_test(&self) {
         self.flush_held_rx();
+    }
+
+    /// 測試用：本次連線最後一筆合併發布、與已送進 data lane 的 RX 序號。
+    #[cfg(feature = "test-fakes")]
+    pub fn rx_hold_progress_for_test(&self) -> (u64, u64) {
+        let state = self.hold.lock();
+        (state.published_seq, state.lane.1)
     }
 
     /// 測試用：actor 目前是否許可合併。
