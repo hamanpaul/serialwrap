@@ -31,14 +31,19 @@ pub enum Command {
     Status,
     Help,
 }
+/// `COM`／`LPT` 後面恰好一個數字才是 Windows 的保留名稱；上標 1～3 也算。
+fn numbered_device(stem: &str) -> bool {
+    let mut number = ["COM", "LPT"].iter().find_map(|p| stem.strip_prefix(p)).unwrap_or("").chars();
+    matches!((number.next(), number.next()), (Some('0'..='9' | '¹' | '²' | '³'), None))
+}
 /// 匯出位置。Windows 會把 `COM7`、`NUL` 這類名稱當成裝置開啟，因此不論在哪個目錄都不接受。
 pub fn log_path(raw: &str) -> Result<PathBuf, String> {
     let device = raw.split(['/', '\\']).any(|part| {
         let stem = part.split(['.', ':']).next().unwrap_or("").trim().to_ascii_uppercase();
-        let numbered = ["COM", "LPT"].iter().any(|p| stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1));
-        numbered || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+        numbered_device(&stem) || ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
     });
-    if raw.trim().is_empty() || device || raw.starts_with(r"\\.\") || raw.starts_with(r"\\?\") {
+    let slashes = raw.replace('/', r"\");
+    if raw.trim().is_empty() || device || slashes.starts_with(r"\\.\") || slashes.starts_with(r"\\?\") {
         return Err("--keep-log 必須是一般檔案路徑".into());
     }
     std::path::absolute(raw).map_err(|_| "--keep-log 必須是一般檔案路徑".into())

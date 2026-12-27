@@ -37,7 +37,7 @@ PS> serialwrap share stop --discard-log
 | `--profile 名稱` | 內建 template 名稱（例如 `prpl-template`）。沒有指定就用 `others-template`，不登入、不探測，**遠端只能觀看**；指定後要等狀態為 `READY` 才接受遠端命令。 |
 | `--baud 數值` | 優先於 template 的 baud。 |
 | `--json` | stdout 只有一份成功或失敗物件；成功欄位為 `ok`、`com`、`state`、`capabilities`、`console_url`、`connect_command`、`expires_at`、`stop_command`。`connect_command` 本身就是秘密。進度一律在 stderr。 |
-| `--keep-log 檔案`／`--discard-log` | 結束時匯出或丟棄這次所選 COM 的 RX 文字。目的檔不可已存在，也不能是 `COM7`、`NUL` 等裝置名稱。`share stop` 明確給了選項時，以它取代啟動時的選項。都沒給時，有終端就詢問，沒有終端就保留待選，之後用 `serialwrap share stop` 加其中一個選項處置。 |
+| `--keep-log 檔案`／`--discard-log` | 結束時匯出或丟棄這次所選 COM 的 RX 文字。目的檔不可已存在，不能放在分享的工作目錄內（那裡會隨清理移除），也不能是 `COM7`、`NUL` 等裝置名稱。被拒絕時來源仍保留，換一個位置再執行 `share stop` 即可。`share stop` 明確給了選項時，以它取代啟動時的選項。都沒給時，有終端就詢問，沒有終端就保留待選，之後用 `serialwrap share stop` 加其中一個選項處置。 |
 
 **順序。** 核對隧道程式 → 啟動只開所選 COM 的隔離 daemon，等到 `READY` 或 `ATTACHED` → 本機 console 入口與閘道就緒 → 隧道就緒 → 從公開入口連回並查到同一個 COM → 確認 daemon、隧道與 console 仍可用 → 才印連線碼。COM 被占用時持續等候。任何一步失敗或取消都會撤權並停止子程序，不印連線碼。
 

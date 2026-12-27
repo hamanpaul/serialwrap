@@ -42,6 +42,12 @@ impl Home {
     pub fn work(&self, journal: &Journal) -> PathBuf {
         self.0.join(&journal.generation)
     }
+    /// 匯出位置是否在分享工作目錄內；那裡的檔案會隨清理刪除，或被 [`Self::save`] 改寫。
+    /// 比對實際目錄，因此連結與 `..` 不能繞過；所在目錄無法解析時回錯誤，呼叫端不得匯出。
+    pub fn holds(&self, path: &Path) -> io::Result<bool> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(parent.canonicalize()?.starts_with(self.0.canonicalize()?))
+    }
     /// 讀到的內容一律重新驗證：世代名稱會成為刪除路徑的一部分。
     pub fn journal(&self) -> Result<Option<Journal>, Failure> {
         let bad = || pending(format!("分享記錄無法辨識，未刪除任何檔案；請檢查 {}", self.file().display()));
@@ -103,8 +109,11 @@ impl Home {
                     }
                 }
                 LogChoice::Keep(path) => {
-                    skipped = export(&wal, &journal.com, path)
-                        .map_err(|e| pending(format!("無法匯出 RX 紀錄到 {}（{}），來源仍保留；目的檔不可已存在，請換一個檔名再執行一次", path.display(), e.kind())))?;
+                    let failed = |e: io::Error| pending(format!("無法匯出 RX 紀錄到 {}（{}），來源仍保留；目的檔不可已存在，請換一個檔名再執行一次", path.display(), e.kind()));
+                    if self.holds(path).map_err(failed)? {
+                        return Err(pending(format!("RX 紀錄不能放在分享的工作目錄 {} 內，那裡會隨清理移除；來源仍保留，請換一個位置再執行一次", self.0.display())));
+                    }
+                    skipped = export(&wal, &journal.com, path).map_err(failed)?;
                     journal.exported = Some(path.clone());
                     self.save(&journal)?;
                 }

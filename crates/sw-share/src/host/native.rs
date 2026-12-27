@@ -661,6 +661,11 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         }
     }
     let home = Home::open(&site.base)?;
+    if let LogChoice::Keep(path) = &options.log {
+        if home.holds(path).unwrap_or(true) {
+            return Err(Failure::new("INVALID_ARGS", format!("--keep-log 的目的檔必須在分享的工作目錄 {} 之外", site.base.display())));
+        }
+    }
     let Some(_lock) = lock(&home, Duration::from_secs(2))? else {
         return Err(Failure::new(CLEANUP_PENDING, "已有一場分享正在執行，未開啟任何 COM；請先執行 serialwrap share stop"));
     };
