@@ -1119,6 +1119,39 @@ pub struct SerialConsolePair {
 pub struct SerialConsoleMap(pub indexmap::IndexMap<String, SerialConsolePair>);
 
 impl RuntimeConfig {
+    /// daemon 與 doctor 共用的有效 COM 排除集合，含平台支援的 console 兩端。
+    pub fn windows_device_excludes(&self, com0com_console: bool, warn: &dyn Fn(String)) -> Vec<String> {
+        let mut ports = self.windows_exclude_coms();
+        for port in self.windows_console_excludes(com0com_console, warn) {
+            if !ports.contains(&port) { ports.push(port); }
+        }
+        ports
+    }
+
+    /// P6 D-12：只有支援 com0com console 的平台才保留 console／peer 埠。
+    pub fn windows_console_excludes(&self, com0com_console: bool, warn: &dyn Fn(String)) -> Vec<String> {
+        let Some(parsed) = self.windows_serial_console() else {
+            return Vec::new();
+        };
+        if !com0com_console {
+            warn("windows.serial_console 在此平台不支援，已忽略".to_string());
+            return Vec::new();
+        }
+        let Ok(map) = parsed else {
+            warn("windows.serial_console 格式不符（須為 <by_id>: {console_port, peer_port} 的 mapping），已忽略".to_string());
+            return Vec::new();
+        };
+        let mut out: Vec<String> = Vec::new();
+        for pair in map.0.values() {
+            for port in [&pair.console_port, &pair.peer_port] {
+                if !out.contains(port) {
+                    out.push(port.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// P6 D-12：`None`＝無此鍵；`Some(Err(()))`＝形狀不符（呼叫端寫 WARNING 並忽略整個鍵）。
     pub fn windows_serial_console(&self) -> Option<Result<SerialConsoleMap, ()>> {
         let Some(YValue::Map(windows)) = self.data.get_str("windows") else {

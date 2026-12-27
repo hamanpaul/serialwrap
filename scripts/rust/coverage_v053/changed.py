@@ -13,11 +13,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .rustsrc import source_sha256
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 # SHA-1 與 SHA-256 的 0-byte 空 blob：新建空檔沒有 +++ 標頭與 hunk，屬正常無新增行
@@ -364,7 +365,7 @@ def compute(
             raw, why = _show(root, head_sha, new_path)
             if raw is None:
                 cs.errors.append(f"目標 K3：讀不到 {head_ref} 的 {new_path}：{why}")
-            elif new_path not in sha_of or hashlib.sha256(raw).hexdigest() != sha_of[new_path]:
+            elif new_path not in sha_of or source_sha256(raw) != sha_of[new_path]:
                 cs.errors.append(f"目標 K3：{new_path} 與量測時的內容不同（工作樹與 {head_ref} 不一致），行號對不上")
     if not cs.touched_src or cs.errors:
         return cs

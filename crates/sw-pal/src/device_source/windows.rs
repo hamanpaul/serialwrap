@@ -4,9 +4,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::device_source::windows_model::{
-    exclude_bluetooth, read_bt_ports, RegistryView, SERIALCOMM_KEY,
-};
+use crate::device_source::windows_model::{read_bt_ports, RegistryView, SERIALCOMM_KEY};
+use crate::device_source::windows_usb::{UsbExclusion, WindowsUsbFilter};
 use crate::traits::{Clock, DeviceInfo, DeviceSource, PalErrorKind, PalResult};
 
 const BT_CACHE_TTL_NS: u64 = 5_000_000_000;
@@ -19,6 +18,7 @@ pub struct WindowsDeviceSource {
     allowlist: Option<Vec<String>>,
     /// BTHENUM 藍牙埠快取（時間戳 mono_ns、埠集合），TTL 5 s。
     bt_cache: Option<(u64, HashSet<String>)>,
+    usb_filter: WindowsUsbFilter,
 }
 
 impl WindowsDeviceSource {
@@ -34,7 +34,13 @@ impl WindowsDeviceSource {
             exclude,
             allowlist,
             bt_cache: None,
+            usb_filter: WindowsUsbFilter::default(),
         }
+    }
+
+    pub fn with_usb_exclusions(mut self, rules: Vec<UsbExclusion>) -> Self {
+        self.usb_filter.rules = rules;
+        self
     }
 }
 
@@ -60,24 +66,7 @@ impl DeviceSource for WindowsDeviceSource {
             .as_ref()
             .expect("BTHENUM cache is initialized before use")
             .1;
-        let kept = exclude_bluetooth(&serialcomm, bt_ports, &self.exclude);
-        let mut devices = Vec::with_capacity(kept.len());
-        for com in kept {
-            if self
-                .allowlist
-                .as_ref()
-                .is_some_and(|allowed| !allowed.iter().any(|item| item == &com))
-            {
-                continue;
-            }
-
-            // Windows 沒有別名（rulings v053 Y12）：aliases 恆為空清單。
-            devices.push((
-                com.clone(),
-                DeviceInfo::new(com.clone(), format!(r"\\.\{com}")),
-            ));
-        }
-        Ok(devices)
+        Ok(self.usb_filter.scan(self.view.as_ref(), &serialcomm, bt_ports, &self.exclude, self.allowlist.as_deref()))
     }
 }
 

@@ -262,6 +262,7 @@ fn i300_rpc_returned_device_not_found_then_recovers() {
     // 模擬 watcher 確實看到移除與回插；回插時路徑仍 NotFound，之後不再送任何裝置 delta。
     rig.mgr.update_devices(&[]);
     let returned = [(BY_ID_A.to_string(), DeviceInfo {
+        usb: None,
         by_id: BY_ID_A.to_string(),
         real_path: REAL_A.to_string(),
         aliases: Vec::new(),

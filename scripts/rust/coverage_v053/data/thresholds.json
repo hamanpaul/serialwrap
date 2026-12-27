@@ -7,7 +7,14 @@
    "sw-daemon": 354,
    "sw-pal": 1529,
    "sw-proto": 937
+  },
+  "union": {
+   "sw-cli": 676,
+   "sw-core": 1992,
+   "sw-daemon": 39,
+   "sw-pal": 1995,
+   "sw-proto": 282
   }
  },
- "note": "Linux 門檻下調至 2026-12-25 編排者裁決 4 指定之大值（對應 CI coverage.yml run 51724412772，commit 3391ac5a，run_ok=true，--all-features，較起始門檻 973/1532/2875/366/2694 全面往下調）。只能往下調（K4）；union 基準待 sw-daemon::framing Windows 停止路徑產品問題修復並取得兩平台皆 run_ok=true 的 CI run 後再登記。"
+ "note": "Linux 門檻下調至 2026-12-25 編排者裁決 4 指定之大值（對應 CI coverage.yml run 51724412772，commit 3391ac5a，run_ok=true，--all-features，較起始門檻 973/1532/2875/366/2694 全面往下調）。只能往下調（K4）；union 基準待 sw-daemon::framing Windows 停止路徑產品問題修復並取得兩平台皆 run_ok=true 的 CI run 後再登記。 union 基準登記自 2026-12-27 coverage.yml run 52014251264（commit 83a6ee34f，兩平台皆 run_ok=true；合計 94.98%）。"
 }

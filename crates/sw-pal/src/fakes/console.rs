@@ -17,6 +17,35 @@ use crate::console_pty::scan_gate::{GateStats, HeldEvent, HeldEventSource, ScanG
 use crate::traits::{IoWaker, PalError, PalErrorKind, PalResult, ReadOutcome};
 use crate::ConsoleKind;
 
+#[cfg(test)]
+mod coverage_read_tests {
+    use super::*;
+
+    #[test]
+    fn coverage_read_limit_preserves_bytes_and_default_batch_size() {
+        let mut io = FakeIo::unbounded();
+        let peer = io.reference();
+        let payload = b"abcdefghij";
+        let mut buf = [0u8; 32];
+        peer.push_input(payload);
+        assert_eq!(io.read(&mut buf, Some(Duration::ZERO)).unwrap(), ReadOutcome::Data(10));
+        assert_eq!(&buf[..10], payload);
+
+        peer.set_read_limit(3);
+        peer.push_input(payload);
+        let mut received = Vec::new();
+        for expected in [3, 3, 3, 1] {
+            assert_eq!(io.read(&mut buf, Some(Duration::ZERO)).unwrap(), ReadOutcome::Data(expected));
+            received.extend_from_slice(&buf[..expected]);
+        }
+        assert_eq!(received, payload, "抽樣只改每批大小，不能遺失或重排資料");
+        assert_eq!(peer.input_pending(), 0);
+        peer.set_read_limit(usize::MAX);
+        peer.push_input(payload);
+        assert_eq!(io.read(&mut buf, Some(Duration::ZERO)).unwrap(), ReadOutcome::Data(10));
+    }
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_id() -> u64 {
@@ -102,6 +131,7 @@ enum Mode {
 
 struct IoState {
     mode: Mode,
+    read_limit: usize,
     written: Vec<u8>,
     input: VecDeque<u8>,
     eof: bool,
@@ -143,7 +173,7 @@ impl IoShared {
             )));
         }
         if !st.input.is_empty() {
-            let n = buf.len().min(st.input.len());
+            let n = buf.len().min(st.input.len()).min(st.read_limit);
             for (dst, src) in buf.iter_mut().zip(st.input.drain(..n)) {
                 *dst = src;
             }
@@ -190,6 +220,7 @@ impl FakeIo {
             id: next_id(),
             st: Mutex::new(IoState {
                 mode,
+                read_limit: usize::MAX,
                 written: Vec::new(),
                 input: VecDeque::new(),
                 eof: false,
@@ -244,6 +275,13 @@ impl Drop for FakeIo {
 }
 
 impl FakeConsoleRef {
+    /// 控制替身每次 read 的最大批次；預設不限，縮小批次不改 hub／mailbox 的事件容量。
+    pub fn set_read_limit(&self, bytes: usize) {
+        assert!(bytes > 0, "read 批次必須非零");
+        lock(&self.shared.st).read_limit = bytes;
+        bump();
+    }
+
     /// hub 指派的 client_id（測試以 `set_client_id` 或 hub 的 `ConsoleConnected` 事件回填）。
     pub fn client_id(&self) -> String {
         lock(&self.shared.st)

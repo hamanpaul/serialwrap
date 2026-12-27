@@ -1589,12 +1589,21 @@ fn r2f4_bc16_unmatched_prompt_candidate_storage_is_bounded() {
     assert_eq!(rx_window(&harness, rx_start), b"\r");
 
     let mut expected = b"\r".to_vec();
+    // 插樁時縮小單次 read 的工作量，仍跨同一條未換行候選送完 70 KiB，所有遮罩與容量斷言照舊。
+    let chunk_size = if std::env::var("SW_COVERAGE_INSTRUMENTED").as_deref() == Ok("1") {
+        256
+    } else {
+        8192
+    };
     for index in 0..9 {
         let len = if index == 8 { 6_144 } else { 8_192 };
-        rig.steps
-            .send(ReadStep::Bytes(vec![b'Z'; len]))
-            .expect("送入不成 prompt 的連續資料");
-        assert_eq!(next_rx(&rig), vec![b'*'; len]);
+        for offset in (0..len).step_by(chunk_size) {
+            let batch = chunk_size.min(len - offset);
+            rig.steps
+                .send(ReadStep::Bytes(vec![b'Z'; batch]))
+                .expect("送入不成 prompt 的連續資料");
+            assert_eq!(next_rx(&rig), vec![b'*'; batch]);
+        }
         expected.extend(std::iter::repeat_n(b'*', len));
         assert_eq!(
             rx_window(&harness, rx_start),

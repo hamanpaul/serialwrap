@@ -76,6 +76,31 @@ const MAX_EXTERNAL: usize = 3;
 /// 每條順序的總步數上限（預設值）；`SW_V053_CONV_DEPTH` 可覆寫，用於確認「再加一層不再出現新的違反類別」。
 const MAX_DEPTH: usize = 3;
 
+/// 插樁時每個起點、每層固定取等距路徑；深度、起點與選中路徑的所有不變量檢查照舊。
+fn frontier_indices(count: usize, instrumented: Option<&str>) -> Vec<usize> {
+    const SAMPLES: usize = 32;
+    if instrumented == Some("1") && count > SAMPLES {
+        (0..SAMPLES).map(|i| i * (count - 1) / (SAMPLES - 1)).collect()
+    } else {
+        (0..count).collect()
+    }
+}
+
+#[test]
+fn coverage_frontier_sampling_is_opt_in_and_spans_the_layer() {
+    for value in [None, Some(""), Some("0"), Some("true")] {
+        assert_eq!(frontier_indices(101, value), (0..101).collect::<Vec<_>>());
+    }
+    for count in [0, 1, 16, 32] {
+        assert_eq!(frontier_indices(count, Some("1")), (0..count).collect::<Vec<_>>());
+    }
+    let selected = frontier_indices(101, Some("1"));
+    assert_eq!(selected.len(), 32);
+    assert_eq!(selected.first(), Some(&0));
+    assert_eq!(selected.last(), Some(&100));
+    assert!(selected.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
 fn max_depth() -> usize {
     static DEPTH: OnceLock<usize> = OnceLock::new();
     *DEPTH.get_or_init(|| {
@@ -1652,10 +1677,16 @@ fn explore(start: StartPoint) -> (Found, Stats) {
     let mut seen = HashSet::new();
     let mut frontier: Vec<Vec<Act>> = vec![Vec::new()];
     let max_depth = max_depth();
+    let instrumented = std::env::var("SW_COVERAGE_INSTRUMENTED").ok();
     for depth in 0..=max_depth {
         let mut next = Vec::new();
         let mut layer = 0;
-        for path in frontier {
+        let indices = frontier_indices(frontier.len(), instrumented.as_deref());
+        if indices.len() != frontier.len() {
+            eprintln!("插樁抽樣 {start:?} depth={depth}：{}/{} 條", indices.len(), frontier.len());
+        }
+        for index in indices {
+            let path = frontier[index].clone();
             stats.replays += 1;
             if graveyard.len() >= GRAVEYARD {
                 graveyard.clear();

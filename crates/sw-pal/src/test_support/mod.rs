@@ -3,6 +3,9 @@
 use std::io;
 use std::process::{Child, Command};
 
+#[cfg(unix)]
+pub mod idle;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleControlEvent {
     /// Windows CTRL_C_EVENT。

@@ -142,6 +142,7 @@
     "SessionPublic": {
       "type": "object",
       "x-order-stale-suffix": ["stale", "stale_reason"],
+      "x-order-windows-usb-suffix": ["usb"],
       "x-order-note": "x-order 保留正常列與 Python 基線順序；Rust session.list 未回應列在最後追加 x-order-stale-suffix，未知的可空欄位為 null。",
       "dependentRequired": {
         "stale": ["stale_reason"],
@@ -216,6 +217,38 @@
         },
         "act_no": {
           "type": "integer"
+        },
+        "usb": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "vid_pid",
+            "instance",
+            "serial",
+            "location"
+          ],
+          "properties": {
+            "vid_pid": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{4}:[0-9a-fA-F]{4}$"
+            },
+            "instance": {
+              "type": "string"
+            },
+            "serial": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "location": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "x-note": "SC-41，僅 Rust Windows 的 USB 識別可用時，session.list 在正常或 stale 列最後附帶；非 Windows 或未知時省略。"
         },
         "device_by_id": {
           "type": [

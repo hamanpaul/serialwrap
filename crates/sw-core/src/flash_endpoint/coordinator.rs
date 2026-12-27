@@ -261,6 +261,10 @@ struct TestHooks {
     events: Mutex<std::collections::VecDeque<FlashEventRecord>>,
     run_registered: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     opens_completed: AtomicU64,
+    #[cfg(test)]
+    holder_join: Mutex<Option<Box<dyn FnOnce(JoinHandle<()>) -> bool + Send>>>,
+    #[cfg(test)]
+    holder_spawn_fail: AtomicBool,
 }
 
 #[derive(Default)]
@@ -567,10 +571,18 @@ impl FlashCoordinator {
             let clock = self.clock.clone();
             let watch_run = run.clone();
             let slave_path = io.slave_path.clone();
-            match std::thread::Builder::new()
+            let spawn_holder = || std::thread::Builder::new()
                 .name("serialwrap-ttyMCU-holder".into())
-                .spawn(move || watch_flasher_disconnect(&*excl, &slave_path, &watch_run, &*clock, HOLDER_POLL, HOLDER_MAX))
-            {
+                .spawn(move || watch_flasher_disconnect(&*excl, &slave_path, &watch_run, &*clock, HOLDER_POLL, HOLDER_MAX));
+            #[cfg(all(test, feature = "test-fakes"))]
+            let spawned = if self.test.holder_spawn_fail.load(Ordering::SeqCst) {
+                Err(std::io::Error::other("holder 測試啟動失敗"))
+            } else {
+                spawn_holder()
+            };
+            #[cfg(not(all(test, feature = "test-fakes")))]
+            let spawned = spawn_holder();
+            match spawned {
                 Ok(h) => Some(h),
                 Err(e) => {
                     self.mgr.warn(format!("serialwrap: /dev/ttyMCU holder watch thread 啟動失敗（com={com}）：{e}"));
@@ -601,7 +613,14 @@ impl FlashCoordinator {
         self.phase.store(PHASE_FINALLY, Ordering::SeqCst);
         run.cancel();
         if let Some(h) = holder {
-            if !join_within(h, HOLDER_JOIN) {
+            #[cfg(all(test, feature = "test-fakes"))]
+            let joined = match lock(&self.test.holder_join).take() {
+                Some(join) => join(h),
+                None => join_within(h, HOLDER_JOIN),
+            };
+            #[cfg(not(all(test, feature = "test-fakes")))]
+            let joined = join_within(h, HOLDER_JOIN);
+            if !joined {
                 self.mgr.warn(format!(
                     "serialwrap: /dev/ttyMCU holder watch thread 未在 {:.1}s 內結束（com={com}）",
                     HOLDER_JOIN.as_secs_f64()
@@ -864,3 +883,7 @@ enum Matched {
     Rejected,
     Unknown,
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "../../tests/coverage/flash_coordinator.rs"]
+mod coverage_tests;

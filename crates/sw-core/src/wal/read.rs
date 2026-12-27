@@ -2592,3 +2592,7 @@ pub(super) fn available_with(
     }
     first_visible(file, len, block)
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "../../tests/coverage/wal_read.rs"]
+mod coverage_tests;

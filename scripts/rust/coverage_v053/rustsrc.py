@@ -53,6 +53,11 @@ _OPEN = {"(": ")", "[": "]", "{": "}"}
 _CLOSE = {")", "]", "}"}
 
 
+def source_sha256(raw: bytes) -> str:
+    """原始碼內容雜湊，換行一律視為 LF：Windows checkout 可能是 CRLF，行號與內容都相同，不得判成不同的檔。"""
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+
+
 @dataclass
 class Tokens:
     kind: list[str] = field(default_factory=list)
@@ -648,7 +653,7 @@ def scan_text(rel: str, src: str, raw: bytes | None = None) -> FileScan:
     fs = FileScan(
         rel=rel,
         n_lines=len(lines) - (1 if lines and lines[-1] == "" else 0),
-        sha256=hashlib.sha256(raw if raw is not None else src.encode("utf-8")).hexdigest(),
+        sha256=source_sha256(raw if raw is not None else src.encode("utf-8")),
         lines=lines,
     )
     fs.errors.extend(f"{rel}: {e}" for e in toks.errors)

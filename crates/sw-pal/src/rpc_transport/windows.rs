@@ -9,6 +9,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 impl RpcServerStream for std::net::TcpStream {
+    // 自訂 listener 可能交回阻塞 stream，且 clone 讀者可取走 poll 回報的資料。
+    // 繼承 trait 的 100 ms 相容路徑；原生 WinRpcServerStream 仍以非阻塞 socket 等事件。
     fn shutdown_read(&mut self) -> PalResult<()> {
         self.shutdown(std::net::Shutdown::Read)
             .map_err(map_std_io_error)
@@ -388,5 +390,46 @@ mod review_regression_tests {
             ensure_before_deadline(Some(deadline)).unwrap_err().kind,
             PalErrorKind::TimedOut
         );
+    }
+}
+
+#[cfg(test)]
+mod compatibility_read_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    /// R2／R4：合法的 clone 讀者取走資料後，裸阻塞 stream 仍受 100 ms 相容期限保護。
+    /// 本輪只交叉編譯；Windows 原生執行維持 BLOCKED-OWNER。
+    #[test]
+    fn r2_r4_cloned_reader_cannot_leave_raw_stream_in_unbounded_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut competing = stream.try_clone().unwrap();
+        competing.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        peer.write_all(b"x").unwrap();
+        let (drained, ready) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            competing.read_exact(&mut [0; 1]).unwrap();
+            drained.send(()).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(30)).unwrap();
+        stream.set_read_timeout(None).unwrap();
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let wake = super::super::RpcWake::new().unwrap();
+            let result = stream.read_with_wake(&mut [0; 1], &wake);
+            done.send((result, stream.read_timeout().unwrap())).unwrap();
+        });
+        let result = finished.recv_timeout(Duration::from_secs(30));
+        // 即使紅燈也用此測試自己的 peer 解除等待，避免留下 thread。
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+        worker.join().unwrap();
+        reader.join().unwrap();
+        let (result, timeout) = result.expect("裸 stream 不得進入無期限等待");
+        assert!(matches!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut));
+        assert_eq!(timeout, Some(Duration::from_millis(100)));
     }
 }

@@ -318,7 +318,7 @@ fn install_login_reply(rig: &ServiceRig) {
 fn replug(rig: &ServiceRig) {
     rig.mgr.update_devices(&[(
         BY_ID_A.into(),
-        DeviceInfo { by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new() },
+        DeviceInfo { usb: None, by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: Vec::new() },
     )]);
 }
 

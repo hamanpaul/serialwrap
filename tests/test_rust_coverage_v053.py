@@ -85,7 +85,8 @@ def _ln(text: str, needle: str, nth: int = 1) -> int:
 
 
 def _sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    # 與量測工具同一套規則：換行視為 LF（Windows 上 write_text 會寫成 CRLF）。
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def _line_hash(text: str) -> str:
@@ -741,6 +742,17 @@ def test_k2_commit_mismatch_is_insufficient(tmp_path, capsys):
     assert code == 3, out
     assert "commit 不同" in out
     assert "達標" not in out
+
+
+def test_k2_line_endings_do_not_count_as_a_source_change(tmp_path):
+    """Windows checkout 的 CRLF 與 Linux 的 LF 是同一份原始碼；內容真的不同仍要抓到。"""
+    digest = _sub("rustsrc").source_sha256
+    assert digest(b"fn a() {}\r\nfn b() {}\r\n") == digest(b"fn a() {}\nfn b() {}\n")
+    assert digest(b"fn a() {}\n") != digest(b"fn a() { }\n")
+    source = tmp_path / "crates" / "sw-x" / "src" / "lib.rs"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"pub fn f() {\r\n}\r\n")
+    assert _sub("runner")._sources(tmp_path, ("sw-x",)) == {"crates/sw-x/src/lib.rs": digest(b"pub fn f() {\n}\n")}
 
 
 def test_k2_source_changed_after_measurement_is_insufficient(tmp_path, capsys):
@@ -1557,15 +1569,16 @@ def test_k6_merge_shards_sums_counts_and_rejects_missing_or_incomplete_shards(tm
 
 
 def test_k4_registered_thresholds_file_is_valid_and_covers_the_five_crates():
-    """起始門檻檔必須能被 gate 載入：linux 基準登記五個 crate 的淨未覆蓋數（非負整數）；不登記未量到的 union 基準。"""
+    """起始門檻檔必須能被 gate 載入：linux 與 union（兩平台合計）基準都登記五個 crate 的淨未覆蓋數（非負整數）。"""
     judge = _sub("judge")
     path = PKG_DIR / "data" / "thresholds.json"
     assert path.is_file(), "缺 scripts/rust/coverage_v053/data/thresholds.json（起始門檻）"
     table, errors = judge._load_thresholds(path)
     assert not errors, errors
-    assert table is not None and set(table["linux"]) == {"sw-proto", "sw-pal", "sw-cli", "sw-daemon", "sw-core"}
-    assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in table["linux"].values())
-    assert "union" not in table, "兩平台都量到之前不得登記 union 基準（新基準鍵視為首次登記）"
+    assert table is not None and set(table) == {"linux", "union"}
+    for basis in ("linux", "union"):
+        assert set(table[basis]) == {"sw-proto", "sw-pal", "sw-cli", "sw-daemon", "sw-core"}
+        assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in table[basis].values())
 
 
 # --------------------------------------------------------------------------------------
@@ -2176,10 +2189,10 @@ def _fake_toolchain(monkeypatch, runner, *, selfcheck_ok: bool, export_text: str
 
     calls: list[list[str]] = []
     monkeypatch.setattr(
-        runner, "llvm_tools", lambda rustc="rustc": (Path("/llvm/llvm-profdata"), Path("/llvm/llvm-cov"), "x86_64-pc-windows-msvc")
+        runner, "llvm_tools", lambda rustc="rustc", **kw: (Path("/llvm/llvm-profdata"), Path("/llvm/llvm-cov"), "x86_64-pc-windows-msvc")
     )
     monkeypatch.setattr(runner, "_git", lambda root, *a: f"{COMMIT}\n" if a[0] == "rev-parse" else "")
-    monkeypatch.setattr(runner, "selfcheck", lambda work, platform="linux": (selfcheck_ok, "假自檢"))
+    monkeypatch.setattr(runner, "selfcheck", lambda work, platform="linux", **kw: (selfcheck_ok, "假自檢"))
     monkeypatch.setattr(runner, "collect_profraw", lambda pool, stray_roots=None: runner.PoolReport([Path(pool) / "a.profraw"], [], [], []))
 
     def fake_run(cmd, **kw):
@@ -2188,6 +2201,7 @@ def _fake_toolchain(monkeypatch, runner, *, selfcheck_ok: bool, export_text: str
         return subprocess.CompletedProcess(cmd, 0, stdout, "")
 
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner, "build_with_timeout", lambda cmd, **kw: fake_run(cmd, **kw).returncode)
     return calls
 
 
@@ -2500,3 +2514,173 @@ def test_k6_run_removes_its_private_temp_dir_when_a_step_raises(tmp_path, monkey
         _run_cli_in(tmp_path, "windows")
     assert made and made[0].parent == system_tmp
     assert not made[0].exists()
+
+
+def test_v1_completed_binary_is_durable_before_the_next_binary(tmp_path, monkeypatch):
+    """取消下一支程式時，上一支結果與失敗 manifest 已在磁碟，不等整批結束。"""
+    _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    bins = [runner.TestBinary(C1, n, tmp_path / n) for n in ("first", "second")]
+    monkeypatch.setattr(runner, "plan_binaries", lambda lines: runner.Plan(tests=bins))
+    out = tmp_path / "out"
+
+    def execute(b, env, logs, **kw):
+        meta = json.loads((out / "meta.json").read_text())
+        assert meta["run_ok"] is False
+        if b.name == "second":
+            assert "first\ttests\t0" in (out / "run.tsv").read_text()
+            raise KeyboardInterrupt("模擬取消")
+        log = logs / "first.log"
+        log.write_text("test result: ok. 1 passed; 0 failed\n")
+        return runner.BinaryResult(b.name, 0, 1.0, 1, 0, log, "tests", b.crate)
+
+    monkeypatch.setattr(runner, "run_binary", execute)
+    with pytest.raises(KeyboardInterrupt):
+        _run_cli_in(tmp_path, "windows")
+    assert "first\ttests\t0" in (out / "run.tsv").read_text()
+    assert json.loads((out / "meta.json").read_text())["run_ok"] is False
+
+
+def test_v1_budget_stops_before_next_binary_and_keeps_failure(tmp_path, monkeypatch):
+    """預算耗盡停止派發，不能把未執行的程式算成成功。"""
+    _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    bins = [runner.TestBinary(C1, n, tmp_path / n) for n in ("first", "second")]
+    monkeypatch.setattr(runner, "plan_binaries", lambda lines: runner.Plan(tests=bins))
+    now = [0.0]
+    monkeypatch.setattr(runner.time, "monotonic", lambda: now[0])
+    seen = []
+
+    def execute(b, env, logs, **kw):
+        seen.append(b.name)
+        assert 0 < kw["timeout"] <= 10
+        now[0] = 11.0
+        return runner.BinaryResult(b.name, 101, 11.0, 0, 1, logs / "first.log", "tests", b.crate)
+
+    monkeypatch.setattr(runner, "run_binary", execute)
+    meta = _run_cli_in(tmp_path, "windows", "--max-seconds", "10")
+    assert seen == ["first"]
+    assert meta["run_ok"] is False
+    assert meta["budget_exhausted"] is True
+    assert meta["failed_binaries"] and "rc=101" in meta["failed_binaries"][0]
+    assert meta["unrun_binaries"] == [runner.binary_id(bins[1])]
+
+
+def test_v1_build_budget_retains_incomplete_records(tmp_path, monkeypatch):
+    """預算亦涵蓋建置，不能只限制每支測試程式。"""
+    _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+
+    def build(*args, **kw):
+        assert 0 < kw["timeout"] <= 10
+        raise runner.subprocess.TimeoutExpired("cargo", kw["timeout"])
+
+    monkeypatch.setattr(runner, "build_with_timeout", build)
+    meta = _run_cli_in(tmp_path, "windows", "--max-seconds", "10")
+    assert meta["run_ok"] is False
+    assert meta["budget_exhausted"] is True
+    assert (tmp_path / "out" / "run.tsv").read_text() == ""
+    assert (tmp_path / "out" / "logs").is_dir()
+
+
+def test_v2_observed_plan_is_complete_balanced_and_order_independent():
+    runner = _sub("runner")
+    data = runner.WINDOWS_DURATIONS
+    bins = [runner.TestBinary(crate, name, Path(name), kind=kind)
+            for crate, kind, name in (ident.split("::") for ident in data["binaries"])]
+    parts = [runner.select_shard_binaries(bins, index, 4) for index in range(1, 5)]
+    ids = [runner.binary_id(b) for part in parts for b in part]
+    assert len(ids) == len(set(ids)) == len(bins)
+    assert set(ids) == set(data["binaries"])
+    for index, part in enumerate(parts, 1):
+        assert sum(runner.SHARD_WEIGHTS[(b.crate, b.kind, b.name)] for b in part) + data["build_seconds"] <= 3600
+        assert part == runner.select_shard_binaries(list(reversed(bins)), index, 4)
+    assert data["binaries"]["sw-core::test::i363_quiet_starvation"]["seconds"] >= 900
+    assert data["binaries"]["sw-core::test::v053_convergence"]["seconds"] >= 900
+
+
+@pytest.mark.parametrize("skip,ok", [([], True), (["sw-b"], True), (["sw-typo"], False)])
+def test_run_skips_only_execution_of_named_crates(tmp_path, monkeypatch, capsys, skip, ok):
+    """略過的 crate 仍照常建置；名稱打錯要失敗，不得悄悄少跑。"""
+    runner = _sub("runner")
+    calls = _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    # 只看選了誰，不看結果：用兩個平台都能啟動的 Python 當測試執行檔（不認得測試參數，立即結束）。
+    tests = [runner.TestBinary(c, "t", Path(sys.executable), kind="test") for c in ("sw-a", "sw-b")]
+    monkeypatch.setattr(runner, "plan_binaries", lambda lines: runner.Plan(tests=tests, bins=[]))
+    _write(tmp_path, f"crates/{C1}/src/lib.rs", "pub fn f() {\n}\n")
+    meta = _run_cli_in(tmp_path, "windows", "--shard", "1/1", *[x for c in skip for x in ("--skip-tests-of", c)])
+    build = next(c for c in calls if c[:2] == ["cargo", "test"])
+    assert "--workspace" in build and "-p" not in build
+    if ok:
+        assert meta["skipped_test_crates"] == skip
+        assert meta["shard"]["all_binaries"] == [f"{c}::test::t" for c in ("sw-a", "sw-b") if c not in skip]
+    else:
+        assert meta["run_ok"] is False and "sw-typo" in str(meta["problems"])
+
+
+def test_v2_observed_plan_includes_every_integration_test_source():
+    """接續分支新增測試程式時，不能只驗證舊清單自身完整。"""
+    root = Path(__file__).resolve().parents[1]
+    required = {
+        f"{crate.name}::test::{source.stem}"
+        for crate in (root / "crates").glob("sw-*")
+        for source in (crate / "tests").glob("*.rs")
+    }
+    assert required <= set(_sub("runner").WINDOWS_DURATIONS["binaries"])
+
+
+def test_v1_workflow_preserves_records_after_cancel_or_prerequisite_failure():
+    for name in ("coverage-linux", "coverage-windows"):
+        job = _workflow()["jobs"][name]
+        steps = job["steps"]
+        upload = next(i for i, s in enumerate(steps) if "upload-artifact" in str(s.get("uses", "")))
+        fallback = steps[upload - 1]
+        assert "always()" in str(fallback["if"])
+        assert all(part in fallback["run"] for part in ("run.tsv", "meta.json", '"logs"', '"run_ok": False'))
+        assert "--max-seconds 4200" in "\n".join(s.get("run", "") for s in steps)
+        assert job["timeout-minutes"] * 60 > 4200 + 600
+        assert all(part in steps[upload]["with"]["path"] for part in ("run.tsv", "meta.json", "/logs"))
+
+
+def test_v1_job_deadline_deducts_25_minute_prerequisites(tmp_path, monkeypatch):
+    """共同期限從 job 第一個步驟起算，前置 25 分鐘須扣掉。"""
+    _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
+    monkeypatch.setattr(runner.time, "time", lambda: 1500.0)
+    monkeypatch.setattr(runner.time, "monotonic", lambda: 100.0)
+
+    def build(*args, **kw):
+        assert kw["timeout"] == 2700
+        raise runner.subprocess.TimeoutExpired("cargo", kw["timeout"])
+
+    monkeypatch.setattr(runner, "build_with_timeout", build)
+    meta = _run_cli_in(tmp_path, "windows", "--max-seconds", "4200", "--deadline-epoch", "4200")
+    assert meta["run_ok"] is False
+    assert meta["budget_exhausted"] is True
+    assert (tmp_path / "out" / "run.tsv").exists()
+
+
+def test_v1_windows_deadline_precedes_checkout_and_bounds_prerequisites():
+    steps = _workflow()["jobs"]["coverage-windows"]["steps"]
+    assert "SW_COVERAGE_DEADLINE_EPOCH" in steps[0]["run"]
+    assert "AddSeconds(4200)" in steps[0]["run"]
+    assert all(s.get("timeout-minutes", 0) > 0 for s in steps[1:5])
+    run = next(s["run"] for s in steps if "coverage_v053 run" in s.get("run", ""))
+    assert "--deadline-epoch" in run and "$env:SW_COVERAGE_DEADLINE_EPOCH" in run
+
+
+def test_v1_expired_job_deadline_keeps_records_without_starting_tools(tmp_path, monkeypatch):
+    """前置已用盡預算時，仍保留未完成紀錄且不再啟動工具。"""
+    _fake_system_tmp(tmp_path, monkeypatch)
+    runner = _sub("runner")
+    monkeypatch.setattr(runner.time, "time", lambda: 5000.0)
+    monkeypatch.setattr(runner, "llvm_tools", lambda **kw: pytest.fail("已過共同截止時刻"))
+    meta = _run_cli_in(tmp_path, "windows", "--deadline-epoch", "4200")
+    assert meta["run_ok"] is False
+    assert meta["budget_exhausted"] is True
+    assert (tmp_path / "out" / "run.tsv").exists()
+    assert (tmp_path / "out" / "logs").is_dir()
