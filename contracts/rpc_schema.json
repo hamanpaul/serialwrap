@@ -9216,5 +9216,19 @@
       "ws_frame_bytes": 32768
     },
     "no_replay": "daemon 連線失敗不重連；submit 回覆不明回 SHARE_OUTCOME_UNKNOWN，永不重送"
+  },
+  "x-rust-share-client": {
+    "binary": "serialwrap-share-client",
+    "local_transport": "本使用者專屬 Unix socket，NDJSON envelope；id 在本機保留，不送入 share wire。",
+    "forward": "只經既有 share wire 的 session.list、command.submit、command.get；無本機 daemon fallback。",
+    "local_control": [
+      "_share.status",
+      "_share.close"
+    ],
+    "control_scope": "僅 owner-only 本機 socket，絕不傳到分享閘道或 Python daemon；不新增產品 daemon RPC。",
+    "errors": [
+      "SHARE_TUNNEL_UNREACHABLE",
+      "SHARE_ENDED"
+    ]
   }
 }

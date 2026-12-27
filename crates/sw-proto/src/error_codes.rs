@@ -171,12 +171,16 @@ pub enum ErrorCode {
     ShareDaemonDown,
     /// 私有分享目標命中排除條件，或無法完整驗證限制；初掃前拒絕啟動
     ShareDeviceExcluded,
+    /// 僅在內層已認證回覆明確通知結束時使用；傳輸中斷不能推論分享已停止
+    ShareEnded,
     /// 分享方法、欄位、selector、ticket 或能力不允許；沒有 profile 或未 READY 時零 submit
     ShareForbidden,
     /// 未認證、邀請無效或過期、重放、世代撤銷；未認證者一律相同回覆
     ShareInviteInvalid,
     /// submit 可能已抵達私有 daemon，但未取得可確認結果；不可自動重送
     ShareOutcomeUnknown,
+    /// 無法取得代理或已認證分享的傳輸；沒有遠端停止證據，不會改連本機 daemon
+    ShareTunnelUnreachable,
     /// 連線失敗（connect 或 send／recv 的 OS 錯誤，或平台不支援 AF_UNIX）
     SocketError,
     /// socket 路徑存在但 connect 失敗（非 ENOENT 與 ECONNREFUSED），非 JSON 回應，以 stderr 行與 exit 2 表示
@@ -848,6 +852,13 @@ impl ErrorCode {
             status: Status::Implemented,
         },
         ErrorMeta {
+            code: "SHARE_ENDED",
+            interfaces: &[Interface::Proc],
+            retryable: Retryable::Conditional,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
             code: "SHARE_FORBIDDEN",
             interfaces: &[Interface::Proc],
             retryable: Retryable::Conditional,
@@ -863,6 +874,13 @@ impl ErrorCode {
         },
         ErrorMeta {
             code: "SHARE_OUTCOME_UNKNOWN",
+            interfaces: &[Interface::Proc],
+            retryable: Retryable::Conditional,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
+            code: "SHARE_TUNNEL_UNREACHABLE",
             interfaces: &[Interface::Proc],
             retryable: Retryable::Conditional,
             reachable: true,
@@ -1151,9 +1169,11 @@ impl ErrorCode {
             ErrorCode::SessionRecovering => "SESSION_RECOVERING",
             ErrorCode::ShareDaemonDown => "SHARE_DAEMON_DOWN",
             ErrorCode::ShareDeviceExcluded => "SHARE_DEVICE_EXCLUDED",
+            ErrorCode::ShareEnded => "SHARE_ENDED",
             ErrorCode::ShareForbidden => "SHARE_FORBIDDEN",
             ErrorCode::ShareInviteInvalid => "SHARE_INVITE_INVALID",
             ErrorCode::ShareOutcomeUnknown => "SHARE_OUTCOME_UNKNOWN",
+            ErrorCode::ShareTunnelUnreachable => "SHARE_TUNNEL_UNREACHABLE",
             ErrorCode::SocketError => "SOCKET_ERROR",
             ErrorCode::SocketUnavailable => "SOCKET_UNAVAILABLE",
             ErrorCode::SourceReserved => "SOURCE_RESERVED",
@@ -1270,9 +1290,11 @@ impl ErrorCode {
             "SESSION_RECOVERING" => Some(ErrorCode::SessionRecovering),
             "SHARE_DAEMON_DOWN" => Some(ErrorCode::ShareDaemonDown),
             "SHARE_DEVICE_EXCLUDED" => Some(ErrorCode::ShareDeviceExcluded),
+            "SHARE_ENDED" => Some(ErrorCode::ShareEnded),
             "SHARE_FORBIDDEN" => Some(ErrorCode::ShareForbidden),
             "SHARE_INVITE_INVALID" => Some(ErrorCode::ShareInviteInvalid),
             "SHARE_OUTCOME_UNKNOWN" => Some(ErrorCode::ShareOutcomeUnknown),
+            "SHARE_TUNNEL_UNREACHABLE" => Some(ErrorCode::ShareTunnelUnreachable),
             "SOCKET_ERROR" => Some(ErrorCode::SocketError),
             "SOCKET_UNAVAILABLE" => Some(ErrorCode::SocketUnavailable),
             "SOURCE_RESERVED" => Some(ErrorCode::SourceReserved),

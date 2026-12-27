@@ -8,6 +8,7 @@ pub mod argparse;
 pub mod argv;
 pub mod assets;
 pub mod bench_state;
+mod share_client;
 pub mod cli_spec;
 pub mod cli_trace;
 pub mod client;
@@ -160,6 +161,10 @@ pub fn run(
     }
 
     let tail: &[OsString] = argv.get(1..).unwrap_or(&[]);
+    // Rust 專用擴充，保留既有 argparse 必填 code 與 help 的逐位元組契約。
+    if tail == [OsString::from("connect"), OsString::from("--code-stdin")] {
+        return share_client::stdin_connect(&mut ctx);
+    }
     // 環境變數鉤子只在 test-fakes 建置讀取。凍結 selector 的整合測試改走行程內 override，
     // 正式 release binary 兩者皆不作用，且不含 SERIALWRAP_TEST_ 字串。
     let injected = injected_delegate_group(&ctx);

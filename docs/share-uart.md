@@ -1,12 +1,13 @@
 # 單一 UART 分享（issue 414）
 
-S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**尚未提供可供使用者操作的 `serialwrap share`／`connect` 功能**。
+S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**WSL／Linux 已提供 `connect` 連線端；分享端入口尚未整合，整體功能未達發布門檻**。
 
 | 範圍 | 狀態與界線 |
 |---|---|
 | W2：S1～S5 | 已實作 daemon 啟動限制、共用開埠守衛、排除規則、私有路徑、忙碌退避及 endpoint pipe；Rust 替身可驗證，原生 Windows／實機證據待補。 |
 | W3：S7～S9、S12、S14 | 獨立 `serialwrap-share` helper 已實作內層 TLS 1.3、一次性 probe／invite、續連替換、撤權與嚴格方法投影；本機假 provider／daemon 可驗證。 |
-| W1、W4 | 原生可行性與 WSL bench 尚未整合；W3 wire 已登記，但仍無使用者分享入口。 |
+| W1 | 原生可行性尚未完成。 |
+| W4 | WSL／Linux 臨時 bench 已接入獨立 helper：私有 pipe、owner-only Unix socket、benches、close、resume 與 submit 不重送。W3 尚無 authenticated ended 通知，故不能由斷線推論已結束。 |
 | W5、W6 | supervisor、限使用者 ACL、Job Object、固定 Telnet URL、bootstrap 與補清尚未實作。W2 要求呼叫者先建好私有根，拒絕其中的符號連結、reparse point 與檔案硬連結；ACL 與程序樹隔離仍由 W5／W6 提供。 |
 | W7：S6～S17 與發布門檻 | 尚未完成。其他 COM 零開埠、撤權後零派送、合法命令及本機 console 同步可見三者須同時有證據，才能宣告 issue 414 完成。 |
 
@@ -17,6 +18,24 @@ W2 的私有啟動介面為 `serialwrapd --share-device COM5 --share-root <既�
 daemon 自己持有 `127.0.0.1:0` 的 listener，綁定成功後僅透過私有 pipe 寫一行 `{"endpoint":"tcp://127.0.0.1:<實際非零埠>","generation":"<世代>"}`，再關閉該 pipe；不先探測空埠。每次開埠前重新比對同一個不可變 COM 與排除規則。已觀察到的裝置消失、USB 身分改變或排除查核失敗時撤銷這個 daemon 並停止，不把相同 COM 名稱的新裝置當成舊分享。忙碌退避從 100 ms 倍增到上限 2 秒，取消即停止；持有者未有可證關係時顯示「持有者未知」。
 
 Z3 要求 TLS／WebSocket 僅連入獨立 helper，兩支主執行檔體積增加合計不得超過 60 KB；TLS／WebSocket 相依只在 `sw-share` crate；主 CLI 與 daemon 不依賴 helper。Z4 要求測試只用本機假 provider，不出網、不啟動真正 cloudflared。契約的行為變更／覆蓋矩陣與 acceptance 凍結鎖留待整合階段統一登記，本輪不改動。
+
+## WSL／Linux 連線端（W4）
+
+同 bundle 的 `serialwrap-share-client` 必須與 `serialwrap` 放在同一目錄。以 `serialwrap connect 'sw1:…'` 領取；避免 shell history 與 argv 留碼時，執行 `serialwrap connect --code-stdin`，輸入一行碼（TTY 關閉回顯）。成功 JSON 含 `code`（`share-` 臨時代號）及 `com`。
+
+```bash
+serialwrap --bench share-<代號> session list
+serialwrap --bench share-<代號> cmd submit --selector COM20 --source agent:diag --cmd 'uname -a'
+serialwrap --bench share-<代號> cmd status --cmd-id <命令ID>
+serialwrap benches
+serialwrap connect share-<代號> --close
+```
+
+`benches` 的臨時列有 `temporary:true`、`alive` 與 `state`。`connected` 表示最近一次認證／健康查詢成功；`unreachable` 是傳輸失敗，`revoked` 是經認證收到續連拒絕，`daemon_down` 須由閘道提供子 daemon 退出證據，`ended` 須有已認證結束通知。現有 W3 只關閉撤權 stream，沒有 `ended` 通知；失聯不能當成已停止。`authorization_expired` 是本機代理已達八小時上限。
+
+重複 connect 同一分享回同代號；續連秘密只留在原 helper 記憶體，程序崩潰後不能恢復該秘密。短暫斷線只重建傳輸及認證，1、2、4 秒倍增至 30 秒並加抖動；可能已送達的 submit 回 `SHARE_OUTCOME_UNKNOWN`，請勿自動重送。代號失效時不會連到本機 daemon。`--close` 拆除本機代理及仍屬於它的 endpoint 記憶；分享端授權仍由 owner 停止。崩潰補清須取得本次 lifetime lease，不能靠 PID 猜測。
+
+固定 bench 仍使用原本的 SSH 流程與輸出。Python 0.4.x 與 `contracts/cli_help/` golden 不新增這些 Rust 擴充。
 
 ## 1. 結論與範圍切分
 
@@ -250,4 +269,4 @@ wire 定義在 `contracts/share_wire.schema.json`；request／reply 使用 TLS �
 
 控制 pipe 的 `{"op":"revoke"}`、EOF、解碼或傳輸錯誤都會先撤權並關閉通道；revoke 成功回覆只表示 helper 已撤權，不代表 W2 daemon 已退出。撤權與每次派送共用同一鎖；READY 查詢回覆後、submit 派送前重驗八小時期限。成功認證後解除握手用的五秒讀取逾時，閒置中的舊通道仍由撤權、resume 或期限到達時的 socket shutdown 中止；已派送的板端副作用不能撤回。helper 不寫日誌、WAL、狀態檔或子程序 argv；秘密只在記憶體、主動交付碼與私有控制 pipe 出現；閘道同時攔截原始秘密與本代實際交付的完整 `sw1:` 碼，避免誤貼進命令後寫入 WAL。本機假 provider 同時終止外層 WSS 與 WebSocket，檢查 HTTP upgrade URI、headers 與解除 masking 後的 binary payload 均不含秘密；另以故意攜帶 sentinel 的握手驗證觀測範圍。假 daemon 的 marker 同時出現在 command.get 與本機假 console RX，僅證明 W3 轉送邊界；真實 daemon／Telnet 留待 W5。內層 TLS 由本機假 provider 轉送的測試驗證，不啟動 cloudflared、不連公網。
 
-上述證據僅涵蓋 W3 元件。W4 自動重連／bench、W5 固定 Telnet URL 與板端 marker 同步、Windows 原生 ACL／程序監管與 A1～A9 完整發布驗收仍未交付，相關實機項維持 **BLOCKED-OWNER**。
+上述證據僅涵蓋 W3 元件；W4 的 CLI／helper 與假 provider 測試見本頁連線端說明。已認證 ended 通知仍缺 W3 發送端；W5 固定 Telnet URL 與板端 marker 同步、Windows 原生 ACL／程序監管與 A1～A9 完整發布驗收仍未交付，相關實機項維持 **BLOCKED-OWNER**。

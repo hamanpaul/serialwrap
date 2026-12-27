@@ -553,9 +553,11 @@ systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 
 | `SESSION_RECOVERING` | rpc、rec／posix、windows | 是 | session 恢復中（RECOVERING），操作暫不可用 | 等待恢復完成（session get_state 不再顯示 RECOVERING）後重試 |
 | `SHARE_DAEMON_DOWN` | proc／posix、windows | 視情況 | 已認證分享的私有 daemon 無法提供狀態或命令結果 | 由分享端確認授權與連線；不自動重送 submit |
 | `SHARE_DEVICE_EXCLUDED` | proc／posix、windows | 修正參數後 | 私有分享目標命中排除條件，或無法完整驗證限制；初掃前拒絕啟動 | 檢查私有設定中的排除規則與實體 COM；不可停用排除規則來繼續分享 |
+| `SHARE_ENDED` | proc／posix | 視情況 | 僅在內層已認證回覆明確通知結束時使用；傳輸中斷不能推論分享已停止 | 檢查 benches 的證據狀態；重新取得分享或 connect <代號> --close |
 | `SHARE_FORBIDDEN` | proc／posix、windows | 視情況 | 分享方法、欄位、selector、ticket 或能力不允許；沒有 profile 或未 READY 時零 submit | 由分享端確認授權與連線；不自動重送 submit |
 | `SHARE_INVITE_INVALID` | proc／posix、windows | 視情況 | 未認證、邀請無效或過期、重放、世代撤銷；未認證者一律相同回覆 | 由分享端確認授權與連線；不自動重送 submit |
 | `SHARE_OUTCOME_UNKNOWN` | proc／posix、windows | 視情況 | submit 可能已抵達私有 daemon，但未取得可確認結果；不可自動重送 | 由分享端確認授權與連線；不自動重送 submit |
+| `SHARE_TUNNEL_UNREACHABLE` | proc／posix | 視情況 | 無法取得代理或已認證分享的傳輸；沒有遠端停止證據，不會改連本機 daemon | 檢查 benches 的證據狀態；重新取得分享或 connect <代號> --close |
 | `SOCKET_ERROR` | cli_client／posix、windows | 視情況 | 連線失敗（connect 或 send／recv 的 OS 錯誤，或平台不支援 AF_UNIX） | 僅白名單唯讀方法可由 CLI 自動重試；其他方法先以 health.ping 確認 daemon 狀態再決定 |
 | `SOCKET_UNAVAILABLE` | proc／posix | 否 | socket 路徑存在但 connect 失敗（非 ENOENT 與 ECONNREFUSED），非 JSON 回應，以 stderr 行與 exit 2 表示 | 檢查 socket 路徑的權限與殘留檔案後重試 |
 | `SOURCE_RESERVED` | rpc、cli_local／posix、windows | 修正參數後 | 外部來源或 owner 使用 daemon 內部保留的 system 前綴 | 自動化使用 agent:<名>；人工操作使用 human:<名>，不可使用 system 或 system:* |

@@ -629,8 +629,11 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "sw-pal",
+ "sw-proto",
  "tempfile",
  "tungstenite",
+ "webpki-roots",
  "zeroize",
 ]
 
@@ -768,6 +771,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2878ef029c47c6e8cf779119f20fcf52bde7ad42a731b2a304bc221df17571e"
+dependencies = [
+ "rustls-pki-types",
 ]
 
 [[package]]

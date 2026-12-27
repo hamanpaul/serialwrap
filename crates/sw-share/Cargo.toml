@@ -12,7 +12,14 @@ test-fakes = []
 name = "serialwrap-share"
 path = "src/main.rs"
 
+[[bin]]
+name = "serialwrap-share-client"
+path = "src/client_main.rs"
+
 [dependencies]
+sw-pal = { path = "../sw-pal" }
+sw-proto = { path = "../sw-proto" }
+webpki-roots = "=1.0.4"
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = "=1.0.149"
 rustls = { version = "=0.23.35", default-features = false, features = ["std", "ring"] }

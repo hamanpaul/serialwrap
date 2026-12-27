@@ -3503,5 +3503,35 @@
       "SHARE_DAEMON_DOWN",
       "SHARE_OUTCOME_UNKNOWN"
     ]
+  },
+  "x-rust-share-client": {
+    "binary": "serialwrap-share-client",
+    "argv": [],
+    "connect": [
+      "connect sw1:<code>",
+      "connect --code-stdin"
+    ],
+    "close": "connect <share-alias> --close",
+    "dispatch": "sw1: 與 --code-stdin 在固定 bench 查詢之前辨識；其餘 connect argparse、輸出與錯誤維持原狀。Rust 擴充不改 Python／cli_help golden。",
+    "secrets": "CLI 以私有 stdin pipe 交付；TTY 輸入關閉回顯；續連秘密只在 helper 記憶體，不寫 argv、env、state 或診斷。",
+    "bench": "share- 加 16 個隨機 hex；configured 與 remembered 都不能碰撞；0700 目錄、0600 Unix socket、peer UID 檢查。固定 bench endpoint 格式不變。",
+    "states": [
+      "connected",
+      "unreachable",
+      "revoked",
+      "ended",
+      "daemon_down",
+      "authorization_expired"
+    ],
+    "reconnect": "只重建傳輸／resume；1、2、4…30 秒加 0..250ms 抖動；submit 永不自動重送。",
+    "rollback": "記憶失敗停止本次代理並移除本次 socket；close 只清除仍指向本次 endpoint 的記憶，lease 證明已退出才補清。",
+    "errors": [
+      "SHARE_INVITE_INVALID",
+      "SHARE_TUNNEL_UNREACHABLE",
+      "SHARE_OUTCOME_UNKNOWN",
+      "SHARE_DAEMON_DOWN",
+      "SHARE_ENDED"
+    ],
+    "evidence_gap": "現有 W3 revoke 只關 stream，沒有 authenticated ended frame；不可達不推論 ended。"
   }
 }

@@ -233,6 +233,8 @@ with a `cloudflared access ssh` ProxyCommand. Step by step: [previous README](ht
 `~/.config/serialwrap/benches.yaml`, `serialwrap --bench <code> ...` addresses it,
 and `serialwrap benches` lists the codes. Details: [previous README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#bench-代號用-connect-code-取代那條長指令).
 
+On WSL/Linux, `serialwrap connect 'sw1:…'` or `serialwrap connect --code-stdin` starts a private temporary bench. Use the returned `share-…` alias with `--bench` for `session list`, `cmd submit` and `cmd status`; `benches` shows its state. `serialwrap connect <share-alias> --close` disconnects the local proxy. Network failures never fall back to the local daemon or replay a submit. The independent `serialwrap-share-client` helper must be beside the CLI. The Windows sharing entry point is still pending; see [UART sharing](docs/share-uart.md).
+
 #### Issuing and enrolling a bench (`tools/`)
 
 `tools/bench-issue.sh` issues a code on the management side and
@@ -517,6 +519,9 @@ bench 只跑 `cloudflared`；agent 端用 `serialwrap remote -L` 搭配 `cloudfl
 #### bench 代號：用 `connect <code>` 取代那條長指令
 
 `serialwrap connect <code>` 依 `~/.config/serialwrap/benches.yaml` 開啟該 bench 的隧道，`serialwrap --bench <code> ...` 以代號定址，`serialwrap benches` 列出所有代號。細節見[舊版 README](https://github.com/hamanpaul/serialwrap/blob/adeae683/README.md#bench-代號用-connect-code-取代那條長指令)。
+
+
+WSL／Linux 可用 `serialwrap connect 'sw1:…'` 或 `serialwrap connect --code-stdin` 啟動私有臨時 bench。回傳的 `share-…` 代號可搭配 `--bench` 執行 `session list`、`cmd submit`、`cmd status`；`benches` 顯示狀態。`serialwrap connect <臨時代號> --close` 中斷本機代理。網路失敗不會改連本機 daemon，也不重送 submit。獨立的 `serialwrap-share-client` helper 須放在 CLI 同目錄。Windows 分享端入口尚待整合，見[單一 UART 分享](docs/share-uart.md)。
 
 #### 發代號與入列（`tools/`）
 

@@ -1,0 +1,24 @@
+"""W4 私有代理契約；不改 Python 0.4.x 表面。"""
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_private_client_contract():
+    """新增碼僅屬 helper，普通 daemon RPC 分母不變。"""
+    cli = json.loads((ROOT / "contracts/cli_schema.json").read_text(encoding="utf-8"))["x-rust-share-client"]
+    rpc = json.loads((ROOT / "contracts/rpc_schema.json").read_text(encoding="utf-8"))
+    codes = yaml.safe_load((ROOT / "contracts/error_codes.yaml").read_text(encoding="utf-8"))["codes"]
+    assert cli["argv"] == []
+    assert cli["binary"] == rpc["x-rust-share-client"]["binary"]
+    assert set(rpc["x-rust-share-client"]["errors"]) == {"SHARE_TUNNEL_UNREACHABLE", "SHARE_ENDED"}
+    for name in rpc["x-rust-share-client"]["errors"]:
+        entry = next(row for row in codes if row["code"] == name)
+        assert entry["rust_only"] is True
+        assert entry["scope"]["methods"] == ["serialwrap-share-client"]
+        assert all(name not in method.get("errors", []) for method in rpc["x-methods"].values())

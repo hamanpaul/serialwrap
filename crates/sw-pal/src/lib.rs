@@ -34,6 +34,7 @@ pub mod rpc_transport;
 pub mod select;
 pub mod serial;
 pub mod share_device;
+pub mod share_client;
 pub mod share_pipe;
 pub mod share_root;
 pub mod service_ctl;

@@ -348,6 +348,19 @@ pub fn run_rpc(ctx: &mut CliCtx, ns: &Namespace, method: &str, params: PyValue) 
         AutostartDecision::NotApplicable => {}
     }
 
+    // 私有分享 socket 在派送後消失也不能確定遠端結果；原 client 的唯讀重試白名單不會重送 submit。
+    if resolved.source == "--bench" && ns.str("bench").is_some_and(|code|
+        crate::share_client::owns_endpoint(ctx, code, &resolved.endpoint)) {
+        if failure.is_some() || outcome.fail_stage.is_some() {
+            // 空回覆／無法解析的回覆也已越過送出邊界；FailStage 僅用於這裡的顯示，不影響重試或啟動判定。
+            let unknown = method == "command.submit" && (failure.as_ref().is_some_and(|f| f.maybe_sent)
+                || matches!(outcome.fail_stage, Some(FailStage::Send | FailStage::Recv)));
+            outcome.resp = error_resp(if unknown { ErrorCode::ShareOutcomeUnknown }
+                else { ErrorCode::ShareTunnelUnreachable }, Some(if unknown {
+                "分享命令可能已送達，結果未知；不會自動重送。"
+            } else { "分享代理不可達；未改連本機 daemon，請檢查 benches 或重新取得分享。" }));
+        }
+    }
     if trace_enabled(&level) {
         let line = format_trace_line(
             &resolved.endpoint,
