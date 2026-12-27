@@ -41,8 +41,16 @@ def probe(index, code, done):
             rc &= 0xffffffff if os.name == 'nt' else 0xff
             if rc >= 0x80000000:
                 rc -= 0x100000000
+        elif isinstance(error, KeyboardInterrupt):
+            if os.name == 'nt':
+                rc = -1073741510
+            else:
+                import signal
+                # CPython 重送 SIGINT；繼承的遮罩封鎖它時，改以 128 + SIGINT 退出。
+                blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+                rc = 130 if signal.SIGINT in blocked else -2
         else:
-            rc = (-1073741510 if os.name == 'nt' else -2) if isinstance(error, KeyboardInterrupt) else 1
+            rc = 1
     with result_lock:
         results[index] = [rc, ''.join(output), '']
         print(json.dumps(results), file=original_stdout, flush=True)

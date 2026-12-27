@@ -113,6 +113,17 @@ C8 收尾的 `health.status` 保留一次 console 持有者全掃描與一次 da
 保留原平台的退出碼（SystemExit 的 POSIX 低八位、KeyboardInterrupt 的 SIGINT，
 Windows PAL 的 signed i32），避免布林值
 或 Python 例外物件直接進入協定而改變原有診斷。
+POSIX 的 KeyboardInterrupt 另依繼承的訊號遮罩對照：SIGINT 可送達時為 -2，
+被封鎖時為 130。測試先由父程序設定遮罩再 exec 獨立直譯器，版本與 PyYAML
+各自中斷均與原有兩次探測逐項比較退出碼及 stdout，且核對另一項仍成功。
+未修版本的兩個封鎖案例均以 -2／130 差異轉紅；修正只讀取遮罩，不改動它。
+
+| 中斷情況（POSIX） | python 的 ok／detail／fix | pyyaml 的 ok／detail／fix |
+|---|---|---|
+| 版本查詢，SIGINT 未封鎖 | false／`無法執行 daemon Python runtime（rc=-2）`／重新安裝發佈組合（serialwrap setup） | 成功項原值 |
+| 版本查詢，SIGINT 封鎖 | false／`無法執行 daemon Python runtime（rc=130）`／重新安裝發佈組合（serialwrap setup） | 成功項原值 |
+| 匯入 PyYAML，SIGINT 未封鎖或封鎖 | 成功項原值 | false／未安裝／安裝 PyYAML（pipx 安裝會自動帶入） |
+
 本項未修改安裝驗證、行程身分、fsync、journal 或復原流程。
 
 ### 僅限 PyYAML 的編譯檔（YD3）
@@ -196,3 +207,8 @@ strip 後 CLI 為 3,804,040 → 3,806,208 bytes（增加 2,168 bytes），低於
 symlink）；增量恰為 CLI、編譯檔與清單三者之和。兩次相同輸入的編譯檔、
 完整內容及權限一致性由 `test_yd3_yaml_bytecode_is_unchecked_hash_and_reproducible`
 與 bundle 重組回歸覆蓋，沒有更改 `-I -B`。
+
+第二輪 SIGINT 遮罩修正後，以 release 建置並依 mkbundle 相同程序執行
+`--strip-all` 與加入 `serialwrap.debug` 的 debuglink，CLI 為 3,806,512 bytes，
+相對起點增加 2,472 bytes，仍低於 4,096-byte 上限。daemon 產品碼未變，
+不追加效能量測；前表保留第一輪候選的單輪參考值與識別。

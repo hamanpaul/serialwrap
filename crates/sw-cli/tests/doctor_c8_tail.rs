@@ -138,6 +138,10 @@ fn yd1_failure_table_preserves_ok_detail_and_fix() {
     let cases = [
         (0, r#"[[0,"3.9.0\n",""],[0,"6.0.1\n",""]]"#, "", false, "3.9.0", "需 Python ≥ 3.10", true, "6.0.1", ""),
         (0, r#"[[2,"","boom"],[0,"6.0.1\n",""]]"#, "", false, "無法執行 daemon Python runtime（rc=2）", reinstall, true, "6.0.1", ""),
+        (0, r#"[[-2,"",""],[0,"6.0.1\n",""]]"#, "", false, "無法執行 daemon Python runtime（rc=-2）", reinstall, true, "6.0.1", ""),
+        (0, r#"[[130,"",""],[0,"6.0.1\n",""]]"#, "", false, "無法執行 daemon Python runtime（rc=130）", reinstall, true, "6.0.1", ""),
+        (0, r#"[[0,"3.12.7\n",""],[-2,"",""]]"#, "", true, "3.12.7", "", false, "未安裝", "安裝 PyYAML（pipx 安裝會自動帶入）"),
+        (0, r#"[[0,"3.12.7\n",""],[130,"",""]]"#, "", true, "3.12.7", "", false, "未安裝", "安裝 PyYAML（pipx 安裝會自動帶入）"),
         (0, r#"[[0,"3.12.7\n",""],[1,"",""]]"#, "", true, "3.12.7", "", false, "未安裝", "安裝 PyYAML（pipx 安裝會自動帶入）"),
         (2, "", "", false, "無法執行 daemon Python runtime（rc=2）", reinstall, false, "未安裝", "安裝 PyYAML（pipx 安裝會自動帶入）"),
         (-1, r#"[[0,"3.12.7\n",""],null]"#, "TIMEOUT", true, "3.12.7", "", false, "無法執行 daemon Python runtime（逾時（5 s））", reinstall),
