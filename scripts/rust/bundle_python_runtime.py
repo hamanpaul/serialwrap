@@ -147,7 +147,7 @@ def assemble(py_dir: pathlib.Path, repo: pathlib.Path, version: str) -> pathlib.
     # YD3：只預編譯 yaml；固定 co_filename，不把建置目錄或時間寫入編譯檔。
     for source in sorted((site / "yaml").rglob("*.py")):
         py_compile.compile(
-            str(source), dfile=source.relative_to(py_dir).as_posix(), doraise=True,
+            str(source), dfile=source.relative_to(py_dir).as_posix(), doraise=True, optimize=0,
             invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
         )
     _copy_tree(yaml_dist, site / yaml_dist.name, "PyYAML dist-info")

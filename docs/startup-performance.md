@@ -109,6 +109,9 @@ C8 收尾的 `health.status` 保留一次 console 持有者全掃描與一次 da
 恐慌隔離及逐種失敗的三元組；`mgmt_doctor.rs` 保留既有輸出與五秒期限斷言。
 `tests/test_rust_doctor_probe.py` 直接執行原有兩段 Python 與合併腳本，對照
 版本異常、匯入失敗、缺少版本屬性、非字串／空白版本及單項卡住的結果。
+另以真實子程序對照 `SystemExit(None/True/256/257/-1)` 與 `KeyboardInterrupt`，
+保留原平台的退出碼（POSIX 低八位、Windows PAL 的 signed i32），避免布林值
+或 Python 例外物件直接進入協定而改變原有診斷。
 本項未修改安裝驗證、行程身分、fsync、journal 或復原流程。
 
 ### 僅限 PyYAML 的編譯檔（YD3）

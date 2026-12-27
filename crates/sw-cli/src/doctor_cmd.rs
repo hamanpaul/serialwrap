@@ -2313,9 +2313,9 @@ pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
     if windows && !stage2_rust_daemon(&state) {
         checks.push(guard_check("pyserial", &mut || check_module(ctx, &state, "pyserial", PYSERIAL_CODE, FIX_PYSERIAL)));
     }
-    for &(name, platforms, action) in DOCTOR_CHECKS {
+    for (index, &(name, platforms)) in DOCTOR_CHECKS.iter().enumerate() {
         if platforms & (if windows { 2 } else { 1 }) != 0 {
-            checks.push(guard_check(name, &mut || action(ctx, &state)));
+            checks.push(guard_check(name, &mut || doctor_action(ctx, &state, index)));
         }
     }
     if let Some(check) = guard_optional("console_ports", &mut || check_console_ports(ctx)) { checks.push(check); }
@@ -2332,30 +2332,44 @@ pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
     checks
 }
 
-type DoctorAction = fn(&mut CliCtx, &ManifestState) -> Check;
 // 平台位元 1＝POSIX、2＝Windows；順序逐項沿用既有清單，完成先後不參與排序。
-const DOCTOR_CHECKS: &[(&str, u8, DoctorAction)] = &[
-    ("serialwrap_on_path", 3, |c, _| check_serialwrap_on_path(c, c.p.caps.path_flavor == PalPathFlavor::Windows)),
-    ("serialwrapd_on_path", 3, |c, _| check_serialwrapd_on_path(c, c.p.caps.path_flavor == PalPathFlavor::Windows)),
-    ("other_serialwrap_installs", 3, |c, _| check_other_installs(c)),
-    ("dialout", 1, |c, _| check_dialout(c)),
-    ("serialwrap_minicom_on_path", 1, |c, _| check_on_path(c, "serialwrap-minicom", "serialwrap_minicom_on_path", FIX_MINICOM_WRAPPER)),
-    ("jq_on_path", 1, |c, _| check_on_path(c, "jq", "jq_on_path", FIX_JQ)),
-    ("minicom_on_path", 1, |c, _| check_on_path(c, "minicom", "minicom_on_path", FIX_MINICOM)),
-    ("systemd", 1, |c, _| check_systemd(c)),
-    ("supervision_mode", 3, |c, _| check_supervision_mode(c)),
-    ("single_daemon", 1, |c, _| check_single_daemon(c)),
-    ("endpoint_reachable", 1, |c, _| check_endpoint_reachable(c)),
-    ("daemon_endpoint", 2, |c, _| check_daemon_endpoint(c)),
-    ("daemon_code_current", 3, |c, s| check_daemon_code_current(c, s)),
-    ("wal_dir", 3, |c, _| check_wal_dir(c)),
-    ("wal_writable", 3, |c, _| check_wal_writable(c)),
-    ("profile_bootloader_prompts", 3, |c, _| check_profile_bootloader_prompts(c)),
-    ("profile_template_fields", 3, |c, _| check_profile_template_fields(c)),
-    ("devices", 1, |c, _| check_devices_linux(c)),
-    ("devices", 2, |c, _| check_devices_windows(c)),
-    ("wsl_systemd", 1, |c, _| check_wsl_systemd(c)),
+const DOCTOR_CHECKS: &[(&str, u8)] = &[
+    ("serialwrap_on_path", 3), ("serialwrapd_on_path", 3),
+    ("other_serialwrap_installs", 3), ("dialout", 1),
+    ("serialwrap_minicom_on_path", 1), ("jq_on_path", 1), ("minicom_on_path", 1),
+    ("systemd", 1), ("supervision_mode", 3), ("single_daemon", 1),
+    ("endpoint_reachable", 1), ("daemon_endpoint", 2), ("daemon_code_current", 3),
+    ("wal_dir", 3), ("wal_writable", 3), ("profile_bootloader_prompts", 3),
+    ("profile_template_fields", 3), ("devices", 1), ("devices", 2), ("wsl_systemd", 1),
 ];
+
+// 單一分派入口讓各項共用 unwind 邊界與清理碼，避免每個函式指標各保留一份包裝。
+#[inline(never)]
+fn doctor_action(c: &mut CliCtx, state: &ManifestState, index: usize) -> Check {
+    match index {
+        0 => check_serialwrap_on_path(c, c.p.caps.path_flavor == PalPathFlavor::Windows),
+        1 => check_serialwrapd_on_path(c, c.p.caps.path_flavor == PalPathFlavor::Windows),
+        2 => check_other_installs(c),
+        3 => check_dialout(c),
+        4 => check_on_path(c, "serialwrap-minicom", "serialwrap_minicom_on_path", FIX_MINICOM_WRAPPER),
+        5 => check_on_path(c, "jq", "jq_on_path", FIX_JQ),
+        6 => check_on_path(c, "minicom", "minicom_on_path", FIX_MINICOM),
+        7 => check_systemd(c),
+        8 => check_supervision_mode(c),
+        9 => check_single_daemon(c),
+        10 => check_endpoint_reachable(c),
+        11 => check_daemon_endpoint(c),
+        12 => check_daemon_code_current(c, state),
+        13 => check_wal_dir(c),
+        14 => check_wal_writable(c),
+        15 => check_profile_bootloader_prompts(c),
+        16 => check_profile_template_fields(c),
+        17 => check_devices_linux(c),
+        18 => check_devices_windows(c),
+        19 => check_wsl_systemd(c),
+        _ => unreachable!("固定檢查清單的索引"),
+    }
+}
 
 fn guard_optional(name: &'static str, action: &mut dyn FnMut() -> Option<Check>) -> Option<Check> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))

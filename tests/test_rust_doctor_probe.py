@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -46,7 +47,26 @@ def test_probe_exit_status_matches_legacy(exit_code):
     actual = run(prefix + PROBE)
     rows = json.loads(actual.stdout.splitlines()[-1])
     assert type(rows[0][0]) is int
-    assert rows[0][:2] == [expected.returncode, expected.stdout]
+    expected_rc = expected.returncode
+    if os.name == "nt" and expected_rc >= 2**31:
+        expected_rc -= 2**32  # 既有 Rust PAL 使用 signed i32 的 Windows 退出碼。
+    assert rows[0][:2] == [expected_rc, expected.stdout]
+    assert rows[1][:2] == [0, "6.0.1\n"]
+
+
+def test_probe_keyboard_interrupt_matches_legacy():
+    """單項 KeyboardInterrupt 不影響另一項，退出碼與原有獨立程序相同。"""
+    prefix = PREFIX + (
+        "sys.version_info=type('Version',(),{'__getitem__':"
+        "lambda *_:(_ for _ in ()).throw(KeyboardInterrupt())})()\n"
+    )
+    expected = run(prefix + VERSION)
+    actual = run(prefix + PROBE)
+    rows = json.loads(actual.stdout.splitlines()[-1])
+    expected_rc = expected.returncode
+    if os.name == "nt" and expected_rc >= 2**31:
+        expected_rc -= 2**32
+    assert rows[0][:2] == [expected_rc, expected.stdout]
     assert rows[1][:2] == [0, "6.0.1\n"]
 
 

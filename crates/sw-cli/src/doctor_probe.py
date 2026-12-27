@@ -30,8 +30,15 @@ def probe(index, code, done):
     try:
         exec(code, {})
     except BaseException as error:
-        rc = error.code if isinstance(error, SystemExit) else 1
-        rc = 0 if rc is None else rc if isinstance(rc, int) else 1
+        if isinstance(error, SystemExit):
+            rc = error.code
+            rc = 0 if rc is None else int(rc) if isinstance(rc, int) else 1
+            # 與獨立程序一致：POSIX 取低八位；Windows PAL 使用 signed i32。
+            rc &= 0xffffffff if os.name == 'nt' else 0xff
+            if rc >= 0x80000000:
+                rc -= 0x100000000
+        else:
+            rc = (-1073741510 if os.name == 'nt' else 130) if isinstance(error, KeyboardInterrupt) else 1
     with result_lock:
         results[index] = [rc, ''.join(output), '']
         print(json.dumps(results), file=original_stdout, flush=True)
