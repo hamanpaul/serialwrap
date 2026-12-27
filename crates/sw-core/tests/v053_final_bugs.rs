@@ -54,7 +54,8 @@
 //! | 同上 | shell 錯誤與 prompt | `TRANSFER_PROBE_FAILED` |
 //! | 同上 | 不再有輸出，或輸出不完整 | 探測的總期限到期回 `TRANSFER_TIMEOUT`；每段回顯不重新起算 |
 //! | 同上，命中之後、讀 RX 之前又來了一部分結果 | 其餘結果與 prompt 到齊 | 照常傳輸 |
-//! | 回顯之後的 prompt，沒有 sentinel（含不回顯、回顯被截短的目標） | — | 照舊立即回工具缺少 |
+//! | 回顯之後的 prompt，沒有 sentinel（含回顯被截短的目標） | — | 照舊立即回工具缺少 |
+//! | 只有 prompt、看不到回顯，沒有 sentinel（不回顯的目標） | 1 秒內沒有回顯 | 回工具缺少（等待的原因見 `v053_final_bugs2.rs` G2） |
 //! | 回顯之後的 prompt 與 sentinel，讀 RX 之前又來了 log 蓋住 prompt | — | 照舊採用 sentinel |
 //!
 //! F3「ConsoleHub 不存在或已結束時 `session.console-attach`」。ConsoleHub 是轉送 console 與 UART 的執行緒；沒有它，交出去的
@@ -1020,7 +1021,8 @@ fn f5_echo_paused_at_redirect_without_result_times_out() {
     }
 }
 
-/// 對照：回顯之後的 prompt 仍然證明目標沒有工具，而且立即回覆。
+/// 對照：回顯之後的 prompt 仍然證明目標沒有工具，而且立即回覆。看不到回顯時，那個 prompt 可能是前一筆命令遲到的
+/// （`v053_final_bugs2.rs` G2），所以先等 1 秒看有沒有回顯。
 #[test]
 fn f5_prompt_after_the_echo_still_means_tool_missing() {
     for way in Xfer::BOTH {
@@ -1028,27 +1030,31 @@ fn f5_prompt_after_the_echo_still_means_tool_missing() {
         let echo = format!("{first}{second}{rest}");
         let cut = &echo[..100];
         let missing = Err(way.missing());
-        for (what, segments) in [
-            ("完整回顯", vec![format!("{echo}\r\n# ")]),
+        let echo_wait = Duration::from_secs(1).as_nanos() as u64;
+        for (what, segments, elapsed) in [
+            ("完整回顯", vec![format!("{echo}\r\n# ")], 0),
             (
                 "回顯停在 `2>` 再走完",
                 vec![first.clone(), second.clone(), format!("{rest}\r\n# ")],
+                0,
             ),
             (
                 "`2>` 後折行",
                 vec![format!("{first}\n{second}{rest}\r\n"), "> ".into()],
+                0,
             ),
-            ("不回顯，prompt 是 `>`", vec!["> ".into()]),
-            ("不回顯，prompt 有前綴", vec!["root@host:/# ".into()]),
-            ("回顯被截短", vec![format!("{cut}\r\n# ")]),
+            ("不回顯，prompt 是 `>`", vec!["> ".into()], echo_wait),
+            ("不回顯，prompt 有前綴", vec!["root@host:/# ".into()], echo_wait),
+            ("回顯被截短", vec![format!("{cut}\r\n# ")], 0),
             (
                 "回顯帶 ANSI 與折行",
                 vec![format!("{first}\x1b[K \r{second}\r\n{rest}\r\n\x1b[0m> ")],
+                0,
             ),
         ] {
             let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
             let sh = assert_probe(way, what, RxScript::of(&segments), missing);
-            assert_eq!(sh.now_ns, 0, "{way:?}：{what}：不必等到期限");
+            assert_eq!(sh.now_ns, elapsed, "{way:?}：{what}：不必等到期限");
         }
     }
 }
