@@ -17,6 +17,10 @@
 #[path = "support/com_peer.rs"]
 mod com_peer;
 mod support;
+#[path = "support/handoff_cli.rs"]
+mod handoff_cli;
+#[path = "support/windows_native.rs"]
+mod windows_native;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -195,6 +199,112 @@ impl Drop for Rig {
             let _ = d.wait(Duration::from_secs(30));
         }
     }
+}
+
+/// issue 269：只使用本輪授權的 DUT pair；核心行為不以 /proc 的 holder 清單判斷。
+fn issue269_pair() -> (std::sync::MutexGuard<'static, ()>, String, String) {
+    assert!(on_windows(), "cap:windows_com 必須在 Windows 原生執行");
+    let pair = pair();
+    assert_eq!((&pair.1[..], &pair.2[..]), ("COM20", "COM21"), "本案只授權 COM20:COM21");
+    pair
+}
+
+fn assert_com_available(port: &str, available: bool) {
+    use sw_pal::traits::{DevicePath, OpenError, SerialConfig};
+    let cfg = SerialConfig::from_uart_profile(115200, 8, "N", 1, "none", false);
+    match sw_pal::native().serial.open_exclusive(&DevicePath(port.into()), &cfg) {
+        Ok(handle) => {
+            let (reader, writer, _, close) = handle.split();
+            let receipt = close.close(reader, writer);
+            assert!(receipt.closed && receipt.error.is_none(), "探測 handle 必須回收");
+            assert!(available, "daemon 持有 COM 時第二次開啟不得成功");
+        }
+        Err(OpenError::AccessDenied { .. } | OpenError::Held(_)) => {
+            assert!(!available, "daemon 退出後 COM 必須可重新獨占開啟");
+        }
+        Err(error) => panic!("COM 可用性探測發生非占用錯誤：{error:?}"),
+    }
+}
+
+#[test]
+#[ignore = "cap:windows_com"]
+fn cap_windows_com__shutdown_releases_uart_before_exit() {
+    let (_guard, a, b) = issue269_pair();
+    let _peer = ComPeer::open(&b, prpl_reactions());
+    let mut rig = Rig::start(&a, &[]);
+    rig.wait_ready();
+    assert_com_available(&a, false);
+    assert_eq!(rig.call("daemon.stop", "{}")["ok"], true);
+    let mut old = rig.daemon.take().unwrap();
+    assert_eq!(old.wait(Duration::from_secs(60)).code(), Some(0), "{}", old.stderr());
+    assert_com_available(&a, true);
+}
+
+#[test]
+#[ignore = "cap:windows_com"]
+fn cap_windows_com__handoff_then_successor_exclusive_uart() {
+    let (_guard, a, b) = issue269_pair();
+    let _peer = ComPeer::open(&b, prpl_reactions());
+    let mut rig = Rig::start(&a, &[]);
+    rig.wait_ready();
+    assert_com_available(&a, false);
+    let vars = {
+        let mut vars = rig.env.vars.clone();
+        vars.insert("SERIALWRAP_ENDPOINT".into(), format!("tcp://127.0.0.1:{}", rig.port));
+        vars.insert("SERIALWRAP_TEST_DEVICE_ALLOWLIST".into(), a.clone());
+        vars.insert("SW_TEST_PASS".into(), SECRET.into());
+        vars
+    };
+    let mut contender = DaemonProc::spawn_with(&rig.env, &vars, &[]);
+    assert!(!contender.wait(Duration::from_secs(60)).success());
+    assert!(contender.stderr().contains("DAEMON_ALREADY_RUNNING"), "{}", contender.stderr());
+    assert_com_available(&a, false);
+    let cli = handoff_cli::feature_cli_path();
+    let (_, manifest) = handoff_cli::feature_bundle(&cli);
+    let install = rig.env.root.join("install");
+    handoff_cli::seed_install_from_old_bundle(&handoff_cli::old_bundle_dir(), &install);
+    let endpoint = format!("tcp://127.0.0.1:{}", rig.port);
+    std::fs::write(rig.env.config_dir.join("config.yaml"), format!(
+        "supervision_mode: on-demand\nsocket_path: {}\n", windows_native::json(&endpoint))).unwrap();
+    let mut cli_vars = handoff_cli::isolated_cli_env(&rig.env, &endpoint, &manifest, &install);
+    cli_vars.insert("SERIALWRAP_TEST_DEVICE_ALLOWLIST".into(), a.clone());
+    // env_clear 後補回 Windows OS 及本案的隔離目錄；不讀正式監管項或使用者設定。
+    for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(key) { cli_vars.insert(key.into(), value.to_string_lossy().into_owned()); }
+    }
+    for key in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+        let path = rig.env.root.join(key);
+        std::fs::create_dir_all(&path).unwrap();
+        cli_vars.insert(key.into(), path.to_string_lossy().into_owned());
+    }
+    let old_pid = rig.daemon.as_ref().unwrap().pid();
+    let mut cleanup = windows_native::InstalledSuccessor::new(endpoint.clone(), &install);
+    let update = handoff_cli::run_cli(&cli, &cli_vars,
+        &["--socket", &endpoint, "setup", "--on-demand"], Duration::from_secs(180));
+    let report = handoff_cli::update_report(&update);
+    let chain = handoff_cli::handoff_chain(&report);
+    assert_eq!(chain.len(), 1, "產品必須回報恰一筆交接鏈：{chain:?}");
+    assert_eq!(chain[0].get("pid").and_then(PyValue::as_i64), Some(i64::from(old_pid)));
+    assert_eq!(chain[0].get("relaunched"), Some(&PyValue::Bool(false)));
+    let token = chain[0].get("token").and_then(PyValue::as_str).unwrap();
+    assert!(token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(update.status.success() && report.get("ok") == Some(&PyValue::Bool(true)),
+        "正式 update 必須成功：{update:?}");
+    let start = handoff_cli::update_step(&report, "start_and_verify");
+    let Some(PyValue::Dict(detail)) = start.get("detail") else { panic!("start_and_verify 缺 detail：{start:?}"); };
+    assert_eq!(detail.get("started"), Some(&PyValue::Bool(true)), "繼任者必須由產品啟動");
+    let mut old = rig.daemon.take().unwrap();
+    assert_eq!(old.wait(Duration::from_secs(60)).code(), Some(0), "{}", old.stderr());
+    let status = handoff_cli::run_cli(&cli, &cli_vars,
+        &["--socket", &endpoint, "daemon", "status"], Duration::from_secs(60));
+    let new_pid = handoff_cli::daemon_pid(&status).expect("產品回報繼任 PID");
+    assert_ne!(new_pid, old_pid);
+    cleanup.acquire(new_pid);
+    rig.wait_ready();
+    // Windows CreateFileW share_mode=0 是核心層互斥：舊行程已退出、新行程 READY，任何重疊開啟都會失敗。
+    assert_com_available(&a, false);
+    cleanup.stop();
+    assert_com_available(&a, true);
 }
 
 fn b64_decode(s: &str) -> Vec<u8> {

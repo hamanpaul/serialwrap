@@ -34,6 +34,31 @@ pub fn send_console_control_event(group_id: u32, event: ConsoleControlEvent) -> 
     platform::send_console_control_event(group_id, event)
 }
 
+/// CI 不需互動桌面：給測試子行程自己的 console，避免事件送到 runner。
+pub fn spawn_private_console(command: Command) -> io::Result<Child> {
+    platform::spawn_private_console(command)
+}
+
+/// 僅供一次性的 sender 子行程：離開自己的 console，再附加至測試建立的行程。
+/// 呼叫端必須持有該子行程，且不可傳入其他行程的 PID。
+pub fn attach_test_console(pid: u32) -> io::Result<()> {
+    platform::attach_test_console(pid)
+}
+
+/// 以 RST 關閉測試持有的 TCP stream，確保 server 的回應寫入失敗。
+pub fn reset_tcp_stream(stream: std::net::TcpStream) -> io::Result<()> {
+    platform::reset_tcp_stream(stream)
+}
+
+/// 測試安裝目錄內的繼任者：持有原生 handle，避免清理時 PID 被重用。
+pub struct InstalledTestProcess(platform::InstalledTestProcess);
+impl InstalledTestProcess {
+    pub fn open(pid: u32, versions: &std::path::Path) -> io::Result<Self> {
+        platform::InstalledTestProcess::open(pid, versions).map(Self)
+    }
+    pub fn exited(&self) -> bool { self.0.exited() }
+}
+
 #[cfg(windows)]
 mod platform {
     use std::io;
@@ -41,11 +66,47 @@ mod platform {
     use std::process::{Child, Command};
 
     use windows_sys::Win32::System::Console::{
-        GenerateConsoleCtrlEvent, GetConsoleProcessList, SetConsoleCtrlHandler, CTRL_BREAK_EVENT,
+        AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleProcessList, SetConsoleCtrlHandler, CTRL_BREAK_EVENT,
         CTRL_C_EVENT,
     };
 
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    pub struct InstalledTestProcess(windows_sys::Win32::Foundation::HANDLE);
+    impl InstalledTestProcess {
+        pub fn open(pid: u32, versions: &std::path::Path) -> io::Result<Self> {
+            use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_SYNCHRONIZE};
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+            if handle.is_null() { return Err(io::Error::last_os_error()); }
+            let mut path = [0u16; 32768];
+            let mut len = path.len() as u32;
+            let queried = unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) };
+            let image = std::path::PathBuf::from(String::from_utf16_lossy(&path[..len as usize]));
+            let owned = queried != 0 && image.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("serialwrapd.exe"))
+                && std::fs::canonicalize(&image).ok().zip(std::fs::canonicalize(versions).ok())
+                    .is_some_and(|(image, versions)| image.starts_with(versions));
+            if !owned {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(handle); }
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "繼任者不在本測試的 versions 目錄"));
+            }
+            Ok(Self(handle))
+        }
+        pub fn exited(&self) -> bool {
+            unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.0, 0)
+                == windows_sys::Win32::Foundation::WAIT_OBJECT_0 }
+        }
+    }
+    impl Drop for InstalledTestProcess {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+            if !self.exited() {
+                // handle 已核對本測試的安裝路徑；只終止這個物件，不以 PID 重新選取行程。
+                unsafe { TerminateProcess(self.0, 1); WaitForSingleObject(self.0, 60_000); }
+            }
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0); }
+        }
+    }
 
     pub fn has_interactive_console() -> bool {
         let mut process_ids = [0u32; 64];
@@ -65,6 +126,35 @@ mod platform {
         command.spawn()
     }
 
+    pub fn spawn_private_console(mut command: Command) -> io::Result<Child> {
+        // host 先取得私有 console，再由呼叫端以 NEW_PROCESS_GROUP 啟動真正受測的子行程。
+        command.creation_flags(0x0000_0010);
+        command.spawn()
+    }
+
+    pub fn attach_test_console(pid: u32) -> io::Result<()> {
+        if pid == 0 || pid == u32::MAX {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "測試 console PID 不可為廣播值"));
+        }
+        // 安全性：只改一次性 sender 自己的 console 關聯，目標由測試持有的 Child 提供。
+        unsafe { FreeConsole(); }
+        if unsafe { AttachConsole(pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn reset_tcp_stream(stream: std::net::TcpStream) -> io::Result<()> {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, WSAGetLastError, LINGER, SOL_SOCKET, SO_LINGER};
+        let linger = LINGER { l_onoff: 1, l_linger: 0 };
+        let rc = unsafe { setsockopt(stream.as_raw_socket() as _, SOL_SOCKET, SO_LINGER,
+            &linger as *const _ as *const u8, std::mem::size_of::<LINGER>() as i32) };
+        if rc != 0 { return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })); }
+        drop(stream);
+        Ok(())
+    }
+
     pub fn send_console_control_event(
         group_id: u32,
         event: super::ConsoleControlEvent,
@@ -81,10 +171,27 @@ mod platform {
     }
 }
 
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn installed_process_rejects_unowned_image_and_broadcast_pid() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(super::InstalledTestProcess::open(std::process::id(), root.path()).is_err());
+        assert!(super::attach_test_console(0).is_err());
+        assert!(super::attach_test_console(u32::MAX).is_err());
+    }
+}
+
 #[cfg(not(windows))]
 mod platform {
     use std::io;
     use std::process::{Child, Command};
+
+    pub struct InstalledTestProcess;
+    impl InstalledTestProcess {
+        pub fn open(_pid: u32, _versions: &std::path::Path) -> io::Result<Self> { Err(unsupported()) }
+        pub fn exited(&self) -> bool { false }
+    }
 
     pub fn has_interactive_console() -> bool {
         false
@@ -95,6 +202,30 @@ mod platform {
     }
 
     pub fn spawn_console_process_group(_command: Command) -> io::Result<Child> {
+        Err(unsupported())
+    }
+
+    pub fn spawn_private_console(_command: Command) -> io::Result<Child> {
+        Err(unsupported())
+    }
+
+    pub fn attach_test_console(_pid: u32) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    #[cfg(unix)]
+    pub fn reset_tcp_stream(stream: std::net::TcpStream) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+        let rc = unsafe { libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER,
+            &linger as *const _ as *const libc::c_void, std::mem::size_of_val(&linger) as _) };
+        if rc != 0 { return Err(io::Error::last_os_error()); }
+        drop(stream);
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub fn reset_tcp_stream(_stream: std::net::TcpStream) -> io::Result<()> {
         Err(unsupported())
     }
 
