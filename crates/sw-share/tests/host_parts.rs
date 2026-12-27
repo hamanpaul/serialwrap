@@ -429,21 +429,23 @@ fn stop_request_wakes_waiters_immediately() {
 #[cfg(all(test, unix))]
 mod links {
     use super::*;
-    use std::os::unix::fs::symlink;
+    fn link(at: PathBuf, target: &Path) {
+        sw_pal::native_client().fs.symlink_file(&at, target).unwrap();
+    }
     #[test]
     fn stop_log_disposition_is_retryable_when_a_link_leads_back_into_the_share() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path().join("work");
         let (home, root) = ended(&base);
         let own = home.work(&home.journal().unwrap().unwrap());
-        symlink(&own, temp.path().join("inside")).unwrap();
+        link(temp.path().join("inside"), &own);
         let bad = temp.path().join("inside").join("saved.log");
         assert_eq!(home.finish(&LogChoice::Keep(bad)).unwrap_err().code, "SHARE_CLEANUP_PENDING");
         assert!(!own.join("saved.log").exists());
         assert!(root.join("wal/raw.wal.ndjson").exists());
         // 連到別處的目錄仍可匯出，並回報使用者給的路徑。
         fs::create_dir(temp.path().join("logs")).unwrap();
-        symlink(temp.path().join("logs"), temp.path().join("outside")).unwrap();
+        link(temp.path().join("outside"), &temp.path().join("logs"));
         let good = temp.path().join("outside").join("saved.log");
         assert_eq!(home.finish(&LogChoice::Keep(good.clone())).unwrap()["log"], good.to_string_lossy().as_ref());
         assert_eq!(fs::read(temp.path().join("logs/saved.log")).unwrap(), RX);
