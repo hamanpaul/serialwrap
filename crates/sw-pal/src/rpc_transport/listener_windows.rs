@@ -434,3 +434,86 @@ pub(super) fn from_bound_tcp(listener: TcpListener) -> PalResult<Box<dyn RpcList
     listener.set_nonblocking(true).map_err(map_std_io_error)?;
     Ok(Box::new(WinTcpRpcListener { listeners: vec![listener] }))
 }
+
+#[cfg(test)]
+mod coverage_v053 {
+    use super::*;
+
+    fn pair() -> (WinRpcServerStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer =
+            TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(120))
+                .unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        (
+            WinRpcServerStream {
+                stream,
+                read_timeout: Some(Duration::ZERO),
+                read_shutdown: false,
+            },
+            peer,
+        )
+    }
+
+    #[test]
+    fn idle_poll_timeout_socket_errors_and_plain_errors_keep_their_results() {
+        let (server, _peer) = pair();
+        let socket = server.stream.as_raw_socket() as SOCKET;
+        assert_eq!(socket_so_error(socket), None);
+        assert_eq!(
+            socket_so_error(windows_sys::Win32::Networking::WinSock::INVALID_SOCKET),
+            None
+        );
+        assert_eq!(
+            poll_single_socket(socket, POLLRDNORM, Some(Instant::now())).unwrap(),
+            None
+        );
+        assert_eq!(poll_readable(&[socket], Duration::ZERO).unwrap(), None);
+        let error = map_std_io_error(io::Error::from_raw_os_error(10061));
+        assert_eq!(error.winerror, Some(10061));
+        assert_eq!(error.os_code, Some(10061));
+        assert!(!error.strerror.is_empty());
+        let error = map_std_io_error(io::Error::other("本測試的自訂錯誤"));
+        assert_eq!(error.kind, PalErrorKind::Io);
+        assert_eq!(error.winerror, None);
+        assert_eq!(error.py_message, "本測試的自訂錯誤");
+        let opts = ListenOptions {
+            mode: 0o600,
+            group: None,
+            ensure_dir_mode: None,
+        };
+        let error = bind(&EndpointSpec::Unix("unused.sock".into()), &opts)
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, PalErrorKind::Unsupported);
+        assert_eq!(error.py_message, "AF_UNIX is unavailable");
+    }
+
+    #[test]
+    fn nonblocking_read_deadline_data_and_eof_are_distinct() {
+        let (mut server, mut peer) = pair();
+        let mut buffer = [0; 8];
+        assert_eq!(server.read(&mut []).unwrap(), 0);
+        assert_eq!(
+            server.read(&mut buffer).unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        server
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        peer.write_all(b"data").unwrap();
+        server.read_exact(&mut buffer[..4]).unwrap();
+        assert_eq!(&buffer[..4], b"data");
+        assert!(server.wait_writable(Duration::from_secs(120)).unwrap());
+        server.write_all(b"reply").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        peer.read_exact(&mut buffer[..5]).unwrap();
+        assert_eq!(&buffer[..5], b"reply");
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(server.read(&mut buffer).unwrap(), 0);
+        server.shutdown_read().unwrap();
+        assert_eq!(server.read(&mut buffer).unwrap(), 0);
+    }
+}

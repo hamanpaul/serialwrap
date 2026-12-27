@@ -469,3 +469,54 @@ mod tests {
         assert!(matches!(result, Ok(None)));
     }
 }
+
+#[cfg(test)]
+mod coverage_v053 {
+    use super::*;
+
+    #[test]
+    fn invalid_spawn_and_native_handle_errors_keep_their_classification() {
+        let root = tempfile::tempdir().unwrap();
+        let log = root.path().join("stderr.log");
+        let ctl = NativeProcessTunnel;
+        assert_eq!(ctl.spawn_detached(&[], &log).unwrap_err().kind, PalErrorKind::InvalidInput);
+        let missing = root.path().join("absent.exe").display().to_string();
+        let error = ctl.spawn_detached(&[missing], &log).unwrap_err();
+        assert_eq!(error.kind, PalErrorKind::NotFound);
+        assert_eq!(error.winerror, Some(2));
+        assert!(std::fs::read(&log).unwrap().is_empty());
+        let parent_file = root.path().join("file");
+        std::fs::write(&parent_file, b"unchanged").unwrap();
+        let error = ctl.spawn_detached(&["unused".into()], &parent_file.join("log")).unwrap_err();
+        assert_eq!(error.kind, PalErrorKind::Io);
+        assert_eq!(error.os_code, Some(17));
+        assert_eq!(std::fs::read(&parent_file).unwrap(), b"unchanged");
+        assert_eq!(unsafe { set_inheritable(ptr::null_mut(), true) }.unwrap_err().winerror, Some(6));
+        assert_eq!(process_creation_time(ptr::null_mut()), None);
+        // 已知不存在的 PID；不對其他行程送出任何訊號。
+        assert!(open_process_checked(u32::MAX, PROCESS_QUERY_LIMITED_INFORMATION).unwrap().is_none());
+        assert!(!ctl.supports_control_master());
+    }
+
+    #[test]
+    fn quoted_tunnel_arguments_roundtrip_quotes_and_trailing_backslashes() {
+        use std::os::windows::ffi::OsStringExt;
+        let argv: Vec<String> = ["probe.exe", "", "two words", "a\\\"b", "a b\\", "繁中"]
+            .into_iter().map(String::from).collect();
+        let command = make_command_line(&argv);
+        let mut count = 0;
+        let result = unsafe {
+            windows_sys::Win32::UI::Shell::CommandLineToArgvW(command.as_ptr(), &mut count)
+        };
+        assert!(!result.is_null());
+        let actual: Vec<String> = (0..count as usize).map(|i| unsafe {
+            let p = *result.add(i);
+            let mut len = 0;
+            while *p.add(len) != 0 { len += 1; }
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len))
+                .into_string().unwrap()
+        }).collect();
+        unsafe { windows_sys::Win32::Foundation::LocalFree(result.cast()); }
+        assert_eq!(actual, argv);
+    }
+}
