@@ -2110,7 +2110,7 @@ impl SessionCore {
         if self.tick_close_hold.is_some() {
             return self.selector_error("SESSION_INTERACTIVE_BUSY");
         }
-        // listener 沒開成（例如固定的 port 被占用）：沒有可連的端點，不得回成功；重新開埠時再試。
+        // listener 沒開成（指定的 port 與隨機 port 都綁不到）：沒有可連的端點，不得回成功；重新開埠時再試。
         let Some(endpoint) = self.human.console_endpoint.clone() else {
             return self.selector_error("SESSION_NOT_READY");
         };
