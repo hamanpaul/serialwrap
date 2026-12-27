@@ -24,10 +24,10 @@ def _deselected(argv: list[str]) -> list[str]:
 def test_three_stage2_gates_and_preflight_match_ci_deselects():
     """N3／OD-115：pytest_full 與 preflight 精確排除 CI 不承擔的 Python 節點。"""
     workflows = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text(encoding="utf-8"))
-    # 無 re2 的整套分批在 pytest-shard、re2 相關測試在 pytest-re2：各恰一條命令，都收集整套 tests/、排除同三支，
+    # 無 re2 的整套分批在 pytest-shard、re2 相關測試分批在 pytest-re2-shard：各恰一條命令，都收集整套 tests/、排除同三支，
     # 差別只在外掛的分批選項（完整命令列由 tests/test_rust_ci_workflow.py 釘成 literal）。
     ci_runs = {}
-    for job_name in ("pytest-shard", "pytest-re2"):
+    for job_name in ("pytest-shard", "pytest-re2-shard"):
         runs = [
             step["run"]
             for step in workflows["jobs"][job_name]["steps"]
@@ -36,11 +36,12 @@ def test_three_stage2_gates_and_preflight_match_ci_deselects():
         assert len(runs) == 1, f"{job_name} 必須恰有一條全套 pytest 命令：{runs}"
         ci_runs[job_name] = runs[0]
     prefixes = {name: run.split(" -p scripts.ci.pytest_shard ")[0] for name, run in ci_runs.items()}
-    assert prefixes["pytest-shard"] == prefixes["pytest-re2"], "兩個 CI job 除分批選項外的 pytest 命令列必須逐字相同"
+    assert prefixes["pytest-shard"] == prefixes["pytest-re2-shard"], "兩個 CI job 除分批選項外的 pytest 命令列必須逐字相同"
     assert all(_deselected(shlex.split(run)) == DESELECT for run in ci_runs.values())
-    # 匯總核對「被排除的測試恰為這三支」：命令列少排或多排都會讓 pytest job 失敗。
-    verify = next(step["run"] for step in workflows["jobs"]["pytest"]["steps"] if "shard_tests.py verify" in step.get("run", ""))
-    assert shlex.split(verify.split("--expect-excluded ")[1]) == DESELECT
+    # 匯總核對「被排除的測試恰為這三支」：命令列少排或多排都會讓匯總 job 失敗。
+    for summary in ("pytest", "pytest-re2"):
+        verify = next(step["run"] for step in workflows["jobs"][summary]["steps"] if "shard_tests.py verify" in step.get("run", ""))
+        assert shlex.split(verify.split("--expect-excluded ")[1]) == DESELECT, summary
 
     policy = yaml.safe_load((ROOT / ".project-policy.yml").read_text(encoding="utf-8"))
     tests_step = next(step for step in policy["preflight"]["steps"] if step.get("name") == "tests")
@@ -57,7 +58,7 @@ def test_three_stage2_gates_and_preflight_match_ci_deselects():
     # release.yml 的 publish 測試 gate 是相同的分批結構（擁有者 2026-12-13 裁決拆出）：各恰一條命令，
     # 與 tests.yml 對應 job 的命令逐字相同；publish 本身不再跑 pytest。
     release_jobs = yaml.safe_load(release)["jobs"]
-    for job_name, reference in (("publish-pytest-shard", "pytest-shard"), ("publish-pytest-re2", "pytest-re2")):
+    for job_name, reference in (("publish-pytest-shard", "pytest-shard"), ("publish-pytest-re2-shard", "pytest-re2-shard")):
         runs = [
             step["run"]
             for step in release_jobs[job_name]["steps"]
@@ -68,7 +69,7 @@ def test_three_stage2_gates_and_preflight_match_ci_deselects():
         assert _deselected(shlex.split(runs[0])) == DESELECT
     assert not any(
         "pytest" in str(step.get("run", "")) for step in release_jobs["publish"]["steps"] if isinstance(step, dict)
-    ), "release.yml 的 publish 不得再跑 pytest（已拆到 publish-pytest-shard／publish-pytest-re2）"
+    ), "release.yml 的 publish 不得再跑 pytest（已拆到 publish-pytest-shard／publish-pytest-re2-shard）"
 
     sources = {}
     for relative in ("scripts/rust/slice21_gate.sh", "scripts/rust/p7_gate.sh", "scripts/rust/slice24_exit.sh"):

@@ -8437,22 +8437,9 @@ impl ManagerExec {
                 if !matches!(pending_state.outcome, PendingPtyOutcome::Pending) {
                     false
                 } else if let Some(pair) = pending_state.pair.take() {
-                    let sent = hub
-                        .cmd
-                        .try_send(crate::human_console::hub::HubCmd::AdoptPty {
-                            client_id: client_id.clone(),
-                            client_lifetime,
-                            label,
-                            pair,
-                            close_generation: hub.close_generation(),
-                        })
-                        .is_ok();
-                    if sent {
-                        pending_state.outcome = PendingPtyOutcome::Adopted(response);
-                        hub.waker.wake();
-                    } else {
-                        pending_state.outcome = PendingPtyOutcome::Failed;
-                    }
+                    let sent = hub.adopt_pty(client_id.clone(), client_lifetime, label, pair);
+                    pending_state.outcome =
+                        if sent { PendingPtyOutcome::Adopted(response) } else { PendingPtyOutcome::Failed };
                     sent
                 } else {
                     pending_state.outcome = PendingPtyOutcome::Failed;
@@ -8470,7 +8457,7 @@ impl ManagerExec {
         if !adopted {
             // 未交給 hub 的 client 只能用 detach 結算，才能一併清除 raw owner 與 human lease。
             self.shared.warn(format!(
-                "console 註冊失敗（com={} client_id={client_id}）：PTY 不存在或 hub 佇列已滿",
+                "console 註冊失敗（com={} client_id={client_id}）：PTY 不存在或 hub 已結束",
                 self.com()
             ));
             let (reply, _ignored) = crossbeam_channel::bounded(1);
@@ -8841,32 +8828,13 @@ impl EffectExecutor for ManagerExec {
                     }
                 };
                 if let Some(port) = serial_port.as_ref() {
-                    if let Some(hub) = self.hub.as_ref() {
-                        if hub
-                            .cmd
-                            .try_send(crate::human_console::hub::HubCmd::OpenCom0com {
-                                port: port.clone(),
-                                serial_generation: hub.serial_generation(),
-                                close_generation: hub.close_generation(),
-                            })
-                            .is_ok()
-                        {
-                            #[cfg(feature = "test-fakes")]
-                            hub.status
-                                .open_com0com_enqueued
-                                .fetch_add(1, Ordering::AcqRel);
-                            hub.waker.wake();
-                        } else {
-                            self.shared.warn(format!(
-                                "serial console 開啟命令送不進 hub（com={} port={port}）",
-                                self.com()
-                            ));
-                        }
-                    } else {
-                        self.shared.warn(format!(
-                            "serial console 沒有可用的 ConsoleHub（com={} port={port}）",
-                            self.com()
-                        ));
+                    let refused = match self.hub.as_ref() {
+                        Some(hub) if hub.open_serial(port) => None,
+                        Some(_) => Some("開啟命令送不進 hub"),
+                        None => Some("沒有可用的 ConsoleHub"),
+                    };
+                    if let Some(reason) = refused {
+                        self.shared.warn(format!("serial console {reason}（com={} port={port}）", self.com()));
                     }
                 }
                 // W3′（設計 §3.1.4 第 3 步、C2、C3）：① 鎖內自帳本取出 IoWorker（`Bridged{Some}` → `Bridged{None}`）；

@@ -21,9 +21,9 @@ def test_committed_features_match_yaml():
 
 
 @pytest.mark.parametrize("workflow,jobs", [
-    ("tests.yml", ("pytest-shard", "pytest", "pytest-re2", "pytest-windows-shard")),
+    ("tests.yml", ("pytest-shard", "pytest", "pytest-re2-shard", "pytest-windows-shard")),
     ("rust.yml", ("rust-linux-cargo", "rust-linux-blackbox")),
-    ("release.yml", ("publish-pytest-shard", "publish-pytest-re2")),
+    ("release.yml", ("publish-pytest-shard", "publish-pytest-re2-shard")),
 ])
 def test_collecting_ci_jobs_install_pinned_bdd(workflow, jobs):
     doc = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8"))
