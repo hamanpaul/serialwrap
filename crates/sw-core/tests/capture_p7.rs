@@ -259,12 +259,21 @@ fn rx_right_after_command_is_visibly_done_is_captured() {
     h.dev
         .on_tx_reply(b"echo fg\n", b"echo fg\r\nSECRET-FG\r\nroot@t:/# ");
     let (dev, rx) = (h.dev.clone(), h.rx.clone());
+    let capture_path = path.clone();
     h.registry_for_test().set_completed_hook_for_test(Box::new(move |_cmd_id| {
-        let before = rx.total_bytes();
-        dev.push_rx(b"after-done\r\n");
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while rx.total_bytes() == before {
-            assert!(std::time::Instant::now() < deadline, "reader 沒有處理注入的 RX");
+        let bytes = b"after-done\r\n";
+        let expected_total = rx.total_bytes() + bytes.len() as u64;
+        let expected_end = rx.snapshot_len() + bytes.len() as u64;
+        dev.push_rx(bytes);
+        assert!(
+            rx.wait_for_reader_snapshot_for_test(expected_total, expected_end, Duration::from_secs(30)),
+            "reader 尚未完整發布完成命令之後的 RX"
+        );
+        // capture 寫入在視窗發布之後；等實際落檔才讓 actor 繼續並停止 capture。
+        let expected = sw_pal::fs_ops::text_mode_bytes("after-done\n");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while std::fs::read(&capture_path).ok().as_deref() != Some(expected.as_slice()) {
+            assert!(std::time::Instant::now() < deadline, "完成命令之後的 RX 尚未寫入 capture");
             std::thread::sleep(Duration::from_millis(1));
         }
     }));

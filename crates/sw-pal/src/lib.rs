@@ -15,6 +15,7 @@ pub mod console_pty;
 pub mod console_tcp;
 pub mod device_source;
 pub mod device_watcher;
+mod daemon_allocator;
 pub mod diag;
 #[cfg(feature = "test-fakes")]
 pub mod fakes;
@@ -319,6 +320,7 @@ pub fn native_client() -> ClientPlatform {
 /// （[`console_pty::GatedConsoleFactory`]）。只有 `serialwrapd` 的入口呼叫；CLI 走 [`native_client`]，不連結事件開關
 /// （CLI 體積守門，編排者 12-26 裁決）。Windows 與 [`native`] 相同。
 pub fn native_daemon() -> Platform {
+    daemon_allocator::configure();
     let p = native();
     #[cfg(unix)]
     let p = Platform {

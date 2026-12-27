@@ -132,6 +132,8 @@ enum Mode {
 struct IoState {
     mode: Mode,
     read_limit: usize,
+    write_error: Option<PalErrorKind>,
+    write_attempts: usize,
     written: Vec<u8>,
     input: VecDeque<u8>,
     eof: bool,
@@ -143,6 +145,8 @@ struct IoState {
 }
 
 struct IoShared {
+    written_changed: Condvar,
+    written_waiters: std::sync::atomic::AtomicUsize,
     id: u64,
     st: Mutex<IoState>,
 }
@@ -187,6 +191,10 @@ impl IoShared {
 
     fn write_now(&self, data: &[u8]) -> PalResult<usize> {
         let mut st = lock(&self.st);
+        st.write_attempts += 1;
+        if let Some(kind) = st.write_error {
+            return Err(PalError::plain(kind, "測試注入的 console 寫入錯誤"));
+        }
         if st.closed {
             return Err(PalError::plain(
                 PalErrorKind::BrokenPipe,
@@ -199,6 +207,8 @@ impl IoShared {
             Mode::Unbounded | Mode::FailingRead => data.len(),
         };
         st.written.extend_from_slice(&data[..n]);
+        drop(st);
+        if self.written_waiters.load(Ordering::SeqCst) > 0 { self.written_changed.notify_all(); }
         Ok(n)
     }
 }
@@ -217,10 +227,14 @@ pub struct FakeConsoleRef {
 impl FakeIo {
     fn with_mode(mode: Mode) -> FakeIo {
         let shared = Arc::new(IoShared {
+            written_changed: Condvar::new(),
+            written_waiters: std::sync::atomic::AtomicUsize::new(0),
             id: next_id(),
             st: Mutex::new(IoState {
                 mode,
                 read_limit: usize::MAX,
+                write_error: None,
+                write_attempts: 0,
                 written: Vec::new(),
                 input: VecDeque::new(),
                 eof: false,
@@ -282,6 +296,12 @@ impl FakeConsoleRef {
         bump();
     }
 
+    /// 切換受阻端的可寫容量，驗證 peer scan 清空後的線上輸出。
+    pub fn set_tx_capacity(&self, cap: usize) {
+        lock(&self.shared.st).mode = Mode::AcceptN(cap);
+        bump();
+    }
+
     /// hub 指派的 client_id（測試以 `set_client_id` 或 hub 的 `ConsoleConnected` 事件回填）。
     pub fn client_id(&self) -> String {
         lock(&self.shared.st)
@@ -294,12 +314,33 @@ impl FakeConsoleRef {
         lock(&self.shared.st).client_id = Some(cid.to_string());
     }
 
+    /// issue 393：注入已完成但逾時／真正失敗的寫入，與尚在排隊的 Ok(0) 區分。
+    pub fn set_write_error(&self, kind: Option<PalErrorKind>) {
+        lock(&self.shared.st).write_error = kind;
+        bump();
+    }
+
+    pub fn write_attempts(&self) -> usize {
+        lock(&self.shared.st).write_attempts
+    }
+
     pub fn written(&self) -> Vec<u8> {
         lock(&self.shared.st).written.clone()
     }
 
     pub fn written_len(&self) -> usize {
         lock(&self.shared.st).written.len()
+    }
+
+    /// C6：等實際輸出事件；timeout 只作失敗保護，不以輪詢或睡眠推測已回顯。
+    pub fn wait_written_len(&self, minimum: usize, timeout: Duration) -> bool {
+        let state = lock(&self.shared.st);
+        self.shared.written_waiters.fetch_add(1, Ordering::SeqCst);
+        let (state, _) = self.shared.written_changed.wait_timeout_while(
+            state, timeout, |state| state.written.len() < minimum,
+        ).unwrap_or_else(|e| e.into_inner());
+        self.shared.written_waiters.fetch_sub(1, Ordering::SeqCst);
+        state.written.len() >= minimum
     }
 
     /// console hub 尚未讀取的輸入 byte 數，供受控事件順序測試同步使用。
@@ -392,6 +433,7 @@ struct FakeGateEvents {
     next_wd: i32,
     live: HashMap<String, i32>,
     queue: Vec<HeldEvent>,
+    fail_drain: bool,
 }
 
 struct FakeGateSource(Arc<Mutex<FakeGateEvents>>);
@@ -418,7 +460,9 @@ impl HeldEventSource for FakeGateSource {
     }
 
     fn drain(&mut self, out: &mut Vec<HeldEvent>) -> Result<(), String> {
-        out.append(&mut lock(&self.0).queue);
+        let mut ev = lock(&self.0);
+        if ev.fail_drain { return Err("X15 測試事件來源故障".to_string()); }
+        out.append(&mut ev.queue);
         Ok(())
     }
 }
@@ -448,6 +492,7 @@ pub struct FakeConsoleFactory {
     held_calls: Arc<AtomicU64>,
     /// 計畫 C1（Q7）：啟用時 `held_slave_paths` 經事件開關，`set_held` 對被監看路徑的變化送事件。
     gate: Arc<Mutex<Option<FakeGate>>>,
+    fail_tcp_binds: Arc<std::sync::atomic::AtomicUsize>,
     fail_com0com: Arc<AtomicBool>,
     com0com: Arc<Mutex<Vec<(String, FakeConsoleRef)>>>,
     /// P6 Task 9（#37）：之後幾次 `ConsoleMux::wait` 回錯誤。
@@ -458,6 +503,16 @@ impl FakeConsoleFactory {
     /// 指定 `kind` 的替身工廠。
     pub fn new(kind: ConsoleKind) -> FakeConsoleFactory {
         Self::with_flash(kind, kind == ConsoleKind::Pty)
+    }
+
+    /// SC-40 P3：按呼叫次數注入失敗，後續 bind 自動恢復。
+    pub fn fail_next_tcp_binds(&self, count: usize) {
+        self.fail_tcp_binds.store(count, Ordering::SeqCst);
+    }
+    pub fn check_tcp_bind_failure(&self) -> PalResult<()> {
+        if self.fail_tcp_binds.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            Err(PalError::plain(PalErrorKind::Io, "測試注入：socket 資源不足"))
+        } else { Ok(()) }
     }
 
     /// 明確指定 flash 能力，保留 P6 單參數建構入口與 P8 平台能力替身。
@@ -476,6 +531,7 @@ impl FakeConsoleFactory {
             held: Arc::new(Mutex::new(None)),
             held_calls: Arc::new(AtomicU64::new(0)),
             gate: Arc::new(Mutex::new(None)),
+            fail_tcp_binds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             fail_com0com: Arc::new(AtomicBool::new(false)),
             com0com: Arc::new(Mutex::new(Vec::new())),
             mux_wait_failures: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -553,6 +609,11 @@ impl FakeConsoleFactory {
             events,
             warnings,
         });
+    }
+
+    /// X15：讓已啟用的事件來源持續失敗，驗證 fallback 的掃描成本。
+    pub fn fail_scan_gate_source(&self) {
+        lock(&self.fake_gate().expect("先啟用事件開關").events).fail_drain = true;
     }
 
     fn fake_gate(&self) -> Option<FakeGate> {
@@ -661,6 +722,13 @@ impl ConsoleTransportFactory for FakeConsoleFactory {
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
         match self.fake_gate() {
             Some(gate) => gate.gate.held_with(&|| self.scan_held()),
+            None => self.scan_held(),
+        }
+    }
+
+    fn rx_held_slave_paths(&self) -> Option<HashSet<String>> {
+        match self.fake_gate() {
+            Some(gate) => gate.gate.held_for_rx(&|| self.scan_held()),
             None => self.scan_held(),
         }
     }

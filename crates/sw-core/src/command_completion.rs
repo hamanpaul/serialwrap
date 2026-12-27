@@ -1185,8 +1185,32 @@ fn find_command_echo(
     wraps: &WrapEvidence,
     metrics: &mut EchoSearchMetrics,
 ) -> Option<EchoRange> {
-    let command_chars: Vec<char> = command.chars().collect();
-    let chars: Vec<char> = cleaned.chars().collect();
+    if command.is_empty() { return None; }
+    // 第一行完整等於命令時，既有 direct_start 必定先命中，不需索引後續輸出。
+    if !command.contains('\n') && cleaned.strip_prefix(command).is_some_and(|rest| rest.starts_with('\n')) {
+        let end = command.chars().count();
+        metrics.candidate_checks = metrics.candidate_checks.saturating_add(1);
+        metrics.matcher_steps = metrics.matcher_steps.saturating_add(1);
+        return Some(EchoRange { line_start: 0, _command: 0..end, after_line: end + 1, prompt_evidence: None });
+    }
+    if !wraps.has_wraps() {
+        metrics.preprocess_steps = metrics.preprocess_steps.saturating_add(cleaned.len());
+        // 沒有折行標記時，完整命令不存在即不可能有 direct 或 wrapped echo。
+        if !cleaned.contains(command) { return None; }
+    }
+    find_command_echo_indexed(cleaned, command, prompt, wraps, metrics)
+}
+
+#[inline(never)]
+fn find_command_echo_indexed(
+    cleaned: &str,
+    command: &str,
+    prompt: &PyRegex,
+    wraps: &WrapEvidence,
+    metrics: &mut EchoSearchMetrics,
+) -> Option<EchoRange> {
+    let command_chars: Vec<char> = char_vec(command);
+    let chars: Vec<char> = char_vec(cleaned);
     if command_chars.is_empty() {
         return None;
     }
@@ -1358,8 +1382,8 @@ fn echo_prompt_prefix(chars: &[char], line_start: usize, command_start: usize) -
 }
 
 fn starts_with_multiwrapped_command(cleaned: &str, command: &str, wraps: &WrapEvidence) -> bool {
-    let input: Vec<char> = cleaned.chars().collect();
-    let command: Vec<char> = command.chars().collect();
+    let input: Vec<char> = char_vec(cleaned);
+    let command: Vec<char> = char_vec(command);
     if command.is_empty() {
         return false;
     }
@@ -1403,7 +1427,7 @@ fn validate_echo_prompt_prefix(
 
 fn prompt_evidence_tail_range(cleaned: &str, evidence: Option<&str>) -> Option<Range<usize>> {
     let range = prompt_evidence_suffix_range(cleaned, evidence)?;
-    let chars = cleaned.chars().collect::<Vec<_>>();
+    let chars = char_vec(cleaned);
     let line_start = chars[..range.start]
         .iter()
         .rposition(|ch| *ch == '\n')
@@ -1423,7 +1447,7 @@ fn prompt_evidence_line_start_tail_range(
     evidence: Option<&str>,
 ) -> Option<Range<usize>> {
     let range = prompt_evidence_suffix_range(cleaned, evidence)?;
-    let chars = cleaned.chars().collect::<Vec<_>>();
+    let chars = char_vec(cleaned);
     let line_start = chars[..range.start]
         .iter()
         .rposition(|ch| *ch == '\n')
@@ -1432,11 +1456,11 @@ fn prompt_evidence_line_start_tail_range(
 }
 
 fn prompt_evidence_suffix_range(cleaned: &str, evidence: Option<&str>) -> Option<Range<usize>> {
-    let evidence_chars = evidence?.chars().collect::<Vec<_>>();
+    let evidence_chars = char_vec(evidence?);
     if evidence_chars.is_empty() {
         return None;
     }
-    let chars = cleaned.chars().collect::<Vec<_>>();
+    let chars = char_vec(cleaned);
     let start = chars.len().checked_sub(evidence_chars.len())?;
     if chars.get(start..)? != evidence_chars {
         return None;
@@ -1520,7 +1544,7 @@ fn prompt_is_symbol_only(literal: &str) -> bool {
 }
 
 fn short_prompt_suffix_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize>> {
-    let chars = cleaned.chars().collect::<Vec<_>>();
+    let chars = char_vec(cleaned);
     let line_start = chars
         .iter()
         .rposition(|ch| *ch == '\n')
@@ -1598,7 +1622,22 @@ fn echo_tail_prompt_range(cleaned: &str, prompt: &PyRegex) -> Option<Range<usize
         .then_some(line_start + matched.start..cleaned.chars().count())
 }
 
-fn char_slice(text: &str, range: Range<usize>) -> String {
+#[inline(never)]
+pub(crate) fn char_vec(text: &str) -> Vec<char> {
+    if text.is_ascii() {
+        // 位元組迭代器長度精確，ASCII 不需逐字解碼或多次擴容。
+        text.as_bytes().iter().map(|&byte| char::from(byte)).collect()
+    } else {
+        text.chars().collect()
+    }
+}
+
+pub(crate) fn char_slice(text: &str, range: Range<usize>) -> String {
+    if text.is_ascii() {
+        let start = range.start.min(text.len());
+        let end = range.end.max(range.start).min(text.len());
+        return text[start..end].to_owned();
+    }
     text.chars()
         .skip(range.start)
         .take(range.end.saturating_sub(range.start))
@@ -1840,7 +1879,7 @@ pub(crate) fn classify_prompt_candidates(input: &PromptClassifierInput<'_>) -> P
     if input.line_scan != PromptLineScan::Off && cleaned.ends_with('\n') {
         let find_middle = input.line_scan == PromptLineScan::Full
             && middle_candidates_admissible(input.human, input.raw_half_line);
-        let chars: Vec<char> = cleaned.chars().collect();
+        let chars: Vec<char> = char_vec(&cleaned);
         let mut start = 0;
         for end in 0..chars.len() {
             if chars[end] != '\n' {
@@ -2368,7 +2407,7 @@ fn line_has_middle_candidate(line: &str, prompt: &PyRegex, evidence: Option<&str
     if evidence.is_some_and(|literal| !literal.is_empty() && line.contains(literal)) {
         return true;
     }
-    let chars: Vec<char> = line.chars().collect();
+    let chars: Vec<char> = char_vec(line);
     let split = prompt_symbol_split(&chars);
     std::iter::once(chars.len()).chain(split).any(|end| {
         let fragment: String = chars[..end].iter().collect();
@@ -2430,10 +2469,14 @@ mod tests {
     thread_local! {
         // 只記錄本執行緒與原文同長的配置；其他測試執行緒不會影響結果。
         static RAW_COPY_PROBE: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+        static SLICE_ALLOCATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
     // SAFETY：記錄大小後，所有配置與釋放均原樣委派 System。
     unsafe impl std::alloc::GlobalAlloc for ClassifierAllocationProbe {
         unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            SLICE_ALLOCATIONS.with(|probe| {
+                if let Some(count) = probe.get() { probe.set(Some(count + 1)); }
+            });
             RAW_COPY_PROBE.with(|probe| {
                 if let Some((size, count)) = probe.get() {
                     probe.set(Some((size, count + usize::from(layout.size() == size))));
@@ -2445,6 +2488,9 @@ mod tests {
             unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+            SLICE_ALLOCATIONS.with(|probe| {
+                if let Some(count) = probe.get() { probe.set(Some(count + 1)); }
+            });
             RAW_COPY_PROBE.with(|probe| {
                 if let Some((wanted, count)) = probe.get() {
                     probe.set(Some((wanted, count + usize::from(size == wanted))));
@@ -2455,6 +2501,119 @@ mod tests {
     }
     #[global_allocator]
     static CLASSIFIER_ALLOCATOR: ClassifierAllocationProbe = ClassifierAllocationProbe;
+
+    #[test]
+    fn direct_first_line_echo_matches_existing_indexed_search() {
+        let fields = |echo: Option<EchoRange>| echo.map(|echo| {
+            (echo.line_start, echo._command, echo.after_line, echo.prompt_evidence)
+        });
+        for command in ["echo x", "中🙂", "", "a\nb"] {
+            let evaluator = evaluator(command, r"(?m)^root@t:.*# ");
+            for first in [command.to_string(), format!("root@t:/# {command}"), format!("{command}x"), "other".into()] {
+                for tail in ["", "data\nroot@t:/# ", "中🙂\n", "\x1b[31mdata\x1b[0m"] {
+                    let raw = format!("{first}\r\n{tail}");
+                    let (cleaned, ranges) = clean_text_with_source_ranges(&raw);
+                    let wraps = WrapEvidence::from_raw(&raw, &cleaned, &ranges);
+                    assert_eq!(
+                        fields(find_command_echo(&cleaned, command, evaluator.prompt, &wraps, &mut EchoSearchMetrics::default())),
+                        fields(find_command_echo_indexed(&cleaned, command, evaluator.prompt, &wraps, &mut EchoSearchMetrics::default())),
+                        "命令 {command:?}、輸入 {raw:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_echo_without_contiguous_command_keeps_indexed_search() {
+        let command = format!("{}{}", "a".repeat(80), "b".repeat(40));
+        let raw = format!("{}\r\r\n{}\r\nroot@t:/# ", "a".repeat(80), "b".repeat(40));
+        let (cleaned, ranges) = clean_text_with_source_ranges(&raw);
+        let wraps = WrapEvidence::from_raw(&raw, &cleaned, &ranges);
+        let evaluator = evaluator(&command, r"(?m)^root@t:.*# ");
+        assert!(!cleaned.contains(&command));
+        assert!(wraps.has_wraps());
+        let echo = find_command_echo(&cleaned, &command, evaluator.prompt, &wraps, &mut EchoSearchMetrics::default()).unwrap();
+        let indexed = find_command_echo_indexed(&cleaned, &command, evaluator.prompt, &wraps, &mut EchoSearchMetrics::default()).unwrap();
+        assert_eq!(echo._command, indexed._command);
+        assert_eq!(echo.after_line, indexed.after_line);
+        assert_eq!(echo.prompt_evidence, indexed.prompt_evidence);
+    }
+
+    #[test]
+    fn absent_echo_without_wraps_needs_no_output_index_or_allocation() {
+        let raw = format!("{}\nroot@t:/# ", "x".repeat(131072));
+        let (cleaned, ranges) = clean_text_with_source_ranges(&raw);
+        let wraps = WrapEvidence::from_raw(&raw, &cleaned, &ranges);
+        let evaluator = evaluator("cat 131072", r"(?m)^root@t:.*# ");
+        let mut metrics = EchoSearchMetrics::default();
+        SLICE_ALLOCATIONS.with(|probe| probe.set(Some(0)));
+        let echo = find_command_echo(&cleaned, "cat 131072", evaluator.prompt, &wraps, &mut metrics);
+        let allocations = SLICE_ALLOCATIONS.with(|probe| probe.replace(None).unwrap());
+        assert!(echo.is_none());
+        assert_eq!(metrics.lcp_index_slots, 0, "無折行且命令不存在，不需建立索引");
+        assert_eq!(allocations, 0, "排除不存在的回顯不需配置");
+    }
+
+    #[test]
+    fn complete_first_line_echo_needs_no_output_index_or_allocation() {
+        let command = "cat 16000";
+        let raw = format!("{command}\n{}\nroot@t:/# ", "x".repeat(131072));
+        let (cleaned, ranges) = clean_text_with_source_ranges(&raw);
+        let wraps = WrapEvidence::from_raw(&raw, &cleaned, &ranges);
+        let evaluator = evaluator(command, r"(?m)^root@t:.*# ");
+        let mut metrics = EchoSearchMetrics::default();
+        SLICE_ALLOCATIONS.with(|probe| probe.set(Some(0)));
+        let echo = find_command_echo(&cleaned, command, evaluator.prompt, &wraps, &mut metrics).unwrap();
+        let allocations = SLICE_ALLOCATIONS.with(|probe| probe.replace(None).unwrap());
+        assert_eq!(echo.line_start, 0);
+        assert_eq!(echo._command, 0..command.len());
+        assert_eq!(echo.after_line, command.len() + 1);
+        assert!(echo.prompt_evidence.is_none());
+        assert_eq!(metrics.lcp_index_slots, 0, "完整首行不需索引後續 stdout");
+        assert_eq!(allocations, 0, "完整首行不需依 stdout 長度配置");
+    }
+
+    #[test]
+    fn ascii_character_vector_uses_one_allocation() {
+        let input = "x".repeat(131072);
+        SLICE_ALLOCATIONS.with(|probe| probe.set(Some(0)));
+        let output = char_vec(&input);
+        let allocations = SLICE_ALLOCATIONS.with(|probe| probe.replace(None).unwrap());
+        assert_eq!(output.len(), input.len());
+        assert!(output.iter().all(|&ch| ch == 'x'));
+        assert_eq!(allocations, 1, "ASCII 字元陣列應一次配置");
+    }
+
+    #[test]
+    fn character_vector_matches_unicode_iteration() {
+        let ascii: String = (0..=127).map(char::from).collect();
+        for text in ["", ascii.as_str(), "中🙂a界", "a\u{301}🙂b"] {
+            assert_eq!(char_vec(text), text.chars().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn ascii_character_slice_uses_one_allocation() {
+        let input = "x".repeat(131072);
+        SLICE_ALLOCATIONS.with(|probe| probe.set(Some(0)));
+        let output = char_slice(&input, 0..131072);
+        let allocations = SLICE_ALLOCATIONS.with(|probe| probe.replace(None).unwrap());
+        assert_eq!(output, input);
+        assert_eq!(allocations, 1, "ASCII 字元切片應一次配置並複製");
+    }
+
+    #[test]
+    fn character_slice_matches_codepoint_ranges() {
+        for text in ["", "ASCII\0\t\n\u{7f}", "中🙂a界", "a\u{301}🙂b"] {
+            for start in [0, 1, 2, 4, 32, usize::MAX] {
+                for end in [0, 1, 3, 6, 33, usize::MAX] {
+                    let expected: String = text.chars().skip(start).take(end.saturating_sub(start)).collect();
+                    assert_eq!(char_slice(text, start..end), expected, "{text:?} {start}..{end}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn c3_t2_classifier_does_not_copy_clean_plain_input() {

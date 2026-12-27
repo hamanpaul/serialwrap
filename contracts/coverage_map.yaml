@@ -2184,6 +2184,44 @@ entries:
     nodeids:
     - cargo:sw-cli::mgmt_legacy_handoff::legacy_a_on_demand_install_stops_with_rpc_and_setup_starts_new_daemon
     owner_phase: P4
+  bc:SC-40:
+    nodeids:
+    - cargo:sw-cli::console_ports::p1_doctor_rejects_invalid_port
+    - cargo:sw-cli::console_ports::p1_p3_doctor_and_session_list_wire_diagnostics
+    - cargo:sw-cli::console_ports::p1_uppercase_rpc_scheme_reports_conflict
+    - cargo:sw-cli::console_ports::p3_doctor_exposes_reason_and_actual_endpoint
+    - cargo:sw-cli::console_ports::p3_doctor_released_listener_and_failed_listener
+    - cargo:sw-daemon::console_ports::another_session_taking_over_the_board_waits_for_its_fixed_port
+    - cargo:sw-daemon::console_ports::concurrent_bind_waits_for_actual_retired_hub
+    - cargo:sw-daemon::console_ports::concurrent_return_to_a_reuses_original_fixed_port
+    - cargo:sw-daemon::console_ports::p11_new_reader_never_fans_out_to_old_hub
+    - cargo:sw-daemon::console_ports::p12_offline_bind_waits_until_old_listener_is_closed
+    - cargo:sw-daemon::console_ports::p12_stalled_hub_times_out_without_blocking_list
+    - cargo:sw-daemon::console_ports::p1_p4_rebind_different_device_retires_old_console
+    - cargo:sw-daemon::console_ports::p2_configured_port_and_p6_shutdown_releases_it
+    - cargo:sw-daemon::console_ports::p3_both_binds_fail_remains_visible_then_recovers
+    - cargo:sw-daemon::console_ports::p3_fallback_is_visible_once_and_p4_keeps_fallback
+    - cargo:sw-daemon::console_ports::p3_release_preserves_diagnostic_endpoint
+    - cargo:sw-daemon::console_ports::p3_snapshot_keeps_diagnostics_across_sid_change
+    - cargo:sw-daemon::console_ports::p4_clear_retains_listener_and_new_connections
+    - cargo:sw-daemon::console_ports::p4_frozen_listener_case_keeps_original_name
+    - cargo:sw-daemon::console_ports::p4_template_change_and_device_reattach_keep_port
+    - cargo:sw-daemon::console_ports::p6_released_session_shutdown_releases_listener
+    - cargo:sw-daemon::console_ports::p6_removed_session_releases_listener
+    - cargo:sw-daemon::console_ports::p7_rebind_clears_clients_primary_and_releases_port
+    - cargo:sw-daemon::console_ports::p8_ambiguous_scanned_name_is_ignored_with_reason
+    - cargo:sw-daemon::console_ports::p8_scanned_com_aliases_resolve_port_in_both_directions
+    - cargo:sw-daemon::console_ports::p9_list_does_not_wait_for_paused_hub_during_bind
+    - cargo:sw-daemon::console_ports::p9_list_snapshot_does_not_mix_device_diagnostics
+    - cargo:sw-daemon::console_ports::p9_retry_snapshot_does_not_mix_diagnostic_versions
+    - cargo:sw-daemon::console_ports::rebinding_while_the_hub_is_missing_keeps_new_clients_registered
+    - cargo:sw-daemon::console_ports::replacement_hub_creation_failure_recovers_on_clear
+    - cargo:sw-pal::console_ports::p2_fixed_port_and_loopback
+    - cargo:sw-pal::console_ports::p5_exclusive_and_p6_immediate_restart
+    - cargo:sw-proto::console_ports::p1_bad_mapping_and_absent
+    - cargo:sw-proto::console_ports::p1_invalid_device_keys_do_not_reserve_ports
+    - cargo:sw-proto::console_ports::p1_validate_console_ports_without_coercion
+    owner_phase: P7
   bc:SC-41:
     nodeids:
     - cargo:sw-cli::mgmt_doctor::i322_u1_doctor_reports_invalid_usb_exclusion
@@ -2314,6 +2352,22 @@ entries:
     - cargo:sw-core::transport_stall_wiring_p7::t6_usb_reset_reservation_gates_ready_and_concurrent_requests
     - cargo:sw-daemon::event_rpc::t3_session_event_rpc_list_and_preview
     - cargo:sw-core::event_matcher::queue_overflow_never_drops_session_events
+    owner_phase: P7
+  bc:SC-44:
+    nodeids:
+    - cargo:sw-core::drain_release::i393_removal_during_a_pending_stop_stops_the_serial_console
+    - cargo:sw-core::i393_com0com_keep::o1_o2_o6_timeout_drops_display_keeps_handle_and_other_console_progresses
+    - cargo:sw-core::i393_com0com_keep::o3_o4_failed_open_close_all_cancels_retry_and_backoff_caps_at_thirty_seconds
+    - cargo:sw-core::i393_com0com_keep::o3_open_failure_retries_with_increasing_delays_and_deduplicates_warning
+    - cargo:sw-core::i393_com0com_keep::o4_explicit_close_close_all_and_shutdown_release_without_reopening
+    - cargo:sw-core::i393_com0com_keep::o4_explicit_close_during_io_retry_cancels_pending_reopen
+    - cargo:sw-daemon::i393_lifecycle::o1_o5_ambiguous_scan_or_conflicting_pairs_do_not_open
+    - cargo:sw-daemon::i393_lifecycle::o1_o5_bind_scanned_alias_reopens_same_pair_and_different_board_uses_own_pair
+    - cargo:sw-daemon::i393_lifecycle::o3_o4_removed_dut_cancels_retry_until_next_adopt_and_releases_handle
+    - cargo:sw-pal::i393_policy::o2_o3_o6_win32_timeouts_and_only_our_timeout_cancellation_keep_handle
+    - cargo:sw-pal::i393_policy::o2_o6_write_completion_classification
+    - cargo:sw-pal::i393_policy::o7_setupc_failure_keeps_stdout_and_stderr
+    - cargo:sw-pal::i393_policy::o8_friendly_names_are_validated_and_failed_updates_only_warn
     owner_phase: P7
   case:bc02-deferred-context-switch-clear:
     nodeids: []
@@ -4829,9 +4883,11 @@ l1_only_approvals:
   "bc:SC-36": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:SC-36 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-37": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:SC-37 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-39": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:SC-39 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:SC-40": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-40 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-41": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-41 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-42": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-42 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:SC-43": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-43 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:SC-44": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:SC-44 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "case:sc14-flash-probe-eligibility": {l1_only: true, reason: "OD-99（2026-11-17）裁決：case:sc14-flash-probe-eligibility 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "case:sc35-passthrough-command-completion": {l1_only: true, reason: "OD-99（2026-11-17）裁決：case:sc35-passthrough-command-completion 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "case:sc35-passthrough-quiet-ready": {l1_only: true, reason: "OD-99（2026-11-17）裁決：case:sc35-passthrough-quiet-ready 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

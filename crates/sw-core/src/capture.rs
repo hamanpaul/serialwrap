@@ -85,7 +85,7 @@ impl BackgroundIndex {
             .filter(|(_, (_, _, _, active))| !*active)
             .map(|(id, (owner, at, seq, _))| (at.clone(), *seq, id.clone(), owner.clone()))
             .collect();
-        finalized.sort();
+        sw_proto::sort::stable_sort(&mut finalized);
         let excess = g.entries.len() - BG_CAPTURE_MAX_COUNT;
         let victims: Vec<(String, String)> = finalized
             .into_iter()
@@ -125,6 +125,13 @@ impl BackgroundIndex {
         self.lock().entries.get(cmd_id).map(|entry| entry.3)
     }
 
+    /// 固定其他 session 持鎖的時段，驗證封口重試不會等待全域索引。
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn with_lock_for_test(&self, f: impl FnOnce()) {
+        let _guard = self.lock();
+        f();
+    }
+
     /// 通知擁有者 session 丟棄被全域淘汰的 capture。
     pub fn evict_remote(&self, sid: &str, cmd_id: &str) {
         if let Some(f) = self.remote.get() {
@@ -159,6 +166,8 @@ pub struct BackgroundCapture {
     pub dropped_chunks: usize,
     /// 建立順序（淘汰時依 `created_at` 排序的 tie-break）。
     pub seq_no: u64,
+    /// 終態已發布，索引整理留到 reader 閘門外且只做一次。
+    compact_pending: bool,
 }
 
 impl BackgroundCapture {
@@ -189,6 +198,7 @@ impl BackgroundCapture {
             total_bytes: 0,
             dropped_chunks: 0,
             seq_no,
+            compact_pending: false,
         }
     }
 
@@ -239,6 +249,16 @@ impl BackgroundCapture {
         self.status == "active" && self.command_terminal && self.quiet_elapsed(now)
     }
 
+    /// 最小的可結算單調時刻；沿用 quiet_elapsed 的浮點比較，避免四捨五入導致提早或漏掉 1 ns。
+    pub(crate) fn deadline(&self) -> Option<Mono> {
+        if self.status != "active" || !self.command_terminal { return None; }
+        let mut delta = (self.quiet_window_s * 1e9).ceil() as u64;
+        while delta > 0 && (delta - 1) as f64 / 1e9 >= self.quiet_window_s { delta -= 1; }
+        while (delta as f64 / 1e9) < self.quiet_window_s && delta < u64::MAX { delta += 1; }
+        // 零秒一般收尾仍讓同時刻、終態快照之前的 RX 完成發布；新 RX 另由接收序號封口。
+        Some(self.last_activity.saturating_add(delta.max(1)))
+    }
+
     /// 處理 RX 前檢查期限；只有終態快照後才發出的 RX 能先封口已到期 capture。
     pub fn is_due_before_rx(&self, now: Mono, receive_seq: u64) -> bool {
         if self.status != "active" || !self.command_terminal {
@@ -273,12 +293,31 @@ impl BackgroundCapture {
 
     /// 唯一的 active → done/error 狀態轉換點。
     fn finalize(&mut self, now: Mono, force: bool) {
+        self.publish_final_status(now, force);
+        self.compact_finalized_index();
+    }
+
+    /// 封口區只發布終態；不得在 reader 被擋住時搬移索引。
+    pub(crate) fn publish_due_status(&mut self, now: Mono) {
+        self.publish_final_status(now, false);
+    }
+
+    /// 只有成功發布的新終態需要同步全域索引及整理。
+    pub(crate) fn compaction_pending(&self) -> bool { self.compact_pending }
+
+    /// reader 閘門解除後才整理；結果讀取與 writer 更新仍共用 ChunkStore 的鎖。
+    pub(crate) fn compact_finalized_index(&mut self) {
+        if std::mem::take(&mut self.compact_pending) { self.chunks.compact_index(); }
+    }
+
+    fn publish_final_status(&mut self, now: Mono, force: bool) {
         if self.status == "active" && (force || (self.command_terminal && self.quiet_elapsed(now))) {
             self.status = if self.error_code.is_some() {
                 "error"
             } else {
                 "done"
             };
+            self.compact_pending = true;
         }
     }
 

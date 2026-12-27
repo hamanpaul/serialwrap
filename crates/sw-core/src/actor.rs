@@ -1,7 +1,7 @@
 //! P5-T11：`SessionActor` 執行緒與事件錯誤隔離。
 //!
 //! 每個 session 一條 thread（名稱 `serialwrap-session-<COM>`），以 `Mailbox::recv_next` 取事件、
-//! `catch_unwind(core.on_event(..))` 隔離 panic，效果交 `EffectExecutor` 執行；1 s `Tick`。
+//! `catch_unwind(core.on_event(..))` 隔離 panic，效果交 `EffectExecutor` 執行；僅於工作期限或保底派送 `Tick`。
 //! I/O 效果交給注入的 executor；定時事件與單調時鐘 tick 由 actor 排程。
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -285,7 +285,8 @@ fn probe_label(item: &MailboxItem) -> Option<&'static str> {
             _ => "Request",
         }),
         MailboxItem::Control(ControlEvent::Timer(ev)) => Some(timer_label(ev)),
-        MailboxItem::Control(ControlEvent::Tick) => Some("Tick"),
+        MailboxItem::Control(ControlEvent::Tick | ControlEvent::CheckDeadlines) => Some("Tick"),
+        MailboxItem::Control(ControlEvent::AdmissionChanged) => Some("AdmissionChanged"),
         // OD-45：stop_request 的 L1 結構 gate（`at_most_one_data_item_before_control`）；drain_receipt 依 OD-64 為
         // `at_most_pre_dependency_data_plus_one`（見 `ProbeEntry::pre_dependency_data`）。
         MailboxItem::Control(ControlEvent::ShutdownGate { .. }) => Some("ShutdownGate"),
@@ -305,7 +306,7 @@ fn probe_label(item: &MailboxItem) -> Option<&'static str> {
 fn probe_pause_label(item: &MailboxItem) -> Option<&'static str> {
     match item {
         MailboxItem::Control(ControlEvent::Request {
-            req: SessionRequest::Bind { .. } | SessionRequest::BindWithAck { .. },
+            req: SessionRequest::Bind { .. } | SessionRequest::BindWithAck { .. } | SessionRequest::BindWithConsoleAck { .. },
             ..
         }) => Some("Bind"),
         MailboxItem::Control(ControlEvent::LoginFinished { .. }) => Some("LoginFinished"),
@@ -606,6 +607,7 @@ pub fn try_spawn_actor_with_reaper(
         .rsplit_once(':')
         .map(|(_, com)| com.to_string())
         .unwrap_or_else(|| core.session_id().to_string());
+    mailbox.set_state_changes(core.admission_changes());
     let startup_effects = core.take_startup_effects();
     let list_status = Arc::new(Mutex::new(core.list_status(clock.mono_ns())));
     let thread_list_status = list_status.clone();
@@ -628,7 +630,10 @@ pub fn try_spawn_actor_with_reaper(
             let mut immediate_feedback: std::collections::VecDeque<ControlEvent> =
                 std::collections::VecDeque::new();
             let mut processed = (0u64, 0u64);
-            let mut next_tick = clock.mono_ns().saturating_add(1_000_000_000);
+            core.arm_first_reprobe(clock.mono_ns());
+            let mut next_tick = core.next_tick_deadline(clock.mono_ns());
+            let safety_ns = sw_pal::clock::idle_safety_interval().map(|d| d.as_nanos() as u64);
+            let mut safety_at = safety_ns.map(|d| clock.mono_ns().saturating_add(d));
             let mut panic_type: Option<&'static str> = None;
             let mut panic_count = 0u8;
             // issue 171（L7）：等級只在 actor 啟動時讀一次，RX／Tick 等每筆事件不再讀。啟用時保存上次已記錄的視圖。
@@ -647,6 +652,7 @@ pub fn try_spawn_actor_with_reaper(
 
             loop {
                 let now = clock.mono_ns();
+                core.observe_reprobe_dequeue(now);
                 let status = core.list_status(now);
                 *thread_list_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
                 #[cfg(feature = "test-fakes")]
@@ -687,6 +693,7 @@ pub fn try_spawn_actor_with_reaper(
                     ) {
                         break;
                     }
+                    next_tick = core.next_tick_deadline(now);
                     continue;
                 }
 
@@ -719,15 +726,18 @@ pub fn try_spawn_actor_with_reaper(
                     ) {
                         break;
                     }
+                    next_tick = core.next_tick_deadline(now);
                     continue;
                 }
-                if now >= next_tick {
+                if next_tick.is_some_and(|at| now >= at) || safety_at.is_some_and(|at| now >= at) {
                     #[cfg(feature = "test-fakes")]
                     sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Actor);
                     #[cfg(feature = "test-fakes")]
-                    let tick_due = next_tick;
-                    while next_tick <= now {
-                        next_tick = next_tick.saturating_add(1_000_000_000);
+                    let tick_due = next_tick.or(safety_at).unwrap_or(now);
+                    if safety_at.is_some_and(|at| now >= at) {
+                        // 同時到期的正常期限先處理，不把真正期限誤報成保底救援。
+                        check_idle_safety(&core, now, next_tick.is_some_and(|at| now >= at));
+                        safety_at = safety_ns.map(|d| now.saturating_add(d));
                     }
                     #[cfg(feature = "test-fakes")]
                     thread_probe.before_other(
@@ -738,7 +748,7 @@ pub fn try_spawn_actor_with_reaper(
                     );
                     if dispatch(
                         &mut core,
-                        MailboxItem::Control(ControlEvent::Tick),
+                        MailboxItem::Control(ControlEvent::CheckDeadlines),
                         now,
                         &thread_control,
                         &thread_safety,
@@ -753,21 +763,18 @@ pub fn try_spawn_actor_with_reaper(
                     ) {
                         break;
                     }
+                    next_tick = core.next_tick_deadline(now);
                     continue;
                 }
 
-                let deadline = Some(
-                    timers
-                        .iter()
-                        .map(|(at, _)| *at)
-                        .min()
-                        .map_or(next_tick, |at| at.min(next_tick)),
-                );
+                let deadline = timers.iter().map(|(at, _)| *at)
+                    .chain(next_tick).chain(safety_at).min();
                 let Some(item) =
                     mailbox.recv_next(processed, core.generations().conn_epoch, deadline, &*clock)
                 else {
                     continue;
                 };
+                core.observe_reprobe_dequeue(clock.mono_ns());
                 #[cfg(feature = "test-fakes")]
                 if let MailboxItem::Control(ControlEvent::TestHumanLaneSnapshot { reply }) = &item {
                     let lane = core.human_tx_lane_snapshot_for_test();
@@ -856,6 +863,7 @@ pub fn try_spawn_actor_with_reaper(
                     &mut immediate_feedback,
                     &mut log_last,
                 );
+                next_tick = core.next_tick_deadline(now);
                 #[cfg(feature = "test-fakes")]
                 if is_op_finished {
                     thread_probe.after_op_finished();
@@ -919,6 +927,16 @@ pub fn try_spawn_actor_with_reaper(
 }
 
 /// 啟動 actor thread。
+/// 正式保底照常推進；測試把同一項漏喚醒診斷視為失敗。
+pub(crate) fn check_idle_safety(core: &SessionCore, now: u64, deadline_due: bool) {
+    if !deadline_due && core.idle_work_overdue(now) {
+        crate::daemon_log::line(crate::daemon_log::Level::Debug,
+            "閒置保底發現逾期工作（J25）：期限喚醒遺漏");
+        #[cfg(feature = "test-fakes")]
+        panic!("J25：保底不得補救遺漏的工作");
+    }
+}
+
 pub fn spawn_actor(
     core: SessionCore,
     mailbox: Mailbox,
@@ -994,7 +1012,8 @@ fn dispatch(
         MailboxItem::Control(ControlEvent::Timer(_)) => (None, "Timer"),
         MailboxItem::Control(ControlEvent::StateCommitted { .. }) => (None, "StateCommitted"),
         MailboxItem::Control(ControlEvent::SessionEventDelivered { .. }) => (None, "SessionEventDelivered"),
-        MailboxItem::Control(ControlEvent::Tick) => (None, "Tick"),
+        MailboxItem::Control(ControlEvent::Tick | ControlEvent::CheckDeadlines) => (None, "Tick"),
+        MailboxItem::Control(ControlEvent::AdmissionChanged) => (None, "AdmissionChanged"),
         // P8 Task 8：flash 事件的 `FlashReply` 隨事件移入 core；panic 時被丟棄，呼叫端以通道斷線收斂。
         MailboxItem::Control(ControlEvent::FlashSyncProbeStart { .. }) => {
             (None, "FlashSyncProbeStart")
@@ -1081,6 +1100,8 @@ fn dispatch(
                 | ControlEvent::LoginFinished { .. }
                 | ControlEvent::SessionEventDelivered { .. }
                 | ControlEvent::Tick
+                | ControlEvent::CheckDeadlines
+                | ControlEvent::AdmissionChanged
                 | ControlEvent::ShutdownGate { .. }
                 | ControlEvent::ShutdownFlushWaiters
                 | ControlEvent::RecoveryStart { .. }

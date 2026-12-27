@@ -157,6 +157,7 @@ pub fn pause_on_snapshot_accepted(
         resume_rx,
     });
     rx.set_snapshot_wait_accepted_hook_for_test(Some(watch.hook()));
+    rx.wake_snapshot_observer_for_test();
     (matched_rx, resume_tx)
 }
 
@@ -187,6 +188,7 @@ pub fn pause_on_snapshot_evaluated(
         resume_rx,
     });
     rx.set_snapshot_wait_evaluated_hook_for_test(Some(watch.hook()));
+    rx.wake_snapshot_observer_for_test();
     (matched_rx, resume_tx)
 }
 
@@ -210,6 +212,11 @@ pub const DEVICE_BY_ID: &str = "/s/by-id/usb-A";
 pub const REAL_PATH: &str = "/fake/tty-A";
 const START_MONO_NS: u64 = 1_000_000_000;
 const START_WALL_US: i64 = 1_790_000_000_000_000;
+
+thread_local! {
+    /// 下一個由本執行緒建立的 ManagerRig 採用的 `windows.serial_console` 設定；用過即清。
+    pub static NEXT_SERIAL_CONSOLE: std::cell::RefCell<Option<sw_proto::config_types::SerialConsoleMap>> = const { std::cell::RefCell::new(None) };
+}
 
 pub const SHELL_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, act_no: 1, alias: t+1, device_by_id: /s/by-id/usb-A}\n";
 pub const PASSTHROUGH_PROFILE: &str = "profiles:\n  p:\n    platform: passthrough\n    ready_probe: ''\ntargets:\n  - {com: COM0, profile: p, act_no: 1, alias: p+1, device_by_id: /s/by-id/usb-A}\n";
@@ -836,6 +843,8 @@ impl CoreHarness {
         while left > Duration::ZERO {
             let step = left.min(Duration::from_secs(1));
             left -= step;
+            // sans-IO core 要先代收 reader 的完成通知，才可等待所有執行緒靜止。
+            self.settle_pending_reader_finalize_for_test();
             self.clock.settle("CoreHarness::advance 推進前");
             self.clock.advance(step);
             let now = self.clock.mono_ns();
@@ -1348,6 +1357,10 @@ impl EffectExecutor for RigExec {
 
     fn execute(&mut self, e: Effect, tx: &sw_core::mailbox::ControlSender, safety: &sw_core::mailbox::ControlSender) {
         match e {
+            Effect::WatchBindConsole { receipt, .. } => {
+                // sans-IO 執行器沒有實體 hub；真實關閉回條由 daemon loopback 回歸驗證。
+                let _ = receipt.try_send(None);
+            }
             Effect::Reply(reply, result) => {
                 let _ = reply.try_send(result);
             }
@@ -1600,6 +1613,9 @@ impl EffectExecutor for RigExec {
                 if let Some(hub) = self.hub.as_ref() {
                     hub.close(&client_id);
                 }
+            }
+            Effect::ConsoleStopSerial => {
+                if let Some(hub) = self.hub.as_ref() { hub.stop_serial(); }
             }
             Effect::ConsoleCloseAll => {
                 if let Some(hub) = self.hub.as_ref() {
@@ -2059,6 +2075,42 @@ impl ActorRig {
         rotate_bytes: u64,
         clock: Arc<FakeClock>,
     ) -> ActorRig {
+        Self::new_inner_with_clock_and_wal(profile_yaml, setup, with_hub, bg_index, rotate_bytes, clock, None)
+    }
+
+    /// C6：正式 actor／reader／hub，只替換 WAL 目的地與 UART／console。
+    pub fn c6_counting_rig(native_dir: Option<PathBuf>) -> ActorRig {
+        Self::new_inner_with_clock_and_wal(SHELL_PROFILE, |_| {}, true,
+            sw_core::capture::BackgroundIndex::new(), u64::MAX, FakeClock::at(0, 0), native_dir)
+    }
+
+    pub fn c6_wal_failures(&self) -> u64 { self.wal.health().write_failures }
+
+    pub fn c6_holders(&self, opened: bool) {
+        self.hub_fake.as_ref().unwrap().set_held(if opened { None } else { Some(Default::default()) });
+    }
+
+    pub fn c6_fail_wal_write(&self) {
+        self.wfs.fail_next_writes(&self.wal.wal_path(), 2,
+            sw_pal::PalError::plain(sw_pal::PalErrorKind::Io, "C6 注入 WAL 寫入失敗"));
+    }
+
+    /// C6：不發 RPC、不掃檔，只讀計數；呼叫端先等正式路徑靜止。
+    pub fn c6_counts(&self) -> ([u64; 5], u64, u64) {
+        (self.wfs.take_query_counts(), self.wal.current_seq(),
+         self.hub.as_ref().unwrap().status.c6_rx_wakes.load(Ordering::Relaxed))
+    }
+
+    pub fn c6_hub_activity(&self) -> (u64, u64) {
+        let status = &self.hub.as_ref().unwrap().status;
+        (status.c6_rx_batches.load(Ordering::Relaxed), status.loops.load(Ordering::Relaxed))
+    }
+
+    fn new_inner_with_clock_and_wal(
+        profile_yaml: &str, setup: impl FnOnce(&mut SessionCore), with_hub: bool,
+        bg_index: Arc<sw_core::capture::BackgroundIndex>, rotate_bytes: u64,
+        clock: Arc<FakeClock>, native_dir: Option<PathBuf>,
+    ) -> ActorRig {
         // T1：測試執行緒每次推進假時鐘之前都先等到靜止；刻意不等者用 `advance_now` 並註明窗口由什麼保證。
         clock.settle_on_advance();
         let profile = profile_of(profile_yaml);
@@ -2067,10 +2119,10 @@ impl ActorRig {
         let wfs = FakeWalFs::new();
         let wal = Arc::new(WalWriter::open(
             WalConfig {
-                dir: PathBuf::from("/fake/wal"),
+                dir: native_dir.clone().unwrap_or_else(|| PathBuf::from("/fake/wal")),
                 rotate_bytes,
             },
-            wfs.clone(),
+            if native_dir.is_some() { Arc::new(sw_pal::wal_fs::NativeWalFs) as Arc<dyn sw_pal::wal_fs::WalFs> } else { wfs.clone() },
             clock.clone(),
         ));
         let fanout = WalHealthFanout::new();
@@ -3568,7 +3620,8 @@ fn assemble_manager(
         serial: serial.clone(),
         uart_excl: Arc::new(RigExcl::for_serial(&serial)),
         console,
-        windows_serial_console: None,
+        console_ports: Default::default(),
+        windows_serial_console: NEXT_SERIAL_CONSOLE.with(|next| next.borrow_mut().take()),
         caps: sw_pal::fakes::posix_caps(),
         wal: wal.clone(),
         registry: registry.clone(),
@@ -4218,6 +4271,7 @@ impl P6HarnessState {
 fn effect_kind(e: &Effect) -> &'static str {
     match e {
         Effect::Reply(..) => "Reply",
+        Effect::WatchBindConsole { .. } => "WatchBindConsole",
         Effect::PublishBinding { .. } => "PublishBinding",
         Effect::AdoptBridge { .. } => "AdoptBridge",
         Effect::OpenBridge { .. } => "OpenBridge",
@@ -4233,6 +4287,7 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::ConsoleOut { .. } => "ConsoleOut",
         Effect::ConsoleClose { .. } => "ConsoleClose",
         Effect::ConsoleCloseAll => "ConsoleCloseAll",
+        Effect::ConsoleStopSerial => "ConsoleStopSerial",
         Effect::ConsoleCloseAllExcept { .. } => "ConsoleCloseAllExcept",
         Effect::ConsoleInputBarrier { .. } => "ConsoleInputBarrier",
         Effect::ConsoleAdopt { .. } => "ConsoleAdopt",

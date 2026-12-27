@@ -184,6 +184,23 @@ impl PyDict {
         PyDict(map)
     }
 
+    /// 固定鍵巨集的共用建構器；值從暫存切片移入，不複製值樹。
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn from_literal_pairs(pairs: &mut [(&dyn ToString, PyValue)]) -> Self {
+        let mut map = IndexMap::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            let key = key.to_string();
+            let value = std::mem::replace(value, PyValue::Null);
+            if let Some(slot) = map.get_mut(&key) {
+                *slot = value;
+            } else {
+                map.insert(key, value);
+            }
+        }
+        PyDict(map)
+    }
+
     /// 插入鍵值；已存在的 key 改值、位置不變。
     pub fn insert(&mut self, k: &str, v: PyValue) {
         if let Some(slot) = self.0.get_mut(k) {
@@ -411,40 +428,79 @@ pub fn repr_float(x: f64) -> String {
     out
 }
 
+/// 找出不需逐字處理的 JSON 區段；以安全的八位元組讀取略過純文字。
+fn json_plain_prefix(bytes: &[u8], ensure_ascii: bool) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let zero = |word: u64| word.wrapping_sub(LOW) & !word & HIGH;
+    let mut index = 0;
+    while bytes.len() - index >= 8 {
+        let word = u64::from_ne_bytes(bytes[index..index + 8].try_into().unwrap());
+        let controls = word.wrapping_sub(LOW * 0x20) & !word & HIGH;
+        let quotes = zero(word ^ (LOW * u64::from(b'"')));
+        let slashes = zero(word ^ (LOW * u64::from(b'\\')));
+        let ascii_escape = if ensure_ascii { (word & HIGH) | zero(word ^ (LOW * 0x7f)) } else { 0 };
+        // 借位可能產生假陽性，逐位元組找真正的邊界；不會略過需要處理的位元組。
+        if controls | quotes | slashes | ascii_escape != 0 { break; }
+        index += 8;
+    }
+    index + bytes[index..].iter().position(|&byte| {
+        byte < 0x20 || matches!(byte, b'"' | b'\\') || (ensure_ascii && byte >= 0x7f)
+    }).unwrap_or(bytes.len() - index)
+}
+
 /// 將字串以 JSON 跳脫格式寫入緩衝區。
-fn dump_str(s: &str, ensure_ascii: bool, out: &mut String) {
+#[inline(never)]
+pub(crate) fn dump_str(s: &str, ensure_ascii: bool, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0C' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                write!(out, "\\u{:04x}", c as u32).unwrap();
-            }
-            c if ensure_ascii => {
-                if c.is_ascii() && c != '\x7f' {
-                    out.push(c);
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        index += json_plain_prefix(&bytes[index..], ensure_ascii);
+        if index == bytes.len() { break; }
+        out.push_str(&s[start..index]);
+        // ASCII 跳脫位元組必在 UTF-8 邊界；非 ASCII 則一次消費完整字元。
+        let c = s[index..].chars().next().unwrap();
+        dump_escaped_char(c, ensure_ascii, out);
+        index += c.len_utf8();
+        start = index;
+    }
+    out.push_str(&s[start..]);
+    out.push('"');
+}
+
+/// 共用跳脫輸出，純文字區段不逐字元附加。
+#[inline(never)]
+fn dump_escaped_char(c: char, ensure_ascii: bool, out: &mut String) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\x08' => out.push_str("\\b"),
+        '\x0C' => out.push_str("\\f"),
+        c if (c as u32) < 0x20 => {
+            write!(out, "\\u{:04x}", c as u32).unwrap();
+        }
+        c if ensure_ascii => {
+            if c.is_ascii() && c != '\x7f' {
+                out.push(c);
+            } else {
+                let cp = c as u32;
+                if cp <= 0xFFFF {
+                    write!(out, "\\u{:04x}", cp).unwrap();
                 } else {
-                    let cp = c as u32;
-                    if cp <= 0xFFFF {
-                        write!(out, "\\u{:04x}", cp).unwrap();
-                    } else {
-                        let u = cp - 0x10000;
-                        let high = 0xD800 + (u >> 10);
-                        let low = 0xDC00 + (u & 0x3FF);
-                        write!(out, "\\u{:04x}\\u{:04x}", high, low).unwrap();
-                    }
+                    let u = cp - 0x10000;
+                    let high = 0xD800 + (u >> 10);
+                    let low = 0xDC00 + (u & 0x3FF);
+                    write!(out, "\\u{:04x}\\u{:04x}", high, low).unwrap();
                 }
             }
-            c => out.push(c),
         }
+        c => out.push(c),
     }
-    out.push('"');
 }
 
 enum DumpFrame<'a> {
@@ -755,6 +811,10 @@ fn parse_string(
     let mut idx = start_quote + 1;
 
     while idx < bytes.len() {
+        let end = idx + json_plain_prefix(&bytes[idx..], false);
+        out.push_str(&s[idx..end]);
+        idx = end;
+        if idx == bytes.len() { break; }
         let b = bytes[idx];
         if b == b'"' {
             return Ok((out, idx + 1));
@@ -846,12 +906,6 @@ fn parse_string(
             }
         } else if b < 0x20 {
             return Err(decode_error(s, idx, "Invalid control character at"));
-        } else {
-            // 一般 UTF-8 字元
-            let remainder = &s[idx..];
-            let c = remainder.chars().next().unwrap();
-            out.push(c);
-            idx += c.len_utf8();
         }
     }
 
@@ -1240,6 +1294,9 @@ fn loads_with(s: &str, lone: &mut LoneSurrogates) -> Result<(PyValue, usize), Js
 /// 依插入序建立 `PyDict`：`pydict! { "k" => v, ... }`。
 #[macro_export]
 macro_rules! pydict {
+    ($($k:literal => $v:expr),* $(,)?) => {
+        $crate::pyjson::PyDict::from_literal_pairs(&mut [$((&$k as &dyn ::std::string::ToString, $crate::pyjson::PyValue::from($v))),*])
+    };
     ($($k:expr => $v:expr),* $(,)?) => {
         $crate::pyjson::PyDict::from_pairs(vec![$(($k.to_string(), $crate::pyjson::PyValue::from($v))),*])
     };
@@ -1334,6 +1391,24 @@ mod tests {
                 colno: 9,
             }))
         );
+    }
+
+    #[test]
+    fn json_word_scan_matches_every_byte_and_alignment() {
+        for ensure_ascii in [false, true] {
+            for byte in 0..=255u8 {
+                for padding in 0..24 {
+                    let mut bytes = vec![b'a'; padding];
+                    bytes.push(byte);
+                    bytes.extend_from_slice(b"abcdefghijklmnop");
+                    let expected = bytes.iter().position(|&byte| {
+                        byte < 0x20 || matches!(byte, b'"' | b'\\') || (ensure_ascii && byte >= 0x7f)
+                    }).unwrap_or(bytes.len());
+                    assert_eq!(json_plain_prefix(&bytes, ensure_ascii), expected,
+                               "位元組 {byte}、前綴 {padding}、ASCII {ensure_ascii}");
+                }
+            }
+        }
     }
 
     #[test]

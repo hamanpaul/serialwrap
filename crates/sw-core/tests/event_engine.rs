@@ -724,8 +724,8 @@ fn queued_recovery_keeps_decision_before_stall_persistence_recovers() {
         if initially_enabled { engine.com_disable("COM0").unwrap(); }
         else { engine.com_enable("COM0").unwrap(); }
         std::fs::remove_dir(&latch).unwrap();
-        // 第一次重試交付 STALL；下一個 actor 事件才交付恢復，保持正式順序。
-        actor.feed(ControlEvent::Tick);
+        // 重試期限到達時交付 STALL；下一個 actor 事件交付恢復，保持正式順序。
+        actor.advance(Duration::from_secs(1));
         actor.feed(ControlEvent::Tick);
         // 同 matcher FIFO 的屏障，確認兩筆事件已處理後才停 worker。
         let barrier = rule.replace("\"stall\"", "\"barrier\"").replace("COM0", "COM1");

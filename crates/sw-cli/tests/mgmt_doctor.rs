@@ -1767,10 +1767,10 @@ fn pyyaml_import_failure_is_not_installed_with_fix() {
     let t = TestEnv::posix().with_doctor_bundle_except("3.12.7", &[PYYAML_CODE]);
     let rt = runtime_path(&t);
     let t = t.with_command(
-        &[rt.as_str(), "-I", "-B", "-c", PYYAML_CODE],
-        1,
+        &[rt.as_str(), "-I", "-B", "-c", sw_cli::doctor_cmd::RUNTIME_PROBE_CODE],
+        0,
+        r#"[[0,"3.12.7\n",""],[1,"","ModuleNotFoundError: yaml"]]"#,
         "",
-        "ModuleNotFoundError: yaml",
     );
     let (rc, out, _) = t.run(&["doctor"]);
     assert_eq!(rc, 0);
@@ -1809,7 +1809,7 @@ fn windows_pyserial_import_failure_is_not_installed_with_fix() {
 fn python_runtime_nonzero_rc_is_unrunnable() {
     let t = TestEnv::posix().with_doctor_bundle_except("3.12.7", &[PY_VERSION_CODE]);
     let rt = runtime_path(&t);
-    let t = t.with_command(&[rt.as_str(), "-I", "-B", "-c", PY_VERSION_CODE], 2, "", "boom");
+    let t = t.with_command(&[rt.as_str(), "-I", "-B", "-c", sw_cli::doctor_cmd::RUNTIME_PROBE_CODE], 0, r#"[[2,"","boom"],[0,"6.0.1\n",""]]"#, "");
     let (rc, out, _) = t.run(&["doctor"]);
     assert_eq!(rc, 0);
     let doc = json(&out);
@@ -1825,7 +1825,7 @@ fn runtime_spawn_error_is_unrunnable_not_not_installed() {
     let t = TestEnv::posix().with_doctor_bundle_except("3.12.7", &[PYYAML_CODE]);
     let rt = runtime_path(&t);
     let t = t.with_command_err(
-        &[rt.as_str(), "-I", "-B", "-c", PYYAML_CODE],
+        &[rt.as_str(), "-I", "-B", "-c", sw_cli::doctor_cmd::RUNTIME_PROBE_CODE],
         PalErrorKind::NotFound,
         "no such file",
     );
@@ -1842,7 +1842,7 @@ fn runtime_spawn_error_is_unrunnable_not_not_installed() {
 fn runtime_timeout_is_unrunnable_not_not_installed() {
     let t = TestEnv::posix().with_doctor_bundle_except("3.12.7", &[PYYAML_CODE]);
     let rt = runtime_path(&t);
-    let t = t.with_command(&[rt.as_str(), "-I", "-B", "-c", PYYAML_CODE], -1, "", "TIMEOUT");
+    let t = t.with_command(&[rt.as_str(), "-I", "-B", "-c", sw_cli::doctor_cmd::RUNTIME_PROBE_CODE], 0, r#"[[0,"3.12.7\n",""],[-1,"","TIMEOUT"]]"#, "");
     let (rc, out, _) = t.run(&["doctor"]);
     assert_eq!(rc, 0);
     let doc = json(&out);

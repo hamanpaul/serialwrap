@@ -129,6 +129,23 @@ fn q6_health_status_scans_proc_once_regardless_of_session_count() {
     );
 }
 
+/// C8：已知 daemon 的 fd 也只掃一次；每次 RPC 重取，不沿用上一個請求的結果。
+#[test]
+fn c8_health_status_scans_daemon_fds_once_per_request() {
+    let mut counts = Vec::new();
+    for n in [0usize, 1, 4, 8] {
+        let r = rig(n);
+        for _ in 0..2 {
+            let before = r.procs.multi_open_fd_scans();
+            let out = r.call("health.status", "{}");
+            assert_eq!(out.get("ok"), Some(&PyValue::Bool(true)), "{}", j(&out));
+            counts.push((n, r.procs.multi_open_fd_scans() - before));
+        }
+    }
+    eprintln!("C8 fd 掃描（session 數, 次數）：{counts:?}");
+    assert!(counts.iter().all(|(_, scans)| *scans == 1), "{counts:?}");
+}
+
 /// Q6（審查 V053-ecf0850-4）：沒有任何 session（開機中、全部移除）時 `session.list` 不掃描 `/proc`——同 0.5.2，
 /// 沒有 actor 的 session 不取快照。
 #[test]

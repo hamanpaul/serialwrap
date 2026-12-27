@@ -302,7 +302,7 @@ fn tcp_accept_sets_nodelay_and_label_shape() {
 #[test]
 fn tcp_listener_reuseaddr() {
     let l = sw_pal::native().console.bind_tcp_console().unwrap();
-    assert!(sw_pal::testutil::reuseaddr(&*l));
+    assert_eq!(sw_pal::testutil::reuseaddr(&*l), sw_pal::native().caps.path_flavor != sw_pal::PalPathFlavor::Windows, "SC-40 P5：Winsock 改用獨占綁定，POSIX 保留重啟所需的 reuseaddr");
 }
 
 #[test]

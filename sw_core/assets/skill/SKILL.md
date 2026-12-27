@@ -35,6 +35,12 @@ reload 不斷線、不送 UART TX，保留 human console、lease、capture 與�
 
 `PROFILE_RELOAD_INVALID`：依 file／reason 修正檔案後重試；`PROFILE_RELOAD_CONFLICT`：依 conflicts 的 session／files 排除 owner、重複宣告或上限衝突。兩者均保留舊 catalog。舊 daemon 回 `METHOD_NOT_FOUND` 時 CLI 提示升級並 exit 2，不會代為重啟。
 
+## 固定 TCP console 埠（Rust 0.5.3，issue 280）
+
+在 `config.yaml` 設定 `windows.console_ports: {COM20: 5020}`，key 是實體裝置 by_id（Windows 為實體 COM 名），不是 session 的 COM 編號。只接受 1024～65535 的整數；格式錯、重複或等於 daemon RPC port 的相關筆目會被忽略並記 WARNING，由 `doctor` 指出。未設定仍隨機；TCP 只綁 `127.0.0.1`，Windows 採獨占綁定，已接受的 socket 關閉時以零 linger 送 TCP reset，可能丟棄尚未送出的 console 輸出，以免等待狀態阻擋停止後立即重綁。
+
+指定埠綁不到時只記一次 WARNING 並退回隨機埠。以 `session list` 的 `console_endpoint` 連線，同時檢查 `console_port_configured`、`console_port_fallback` 與 `console_port_error`；`console_port_endpoint` 為 listener 的診斷地址，RELEASED 時仍保留（`console_endpoint` 維持 null）；指定與隨機 bind 都失敗時端點為 null，原因包含兩次失敗，後續 attach 成功更新診斷。`doctor` 顯示原因與實際端點，無 listener 時明示，無法取得清單時不宣稱成功。reattach、clear、換 template 保留同一個 session listener 與 port（含 fallback）；異板改綁先關閉舊 listener 與全部 clients，再依新裝置設定重建；session 移除或 daemon 停止也會關閉 listener。修改這項設定需重啟 daemon，`daemon reload` 不讀 config.yaml。Python 0.4.x 不變。
+
 ## 何時該使用
 - 需要多 Agent 共用同一 UART 並保證單寫入仲裁。
 - 需要完整 RAW log（含 timestamp/source/cmd_id/seq/crc）做回放或稽核。
@@ -630,6 +636,12 @@ systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 
 <!-- END: generated-fact marker="session-last-errors" -->
 
 Python 0.4.x 的 `PROMPT_TIMEOUT`：命令送出後等不到 prompt，且 CTRL_C／CTRL_D 皆未恢復（或 boot quiet 期間跳過強制按鍵）時，`_transition_to_attached` 會將 session 轉為 ATTACHED。
+
+## Windows com0com 序列 console（Rust 0.5.3，issue 393）
+
+DUT 移除時會釋放 console handle 並取消尚未到期或仍在開啟中的重開；下次 bridge 接上才重新啟用。設定名稱會以同一次裝置掃描確認的同板名稱解析，`COM20` 與 `\\.\COM20` 可互查；同板別名改綁仍關閉舊 hub、建立新 hub 並重開同一 pair，異板只採用新板的 pair。名稱或 pair 有歧義時不開啟並記 WARNING。
+
+在 `config.yaml` 的 `windows.serial_console` 以 DUT 的 COM 名對應 `{console_port: COM22, peer_port: COM23}`；daemon 持有 COM22，人類開 COM23。peer 未開或關閉只丟逾時顯示，保留 handle；真正 I/O 錯誤以遞增間隔重開。`session list`／`console-list` 的 `serial_console` 顯示 transport、peer 與失敗原因。建立專用 pair、選用 FriendlyName 與 ComDB 保留號碼的處理見 `SKILL_WINDOWS.md`「com0com 序列 console」與 README 同節。
 
 ## 參考檔案
 - `README.md`

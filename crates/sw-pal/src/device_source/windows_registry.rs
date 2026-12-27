@@ -336,6 +336,11 @@ fn open_key(key: &str) -> Result<RegistryHandle, u32> {
 
 fn open_user_environment(write: bool) -> Result<RegistryHandle, u32> {
     let relative = wide_null("Environment");
+    // 測試只把本執行緒的使用者環境路徑導向拋棄式 HKCU 子鍵，正式版不編入。
+    #[cfg(test)]
+    let relative = coverage_hkcu::ENVIRONMENT.with(|path| {
+        path.borrow().as_deref().map(wide_null).unwrap_or(relative)
+    });
     let mut handle = std::ptr::null_mut();
     if write {
         let mut disposition = 0u32;
@@ -584,3 +589,7 @@ mod coverage_v053 {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "windows_registry_coverage_tests.rs"]
+mod coverage_hkcu;

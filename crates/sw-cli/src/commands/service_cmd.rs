@@ -644,7 +644,7 @@ fn stop_diagnostic_identities(
             }
         }
     }
-    identities.sort_by_key(|id| id.pid);
+    sw_proto::sort::stable_sort_by_key(&mut identities, |id| id.pid);
     identities.dedup_by_key(|id| id.pid);
     identities
 }

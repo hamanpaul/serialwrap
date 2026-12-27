@@ -137,6 +137,8 @@ struct Queue {
     outputs: usize,
     running: bool,
     busy: bool,
+    /// 結案後才釋放的暫存頁；只喚醒既有 writer，不占資料工作佇列。
+    heap_release_pending: bool,
     /// 刪檔失敗（例如 Windows 上被其他程式開著）者，閒置與停止時重試。
     retry_deletes: Vec<String>,
 }
@@ -162,6 +164,10 @@ pub struct Spool {
     spawned: AtomicU64,
     #[cfg(feature = "test-fakes")]
     heap_trims: AtomicU64,
+    #[cfg(feature = "test-fakes")]
+    trim_times: Mutex<Vec<Instant>>,
+    #[cfg(feature = "test-fakes")]
+    idle_trim_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for Spool {
@@ -233,6 +239,10 @@ impl Spool {
             spawned: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             heap_trims: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            trim_times: Mutex::new(Vec::new()),
+            #[cfg(feature = "test-fakes")]
+            idle_trim_hook: Mutex::new(None),
         });
         spool.sweep("啟動");
         Some(spool)
@@ -321,6 +331,15 @@ impl Spool {
         format!("{NAME_PREFIX}{}-{kind}{id:x}{NAME_SUFFIX}", self.instance)
     }
 
+    /// 結案後請既有 writer 在工作清空時整理空頁；沒有 writer 就不另外建立。
+    fn request_heap_release(&self) {
+        let mut q = lock(&self.q);
+        if q.running && !self.is_closed() {
+            q.heap_release_pending = true;
+            self.cv.notify_all();
+        }
+    }
+
     /// 排一個工作；需要時建立寫入執行緒。停止後不再接受（停止時會清掉整個目錄）。
     fn enqueue(self: &Arc<Self>, job: Job) {
         let mut q = lock(&self.q);
@@ -396,17 +415,22 @@ impl Spool {
                         q = lock(&self.q);
                         continue;
                     }
-                    // 佇列清空：搬出的內容夠多時把 malloc 留著的空頁還給系統，至多每 HEAP_TRIM_MIN_INTERVAL 一次；
+                    // 佇列清空：搬出的內容夠多或 capture 結案時，把 malloc 空頁還給系統，至多每 HEAP_TRIM_MIN_INTERVAL 一次；
                     // 還沒到間隔就等到間隔滿了再整理（之後沒有新工作時也會整理）。
                     let mut wait = self.opts.writer_idle;
-                    if moved >= HEAP_TRIM_AFTER_BYTES {
+                    if moved >= HEAP_TRIM_AFTER_BYTES || q.heap_release_pending {
                         match last_trim.map(|t| t.elapsed()) {
                             Some(since) if since < HEAP_TRIM_MIN_INTERVAL => wait = HEAP_TRIM_MIN_INTERVAL - since,
                             _ => {
+                                // 解鎖前消費請求；整理期間的新請求仍留給下一輪。
+                                q.heap_release_pending = false;
                                 drop(q);
                                 crate::spool_fs::release_free_heap();
                                 #[cfg(feature = "test-fakes")]
-                                self.heap_trims.fetch_add(1, Ordering::SeqCst);
+                                {
+                                    lock(&self.trim_times).push(Instant::now());
+                                    self.heap_trims.fetch_add(1, Ordering::SeqCst);
+                                }
                                 last_trim = Some(Instant::now());
                                 moved = 0;
                                 q = lock(&self.q);
@@ -417,17 +441,27 @@ impl Spool {
                     self.cv.notify_all();
                     let (guard, timeout) = self.cv.wait_timeout(q, wait).unwrap_or_else(|e| e.into_inner());
                     q = guard;
-                    if timeout.timed_out() && q.jobs.is_empty() && !self.is_closed() && moved < HEAP_TRIM_AFTER_BYTES {
+                    if timeout.timed_out() && q.jobs.is_empty() && !self.is_closed() && moved < HEAP_TRIM_AFTER_BYTES && !q.heap_release_pending {
                         // 閒置收工前：灌入結束後其他執行緒才釋放的暫存（RX 佇列等）也一併還給系統。整理期間若又有
                         // 新工作就繼續處理（`running` 仍為 true，新工作不會另建執行緒）。
                         if moved > 0 {
+                            if last_trim.is_some_and(|t| t.elapsed() < HEAP_TRIM_MIN_INTERVAL) {
+                                q.heap_release_pending = true;
+                                continue;
+                            }
                             drop(q);
                             crate::spool_fs::release_free_heap();
                             #[cfg(feature = "test-fakes")]
-                            self.heap_trims.fetch_add(1, Ordering::SeqCst);
+                            {
+                                    lock(&self.trim_times).push(Instant::now());
+                                    self.heap_trims.fetch_add(1, Ordering::SeqCst);
+                                }
+                            #[cfg(feature = "test-fakes")]
+                            if let Some(hook) = lock(&self.idle_trim_hook).take() { hook(); }
+                            last_trim = Some(Instant::now());
                             moved = 0;
                             q = lock(&self.q);
-                            if !q.jobs.is_empty() || self.is_closed() {
+                            if !q.jobs.is_empty() || self.is_closed() || q.heap_release_pending {
                                 continue;
                             }
                         }
@@ -678,6 +712,16 @@ impl Spool {
         self.heap_trims.load(Ordering::SeqCst)
     }
 
+    /// 只供測試：writer 自己記錄的整理完成時間。
+    #[cfg(feature = "test-fakes")]
+    pub fn heap_trim_times_for_test(&self) -> Vec<Instant> { lock(&self.trim_times).clone() }
+
+    /// 只供測試：停在閒置整理完成與回鎖之間，僅執行一次。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_idle_trim_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.idle_trim_hook) = Some(hook);
+    }
+
     /// 只供測試：目前佇列中的 `(總工作數, 仍存活的 Output 數, 已失效的 Output 數)`。
     #[cfg(feature = "test-fakes")]
     pub fn queue_output_counts(&self) -> (usize, usize, usize) {
@@ -794,6 +838,8 @@ struct CaptureInner {
     st: Mutex<ChunkState>,
     spool: Option<Arc<Spool>>,
     warned: AtomicBool,
+    #[cfg(feature = "test-fakes")]
+    compact_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// capture 的段：依序加入、從最舊丟掉、依序號區間讀取。有落地檔時由寫入執行緒把內容搬到檔案。
@@ -822,6 +868,8 @@ impl ChunkStore {
                 st: Mutex::new(ChunkState::default()),
                 spool,
                 warned: AtomicBool::new(false),
+                #[cfg(feature = "test-fakes")]
+                compact_hook: Mutex::new(None),
             }),
         }
     }
@@ -845,6 +893,34 @@ impl ChunkStore {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// 只供測試：索引保留的實體槽數，不是 capture 的邏輯容量。
+    #[cfg(feature = "test-fakes")]
+    pub fn index_capacity_for_test(&self) -> usize {
+        lock(&self.inner.st).slots.capacity()
+    }
+
+    /// capture 結案後歸還索引空槽；不改動保留的段或序號，寫入執行緒仍以相同鎖更新槽位。
+    #[cfg(feature = "test-fakes")]
+    pub fn shared_for_test(&self) -> Self { Self { inner: self.inner.clone() } }
+
+    #[cfg(feature = "test-fakes")]
+    pub fn set_compact_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.inner.compact_hook) = Some(hook);
+    }
+
+    pub fn compact_index(&self) {
+        #[cfg(feature = "test-fakes")]
+        if let Some(hook) = lock(&self.inner.compact_hook).take() { hook(); }
+        {
+            let mut st = lock(&self.inner.st);
+            compact_slots(&mut st.slots, |slots, len| slots.try_reserve_exact(len));
+        }
+        // 先解除索引鎖，再取得工作佇列鎖；沿用原有整理間隔及 writer。
+        if let Some(spool) = &self.inner.spool {
+            spool.request_heap_release();
+        }
     }
 
     /// 加入一段（`chars`＝字元數）。有落地檔時排寫入工作，本執行緒不碰檔案。
@@ -964,6 +1040,56 @@ impl ChunkStore {
             }
         }
         r
+    }
+}
+
+// 先以可失敗的預留取得全部空間，再搬移 Slot；記憶體吃緊時保留原索引與所有內容。
+fn compact_slots(
+    slots: &mut VecDeque<Slot>,
+    reserve: impl FnOnce(&mut VecDeque<Slot>, usize) -> Result<(), std::collections::TryReserveError>,
+) {
+    let spare = slots.capacity() - slots.len();
+    if spare.saturating_mul(4) < slots.capacity() || spare * std::mem::size_of::<Slot>() < 64 * 1024 { return; }
+    let mut compacted = VecDeque::new();
+    if reserve(&mut compacted, slots.len()).is_err() { return; }
+    while let Some(slot) = slots.pop_front() { compacted.push_back(slot); }
+    *slots = compacted;
+}
+
+#[cfg(test)]
+mod compact_index_tests {
+    use super::*;
+
+    #[test]
+    fn small_savings_skip_allocation_but_large_savings_preserve_order() {
+        for (capacity, len, should_move) in [(4096, 4095, false), (1024, 512, false), (8192, 6145, false), (8192, 4096, true)] {
+            let mut slots = VecDeque::with_capacity(capacity);
+            for chars in 0..len { slots.push_back(Slot::Mem { text: Arc::from("中"), chars }); }
+            let mut moved = false;
+            compact_slots(&mut slots, |dst, n| { moved = true; dst.try_reserve_exact(n) });
+            assert_eq!(moved, should_move);
+            assert_eq!(slots.iter().map(Slot::chars).collect::<Vec<_>>(), (0..len).collect::<Vec<_>>());
+            assert_eq!(slots.capacity(), if should_move { len } else { capacity });
+        }
+    }
+
+    #[test]
+    fn reservation_failure_preserves_wrapped_slots_and_capacity() {
+        let mut slots = VecDeque::with_capacity(4096);
+        for chars in 0..6143 {
+            if slots.len() == 2048 { slots.pop_front(); }
+            slots.push_back(Slot::Mem { text: Arc::from("中文"), chars });
+        }
+        assert!(!slots.as_slices().1.is_empty(), "必須覆蓋跨過環形尾端的索引");
+        let capacity = slots.capacity();
+        let before: Vec<_> = slots.iter().map(Slot::chars).collect();
+        compact_slots(&mut slots, |_, _| {
+            // 容量溢位和分配失敗走同一個 Err 分支；不耗盡主機記憶體。
+            Err(Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err())
+        });
+        assert_eq!(slots.capacity(), capacity);
+        assert_eq!(slots.iter().map(Slot::chars).collect::<Vec<_>>(), before);
+        assert!(slots.iter().all(|slot| matches!(slot, Slot::Mem { text, .. } if &**text == "中文")));
     }
 }
 

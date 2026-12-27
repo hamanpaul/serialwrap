@@ -18,6 +18,80 @@ pub struct PairInfo {
     pub b_name: String,
 }
 
+/// helper 專用：兩端名稱各自嘗試，權限或登錄失敗只收集警告。
+pub fn set_friendly_names_with(
+    pair: &PairInfo, physical: &str,
+    update: &mut dyn FnMut(&str, &str) -> PalResult<()>,
+) -> PalResult<Vec<String>> {
+    validate_port(&pair.a_name)?;
+    validate_port(&pair.b_name)?;
+    validate_port(physical)?;
+    let mut warnings = Vec::new();
+    for (port, name) in [
+        (&pair.a_name, format!("c0c-{}", physical.to_ascii_uppercase())),
+        (&pair.b_name, format!("c0c-swrap-{}-{}", pair.a_name.to_ascii_uppercase(), physical.to_ascii_uppercase())),
+    ] {
+        if let Err(error) = update(port, &name) {
+            warnings.push(format!("{port} FriendlyName 未更新（需系統管理員）：{}", error.py_message));
+        }
+    }
+    Ok(warnings)
+}
+
+/// 只有提權的 sw-com0com-helper 呼叫；daemon 不呼叫此寫入介面。
+pub fn set_friendly_names(pair: &PairInfo, physical: &str) -> PalResult<Vec<String>> {
+    set_friendly_names_with(pair, physical, &mut write_friendly_name)
+}
+
+#[cfg(unix)]
+fn write_friendly_name(_port: &str, _name: &str) -> PalResult<()> {
+    Err(PalError::plain(PalErrorKind::Unsupported, "FriendlyName 僅支援 Windows"))
+}
+
+#[cfg(windows)]
+fn write_friendly_name(port: &str, name: &str) -> PalResult<()> {
+    use crate::device_source::windows_registry::WinRegistryView;
+    use windows_sys::Win32::System::Registry::{RegOpenKeyExW, RegCloseKey, RegSetValueExW,
+        HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_SZ};
+    let registry = WinRegistryView;
+    let root = r"HKLM\SYSTEM\CurrentControlSet\Enum\com0com";
+    let mut matches = Vec::new();
+    // 只接受 com0com 的裝置樹及 Service，絕不因 COM 名稱相同改到實體 UART。
+    for device in registry.enum_subkeys(root)? {
+        let device_key = format!(r"{root}\{device}");
+        for instance in registry.enum_subkeys(&device_key)? {
+            let key = format!(r"{device_key}\{instance}");
+            if registry.query_string(&key, "Service")?.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("com0com"))
+                && registry.query_string(&format!(r"{key}\Device Parameters"), "PortName")?.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(port)) {
+                matches.push(key);
+            }
+        }
+    }
+    if matches.len() != 1 {
+        return Err(PalError::plain(PalErrorKind::NotFound, format!("找不到唯一的 com0com 裝置 {port}")));
+    }
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let key = wide(matches[0].strip_prefix("HKLM\\").unwrap());
+    let mut handle = std::ptr::null_mut();
+    // SAFETY: 路徑與值皆以 NUL 結尾；handle 只由此處持有，成功開啟後恰好關閉一次。
+    let code = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.as_ptr(), 0, KEY_SET_VALUE, &mut handle) };
+    if code != 0 { return Err(crate::traits::windows_win32_error(code)); }
+    let value = wide(name);
+    let field = wide("FriendlyName");
+    let code = unsafe { RegSetValueExW(handle, field.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), (value.len() * 2) as u32) };
+    unsafe { RegCloseKey(handle); }
+    if code == 0 { Ok(()) } else { Err(crate::traits::windows_win32_error(code)) }
+}
+
+/// setupc 的錯誤有時只印在 stdout；失敗時保留兩條輸出，不吞掉 ComDB 原因。
+pub fn setupc_result(success: bool, code: i32, stdout: &[u8], stderr: &[u8]) -> PalResult<String> {
+    let stdout = String::from_utf8_lossy(stdout);
+    if success { return Ok(stdout.into_owned()); }
+    Err(PalError::plain(PalErrorKind::Io, format!(
+        "setupc 結束碼 {code}：stdout={}；stderr={}", stdout.trim(), String::from_utf8_lossy(stderr).trim()
+    )))
+}
+
 /// 從 com0com 唯讀登錄參數列出完整 pair，供未提權的 CLI 查詢安裝狀態。
 pub fn list_pairs_from_registry(registry: &dyn RegistryView) -> PalResult<Vec<PairInfo>> {
     use std::collections::BTreeMap;
@@ -182,17 +256,7 @@ fn run_setupc(setupc: &Path, args: &[String]) -> PalResult<String> {
     let output = setupc_command(setupc, args)
         .output()
         .map_err(|error| PalError::plain(PalErrorKind::Io, format!("無法執行 setupc：{error}")))?;
-    if !output.status.success() {
-        return Err(PalError::plain(
-            PalErrorKind::Io,
-            format!(
-                "setupc 結束碼 {}：{}",
-                output.status.code().unwrap_or(-1),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    setupc_result(output.status.success(), output.status.code().unwrap_or(-1), &output.stdout, &output.stderr)
 }
 
 #[cfg(unix)]

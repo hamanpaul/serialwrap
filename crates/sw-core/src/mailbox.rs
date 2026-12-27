@@ -197,6 +197,10 @@ pub enum ControlEvent {
         result: Result<(), PalError>,
     },
     Tick,
+    /// 真正期限、保底或 reader 結算通知：逐項檢查期限，不強制零秒窗口同時刻收尾。
+    CheckDeadlines,
+    /// admission 變動只重評真正期限，不強制零秒 capture 同時刻收尾。
+    AdmissionChanged,
     /// 停機 gate：不終止目前前景工作，但立即阻止新命令出列並沖刷 queued commands。
     ShutdownGate {
         reply: Reply,
@@ -414,6 +418,8 @@ pub enum MailboxItem {
 /// 有界 mailbox：一般 control 與 safety control 各依 `control_cap` 限制，data 依 `data_cap` 限制；
 /// 依賴 RX 的 control 另有 stash、pending 與有界延伸 queue。
 pub struct Mailbox {
+    /// admission 解凍或完成時重算期限；先訂閱後讀 gate，避免停放空窗。
+    state_changes: Receiver<()>,
     control_tx: ControlSender,
     control_rx: ControlReceiver,
     safety_tx: ControlSender,
@@ -490,6 +496,7 @@ impl Mailbox {
         let (safety_tx, safety_rx) = box_bounded(control_cap);
         let (data_tx, data_rx) = gated(data_cap);
         Mailbox {
+            state_changes: crossbeam_channel::never(),
             control_tx,
             control_rx,
             safety_tx,
@@ -684,6 +691,10 @@ impl Mailbox {
         });
     }
 
+    pub(crate) fn set_state_changes(&mut self, changes: Receiver<()>) {
+        self.state_changes = changes;
+    }
+
     fn recv_next_inner(
         &mut self,
         processed: (u64, u64),
@@ -833,6 +844,7 @@ impl Mailbox {
                 self.head_drain_expiry().into_iter().collect(),
                 &self.settle_wake,
                 &changed,
+                &self.state_changes,
                 deadline,
                 wait,
             );
@@ -885,6 +897,7 @@ impl Mailbox {
                     },
                     recv(expiry) -> _ => {},
                     recv(changed) -> _ => {},
+                    recv(self.state_changes) -> _ => return Some(MailboxItem::Control(ControlEvent::AdmissionChanged)),
                     recv(timeout) -> _ => {}
                 }
             } else {
@@ -970,6 +983,7 @@ impl Mailbox {
                     },
                     recv(expiry) -> _ => {},
                     recv(changed) -> _ => {},
+                    recv(self.state_changes) -> _ => return Some(MailboxItem::Control(ControlEvent::AdmissionChanged)),
                     recv(timeout) -> _ => {}
                 }
             }
@@ -1034,6 +1048,7 @@ fn settle_wait_lanes(
     expiry: Vec<Arc<DrainExpiry>>,
     wake: &(Sender<()>, Receiver<()>),
     changed: &Receiver<()>,
+    state_changes: &Receiver<()>,
     deadline: Option<Mono>,
     wait: Option<Duration>,
 ) -> Option<Duration> {
@@ -1042,9 +1057,11 @@ fn settle_wait_lanes(
         return wait;
     }
     let (s, d, c) = (safety.clone(), data.clone(), control.cloned());
+    let state_pending = state_changes.clone();
     let expiry_changed: Vec<_> = expiry.iter().map(|flag| flag.changed.1.clone()).collect();
     let mut spec = ParkSpec::new("actor mailbox").pending(move || {
-        !s.is_empty()
+        !state_pending.is_empty()
+            || !s.is_empty()
             || !d.is_empty()
             || c.as_ref().is_some_and(|c| !c.is_empty())
             || expiry
@@ -1066,6 +1083,7 @@ fn settle_wait_lanes(
     }
     select.recv(&wake.1);
     select.recv(changed);
+    select.recv(state_changes);
     for changed in &expiry_changed { select.recv(changed); }
     match wait { Some(wait) => { let _ = select.ready_timeout(wait); }, None => { select.ready(); } }
     drop(park);

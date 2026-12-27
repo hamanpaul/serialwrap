@@ -60,7 +60,9 @@ def _scanned_rust_sources() -> set[str]:
     return found
 
 
-def _staged(tmp_path: Path, exe_name: str, share_pair: bool = False, **extra: str) -> set[str]:
+def _staged(
+    tmp_path: Path, exe_name: str, share_pair: bool = False, *, lifecycle: bool = False, **extra: str
+) -> set[str]:
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name, body in {"cmd.exe": FAKE_CMD, "wslpath": FAKE_WSLPATH, "fsutil.exe": "#!/usr/bin/env bash\nexit 0\n"}.items():
@@ -79,11 +81,20 @@ def _staged(tmp_path: Path, exe_name: str, share_pair: bool = False, **extra: st
         cargo.write_text("#!/usr/bin/env python3\nimport json, os\nfrom pathlib import Path\np = Path(os.environ['FAKE_DIR']) / 'artifact-triple/debug'\nfor name in ('serialwrap', 'serialwrap-share-client'):\n print(json.dumps({'reason':'compiler-artifact','target':{'name':name,'kind':['bin']},'executable':str(p / (name + '.exe'))}))\n", encoding="utf-8")
         cargo.chmod(0o755)
         body = "#!/usr/bin/env bash\nfor name in serialwrap.exe serialwrap-share-client.exe; do\n test -f \"$name\" || exit 96\n test \"$(cat \"$name\")\" = \"$name\" || exit 95\ndone\n" + FAKE_EXE
+    if lifecycle:
+        # 只列印自己的 staging；假 .exe 都是文字資料，絕不啟動 Windows 程式。
+        body += '\nfind "$(dirname "$SW_TEST_DATA_DIR")" -maxdepth 1 -type f -printf "%f\\n" | sort > "$FAKE_DIR/binaries.txt"\n'
     exe.write_text(body, encoding="utf-8")
     exe.chmod(0o755)
     clean = [p for p in os.environ["PATH"].split(":") if not p.startswith("/mnt/")]
     env = {key: value for key, value in os.environ.items() if not key.startswith(("SW_WIN_", "SW_TEST_"))}
     env.update(PATH=":".join([str(bindir), *clean]), FAKE_DIR=str(tmp_path), SW_WIN_PROBE_DELAYS="0 0 0", **extra)
+    if lifecycle:
+        products = tmp_path / "formal-products"
+        products.mkdir()
+        for name in ("serialwrap.exe", "serialwrapd.exe"):
+            (products / name).write_text("同一提交的正式產物", encoding="utf-8")
+        env["SW_WIN_LIFECYCLE_FILES"] = ":".join(str(products / n) for n in ("serialwrap.exe", "serialwrapd.exe"))
     assert shutil.which("cmd.exe", path=env["PATH"]) == str(bindir / "cmd.exe")
     out = subprocess.run(
         ["bash", str(RUNNER), str(exe)], text=True, capture_output=True, env=env, check=False, timeout=300
@@ -145,3 +156,9 @@ def test_runner_does_not_pass_a_share_pair_to_other_executables(tmp_path: Path) 
     assert pair == "<unset>"
     assert "SW_TEST_SHARE_PAIR_DIR" not in wslenv
     assert [entry for entry in wslenv.split(":") if entry in unrelated] == unrelated, "無關的外層轉送項目不得更動"
+
+
+@needs_bash
+def test_runner_stages_both_formal_binaries_for_windows_lifecycle(tmp_path: Path) -> None:
+    _staged(tmp_path, "windows_lifecycle-0123456789abcdef.exe", lifecycle=True)
+    assert {"serialwrap.exe", "serialwrapd.exe"} <= set((tmp_path / "binaries.txt").read_text().splitlines())

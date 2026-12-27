@@ -652,7 +652,7 @@ fn collect_all_files(ctx: &Ctx<'_>, root: &Path) -> Result<Vec<String>, String> 
         false,
     )?;
     let mut paths: Vec<String> = files.into_iter().map(|(relative, _)| relative).collect();
-    paths.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    sw_proto::sort::stable_sort_by(&mut paths, |a, b| a.as_bytes().cmp(b.as_bytes()));
     Ok(paths)
 }
 
@@ -663,7 +663,7 @@ fn com0com_digest(
 ) -> Result<String, String> {
     let root = manifest_path(ctx, dir, component.path.trim_end_matches('/'));
     let mut paths = collect_all_files(ctx, &root)?;
-    paths.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    sw_proto::sort::stable_sort_by(&mut paths, |a, b| a.as_bytes().cmp(b.as_bytes()));
     if paths.is_empty() {
         return Err("optional/com0com 目錄沒有檔案".into());
     }

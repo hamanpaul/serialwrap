@@ -1023,7 +1023,9 @@ fn human_active_blocks_reprobe() {
         Some(nonhuman_lease.clock.mono_ns());
     nonhuman_lease.force_state(SessionState::Attached);
     nonhuman_lease.core.set_last_error_for_test(Some("PROMPT_UNAVAILABLE"), None);
-    let inactive = nonhuman_lease.advance_s(1.0);
+    // 直接修改前置狀態後，先讓 actor 於當下武裝首次重探期限。
+    let mut inactive = nonhuman_lease.feed(ControlEvent::Tick);
+    inactive.extend(nonhuman_lease.advance_s(1.0));
     assert!(has_start_login(&inactive), "lease owner 非 human 時須 probe，即使 human 剛輸入過");
 }
 

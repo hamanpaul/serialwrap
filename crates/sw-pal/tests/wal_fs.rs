@@ -366,6 +366,27 @@ mod windows_tests {
         recreated.close().unwrap();
     }
 
+    /// ACL 拒絕新增檔案時，寫入前就要看得出來；只改測試自己的暫存目錄並還原。
+    #[test]
+    fn windows_dir_writable_detects_denied_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let icacls = |args: &[&str]| {
+            let status = std::process::Command::new("icacls.exe").arg(dir.path()).args(args)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).status().unwrap();
+            assert!(status.success(), "icacls {args:?}：{status:?}");
+        };
+        let fs = NativeWalFs;
+        assert!(fs.dir_writable(dir.path()));
+        icacls(&["/deny", "*S-1-1-0:(WD)", "/q"]);
+        let denied = fs.dir_writable(dir.path());
+        let write = std::fs::write(dir.path().join("denied"), b"x");
+        icacls(&["/remove:d", "*S-1-1-0", "/q"]);
+        assert!(write.is_err(), "對照：ACL 確實擋下寫入");
+        assert!(!denied);
+        assert!(fs.dir_writable(dir.path()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "檢查不得留下檔案");
+    }
+
     #[test]
     fn windows_dir_writable_ignores_readonly_directory_attribute() {
         let dir = tempfile::tempdir().unwrap();

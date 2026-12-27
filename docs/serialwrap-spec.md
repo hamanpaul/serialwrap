@@ -312,6 +312,32 @@ Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifet
 - 內部路徑（human console 行 `human:<client_id>`、`recover_session`、self-test、login probe）直接進
   arbiter／bridge，不經此驗證。
 
+### 5.4 com0com 序列 console（Rust 0.5.3，issue 393）
+
+`serialwrap setup --with-com0com` 安裝選用驅動；另在系統管理員 PowerShell 以 bundle 的 helper 建立 **console 專用** pair（與 DUT 的 COM20:COM21 分開）：
+
+```powershell
+& '<bundle>\bin\sw-com0com-helper.exe' install --pair CNCA0=COM22,CNCB0=COM23 --physical-port COM3
+```
+
+`COM3` 是實體 DUT 的識別名稱，這個命令不會開啟它。`--physical-port` 可省略；指定時將 COM22 的 FriendlyName 設成 `c0c-COM3`、COM23 設成 `c0c-swrap-COM22-COM3`。更新名稱需要系統管理員；失敗只警告，不影響 pair 或 daemon。daemon 本身不寫登錄。
+
+在 `config.yaml` 設定，再重新啟動 daemon：
+
+```yaml
+windows:
+  serial_console:
+    COM3: {console_port: COM22, peer_port: COM23}
+```
+
+daemon 獨占 **COM22**；人類在 Tera Term／PuTTY 的 **Serial 模式開 COM23**，不要開 COM22 或直接開 DUT。只有連上的對應 session 才會開 console 埠；peer 未開或開後關閉時，daemon 仍持有 COM22。寫入逾時且沒有前進會丟棄該 console 的顯示，之後有新輸出再試，不重播已丟棄內容；UART、WAL 與其他 console 不受影響。真正裝置 I/O 錯誤才關閉並依 1、2、4、8、16、30 秒退避重開；成功歸零，主動移除 console、session 結束或 daemon 停止則取消重開並釋放 handle。
+
+DUT 移除時會釋放 console handle 並取消尚未到期或仍在開啟中的重開；下次 bridge 接上才重新啟用。設定名稱會以同一次裝置掃描確認的同板名稱解析，`COM20` 與 `\\.\COM20` 可互查；同板別名改綁仍關閉舊 hub、建立新 hub 並重開同一 pair，異板只採用新板的 pair。名稱或 pair 有歧義時不開啟並記 WARNING。
+
+`serialwrap session list` 與 `serialwrap session console-list --selector COM0` 的 `serial_console` 提供 `transport: com0com`、`console_port`、`peer_port`、`connected`、`error`；console 列也附 transport 與 peer，沒開成時可從 error 看原因。開啟／關閉／重開記 INFO，開不起來記 WARNING；相同錯誤在恢復前不重複記錄。
+
+若 setupc 回報 COM 號被 **ComDB 保留／logged as in use**，先在裝置管理員開啟「顯示隱藏的裝置」，確認號碼是否仍屬於有效或離線裝置。優先選另一組未占用號碼並同步修改設定；只在確認舊裝置已淘汰後，才由管理員移除其隱藏裝置／解除舊號碼保留。不要強制搶占、直接改寫 ComDB，或移除仍在使用的埠。helper 會保留 setupc stdout／stderr 的原因供判斷。
+
 ## 6. Execution Modes
 
 ### 6.1 line
@@ -786,6 +812,10 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
   - **Windows 只有兩級**：先以能收緊權限的存取權開檔；被拒絕時改用 0.5.2 原本的開檔參數照常寫入，並記為收緊失敗。
   - **已知限制**：升級後尚未追加就執行 `wal reset`，尚未開過寫入 handle 的非空現行檔以原權限歸檔（`wal reset` 與讀取端行為不變）。
   - **不變**：WAL 格式、輪替、外部刪檔後重建、讀取與 `wal export`、`wal reset` 的行為與錯誤類別不變；收緊只在開檔時做一次，寫入熱路徑不增加系統呼叫。Python 0.4.x 不改（維持 `0666` 扣 umask）。
+
+**接收熱路徑（Rust 0.5.3 起，C6 X8～X11）**：板端 RX append 平時只查 `raw.wal.ndjson` 與 `raw.mirror.log` 各一次；任一檔不見或查詢失敗、輪替到期、距上次完整檢查滿 50 ms、目前健康狀態不健康時，同一筆恢復完整檢查。外部刪檔仍在下一筆 append 重建並寫既有 META。TX、META、命令與 lease 等非 RX append 的檢查內容及時點不變，`health()` 也維持即時查詢。混合流量不會延後上次真正執行身分比對的 50 ms 期限；受 WAL 健康狀態保護的 TX 在出列與每次 OS 提交前同步刷新健康判定，仍由 fence 重驗授權。只有 RX 流量時，目錄不可寫或目錄被換掉但兩個檔仍在，傳到健康通知對象的時間最多晚 50 ms（在到期的下一筆 RX 檢查）；WAL 內容、時戳與 RX 發布不延後。
+
+ConsoleHub 依既有 holder 判定，未知或仍在 grace 內視同有人。有人時逐塊立即喚醒；無人時可合併顯示喚醒，最晚 50 ms 處理一次，佇列達 quota 時提早處理。新開啟的人最多晚 50 ms 看到第一段；內容、順序、保留尾段與既有 Display 清空時點不變。控制成功入列時記下 RX 界線，只先交付該界線以前的 RX，界線之後的 RX 於控制執行後交付，避免控制輸出亂序或新 client 漏收／重複回放。合併期限與 peer scan 同時到期時，先給可寫端一次非阻塞送出機會，剩餘 Display 仍在原掃描時點依既有規則清空；critical 關閉仍優先，detach、release、停止照既有規則丟棄已失去目的地的顯示。
 
 ### 10.2 Mirror
 
@@ -1347,3 +1377,22 @@ Windows 原生登錄、真實 USB 拔插及 usbipd 交接尚未驗收；Linux �
 
 
 原生只讀案例分為一般格式檢查與 `cap_windows_usb_adapter__u2_known_usb_adapter_identity`。後者位於不依賴 `test-fakes` 的 `i322_usb_native.rs`，屬獨立 `windows_usb_adapter` 能力，不會被既有 `windows_native` gate 選中；點名時以 `--ignored --exact cap_windows_usb_adapter__u2_known_usb_adapter_identity --list` 確認恰好收集一項。`win-runner.sh` 轉送兩個 USB 硬體參數。後者平時不執行，須先設定 `SW_TEST_USB_COM` 與 `SW_TEST_USB_VID_PID` 後明確執行；缺能力即失敗，不以空 map 通過，先確認指定 COM 存在、VID:PID 相符，再檢查 instance 格式。兩者都不開埠；USB 重插、同號換板與 usbipd 交接仍需另行驗收。
+
+## SC-40：依裝置固定 TCP console 埠（Rust 0.5.3，issue 280）
+
+`config.yaml` 新增 `windows.console_ports: {<by_id>: <port>}`，Windows key 為實體 COM 名，與 broker 的 session COM 編號無關。此設定同樣適用 POSIX 的 TCP console 後端；PTY 後端不使用。
+
+| 規則 | 行為 |
+|---|---|
+| P1 | port 僅接受 1024～65535 的整數，不接受字串、布林或浮點數。格式錯誤、重複 port 的所有相關筆目、與實際 daemon RPC port 衝突的筆目不採用，各記 WARNING；doctor 與 daemon 共用 endpoint parser（包含大寫 TCP scheme），逐筆指出。其他有效筆目繼續使用。 |
+| P2 | 有效設定綁指定 port；未設定維持隨機 port。地址固定 127.0.0.1，不接受外部介面地址。 |
+| P3 | 指定 port 綁定失敗（含占用或系統保留）就退回隨機 port，每個 session listener 只記一次 WARNING。session.list 的 console_port_configured 為原設定整數、console_port_fallback 為是否退回、console_port_error 為失敗原因（成功時 null）；console_port_endpoint 為 listener 實際端點，RELEASED 也保留（既有 console_endpoint 維持 null）；指定與隨機 bind 都失敗時仍保留三個診斷欄位，console_port_endpoint 為 null，原因包含兩次失敗，下次 attach 成功更新診斷。doctor 的 console_ports 檢查失敗時列出原因與端點，沒有端點時明示「尚無 listener」；拿不到 session 清單時不能宣稱綁定成功。 |
+| P4 | listener 由 session 持有，獨立於 bridge epoch。同裝置重新 attach、clear、換 template 沿用原 listener，包括 fallback port。異板改綁依下述 P11／P12 更換 hub 並等待舊資源收尾。clear 保留既有 TCP clients 的 session 歸屬；重新 attach 期間接入者使用同一 listener，UART 寫入仍受既有 epoch fence 保護。 |
+| P5 | Windows 在 bind 前設定 SO_EXCLUSIVEADDRUSE，accepted socket 使用 SO_LINGER={1,0}，關閉以 TCP reset 避免等待狀態阻擋立即重綁（尚未送出的 console 輸出會丟棄）；POSIX 不啟用 SO_REUSEPORT，拒絕第二個 listener。 |
+| P6 | session actor 結束時停止並等待 hub 回收 listener；daemon 停止與移除 session 均釋放 port。 |
+
+P7～P9 收斂（優先於上表 P4 的保留範圍）：listener 只在同一個 session、同一個 `device_by_id` 內跨 attach／clear／換 template 保留。與 0.5.2 相同，`session.bind` 改變 `device_by_id` 時更換全新 hub：清掉 primary 與清單，新裝置的 reader 僅持有新 hub 的 RX 通道，舊 hub 從此不可能收到新板資料；舊 hub 收到停止後自行關閉全部 clients 與 listener 並結束（P11）。RPC 在 actor 外最多等待兩秒確認舊 hub 已關閉；逾時記一次 WARNING 並照常成功，清單不受等待影響。並行改綁各自等待 actor 實際退役的 hub 回條；後續 attach 要用尚未釋放的固定埠時，共用該回條與原始兩秒截止時間。同固定 port 在此次等待後仍無法綁定時依 P3 退回隨機（P12）。替代 hub 的 mux 或執行緒建立失敗時記錄 WARNING，下次 attach（含 clear）會重建缺少的 hub。原 close-all 計數僅續接在途連線登記的拒收規則，資料隔離不依賴它。下次 attach 依新裝置設定重建。設定 port 只以同一次裝置掃描確認的名稱集合比對，`COM20` 與 `\\.\COM20` 任一種設定名稱均有效；切換這兩個名稱仍斷線重連，但固定 port 不變。名稱歧義或同板名稱設定衝突時不採用並記 WARNING 原因。
+
+設定 port、實際端點、失敗原因與所屬 `device_by_id` 以一份不可變資料整份替換；清單在登記取樣時短暫取用，取得 actor 端點後再比對同份不可變資料的版本，不等待 hub 或在途作業；版本不同時該次診斷留空。只有列的裝置相同且端點相符時才補入這份診斷（RELEASED 與 stale 列維持既有端點語意）；不同時不帶出診斷欄位（尚無有效設定時亦省略），不得將 B 的 port 或端點列於 A 名下。既有全部 actor 共用三秒期限不因 console 診斷而延長。
+
+設定於 daemon 啟動時載入；daemon.reload 不重讀 config.yaml。未設定固定 port 的 session 不增加診斷欄位。此功能不新增 CLI 子命令、RPC 方法或 error_code，綁定失敗以 WARNING 與 session／doctor 診斷表示。Python 0.4.x 與其 CLI help golden 不變。POSIX loopback 實跑見 sw-pal、sw-daemon 的 console_ports 測試；Windows 專用綁定仍須原生 cap_windows 案例驗收。

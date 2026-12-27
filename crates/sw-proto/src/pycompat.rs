@@ -1168,8 +1168,15 @@ pub fn clean_text(text: &str) -> String {
 /// ANSI 序列與 BEL 不產生輸出；backspace／DEL 會同時移除最後一個輸出字元及其來源；
 /// CRLF 產生的 LF 對應整個原始 CRLF 範圍，孤立 CR 則不產生輸出。
 pub fn clean_text_with_source_ranges(text: &str) -> (String, Vec<Range<usize>>) {
+    if text.is_ascii()
+        && !text.contains('\u{1b}') && !text.contains('\u{07}')
+        && !text.contains('\u{08}') && !text.contains('\u{7f}')
+    {
+        return ascii_source_ranges(text);
+    }
     let mut normalized = String::with_capacity(text.len());
     let mut normalized_sources = Vec::with_capacity(text.chars().count());
+    let mut needs_cleaning = false;
     let mut input = text.char_indices().peekable();
     while let Some((start, ch)) = input.next() {
         let end = start + ch.len_utf8();
@@ -1181,8 +1188,14 @@ pub fn clean_text_with_source_ranges(text: &str) -> (String, Vec<Range<usize>>) 
             }
             continue;
         }
+        needs_cleaning |= matches!(ch, '\u{1b}' | '\u{07}' | '\u{08}' | '\u{7f}');
         normalized.push(ch);
         normalized_sources.push(start..end);
+    }
+
+    // CRLF 與來源座標已在第一輪完成；沒有終端控制字元時直接沿用這兩份結果。
+    if !needs_cleaning {
+        return (normalized, normalized_sources);
     }
 
     let mut out = String::with_capacity(normalized.len());
@@ -1212,6 +1225,31 @@ pub fn clean_text_with_source_ranges(text: &str) -> (String, Vec<Range<usize>>) 
         }
     }
     (out, sources)
+}
+
+/// ASCII 的字元座標就是位元組座標，僅在 CR 邊界分段複製及建立來源範圍。
+#[inline(never)]
+fn ascii_source_ranges(text: &str) -> (String, Vec<Range<usize>>) {
+    if text.bytes().all(|byte| byte == b'\r') {
+        return (String::new(), Vec::new());
+    }
+    let mut normalized = String::with_capacity(text.len());
+    let mut sources = Vec::with_capacity(text.len());
+    let mut start = 0;
+    while let Some(offset) = text[start..].find('\r') {
+        let cr = start + offset;
+        normalized.push_str(&text[start..cr]);
+        sources.extend((start..cr).map(|i| i..i + 1));
+        start = cr + 1;
+        if text.as_bytes().get(start) == Some(&b'\n') {
+            normalized.push('\n');
+            sources.push(cr..cr + 2);
+            start += 1;
+        }
+    }
+    normalized.push_str(&text[start..]);
+    sources.extend((start..text.len()).map(|i| i..i + 1));
+    (normalized, sources)
 }
 
 /// 移除 ANSI escape 序列（Python 基線 regex 語意）。
@@ -1303,6 +1341,25 @@ pub fn a2b_base64_lenient(input: &[u8]) -> Result<Vec<u8>, B64Error> {
 
 /// `base64.b64encode(...).decode()`。
 pub fn b2a_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = *chunk.get(1).unwrap_or(&0);
+        let c = *chunk.get(2).unwrap_or(&0);
+        out.extend_from_slice(&[
+            TABLE[(a >> 2) as usize],
+            TABLE[(((a & 0x03) << 4) | (b >> 4)) as usize],
+            if chunk.len() > 1 { TABLE[(((b & 0x0f) << 2) | (c >> 6)) as usize] } else { b'=' },
+            if chunk.len() > 2 { TABLE[(c & 0x3f) as usize] } else { b'=' },
+        ]);
+    }
+    String::from_utf8(out).expect("base64 僅含 ASCII")
+}
+
+/// X1：C6 前的逐字元 base64，僅供對照。
+#[cfg(feature = "test-fakes")]
+pub fn reference_b2a_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

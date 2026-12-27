@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Devices::Communication::{
-    ClearCommError, GetCommState, SetCommState, SetCommTimeouts, SetupComm, COMMTIMEOUTS, COMSTAT,
-    DCB,
+    ClearCommError, GetCommState, SetCommMask, SetCommState, SetCommTimeouts, SetupComm,
+    WaitCommEvent, COMMTIMEOUTS, COMSTAT, DCB, EV_RXCHAR,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -209,6 +209,10 @@ fn configure_port(port: &WinPort, cfg: &SerialConfig) -> PalResult<()> {
     }
     // SAFETY: port 為有效的序列埠 handle；依計畫建立 4096-byte input/output queue。
     if unsafe { SetupComm(port.raw(), 4096, 4096) } == 0 {
+        return Err(last_error_pal());
+    }
+    // 先啟用事件，再由 reader 檢查佇列並停放；檢查後抵達的 RX 不能遺失。
+    if unsafe { SetCommMask(port.raw(), EV_RXCHAR) } == 0 {
         return Err(last_error_pal());
     }
     Ok(())
@@ -502,6 +506,55 @@ struct WindowsSerialReader {
 unsafe impl Send for WindowsSerialReader {}
 
 impl WindowsSerialReader {
+    /// 無 RX 時等待裝置事件，避免 COMMTIMEOUTS 每 200 ms 完成一次空 ReadFile。
+    /// 區域 mask 與 OVERLAPPED 在返回前必定完成或取消並收集。
+    fn wait_readable(&mut self, start: Instant, timeout: Option<Duration>)
+        -> Result<Option<ReadOutcome>, ReadError>
+    {
+        if self.port.in_waiting().map_err(classify_read_error)? > 0 {
+            return Ok(None);
+        }
+        self.reset_operation().map_err(classify_read_error)?;
+        let mut mask = 0;
+        let started = unsafe { WaitCommEvent(self.port.raw(), &mut mask, &mut self.overlapped) };
+        if started != 0 { return Ok(None); }
+        let code = last_error();
+        if code != windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+            return Err(classify_read_error(win32_error(code)));
+        }
+        self.mark_pending();
+        loop {
+            match self.wait(remaining_timeout_ms(start, timeout)) {
+                Ok(WaitResult::Io) => {
+                    let completion = self.collect(false);
+                    if completion.win32 == ERROR_IO_INCOMPLETE { continue; }
+                    if completion.ok { return Ok(None); }
+                    return Err(classify_read_error(win32_error(completion.win32)));
+                }
+                Ok(WaitResult::Wake) => {
+                    let consumed = self.wake_event.consume_if_signaled();
+                    let completion = self.cancel_and_collect();
+                    consumed.map_err(classify_wait_error)?;
+                    if !completion.ok && !completion.cancel_succeeded {
+                        return Err(classify_read_error(win32_error(completion.win32)));
+                    }
+                    return Ok(Some(ReadOutcome::Woken));
+                }
+                Ok(WaitResult::Timeout) => {
+                    let completion = self.cancel_and_collect();
+                    if !completion.ok && !completion.cancel_succeeded {
+                        return Err(classify_read_error(win32_error(completion.win32)));
+                    }
+                    return Ok(Some(ReadOutcome::TimedOut));
+                }
+                Err(error) => {
+                    self.cancel_and_collect();
+                    return Err(classify_wait_error(error));
+                }
+            }
+        }
+    }
+
     fn reset_operation(&mut self) -> PalResult<()> {
         // SAFETY: 前一個操作已由 GetOverlappedResult 收斂，event 可安全重設。
         if unsafe { ResetEvent(self.io_event.handle) } == 0 {
@@ -696,6 +749,9 @@ impl SerialReader for WindowsSerialReader {
                 .map_err(classify_wait_error)?
             {
                 return Ok(ReadOutcome::Woken);
+            }
+            if let Some(outcome) = self.wait_readable(start, timeout)? {
+                return Ok(outcome);
             }
             let read_len = buf.len().min(u32::MAX as usize);
             self.buffer.resize(read_len, 0);

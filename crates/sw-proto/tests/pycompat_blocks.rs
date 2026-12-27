@@ -37,6 +37,30 @@ fn allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (value, count)
 }
 
+#[test]
+fn source_ranges_without_terminal_controls_only_allocate_the_result() {
+    for (raw, expected, ranges) in [
+        ("abc", "abc", vec![0..1, 1..2, 2..3]),
+        ("é🙂\r\n中\r!", "é🙂\n中!", vec![0..2, 2..6, 6..8, 8..11, 12..13]),
+        ("\0\t\u{01}", "\0\t\u{01}", vec![0..1, 1..2, 2..3]),
+    ] {
+        let ((cleaned, sources), count) = allocations(|| pycompat::clean_text_with_source_ranges(raw));
+        assert_eq!(cleaned, expected);
+        assert_eq!(sources, ranges);
+        assert_eq!(count, 2, "不需終端控制清理時只配置輸出文字與來源範圍");
+    }
+}
+
+#[test]
+fn discarded_carriage_returns_do_not_allocate_source_ranges() {
+    for raw in [String::new(), "\r".into(), "\r".repeat(131_072)] {
+        let ((cleaned, sources), count) = allocations(|| pycompat::clean_text_with_source_ranges(&raw));
+        assert!(cleaned.is_empty());
+        assert!(sources.is_empty());
+        assert_eq!(count, 0, "全部移除的 ASCII 區段不建立文字或座標儲存空間");
+    }
+}
+
 fn next(seed: &mut u64) -> usize {
     *seed ^= *seed << 13;
     *seed ^= *seed >> 7;
@@ -143,4 +167,17 @@ fn c3_t3_python_golden_dispatch_stays_byte_identical() {
         checked += 1;
     }
     assert!(checked > 0, "T3 必須實際比對 golden");
+}
+
+#[test]
+fn control_search_preserves_dense_and_incomplete_ansi_sequences() {
+    for text in [
+        format!("{}尾端", "中\x1b[31m🙂\x1b[0m".repeat(1024)),
+        format!("{}\x7f尾端", "a\x1b[31m".repeat(1024)),
+        format!("{}\x1b]未完成\x08\x07", "中\x7f".repeat(1024)),
+        "a\x1b[3\r1m中\x08🙂\x7f尾\x07\x1b[".into(),
+    ] {
+        assert_eq!(pycompat::clean_text_cow(&text), old::clean_text(&text));
+        assert_eq!(pycompat::strip_ansi_cow(&text), old::strip_ansi(&text));
+    }
 }

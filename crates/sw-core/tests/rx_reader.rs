@@ -29,6 +29,46 @@ use sw_proto::pyre::{compile, PyFlags};
 
 const IO_POLL: Duration = Duration::from_millis(200);
 
+struct ObserveIdleRead {
+    reader: Box<dyn SerialReader>,
+    observed: Sender<Option<Duration>>,
+}
+
+impl SerialReader for ObserveIdleRead {
+    fn read(&mut self, buf: &mut [u8], timeout: Option<Duration>)
+        -> Result<ReadOutcome, sw_pal::traits::ReadError>
+    {
+        let _ = self.observed.try_send(timeout);
+        self.reader.read(buf, timeout)
+    }
+}
+
+#[test]
+fn j23_reader_waits_for_rx_or_stop_without_periodic_timeout() {
+    let port = fake_port();
+    let clock = FakeClock::at(1, 0);
+    let (wal, _) = fake_wal(clock.clone());
+    let rx = RxShared::new(64, 0);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(16);
+    let (control_tx, _) = sw_core::mailbox::control_channel(16);
+    let (observed_tx, observed_rx) = bounded(8);
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = spawn_reader(
+        Box::new(ObserveIdleRead { reader: port.reader, observed: observed_tx }),
+        reader_ctx(wal, rx, None, data_tx, control_tx, clock),
+        stop.clone(),
+    );
+    let timeout = observed_rx.recv_timeout(Duration::from_secs(3));
+    port.dev.push_rx(b"J23 RX");
+    let received = data_rx.recv_timeout(Duration::from_secs(3));
+    let started = Instant::now();
+    let exit = stop_and_join(&stop, &port.waker, worker);
+    assert!(exit.error.is_none());
+    assert_eq!(timeout.unwrap(), None, "停用保底時，無期限 reader 必須等事件");
+    assert!(received.is_ok(), "RX 不得等待保底");
+    assert!(started.elapsed() < Duration::from_secs(1), "停止不得等待保底");
+}
+
 struct FakePort {
     backend: Arc<FakeSerialBackend>,
     dev: FakeDevice,
@@ -1149,10 +1189,10 @@ fn rx_handler_panic_skips_chunk_keeps_reader() {
     );
 
     port.dev.push_rx(b"first");
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while rx.total_bytes() < 5 && Instant::now() < deadline {
-        thread::yield_now();
-    }
+    assert!(
+        rx.wait_for_reader_snapshot_for_test(5, 5, Duration::from_secs(30)),
+        "panic 前的 RX 已完整發布"
+    );
     assert_eq!(rx.total_bytes(), 5, "panic 前已完成的 RX 視窗更新應保留");
     assert!(
         data_rx.recv_timeout(Duration::from_millis(100)).is_err(),
@@ -1611,4 +1651,26 @@ fn reader_hub_full_does_not_block() {
     assert!(matches!(ev, DataEvent::UartRxChunk { ref bytes, .. } if bytes == b"b"));
     assert_eq!(status.rx_dropped_chunks.load(Ordering::Relaxed), 1);
     let _ = stop_and_join(&stop, &port.waker, worker);
+}
+
+/// C6 X7：capture、console 與 data lane 在每批發布時已看到相同位元組，不能留到下一批。
+#[test]
+fn c6_x7_capture_console_and_events_keep_exact_bytes() {
+    let rig = SecretEchoReaderRig::new();
+    let mut expected = Vec::new();
+    let mut capture_expected = Vec::new();
+    for (bytes, visible, logged) in [(b"z\0\xff".as_slice(), b"z\0\xff".as_slice(), "z\0�"),
+        ("中\r\n".as_bytes(), "中\r\n".as_bytes(), "中\n"),
+        (b"tail", b"t*il", "t*il")] {
+        rig.device.push_rx(bytes);
+        let event = rig.data_rx.recv_timeout(Duration::from_secs(30)).expect("X7：每批事件須送達");
+        let DataEvent::UartRxChunk { bytes: actual, .. } = event else { panic!("須為 RX 事件") };
+        // 此 rig 已啟用 abcdef 遮罩；tail 的 a 依既有規則變成星號。
+        expected.extend_from_slice(visible);
+        assert_eq!(actual, visible);
+        // Python session_manager.py：UTF-8 replace，再 clean_text 正規化 CRLF。
+        capture_expected.extend_from_slice(logged.as_bytes());
+        assert_eq!(*rig.capture_bytes.lock().unwrap(), capture_expected);
+        assert_eq!(rig.console.lock().unwrap().output, expected);
+    }
 }

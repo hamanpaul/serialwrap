@@ -434,8 +434,9 @@ fn i326_recover_joins_auto_probe_with_old_login_reply() {
             stall_recv("auto probe 已開始等候，先合併 raw 與文字通知", &wake_rx).unwrap();
         }
     })));
-    h.send_control(ControlEvent::Tick);
-    sleep_rx.recv_timeout(Duration::from_secs(10)).expect("延遲 Tick 啟動 auto probe");
+    // 首次失敗後的一秒重試期限到達才啟動；無須用 Tick 假冒期限。
+    h.advance(Duration::from_secs(1));
+    sleep_rx.recv_timeout(Duration::from_secs(10)).expect("首次重探期限啟動 auto probe");
     h.dev.release_rx_reads();
     h.settle("舊 login 回覆的 raw、文字與 actor RX 都已發布");
     wake_tx.send(()).unwrap();
@@ -445,13 +446,14 @@ fn i326_recover_joins_auto_probe_with_old_login_reply() {
     let reply = h.request_async(SessionRequest::Recover { timeout_s: 2.0, force: false });
     h.settle("Recover 加入尚未結束的 auto probe");
     assert!(reply.is_empty(), "Recover 正確等待同一 bridge 的 auto run");
-    assert_eq!(h.clock.mono_ns(), 7_000_000_000);
+    assert_eq!(h.clock.mono_ns(), 8_000_000_000);
     assert_eq!(h.clock.sleeps.lock().unwrap().len(), 8, "舊回覆喚醒後仍須等待 prompt，多兩次假等待");
     assert_eq!(h.actor_probe().data_items(), 2);
     assert_eq!(h.actor_probe().op_finished_count(), 0);
     assert_eq!(h.actor_probe().last_rx_dispatched(), Some((1, 2)));
     assert_eq!(h.actor_probe().entries("Control").len(), 6);
-    assert_eq!(h.actor_probe().entries("Tick").len(), 14);
+    // 六次初始 advance 與一次重試 advance 明送 Tick；Clock 通知不另附週期 Tick。
+    assert_eq!(h.actor_probe().entries("Tick").len(), 7);
     assert_eq!(h.rx.tail(512), "\r\nlogin: ", "第二筆 RX 不是 bootloader 提示");
     eprintln!("固定原始卡住：{}；rx_tail={:?}", h.progress_diag("Recover"), h.rx.tail(512));
 
@@ -459,7 +461,7 @@ fn i326_recover_joins_auto_probe_with_old_login_reply() {
     let result = reply.recv_timeout(Duration::from_secs(10)).expect("真正提示喚醒既有等待").unwrap();
     assert_eq!(s(&result, "last_error").as_deref(), Some(STUCK));
     assert_stuck_exit(&h.get_state(), "auto probe 收到真正 bootloader 提示");
-    assert_eq!(h.clock.mono_ns(), 7_000_000_000, "流程完成沒有推進假時鐘");
+    assert_eq!(h.clock.mono_ns(), 8_000_000_000, "流程完成沒有推進假時鐘");
     assert_eq!(tx(&h), ["\n", "root\n", "\n"], "Recover 等待既有 run，鎖定後沒有再送 TX");
 }
 

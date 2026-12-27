@@ -544,11 +544,25 @@ pub(crate) fn cmd_record(env: &dyn SysEnv, argv: Vec<String>) -> CmdRecord {
 }
 
 pub(crate) fn parse_key_values(output: &str) -> std::collections::BTreeMap<String, String> {
-    output
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
-        .collect()
+    let mut values = std::collections::BTreeMap::new();
+    for (key, value) in output.lines().filter_map(|line| line.split_once('=')) {
+        values.insert(key.trim().to_string(), value.trim().to_string());
+    }
+    values
+}
+
+#[cfg(test)]
+mod v053_collection_tests {
+    #[test]
+    fn key_values_keep_last_duplicate_and_split_only_first_equals() {
+        for input in ["", "a=1", "a=1\nb=2", "b=2\na=1", "b=old\na=1\nb= last=part \nignored"] {
+            let expected: std::collections::BTreeMap<_, _> = input.lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+                .collect();
+            assert_eq!(super::parse_key_values(input), expected);
+        }
+    }
 }
 
 pub(crate) fn is_not_found(error: &PalError) -> bool {

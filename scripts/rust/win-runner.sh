@@ -224,6 +224,10 @@ fi
 if [[ "$list_only" == "0" && "$exe_name" == handoff_stop-* && -n "${SW_WIN_HANDOFF_FILES:-}" ]]; then
   extra_files_raw="${extra_files_raw:+$extra_files_raw:}$SW_WIN_HANDOFF_FILES"
 fi
+if [[ "$list_only" == "0" && "$exe_name" == windows_lifecycle-* && -n "${SW_WIN_LIFECYCLE_FILES:-}" ]]; then
+  # 正式關窗案例需要同一提交的 CLI 與 daemon；不依賴 handoff_stop 的專屬 bundle。
+  extra_files_raw="${extra_files_raw:+$extra_files_raw:}$SW_WIN_LIFECYCLE_FILES"
+fi
 if [[ "$list_only" == "0" && -n "$extra_files_raw" ]]; then
   IFS=: read -r -a extra_files <<< "$extra_files_raw"
   for source in "${extra_files[@]}"; do
@@ -244,6 +248,10 @@ fi
 if [[ -f "$staging/serialwrapd.exe" ]]; then
   SW_TEST_SERIALWRAPD="$(wslpath -w "$staging/serialwrapd.exe")"
   export SW_TEST_SERIALWRAPD
+fi
+if [[ -f "$staging/serialwrap.exe" ]]; then
+  SW_TEST_SERIALWRAP="$(wslpath -w "$staging/serialwrap.exe")"
+  export SW_TEST_SERIALWRAP
 fi
 
 export SW_TEST_DATA_DIR="$staging/data"
@@ -295,7 +303,7 @@ if [[ -n "${SW_TEST_PYTHON:-}" && "$SW_TEST_PYTHON" == /* ]]; then
 fi
 
 # SW_TEST_ALLOW_SCHTASKS：P8 Task 13 擁有者授權旗標（建立暫時排程工作 sw-p8-test-<pid>），只轉送、不預設。
-for name in SW_TEST_CAPS SW_TEST_USB_COM SW_TEST_USB_VID_PID SW_TEST_COM_PAIR SW_TEST_CONSOLE_PAIR SW_TEST_SEED SW_TEST_SERIALWRAPD SW_TEST_ALLOW_SCHTASKS SW_TEST_PYTHON RUST_BACKTRACE RUST_TEST_THREADS; do
+for name in SW_TEST_CAPS SW_TEST_USB_COM SW_TEST_USB_VID_PID SW_TEST_COM_PAIR SW_TEST_CONSOLE_PAIR SW_TEST_SEED SW_TEST_SERIALWRAPD SW_TEST_SERIALWRAP SW_TEST_ALLOW_SCHTASKS SW_TEST_PYTHON RUST_BACKTRACE RUST_TEST_THREADS; do
   [[ -v "$name" ]] && append_wsl_env "${name}"
 done
 while IFS= read -r name; do

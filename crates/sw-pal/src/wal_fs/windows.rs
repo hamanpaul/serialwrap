@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileIdInfo, FileStandardInfo, FlushFileBuffers, GetFileAttributesW,
     GetFileInformationByHandleEx, MoveFileExW, ReadFile, SetFilePointerEx, WriteFile,
-    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
+    FILE_ADD_FILE, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_STANDARD_INFO, OPEN_ALWAYS, OPEN_EXISTING,
 };
@@ -287,7 +287,21 @@ impl WalFs for WindowsWalFs {
         };
         // 安全性：路徑 NUL 結尾且呼叫期間有效；GetFileAttributesW 不保留指標。
         let attributes = unsafe { GetFileAttributesW(path.as_ptr()) };
-        attributes != u32::MAX && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        if attributes == u32::MAX || attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return false;
+        }
+        // 目錄屬性看不出 ACL：以「可新增檔案」的權限開目錄，不建立任何檔案。只有明確拒絕才算不可寫，其他錯誤仍由實際寫入判定。
+        // 沒有這一步，要等第一筆 WAL 寫入失敗才知道，登入探測可能已送出（issue 269 原生實測）。
+        // 安全性：路徑 NUL 結尾且呼叫期間有效；取得的 handle 立即關閉。
+        unsafe {
+            let handle = CreateFileW(path.as_ptr(), FILE_ADD_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, std::ptr::null_mut());
+            if handle == INVALID_HANDLE_VALUE {
+                return GetLastError() != ERROR_ACCESS_DENIED;
+            }
+            CloseHandle(handle);
+        }
+        true
     }
 }
 

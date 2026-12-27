@@ -2340,6 +2340,32 @@ changes:
     compatibility_impact: "setup（install／update）對 daemon.handoff_stop 回 METHOD_NOT_FOUND 的 daemon 不再一律 fail-closed：D1 判定全部成立（版本 < 0.4.0，取自拒絕回應、缺漏時 health.status；行程正向辨識為 Python 0.3.x daemon；執行檔、argv[0] 與 script 不在 <install_root>/versions/ 底下）才改走舊版停止路徑，否則維持現行拒絕。停止前檢查其他同 uid daemon、mcu.status flash 與 session.list 忙碌、外部監管者（Linux 以 /proc/<pid>/cgroup 判定：daemon 位於 serialwrap 以外的 systemd service unit 即拒絕；`*.scope` 結尾一律視為一般 session，不因位於 `system.slice` 或 `user.slice` 而判為外部監管者，父行程清單為輔助；Windows 以父行程判定），並先寫 install-journal.legacy.json（不含 env）；0.3.2 沒有 admission freeze，檢查與送出 stop 之間的 TOCTOU 為已接受偏離。停止手段：pid 為 systemd unit 的 MainPID 時在 autostart hold 之下 systemctl stop，否則 RPC daemon.stop；不送 SIGKILL／TerminateProcess。已停判準：行程樹結束、無同 uid 行程持有該 session 的 UART（Windows 以行程樹結束推定並標註 holders_status unsupported；Linux 掃描 real、effective、saved、fs 四個 uid 至少一個等於自身的行程（四個都不同者不在範圍內），uid 讀不到或只有部分相同（例如同使用者執行的 setuid 工具）者照常掃描；送出 stop 前先記一份整個無法檢查之行程的快照（pid＋start_ticks）；讀得到的行程都未持有、只剩在快照內（pid 與 start_ticks 都相符）的行程整個無法檢查——/proc/<pid>/fd 讀不到，或目錄列得出但條目全部 PermissionDenied，例如 systemd user session 的 (sd-pam)、systemd --user 與常駐的 setuid fusermount3——時視同無 holder，不論其四個 uid 是否全同（編排者裁決 2026-11-07：放行依據為停止前是否已存在；四 uid 判定只用於分類與回報），並標註 holders_status partial 與 uninspectable_procs（pid、start_ticks、comm、reason、uid_match〔all：四個 uid 都等於自身；partial：只有部分相同，例如 setuid；unknown：uid 讀不到〕、uids〔real、effective、saved、fs，讀不到為 null〕）；stop 後才出現（含 pid 相同、start_ticks 不同）的無法檢查行程不論 uid 都不算已停；停止前快照的掃描本身另有讀取失敗時快照不採信、停止後任何無法檢查的行程都不放行（fail-closed）；目標 tty 讀不到、同一行程部分 fd 讀不到、列舉 /proc 中途失敗或其他讀取失敗仍不算已停；掃描期間行程結束（fd 目錄或條目 NotFound）與目標 tty 節點已不存在（等待中拔除裝置）屬不可能衝突的正常情況，不算讀取失敗；已知代價：停止前就存在的無法檢查行程（例如 setuid 工具）若在等待窗口內才打開 tty，不會被擋）、與基準相比沒有新的 serialwrapd，連續維持 5 s；上限 330 s，逾時回 TIMEOUT／legacy_stop_pending 並保留 hold 與 journal，逾時回應附最後一次輪詢的 holders_status、holder_pids、uninspectable_procs（另標 seen_before_stop）、before_stop_snapshot（停止前快照 ok／failed）與 daemon_scan（serialwrapd 行程掃描 ok／failed），以及 last_unstable（最後一次不滿足已停判準的輪詢：waited_ms、reasons〔legacy_alive、uart_held、holders_permission、holders_unknown、new_uninspectable、daemon_scan_failed、relaunched〕、holders_status、holder_pids、uninspectable_procs）；被重拉時重做判定後再停，總共最多 3 次，超過回 relaunch_loop。舊 daemon 停止後任一步失敗：還原入口、config、unit 註冊、enabled 狀態與 current，不自動重啟任何 daemon，報告附 legacy_daemon_stopped、restored 與啟動指令（OD-48 修訂）。成功報告新增 legacy_stop。還原本身失敗時 revert_pending、保留 journal，並以 unrestored 逐項列出未還原項（entries／config／unit／enabled／current）。範圍：「監管顯示 running 卻無可 RPC daemon → DEVICE_STILL_HELD」只套 systemd-user／systemd-system（0.3.2 沒有 windows-task 模式，windows-task 期望不變）；MainPID 相符的 unit 模式與 config 舊模式不一致時停止前 DEVICE_STILL_HELD（reason supervisor_mode_mismatch），hint 要求以 --user／--system 指定實際模式，不另取第二個模式的 hold。supervision-mode set 維持拒絕。不新增錯誤碼與 phase。"
     approval_conditions: "依 OD-48（含 2026-10-29 修訂：失敗不自動重啟舊 daemon）與設計 v2 D1～D10；S1X-c-1（依舊／新模式解析 instance endpoint、safety_check 掃到 socket 不符的同 uid serialwrapd fail-closed）一併實作；legacy 專用中斷注入點另立清單，不加進凍結的 CRASH_POINTS 迴圈。"
     related_decisions: ["OD-48", "OD-49", "OD-51"]
+  - id: "SC-40"
+    kind: "SC"
+    title: "TCP console 依裝置固定 port（issue 280，rulings v053 P1～P12〔固定 console port〕）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-27"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 76
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md", "README.md"]
+    reconciliation_refs: ["issue-280"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["sc40-configured-port-bound", "sc40-fallback-visible-once", "sc40-same-device-keeps-port-and-clients", "sc40-rebind-uses-new-hub", "sc40-rebind-waits-old-listener", "sc40-ambiguous-name-not-used", "sc40-list-never-waits-for-hub", "sc40-shutdown-releases-port"]
+    compatibility_impact: "Rust 0.5.3 的 config.yaml 新增 windows.console_ports（裝置 by_id 或實體 COM → 1024～65535）。有設定的 session 其 TCP console 固定在該 port，只綁 loopback；綁不到時退回隨機 port。session list 新增選填欄位 console_port_configured、console_port_endpoint、console_port_fallback、console_port_error，doctor 指出錯誤設定。TCP listener 改為跟著 session 而不是每次連線，同一裝置重新 attach 後 port 與既有連線保留；改綁到別的裝置仍會斷線。沒有設定時 port 仍為隨機、不出現新欄位。Python 不受影響。"
+    approval_conditions: "只修改 Rust；改綁後舊連線不得收到新裝置的任何資料（P11），清單不得等待 console hub（P9），停止或移除 session 必須釋放 port（P6）。由 crates/sw-daemon/tests/console_ports.rs、crates/sw-daemon/tests/windows_console_native.rs、crates/sw-pal/tests/console_ports.rs 與 crates/sw-cli/tests/console_ports.rs 驗證。"
+    related_decisions: ["OD-111"]
   - id: "SC-41"
     kind: "SC"
     title: "Windows 依 USB 識別排除裝置（issue 322，rulings v053 U1～U10〔依 USB 識別排除〕）"
@@ -2418,6 +2444,32 @@ changes:
     compatibility_impact: "Rust 0.5.3 的 Event Engine 多一種規則 session_event（transport_stall、transport_recovered）：同一次卡死只通知一次，重探與 daemon 重啟不重複，收到資料後才重新武裝；新增 RPC event.test 與 `event test` 預覽比對、不執行 handler。daemon 不重置 USB。新增 `serialwrap device usb-reset --selector <COM> [--force]`（僅 Linux）：由 CLI 在同一次執行內核對 by-id、tty 與 busid，確認回應者是本機的 serialwrapd，再寫入並等待重新列舉；session 忙碌、human 使用中、同一 USB 還有其他埠或 tty 另有持有者時須明確 --force，身分不符時 --force 也不能略過。權限不足時零寫入並印出完整的 sudo 命令。TCP 端點、Windows、非 USB 一律明確拒絕。最後核對到寫入之間（毫秒級）換板為已知限制。0.5.2 不接受新的規則種類。"
     approval_conditions: "只修改 Rust；沒有使用者明確命令不得重置，daemon 內不得有重置入口（U1），不得自行提權（U4）。由 crates/sw-cli/tests/usb_reset_i233.rs、crates/sw-pal/tests/usb_reset_i233.rs、crates/sw-daemon/tests/usb_reset_i233.rs、crates/sw-core 的 i233 案例與 tests/test_usb_reset_contract_i233.py 驗證（假 sysfs）；實體 USB 重新列舉於實機窗口另驗。Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111"]
+  - id: "SC-44"
+    kind: "SC"
+    title: "com0com console 常駐與退避重開，擴充 SC-29（issue 393，rulings v053 CK1～CK9〔com0com console 常駐〕）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2026-12-27"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 76
+    spec_refs: ["OD-111", "rulings/v053.md", "docs/serialwrap-spec.md", "README.md"]
+    reconciliation_refs: ["issue-393", "SC-29"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["sc44-absent-peer-keeps-console", "sc44-io-error-reopens-with-backoff", "sc44-close-cancels-reopen", "sc44-removed-device-releases-port", "sc44-same-board-alias-keeps-pair", "sc44-ambiguous-pair-not-opened", "sc44-list-shows-peer-and-error"]
+    compatibility_impact: "設定 windows.serial_console 後，session 有連線期間一直持有 console 埠；peer 端沒人開或開了又關只丟棄該段顯示內容，不移除 console，也不影響 UART、WAL 與其他 console（0.5.2 會在寫入逾時後移除）。真正的 I/O 錯誤才關閉，並以 1、2、4、8、16、30 秒退避重開。拔除裝置（含停止途中拔除）、session 結束與 daemon 停止都會釋放埠並取消重開。session list 與 console_list 新增選填的 serial_console／transport、peer 埠與失敗原因；同板名稱或設定有歧義時不開啟並警告。sw-com0com-helper 失敗時帶出 setupc 的原因，並可用 install --physical-port 設定兩端 FriendlyName。沒有設定時行為不變。Python 不受影響。"
+    approval_conditions: "只修改 Rust；丟棄顯示不得影響 UART、WAL 與其他 console，也不得無限占用記憶體（CK2），關閉後不得復活（CK4），daemon 不寫登錄（CK8）。由 crates/sw-core/tests/i393_com0com_keep.rs、crates/sw-core/tests/drain_release.rs、crates/sw-daemon/tests/i393_lifecycle.rs、crates/sw-pal/tests/i393_policy.rs 與 crates/sw-pal/tests/i393_native.rs 驗證；真實 com0com 為獨立能力 windows_com，於 Windows 實機窗口另驗。"
+    related_decisions: ["OD-01", "OD-111"]
   - id: "DF-01"
     kind: "DF"
     title: "event rule_id 路徑穿越防護"

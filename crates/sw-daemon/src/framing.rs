@@ -645,7 +645,7 @@ impl RpcServer {
                 return Vec::new();
             }
             if Instant::now() >= deadline {
-                remaining.sort_by_key(|e| e.seq);
+                sw_proto::sort::stable_sort_by_key(&mut remaining, |e| e.seq);
                 return remaining
                     .iter()
                     .map(|e| e.stop.current_method().unwrap_or_else(|| "<connection>".to_string()))

@@ -155,7 +155,7 @@ fn read_snapshot(
             .list_dir(dir)
             .map_err(|e| ReloadError::invalid(dir, e.to_string()))?;
         n.retain(|n| n.ends_with(".yaml") || n.ends_with(".yml"));
-        n.sort();
+        sw_proto::sort::stable_sort(&mut n);
         Ok(n)
     };
     let first = names()?;

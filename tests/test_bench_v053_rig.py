@@ -38,7 +38,9 @@ mf = os.path.join(here, "MODE")
 mode = open(mf).read().strip() if os.path.exists(mf) else "normal"
 if mode == "hang":
     time.sleep(600)
-n = len(re.findall(r"^  - act_no:", open(os.path.join(prof, "p.yaml")).read(), re.M))
+profile = open(os.path.join(prof, "p.yaml")).read()
+devices = re.findall(r"^    device_by_id: (.*)$", profile, re.M)
+n = len(devices)
 if mode == "leak":
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)", sock_path], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -48,7 +50,7 @@ srv.bind(sock_path)
 srv.listen(8)
 def reply(m):
     if m == "session.list":
-        return {{"ok": True, "sessions": [{{"com": "COM%d" % i, "state": "READY"}} for i in range(n)]}}
+        return {{"ok": True, "sessions": [{{"com": "COM%d" % i, "state": "READY", "device_by_id": devices[i]}} for i in range(n)]}}
     if m == "wal.current_seq":
         return {{"ok": True, "seq": 1}}
     return {{"ok": True}}
@@ -476,6 +478,55 @@ def test_wake_rate_is_withheld_when_threads_exited_because_their_switches_are_lo
     d = rig.delta(a, gone)
     assert d["vol_complete"] == 0.0 and d["threads_gone"] == 1.0
     assert rig.wake_rate(d) is None  # 20／10 s＝2 只是下限（執行緒 2 的切換已丟失），不得當成喚醒數
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_idle_conn4_records_raw_counters_without_weakening_missing_thread_guard(monkeypatch, gone):
+    from types import SimpleNamespace
+    from scripts.rust.bench_v053 import scenarios
+
+    a = {"t": 0, "th": {1: {"run_ns": 0, "vol": 5}, 2: {"run_ns": 0, "vol": 10}},
+         "ticks": 0, "proc_ns": 0}
+    b = {"t": 10_000_000_000, "th": {1: {"run_ns": 0, "vol": 25}}, "ticks": 0, "proc_ns": 0}
+    if not gone:
+        b["th"][2] = {"run_ns": 0, "vol": 40}
+    snaps = iter([a, b])
+    calls = []
+
+    class Conn:
+        def __init__(self, sock):
+            assert sock == "/fake/sw.sock"
+
+        def call(self, method):
+            calls.append(method)
+            return {"ok": True, "pong": True}
+
+        def close(self):
+            pass
+
+    # 取樣結束後的成果核對也要經過替身，兩個查詢都必須發生。
+    checked = []
+
+    def final_rpc(method):
+        checked.append(method)
+        return {"health.status": {"ok": True, "pid": 123, "running": True, "sessions": 1},
+                "session.list": {"ok": True, "sessions": [{"com": "COM0", "state": "READY"}]}}[method]
+
+    monkeypatch.setattr(scenarios.time, "sleep", lambda _: None)
+    monkeypatch.setattr(rig, "RpcConn", Conn)
+    monkeypatch.setattr(rig, "snap", lambda _: next(snaps))
+    monkeypatch.setattr(rig, "status_kb", lambda *_: 0)
+    ctx = SimpleNamespace(scenario="idle_conn4", boards=lambda _: None,
+                          daemon=lambda *_: SimpleNamespace(pid=123, sock="/fake/sw.sock", rpc=final_rpc),
+                          params={"idle_warmup": 15, "idle_duration": 60}, note_procs=lambda: None,
+                          cleanup=rig.Cleanup(), extras={})
+    scenarios.idle(ctx)
+    raw = ctx.extras["idle_sample"]
+    assert raw["start"] == a and raw["end"] == b
+    assert raw["delta"] == rig.delta(a, b)
+    assert raw["wake_per_s"] == (None if gone else 5.0)
+    assert calls == ["health.ping"] * 4
+    assert checked == ["health.status", "session.list"]
 
 
 def test_delta_rejects_a_counter_that_went_backwards():

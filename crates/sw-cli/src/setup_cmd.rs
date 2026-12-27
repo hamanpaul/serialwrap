@@ -254,7 +254,7 @@ fn migrate_managed_profiles(ctx: &mut CliCtx<'_>, directory: &Path) -> Result<()
             return Err(SetupError::Io(message));
         }
     };
-    names.sort();
+    sw_proto::sort::stable_sort(&mut names);
     let mut migrated = Vec::new();
     for name in names {
         let path = directory.join(&name);
