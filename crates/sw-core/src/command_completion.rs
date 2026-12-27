@@ -1185,6 +1185,30 @@ fn find_command_echo(
     wraps: &WrapEvidence,
     metrics: &mut EchoSearchMetrics,
 ) -> Option<EchoRange> {
+    if command.is_empty() { return None; }
+    // 第一行完整等於命令時，既有 direct_start 必定先命中，不需索引後續輸出。
+    if !command.contains('\n') && cleaned.strip_prefix(command).is_some_and(|rest| rest.starts_with('\n')) {
+        let end = command.chars().count();
+        metrics.candidate_checks = metrics.candidate_checks.saturating_add(1);
+        metrics.matcher_steps = metrics.matcher_steps.saturating_add(1);
+        return Some(EchoRange { line_start: 0, _command: 0..end, after_line: end + 1, prompt_evidence: None });
+    }
+    if !wraps.has_wraps() {
+        metrics.preprocess_steps = metrics.preprocess_steps.saturating_add(cleaned.len());
+        // 沒有折行標記時，完整命令不存在即不可能有 direct 或 wrapped echo。
+        if !cleaned.contains(command) { return None; }
+    }
+    find_command_echo_indexed(cleaned, command, prompt, wraps, metrics)
+}
+
+#[inline(never)]
+fn find_command_echo_indexed(
+    cleaned: &str,
+    command: &str,
+    prompt: &PyRegex,
+    wraps: &WrapEvidence,
+    metrics: &mut EchoSearchMetrics,
+) -> Option<EchoRange> {
     let command_chars: Vec<char> = char_vec(command);
     let chars: Vec<char> = char_vec(cleaned);
     if command_chars.is_empty() {
@@ -2477,6 +2501,78 @@ mod tests {
     }
     #[global_allocator]
     static CLASSIFIER_ALLOCATOR: ClassifierAllocationProbe = ClassifierAllocationProbe;
+
+    #[test]
+    fn direct_first_line_echo_matches_existing_indexed_search() {
+        let fields = |echo: Option<EchoRange>| echo.map(|echo| {
+            (echo.line_start, echo._command, echo.after_line, echo.prompt_evidence)
+        });
+        for command in ["echo x", "中🙂", "", "a\nb"] {
+            let evaluator = evaluator(command, r"(?m)^root@t:.*# ");
+            for first in [command.to_string(), format!("root@t:/# {command}"), format!("{command}x"), "other".into()] {
+                for tail in ["", "data\nroot@t:/# ", "中🙂\n", "\x1b[31mdata\x1b[0m"] {
+                    let raw = format!("{first}\r\n{tail}");
+                    let (cleaned, ranges) = clean_text_with_source_ranges(&raw);
+                    let wraps = WrapEvidence::from_raw(&raw, &cleaned, &ranges);
+                    assert_eq!(
+                        fields(find_command_echo(&cleaned, command, evaluator.prompt, &wraps, &mut EchoSearchMetrics::default())),
+                        fields(find_command_echo_indexed(&cleaned, command, evaluator.prompt, &wraps, &mut EchoSearchMetrics::default())),
+                        "命令 {command:?}、輸入 {raw:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_echo_without_contiguous_command_keeps_indexed_search() {
+        let command = format!("{}{}", "a".repeat(80), "b".repeat(40));
+        let raw = format!("{}\r\r\n{}\r\nroot@t:/# ", "a".repeat(80), "b".repeat(40));
+        let (cleaned, ranges) = clean_text_with_source_ranges(&raw);
+        let wraps = WrapEvidence::from_raw(&raw, &cleaned, &ranges);
+        let evaluator = evaluator(&command, r"(?m)^root@t:.*# ");
+        assert!(!cleaned.contains(&command));
+        assert!(wraps.has_wraps());
+        let echo = find_command_echo(&cleaned, &command, evaluator.prompt, &wraps, &mut EchoSearchMetrics::default()).unwrap();
+        let indexed = find_command_echo_indexed(&cleaned, &command, evaluator.prompt, &wraps, &mut EchoSearchMetrics::default()).unwrap();
+        assert_eq!(echo._command, indexed._command);
+        assert_eq!(echo.after_line, indexed.after_line);
+        assert_eq!(echo.prompt_evidence, indexed.prompt_evidence);
+    }
+
+    #[test]
+    fn absent_echo_without_wraps_needs_no_output_index_or_allocation() {
+        let raw = format!("{}\nroot@t:/# ", "x".repeat(131072));
+        let (cleaned, ranges) = clean_text_with_source_ranges(&raw);
+        let wraps = WrapEvidence::from_raw(&raw, &cleaned, &ranges);
+        let evaluator = evaluator("cat 131072", r"(?m)^root@t:.*# ");
+        let mut metrics = EchoSearchMetrics::default();
+        SLICE_ALLOCATIONS.with(|probe| probe.set(Some(0)));
+        let echo = find_command_echo(&cleaned, "cat 131072", evaluator.prompt, &wraps, &mut metrics);
+        let allocations = SLICE_ALLOCATIONS.with(|probe| probe.replace(None).unwrap());
+        assert!(echo.is_none());
+        assert_eq!(metrics.lcp_index_slots, 0, "無折行且命令不存在，不需建立索引");
+        assert_eq!(allocations, 0, "排除不存在的回顯不需配置");
+    }
+
+    #[test]
+    fn complete_first_line_echo_needs_no_output_index_or_allocation() {
+        let command = "cat 16000";
+        let raw = format!("{command}\n{}\nroot@t:/# ", "x".repeat(131072));
+        let (cleaned, ranges) = clean_text_with_source_ranges(&raw);
+        let wraps = WrapEvidence::from_raw(&raw, &cleaned, &ranges);
+        let evaluator = evaluator(command, r"(?m)^root@t:.*# ");
+        let mut metrics = EchoSearchMetrics::default();
+        SLICE_ALLOCATIONS.with(|probe| probe.set(Some(0)));
+        let echo = find_command_echo(&cleaned, command, evaluator.prompt, &wraps, &mut metrics).unwrap();
+        let allocations = SLICE_ALLOCATIONS.with(|probe| probe.replace(None).unwrap());
+        assert_eq!(echo.line_start, 0);
+        assert_eq!(echo._command, 0..command.len());
+        assert_eq!(echo.after_line, command.len() + 1);
+        assert!(echo.prompt_evidence.is_none());
+        assert_eq!(metrics.lcp_index_slots, 0, "完整首行不需索引後續 stdout");
+        assert_eq!(allocations, 0, "完整首行不需依 stdout 長度配置");
+    }
 
     #[test]
     fn ascii_character_vector_uses_one_allocation() {

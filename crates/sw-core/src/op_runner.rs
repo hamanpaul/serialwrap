@@ -354,6 +354,10 @@ impl WrapEvidence {
         evidence
     }
 
+    pub(crate) fn has_wraps(&self) -> bool {
+        !self.wrap_positions.is_empty()
+    }
+
     pub(crate) fn is_wrap_at(&self, position: usize, ch: char) -> bool {
         matches!(
             (self.wrap_kinds.get(position), ch),
