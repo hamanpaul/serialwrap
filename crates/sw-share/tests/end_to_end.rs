@@ -163,10 +163,11 @@ impl Console {
 fn ready(client: &mut Client<TcpStream>) {
     eventually("COM5 READY", || client.call(list()).unwrap()["sessions"][0]["state"] == "READY");
 }
-/// 未授權的請求：閘道回拒絕後可能直接關閉連線；daemon 有沒有收到，由呼叫端看 `rpc.txt`。
-fn refused(client: &mut Client<TcpStream>, request: Value) {
-    if let Ok(reply) = client.call(request) {
-        assert_eq!((&reply["ok"], &reply["error_code"]), (&json!(false), &json!(DENIED)));
+/// 先看 daemon 收到了什麼，再看受邀端得到的回覆；閘道拒絕後可能直接關閉連線，沒有回覆也算拒絕。
+fn never_dispatched(bench: &Bench, before: &[String], replies: Vec<Result<Value, ()>>, why: &str) {
+    assert_eq!(bench.rpc(), before, "{why}：daemon 不得收到任何請求");
+    for reply in replies.into_iter().flatten() {
+        assert_eq!((&reply["ok"], &reply["error_code"]), (&json!(false), &json!(DENIED)), "{why}");
     }
 }
 fn attempts() -> [Value; 3] {
@@ -276,37 +277,38 @@ fn rejected_connections_are_never_dispatched_to_the_daemon() {
     let before = bench.rpc();
     let guesses = [json!({"method":"claim","params":{"share_id":code.share_id,"invite":"0".repeat(64),"resume_secret":resume}}),
         json!({"method":"resume","params":{"share_id":code.share_id,"resume_secret":resume}})];
+    let mut replies = Vec::new();
     for request in attempts() {
-        refused(&mut dial(&bench.site, &code).unwrap(), request.clone());
+        replies.push(dial(&bench.site, &code).unwrap().call(request.clone()));
         // 猜錯之後立刻在同一條連線上再試。
         for guess in &guesses {
             let mut stranger = dial(&bench.site, &code).unwrap();
-            refused(&mut stranger, guess.clone());
-            refused(&mut stranger, request.clone());
+            replies.extend([stranger.call(guess.clone()), stranger.call(request.clone())]);
         }
     }
-    assert_eq!(bench.rpc(), before, "未授權的連線不得派送");
+    never_dispatched(&bench, &before, replies, "未授權的連線");
 
     let (mut guest, reply) = claim(&bench.site, &code, &resume);
     assert_eq!(reply["ok"], true, "{reply}");
-    assert_eq!(guest.call(list()).unwrap()["ok"], true);
+    ready(&mut guest);
     assert!(bench.rpc().len() > before.len(), "正向對照：同一種請求授權後會到 daemon");
     let before = bench.rpc();
+    let mut replies = Vec::new();
     for request in attempts() {
         let (mut second, reply) = claim(&bench.site, &code, &"e".repeat(64));
-        assert_eq!(reply["error_code"], DENIED, "連線碼只能用一次");
-        refused(&mut second, request);
+        replies.extend([Ok(reply), second.call(request)]);
     }
-    assert_eq!(bench.rpc(), before, "用過的連線碼不得派送");
+    never_dispatched(&bench, &before, replies, "用過的連線碼");
 
     // 八小時上限：已授權的舊 stream 也失效，整場隨後結束。
     fs::write(bench.site.at("bin/clock"), (8 * 60 * 60).to_string()).unwrap();
     let late = guest.call(submit("COM5", "sum 6 6"));
-    assert!(late.as_ref().map_or(true, |r| r["ok"] == false), "{late:?}");
+    eventually("到了上限自行結束", || share.child.try_wait().unwrap().is_some());
     let (exit, _, log) = share.finish();
     assert_eq!((exit, log.contains("八小時")), (Some(0), true), "{log}");
     let after = bench.rpc();
     assert_eq!(after[before.len()..], [STOPPING], "逾時之後 daemon 沒有再收到任何請求，只有停止");
+    assert!(late.as_ref().map_or(true, |r| r["ok"] == false), "{late:?}");
     assert!(guest.call(list()).is_err() && dial(&bench.site, &code).is_err());
     assert_eq!(bench.five.ran("sum 6 6"), 0);
 }
@@ -317,12 +319,12 @@ fn an_invite_left_unused_for_five_minutes_is_never_dispatched() {
     let (_, code) = code_of(&share.invitation());
     let before = bench.rpc();
     fs::write(bench.site.at("bin/clock"), "300").unwrap();
+    let mut replies = Vec::new();
     for request in attempts() {
         let (mut late, reply) = claim(&bench.site, &code, &"f".repeat(64));
-        assert_eq!(reply["error_code"], DENIED);
-        refused(&mut late, request);
+        replies.extend([Ok(reply), late.call(request)]);
     }
-    assert_eq!(bench.rpc(), before);
+    never_dispatched(&bench, &before, replies, "逾期的連線碼");
     bench.site.json(&["stop", "--discard-log"]);
     assert_eq!(share.finish().0, Some(0));
     assert_eq!(bench.five.ran("sum 6 6"), 0);
