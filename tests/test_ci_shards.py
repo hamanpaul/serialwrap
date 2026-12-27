@@ -880,6 +880,7 @@ def test_verify_cli_compares_the_exclusion_list_exactly(tmp_path):
 
 SHARD_JOBS = {
     "linux": ("tests.yml", "pytest-shard"), "windows": ("tests.yml", "pytest-windows-shard"), "rust-blackbox": ("rust.yml", "rust-linux-blackbox"),
+    "linux-re2": ("tests.yml", "pytest-re2-shard"),
 }
 SHARD_LIMIT_S = 35 * 60
 

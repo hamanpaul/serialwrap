@@ -375,7 +375,7 @@ jobs:
 
       - name: Run one shard of the re2-related tests (re2 linear engine)
         # 覆蓋 #91 re2 路徑：matcher 以 re2 線性引擎求值、免疫所有 catastrophic backtracking。
-        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env linux --ci-shard-scope re2 --ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"
+        run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env linux-re2 --ci-shard-scope re2 --ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"
 
       - name: Upload shard report
         if: ${{ !cancelled() }}
@@ -417,7 +417,7 @@ jobs:
       - name: Verify every re2-related test ran exactly once
         env:
           SHARD_RESULT: ${{ needs.publish-pytest-re2-shard.result }}
-        run: python3 scripts/ci/shard_tests.py verify --env linux --scope re2 --shards 2 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 present --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
+        run: python3 scripts/ci/shard_tests.py verify --env linux-re2 --scope re2 --shards 2 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 present --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
 
   publish:
     # OD-104：RC／promote 不走本 job；wheel 只保留無有效 RC 的 legacy fallback。

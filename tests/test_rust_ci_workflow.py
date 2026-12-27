@@ -563,7 +563,7 @@ LINUX_DESELECT = (
 PYTEST_PREFIX = " ".join([PYTEST_FULL, *(f"--deselect {nodeid}" for nodeid in LINUX_DESELECT), "-p scripts.ci.pytest_shard"])
 SHARD_OUTPUT = '--ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"'
 SHARD_COMMAND = f"{PYTEST_PREFIX} --ci-shard ${{{{ matrix.shard }}}}/${{{{ strategy.job-total }}}} --ci-shard-env linux {SHARD_OUTPUT}"
-RE2_COMMAND = f"{PYTEST_PREFIX} --ci-shard ${{{{ matrix.shard }}}}/${{{{ strategy.job-total }}}} --ci-shard-env linux --ci-shard-scope re2 {SHARD_OUTPUT}"
+RE2_COMMAND = f"{PYTEST_PREFIX} --ci-shard ${{{{ matrix.shard }}}}/${{{{ strategy.job-total }}}} --ci-shard-env linux-re2 --ci-shard-scope re2 {SHARD_OUTPUT}"
 # 部分黑箱測試需要 target/debug 的 Rust 執行檔；分批後不能依賴別批的測試順便建好。
 # v053 R3：daemon 與 CLI 各自呼叫 cargo（合併建置會讓 CLI 帶上 lazy DFA）。
 RUST_BUILD = "cargo build --locked -p sw-daemon\ncargo build --locked -p sw-cli"
@@ -584,7 +584,7 @@ def _shard_verify(shards: int) -> str:
 
 def _re2_verify(shards: int) -> str:
     return (
-        f'{VERIFY_TOOL} --env linux --scope re2 --shards {shards} --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" '
+        f'{VERIFY_TOOL} --env linux-re2 --scope re2 --shards {shards} --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" '
         f"--expect-re2 present {EXPECT_EXCLUDED}"
     )
 
