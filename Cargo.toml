@@ -40,9 +40,10 @@ fancy-regex = { path = "vendor/fancy-regex" }
 # panic 維持 unwind：op lane 靠 unwind 攔 panic，不得改成 abort（tests/test_release_link_profile.py 守門）。
 # debug = 1／strip = "none"：發布時由 mkbundle 剝除符號並另存除錯檔（v053 S3）；剝除後的大小才是體積上限的比較對象。
 #
-# 最佳化等級：預設 "z"；E5～E8 縮減候選讓 sw-proto、sw-core 同樣使用 "z"。
+# 最佳化等級：預設 "z"；E5～E9 縮減候選讓 sw-proto、sw-core 同樣使用 "z"。
 # 舊 R5 曾為 CPU 門檻提高這兩個 crate 的等級；接收路徑改善後依 E6 改對 0.5.2 正式版交錯量測。
-# 正式建包要求已提交的乾淨來源，候選先提交；完整 E6 與體積量測完成後才定案（docs/rust-link-size.md）。
+# 505ff92eb 正式包的兩支執行檔已達 E5；E6 單次參考值仍有超標列，正式採用待編排者安靜時量測判定。
+# unwind、剝符號與符號檔流程不變；體積及參考值見 docs/rust-link-size.md 第 13 節。
 [profile.release]
 opt-level = "z"
 lto = "fat"

@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "mode": "warn",
-  "mode_note": "E4 定案後把 mode 改為 fail；在此之前超限只輸出 ::warning::，結束碼仍為 0。",
+  "mode": "fail",
+  "mode_note": "E4 原採 warn；E9 Linux 正式版剝除後兩支執行檔已達體積上限，改為 fail，超限結束碼為 1。各平台上限不變；E6 正式效能判定另由編排者完成。",
   "strip_cmd": ["strip", "--strip-all"],
   "limits": {
     "linux": {"serialwrapd": 5067526, "serialwrap": 3610910},

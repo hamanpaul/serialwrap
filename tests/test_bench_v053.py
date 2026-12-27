@@ -1001,7 +1001,8 @@ def _sizer(p, cmd):
 
 def test_size_gate_config_is_warn_only_for_now_and_has_plan_limits():
     cfg = size_gate.load_config()
-    assert cfg["mode"] == "warn"  # E4 定案後才改 fail；改之前須同步更新本測試與文件
+    # 保留凍結的案例名稱；E9 體積達標後，實際設定必須以非零結束碼拒絕超限。
+    assert cfg["mode"] == "fail"
     assert cfg["limits"]["linux"] == {"serialwrapd": 5_067_526, "serialwrap": 3_610_910}
     assert cfg["limits"]["windows"] == {"serialwrapd.exe": 5_068_700, "serialwrap.exe": 3_623_257}
 
