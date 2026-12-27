@@ -1727,7 +1727,7 @@ impl RxShared {
 
     /// 測試決定性（二）：reader 進入讀取等待前的附加喚醒條件。
     ///
-    /// reader 在讀取逾時後才處理兩種由「讀取以外」觸發的工作：human 密碼窗口到期（假時鐘期限）與延後交付的
+    /// reader 在被喚醒後處理兩種由「讀取以外」觸發的工作：human 密碼窗口到期（假時鐘期限）與延後交付的
     /// secret echo RX（TX 開始或窗口解除後交付）。兩者存在時，假時鐘到期或 RX 世代前進即視為待喚醒，
     /// 觀察者等 reader 下一次讀取逾時處理完才算靜止。
     #[cfg(feature = "test-fakes")]
@@ -1749,7 +1749,12 @@ impl RxShared {
         if let Some(deadline) = deadline {
             spec = spec.wake_at(deadline);
         }
-        Some(hint(spec))
+        let weak = self.settle_self.get().cloned();
+        Some(hint(spec.poke(move || {
+            if let Some(rx) = weak.as_ref().and_then(Weak::upgrade) {
+                rx.wake_reader();
+            }
+        })))
     }
 
     #[doc(hidden)]
@@ -2961,6 +2966,9 @@ impl RxShared {
         if gate.in_flight > 0 {
             gate.finalize_pending = true;
             gate.finalize_wake_sent = false;
+            drop(gate);
+            // 無資料時 read 可永久停放；結算要求本身必須解除在途 read。
+            self.wake_reader();
             return None;
         }
         gate.finalize_pending = false;
@@ -3288,6 +3296,23 @@ impl RxShared {
         }
     }
 
+    fn wake_reader(&self) {
+        if let Some(drain) = self.reader_drain.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            drain.waker.wake();
+        }
+    }
+
+    fn reader_wait(&self, now: Mono) -> Option<Duration> {
+        let window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = window.human_window_deadline
+            .filter(|_| !window.human_input_open && window.human_writes_in_flight == 0)
+            .map(|at| Duration::from_nanos(at.saturating_sub(now)));
+        match (deadline, sw_pal::clock::idle_safety_interval()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     fn take_reader_drain_requests(&self, epoch: u64) -> Vec<Sender<bool>> {
         let requests_rx = self
             .reader_drain
@@ -3353,6 +3378,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -3374,6 +3400,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
         SecretEchoGuard { start_from }
     }
@@ -3386,6 +3413,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -3510,6 +3538,7 @@ impl RxShared {
         window.human_writes_in_flight = window.human_writes_in_flight.saturating_add(1);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
         started_new_line
     }
@@ -3548,6 +3577,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -3558,6 +3588,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -3865,6 +3896,7 @@ impl RxShared {
         window.human_window_generation = window.human_window_generation.saturating_add(1);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
         Some(MaskedRxChunk {
             bytes: Vec::new(),
@@ -3987,6 +4019,7 @@ impl RxShared {
         drop(window);
         if !data.is_empty() {
             self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
             self.wake_all();
         }
         MaskedRxChunk {
@@ -4022,6 +4055,7 @@ impl RxShared {
         drop(window);
         if !rx_window.is_empty() {
             self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
             self.wake_all();
         }
         MaskedRxChunk {
@@ -4048,6 +4082,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
         (
             MaskedRxChunk {
@@ -4068,6 +4103,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -4118,6 +4154,7 @@ impl RxShared {
         window.human_prompt_seen = false;
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -4129,6 +4166,7 @@ impl RxShared {
         window.human_window_generation = window.human_window_generation.saturating_add(1);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -4201,6 +4239,7 @@ impl RxShared {
         Self::finish_human_secret_window_line_locked(&mut window, now_mono_ns);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -8178,7 +8217,14 @@ fn spawn_reader_inner(
                 let settle_hint = ctx
                     .rx
                     .reader_settle_hint_for_test(!publisher.deferred_rx.is_empty());
-                let read = reader.read(&mut buf, Some(IO_POLL));
+                // 先記錄／訂閱外部變更，再取期限；waker 的黏著通知涵蓋檢查與停放間的變動。
+                // 舊式 sentinel 沒有可合併的事件來源，僅該相容路徑保留原週期。
+                let timeout = if publisher.sentinel.is_some() {
+                    Some(ctx.rx.reader_wait(ctx.clock.mono_ns()).unwrap_or(IO_POLL).min(IO_POLL))
+                } else {
+                    ctx.rx.reader_wait(ctx.clock.mono_ns())
+                };
+                let read = reader.read(&mut buf, timeout);
                 #[cfg(feature = "test-fakes")]
                 drop(settle_hint);
                 match read {
@@ -8224,8 +8270,7 @@ fn spawn_reader_inner(
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
-                        if matches!(_outcome, ReadOutcome::TimedOut)
-                            && publisher.settle_human_window_if_idle(human_window_generation)
+                        if publisher.settle_human_window_if_idle(human_window_generation)
                         {
                             break;
                         }
