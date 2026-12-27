@@ -22,7 +22,7 @@ pub fn bind_at(port: u16) -> PalResult<Box<dyn ConsoleListener>> {
 }
 
 /// socket → SO_REUSEADDR → bind 127.0.0.1:<port> → listen(8) → nonblocking（std 的 `TcpListener::bind` 固定 backlog 128）。
-fn bind_raw(port: u16) -> Result<TcpListener, i32> {
+pub(crate) fn bind_raw(port: u16) -> Result<TcpListener, i32> {
     // SAFETY: socket 不接收指標；回傳 fd 立即由 TcpListener 接管（失敗路徑亦由其 Drop 關閉）。
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
     if fd < 0 {

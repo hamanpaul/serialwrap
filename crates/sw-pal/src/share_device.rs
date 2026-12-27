@@ -6,6 +6,9 @@ use std::time::Duration;
 use crate::traits::*;
 use crate::device_source::windows_usb::{read_usb_identities, UsbExclusion, UsbIdentity};
 
+/// daemon stderr 的占用提示；分享 supervisor 據此告訴使用者正在等候。
+pub const WAITING_LINE: &str = "分享 COM 尚無法獨占，持有者未知；正在等候";
+
 pub fn canonical_com(raw: &str) -> Option<String> {
     let upper = raw.to_ascii_uppercase();
     let digits = upper.strip_prefix("COM")?;
@@ -123,7 +126,7 @@ impl SerialBackend for ShareSerial {
             match self.inner.open_exclusive(dev, cfg) {
                 Err(OpenError::Held(_)) | Err(OpenError::AccessDenied { .. }) => {
                     // 名稱沒有可證的 COM 對應，絕不從程序清單推測。
-                    crate::diag::warn_line("分享 COM 尚無法獨占，持有者未知；正在等候");
+                    crate::diag::warn_line(WAITING_LINE);
                     let deadline = self.clock.mono_ns().saturating_add(delay.as_nanos() as u64);
                     // 作業取消是既有 AtomicBool／帳本狀態；以短等待觀察，不增加底層 open 次數。
                     while self.clock.mono_ns() < deadline {
