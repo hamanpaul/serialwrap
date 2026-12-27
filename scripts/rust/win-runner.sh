@@ -269,6 +269,16 @@ append_wsl_env() {
   wsl_env="${wsl_env//::/:}"
 }
 
+# 配對路徑的轉送完全由本次執行決定：先移除繼承的同名項目（任何旗標、任意重複），其他項目原樣保留。
+# 否則 append_wsl_env 見到同名即略過，Windows 端會收到未經 `/p` 轉換的 WSL 路徑。
+inherited_wsl_env="$wsl_env"
+wsl_env=""
+IFS=: read -r -a inherited_wsl_entries <<< "$inherited_wsl_env"
+for entry in "${inherited_wsl_entries[@]}"; do
+  [[ -z "$entry" || "${entry%%/*}" == SW_TEST_SHARE_PAIR_DIR ]] && continue
+  wsl_env="${wsl_env:+$wsl_env:}$entry"
+done
+
 # SW_TEST_PYTHON：Windows 端 JSON Schema 驗證器使用的 Python 直譯器（需含 jsonschema；Windows 的 `python3`
 # 常是 Store 別名樁）。只轉送、不預設；WSL 路徑先轉成 Windows 路徑，Windows 路徑原樣轉送。
 if [[ -n "${SW_TEST_PYTHON:-}" && "$SW_TEST_PYTHON" == /* ]]; then
