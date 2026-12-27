@@ -352,7 +352,6 @@ struct SessionIo {
     console_binding: Mutex<Option<Arc<ConsoleBinding>>>,
     /// P11：僅管理端取目前 hub；reader 只持有開埠時取得的獨立 tap。
     hub: Mutex<Option<Arc<crate::human_console::hub::HubHandle>>>,
-    console_retirements: Mutex<Vec<Arc<ConsoleRetirement>>>,
 }
 
 /// manager 的 session 鏡像（selector 解析、rank、管理操作用；狀態本身以 actor 為準）。
@@ -1070,6 +1069,9 @@ impl LineQuietTestMode {
 
 /// manager 與各 executor／worker 共用的依賴與狀態。
 struct Shared {
+    /// SC-40：已退役、可能還占著固定埠的 console hub。整個 daemon 共用一份：同一塊板可能改由另一個 session 接手，
+    /// 開同一個埠前要等得到原持有者的關閉回條。關閉完成的項目在下次登記時清掉。
+    console_retirements: Mutex<Vec<Arc<ConsoleRetirement>>>,
     #[cfg(feature = "test-fakes")]
     ready_notifications: Mutex<Vec<Sender<String>>>,
     /// 在途的背景工作數：開埠／持久化工作者已受理、尚未執行完的工作，以及已建立、尚未結束的 attach worker 執行緒。工作
@@ -3051,7 +3053,6 @@ impl Shared {
             next_pty_token: AtomicU64::new(0),
             console_binding: Mutex::new(None),
             hub: Mutex::new(None),
-            console_retirements: Mutex::new(Vec::new()),
         });
         let mailbox = Mailbox::new(MAILBOX_CONTROL_CAP, MAILBOX_DATA_CHUNKS_CAP);
         // P6 Task 9：每 session 一個 ConsoleHub；只有 PAL 無法建立 mux 時略過（Windows 使用 WinConsoleMux）。
@@ -6725,7 +6726,7 @@ impl OpenCtx {
         }
         let requested = self.console_port_for(&by_id);
         // A→B→A：所有尚未釋放的同埠 hub 共用各自原始截止時間，不另起兩秒。
-        let retiring = lock(&self.io.console_retirements).clone();
+        let retiring = lock(&self.shared.console_retirements).clone();
         // listener 尚在建立、端點未發布時，也可能占住所需固定埠。
         for old in retiring.iter().filter(|old| requested.is_some() && (old.port.is_none() || old.port == requested)) {
             old.wait();
@@ -8610,13 +8611,16 @@ impl EffectExecutor for ManagerExec {
                                 .and_then(|endpoint| endpoint.rsplit(':').next()?.parse().ok()),
                             deadline: Instant::now() + Duration::from_secs(2),
                         });
-                        let mut retiring = lock(&self.io.console_retirements);
+                        let mut retiring = lock(&self.shared.console_retirements);
                         retiring.retain(|item| item.closed.try_recv() != Err(crossbeam_channel::TryRecvError::Disconnected));
                         retiring.push(retired.clone());
                         for watch in &mut self.bind_console_watches {
                             if watch.retired.is_none() { watch.retired = Some(retired.clone()); }
                         }
                         old.shutdown();
+                    } else {
+                        // 沒有舊 hub（先前建立失敗）時 actor 照樣前進一代；不跟著前進，之後重建的 hub 送出的連線都會被當成過期。
+                        self.hub_generation += 1;
                     }
                     self.ensure_console_hub(tx);
                     *lock(&self.io.console_binding) = None;
@@ -9188,6 +9192,7 @@ impl SessionManager {
         let shared = Arc::new(Shared {
             #[cfg(feature = "test-fakes")]
             ready_notifications: Mutex::new(Vec::new()),
+            console_retirements: Mutex::new(Vec::new()),
             background_jobs: Arc::new(AtomicUsize::new(0)),
             #[cfg(feature = "test-fakes")]
             line_quiet_override_ns: Mutex::new(LineQuietTestMode::Product),
