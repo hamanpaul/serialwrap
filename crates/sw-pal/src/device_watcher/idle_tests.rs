@@ -334,21 +334,26 @@ fn j17_scan_failure_at_2800ms_preserves_3000ms_deadline() {
 
 
 #[test]
-fn j14_parent_unrelated_name_and_attributes_are_events() {
+fn j32_parent_unrelated_names_are_filtered_but_device_events_remain() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let byid = dir.path().join("by-id");
     std::fs::create_dir(&byid).unwrap();
-    let watch = inotify::Watch::new(vec![byid]).unwrap();
-    // 父目錄已監看；無關名稱也必須通知，不重建路徑名稱判斷。
+    let watch = inotify::Watch::new(vec![byid.clone()]).unwrap();
+    // J32 明示取代舊 J14 的全收規則：只忽略上層無關名稱。
     let unrelated = dir.path().join("unrelated");
     std::fs::write(&unrelated, "a").unwrap();
     let created = watch.events.recv_timeout(Duration::from_secs(1));
     std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o600)).unwrap();
     let attributed = watch.events.recv_timeout(Duration::from_secs(1));
+    assert!(created.is_err(), "J32：上層無關新增不喚醒");
+    assert!(attributed.is_err(), "J32：上層無關屬性不喚醒");
+    let device = byid.join("dut");
+    std::fs::write(&device, "a").unwrap();
+    watch.events.recv_timeout(GUARD).expect("裝置目錄的任意名稱仍需通知");
+    std::fs::set_permissions(&device, std::fs::Permissions::from_mode(0o600)).unwrap();
+    watch.events.recv_timeout(GUARD).expect("裝置屬性仍需通知");
     drop(watch);
-    assert!(created.is_ok(), "J14：新增事件不依名稱過濾");
-    assert!(attributed.is_ok(), "J14：屬性事件不依名稱過濾");
 }
 
 

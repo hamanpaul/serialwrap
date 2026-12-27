@@ -597,7 +597,7 @@ pub(crate) fn spawn_hub_with_generation(
         next_id: 1,
         pending: VecDeque::new(),
         pending_full_warned: false,
-        next_scan: now.saturating_add(secs_ns(HUMAN_PEER_GRACE_S)),
+        next_scan: None,
         next_holder_check: now,
         rx_deadline: None,
         deferred_cmd: None,
@@ -693,7 +693,7 @@ struct Hub {
     next_id: MuxId,
     pending: VecDeque<Pending>,
     pending_full_warned: bool,
-    next_scan: Mono,
+    next_scan: Option<Mono>,
     next_holder_check: Mono,
     // 視窗期限至少為 50 ms；非零表示讓無期限狀態不另占一個 Mono 欄位。
     rx_deadline: Option<NonZeroU64>,
@@ -1105,6 +1105,9 @@ impl Hub {
     }
 
     fn insert_client(&mut self, id: MuxId, client: HubClient) {
+        if self.clients.is_empty() {
+            self.next_scan = Some(self.clock.mono_ns().saturating_add(secs_ns(HUMAN_PEER_GRACE_S)));
+        }
         self.by_cid.insert(client.cid.clone(), id);
         self.clients.insert(id, client);
     }
@@ -1114,6 +1117,7 @@ impl Hub {
         let Some(client) = self.clients.remove(&id) else {
             return;
         };
+        if self.clients.is_empty() { self.next_scan = None; }
         if let Some(port) = self.active_serial_consoles.remove(&id) {
             crate::daemon_log::line(crate::daemon_log::Level::Info,
                 &format!("serial console 關閉（com={} port={port}）", self.com));
@@ -1279,7 +1283,7 @@ impl Hub {
     }
 
     fn next_deadline(&self) -> Mono {
-        self.serial_retry.as_ref().and_then(|r| r.next).map_or(self.next_scan, |n| n.min(self.next_scan))
+        self.serial_retry.as_ref().and_then(|r| r.next).into_iter().chain(self.next_scan).min().unwrap_or(Mono::MAX)
     }
 
     fn cancel_serial(&mut self) {
@@ -1618,12 +1622,10 @@ impl Hub {
 
     fn maybe_scan(&mut self) {
         let now = self.clock.mono_ns();
-        if now < self.next_scan {
-            return;
-        }
-        while self.next_scan <= now {
-            self.next_scan = self.next_scan.saturating_add(secs_ns(HUMAN_PEER_GRACE_S));
-        }
+        let Some(mut next) = self.next_scan else { return; };
+        if now < next { return; }
+        while next <= now { next = next.saturating_add(secs_ns(HUMAN_PEER_GRACE_S)); }
+        self.next_scan = Some(next);
         // 合併期限撞上 scan 時，先給既有可寫端一次送出機會，避免尾段在 ring 中被清掉。
         self.flush_rings();
         let held: Option<HashSet<String>> = self.factory.held_slave_paths();

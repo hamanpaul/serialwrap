@@ -254,6 +254,7 @@ fn pty_io_error_emits_disconnected() {
 #[test]
 fn peer_scan_every_3s() {
     let t = HubHarness::pty("COM0");
+    let _console = t.adopt_pty_with(FakeIo::unbounded());
     t.settle();
     let mut times = Vec::new();
     for _ in 0..9 {
@@ -272,6 +273,52 @@ fn peer_scan_every_3s() {
     let base = t.start_mono();
     let rel: Vec<u64> = times.iter().map(|t| (t - base) / 1_000_000_000).collect();
     assert_eq!(rel, vec![3, 6, 9]);
+}
+
+/// J31：空 hub 不排 peer scan；第一個 console 自加入時起算三秒。
+#[test]
+fn j31_empty_hub_has_no_scans_and_first_console_rearms_from_now() {
+    let t = HubHarness::pty("COM0");
+    t.settle();
+    t.advance(Duration::from_secs(10));
+    t.settle();
+    assert!(!t.control_events().iter().any(|e| matches!(e, ControlEvent::ConsoleScan { .. })),
+        "沒有 console 時不可送空掃描");
+    let client = t.adopt_pty_with(FakeIo::unbounded());
+    t.settle();
+    t.advance(Duration::from_nanos(3_000_000_000 - 1));
+    t.settle();
+    assert!(!t.control_events().iter().any(|e| matches!(e, ControlEvent::ConsoleScan { .. })));
+    t.advance(Duration::from_nanos(1));
+    t.settle();
+    let scans = t.control_events().iter().filter(|e| matches!(e, ControlEvent::ConsoleScan { .. })).count();
+    assert_eq!(scans, 1, "有 console 後須在完整三秒當下恢復");
+    t.hub.close(&client.client_id());
+    t.settle();
+    t.advance(Duration::from_secs(10));
+    t.settle();
+    assert_eq!(t.control_events().iter().filter(|e| matches!(e, ControlEvent::ConsoleScan { .. })).count(), scans,
+        "最後一個 console 移除後停止掃描");
+}
+
+/// J31：新增第二個 console 與 release 保留 PTY 都不得重設已有的掃描刻度。
+#[test]
+fn j31_added_and_release_retained_consoles_keep_existing_scan_cadence() {
+    let t = HubHarness::pty("COM0");
+    let first = t.adopt_pty_with(FakeIo::unbounded());
+    t.settle();
+    t.advance(Duration::from_secs(2));
+    t.settle();
+    let _second = t.adopt_pty_with(FakeIo::unbounded());
+    t.settle();
+    t.hub.close_all_except(&[first.client_id()]);
+    t.settle();
+    t.advance(Duration::from_secs(1));
+    t.settle();
+    assert!(!first.closed(), "release 保留的 PTY 不可關閉");
+    assert_eq!(t.control_events().iter().filter_map(|e| match e {
+        ControlEvent::ConsoleScan { scan, .. } => Some(scan.taken_at), _ => None,
+    }).collect::<Vec<_>>(), vec![t.start_mono() + 3_000_000_000]);
 }
 
 #[test]
@@ -768,6 +815,7 @@ fn c6_wait(t: &HubHarness) {
 #[test]
 fn j23_hub_waits_until_peer_scan_without_idle_poll() {
     let t = HubHarness::pty("COM0");
+    let _console = t.adopt_pty_with(FakeIo::unbounded());
     c6_wait(&t);
     t.status().c6_min_wait_ns.store(u64::MAX, Ordering::Release);
     t.settle();
@@ -792,6 +840,7 @@ fn j24_peer_scan_before_one_ns_and_at_deadline() {
 #[test]
 fn c6_x14_idle_has_no_rx_deadline_or_holder_queries() {
     let t = HubHarness::pty("COM0");
+    let _console = t.adopt_pty_with(FakeIo::unbounded());
     c6_wait(&t);
     let loops = t.loops();
     let scans = t.fake.held_calls();
