@@ -110,7 +110,8 @@ C8 收尾的 `health.status` 保留一次 console 持有者全掃描與一次 da
 `tests/test_rust_doctor_probe.py` 直接執行原有兩段 Python 與合併腳本，對照
 版本異常、匯入失敗、缺少版本屬性、非字串／空白版本及單項卡住的結果。
 另以真實子程序對照 `SystemExit(None/True/256/257/-1)` 與 `KeyboardInterrupt`，
-保留原平台的退出碼（POSIX 低八位、Windows PAL 的 signed i32），避免布林值
+保留原平台的退出碼（SystemExit 的 POSIX 低八位、KeyboardInterrupt 的 SIGINT，
+Windows PAL 的 signed i32），避免布林值
 或 Python 例外物件直接進入協定而改變原有診斷。
 本項未修改安裝驗證、行程身分、fsync、journal 或復原流程。
 
@@ -127,3 +128,29 @@ C8 收尾的 `health.status` 保留一次 console 持有者全掃描與一次 da
 回歸測試逐檔核對 magic、unchecked-hash 旗標、來源雜湊與檔名，並比較兩次
 建包的完整內容與權限；原本禁止所有 bytecode 的斷言，僅依本輪 YD3 裁決對
 `yaml/` 開放，其他套件與 daemon 啟動後不得新增檔案的斷言仍保留。
+
+
+### setup 重跑與 daemon start 的成本（YD4）
+
+先對起點的第 2 階段完整安裝執行 `mgmt`，再以 `strace -f -ttt -T` 追蹤同一
+隔離流程。下表為各 syscall 的累計耗時與次數，僅用來辨認工作種類；追蹤會
+放大耗時，不能將此數字當成未追蹤樣本的臨界路徑或從中位數直接扣除。
+
+| 項目 | 第一大 | 第二大 | 第三大 | 第四大 | 第五大 |
+|---|---|---|---|---|---|
+| 外部 bundle setup 重跑 | statx：278.092 ms／3166 次（18.96%） | fsync：111.360 ms／66 次（7.59%） | read：80.402 ms／818 次（5.48%） | openat：52.505 ms／559 次（3.58%） | close：48.851 ms／568 次（3.33%） |
+| daemon start | clock_nanosleep：35.583 ms／3 次（39.18%） | read：3.193 ms／38 次（3.52%） | close：2.806 ms／29 次（3.09%） | openat：2.163 ms／21 次（2.38%） | statx：2.006 ms／24 次（2.21%） |
+
+以上沿用中斷前保留的 trace 文字證據（`c8-doctor/round-1.log`），未重新量測。
+占比以各自追蹤的牆鐘時間為分母；跨行程 syscall 可重疊，不應相加解讀。
+setup 的追蹤整體耗時為 1466.794 ms，start 為 90.826 ms。setup 仍逐一核對來源、
+staging 與最後安裝的內容，並寫入及同步 journal；本輪保留全部 66 次 fsync、
+檔案身分與內容驗證及復原行為，沒有改動 setup 產品程式。
+start 的三次睡眠為 Y1 既定的 5、10、20 ms；這批樣本在第三次等待後才取得
+健康結果，光等待已有約 35 ms。縮短等待需要變動既定 backoff，本輪保留其
+立即查詢、行程身分與 child handle 再確認、健康判定及原有復原行為。
+以上數字說明本輪保留的成本，不宣稱其他設計永遠無法改善。
+
+2026-12-27 接續時的 YD5 修訂允許 CLI 相對 `3e11d8e49` 增加至多 4,096 bytes，
+daemon 仍不得增加。未提交的檢查物件建構重整已通過聚焦測試，但為減少變更範圍
+予以撤回；達到修訂後上限就停止壓縮體積。
