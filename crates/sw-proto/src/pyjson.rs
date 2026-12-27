@@ -428,6 +428,27 @@ pub fn repr_float(x: f64) -> String {
     out
 }
 
+/// 找出不需逐字處理的 JSON 區段；以安全的八位元組讀取略過純文字。
+fn json_plain_prefix(bytes: &[u8], ensure_ascii: bool) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let zero = |word: u64| word.wrapping_sub(LOW) & !word & HIGH;
+    let mut index = 0;
+    while bytes.len() - index >= 8 {
+        let word = u64::from_ne_bytes(bytes[index..index + 8].try_into().unwrap());
+        let controls = word.wrapping_sub(LOW * 0x20) & !word & HIGH;
+        let quotes = zero(word ^ (LOW * u64::from(b'"')));
+        let slashes = zero(word ^ (LOW * u64::from(b'\\')));
+        let ascii_escape = if ensure_ascii { (word & HIGH) | zero(word ^ (LOW * 0x7f)) } else { 0 };
+        // 借位可能產生假陽性，逐位元組找真正的邊界；不會略過需要處理的位元組。
+        if controls | quotes | slashes | ascii_escape != 0 { break; }
+        index += 8;
+    }
+    index + bytes[index..].iter().position(|&byte| {
+        byte < 0x20 || matches!(byte, b'"' | b'\\') || (ensure_ascii && byte >= 0x7f)
+    }).unwrap_or(bytes.len() - index)
+}
+
 /// 將字串以 JSON 跳脫格式寫入緩衝區。
 #[inline(never)]
 pub(crate) fn dump_str(s: &str, ensure_ascii: bool, out: &mut String) {
@@ -436,11 +457,8 @@ pub(crate) fn dump_str(s: &str, ensure_ascii: bool, out: &mut String) {
     let mut start = 0;
     let mut index = 0;
     while index < bytes.len() {
-        let byte = bytes[index];
-        if byte >= 0x20 && byte != b'"' && byte != b'\\' && (!ensure_ascii || byte < 0x7f) {
-            index += 1;
-            continue;
-        }
+        index += json_plain_prefix(&bytes[index..], ensure_ascii);
+        if index == bytes.len() { break; }
         out.push_str(&s[start..index]);
         // ASCII 跳脫位元組必在 UTF-8 邊界；非 ASCII 則一次消費完整字元。
         let c = s[index..].chars().next().unwrap();
@@ -793,6 +811,10 @@ fn parse_string(
     let mut idx = start_quote + 1;
 
     while idx < bytes.len() {
+        let end = idx + json_plain_prefix(&bytes[idx..], false);
+        out.push_str(&s[idx..end]);
+        idx = end;
+        if idx == bytes.len() { break; }
         let b = bytes[idx];
         if b == b'"' {
             return Ok((out, idx + 1));
@@ -884,12 +906,6 @@ fn parse_string(
             }
         } else if b < 0x20 {
             return Err(decode_error(s, idx, "Invalid control character at"));
-        } else {
-            // 一般 UTF-8 字元
-            let remainder = &s[idx..];
-            let c = remainder.chars().next().unwrap();
-            out.push(c);
-            idx += c.len_utf8();
         }
     }
 
@@ -1375,6 +1391,24 @@ mod tests {
                 colno: 9,
             }))
         );
+    }
+
+    #[test]
+    fn json_word_scan_matches_every_byte_and_alignment() {
+        for ensure_ascii in [false, true] {
+            for byte in 0..=255u8 {
+                for padding in 0..24 {
+                    let mut bytes = vec![b'a'; padding];
+                    bytes.push(byte);
+                    bytes.extend_from_slice(b"abcdefghijklmnop");
+                    let expected = bytes.iter().position(|&byte| {
+                        byte < 0x20 || matches!(byte, b'"' | b'\\') || (ensure_ascii && byte >= 0x7f)
+                    }).unwrap_or(bytes.len());
+                    assert_eq!(json_plain_prefix(&bytes, ensure_ascii), expected,
+                               "位元組 {byte}、前綴 {padding}、ASCII {ensure_ascii}");
+                }
+            }
+        }
     }
 
     #[test]
