@@ -9,11 +9,11 @@ use crate::traits::{
     posix_io_error,
 };
 use std::ffi::CString;
-use std::net::{TcpListener, ToSocketAddrs};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -170,6 +170,32 @@ fn is_transient_accept_error(error: &std::io::Error) -> bool {
     )
 }
 
+/// 非阻塞 `accept` 的結果：成功者設成正式連線的模式；暫時性錯誤（含沒有等待中的連線）視為這次沒有連線。
+fn take<S: RpcServerStream + 'static, A>(
+    accepted: std::io::Result<(S, A)>,
+    prepare: fn(&S) -> std::io::Result<()>,
+) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+    match accepted {
+        Ok((stream, _)) => {
+            prepare(&stream).map_err(posix_io_error)?;
+            Ok(Some(Box::new(stream)))
+        }
+        Err(error) if is_transient_accept_error(&error) => Ok(None),
+        Err(error) => Err(posix_io_error(error)),
+    }
+}
+
+/// 連線改回阻塞模式；寫入以短期限讓寫迴圈重查停止旗標。
+fn prepare_unix(stream: &UnixStream) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(SERVER_WRITE_TIMEOUT))
+}
+
+fn prepare_tcp(stream: &TcpStream) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(SERVER_WRITE_TIMEOUT))
+}
+
 struct UnixRpcListener {
     listener: Option<UnixListener>,
     path: PathBuf,
@@ -181,7 +207,7 @@ impl RpcListener for UnixRpcListener {
         Ok(wake.readable(&sockets, None)?.is_some())
     }
     fn accept_ready(&mut self, _wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
-        self.accept(Duration::ZERO)
+        self.listener.as_ref().map_or(Ok(None), |l| take(l.accept(), prepare_unix))
     }
     fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         if !self.wait_ready(wake)? { return Ok(None); }
@@ -194,17 +220,7 @@ impl RpcListener for UnixRpcListener {
         if poll_readable(&[listener.as_raw_fd()], timeout)?.is_none() {
             return Ok(None);
         }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).map_err(posix_io_error)?;
-                stream
-                    .set_write_timeout(Some(SERVER_WRITE_TIMEOUT))
-                    .map_err(posix_io_error)?;
-                Ok(Some(Box::new(stream)))
-            }
-            Err(error) if is_transient_accept_error(&error) => Ok(None),
-            Err(error) => Err(posix_io_error(error)),
-        }
+        take(listener.accept(), prepare_unix)
     }
 
     fn close(mut self: Box<Self>) {
@@ -226,7 +242,11 @@ impl RpcListener for TcpRpcListener {
         Ok(wake.readable(&sockets, None)?.is_some())
     }
     fn accept_ready(&mut self, _wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
-        self.accept(Duration::ZERO)
+        // 就緒的 listener 只有一個；其餘立即回「沒有連線」，與等待時取第一個可讀者的順序相同。
+        for listener in &self.listeners {
+            if let Some(stream) = take(listener.accept(), prepare_tcp)? { return Ok(Some(stream)); }
+        }
+        Ok(None)
     }
     fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         if !self.wait_ready(wake)? { return Ok(None); }
@@ -237,17 +257,7 @@ impl RpcListener for TcpRpcListener {
         let Some(index) = poll_readable(&fds, timeout)? else {
             return Ok(None);
         };
-        match self.listeners[index].accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).map_err(posix_io_error)?;
-                stream
-                    .set_write_timeout(Some(SERVER_WRITE_TIMEOUT))
-                    .map_err(posix_io_error)?;
-                Ok(Some(Box::new(stream)))
-            }
-            Err(error) if is_transient_accept_error(&error) => Ok(None),
-            Err(error) => Err(posix_io_error(error)),
-        }
+        take(self.listeners[index].accept(), prepare_tcp)
     }
 
     fn close(self: Box<Self>) {}

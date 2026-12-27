@@ -1534,6 +1534,11 @@
       "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
+    "sw-pal::test::v053_rpc_syscalls": {
+      "seconds": 5.0,
+      "source": "D7 新增；內容只在 Linux 編譯，Windows 為空的測試執行檔，尚未量測",
+      "status": "estimate"
+    },
     "sw-pal::test::wal_fs": {
       "seconds": 5.0,
       "source": "linux/run.tsv",

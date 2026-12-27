@@ -495,3 +495,128 @@ fn j7_idle_accept_preserves_last_fd_for_existing_wal_reader() {
 }
 
 }
+
+/// D7／P4：連線執行緒直接阻塞在讀取上之後，停止、處理中與半關閉的行為不變；Unix socket 與 TCP 各跑一次。
+#[cfg(all(test, unix))]
+mod posix_d7 {
+use super::*;
+use std::net::{Shutdown, TcpStream};
+use sw_pal::test_support::idle::UnixStream;
+use sw_pal::traits::{EndpointSpec, ListenOptions, RpcListenerFactory};
+
+trait Peer: Read + Write {
+    fn close_write(&self);
+}
+impl Peer for UnixStream {
+    fn close_write(&self) { self.shutdown(Shutdown::Write).unwrap(); }
+}
+impl Peer for TcpStream {
+    fn close_write(&self) { self.shutdown(Shutdown::Write).unwrap(); }
+}
+
+/// 正式 listener 接受的連線（讀取不設期限，與 acceptor 相同）與對端。
+fn connect(tcp: bool) -> (Box<dyn RpcServerStream>, Box<dyn Peer>) {
+    let (mut listener, peer, _dir): (Box<dyn RpcListener>, Box<dyn Peer>, _) = if tcp {
+        let bound = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(bound.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(GUARD)).unwrap();
+        (sw_pal::rpc_transport::from_bound_tcp_for_test(bound).unwrap(), Box::new(peer), None)
+    } else {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rpc.sock");
+        let options = ListenOptions { mode: 0o600, group: None, ensure_dir_mode: None };
+        let listener = sw_pal::rpc_transport::NativeRpcListenerFactory
+            .bind(&EndpointSpec::Unix(path.clone().into_os_string()), &options).unwrap();
+        let peer = UnixStream::connect(&path).unwrap();
+        peer.set_read_timeout(Some(GUARD)).unwrap();
+        (listener, Box::new(peer), Some(dir))
+    };
+    let mut stream = listener.accept(GUARD).unwrap().expect("已有等待中的連線");
+    stream.set_read_timeout(None).unwrap();
+    listener.close();
+    (stream, peer)
+}
+
+struct Served {
+    stop: Arc<ConnStop>,
+    reading: mpsc::Receiver<()>,
+    finished: mpsc::Receiver<()>,
+}
+fn serve(inner: Box<dyn RpcServerStream>, handler: Arc<dyn RpcHandler>) -> Served {
+    let (entered, reading) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let stop = Arc::new(ConnStop::new());
+    let conn_stop = Arc::clone(&stop);
+    // NativeStream 每次讀取前送一個事件；接收端活到連線結束，送出不會失敗。
+    std::thread::spawn(move || {
+        serve_connection(Box::new(NativeStream { inner, entered }), &*handler, &conn_stop);
+        let _ = done.send(());
+    });
+    Served { stop, reading, finished }
+}
+
+const REPLY: &[u8] = b"{\"id\":1,\"ok\":true}\n";
+fn expect_reply(peer: &mut dyn Peer, context: &str) {
+    let mut reply = [0; REPLY.len()];
+    peer.read_exact(&mut reply).unwrap_or_else(|e| panic!("{context}：{e}"));
+    assert_eq!(reply, REPLY, "{context}");
+}
+
+/// 閒置或只收到半行時，停止通知立即結束連線；半行不得當成 EOF 殘行分派，對端收到正常的 EOF。
+#[test]
+fn p4_stop_wakes_a_blocked_read_without_dispatching_a_partial_line() {
+    for tcp in [false, true] {
+        for partial in [false, true] {
+            let (stream, mut peer) = connect(tcp);
+            let served = serve(stream, Arc::new(Echo));
+            served.reading.recv_timeout(GUARD).unwrap();
+            if partial {
+                // 內容本身是完整的 JSON，只缺換行：誤當成殘行就會多出一筆回覆。
+                peer.write_all(b"{\"id\":1,\"method\":\"a\"}").unwrap();
+                served.reading.recv_timeout(GUARD).expect("收下半行後必須回到等待");
+            }
+            let started = Instant::now();
+            served.stop.request();
+            served.finished.recv_timeout(GUARD).expect("停止通知必須喚醒讀取");
+            let elapsed = started.elapsed();
+            let mut rest = Vec::new();
+            peer.read_to_end(&mut rest).unwrap();
+            assert!(rest.is_empty(), "tcp={tcp} partial={partial} 停止時不得分派半行：{rest:?}");
+            assert!(elapsed < Duration::from_millis(50), "tcp={tcp} partial={partial} 停止延遲 {elapsed:?}");
+        }
+    }
+}
+
+/// 請求處理中收到停止通知，不得動到連線的讀寫方向：對端仍可寫入，處理中的請求照常寫回，下一筆不再分派。
+#[test]
+fn p4_stop_during_a_handler_leaves_the_peer_writable_and_replies() {
+    for tcp in [false, true] {
+        let (stream, mut peer) = connect(tcp);
+        let (tx, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let served = serve(stream, Arc::new(BlockHandler { entered: tx, release: std::sync::Mutex::new(gate) }));
+        peer.write_all(b"{\"id\":1,\"method\":\"a\"}\n").unwrap();
+        entered.recv_timeout(GUARD).unwrap();
+        served.stop.request();
+        let written = peer.write_all(b"{\"id\":2,\"method\":\"b\"}\n");
+        release.send(()).unwrap();
+        expect_reply(peer.as_mut(), "處理中的請求");
+        served.finished.recv_timeout(GUARD).unwrap();
+        written.unwrap_or_else(|e| panic!("tcp={tcp} 處理期間對端寫入失敗：{e}"));
+        assert!(entered.try_recv().is_err(), "tcp={tcp} 停止後不得再分派下一筆");
+    }
+}
+
+/// 對端只關閉寫入方向時，最後一筆沒有換行的請求照樣處理並寫回，然後結束連線。
+#[test]
+fn p4_half_closed_peer_still_gets_the_last_reply() {
+    for tcp in [false, true] {
+        let (stream, mut peer) = connect(tcp);
+        let served = serve(stream, Arc::new(Echo));
+        peer.write_all(b"{\"id\":1,\"method\":\"a\"}").unwrap();
+        peer.close_write();
+        expect_reply(peer.as_mut(), "半關閉後的殘行");
+        served.finished.recv_timeout(GUARD).unwrap();
+    }
+}
+}
