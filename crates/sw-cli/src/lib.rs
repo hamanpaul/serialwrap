@@ -162,7 +162,7 @@ pub fn run(
 
     let tail: &[OsString] = argv.get(1..).unwrap_or(&[]);
     // Rust 專用擴充，保留既有 argparse 必填 code 與 help 的逐位元組契約。
-    if tail == [OsString::from("connect"), OsString::from("--code-stdin")] {
+    if tail.len() == 2 && tail[0] == "connect" && tail[1] == "--code-stdin" {
         return share_client::stdin_connect(&mut ctx);
     }
     // 環境變數鉤子只在 test-fakes 建置讀取。凍結 selector 的整合測試改走行程內 override，

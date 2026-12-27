@@ -102,7 +102,7 @@ fn benches_response(ctx: &mut CliCtx<'_>) -> Result<PyDict, TunnelError> {
         let reply = crate::share_client::invoke(ctx, "list", "")?;
         if !reply.get_truthy("ok") {
             return Err(TunnelError::coded(ErrorCode::ShareTunnelUnreachable.as_str(),
-                Some("無法列出分享代理；請檢查私有目錄與 helper。".into())));
+                Some(crate::share_client::UNREACHABLE_MESSAGE.into())));
         }
         if let Some(PyValue::List(temporary)) = reply.get("benches") {
             rows.extend(temporary.clone());

@@ -129,6 +129,7 @@ pub fn detach() -> io::Result<()> {
     Ok(())
 }
 /// 讀 stdin，TTY 時暫停回顯；錯誤、EOF、Ctrl+C 均經 guard 還原。
+#[inline(never)]
 pub fn read_code() -> io::Result<String> {
     #[cfg(unix)]
     struct Guard(Option<libc::termios>);
@@ -162,8 +163,27 @@ pub fn read_code() -> io::Result<String> {
         }
     };
     let mut raw = Vec::new();
-    for b in io::stdin().lock().bytes() {
-        let b = b?;
+    loop {
+        let mut byte = [0u8];
+        #[cfg(unix)]
+        let count = {
+            // SAFETY: stdin 的既有 fd 與一個位元組的可寫緩衝區；不開任何 tty。
+            let n = unsafe { libc::read(0, byte.as_mut_ptr().cast(), 1) };
+            if n < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            n as usize
+        };
+        #[cfg(not(unix))]
+        let count = io::stdin().read(&mut byte)?;
+        if count == 0 {
+            break;
+        }
+        let b = byte[0];
         if b == 3 {
             return Err(io::ErrorKind::Interrupted.into());
         }

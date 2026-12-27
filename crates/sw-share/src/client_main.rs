@@ -6,6 +6,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -508,11 +509,36 @@ fn evidence(reply: &Value) -> &'static str {
         _ => "unreachable",
     }
 }
+/// CLI 使用既有前景 pipe 執行器；本次啟動器只等待第一份回覆，代理另持有自己的 session。
+fn launch(mut input: Value) -> Result<(), ()> {
+    input["op"] = json!("connect");
+    let mut child = Command::new(std::env::current_exe().map_err(|_| ())?)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| ())?;
+    let result = (|| {
+        send(&mut child.stdin.take().ok_or(())?, &input)?;
+        if let Value::String(mut code) = input["code"].take() {
+            code.zeroize();
+        }
+        read_json(&mut BufReader::new(child.stdout.take().ok_or(())?))
+    })();
+    if !result.as_ref().is_ok_and(|v| v["ok"] == true && v["already_running"] != true) {
+        let _ = child.wait();
+    }
+    report(&result?)
+}
 fn run() -> Result<(), ()> {
     if std::env::args_os().len() != 1 {
         return Err(());
     }
     let mut raw = read_json(&mut io::stdin().lock())?;
+    if raw["op"] == "launch" {
+        return launch(raw);
+    }
     let input: Input = serde_json::from_value(raw.take()).map_err(|_| ())?;
     match input.op.as_str() {
         "connect" => connect(input),

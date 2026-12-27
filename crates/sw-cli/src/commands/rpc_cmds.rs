@@ -358,7 +358,7 @@ pub fn run_rpc(ctx: &mut CliCtx, ns: &Namespace, method: &str, params: PyValue) 
             outcome.resp = error_resp(if unknown { ErrorCode::ShareOutcomeUnknown }
                 else { ErrorCode::ShareTunnelUnreachable }, Some(if unknown {
                 "分享命令可能已送達，結果未知；不會自動重送。"
-            } else { "分享代理不可達；未改連本機 daemon，請檢查 benches 或重新取得分享。" }));
+            } else { crate::share_client::UNREACHABLE_MESSAGE }));
         }
     }
     if trace_enabled(&level) {
