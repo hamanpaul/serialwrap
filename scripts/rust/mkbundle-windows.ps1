@@ -11,6 +11,8 @@
   - runtime 為 python.org CPython 3.12.3 embeddable（SHA-256 見 win-python-3.12.3.sha256）；
     python312._pth 只含相對路徑（可搬移），sw_core 位於 py\sw_core（Rust install_layout 固定讀此處）。
   - 依賴以 win-bundle-requirements.txt 的 --require-hashes 安裝 wheel。
+  - versions\<V>\bin 另含分享端 serialwrap-share.exe（issue 414）；它使用的 cloudflared 只在 manifest 登記固定版本與摘要，
+    不隨安裝包散布。
   - 正式發佈可選擇夾帶 com0com 元件；不含 test-fakes、不簽署。
   - 程式碼指紋比照 mkbundle.sh：cargo 期間改寫 crates\sw-cli\src\embedded_code_fingerprint.bin，結束或失敗都還原。
   - 執行檔一律剝除符號（v053 S3，MinGW objcopy）：除錯資訊另存成 <SymbolsOut>\<名稱>.exe.debug 與 SYMBOLS.json，
@@ -258,7 +260,7 @@ if ($Stage -eq 1) {
     $fingerprint = ([string](Invoke-Native $PyExe @('-I', '-B', $Helper, 'fingerprint', '--version-dir', $VersionDir) 'fingerprint' | Select-Object -Last 1)).Trim()
 }
 
-$releaseBinaries = @('serialwrap.exe', 'serialwrapd.exe')
+$releaseBinaries = @('serialwrap.exe', 'serialwrapd.exe', 'serialwrap-share.exe')
 if ($Com0comZip) { $releaseBinaries += 'sw-com0com-helper.exe' }
 $builtDir = $null
 $Objcopy = $null
@@ -324,6 +326,9 @@ if (-not $PrebuiltBinDir) {
             if ($Com0comZip) { $releasePackages += @('-p', 'sw-com0com-helper') }
             & cargo build --release --locked @remapConfig @releasePackages
             if ($LASTEXITCODE -ne 0) { Fail "cargo build 失敗 (exit $LASTEXITCODE)" }
+            # 分享端（issue 414）：TLS／WebSocket 只在這支執行檔，同樣獨立建置，不與主 CLI 合併 feature。
+            & cargo build --release --locked @remapConfig -p sw-share --bin serialwrap-share
+            if ($LASTEXITCODE -ne 0) { Fail "分享端 cargo build 失敗 (exit $LASTEXITCODE)" }
         } finally {
             Pop-Location
         }
@@ -333,6 +338,7 @@ if (-not $PrebuiltBinDir) {
     if (-not $builtDir) { $builtDir = Join-Path $targetRoot 'release' }
     Split-ReleaseSymbols 'serialwrap.exe'
     if ($Stage -eq 1) { Split-ReleaseSymbols 'serialwrapd.exe' }
+    Split-ReleaseSymbols 'serialwrap-share.exe'
     if ($Com0comZip) { Split-ReleaseSymbols 'sw-com0com-helper.exe' }
 } else {
     # 預編執行檔必須已剝除並以 .gnu_debuglink 指向同一次建置的 <名稱>.debug；write-manifest 之後的驗證核對
@@ -371,6 +377,7 @@ if ($targetRoot) { $forbidPaths += @($targetRoot, ($targetRoot -replace '\\', '/
 $linkArgs = @('-I', '-B', (Join-Path $ScriptRoot 'check_link_profile.py'), '--platform', 'windows')
 foreach ($path in $forbidPaths) { $linkArgs += @('--forbid-path', $path) }
 $linkArgs += @('--binary', (Join-Path $SymbolStage 'serialwrap.exe'), '--binary', (Join-Path $SymbolStage 'serialwrapd.exe'))
+$linkArgs += @('--binary', (Join-Path $SymbolStage 'serialwrap-share.exe'), '--debug-file', (Join-Path $SymbolStage 'serialwrap-share.exe.debug'))
 # 路徑只會留在分離的除錯符號檔（DW_AT_comp_dir、行號表）：.debug 也要核對，否則不可重現的建置會過關。
 $linkArgs += @('--debug-file', (Join-Path $SymbolStage 'serialwrap.exe.debug'), '--debug-file', (Join-Path $SymbolStage 'serialwrapd.exe.debug'))
 Invoke-Native $HostPython $linkArgs '連結設定核對' | Out-Host
@@ -380,6 +387,9 @@ foreach ($name in 'serialwrap.exe', 'serialwrapd.exe') {
     Copy-Item -LiteralPath (Join-Path $SymbolStage $name) -Destination (Join-Path $VBin $name) -Force
     Copy-Item -LiteralPath (Join-Path $SymbolStage $name) -Destination (Join-Path $RootBin $name) -Force
 }
+
+# 分享端只放版本根；安裝根 bin\ 的 serialwrap.exe 會到同版本的 versions\<V>\bin 找它。
+Copy-Item -LiteralPath (Join-Path $SymbolStage 'serialwrap-share.exe') -Destination (Join-Path $VBin 'serialwrap-share.exe') -Force
 
 $Com0comHelper = $null
 if ($Com0comZip) {

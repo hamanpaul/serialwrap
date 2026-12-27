@@ -163,6 +163,7 @@ def _refresh_windows_stage2_validator_fixture(
     root_bin.mkdir(parents=True, exist_ok=True)
     (version_bin / "serialwrapd.exe").write_bytes(daemon)
     (version_bin / "serialwrap.exe").write_bytes(cli)
+    (version_bin / "serialwrap-share.exe").write_bytes(b"rust-share-fixture")
     shutil.copyfile(LICENSE_LISTS / "THIRD-PARTY-LICENSES-windows.txt", version_dir / LICENSE_FILE)
     shutil.copy2(version_bin / "serialwrapd.exe", root_bin / "serialwrapd.exe")
     shutil.copy2(version_bin / "serialwrap.exe", root_bin / "serialwrap.exe")
@@ -629,6 +630,7 @@ def test_windows_stage2_manifest_uses_rust_daemon_binary_fingerprint(tmp_path: P
         (py_dir / "python.exe", b"embedded-python-fixture"),
         (bin_dir / "serialwrap.exe", b"rust-cli-fixture"),
         (bin_dir / "serialwrapd.exe", b"rust-daemon-fixture"),
+        (bin_dir / "serialwrap-share.exe", b"rust-share-fixture"),
     ):
         path.write_bytes(content)
     daemon_fingerprint = _sha256(bin_dir / "serialwrapd.exe")[:12]
@@ -681,6 +683,9 @@ raise SystemExit(helper.main())
     assert daemon["entry"] == ["bin/serialwrapd.exe"]
     assert daemon["launcher"]["sha256"] == _sha256(bin_dir / "serialwrapd.exe")
     assert daemon["code_fingerprint"] == daemon_fingerprint
+    share = manifest["components"]["share"]
+    assert share["helper"] == {"path": "bin/serialwrap-share.exe", "sha256": _sha256(bin_dir / "serialwrap-share.exe")}
+    assert share["provider"]["name"] == "cloudflared"
     schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     errors = list(jsonschema.validators.validator_for(schema)(schema).iter_errors(manifest))
     assert not errors, "; ".join(f"{list(error.absolute_path)}: {error.message}" for error in errors)

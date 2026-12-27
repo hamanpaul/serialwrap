@@ -34,6 +34,7 @@ PLATFORMS = {
         {
             "sw-cli": ("serialwrap", ()),
             "sw-daemon": ("serialwrapd", ()),
+            "sw-share": ("serialwrap-share-client", ()),
         },
     ),
     "windows": (
@@ -42,6 +43,7 @@ PLATFORMS = {
             "sw-cli": ("serialwrap.exe", ()),
             "sw-daemon": ("serialwrapd.exe", ()),
             "sw-com0com-helper": ("sw-com0com-helper.exe", ()),
+            "sw-share": ("serialwrap-share.exe", ()),
         },
     ),
 }
@@ -155,6 +157,35 @@ def _license_texts(directory: Path) -> list[tuple[str, str]]:
     return texts
 
 
+SUPPLIED = DIRECTORY / "supplied"
+
+
+def _supplied_texts(repo: Path, key: tuple[str, str], package: dict, checksum: str | None) -> tuple[list[tuple[str, str]], str]:
+    """發行檔沒附授權全文的套件：改用人工取回並登記來源的上游授權檔；回傳（全文、清單上的備註）。
+
+    登記檔 ``supplied/<名稱>-<版本>/SOURCE.json`` 必須對應同一個 .crate 與它自己記錄的 commit，檔案摘要也要相符。
+    """
+    directory = repo / SUPPLIED / f"{key[0]}-{key[1]}"
+    try:
+        entry = json.loads((directory / "SOURCE.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return [], ""
+    try:
+        packed = json.loads((Path(package["manifest_path"]).parent / ".cargo_vcs_info.json").read_text(encoding="utf-8"))
+        commit = packed["git"]["sha1"]
+    except (OSError, ValueError, KeyError):
+        commit = None
+    if (entry["package"], entry["version"], entry["crate_sha256"], entry["commit"]) != (*key, checksum, commit):
+        raise LicenseError(f"{key[0]} {key[1]} 的補充授權檔登記與實際套件不符：{directory}")
+    texts = []
+    for name, digest in sorted(entry["files"].items()):
+        raw = (directory / name).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise LicenseError(f"{key[0]} {key[1]} 的補充授權檔 {name} 摘要不符")
+        texts.append((name, raw.decode("utf-8").replace("\r\n", "\n").strip("\n")))
+    return texts, f"發行檔未附授權全文，取自 {entry['repository']} 的 commit {entry['commit']}"
+
+
 def render(repo: Path, platform: str) -> str:
     linked = linked_packages(repo, platform)
     locked = locked_packages(repo)
@@ -168,7 +199,9 @@ def render(repo: Path, platform: str) -> str:
     entries = []
     for key in sorted(linked):
         package = metadata[key]
-        texts = _license_texts(Path(package["manifest_path"]).parent)
+        texts, note = _license_texts(Path(package["manifest_path"]).parent), ""
+        if not texts:
+            texts, note = _supplied_texts(repo, key, package, locked[key].get("checksum"))
         # 有些套件另附一行「請見別的檔案」的說明，不能算全文。
         if not package["license"] or not any(len(text) >= MIN_FULL_TEXT for _, text in texts):
             raise LicenseError(f"{key[0]} {key[1]} 缺少授權欄位或授權全文，請人工確認後再納入")
@@ -183,6 +216,8 @@ def render(repo: Path, platform: str) -> str:
         if vendored:
             lines.append(f"  備註：本 repo 的副本（{vendored['directory']}），與 crates.io 的 {key[0]} {key[1]} 逐檔相同，"
                          "只有 Cargo.toml 的特徵清單不同；校驗碼為上游 .crate 的 SHA-256")
+        if note:
+            lines.append(f"  備註：{note}")
         lines += [
             f"  用於：{'、'.join(sorted(linked[key]))}",
             f"  授權全文：{'、'.join(references)}",

@@ -8,7 +8,7 @@ import pathlib
 import re
 import sys
 
-# Python CLI 與 daemon 共用的 parity 環境鉤子；其他 SERIALWRAP_TEST_* 一律拒絕。
+# Python CLI 與 daemon 共用的 parity 環境鉤子，分享用執行檔沿用同一份設定解析也會帶到；其他 SERIALWRAP_TEST_* 一律拒絕。
 COMMON_PARITY_HOOKS = frozenset({"SERIALWRAP_TEST_SYSTEM_CONFIG_PATH"})
 # 只允許 daemon 使用的 Python parity 鉤子；CLI 上仍須拒絕。
 DAEMON_ONLY_PARITY_HOOKS = frozenset(
@@ -22,6 +22,9 @@ DAEMON_ONLY_PARITY_HOOKS = frozenset(
 PARITY_HOOKS = COMMON_PARITY_HOOKS | DAEMON_ONLY_PARITY_HOOKS
 CLI_NAMES = frozenset({"serialwrap", "serialwrap.exe"})
 DAEMON_NAMES = frozenset({"serialwrapd", "serialwrapd.exe"})
+SHARE_NAMES = frozenset(
+    {"serialwrap-share", "serialwrap-share.exe", "serialwrap-share-client", "serialwrap-share-client.exe"}
+)
 # Rust parity hook 使用 NUL 結尾 CStr；正規表示式只擷取候選名稱，仍須逐名精確比對。
 HOOK_PATTERNS = (
     ("SERIALWRAP_TEST_", re.compile(rb"SERIALWRAP_TEST_[A-Za-z0-9_]*")),
@@ -31,14 +34,14 @@ HOOK_PATTERNS = (
 
 def inspect_binary(path: pathlib.Path) -> list[str]:
     data = path.read_bytes()
-    is_cli = path.name in CLI_NAMES
     is_daemon = path.name in DAEMON_NAMES
+    has_common = is_daemon or path.name in CLI_NAMES or path.name in SHARE_NAMES
     rejected: list[str] = []
     for prefix, pattern in HOOK_PATTERNS:
         for match in pattern.finditer(data):
             marker = match.group().decode("ascii", errors="replace")
             if prefix == "SERIALWRAP_TEST_" and (
-                ((is_cli or is_daemon) and marker in COMMON_PARITY_HOOKS)
+                (has_common and marker in COMMON_PARITY_HOOKS)
                 or (is_daemon and marker in DAEMON_ONLY_PARITY_HOOKS)
             ):
                 continue

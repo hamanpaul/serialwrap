@@ -427,7 +427,9 @@ def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
     imports_argv = _backfill_argv("imports", "v0.5.3", src053, repo_checkout, out=out_dir)
     assert build_argv[3].endswith("mkbundle-windows.ps1") and "-Stage" in build_argv and build_argv[build_argv.index("-Stage") + 1] == "2"
     assert "-ZipPath" in build_argv
-    assert imports_argv[1].endswith("check_win_imports.py") and imports_argv[-1].endswith("serialwrapd.exe")
+    assert imports_argv[1].endswith("check_win_imports.py")
+    # 分享端（issue 414）只在版本根，同樣要核對匯入的 DLL。
+    assert [Path(item).name for item in imports_argv[2:]] == ["serialwrap.exe", "serialwrapd.exe", "serialwrap-share.exe"]
     for forbidden in ("-Prebuilt", "-AllowDirty", "test-fakes", "signtool", "Authenticode", "win-blackbox", "New-WindowsDevBundle"):
         assert forbidden not in mkbundle and forbidden not in " ".join(build_argv), f"正式 Windows bundle 不得使用 {forbidden}"
     provenance = _win_step("download-com0com")
@@ -1495,6 +1497,7 @@ def test_g5_backfill_argv_selects_builder_smoke_and_full_argv_per_version(tmp_pa
     assert imports == [
         "python", str(scripts / "check_win_imports.py"),
         str(Path(out) / "bin" / "serialwrap.exe"), str(Path(out) / "bin" / "serialwrapd.exe"),
+        *([str(Path(out) / "versions" / version / "bin" / "serialwrap-share.exe")] if has_symbols else []),
     ]
     smoke = _backfill_argv("smoke", tag, src, repo, zip_path=zip_path)
     assert smoke == [

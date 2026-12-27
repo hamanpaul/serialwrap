@@ -1264,8 +1264,11 @@ def backfill_command(
             argv += ["-SymbolsOut", need(symbols_out, "--symbols-out"), "-SymbolsZipPath", need(symbols_zip_path, "--symbols-zip-path")]
         return argv
     if kind == "imports":
-        bin_dir = Path(need(out, "--out")) / "bin"
-        return ["python", str(scripts / "check_win_imports.py"), str(bin_dir / "serialwrap.exe"), str(bin_dir / "serialwrapd.exe")]
+        root = Path(need(out, "--out"))
+        executables = [root / "bin" / "serialwrap.exe", root / "bin" / "serialwrapd.exe"]
+        if plan["has_symbols"]:  # 0.5.3 起才有分享端
+            executables.append(root / "versions" / str(plan["version"]) / "bin" / "serialwrap-share.exe")
+        return ["python", str(scripts / "check_win_imports.py"), *map(str, executables)]
     if kind == "smoke":
         return [
             "pwsh", "-NoProfile", "-File", str(scripts / "smoke-windows-bundle.ps1"),

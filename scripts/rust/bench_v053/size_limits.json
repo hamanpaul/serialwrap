@@ -6,5 +6,10 @@
   "limits": {
     "linux": {"serialwrapd": 5067526, "serialwrap": 3610910},
     "windows": {"serialwrapd.exe": 5068700, "serialwrap.exe": 3623257}
+  },
+  "listed_note": "分享用執行檔（issue 414）只列出體積，不套用主執行檔的上限。",
+  "listed": {
+    "linux": ["serialwrap-share-client"],
+    "windows": ["serialwrap-share.exe"]
   }
 }
