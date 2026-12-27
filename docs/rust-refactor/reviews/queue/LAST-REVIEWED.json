@@ -139,5 +139,6 @@
   "feature/v053-startup": "76b6ce7",
   "feature/v053-mem-3": "09fc217",
   "feature/v053-bench-verify": "d114465",
-  "feature/v053-share": "fd641a9"
+  "feature/v053-share": "fd641a9",
+  "feature/v053-idle-2": "b5f7831"
 }
