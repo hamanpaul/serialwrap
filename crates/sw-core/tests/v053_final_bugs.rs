@@ -41,6 +41,21 @@
 //! |---|---|
 //! | 任何一次成功的存檔（例如 `alias.set`） | `state.json` 仍有這筆釋出紀錄，重啟後仍是 RELEASED |
 //! | 落盤途中收到 `device.release` 或 shutdown | 同上 |
+//!
+//! F5「`file.push`／`file.pull` 的工具探測還沒有結果就回工具缺少」。純逾時（始終沒有命中 prompt）本來就回
+//! `TRANSFER_TIMEOUT`；混在一起的是另一種情形：出貨的 brcm prompt 樣式會命中探測命令回顯中的 `2>`，RX 剛好停在那裡時
+//! 引擎以為命令已經做完，讀不到 sentinel 就回 `TARGET_DECODER_MISSING`（Python `_probe_decoder` 同樣）。
+//! 只有回顯之後的 prompt 才能證明目標確實沒有工具（`docs/refine/198-transfer-delivery.md`「工具探測與 fallback」）：
+//!
+//! | 第一次命中 prompt 時的 RX | 之後 | 預期 |
+//! |---|---|---|
+//! | 回顯停在 `2>`（含板子在 `2>` 後以 `\n` 折行，之後每次比對都命中） | sentinel 與 prompt 到齊 | 照常傳輸 |
+//! | 同上 | 回顯走完、只有 prompt | `TARGET_DECODER_MISSING`／`TARGET_ENCODER_MISSING` |
+//! | 同上 | shell 錯誤與 prompt | `TRANSFER_PROBE_FAILED` |
+//! | 同上 | 不再有輸出，或輸出不完整 | 探測的總期限到期回 `TRANSFER_TIMEOUT`；每段回顯不重新起算 |
+//! | 同上，命中之後、讀 RX 之前又來了一部分結果 | 其餘結果與 prompt 到齊 | 照常傳輸 |
+//! | 回顯之後的 prompt，沒有 sentinel（含不回顯、回顯被截短的目標） | — | 照舊立即回工具缺少 |
+//! | 回顯之後的 prompt 與 sentinel，讀 RX 之前又來了 log 蓋住 prompt | — | 照舊採用 sentinel |
 
 #![cfg(feature = "test-fakes")]
 
@@ -48,7 +63,10 @@ mod support;
 
 use std::time::Duration;
 
+use support::fake_shell::{FakeShell, FixedIds, MemFiles, RxScript, ShellCaps};
+use support::file_transfer_session::{push_req, XferRig, XFER_WAIT};
 use support::*;
+use sw_core::file_transfer::{pull_file, push_file, templates, PullParams, PushParams};
 use sw_core::mailbox::{ControlEvent, DetachReason};
 use sw_core::session_core::{Effect, SessionRequest};
 use sw_core::session_manager::SessionManager;
@@ -57,6 +75,7 @@ use sw_pal::fakes::serial::FakeDevice;
 use sw_pal::traits::DeviceInfo;
 use sw_pal::traits::{OpenError, PalError, PalErrorKind};
 use sw_proto::pyjson::{PyDict, PyValue};
+use sw_proto::pypath::PathFlavor;
 
 const RPC: Duration = Duration::from_secs(10);
 const COM: &str = "COM0";
@@ -787,4 +806,286 @@ fn f1_recover_force_after_bind_timeout_keeps_release_everywhere() {
     m.advance(PAST_DRAIN);
     assert_release_persisted(&m, &sid, &before, "期限都過去之後");
     assert_eq!(m.serial.open_attempts(A_REAL), opens, "不得開埠");
+}
+
+// ───────────────────────────── F5 ─────────────────────────────
+
+/// 出貨 `brcm-template` 的 prompt 樣式（`sw_core/assets/profiles/default.yaml`）。
+const BRCM_PROMPT: &str = r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 傳輸方向：push 探測 decoder、pull 探測 encoder。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Xfer {
+    Push,
+    Pull,
+}
+
+impl Xfer {
+    const BOTH: [Xfer; 2] = [Xfer::Push, Xfer::Pull];
+
+    /// 探測命令的回顯，在每個 `2>` 之後切開：`(第一段, 第二段, 其餘)`。
+    fn echo(self) -> (String, String, String) {
+        let cmd = match self {
+            Xfer::Push => templates::decoder_probe_command(),
+            Xfer::Pull => templates::encoder_probe_command(),
+        };
+        let mut cuts = cmd.match_indices("2>").map(|(at, hit)| at + hit.len());
+        let (first, second) = (cuts.next().expect("2>"), cuts.next().expect("2>"));
+        (
+            cmd[..first].into(),
+            cmd[first..second].into(),
+            cmd[second..].into(),
+        )
+    }
+
+    fn sentinel(self) -> &'static str {
+        match self {
+            Xfer::Push => templates::DECODER_B64_SENTINEL,
+            Xfer::Pull => templates::ENCODER_B64_SENTINEL,
+        }
+    }
+
+    fn missing(self) -> &'static str {
+        match self {
+            Xfer::Push => "TARGET_DECODER_MISSING",
+            Xfer::Pull => "TARGET_ENCODER_MISSING",
+        }
+    }
+
+    /// 以 `script` 為探測命令的 RX 跑一次傳輸；其餘命令由替身正常執行。
+    fn run(self, prompt: &str, script: RxScript) -> (Result<(), String>, FakeShell) {
+        let mut caps = ShellCaps::busybox_base64();
+        caps.rx_script = Some(("-probe", script));
+        let mut sh = FakeShell::new(caps);
+        let data = b"final-bugs".as_slice();
+        let reply = match self {
+            Xfer::Push => push_file(
+                &mut sh,
+                &MemFiles::with("/host/a.bin", data),
+                &mut FixedIds::new(&["0123456789ab", "bbbbbbbb"]),
+                &PushParams {
+                    local_path: "/host/a.bin".into(),
+                    remote_path: "/tmp/dst.bin".into(),
+                    chunk_size: 512,
+                    timeout: PROBE_TIMEOUT,
+                    prompt_regex: prompt.into(),
+                    source: "agent".into(),
+                    ack_mode: "auto".into(),
+                    echo_slice_size: 64,
+                    echo_timeout: Duration::from_secs(5),
+                    max_console_line_chars: None,
+                },
+            ),
+            Xfer::Pull => {
+                sh.put_file("/etc/blob.bin", data);
+                pull_file(
+                    &mut sh,
+                    &MemFiles::empty(),
+                    &mut FixedIds::new(&["eeeeeeee"]),
+                    &PullParams {
+                        remote_path: "/etc/blob.bin".into(),
+                        local_path: None,
+                        timeout: PROBE_TIMEOUT,
+                        prompt_regex: prompt.into(),
+                        source: "agent".into(),
+                        max_console_line_chars: None,
+                        path_flavor: PathFlavor::Posix,
+                    },
+                )
+            }
+        };
+        let reply = reply.expect("傳輸不應中止");
+        let outcome = if is_ok(&reply) {
+            Ok(())
+        } else {
+            Err(code(&reply).unwrap_or_default())
+        };
+        (outcome, sh)
+    }
+}
+
+/// 探測的下場必須是 `expect`；沒有工具可用時不得再送任何命令。
+fn assert_probe(way: Xfer, what: &str, script: RxScript, expect: Result<(), &str>) -> FakeShell {
+    let (got, sh) = way.run(BRCM_PROMPT, script);
+    assert_eq!(got, expect.map_err(str::to_string), "{way:?}：{what}");
+    if expect.is_err() {
+        assert_eq!(sh.send_attempts(), 1, "{way:?}：{what}：只送出探測命令");
+    }
+    sh
+}
+
+#[test]
+fn f5_echo_paused_at_redirect_still_finds_the_tool() {
+    for way in Xfer::BOTH {
+        let (first, second, rest) = way.echo();
+        let sentinel = way.sentinel();
+        let (head, tail) = sentinel.split_at(9);
+        let result = format!("{rest}\r\n{sentinel}\r\n# ");
+        let ok = |what: &str, segments: &[&str]| {
+            assert_probe(way, what, RxScript::of(segments), Ok(()));
+        };
+        ok("停在第一個 `2>`", &[&first, &format!("{second}{result}")]);
+        ok("兩個 `2>` 都停住", &[&first, &second, &result]);
+        // 以 `\n` 折行後 `2>` 一直留在行尾，之後每次比對都會命中；結果拆成兩段抵達時也不得提早下結論。
+        ok(
+            "`2>` 後折行，sentinel 只到一半",
+            &[
+                &format!("{first}\n"),
+                &format!("{second}{rest}\r\n{head}"),
+                &format!("{tail}\r\n# "),
+            ],
+        );
+        ok(
+            "`2>` 後折行，prompt 比 sentinel 晚到",
+            &[&format!("{first}\n{second}{rest}\r\n{sentinel}\r\n"), "# "],
+        );
+    }
+}
+
+#[test]
+fn f5_result_arriving_right_after_the_hit_is_not_a_verdict() {
+    for way in Xfer::BOTH {
+        let (first, second, rest) = way.echo();
+        let (head, tail) = way.sentinel().split_at(9);
+        let mut script = RxScript::of(&[&first, &format!("{tail}\r\n# ")]);
+        script.after_first_hit = Some(format!("{second}{rest}\r\n{head}"));
+        assert_probe(way, "命中之後又來了一部分結果", script, Ok(()));
+    }
+}
+
+#[test]
+fn f5_echo_paused_at_redirect_without_result_times_out() {
+    let s = Duration::from_secs;
+    for way in Xfer::BOTH {
+        let (first, second, rest) = way.echo();
+        let head = &way.sentinel()[..9];
+        let timeout = Err("TRANSFER_TIMEOUT");
+        for (what, segments) in [
+            ("停在 `2>` 之後沒有輸出", vec![(s(0), first.clone())]),
+            (
+                "回顯走完但沒有結果",
+                vec![(s(0), first.clone()), (s(1), format!("{second}{rest}\r\n"))],
+            ),
+            (
+                "`2>` 後折行，結果只到一半",
+                vec![
+                    (s(0), format!("{first}\n")),
+                    (s(1), format!("{second}{rest}\r\n{head}")),
+                ],
+            ),
+            (
+                "每段回顯不重新起算期限",
+                vec![
+                    (s(0), first.clone()),
+                    (s(6), second.clone()),
+                    (s(6), format!("{rest}\r\n{}\r\n# ", way.sentinel())),
+                ],
+            ),
+        ] {
+            let script = RxScript {
+                segments,
+                after_first_hit: None,
+            };
+            let sh = assert_probe(way, what, script, timeout);
+            assert_eq!(
+                sh.now_ns,
+                PROBE_TIMEOUT.as_nanos() as u64,
+                "{way:?}：{what}：探測的總期限"
+            );
+        }
+    }
+}
+
+/// 對照：回顯之後的 prompt 仍然證明目標沒有工具，而且立即回覆。
+#[test]
+fn f5_prompt_after_the_echo_still_means_tool_missing() {
+    for way in Xfer::BOTH {
+        let (first, second, rest) = way.echo();
+        let echo = format!("{first}{second}{rest}");
+        let cut = &echo[..100];
+        let missing = Err(way.missing());
+        for (what, segments) in [
+            ("完整回顯", vec![format!("{echo}\r\n# ")]),
+            (
+                "回顯停在 `2>` 再走完",
+                vec![first.clone(), second.clone(), format!("{rest}\r\n# ")],
+            ),
+            (
+                "`2>` 後折行",
+                vec![format!("{first}\n{second}{rest}\r\n"), "> ".into()],
+            ),
+            ("不回顯，prompt 是 `>`", vec!["> ".into()]),
+            ("不回顯，prompt 有前綴", vec!["root@host:/# ".into()]),
+            ("回顯被截短", vec![format!("{cut}\r\n# ")]),
+            (
+                "回顯帶 ANSI 與折行",
+                vec![format!("{first}\x1b[K \r{second}\r\n{rest}\r\n\x1b[0m> ")],
+            ),
+        ] {
+            let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+            let sh = assert_probe(way, what, RxScript::of(&segments), missing);
+            assert_eq!(sh.now_ns, 0, "{way:?}：{what}：不必等到期限");
+        }
+    }
+}
+
+#[test]
+fn f5_shell_error_after_echo_paused_at_redirect_is_probe_failed() {
+    for way in Xfer::BOTH {
+        let (first, second, rest) = way.echo();
+        let error = "sh: syntax error: unexpected \"then\"";
+        assert_probe(
+            way,
+            "回顯停在 `2>` 之後是 shell 錯誤",
+            RxScript::of(&[&first, &format!("{second}{rest}\r\n{error}\r\n# ")]),
+            Err("TRANSFER_PROBE_FAILED"),
+        );
+    }
+}
+
+/// 對照：prompt 樣式只看整段結尾時，命中之後才來的 log 會蓋住 prompt；已經讀到的 sentinel 照舊採用。
+#[test]
+fn f5_log_hiding_the_prompt_after_the_hit_keeps_the_sentinel() {
+    for way in Xfer::BOTH {
+        let (first, second, rest) = way.echo();
+        let result = format!(
+            "{first}{second}{rest}\r\n{}\r\nroot@host:/# ",
+            way.sentinel()
+        );
+        let mut script = RxScript::of(&[&result]);
+        script.after_first_hit = Some("[   12.345678] usb 1-1: new device\r\n".into());
+        let (got, _) = way.run(r".*[$#] $", script);
+        assert_eq!(got, Ok(()), "{way:?}");
+    }
+}
+
+/// 真實的 actor、OpRunner 與 `RxShared`：板子的回顯停在 `2>`，引擎處理完那一段之後才送出其餘輸出。
+#[test]
+fn f5_push_over_uart_survives_echo_paused_at_redirect() {
+    let profile = SHELL_PROFILE.replace(r"(?m)^root@t:.*# ", BRCM_PROMPT);
+    assert_ne!(profile, SHELL_PROFILE, "前置：已換成 brcm 的 prompt 樣式");
+    let x = XferRig::ready_with_controlled_clock(&profile, ShellCaps::busybox_base64());
+    let data = b"final-bugs over uart";
+    let local = x.tmp.write("input.bin", data);
+    let (first, _, _) = Xfer::Push.echo();
+    x.peer.hold_after(first.len());
+
+    let reply = x.transfer_async(push_req(&local, "/tmp/f5.bin"));
+    wait_until("回顯停在 `2>`", || x.peer.holding_with_input());
+    x.rig.clock.settle("引擎處理完停在 `2>` 的回顯");
+    assert!(reply.try_recv().is_err(), "還沒有探測結果，不得先回覆");
+    assert_eq!(
+        x.peer.tx_len(),
+        templates::decoder_probe_command().len() + 1,
+        "只送出探測命令"
+    );
+
+    x.peer.release_hold();
+    let reply = reply
+        .recv_timeout(XFER_WAIT)
+        .expect("傳輸應回覆")
+        .expect("傳輸不應中止");
+    assert!(is_ok(&reply), "{reply:?}");
+    assert_eq!(x.peer.file("/tmp/f5.bin").as_deref(), Some(&data[..]));
 }
