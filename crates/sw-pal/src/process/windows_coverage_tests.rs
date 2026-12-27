@@ -239,3 +239,61 @@ fn exec_exit_code_and_environment_are_observed_in_parent() {
     assert_eq!(error.kind, PalErrorKind::NotFound);
     assert_eq!(error.winerror, Some(2));
 }
+
+#[test]
+fn failed_exec_classifies_missing_executable_without_replacing_test_process() {
+    let root = tempfile::tempdir().unwrap();
+    let error = NativeProcessCtl.exec_or_wait_opts(
+        &[root.path().join("absent.exe").into_os_string()], &[],
+        ExecOpts { no_window: true, kill_on_close: true });
+    assert_eq!(error.kind, PalErrorKind::NotFound);
+    assert_eq!(error.winerror, Some(2));
+    assert!(!error.py_message.is_empty());
+}
+
+#[test]
+fn terminate_and_close_reaps_only_self_created_suspended_process_handles() {
+    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    struct Child { info: PROCESS_INFORMATION, monitor: HANDLE, closed: bool }
+    impl Drop for Child {
+        fn drop(&mut self) {
+            if !self.closed { terminate_and_close(&self.info, ptr::null_mut()); }
+            // 即使斷言失敗，也等自己的子行程退出並關閉觀察用副本。
+            unsafe { WaitForSingleObject(self.monitor, 120_000); CloseHandle(self.monitor); }
+        }
+    }
+    for with_job in [false, true] {
+        let command = PathBuf::from(std::env::var_os("SYSTEMROOT").unwrap())
+            .join("System32").join("cmd.exe");
+        let mut application: Vec<u16> = command.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut line = quote_command_line(&[command.into_os_string(), "/d".into(),
+            "/c".into(), "exit 37".into()]);
+        line.push(0);
+        let mut startup = STARTUPINFOW::default();
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut info = PROCESS_INFORMATION::default();
+        // 安全性：子行程暫停啟動，從未執行 shell 命令；所有 handle 皆為測試自建。
+        assert_ne!(unsafe { CreateProcessW(application.as_mut_ptr(), line.as_mut_ptr(),
+            ptr::null(), ptr::null(), 0, CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            ptr::null(), ptr::null(), &startup, &mut info) }, 0);
+        let mut child = Child { info, monitor: ptr::null_mut(), closed: false };
+        let current = unsafe { GetCurrentProcess() };
+        assert_ne!(unsafe { DuplicateHandle(current, info.hProcess, current,
+            &mut child.monitor, 0, 0, DUPLICATE_SAME_ACCESS) }, 0);
+        let job = if with_job { unsafe { CreateJobObjectW(ptr::null(), ptr::null()) } }
+            else { ptr::null_mut() };
+        assert!(!with_job || !job.is_null());
+        terminate_and_close(&info, job);
+        child.closed = true;
+        assert_eq!(unsafe { WaitForSingleObject(child.monitor, 120_000) }, WAIT_OBJECT_0);
+        let mut code = 0;
+        assert_ne!(unsafe { GetExitCodeProcess(child.monitor, &mut code) }, 0);
+        assert_eq!(code, 1);
+        for handle in [info.hThread, info.hProcess].into_iter().chain(with_job.then_some(job)) {
+            let mut flags = 0;
+            assert_eq!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
+            assert_eq!(last_error().winerror, Some(6));
+        }
+    }
+}
