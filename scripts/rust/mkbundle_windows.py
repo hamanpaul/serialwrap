@@ -201,7 +201,11 @@ SHARE_HELPER = "bin/serialwrap-share.exe"
 
 
 def _share_provider(source: pathlib.Path) -> dict:
-    """分享端隧道程式的固定版本（`tools/share/provider.json`）；`file` 只供下載，不寫進 manifest。"""
+    """分享端隧道程式的固定版本（`tools/share/provider.json`）。
+
+    `file` 不寫進 manifest，也沒有產生步驟讀它：免安裝腳本的下載檔名取自 `url` 的最後一段
+    （`share_bootstrap.py`），`file` 只在來源檔裡註明那個檔名，兩者必須一致。
+    """
     provider = json.loads((source / "tools" / "share" / "provider.json").read_text(encoding="utf-8"))
     return {key: provider[key] for key in ("name", "version", "url", "sha256", "license")}
 
