@@ -53,3 +53,17 @@ C8 收尾的 `health.status` 保留一次 console 持有者全掃描與一次 da
 `c8_health_status_scans_daemon_fds_once_per_request` 以 0、1、4、8 個 session
 各連續兩次 RPC，要求每次 fd 掃描恰為一次；PAL 另驗證每個 fd 只 stat 一次、
 逐裝置結果與舊路徑一致，以及下一個請求立即反映目標與 fd 的變更。
+
+2026-12-27 的收尾量測以 `0d14e8202` 為起點、`9ce5235a0` 為候選，兩側
+均由 `mkbundle.sh --release-bundle --stage 3 --profile release` 產生完整 bundle。
+使用既有量測台的 `rpc_s8` 情境，每次建立獨立的 pid／mount／net namespace、
+8 個 PTY 假板與一個拋棄式 daemon；AB／BA 交錯各 10 次，每次健康查詢前等待
+至少 5 秒。`health.status` 毫秒中位數為 2.804 → 1.268，CLI `daemon status`
+為 4.372 → 2.655；這是隔離情境的結果，不能與不同負載、不同 `/proc` 範圍的
+歷史數字直接相減。兩個 CLI 在同一個 daemon 與同一份沙箱 release manifest
+下的 stdout／stderr 逐位元組相同；未固定 manifest 的跨版本查詢會依原規則
+發出程式碼指紋警告。
+
+相同 bundle 流程的 strip 後大小，CLI 為 3,804,368 → 3,804,040 bytes，daemon
+為 6,510,920 → 6,510,672 bytes。批次掃描使用 visitor 讓健康請求直接收集
+各裝置最大 pid，避免建立逐裝置集合及保留多餘的動態掃描入口。
