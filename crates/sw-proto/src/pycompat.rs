@@ -876,6 +876,25 @@ mod tests {
     }
 
     #[test]
+    fn cleaned_marks_follow_the_characters_that_survive() {
+        for (text, marks, cleaned, expected) in [
+            ("a b", vec![1], "a b", vec![1]),
+            ("\x1b[31ma b\x1b[0m c", vec![6, 12], "a b c", vec![1, 3]),
+            // 被退格刪掉的字元連同標記消失；後面補上的字元沒有標記。
+            ("a \x08 b", vec![1], "a b", vec![]),
+            ("a \x08 b", vec![3], "a b", vec![1]),
+            // 標記落在控制序列內：不得留給後面的字元。
+            ("\x1b]0;t t\x07 b", vec![5], " b", vec![]),
+            ("中 🙂\x07 \x7f\n", vec![1, 4, 6], "中 🙂\n", vec![1, 3]),
+        ] {
+            let mut actual = marks;
+            assert_eq!(clean_controls_with_marks(text, &mut actual), cleaned, "{text:?}");
+            assert_eq!(cleaned, clean_text(text), "{text:?}");
+            assert_eq!(actual, expected, "{text:?}");
+        }
+    }
+
+    #[test]
     fn clean_text_with_source_ranges_matches_text_and_byte_ranges_systematically() {
         let explicit: &[(&str, &str, &[std::ops::Range<usize>])] = &[
             ("A\x1b[31mB", "AB", &[0..1, 6..7]),
@@ -1250,6 +1269,44 @@ fn ascii_source_ranges(text: &str) -> (String, Vec<Range<usize>>) {
     normalized.push_str(&text[start..]);
     sources.extend((start..text.len()).map(|i| i..i + 1));
     (normalized, sources)
+}
+
+/// 對已移除 CR 的文字做 [`clean_text`] 的終端控制清理，並把 `marks`（遞增的字元位置）換算成輸出座標。
+/// 被控制序列或退格刪掉的字元，其位置一併移除。只記少數字元的來源時用它，不必為每個字元配置來源範圍。
+pub fn clean_controls_with_marks(normalized: &str, marks: &mut Vec<usize>) -> String {
+    let mut pending = std::mem::take(marks).into_iter().peekable();
+    let mut out = String::with_capacity(normalized.len());
+    let (mut index, mut position, mut written) = (0usize, 0usize, 0usize);
+    while let Some(ch) = normalized[index..].chars().next() {
+        while pending.next_if(|at| *at < position).is_some() {}
+        if let Some(end) = ansi_sequence_end(normalized, index, AnsiMode::CleanText) {
+            position += normalized[index..end].chars().count();
+            index = end;
+            continue;
+        }
+        let marked = pending.next_if_eq(&position).is_some();
+        index += ch.len_utf8();
+        position += 1;
+        match ch {
+            '\u{08}' | '\u{7f}' => {
+                if out.pop().is_some() {
+                    written -= 1;
+                    if marks.last() == Some(&written) {
+                        marks.pop();
+                    }
+                }
+            }
+            '\u{07}' => {}
+            _ => {
+                out.push(ch);
+                if marked {
+                    marks.push(written);
+                }
+                written += 1;
+            }
+        }
+    }
+    out
 }
 
 /// 移除 ANSI escape 序列（Python 基線 regex 語意）。

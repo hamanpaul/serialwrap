@@ -1236,6 +1236,9 @@ impl RpcHandler for HookedHandler {
     fn request_stop_after(&self, delay: std::time::Duration) {
         self.inner.request_stop_after(delay);
     }
+    fn read_back_released(&self) {
+        self.inner.read_back_released();
+    }
 }
 
 impl Hooks {
@@ -2926,15 +2929,17 @@ mod tests {
         // HookedHandler::handoff_stop 與 request_stop_after 委派驗證。
         struct InnerHandler {
             stop_after: AtomicUsize,
+            read_back: AtomicUsize,
         }
         impl RpcHandler for InnerHandler {
             fn call(&self, _m: &str, _p: &PyDict) -> Result<PyDict, PyErr> { Ok(pydict! { "ok" => true }) }
             fn request_stop(&self) {}
             fn handoff_stop(&self, _p: &PyDict) -> Result<PyDict, PyErr> { Ok(pydict! { "ok" => true, "from" => "inner" }) }
             fn request_stop_after(&self, _d: Duration) { self.stop_after.fetch_add(1, Ordering::SeqCst); }
+            fn read_back_released(&self) { self.read_back.fetch_add(1, Ordering::SeqCst); }
         }
         let seen_methods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let inner = Arc::new(InnerHandler { stop_after: AtomicUsize::new(0) });
+        let inner = Arc::new(InnerHandler { stop_after: AtomicUsize::new(0), read_back: AtomicUsize::new(0) });
         let hooked = HookedHandler {
             inner: inner.clone(),
             #[cfg(feature = "test-fakes")]
@@ -2949,6 +2954,8 @@ mod tests {
         assert_eq!(seen_methods.lock().unwrap().as_slice(), ["daemon.handoff_stop"]);
         hooked.request_stop_after(Duration::from_secs(1));
         assert_eq!(inner.stop_after.load(Ordering::SeqCst), 1);
+        hooked.read_back_released();
+        assert_eq!(inner.read_back.load(Ordering::SeqCst), 1);
 
         // write_endpoint 在 system fallback 複製失敗（無法固化 wal_dir）時非致命回返且不寫 user config。
         // `D:rel` 在真正的 Windows 上可由系統解析成絕對路徑，因此這個失敗只在其他主機上成立。

@@ -37,6 +37,8 @@ pub trait RpcHandler: Send + Sync {
     fn request_stop_after(&self, _delay: Duration) {
         self.request_stop();
     }
+    /// 大量讀回的背景擷取內容已寫出並釋放，可把配置器留著的空頁還給系統。預設不做事。
+    fn read_back_released(&self) {}
 }
 
 /// P8 Task 14：`daemon.handoff_stop` 成功回覆後的有界排空窗口（Python `sw_core/daemon.py` `HANDOFF_DRAIN_GRACE_S`＝3.0）。
@@ -278,6 +280,7 @@ fn handle_line(
     stream: &mut dyn RpcServerStream,
     handler: &dyn RpcHandler,
     stop: &ConnStop,
+    read_back: &mut usize,
 ) -> LineOutcome {
     let line = trim_py_bytes(raw);
     if line.is_empty() {
@@ -349,7 +352,7 @@ fn handle_line(
             Err(payload) => exception_result(panic_message(payload.as_ref())),
         };
         let granted = result.get("ok") == Some(&PyValue::Bool(true));
-        resp.update(&result);
+        resp.merge(result);
         log_rpc(started, &method, &resp);
         let written = write_line(stream, &wire(&resp), stop);
         stop.set_method(None);
@@ -368,10 +371,18 @@ fn handle_line(
         Ok(Err(e)) => exception_result(e.message),
         Err(payload) => exception_result(panic_message(payload.as_ref())),
     };
-    resp.update(&result);
+    resp.merge(result);
     log_rpc(started, &method, &resp);
-    let written = write_line(stream, &wire(&resp), stop);
+    let line = wire(&resp);
+    let written = write_line(stream, &line, stop);
     stop.set_method(None);
+    if let Some(PyValue::List(chunks)) = resp.get("chunks") {
+        *read_back = read_back.saturating_add(line.len());
+        let finished = chunks.is_empty() && resp.get("status").and_then(PyValue::as_str) != Some("active");
+        // 先釋放回應本身，空頁才歸還得了。
+        drop((resp, line));
+        if finished { release_read_back(read_back, handler); }
+    }
     if written {
         LineOutcome::Continue
     } else {
@@ -379,8 +390,30 @@ fn handle_line(
     }
 }
 
+/// 一條連線讀回的背景擷取內容累積到這麼多，讀完或連線結束時才歸還空頁；較少時不值得整理一次 heap。
+const READ_BACK_RELEASE_BYTES: usize = 256 * 1024;
+
+fn release_read_back(read_back: &mut usize, handler: &dyn RpcHandler) {
+    if *read_back >= READ_BACK_RELEASE_BYTES {
+        *read_back = 0;
+        handler.read_back_released();
+    }
+}
+
 /// 處理單一連線：逐 byte 累積到 `\n`（arch §6.2 九步）。
-pub fn serve_connection(mut stream: Box<dyn RpcServerStream>, handler: &dyn RpcHandler, stop: &ConnStop) {
+pub fn serve_connection(stream: Box<dyn RpcServerStream>, handler: &dyn RpcHandler, stop: &ConnStop) {
+    let mut read_back = 0;
+    serve_lines(stream, handler, stop, &mut read_back);
+    if !stop.is_stopping() { release_read_back(&mut read_back, handler); }
+}
+
+/// `read_back`：上次歸還空頁之後，本連線讀回的背景擷取回應 bytes。
+fn serve_lines(
+    mut stream: Box<dyn RpcServerStream>,
+    handler: &dyn RpcHandler,
+    stop: &ConnStop,
+    read_back: &mut usize,
+) {
     let mut pending: Vec<u8> = Vec::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -394,7 +427,7 @@ pub fn serve_connection(mut stream: Box<dyn RpcServerStream>, handler: &dyn RpcH
             }
             let line: Vec<u8> = pending.drain(..=pos).collect();
             stop.in_handler.store(true, Ordering::SeqCst);
-            let outcome = handle_line(&line[..pos], stream.as_mut(), handler, stop);
+            let outcome = handle_line(&line[..pos], stream.as_mut(), handler, stop, read_back);
             stop.in_handler.store(false, Ordering::SeqCst);
             if matches!(outcome, LineOutcome::Close) {
                 return;
@@ -413,7 +446,7 @@ pub fn serve_connection(mut stream: Box<dyn RpcServerStream>, handler: &dyn RpcH
                 if !pending.is_empty() {
                     let line = std::mem::take(&mut pending);
                     stop.in_handler.store(true, Ordering::SeqCst);
-                    let _ = handle_line(&line, stream.as_mut(), handler, stop);
+                    let _ = handle_line(&line, stream.as_mut(), handler, stop, read_back);
                     stop.in_handler.store(false, Ordering::SeqCst);
                 }
                 return;

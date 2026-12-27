@@ -9,11 +9,12 @@ use crate::traits::{
     posix_io_error,
 };
 use std::ffi::CString;
-use std::net::{TcpListener, ToSocketAddrs};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -170,6 +171,75 @@ fn is_transient_accept_error(error: &std::io::Error) -> bool {
     )
 }
 
+/// listener 接受的連線：自己記住讀取期限，每次讀取不必再向核心查詢（`getsockopt`）。
+///
+/// 等待仍用 `poll`，不直接阻塞在 `recv`：Unix socket 的對端讀走回應時，核心會以「可寫」喚醒送出端 socket 上的
+/// 等待者；`poll` 只等可讀會濾掉它，阻塞的 `recv` 濾不掉，一問一答時每筆多醒一次，往返也變慢。
+struct ServerStream<S> {
+    stream: S,
+    read_timeout: Option<Duration>,
+}
+
+impl<S: Read> Read for ServerStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl<S: Write> Write for ServerStream<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+impl<S: RpcServerStream + AsRawFd> RpcServerStream for ServerStream<S> {
+    fn read_with_wake(&mut self, buf: &mut [u8], wake: &super::RpcWake) -> io::Result<usize> {
+        let fd = self.stream.as_raw_fd();
+        if wake.readable(&[fd], self.read_timeout).map_err(|e| io::Error::other(e.py_message))?.is_none() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        super::posix::read_ready(fd, buf)
+    }
+    fn shutdown_read(&mut self) -> PalResult<()> {
+        self.stream.shutdown_read()
+    }
+    fn set_read_timeout(&mut self, duration: Option<Duration>) -> PalResult<()> {
+        self.stream.set_read_timeout(duration)?;
+        self.read_timeout = duration;
+        Ok(())
+    }
+}
+
+/// 非阻塞 `accept` 的結果：成功者設成正式連線的模式；暫時性錯誤（含沒有等待中的連線）視為這次沒有連線。
+fn take<S: RpcServerStream + AsRawFd + 'static, A>(
+    accepted: io::Result<(S, A)>,
+    prepare: fn(&S) -> io::Result<()>,
+) -> PalResult<Option<Box<dyn RpcServerStream>>> {
+    match accepted {
+        Ok((stream, _)) => {
+            prepare(&stream).map_err(posix_io_error)?;
+            // 剛接受的 socket 沒有讀取期限。
+            Ok(Some(Box::new(ServerStream { stream, read_timeout: None })))
+        }
+        Err(error) if is_transient_accept_error(&error) => Ok(None),
+        Err(error) => Err(posix_io_error(error)),
+    }
+}
+
+/// 連線改回阻塞模式；寫入以短期限讓寫迴圈重查停止旗標。
+fn prepare_unix(stream: &UnixStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(SERVER_WRITE_TIMEOUT))
+}
+
+fn prepare_tcp(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_write_timeout(Some(SERVER_WRITE_TIMEOUT))
+}
+
 struct UnixRpcListener {
     listener: Option<UnixListener>,
     path: PathBuf,
@@ -181,7 +251,7 @@ impl RpcListener for UnixRpcListener {
         Ok(wake.readable(&sockets, None)?.is_some())
     }
     fn accept_ready(&mut self, _wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
-        self.accept(Duration::ZERO)
+        self.listener.as_ref().map_or(Ok(None), |l| take(l.accept(), prepare_unix))
     }
     fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         if !self.wait_ready(wake)? { return Ok(None); }
@@ -194,17 +264,7 @@ impl RpcListener for UnixRpcListener {
         if poll_readable(&[listener.as_raw_fd()], timeout)?.is_none() {
             return Ok(None);
         }
-        match listener.accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).map_err(posix_io_error)?;
-                stream
-                    .set_write_timeout(Some(SERVER_WRITE_TIMEOUT))
-                    .map_err(posix_io_error)?;
-                Ok(Some(Box::new(stream)))
-            }
-            Err(error) if is_transient_accept_error(&error) => Ok(None),
-            Err(error) => Err(posix_io_error(error)),
-        }
+        take(listener.accept(), prepare_unix)
     }
 
     fn close(mut self: Box<Self>) {
@@ -226,7 +286,11 @@ impl RpcListener for TcpRpcListener {
         Ok(wake.readable(&sockets, None)?.is_some())
     }
     fn accept_ready(&mut self, _wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
-        self.accept(Duration::ZERO)
+        // 取第一個有等待中連線的 listener，與先前以 `poll` 找第一個可讀者的順序相同；其餘立即回「沒有連線」。
+        for listener in &self.listeners {
+            if let Some(stream) = take(listener.accept(), prepare_tcp)? { return Ok(Some(stream)); }
+        }
+        Ok(None)
     }
     fn accept_with_wake(&mut self, wake: &super::RpcWake) -> PalResult<Option<Box<dyn RpcServerStream>>> {
         if !self.wait_ready(wake)? { return Ok(None); }
@@ -237,17 +301,7 @@ impl RpcListener for TcpRpcListener {
         let Some(index) = poll_readable(&fds, timeout)? else {
             return Ok(None);
         };
-        match self.listeners[index].accept() {
-            Ok((stream, _)) => {
-                stream.set_nonblocking(false).map_err(posix_io_error)?;
-                stream
-                    .set_write_timeout(Some(SERVER_WRITE_TIMEOUT))
-                    .map_err(posix_io_error)?;
-                Ok(Some(Box::new(stream)))
-            }
-            Err(error) if is_transient_accept_error(&error) => Ok(None),
-            Err(error) => Err(posix_io_error(error)),
-        }
+        take(self.listeners[index].accept(), prepare_tcp)
     }
 
     fn close(self: Box<Self>) {}
