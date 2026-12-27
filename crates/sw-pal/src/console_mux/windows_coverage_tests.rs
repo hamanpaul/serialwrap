@@ -127,9 +127,9 @@ fn loopback_events_payload_and_coalesced_wake_are_observed() {
     assert_eq!(&buffer, b"sent");
     assert!(matches!(mux.remove(2), Some(MuxEntry::Io(_))));
     assert_eq!(
-        peer.read(&mut buffer).unwrap(),
-        0,
-        "移出後 Drop 必須關閉連線"
+        peer.read(&mut buffer).unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionReset,
+        "移出後 Drop 必須關閉連線（P5：零 linger，對端收到連線重設）"
     );
     assert!(matches!(mux.remove(1), Some(MuxEntry::Listener(_))));
     let wake = mux.waker();
