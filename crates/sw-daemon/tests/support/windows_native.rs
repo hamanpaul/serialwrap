@@ -178,7 +178,7 @@ impl Sandbox {
 
     pub fn fixture(&self, node: &str, mode: &str, private_console: bool) -> Process {
         let mut cmd = self.command(std::env::current_exe().unwrap());
-        cmd.args(["--exact", node, "--nocapture", "--test-threads=1"])
+        cmd.args(["--exact", node, "--include-ignored", "--nocapture", "--test-threads=1"])
             .env("SW_269_MODE", if private_console { "console-host" } else { mode })
             .env("SW_269_CHILD_MODE", mode).env("SW_269_NODE", node).env("SW_269_ROOT", self.root.path());
         Process::spawn(self, cmd, private_console)

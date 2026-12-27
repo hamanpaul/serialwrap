@@ -75,11 +75,14 @@ fn send_break(env: &Sandbox, node: &str, pid: u32) {
     assert!(sender.exited().success(), "{}", sender.stderr());
 }
 
+// hosted runner 上 WM_CLOSE 送出成功，但 60 秒內收不到 CTRL_CLOSE_EVENT（PR 452）；需要真正的桌面視窗。
+// 關窗失敗的判定仍由下一案在 hosted runner 驗證。
 #[cfg(all(test, windows))]
+#[ignore = "cap:interactive_desktop"]
 #[test]
-fn formal_console_control_stops_and_releases_lock() {
+fn cap_interactive_desktop__formal_console_close_keeps_daemon() {
     if console_child() { return; }
-    formal_console_case("formal_console_control_stops_and_releases_lock", false)
+    formal_console_case("cap_interactive_desktop__formal_console_close_keeps_daemon", false)
         .expect("host 必須收到關窗事件；panic／API 失敗不得當成成功");
 }
 

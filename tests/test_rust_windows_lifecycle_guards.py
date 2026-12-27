@@ -38,7 +38,7 @@ def test_control_stop_includes_formal_executable():
     assert 'env!("CARGO_BIN_EXE_serialwrapd")' in text
     text = source("crates/sw-daemon/tests/windows_lifecycle.rs")
     assert 'env!("CARGO_BIN_EXE_serialwrapd")' in text
-    assert "formal_console_control_stops_and_releases_lock" in text
+    assert "cap_interactive_desktop__formal_console_close_keeps_daemon" in text
 
 
 def test_formal_start_closes_private_console_and_preserves_pid():
@@ -109,7 +109,11 @@ def test_formal_close_requires_confirmed_control_event_and_rejects_api_error():
     assert case.rstrip().endswith("closed")
     assert "daemon.stop" not in case.split("另一個 daemon 不受影響", 1)[1]
     workflow = source(".github/workflows/rust.yml")
-    assert workflow.index("-p sw-cli -p sw-daemon --bin serialwrap --bin serialwrapd") < workflow.index("--test windows_lifecycle")
+    # 正式執行檔必須分開建（功能旗標不得聯集），而且都在帶 test-fakes 的測試之前。
+    step = workflow.split("issue 269", 1)[1]
+    lifecycle = step.index("--test windows_lifecycle")
+    assert step.index("cargo build --locked -p sw-daemon\n") < lifecycle
+    assert step.index("cargo build --locked -p sw-cli\n") < lifecycle
     assert "$env:SW_TEST_SERIALWRAP =" in workflow and "$env:SW_TEST_SERIALWRAPD =" in workflow
     assert "formal_console_close_api_error_is_rejected" in text
     support = source("crates/sw-pal/src/test_support/mod.rs")

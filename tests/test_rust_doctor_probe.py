@@ -16,9 +16,10 @@ YAML = "import yaml;print(getattr(yaml,'__version__','已安裝'))"
 PREFIX = "import sys,types; yaml=types.ModuleType('yaml'); yaml.__version__='6.0.1'; sys.modules['yaml']=yaml\n"
 
 
-def run(code, *, sigint_blocked=None):
+def run(code, *, sigint_blocked=None, utf8=False):
     """只啟動目前的測試用直譯器，不解析 serialwrap 的安裝或服務。"""
-    argv = [sys.executable, "-I", "-B", "-c", code]
+    # 舊的兩段直接印文字，Windows 預設編碼印不出中文；當基準時固定 UTF-8，合併探測則不得依賴它。
+    argv = [sys.executable, "-I", "-B", *(["-X", "utf8"] if utf8 else []), "-c", code]
     if sigint_blocked is not None:
         # 由父程序設定後 exec，確保探測繼承指定遮罩，且不改 pytest 的遮罩。
         operation = "SIG_BLOCK" if sigint_blocked else "SIG_UNBLOCK"
@@ -27,7 +28,7 @@ def run(code, *, sigint_blocked=None):
             f"signal.pthread_sigmask(signal.{operation},{{signal.SIGINT}});"
             "os.execv(sys.executable,sys.argv[1:])"
         ), *argv]
-    return subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    return subprocess.run(argv, capture_output=True, encoding="utf-8", timeout=15)
 
 
 @pytest.mark.parametrize("mutation", [
@@ -38,7 +39,7 @@ def run(code, *, sigint_blocked=None):
 def test_probe_failure_outcomes_match_legacy(mutation):
     """相同輸入先跑原有兩段，再核對合併結果；失敗碼與 stdout 都不得改。"""
     prefix = PREFIX + mutation + "\n"
-    expected = [run(prefix + code) for code in (VERSION, YAML)]
+    expected = [run(prefix + code, utf8=True) for code in (VERSION, YAML)]
     actual = run(prefix + PROBE)
     assert actual.returncode == 0, actual.stderr
     rows = json.loads(actual.stdout.splitlines()[-1])
