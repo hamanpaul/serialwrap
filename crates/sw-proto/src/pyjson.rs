@@ -233,6 +233,14 @@ impl PyDict {
         }
     }
 
+    /// 同 [`PyDict::update`]，但搬移 `other` 的值，不複製值樹。
+    pub fn merge(&mut self, other: PyDict) {
+        for (k, v) in other.0 {
+            // `IndexMap::insert` 對已存在的 key 只換值、不改位置。
+            self.0.insert(k, v);
+        }
+    }
+
     /// `bool(d.get(k))`。
     pub fn get_truthy(&self, k: &str) -> bool {
         match self.0.get(k) {
@@ -1363,6 +1371,22 @@ impl<T: Into<PyValue>> From<Option<T>> for PyValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_equals_update_and_moves_the_values() {
+        let pairs = |items: &[(&str, &str)]| {
+            PyDict::from_pairs(items.iter().map(|(k, v)| (k.to_string(), PyValue::from(*v))).collect())
+        };
+        let other = pairs(&[("c", "3"), ("a", "改"), ("d", "內容")]);
+        let mut updated = pairs(&[("a", "1"), ("b", "2")]);
+        let mut merged = updated.clone();
+        updated.update(&other);
+        let content = other.get("d").and_then(PyValue::as_str).unwrap().as_ptr();
+        merged.merge(other);
+        assert_eq!(dumps(&PyValue::Dict(merged.clone()), &RPC_WIRE), dumps(&PyValue::Dict(updated), &RPC_WIRE));
+        assert_eq!(merged.0.keys().collect::<Vec<_>>(), ["a", "b", "c", "d"]);
+        assert_eq!(merged.get("d").and_then(PyValue::as_str).unwrap().as_ptr(), content, "內容搬移、不複製");
+    }
 
     #[test]
     fn illegal_unicode_escapes_rejected() {

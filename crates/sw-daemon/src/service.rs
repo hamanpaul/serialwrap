@@ -1583,6 +1583,11 @@ impl RpcHandler for ServiceHandler {
     fn handoff_stop(&self, params: &PyDict) -> Result<PyDict, PyErr> {
         Ok(self.svc.handoff_stop(params))
     }
+    fn read_back_released(&self) {
+        if let Some(spool) = self.svc.registry.spool() {
+            spool.release_heap();
+        }
+    }
     /// 交接成立後的有界排空窗口（Python `call_later(HANDOFF_DRAIN_GRACE_S, stop_event.set)`）：窗口內監聽保留，
     /// 有副作用請求由凍結的 admission 回 `handoff_frozen`；窗口結束才送停止。只排程一次；計時 thread 無法建立時立即停止。
     fn request_stop_after(&self, delay: Duration) {
@@ -1706,6 +1711,23 @@ mod tests {
                 "expected type {ty} in {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn read_back_release_reaches_the_capture_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _wal_fs, _fs) = make_service(dir.path());
+        let (stop, _stopped) = crossbeam_channel::bounded(1);
+        let handler = ServiceHandler::new(svc.clone(), stop, RpcStopAccept::new());
+        handler.read_back_released(); // 沒有落地檔目錄：不做事
+        let spool = sw_core::spool::Spool::open(
+            &*sw_pal::spool_fs::native(), &dir.path().join("spool"), Arc::new(|_| {}),
+        )
+        .unwrap();
+        assert!(svc.registry.set_spool(spool.clone()));
+        handler.read_back_released();
+        assert_eq!((spool.heap_trims(), spool.writer_spawn_count()), (1, 0));
+        spool.shutdown();
     }
 
     #[test]

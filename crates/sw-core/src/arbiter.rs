@@ -333,6 +333,11 @@ impl CommandRegistry {
         assert!(self.completed_hook.set(hook).is_ok(), "completed hook 只可設定一次");
     }
 
+    /// 落地檔目錄（未掛上為 `None`）；background capture 用的是同一個。
+    pub fn spool(&self) -> Option<&Arc<Spool>> {
+        self.spool.get()
+    }
+
     /// 0.5.3 D2 P6：掛上落地檔目錄（只可一次；之後完成的命令才落地）。
     pub fn set_spool(&self, spool: Arc<Spool>) -> bool {
         self.spool.set(spool).is_ok()
