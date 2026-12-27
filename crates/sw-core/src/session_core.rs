@@ -828,6 +828,7 @@ pub struct SessionCore {
     session_event_retry_at: Option<Mono>,
     /// 首次自動重探原本等下一次 Tick；保存成一次性 1 秒重試期限，其他事件不重設它。
     first_reprobe_at: Option<Mono>,
+    reprobe_tick_origin: Option<Mono>,
     /// `resolve_usb_busid` 來源（transport stall 提示的 busid）；預設原生實作，測試可替換。
     usb: Arc<dyn sw_pal::traits::UsbTopology>,
     console_count: usize,
@@ -1436,6 +1437,7 @@ impl SessionCore {
             session_event_in_flight: false,
             session_event_retry_at: None,
             first_reprobe_at: None,
+            reprobe_tick_origin: None,
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
             console_count: 0,
             queue: SessionQueue::new(),
@@ -8415,6 +8417,10 @@ impl SessionCore {
     /// 交接凍結的生命週期（每個事件分派前判定）。fence 的 `handoff_frozen` 以不取鎖的鏡像讀取：背景 TX 的 OS 提交持
     /// fence 鎖期間，actor 仍須回覆查詢，`handoff_stop` 才能由有期限的 TX fence 收斂判定在途寫入（P8-1533cb5-1；
     /// Python `_handoff_frozen` 由 manager 鎖保護、不經 bridge TX fence）。
+    pub(crate) fn admission_changes(&self) -> crossbeam_channel::Receiver<()> {
+        self.deps.registry.admission_gate().subscribe_changes()
+    }
+
     fn handoff_freeze_state(&self) -> crate::admission::HandoffFreezeState {
         use crate::admission::HandoffFreezeState;
 
@@ -8466,14 +8472,16 @@ impl SessionCore {
             .collect()
     }
 
-    /// 首次失敗保留原本等下一次 Tick 的重試間隔，改為一次性的明確期限。
+    /// 首次失敗沿用 actor 啟動後的下一個原 Tick 刻度，不從失敗時刻重算一秒。
     pub(crate) fn arm_first_reprobe(&mut self, now: Mono) {
+        let origin = *self.reprobe_tick_origin.get_or_insert(now);
         let candidate = (self.state == SessionState::Ready && self.quiet.pending)
             || crate::reprobe::is_reprobe_prompt_error(self.state.as_str(), self.last_error.as_deref());
         if !candidate || self.reprobe.next_reprobe_at.is_some() || self.reprobe.inflight {
             self.first_reprobe_at = None;
         } else if self.first_reprobe_at.is_none() {
-            self.first_reprobe_at = Some(now.saturating_add(1_000_000_000));
+            let steps = now.saturating_sub(origin) / 1_000_000_000 + 1;
+            self.first_reprobe_at = Some(origin.saturating_add(steps.saturating_mul(1_000_000_000)));
         }
     }
 

@@ -8,7 +8,7 @@
 //! | agent lease 到期 | lease.expires_at | LeaseExpiry |
 //! | boot lease 結束後恢復 | lease／op／login 結束 | 對應事件，不另輪詢 |
 //! | reboot recovery | next_attempt／deadline（含 quiet 延長與 cap） | actor 期限 |
-//! | 自動重探 | 首次失敗 ＋ 1 秒、next_reprobe_at、最後 RX ＋ 3 秒、busy 起點 ＋ T_busy | actor 期限；RX／op 完成 |
+//! | 自動重探 | 首次失敗後的下一個原 Tick 刻度、next_reprobe_at、最後 RX ＋ 3 秒、busy 起點 ＋ T_busy | actor 期限；RX／op 完成 |
 //! | human 抑制重探 | 最後按鍵 ＋ HUMAN_ACTIVE_WINDOW_S（含端點） | actor 期限；console 事件 |
 //! | passthrough 升 READY | quiet_since ＋ 30 秒 | actor 期限；RX 重設 |
 //! | issue 233 STALL／恢復通知重試 | 失敗回條 ＋ 1 秒 | actor 期限；成功後下一個待送通知 |

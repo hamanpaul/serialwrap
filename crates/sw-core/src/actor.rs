@@ -606,6 +606,7 @@ pub fn try_spawn_actor_with_reaper(
         .rsplit_once(':')
         .map(|(_, com)| com.to_string())
         .unwrap_or_else(|| core.session_id().to_string());
+    mailbox.set_state_changes(core.admission_changes());
     let startup_effects = core.take_startup_effects();
     let list_status = Arc::new(Mutex::new(core.list_status(clock.mono_ns())));
     let thread_list_status = list_status.clone();

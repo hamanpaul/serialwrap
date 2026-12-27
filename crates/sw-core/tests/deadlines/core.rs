@@ -118,6 +118,7 @@ fn j24_first_reprobe_has_one_deadline_and_rpc_does_not_postpone_it() {
 fn j24_first_reprobe_after_late_login_failure_keeps_actor_tick_origin() {
     let h = DeadlineRig::new(|c, _| {
         c.last_error = None;
+        c.state = SessionState::Attaching;
         c.login_run = Some(LoginRun { epoch: 1, kind: LoginRunKind::Attach,
             fsm_gen: c.generations.fsm_gen, waiters: Vec::new() });
     });
@@ -127,6 +128,7 @@ fn j24_first_reprobe_after_late_login_failure_keeps_actor_tick_origin() {
         result: crate::login_fsm::LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into()),
         after_rx_seq: None }).unwrap();
     h.clock.settle("原 Tick 前登入失敗");
+    assert_eq!(h.state()["last_error"], PyValue::from("PROMPT_UNAVAILABLE"));
     h.boundary(start + 1_000_000_000, "login");
 }
 
@@ -237,6 +239,28 @@ fn j24_background_capture_before_one_ns_and_at_deadline() {
     h.at(due);
     assert!(h.actor.probe.entries("Tick").len() > before);
     assert_eq!(index.active_for_test("bg"), Some(false));
+}
+
+/// V053-b5f7831-3：零秒一般收尾在下一個可表示時刻到期，同時刻 RX 仍受接收序號屏障保護。
+#[test]
+fn j24_zero_capture_stays_active_until_next_monotonic_instant() {
+    let index = Arc::new(Mutex::new(None));
+    let h = DeadlineRig::new(|c, now| {
+        c.last_error = None;
+        c.create_background_capture("zero", now);
+        let cap = c.background.get_mut("zero").unwrap();
+        cap.quiet_window_s = 0.0;
+        cap.mark_terminal(now, None, 0);
+        *index.lock().unwrap() = Some(c.deps.bg_index.clone());
+    });
+    let index = index.lock().unwrap().clone().unwrap();
+    let due = h.clock.mono_ns() + 1;
+    h.at(due - 1);
+    assert_eq!(index.active_for_test("zero"), Some(true));
+    let before = h.actor.probe.entries("Tick").len();
+    h.at(due);
+    assert!(h.actor.probe.entries("Tick").len() > before, "零秒窗口也要排入真正期限");
+    assert_eq!(index.active_for_test("zero"), Some(false));
 }
 
 #[test]
