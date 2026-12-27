@@ -50,6 +50,14 @@ pub fn close_test_console() -> io::Result<()> {
     platform::close_test_console()
 }
 
+/// 私有 host 僅在實際收到 CTRL_CLOSE_EVENT 時，以此專用狀態退出。
+pub const CONSOLE_CLOSE_EXIT_CODE: i32 = 73;
+
+/// 僅安裝於拋棄式 console host；讓父行程區分關窗事件、panic 與關窗 API 失敗。
+pub fn install_console_close_exit_handler() -> io::Result<()> {
+    platform::install_console_close_exit_handler()
+}
+
 /// 以 RST 關閉測試持有的 TCP stream，確保 server 的回應寫入失敗。
 pub fn reset_tcp_stream(stream: std::net::TcpStream) -> io::Result<()> {
     platform::reset_tcp_stream(stream)
@@ -171,6 +179,22 @@ mod platform {
         Ok(())
     }
 
+    pub fn install_console_close_exit_handler() -> io::Result<()> {
+        use windows_sys::Win32::System::Console::CTRL_CLOSE_EVENT;
+        use windows_sys::Win32::System::Threading::ExitProcess;
+        unsafe extern "system" fn close_handler(event: u32) -> i32 {
+            if event == CTRL_CLOSE_EVENT {
+                // 不使用檔案或鎖；專用退出碼就是事件已送達的確認。
+                unsafe { ExitProcess(super::CONSOLE_CLOSE_EXIT_CODE as u32); }
+            }
+            0
+        }
+        if unsafe { SetConsoleCtrlHandler(Some(close_handler), 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     pub fn close_test_console() -> io::Result<()> {
         use windows_sys::Win32::System::Console::GetConsoleWindow;
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
@@ -250,6 +274,8 @@ mod platform {
     pub fn attach_test_console(_pid: u32) -> io::Result<()> {
         Err(unsupported())
     }
+
+    pub fn install_console_close_exit_handler() -> io::Result<()> { Err(unsupported()) }
 
     pub fn close_test_console() -> io::Result<()> { Err(unsupported()) }
 

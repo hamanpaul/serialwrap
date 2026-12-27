@@ -22,6 +22,24 @@ pub fn wait(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// 只有私有 host 的關窗 handler 能回此狀態；一般成功、panic、逾時皆不算關窗證據。
+pub fn require_console_close_code(code: Option<i32>) -> Result<(), String> {
+    if code == Some(sw_pal::test_support::CONSOLE_CLOSE_EXIT_CODE) { return Ok(()); }
+    Err(format!("私有 console 未確認 CTRL_CLOSE_EVENT，host 退出碼 {code:?}"))
+}
+
+#[cfg(test)]
+mod close_tests {
+    #[test]
+    fn only_confirmed_close_event_is_accepted() {
+        use super::require_console_close_code;
+        assert!(require_console_close_code(Some(sw_pal::test_support::CONSOLE_CLOSE_EXIT_CODE)).is_ok());
+        for code in [None, Some(0), Some(1), Some(101), Some(124), Some(-1073741510)] {
+            assert!(require_console_close_code(code).is_err(), "不可將 {code:?} 視為關窗成功");
+        }
+    }
+}
+
 /// 先關閉同目錄暫存檔，再以 rename 一次發布完整 PID。
 pub fn publish_console_pid(root: &Path, pid: u32) {
     assert!(pid != 0, "console 子行程 PID 不可為零");

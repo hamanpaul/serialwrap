@@ -43,9 +43,9 @@ def test_control_stop_includes_formal_executable():
 
 def test_formal_start_closes_private_console_and_preserves_pid():
     text = source("crates/sw-daemon/tests/windows_lifecycle.rs")
-    assert 'cmd.args(["daemon", "start"])' in text
+    assert 'cmd.args(["daemon", "start", "--force-spawn"])' in text
     assert "sw_pal::test_support::close_test_console()" in text
-    body = text.split("fn formal_console_control_stops_and_releases_lock()", 1)[1].split("#[cfg(", 1)[0]
+    body = text.split("fn formal_console_case(", 1)[1].split("#[cfg(", 1)[0]
     assert body.index("host.exited()") < body.index('env.call("health.ping"') < body.index("running.stop()")
     assert body.count('Some(i64::from(pid))') == 2
 
@@ -97,3 +97,22 @@ def test_acl_guard_arms_after_backup_and_drop_does_not_assert():
     drop = text.split("impl Drop for DenyWrite", 1)[1].split("///", 1)[0]
     assert "try_restore" in drop
     assert "assert!" not in drop
+
+
+def test_formal_close_requires_confirmed_control_event_and_rejects_api_error():
+    text = source("crates/sw-daemon/tests/windows_lifecycle.rs")
+    assert "install_console_close_exit_handler()" in text
+    assert "require_console_close_code(host.exited().code())" in text
+    assert "formal_console_close_api_error_is_rejected" in text
+    support = source("crates/sw-pal/src/test_support/mod.rs")
+    assert "CTRL_CLOSE_EVENT" in support and "ExitProcess" in support
+
+
+def test_delayed_parent_has_order_checks_and_separate_deadline_oracle():
+    text = source("crates/sw-daemon/tests/windows_lifecycle.rs")
+    body = text.split("fn handoff_window_case(", 1)[1]
+    assert "replied.elapsed()" not in body
+    assert '"window-verified"' in body
+    deadline = source("crates/sw-daemon/tests/handoff_stop.rs")
+    assert "fn handoff_ok_then_sc11_stop_order()" in deadline
+    assert "took + Duration::from_millis(500) >= HANDOFF_DRAIN_GRACE" in deadline

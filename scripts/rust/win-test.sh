@@ -75,7 +75,15 @@ if [[ "$DRY_RUN" == "1" ]]; then
 fi
 
 if [[ "$is_wsl" == "1" && " ${PACKAGES[*]} " == *" sw-daemon "* ]]; then
-  daemon_exe="$ROOT/target/x86_64-pc-windows-gnu/debug/serialwrapd.exe"
+  target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
+  daemon_exe="$target_dir/x86_64-pc-windows-gnu/debug/serialwrapd.exe"
+  # issue 269：從同一 checkout 明確建置正式入口；獨立 target 避免後續 test-fakes 建置覆蓋。
+  formal_target="$target_dir/issue269-formal"
+  (cd "$ROOT" && CARGO_TARGET_DIR="$formal_target" cargo build --locked \
+    --package sw-cli --package sw-daemon --no-default-features --bin serialwrap --bin serialwrapd \
+    --target x86_64-pc-windows-gnu)
+  formal_bin="$formal_target/x86_64-pc-windows-gnu/debug"
+  export SW_WIN_LIFECYCLE_FILES="$formal_bin/serialwrap.exe:$formal_bin/serialwrapd.exe"
   if [[ -n "${SW_WIN_EXTRA_FILES:-}" ]]; then
     export SW_WIN_EXTRA_FILES="$SW_WIN_EXTRA_FILES:$daemon_exe"
   else
