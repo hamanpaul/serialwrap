@@ -40,6 +40,7 @@ struct DeadlineRig {
     actor: ActorHandle,
     clock: Arc<FakeClock>,
     records: Arc<Mutex<Vec<(Mono, &'static str)>>>,
+    gate: Arc<crate::admission::AdmissionGate>,
 }
 
 impl DeadlineRig {
@@ -54,12 +55,13 @@ impl DeadlineRig {
         h.core.known_real_path = Some(support::REAL_PATH.into());
         h.core.last_error = Some("PROMPT_UNAVAILABLE".into());
         setup(&mut h.core, now);
+        let gate = h.core.deps.registry.admission_gate().clone();
         let clock = h.clock.clone();
         let records = Arc::new(Mutex::new(Vec::new()));
         let exec = RecordExec { clock: clock.clone(), records: records.clone() };
         let actor = crate::actor::try_spawn_actor(h.core, Mailbox::new(64, 64), Box::new(exec), clock.clone()).unwrap();
         clock.settle("J24 初始停放");
-        Self { actor, clock, records }
+        Self { actor, clock, records, gate }
     }
 
     fn at(&self, at: Mono) {
@@ -109,6 +111,53 @@ fn j24_first_reprobe_has_one_deadline_and_rpc_does_not_postpone_it() {
     assert!(!h.names().contains(&"login"));
     h.at(due);
     assert!(h.records.lock().unwrap().contains(&(due, "login")));
+}
+
+/// V053-b5f7831-1：登入在原 Tick 前 1 ms 才失敗，也必須趕上下一刻度。
+#[test]
+fn j24_first_reprobe_after_late_login_failure_keeps_actor_tick_origin() {
+    let h = DeadlineRig::new(|c, _| {
+        c.last_error = None;
+        c.login_run = Some(LoginRun { epoch: 1, kind: LoginRunKind::Attach,
+            fsm_gen: c.generations.fsm_gen, waiters: Vec::new() });
+    });
+    let start = h.clock.mono_ns();
+    h.at(start + 999_000_000);
+    h.actor.control.send(ControlEvent::LoginFinished { epoch: 1, fsm_gen: 0,
+        result: crate::login_fsm::LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into()),
+        after_rx_seq: None }).unwrap();
+    h.clock.settle("原 Tick 前登入失敗");
+    h.boundary(start + 1_000_000_000, "login");
+}
+
+/// V053-b5f7831-2：隔離 hub，不以 RPC 觀察來意外喚醒解凍後的 actor。
+#[test]
+fn j24_thaw_rearms_passthrough_deadline_without_mailbox_traffic() {
+    for thaw_after_due in [false, true] {
+        let h = DeadlineRig::new(|c, now| {
+            c.profile.template.platform = "passthrough".into();
+            c.last_error = None;
+            c.quiet_since = Some(now);
+        });
+        let due = h.clock.mono_ns() + 30_000_000_000;
+        h.at(due - 2);
+        let token = match h.gate.freeze_if_idle("J24") {
+            crate::admission::FreezeOutcome::Frozen { token, created: true } => token,
+            other => panic!("必須建立可撤銷的交接凍結：{other:?}"),
+        };
+        assert_eq!(h.state()["state"], PyValue::from("ATTACHED"));
+        h.clock.settle("凍結中重算期限");
+        if thaw_after_due { h.at(due); }
+        assert!(h.gate.thaw(&token));
+        h.clock.settle("解凍通知");
+        if !thaw_after_due {
+            h.at(due - 1);
+            assert_eq!(h.actor.list_status.lock().unwrap().state, SessionState::Attached);
+            h.at(due);
+        }
+        assert_eq!(h.actor.list_status.lock().unwrap().state, SessionState::Ready,
+            "解凍後須在原期限或當下處理；不得靠 RPC、peer scan 或保底");
+    }
 }
 
 #[test]
