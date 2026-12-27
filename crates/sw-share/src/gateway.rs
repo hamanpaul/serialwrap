@@ -14,6 +14,21 @@ pub const MAX_REQUEST: usize = 8192;
 pub const MAX_REPLY: usize = 65536;
 const INVALID: &str = "SHARE_INVITE_INVALID";
 const FORBIDDEN: &str = "SHARE_FORBIDDEN";
+/// `contracts/rpc_schema.json` 的 `command.submit` 錯誤：只有成功才入列，這些答覆都沒有派送（測試核對兩者一致）。
+const SUBMIT_REJECTIONS: [&str; 15] = [
+    "INVALID_COMPLETION_REGEX", "SOURCE_RESERVED", "INVALID_EXPECT_REBOOT", "EXPECT_REBOOT_MODE_UNSUPPORTED",
+    "INVALID_ARGS", "SESSION_NOT_FOUND", "SESSION_RECOVERING", "FLASHING_BUSY", "PROFILE_NOT_COMMAND_CAPABLE",
+    "SESSION_NOT_READY", "READY_UNCONFIRMED", "AUTOBOOT_QUIET", "CMD_TOO_LONG", "CMD_CONTAINS_NEWLINE", "SESSION_QUEUE_FULL",
+];
+
+/// 字元在 serde_json 字串中的大小；控制字元會擴成六 bytes。
+fn json_cost(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        '\u{0}'..='\u{1f}' => 6,
+        _ => ch.len_utf8(),
+    }
+}
 fn denied(code: &str) -> Value {
     json!({"ok":false,"error_code":code})
 }
@@ -421,9 +436,9 @@ impl Gateway {
                     return denied("SHARE_OUTCOME_UNKNOWN");
                 };
                 if reply["ok"] != true {
-                    // 只映射產品可證明在入列前拒絕的錯碼；未知答覆仍不推定零 TX。
-                    let rejected = reply["ok"] == false && matches!(reply["error_code"].as_str(),
-                        Some("SESSION_RECOVERING" | "SESSION_NOT_READY" | "FLASHING_BUSY" | "PROFILE_NOT_COMMAND_CAPABLE"));
+                    // 只映射契約保證在入列前拒絕的錯碼；其他答覆不推定零 TX。
+                    let rejected = reply["ok"] == false
+                        && reply["error_code"].as_str().is_some_and(|code| SUBMIT_REJECTIONS.contains(&code));
                     return denied(if rejected { FORBIDDEN } else { "SHARE_OUTCOME_UNKNOWN" });
                 }
                 let Some(ticket) = reply["cmd_id"]
@@ -494,41 +509,37 @@ impl Gateway {
                         }
                     }
                 }
-                // 原文上限之外，再按最終 JSON 大小分配文字預算；控制字元會擴成六 bytes。
+                // 原文上限之外，再看最終 JSON 大小：放得下就保留全文；放不下才分配，由需求小的欄位先拿，沒用完的留給長欄。
                 let mut empty = out.clone();
-                let mut text_fields = 0;
+                let mut wanted = Vec::with_capacity(3);
                 for key in ["output", "stdout", "stderr"] {
                     if let Some(Value::String(text)) = empty.get_mut(key) {
+                        wanted.push((text.chars().map(json_cost).sum::<usize>(), key));
                         text.clear();
-                        text_fields += 1;
                     }
                 }
                 let overhead = json!({"ok":true,"command":empty,"truncated":false}).to_string().len();
                 if overhead > MAX_REPLY {
                     return denied(FORBIDDEN);
                 }
-                if text_fields > 0 {
-                    let budget = (MAX_REPLY - overhead) / text_fields;
-                    for key in ["output", "stdout", "stderr"] {
-                        if let Some(Value::String(text)) = out.get_mut(key) {
-                            let mut used = 0;
-                            let mut end = 0;
-                            for (offset, ch) in text.char_indices() {
-                                let cost = match ch {
-                                    '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-                                    '\u{0}'..='\u{1f}' => 6,
-                                    _ => ch.len_utf8(),
-                                };
-                                if used + cost > budget { break; }
-                                used += cost;
-                                end = offset + ch.len_utf8();
-                            }
-                            if end < text.len() {
-                                text.truncate(end);
-                                truncated = true;
-                            }
-                        }
+                let mut left = MAX_REPLY - overhead;
+                wanted.sort_unstable();
+                for (i, &(want, key)) in wanted.iter().enumerate() {
+                    let share = left / (wanted.len() - i);
+                    if want <= share {
+                        left -= want;
+                        continue;
                     }
+                    if let Some(Value::String(text)) = out.get_mut(key) {
+                        let mut used = 0;
+                        let end = text.char_indices().find(|&(_, ch)| {
+                            used += json_cost(ch);
+                            used > share
+                        }).map_or(text.len(), |(offset, _)| offset);
+                        text.truncate(end);
+                        truncated = true;
+                    }
+                    left -= share;
                 }
                 let result = json!({"ok":true,"command":out,"truncated":truncated});
                 let encoded = result.to_string();

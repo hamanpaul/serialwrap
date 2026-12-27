@@ -544,6 +544,9 @@ fn gateway_denies_cross_target_file_and_foreign_ticket_requires_named_objects() 
     let r = Rig::new(true);
     r.publish();
     assert_eq!(r.claim(1)["ok"], true);
+    // 先取得可查的 ticket，陣列形狀被拒才確定是形狀造成，不是 ticket 不存在。
+    assert_eq!(r.submit(1)["cmd_id"], "own-ticket");
+    assert_eq!(r.send(1, json!({"method":"command.get","params":{"cmd_id":"own-ticket"}}))["ok"], true);
     let n = r.count();
     // 與 Python schema 測試使用同一組形狀，並直接解碼原始 JSON 保留重複鍵防線。
     for raw in include_str!("data/invalid-shapes.jsonl").lines() {
@@ -632,7 +635,39 @@ fn lost_submit_reply_never_replays_tx_explicit_rejection_is_certain() {
     let n = r.count();
     assert_eq!(r.submit(1), json!({"ok":false,"error_code":"SHARE_FORBIDDEN"}));
     assert_eq!(r.count(), n + 2, "查 READY 與 submit 各一次，不重送");
+    // 契約列出的提交拒絕都在入列前發生，逐一核對，契約新增錯碼時這裡會紅。
+    let contract: Value = serde_json::from_str(include_str!("../../../contracts/rpc_schema.json")).unwrap();
+    let submit = &contract["x-methods"]["command.submit"];
+    assert_eq!(submit["side_effects"][0]["when"], "on_success");
+    let codes = submit["errors"].as_array().unwrap();
+    assert!(codes.len() >= 15);
+    for code in codes {
+        r.overrides.lock().unwrap().insert("command.submit".into(), Ok(json!({"ok":false,"error_code":code,"detail":"private-detail"})));
+        assert_eq!(r.submit(1), json!({"ok":false,"error_code":"SHARE_FORBIDDEN"}), "{code}");
+    }
     // 未知拒絕語意仍保守地回報結果未知。
     r.overrides.lock().unwrap().insert("command.submit".into(), Ok(json!({"ok":false,"error_code":"unrecognized"})));
     assert_eq!(r.submit(1)["error_code"], "SHARE_OUTCOME_UNKNOWN");
+}
+
+#[test]
+fn gateway_keeps_output_whole_when_the_reply_fits_and_reuses_unspent_budget() {
+    let r = Rig::new(true);
+    r.publish();
+    assert_eq!(r.claim(1)["ok"], true);
+    assert_eq!(r.submit(1)["ok"], true);
+    let get = |stdout: String, stderr: &str| {
+        r.overrides.lock().unwrap().insert("command.get".into(), Ok(json!({"ok":true,"command":{"cmd_id":"own-ticket","status":"COMPLETED","stdout":stdout,"stderr":stderr}})));
+        r.send(1, json!({"method":"command.get","params":{"cmd_id":"own-ticket"}}))
+    };
+    let whole = "\u{1b}".repeat(7000);
+    let reply = get(whole.clone(), "");
+    assert!(reply["command"]["stdout"] == whole.as_str(), "放得下就保留全文");
+    assert_eq!(reply["truncated"], false);
+    // 放不下時才截短：空欄與短欄不占用長欄的份額。
+    let reply = get("\u{1b}".repeat(12000), "ok");
+    assert_eq!(reply["truncated"], true);
+    assert_eq!(reply["command"]["stderr"], "ok");
+    assert!(reply["command"]["stdout"].as_str().unwrap().len() > 10_800);
+    assert!(reply.to_string().len() <= 65536);
 }
