@@ -130,7 +130,7 @@ N11 的紅燈已在 `0aaec9db7` 提交：主執行緒 helper 完成 32 輪小配
 
 起點為第二十二批（`2a73ec221`）。安靜主機四輪的正式結果由編排者量測：16 KB 輸出命令 9.01 ms，0.5.2 為 7.12 ms（1.27 倍）；5 份背景擷取後匿名 3,928 KiB，門檻 2,970 KiB。本節的計數是原因證據；毫秒與 KiB 只跑一、兩次，只作參考值，不取代正式結果。原始資料在[本輪計數](rust-memory-v053-d6-counts.json)。
 
-量測用的執行檔與來源 commit 如下；完整雜湊（含 CLI）在原始資料的 `binaries`，取自各 bundle 的 `release-manifest.json`，並與執行檔的實際雜湊核對：
+量測用的執行檔與來源 commit 如下；完整雜湊（含 CLI）在原始資料的 `binaries`，取自各 bundle 的發行 manifest，並與執行檔的實際雜湊核對：
 
 | 標籤 | 建置來源 commit | daemon SHA-256（前 16 碼） | 用途 |
 |---|---|---|---|
@@ -141,7 +141,7 @@ N11 的紅燈已在 `0aaec9db7` 提交：主執行緒 helper 完成 32 輪小配
 
 建置來源與審查用的 commit 不同，兩者之間的產品差異如下：
 
-- 分支起點是 `2a73ec221`，`base` 建自較早的 `9373c8529`。兩者之間 `crates/` 只改了一個測試檔（`idle_tests.rs`），產品程式相同。
+- 分支起點是 `2a73ec221`，`base` 建自較早的 `9373c8529`。兩者之間 `crates/` 只改了一個測試檔（`crates/sw-pal/src/device_watcher/idle_tests.rs`），產品程式相同。
 - 第 1 輪受審的 HEAD 是 `ef44eb06b`。`cand` 之後到這裡，產品只少一個 `Copy` 型別的 `.clone()`。
 - `cand2` 比第 1 輪受審的 HEAD 只多一項產品差異：索引搬移的下限恢復為 64 KiB。這只在擷取結案時生效，所以 16 KB 命令、READY 記憶體、輸出、延遲與回顯沒有重量。
 
