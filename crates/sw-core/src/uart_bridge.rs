@@ -565,6 +565,7 @@ pub struct ActorDispatchGate {
     state: Mutex<ActorDispatchGateState>,
     changed: Condvar,
     prompt_regex: Mutex<Option<Arc<PyRegex>>>,
+    event_wakers: Mutex<Vec<Sender<()>>>,
     /// issue 415（G7）：與 `ActorDispatchGateState::quiet_hint` 同一個旗標；沒有結案觀察時不取 state 鎖。
     quiet_hint: Arc<AtomicBool>,
     #[cfg(feature = "test-fakes")]
@@ -582,6 +583,7 @@ impl ActorDispatchGate {
             state: Mutex::new(state),
             changed: Condvar::new(),
             prompt_regex: Mutex::new(None),
+            event_wakers: Mutex::new(Vec::new()),
             quiet_hint,
             #[cfg(feature = "test-fakes")]
             hook: Mutex::new(None),
@@ -595,6 +597,9 @@ impl ActorDispatchGate {
         #[cfg(feature = "test-fakes")]
         self.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_all();
+        self.event_wakers.lock().unwrap_or_else(|e| e.into_inner()).retain(|tx| {
+            !matches!(tx.try_send(()), Err(crossbeam_channel::TrySendError::Disconnected(())))
+        });
     }
 
     #[cfg(test)]
@@ -789,7 +794,7 @@ impl Drop for ActorDispatchGuard {
 const IO_POLL: Duration = Duration::from_millis(200);
 const RX_RATE_WINDOW_NS: u64 = 10_000_000_000;
 const RX_RATE_WINDOW_MAX: usize = 4096;
-const RX_WAIT_CLOCK_SLICE: Duration = Duration::from_millis(50);
+
 const DATA_SEND_POLL: Duration = Duration::from_millis(50);
 /// issue 361（R361-1）：保留的發布邊界上限。
 const LOGIN_PUBLICATIONS_MAX: usize = 1024;
@@ -5416,7 +5421,25 @@ impl RxShared {
             .trimmed
     }
 
-    /// 以 condvar 等待 `re` 命中（非輪詢）；逾時回 `None`。
+    /// 先訂閱 RX 與 gate，再檢查狀態；容量一的通知保留檢查到停放間發生的變更。
+    fn subscribe_rx_events(&self) -> crossbeam_channel::Receiver<()> {
+        let (tx, rx) = bounded(1);
+        self.wakers.lock().unwrap_or_else(|e| e.into_inner()).push(tx.clone());
+        self.actor_dispatch_gate.event_wakers.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
+        rx
+    }
+
+    fn wait_rx_event<'a>(
+        &'a self, window: MutexGuard<'a, RxWindow>, at: Mono, clock: &dyn Clock,
+        events: &crossbeam_channel::Receiver<()>,
+    ) -> MutexGuard<'a, RxWindow> {
+        drop(window);
+        // Clock 自己先訂閱時間變更再讀時鐘；假時鐘跨過 at 不靠真實逾時補救。
+        clock.wait_until_or_cancel(at, events);
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 以 RX／控制事件等待 `re` 命中；逾時回 `None`。
     pub fn wait_for_regex(
         &self,
         re: &PyRegex,
@@ -5532,6 +5555,7 @@ impl RxShared {
         evidence_of: impl Fn(&T) -> Option<&str>,
         authority: impl Fn() -> OpAuthority,
     ) -> SnapshotWaitResult<T> {
+        let events = self.subscribe_rx_events();
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = self
             .snapshot_wait_enter_hook
@@ -5653,15 +5677,13 @@ impl RxShared {
                     let pending_at = pending_quiet_due(&human).filter(|at| *at > now);
                     let wake_at = deadline.min(due).min(cap_at.unwrap_or(Mono::MAX))
                         .min(pending_at.unwrap_or(Mono::MAX));
-                    let wait_for = Duration::from_nanos(wake_at.saturating_sub(now))
-                        .min(RX_WAIT_CLOCK_SLICE);
+                    let wait_for = Duration::from_nanos(wake_at.saturating_sub(now));
                     #[cfg(feature = "test-fakes")]
                     let _settle = self.settle_park("RxShared 靜置等待", now);
                     drop(human);
                     #[cfg(feature = "test-fakes")]
                     self.observe_snapshot_sleep_for_test(now, wait_for);
-                    let (next, _) = self.changed.wait_timeout(window, wait_for)
-                        .unwrap_or_else(|error| error.into_inner());
+                    let next = self.wait_rx_event(window, now.saturating_add(wait_for.as_nanos() as u64), clock, &events);
                     drop(next);
                     continue;
                 }
@@ -5669,14 +5691,11 @@ impl RxShared {
             if window.tx_submit_pending {
                 let checked_at = clock.mono_ns();
                 let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
-                let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+                let wait_for = remaining;
                 #[cfg(feature = "test-fakes")]
                 let _settle = self.settle_park("RxShared 等 TX 提交結束", checked_at);
                 drop(human);
-                let (next, _) = self
-                    .changed
-                    .wait_timeout(window, wait_for)
-                    .unwrap_or_else(|error| error.into_inner());
+                let next = self.wait_rx_event(window, checked_at.saturating_add(wait_for.as_nanos() as u64), clock, &events);
                 drop(next);
                 continue;
             }
@@ -5773,14 +5792,11 @@ impl RxShared {
                 }
                 let checked_at = clock.mono_ns();
                 let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
-                let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+                let wait_for = remaining;
                 #[cfg(feature = "test-fakes")]
                 let _settle = self.settle_park("RxShared 等 RX 發布", checked_at);
                 drop(human);
-                let (next, _) = self
-                    .changed
-                    .wait_timeout(window, wait_for)
-                    .unwrap_or_else(|error| error.into_inner());
+                let next = self.wait_rx_event(window, checked_at.saturating_add(wait_for.as_nanos() as u64), clock, &events);
                 drop(next);
                 continue;
             }
@@ -5882,7 +5898,7 @@ impl RxShared {
             let wake_at = deadline.min(pending_quiet_due(&human)
                 .filter(|at| *at > checked_at).unwrap_or(Mono::MAX));
             let remaining = Duration::from_nanos(wake_at.saturating_sub(checked_at));
-            let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+            let wait_for = remaining;
             // 測試決定性（二）：在仍持有 gate 狀態與視窗鎖時讀取判定時刻的世代並停放。本輪若要先呼叫測試 hook
             // （會放掉鎖），hook 返回、重新取鎖之後才以同一組世代停放：hook 期間的任何變更都已推進世代，停放即視為
             // 待喚醒（不會把「判定之後才到的 RX」誤判為靜止）。
@@ -5910,10 +5926,7 @@ impl RxShared {
             };
             #[cfg(feature = "test-fakes")]
             self.observe_snapshot_sleep_for_test(checked_at, wait_for);
-            let (next, _) = self
-                .changed
-                .wait_timeout(window, wait_for)
-                .unwrap_or_else(|error| error.into_inner());
+            let next = self.wait_rx_event(window, checked_at.saturating_add(wait_for.as_nanos() as u64), clock, &events);
             drop(next);
         }
         #[cfg(feature = "test-fakes")]
@@ -6019,6 +6032,7 @@ impl RxShared {
     where
         F: Fn(&str) -> bool,
     {
+        let events = self.subscribe_rx_events();
         #[cfg(feature = "test-fakes")]
         self.regex_wait_starts.fetch_add(1, Ordering::AcqRel);
         #[cfg(feature = "test-fakes")]
@@ -6079,13 +6093,10 @@ impl RxShared {
             }
             let checked_at = clock.mono_ns();
             let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
-            let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+            let wait_for = remaining;
             #[cfg(feature = "test-fakes")]
             let _settle = self.settle_park("RxShared 文字等待", checked_at);
-            let (next, _) = self
-                .changed
-                .wait_timeout(window, wait_for)
-                .unwrap_or_else(|error| error.into_inner());
+            let next = self.wait_rx_event(window, checked_at.saturating_add(wait_for.as_nanos() as u64), clock, &events);
             window = next;
         }
         None
@@ -10411,6 +10422,27 @@ mod issue264_half_line_tests {
 
     fn human_line(op_id: u64) -> HumanLineTx<'static> {
         HumanLineTx { op_id, client_id: Some("c"), opens_lines: true }
+    }
+
+    /// J23：沒有 RX 或控制事件時只等命令期限，不以 50 ms 定時重查。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn j23_command_wait_has_no_fifty_ms_poll() {
+        let rig = Rig::new(4096);
+        let (tx, seen) = crossbeam_channel::bounded(1);
+        *rig.rx.snapshot_wait_sleep_hook.lock().unwrap() = Some(Arc::new(move |_, wait| {
+            tx.send(wait).unwrap();
+        }));
+        let rx = rig.rx.clone();
+        let clock = rig.clock.clone();
+        let waiter = std::thread::spawn(move || {
+            rx.wait_for_snapshot_from(0, Duration::from_secs(10), &*clock, |_| None::<()>)
+        });
+        let observed = seen.recv_timeout(Duration::from_secs(30));
+        rig.advance(10_000 * MS);
+        rig.rx.wake_all();
+        assert!(matches!(waiter.join().unwrap(), super::SnapshotWaitResult::TimedOut { .. }));
+        assert_eq!(observed.unwrap(), Duration::from_secs(10), "只等命令真正期限");
     }
 
     /// V053-6744bd9-3：pending 比輪詢早到期時，實際睡眠只到 pending，而不是再多等 50 ms。

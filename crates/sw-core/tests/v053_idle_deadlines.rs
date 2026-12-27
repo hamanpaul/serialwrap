@@ -8,7 +8,7 @@
 //! | agent lease 到期 | lease.expires_at | LeaseExpiry |
 //! | boot lease 結束後恢復 | lease／op／login 結束 | 對應事件，不另輪詢 |
 //! | reboot recovery | next_attempt／deadline（含 quiet 延長與 cap） | actor 期限 |
-//! | 自動重探 | next_reprobe_at、最後 RX ＋ 3 秒、busy 起點 ＋ T_busy | actor 期限；RX／op 完成 |
+//! | 自動重探 | 首次失敗 ＋ 1 秒、next_reprobe_at、最後 RX ＋ 3 秒、busy 起點 ＋ T_busy | actor 期限；RX／op 完成 |
 //! | human 抑制重探 | 最後按鍵 ＋ HUMAN_ACTIVE_WINDOW_S（含端點） | actor 期限；console 事件 |
 //! | passthrough 升 READY | quiet_since ＋ 30 秒 | actor 期限；RX 重設 |
 //! | issue 233 STALL／恢復通知重試 | 失敗回條 ＋ 1 秒 | actor 期限；成功後下一個待送通知 |
@@ -53,4 +53,22 @@ fn j24_passthrough_quiet_deadline_before_one_ns_and_at_deadline() {
     assert_eq!(h.get_state()["state"], sw_proto::pyjson::PyValue::from("ATTACHED"));
     advance_to(&h, due);
     assert_eq!(h.get_state()["state"], sw_proto::pyjson::PyValue::from("READY"), "靜置到期不得等下一個 Tick");
+}
+
+#[test]
+fn j24_agent_lease_expiry_before_one_ns_and_at_deadline() {
+    let h = ActorRig::new_with_controlled_clock(SHELL_PROFILE).ready();
+    let reply = h.request(open_req("agent:j24", 2.0, "", false));
+    assert_eq!(reply["ok"], sw_proto::pyjson::PyValue::Bool(true));
+    let id = reply["interactive_id"].as_str().unwrap();
+    // Python 原語意是嚴格大於 timeout；第一個到期時刻為 timeout 後 1 ns。
+    let due = h.clock.mono_ns() + 2_000_000_001;
+    advance_to(&h, due - 1);
+    // status RPC 會 touch lease；以唯讀 session 視圖觀察，不能延長待驗期限。
+    assert_eq!(h.get_state()["interactive_session_id"], sw_proto::pyjson::PyValue::from(id));
+    let before = h.actor_probe().entries("LeaseExpiry").len();
+    advance_to(&h, due);
+    assert!(h.actor_probe().entries("LeaseExpiry").len() > before);
+    assert!(h.get_state()["interactive_session_id"].is_null());
+    assert_eq!(h.request(status_req(id, 80))["error_code"], sw_proto::pyjson::PyValue::from("INTERACTIVE_EXPIRED"));
 }

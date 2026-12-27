@@ -1,7 +1,7 @@
 //! P5-T11：`SessionActor` 執行緒與事件錯誤隔離。
 //!
 //! 每個 session 一條 thread（名稱 `serialwrap-session-<COM>`），以 `Mailbox::recv_next` 取事件、
-//! `catch_unwind(core.on_event(..))` 隔離 panic，效果交 `EffectExecutor` 執行；1 s `Tick`。
+//! `catch_unwind(core.on_event(..))` 隔離 panic，效果交 `EffectExecutor` 執行；僅於工作期限或保底派送 `Tick`。
 //! I/O 效果交給注入的 executor；定時事件與單調時鐘 tick 由 actor 排程。
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -628,7 +628,10 @@ pub fn try_spawn_actor_with_reaper(
             let mut immediate_feedback: std::collections::VecDeque<ControlEvent> =
                 std::collections::VecDeque::new();
             let mut processed = (0u64, 0u64);
-            let mut next_tick = clock.mono_ns().saturating_add(1_000_000_000);
+            core.arm_first_reprobe(clock.mono_ns());
+            let mut next_tick = core.next_tick_deadline(clock.mono_ns());
+            let safety_ns = sw_pal::clock::idle_safety_interval().map(|d| d.as_nanos() as u64);
+            let mut safety_at = safety_ns.map(|d| clock.mono_ns().saturating_add(d));
             let mut panic_type: Option<&'static str> = None;
             let mut panic_count = 0u8;
             // issue 171（L7）：等級只在 actor 啟動時讀一次，RX／Tick 等每筆事件不再讀。啟用時保存上次已記錄的視圖。
@@ -687,6 +690,7 @@ pub fn try_spawn_actor_with_reaper(
                     ) {
                         break;
                     }
+                    next_tick = core.next_tick_deadline(now);
                     continue;
                 }
 
@@ -719,15 +723,18 @@ pub fn try_spawn_actor_with_reaper(
                     ) {
                         break;
                     }
+                    next_tick = core.next_tick_deadline(now);
                     continue;
                 }
-                if now >= next_tick {
+                if next_tick.is_some_and(|at| now >= at) || safety_at.is_some_and(|at| now >= at) {
                     #[cfg(feature = "test-fakes")]
                     sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Actor);
                     #[cfg(feature = "test-fakes")]
-                    let tick_due = next_tick;
-                    while next_tick <= now {
-                        next_tick = next_tick.saturating_add(1_000_000_000);
+                    let tick_due = next_tick.or(safety_at).unwrap_or(now);
+                    if safety_at.is_some_and(|at| now >= at) {
+                        // 同時到期的正常期限先處理，不把真正期限誤報成保底救援。
+                        check_idle_safety(&core, now, next_tick.is_some_and(|at| now >= at));
+                        safety_at = safety_ns.map(|d| now.saturating_add(d));
                     }
                     #[cfg(feature = "test-fakes")]
                     thread_probe.before_other(
@@ -753,16 +760,12 @@ pub fn try_spawn_actor_with_reaper(
                     ) {
                         break;
                     }
+                    next_tick = core.next_tick_deadline(now);
                     continue;
                 }
 
-                let deadline = Some(
-                    timers
-                        .iter()
-                        .map(|(at, _)| *at)
-                        .min()
-                        .map_or(next_tick, |at| at.min(next_tick)),
-                );
+                let deadline = timers.iter().map(|(at, _)| *at)
+                    .chain(next_tick).chain(safety_at).min();
                 let Some(item) =
                     mailbox.recv_next(processed, core.generations().conn_epoch, deadline, &*clock)
                 else {
@@ -856,6 +859,7 @@ pub fn try_spawn_actor_with_reaper(
                     &mut immediate_feedback,
                     &mut log_last,
                 );
+                next_tick = core.next_tick_deadline(now);
                 #[cfg(feature = "test-fakes")]
                 if is_op_finished {
                     thread_probe.after_op_finished();
@@ -919,6 +923,16 @@ pub fn try_spawn_actor_with_reaper(
 }
 
 /// 啟動 actor thread。
+/// 正式保底照常推進；測試把同一項漏喚醒診斷視為失敗。
+pub(crate) fn check_idle_safety(core: &SessionCore, now: u64, deadline_due: bool) {
+    if !deadline_due && core.idle_work_overdue(now) {
+        crate::daemon_log::line(crate::daemon_log::Level::Debug,
+            "閒置保底發現逾期工作（J25）：期限喚醒遺漏");
+        #[cfg(feature = "test-fakes")]
+        panic!("J25：保底不得補救遺漏的工作");
+    }
+}
+
 pub fn spawn_actor(
     core: SessionCore,
     mailbox: Mailbox,

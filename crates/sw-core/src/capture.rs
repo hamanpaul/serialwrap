@@ -239,6 +239,15 @@ impl BackgroundCapture {
         self.status == "active" && self.command_terminal && self.quiet_elapsed(now)
     }
 
+    /// 最小的可結算單調時刻；沿用 quiet_elapsed 的浮點比較，避免四捨五入導致提早或漏掉 1 ns。
+    pub(crate) fn deadline(&self) -> Option<Mono> {
+        if self.status != "active" || !self.command_terminal { return None; }
+        let mut delta = (self.quiet_window_s * 1e9).ceil() as u64;
+        while delta > 0 && (delta - 1) as f64 / 1e9 >= self.quiet_window_s { delta -= 1; }
+        while (delta as f64 / 1e9) < self.quiet_window_s && delta < u64::MAX { delta += 1; }
+        Some(self.last_activity.saturating_add(delta))
+    }
+
     /// 處理 RX 前檢查期限；只有終態快照後才發出的 RX 能先封口已到期 capture。
     pub fn is_due_before_rx(&self, now: Mono, receive_seq: u64) -> bool {
         if self.status != "active" || !self.command_terminal {
