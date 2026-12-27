@@ -134,6 +134,10 @@ pub trait ConsoleTransportFactory: Send + Sync {
     fn bind_tcp_console(&self) -> PalResult<Box<dyn ConsoleListener>> {
         Err(unsupported("bind_tcp_console"))
     }
+    /// SC-40：指定 loopback TCP 埠；既有替身不需實作固定埠。
+    fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn ConsoleListener>> {
+        if port == 0 { self.bind_tcp_console() } else { Err(unsupported("bind_tcp_console_at")) }
+    }
     /// OD-01 選配；2.2 承接。
     fn open_com0com_console(&self, _port: &str) -> PalResult<Box<dyn ConsoleIo>> {
         Err(unsupported("open_com0com_console"))
@@ -142,6 +146,10 @@ pub trait ConsoleTransportFactory: Send + Sync {
     /// Windows 或不可讀時回 `None`。
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
         None
+    }
+    /// X15：只供 RX 的快速查詢；事件監看退回時回未知，避免加快全機掃描。
+    fn rx_held_slave_paths(&self) -> Option<HashSet<String>> {
+        self.held_slave_paths()
     }
     /// 計畫 C1：console 持有者掃描事件開關的累計數字（診斷與測試）；沒有掛開關（CLI、Windows、替身）為 `None`。
     fn scan_gate_stats(&self) -> Option<scan_gate::GateStats> {
@@ -241,6 +249,10 @@ impl ConsoleTransportFactory for GatedConsoleFactory {
         self.inner.bind_tcp_console()
     }
 
+    fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn ConsoleListener>> {
+        self.inner.bind_tcp_console_at(port)
+    }
+
     fn open_com0com_console(&self, port: &str) -> PalResult<Box<dyn ConsoleIo>> {
         self.inner.open_com0com_console(port)
     }
@@ -249,6 +261,10 @@ impl ConsoleTransportFactory for GatedConsoleFactory {
     /// （內層的 `held_slave_paths`）。
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
         self.gate.held_with(&|| self.inner.held_slave_paths())
+    }
+
+    fn rx_held_slave_paths(&self) -> Option<HashSet<String>> {
+        self.gate.held_for_rx(&|| self.inner.held_slave_paths())
     }
 
     fn scan_gate_stats(&self) -> Option<scan_gate::GateStats> {
@@ -303,6 +319,10 @@ impl ConsoleTransportFactory for NativeConsoleFactory {
 
     fn bind_tcp_console(&self) -> PalResult<Box<dyn ConsoleListener>> {
         crate::console_tcp::bind_loopback_console()
+    }
+
+    fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn ConsoleListener>> {
+        crate::console_tcp::bind_loopback_console_at(port)
     }
 
     fn open_com0com_console(&self, port: &str) -> PalResult<Box<dyn ConsoleIo>> {

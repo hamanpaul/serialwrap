@@ -433,3 +433,74 @@ mod compatibility_read_tests {
         assert_eq!(timeout, Some(Duration::from_millis(100)));
     }
 }
+
+#[cfg(test)]
+mod coverage_v053 {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::os::windows::io::IntoRawSocket;
+    use std::time::Duration;
+
+    #[test]
+    fn nonblocking_socket_empty_input_would_block_payload_eof_and_drop_are_observed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer =
+            TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(120))
+                .unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut client = SocketStream {
+            socket: socket.into_raw_socket() as SOCKET,
+            timeout: SockTimeout::NonBlocking,
+        };
+        assert_eq!(client.recv(&mut []).unwrap(), 0);
+        let mut buffer = [0; 4];
+        let error = client.recv(&mut buffer).unwrap_err();
+        assert_eq!(error.kind, PalErrorKind::WouldBlock);
+        assert_eq!(error.winerror, Some(10035));
+        client.send_all(&[]).unwrap();
+        client.send_all(b"send").unwrap();
+        peer.read_exact(&mut buffer).unwrap();
+        assert_eq!(&buffer, b"send");
+        peer.write_all(b"recv").unwrap();
+        client.timeout = SockTimeout::Blocking(Duration::from_secs(120));
+        let mut count = 0;
+        while count < buffer.len() {
+            let read = client.recv(&mut buffer[count..]).unwrap();
+            assert!(read > 0, "完整資料前不得提早 EOF");
+            count += read;
+        }
+        assert_eq!(&buffer, b"recv");
+        peer.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(client.recv(&mut buffer).unwrap(), 0);
+        drop(client);
+        assert_eq!(peer.read(&mut buffer).unwrap(), 0, "Drop 必須關閉 socket");
+    }
+
+    #[test]
+    fn unsupported_endpoint_and_io_error_mappings_preserve_fields() {
+        let error = NativeRpcConnector
+            .connect(
+                &EndpointSpec::Unix("unused.sock".into()),
+                SockTimeout::NonBlocking,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, PalErrorKind::Unsupported);
+        assert_eq!(error.py_message, "AF_UNIX is unavailable");
+        let error = map_std_io_error(std::io::Error::from_raw_os_error(10061));
+        assert_eq!(error.kind, PalErrorKind::ConnectionRefused);
+        assert_eq!(error.os_code, Some(10061));
+        assert_eq!(error.winerror, Some(10061));
+        let error = map_std_io_error(std::io::Error::other("本測試的自訂錯誤"));
+        assert_eq!(error.kind, PalErrorKind::Io);
+        assert_eq!(error.py_message, "本測試的自訂錯誤");
+        assert_eq!(error.winerror, None);
+        let now = Instant::now();
+        assert_eq!(poll_timeout_ms(Some(now), now), 0);
+        assert_eq!(poll_timeout_ms(None, now), -1);
+    }
+}

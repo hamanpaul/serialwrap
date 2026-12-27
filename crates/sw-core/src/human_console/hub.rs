@@ -7,9 +7,10 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
+use std::num::NonZeroU64;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -40,6 +41,8 @@ pub use crate::mailbox::DataSender;
 const SERIAL_READ_CHUNK: usize = 8192;
 /// `HubStatus.warnings` 保留筆數。
 const HUB_WARNINGS_MAX: usize = 256;
+/// X14：處理 RX 後的尾端合併視窗；空閒時不安排此期限。
+const RX_WINDOW: Duration = Duration::from_millis(50);
 /// `mux.wait` 錯誤後的退避（`uart_io.py:1386-1390`，parity-amendments #37）。
 const MUX_ERROR_BACKOFF: Duration = Duration::from_millis(20);
 
@@ -55,10 +58,8 @@ pub enum HubCmd {
     },
     /// TcpTelnet：bridge 起來時。
     StartListener,
-    /// TcpTelnet：executor 開埠時已綁定的 listener（端點隨 `OpenedBridge` 交給 core）；取代既有 listener。
-    AdoptListener {
-        listener: Box<dyn ConsoleListener>,
-    },
+    /// SC-40：在所屬 hub 安裝 listener。
+    BindListener { bind: Box<dyn FnOnce() -> Option<Box<dyn ConsoleListener>> + Send> },
     /// bridge 停止時（ephemeral port，UIO-12.8-c）。
     StopListener,
     /// 07 D-12。
@@ -74,6 +75,12 @@ pub enum HubCmd {
     /// 測試用：hub 在下一輪頂端（取 `input_epoch` 快照之後、`mux.wait` 之前）停住直到 gate 釋放。
     #[cfg(feature = "test-fakes")]
     TestStall(Arc<StallGate>),
+    /// 測試用：本輪已查 critical、尚未讀 RX 時停住。
+    #[cfg(feature = "test-fakes")]
+    TestBeforeRx(Arc<StallGate>),
+    /// 測試用：在佇列消費中交握，固定並發入列的順序。
+    #[cfg(feature = "test-fakes")]
+    TestRun(Box<dyn FnOnce() + Send>),
 }
 
 /// 測試用：`HubCmd::TestStall` 的閘門。
@@ -84,6 +91,24 @@ pub struct StallGate {
     pub cond: std::sync::Condvar,
     /// hub 已進入停住狀態。
     pub entered: AtomicBool,
+}
+
+#[cfg(feature = "test-fakes")]
+impl StallGate {
+    fn wait(self: &Arc<Self>) {
+        self.entered.store(true, Ordering::Release);
+        let mut released = self.released.lock().unwrap_or_else(|e| e.into_inner());
+        // T3：測試刻意停住 hub；放行之前不計入靜止（放行即改旗標，旗標成立即算忙）。
+        let watched = Arc::clone(self);
+        let _settle = sw_pal::fakes::settle::park(
+            sw_pal::fakes::settle::ParkSpec::new("hub 測試暫停").stall().pending(move || {
+                watched.released.try_lock().map_or(true, |released| *released)
+            }),
+        );
+        while !*released {
+            released = self.cond.wait(released).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// channel 滿時的關閉旁路（07 D-17(4)）。
@@ -104,8 +129,29 @@ pub struct HubCritical {
     pub input_barrier: Option<u64>,
 }
 
+/// RX 入列、控制界線與視窗關閉共用鎖，避免 reader 在關窗交界漏喚醒。
+#[derive(Default)]
+struct RxOrder { produced: u64, batching: bool }
+
 /// hub 對外可讀的狀態。
 pub struct HubStatus {
+    /// X11：未知 holder 或 grace 內保守地立即喚醒。
+    rx_immediate: AtomicBool,
+    rx_order: Mutex<RxOrder>,
+    #[cfg(feature = "test-fakes")]
+    pub c6_rx_batches: AtomicU64,
+    /// X17：單輪實際處理的 RX 塊數上限。
+    #[cfg(feature = "test-fakes")]
+    pub c6_max_rx_batch: AtomicU64,
+    /// C6：正式 reader 向 hub 發出的喚醒次數。
+    #[cfg(feature = "test-fakes")]
+    pub c6_rx_wakes: AtomicU64,
+    /// 測試用：hub 選過的最短等待（ns）；用來核對關窗時沒有把已入列的尾塊排到下一個 200 ms。
+    #[cfg(feature = "test-fakes")]
+    pub c6_min_wait_ns: AtomicU64,
+    /// 不經控制佇列或 mux wake，停在到期關窗判定之前。
+    #[cfg(feature = "test-fakes")]
+    pub c6_rx_wait_gate: Mutex<Option<Arc<StallGate>>>,
     pub endpoint: Mutex<Option<String>>,
     pub listener_up: AtomicBool,
     pub rx_dropped_chunks: AtomicU64,
@@ -163,8 +209,31 @@ impl Default for HubStatus {
 }
 
 impl HubStatus {
+    // 排序鎖的中毒處理由各條 RX／控制路徑共用，避免在執行檔重複展開。
+    #[inline(never)]
+    fn lock_rx_order(&self) -> MutexGuard<'_, RxOrder> {
+        self.rx_order.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 跨輪界線共用一次取鎖與釋鎖；與 reader 的成功入列保持同一排序。
+    #[cold]
+    #[inline(never)]
+    fn rx_boundary(&self) -> u64 { self.lock_rx_order().produced }
+
     pub fn new() -> HubStatus {
         HubStatus {
+            rx_immediate: AtomicBool::new(true),
+            rx_order: Mutex::new(RxOrder::default()),
+            #[cfg(feature = "test-fakes")]
+            c6_rx_batches: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            c6_max_rx_batch: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            c6_rx_wakes: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            c6_min_wait_ns: AtomicU64::new(u64::MAX),
+            #[cfg(feature = "test-fakes")]
+            c6_rx_wait_gate: Mutex::new(None),
             endpoint: Mutex::new(None),
             listener_up: AtomicBool::new(false),
             rx_dropped_chunks: AtomicU64::new(0),
@@ -227,10 +296,59 @@ impl HubStatus {
     }
 }
 
+/// 控制入列時記下已成功入列的 RX 界線；與 RX 共用短臨界區，不等待 hub。
+struct QueuedCmd { cmd: HubCmd, rx_before: u64 }
+#[derive(Clone)]
+pub struct HubCmdSender {
+    tx: Sender<QueuedCmd>,
+    status: Arc<HubStatus>,
+}
+impl HubCmdSender {
+    pub fn try_send(&self, cmd: HubCmd) -> Result<(), TrySendError<HubCmd>> {
+        let rx_before = self.status.lock_rx_order();
+        self.tx.try_send(QueuedCmd { cmd, rx_before: rx_before.produced }).map_err(|e| match e {
+            TrySendError::Full(q) => TrySendError::Full(q.cmd),
+            TrySendError::Disconnected(q) => TrySendError::Disconnected(q.cmd),
+        })
+    }
+    /// 開埠工作（不是 actor）與測試用的阻塞入口；只有佇列滿載才每 1 ms 重試，期間不持排序鎖，讓 hub 能繼續排空。
+    /// hub 已結束時立即回錯誤。
+    pub fn send(&self, mut cmd: HubCmd) -> Result<(), crossbeam_channel::SendError<HubCmd>> {
+        loop {
+            match self.try_send(cmd) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Disconnected(cmd)) => return Err(crossbeam_channel::SendError(cmd)),
+                Err(TrySendError::Full(pending)) => cmd = pending,
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    pub fn is_empty(&self) -> bool { self.tx.is_empty() }
+    #[cfg(feature = "test-fakes")]
+    pub fn len(&self) -> usize { self.tx.len() }
+    /// 單元測試：不啟動 hub 執行緒，直接觀察送進控制佇列的命令。
+    #[cfg(all(test, feature = "test-fakes"))]
+    pub(crate) fn observed(capacity: usize, status: Arc<HubStatus>) -> (Self, HubCmdObserver) {
+        let (tx, rx) = bounded(capacity);
+        (Self { tx, status }, HubCmdObserver(rx))
+    }
+}
+#[cfg(all(test, feature = "test-fakes"))]
+pub(crate) struct HubCmdObserver(Receiver<QueuedCmd>);
+#[cfg(all(test, feature = "test-fakes"))]
+impl HubCmdObserver {
+    pub(crate) fn recv_timeout(&self, wait: Duration) -> Result<HubCmd, crossbeam_channel::RecvTimeoutError> {
+        self.0.recv_timeout(wait).map(|queued| queued.cmd)
+    }
+    pub(crate) fn try_recv(&self) -> Result<HubCmd, crossbeam_channel::TryRecvError> {
+        self.0.try_recv().map(|queued| queued.cmd)
+    }
+}
+
 /// actor 持有的 hub 句柄；所有方法永不阻塞。
 pub struct HubHandle {
     /// bounded(`CONSOLE_HUB_CTRL_QUEUE`)。
-    pub cmd: Sender<HubCmd>,
+    pub cmd: HubCmdSender,
     /// bounded(`CONSOLE_HUB_RX_QUEUE`)。
     pub rx: Sender<Arc<[u8]>>,
     pub critical: Arc<Mutex<HubCritical>>,
@@ -240,6 +358,8 @@ pub struct HubHandle {
     pub input_epoch: Arc<AtomicU64>,
     /// hub thread（`shutdown` 後可 join）。
     pub join: Mutex<Option<JoinHandle<()>>>,
+    /// P12：hub 關閉全部資源並離開後，送端卸除；可供多個等待者觀察。
+    pub closed: Receiver<()>,
 }
 
 impl HubHandle {
@@ -327,11 +447,29 @@ pub struct HubTap {
 
 impl HubTap {
     /// 回 true＝已送進 hub。
+    // 共用 reader 與 actor 的入口，避免各自內嵌整份合併與滿載判定。
+    #[inline(never)]
     pub fn push(&self, bytes: &[u8], warning_sink: &dyn Fn(&str)) -> bool {
-        match self.rx.try_send(Arc::from(bytes)) {
+        // 成功入列與界線發布不可被控制訊息穿插；失敗不消耗序號。
+        let mut order = self.status.lock_rx_order();
+        let sent = self.rx.try_send(Arc::from(bytes));
+        let wake = if sent.is_ok() {
+            order.produced += 1;
+            let wake = self.status.rx_immediate.load(Ordering::Acquire) || !order.batching
+                || self.rx.len() == CONSOLE_HUB_LOOP_QUOTA;
+            order.batching = true;
+            wake
+        } else { false };
+        drop(order);
+        match sent {
             Ok(()) => {
                 self.status.rx_full.store(false, Ordering::Release);
-                self.waker.wake();
+                // 佇列接近 quota 時提早喚醒，避免全速 RX 因合併而額外溢位。
+                if wake {
+                    #[cfg(feature = "test-fakes")]
+                    self.status.c6_rx_wakes.fetch_add(1, Ordering::Relaxed);
+                    self.waker.wake();
+                }
                 true
             }
             Err(TrySendError::Full(_)) => {
@@ -379,11 +517,25 @@ pub fn spawn_hub_with(
     clock: Arc<dyn Clock>,
     input_epoch: Arc<AtomicU64>,
 ) -> sw_pal::traits::PalResult<HubHandle> {
+    spawn_hub_with_generation(com, factory, control, data, clock, input_epoch, 0)
+}
+
+/// 新 hub 沿用 actor 的既有 close-all 計數，僅用於拒絕在途的舊連線登記事件；RX 通道完全獨立。
+pub(crate) fn spawn_hub_with_generation(
+    com: String,
+    factory: Arc<dyn ConsoleTransportFactory>,
+    control: ControlSender,
+    data: DataSender,
+    clock: Arc<dyn Clock>,
+    input_epoch: Arc<AtomicU64>,
+    close_generation: u64,
+) -> sw_pal::traits::PalResult<HubHandle> {
     let mux = factory.new_mux()?;
     let waker = mux.waker();
-    let (cmd_tx, cmd_rx) = bounded::<HubCmd>(CONSOLE_HUB_CTRL_QUEUE);
+    let (closed_tx, closed) = bounded::<()>(0);
+    let (cmd_tx, cmd_rx) = bounded::<QueuedCmd>(CONSOLE_HUB_CTRL_QUEUE);
     let (rx_tx, rx_rx) = bounded::<Arc<[u8]>>(CONSOLE_HUB_RX_QUEUE);
-    let critical = Arc::new(Mutex::new(HubCritical::default()));
+    let critical = Arc::new(Mutex::new(HubCritical { close_generation, ..HubCritical::default() }));
     let status = Arc::new(HubStatus::new());
     let _ = status.com.set(com.clone());
     let now = clock.mono_ns();
@@ -409,13 +561,21 @@ pub fn spawn_hub_with(
         pending: VecDeque::new(),
         pending_full_warned: false,
         next_scan: now.saturating_add(secs_ns(HUMAN_PEER_GRACE_S)),
+        next_holder_check: now,
+        rx_deadline: None,
+        deferred_cmd: None,
+        continue_rx: false,
+        rx_holders: None,
+        rx_consumed: 0,
         stream_lifetime: 1 << 40,
-        close_gen: 0,
+        close_gen: close_generation,
         keep_unadopted: HashMap::new(),
         id_seq: 0,
         id_hash: RandomState::new(),
         #[cfg(feature = "test-fakes")]
         stall_next: None,
+        #[cfg(feature = "test-fakes")]
+        stall_before_rx: None,
         #[cfg(feature = "test-fakes")]
         settle_waker: Arc::clone(&waker),
     };
@@ -430,17 +590,19 @@ pub fn spawn_hub_with(
         .spawn(move || {
             #[cfg(feature = "test-fakes")]
             let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
-            hub.run()
+            hub.run();
+            drop(closed_tx);
         })
-        .expect("建立 ConsoleHub thread");
+        .map_err(|error| sw_pal::traits::PalError::plain(sw_pal::traits::PalErrorKind::Io, &format!("建立 ConsoleHub thread：{error}")))?;
     Ok(HubHandle {
-        cmd: cmd_tx,
+        cmd: HubCmdSender { tx: cmd_tx, status: Arc::clone(&status) },
         rx: rx_tx,
         critical,
         waker,
         status,
         input_epoch,
         join: Mutex::new(Some(join)),
+        closed,
     })
 }
 
@@ -449,6 +611,8 @@ fn secs_ns(s: f64) -> u64 {
 }
 
 struct HubClient {
+    /// 只接收此成功入列序號之後的 RX；跨輪仍保留 accept／清空時的歸屬。
+    rx_after: u64,
     cid: String,
     lifetime: u64,
     kind: ConsoleTransportKind,
@@ -471,7 +635,7 @@ struct Hub {
     clock: Arc<dyn Clock>,
     control: ControlSender,
     data: DataSender,
-    cmd_rx: Receiver<HubCmd>,
+    cmd_rx: Receiver<QueuedCmd>,
     rx_rx: Receiver<Arc<[u8]>>,
     critical: Arc<Mutex<HubCritical>>,
     status: Arc<HubStatus>,
@@ -491,6 +655,13 @@ struct Hub {
     pending: VecDeque<Pending>,
     pending_full_warned: bool,
     next_scan: Mono,
+    next_holder_check: Mono,
+    // 視窗期限至少為 50 ms；非零表示讓無期限狀態不另占一個 Mono 欄位。
+    rx_deadline: Option<NonZeroU64>,
+    deferred_cmd: Option<QueuedCmd>,
+    continue_rx: bool,
+    rx_holders: Option<HashSet<String>>,
+    rx_consumed: u64,
     stream_lifetime: u64,
     /// 已處理的 close-all 次數（`ConsoleConnected.close_gen`；sol 補審 High #2）。
     close_gen: u64,
@@ -502,6 +673,8 @@ struct Hub {
     id_hash: RandomState,
     #[cfg(feature = "test-fakes")]
     stall_next: Option<Arc<StallGate>>,
+    #[cfg(feature = "test-fakes")]
+    stall_before_rx: Option<Arc<StallGate>>,
     /// 測試決定性（二）：觀察者「戳」停放中的 hub（假時鐘已越過 peer scan 期限時）。
     #[cfg(feature = "test-fakes")]
     settle_waker: Arc<dyn IoWaker>,
@@ -518,21 +691,11 @@ impl Hub {
             let epoch_snapshot = self.input_epoch.load(Ordering::Acquire);
             #[cfg(feature = "test-fakes")]
             if let Some(gate) = self.stall_next.take() {
-                gate.entered.store(true, Ordering::Release);
-                let mut released = gate.released.lock().unwrap_or_else(|e| e.into_inner());
-                // T3：測試刻意停住 hub；放行之前不計入靜止（放行即改旗標，旗標成立即算忙）。
-                let watched = Arc::clone(&gate);
-                let _settle = sw_pal::fakes::settle::park(
-                    sw_pal::fakes::settle::ParkSpec::new("hub 測試暫停").stall().pending(move || {
-                        watched.released.try_lock().map_or(true, |released| *released)
-                    }),
-                );
-                while !*released {
-                    released = gate.cond.wait(released).unwrap_or_else(|e| e.into_inner());
-                }
+                gate.wait();
             }
             // (b)
             let now = self.clock.mono_ns();
+            let to_rx = self.rx_wait(now);
             let to_scan = Duration::from_nanos(self.next_scan.saturating_sub(now));
             let idle = if self.pending.is_empty() {
                 Duration::from_millis(200)
@@ -545,24 +708,13 @@ impl Hub {
                 // 測試決定性（二）：10 ms 重試睡眠也是停放點（喚醒條件同 mux 等待）。
                 #[cfg(feature = "test-fakes")]
                 let settle_park = sw_pal::fakes::settle::park(self.settle_spec("hub pending 滿載重試"));
-                std::thread::sleep(to_scan.min(Duration::from_millis(10)));
+                std::thread::sleep(to_scan.min(to_rx).min(Duration::from_millis(10)));
                 #[cfg(feature = "test-fakes")]
                 drop(settle_park);
                 if self.process_critical() {
                     break;
                 }
-                for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
-                    match self.cmd_rx.try_recv() {
-                        Ok(cmd) => self.process_cmd(cmd),
-                        Err(_) => break,
-                    }
-                }
-                for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
-                    match self.rx_rx.try_recv() {
-                        Ok(chunk) => self.fanout(&chunk),
-                        Err(_) => break,
-                    }
-                }
+                self.process_queues();
                 self.maybe_scan();
                 self.flush_pending();
                 self.flush_rings();
@@ -573,7 +725,13 @@ impl Hub {
             // 測試決定性（二）：mux 等待點（替身）會停放；另附 hub 自己的喚醒條件：cmd／rx 佇列非空、假時鐘到 peer scan。
             #[cfg(feature = "test-fakes")]
             let settle_hint = sw_pal::fakes::settle::hint(self.settle_spec("hub 附加條件"));
-            let waited = self.mux.wait(to_scan.min(idle));
+            // close-all 後已無目的地時沿用等待步調，不為剩餘 RX 連續空轉。
+            let timeout = if self.deferred_cmd.is_some() || !self.cmd_rx.is_empty() || self.continue_rx {
+                Duration::ZERO
+            } else { to_scan.min(idle).min(to_rx) };
+            #[cfg(feature = "test-fakes")]
+            self.status.c6_min_wait_ns.fetch_min(timeout.as_nanos() as u64, Ordering::AcqRel);
+            let waited = self.mux.wait(timeout);
             #[cfg(feature = "test-fakes")]
             drop(settle_hint);
             let events = match waited {
@@ -591,19 +749,8 @@ impl Hub {
             if self.process_critical() {
                 break;
             }
-            // (d) cmd 與 rx 各最多 quota 筆
-            for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
-                match self.cmd_rx.try_recv() {
-                    Ok(cmd) => self.process_cmd(cmd),
-                    Err(_) => break,
-                }
-            }
-            for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
-                match self.rx_rx.try_recv() {
-                    Ok(chunk) => self.fanout(&chunk),
-                    Err(_) => break,
-                }
-            }
+            // (d) 依控制入列的 RX 界線處理兩條有界佇列。
+            self.process_queues();
             // (e) mux 事件
             for ev in events {
                 self.process_mux_event(ev, epoch_snapshot);
@@ -617,12 +764,106 @@ impl Hub {
             self.publish();
             self.status.loops.fetch_add(1, Ordering::AcqRel);
         }
-        self.close_everything();
+        self.close_everything(false);
         if let Some(id) = self.listener.take() {
             let _ = self.mux.remove(id);
         }
         self.status.listener_up.store(false, Ordering::Release);
         self.status.exited.store(true, Ordering::Release);
+    }
+
+    /// 關窗與 reader 入列共用 rx_order：先入列者由到期輪處理，後入列者自己喚醒。
+    #[inline(never)]
+    fn rx_wait(&mut self, now: Mono) -> Duration {
+        if self.rx_deadline.is_some_and(|at| now >= at.get()) {
+            #[cfg(feature = "test-fakes")]
+            {
+                let gate = self.status.c6_rx_wait_gate.lock().unwrap().take();
+                if let Some(gate) = gate { gate.wait(); }
+            }
+            let mut order = self.status.lock_rx_order();
+            if self.rx_rx.is_empty() {
+                self.rx_deadline = None;
+                order.batching = false;
+            }
+        }
+        self.rx_deadline.map_or(Duration::MAX, |at| Duration::from_nanos(at.get().saturating_sub(now)))
+    }
+
+    // 兩種等待分支共用排空流程，避免 release daemon 重複展開整段配額處理。
+    #[inline(never)]
+    fn process_queues(&mut self) {
+        let before = self.rx_consumed;
+        let mut rx_left = CONSOLE_HUB_LOOP_QUOTA;
+        for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
+            let Some(queued) = self.deferred_cmd.take().or_else(|| self.cmd_rx.try_recv().ok()) else { break; };
+            // 前後共用配額；界線未到時保留隊首控制，先讓可寫 ring 排空。
+            while self.rx_consumed < queued.rx_before && rx_left > 0 {
+                let Ok(chunk) = self.rx_rx.try_recv() else { break; };
+                self.consume_rx(&chunk);
+                rx_left -= 1;
+            }
+            if self.rx_consumed < queued.rx_before {
+                self.deferred_cmd = Some(queued);
+                break;
+            }
+            self.process_cmd(queued.cmd);
+        }
+        #[cfg(feature = "test-fakes")]
+        if let Some(gate) = self.stall_before_rx.take() {
+            gate.entered.store(true, Ordering::Release);
+            let watched = gate.clone();
+            let _settle = sw_pal::fakes::settle::park(
+                sw_pal::fakes::settle::ParkSpec::new("hub 已查 critical、未取 RX").stall()
+                    .pending(move || watched.released.try_lock().map_or(true, |v| *v)),
+            );
+            let mut released = gate.released.lock().unwrap();
+            while !*released { released = gate.cond.wait(released).unwrap(); }
+        }
+        while rx_left > 0 && self.deferred_cmd.is_none() {
+            let next = {
+                let _order = self.status.lock_rx_order();
+                if !self.cmd_rx.is_empty() { break; }
+                self.rx_rx.try_recv()
+            };
+            match next {
+                Ok(chunk) => { self.consume_rx(&chunk); rx_left -= 1; }
+                Err(_) => break,
+            }
+        }
+        self.continue_rx = rx_left == 0 && !self.rx_rx.is_empty() && !self.clients.is_empty();
+        if self.rx_consumed != before {
+            self.rx_deadline = NonZeroU64::new(self.clock.mono_ns().saturating_add(RX_WINDOW.as_nanos() as u64));
+            #[cfg(feature = "test-fakes")]
+            {
+                self.status.c6_rx_batches.fetch_add(1, Ordering::Relaxed);
+                self.status.c6_max_rx_batch.fetch_max(self.rx_consumed - before, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn consume_rx(&mut self, chunk: &[u8]) {
+        self.refresh_rx_holders(self.clock.mono_ns());
+        self.rx_consumed += 1;
+        self.fanout(chunk);
+    }
+
+    fn refresh_rx_holders(&mut self, now: Mono) {
+        if self.clients.is_empty() {
+            // 沒有目的地時直接合併，不建立臨時 holder 集合。
+            self.status.rx_immediate.store(false, Ordering::Release);
+            return;
+        }
+        if now >= self.next_holder_check {
+            self.rx_holders = self.factory.rx_held_slave_paths();
+            self.next_holder_check = now.saturating_add(RX_WINDOW.as_nanos() as u64);
+        }
+        let immediate = self.rx_holders.as_ref().is_none_or(|held| {
+            self.clients.values().any(|c| c.kind != ConsoleTransportKind::Pty
+                || now.saturating_sub(c.attached_at) < secs_ns(STALE_CONSOLE_GRACE_S)
+                || c.pty_path.as_ref().is_none_or(|p| held.contains(p)))
+        });
+        self.status.rx_immediate.store(immediate, Ordering::Release);
     }
 
     fn take_critical_shutdown(&self) -> bool {
@@ -641,9 +882,11 @@ impl Hub {
         let (data, control) = (self.data.clone(), self.control.clone());
         let front = self.pending.front().map(|front| matches!(front, Pending::Data(_)));
         let critical = Arc::clone(&self.critical);
+        let status = Arc::clone(&self.status);
         let waker = Arc::clone(&self.settle_waker);
+        let continue_queues = self.deferred_cmd.is_some() || self.continue_rx;
         sw_pal::fakes::settle::ParkSpec::new(what)
-            .wake_at(self.next_scan)
+            .wake_at(self.next_scan.min(self.rx_deadline.map_or(u64::MAX, NonZeroU64::get)))
             .pending(move || {
                 let flushable = match front {
                     Some(true) => !data.is_full(),
@@ -658,7 +901,8 @@ impl Hub {
                         || c.shutdown
                         || c.input_barrier.is_some()
                 });
-                !cmd.is_empty() || !rx.is_empty() || flushable || critical
+                continue_queues || !cmd.is_empty() || (!rx.is_empty() && (status.rx_immediate.load(Ordering::Acquire)
+                    || rx.len() >= CONSOLE_HUB_LOOP_QUOTA)) || flushable || critical
             })
             .poke(move || waker.wake())
     }
@@ -684,7 +928,7 @@ impl Hub {
                 Some(keep) => self.close_everything_except(keep, taken.close_generation),
                 None => {
                     self.keep_unadopted.clear();
-                    self.close_everything();
+                    self.close_everything(false);
                 }
             }
         }
@@ -758,10 +1002,10 @@ impl Hub {
         dropped
     }
 
-    fn close_everything(&mut self) {
+    fn close_everything(&mut self, notify: bool) {
         let ids: Vec<MuxId> = self.clients.keys().copied().collect();
         for id in ids {
-            self.remove_client(id, false);
+            self.remove_client(id, notify);
         }
     }
 
@@ -842,6 +1086,7 @@ impl Hub {
     }
 
     fn process_cmd(&mut self, cmd: HubCmd) {
+        self.status.rx_immediate.store(true, Ordering::Release);
         // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一筆之後、處理之前。
         #[cfg(feature = "test-fakes")]
         sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Hub);
@@ -902,18 +1147,15 @@ impl Hub {
                         ring: OutRing::new(CONSOLE_OUT_RING_BYTES),
                         telnet: None,
                         attached_at: now,
+                        rx_after: 0,
                         pty_path: Some(slave_path),
                         _keepalive: Some(slave_keepalive),
                     },
                 );
             }
             HubCmd::StartListener => self.start_listener(),
-            HubCmd::AdoptListener { listener } => {
-                if let Some(id) = self.listener.take() {
-                    let _ = self.mux.remove(id);
-                }
-                self.parked_listener = None;
-                self.install_listener(listener);
+            HubCmd::BindListener { bind } => {
+                if let Some(listener) = bind() { self.install_listener(listener); }
             }
             HubCmd::StopListener => {
                 if let Some(id) = self.listener.take() {
@@ -921,6 +1163,7 @@ impl Hub {
                 }
                 self.parked_listener = None;
                 self.status.listener_up.store(false, Ordering::Release);
+                *self.status.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             HubCmd::OpenCom0com { port, .. }
                 if self
@@ -967,6 +1210,7 @@ impl Hub {
                                 ring: OutRing::new(CONSOLE_OUT_RING_BYTES),
                                 telnet: None,
                                 attached_at: now,
+                                rx_after: 0,
                                 pty_path: None,
                                 _keepalive: None,
                             },
@@ -1006,6 +1250,10 @@ impl Hub {
             }
             #[cfg(feature = "test-fakes")]
             HubCmd::TestStall(gate) => self.stall_next = Some(gate),
+            #[cfg(feature = "test-fakes")]
+            HubCmd::TestBeforeRx(gate) => self.stall_before_rx = Some(gate),
+            #[cfg(feature = "test-fakes")]
+            HubCmd::TestRun(run) => run(),
         }
     }
 
@@ -1104,6 +1352,7 @@ impl Hub {
                 ring,
                 telnet: Some(TelnetFilter::new()),
                 attached_at: now,
+                rx_after: self.status.rx_boundary(),
                 pty_path: None,
                 _keepalive: None,
             };
@@ -1135,7 +1384,9 @@ impl Hub {
         let ids: Vec<MuxId> = self.clients.keys().copied().collect();
         let mut escaped: Option<Vec<u8>> = None;
         for id in ids {
-            let telnet = self.clients.get(&id).is_some_and(|c| c.telnet.is_some());
+            let Some(client) = self.clients.get(&id) else { continue; };
+            if self.rx_consumed <= client.rx_after { continue; }
+            let telnet = client.telnet.is_some();
             let item = if telnet {
                 let bytes = escaped
                     .get_or_insert_with(|| escape_iac(chunk).into_owned())
@@ -1273,7 +1524,10 @@ impl Hub {
         while self.next_scan <= now {
             self.next_scan = self.next_scan.saturating_add(secs_ns(HUMAN_PEER_GRACE_S));
         }
+        // 合併期限撞上 scan 時，先給既有可寫端一次送出機會，避免尾段在 ring 中被清掉。
+        self.flush_rings();
         let held: Option<HashSet<String>> = self.factory.held_slave_paths();
+        let rx_before = self.status.rx_boundary();
         // D-05：無外部 holder 且已過 grace 的 PTY console 清空 Display（Control 保留）。
         if let Some(h) = held.as_ref() {
             for client in self.clients.values_mut() {
@@ -1284,7 +1538,12 @@ impl Hub {
                 if !held_now
                     && now.saturating_sub(client.attached_at) >= secs_ns(STALE_CONSOLE_GRACE_S)
                 {
-                    client.ring.clear_display();
+                    // flush 後仍受阻的端點：清空範圍也涵蓋尚未 fan-out 的 RX。
+                    // 可寫端已排空，不越過配額強制處理，下一輪仍有送出舊 RX 的機會。
+                    if !client.ring.is_empty() {
+                        client.rx_after = rx_before;
+                        client.ring.clear_display();
+                    }
                 }
             }
         }

@@ -11,7 +11,7 @@ use sw_core::human_console::out_ring::OutItem;
 use sw_core::human_console::{ConsoleTransportKind, ScanSource};
 use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_pal::fakes::console::FakeIo;
-use sw_pal::ConsoleKind;
+use sw_pal::{Clock, ConsoleKind};
 use sw_proto::constants::{telnet::TELNET_GREETING, CONSOLE_HUB_RX_QUEUE, CONSOLE_OUT_RING_BYTES};
 
 const IAC: u8 = 0xFF;
@@ -639,4 +639,342 @@ fn console_connected_carries_processed_close_gen() {
         })
         .collect();
     assert_eq!(gens, vec![0, 1]);
+}
+
+#[test]
+fn c6_x11_no_holder_batches_and_holder_transition_preserves_order() {
+    let t = HubHarness::pty("COM0");
+    let c = t.adopt_pty_with(FakeIo::unbounded());
+    t.fake.set_held(Some(Default::default()));
+    t.settle();
+    t.advance(Duration::from_secs(4)); // 超過既有 grace；Display 清空時點不改。
+    t.settle();
+    let before = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"first")); c6_wait(&t);
+    assert_eq!(c.written(), b"first", "X14 取代 X11：前緣立即交付");
+    assert!(t.reader_push(b"last"));
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before + 1, "X14：前緣喚醒一次，視窗內後續塊合併");
+    // 不靠後續 RX：50 ms 的期限本身足以送出最後一段。
+    t.clock.advance_now(Duration::from_millis(50));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    assert_eq!(c.written(), b"firstlast");
+    assert!(t.reader_push(b"opening"));
+    t.fake.set_held(Some(["/fake/pts/0".to_string()].into_iter().collect()));
+    t.clock.advance_now(Duration::from_millis(50));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    assert_eq!(c.written(), b"firstlastopening", "X11：剛開啟的 holder 在期限內收到累積內容");
+    // 掃描未知保守視為有人；下一個 50 ms 內切回逐塊。
+    t.fake.set_held(None);
+    t.clock.advance_now(Duration::from_millis(50));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    let before = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"open"));
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before + 1);
+    t.settle(); assert_eq!(c.written(), b"firstlastopeningopen");
+    t.fake.set_held(Some(["/fake/pts/0".to_string()].into_iter().collect()));
+    t.clock.advance_now(Duration::from_millis(50));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    let before = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"held"));
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before + 1, "X11：已知 holder 逐塊喚醒");
+    t.settle(); assert_eq!(c.written(), b"firstlastopeningopenheld");
+}
+
+#[test]
+fn c6_x11_grace_control_and_close_keep_existing_rules() {
+    let t = HubHarness::pty("COM0");
+    t.fake.set_held(Some(Default::default()));
+    let c = t.adopt_pty_with(FakeIo::unbounded()); t.settle();
+    let before = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"grace"));
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), before + 1, "X11：grace 內立即喚醒");
+    t.settle(); t.advance(Duration::from_secs(4)); t.settle();
+    assert!(t.reader_push(b"pending"));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    t.hub.out(c.client_id(), OutItem::Control(b"control".to_vec()));
+    t.settle();
+    assert_eq!(c.written(), b"gracependingcontrol", "X11：控制訊息前送完累積 RX");
+    // 固定 close-all 先於下一輪消費 RX，避免排程較快時先交付 discard。
+    t.stall();
+    assert!(t.reader_push(b"discard")); t.hub.close_all(); t.unstall(); t.settle();
+    assert_eq!(c.written(), b"gracependingcontrol", "X11：close-all 依既有規則丟棄");
+}
+
+#[test]
+fn c6_x11_adopt_does_not_replay_accumulated_rx_to_new_client() {
+    let t = HubHarness::pty("COM0");
+    let old = t.adopt_pty_with(FakeIo::unbounded());
+    t.fake.set_held(Some(Default::default())); t.settle();
+    t.advance(Duration::from_secs(4)); t.settle();
+    assert!(t.reader_push(b"before-adopt"));
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+    let new = t.adopt_pty_with(FakeIo::unbounded()); t.settle();
+    assert_eq!(old.written(), b"before-adopt");
+    assert!(new.written().is_empty(), "X11：新 client 不重複回放先前 RX");
+}
+
+#[test]
+fn c6_x11_scan_deadline_flushes_writable_tail_and_discards_blocked_display() {
+    let t = HubHarness::pty("COM0");
+    let fast = t.adopt_pty_with(FakeIo::unbounded());
+    let slow = t.adopt_pty_with(FakeIo::stalled());
+    t.fake.set_held(Some(Default::default())); t.settle();
+    t.advance(Duration::from_millis(5950)); t.settle();
+    t.stall();
+    assert!(t.reader_push(b"tail"));
+    t.clock.advance_now(Duration::from_millis(50));
+    t.unstall(); t.settle();
+    assert_eq!(fast.written(), b"tail", "scan 不得清掉可寫 PTY 的最後一段");
+    assert!(slow.written().is_empty());
+    assert_eq!(t.ring_display_bytes(&slow.client_id()), 0, "寫不進的 Display 仍照既有規則清空");
+}
+
+#[test]
+fn c6_x11_control_and_rx_keep_both_enqueue_orders() {
+    for rx_first in [true, false] {
+        let t = HubHarness::pty("COM0");
+        let c = t.adopt_pty_with(FakeIo::unbounded());
+        t.fake.set_held(Some(Default::default())); t.settle();
+        t.advance(Duration::from_secs(4)); t.settle(); t.stall();
+        if rx_first { assert!(t.reader_push(b"R")); }
+        t.hub.out(c.client_id(), OutItem::Control(b"C".to_vec()));
+        if !rx_first { assert!(t.reader_push(b"R")); }
+        t.unstall(); t.settle();
+        assert_eq!(c.written(), if rx_first { b"RC" } else { b"CR" }, "依成功入列順序交付");
+    }
+}
+
+#[test]
+fn c6_x11_adopt_then_rx_delivers_to_new_client() {
+    let t = HubHarness::pty("COM0");
+    let old = t.adopt_pty_with(FakeIo::unbounded());
+    t.fake.set_held(Some(Default::default())); t.settle();
+    t.advance(Duration::from_secs(4)); t.settle(); t.stall();
+    let new = t.adopt_pty_with(FakeIo::unbounded());
+    assert!(t.reader_push(b"after-adopt"));
+    t.unstall(); t.settle();
+    assert_eq!(old.written(), b"after-adopt");
+    assert_eq!(new.written(), b"after-adopt", "Adopt 之後的 RX 屬於新 client");
+}
+
+
+// X14～X17：假時鐘只推進產品期限，靜止交握不替 hub 主動發 wake。
+fn c6_wait(t: &HubHarness) {
+    t.clock.settle_tracker().wait_settled(&|| t.clock.mono_ns(), Duration::from_secs(30)).unwrap();
+}
+
+#[test]
+fn c6_x14_idle_has_no_rx_deadline_or_holder_queries() {
+    let t = HubHarness::pty("COM0");
+    c6_wait(&t);
+    let loops = t.loops();
+    let scans = t.fake.held_calls();
+    let started = Instant::now();
+    for _ in 0..200 {
+        t.clock.advance_now(Duration::from_millis(50));
+        c6_wait(&t);
+    }
+    // 只有原有每 3 秒 peer scan；替身不以假時鐘推進既有 200 ms OS 等待。
+    // 200 ms 的 OS 閒置等待走實時：主機忙碌使本迴圈拖長時，每 200 ms 實時容許多醒一次；50 ms 期限造成的則是 200 次。
+    // 另加一次：計時開始前就已在等的那一輪。
+    let real_idle_wakes = (started.elapsed().as_millis() / 200) as u64 + 1;
+    assert!(t.loops() - loops <= 3 + real_idle_wakes, "X14：沒有 RX 仍因 50 ms 期限醒來：{}", t.loops() - loops);
+    assert_eq!(t.fake.held_calls() - scans, 3, "X15：僅保留既有 peer scan");
+}
+
+#[test]
+fn c6_x14_leading_edge_trailing_edge_and_close_enqueue_orders() {
+    for enqueue_before_close in [true, false] {
+        let t = HubHarness::pty("COM0");
+        let c = t.adopt_pty_with(FakeIo::unbounded());
+        t.fake.set_held(Some(Default::default()));
+        t.settle(); t.advance(Duration::from_secs(4)); t.settle();
+        let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+        assert!(t.reader_push(b"first")); c6_wait(&t);
+        assert_eq!(c.written(), b"first", "X14：閒置後第一塊立即處理");
+        assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1);
+        for _ in 0..49 {
+            t.clock.advance_now(Duration::from_millis(1));
+            assert!(t.reader_push(b"x")); c6_wait(&t);
+        }
+        assert_eq!(c.written(), b"first", "X14：視窗內不逐塊喚醒");
+        assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1);
+        t.clock.advance_now(Duration::from_millis(1)); c6_wait(&t);
+        let expected = [b"first".as_slice(), &[b'x'; 49]].concat();
+        assert_eq!(c.written(), expected, "X14：最後一塊不靠後續 RX 也會交付");
+        // 不經控制入口的交握固定 reader 先於 hub 關窗；靜默入列不得額外 wake。
+        t.stall_before_rx_close();
+        t.clock.advance_now(Duration::from_millis(50)); c6_wait(&t);
+        t.assert_stalled();
+        if enqueue_before_close {
+            let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+            assert!(t.reader_push(b"tail"));
+            assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes,
+                "V053-8cb89bb-3：關窗前入列必須靜默，不能以額外 wake 掩蓋漏喚醒");
+            t.status().c6_min_wait_ns.store(u64::MAX, Ordering::Release);
+            t.unstall(); c6_wait(&t);
+            assert_eq!(t.status().c6_min_wait_ns.load(Ordering::Acquire), 0,
+                "V053-d22d3dc-2：視窗已到期且佇列非空時必須立即處理，不得排到下一個閒置等待");
+        } else {
+            // wait_settled 確認 hub 已判斷到期且佇列空，再讓 reader 入列。
+            t.unstall(); c6_wait(&t);
+            let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+            assert!(t.reader_push(b"tail")); c6_wait(&t);
+            assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1);
+        }
+        assert_eq!(c.written(), [expected.as_slice(), b"tail"].concat(), "X14：兩種關窗交錯都不漏尾段");
+    }
+}
+
+#[test]
+fn c6_x15_no_rx_does_not_query_and_open_holder_sees_tail_within_window() {
+    let t = HubHarness::pty("COM0");
+    let c = t.adopt_pty_with(FakeIo::unbounded());
+    t.fake.set_held(Some(Default::default()));
+    t.settle(); t.advance(Duration::from_secs(4)); t.settle();
+    let scans = t.fake.held_calls();
+    for _ in 0..19 {
+        t.clock.advance_now(Duration::from_millis(50)); c6_wait(&t);
+    }
+    assert_eq!(t.fake.held_calls(), scans, "X15：沒有 RX 不做快速 holder 查詢");
+    assert!(t.reader_push(b"lead")); c6_wait(&t);
+    let scans = t.fake.held_calls();
+    t.fake.set_held(Some(["/fake/pts/0".to_string()].into_iter().collect()));
+    for _ in 0..49 {
+        t.clock.advance_now(Duration::from_millis(1));
+        assert!(t.reader_push(b"x")); c6_wait(&t);
+    }
+    assert_eq!(t.fake.held_calls(), scans, "X15：50 ms 內最多一次查詢");
+    t.clock.advance_now(Duration::from_millis(1)); c6_wait(&t);
+    assert_eq!(c.written(), [b"lead".as_slice(), &[b'x'; 49]].concat());
+    let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"open")); c6_wait(&t);
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1);
+    assert!(c.written().ends_with(b"open"));
+}
+
+#[test]
+fn c6_x17_telnet_129_iac_chunks_and_controls_share_quota_and_fifo() {
+    let t = HubHarness::tcp("COM0");
+    t.hub.cmd.try_send(HubCmd::StartListener).unwrap(); t.settle();
+    let c = t.fake.connect(); t.settle();
+    let cid = connected_cid(&t);
+    let mut expected = TELNET_GREETING.to_vec();
+    for round in 0..3u8 {
+        let batches = t.status().c6_rx_batches.load(Ordering::Relaxed);
+        t.stall();
+        for _ in 0..129 {
+            assert!(t.reader_push(&[0xff; 4096]));
+            expected.extend_from_slice(&[0xff; 8192]);
+        }
+        for marker in [vec![b'A', round], vec![b'B', round]] {
+            t.hub.out(cid.clone(), OutItem::Control(marker.clone()));
+            expected.extend(marker);
+        }
+        // 控制之後也有 RX：前後共用 64 塊，而非各算一份 quota。
+        assert!(t.reader_push(b"after")); expected.extend_from_slice(b"after");
+        t.hub.out(cid.clone(), OutItem::Control(b"end".to_vec())); expected.extend_from_slice(b"end");
+        t.unstall(); t.settle();
+        assert_eq!(t.status().c6_rx_batches.load(Ordering::Relaxed) - batches, 3, "X17：130 塊共用每輪 64 塊配額");
+        assert!(t.status().c6_max_rx_batch.load(Ordering::Relaxed) <= 64, "X17：任何單輪均不超過 64 塊");
+        assert_eq!(c.written().len(), expected.len(), "X17：可寫 Telnet 不得因單輪溢位掉資料");
+        assert_eq!(c.written(), expected, "X17：完整逸出位元組與控制輸出逐輪 FIFO");
+        assert_eq!(t.status().ring_dropped.lock().unwrap().get(&cid).copied().unwrap_or(0), 0);
+    }
+}
+
+
+#[test]
+fn c6_x15_fallback_rx_does_not_add_proc_scans() {
+    let t = HubHarness::pty("COM0");
+    let clock = t.clock.clone();
+    t.fake.enable_scan_gate(Box::new(move || clock.mono_ns()));
+    let c = t.adopt_pty_with(FakeIo::unbounded());
+    t.fake.set_held(Some(Default::default()));
+    t.settle(); t.advance(Duration::from_secs(4)); t.settle();
+    t.fake.fail_scan_gate_source();
+    let scans = t.fake.held_calls();
+    for _ in 0..200 {
+        t.clock.advance_now(Duration::from_millis(10));
+        assert!(t.reader_push(b"x")); c6_wait(&t);
+    }
+    assert!(t.fake.scan_gate_stats().unwrap().fallbacks > 0);
+    assert!(t.fake.held_calls() - scans <= 1, "X15：fallback 只沿用每 3 秒掃描，實際新增 {}", t.fake.held_calls() - scans);
+    assert_eq!(c.written(), vec![b'x'; 200]);
+    let wakes = t.status().c6_rx_wakes.load(Ordering::Relaxed);
+    assert!(t.reader_push(b"now")); c6_wait(&t);
+    assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes + 1, "X15：fallback 立即逐塊喚醒");
+    assert!(c.written().ends_with(b"now"));
+}
+
+#[test]
+fn c6_batch_counts_rx_arriving_during_queue_processing() {
+    let t = HubHarness::pty("COM0");
+    c6_wait(&t);
+    let batches = t.status().c6_rx_batches.load(Ordering::Relaxed);
+    let tap = t.hub.tap();
+    // 入場時 RX 仍為空；回呼在正式 process_queues 內才讓 reader 入列。
+    t.hub.cmd.try_send(HubCmd::TestRun(Box::new(move || {
+        assert!(tap.push(b"during", &|_| {}));
+    }))).unwrap();
+    t.hub.waker.wake(); c6_wait(&t);
+    assert_eq!(t.status().c6_rx_batches.load(Ordering::Relaxed) - batches, 1,
+        "V053-20db01f-3：依實際處理的 RX 計批數");
+}
+
+#[test]
+fn c6_batch_does_not_count_rx_behind_full_control_quota() {
+    let t = HubHarness::pty("COM0");
+    t.settle(); t.stall();
+    let batches = t.status().c6_rx_batches.load(Ordering::Relaxed);
+    let cmd = t.hub.cmd.clone();
+    t.hub.cmd.try_send(HubCmd::TestRun(Box::new(move || {
+        // 第 65 筆控制在 RX 之後；前 64 筆的界線均為 0。
+        cmd.try_send(HubCmd::TestRun(Box::new(|| {}))).unwrap();
+    }))).unwrap();
+    for _ in 1..64 { t.hub.cmd.try_send(HubCmd::TestRun(Box::new(|| {}))).unwrap(); }
+    assert!(t.reader_push(b"after-controls"));
+    t.unstall(); c6_wait(&t);
+    assert_eq!(t.status().c6_rx_batches.load(Ordering::Relaxed) - batches, 1,
+        "V053-20db01f-3：零 RX 的一輪不能多算一批");
+}
+
+
+#[test]
+fn c6_x17_accept_boundary_excludes_rx_deferred_across_rounds() {
+    let t = HubHarness::tcp("COM0");
+    t.hub.cmd.try_send(HubCmd::StartListener).unwrap(); t.settle();
+    let old = t.fake.connect(); t.settle();
+    let cid = connected_cid(&t);
+    t.stall();
+    for _ in 0..65 { assert!(t.reader_push(b"R")); }
+    t.hub.out(cid, OutItem::Control(b"C".to_vec()));
+    let new = t.fake.connect();
+    t.unstall(); t.settle();
+    assert_eq!(old.written(), [TELNET_GREETING.as_slice(), &[b'R'; 65], b"C"].concat());
+    assert_eq!(new.written(), TELNET_GREETING,
+        "V053-8cb89bb-1：accept 前入列的第 65 塊也不得回放給新連線");
+    assert!(t.reader_push(b"after")); t.settle();
+    assert_eq!(new.written(), [TELNET_GREETING.as_slice(), b"after"].concat());
+}
+
+#[test]
+fn c6_x17_scan_boundary_discards_deferred_display_but_keeps_control() {
+    let t = HubHarness::pty("COM0");
+    let fast = t.adopt_pty_with(FakeIo::unbounded());
+    let slow = t.adopt_pty_with(FakeIo::stalled());
+    t.fake.set_held(Some(Default::default())); t.settle();
+    t.advance(Duration::from_millis(5950)); t.settle(); t.stall();
+    for _ in 0..65 { assert!(t.reader_push(b"R")); }
+    t.hub.out(slow.client_id(), OutItem::Control(b"C".to_vec()));
+    t.clock.advance_now(Duration::from_millis(50));
+    t.unstall(); t.settle();
+    assert_eq!(fast.written(), vec![b'R'; 65], "掃描前後都保留可寫端的交付機會");
+    assert_eq!(t.ring_display_bytes(&slow.client_id()), 0,
+        "V053-8cb89bb-2：掃描清空涵蓋尚未 fan-out 的第 65 塊");
+    assert!(slow.written().is_empty());
+    slow.set_tx_capacity(1024); t.settle();
+    assert_eq!(slow.written(), b"C", "只清 Display，保留跨輪控制");
+    assert!(t.reader_push(b"after")); t.settle();
+    assert_eq!(slow.written(), b"Cafter", "清空界線之後的新 RX 仍交付");
 }

@@ -72,8 +72,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="每輪前最多等 SEC 秒讓 load 降到上限以下；等不到照實量測（會判 INVALID）")
         p.add_argument("--metrics", help="覆寫指標表（開發與測試用）")
         p.add_argument("--keep", action="store_true", help="保留沙箱目錄（除錯用）")
-        p.add_argument("--base-bundle", help="size：基準安裝包解開後的目錄")
-        p.add_argument("--cand-bundle", help="size：候選安裝包解開後的目錄")
+        p.add_argument("--base-bundle", help="size／mgmt：基準完整安裝包解開後的目錄")
+        p.add_argument("--cand-bundle", help="size／mgmt：候選完整安裝包解開後的目錄")
         p.add_argument("--base-archive", help="size：基準已發布的壓縮包（gzip 原包）")
         p.add_argument("--base-win-bin", help="size：基準 Windows 執行檔目錄")
         p.add_argument("--cand-win-bin", help="size：候選 Windows 執行檔目錄")
@@ -160,6 +160,10 @@ def do_measure(args: argparse.Namespace, deps: Deps, out: Callable[[str], None],
 
     subs = list(MEASURE_SUBS) if args.cmd == "all" else [args.cmd]
     params = dict(PARAMS_QUICK if args.quick else PARAMS_FULL)
+    for role in ("base", "cand"):
+        value = getattr(args, f"{role}_bundle")
+        if value:
+            params[f"{role}_bundle"] = os.path.abspath(value)
     if args.long:
         params["idle_duration"] = LONG_IDLE_S
     outdir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="sw.bench-out."))

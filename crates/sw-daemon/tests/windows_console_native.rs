@@ -446,15 +446,18 @@ fn telnet_second_client_line_mode() {
     );
 }
 
-/// clear 會重建 bridge listener；舊 socket 仍由相同 session hub 服務，新 endpoint 使用不同 ephemeral port。
+/// SC-40 P4：保留凍結 node ID；clear 重建 bridge，原 listener 與舊 client 仍由同一 session hub 服務。
 #[test]
 fn telnet_listener_ephemeral_per_bridge() {
     let r = ServiceRig::with_native_tcp_console();
     let response = attach(&r);
     let first_endpoint = text(&response, "endpoint");
     let mut old = connect(&first_endpoint);
-    greeting(&mut old);
-    wait_for("舊 socket client 已登記", || {
+    old.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let mut bytes = [0u8; 12];
+    old.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, TELNET_GREETING);
+    wait_until_within("舊 socket client 已登記", Duration::from_secs(30), || {
         r.call("session.console_list", r#"{"selector":"COM0"}"#)
             .get("consoles")
             .and_then(PyValue::as_array)
@@ -468,6 +471,9 @@ fn telnet_listener_ephemeral_per_bridge() {
             })
     });
 
+    let list = r.call("session.console_list", r#"{"selector":"COM0"}"#);
+    let old_id = list.get("consoles").and_then(PyValue::as_array).unwrap()[0]
+        .get("client_id").and_then(PyValue::as_str).unwrap().to_string();
     let cleared = r.call("session.clear", r#"{"selector":"COM0"}"#);
     assert_eq!(
         cleared.get("ok"),
@@ -476,7 +482,7 @@ fn telnet_listener_ephemeral_per_bridge() {
         j(&cleared)
     );
     let mut next_endpoint = String::new();
-    wait_for("clear 後新 bridge listener", || {
+    wait_until_within("clear 後同一個 session listener", Duration::from_secs(30), || {
         r.clock.advance(Duration::from_millis(250));
         next_endpoint = r
             .session("COM0")
@@ -486,43 +492,27 @@ fn telnet_listener_ephemeral_per_bridge() {
                     .map(str::to_string)
             })
             .unwrap_or_default();
-        next_endpoint != first_endpoint
+        next_endpoint == first_endpoint
             && r.session("COM0").is_some_and(|row| {
                 row.get("state")
                     .and_then(PyValue::as_str)
                     .is_some_and(|state| state == "READY" || state == "ATTACHED")
             })
     });
-    assert_ne!(first_endpoint, next_endpoint);
+    assert_eq!(first_endpoint, next_endpoint, "SC-40 P4：同 session 固定 listener");
     let mut new = connect(&next_endpoint);
-    greeting(&mut new);
-    wait_for("新 endpoint client 已登記", || {
-        r.call("session.console_list", r#"{"selector":"COM0"}"#)
-            .get("consoles")
-            .and_then(PyValue::as_array)
-            .is_some_and(|rows| {
-                rows.iter().any(|row| match row {
-                    PyValue::Dict(row) => {
-                        row.get("vtty").and_then(PyValue::as_str) == Some(next_endpoint.as_str())
-                    }
-                    _ => false,
-                })
-            })
-    });
-    assert!(
-        r.call("session.console_list", r#"{"selector":"COM0"}"#)
-            .get("consoles")
-            .and_then(PyValue::as_array)
-            .is_some_and(|rows| {
-                rows.iter().any(|row| match row {
-                    PyValue::Dict(row) => {
-                        row.get("vtty").and_then(PyValue::as_str) == Some(first_endpoint.as_str())
-                    }
-                    _ => false,
-                })
-            }),
-        "bridge listener 重建時既有 socket client 必須保留"
-    );
+    new.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    new.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, TELNET_GREETING);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let list = r.call("session.console_list", r#"{"selector":"COM0"}"#);
+        let rows = list.get("consoles").and_then(PyValue::as_array).unwrap();
+        if retained_clients(rows, &old_id, &next_endpoint) { break; }
+        assert!(Instant::now() < deadline, "P4 兩個不同 ID 應同時存在，且包含 clear 前的舊 ID：{rows:?}");
+        r.settle();
+        std::thread::yield_now();
+    }
 }
 
 /// 慢速 client 的出向 ring 維持 1 MiB 上限並記錄丟棄；大量 console RX 不阻塞 agent command。
@@ -700,4 +690,20 @@ fn cap_windows_com__serial_console_end_to_end() {
         close_started.elapsed() < Duration::from_secs(3),
         "release 關閉 console hub 不得等待 overlapped COM write"
     );
+}
+
+
+// P4：舊 ID 必須保留，另一個不同 ID 使用同一端點；僅一列不能同時滿足兩者。
+fn retained_clients(rows: &[PyValue], old_id: &str, endpoint: &str) -> bool {
+    fn id_at_endpoint<'a>(v: &'a PyValue, endpoint: &str) -> Option<&'a str> {
+        if v.get("vtty").and_then(PyValue::as_str) == Some(endpoint) { v.get("client_id").and_then(PyValue::as_str) }
+        else { None }
+    }
+    rows.iter().any(|v| id_at_endpoint(v, endpoint) == Some(old_id))
+        && rows.iter().any(|v| id_at_endpoint(v, endpoint).is_some_and(|id| id != old_id))
+}
+#[test]
+fn p4_single_replacement_client_cannot_prove_old_client_survives() {
+    let rows = [PyValue::Dict(sw_proto::pydict! {"client_id" => "new", "vtty" => "127.0.0.1:5020"})];
+    assert!(!retained_clients(&rows, "old", "127.0.0.1:5020"), "P4 單一新 client 不能證明舊 client 還活著");
 }

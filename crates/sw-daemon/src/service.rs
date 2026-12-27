@@ -1622,6 +1622,7 @@ mod tests {
         ));
         let registry = CommandRegistry::new();
         let manager = SessionManager::new(ManagerDeps {
+            console_ports: Default::default(),
             serial: FakeSerialBackend::new(),
             uart_excl: Arc::new(FakeUartExclusive {
                 report: Default::default(),

@@ -192,3 +192,24 @@ fn observer_panic_is_contained() {
     }
     finish(s);
 }
+
+/// C6 X6／X7：每個 chunk 不等待下一批就發布，observer 與事件保留原始位元組與精確 WAL 序號。
+#[test]
+fn c6_x6_x7_each_chunk_is_published_without_batching() {
+    let rec = Arc::new(Recorder::default());
+    let s = setup(vec![rec.clone()]);
+    *rec.wal.lock().unwrap() = Some(s.wal.clone());
+    for bytes in [b"a\0\xff".as_slice(), "中\r\n".as_bytes(), b"last"] {
+        s.dev.push_rx(bytes);
+        let event = s.data_rx.recv_timeout(Duration::from_secs(30)).expect("X6：下一批尚未送入就須發布");
+        let DataEvent::UartRxChunk { bytes: actual, wal_seq, .. } = event else { panic!("X7：須為 RX 事件") };
+        assert_eq!(actual, bytes);
+        let calls = rec.calls.lock().unwrap();
+        let (_, observed, observed_seq, current_seq) = calls.last().unwrap();
+        assert_eq!(observed, bytes, "X7：不得改寫 observer 位元組");
+        assert_eq!(*observed_seq, wal_seq);
+        assert_eq!(*current_seq, wal_seq, "X6：WAL 不得延後到事件之後");
+    }
+    assert_eq!(rec.calls.lock().unwrap().len(), 3);
+    finish(s);
+}
