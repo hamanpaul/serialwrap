@@ -311,8 +311,8 @@ impl HubCmdSender {
             TrySendError::Disconnected(q) => TrySendError::Disconnected(q.cmd),
         })
     }
-    /// 測試 harness 的阻塞入口；滿載重試時不持排序鎖，讓 hub 能繼續排空。
-    #[cfg(feature = "test-fakes")]
+    /// 開埠工作（不是 actor）與測試用的阻塞入口；只有佇列滿載才每 1 ms 重試，期間不持排序鎖，讓 hub 能繼續排空。
+    /// hub 已結束時立即回錯誤。
     pub fn send(&self, mut cmd: HubCmd) -> Result<(), crossbeam_channel::SendError<HubCmd>> {
         loop {
             match self.try_send(cmd) {
@@ -1252,6 +1252,7 @@ impl Hub {
             HubCmd::TestStall(gate) => self.stall_next = Some(gate),
             #[cfg(feature = "test-fakes")]
             HubCmd::TestBeforeRx(gate) => self.stall_before_rx = Some(gate),
+            #[cfg(feature = "test-fakes")]
             HubCmd::TestRun(run) => run(),
         }
     }
