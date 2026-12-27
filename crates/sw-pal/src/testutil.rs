@@ -269,6 +269,16 @@ pub fn comm_api_calls(io: &dyn ConsoleIo) -> CommApiCalls {
     CommApiCalls::default()
 }
 
+/// 原生能力案例等待已完成的無 peer 寫入事件，不以固定 sleep 猜測 driver 進度。
+pub fn com0com_absent_completions(io: &dyn ConsoleIo) -> u32 {
+    #[cfg(windows)]
+    if let MuxHandleInner::Com0com(id) = io.mux_handle().0 {
+        return crate::console_com0com::windows::absent_completions(id);
+    }
+    let _ = io;
+    0
+}
+
 /// 對 peer 端（COMb）改 baud 並切換 DTR／RTS。
 pub fn toggle_peer_modem_lines(port: &str) {
     #[cfg(windows)]

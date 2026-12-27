@@ -209,6 +209,45 @@ fn file_bytes(env: &Env, name: &str) -> Vec<u8> {
 // P1：位置與權限；記憶體只留索引、計數與尾段
 // ---------------------------------------------------------------------------
 
+/// 結案只收縮淘汰後的空槽；Unicode 內容、cursor 與丟棄計數不得改變。
+#[test]
+fn finalized_capture_releases_unused_index_slots_without_changing_retained_chunks() {
+    for (disk, forced) in [(false, true), (false, false), (true, true), (true, false)] {
+        let env = Env::new(if disk { "index-disk" } else { "index-memory" });
+        let mut cap = if disk { env.capture("bg-index") } else { mem_capture("bg-index") };
+        let keep = 4096;
+        let chunk_chars = 64;
+        for i in 0..keep * 5 {
+            let text = format!("{i:08}中{}", "x".repeat(chunk_chars - 9));
+            assert_eq!(text.chars().count(), chunk_chars);
+            cap.add_chunk(&text, keep * chunk_chars);
+        }
+        env.idle();
+        assert_eq!(cap.chunks.len(), keep);
+        let allocated = cap.chunks.index_capacity_for_test();
+        assert!(allocated > keep, "必須先形成環形淘汰後的空槽");
+        let before = all_chunks(&cap);
+        let dropped = cap.dropped_chunks;
+        let total = cap.total_bytes;
+        if forced {
+            cap.force_finalize();
+        } else {
+            cap.mark_terminal(0, None, 0);
+            cap.maybe_finalize(1_999_999_999);
+            assert_eq!(cap.status, "active", "原 quiet window 期限之前不得收縮");
+            assert_eq!(cap.chunks.index_capacity_for_test(), allocated);
+            cap.maybe_finalize(2_000_000_000);
+        }
+        assert_eq!(cap.status, "done");
+        assert_eq!(all_chunks(&cap), before, "收縮不能重分段或少留內容");
+        assert_eq!((cap.dropped_chunks, cap.total_bytes), (dropped, total));
+        assert_eq!(cap.chunks.index_capacity_for_test(), keep,
+            "結案後索引不應保留已淘汰的空槽，原容量 {allocated}");
+        let result = cap.result_checked(dropped as i128 + 7, 3).unwrap().unwrap();
+        assert_eq!(result.get("chunks"), Some(&PyValue::List(before[7..10].iter().cloned().map(PyValue::from).collect())));
+    }
+}
+
 /// 落地檔在 `<state_dir>/spool/`（目錄 0700、檔案 0600）；寫出後 capture 的段只剩索引，內容全在檔案。
 #[test]
 fn p1_capture_lands_in_state_spool_dir_with_private_perms_and_memory_keeps_only_index() {

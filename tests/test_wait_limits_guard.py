@@ -467,6 +467,12 @@ def scan_tree(root: Path = TESTS_ROOT) -> list[Site]:
 
 #: ``(檔案, 函式, 呼叫式) → (次數, 理由)``。鍵不含行號；次數或呼叫式一變就要重新審。
 ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
+    ('test_v053_heap_probe.py', 'test_sampler_times_out_on_partial_dump',
+     'wait_dump(final, timeout=0)'):
+        (2, '判準正是期限已到時的結果：只有部分檔即逾時、成品已在則立即返回'),
+    ('test_v053_heap_probe.py', 'test_sampler_main_missing_dump_fails_and_reaps_daemon',
+     'real_wait(path, timeout=0)'):
+        (1, '成品永遠不會出現，驗證逾時後的失敗與收尾；加長只會拖慢'),
     ('test_stage0_bridge_drain.py', 'test_finish_drain_deadline_counts_from_begin',
      't0 + 0.3'):
         (1, 'W2：傳給 begin_drain 的期限，判準正是期限自 begin 起算'),

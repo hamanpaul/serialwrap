@@ -1293,7 +1293,7 @@ impl SessionCore {
             .values()
             .filter(|c| !self.is_console_hidden(&c.client_id))
             .collect();
-        rows.sort_by(|a, b| (a.label.as_str(), a.client_id.as_str()).cmp(&(b.label.as_str(), b.client_id.as_str())));
+        sw_proto::sort::stable_sort_by(&mut rows, |a, b| (a.label.as_str(), a.client_id.as_str()).cmp(&(b.label.as_str(), b.client_id.as_str())));
         let list: Vec<PyValue> = rows
             .into_iter()
             .map(|c| {

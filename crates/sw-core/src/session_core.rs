@@ -501,6 +501,8 @@ pub enum Effect {
     },
     /// P6 增補 #10：release 時關閉全部 console。
     ConsoleCloseAll,
+    /// issue 393 O3/O4：DUT 移除時撤銷 serial console 的重開資格並釋放 handle。
+    ConsoleStopSerial,
     /// issue 329（BC-39 L1）：release 時關閉 `keep` 以外的全部 console；`keep` 為外部仍開著（或掃描失敗而不知道）的
     /// PTY console，fd、路徑與 client id 不變。close 世代照 `ConsoleCloseAll` 遞增。沒有任何保留時仍送 `ConsoleCloseAll`。
     ConsoleCloseAllExcept {
@@ -824,6 +826,12 @@ pub struct SessionCore {
     /// `transport_stall_warned`：transport stall 一次性告警去重；每筆 RX 重臂（Python `_mark_session_rx`）。
     transport_stall_warned: bool,
     pending_session_events: VecDeque<&'static str>,
+    session_event_in_flight: bool,
+    session_event_retry_at: Option<Mono>,
+    /// 首次自動重探原本等下一次 Tick；保存成一次性 1 秒重試期限，其他事件不重設它。
+    first_reprobe_at: Option<Mono>,
+    reprobe_tick_origin: Option<Mono>,
+    reprobe_dequeued_at: Option<Mono>,
     /// `resolve_usb_busid` 來源（transport stall 提示的 busid）；預設原生實作，測試可替換。
     usb: Arc<dyn sw_pal::traits::UsbTopology>,
     console_count: usize,
@@ -928,6 +936,8 @@ pub struct SessionCore {
     last_rx_dispatched: (u64, u64),
     /// Tick 遇到 reader 在途或尚未 dispatch 的 RX 後，等 reader／data lane 事件重新判斷收尾。
     capture_finalize_pending: bool,
+    /// 明確 Tick 已要求收尾、但仍受 reader 屏障阻擋的 capture；不得擴及後來的新 capture。
+    capture_finalize_explicit: HashSet<String>,
     pending_release: Option<PendingRelease>,
     /// issue 329（BC-39 L1）：release 受理時算好的保留 console，交給同一事件的 Phase 1（`human_phase1`）取用。
     release_keep: Option<Vec<String>>,
@@ -1429,6 +1439,11 @@ impl SessionCore {
             login_rx_before: None,
             transport_stall_warned: false,
             pending_session_events: VecDeque::new(),
+            session_event_in_flight: false,
+            session_event_retry_at: None,
+            first_reprobe_at: None,
+            reprobe_tick_origin: None,
+            reprobe_dequeued_at: None,
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
             console_count: 0,
             queue: SessionQueue::new(),
@@ -1484,6 +1499,7 @@ impl SessionCore {
             self_test_probes: SelfTestProbes::default(),
             last_rx_dispatched: (0, 0),
             capture_finalize_pending: false,
+            capture_finalize_explicit: HashSet::new(),
             pending_release: None,
             release_keep: None,
             released_input_gate: ReleasedInputGate::Off,
@@ -1859,6 +1875,7 @@ impl SessionCore {
     }
 
     fn dispatch_event(&mut self, ev: MailboxItem, now: Mono, finalize: bool) -> Effects {
+        let explicit_tick = matches!(&ev, MailboxItem::Control(ControlEvent::Tick));
         self.now_cache = now;
         let mut effects = Effects(Vec::new());
         if self.retired {
@@ -2091,14 +2108,18 @@ impl SessionCore {
                 effects.0.extend(self.timer(timer, now));
             }
             MailboxItem::Control(ControlEvent::SessionEventDelivered { name, delivered }) => {
-                if delivered && self.pending_session_events.front() == Some(&name) {
-                    self.pending_session_events.pop_front();
+                if self.pending_session_events.front() == Some(&name) {
+                    self.session_event_in_flight = false;
+                    if delivered {
+                        self.pending_session_events.pop_front();
+                        self.session_event_retry_at = None;
+                    } else {
+                        self.session_event_retry_at = Some(now.saturating_add(1_000_000_000));
+                    }
                 }
-                // 失敗不立刻自旋；等既有 actor tick 或下一筆事件。
-                return effects;
             }
-            MailboxItem::Control(ControlEvent::Tick) => {
-                effects.0.extend(self.tick(now));
+            MailboxItem::Control(ControlEvent::Tick | ControlEvent::CheckDeadlines | ControlEvent::AdmissionChanged) => {
+                // 與其他喚醒共用下方的期限推進，單次事件只處理一次。
             }
             MailboxItem::Control(ControlEvent::StateCommitted { commit_id, result }) => {
                 effects
@@ -2204,6 +2225,11 @@ impl SessionCore {
                 self.arm_panic_on_next_events(count);
             }
         }
+        // 閘門解除或工作完成就是新的喚醒來源；已逾期但先前被阻擋的工作不等保底。
+        self.arm_first_reprobe(now);
+        // 舊 Tick 仍可明確要求收尾；一般事件只處理真正到期的 capture，避免零秒窗口在同時刻提早封口。
+        self.finalize_due_background_captures(now, !explicit_tick);
+        effects.0.extend(self.tick(now));
         // BC-40（O2、O3）：所有開埠終態、保管終態與排空回條都在這裡收斂，不逐一列舉來源。
         effects.0.extend(self.converge(now));
         // issue 325（BC-38 R7，V053-f8730cc-2、-5）：boot_interrupt lease 不論由哪條路徑結束（close、到期 timer、tick、
@@ -2236,7 +2262,13 @@ impl SessionCore {
         // 先固定決定，再發布同事件的 RPC 回覆；避免呼叫端收到回覆後啟停搶在快照之前。
         first_events.append(&mut effects.0);
         effects.0 = first_events;
-        if let Some(name) = self.pending_session_events.front() { effects.0.push(Effect::SessionEvent(name)); }
+        if !self.session_event_in_flight && self.session_event_retry_at.is_none_or(|at| now >= at) {
+            if let Some(name) = self.pending_session_events.front() {
+                self.session_event_in_flight = true;
+                self.session_event_retry_at = None;
+                effects.0.push(Effect::SessionEvent(name));
+            }
+        }
         effects
     }
 
@@ -2728,6 +2760,7 @@ impl SessionCore {
             self.cancel_not_found_retry();
         }
         self.capture_finalize_pending = false;
+        self.capture_finalize_explicit.clear();
         self.deps.rx.cancel_pending_reader_finalize();
         if kind != StopKind::Clear {
             self.custody_clear_retry_token = None;
@@ -2812,6 +2845,8 @@ impl SessionCore {
             {
                 // 0.5.3 收斂（Q6 優先於 Q5）：停止期間的裝置事件以最後一個為準；例如改指 → 拔除又插回 → 再改指，收尾
                 // 照改指，不因中間的插回而接回新路徑。
+                // issue 393 O4：停止途中拔除也要放開 com0com console；直接拔除時由 `human_phase1` 送出。
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 stop.post_kind = Some(kind);
                 return effects;
             }
@@ -2823,6 +2858,7 @@ impl SessionCore {
                 kind,
                 StopKind::Removed | StopKind::Rebound | StopKind::IoError
             ) {
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 stop.post_kind = Some(kind);
             } else if let Some(waiter) = waiter {
                 effects.push(Effect::Reply(
@@ -2871,6 +2907,7 @@ impl SessionCore {
                 )
             {
                 // 同上：停止期間的裝置事件以最後一個為準（Q6 優先於 Q5）。
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 pending.post_kind = Some(kind);
                 return effects;
             }
@@ -2882,6 +2919,7 @@ impl SessionCore {
                 kind,
                 StopKind::Removed | StopKind::Rebound | StopKind::IoError
             ) {
+                if kind == StopKind::Removed { effects.push(Effect::ConsoleStopSerial); }
                 pending.post_kind = Some(kind);
             } else if let Some(waiter) = waiter {
                 effects.push(Effect::Reply(
@@ -8135,10 +8173,10 @@ impl SessionCore {
             return Vec::new();
         }
         // RX 接收序號決定終態前後；接收時間仍決定 quiet window 是否到期。
-        self.finalize_background_captures(received_at, Some(rx_seq));
+        self.finalize_background_captures(received_at, rx_seq);
         if bytes.is_empty() {
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(received_at);
+                self.finalize_due_background_captures(received_at, true);
             }
             return Vec::new();
         }
@@ -8158,13 +8196,13 @@ impl SessionCore {
                 self.capture_rx(&chunk, wal_seq, received_at);
             }
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(received_at);
+                self.finalize_due_background_captures(received_at, true);
             }
             return Vec::new();
         }
         if chunk.is_empty() {
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(received_at);
+                self.finalize_due_background_captures(received_at, true);
             }
             // issue 326（BC-37 L4）：這塊單獨清理後是空的（例如 U-Boot 的退格回顯 `\x08 \x08`），視窗的尾行仍可能因此
             // 變回 bootloader 尾行；同樣只在 ATTACHED 判斷。
@@ -8181,7 +8219,7 @@ impl SessionCore {
             .on_rx_text_with(&chunk, &self.profile, &self.patterns, now);
         self.capture_rx(&chunk, wal_seq, received_at);
         if self.capture_finalize_pending {
-            self.finalize_due_background_captures(received_at);
+            self.finalize_due_background_captures(received_at, true);
         }
         // issue 326（BC-37 U7 改版 L3／L4）：只在 ATTACHED 計算；READY 與其他狀態的每塊 RX 不多做任何正規化或比對。
         if self.state == SessionState::Attached {
@@ -8395,6 +8433,10 @@ impl SessionCore {
     /// 交接凍結的生命週期（每個事件分派前判定）。fence 的 `handoff_frozen` 以不取鎖的鏡像讀取：背景 TX 的 OS 提交持
     /// fence 鎖期間，actor 仍須回覆查詢，`handoff_stop` 才能由有期限的 TX fence 收斂判定在途寫入（P8-1533cb5-1；
     /// Python `_handoff_frozen` 由 manager 鎖保護、不經 bridge TX fence）。
+    pub(crate) fn admission_changes(&self) -> crossbeam_channel::Receiver<()> {
+        self.deps.registry.admission_gate().subscribe_changes()
+    }
+
     fn handoff_freeze_state(&self) -> crate::admission::HandoffFreezeState {
         use crate::admission::HandoffFreezeState;
 
@@ -8446,8 +8488,142 @@ impl SessionCore {
             .collect()
     }
 
+    /// J29：保留事件出列時尚未處理的刻度；測試暫停或分派耗時不得把它推到下一秒。
+    pub(crate) fn observe_reprobe_dequeue(&mut self, now: Mono) {
+        self.reprobe_dequeued_at = Some(now);
+    }
+
+    /// 首次失敗沿用 actor 啟動後的下一個原 Tick 刻度，不從失敗時刻重算一秒。
+    pub(crate) fn arm_first_reprobe(&mut self, now: Mono) {
+        let origin = *self.reprobe_tick_origin.get_or_insert(now);
+        let candidate = (self.state == SessionState::Ready && self.quiet.pending)
+            || crate::reprobe::is_reprobe_prompt_error(self.state.as_str(), self.last_error.as_deref());
+        if !candidate || self.reprobe.next_reprobe_at.is_some() || self.reprobe.inflight {
+            self.first_reprobe_at = None;
+        } else if self.first_reprobe_at.is_none() {
+            let observed = self.reprobe_dequeued_at.unwrap_or(now);
+            let steps = observed.saturating_sub(origin) / 1_000_000_000 + 1;
+            self.first_reprobe_at = Some(origin.saturating_add(steps.saturating_mul(1_000_000_000)));
+        }
+    }
+
+    /// Tick 清冊的下一個真正期限。已逾期且受閘門阻擋者由解除閘門的事件重新評估，不空轉。
+    pub(crate) fn next_tick_deadline(&self, now: Mono) -> Option<Mono> {
+        let mut deadlines: Vec<Mono> = self.background.values().filter_map(|c| c.deadline()).collect();
+        if !self.session_event_in_flight {
+            deadlines.extend(self.session_event_retry_at);
+        }
+        if self.handoff_freeze_state() == crate::admission::HandoffFreezeState::Open {
+            if !self.boot_lease_holds() {
+                if self.quiet.pending { deadlines.push(self.quiet.deadline); }
+                deadlines.push(self.quiet.boot_quiet_until);
+                deadlines.push(self.quiet.boot_evidence_wait_until);
+                if self.stop.is_none() && self.pending_open_stop.is_none() && self.login_run.is_none() {
+                    if let Some(rr) = &self.reboot_recovery {
+                        deadlines.push(rr.deadline);
+                        deadlines.push(if boot_quiet_blocks_probe(&self.quiet, &self.profile, now) {
+                            self.quiet.boot_quiet_until
+                        } else { rr.next_attempt });
+                    }
+                }
+            }
+            if self.is_passthrough() && self.state == SessionState::Attached
+                && self.generations.conn_epoch.is_some() && self.stop.is_none()
+            {
+                deadlines.extend(self.quiet_since.map(|at| at.saturating_add(
+                    (PASSTHROUGH_READY_QUIET_S * 1e9) as u64)));
+            }
+            let reprobe_candidate = (self.state == SessionState::Ready && self.quiet.pending)
+                || crate::reprobe::is_reprobe_prompt_error(self.state.as_str(), self.last_error.as_deref());
+            if reprobe_candidate && !self.reprobe.exhausted && !self.reprobe.inflight
+                && self.device_present && !self.profile.device_by_id.is_empty()
+                && !self.boot_lease_holds() && !self.bootloader_locked()
+                && !self.shutdown_requested && self.stop.is_none() && self.pending_open_stop.is_none()
+                && self.actor_open_path().is_none() && !self.ready_recover_in_flight()
+                && self.human.lane.in_flight().is_none() && self.human.lane.backlog_is_empty()
+                && !self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+            {
+                let mut at = self.reprobe.next_reprobe_at.or(self.first_reprobe_at).unwrap_or(now);
+                if boot_quiet_blocks_probe(&self.quiet, &self.profile, now) {
+                    at = at.max(self.quiet.boot_quiet_until);
+                }
+                at = at.max(self.quiet.boot_evidence_wait_until);
+                let rx_idle = if self.last_rx_mono == 0 { now }
+                    else { self.last_rx_mono.saturating_add(3_000_000_000) };
+                let console_busy = self.lease.as_ref().is_some_and(|lease| !lease.is_human() && !lease.expired(now))
+                    || self.deps.rx.human_line_snapshot(now).in_flight();
+                let busy = if console_busy { Mono::MAX } else {
+                    self.busy_reprobe.next_deadline(&self.profile, self.state.as_str(), self.last_error.as_deref())
+                        .unwrap_or(Mono::MAX)
+                };
+                at = at.max(rx_idle.min(busy));
+                if let Some(last) = self.human.ownership.last_human_input_at {
+                    if self.generations.conn_epoch.is_some() && self.lease.as_ref().is_some_and(|lease| {
+                        lease.is_human() && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
+                            && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str()))
+                    }) {
+                        at = at.max(last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64).saturating_add(1));
+                    }
+                }
+                deadlines.push(at);
+            }
+        }
+        deadlines.into_iter().filter(|at| *at > now).min()
+    }
+
+    /// 保底只診斷已能執行、卻沒有由期限處理的工作；reader 的在途結算不算漏通知。
+    pub(crate) fn idle_work_overdue(&self, now: Mono) -> bool {
+        if (!self.capture_finalize_pending && self.background.values().any(|c| c.deadline().is_some_and(|at| at <= now)))
+            || (!self.session_event_in_flight && self.session_event_retry_at.is_some_and(|at| at <= now))
+        { return true; }
+        if self.handoff_freeze_state() != crate::admission::HandoffFreezeState::Open { return false; }
+        (!self.boot_lease_holds() && self.quiet.pending && self.quiet.deadline > 0
+                && self.quiet.deadline <= now)
+            || self.lease.as_ref().is_some_and(|lease| !lease.is_human() && lease.expired(now))
+            || (!self.boot_lease_holds() && self.state == SessionState::Recovering && self.recovering
+                && self.stop.is_none() && self.pending_open_stop.is_none() && self.login_run.is_none()
+                && self.reboot_recovery.as_ref().is_some_and(|rr| now >= rr.deadline
+                    || (!boot_quiet_blocks_probe(&self.quiet, &self.profile, now) && now >= rr.next_attempt)))
+            || self.reprobe_due(now)
+            || (self.is_passthrough() && self.state == SessionState::Attached && self.stop.is_none()
+                && self.generations.conn_epoch.is_some()
+                && self.deps.fence.with(|f| f.flash_mode == FlashMode::Off && !f.flash_critical)
+                && self.quiet_since.is_some_and(|at| now.saturating_sub(at)
+                    >= (PASSTHROUGH_READY_QUIET_S * 1e9) as u64))
+    }
+
+    /// 使用同一個純重探決策器檢查保底是否撿到工作；不移動產品的預算或退避。
+    fn reprobe_due(&self, now: Mono) -> bool {
+        if self.shutdown_requested || self.stop.is_some() || self.pending_open_stop.is_some()
+            || self.actor_open_path().is_some() || self.ready_recover_in_flight()
+            || self.boot_lease_holds() || self.bootloader_locked()
+            || self.human.lane.in_flight().is_some() || !self.human.lane.backlog_is_empty()
+            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+            || self.first_reprobe_at.is_some_and(|at| now < at)
+        { return false; }
+        let input = crate::reprobe::ReprobeInput {
+            state: self.state.as_str(), by_id: &self.profile.device_by_id,
+            released: self.state == SessionState::Released, device_present: self.device_present,
+            last_error: self.last_error.as_deref(),
+            last_rx_mono: (self.last_rx_mono != 0).then_some(self.last_rx_mono),
+            human_active: self.reprobe_human_active(now),
+            has_bridge: self.generations.conn_epoch.is_some(), profile: &self.profile,
+        };
+        crate::reprobe::prepare_with_busy(&mut self.reprobe.clone(), &mut self.quiet.clone(), &input,
+            &mut self.busy_reprobe.clone(), &|| self.deps.rx.human_line_snapshot(now).in_flight()
+                || self.lease.as_ref().is_some_and(|lease| !lease.is_human() && !lease.expired(now)), now).is_some()
+    }
+
+    fn reprobe_human_active(&self, now: Mono) -> bool {
+        self.generations.conn_epoch.is_some()
+            && self.lease.as_ref().is_some_and(|lease| lease.is_human()
+                && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
+                    && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str())))
+            && self.human.ownership.last_human_input_at.is_some_and(|last|
+                now.saturating_sub(last) <= (HUMAN_ACTIVE_WINDOW_S * 1e9) as u64)
+    }
+
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
-        self.finalize_due_background_captures(now);
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => return Vec::new(),
             crate::admission::HandoffFreezeState::Permanent => return Vec::new(),
@@ -8456,7 +8632,7 @@ impl SessionCore {
         let mut effects = Vec::new();
         self.expire_reconfirm(now);
         self.converge_failed_reconfirm_at_bootloader(now);
-        // SC-13：1 s tick 主動收回到期的 agent lease（`_expire_interactive_leases_tick`，留 tombstone）。
+        // SC-13：期限或控制事件收回到期的 agent lease（`_expire_interactive_leases_tick`，留 tombstone）。
         if self
             .lease
             .as_ref()
@@ -8468,18 +8644,15 @@ impl SessionCore {
         effects.extend(self.reboot_recovery_tick(now));
         effects.extend(self.reprobe_tick(now));
         // P8 Task 8（SC-35）：probe 窗口與 manager 標記的 flash-critical 期間都不升 READY（Python `_flash_busy_locked`）。
-        let flash_off = self
-            .deps
-            .fence
-            .with(|f| f.flash_mode == FlashMode::Off && !f.flash_critical);
         if self.is_passthrough()
             && self.state == SessionState::Attached
             && self.generations.conn_epoch.is_some()
             && self.stop.is_none()
-            && flash_off
             && self.quiet_since.is_some_and(|since| {
                 now.saturating_sub(since) as f64 / 1_000_000_000.0 >= PASSTHROUGH_READY_QUIET_S
             })
+            // 只有到期的 passthrough 轉態才讀 TX fence；一般查詢不能等 OS 提交釋鎖。
+            && self.deps.fence.with(|f| f.flash_mode == FlashMode::Off && !f.flash_critical)
         {
             self.reset_reprobe_progress();
             self.set_last_error(None, None);
@@ -8509,6 +8682,11 @@ impl SessionCore {
 
     /// P7 Task 5：`reconcile_readiness` 的單一 session 部分（`_prepare_reprobe_locked`＋worker 寫入前最終驗證）。
     fn reprobe_tick(&mut self, now: Mono) -> Vec<Effect> {
+        // 無重探資格時不刷新 probe 的 TCP lease 閘門，避免一般查詢等待無關的 TX 提交。
+        if !(self.state == SessionState::Ready && self.quiet.pending)
+            && !crate::reprobe::is_reprobe_prompt_error(self.state.as_str(), self.last_error.as_deref())
+        { return Vec::new(); }
+        if self.first_reprobe_at.is_some_and(|at| now < at) { return Vec::new(); }
         if self.shutdown_requested
             || self.stop.is_some()
             || self.pending_open_stop.is_some()
@@ -10412,26 +10590,28 @@ impl SessionCore {
     }
 
     /// actor 定期套用背景 capture 的尾端 quiet window；查詢路徑不參與狀態推進。
-    fn finalize_background_captures(&mut self, now: Mono, before_rx_seq: Option<u64>) {
+    fn finalize_background_captures(&mut self, now: Mono, receive_seq: u64) {
         let ids: Vec<String> = self.background.keys().cloned().collect();
         for id in ids {
             if let Some(capture) = self.background.get_mut(&id) {
-                if let Some(receive_seq) = before_rx_seq {
-                    capture.finalize_before_rx(now, receive_seq);
-                } else {
-                    capture.maybe_finalize(now);
-                }
+                capture.finalize_before_rx(now, receive_seq);
             }
             self.sync_bg(&id);
         }
     }
 
-    /// 封口前以非阻塞閘門收斂 reader；在途 RX 完成後由 reader Tick 或 RX dispatch 重新判斷。
-    fn finalize_due_background_captures(&mut self, now: Mono) {
+    /// 封口前以非阻塞閘門收斂 reader；在途 RX 完成後由期限通知或 RX dispatch 重新判斷。
+    fn finalize_due_background_captures(&mut self, now: Mono, scheduled: bool) {
+        if !scheduled {
+            self.capture_finalize_explicit.extend(self.background.iter()
+                .filter(|(_, capture)| capture.is_due_at(now)).map(|(id, _)| id.clone()));
+        }
         let capture_due = self
             .background
-            .values()
-            .any(|capture| capture.is_due_at(now));
+            .iter()
+            .any(|(id, capture)| capture.is_due_at(now)
+                && (self.capture_finalize_explicit.contains(id)
+                    || capture.deadline().is_some_and(|at| now >= at)));
         if !capture_due && !self.capture_finalize_pending {
             return;
         }
@@ -10440,21 +10620,44 @@ impl SessionCore {
         let attempt = rx.try_with_reader_quiescent(|watermark| {
             let capture_due = self
                 .background
-                .values()
-                .any(|capture| capture.is_due_at(now));
+                .iter()
+                .any(|(id, capture)| capture.is_due_at(now)
+                    && (self.capture_finalize_explicit.contains(id)
+                        || capture.deadline().is_some_and(|at| now >= at)));
             if !capture_due {
                 return None;
             }
             if self.last_rx_dispatched < watermark {
                 return Some(false);
             }
-            self.finalize_background_captures(now, None);
+            for (id, capture) in &mut self.background {
+                // 只發布本次真正該收尾的：排定的檢查不得提早封口同時刻的零秒窗口。
+                if self.capture_finalize_explicit.contains(id) || capture.deadline().is_some_and(|at| now >= at) {
+                    capture.publish_due_status(now);
+                }
+            }
             Some(true)
         });
-        self.capture_finalize_pending = match attempt {
-            None | Some(Some(false)) => true,
-            Some(None) | Some(Some(true)) => false,
-        };
+        self.capture_finalize_explicit.retain(|id| self.background.get(id)
+            .is_some_and(|capture| capture.status == "active"));
+        match attempt {
+            None | Some(Some(false)) => {
+                // reader 尚未靜止或水位尚未派送完：不得在重試路徑掃描全域索引。
+                self.capture_finalize_pending = true;
+                return;
+            }
+            Some(None) => {
+                self.capture_finalize_pending = false;
+                return;
+            }
+            Some(Some(true)) => self.capture_finalize_pending = false,
+        }
+        // 先發布這一批的全域終態，其他 session 才能在搬移期間淘汰正確的最舊結果。
+        for (id, capture) in &self.background {
+            if capture.compaction_pending() { self.sync_bg(id); }
+        }
+        // 成功封口已解除 reader 閘門；只整理本次變更的 capture。
+        for capture in self.background.values_mut() { capture.compact_finalized_index(); }
     }
 
     /// `_set_terminal_capture_locked`：未掛載者建立並回填 chunks；設定終態。
@@ -12703,6 +12906,10 @@ struct RebootRecovery {
     timeout_ns: u64,
     next_attempt: Mono,
 }
+
+#[cfg(all(test, feature = "test-fakes"))]
+#[path = "../tests/deadlines/core.rs"]
+mod idle_deadline_tests;
 
 /// force recover 的等待者（`_force_recover`：clear 後最多 10 次 × 1 s 等 READY）。
 struct ForceRecover {

@@ -33,7 +33,7 @@ use sw_pal::traits::{
 };
 use sw_pal::Capabilities;
 use sw_proto::config_types::{
-    LoadResult, ProfileTemplate, SerialConsoleMap, SessionProfile, UartProfile,
+    LoadResult, ProfileTemplate, SerialConsoleMap, SerialConsolePair, SessionProfile, UartProfile,
     DEFAULT_TIMEOUT_RECOVERY_KEYS,
 };
 use sw_proto::pycompat::{clean_text, iso_utc_now, PyErr};
@@ -816,6 +816,8 @@ struct Inner {
     tcp_mirror_leases: HashSet<String>,
     /// 動態偵測當時的 real_path（sticky 的 TOCTOU 比對；#95 HIGH#2）。
     probe_paths: HashMap<String, String>,
+    /// 換 profile 改名留下的舊編號 → 現行編號；只供已解析、送達途中的請求使用，`resolve` 不查。每個 COM 至多一個 profile 一筆。
+    renamed_sids: HashMap<String, String>,
     /// P8 Task 8：flash-critical 的 COM（Python `_flash_critical_coms`；#83 RACE-2 final）。
     flash_critical: HashSet<String>,
     /// P8 Task 14：SC-11 交接凍結成立中（Python `_handoff_frozen`）：新建 session 的 fence 承接交接凍結。
@@ -941,6 +943,7 @@ impl Inner {
             interactive: HashMap::new(),
             tcp_mirror_leases: HashSet::new(),
             probe_paths: HashMap::new(),
+            renamed_sids: HashMap::new(),
             flash_critical: HashSet::new(),
             handoff_frozen: false,
             shutdown_started: false,
@@ -1023,6 +1026,12 @@ impl Inner {
         self.sessions
             .values()
             .find(|e| e.profile.com == selector || e.profile.alias == selector)
+    }
+
+    /// 解析後才改名的請求以現行編號送達；仍存在的編號一律以自己為準。
+    fn current_sid<'a>(&'a self, sid: &'a str) -> &'a str {
+        if self.sessions.contains_key(sid) { return sid; }
+        self.renamed_sids.get(sid).map_or(sid, String::as_str)
     }
 
     fn device_path(&self, by_id: &str) -> Option<&str> {
@@ -2823,7 +2832,8 @@ impl Shared {
     }
 
     fn actor_of(&self, sid: &str) -> Option<Arc<ActorHandle>> {
-        lock(&self.inner).sessions.get(sid).map(|e| e.actor.clone())
+        let inner = lock(&self.inner);
+        inner.sessions.get(inner.current_sid(sid)).map(|e| e.actor.clone())
     }
 
     fn request(&self, sid: &str, req: SessionRequest, timeout: Duration) -> Result<PyDict, PyErr> {
@@ -2896,6 +2906,60 @@ impl Shared {
         }
     }
 
+    /// SC-29：開埠與清單共用同一次掃描的同板名稱證據；只採用唯一 pair。
+    fn serial_console_for(&self, by_id: &str) -> Result<Option<SerialConsolePair>, &'static str> {
+        let Some(map) = self.windows_serial_console.as_ref() else { return Ok(None); };
+        let snapshot = lock(&self.inner).raw_devices.clone();
+        let mut selected = None;
+        for (name, pair) in &map.0 {
+            let related = name == by_id || same_scanned_device(&snapshot, by_id, name)
+                || snapshot.iter().any(|(key, info)| {
+                    let names = scan_names(key, info);
+                    names.contains(&by_id) && names.contains(&name.as_str())
+                });
+            if !related { continue; }
+            if scan_identity(&snapshot, by_id).is_err() || scan_identity(&snapshot, name).is_err() {
+                return Err("掃描名稱有歧義");
+            }
+            if name == by_id || same_scanned_device(&snapshot, by_id, name) {
+                if selected.as_ref().is_some_and(|old| old != pair) {
+                    return Err("同板名稱設定有歧義");
+                }
+                selected = Some(pair.clone());
+            }
+        }
+        Ok(selected)
+    }
+
+    /// SC-29：清單中的設定與執行結果來自目前 hub，不混入退休 hub 的診斷。
+    fn annotate_serial_console(&self, io: &SessionIo, row: &mut PyDict) {
+        let by_id = lock(&io.profile).device_by_id.clone();
+        if row.get("device_by_id").and_then(PyValue::as_str).is_some_and(|id| id != by_id) { return; }
+        let Ok(Some(pair)) = self.serial_console_for(&by_id) else { return; };
+        let status = lock(&io.hub).as_ref().and_then(|hub| lock(&hub.status.serial_console).clone())
+            .filter(|status| status.port == pair.console_port);
+        let serial = pydict! {
+            "transport" => "com0com", "console_port" => pair.console_port.clone(),
+            "peer_port" => pair.peer_port.clone(),
+            "connected" => status.as_ref().is_some_and(|status| status.connected),
+            "error" => status.as_ref().map(|status| status.error.clone()).unwrap_or_else(|| Some("console 尚未開啟".into()))
+        };
+        row.insert("serial_console", PyValue::Dict(serial.clone()));
+        if let Some(PyValue::List(consoles)) = row.0.get_mut("consoles") {
+            for console in consoles {
+                if let PyValue::Dict(console) = console {
+                    if console.get("vtty").and_then(PyValue::as_str) == Some(pair.console_port.as_str()) {
+                        console.insert("transport", PyValue::from("com0com"));
+                        console.insert("peer_port", PyValue::from(pair.peer_port.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(PyValue::Dict(session)) = row.0.get_mut("session") {
+            session.insert("serial_console", PyValue::Dict(serial));
+        }
+    }
+
     /// actor 的 `session` 公開欄位（GetState）。
     fn session_public(&self, sid: &str) -> Option<PyDict> {
         self.send_console_scan(sid);
@@ -2910,9 +2974,11 @@ impl Shared {
             .ok()?;
         let mut s = session_of(&r)?;
         // alias 以 manager 鏡像為準（`alias.set` 只改 manager 側 profile；重啟後由 YAML／template 重算）。
-        if let Some(e) = lock(&self.inner).sessions.get(sid) {
-            s.insert("alias", PyValue::from(e.profile.alias.clone()));
-            annotate_console_port(&mut s, lock(&e.io.console_binding).clone());
+        let entry = lock(&self.inner).sessions.get(sid).map(|e| (e.profile.alias.clone(), e.io.clone()));
+        if let Some((alias, io)) = entry {
+            s.insert("alias", PyValue::from(alias));
+            annotate_console_port(&mut s, lock(&io.console_binding).clone());
+            self.annotate_serial_console(&io, &mut s);
         }
         Some(s)
     }
@@ -2925,9 +2991,11 @@ impl Shared {
         let r = actor.request(SessionRequest::GetState, self.query_timeout())?;
         let mut s = session_of(&r)
             .ok_or_else(|| PyErr::value_error(format!("session state unavailable: {sid}")))?;
-        if let Some(e) = lock(&self.inner).sessions.get(sid) {
-            s.insert("alias", PyValue::from(e.profile.alias.clone()));
-            annotate_console_port(&mut s, lock(&e.io.console_binding).clone());
+        let entry = lock(&self.inner).sessions.get(sid).map(|e| (e.profile.alias.clone(), e.io.clone()));
+        if let Some((alias, io)) = entry {
+            s.insert("alias", PyValue::from(alias));
+            annotate_console_port(&mut s, lock(&io.console_binding).clone());
+            self.annotate_serial_console(&io, &mut s);
         }
         Ok(s)
     }
@@ -3101,11 +3169,6 @@ impl Shared {
         *lock(&io.hub) = hub.clone();
         let configured_yaml_alias =
             (profile_source == "yaml-target").then(|| profile.alias.clone());
-        let serial_console_port = self
-            .windows_serial_console
-            .as_ref()
-            .and_then(|map| map.0.get(&profile.device_by_id))
-            .map(|pair| pair.console_port.clone());
         // agent log 檔名以平台 Clock 的本地時間組成（Python `time.strftime` 本地時間；審查 F34）。
         core.set_capture_env(crate::capture::CaptureEnv {
             clock: Some(self.clock.clone()),
@@ -3142,7 +3205,6 @@ impl Shared {
             hub_input_epoch: input_epoch_pub,
             hub_generation: 0,
             bind_console_watches: Vec::new(),
-            serial_console_port,
             pumps: HashMap::new(),
             open_jobs: JobQueue::new("open", &self.clock, self.background_jobs.clone()),
             persist_jobs: JobQueue::new("persist", &self.clock, self.background_jobs.clone()),
@@ -3371,10 +3433,9 @@ impl Shared {
             // BC-34 Y12：裝置表的鍵改用 manager 稱呼該裝置的名稱（同一塊板的其他路徑對回宣告它的 target），與 session 的
             // `device_by_id` 在同一臨界區比對，之後所有以 by_id 字串相等判斷的路徑照常成立。
             let classified = self.classify_devices_locked(&inner, snapshot, &released, &idle);
-            let new: BTreeMap<String, DeviceInfo> = classified
+            let new: BTreeMap<String, DeviceInfo> = sw_proto::sort::collect_btree_map(classified
                 .iter()
-                .map(|(key, _, info)| (key.clone(), info.clone()))
-                .collect();
+                .map(|(key, _, info)| (key.clone(), info.clone())));
             inner.raw_devices = snapshot.to_vec();
             if inner.stopping {
                 // SC-11：stopping 後熱插不 open、不建 session（自動路徑只記 log）。
@@ -3596,10 +3657,9 @@ impl Shared {
         snapshot: &[(String, DeviceInfo)],
         released: &HashSet<String>,
     ) -> BTreeMap<String, DeviceInfo> {
-        self.classify_devices_locked(inner, snapshot, released, &HashSet::new())
+        sw_proto::sort::collect_btree_map(self.classify_devices_locked(inner, snapshot, released, &HashSet::new())
             .into_iter()
-            .map(|(key, _, info)| (key, info))
-            .collect()
+            .map(|(key, _, info)| (key, info)))
     }
 
     /// `named_devices_locked` 加上每個裝置的歸屬（`DeviceClaim`），依鍵排序；同名者以掃描順序第一個為準。`idle` 見
@@ -3669,7 +3729,7 @@ impl Shared {
                 wait_allowed && matches!(claim, DeviceClaim::Unknown | DeviceClaim::Session);
             let mut names: Vec<String> =
                 device_names(info).into_iter().map(str::to_string).collect();
-            names.sort();
+            sw_proto::sort::stable_sort(&mut names);
             match old.remove(id) {
                 Some(mut s) if waitable => {
                     if s.names != names {
@@ -4622,7 +4682,7 @@ impl Shared {
                 .into_iter()
                 .filter(|(sid, _)| self.session_state(sid).as_deref() == Some("DETACHED"))
                 .collect();
-            detached.sort_by_key(|(_, act)| *act);
+            sw_proto::sort::stable_sort_by_key(&mut detached, |(_, act)| *act);
             if let Some((sid, _)) = detached.into_iter().next() {
                 if !op.cancelled.load(Ordering::SeqCst) {
                     self.rebind_detached(&sid, by_id, op);
@@ -6167,6 +6227,13 @@ impl Shared {
             if let Some(p) = inner.probe_paths.remove(sid) {
                 inner.probe_paths.insert(new_sid.clone(), p);
             }
+            if new_sid != sid {
+                inner.renamed_sids.remove(&new_sid);
+                for target in inner.renamed_sids.values_mut() {
+                    if target == sid { target.clone_from(&new_sid); }
+                }
+                inner.renamed_sids.insert(sid.to_string(), new_sid.clone());
+            }
             for v in inner.interactive.values_mut() {
                 if v == sid {
                     *v = new_sid.clone();
@@ -6623,8 +6690,6 @@ struct ManagerExec {
     hub_input_epoch: Arc<AtomicU64>,
     hub_generation: u64,
     bind_console_watches: Vec<ConsoleBindWatch>,
-    /// 07 D-12：此 session 設定的 com0com console-side 埠。
-    serial_console_port: Option<String>,
     /// P6 Task 6（07 D-15(5)）：每個 epoch 一條 human TX pump。
     pumps: HashMap<u64, crate::human_console::human_tx::HumanTxPump>,
     /// 開埠工作者：`OpenBridge` 的同步開埠在 actor 外執行，完成以 `BridgeOpened` 回報（sol-backfill p5 #2）。
@@ -8766,12 +8831,22 @@ impl EffectExecutor for ManagerExec {
                         *lock(&self.io.current_rx) = self.rx.clone();
                     }
                 }
-                if let Some(port) = self.serial_console_port.as_ref() {
+                // 依當前裝置查設定；異板改綁後的新 hub 不能沿用舊板的 console 埠。
+                let by_id = lock(&self.io.profile).device_by_id.clone();
+                let serial_port = match self.shared.serial_console_for(&by_id) {
+                    Ok(pair) => pair.map(|pair| pair.console_port),
+                    Err(reason) => {
+                        self.shared.warn(format!("serial console 未採用（by_id={by_id}）：{reason}"));
+                        None
+                    }
+                };
+                if let Some(port) = serial_port.as_ref() {
                     if let Some(hub) = self.hub.as_ref() {
                         if hub
                             .cmd
                             .try_send(crate::human_console::hub::HubCmd::OpenCom0com {
                                 port: port.clone(),
+                                serial_generation: hub.serial_generation(),
                                 close_generation: hub.close_generation(),
                             })
                             .is_ok()
@@ -8980,6 +9055,9 @@ impl EffectExecutor for ManagerExec {
                 if let Some(hub) = self.hub.as_ref() {
                     hub.close(&client_id);
                 }
+            }
+            Effect::ConsoleStopSerial => {
+                if let Some(hub) = self.hub.as_ref() { hub.stop_serial(); }
             }
             Effect::ConsoleCloseAll => {
                 if let Some(hub) = self.hub.as_ref() {
@@ -9582,7 +9660,7 @@ impl SessionManager {
                         .any(|e| &e.profile.device_by_id == *b)
             })
             .collect();
-        ordered.sort_by_key(|b| device_sort_key(b, None));
+        sw_proto::sort::stable_sort_by_key(&mut ordered, |b| device_sort_key(b, None));
         let mut idx = 0usize;
         for b in ordered {
             if inner.pending_com.contains_key(b) {
@@ -9735,6 +9813,9 @@ impl SessionManager {
         let release_deadline = matches!(&req, SessionRequest::Release { .. })
             .then(|| Instant::now() + Duration::from_millis(crate::resources::DRAIN_TIMEOUT_MS));
         self.pump();
+        // 解析 selector 之後可能剛換 profile 改名：後面各步都以現行編號處理，請求只送一次。
+        let current = lock(&self.shared.inner).current_sid(sid).to_string();
+        let sid = current.as_str();
         match &req {
             SessionRequest::DeviceAttach { .. } => self.shared.before_manual_attach(sid, false),
             SessionRequest::SessionAttach | SessionRequest::Recover { .. } => {
@@ -9767,7 +9848,7 @@ impl SessionManager {
             Err(error) => error.message == "session actor stopped",
             Ok(reply) => str_of(reply, "error_code").as_deref() == Some("SESSION_NOT_FOUND"),
         };
-        if gone && lock(&self.shared.inner).sessions.get(sid).is_none() {
+        if gone && self.shared.actor_of(sid).is_none() {
             // S2-PAR-wp510r R5（P8-19df186-1）：請求排入時 session 仍在、處理前已退休（OD-63 佔位，退休的 actor 回覆已排入的
             // 請求後結束）或已移除：照 Python 以呼叫者的 selector 解析查無回 SESSION_NOT_FOUND
             // （`origin/main:sw_core/session_manager.py:3095-3099`）。
@@ -9951,7 +10032,7 @@ impl SessionManager {
             let hook = lock(&self.shared.list_snapshot_hook).take();
             if let Some(hook) = hook { hook(); }
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        sw_proto::sort::stable_sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
         let sids: Vec<_> = entries.iter().map(|(sid, _, _, _)| sid.clone()).collect();
         // 計畫 C1（Q6）：一次請求只掃一次 `/proc`，全部 session 共用同一份快照。
         self.shared.send_console_scan_all(&sids);
@@ -10033,6 +10114,7 @@ impl SessionManager {
                     || row.get("console_endpoint").and_then(PyValue::as_str) == a.endpoint.as_deref())) {
                 annotate_console_port(&mut row, snapshot);
             }
+            self.shared.annotate_serial_console(&io, &mut row);
             row
         }).collect()
     }
@@ -10044,7 +10126,7 @@ impl SessionManager {
             .values()
             .map(|entry| (entry.sid.clone(), entry.profile.com.clone()))
             .collect();
-        sessions.sort_by(|a, b| a.0.cmp(&b.0));
+        sw_proto::sort::stable_sort_by(&mut sessions, |a, b| a.0.cmp(&b.0));
         // 計畫 C1（Q6）：同 `list_sessions`，一次快照共用。
         let sids: Vec<String> = sessions.iter().map(|(sid, _)| sid.clone()).collect();
         self.shared.send_console_scan_all(&sids);
@@ -10236,7 +10318,7 @@ impl SessionManager {
             .values()
             .map(|d| (d.by_id.clone(), d.real_path.clone()))
             .collect();
-        devices.sort();
+        sw_proto::sort::stable_sort(&mut devices);
         devices
             .into_iter()
             .map(|(by_id, real_path)| pydict! { "by_id" => by_id, "real_path" => real_path })
@@ -11348,10 +11430,15 @@ impl SessionManager {
             return Ok(console_not_ready(selector));
         };
         self.shared.send_console_scan(&sid);
-        Ok(with_raw_selector(
-            self.shared.request(&sid, req, timeout)?,
-            selector,
-        ))
+        let is_list = matches!(req, SessionRequest::ConsoleList);
+        let mut response = self.shared.request(&sid, req, timeout)?;
+        if is_list {
+            let io = lock(&self.shared.inner).sessions.get(&sid).map(|e| e.io.clone());
+            if let Some(io) = io {
+                self.shared.annotate_serial_console(&io, &mut response);
+            }
+        }
+        Ok(with_raw_selector(response, selector))
     }
 
     /// interactive_send／status／close 只帶 interactive_id，以 manager 的索引路由；查無 → `INTERACTIVE_NOT_FOUND`。
@@ -11424,7 +11511,8 @@ impl SessionManager {
             if Instant::now() >= deadline {
                 return false;
             }
-            let settled = rx.try_with_reader_quiescent_for_test(|watermark| {
+            let settled = rx.with_reader_quiescent_for_test(
+                deadline.saturating_duration_since(Instant::now()), |watermark| {
                 if watermark.1 == 0 {
                     return true;
                 }
@@ -12455,7 +12543,7 @@ impl SessionManager {
                 fence.thaw_handoff();
             }
         }
-        unconverged.sort();
+        sw_proto::sort::stable_sort(&mut unconverged);
         unconverged.dedup();
         unconverged
     }
@@ -12681,7 +12769,7 @@ impl SessionManager {
             .iter()
             .map(|(by_id, rec)| (by_id.clone(), rec.token))
             .collect();
-        custody.sort();
+        sw_proto::sort::stable_sort(&mut custody);
         for (by_id, token) in custody {
             if reported.contains(&by_id) {
                 continue;
@@ -12727,7 +12815,7 @@ impl SessionManager {
             .filter(|by_id| !reported.contains(*by_id))
             .cloned()
             .collect();
-        late.sort();
+        sw_proto::sort::stable_sort(&mut late);
         let mut late_inflight_settled = true;
         for by_id in late {
             let settled = wait_attach(&by_id);
@@ -12746,7 +12834,7 @@ impl SessionManager {
     /// 目前全部 session 的 id（排序；不查詢 actor，停機收尾時 actor 可能已結束）。
     pub fn session_ids(&self) -> Vec<String> {
         let mut sids: Vec<String> = lock(&self.shared.inner).sessions.keys().cloned().collect();
-        sids.sort();
+        sw_proto::sort::stable_sort(&mut sids);
         sids
     }
 
@@ -13266,7 +13354,7 @@ impl crate::event_engine::BridgeQueries for SessionManager {
             .values()
             .map(|e| e.profile.com.clone())
             .collect();
-        coms.sort();
+        sw_proto::sort::stable_sort(&mut coms);
         coms
     }
 }

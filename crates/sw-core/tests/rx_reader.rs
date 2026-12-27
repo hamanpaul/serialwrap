@@ -29,6 +29,46 @@ use sw_proto::pyre::{compile, PyFlags};
 
 const IO_POLL: Duration = Duration::from_millis(200);
 
+struct ObserveIdleRead {
+    reader: Box<dyn SerialReader>,
+    observed: Sender<Option<Duration>>,
+}
+
+impl SerialReader for ObserveIdleRead {
+    fn read(&mut self, buf: &mut [u8], timeout: Option<Duration>)
+        -> Result<ReadOutcome, sw_pal::traits::ReadError>
+    {
+        let _ = self.observed.try_send(timeout);
+        self.reader.read(buf, timeout)
+    }
+}
+
+#[test]
+fn j23_reader_waits_for_rx_or_stop_without_periodic_timeout() {
+    let port = fake_port();
+    let clock = FakeClock::at(1, 0);
+    let (wal, _) = fake_wal(clock.clone());
+    let rx = RxShared::new(64, 0);
+    let (data_tx, data_rx) = sw_core::mailbox::data_channel(16);
+    let (control_tx, _) = sw_core::mailbox::control_channel(16);
+    let (observed_tx, observed_rx) = bounded(8);
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker = spawn_reader(
+        Box::new(ObserveIdleRead { reader: port.reader, observed: observed_tx }),
+        reader_ctx(wal, rx, None, data_tx, control_tx, clock),
+        stop.clone(),
+    );
+    let timeout = observed_rx.recv_timeout(Duration::from_secs(3));
+    port.dev.push_rx(b"J23 RX");
+    let received = data_rx.recv_timeout(Duration::from_secs(3));
+    let started = Instant::now();
+    let exit = stop_and_join(&stop, &port.waker, worker);
+    assert!(exit.error.is_none());
+    assert_eq!(timeout.unwrap(), None, "停用保底時，無期限 reader 必須等事件");
+    assert!(received.is_ok(), "RX 不得等待保底");
+    assert!(started.elapsed() < Duration::from_secs(1), "停止不得等待保底");
+}
+
 struct FakePort {
     backend: Arc<FakeSerialBackend>,
     dev: FakeDevice,
@@ -1149,10 +1189,10 @@ fn rx_handler_panic_skips_chunk_keeps_reader() {
     );
 
     port.dev.push_rx(b"first");
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while rx.total_bytes() < 5 && Instant::now() < deadline {
-        thread::yield_now();
-    }
+    assert!(
+        rx.wait_for_reader_snapshot_for_test(5, 5, Duration::from_secs(30)),
+        "panic 前的 RX 已完整發布"
+    );
     assert_eq!(rx.total_bytes(), 5, "panic 前已完成的 RX 視窗更新應保留");
     assert!(
         data_rx.recv_timeout(Duration::from_millis(100)).is_err(),

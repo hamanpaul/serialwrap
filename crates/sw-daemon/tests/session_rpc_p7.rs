@@ -200,18 +200,93 @@ fn inject_visible_unlock_prompt(rig: &ServiceRig) {
     let rx = com0_rx(rig);
     let base = rx_baseline(&rx);
     rig.device(REAL_A).push_rx(prompt);
-    // 等「這次推入的位元組已計數、而且已追加進視窗」這個明確事件（issue 383）：attach／recover 的重探要看得到
-    // 這段 prompt。原本只等 `rx_bytes_last_10s > 0`；保留該條件，另加整段發布的等待，條件只會更嚴。
-    wait_reply_published(&rx, &base, prompt, "visible console prompt");
-    wait_until("visible console prompt reaches session RX", || {
+    wait_visible_unlock_prompt(rig, &rx, &base, prompt);
+}
+
+fn wait_visible_unlock_prompt(
+    rig: &ServiceRig,
+    rx: &sw_core::uart_bridge::RxShared,
+    base: &RxBaseline,
+    prompt: &[u8],
+) {
+    // issue 383：計數已增加時 reader 仍可能停在發布之前，必須等這整段 prompt 進入視窗。
+    wait_reply_published(rx, base, prompt, "visible console prompt");
+    wait_until_within("visible console prompt reaches session RX", Duration::from_secs(30), || {
         rig.session("COM0")
             .and_then(|session| session.get("rx_bytes_last_10s").and_then(PyValue::as_i64))
             .is_some_and(|bytes| bytes > 0)
     });
 }
 
+/// 離開測試（包含斷言失敗）也放行 reader，避免 rig 收尾被測試的屏障卡住。
+struct PromptPublicationPause(crossbeam_channel::Sender<()>);
+
+impl Drop for PromptPublicationPause {
+    fn drop(&mut self) {
+        let _ = self.0.try_send(());
+    }
+}
+
+fn bc19_rpc_waits_for_prompt_publication(method: &str, command: &str) {
+    let rig = unlock_attached();
+    let rx = com0_rx(&rig);
+    let base = rx_baseline(&rx);
+    let prompt = b"\r\nroot@t:/# ";
+    let (paused_tx, paused_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    let pause = PromptPublicationPause(release_tx.clone());
+    rx.set_before_wal_hook_for_test(Some(Arc::new(move |bytes| {
+        assert_eq!(bytes, prompt);
+        paused_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(30)).expect("放行 prompt 發布");
+    })));
+    rig.device(REAL_A).push_rx(prompt);
+    paused_rx.recv_timeout(Duration::from_secs(30)).expect("reader 已計數、尚未發布");
+    assert_eq!(rx.total_bytes(), base.total_bytes + prompt.len() as u64);
+    assert_eq!(rx.snapshot_len(), base.window_end);
+    assert_eq!(rx.raw_publication_pending_for_test(), 1);
+    assert!(rig.session("COM0").unwrap()["rx_bytes_last_10s"].as_i64().is_some_and(|n| n > 0));
+
+    // 負對照：舊等待此時已放行，重現 issue 的原始回應，且不能送出任何 TX。
+    let before_tx = rig.device(REAL_A).tx_len();
+    let early = rig.call(method, r#"{"selector":"COM0"}"#);
+    if method == "session.attach" {
+        assert_eq!(early.get("ok"), Some(&PyValue::Bool(false)), "{early:?}");
+        assert_eq!(early.get("error_code"), Some(&PyValue::from("SESSION_NOT_READY")));
+        assert_eq!(early.get("last_error"), Some(&PyValue::from("CREDENTIALS_UNRESOLVED")));
+    } else {
+        assert_eq!(early.get("action"), Some(&PyValue::from("REPROBE")));
+        assert_eq!(early.get("recovered"), Some(&PyValue::Bool(false)), "{early:?}");
+    }
+    assert_eq!(rig.session("COM0").unwrap()["state"], PyValue::from("ATTACHED"));
+    assert_eq!(rig.session("COM0").unwrap()["last_error"], PyValue::from("CREDENTIALS_UNRESOLVED"));
+    assert_eq!(rig.device(REAL_A).tx_len(), before_tx);
+
+    // 只有真正進入發布等待才放行 reader。若退回只等計數，hook 不會被呼叫，下方成功斷言必紅。
+    rx.set_reader_snapshot_wait_hook_for_test(Some(Arc::new(move || {
+        release_tx.send(()).unwrap();
+    })));
+    wait_visible_unlock_prompt(&rig, &rx, &base, prompt);
+    let response = rig.call(method, r#"{"selector":"COM0"}"#);
+    let success = if method == "session.attach" { "ok" } else { "recovered" };
+    assert_eq!(response.get(success), Some(&PyValue::Bool(true)), "{response:?}；{}", bc19_diag(&rig));
+    assert_eq!(rig.session("COM0").unwrap()["state"], PyValue::from("READY"));
+    assert_rpc_command_completes(&rig, command);
+    drop(pause);
+}
+
+#[test]
+fn bc19_attach_waits_for_prompt_publication() {
+    bc19_rpc_waits_for_prompt_publication("session.attach", "echo bc19-attach-publication");
+}
+
+#[test]
+fn bc19_recover_waits_for_prompt_publication() {
+    bc19_rpc_waits_for_prompt_publication("session.recover", "echo bc19-recover-publication");
+}
+
 /// issue 383 的失敗診斷：bc19 attach／recover 未成功時附上 RX 視窗、idle、假時鐘、session 列與裝置收到的 TX。
-/// 原因尚未查明（只在負載下偶發），失敗時要能看出重探當下視窗裡有沒有剛推入的 prompt。
+/// 固定 reader 的計數／發布順序已重現舊等待的失敗；保留視窗證據以診斷其他失敗。
 fn bc19_diag(rig: &ServiceRig) -> String {
     let rx = com0_rx(rig);
     let now = sw_pal::traits::Clock::mono_ns(&*rig.clock);

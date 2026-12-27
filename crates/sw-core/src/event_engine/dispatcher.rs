@@ -690,7 +690,7 @@ impl Dispatcher {
             .iter()
             .cloned()
             .collect();
-        unreaped.sort();
+        sw_proto::sort::stable_sort(&mut unreaped);
         DispatcherStopReport { aborted, unreaped }
     }
 }

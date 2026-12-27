@@ -130,7 +130,7 @@ fn auto_reprobe_tx_incomplete_records_reprobe_failed() {
     assert_eq!(p["reprobe_attempts"], PyValue::from(1));
 }
 
-/// READY → reboot → RECOVERING → quiet 由 prompt 解除 → 下一個 tick 起 reboot recovery 的 ensure_ready run。
+/// READY → reboot → RECOVERING → quiet 由 prompt 解除 → 事件當下起 reboot recovery 的 ensure_ready run。
 fn reboot_recovery_run(h: &mut CoreHarness) -> (u64, u64) {
     h.to_ready();
     let started = h.start_foreground_command("reboot");
@@ -141,16 +141,16 @@ fn reboot_recovery_run(h: &mut CoreHarness) -> (u64, u64) {
         confirmed_bytes: 7,
         unknown: false,
     });
-    h.feed(ControlEvent::OpFinished {
+    let mut fx = h.feed(ControlEvent::OpFinished {
         op_id: started.op_id,
         epoch,
         outcome: OpOutcome::RebootExpected,
         after_rx_seq: None,
     });
     assert_eq!(h.core.state(), SessionState::Recovering);
-    h.rx(b"\r\nroot@t:/# ");
-    let mut fx = Vec::new();
+    fx.extend(h.rx(b"\r\nroot@t:/# "));
     for _ in 0..2 {
+        if start_login(&fx).is_some() { break; }
         fx.extend(h.advance(Duration::from_secs(1)));
         if start_login(&fx).is_some() {
             break;

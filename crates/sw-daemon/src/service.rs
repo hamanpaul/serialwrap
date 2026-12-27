@@ -1484,10 +1484,9 @@ fn busy_row(com: &str, public: Option<&PyDict>, recovering_flag: bool, ops: Vec<
 }
 
 fn public_by_com(sessions: &[PyDict]) -> BTreeMap<&str, &PyDict> {
-    sessions
+    sw_proto::sort::collect_btree_map(sessions
         .iter()
-        .filter_map(|s| s.get("com").and_then(PyValue::as_str).map(|com| (com, s)))
-        .collect()
+        .filter_map(|s| s.get("com").and_then(PyValue::as_str).map(|com| (com, s))))
 }
 
 /// `freeze_if_idle` 忙碌 → `{"ok":false,"error_code":FLASHING_BUSY|SESSION_BUSY,"busy":[…]}`（flash 優先）。
@@ -1501,7 +1500,7 @@ fn handoff_busy(busy: &Busy, sessions: &[PyDict]) -> PyDict {
             if row.flags.contains(&AdmissionFlag::Lease) && !ops.iter().any(|o| o == "session.interactive_open") {
                 ops.push("session.interactive_open".to_string());
             }
-            ops.sort();
+            sw_proto::sort::stable_sort(&mut ops);
             busy_row(com, by_com.get(com.as_str()).copied(), row.flags.contains(&AdmissionFlag::Recovering), ops)
         })
         .collect();
@@ -1543,6 +1542,8 @@ pub struct ServiceHandler {
     stop_accept: RpcStopAccept,
     /// P8 Task 14：交接排空窗口的停止計時已排程（只排一次）。
     drain_armed: AtomicBool,
+    #[cfg(feature = "test-fakes")]
+    before_handoff_stop_accept: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ServiceHandler {
@@ -1556,7 +1557,18 @@ impl ServiceHandler {
             stop,
             stop_accept,
             drain_armed: AtomicBool::new(false),
+            #[cfg(feature = "test-fakes")]
+            before_handoff_stop_accept: None,
         }
+    }
+}
+
+impl ServiceHandler {
+    /// 測試專用交握：刺激與取樣結束後才准許計時執行緒停止受理 RPC。
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn with_before_handoff_stop_accept(mut self, hook: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        self.before_handoff_stop_accept = hook;
+        self
     }
 }
 
@@ -1579,10 +1591,14 @@ impl RpcHandler for ServiceHandler {
         }
         let stop = self.stop.clone();
         let stop_accept = self.stop_accept.clone();
+        #[cfg(feature = "test-fakes")]
+        let before_handoff_stop_accept = self.before_handoff_stop_accept.clone();
         let spawned = std::thread::Builder::new()
             .name("serialwrap-handoff-drain".into())
             .spawn(move || {
                 std::thread::sleep(delay);
+                #[cfg(feature = "test-fakes")]
+                if let Some(hook) = before_handoff_stop_accept { hook(); }
                 stop_accept.request();
                 let _ = stop.try_send(());
             });

@@ -281,16 +281,18 @@ fn reboot_recovery_ready_updates_last_probe_at() {
         confirmed_bytes: 7,
         unknown: false,
     });
-    h.feed(ControlEvent::OpFinished {
+    let finished = h.feed(ControlEvent::OpFinished {
         op_id: started.op_id,
         epoch,
         outcome: OpOutcome::RebootExpected,
         after_rx_seq: None,
     });
     assert_eq!(h.core.state(), SessionState::Recovering);
-    h.rx(b"\r\nroot@t:/# ");
-    let mut run = None;
+    let received = h.rx(b"\r\nroot@t:/# ");
+    // J24：已到期的 recovery 可由命令結束或 RX 事件啟動，不再等下一個整秒 Tick。
+    let mut run = start_login(&finished).or_else(|| start_login(&received));
     for _ in 0..5 {
+        if run.is_some() { break; }
         let fx = h.advance(Duration::from_secs(1));
         run = start_login(&fx);
         if run.is_some() {

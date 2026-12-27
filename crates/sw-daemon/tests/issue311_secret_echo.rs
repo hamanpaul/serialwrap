@@ -4678,6 +4678,8 @@ fn issue312_wait_accepted_snapshot(
                 let _ = accepted_tx.try_send((snapshot.text.clone(), clock.mono_ns()));
             },
         )));
+        // 評估器只在有事件時醒來；沒有新資料時須主動要求重看，才有第二次接受。
+        rx.wake_snapshot_observer_for_test();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         match accepted_rx.recv_timeout(remaining) {
             Ok(accepted) => {

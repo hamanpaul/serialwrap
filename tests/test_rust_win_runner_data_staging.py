@@ -59,7 +59,7 @@ def _scanned_rust_sources() -> set[str]:
     return found
 
 
-def _staged(tmp_path: Path, exe_name: str) -> set[str]:
+def _staged(tmp_path: Path, exe_name: str, *, lifecycle: bool = False) -> set[str]:
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name, body in {"cmd.exe": FAKE_CMD, "wslpath": FAKE_WSLPATH, "fsutil.exe": "#!/usr/bin/env bash\nexit 0\n"}.items():
@@ -68,11 +68,21 @@ def _staged(tmp_path: Path, exe_name: str) -> set[str]:
         path.chmod(0o755)
     (tmp_path / "lad").mkdir()
     exe = tmp_path / exe_name
-    exe.write_text(FAKE_EXE, encoding="utf-8")
+    body = FAKE_EXE
+    if lifecycle:
+        # 只列印自己的 staging；假 .exe 都是文字資料，絕不啟動 Windows 程式。
+        body += '\nfind "$(dirname "$SW_TEST_DATA_DIR")" -maxdepth 1 -type f -printf "%f\\n" | sort > "$FAKE_DIR/binaries.txt"\n'
+    exe.write_text(body, encoding="utf-8")
     exe.chmod(0o755)
     clean = [p for p in os.environ["PATH"].split(":") if not p.startswith("/mnt/")]
     env = {key: value for key, value in os.environ.items() if not key.startswith(("SW_WIN_", "SW_TEST_"))}
     env.update(PATH=":".join([str(bindir), *clean]), FAKE_DIR=str(tmp_path), SW_WIN_PROBE_DELAYS="0 0 0")
+    if lifecycle:
+        products = tmp_path / "formal-products"
+        products.mkdir()
+        for name in ("serialwrap.exe", "serialwrapd.exe"):
+            (products / name).write_text("同一提交的正式產物", encoding="utf-8")
+        env["SW_WIN_LIFECYCLE_FILES"] = ":".join(str(products / n) for n in ("serialwrap.exe", "serialwrapd.exe"))
     assert shutil.which("cmd.exe", path=env["PATH"]) == str(bindir / "cmd.exe")
     out = subprocess.run(
         ["bash", str(RUNNER), str(exe)], text=True, capture_output=True, env=env, check=False, timeout=300
@@ -102,3 +112,9 @@ def test_runner_stages_the_unicode_name_table_for_the_sw_proto_lib_tests(tmp_pat
     staged = _staged(tmp_path, "sw_proto-0123456789abcdef.exe")
     assert TSV in staged, f"sw-proto lib 測試在執行期讀 {TSV}，staging 缺少此檔"
     assert (tmp_path / "staged.txt").is_file()
+
+
+@needs_bash
+def test_runner_stages_both_formal_binaries_for_windows_lifecycle(tmp_path: Path) -> None:
+    _staged(tmp_path, "windows_lifecycle-0123456789abcdef.exe", lifecycle=True)
+    assert {"serialwrap.exe", "serialwrapd.exe"} <= set((tmp_path / "binaries.txt").read_text().splitlines())

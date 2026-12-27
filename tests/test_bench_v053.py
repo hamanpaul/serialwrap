@@ -517,6 +517,18 @@ def test_collect_turns_worker_exceptions_into_missing_rounds():
     assert judge.rejudge(raw, SPECS)[0].verdict == judge.VERDICT_INSUFFICIENT
 
 
+def test_collect_preserves_raw_idle_counters_with_round_and_side():
+    def runner(side, variant, scenario, rnd, warm):
+        return _result(extras={"idle_sample": {"start": {"t": rnd}, "wake_per_s": None if side == "cand" else 0.5}})
+
+    _, log = schedule.collect("idle_conn4", ["idle.cpu_ms_60s.s1"], "host", 2, runner,
+                              load_fn=lambda: 1.0, warmup=False)
+    samples = log["samples"]
+    assert [(s["round"], s["side"]) for s in samples] == [(0, "base"), (0, "cand"), (1, "cand"), (1, "base")]
+    assert samples[0]["extras"]["idle_sample"]["start"] == {"t": 0}
+    assert samples[1]["extras"]["idle_sample"]["wake_per_s"] is None
+
+
 def test_collect_uses_the_workers_reason_when_a_metric_is_withheld():
     def runner(side, variant, scenario, rnd, warm):
         return schedule.RunResult(values={"a": 1.0, "b": None}, load=[1.0], procs=600.0,
@@ -643,6 +655,31 @@ def test_cli_size_product_verdict_from_real_file_sizes(tmp_path):
     cli.main(_measure_args(tmp_path, base, cand2), cli.Deps(runner=_boom_runner, stripper=None, metrics_trusted=True),
              out=lambda m: None)
     assert _report_rows(tmp_path)[("size.linux_daemon_bytes", "host")]["verdict"] == judge.VERDICT_MISSED
+
+
+def test_cli_custom_baseline_label_accepts_complete_explicit_hashes(tmp_path):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _measure_args(tmp_path, base, cand, "--base-label", "707226f95")
+    rc = cli.main(argv, cli.Deps(runner=_boom_runner, stripper=None), out=lambda m: None)
+    assert rc == 0
+    meta = json.loads((tmp_path / "out" / "t.json").read_text(encoding="utf-8"))["meta"]
+    assert meta["base_label"] == "707226f95"
+    assert all(info["verified"] for info in meta["artifacts"]["base"].values())
+
+
+@pytest.mark.parametrize("incomplete", [False, True])
+def test_cli_custom_baseline_label_still_refuses_missing_or_wrong_hashes(tmp_path, incomplete):
+    base, cand = _bins(tmp_path, "base"), _bins(tmp_path, "cand", b"z")
+    argv = _measure_args(tmp_path, base, cand, "--base-label", "707226f95")
+    idx = argv.index("--base-sha256")
+    if incomplete:
+        del argv[idx:idx + 2]
+    else:
+        argv[idx + 1] = "serialwrapd=" + "0" * 64
+    errs = []
+    assert cli.main(argv, cli.Deps(runner=_boom_runner), out=lambda m: None, err=errs.append) == cli.RC_HASH
+    assert errs
+    assert not (tmp_path / "out").exists()
 
 
 def test_cli_size_self_comparison_is_calibration_with_ratio_one(tmp_path):
@@ -1004,7 +1041,8 @@ def _sizer(p, cmd):
 
 def test_size_gate_config_is_warn_only_for_now_and_has_plan_limits():
     cfg = size_gate.load_config()
-    assert cfg["mode"] == "warn"  # E4 定案後才改 fail；改之前須同步更新本測試與文件
+    # 保留凍結的案例名稱；E9 體積達標後，實際設定必須以非零結束碼拒絕超限。
+    assert cfg["mode"] == "fail"
     assert cfg["limits"]["linux"] == {"serialwrapd": 5_067_526, "serialwrap": 3_610_910}
     assert cfg["limits"]["windows"] == {"serialwrapd.exe": 5_068_700, "serialwrap.exe": 3_623_257}
 

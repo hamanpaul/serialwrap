@@ -142,8 +142,8 @@ python3 -m scripts.rust.bench_v053 report /tmp/sw.bench-out.X/wal-*.json --plan-
 
 `size-gate` 對 `--bin-dir` 內的執行檔**複本**剝符號後比對 `scripts/rust/bench_v053/size_limits.json` 的門檻，不動 bundle 本身。CI 的 `rust.yml` 在建置 Stage 2 bundle 後執行一次。
 
-- `mode: "warn"`（目前）：超限只輸出 `::warning::`，結束碼 0。
-- `mode: "fail"`：超限結束碼 1。E4 定案後只需改這一個欄位。
+- `mode: "fail"`（目前）：任一檔超過上限即結束碼 1。
+- `mode: "warn"`：超限只輸出 `::warning::`，結束碼 0；只供調整期間暫時使用。
 - 缺檔、strip 失敗屬基礎設施錯誤，不論模式一律結束碼 2。
 
 ## 限制

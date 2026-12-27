@@ -157,6 +157,7 @@ pub fn pause_on_snapshot_accepted(
         resume_rx,
     });
     rx.set_snapshot_wait_accepted_hook_for_test(Some(watch.hook()));
+    rx.wake_snapshot_observer_for_test();
     (matched_rx, resume_tx)
 }
 
@@ -187,6 +188,7 @@ pub fn pause_on_snapshot_evaluated(
         resume_rx,
     });
     rx.set_snapshot_wait_evaluated_hook_for_test(Some(watch.hook()));
+    rx.wake_snapshot_observer_for_test();
     (matched_rx, resume_tx)
 }
 
@@ -210,6 +212,11 @@ pub const DEVICE_BY_ID: &str = "/s/by-id/usb-A";
 pub const REAL_PATH: &str = "/fake/tty-A";
 const START_MONO_NS: u64 = 1_000_000_000;
 const START_WALL_US: i64 = 1_790_000_000_000_000;
+
+thread_local! {
+    /// 下一個由本執行緒建立的 ManagerRig 採用的 `windows.serial_console` 設定；用過即清。
+    pub static NEXT_SERIAL_CONSOLE: std::cell::RefCell<Option<sw_proto::config_types::SerialConsoleMap>> = const { std::cell::RefCell::new(None) };
+}
 
 pub const SHELL_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, act_no: 1, alias: t+1, device_by_id: /s/by-id/usb-A}\n";
 pub const PASSTHROUGH_PROFILE: &str = "profiles:\n  p:\n    platform: passthrough\n    ready_probe: ''\ntargets:\n  - {com: COM0, profile: p, act_no: 1, alias: p+1, device_by_id: /s/by-id/usb-A}\n";
@@ -836,6 +843,8 @@ impl CoreHarness {
         while left > Duration::ZERO {
             let step = left.min(Duration::from_secs(1));
             left -= step;
+            // sans-IO core 要先代收 reader 的完成通知，才可等待所有執行緒靜止。
+            self.settle_pending_reader_finalize_for_test();
             self.clock.settle("CoreHarness::advance 推進前");
             self.clock.advance(step);
             let now = self.clock.mono_ns();
@@ -1604,6 +1613,9 @@ impl EffectExecutor for RigExec {
                 if let Some(hub) = self.hub.as_ref() {
                     hub.close(&client_id);
                 }
+            }
+            Effect::ConsoleStopSerial => {
+                if let Some(hub) = self.hub.as_ref() { hub.stop_serial(); }
             }
             Effect::ConsoleCloseAll => {
                 if let Some(hub) = self.hub.as_ref() {
@@ -3609,7 +3621,7 @@ fn assemble_manager(
         uart_excl: Arc::new(RigExcl::for_serial(&serial)),
         console,
         console_ports: Default::default(),
-        windows_serial_console: None,
+        windows_serial_console: NEXT_SERIAL_CONSOLE.with(|next| next.borrow_mut().take()),
         caps: sw_pal::fakes::posix_caps(),
         wal: wal.clone(),
         registry: registry.clone(),
@@ -4275,6 +4287,7 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::ConsoleOut { .. } => "ConsoleOut",
         Effect::ConsoleClose { .. } => "ConsoleClose",
         Effect::ConsoleCloseAll => "ConsoleCloseAll",
+        Effect::ConsoleStopSerial => "ConsoleStopSerial",
         Effect::ConsoleCloseAllExcept { .. } => "ConsoleCloseAllExcept",
         Effect::ConsoleInputBarrier { .. } => "ConsoleInputBarrier",
         Effect::ConsoleAdopt { .. } => "ConsoleAdopt",

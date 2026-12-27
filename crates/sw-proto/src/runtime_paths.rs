@@ -26,7 +26,7 @@ impl EnvSnapshot {
     /// 由鍵值對建立快照（鍵大小寫敏感）；重複鍵以後者為準（與 `dict(pairs)` 相同）。
     pub fn from_pairs<I: IntoIterator<Item = (String, String)>>(it: I) -> Self {
         EnvSnapshot {
-            vars: it.into_iter().collect(),
+            vars: crate::sort::collect_btree_map(it),
             fold_upper: false,
         }
     }
@@ -35,7 +35,7 @@ impl EnvSnapshot {
     /// Windows 平台的 `SysEnv` 應以此建構，否則 `serialwrap_*` 小寫設定會查不到。
     pub fn from_pairs_fold_upper<I: IntoIterator<Item = (String, String)>>(it: I) -> Self {
         EnvSnapshot {
-            vars: it.into_iter().map(|(k, v)| (k.to_uppercase(), v)).collect(),
+            vars: crate::sort::collect_btree_map(it.into_iter().map(|(k, v)| (k.to_uppercase(), v))),
             fold_upper: true,
         }
     }

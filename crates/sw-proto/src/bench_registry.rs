@@ -110,7 +110,7 @@ fn parse_entry(code: &str, raw: &YValue) -> Result<BenchEntry, BenchConfigError>
         unexpected.push(py_str_of(key));
     }
     if !unexpected.is_empty() {
-        unexpected.sort();
+        crate::sort::stable_sort(&mut unexpected);
         return Err(invalid(format!(
             "bench \"{code}\" 包含不支援欄位 {}；benches.yaml 必須維持 provider-neutral，只能使用 {}",
             unexpected.join(", "),
@@ -200,7 +200,7 @@ pub fn load_benches(text: &str) -> Result<BTreeMap<String, BenchEntry>, BenchCon
         }
     }
     if !unknown_roots.is_empty() {
-        unknown_roots.sort();
+        crate::sort::stable_sort(&mut unknown_roots);
         return Err(invalid(format!(
             "benches.yaml 包含不支援根欄位 {}；只能使用 benches",
             unknown_roots.join(", "),

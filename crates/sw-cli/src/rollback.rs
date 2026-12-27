@@ -3477,7 +3477,7 @@ fn snapshot_hashes(ctx: &CliCtx<'_>, dir: &Path) -> Result<Vec<(String, String)>
     for (relative, path) in files {
         hashes.push((relative, hash_path(ctx, &path)?));
     }
-    hashes.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    sw_proto::sort::stable_sort_by(&mut hashes, |a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     Ok(hashes)
 }
 

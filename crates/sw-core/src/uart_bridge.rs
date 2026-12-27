@@ -565,6 +565,7 @@ pub struct ActorDispatchGate {
     state: Mutex<ActorDispatchGateState>,
     changed: Condvar,
     prompt_regex: Mutex<Option<Arc<PyRegex>>>,
+    event_wakers: Mutex<Vec<Sender<()>>>,
     /// issue 415（G7）：與 `ActorDispatchGateState::quiet_hint` 同一個旗標；沒有結案觀察時不取 state 鎖。
     quiet_hint: Arc<AtomicBool>,
     #[cfg(feature = "test-fakes")]
@@ -582,6 +583,7 @@ impl ActorDispatchGate {
             state: Mutex::new(state),
             changed: Condvar::new(),
             prompt_regex: Mutex::new(None),
+            event_wakers: Mutex::new(Vec::new()),
             quiet_hint,
             #[cfg(feature = "test-fakes")]
             hook: Mutex::new(None),
@@ -595,6 +597,9 @@ impl ActorDispatchGate {
         #[cfg(feature = "test-fakes")]
         self.settle_gen.fetch_add(1, Ordering::SeqCst);
         self.changed.notify_all();
+        self.event_wakers.lock().unwrap_or_else(|e| e.into_inner()).retain(|tx| {
+            !matches!(tx.try_send(()), Err(crossbeam_channel::TrySendError::Disconnected(())))
+        });
     }
 
     #[cfg(test)]
@@ -789,7 +794,7 @@ impl Drop for ActorDispatchGuard {
 const IO_POLL: Duration = Duration::from_millis(200);
 const RX_RATE_WINDOW_NS: u64 = 10_000_000_000;
 const RX_RATE_WINDOW_MAX: usize = 4096;
-const RX_WAIT_CLOCK_SLICE: Duration = Duration::from_millis(50);
+
 const DATA_SEND_POLL: Duration = Duration::from_millis(50);
 /// issue 361（R361-1）：保留的發布邊界上限。
 const LOGIN_PUBLICATIONS_MAX: usize = 1024;
@@ -928,6 +933,8 @@ impl Drop for RawPublicationTestGuard {
 #[derive(Default)]
 struct RxReaderGate {
     in_flight: usize,
+    #[cfg(feature = "test-fakes")]
+    test_idle_waiters: usize,
     finalizing: bool,
     finalize_pending: bool,
     finalize_wake_sent: bool,
@@ -1140,6 +1147,8 @@ pub struct RxShared {
     #[cfg(feature = "test-fakes")]
     before_wal_hook: Mutex<Option<BeforeWatermarkHook>>,
     #[cfg(feature = "test-fakes")]
+    reader_snapshot_wait_hook: Mutex<Option<SnapshotWaitEnterHook>>,
+    #[cfg(feature = "test-fakes")]
     before_receive_sequence_hook: Mutex<Option<BeforeWatermarkHook>>,
     #[cfg(feature = "test-fakes")]
     before_terminal_snapshot_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1168,6 +1177,8 @@ pub struct RxShared {
     /// r2f4 測試觀察：主 reader 已處理一次有效空讀後通知等待者。
     #[cfg(feature = "test-fakes")]
     r2f4_idle_read_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(feature = "test-fakes")]
+    r2f4_idle_probe_requested: AtomicBool,
     /// r2f4 測試同步：暫停在非空 RX 遮罩前，且只觸發一次。
     #[cfg(feature = "test-fakes")]
     r2f4_before_mask_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -1204,6 +1215,9 @@ pub struct RxShared {
     /// 一次性觀察實際交給 Condvar 的等待長度；回呼只可傳送數值，不可回讀 RX。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_sleep_hook: Mutex<Option<Arc<dyn Fn(Mono, Duration) + Send + Sync>>>,
+    /// 每次命令等待返回時是否收到時鐘通知；用來分辨通知與真實逾時。
+    #[cfg(feature = "test-fakes")]
+    clock_wakes_for_test: Mutex<Vec<bool>>,
     /// 測試交錯：predicate 已依 snapshot 完成評估、等待器尚未重取 RX 鎖時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_evaluated_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -1579,6 +1593,8 @@ impl RxShared {
             #[cfg(feature = "test-fakes")]
             before_wal_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            reader_snapshot_wait_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             before_receive_sequence_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             before_terminal_snapshot_hook: Mutex::new(None),
@@ -1599,6 +1615,8 @@ impl RxShared {
             post_line_drain_wait_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             r2f4_idle_read_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            r2f4_idle_probe_requested: AtomicBool::new(false),
             #[cfg(feature = "test-fakes")]
             r2f4_before_mask_hook: Mutex::new(None),
             run_cancel_gen: AtomicU64::new(0),
@@ -1622,6 +1640,8 @@ impl RxShared {
             snapshot_wait_enter_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_sleep_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            clock_wakes_for_test: Mutex::new(Vec::new()),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_evaluated_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -1720,6 +1740,9 @@ impl RxShared {
                     if let Some(rx) = weak.as_ref().and_then(Weak::upgrade) {
                         let _window = rx.inner.try_lock();
                         rx.changed.notify_all();
+                        rx.wakers.lock().unwrap_or_else(|e| e.into_inner()).retain(|tx| {
+                            !matches!(tx.try_send(()), Err(crossbeam_channel::TrySendError::Disconnected(())))
+                        });
                     }
                 }),
         )
@@ -1727,7 +1750,7 @@ impl RxShared {
 
     /// 測試決定性（二）：reader 進入讀取等待前的附加喚醒條件。
     ///
-    /// reader 在讀取逾時後才處理兩種由「讀取以外」觸發的工作：human 密碼窗口到期（假時鐘期限）與延後交付的
+    /// reader 在被喚醒後處理兩種由「讀取以外」觸發的工作：human 密碼窗口到期（假時鐘期限）與延後交付的
     /// secret echo RX（TX 開始或窗口解除後交付）。兩者存在時，假時鐘到期或 RX 世代前進即視為待喚醒，
     /// 觀察者等 reader 下一次讀取逾時處理完才算靜止。
     #[cfg(feature = "test-fakes")]
@@ -1737,11 +1760,11 @@ impl RxShared {
     ) -> Option<sw_pal::fakes::settle::HintGuard> {
         use sw_pal::fakes::settle::{hint, ParkSpec};
         let seen = self.settle_gen.load(Ordering::SeqCst);
-        let deadline = self
-            .secret_echo
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .human_window_deadline;
+        let deadline = {
+            let window = self.secret_echo.lock().unwrap_or_else(|error| error.into_inner());
+            window.human_window_deadline
+                .filter(|_| !window.human_input_open && window.human_writes_in_flight == 0)
+        };
         if deadline.is_none() && !deferred_rx {
             return None;
         }
@@ -1749,7 +1772,12 @@ impl RxShared {
         if let Some(deadline) = deadline {
             spec = spec.wake_at(deadline);
         }
-        Some(hint(spec))
+        let weak = self.settle_self.get().cloned();
+        Some(hint(spec.poke(move || {
+            if let Some(rx) = weak.as_ref().and_then(Weak::upgrade) {
+                rx.wake_reader();
+            }
+        })))
     }
 
     #[doc(hidden)]
@@ -2818,26 +2846,7 @@ impl RxShared {
 
     #[cfg(feature = "test-fakes")]
     pub fn wait_for_reader_idle_for_test(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut gate = self
-            .reader_gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        while gate.in_flight > 0 {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return false;
-            }
-            let (next, result) = self
-                .reader_gate_changed
-                .wait_timeout(gate, remaining)
-                .unwrap_or_else(|error| error.into_inner());
-            gate = next;
-            if result.timed_out() && gate.in_flight > 0 {
-                return false;
-            }
-        }
-        true
+        self.with_reader_quiescent_for_test(timeout, |_| ()).is_some()
     }
 
     #[cfg(feature = "test-fakes")]
@@ -2931,7 +2940,11 @@ impl RxShared {
             .reader_gate
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        while gate.finalizing {
+        loop {
+            let blocked = gate.finalizing;
+            #[cfg(feature = "test-fakes")]
+            let blocked = blocked || gate.test_idle_waiters > 0;
+            if !blocked { break; }
             gate = self
                 .reader_gate_changed
                 .wait(gate)
@@ -2961,6 +2974,9 @@ impl RxShared {
         if gate.in_flight > 0 {
             gate.finalize_pending = true;
             gate.finalize_wake_sent = false;
+            drop(gate);
+            // 無資料時 read 可永久停放；結算要求本身必須解除在途 read。
+            self.wake_reader();
             return None;
         }
         gate.finalize_pending = false;
@@ -2974,26 +2990,37 @@ impl RxShared {
         Some(result)
     }
 
-    /// 測試用：暫停下一次 read，並在不排程產品 finalize 的情況下觀察目前 RX dispatch 水位。
+    /// 測試用：產品的封口區是否已結束，下一筆 read 可以開始。
+    #[cfg(all(test, feature = "test-fakes"))]
+    pub(crate) fn reader_gate_open_for_test(&self) -> bool {
+        !self.reader_gate.lock().unwrap_or_else(|error| error.into_inner()).finalizing
+    }
+
+    /// 測試用：先封住下一筆 read、喚醒在途 read，再觀察已發布水位；不排程產品 finalize。
     #[cfg(feature = "test-fakes")]
-    pub(crate) fn try_with_reader_quiescent_for_test<T>(
+    pub(crate) fn with_reader_quiescent_for_test<T>(
         &self,
+        timeout: Duration,
         f: impl FnOnce((u64, u64)) -> T,
     ) -> Option<T> {
-        let mut gate = self
-            .reader_gate
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if gate.finalizing || gate.in_flight > 0 {
-            return None;
+        let deadline = Instant::now() + timeout;
+        {
+            let mut gate = self.reader_gate.lock().unwrap_or_else(|error| error.into_inner());
+            gate.test_idle_waiters += 1;
         }
-        gate.finalizing = true;
+        let pause = RxTestReaderPause { rx: self };
+        self.wake_reader();
+        let mut gate = self.reader_gate.lock().unwrap_or_else(|error| error.into_inner());
+        while gate.in_flight > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { return None; }
+            let (next, _) = self.reader_gate_changed.wait_timeout(gate, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            gate = next;
+        }
         drop(gate);
-
-        let release_gate = RxReaderFinalizeGate { rx: self };
-        let watermark = self.watermark();
-        let result = f(watermark);
-        drop(release_gate);
+        let result = f(self.watermark());
+        drop(pause);
         Some(result)
     }
 
@@ -3043,6 +3070,12 @@ impl RxShared {
         true
     }
 
+    /// issue 383：等待 RX 發布前的單次事件，供測試固定 reader 與 RPC 的先後順序。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_reader_snapshot_wait_hook_for_test(&self, hook: Option<SnapshotWaitEnterHook>) {
+        *self.reader_snapshot_wait_hook.lock().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
     #[cfg(feature = "test-fakes")]
     pub fn wait_for_reader_snapshot_for_test(
         &self,
@@ -3050,6 +3083,10 @@ impl RxShared {
         expected_snapshot_end: u64,
         timeout: Duration,
     ) -> bool {
+        let hook = self.reader_snapshot_wait_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(hook) = hook {
+            hook();
+        }
         let deadline = Instant::now() + timeout;
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         loop {
@@ -3110,6 +3147,10 @@ impl RxShared {
             }
         }
     }
+
+    /// 測試觀察者註冊後要求重看目前 snapshot；不依賴週期輪詢。
+    #[cfg(feature = "test-fakes")]
+    pub fn wake_snapshot_observer_for_test(&self) { self.wake_all(); }
 
     #[cfg(feature = "test-fakes")]
     pub fn set_snapshot_wait_match_hook_for_test(
@@ -3288,6 +3329,29 @@ impl RxShared {
         }
     }
 
+    fn wake_reader(&self) {
+        if let Some(drain) = self.reader_drain.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            drain.waker.wake();
+        }
+    }
+
+    fn reader_wait(&self, now: Mono) -> Option<Duration> {
+        let window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = window.human_window_deadline
+            .filter(|_| !window.human_input_open && window.human_writes_in_flight == 0)
+            .map(|at| Duration::from_nanos(at.saturating_sub(now)));
+        match (deadline, sw_pal::clock::idle_safety_interval()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn reader_needs_idle_confirmation(&self, now: Mono) -> bool {
+        let window = self.secret_echo.lock().unwrap_or_else(|error| error.into_inner());
+        window.human_input_open || window.human_writes_in_flight > 0
+            || window.human_window_deadline.is_some_and(|at| now >= at)
+    }
+
     fn take_reader_drain_requests(&self, epoch: u64) -> Vec<Sender<bool>> {
         let requests_rx = self
             .reader_drain
@@ -3374,6 +3438,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
         SecretEchoGuard { start_from }
     }
@@ -3386,6 +3451,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -3510,6 +3576,7 @@ impl RxShared {
         window.human_writes_in_flight = window.human_writes_in_flight.saturating_add(1);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
         started_new_line
     }
@@ -3548,6 +3615,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -3558,6 +3626,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -4068,6 +4137,7 @@ impl RxShared {
         }
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -4118,6 +4188,7 @@ impl RxShared {
         window.human_prompt_seen = false;
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -4129,6 +4200,7 @@ impl RxShared {
         window.human_window_generation = window.human_window_generation.saturating_add(1);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -4142,10 +4214,14 @@ impl RxShared {
     /// r2f4 ServiceRig：通知測試主 reader 已處理有效空讀（TimedOut 或 Data(0)）。
     #[cfg(feature = "test-fakes")]
     pub fn r2f4_set_idle_read_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let request = hook.is_some();
         *self
             .r2f4_idle_read_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hook;
+        self.r2f4_idle_probe_requested.store(request, Ordering::Release);
+        // 註冊讀空觀察點本身是控制事件；事件化 reader 不會為測試鉤子週期輪詢。
+        self.wake_reader();
     }
 
     #[cfg(feature = "test-fakes")]
@@ -4183,6 +4259,7 @@ impl RxShared {
 
     #[cfg(feature = "test-fakes")]
     fn r2f4_observe_idle_read_for_test(&self) {
+        self.r2f4_idle_probe_requested.store(false, Ordering::Release);
         let hook = self
             .r2f4_idle_read_hook
             .lock()
@@ -4201,6 +4278,7 @@ impl RxShared {
         Self::finish_human_secret_window_line_locked(&mut window, now_mono_ns);
         drop(window);
         self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
+        self.wake_reader();
         self.wake_all();
     }
 
@@ -5377,7 +5455,36 @@ impl RxShared {
             .trimmed
     }
 
-    /// 以 condvar 等待 `re` 命中（非輪詢）；逾時回 `None`。
+    /// 先訂閱 RX 與 gate，再檢查狀態；容量一的通知保留檢查到停放間發生的變更。
+    fn subscribe_rx_events(&self, clock: &dyn Clock) -> (crossbeam_channel::Receiver<()>, sw_pal::clock::ClockChanges) {
+        let (tx, rx) = bounded(1);
+        self.wakers.lock().unwrap_or_else(|e| e.into_inner()).push(tx.clone());
+        self.actor_dispatch_gate.event_wakers.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
+        (rx, clock.subscribe_changes())
+    }
+
+    fn wait_rx_event<'a>(
+        &'a self, window: MutexGuard<'a, RxWindow>, at: Mono, clock: &dyn Clock,
+        events: &(crossbeam_channel::Receiver<()>, sw_pal::clock::ClockChanges),
+    ) -> MutexGuard<'a, RxWindow> {
+        drop(window);
+        // 命令只觀察時間，不能使用會自行推進假時鐘的 sleep／wait_until_or_cancel。
+        // 時鐘與 RX 均在判定前訂閱；任一事件到來即回上層重新判定 Q／C／D。
+        let remaining = Duration::from_nanos(at.saturating_sub(clock.mono_ns()));
+        let mut select = crossbeam_channel::Select::new();
+        select.recv(&events.0);
+        select.recv(&events.1);
+        #[cfg(feature = "test-fakes")]
+        self.observe_snapshot_sleep_for_test(clock.mono_ns(), remaining);
+        let _ = select.ready_timeout(remaining);
+        let _ = events.0.try_recv();
+        let _clock_changed = events.1.try_recv().is_ok();
+        #[cfg(feature = "test-fakes")]
+        self.clock_wakes_for_test.lock().unwrap_or_else(|e| e.into_inner()).push(_clock_changed);
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 以 RX／控制事件等待 `re` 命中；逾時回 `None`。
     pub fn wait_for_regex(
         &self,
         re: &PyRegex,
@@ -5493,6 +5600,7 @@ impl RxShared {
         evidence_of: impl Fn(&T) -> Option<&str>,
         authority: impl Fn() -> OpAuthority,
     ) -> SnapshotWaitResult<T> {
+        let events = self.subscribe_rx_events(clock);
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = self
             .snapshot_wait_enter_hook
@@ -5614,15 +5722,13 @@ impl RxShared {
                     let pending_at = pending_quiet_due(&human).filter(|at| *at > now);
                     let wake_at = deadline.min(due).min(cap_at.unwrap_or(Mono::MAX))
                         .min(pending_at.unwrap_or(Mono::MAX));
-                    let wait_for = Duration::from_nanos(wake_at.saturating_sub(now))
-                        .min(RX_WAIT_CLOCK_SLICE);
+                    let wait_for = Duration::from_nanos(wake_at.saturating_sub(now));
                     #[cfg(feature = "test-fakes")]
                     let _settle = self.settle_park("RxShared 靜置等待", now);
                     drop(human);
                     #[cfg(feature = "test-fakes")]
                     self.observe_snapshot_sleep_for_test(now, wait_for);
-                    let (next, _) = self.changed.wait_timeout(window, wait_for)
-                        .unwrap_or_else(|error| error.into_inner());
+                    let next = self.wait_rx_event(window, now.saturating_add(wait_for.as_nanos() as u64), clock, &events);
                     drop(next);
                     continue;
                 }
@@ -5630,14 +5736,11 @@ impl RxShared {
             if window.tx_submit_pending {
                 let checked_at = clock.mono_ns();
                 let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
-                let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+                let wait_for = remaining;
                 #[cfg(feature = "test-fakes")]
                 let _settle = self.settle_park("RxShared 等 TX 提交結束", checked_at);
                 drop(human);
-                let (next, _) = self
-                    .changed
-                    .wait_timeout(window, wait_for)
-                    .unwrap_or_else(|error| error.into_inner());
+                let next = self.wait_rx_event(window, checked_at.saturating_add(wait_for.as_nanos() as u64), clock, &events);
                 drop(next);
                 continue;
             }
@@ -5734,14 +5837,11 @@ impl RxShared {
                 }
                 let checked_at = clock.mono_ns();
                 let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
-                let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+                let wait_for = remaining;
                 #[cfg(feature = "test-fakes")]
                 let _settle = self.settle_park("RxShared 等 RX 發布", checked_at);
                 drop(human);
-                let (next, _) = self
-                    .changed
-                    .wait_timeout(window, wait_for)
-                    .unwrap_or_else(|error| error.into_inner());
+                let next = self.wait_rx_event(window, checked_at.saturating_add(wait_for.as_nanos() as u64), clock, &events);
                 drop(next);
                 continue;
             }
@@ -5843,7 +5943,7 @@ impl RxShared {
             let wake_at = deadline.min(pending_quiet_due(&human)
                 .filter(|at| *at > checked_at).unwrap_or(Mono::MAX));
             let remaining = Duration::from_nanos(wake_at.saturating_sub(checked_at));
-            let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+            let wait_for = remaining;
             // 測試決定性（二）：在仍持有 gate 狀態與視窗鎖時讀取判定時刻的世代並停放。本輪若要先呼叫測試 hook
             // （會放掉鎖），hook 返回、重新取鎖之後才以同一組世代停放：hook 期間的任何變更都已推進世代，停放即視為
             // 待喚醒（不會把「判定之後才到的 RX」誤判為靜止）。
@@ -5871,10 +5971,7 @@ impl RxShared {
             };
             #[cfg(feature = "test-fakes")]
             self.observe_snapshot_sleep_for_test(checked_at, wait_for);
-            let (next, _) = self
-                .changed
-                .wait_timeout(window, wait_for)
-                .unwrap_or_else(|error| error.into_inner());
+            let next = self.wait_rx_event(window, checked_at.saturating_add(wait_for.as_nanos() as u64), clock, &events);
             drop(next);
         }
         #[cfg(feature = "test-fakes")]
@@ -5980,6 +6077,7 @@ impl RxShared {
     where
         F: Fn(&str) -> bool,
     {
+        let events = self.subscribe_rx_events(clock);
         #[cfg(feature = "test-fakes")]
         self.regex_wait_starts.fetch_add(1, Ordering::AcqRel);
         #[cfg(feature = "test-fakes")]
@@ -6040,13 +6138,10 @@ impl RxShared {
             }
             let checked_at = clock.mono_ns();
             let remaining = Duration::from_nanos(deadline.saturating_sub(checked_at));
-            let wait_for = remaining.min(RX_WAIT_CLOCK_SLICE);
+            let wait_for = remaining;
             #[cfg(feature = "test-fakes")]
             let _settle = self.settle_park("RxShared 文字等待", checked_at);
-            let (next, _) = self
-                .changed
-                .wait_timeout(window, wait_for)
-                .unwrap_or_else(|error| error.into_inner());
+            let next = self.wait_rx_event(window, checked_at.saturating_add(wait_for.as_nanos() as u64), clock, &events);
             window = next;
         }
         None
@@ -6086,8 +6181,20 @@ impl Drop for RxReaderInFlight<'_> {
         self.rx.reader_gate_changed.notify_all();
         drop(gate);
         if let Some(sender) = wake_actor {
-            let _ = sender.send(ControlEvent::Tick);
+            let _ = sender.send(ControlEvent::CheckDeadlines);
         }
+    }
+}
+
+#[cfg(feature = "test-fakes")]
+struct RxTestReaderPause<'a> { rx: &'a RxShared }
+
+#[cfg(feature = "test-fakes")]
+impl Drop for RxTestReaderPause<'_> {
+    fn drop(&mut self) {
+        let mut gate = self.rx.reader_gate.lock().unwrap_or_else(|error| error.into_inner());
+        gate.test_idle_waiters -= 1;
+        self.rx.reader_gate_changed.notify_all();
     }
 }
 
@@ -8143,6 +8250,7 @@ fn spawn_reader_inner(
             let mut sentinel = std::mem::take(&mut ctx.sentinel);
             let mut buf = [0u8; 8192];
             let mut error = None;
+            let mut check_idle_after_io = false;
             let mut publisher = ReaderPublisher {
                 ctx: &ctx,
                 stop: &stop,
@@ -8178,7 +8286,23 @@ fn spawn_reader_inner(
                 let settle_hint = ctx
                     .rx
                     .reader_settle_hint_for_test(!publisher.deferred_rx.is_empty());
-                let read = reader.read(&mut buf, Some(IO_POLL));
+                // 先記錄／訂閱外部變更，再取期限；waker 的黏著通知涵蓋檢查與停放間的變動。
+                // 舊式 sentinel 沒有可合併的事件來源，僅該相容路徑保留原週期。
+                // RX／控制事件後，開啟中或已到期的窗口只補一次非阻塞讀空確認，不另排輪詢。
+                #[cfg(feature = "test-fakes")]
+                let test_probe = ctx.rx.r2f4_idle_probe_requested.load(Ordering::Acquire);
+                #[cfg(not(feature = "test-fakes"))]
+                let test_probe = false;
+                let timeout = if test_probe || (std::mem::take(&mut check_idle_after_io)
+                    && ctx.rx.reader_needs_idle_confirmation(ctx.clock.mono_ns()))
+                {
+                    Some(Duration::ZERO)
+                } else if publisher.sentinel.is_some() {
+                    Some(ctx.rx.reader_wait(ctx.clock.mono_ns()).unwrap_or(IO_POLL).min(IO_POLL))
+                } else {
+                    ctx.rx.reader_wait(ctx.clock.mono_ns())
+                };
+                let read = reader.read(&mut buf, timeout);
                 #[cfg(feature = "test-fakes")]
                 drop(settle_hint);
                 match read {
@@ -8199,6 +8323,7 @@ fn spawn_reader_inner(
                         publisher.drain_sentinel_input();
                     }
                     Ok(ReadOutcome::Data(count)) => {
+                        check_idle_after_io = true;
                         let raw = &buf[..count.min(buf.len())];
                         // 測試決定性（二）步驟 1：延遲注入點（test-fakes）。
                         #[cfg(feature = "test-fakes")]
@@ -8217,6 +8342,7 @@ fn spawn_reader_inner(
                         ctx.clock.sleep(IO_POLL);
                     }
                     Ok(_outcome @ (ReadOutcome::Woken | ReadOutcome::TimedOut)) => {
+                        check_idle_after_io = matches!(_outcome, ReadOutcome::Woken);
                         drop(read_in_flight);
                         if publisher.flush_secret_echo() {
                             break;
@@ -8224,6 +8350,7 @@ fn spawn_reader_inner(
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
+                        // Woken 只有控制通知，並未證明裝置讀空；到期後下一次零期限讀取再結算。
                         if matches!(_outcome, ReadOutcome::TimedOut)
                             && publisher.settle_human_window_if_idle(human_window_generation)
                         {
@@ -10368,6 +10495,76 @@ mod issue264_half_line_tests {
         HumanLineTx { op_id, client_id: Some("c"), opens_lines: true }
     }
 
+    /// J23：沒有 RX 或控制事件時只等命令期限，不以 50 ms 定時重查。
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn j23_command_wait_does_not_advance_injected_clock() {
+        let rx = RxShared::new(1024, 0);
+        let clock = FakeClock::new();
+        let (entered, waiting) = crossbeam_channel::bounded(1);
+        let (resume, resumed) = crossbeam_channel::bounded(1);
+        *rx.snapshot_wait_sleep_hook.lock().unwrap() = Some(Arc::new(move |_, wait| {
+            assert_eq!(wait, Duration::from_secs(120));
+            entered.send(()).unwrap();
+            resumed.recv_timeout(Duration::from_secs(30)).unwrap();
+        }));
+        let waiting_rx = rx.clone();
+        let waiting_clock = clock.clone();
+        let (finished, result) = crossbeam_channel::bounded(1);
+        let waiter = std::thread::spawn(move || {
+            let found = waiting_rx.wait_for_match_from(0, Duration::from_secs(120),
+                &*waiting_clock, |_| false);
+            finished.send(found.is_some()).unwrap();
+        });
+        // 期限與訂閱已建立才推進；邏輯期限長於保護時間，真實逾時不能掩蓋漏訂閱。
+        waiting.recv_timeout(Duration::from_secs(30)).expect("等待者已建立期限");
+        assert_eq!(clock.mono_ns(), 0, "命令等待者不得推進注入的時鐘");
+        clock.advance(Duration::from_nanos(120_000_000_000 - 1));
+        // J30：第一次放行後必須重判，再以剩餘 1 ns 進入第二次停放。
+        let (reentered, rewaiting) = crossbeam_channel::bounded(1);
+        let (reresume, reresumed) = crossbeam_channel::bounded(1);
+        *rx.snapshot_wait_sleep_hook.lock().unwrap() = Some(Arc::new(move |at, wait| {
+            assert_eq!(at, 120_000_000_000 - 1);
+            assert_eq!(wait, Duration::from_nanos(1));
+            reentered.send(()).unwrap();
+            reresumed.recv_timeout(Duration::from_secs(30)).unwrap();
+        }));
+        resume.send(()).unwrap();
+        let parked_again = rewaiting.recv_timeout(Duration::from_secs(30));
+        if parked_again.is_err() { clock.advance(Duration::from_nanos(1)); rx.wake_all(); }
+        assert!(parked_again.is_ok(), "期限前重判必須再次停放，提早逾時不可通過");
+        assert!(result.try_recv().is_err(), "期限前 1 ns 不得逾時");
+        clock.advance(Duration::from_nanos(1));
+        reresume.send(()).unwrap();
+        // 成功路徑只有時鐘通知；RX 喚醒只能用於失敗後清理。
+        let done = result.recv_timeout(Duration::from_secs(30));
+        if done.is_err() { rx.wake_all(); }
+        waiter.join().unwrap();
+        assert!(!done.expect("只靠時鐘通知必須在期限當下返回"));
+        // 剩 1 ns 時真實逾時也會立刻返回；兩次都必須確實收到時鐘通知，才算沒有漏訂閱。
+        assert_eq!(*rx.clock_wakes_for_test.lock().unwrap(), [true, true], "期限前與期限當下各有一次時鐘通知");
+    }
+
+    #[test]
+    #[cfg(feature = "test-fakes")]
+    fn j23_command_wait_has_no_fifty_ms_poll() {
+        let rig = Rig::new(4096);
+        let (tx, seen) = crossbeam_channel::bounded(1);
+        *rig.rx.snapshot_wait_sleep_hook.lock().unwrap() = Some(Arc::new(move |_, wait| {
+            tx.send(wait).unwrap();
+        }));
+        let rx = rig.rx.clone();
+        let clock = rig.clock.clone();
+        let waiter = std::thread::spawn(move || {
+            rx.wait_for_snapshot_from(0, Duration::from_secs(10), &*clock, |_| None::<()>)
+        });
+        let observed = seen.recv_timeout(Duration::from_secs(30));
+        rig.advance(10_000 * MS);
+        rig.rx.wake_all();
+        assert!(matches!(waiter.join().unwrap(), super::SnapshotWaitResult::TimedOut { .. }));
+        assert_eq!(observed.unwrap(), Duration::from_secs(10), "只等命令真正期限");
+    }
+
     /// V053-6744bd9-3：pending 比輪詢早到期時，實際睡眠只到 pending，而不是再多等 50 ms。
     #[test]
     #[cfg(feature = "test-fakes")]
@@ -11338,5 +11535,39 @@ impl RxShared {
     /// C6：視窗維護掃描量與實際 condvar 通知數；不含 prompt 比對的必要掃描。
     pub fn c6_cost_counts(&self) -> (usize, u64) {
         (self.inner.lock().unwrap().c6_scanned, self.c6_notifies.load(Ordering::Relaxed))
+    }
+}
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod idle_reader_handoff_tests {
+    use super::*;
+
+    struct WakeReader(crossbeam_channel::Sender<()>);
+    impl IoWaker for WakeReader {
+        fn wake(&self) { let _ = self.0.try_send(()); }
+    }
+
+    #[test]
+    fn j23_idle_reader_observer_wakes_and_waits_for_publication() {
+        let rx = RxShared::new(64, 0);
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        let waker = Arc::new(WakeReader(wake_tx));
+        rx.install_reader_drain(1, waker.clone());
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let reader_rx = rx.clone();
+        let reader = std::thread::spawn(move || {
+            let in_flight = reader_rx.begin_reader_read();
+            entered_tx.send(()).unwrap();
+            wake_rx.recv().unwrap();
+            // 模擬可讀等待解除後，先發布這筆 RX，才解除在途標記。
+            reader_rx.append(b"published", 1, 1, 1);
+            drop(in_flight);
+        });
+        entered_rx.recv().unwrap();
+        let idle = rx.wait_for_reader_idle_for_test(Duration::from_millis(200));
+        waker.wake();
+        reader.join().unwrap();
+        assert!(idle, "觀察者必須主動解除永久 read，不能等待下一次週期讀空");
+        assert_eq!(rx.text_from(0), "published", "回覆靜止之前必須完成發布");
     }
 }

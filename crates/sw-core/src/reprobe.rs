@@ -75,6 +75,17 @@ pub struct BusyReprobe {
 }
 
 impl BusyReprobe {
+    pub(crate) fn next_deadline(&self, profile: &SessionProfile, state: &str, error: Option<&str>) -> Option<Mono> {
+        (state == "ATTACHED" && matches!(error, Some("READY_PROMPT_TIMEOUT" | "POST_LOGIN_CMD_TIMEOUT"
+            | "BCM_PROMPT_TIMEOUT" | "SHELL_PROMPT_TIMEOUT" | "PRPL_PROMPT_TIMEOUT"
+            | "LOGIN_PROMPT_TIMEOUT" | "PROMPT_UNAVAILABLE"))
+            && profile.template.console_unlock_env.as_deref().is_none_or(str::is_empty)
+            && self.used < REPROBE_BUSY_MAX_ATTEMPTS)
+            .then(|| self.since.map(|at| at.saturating_add(secs_ns(
+                profile.template.timeout_s.max(REPROBE_BUSY_MIN_S)))))
+            .flatten()
+    }
+
     /// 登入或重探失敗：重新計滿 `T_busy`，次數不重給。
     pub fn note_failure(&mut self, now: Mono) {
         self.since = Some(now);

@@ -297,6 +297,7 @@ pub struct RigPtyFactory {
     serial_console: Option<SerialConsoleMap>,
     opened_serial_consoles: Mutex<Vec<String>>,
     mux_failure: Mutex<Option<sw_pal::traits::PalError>>,
+    reserved_listener: Mutex<Option<Box<dyn sw_pal::console_pty::ConsoleListener>>>,
 }
 
 impl RigPtyFactory {
@@ -340,6 +341,10 @@ impl ConsoleTransportFactory for RigPtyFactory {
     fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn sw_pal::console_pty::ConsoleListener>> {
         self.fake.check_tcp_bind_failure()?;
         assert!(self.native_tcp, "指定埠案例必須使用原生 TCP listener");
+        if let Some(listener) = self.reserved_listener.lock().unwrap().take() {
+            assert_eq!(listener.endpoint(), format!("127.0.0.1:{port}"), "設定的埠必須原樣傳到工廠");
+            return Ok(listener);
+        }
         sw_pal::console_tcp::bind_loopback_console_at(port)
     }
     fn held_slave_paths(&self) -> Option<std::collections::HashSet<String>> {
@@ -584,8 +589,8 @@ pub fn wait_until(what: &str, cond: impl FnMut() -> bool) {
     wait_until_within(what, Duration::from_secs(10), cond);
 }
 
-/// 同 [`wait_until`]，由呼叫端指定真實時間上限。目前沒有需要較長上限的呼叫點（原本唯一的 60 秒例外，根因是
-/// 測試推 FakeClock 的節奏而非等待太短，已改掉）。等待逾時先查「測試推時鐘的節奏是否把產品的假時間預算吃掉」，
+/// 同 [`wait_until`]，由呼叫端指定真實時間上限；RX 發布依 issue 383 使用 30 秒安全網。
+/// 等待逾時先查「測試推時鐘的節奏是否把產品的假時間預算吃掉」，
 /// 不要因單次失敗就放寬上限（PR #278 十輪審查：10→60 秒曾一次套用到全部呼叫者）。
 pub fn wait_until_within(what: &str, limit: Duration, cond: impl FnMut() -> bool) {
     assert!(poll_until(limit, cond), "等待逾時（{limit:?} 內沒有進展）：{what}");
@@ -633,7 +638,7 @@ pub fn drive_clock_step(what: &str, clock: &FakeClock, manager: &SessionManager)
 }
 
 /// 等整段 RX 發布的安全網（不是判定依據）。
-pub const RX_PUBLISH_SAFETY: Duration = Duration::from_secs(10);
+pub const RX_PUBLISH_SAFETY: Duration = Duration::from_secs(30);
 
 /// 命令送出前 RX 的發布基準（reader 沒有在途發布時的已計數位元組與視窗字元數）。
 pub struct RxBaseline {
@@ -644,7 +649,7 @@ pub struct RxBaseline {
 /// 取發布基準。reader 對一筆 RX 分兩步：先累計 `total_bytes` 並登記在途發布（`record_rx_activity`），
 /// 再把文字追加進視窗並結清（`append_with_time`）；先等沒有在途發布，兩個數字才指的是同一個狀態。
 pub fn rx_baseline(rx: &sw_core::uart_bridge::RxShared) -> RxBaseline {
-    wait_until("RX 沒有在途發布", || rx.raw_publication_pending_for_test() == 0);
+    wait_until_within("RX 沒有在途發布", RX_PUBLISH_SAFETY, || rx.raw_publication_pending_for_test() == 0);
     RxBaseline { total_bytes: rx.total_bytes(), window_end: rx.snapshot_len() }
 }
 
@@ -890,6 +895,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_console(spec, Some(console))
     }
@@ -926,6 +932,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity(
             spec,
@@ -971,6 +978,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity_and_observers(
             spec,
@@ -1021,6 +1029,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         Self::build_with_code_identity_and_observers_and_clock(
             spec,
@@ -1081,6 +1090,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1109,6 +1119,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         Self::build_with_code_identity_and_observers_and_clock(
             RigSpec {
@@ -1140,6 +1151,15 @@ impl ServiceRig {
         Self::with_console_port_map(&[(BY_ID_A, port)], false)
     }
 
+    /// J33：持續持有已綁定的原生 listener，移交 hub 前不釋放埠給其他測試。
+    pub fn with_reserved_console_port(listener: Box<dyn sw_pal::console_pty::ConsoleListener>) -> ServiceRig {
+        let port = listener.endpoint().rsplit(':').next().unwrap().parse().unwrap();
+        Self::with_console_port_boot_rx_reserved(&[(BY_ID_A, port)], false, BY_ID_A,
+            vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+                by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: vec![], usb: None,
+            })], b"", Some(listener)).0
+    }
+
     /// SC-40：兩塊假板及可控 bind 失敗，不開啟真實序列埠。
     pub fn with_console_port_map(ports: &[(&str, u16)], fail: bool) -> ServiceRig {
         Self::with_console_port_devices(ports, fail, BY_ID_A, vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
@@ -1155,11 +1175,18 @@ impl ServiceRig {
     /// P11：B 的首批 RX 在開埠前就已排入；回傳真正的 B 替身供確認 reader 已讀取。
     pub fn with_console_port_boot_rx(ports: &[(&str, u16)], fail: bool, target: &str,
         devices: Vec<(String, sw_pal::traits::DeviceInfo)>, boot_rx: &[u8]) -> (ServiceRig, FakeDevice) {
+        Self::with_console_port_boot_rx_reserved(ports, fail, target, devices, boot_rx, None)
+    }
+
+    fn with_console_port_boot_rx_reserved(ports: &[(&str, u16)], fail: bool, target: &str,
+        devices: Vec<(String, sw_pal::traits::DeviceInfo)>, boot_rx: &[u8],
+        reserved: Option<Box<dyn sw_pal::console_pty::ConsoleListener>>) -> (ServiceRig, FakeDevice) {
         let factory = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
             created: Mutex::new(Vec::new()), native_tcp: true, native_com0com: false,
             serial_console: None, opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(reserved),
         });
         let mut options = ServiceRigBuildOptions::legacy(Some(factory), None, None, None, LoadedState::default(), None);
         for (by_id, port) in ports { options.console_ports.ports.insert((*by_id).into(), *port); }
@@ -1225,6 +1252,7 @@ impl ServiceRig {
             serial_console: Some(map),
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1239,6 +1267,39 @@ impl ServiceRig {
             },
             Some(factory),
         )
+    }
+
+    /// issue 393：同次掃描的別名與初次拒絕開埠；所有 UART／console 都是記憶體替身。
+    pub fn with_i393_serial_devices(target: &str, pairs: &[(&str, &str, &str)],
+        devices: Vec<(String, DeviceInfo)>, fail_first: bool) -> ServiceRig {
+        let map = sw_proto::config_types::SerialConsoleMap(pairs.iter().map(|(name, console, peer)| {
+            ((*name).into(), sw_proto::config_types::SerialConsolePair {
+                console_port: (*console).into(), peer_port: (*peer).into(),
+            })
+        }).collect());
+        let factory = Arc::new(RigPtyFactory {
+            fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
+            created: Mutex::new(Vec::new()), native_tcp: false, native_com0com: false,
+            serial_console: Some(map), opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
+        });
+        if fail_first { factory.fake.fail_next_com0com(); }
+        let mut options = ServiceRigBuildOptions::legacy(Some(factory), None,
+            Some("/fake/bundle".into()), None, LoadedState::default(), None);
+        let serial = FakeSerialBackend::new();
+        let board_a = serial.add_device(REAL_A);
+        let board_b = serial.add_device(REAL_B);
+        options.serial_backend = Some(serial);
+        options.initial_devices = Some(devices.clone());
+        let mut rig = Self::build_with_code_identity_and_state_fs_and_observers(RigSpec {
+            yaml: format!("profiles:\n  t:\n    platform: passthrough\ntargets:\n{}", target_line("COM0", target)),
+            devices: devices.iter().map(|(name, info)| (name.clone(), info.real_path.clone())).collect(),
+            explicit_target_count: 1, allowlist: None, wait_ready: Vec::new(),
+        }, options, Arc::new(RigFs::default()), Vec::new());
+        rig.devices.insert(REAL_A.into(), board_a);
+        rig.devices.insert(REAL_B.into(), board_b);
+        rig
     }
 
     /// Fake TCP hub 與 fake com0com，shell 假 DUT 可完成 force recover 的 reattach／READY 流程。
@@ -1263,6 +1324,7 @@ impl ServiceRig {
             serial_console: Some(map),
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1288,6 +1350,7 @@ impl ServiceRig {
             serial_console,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1319,6 +1382,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         Self::build_formula_line_quiet_with_console(spec, Some(console))
     }
@@ -1421,6 +1485,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity(
             spec,

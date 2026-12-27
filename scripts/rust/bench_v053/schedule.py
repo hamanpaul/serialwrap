@@ -50,7 +50,8 @@ def collect(scenario: str, metric_ids: Sequence[str], variant: str, rounds: int,
     - 每個 worker 例外被攔下並轉為該輪錯誤：缺一輪不得被悄悄略過。
     - 每輪前後各讀一次主機 load，併入該輪的 load 紀錄。
     """
-    log: dict[str, Any] = {"scenario": scenario, "variant": variant, "order": [], "warmup_errors": [], "run_errors": []}
+    log: dict[str, Any] = {"scenario": scenario, "variant": variant, "order": [], "warmup_errors": [], "run_errors": [],
+                           "samples": []}
     if warmup:
         for side in (BASE, CAND):
             try:
@@ -75,6 +76,8 @@ def collect(scenario: str, metric_ids: Sequence[str], variant: str, rounds: int,
                 log["run_errors"].append(f"{r}:{side}:{'；'.join(err)}")
             log.setdefault("run_details", []).append({"round": r, "side": side, "extras": res.extras})
             loads = tuple(x for x in (l0, *res.load, l1) if x is not None)
+            log["samples"].append({"round": r, "side": side, "extras": res.extras,
+                                   "load": list(loads), "errors": list(err)})
             for m in metric_ids:
                 val = res.values.get(m)
                 why = (res.extras.get("unreported") or {}).get(m) or "worker 未回報此指標"

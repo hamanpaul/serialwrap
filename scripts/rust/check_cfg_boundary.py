@@ -5,7 +5,7 @@
 
 - ``cfg-predicate``：``#[cfg(``、``#![cfg(``、``#[cfg_attr(``、``cfg!`` 巨集（``()``、``[]``、``{}`` 任一定界符）
   的謂詞不是由 ``test``、``feature = "test-fakes"`` 與 ``all``／``any``／``not`` 組成；整合測試檔另允許
-  精確的 ``#[cfg(all(test, unix))]``，供 OD-95 排除 POSIX-only 測試；``cfg_attr`` 之後的屬性
+  精確的 ``#[cfg(all(test, unix))]`` 與 ``#[cfg(all(test, windows))]``（OD-95／WN7）；``cfg_attr`` 之後的屬性
   與其中的巢狀 ``cfg``／``cfg_attr`` 同樣逐一檢查。``#`` 與 ``[`` 之間的合法空白一律視為屬性開頭。
 - ``os-module``：``std::os::unix``、``std::os::windows``（含 ``use std::{…, os::unix::…}`` 群組寫法）。
 - ``os-name``：``std::env::consts::OS``、``FAMILY``（執行期平台名稱比較，arch §2.1 禁止）。
@@ -274,8 +274,11 @@ def cfg_violations(code: str, strings: list[str], allow_posix_test_gate: bool = 
         open_idx = m.end() - 1
         if allow_posix_test_gate and not is_attr:
             close_idx = _matching_close(code, open_idx)
-            if close_idx != -1 and _is_posix_test_gate(code[open_idx + 1:close_idx]):
-                continue
+            if close_idx != -1:
+                # WN7 只新增這個精確外層屬性；不接受 inner、重排、cfg_attr 或巨集。
+                windows_gate = code[m.start():close_idx + 2] == "#[cfg(all(test, windows))]"
+                if _is_posix_test_gate(code[open_idx + 1:close_idx]) or windows_gate:
+                    continue
         if not _cfg_call_ok(code, open_idx, is_attr, strings):
             hits.add(m.start())
             continue

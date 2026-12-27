@@ -5,6 +5,7 @@
 //! `python`／`pyyaml`／`pyserial` 的檢查對象改為 release manifest 的 daemon runtime（Rust CLI 本身不是 Python；
 //! 登記為 SC-25 附註，見 `contracts/behavior_changes.yaml`）。
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -38,6 +39,22 @@ pub struct Check {
     pub fix: Option<String>,
     pub advisory: bool,
     pub extra: PyDict,
+}
+
+// 共用一般檢查物件的建立，避免每個 unwind 邊界重複展開空 extra 的初始化。
+#[inline(never)]
+#[cold]
+fn basic_check(check: &'static str, ok: bool, detail: Cow<'_, str>, fix: &str) -> Check {
+    detailed_check(check, ok, detail, Cow::Borrowed(fix), false, PyDict::new())
+}
+
+#[inline(never)]
+#[cold]
+fn detailed_check(
+    check: &'static str, ok: bool, detail: Cow<'_, str>, fix: Cow<'_, str>,
+    advisory: bool, extra: PyDict,
+) -> Check {
+    Check { check, ok, detail: detail.into_owned(), fix: Some(fix.into_owned()), advisory, extra }
 }
 
 /// Linux advisory 集合（`DOCTOR_ADVISORY_CHECKS`，逐字對照 Python 基線）。
@@ -234,6 +251,7 @@ enum ManifestState {
 }
 
 /// Stage 2 Windows daemon 是 Rust；Python runtime／PyYAML 仍供 CLI delegate 使用，pyserial 則不再是 daemon 需求。
+#[cold]
 fn stage2_rust_daemon(state: &ManifestState) -> bool {
     let ManifestState::Valid { manifest, .. } = state else {
         return false;
@@ -262,6 +280,7 @@ impl HomeLookup for EnvHome<'_> {
     }
 }
 
+#[cold]
 fn flavor_of(ctx: &CliCtx) -> PathFlavor {
     match ctx.p.caps.path_flavor {
         PalPathFlavor::Posix => PathFlavor::Posix,
@@ -270,6 +289,7 @@ fn flavor_of(ctx: &CliCtx) -> PathFlavor {
 }
 
 /// Python `bool(v)`：缺值（None）與 `PyValue` 的真值判定。
+#[cold]
 fn truthy(value: Option<&PyValue>) -> bool {
     match value {
         None | Some(PyValue::Null) => false,
@@ -284,6 +304,7 @@ fn truthy(value: Option<&PyValue>) -> bool {
 }
 
 /// Python `str(v)`；缺值（None）為 `"None"`。
+#[cold]
 fn str_of(value: Option<&PyValue>) -> String {
     match value {
         None => "None".to_string(),
@@ -292,6 +313,7 @@ fn str_of(value: Option<&PyValue>) -> String {
 }
 
 /// Python `int(v or 0)`：無法轉為整數者視為 0（doctor 永不拋例外）。
+#[cold]
 fn int_or_zero(value: Option<&PyValue>) -> i128 {
     match value {
         Some(PyValue::Int(PyInt::Small(n))) => *n,
@@ -303,6 +325,7 @@ fn int_or_zero(value: Option<&PyValue>) -> i128 {
 }
 
 /// 讀取 `SERIALWRAP_BY_ID_DIR`（`_env_path` 語意：空白視為未設定，並 `expanduser`）。
+#[cold]
 fn by_id_dir(ctx: &CliCtx) -> String {
     let raw = ctx
         .env
@@ -313,6 +336,7 @@ fn by_id_dir(ctx: &CliCtx) -> String {
 }
 
 /// config.yaml 的 `socket_path`（非空字串才採用；Python `cfg_sock` 的 truthy 語意）。
+#[cold]
 fn cfg_socket(ctx: &CliCtx) -> Option<String> {
     let rc = endpoint_resolve::safe_runtime_config(ctx)?;
     match rc.socket_path() {
@@ -322,11 +346,13 @@ fn cfg_socket(ctx: &CliCtx) -> Option<String> {
 }
 
 /// `endpoint = cfg_sock or _local_default_endpoint()`（`wal_dir`、`wal_writable` 共用，無 dangling fallback）。
+#[cold]
 fn plain_endpoint(ctx: &CliCtx) -> String {
     cfg_socket(ctx).unwrap_or_else(|| endpoint_resolve::local_default_endpoint(ctx))
 }
 
 /// `health.status`（2 s 固定逾時）；失敗一律回空字典（doctor 永不拋例外）。
+#[cold]
 fn health_status(ctx: &CliCtx, endpoint: &str) -> PyDict {
     client::call(
         ctx,
@@ -341,6 +367,7 @@ fn health_status(ctx: &CliCtx, endpoint: &str) -> PyDict {
 }
 
 /// `daemon_code_current`（advisory）：以本機 bundle manifest 指紋比對 daemon `health.ping`。
+#[cold]
 fn check_daemon_code_current(ctx: &mut CliCtx, state: &ManifestState) -> Check {
     // 比照 Python `_resolve_default_endpoint_with_source`：不套用 CLI 的 --bench，並沿用
     // config socket 失聯時的 canonical fallback 與 Windows 非 TCP endpoint 過濾。
@@ -367,14 +394,7 @@ fn check_daemon_code_current(ctx: &mut CliCtx, state: &ManifestState) -> Check {
         .map(|outcome| outcome.resp)
     });
     let Some(response) = response.filter(|response| truthy(response.get("ok"))) else {
-        return Check {
-            check: "daemon_code_current",
-            ok: true,
-            detail: "daemon 未在跑或無法連線，略過".to_string(),
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+        return basic_check("daemon_code_current", true, Cow::Borrowed("daemon 未在跑或無法連線，略過"), "");
     };
 
     let installed = match state {
@@ -385,14 +405,7 @@ fn check_daemon_code_current(ctx: &mut CliCtx, state: &ManifestState) -> Check {
         ManifestState::Invalid { .. } => None,
     };
     let Some(installed) = installed.filter(|fingerprint| !fingerprint.is_empty()) else {
-        return Check {
-            check: "daemon_code_current",
-            ok: true,
-            detail: "本行程無法計算程式碼指紋，略過".to_string(),
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+        return basic_check("daemon_code_current", true, Cow::Borrowed("本行程無法計算程式碼指紋，略過"), "");
     };
 
     let daemon_fingerprint = match response.get("code_fingerprint") {
@@ -400,37 +413,25 @@ fn check_daemon_code_current(ctx: &mut CliCtx, state: &ManifestState) -> Check {
         _ => None,
     };
     if daemon_fingerprint == Some(installed.as_str()) {
-        return Check {
-            check: "daemon_code_current",
-            ok: true,
-            detail: format!("daemon 與目前安裝的程式碼相同（code {installed}）"),
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+        return basic_check("daemon_code_current", true, Cow::Owned(format!("daemon 與目前安裝的程式碼相同（code {installed}）")), "");
     }
 
     let shown = daemon_fingerprint
         .filter(|fingerprint| !fingerprint.is_empty())
         .unwrap_or("未回報（升級前的舊版 daemon）");
-    Check {
-        check: "daemon_code_current",
-        ok: false,
-        detail: format!("daemon 載入的程式碼（code {shown}）與目前安裝的（code {installed}）不同"),
-        fix: Some(FIX_DAEMON_CODE_CURRENT.to_string()),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+    basic_check("daemon_code_current", false, Cow::Owned(format!("daemon 載入的程式碼（code {shown}）與目前安裝的（code {installed}）不同")), FIX_DAEMON_CODE_CURRENT)
 }
 
 /// 掃描本機 serialwrapd（依 pid 排序；掃描失敗視為無行程，與 `detect_multi_open` 的 OSError 分支一致）。
+#[cold]
 fn daemon_instances(ctx: &CliCtx) -> Vec<sw_pal::DaemonProc> {
     let mut daemons = ctx.p.procs.serialwrapd_instances().unwrap_or_default();
-    daemons.sort_by_key(|daemon| daemon.pid);
+    sw_proto::sort::stable_sort_by_key(&mut daemons, |daemon| daemon.pid);
     daemons
 }
 
 /// 定位並驗證 release manifest（`find_release_manifest` + `load_release_manifest`）。
+#[cold]
 fn manifest_state(ctx: &CliCtx) -> ManifestState {
     match install_layout::locate_manifest(ctx) {
         Ok((path, manifest)) => match validate_manifest(&manifest.raw) {
@@ -454,6 +455,7 @@ fn manifest_state(ctx: &CliCtx) -> ManifestState {
 /// 解析失敗的 Python 同形 key：以位元組重跑 `load_release_manifest` 的結構驗證。
 ///
 /// Windows 的 `current-release.json` 解析失敗不是 manifest，不可拿來重驗（否則會誤報 `schema_version`）。
+#[cold]
 fn parse_failure_key(ctx: &CliCtx, path: &Path) -> String {
     if path.file_name().and_then(|name| name.to_str()) == Some("current-release.json") {
         return KEY_UNREADABLE.to_string();
@@ -478,6 +480,7 @@ fn parse_failure_key(ctx: &CliCtx, path: &Path) -> String {
 /// `sw_proto::parse_manifest` 比 Python 基線多出的嚴格規則（Python `load_release_manifest` 不檢查這些可選欄位）。
 ///
 /// 回傳第一個違規欄位的 dotted key；無違規時回 `unreadable`（僅在解析失敗但無對應規則時出現，屬防禦性後備）。
+#[cold]
 fn parse_only_rejection_key(root: &PyDict) -> String {
     let state_schema = lookup(root, "components.daemon.state_schema");
     if matches!(state_schema, Some(value) if !matches!(value, PyValue::Str(_))) {
@@ -501,6 +504,7 @@ fn parse_only_rejection_key(root: &PyDict) -> String {
 }
 
 /// 64 位小寫十六進位（與 `sw_proto::release_manifest` 的 `is_sha256_hex` 相同）。
+#[cold]
 fn is_lower_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
@@ -509,6 +513,7 @@ fn is_lower_sha256_hex(value: &str) -> bool {
 }
 
 /// 12 位小寫十六進位；缺欄為合法（舊 manifest），型別錯誤或格式不符才拒絕。
+#[cold]
 fn fingerprint_rejected(value: Option<&PyValue>) -> bool {
     match value {
         None => false,
@@ -522,11 +527,13 @@ fn fingerprint_rejected(value: Option<&PyValue>) -> bool {
     }
 }
 
+#[cold]
 fn manifest_dir(path: &Path) -> PathBuf {
     path.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
 /// 巢狀字典取值（dotted path；中間節點非字典則為 None）。
+#[cold]
 fn lookup<'a>(root: &'a PyDict, dotted: &str) -> Option<&'a PyValue> {
     let mut parts = dotted.split('.');
     let mut node = root.get(parts.next()?)?;
@@ -539,6 +546,7 @@ fn lookup<'a>(root: &'a PyDict, dotted: &str) -> Option<&'a PyValue> {
     Some(node)
 }
 
+#[cold]
 fn is_nonempty_str(value: Option<&PyValue>) -> bool {
     matches!(value, Some(PyValue::Str(s)) if !s.trim().is_empty())
 }
@@ -547,6 +555,7 @@ fn is_nonempty_str(value: Option<&PyValue>) -> bool {
 ///
 /// 帶 `retirement` 或 `stage == "3"` 的 manifest 改走 Stage 3 退役形狀（`validate_retired_manifest`，
 /// 與 `contracts/release_manifest.schema.json` 的條件分支相同）；其餘 manifest 的驗證逐字不變。
+#[cold]
 fn validate_manifest(root: &PyDict) -> Result<(), String> {
     let retired_shape = root.get("retirement").is_some()
         || matches!(root.get("stage"), Some(PyValue::Str(stage)) if stage == "3");
@@ -715,6 +724,7 @@ fn validate_manifest(root: &PyDict) -> Result<(), String> {
 ///
 /// 必帶 `retirement`（恰為 `{"python_daemon":"removed"}`）且 `stage == "3"`；daemon 為 rust 且只有 launcher；
 /// 不得有 `components.python_cli_delegate` 或 daemon 的 `entry`／`runtime`／`package`。
+#[cold]
 fn validate_retired_manifest(root: &PyDict) -> Result<(), String> {
     const REQUIRED: &[(&str, &[&str])] = &[
         (
@@ -853,23 +863,19 @@ fn validate_retired_manifest(root: &PyDict) -> Result<(), String> {
 }
 
 /// 已驗證的 manifest 帶 Python daemon 退役標記（D2 (a)）；Invalid／Missing 一律為 false（不降級為 advisory）。
+#[cold]
 fn python_daemon_retired(state: &ManifestState) -> bool {
     matches!(state, ManifestState::Valid { manifest, .. } if manifest.python_daemon_retired())
 }
 
 /// 退役 manifest 下的 `python`／`pyyaml`（BC-29）：不查 runtime，ok、advisory，detail 固定。
+#[cold]
 fn retired_runtime_check(name: &'static str) -> Check {
-    Check {
-        check: name,
-        ok: true,
-        detail: DETAIL_PYTHON_DAEMON_RETIRED.to_string(),
-        fix: Some(String::new()),
-        advisory: true,
-        extra: PyDict::new(),
-    }
+    detailed_check(name, true, Cow::Borrowed(DETAIL_PYTHON_DAEMON_RETIRED), Cow::Borrowed(""), true, PyDict::new())
 }
 
 /// daemon runtime 的定位結果：可執行路徑（字串），或無法定位的原因。
+#[cold]
 fn daemon_runtime(ctx: &CliCtx, state: &ManifestState) -> Result<String, String> {
     match state {
         ManifestState::Missing => Err(REASON_NO_MANIFEST.to_string()),
@@ -897,6 +903,7 @@ fn daemon_runtime(ctx: &CliCtx, state: &ManifestState) -> Result<String, String>
 }
 
 /// `-I -B -c <code>` 的執行結果；區分「有執行但 rc≠0」、「無法執行或逾時」（對應 07 §7.3 不同的 detail）。
+#[derive(Clone)]
 enum RuntimeRun {
     /// rc 0：stdout 去尾端空白。
     Output(String),
@@ -907,7 +914,13 @@ enum RuntimeRun {
 }
 
 /// 以 daemon runtime 執行 `-I -B -c <code>`（5 s），避免診斷時在 bundle 留下 pyc。
+#[cold]
 fn run_runtime(ctx: &CliCtx, runtime: &str, code: &str) -> RuntimeRun {
+    run_probe(ctx.p.env.as_ref(), runtime, code, RUNTIME_TIMEOUT)
+}
+
+#[cold]
+fn run_probe(env: &dyn sw_pal::SysEnv, runtime: &str, code: &str, timeout: Duration) -> RuntimeRun {
     let argv = vec![
         runtime.to_string(),
         "-I".to_string(),
@@ -915,7 +928,7 @@ fn run_runtime(ctx: &CliCtx, runtime: &str, code: &str) -> RuntimeRun {
         "-c".to_string(),
         code.to_string(),
     ];
-    match ctx.p.env.run(&argv, Some(RUNTIME_TIMEOUT)) {
+    match env.run(&argv, Some(timeout)) {
         Ok(out) if out.rc == 0 => RuntimeRun::Output(py_strip(&out.stdout).to_string()),
         // 逾時：POSIX／Windows 的 run 慣例為 rc -1 且 stderr 為 TIMEOUT。
         Ok(out) if out.rc == -1 && out.stderr == sw_pal::RUN_TIMEOUT_STDERR => {
@@ -927,26 +940,16 @@ fn run_runtime(ctx: &CliCtx, runtime: &str, code: &str) -> RuntimeRun {
 }
 
 /// `python`：daemon runtime 的 Python 版本（`>= 3.10`）。
-fn check_python(ctx: &CliCtx, state: &ManifestState) -> Check {
-    let runtime = match daemon_runtime(ctx, state) {
-        Ok(runtime) => runtime,
-        Err(reason) => return unlocatable("python", &reason),
-    };
-    match run_runtime(ctx, &runtime, PY_VERSION_CODE) {
+#[cold]
+fn python_result(result: RuntimeRun) -> Check {
+    match result {
         RuntimeRun::Output(version) => {
             let ok = version_at_least(&version, PY_MIN);
-            Check {
-                check: "python",
-                ok,
-                detail: version,
-                fix: Some(if ok {
-                    String::new()
+            basic_check("python", ok, Cow::Owned(version), if ok {
+                    ""
                 } else {
-                    FIX_PY_VERSION.to_string()
-                }),
-                advisory: false,
-                extra: PyDict::new(),
-            }
+                    FIX_PY_VERSION
+                })
         }
         RuntimeRun::NonZero(rc) => unrunnable("python", &format!("rc={rc}")),
         RuntimeRun::Unrunnable(reason) => unrunnable("python", &reason),
@@ -954,30 +957,19 @@ fn check_python(ctx: &CliCtx, state: &ManifestState) -> Check {
 }
 
 /// `python` 等三項共用：daemon runtime 無法定位時的統一回報。
+#[cold]
 fn unlocatable(name: &'static str, reason: &str) -> Check {
-    Check {
-        check: name,
-        ok: false,
-        detail: format!("{DETAIL_UNLOCATABLE_PREFIX}（{reason}）"),
-        fix: Some(FIX_REINSTALL.to_string()),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+    basic_check(name, false, Cow::Owned(format!("{DETAIL_UNLOCATABLE_PREFIX}（{reason}）")), FIX_REINSTALL)
 }
 
 /// daemon runtime 存在但無法執行（spawn 失敗、逾時或 python 版本查詢 rc≠0）。
+#[cold]
 fn unrunnable(name: &'static str, reason: &str) -> Check {
-    Check {
-        check: name,
-        ok: false,
-        detail: format!("{DETAIL_UNRUNNABLE_PREFIX}（{reason}）"),
-        fix: Some(FIX_REINSTALL.to_string()),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+    basic_check(name, false, Cow::Owned(format!("{DETAIL_UNRUNNABLE_PREFIX}（{reason}）")), FIX_REINSTALL)
 }
 
 /// `pyyaml`／`pyserial`：以 daemon runtime 匯入模組；匯入失敗（rc≠0）回 `未安裝` 與 07 §7.3 安裝提示。
+#[cold]
 fn check_module(
     ctx: &CliCtx,
     state: &ManifestState,
@@ -989,28 +981,54 @@ fn check_module(
         Ok(runtime) => runtime,
         Err(reason) => return unlocatable(name, &reason),
     };
-    match run_runtime(ctx, &runtime, code) {
-        RuntimeRun::Output(detail) => Check {
-            check: name,
-            ok: true,
-            detail,
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        },
-        RuntimeRun::NonZero(_) => Check {
-            check: name,
-            ok: false,
-            detail: DETAIL_NOT_INSTALLED.to_string(),
-            fix: Some(fix_hint.to_string()),
-            advisory: false,
-            extra: PyDict::new(),
-        },
+    module_result(name, run_runtime(ctx, &runtime, code), fix_hint)
+}
+
+#[cold]
+fn module_result(name: &'static str, result: RuntimeRun, fix_hint: &str) -> Check {
+    match result {
+        RuntimeRun::Output(detail) => basic_check(name, true, Cow::Owned(detail), ""),
+        RuntimeRun::NonZero(_) => basic_check(name, false, Cow::Borrowed(DETAIL_NOT_INSTALLED), fix_hint),
         RuntimeRun::Unrunnable(reason) => unrunnable(name, &reason),
     }
 }
 
+/// YD1：每項回傳自己的 rc／stdout／stderr；查版本失敗仍執行匯入。
+pub const RUNTIME_PROBE_CODE: &str = include_str!("doctor_probe.py");
+
+#[cold]
+fn decode_probe(value: &PyValue) -> Option<RuntimeRun> {
+    let PyValue::List(parts) = value else { return None; };
+    let [PyValue::Int(PyInt::Small(rc)), PyValue::Str(out), PyValue::Str(err)] = parts.as_slice() else { return None; };
+    let rc = i32::try_from(*rc).ok()?;
+    Some(if rc == 0 { RuntimeRun::Output(py_strip(out).to_string()) }
+        else if rc == -1 && err == sw_pal::RUN_TIMEOUT_STDERR { RuntimeRun::Unrunnable(REASON_TIMEOUT.to_string()) }
+        else { RuntimeRun::NonZero(rc) })
+}
+
+#[inline(never)]
+#[cold]
+fn runtime_results(env: &dyn sw_pal::SysEnv, runtime: String) -> [RuntimeRun; 2] {
+    let argv = vec![runtime, "-I".into(), "-B".into(), "-c".into(), RUNTIME_PROBE_CODE.into()];
+    // 合併擷取保留逾時前已 flush 的快照；未完成的項目仍用原來五秒逾時結果。
+    let (text, fallback) = match env.run_merged(&argv, Some(RUNTIME_TIMEOUT)) {
+        Ok(out) if out.rc == 0 => (out.stdout, RuntimeRun::Unrunnable("invalid runtime probe output".into())),
+        Ok(out) if out.rc == -1 && out.stderr == sw_pal::RUN_TIMEOUT_STDERR =>
+            (out.stdout, RuntimeRun::Unrunnable(REASON_TIMEOUT.into())),
+        Ok(out) => (String::new(), RuntimeRun::NonZero(out.rc)),
+        Err(error) => (String::new(), RuntimeRun::Unrunnable(error.py_message)),
+    };
+    let pair = text.lines().rev().find_map(|line| {
+        let PyValue::List(rows) = sw_proto::pyjson::loads(line).ok()? else { return None; };
+        let [python, yaml] = rows.as_slice() else { return None; };
+        Some([decode_probe(python).unwrap_or_else(|| fallback.clone()),
+              decode_probe(yaml).unwrap_or_else(|| fallback.clone())])
+    }).unwrap_or_else(|| [fallback.clone(), fallback]);
+    pair
+}
+
 /// 解析 `"主.次.修"`（或以點分隔的前綴）是否 ≥ `min`。
+#[cold]
 fn version_at_least(text: &str, min: (i64, i64)) -> bool {
     let mut parts = text.split('.').map(|part| part.trim().parse::<i64>());
     let major = parts.next().and_then(Result::ok);
@@ -1022,29 +1040,25 @@ fn version_at_least(text: &str, min: (i64, i64)) -> bool {
 }
 
 /// `<name>_on_path`：`which(name)` 命中即 ok（detail 為路徑或 `找不到`）。
+#[cold]
 fn check_on_path(ctx: &CliCtx, name: &str, check: &'static str, fix_hint: &str) -> Check {
     let path = ctx.p.env.which(name);
     let ok = path.is_some();
-    Check {
-        check,
-        ok,
-        detail: path
+    basic_check(check, ok, Cow::Owned(path
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| DETAIL_NOT_FOUND.to_string()),
-        fix: Some(if ok {
-            String::new()
+            .unwrap_or_else(|| DETAIL_NOT_FOUND.to_string())), if ok {
+            ""
         } else {
-            fix_hint.to_string()
-        }),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+            fix_hint
+        })
 }
 
+#[cold]
 fn check_serialwrap_on_path(ctx: &CliCtx, windows: bool) -> Check {
     check_on_path(ctx, "serialwrap", "serialwrap_on_path", path_hint(windows))
 }
 
+#[cold]
 fn check_serialwrapd_on_path(ctx: &CliCtx, windows: bool) -> Check {
     check_on_path(
         ctx,
@@ -1054,6 +1068,7 @@ fn check_serialwrapd_on_path(ctx: &CliCtx, windows: bool) -> Check {
     )
 }
 
+#[cold]
 fn path_hint(windows: bool) -> &'static str {
     if windows {
         FIX_PATH_WINDOWS
@@ -1063,6 +1078,7 @@ fn path_hint(windows: bool) -> &'static str {
 }
 
 /// `other_serialwrap_installs`：多份安裝且版本不一致時 not ok（不同版本以 `；` 串接）。
+#[cold]
 fn check_other_installs(ctx: &CliCtx) -> Check {
     let paths = ctx.p.env.which_all("serialwrap");
     if paths.len() <= 1 {
@@ -1071,14 +1087,7 @@ fn check_other_installs(ctx: &CliCtx) -> Check {
         } else {
             DETAIL_OTHER_SINGLE.to_string()
         };
-        return Check {
-            check: "other_serialwrap_installs",
-            ok: true,
-            detail,
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+        return basic_check("other_serialwrap_installs", true, Cow::Owned(detail), "");
     }
     let mut versions: Vec<String> = Vec::new();
     let mut entries: Vec<String> = Vec::new();
@@ -1096,78 +1105,54 @@ fn check_other_installs(ctx: &CliCtx) -> Check {
     }
     let distinct: HashSet<&String> = versions.iter().collect();
     let ok = distinct.len() == 1;
-    Check {
-        check: "other_serialwrap_installs",
-        ok,
-        detail: entries.join("；"),
-        fix: Some(if ok {
-            String::new()
+    basic_check("other_serialwrap_installs", ok, Cow::Owned(entries.join("；")), if ok {
+            ""
         } else {
-            FIX_OTHER_INSTALLS.to_string()
-        }),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+            FIX_OTHER_INSTALLS
+        })
 }
 
+#[cold]
 fn check_dialout(ctx: &CliCtx) -> Check {
     let ok = ctx.p.env.user_in_group("dialout");
-    Check {
-        check: "dialout",
-        ok,
-        detail: if ok {
-            DETAIL_DIALOUT_OK.to_string()
+    basic_check("dialout", ok, Cow::Borrowed(if ok {
+            DETAIL_DIALOUT_OK
         } else {
-            DETAIL_DIALOUT_NO.to_string()
-        },
-        fix: Some(if ok {
-            String::new()
+            DETAIL_DIALOUT_NO
+        }), if ok {
+            ""
         } else {
-            FIX_DIALOUT.to_string()
-        }),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+            FIX_DIALOUT
+        })
 }
 
+#[cold]
 fn check_systemd(ctx: &CliCtx) -> Check {
     let ok = ctx.p.env.has_systemd();
-    Check {
-        check: "systemd",
-        ok,
-        detail: if ok {
-            DETAIL_SYSTEMD_OK.to_string()
+    basic_check("systemd", ok, Cow::Borrowed(if ok {
+            DETAIL_SYSTEMD_OK
         } else {
-            DETAIL_SYSTEMD_NONE.to_string()
-        },
-        fix: Some(if ok {
-            String::new()
+            DETAIL_SYSTEMD_NONE
+        }), if ok {
+            ""
         } else {
-            FIX_SYSTEMD.to_string()
-        }),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+            FIX_SYSTEMD
+        })
 }
 
 /// `supervision_mode`：恆 ok；detail 為 config.yaml 的 `supervision_mode`，缺省為 `on-demand`。
+#[cold]
 fn check_supervision_mode(ctx: &CliCtx) -> Check {
     let mode = endpoint_resolve::safe_runtime_config(ctx)
         .and_then(|rc| rc.mode().cloned())
         .filter(py_truthy_of)
         .map(|value| py_str_of(&value))
         .unwrap_or_else(|| "on-demand".to_string());
-    Check {
-        check: "supervision_mode",
-        ok: true,
-        detail: mode,
-        fix: Some(String::new()),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+    basic_check("supervision_mode", true, Cow::Owned(mode), "")
 }
 
 /// `single_daemon`：同機 serialwrapd 多開（>1）即 not ok。
+#[cold]
 fn check_single_daemon(ctx: &CliCtx) -> Check {
     let mut pids = daemon_instances(ctx).into_iter().map(|d| d.pid).collect::<Vec<_>>();
     pids.extend(ctx.p.procs.stopping_serialwrapd());
@@ -1188,17 +1173,11 @@ fn check_single_daemon(ctx: &CliCtx) -> Check {
         extra.insert("stop_diagnostics", PyValue::List(stuck.iter().map(|(pid, probe)| crate::stop_diagnostics::entry(Some(*pid), probe)).collect()));
         format!("復原：{}", crate::stop_diagnostics::RECOVERY)
     };
-    Check {
-        check: "single_daemon",
-        ok: !multi_open && stuck.is_empty(),
-        detail,
-        fix: Some(fix),
-        advisory: false,
-        extra,
-    }
+    detailed_check("single_daemon", !multi_open && stuck.is_empty(), Cow::Owned(detail), Cow::Owned(fix), false, extra)
 }
 
 /// `endpoint_reachable`：本 client 解析到的 endpoint 與實際執行中的 daemon 是否一致且可連（#173）。
+#[cold]
 fn check_endpoint_reachable(ctx: &mut CliCtx) -> Check {
     let resolved = endpoint_resolve::resolve_endpoint_info(
         ctx,
@@ -1211,38 +1190,17 @@ fn check_endpoint_reachable(ctx: &mut CliCtx) -> Check {
     let (endpoint, source) = match resolved {
         Ok(found) => (found.endpoint.clone(), source_label(ctx, found.source)),
         Err(_) => {
-            return Check {
-                check: "endpoint_reachable",
-                ok: true,
-                detail: DETAIL_ENDPOINT_NOT_RESOLVED.to_string(),
-                fix: Some(String::new()),
-                advisory: false,
-                extra: PyDict::new(),
-            };
+            return basic_check("endpoint_reachable", true, Cow::Borrowed(DETAIL_ENDPOINT_NOT_RESOLVED), "");
         }
     };
     let daemons = daemon_instances(ctx);
     if daemons.is_empty() {
-        return Check {
-            check: "endpoint_reachable",
-            ok: true,
-            detail: format!(
+        return basic_check("endpoint_reachable", true, Cow::Owned(format!(
                 "未偵測到執行中的 serialwrapd（on-demand 模式正常）；本 client 解析到 {endpoint}（來源：{source}）"
-            ),
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+            )), "");
     }
     if endpoint_resolve::endpoint_alive(ctx, &endpoint) {
-        return Check {
-            check: "endpoint_reachable",
-            ok: true,
-            detail: format!("本 client 解析到 {endpoint}（來源：{source}），可連上執行中 daemon"),
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+        return basic_check("endpoint_reachable", true, Cow::Owned(format!("本 client 解析到 {endpoint}（來源：{source}），可連上執行中 daemon")), "");
     }
     let mut sockets: Vec<String> = daemons
         .iter()
@@ -1253,22 +1211,16 @@ fn check_endpoint_reachable(ctx: &mut CliCtx) -> Check {
                 .unwrap_or_else(|| DETAIL_SOCKET_UNKNOWN.to_string())
         })
         .collect();
-    sockets.sort();
+    sw_proto::sort::stable_sort(&mut sockets);
     sockets.dedup();
-    Check {
-        check: "endpoint_reachable",
-        ok: false,
-        detail: format!(
+    basic_check("endpoint_reachable", false, Cow::Owned(format!(
             "本 client 解析到 {endpoint}（來源：{source}）連不上；目前執行中 daemon 綁在 {}",
             sockets.join("、")
-        ),
-        fix: Some(FIX_ENDPOINT_UNREACHABLE.to_string()),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+        )), FIX_ENDPOINT_UNREACHABLE)
 }
 
 /// 來源標籤（Python `_resolve_default_endpoint_with_source` 的文字）。
+#[cold]
 fn source_label(ctx: &CliCtx, source: &str) -> String {
     match source {
         "config.yaml" => "config.yaml".to_string(),
@@ -1281,36 +1233,32 @@ fn source_label(ctx: &CliCtx, source: &str) -> String {
 }
 
 /// `daemon_endpoint`（Windows，advisory）：cfg 僅採用 `tcp://` 值，否則本機 canonical。
+#[cold]
 fn check_daemon_endpoint(ctx: &CliCtx) -> Check {
     let endpoint = cfg_socket(ctx)
         .filter(|value| value.starts_with("tcp://"))
         .unwrap_or_else(|| endpoint_resolve::local_default_endpoint(ctx));
     let ok = endpoint_resolve::endpoint_alive(ctx, &endpoint);
-    Check {
-        check: "daemon_endpoint",
-        ok,
-        detail: format!(
+    basic_check("daemon_endpoint", ok, Cow::Owned(format!(
             "{endpoint}（{}）",
             if ok {
                 DETAIL_REACHABLE
             } else {
                 DETAIL_NOT_RUNNING
             }
-        ),
-        fix: Some(if ok {
-            String::new()
+        )), if ok {
+            ""
         } else {
-            FIX_DAEMON_ENDPOINT.to_string()
-        }),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+            FIX_DAEMON_ENDPOINT
+        })
 }
 
+#[cold]
 fn comparable_wal_path(flavor: PathFlavor, path: &str) -> String {
     sw_proto::runtime_paths::normalize_wal_dir_for_compare(flavor, path)
 }
 
+#[cold]
 fn wal_dirs_match(ctx: &CliCtx, flavor: PathFlavor, expected: &str, daemon: &str) -> bool {
     if !pypath::isabs(flavor, daemon) {
         return false;
@@ -1325,6 +1273,7 @@ fn wal_dirs_match(ctx: &CliCtx, flavor: PathFlavor, expected: &str, daemon: &str
 }
 
 /// `wal_dir`（advisory）：daemon 實際 WAL 路徑與共用解析器的有效值是否一致。
+#[cold]
 fn check_wal_dir(ctx: &CliCtx) -> Check {
     let flavor = flavor_of(ctx);
     let home = EnvHome(ctx.p.env.as_ref());
@@ -1343,17 +1292,10 @@ fn check_wal_dir(ctx: &CliCtx) -> Check {
     let resp = health_status(ctx, &endpoint);
     let wal_path = resp.get("wal_path");
     if !truthy(resp.get("ok")) || !truthy(wal_path) {
-        return Check {
-            check: "wal_dir",
-            ok: true,
-            detail: format!(
+        return basic_check("wal_dir", true, Cow::Owned(format!(
                 "daemon 未在跑或無法連線，僅顯示本地端解析值：WAL_DIR={}",
                 expected_dir
-            ),
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+            )), "");
     }
     let daemon_dir = pypath::dirname(flavor, &str_of(wal_path));
     let shell_override = py_strip(ctx.env.get("SERIALWRAP_WAL_DIR").unwrap_or("")).to_string();
@@ -1368,40 +1310,20 @@ fn check_wal_dir(ctx: &CliCtx) -> Check {
                 "daemon 實際生效 WAL_DIR={daemon_dir}，與 shell SERIALWRAP_WAL_DIR={shell_override} 不一致"
             )
         };
-        return Check {
-            check: "wal_dir",
-            ok: false,
-            detail,
-            fix: Some(FIX_WAL_DIR_MISMATCH.to_string()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+        return basic_check("wal_dir", false, Cow::Owned(detail), FIX_WAL_DIR_MISMATCH);
     }
-    Check {
-        check: "wal_dir",
-        ok: true,
-        detail: format!("daemon 實際生效 WAL_DIR={daemon_dir}"),
-        fix: Some(String::new()),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+    basic_check("wal_dir", true, Cow::Owned(format!("daemon 實際生效 WAL_DIR={daemon_dir}")), "")
 }
 
 /// `wal_writable`（非 advisory）：daemon 回報的 WAL 目錄是否真的存在且可寫（#189）。
+#[cold]
 fn check_wal_writable(ctx: &CliCtx) -> Check {
     let endpoint = plain_endpoint(ctx);
     let resp = health_status(ctx, &endpoint);
     let wal = match resp.get("wal") {
         Some(PyValue::Dict(wal)) if truthy(resp.get("ok")) => wal,
         _ => {
-            return Check {
-                check: "wal_writable",
-                ok: true,
-                detail: DETAIL_WAL_NOT_REPORTED.to_string(),
-                fix: Some(String::new()),
-                advisory: false,
-                extra: PyDict::new(),
-            };
+            return basic_check("wal_writable", true, Cow::Borrowed(DETAIL_WAL_NOT_REPORTED), "");
         }
     };
     if truthy(wal.get("healthy")) {
@@ -1416,14 +1338,7 @@ fn check_wal_writable(ctx: &CliCtx) -> Check {
                 str_of(wal.get("recreated_count"))
             ));
         }
-        return Check {
-            check: "wal_writable",
-            ok: true,
-            detail,
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+        return basic_check("wal_writable", true, Cow::Owned(detail), "");
     }
     let mut reasons: Vec<String> = Vec::new();
     if !truthy(wal.get("wal_dir_exists")) {
@@ -1449,20 +1364,14 @@ fn check_wal_writable(ctx: &CliCtx) -> Check {
     } else {
         reasons.join("；")
     };
-    Check {
-        check: "wal_writable",
-        ok: false,
-        detail: format!(
+    basic_check("wal_writable", false, Cow::Owned(format!(
             "WAL 目錄 {} 異常：{reason_text}",
             str_of(wal.get("wal_dir"))
-        ),
-        fix: Some(FIX_WAL_WRITABLE.to_string()),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+        )), FIX_WAL_WRITABLE)
 }
 
 /// `profiles` 下的 template 名單（Python：缺省或假值視為空；非字典即 None）。
+#[cold]
 fn profiles_entries(root: &YValue) -> Option<Vec<(YValue, YValue)>> {
     let YValue::Map(map) = root else {
         return None;
@@ -1476,6 +1385,7 @@ fn profiles_entries(root: &YValue) -> Option<Vec<(YValue, YValue)>> {
 }
 
 /// 新版欄位比較要求 `profiles` 若存在就必須是 mapping；不改既有 bootloader helper 的假值語意。
+#[cold]
 fn profile_templates_for_field_comparison(root: &YValue) -> Option<Vec<(YValue, YValue)>> {
     let YValue::Map(map) = root else {
         return None;
@@ -1488,6 +1398,7 @@ fn profile_templates_for_field_comparison(root: &YValue) -> Option<Vec<(YValue, 
 }
 
 /// 純函式：出貨資產有 `bootloader_prompts` 而線上檔沒有的 template 名單（排序後）。
+#[cold]
 fn profile_templates_missing_bootloader_prompts(asset_text: &str, live_text: &str) -> Vec<String> {
     let (Ok(asset), Ok(live)) = (yaml11::safe_load(asset_text), yaml11::safe_load(live_text))
     else {
@@ -1521,11 +1432,12 @@ fn profile_templates_missing_bootloader_prompts(asset_text: &str, live_text: &st
             drifted.push(py_str_of(name));
         }
     }
-    drifted.sort();
+    sw_proto::sort::stable_sort(&mut drifted);
     drifted
 }
 
 /// `profile_bootloader_prompts`（advisory）：線上 profile 是否漏了出貨資產的 `bootloader_prompts`（#162 C4）。
+#[cold]
 fn check_profile_bootloader_prompts(ctx: &CliCtx) -> Check {
     let asset_bytes = PROFILE_ASSETS
         .iter()
@@ -1534,14 +1446,7 @@ fn check_profile_bootloader_prompts(ctx: &CliCtx) -> Check {
     let live_path = pypath::join(flavor_of(ctx), &ctx.paths.profile_dir, &["default.yaml"]);
     let asset_text = asset_bytes.and_then(|bytes| String::from_utf8(bytes.to_vec()).ok());
     let Some(asset_text) = asset_text else {
-        return Check {
-            check: "profile_bootloader_prompts",
-            ok: true,
-            detail: DETAIL_ASSET_UNREADABLE.to_string(),
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+        return basic_check("profile_bootloader_prompts", true, Cow::Borrowed(DETAIL_ASSET_UNREADABLE), "");
     };
     let live_text = ctx
         .p
@@ -1550,37 +1455,16 @@ fn check_profile_bootloader_prompts(ctx: &CliCtx) -> Check {
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok());
     let Some(live_text) = live_text else {
-        return Check {
-            check: "profile_bootloader_prompts",
-            ok: true,
-            detail: format!("線上 profile 未物化（{live_path}），略過"),
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+        return basic_check("profile_bootloader_prompts", true, Cow::Owned(format!("線上 profile 未物化（{live_path}），略過")), "");
     };
     let drifted = profile_templates_missing_bootloader_prompts(&asset_text, &live_text);
     if drifted.is_empty() {
-        return Check {
-            check: "profile_bootloader_prompts",
-            ok: true,
-            detail: DETAIL_MATCHES_ASSET.to_string(),
-            fix: Some(String::new()),
-            advisory: false,
-            extra: PyDict::new(),
-        };
+        return basic_check("profile_bootloader_prompts", true, Cow::Borrowed(DETAIL_MATCHES_ASSET), "");
     }
-    Check {
-        check: "profile_bootloader_prompts",
-        ok: false,
-        detail: format!(
+    basic_check("profile_bootloader_prompts", false, Cow::Owned(format!(
             "線上 {live_path} 的 {} 缺 bootloader_prompts（出貨資產有）",
             drifted.join(", ")
-        ),
-        fix: Some(FIX_PROFILE_PROMPTS.to_string()),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+        )), FIX_PROFILE_PROMPTS)
 }
 
 /// 比較狀態，限制為 doctor 公開契約定義的五種結果。
@@ -1700,6 +1584,7 @@ impl ProfileTemplateComparison {
 ///
 /// 只比對兩邊都存在的 template、只看欄位是否存在（值為空或 null 算有設定），不比對值也不看
 /// 巢狀欄位；YAML 解析失敗、讀取失敗或結構不是 mapping 時以型別比較結果包住，不回空清單。
+#[cold]
 pub fn compare_profile_template_fields(
     asset_text: Option<&str>,
     live_text: Option<&str>,
@@ -1771,7 +1656,7 @@ pub fn compare_profile_template_fields(
         .cloned()
         .collect::<Vec<_>>();
     let mut common_names_sorted = common_names;
-    common_names_sorted.sort();
+    sw_proto::sort::stable_sort(&mut common_names_sorted);
     if common_names_sorted.is_empty() {
         return ProfileTemplateComparison::with_status(
             ProfileTemplateComparisonStatus::NoCommonTemplates,
@@ -1824,7 +1709,7 @@ pub fn compare_profile_template_fields(
         if missing.is_empty() {
             continue;
         }
-        missing.sort();
+        sw_proto::sort::stable_sort(&mut missing);
         drifted.insert(name.clone(), missing);
     }
     if drifted.is_empty() {
@@ -1843,6 +1728,7 @@ pub fn compare_profile_template_fields(
     )
 }
 
+#[cold]
 fn profile_asset_text(asset_bytes: Option<&[u8]>) -> Result<&str, &'static str> {
     let Some(bytes) = asset_bytes else {
         return Err("asset_missing");
@@ -1850,6 +1736,7 @@ fn profile_asset_text(asset_bytes: Option<&[u8]>) -> Result<&str, &'static str> 
     std::str::from_utf8(bytes).map_err(|_| "asset_encoding")
 }
 
+#[cold]
 pub fn profile_template_asset_errors_are_unavailable(asset_bytes: Option<&[u8]>) -> bool {
     let Ok(asset_text) = profile_asset_text(asset_bytes) else {
         return true;
@@ -1865,6 +1752,7 @@ pub fn profile_template_asset_errors_are_unavailable(asset_bytes: Option<&[u8]>)
 }
 
 /// `profile_template_fields`（advisory）：線上 profile 的 template 是否缺出貨資產已有的欄位。
+#[cold]
 fn check_profile_template_fields(ctx: &CliCtx) -> Check {
     let asset_bytes = PROFILE_ASSETS
         .iter()
@@ -1881,27 +1769,13 @@ fn check_profile_template_fields(ctx: &CliCtx) -> Check {
                 Vec::new(),
                 Some(reason),
             );
-            return Check {
-                check: "profile_template_fields",
-                ok: false,
-                detail: format!("線上 {live_path} 的模板欄位不可比較（{reason}），略過"),
-                fix: Some(String::new()),
-                advisory: true,
-                extra: result.to_extra(),
-            };
+            return detailed_check("profile_template_fields", false, Cow::Owned(format!("線上 {live_path} 的模板欄位不可比較（{reason}），略過")), Cow::Borrowed(""), true, result.to_extra());
         }
     };
     let asset_validation = compare_profile_template_fields(Some(asset_text), None);
     if asset_validation.comparison_status == ProfileTemplateComparisonStatus::Unavailable {
         let reason = asset_validation.reason.unwrap_or("asset_unavailable");
-        return Check {
-            check: "profile_template_fields",
-            ok: false,
-            detail: format!("出貨 profile 資產不可比較（{reason}），略過"),
-            fix: Some(String::new()),
-            advisory: true,
-            extra: asset_validation.to_extra(),
-        };
+        return detailed_check("profile_template_fields", false, Cow::Owned(format!("出貨 profile 資產不可比較（{reason}），略過")), Cow::Borrowed(""), true, asset_validation.to_extra());
     }
     let mut live_path_candidates = vec![PathBuf::from(raw_live_path.as_str())];
     let alt_live_path = raw_live_path.replace('\\', "/");
@@ -1925,14 +1799,7 @@ fn check_profile_template_fields(ctx: &CliCtx) -> Check {
                     Vec::new(),
                     Some("live_unreadable"),
                 );
-                return Check {
-                    check: "profile_template_fields",
-                    ok: false,
-                    detail: format!("線上 {live_path} 的模板欄位不可比較（live_unreadable），略過"),
-                    fix: Some(String::new()),
-                    advisory: true,
-                    extra: result.to_extra(),
-                };
+                return detailed_check("profile_template_fields", false, Cow::Owned(format!("線上 {live_path} 的模板欄位不可比較（live_unreadable），略過")), Cow::Borrowed(""), true, result.to_extra());
             }
         }
     }
@@ -1976,21 +1843,15 @@ fn check_profile_template_fields(ctx: &CliCtx) -> Check {
         ),
     };
     let fix = if comparison.comparison_status == ProfileTemplateComparisonStatus::MissingFields {
-        Some(FIX_PROFILE_TEMPLATE_FIELDS.to_string())
+        FIX_PROFILE_TEMPLATE_FIELDS
     } else {
-        Some(String::new())
+        ""
     };
-    Check {
-        check: "profile_template_fields",
-        ok: comparison.comparison_status == ProfileTemplateComparisonStatus::Matched,
-        detail,
-        fix,
-        advisory: true,
-        extra: comparison.to_extra(),
-    }
+    detailed_check("profile_template_fields", comparison.comparison_status == ProfileTemplateComparisonStatus::Matched, Cow::Owned(detail), Cow::Borrowed(fix), true, comparison.to_extra())
 }
 
 /// `devices`（Linux，advisory）：by-id 目錄條目數（含 dangling 項）；目錄不存在為 `0`。
+#[cold]
 fn check_devices_linux(ctx: &CliCtx) -> Check {
     let dir = PathBuf::from(by_id_dir(ctx));
     let (ok, detail) = if ctx.p.fs.is_dir(&dir) {
@@ -2001,21 +1862,15 @@ fn check_devices_linux(ctx: &CliCtx) -> Check {
     } else {
         (false, "0".to_string())
     };
-    Check {
-        check: "devices",
-        ok,
-        detail,
-        fix: Some(if ok {
-            String::new()
+    basic_check("devices", ok, Cow::Owned(detail), if ok {
+            ""
         } else {
-            FIX_DEVICES_LINUX.to_string()
-        }),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+            FIX_DEVICES_LINUX
+        })
 }
 
 /// Windows 裝置設定由 RuntimeConfig 共用解析；不在 doctor 重做 exclude_coms 的型別邏輯。
+#[cold]
 fn load_windows_device_config(ctx: &CliCtx) -> RuntimeConfig {
     let path = PathBuf::from(endpoint_resolve::config_read_path(ctx));
     let text = ctx.p.fs.read(&path).ok().and_then(|b| String::from_utf8(b).ok());
@@ -2023,20 +1878,14 @@ fn load_windows_device_config(ctx: &CliCtx) -> RuntimeConfig {
 }
 
 /// `devices`（Windows，advisory）：SERIALCOMM 扣除藍牙與 `windows.exclude_coms`。
+#[cold]
 fn check_devices_windows(ctx: &CliCtx) -> Check {
     let cfg = load_windows_device_config(ctx);
     let (rules, warnings) = cfg.windows_exclude_usb();
     let mut extra = PyDict::new();
     extra.0.insert("usb_warnings".into(), PyValue::List(warnings.into_iter().map(PyValue::from).collect()));
     let Ok(serialcomm) = ctx.p.registry.enum_values(SERIALCOMM_KEY) else {
-        return Check {
-            check: "devices",
-            ok: false,
-            detail: DETAIL_SERIALCOMM_FAILED.to_string(),
-            fix: Some(FIX_DEVICES_WINDOWS.to_string()),
-            advisory: false,
-            extra,
-        };
+        return detailed_check("devices", false, Cow::Borrowed(DETAIL_SERIALCOMM_FAILED), Cow::Borrowed(FIX_DEVICES_WINDOWS), false, extra);
     };
     let bt_ports = read_bt_ports(&*ctx.p.registry);
     let manual = cfg.windows_device_excludes(ctx.p.caps.com0com_console, &|_| {}).into_iter().collect();
@@ -2073,7 +1922,7 @@ fn check_devices_windows(ctx: &CliCtx) -> Check {
     let ok = !kept.is_empty();
     let mut detail = if ok {
         let mut sorted = kept.clone();
-        sorted.sort();
+        sw_proto::sort::stable_sort(&mut sorted);
         format!("{}（{}）", kept.len(), sorted.join(", "))
     } else {
         "0".to_string()
@@ -2084,21 +1933,15 @@ fn check_devices_windows(ctx: &CliCtx) -> Check {
         if !filter.excluded.is_empty() { reason.push_str("/exclude_usb"); }
         detail.push_str(&format!("；排除 {excluded}（{reason}）"));
     }
-    Check {
-        check: "devices",
-        ok,
-        detail,
-        fix: Some(if ok {
-            String::new()
+    detailed_check("devices", ok, Cow::Owned(detail), Cow::Borrowed(if ok {
+            ""
         } else {
-            FIX_DEVICES_WINDOWS.to_string()
-        }),
-        advisory: false,
-        extra,
-    }
+            FIX_DEVICES_WINDOWS
+        }), false, extra)
 }
 
 /// `wsl_systemd`（Linux，advisory）：非 WSL 恆 ok；WSL 需 systemd。
+#[cold]
 fn check_wsl_systemd(ctx: &CliCtx) -> Check {
     let is_wsl = ctx.p.env.is_wsl();
     let ok = !is_wsl || ctx.p.env.has_systemd();
@@ -2109,35 +1952,22 @@ fn check_wsl_systemd(ctx: &CliCtx) -> Check {
     } else {
         DETAIL_WSL_SYSTEMD_NONE
     };
-    Check {
-        check: "wsl_systemd",
-        ok,
-        detail: detail.to_string(),
-        fix: Some(if ok {
-            String::new()
+    basic_check("wsl_systemd", ok, Cow::Borrowed(detail), if ok {
+            ""
         } else {
-            FIX_WSL_SYSTEMD.to_string()
-        }),
-        advisory: false,
-        extra: PyDict::new(),
-    }
+            FIX_WSL_SYSTEMD
+        })
 }
 
 /// `version_pairing`（SC-25，非 advisory；只在找到 manifest 時附加）。
+#[cold]
 fn check_version_pairing(ctx: &mut CliCtx, state: &ManifestState) -> Option<Check> {
     let (dir, manifest) = match state {
         ManifestState::Missing => return None,
         ManifestState::Invalid { key } => {
             let mut extra = PyDict::new();
             extra.insert("mismatches", PyValue::List(Vec::new()));
-            return Some(Check {
-                check: "version_pairing",
-                ok: false,
-                detail: format!("invalid release manifest: {key}"),
-                fix: Some(FIX_PAIRING.to_string()),
-                advisory: false,
-                extra,
-            });
+            return Some(detailed_check("version_pairing", false, Cow::Owned(format!("invalid release manifest: {key}")), Cow::Borrowed(FIX_PAIRING), false, extra));
         }
         ManifestState::Valid { dir, manifest } => (dir, manifest),
     };
@@ -2165,17 +1995,11 @@ fn check_version_pairing(ctx: &mut CliCtx, state: &ManifestState) -> Option<Chec
     };
     let mut extra = PyDict::new();
     extra.insert("mismatches", PyValue::List(mismatches));
-    Some(Check {
-        check: "version_pairing",
-        ok,
-        detail,
-        fix: Some(fix),
-        advisory: false,
-        extra,
-    })
+    Some(detailed_check("version_pairing", ok, Cow::Owned(detail), Cow::Owned(fix), false, extra))
 }
 
 /// daemon 版本以 `health.status` 唯讀探測（endpoint 與 CLI 相同解析，含 #108 fallback）；不可達回 None。
+#[cold]
 fn probe_daemon_version(ctx: &mut CliCtx) -> Option<String> {
     let endpoint = endpoint_resolve::resolve_endpoint_info(
         ctx,
@@ -2197,6 +2021,7 @@ fn probe_daemon_version(ctx: &mut CliCtx) -> Option<String> {
     }
 }
 
+#[cold]
 fn check_to_dict(check: &Check) -> PyDict {
     let mut dict = PyDict::new();
     dict.insert("advisory", PyValue::Bool(check.advisory));
@@ -2211,6 +2036,7 @@ fn check_to_dict(check: &Check) -> PyDict {
 }
 
 /// SC-40 P1／P3：設定錯誤與 runtime fallback 使用同一項 doctor 診斷。
+#[cold]
 pub fn console_ports_check(cfg: &RuntimeConfig, rpc_port: Option<u16>, sessions: Option<&[PyValue]>) -> Option<Check> {
     let parsed = cfg.windows_console_ports(rpc_port);
     if parsed.ports.is_empty() && parsed.warnings.is_empty() { return None; }
@@ -2230,12 +2056,10 @@ pub fn console_ports_check(cfg: &RuntimeConfig, rpc_port: Option<u16>, sessions:
         problems.push("尚未取得 daemon session 清單，無法確認設定的 port 是否綁到".into());
     }
     let ok = problems.is_empty();
-    Some(Check { check: "console_ports", ok,
-        detail: if ok { "固定 console port 設定有效；已取得 session 清單".into() } else { problems.join("；") },
-        fix: Some(if ok { String::new() } else { "修正 windows.console_ports 或排除占用／系統保留埠後重啟 daemon".into() }),
-        advisory: false, extra: PyDict::new() })
+    Some(basic_check("console_ports", ok, Cow::Owned(if ok { "固定 console port 設定有效；已取得 session 清單".into() } else { problems.join("；") }), if ok { "" } else { "修正 windows.console_ports 或排除占用／系統保留埠後重啟 daemon" }))
 }
 
+#[cold]
 fn check_console_ports(ctx: &mut CliCtx) -> Option<Check> {
     let cfg = endpoint_resolve::safe_runtime_config(ctx)?;
     // SC-40 P2：完全未設定時，不額外探測 endpoint 或呼叫 RPC。
@@ -2258,84 +2082,40 @@ fn check_console_ports(ctx: &mut CliCtx) -> Option<Check> {
 }
 
 /// 執行全部檢查（平台清單以 `caps.path_flavor` 選擇；只有找到 manifest 時才附加 `version_pairing`）。
+#[inline(never)]
+#[cold]
 pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
     let windows = ctx.p.caps.path_flavor == PalPathFlavor::Windows;
     let state = manifest_state(ctx);
-    // D2 (a)／BC-29：退役 manifest 下 python／pyyaml 不執行 runtime 查詢，名稱與順序不變。
     let retired = python_daemon_retired(&state);
-    let python = if retired {
-        retired_runtime_check("python")
-    } else {
-        check_python(ctx, &state)
-    };
-    let pyyaml = if retired {
-        retired_runtime_check("pyyaml")
-    } else {
-        check_module(ctx, &state, "pyyaml", PYYAML_CODE, FIX_PYYAML)
-    };
-    let mut checks = if windows {
-        let mut windows_checks = vec![python, pyyaml];
-        if !stage2_rust_daemon(&state) {
-            windows_checks.push(check_module(
-                ctx,
-                &state,
-                "pyserial",
-                PYSERIAL_CODE,
-                FIX_PYSERIAL,
-            ));
-        }
-        windows_checks.extend([
-            check_serialwrap_on_path(ctx, true),
-            check_serialwrapd_on_path(ctx, true),
-            check_other_installs(ctx),
-            check_supervision_mode(ctx),
-            check_daemon_endpoint(ctx),
-            check_daemon_code_current(ctx, &state),
-            check_wal_dir(ctx),
-            check_wal_writable(ctx),
-            check_profile_bootloader_prompts(ctx),
-            check_profile_template_fields(ctx),
-            check_devices_windows(ctx),
-        ]);
-        windows_checks
-    } else {
-        vec![
-            python,
-            pyyaml,
-            check_serialwrap_on_path(ctx, false),
-            check_serialwrapd_on_path(ctx, false),
-            check_other_installs(ctx),
-            check_dialout(ctx),
-            check_on_path(
-                ctx,
-                "serialwrap-minicom",
-                "serialwrap_minicom_on_path",
-                FIX_MINICOM_WRAPPER,
-            ),
-            check_on_path(ctx, "jq", "jq_on_path", FIX_JQ),
-            check_on_path(ctx, "minicom", "minicom_on_path", FIX_MINICOM),
-            check_systemd(ctx),
-            check_supervision_mode(ctx),
-            check_single_daemon(ctx),
-            check_endpoint_reachable(ctx),
-            check_daemon_code_current(ctx, &state),
-            check_wal_dir(ctx),
-            check_wal_writable(ctx),
-            check_profile_bootloader_prompts(ctx),
-            check_profile_template_fields(ctx),
-            check_devices_linux(ctx),
-            check_wsl_systemd(ctx),
-        ]
-    };
-    if let Some(check) = check_console_ports(ctx) { checks.push(check); }
-    if let Some(pairing) = check_version_pairing(ctx, &state) {
-        checks.push(pairing);
+    let env = ctx.p.env.clone();
+    // worker 只傳回兩項探測資料，避免跨執行緒搬移完整檢查物件。
+    let worker = if retired { None } else { Some(daemon_runtime(ctx, &state).map(|runtime|
+        std::thread::spawn(move || runtime_results(env.as_ref(), runtime)))) };
+    let mut checks = Vec::new();
+    if windows && !stage2_rust_daemon(&state) {
+        checks.push(guard_check("pyserial", &mut || check_module(ctx, &state, "pyserial", PYSERIAL_CODE, FIX_PYSERIAL)));
     }
-    let advisory = if windows {
-        DOCTOR_ADVISORY_CHECKS_WIN
-    } else {
-        DOCTOR_ADVISORY_CHECKS
+    for &(name, platforms, action) in DOCTOR_CHECKS {
+        if platforms & (if windows { 2 } else { 1 }) != 0 {
+            checks.push(guard_check(name, &mut || action(ctx, &state)));
+        }
+    }
+    if let Some(check) = guard_optional("console_ports", &mut || check_console_ports(ctx)) { checks.push(check); }
+    if let Some(check) = guard_optional("version_pairing", &mut || check_version_pairing(ctx, &state)) { checks.push(check); }
+    let runtime = match worker {
+        None => [retired_runtime_check("python"), retired_runtime_check("pyyaml")],
+        Some(Err(reason)) => [unlocatable("python", &reason), unlocatable("pyyaml", &reason)],
+        Some(Ok(worker)) => {
+            let [python, yaml] = worker.join().unwrap_or_else(|_| [
+                RuntimeRun::Unrunnable("runtime probe panicked".into()),
+                RuntimeRun::Unrunnable("runtime probe panicked".into()),
+            ]);
+            [python_result(python), module_result("pyyaml", yaml, FIX_PYYAML)]
+        }
     };
+    for check in runtime.into_iter().rev() { checks.insert(0, check); }
+    let advisory = if windows { DOCTOR_ADVISORY_CHECKS_WIN } else { DOCTOR_ADVISORY_CHECKS };
     for check in &mut checks {
         check.advisory = advisory.contains(&check.check)
             || (retired && RETIRED_RUNTIME_CHECKS.contains(&check.check));
@@ -2343,7 +2123,44 @@ pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
     checks
 }
 
+type DoctorAction = fn(&mut CliCtx, &ManifestState) -> Check;
+// 平台位元 1＝POSIX、2＝Windows；順序逐項沿用既有清單，完成先後不參與排序。
+const DOCTOR_CHECKS: &[(&str, u8, DoctorAction)] = &[
+    ("serialwrap_on_path", 3, |c, _| check_serialwrap_on_path(c, c.p.caps.path_flavor == PalPathFlavor::Windows)),
+    ("serialwrapd_on_path", 3, |c, _| check_serialwrapd_on_path(c, c.p.caps.path_flavor == PalPathFlavor::Windows)),
+    ("other_serialwrap_installs", 3, |c, _| check_other_installs(c)),
+    ("dialout", 1, |c, _| check_dialout(c)),
+    ("serialwrap_minicom_on_path", 1, |c, _| check_on_path(c, "serialwrap-minicom", "serialwrap_minicom_on_path", FIX_MINICOM_WRAPPER)),
+    ("jq_on_path", 1, |c, _| check_on_path(c, "jq", "jq_on_path", FIX_JQ)),
+    ("minicom_on_path", 1, |c, _| check_on_path(c, "minicom", "minicom_on_path", FIX_MINICOM)),
+    ("systemd", 1, |c, _| check_systemd(c)),
+    ("supervision_mode", 3, |c, _| check_supervision_mode(c)),
+    ("single_daemon", 1, |c, _| check_single_daemon(c)),
+    ("endpoint_reachable", 1, |c, _| check_endpoint_reachable(c)),
+    ("daemon_endpoint", 2, |c, _| check_daemon_endpoint(c)),
+    ("daemon_code_current", 3, |c, s| check_daemon_code_current(c, s)),
+    ("wal_dir", 3, |c, _| check_wal_dir(c)),
+    ("wal_writable", 3, |c, _| check_wal_writable(c)),
+    ("profile_bootloader_prompts", 3, |c, _| check_profile_bootloader_prompts(c)),
+    ("profile_template_fields", 3, |c, _| check_profile_template_fields(c)),
+    ("devices", 1, |c, _| check_devices_linux(c)),
+    ("devices", 2, |c, _| check_devices_windows(c)),
+    ("wsl_systemd", 1, |c, _| check_wsl_systemd(c)),
+];
+
+#[cold]
+fn guard_optional(name: &'static str, action: &mut dyn FnMut() -> Option<Check>) -> Option<Check> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
+        .unwrap_or_else(|_| Some(unrunnable(name, "check panicked")))
+}
+
+#[cold]
+fn guard_check(name: &'static str, action: &mut dyn FnMut() -> Check) -> Check {
+    guard_optional(name, &mut || Some(action())).expect("單項檢查必定有結果")
+}
+
 /// `serialwrap doctor`：印出 `{"checks":[…],"ok":overall}`；exit 恆為 0。
+#[cold]
 pub fn run_doctor_cmd(_ns: &Namespace, ctx: &mut CliCtx) -> i32 {
     let checks = run_doctor(ctx);
     let overall = checks.iter().all(|check| check.ok || check.advisory);

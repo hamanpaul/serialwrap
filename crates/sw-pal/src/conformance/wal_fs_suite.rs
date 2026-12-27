@@ -94,7 +94,8 @@ pub fn wal_fs_suite(fs: Arc<dyn WalFs>, dir: &Path, external: &dyn ExternalFsOps
     external.replace_with(&tail_path, b"partial");
     assert!(fs.tail_needs_termination(&tail_path).unwrap());
     external.replace_with(&tail_path, b"partial\n");
-    assert!(!fs.tail_needs_termination(&tail_path).unwrap());
+    let needs = fs.tail_needs_termination(&tail_path).unwrap();
+    assert!(!needs, "取代後應讀到完整新內容；檔案目前為 {:?}", fs.read_all(&tail_path));
     external.replace_with(&tail_path, b"");
     assert!(!fs.tail_needs_termination(&tail_path).unwrap());
 

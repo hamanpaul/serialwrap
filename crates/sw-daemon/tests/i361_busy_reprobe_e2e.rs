@@ -93,9 +93,11 @@ fn push_log(rig: &ServiceRig, dev: &FakeDevice) {
         .actor_snapshot_for_test(&rig.mgr.session_ids()[0])
         .expect("COM0 actor")
         .0;
-    let want = rx.total_bytes() + LOG.len() as u64;
+    let base = rx_baseline(&rx);
+    let want = base.total_bytes + LOG.len() as u64;
     dev.push_rx(LOG.as_bytes());
-    wait_until("log 進入 RX 視窗", || rx.total_bytes() >= want);
+    wait_reply_published(&rx, &base, LOG.as_bytes(), "log 進入 RX 視窗");
+    wait_until_within("log 已計數", Duration::from_secs(30), || rx.total_bytes() >= want);
     assert!(
         rig.mgr
             .wait_for_rx_dispatch_for_test("COM0", Duration::from_secs(10)),

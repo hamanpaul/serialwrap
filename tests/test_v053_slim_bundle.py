@@ -4,7 +4,7 @@
   ``/usr/bin/python3.12``。``sys.*``、``-I -B``、PyYAML（含 C 擴充）、結束碼與 SIGTERM／SIGINT 必須與 0.5.2 的
   直譯器複本相同；對照組以 0.5.2 的建法（``python3.12 -m venv --copies --without-pip``）在同一主機現場建立。
   主機沒有 Python 3.12 時，stderr 印一行可照做的說明並回非 0。
-- P2：``py/`` 不含 pip、不含 ``python``／``python3.12`` 複本、不含 ``__pycache__``；兩份 ``sw_core`` 都保留。
+- P2：``py/`` 不含 pip、不含 ``python``／``python3.12`` 複本；YD3 僅允許 yaml 的 unchecked-hash 編譯檔，兩份 ``sw_core`` 都保留。
 - P3：Stage 3 身分核對（``tools/stage3``）在啟動檔之後仍判對；判不了的一律視為未知，不誤判成本安裝。
 - P5：Windows zip 根目錄 ``bin\\`` 仍有工具在讀，依條件句保留（回報用的對照格）。
 - P7：同一份輸入組兩次 ``py/``，內容清單與雜湊相同。
@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import importlib.util
 import json
+import marshal
 import os
 import shutil
 import signal
@@ -310,12 +312,14 @@ def _repo_sw_core() -> dict[str, str]:
 
 @pytest.mark.process_rpc
 def test_p2_runtime_has_no_pip_interpreter_copies_or_bytecode(pair):
-    """P2：沒有 pip、沒有 python／python3.12 複本、沒有 __pycache__；兩份 sw_core 都在且與 repo 相同。"""
+    """P2／YD3：沒有 pip、直譯器複本；yaml 以外沒有編譯檔，兩份 sw_core 都與 repo 相同。"""
     launcher, _ = pair
     rels = [path.relative_to(launcher).as_posix() for path in _walk(launcher)]
     assert sorted(os.listdir(launcher / "bin")) == ["python3"]
     assert not [rel for rel in rels if any(part == "pip" or part.startswith("pip-") for part in rel.split("/"))]
-    assert not [rel for rel in rels if "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".pyo"))]
+    bytecode = [rel for rel in rels if "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".pyo"))]
+    assert bytecode and all(rel.startswith(f"{SITE_REL}/yaml/") for rel in bytecode)
+    assert not [rel for rel in bytecode if rel.endswith(".pyo")]
     assert not [rel for rel in rels if (launcher / rel).is_symlink()]
     assert not (launcher / "include").exists() and not (launcher / "lib64").exists()
     expected = _repo_sw_core()
@@ -354,6 +358,28 @@ def test_p7_assembling_py_twice_gives_same_tree(tmp_path):
     first = _build_launcher_py(tmp_path / "a" / "py")
     time.sleep(1.1)  # 讓檔案時間不同，證明結果不受建置時刻影響
     second = _build_launcher_py(tmp_path / "b" / "py")
+    assert _tree(first) == _tree(second)
+
+
+@pytest.mark.process_rpc
+def test_yd3_yaml_bytecode_is_unchecked_hash_and_reproducible(tmp_path):
+    """YD3：只預編譯 yaml，雜湊旗標、來源雜湊與整棵輸出均須可重現。"""
+    first = _build_launcher_py(tmp_path / "first" / "py")
+    second = _build_launcher_py(tmp_path / "second" / "py")
+    yaml = first / SITE_REL / "yaml"
+    expected = set()
+    for source in yaml.rglob("*.py"):
+        cache = Path(importlib.util.cache_from_source(str(source)))
+        expected.add(cache.relative_to(first).as_posix())
+        assert cache.is_file(), f"缺少 yaml 編譯檔：{cache}"
+        data = cache.read_bytes()
+        assert data[:4] == importlib.util.MAGIC_NUMBER
+        assert int.from_bytes(data[4:8], "little") == 1, "必須為 unchecked-hash"
+        assert data[8:16] == importlib.util.source_hash(source.read_bytes())
+        code = marshal.loads(data[16:])
+        assert code.co_filename == source.relative_to(first).as_posix()
+    actual = {p.relative_to(first).as_posix() for p in first.rglob("*.pyc")}
+    assert actual == expected and expected
     assert _tree(first) == _tree(second)
 
 
