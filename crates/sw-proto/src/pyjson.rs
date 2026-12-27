@@ -184,6 +184,23 @@ impl PyDict {
         PyDict(map)
     }
 
+    /// 固定鍵巨集的共用建構器；值從暫存切片移入，不複製值樹。
+    #[doc(hidden)]
+    #[inline(never)]
+    pub fn from_literal_pairs(pairs: &mut [(&dyn ToString, PyValue)]) -> Self {
+        let mut map = IndexMap::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            let key = key.to_string();
+            let value = std::mem::replace(value, PyValue::Null);
+            if let Some(slot) = map.get_mut(&key) {
+                *slot = value;
+            } else {
+                map.insert(key, value);
+            }
+        }
+        PyDict(map)
+    }
+
     /// 插入鍵值；已存在的 key 改值、位置不變。
     pub fn insert(&mut self, k: &str, v: PyValue) {
         if let Some(slot) = self.0.get_mut(k) {
@@ -194,7 +211,6 @@ impl PyDict {
     }
 
     /// 取得鍵對應的值。
-    #[inline(never)]
     pub fn get(&self, k: &str) -> Option<&PyValue> {
         self.0.get(k)
     }
@@ -1262,6 +1278,9 @@ fn loads_with(s: &str, lone: &mut LoneSurrogates) -> Result<(PyValue, usize), Js
 /// 依插入序建立 `PyDict`：`pydict! { "k" => v, ... }`。
 #[macro_export]
 macro_rules! pydict {
+    ($($k:literal => $v:expr),* $(,)?) => {
+        $crate::pyjson::PyDict::from_literal_pairs(&mut [$((&$k as &dyn ::std::string::ToString, $crate::pyjson::PyValue::from($v))),*])
+    };
     ($($k:expr => $v:expr),* $(,)?) => {
         $crate::pyjson::PyDict::from_pairs(vec![$(($k.to_string(), $crate::pyjson::PyValue::from($v))),*])
     };

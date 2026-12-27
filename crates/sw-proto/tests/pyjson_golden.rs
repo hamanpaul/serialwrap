@@ -138,6 +138,25 @@ fn duplicate_key_keeps_first_position_last_value() {
 }
 
 #[test]
+fn dictionary_macro_preserves_literal_and_expression_keys() {
+    use sw_proto::{pydict, pyjson::PyValue};
+    let mut order = Vec::new();
+    let literal = pydict! {
+        "a" => { order.push(1); 1_i64 },
+        "b" => { order.push(2); PyValue::List(vec!["保留值樹".into()]) },
+        "a" => { order.push(3); 3_i64 },
+    };
+    assert_eq!(order, [1, 2, 3]);
+    assert_eq!(pyjson::dumps_dict(&literal, &RPC_WIRE), r#"{"a":3,"b":["保留值樹"]}"#);
+    let key = String::from("動態");
+    let expression = pydict! { key => 4_i64, "tail" => false };
+    assert_eq!(pyjson::dumps_dict(&expression, &RPC_WIRE), r#"{"動態":4,"tail":false}"#);
+    let non_string = pydict! { 7 => true, '字' => 2_i64, false => 3_i64 };
+    assert_eq!(pyjson::dumps_dict(&non_string, &RPC_WIRE), r#"{"7":true,"字":2,"false":3}"#);
+    assert_eq!(pyjson::dumps_dict(&pydict! {}, &RPC_WIRE), "{}");
+}
+
+#[test]
 fn rpc_early_exact_bytes() {
     let d = sw_proto::pydict! { "ok" => false, "error_code" => "INVALID_JSON" };
     assert_eq!(pyjson::dumps(&pyjson::PyValue::Dict(d), &RPC_EARLY), r#"{"ok": false, "error_code": "INVALID_JSON"}"#);
