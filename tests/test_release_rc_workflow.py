@@ -45,11 +45,16 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
     (version_root / "bin").mkdir(parents=True)
     # v053 S3：版本根的執行檔是剝除後的假 ELF／PE，符號檔與 SYMBOLS.json 另放在 bundle 旁。
     if platform == "linux":
-        write_linux_pair(version_root, root / f"{name}-debug", ("serialwrap", "serialwrapd"), version)
+        write_linux_pair(version_root, root / f"{name}-debug", ("serialwrap", "serialwrapd", "serialwrap-share-client"), version)
     else:
         write_windows_pair(
-            version_root, root / f"{name}-debug", ("serialwrap.exe", "serialwrapd.exe", "sw-com0com-helper.exe"), version
+            version_root, root / f"{name}-debug",
+            ("serialwrap.exe", "serialwrapd.exe", "serialwrap-share.exe", "sw-com0com-helper.exe"), version,
         )
+    share_helper = "bin/serialwrap-share-client" if platform == "linux" else "bin/serialwrap-share.exe"
+    share: dict = {"helper": {"path": share_helper, "sha256": release_assets.sha256_file(version_root / share_helper)}}
+    if platform == "windows":
+        share["provider"] = json.loads((ROOT / "tools" / "share" / "provider.json").read_text(encoding="utf-8"))
     manifest = {
         "bundle_version": version,
         "stage": stage,
@@ -57,6 +62,7 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
         "components": {
             "cli": {"implementation": "rust", "version": version},
             "daemon": {"implementation": "rust", "version": version},
+            "share": share,
         },
     }
     if platform == "windows":
@@ -182,6 +188,7 @@ def test_prepared_rc_assets_include_stage2_bundles_guide_and_matching_sums(tmp_p
         f"serialwrap-{VERSION}-windows-x86_64.zip",
         f"serialwrap-{VERSION}-linux-x86_64-debug.tar.gz",
         f"serialwrap-{VERSION}-windows-x86_64-debug.zip",
+        f"serialwrap-share-{VERSION}.ps1",
         "RC-INSTALL.md",
     }
 
@@ -366,13 +373,101 @@ def test_formal_release_can_promote_the_same_verified_rc_assets(tmp_path: Path) 
     )
 
     assert report["kind"] == "release"
-    assert {path.name for path in formal_assets.iterdir()} == {*bundle_names, "RELEASE-INSTALL.md", "SHA256SUMS"}
+    share_script = f"serialwrap-share-{VERSION}.ps1"
+    assert {path.name for path in formal_assets.iterdir()} == {*bundle_names, share_script, "RELEASE-INSTALL.md", "SHA256SUMS"}
     assert not (formal_assets / "RC-INSTALL.md").exists()
     assert (formal_assets / "RELEASE-INSTALL.md").read_text(encoding="utf-8").startswith("正式版安裝說明")
     assert {name: (formal_assets / name).read_bytes() for name in bundle_names} == bundle_bytes
     assert release_assets.validate_assets(
         tag=f"v{VERSION}", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=formal_assets
     )["kind"] == "release"
+
+
+def _rewrite_sums(assets: Path) -> None:
+    names = sorted(path.name for path in assets.iterdir() if path.name != "SHA256SUMS")
+    (assets / "SHA256SUMS").write_text(
+        "".join(f"{release_assets.sha256_file(assets / name)}  {name}\n" for name in names), encoding="ascii", newline="\n"
+    )
+
+
+def _formal(tmp_path: Path, rc_assets: Path) -> Path:
+    guide = tmp_path / "release-install.md"
+    guide.write_text("正式版安裝說明\n", encoding="utf-8")
+    out = tmp_path / "formal-assets"
+    release_assets.prepare_formal_assets(
+        rc_tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", rc_commit=COMMIT,
+        release_tag=f"v{VERSION}", assets_dir=rc_assets, guide=guide, out_dir=out,
+    )
+    return out
+
+
+@pytest.mark.memory_only
+def test_share_script_is_bound_to_the_bundle_and_the_tag_it_is_published_with(tmp_path: Path) -> None:
+    """issue 414 Z16：腳本釘住同一次發布的安裝包；換 tag、換安裝包或改動腳本都要重新產生。"""
+    name, zip_name = f"serialwrap-share-{VERSION}.ps1", f"serialwrap-{VERSION}-windows-x86_64.zip"
+    rc = _assets(tmp_path)
+    formal = _formal(tmp_path, rc)
+    for assets, tag in ((rc, f"v{VERSION}-rc.1"), (formal, f"v{VERSION}")):
+        text = (assets / name).read_text(encoding="utf-8-sig")
+        assert f"/releases/download/{tag}/{zip_name}" in text
+        assert release_assets.sha256_file(assets / zip_name) in text
+        assert f"{release_assets.sha256_file(assets / name)}  {name}" in (assets / "SHA256SUMS").read_text(encoding="ascii")
+    good = (formal / name).read_bytes()
+    for wrong in ((rc / name).read_bytes(), good + b"\n# x\n"):
+        (formal / name).write_bytes(wrong)
+        _rewrite_sums(formal)
+        with pytest.raises(release_assets.ReleaseValidationError, match="分享"):
+            release_assets.validate_assets(
+                tag=f"v{VERSION}", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=formal
+            )
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+@pytest.mark.parametrize("how", ["missing", "mismatch"])
+def test_bundle_without_its_share_program_is_not_publishable(tmp_path: Path, platform: str, how: str) -> None:
+    bundles = {name: _bundle(tmp_path / "input", name) for name in ("linux", "windows")}
+    manifest_path = bundles[platform] / "versions" / VERSION / "release-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if how == "missing":
+        del manifest["components"]["share"]
+    else:
+        manifest["components"]["share"]["helper"]["sha256"] = "0" * 64
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    guide = tmp_path / "guide.md"
+    guide.write_text("試裝說明\n", encoding="utf-8")
+    with pytest.raises(release_assets.ReleaseValidationError, match="share"):
+        release_assets.prepare_rc_assets(
+            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT,
+            linux_bundle=bundles["linux"], windows_bundle=bundles["windows"],
+            linux_symbols=_symbols_dir(bundles["linux"]), windows_symbols=_symbols_dir(bundles["windows"]),
+            guide=guide, out_dir=tmp_path / "assets",
+        )
+    assert not (tmp_path / "assets").exists()
+
+
+@pytest.mark.process_rpc
+def test_release_page_carries_the_copyable_share_command(tmp_path: Path) -> None:
+    """一行命令含腳本的實際摘要，只能在資產備妥後產生；RC 與正式版都附在 Release 頁面。"""
+    assets = _assets(tmp_path)
+    name = f"serialwrap-share-{VERSION}.ps1"
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/rust/release_assets.py"), "share-notes", "--tag", f"v{VERSION}-rc.1",
+         "--assets-dir", str(assets)], capture_output=True, timeout=60, check=False,
+    )
+    text = result.stdout.decode("utf-8")
+    assert result.returncode == 0, result.stderr
+    assert f"/releases/download/v{VERSION}-rc.1/{name}" in text and release_assets.sha256_file(assets / name) in text
+    with (ROOT / ".github/workflows/release.yml").open(encoding="utf-8") as handle:
+        steps = yaml.safe_load(handle)["jobs"]["promote-rc-assets"]["steps"]
+    promote = next(step["run"] for step in steps if step["name"].startswith("Create formal draft"))
+    publish = (ROOT / "scripts" / "rust" / "publish_rc_assets.sh").read_text(encoding="utf-8")
+    for run, notes, asset in (
+        (promote, '>> "$RUNNER_TEMP/release-notes.md"', '"$formal_assets/serialwrap-share-${VERSION}.ps1"'),
+        (publish, '>> "$NOTES"', '"$OUT/serialwrap-share-${VERSION}.ps1"'),
+    ):
+        assert run.index("share-notes") < run.index("gh release create") and notes in run
+        assert asset in run
 
 
 @pytest.mark.process_rpc

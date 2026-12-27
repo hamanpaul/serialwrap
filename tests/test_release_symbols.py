@@ -464,6 +464,7 @@ def test_symbol_asset_names_are_whitelisted() -> None:
             f"serialwrap-{VERSION}-windows-x86_64.zip",
             f"serialwrap-{VERSION}-linux-x86_64-debug.tar.gz",
             f"serialwrap-{VERSION}-windows-x86_64-debug.zip",
+            f"serialwrap-share-{VERSION}.ps1",
             guide,
             "SHA256SUMS",
         }
@@ -556,6 +557,15 @@ def test_windows_tag_and_backfill_job_packages_verifies_and_uploads_symbols(tmp_
         'sed -i "/  ${symbols_name}$/d"',
         '"dist/${symbols_name}"',
         '--pattern "${symbols_name}"',
+    ):
+        assert needle in upload, f"upload 步驟缺少 {needle!r}"
+    # issue 414：免安裝分享的腳本釘住這份 zip，與它一起上傳、列入 SHA256SUMS 並重新下載核對。
+    assert 'share_name="serialwrap-share-${VERSION}.ps1"' in guard and 'check_names+=("$symbols_name" "$share_name")' in guard
+    for needle in (
+        'share_name="serialwrap-share-${VERSION}.ps1"',
+        'sed -i "/  ${share_name}$/d"',
+        '"dist/${share_name}"',
+        '--pattern "${share_name}"',
     ):
         assert needle in upload, f"upload 步驟缺少 {needle!r}"
     probe = _job_step(job, "mingw-probe")["run"]

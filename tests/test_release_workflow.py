@@ -648,7 +648,7 @@ def _run_upload_step(tmp_path: Path, *, linux_row: bool, stale_windows_row: bool
     release.mkdir(parents=True)
     work = tmp_path / "work"
     (work / "dist").mkdir(parents=True)
-    for name in ("release_assets.py", "release_symbols.py", "com0com_digest.py", "extract_com0com.py"):
+    for name in ("release_assets.py", "release_symbols.py", "com0com_digest.py", "extract_com0com.py", "share_bootstrap.py"):
         dst = work / "scripts" / "rust" / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes((REPO_ROOT / "scripts" / "rust" / name).read_bytes())
@@ -672,11 +672,13 @@ def _run_upload_step(tmp_path: Path, *, linux_row: bool, stale_windows_row: bool
     if stale_windows_row:
         rows.append(f"{'f' * 64}  {zip_name}\n")
         rows.append(f"{'e' * 64}  {symbols_name}\n")
+        rows.append(f"{'d' * 64}  serialwrap-share-{version}.ps1\n")
     (release / "SHA256SUMS").write_text("".join(rows), encoding="utf-8")
     zip_bytes = b"windows-bundle-bytes"
     (work / "dist" / zip_name).write_bytes(zip_bytes)
     # v053 S3：Windows job 同時上傳獨立的符號資產，並把它列進同一份 SHA256SUMS。
     (work / "dist" / symbols_name).write_bytes(b"windows-symbols-bytes")
+    (work / "dist" / f"serialwrap-share-{version}.ps1").write_bytes(b"share-script-bytes")
     log = tmp_path / "gh.log"
     _fake_gh(tmp_path / "fakebin", release, log)
     script = _win_step("upload")["run"]
@@ -715,6 +717,9 @@ def test_windows_upload_step_merges_sha256sums_and_keeps_linux_row(tmp_path, sta
     assert sum(line.endswith(f"  {symbols_name}") for line in lines) == 1, "符號資產列必須恰有一列（舊列被取代）"
     assert f"{hashlib.sha256(b'windows-symbols-bytes').hexdigest()}  {symbols_name}" in lines
     assert (release / symbols_name).read_bytes() == b"windows-symbols-bytes"
+    share_name = f"serialwrap-share-{FAKE_VERSION}.ps1"
+    assert [line for line in lines if line.endswith(f"  {share_name}")] == [f"{hashlib.sha256(b'share-script-bytes').hexdigest()}  {share_name}"]
+    assert (release / share_name).read_bytes() == b"share-script-bytes"
     assert "--clobber" in log.read_text(encoding="utf-8")
 
 
@@ -898,7 +903,7 @@ def _package_and_smoke(tmp_path: Path, mutate: Callable[[Path], None] | None = N
     work.mkdir()
     # package 步驟以 release_assets.py 打包（v053 E3），smoke 步驟呼叫測試鉤子檢查器；兩者連同匯入的模組都放進工作目錄。
     for name in ("check_test_hook_markers.py", "release_assets.py", "release_symbols.py",
-                 "com0com_digest.py", "extract_com0com.py"):
+                 "com0com_digest.py", "extract_com0com.py", "share_bootstrap.py"):
         staged = work / "scripts/rust" / name
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_bytes((REPO_ROOT / "scripts/rust" / name).read_bytes())
@@ -1132,7 +1137,7 @@ def _stage_upload_work(
     release.mkdir(parents=True)
     work = tmp_path / "work"
     (work / "dist").mkdir(parents=True)
-    for name in ("release_assets.py", "release_symbols.py", "com0com_digest.py", "extract_com0com.py"):
+    for name in ("release_assets.py", "release_symbols.py", "com0com_digest.py", "extract_com0com.py", "share_bootstrap.py"):
         dst = work / "scripts" / "rust" / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes((REPO_ROOT / "scripts" / "rust" / name).read_bytes())
@@ -1169,6 +1174,7 @@ def _stage_upload_work(
 
     (work / "dist" / win_zip).write_bytes(b"windows-zip-payload")
     (work / "dist" / win_dbg).write_bytes(b"windows-debug-payload")
+    (work / "dist" / f"serialwrap-share-{version}.ps1").write_bytes(b"share-script-payload")
 
     log = tmp_path / "gh.log"
     _fake_gh_with_view(tmp_path / "fakebin", release, log)
@@ -1423,6 +1429,7 @@ def test_g5_v053_backfill_enforces_v053_rules_and_workflow_routes_by_backfill_pl
     assert plan["windows_assets"] == [
         "serialwrap-0.5.3-windows-x86_64.zip",
         "serialwrap-0.5.3-windows-x86_64-debug.zip",
+        "serialwrap-share-0.5.3.ps1",
     ]
 
     # 驗證 release.yml 確實呼叫 backfill-plan 並依版本結果分流 com0com、建包器與 smoke 腳本。
@@ -1512,6 +1519,14 @@ def test_g5_backfill_argv_selects_builder_smoke_and_full_argv_per_version(tmp_pa
         ]
     else:
         assert verify_symbols == []
+    share = _backfill_argv("share-script", tag, src, repo, zip_path=zip_path, out=f"dist/serialwrap-share-{version}.ps1")
+    if has_symbols:
+        assert share == [
+            "python", str(repo / "scripts" / "rust" / "release_assets.py"), "share-script",
+            "--tag", tag, "--bundle", zip_path, "--out", f"dist/serialwrap-share-{version}.ps1",
+        ]
+    else:
+        assert share == [], "0.5.3 起才有分享端"
 
 
 @pytest.mark.posix_only
@@ -1532,6 +1547,7 @@ def test_g5_backfill_run_executes_the_chosen_command_and_returns_its_exit_code(t
         "imports": {"out": str(tmp_path / "o")},
         "smoke": {"zip_path": "dist/b.zip"},
         "verify-symbols": {"zip_path": "dist/b.zip", "symbols_zip_path": "dist/s.zip"},
+        "share-script": {"zip_path": "dist/b.zip", "out": "dist/share.ps1"},
     }
 
     def run(kind: str, extra: dict[str, str], *, rc: int, path: str) -> subprocess.CompletedProcess[str]:
@@ -1548,7 +1564,7 @@ def test_g5_backfill_run_executes_the_chosen_command_and_returns_its_exit_code(t
             log.unlink(missing_ok=True)
             res = run(kind, extra, rc=rc, path=f"{fakebin}:{os.environ['PATH']}")
             if not expected:
-                assert kind == "verify-symbols" and tag != "v0.5.3"
+                assert kind in {"verify-symbols", "share-script"} and tag != "v0.5.3"
                 assert res.returncode == 0 and not log.exists(), res.stderr
                 continue
             assert res.returncode == rc, (kind, res.stdout + res.stderr)
@@ -1565,7 +1581,7 @@ def test_g5_workflow_build_and_smoke_steps_run_the_argv_chosen_by_backfill_argv(
     而把執行留給另一行，也不再內嵌版本分支與腳本路徑。"""
     build = _win_step("mkbundle")["run"]
     smoke = _win_step("smoke")["run"]
-    for text, kinds in ((build, ("build", "imports", "verify-symbols")), (smoke, ("smoke",))):
+    for text, kinds in ((build, ("build", "imports", "verify-symbols", "share-script")), (smoke, ("smoke",))):
         lines = [line.strip() for line in text.splitlines()]
         for kind in kinds:
             at = [n for n, line in enumerate(lines) if line.startswith(f"python scripts/rust/release_assets.py backfill-run --kind {kind} ")]
