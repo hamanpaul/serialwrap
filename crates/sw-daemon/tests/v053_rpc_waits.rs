@@ -540,7 +540,8 @@ fn connect(tcp: bool) -> (Box<dyn RpcServerStream>, Box<dyn Peer>) {
 struct Served {
     stop: Arc<ConnStop>,
     reading: mpsc::Receiver<()>,
-    finished: mpsc::Receiver<()>,
+    /// 連線執行緒自己記下的結束時刻，不混入觀測者的排程延遲。
+    finished: mpsc::Receiver<Instant>,
 }
 fn serve(inner: Box<dyn RpcServerStream>, handler: Arc<dyn RpcHandler>) -> Served {
     let (entered, reading) = mpsc::channel();
@@ -550,7 +551,7 @@ fn serve(inner: Box<dyn RpcServerStream>, handler: Arc<dyn RpcHandler>) -> Serve
     // NativeStream 每次讀取前送一個事件；接收端活到連線結束，送出不會失敗。
     std::thread::spawn(move || {
         serve_connection(Box::new(NativeStream { inner, entered }), &*handler, &conn_stop);
-        let _ = done.send(());
+        let _ = done.send(Instant::now());
     });
     Served { stop, reading, finished }
 }
@@ -577,8 +578,8 @@ fn p4_stop_wakes_a_blocked_read_without_dispatching_a_partial_line() {
             }
             let started = Instant::now();
             served.stop.request();
-            served.finished.recv_timeout(GUARD).expect("停止通知必須喚醒讀取");
-            let elapsed = started.elapsed();
+            let ended = served.finished.recv_timeout(GUARD).expect("停止通知必須喚醒讀取");
+            let elapsed = ended.duration_since(started);
             let mut rest = Vec::new();
             peer.read_to_end(&mut rest).unwrap();
             assert!(rest.is_empty(), "tcp={tcp} partial={partial} 停止時不得分派半行：{rest:?}");
