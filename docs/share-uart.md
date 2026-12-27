@@ -124,7 +124,7 @@ PS> serialwrap share stop --discard-log
 
 原生 Windows 的 `cap_windows_com__` 才使用正式建置的 `serialwrap.exe` 與 `serialwrapd.exe`；其中的 supervisor 與隧道仍是測試建置。
 
-daemon 端的紀錄由 `share_e2e_daemon` 寫出：`opens.txt` 是每一次底層開埠嘗試，`rpc.txt` 是收到的每一筆請求。其他 COM 有兩層守衛（列舉過濾與開埠核對），只拿掉一層時測試仍會通過，兩層都拿掉才會轉紅。停止測試讓 daemon 在收到停止要求後多服務一秒，所以先停 daemon、後撤權的錯誤會在 `rpc.txt` 看到。`connect` 只在 WSL／Linux 執行，所以 Windows 原生測試的受邀端直接使用線上協定的 client。
+daemon 端的紀錄由 `share_e2e_daemon` 寫出：`opens.txt` 是每一次底層開埠嘗試，`rpc.txt` 是收到的每一筆請求。其他 COM 有兩層守衛（列舉過濾與開埠核對），只拿掉一層時測試仍會通過，兩層都拿掉才會轉紅。停止測試讓 daemon 在收到停止要求後多服務一秒，所以先停 daemon、後關閘道的錯誤會在 `rpc.txt` 看到。閘道關閉時，撤權、結束標記與切斷連線三者同時生效，端到端測試分不出少了哪一項；少了撤權由閘道的 `stop_revokes_live_and_resuming_peers_*` 單元測試抓到。`connect` 只在 WSL／Linux 執行，所以 Windows 原生測試的受邀端直接使用線上協定的 client。
 
 **原生執行方式（由編排者或擁有者執行）。** 以下檔案放在同一個 Windows 本機目錄（下例的 `$D`）：`cargo test -p sw-share --features test-fakes --test host_process --no-run --target x86_64-pc-windows-gnu` 產生的測試檔，以及 `cargo build -p sw-share --features test-fakes --bins --target x86_64-pc-windows-gnu` 產生的 `serialwrap-share.exe`、`share_host_fakes.exe`。`serialwrap.exe` 與 `serialwrapd.exe` 用正式建置。
 

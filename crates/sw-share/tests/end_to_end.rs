@@ -308,8 +308,9 @@ fn an_invite_left_unused_for_five_minutes_is_never_dispatched() {
     assert_eq!(share.finish().0, Some(0));
     assert_eq!(bench.five.ran("sum 6 6"), 0);
 }
-/// 停止時仍有請求不斷湧入：撤權之後 daemon 收到的只剩 supervisor 的停止命令。
-/// daemon 開始停止後還會服務既有連線一秒，所以零派送只能來自先撤權，不是 daemon 自己拒收。
+/// 停止時仍有請求不斷湧入：閘道關閉之後 daemon 收到的只剩 supervisor 的停止命令。
+/// daemon 開始停止後還會服務既有連線一秒，所以零派送來自閘道先關閉，不是 daemon 自己拒收。
+/// 閘道關閉時撤權、結束標記與切斷連線同時生效，這裡分不出少了哪一項；撤權本身由閘道的 `stop_revokes_*` 單元測試固定。
 #[test]
 fn a_busy_stream_is_cut_off_before_the_daemon_is_told_to_stop() {
     let bench = Bench::new();
