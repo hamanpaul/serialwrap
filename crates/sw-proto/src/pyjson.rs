@@ -172,6 +172,7 @@ impl PyDict {
     }
 
     /// 從鍵值對向量建立字典；重複 key 保留首次位置、值取後者。
+    #[inline(never)]
     pub fn from_pairs(v: Vec<(String, PyValue)>) -> Self {
         let mut map = IndexMap::with_capacity(v.len());
         for (k, val) in v {
@@ -185,6 +186,7 @@ impl PyDict {
     }
 
     /// 插入鍵值；已存在的 key 改值、位置不變。
+    #[inline(never)]
     pub fn insert(&mut self, k: &str, v: PyValue) {
         if let Some(slot) = self.0.get_mut(k) {
             *slot = v;
@@ -1252,6 +1254,7 @@ impl From<bool> for PyValue {
 }
 
 impl From<&str> for PyValue {
+    #[inline(never)]
     fn from(s: &str) -> Self {
         PyValue::Str(s.to_string())
     }
