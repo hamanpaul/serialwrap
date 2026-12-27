@@ -6288,7 +6288,7 @@ impl RxSnapshot {
             line_activity_generation: self.line_activity_generation,
             active_epoch: self.active_epoch,
             active_prompt_regex: self.active_prompt_regex.clone(),
-            human_tx_state: self.human_tx_state.clone(),
+            human_tx_state: self.human_tx_state,
             human_submit_start_count: self.human_submit_start_count,
             human_in_flight: self.human_in_flight,
             tx_submit_pending: self.tx_submit_pending,
