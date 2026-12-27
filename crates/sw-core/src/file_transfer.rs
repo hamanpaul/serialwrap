@@ -243,43 +243,78 @@ impl<'a> Session<'a> {
         self.port.send_command(cmd, self.source, Some(cmd_id)).map_err(|e| self.tag.with(e, chunks))
     }
 
-    fn wait(&mut self, from: u64, chunks: Option<(usize, usize)>) -> Res<bool> {
-        let re = self.re()?;
-        self.wait_re(re, from, self.timeout, chunks)
-    }
-
     fn wait_re(&mut self, re: &PyRegex, from: u64, timeout: Duration, chunks: Option<(usize, usize)>) -> Res<bool> {
         let r = self.port.wait_for_regex_from(re, from, timeout);
         r.map_err(|e| self.tag.with(e, chunks))
     }
 
-    /// 送出 `cmd` 並等 prompt；逾時 `Ok(None)`，否則回 `pre` 之後的 RX 文字。
-    fn run(&mut self, cmd: &str, cmd_id: &str, chunks: Option<(usize, usize)>) -> Res<Option<String>> {
-        let pre = self.port.rx_snapshot_len();
-        self.send(cmd, cmd_id, chunks)?;
-        if !self.wait(pre, chunks)? {
+    /// 等 `pre` 之後送出的 `cmd` 做完，回 `pre` 之後的 RX 文字；到期 `Ok(None)`。
+    ///
+    /// 命中 prompt 不等於做完（見 [`m::Completion`]）：還沒做完就在同一個期限內等更多 RX。`found` 找出 RX 中的結果。
+    fn finish(
+        &mut self,
+        cmd: &str,
+        pre: u64,
+        chunks: Option<(usize, usize)>,
+        found: impl Fn(&str) -> m::Found,
+    ) -> Res<Option<String>> {
+        let prompt = self.re()?;
+        let deadline = self.port.mono_ns().saturating_add(self.timeout.as_nanos().min(u64::MAX as u128) as u64);
+        let mut completion = m::Completion::new(cmd);
+        if !self.wait_re(prompt, pre, self.timeout, chunks)? {
             return Ok(None);
         }
-        Ok(Some(self.port.rx_text_from(pre)))
+        loop {
+            // 先取長度再讀文字：之後抵達的 RX 一定在 `seen` 之後，喚醒不會遺失。
+            let seen = self.port.rx_snapshot_len();
+            let raw = self.port.rx_text_from(pre);
+            let now = self.port.mono_ns();
+            let left = |now: u64| Duration::from_nanos(deadline.saturating_sub(now));
+            match completion.judge(&raw, prompt, found(&raw), now, left(now)) {
+                m::Progress::Done => return Ok(Some(raw)),
+                m::Progress::Unsure(wait) => {
+                    self.wait_re(&op_port::ANY_RX, seen, wait, chunks)?;
+                }
+                m::Progress::Running => {
+                    if !self.wait_re(&op_port::ANY_RX, seen, left(now), chunks)? {
+                        return Ok(None);
+                    }
+                    let now = self.port.mono_ns();
+                    if !self.wait_re(prompt, pre, left(now), chunks)? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 送出 `cmd` 並等它做完（成功時印出 `sentinel`）；逾時 `Ok(None)`，否則回 `pre` 之後的 RX 文字。
+    fn run(
+        &mut self,
+        cmd: &str,
+        cmd_id: &str,
+        sentinel: &str,
+        chunks: Option<(usize, usize)>,
+    ) -> Res<Option<String>> {
+        let pre = self.port.rx_snapshot_len();
+        self.send(cmd, cmd_id, chunks)?;
+        self.finish(cmd, pre, chunks, |raw| sentinel_found(raw, sentinel, cmd))
     }
 
     /// `_cleanup_remote`：盡力清暫存檔，結果忽略；但被拒仍要上拋。
     fn cleanup(&mut self, path: &str, prefix: &str, chunks: Option<(usize, usize)>) -> Res<()> {
-        self.run(&t::cleanup_command(path), &format!("{prefix}-cleanup"), chunks).map(|_| ())
+        self.run(&t::cleanup_command(path), &format!("{prefix}-cleanup"), t::CLEANUP_SENTINEL, chunks).map(|_| ())
     }
 
     /// `_remote_md5`。
     fn remote_md5(&mut self, path: &str, prefix: &str) -> Res<Option<String>> {
         let cmd = t::md5_command(path);
         Ok(self
-            .run(&cmd, &format!("{prefix}-md5"), None)?
+            .run(&cmd, &format!("{prefix}-md5"), t::MD5_SENTINEL, None)?
             .and_then(|raw| m::remote_md5_from_output(&raw, &cmd)))
     }
 
     /// `_probe_decoder`／`_probe_encoder`：回 `(工具, 錯誤碼)`。
-    ///
-    /// prompt 樣式可能命中命令自己的回顯（brcm 的樣式命中 `2>`）。只有回顯之後的 prompt 才代表探測做完、可以斷定
-    /// 目標沒有工具；其餘情形在同一個總期限內等更多 RX，到期回 `TRANSFER_TIMEOUT`。
     fn probe(&mut self, decoder: bool, prefix: &str) -> Res<Result<&'static str, &'static str>> {
         let (cmd, sentinels, missing) = if decoder {
             (
@@ -296,37 +331,27 @@ impl<'a> Session<'a> {
         };
         let pre = self.port.rx_snapshot_len();
         self.send(&cmd, &format!("{prefix}-probe"), None)?;
-        let prompt = self.re()?;
-        let deadline = self.port.mono_ns().saturating_add(self.timeout.as_nanos().min(u64::MAX as u128) as u64);
-        let mut left = self.timeout;
-        while self.wait_re(prompt, pre, left, None)? {
-            // 先取長度再讀文字：之後抵達的 RX 一定在 `seen` 之後，喚醒不會遺失。
-            let seen = self.port.rx_snapshot_len();
-            let raw = self.port.rx_text_from(pre);
-            let verdict = if m::runtime_sentinel_seen(&raw, sentinels[0], Some(&cmd)) {
-                Ok("base64")
-            } else if m::runtime_sentinel_seen(&raw, sentinels[1], Some(&cmd)) {
-                Ok("openssl")
-            } else if m::probe_shell_error(&raw, &cmd) {
-                Err("TRANSFER_PROBE_FAILED")
-            } else {
-                Err(missing)
-            };
-            match m::prompt_hit(&raw, prompt, &cmd) {
-                m::PromptHit::AfterEcho => return Ok(verdict),
-                // 命中之後又來了輸出：已有結果就照舊採用，沒有結果則還不能斷定。
-                m::PromptHit::Gone if verdict != Err(missing) => return Ok(verdict),
-                m::PromptHit::InEcho | m::PromptHit::Gone => {}
-            }
-            let remaining = |port: &dyn TransferPort| Duration::from_nanos(deadline.saturating_sub(port.mono_ns()));
-            left = remaining(&*self.port);
-            if !self.wait_re(&op_port::ANY_RX, seen, left, None)? {
-                break;
-            }
-            left = remaining(&*self.port);
-        }
-        Ok(Err("TRANSFER_TIMEOUT"))
+        let tool = |raw: &str| {
+            let end = |sentinel| m::runtime_sentinel_end(raw, sentinel, Some(&cmd));
+            end(sentinels[0]).map(|at| (at, "base64")).or_else(|| end(sentinels[1]).map(|at| (at, "openssl")))
+        };
+        let found = |raw: &str| m::Found {
+            result: tool(raw).map(|(at, _)| at),
+            error: m::probe_shell_error_end(raw, &cmd),
+        };
+        let Some(raw) = self.finish(&cmd, pre, None, found)? else {
+            return Ok(Err("TRANSFER_TIMEOUT"));
+        };
+        Ok(match tool(&raw) {
+            Some((_, tool)) => Ok(tool),
+            None if m::probe_shell_error_end(&raw, &cmd).is_some() => Err("TRANSFER_PROBE_FAILED"),
+            None => Err(missing),
+        })
     }
+}
+
+fn sentinel_found(raw: &str, sentinel: &str, cmd: &str) -> m::Found {
+    m::Found { result: m::runtime_sentinel_end(raw, sentinel, Some(cmd)), error: None }
 }
 
 /// `push_file`：host → target。
@@ -453,12 +478,12 @@ pub fn push_file(
         } else {
             sess.send(&cmd, &cmd_id, prog)?;
         }
-        if !sess.wait(pre, prog)? {
+        let Some(raw) = sess.finish(&cmd, pre, prog, |raw| sentinel_found(raw, t::CHUNK_SENTINEL, &cmd))? else {
             // Python 這條 cleanup 拒絕路徑不在 chunk TX 的例外處理器內，不附 chunk 進度。
             sess.cleanup(&tmp, &prefix, None)?;
             return Ok(err_progress("TRANSFER_TIMEOUT", idx, total));
-        }
-        if !m::runtime_sentinel_seen(&sess.port.rx_text_from(pre), t::CHUNK_SENTINEL, Some(&cmd)) {
+        };
+        if !m::runtime_sentinel_seen(&raw, t::CHUNK_SENTINEL, Some(&cmd)) {
             sess.cleanup(&tmp, &prefix, None)?;
             return Ok(err_progress("TARGET_DECODER_FAILED", idx, total));
         }
@@ -484,7 +509,7 @@ pub fn push_file(
         sess.cleanup(&tmp, &prefix, None)?;
         return Ok(line_limit_error(budget));
     }
-    let Some(raw) = sess.run(&mv, &format!("{prefix}-mv"), None)? else {
+    let Some(raw) = sess.run(&mv, &format!("{prefix}-mv"), t::MV_SENTINEL, None)? else {
         return Ok(err("MOVE_TIMEOUT"));
     };
     if !m::runtime_sentinel_seen(&raw, t::MV_SENTINEL, Some(&mv)) {
@@ -510,24 +535,54 @@ pub fn push_file(
 ///
 /// 計時以輪詢的等待片段累計：沒命中 prompt 的等待一律等滿整個片段才返回（`TransferPort::wait_for_regex_from`
 /// 只在命中或到期時返回），所以累計值不會比實際經過的時間長。進展在片段結束時才看到，閒置時間的誤差至多一個片段；
-/// 最後一個片段截短到剩餘的總上限，總上限沒有誤差。
+/// 最後一個片段截短到剩餘的總上限，總上限沒有誤差。命中之後判定還沒做完時改等新的 RX，那段等待以時鐘計時。
 /// 取捨：若引擎輪詢慢於視窗被填滿的速度，被修剪的資料會漏掉；這會讓後續 md5 比對失敗
 /// （`CHECKSUM_MISMATCH`），不會靜默成功。
-fn collect_until_prompt(sess: &mut Session<'_>, pre: u64) -> Res<Option<String>> {
+///
+/// 開始標記搬進本地緩衝之前的命中可能是回顯或遲到的 prompt，與其他階段同樣以 [`m::Completion`] 判定；之後命令已在
+/// 執行，命中 prompt 就是做完，不再整段重看。
+fn collect_until_prompt(sess: &mut Session<'_>, pre: u64, cmd: &str) -> Res<Option<String>> {
     let mut acc = String::new();
     let mut offset = pre;
     let mut idle_left = sess.timeout;
     let mut total_left = sess.timeout.max(PULL_RECEIVE_CAP_FLOOR);
     let mut progress = PullProgress::default();
+    let mut completion = m::Completion::new(cmd);
+    // 上一輪命中但還沒做完：下一輪改等這個偏移之後的新 RX，不重複命中同一段文字。
+    let mut wait_new: Option<(u64, Duration)> = None;
     let re = sess.re()?;
     loop {
         let slice = idle_left.min(total_left).min(PULL_POLL_SLICE);
-        let hit = sess.port.wait_for_regex_from(re, offset, slice);
-        let hit = hit.map_err(|e| sess.tag.with(e, None))?;
+        let started = sess.port.mono_ns();
+        let (hit, by_clock) = match wait_new.take() {
+            Some((seen, wait)) => {
+                sess.wait_re(&op_port::ANY_RX, seen, slice.min(wait), None)?;
+                (false, true)
+            }
+            None => {
+                let hit = sess.wait_re(re, offset, slice, None)?;
+                (hit, hit)
+            }
+        };
+        let now = sess.port.mono_ns();
+        let waited = if by_clock { Duration::from_nanos(now.saturating_sub(started)) } else { slice };
+        let seen = sess.port.rx_snapshot_len();
         let text = sess.port.rx_text_from(offset);
-        if hit {
+        if hit && progress.begun {
             acc.push_str(&text);
             return Ok(Some(acc));
+        }
+        if !progress.begun && (hit || completion.is_unsure()) {
+            let kept = acc.len();
+            acc.push_str(&text);
+            let found = m::Found { result: m::pull_result_end(&acc, cmd), error: None };
+            let left = idle_left.min(total_left).saturating_sub(waited);
+            match completion.judge(&acc, re, found, now, left) {
+                m::Progress::Done => return Ok(Some(acc)),
+                m::Progress::Unsure(wait) => wait_new = Some((seen, wait)),
+                m::Progress::Running => wait_new = Some((seen, slice)),
+            }
+            acc.truncate(kept);
         }
         // 只搬到最後一個換行：未完成的行與可能被切開的 prompt 留在視窗內，下一輪重讀。
         let keep = match text.rfind('\n') {
@@ -539,9 +594,9 @@ fn collect_until_prompt(sess: &mut Session<'_>, pre: u64) -> Res<Option<String>>
         if progress.feed(moved) {
             idle_left = sess.timeout;
         } else {
-            idle_left = idle_left.saturating_sub(slice);
+            idle_left = idle_left.saturating_sub(waited);
         }
-        total_left = total_left.saturating_sub(slice);
+        total_left = total_left.saturating_sub(waited);
         acc.push_str(moved);
         offset += moved.chars().count() as u64;
         if idle_left.is_zero() || total_left.is_zero() {
@@ -562,6 +617,8 @@ fn collect_until_prompt(sess: &mut Session<'_>, pre: u64) -> Res<Option<String>>
 struct PullProgress {
     /// 已看到開始標記、尚未看到結束標記。
     in_body: bool,
+    /// 看過開始標記：命令已在執行。
+    begun: bool,
 }
 
 impl PullProgress {
@@ -572,6 +629,7 @@ impl PullProgress {
             let begin = piece.rfind(t::SENTINEL_BEGIN);
             let end = piece.rfind(t::SENTINEL_END);
             if begin.is_some() || end.is_some() {
+                self.begun |= begin.is_some();
                 // 同一行兩者都有時以較後出現者為準（與 `extract_between_sentinels` 取最後一組標記一致）。
                 self.in_body = match (begin, end) {
                     (Some(b), Some(e)) => b > e,
@@ -652,7 +710,7 @@ pub fn pull_file(
     }
     let pre = sess.port.rx_snapshot_len();
     sess.send(&cmd, &format!("{prefix}-b64"), None)?;
-    let Some(raw) = collect_until_prompt(&mut sess, pre)? else {
+    let Some(raw) = collect_until_prompt(&mut sess, pre, &cmd)? else {
         return Ok(err("TRANSFER_TIMEOUT"));
     };
 

@@ -12,6 +12,7 @@
 //! | 結果標記，prompt 剛好被 log 蓋住 | — | 照舊立即採用結果 |
 //! | 結果標記，但命中的 prompt 都在標記之前 | prompt 到齊 | 等到 prompt 才完成，不提早送下一筆 |
 //! | 同上 | prompt 一直沒有出現（例如和 log 黏在一起） | 至多再等 1 秒就採用結果，不等到期限 |
+//! | 命令失敗的 prompt 之後來了 log，頭幾個字剛好和命令開頭相同 | log 的其餘部分 | 不當成回顯重新開始；照失敗回覆 |
 //! | 停在回顯中的 prompt 字元（`>`、`#`、`'…'$`），含該處折行而之後每次都命中 | 回顯走完、結果到齊 | 照常傳輸，不提早送下一筆 |
 //! | 同上 | 命令失敗，只有 prompt | 該階段原有的失敗碼，立即回覆 |
 //! | 同上 | 不再有輸出 | 該階段原有的逾時碼，期限不重新起算 |
@@ -325,6 +326,16 @@ fn g1_result_without_prompt_waits_for_the_prompt() {
         at_once(&[&format!("{}\n{}\r\n{body}# {LOG}", &cmd[..cut], &cmd[cut..])])
     });
     run.assert("prompt 和 log 黏在一起", Ok(()), ECHO_WAIT);
+    // 先收到遲到的 prompt：等回顯剩下的時間不拿來等這筆命令的 prompt。
+    let run = Stage::Mv.run(BRCM, |cmd, out| {
+        let body = out.strip_suffix("# ").expect("prompt");
+        script(&[
+            (Duration::ZERO, "# ".into()),
+            (Duration::from_millis(900), format!("{cmd}\r\n{body}")),
+            (Duration::from_millis(900), "# ".into()),
+        ])
+    });
+    run.assert("遲到的 prompt 之後結果先到、prompt 後到", Ok(()), Duration::from_millis(1800));
 }
 
 #[test]
@@ -429,6 +440,20 @@ fn g2_board_without_echo_reports_failure_after_the_echo_wait() {
             });
             run.assert("不回顯而且失敗，之後有 log", Err(stage.failed()), ECHO_WAIT);
         }
+    }
+}
+
+/// 命令失敗的 prompt 之後，log 的頭幾個字剛好和命令開頭相同：不得當成回顯重新開始而等到期限。只有不看行尾的樣式
+/// 在 log 接上來之後仍命中那個 prompt。
+#[test]
+fn g2_log_resembling_the_echo_start_does_not_block() {
+    for stage in Stage::ALL {
+        let run = stage.run(OPEN, |cmd, _| {
+            let mut script = at_once(&[&format!("{cmd}\r\nsh: failed\r\n# "), "x: ready\r\n"]);
+            script.after_first_hit = Some(cmd[..2].into());
+            script
+        });
+        run.assert("失敗之後的 log 像回顯的開頭", Err(stage.failed()), Duration::ZERO);
     }
 }
 
