@@ -709,7 +709,8 @@ mod native {
         assert_eq!(std::env::var("SW_TEST_CONSOLE_PAIR").unwrap(), "COM22:COM23", "本案只授權這一對");
     }
     /// 由 `serialwrap share` 起到受邀端命令、固定 console 同步、`share stop`、COM 可重新獨占為止。
-    /// CLI、supervisor 與 daemon 都是正式主程式，隧道是本機替身；COM21 端是假板子。
+    /// `serialwrap.exe` 與 `serialwrapd.exe` 用正式建置；supervisor 是同一份程式的 `test-fakes` 建置，才能改用本機的替身隧道。
+    /// COM21 端是假板子。
     /// 受邀端直接使用線上協定的 client：`serialwrap connect` 只在 WSL／Linux 執行，由 `end_to_end.rs` 涵蓋。
     /// 除了另一支的環境變數，另需 `SW_TEST_SERIALWRAP`（`serialwrap.exe`）。
     #[test]

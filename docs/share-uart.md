@@ -12,7 +12,7 @@ S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**連
 | W4 | WSL／Linux 臨時 bench 已接入獨立 helper：私有 pipe、owner-only Unix socket、benches、close、resume 與 submit 不重送。分享端正式停止時，閘道對已認證的連線送出 `ended`；沒有收到通知的斷線不能推論已結束。 |
 | W5 | Windows 分享端 `serialwrap share`／`share stop`／`share status` 已接入：supervisor 狀態機、限目前使用者的工作目錄與停止通道、Job Object、固定 Telnet URL、公開入口自測後才公布連線碼、RX 紀錄處置。Linux 以假 daemon／假隧道跑完整流程；Windows 專屬行為只做到交叉編譯，原生實跑待補（見〈W5 驗證界線〉）。 |
 | W6 | 免安裝 bootstrap、發行 bundle 納入分享用執行檔、行程身分核對與可續做的補清已實作。bootstrap 以本機假 mirror 與 Linux 的 PowerShell 7 執行；平台區段（ACL、Windows PowerShell 5.1）只有原生測試，尚未實跑（見〈W6 首次使用與打包〉）。 |
-| W7：端到端與發布門檻 | 發布門檻三項（其他 COM 零開埠、未授權或已撤銷零派送、合法命令與本機 console 同步可見）已在 Linux 以真 daemon、真閘道與正式 `connect` 執行，證據取自 daemon 與板子端的紀錄；板子是 PTY、隧道是本機替身。原生 Windows、真公網、實體 UART 與桌面操作**尚未執行**，逐條見〈W7 驗收對照〉；補齊之前不宣告 issue 414 完成。 |
+| W7：端到端與發布門檻 | 發布門檻三項（其他 COM 零開埠、未授權或已撤銷零派送、合法命令與本機 console 同步可見）已在 Linux 以替身環境執行，證據取自 daemon 與板子端的紀錄；哪些是替身見〈W7 驗收對照〉。原生 Windows、真公網、實體 UART 與桌面操作**尚未執行**，逐條見〈W7 驗收對照〉；補齊之前不宣告 issue 414 完成。 |
 
 W2 的私有啟動介面為 `serialwrapd --share-device COM5 --share-root <既有絕對私有根> --share-report-pipe <繼承的寫入 pipe handle> --share-generation <32 位十六進位世代>`。四項必須一起提供；`--share-device` 只接受 `COM1`～`COM65535`，可忽略大小寫，不接受路徑或前置零。這些參數供 supervisor 使用，不改 Python 0.4.x CLI 或既有 help golden。
 
@@ -99,7 +99,7 @@ PS> serialwrap share stop --discard-log
 
 ## W7 驗收對照（A1～A9）
 
-「Linux 已跑」指測試實際執行並通過，板子是 PTY、隧道是本機替身。「只交叉編譯」與「BLOCKED-OWNER」都是**未驗**：前者有原生測試但還沒在 Windows 執行，後者需要擁有者的測試台。
+「Linux 已跑」指測試在下列替身環境實際執行並通過，不是正式發行檔的證據。「只交叉編譯」與「BLOCKED-OWNER」都是**未驗**：前者有原生測試但還沒在 Windows 執行，後者需要擁有者的測試台。
 
 | 項目 | Linux 已跑 | 未驗 |
 |---|---|---|
@@ -113,7 +113,18 @@ PS> serialwrap share stop --discard-log
 | A8 還原與補清 | 每個步驟被強制結束後再停止：`share_killed_at_any_step_leaves_no_process_and_is_cleaned_by_the_next_stop`、`stop_after_a_crash_ends_only_processes_proven_to_belong_to_the_share`、`stop_log_disposition_is_retryable_*`。停止後埠可重新獨占：`share_runs_from_start_to_the_released_port` | Job Object 與主 CLI 被結束：只交叉編譯。關窗、重開 VM、PATH 與使用者設定比對：**BLOCKED-OWNER**，`f10-share-restores-after-any-ending` |
 | A9 Named Tunnel、同名 COM 不受影響 | 既有 named tunnel 設定、固定 bench、同名 COM5 的本機 daemon，檔案與 TX／RPC／開埠次數都不變：`named_tunnel_fixed_bench_and_a_local_com5_are_left_alone`；元件層：`stale_share_alias_cannot_fall_back_to_local_com_*` | Windows 分享端已有 cloudflared 服務在執行時：未執行 |
 
-端到端測試在 `crates/sw-share/tests/end_to_end.rs`，daemon 端的紀錄由 `share_e2e_daemon` 寫出：`opens.txt` 是每一次底層開埠嘗試，`rpc.txt` 是收到的每一筆請求。其他 COM 有兩層守衛（列舉過濾與開埠核對），只拿掉一層時測試仍會通過，兩層都拿掉才會轉紅。`connect` 只在 WSL／Linux 執行，所以 Windows 原生測試的受邀端直接使用線上協定的 client。
+端到端測試在 `crates/sw-share/tests/end_to_end.rs`，各部分的界線如下：
+
+| 部分 | 執行的程式 | 被替換的部分 |
+|---|---|---|
+| supervisor、閘道、`serialwrap connect`、helper | 同一份原始碼的 `test-fakes` 建置 | 工作目錄位置、隧道改連 loopback、可快轉的時鐘 |
+| 隔離 daemon | `share_e2e_daemon`：與 `serialwrapd` 同一個入口、主迴圈、分享守衛與 RPC | COM 列舉、USB 登錄與開埠後端（COM 接到 PTY） |
+| 隧道 | 本機替身 | 全部；不連公網、不啟動 cloudflared |
+| 板子 | PTY 上的假 shell | 全部 |
+
+原生 Windows 的 `cap_windows_com__` 才使用正式建置的 `serialwrap.exe` 與 `serialwrapd.exe`；其中的 supervisor 與隧道仍是測試建置。
+
+daemon 端的紀錄由 `share_e2e_daemon` 寫出：`opens.txt` 是每一次底層開埠嘗試，`rpc.txt` 是收到的每一筆請求。其他 COM 有兩層守衛（列舉過濾與開埠核對），只拿掉一層時測試仍會通過，兩層都拿掉才會轉紅。停止測試讓 daemon 在收到停止要求後多服務一秒，所以先停 daemon、後撤權的錯誤會在 `rpc.txt` 看到。`connect` 只在 WSL／Linux 執行，所以 Windows 原生測試的受邀端直接使用線上協定的 client。
 
 **原生執行方式（由編排者或擁有者執行）。** 以下檔案放在同一個 Windows 本機目錄（下例的 `$D`）：`cargo test -p sw-share --features test-fakes --test host_process --no-run --target x86_64-pc-windows-gnu` 產生的測試檔，以及 `cargo build -p sw-share --features test-fakes --bins --target x86_64-pc-windows-gnu` 產生的 `serialwrap-share.exe`、`share_host_fakes.exe`。`serialwrap.exe` 與 `serialwrapd.exe` 用正式建置。
 

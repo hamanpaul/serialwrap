@@ -19,7 +19,7 @@ pub fn suffix() -> &'static str {
 pub fn built(name: &str, cargo: &str) -> PathBuf {
     std::env::var_os("SW_TEST_SHARE_HOST_DIR").map_or_else(|| cargo.into(), |dir| Path::new(&dir).join(format!("{name}{}", suffix())))
 }
-/// 真 daemon 的偵錯版超過 100 MB，每支測試各複製一份會塞住磁碟，使 daemon 的回應超過閘道期限；
+/// 真 daemon 的偵錯版超過 100 MB，多份測試同時各複製一份會塞住磁碟，daemon 呼叫因此變慢並間歇失敗；
 /// 同一個檔案系統就用硬連結。只用在之後不會被覆寫的位置：寫入連結會改到建置產物。
 pub fn place(program: &Path, to: &Path) {
     if fs::hard_link(program, to).is_err() {
