@@ -109,7 +109,7 @@ C8 收尾的 `health.status` 保留一次 console 持有者全掃描與一次 da
 恐慌隔離及逐種失敗的三元組；`mgmt_doctor.rs` 保留既有輸出與五秒期限斷言。
 `tests/test_rust_doctor_probe.py` 直接執行原有兩段 Python 與合併腳本，對照
 版本異常、匯入失敗、缺少版本屬性、非字串／空白版本及單項卡住的結果。
-另以真實子程序對照 `SystemExit(None/True/256/257/-1)` 與 `KeyboardInterrupt`，
+另以真實子程序對照 `SystemExit(None/True/256/257/-1/2**63/±2**100)` 與 `KeyboardInterrupt`，
 保留原平台的退出碼（SystemExit 的 POSIX 低八位、KeyboardInterrupt 的 SIGINT，
 Windows PAL 的 signed i32），避免布林值
 或 Python 例外物件直接進入協定而改變原有診斷。
@@ -144,8 +144,9 @@ Windows PAL 的 signed i32），避免布林值
 以上沿用中斷前保留的 trace 文字證據（`c8-doctor/round-1.log`），未重新量測。
 占比以各自追蹤的牆鐘時間為分母；跨行程 syscall 可重疊，不應相加解讀。
 setup 的追蹤整體耗時為 1466.794 ms，start 為 90.826 ms。setup 仍逐一核對來源、
-staging 與最後安裝的內容，並寫入及同步 journal；本輪保留全部 66 次 fsync、
-檔案身分與內容驗證及復原行為，沒有改動 setup 產品程式。
+staging 與最後安裝的內容，並寫入及同步 journal；66 次 fsync 是起點追蹤的
+計數。本輪沒有改動 setup 產品程式、任何 fsync 呼叫位置、檔案身分與內容
+驗證及復原行為，候選的實際 syscall 次數未重新追蹤。
 start 的三次睡眠為 Y1 既定的 5、10、20 ms；這批樣本在第三次等待後才取得
 健康結果，光等待已有約 35 ms。縮短等待需要變動既定 backoff，本輪保留其
 立即查詢、行程身分與 child handle 再確認、健康判定及原有復原行為。
@@ -155,3 +156,43 @@ start 的三次睡眠為 Y1 既定的 5、10、20 ms；這批樣本在第三次�
 daemon 仍不得增加。未提交的檢查物件建構重整先通過聚焦測試，再嘗試撤回；正式 stage 2 bundle
 顯示撤回後 CLI 增加 9,920 bytes，超過上限，因此保留共用建構函式以減少
 重複的字串配置及清理碼；達到修訂後上限就停止壓縮體積。
+
+
+### 接續後的單輪參考值與體積
+
+2026-12-27 重開機後，以 `3e11d8e49` 為起點、`1ef982ab4` 為候選，各自建立
+`--release-bundle --stage 2 --profile release`；兩側 `VERSION` 仍為 0.5.2。
+使用既有 `mgmt --rounds 1 --quick --pidns host`，以 `--base-bundle`／
+`--cand-bundle` 指定完整安裝包，並逐支指定 SHA-256 核對。`mgmt` worker 實際
+仍在獨立 user／pid／mount／net namespace 內；一次性入口將有效群組映成
+`dialout`（gid 20），維持完整安裝檢查的群組前提，不改主機群組或 judge。
+量測台既定暖機照常執行；下表只取每側單輪的參考值，不追加效能輪次。
+
+| 指標 | 起點（ms） | 候選（ms） | 本版門檻 |
+|---|---:|---:|---:|
+| doctor | 84.682 | 32.606 | 40 ms |
+| 外部 bundle setup 重跑 | 184.288 | 189.276 | 170 ms |
+| daemon start | 19.244 | 19.877 | 30 ms |
+| 已安裝入口 setup 重跑（守門） | 3.571 | 3.279 | 僅公布 |
+
+當時 load 為 7.06～7.15。單輪 quick 不滿足正式最少三輪的條件，量測台四列
+均保持「證據不足」，`void_reason` 為 null；不以表內數字宣稱正式達標。
+原始結果位於本次 `/tmp/sw.dc3ljfy5/mgmt/c8-once.json`；正式數字由編排者在
+主機安靜時統一量測。setup 未達參考門檻，前五大成本及保留理由見 YD4；
+來源、staging、最後安裝位置仍逐一核對；未修改 fsync 呼叫位置與復原流程，
+66 次 fsync 僅為起點 trace 的計數。daemon start 的候選執行檔與起點 SHA-256 完全相同；本次參考值
+未顯示需要變動既定退避的證據，因此這兩項不再新增產品修改。
+
+兩支 CLI 在同一份完整候選安裝、相同 manifest、相同隔離 daemon 與假板上
+執行 doctor；stdout 均為 2,632 bytes，stdout／stderr 逐位元組相同。
+排除欄位為空集合，沒有移除時間、pid 或路徑欄位。功能驗證的隔離 daemon
+與假板已正常回收，原始位元組與摘要在本次 `/tmp/sw.dc3ljfy5/`。
+
+strip 後 CLI 為 3,804,040 → 3,806,208 bytes（增加 2,168 bytes），低於修訂後
+4,096-byte 上限；daemon 為 6,510,672 → 6,510,672 bytes。達到 YD5 後停止
+壓縮體積。PyYAML 新增 17 份 unchecked-hash 編譯檔，共 249,761 bytes，全部
+列入 SHA256SUMS，該清單增加 2,365 bytes。版本目錄的一般檔案總大小為
+16,471,220 → 16,725,514 bytes（未壓縮增加 254,294 bytes，不重複計入口
+symlink）；增量恰為 CLI、編譯檔與清單三者之和。兩次相同輸入的編譯檔、
+完整內容及權限一致性由 `test_yd3_yaml_bytecode_is_unchecked_hash_and_reproducible`
+與 bundle 重組回歸覆蓋，沒有更改 `-I -B`。
