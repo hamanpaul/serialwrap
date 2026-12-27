@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import isolation
+from . import isolation, verify
 
 PROMPT = b"root@prplOS:/# "
 ROW = b"[12345.678901] wlan0: STA aa:bb:cc:dd:ee:ff IEEE 802.11: associated (aid 1)\r\n"
@@ -297,9 +297,12 @@ class DaemonProc:
         sessions: list[dict] = []
         while time.monotonic() < end:
             r = self.rpc("session.list")
-            sessions = (r.get("result") or r).get("sessions") or []
-            if len(sessions) >= want and all(s.get("state") == "READY" for s in sessions):
+            verify.success(r, "session.list")
+            sessions = r.get("sessions") or []
+            if len(sessions) == want and all(s.get("state") == "READY" for s in sessions):
                 self.t_ready = time.monotonic_ns()
+                expected = [str(self.root / "id" / f"usb-fake{i}") for i in range(want)]
+                verify.sessions(r, want, expected)
                 return (self.t_ready - self.t_spawn) / 1e6
             time.sleep(0.005)
         raise RuntimeError("逾時未 READY：" + json.dumps(sessions)[:500])
@@ -307,11 +310,13 @@ class DaemonProc:
     def stop(self) -> None:
         if self.p is None:
             return
+        forced = False
         if self.p.poll() is None:
             self.p.send_signal(signal.SIGTERM)
             try:
                 self.p.wait(15)
             except subprocess.TimeoutExpired:
+                forced = True
                 try:
                     os.killpg(self.pid, signal.SIGKILL)
                 except OSError:
@@ -319,6 +324,11 @@ class DaemonProc:
                 self.p.wait()
         if self._err:
             self._err.close()
+        if forced:
+            raise RuntimeError("daemon 未在期限內停止，已強制回收，本次量測作廢")
+        if self.p.returncode != 0:
+            detail = (self.root / "daemon.err").read_text(errors="replace")[-600:]
+            raise RuntimeError(f"daemon 異常退出 rc={self.p.returncode}：{detail}")
         if os.path.exists(f"/proc/{self.pid}") and self.p.returncode is None:
             raise RuntimeError("daemon 停止後行程仍在")
 

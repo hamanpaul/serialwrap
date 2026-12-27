@@ -21,7 +21,7 @@ BASE_PATH = ("/usr/local/bin", "/usr/bin", "/bin")
 def is_sandbox_root(root: Path | str) -> bool:
     """沙箱根目錄必須在 /tmp/sw.<名稱> 底下（可含子目錄，供同一個 worker 內的多個子沙箱使用）。"""
     parts = PurePosixPath(str(root)).parts  # 沙箱只存在於 POSIX；判斷用字面路徑，不隨執行平台改變
-    return (len(parts) >= 3 and parts[0] == "/" and "/" + parts[1] == SANDBOX_PARENT
+    return (".." not in parts and len(parts) >= 3 and parts[0] == "/" and "/" + parts[1] == SANDBOX_PARENT
             and parts[2].startswith(SANDBOX_PREFIX) and len(parts[2]) > len(SANDBOX_PREFIX))
 
 
@@ -43,20 +43,29 @@ def build_env(root: Path | str) -> dict[str, str]:
 
 def assert_inside(root: Path | str, env: dict[str, str], extra_paths: Iterable[str] = ()) -> None:
     """守衛：任何路徑型變數、socket 或額外路徑不在沙箱底下就拒跑。"""
-    r = str(root).rstrip("/") + "/"
+    r = str(Path(root).resolve()).rstrip("/") + "/"
+    if not is_sandbox_root(Path(root).resolve()):
+        raise RuntimeError("沙箱解析後路徑越界")
+    required = build_env(root)
+    if not required.keys() <= env.keys():
+        raise RuntimeError("沙箱缺少必要環境變數")
     if not is_sandbox_root(root):
         raise RuntimeError(f"沙箱根目錄必須是 {SANDBOX_PARENT}/{SANDBOX_PREFIX}*：{root}")
     for k, v in env.items():
         if k == "PATH":
-            if any(seg.startswith("/mnt") for seg in v.split(":")):
-                raise RuntimeError("PATH 不得含 /mnt/*")
-            if not v.startswith(r + "stub"):
+            segments = v.split(":")
+            if segments[0] != r + "stub":
                 raise RuntimeError("PATH 第一段必須是沙箱的 stub 目錄")
+            for seg in segments:
+                if seg in BASE_PATH:
+                    continue
+                if not seg or not (str(Path(seg).resolve()) + "/").startswith(r):
+                    raise RuntimeError("PATH 只能包含沙箱目錄與標準系統目錄")
         elif k.startswith(("SERIALWRAP_", "XDG_")) or k in ("HOME", "TMPDIR"):
-            if not (v + "/").startswith(r):
+            if not (str(Path(v).resolve()) + "/").startswith(r):
                 raise RuntimeError(f"{k}={v} 不在沙箱 {root} 底下，拒絕執行")
     for p in extra_paths:
-        if not (str(p) + "/").startswith(r):
+        if not (str(Path(p).resolve()) + "/").startswith(r):
             raise RuntimeError(f"{p} 不在沙箱 {root} 底下，拒絕執行")
 
 
@@ -65,6 +74,8 @@ def make_sandbox(root: Path | str) -> dict[str, str]:
     rootp = Path(root)
     if not is_sandbox_root(rootp):
         raise RuntimeError(f"沙箱根目錄必須是 {SANDBOX_PARENT}/{SANDBOX_PREFIX}*：{root}")
+    # 在建立目錄或覆寫替身前檢查，不能等寫入後才發現 symlink 越界。
+    assert_inside(rootp, build_env(rootp), [str(rootp / d) for d in SUBDIRS])
     for d in SUBDIRS:
         (rootp / d).mkdir(parents=True, exist_ok=True)
     os.chmod(rootp / "xr", 0o700)

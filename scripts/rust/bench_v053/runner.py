@@ -76,6 +76,8 @@ class WorkerRunner:
         return self._wal_tpl
 
     def __call__(self, side: str, variant: str, scenario: str, round_idx: int, warmup: bool) -> RunResult:
+        if scenario == "mgmt_main" and not self.params.get(f"{side}_bundle"):
+            return RunResult(errors=["缺少安裝包，mgmt 不得退回裸執行檔"])
         root = Path(tempfile.mkdtemp(prefix=isolation.SANDBOX_PREFIX, dir=isolation.SANDBOX_PARENT))
         in_ns = variant == "pidns" or scenario == "mgmt_main"
         params = dict(self.params, in_namespace=in_ns)
@@ -109,6 +111,8 @@ class WorkerRunner:
                     errors.append(f"worker 逾時（{scenario_timeout(scenario, params):.0f} s），已終止行程群組")
                     rig.kill_group(p.pid)
                     p.wait()
+            if p.returncode != 0:
+                errors.append(f"worker 異常退出 rc={p.returncode}：" + log_path.read_text(errors="replace")[-600:])
             res = RunResult(errors=errors)
             if result_path.exists():
                 data = json.loads(result_path.read_text(encoding="utf-8"))
@@ -139,6 +143,8 @@ class WorkerRunner:
         if left:
             self.leftovers += left
             res.errors.append(f"殘留行程 {left}")
+        if res.errors:
+            res.values = {}
         return res
 
 
@@ -173,5 +179,8 @@ def worker_main(args: Any) -> int:
             cerr = ctx.cleanup.run()
             if cerr:
                 out["extras"]["cleanup_errors"] = cerr
+                out["errors"] += [f"cleanup 失敗：{e}" for e in cerr]
+        if out["errors"]:
+            out["values"] = {}
     Path(args.result).write_text(json.dumps(out, ensure_ascii=False), encoding="utf-8")
     return 0

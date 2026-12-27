@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import os
+import json
+import re
 import shutil
 import subprocess
 import threading
@@ -16,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import isolation, rig
+from . import isolation, rig, verify
 from .judge import median, percentile
 
 SCENARIOS: dict[str, Callable[["Ctx"], dict[str, float | None]]] = {}
@@ -61,7 +63,7 @@ class Ctx:
         d = rig.DaemonProc(self.bin_dir, root, env, n)
         self.cleanup.add(d.stop)
         d.start()
-        if ready and n:
+        if ready:
             d.wait_ready()
         return d
 
@@ -74,35 +76,61 @@ def _p(ctx: Ctx, key: str) -> Any:
 
 
 def _check(r: dict, what: str) -> dict:
-    if r.get("ok") is False:
-        raise RuntimeError(f"{what} 失敗：{str(r)[:300]}")
-    return r
+    return verify.success(r, what)
+
+
+def wait_command(c, cid, timeout_s=60, poll_s=0.001):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        y = _check(c.call("command.get", {"cmd_id": cid}), "command.get")
+        cmd = y.get("command")
+        verify.require(isinstance(cmd, dict), "command.get 缺少 command", y)
+        status = cmd.get("status")
+        if status == "done":
+            verify.require(not cmd.get("error_code"), "命令帶錯誤碼", cmd)
+            return cmd
+        verify.require(status in ("accepted", "running", "queued"), "命令終態未成功", cmd)
+        time.sleep(poll_s)
+    raise RuntimeError("command.get 超過總 deadline")
 
 
 def run_cmd(c: rig.RpcConn, cmdline: str, *, selector: str = "COM0", timeout_s: int = 60, poll_s: float = 0.001,
-            mode: str = "line") -> dict:
+            mode: str = "line", validate: bool = True) -> dict:
     x = _check(c.call("command.submit", {"selector": selector, "cmd": cmdline, "source": "agent:bench",
                                          "mode": mode, "timeout_s": timeout_s}), "command.submit")
-    cid = x["cmd_id"]
+    verify.require(isinstance(x.get("cmd_id"), str) and x["cmd_id"], "submit 缺少 cmd_id", x)
     if mode == "background":
         return x
-    while True:
-        y = c.call("command.get", {"cmd_id": cid})
-        cmd = y.get("command") or y
-        if cmd.get("status") not in ("accepted", "running", "queued"):
-            return cmd
-        time.sleep(poll_s)
+    cmd = wait_command(c, x["cmd_id"], timeout_s, poll_s)
+    if validate:
+        verify.command(cmd, cmdline)
+    return cmd
 
 
-def wall_ms(argv: list[str], env: dict[str, str], cwd: Path) -> float:
-    """fork＋exec→結束的牆鐘時間；stdout／stderr 導到 /dev/null；非 0 結束碼視為失敗。"""
+def wall_ms(argv: list[str], env: dict[str, str], cwd: Path, validator=None, *, timeout=60,
+            evidence=None, rejected=None) -> float:
+    """fork＋exec→結束計時；計時結束後才解析 JSON、核對成果。失敗沒有毫秒數。"""
     t = time.perf_counter_ns()
-    pid = os.posix_spawn(argv[0], argv, env, file_actions=[(os.POSIX_SPAWN_OPEN, 1, "/dev/null", os.O_WRONLY, 0),
-                                                            (os.POSIX_SPAWN_OPEN, 2, "/dev/null", os.O_WRONLY, 0)])
-    _, st, _ = os.wait4(pid, 0)
+    try:
+        p = subprocess.run(argv, env=env, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(f"命令逾時：stdout={str(e.stdout)[-400:]} stderr={str(e.stderr)[-400:]}") from e
     ms = (time.perf_counter_ns() - t) / 1e6
-    if st != 0:
-        raise RuntimeError(f"{' '.join(argv[-3:])} 結束狀態 {st}")
+    summary = f"rc={p.returncode} stdout={p.stdout[:1800]} stderr={p.stderr[:500]}"
+    result = None
+    try:
+        verify.require(p.returncode == 0, "命令結束碼非零")
+        result = json.loads(p.stdout)
+        _check(result, "CLI")
+        if validator:
+            validator(result)
+    except (ValueError, RuntimeError, KeyError, TypeError, OSError) as e:
+        if rejected is not None:
+            rejected.append({"argv": argv[1:], "rc": p.returncode, "result": result,
+                             "stdout": p.stdout, "stderr": p.stderr, "error": str(e)})
+        raise RuntimeError(f"成果驗證失敗：{e}；{summary}") from e
+    if evidence is not None:
+        evidence.append({"argv": argv[1:], "result": result})
     return ms
 
 
@@ -110,6 +138,7 @@ def vtty_of(r: dict) -> str:
     v = r.get("vtty") or (r.get("console") or {}).get("vtty") or (r.get("result") or {}).get("vtty")
     if not v:
         raise RuntimeError(f"console_attach 沒有回 vtty：{str(r)[:300]}")
+    verify.require(isinstance(v, str) and re.fullmatch(r"/dev/pts/\d+", v), "console 只能開啟 PTY", v)
     return v
 
 
@@ -120,6 +149,9 @@ class Console:
         r = _check(d.rpc("session.console_attach", {"selector": selector, "label": label}), "session.console_attach")
         self.fd = os.open(vtty_of(r), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         tty.setraw(self.fd)
+        self.received = 0
+        self.data = bytearray()
+        self.error = None
         self._stop = threading.Event()
         self._t = None
         if drain:
@@ -131,9 +163,15 @@ class Console:
             r, _, _ = select.select([self.fd], [], [], 0.5)
             if r:
                 try:
-                    os.read(self.fd, 65536)
-                except OSError:
-                    pass
+                    data = os.read(self.fd, 65536)
+                    if not data:
+                        self.error = "console EOF"
+                        return
+                    self.data.extend(data)
+                    self.received += len(data)
+                except OSError as e:
+                    self.error = str(e)
+                    return
 
     def close(self) -> None:
         self._stop.set()
@@ -175,7 +213,7 @@ def idle(ctx: Ctx) -> dict[str, float | None]:
     elif name == "idle_conn4":
         conns = [rig.RpcConn(d.sock) for _ in range(4)]
         for c in conns:
-            _check(c.call("health.ping"), "health.ping")
+            verify.ping(c.call("health.ping"))
         ctx.cleanup.add(lambda: [c.close() for c in conns])
     time.sleep(2)
     ctx.note_procs()
@@ -184,6 +222,8 @@ def idle(ctx: Ctx) -> dict[str, float | None]:
     b = rig.snap(d.pid)
     ctx.note_procs()
     dl = rig.delta(a, b)
+    verify.health(d.rpc("health.status"), d.pid, n)
+    verify.sessions(d.rpc("session.list"), n)
     ctx.extras.update(threads=len(b["th"]), threads_gone=dl["threads_gone"], sched_ms=dl["sched_ms"],
                       tick_ms=dl["tick_ms"], rss_kb=rig.status_kb(d.pid, "VmRSS"))
     cpu_id, wake_id = IDLE_IDS[name]
@@ -211,34 +251,40 @@ def rpc(ctx: Ctx) -> dict[str, float | None]:
     out: dict[str, float | None] = {}
     if n == 1:
         for _ in range(100):
-            c.call("health.ping")
+            verify.ping(c.call("health.ping"))
         lat = []
         for _ in range(_p(ctx, "rpc_samples")):
             t = time.perf_counter_ns()
-            c.call("health.ping")
-            lat.append((time.perf_counter_ns() - t) / 1e3)
+            result = c.call("health.ping")
+            elapsed = (time.perf_counter_ns() - t) / 1e3
+            verify.ping(result)
+            lat.append(elapsed)
         out[mid("guard.rpc_ping_p50_us")] = percentile(lat, 0.5)
     for _ in range(3):
-        _check(c.call("session.list"), "session.list")
+        verify.sessions(c.call("session.list"), n)
     lat = []
     for _ in range(_p(ctx, "list_samples")):
         t = time.perf_counter_ns()
-        _check(c.call("session.list"), "session.list")
-        lat.append((time.perf_counter_ns() - t) / 1e6)
+        result = c.call("session.list")
+        elapsed = (time.perf_counter_ns() - t) / 1e6
+        verify.sessions(result, n)
+        lat.append(elapsed)
     out[mid("rpc.session_list_p50_ms.s1") if n == 1 else mid("rpc.session_list_p50_ms.s8")] = percentile(lat, 0.5)
     if n == 8:
-        _check(c.call("health.status"), "health.status")  # 暖機；之後每次查詢間隔 ≥5 秒，防止靠快取變快
+        verify.health(c.call("health.status"), d.pid, n)  # 暖機；之後每次查詢間隔 ≥5 秒，防止靠快取變快
         lat = []
         for _ in range(_p(ctx, "status_samples")):
             time.sleep(max(5.0, float(_p(ctx, "status_interval"))))
             t = time.perf_counter_ns()
-            _check(c.call("health.status"), "health.status")
-            lat.append((time.perf_counter_ns() - t) / 1e6)
+            result = c.call("health.status")
+            elapsed = (time.perf_counter_ns() - t) / 1e6
+            verify.health(result, d.pid, n)
+            lat.append(elapsed)
         out[mid("rpc.health_status_p50_ms.s8")] = percentile(lat, 0.5)
     argv = [d.cli, "--socket", d.sock, "daemon", "status"]
     for _ in range(2):
-        wall_ms(argv, ctx.env, ctx.root)
-    walls = [wall_ms(argv, ctx.env, ctx.root) for _ in range(_p(ctx, "cli_samples"))]
+        wall_ms(argv, ctx.env, ctx.root, lambda r: verify.health(r, d.pid, n))
+    walls = [wall_ms(argv, ctx.env, ctx.root, lambda r: verify.health(r, d.pid, n)) for _ in range(_p(ctx, "cli_samples"))]
     out[mid("cli.daemon_status_p50_ms.s1") if n == 1 else mid("cli.daemon_status_p50_ms.s8")] = percentile(walls, 0.5)
     return out
 
@@ -260,15 +306,9 @@ def command_latency(ctx: Ctx) -> dict[str, float | None]:
         t0 = time.monotonic_ns()
         x = _check(c.call("command.submit", {"selector": "COM0", "cmd": text, "source": "agent:bench", "mode": "line",
                                              "timeout_s": 10}), "command.submit")
-        while True:
-            y = c.call("command.get", {"cmd_id": x["cmd_id"]})
-            cmd = y.get("command") or y
-            if cmd.get("status") not in ("accepted", "running", "queued"):
-                break
-            time.sleep(0.0003)
+        cmd = wait_command(c, x["cmd_id"], 10, 0.0003)
         t_vis = time.monotonic_ns()
-        if cmd.get("status") != "done":
-            raise RuntimeError(f"命令未完成：{str(cmd)[:300]}")
+        verify.command(cmd, text)
         rec = [e for e in b.log if e[0] == text]
         if not rec:
             raise RuntimeError("假板沒有這筆命令的紀錄")
@@ -292,11 +332,12 @@ def command_16k(ctx: Ctx) -> dict[str, float | None]:
     n = _p(ctx, "cmd16k_n")
     ctx.note_procs()
     a = rig.snap(d.pid)
+    results = []
     for _ in range(n):
-        st = run_cmd(c, "cat 16000").get("status")
-        if st != "done":
-            raise RuntimeError(f"16 KB 命令狀態 {st}")
+        results.append(run_cmd(c, "cat 16000", validate=False))
     dl = rig.delta(a, rig.snap(d.pid))
+    for result in results:
+        verify.command(result, "cat 16000")
     return {mid("guard.cmd16k_cpu_ms"): dl["cpu_ms"] / n}
 
 
@@ -344,6 +385,8 @@ def _rx_cpu_per_mb(ctx: Ctx, d: rig.DaemonProc, boards: rig.Boards, start: Calla
     """量測窗：start() 前取樣 → 等 done()（若有）→ 等假板送完 → 等 WAL 落盤穩定 → 取樣。"""
     time.sleep(_p(ctx, "settle_s"))
     ctx.note_procs()
+    before = verify.rx_bytes(ctx.root)
+    sent_before = boards.boards[0].sent_total
     a = rig.snap(d.pid)
     start()
     deadline = time.monotonic() + 600
@@ -357,6 +400,9 @@ def _rx_cpu_per_mb(ctx: Ctx, d: rig.DaemonProc, boards: rig.Boards, start: Calla
         time.sleep(0.05)
     rig.wait_wal_quiet(ctx.root)
     dl = rig.delta(a, rig.snap(d.pid))
+    sent = boards.boards[0].sent_total - sent_before
+    verify.require(sent >= nbytes, "假板實際送出量不足", sent)
+    verify.received(ctx.root, before, sent)
     ctx.extras.update(rx_secs=dl["secs"], rx_bytes=nbytes, sched_ms=dl["sched_ms"], tick_ms=dl["tick_ms"])
     return dl["cpu_ms"] / (nbytes / 1e6)
 
@@ -384,8 +430,8 @@ def rx_bootquiet(ctx: Ctx) -> dict[str, float | None]:
 
     v = _rx_cpu_per_mb(ctx, d, boards, start, n)
     rem = ctx.extras.get("boot_quiet_remaining_s")
-    if isinstance(rem, (int, float)) and rem < _p(ctx, "rx_seconds") * 0.5:
-        ctx.errors.append(f"開機靜默窗剩 {rem} s，不足以涵蓋 {_p(ctx, 'rx_seconds')} s 的量測窗")
+    verify.require(isinstance(rem, (int, float)) and rem >= _p(ctx, "rx_seconds") * 0.5,
+                   "缺少或不足的開機靜默窗", rem)
     return {mid("rx.cpu_ms_per_mb.bootquiet"): v}
 
 
@@ -402,7 +448,10 @@ def rx_full(ctx: Ctx) -> dict[str, float | None]:
 
     def start() -> None:
         def go() -> None:
-            state["cmd"] = run_cmd(c, f"cat {nb}", timeout_s=300)
+            try:
+                state["cmd"] = run_cmd(c, f"cat {nb}", timeout_s=300, validate=False)
+            except Exception as e:
+                state["error"] = repr(e)
 
         t = threading.Thread(target=go, daemon=True)
         t.start()
@@ -412,7 +461,8 @@ def rx_full(ctx: Ctx) -> dict[str, float | None]:
                                                                  done=lambda: not state["t"].is_alive())
     state["t"].join(120)
     if (state.get("cmd") or {}).get("status") != "done":
-        raise RuntimeError(f"大輸出命令未完成：{str(state.get('cmd'))[:300]}")
+        raise RuntimeError(f"大輸出命令未完成：{str(state)[:500]}")
+    verify.command(state["cmd"], f"cat {nb}")
     return out
 
 
@@ -441,15 +491,20 @@ def wal_main(ctx: Ctx) -> dict[str, float | None]:
     if not rig.reset_hwm(d.pid):
         raise RuntimeError("無法重設 VmHWM（clear_refs）")
     rss_before = rig.status_kb(d.pid, "VmRSS")
-    _check(c.call("wal.range", {"selector": "COM0", "from_seq": 1, "limit": 100}), "wal.range")
+    rows = verify.wal_rows(ctx.root)
+    peak_params = {"selector": "COM0", "from_seq": 1, "limit": 100}
+    peak_result = c.call("wal.range", peak_params)
     peak_kb = max(0, rig.status_kb(d.pid, "VmHWM") - rss_before)
+    verify.wal_result(peak_result, "wal.range", peak_params, rows)
     tail = ("log.tail_text", {"selector": "COM0", "limit": 50})
     rng = ("wal.range", {"from_seq": last - 20, "to_seq": last, "limit": 1000})
 
     def timed(call: tuple[str, dict]) -> float:
         t = time.perf_counter_ns()
-        _check(c.call(*call), call[0])
-        return (time.perf_counter_ns() - t) / 1e6
+        result = c.call(*call)
+        elapsed = (time.perf_counter_ns() - t) / 1e6
+        verify.wal_result(result, *call, rows)
+        return elapsed
 
     for call in (tail, rng):
         for _ in range(2):
@@ -499,26 +554,53 @@ def mixed(ctx: Ctx) -> dict[str, float | None]:
     c = rig.RpcConn(d.sock)
     ctx.cleanup.add(c.close)
     ctx.note_procs()
+    before = verify.rx_bytes(ctx.root)
+    sent_before = sum(b.sent_total for b in boards.boards)
+    console_before = con.received
+    seq_before = max((r["seq"] for r in verify.wal_rows(ctx.root)), default=0)
     a = rig.snap(d.pid)
     t0 = time.monotonic()
     nxt = 0
+    commands, queries, floods = [], [], []
     burst = int(20 * 11520 // len(rig.ROW) * len(rig.ROW))
     dur = _p(ctx, "mixed_duration")
     while time.monotonic() - t0 < dur:
         k = int((time.monotonic() - t0) // 10)
         if k >= nxt:
             nxt = k + 1
-            st = run_cmd(c, f"echo m{k}", selector=f"COM{k % 2}", timeout_s=10, poll_s=0.01).get("status")
-            if st != "done":
-                raise RuntimeError(f"混合負載命令狀態 {st}")
+            result = run_cmd(c, f"echo m{k}", selector=f"COM{k % 2}", timeout_s=10, poll_s=0.01, validate=False)
+            commands.append((k, result))
             if k % 6 == 3:
-                _check(c.call("session.list"), "session.list")
+                queries.append(("session.list", c.call("session.list")))
             if k % 6 == 5:
-                _check(d.rpc("health.status"), "health.status")
+                queries.append(("health.status", d.rpc("health.status")))
             if k % 30 == 7:
                 boards.flood(1, burst)
+                floods.append(k)
         time.sleep(0.05)
     dl = rig.delta(a, rig.snap(d.pid))
+    verify.mixed_commands(commands, dur)
+    for method, result in queries:
+        if method == "session.list":
+            verify.sessions(result, 2)
+        else:
+            verify.health(result, d.pid, 2)
+    deadline = time.monotonic() + 120
+    while not all(boards.idle(i) for i in range(2)):
+        verify.require(time.monotonic() < deadline, "混合負載假板送不完")
+        time.sleep(0.05)
+    rig.wait_wal_quiet(ctx.root)
+    sent = sum(b.sent_total for b in boards.boards) - sent_before
+    verify.mixed_floods(floods, dur, sent, burst)
+    verify.received(ctx.root, before, sent)
+    import base64
+    expected = b"".join(base64.b64decode(r["payload_b64"]) for r in verify.wal_rows(ctx.root)
+                        if r["seq"] > seq_before and r.get("com") == "COM0" and r.get("dir") == "RX")
+    deadline = time.monotonic() + 5
+    while con.received - console_before < len(expected) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    verify.require(expected and bytes(con.data[console_before:]) == expected and con.error is None,
+                   "混合負載 console 內容／長度不符", con.error)
     ctx.note_procs()
     return {mid("mixed.cpu_ms_per_min"): dl["cpu_ms"] * 60.0 / dl["secs"]}
 
@@ -527,35 +609,96 @@ def mixed(ctx: Ctx) -> dict[str, float | None]:
 
 @scenario("mgmt_main")
 def mgmt(ctx: Ctx) -> dict[str, float | None]:
+    supplied = ctx.params.get(f'{ctx.side}_bundle')
+    verify.require(supplied, '缺少安裝包，mgmt 不得退回裸執行檔')
     if not ctx.params.get("in_namespace"):
         raise RuntimeError("mgmt 只能在隔離的 namespace 內執行；無法建立 namespace 時不得退而求其次")
-    cli = str(ctx.bin_dir / "serialwrap")
+    source, manifest = verify.bundle(Path(supplied), ctx.bin_dir)
+    local = ctx.root / 'bundle'
+    shutil.copytree(source, local, symlinks=True)
+    verify.bundle(local, ctx.bin_dir)
+    evidence = ctx.extras.setdefault('validated_outputs', [])
+    rejected = ctx.extras.setdefault('rejected_outputs', [])
+    out = {}
+    reps = _p(ctx, 'mgmt_reps')
     boards = ctx.boards(1)
-    rig.write_profile(ctx.root, [boards.path(0)])
-    sock = str(ctx.root / "run" / "s.sock")
-    (ctx.root / "cfg" / "config.yaml").write_text(f"socket_path: {sock}\nsupervision_mode: on-demand\n", encoding="utf-8")
-    isolation.assert_inside(ctx.root, ctx.env, extra_paths=[sock])
-    reps = _p(ctx, "mgmt_reps")
-    start_ms = []
     ctx.note_procs()
-    for _ in range(reps + 1):
-        start_ms.append(wall_ms([cli, "daemon", "start"], ctx.env, ctx.root))
-        wall_ms([cli, "daemon", "stop"], ctx.env, ctx.root)
-        time.sleep(0.5)
-    start_ms = start_ms[1:]  # 第一次含冷載入
-    d = ctx.daemon(1, boards)
-    doc = [wall_ms([cli, "doctor"], ctx.env, ctx.root) for _ in range(max(3, reps * 5))]
-    d.stop()
-    rerun = []
+
+    def measured(argv, env, sub, validator):
+        return wall_ms(argv, env, sub, validator, evidence=evidence, rejected=rejected)
+
+    rerun, configured = [], []
     for i in range(reps):
-        sub = ctx.root / f"setup{i}"
+        sub = ctx.root / f'setup{i}'
         env = isolation.make_sandbox(sub)
-        env["PATH"] = f"{sub}/h/.local/bin:" + env["PATH"]
-        wall_ms([cli, "setup", "--on-demand"], env, sub)
-        rerun.append(wall_ms([cli, "setup", "--on-demand"], env, sub))
-        subprocess.run([cli, "daemon", "stop"], env=env, capture_output=True, timeout=30)
-    return {mid("mgmt.daemon_start_ms"): median(start_ms), mid("mgmt.doctor_ms"): percentile(doc, 0.5),
-            mid("mgmt.setup_rerun_ms"): median(rerun)}
+        root = sub / 'install'
+        env['PATH'] = f'{sub}/stub:{root}/bin:/usr/local/bin:/usr/bin:/bin'
+        external = str(local / 'bin/serialwrap')
+        measured([external, 'setup', '--on-demand'], env, sub,
+                 lambda r: verify.install(r, root, local, 'install'))
+        cli = str(root / 'bin/serialwrap')
+        configured.append(measured([cli, 'setup', '--on-demand'], env, sub,
+                                   lambda r: verify.setup(r, root, local)))
+        rerun.append(measured([external, 'setup', '--on-demand'], env, sub,
+                              lambda r: verify.install(r, root, local, 'update')))
+    out[mid("mgmt.setup_installed_ms")] = median(configured)
+    out[mid("mgmt.setup_rerun_ms")] = median(rerun)
+
+    # 使用最後一個已安裝的拋棄式環境；所有入口、profile 與 socket 均在沙箱內。
+    rig.write_profile(sub, [boards.path(0)])
+    sock = str(sub / 'run/s.sock')
+    (sub / 'cfg/config.yaml').write_text(f'socket_path: {sock}\nsupervision_mode: on-demand\n', encoding='utf-8')
+    isolation.assert_inside(sub, env, [sock])
+    pid = None
+
+    def stopped(_result):
+        if pid is None:
+            return
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                state = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+            except FileNotFoundError:
+                return
+            if state == 'Z':
+                return
+            verify.require(time.monotonic() < deadline, 'daemon stop 後仍未退出', pid)
+            time.sleep(0.02)
+
+    def stop():
+        nonlocal pid
+        if pid is not None:
+            measured([cli, '--socket', sock, 'daemon', 'stop'], env, sub, stopped)
+            pid = None
+
+    ctx.cleanup.add(stop)
+
+    def started(result):
+        nonlocal pid
+        pid = result.get('pid')
+        verify.require(isinstance(pid, int) and pid > 0, 'daemon start 缺少 pid', result)
+        h = rig.rpc_once(sock, 'health.status')
+        verify.health(h, pid, 1)
+        verify.require(h.get('wal_path') == str(sub / 'wal/raw.wal.ndjson')
+                       and h.get('version') == manifest['bundle_version'], 'daemon 環境或版本不符', h)
+        ready = rig.DaemonProc(root / 'bin', sub, env, 1)
+        ready.wait_ready()
+
+    starts = []
+    for _ in range(reps + 1):
+        starts.append(measured([cli, '--socket', sock, 'daemon', 'start'], env, sub, started))
+        stop()
+        time.sleep(0.5)
+    out[mid("mgmt.daemon_start_ms")] = median(starts[1:])
+    measured([cli, '--socket', sock, 'daemon', 'start'], env, sub, started)
+    try:
+        docs = [measured([cli, 'doctor'], env, sub, verify.doctor) for _ in range(max(3, reps * 5))]
+        out[mid("mgmt.doctor_ms")] = median(docs)
+    except RuntimeError as e:
+        # 此指標沒有數字，其他已驗證成果可留存；錯誤會由 schedule 寫入該筆樣本。
+        ctx.extras.setdefault('unreported', {})[mid("mgmt.doctor_ms")] = str(e)
+    stop()
+    return out
 
 
 # ================================================================ 記憶體
@@ -582,6 +725,8 @@ def _mem_values(ctx: Ctx, d: rig.DaemonProc) -> dict[str, float | None]:
     rss_id, anon_id = MEM_IDS[ctx.scenario]
     tag = rss_id.rsplit(".", 1)[1]
     got = _mem(ctx, d, tag)
+    verify.health(d.rpc("health.status"), d.pid, d.n)
+    verify.sessions(d.rpc("session.list"), d.n)
     return {rss_id: got[rss_id], anon_id: got[anon_id]}
 
 
@@ -624,13 +769,23 @@ def memory_capture5(ctx: Ctx) -> dict[str, float | None]:
             if time.monotonic() > deadline:
                 raise RuntimeError("capture 的輸出送不完")
             time.sleep(0.05)
+        text, cursor = "", 0
         while True:
-            t = c.call("command.result_tail", {"cmd_id": x["cmd_id"], "from_chunk": 0, "limit": 1})
-            if t.get("status") != "active":
+            t = _check(c.call("command.result_tail", {"cmd_id": x["cmd_id"], "from_chunk": cursor, "limit": 200}),
+                       "command.result_tail")
+            verify.require(not t.get("error_code") and not t.get("lost") and not t.get("dropped_chunks"),
+                           "capture 有錯誤或遺失", t)
+            verify.require(t.get("status") in ("active", "done"), "capture 終態不符", t)
+            chunks, nxt = t.get("chunks"), t.get("next_chunk")
+            verify.require(isinstance(chunks, list) and isinstance(nxt, int) and nxt >= cursor,
+                           "capture 缺少頁面欄位", t)
+            text += "".join(chunks)
+            if t['status'] == 'done' and not chunks:
                 break
-            if time.monotonic() > deadline:
-                raise RuntimeError("capture 一直是 active")
+            verify.require(time.monotonic() <= deadline, "capture 一直未完成")
+            cursor = nxt
             time.sleep(0.1)
+        verify.command({'status': 'done', 'error_code': None, 'partial': False, 'stdout': text}, f'cat {nbytes}')
     return _mem_values(ctx, d)
 
 
@@ -638,10 +793,15 @@ def memory_capture5(ctx: Ctx) -> dict[str, float | None]:
 def memory_restart(ctx: Ctx) -> dict[str, float | None]:
     boards = ctx.boards(1)
     d = ctx.daemon(1, boards)
-    boards.flood(0, int(_p(ctx, "restart_flood_mb") * 1e6))
+    before = verify.rx_bytes(ctx.root)
+    nbytes = int(_p(ctx, "restart_flood_mb") * 1e6)
+    boards.flood(0, nbytes)
+    deadline = time.monotonic() + 300
     while not boards.idle(0):
+        verify.require(time.monotonic() < deadline, "restart 洪流逾時")
         time.sleep(0.1)
     rig.wait_wal_quiet(ctx.root)
+    verify.received(ctx.root, before, nbytes)
     ctx.extras["wal_bytes"] = rig.wal_total(ctx.root)
     d.stop()
     d2 = rig.DaemonProc(ctx.bin_dir, ctx.root, ctx.env, 1)

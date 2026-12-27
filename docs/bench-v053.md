@@ -24,7 +24,7 @@ python3 scripts/rust/bench_v053/run.py <子命令> ...
 | `rx` | 115200 baud 持續接收、boot-quiet 窗口、整批灌入的每 MB CPU | 兩個 guard 列只防退步 |
 | `wal` | 63 MiB WAL 的啟動、最新 50 筆、尾端範圍查詢、單次 `wal.range` 峰值記憶體 | WAL 樣板為固定內容，兩版逐位元組相同 |
 | `startup` | 1／4／8 條 session 的啟動到可用 | |
-| `mgmt` | `daemon start`、`doctor`、`setup` 重跑 | 一律在空的 user＋pid＋mount＋net namespace 內跑，做不到就是證據不足 |
+| `mgmt` | 已安裝入口的 `daemon start`、`doctor`、`setup`，以及外部安裝包再安裝 | 兩側都需完整安裝包；一律在空的 user＋pid＋mount＋net namespace 內跑，做不到就是證據不足 |
 | `memory` | 閒置、READY、4／8 條 session、1000 命令後、5 次 capture 後、重啟峰值的 RSS／anon | |
 | `mixed` | 多 session 同時收發的混合負載 CPU | |
 | `all` | 依序跑上面全部 | 耗時很長，只在安靜的主機上跑 |
@@ -41,6 +41,41 @@ python3 scripts/rust/bench_v053/run.py <子命令> ...
 - `--wait-quiet SEC`：每輪前最多等 SEC 秒讓 load 降下來；等不到就照實量，最後判 INVALID。
 - `--out DIR`：輸出目錄，預設在 `/tmp` 底下新建。**輸出含主機名稱，不得放進版本庫、也不得提交**。
 - `--keep`：保留沙箱目錄，除錯用。
+
+## 工作成果驗證（W1～W5）
+
+每筆數字都要有完成證據。CLI 必須結束碼為 0、輸出完整 JSON 且 `ok: true`；RPC 同樣要求
+`ok: true`，再核對各情境的成果。核對在計時或 CPU 取樣結束後進行，失敗只留下原因與輸出摘要，
+不回傳該筆毫秒數。worker 異常退出、收尾失敗或殘留行程也會清除該次數值。
+
+- 查詢：ping 必須有 `pong`；session 的筆數、COM 與初始裝置集合必須相符；status 必須是本次 daemon 的 PID、執行狀態與 session 數。
+- 命令：只接受無錯誤且完整的 `done`，輪詢有總期限；echo 與固定長度 cat 必須包含預期輸出，截斷不算完成。capture 逐頁讀完，拒絕錯誤、遺失與不明終態。
+- RX／混合負載：核對假板實送量與 WAL 實收量；boot-quiet 必須實際觀測到靜默窗。混合負載另外核對每個命令時槽與 console 收到的完整內容。
+- WAL：依沙箱原始 WAL 核對查詢的序號、筆數與 payload；文字查詢依 Python 基線的文字正規化規則比對。空回應不能充當完成證據。
+- 隔離：HOME、TMPDIR、XDG 與 SERIALWRAP 路徑不可缺漏，解析 `..` 與 symlink 後仍須留在沙箱；建立目錄前先檢查。PATH 第一段必須是沙箱替身，只允許沙箱與標準系統目錄；systemctl、loginctl、sudo、journalctl 都是假指令。
+
+`mgmt` 必須同時指定 `--base-bundle`、`--cand-bundle`，接受完整版本目錄或含 `versions/` 的發行根目錄。
+工具先核對 manifest、SHA256SUMS、runtime／Python 樹／資產摘要及兩個執行檔的身分，再複製到沙箱內執行；
+缺少安裝包就回報「缺少安裝包」，不退回裸執行檔。兩側各自在全新安裝根目錄進行初次安裝，之後量：
+
+| 指標 | 入口與完成條件 | 門檻 |
+|---|---|---|
+| `mgmt.setup_rerun_ms` | 外部安裝包的 setup 再安裝；須有成功 update 步驟、正確版本目錄、清單、current-release 與安裝入口 | 沿用 170 ms |
+| `mgmt.setup_installed_ms` | 已安裝入口重跑 setup；須有 applied 紀錄且安裝仍完整 | 僅公布 |
+| `mgmt.doctor_ms` | 已安裝入口；整體成功、必要 checks 完整，Python／PyYAML 有實際版本 | 沿用原門檻 |
+| `mgmt.daemon_start_ms` | 已安裝入口；本次 socket 回報正確 PID、版本、WAL 路徑且預期 session 全部 READY | 沿用原門檻 |
+
+```bash
+python3 -m scripts.rust.bench_v053 mgmt \
+  --base-bin <基準 bin> --cand-bin <候選 bin> \
+  --base-bundle <基準完整安裝包> --cand-bundle <候選完整安裝包> \
+  --quick --rounds 1 --out /tmp/sw.bench-mgmt
+```
+
+原始 JSON 只新增排程紀錄的 `run_details`（輪次、側別與 extras）；管理情境在 extras 的
+`validated_outputs` 留下已驗證 JSON，`rejected_outputs` 保留拒收時的 JSON、原始輸出與錯誤；
+未產生數字的原因放在 `unreported`。既有欄位不變，舊原始檔仍可
+使用 `report` 重算；新增欄位不會替舊資料補上完成證據，也不會讓缺輪或 quick 資料通過。
 
 ## 公平性與隔離
 
