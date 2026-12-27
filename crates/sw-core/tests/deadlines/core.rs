@@ -263,6 +263,24 @@ fn j24_zero_capture_stays_active_until_next_monotonic_instant() {
     assert_eq!(index.active_for_test("zero"), Some(false));
 }
 
+/// 同時存在其他到期 capture 時，也不能把剛標終態的零秒 capture 一起封口。
+#[test]
+fn j24_other_due_capture_does_not_close_zero_capture_at_same_instant() {
+    let mut h = support::CoreHarness::new(support::SHELL_PROFILE);
+    h.clock.advance(Duration::from_secs(1));
+    let now = h.clock.mono_ns();
+    for (id, terminal, quiet) in [("older", now - 1, 0.000000001), ("zero", now, 0.0)] {
+        h.core.create_background_capture(id, terminal);
+        let cap = h.core.background.get_mut(id).unwrap();
+        cap.quiet_window_s = quiet;
+        cap.mark_terminal(terminal, None, 0);
+    }
+    h.core.on_event(MailboxItem::Control(ControlEvent::AdmissionChanged), now);
+    assert_ne!(h.core.background["older"].status, "active");
+    assert_eq!(h.core.background["zero"].status, "active");
+    assert!(!h.core.idle_work_overdue(now), "零秒窗口未到真正期限，不是保底漏接工作");
+}
+
 #[test]
 fn j24_stall_delivery_retry_and_rearm_before_one_ns_and_at_deadline() {
     let h = DeadlineRig::new(|c, now| {

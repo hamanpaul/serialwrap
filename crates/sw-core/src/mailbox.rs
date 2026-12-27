@@ -197,6 +197,8 @@ pub enum ControlEvent {
         result: Result<(), PalError>,
     },
     Tick,
+    /// admission 變動只重評真正期限，不強制零秒 capture 同時刻收尾。
+    AdmissionChanged,
     /// 停機 gate：不終止目前前景工作，但立即阻止新命令出列並沖刷 queued commands。
     ShutdownGate {
         reply: Reply,
@@ -893,7 +895,7 @@ impl Mailbox {
                     },
                     recv(expiry) -> _ => {},
                     recv(changed) -> _ => {},
-                    recv(self.state_changes) -> _ => return Some(MailboxItem::Control(ControlEvent::Tick)),
+                    recv(self.state_changes) -> _ => return Some(MailboxItem::Control(ControlEvent::AdmissionChanged)),
                     recv(timeout) -> _ => {}
                 }
             } else {
@@ -979,7 +981,7 @@ impl Mailbox {
                     },
                     recv(expiry) -> _ => {},
                     recv(changed) -> _ => {},
-                    recv(self.state_changes) -> _ => return Some(MailboxItem::Control(ControlEvent::Tick)),
+                    recv(self.state_changes) -> _ => return Some(MailboxItem::Control(ControlEvent::AdmissionChanged)),
                     recv(timeout) -> _ => {}
                 }
             }

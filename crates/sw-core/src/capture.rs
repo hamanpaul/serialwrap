@@ -245,7 +245,8 @@ impl BackgroundCapture {
         let mut delta = (self.quiet_window_s * 1e9).ceil() as u64;
         while delta > 0 && (delta - 1) as f64 / 1e9 >= self.quiet_window_s { delta -= 1; }
         while (delta as f64 / 1e9) < self.quiet_window_s && delta < u64::MAX { delta += 1; }
-        Some(self.last_activity.saturating_add(delta))
+        // 零秒一般收尾仍讓同時刻、終態快照之前的 RX 完成發布；新 RX 另由接收序號封口。
+        Some(self.last_activity.saturating_add(delta.max(1)))
     }
 
     /// 處理 RX 前檢查期限；只有終態快照後才發出的 RX 能先封口已到期 capture。

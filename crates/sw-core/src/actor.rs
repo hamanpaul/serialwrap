@@ -286,6 +286,7 @@ fn probe_label(item: &MailboxItem) -> Option<&'static str> {
         }),
         MailboxItem::Control(ControlEvent::Timer(ev)) => Some(timer_label(ev)),
         MailboxItem::Control(ControlEvent::Tick) => Some("Tick"),
+        MailboxItem::Control(ControlEvent::AdmissionChanged) => Some("AdmissionChanged"),
         // OD-45：stop_request 的 L1 結構 gate（`at_most_one_data_item_before_control`）；drain_receipt 依 OD-64 為
         // `at_most_pre_dependency_data_plus_one`（見 `ProbeEntry::pre_dependency_data`）。
         MailboxItem::Control(ControlEvent::ShutdownGate { .. }) => Some("ShutdownGate"),
@@ -1010,6 +1011,7 @@ fn dispatch(
         MailboxItem::Control(ControlEvent::StateCommitted { .. }) => (None, "StateCommitted"),
         MailboxItem::Control(ControlEvent::SessionEventDelivered { .. }) => (None, "SessionEventDelivered"),
         MailboxItem::Control(ControlEvent::Tick) => (None, "Tick"),
+        MailboxItem::Control(ControlEvent::AdmissionChanged) => (None, "AdmissionChanged"),
         // P8 Task 8：flash 事件的 `FlashReply` 隨事件移入 core；panic 時被丟棄，呼叫端以通道斷線收斂。
         MailboxItem::Control(ControlEvent::FlashSyncProbeStart { .. }) => {
             (None, "FlashSyncProbeStart")
@@ -1096,6 +1098,7 @@ fn dispatch(
                 | ControlEvent::LoginFinished { .. }
                 | ControlEvent::SessionEventDelivered { .. }
                 | ControlEvent::Tick
+                | ControlEvent::AdmissionChanged
                 | ControlEvent::ShutdownGate { .. }
                 | ControlEvent::ShutdownFlushWaiters
                 | ControlEvent::RecoveryStart { .. }

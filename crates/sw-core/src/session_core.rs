@@ -1868,6 +1868,7 @@ impl SessionCore {
     }
 
     fn dispatch_event(&mut self, ev: MailboxItem, now: Mono, finalize: bool) -> Effects {
+        let explicit_tick = matches!(&ev, MailboxItem::Control(ControlEvent::Tick));
         self.now_cache = now;
         let mut effects = Effects(Vec::new());
         if self.retired {
@@ -2110,7 +2111,7 @@ impl SessionCore {
                     }
                 }
             }
-            MailboxItem::Control(ControlEvent::Tick) => {
+            MailboxItem::Control(ControlEvent::Tick | ControlEvent::AdmissionChanged) => {
                 // 與其他喚醒共用下方的期限推進，單次事件只處理一次。
             }
             MailboxItem::Control(ControlEvent::StateCommitted { commit_id, result }) => {
@@ -2219,6 +2220,8 @@ impl SessionCore {
         }
         // 閘門解除或工作完成就是新的喚醒來源；已逾期但先前被阻擋的工作不等保底。
         self.arm_first_reprobe(now);
+        // 舊 Tick 仍可明確要求收尾；一般事件只處理真正到期的 capture，避免零秒窗口在同時刻提早封口。
+        self.finalize_due_background_captures(now, !explicit_tick);
         effects.0.extend(self.tick(now));
         // BC-40（O2、O3）：所有開埠終態、保管終態與排空回條都在這裡收斂，不逐一列舉來源。
         effects.0.extend(self.converge(now));
@@ -8157,10 +8160,10 @@ impl SessionCore {
             return Vec::new();
         }
         // RX 接收序號決定終態前後；接收時間仍決定 quiet window 是否到期。
-        self.finalize_background_captures(received_at, Some(rx_seq));
+        self.finalize_background_captures(received_at, Some(rx_seq), false);
         if bytes.is_empty() {
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(received_at);
+                self.finalize_due_background_captures(received_at, false);
             }
             return Vec::new();
         }
@@ -8180,13 +8183,13 @@ impl SessionCore {
                 self.capture_rx(&chunk, wal_seq, received_at);
             }
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(received_at);
+                self.finalize_due_background_captures(received_at, false);
             }
             return Vec::new();
         }
         if chunk.is_empty() {
             if self.capture_finalize_pending {
-                self.finalize_due_background_captures(received_at);
+                self.finalize_due_background_captures(received_at, false);
             }
             // issue 326（BC-37 L4）：這塊單獨清理後是空的（例如 U-Boot 的退格回顯 `\x08 \x08`），視窗的尾行仍可能因此
             // 變回 bootloader 尾行；同樣只在 ATTACHED 判斷。
@@ -8203,7 +8206,7 @@ impl SessionCore {
             .on_rx_text_with(&chunk, &self.profile, &self.patterns, now);
         self.capture_rx(&chunk, wal_seq, received_at);
         if self.capture_finalize_pending {
-            self.finalize_due_background_captures(received_at);
+            self.finalize_due_background_captures(received_at, false);
         }
         // issue 326（BC-37 U7 改版 L3／L4）：只在 ATTACHED 計算；READY 與其他狀態的每塊 RX 不多做任何正規化或比對。
         if self.state == SessionState::Attached {
@@ -8551,7 +8554,7 @@ impl SessionCore {
 
     /// 保底只診斷已能執行、卻沒有由期限處理的工作；reader 的在途結算不算漏通知。
     pub(crate) fn idle_work_overdue(&self, now: Mono) -> bool {
-        if (!self.capture_finalize_pending && self.background.values().any(|c| c.is_due_at(now)))
+        if (!self.capture_finalize_pending && self.background.values().any(|c| c.deadline().is_some_and(|at| at <= now)))
             || (!self.session_event_in_flight && self.session_event_retry_at.is_some_and(|at| at <= now))
         { return true; }
         if self.handoff_freeze_state() != crate::admission::HandoffFreezeState::Open { return false; }
@@ -8602,7 +8605,6 @@ impl SessionCore {
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
-        self.finalize_due_background_captures(now);
         match self.handoff_freeze_state() {
             crate::admission::HandoffFreezeState::Pending => return Vec::new(),
             crate::admission::HandoffFreezeState::Permanent => return Vec::new(),
@@ -10569,13 +10571,13 @@ impl SessionCore {
     }
 
     /// actor 定期套用背景 capture 的尾端 quiet window；查詢路徑不參與狀態推進。
-    fn finalize_background_captures(&mut self, now: Mono, before_rx_seq: Option<u64>) {
+    fn finalize_background_captures(&mut self, now: Mono, before_rx_seq: Option<u64>, scheduled: bool) {
         let ids: Vec<String> = self.background.keys().cloned().collect();
         for id in ids {
             if let Some(capture) = self.background.get_mut(&id) {
                 if let Some(receive_seq) = before_rx_seq {
                     capture.finalize_before_rx(now, receive_seq);
-                } else {
+                } else if !scheduled || capture.deadline().is_some_and(|at| now >= at) {
                     capture.maybe_finalize(now);
                 }
             }
@@ -10584,11 +10586,12 @@ impl SessionCore {
     }
 
     /// 封口前以非阻塞閘門收斂 reader；在途 RX 完成後由 reader Tick 或 RX dispatch 重新判斷。
-    fn finalize_due_background_captures(&mut self, now: Mono) {
+    fn finalize_due_background_captures(&mut self, now: Mono, scheduled: bool) {
         let capture_due = self
             .background
             .values()
-            .any(|capture| capture.is_due_at(now));
+            .any(|capture| capture.is_due_at(now)
+                && (!scheduled || capture.deadline().is_some_and(|at| now >= at)));
         if !capture_due && !self.capture_finalize_pending {
             return;
         }
@@ -10598,14 +10601,15 @@ impl SessionCore {
             let capture_due = self
                 .background
                 .values()
-                .any(|capture| capture.is_due_at(now));
+                .any(|capture| capture.is_due_at(now)
+                && (!scheduled || capture.deadline().is_some_and(|at| now >= at)));
             if !capture_due {
                 return None;
             }
             if self.last_rx_dispatched < watermark {
                 return Some(false);
             }
-            self.finalize_background_captures(now, None);
+            self.finalize_background_captures(now, None, scheduled);
             Some(true)
         });
         self.capture_finalize_pending = match attempt {
