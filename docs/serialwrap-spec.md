@@ -219,7 +219,7 @@ Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
 - 每個已掛上 bridge 的 session 都至少有一個 primary console PTY
 - `session.console_attach` 會再建立一個專屬 PTY
 - 所有 console 都收到同一份 RX fan-out
-- **console 轉送執行緒不可用（Rust 0.5.3 起）**：Rust 每個 session 有一條執行緒（ConsoleHub）轉送 console 與 UART，Python 0.4.x 沒有這一層。它建不起來（例如 fd 用盡）或已結束時，`session.console_attach` 會先重建，不重新開埠；仍建不起來就回 `SESSION_NOT_READY`＋`selector`，不留下 console、human lease 與 PTY，可稍後重試。TCP console（Windows）的監聽端點隨它關閉，`session.console_attach` 同樣回 `SESSION_NOT_READY`，下次開埠時才重建並換新端點，例如 `session clear` 之後。它因內部錯誤結束時，原本的 console 全部關閉，視同斷線
+- **console 轉送執行緒不可用（Rust 0.5.3 起）**：Rust 每個 session 有一條執行緒（ConsoleHub）轉送 console 與 UART，Python 0.4.x 沒有這一層。它建不起來（例如 fd 用盡）或已結束時，`session.console_attach` 會先重建，不重新開埠；仍建不起來就回 `SESSION_NOT_READY`＋`selector`，不留下 console、human lease 與 PTY，可稍後重試。TCP console（Windows）的監聽端點隨它關閉，`session.console_attach` 同樣回 `SESSION_NOT_READY`，下次開埠時才重建並換新端點，例如 `session clear` 之後；監聽本身沒開成（例如固定的 port 被占用）時也一樣回 `SESSION_NOT_READY`，不回 `ok:true` 加空的 `endpoint`。它因內部錯誤結束時，原本的 console 全部關閉，視同斷線
 
 #### device release／attach 與開著的 console（Rust 0.5.3 起，BC-39，issue 329）
 

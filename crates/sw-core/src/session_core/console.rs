@@ -2110,17 +2110,19 @@ impl SessionCore {
         if self.tick_close_hold.is_some() {
             return self.selector_error("SESSION_INTERACTIVE_BUSY");
         }
-        let endpoint = self.human.console_endpoint.clone();
+        // listener 沒開成（例如固定的 port 被占用）：沒有可連的端點，不得回成功；重新開埠時再試。
+        let Some(endpoint) = self.human.console_endpoint.clone() else {
+            return self.selector_error("SESSION_NOT_READY");
+        };
         if self.human.vtty_cache.is_none() {
-            self.human.vtty_cache = endpoint.clone();
+            self.human.vtty_cache = Some(endpoint.clone());
         }
-        let ep = |v: &Option<String>| v.clone().map(PyValue::from).unwrap_or(PyValue::Null);
         let mut payload = pydict! {
             "ok" => true,
             "client_id" => PyValue::Null,
             "label" => label.map(PyValue::from).unwrap_or(PyValue::Null),
-            "vtty" => ep(&endpoint),
-            "endpoint" => ep(&endpoint),
+            "vtty" => endpoint.clone(),
+            "endpoint" => endpoint,
             "transport" => "tcp",
             "protocol" => "telnet",
         };
