@@ -1081,9 +1081,11 @@ def _stage_repo_for_find_rc(tmp_path: Path, *, version: str) -> Path:
     (repo / "scripts" / "rust").mkdir(parents=True)
     for name in (
         "release_assets.py", "release_symbols.py", "release_promote_guard.py",
-        "com0com_digest.py", "extract_com0com.py",
+        "com0com_digest.py", "extract_com0com.py", "share_bootstrap.py",
     ):
         shutil.copyfile(ROOT / "scripts" / "rust" / name, repo / "scripts" / "rust" / name)
+    (repo / "tools" / "share").mkdir(parents=True)
+    shutil.copyfile(ROOT / "tools" / "share" / "bootstrap.ps1", repo / "tools" / "share" / "bootstrap.ps1")
     (repo / "VERSION").write_text(f"{version}\n", encoding="utf-8")
     (repo / "crates" / "sw-core").mkdir(parents=True)
     (repo / "crates" / "sw-core" / "runtime.rs").write_text("// initial\n", encoding="utf-8")

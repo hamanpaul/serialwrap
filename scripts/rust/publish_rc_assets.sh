@@ -153,6 +153,8 @@ python3 "$ROOT/scripts/rust/release_assets.py" prepare-rc-assets \
   --windows-symbols "$WINDOWS_SYMBOLS" \
   --guide "$ROOT/docs/rust-refactor/stage2-rc-install.md" \
   --out-dir "$OUT"
+# 免安裝分享的一行命令含腳本實際摘要，資產備妥後才接到 Release 頁面內容（issue 414）。
+python3 "$ROOT/scripts/rust/release_assets.py" share-notes --tag "$TAG" --assets-dir "$OUT" >> "$NOTES"
 
 GH_ARGS=()
 if [[ -n "$REPO" ]]; then GH_ARGS+=(--repo "$REPO"); fi
@@ -172,5 +174,6 @@ gh release create "$TAG" "${GH_ARGS[@]}" \
   "$OUT/serialwrap-${VERSION}-windows-x86_64.zip" \
   "$OUT/serialwrap-${VERSION}-linux-x86_64-debug.tar.gz" \
   "$OUT/serialwrap-${VERSION}-windows-x86_64-debug.zip" \
+  "$OUT/serialwrap-share-${VERSION}.ps1" \
   "$OUT/SHA256SUMS" "$OUT/RC-INSTALL.md"
 printf 'RC assets prepared and published: %s\n' "$TAG"

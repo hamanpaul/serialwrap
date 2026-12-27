@@ -29,6 +29,7 @@ if _SCRIPT_DIR not in sys.path:
 from com0com_digest import digest_records  # noqa: E402
 from extract_com0com import REQUIRED_FILES as COM0COM_REQUIRED_FILES  # noqa: E402
 import release_symbols  # noqa: E402
+import share_bootstrap  # noqa: E402
 
 TAG_RE = re.compile(r"^v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)(?:-rc\.(?P<rc>[1-9][0-9]*))?$")
 VERSION_RE = re.compile(r"^(?P<major>[0-9]+)\.(?P<minor>[0-9]+)\.(?P<patch>[0-9]+)$")
@@ -111,6 +112,7 @@ def backfill_required_assets(version: str, *, sums_rows: Iterable[str] = ()) -> 
         linux.append(linux_xz_asset_name(version))
         linux.append(symbol_asset_name(version, "linux"))
         windows.append(symbol_asset_name(version, "windows"))
+        windows.append(share_bootstrap.asset_name(version))
     elif linux_xz_asset_name(version) in set(sums_rows):
         linux.append(linux_xz_asset_name(version))
     return {"linux": linux, "windows": windows}
@@ -325,6 +327,7 @@ def expected_asset_names(version: str, kind: str) -> set[str]:
         *(_bundle_asset_name(version, platform) for platform in BUNDLE_PLATFORMS),
         linux_xz_asset_name(version),
         *(symbol_asset_name(version, platform) for platform in BUNDLE_PLATFORMS),
+        share_bootstrap.asset_name(version),
         guide_name,
         "SHA256SUMS",
     }
@@ -676,6 +679,24 @@ def verify_symbol_assets(*, version: str, platform: str, bundle_archive: Path, s
         raise ReleaseValidationError(f"{symbols_archive.name} 符號資產與 {bundle_archive.name} 不配對：{exc}") from exc
 
 
+def share_script(bundle_archive: Path, tag: str) -> bytes:
+    """免安裝分享的腳本（issue 414）：內容只由這份 Windows 安裝包與 tag 決定。"""
+    try:
+        return share_bootstrap.render(bundle_archive.read_bytes(), tag=tag)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        raise ReleaseValidationError(f"無法由 {bundle_archive.name} 產生免安裝分享腳本：{exc}") from exc
+
+
+def _validate_share_component(archive: Path, platform: str, *, version: str, manifest: Mapping[str, Any]) -> None:
+    """components.share.helper 必須指向安裝包內的分享用執行檔，且摘要相符。"""
+    path = "bin/serialwrap-share-client" if platform == "linux" else share_bootstrap.HELPER
+    data = _bundle_binaries(archive, version=version, platform=platform).get(path)
+    record = manifest["components"].get("share")
+    helper = record.get("helper") if isinstance(record, dict) else None
+    if data is None or helper != {"path": path, "sha256": hashlib.sha256(data).hexdigest()}:
+        raise ReleaseValidationError(f"{archive.name} 的 components.share.helper 與 {path} 不符：{helper}")
+
+
 def _parse_sums(path: Path) -> dict[str, str]:
     try:
         text = path.read_text(encoding="utf-8")
@@ -743,6 +764,12 @@ def validate_assets(*, tag: str, version_file: Path, tag_commit: str, assets_dir
             bundle_archive=root / _bundle_asset_name(parsed.version, platform),
             symbols_archive=root / symbol_asset_name(parsed.version, platform),
         )
+        _validate_share_component(
+            root / _bundle_asset_name(parsed.version, platform), platform, version=parsed.version, manifest=manifests[platform],
+        )
+    share_name = share_bootstrap.asset_name(parsed.version)
+    if (root / share_name).read_bytes() != share_script(root / _bundle_asset_name(parsed.version, "windows"), parsed.tag):
+        raise ReleaseValidationError(f"{share_name} 不是由這份 Windows 安裝包與 {parsed.tag} 產生的分享腳本")
     return {
         "kind": parsed.kind,
         "version": parsed.version,
@@ -1120,6 +1147,7 @@ def prepare_rc_assets(
                 platform=platform,
                 epoch=platform_epochs[platform],
             )
+        (stage_dir / share_bootstrap.asset_name(parsed.version)).write_bytes(share_script(stage_dir / windows_name, tag))
         shutil.copyfile(guide, stage_dir / "RC-INSTALL.md")
         asset_names = sorted(expected_asset_names(parsed.version, "rc") - {"SHA256SUMS"})
         (stage_dir / "SHA256SUMS").write_text(
@@ -1171,6 +1199,10 @@ def prepare_formal_assets(
         for platform in BUNDLE_PLATFORMS:
             symbols_name = symbol_asset_name(parsed_release.version, platform)
             shutil.copyfile(assets_dir / symbols_name, stage_dir / symbols_name)
+        # 下載位址含 tag，正式版不能沿用 RC 的腳本；釘住的仍是同一份安裝包 bytes。
+        (stage_dir / share_bootstrap.asset_name(parsed_release.version)).write_bytes(
+            share_script(stage_dir / _bundle_asset_name(parsed_release.version, "windows"), release_tag)
+        )
         shutil.copyfile(guide, stage_dir / "RELEASE-INSTALL.md")
         asset_names = sorted(expected_asset_names(parsed_release.version, "release") - {"SHA256SUMS"})
         (stage_dir / "SHA256SUMS").write_text(
@@ -1242,7 +1274,7 @@ def backfill_command(
 
     - 0.5.2 以前的舊 tag：建包器、imports 檢查與 smoke 取自該版來源樹；0.5.3 起取自觸發 ref 的 checkout。
     - ``-Com0comZip`` 只在該版支援 com0com 時帶；符號輸出與符號驗證只在 0.5.3 起帶。
-    - ``verify-symbols`` 在沒有符號資產的版本回傳空清單（workflow 不執行）。
+    - ``verify-symbols`` 與 ``share-script`` 在沒有符號資產與分享端的版本回傳空清單（workflow 不執行）。
     """
     use_source = bool(plan["use_source_scripts"])
     scripts = (source_root if use_source else repo_root) / "scripts" / "rust"
@@ -1283,6 +1315,13 @@ def backfill_command(
             "--platform", "windows", "--version", str(plan["version"]),
             "--bundle", need(zip_path, "--zip-path"), "--symbols", need(symbols_zip_path, "--symbols-zip-path"),
         ]
+    if kind == "share-script":
+        if not plan["has_symbols"]:  # 0.5.3 起才有分享端
+            return []
+        return [
+            "python", str(repo_root / "scripts" / "rust" / "release_assets.py"), "share-script",
+            "--tag", str(plan["tag"]), "--bundle", need(zip_path, "--zip-path"), "--out", need(out, "--out"),
+        ]
     raise ReleaseValidationError(f"未知的 backfill-argv 種類：{kind}")
 
 
@@ -1309,9 +1348,9 @@ def _cmd_backfill_run(args: argparse.Namespace) -> int:
     """執行選出的命令並原樣傳回結束碼：選命令與執行在同一步，workflow 不可能只選了卻沒執行（G5）。"""
     argv = _backfill_command_from_args(args)
     if not argv:
-        if args.kind != "verify-symbols":
+        if args.kind not in {"verify-symbols", "share-script"}:
             raise ReleaseValidationError(f"backfill-run --kind {args.kind} 沒有可執行的命令")
-        print(f"{args.tag} 沒有符號資產，不需要驗證")
+        print(f"{args.tag} 沒有這項資產，不需要執行 {args.kind}")
         return 0
     program = shutil.which(argv[0])
     if program is None:
@@ -1403,6 +1442,27 @@ def _cmd_verify_symbols(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_share_script(args: argparse.Namespace) -> int:
+    script = share_script(args.bundle, parse_tag(args.tag).tag)
+    try:
+        with args.out.open("xb") as handle:
+            handle.write(script)
+    except OSError as exc:
+        raise ReleaseValidationError(f"無法寫入 {args.out}：{exc}") from exc
+    print(share_bootstrap.notes(script, args.tag), end="")
+    return 0
+
+
+def _cmd_share_notes(args: argparse.Namespace) -> int:
+    parsed = parse_tag(args.tag)
+    try:
+        script = (args.assets_dir / share_bootstrap.asset_name(parsed.version)).read_bytes()
+    except OSError as exc:
+        raise ReleaseValidationError(f"無法讀取免安裝分享腳本：{exc}") from exc
+    print(share_bootstrap.notes(script, parsed.tag), end="")
+    return 0
+
+
 def _cmd_prepare_formal(args: argparse.Namespace) -> int:
     report = prepare_formal_assets(
         rc_tag=args.rc_tag,
@@ -1454,7 +1514,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("backfill-run", _cmd_backfill_run, "選出並執行 Windows 補傳 workflow 的外部命令，傳回該命令的結束碼"),
     ):
         backfill = commands.add_parser(name, help=text)
-        backfill.add_argument("--kind", required=True, choices=("build", "imports", "smoke", "verify-symbols"))
+        backfill.add_argument("--kind", required=True, choices=("build", "imports", "smoke", "verify-symbols", "share-script"))
         backfill.add_argument("--tag", required=True)
         backfill.add_argument("--source-root", type=Path, required=True)
         backfill.add_argument("--repo-root", type=Path, default=Path("."))
@@ -1528,6 +1588,17 @@ def build_parser() -> argparse.ArgumentParser:
     verify_symbols.add_argument("--bundle", type=Path, required=True, help="安裝包 tar.gz／zip")
     verify_symbols.add_argument("--symbols", type=Path, required=True, help="符號資產 -debug.tar.gz／-debug.zip")
     verify_symbols.set_defaults(handler=_cmd_verify_symbols)
+
+    script = commands.add_parser("share-script", help="由 Windows 安裝包產生該 tag 的免安裝分享腳本，並印出 Release 頁面用的一行命令")
+    script.add_argument("--tag", required=True)
+    script.add_argument("--bundle", type=Path, required=True, help="同一次發布的 Windows 安裝包 zip")
+    script.add_argument("--out", type=Path, required=True, help="輸出的 .ps1（不覆寫既有檔）")
+    script.set_defaults(handler=_cmd_share_script)
+
+    notes = commands.add_parser("share-notes", help="印出附在 Release 頁面的免安裝分享命令（Markdown）")
+    notes.add_argument("--tag", required=True)
+    notes.add_argument("--assets-dir", type=Path, required=True)
+    notes.set_defaults(handler=_cmd_share_notes)
     return parser
 
 
