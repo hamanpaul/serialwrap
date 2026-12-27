@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
+use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError, TrySendError};
 use sw_pal::console_mux::{ConsoleMux, MuxEntry, MuxEvent, MuxId};
 use sw_pal::console_pty::{ConsoleListener, ConsoleTransportFactory, KeepAlive};
 use sw_pal::traits::{Clock, IoWaker, ReadOutcome, PalErrorKind};
@@ -62,14 +62,6 @@ pub enum HubCmd {
     BindListener { bind: Box<dyn FnOnce() -> Option<Box<dyn ConsoleListener>> + Send> },
     /// bridge 停止時（ephemeral port，UIO-12.8-c）。
     StopListener,
-    /// 07 D-12。
-    OpenCom0com {
-        port: String,
-        /// 所屬 bridge 的 serial 關閉世代；DUT 移除前排入的命令不得重新取得 handle。
-        serial_generation: u64,
-        /// close-all 世代快照；release 之前排入的命令不得越過 critical close-all。
-        close_generation: u64,
-    },
     Out {
         client_id: String,
         item: OutItem,
@@ -113,9 +105,32 @@ impl StallGate {
     }
 }
 
-/// channel 滿時的關閉旁路（07 D-17(4)）。
+/// com0com 開啟要求（07 D-12）：不經控制佇列，佇列滿時也不會遺失。
+pub struct SerialOpen {
+    pub port: String,
+    /// 所屬 bridge 的 serial 關閉世代；DUT 移除前提出的要求不得重新取得 handle。
+    pub serial_generation: u64,
+    /// close-all 世代快照；release 之前提出的要求不得越過 close-all。
+    pub close_generation: u64,
+    /// 提出當下已成功入列的 RX 序號：只顯示之後的 RX。
+    rx_before: u64,
+}
+
+/// 控制佇列滿時改由 critical 交付的 PTY 收養。還在這裡就被關閉的，由關閉端直接移除，不需要世代或標記。
+pub struct OverflowAdopt {
+    client_id: String,
+    client_lifetime: u64,
+    pair: PtyPair,
+    rx_before: u64,
+}
+
+/// channel 滿時的關閉旁路（07 D-17(4)）；不得遺失的開啟要求與收養也由此交付。
 #[derive(Default)]
 pub struct HubCritical {
+    /// 目前應開的 com0com 埠，只留最新一筆。
+    pub open_serial: Option<SerialOpen>,
+    /// ≤ console 數（關閉時移除）。
+    pub adopt: Vec<OverflowAdopt>,
     pub stop_serial: bool,
     pub serial_generation: u64,
     /// ≤ console 數。
@@ -133,6 +148,13 @@ pub struct HubCritical {
     pub input_barrier: Option<u64>,
 }
 
+impl HubCritical {
+    /// 還有尚未套用的關閉要求。
+    fn closing(&self) -> bool {
+        self.stop_serial || self.close_all || self.shutdown || !self.close.is_empty()
+    }
+}
+
 /// RX 入列、控制界線與視窗關閉共用鎖，避免 reader 在關窗交界漏喚醒。
 #[derive(Default)]
 struct RxOrder { produced: u64, batching: bool }
@@ -141,6 +163,8 @@ struct RxOrder { produced: u64, batching: bool }
 pub struct HubStatus {
     /// X11：未知 holder 或 grace 內保守地立即喚醒。
     rx_immediate: AtomicBool,
+    /// critical 內有待處理的開啟要求或收養；只在持有 critical 鎖時改寫，hub 處理每筆命令與 RX 之前先看它。
+    handoff: AtomicBool,
     rx_order: Mutex<RxOrder>,
     #[cfg(feature = "test-fakes")]
     pub c6_rx_batches: AtomicU64,
@@ -166,7 +190,7 @@ pub struct HubStatus {
     pub rx_full: AtomicBool,
     /// hub 迴圈輪數（測試與診斷）。
     pub loops: AtomicU64,
-    /// 測試用：累計送入 hub queue 的 com0com 開埠命令。
+    /// 測試用：累計交給 hub 的 com0com 開啟要求。
     #[cfg(feature = "test-fakes")]
     pub open_com0com_enqueued: AtomicU64,
     /// 測試用：目前「收養前已關閉」標記數（issue 354）。
@@ -226,9 +250,20 @@ impl HubStatus {
     #[inline(never)]
     fn rx_boundary(&self) -> u64 { self.lock_rx_order().produced }
 
+    /// 標記 critical 內有待處理的交付，回傳當下的 RX 界線。旗標與界線在同一次排序鎖內決定：hub 取到界線之後的 RX 時必定
+    /// 看得到旗標。呼叫端持有 critical 鎖（鎖序固定為 critical → rx_order）。
+    #[cold]
+    #[inline(never)]
+    fn mark_handoff(&self) -> u64 {
+        let order = self.lock_rx_order();
+        self.handoff.store(true, Ordering::Release);
+        order.produced
+    }
+
     pub fn new() -> HubStatus {
         HubStatus {
             rx_immediate: AtomicBool::new(true),
+            handoff: AtomicBool::new(false),
             rx_order: Mutex::new(RxOrder::default()),
             #[cfg(feature = "test-fakes")]
             c6_rx_batches: AtomicU64::new(0),
@@ -362,6 +397,8 @@ pub struct SerialConsoleStatus {
 struct SerialRetry {
     port: String,
     generation: u64,
+    /// 只顯示此序號之後的 RX；重開時早已越過，從尚未處理的 RX 接著顯示。
+    rx_after: u64,
     last_client_id: Option<String>,
     next: Option<Mono>,
     failures: u32,
@@ -392,16 +429,54 @@ impl HubHandle {
         self.waker.wake();
     }
 
+    /// 要求開啟 com0com console；寫 critical＋wake，永不阻塞，只留最新一筆。回 false＝hub 已結束。
+    pub fn open_serial(&self, port: &str) -> bool {
+        if self.closed.try_recv() == Err(TryRecvError::Disconnected) {
+            return false;
+        }
+        #[cfg(feature = "test-fakes")]
+        self.status.open_com0com_enqueued.fetch_add(1, Ordering::AcqRel);
+        self.critical(|c| {
+            c.open_serial = Some(SerialOpen {
+                port: port.to_string(),
+                serial_generation: c.serial_generation,
+                close_generation: c.close_generation,
+                rx_before: self.status.mark_handoff(),
+            });
+        });
+        true
+    }
+
+    /// 把 PTY console 交給 hub，永不阻塞；控制佇列滿時改由 critical 交付。回 false＝hub 已結束。
+    pub fn adopt_pty(&self, client_id: String, client_lifetime: u64, label: String, pair: PtyPair) -> bool {
+        let cmd = HubCmd::AdoptPty { client_id, client_lifetime, label, pair, close_generation: self.close_generation() };
+        match self.cmd.try_send(cmd) {
+            Ok(()) => self.waker.wake(),
+            Err(TrySendError::Full(HubCmd::AdoptPty { client_id, client_lifetime, pair, .. })) => self.critical(|c| {
+                let rx_before = self.status.mark_handoff();
+                c.adopt.push(OverflowAdopt { client_id, client_lifetime, pair, rx_before });
+            }),
+            Err(_) => return false,
+        }
+        true
+    }
+
     /// 寫 critical＋wake，永不阻塞。
     pub fn close(&self, cid: &str) {
+        // 尚未交給 hub 的 PTY 在此移除，於鎖外關閉。
+        let mut _unadopted = None;
         self.critical(|c| {
-            if !c.close.iter().any(|x| x == cid) {
+            if let Some(at) = c.adopt.iter().position(|a| a.client_id == cid) {
+                _unadopted = Some(c.adopt.remove(at));
+            } else if !c.close.iter().any(|x| x == cid) {
                 c.close.push(cid.to_string());
             }
         });
     }
     pub fn close_all(&self) {
+        let mut _unadopted = Vec::new();
         self.critical(|c| {
+            _unadopted = std::mem::take(&mut c.adopt);
             c.close_all = true;
             c.close_all_keep = None;
             c.close_all_requests += 1;
@@ -424,7 +499,11 @@ impl HubHandle {
     /// issue 329（BC-39 L1、L2）：關閉 `keep` 以外的全部 console，close 世代照 [`Self::close_all`] 遞增；寫 critical＋wake，
     /// 永不阻塞（不等 hub 處理，UART 的釋放不受 console 影響）。
     pub fn close_all_except(&self, keep: &[String]) {
+        let mut _unadopted = Vec::new();
         self.critical(|c| {
+            let (kept, dropped) = std::mem::take(&mut c.adopt).into_iter().partition(|a| keep.contains(&a.client_id));
+            c.adopt = kept;
+            _unadopted = dropped;
             c.close_all_keep = match (c.close_all, c.close_all_keep.take()) {
                 // 已有不保留的 close-all 待處理：照舊全部關閉。
                 (true, None) => None,
@@ -835,6 +914,7 @@ impl Hub {
     // 兩種等待分支共用排空流程，避免 release daemon 重複展開整段配額處理。
     #[inline(never)]
     fn process_queues(&mut self) {
+        self.serve_handoffs();
         let before = self.rx_consumed;
         let mut rx_left = CONSOLE_HUB_LOOP_QUOTA;
         for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
@@ -885,6 +965,8 @@ impl Hub {
     }
 
     fn consume_rx(&mut self, chunk: &[u8]) {
+        // 要求之後才到的 RX 必須等 console 開好才 fan-out。
+        self.serve_handoffs();
         self.refresh_rx_holders(self.clock.mono_ns());
         self.rx_consumed += 1;
         self.fanout(chunk);
@@ -943,6 +1025,8 @@ impl Hub {
                         || c.close_all_requests > 0
                         || c.shutdown
                         || c.input_barrier.is_some()
+                        || c.open_serial.is_some()
+                        || !c.adopt.is_empty()
                 });
                 continue_queues || !cmd.is_empty() || (!rx.is_empty() && (status.rx_immediate.load(Ordering::Acquire)
                     || rx.len() >= CONSOLE_HUB_LOOP_QUOTA)) || flushable || critical
@@ -950,10 +1034,53 @@ impl Hub {
             .poke(move || waker.wake())
     }
 
+    /// 處理 critical 交付的收養與 com0com 開啟要求；每筆都先套用已到達的關閉，再核對世代。
+    #[inline]
+    fn serve_handoffs(&mut self) {
+        while self.status.handoff.load(Ordering::Acquire) {
+            if self.process_critical() {
+                return;
+            }
+            self.take_serial_open();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_serial_open(&mut self) {
+        let open = {
+            let mut critical = self.critical.lock().unwrap_or_else(|e| e.into_inner());
+            // 套用之後又來了關閉：先留著要求，下一圈套用後再取，否則這次開的埠會被要求提出之前的關閉帶走。
+            if critical.closing() {
+                return;
+            }
+            self.status.handoff.store(!critical.adopt.is_empty(), Ordering::Release);
+            let (serial_generation, close_generation) = (critical.serial_generation, critical.close_generation);
+            critical.open_serial.take().filter(|open| {
+                open.serial_generation == serial_generation && open.close_generation == close_generation
+            })
+        };
+        let Some(SerialOpen { port, serial_generation, rx_before, .. }) = open else { return; };
+        self.status.rx_immediate.store(true, Ordering::Release);
+        if self.active_serial_consoles.values().any(|active| active == &port) { return; }
+        if self.serial_retry.as_ref().is_some_and(|r| r.port == port) { return; }
+        self.close_serial();
+        self.serial_retry = Some(SerialRetry { port, generation: serial_generation, rx_after: rx_before,
+            next: Some(self.clock.mono_ns()), last_client_id: None, failures: 0, last_error: None, ever_opened: false });
+        self.retry_serial();
+    }
+
     fn process_critical(&mut self) -> bool {
         let taken = {
             let mut critical = self.critical.lock().unwrap_or_else(|e| e.into_inner());
+            let adopt = std::mem::take(&mut critical.adopt);
+            if self.status.handoff.load(Ordering::Acquire) {
+                self.status.handoff.store(critical.open_serial.is_some(), Ordering::Release);
+            }
             HubCritical {
+                adopt,
+                // 留在原處，由 `take_serial_open` 取用。
+                open_serial: None,
                 stop_serial: std::mem::replace(&mut critical.stop_serial, false),
                 serial_generation: critical.serial_generation,
                 close: std::mem::take(&mut critical.close),
@@ -996,6 +1123,10 @@ impl Hub {
                 }
                 self.closed_before_adopt.push_back(cid);
             }
+        }
+        for OverflowAdopt { client_id, client_lifetime, pair, rx_before } in taken.adopt {
+            self.keep_unadopted.remove(&client_id);
+            self.adopt_pty(client_id, client_lifetime, pair, rx_before);
         }
         #[cfg(feature = "test-fakes")]
         self.status
@@ -1150,7 +1281,43 @@ impl Hub {
             .count()
     }
 
+    /// 把 PTY 掛上 mux；只接收 `rx_after` 之後的 RX。
+    fn adopt_pty(&mut self, client_id: String, client_lifetime: u64, pair: PtyPair, rx_after: u64) {
+        self.status.rx_immediate.store(true, Ordering::Release);
+        let id = self.alloc_id();
+        let PtyPair {
+            master,
+            slave_keepalive,
+            slave_path,
+            ..
+        } = pair;
+        if let Err(e) = self.mux.add_io(id, master) {
+            self.warn(format!(
+                "console RX handler 例外（com={}），略過此塊、console 續行：{}",
+                self.com, e.py_message
+            ));
+            return;
+        }
+        let now = self.clock.mono_ns();
+        self.insert_client(
+            id,
+            HubClient {
+                cid: client_id,
+                lifetime: client_lifetime,
+                kind: ConsoleTransportKind::Pty,
+                ring: OutRing::new(CONSOLE_OUT_RING_BYTES),
+                telnet: None,
+                attached_at: now,
+                rx_after,
+                pty_path: Some(slave_path),
+                _keepalive: Some(slave_keepalive),
+            },
+        );
+    }
+
     fn process_cmd(&mut self, cmd: HubCmd) {
+        // 先於之後才入列的命令（例如送給剛收養的 console 的輸出）。
+        self.serve_handoffs();
         self.status.rx_immediate.store(true, Ordering::Release);
         // 測試決定性（二）步驟 1：延遲注入點（test-fakes）：取出一筆之後、處理之前。
         #[cfg(feature = "test-fakes")]
@@ -1188,35 +1355,7 @@ impl Hub {
                         .store(self.closed_before_adopt.len(), Ordering::Release);
                     return;
                 }
-                let id = self.alloc_id();
-                let PtyPair {
-                    master,
-                    slave_keepalive,
-                    slave_path,
-                    ..
-                } = pair;
-                if let Err(e) = self.mux.add_io(id, master) {
-                    self.warn(format!(
-                        "console RX handler 例外（com={}），略過此塊、console 續行：{}",
-                        self.com, e.py_message
-                    ));
-                    return;
-                }
-                let now = self.clock.mono_ns();
-                self.insert_client(
-                    id,
-                    HubClient {
-                        cid: client_id,
-                        lifetime: client_lifetime,
-                        kind: ConsoleTransportKind::Pty,
-                        ring: OutRing::new(CONSOLE_OUT_RING_BYTES),
-                        telnet: None,
-                        attached_at: now,
-                        rx_after: 0,
-                        pty_path: Some(slave_path),
-                        _keepalive: Some(slave_keepalive),
-                    },
-                );
+                self.adopt_pty(client_id, client_lifetime, pair, 0);
             }
             HubCmd::StartListener => self.start_listener(),
             HubCmd::BindListener { bind } => {
@@ -1229,32 +1368,6 @@ impl Hub {
                 self.parked_listener = None;
                 self.status.listener_up.store(false, Ordering::Release);
                 *self.status.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            }
-            HubCmd::OpenCom0com {
-                port,
-                serial_generation,
-                close_generation,
-            } => {
-                // critical close-all 可能在本輪頂端快照後、此命令出列前到達；先套用它再核對世代。
-                if self.process_critical() {
-                    return;
-                }
-                let requested_generation = self
-                    .critical
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .close_generation;
-                let current_serial = self.critical.lock().unwrap_or_else(|e| e.into_inner()).serial_generation;
-                if close_generation != self.close_gen || close_generation != requested_generation
-                    || serial_generation != current_serial {
-                    return;
-                }
-                if self.active_serial_consoles.values().any(|active| active == &port) { return; }
-                if self.serial_retry.as_ref().is_some_and(|r| r.port == port) { return; }
-                self.close_serial();
-                self.serial_retry = Some(SerialRetry { port, generation: serial_generation, next: Some(self.clock.mono_ns()),
-                    last_client_id: None, failures: 0, last_error: None, ever_opened: false });
-                self.retry_serial();
             }
             HubCmd::Out { client_id, item } => {
                 let Some(id) = self.by_cid.get(&client_id).copied() else {
@@ -1322,7 +1435,7 @@ impl Hub {
         let Some(retry) = self.serial_retry.as_ref() else { return; };
         let generation = retry.generation;
         if generation != self.critical.lock().unwrap_or_else(|e| e.into_inner()).serial_generation { return; }
-        let port = retry.port.clone();
+        let (port, rx_after) = (retry.port.clone(), retry.rx_after);
         let reopening = retry.ever_opened;
         let io = match self.factory.open_com0com_console(&port) {
             Ok(io) => io,
@@ -1343,8 +1456,7 @@ impl Hub {
         let lifetime = self.stream_lifetime;
         self.insert_client(id, HubClient { cid: cid.clone(), lifetime,
             kind: ConsoleTransportKind::Com0com, ring: OutRing::new(CONSOLE_OUT_RING_BYTES),
-            // 開啟命令已依入列順序排在先前的 RX 之後；重開則從尚未處理的 RX 接著顯示。
-            rx_after: 0,
+            rx_after,
             telnet: None, attached_at: self.clock.mono_ns(), pty_path: None, _keepalive: None });
         if let Some(retry) = self.serial_retry.as_mut() {
             retry.next = None; retry.failures = 0; retry.last_error = None; retry.ever_opened = true;

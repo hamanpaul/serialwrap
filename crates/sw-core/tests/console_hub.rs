@@ -531,27 +531,13 @@ fn loop_quota_bounds_drain() {
 fn com0com_open_failure_logs_and_continues() {
     let t = HubHarness::tcp("COM0");
     t.fake.fail_next_com0com();
-    t.hub
-        .cmd
-        .try_send(HubCmd::OpenCom0com {
-            port: "COM40".into(),
-            serial_generation: t.hub.serial_generation(),
-            close_generation: t.hub.close_generation(),
-        })
-        .unwrap();
+    assert!(t.hub.open_serial("COM40"));
     t.settle();
     assert!(t
         .warnings()
         .iter()
         .any(|w| w.contains("serial console 開啟失敗") && w.contains("port=COM40")));
-    t.hub
-        .cmd
-        .try_send(HubCmd::OpenCom0com {
-            port: "COM41".into(),
-            serial_generation: t.hub.serial_generation(),
-            close_generation: t.hub.close_generation(),
-        })
-        .unwrap();
+    assert!(t.hub.open_serial("COM41"));
     t.settle();
     assert_eq!(t.fake.com0com_opened().len(), 1, "hub 續行");
     assert!(t.control_events().iter().any(|e| matches!(e,
