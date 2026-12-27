@@ -52,6 +52,13 @@ test = false
 bench = false
 required-features = ["test-fakes"]
 
+[[bin]]
+name = "v053_allocator_harness"
+path = "src/test_support/v053_allocator_harness.rs"
+test = false
+bench = false
+required-features = ["test-fakes"]
+
 [dev-dependencies]
 tempfile = { workspace = true }
 

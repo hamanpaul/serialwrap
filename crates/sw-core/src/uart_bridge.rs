@@ -2990,6 +2990,12 @@ impl RxShared {
         Some(result)
     }
 
+    /// 測試用：產品的封口區是否已結束，下一筆 read 可以開始。
+    #[cfg(all(test, feature = "test-fakes"))]
+    pub(crate) fn reader_gate_open_for_test(&self) -> bool {
+        !self.reader_gate.lock().unwrap_or_else(|error| error.into_inner()).finalizing
+    }
+
     /// 測試用：先封住下一筆 read、喚醒在途 read，再觀察已發布水位；不排程產品 finalize。
     #[cfg(feature = "test-fakes")]
     pub(crate) fn with_reader_quiescent_for_test<T>(

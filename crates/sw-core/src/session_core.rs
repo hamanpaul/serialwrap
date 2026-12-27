@@ -8173,7 +8173,7 @@ impl SessionCore {
             return Vec::new();
         }
         // RX 接收序號決定終態前後；接收時間仍決定 quiet window 是否到期。
-        self.finalize_background_captures(received_at, Some(rx_seq), false);
+        self.finalize_background_captures(received_at, rx_seq);
         if bytes.is_empty() {
             if self.capture_finalize_pending {
                 self.finalize_due_background_captures(received_at, true);
@@ -10590,16 +10590,11 @@ impl SessionCore {
     }
 
     /// actor 定期套用背景 capture 的尾端 quiet window；查詢路徑不參與狀態推進。
-    fn finalize_background_captures(&mut self, now: Mono, before_rx_seq: Option<u64>, scheduled: bool) {
+    fn finalize_background_captures(&mut self, now: Mono, receive_seq: u64) {
         let ids: Vec<String> = self.background.keys().cloned().collect();
         for id in ids {
             if let Some(capture) = self.background.get_mut(&id) {
-                if let Some(receive_seq) = before_rx_seq {
-                    capture.finalize_before_rx(now, receive_seq);
-                } else if !scheduled || self.capture_finalize_explicit.contains(&id)
-                    || capture.deadline().is_some_and(|at| now >= at) {
-                    capture.maybe_finalize(now);
-                }
+                capture.finalize_before_rx(now, receive_seq);
             }
             self.sync_bg(&id);
         }
@@ -10635,15 +10630,34 @@ impl SessionCore {
             if self.last_rx_dispatched < watermark {
                 return Some(false);
             }
-            self.finalize_background_captures(now, None, scheduled);
+            for (id, capture) in &mut self.background {
+                // 只發布本次真正該收尾的：排定的檢查不得提早封口同時刻的零秒窗口。
+                if self.capture_finalize_explicit.contains(id) || capture.deadline().is_some_and(|at| now >= at) {
+                    capture.publish_due_status(now);
+                }
+            }
             Some(true)
         });
-        self.capture_finalize_pending = match attempt {
-            None | Some(Some(false)) => true,
-            Some(None) | Some(Some(true)) => false,
-        };
         self.capture_finalize_explicit.retain(|id| self.background.get(id)
             .is_some_and(|capture| capture.status == "active"));
+        match attempt {
+            None | Some(Some(false)) => {
+                // reader 尚未靜止或水位尚未派送完：不得在重試路徑掃描全域索引。
+                self.capture_finalize_pending = true;
+                return;
+            }
+            Some(None) => {
+                self.capture_finalize_pending = false;
+                return;
+            }
+            Some(Some(true)) => self.capture_finalize_pending = false,
+        }
+        // 先發布這一批的全域終態，其他 session 才能在搬移期間淘汰正確的最舊結果。
+        for (id, capture) in &self.background {
+            if capture.compaction_pending() { self.sync_bg(id); }
+        }
+        // 成功封口已解除 reader 閘門；只整理本次變更的 capture。
+        for capture in self.background.values_mut() { capture.compact_finalized_index(); }
     }
 
     /// `_set_terminal_capture_locked`：未掛載者建立並回填 chunks；設定終態。
