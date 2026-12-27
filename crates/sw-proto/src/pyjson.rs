@@ -617,7 +617,7 @@ fn dumps_node(root: Node<'_>, o: &DumpOpts) -> String {
                         out.push('{');
                         let keys: Vec<&String> = if o.sort_keys {
                             let mut k: Vec<&String> = d.0.keys().collect();
-                            crate::sort::stable_sort(&mut k);
+                            k.sort();
                             k
                         } else {
                             d.0.keys().collect()

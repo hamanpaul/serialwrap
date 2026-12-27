@@ -1484,10 +1484,9 @@ fn busy_row(com: &str, public: Option<&PyDict>, recovering_flag: bool, ops: Vec<
 }
 
 fn public_by_com(sessions: &[PyDict]) -> BTreeMap<&str, &PyDict> {
-    sessions
+    sw_proto::sort::collect_btree_map(sessions
         .iter()
-        .filter_map(|s| s.get("com").and_then(PyValue::as_str).map(|com| (com, s)))
-        .collect()
+        .filter_map(|s| s.get("com").and_then(PyValue::as_str).map(|com| (com, s))))
 }
 
 /// `freeze_if_idle` 忙碌 → `{"ok":false,"error_code":FLASHING_BUSY|SESSION_BUSY,"busy":[…]}`（flash 優先）。

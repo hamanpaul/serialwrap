@@ -173,10 +173,10 @@ impl RuleRegistry {
     /// 與磁碟現況比較：新增／移除／`raw` 不同（Python `!=`）的 rule_id，升冪（RPC-H-13）。
     pub fn diff_against(&self, prev: &[Arc<Rule>]) -> Result<DiffResult, PyErr> {
         let prev: BTreeMap<&str, &Arc<Rule>> =
-            prev.iter().map(|r| (r.rule_id.as_str(), r)).collect();
+            sw_proto::sort::collect_btree_map(prev.iter().map(|r| (r.rule_id.as_str(), r)));
         let current = self.load_all()?.rules;
         let current: BTreeMap<&str, &Arc<Rule>> =
-            current.iter().map(|r| (r.rule_id.as_str(), r)).collect();
+            sw_proto::sort::collect_btree_map(current.iter().map(|r| (r.rule_id.as_str(), r)));
         let mut diff = DiffResult::default();
         for (id, rule) in &current {
             match prev.get(id) {

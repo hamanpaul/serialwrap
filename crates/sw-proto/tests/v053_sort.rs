@@ -54,3 +54,17 @@ fn comparator_panic_leaves_owned_values_intact() {
     assert_eq!(values, before);
 }
 
+#[test]
+fn tree_collection_matches_sorted_keys_and_last_duplicate_value() {
+    for keys in [vec![], vec![1], vec![0, 1, 2], vec![2, 1, 0], vec![2, 1, 2, 0, 1, 2]] {
+        let rows: Vec<_> = keys.into_iter().enumerate().map(|(i, k)| (k.to_string(), i)).collect();
+        let expected: std::collections::BTreeMap<_, _> = rows.clone().into_iter().collect();
+        let actual = sw_proto::sort::collect_btree_map(rows);
+        assert_eq!(actual.iter().collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+    }
+    let env = sw_proto::runtime_paths::EnvSnapshot::from_pairs_fold_upper([
+        ("Path".to_string(), "先".to_string()),
+        ("PATH".to_string(), "後".to_string()),
+    ]);
+    assert_eq!(env.get("path"), Some("後"));
+}

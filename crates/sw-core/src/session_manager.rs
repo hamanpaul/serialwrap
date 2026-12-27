@@ -3423,10 +3423,9 @@ impl Shared {
             // BC-34 Y12：裝置表的鍵改用 manager 稱呼該裝置的名稱（同一塊板的其他路徑對回宣告它的 target），與 session 的
             // `device_by_id` 在同一臨界區比對，之後所有以 by_id 字串相等判斷的路徑照常成立。
             let classified = self.classify_devices_locked(&inner, snapshot, &released, &idle);
-            let new: BTreeMap<String, DeviceInfo> = classified
+            let new: BTreeMap<String, DeviceInfo> = sw_proto::sort::collect_btree_map(classified
                 .iter()
-                .map(|(key, _, info)| (key.clone(), info.clone()))
-                .collect();
+                .map(|(key, _, info)| (key.clone(), info.clone())));
             inner.raw_devices = snapshot.to_vec();
             if inner.stopping {
                 // SC-11：stopping 後熱插不 open、不建 session（自動路徑只記 log）。
@@ -3648,10 +3647,9 @@ impl Shared {
         snapshot: &[(String, DeviceInfo)],
         released: &HashSet<String>,
     ) -> BTreeMap<String, DeviceInfo> {
-        self.classify_devices_locked(inner, snapshot, released, &HashSet::new())
+        sw_proto::sort::collect_btree_map(self.classify_devices_locked(inner, snapshot, released, &HashSet::new())
             .into_iter()
-            .map(|(key, _, info)| (key, info))
-            .collect()
+            .map(|(key, _, info)| (key, info)))
     }
 
     /// `named_devices_locked` 加上每個裝置的歸屬（`DeviceClaim`），依鍵排序；同名者以掃描順序第一個為準。`idle` 見

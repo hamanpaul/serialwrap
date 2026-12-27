@@ -1,5 +1,15 @@
 //! E11：只對索引排序，避免每種元素與閉包各產生一份穩定排序實作。
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+/// 逐筆建立有序表，避免 `FromIterator` 先產生一份泛型穩定排序；重複鍵的值以後者為準。
+pub fn collect_btree_map<K: Ord, V>(rows: impl IntoIterator<Item = (K, V)>) -> BTreeMap<K, V> {
+    let mut map = BTreeMap::new();
+    for (key, value) in rows {
+        map.insert(key, value);
+    }
+    map
+}
 
 /// 保持相同鍵的輸入順序；比較 O(n log n)，額外空間 O(n)。
 pub fn stable_sort<T: Ord>(values: &mut [T]) {
@@ -11,7 +21,7 @@ pub fn stable_sort_by_key<T, K: Ord>(values: &mut [T], mut key: impl FnMut(&T) -
     stable_sort_by(values, |a, b| key(a).cmp(&key(b)));
 }
 
-/// 比較完成後才移動元素；比較器 panic 時原切片維持原狀。
+/// 比較器須提供全序。比較完成後才移動元素；比較器 panic 時原切片維持原狀。
 pub fn stable_sort_by<T>(values: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) {
     if values.len() < 2 {
         return;
