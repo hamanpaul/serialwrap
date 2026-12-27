@@ -10,6 +10,7 @@ schema_version: 1
 revision: 9
 namespace: error_code
 codes:
+
   - code: ALIAS_NOT_FOUND
     status: EXISTING
     reachable: true
@@ -1094,6 +1095,21 @@ codes:
     contract_tests: ["tests/test_attach_error_surface.py::TestAttachErrorSurface::test_attach_human_lease_recovering_maps_session_recovering", "tests/test_attach_error_surface.py::TestAttachErrorSurface::test_attach_recovering_bridge_surfaces_error", "tests/test_stage0_gate_codes.py::test_submit_time_state_codes", "tests/test_stage0_gate_codes.py::test_interactive_open_state_codes", "tests/test_stage0_gate_codes.py::test_gate_reject_zero_side_effects"]
     behavior_change: ["SC-01", "SC-04"]
     sources: ["sw_core/session_manager.py:2145", "sw_core/session_manager.py:3660"]
+  - code: SHARE_DEVICE_EXCLUDED
+    rust_only: true
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrapd], platforms: [posix, windows]}
+    meaning: "私有分享目標命中排除條件，或無法完整驗證限制；初掃前拒絕啟動"
+    side_effect: "零 serial open；不讀取一般 daemon 的設定或狀態"
+    retryable: "fix_args"
+    uart_tx: none
+    agent_action: "檢查私有設定中的排除規則與實體 COM；不可停用排除規則來繼續分享"
+    extra_fields: []
+    contract_tests: ["tests/test_share_startup_contract.py::test_excluded_target_is_private_rust_process_error"]
+    behavior_change: []
+    sources: ["crates/sw-daemon/src/daemon_main.rs", "crates/sw-pal/src/share_device.rs"]
+
   - code: SOCKET_ERROR
     status: EXISTING
     reachable: true

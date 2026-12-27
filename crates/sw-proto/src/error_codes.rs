@@ -167,6 +167,8 @@ pub enum ErrorCode {
     SessionQueueFull,
     /// session 恢復中（RECOVERING），操作暫不可用
     SessionRecovering,
+    /// 私有分享目標命中排除條件，或無法完整驗證限制；初掃前拒絕啟動
+    ShareDeviceExcluded,
     /// 連線失敗（connect 或 send／recv 的 OS 錯誤，或平台不支援 AF_UNIX）
     SocketError,
     /// socket 路徑存在但 connect 失敗（非 ENOENT 與 ECONNREFUSED），非 JSON 回應，以 stderr 行與 exit 2 表示
@@ -824,6 +826,13 @@ impl ErrorCode {
             status: Status::Implemented,
         },
         ErrorMeta {
+            code: "SHARE_DEVICE_EXCLUDED",
+            interfaces: &[Interface::Proc],
+            retryable: Retryable::FixArgs,
+            reachable: true,
+            status: Status::Implemented,
+        },
+        ErrorMeta {
             code: "SOCKET_ERROR",
             interfaces: &[Interface::CliClient],
             retryable: Retryable::Conditional,
@@ -1104,6 +1113,7 @@ impl ErrorCode {
             ErrorCode::SessionNotReady => "SESSION_NOT_READY",
             ErrorCode::SessionQueueFull => "SESSION_QUEUE_FULL",
             ErrorCode::SessionRecovering => "SESSION_RECOVERING",
+            ErrorCode::ShareDeviceExcluded => "SHARE_DEVICE_EXCLUDED",
             ErrorCode::SocketError => "SOCKET_ERROR",
             ErrorCode::SocketUnavailable => "SOCKET_UNAVAILABLE",
             ErrorCode::SourceReserved => "SOURCE_RESERVED",
@@ -1218,6 +1228,7 @@ impl ErrorCode {
             "SESSION_NOT_READY" => Some(ErrorCode::SessionNotReady),
             "SESSION_QUEUE_FULL" => Some(ErrorCode::SessionQueueFull),
             "SESSION_RECOVERING" => Some(ErrorCode::SessionRecovering),
+            "SHARE_DEVICE_EXCLUDED" => Some(ErrorCode::ShareDeviceExcluded),
             "SOCKET_ERROR" => Some(ErrorCode::SocketError),
             "SOCKET_UNAVAILABLE" => Some(ErrorCode::SocketUnavailable),
             "SOURCE_RESERVED" => Some(ErrorCode::SourceReserved),

@@ -3377,7 +3377,13 @@
     "rust_only": true,
     "field": "stop_diagnostics",
     "type": "array",
-    "contexts": ["service stop failure", "service restart failure", "daemon stop routed to service", "daemon restart exit timeout", "doctor.single_daemon"],
+    "contexts": [
+      "service stop failure",
+      "service restart failure",
+      "daemon stop routed to service",
+      "daemon restart exit timeout",
+      "doctor.single_daemon"
+    ],
     "item_fields": {
       "pid": "integer|null",
       "status": "observed|stopped|unavailable",
@@ -3434,5 +3440,17 @@
       ],
       "condition": "僅 reconcile 收到 restart_daemon=true 時加入；systemd-system 未授權時為 pending_sudo，逾時／模式轉換為 null"
     }
+  },
+  "x-rust-private-daemon-share": {
+    "flags": {
+      "--share-device": "不可變的 COM<n> 限制（n=1..65535，禁止前導零）",
+      "--share-root": "supervisor 建立的私有絕對根目錄",
+      "--share-report-pipe": "本次子程序繼承的匿名 pipe handle；只接受 pipe",
+      "--share-generation": "supervisor 產生的 32 個 hex 字元世代"
+    },
+    "requires": "四個旗標一併指定；缺值、非法值或排除設定不完整時，初掃前 exit 2",
+    "isolation": "所有 SERIALWRAP_* 繼承值清除，目錄及設定只取 share-root 下的固定位置；--socket／--lock／--profile-dir 在此模式不可覆寫",
+    "compatibility": "無 --share-device 的一般 daemon 與 Python 0.4.x、cli_help golden 維持原行為",
+    "status": "W2 已實作；share／connect supervisor 尚未實作"
   }
 }

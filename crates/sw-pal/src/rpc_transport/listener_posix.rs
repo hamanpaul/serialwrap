@@ -221,6 +221,10 @@ struct TcpRpcListener {
 }
 
 impl RpcListener for TcpRpcListener {
+    fn bound_endpoint(&self) -> Option<EndpointSpec> {
+        let addr = self.listeners.first()?.local_addr().ok()?;
+        Some(EndpointSpec::Tcp { host: addr.ip().to_string(), port: addr.port() })
+    }
     fn wait_ready(&mut self, wake: &super::RpcWake) -> PalResult<bool> {
         let sockets = self.listeners.iter().map(|l| l.as_raw_fd()).collect::<Vec<_>>();
         Ok(wake.readable(&sockets, None)?.is_some())

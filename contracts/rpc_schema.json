@@ -141,12 +141,21 @@
     },
     "SessionPublic": {
       "type": "object",
-      "x-order-stale-suffix": ["stale", "stale_reason"],
-      "x-order-windows-usb-suffix": ["usb"],
+      "x-order-stale-suffix": [
+        "stale",
+        "stale_reason"
+      ],
+      "x-order-windows-usb-suffix": [
+        "usb"
+      ],
       "x-order-note": "x-order 保留正常列與 Python 基線順序；Rust session.list 未回應列在最後追加 x-order-stale-suffix，未知的可空欄位為 null。",
       "dependentRequired": {
-        "stale": ["stale_reason"],
-        "stale_reason": ["stale"]
+        "stale": [
+          "stale_reason"
+        ],
+        "stale_reason": [
+          "stale"
+        ]
       },
       "x-order": [
         "session_id",
@@ -561,7 +570,9 @@
         },
         "stale_reason": {
           "type": "string",
-          "enum": ["actor_unresponsive"],
+          "enum": [
+            "actor_unresponsive"
+          ],
           "x-conditional": "與 stale: true 同時出現；整列目前狀態未知，不能授權 READY 或閒置操作"
         },
         "console_endpoint": {
@@ -9148,5 +9159,38 @@
       }
     }
   },
-  "x-pending": []
+  "x-pending": [],
+  "x-rust-private-share-daemon": {
+    "startup": "--share-device 的底層守衛涵蓋初掃、重掃、忙碌重試及所有 RPC 引發的實體開埠；只允許所選實體 COM",
+    "endpoint_report": {
+      "transport": "supervisor 繼承的私有 pipe，每代一次 JSON 行",
+      "fields": {
+        "endpoint": "已持有的 tcp://127.0.0.1:<非零埠>",
+        "generation": "啟動時指定的 32 hex 世代"
+      },
+      "bind": "daemon 自行綁 127.0.0.1:0，不探測空 port；回報失敗走有序停止",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "endpoint": {
+            "type": "string",
+            "pattern": "^tcp://127\\.0\\.0\\.1:[1-9][0-9]{0,4}$"
+          },
+          "generation": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          }
+        },
+        "required": [
+          "endpoint",
+          "generation"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "boundary": "既有 RPC 語意不變；公網分享協定與 admission／撤權屬 W3，尚未實作；此 endpoint 不得發布到公網",
+    "startup_errors": [
+      "SHARE_DEVICE_EXCLUDED"
+    ]
+  }
 }
