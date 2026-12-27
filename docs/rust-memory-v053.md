@@ -323,3 +323,143 @@ REMAINING:
 - N4 大輸出 CPU 參考比值 1.0987 高於 1.05；額外 16 KiB 命令 CPU 工具守門也超標。
 - 1／4／8 READY 的 RSS 仍超標 492／104／192 KiB。
 - 四組 27 列仍為 INVALID，未取得正式 PASS；不能以主機負載替代通過證據。
+
+## 第 3 輪：D5 封口、退出與取樣競態（N7～N10）
+
+本輪起點為 `b0e4c276a`，保留的 release 執行檔在 `target/v053-mem-round3/bins/start/`；不以舊輪的候選代替本輪起點。以下證據根目錄為 `target/v053-mem-round3/`。紅燈測試先提交於 `c6512f4c1`，產品修正為 `b5e9ea462`。
+
+| 規則 | 原程式的固定反例 | 修正與證據 |
+|---|---|---|
+| N7 | 整理停在固定屏障時，下一筆 RX 無法取得 reader 閘門；`n7-red.log`，1 failed | 封口閉包只發布終態，解除閘門後才整理；`n7-final.log`，1 passed。屏障中驗證 RX 可發布、既有 cursor 可讀；終態後 RX 不再改內容或淘汰計數。搬移仍在索引 mutex 內，讀取者不會看到半搬移的索引 |
+| N7 空槽門檻 | 只少一個槽或不足 64 KiB 仍配置第二份索引 | 同時至少省四分之一、64 KiB 才搬移；測試包含少一槽、低於四分之一、小於 64 KiB、大量空槽，以及預留失敗保留原環形內容；`index-green.log` |
+| N8 | 結案固定發生在閒置整理完成與回鎖之間，原 writer 只整理一次便退出；`n8-red.log`，1 failed | 回鎖後同查工作、關閉、待整理旗標，新請求回主迴圈；最後一次整理更新一秒間隔。原 writer 處理第二次整理後退出，保留內容與 spawn 次數不變；`n8n9-green.log` |
+| N9 | 延遲觀測端 80 ms，舊式計時斷言誤判；`n9-observer-red.log`，1 failed | test-fakes 在 writer 記錄完成時刻，以兩次 writer 時刻差驗證一秒；觀測端延遲不參與判準 |
+| N10 | 標頭剛寫出即停住 dump，最終檔名已存在；`n10-red.log`，1 failed、1 passed | 探針每次以 `mkstemp` 建立專屬暫存檔，檢查寫入及關檔成功才 rename；取樣器使用本次 UUID 的成品路徑，等成品出現才停止自己的 daemon，30 秒逾時拋錯。另有只有半份暫存檔時必須逾時的測試；`python-green.log` |
+
+收縮門檻增加後，原來 1,024 空槽的 fixture 不足 64 KiB，因此擴成 4,096 空槽；原有內容、Unicode、cursor、容量及淘汰數斷言全數保留。`spool-green.log` 為 25 passed 與逐位元組 parity 9 passed。未修改受保護的 `uart_bridge.rs`、`wal_writer.rs`、`human_console/hub.rs`，也未調整執行緒堆疊、期限、邏輯容量或丟棄規則。
+
+本輪 Windows 只做 `x86_64-pc-windows-gnu` workspace 交叉編譯，未執行 Windows 程式；不帶與帶 `--features test-fakes` 皆成功，分別記在 `windows.log`、`windows-fakes.log`。Python 探針與 fragment 選測以 `--noconftest` 執行，避免載入一般 pytest 的 production live guard；`python-final.log` 為 4 passed。這些測試只操作自己的子行程、暫存檔與 fake RX／PTY，不需要實機回歸 case。
+
+
+## 第 3 輪：配置器候選交錯量測（N11～N13）
+
+四個候選的 `M_TRIM_THRESHOLD`、`M_TOP_PAD` 同設 0／32／64／128 KiB；對照 `unset` 使用同一份 N7～N10 修後程式，只移除這兩個 `mallopt` 呼叫，`M_ARENA_MAX=2` 不變。`start` 則是修改前 `b0e4c276a` 另建並保留的 release，`v052` 是 brief 指定的正式版。以下皆為 daemon 的 SHA-256；CLI 雜湊與全部組態另保存在 `target/v053-mem-round3/binaries.json`。
+
+| 執行檔組態 | daemon SHA-256 |
+|---|---|
+| `unset` | `8f12216a5d783d4fccffffcd8b892ca36abd552f57033ebb1c2222f4b9ae45d4` |
+| `k0` | `732328995632dd954b1ada8ae6fc470dc6165b27c484d0b5bbf27e3f7d256214` |
+| `k32` | `04a5b77c8c540c60a9a51d04c4128203549f85dec235940207c05bd0b2b383d2` |
+| `k64` | `abadd20ba8d1c8255107cd9dcc473a22a5a7bc8dde84beb1dc8d3ecbb4607a40` |
+| `k128` | `428b5d0014321f1aaab3653d25d7e4cad924754fc884d5f435ecb4433b59a14f` |
+| `start` | `69cd063215731aad236ab1a513ab3b5475725c1d7444a80694ee72356d5e809d` |
+| `v052` | `aec89de8f9761565721e3e4479a340e99a01de8278a05b866bc1a214b2e7f798` |
+
+候選建置皆經 `heavy-slot serialwrap-v053 nice -n 10`、release profile；原始建置紀錄為 `baseline-build.log` 與 `build-{unset,k0,k32,k64,k128}.log`。完整保留的執行檔位於本輪證據目錄 `bins/`；正式版使用 brief 指定的 `bench-bins/v052`，未修改該目錄。
+
+只執行原工具的 `command` 與 `memory` 兩組，各四輪；每個情境依序跑 unset、0、32、64、128 KiB、start，奇數輪反轉，四個候選共用相同的 unset 四輪。每個 worker 啟動自己的隔離 daemon，沿用原情境的暖機及 5 秒 settle，不另跑整輪暖機。採完整參數，包括 16 KiB 命令 30 筆、一般命令 100 筆、1,000 筆命令後記憶體、五份各 10 MB capture 的完整重讀與 WAL 比對。全部樣本與錯誤存於 `measure-records.json`；候選各自的原 judge 報告存於 `comparison/<組態>/{command,memory}/`。未改原 judge、門檻、驗證或工作量。
+
+N12 的大輸出另外重用既有 `rx_full` 函式的大輸出命令段，完整保留發送量、板端完成紀錄、WAL 與結果驗證，只省略其全速 RX 段；沒有執行 rx、rpc 組。原參數為 4 MB，每個候選、unset、start 與 v052 也是四輪反轉交錯，原始資料為 `bigout.json`、抽出的函式為 `bigout-extracted.py`。v052 另補原 `command_16k` 的四輪完整參數資料，以備 N12 的正式版退路比較；其餘側的 16 KiB 資料直接使用 command 組，不重跑。
+
+
+本輪 `sw-core`、`sw-daemon` 整包以 `--features test-fakes --no-fail-fast` 完成 184 個測試 binary／doc-test 的結果：4,629 passed、2 failed、11 ignored，cargo rc=101。兩個失敗均為 brief 明列的 `handoff_stop` 特製 CLI fixture 例外：
+
+- `default_cli_update_scope_cannot_bypass_foreign_daemon`：缺少 `SW_TEST_SERIALWRAP_NO_FAKES`，停止於 `tests/support/handoff_cli.rs:52`。
+- `handoff_then_successor_never_double_held`：缺少 feature CLI 的 `release-manifest.json`，停止於同檔第 102 行。
+
+原始紀錄為 `core-daemon.log`。未改案例、斷言、judge 或跳過條件，沒有其他失敗。測試父行程另建立自己的 HOME、XDG 與 SERIALWRAP 沙箱，PATH 不含 production CLI／daemon 的安裝目錄；不探測或管理 production daemon。
+
+
+### 同設 trim threshold／top pad 的四輪結果
+
+240 個 command／memory worker 全部完成，資料與工作量驗證錯誤為 0；大輸出及 v052 的 16 KiB 補測共 32 份，也無錯誤或 cleanup 錯誤。主組記錄的 load 範圍為 5.17～43.69，原 judge 的每組 17 列、共五組 85 列均保留 **INVALID**；下列為四輪中位數參考值，並非正式 PASS。`ref-{k0,k32,k64,k128,start}.txt` 是 brief 指定的 `bench-ref.py` 對各組原始報告的輸出。
+
+| 組態（trim／pad KiB） | 0 READY 匿名 KiB | 1 READY | 4 READY | 8 READY | capture5 |
+|---|---:|---:|---:|---:|---:|
+| 門檻 | 830 | 1,560 | 3,150 | 4,950 | 2,970 |
+| unset | 1,044 | 1,812 | 3,242 | 5,380 | 5,864 |
+| 0／0 | 702 | 1,612 | 3,218 | 5,288 | 3,484 |
+| 32／32 | 752 | 1,622 | 3,290 | 5,258 | 3,572 |
+| 64／64 | 784 | 1,680 | 3,256 | 5,360 | 3,776 |
+| 128／128 | 790 | 1,762 | 3,274 | 5,318 | 4,008 |
+| 起點 b0e4c276a | 686 | 1,630 | 3,180 | 5,264 | 3,530 |
+
+| 組態 | 大輸出 ms／MB | 比 unset | 16 KiB ms／命令 | 比 unset | 比 v052（大／小） |
+|---|---:|---:|---:|---:|---:|
+| unset | 92.014504 | 1.0000 | 6.852399 | 1.0000 | 0.6105／0.5793 |
+| k0 | 92.801069 | 1.0085 | 8.987370 | 1.3116 | 0.6158／0.7598 |
+| k32 | 93.092267 | 1.0117 | 9.066587 | 1.3231 | 0.6177／0.7665 |
+| k64 | 92.957881 | 1.0103 | 9.021182 | 1.3165 | 0.6168／0.7627 |
+| k128 | 97.430143 | 1.0589 | 8.316104 | 1.2136 | 0.6465／0.7031 |
+| start | 99.597577 | 1.0824 | 9.215190 | 1.3448 | 0.6609／0.7791 |
+| v052 | 150.707703 | 1.6379 | 11.827859 | 1.7261 | 1.0000／1.0000 |
+
+四個候選的大輸出 CPU 皆低於 v052；0／32／64 KiB 的大輸出與 unset 比值在 1.05 以內，128 KiB 為 1.0589。16 KiB 命令四個候選皆超過 unset 的 1.05 倍，但仍低於 v052。這符合 N12 的 CPU 退路比較條件；匿名門檻仍須另外達成，不能把 CPU 退路當成記憶體通過。
+
+本輪起點本身的 1／4／8 READY、capture5 匿名參考值已分別超出門檻 70／30／314／560 KiB，與背景舊批 1,562／2,850／4,728／2,624 KiB 的入口與結果不同；不以舊批數字代替本輪起點，也不據此略過未達門檻。此組 0／0 的 1 READY 高 52 KiB，超過 N13 的 16 KiB 容差；其他正值候選沒有同時滿足五項匿名門檻。RSS 仍由瘦身線處理，依 N13 不列本線 REMAINING。
+
+
+### 固定 top pad＝0 的四輪補測
+
+`k32-pad0` 僅把 `M_TRIM_THRESHOLD` 改為 32 KiB，保留兩個 arena 與 `M_TOP_PAD=0`；daemon SHA-256 為 `dd5f60a1b0423b1d73afdfbaaa484b321b54d750e18f8a6bcc50914b7b7756bc`。基準重新取相同兩 arena、unset trim/pad 的四輪，不與前組數值混合。此組 80 個 worker 與 16 份大輸出／v052 補測全部完成，資料及 cleanup 錯誤為 0；證據在 `target/v053-mem-round3/pad0/`。
+
+| 組態 | 0 READY 匿名 KiB | 1 READY | 4 READY | 8 READY | capture5 |
+|---|---:|---:|---:|---:|---:|
+| unset | 1,052 | 1,884 | 3,308 | 5,328 | 5,532 |
+| k32-pad0 | 696 | 1,592 | 3,194 | 5,210 | 3,918 |
+
+大輸出 CPU 為 94.706877 ms／MB，比同組 unset 為 1.0734、比 v052 為 0.8212；16 KiB 命令為 8.965614 ms，比 unset 為 1.2222、比 v052 為 0.9498。兩項均符合 v052 CPU 退路，但五項匿名門檻仍未同時達成；1 READY 高 32 KiB，仍超過 N13 容差。此組資料保持原 judge 的 INVALID。
+
+
+### 單 arena 的四輪補測與未採用決定
+
+單 arena 試驗只將 `M_ARENA_MAX` 改為 1，其餘程式與兩 arena 的 `k32-pad0` 相同；對照也重新建置為一個 arena、不設 trim／pad。`a1-unset`、`a1-k32-pad0` 的 daemon SHA-256 分別為 `76ab6142dc05da756db3ae460ffdd4768c01118f925dfa2119f16c3b37ee4f57`、`32dc7b01a7f96bfec65f5cbcf80bfd738ff8e70f5523acd7f60639fd25ae34b4`。仍只跑 command／memory，各四輪反轉交錯，完整參數及驗證不變，80 個 worker、16 份輔助資料均無錯誤；未增加 rx／rpc 組。原始資料位於 `target/v053-mem-round3/arena1/`。
+
+| 組態 | 0 READY 匿名 KiB | 1 READY | 4 READY | 8 READY | capture5 |
+|---|---:|---:|---:|---:|---:|
+| arena 1、unset | 958 | 1,698 | 3,160 | 5,026 | 6,456 |
+| arena 1、trim 32／pad 0 KiB | 698 | 1,614 | 3,090 | 4,988 | 4,536 |
+
+候選大輸出 CPU 為 99.271043 ms／MB，比同組 unset 為 1.1187、比同組 v052 為 0.9198；16 KiB 命令為 9.197807 ms，比 unset 為 1.2823、比 v052 為 0.9936。4 READY 降到門檻以下，但其他三個非 idle 情境仍未同時達成，capture5 也高於兩 arena 的 0／0 參考值，因此未採用單 arena。
+
+三個階段合計 400 個 command／memory worker、64 份大輸出／v052 16 KiB 輔助資料，錯誤與 cleanup 錯誤均為 0。後兩階段的 load 範圍分別為 5.69～27.79、4.67～29.76；各 17 列仍為原 judge 的 INVALID，三階段合計 119 INVALID。不同階段各自使用重新交錯取得的 unset，不合併成較有利的 CPU 基準。
+
+**配置器決定：保留原有兩 arena、trim＝0、pad＝0；未把任何試驗組態寫入產品。** 四個指定值及兩個補測都沒有提供五項匿名門檻與 CPU 同時達成的證據，不能挑一個正值後宣告 N11／N12 完成。現行 0／0 的五項匿名參考值為 702／1,612／3,218／5,288／3,484 KiB，只有 0 READY 達標；1 READY 高 52 KiB，超過 N13 的 16 KiB 容差。其兩項 CPU 低於 v052，但 16 KiB 命令仍為 unset 的 1.3116 倍。N11 所要求的執行中保留少量頁及 N12 的完整數字驗收仍未完成。沒有新增歸還點、執行緒或閒置喚醒，沒有用未測的配置取代候選。
+
+### 可隨提交取得的原始證據
+
+[第 3 輪原始資料](rust-refactor/reviews/evidence/v053-memory-round3.json) 隨本次提交保留三階段全部逐輪數字、load、錯誤、工作量驗證 extras、輔助 CPU 資料、兩側 binary 雜湊、完整參數、原 metrics 身分及 judge 結果計數，亦包含實際建置／收集腳本與抽出的原大輸出函式。依 policy R-21，檔內收集腳本的本機 home 路徑前綴以 `${HOME}` 代換，數字、雜湊、參數與判定不變；原始腳本仍保留在本工作樹證據目錄。此檔與前述各 `target/` 紀錄互補；`target/` 不會跟隨 Git 提交，不能單靠它作送審的原始數據入口。起點執行檔與全部候選保留在本工作樹的證據目錄，未刪除或覆寫正式版。
+
+N7～N10 的四項 Medium 均 fixed `b5e9ea462`，其紅燈回歸先於產品提交於 `c6512f4c1`。A 段兩項為 already fixed：`V053-a752d4c-2` 的配置器位址重用修正為 `e2c2b2baf`，本輪保留並通過其回歸；`V053-a752d4c-1` 的證據補齊為 `09fc21704`，本輪另交付以上新資料，不把舊批數字當成本輪驗收。B 段依序為 `V053-09fc217-1`（N7）、`-2`（N8）、`-3`（N9）、`-4`（N10）。
+
+不成立主張：無。SPEC-GAPS：無新增契約缺口或範圍外實作；擁有者／硬體項目維持 BLOCKED-OWNER。既有碼待辦只有本輪整包實際遇到的兩個 `handoff_stop` 特製 CLI fixture 缺項，依 brief 明列例外保留失敗；舊輪記錄的 issue 312 本輪未重現，未擴成修復工作。
+
+
+### 本輪最終驗證與交付邊界
+
+整包均使用 `--features test-fakes --no-fail-fast`、指定的 CARGO_TARGET_DIR、heavy-slot 與 nice，沒有執行 workspace 全測。最終產品與先前 core／daemon 整包時相同，配置器試驗後已還原。
+
+| 驗證 | 實際結果 | 原始紀錄 |
+|---|---|---|
+| sw-pal 整包 | 711 passed、0 failed、45 ignored，rc=0 | `pal-final.log` |
+| sw-core／sw-daemon 整包 | 4,629 passed、2 failed、11 ignored，rc=101；僅上述兩個 brief 例外 | `core-daemon.log` |
+| 三個 crate 合計 | 5,340 passed、2 failed、56 ignored；未把 ignored 計為通過 | `final-crate-summary.json` |
+| Windows workspace，無 test-fakes | `cargo check --workspace --target x86_64-pc-windows-gnu`，rc=0 | `windows-final.log` |
+| Windows workspace，有 test-fakes | 同命令加 `--features test-fakes`，rc=0 | `windows-fakes-final.log` |
+| cfg 邊界 | rc=0 | `final-cfg.log` |
+| 契約檢查 | rc=0、findings=[] | `final-contracts.log` |
+| 凍結鎖 check | rc=0，鎖／案例快照／統計與 L1 必要集合結構均一致 | `final-lock.log` |
+| policy | 25 pass、0 fail、2 warn（R-19、R-22），rc=0 | `final-policy.log` |
+| Python 探針及 fragment | 3＋1 passed，無失敗；停用 conftest 所以另有 4 個 marker 註冊警告 | `python-final.log` |
+| 提交前 fragment | 1 passed、rc=0 | `fragment-before-doc-commit.log` |
+
+最終 staged policy 初次因原始收集腳本含本機 home 路徑而在 R-21 失敗；只在交付資料中正規化該前綴後重跑，未改 policy、白名單或 judge。原失敗紀錄為 `policy-before-path-normalization.log`。
+
+沒有修改 acceptance、coverage_map 或凍結鎖；沒有刪案例、改 FAIL／INSUFFICIENT、放寬 judge、容量或內容斷言。未操作 production daemon、設定、狀態、實體序列埠、Windows 程式、Docker、其他 checkout，也未 push 或執行出口 driver。所有量測及測試的 daemon 都由本工作樹的指定 binary 啟動，使用自己的 `/tmp/sw.*` 沙箱。
+
+本輪 N7～N10 已完成；N11～N12 的實測沒有支持可採用的配置器變更，因此產品仍保留原設定。依 N13，RSS 及編排者之後的正式低負載量測不列為本線未完成項。
+
+REMAINING:
+
+- N11：尚未取得可採用的正值配置，使執行中保留少量頁、安靜時歸還，同時維持所需匿名門檻；指定四值與兩個補測的完整數據已交付，沒有以未測組態替代成品。
+- N12：現行配置的 1／4／8 READY、capture5 匿名參考中位數仍分別高 52／68／338／514 KiB。16 KiB 命令 CPU 為同程式 unset 的 1.3116 倍；兩項 CPU 雖均低於 v052，匿名門檻尚未同時達成，不能宣告整體完成。
