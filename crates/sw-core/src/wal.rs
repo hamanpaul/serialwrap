@@ -278,6 +278,7 @@ struct WalInner {
     file_first_seq_pending: bool,
     wal_identity: Option<FileIdentity>,
     last_identity_check_ns: Option<u64>,
+    last_full_check_ns: Option<u64>,
     dirty_wal_tail: bool,
     dirty_mirror_tail: bool,
     pending_recreate: Option<PendingRecreate>,
@@ -365,6 +366,8 @@ impl SizeSnapshot {
 
 /// 以常駐檔案 handle 寫入權威 WAL 與 best-effort mirror。
 pub struct WalWriter {
+    #[cfg(feature = "test-fakes")]
+    c6_health_updates: AtomicU64,
     dir: PathBuf,
     dir_identity_known: AtomicBool,
     /// issue 444：收緊 WAL／mirror 權限失敗的 WARNING 在整個 writer（daemon）生命週期只記一次。
@@ -434,6 +437,8 @@ impl WalWriter {
 
         let writer = WalWriter {
             maintenance: Mutex::new((false, Vec::new())),
+            #[cfg(feature = "test-fakes")]
+            c6_health_updates: AtomicU64::new(0),
             dir: cfg.dir.clone(),
             dir_identity_known: AtomicBool::new(dir_identity_known),
             tighten_warned: AtomicBool::new(false),
@@ -454,6 +459,7 @@ impl WalWriter {
                 file_first_seq_pending: !first_nonempty_seen,
                 wal_identity,
                 last_identity_check_ns: None,
+                last_full_check_ns: None,
                 dirty_wal_tail: initial_wal.as_ref().is_some_and(|scan| scan.dirty_tail),
                 dirty_mirror_tail: false,
                 pending_recreate: None,
@@ -558,6 +564,8 @@ impl WalWriter {
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.refresh_health_locked(&inner);
+        let unhealthy = !self.health_snapshot.read().unwrap_or_else(|e| e.into_inner()).healthy;
+        self.notify_health(unhealthy);
     }
 
     /// 設定 WAL WARNING 輸出端；預設寫至 stderr。
@@ -626,6 +634,13 @@ impl WalWriter {
         }
 
         let now = self.clock.mono_ns();
+        // X8/X9：只有健康的板端 RX 可走兩條路徑快查；其他 append 保留原檢查時點。
+        let rx = req.dir == "RX" && req.source == "device";
+        let mut full_check = !rx || inner.pending_recreate.is_some()
+            || inner.last_full_check_ns.is_none_or(|last| now.saturating_sub(last) >= IDENTITY_CHECK_INTERVAL_NS)
+            // 非 RX 的完整健康檢查未必執行身分比對，不能延後真正的身分期限。
+            || inner.last_identity_check_ns.is_none_or(|last| now.saturating_sub(last) >= IDENTITY_CHECK_INTERVAL_NS)
+            || !self.health_snapshot.read().unwrap_or_else(|e| e.into_inner()).healthy;
         let mut rotation_failed = false;
         if inner.pending_recreate.is_none() {
             let sizes = self.observe_sizes();
@@ -637,8 +652,13 @@ impl WalWriter {
                 .into_iter()
                 .filter_map(|target| sizes.get(target))
                 .any(|size| size >= self.rotate_bytes);
-            let (recreate_reason, rotation_skip) =
-                self.check_identity_locked(&mut inner, &sizes, now, rotation_due);
+            full_check |= sizes.wal.is_none() || sizes.mirror.is_none()
+                || sizes.wal_error || sizes.mirror_error || rotation_due;
+            let (recreate_reason, rotation_skip) = if full_check {
+                self.check_identity_locked(&mut inner, &sizes, now, rotation_due || rx)
+            } else {
+                (None, HashSet::new())
+            };
             if let Some(reason) = recreate_reason {
                 self.begin_recreate_locked(&mut inner, reason);
             }
@@ -722,13 +742,23 @@ impl WalWriter {
         if wal_ok {
             inner.unhealthy_reason = None;
         }
-        self.refresh_health_locked(&inner);
+        if full_check || !wal_ok || !mirror_ok {
+            inner.last_full_check_ns = Some(now);
+            self.refresh_health_locked(&inner);
+        }
         // 寫入錯誤不會改變已序列化在 WAL 行內的 loss_flag。
         WalAppend {
             seq,
             ok: wal_ok && mirror_ok,
             loss_flag: req.loss_flag || !wal_ok,
         }
+    }
+
+    /// 受 WAL 健康狀態保護的 TX 必須同步觀察現況；不沿用 RX 延後通知的快照。
+    /// 呼叫者不得持有 fence 鎖（WAL 通知依既有鎖序取得 fence）。
+    pub(crate) fn refresh_tx_health(&self) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.refresh_health_locked(&inner);
     }
 
     pub fn current_seq(&self) -> u64 {
@@ -1789,6 +1819,22 @@ impl WalWriter {
             && dir_writable
             && !(inner.seq > 0 && !wal_file_exists)
             && inner.unhealthy_reason.is_none();
+        let deferred_delete_pending = inner.rotate_pending.iter().flatten().filter(|p| p.deferred).count() as u64;
+        {
+            let snapshot = self.health_snapshot.read().unwrap_or_else(|e| e.into_inner());
+            // X3：序號由 current_seq 原子值提供，健康內容相同時不配置路徑、不寫快照。
+            if snapshot.wal_dir_exists == wal_dir_exists && snapshot.wal_file_exists == wal_file_exists
+                && snapshot.wal_dir_writable == dir_writable && snapshot.write_failures == inner.write_failures
+                && snapshot.last_write_error == inner.last_write_error && snapshot.recreated_count == inner.recreated_count
+                && snapshot.rotate_retry == inner.rotate_retry && snapshot.rotate_deferred == inner.rotate_deferred
+                && snapshot.deferred_delete_pending == deferred_delete_pending && snapshot.healthy == healthy
+                && snapshot.unhealthy_reason == inner.unhealthy_reason
+            {
+                return;
+            }
+        }
+        #[cfg(feature = "test-fakes")]
+        self.c6_health_updates.fetch_add(1, Ordering::Relaxed);
         let snapshot = WalHealth {
             wal_dir: self.dir.to_string_lossy().into_owned(),
             wal_path: self.wal_path.to_string_lossy().into_owned(),
@@ -2246,3 +2292,113 @@ mod reference;
 
 #[cfg(test)]
 mod bounded_tests;
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod c6_health_cost {
+    use super::*;
+    use sw_pal::fakes::{clock::FakeClock, wal_fs::FakeWalFs};
+    fn append(w: &WalWriter) {
+        assert!(w.append(WalAppendReq { com: "COM0", dir: "RX", source: "device",
+            payload: b"hello", cmd_id: None, loss_flag: false, meta: None }).ok);
+    }
+    #[test]
+    fn x3_health_snapshot_changes_only_on_transition() {
+        let fs = FakeWalFs::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());
+        append(&w);
+        let before = w.c6_health_updates.load(Ordering::Relaxed);
+        append(&w);
+        assert_eq!(w.health().current_seq, 2);
+        assert_eq!(w.c6_health_updates.load(Ordering::Relaxed), before, "X3：健康狀態未變");
+    }
+    #[test]
+    fn x3_permissions_and_late_sink_keep_current_values() {
+        let fs = FakeWalFs::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());
+        append(&w); fs.set_dir_writable(Path::new("/c6"), false);
+        assert!(!w.health().wal_dir_writable, "X3：查詢仍即時查看權限");
+        assert!(w.append(WalAppendReq { com: "COM0", dir: "TX", source: "agent",
+            payload: b"hello", cmd_id: None, loss_flag: false, meta: None }).ok);
+        let sink = WalHealthFanout::new(); w.set_health_sink(sink.clone());
+        assert!(sink.current(), "X3：晚註冊者繼承目前不健康狀態");
+        fs.set_dir_writable(Path::new("/c6"), true); append(&w);
+        assert!(!sink.current()); assert!(w.health().healthy);
+    }
+    /// X8：正常 RX 只查兩條路徑；到期、缺檔當筆恢復完整檢查。
+    #[test]
+    fn x2_append_file_status_query_budget() {
+        let fs = FakeWalFs::new();
+        let clock = FakeClock::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), clock.clone());
+        append(&w); fs.take_query_counts(); append(&w);
+        let queries = fs.take_query_counts();
+        assert_eq!(queries, [2, 0, 0, 0, 0], "X8：正常 RX 只查兩個路徑");
+        clock.advance_now(std::time::Duration::from_millis(50)); append(&w);
+        let queries = fs.take_query_counts();
+        assert!(queries.iter().sum::<u64>() > 2, "X8：50 ms 到期當筆完整檢查 {queries:?}");
+        fs.external_unlink(Path::new("/c6/raw.wal.ndjson")); append(&w);
+        let queries = fs.take_query_counts();
+        assert!(queries.iter().sum::<u64>() > 2, "X8：缺檔當筆完整檢查");
+        let bytes = fs.contents(Path::new("/c6/raw.wal.ndjson")).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("WAL_RECREATED_AFTER_EXTERNAL_UNLINK"));
+    }
+    #[test]
+    fn c6_mixed_tx_does_not_postpone_rx_identity_check() {
+        let fs = FakeWalFs::new(); let clock = FakeClock::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), clock.clone());
+        append(&w);
+        clock.advance_now(std::time::Duration::from_millis(49));
+        assert!(w.append(WalAppendReq { com: "COM0", dir: "TX", source: "agent",
+            payload: b"tx", cmd_id: None, loss_flag: false, meta: None }).ok);
+        fs.external_replace(Path::new("/c6/raw.wal.ndjson"), b"");
+        clock.advance_now(std::time::Duration::from_millis(1));
+        append(&w);
+        let bytes = fs.contents(Path::new("/c6/raw.wal.ndjson")).unwrap();
+        let rows: Vec<PyValue> = String::from_utf8(bytes).unwrap().lines()
+            .map(|line| sw_proto::pyjson::loads(line).unwrap()).collect();
+        assert_eq!(rows.len(), 2, "到期 RX 必須落在新 inode，且先寫重建 META");
+        assert_eq!(rows[0].get("dir").and_then(PyValue::as_str), Some("META"));
+        assert_eq!(rows[0].get("meta").and_then(|m| m.get("event")).and_then(PyValue::as_str), Some("WAL_RECREATED_AFTER_EXTERNAL_UNLINK"));
+        assert_eq!(rows[1].get("dir").and_then(PyValue::as_str), Some("RX"));
+        assert_eq!(rows[1].get("payload_b64").and_then(PyValue::as_str), Some("aGVsbG8="));
+    }
+    #[test]
+    fn x9_non_rx_and_health_remain_immediate() {
+        let fs = FakeWalFs::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());
+        append(&w);
+        let sink = WalHealthFanout::new(); w.set_health_sink(sink.clone());
+        for dir in ["TX", "META"] {
+            fs.set_dir_writable(Path::new("/c6"), false); fs.take_query_counts();
+            assert!(w.append(WalAppendReq { com: "COM0", dir, source: "agent", payload: b"x",
+                cmd_id: None, loss_flag: false, meta: None }).ok);
+            assert!(fs.take_query_counts().iter().sum::<u64>() > 2, "X9：非 RX 每筆完整檢查");
+            assert!(sink.current(), "X9：TX/META 健康狀態即時");
+            fs.set_dir_writable(Path::new("/c6"), true); append(&w);
+            assert!(!sink.current(), "X8：不健康時即使 RX 也完整檢查");
+        }
+    }
+    #[test]
+    fn x10_rx_permission_notification_within_50ms() {
+        let fs = FakeWalFs::new(); let clock = FakeClock::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), clock.clone());
+        append(&w); let sink = WalHealthFanout::new(); w.set_health_sink(sink.clone());
+        fs.set_dir_writable(Path::new("/c6"), false);
+        append(&w);
+        assert!(!sink.current(), "X10：RX 完整檢查尚未到期");
+        assert!(!w.health().healthy, "X9：health 查詢仍即時");
+        clock.advance_now(std::time::Duration::from_millis(50)); append(&w);
+        assert!(sink.current(), "X10：最晚 50 ms 的 RX 當筆通知");
+    }
+    #[test]
+    fn x2_next_append_recreates_unlink_and_measures_queries() {
+        let fs = FakeWalFs::new();
+        let w = WalWriter::open(WalConfig { dir: "/c6".into(), rotate_bytes: u64::MAX }, fs.clone(), FakeClock::new());
+        append(&w); fs.take_query_counts(); append(&w);
+        eprintln!("C6 X2 normal queries={:?}", fs.take_query_counts());
+        fs.external_unlink(Path::new("/c6/raw.wal.ndjson")); append(&w);
+        let bytes = fs.contents(Path::new("/c6/raw.wal.ndjson")).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("WAL_RECREATED_AFTER_EXTERNAL_UNLINK"));
+        assert_eq!(w.health().recreated_count, 1);
+    }
+}

@@ -143,6 +143,8 @@ struct IoState {
 }
 
 struct IoShared {
+    written_changed: Condvar,
+    written_waiters: std::sync::atomic::AtomicUsize,
     id: u64,
     st: Mutex<IoState>,
 }
@@ -199,6 +201,8 @@ impl IoShared {
             Mode::Unbounded | Mode::FailingRead => data.len(),
         };
         st.written.extend_from_slice(&data[..n]);
+        drop(st);
+        if self.written_waiters.load(Ordering::SeqCst) > 0 { self.written_changed.notify_all(); }
         Ok(n)
     }
 }
@@ -217,6 +221,8 @@ pub struct FakeConsoleRef {
 impl FakeIo {
     fn with_mode(mode: Mode) -> FakeIo {
         let shared = Arc::new(IoShared {
+            written_changed: Condvar::new(),
+            written_waiters: std::sync::atomic::AtomicUsize::new(0),
             id: next_id(),
             st: Mutex::new(IoState {
                 mode,
@@ -282,6 +288,12 @@ impl FakeConsoleRef {
         bump();
     }
 
+    /// 切換受阻端的可寫容量，驗證 peer scan 清空後的線上輸出。
+    pub fn set_tx_capacity(&self, cap: usize) {
+        lock(&self.shared.st).mode = Mode::AcceptN(cap);
+        bump();
+    }
+
     /// hub 指派的 client_id（測試以 `set_client_id` 或 hub 的 `ConsoleConnected` 事件回填）。
     pub fn client_id(&self) -> String {
         lock(&self.shared.st)
@@ -300,6 +312,17 @@ impl FakeConsoleRef {
 
     pub fn written_len(&self) -> usize {
         lock(&self.shared.st).written.len()
+    }
+
+    /// C6：等實際輸出事件；timeout 只作失敗保護，不以輪詢或睡眠推測已回顯。
+    pub fn wait_written_len(&self, minimum: usize, timeout: Duration) -> bool {
+        let state = lock(&self.shared.st);
+        self.shared.written_waiters.fetch_add(1, Ordering::SeqCst);
+        let (state, _) = self.shared.written_changed.wait_timeout_while(
+            state, timeout, |state| state.written.len() < minimum,
+        ).unwrap_or_else(|e| e.into_inner());
+        self.shared.written_waiters.fetch_sub(1, Ordering::SeqCst);
+        state.written.len() >= minimum
     }
 
     /// console hub 尚未讀取的輸入 byte 數，供受控事件順序測試同步使用。
@@ -392,6 +415,7 @@ struct FakeGateEvents {
     next_wd: i32,
     live: HashMap<String, i32>,
     queue: Vec<HeldEvent>,
+    fail_drain: bool,
 }
 
 struct FakeGateSource(Arc<Mutex<FakeGateEvents>>);
@@ -418,7 +442,9 @@ impl HeldEventSource for FakeGateSource {
     }
 
     fn drain(&mut self, out: &mut Vec<HeldEvent>) -> Result<(), String> {
-        out.append(&mut lock(&self.0).queue);
+        let mut ev = lock(&self.0);
+        if ev.fail_drain { return Err("X15 測試事件來源故障".to_string()); }
+        out.append(&mut ev.queue);
         Ok(())
     }
 }
@@ -567,6 +593,11 @@ impl FakeConsoleFactory {
         });
     }
 
+    /// X15：讓已啟用的事件來源持續失敗，驗證 fallback 的掃描成本。
+    pub fn fail_scan_gate_source(&self) {
+        lock(&self.fake_gate().expect("先啟用事件開關").events).fail_drain = true;
+    }
+
     fn fake_gate(&self) -> Option<FakeGate> {
         lock(&self.gate).clone()
     }
@@ -673,6 +704,13 @@ impl ConsoleTransportFactory for FakeConsoleFactory {
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
         match self.fake_gate() {
             Some(gate) => gate.gate.held_with(&|| self.scan_held()),
+            None => self.scan_held(),
+        }
+    }
+
+    fn rx_held_slave_paths(&self) -> Option<HashSet<String>> {
+        match self.fake_gate() {
+            Some(gate) => gate.gate.held_for_rx(&|| self.scan_held()),
             None => self.scan_held(),
         }
     }

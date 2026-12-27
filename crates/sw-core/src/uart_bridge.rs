@@ -831,8 +831,12 @@ pub use sw_pal::traits::ConsoleIo;
 
 #[derive(Default)]
 struct RxWindow {
+    #[cfg(feature = "test-fakes")]
+    c6_scanned: usize,
     max_chars: usize,
     text: String,
+    // X4：與 text 同步維護，截斷仍依 Unicode scalar 邊界。
+    text_chars: usize,
     prompt_evidence: Option<PromptEvidence>,
     trimmed: u64,
     /// 目前 watermark epoch 在 `text` 中開始的絕對字元偏移。
@@ -993,7 +997,7 @@ impl RxWindow {
     }
 
     fn trim_to_limit(&mut self) {
-        let char_count = self.text.chars().count();
+        let char_count = self.text_chars;
         let overflow = char_count.saturating_sub(self.max_chars);
         if overflow == 0 {
             return;
@@ -1004,6 +1008,9 @@ impl RxWindow {
             .nth(overflow)
             .map_or(self.text.len(), |(index, _)| index);
         self.text.drain(..byte_index);
+        self.text_chars -= overflow;
+        #[cfg(feature = "test-fakes")]
+        { self.c6_scanned += overflow.saturating_add(1).min(char_count); }
         self.trimmed = self.trimmed.saturating_add(overflow as u64);
     }
 
@@ -1094,6 +1101,8 @@ pub(crate) struct PassiveTxStart {
 
 /// RX 視窗（絕對偏移；跨 epoch 的 watermark 以 `(epoch, rx_seq)` 表示）。
 pub struct RxShared {
+    #[cfg(feature = "test-fakes")]
+    c6_notifies: AtomicU64,
     inner: Mutex<RxWindow>,
     /// 測試決定性（二）：每次喚醒 RX 等待者前遞增（快照等待者停放的喚醒條件）。
     #[cfg(feature = "test-fakes")]
@@ -1110,7 +1119,7 @@ pub struct RxShared {
     #[cfg(feature = "test-fakes")]
     line_quiet_before_commit_event: Mutex<Option<SnapshotWaitEnterHook>>,
     actor_dispatch_gate: Arc<ActorDispatchGate>,
-    changed: Condvar,
+    changed: RxChanged,
     /// reader 的 read→WAL→watermark 區段與 capture 收尾互斥。
     reader_gate: Mutex<RxReaderGate>,
     reader_gate_changed: Condvar,
@@ -1537,6 +1546,8 @@ impl RxShared {
         actor_dispatch_gate: Arc<ActorDispatchGate>,
     ) -> Arc<RxShared> {
         let rx = Arc::new(RxShared {
+            #[cfg(feature = "test-fakes")]
+            c6_notifies: AtomicU64::new(0),
             inner: Mutex::new(RxWindow {
                 max_chars,
                 last_rx_mono: created_mono,
@@ -1553,7 +1564,7 @@ impl RxShared {
             #[cfg(feature = "test-fakes")]
             line_quiet_before_commit_event: Mutex::new(None),
             actor_dispatch_gate: actor_dispatch_gate.clone(),
-            changed: Condvar::new(),
+            changed: RxChanged::new(),
             reader_gate: Mutex::new(RxReaderGate::default()),
             reader_gate_changed: Condvar::new(),
             wakers: Mutex::new(Vec::new()),
@@ -2084,7 +2095,7 @@ impl RxShared {
         window.prompt_evidence = None;
         window.prompt_evidence_barrier_offset = window
             .trimmed
-            .saturating_add(window.text.chars().count() as u64);
+            .saturating_add(window.text_chars as u64);
         window.revision = window.revision.saturating_add(1);
         drop(window);
         drop(state);
@@ -2114,7 +2125,7 @@ impl RxShared {
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let end_offset = window
             .trimmed
-            .saturating_add(window.text.chars().count() as u64);
+            .saturating_add(window.text_chars as u64);
         window.epoch_start = end_offset;
         window.watermark.0 = epoch;
         window.prompt_evidence = None;
@@ -3044,7 +3055,7 @@ impl RxShared {
         loop {
             let snapshot_end = window
                 .trimmed
-                .saturating_add(window.text.chars().count() as u64);
+                .saturating_add(window.text_chars as u64);
             if window.total_bytes >= expected_total_bytes && snapshot_end >= expected_snapshot_end {
                 return true;
             }
@@ -3060,7 +3071,7 @@ impl RxShared {
             if timed_out.timed_out() {
                 let snapshot_end = window
                     .trimmed
-                    .saturating_add(window.text.chars().count() as u64);
+                    .saturating_add(window.text_chars as u64);
                 return window.total_bytes >= expected_total_bytes
                     && snapshot_end >= expected_snapshot_end;
             }
@@ -4229,7 +4240,11 @@ impl RxShared {
     fn wake_all(&self) {
         #[cfg(feature = "test-fakes")]
         self.settle_gen.fetch_add(1, Ordering::SeqCst);
-        self.changed.notify_all();
+        let notified = self.changed.notify_all();
+        #[cfg(feature = "test-fakes")]
+        if notified { self.c6_notifies.fetch_add(1, Ordering::Relaxed); }
+        #[cfg(not(feature = "test-fakes"))]
+        let _ = notified;
         let mut wakers = self
             .wakers
             .lock()
@@ -4470,7 +4485,7 @@ impl RxShared {
             let decoded = decode_utf8_replace_cow(window_data);
             let start_offset = window
                 .trimmed
-                .saturating_add(window.text.chars().count() as u64);
+                .saturating_add(window.text_chars as u64);
             if epoch_changed {
                 window.epoch_start = start_offset;
             }
@@ -4556,8 +4571,9 @@ impl RxShared {
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window.trimmed = window
             .trimmed
-            .saturating_add(window.text.chars().count() as u64);
+            .saturating_add(window.text_chars as u64);
         window.text.clear();
+        window.text_chars = 0;
         window.login_publications.clear();
         window.prompt_evidence = None;
         window.prompt_evidence_barrier_offset = window.trimmed;
@@ -4586,7 +4602,7 @@ impl RxShared {
         window.prompt_evidence = None;
         window.prompt_evidence_barrier_offset = window
             .trimmed
-            .saturating_add(window.text.chars().count() as u64);
+            .saturating_add(window.text_chars as u64);
         let probe_output = (before_probe_offset >= window.trimmed)
             .then(|| window.text_from(before_probe_offset).to_string());
         let Some(probe_output) = probe_output else {
@@ -4611,7 +4627,7 @@ impl RxShared {
         let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         window
             .trimmed
-            .saturating_add(window.text.chars().count() as u64)
+            .saturating_add(window.text_chars as u64)
     }
 
     pub fn text_from(&self, from: u64) -> String {
@@ -4663,7 +4679,7 @@ impl RxShared {
         let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let offset = window
             .trimmed
-            .saturating_add(window.text.chars().count() as u64);
+            .saturating_add(window.text_chars as u64);
         (offset, window.last_wal_seq)
     }
 
@@ -4712,7 +4728,7 @@ impl RxShared {
         window.prompt_evidence = None;
         window.prompt_evidence_barrier_offset = window
             .trimmed
-            .saturating_add(window.text.chars().count() as u64);
+            .saturating_add(window.text_chars as u64);
         window.revision = window.revision.saturating_add(1);
         drop(window);
         self.wake_all();
@@ -4778,7 +4794,7 @@ impl RxShared {
         let epoch = human.active_rx_epoch.unwrap_or(window.watermark.0);
         let rx_offset = window
             .trimmed
-            .saturating_add(window.text.chars().count() as u64);
+            .saturating_add(window.text_chars as u64);
         record_human_tx_locked(&mut human, rx_offset, epoch, event_mono);
         if !payload.is_empty() {
             let submit = raw_human_submit_locked(&human, None, (epoch, rx_offset));
@@ -5181,7 +5197,7 @@ impl RxShared {
         if max_chars == 0 {
             return window.text.clone();
         }
-        let skip = window.text.chars().count().saturating_sub(max_chars);
+        let skip = window.text_chars.saturating_sub(max_chars);
         let byte_index = window
             .text
             .char_indices()
@@ -6471,7 +6487,7 @@ fn proven_line_prefix_before_from(
     }
     let end = window
         .trimmed
-        .saturating_add(window.text.chars().count() as u64);
+        .saturating_add(window.text_chars as u64);
     if from > end {
         return None;
     }
@@ -6700,7 +6716,7 @@ fn command_boundary(human: &ActorDispatchGateState, window: &RxWindow) -> Comman
     let human_tx_state = human_tx_state(human, window.watermark.0);
     let rx_offset = window
         .trimmed
-        .saturating_add(window.text.chars().count() as u64);
+        .saturating_add(window.text_chars as u64);
     let line_prefix_before_from = proven_line_prefix_before_from(
         window,
         rx_offset,
@@ -6744,7 +6760,7 @@ fn human_boundary_after_submit(
     } else {
         let end_offset = window
             .trimmed
-            .saturating_add(window.text.chars().count() as u64);
+            .saturating_add(window.text_chars as u64);
         if writer_epoch == active_epoch {
             (active_epoch, end_offset)
         } else {
@@ -6912,6 +6928,7 @@ fn append_human_gate_segments_locked(
 ) -> usize {
     if human.human_lines == 0 && !human.pending_human {
         window.text.push_str(decoded);
+        window.text_chars += decoded.chars().count();
         window.trim_to_limit();
         settle_half_line_ctrl_c_locked(human, window, prompt, epoch);
         return 0;
@@ -6922,6 +6939,7 @@ fn append_human_gate_segments_locked(
         // E4：前一段已結清時，剩餘內容一次附加／修剪，與進入函式時閒置的路徑相同。
         if human.human_lines == 0 && !human.pending_human {
             window.text.push_str(remaining);
+            window.text_chars += remaining.chars().count();
             window.trim_to_limit();
             settle_half_line_ctrl_c_locked(human, window, prompt, epoch);
             break;
@@ -6931,6 +6949,7 @@ fn append_human_gate_segments_locked(
         settle_due_quiet_locked(human, window, rx_at);
         freeze_due_half_line_judgement_locked(human, window, rx_at);
         window.text.push_str(segment);
+        window.text_chars += segment.chars().count();
         window.trim_to_limit();
         settle_human_lines_locked(human, window, prompt, epoch, rx_at, published_at);
         settle_half_line_ctrl_c_locked(human, window, prompt, epoch);
@@ -6996,7 +7015,7 @@ fn scan_prompt_candidates_with_clear_echo(
     };
     let end_offset = window
         .trimmed
-        .saturating_add(window.text.chars().count() as u64);
+        .saturating_add(window.text_chars as u64);
     let start = resume
         .filter(|resume| *resume > from)
         .unwrap_or(from)
@@ -10131,6 +10150,7 @@ mod issue364_resume_scan_tests {
     fn window(trimmed: u64, text: &str) -> RxWindow {
         RxWindow {
             text: text.to_owned(),
+            text_chars: text.chars().count(),
             trimmed,
             ..RxWindow::default()
         }
@@ -11231,3 +11251,92 @@ mod issue264_half_line_tests {
 
 #[cfg(all(test, feature = "test-fakes"))]
 mod cancellable_wait_tests;
+
+#[cfg(all(test, feature = "test-fakes"))]
+mod c6_rx_cost {
+    use super::*;
+    /// X4：守住整窗掃描入口；只還原產品的 chars().count() 那行也必須紅燈。
+    #[test]
+    fn x4_trim_rejects_full_window_rescan() {
+        let source = include_str!("uart_bridge.rs");
+        let body = source.split("fn trim_to_limit(&mut self) {").nth(1).unwrap()
+            .split("fn push_rx_event").next().unwrap();
+        let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(!compact.contains("self.text.chars().count()"), "X4：截斷不得重掃整窗");
+    }
+    #[test]
+    fn x4_trim_tracks_unicode_without_rescanning_window() {
+        let rx = RxShared::new(131072, 0);
+        for n in 0..100 { rx.append("中🦀abc".as_bytes(), n, 1, n); }
+        let w = rx.inner.lock().unwrap();
+        assert_eq!(w.text.chars().count(), 500);
+        assert_eq!(w.c6_scanned, 0, "X4：不得重掃既有視窗");
+    }
+    #[test]
+    fn x4_unicode_trim_and_clear_match_character_offsets() {
+        let rx = RxShared::new(7, 0);
+        let mut all = String::new();
+        for n in 0..40 {
+            all.push_str("中🦀a"); rx.append("中🦀a".as_bytes(), n, 1, n);
+            let w = rx.inner.lock().unwrap();
+            let count = all.chars().count();
+            assert_eq!(w.text, all.chars().skip(count.saturating_sub(7)).collect::<String>());
+            assert_eq!(w.trimmed, count.saturating_sub(7) as u64);
+        }
+        rx.clear(); rx.append(b"ok", 42, 1, 42);
+        assert_eq!(rx.snapshot_len(), 122);
+    }
+    #[test]
+    fn x5_registered_waiter_is_not_lost() {
+        let pair = Arc::new((Mutex::new(false), RxChanged::new()));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let other = pair.clone();
+        let worker = std::thread::spawn(move || {
+            let (lock, changed) = &*other;
+            let mut state = lock.lock().unwrap(); ready_tx.send(()).unwrap();
+            while !*state {
+                let (next, timeout) = changed.wait_timeout(state, Duration::from_secs(30)).unwrap();
+                assert!(!timeout.timed_out(), "X5：等待者不得漏喚醒"); state = next;
+            }
+            done_tx.send(()).unwrap();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let (lock, changed) = &*pair;
+        let mut state = lock.lock().unwrap(); *state = true;
+        assert!(changed.notify_all()); drop(state);
+        done_rx.recv_timeout(Duration::from_secs(30)).unwrap(); worker.join().unwrap();
+    }
+    #[test]
+    fn x5_without_waiters_does_not_notify_condvar() {
+        let rx = RxShared::new(128, 0);
+        rx.append(b"before console open", 1, 1, 1);
+        assert_eq!(rx.c6_notifies.load(Ordering::Relaxed), 0, "X5：沒有等待者不通知");
+    }
+}
+
+/// X5：等待登記在呼叫者仍持有視窗鎖時完成，先登記再交給 condvar 原子釋鎖。
+struct RxChanged { cv: Condvar, waiters: AtomicU64 }
+impl RxChanged {
+    fn new() -> Self { Self { cv: Condvar::new(), waiters: AtomicU64::new(0) } }
+    fn notify_all(&self) -> bool {
+        if self.waiters.load(Ordering::SeqCst) == 0 { return false; }
+        self.cv.notify_all(); true
+    }
+    fn wait_timeout<'a, T>(&self, guard: MutexGuard<'a, T>, timeout: Duration)
+        -> std::sync::LockResult<(MutexGuard<'a, T>, std::sync::WaitTimeoutResult)>
+    {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let result = self.cv.wait_timeout(guard, timeout);
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+}
+
+#[cfg(feature = "test-fakes")]
+impl RxShared {
+    /// C6：視窗維護掃描量與實際 condvar 通知數；不含 prompt 比對的必要掃描。
+    pub fn c6_cost_counts(&self) -> (usize, u64) {
+        (self.inner.lock().unwrap().c6_scanned, self.c6_notifies.load(Ordering::Relaxed))
+    }
+}

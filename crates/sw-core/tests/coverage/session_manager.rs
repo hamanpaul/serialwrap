@@ -1929,9 +1929,9 @@ fn executor_console_effects_deliver_payloads_and_report_disconnected_hub() {
         let (mut exec, _) = executor(&m);
         let factory = sw_pal::fakes::console::FakeConsoleFactory::new(sw_pal::ConsoleKind::Pty);
         let mux = factory.new_mux().unwrap();
-        let (cmd, received) = crossbeam_channel::bounded(8);
         let (rx, _rx_receiver) = crossbeam_channel::bounded(8);
         let status = Arc::new(HubStatus::new());
+        let (cmd, received) = crate::human_console::hub::HubCmdSender::observed(8, status.clone());
         let critical = Arc::new(Mutex::new(HubCritical::default()));
         exec.hub = Some(Arc::new(HubHandle {
             cmd,

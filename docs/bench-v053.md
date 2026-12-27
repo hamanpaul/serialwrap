@@ -121,3 +121,36 @@ python3 -m scripts.rust.bench_v053 report /tmp/sw.bench-out.X/wal-*.json --plan-
 通知資源在從 backlog 接受下一條連線前取得；若配置失敗，保留尚未接受的連線並進入可由停止中斷的 50 ms 退避，不會因額外通知配置而丟掉已接受的請求。daemon 在 bind 前以可失敗的介面建立 acceptor 通知；失敗走既有啟動收尾，不 panic、不留下 socket 路徑。
 
 UDS 與 TCP 的回歸各自記錄真正交給 OS 的 poll 期限；移除任一 accept／read 的事件覆寫均須轉紅。退避使用正式流程共用的時鐘接點，假時鐘驗證 50 ms 絕對期限不被提早通知縮短或重設；停止案例在 pending 鎖內回報已登記等待後才發通知。量測本段 ping 時另以候選／起點 ≤1.05 判定，通用量測台的 1.1 倍門檻不足以證明本段通過；不得據此修改通用 judge。
+
+## C6 接收熱段的可重複計數
+
+`crates/sw-core/tests/c6_rx_counts.rs` 以記憶體 WAL、假時鐘及同步消費的 hub 入口，分別送入 11～60 bytes 小塊與 4096 bytes 大塊，各跑 console 寫出開／關。量測範圍為 WAL append、RX 視窗及 hub 入列；不包含 reader、actor、hub 執行緒的排程與 PAL 原生 syscall，不能當成完整 daemon 的效能證據。計數包含替身保存寫入紀錄的配置；比較時必須使用相同替身、相同輸入及相同取樣範圍。
+
+使用指定 `CARGO_TARGET_DIR`，經 `light-slot cargo test -p sw-core --features test-fakes --test c6_rx_counts -- --nocapture` 執行。輸出依序列出 size／路徑身分／目錄權限／handle 身分／unlink 的 PAL 查詢數、配置次數與請求位元組、hub 喚醒、condvar 通知及視窗截斷掃描字元數。配置次數包含 realloc；位元組是累計請求量，不是常駐記憶體。CPU ticks 與 wall time 僅供參考，負載超過 4 時不採用時序數字。
+
+設定 `C6_NATIVE_DIR` 為自己建立的暫存目錄時，同一案例改用 `NativeWalFs`；四種情境各自建立子目錄，仍不開序列埠、不連 daemon。`C6_TRACE_BEGIN`／`C6_TRACE_END` 標記界定暖身之後的熱段，供只追蹤自己啟動之測試的 syscall 工具排除建構與輸出成本。原生模式的 PAL 替身計數為零，應以 syscall trace 解讀檔案成本。console 與 UART 仍是替身；不把其記憶體操作算成原生裝置 syscall，也不把同步 hub 消費算成真實執行緒排程。
+
+Linux x86_64 可用 `scripts/rust/c6_trace_syscalls.py <c6_rx_counts 測試執行檔> --nocapture` 經 `heavy-slot` 計數；先以 cargo 的 `--no-run --message-format=json` 取得本 checkout 建出的測試入口，並把 `C6_NATIVE_DIR` 指向新的暫存目錄。計數器只 fork/exec 指定程式及追蹤其新執行緒，不接受既有 PID；標記自身不計入，子程序失敗會原樣傳回。trace 會改變時序，其 CPU／wall time 不作效能判定。`FakeClock::advance_now` 本身每塊會做一次 futex 通知，須與產品的 RX 等待者通知分開解讀。
+
+相容性防線：`c6_wal_line` 保留 test-fakes 舊組行器與 base64 編碼器，對打隨機字串、跳脫及各種尾端長度；core 的 `c6_` 測試涵蓋 Unicode 截斷、清除、健康狀態及等待者登記。`rx_observer_wiring`／`rx_reader` 的 C6 案例以每批事件送達作為完成條件，驗證 WAL、observer、capture 與 console 的位元組及順序，不合併讀取或延後發布。
+
+實作維持每次 append 對目錄、WAL 與 mirror 的現況觀察及既有身分核對頻率。兩個檔案與目錄權限可各自變動，嚴格「每筆最多兩次狀態查詢」尚待裁決，不能以快取目錄權限冒充完成。console hub 同樣保留逐批喚醒：PTY 已建立但尚未被人開啟時也會保存部分輸出，跳過 fan-out 可能改變日後開啟所見內容。
+
+### C6 完整執行緒路徑
+
+`c6_rx_pipeline_counts` 保留原 `c6_rx_counts` 的同步熱段量測，另外用 `ActorRig` 啟動正式 reader、actor、ConsoleHub 與 TX worker。UART 與 console 使用記憶體替身；`C6_NATIVE_DIR` 指定本次隔離目錄時，WAL 使用 `NativeWalFs`。四種情境仍為 11～60 bytes／4096 bytes，各自搭配 console 開／關；每塊注入後等待追蹤器確認交付完成，下一塊才注入，沒有固定 sleep。30 秒只作卡住的失敗保護。這裡的全速情境表示完整 4096-byte 讀取塊，逐塊 barrier 會限制吞吐，不能用其牆鐘時間宣稱實際 UART 吞吐。
+
+```bash
+# 建置與整段量測須使用工作線指定的 heavy-slot 與 CARGO_TARGET_DIR。
+cargo test --locked -p sw-core --features test-fakes --release --test c6_rx_pipeline_counts --no-run
+C6_NATIVE_DIR="$TMPDIR/pipeline" C6_TRACE_WORKERS=1 python3 scripts/rust/c6_trace_syscalls.py \
+  <上述命令產生的測試執行檔> --exact c6_full_rx_pipeline_counts --nocapture --test-threads=1
+```
+
+配置計數涵蓋區段內所有工作執行緒的 `alloc`、`alloc_zeroed`、`realloc` 請求，排除協調執行緒；包含替身與靜止判定的工作執行緒成本。syscall 的 `C6_SYSCALLS` 為所有受追蹤執行緒加總（包含協調端），`C6_SYSCALL_WORKERS` 另按 Linux 執行緒名稱列出 reader／actor／hub，避免把測試協調成本誤認為產品成本。futex 依操作碼拆分；`hub_wakes` 為正式 HubTap 的呼叫次數，`condvar_notifies` 為正式 RX 視窗通知次數。`trim_scanned` 只計截斷維護的掃描，不代表 regex／prompt 比對的掃描。配置與 syscall 都包含同步、替身及觀測成本，應以同一測試台比較起點／候選，不可視為原生 UART 的絕對成本。
+
+C6 收尾（X14～X17）：hub 空閒時第一塊 RX 立即喚醒；處理後開啟 50 ms 尾端合併視窗，到期沒有新 RX 就關閉，沒有 RX 不額外排定 50 ms 週期。關窗與入列共用排序鎖。快速 holder 查詢僅在處理 RX 時執行、每 50 ms 最多一次；事件開關退回時視為有人，逐塊喚醒，實際掃描仍由既有 3 秒 peer scan 負責。控制前後共用每輪 64 塊 RX 配額，未達界線的控制保留於隊首；`hub_batches` 只有當輪確實處理 RX 才增加。`console_hub` 的 `c6_x14`、`c6_x15`、`c6_x17` 與 `c6_batch` 回歸以假時鐘及交握驗證這些條件。
+
+tracer 會交付受測程式的訊號（含 SIGTRAP），明確拒絕缺段、巢狀、多段與未結束標記；Python `-O` 不會停用這些檢查。受測程式失敗時保留其退出碼，資料不能當作通過證據。
+
+X2 的查詢預算由獨立 `x2_append_file_status_query_budget` 斷言驗證；保留全部即時觀測的現況會失敗，不能用刪檔重建相容性測試通過取代成本上限。X4 另有原始碼守門；只把 `trim_to_limit` 的快取讀取還原成 `self.text.chars().count()`，該守門就必須失敗。

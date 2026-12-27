@@ -5,7 +5,7 @@
 //! `try_send` 一律 Full（D-17(1)；不會有 channel 緩衝或在途 `recv` 多收的那 1～2 筆）。佔位事件不計入 `data_events`。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use sw_core::human_console::hub::{spawn_hub, HubCmd, HubHandle, HubStatus, HubTap, StallGate};
@@ -34,12 +34,18 @@ pub struct HubHarness {
     next_pty: AtomicU64,
     gate: Mutex<Option<Arc<StallGate>>>,
     start: u64,
+    // 其他測試更新替身的全域通知世代，會使本測試的靜止觀察者戳醒 hub；期限／喚醒斷言須隔離測試台。
+    _console_scope: MutexGuard<'static, ()>,
 }
 
 impl Drop for HubHarness {
     fn drop(&mut self) {
         self.unstall();
         self.hub.shutdown();
+        if let Some(join) = self.hub.join.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let result = join.join();
+            if !std::thread::panicking() { assert!(result.is_ok(), "hub 執行緒異常結束"); }
+        }
         self.pumps_stop.store(true, Ordering::Release);
     }
 }
@@ -94,6 +100,8 @@ fn pump<T: Send + 'static>(
 
 impl HubHarness {
     fn with_kind(com: &str, kind: ConsoleKind) -> HubHarness {
+        static CONSOLE_SCOPE: Mutex<()> = Mutex::new(());
+        let console_scope = CONSOLE_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
         let fake = FakeConsoleFactory::new(kind);
         let clock = FakeClock::at(5_000_000_000, 1_000_000);
         let platform = sw_pal::fakes::platform::platform()
@@ -147,6 +155,7 @@ impl HubHarness {
             next_pty: AtomicU64::new(0),
             gate: Mutex::new(None),
             start,
+            _console_scope: console_scope,
         }
     }
 
@@ -313,6 +322,16 @@ impl HubHarness {
             std::thread::sleep(Duration::from_millis(1));
         }
         *self.gate.lock().unwrap() = Some(gate);
+    }
+    /// 安裝關窗交握；不送 HubCmd、不改 rx_immediate，也不喚醒 mux。
+    pub fn stall_before_rx_close(&self) {
+        let gate = Arc::new(StallGate::default());
+        *self.hub.status.c6_rx_wait_gate.lock().unwrap() = Some(gate.clone());
+        *self.gate.lock().unwrap() = Some(gate);
+    }
+    pub fn assert_stalled(&self) {
+        assert!(self.gate.lock().unwrap().as_ref().unwrap().entered.load(Ordering::Acquire),
+            "hub 尚未抵達關窗交握");
     }
     pub fn unstall(&self) {
         if let Some(gate) = self.gate.lock().unwrap().take() {
