@@ -1273,6 +1273,9 @@ struct Shared {
     /// 只供測試：第一個登記快照之後的單次交握。
     #[cfg(feature = "test-fakes")]
     list_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// 只供測試：`session.clear` 取得第一份快照之後、查 RELEASED 保護之前的單次交握。
+    #[cfg(feature = "test-fakes")]
+    clear_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 只供測試（test-fakes）：覆寫傳檔 RPC 等待期限，驗證 actor timeout 後仍由操作持有 admission。
     #[cfg(feature = "test-fakes")]
     file_transfer_timeout_override: Mutex<Option<Duration>>,
@@ -9496,6 +9499,8 @@ impl SessionManager {
             #[cfg(feature = "test-fakes")]
             list_snapshot_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            clear_snapshot_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             file_transfer_timeout_override: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             executor_unwind_hook: Mutex::new(None),
@@ -9978,6 +9983,11 @@ impl SessionManager {
         let Some(public) = self.shared.session_public(sid) else {
             return self.shared.request(sid, SessionRequest::Clear, timeout);
         };
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = lock(&self.shared.clear_snapshot_hook).take();
+            if let Some(hook) = hook { hook(); }
+        }
         let by_id = str_of(&public, "device_by_id").unwrap_or_default();
         if str_of(&public, "state").as_deref() == Some("FLASHING") || self.flash_critical_sid(sid) {
             // FLASHING 或 flash probe 臨界區不得 detach bridge（#69 r5；#83 RACE-2 final）；Python 鍵序 ok／error_code／selector／session。
@@ -13054,6 +13064,12 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn set_list_snapshot_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
         *lock(&self.shared.list_snapshot_hook) = Some(hook);
+    }
+
+    /// 只供測試：`session.clear` 取得第一份快照之後執行一次操作（固定「查詢途中 release 完成」的順序）。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_clear_snapshot_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        *lock(&self.shared.clear_snapshot_hook) = Some(hook);
     }
 
     /// 只供測試：經正式重物化流程改變 SID，保留同一個 actor 與 SessionIo。

@@ -13,6 +13,16 @@
 //! | 不在線 | `session.attach` | 照舊 `DEVICE_NOT_FOUND`，不開埠 |
 //! | 在線，但受另一個 session 的 RELEASED 紀錄保護 | `session.attach`、`session.recover` | 照舊拒絕，不開埠 |
 //! | 在線，但沒有任何操作 | — | 照舊停在 DETACHED，不自動接回（`docs/session-convergence.md` §8） |
+//!
+//! F2「`session.clear` 遇到 RELEASED 保護而提早返回」（Python `clear_session` 在同一把鎖內判定並取快照，
+//! `origin/main:sw_core/session_manager.py:3045`）。`released:true` 與附帶的 session 欄位必須是同一時點的事實：
+//!
+//! | 查詢開始時的 session | 查詢途中 | 預期 |
+//! |---|---|---|
+//! | READY | release 完成 | `released:true`，session 為當下的 RELEASED 與釋出者；不重新開埠 |
+//! | READY | release 完成、又 `device.attach` 接回 READY | 照一般 clear 執行，不回 `released:true` |
+//! | DETACHED，板子受另一個 session 的 RELEASED 紀錄保護 | — | 照舊 `released:true`，不開埠 |
+//! | READY（已用 `device.attach` 接上受別的紀錄保護的板子） | — | 照一般 clear 執行並接回，不回 `released:true` |
 
 #![cfg(feature = "test-fakes")]
 
@@ -22,6 +32,7 @@ use std::time::Duration;
 
 use support::*;
 use sw_core::session_core::SessionRequest;
+use sw_core::session_manager::SessionManager;
 use sw_core::state_store::{LoadedState, ReleasedRow};
 use sw_pal::fakes::serial::FakeDevice;
 use sw_pal::traits::DeviceInfo;
@@ -250,4 +261,146 @@ fn f4_manual_attach_does_not_open_board_released_by_other_session() {
         assert_eq!(dev.open_count(), 0, "{name}：受保護的板子不得開埠");
         assert_eq!(m.state_of("COM3").as_deref(), Some("RELEASED"), "{name}");
     }
+}
+
+// ───────────────────────────── F2 ─────────────────────────────
+
+fn ready_rig() -> ManagerRig {
+    let m = ManagerRig::single_target(&manager_yaml(&[SHELL]));
+    persistent_shell(&m.dev);
+    m.ready()
+}
+
+fn release(mgr: &SessionManager, sid: &str) -> PyDict {
+    let request = SessionRequest::Release {
+        source: "agent:f2".to_string(),
+        reason: PyValue::from("handoff"),
+    };
+    mgr.route(sid, request, RPC).expect("release 應回覆")
+}
+
+fn session_of(reply: &PyDict) -> PyDict {
+    match reply.get("session") {
+        Some(PyValue::Dict(session)) => session.clone(),
+        other => panic!("回應沒有 session：{other:?}"),
+    }
+}
+
+#[test]
+fn f2_clear_overtaken_by_release_returns_current_released_session() {
+    let m = ready_rig();
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    let (mgr, target) = (m.mgr.clone(), sid.clone());
+    m.mgr.set_clear_snapshot_hook_for_test(Box::new(move || {
+        assert!(is_ok(&release(&mgr, &target)));
+    }));
+    let opens = m.serial.open_attempts(A_REAL);
+    let reply = m
+        .mgr
+        .route(&sid, SessionRequest::Clear, RPC)
+        .expect("clear 應回覆");
+    assert_eq!(
+        reply.get("released"),
+        Some(&PyValue::Bool(true)),
+        "{reply:?}"
+    );
+    let session = session_of(&reply);
+    let live = m.session(COM);
+    for key in [
+        "state",
+        "released_by",
+        "released_at",
+        "released_reason",
+        "last_error",
+        "alias",
+    ] {
+        assert_eq!(
+            session.get(key),
+            live.get(key),
+            "{key}：回覆與當下不同 {reply:?}"
+        );
+    }
+    assert_eq!(
+        s_of(&session, "state").as_deref(),
+        Some("RELEASED"),
+        "{reply:?}"
+    );
+    assert_eq!(s_of(&session, "released_by").as_deref(), Some("agent:f2"));
+    m.settle("clear 之後");
+    assert_eq!(
+        m.state_of(COM).as_deref(),
+        Some("RELEASED"),
+        "clear 不解除釋出"
+    );
+    assert_eq!(m.serial.open_attempts(A_REAL), opens, "不重新開埠");
+    assert!(
+        m.load_state_now().released.contains_key(&sid),
+        "{}",
+        m.state_text()
+    );
+}
+
+#[test]
+fn f2_clear_overtaken_by_release_and_attach_clears_live_session() {
+    let m = ready_rig();
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    let (mgr, target) = (m.mgr.clone(), sid.clone());
+    m.mgr.set_clear_snapshot_hook_for_test(Box::new(move || {
+        assert!(is_ok(&release(&mgr, &target)));
+        let attach = SessionRequest::DeviceAttach { force: false };
+        assert!(is_ok(
+            &mgr.route(&target, attach, RPC).expect("attach 應回覆")
+        ));
+        wait_until("device.attach 接回 READY", || {
+            mgr.list_sessions()
+                .iter()
+                .any(|s| s_of(s, "state").as_deref() == Some("READY"))
+        });
+    }));
+    let opens = m.serial.open_attempts(A_REAL);
+    let reply = m
+        .mgr
+        .route(&sid, SessionRequest::Clear, RPC)
+        .expect("clear 應回覆");
+    assert!(is_ok(&reply), "{reply:?}");
+    assert_eq!(reply.get("released"), None, "{reply:?}");
+    wait_until("clear 之後重新開埠", || {
+        m.serial.open_attempts(A_REAL) == opens + 2
+    });
+    m.wait_state(COM, "READY");
+}
+
+#[test]
+fn f2_clear_of_session_whose_board_is_released_by_other_session() {
+    let (m, dev) = board_released_by_other_session();
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    let reply = m
+        .mgr
+        .route(&sid, SessionRequest::Clear, RPC)
+        .expect("clear 應回覆");
+    assert_eq!(
+        reply.get("released"),
+        Some(&PyValue::Bool(true)),
+        "{reply:?}"
+    );
+    assert_eq!(
+        s_of(&session_of(&reply), "state").as_deref(),
+        Some("DETACHED")
+    );
+    m.settle("clear 之後");
+    assert_eq!(dev.open_count(), 0, "受保護的板子不得開埠");
+
+    let attach = SessionRequest::DeviceAttach { force: false };
+    assert!(is_ok(
+        &m.mgr.route(&sid, attach, RPC).expect("attach 應回覆")
+    ));
+    m.wait_state(COM, "READY");
+    let reply = m
+        .mgr
+        .route(&sid, SessionRequest::Clear, RPC)
+        .expect("clear 應回覆");
+    assert!(is_ok(&reply), "{reply:?}");
+    assert_eq!(reply.get("released"), None, "COM0 正持有這塊板：{reply:?}");
+    wait_until("clear 之後重新開埠", || dev.open_count() == 2);
+    m.wait_state(COM, "READY");
 }
