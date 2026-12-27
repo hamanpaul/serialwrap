@@ -356,6 +356,14 @@ jobs:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
         run: |
+          # 先建出同版的正式 CLI 與 daemon 並另存：下一行帶 test-fakes 的建置會覆蓋 target 內的 daemon。
+          cargo build --locked -p sw-cli -p sw-daemon --bin serialwrap --bin serialwrapd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $formal = Join-Path $env:RUNNER_TEMP 'issue269-formal'
+          New-Item -ItemType Directory -Force $formal | Out-Null
+          Copy-Item target/debug/serialwrap.exe, target/debug/serialwrapd.exe $formal
+          $env:SW_TEST_SERIALWRAP = Join-Path $formal 'serialwrap.exe'
+          $env:SW_TEST_SERIALWRAPD = Join-Path $formal 'serialwrapd.exe'
           cargo test -p sw-daemon --features test-fakes --test windows_lifecycle
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: "原生 release 建置與匯入 DLL allowlist 檢查"

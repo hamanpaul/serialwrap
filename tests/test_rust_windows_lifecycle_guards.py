@@ -103,6 +103,14 @@ def test_formal_close_requires_confirmed_control_event_and_rejects_api_error():
     text = source("crates/sw-daemon/tests/windows_lifecycle.rs")
     assert "install_console_close_exit_handler()" in text
     assert "require_console_close_code(host.exited().code())" in text
+    # 正案與負案共用父案例的回傳值；父案例不得自行分流。
+    case = text.split("fn formal_console_case(", 1)[1].split("\n}\n", 1)[0]
+    assert "if close_failure { env.vars.insert" in case and case.count("close_failure") == 2
+    assert case.rstrip().endswith("closed")
+    assert "daemon.stop" not in case.split("另一個 daemon 不受影響", 1)[1]
+    workflow = source(".github/workflows/rust.yml")
+    assert workflow.index("-p sw-cli -p sw-daemon --bin serialwrap --bin serialwrapd") < workflow.index("--test windows_lifecycle")
+    assert "$env:SW_TEST_SERIALWRAP =" in workflow and "$env:SW_TEST_SERIALWRAPD =" in workflow
     assert "formal_console_close_api_error_is_rejected" in text
     support = source("crates/sw-pal/src/test_support/mod.rs")
     assert "CTRL_CLOSE_EVENT" in support and "ExitProcess" in support

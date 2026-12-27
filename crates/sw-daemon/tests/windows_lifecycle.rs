@@ -79,22 +79,32 @@ fn send_break(env: &Sandbox, node: &str, pid: u32) {
 #[test]
 fn formal_console_control_stops_and_releases_lock() {
     if console_child() { return; }
-    formal_console_case("formal_console_control_stops_and_releases_lock", false);
+    formal_console_case("formal_console_control_stops_and_releases_lock", false)
+        .expect("host 必須收到關窗事件；panic／API 失敗不得當成成功");
 }
 
 #[cfg(all(test, windows))]
 #[test]
 fn formal_console_close_api_error_is_rejected() {
     if console_child() { return; }
-    formal_console_case("formal_console_close_api_error_is_rejected", true);
+    // 與正常案例走同一個父案例；只有注入不同。父案例漏傳關窗結果時，這裡會得到 Ok 而變紅。
+    let error = formal_console_case("formal_console_close_api_error_is_rejected", true)
+        .expect_err("關窗 API 失敗不得成為關窗成功");
+    assert!(error.contains("注入關窗 API 失敗"), "{error}");
 }
 
-fn formal_console_case(node: &str, close_failure: bool) {
+/// 回傳關窗驗證的結果（失敗時附 host 的 stderr），由呼叫端判定；其餘斷言兩案相同。
+fn formal_console_case(node: &str, close_failure: bool) -> Result<(), String> {
     // 模擬同機另一個合法測試 daemon；正式 CLI 仍須在自己的 endpoint 啟動。
     let mut neighbor = Sandbox::new();
     neighbor.vars.insert("SERIALWRAP_TEST_DEVICE_ALLOWLIST".into(), "issue269-no-device".into());
     let mut other = neighbor.daemon();
-    neighbor.wait_call("另一個隔離 endpoint 已啟動", "health.ping", "{}", |v| v["ok"] == true);
+    // 以 PID 確認是自己啟動的那一個：選埠後到綁定前，埠可能被別的測試先占走。
+    let other_pid = Some(i64::from(other.child.id()));
+    wait("另一個隔離 daemon 已啟動", || {
+        assert!(matches!(other.child.try_wait(), Ok(None)), "鄰居 daemon 提早退出：{}", other.stderr());
+        neighbor.call("health.status", "{}")["pid"].as_i64() == other_pid
+    });
     let mut env = Sandbox::new();
     if close_failure { env.vars.insert("SW_269_CLOSE_FAIL".into(), "1".into()); }
     // 正式執行檔用不匹配任何裝置的 allowlist 隔離；不使用 fixture 替代正式 main。
@@ -106,7 +116,8 @@ fn formal_console_case(node: &str, close_failure: bool) {
         .unwrap_or_else(|| daemon_bin.parent().unwrap().join("serialwrap.exe"));
     fs::create_dir_all(env.path("bin")).unwrap();
     fs::copy(&daemon_bin, env.path("bin/serialwrapd.exe")).unwrap();
-    fs::copy(&cli_bin, env.path("bin/serialwrap.exe")).expect("需提供與 daemon 同版的正式 CLI");
+    fs::copy(&cli_bin, env.path("bin/serialwrap.exe")).unwrap_or_else(|e|
+        panic!("缺少同版的正式 CLI {}（{e}）：先 cargo build -p sw-cli -p sw-daemon，或以 SW_TEST_SERIALWRAP／SW_TEST_SERIALWRAPD 指定", cli_bin.display()));
     let mut running = InstalledSuccessor::new(env.endpoint.clone(), &env.path(""));
     let mut host = env.fixture(node, "formal", true);
     let pid = read_console_pid(&env.path("console-child-pid"));
@@ -114,11 +125,7 @@ fn formal_console_case(node: &str, close_failure: bool) {
     env.wait_call("正式入口已啟動", "health.ping", "{}", |v| v["ok"] == true);
     assert_eq!(env.call("health.status", "{}")["pid"].as_i64(), Some(i64::from(pid)));
     fs::write(env.path("host-stop"), b"").unwrap();
-    let closed = require_console_close_code(host.exited().code());
-    if close_failure {
-        assert!(closed.is_err(), "關窗 API 失敗不得成為關窗成功");
-        assert!(host.stderr().contains("注入關窗 API 失敗"), "{}", host.stderr());
-    } else { closed.expect("host 必須收到關窗事件；panic／API 失敗不得當成成功"); }
+    let closed = require_console_close_code(host.exited().code()).map_err(|e| format!("{e}\n{}", host.stderr()));
     assert_eq!(env.call("health.ping", "{}")["ok"], true, "啟動終端關閉後原 daemon 必須繼續服務");
     assert_eq!(env.call("health.status", "{}")["pid"].as_i64(), Some(i64::from(pid)), "不得由另一個 daemon 取代");
     running.stop();
@@ -127,9 +134,10 @@ fn formal_console_case(node: &str, close_failure: bool) {
     env.wait_call("正式入口可重新取得鎖", "health.ping", "{}", |v| v["ok"] == true);
     assert_eq!(env.call("daemon.stop", "{}")["ok"], true);
     assert_eq!(successor.exited().code(), Some(0), "{}", successor.stderr());
-    assert_eq!(neighbor.call("health.ping", "{}")["ok"], true, "另一個 endpoint 不受影響");
-    assert_eq!(neighbor.call("daemon.stop", "{}")["ok"], true);
-    assert_eq!(other.exited().code(), Some(0), "{}", other.stderr());
+    assert_eq!(neighbor.call("health.status", "{}")["pid"].as_i64(), other_pid, "另一個 daemon 不受影響");
+    // 鄰居只用來製造共存條件：以自己持有的 handle 回收，不對 endpoint 送停止命令。
+    other.kill();
+    closed
 }
 
 #[cfg(all(test, windows))]
