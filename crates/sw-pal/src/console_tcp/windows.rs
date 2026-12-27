@@ -5,7 +5,7 @@ use crate::console_mux::{MuxHandle, MuxHandleInner};
 use crate::console_pty::{ConsoleIo, ConsoleListener};
 use crate::traits::{IoWaker, PalError, PalErrorKind, PalResult, ReadOutcome};
 use std::collections::HashSet;
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::os::windows::io::{AsRawSocket, FromRawSocket, RawSocket};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use windows_sys::Win32::Networking::WinSock::{
     bind as wsa_bind, getsockopt, listen as wsa_listen, recv, send, setsockopt,
     socket as wsa_socket, WSAGetLastError, WSAStartup, AF_INET, INVALID_SOCKET, IN_ADDR, IN_ADDR_0,
     IPPROTO_TCP, POLLRDNORM, SOCKADDR, SOCKADDR_IN, SOCKET, SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET,
-    SO_REUSEADDR, WSADATA, WSAEINTR, WSAEWOULDBLOCK, WSAPOLLFD,
+    LINGER, SO_EXCLUSIVEADDRUSE, SO_LINGER, WSADATA, WSAEINTR, WSAEWOULDBLOCK, WSAPOLLFD,
 };
 
 /// 啟動 Winsock 一次；與 process lifetime 相同，呼叫後不配對 `WSACleanup`。
@@ -34,7 +34,7 @@ pub(crate) fn ensure_winsock() -> PalResult<()> {
     }
 }
 
-pub fn bind() -> PalResult<Box<dyn ConsoleListener>> {
+pub fn bind_at(port: u16) -> PalResult<Box<dyn ConsoleListener>> {
     ensure_winsock()?;
     // SAFETY: 參數是有效的 IPv4 TCP socket 組合。
     let raw = unsafe { wsa_socket(i32::from(AF_INET), SOCK_STREAM, IPPROTO_TCP) };
@@ -44,14 +44,14 @@ pub fn bind() -> PalResult<Box<dyn ConsoleListener>> {
     // SAFETY: raw 是剛建立且有效的 socket，交由 TcpListener 唯一持有並關閉。
     let listener = unsafe { TcpListener::from_raw_socket(raw as RawSocket) };
 
-    let mut reuseaddr = 1i32;
-    // SAFETY: reuseaddr 指向有效整數，長度符合 Winsock `int` 選項。
+    let mut exclusive = 1i32;
+    // SAFETY: exclusive 指向有效整數，長度符合 Winsock `int` 選項。
     if unsafe {
         setsockopt(
             raw,
             SOL_SOCKET,
-            SO_REUSEADDR,
-            (&mut reuseaddr as *mut i32).cast(),
+            SO_EXCLUSIVEADDRUSE,
+            (&mut exclusive as *mut i32).cast(),
             std::mem::size_of::<i32>() as i32,
         )
     } == SOCKET_ERROR
@@ -61,7 +61,7 @@ pub fn bind() -> PalResult<Box<dyn ConsoleListener>> {
 
     let address = SOCKADDR_IN {
         sin_family: AF_INET,
-        sin_port: 0,
+        sin_port: port.to_be(),
         sin_addr: IN_ADDR {
             S_un: IN_ADDR_0 {
                 S_addr: u32::from_ne_bytes([127, 0, 0, 1]),
@@ -122,6 +122,14 @@ impl ConsoleListener for TcpConsoleListener {
             Err(error) => return Err(map_std_io_error(error)),
         };
         stream.set_nonblocking(true).map_err(map_std_io_error)?;
+        // SC-40 P5／P6：獨占 listener 的 accepted socket 關閉時必須 reset，避免等待狀態阻擋立即重綁。
+        // 關閉 console 時可能丟棄尚未送完的輸出；正常讀寫與 UART drain 順序不變。
+        let linger = LINGER { l_onoff: 1, l_linger: 0 };
+        // SAFETY: stream 為有效 socket；linger 的型別與長度符合 Winsock SO_LINGER。
+        if unsafe { setsockopt(stream.as_raw_socket() as SOCKET, SOL_SOCKET, SO_LINGER,
+            (&linger as *const LINGER).cast(), std::mem::size_of::<LINGER>() as i32) } == SOCKET_ERROR {
+            return Err(last_wsa_error());
+        }
         // Python console 採 best-effort TCP_NODELAY；設定失敗不拒絕已接受的 client。
         let _ = stream.set_nodelay(true);
         let io = TcpConsoleIo {
@@ -206,7 +214,7 @@ impl ConsoleIo for TcpConsoleIo {
     }
 
     fn close(self: Box<Self>) {
-        let _ = self.stream.shutdown(Shutdown::Both);
+        // 由 Drop 執行 closesocket，使用 accept 時設定的零 linger；先 shutdown 會提前送出 FIN。
     }
 
     fn mux_handle(&self) -> MuxHandle {

@@ -55,10 +55,8 @@ pub enum HubCmd {
     },
     /// TcpTelnet：bridge 起來時。
     StartListener,
-    /// TcpTelnet：executor 開埠時已綁定的 listener（端點隨 `OpenedBridge` 交給 core）；取代既有 listener。
-    AdoptListener {
-        listener: Box<dyn ConsoleListener>,
-    },
+    /// SC-40：在所屬 hub 安裝 listener。
+    BindListener { bind: Box<dyn FnOnce() -> Option<Box<dyn ConsoleListener>> + Send> },
     /// bridge 停止時（ephemeral port，UIO-12.8-c）。
     StopListener,
     /// 07 D-12。
@@ -74,6 +72,9 @@ pub enum HubCmd {
     /// 測試用：hub 在下一輪頂端（取 `input_epoch` 快照之後、`mux.wait` 之前）停住直到 gate 釋放。
     #[cfg(feature = "test-fakes")]
     TestStall(Arc<StallGate>),
+    /// 測試用：本輪已查 critical、尚未讀 RX 時停住。
+    #[cfg(feature = "test-fakes")]
+    TestBeforeRx(Arc<StallGate>),
 }
 
 /// 測試用：`HubCmd::TestStall` 的閘門。
@@ -240,6 +241,8 @@ pub struct HubHandle {
     pub input_epoch: Arc<AtomicU64>,
     /// hub thread（`shutdown` 後可 join）。
     pub join: Mutex<Option<JoinHandle<()>>>,
+    /// P12：hub 關閉全部資源並離開後，送端卸除；可供多個等待者觀察。
+    pub closed: Receiver<()>,
 }
 
 impl HubHandle {
@@ -379,11 +382,25 @@ pub fn spawn_hub_with(
     clock: Arc<dyn Clock>,
     input_epoch: Arc<AtomicU64>,
 ) -> sw_pal::traits::PalResult<HubHandle> {
+    spawn_hub_with_generation(com, factory, control, data, clock, input_epoch, 0)
+}
+
+/// 新 hub 沿用 actor 的既有 close-all 計數，僅用於拒絕在途的舊連線登記事件；RX 通道完全獨立。
+pub(crate) fn spawn_hub_with_generation(
+    com: String,
+    factory: Arc<dyn ConsoleTransportFactory>,
+    control: ControlSender,
+    data: DataSender,
+    clock: Arc<dyn Clock>,
+    input_epoch: Arc<AtomicU64>,
+    close_generation: u64,
+) -> sw_pal::traits::PalResult<HubHandle> {
     let mux = factory.new_mux()?;
     let waker = mux.waker();
+    let (closed_tx, closed) = bounded::<()>(0);
     let (cmd_tx, cmd_rx) = bounded::<HubCmd>(CONSOLE_HUB_CTRL_QUEUE);
     let (rx_tx, rx_rx) = bounded::<Arc<[u8]>>(CONSOLE_HUB_RX_QUEUE);
-    let critical = Arc::new(Mutex::new(HubCritical::default()));
+    let critical = Arc::new(Mutex::new(HubCritical { close_generation, ..HubCritical::default() }));
     let status = Arc::new(HubStatus::new());
     let _ = status.com.set(com.clone());
     let now = clock.mono_ns();
@@ -410,12 +427,14 @@ pub fn spawn_hub_with(
         pending_full_warned: false,
         next_scan: now.saturating_add(secs_ns(HUMAN_PEER_GRACE_S)),
         stream_lifetime: 1 << 40,
-        close_gen: 0,
+        close_gen: close_generation,
         keep_unadopted: HashMap::new(),
         id_seq: 0,
         id_hash: RandomState::new(),
         #[cfg(feature = "test-fakes")]
         stall_next: None,
+        #[cfg(feature = "test-fakes")]
+        stall_before_rx: None,
         #[cfg(feature = "test-fakes")]
         settle_waker: Arc::clone(&waker),
     };
@@ -430,9 +449,10 @@ pub fn spawn_hub_with(
         .spawn(move || {
             #[cfg(feature = "test-fakes")]
             let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
-            hub.run()
+            hub.run();
+            drop(closed_tx);
         })
-        .expect("建立 ConsoleHub thread");
+        .map_err(|error| sw_pal::traits::PalError::plain(sw_pal::traits::PalErrorKind::Io, &format!("建立 ConsoleHub thread：{error}")))?;
     Ok(HubHandle {
         cmd: cmd_tx,
         rx: rx_tx,
@@ -441,6 +461,7 @@ pub fn spawn_hub_with(
         status,
         input_epoch,
         join: Mutex::new(Some(join)),
+        closed,
     })
 }
 
@@ -502,6 +523,8 @@ struct Hub {
     id_hash: RandomState,
     #[cfg(feature = "test-fakes")]
     stall_next: Option<Arc<StallGate>>,
+    #[cfg(feature = "test-fakes")]
+    stall_before_rx: Option<Arc<StallGate>>,
     /// 測試決定性（二）：觀察者「戳」停放中的 hub（假時鐘已越過 peer scan 期限時）。
     #[cfg(feature = "test-fakes")]
     settle_waker: Arc<dyn IoWaker>,
@@ -598,6 +621,17 @@ impl Hub {
                     Err(_) => break,
                 }
             }
+            #[cfg(feature = "test-fakes")]
+            if let Some(gate) = self.stall_before_rx.take() {
+                gate.entered.store(true, Ordering::Release);
+                let watched = gate.clone();
+                let _settle = sw_pal::fakes::settle::park(
+                    sw_pal::fakes::settle::ParkSpec::new("hub 已查 critical、未取 RX").stall()
+                        .pending(move || watched.released.try_lock().map_or(true, |v| *v)),
+                );
+                let mut released = gate.released.lock().unwrap();
+                while !*released { released = gate.cond.wait(released).unwrap(); }
+            }
             for _ in 0..CONSOLE_HUB_LOOP_QUOTA {
                 match self.rx_rx.try_recv() {
                     Ok(chunk) => self.fanout(&chunk),
@@ -617,7 +651,7 @@ impl Hub {
             self.publish();
             self.status.loops.fetch_add(1, Ordering::AcqRel);
         }
-        self.close_everything();
+        self.close_everything(false);
         if let Some(id) = self.listener.take() {
             let _ = self.mux.remove(id);
         }
@@ -684,7 +718,7 @@ impl Hub {
                 Some(keep) => self.close_everything_except(keep, taken.close_generation),
                 None => {
                     self.keep_unadopted.clear();
-                    self.close_everything();
+                    self.close_everything(false);
                 }
             }
         }
@@ -758,10 +792,10 @@ impl Hub {
         dropped
     }
 
-    fn close_everything(&mut self) {
+    fn close_everything(&mut self, notify: bool) {
         let ids: Vec<MuxId> = self.clients.keys().copied().collect();
         for id in ids {
-            self.remove_client(id, false);
+            self.remove_client(id, notify);
         }
     }
 
@@ -908,12 +942,8 @@ impl Hub {
                 );
             }
             HubCmd::StartListener => self.start_listener(),
-            HubCmd::AdoptListener { listener } => {
-                if let Some(id) = self.listener.take() {
-                    let _ = self.mux.remove(id);
-                }
-                self.parked_listener = None;
-                self.install_listener(listener);
+            HubCmd::BindListener { bind } => {
+                if let Some(listener) = bind() { self.install_listener(listener); }
             }
             HubCmd::StopListener => {
                 if let Some(id) = self.listener.take() {
@@ -921,6 +951,7 @@ impl Hub {
                 }
                 self.parked_listener = None;
                 self.status.listener_up.store(false, Ordering::Release);
+                *self.status.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             HubCmd::OpenCom0com { port, .. }
                 if self
@@ -1006,6 +1037,8 @@ impl Hub {
             }
             #[cfg(feature = "test-fakes")]
             HubCmd::TestStall(gate) => self.stall_next = Some(gate),
+            #[cfg(feature = "test-fakes")]
+            HubCmd::TestBeforeRx(gate) => self.stall_before_rx = Some(gate),
         }
     }
 

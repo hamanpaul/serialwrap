@@ -305,7 +305,7 @@ fn probe_label(item: &MailboxItem) -> Option<&'static str> {
 fn probe_pause_label(item: &MailboxItem) -> Option<&'static str> {
     match item {
         MailboxItem::Control(ControlEvent::Request {
-            req: SessionRequest::Bind { .. } | SessionRequest::BindWithAck { .. },
+            req: SessionRequest::Bind { .. } | SessionRequest::BindWithAck { .. } | SessionRequest::BindWithConsoleAck { .. },
             ..
         }) => Some("Bind"),
         MailboxItem::Control(ControlEvent::LoginFinished { .. }) => Some("LoginFinished"),
