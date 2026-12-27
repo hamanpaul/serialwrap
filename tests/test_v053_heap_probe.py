@@ -5,6 +5,8 @@ import sys
 
 import pytest
 
+from wait_limits import EVENT_WAIT_S, GATE_HOLD_S, join_or_fail
+
 pytestmark = [pytest.mark.posix_only, pytest.mark.process_rpc]
 
 
@@ -128,10 +130,10 @@ def test_sampler_main_waits_for_publication_before_stopping(monkeypatch, tmp_pat
         paths.append(path)
         if len(paths) == 1:
             entered.set()
-            assert release.wait(5), "測試未放行成品發布"
+            assert release.wait(GATE_HOLD_S), "測試未放行成品發布"
         else:
             path.write_text("complete")
-        real_wait(path, timeout=1)
+        real_wait(path, timeout=EVENT_WAIT_S)
 
     monkeypatch.setattr(profile, "wait_dump", wait)
     errors = []
@@ -145,7 +147,7 @@ def test_sampler_main_waits_for_publication_before_stopping(monkeypatch, tmp_pat
     worker = threading.Thread(target=run)
     worker.start()
     try:
-        assert entered.wait(3), "正式取樣流程必須等待成品"
+        assert entered.wait(EVENT_WAIT_S), "正式取樣流程必須等待成品"
         assert signaled == [True]
         assert stopped == [(None, False)], "插樁 daemon 在成品發布前不可停止"
         # 替身的 kill 已返回；成品只能由測試在屏障後發布。
@@ -154,8 +156,7 @@ def test_sampler_main_waits_for_publication_before_stopping(monkeypatch, tmp_pat
         paths[0].write_text("complete")
     finally:
         release.set()
-        worker.join(5)
-    assert not worker.is_alive()
+        join_or_fail(worker)
     assert not errors, errors
     assert len(stopped) == len(closed) == 8
     assert all(published for dump, published in stopped if dump)
