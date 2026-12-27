@@ -25,6 +25,7 @@ import com0com_digest  # noqa: E402
 import extract_com0com  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_manifest_fakes import linux_manifest, windows_manifest  # noqa: E402
 from release_symbol_fakes import write_linux_pair, write_windows_pair  # noqa: E402
 
 pytestmark = [pytest.mark.posix_only]
@@ -46,46 +47,19 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
     # v053 S3：版本根的執行檔是剝除後的假 ELF／PE，符號檔與 SYMBOLS.json 另放在 bundle 旁。
     if platform == "linux":
         write_linux_pair(version_root, root / f"{name}-debug", ("serialwrap", "serialwrapd", "serialwrap-share-client"), version)
+        manifest = linux_manifest(version_root, version=version, revision=revision)
     else:
         write_windows_pair(
             version_root, root / f"{name}-debug",
             ("serialwrap.exe", "serialwrapd.exe", "serialwrap-share.exe", "sw-com0com-helper.exe"), version,
         )
-    share_helper = "bin/serialwrap-share-client" if platform == "linux" else "bin/serialwrap-share.exe"
-    share: dict = {"helper": {"path": share_helper, "sha256": release_assets.sha256_file(version_root / share_helper)}}
-    if platform == "windows":
-        share["provider"] = json.loads((ROOT / "tools" / "share" / "provider.json").read_text(encoding="utf-8"))
-    manifest = {
-        "bundle_version": version,
-        "stage": stage,
-        "git_revision": revision,
-        "components": {
-            "cli": {"implementation": "rust", "version": version},
-            "daemon": {"implementation": "rust", "version": version},
-            "share": share,
-        },
-    }
-    if platform == "windows":
         component_dir = version_root / "optional" / "com0com"
         shutil.copytree(COM0COM_FIXTURE, component_dir)
         for payload_name in extract_com0com.REQUIRED_FILES:
             (component_dir / payload_name).write_bytes(f"fixture-payload:{payload_name}".encode("ascii"))
-        helper = version_root / "bin" / "sw-com0com-helper.exe"
-        manifest["components"]["com0com"] = {
-            "optional": True,
-            "default_selected": False,
-            "requires_elevation": True,
-            "experimental": True,
-            "version": "3.0.0.0",
-            "path": "optional/com0com/",
-            "sha256": com0com_digest.com0com_component_sha256(version_root),
-            "license": "GPL-2.0",
-            "license_file": "optional/com0com/LICENSE-GPLv2.txt",
-            "source_offer_file": "optional/com0com/SOURCE.md",
-            "provenance_file": "optional/com0com/PROVENANCE.json",
-            "helper": {"path": "bin/sw-com0com-helper.exe", "sha256": hashlib.sha256(helper.read_bytes()).hexdigest()},
-            "default_pair": ["COM20", "COM21"],
-        }
+        manifest = windows_manifest(version_root, version=version, revision=revision, com0com=True)
+    # 測拒收時才會與正式產生的值不同。
+    manifest["stage"] = stage
     (version_root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     root_bin = root / name / "bin"
     root_bin.mkdir()
@@ -399,6 +373,19 @@ def _formal(tmp_path: Path, rc_assets: Path) -> Path:
         release_tag=f"v{VERSION}", assets_dir=rc_assets, guide=guide, out_dir=out,
     )
     return out
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_fixture_bundles_carry_the_manifest_the_builder_writes(tmp_path: Path, platform: str) -> None:
+    """假安裝包的 manifest 必須是正式建包會寫出、schema 接受的內容；多出欄位會掩蓋發布時才出現的失敗（issue 414）。"""
+    jsonschema = pytest.importorskip("jsonschema")
+    bundle = _bundle(tmp_path, platform)
+    manifest = json.loads((bundle / "versions" / VERSION / "release-manifest.json").read_text(encoding="utf-8"))
+    schema = json.loads((ROOT / "contracts" / "release_manifest.schema.json").read_text(encoding="utf-8"))
+    validator = jsonschema.validators.validator_for(schema)(schema)
+    assert [error.message for error in validator.iter_errors(manifest)] == []
+    assert ("provider" in manifest["components"]["share"]) == (platform == "windows")
 
 
 @pytest.mark.memory_only

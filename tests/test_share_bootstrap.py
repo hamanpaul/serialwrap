@@ -19,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -29,6 +30,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts" / "rust"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_manifest_fakes import windows_manifest  # noqa: E402
 
 VERSION = "9.8.7"
 TAG = f"v{VERSION}-rc.2"
@@ -104,19 +107,31 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _program(program: bytes, name: str) -> bytes:
+    return program + f"\n# {name}\n".encode()
+
+
+def _manifest(program: bytes, provider: bytes) -> dict[str, Any]:
+    """正式建包程式對這三支執行檔寫出的 manifest；釘住的隧道程式換成假檔案，其餘欄位照舊。"""
+    with tempfile.TemporaryDirectory() as temp:
+        version_dir, source = Path(temp) / "bundle", Path(temp) / "source"
+        (version_dir / "bin").mkdir(parents=True)
+        (source / "tools" / "share").mkdir(parents=True)
+        for name in PROGRAMS:
+            (version_dir / "bin" / name).write_bytes(_program(program, name))
+        pinned = json.dumps({**PINNED, "sha256": _sha(provider)})
+        (source / "tools" / "share" / "provider.json").write_text(pinned, encoding="utf-8")
+        return windows_manifest(version_dir, version=VERSION, revision="a" * 40, source=source)
+
+
 def _bundle(program: bytes, provider: bytes, *, manifest: dict[str, Any] | None = None) -> bytes:
-    """最小的 Windows 安裝包：分享需要的三支執行檔與 manifest 的 components.share。"""
+    """最小的 Windows 安裝包：分享需要的三支執行檔與正式產生的 manifest。"""
     top = f"serialwrap-{VERSION}-windows-x86_64/versions/{VERSION}"
-    if manifest is None:
-        manifest = {"bundle_version": VERSION, "components": {"share": {
-            "helper": {"path": "bin/serialwrap-share.exe", "sha256": _sha(program + b"\n# serialwrap-share.exe\n")},
-            "provider": {**PINNED, "sha256": _sha(provider)},
-        }}}
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zipped:
-        zipped.writestr(f"{top}/release-manifest.json", json.dumps(manifest))
+        zipped.writestr(f"{top}/release-manifest.json", json.dumps(manifest or _manifest(program, provider)))
         for name in PROGRAMS:
-            zipped.writestr(f"{top}/bin/{name}", program + f"\n# {name}\n".encode())
+            zipped.writestr(f"{top}/bin/{name}", _program(program, name))
     return out.getvalue()
 
 
@@ -285,20 +300,35 @@ def test_command_is_one_line_with_the_digest_of_the_script_it_runs() -> None:
 
 @pytest.mark.core_portable
 @pytest.mark.memory_only
+def test_renderer_accepts_the_share_record_written_by_the_builder() -> None:
+    """正式建包程式刻意不把下載檔名寫進 manifest；檔名由固定位址得知（V053-1e4bead-1）。"""
+    manifest = _manifest(b"program", b"provider")
+    assert set(manifest["components"]["share"]["provider"]) == {"name", "version", "url", "sha256", "license"}
+    text = _module().render(_bundle(b"program", b"provider", manifest=manifest), tag=TAG).decode("utf-8-sig")
+    [tunnel] = re.findall(r"(?m)^\$Tunnel = @\{ Name = '([^']*)'; Url = '([^']*)'; Sha256 = '([^']*)' \}$", text)
+    assert tunnel == (PINNED["file"], PINNED["url"], _sha(b"provider"))
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
 def test_renderer_refuses_a_bundle_whose_share_record_is_incomplete_or_wrong() -> None:
-    good = {"helper": {"path": "bin/serialwrap-share.exe", "sha256": _sha(b"program\n# serialwrap-share.exe\n")}, "provider": PINNED}
+    manifest = _manifest(b"program", b"provider")
+    good = manifest["components"]["share"]
+    release = PINNED["url"].rsplit("/", 1)[0]
     broken: list[dict[str, Any]] = [
         {},
         {"share": {"helper": good["helper"]}},
         {"share": {**good, "helper": {**good["helper"], "sha256": "0" * 64}}},
-        {"share": {**good, "provider": {**PINNED, "url": "http://example.invalid/cloudflared.exe"}}},
-        {"share": {**good, "provider": {**PINNED, "sha256": "not-a-digest"}}},
-        {"share": {**good, "provider": {**PINNED, "file": "x'; calc; '.exe"}}},
+        {"share": {**good, "provider": {**good["provider"], "url": "http://example.invalid/cloudflared.exe"}}},
+        {"share": {**good, "provider": {**good["provider"], "sha256": "not-a-digest"}}},
+        # 位址本身含引號，以及位址合格但最後一段不能當檔名。
+        *({"share": {**good, "provider": {**good["provider"], "url": f"{release}/{name}"}}}
+          for name in ("x'; calc; '.exe", "", "..", ".hidden", "-x.exe")),
     ]
-    _module().render(_bundle(b"program", b"", manifest={"bundle_version": VERSION, "components": {"share": good}}), tag=TAG)
+    _module().render(_bundle(b"program", b"provider", manifest=manifest), tag=TAG)
     for components in broken:
-        with pytest.raises(ValueError):
-            _module().render(_bundle(b"program", b"", manifest={"bundle_version": VERSION, "components": components}), tag=TAG)
+        with pytest.raises(ValueError, match="URL|NAME|SHA256|https|helper"):
+            _module().render(_bundle(b"program", b"provider", manifest={**manifest, "components": components}), tag=TAG)
     for tag in ("v1.2.3", "main", f"{TAG}'"):
         with pytest.raises(ValueError):
             _module().render(_bundle(b"program", b"provider"), tag=tag)

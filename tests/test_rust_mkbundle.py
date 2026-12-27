@@ -733,6 +733,31 @@ def test_windows_stage2_manifest_records_com0com_and_sums_files(tmp_path: Path) 
     assert accepted.returncode == 0, accepted.stderr
 
 
+def test_windows_bundle_from_the_builder_yields_the_share_script_for_every_release_route(tmp_path: Path) -> None:
+    """issue 414：正式的 manifest → validate → zip 輸出，直接交給發布用的 share-script；全程沒有手寫的 manifest。"""
+    root = tmp_path / f"serialwrap-{VERSION}-windows-x86_64"
+    _make_windows_stage2_validator_fixture(root, b"rust-daemon-fixture", b"rust-cli-fixture", with_com0com=True)
+    accepted = _validate_windows_stage2_bundle(root, require_com0com=True)
+    assert accepted.returncode == 0, accepted.stderr
+    zip_path = tmp_path / f"{root.name}.zip"
+    zipped = _run_windows_bundle_helper("zip", "--bundle-root", str(root), "--output", str(zip_path))
+    assert zipped.returncode == 0, zipped.stderr
+    provider = _manifest(root)["components"]["share"]["provider"]
+    for tag in (f"v{VERSION}-rc.1", f"v{VERSION}"):
+        out = tmp_path / f"{tag}.ps1"
+        result = subprocess.run(
+            [sys.executable, str(REPO / "scripts/rust/release_assets.py"), "share-script",
+             "--tag", tag, "--bundle", str(zip_path), "--out", str(out)],
+            cwd=REPO, capture_output=True, text=True, timeout=120, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        script = out.read_text(encoding="utf-8-sig")
+        assert f"/releases/download/{tag}/{zip_path.name}" in script
+        for pinned in (_sha256(zip_path), provider["url"], provider["sha256"], provider["url"].rsplit("/", 1)[1]):
+            assert f"'{pinned}'" in script
+        assert _sha256(out) in result.stdout.lower(), "Release 頁面的一行命令要釘住剛產生的腳本"
+
+
 def test_windows_com0com_manifest_digest_loads_in_python_isolated_mode(tmp_path: Path) -> None:
     root = tmp_path / "windows-stage2-isolated-com0com"
     _make_windows_stage2_validator_fixture(
