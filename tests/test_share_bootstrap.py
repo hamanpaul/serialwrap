@@ -58,6 +58,11 @@ if sys.argv[1:3] == ["share", "stop"]:
     journal.unlink(missing_ok=True)
 elif mode == "pending":
     journal.write_text("{}")
+elif mode == "running":
+    journal.write_text("{}")
+    print("ready", flush=True)
+    while journal.exists():
+        time.sleep(0.05)
 elif mode == "interrupt":
     def stop(*_):
         time.sleep(1.0)
@@ -491,6 +496,29 @@ def test_own_programs_still_in_use_are_waited_for_before_cleanup(scene: Scene) -
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate(timeout=10)
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_second_window_returns_at_once_and_stop_ends_both(scene: Scene) -> None:
+    """分享進行中：另一個視窗再執行一次不會空等，也不動執行中的檔案；`-Stop` 重用同一份，最後由原視窗清掉。"""
+    first = subprocess.Popen(scene.argv("COM5"), env=scene.env({"SW_FAKE_MODE": "running"}), cwd=scene.cwd,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        assert first.stdout is not None and first.stdout.readline() == b"ready\n"
+        [bundle] = [p for p in scene.work().iterdir() if p.is_dir()]
+        begun = time.monotonic()
+        assert scene.run("COM5").returncode == 0
+        assert time.monotonic() - begun < 10, "不得等待原視窗結束"
+        assert first.poll() is None and sorted(p.name for p in bundle.iterdir()) == sorted([*PROGRAMS, "cloudflared.exe"])
+        assert scene.run("-Stop", "--discard-log").returncode == 0
+        first.communicate(timeout=60)
+        assert [call["dir"] for call in scene.calls()] == [str(bundle)] * 3
+        assert scene.mirror.hits.count(ZIP_NAME) == 1 and scene.left() == [scene.work().name]
+    finally:
+        if first.poll() is None:
+            os.killpg(first.pid, signal.SIGKILL)
+            first.communicate(timeout=10)
 
 
 @pytest.mark.posix_only
