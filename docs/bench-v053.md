@@ -49,10 +49,17 @@ python3 scripts/rust/bench_v053/run.py <子命令> ...
 不回傳該筆毫秒數。worker 異常退出、收尾失敗或殘留行程也會清除該次數值。
 
 - 查詢：ping 必須有 `pong`；session 的筆數、COM 與初始裝置集合必須相符；status 必須是本次 daemon 的 PID、執行狀態與 session 數。
-- 命令：只接受無錯誤且完整的 `done`，輪詢有總期限；echo 與固定長度 cat 必須包含預期輸出，截斷不算完成。capture 逐頁讀完，拒絕錯誤、遺失與不明終態。
+- 命令：只接受無錯誤的 `done`，輪詢有總期限；echo 與短 cat 必須包含完整預期輸出。大輸出另以送端完成紀錄及全量 WAL 證明傳輸完成，stdout 依 Python 基線的 131,072 字元視窗核對尾段，並依 BC-22 裁掉已知字面 prompt（含同行尾綴）；必要 post-TX RX 被視窗裁掉時必須回 `partial=true`，不能把契約允許的視窗裁切當成傳輸失敗。capture 逐頁讀完，依基線逐塊 `clean_text`、略過空塊後重播保留與正常淘汰；錯誤內容、游標或不明終態均拒收。
 - RX／混合負載：核對假板實送量與 WAL 實收量；boot-quiet 必須實際觀測到靜默窗。混合負載另外核對每個命令時槽與 console 收到的完整內容。
 - WAL：依沙箱原始 WAL 核對查詢的序號、筆數與 payload；文字查詢依 Python 基線的文字正規化規則比對。空回應不能充當完成證據。
 - 隔離：HOME、TMPDIR、XDG 與 SERIALWRAP 路徑不可缺漏，解析 `..` 與 symlink 後仍須留在沙箱；建立目錄前先檢查。PATH 第一段必須是沙箱替身，只允許沙箱與標準系統目錄；systemctl、loginctl、sudo、journalctl 都是假指令。
+
+大輸出與 capture 的固定 1／2／4／10 MB 負載使用獨立核對後釘住的 SHA-256，摘要涵蓋命令回顯、全部負載與字面 prompt。
+固定列為 `[12345.678901] wlan0: STA aa:bb:cc:dd:ee:ff IEEE 802.11: associated (aid 1)` 加 CRLF，
+每 65,536 bytes 重新從列首填充，末塊裁至指定 bytes；摘要不在量測時呼叫假板產生器推導。
+因此即使送端、WAL 與 capture 同時出現等長錯誤內容，也無法取樣。未登記摘要的負載一律拒收。
+capture 的 `from_seq` 必須晚於送出前水位，且分別不晚於命令 TX 與第一筆 RX；UART 已寫入後，RX 可以先於 TX 確認紀錄落入 WAL。
+`last_seq` 必須等於最後一筆實際納入的非空 RX 序號。完整設定要求五個互異 capture ID，記憶體取樣前仍須逐一按原 ID 重新讀完五份成果。
 
 `mgmt` 必須同時指定 `--base-bundle`、`--cand-bundle`，接受完整版本目錄或含 `versions/` 的發行根目錄。
 工具先核對 manifest、SHA256SUMS、runtime／Python 樹／資產摘要及兩個執行檔的身分，再複製到沙箱內執行；

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import re
 import threading
 from types import SimpleNamespace
 
@@ -158,6 +159,21 @@ def test_capture_start_is_after_watermark_and_at_or_before_command_tx(start, val
             verify.capture(pages, rows, 'x', before_seq=90)
 
 
+@pytest.mark.process_rpc
+def test_capture_accepts_rx_logged_before_confirmed_tx():
+    # UART 已送出，但 reader 可在 writer 追加確認 TX WAL 前先記錄 RX。
+    rows = [*rx_rows(b'A', offset=99),
+            {'seq': 101, 'dir': 'TX', 'com': 'COM0', 'cmd_id': 'x'}]
+    pages = capture_baseline(rows, from_seq=100)
+    verify.capture(pages, rows, 'x', before_seq=99)
+    for start, end in ((99, 100), (101, 100), (100, 101)):
+        bad = copy.deepcopy(pages)
+        for page in bad:
+            page.update(from_seq=start, last_seq=end)
+        with pytest.raises(RuntimeError):
+            verify.capture(bad, rows, 'x', before_seq=99)
+
+
 @pytest.mark.parametrize('n', [1_000_000, 4_000_000])
 @pytest.mark.process_rpc
 def test_big_output_uses_baseline_window_after_full_sender_and_wal(tmp_path, monkeypatch, n):
@@ -167,8 +183,11 @@ def test_big_output_uses_baseline_window_after_full_sender_and_wal(tmp_path, mon
     bridge = UARTBridge('COM0', 'unused', SimpleNamespace(), None)
     bridge._append_rx_text(data)
     manager = object.__new__(SessionManager)
-    stdout = manager._extract_command_stdout(bridge.rx_text_from(0), f'cat {n}', r'(?m)^root@prplOS:.*# ')
+    # BC-22：必要 post-TX RX 遭修剪須 partial；已知字面 prompt 即使同行也裁掉。
+    stdout = manager._extract_command_stdout(bridge.rx_text_from(0), f'cat {n}', re.escape(rig.PROMPT.decode()) + r'$')
     assert 0 < len(stdout) < 131072
+    assert rig.PROMPT.decode() not in stdout
+    assert bridge._rx_trimmed > 0
     ctx = scenarios.Ctx('rx_full', 'base', tmp_path, tmp_path, {},
                         {'rx_full_mb': 1, 'rx_bigout_mb': n/1e6})
     boards = SimpleNamespace(boards=[SimpleNamespace(sent_total=0, log=[])])
@@ -186,11 +205,11 @@ def test_big_output_uses_baseline_window_after_full_sender_and_wal(tmp_path, mon
         b.boards[0].log.append((f'cat {n}', 0, 1))
         return 2.0
     monkeypatch.setattr(scenarios, '_rx_cpu_per_mb', measure)
-    result = {'status': 'done', 'partial': False, 'stdout': stdout}
+    result = {'status': 'done', 'partial': True, 'stdout': stdout}
     monkeypatch.setattr(scenarios, 'run_cmd', lambda *_, **__: result)
     assert scenarios.rx_full(ctx)['guard.cmd_bigout_cpu_ms_per_mb'] == 2.0
     # 全量 WAL 和視窗尾段缺一不可。
-    for corrupt in ('stdout', 'wal', 'sender'):
+    for corrupt in ('stdout', 'wal', 'sender', 'partial', 'prompt'):
         stored.clear()
         def broken_measure(*args, **kwargs):
             value = measure(*args, **kwargs)
@@ -201,7 +220,9 @@ def test_big_output_uses_baseline_window_after_full_sender_and_wal(tmp_path, mon
                     boards.boards[0].sent_total -= 1
             return value
         monkeypatch.setattr(scenarios, '_rx_cpu_per_mb', broken_measure)
-        result['stdout'] = stdout[:-1] if corrupt == 'stdout' else stdout
+        result['stdout'] = (stdout[:-1] if corrupt == 'stdout' else
+                            stdout + rig.PROMPT.decode() if corrupt == 'prompt' else stdout)
+        result['partial'] = corrupt != 'partial'
         with pytest.raises(RuntimeError):
             scenarios.rx_full(ctx)
 
@@ -240,10 +261,16 @@ def test_namespace_script_requires_private_devpts():
     assert 'set -e' in runner.NS_SCRIPT
 
 
-@pytest.mark.parametrize('fault', [None, 'duplicate', 'evicted', 'early_start', 'late_end'])
+@pytest.mark.parametrize('fault', [None, 'duplicate', 'evicted', 'early_start', 'late_end', 'payload'])
 @pytest.mark.process_rpc
 def test_capture_scenario_finishes_full_work_before_memory_sample(tmp_path, monkeypatch, fault):
     n = 10_000_000
+    if fault == 'payload':
+        original = rig.Boards._refill
+        def wrong_refill(self, board):
+            original(self, board)
+            board.out[:] = board.out.replace(b'wlan0', b'xxxxx')
+        monkeypatch.setattr(rig.Boards, '_refill', wrong_refill)
     data = f'cat {n}\r\n'.encode() + board_output(n) + rig.PROMPT
     board = SimpleNamespace(sent_total=0, log=[])
     boards = SimpleNamespace(boards=[board], idle=lambda _: True)
@@ -297,6 +324,25 @@ def test_capture_scenario_finishes_full_work_before_memory_sample(tmp_path, monk
     else:
         with pytest.raises(RuntimeError):
             scenarios.memory_capture5(ctx)
+
+
+@pytest.mark.parametrize('n', [1_000_000, 2_000_000, 4_000_000, 10_000_000])
+@pytest.mark.process_rpc
+def test_cat_wal_rejects_same_length_fixed_row_corruption(monkeypatch, n):
+    good = f'cat {n}\r\n'.encode() + board_output(n) + rig.PROMPT
+    assert verify.cat_transfer(rx_rows(good), n) == good
+    original = rig.Boards._refill
+    def wrong_refill(self, board):
+        original(self, board)
+        board.out[:] = board.out.replace(b'wlan0', b'xxxxx')
+    monkeypatch.setattr(rig.Boards, '_refill', wrong_refill)
+    bad = f'cat {n}\r\n'.encode() + board_output(n) + rig.PROMPT
+    assert len(bad) == len(good) and bad != good
+    rows = rx_rows(bad)
+    # capture 與 WAL 一致仍不足：固定負載也必須獨立核對。
+    verify.capture(capture_baseline(rows), rows, 'x')
+    with pytest.raises(RuntimeError, match='cat 全量 WAL'):
+        verify.cat_transfer(rows, n)
 
 
 @pytest.mark.posix_pty

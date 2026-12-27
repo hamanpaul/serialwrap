@@ -8,6 +8,16 @@ import re
 from pathlib import Path
 
 
+# 依固定列與每 65,536 bytes 重起列的既定負載獨立核對，含命令回顯與字面 prompt。
+# 不在執行時呼叫送端產生器推導摘要，避免送端與驗證器一起接受錯誤內容。
+CAT_TRANSFER_SHA256 = {
+    1_000_000: 'b70181bdaab52f7947856c2b12d4f4e9210f864b7ba65cc7fa475eb6ea899b6b',
+    2_000_000: '345a2d0371201bef97a58f539cdec088547458e3fd526538b5d7a8599039bc1b',
+    4_000_000: '7238dd4a07c72bc284556c344a313521dbae3174bd5d9bc9f96d03a24d28463e',
+    10_000_000: 'b5041a1d5b6b1e7a564f7f7a463db1720c9ec4d34719aced6cda25953091d499',
+}
+
+
 def require(condition, what, result=None):
     if not condition:
         raise RuntimeError(f'{what}：{str(result)[:900]}')
@@ -69,12 +79,13 @@ def cat_payload(n):
 
 
 def cat_transfer(rows, n):
-    """WAL 必須包含假板的完整回顯、分塊負載與 prompt。"""
-    from .rig import PROMPT
-    expected = f'cat {n}\r\n'.encode() + cat_payload(n) + PROMPT
+    """以獨立固定摘要核對完整回顯、分塊負載與 prompt。"""
+    require(n in CAT_TRANSFER_SHA256, 'cat 負載缺少已核對的固定摘要', n)
     actual = b''.join(base64.b64decode(r['payload_b64']) for r in rows
                       if r.get('dir') == 'RX' and r.get('com') == 'COM0')
-    require(actual == expected, 'cat 全量 WAL 內容不符', {'expected': len(expected), 'actual': len(actual)})
+    digest = hashlib.sha256(actual).hexdigest()
+    require(digest == CAT_TRANSFER_SHA256[n], 'cat 全量 WAL 內容不符',
+            {'expected_sha256': CAT_TRANSFER_SHA256[n], 'actual_sha256': digest, 'actual_bytes': len(actual)})
     return actual
 
 
@@ -83,12 +94,15 @@ def big_output(result, rows, n):
     from sw_core.session_manager import SessionManager
     from sw_core.uart_io import UARTBridge
     from types import SimpleNamespace
+    from .rig import PROMPT
     data = cat_transfer(rows, n)
     bridge = UARTBridge('COM0', 'unused', SimpleNamespace(), None)
     bridge._append_rx_text(data)  # 僅記憶體操作，不啟動 bridge 或開埠。
     manager = object.__new__(SessionManager)
-    expected = manager._extract_command_stdout(bridge.rx_text_from(0), f'cat {n}', r'(?m)^root@prplOS:.*# ')
-    require(result.get('status') == 'done' and not result.get('error_code') and result.get('partial') is False,
+    # BC-22：已知字面 prompt 可裁掉同行 suffix；必要 post-TX RX 遺失須標 partial。
+    expected = manager._extract_command_stdout(bridge.rx_text_from(0), f'cat {n}', re.escape(PROMPT.decode()) + r'$')
+    partial = bridge._rx_trimmed > 0
+    require(result.get('status') == 'done' and not result.get('error_code') and result.get('partial') is partial,
             '大輸出命令未完整完成', result)
     require(result.get('stdout') == expected, '大輸出 stdout 視窗尾段不符',
             {'expected_len': len(expected), 'actual_len': len(result.get('stdout') or '')})
@@ -290,7 +304,8 @@ def capture(pages, rows, cmd_id, *, before_seq=None):
     if before_seq is not None:
         require(bool(tx), 'capture 缺少本次命令 TX 界線', cmd_id)
     boundary = tx[0]['seq'] if tx else rx[0]['seq']
-    require(watermark < start <= boundary <= rx[0]['seq'], 'capture 起點超出本次命令範圍', first)
+    # UART 寫入早於 TX WAL；reader 可先把 RX 落筆，兩個上界須各自成立。
+    require(watermark < start <= boundary and start <= rx[0]['seq'], 'capture 起點超出本次命令範圍', first)
     expected = BackgroundCapture(cmd_id, 'COM0', start, 1.0, '', status='done')
     for row in rx:
         chunk = clean_text(base64.b64decode(row['payload_b64']).decode('utf-8', 'replace'))
