@@ -517,6 +517,18 @@ def test_collect_turns_worker_exceptions_into_missing_rounds():
     assert judge.rejudge(raw, SPECS)[0].verdict == judge.VERDICT_INSUFFICIENT
 
 
+def test_collect_preserves_raw_idle_counters_with_round_and_side():
+    def runner(side, variant, scenario, rnd, warm):
+        return _result(extras={"idle_sample": {"start": {"t": rnd}, "wake_per_s": None if side == "cand" else 0.5}})
+
+    _, log = schedule.collect("idle_conn4", ["idle.cpu_ms_60s.s1"], "host", 2, runner,
+                              load_fn=lambda: 1.0, warmup=False)
+    samples = log["samples"]
+    assert [(s["round"], s["side"]) for s in samples] == [(0, "base"), (0, "cand"), (1, "cand"), (1, "base")]
+    assert samples[0]["extras"]["idle_sample"]["start"] == {"t": 0}
+    assert samples[1]["extras"]["idle_sample"]["wake_per_s"] is None
+
+
 def test_collect_uses_the_workers_reason_when_a_metric_is_withheld():
     def runner(side, variant, scenario, rnd, warm):
         return schedule.RunResult(values={"a": 1.0, "b": None}, load=[1.0], procs=600.0,

@@ -186,6 +186,8 @@ def idle(ctx: Ctx) -> dict[str, float | None]:
     dl = rig.delta(a, b)
     ctx.extras.update(threads=len(b["th"]), threads_gone=dl["threads_gone"], sched_ms=dl["sched_ms"],
                       tick_ms=dl["tick_ms"], rss_kb=rig.status_kb(d.pid, "VmRSS"))
+    # 保留兩端原始計數；conn4 沒有獨立 wake 指標，也必須能由資料核對 J26。
+    ctx.extras["idle_sample"] = {"start": a, "end": b, "delta": dl, "wake_per_s": rig.wake_rate(dl)}
     cpu_id, wake_id = IDLE_IDS[name]
     out: dict[str, float | None] = {cpu_id: dl["cpu_ms"] * 60.0 / dl["secs"]}
     if wake_id:
