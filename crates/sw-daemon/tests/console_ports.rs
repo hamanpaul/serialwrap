@@ -631,3 +631,53 @@ fn replacement_hub_creation_failure_recovers_on_clear() {
     assert_eq!(endpoint(&r), format!("127.0.0.1:{port}"));
     let _connected = greeting(&endpoint(&r));
 }
+
+/// V053-f9dad60-1：舊埠還沒釋放時，改由另一個 session 接手同一塊板，也要等到固定埠。
+#[test]
+fn another_session_taking_over_the_board_waits_for_its_fixed_port() {
+    let port = free_port();
+    let r = ServiceRig::with_console_ports(port);
+    r.mgr.update_devices(&[scan_device(BY_ID_A, REAL_A, &[]), scan_device(BY_ID_B, REAL_B, &[])]);
+    r.wait_state("COM1", "READY");
+    let (_old, paused) = pause_console_hub(&r);
+    let (entered, at_wait) = crossbeam_channel::bounded(1);
+    let (resume, resume_rx) = crossbeam_channel::bounded(1);
+    r.mgr.set_bind_console_hooks_for_test(None, Some(Box::new(move || {
+        entered.send(()).unwrap();
+        sw_pal::fakes::settle::stall_until_ready("COM0 等待舊 A", &resume_rx);
+        resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    })));
+    let svc = r.svc.clone();
+    let first = std::thread::spawn(move || svc.rpc("session.bind", &sw_proto::pydict! {
+        "selector" => "COM0", "device_by_id" => "offline-C" }));
+    at_wait.recv_timeout(Duration::from_secs(30)).unwrap();
+    let svc = r.svc.clone();
+    let second = std::thread::spawn(move || svc.rpc("session.bind", &sw_proto::pydict! {
+        "selector" => "COM1", "device_by_id" => BY_ID_A }));
+    wait_until_within("COM1 已接手 A", Duration::from_secs(30), || {
+        r.session("COM1").is_some_and(|s| s.get("device_by_id").and_then(PyValue::as_str) == Some(BY_ID_A))
+    });
+    r.settle(); // 只看自己的回條時，此刻已退回隨機埠；修正後停在 COM0 舊 hub 的關閉回條。
+    drop(paused);
+    resume.send(()).unwrap();
+    for thread in [first, second] {
+        let response = thread.join().unwrap().unwrap();
+        assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)), "{response:?}");
+    }
+    r.wait_state("COM1", "READY");
+    assert_eq!(r.session("COM1").unwrap().get("console_endpoint").and_then(PyValue::as_str), Some(format!("127.0.0.1:{port}").as_str()));
+    assert_eq!(r.stderr_lines.lock().unwrap().iter().filter(|s| s.contains("設定的 port 沒綁到")).count(), 0);
+}
+
+/// V053-f9dad60-2：缺少 hub 期間又改綁一次，恢復後的 hub 必須與 actor 同一世代，新連線才登記得上。
+#[test]
+fn rebinding_while_the_hub_is_missing_keeps_new_clients_registered() {
+    let r = ServiceRig::with_console_port_map(&[(BY_ID_A, free_port()), (BY_ID_B, free_port())], false);
+    r.console.as_ref().unwrap().fail_next_mux();
+    assert_eq!(r.call("session.bind", r#"{"selector":"COM0","device_by_id":"offline-C"}"#).get("ok"), Some(&PyValue::Bool(true)));
+    assert_eq!(r.call("session.bind", &format!(r#"{{"selector":"COM0","device_by_id":"{BY_ID_B}"}}"#)).get("ok"), Some(&PyValue::Bool(true)));
+    r.mgr.update_devices(&[scan_device(BY_ID_B, REAL_B, &[])]);
+    r.wait_state("COM0", "READY");
+    let _client = greeting(&endpoint(&r));
+    wait_until_within("新連線已登記", Duration::from_secs(30), || !console_ids(&r).is_empty());
+}
