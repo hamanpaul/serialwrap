@@ -371,6 +371,36 @@ fn stop_log_disposition_is_retryable_after_export_succeeded_but_removal_failed()
     assert!(!root.exists());
     assert_eq!(fs::read_to_string(&outside).unwrap(), "外部檔案");
 }
+/// 只有不會被本次清理刪除或覆寫的位置才能匯出；拒絕時來源與記錄都保留，換位置即可續做。
+#[test]
+fn stop_log_disposition_is_retryable_when_the_destination_would_be_removed_with_the_share() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("work");
+    let (home, root) = ended(&base);
+    let journal = home.journal().unwrap();
+    let own = home.work(journal.as_ref().unwrap());
+    fs::create_dir(temp.path().join("logs")).unwrap();
+    for bad in [
+        own.join("saved.log"), root.join("wal").join("saved.log"), base.join("saved.log"),
+        // 存檔時會改寫同名的暫存檔。
+        base.join("journal.new"),
+        temp.path().join("logs").join("..").join("work").join("saved.log"),
+    ] {
+        let failure = home.finish(&LogChoice::Keep(bad.clone())).unwrap_err();
+        assert_eq!(failure.code, "SHARE_CLEANUP_PENDING");
+        assert!(failure.message.contains("工作目錄"), "要說明為什麼不能放在這裡：{}", failure.message);
+        assert!(!bad.exists(), "{bad:?}");
+        assert!(root.join("wal/raw.wal.ndjson").exists(), "{bad:?}");
+        assert_eq!(home.journal().unwrap(), journal, "{bad:?}");
+    }
+    // 名稱只是開頭相同的旁邊目錄不受影響。
+    let beside = temp.path().join("work-logs");
+    fs::create_dir(&beside).unwrap();
+    let out = beside.join("rx.log");
+    assert_eq!(home.finish(&LogChoice::Keep(out.clone())).unwrap()["ok"], true);
+    assert_eq!(fs::read(&out).unwrap(), RX);
+    assert!(!root.exists());
+}
 #[test]
 fn journal_rejects_foreign_or_malformed_records() {
     let temp = tempfile::tempdir().unwrap();
@@ -394,4 +424,28 @@ fn stop_request_wakes_waiters_immediately() {
     assert!(waiter.join().unwrap());
     assert!(begun.elapsed() < Duration::from_secs(10));
     assert!(!stop.wait_beyond(1, Duration::from_millis(1)));
+}
+
+#[cfg(all(test, unix))]
+mod links {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    #[test]
+    fn stop_log_disposition_is_retryable_when_a_link_leads_back_into_the_share() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("work");
+        let (home, root) = ended(&base);
+        let own = home.work(&home.journal().unwrap().unwrap());
+        symlink(&own, temp.path().join("inside")).unwrap();
+        let bad = temp.path().join("inside").join("saved.log");
+        assert_eq!(home.finish(&LogChoice::Keep(bad)).unwrap_err().code, "SHARE_CLEANUP_PENDING");
+        assert!(!own.join("saved.log").exists());
+        assert!(root.join("wal/raw.wal.ndjson").exists());
+        // 連到別處的目錄仍可匯出，並回報使用者給的路徑。
+        fs::create_dir(temp.path().join("logs")).unwrap();
+        symlink(temp.path().join("logs"), temp.path().join("outside")).unwrap();
+        let good = temp.path().join("outside").join("saved.log");
+        assert_eq!(home.finish(&LogChoice::Keep(good.clone())).unwrap()["log"], good.to_string_lossy().as_ref());
+        assert_eq!(fs::read(temp.path().join("logs/saved.log")).unwrap(), RX);
+    }
 }

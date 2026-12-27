@@ -256,6 +256,42 @@ fn stop_log_disposition_is_retryable_latest_explicit_choice_wins() {
     site.everything_ended();
 }
 #[test]
+fn stop_log_disposition_is_retryable_reported_log_exists_after_the_command_returns() {
+    let site = Site::new();
+    let mut share = site.share(&["COM5", "--json"]);
+    share.invitation();
+    let journal: Value = serde_json::from_str(&fs::read_to_string(site.at("work/journal.json")).unwrap()).unwrap();
+    let own = site.at("work").join(journal["generation"].as_str().unwrap());
+    let inside = own.join("saved.log");
+    let (code, out, _) = site.run(&["stop", "--keep-log", inside.to_str().unwrap()]);
+    let answer: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((code, &answer["ok"], &answer["error_code"]), (1, &json!(false), &json!("SHARE_CLEANUP_PENDING")), "{out}");
+    assert!(!inside.exists());
+    assert!(own.join("daemon/wal/raw.wal.ndjson").exists(), "拒絕匯出時來源必須保留");
+    // 停止本身照常完成，只剩紀錄待處置。
+    assert_eq!(share.finish().0, Some(0));
+    site.everything_ended();
+    assert_eq!(site.json(&["status"])["log_pending"], true);
+    let kept = site.at("comb.log");
+    let done = site.json(&["stop", "--keep-log", kept.to_str().unwrap()]);
+    assert_eq!(done["log"], kept.to_str().unwrap());
+    assert_eq!(fs::read(&kept).unwrap(), b"boot log\n");
+    assert!(!own.exists());
+}
+#[test]
+fn share_refuses_a_log_destination_inside_its_own_work_directory_before_opening_any_port() {
+    let site = Site::new();
+    // 先跑過一次失敗的分享，讓工作目錄存在。
+    assert!(site.run(&["COM9"]).1.contains("DEVICE_NOT_FOUND"));
+    let inside = site.at("work/saved.log");
+    let mut share = site.share(&["COM5", "--json", "--keep-log", inside.to_str().unwrap()]);
+    let answer = share.invitation();
+    assert_eq!((&answer["ok"], &answer["error_code"]), (&json!(false), &json!("INVALID_ARGS")));
+    assert_eq!(share.finish().0, Some(2));
+    assert!(site.daemons().is_empty(), "不得啟動 daemon，也就不會開 COM");
+    assert!(!inside.exists());
+}
+#[test]
 fn failures_before_publishing_release_everything_and_are_distinguishable() {
     let site = Site::new();
     fs::write(site.at("bin/no-tunnel"), "").unwrap();

@@ -87,10 +87,14 @@ mod tests {
     use super::*;
     #[test]
     fn log_path_never_names_a_device() {
-        for bad in ["COM5", "com7.log", "logs/COM3", r"C:\logs\NUL", "nul.txt", "AUX", "LPT1:", r"\\.\COM12", r"\\?\C:\x", " "] {
+        for bad in ["COM5", "com7.log", "logs/COM3", r"C:\logs\NUL", "nul.txt", "AUX", "LPT1:", r"\\.\COM12", r"\\?\C:\x", "//./COM12", "//?/C:/x",
+            "COM0", "COM\u{b9}.log", "lpt\u{b3}", " "] {
             assert!(log_path(bad).is_err(), "{bad}");
         }
-        for good in ["COM5-rx.log", "com10board.log", "out.log", "auxiliary.log"] {
+    }
+    #[test]
+    fn log_path_accepts_ordinary_names_that_only_resemble_a_device() {
+        for good in ["COM5-rx.log", "com10board.log", "COM10.log", "comb.log", "lptx.log", "com.log", "comb/out.log", "out.log", "auxiliary.log"] {
             let path = log_path(good).unwrap();
             assert!(path.is_absolute() && path.ends_with(good), "{path:?}");
         }
