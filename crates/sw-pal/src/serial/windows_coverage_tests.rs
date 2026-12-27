@@ -384,3 +384,311 @@ fn submit_gate_results_cover_chunking_revocation_and_errors_without_os_io() {
     assert_eq!(cancelled.error.unwrap().kind, PalErrorKind::Cancelled);
     assert_eq!(take_debug_tx_write_count(), Some(0));
 }
+
+// 所有 handle 都來自本測試的具名管道；不經過序列埠 backend。
+fn pipe_pair() -> (Arc<WinPort>, Arc<WinPort>) {
+    use windows_sys::Win32::Foundation::{ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name: Vec<u16> = format!(
+        r"\\.\pipe\serialwrap-cov-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    // 安全性：名稱有 NUL 結尾；雙端皆為本測試獨有的 overlapped byte pipe。
+    let raw = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            0,
+            1,
+            4096,
+            4096,
+            0,
+            std::ptr::null(),
+        )
+    };
+    assert_ne!(raw, INVALID_HANDLE_VALUE);
+    let server = Arc::new(WinPort::new(raw));
+    let raw = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(raw, INVALID_HANDLE_VALUE);
+    let client = Arc::new(WinPort::new(raw));
+    // client 已連線，因此 ConnectNamedPipe 必須明確回報「已連線」。
+    assert_eq!(
+        unsafe { ConnectNamedPipe(server.raw(), std::ptr::null_mut()) },
+        0
+    );
+    assert_eq!(last_error(), ERROR_PIPE_CONNECTED);
+    (server, client)
+}
+
+fn pipe_reader(port: Arc<WinPort>) -> WindowsSerialReader {
+    let mut value = reader();
+    value.port = port;
+    value
+}
+
+fn pipe_writer(port: Arc<WinPort>) -> WindowsSerialWriter {
+    let mut value = writer();
+    value.port = port;
+    value
+}
+
+fn token(writer: &WindowsSerialWriter) -> CancelToken {
+    CancelToken::new(Arc::new(WindowsIoWaker {
+        read: Weak::new(),
+        write: Arc::downgrade(&writer.wake_event),
+    }))
+}
+
+// 只防止測試錯誤造成無界等待；通過條件是資料、完成狀態與 pending 計數。
+fn guarded_write(
+    writer: &mut WindowsSerialWriter,
+    data: &[u8],
+    cancel: &CancelToken,
+    gate: &dyn SubmitGate,
+) -> TxResult {
+    std::thread::scope(|scope| {
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let guard = scope.spawn(move || {
+            if matches!(
+                finished.recv_timeout(Duration::from_secs(120)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                cancel.cancel();
+            }
+        });
+        let result = writer.write_gated(data, cancel, gate);
+        drop(done);
+        guard.join().unwrap();
+        result
+    })
+}
+
+#[test]
+fn named_pipe_write_completion_and_pending_reap_preserve_wire_bytes() {
+    struct Gate(std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>>);
+    impl SubmitGate for Gate {
+        fn submit(
+            &self,
+            submit: &mut dyn FnMut() -> SubmitStep,
+        ) -> Result<SubmitStep, SubmitRevoked> {
+            let step = submit();
+            if matches!(step, SubmitStep::Pending) {
+                if let Some(ready) = self.0.borrow_mut().take() {
+                    ready.send(()).unwrap();
+                }
+            }
+            Ok(step)
+        }
+    }
+    let (server, client) = pipe_pair();
+    let mut writer = pipe_writer(server);
+    let cancel = token(&writer);
+    let bytes: Vec<u8> = (0..8192).map(|i| (i % 251) as u8).collect();
+    let (ready, pending) = std::sync::mpsc::channel();
+    let gate = Gate(std::cell::RefCell::new(Some(ready)));
+    std::thread::scope(|scope| {
+        let bytes_ref = &bytes;
+        let peer = scope.spawn(move || {
+            pending
+                .recv_timeout(Duration::from_secs(120))
+                .expect("等待真正的 pending 寫入");
+            let mut reader = pipe_reader(client);
+            let mut actual = vec![0; bytes_ref.len()];
+            let mut received = 0;
+            while received < actual.len() {
+                let step = reader
+                    .read_into(
+                        actual[received..].as_mut_ptr(),
+                        actual.len() - received,
+                        Instant::now(),
+                        Some(Duration::from_secs(120)),
+                    )
+                    .unwrap();
+                assert!(step.completion.ok, "讀取失敗：{}", step.completion.win32);
+                assert!(!step.timeout && !step.wake);
+                assert!(step.completion.transferred > 0);
+                received += step.completion.transferred as usize;
+            }
+            assert_eq!(actual, *bytes_ref);
+            assert_eq!(reader.pending_ops.load(Ordering::SeqCst), 0);
+        });
+        let result = guarded_write(&mut writer, &bytes, &cancel, &gate);
+        assert_eq!(result.outcome, TxOutcome::Completed(bytes.len()));
+        assert!(result.error.is_none());
+        assert_eq!(take_debug_tx_write_count(), Some(bytes.len() / 64));
+        assert_eq!(writer.pending_ops.load(Ordering::SeqCst), 0);
+        peer.join().unwrap();
+        assert!(gate.0.borrow().is_none());
+    });
+}
+
+#[test]
+fn named_pipe_pending_write_cancel_revocation_and_panic_reap_operations() {
+    use std::cell::Cell;
+    struct Gate<'a> {
+        mode: u8,
+        pending: Cell<bool>,
+        accepted: Cell<usize>,
+        cancel: &'a CancelToken,
+    }
+    impl SubmitGate for Gate<'_> {
+        fn submit(
+            &self,
+            submit: &mut dyn FnMut() -> SubmitStep,
+        ) -> Result<SubmitStep, SubmitRevoked> {
+            let step = submit();
+            match step {
+                SubmitStep::Accepted(n) => self.accepted.set(self.accepted.get() + n),
+                SubmitStep::Pending => {
+                    self.pending.set(true);
+                    match self.mode {
+                        0 => self.cancel.cancel(),
+                        1 => return Err(SubmitRevoked),
+                        _ => panic!("提交後的測試 panic"),
+                    }
+                }
+                _ => panic!("管道不應提交失敗：{step:?}"),
+            }
+            Ok(step)
+        }
+    }
+    for mode in 0..3 {
+        let (server, _client) = pipe_pair();
+        let mut writer = pipe_writer(server);
+        let cancel = token(&writer);
+        let gate = Gate {
+            mode,
+            pending: Cell::new(false),
+            accepted: Cell::new(0),
+            cancel: &cancel,
+        };
+        // 不讀 peer，直到作業真的 Pending；長度有界，只用來填滿管道配額。
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            guarded_write(&mut writer, &[7; 65536], &cancel, &gate)
+        }));
+        assert!(gate.pending.get(), "必須真的提交過 overlapped pending 作業");
+        if mode == 2 {
+            assert!(result.is_err());
+        } else {
+            let result = result.unwrap();
+            assert_eq!(result.outcome, TxOutcome::Completed(gate.accepted.get()));
+            assert_eq!(result.error.unwrap().kind, PalErrorKind::Cancelled);
+        }
+        assert!(!writer.pending);
+        assert_eq!(writer.pending_ops.load(Ordering::SeqCst), 0);
+        #[cfg(feature = "test-fakes")]
+        assert_eq!(writer.cancel_reaps.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn named_pipe_read_pending_timeout_wake_and_drop_cancel_are_collected() {
+    for wake in [false, true] {
+        let (server, _client) = pipe_pair();
+        let mut reader = pipe_reader(server);
+        if wake {
+            reader.wake_event.signal();
+        }
+        let mut byte = 0;
+        let step = reader
+            .read_into(&mut byte, 1, Instant::now(), Some(Duration::ZERO))
+            .unwrap();
+        assert!(!step.completion.ok);
+        assert!(step.completion.cancel_succeeded);
+        assert_eq!(step.completion.win32, 995);
+        assert_eq!((step.wake, step.timeout), (wake, !wake));
+        assert_eq!(reader.pending_ops.load(Ordering::SeqCst), 0);
+    }
+    let (server, _client) = pipe_pair();
+    let mut reader = pipe_reader(server);
+    reader.reset_operation().unwrap();
+    // 安全性：buffer 與 OVERLAPPED 由 reader 擁有，drop 必須先取消再釋放。
+    assert_eq!(
+        unsafe {
+            ReadFile(
+                reader.port.raw(),
+                reader.buffer.as_mut_ptr(),
+                1,
+                std::ptr::null_mut(),
+                &mut reader.overlapped,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        last_error(),
+        windows_sys::Win32::Foundation::ERROR_IO_PENDING
+    );
+    let completion = reader.collect(false);
+    assert_eq!(completion.win32, ERROR_IO_INCOMPLETE);
+    let pending = Arc::clone(&reader.pending_ops);
+    assert_eq!(pending.load(Ordering::SeqCst), 1);
+    drop(reader);
+    assert_eq!(pending.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn pipe_handle_split_close_and_invalid_io_report_results() {
+    let (port, _client) = pipe_pair();
+    let handle = Box::new(WindowsSerialHandle {
+        port: Arc::clone(&port),
+        read_io: Arc::new(OwnedEvent::new(true).unwrap()),
+        write_io: Arc::new(OwnedEvent::new(true).unwrap()),
+        read_wake: Arc::new(WakeEvent::new().unwrap()),
+        write_wake: Arc::new(WakeEvent::new().unwrap()),
+        pending_ops: Arc::new(AtomicUsize::new(0)),
+        #[cfg(feature = "test-fakes")]
+        cancel_reaps: Arc::new(AtomicUsize::new(0)),
+    });
+    assert!(handle.is_alive());
+    assert!(handle.set_baud(115200).is_err()); // 管道不能當成 COM 設定。
+    let (rx, tx, waker, close) = handle.split();
+    assert!(close.is_alive());
+    assert!(close
+        .configure(&SerialConfig::from_uart_profile(
+            115200, 8, "N", 1, "none", false
+        ))
+        .is_err());
+    waker.wake();
+    drop(waker);
+    let receipt = close.close(rx, tx);
+    assert!(receipt.closed && receipt.excl_cleared);
+    assert!(receipt.error.is_none());
+    assert!(!port.is_open());
+    assert!(port.close_once().is_ok());
+    assert_eq!(port.in_waiting().unwrap_err().winerror, Some(6));
+
+    struct RevokeAfterSubmit;
+    impl SubmitGate for RevokeAfterSubmit {
+        fn submit(
+            &self,
+            submit: &mut dyn FnMut() -> SubmitStep,
+        ) -> Result<SubmitStep, SubmitRevoked> {
+            assert!(matches!(submit(), SubmitStep::Failed(_)));
+            Err(SubmitRevoked)
+        }
+    }
+    let mut writer = writer();
+    let cancel = token(&writer);
+    let result = writer.write_gated(b"invalid", &cancel, &RevokeAfterSubmit);
+    assert_eq!(result.outcome, TxOutcome::Completed(0));
+    assert_eq!(result.error.unwrap().winerror, Some(6));
+    assert_eq!(take_debug_tx_write_count(), Some(1));
+    assert_eq!(WindowsSerialBackend::default().pending_ops.load(Ordering::SeqCst), 0);
+}
