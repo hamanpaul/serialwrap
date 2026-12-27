@@ -1867,14 +1867,20 @@ LAUNCHER_SRC = REPO / "scripts" / "rust" / "bundle-python3-launcher"
 
 
 def test_v053_dev_bundle_runtime_is_launcher_without_pip_or_copies(bundle):
-    """P1／P2：mkbundle 產生的 py/bin 只有啟動檔；沒有 pip、直譯器複本、__pycache__；manifest 的 runtime 指向啟動檔。"""
+    """P1／P2／YD3：py/bin 只有啟動檔；沒有 pip、直譯器複本；只有 yaml 可附編譯檔，且列入 SHA256SUMS。"""
     out = bundle.out()
     py_dir = _vdir(out) / "py"
     assert sorted(os.listdir(py_dir / "bin")) == ["python3"]
     assert (py_dir / "bin" / "python3").read_bytes() == LAUNCHER_SRC.read_bytes()
     rels = [p.relative_to(py_dir).as_posix() for p in py_dir.rglob("*")]
     assert not [rel for rel in rels if any(part == "pip" or part.startswith("pip-") for part in rel.split("/"))]
-    assert not [rel for rel in rels if _is_bytecode(rel)]
+    bytecode = [rel for rel in rels if _is_bytecode(rel)]
+    assert bytecode and all(rel.startswith("lib/python3.12/site-packages/yaml/") for rel in bytecode)
+    sums = (_vdir(out) / "SHA256SUMS").read_text(encoding="utf-8")
+    for rel in bytecode:
+        path = py_dir / rel
+        if path.is_file():
+            assert f"{_sha256(path)}  py/{rel}" in sums
     assert (py_dir / "sw_core").is_dir() and (py_dir / "lib" / "python3.12" / "site-packages" / "sw_core").is_dir()
     runtime = _manifest(out)["components"]["daemon"]["runtime"]
     assert runtime == {

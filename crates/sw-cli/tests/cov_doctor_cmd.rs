@@ -389,11 +389,11 @@ fn doctor_covers_wal_types_python_errors_other_installs_wsl_devices_and_profile_
                 "-I",
                 "-B",
                 "-c",
-                sw_cli::doctor_cmd::PY_VERSION_CODE,
+                sw_cli::doctor_cmd::RUNTIME_PROBE_CODE,
             ],
-            2,
+            0,
+            r#"[[2,"","crash"],[0,"6.0.1\n",""]]"#,
             "",
-            "crash",
         )
         .with_doctor_bundle("3.12.0");
     let (_, out6, _) = t6.run(&["doctor"]);

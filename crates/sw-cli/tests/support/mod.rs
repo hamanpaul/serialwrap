@@ -1077,6 +1077,11 @@ impl TestEnv {
         if !skip.contains(&sw_cli::doctor_cmd::PYYAML_CODE) {
             env = env.with_command(&[rt, "-I", "-B", "-c", sw_cli::doctor_cmd::PYYAML_CODE], 0, "6.0.1\n", "");
         }
+        if !skip.contains(&sw_cli::doctor_cmd::PY_VERSION_CODE) && !skip.contains(&sw_cli::doctor_cmd::PYYAML_CODE) {
+            let version = sw_proto::pyjson::dumps(&PyValue::Str(format!("{pyver}\n")), &DISK_STABLE);
+            env = env.with_command(&[rt, "-I", "-B", "-c", sw_cli::doctor_cmd::RUNTIME_PROBE_CODE], 0,
+                &format!(r#"[[0,{version},""],[0,"6.0.1\n",""]]"#), "");
+        }
         if !skip.contains(&sw_cli::doctor_cmd::PYSERIAL_CODE) {
             env = env.with_command(&[rt, "-I", "-B", "-c", sw_cli::doctor_cmd::PYSERIAL_CODE], 0, "3.5\n", "");
         }

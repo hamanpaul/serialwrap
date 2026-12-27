@@ -497,7 +497,7 @@ sha256_file() {
 # Stage 1／2 的版本根組裝：以 bundle_python_runtime.py 組 py/（啟動檔＋PyYAML＋兩份 sw_core），並以 bundle 內的 Python
 # 計算 golden、package tree、指紋與各項雜湊。變數皆為全域。
 # v053 E3：py/bin/python3 是內容固定的啟動檔（scripts/rust/bundle-python3-launcher），執行主機的 /usr/bin/python3.12；
-# py/ 不再建 venv，因此沒有 pip、activate、include、直譯器複本與 __pycache__（P1、P2）。
+# py/ 不再建 venv，因此沒有 pip、activate、include、直譯器複本；YD3 僅允許 yaml 的 unchecked-hash 編譯檔。
 compute_python_layout() {
   PY_DIR="$VERSION_DIR/py"
   # PyYAML（含 C 擴充）取自 PATH 上的 python3：必須是 Python 3.12（正式建置為 /usr/bin/python3.12 的 build venv）。

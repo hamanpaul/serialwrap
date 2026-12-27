@@ -501,8 +501,29 @@ pub trait ProcScan: Send + Sync {
     /// 計畫 C1（Q6）：[`Self::multi_open_tty_holders`] 的「serialwrapd 已列舉」版。`daemon_pids` 由呼叫端以同一個請求內
     /// 唯一一次 [`Self::serialwrapd_instances`] 取得，逐 tty 查詢時不再各自重新列舉 `/proc`；判準與狀態規則不變。
     /// 預設沿用 [`Self::multi_open_tty_holders`]（替身與 Windows 不受影響）。
-    fn multi_open_tty_holders_among(&self, _daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+    // 單一裝置的相容入口只供具體後端使用；RPC 使用下方批次入口，避免在 vtable 保留兩套掃描入口。
+    fn multi_open_tty_holders_among(&self, _daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) where Self: Sized {
         self.multi_open_tty_holders(paths)
+    }
+    /// C8：同一請求內逐裝置的 holder pid，索引與 `paths` 相同；空集合仍探測掃描狀態。
+    /// POSIX 後端一次讀完 daemon fd；其他後端沿用原有逐裝置判準，不跨請求保留結果。
+    fn visit_multi_open_holders(&self, _daemon_pids: &[u32], paths: &[PathBuf], found: &mut dyn FnMut(usize, u32)) -> HolderScanStatus {
+        if paths.is_empty() {
+            return self.multi_open_tty_holders(&[]).1;
+        }
+        let rank = |s| match s {
+            HolderScanStatus::Ok => 0,
+            HolderScanStatus::Unknown => 1,
+            HolderScanStatus::Unsupported => 2,
+            HolderScanStatus::Permission | HolderScanStatus::Partial | HolderScanStatus::PartialOtherUid => 3,
+        };
+        let mut status = HolderScanStatus::Ok;
+        for (index, path) in paths.iter().enumerate() {
+            let (pids, next) = self.multi_open_tty_holders(std::slice::from_ref(path));
+            if rank(next) > rank(status) { status = next; }
+            for pid in pids { found(index, pid); }
+        }
+        status
     }
     /// issue 228：唯讀停止診斷；Windows 或替身未提供 proc 時明確降級。
     fn stop_probe(&self, _pid: u32) -> stop_probe::StopProbe {
