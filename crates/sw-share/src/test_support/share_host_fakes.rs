@@ -1,12 +1,14 @@
 //! 分享端行程層測試的替身：依檔名扮演 `serialwrapd` 或 `cloudflared`，只使用 loopback，不碰序列埠與外網。
 //!
 //! 同目錄 `plan.json` 給 COM；假公開位址由隧道寫入 `public`；同目錄出現 `hold`、`daemon-exit`、`no-tunnel` 時改變行為。
+//! `cut` 存在期間切斷並拒絕所有公開連線，移除後恢復；`tunnel-exit` 讓隧道行程結束。
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     thread,
     time::Duration,
 };
@@ -136,17 +138,36 @@ fn tunnel(stage: &Stage, args: &[String]) {
         eprintln!("failed to request quick Tunnel: https://api.trycloudflare.com/tunnel");
         std::process::exit(1);
     }
-    eprintln!("INF |  https://calm-river-demo.trycloudflare.com  |");
+    // 與真的 Quick Tunnel 相同：每個行程的 hostname 都不同，重新啟動後舊入口就沒有了。
+    eprintln!("INF |  https://calm-river-{}.trycloudflare.com  |", std::process::id());
     eprintln!("INF Registered tunnel connection connIndex=0");
+    let links = Arc::new(Mutex::new(Vec::<TcpStream>::new()));
+    let (dir, open) = (stage.dir.clone(), links.clone());
+    thread::spawn(move || loop {
+        if dir.join("tunnel-exit").exists() {
+            std::process::exit(1);
+        }
+        if dir.join("cut").exists() {
+            for link in open.lock().unwrap().drain(..) {
+                let _ = link.shutdown(Shutdown::Both);
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    });
     for socket in listener.incoming().flatten() {
+        if stage.flag("cut") {
+            let _ = socket.shutdown(Shutdown::Both);
+            continue;
+        }
         stage.event("public connection");
         let Ok(inner) = TcpStream::connect(&origin) else { continue };
         let (a, b) = (socket.try_clone().unwrap(), inner.try_clone().unwrap());
+        links.lock().unwrap().push(socket.try_clone().unwrap());
         thread::spawn(move || copy(socket, inner));
         thread::spawn(move || copy(b, a));
     }
 }
 fn copy(mut from: TcpStream, mut to: TcpStream) {
     let _ = io::copy(&mut from, &mut to);
-    let _ = to.shutdown(std::net::Shutdown::Both);
+    let _ = to.shutdown(Shutdown::Both);
 }

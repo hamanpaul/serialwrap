@@ -10,6 +10,14 @@ publish.workspace = true
 name = "serialwrapd"
 path = "src/main.rs"
 
+# issue 414 W7：分享端到端測試的隔離 daemon（COM 接到 PTY、記錄開埠與 RPC）；正式建置不產生。
+[[bin]]
+name = "share_e2e_daemon"
+path = "src/test_support/share_e2e_daemon.rs"
+test = false
+bench = false
+required-features = ["test-fakes"]
+
 # P8 Task 10：`mcu.patterns`／`mcu.status` 與 `/dev/ttyMCU` 組裝（`sw_pal::fakes`＋`run_with_hooks`）。
 [[test]]
 name = "mcu_rpc"

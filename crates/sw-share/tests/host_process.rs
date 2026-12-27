@@ -7,171 +7,17 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
-    net::{SocketAddr, TcpStream},
+    io::BufRead,
     path::{Path, PathBuf},
-    process::{Child, ChildStdout, Command, Stdio},
-    time::{Duration, Instant},
+    process::{Child, Command, Stdio},
+    time::Duration,
 };
 use sw_pal::share_host::ProcessMark;
-use sw_share::{host::record::Home, wire::{Client, ConnectionCode}};
+use sw_share::host::record::Home;
 
-struct Site(tempfile::TempDir);
-fn suffix() -> &'static str {
-    std::env::consts::EXE_SUFFIX
-}
-fn built(name: &str, cargo: &str) -> PathBuf {
-    std::env::var_os("SW_TEST_SHARE_HOST_DIR").map_or_else(|| cargo.into(), |dir| Path::new(&dir).join(format!("{name}{}", suffix())))
-}
-impl Site {
-    fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
-        let bin = temp.path().join("bin");
-        fs::create_dir(&bin).unwrap();
-        for name in ["serialwrapd", "cloudflared"] {
-            fs::copy(built("share_host_fakes", env!("CARGO_BIN_EXE_share_host_fakes")), bin.join(format!("{name}{}", suffix()))).unwrap();
-        }
-        fs::write(bin.join("plan.json"), json!({"com":"COM5"}).to_string()).unwrap();
-        let site = Self(temp);
-        site.board("BOARD-A17");
-        let digest: String = Sha256::digest(fs::read(bin.join(format!("cloudflared{}", suffix()))).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        site.describe(&digest);
-        site
-    }
-    fn at(&self, name: &str) -> PathBuf {
-        self.0.path().join(name)
-    }
-    fn describe(&self, digest: &str) {
-        let site = json!({"base":self.at("work"),"bin":self.at("bin"),"config":self.at("config.yaml"),"ports":self.at("ports.json"),
-            "digest":digest,"public":self.at("bin/public")});
-        fs::write(self.at("site.json"), site.to_string()).unwrap();
-    }
-    /// 之後啟動的行程在第幾個步驟之後立即結束；0 為不中斷。
-    fn die_after(&self, step: u32) {
-        let mut site: Value = serde_json::from_slice(&fs::read(self.at("site.json")).unwrap()).unwrap();
-        site["die_after"] = step.into();
-        fs::write(self.at("site.json"), site.to_string()).unwrap();
-    }
-    fn board(&self, serial: &str) {
-        fs::write(self.at("ports.json"), json!({"COM5":serial,"COM8":"OTHER-B02"}).to_string()).unwrap();
-    }
-    fn command(&self, args: &[&str]) -> Command {
-        self.command_of(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")), args)
-    }
-    fn command_of(&self, program: PathBuf, args: &[&str]) -> Command {
-        let mut command = Command::new(program);
-        command.arg("share").args(args).env("SERIALWRAP_TEST_SHARE_SITE", self.at("site.json"))
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        command
-    }
-    /// 執行到結束；回傳（結束碼、stdout、stderr）。
-    fn run(&self, args: &[&str]) -> (i32, String, String) {
-        let done = self.command(args).output().unwrap();
-        (done.status.code().unwrap_or(-1), String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap())
-    }
-    fn json(&self, args: &[&str]) -> Value {
-        let (code, out, err) = self.run(args);
-        assert_eq!(code, 0, "{args:?} {out} {err}");
-        serde_json::from_str(&out).unwrap()
-    }
-    fn share(&self, args: &[&str]) -> Share {
-        self.start(self.command(args))
-    }
-    fn start(&self, mut command: Command) -> Share {
-        let mut child = command.spawn().unwrap();
-        let errors = child.stderr.take().unwrap();
-        let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let sink = log.clone();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(errors).lines().map_while(Result::ok) {
-                sink.lock().unwrap().push_str(&format!("{line}\n"));
-            }
-        });
-        let out = BufReader::new(child.stdout.take().unwrap());
-        Share { child, out, log, reader: Some(reader) }
-    }
-    fn events(&self) -> Vec<String> {
-        fs::read_to_string(self.at("bin/events.txt")).unwrap_or_default().lines().map(str::to_string).collect()
-    }
-    /// 假隧道的公開入口；隧道從未啟動時沒有。
-    fn public(&self) -> Option<SocketAddr> {
-        fs::read_to_string(self.at("bin/public")).ok()?.parse().ok()
-    }
-    fn daemons(&self) -> Vec<SocketAddr> {
-        self.events().iter().filter_map(|l| l.strip_prefix("daemon ").and_then(|a| a.parse().ok())).collect()
-    }
-    /// 子程序是否已結束：它們的 listener 是唯一可由外部觀察、且兩個平台相同的證據。
-    fn everything_ended(&self) {
-        let mut ports = self.daemons();
-        ports.extend(self.public());
-        for port in ports {
-            eventually(&format!("{port} 已關閉"), || TcpStream::connect(port).is_err());
-        }
-    }
-    /// 子程序看得到的 argv 與環境變數。
-    fn records(&self) -> String {
-        files(&self.at("bin")).into_iter().filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .map(|p| fs::read_to_string(p).unwrap()).collect()
-    }
-}
-struct Share {
-    child: Child,
-    out: BufReader<ChildStdout>,
-    log: std::sync::Arc<std::sync::Mutex<String>>,
-    reader: Option<std::thread::JoinHandle<()>>,
-}
-impl Share {
-    fn invitation(&mut self) -> Value {
-        let mut line = String::new();
-        self.out.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap_or_else(|_| panic!("{line:?}\n{}", self.log.lock().unwrap()))
-    }
-    /// 等到結束；回傳（結束碼、其餘 stdout、全部 stderr）。
-    fn finish(mut self) -> (Option<i32>, String, String) {
-        let mut rest = String::new();
-        self.out.read_to_string(&mut rest).unwrap();
-        let code = self.child.wait().unwrap().code();
-        self.reader.take().unwrap().join().unwrap();
-        let log = self.log.lock().unwrap().clone();
-        (code, rest, log)
-    }
-}
-impl Drop for Share {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(30);
-    while !ready() {
-        assert!(Instant::now() < end, "逾時：{what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-fn files(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
-        if entry.path().is_dir() { found.extend(files(&entry.path())) } else { found.push(entry.path()) }
-    }
-    found
-}
-fn code_of(invitation: &Value) -> (String, ConnectionCode) {
-    let text = invitation["connect_command"].as_str().unwrap().strip_prefix("serialwrap connect '").unwrap().strip_suffix('\'').unwrap();
-    (text.to_string(), ConnectionCode::decode(text).unwrap())
-}
-fn dial(site: &Site, code: &ConnectionCode) -> Result<Client<TcpStream>, ()> {
-    let socket = TcpStream::connect(site.public().ok_or(())?).map_err(|_| ())?;
-    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    Client::connect(socket, &code.host, &code.server_cert_sha256)
-}
-fn banner(url: &Value) -> String {
-    let socket = TcpStream::connect(url.as_str().unwrap().strip_prefix("telnet://").unwrap()).unwrap();
-    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let mut line = String::new();
-    let _ = BufReader::new(socket).read_line(&mut line);
-    line.trim_end().to_string()
-}
+#[path = "support/site.rs"]
+mod site;
+use site::*;
 
 #[test]
 fn secret_never_in_argv_env_logs_state_or_diagnostics_and_stop_leaves_nothing() {
@@ -791,7 +637,7 @@ fn stop_never_sends_anything_to_whoever_took_over_the_old_daemon_port() {
         socket.set_nonblocking(false).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut line = String::new();
-        let _ = BufReader::new(socket).read_line(&mut line);
+        let _ = std::io::BufReader::new(socket).read_line(&mut line);
         assert_eq!(line, "", "停止時不得送出任何內容給接手舊埠的其他程式");
     }
 }

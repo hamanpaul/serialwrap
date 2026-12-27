@@ -466,9 +466,16 @@ impl Public for Dial {
 struct WallTimer {
     begun: Instant,
     stop: Stop,
+    /// 測試把要快轉的秒數寫進這個檔案，不必真的等五分鐘或八小時。
+    #[cfg(feature = "test-fakes")]
+    ahead: Option<PathBuf>,
 }
 impl Clock for WallTimer {
     fn now(&self) -> Duration {
+        #[cfg(feature = "test-fakes")]
+        if let Some(seconds) = self.ahead.as_ref().and_then(|p| fs::read_to_string(p).ok()?.trim().parse().ok()) {
+            return self.begun.elapsed() + Duration::from_secs(seconds);
+        }
         self.begun.elapsed()
     }
 }
@@ -735,7 +742,11 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
             daemons: Box::new(NativeDaemons { program: site.program("serialwrapd"), root, com: com.clone(), registry: site.registry.clone(), first, children: home.children(&journal), stuck: stuck.clone() }),
             providers: Box::new(NativeProviders { places: site.provider().into(), dir, digest: site.digest.clone(), pinned: None, children: home.children(&journal), stuck: stuck.clone() }),
             public: Box::new(Dial { fake: site.fake.clone(), reply: None }),
-            timer: Arc::new(WallTimer { begun: Instant::now(), stop: stop.clone() }),
+            timer: Arc::new(WallTimer {
+                begun: Instant::now(), stop: stop.clone(),
+                #[cfg(feature = "test-fakes")]
+                ahead: site.fake.as_ref().map(|public| public.with_file_name("clock")),
+            }),
             screen: Box::new(Terminal { json: options.json, stop_command, invited: invited.clone(), stop: stop.clone() }),
             stop: stop.clone(), status,
         };
