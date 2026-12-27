@@ -57,8 +57,9 @@ def test_command_poll_does_not_accept_error_or_unknown_terminal(reply):
 def test_ready_rejects_error_even_with_ready_sessions(tmp_path):
     d = rig.DaemonProc(tmp_path, tmp_path, {}, 1)
     d.rpc = lambda *_: {'ok': False, 'sessions': [{'com': 'COM0', 'state': 'READY'}]}
-    with pytest.raises(RuntimeError):
-        d.wait_ready(timeout=0.01)
+    with pytest.raises(RuntimeError) as caught:
+        d.wait_ready()
+    assert '逾時' not in str(caught.value), '錯誤回應必須立即拒收，不能等到逾時才失敗'
 
 
 def test_wall_uses_cwd_and_validates_after_timer(tmp_path, monkeypatch):
