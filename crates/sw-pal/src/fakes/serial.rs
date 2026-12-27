@@ -1242,12 +1242,13 @@ impl SerialReader for FakeSerialReader {
                 self.inner.eof_reads.fetch_add(1, Ordering::SeqCst);
                 return Ok(ReadOutcome::Eof);
             }
-            let park = settle::park(
-                ParkSpec::new("FakeSerialReader::read").gen(&self.inner.settle_gen, seen),
-            );
+            // 停放之前檢查：先停放再返回的話，測試會在保留的 RX 還沒發布時就判為靜止。
             if scripted && self.inner.short_wait_expired.swap(false, Ordering::SeqCst) {
                 return Ok(ReadOutcome::TimedOut);
             }
+            let park = settle::park(
+                ParkSpec::new("FakeSerialReader::read").gen(&self.inner.settle_gen, seen),
+            );
             match timeout.filter(|_| !scripted) {
                 Some(d) => {
                     let elapsed = start.elapsed();
