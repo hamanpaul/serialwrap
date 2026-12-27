@@ -5449,6 +5449,8 @@ impl RxShared {
         let mut select = crossbeam_channel::Select::new();
         select.recv(&events.0);
         select.recv(&events.1);
+        #[cfg(feature = "test-fakes")]
+        self.observe_snapshot_sleep_for_test(clock.mono_ns(), remaining);
         let _ = select.ready_timeout(remaining);
         let _ = events.0.try_recv();
         let _ = events.1.try_recv();
@@ -10472,24 +10474,33 @@ mod issue264_half_line_tests {
     fn j23_command_wait_does_not_advance_injected_clock() {
         let rx = RxShared::new(1024, 0);
         let clock = FakeClock::new();
+        let (entered, waiting) = crossbeam_channel::bounded(1);
+        let (resume, resumed) = crossbeam_channel::bounded(1);
+        *rx.snapshot_wait_sleep_hook.lock().unwrap() = Some(Arc::new(move |_, wait| {
+            assert_eq!(wait, Duration::from_secs(120));
+            entered.send(()).unwrap();
+            resumed.recv_timeout(Duration::from_secs(30)).unwrap();
+        }));
         let waiting_rx = rx.clone();
         let waiting_clock = clock.clone();
         let (finished, result) = crossbeam_channel::bounded(1);
         let waiter = std::thread::spawn(move || {
-            let found = waiting_rx.wait_for_match_from(0, Duration::from_millis(50),
+            let found = waiting_rx.wait_for_match_from(0, Duration::from_secs(120),
                 &*waiting_clock, |_| false);
             finished.send(found.is_some()).unwrap();
         });
-        // 負面觀察的真實安全窗；假時間只能由測試推進，不能由命令等待者自行消耗。
-        let early = result.recv_timeout(Duration::from_millis(100));
-        let before = clock.mono_ns();
-        clock.advance(Duration::from_millis(50));
-        rx.wake_all();
-        let done = early.as_ref().copied().unwrap_or_else(|_| result.recv_timeout(Duration::from_secs(5)).unwrap());
+        // 期限與訂閱已建立才推進；邏輯期限長於保護時間，真實逾時不能掩蓋漏訂閱。
+        waiting.recv_timeout(Duration::from_secs(30)).expect("等待者已建立期限");
+        assert_eq!(clock.mono_ns(), 0, "命令等待者不得推進注入的時鐘");
+        clock.advance(Duration::from_nanos(120_000_000_000 - 1));
+        assert!(result.try_recv().is_err(), "期限前 1 ns 不得逾時");
+        clock.advance(Duration::from_nanos(1));
+        resume.send(()).unwrap();
+        // 成功路徑只有時鐘通知；RX 喚醒只能用於失敗後清理。
+        let done = result.recv_timeout(Duration::from_secs(30));
+        if done.is_err() { rx.wake_all(); }
         waiter.join().unwrap();
-        assert!(early.is_err(), "未推進假時鐘前不得逾時");
-        assert_eq!(before, 0, "命令等待者不得推進注入的時鐘");
-        assert!(!done, "期限當下才回逾時");
+        assert!(!done.expect("只靠時鐘通知必須在期限當下返回"));
     }
 
     #[test]
