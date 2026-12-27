@@ -36,7 +36,7 @@ def test_probe_failure_outcomes_match_legacy(mutation):
     assert [(r[0], r[1]) for r in rows] == [(r.returncode, r.stdout) for r in expected]
 
 
-@pytest.mark.parametrize("exit_code", [None, True, 256, 257, -1])
+@pytest.mark.parametrize("exit_code", [None, True, 256, 257, -1, 2**63, 2**100, -(2**100)])
 def test_probe_exit_status_matches_legacy(exit_code):
     """版本查詢的 SystemExit 仍依原平台退出碼處理，布林值須輸出整數協定。"""
     prefix = PREFIX + (
