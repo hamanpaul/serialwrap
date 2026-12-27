@@ -47,3 +47,33 @@ def test_helper_does_not_join_main_binary_dependency_graph():
     for crate in ["sw-cli", "sw-daemon", "sw-proto", "sw-core", "sw-pal"]:
         manifest = tomllib.loads((ROOT / "crates" / crate / "Cargo.toml").read_text())
         assert not {"rustls", "rcgen", "tungstenite", "sw-share"}.intersection(manifest.get("dependencies", {}))
+
+
+def test_gateway_files_use_explicit_utf8():
+    """模擬 Windows 非 UTF-8 預設編碼，保留真正的 JSON／YAML／TOML 解析。"""
+    import runpy
+    from unittest.mock import patch
+    read_text = Path.read_text
+
+    def windows_read(path, *args, **kwargs):
+        if not args and "encoding" not in kwargs:
+            kwargs["encoding"] = "cp950"
+        return read_text(path, *args, **kwargs)
+
+    with patch.object(Path, "read_text", windows_read):
+        module = runpy.run_path(str(Path(__file__)))
+        module["test_gateway_errors_are_private_rust_only"]()
+        module["test_share_wire_schema_rejects_extra_fields"]()
+        module["test_helper_does_not_join_main_binary_dependency_graph"]()
+
+
+def test_wire_shapes_match_runtime_rejections():
+    wire = json.loads((ROOT / "contracts/share_wire.schema.json").read_text(encoding="utf-8"))
+    for raw in (ROOT / "crates/sw-share/tests/data/invalid-shapes.jsonl").read_text(encoding="utf-8").splitlines():
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(json.loads(raw), wire)
+
+
+def test_wire_accepts_default_cli_agent_source():
+    wire = json.loads((ROOT / "contracts/share_wire.schema.json").read_text(encoding="utf-8"))
+    jsonschema.validate({"method": "command.submit", "params": {"selector": "COM20", "cmd": "echo marker", "source": "agent", "mode": "line", "priority": 10, "timeout_s": 10.0}}, wire)

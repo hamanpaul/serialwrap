@@ -1,0 +1,7 @@
+{"method":"session.list","params":[]}
+["session.list",{}]
+{"method":"command.submit","params":["COM20","echo marker","agent:diag","line",10,10]}
+{"method":"command.get","params":["own-ticket"]}
+{"method":"probe","params":["id","secret"]}
+{"method":"claim","params":["id","invite","resume"]}
+{"method":"resume","params":["id","resume"]}

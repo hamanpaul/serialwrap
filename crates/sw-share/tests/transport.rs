@@ -95,6 +95,54 @@ fn public_self_probe_required_before_publish() {
         .call(request("session.list", json!({})))
         .is_err());
 }
+/// provider 可觀察的明文邊界，負向對照必須證明可捕捉 URI 與 headers。
+fn accept_provider<S: Read + Write>(socket: S, _capture: &Arc<Mutex<Vec<u8>>>) -> tungstenite::WebSocket<S> {
+    tungstenite::accept(socket).map_err(|_| ()).unwrap()
+}
+
+#[test]
+fn fake_provider_cannot_read_invite_or_commands_header_observation_control() {
+    use tungstenite::client::IntoClientRequest;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let capture = captured.clone();
+    let provider = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut ws = accept_provider(socket, &capture);
+        assert!(matches!(ws.read().unwrap(), tungstenite::Message::Binary(_)));
+    });
+    let mut req = "ws://demo.trycloudflare.com/v1/share?leak=uri-sentinel".into_client_request().unwrap();
+    req.headers_mut().insert("x-negative-control", "header-sentinel".parse().unwrap());
+    let (mut ws, _) = tungstenite::client::client(req, TcpStream::connect(address).unwrap()).unwrap();
+    ws.send(tungstenite::Message::Binary(vec![1].into())).unwrap();
+    provider.join().unwrap();
+    let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(text.contains("uri-sentinel"));
+    assert!(text.contains("header-sentinel"));
+}
+
+#[test]
+fn network_recovers_with_same_alias_and_console_url_authenticated_idle() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let (g, c) = Gateway::new(Box::new(FakeDaemon(calls.clone())), Arc::new(ClockZero), "COM20", "s", true);
+    let identity = Identity::generate().unwrap();
+    let pin = identity.fingerprint.clone();
+    let mut server = Server::start(g.clone(), identity).unwrap();
+    let mut probe = connect(server.address, &pin).unwrap();
+    assert_eq!(probe.call(request("probe", json!({"share_id":c.share_id,"secret":c.probe}))).unwrap()["ok"], true);
+    g.publish("demo.trycloudflare.com", &pin, 0).unwrap();
+    let mut client = connect(server.address, &pin).unwrap();
+    assert_eq!(client.call(request("claim", json!({"share_id":c.share_id,"invite":c.invite,"resume_secret":"b".repeat(64)}))).unwrap()["ok"], true);
+    // 這裡量的是 OS socket idle timeout，不是授權期限，必須跨過真實五秒。
+    std::thread::sleep(Duration::from_secs(6));
+    let n = calls.lock().unwrap().len();
+    assert_eq!(client.call(request("session.list", json!({}))).unwrap()["ok"], true);
+    assert_eq!(calls.lock().unwrap().len(), n + 1);
+    server.stop();
+    assert!(client.call(request("session.list", json!({}))).is_err());
+}
+
 /// 本機假 provider 終止外層 TLS，捕捉解密後的 WS 流量；不得看見內層秘密。
 #[test]
 fn fake_provider_cannot_read_invite_or_commands() {
@@ -125,7 +173,7 @@ fn fake_provider_cannot_read_invite_or_commands() {
             rustls::StreamOwned::new(rustls::ServerConnection::new(outer.config).unwrap(), socket);
         // 假 provider 同時終止外層 TLS 與 WS，捕捉解除 masking 後的 payload。
         // 若少了內層 TLS，這裡會直接看見 JSON，不能靠 WS masking 取得假陰性。
-        let mut front = tungstenite::accept(outer).unwrap();
+        let mut front = accept_provider(outer, &capture);
         let origin = TcpStream::connect(origin).unwrap();
         origin
             .set_read_timeout(Some(Duration::from_secs(3)))
@@ -223,7 +271,7 @@ fn fake_provider_cannot_read_invite_or_commands() {
     provider.join().unwrap();
     server.stop();
     let bytes = captured.lock().unwrap();
-    assert!(!bytes.is_empty());
+    assert!(String::from_utf8_lossy(&bytes).contains("/v1/share"));
     for secret in [&c.invite, &c.probe, &"b".repeat(64), cmd] {
         assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
     }

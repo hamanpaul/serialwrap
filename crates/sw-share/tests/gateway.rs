@@ -15,12 +15,21 @@ impl Clock for FakeClock {
     }
 }
 struct FakeDaemon {
+    clock: Arc<FakeClock>,
+    advance: Arc<AtomicU64>,
+    overrides: Arc<Mutex<std::collections::HashMap<String, Result<Value, DaemonError>>>>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     ready: Arc<Mutex<bool>>,
 }
 impl Daemon for FakeDaemon {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, DaemonError> {
         self.calls.lock().unwrap().push((method.into(), params));
+        if method == "session.list" {
+            self.clock.0.fetch_add(self.advance.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        if let Some(reply) = self.overrides.lock().unwrap().get(method) {
+            return reply.clone();
+        }
         Ok(match method {
             "session.list" => {
                 json!({"ok":true,"sessions":[{"session_id":"private-id","com":"COM20","state":if *self.ready.lock().unwrap() {"READY"} else {"ATTACHED"},"platform":"shell","device_by_id":"private-path","env":"private-env"},{"session_id":"foreign","com":"COM21","state":"READY"}]})
@@ -39,14 +48,21 @@ struct Rig {
     clock: Arc<FakeClock>,
     calls: Arc<Mutex<Vec<(String, Value)>>>,
     ready: Arc<Mutex<bool>>,
+    advance: Arc<AtomicU64>,
+    overrides: Arc<Mutex<std::collections::HashMap<String, Result<Value, DaemonError>>>>,
 }
 impl Rig {
     fn new(profile: bool) -> Self {
         let clock = Arc::new(FakeClock::default());
         let calls = Arc::new(Mutex::new(Vec::new()));
         let ready = Arc::new(Mutex::new(true));
+        let advance = Arc::new(AtomicU64::new(0));
+        let overrides = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let (g, c) = Gateway::new(
             Box::new(FakeDaemon {
+                clock: clock.clone(),
+                advance: advance.clone(),
+                overrides: overrides.clone(),
                 calls: calls.clone(),
                 ready: ready.clone(),
             }),
@@ -61,6 +77,8 @@ impl Rig {
             clock,
             calls,
             ready,
+            advance,
+            overrides,
         }
     }
     fn send(&self, peer: u64, v: Value) -> Value {
@@ -504,4 +522,112 @@ fn stop_revokes_live_and_resuming_peers_during_dispatch() {
         "SHARE_INVITE_INVALID"
     );
     assert_eq!(calls.load(Ordering::SeqCst), count);
+}
+
+#[test]
+fn stop_revokes_live_and_resuming_peers_when_ready_query_crosses_deadline() {
+    let r = Rig::new(true);
+    r.publish();
+    assert_eq!(r.claim(1)["ok"], true);
+    r.clock.0.store(28799, Ordering::SeqCst);
+    r.advance.store(1, Ordering::SeqCst);
+    let n = r.count();
+    assert_eq!(r.submit(1)["error_code"], "SHARE_INVITE_INVALID");
+    assert_eq!(r.count(), n + 1, "只允許到期前的 READY 查詢");
+    assert!(r.calls.lock().unwrap()[n..].iter().all(|c| c.0 != "command.submit"));
+    assert_eq!(r.resume(2)["error_code"], "SHARE_INVITE_INVALID");
+    assert_eq!(r.count(), n + 1);
+}
+
+#[test]
+fn gateway_denies_cross_target_file_and_foreign_ticket_requires_named_objects() {
+    let r = Rig::new(true);
+    r.publish();
+    assert_eq!(r.claim(1)["ok"], true);
+    let n = r.count();
+    // 與 Python schema 測試使用同一組形狀，並直接解碼原始 JSON 保留重複鍵防線。
+    for raw in include_str!("data/invalid-shapes.jsonl").lines() {
+        assert_eq!(r.g.handle(1, raw.as_bytes())["error_code"], "SHARE_FORBIDDEN", "{raw}");
+        assert_eq!(r.count(), n, "{raw}");
+    }
+}
+
+#[test]
+fn share_secrets_never_reach_daemon_or_failure_messages_published_code() {
+    let r = Rig::new(true);
+    assert_eq!(r.probe()["ok"], true);
+    let code = r.g.publish("demo.trycloudflare.com", &"a".repeat(64), 12345).unwrap();
+    assert_eq!(r.claim(1)["ok"], true);
+    let n = r.count();
+    let reply = r.send(1, json!({"method":"command.submit","params":{"selector":"COM20","cmd":format!("echo {code}"),"source":"agent:diag"}}));
+    assert_eq!(reply["error_code"], "SHARE_FORBIDDEN");
+    assert_eq!(r.count(), n);
+    assert!(!reply.to_string().contains(&code));
+}
+
+#[test]
+fn bench_submit_and_local_telnet_observe_same_marker_default_cli_payload() {
+    let r = Rig::new(true);
+    r.publish();
+    assert_eq!(r.claim(1)["ok"], true);
+    // rpc_cmds::request_for 的正常 line 預設參數，省略 --source 時為精確的 agent。
+    let params = json!({"selector":"COM20","cmd":"echo marker","source":"agent","mode":"line","priority":10,"timeout_s":10.0});
+    assert_eq!(r.send(1, json!({"method":"command.submit","params":params}))["ok"], true);
+    let calls = r.calls.lock().unwrap();
+    let sent = &calls.iter().find(|c| c.0 == "command.submit").unwrap().1;
+    assert_eq!(sent["source"], "agent");
+    assert_eq!(sent["selector"], "private-id");
+}
+
+#[test]
+fn gateway_denies_cross_target_file_and_foreign_ticket_bounds_escaped_output() {
+    let r = Rig::new(true);
+    r.publish();
+    assert_eq!(r.claim(1)["ok"], true);
+    assert_eq!(r.submit(1)["ok"], true);
+    r.overrides.lock().unwrap().insert("command.get".into(), Ok(json!({"ok":true,"command":{"cmd_id":"own-ticket","status":"COMPLETED","stdout":"\u{1b}".repeat(12000),"stderr":"漢\"\\".repeat(4000),"output":"\n".repeat(12000)}})));
+    let reply = r.send(1, json!({"method":"command.get","params":{"cmd_id":"own-ticket"}}));
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["command"]["status"], "COMPLETED");
+    assert_eq!(reply["truncated"], true);
+    assert!(serde_json::to_vec(&reply).unwrap().len() <= 65536);
+    for field in ["stdout", "stderr", "output"] {
+        assert!(!reply["command"][field].as_str().unwrap().is_empty());
+    }
+    assert!("\u{1b}".repeat(12000).starts_with(reply["command"]["stdout"].as_str().unwrap()));
+    assert!("漢\"\\".repeat(4000).starts_with(reply["command"]["stderr"].as_str().unwrap()));
+}
+
+#[test]
+fn disconnect_diagnosis_requires_authenticated_evidence_live_or_unconfirmed_daemon() {
+    let r = Rig::new(true);
+    r.publish();
+    assert_eq!(r.claim(1)["ok"], true);
+    for reply in [
+        Ok(json!({"ok":true,"sessions":[]})),
+        Ok(json!({"ok":true,"sessions":"malformed"})),
+        Ok(json!({"ok":false,"error_code":"private-detail"})),
+        Err(DaemonError::Unavailable),
+    ] {
+        r.overrides.lock().unwrap().insert("session.list".into(), reply);
+        assert_eq!(r.send(1, json!({"method":"session.list","params":{}})), json!({"ok":false,"error_code":"SHARE_FORBIDDEN"}));
+    }
+    r.overrides.lock().unwrap().remove("session.list");
+    assert_eq!(r.submit(1)["ok"], true);
+    r.overrides.lock().unwrap().insert("command.get".into(), Err(DaemonError::Unavailable));
+    assert_eq!(r.send(1, json!({"method":"command.get","params":{"cmd_id":"own-ticket"}}))["error_code"], "SHARE_FORBIDDEN");
+}
+
+#[test]
+fn lost_submit_reply_never_replays_tx_explicit_rejection_is_certain() {
+    let r = Rig::new(true);
+    r.publish();
+    assert_eq!(r.claim(1)["ok"], true);
+    r.overrides.lock().unwrap().insert("command.submit".into(), Ok(json!({"ok":false,"error_code":"SESSION_RECOVERING","detail":"private-detail"})));
+    let n = r.count();
+    assert_eq!(r.submit(1), json!({"ok":false,"error_code":"SHARE_FORBIDDEN"}));
+    assert_eq!(r.count(), n + 2, "查 READY 與 submit 各一次，不重送");
+    // 未知拒絕語意仍保守地回報結果未知。
+    r.overrides.lock().unwrap().insert("command.submit".into(), Ok(json!({"ok":false,"error_code":"unrecognized"})));
+    assert_eq!(r.submit(1)["error_code"], "SHARE_OUTCOME_UNKNOWN");
 }
