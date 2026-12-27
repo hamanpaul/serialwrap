@@ -320,9 +320,9 @@ fn i325_r2_ready_without_boot_cycle_general_lease() {
 #[test]
 fn i325_r4_other_recovering_refused() {
     let mut h = sync_rebooted();
-    // 舊 shell 的 prompt 解除 quiet，下一個 tick 起 reboot 恢復的 probe（login run 在途）。
-    feed_rx(&mut h, b"\r\nroot@prplOS:/# ");
-    let fx = h.advance(Duration::from_secs(1));
+    // 舊 shell 的 prompt 解除 quiet，事件當下即可起 reboot 恢復的 probe（login run 在途）。
+    let mut fx = feed_rx(&mut h, b"\r\nroot@prplOS:/# ");
+    fx.extend(h.advance(Duration::from_secs(1)));
     assert!(has_start_login(&fx), "前置：reboot 恢復的 login run 在途");
     let r = open(&mut h, "agent", 30.0, true);
     assert_eq!(
@@ -547,9 +547,9 @@ fn i325_r7_lease_end_not_at_bootloader_resumes_confirmation() {
             let r = open(&mut h, "agent", 30.0, true);
             let id = s(&r, "interactive_id").expect("interactive_id");
             feed_rx(&mut h, b"\r\nStarting kernel ...\r\n\r\nroot@prplOS:/# ");
-            let c = h.rpc(close_req(&id)).unwrap();
+            let (c, mut fx) = h.rpc_full(close_req(&id));
+            let c = c.expect("關閉 lease");
             assert_eq!(b(&c, "ok"), Some(true), "{name}：{c:?}");
-            let mut fx = Vec::new();
             for _ in 0..5 {
                 fx.extend(h.advance(Duration::from_secs(1)));
                 if has_start_login(&fx) {
@@ -653,8 +653,8 @@ fn i325_no_daemon_tx_while_boot_interrupt_lease_open() {
                 Vec::<String>::new(),
                 "{name}：lease 期間 daemon 零 TX"
             );
-            h.rpc(close_req(&id)).unwrap();
-            let mut after = Vec::new();
+            let (closed, mut after) = h.rpc_full(close_req(&id));
+            closed.expect("關閉 lease");
             for _ in 0..5 {
                 after.extend(h.advance(Duration::from_secs(1)));
                 if has_start_login(&after) {
@@ -1933,8 +1933,9 @@ fn i325_r7_passthrough_recovery_deadline_restarts_after_lease() {
         h.advance(Duration::from_secs(30));
         assert!(lease_alive(&mut h, &id), "前置：lease 續約");
     }
-    h.rpc(close_req(&id)).unwrap();
-    let fx = h.advance(Duration::from_secs(2));
+    let (closed, mut fx) = h.rpc_full(close_req(&id));
+    closed.expect("關閉 lease");
+    fx.extend(h.advance(Duration::from_secs(2)));
     let p = h.public();
     assert!(has_start_login(&fx), "照常起登入 run：{p:?}");
     assert_eq!(p["state"], PyValue::from("RECOVERING"), "{p:?}");

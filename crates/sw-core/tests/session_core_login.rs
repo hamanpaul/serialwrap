@@ -120,15 +120,15 @@ fn reboot_recovery_banner_returns_to_wait_loop_sc30() {
         confirmed_bytes: 7,
         unknown: false,
     });
-    h.feed(ControlEvent::OpFinished {
+    let mut fx = h.feed(ControlEvent::OpFinished {
         op_id: started.op_id,
         epoch,
         outcome: OpOutcome::RebootExpected,
         after_rx_seq: None,
     });
     assert_eq!(h.core.state(), SessionState::Recovering);
-    h.rx(b"\r\nroot@t:/# ");
-    let fx = advance_collect(&mut h, 2);
+    fx.extend(h.rx(b"\r\nroot@t:/# "));
+    fx.extend(advance_collect(&mut h, 2));
     let (epoch, gen) = start_login(&fx).expect("reboot recovery 起 ensure_ready");
     let cancel = RunCancel::new(&h.rx);
     h.rx(BANNER);
@@ -136,8 +136,8 @@ fn reboot_recovery_banner_returns_to_wait_loop_sc30() {
     assert!(finish(&mut h, epoch, gen, LoginOutcome::Ready).is_empty());
     assert_eq!(h.core.state(), SessionState::Recovering, "回等待迴圈，不推 READY");
     // quiet 解除（prompt）後迴圈重新起 run，該 run 的 Ready 才推 READY。
-    h.rx(b"\r\nroot@t:/# ");
-    let fx = advance_collect(&mut h, 3);
+    let mut fx = h.rx(b"\r\nroot@t:/# ");
+    fx.extend(advance_collect(&mut h, 3));
     let (epoch2, gen2) = start_login(&fx).expect("quiet 解除後重新 ensure_ready");
     assert!(gen2 > gen);
     finish(&mut h, epoch2, gen2, LoginOutcome::Ready);
@@ -529,18 +529,18 @@ fn stale_reboot_recovery_result_after_sc30_does_not_hijack_new_run() {
         confirmed_bytes: 7,
         unknown: false,
     });
-    h.feed(ControlEvent::OpFinished {
+    let mut fx = h.feed(ControlEvent::OpFinished {
         op_id: started.op_id,
         epoch,
         outcome: OpOutcome::RebootExpected,
         after_rx_seq: None,
     });
-    h.rx(b"\r\nroot@t:/# ");
-    let fx = advance_collect(&mut h, 2);
+    fx.extend(h.rx(b"\r\nroot@t:/# "));
+    fx.extend(advance_collect(&mut h, 2));
     let (epoch, g1) = start_login(&fx).expect("run A");
     h.rx(BANNER);
-    h.rx(b"\r\nroot@t:/# ");
-    let fx = advance_collect(&mut h, 3);
+    let mut fx = h.rx(b"\r\nroot@t:/# ");
+    fx.extend(advance_collect(&mut h, 3));
     let (_, g2) = start_login(&fx).expect("run B");
     assert!(g2 > g1);
     assert!(finish(&mut h, epoch, g1, LoginOutcome::Ready).is_empty(), "A 的舊結果須丟棄");
