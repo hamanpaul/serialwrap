@@ -163,14 +163,18 @@ fn finalized_capture_releases_fragmented_temporary_pages_on_existing_writer() {
     assert_eq!(store.read(0, 1).unwrap(), vec!["retained"]);
     assert_eq!(spool.writer_spawn_count(), 1, "沿用原 writer");
     let trims = spool.heap_trims();
-    let first = Instant::now();
+    let observed = Instant::now();
+    let first = *spool.heap_trim_times_for_test().last().unwrap();
+    // 觀測執行緒晚醒不得縮短 writer 的實際間隔。
+    std::thread::sleep(Duration::from_millis(80));
     store.compact_index();
     store.compact_index();
-    while spool.heap_trims() == trims && first.elapsed() < Duration::from_secs(2) {
+    while spool.heap_trims() == trims && observed.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(spool.heap_trims(), trims + 1, "結案請求合併為一次整理");
-    assert!(first.elapsed() >= sw_pal::spool::HEAP_TRIM_MIN_INTERVAL - Duration::from_millis(20),
+    let second = *spool.heap_trim_times_for_test().last().unwrap();
+    assert!(second.duration_since(first) >= sw_pal::spool::HEAP_TRIM_MIN_INTERVAL,
         "沿用原有整理間隔");
     spool.shutdown();
     store.compact_index();
@@ -181,4 +185,32 @@ fn finalized_capture_releases_fragmented_temporary_pages_on_existing_writer() {
     assert!(!cold.writer_running(), "沒有 writer 時不能只為整理空頁建立執行緒");
     assert_eq!(cold.writer_spawn_count(), 0);
     cold.shutdown();
+}
+
+/// N8：結案固定發生在最後一次整理完成與 writer 回鎖之間。
+#[cfg(feature = "test-fakes")]
+#[test]
+fn idle_writer_consumes_close_request_before_exit() {
+    use std::time::Duration;
+    use sw_pal::spool::{ChunkStore, Spool, SpoolOptions};
+    let root = tempfile::tempdir().unwrap();
+    let spool = Spool::open_with(&*sw_pal::spool_fs::native(), &root.path().join("spool"),
+        Arc::new(|_| {}), SpoolOptions { writer_idle: Duration::from_millis(50), ..SpoolOptions::default() }).unwrap();
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (a, b) = (entered.clone(), release.clone());
+    spool.set_idle_trim_hook_for_test(Arc::new(move || { a.wait(); b.wait(); }));
+    let store = ChunkStore::new("idle-race", Some(spool.clone()));
+    store.push("retained", 8);
+    entered.wait();
+    let first = *spool.heap_trim_times_for_test().last().unwrap();
+    store.compact_index();
+    release.wait();
+    assert!(spool.wait_writer_stopped(Duration::from_secs(4)), "請求處理後 writer 必須退出");
+    let times = spool.heap_trim_times_for_test();
+    assert_eq!(times.len(), 2, "回鎖前的新請求須由原 writer 消費");
+    assert!(times[1].duration_since(first) >= sw_pal::spool::HEAP_TRIM_MIN_INTERVAL);
+    assert_eq!(spool.writer_spawn_count(), 1);
+    assert_eq!(store.read(0, 1).unwrap(), vec!["retained"]);
+    spool.shutdown();
 }

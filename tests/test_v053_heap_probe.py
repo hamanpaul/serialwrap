@@ -23,3 +23,31 @@ def test_realloc_address_reuse_is_atomic(tmp_path):
     except subprocess.TimeoutExpired as exc:
         pytest.fail(f"固定時序案例逾時：{exc.stdout!r} {exc.stderr!r}")
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_dump_publishes_only_after_close(tmp_path):
+    import os
+    import select
+    import time
+    source = Path(__file__).resolve().parents[1] / "scripts/rust/memory_probe"
+    probe = (source / "heap_probe.c").read_text().replace("__attribute__((constructor))", "")
+    (tmp_path / "probe_under_test.c").write_text(probe)
+    exe = tmp_path / "dump-test"
+    subprocess.run(["cc", "-O0", "-pthread", "-I", str(tmp_path),
+                    str(source / "dump_test.c"), "-o", str(exe)], check=True, capture_output=True)
+    path = tmp_path / "this-sample.heap"
+    proc = subprocess.Popen([str(exe)], env={**os.environ, "SW_HEAP_DUMP": str(path)},
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert select.select([proc.stdout], [], [], 5)[0], "dump 未到屏障"
+        assert proc.stdout.readline() == b"paused\n"
+        assert not path.exists(), "半份 dump 不得用最終檔名發布"
+        proc.stdin.write(b"x"); proc.stdin.flush()
+        deadline = time.monotonic() + 5
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert path.exists(), "關檔後必須發布成品"
+        assert path.read_text().startswith("mallinfo ")
+    finally:
+        proc.terminate()
+        proc.communicate(timeout=5)

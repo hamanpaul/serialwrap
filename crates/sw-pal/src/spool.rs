@@ -164,6 +164,10 @@ pub struct Spool {
     spawned: AtomicU64,
     #[cfg(feature = "test-fakes")]
     heap_trims: AtomicU64,
+    #[cfg(feature = "test-fakes")]
+    trim_times: Mutex<Vec<Instant>>,
+    #[cfg(feature = "test-fakes")]
+    idle_trim_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for Spool {
@@ -235,6 +239,10 @@ impl Spool {
             spawned: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             heap_trims: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            trim_times: Mutex::new(Vec::new()),
+            #[cfg(feature = "test-fakes")]
+            idle_trim_hook: Mutex::new(None),
         });
         spool.sweep("啟動");
         Some(spool)
@@ -419,7 +427,10 @@ impl Spool {
                                 drop(q);
                                 crate::spool_fs::release_free_heap();
                                 #[cfg(feature = "test-fakes")]
-                                self.heap_trims.fetch_add(1, Ordering::SeqCst);
+                                {
+                                    lock(&self.trim_times).push(Instant::now());
+                                    self.heap_trims.fetch_add(1, Ordering::SeqCst);
+                                }
                                 last_trim = Some(Instant::now());
                                 moved = 0;
                                 q = lock(&self.q);
@@ -437,7 +448,12 @@ impl Spool {
                             drop(q);
                             crate::spool_fs::release_free_heap();
                             #[cfg(feature = "test-fakes")]
-                            self.heap_trims.fetch_add(1, Ordering::SeqCst);
+                            {
+                                    lock(&self.trim_times).push(Instant::now());
+                                    self.heap_trims.fetch_add(1, Ordering::SeqCst);
+                                }
+                            #[cfg(feature = "test-fakes")]
+                            if let Some(hook) = lock(&self.idle_trim_hook).take() { hook(); }
                             moved = 0;
                             q = lock(&self.q);
                             if !q.jobs.is_empty() || self.is_closed() {
@@ -691,6 +707,16 @@ impl Spool {
         self.heap_trims.load(Ordering::SeqCst)
     }
 
+    /// 只供測試：writer 自己記錄的整理完成時間。
+    #[cfg(feature = "test-fakes")]
+    pub fn heap_trim_times_for_test(&self) -> Vec<Instant> { lock(&self.trim_times).clone() }
+
+    /// 只供測試：停在閒置整理完成與回鎖之間，僅執行一次。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_idle_trim_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.idle_trim_hook) = Some(hook);
+    }
+
     /// 只供測試：目前佇列中的 `(總工作數, 仍存活的 Output 數, 已失效的 Output 數)`。
     #[cfg(feature = "test-fakes")]
     pub fn queue_output_counts(&self) -> (usize, usize, usize) {
@@ -807,6 +833,8 @@ struct CaptureInner {
     st: Mutex<ChunkState>,
     spool: Option<Arc<Spool>>,
     warned: AtomicBool,
+    #[cfg(feature = "test-fakes")]
+    compact_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// capture 的段：依序加入、從最舊丟掉、依序號區間讀取。有落地檔時由寫入執行緒把內容搬到檔案。
@@ -835,6 +863,8 @@ impl ChunkStore {
                 st: Mutex::new(ChunkState::default()),
                 spool,
                 warned: AtomicBool::new(false),
+                #[cfg(feature = "test-fakes")]
+                compact_hook: Mutex::new(None),
             }),
         }
     }
@@ -867,7 +897,14 @@ impl ChunkStore {
     }
 
     /// capture 結案後歸還索引空槽；不改動保留的段或序號，寫入執行緒仍以相同鎖更新槽位。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_compact_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.inner.compact_hook) = Some(hook);
+    }
+
     pub fn compact_index(&self) {
+        #[cfg(feature = "test-fakes")]
+        if let Some(hook) = lock(&self.inner.compact_hook).take() { hook(); }
         {
             let mut st = lock(&self.inner.st);
             compact_slots(&mut st.slots, |slots, len| slots.try_reserve_exact(len));
