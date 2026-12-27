@@ -1322,6 +1322,17 @@ struct SecretEchoWindow {
     human_prompt_seen: bool,
 }
 
+impl SecretEchoWindow {
+    /// daemon 或人工送出密碼後，仍在判定或遮罩回顯。
+    fn is_open(&self) -> bool {
+        self.armed.is_some()
+            || !self.released.is_empty()
+            || self.human_input_open
+            || self.human_writes_in_flight > 0
+            || self.human_rx_newlines_pending > 0
+    }
+}
+
 #[derive(Clone)]
 struct HumanSecretMaskState {
     human_input_open: bool,
@@ -1479,6 +1490,8 @@ struct MaskedRxChunk {
     wal_ready: bool,
     /// 尚未解決且只在 reader 停止時丟棄的尾端前綴長度。
     unresolved_suffix_len: usize,
+    /// C9：這一段到達之前或之後，密碼回顯窗口仍開啟；此時不合併發布。
+    secret_open: bool,
 }
 
 /// 記錄 secret 啟用時的 RX 起點；遮罩由整個登入流程的 cleanup 結束。
@@ -3599,6 +3612,12 @@ impl RxShared {
         started_new_line
     }
 
+    /// 測試用：人工密碼送出中（回顯窗口開啟）。
+    #[cfg(feature = "test-fakes")]
+    pub fn open_human_secret_window_for_test(&self, epoch: u64) {
+        self.begin_human_secret_window_write(epoch);
+    }
+
     fn finish_human_secret_window_write(
         &self,
         started_new_line: bool,
@@ -3887,6 +3906,7 @@ impl RxShared {
             bytes: visible,
             wal_ready: true,
             unresolved_suffix_len: 0,
+            secret_open: false,
         }
     }
 
@@ -3958,6 +3978,7 @@ impl RxShared {
             rx_window,
             wal_ready: true,
             unresolved_suffix_len: 0,
+            secret_open: false,
         })
     }
 
@@ -3988,6 +4009,7 @@ impl RxShared {
     /// reader 專用：只發布未構成 secret 的 bytes；已比對前綴若失配或遇行尾一律遮罩，完整命中後停用。
     fn mask_secret_echo(&self, data: &[u8]) -> MaskedRxChunk {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        let open_before = window.is_open();
         let mut immediate = data.to_vec();
         let mut visible = Vec::new();
         let mut rx_window = Vec::new();
@@ -4071,6 +4093,7 @@ impl RxShared {
             )
         });
 
+        let secret_open = open_before || window.is_open();
         drop(window);
         if !data.is_empty() {
             self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
@@ -4081,6 +4104,7 @@ impl RxShared {
             rx_window,
             wal_ready,
             unresolved_suffix_len,
+            secret_open,
         }
     }
 
@@ -4100,6 +4124,7 @@ impl RxShared {
                     .armed
                     .as_ref()
                     .map_or(0, |armed| armed.pending.len()),
+                secret_open: false,
             };
         }
         let mut rx_window = Vec::new();
@@ -4116,6 +4141,7 @@ impl RxShared {
             rx_window,
             wal_ready: true,
             unresolved_suffix_len: 0,
+            secret_open: false,
         }
     }
 
@@ -4142,6 +4168,7 @@ impl RxShared {
                 rx_window,
                 wal_ready: true,
                 unresolved_suffix_len: 0,
+                secret_open: false,
             },
             unresolved,
         )
@@ -8696,8 +8723,10 @@ impl ReaderPublisher<'_> {
         self.ctx.rx.r2f4_before_mask_for_test();
         let chunk = self.ctx.rx.mask_secret_echo(raw);
         let publication_token = if self.may_hold {
-            // 遮罩改動過、或仍在等前綴判定的資料不保留；先前保留的一定先發布，維持到達順序。
+            // 遮罩改動過、仍在等前綴判定，或密碼窗口開啟時的資料不保留；先前保留的一定先發布，維持到達順序。
             let plain = chunk.wal_ready
+                && !chunk.secret_open
+                && !self.ctx.rx.human_password_window_active()
                 && self.deferred_rx.is_empty()
                 && chunk.bytes == raw
                 && chunk.rx_window == raw;

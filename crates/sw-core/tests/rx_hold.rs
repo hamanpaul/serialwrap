@@ -541,6 +541,30 @@ fn reader_without_short_wait_support_never_merges() {
 }
 
 #[test]
+fn open_password_window_never_merges() {
+    // 密碼回顯窗口開啟：沒有被遮罩的換行也要立即送到，console 是否還在都一樣。
+    let port = ReaderRig::new().primed();
+    port.rx.open_human_secret_window_for_test(EPOCH);
+    port.push(b"\r\n");
+    assert_eq!(port.rx.held_rx_len_for_test(), 0);
+    assert_eq!(port.rows().last().unwrap(), b"\r\n");
+    port.stop();
+
+    // 板端正在等密碼。
+    let port = ReaderRig::new().primed();
+    let regex = sw_proto::pyre::compile("Password: $", Default::default()).unwrap();
+    port.rx.set_password_prompt_matcher(Some(Arc::new(regex)), None);
+    port.push(b"Password: ");
+    assert_eq!(port.rx.held_rx_len_for_test(), 0, "密碼提示立即送到");
+    assert_eq!(port.rows().last().unwrap(), b"Password: ");
+    let _ = port.events();
+    port.grant();
+    port.push(b"\r\nwelcome\r\n");
+    assert!(port.rx.held_rx_len_for_test() > 0, "提示結束後恢復合併");
+    port.stop();
+}
+
+#[test]
 fn stop_eof_and_read_error_publish_held_rx_first() {
     let port = ReaderRig::new().primed();
     port.push(b"at-stop");
