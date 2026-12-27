@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use support::*;
 use sw_core::human_console::ConsoleTransportKind;
+use sw_core::login_fsm::LoginOutcome;
 use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_core::op_runner::OpOutcome;
 use sw_core::session_core::{Effect, Effects, LeaseIndexOp, SessionRequest, SessionState};
@@ -15,9 +16,16 @@ use sw_proto::pydict;
 use sw_proto::pyjson::PyValue;
 use sw_pal::traits::Clock;
 
+/// 有 TCP console 連線的 READY session；bridge 帶 listener 端點（沒有 listener 就不會有連線）。
 fn tcp_ready(clients: &[&str]) -> CoreHarness {
     let mut h = CoreHarness::new(SHELL_PROFILE);
-    h.to_ready();
+    h.attach_device();
+    let mut opened = h.opened_bridge(REAL_PATH);
+    opened.console_endpoint = Some("127.0.0.1:50000".into());
+    h.feed(ControlEvent::BridgeOpened { epoch_hint: 0, result: Ok(opened) });
+    let (epoch, fsm_gen) = (h.core.generations().conn_epoch.expect("bridge 已接手"), h.core.generations().fsm_gen);
+    h.feed(ControlEvent::LoginFinished { epoch, fsm_gen, result: LoginOutcome::Ready, after_rx_seq: None });
+    assert_eq!(h.core.state(), SessionState::Ready);
     for client in clients {
         h.connect_stream_console(client, ConsoleTransportKind::TcpTelnet);
     }
