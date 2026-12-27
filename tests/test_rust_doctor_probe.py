@@ -35,6 +35,21 @@ def test_probe_failure_outcomes_match_legacy(mutation):
     assert [(r[0], r[1]) for r in rows] == [(r.returncode, r.stdout) for r in expected]
 
 
+@pytest.mark.parametrize("exit_code", [None, True, 256, 257, -1])
+def test_probe_exit_status_matches_legacy(exit_code):
+    """版本查詢的 SystemExit 仍依原平台退出碼處理，布林值須輸出整數協定。"""
+    prefix = PREFIX + (
+        "sys.version_info=type('Version',(),"
+        f"{{'__getitem__':lambda *_:sys.exit({exit_code!r})}})()\n"
+    )
+    expected = run(prefix + VERSION)
+    actual = run(prefix + PROBE)
+    rows = json.loads(actual.stdout.splitlines()[-1])
+    assert type(rows[0][0]) is int
+    assert rows[0][:2] == [expected.returncode, expected.stdout]
+    assert rows[1][:2] == [0, "6.0.1\n"]
+
+
 @pytest.mark.parametrize("index", [0, 1])
 def test_probe_timeout_retains_other_result(index):
     """一項超時仍保留另一項，且在程序退出前輸出完整協定。"""
