@@ -458,6 +458,10 @@ def rx_full(ctx: Ctx) -> dict[str, float | None]:
     c = rig.RpcConn(d.sock)
     ctx.cleanup.add(c.close)
     nb = int(_p(ctx, "rx_bigout_mb") * 1e6)
+    prior = verify.wal_rows(ctx.root)
+    before_seq = prior[-1]['seq'] if prior else 0
+    board = boards.boards[0]
+    sent_before, log_before = board.sent_total, len(board.log)
     state: dict[str, Any] = {}
 
     def start() -> None:
@@ -476,7 +480,11 @@ def rx_full(ctx: Ctx) -> dict[str, float | None]:
     state["t"].join(120)
     if (state.get("cmd") or {}).get("status") != "done":
         raise RuntimeError(f"大輸出命令未完成：{str(state)[:500]}")
-    verify.command(state["cmd"], f"cat {nb}")
+    expected = len(f'cat {nb}\r\n'.encode()) + nb + len(rig.PROMPT)
+    verify.require(board.sent_total - sent_before == expected and len(board.log) == log_before + 1
+                   and board.log[log_before][0] == f'cat {nb}', '大輸出送端工作量或完成紀錄不符')
+    rows = [r for r in verify.wal_rows(ctx.root) if r['seq'] > before_seq]
+    verify.big_output(state["cmd"], rows, nb)
     return out
 
 
@@ -778,33 +786,14 @@ def memory_capture5(ctx: Ctx) -> dict[str, float | None]:
     c = rig.RpcConn(d.sock)
     ctx.cleanup.add(c.close)
     nbytes = int(_p(ctx, "capture_mb") * 1e6)
-    for _ in range(_p(ctx, "capture_n")):
-        rig.wait_wal_quiet(ctx.root)
-        prior = verify.wal_rows(ctx.root)
-        before_seq = prior[-1]['seq'] if prior else 0
-        before = verify.rx_bytes(ctx.root)
-        board = boards.boards[0]
-        sent_before, log_before = board.sent_total, len(board.log)
-        x = run_cmd(c, f"cat {nbytes}", timeout_s=120, mode="background")
-        wait_command(c, x['cmd_id'], timeout_s=300)
+    captures = {}
+
+    def read_capture(cmd_id):
+        # 每次讀取都完整分頁；最後取樣前再按原 ID 重讀全部五份。
         deadline = time.monotonic() + 300
-        while not boards.idle(0) or len(board.log) == log_before:
-            verify.require(time.monotonic() <= deadline, "capture 的輸出送不完")
-            time.sleep(0.05)
-        rig.wait_wal_quiet(ctx.root)
-        sent = board.sent_total - sent_before
-        expected = len(f'cat {nbytes}\r\n'.encode()) + nbytes + len(rig.PROMPT)
-        verify.require(sent == expected and board.log[log_before:][0][0] == f'cat {nbytes}',
-                       "capture 送端紀錄或工作量不符", {'sent': sent, 'expected': expected})
-        verify.received(ctx.root, before, sent)
-        rows = [r for r in verify.wal_rows(ctx.root) if r['seq'] > before_seq]
-        data = b''.join(base64.b64decode(r['payload_b64']) for r in rows
-                        if r.get('dir') == 'RX' and r.get('com') == 'COM0')
-        verify.command({'status': 'done', 'partial': False, 'stdout': data.decode()}, f'cat {nbytes}')
-        # 先等 capture 收斂，再分頁讀保留尾段，避免跨頁時仍在淘汰。
         pages, cursor = [], 0
         while True:
-            t = _check(c.call("command.result_tail", {"cmd_id": x["cmd_id"], "from_chunk": cursor, "limit": 200}),
+            t = _check(c.call("command.result_tail", {"cmd_id": cmd_id, "from_chunk": cursor, "limit": 200}),
                        "command.result_tail")
             verify.require(not t.get('error_code') and t.get('status') in ('active', 'done'), "capture 終態不符", t)
             verify.require(time.monotonic() <= deadline, "capture 一直未完成")
@@ -817,10 +806,39 @@ def memory_capture5(ctx: Ctx) -> dict[str, float | None]:
             verify.require(isinstance(chunks, list) and isinstance(nxt, int) and nxt >= cursor,
                            'capture 缺少頁面欄位', t)
             if not chunks:
-                break
+                return pages
             verify.require(nxt > cursor, 'capture 游標未推進', t)
             cursor = nxt
-        verify.capture(pages, rows, x['cmd_id'])
+
+    for _ in range(_p(ctx, "capture_n")):
+        rig.wait_wal_quiet(ctx.root)
+        prior = verify.wal_rows(ctx.root)
+        before_seq = prior[-1]['seq'] if prior else 0
+        before = verify.rx_bytes(ctx.root)
+        board = boards.boards[0]
+        sent_before, log_before = board.sent_total, len(board.log)
+        x = run_cmd(c, f"cat {nbytes}", timeout_s=120, mode="background")
+        cmd_id = x.get('cmd_id')
+        verify.require(isinstance(cmd_id, str) and bool(cmd_id) and cmd_id not in captures,
+                       'capture ID 缺少或重複', x)
+        wait_command(c, cmd_id, timeout_s=300)
+        deadline = time.monotonic() + 300
+        while not boards.idle(0) or len(board.log) == log_before:
+            verify.require(time.monotonic() <= deadline, "capture 的輸出送不完")
+            time.sleep(0.05)
+        rig.wait_wal_quiet(ctx.root)
+        sent = board.sent_total - sent_before
+        expected = len(f'cat {nbytes}\r\n'.encode()) + nbytes + len(rig.PROMPT)
+        verify.require(sent == expected and board.log[log_before:][0][0] == f'cat {nbytes}',
+                       "capture 送端紀錄或工作量不符", {'sent': sent, 'expected': expected})
+        verify.received(ctx.root, before, sent)
+        rows = [r for r in verify.wal_rows(ctx.root) if r['seq'] > before_seq]
+        verify.cat_transfer(rows, nbytes)
+        verify.capture(read_capture(cmd_id), rows, cmd_id, before_seq=before_seq)
+        captures[cmd_id] = (rows, before_seq)
+    verify.require(len(captures) == _p(ctx, "capture_n"), 'capture 份數不足')
+    for cmd_id, (rows, before_seq) in captures.items():
+        verify.capture(read_capture(cmd_id), rows, cmd_id, before_seq=before_seq)
     return _mem_values(ctx, d)
 
 

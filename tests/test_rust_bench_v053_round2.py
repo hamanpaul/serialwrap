@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -85,29 +86,124 @@ def test_cat_crosses_refill_boundary_and_rejects_one_missing_byte():
         verify.command(cmd(data[:65536] + data[65537:]), 'cat 1000000')
 
 
+def capture_baseline(rows, cmd_id='x', from_seq=1):
+    """重播 Python 的逐塊清理與 capture API，不另寫淘汰或分頁算法。"""
+    from sw_core.constants import BG_CAPTURE_MAX_BYTES
+    from sw_core.session_manager import BackgroundCapture, SessionManager, clean_text
+    cap = BackgroundCapture(cmd_id, 'session', from_seq, 1.0, '', status='done')
+    for row in rows:
+        if row.get('dir') != 'RX' or row.get('com') != 'COM0':
+            continue
+        chunk = clean_text(base64.b64decode(row['payload_b64']).decode('utf-8', 'replace'))
+        if chunk:
+            cap.add_chunk(chunk, BG_CAPTURE_MAX_BYTES)
+            cap.last_seq = row['seq']
+    manager = object.__new__(SessionManager)
+    manager._lock = threading.RLock()
+    manager._background = {cmd_id: cap}
+    pages, cursor = [], 0
+    while True:
+        page = manager.get_background_result(cmd_id, from_chunk=cursor, limit=200)
+        pages.append(page)
+        if not page['chunks']:
+            return pages
+        cursor = page['next_chunk']
+
+
+def rx_rows(data, offset=0, size=8192):
+    return [{'seq': offset+i//size+1, 'dir': 'RX', 'com': 'COM0',
+             'payload_b64': base64.b64encode(data[i:i+size]).decode()}
+            for i in range(0, len(data), size)]
+
+
 @pytest.mark.process_rpc
 def test_capture_accepts_contract_eviction_but_rejects_wrong_tail_and_cursor():
-    from sw_core.constants import BG_CAPTURE_MAX_BYTES
-    # 保留完整 10 MB 負載，WAL 的每段也就是 capture 的 RX chunk。
     data = b'cat 10000000\r\n' + board_output(10000000) + rig.PROMPT
-    chunks = [data[i:i+65536].decode() for i in range(0, len(data), 65536)]
-    retained, dropped = list(chunks), 0
-    while sum(map(len, retained)) > BG_CAPTURE_MAX_BYTES and len(retained) > 1:
-        retained.pop(0)
-        dropped += 1
-    rows = [{'seq': i+1, 'dir': 'RX', 'com': 'COM0', 'payload_b64': base64.b64encode(c.encode()).decode()}
-            for i, c in enumerate(chunks)]
-    page = {'ok': True, 'status': 'done', 'cmd_id': 'x', 'error_code': None, 'from_seq': 1,
-            'last_seq': len(rows), 'from_chunk': 0, 'next_chunk': len(chunks),
-            'dropped_chunks': dropped, 'lost': True, 'chunks': retained}
-    verify.capture([page], rows, 'x')
-    for key, value in [('next_chunk', len(chunks)+1), ('dropped_chunks', dropped+1),
-                       ('lost', False), ('from_seq', 2), ('last_seq', len(rows)-1),
-                       ('chunks', retained[:-1] + ['wrong'])]:
-        bad = copy.deepcopy(page)
-        bad[key] = value
+    rows = rx_rows(data)
+    # 清理後的空塊不占 chunk，也不能推進 last_seq。
+    rows.append({**rows[-1], 'seq': rows[-1]['seq']+1, 'payload_b64': 'Bw=='})
+    pages = capture_baseline(rows)
+    verify.capture(pages, rows, 'x')
+    first = pages[0]
+    for key, value in [('next_chunk', first['next_chunk']+1),
+                       ('dropped_chunks', first['dropped_chunks']+1), ('lost', False),
+                       ('from_seq', 2), ('last_seq', rows[-1]['seq']),
+                       ('chunks', first['chunks'][:-1] + ['wrong'])]:
+        bad = copy.deepcopy(pages)
+        bad[0][key] = value
         with pytest.raises(RuntimeError):
-            verify.capture([bad], rows, 'x')
+            verify.capture(bad, rows, 'x')
+
+
+@pytest.mark.parametrize(('start', 'end'), [(0, 100), (99, 1000000)])
+@pytest.mark.process_rpc
+def test_capture_rejects_sequence_range_outside_actual_work(start, end):
+    rows = rx_rows(b'A', offset=99)
+    pages = capture_baseline(rows, from_seq=100)
+    for page in pages:
+        page.update(from_seq=start, last_seq=end)
+    with pytest.raises(RuntimeError):
+        verify.capture(pages, rows, 'x')
+
+
+@pytest.mark.parametrize(('start', 'valid'), [(90, False), (91, True), (98, True), (99, False)])
+@pytest.mark.process_rpc
+def test_capture_start_is_after_watermark_and_at_or_before_command_tx(start, valid):
+    rows = [{'seq': 98, 'dir': 'TX', 'com': 'COM0', 'cmd_id': 'x'}, *rx_rows(b'A', offset=99)]
+    pages = capture_baseline(rows, from_seq=start)
+    if valid:
+        verify.capture(pages, rows, 'x', before_seq=90)
+    else:
+        with pytest.raises(RuntimeError):
+            verify.capture(pages, rows, 'x', before_seq=90)
+
+
+@pytest.mark.parametrize('n', [1_000_000, 4_000_000])
+@pytest.mark.process_rpc
+def test_big_output_uses_baseline_window_after_full_sender_and_wal(tmp_path, monkeypatch, n):
+    from sw_core.session_manager import SessionManager
+    from sw_core.uart_io import UARTBridge
+    data = f'cat {n}\r\n'.encode() + board_output(n) + rig.PROMPT
+    bridge = UARTBridge('COM0', 'unused', SimpleNamespace(), None)
+    bridge._append_rx_text(data)
+    manager = object.__new__(SessionManager)
+    stdout = manager._extract_command_stdout(bridge.rx_text_from(0), f'cat {n}', r'(?m)^root@prplOS:.*# ')
+    assert 0 < len(stdout) < 131072
+    ctx = scenarios.Ctx('rx_full', 'base', tmp_path, tmp_path, {},
+                        {'rx_full_mb': 1, 'rx_bigout_mb': n/1e6})
+    boards = SimpleNamespace(boards=[SimpleNamespace(sent_total=0, log=[])])
+    monkeypatch.setattr(ctx, 'boards', lambda *_: boards)
+    monkeypatch.setattr(ctx, 'daemon', lambda *_: SimpleNamespace(sock='unused'))
+    monkeypatch.setattr(rig, 'RpcConn', lambda *_: SimpleNamespace(close=lambda: None))
+    stored = []
+    monkeypatch.setattr(verify, 'wal_rows', lambda *_: list(stored))
+    def measure(c, d, b, start, count, done=None):
+        if done is None:
+            return 1.0
+        start()
+        stored.extend(rx_rows(data))
+        b.boards[0].sent_total += len(data)
+        b.boards[0].log.append((f'cat {n}', 0, 1))
+        return 2.0
+    monkeypatch.setattr(scenarios, '_rx_cpu_per_mb', measure)
+    result = {'status': 'done', 'partial': False, 'stdout': stdout}
+    monkeypatch.setattr(scenarios, 'run_cmd', lambda *_, **__: result)
+    assert scenarios.rx_full(ctx)['guard.cmd_bigout_cpu_ms_per_mb'] == 2.0
+    # 全量 WAL 和視窗尾段缺一不可。
+    for corrupt in ('stdout', 'wal', 'sender'):
+        stored.clear()
+        def broken_measure(*args, **kwargs):
+            value = measure(*args, **kwargs)
+            if kwargs.get('done') is not None:
+                if corrupt == 'wal':
+                    stored[0]['payload_b64'] = base64.b64encode(b'wrong').decode()
+                elif corrupt == 'sender':
+                    boards.boards[0].sent_total -= 1
+            return value
+        monkeypatch.setattr(scenarios, '_rx_cpu_per_mb', broken_measure)
+        result['stdout'] = stdout[:-1] if corrupt == 'stdout' else stdout
+        with pytest.raises(RuntimeError):
+            scenarios.rx_full(ctx)
 
 
 @pytest.mark.parametrize(('remaining', 'last', 'valid'), [(15, 30, False), (31, 30, True), (31, 32, False)])
@@ -144,32 +240,36 @@ def test_namespace_script_requires_private_devpts():
     assert 'set -e' in runner.NS_SCRIPT
 
 
+@pytest.mark.parametrize('fault', [None, 'duplicate', 'evicted', 'early_start', 'late_end'])
 @pytest.mark.process_rpc
-def test_capture_scenario_finishes_full_work_before_memory_sample(tmp_path, monkeypatch):
+def test_capture_scenario_finishes_full_work_before_memory_sample(tmp_path, monkeypatch, fault):
     n = 10_000_000
     data = f'cat {n}\r\n'.encode() + board_output(n) + rig.PROMPT
-    chunks = [data[i:i+65536].decode() for i in range(0, len(data), 65536)]
-    rows = [{'seq': i+1, 'dir': 'RX', 'com': 'COM0',
-             'payload_b64': base64.b64encode(c.encode()).decode()} for i, c in enumerate(chunks)]
-    from sw_core.constants import BG_CAPTURE_MAX_BYTES
-    retained, dropped = list(chunks), 0
-    while sum(map(len, retained)) > BG_CAPTURE_MAX_BYTES and len(retained) > 1:
-        retained.pop(0)
-        dropped += 1
     board = SimpleNamespace(sent_total=0, log=[])
     boards = SimpleNamespace(boards=[board], idle=lambda _: True)
     ctx = scenarios.Ctx('memory_capture5', 'base', tmp_path, tmp_path, {}, {'capture_n': 5, 'capture_mb': 10})
     monkeypatch.setattr(ctx, 'boards', lambda *_: boards)
     monkeypatch.setattr(ctx, 'daemon', lambda *_: SimpleNamespace(sock='unused'))
     monkeypatch.setattr(rig, 'wait_wal_quiet', lambda *_: None)
-    stored, count = [], []
+    stored, captures, reads, count = [], {}, [], []
     def send(*_, **__):
-        offset = len(stored)
-        stored.extend([{**r, 'seq': r['seq'] + offset} for r in rows])
+        offset = stored[-1]['seq'] if stored else 0
+        cmd_id = 'x' if fault == 'duplicate' else f'capture-{len(count)}'
+        tx = {'seq': offset+1, 'dir': 'TX', 'com': 'COM0', 'cmd_id': cmd_id,
+              'payload_b64': base64.b64encode(f'cat {n}\n'.encode()).decode()}
+        rows = rx_rows(data, offset=offset+1)
+        stored.extend([tx, *rows])
+        captures[cmd_id] = capture_baseline(rows, cmd_id, from_seq=offset+1)
+        if fault == 'early_start' and count:
+            for page in captures[cmd_id]:
+                page['from_seq'] = 1
+        if fault == 'late_end':
+            for page in captures[cmd_id]:
+                page['last_seq'] += 1000000
         board.sent_total += len(data)
         board.log.append((f'cat {n}', 0, 1))
-        count.append(1)
-        return {'ok': True, 'cmd_id': 'x'}
+        count.append(cmd_id)
+        return {'ok': True, 'cmd_id': cmd_id}
     monkeypatch.setattr(scenarios, 'run_cmd', send)
     monkeypatch.setattr(scenarios, 'wait_command', lambda *_, **__: {'status': 'done'})
     monkeypatch.setattr(verify, 'wal_rows', lambda *_: list(stored))
@@ -180,18 +280,23 @@ def test_capture_scenario_finishes_full_work_before_memory_sample(tmp_path, monk
         def close(self):
             pass
         def call(self, method, params):
-            cursor = params['from_chunk']
-            return {'ok': True, 'status': 'done', 'cmd_id': 'x', 'error_code': None,
-                    'from_seq': len(stored)-len(rows)+1, 'last_seq': len(stored),
-                    'from_chunk': cursor, 'next_chunk': len(chunks),
-                    'dropped_chunks': dropped, 'lost': cursor < dropped,
-                    'chunks': retained if cursor == 0 else []}
+            cmd_id, cursor = params['cmd_id'], params['from_chunk']
+            reads.append((len(count), cmd_id))
+            if fault == 'evicted' and len(count) == 5 and cmd_id != count[-1]:
+                return {'ok': False, 'error_code': 'CMD_NOT_FOUND', 'cmd_id': cmd_id}
+            return next(copy.deepcopy(p) for p in captures[cmd_id] if p['from_chunk'] == cursor)
     monkeypatch.setattr(rig, 'RpcConn', Conn)
     def sample(*_):
-        assert len(count) == 5 and board.sent_total == 5*len(data)
+        assert len(count) == len(set(count)) == 5 and board.sent_total == 5*len(data)
+        assert {cmd_id for total, cmd_id in reads if total == 5} == set(count)
+        assert fault is None, '損壞的 capture 不可產生記憶體數字'
         return {'memory.rss_kb.capture5': 123.0}
     monkeypatch.setattr(scenarios, '_mem_values', sample)
-    assert scenarios.memory_capture5(ctx) == {'memory.rss_kb.capture5': 123.0}
+    if fault is None:
+        assert scenarios.memory_capture5(ctx) == {'memory.rss_kb.capture5': 123.0}
+    else:
+        with pytest.raises(RuntimeError):
+            scenarios.memory_capture5(ctx)
 
 
 @pytest.mark.posix_pty
@@ -261,5 +366,20 @@ assert Path('/run/systemd/system').is_dir(), '缺少拋棄式 systemd 存在標�
 assert not Path('/run/systemd/private').exists(), '不可存取主機 systemd socket'
 '''
     p = subprocess.run(['unshare', *runner.NS_FLAGS, 'sh', '-c', runner.NS_SCRIPT, 'sh',
+                        sys.executable, '-c', code], text=True, capture_output=True, timeout=15)
+    assert p.returncode == 0, p.stderr
+
+
+@pytest.mark.process_rpc
+def test_namespace_script_succeeds_with_empty_run():
+    import subprocess
+    import sys
+    # 能力探測不執行受測 NS_SCRIPT，避免待修缺陷讓成功測試被略過。
+    probe = subprocess.run(['unshare', *runner.NS_FLAGS, 'true'], capture_output=True, timeout=15)
+    if probe.returncode:
+        pytest.skip('環境無私有 namespace，量測同樣拒收')
+    code = "from pathlib import Path; assert Path('/run/user').is_dir(); assert Path('/run/systemd/system').is_dir(); assert not Path('/run/host-sentinel').exists(); assert not Path('/run/systemd/private').exists()"
+    script = 'set -e; mount -t tmpfs tmpfs /run; touch /run/host-sentinel; ' + runner.NS_SCRIPT
+    p = subprocess.run(['unshare', *runner.NS_FLAGS, 'sh', '-c', script, 'sh',
                         sys.executable, '-c', code], text=True, capture_output=True, timeout=15)
     assert p.returncode == 0, p.stderr

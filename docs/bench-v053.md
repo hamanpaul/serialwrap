@@ -161,10 +161,12 @@ UDS 與 TCP 的回歸各自記錄真正交給 OS 的 poll 期限；移除任一 
 
 Linux `doctor` 必須包含完整安裝入口的全部檢查，且必要項目成功；只有產品既定的 advisory 項目可依 advisory 回報。runtime 的 Python／PyYAML 必須有實際版本。`READY` 同時核對每一組 COM 與裝置配對。WAL 尾端查詢以穩定磁碟快照決定範圍，另驗證 daemon 自報序號，必須讀到最後 20 筆及正確內容。
 
-假板大輸出沿用每 65,536 bytes 重新從固定列開頭填充的工作量。五次 10 MB capture 先以送端完成紀錄、實送量及 WAL 全量內容證明傳輸，再按 Python 基線的保留字元上限逐段重播，核對保留尾段、終態、絕對游標、`lost` 與 `dropped_chunks`。正常淘汰可通過，缺段或錯誤淘汰紀錄仍拒收。boot-quiet RX 記錄查詢前的單調時刻及最後一個 byte 的送出時刻，整段工作必須落在觀測期限內。
+假板大輸出沿用每 65,536 bytes 重新從固定列開頭填充的工作量。前景 1 MB／4 MB 命令先以送端完成紀錄、實送量及 WAL 全量內容核對傳輸，再呼叫 Python 基線的 RX 視窗與 stdout 擷取方法，精確比對 131,072 字元視窗內的輸出尾段；不要求 stdout 保存整份負載。所有成果核對都在計時結束後執行。
+
+五次 10 MB capture 同樣先以送端及 WAL 證明全量傳輸；每個 WAL RX 塊各自呼叫基線 `clean_text`，略過空塊後以 `BackgroundCapture.add_chunk` 重播保留與淘汰，核對保留尾段、終態、絕對游標、`lost` 與 `dropped_chunks`。五份必須有不同的命令 ID，記憶體取樣前再按各自原 ID 完整分頁讀回並驗證，拒收只剩最新一份的情況。每份 `from_seq` 必須晚於送出前 WAL 水位且不晚於該命令的 TX；`last_seq` 必須等於最後一筆清理後非空、實際納入 capture 的 RX 序號。正常淘汰可通過，缺段或錯誤淘汰紀錄仍拒收。boot-quiet RX 記錄查詢前的單調時刻及最後一個 byte 的送出時刻，整段工作必須落在觀測期限內。
 
 使用 console 的 worker（`idle_console1`、`command_echo`、`mixed_main`）強制建立私有 devpts；host 對照仍保留主機 PID 視野。既有 pidns 與 mgmt worker 同樣使用私有 devpts。user namespace 將啟動者映射為 namespace 內的 root，讓 devpts 掛載可執行；基準與候選使用相同身分。所有掛載步驟必須成功，缺少 namespace 能力即拒收。開啟 console 前核對 devpts 與外層不同、daemon 在同一 mount namespace，且該 PTY 的 master 確由該 daemon 持有；開啟後再次核對，才進入 raw 模式或寫入。HOME、XDG 與服務管理替身仍全部位於拋棄式沙箱。
 
 新增的送出時刻與靜默窗證據只放在原始資料的額外欄位；既有原始檔仍可用 `report` 重算。本節修正不會把舊資料的失敗或證據不足改成通過。
 
-管理情境在私有 `/run/systemd` tmpfs 建立 `system` 存在標記，供 WSL 的 on-demand setup 判定前置條件；manager socket 保持不存在，服務管理仍全部走替身。缺少這個標記時 setup 會提出修改 WSL 設定的 `pending_sudo`，該結果仍須拒收，不能產生量測數字。
+worker 先將整個 `/run` 掛成私有 tmpfs，再建立 `user` 與 `systemd/system` 目錄，不依賴主機已存在掛載點；即使外層 `/run` 為空也能執行。管理情境使用其中的 `systemd/system` 存在標記，供 WSL 的 on-demand setup 判定前置條件；manager socket 保持不存在，服務管理仍全部走替身。缺少這個標記時 setup 會提出修改 WSL 設定的 `pending_sudo`，該結果仍須拒收，不能產生量測數字。

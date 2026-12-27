@@ -23,8 +23,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 NS_FLAGS = ["--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "--mount", "--net", "--ipc"]
 NS_SCRIPT = ('set -e; mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts; '
              'if [ ! -L /dev/ptmx ]; then mount --bind /dev/pts/ptmx /dev/ptmx; fi; '
-             'mount -t tmpfs tmpfs /run/user; mount -t tmpfs tmpfs /run/systemd; '
-             'mkdir -p /run/systemd/system; '
+             'mount -t tmpfs tmpfs /run; '
+             'mkdir -p /run/user /run/systemd/system; '
              'exec "$@"')
 _PIDNS_OK: bool | None = None
 

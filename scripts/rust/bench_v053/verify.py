@@ -50,11 +50,48 @@ def command(result, cmdline):
         require(cmdline[5:].replace('"', '') in out.splitlines(), 'echo 輸出內容不符', result)
     elif cmdline.startswith('cat '):
         n = int(cmdline.split()[1])
-        # 假板的固定 ROW 不含空白行；命令擷取會正規化 CRLF。
-        from .rig import ROW
-        block = (ROW * (65536 // len(ROW) + 1))[:65536]
-        expected = (block * (n // 65536) + block[:n % 65536]).decode().replace('\r\n', '\n')
+        expected = cat_payload(n).decode().replace('\r\n', '\n')
         require(expected in out.replace('\r\n', '\n'), f'cat {n} 輸出截斷或不符', {'stdout_len': len(out)})
+
+
+def cat_payload(n):
+    """直接重用假板填充規則，避免驗證器自行計算另一份負載。"""
+    from .rig import Boards
+    from types import SimpleNamespace
+    boards = object.__new__(Boards)
+    board = SimpleNamespace(out=bytearray(), flood_left=n, tail=b'')
+    chunks = []
+    while board.flood_left:
+        boards._refill(board)
+        chunks.append(bytes(board.out))
+        board.out.clear()
+    return b''.join(chunks)
+
+
+def cat_transfer(rows, n):
+    """WAL 必須包含假板的完整回顯、分塊負載與 prompt。"""
+    from .rig import PROMPT
+    expected = f'cat {n}\r\n'.encode() + cat_payload(n) + PROMPT
+    actual = b''.join(base64.b64decode(r['payload_b64']) for r in rows
+                      if r.get('dir') == 'RX' and r.get('com') == 'COM0')
+    require(actual == expected, 'cat 全量 WAL 內容不符', {'expected': len(expected), 'actual': len(actual)})
+    return actual
+
+
+def big_output(result, rows, n):
+    """全量另由 WAL 證明；stdout 依 Python 的 RX 視窗與擷取規則核對。"""
+    from sw_core.session_manager import SessionManager
+    from sw_core.uart_io import UARTBridge
+    from types import SimpleNamespace
+    data = cat_transfer(rows, n)
+    bridge = UARTBridge('COM0', 'unused', SimpleNamespace(), None)
+    bridge._append_rx_text(data)  # 僅記憶體操作，不啟動 bridge 或開埠。
+    manager = object.__new__(SessionManager)
+    expected = manager._extract_command_stdout(bridge.rx_text_from(0), f'cat {n}', r'(?m)^root@prplOS:.*# ')
+    require(result.get('status') == 'done' and not result.get('error_code') and result.get('partial') is False,
+            '大輸出命令未完整完成', result)
+    require(result.get('stdout') == expected, '大輸出 stdout 視窗尾段不符',
+            {'expected_len': len(expected), 'actual_len': len(result.get('stdout') or '')})
 
 
 def mixed_commands(commands, duration):
@@ -238,23 +275,31 @@ def wal_tail_params(result, rows):
     return {'from_seq': last - 20, 'to_seq': last, 'limit': 1000}
 
 
-def capture(pages, rows, cmd_id):
+def capture(pages, rows, cmd_id, *, before_seq=None):
     """按 Python 基線的 chunk 上限重播 WAL，精確核對尾段、游標與正常淘汰。"""
     from sw_core.constants import BG_CAPTURE_MAX_BYTES
+    from sw_core.session_manager import BackgroundCapture, clean_text
+    require(bool(pages), 'capture 缺少頁面')
     first = pages[0]
     start, end = first.get('from_seq'), first.get('last_seq')
     require(isinstance(start, int) and isinstance(end, int) and end >= start, 'capture 缺少序號範圍', first)
     rx = [r for r in rows if r.get('dir') == 'RX' and r.get('com') == 'COM0']
-    require(bool(rx) and start <= rx[0]['seq'] and end >= rx[-1]['seq'],
-            'capture 範圍漏掉本次傳輸', first)
-    chunks = [base64.b64decode(r['payload_b64']).decode('utf-8', 'replace') for r in rx]
-    chunks = [c for c in chunks if c]
-    require(bool(chunks), 'capture 沒有對應 WAL RX')
-    total, dropped = sum(map(len, chunks)), 0
-    while total > BG_CAPTURE_MAX_BYTES and len(chunks) - dropped > 1:
-        total -= len(chunks[dropped])
-        dropped += 1
-    retained = chunks[dropped:]
+    require(bool(rx), 'capture 沒有對應 WAL RX')
+    watermark = rows[0]['seq'] - 1 if before_seq is None else before_seq
+    tx = [r for r in rows if r.get('dir') == 'TX' and r.get('com') == 'COM0' and r.get('cmd_id') == cmd_id]
+    if before_seq is not None:
+        require(bool(tx), 'capture 缺少本次命令 TX 界線', cmd_id)
+    boundary = tx[0]['seq'] if tx else rx[0]['seq']
+    require(watermark < start <= boundary <= rx[0]['seq'], 'capture 起點超出本次命令範圍', first)
+    expected = BackgroundCapture(cmd_id, 'COM0', start, 1.0, '', status='done')
+    for row in rx:
+        chunk = clean_text(base64.b64decode(row['payload_b64']).decode('utf-8', 'replace'))
+        if chunk:
+            expected.add_chunk(chunk, BG_CAPTURE_MAX_BYTES)
+            expected.last_seq = row['seq']
+    retained, dropped = list(expected.chunks), expected.dropped_chunks
+    require(bool(retained), 'capture 沒有對應 WAL RX')
+    require(end == expected.last_seq, 'capture 終點不等於最後納入的 RX 序號', first)
     cursor, actual = 0, []
     for page in pages:
         success(page, 'command.result_tail')
