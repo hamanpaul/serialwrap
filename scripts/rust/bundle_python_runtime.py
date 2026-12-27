@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """組裝 Stage 1／2 bundle 的 ``py/``（v053 E3 P1、P2、P7；mkbundle.sh 與測試共用）。
 
-產生的版面（不建 venv，沒有 pip、activate、include、直譯器複本與 ``__pycache__``）::
+產生的版面（不建 venv，沒有 pip、activate、include、直譯器複本；僅 yaml 附 unchecked-hash 編譯檔）::
 
     bin/python3                          啟動檔：scripts/rust/bundle-python3-launcher 的位元組，權限 0755
     pyvenv.cfg                           固定五個鍵；home = /usr/bin，綁定 /usr/bin/python3.12
@@ -19,6 +19,7 @@ import importlib.metadata
 import os
 import pathlib
 import platform
+import py_compile
 import shutil
 import subprocess
 import sys
@@ -143,6 +144,12 @@ def assemble(py_dir: pathlib.Path, repo: pathlib.Path, version: str) -> pathlib.
     _write_pyvenv(py_dir, _interpreter_version())
 
     _copy_tree(yaml_package, site / "yaml", "PyYAML")
+    # YD3：只預編譯 yaml；固定 co_filename，不把建置目錄或時間寫入編譯檔。
+    for source in sorted((site / "yaml").rglob("*.py")):
+        py_compile.compile(
+            str(source), dfile=source.relative_to(py_dir).as_posix(), doraise=True,
+            invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        )
     _copy_tree(yaml_dist, site / yaml_dist.name, "PyYAML dist-info")
     _copy_tree(sw_core, py_dir / "sw_core", "sw_core")
     _copy_tree(sw_core, site / "sw_core", "sw_core")

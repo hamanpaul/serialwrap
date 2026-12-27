@@ -110,3 +110,17 @@ C8 收尾的 `health.status` 保留一次 console 持有者全掃描與一次 da
 `tests/test_rust_doctor_probe.py` 直接執行原有兩段 Python 與合併腳本，對照
 版本異常、匯入失敗、缺少版本屬性、非字串／空白版本及單項卡住的結果。
 本項未修改安裝驗證、行程身分、fsync、journal 或復原流程。
+
+### 僅限 PyYAML 的編譯檔（YD3）
+
+先完成 YD1、YD2 的候選 `9136432ec`，六輪 AB／BA 交錯量測的 doctor 中位數為
+90.671 → 48.799 ms，仍超過 40 ms，因此才啟用 YD3。當時 load 最高 9.91，
+量測台維持 `INVALID`，此處中位數只描述原始樣本，不作正式達標判定。
+
+建包時只編譯 `yaml/**/*.py`，使用 `PycInvalidationMode.UNCHECKED_HASH`，
+`co_filename` 固定為 `py/` 之下的相對路徑；不含建置目錄或時間。來源複製時仍
+排除所有既有編譯檔，不預編譯 `sw_core` 或其他套件。一般部署檔清單會將這些
+編譯檔列入 `SHA256SUMS`，runtime 與 manifest entry 的 `-I -B` 均不變。
+回歸測試逐檔核對 magic、unchecked-hash 旗標、來源雜湊與檔名，並比較兩次
+建包的完整內容與權限；原本禁止所有 bytecode 的斷言，僅依本輪 YD3 裁決對
+`yaml/` 開放，其他套件與 daemon 啟動後不得新增檔案的斷言仍保留。

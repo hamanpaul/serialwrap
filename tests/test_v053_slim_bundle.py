@@ -4,7 +4,7 @@
   ``/usr/bin/python3.12``。``sys.*``、``-I -B``、PyYAML（含 C 擴充）、結束碼與 SIGTERM／SIGINT 必須與 0.5.2 的
   直譯器複本相同；對照組以 0.5.2 的建法（``python3.12 -m venv --copies --without-pip``）在同一主機現場建立。
   主機沒有 Python 3.12 時，stderr 印一行可照做的說明並回非 0。
-- P2：``py/`` 不含 pip、不含 ``python``／``python3.12`` 複本、不含 ``__pycache__``；兩份 ``sw_core`` 都保留。
+- P2：``py/`` 不含 pip、不含 ``python``／``python3.12`` 複本；YD3 僅允許 yaml 的 unchecked-hash 編譯檔，兩份 ``sw_core`` 都保留。
 - P3：Stage 3 身分核對（``tools/stage3``）在啟動檔之後仍判對；判不了的一律視為未知，不誤判成本安裝。
 - P5：Windows zip 根目錄 ``bin\\`` 仍有工具在讀，依條件句保留（回報用的對照格）。
 - P7：同一份輸入組兩次 ``py/``，內容清單與雜湊相同。
@@ -312,12 +312,14 @@ def _repo_sw_core() -> dict[str, str]:
 
 @pytest.mark.process_rpc
 def test_p2_runtime_has_no_pip_interpreter_copies_or_bytecode(pair):
-    """P2：沒有 pip、沒有 python／python3.12 複本、沒有 __pycache__；兩份 sw_core 都在且與 repo 相同。"""
+    """P2／YD3：沒有 pip、直譯器複本；yaml 以外沒有編譯檔，兩份 sw_core 都與 repo 相同。"""
     launcher, _ = pair
     rels = [path.relative_to(launcher).as_posix() for path in _walk(launcher)]
     assert sorted(os.listdir(launcher / "bin")) == ["python3"]
     assert not [rel for rel in rels if any(part == "pip" or part.startswith("pip-") for part in rel.split("/"))]
-    assert not [rel for rel in rels if "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".pyo"))]
+    bytecode = [rel for rel in rels if "__pycache__" in rel.split("/") or rel.endswith((".pyc", ".pyo"))]
+    assert bytecode and all(rel.startswith(f"{SITE_REL}/yaml/") for rel in bytecode)
+    assert not [rel for rel in bytecode if rel.endswith(".pyo")]
     assert not [rel for rel in rels if (launcher / rel).is_symlink()]
     assert not (launcher / "include").exists() and not (launcher / "lib64").exists()
     expected = _repo_sw_core()

@@ -1027,6 +1027,7 @@ fn decode_probe(value: &PyValue) -> Option<RuntimeRun> {
         else { RuntimeRun::NonZero(rc) })
 }
 
+#[inline(never)]
 fn runtime_results(env: &dyn sw_pal::SysEnv, runtime: Result<String, String>) -> [Check; 2] {
     let runtime = match runtime {
         Ok(runtime) => runtime,
@@ -2299,37 +2300,36 @@ fn check_console_ports(ctx: &mut CliCtx) -> Option<Check> {
 }
 
 /// 執行全部檢查（平台清單以 `caps.path_flavor` 選擇；只有找到 manifest 時才附加 `version_pairing`）。
+#[inline(never)]
 pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
     let windows = ctx.p.caps.path_flavor == PalPathFlavor::Windows;
     let state = manifest_state(ctx);
     let retired = python_daemon_retired(&state);
-    let env = ctx.p.env.as_ref();
+    let env = ctx.p.env.clone();
     let runtime = if retired { None } else { Some(daemon_runtime(ctx, &state)) };
-    std::thread::scope(|scope| {
-        // 只把互不相依的 runtime 探測交給 worker；其餘檢查仍依固定清單收集。
-        let worker = runtime.map(|runtime| scope.spawn(move || runtime_results(env, runtime)));
-        let mut checks = Vec::new();
-        if windows && !stage2_rust_daemon(&state) {
-            checks.push(guard_check("pyserial", &mut || check_module(ctx, &state, "pyserial", PYSERIAL_CODE, FIX_PYSERIAL)));
+    // worker 只持有可共享的環境；不借用 CLI 上下文，固定清單仍在主執行緒收集。
+    let worker = runtime.map(|runtime| std::thread::spawn(move || runtime_results(env.as_ref(), runtime)));
+    let mut checks = Vec::new();
+    if windows && !stage2_rust_daemon(&state) {
+        checks.push(guard_check("pyserial", &mut || check_module(ctx, &state, "pyserial", PYSERIAL_CODE, FIX_PYSERIAL)));
+    }
+    for &(name, platforms, action) in DOCTOR_CHECKS {
+        if platforms & (if windows { 2 } else { 1 }) != 0 {
+            checks.push(guard_check(name, &mut || action(ctx, &state)));
         }
-        for &(name, platforms, action) in DOCTOR_CHECKS {
-            if platforms & (if windows { 2 } else { 1 }) != 0 {
-                checks.push(guard_check(name, &mut || action(ctx, &state)));
-            }
-        }
-        if let Some(check) = guard_optional("console_ports", &mut || check_console_ports(ctx)) { checks.push(check); }
-        if let Some(check) = guard_optional("version_pairing", &mut || check_version_pairing(ctx, &state)) { checks.push(check); }
-        let runtime = worker.map(|worker| worker.join().unwrap_or_else(|_| [
-            unrunnable("python", "runtime probe panicked"), unrunnable("pyyaml", "runtime probe panicked")
-        ])).unwrap_or_else(|| [retired_runtime_check("python"), retired_runtime_check("pyyaml")]);
-        checks.splice(0..0, runtime);
-        let advisory = if windows { DOCTOR_ADVISORY_CHECKS_WIN } else { DOCTOR_ADVISORY_CHECKS };
-        for check in &mut checks {
-            check.advisory = advisory.contains(&check.check)
-                || (retired && RETIRED_RUNTIME_CHECKS.contains(&check.check));
-        }
-        checks
-    })
+    }
+    if let Some(check) = guard_optional("console_ports", &mut || check_console_ports(ctx)) { checks.push(check); }
+    if let Some(check) = guard_optional("version_pairing", &mut || check_version_pairing(ctx, &state)) { checks.push(check); }
+    let runtime = worker.map(|worker| worker.join().unwrap_or_else(|_| [
+        unrunnable("python", "runtime probe panicked"), unrunnable("pyyaml", "runtime probe panicked")
+    ])).unwrap_or_else(|| [retired_runtime_check("python"), retired_runtime_check("pyyaml")]);
+    for check in runtime.into_iter().rev() { checks.insert(0, check); }
+    let advisory = if windows { DOCTOR_ADVISORY_CHECKS_WIN } else { DOCTOR_ADVISORY_CHECKS };
+    for check in &mut checks {
+        check.advisory = advisory.contains(&check.check)
+            || (retired && RETIRED_RUNTIME_CHECKS.contains(&check.check));
+    }
+    checks
 }
 
 type DoctorAction = fn(&mut CliCtx, &ManifestState) -> Check;
