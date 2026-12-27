@@ -1,14 +1,14 @@
-# 發布執行檔的建置設定與量測（0.5.3 E4）
+# 發布執行檔的建置設定與量測（0.5.3 E5～E9）
 
-對應 0.5.3 裁決「執行檔瘦身」R3、R5～R9。第 3 節的量測規則在量測開始前就已提交（commit `3b35a849`），結果出來後沒有改過；本輪只動了其中一處（R8 的取出方式由 `git archive` 改為 `git clone`，原因見第 8 節與審查項 V053-16bb798-3），並在該處標明。其餘各節是實際設定與量到的結果。
+本文件保留 E4 的歷史量測，並以第 13 節記錄 2026-12-27 的 E5～E9 收尾。分支起點為 `8d7a4225a`，本輪建包的程式碼為 `505ff92eb`；正式效能數字由編排者在安靜主機統一量測。
 
-## 1. 結論
+## 1. 現況
 
-- **建置設定（R7）已定案**：fat LTO、`codegen-units = 1`、分 crate 最佳化等級、ICF、RELR；`panic` 維持 `unwind`。符號版本需求不高於 0.5.2 的安裝包，由建包時的核對器檢查。
-- **R5 全部 13 列通過**（對起點 `c2e16004` 的 release 建置累計，每列 7 輪有效、順序逐輪對調，沒有作廢輪）：六個 CPU 列加 Unicode 最壞情況的中位數比值為 0.999～1.095（門檻 1.10，最高的是 131,072 字元視窗）；啟動時間 1.001、0.992（門檻 1.05）；閒置記憶體 0.786～1.008（門檻 1.05）。
-- **體積：CLI 達標，Linux daemon 與 Windows daemon 未達標**（第 5 節）。`scripts/rust/bench_v053/size_limits.json` 因此維持 `warn`（R9：達標才改 `fail`），上限數字沒有動。
-- **R8 可重現**：同一 commit 在兩個不同名稱、不同深度的目錄各建一次，剝除後的執行檔、分離的除錯符號檔與 `SYMBOLS.json` 逐位元組相同（第 8 節）。審查第 1 輪發現的不可重現（除錯資訊寫入絕對工作樹路徑）已修。
-- 目前的建置設定是「速度優先」的暫定值：`sw-core` 用 `opt-level = 2`，比 `sw-core` 用 `s` 的 daemon 多約 694 KB。之後的效能項目會改寫 `sw-core` 的熱路徑，屆時由編排者另開一項把 `sw-core` 調回 `s` 並重量（第 6 節列出每個選項的體積與 CPU 代價，第 11 節列出目前最熱的函式）。
+- **E5 體積達標**：Linux daemon 剝除後 5,055,008 bytes、CLI 3,600,704 bytes；各比上限少 12,518、10,206 bytes。daemon 尚未取得期望的 100 KB 餘裕。
+- **E9 改為硬門檻**：`size_limits.json` 的 `mode` 改為 `fail`，所有平台上限保持不變。這項只判體積，不能代表 E6 效能通過。
+- **E6 尚待正式判定**：本輪各項最多一次參考值；16 KB 命令 1.135、console 回顯 1.170 超過 1.1，其餘六項 0.888～1.014。原 judge 的證據不足狀態保留。115200 與開機靜默期已取候選值，但重開機後缺失分支起點 bundle 與原始樣本，無有效比值。依接續指示停止效能修改，交編排者統一量測後決定。
+- **E8 建置與輸出守門**：維持 fat LTO、單編譯單元、ICF、RELR、`panic = unwind`、既有剝除及符號檔流程；符號版本由正式建包核對器檢查。同一 `505ff92eb` 在指定 target 強制重編譯兩次，兩支執行檔、除錯符號與 `SYMBOLS.json` 逐位元組相同。本輪沒有跨路徑重建；第 8 節是 E4 舊 commit 的跨路徑證據。
+- **歷史適用範圍**：第 3～12 節的 R5 數字、Windows 大小與函式熱點屬 E4 舊配置，不代表本次候選；第 13 節是本線的新拆解與單次參考值。沒有刪除功能、診斷、案例或放寬 judge。
 
 ## 2. 建置設定（R7）
 
@@ -16,7 +16,7 @@
 |---|---|---|
 | LTO | `lto = "fat"` | `Cargo.toml` `[profile.release]` |
 | 編譯單元 | `codegen-units = 1`（起點就已是 1，這一項沒有增量） | 同上 |
-| 最佳化等級 | 預設 `"z"`；`sw-proto` 用 `3`；`sw-core` 用 `2`；`regex-automata`、`regex-syntax`、`aho-corasick`、`memchr`、`fancy-regex` 用 `"s"` | `[profile.release.package.*]`；`tests/test_release_link_profile.py::test_per_crate_opt_levels_are_the_measured_ones` 釘住 |
+| 最佳化等級 | 預設 `"z"`；`sw-proto`、`sw-core` 同樣用 `"z"`（E5 達標，E6 正式採用待判定）；`regex-automata`、`regex-syntax`、`aho-corasick`、`memchr`、`fancy-regex` 用 `"s"` | `[profile.release.package.*]`；`tests/test_release_link_profile.py::test_per_crate_opt_levels_are_the_measured_ones` 釘住 |
 | `panic` | **維持 `unwind`**（op lane 靠 unwind 攔 panic）；整個 repo 不得出現 `panic = "abort"` | 守門：`tests/test_release_link_profile.py` |
 | ICF | `-C link-arg=-Wl,--icf=all` | `.cargo/config.toml` 的 `[target.x86_64-unknown-linux-gnu]`（只給 Linux 目標） |
 | RELR | `-C link-arg=-Wl,-z,pack-relative-relocs` | 同上 |
@@ -112,21 +112,19 @@
 | `-z noseparate-code` | 5,201,672 | 3,461,920 | 大小相同 |
 | `-C llvm-args=-enable-machine-outliner=always` | 5,215,512 | 3,501,120 | 反而變大 |
 
-## 5. 最終大小與上限（R9）
+## 5. 最終大小與上限（E5、E9）
 
-| 執行檔 | 剝除後（`strip --strip-all`） | 上限 | 差距 |
-|---|---:|---:|---:|
-| Linux `serialwrapd` | 6,034,096 | 5,067,526 | +966,570（+19.1%）✗ |
-| Linux `serialwrap` | 3,594,904 | 3,610,910 | −16,006（−0.4%）✓ |
-| Windows `serialwrapd.exe` | 5,798,400 | 5,068,700 | +729,700（+14.4%）✗ |
-| Windows `serialwrap.exe` | 3,410,944 | 3,623,257 | −212,313（−5.9%）✓ |
+| Linux 執行檔 | 分支起點 | 候選剝除後（`strip --strip-all`） | 上限 | 餘裕 |
+|---|---:|---:|---:|---:|
+| `serialwrapd` | 6,498,232 | 5,055,008 | 5,067,526 | 12,518（0.25%） |
+| `serialwrap` | 3,800,816 | 3,600,704 | 3,610,910 | 10,206（0.28%） |
 
-- 安裝包內的 Linux 檔案各多 104 位元組（6,034,200、3,595,008）：剝除後另加指向除錯符號檔的 `.gnu_debuglink` 節。上限以 `strip --strip-all` 的複本比較，與 `size_limits.json` 的 `strip_cmd` 相同。
-- `size_limits.json` 的 `mode` 維持 `warn`：Linux daemon 與 Windows daemon 未達標，達標才改 `fail`；上限數字沒有調。
-- Linux 的大小量自本項定案後，`check_reproducible_build.sh` 兩個全新目錄之中第一個目錄實建的 release bundle；Windows 是同一個 commit 的 `x86_64-pc-windows-gnu` 交叉編譯（只為量大小；Windows 的正式 bundle 由 `mkbundle-windows.ps1` 在 Windows 建，這裡沒有實跑，也沒有真實 Windows bundle 的大小）。
-- 與第 1 輪量測用的建置（`16bb7989`）的差別只有 `--remap-path-prefix`。比對結果：兩者的檔案大小與各節區大小完全相同；daemon 的 `.rodata`、`.gcc_except_table` 內容逐位元組相同，`.text` 有 142 位元組不同（分散在 63 個 4 KiB 頁，例如一個極小函式的序言是 `push rbp; mov rbp,rsp` 而不是 `push rax`，以及 `int3` 填補位置），`.eh_frame`、`.data.rel.ro` 內容隨之不同。原因沒有查明（推測是路徑字串改變影響 LLVM 的同分決勝）。R5 以 remap 後的出貨建置量（第 7 節）。
+- 候選量自 `505ff92eb` 的 `mkbundle.sh --release-bundle --stage 2 --profile release`；相較起點分別減少 1,443,224、200,112 bytes。表列大小就是 bundle 內兩支執行檔的實際大小，已包含 `.gnu_debuglink`；size-gate 剝除複本後比較，不改 bundle。
+- `size_limits.json` 的 `mode` 已由 `warn` 改為 `fail`；只改模式及說明，Linux／Windows 的上限與剝除命令都不變。daemon 距期望的 100 KB 餘裕尚差 87,482 bytes；依本輪收斂指示停止縮減。
+- 本輪只做 Windows workspace 交叉檢查，沒有重建 Windows release 或原生 bundle。E4 歷史值為 daemon 5,798,400、CLI 3,410,944 bytes，不能作為目前 Windows 體積證據。
+- 下列節區表與第 6 節保留 E4 歷史資料；新候選 section 及符號拆解見第 13 節。
 
-**節區大小（剝除後的 daemon）**
+**E4 歷史節區大小（剝除後的 daemon）**
 
 | 節區 | 大小 |
 |---|---:|
@@ -143,7 +141,7 @@
 
 **符號版本需求**：daemon 的 `readelf -V` 顯示 GLIBC 版本最高 2.39、GCC 最高 4.2.0，另有 `GLIBC_ABI_DT_RELR`；daemon 與 CLI 都由建包核對器與 0.5.2 安裝包的基準比對，皆通過。
 
-## 6. daemon 超過上限的缺口與可省的選項
+## 6. E4 歷史：daemon 超過上限的缺口與可省的選項
 
 Linux daemon 超出上限 966,570 位元組（19.1%），Windows daemon 超出 729,700 位元組（14.4%）。依指示不動 `perf`（字面前置過濾，opt-3 下約 378 KB）、不放寬上限。
 
@@ -331,3 +329,130 @@ python3 -m pytest -q tests/test_release_link_profile.py tests/test_release_link_
 ```
 
 R5 的量測用 repo 內 `scripts/rust/bench_v053` 的 worker（假板、獨立 `SERIALWRAP_*` 目錄），交錯與作廢規則由一支不在 repo 內的驅動腳本執行（它依第 3 節的規則逐筆寫 JSONL，原始樣本與摘要隨本項的證據保存）；這是目前的限制：驅動腳本沒有入庫，要重跑需要由證據目錄取得。
+
+## 13. E5～E9 瘦身收尾（2026-12-27）
+
+本節取代前文 E4 的現況結論；第 3～12 節保留為歷史量測。候選程式碼為 `505ff92eb`，分支起點為 `8d7a4225a`。本次重新開機後只量每項一次參考值；不把單次比較或原 judge 的 INVALID／INSUFFICIENT 記成正式 PASS，正式 E6 數字由編排者在安靜主機統一量測。
+
+### 體積拆解
+
+下列為 `nm -S --size-sort --demangle` 的符號大小分組；fat LTO 與 ICF 使跨 crate 歸屬有侷限，不能當成每個 crate 的獨立連結成本。兩支執行檔的前 60 個函式與前 40 個資料符號、完整 section 及符號表保存在證據的 `final-decomposition/`。
+
+| 符號歸屬 | daemon 起點 | daemon 候選 | CLI 起點 | CLI 候選 |
+|---|---:|---:|---:|---:|
+| `sw_core` | 2,001,036 | 1,151,070 | 0 | 0 |
+| `core` | 750,940 | 535,186 | 383,578 | 348,114 |
+| `sw_daemon` | 323,653 | 278,529 | 0 | 0 |
+| `std` | 322,976 | 301,607 | 157,660 | 157,036 |
+| `sw_proto` | 308,083 | 177,384 | 292,698 | 170,450 |
+| `sw_pal` | 229,093 | 226,970 | 220,305 | 220,305 |
+| `alloc` | 200,460 | 183,208 | 98,698 | 95,946 |
+| `crossbeam_channel` | 196,209 | 109,370 | 10,871 | 10,871 |
+| `regex_automata` | 173,994 | 173,944 | 57,569 | 57,569 |
+| `hashbrown` | 118,623 | 87,744 | 30,163 | 28,272 |
+| `aho_corasick` | 108,198 | 108,139 | 0 | 0 |
+| `regex_syntax` | 104,546 | 103,444 | 98,580 | 97,478 |
+| `yaml_rust2` | 80,575 | 38,187 | 80,570 | 39,727 |
+| `fancy_regex` | 59,164 | 59,014 | 62,081 | 61,246 |
+| `indexmap` | 46,793 | 23,118 | 9,496 | 6,639 |
+| `gimli` | 33,722 | 33,722 | 33,816 | 33,816 |
+
+| section | daemon 起點 | daemon 候選 | CLI 起點 | CLI 候選 |
+|---|---:|---:|---:|---:|
+| `.text` | 5,154,517 | 3,669,749 | 2,519,925 | 2,308,117 |
+| `.rodata` | 432,428 | 420,164 | 659,388 | 652,372 |
+| `.data.rel.ro` | 95,352 | 103,144 | 74,376 | 76,360 |
+| `.eh_frame` | 514,856 | 574,464 | 360,212 | 378,144 |
+| `.gcc_except_table` | 216,420 | 193,060 | 125,640 | 123,116 |
+
+daemon 函式前 60 名（bytes；同名符號依連結器的實際符號分列）：
+
+| 順位 | 函式 | 起點 | 候選 |
+|---|---|---:|---:|
+| 1 | `sw_daemon::service::Service::dispatch` | 118,995 | 109,049 |
+| 2 | `sw_daemon::daemon_main::run_inner` | 117,927 | 108,908 |
+| 3 | `sw_core::session_core::SessionCore::dispatch_event` | 43,263 | 105,828 |
+| 4 | `sw_core::session_core::SessionCore::handle_request_rest` | 68,927 | 52,539 |
+| 5 | `<sw_core::session_manager::ManagerExec as sw_core::actor::EffectExecutor>::execute` | 28,394 | 30,508 |
+| 6 | `sw_core::op_runner::run_command` | 41,459 | 24,819 |
+| 7 | `std::sys::backtrace::__rust_begin_short_backtrace` | 11,416 | 24,260 |
+| 8 | `sw_core::session_manager::Shared::create_session_locked` | 30,682 | 23,152 |
+| 9 | `sw_core::session_manager::OpenCtx::open_bridge_with` | 未列入起點前 60 | 19,255 |
+| 10 | `sw_core::session_manager::Shared::update_devices` | 39,082 | 19,184 |
+| 11 | `regex_automata::meta::strategy::new` | 18,887 | 18,887 |
+| 12 | `<std::backtrace_rs::symbolize::gimli::Cache>::with_global::<std::backtrace_rs::symbolize::gimli::resolve::{closure#1}>` | 18,171 | 18,171 |
+| 13 | `sw_core::flash_endpoint::coordinator::FlashCoordinator::on_flash_open` | 21,888 | 18,104 |
+| 14 | `std::panic::catch_unwind` | 未列入起點前 60 | 18,033 |
+| 15 | `sw_core::session_manager::SessionManager::new_with_initial_devices` | 21,706 | 17,441 |
+| 16 | `<sw_core::session_manager::ManagerExec as sw_core::actor::EffectExecutor>::execute_with_feedback` | 28,983 | 16,275 |
+| 17 | `sw_core::session_manager::SessionManager::bind_with` | 21,554 | 16,114 |
+| 18 | `std::sys::backtrace::__rust_begin_short_backtrace` | 11,416 | 14,806 |
+| 19 | `sw_core::session_manager::Shared::bootstrap_sessions` | 24,875 | 14,694 |
+| 20 | `sw_core::wal::WalWriter::append` | 13,086 | 14,541 |
+| 21 | `sw_core::session_core::SessionCore::op_finished` | 11,604 | 14,251 |
+| 22 | `sw_daemon::service::Service::handoff_stop` | 20,199 | 14,090 |
+| 23 | `sw_proto::config_types::load_profiles` | 27,429 | 13,007 |
+| 24 | `sw_core::actor::dispatch` | 20,268 | 12,544 |
+| 25 | `sw_proto::pyre::parse::Parser::parse_sequence` | 9,410 | 12,510 |
+| 26 | `<yaml_rust2::scanner::Scanner<T> as core::iter::traits::iterator::Iterator>::next` | 12,853 | 11,776 |
+| 27 | `<std::backtrace_rs::symbolize::gimli::Context>::new` | 11,683 | 11,683 |
+| 28 | `sw_core::session_core::SessionCore::start_next` | 18,093 | 11,170 |
+| 29 | `serialwrapd::main` | 10,910 | 10,868 |
+| 30 | `sw_core::session_core::SessionCore::begin_stop` | 17,474 | 10,684 |
+| 31 | `regex_automata::nfa::thompson::compiler::Compiler::c` | 10,649 | 10,649 |
+| 32 | `std::sys::backtrace::__rust_begin_short_backtrace` | 11,416 | 10,546 |
+| 33 | `std::sys::backtrace::__rust_begin_short_backtrace` | 11,416 | 10,432 |
+| 34 | `std::sys::backtrace::__rust_begin_short_backtrace` | 11,416 | 10,150 |
+| 35 | `sw_core::session_manager::Shared::spawn_attach_mode` | 12,614 | 9,491 |
+| 36 | `sw_core::session_manager::Shared::rematerialize` | 13,657 | 9,479 |
+| 37 | `sw_core::session_manager::SessionManager::route_inner` | 17,691 | 9,324 |
+| 38 | `sw_proto::yaml11::safe_load` | 未列入起點前 60 | 9,172 |
+| 39 | `<sw_pal::process::NativeHandlerSpawner as sw_pal::process::HandlerSpawner>::run` | 未列入起點前 60 | 8,909 |
+| 40 | `regex_automata::nfa::thompson::builder::Builder::build` | 未列入起點前 60 | 8,874 |
+| 41 | `<gimli::read::dwarf::Unit<gimli::read::endian_slice::EndianSlice<gimli::endianity::LittleEndian>, usize>>::new` | 未列入起點前 60 | 8,765 |
+| 42 | `fancy_regex::vm::run` | 未列入起點前 60 | 8,741 |
+| 43 | `regex_automata::hybrid::search::find_fwd` | 未列入起點前 60 | 8,645 |
+| 44 | `<std::sys::process::unix::common::Command>::spawn` | 未列入起點前 60 | 8,382 |
+| 45 | `sw_core::command_completion::CompletionEvaluator::evaluate_snapshot_with_decision` | 11,633 | 8,276 |
+| 46 | `regex_automata::nfa::thompson::pikevm::PikeVM::search_imp` | 未列入起點前 60 | 7,997 |
+| 47 | `<regex_syntax::hir::translate::TranslatorI as regex_syntax::ast::visitor::Visitor>::visit_post` | 未列入起點前 60 | 7,960 |
+| 48 | `sw_core::session_manager::drain_events` | 12,165 | 7,888 |
+| 49 | `sw_proto::release_manifest::parse_manifest` | 未列入起點前 60 | 7,761 |
+| 50 | `sw_core::profile_catalog::read_snapshot` | 未列入起點前 60 | 7,755 |
+| 51 | `sw_core::arbiter::CommandRegistry::admit_with_line_limit` | 15,712 | 7,632 |
+| 52 | `<core::cell::once::OnceCell<core::result::Result<addr2line::line::Lines, gimli::read::Error>>>::try_init::<<core::cell::once::OnceCell<core::result::Result<addr2line::line::Lines, gimli::read::Error>>>::get_or_init<<addr2line::line::LazyLines>::borrow<gimli::read::endian_slice::EndianSlice<gimli::endianity::LittleEndian>>::{closure#0}>::{closure#0}, !>` | 未列入起點前 60 | 7,624 |
+| 53 | `sw_core::session_core::SessionCore::public` | 12,740 | 7,558 |
+| 54 | `<sw_pal::process::posix::NativeProcessCtl as sw_pal::traits::ProcessCtl>::exec_or_wait` | 未列入起點前 60 | 7,553 |
+| 55 | `sw_core::session_manager::SessionManager::list_sessions` | 12,522 | 7,526 |
+| 56 | `core::ops::function::FnOnce::call_once{{vtable.shim}}` | 未列入起點前 60 | 7,402 |
+| 57 | `miniz_oxide::inflate::core::decompress` | 未列入起點前 60 | 7,352 |
+| 58 | `regex_automata::nfa::thompson::pikevm::PikeVM::which_overlapping_imp` | 未列入起點前 60 | 7,315 |
+| 59 | `sw_core::session_core::SessionCore::answer_op` | 15,872 | 7,281 |
+| 60 | `<sw_pal::proc_scan::posix::PosixProcScan as sw_pal::proc_scan::ProcScan>::uart_holders_same_uid` | 未列入起點前 60 | 7,266 |
+
+資料表檢查：`.rodata` 由 daemon 432,428 降為 420,164 bytes、CLI 659,388 降為 652,372 bytes；本線沒有壓縮或移除 help、錯誤文字、profile 資產，也沒有調整相依 feature。主要縮減來自最佳化等級、集中字典／JSON 建構、共用字元陣列與控制字元搜尋路徑；回顯、事件比對與來源座標另省去不必要的配置。保留完整 Unicode 與終端控制字元分支。
+
+可核對的中間證據：全 z 候選 daemon／CLI 為 5,098,696／3,599,560 bytes；共用字元切片後為 5,052,832／3,600,232；事件字元前綴借用後為 5,052,808／3,600,232；最後為 5,055,008／3,600,704。其他中間檔在重開機後缺失，不重建或補填推測數字。
+
+### 單次 E6 參考值
+
+| 項目 | 單位 | 0.5.2 正式版 | 候選 | 比值 | 參考值與上限比較 |
+|---|---|---:|---:|---:|---|
+| 命令總時間 | ms | 57.346494 | 56.976626 | 0.993550 | ≤ 1.1 |
+| 大量事件規則（160） | ms/MB | 5143.617067 | 4834.231491 | 0.939851 | ≤ 1.1 |
+| 長行遮罩 | ms/MB | 59.708900 | 53.049206 | 0.888464 | ≤ 1.1 |
+| 131,072 字元視窗 | ms/命令 | 24.334912 | 22.341519 | 0.918085 | ≤ 1.1 |
+| 16 KB 命令 | ms/命令 | 7.330761 | 8.323820 | 1.135465 | > 1.1 |
+| 大輸出命令 | ms/MB | 95.580289 | 96.883237 | 1.013632 | ≤ 1.1 |
+| console 回顯 | ms | 0.685055 | 0.801741 | 1.170331 | > 1.1 |
+| 全速 RX | ms/MB | 60.052052 | 54.527152 | 0.907998 | ≤ 1.1 |
+| 115200 接收 | ms/MB | 缺分支起點 | 2767.099951 | — | 證據不足（門檻 ≤ 1.05） |
+| 開機靜默期 | ms/MB | 缺分支起點 | 2944.859285 | — | 證據不足（門檻 ≤ 1.05） |
+
+### 證據與適用範圍
+
+證據目錄由本輪交付訊息列出；核心檔案為 `build.log`、`e6-reference.py`、`e6-final/raw.json`、`e6-final/summary.json`、`final-decomposition/decomposition.json`、`size-gate.log`。原始資料記錄候選 commit、兩邊執行檔 SHA-256、量測腳本 SHA-256 與每筆 worker 路徑。舊文字證據沿用已還原的原路徑，遺失者視為沒有。
+
+本輪沒有再改效能程式碼。單次參考值超限及兩項缺基準均交由編排者處理；可行做法為：（一）使用可驗證的分支起點 bundle，在安靜主機完成正式比較，再決定採用；（二）若正式量測仍超標，另開後續項恢復符合 CPU 門檻的配置並重新評估體積。兩者都不放寬 E6。
+
+E8 本輪的可重現範圍是同一路徑、同一指定 target 的強制重編譯；沒有啟動會建立其他 checkout／target 的跨路徑腳本。對外輸出由 sw-proto 的 JSON／文字 golden、sw-core 與 sw-daemon／sw-cli 整包測試守門；因起點 bundle 遺失，本輪沒有新增完整起點與候選的 CLI/help／WAL 位元組對照證據，既有斷言全部保留。

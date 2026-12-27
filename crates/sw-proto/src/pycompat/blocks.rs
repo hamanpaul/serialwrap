@@ -34,13 +34,15 @@ pub fn to_printable_cow(bytes: &[u8]) -> Cow<'_, str> {
 
 /// 先移除所有 CR，保留既有「正規化後才解析 ANSI」的順序。
 pub fn clean_text_cow(text: &str) -> Cow<'_, str> {
-    let normalized = if let Some(first) = text.as_bytes().iter().position(|&byte| byte == b'\r') {
+    let normalized = if let Some(first) = text.find('\r') {
         let mut normalized = String::with_capacity(text.len());
         let mut start = 0;
-        for (index, &byte) in text.as_bytes().iter().enumerate().skip(first) {
-            if byte != b'\r' { continue; }
+        let mut scan = first;
+        while let Some(offset) = text[scan..].find('\r') {
+            let index = scan + offset;
             normalized.push_str(&text[start..index]);
             start = index + 1;
+            scan = start;
         }
         normalized.push_str(&text[start..]);
         Cow::Owned(normalized)
@@ -63,25 +65,32 @@ fn clean_normalized(text: &str, mode: AnsiMode) -> Cow<'_, str> {
     let clean = matches!(mode, AnsiMode::CleanText);
     let mut out: Option<String> = None;
     let mut start = 0;
-    let mut index = 0;
-    while index < bytes.len() {
+    // 每種控制字元各自快取下一個位置，密集 ANSI 不會重掃沒有其他控制字元的尾端。
+    let controls = ['\x1b', '\x07', '\x08', '\x7f'];
+    let count = if clean { controls.len() } else { 1 };
+    let mut positions = [None; 4];
+    for index in 0..count { positions[index] = text.find(controls[index]); }
+    loop {
+        let Some(index) = positions[..count].iter().flatten().copied().min() else { break; };
         let byte = bytes[index];
         let end = if byte == 0x1b {
             ansi_sequence_end(text, index, mode)
-        } else if clean && matches!(byte, 0x07 | 0x08 | 0x7f) {
-            Some(index + 1)
         } else {
-            None
+            Some(index + 1)
         };
-        if let Some(end) = end {
+        let resume = if let Some(end) = end {
             let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
             out.push_str(&text[start..index]);
             if clean && matches!(byte, 0x08 | 0x7f) { out.pop(); }
-            index = end;
             start = end;
+            end
         } else {
-            // 只在 ASCII 控制位元組切片；跨多位元組字元時不做字元配置或解碼。
-            index += 1;
+            index + 1
+        };
+        for index in 0..count {
+            if positions[index].is_some_and(|position| position < resume) {
+                positions[index] = text[resume..].find(controls[index]).map(|offset| resume + offset);
+            }
         }
     }
     match out {

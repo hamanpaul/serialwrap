@@ -205,7 +205,7 @@ jobs:
         run: |
           export PATH="$PWD/target/ci-system-python/bin:$PATH"
           scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out target/s24-bundle
-      - name: "體積上限檢查（剝符號後；目前只警告，E4 定案後改為失敗）"
+      - name: "體積上限檢查（剝符號後；超過 size_limits.json 的上限即失敗）"
         if: ${{ !cancelled() && matrix.shard == 1 }}
         # 三批建的是同一份 bundle，只在第一批檢查。門檻與 warn／fail 模式都在 scripts/rust/bench_v053/size_limits.json；
         # 只剝符號「複本」，不動 bundle。

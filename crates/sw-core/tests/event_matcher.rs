@@ -15,6 +15,32 @@ use sw_core::event_engine::matcher::*;
 use sw_core::event_engine::schema::Pattern;
 use sw_proto::pyjson::PyInt;
 
+struct MatcherAllocationProbe;
+thread_local! {
+    // 僅計算目前測試執行緒，避免其他 matcher worker 影響結果。
+    static MATCH_ALLOCATIONS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+// SAFETY：僅記帳，所有配置與釋放仍委派 System。
+unsafe impl std::alloc::GlobalAlloc for MatcherAllocationProbe {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        MATCH_ALLOCATIONS.with(|probe| {
+            if let Some(count) = probe.get() { probe.set(Some(count + 1)); }
+        });
+        unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { std::alloc::GlobalAlloc::dealloc(&std::alloc::System, ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        MATCH_ALLOCATIONS.with(|probe| {
+            if let Some(count) = probe.get() { probe.set(Some(count + 1)); }
+        });
+        unsafe { std::alloc::GlobalAlloc::realloc(&std::alloc::System, ptr, layout, size) }
+    }
+}
+#[global_allocator]
+static MATCHER_ALLOCATOR: MatcherAllocationProbe = MatcherAllocationProbe;
+
 fn counter(fires: i128, last: Option<i128>, exhausted: bool) -> Counter {
     Counter {
         fires: PyInt::Small(fires),
@@ -92,6 +118,41 @@ fn regex_input_capped_4096_chars() {
     assert!(pm("regex", "TARGET", "").eval(&line).is_none(), "跨越 4096 邊界亦不命中");
     let line = format!("{}TARGET", "a".repeat(4090));
     assert_eq!(pm("regex", "TARGET", "").eval(&line).unwrap().matched_text, "TARGET");
+}
+
+#[test]
+fn regex_miss_borrows_input_without_extra_allocation() {
+    let matcher = pm("regex", "NEVER-MATCH", "");
+    let engine = sw_proto::pyre::compile_capturing("NEVER-MATCH", sw_proto::pyre::PyFlags(0)).unwrap();
+    for input in ["a".repeat(128), "中".repeat(4097)] {
+        let expected_input: String = input.chars().take(4096).collect();
+        assert!(engine.search_groups(&expected_input).is_none());
+        assert!(matcher.eval(&input).is_none());
+        // 引擎本身的配置照實保留；matcher 不應另外複製輸入。
+        MATCH_ALLOCATIONS.with(|probe| probe.set(Some(0)));
+        let engine_found = engine.search_groups(&expected_input);
+        let engine_allocations = MATCH_ALLOCATIONS.with(|probe| probe.replace(None).unwrap());
+        MATCH_ALLOCATIONS.with(|probe| probe.set(Some(0)));
+        let found = matcher.eval(&input);
+        let allocations = MATCH_ALLOCATIONS.with(|probe| probe.replace(None).unwrap());
+        assert!(engine_found.is_none());
+        assert!(found.is_none());
+        assert_eq!(allocations, engine_allocations, "未命中的規則應借用原始文字");
+    }
+}
+
+#[test]
+fn regex_cap_counts_unicode_characters_and_preserves_captures() {
+    let matcher = pm("regex", "(界)(🙂)$", "");
+    for prefix in ["a".repeat(4094), "中".repeat(4094)] {
+        let line = format!("{prefix}界🙂IGNORED");
+        let found = matcher.eval(&line).unwrap();
+        assert_eq!(found.matched_text, "界🙂");
+        assert_eq!(found.groups, vec![Some("界".into()), Some("🙂".into())]);
+    }
+    assert!(matcher.eval(&format!("{}界🙂", "中".repeat(4095))).is_none());
+    assert!(pm("regex", "(界)(🙂)$", "").eval("短界🙂").is_some());
+    assert!(pm("regex", "^$", "").eval("").is_some());
 }
 
 #[test]
