@@ -67,6 +67,9 @@ pub enum Device {
 }
 pub trait Daemons {
     fn start(&mut self) -> Result<Arc<dyn DaemonChild>, Failure>;
+    /// 首次啟動時，目前的裝置是否仍是使用者選定的那一個。與重建不同，這裡不要求有序號：
+    /// 選定時就認不出身分的埠，仍認不出才算相同。
+    fn chosen(&mut self) -> bool;
     fn device(&mut self) -> Device;
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

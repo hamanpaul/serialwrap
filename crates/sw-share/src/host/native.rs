@@ -306,6 +306,10 @@ impl Daemons for NativeDaemons {
         });
         Ok(Arc::new(NativeDaemon { child: Mutex::new(child), endpoint, notes, stuck: self.stuck.clone() }))
     }
+    fn chosen(&mut self) -> bool {
+        let now = read_usb_identities(&*self.registry).remove(&self.com);
+        now == self.first || target::same_board(self.first.as_ref(), now.as_ref())
+    }
     fn device(&mut self) -> Device {
         let Ok(rows) = self.registry.enum_values(SERIALCOMM_KEY) else { return Device::Missing };
         if !rows.iter().any(|(_, com)| canonical_com(com).as_deref() == Some(self.com.as_str())) {

@@ -347,7 +347,7 @@ mod fake_cases {
     fn replacement_during_the_first_scan_is_never_opened() {
         let mut swap = Swap::starting_with("");
         // 來源帶出的身分是 A，列舉結束時登錄已是 B；記住的必須是來源看到的那一塊。
-        swap.scan(Some("BOARD_A"), Some("BOARD_B"));
+        assert_eq!(swap.scan(Some("BOARD_A"), Some("BOARD_B")), 0);
         swap.assert_replacement_never_opened();
     }
     #[test]

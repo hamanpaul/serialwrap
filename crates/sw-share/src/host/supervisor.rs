@@ -1,7 +1,7 @@
 //! 分享端狀態機；所有等待都經 `tick`，停止、期限與 provider 退出在任何階段都看得到。
 use super::{
     relay::Relay, DaemonChild, DaemonState, Device, End, Failure, Invitation, Parts, Plan, ProbeState, ProviderChild,
-    ProviderState, CLEANUP_PENDING, DAEMON_DOWN, PROBE_FAILED, PROVIDER_UNAVAILABLE,
+    ProviderState, CLEANUP_PENDING, DAEMON_DOWN, EXCLUDED, PROBE_FAILED, PROVIDER_UNAVAILABLE,
 };
 use crate::{
     gateway::MAX_SHARE,
@@ -182,7 +182,10 @@ impl Host<'_> {
         self.stopped()?;
         self.p.providers.verify()?;
         self.stopped()?;
+        // 隔離 daemon 只認得它自己先看到的板；使用者選定的是哪一塊，由這裡在開埠前後各核對一次。
+        self.chosen()?;
         let row = self.launch()?;
+        self.chosen()?;
         self.session = row.session;
         self.admit();
         self.p.screen.progress(&format!("已取得 {}，profile={}，狀態={}。", self.plan.com, self.plan.profile, row.state));
@@ -235,6 +238,12 @@ impl Host<'_> {
         });
         self.p.screen.invite(&invitation);
         Ok(())
+    }
+    fn chosen(&mut self) -> Result<(), Halt> {
+        if self.p.daemons.chosen() {
+            return Ok(());
+        }
+        Err(Failure::new(EXCLUDED, format!("{} 上的裝置與選定時不同，或已無法核對身分；沒有公布連線碼，請確認接線後重新分享", self.plan.com)).into())
     }
     /// 開始讓閘道與本機 console 使用目前的 daemon；重建時必須先完成所有核對。
     fn admit(&mut self) {

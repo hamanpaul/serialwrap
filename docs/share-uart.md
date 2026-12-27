@@ -333,6 +333,30 @@ $ serialwrap --bench share-7k2m9h cmd status --cmd-id <上一步的命令ID>
 忙碌退避同時觀察 daemon 停止與該次 attach 作業取消；release 後不再增加底層 open 嘗試。Windows 繼承回報 handle 必須具備 pipe 寫入權限，驗證在初掃前完成。
 上述自動化案例只使用本機替身。Windows 原生 pipe、com0com、ACL、Job Object 與完整 Z2 發布證據仍為 **BLOCKED-OWNER**，交叉編譯不代表實跑。
 
+### 換板守衛情況表
+
+第一次看到所選 COM 的那一刻決定身分：先取來源自己帶出的身分，沒有就在同一輪列舉後立即讀登錄，兩者都沒有就記為未知。之後任何不同的身分都撤銷分享。下表的 A、B 是同號 COM 的兩塊板，「空」是登錄還沒有這個 COM，測試都在 `crates/sw-pal/tests/share_device.rs`。
+
+| 登錄與來源的先後 | 結果 | 測試 |
+|---|---|---|
+| 啟動時登錄已是 A | 分享 | `board_identified_from_the_start_is_shared` |
+| 空 → 登錄出現 A | 分享 | `board_seen_first_by_registry_is_shared` |
+| 空 → 來源看到、同一輪登錄出現 A | 分享（登錄較晚的正常啟動） | `late_registry_identity_in_the_same_scan_is_a_normal_start` |
+| 空 → 來源帶出 A → 登錄才出現 A | 分享 | `identity_carried_by_source_bridges_a_late_registry` |
+| 空 → 來源看到、同一輪登錄有 COM 但認不出身分（com0com） | 分享，只開一次 | `board_without_any_identity_is_shared_once` |
+| 空 → 來源看到但整輪都認不出 → 登錄出現 B | 撤銷，零開埠 | `replacement_after_unidentified_sighting_is_never_opened` |
+| 同上，但後來出現的其實是 A | 撤銷，零開埠；與上一列的觀察完全相同，無從區分 | `identity_that_appears_after_the_sighting_round_cannot_be_proven` |
+| 同一輪記住 A → 登錄變 B | 撤銷，零開埠 | `replacement_after_same_scan_identity_is_never_opened` |
+| 來源帶出 A → 登錄出現 B | 撤銷，零開埠 | `replacement_of_board_identified_only_by_source_is_never_opened` |
+| 記住 A → 來源帶出 B、登錄仍是 A | 撤銷，零開埠 | `replacement_reported_by_source_before_registry_is_never_opened` |
+| 同一輪來源帶出 A、登錄已是 B | 撤銷，零開埠 | `replacement_during_the_first_scan_is_never_opened` |
+| 核對過 A，開埠途中變 B | 關閉 handle 並撤銷 | `replacement_while_opening_returns_no_handle` |
+| 兩邊都沒看過就先開埠 → 之後出現 B | 撤銷 | `replacement_after_an_open_without_any_sighting_is_never_opened` |
+
+隔離 daemon 只認得它自己先看到的板；使用者選定的是哪一塊，由 supervisor 在啟動 daemon 之前與接上 COM 之後各核對一次（`board_swapped_after_selection_is_never_opened_or_published`、`board_swapped_before_the_daemon_is_ready_is_never_published`）。
+
+仍無法區分的只有一種：同一個 USB 孔換上同型號、沒有序號的板子，且沒有任何一次列舉看到空檔。Windows 給兩塊板的 PnP instance 相同，沒有其他證據可用。
+
 ## W3 helper 介面與驗證界線
 
 無參數啟動的 `serialwrap-share` 是私有 pipe helper（第一個參數為 `share` 時則是上述分享端）。呼叫端透過私有 stdin pipe 傳一行設定：`endpoint`（W2 已持有的 `tcp://127.0.0.1:<port>`）、所選裸 `com`、該 daemon 的 `session_id`、明確的 `profile` 布林值。helper 只連一次，失敗即停用此 daemon 連線，永不 fallback 或重連到重用的埠。W5 分享端不另外啟動這個 helper：supervisor 在同一行程內直接使用相同的閘道與傳輸，並監看 daemon 子程序。

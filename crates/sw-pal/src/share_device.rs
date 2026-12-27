@@ -1,6 +1,6 @@
 //! issue 414 S1～S5：分享限制只能在建構時選定，所有實體 open 共用此守衛。
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use crate::traits::*;
@@ -25,8 +25,9 @@ pub struct ShareDevice {
     registry: Arc<dyn RegistryView + Sync>,
     excluded: HashSet<String>,
     usb: Vec<UsbExclusion>,
+    /// 第一次見到板子的那份快照決定身分：外層 `None` 是還沒見過，`Some(None)` 是見過但當下認不出。
+    /// 認不出之後才出現的身分可能屬於另一塊同號的板，一律不採信。
     identity: Mutex<Option<Option<UsbIdentity>>>,
-    seen: AtomicBool,
     attempted: AtomicBool,
     revoked: AtomicBool,
     stop: Mutex<Option<crossbeam_channel::Sender<()>>>,
@@ -35,30 +36,33 @@ impl ShareDevice {
     pub fn new(com: &str, registry: Arc<dyn RegistryView + Sync>, excluded: Vec<String>, usb: Vec<UsbExclusion>) -> PalResult<Arc<Self>> {
         let guard = Arc::new(Self { com: canonical_com(com).ok_or_else(denied)?, registry,
             excluded: excluded.into_iter().filter_map(|s| physical_com(&s)).collect(), usb,
-            identity: Mutex::new(None), seen: AtomicBool::new(false), attempted: AtomicBool::new(false), revoked: AtomicBool::new(false), stop: Mutex::new(None) });
+            identity: Mutex::new(None), attempted: AtomicBool::new(false), revoked: AtomicBool::new(false), stop: Mutex::new(None) });
         guard.check()?;
         Ok(guard)
     }
     pub fn matches(&self, dev: &str) -> bool { physical_com(dev).as_deref() == Some(self.com.as_str()) }
     /// 排除規則每次重新查核；沒有 USB 身分時不猜測。已辨識的板被替換後不再開埠。
-    pub fn check(&self) -> PalResult<()> {
+    pub fn check(&self) -> PalResult<()> { self.check_with(None) }
+    /// `source` 是剛完成的來源列舉：外層 `None` 表示這次沒有列舉結果，內層 `None` 表示列舉裡沒有所選 COM。
+    fn check_with(&self, source: Option<Option<&DeviceInfo>>) -> PalResult<()> {
         if self.revoked.load(Ordering::SeqCst) { return Err(denied()); }
-        let result = self.check_current();
+        // 鎖住身分才讀登錄，兩條執行緒的觀察不會前後顛倒。
+        let result = self.check_current(&mut self.pinned(), source);
         if result.is_err() {
             self.revoke();
         }
         result
     }
+    fn pinned(&self) -> MutexGuard<'_, Option<Option<UsbIdentity>>> { self.identity.lock().unwrap_or_else(|e| e.into_inner()) }
     fn revoke(&self) {
         self.revoked.store(true, Ordering::SeqCst);
         if let Some(stop) = &*self.stop.lock().unwrap_or_else(|e| e.into_inner()) { let _ = stop.try_send(()); }
     }
     fn before_open(&self) -> PalResult<()> {
         self.check()?;
-        let pinned = self.identity.lock().unwrap_or_else(|e| e.into_inner());
         // 已嘗試過開埠而無可核對的身分，不能把重試或重連授予同號替換板。
-        if self.attempted.swap(true, Ordering::SeqCst) && pinned.as_ref().is_none_or(|id| id.is_none()) {
-            drop(pinned);
+        let unknown = self.pinned().get_or_insert(None).is_none();
+        if self.attempted.swap(true, Ordering::SeqCst) && unknown {
             self.revoke();
             return Err(denied());
         }
@@ -69,22 +73,26 @@ impl ShareDevice {
         if self.revoked.load(Ordering::SeqCst) { let _ = stop.try_send(()); }
         *slot = Some(stop);
     }
-    fn check_current(&self) -> PalResult<()> {
-        let serial = self.registry.enum_values(SERIALCOMM_KEY)?;
-        let present = serial.iter().any(|(_, com)| physical_com(com).as_deref() == Some(self.com.as_str()));
-        if !present && self.seen.load(Ordering::SeqCst) { return Err(denied()); }
-        if present { self.seen.store(true, Ordering::SeqCst); }
-        let bt = bluetooth_ports(&*self.registry)?;
-        if self.excluded.contains(&self.com) || bt.contains(&self.com)
-            || serial.iter().any(|(key, com)| physical_com(com).as_deref() == Some(self.com.as_str()) && key.to_ascii_lowercase().contains("bthmodem")) {
-            return Err(denied());
+    fn check_current(&self, pinned: &mut Option<Option<UsbIdentity>>, source: Option<Option<&DeviceInfo>>) -> PalResult<()> {
+        let (mut present, mut refused) = (false, self.excluded.contains(&self.com));
+        for (key, com) in self.registry.enum_values(SERIALCOMM_KEY)? {
+            if self.matches(&com) {
+                present = true;
+                refused |= key.to_ascii_lowercase().contains("bthmodem");
+            }
         }
+        // 來源與登錄並非同一次列舉；任一邊曾見過板子，後續任一邊的空快照都必須撤銷。
+        if pinned.is_some() && (!present || matches!(source, Some(None))) { return Err(denied()); }
         let ids = read_usb_identities(&*self.registry);
         let id = ids.get(&self.com);
-        if (!self.usb.is_empty() && id.is_none()) || id.is_some_and(|id| self.usb.iter().any(|r| r.matches(id))) { return Err(denied()); }
-        let mut pinned = self.identity.lock().unwrap_or_else(|e| e.into_inner());
-        if pinned.as_ref().is_some_and(|old| old.as_ref() != id) { return Err(denied()); }
-        if present && pinned.is_none() { *pinned = Some(id.cloned()); }
+        if refused || bluetooth_ports(&*self.registry)?.contains(&self.com)
+            || (!self.usb.is_empty() && id.is_none()) || id.is_some_and(|id| self.usb.iter().any(|r| r.matches(id))) { return Err(denied()); }
+        let sighted = source.flatten();
+        let carried = sighted.and_then(|d| d.usb.as_ref());
+        if pinned.is_none() && (present || sighted.is_some()) { *pinned = Some(carried.or(id).cloned()); }
+        // 登錄還沒有這個 COM 時只有來源的說法；其餘情況兩邊都要與記住的板相同。
+        if pinned.as_ref().is_some_and(|old| (present && old.as_ref() != id)
+            || carried.is_some_and(|c| old.as_ref().is_none_or(|old| old.instance != c.instance))) { return Err(denied()); }
         Ok(())
     }
 }
@@ -92,13 +100,12 @@ impl ShareDevice {
 pub struct ShareSource { pub inner: Box<dyn DeviceSource>, pub guard: Arc<ShareDevice> }
 impl DeviceSource for ShareSource {
     fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> {
+        let mut found = self.inner.scan();
+        if let Ok(rows) = &mut found { rows.retain(|(_, d)| self.guard.matches(&d.real_path)); }
+        let selected = found.as_ref().ok().map(|rows| rows.first().map(|(_, d)| d));
         // 限制失效後送出移除快照並要求 daemon 停止，不能沿用最後一次在線快照。
-        if self.guard.check().is_err() { return Ok(Vec::new()); }
-        let selected: Vec<_> = self.inner.scan()?.into_iter().filter(|(_, d)| self.guard.matches(&d.real_path)).collect();
-        // 來源與登錄並非同一次列舉；任一來源曾見過板子，後續空快照都必須撤銷。
-        if !selected.is_empty() { self.guard.seen.store(true, Ordering::SeqCst); }
-        if selected.is_empty() && self.guard.seen.load(Ordering::SeqCst) { self.guard.revoke(); }
-        Ok(selected)
+        if self.guard.check_with(selected).is_err() { return Ok(Vec::new()); }
+        found
     }
 }
 
@@ -136,7 +143,9 @@ impl SerialBackend for ShareSerial {
                     }
                     delay = (delay * 2).min(Duration::from_secs(2));
                 }
-                result => return result,
+                // 查核到開埠完成之間仍可能換板；持有 handle 後身分還相同，才是核對過的那一塊。
+                Ok(handle) => return self.guard.check().map(|()| handle).map_err(OpenError::Other),
+                failed => return failed,
             }
         }
     }
