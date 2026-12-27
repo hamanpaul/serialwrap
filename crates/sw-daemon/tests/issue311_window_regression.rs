@@ -3299,18 +3299,16 @@ fn run_issue311_partial_line_end_during_secret_write(
         rig.device.wait_paused(GUARD),
         "{label} writer 應在 UART 接受第一個行終止符後暫停"
     );
-    let zero_timeout_reads_before = rig.device.zero_timeout_read_count();
+    // 以 writer 自己的通知確認行後排空已開始：reader 在 RX 後也會做零期限讀空確認，讀取次數不能代表排空。
+    let writer_waiting = issue311_install_post_line_drain_wait_hook(&rig);
     rig.device.hold_rx_reads();
     let rx_reads_hold = HeldRxReads(&rig.device);
     let drain_wait_started_at = Instant::now();
     rig.device.release_pause();
-    let drain_waiting_before_ordinary_input = rig.device.wait_for_zero_timeout_read_after(
-        zero_timeout_reads_before,
-        Duration::from_secs(3),
-    );
+    let drain_waiting_before_ordinary_input = writer_waiting.recv_timeout(GUARD).is_ok();
     assert!(
         drain_waiting_before_ordinary_input,
-        "{label} reader 必須已取走 drain request"
+        "{label} writer 必須已送出行後 drain request 並等待回覆"
     );
     let zero_timeout_reads_after_drain_request = rig.device.zero_timeout_read_count();
     assert!(

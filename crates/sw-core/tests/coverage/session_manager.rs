@@ -980,6 +980,39 @@ fn preopened_configure_failure_keeps_original_error_and_close_evidence() {
     }
 }
 
+/// 請求以 COM 解析出內部編號後、送達之前剛好改名：必須送到同一個 session，不得回 SESSION_NOT_FOUND。
+#[test]
+fn request_resolved_before_rename_still_reaches_the_same_session() {
+    let m = rig();
+    let shared = &m.mgr.shared;
+    let template = |name: &str| {
+        let mut tpl = lock(&shared.inner).sessions.values().next().unwrap().profile.template.clone();
+        tpl.profile_name = name.into();
+        tpl
+    };
+    let resolved = m.mgr.resolve("COM0").unwrap();
+    assert_eq!(resolved, "t:COM0");
+    for name in ["second", "third"] {
+        let (tpl, current) = (template(name), m.mgr.resolve("COM0").unwrap());
+        assert_eq!(shared.rematerialize(&current, &tpl, "pin", shared.catalog().generation, None), Some(format!("{name}:COM0")));
+        // 一般請求與由 manager 自行處理的 clear 都以解析當時的編號送達。
+        let state = m.mgr.route_with_selector(&resolved, SessionRequest::GetState, WAIT, "COM0").unwrap();
+        assert!(is_ok(&state), "{state:?}");
+        assert!(is_ok(&m.mgr.route_with_selector(&resolved, SessionRequest::Clear, WAIT, "COM0").unwrap()));
+    }
+    // 只補送達途中的改名；呼叫者自己給舊編號仍查無。
+    assert_eq!(m.mgr.resolve(&resolved), None);
+    // 舊編號再次成為現行編號時以現行為準；session 移除後不得指到別處。
+    let tpl = template("t");
+    assert_eq!(shared.rematerialize("third:COM0", &tpl, "pin", shared.catalog().generation, None), Some("t:COM0".into()));
+    assert!(is_ok(&m.mgr.route_with_selector("second:COM0", SessionRequest::GetState, WAIT, "COM0").unwrap()));
+    let entry = lock(&shared.inner).sessions.shift_remove("t:COM0").unwrap();
+    let gone = m.mgr.route_with_selector("second:COM0", SessionRequest::GetState, WAIT, "COM0").unwrap();
+    assert_eq!(str_of(&gone, "error_code").as_deref(), Some("SESSION_NOT_FOUND"));
+    assert_eq!(str_of(&gone, "selector").as_deref(), Some("COM0"));
+    lock(&shared.inner).sessions.insert("t:COM0".into(), entry);
+}
+
 #[test]
 fn rematerialize_moves_custom_alias_and_binding_to_new_identity() {
     let m = rig();

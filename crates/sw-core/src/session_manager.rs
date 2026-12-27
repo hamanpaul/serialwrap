@@ -816,6 +816,8 @@ struct Inner {
     tcp_mirror_leases: HashSet<String>,
     /// 動態偵測當時的 real_path（sticky 的 TOCTOU 比對；#95 HIGH#2）。
     probe_paths: HashMap<String, String>,
+    /// 換 profile 改名留下的舊編號 → 現行編號；只供已解析、送達途中的請求使用，`resolve` 不查。每個 COM 至多一個 profile 一筆。
+    renamed_sids: HashMap<String, String>,
     /// P8 Task 8：flash-critical 的 COM（Python `_flash_critical_coms`；#83 RACE-2 final）。
     flash_critical: HashSet<String>,
     /// P8 Task 14：SC-11 交接凍結成立中（Python `_handoff_frozen`）：新建 session 的 fence 承接交接凍結。
@@ -941,6 +943,7 @@ impl Inner {
             interactive: HashMap::new(),
             tcp_mirror_leases: HashSet::new(),
             probe_paths: HashMap::new(),
+            renamed_sids: HashMap::new(),
             flash_critical: HashSet::new(),
             handoff_frozen: false,
             shutdown_started: false,
@@ -1023,6 +1026,12 @@ impl Inner {
         self.sessions
             .values()
             .find(|e| e.profile.com == selector || e.profile.alias == selector)
+    }
+
+    /// 解析後才改名的請求以現行編號送達；仍存在的編號一律以自己為準。
+    fn current_sid<'a>(&'a self, sid: &'a str) -> &'a str {
+        if self.sessions.contains_key(sid) { return sid; }
+        self.renamed_sids.get(sid).map_or(sid, String::as_str)
     }
 
     fn device_path(&self, by_id: &str) -> Option<&str> {
@@ -2823,7 +2832,8 @@ impl Shared {
     }
 
     fn actor_of(&self, sid: &str) -> Option<Arc<ActorHandle>> {
-        lock(&self.inner).sessions.get(sid).map(|e| e.actor.clone())
+        let inner = lock(&self.inner);
+        inner.sessions.get(inner.current_sid(sid)).map(|e| e.actor.clone())
     }
 
     fn request(&self, sid: &str, req: SessionRequest, timeout: Duration) -> Result<PyDict, PyErr> {
@@ -6218,6 +6228,13 @@ impl Shared {
             }
             if let Some(p) = inner.probe_paths.remove(sid) {
                 inner.probe_paths.insert(new_sid.clone(), p);
+            }
+            if new_sid != sid {
+                inner.renamed_sids.remove(&new_sid);
+                for target in inner.renamed_sids.values_mut() {
+                    if target == sid { target.clone_from(&new_sid); }
+                }
+                inner.renamed_sids.insert(sid.to_string(), new_sid.clone());
             }
             for v in inner.interactive.values_mut() {
                 if v == sid {
@@ -9798,6 +9815,9 @@ impl SessionManager {
         let release_deadline = matches!(&req, SessionRequest::Release { .. })
             .then(|| Instant::now() + Duration::from_millis(crate::resources::DRAIN_TIMEOUT_MS));
         self.pump();
+        // 解析 selector 之後可能剛換 profile 改名：後面各步都以現行編號處理，請求只送一次。
+        let current = lock(&self.shared.inner).current_sid(sid).to_string();
+        let sid = current.as_str();
         match &req {
             SessionRequest::DeviceAttach { .. } => self.shared.before_manual_attach(sid, false),
             SessionRequest::SessionAttach | SessionRequest::Recover { .. } => {
@@ -9830,7 +9850,7 @@ impl SessionManager {
             Err(error) => error.message == "session actor stopped",
             Ok(reply) => str_of(reply, "error_code").as_deref() == Some("SESSION_NOT_FOUND"),
         };
-        if gone && lock(&self.shared.inner).sessions.get(sid).is_none() {
+        if gone && self.shared.actor_of(sid).is_none() {
             // S2-PAR-wp510r R5（P8-19df186-1）：請求排入時 session 仍在、處理前已退休（OD-63 佔位，退休的 actor 回覆已排入的
             // 請求後結束）或已移除：照 Python 以呼叫者的 selector 解析查無回 SESSION_NOT_FOUND
             // （`origin/main:sw_core/session_manager.py:3095-3099`）。
