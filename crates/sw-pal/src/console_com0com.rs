@@ -3,7 +3,7 @@
 //! （與 P4 的 `com0com.rs`（setupc 安裝／移除 helper）不同。）
 
 use crate::console_pty::ConsoleIo;
-use crate::traits::{PalResult, PalErrorKind};
+use crate::traits::{PalResult, PalError, PalErrorKind};
 
 /// 已完成的 OS 寫入結果；不能用於 `try_write` 的佇列滿載回傳值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14,9 +14,18 @@ pub fn classify_write(result: &PalResult<usize>) -> WriteDisposition {
     match result {
         Ok(0) => WriteDisposition::DropDisplay,
         Ok(n) => WriteDisposition::Progress(*n),
-        Err(e) if e.kind == PalErrorKind::TimedOut => WriteDisposition::DropDisplay,
+        // Win32 的 ERROR_SEM_TIMEOUT／ERROR_TIMEOUT 在通用 errno 對照中不是 TimedOut。
+        Err(e) if e.kind == PalErrorKind::TimedOut || matches!(e.winerror, Some(121 | 1460)) => WriteDisposition::DropDisplay,
         Err(_) => WriteDisposition::Remove,
     }
+}
+
+/// ERROR_OPERATION_ABORTED 只有因本次逾時而主動取消時才當作 peer 不在。
+pub fn write_completion_error(mut error: PalError, cancelled_for_timeout: bool) -> PalError {
+    if cancelled_for_timeout && error.winerror == Some(995) {
+        error.kind = PalErrorKind::TimedOut;
+    }
+    error
 }
 
 #[cfg(unix)]

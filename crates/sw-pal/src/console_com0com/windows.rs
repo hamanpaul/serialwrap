@@ -730,11 +730,12 @@ fn start_write_overlapped(handle: HANDLE, data: &[u8]) -> PalResult<WriteStart> 
 fn finish_write_overlapped(handle: HANDLE, pending: PendingWrite) -> PalResult<usize> {
     let PendingWrite { event, overlapped } = pending;
     let mut transferred = 0u32;
+    let mut cancelled_for_timeout = false;
     // SAFETY: COM write timeout 已設為 5 秒；多留 500 ms 收斂逾時與取消。
     let wait = unsafe { WaitForSingleObject(event.0, 5_500) };
     if wait == WAIT_TIMEOUT {
         // SAFETY: 只取消本次寫入，並等待其完成狀態收斂。
-        unsafe { CancelIoEx(handle, &*overlapped) };
+        cancelled_for_timeout = unsafe { CancelIoEx(handle, &*overlapped) } != 0;
         // SAFETY: CancelIoEx 後 completion event 會喚醒此等待。
         if unsafe { WaitForSingleObject(event.0, INFINITE) } != WAIT_OBJECT_0 {
             return Err(last_error());
@@ -745,10 +746,7 @@ fn finish_write_overlapped(handle: HANDLE, pending: PendingWrite) -> PalResult<u
     // SAFETY: WriteFile 已完成或 completion event 已觸發。
     if unsafe { GetOverlappedResult(handle, &*overlapped, &mut transferred, 0) } == 0 {
         let error = last_error();
-        if error.winerror == Some(ERROR_OPERATION_ABORTED as i32) {
-            return Err(PalError::plain(PalErrorKind::TimedOut, "com0com 寫入逾時"));
-        }
-        return Err(error);
+        return Err(super::write_completion_error(error, cancelled_for_timeout));
     }
     Ok(transferred as usize)
 }
