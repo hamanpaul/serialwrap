@@ -16,9 +16,18 @@ YAML = "import yaml;print(getattr(yaml,'__version__','已安裝'))"
 PREFIX = "import sys,types; yaml=types.ModuleType('yaml'); yaml.__version__='6.0.1'; sys.modules['yaml']=yaml\n"
 
 
-def run(code):
+def run(code, *, sigint_blocked=None):
     """只啟動目前的測試用直譯器，不解析 serialwrap 的安裝或服務。"""
-    return subprocess.run([sys.executable, "-I", "-B", "-c", code], capture_output=True, text=True, timeout=15)
+    argv = [sys.executable, "-I", "-B", "-c", code]
+    if sigint_blocked is not None:
+        # 由父程序設定後 exec，確保探測繼承指定遮罩，且不改 pytest 的遮罩。
+        operation = "SIG_BLOCK" if sigint_blocked else "SIG_UNBLOCK"
+        argv = [sys.executable, "-I", "-B", "-c", (
+            "import os,signal,sys;"
+            f"signal.pthread_sigmask(signal.{operation},{{signal.SIGINT}});"
+            "os.execv(sys.executable,sys.argv[1:])"
+        ), *argv]
+    return subprocess.run(argv, capture_output=True, text=True, timeout=15)
 
 
 @pytest.mark.parametrize("mutation", [
@@ -54,20 +63,30 @@ def test_probe_exit_status_matches_legacy(exit_code):
     assert rows[1][:2] == [0, "6.0.1\n"]
 
 
-def test_probe_keyboard_interrupt_matches_legacy():
-    """單項 KeyboardInterrupt 不影響另一項，退出碼與原有獨立程序相同。"""
-    prefix = PREFIX + (
-        "sys.version_info=type('Version',(),{'__getitem__':"
-        "lambda *_:(_ for _ in ()).throw(KeyboardInterrupt())})()\n"
-    )
-    expected = run(prefix + VERSION)
-    actual = run(prefix + PROBE)
+@pytest.mark.parametrize("sigint_blocked", [False, True] if os.name == "posix" else [None])
+@pytest.mark.parametrize("index", [0, 1])
+def test_probe_keyboard_interrupt_matches_legacy(index, sigint_blocked):
+    """兩項各自中斷時保留另一項，退出碼依繼承遮罩對照獨立直譯器。"""
+    interrupt = "lambda *_:(_ for _ in ()).throw(KeyboardInterrupt())"
+    if index == 0:
+        mutation = f"sys.version_info=type('Version',(),{{'__getitem__':{interrupt}}})()\n"
+    else:
+        mutation = (
+            "del yaml.__version__\n"
+            f"yaml.__getattr__={interrupt}\n"
+        )
+    prefix = PREFIX + mutation
+    codes = (VERSION, YAML)
+    expected = [run(prefix + code, sigint_blocked=sigint_blocked) for code in codes]
+    actual = run(prefix + PROBE, sigint_blocked=sigint_blocked)
+    assert actual.returncode == 0, actual.stderr
     rows = json.loads(actual.stdout.splitlines()[-1])
-    expected_rc = expected.returncode
-    if os.name == "nt" and expected_rc >= 2**31:
-        expected_rc -= 2**32
-    assert rows[0][:2] == [expected_rc, expected.stdout]
-    assert rows[1][:2] == [0, "6.0.1\n"]
+    for row, result in zip(rows, expected, strict=True):
+        expected_rc = result.returncode
+        if os.name == "nt" and expected_rc >= 2**31:
+            expected_rc -= 2**32
+        assert row[:2] == [expected_rc, result.stdout]
+    assert expected[1 - index].returncode == 0
 
 
 @pytest.mark.parametrize("index", [0, 1])
