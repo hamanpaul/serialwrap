@@ -495,9 +495,19 @@ impl ProcScan for FakeProcScan {
 
     fn visit_multi_open_holders(&self, _daemon_pids: &[u32], paths: &[PathBuf], found: &mut dyn FnMut(usize, u32)) -> HolderScanStatus {
         self.multi_open_fd_scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (pids, status) = self.multi_open_result(paths);
-        for index in 0..paths.len() {
-            for pid in &pids { found(index, *pid); }
+        if paths.is_empty() { return self.multi_open_result(&[]).1; }
+        let rank = |s| match s {
+            HolderScanStatus::Ok => 0,
+            HolderScanStatus::Unknown => 1,
+            HolderScanStatus::Unsupported => 2,
+            HolderScanStatus::Permission | HolderScanStatus::Partial | HolderScanStatus::PartialOtherUid => 3,
+        };
+        let mut status = HolderScanStatus::Ok;
+        // 原腳本逐 tty 消耗一筆；批次掃描仍須保留各 tty 不同的 holder 與錯誤狀態。
+        for (index, path) in paths.iter().enumerate() {
+            let (pids, next) = self.multi_open_result(std::slice::from_ref(path));
+            if rank(next) > rank(status) { status = next; }
+            for pid in pids { found(index, pid); }
         }
         status
     }
