@@ -198,6 +198,175 @@ mod fake_cases {
             vid_pid: Some("10c4:ea60".into()), ..Default::default()
         }]).is_err());
     }
+    /// 換板情況表：登錄快照以字串表示（空字串＝沒有這個 COM，`?`＝有 COM 但認不出身分，其餘為板名）。
+    fn snapshot(board: &str) -> Arc<dyn RegistryView + Sync> {
+        if board.is_empty() { return FakeRegistry::new(vec![], &[]); }
+        let reg = KnownRegistry::new();
+        *reg.0.lock().unwrap() = (board != "?").then(|| board.into());
+        reg
+    }
+    fn usb(board: &str) -> sw_pal::device_source::windows_usb::UsbIdentity {
+        sw_pal::device_source::windows_usb::read_usb_identities(&*snapshot(board)).remove("COM5").unwrap()
+    }
+    type Change = Arc<Mutex<Option<&'static str>>>;
+    /// 列舉期間登錄才變動的來源；`change` 是列舉結束前的一刻要換上的登錄快照。
+    struct Racing { inner: FakeDeviceSource, reg: Arc<SnapshotRegistry>, change: Change }
+    impl DeviceSource for Racing {
+        fn scan(&mut self) -> PalResult<Vec<(String, DeviceInfo)>> {
+            let found = self.inner.scan()?;
+            if let Some(board) = self.change.lock().unwrap().take() { *self.reg.0.lock().unwrap() = snapshot(board); }
+            Ok(found)
+        }
+    }
+    /// 開埠途中登錄才變動的序列埠。
+    struct SwapOnOpen { raw: Arc<FakeSerialBackend>, reg: Arc<SnapshotRegistry>, change: Change }
+    impl SerialBackend for SwapOnOpen {
+        fn open_exclusive(&self, dev: &DevicePath, cfg: &SerialConfig) -> Result<Box<dyn SerialHandle>, OpenError> {
+            let opened = self.raw.open_exclusive(dev, cfg);
+            if let Some(board) = self.change.lock().unwrap().take() { *self.reg.0.lock().unwrap() = snapshot(board); }
+            opened
+        }
+    }
+    struct Swap {
+        reg: Arc<SnapshotRegistry>, guard: Arc<ShareDevice>, stopped: crossbeam_channel::Receiver<()>,
+        found: sw_pal::fakes::FakeDeviceScript, source: ShareSource, during_scan: Change, during_open: Change,
+        raw: Arc<FakeSerialBackend>, five: sw_pal::fakes::FakeDevice, serial: ShareSerial,
+        _cancel: crossbeam_channel::Sender<()>,
+    }
+    impl Swap {
+        fn starting_with(board: &str) -> Self {
+            let reg = Arc::new(SnapshotRegistry(Mutex::new(snapshot(board))));
+            let guard = ShareDevice::new("COM5", reg.clone(), vec![], vec![]).unwrap();
+            let (stop, stopped) = crossbeam_channel::bounded(1);
+            guard.stop_on_invalidation(stop);
+            let (inner, found) = FakeDeviceSource::new(vec![]);
+            let (during_scan, during_open) = (Change::default(), Change::default());
+            let source = ShareSource { inner: Box::new(Racing { inner, reg: reg.clone(), change: during_scan.clone() }), guard: guard.clone() };
+            let raw = FakeSerialBackend::new();
+            let five = raw.add_device("COM5");
+            let (_cancel, cancelled) = crossbeam_channel::bounded(0);
+            let slow = Arc::new(SwapOnOpen { raw: raw.clone(), reg: reg.clone(), change: during_open.clone() });
+            let serial = ShareSerial::new(slow, guard.clone(), FakeClock::new(), cancelled);
+            Self { reg, guard, stopped, found, source, during_scan, during_open, raw, five, serial, _cancel }
+        }
+        fn registry(&self, board: &str) { *self.reg.0.lock().unwrap() = snapshot(board); }
+        /// 來源看到 COM5；`carried` 是來源自己帶出的身分，`later` 是列舉期間登錄換成的快照。
+        fn scan(&mut self, carried: Option<&str>, later: Option<&'static str>) -> usize {
+            let mut five = DeviceInfo::new("COM5", r"\\.\COM5");
+            five.usb = carried.map(usb);
+            self.found.set(vec![("COM5".into(), five)]);
+            *self.during_scan.lock().unwrap() = later;
+            self.source.scan().unwrap().len()
+        }
+        fn open(&self) -> bool { self.serial.open_exclusive(&DevicePath("COM5".into()), &cfg()).is_ok() }
+        /// 替換板已在場：掃描要當成拔除、開埠要在進入底層之前被拒、daemon 要收到停止通知。
+        fn assert_replacement_never_opened(mut self) {
+            let before = self.five.open_attempts();
+            assert!(!self.open(), "不能證明是同一塊板時不得開埠");
+            assert_eq!(self.five.open_attempts(), before, "替換板的底層開埠次數必須為零");
+            assert_eq!(self.scan(None, None), 0);
+            assert_eq!(self.stopped.try_recv(), Ok(()));
+            assert!(self.guard.check().is_err());
+        }
+        fn assert_share_continues(mut self) {
+            assert!(self.open(), "正常啟動不得被當成換板");
+            assert_eq!(self.five.open_attempts(), 1);
+            assert_eq!(self.scan(None, None), 1);
+            assert!(self.stopped.try_recv().is_err());
+        }
+    }
+    #[test]
+    fn board_identified_from_the_start_is_shared() {
+        let mut swap = Swap::starting_with("BOARD_A");
+        assert_eq!(swap.scan(None, None), 1);
+        swap.assert_share_continues();
+    }
+    #[test]
+    fn board_seen_first_by_registry_is_shared() {
+        let swap = Swap::starting_with("");
+        swap.registry("BOARD_A");
+        swap.assert_share_continues();
+    }
+    #[test]
+    fn late_registry_identity_in_the_same_scan_is_a_normal_start() {
+        let mut swap = Swap::starting_with("");
+        assert_eq!(swap.scan(None, Some("BOARD_A")), 1, "同一輪列舉中登錄才出現，屬於同一塊板");
+        swap.assert_share_continues();
+    }
+    #[test]
+    fn identity_carried_by_source_bridges_a_late_registry() {
+        let mut swap = Swap::starting_with("");
+        assert_eq!(swap.scan(Some("BOARD_A"), None), 1);
+        swap.registry("BOARD_A");
+        swap.assert_share_continues();
+    }
+    #[test]
+    fn board_without_any_identity_is_shared_once() {
+        let mut swap = Swap::starting_with("");
+        assert_eq!(swap.scan(None, Some("?")), 1);
+        swap.assert_share_continues();
+    }
+    #[test]
+    fn replacement_after_unidentified_sighting_is_never_opened() {
+        // 來源見到 A 時登錄還沒有這個 COM；A 換成同號的 B，中間沒有任何空快照。
+        let mut swap = Swap::starting_with("");
+        assert_eq!(swap.scan(None, None), 1);
+        swap.registry("BOARD_B");
+        swap.assert_replacement_never_opened();
+    }
+    #[test]
+    fn identity_that_appears_after_the_sighting_round_cannot_be_proven() {
+        // 與上一列的觀察完全相同，只有事實不同；無從區分，因此採保守做法（docs/share.md）。
+        let mut swap = Swap::starting_with("");
+        assert_eq!(swap.scan(None, None), 1);
+        swap.registry("BOARD_A");
+        swap.assert_replacement_never_opened();
+    }
+    #[test]
+    fn replacement_after_same_scan_identity_is_never_opened() {
+        let mut swap = Swap::starting_with("");
+        assert_eq!(swap.scan(None, Some("BOARD_A")), 1);
+        swap.registry("BOARD_B");
+        swap.assert_replacement_never_opened();
+    }
+    #[test]
+    fn replacement_of_board_identified_only_by_source_is_never_opened() {
+        let mut swap = Swap::starting_with("");
+        assert_eq!(swap.scan(Some("BOARD_A"), None), 1);
+        swap.registry("BOARD_B");
+        swap.assert_replacement_never_opened();
+    }
+    #[test]
+    fn replacement_reported_by_source_before_registry_is_never_opened() {
+        let mut swap = Swap::starting_with("BOARD_A");
+        assert_eq!(swap.scan(Some("BOARD_A"), None), 1);
+        assert_eq!(swap.scan(Some("BOARD_B"), None), 0, "登錄還是舊快照，但來源已指出是另一塊板");
+        swap.assert_replacement_never_opened();
+    }
+    #[test]
+    fn replacement_during_the_first_scan_is_never_opened() {
+        let mut swap = Swap::starting_with("");
+        // 來源帶出的身分是 A，列舉結束時登錄已是 B；記住的必須是來源看到的那一塊。
+        swap.scan(Some("BOARD_A"), Some("BOARD_B"));
+        swap.assert_replacement_never_opened();
+    }
+    #[test]
+    fn replacement_while_opening_returns_no_handle() {
+        let mut swap = Swap::starting_with("BOARD_A");
+        assert_eq!(swap.scan(None, None), 1);
+        *swap.during_open.lock().unwrap() = Some("BOARD_B");
+        assert!(!swap.open(), "開埠途中換板時不得交出 handle");
+        assert!(swap.raw.open_exclusive(&DevicePath("COM5".into()), &cfg()).is_ok(), "不採用的 handle 必須已關閉");
+        swap.assert_replacement_never_opened();
+    }
+    #[test]
+    fn replacement_after_an_open_without_any_sighting_is_never_opened() {
+        // 兩邊都還沒有這個 COM 時就嘗試開埠：之後才出現的身分不屬於這次嘗試。
+        let swap = Swap::starting_with("");
+        let _ = swap.open();
+        swap.registry("BOARD_B");
+        swap.assert_replacement_never_opened();
+    }
     struct Busy { times: Mutex<Vec<u64>>, clock: Arc<FakeClock>, raw: Arc<FakeSerialBackend> }
     impl SerialBackend for Busy {
         fn open_exclusive(&self, dev: &DevicePath, cfg: &SerialConfig) -> Result<Box<dyn SerialHandle>, OpenError> {
