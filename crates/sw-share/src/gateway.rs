@@ -561,3 +561,29 @@ impl Gateway {
         }
     }
 }
+
+#[cfg(test)]
+mod stop_deadline_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct FakeClock(AtomicU64);
+    impl Clock for FakeClock {
+        fn now(&self) -> Duration { Duration::from_secs(self.0.load(Ordering::SeqCst)) }
+    }
+    struct UnusedDaemon;
+    impl Daemon for UnusedDaemon {
+        fn call(&mut self, _: &str, _: Value) -> Result<Value, DaemonError> { panic!("撤權不得派送") }
+    }
+    #[test]
+    fn stop_revokes_live_and_resuming_peers_authorization_deadline_is_exclusive() {
+        for (seconds, expected) in [(28799, Some(7)), (28800, None)] {
+            let clock = Arc::new(FakeClock(AtomicU64::new(0)));
+            let (g, _) = Gateway::new(Box::new(UnusedDaemon), clock.clone(), "COM20", "s", true);
+            g.state.lock().unwrap().peer = Some(7);
+            clock.0.store(seconds, Ordering::SeqCst);
+            assert_eq!(g.active(7), expected.is_some());
+            g.revoke_peer(|peer| assert_eq!(peer, expected));
+            assert!(!g.active(7));
+        }
+    }
+}

@@ -268,8 +268,20 @@ pub struct Server {
     ending_peer: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
 }
+#[cfg(feature = "test-fakes")]
+type ReplyHook = Arc<dyn Fn(&[u8], &mut Value) + Send + Sync>;
 impl Server {
     pub fn start(gateway: Arc<Gateway>, identity: Identity) -> Result<Self, ()> {
+        Self::start_inner(gateway, identity, #[cfg(feature = "test-fakes")] None)
+    }
+    /// 測試同步點：派送鎖已釋放、逐請求回覆尚未寫出，不改變正式版路徑。
+    #[cfg(feature = "test-fakes")]
+    pub fn start_with_reply_hook(gateway: Arc<Gateway>, identity: Identity, hook: ReplyHook) -> Result<Self, ()> {
+        Self::start_inner(gateway, identity, Some(hook))
+    }
+    fn start_inner(gateway: Arc<Gateway>, identity: Identity,
+        #[cfg(feature = "test-fakes")] hook: Option<ReplyHook>,
+    ) -> Result<Self, ()> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| ())?;
         listener.set_nonblocking(true).map_err(|_| ())?;
         let address = listener.local_addr().map_err(|_| ())?;
@@ -327,8 +339,10 @@ impl Server {
                         let a = authenticated.clone();
                         let running = r.clone();
                         let end = ending.clone();
+                        #[cfg(feature = "test-fakes")]
+                        let reply_hook = hook.clone();
                         let worker = thread::spawn(move || {
-                            let _ = serve(socket, g, id, config, a, running, end);
+                            let _ = serve(socket, g, id, config, a, running, end, #[cfg(feature = "test-fakes")] reply_hook);
                         });
                         peers.push(Peer {
                             id,
@@ -410,6 +424,7 @@ fn serve(
     authenticated: Arc<AtomicBool>,
     run: Arc<AtomicBool>,
     ending_peer: Arc<AtomicU64>,
+    #[cfg(feature = "test-fakes")] hook: Option<ReplyHook>,
 ) -> Result<(), ()> {
     let ws = tungstenite::accept_hdr_with_config(
         socket,
@@ -440,6 +455,8 @@ fn serve(
             return Ok(());
         };
         let mut reply = gateway.handle(id, &body);
+        #[cfg(feature = "test-fakes")]
+        if let Some(hook) = &hook { hook(&body, &mut reply); }
         if !run.load(Ordering::SeqCst) && ending_peer.load(Ordering::SeqCst) == id
         {
             reply = serde_json::json!({"ok":false,"error_code":"SHARE_ENDED"});

@@ -66,6 +66,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_server(Server::start)
+    }
+    fn with_server(start: impl FnOnce(Arc<Gateway>, Identity) -> Result<Server, ()>) -> Self {
         let root = tempfile::tempdir().unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let fail_submit = Arc::new(AtomicBool::new(false));
@@ -90,7 +93,7 @@ impl Fixture {
         );
         let identity = Identity::generate().unwrap();
         let pin = identity.fingerprint.clone();
-        let server = Server::start(gateway.clone(), identity).unwrap();
+        let server = start(gateway.clone(), identity).unwrap();
         let mut client = Client::connect(
             TcpStream::connect(server.address).unwrap(),
             "demo.trycloudflare.com",
@@ -524,6 +527,8 @@ fn disconnect_diagnosis_requires_authenticated_evidence_formal_stop_is_ended() {
     let mut f = Fixture::new();
     let alias = f.connect();
     let before = f.calls.lock().unwrap().len();
+    // 明確插入撤權前的合法派送，等同健康輪詢剛好在取樣與 stop 間完成。
+    assert_eq!(f.value(&["--bench", &alias, "session", "list"])["ok"], true);
     f.server.stop();
     let start = Instant::now();
     loop {
@@ -534,4 +539,58 @@ fn disconnect_diagnosis_requires_authenticated_evidence_formal_stop_is_ended() {
     }
     assert_eq!(f.value(&["--bench", &alias, "session", "list"])["error_code"], "SHARE_ENDED");
     assert_eq!(f.calls.lock().unwrap().len(), before);
+}
+
+// 固定已派送、尚未寫回的交錯，不能靠 sleep 碰到撤權時機。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn lost_submit_reply_never_replays_tx_formal_stop_preserves_result() {
+    for outcome in ["ticket", "unknown", "notice"] {
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let mut f = Fixture::with_server(|g, i| Server::start_with_reply_hook(g, i, Arc::new(move |body, reply| {
+            let req: Value = serde_json::from_slice(body).unwrap();
+            if req["method"] == "command.submit" {
+                if outcome == "notice" { *reply = json!({"ok":false,"error_code":"SHARE_ENDED"}); }
+                reached_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        })));
+        f.fail_submit.store(outcome == "unknown", Ordering::SeqCst);
+        let alias = f.connect();
+        std::thread::scope(|scope| {
+            let root = f.root.path().to_path_buf();
+            let code = &alias;
+            let submit = scope.spawn(move || {
+                let output = Command::new(binaries::cli()).args(["--bench", code, "cmd", "submit", "--selector", "COM20", "--source", "agent:test", "--cmd", "echo w4-marker"])
+                    .env_clear().env("HOME", &root).env("SERIALWRAP_CONFIG_DIR", root.join("config"))
+                    .env("SERIALWRAP_STATE_DIR", root.join("state")).env("SERIALWRAP_RUN_DIR", root.join("run"))
+                    .env("SERIALWRAP_BENCH_STATE", root.join("state/benches.state.json")).output().unwrap();
+                serde_json::from_slice::<Value>(&output.stdout).unwrap()
+            });
+            reached_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let gateway = f.gateway.clone();
+            // hook 已離開派送鎖；stop 可先撤權，再等待 worker 有界寫回。
+            let stop = scope.spawn(|| f.server.stop());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while gateway.active(2) {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            release_tx.send(()).unwrap();
+            let reply = submit.join().unwrap();
+            stop.join().unwrap();
+            if outcome != "ticket" { assert_eq!(reply["error_code"], "SHARE_OUTCOME_UNKNOWN", "{reply}"); }
+            else { assert_eq!(reply["cmd_id"], "ticket", "{reply}"); }
+        });
+        assert_eq!(f.calls.lock().unwrap().iter().filter(|m| *m == "command.submit").count(), 1);
+    }
+}
+
+#[test]
+#[cfg(feature = "test-fakes")]
+fn invite_deadline_is_exclusive_fixture_prepares_pair_before_publish() {
+    let _f = Fixture::new();
+    assert!(binaries::prepared(), "不能讓冷建置消耗邀請的五分鐘期限");
 }

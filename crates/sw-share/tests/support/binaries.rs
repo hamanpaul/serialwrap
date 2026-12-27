@@ -1,7 +1,9 @@
 //! 跨執行檔測試明確建置本提交的兩個入口，不依賴其他 crate 的測試順序。
 use std::{path::PathBuf, process::Command, sync::OnceLock};
+static CLI: OnceLock<PathBuf> = OnceLock::new();
+#[allow(dead_code)]
+pub fn prepared() -> bool { CLI.get().is_some() }
 pub fn cli() -> &'static PathBuf {
-    static CLI: OnceLock<PathBuf> = OnceLock::new();
     CLI.get_or_init(|| {
         let test = std::env::current_exe().unwrap();
         let profile = test.parent().unwrap().parent().unwrap();

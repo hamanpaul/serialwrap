@@ -59,7 +59,7 @@ def _scanned_rust_sources() -> set[str]:
     return found
 
 
-def _staged(tmp_path: Path, exe_name: str) -> set[str]:
+def _staged(tmp_path: Path, exe_name: str, share_pair: bool = False) -> set[str]:
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name, body in {"cmd.exe": FAKE_CMD, "wslpath": FAKE_WSLPATH, "fsutil.exe": "#!/usr/bin/env bash\nexit 0\n"}.items():
@@ -68,7 +68,17 @@ def _staged(tmp_path: Path, exe_name: str) -> set[str]:
         path.chmod(0o755)
     (tmp_path / "lad").mkdir()
     exe = tmp_path / exe_name
-    exe.write_text(FAKE_EXE, encoding="utf-8")
+    body = FAKE_EXE
+    if share_pair:
+        pair = tmp_path / "artifact-triple/debug"
+        pair.mkdir(parents=True)
+        for name in ("serialwrap.exe", "serialwrap-share-client.exe"):
+            (pair / name).write_text(name, encoding="utf-8")
+        cargo = bindir / "cargo"
+        cargo.write_text("#!/usr/bin/env python3\nimport json, os\nfrom pathlib import Path\np = Path(os.environ['FAKE_DIR']) / 'artifact-triple/debug'\nfor name in ('serialwrap', 'serialwrap-share-client'):\n print(json.dumps({'reason':'compiler-artifact','target':{'name':name,'kind':['bin']},'executable':str(p / (name + '.exe'))}))\n", encoding="utf-8")
+        cargo.chmod(0o755)
+        body = "#!/usr/bin/env bash\nfor name in serialwrap.exe serialwrap-share-client.exe; do\n test -f \"$name\" || exit 96\n test \"$(cat \"$name\")\" = \"$name\" || exit 95\ndone\n" + FAKE_EXE
+    exe.write_text(body, encoding="utf-8")
     exe.chmod(0o755)
     clean = [p for p in os.environ["PATH"].split(":") if not p.startswith("/mnt/")]
     env = {key: value for key, value in os.environ.items() if not key.startswith(("SW_WIN_", "SW_TEST_"))}
@@ -102,3 +112,9 @@ def test_runner_stages_the_unicode_name_table_for_the_sw_proto_lib_tests(tmp_pat
     staged = _staged(tmp_path, "sw_proto-0123456789abcdef.exe")
     assert TSV in staged, f"sw-proto lib 測試在執行期讀 {TSV}，staging 缺少此檔"
     assert (tmp_path / "staged.txt").is_file()
+
+
+@needs_bash
+def test_share_connect_stages_cargo_reported_pair_without_windows_cargo(tmp_path: Path) -> None:
+    """建置在 WSL 端完成；staging 只帶 Cargo 回報的配對入口，Windows 不需 Cargo。"""
+    _staged(tmp_path, "share_connect-0123456789abcdef.exe", share_pair=True)
