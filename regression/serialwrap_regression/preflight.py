@@ -95,6 +95,31 @@ def daemon_version_probe(sw: Any) -> str:
     return (cp.stdout or "").strip()
 
 
+def share_missing_caps(cfg: dict[str, Any], *, os_name: str | None = None) -> dict[str, str]:
+    """issue 414 分享案例缺少的能力；helper 沒有宣告的動作與缺少的設定都算缺少，不猜測。"""
+    raw = cfg.get("share_bench")
+    bench = raw if (os_name or os.name) == "nt" and isinstance(raw, dict) else {}
+
+    def argv(key: str) -> bool:
+        value = bench.get(key)
+        return isinstance(value, list) and bool(value) and all(isinstance(part, str) and part for part in value)
+
+    def com(key: str) -> bool:
+        return re.fullmatch(r"COM[1-9]\d{0,4}", str(bench.get(key) or ""), re.IGNORECASE) is not None
+
+    actions = bench.get("helper_actions")
+    offered = set(map(str, actions)) if isinstance(actions, list) else set()
+    present = {
+        "share_bench": com("com") and bool(bench.get("profile")) and argv("helper_argv"),
+        "share_guest": argv("guest_argv") and "nat" in offered,
+        "share_tera_term": "tera-term" in offered,
+        "share_other_user": "other-user" in offered,
+        "share_io_trace": com("other_com") and "io-trace" in offered,
+        "share_vm": "vm" in offered,
+    }
+    return {name: f"env_unsupported:{name}" for name, ok in present.items() if not ok}
+
+
 def _tools_missing() -> list[str]:
     return [t for t in ("tmux", "minicom") if not shutil.which(t)]
 
@@ -160,7 +185,7 @@ def _run_preflight_windows(cfg: dict[str, Any]) -> dict[str, Any]:
             "ok": not problems,
             "problems": problems,
             "notes": notes,
-            "missing_caps": rp.platform_missing_caps(frontend_ok=frontend_ok, cfg=cfg),
+            "missing_caps": {**rp.platform_missing_caps(frontend_ok=frontend_ok, cfg=cfg), **share_missing_caps(cfg)},
             "deployed_version": cli_version,
             "daemon_version": daemon_version,
             "daemon_pid": daemon.get("pid"),
@@ -232,9 +257,10 @@ def run_preflight(cfg: dict[str, Any]) -> dict[str, Any]:
             "ok": bool(ok),
             "problems": list(problems),
             "notes": notes,
-            "missing_caps": rp.platform_missing_caps(
-                frontend_ok=frontends.frontend_capability(cfg)[0], cfg=cfg
-            ),
+            "missing_caps": {
+                **rp.platform_missing_caps(frontend_ok=frontends.frontend_capability(cfg)[0], cfg=cfg),
+                **share_missing_caps(cfg),
+            },
             "deployed_version": cli_version,
             "daemon_version": daemon_version,
             "daemon_pid": daemon.get("pid"),
