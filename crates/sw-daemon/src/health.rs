@@ -27,6 +27,7 @@ fn status_str(s: HolderScanStatus) -> &'static str {
 }
 
 /// 多次掃描的狀態合併：`permission` 優先於 `unknown`（Python：權限錯誤一律改寫，其餘只在 ok 時降級）。
+#[cfg(test)]
 fn status_rank(s: HolderScanStatus) -> u8 {
     match s {
         HolderScanStatus::Ok => 0,
@@ -57,26 +58,13 @@ fn detect_multi_open(
         })
         .collect();
     let mut holders = PyDict::new();
-    let mut status = HolderScanStatus::Ok;
-    let mut merge = |st: HolderScanStatus| {
-        if status_rank(st) > status_rank(status) {
-            status = st;
-        }
-    };
-    // 計畫 C1（Q6）：serialwrapd 只在上面列舉一次，逐 tty 查詢沿用同一份 pid（判準不變，health 不隨 tty 數重掃 `/proc`）。
+    // C8：同一請求共用已列舉的 pid 與 fd 身分；不跨請求沿用掃描。
     let daemon_pids: Vec<u32> = daemons.iter().map(|d| d.pid).collect();
-    if tty_paths.is_empty() {
-        let (_, st) = svc.procs.multi_open_tty_holders_among(&daemon_pids, &[]);
-        merge(st);
-    }
-    for tty in tty_paths {
-        let (pids, st) = svc
-            .procs
-            .multi_open_tty_holders_among(&daemon_pids, std::slice::from_ref(tty));
-        merge(st);
+    let (pids, status) = svc.procs.multi_open_holders_by_path(&daemon_pids, tty_paths);
+    for (tty, pid) in tty_paths.iter().zip(pids) {
         // Python `holders[tty] = pid`：同一 tty 多個持有者時保留最後一個（pid 升冪掃描）。
-        if let Some(pid) = pids.iter().max() {
-            holders.insert(&tty.to_string_lossy(), int(i128::from(*pid)));
+        if let Some(pid) = pid {
+            holders.insert(&tty.to_string_lossy(), int(i128::from(pid)));
         }
     }
     // Python `detect_multi_open` 以固定 `/proc` 路徑掃描；Windows 無 `/proc` 時回 unknown 與空集合。

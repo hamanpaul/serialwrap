@@ -504,6 +504,26 @@ pub trait ProcScan: Send + Sync {
     fn multi_open_tty_holders_among(&self, _daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
         self.multi_open_tty_holders(paths)
     }
+    /// C8：同一請求內逐裝置的最大 holder pid，索引與 `paths` 相同；空集合仍探測掃描狀態。
+    /// POSIX 後端一次讀完 daemon fd；其他後端沿用原有逐裝置判準，不跨請求保留結果。
+    fn multi_open_holders_by_path(&self, daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<Option<u32>>, HolderScanStatus) {
+        if paths.is_empty() {
+            return (Vec::new(), self.multi_open_tty_holders_among(daemon_pids, &[]).1);
+        }
+        let rank = |s| match s {
+            HolderScanStatus::Ok => 0,
+            HolderScanStatus::Unknown => 1,
+            HolderScanStatus::Unsupported => 2,
+            HolderScanStatus::Permission | HolderScanStatus::Partial | HolderScanStatus::PartialOtherUid => 3,
+        };
+        let mut status = HolderScanStatus::Ok;
+        let holders = paths.iter().map(|path| {
+            let (pids, next) = self.multi_open_tty_holders_among(daemon_pids, std::slice::from_ref(path));
+            if rank(next) > rank(status) { status = next; }
+            pids.into_iter().max()
+        }).collect();
+        (holders, status)
+    }
     /// issue 228：唯讀停止診斷；Windows 或替身未提供 proc 時明確降級。
     fn stop_probe(&self, _pid: u32) -> stop_probe::StopProbe {
         stop_probe::StopProbe::unavailable("unsupported")

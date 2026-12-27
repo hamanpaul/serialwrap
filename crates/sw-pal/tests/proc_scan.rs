@@ -680,6 +680,10 @@ fn posix_multi_open_holders_among_matches_per_tty_rescan() {
     let daemon_pids: Vec<u32> = scan.serialwrapd_instances().unwrap().iter().map(|d| d.pid).collect();
     assert_eq!(daemon_pids, vec![301, 302]);
     let missing = tmp.path().join("tty-missing");
+    let (batch, status) = scan.multi_open_holders_by_path(&daemon_pids, &[held.clone(), idle.clone(), missing.clone()]);
+    assert_eq!(batch, vec![Some(301), None, None]);
+    assert_eq!(status, HolderScanStatus::Unknown);
+    assert_eq!(scan.multi_open_holders_by_path(&daemon_pids, &[]), (vec![], HolderScanStatus::Unknown));
     for tty in [held.clone(), idle.clone(), missing] {
         let one = std::slice::from_ref(&tty);
         assert_eq!(

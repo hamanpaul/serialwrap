@@ -44,3 +44,12 @@ journal 階段及 crash point 的先後順序維持不變，復原與 rollback �
 CARGO_TARGET_DIR；預期八個效能回歸失敗，既有耐久／復原保護一個通過。
 這個入口補足第一輪中間測試提交缺少已提交計數介面的問題，不宣稱那些
 歷史提交本身已可獨立編譯。
+
+C8 收尾的 `health.status` 保留一次 console 持有者全掃描與一次 daemon 列舉，
+再以該請求取得的全部 tty 身分比對每個 daemon fd；不再為每個 tty 重讀同一
+個 fd 目錄。逐裝置仍取最大 holder pid，沿用 `same_tty` 的 inode／namespace
+判準與原有 permission／unknown 分類；空 tty 集合也探測 fd 目錄狀態。
+每次請求都重新取得資料，CLI `daemon status` 的輸出序列化維持原樣。
+`c8_health_status_scans_daemon_fds_once_per_request` 以 0、1、4、8 個 session
+各連續兩次 RPC，要求每次 fd 掃描恰為一次；PAL 另驗證每個 fd 只 stat 一次、
+逐裝置結果與舊路徑一致，以及下一個請求立即反映目標與 fd 的變更。

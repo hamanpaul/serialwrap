@@ -181,6 +181,8 @@ pub struct FakeProcScan {
     instances_calls: std::sync::atomic::AtomicU64,
     /// 計畫 C1（Q6）：`multi_open_tty_holders` 被呼叫的次數（原生版每次先重新列舉 serialwrapd，即一次 `/proc` 掃描）。
     multi_open_calls: std::sync::atomic::AtomicU64,
+    /// C8：已列舉 daemon 後的 fd 掃描次數，不與全機行程列舉混算。
+    multi_open_fd_scans: std::sync::atomic::AtomicU64,
 }
 
 impl FakeProcScan {
@@ -192,6 +194,11 @@ impl FakeProcScan {
     /// 計畫 C1（Q6）：`multi_open_tty_holders` 累計呼叫次數。
     pub fn multi_open_calls(&self) -> u64 {
         self.multi_open_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// C8：單次請求的 fd 掃描計數，包含空 tty 集合的狀態探測。
+    pub fn multi_open_fd_scans(&self) -> u64 {
+        self.multi_open_fd_scans.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn new(v: Vec<DaemonProc>) -> Arc<Self> {
@@ -482,7 +489,14 @@ impl ProcScan for FakeProcScan {
 
     /// 結果與 `multi_open_tty_holders` 相同，但不計入 `multi_open_calls`（原生版不重新列舉 `/proc`）。
     fn multi_open_tty_holders_among(&self, _daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<u32>, HolderScanStatus) {
+        self.multi_open_fd_scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.multi_open_result(paths)
+    }
+
+    fn multi_open_holders_by_path(&self, _daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<Option<u32>>, HolderScanStatus) {
+        self.multi_open_fd_scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (pids, status) = self.multi_open_result(paths);
+        (vec![pids.into_iter().max(); paths.len()], status)
     }
 
     fn pid_alive(&self, pid: u32) -> bool {

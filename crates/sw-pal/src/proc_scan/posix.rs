@@ -239,6 +239,17 @@ impl ProcScan for PosixProcScan {
         }
     }
 
+    fn multi_open_holders_by_path(&self, daemon_pids: &[u32], paths: &[PathBuf]) -> (Vec<Option<u32>>, HolderScanStatus) {
+        let mut holders = vec![None; paths.len()];
+        #[cfg(unix)]
+        let status = visit_tty_holders_with(&RealHolderFs, &self.proc_root, daemon_pids, paths, &mut |index, pid| {
+            holders[index] = Some(holders[index].unwrap_or(0).max(pid));
+        });
+        #[cfg(not(unix))]
+        let status = { let _ = daemon_pids; HolderScanStatus::Unknown };
+        (holders, status)
+    }
+
     fn proc_details(&self, pid: u32) -> Option<ProcDetails> {
         let dir = self.proc_root.join(pid.to_string());
         let ProcStatRead::Parsed(stat) = read_proc_stat(&self.proc_root, pid) else {
@@ -651,11 +662,24 @@ pub fn tty_holders_with(
     pids: &[u32],
     paths: &[PathBuf],
 ) -> (Vec<u32>, HolderScanStatus) {
+    let mut holders = BTreeSet::new();
+    let status = visit_tty_holders_with(fs, proc_root, pids, paths, &mut |_, pid| { holders.insert(pid); });
+    (holders.into_iter().collect(), status)
+}
+
+/// 一次取得每個 daemon fd 的身分，再與所有目標比較；不快取到下一次請求。
+#[cfg(unix)]
+fn visit_tty_holders_with(
+    fs: &dyn HolderFs,
+    proc_root: &Path,
+    pids: &[u32],
+    paths: &[PathBuf],
+    found: &mut dyn FnMut(usize, u32),
+) -> HolderScanStatus {
     let tty_stats = paths
         .iter()
-        .filter_map(|path| fs.stat(path).ok())
-        .collect::<Vec<TtyStat>>();
-    let mut holders = BTreeSet::new();
+        .map(|path| fs.stat(path).ok())
+        .collect::<Vec<Option<TtyStat>>>();
     let mut status = HolderScanStatus::Ok;
     for pid in pids {
         let fd_dir = proc_root.join(pid.to_string()).join("fd");
@@ -676,12 +700,14 @@ pub fn tty_holders_with(
             let Ok(fd_stat) = fs.stat(&fd_dir.join(&fd)) else {
                 continue;
             };
-            if tty_stats.iter().any(|tty| same_tty(&fd_stat, tty)) {
-                holders.insert(*pid);
+            for (index, tty) in tty_stats.iter().enumerate() {
+                if tty.as_ref().is_some_and(|tty| same_tty(&fd_stat, tty)) {
+                    found(index, *pid);
+                }
             }
         }
     }
-    (holders.into_iter().collect(), status)
+    status
 }
 
 #[cfg(unix)]
@@ -739,6 +765,72 @@ pub fn tty_holders_fail_closed_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, feature = "test-fakes"))]
+    #[test]
+    fn c8_batch_checks_each_fd_once_and_keeps_per_path_results() {
+        use std::cell::RefCell;
+        use std::io;
+        use crate::fakes::proc::FakeHolderFs;
+
+        struct CountedFs { inner: FakeHolderFs, reads: RefCell<BTreeMap<PathBuf, usize>> }
+        impl HolderFs for CountedFs {
+            fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {
+                *self.reads.borrow_mut().entry(path.to_owned()).or_default() += 1;
+                self.inner.list_dir(path)
+            }
+            fn stat(&self, path: &Path) -> io::Result<TtyStat> {
+                *self.reads.borrow_mut().entry(path.to_owned()).or_default() += 1;
+                self.inner.stat(path)
+            }
+        }
+        let root = Path::new("/fake-proc");
+        let paths: Vec<_> = (0..8).map(|i| PathBuf::from(format!("/fake-tty-{i}"))).collect();
+        let mut fs = CountedFs { inner: FakeHolderFs::default(), reads: RefCell::new(BTreeMap::new()) };
+        for (i, path) in paths.iter().enumerate() {
+            let tty = TtyStat { dev: 7, ino: i as u64, is_char_device: false, rdev: 0 };
+            fs.inner.set_stat(path, tty);
+            for pid in [300, 100] { fs.inner.set_stat(root.join(format!("{pid}/fd/{i}")), tty); }
+        }
+        for pid in [300, 100] {
+            fs.inner.set_dir(root.join(format!("{pid}/fd")), (0..8).map(|i| i.to_string()).collect());
+        }
+        fs.inner.fail_dir(root.join("400/fd"), io::ErrorKind::NotFound);
+        fs.inner.fail_dir(root.join("500/fd"), io::ErrorKind::PermissionDenied);
+        let pids = [300, 100, 400, 500];
+        let scan = |fs: &CountedFs| {
+            let mut max = vec![None; paths.len()];
+            let status = visit_tty_holders_with(fs, root, &pids, &paths, &mut |index, pid| {
+                max[index] = Some(max[index].unwrap_or(0).max(pid));
+            });
+            (max, status)
+        };
+        let (max, status) = scan(&fs);
+        assert_eq!(status, HolderScanStatus::Permission);
+        assert_eq!(max, vec![Some(300); 8]);
+        // 8 個目標 stat、16 個 fd stat、4 個 fd 目錄，全部各一次。
+        assert_eq!(fs.reads.borrow().len(), 28);
+        assert!(fs.reads.borrow().values().all(|count| *count == 1));
+        for (path, got) in paths.iter().zip(max) {
+            let (old, old_status) = tty_holders_with(&fs, root, &pids, std::slice::from_ref(path));
+            assert_eq!(got, old.into_iter().max());
+            assert_eq!(status, old_status);
+        }
+        // 下一次呼叫立即看見目標／fd 消失；錯誤分類與逐 tty 舊路徑相同。
+        fs.inner.fail_stat(&paths[0], io::ErrorKind::NotFound);
+        fs.inner.fail_stat(root.join("300/fd/1"), io::ErrorKind::PermissionDenied);
+        let (current, next) = scan(&fs);
+        assert_eq!(next, status);
+        assert_eq!(current[0], None);
+        assert_eq!(current[1], Some(100));
+        for (path, got) in paths.iter().zip(current) {
+            let (old, old_status) = tty_holders_with(&fs, root, &pids, std::slice::from_ref(path));
+            assert_eq!(got, old.into_iter().max());
+            assert_eq!(next, old_status);
+        }
+        assert_eq!(visit_tty_holders_with(&fs, root, &pids, &[], &mut |_, _| panic!("空集合")), status);
+        assert_eq!(visit_tty_holders_with(&fs, root, &[400], &[], &mut |_, _| panic!("空集合")), HolderScanStatus::Unknown);
+    }
 
     #[test]
     fn posix_proc_scan_error_paths_stat_parsing_and_holder_outcomes() {
