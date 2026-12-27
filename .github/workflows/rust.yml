@@ -357,7 +357,10 @@ jobs:
           TEMP: ${{ runner.temp }}
         run: |
           # 先建出同版的正式 CLI 與 daemon 並另存：下一行帶 test-fakes 的建置會覆蓋 target 內的 daemon。
-          cargo build --locked -p sw-cli -p sw-daemon --bin serialwrap --bin serialwrapd
+          # 兩個執行檔分開建：合併會把 regex 的功能旗標聯集，與正式版不同。
+          cargo build --locked -p sw-daemon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked -p sw-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $formal = Join-Path $env:RUNNER_TEMP 'issue269-formal'
           New-Item -ItemType Directory -Force $formal | Out-Null

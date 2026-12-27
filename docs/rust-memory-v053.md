@@ -40,7 +40,7 @@
 
 既有碼待辦：兩個 handoff fixture 缺項，以及同一基準執行檔出現的 issue 312 偶發 `SESSION_NOT_FOUND`（根因待查）；本輪不改動相關程式。正式低負載量測由編排者處理，不列本線待辦。本輪 REMAINING: none。
 
-命令、紅綠原始記錄、逐 crate 數字與基準身分收於 [第 2 輪證據](rust-refactor/reviews/evidence/v053-memory-r2.json)，完整 log 留在 `target/d5-close-r2/`。本輪最後指令明確要求 workspace 整包，因此執行 `cargo test --locked --workspace --features test-fakes --no-fail-fast`；未執行全套 pytest、量測、slice gate、Docker、Windows 程式或出口證據 driver。
+命令、紅綠原始記錄、逐 crate 數字與基準身分收於 [第 2 輪證據](rust-refactor/reviews/evidence/v053-memory-r2.json)（本機路徑已換成 `<worktree>`、`<cargo-target>`、`<home>`，其餘照原始輸出），完整 log 留在 `target/d5-close-r2/`。本輪最後指令明確要求 workspace 整包，因此執行 `cargo test --locked --workspace --features test-fakes --no-fail-fast`；未執行全套 pytest、量測、slice gate、Docker、Windows 程式或出口證據 driver。
 
 ## 配置器定案與歸還時機
 

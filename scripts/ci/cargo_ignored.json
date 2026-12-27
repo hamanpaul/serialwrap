@@ -6,9 +6,11 @@
   "cargo:sw-cli::mgmt_layout::windows_switch_running_exe_rename": "需要在原生 Windows 替換執行中的 exe；由擁有者主機以 scripts/rust/win-test.sh 執行。",
   "cargo:sw-cli::mgmt_setup::cap_posix_distinct_supplementary_group__inst4_f3_different_group_switch_and_interrupted_restore_preserve_owner_group": "需要帶有不同附加群組的帳號；由出口 gate 以 `--ignored cap_posix_distinct_supplementary_group__` 執行。",
   "cargo:sw-core::flash_coordinator::cap_posix_pty__endpoint_slave_never_exclusive": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
+  "cargo:sw-daemon::cap_windows_com_p7::cap_windows_com__handoff_then_successor_exclusive_uart": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
   "cargo:sw-daemon::cap_windows_com_p7::cap_windows_com__p7_event_fire": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
   "cargo:sw-daemon::cap_windows_com_p7::cap_windows_com__p7_login_ready": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
   "cargo:sw-daemon::cap_windows_com_p7::cap_windows_com__p7_quiet_banner_zero_tx": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
+  "cargo:sw-daemon::cap_windows_com_p7::cap_windows_com__shutdown_releases_uart_before_exit": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
   "cargo:sw-daemon::console_ports::cap_windows_native__p2_p3_p4_p6_console_ports": "原生 Windows 專用；由 Windows gate 以 `--ignored cap_windows_native__` 執行。",
   "cargo:sw-daemon::daemon_process::cap_interactive_desktop__windows_console_ctrl_triggers_orderly_stop": "需要登入中的 Windows 桌面；由擁有者主機的互動桌面 gate 執行。",
   "cargo:sw-daemon::dispatch::cap_posix_pty__wp59_attach_health_shape": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
@@ -34,6 +36,7 @@
   "cargo:sw-pal::flash_pty::posix_pty::cap_posix_pty__create_pty_preserves_kernel_default_speed": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
   "cargo:sw-pal::flash_pty::posix_pty::cap_posix_pty__tty_setraw_matches_cpython_setraw": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
   "cargo:sw-pal::flash_pty::posix_pty::cap_posix_pty__wait_readable_woken_by_waker": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
+  "cargo:sw-pal::i393_native::cap_windows_com__peer_absent_ten_seconds_then_output_recovers": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
   "cargo:sw-pal::serial_posix::cap_posix_pty__accept_unverified_registers_unknown_holder_device": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
   "cargo:sw-pal::serial_posix::cap_posix_pty__blocked_write_cancel_returns_partial_completed": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
   "cargo:sw-pal::serial_posix::cap_posix_pty__conformance_suite": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
@@ -59,9 +62,6 @@
   "cargo:sw-pal::sw_pal::console_pty::posix::tests::cap_posix_pty__new_slave_speed_not_b0": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
   "cargo:sw-pal::sw_pal::console_pty::posix::tests::cap_posix_pty__zero_timeout_reads_ready_data_and_wake": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
   "cargo:sw-pal::sw_pal::serial::posix::tests::cap_posix_pty__dropping_close_token_keeps_reader_fd_open": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
-  "cargo:sw-pal::sw_pal::serial::posix::tests::cap_posix_pty__zero_timeout_reads_ready_data_and_wake": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。",
-  "cargo:sw-daemon::cap_windows_com_p7::cap_windows_com__handoff_then_successor_exclusive_uart": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
-  "cargo:sw-daemon::cap_windows_com_p7::cap_windows_com__shutdown_releases_uart_before_exit": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。",
-  "cargo:sw-pal::i393_native::cap_windows_com__peer_absent_ten_seconds_then_output_recovers": "需要原生 Windows 與 COM 埠；hosted Linux runner 沒有，由 Windows COM gate 以 `--ignored cap_windows_com__` 執行。"
+  "cargo:sw-pal::sw_pal::serial::posix::tests::cap_posix_pty__zero_timeout_reads_ready_data_and_wake": "能力測試（POSIX PTY）：PR CI 只跑預設集合，由出口 gate 以 `-- --ignored cap_posix_pty__` 執行。"
  }
 }
