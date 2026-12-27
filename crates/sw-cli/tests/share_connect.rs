@@ -57,7 +57,10 @@ fn used_invite_and_url_only_have_no_authority_code_stdin() {
 fn disconnect_diagnosis_requires_authenticated_evidence_missing_helper() {
     let bundle = tempfile::tempdir().unwrap();
     let exe = bundle.path().join(format!("serialwrap{}", std::env::consts::EXE_SUFFIX));
-    std::fs::copy(env!("CARGO_BIN_EXE_serialwrap"), &exe).unwrap();
+    let source = if sw_pal::native().caps.native_backend == sw_pal::BackendKind::Win {
+        binaries::cli().as_path()
+    } else { std::path::Path::new(env!("CARGO_BIN_EXE_serialwrap")) };
+    std::fs::copy(source, &exe).unwrap();
     let result = cli_at(&exe, &["connect", "--code-stdin"], b"sw1:missing-helper-canary\n");
     assert_eq!(result.status.code(), Some(1));
     let out = String::from_utf8(result.stdout).unwrap();

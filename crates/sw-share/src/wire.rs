@@ -454,13 +454,11 @@ fn serve(
             }
             return Ok(());
         };
+        #[allow(unused_mut)]
         let mut reply = gateway.handle(id, &body);
         #[cfg(feature = "test-fakes")]
         if let Some(hook) = &hook { hook(&body, &mut reply); }
-        if !run.load(Ordering::SeqCst) && ending_peer.load(Ordering::SeqCst) == id
-        {
-            reply = serde_json::json!({"ok":false,"error_code":"SHARE_ENDED"});
-        }
+        // 鎖內已完成的結果照常回覆；下一輪另送 ended，不覆寫 ticket 或結果未知。
         if gateway.active(id) {
             // 逾時只用來檢查停止；部分 frame 保留，閒置不撤銷認證。
             tls.sock.socket.get_ref().set_read_timeout(Some(Duration::from_millis(50))).map_err(|_| ())?;

@@ -281,7 +281,7 @@ impl Gateway {
     /// 同一撤權鎖內取得可收結束通知的連線；通知本身不延後撤權。
     pub(crate) fn revoke_peer(&self, stopped: impl FnOnce(Option<u64>)) {
         if let Ok(mut s) = self.state.lock() {
-            let peer = s.peer;
+            let peer = s.peer.filter(|peer| self.authorized(&s, *peer));
             Self::clear(&mut s);
             stopped(peer);
         } else {
@@ -297,12 +297,12 @@ impl Gateway {
         s.secrets.clear();
         s.tickets.clear();
     }
+    fn authorized(&self, s: &State, peer: u64) -> bool {
+        !s.revoked && s.peer == Some(peer)
+            && self.clock.now().saturating_sub(self.start) < Duration::from_secs(28800)
+    }
     pub fn active(&self, peer: u64) -> bool {
-        self.state.lock().is_ok_and(|s| {
-            !s.revoked
-                && s.peer == Some(peer)
-                && self.clock.now().saturating_sub(self.start) < Duration::from_secs(28800)
-        })
+        self.state.lock().is_ok_and(|s| self.authorized(&s, peer))
     }
     fn session(&self, s: &mut State) -> Result<Value, SessionError> {
         let reply = s.daemon.call("session.list", json!({})).map_err(|e| match e {

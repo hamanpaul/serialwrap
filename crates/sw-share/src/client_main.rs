@@ -463,7 +463,10 @@ fn serve(
                                         state = observed.into();
                                         transport_client = None;
                                     }
-                                    v
+                                    // ended 是整場分享的證據，不代表此筆 submit 未派送。
+                                    if method == "command.submit" && observed == "ended" {
+                                        denied("SHARE_OUTCOME_UNKNOWN")
+                                    } else { v }
                                 }
                                 Err(_) => {
                                     transport_client = None;

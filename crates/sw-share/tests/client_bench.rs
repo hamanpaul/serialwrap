@@ -69,6 +69,8 @@ impl Fixture {
         Self::with_server(Server::start)
     }
     fn with_server(start: impl FnOnce(Arc<Gateway>, Identity) -> Result<Server, ()>) -> Self {
+        // 冷建置必須早於啟動邀請時鐘與 publish。
+        let _ = binaries::cli();
         let root = tempfile::tempdir().unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let fail_submit = Arc::new(AtomicBool::new(false));
@@ -526,10 +528,11 @@ fn stale_share_alias_cannot_fall_back_to_local_com_benches_does_not_hide_helper_
 fn disconnect_diagnosis_requires_authenticated_evidence_formal_stop_is_ended() {
     let mut f = Fixture::new();
     let alias = f.connect();
-    let before = f.calls.lock().unwrap().len();
     // 明確插入撤權前的合法派送，等同健康輪詢剛好在取樣與 stop 間完成。
     assert_eq!(f.value(&["--bench", &alias, "session", "list"])["ok"], true);
     f.server.stop();
+    // stop 返回後才是撤權後派送量的取樣起點。
+    let before = f.calls.lock().unwrap().len();
     let start = Instant::now();
     loop {
         let v = f.value(&["benches"]);
@@ -563,7 +566,7 @@ fn lost_submit_reply_never_replays_tx_formal_stop_preserves_result() {
             let root = f.root.path().to_path_buf();
             let code = &alias;
             let submit = scope.spawn(move || {
-                let output = Command::new(binaries::cli()).args(["--bench", code, "cmd", "submit", "--selector", "COM20", "--source", "agent:test", "--cmd", "echo w4-marker"])
+                let output = Command::new(binaries::cli()).args(["--bench", code, "--retries", "3", "cmd", "submit", "--selector", "COM20", "--source", "agent:test", "--cmd", "echo w4-marker"])
                     .env_clear().env("HOME", &root).env("SERIALWRAP_CONFIG_DIR", root.join("config"))
                     .env("SERIALWRAP_STATE_DIR", root.join("state")).env("SERIALWRAP_RUN_DIR", root.join("run"))
                     .env("SERIALWRAP_BENCH_STATE", root.join("state/benches.state.json")).output().unwrap();
@@ -571,6 +574,7 @@ fn lost_submit_reply_never_replays_tx_formal_stop_preserves_result() {
             });
             reached_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let gateway = f.gateway.clone();
+            assert!(gateway.active(2), "第二條連線已 claim，必須等到 stop 真正撤權");
             // hook 已離開派送鎖；stop 可先撤權，再等待 worker 有界寫回。
             let stop = scope.spawn(|| f.server.stop());
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -584,6 +588,12 @@ fn lost_submit_reply_never_replays_tx_formal_stop_preserves_result() {
             if outcome != "ticket" { assert_eq!(reply["error_code"], "SHARE_OUTCOME_UNKNOWN", "{reply}"); }
             else { assert_eq!(reply["cmd_id"], "ticket", "{reply}"); }
         });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while f.value(&["benches"])["benches"][0]["state"] != "ended" {
+            assert!(Instant::now() < deadline, "停止通知必須更新 bench 狀態");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(f.value(&["--bench", &alias, "session", "list"])["error_code"], "SHARE_ENDED");
         assert_eq!(f.calls.lock().unwrap().iter().filter(|m| *m == "command.submit").count(), 1);
     }
 }

@@ -124,6 +124,40 @@ trap cleanup EXIT
 cp -- "$exe_source" "$staging/$exe_name"
 chmod +x "$staging/$exe_name"
 
+# share_connect 需要同一次建置的 CLI 與 helper。建置留在 WSL 端，Windows 只執行配對產物。
+# 外層 Cargo 仍可能持有 target 鎖，因此使用獨立 target；不由測試內推算 triple/profile 路徑。
+if [[ "$list_only" == "0" && "$exe_name" == share_connect-* ]]; then
+  share_target="${CARGO_TARGET_DIR:-$ROOT/target}/share-e2e-windows"
+  if ! (cd "$ROOT" && cargo build --locked -p sw-cli -p sw-share --bins \
+      --target x86_64-pc-windows-gnu --target-dir "$share_target" --message-format=json \
+      > "$staging/share-build.json"); then
+    echo "win-runner.sh: 分享測試配對入口建置失敗" >&2
+    exit 2
+  fi
+  if ! python3 - "$staging/share-build.json" "$staging" <<'PYPAIR'
+import json
+import shutil
+import sys
+from pathlib import Path
+
+artifacts = {}
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    item = json.loads(line)
+    target = item.get("target", {})
+    if item.get("reason") == "compiler-artifact" and "bin" in target.get("kind", []) and item.get("executable"):
+        artifacts[target["name"]] = Path(item["executable"])
+for name in ("serialwrap", "serialwrap-share-client"):
+    source = artifacts.get(name)
+    if source is None or not source.is_file():
+        sys.exit(f"win-runner.sh: Cargo 未提供分享測試配對入口：{name}")
+    shutil.copy2(source, Path(sys.argv[2]) / (name + ".exe"))
+PYPAIR
+  then
+    exit 2
+  fi
+  rm -f -- "$staging/share-build.json"
+fi
+
 copy_data() {
   local rel="$1"
   local source="$ROOT/$rel"
