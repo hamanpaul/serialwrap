@@ -61,3 +61,114 @@ def test_sampler_times_out_on_partial_dump(tmp_path):
         wait_dump(final, timeout=0)
     final.write_text("mallinfo missed=0\n")
     wait_dump(final, timeout=0)
+
+
+def _fake_sampler(monkeypatch, tmp_path):
+    """執行正式 main，只有 daemon、板與來源資料由替身提供。"""
+    import os
+    from scripts.rust.memory_probe import profile
+    stopped = []
+    closed = []
+    signaled = []
+
+    class Boards:
+        def __init__(self, n):
+            pass
+
+        def path(self, i):
+            return "fake"
+
+        def close(self):
+            closed.append(True)
+
+    class Daemon:
+        pid = os.getpid()
+
+        def __init__(self, binary, root, env, n):
+            self.dump = env.get("SW_HEAP_DUMP")
+            self.n = n
+
+        def start(self):
+            pass
+
+        def wait_ready(self):
+            pass
+
+        def stop(self):
+            final = tmp_path / f"out/profile-{self.n}-True.heap"
+            stopped.append((self.dump, final.is_file()))
+
+    out = tmp_path / "out"
+    out.mkdir()
+    for key, value in {"EVIDENCE": out, "TMPDIR": tmp_path, "SW_HEAP_PROBE": "fake",
+                       "PROFILE_BIN": "fake"}.items():
+        monkeypatch.setenv(key, str(value))
+    monkeypatch.setattr(profile.rig, "Boards", Boards)
+    monkeypatch.setattr(profile.rig, "DaemonProc", Daemon)
+    monkeypatch.setattr(profile.rig, "write_profile", lambda *a: None)
+    monkeypatch.setattr(profile.rig, "rollup", lambda pid: {})
+    monkeypatch.setattr(profile.isolation, "make_sandbox", lambda root: {})
+    real_sleep = profile.time.sleep
+    monkeypatch.setattr(profile.time, "sleep", lambda n: real_sleep(n) if n < 1 else None)
+    monkeypatch.setattr(profile.os, "kill", lambda pid, sig: signaled.append(True))
+    return profile, stopped, closed, signaled
+
+
+def test_sampler_main_waits_for_publication_before_stopping(monkeypatch, tmp_path):
+    import threading
+    from pathlib import Path
+    profile, stopped, closed, signaled = _fake_sampler(monkeypatch, tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    real_wait = profile.wait_dump
+
+    paths = []
+
+    def wait(path):
+        paths.append(path)
+        if len(paths) == 1:
+            entered.set()
+            assert release.wait(5), "測試未放行成品發布"
+        else:
+            path.write_text("complete")
+        real_wait(path, timeout=1)
+
+    monkeypatch.setattr(profile, "wait_dump", wait)
+    errors = []
+
+    def run():
+        try:
+            profile.main()
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert entered.wait(3), "正式取樣流程必須等待成品"
+        assert signaled == [True]
+        assert stopped == [(None, False)], "插樁 daemon 在成品發布前不可停止"
+        # 替身的 kill 已返回；成品只能由測試在屏障後發布。
+        dump = next(iter((tmp_path / "out").glob("*.heap")), None)
+        assert dump is None
+        paths[0].write_text("complete")
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert not errors, errors
+    assert len(stopped) == len(closed) == 8
+    assert all(published for dump, published in stopped if dump)
+
+
+
+def test_sampler_main_missing_dump_fails_and_reaps_daemon(monkeypatch, tmp_path):
+    profile, stopped, closed, signaled = _fake_sampler(monkeypatch, tmp_path)
+    real_wait = profile.wait_dump
+    monkeypatch.setattr(profile, "wait_dump", lambda path: real_wait(path, timeout=0))
+    with pytest.raises(TimeoutError, match="未完整發布"):
+        profile.main()
+    assert signaled == [True]
+    assert len(stopped) == len(closed) == 2
+    assert stopped[1][0] is not None
+    assert stopped[1][1] is False

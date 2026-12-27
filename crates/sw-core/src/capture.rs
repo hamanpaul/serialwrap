@@ -125,6 +125,13 @@ impl BackgroundIndex {
         self.lock().entries.get(cmd_id).map(|entry| entry.3)
     }
 
+    /// 固定其他 session 持鎖的時段，驗證封口重試不會等待全域索引。
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn with_lock_for_test(&self, f: impl FnOnce()) {
+        let _guard = self.lock();
+        f();
+    }
+
     /// 通知擁有者 session 丟棄被全域淘汰的 capture。
     pub fn evict_remote(&self, sid: &str, cmd_id: &str) {
         if let Some(f) = self.remote.get() {

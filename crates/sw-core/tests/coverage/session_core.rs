@@ -1208,13 +1208,17 @@ fn capture_compaction_releases_reader_gate_before_moving_slots() {
     use std::sync::{Arc, Barrier};
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.core.create_background_capture("compact-gate", 0);
+    h.core.background_cmd_ids.push("compact-gate".into());
+    h.core.capture_rx("active-marker", 17, 0);
+    assert_eq!(h.core.background["compact-gate"].last_seq, 17);
+    assert!(format!("{:?}", h.core.background["compact-gate"].result_checked(0, 1).unwrap()).contains("active-marker"));
     let cap = h.core.background.get_mut("compact-gate").unwrap();
     for _ in 0..8193 { cap.add_chunk("中", 8192); }
     cap.mark_terminal(0, None, 0);
     let before = cap.result_checked(7, 3).unwrap();
     let shared = cap.chunks.shared_for_test();
     let cursor_before = shared.read(7, 3).unwrap();
-    let counts = (cap.total_bytes, cap.dropped_chunks);
+    let counts = (cap.total_bytes, cap.dropped_chunks, cap.last_seq);
     let entered = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
     let (a, b) = (entered.clone(), release.clone());
@@ -1240,5 +1244,65 @@ fn capture_compaction_releases_reader_gate_before_moving_slots() {
     assert_eq!(cap.result_checked(7, 3).unwrap(), before.map(|mut d| {
         d.insert("status".into(), PyValue::from("done")); d
     }));
-    assert_eq!((cap.total_bytes, cap.dropped_chunks), counts, "終態後 RX 不得再改內容或淘汰數");
+    assert_eq!((cap.total_bytes, cap.dropped_chunks, cap.last_seq), counts, "終態後 RX 不得再改內容或淘汰數");
+}
+
+/// 第二份搬移停住時，其他 session 必須已能依建立順序淘汰第一份終態。
+#[test]
+fn batch_capture_status_is_global_before_second_index_moves() {
+    use std::sync::{Arc, Barrier};
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    let index = h.core.deps.bg_index.clone();
+    for id in ["old-a", "moving-b"] {
+        h.core.create_background_capture(id, 0);
+        let cap = h.core.background.get_mut(id).unwrap();
+        cap.created_at = format!("00-{id}");
+        for _ in 0..8193 { cap.add_chunk("中", 8192); }
+        cap.mark_terminal(0, None, 0);
+    }
+    index.register("done-c", "COM-other", "zz-c");
+    index.set_active("done-c", false);
+    for n in 3..crate::capture::BG_CAPTURE_MAX_COUNT {
+        index.register(&format!("active-{n}"), "COM-other", "zz");
+    }
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let (a, b) = (entered.clone(), release.clone());
+    h.core.background.get_mut("moving-b").unwrap().chunks
+        .set_compact_hook_for_test(Arc::new(move || { a.wait(); b.wait(); }));
+    let worker = std::thread::spawn(move || {
+        h.core.finalize_due_background_captures(3_000_000_000);
+    });
+    entered.wait();
+    let victims = index.register("new-65", "COM-other", "zzz");
+    release.wait();
+    worker.join().unwrap();
+    assert_eq!(victims, vec![("COM0".to_string(), "old-a".to_string())]);
+    assert_eq!(index.active_for_test("done-c"), Some(false));
+}
+
+/// 水位尚未派送完時只能標記 pending，不得掃表或等待其他 session 的全域鎖。
+#[test]
+fn pending_capture_finalize_does_not_wait_for_global_index() {
+    use std::time::Duration;
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    h.core.create_background_capture("pending", 0);
+    h.core.background.get_mut("pending").unwrap().mark_terminal(0, None, 0);
+    h.core.deps.rx.append(b"in-flight", 1, 0, 1);
+    let index = h.core.deps.bg_index.clone();
+    let (entered, locked) = bounded(1);
+    let (release, released) = bounded(1);
+    let holder = std::thread::spawn(move || index.with_lock_for_test(|| {
+        entered.send(()).unwrap(); released.recv().unwrap();
+    }));
+    locked.recv().unwrap();
+    let (finished, done) = bounded(1);
+    let worker = std::thread::spawn(move || {
+        h.core.finalize_due_background_captures(3_000_000_000);
+        finished.send(h.core.capture_finalize_pending).unwrap();
+    });
+    let result = done.recv_timeout(Duration::from_secs(2));
+    release.send(()).unwrap();
+    holder.join().unwrap(); worker.join().unwrap();
+    assert_eq!(result, Ok(true), "封口重試不可碰全域索引鎖");
 }
