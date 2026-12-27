@@ -72,6 +72,11 @@ mod isolated {
     fn excluded_target_fails_before_open_and_initial_scan() {
         for cfg in [
             "windows:\n  exclude_coms: [COM5]\n",
+            "windows:\n  exclude_coms: COM5\n",
+            "windows:\n  exclude_coms: [5]\n",
+            "windows:\n  exclude_coms: [null]\n",
+            "windows: []\n",
+            "windows:\n  serial_console:\n    DUT:\n      console_port: '\\\\.\\COM5'\n      peer_port: COM6\n",
             "windows:\n  serial_console:\n    DUT:\n      console_port: COM5\n      peer_port: COM6\n",
             "windows:\n  exclude_usb: [{vid_pid: '格式錯誤'}]\n",
         ] {
@@ -140,5 +145,22 @@ mod isolated {
         let _ = call(&endpoint, "daemon.stop", "{}");
         assert_eq!(daemon.join().unwrap(), 0);
         if let Err(panic) = checked { std::panic::resume_unwind(panic); }
+    }
+}
+
+#[test]
+fn no_share_argument_help_after_terminator_preserves_stdout() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_serialwrapd"))
+        .env_clear().env("HOME", root.path()).env("USERPROFILE", root.path())
+        .args(args).output().unwrap();
+    let baseline = run(&["--help"]);
+    assert!(baseline.status.success());
+    assert!(!baseline.stdout.is_empty());
+    for args in [vec!["--help", "--", "--share-device"], vec!["--help", "--share-device", "COM5"]] {
+        let got = run(&args);
+        assert_eq!(got.status.code(), baseline.status.code());
+        assert_eq!(got.stdout, baseline.stdout);
+        assert_eq!(got.stderr, baseline.stderr);
     }
 }

@@ -38,6 +38,36 @@ mod fake_cases {
         assert!(ShareDevice::new("COM5", reg, vec![], vec![]).is_err(), "無法驗證排除條件時拒絕啟動");
     }
     #[test]
+    fn excluded_target_fails_before_open_for_both_physical_names() {
+        for com in ["COM5", "com5"] {
+            for excluded in ["COM5", r"\\.\COM5", r"\\.\com5"] {
+                assert!(ShareDevice::new(com, FakeRegistry::new(vec![("usb", "COM5")], &[]),
+                    vec![excluded.into()], vec![]).is_err(), "保留名稱 {excluded} 必須擋下 {com}");
+            }
+        }
+    }
+    #[test]
+    fn all_open_attempts_stay_on_physical_com5_source_removal_revokes_generation() {
+        let guard = guard();
+        let (stop, stopped) = crossbeam_channel::bounded(1);
+        guard.stop_on_invalidation(stop);
+        let (source, _) = FakeDeviceSource::new(vec![]);
+        assert!(ShareSource { inner: Box::new(source), guard: guard.clone() }.scan().unwrap().is_empty());
+        assert!(guard.check().is_err(), "來源已觀察到拔除，登錄舊快照不得恢復世代");
+        assert_eq!(stopped.try_recv(), Ok(()));
+    }
+    #[test]
+    fn all_open_attempts_stay_on_physical_com5_unknown_identity_cannot_reopen() {
+        let raw = FakeSerialBackend::new();
+        let five = raw.add_device("COM5");
+        let (_cancel, stopped) = crossbeam_channel::bounded(0);
+        let serial = ShareSerial::new(raw, guard(), FakeClock::new(), stopped);
+        let first = serial.open_exclusive(&DevicePath("COM5".into()), &cfg()).unwrap();
+        let (read, write, _, close) = first.split(); let _ = close.close(read, write);
+        assert!(serial.open_exclusive(&DevicePath("COM5".into()), &cfg()).is_err());
+        assert_eq!(five.open_attempts(), 1);
+    }
+    #[test]
     fn all_open_attempts_stay_on_physical_com5() {
         let raw = FakeSerialBackend::new();
         let five = raw.add_device(r"\\.\COM5");
@@ -136,4 +166,19 @@ fn private_root_rejects_linked_configuration_before_reading() {
     assert!(sw_pal::share_root::validate(root.path()).is_err());
     std::fs::remove_file(linked).unwrap();
     sw_pal::share_root::validate(root.path()).unwrap();
+}
+
+#[cfg(feature = "test-fakes")]
+#[test]
+fn pick_com_cancel_opens_nothing_when_report_pipe_is_read_end() {
+    let (read, writer) = sw_pal::share_pipe::test_pipe().unwrap();
+    #[cfg(unix)]
+    let raw = { use std::os::fd::AsRawFd; read.as_raw_fd() as u64 };
+    #[cfg(windows)]
+    let raw = { use std::os::windows::io::AsRawHandle; read.as_raw_handle() as usize as u64 };
+    let accepted = sw_pal::share_pipe::SharePipe::inherited(raw).is_ok();
+    // 失敗的實作若接管讀端，避免測試再次關閉已移交的 handle。
+    if accepted { std::mem::forget(read); }
+    drop(sw_pal::share_pipe::SharePipe::inherited(writer).unwrap());
+    assert!(!accepted, "回報 pipe 讀端必須在初掃前被拒絕");
 }

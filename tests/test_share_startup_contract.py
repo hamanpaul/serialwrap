@@ -27,10 +27,12 @@ def test_private_pipe_report_requires_bound_endpoint_and_generation():
     schema = rpc["x-rust-private-share-daemon"]["endpoint_report"]["schema"]
     valid = {"endpoint": "tcp://127.0.0.1:47005", "generation": "a" * 32}
     jsonschema.validate(valid, schema)
+    jsonschema.validate({**valid, "endpoint": "tcp://127.0.0.1:65535"}, schema)
     for invalid in [
         {"endpoint": valid["endpoint"]},
         {"generation": valid["generation"]},
         {**valid, "endpoint": "tcp://127.0.0.1:0"},
+        {**valid, "endpoint": "tcp://127.0.0.1:65536"},
         {**valid, "endpoint": "tcp://0.0.0.0:47005"},
         {**valid, "generation": "前一代"},
         {**valid, "secret": "不得出現在此回報"},
