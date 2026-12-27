@@ -535,13 +535,13 @@ fn stop_after_a_crash_ends_only_processes_proven_to_belong_to_the_share() {
     assert!(ended.clean());
 }
 /// 重開機後同一個 pid 可能屬於系統服務，目前使用者無權查看；原本的行程不可能還在，補清不得一直被擋住。
+/// 一般使用者無權查看的固定行程：Linux 為 pid 1，Windows 為 pid 4；在另一個平台不存在也同樣算已結束。
 #[test]
 fn stop_after_a_reboot_is_not_blocked_by_a_system_process_reusing_the_pid() {
-    let pid = if cfg!(windows) { 4 } else { 1 };
-    let row = child(&ProcessMark { pid, created: u64::MAX, image: "serialwrapd".into() });
+    let rows: String = [1, 4].map(|pid| child(&ProcessMark { pid, created: u64::MAX, image: "serialwrapd".into() })).concat();
     for keep in [true, false] {
         let ended = Ended::new();
-        ended.children(&row.repeat(2));
+        ended.children(&rows);
         let out = ended.at("rx.log");
         let args = if keep { vec!["--keep-log", out.to_str().unwrap()] } else { vec!["--discard-log"] };
         let (code, answer) = ended.stop(0, &args);
