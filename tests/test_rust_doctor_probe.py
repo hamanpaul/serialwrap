@@ -65,7 +65,8 @@ def test_probe_exit_status_matches_legacy(exit_code):
 
 @pytest.mark.parametrize("sigint_blocked", [False, True] if os.name == "posix" else [None])
 @pytest.mark.parametrize("index", [0, 1])
-def test_probe_keyboard_interrupt_matches_legacy(index, sigint_blocked):
+@pytest.mark.parametrize("signal_importable", [True, False])
+def test_probe_keyboard_interrupt_matches_legacy(index, sigint_blocked, signal_importable):
     """兩項各自中斷時保留另一項，退出碼依繼承遮罩對照獨立直譯器。"""
     interrupt = "lambda *_:(_ for _ in ()).throw(KeyboardInterrupt())"
     if index == 0:
@@ -76,6 +77,9 @@ def test_probe_keyboard_interrupt_matches_legacy(index, sigint_blocked):
             f"yaml.__getattr__={interrupt}\n"
         )
     prefix = PREFIX + mutation
+    if not signal_importable:
+        # 標準庫的 signal 載不進來時，中斷仍要回報結果，不得卡到父行程逾時。
+        prefix += "sys.modules['signal']=None\n"
     codes = (VERSION, YAML)
     expected = [run(prefix + code, sigint_blocked=sigint_blocked) for code in codes]
     actual = run(prefix + PROBE, sigint_blocked=sigint_blocked)

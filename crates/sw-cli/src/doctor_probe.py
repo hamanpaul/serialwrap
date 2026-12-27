@@ -45,10 +45,11 @@ def probe(index, code, done):
             if os.name == 'nt':
                 rc = -1073741510
             else:
-                import signal
+                # 用內建的 _signal：標準庫的 signal 載不進來時也要能發布結果。
+                import _signal
                 # CPython 重送 SIGINT；繼承的遮罩封鎖它時，改以 128 + SIGINT 退出。
-                blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
-                rc = 130 if signal.SIGINT in blocked else -2
+                blocked = _signal.pthread_sigmask(_signal.SIG_BLOCK, [])
+                rc = 130 if _signal.SIGINT in blocked else -2
         else:
             rc = 1
     with result_lock:
