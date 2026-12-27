@@ -91,7 +91,7 @@ impl RuleRegistry {
                 })
             }
         };
-        entries.sort();
+        sw_proto::sort::stable_sort(&mut entries);
         for entry in entries {
             if !entry.ends_with(".json") {
                 continue;

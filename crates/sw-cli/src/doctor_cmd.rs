@@ -426,7 +426,7 @@ fn check_daemon_code_current(ctx: &mut CliCtx, state: &ManifestState) -> Check {
 /// 掃描本機 serialwrapd（依 pid 排序；掃描失敗視為無行程，與 `detect_multi_open` 的 OSError 分支一致）。
 fn daemon_instances(ctx: &CliCtx) -> Vec<sw_pal::DaemonProc> {
     let mut daemons = ctx.p.procs.serialwrapd_instances().unwrap_or_default();
-    daemons.sort_by_key(|daemon| daemon.pid);
+    sw_proto::sort::stable_sort_by_key(&mut daemons, |daemon| daemon.pid);
     daemons
 }
 
@@ -1253,7 +1253,7 @@ fn check_endpoint_reachable(ctx: &mut CliCtx) -> Check {
                 .unwrap_or_else(|| DETAIL_SOCKET_UNKNOWN.to_string())
         })
         .collect();
-    sockets.sort();
+    sw_proto::sort::stable_sort(&mut sockets);
     sockets.dedup();
     Check {
         check: "endpoint_reachable",
@@ -1521,7 +1521,7 @@ fn profile_templates_missing_bootloader_prompts(asset_text: &str, live_text: &st
             drifted.push(py_str_of(name));
         }
     }
-    drifted.sort();
+    sw_proto::sort::stable_sort(&mut drifted);
     drifted
 }
 
@@ -1771,7 +1771,7 @@ pub fn compare_profile_template_fields(
         .cloned()
         .collect::<Vec<_>>();
     let mut common_names_sorted = common_names;
-    common_names_sorted.sort();
+    sw_proto::sort::stable_sort(&mut common_names_sorted);
     if common_names_sorted.is_empty() {
         return ProfileTemplateComparison::with_status(
             ProfileTemplateComparisonStatus::NoCommonTemplates,
@@ -1824,7 +1824,7 @@ pub fn compare_profile_template_fields(
         if missing.is_empty() {
             continue;
         }
-        missing.sort();
+        sw_proto::sort::stable_sort(&mut missing);
         drifted.insert(name.clone(), missing);
     }
     if drifted.is_empty() {
@@ -2073,7 +2073,7 @@ fn check_devices_windows(ctx: &CliCtx) -> Check {
     let ok = !kept.is_empty();
     let mut detail = if ok {
         let mut sorted = kept.clone();
-        sorted.sort();
+        sw_proto::sort::stable_sort(&mut sorted);
         format!("{}（{}）", kept.len(), sorted.join(", "))
     } else {
         "0".to_string()

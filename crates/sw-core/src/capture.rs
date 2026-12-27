@@ -85,7 +85,7 @@ impl BackgroundIndex {
             .filter(|(_, (_, _, _, active))| !*active)
             .map(|(id, (owner, at, seq, _))| (at.clone(), *seq, id.clone(), owner.clone()))
             .collect();
-        finalized.sort();
+        sw_proto::sort::stable_sort(&mut finalized);
         let excess = g.entries.len() - BG_CAPTURE_MAX_COUNT;
         let victims: Vec<(String, String)> = finalized
             .into_iter()

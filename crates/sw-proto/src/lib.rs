@@ -18,6 +18,7 @@ pub mod rpc_types;
 pub mod runtime_paths;
 pub mod session_last_errors;
 pub mod source_policy;
+pub mod sort;
 pub mod version;
 pub mod wal_types;
 pub mod yaml11;

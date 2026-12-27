@@ -51,7 +51,7 @@ pub(crate) fn migrate_bytes(bytes: &[u8]) -> Result<Option<MigratedProfile>, Str
         let (position, indent) = locate_insertion(text, &lines, &candidate.source)?;
         insertions.push((position, indent, candidate.label));
     }
-    insertions.sort_by_key(|(position, _, _)| std::cmp::Reverse(*position));
+    sw_proto::sort::stable_sort_by_key(&mut insertions, |(position, _, _)| std::cmp::Reverse(*position));
 
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut changed = text.to_string();

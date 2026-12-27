@@ -1501,7 +1501,7 @@ fn handoff_busy(busy: &Busy, sessions: &[PyDict]) -> PyDict {
             if row.flags.contains(&AdmissionFlag::Lease) && !ops.iter().any(|o| o == "session.interactive_open") {
                 ops.push("session.interactive_open".to_string());
             }
-            ops.sort();
+            sw_proto::sort::stable_sort(&mut ops);
             busy_row(com, by_com.get(com.as_str()).copied(), row.flags.contains(&AdmissionFlag::Recovering), ops)
         })
         .collect();

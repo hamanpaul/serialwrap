@@ -51,7 +51,7 @@ impl AliasRegistry {
     /// `list_alias()`：依 alias 字典序，每列複製並加上 `"alias"` 鍵。
     pub fn list_alias(&self) -> Vec<PyDict> {
         let mut items: Vec<(&String, &PyDict)> = self.rows.iter().collect();
-        items.sort_by(|a, b| a.0.cmp(b.0));
+        sw_proto::sort::stable_sort_by(&mut items, |a, b| a.0.cmp(b.0));
         items
             .into_iter()
             .map(|(alias, row)| {
@@ -385,7 +385,7 @@ impl AliasRegistry {
             .iter()
             .filter(|(alias, row)| predicate(alias, row))
             .collect();
-        matches.sort_by(|(name_a, row_a), (name_b, row_b)| {
+        sw_proto::sort::stable_sort_by(&mut matches, |(name_a, row_a), (name_b, row_b)| {
             updated_at(row_a)
                 .cmp(updated_at(row_b))
                 .then_with(|| name_a.cmp(name_b))
