@@ -132,6 +132,33 @@ fn j24_first_reprobe_after_late_login_failure_keeps_actor_tick_origin() {
     h.boundary(start + 1_000_000_000, "login");
 }
 
+/// J29：999 ms 出列、1001 ms 分派，立即追上尚未處理的原 Tick。
+#[test]
+fn j29_login_dequeued_before_tick_and_dispatched_after_tick_reprobes_once() {
+    let h = DeadlineRig::new(|c, _| {
+        c.last_error = None;
+        c.state = SessionState::Attaching;
+        c.login_run = Some(LoginRun { epoch: 1, kind: LoginRunKind::Attach,
+            fsm_gen: c.generations.fsm_gen, waiters: Vec::new() });
+    });
+    let start = h.clock.mono_ns();
+    h.at(start + 999_000_000);
+    let (paused, resume) = h.actor.probe.pause_before_next("LoginFinished");
+    h.actor.control.send(ControlEvent::LoginFinished { epoch: 1, fsm_gen: 0,
+        result: crate::login_fsm::LoginOutcome::NotReady("PROMPT_UNAVAILABLE".into()),
+        after_rx_seq: None }).unwrap();
+    paused.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert!(!h.names().contains(&"login"), "出列時尚未到 Tick，不得提早重探");
+    h.clock.advance(Duration::from_millis(2));
+    resume.send(()).unwrap();
+    h.clock.settle("跨過原 Tick 才放行登入結果");
+    assert_eq!(h.records.lock().unwrap().iter().filter(|(_, name)| *name == "login")
+        .copied().collect::<Vec<_>>(), vec![(start + 1_001_000_000, "login")],
+        "分派回來已跨刻度，必須立即且僅重探一次");
+    h.at(start + 2_000_000_000);
+    assert_eq!(h.names().iter().filter(|name| **name == "login").count(), 1);
+}
+
 /// V053-b5f7831-2：隔離 hub，不以 RPC 觀察來意外喚醒解凍後的 actor。
 #[test]
 fn j24_thaw_rearms_passthrough_deadline_without_mailbox_traffic() {

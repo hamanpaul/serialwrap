@@ -831,6 +831,7 @@ pub struct SessionCore {
     /// 首次自動重探原本等下一次 Tick；保存成一次性 1 秒重試期限，其他事件不重設它。
     first_reprobe_at: Option<Mono>,
     reprobe_tick_origin: Option<Mono>,
+    reprobe_dequeued_at: Option<Mono>,
     /// `resolve_usb_busid` 來源（transport stall 提示的 busid）；預設原生實作，測試可替換。
     usb: Arc<dyn sw_pal::traits::UsbTopology>,
     console_count: usize,
@@ -1442,6 +1443,7 @@ impl SessionCore {
             session_event_retry_at: None,
             first_reprobe_at: None,
             reprobe_tick_origin: None,
+            reprobe_dequeued_at: None,
             usb: Arc::new(sw_pal::device_source::NativeUsbTopology),
             console_count: 0,
             queue: SessionQueue::new(),
@@ -8486,6 +8488,11 @@ impl SessionCore {
             .collect()
     }
 
+    /// J29：保留事件出列時尚未處理的刻度；測試暫停或分派耗時不得把它推到下一秒。
+    pub(crate) fn observe_reprobe_dequeue(&mut self, now: Mono) {
+        self.reprobe_dequeued_at = Some(now);
+    }
+
     /// 首次失敗沿用 actor 啟動後的下一個原 Tick 刻度，不從失敗時刻重算一秒。
     pub(crate) fn arm_first_reprobe(&mut self, now: Mono) {
         let origin = *self.reprobe_tick_origin.get_or_insert(now);
@@ -8494,7 +8501,8 @@ impl SessionCore {
         if !candidate || self.reprobe.next_reprobe_at.is_some() || self.reprobe.inflight {
             self.first_reprobe_at = None;
         } else if self.first_reprobe_at.is_none() {
-            let steps = now.saturating_sub(origin) / 1_000_000_000 + 1;
+            let observed = self.reprobe_dequeued_at.unwrap_or(now);
+            let steps = observed.saturating_sub(origin) / 1_000_000_000 + 1;
             self.first_reprobe_at = Some(origin.saturating_add(steps.saturating_mul(1_000_000_000)));
         }
     }

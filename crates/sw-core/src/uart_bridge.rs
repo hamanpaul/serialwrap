@@ -10507,9 +10507,22 @@ mod issue264_half_line_tests {
         waiting.recv_timeout(Duration::from_secs(30)).expect("等待者已建立期限");
         assert_eq!(clock.mono_ns(), 0, "命令等待者不得推進注入的時鐘");
         clock.advance(Duration::from_nanos(120_000_000_000 - 1));
+        // J30：第一次放行後必須重判，再以剩餘 1 ns 進入第二次停放。
+        let (reentered, rewaiting) = crossbeam_channel::bounded(1);
+        let (reresume, reresumed) = crossbeam_channel::bounded(1);
+        *rx.snapshot_wait_sleep_hook.lock().unwrap() = Some(Arc::new(move |at, wait| {
+            assert_eq!(at, 120_000_000_000 - 1);
+            assert_eq!(wait, Duration::from_nanos(1));
+            reentered.send(()).unwrap();
+            reresumed.recv_timeout(Duration::from_secs(30)).unwrap();
+        }));
+        resume.send(()).unwrap();
+        let parked_again = rewaiting.recv_timeout(Duration::from_secs(30));
+        if parked_again.is_err() { clock.advance(Duration::from_nanos(1)); rx.wake_all(); }
+        assert!(parked_again.is_ok(), "期限前重判必須再次停放，提早逾時不可通過");
         assert!(result.try_recv().is_err(), "期限前 1 ns 不得逾時");
         clock.advance(Duration::from_nanos(1));
-        resume.send(()).unwrap();
+        reresume.send(()).unwrap();
         // 成功路徑只有時鐘通知；RX 喚醒只能用於失敗後清理。
         let done = result.recv_timeout(Duration::from_secs(30));
         if done.is_err() { rx.wake_all(); }

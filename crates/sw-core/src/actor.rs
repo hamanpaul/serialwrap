@@ -652,6 +652,7 @@ pub fn try_spawn_actor_with_reaper(
 
             loop {
                 let now = clock.mono_ns();
+                core.observe_reprobe_dequeue(now);
                 let status = core.list_status(now);
                 *thread_list_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
                 #[cfg(feature = "test-fakes")]
@@ -773,6 +774,7 @@ pub fn try_spawn_actor_with_reaper(
                 else {
                     continue;
                 };
+                core.observe_reprobe_dequeue(clock.mono_ns());
                 #[cfg(feature = "test-fakes")]
                 if let MailboxItem::Control(ControlEvent::TestHumanLaneSnapshot { reply }) = &item {
                     let lane = core.human_tx_lane_snapshot_for_test();
