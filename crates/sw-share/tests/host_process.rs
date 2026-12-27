@@ -244,6 +244,24 @@ fn killed_supervisor_leaves_no_process_and_log_can_be_settled_later() {
     assert_eq!(site.json(&["status"])["log_pending"], false);
 }
 #[test]
+fn board_swapped_before_the_daemon_is_ready_is_never_published() {
+    // 使用者選定的板、隔離 daemon 接上時的板；空字串是認不出 USB 身分。
+    for (chosen, attached) in [("BOARD-A17", "BOARD-B22"), ("BOARD-A17", ""), ("", "BOARD-B22")] {
+        let site = Site::new();
+        site.board(chosen);
+        fs::write(site.at("bin/hold"), "").unwrap();
+        let mut share = site.share(&["COM5", "--profile", "op3-template", "--json", "--discard-log"]);
+        eventually("隔離 daemon 已啟動", || site.daemons().len() == 1);
+        site.board(attached);
+        fs::remove_file(site.at("bin/hold")).unwrap();
+        let answer = share.invitation();
+        assert_eq!(answer["error_code"], "SHARE_DEVICE_EXCLUDED", "{chosen:?}→{attached:?}：{answer}");
+        assert_eq!(share.finish().0, Some(1));
+        assert!(site.public().is_none(), "核對身分之前不得啟動隧道");
+        site.everything_ended();
+    }
+}
+#[test]
 fn stop_log_disposition_is_retryable_latest_explicit_choice_wins() {
     let site = Site::new();
     let kept = site.at("late.log");
