@@ -637,6 +637,10 @@ impl TransferPort for FakeShell {
         Ok(())
     }
 
+    fn mono_ns(&self) -> u64 {
+        self.now_ns
+    }
+
     fn rx_snapshot_len(&self) -> u64 {
         self.trimmed + self.rx.chars().count() as u64
     }

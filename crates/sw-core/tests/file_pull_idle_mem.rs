@@ -118,6 +118,9 @@ impl TransferPort for ReceivePeak<'_> {
     fn cancel_input_line(&mut self, source: &str) -> Result<(), TransferAbort> {
         self.sh.cancel_input_line(source)
     }
+    fn mono_ns(&self) -> u64 {
+        self.sh.mono_ns()
+    }
     fn rx_snapshot_len(&self) -> u64 {
         self.sh.rx_snapshot_len()
     }

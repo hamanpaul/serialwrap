@@ -53,6 +53,51 @@ pub fn probe_shell_error(text: &str, command: &str) -> bool {
     SHELL_ERROR.search(output).is_some()
 }
 
+/// 判定「結尾仍在命令回顯內」時比對的字元數（去空白後）；足以在探測命令中唯一定位。
+const ECHO_TAIL_CHARS: usize = 12;
+
+/// RX 中的 prompt 命中落在哪裡（[`prompt_hit`]）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptHit {
+    /// 至少一個命中在命令回顯之後：命令已經做完。
+    AfterEcho,
+    /// 命中的都是命令回顯自己的片段（例如 brcm 樣式命中 `2>`）：命令還沒做完。
+    InEcho,
+    /// 目前的 RX 沒有命中（命中之後又來了新的輸出）。
+    Gone,
+}
+
+/// 分辨 `raw`（自命令送出起的 RX）中的 prompt 命中是真的 prompt 還是 `command` 回顯的片段。
+pub fn prompt_hit(raw: &str, prompt: &PyRegex, command: &str) -> PromptHit {
+    let command = squash(command);
+    let total = raw.chars().count();
+    let (mut pos, mut hit) = (0, PromptHit::Gone);
+    while let Some(m) = (pos <= total).then(|| prompt.search_from(raw, pos)).flatten() {
+        let end = raw.char_indices().nth(m.end).map_or(raw.len(), |(at, _)| at);
+        if !ends_inside_echo(&raw[..end], &command) {
+            return PromptHit::AfterEcho;
+        }
+        hit = PromptHit::InEcho;
+        pos = if m.end > pos { m.end } else { pos + 1 };
+    }
+    hit
+}
+
+/// 去 ANSI 與所有空白：回顯可能被終端機折行或重畫。
+fn squash(text: &str) -> String {
+    strip_ansi(text).chars().filter(|c| !py_is_space(*c)).collect()
+}
+
+/// `text` 的結尾是否仍在 `command`（已 [`squash`]）的回顯內。文字還很短時要求它就是命令的開頭，避免把不回顯的目標
+/// 只印出的 `>` 當成回顯。
+fn ends_inside_echo(text: &str, command: &str) -> bool {
+    let text = squash(text);
+    match text.char_indices().rev().nth(ECHO_TAIL_CHARS - 1) {
+        Some((at, _)) => command.contains(&text[at..]),
+        None => command.starts_with(&text),
+    }
+}
+
 /// 取去 echo 後最後一組 BEGIN/END 之間的內容，去 ANSI 並刪除所有 Python `\s` 字元。
 pub fn extract_between_sentinels(text: &str, command: Option<&str>) -> Option<String> {
     use super::templates::{SENTINEL_BEGIN, SENTINEL_END};

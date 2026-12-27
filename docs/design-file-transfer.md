@@ -47,6 +47,16 @@ serialwrap file pull --selector COM0 --remote /etc/config --local ./config
 3. 解碼並寫入本地
 4. 校驗 checksum
 
+### 工具探測何時算做完（Rust 0.5.3 起）
+
+push 與 pull 的第一筆命令探測目標有沒有 `base64`／`openssl`。命中 prompt 時分三種情形判定：
+
+- **命中落在命令回顯之後**：探測已經做完。有 sentinel 用該工具；shell 報錯回 `TRANSFER_PROBE_FAILED`；兩者都沒有才回 `TARGET_DECODER_MISSING`／`TARGET_ENCODER_MISSING`。
+- **命中的是回顯自己的片段**：例如 `brcm-template` 的 prompt 樣式會命中探測命令裡的 `2>`，RX 剛好停在那裡時就會發生。命令還沒做完，繼續等新的 RX。
+- **命中之後又來了輸出、目前的 RX 已不符合 prompt**：已經有 sentinel 或 shell 錯誤就照用；都沒有則繼續等。
+
+繼續等的時間與第一次等待共用同一個期限（`chunk_timeout_s`），新的 RX 不會重新起算；到期回 `TRANSFER_TIMEOUT`，不回工具缺少。「落在回顯內」的判定：去掉 ANSI 與空白後，到命中結尾為止的最後 12 個字元出現在命令文字中；不足 12 個字元時，必須就是命令的開頭。不回顯或把長行截短的目標因此照舊能立即判定工具缺少。
+
 ### Pull 的時限（Rust 0.5.3 起，BC-46，issue 441）
 
 - **接收階段（送出 pull 命令之後、等到 prompt 之前）的時限是「距上次有效進展多久」**，不是總時間。秒數來源不變：`chunk_timeout_s`（CLI `--chunk-timeout`），未給時 `max(profile timeout_s, 30)`。原本以總時間計，115200 鮑率拉 256 KiB 純傳輸約需 31 秒，必定 `TRANSFER_TIMEOUT`。
