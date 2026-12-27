@@ -471,12 +471,16 @@ fn helper_control_uses_stdin_and_never_logs_secrets() {
     output.read_line(&mut line).unwrap();
     let published: Value = serde_json::from_str(&line).unwrap();
     let code = ConnectionCode::decode(published["code"].as_str().unwrap()).unwrap();
+    let mut peer = connect(ready["endpoint"].as_str().unwrap().parse().unwrap(), ready["fingerprint"].as_str().unwrap()).unwrap();
+    assert_eq!(peer.call(request("claim", json!({"share_id":code.share_id,"invite":code.invite,"resume_secret":"b".repeat(64)}))).unwrap()["ok"], true);
     writeln!(control, "{{\"op\":\"revoke\"}}").unwrap();
     drop(control);
     line.clear();
     output.read_line(&mut line).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ok"], true);
     assert!(helper.wait().unwrap().success());
+    assert_eq!(peer.call(request("session.list", json!({}))).unwrap()["error_code"], "SHARE_ENDED");
+    assert!(probe.call(request("session.list", json!({}))).is_err(), "未認證的 probe 不得收到 ended");
     let mut stderr = String::new();
     helper
         .stderr

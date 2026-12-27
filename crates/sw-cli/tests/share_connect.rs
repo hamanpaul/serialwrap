@@ -4,9 +4,9 @@ use std::{
     process::{Command, Stdio},
 };
 
-fn cli(args: &[&str], input: &[u8]) -> std::process::Output {
+fn cli_at(exe: &std::path::Path, args: &[&str], input: &[u8]) -> std::process::Output {
     let root = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_serialwrap"))
+    let mut child = Command::new(exe)
         .args(args)
         .env_clear()
         .env("HOME", root.path())
@@ -20,6 +20,10 @@ fn cli(args: &[&str], input: &[u8]) -> std::process::Output {
         .unwrap();
     child.stdin.take().unwrap().write_all(input).unwrap();
     child.wait_with_output().unwrap()
+}
+
+fn cli(args: &[&str], input: &[u8]) -> std::process::Output {
+    cli_at(std::path::Path::new(env!("CARGO_BIN_EXE_serialwrap")), args, input)
 }
 
 #[test]
@@ -44,4 +48,17 @@ fn used_invite_and_url_only_have_no_authority_code_stdin() {
     assert!(!String::from_utf8(result.stderr)
         .unwrap()
         .contains("stdin-canary"));
+}
+
+#[test]
+fn disconnect_diagnosis_requires_authenticated_evidence_missing_helper() {
+    let bundle = tempfile::tempdir().unwrap();
+    let exe = bundle.path().join(if cfg!(windows) { "serialwrap.exe" } else { "serialwrap" });
+    std::fs::copy(env!("CARGO_BIN_EXE_serialwrap"), &exe).unwrap();
+    let result = cli_at(&exe, &["connect", "--code-stdin"], b"sw1:missing-helper-canary\n");
+    assert_eq!(result.status.code(), Some(1));
+    let out = String::from_utf8(result.stdout).unwrap();
+    assert!(out.contains("SHARE_TUNNEL_UNREACHABLE"), "{out}");
+    assert!(!out.contains("missing-helper-canary"));
+    assert!(!String::from_utf8(result.stderr).unwrap().contains("missing-helper-canary"));
 }

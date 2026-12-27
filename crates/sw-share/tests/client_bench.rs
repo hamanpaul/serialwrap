@@ -517,3 +517,21 @@ fn stale_share_alias_cannot_fall_back_to_local_com_benches_does_not_hide_helper_
     assert_eq!(reply["ok"], false, "{reply}");
     assert_eq!(reply["error_code"], "SHARE_TUNNEL_UNREACHABLE");
 }
+
+#[test]
+#[cfg(feature = "test-fakes")]
+fn disconnect_diagnosis_requires_authenticated_evidence_formal_stop_is_ended() {
+    let mut f = Fixture::new();
+    let alias = f.connect();
+    let before = f.calls.lock().unwrap().len();
+    f.server.stop();
+    let start = Instant::now();
+    loop {
+        let v = f.value(&["benches"]);
+        if v["benches"][0]["state"] == "ended" { break; }
+        assert!(start.elapsed() < Duration::from_secs(5), "{v}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(f.value(&["--bench", &alias, "session", "list"])["error_code"], "SHARE_ENDED");
+    assert_eq!(f.calls.lock().unwrap().len(), before);
+}
