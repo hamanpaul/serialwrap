@@ -189,11 +189,15 @@ if (-not (Test-Unsettled $root)) {
 $directory = $null
 $held = $null
 $started = $false
+$borrowed = $false
 try {
     foreach ($path in @(Get-Kept $root)) {
+        # 另一個視窗正在使用的那一份可以共用，但去留由那個視窗決定。
+        $borrowed = Test-InUse $path
         try { $held = Open-Programs $path; $directory = $path; break } catch { $held = $null }
     }
     if (-not $held) {
+        $borrowed = $false
         $zipBytes = Get-Verified $Bundle
         $tunnelBytes = Get-Verified $Tunnel
         if (-not [IO.Directory]::Exists($root)) { New-PrivateDirectory $root }
@@ -210,7 +214,7 @@ try {
 }
 finally {
     if ($held) { Close-All $held }
-    if ($started) { Close-Bundle $root $directory }
+    if ($started) { if (-not $borrowed) { Close-Bundle $root $directory } }
     elseif ($directory) { [void](Remove-Programs $directory) }
 }
 if (-not (Test-Unsettled $root)) { foreach ($path in @(Get-Kept $root)) { [void](Remove-Programs $path) } }
