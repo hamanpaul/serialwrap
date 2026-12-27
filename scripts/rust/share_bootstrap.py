@@ -68,7 +68,8 @@ def render(bundle: bytes, *, tag: str, mirror: str | None = None, platform: str 
     if not source.startswith("https://"):
         raise ValueError(f"隧道程式的下載位址必須是 https：{source}")
     zip_name = f"serialwrap-{version}-windows-x86_64.zip"
-    provider_name = _checked("NAME", provider.get("file"))
+    # manifest 不記下載檔名（schema 也不允許）；固定版本位址的最後一段就是它。
+    provider_name = _checked("NAME", source.rsplit("/", 1)[-1])
     values = {
         **digests,
         "VERSION": version,

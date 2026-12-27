@@ -87,7 +87,7 @@ PS> serialwrap share stop --discard-log
 
 **清理。** 分享結束且沒有 `journal.json` 時刪除自己的 `bundle-*`；還有紀錄待處置時保留，`-Stop` 核對後重用同一份，不必重新下載。清理前先獨占開啟清單內的每個檔案，任一個使用中就整包不動；清單以外的檔案、不符命名的目錄與連結一律保留。
 
-**打包。** Linux bundle 納入 `serialwrap-share-client`，Windows bundle 納入 `serialwrap-share.exe`，都放在 `versions/<版本>/bin/`，並記入 manifest 的 `components.share`。Windows 另記錄 cloudflared 的固定版本、位址與 SHA-256，bundle 本身不含它。固定版本的唯一來源是 `tools/share/provider.json`。
+**打包。** Linux bundle 納入 `serialwrap-share-client`，Windows bundle 納入 `serialwrap-share.exe`，都放在 `versions/<版本>/bin/`，並記入 manifest 的 `components.share`。Windows 另記錄 cloudflared 的固定版本、位址與 SHA-256，bundle 本身不含它。固定版本的唯一來源是 `tools/share/provider.json`。下載檔名不寫進 manifest，由位址的最後一段取得。
 
 **驗證界線。** `tests/test_share_bootstrap.py` 在 Linux 以 PowerShell 7 執行正式腳本，只替換「平台」區段。以下須在原生 Windows 執行，尚無證據：
 
