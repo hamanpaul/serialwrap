@@ -1,9 +1,39 @@
 {
- "說明": "D6 本輪原始計數；v052＝0.5.2 正式版、base＝本輪起點正式版、cand＝本輪候選正式版。CPU 毫秒與記憶體只有一、兩次參考值，不是正式量測。",
- "binaries_sha256": {
-  "v052": "aec89de8f9761565721e3e4479a340e99a01de8278a05b866bc1a214b2e7f798",
-  "base": "6f09d221b1f89d20861e66454bc9ee9cf5aa4cf246d38dfaa798eb2ac844ebad",
-  "cand": "1a5eeda5a27d0d77b79e5f3d77ae5bf4e85a043eaac546335eb3cd15dd38cea0"
+ "說明": "D6 原始計數。各執行檔的來源 commit 與雜湊見 binaries（取自各 bundle 的 release-manifest.json，並與執行檔實際雜湊核對）。CPU 毫秒與記憶體只有一至三次參考值，不是正式量測。",
+ "binaries": {
+  "v052": {
+   "用途": "0.5.2 正式版",
+   "git_revision": "bc1044d6903d24141c4a7d6f90e6c583f0e9bf2a",
+   "daemon_sha256": "aec89de8f9761565721e3e4479a340e99a01de8278a05b866bc1a214b2e7f798",
+   "cli_sha256": "f10bce552272b64212b83b22f1d245e8f56e2754d56c17d05f891b44c9ce04c0",
+   "created_at": "2026-12-23T15:09:23Z"
+  },
+  "base": {
+   "用途": "起點正式版",
+   "git_revision": "9373c8529ea0c989c608e57601f30f5cf1aa928e",
+   "daemon_sha256": "6f09d221b1f89d20861e66454bc9ee9cf5aa4cf246d38dfaa798eb2ac844ebad",
+   "cli_sha256": "299a3befa75432b8c46974aef4d426954f6d3327f2dd36d68df44ac71c511684",
+   "created_at": "2026-12-27T14:42:14Z"
+  },
+  "cand": {
+   "用途": "第 1 輪候選；除 capture5 的第 2 輪數據外，所有「候選」數據都取自這一版",
+   "git_revision": "b1f0c89b71441e9323be9d0207a59dd5f26a71cf",
+   "daemon_sha256": "1a5eeda5a27d0d77b79e5f3d77ae5bf4e85a043eaac546335eb3cd15dd38cea0",
+   "cli_sha256": "f04859d5b19eca81fd6176ad3a4b5b1c50b27b48199b0eb495e69d7369b54367",
+   "created_at": "2026-12-27T17:14:35Z"
+  },
+  "cand2": {
+   "用途": "第 2 輪候選；只量 capture5",
+   "git_revision": "abc2f5fd5039f08585268e93736d88be3d419109",
+   "daemon_sha256": "d9a87017ee228a1d54745fb133c90af3d996adb180def548b015b71201ac3086",
+   "cli_sha256": "71f36d7cd3da6242038fcfc43b4ebf3728c8802341a45fc62c03f5f90ba76e68",
+   "created_at": "2026-12-27T17:52:23Z"
+  }
+ },
+ "revisions": {
+  "分支起點": "2a73ec221a8e54a55c41138661b04fc34e6b03a4",
+  "第 1 輪受審 HEAD": "ef44eb06b7909d2436ce369202eb1b9d9ff819b4",
+  "第 2 輪產品與測試的最後 commit": "abc2f5fd5039f08585268e93736d88be3d419109"
  },
  "command_16k": {
   "修改前（主機負載 33～37）": [
@@ -1892,6 +1922,19 @@
       "arena": 2248,
       "main_stack": 68
      }
+    },
+    {
+     "load": 3.98,
+     "anon": 4060,
+     "rss": 10168,
+     "groups": {
+      "file_private": 164,
+      "other": 684,
+      "main_heap": 484,
+      "arena": 2200,
+      "pthread_stack": 452,
+      "main_stack": 76
+     }
     }
    ],
    "traced": {
@@ -2912,6 +2955,519 @@
      }
     ]
    }
+  },
+  "cand2": {
+   "plain": [
+    {
+     "load": 2.53,
+     "anon": 2680,
+     "rss": 8812,
+     "groups": {
+      "file_private": 164,
+      "other": 684,
+      "main_heap": 476,
+      "pthread_stack": 452,
+      "arena": 832,
+      "main_stack": 72
+     }
+    }
+   ],
+   "traced": {
+    "load": 1.73,
+    "anon_kb": 14772,
+    "live_bytes": 1179098,
+    "probe": "mallinfo arena=2412544 used=1057504 free=1355040 mmap=716800 metadata=39845888 missed=0",
+    "top": [
+     {
+      "count": 5,
+      "bytes": 327680,
+      "max": 65536,
+      "stack": [
+       "alloc::collections::vec_deque::VecDeque<T,A>::grow@mod.rs:2733",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back_mut@mod.rs:2231",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back@mod.rs:2212 < sw_pal::spool::ChunkStore::push@spool.rs:938 < sw_core::capture::BackgroundCapture::add_chunk@capture.rs:220",
+       "sw_core::session_core::SessionCore::capture_rx@session_core.rs:10705",
+       "sw_core::session_core::SessionCore::rx_chunk@session_core.rs:8220 < sw_core::session_core::SessionCore::dispatch_event@session_core.rs:2142",
+       "sw_core::session_core::SessionCore::dispatch_with_handoff@session_core.rs:1737"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 267776,
+      "max": 267776,
+      "stack": [
+       "sw_core::uart_bridge::append_human_gate_segments_locked@uart_bridge.rs:7053 < sw_core::uart_bridge::RxShared::append_with_time@uart_bridge.rs:4570 < bridge::RxShared::append_sanitized_after_passive_observation@uart_bridge.rs:4378",
+       "sw_core::uart_bridge::ReaderPublisher::publish_recorded_rx@uart_bridge.rs:8742",
+       "sw_core::uart_bridge::ReaderPublisher::publish_raw_rx_inner@uart_bridge.rs:8612 < e::uart_bridge::ReaderPublisher::publish_raw_rx::{{closure}}@uart_bridge.rs:8564 < sw_core::uart_bridge::ReaderPublisher::publish_raw_rx@uart_bridge.rs:8564",
+       "sw_core::uart_bridge::spawn_reader_inner::{{closure}}@uart_bridge.rs:8347"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 65536,
+      "max": 65536,
+      "stack": [
+       "sw_daemon::framing::serve_lines@framing.rs:418 < sw_daemon::framing::serve_connection@framing.rs:406 < :RpcServer::start_with_stop_accept::{{closure}}::{{closure}}@framing.rs:617"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 65536,
+      "max": 65536,
+      "stack": [
+       "alloc::collections::vec_deque::VecDeque<T,A>::grow@mod.rs:2733",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back_mut@mod.rs:2231 < alloc::collections::vec_deque::VecDeque<T,A>::push_back@mod.rs:2212 < sw_core::uart_bridge::RxShared::record_rx_activity@uart_bridge.rs:4405 < sw_core::uart_bridge::ReaderPublisher::publish_raw_rx_inner@uart_bridge.rs:8576 < e::uart_bridge::ReaderPublisher::publish_raw_rx::{{closure}}@uart_bridge.rs:8564 < sw_core::uart_bridge::ReaderPublisher::publish_raw_rx@uart_bridge.rs:8564",
+       "sw_core::uart_bridge::spawn_reader_inner::{{closure}}@uart_bridge.rs:8347"
+      ]
+     },
+     {
+      "count": 256,
+      "bytes": 42496,
+      "max": 166,
+      "stack": [
+       "alloc::fmt::format::format_inner@fmt.rs:652",
+       "sw_core@hub.rs:?",
+       "sw_core@hub.rs:1508 < sw_core@hub.rs:890",
+       "sw_core@hub.rs:872",
+       "sw_core@hub.rs:794 < sw_core@hub.rs:630"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 25088,
+      "max": 25088,
+      "stack": [
+       "crossbeam_channel::channel::bounded@channel.rs:117 < sw_core::state_store::StateStore::spawn_inner_with@state_store.rs:783 < sw_core::state_store::StateStore::spawn_inner@state_store.rs:766 < sw_core::state_store::StateStore::spawn@state_store.rs:735 < sw_daemon::daemon_main::run_inner@daemon_main.rs:1643",
+       "sw_daemon::daemon_main::run_guarded::{{closure}}@daemon_main.rs:1390 < sw_daemon::daemon_main::run_guarded@daemon_main.rs:1390 < sw_daemon::daemon_main::run@daemon_main.rs:1349 < serialwrapd::main@main.rs:29",
+       "main@??:?",
+       "_start@??:?"
+      ]
+     },
+     {
+      "count": 2,
+      "bytes": 16384,
+      "max": 8192,
+      "stack": [
+       "regex_automata@dfa.rs:2303 < regex_automata@dfa.rs:2270 < regex_automata@dfa.rs:2151",
+       "regex_automata@dfa.rs:1228 < regex_automata@search.rs:228 < regex_automata@search.rs:38",
+       "regex_automata@dfa.rs:595 < regex_automata@regex.rs:448",
+       "regex_automata::meta::wrappers::HybridEngine::try_search@wrappers.rs:634 < y::Core as regex_automata::meta::strategy::Strategy>::search@strategy.rs:727",
+       "regex_automata::meta::regex::Regex::search@regex.rs:927",
+       "fancy_regex::Regex::find_from_pos_with_option_flags@lib.rs:928"
+      ]
+     },
+     {
+      "count": 2,
+      "bytes": 16384,
+      "max": 8192,
+      "stack": [
+       "regex_automata@dfa.rs:2303 < regex_automata@dfa.rs:2270 < regex_automata@dfa.rs:2151",
+       "regex_automata@dfa.rs:1228 < regex_automata@search.rs:410 < regex_automata@search.rs:313",
+       "regex_automata@dfa.rs:796 < regex_automata@regex.rs:496",
+       "regex_automata::meta::wrappers::HybridEngine::try_search@wrappers.rs:634 < y::Core as regex_automata::meta::strategy::Strategy>::search@strategy.rs:727",
+       "regex_automata::meta::regex::Regex::search@regex.rs:927",
+       "fancy_regex::Regex::find_from_pos_with_option_flags@lib.rs:928"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 13408,
+      "max": 13408,
+      "stack": [
+       "crossbeam_channel::flavors::list::Block<T>::new@list.rs:87",
+       "crossbeam_channel::flavors::list::Channel<T>::start_send@list.rs:247 < crossbeam_channel::flavors::list::Channel<T>::send@list.rs:440 < crossbeam_channel::channel::Sender<T>::send@channel.rs:438 < sw_core::op_runner::OpRunner::run@op_runner.rs:246 < sw_core::session_manager::ManagerExec::start_op::{{closure}}@session_manager.rs:7755 < sw_core::session_manager::ManagerExec::start_op@session_manager.rs:7736 < ger::ManagerExec as sw_core::actor::EffectExecutor>::execute@session_manager.rs:8930",
+       "ec as sw_core::actor::EffectExecutor>::execute_with_feedback@session_manager.rs:8697",
+       "sw_core::actor::dispatch@actor.rs:1192",
+       "sw_core::actor::try_spawn_actor_with_reaper::{{closure}}@actor.rs:851"
+      ]
+     },
+     {
+      "count": 2,
+      "bytes": 11776,
+      "max": 6400,
+      "stack": [
+       "aho_corasick::dfa::Builder::build_from_noncontiguous@dfa.rs:493",
+       "aho_corasick::dfa::Builder::build@dfa.rs:420 < regex_automata::util::prefilter::teddy::Teddy::new@teddy.rs:76",
+       "regex_automata::util::prefilter::Choice::new@mod.rs:622",
+       "regex_automata::util::prefilter::Prefilter::new@mod.rs:207",
+       "regex_automata::meta::strategy::new::{{closure}}@strategy.rs:152 < regex_automata::meta::strategy::new@strategy.rs:146",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3685 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 10752,
+      "max": 10752,
+      "stack": [
+       "crossbeam_channel::channel::bounded@channel.rs:117 < sw_core@hub.rs:572",
+       "sw_core@hub.rs:556 < sw_core::session_manager::Shared::create_session_locked@session_manager.rs:3159",
+       "sw_core::session_manager::Shared::bootstrap_sessions@session_manager.rs:6514",
+       "e::session_manager::SessionManager::new_with_initial_devices@session_manager.rs:9519",
+       "sw_daemon::daemon_main::run_inner@daemon_main.rs:1630",
+       "sw_daemon::daemon_main::run_guarded::{{closure}}@daemon_main.rs:1390 < sw_daemon::daemon_main::run_guarded@daemon_main.rs:1390 < sw_daemon::daemon_main::run@daemon_main.rs:1349 < serialwrapd::main@main.rs:29"
+      ]
+     },
+     {
+      "count": 6,
+      "bytes": 9408,
+      "max": 1568,
+      "stack": [
+       "d::alloc::System as core::alloc::global::GlobalAlloc>::alloc@unix.rs:14 < regex_automata::meta::strategy::new@strategy.rs:190",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3685 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512",
+       "fancy_regex::Regex::new_options@lib.rs:787",
+       "fancy_regex::RegexBuilder::build@lib.rs:604 < sw_proto::pyre::build@mod.rs:376",
+       "sw_proto::pyre::compile_inner@mod.rs:332",
+       "sw_proto::pyre::shared::SharedRegex::compiled::{{closure}}@shared.rs:52 < std::sync::once_lock::OnceLock<T>::get_or_init::{{closure}}@once_lock.rs:321 < std::sync::once_lock::OnceLock<T>::initialize::{{closure}}@once_lock.rs:543 < std::sync::once::Once::call_once_force::{{closure}}@once.rs:226"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 8192,
+      "max": 8192,
+      "stack": [
+       "sw_core::wal::read::WalIndex::observe_row_anchored@read.rs:2389",
+       "sw_core::wal::read::WalIndex::note_written_row@read.rs:2412 < sw_core::wal::WalWriter::note_wal_row@wal.rs:1676",
+       "sw_core::wal::WalWriter::append@wal.rs:709",
+       "sw_core::uart_bridge::append_rx_wal@uart_bridge.rs:8877",
+       "sw_core::uart_bridge::ReaderPublisher::publish_raw_rx_inner@uart_bridge.rs:8602 < e::uart_bridge::ReaderPublisher::publish_raw_rx::{{closure}}@uart_bridge.rs:8564 < sw_core::uart_bridge::ReaderPublisher::publish_raw_rx@uart_bridge.rs:8564",
+       "sw_core::uart_bridge::spawn_reader_inner::{{closure}}@uart_bridge.rs:8347"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 8192,
+      "max": 8192,
+      "stack": [
+       "alloc::collections::vec_deque::VecDeque<T,A>::grow@mod.rs:2733",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back_mut@mod.rs:2231 < alloc::collections::vec_deque::VecDeque<T,A>::push_back@mod.rs:2212 < sw_core::uart_bridge::RxWindow::push_login_publication@uart_bridge.rs:1066 < sw_core::uart_bridge::RxShared::append_with_time@uart_bridge.rs:4573 < bridge::RxShared::append_sanitized_after_passive_observation@uart_bridge.rs:4378",
+       "sw_core::uart_bridge::ReaderPublisher::publish_recorded_rx@uart_bridge.rs:8742",
+       "sw_core::uart_bridge::ReaderPublisher::publish_raw_rx_inner@uart_bridge.rs:8612 < e::uart_bridge::ReaderPublisher::publish_raw_rx::{{closure}}@uart_bridge.rs:8564 < sw_core::uart_bridge::ReaderPublisher::publish_raw_rx@uart_bridge.rs:8564",
+       "sw_core::uart_bridge::spawn_reader_inner::{{closure}}@uart_bridge.rs:8347"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 8190,
+      "max": 8190,
+      "stack": [
+       "sw_core::event_engine::line_buffer::LineBuffer::feed@line_buffer.rs:23 < sw_core::event_engine::EventEngine::feed_rx@mod.rs:397 < ine::EventEngine as sw_core::uart_bridge::RxObserver>::on_rx@mod.rs:748",
+       "rt_bridge::ReaderPublisher::publish_recorded_rx::{{closure}}@uart_bridge.rs:8737 < sw_core::uart_bridge::ReaderPublisher::publish_recorded_rx@uart_bridge.rs:8736",
+       "sw_core::uart_bridge::ReaderPublisher::publish_raw_rx_inner@uart_bridge.rs:8612 < e::uart_bridge::ReaderPublisher::publish_raw_rx::{{closure}}@uart_bridge.rs:8564 < sw_core::uart_bridge::ReaderPublisher::publish_raw_rx@uart_bridge.rs:8564",
+       "sw_core::uart_bridge::spawn_reader_inner::{{closure}}@uart_bridge.rs:8347"
+      ]
+     },
+     {
+      "count": 6,
+      "bytes": 8160,
+      "max": 1360,
+      "stack": [
+       "d::alloc::System as core::alloc::global::GlobalAlloc>::alloc@unix.rs:14",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3689 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512",
+       "fancy_regex::Regex::new_options@lib.rs:787",
+       "fancy_regex::RegexBuilder::build@lib.rs:604 < sw_proto::pyre::build@mod.rs:376",
+       "sw_proto::pyre::compile_inner@mod.rs:332",
+       "sw_proto::pyre::shared::SharedRegex::compiled::{{closure}}@shared.rs:52 < std::sync::once_lock::OnceLock<T>::get_or_init::{{closure}}@once_lock.rs:321 < std::sync::once_lock::OnceLock<T>::initialize::{{closure}}@once_lock.rs:543 < std::sync::once::Once::call_once_force::{{closure}}@once.rs:226"
+      ]
+     },
+     {
+      "count": 10,
+      "bytes": 8016,
+      "max": 3168,
+      "stack": [
+       "regex_automata::nfa::thompson::nfa::Inner::into_nfa@nfa.rs:1341 < regex_automata::nfa::thompson::builder::Builder::build@builder.rs:592",
+       "regex_automata::nfa::thompson::compiler::Compiler::compile@compiler.rs:1012",
+       "mata::nfa::thompson::compiler::Compiler::build_many_from_hir@compiler.rs:903 < regex_automata::meta::strategy::Core::new@strategy.rs:522 < regex_automata::meta::strategy::new@strategy.rs:158",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3685 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512",
+       "fancy_regex::Regex::new_options@lib.rs:787",
+       "fancy_regex::RegexBuilder::build@lib.rs:604 < sw_proto::pyre::build@mod.rs:376"
+      ]
+     },
+     {
+      "count": 4,
+      "bytes": 7432,
+      "max": 7040,
+      "stack": [
+       "sw_core::actor::try_spawn_actor_with_reaper@actor.rs:622 < sw_core::session_manager::Shared::create_session_locked@session_manager.rs:3215",
+       "sw_core::session_manager::Shared::bootstrap_sessions@session_manager.rs:6514",
+       "e::session_manager::SessionManager::new_with_initial_devices@session_manager.rs:9519",
+       "sw_daemon::daemon_main::run_inner@daemon_main.rs:1630",
+       "sw_daemon::daemon_main::run_guarded::{{closure}}@daemon_main.rs:1390 < sw_daemon::daemon_main::run_guarded@daemon_main.rs:1390 < sw_daemon::daemon_main::run@daemon_main.rs:1349 < serialwrapd::main@main.rs:29",
+       "main@??:?"
+      ]
+     },
+     {
+      "count": 4,
+      "bytes": 6272,
+      "max": 1568,
+      "stack": [
+       "d::alloc::System as core::alloc::global::GlobalAlloc>::alloc@unix.rs:14 < regex_automata::meta::strategy::new@strategy.rs:190",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3685 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512",
+       "fancy_regex::Regex::new_options@lib.rs:787",
+       "fancy_regex::RegexBuilder::build@lib.rs:604 < sw_proto::pyre::build@mod.rs:376",
+       "sw_proto::pyre::compile_open_ended@mod.rs:296 < sw_proto::pyre::shared::SharedRegex::open_ended::{{closure}}@shared.rs:76 < std::sync::once_lock::OnceLock<T>::get_or_init::{{closure}}@once_lock.rs:321 < std::sync::once_lock::OnceLock<T>::initialize::{{closure}}@once_lock.rs:543 < std::sync::once::Once::call_once_force::{{closure}}@once.rs:226",
+       "std::sync::once::Once::call_once_force@once.rs:226 < std::sync::once_lock::OnceLock<T>::initialize@once_lock.rs:542 < std::sync::once_lock::OnceLock<T>::get_or_try_init@once_lock.rs:410 < std::sync::once_lock::OnceLock<T>::get_or_init@once_lock.rs:321 < sw_proto::pyre::shared::SharedRegex::open_ended@shared.rs:75"
+      ]
+     },
+     {
+      "count": 11,
+      "bytes": 6144,
+      "max": 1896,
+      "stack": [
+       "regex_automata::nfa::thompson::nfa::Inner::into_nfa@nfa.rs:1341 < regex_automata::nfa::thompson::builder::Builder::build@builder.rs:592",
+       "regex_automata::nfa::thompson::compiler::Compiler::compile@compiler.rs:1012",
+       "mata::nfa::thompson::compiler::Compiler::build_many_from_hir@compiler.rs:903 < regex_automata::meta::strategy::Core::new@strategy.rs:475 < regex_automata::meta::strategy::new@strategy.rs:158",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3685 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512",
+       "fancy_regex::Regex::new_options@lib.rs:787",
+       "fancy_regex::RegexBuilder::build@lib.rs:604 < sw_proto::pyre::build@mod.rs:376"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 6144,
+      "max": 6144,
+      "stack": [
+       "crossbeam_channel::channel::bounded@channel.rs:117 < sw_core@hub.rs:573",
+       "sw_core@hub.rs:556 < sw_core::session_manager::Shared::create_session_locked@session_manager.rs:3159",
+       "sw_core::session_manager::Shared::bootstrap_sessions@session_manager.rs:6514",
+       "e::session_manager::SessionManager::new_with_initial_devices@session_manager.rs:9519",
+       "sw_daemon::daemon_main::run_inner@daemon_main.rs:1630",
+       "sw_daemon::daemon_main::run_guarded::{{closure}}@daemon_main.rs:1390 < sw_daemon::daemon_main::run_guarded@daemon_main.rs:1390 < sw_daemon::daemon_main::run@daemon_main.rs:1349 < serialwrapd::main@main.rs:29"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 6144,
+      "max": 6144,
+      "stack": [
+       "alloc::collections::vec_deque::VecDeque<T,A>::grow@mod.rs:2733",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back_mut@mod.rs:2231",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back@mod.rs:2212 < sw_core@hub.rs:302",
+       "sw_core@hub.rs:?",
+       "sw_core@hub.rs:1508 < sw_core@hub.rs:890",
+       "sw_core@hub.rs:872"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 6144,
+      "max": 6144,
+      "stack": [
+       "alloc::collections::vec_deque::VecDeque<T,A>::grow@mod.rs:2733",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back_mut@mod.rs:2231 < alloc::collections::vec_deque::VecDeque<T,A>::push_back@mod.rs:2212 < sw_core::uart_bridge::RxWindow::push_rx_event@uart_bridge.rs:1028 < sw_core::uart_bridge::RxShared::append_with_time@uart_bridge.rs:4586 < bridge::RxShared::append_sanitized_after_passive_observation@uart_bridge.rs:4378",
+       "sw_core::uart_bridge::ReaderPublisher::publish_recorded_rx@uart_bridge.rs:8742",
+       "sw_core::uart_bridge::ReaderPublisher::publish_raw_rx_inner@uart_bridge.rs:8612 < e::uart_bridge::ReaderPublisher::publish_raw_rx::{{closure}}@uart_bridge.rs:8564 < sw_core::uart_bridge::ReaderPublisher::publish_raw_rx@uart_bridge.rs:8564",
+       "sw_core::uart_bridge::spawn_reader_inner::{{closure}}@uart_bridge.rs:8347"
+      ]
+     },
+     {
+      "count": 4,
+      "bytes": 5440,
+      "max": 1360,
+      "stack": [
+       "d::alloc::System as core::alloc::global::GlobalAlloc>::alloc@unix.rs:14",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3689 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512",
+       "fancy_regex::Regex::new_options@lib.rs:787",
+       "fancy_regex::RegexBuilder::build@lib.rs:604 < sw_proto::pyre::build@mod.rs:376",
+       "sw_proto::pyre::compile_open_ended@mod.rs:296 < sw_proto::pyre::shared::SharedRegex::open_ended::{{closure}}@shared.rs:76 < std::sync::once_lock::OnceLock<T>::get_or_init::{{closure}}@once_lock.rs:321 < std::sync::once_lock::OnceLock<T>::initialize::{{closure}}@once_lock.rs:543 < std::sync::once::Once::call_once_force::{{closure}}@once.rs:226",
+       "std::sync::once::Once::call_once_force@once.rs:226 < std::sync::once_lock::OnceLock<T>::initialize@once_lock.rs:542 < std::sync::once_lock::OnceLock<T>::get_or_try_init@once_lock.rs:410 < std::sync::once_lock::OnceLock<T>::get_or_init@once_lock.rs:321 < sw_proto::pyre::shared::SharedRegex::open_ended@shared.rs:75"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 4944,
+      "max": 4944,
+      "stack": [
+       "d::alloc::System as core::alloc::global::GlobalAlloc>::alloc@unix.rs:14",
+       "alloc::collections::btree::node::LeafNode<K,V>::new@node.rs:87 < K,V,alloc::collections::btree::node::marker::Leaf>::new_leaf@node.rs:225 < ections::btree::map::entry::VacantEntry<K,V,A>::insert_entry@entry.rs:403 < ::collections::btree::map::entry::VacantEntry<K,V,A>::insert@entry.rs:377 < alloc::collections::btree::map::BTreeMap<K,V,A>::insert@map.rs:1052 < sw_core@hub.rs:1112",
+       "sw_core@hub.rs:1206 < sw_core@hub.rs:852",
+       "sw_core@hub.rs:794 < sw_core@hub.rs:630"
+      ]
+     },
+     {
+      "count": 11,
+      "bytes": 4400,
+      "max": 400,
+      "stack": [
+       "d::alloc::System as core::alloc::global::GlobalAlloc>::alloc@unix.rs:14 < regex_automata::nfa::thompson::nfa::Inner::into_nfa@nfa.rs:1343 < regex_automata::nfa::thompson::builder::Builder::build@builder.rs:592",
+       "regex_automata::nfa::thompson::compiler::Compiler::compile@compiler.rs:1012",
+       "mata::nfa::thompson::compiler::Compiler::build_many_from_hir@compiler.rs:903 < regex_automata::meta::strategy::Core::new@strategy.rs:475 < regex_automata::meta::strategy::new@strategy.rs:158",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3685 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512",
+       "fancy_regex::Regex::new_options@lib.rs:787",
+       "fancy_regex::RegexBuilder::build@lib.rs:604 < sw_proto::pyre::build@mod.rs:376"
+      ]
+     },
+     {
+      "count": 11,
+      "bytes": 4400,
+      "max": 400,
+      "stack": [
+       "d::alloc::System as core::alloc::global::GlobalAlloc>::alloc@unix.rs:14 < regex_automata::nfa::thompson::nfa::Inner::into_nfa@nfa.rs:1343 < regex_automata::nfa::thompson::builder::Builder::build@builder.rs:592",
+       "regex_automata::nfa::thompson::compiler::Compiler::compile@compiler.rs:1012",
+       "mata::nfa::thompson::compiler::Compiler::build_many_from_hir@compiler.rs:903 < regex_automata::meta::strategy::Core::new@strategy.rs:522 < regex_automata::meta::strategy::new@strategy.rs:158",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3685 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512",
+       "fancy_regex::Regex::new_options@lib.rs:787",
+       "fancy_regex::RegexBuilder::build@lib.rs:604 < sw_proto::pyre::build@mod.rs:376"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 4096,
+      "max": 4096,
+      "stack": [
+       "sw_core::flash_endpoint::endpoint_loop@flash_endpoint.rs:174 < sw_core::flash_endpoint::FlashEndpoint::start::{{closure}}@flash_endpoint.rs:92"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 4096,
+      "max": 4096,
+      "stack": [
+       "regex_automata@dfa.rs:2303 < regex_automata@dfa.rs:2270 < regex_automata@dfa.rs:2151",
+       "regex_automata@dfa.rs:1228 < regex_automata@search.rs:228 < regex_automata@search.rs:42",
+       "regex_automata@dfa.rs:595 < _automata::meta::wrappers::HybridEngine::try_search_half_fwd@wrappers.rs:654 < :Core as regex_automata::meta::strategy::Strategy>::is_match@strategy.rs:790",
+       "regex_automata::meta::regex::Regex::is_match@regex.rs:537 < fancy_regex::Regex::is_match@lib.rs:835",
+       "sw_proto::yaml11::resolve::resolve_plain@resolve.rs:?",
+       "sw_proto::yaml11::resolve::eval_scalar@resolve.rs:937 < sw_proto::yaml11::resolve::eval_node_at@resolve.rs:1099 < sw_proto::yaml11::resolve::eval_node@resolve.rs:1088"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 4096,
+      "max": 4096,
+      "stack": [
+       "crossbeam_channel::channel::bounded@channel.rs:117 < sw_core::lane::box_bounded@lane.rs:38",
+       "sw_core::mailbox::Mailbox::new@mailbox.rs:495 < sw_core::session_manager::Shared::create_session_locked@session_manager.rs:3157",
+       "sw_core::session_manager::Shared::bootstrap_sessions@session_manager.rs:6514",
+       "e::session_manager::SessionManager::new_with_initial_devices@session_manager.rs:9519",
+       "sw_daemon::daemon_main::run_inner@daemon_main.rs:1630",
+       "sw_daemon::daemon_main::run_guarded::{{closure}}@daemon_main.rs:1390 < sw_daemon::daemon_main::run_guarded@daemon_main.rs:1390 < sw_daemon::daemon_main::run@daemon_main.rs:1349 < serialwrapd::main@main.rs:29"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 4096,
+      "max": 4096,
+      "stack": [
+       "crossbeam_channel::channel::bounded@channel.rs:117 < sw_core::lane::box_bounded@lane.rs:38",
+       "sw_core::mailbox::Mailbox::new@mailbox.rs:496 < sw_core::session_manager::Shared::create_session_locked@session_manager.rs:3157",
+       "sw_core::session_manager::Shared::bootstrap_sessions@session_manager.rs:6514",
+       "e::session_manager::SessionManager::new_with_initial_devices@session_manager.rs:9519",
+       "sw_daemon::daemon_main::run_inner@daemon_main.rs:1630",
+       "sw_daemon::daemon_main::run_guarded::{{closure}}@daemon_main.rs:1390 < sw_daemon::daemon_main::run_guarded@daemon_main.rs:1390 < sw_daemon::daemon_main::run@daemon_main.rs:1349 < serialwrapd::main@main.rs:29"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 4096,
+      "max": 4096,
+      "stack": [
+       "crossbeam_channel::channel::bounded@channel.rs:117",
+       "sw_core::tx_writer::spawn_tx_writer_inner@tx_writer.rs:2426",
+       "sw_core::tx_writer::spawn_tx_writer_observed@tx_writer.rs:2400 < sw_core::uart_bridge::IoWorker::start_observed@uart_bridge.rs:8997 < sw_core::session_manager::OpenCtx::open_bridge_with@session_manager.rs:7553",
+       "sw_core::session_manager::OpenCtx::open_bridge@session_manager.rs:7056 < ::session_manager::ManagerExec::submit_open_job::{{closure}}@session_manager.rs:7930",
+       "sw_core::session_manager::JobQueue::submit::{{closure}}@session_manager.rs:6764"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 4095,
+      "max": 4095,
+      "stack": [
+       "sw_core@hub.rs:1504 < sw_core@hub.rs:890",
+       "sw_core@hub.rs:872",
+       "sw_core@hub.rs:794 < sw_core@hub.rs:630"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 3232,
+      "max": 3232,
+      "stack": [
+       "crossbeam_channel::flavors::list::Block<T>::new@list.rs:87",
+       "crossbeam_channel::flavors::list::Channel<T>::start_send@list.rs:247 < crossbeam_channel::flavors::list::Channel<T>::send@list.rs:440 < crossbeam_channel::channel::Sender<T>::send@channel.rs:438",
+       "ger::ManagerExec as sw_core::actor::EffectExecutor>::execute@session_manager.rs:9013",
+       "ec as sw_core::actor::EffectExecutor>::execute_with_feedback@session_manager.rs:8697",
+       "sw_core::actor::dispatch@actor.rs:1192",
+       "sw_core::actor::try_spawn_actor_with_reaper::{{closure}}@actor.rs:851"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 3072,
+      "max": 3072,
+      "stack": [
+       "alloc::collections::vec_deque::VecDeque<T,A>::grow@mod.rs:2733",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back_mut@mod.rs:2231",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back@mod.rs:2212 < sw_core@hub.rs:1671",
+       "sw_core@hub.rs:801 < sw_core@hub.rs:630"
+      ]
+     },
+     {
+      "count": 2,
+      "bytes": 3072,
+      "max": 1536,
+      "stack": [
+       "d::alloc::System as core::alloc::global::GlobalAlloc>::alloc@unix.rs:14 < aho_corasick::packed::rabinkarp::RabinKarp::new@rabinkarp.rs:72 < aho_corasick::packed::api::Builder::build@api.rs:260",
+       "regex_automata::util::prefilter::teddy::Teddy::new@teddy.rs:71",
+       "regex_automata::util::prefilter::Choice::new@mod.rs:622",
+       "regex_automata::util::prefilter::Prefilter::new@mod.rs:207",
+       "regex_automata::meta::strategy::new::{{closure}}@strategy.rs:152 < regex_automata::meta::strategy::new@strategy.rs:146",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3685 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 3072,
+      "max": 3072,
+      "stack": [
+       "alloc::collections::vec_deque::VecDeque<T,A>::grow@mod.rs:2733",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back_mut@mod.rs:2231",
+       "alloc::collections::vec_deque::VecDeque<T,A>::push_back@mod.rs:2212 < ec as sw_core::actor::EffectExecutor>::execute_with_feedback@session_manager.rs:8569",
+       "sw_core::actor::dispatch@actor.rs:1192",
+       "sw_core::actor::try_spawn_actor_with_reaper::{{closure}}@actor.rs:851"
+      ]
+     },
+     {
+      "count": 3,
+      "bytes": 3000,
+      "max": 1368,
+      "stack": [
+       "regex_automata::nfa::thompson::nfa::Inner::into_nfa@nfa.rs:1341 < regex_automata::nfa::thompson::builder::Builder::build@builder.rs:592",
+       "regex_automata::nfa::thompson::compiler::Compiler::compile@compiler.rs:1012",
+       "mata::nfa::thompson::compiler::Compiler::build_many_from_hir@compiler.rs:903 < regex_automata::meta::strategy::Core::new@strategy.rs:475 < regex_automata::meta::strategy::new@strategy.rs:158",
+       "regex_automata::meta::regex::Builder::build_many_from_hir@regex.rs:3685 < regex_automata::meta::regex::Builder::build_many@regex.rs:3573 < regex_automata::meta::regex::Builder::build@regex.rs:3492 < fancy_regex::compile::compile_inner@compile.rs:512",
+       "fancy_regex::Regex::new_options@lib.rs:787",
+       "fancy_regex::Regex::new@lib.rs:770"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 2984,
+      "max": 2984,
+      "stack": [
+       "crossbeam_channel::flavors::list::Block<T>::new@list.rs:87",
+       "crossbeam_channel::flavors::list::Channel<T>::start_send@list.rs:247",
+       "r<T> as crossbeam_channel::select::SelectHandle>::try_select@list.rs:747 < r<T> as crossbeam_channel::select::SelectHandle>::try_select@channel.rs:1354",
+       "crossbeam_channel::select::run_select@select.rs:209",
+       "crossbeam_channel::select::select@select.rs:483",
+       "sw_pal::device_watcher::send_or_stop@device_watcher.rs:335"
+      ]
+     },
+     {
+      "count": 1,
+      "bytes": 2880,
+      "max": 2880,
+      "stack": [
+       "sw_proto::config_types::load_profiles@config_types.rs:973",
+       "sw_core::profile_catalog::read_snapshot@profile_catalog.rs:266",
+       "sw_core::profile_catalog::read_initial_candidate@profile_catalog.rs:110",
+       "sw_daemon::daemon_main::ProfileDirectory::read_snapshot@daemon_main.rs:1050",
+       "sw_daemon::daemon_main::run_inner@daemon_main.rs:1504",
+       "sw_daemon::daemon_main::run_guarded::{{closure}}@daemon_main.rs:1390 < sw_daemon::daemon_main::run_guarded@daemon_main.rs:1390 < sw_daemon::daemon_main::run@daemon_main.rs:1349 < serialwrapd::main@main.rs:29"
+      ]
+     }
+    ]
+   }
   }
  },
  "capture5_stages_base": [
@@ -3203,5 +3759,15 @@
    },
    "cleanup": []
   }
- ]
+ ],
+ "size_gate_cand2": {
+  "serialwrapd": {
+   "stripped_bytes": 4974568,
+   "limit": 5067526
+  },
+  "serialwrap": {
+   "stripped_bytes": 3547744,
+   "limit": 3610910
+  }
+ }
 }
