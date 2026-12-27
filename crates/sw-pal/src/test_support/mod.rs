@@ -53,10 +53,34 @@ pub fn reset_tcp_stream(stream: std::net::TcpStream) -> io::Result<()> {
 /// 測試安裝目錄內的繼任者：持有原生 handle，避免清理時 PID 被重用。
 pub struct InstalledTestProcess(platform::InstalledTestProcess);
 impl InstalledTestProcess {
-    pub fn open(pid: u32, versions: &std::path::Path) -> io::Result<Self> {
-        platform::InstalledTestProcess::open(pid, versions).map(Self)
+    pub fn open(pid: u32, expected_image: &std::path::Path) -> io::Result<Self> {
+        platform::InstalledTestProcess::open(pid, expected_image).map(Self)
     }
     pub fn exited(&self) -> bool { self.0.exited() }
+}
+
+/// 精確認領穩定入口，不接受相鄰安裝、versions 內的其他映像或不存在的路徑。
+#[cfg(any(test, windows))]
+fn installed_image_matches(image: &std::path::Path, expected: &std::path::Path) -> bool {
+    std::fs::canonicalize(image).ok().zip(std::fs::canonicalize(expected).ok())
+        .is_some_and(|(image, expected)| image == expected)
+}
+
+#[cfg(test)]
+mod image_tests {
+    #[test]
+    fn installed_image_requires_exact_existing_stable_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let expected = root.path().join("bin").join("serialwrapd.exe");
+        std::fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        std::fs::write(&expected, b"test").unwrap();
+        assert!(super::installed_image_matches(&expected, &expected));
+        assert!(!super::installed_image_matches(root.path(), &expected));
+        let other = root.path().join("serialwrapd.exe");
+        std::fs::write(&other, b"test").unwrap();
+        assert!(!super::installed_image_matches(&other, &expected));
+        assert!(!super::installed_image_matches(&expected, &root.path().join("absent.exe")));
+    }
 }
 
 #[cfg(windows)]
@@ -74,7 +98,7 @@ mod platform {
 
     pub struct InstalledTestProcess(windows_sys::Win32::Foundation::HANDLE);
     impl InstalledTestProcess {
-        pub fn open(pid: u32, versions: &std::path::Path) -> io::Result<Self> {
+        pub fn open(pid: u32, expected_image: &std::path::Path) -> io::Result<Self> {
             use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW,
                 PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_SYNCHRONIZE};
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
@@ -83,12 +107,10 @@ mod platform {
             let mut len = path.len() as u32;
             let queried = unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) };
             let image = std::path::PathBuf::from(String::from_utf16_lossy(&path[..len as usize]));
-            let owned = queried != 0 && image.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("serialwrapd.exe"))
-                && std::fs::canonicalize(&image).ok().zip(std::fs::canonicalize(versions).ok())
-                    .is_some_and(|(image, versions)| image.starts_with(versions));
+            let owned = queried != 0 && super::installed_image_matches(&image, expected_image);
             if !owned {
                 unsafe { windows_sys::Win32::Foundation::CloseHandle(handle); }
-                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "繼任者不在本測試的 versions 目錄"));
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "繼任者不是本測試的穩定入口映像"));
             }
             Ok(Self(handle))
         }
@@ -189,7 +211,7 @@ mod platform {
 
     pub struct InstalledTestProcess;
     impl InstalledTestProcess {
-        pub fn open(_pid: u32, _versions: &std::path::Path) -> io::Result<Self> { Err(unsupported()) }
+        pub fn open(_pid: u32, _expected_image: &std::path::Path) -> io::Result<Self> { Err(unsupported()) }
         pub fn exited(&self) -> bool { false }
     }
 

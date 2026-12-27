@@ -109,7 +109,9 @@ targets:
         for (k, v) in extra {
             vars.insert((*k).to_string(), v.clone());
         }
-        let daemon = DaemonProc::spawn_with(&env, &vars, &[]);
+        let endpoint = format!("tcp://127.0.0.1:{port}");
+        // 正式 Windows process scan 從 argv 認領 endpoint，不依賴 POSIX 測試範圍 hook。
+        let daemon = DaemonProc::spawn_with(&env, &vars, &["--socket", &endpoint]);
         let rig = Rig {
             env,
             port,
@@ -267,6 +269,8 @@ fn cap_windows_com__handoff_then_successor_exclusive_uart() {
     std::fs::write(rig.env.config_dir.join("config.yaml"), format!(
         "supervision_mode: on-demand\nsocket_path: {}\n", windows_native::json(&endpoint))).unwrap();
     let mut cli_vars = handoff_cli::isolated_cli_env(&rig.env, &endpoint, &manifest, &install);
+    // Windows 走正式掃描；其他實例的拒絕保護由產品保留。
+    cli_vars.remove("SERIALWRAP_TEST_UPDATE_SOCKET");
     cli_vars.insert("SERIALWRAP_TEST_DEVICE_ALLOWLIST".into(), a.clone());
     // env_clear 後補回 Windows OS 及本案的隔離目錄；不讀正式監管項或使用者設定。
     for key in ["SystemRoot", "WINDIR", "TEMP", "TMP"] {

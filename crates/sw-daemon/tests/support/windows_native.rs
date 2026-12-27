@@ -22,6 +22,17 @@ pub fn wait(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// 檔案建立不等於寫完；等待精確內容，保留最後讀值供忙碌 runner 診斷。
+pub fn wait_text(path: &Path, expected: &str) {
+    let end = Instant::now() + LIMIT;
+    loop {
+        let last = fs::read_to_string(path);
+        if last.as_deref().ok() == Some(expected) { return; }
+        assert!(Instant::now() < end, "等待完整標記 {path:?} 逾時；預期 {expected:?}，最後 {last:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn json(text: &str) -> String {
     pyjson::dumps(&PyValue::from(text), &pyjson::RPC_WIRE)
 }
@@ -75,7 +86,9 @@ impl Sandbox {
     }
 
     pub fn daemon(&self) -> Process {
-        Process::spawn(self, self.command(env!("CARGO_BIN_EXE_serialwrapd")), false)
+        let binary = std::env::var_os("SW_TEST_SERIALWRAPD")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_serialwrapd").into());
+        Process::spawn(self, self.command(binary), false)
     }
 
     pub fn fixture(&self, node: &str, mode: &str, private_console: bool) -> Process {
@@ -167,21 +180,28 @@ impl Drop for Process {
 
 /// 只修改新建的測試目錄。備份整份 DACL；正常結束與 panic 都先還原再清理。
 pub struct DenyWrite { path: PathBuf, backup: PathBuf, restored: bool }
-fn acl_command(command: &mut Command) -> ExitStatus {
+fn acl_command(command: &mut Command) -> std::io::Result<ExitStatus> {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = ChildGuard(command.spawn().expect("啟動測試 ACL 工具"));
-    let mut status = None;
-    wait("ACL 工具退出", || { status = child.0.try_wait().unwrap(); status.is_some() });
-    status.unwrap()
+    let mut child = ChildGuard(command.spawn()?);
+    let end = Instant::now() + LIMIT;
+    loop {
+        if let Some(status) = child.0.try_wait()? { return Ok(status); }
+        if Instant::now() >= end {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "ACL 工具退出逾時"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 impl DenyWrite {
     pub fn new(path: &Path) -> Self {
         let backup = path.parent().unwrap().join(format!("acl-{}.txt", SEQ.fetch_add(1, Ordering::Relaxed)));
-        let mut guard = Self { path: path.into(), backup, restored: false };
         let status = acl_command(Command::new("icacls.exe").current_dir(path.parent().unwrap())
-            .arg(path.file_name().unwrap()).arg("/save").arg(&guard.backup).arg("/q"));
+            .arg(path.file_name().unwrap()).arg("/save").arg(&backup).arg("/q")).expect("備份 ACL 工具完成");
         assert!(status.success(), "備份測試目錄 ACL 失敗：{status:?}");
-        let status = acl_command(Command::new("icacls.exe").arg(path).args(["/deny", "*S-1-1-0:(WD,AD,DC)", "/q"]));
+        // 備份成功後才啟用 guard；之後任何失敗皆可還原已知的 ACL。
+        let mut guard = Self { path: path.into(), backup, restored: false };
+        let status = acl_command(Command::new("icacls.exe").arg(path).args(["/deny", "*S-1-1-0:(WD,AD,DC)", "/q"]))
+            .expect("設定 ACL 工具完成");
         if !status.success() { guard.restore(); panic!("設定測試 ACL 失敗：{status:?}"); }
         let probe = path.join("acl-denied-probe");
         let err = fs::write(&probe, "拒絕寫入").expect_err("ACL 必須實際拒絕寫入（含管理員）");
@@ -189,31 +209,42 @@ impl DenyWrite {
         guard
     }
     pub fn restore(&mut self) {
-        if self.restored { return; }
-        let status = acl_command(Command::new("icacls.exe").arg(self.path.parent().unwrap())
-            .arg("/restore").arg(&self.backup).arg("/q"));
-        assert!(status.success(), "還原測試目錄 ACL 失敗：{status:?}");
-        self.restored = true;
+        self.try_restore().expect("還原測試目錄 ACL");
         fs::write(self.path.join("acl-restored-probe"), "已還原").expect("還原後可建立檔案");
         fs::remove_file(self.path.join("acl-restored-probe")).unwrap();
     }
+    fn try_restore(&mut self) -> std::io::Result<()> {
+        if self.restored { return Ok(()); }
+        let status = acl_command(Command::new("icacls.exe").arg(self.path.parent().unwrap())
+            .arg("/restore").arg(&self.backup).arg("/q"))?;
+        if !status.success() {
+            return Err(std::io::Error::other(format!("還原測試目錄 ACL 失敗：{status:?}")));
+        }
+        self.restored = true;
+        Ok(())
+    }
 }
 impl Drop for DenyWrite {
-    fn drop(&mut self) { self.restore(); }
+    fn drop(&mut self) {
+        // 正常路徑須明確 restore；unwind 路徑記錄錯誤，絕不二次 panic。
+        let result = self.try_restore();
+        if let Err(error) = &result { eprintln!("ACL 清理失敗：{error}"); }
+        if !std::thread::panicking() { result.expect("還原測試目錄 ACL"); }
+    }
 }
 
 /// 正式 update 啟動的繼任者；只認領本測試安裝目錄的 serialwrapd.exe。
 pub struct InstalledSuccessor {
     endpoint: String,
-    versions: PathBuf,
+    expected_image: PathBuf,
     process: Option<sw_pal::test_support::InstalledTestProcess>,
 }
 impl InstalledSuccessor {
     pub fn new(endpoint: String, install: &Path) -> Self {
-        Self { endpoint, versions: install.join("versions"), process: None }
+        Self { endpoint, expected_image: install.join("bin").join("serialwrapd.exe"), process: None }
     }
     pub fn acquire(&mut self, pid: u32) {
-        self.process = Some(sw_pal::test_support::InstalledTestProcess::open(pid, &self.versions)
+        self.process = Some(sw_pal::test_support::InstalledTestProcess::open(pid, &self.expected_image)
             .expect("繼任者映像必須位於本測試安裝目錄"));
     }
     pub fn stop(&self) {
@@ -229,7 +260,7 @@ impl Drop for InstalledSuccessor {
             if let Ok(instances) = sw_pal::native().procs.serialwrapd_instances() {
                 for instance in instances {
                     if instance.socket.as_deref() == Some(&self.endpoint) {
-                        if let Ok(process) = sw_pal::test_support::InstalledTestProcess::open(instance.pid, &self.versions) {
+                        if let Ok(process) = sw_pal::test_support::InstalledTestProcess::open(instance.pid, &self.expected_image) {
                             self.process = Some(process);
                             break;
                         }

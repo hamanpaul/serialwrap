@@ -1192,6 +1192,9 @@ type Hook = Arc<dyn Fn() + Send + Sync>;
 struct Hooks {
     before_release_commit: Option<Hook>,
     after_release_commit: Option<Hook>,
+    after_handoff_grant: Option<Hook>,
+    #[cfg(feature = "test-fakes")]
+    before_shutdown_freeze: Option<Hook>,
     #[cfg(feature = "test-fakes")]
     before_server_stop_accept: Option<Hook>,
     trace: Option<Box<dyn Fn(Stage) + Send + Sync>>,
@@ -1207,6 +1210,7 @@ struct Hooks {
 struct HookedHandler {
     inner: Arc<dyn RpcHandler>,
     hook: Arc<dyn Fn(&str) + Send + Sync>,
+    after_handoff_grant: Option<Hook>,
 }
 
 impl RpcHandler for HookedHandler {
@@ -1219,7 +1223,12 @@ impl RpcHandler for HookedHandler {
     }
     fn handoff_stop(&self, params: &sw_proto::pyjson::PyDict) -> Result<sw_proto::pyjson::PyDict, sw_proto::pycompat::PyErr> {
         (self.hook)("daemon.handoff_stop");
-        self.inner.handoff_stop(params)
+        let result = self.inner.handoff_stop(params)?;
+        // 授權完成、回應尚未寫出時取樣；避免把窗口內的副作用納入基準而漏驗。
+        if result.get("ok") == Some(&sw_proto::pyjson::PyValue::Bool(true)) {
+            if let Some(hook) = &self.after_handoff_grant { hook(); }
+        }
+        Ok(result)
     }
     fn request_stop_after(&self, delay: std::time::Duration) {
         self.inner.request_stop_after(delay);
@@ -1806,12 +1815,14 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
         stop_tx,
         stop_accept.clone(),
     ));
-    let handler: Arc<dyn RpcHandler> = match &hooks.rpc_call {
-        Some(hook) => Arc::new(HookedHandler {
+    let handler: Arc<dyn RpcHandler> = if hooks.rpc_call.is_some() || hooks.after_handoff_grant.is_some() {
+        Arc::new(HookedHandler {
             inner: service_handler,
-            hook: hook.clone(),
-        }),
-        None => service_handler,
+            hook: hooks.rpc_call.clone().unwrap_or_else(|| Arc::new(|_| {})),
+            after_handoff_grant: hooks.after_handoff_grant.clone(),
+        })
+    } else {
+        service_handler
     };
     let server = RpcServer::start_with_stop_accept(listener, handler, stop_accept);
     hooks.trace(Stage::Bound);
@@ -1822,6 +1833,10 @@ fn run_inner(argv: Vec<String>, p: Platform, hooks: &Hooks) -> i32 {
     // 只等第一次停止要求；之後的 SIGTERM／SIGINT 由 PAL 只記 log（P8 Task 12），`daemon.stop` 已無 listener 可達。
     p.signals.wait_stop(stop_rx);
     dlog!(Level::Info, "daemon_stopping");
+
+    // issue 269：測試同步交接背景刺激；必須在正式 shutdown freeze 之前，不能以仍可 ping 代替。
+    #[cfg(feature = "test-fakes")]
+    if let Some(hook) = &hooks.before_shutdown_freeze { hook(); }
 
     // P8 Task 12 停止序（arch §6.1 的 1～7）：任一步逾時或失敗都不跳過後續步驟，只累積到 `incomplete`。
     let mut incomplete: Vec<String> = Vec::new();
@@ -2167,6 +2182,8 @@ impl From<Stage> for TraceEvent {
 pub struct DaemonHooks {
     pub before_state_commit: Option<Box<dyn Fn() + Send + Sync>>,
     pub after_state_commit: Option<Box<dyn Fn() + Send + Sync>>,
+    pub after_handoff_grant: Option<Box<dyn Fn() + Send + Sync>>,
+    pub before_shutdown_freeze: Option<Box<dyn Fn() + Send + Sync>>,
     pub before_server_stop_accept: Option<Box<dyn Fn() + Send + Sync>>,
     pub trace: Option<Box<dyn Fn(TraceEvent) + Send + Sync>>,
     pub block_flash_endpoint_stop: bool,
@@ -2181,6 +2198,8 @@ pub fn run_with_hooks(argv: Vec<String>, platform: Platform, hooks: DaemonHooks)
     let DaemonHooks {
         before_state_commit,
         after_state_commit,
+        after_handoff_grant,
+        before_shutdown_freeze,
         before_server_stop_accept,
         trace,
         block_flash_endpoint_stop,
@@ -2194,6 +2213,8 @@ pub fn run_with_hooks(argv: Vec<String>, platform: Platform, hooks: DaemonHooks)
     let inner = Hooks {
         before_release_commit: before_state_commit.map(Arc::from),
         after_release_commit: after_state_commit.map(Arc::from),
+        after_handoff_grant: after_handoff_grant.map(Arc::from),
+        before_shutdown_freeze: before_shutdown_freeze.map(Arc::from),
         before_server_stop_accept: before_server_stop_accept.map(Arc::from),
         trace: trace.map(|t| -> Box<dyn Fn(Stage) + Send + Sync> { Box::new(move |s| t(TraceEvent::from(s))) }),
         rpc_call: rpc_call.map(Arc::from),
@@ -2913,6 +2934,7 @@ mod tests {
         let inner = Arc::new(InnerHandler { stop_after: AtomicUsize::new(0) });
         let hooked = HookedHandler {
             inner: inner.clone(),
+            after_handoff_grant: None,
             hook: {
                 let seen = Arc::clone(&seen_methods);
                 Arc::new(move |m| seen.lock().unwrap().push(m.to_string()))

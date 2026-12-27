@@ -9,6 +9,74 @@ use std::time::Duration;
 use sw_proto::pyjson::{self, PyValue};
 use win::*;
 
+// 私有 console host 與 sender 同時供正式入口及假 DUT 使用；host 不安裝 daemon handler。
+fn console_child() -> bool {
+    let Ok(mode) = std::env::var("SW_269_MODE") else { return false; };
+    if mode == "console-host" {
+        // 私有 console 的 host 只回收子行程；真正的 daemon 另以 NEW_PROCESS_GROUP 建立。
+        let root = std::path::PathBuf::from(std::env::var_os("SW_269_ROOT").unwrap());
+        let formal = std::env::var("SW_269_CHILD_MODE").as_deref() == Ok("formal");
+        let mut cmd = if formal {
+            std::process::Command::new(std::env::var_os("SW_TEST_SERIALWRAPD")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_serialwrapd").into()))
+        } else { std::process::Command::new(std::env::current_exe().unwrap()) };
+        if !formal {
+            cmd.args(["--exact", &std::env::var("SW_269_NODE").unwrap(), "--nocapture", "--test-threads=1"])
+                .env("SW_269_MODE", std::env::var("SW_269_CHILD_MODE").unwrap());
+        }
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+        let mut daemon = ChildGuard(sw_pal::test_support::spawn_console_process_group(cmd).unwrap());
+        fs::write(root.join("console-child-pid"), daemon.0.id().to_string()).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(180);
+        let code = loop {
+            if let Some(status) = daemon.0.try_wait().unwrap() { break status.code().unwrap_or(1); }
+            if root.join("host-stop").exists() || std::time::Instant::now() >= end {
+                daemon.0.kill().unwrap();
+                daemon.0.wait().unwrap();
+                break 1;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(daemon);
+        std::process::exit(code);
+    }
+    if mode == "sender" {
+        let pid = std::env::var("SW_269_PID").unwrap().parse().unwrap();
+        sw_pal::test_support::attach_test_console(pid).expect("sender 附加測試 console");
+        sw_pal::test_support::send_console_control_event(pid, sw_pal::test_support::ConsoleControlEvent::CtrlBreak).expect("定向 CTRL_BREAK");
+        return true;
+    }
+    false
+}
+
+fn send_break(env: &Sandbox, node: &str, pid: u32) {
+    let mut cmd = env.command(std::env::current_exe().unwrap());
+    cmd.args(["--exact", node, "--nocapture", "--test-threads=1"])
+        .env("SW_269_MODE", "sender").env("SW_269_PID", pid.to_string());
+    let mut sender = Process::spawn(env, cmd, false);
+    assert!(sender.exited().success(), "{}", sender.stderr());
+}
+
+#[cfg(windows)]
+#[test]
+fn formal_console_control_stops_and_releases_lock() {
+    if console_child() { return; }
+    let mut env = Sandbox::new();
+    // 正式執行檔用不匹配任何裝置的 allowlist 隔離；不使用 fixture 替代正式 main。
+    env.vars.insert("SERIALWRAP_TEST_DEVICE_ALLOWLIST".into(), "issue269-no-device".into());
+    let node = "formal_console_control_stops_and_releases_lock";
+    let mut daemon = env.fixture(node, "formal", true);
+    env.wait_call("正式入口已啟動", "health.ping", "{}", |v| v["ok"] == true);
+    let pid = fs::read_to_string(env.path("console-child-pid")).unwrap().parse().unwrap();
+    send_break(&env, node, pid);
+    assert_eq!(daemon.exited().code(), Some(0), "{}", daemon.stderr());
+    assert!(stream(&env.endpoint).is_err());
+    let mut successor = env.daemon();
+    env.wait_call("正式入口可重新取得鎖", "health.ping", "{}", |v| v["ok"] == true);
+    assert_eq!(env.call("daemon.stop", "{}")["ok"], true);
+    assert_eq!(successor.exited().code(), Some(0), "{}", successor.stderr());
+}
+
 #[cfg(windows)]
 #[test]
 fn endpoint_acl_write_failure_is_nonfatal() {
@@ -32,6 +100,23 @@ fn endpoint_acl_write_failure_is_nonfatal() {
     acl.restore();
 }
 
+#[cfg(windows)]
+#[test]
+fn acl_backup_failure_does_not_abort_cleanup() {
+    if std::env::var("SW_269_MODE").as_deref() == Ok("acl-backup-failure") {
+        let root = std::path::PathBuf::from(std::env::var_os("SW_269_ROOT").unwrap());
+        // 不存在的目錄使 /save 失敗；舊版會在 unwind 中再次 panic，整個子行程 abort。
+        let result = std::panic::catch_unwind(|| DenyWrite::new(&root.join("missing-directory")));
+        assert!(result.is_err(), "ACL 備份失敗必須回報錯誤");
+        fs::write(root.join("backup-failure-recovered"), b"recovered\n").unwrap();
+        return;
+    }
+    let env = Sandbox::new();
+    let mut child = env.fixture("acl_backup_failure_does_not_abort_cleanup", "acl-backup-failure", false);
+    assert_eq!(child.exited().code(), Some(0), "{}", child.stderr());
+    assert_eq!(fs::read(env.path("backup-failure-recovered")).unwrap(), b"recovered\n");
+}
+
 /// Windows 不掃 UART holders；權限不足不是此平台可到達的狀態（serial.rs WindowsUartExclusive）。
 #[cfg(windows)]
 #[test]
@@ -53,42 +138,15 @@ mod fake {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-    use support::{DaemonHooks, Fixture, in_process_platform_with_handles, run_with_hooks};
+    use support::{DaemonHooks, Fixture, TraceEvent, in_process_platform_with_handles, run_with_hooks};
 
     const RELEASE: &str = r#"{"selector":"COM0"}"#;
     const RECOVER: &str = r#"{"selector":"COM0","force":true}"#;
 
     /// 同一測試節點重入子行程；所有輸出交由 Process 的隔離檔收集。
     fn child() -> bool {
+        if console_child() { return true; }
         let Ok(mode) = std::env::var("SW_269_MODE") else { return false; };
-        if mode == "console-host" {
-            // 私有 console 的 host 只回收子行程；真正的 daemon 另以 NEW_PROCESS_GROUP 建立。
-            let root = std::path::PathBuf::from(std::env::var_os("SW_269_ROOT").unwrap());
-            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", &std::env::var("SW_269_NODE").unwrap(), "--nocapture", "--test-threads=1"])
-                .env("SW_269_MODE", std::env::var("SW_269_CHILD_MODE").unwrap())
-                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-            let mut daemon = ChildGuard(sw_pal::test_support::spawn_console_process_group(cmd).unwrap());
-            fs::write(root.join("console-child-pid"), daemon.0.id().to_string()).unwrap();
-            let end = std::time::Instant::now() + Duration::from_secs(180);
-            let code = loop {
-                if let Some(status) = daemon.0.try_wait().unwrap() { break status.code().unwrap_or(1); }
-                if root.join("host-stop").exists() || std::time::Instant::now() >= end {
-                    daemon.0.kill().unwrap();
-                    daemon.0.wait().unwrap();
-                    break 1;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
-            drop(daemon);
-            std::process::exit(code);
-        }
-        if mode == "sender" {
-            let pid = std::env::var("SW_269_PID").unwrap().parse().unwrap();
-            sw_pal::test_support::attach_test_console(pid).expect("sender 附加測試 console");
-            sw_pal::test_support::send_console_control_event(pid, sw_pal::test_support::ConsoleControlEvent::CtrlBreak).expect("定向 CTRL_BREAK");
-            return true;
-        }
         let vars: BTreeMap<String, String> = std::env::vars().collect();
         let root = PathBuf::from(std::env::var_os("SW_269_ROOT").unwrap());
         let fake_path = root.join("memory-uart").to_string_lossy().into_owned();
@@ -115,6 +173,11 @@ mod fake {
         p.signals.install().expect("先安裝控制事件 handler");
         let dev = handles.devices[0].clone();
         dev.on_tx_match("^echo issue269", Box::new(|_| b"root@t:/# ".to_vec()));
+        let foreground_root = root.clone();
+        dev.on_tx_match("^foreground-never-completes$", Box::new(move |_| {
+            fs::write(foreground_root.join("foreground-started"), b"").unwrap();
+            Vec::new()
+        }));
         // 明確的快照請求／完成事件，供父行程核對零 TX；不以 sleep 推論 worker 已收斂。
         let stop = Arc::new(AtomicBool::new(false));
         let monitor_stop = stop.clone();
@@ -128,7 +191,22 @@ mod fake {
             while !monitor_stop.load(Ordering::SeqCst) {
                 if !background_done && monitor_root.join("background-trigger").exists() {
                     let manager = manager_slot.lock().unwrap().clone().expect("manager 已建立");
-                    fs::write(monitor_root.join("background-opens"), monitor_dev.open_count().to_string()).unwrap();
+                    let client = console_client.as_ref().unwrap();
+                    let hub = manager.console_hub_for_test("COM0").expect("console hub 已建立");
+                    client.push_input(b"echo HANDOFF_WINDOW_MARK\n");
+                    wait("假 console 行已被 hub 消費", || client.input_pending() == 0);
+                    // 下一輪的命令交握保證前輪 read 的 pending 已送往 actor；也涵蓋分類前即被丟棄的輸入。
+                    let (sent, received) = crossbeam_channel::bounded(1);
+                    hub.cmd.try_send(sw_core::human_console::hub::HubCmd::TestRun(Box::new(move || {
+                        sent.send(()).unwrap();
+                    }))).expect("排入測試專用 hub 交握");
+                    received.recv_timeout(LIMIT).expect("hub 已結算輸入輪次");
+                    wait("hub pending 已送出", || hub.status.pending.load(Ordering::Acquire) == 0);
+                    eprintln!("交接背景同步：等待 actor effects");
+                    assert!(manager.wait_data_lane_barrier_for_test("COM0", LIMIT), "console 輸入 effects 已處理");
+                    eprintln!("交接背景同步：等待 human TX 結算");
+                    assert!(manager.wait_human_tx_lane_quiescent_for_test("COM0", LIMIT), "human TX 已結算");
+                    // console 在 active epoch 仍存在時先驗證；裝置移除後會走 no_active_epoch 丟棄輸入。
                     let source_guard = script.lock().unwrap();
                     let source = source_guard.as_ref().expect("裝置來源已建立");
                     source.set(Vec::new());
@@ -136,9 +214,9 @@ mod fake {
                     let snapshot = vec![("COM250".into(), background_device.clone())];
                     source.set(snapshot.clone());
                     manager.update_devices(&snapshot);
-                    let client = console_client.as_ref().unwrap();
-                    client.push_input(b"echo HANDOFF_WINDOW_MARK\n");
-                    wait("假 console 行已被 hub 消費", || client.input_pending() == 0);
+                    wait("裝置背景作業已結算", || manager.background_idle_for_test());
+                    fs::write(monitor_root.join("background-tx"), monitor_dev.tx_since(0)).unwrap();
+                    fs::write(monitor_root.join("background-opens"), monitor_dev.open_count().to_string()).unwrap();
                     fs::write(monitor_root.join("background-done"), b"").unwrap();
                     background_done = true;
                 }
@@ -170,15 +248,27 @@ mod fake {
         let double = mode == "double-control";
         let window_root = root.clone();
         let hooks_window = mode == "handoff-window";
+        let grant_root = root.clone();
+        let grant_dev = dev.clone();
         let hooks = DaemonHooks {
             on_manager: Some(Box::new(move |m| *manager_hook.lock().unwrap() = Some(m))),
-            // 延伸的是測試中的凍結窗口，停止序尚未開始；避免用 3 秒猜測背景事件已被消費。
-            before_server_stop_accept: hooks_window.then(|| Box::new(move || {
-                wait("背景事件驗證完成才開始停止序", || window_root.join("background-done").exists());
+            after_handoff_grant: hooks_window.then(|| Box::new(move || {
+                fs::write(grant_root.join("handoff-baseline-tx"), grant_dev.tx_since(0)).unwrap();
+                fs::write(grant_root.join("handoff-baseline-opens"), grant_dev.open_count().to_string()).unwrap();
+            }) as Box<dyn Fn() + Send + Sync>),
+            // 延伸 handoff 排空窗口；背景事件完成以前，不能進入 shutdown_freeze。
+            before_shutdown_freeze: hooks_window.then(|| Box::new(move || {
+                wait("背景事件驗證完成才進入 shutdown freeze", || window_root.join("background-verified").exists());
+                fs::write(window_root.join("window-verified"), b"").unwrap();
             }) as Box<dyn Fn() + Send + Sync>),
             before_state_commit: (mode == "before").then(|| commit_hook("before")),
             after_state_commit: (mode == "after").then(|| commit_hook("after")),
             trace: Some(Box::new(move |event| {
+                if let TraceEvent::SessionsDrained { flushed, .. } = &event {
+                    let records = PyValue::List(flushed.iter().map(|(id, code)|
+                        PyValue::List(vec![PyValue::from(id.as_str()), PyValue::from(code.as_str())])).collect());
+                    fs::write(trace_root.join("flushed"), pyjson::dumps(&records, &pyjson::RPC_WIRE)).unwrap();
+                }
                 if event.shutdown_step() == Some("server.stop_accept") {
                     fs::write(trace_root.join("stopping"), "第一個停止事件已收到").unwrap();
                     if double { wait("第二個控制事件送達後放行", || trace_root.join("go").exists()); }
@@ -349,8 +439,7 @@ mod fake {
         let mut d = start(&env, node, "plain");
         let before = fs::read(env.path("state/state.json")).unwrap();
         let release = release_async(&env);
-        wait("env 暫停點", || pause.join("arrived").exists());
-        assert_eq!(fs::read_to_string(pause.join("arrived")).unwrap(), format!("pid={}\n", d.child.id()));
+        wait_text(&pause.join("arrived"), &format!("pid={}\n", d.child.id()));
         assert_eq!(fs::read(env.path("state/state.json")).unwrap(), before);
         assert!(!release.is_finished());
         fs::write(pause.join("go"), b"").unwrap();
@@ -369,25 +458,37 @@ mod fake {
         stop(&env, &mut d);
     }
 
-    fn send_break(env: &Sandbox, node: &str, pid: u32) {
-        let mut cmd = env.command(std::env::current_exe().unwrap());
-        cmd.args(["--exact", node, "--nocapture", "--test-threads=1"])
-            .env("SW_269_MODE", "sender").env("SW_269_PID", pid.to_string());
-        let mut sender = Process::spawn(env, cmd, false);
-        assert!(sender.exited().success(), "{}", sender.stderr());
-    }
-
-    fn control_stop(node: &str, double: bool) {
+    fn control_stop(node: &str, double: bool, console: bool) {
         let env = Sandbox::new();
-        let mut d = env.fixture(node, if double { "double-control" } else { "plain" }, true);
+        let mut d = env.fixture(node, if double { "double-control" } else { "plain" }, console);
         env.ready();
-        send_break(&env, node, fs::read_to_string(env.path("console-child-pid")).unwrap().parse().unwrap());
+        // 一筆前景命令不回 prompt；明確等到 DUT 收到命令，再確認兩筆排隊命令仍 accepted。
+        let endpoint = env.endpoint.clone();
+        let foreground = std::thread::spawn(move || call(&endpoint, "command.submit",
+            r#"{"selector":"COM0","cmd":"foreground-never-completes","timeout_s":120}"#));
+        wait("前景命令已送到假 DUT", || env.path("foreground-started").exists());
+        let queued: Vec<String> = (0..2).map(|i| {
+            let r = env.call("command.submit", &format!("{{\"selector\":\"COM0\",\"cmd\":\"queued-{i}\"}}"));
+            assert_eq!(r["ok"], true, "{r:?}");
+            let id = r["cmd_id"].as_str().unwrap().to_string();
+            assert_eq!(env.call("command.get", &format!("{{\"cmd_id\":{}}}", json(&id)))["command"]["status"], "accepted");
+            id
+        }).collect();
+        if console {
+            send_break(&env, node, fs::read_to_string(env.path("console-child-pid")).unwrap().parse().unwrap());
+        } else { assert_eq!(env.call("daemon.stop", "{}")["ok"], true); }
         if double {
             wait("第一個控制事件已進停止序", || env.path("stopping").exists());
             send_break(&env, node, fs::read_to_string(env.path("console-child-pid")).unwrap().parse().unwrap());
             fs::write(env.path("go"), b"").unwrap();
         }
         assert_eq!(d.exited().code(), Some(0), "{}", d.stderr());
+        let _ = foreground.join().unwrap();
+        let flushed = pyjson::loads(&fs::read_to_string(env.path("flushed")).unwrap()).unwrap();
+        let PyValue::List(records) = flushed else { panic!("flushed 必須為清單"); };
+        for id in queued {
+            assert!(records.contains(&PyValue::List(vec![PyValue::from(id), PyValue::from("FLUSHED_BY_SHUTDOWN")])));
+        }
         assert!(!d.stderr().contains("shutdown incomplete"), "{}", d.stderr());
         assert!(env.path("wal-closed").exists());
         valid_wal(&env);
@@ -396,17 +497,23 @@ mod fake {
         stop(&env, &mut successor);
     }
 
+    #[test]
+    fn rpc_stop_flushes_nonempty_queue() {
+        if child() { return; }
+        control_stop("fake::rpc_stop_flushes_nonempty_queue", false, false);
+    }
+
     #[cfg(windows)]
     #[test]
     fn console_control_orderly_stop_flushes_and_releases_lock() {
         if child() { return; }
-        control_stop("fake::console_control_orderly_stop_flushes_and_releases_lock", false);
+        control_stop("fake::console_control_orderly_stop_flushes_and_releases_lock", false, true);
     }
     #[cfg(windows)]
     #[test]
     fn second_console_control_keeps_orderly_stop() {
         if child() { return; }
-        control_stop("fake::second_console_control_keeps_orderly_stop", true);
+        control_stop("fake::second_console_control_keeps_orderly_stop", true, true);
     }
 
     #[test]
@@ -445,11 +552,13 @@ mod fake {
         wait("recover 已送 Ctrl-C，回應尚未放行", || env.path("recovering").exists());
         sw_pal::test_support::reset_tcp_stream(recovering).expect("原 recover client 斷線");
         let endpoint = env.endpoint.clone();
+        let stopped = std::time::Instant::now();
         let stopping = std::thread::spawn(move || call(&endpoint, "daemon.stop", "{}"));
         wait("第二連線停止已進入停止序", || env.path("stopping").exists());
         fs::write(env.path("recover-reply"), b"").unwrap();
         assert_eq!(stopping.join().unwrap()["ok"], true);
         assert_eq!(d.exited().code(), Some(0), "{}", d.stderr());
+        assert!(stopped.elapsed() <= Duration::from_secs(25), "stop 到退出須在 25 秒內：{:?}", stopped.elapsed());
         assert!(!d.stderr().contains("shutdown incomplete"), "{}", d.stderr());
         assert!(stream(&env.endpoint).is_err());
         valid_wal(&env);
@@ -465,15 +574,19 @@ mod fake {
         let replied = std::time::Instant::now();
         assert_eq!(granted["ok"], true, "{granted:?}");
         assert_eq!(granted["stopping"], true);
-        let before = snapshot(&env);
+        let before = fs::read(env.path("handoff-baseline-tx")).unwrap();
         assert_eq!(env.call("health.ping", "{}")["ok"], true, "排空窗口仍接受唯讀 RPC");
         fs::write(env.path("background-trigger"), b"").unwrap();
         wait("裝置移除、接回與 console 行均已觸發", || env.path("background-done").exists());
+        assert_eq!(fs::read(env.path("background-tx")).unwrap(), before, "shutdown freeze 前背景刺激零 TX");
+        assert_eq!(fs::read(env.path("background-opens")).unwrap(), fs::read(env.path("handoff-baseline-opens")).unwrap(), "shutdown freeze 前不重開裝置");
+        fs::write(env.path("background-verified"), b"").unwrap();
         assert_eq!(d.exited().code(), Some(0), "{}", d.stderr());
+        assert!(env.path("window-verified").exists(), "所有刺激必須完成於 shutdown freeze 前");
         // 對照 Python 的 3 秒排空窗口；只量測事件間隔，不靠固定 sleep 猜測背景作業完成。
         assert!(replied.elapsed() + Duration::from_millis(500) >= Duration::from_secs(3), "窗口結束前不得退出");
         assert_eq!(fs::read(env.path("final-tx")).unwrap(), before, "交接回覆後，背景重探與 console 行均零 TX");
-        assert_eq!(fs::read(env.path("opens")).unwrap(), fs::read(env.path("background-opens")).unwrap(), "凍結後不重開裝置");
+        assert_eq!(fs::read(env.path("opens")).unwrap(), fs::read(env.path("handoff-baseline-opens")).unwrap(), "交接回覆邊界起不重開裝置");
         assert!(!d.stderr().contains("shutdown incomplete"), "{}", d.stderr());
         assert!(env.path("wal-closed").exists());
         assert!(stream(&env.endpoint).is_err());
