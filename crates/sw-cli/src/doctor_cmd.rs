@@ -897,6 +897,7 @@ fn daemon_runtime(ctx: &CliCtx, state: &ManifestState) -> Result<String, String>
 }
 
 /// `-I -B -c <code>` 的執行結果；區分「有執行但 rc≠0」、「無法執行或逾時」（對應 07 §7.3 不同的 detail）。
+#[derive(Clone)]
 enum RuntimeRun {
     /// rc 0：stdout 去尾端空白。
     Output(String),
@@ -908,6 +909,10 @@ enum RuntimeRun {
 
 /// 以 daemon runtime 執行 `-I -B -c <code>`（5 s），避免診斷時在 bundle 留下 pyc。
 fn run_runtime(ctx: &CliCtx, runtime: &str, code: &str) -> RuntimeRun {
+    run_probe(ctx.p.env.as_ref(), runtime, code, RUNTIME_TIMEOUT)
+}
+
+fn run_probe(env: &dyn sw_pal::SysEnv, runtime: &str, code: &str, timeout: Duration) -> RuntimeRun {
     let argv = vec![
         runtime.to_string(),
         "-I".to_string(),
@@ -915,7 +920,7 @@ fn run_runtime(ctx: &CliCtx, runtime: &str, code: &str) -> RuntimeRun {
         "-c".to_string(),
         code.to_string(),
     ];
-    match ctx.p.env.run(&argv, Some(RUNTIME_TIMEOUT)) {
+    match env.run(&argv, Some(timeout)) {
         Ok(out) if out.rc == 0 => RuntimeRun::Output(py_strip(&out.stdout).to_string()),
         // 逾時：POSIX／Windows 的 run 慣例為 rc -1 且 stderr 為 TIMEOUT。
         Ok(out) if out.rc == -1 && out.stderr == sw_pal::RUN_TIMEOUT_STDERR => {
@@ -927,12 +932,8 @@ fn run_runtime(ctx: &CliCtx, runtime: &str, code: &str) -> RuntimeRun {
 }
 
 /// `python`：daemon runtime 的 Python 版本（`>= 3.10`）。
-fn check_python(ctx: &CliCtx, state: &ManifestState) -> Check {
-    let runtime = match daemon_runtime(ctx, state) {
-        Ok(runtime) => runtime,
-        Err(reason) => return unlocatable("python", &reason),
-    };
-    match run_runtime(ctx, &runtime, PY_VERSION_CODE) {
+fn python_result(result: RuntimeRun) -> Check {
+    match result {
         RuntimeRun::Output(version) => {
             let ok = version_at_least(&version, PY_MIN);
             Check {
@@ -989,7 +990,11 @@ fn check_module(
         Ok(runtime) => runtime,
         Err(reason) => return unlocatable(name, &reason),
     };
-    match run_runtime(ctx, &runtime, code) {
+    module_result(name, run_runtime(ctx, &runtime, code), fix_hint)
+}
+
+fn module_result(name: &'static str, result: RuntimeRun, fix_hint: &str) -> Check {
+    match result {
         RuntimeRun::Output(detail) => Check {
             check: name,
             ok: true,
@@ -1008,6 +1013,42 @@ fn check_module(
         },
         RuntimeRun::Unrunnable(reason) => unrunnable(name, &reason),
     }
+}
+
+/// YD1：每項回傳自己的 rc／stdout／stderr；查版本失敗仍執行匯入。
+pub const RUNTIME_PROBE_CODE: &str = include_str!("doctor_probe.py");
+
+fn decode_probe(value: &PyValue) -> Option<RuntimeRun> {
+    let PyValue::List(parts) = value else { return None; };
+    let [PyValue::Int(PyInt::Small(rc)), PyValue::Str(out), PyValue::Str(err)] = parts.as_slice() else { return None; };
+    let rc = i32::try_from(*rc).ok()?;
+    Some(if rc == 0 { RuntimeRun::Output(py_strip(out).to_string()) }
+        else if rc == -1 && err == sw_pal::RUN_TIMEOUT_STDERR { RuntimeRun::Unrunnable(REASON_TIMEOUT.to_string()) }
+        else { RuntimeRun::NonZero(rc) })
+}
+
+fn runtime_results(env: &dyn sw_pal::SysEnv, runtime: Result<String, String>) -> [Check; 2] {
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(reason) => return [unlocatable("python", &reason), unlocatable("pyyaml", &reason)],
+    };
+    let argv = vec![runtime, "-I".into(), "-B".into(), "-c".into(), RUNTIME_PROBE_CODE.into()];
+    // 合併擷取保留逾時前已 flush 的快照；未完成的項目仍用原來五秒逾時結果。
+    let (text, fallback) = match env.run_merged(&argv, Some(RUNTIME_TIMEOUT)) {
+        Ok(out) if out.rc == 0 => (out.stdout, RuntimeRun::Unrunnable("invalid runtime probe output".into())),
+        Ok(out) if out.rc == -1 && out.stderr == sw_pal::RUN_TIMEOUT_STDERR =>
+            (out.stdout, RuntimeRun::Unrunnable(REASON_TIMEOUT.into())),
+        Ok(out) => (String::new(), RuntimeRun::NonZero(out.rc)),
+        Err(error) => (String::new(), RuntimeRun::Unrunnable(error.py_message)),
+    };
+    let pair = text.lines().rev().find_map(|line| {
+        let PyValue::List(rows) = sw_proto::pyjson::loads(line).ok()? else { return None; };
+        let [python, yaml] = rows.as_slice() else { return None; };
+        Some([decode_probe(python).unwrap_or_else(|| fallback.clone()),
+              decode_probe(yaml).unwrap_or_else(|| fallback.clone())])
+    }).unwrap_or_else(|| [fallback.clone(), fallback]);
+    let [python, yaml] = pair;
+    [python_result(python), module_result("pyyaml", yaml, FIX_PYYAML)]
 }
 
 /// 解析 `"主.次.修"`（或以點分隔的前綴）是否 ≥ `min`。
@@ -2261,86 +2302,68 @@ fn check_console_ports(ctx: &mut CliCtx) -> Option<Check> {
 pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
     let windows = ctx.p.caps.path_flavor == PalPathFlavor::Windows;
     let state = manifest_state(ctx);
-    // D2 (a)／BC-29：退役 manifest 下 python／pyyaml 不執行 runtime 查詢，名稱與順序不變。
     let retired = python_daemon_retired(&state);
-    let python = if retired {
-        retired_runtime_check("python")
-    } else {
-        check_python(ctx, &state)
-    };
-    let pyyaml = if retired {
-        retired_runtime_check("pyyaml")
-    } else {
-        check_module(ctx, &state, "pyyaml", PYYAML_CODE, FIX_PYYAML)
-    };
-    let mut checks = if windows {
-        let mut windows_checks = vec![python, pyyaml];
-        if !stage2_rust_daemon(&state) {
-            windows_checks.push(check_module(
-                ctx,
-                &state,
-                "pyserial",
-                PYSERIAL_CODE,
-                FIX_PYSERIAL,
-            ));
+    let env = ctx.p.env.as_ref();
+    let runtime = if retired { None } else { Some(daemon_runtime(ctx, &state)) };
+    std::thread::scope(|scope| {
+        // 只把互不相依的 runtime 探測交給 worker；其餘檢查仍依固定清單收集。
+        let worker = runtime.map(|runtime| scope.spawn(move || runtime_results(env, runtime)));
+        let mut checks = Vec::new();
+        if windows && !stage2_rust_daemon(&state) {
+            checks.push(guard_check("pyserial", &mut || check_module(ctx, &state, "pyserial", PYSERIAL_CODE, FIX_PYSERIAL)));
         }
-        windows_checks.extend([
-            check_serialwrap_on_path(ctx, true),
-            check_serialwrapd_on_path(ctx, true),
-            check_other_installs(ctx),
-            check_supervision_mode(ctx),
-            check_daemon_endpoint(ctx),
-            check_daemon_code_current(ctx, &state),
-            check_wal_dir(ctx),
-            check_wal_writable(ctx),
-            check_profile_bootloader_prompts(ctx),
-            check_profile_template_fields(ctx),
-            check_devices_windows(ctx),
-        ]);
-        windows_checks
-    } else {
-        vec![
-            python,
-            pyyaml,
-            check_serialwrap_on_path(ctx, false),
-            check_serialwrapd_on_path(ctx, false),
-            check_other_installs(ctx),
-            check_dialout(ctx),
-            check_on_path(
-                ctx,
-                "serialwrap-minicom",
-                "serialwrap_minicom_on_path",
-                FIX_MINICOM_WRAPPER,
-            ),
-            check_on_path(ctx, "jq", "jq_on_path", FIX_JQ),
-            check_on_path(ctx, "minicom", "minicom_on_path", FIX_MINICOM),
-            check_systemd(ctx),
-            check_supervision_mode(ctx),
-            check_single_daemon(ctx),
-            check_endpoint_reachable(ctx),
-            check_daemon_code_current(ctx, &state),
-            check_wal_dir(ctx),
-            check_wal_writable(ctx),
-            check_profile_bootloader_prompts(ctx),
-            check_profile_template_fields(ctx),
-            check_devices_linux(ctx),
-            check_wsl_systemd(ctx),
-        ]
-    };
-    if let Some(check) = check_console_ports(ctx) { checks.push(check); }
-    if let Some(pairing) = check_version_pairing(ctx, &state) {
-        checks.push(pairing);
-    }
-    let advisory = if windows {
-        DOCTOR_ADVISORY_CHECKS_WIN
-    } else {
-        DOCTOR_ADVISORY_CHECKS
-    };
-    for check in &mut checks {
-        check.advisory = advisory.contains(&check.check)
-            || (retired && RETIRED_RUNTIME_CHECKS.contains(&check.check));
-    }
-    checks
+        for &(name, platforms, action) in DOCTOR_CHECKS {
+            if platforms & (if windows { 2 } else { 1 }) != 0 {
+                checks.push(guard_check(name, &mut || action(ctx, &state)));
+            }
+        }
+        if let Some(check) = guard_optional("console_ports", &mut || check_console_ports(ctx)) { checks.push(check); }
+        if let Some(check) = guard_optional("version_pairing", &mut || check_version_pairing(ctx, &state)) { checks.push(check); }
+        let runtime = worker.map(|worker| worker.join().unwrap_or_else(|_| [
+            unrunnable("python", "runtime probe panicked"), unrunnable("pyyaml", "runtime probe panicked")
+        ])).unwrap_or_else(|| [retired_runtime_check("python"), retired_runtime_check("pyyaml")]);
+        checks.splice(0..0, runtime);
+        let advisory = if windows { DOCTOR_ADVISORY_CHECKS_WIN } else { DOCTOR_ADVISORY_CHECKS };
+        for check in &mut checks {
+            check.advisory = advisory.contains(&check.check)
+                || (retired && RETIRED_RUNTIME_CHECKS.contains(&check.check));
+        }
+        checks
+    })
+}
+
+type DoctorAction = fn(&mut CliCtx, &ManifestState) -> Check;
+// 平台位元 1＝POSIX、2＝Windows；順序逐項沿用既有清單，完成先後不參與排序。
+const DOCTOR_CHECKS: &[(&str, u8, DoctorAction)] = &[
+    ("serialwrap_on_path", 3, |c, _| check_serialwrap_on_path(c, c.p.caps.path_flavor == PalPathFlavor::Windows)),
+    ("serialwrapd_on_path", 3, |c, _| check_serialwrapd_on_path(c, c.p.caps.path_flavor == PalPathFlavor::Windows)),
+    ("other_serialwrap_installs", 3, |c, _| check_other_installs(c)),
+    ("dialout", 1, |c, _| check_dialout(c)),
+    ("serialwrap_minicom_on_path", 1, |c, _| check_on_path(c, "serialwrap-minicom", "serialwrap_minicom_on_path", FIX_MINICOM_WRAPPER)),
+    ("jq_on_path", 1, |c, _| check_on_path(c, "jq", "jq_on_path", FIX_JQ)),
+    ("minicom_on_path", 1, |c, _| check_on_path(c, "minicom", "minicom_on_path", FIX_MINICOM)),
+    ("systemd", 1, |c, _| check_systemd(c)),
+    ("supervision_mode", 3, |c, _| check_supervision_mode(c)),
+    ("single_daemon", 1, |c, _| check_single_daemon(c)),
+    ("endpoint_reachable", 1, |c, _| check_endpoint_reachable(c)),
+    ("daemon_endpoint", 2, |c, _| check_daemon_endpoint(c)),
+    ("daemon_code_current", 3, |c, s| check_daemon_code_current(c, s)),
+    ("wal_dir", 3, |c, _| check_wal_dir(c)),
+    ("wal_writable", 3, |c, _| check_wal_writable(c)),
+    ("profile_bootloader_prompts", 3, |c, _| check_profile_bootloader_prompts(c)),
+    ("profile_template_fields", 3, |c, _| check_profile_template_fields(c)),
+    ("devices", 1, |c, _| check_devices_linux(c)),
+    ("devices", 2, |c, _| check_devices_windows(c)),
+    ("wsl_systemd", 1, |c, _| check_wsl_systemd(c)),
+];
+
+fn guard_optional(name: &'static str, action: &mut dyn FnMut() -> Option<Check>) -> Option<Check> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(action))
+        .unwrap_or_else(|_| Some(unrunnable(name, "check panicked")))
+}
+
+fn guard_check(name: &'static str, action: &mut dyn FnMut() -> Check) -> Check {
+    guard_optional(name, &mut || Some(action())).expect("單項檢查必定有結果")
 }
 
 /// `serialwrap doctor`：印出 `{"checks":[…],"ok":overall}`；exit 恆為 0。

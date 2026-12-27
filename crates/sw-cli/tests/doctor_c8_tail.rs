@@ -14,6 +14,8 @@ struct ProbeEnv {
     entered: Option<mpsc::Sender<()>>,
     completed: Option<mpsc::Sender<()>>,
     release: Option<Arc<Barrier>>,
+    panic_at: Option<&'static str>,
+    reply: Option<(i32, String, String)>,
 }
 impl SysEnv for ProbeEnv {
     fn var(&self, k: &str) -> Option<String> { self.inner.var(k) }
@@ -37,12 +39,19 @@ impl SysEnv for ProbeEnv {
     fn which(&self, name: &str) -> Option<PathBuf> {
         let result = self.inner.which(name);
         if name == "minicom" {
+            assert_ne!(self.panic_at, Some("minicom"), "注入檢查恐慌");
             if let Some(done) = &self.completed { let _ = done.send(()); }
         }
         result
     }
+    fn run_merged(&self, argv: &[String], timeout: Option<Duration>) -> PalResult<CmdOutput> { self.run(argv, timeout) }
     fn run(&self, argv: &[String], timeout: Option<Duration>) -> PalResult<CmdOutput> {
         if argv.iter().any(|s| s == "-I") {
+            assert_ne!(self.panic_at, Some("runtime"), "注入 runtime 恐慌");
+            if let Some((rc, stdout, stderr)) = &self.reply {
+                assert_eq!(timeout, Some(Duration::from_secs(5)));
+                return Ok(CmdOutput { rc: *rc, stdout: stdout.clone(), stderr: stderr.clone() });
+            }
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             if n == 0 {
                 if let Some(entered) = &self.entered { entered.send(()).unwrap(); }
@@ -68,7 +77,7 @@ fn yd1_python_and_yaml_use_one_execution_with_identical_output() {
     let expected = t.run(&["doctor"]);
     let calls = Arc::new(AtomicUsize::new(0));
     let mut p = t.platform();
-    p.env = Arc::new(ProbeEnv { inner: p.env.clone(), calls: calls.clone(), entered: None, completed: None, release: None });
+    p.env = Arc::new(ProbeEnv { inner: p.env.clone(), calls: calls.clone(), entered: None, completed: None, release: None, panic_at: None, reply: None });
     let actual = run(&p);
     assert_eq!(actual.0, expected.0);
     assert_eq!(actual.1, expected.1.as_bytes(), "YD1：完整輸出必須相同");
@@ -91,10 +100,64 @@ fn yd2_blocked_runtime_allows_other_checks_and_keeps_output_order() {
     });
     let mut p = t.platform();
     p.env = Arc::new(ProbeEnv { inner: p.env.clone(), calls: Arc::new(AtomicUsize::new(0)),
-        entered: Some(entered_tx), completed: Some(done_tx), release: Some(release) });
+        entered: Some(entered_tx), completed: Some(done_tx), release: Some(release), panic_at: None, reply: None });
     let actual = run(&p);
     assert!(observer.join().unwrap(), "YD2：runtime 屏障未釋放前，其他獨立檢查必須完成");
     assert_eq!(actual.0, expected.0);
     assert_eq!(actual.1, expected.1.as_bytes(), "YD2：順序與內容不得隨完成先後改變");
     assert_eq!(actual.2, expected.2.as_bytes());
+}
+
+#[test]
+fn yd2_panics_do_not_discard_other_results() {
+    for name in ["runtime", "minicom"] {
+        let t = TestEnv::posix().with_doctor_bundle("3.12.7");
+        let expected: sw_proto::pyjson::PyValue = json(&t.run(&["doctor"]).1);
+        let mut p = t.platform();
+        p.env = Arc::new(ProbeEnv { inner: p.env.clone(), calls: Arc::new(AtomicUsize::new(0)),
+            entered: None, completed: None, release: None, panic_at: Some(name), reply: None });
+        let actual = run(&p);
+        assert_eq!(actual.0, 0);
+        let actual: sw_proto::pyjson::PyValue = json(std::str::from_utf8(&actual.1).unwrap());
+        let expected = expected["checks"].as_array().unwrap();
+        let actual = actual["checks"].as_array().unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (old, new) in expected.iter().zip(actual) {
+            assert_eq!(old["check"], new["check"]);
+            let changed = if name == "runtime" { matches!(new["check"].as_str(), Some("python" | "pyyaml")) }
+                else { new["check"] == "minicom_on_path" };
+            if changed { assert_eq!(new["ok"], false); }
+            else { assert_eq!(old, new); }
+        }
+    }
+}
+
+#[test]
+fn yd1_failure_table_preserves_ok_detail_and_fix() {
+    let reinstall = "重新安裝發佈組合（serialwrap setup）";
+    let cases = [
+        (0, r#"[[0,"3.9.0\n",""],[0,"6.0.1\n",""]]"#, "", false, "3.9.0", "需 Python ≥ 3.10", true, "6.0.1", ""),
+        (0, r#"[[2,"","boom"],[0,"6.0.1\n",""]]"#, "", false, "無法執行 daemon Python runtime（rc=2）", reinstall, true, "6.0.1", ""),
+        (0, r#"[[0,"3.12.7\n",""],[1,"",""]]"#, "", true, "3.12.7", "", false, "未安裝", "安裝 PyYAML（pipx 安裝會自動帶入）"),
+        (2, "", "", false, "無法執行 daemon Python runtime（rc=2）", reinstall, false, "未安裝", "安裝 PyYAML（pipx 安裝會自動帶入）"),
+        (-1, r#"[[0,"3.12.7\n",""],null]"#, "TIMEOUT", true, "3.12.7", "", false, "無法執行 daemon Python runtime（逾時（5 s））", reinstall),
+        (-1, r#"[null,[0,"6.0.1\n",""]]"#, "TIMEOUT", false, "無法執行 daemon Python runtime（逾時（5 s））", reinstall, true, "6.0.1", ""),
+        (-1, "", "TIMEOUT", false, "無法執行 daemon Python runtime（逾時（5 s））", reinstall, false, "無法執行 daemon Python runtime（逾時（5 s））", reinstall),
+    ];
+    for (rc, stdout, stderr, py_ok, py_detail, py_fix, yaml_ok, yaml_detail, yaml_fix) in cases {
+        let t = TestEnv::posix().with_doctor_bundle("3.12.7");
+        let mut p = t.platform();
+        p.env = Arc::new(ProbeEnv { inner: p.env.clone(), calls: Arc::new(AtomicUsize::new(0)),
+            entered: None, completed: None, release: None, panic_at: None,
+            reply: Some((rc, stdout.into(), stderr.into())) });
+        let actual = run(&p);
+        assert_eq!(actual.0, 0);
+        let actual: sw_proto::pyjson::PyValue = json(std::str::from_utf8(&actual.1).unwrap());
+        for (index, ok, detail, fix) in [(0, py_ok, py_detail, py_fix), (1, yaml_ok, yaml_detail, yaml_fix)] {
+            let check = &actual["checks"][index];
+            assert_eq!(check["ok"], ok);
+            assert_eq!(check["detail"], detail);
+            assert_eq!(check["fix"], fix);
+        }
+    }
 }

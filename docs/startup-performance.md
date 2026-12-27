@@ -74,3 +74,39 @@ C8 收尾的 `health.status` 保留一次 console 持有者全掃描與一次 da
 相同 bundle 流程的 strip 後大小，CLI 為 3,804,368 → 3,804,040 bytes，daemon
 為 6,510,920 → 6,510,672 bytes。批次掃描使用 visitor 讓健康請求直接收集
 各裝置最大 pid，避免建立逐裝置集合及保留多餘的動態掃描入口。
+
+
+## 第 2 階段 doctor 的合併探測（YD1、YD2）
+
+0.5.3 的量測安裝包使用 `--stage 2`；此階段 manifest 仍含
+`components.daemon.runtime`。第 3 階段安裝包不適用這三項管理命令的比較。
+`doctor` 以同一次 `-I -B -c` 執行取得 Python 與 PyYAML 的結果，版本查詢與
+匯入各自保留退出碼及 stdout。完成一項就 flush 一份 JSON 快照；父行程仍以
+原有五秒期限執行，逾時保留已完成的快照，未完成項目才回報逾時。
+版本查詢失敗仍執行匯入。其餘檢查與 runtime 探測同時進行，清單依既有順序
+收集；單項恐慌只使該項失敗，已完成與後續的檢查仍回傳。
+
+以下對照表的三元組為 `(ok, detail, fix)`；`R` 逐位元組代表
+`重新安裝發佈組合（serialwrap setup）`，`Y` 代表
+`安裝 PyYAML（pipx 安裝會自動帶入）`。`v`、`y`、`reason` 均為原有資料，
+不添加或刪除內容；成功 stdout 仍沿用原有 `py_strip`。表格每列的新舊結果相同。
+
+| 情況 | python | pyyaml |
+|---|---|---|
+| 正常 | `(true, v, "")` | `(true, y, "")` |
+| Python 低於 3.10／版本字串無效 | `(false, v, "需 Python ≥ 3.10")` | `(true, y, "")` |
+| 版本查詢 rc 非零 | `(false, "無法執行 daemon Python runtime（rc=N）", R)` | `(true, y, "")` |
+| 匯入 rc 非零 | `(true, v, "")` | `(false, "未安裝", Y)` |
+| 直譯器啟動後立即非零退出 | `(false, "無法執行 daemon Python runtime（rc=N）", R)` | `(false, "未安裝", Y)` |
+| spawn 失敗 | `(false, "無法執行 daemon Python runtime（reason）", R)` | `(false, "無法執行 daemon Python runtime（reason）", R)` |
+| 版本查詢逾時 | `(false, "無法執行 daemon Python runtime（逾時（5 s））", R)` | `(true, y, "")` |
+| 匯入逾時 | `(true, v, "")` | `(false, "無法執行 daemon Python runtime（逾時（5 s））", R)` |
+| 直譯器啟動卡住／兩項均逾時 | `(false, "無法執行 daemon Python runtime（逾時（5 s））", R)` | `(false, "無法執行 daemon Python runtime（逾時（5 s））", R)` |
+| runtime 不可定位（manifest 缺少／無效、檔案不存在等） | `(false, "無法定位 daemon Python runtime（reason）", R)` | `(false, "無法定位 daemon Python runtime（reason）", R)` |
+| Python daemon 已退役 | `(true, "python daemon retired", "")` | `(true, "python daemon retired", "")` |
+
+`doctor_c8_tail.rs` 鎖定單次執行、完整輸出、屏障期間其他檢查完成、固定順序、
+恐慌隔離及逐種失敗的三元組；`mgmt_doctor.rs` 保留既有輸出與五秒期限斷言。
+`tests/test_rust_doctor_probe.py` 直接執行原有兩段 Python 與合併腳本，對照
+版本異常、匯入失敗、缺少版本屬性、非字串／空白版本及單項卡住的結果。
+本項未修改安裝驗證、行程身分、fsync、journal 或復原流程。
