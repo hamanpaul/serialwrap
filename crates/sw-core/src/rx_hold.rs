@@ -20,7 +20,7 @@ use sw_proto::pycompat::{clean_text, decode_utf8_replace_cow};
 
 use crate::Mono;
 use crate::human_console::hub::HubTap;
-use crate::mailbox::{DataEvent, DataSender};
+use crate::mailbox::{DataEvent, DataSender, RxSegment};
 use crate::quiet_gate::QuietState;
 use crate::template_patterns::TemplatePatterns;
 use crate::tx_writer::EvidenceGap;
@@ -33,6 +33,9 @@ pub const RX_HOLD_WINDOW_NS: Mono = 16_000_000;
 pub const RX_HOLD_CHUNK_MAX: usize = 256;
 /// 保留內容達到此長度即發布。
 pub const RX_HOLD_BYTES_MAX: usize = 1024;
+
+/// 115200 時一個窗口內常見的段數；只影響預留容量。
+const RX_HOLD_SEGMENTS: usize = 8;
 
 /// 保留的資料發布時要用到的依賴；reader 啟動時裝上、結束時取下。
 pub(crate) struct HoldSink {
@@ -58,11 +61,30 @@ struct Permit {
 
 struct Held {
     bytes: Vec<u8>,
-    /// 最後一段的到達時間。
-    last_at: Mono,
-    rx_seq: u64,
+    /// 每次讀取各一筆，與逐段發布時的事件一一對應；`wal_seq` 於發布時填入。
+    segments: Vec<RxSegment>,
+    /// 各段的視窗發布在途登記，順序同 `segments`。
+    publications: Vec<Option<RawPublicationToken>>,
+    /// 開機判定的尾段，含已保留的各段。許可可能在沒有收回的情況下重發，所以不放在許可內。
+    tail: String,
     deadline: Mono,
-    publication: Option<RawPublicationToken>,
+}
+
+impl Held {
+    fn push(&mut self, arrival: &mut Arrival<'_>) {
+        self.bytes.extend_from_slice(arrival.raw);
+        self.segments.push(RxSegment {
+            end: self.bytes.len(),
+            rx_seq: arrival.rx_seq,
+            received_at: arrival.at,
+            wal_seq: 0,
+        });
+        self.publications.push(arrival.publication.take());
+    }
+
+    fn rx_seq(&self) -> u64 {
+        self.segments.last().map_or(0, |segment| segment.rx_seq)
+    }
 }
 
 #[derive(Default)]
@@ -129,20 +151,21 @@ impl HoldState {
             && !sink.observers.iter().any(|o| o.needs_immediate_rx(&sink.com))
     }
 
-    /// 保留到目前為止的內容若現在發布，actor 是否會改變開機靜默判定。
-    fn changes_boot_state(&self) -> bool {
-        let (Some(permit), Some(held)) = (&self.permit, &self.held) else {
+    /// 剛保留的這一段交給 actor 時是否會改變開機靜默判定。與 actor 相同，逐段解碼與清理後接在尾段之後判斷；整份重清會讓
+    /// 後一段開頭的退格刪掉前一段的字元。
+    fn changes_boot_state(&mut self, raw: &[u8]) -> bool {
+        let (Some(permit), Some(held)) = (&self.permit, &mut self.held) else {
             return false;
         };
-        let chunk = clean_text(&decode_utf8_replace_cow(&held.bytes));
-        !chunk.is_empty() && permit.quiet.would_transition(&chunk, &permit.patterns)
+        let chunk = clean_text(&decode_utf8_replace_cow(raw));
+        permit.quiet.would_transition(&mut held.tail, &chunk, &permit.patterns)
     }
 
     /// 發布保留的內容；回傳要交給 actor 的事件。
     fn publish(&mut self, rx: &RxShared) -> Option<DataEvent> {
         let mut held = self.held.take()?;
         let sink = self.sink.clone()?;
-        self.published_seq = held.rx_seq;
+        self.published_seq = held.rx_seq();
         let result = catch_unwind(AssertUnwindSafe(|| {
             let entry = append_rx_wal(&sink.wal, &sink.com, &held.bytes);
             if entry.loss_flag {
@@ -153,34 +176,38 @@ impl HoldState {
                     .unwrap_or_else(|| "RX WAL append failed".to_string());
                 self.gap(held.bytes.len(), message);
             }
-            for obs in &sink.observers {
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    obs.on_held_rx(&sink.com, &held.bytes, entry.seq)
-                }));
+            let mut start = 0;
+            for (segment, publication) in held.segments.iter_mut().zip(&mut held.publications) {
+                let data = &held.bytes[start..segment.end];
+                start = segment.end;
+                segment.wal_seq = entry.seq;
+                for obs in &sink.observers {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        obs.on_held_rx(&sink.com, data, entry.seq)
+                    }));
+                }
+                rx.append_held(
+                    data,
+                    segment.received_at,
+                    sink.epoch,
+                    segment.rx_seq,
+                    entry.seq,
+                    publication.as_mut(),
+                );
             }
-            rx.append_held(
-                &held.bytes,
-                held.last_at,
-                sink.epoch,
-                held.rx_seq,
-                entry.seq,
-                held.publication.as_mut(),
-            );
             if let Some(hook) = &sink.after_rx_append {
                 hook();
             }
             if let Some(hub) = &sink.hub {
                 hub.push(&held.bytes, &*sink.warning_sink);
             }
-            entry.seq
         }));
         self.last_publish = Some(sink.clock.mono_ns());
         match result {
-            Ok(wal_seq) => Some(DataEvent::UartRxMerged {
+            Ok(()) => Some(DataEvent::UartRxMerged {
                 epoch: sink.epoch,
-                rx_seq: held.rx_seq,
-                received_at: held.last_at,
-                wal_seq,
+                rx_seq: held.rx_seq(),
+                segments: held.segments,
                 bytes: held.bytes,
             }),
             Err(_) => {
@@ -346,23 +373,17 @@ impl RxShared {
             .last_publish
             .unwrap_or(arrival.at)
             .saturating_add(RX_HOLD_WINDOW_NS);
-        let held = state.held.get_or_insert_with(|| Held {
+        let HoldState { permit, held, .. } = &mut *state;
+        let held = held.get_or_insert_with(|| Held {
             bytes: Vec::with_capacity(RX_HOLD_CHUNK_MAX),
-            last_at: arrival.at,
-            rx_seq: arrival.rx_seq,
+            segments: Vec::with_capacity(RX_HOLD_SEGMENTS),
+            publications: Vec::with_capacity(RX_HOLD_SEGMENTS),
+            tail: permit.as_ref().map(|permit| permit.quiet.judgement_tail()).unwrap_or_default(),
             deadline,
-            publication: None,
         });
-        held.bytes.extend_from_slice(arrival.raw);
-        held.last_at = arrival.at;
-        held.rx_seq = arrival.rx_seq;
-        match (held.publication.as_mut(), arrival.publication.take()) {
-            (Some(kept), Some(more)) => kept.absorb(more),
-            (None, more) => held.publication = more,
-            (Some(_), None) => {}
-        }
+        held.push(&mut arrival);
         let full = held.bytes.len() >= RX_HOLD_BYTES_MAX;
-        if full || arrival.at >= deadline || state.changes_boot_state() {
+        if full || arrival.at >= deadline || state.changes_boot_state(arrival.raw) {
             state.publish_to_lane(self);
         }
         Ok(())

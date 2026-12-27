@@ -290,6 +290,81 @@ fn boot_evidence_ends_the_hold_even_when_split_across_chunks() {
     assert!(!rig.fence.with(|f| f.quiet_active), "prompt 湊齊的那一刻 quiet 即解除");
 }
 
+/// 逐段清理文字：後一段開頭的退格沒有字元可刪，不得刪掉前一段已收到的字元。
+#[test]
+fn boot_judgement_keeps_the_boundary_of_every_read() {
+    // 逐段清理得到 `U-B`＋`oot`：湊成 banner。
+    let rig = ready_rig();
+    hold(&rig, b"x\r\n", &[b"U-B"], 4 * MS);
+    rig.inject_rx(b"\x08oot 2024.01\r\n");
+    assert!(rig.fence.with(|f| f.quiet_active), "banner 湊齊的那一刻 quiet 即生效");
+    assert_eq!(rig.rx.held_rx_len_for_test(), 0);
+
+    // 逐段清理得到 `U-BX`＋`oot`：不是 banner。窗口到期與 RPC 取走兩條路都要相同。
+    for by_rpc in [false, true] {
+        let rig = ready_rig();
+        hold(&rig, b"x\r\n", &[b"U-BX", b"\x08oot 2024.01\r\n"], 4 * MS);
+        if by_rpc {
+            let _ = rig.get_state();
+        } else {
+            rig.dev.expire_short_wait();
+        }
+        rig.settle("保留的內容已處理");
+        assert_eq!(rig.rx.held_rx_len_for_test(), 0);
+        assert!(!rig.fence.with(|f| f.quiet_active), "不得誤判開機（by_rpc={by_rpc}）");
+    }
+}
+
+/// 同一組切段逐段發布與合併發布，每段之後的開機判定、RX 視窗文字與 WAL 位元組都相同。
+#[test]
+fn merged_and_immediate_rx_give_the_same_result_for_any_split() {
+    let run = |short_waits: bool, in_quiet: bool, chunks: &[&[u8]]| {
+        let rig = ActorRig::new(SHELL_PROFILE);
+        if short_waits {
+            rig.dev.script_short_waits();
+        }
+        let rig = rig.ready();
+        rig.settle("READY 之後");
+        if in_quiet {
+            rig.inject_rx(b"U-Boot 2024.01\r\n");
+        }
+        rig.clock.advance_now(Duration::from_secs(1));
+        let (rows, text) = (rx_rows(&rig).len(), rig.rx.snapshot_len());
+        let quiet: Vec<bool> = chunks
+            .iter()
+            .map(|chunk| {
+                rig.inject_rx(chunk);
+                rig.clock.advance_now(MS);
+                rig.fence.with(|f| f.quiet_active)
+            })
+            .collect();
+        if short_waits {
+            rig.dev.expire_short_wait();
+            rig.settle("窗口到期");
+        }
+        let rows = rx_rows(&rig).split_off(rows);
+        (quiet, rig.rx.text_from(text), rows.concat(), rows.len())
+    };
+    let cases: [(&str, bool, &[&[u8]]); 9] = [
+        ("退格湊成 banner", false, &[b"x\r\n", b"U-B", b"\x08oot 1\r\n"]),
+        ("退格刪不到前一段", false, &[b"x\r\n", b"U-BX", b"\x08", b"oot 1\r\n"]),
+        ("切開的 ANSI", false, &[b"x\r\n", b"U-\x1b[", b"1mBoot 1\r\n"]),
+        ("切開的 UTF-8", false, &[b"x\r\n", b"\xe4\xb8", b"\xad\xe6", b"\x96\x87\r\n"]),
+        ("切開的 CRLF", false, &[b"x\r\n", b"a\r", b"\nb\r", b"\r\n"]),
+        ("靜默中退格刪不到前一段", true, &[b"x\r\n", b"Z", b"\x08root@t:/# "]),
+        ("靜默中切開的 ANSI", true, &[b"x\r\n", b"root@t\x1b[", b"0m:/# "]),
+        ("靜默中湊成 prompt", true, &[b"x\r\n", b"root", b"@t:/", b"# "]),
+        ("靜默中再次開機", true, &[b"x\r\n", b"U-B", b"\x08oot 2\r\n"]),
+    ];
+    for (what, in_quiet, chunks) in cases {
+        let plain = run(false, in_quiet, chunks);
+        let merged = run(true, in_quiet, chunks);
+        assert_eq!(plain.3, chunks.len(), "{what}：對照組逐段發布");
+        assert!(merged.3 < plain.3, "{what}：前置：確實合併過");
+        assert_eq!((merged.0, merged.1, merged.2), (plain.0, plain.1, plain.2), "{what}");
+    }
+}
+
 #[test]
 fn boot_log_merges_during_quiet() {
     let rig = quiet_rig();
@@ -568,6 +643,17 @@ fn nothing_is_held_until_the_actor_has_caught_up() {
     port.rx.permit_rx_hold_for_test((EPOCH - 1, u64::MAX), &QuietState::default(), &template);
     port.push(b"three");
     assert_eq!(port.rx.held_rx_len_for_test(), 0);
+    port.stop();
+}
+
+#[test]
+fn a_renewed_permit_does_not_forget_what_is_already_held() {
+    // actor 空手醒來時會在不收回許可的情況下再發一次；開機判定仍要含已保留的內容。
+    let port = ReaderRig::new().primed();
+    port.push(b"U-Bo");
+    port.grant();
+    port.push(b"ot 2024.01\r\n");
+    assert_eq!(port.rx.held_rx_len_for_test(), 0, "湊成 banner 的那一段立即發布");
     port.stop();
 }
 

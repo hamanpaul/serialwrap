@@ -425,11 +425,10 @@ fn clone_data(e: &DataEvent) -> DataEvent {
             wal_seq: *wal_seq,
             bytes: bytes.clone(),
         },
-        DataEvent::UartRxMerged { epoch, rx_seq, received_at, wal_seq, bytes } => DataEvent::UartRxMerged {
+        DataEvent::UartRxMerged { epoch, rx_seq, segments, bytes } => DataEvent::UartRxMerged {
             epoch: *epoch,
             rx_seq: *rx_seq,
-            received_at: *received_at,
-            wal_seq: *wal_seq,
+            segments: segments.clone(),
             bytes: bytes.clone(),
         },
         DataEvent::ConsoleInputBytes {

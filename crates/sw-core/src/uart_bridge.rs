@@ -893,21 +893,12 @@ struct RxWindow {
 /// 遮罩後無內容、panic 或 reader 結束而未經發布即釋放時，由 Drop 結清並喚醒等待者。
 pub(crate) struct RawPublicationToken {
     rx: Option<Arc<RxShared>>,
-    /// 本 token 代表的在途筆數（合併發布時大於 1）。
-    count: usize,
 }
 
 impl RawPublicationToken {
     fn settle_locked(&mut self, window: &mut RxWindow) {
         if self.rx.take().is_some() {
-            window.raw_publication_pending = window.raw_publication_pending.saturating_sub(self.count);
-        }
-    }
-
-    /// C9：後到的小段併入同一次發布，兩筆在途由本 token 一起結清。
-    pub(crate) fn absorb(&mut self, mut more: RawPublicationToken) {
-        if self.rx.is_some() && more.rx.take().is_some() {
-            self.count += more.count;
+            window.raw_publication_pending = window.raw_publication_pending.saturating_sub(1);
         }
     }
 }
@@ -916,7 +907,7 @@ impl Drop for RawPublicationToken {
     fn drop(&mut self) {
         if let Some(rx) = self.rx.take() {
             let mut window = rx.inner.lock().unwrap_or_else(|error| error.into_inner());
-            window.raw_publication_pending = window.raw_publication_pending.saturating_sub(self.count);
+            window.raw_publication_pending = window.raw_publication_pending.saturating_sub(1);
             drop(window);
             rx.wake_all();
         }
@@ -4434,11 +4425,11 @@ impl RxShared {
         );
     }
 
-    /// C9：合併發布的 RX 寫入視窗；發布時刻記為最後一段的到達時間，靜置與飢餓的起算點與逐段發布相同。
+    /// C9：合併發布的一段寫入視窗；發布時刻記為這一段的到達時間，靜置與飢餓的起算點與逐段發布相同。
     pub(crate) fn append_held(
         &self,
         data: &[u8],
-        last_at: Mono,
+        at: Mono,
         epoch: u64,
         rx_seq: u64,
         wal_seq: u64,
@@ -4448,12 +4439,12 @@ impl RxShared {
             data,
             data,
             0,
-            || last_at,
+            || at,
             epoch,
             rx_seq,
             false,
             Some(wal_seq),
-            || last_at,
+            || at,
             publication,
         );
     }
@@ -4501,7 +4492,7 @@ impl RxShared {
         window.cap_rate();
         drop(window);
         self.wake_all();
-        Some(RawPublicationToken { rx: Some(Arc::clone(self)), count: 1 })
+        Some(RawPublicationToken { rx: Some(Arc::clone(self)) })
     }
 
     pub(crate) fn line_activity_generation(&self) -> u64 {

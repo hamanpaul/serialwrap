@@ -74,6 +74,16 @@ pub fn data_channel(cap: usize) -> (DataSender, DataReceiver) {
 }
 
 /// 資料 lane（RX chunk）。
+/// C9：合併發布內的一次讀取。文字解碼與清理依賴讀取邊界（跨段的退格、ANSI、UTF-8），合併時不得改變。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxSegment {
+    /// 本段在合併內容中的結束位置。
+    pub end: usize,
+    pub rx_seq: u64,
+    pub received_at: Mono,
+    pub wal_seq: u64,
+}
+
 #[derive(Debug)]
 pub enum DataEvent {
     UartRxChunk {
@@ -84,13 +94,12 @@ pub enum DataEvent {
         wal_seq: u64,
         bytes: Vec<u8>,
     },
-    /// C9：低速時合併發布的 RX。內容與 `UartRxChunk` 相同，但 `received_at` 是最後一段的到達時間，actor 以它（不是
-    /// 處理時間）作為 RX 發生的時刻。
+    /// C9：低速時合併發布的 RX。`segments` 逐一記下每次讀取，actor 依序逐段處理，結果與各送一個 `UartRxChunk` 相同；
+    /// RX 發生的時刻取該段的到達時間，不是處理時間。`rx_seq` 為最後一段的序號。
     UartRxMerged {
         epoch: u64,
         rx_seq: u64,
-        received_at: Mono,
-        wal_seq: u64,
+        segments: Vec<RxSegment>,
         bytes: Vec<u8>,
     },
     /// P6 增補 #7（07 D-02、D-17(5)）：console 輸入；`input_epoch` 為 hub 每輪 `mux.wait` 前取的快照。不帶 `rx_seq`。

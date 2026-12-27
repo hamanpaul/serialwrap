@@ -212,7 +212,7 @@ impl QuietState {
         if profile.template.platform == "passthrough" {
             return QuietTransition::None;
         }
-        let window = self.window_with(chunk);
+        let window = window_with(&self.boot_banner_tail, chunk);
         let transition = self.judge_window(&window, patterns);
         match transition {
             QuietTransition::Armed => {
@@ -229,23 +229,36 @@ impl QuietState {
         transition
     }
 
-    /// 只複製 [`QuietState::would_transition`] 用到的欄位，沿用既有緩衝。
+    /// 只複製 [`QuietState::would_transition`] 與 [`QuietState::judgement_tail`] 用到的欄位，沿用既有緩衝。
     pub(crate) fn copy_judgement_from(&mut self, other: &QuietState) {
         self.boot_quiet_until = other.boot_quiet_until;
         self.boot_banner_tail.clone_from(&other.boot_banner_tail);
     }
 
-    /// 這塊 RX 現在交給 [`QuietState::on_rx_text_with`] 是否會改變判定；不改狀態（C9 合併發布前的內容檢查）。
-    pub(crate) fn would_transition(&self, chunk: &str, patterns: &TemplatePatterns) -> bool {
-        self.judge_window(&self.window_with(chunk), patterns) != QuietTransition::None
+    /// C9：預判的起點；之後每段以 [`QuietState::would_transition`] 往前推進。
+    pub(crate) fn judgement_tail(&self) -> String {
+        self.boot_banner_tail.clone()
     }
 
-    fn window_with(&self, chunk: &str) -> String {
-        let tail = last_chars(&self.boot_banner_tail, BOOT_BANNER_TAIL_CHARS);
-        let mut window = String::with_capacity(tail.len() + chunk.len());
-        window.push_str(tail);
-        window.push_str(chunk);
-        window
+    /// 這塊 RX（已 `clean_text`）接在 `tail` 之後交給 [`QuietState::on_rx_text_with`] 是否會改變判定；不改狀態，不改變
+    /// 判定時把 `tail` 推進到這塊之後（C9 合併發布前的內容檢查，每次讀取各呼叫一次）。
+    pub(crate) fn would_transition(
+        &self,
+        tail: &mut String,
+        chunk: &str,
+        patterns: &TemplatePatterns,
+    ) -> bool {
+        // 與 actor 相同：清理後沒有內容的一塊不進入判定。
+        if chunk.is_empty() {
+            return false;
+        }
+        let window = window_with(tail, chunk);
+        if self.judge_window(&window, patterns) != QuietTransition::None {
+            return true;
+        }
+        tail.clear();
+        tail.push_str(last_chars(&window, BOOT_BANNER_TAIL_CHARS));
+        false
     }
 
     /// `window` 為先前尾段加上新內容；只判定、不改狀態。
@@ -273,6 +286,15 @@ impl QuietState {
         }
         QuietTransition::None
     }
+}
+
+/// 先前的尾段加上新內容。
+fn window_with(tail: &str, chunk: &str) -> String {
+    let tail = last_chars(tail, BOOT_BANNER_TAIL_CHARS);
+    let mut window = String::with_capacity(tail.len() + chunk.len());
+    window.push_str(tail);
+    window.push_str(chunk);
+    window
 }
 
 /// `rx_tail` 最後一個非空白行是否命中任一 bootloader regex（`_matches_any_bootloader_prompt`）。

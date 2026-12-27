@@ -2143,19 +2143,28 @@ impl SessionCore {
             }
             MailboxItem::Data(DataEvent::UartRxMerged {
                 epoch,
-                rx_seq,
-                received_at,
-                wal_seq,
+                segments,
                 bytes,
+                ..
             }) => {
                 if !bytes.is_empty() && self.generations.conn_epoch == Some(epoch) {
                     effects.0.push(Effect::SessionEvent("transport_recovered"));
                 }
-                // C9：判定以最後一段實際到達的時間為準，不受合併與排隊影響；也不早於已處理的 RX。
-                let at = received_at.max(self.last_rx_mono).min(now);
-                effects
-                    .0
-                    .extend(self.rx_chunk(epoch, rx_seq, &bytes, wal_seq, received_at, at));
+                // C9：逐段處理，解碼、清理與開機判定的邊界和逐段發布相同；判定以各段實際到達的時間為準，不受合併與
+                // 排隊影響，也不早於已處理的 RX。
+                let mut start = 0;
+                for segment in segments {
+                    let at = segment.received_at.max(self.last_rx_mono).min(now);
+                    effects.0.extend(self.rx_chunk(
+                        epoch,
+                        segment.rx_seq,
+                        &bytes[start..segment.end],
+                        segment.wal_seq,
+                        segment.received_at,
+                        at,
+                    ));
+                    start = segment.end;
+                }
             }
             // P6 Slice 2.2 console 事件（07 Task 6；`session_core/console.rs`）。
             MailboxItem::Data(DataEvent::ConsoleInputBytes {
