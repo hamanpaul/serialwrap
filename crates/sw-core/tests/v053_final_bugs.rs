@@ -78,6 +78,16 @@
 //! |---|---|---|
 //! | 綁定失敗（指定的埠與隨機埠都失敗） | `console-attach` | `SESSION_NOT_READY`＋`selector`；session 不受影響，`vtty` 照舊為空 |
 //! | 同上，之後重新開埠且綁成 | `console-attach` | 照常回新端點，連得進去 |
+//!
+//! G5「release 保留 console，接回之後 ConsoleHub 沒有回答輸入屏障」。接回時 session 請 hub 讀掉釋出期間打的字，收到回答（屏障）
+//! 之前丟棄所有輸入（issue 329）；hub 沒有回答就結束時，之後連重建的 console 打的字也永遠被丟棄：
+//!
+//! | ConsoleHub | 預期 |
+//! |---|---|
+//! | 收到要求之後因 panic 結束 | session 收到屏障；重新 `console-attach` 的 console 打得進 UART |
+//! | 收到要求之後正常結束 | 同上 |
+//! | 要求送出之前就已結束（開埠途中） | 同上 |
+//! | 還沒回答就改綁到另一塊板，換成新的 hub | 不再等舊 hub；新板的 console 打得進 UART |
 
 #![cfg(feature = "test-fakes")]
 
@@ -1504,4 +1514,126 @@ fn g4_tcp_attach_without_listener_is_refused_until_reopened() {
     assert!(is_ok(&reply), "{reply:?}");
     assert!(s_of(&reply, "endpoint").is_some(), "{reply:?}");
     assert_tcp_client_registers(&m, &console);
+}
+
+// ───────────────────────────── G5 ─────────────────────────────
+
+/// 讓 ConsoleHub 停在一個命令裡，放行後執行 `then`；回傳放行用的送端。
+fn block_hub(m: &ManagerRig, then: impl FnOnce() + Send + 'static) -> crossbeam_channel::Sender<()> {
+    let hub = m.mgr.console_hub_for_test(COM).expect("前置：有 ConsoleHub");
+    let (entered, wait_entered) = crossbeam_channel::bounded(1);
+    let (release, released) = crossbeam_channel::bounded(1);
+    let run = move || {
+        entered.send(()).expect("測試在等");
+        sw_pal::fakes::settle::stall_recv("G5 停住 ConsoleHub", &released).expect("放行");
+        then();
+    };
+    assert!(hub.cmd.try_send(HubCmd::TestRun(Box::new(run))).is_ok());
+    hub.waker.wake();
+    wait_entered.recv_timeout(RPC).expect("ConsoleHub 已停住");
+    release
+}
+
+/// COM0 有一個開著的 console 並已釋出：console 保留到接回。
+fn released_with_console(console: &Arc<HubConsole>) -> ManagerRig {
+    let m = hub_rig(console);
+    assert!(is_ok(&attach(&m)));
+    m.settle("console 交給 ConsoleHub");
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    assert!(is_ok(&release(&m.mgr, &sid)));
+    m.wait_state(COM, "RELEASED");
+    m.settle("釋出之後");
+    assert!(!console.last_pty().closed(), "前置：console 保留");
+    m
+}
+
+fn device_attach(m: &ManagerRig) {
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    let reply = m.mgr.route(&sid, SessionRequest::DeviceAttach { force: false }, RPC);
+    assert!(is_ok(&reply.expect("device_attach")));
+}
+
+/// 新的 console 打的字送得到 `dev`（操作權可能還在釋出前的 console，此時走整行輸入）。
+fn assert_typing_reaches_uart(m: &ManagerRig, console: &HubConsole, dev: &FakeDevice) {
+    let reply = attach(m);
+    assert!(is_ok(&reply), "{reply:?}");
+    m.settle("console 交給 ConsoleHub");
+    let sent = dev.tx_len();
+    console.last_pty().push_input(b"typed-by-human\r");
+    wait_until("輸入送到 UART", || {
+        dev.tx_since(sent).windows(14).any(|w| w == b"typed-by-human")
+    });
+}
+
+fn wait_hub_closed(closed: &crossbeam_channel::Receiver<()>) {
+    assert_eq!(
+        closed.recv_timeout(RPC),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+        "前置：ConsoleHub 執行緒結束"
+    );
+}
+
+#[test]
+fn g5_hub_ending_after_the_barrier_request_does_not_block_input() {
+    for panic in [true, false] {
+        let console = HubConsole::new(ConsoleKind::Pty, false);
+        let m = released_with_console(&console);
+        let hub = m.mgr.console_hub_for_test(COM).expect("前置：有 ConsoleHub");
+        let release = block_hub(&m, move || assert!(!panic, "測試注入：ConsoleHub 未攔截的 panic"));
+        device_attach(&m);
+        m.wait_state(COM, "READY");
+        m.settle("接回之後，屏障還沒有回答");
+        if !panic {
+            hub.shutdown();
+        }
+        release.send(()).expect("ConsoleHub 在等");
+        wait_hub_closed(&hub.closed);
+        m.settle("ConsoleHub 結束");
+        assert_typing_reaches_uart(&m, &console, &m.dev);
+    }
+}
+
+#[test]
+fn g5_hub_ended_before_the_barrier_request_does_not_block_input() {
+    let console = HubConsole::new(ConsoleKind::Pty, false);
+    let m = released_with_console(&console);
+    let opens = m.serial.open_attempts(A_REAL);
+    m.serial.block_open(A_REAL);
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    std::thread::scope(|scope| {
+        let attach = SessionRequest::DeviceAttach { force: false };
+        let reply = scope.spawn(|| m.mgr.route(&sid, attach, RPC));
+        m.serial.wait_open_attempts(A_REAL, opens + 1, RPC);
+        end_hub(&m, false);
+        m.serial.release_open(A_REAL);
+        assert!(is_ok(&reply.join().unwrap().expect("device_attach")));
+    });
+    m.wait_state(COM, "READY");
+    m.settle("接回之後");
+    assert_typing_reaches_uart(&m, &console, &m.dev);
+}
+
+#[test]
+fn g5_rebind_before_the_barrier_answer_does_not_block_input() {
+    let console = HubConsole::new(ConsoleKind::Pty, false);
+    let m = released_with_console(&console);
+    let hub = m.mgr.console_hub_for_test(COM).expect("前置：有 ConsoleHub");
+    let release = block_hub(&m, || ());
+    device_attach(&m);
+    m.wait_state(COM, "READY");
+    m.settle("接回之後，屏障還沒有回答");
+
+    // 另一塊板在線但沒有 session（動態 session 已移走），COM0 改綁過去。
+    let other = m.add_device_at(B, B_REAL);
+    persistent_shell(&other);
+    m.mgr.update_devices(&m.snapshot());
+    m.wait_state("COM1", "READY");
+    assert!(is_ok(&m.mgr.bind("COM1", "/s/by-id/usb-gone").expect("COM1 改綁")));
+    wait_until("B 的舊 handle 關閉", || !other.is_open());
+    assert!(is_ok(&m.mgr.bind(COM, B).expect("COM0 改綁")));
+    release.send(()).expect("舊 ConsoleHub 在等");
+    wait_hub_closed(&hub.closed);
+    m.wait_state(COM, "READY");
+    m.settle("改綁之後");
+    assert_typing_reaches_uart(&m, &console, &other);
 }
