@@ -1,0 +1,61 @@
+"""issue 414 W5 分享端契約；不改 Python 0.4.x 表面與 help golden。"""
+import json
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+ROOT = Path(__file__).resolve().parents[1]
+HOST_ERRORS = {
+    "SHARE_CLEANUP_PENDING", "SHARE_DAEMON_DOWN", "SHARE_DEVICE_EXCLUDED", "SHARE_INTEGRITY_FAILED",
+    "SHARE_PROBE_FAILED", "SHARE_PROVIDER_UNAVAILABLE", "SHARE_UNSUPPORTED", "DEVICE_NOT_FOUND", "INVALID_ARGS",
+}
+
+
+def _read(path: str) -> str:
+    return (ROOT / path).read_text(encoding="utf-8")
+
+
+def test_host_contract_is_a_private_rust_surface():
+    cli = json.loads(_read("contracts/cli_schema.json"))
+    host = cli["x-rust-share-host"]
+    assert host["binary"] == "serialwrap-share"
+    assert set(host["errors"]) == HOST_ERRORS
+    assert host["success"]["required"] == ["ok", "com", "state", "capabilities", "console_url", "connect_command", "expires_at", "stop_command"]
+    # helper 既有的私有 pipe 介面（無 argv）維持原樣。
+    assert cli["x-rust-share-helper"]["argv"] == []
+    rpc = json.loads(_read("contracts/rpc_schema.json"))
+    codes = {row["code"]: row for row in yaml.safe_load(_read("contracts/error_codes.yaml"))["codes"]}
+    for name in HOST_ERRORS:
+        if not name.startswith("SHARE_"):
+            continue
+        assert codes[name]["rust_only"] is True
+        assert codes[name]["reachable"] is True
+        assert codes[name]["contract_tests"], name
+        assert all(name not in method.get("errors", []) for method in rpc["x-methods"].values())
+
+
+def test_python_help_does_not_gain_share():
+    for golden in (ROOT / "contracts/cli_help").rglob("*.txt"):
+        assert not re.search(r"^\s+share\b", golden.read_text(encoding="utf-8"), re.M), golden.name
+
+
+def test_operator_guides_describe_the_same_commands():
+    guide = _read("docs/share-uart.md")
+    row = next(line for line in guide.splitlines() if line.startswith("| W5 |"))
+    assert "尚未實作" not in row
+    for text in (guide, _read("README.md")):
+        for command in ("serialwrap share COM5", "serialwrap share stop", "serialwrap share status", "--keep-log", "--discard-log"):
+            assert command in text, command
+
+
+def test_provider_pin_matches_documented_release():
+    """釘定摘要只有一份來源；文件與程式不一致時失敗。"""
+    source = _read("crates/sw-share/src/host/native.rs")
+    digest = re.search(r'PROVIDER_SHA256: &str = "([0-9a-f]{64})"', source).group(1)
+    version = re.search(r'PROVIDER_VERSION: &str = "([0-9.]+)"', source).group(1)
+    guide = _read("docs/share-uart.md")
+    assert digest in guide
+    assert f"cloudflared {version}" in guide
