@@ -8,17 +8,16 @@
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{Read, Write},
-    net::TcpStream,
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::Duration,
 };
-use sw_share::wire::{Client, ConnectionCode};
 #[path = "support/binaries.rs"]
 mod binaries;
 #[path = "support/board.rs"]
 mod board;
+#[path = "support/flow.rs"]
+mod flow;
 #[path = "support/site.rs"]
 mod site;
 use board::Board;
@@ -141,28 +140,6 @@ impl Drop for Guest {
         }
     }
 }
-/// 本機 Tera Term 的替身。
-struct Console(TcpStream, String);
-impl Console {
-    fn open(url: &Value) -> Self {
-        let socket = TcpStream::connect(url.as_str().unwrap().strip_prefix("telnet://127.0.0.1:").map(|p| format!("127.0.0.1:{p}")).unwrap()).unwrap();
-        socket.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-        Self(socket, String::new())
-    }
-    fn sees(&mut self, want: &str) {
-        let mut buf = [0; 1024];
-        eventually(&format!("本機 console 看到 {want}"), || {
-            if let Ok(n) = self.0.read(&mut buf) {
-                self.1.push_str(&String::from_utf8_lossy(&buf[..n]));
-            }
-            self.1.contains(want)
-        });
-    }
-}
-/// 等到板子可以收命令；daemon 先接上（ATTACHED）、完成探測後才是 READY。
-fn ready(client: &mut Client<TcpStream>) {
-    eventually("COM5 READY", || client.call(list()).unwrap()["sessions"][0]["state"] == "READY");
-}
 /// 先看 daemon 收到了什麼，再看受邀端得到的回覆；閘道拒絕後可能直接關閉連線，沒有回覆也算拒絕。
 fn never_dispatched(bench: &Bench, before: &[String], replies: Vec<Result<Value, ()>>, why: &str) {
     assert_eq!(bench.rpc(), before, "{why}：daemon 不得收到任何請求");
@@ -172,17 +149,6 @@ fn never_dispatched(bench: &Bench, before: &[String], replies: Vec<Result<Value,
 }
 fn attempts() -> [Value; 3] {
     [list(), submit("COM5", "sum 6 6"), json!({"method":"command.get","params":{"cmd_id":"x"}})]
-}
-fn claim(site: &Site, code: &ConnectionCode, resume: &str) -> (Client<TcpStream>, Value) {
-    let mut client = dial(site, code).unwrap();
-    let reply = client.call(json!({"method":"claim","params":{"share_id":code.share_id,"invite":code.invite,"resume_secret":resume}})).unwrap();
-    (client, reply)
-}
-fn list() -> Value {
-    json!({"method":"session.list","params":{}})
-}
-fn submit(com: &str, cmd: &str) -> Value {
-    json!({"method":"command.submit","params":{"selector":com,"cmd":cmd,"source":"agent:x","mode":"line","priority":10,"timeout_s":10.0}})
 }
 
 /// Z2 第三項與 A6 前半：正式命令取得輸出，本機 console 同時看到同一段 RX；斷線恢復後沿用同一個代號與 URL。
@@ -216,6 +182,19 @@ fn guest_command_and_local_console_share_the_same_rx_and_survive_a_transport_cut
     drop(guest);
     bench.site.json(&["stop", "--discard-log"]);
     assert_eq!(share.finish().0, Some(0));
+    bench.only_com5_was_opened();
+}
+
+/// 與原生 Windows 的 `cap_windows_com__share_runs_from_the_cli_to_the_released_port` 是同一段流程；
+/// Linux 沒有 `serialwrap share`，直接執行它啟動的 supervisor。
+#[test]
+fn share_runs_from_start_to_the_released_port() {
+    let bench = Bench::new();
+    let config = sw_pal::traits::SerialConfig::from_uart_profile(115200, 8, "N", 1, "none", false);
+    let open = || sw_pal::native().serial.open_exclusive(&sw_pal::traits::DevicePath(bench.five.port.clone()), &config);
+    let supervisor = built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share"));
+    flow::share_from_start_to_released_port(&bench.site, supervisor, "COM5", &bench.five,
+        &|| assert!(open().is_err(), "分享期間由隔離 daemon 獨占"), &|| drop(open().unwrap_or_else(|e| panic!("停止後仍未釋放：{e:?}"))));
     bench.only_com5_was_opened();
 }
 

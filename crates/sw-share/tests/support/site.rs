@@ -171,3 +171,36 @@ pub fn banner(url: &Value) -> String {
     let _ = BufReader::new(socket).read_line(&mut line);
     line.trim_end().to_string()
 }
+/// 本機 Tera Term 的替身。
+pub struct Console(pub TcpStream, String);
+impl Console {
+    pub fn open(url: &Value) -> Self {
+        let socket = TcpStream::connect(url.as_str().unwrap().strip_prefix("telnet://127.0.0.1:").map(|p| format!("127.0.0.1:{p}")).unwrap()).unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        Self(socket, String::new())
+    }
+    pub fn sees(&mut self, want: &str) {
+        let mut buf = [0; 1024];
+        eventually(&format!("本機 console 看到 {want}"), || {
+            if let Ok(n) = self.0.read(&mut buf) {
+                self.1.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            self.1.contains(want)
+        });
+    }
+}
+/// 等到板子可以收命令；daemon 先接上（ATTACHED）、完成探測後才是 READY。
+pub fn ready(client: &mut Client<TcpStream>) {
+    eventually("板子 READY", || client.call(list()).unwrap()["sessions"][0]["state"] == "READY");
+}
+pub fn claim(site: &Site, code: &ConnectionCode, resume: &str) -> (Client<TcpStream>, Value) {
+    let mut client = dial(site, code).unwrap();
+    let reply = client.call(json!({"method":"claim","params":{"share_id":code.share_id,"invite":code.invite,"resume_secret":resume}})).unwrap();
+    (client, reply)
+}
+pub fn list() -> Value {
+    json!({"method":"session.list","params":{}})
+}
+pub fn submit(com: &str, cmd: &str) -> Value {
+    json!({"method":"command.submit","params":{"selector":com,"cmd":cmd,"source":"agent:x","mode":"line","priority":10,"timeout_s":10.0}})
+}

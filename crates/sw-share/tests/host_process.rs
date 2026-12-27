@@ -15,6 +15,12 @@ use std::{
 use sw_pal::share_host::ProcessMark;
 use sw_share::host::record::Home;
 
+#[cfg(all(test, windows))]
+#[path = "support/board.rs"]
+mod board;
+#[cfg(all(test, windows))]
+#[path = "support/flow.rs"]
+mod flow;
 #[path = "support/site.rs"]
 mod site;
 use site::*;
@@ -694,16 +700,41 @@ mod signals {
 #[cfg(all(test, windows))]
 mod native {
     use super::*;
-    use std::io::Write;
+    use std::{io::{Read, Write}, net::TcpStream};
     fn port(com: &str) -> fs::File {
         fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\{com}")).unwrap_or_else(|e| panic!("{com}：{e}"))
+    }
+    fn only_the_assigned_pairs() {
+        assert_eq!(std::env::var("SW_TEST_COM_PAIR").unwrap(), "COM20:COM21", "本案只授權這一對");
+        assert_eq!(std::env::var("SW_TEST_CONSOLE_PAIR").unwrap(), "COM22:COM23", "本案只授權這一對");
+    }
+    /// 由 `serialwrap share` 起到受邀端命令、固定 console 同步、`share stop`、COM 可重新獨占為止。
+    /// CLI、supervisor 與 daemon 都是正式主程式，隧道是本機替身；COM21 端是假板子。
+    /// 受邀端直接使用線上協定的 client：`serialwrap connect` 只在 WSL／Linux 執行，由 `end_to_end.rs` 涵蓋。
+    /// 除了另一支的環境變數，另需 `SW_TEST_SERIALWRAP`（`serialwrap.exe`）。
+    #[test]
+    #[ignore = "cap:windows_com"]
+    #[allow(non_snake_case)]
+    fn cap_windows_com__share_runs_from_the_cli_to_the_released_port() {
+        only_the_assigned_pairs();
+        let site = Site::new();
+        let cli = site.at("bin/serialwrap.exe");
+        fs::copy(std::env::var_os("SW_TEST_SERIALWRAP").unwrap(), &cli).unwrap();
+        fs::copy(std::env::var_os("SW_TEST_SERIALWRAPD").unwrap(), site.at("bin/serialwrapd.exe")).unwrap();
+        fs::copy(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")), site.at("bin/serialwrap-share.exe")).unwrap();
+        fs::write(site.at("ports.json"), json!({"COM20":""}).to_string()).unwrap();
+        let board = board::Board::on_com("COM21");
+        let during = || {
+            drop(["COM22", "COM23"].map(port));
+            assert!(fs::OpenOptions::new().read(true).write(true).open(r"\\.\COM20").is_err(), "分享期間 COM20 由隔離 daemon 獨占");
+        };
+        flow::share_from_start_to_released_port(&site, cli, "COM20", &board, &during, &|| drop(port("COM20")));
     }
     #[test]
     #[ignore = "cap:windows_com"]
     #[allow(non_snake_case)]
     fn cap_windows_com__real_daemon_opens_only_the_selected_port_and_releases_it() {
-        assert_eq!(std::env::var("SW_TEST_COM_PAIR").unwrap(), "COM20:COM21", "本案只授權這一對");
-        assert_eq!(std::env::var("SW_TEST_CONSOLE_PAIR").unwrap(), "COM22:COM23", "本案只授權這一對");
+        only_the_assigned_pairs();
         let site = Site::new();
         fs::copy(std::env::var_os("SW_TEST_SERIALWRAPD").unwrap(), site.at("bin/serialwrapd.exe")).unwrap();
         fs::write(site.at("ports.json"), json!({"COM20":""}).to_string()).unwrap();
