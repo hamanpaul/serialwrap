@@ -39,6 +39,7 @@
 | `retired_drains` | 在途：退休 bridge 或保管紀錄的關閉 | `retire_opened_bridge`、保管取消 | `WorkerStopped`、`CustodyTerminal`（`closed:true` 移除；`closed:false` 轉失敗並永久保留，見 D1 iii） | IoWorker／帳本回條 |
 | `bind_waits` | 等待者（bind） | bind 遇到在途工作 | `converge` 第 3 步的 `resume_bind_waits`、`fail_bind_waits`、`BindWaitTimeout` | 在途工作清空（每個事件出口都檢查）或期限 |
 | `bind_stall` | bind 等在途工作逾時之後的 `RECOVERING`（期限已回覆 bind，在途工作可能還沒結算） | `bind_wait_timeout` | `converge` 第 4 步（session 已被其他操作帶離 `RECOVERING`、停止或 shutdown 接手）、寬限到期 | 在途工作清空後由 `converge` 排寬限計時器 `BindStallSettle`；到期一定離開（第 5.5 節） |
+| `released_hold` | 釋出仍有效的記號：目前的 `RECOVERING` 是由 `RELEASED` 直接轉入，不是在途工作 | `set_state_with`（`RELEASED` → `RECOVERING`） | `set_state_with`（轉入其他任何狀態） | 不需要推進；離開 `RECOVERING` 由 `bind_stall`、recover 或 clear 負責 |
 | `open_removal` | 開埠在途時收到拔除或清單判定消失（O2、O5） | `note_open_removal`、`device_attached`（在途開埠的路徑已不是目前路徑） | `converge` 第 1 步的 `finish_open_removal`、`begin_stop`、`apply_bind`、結算中的改指 | 在途開埠的終態 |
 | `open_cancel_cause_pending`、`rebound_absorb_attach`、`attach_seen_during_open_stop` | issue 384 的事件先後記錄，不是在途工作 | 見程式註解 | 見程式註解 | 不需要推進 |
 | `attach_absorbed_by_open` | 一般開埠在途時收到的同路徑 `DeviceAttached`，由那次開埠代表 | `device_attached` | 該次開埠的 `BridgeOpened`；結果是 `CloseBlocked` 而沒有停止接管時轉成欠重開（第 5.1 節） | 開埠工作一定回報 `BridgeOpened` |
@@ -152,7 +153,7 @@ converge(now):
 | 改綁（`apply_bind`） | — | **取消** `Reattach`（拔除標記屬於舊綁定）；取消前記下同一 by_id 是否曾插回 |
 | bind 等在途工作逾時，寬限到期 | 裝置在線、原本不是 `RELEASED`、最後的裝置事件不是改指 | Reattach（第 5.5 節） |
 
-另外一處不經欠重開、直接要求 manager 再解析：bind 的等待者都已回覆之後才完成的改綁（manager 的 bind 執行緒已結束，不會再送 `DeviceOnline`；Python `_complete_drain` 的 bind 分支同樣自行 `_spawn_attach(target)`）。改綁的落盤失敗：bind 回例外、session 停在 `DETACHED`，由使用者的下一次操作或熱插接回（0.5.2 與 Python 相同；OD-63 parked 的既有契約以這個狀態為前置，`custody.rs` 的 DR-2(b)、DR-7）；只有 bind 等待期間同一 by_id 曾拔除又插回（`apply_bind` 清除拔除標記與欠重開之前記在 `PendingBindCommit::replugged`）時才交 manager 再解析，因為這次插回不會再通知（Q5）。
+另外一處不經欠重開、直接要求 manager 再解析：bind 的等待者都已回覆之後才完成的改綁（manager 的 bind 執行緒已結束，不會再送 `DeviceOnline`；Python `_complete_drain` 的 bind 分支同樣自行 `_spawn_attach(target)`）。改綁的落盤失敗：bind 回例外、session 停在 `DETACHED`，由使用者的下一次操作或熱插接回（0.5.2 與 Python 相同；OD-63 parked 的既有契約以這個狀態為前置，`custody.rs` 的 DR-2(b)、DR-7）；只有 bind 等待期間同一 by_id 曾拔除又插回（`apply_bind` 清除拔除標記與欠重開之前記在 `PendingBindCommit::replugged`；`RELEASED` 期間不處理拔插，改記在 `BindWait::replug`）時才交 manager 再解析，因為這次插回不會再通知（Q5）。
 
 ### 5.2 等待者的回覆
 
@@ -198,7 +199,7 @@ manager 端：`reattach_existing` 的開埠失敗之後，只有在作業仍然�
 
 bind 遇到在途工作（退休回條、保管紀錄或開埠）時最多等 3 秒。期限到了照既有契約回 `SESSION_RECOVERING`＋`drain_stalled`，不改綁，session 停在 `RECOVERING`。0.5.2 與 Python 之後沒有任何工作會讓它離開；0.5.3 改為：
 
-1. 在途工作還沒都結算：停在 `RECOVERING`，由在途工作的終態推進。期間若有停止、拔除或改指，由它們的收尾離開。
+1. 在途工作還沒都結算：停在 `RECOVERING`，由在途工作的終態推進。期間若有停止、拔除或改指，由它們的收尾離開（bind 之前是 `RELEASED` 者除外，見下方）。
 2. 都結算之後：排一次寬限計時器（沿用 `DRAIN_TIMEOUT_MS`，3 秒，不另設數值）。寬限內狀態不變。
 3. 寬限到期，清除 `drain_stalled`，並依下表離開：
 
@@ -209,6 +210,17 @@ bind 遇到在途工作（退休回條、保管紀錄或開埠）時最多等 3 
 | 裝置在線 | `DETACHED` 並記欠重開 `Reattach`，隨即交 manager 再解析一次（Q5），接回原本的綁定 |
 | 裝置不在線 | `DETACHED`＋`DEVICE_REMOVED` |
 | 關閉未確認（D1 iii） | 不排計時器，照舊停在 `RECOVERING` 等人處理 |
+
+bind 之前是 `RELEASED` 時，釋出一直沒有解除，`RECOVERING` 只是暫時的（`released_hold`）。期間的事件比照 `RELEASED`：
+
+| 事件 | 結果 |
+|---|---|
+| `session.recover`（帶不帶 `--force`）、`session.clear` | 回 `ok:true`＋`released:true`，立即回到 `RELEASED`，不開埠；關閉未確認時保留 `drain_stalled` |
+| 拔除、清單判定消失、改指 | 不改狀態，寬限到期回到 `RELEASED` |
+| 重試 bind | 照常改綁，釋出欄位一起清掉 |
+| `device.attach`、`session.attach` | 照其他 `RECOVERING` 回 `SESSION_RECOVERING` |
+
+`RELEASED` 上的 `device.attach` 落盤失敗時狀態還原為 `RELEASED`。manager 送出落盤時已把釋出紀錄從記憶體 model 拿掉，而存檔寫的是整份 model，所以 actor 隨即再送一次落盤補回這筆紀錄；否則之後任何一次成功的存檔都會把它從 `state.json` 拿掉，重啟後就不再是 `RELEASED`。
 
 寬限期間使用者的操作照常生效，計時器到期後不再動作。寬限的用途是讓重試 bind 能直接改綁：如果結算當下就以舊綁定重新開埠，重試的 bind 又得取消並等待這次開埠，可能再次逾時。
 
@@ -237,7 +249,7 @@ bind 遇到在途工作（退休回條、保管紀錄或開埠）時最多等 3 
   - 送達任一待送達項目，並枚舉結果：開埠 Ok／Cancelled／NotFound／其他失敗／CloseBlocked（只在 manager 會回它時）；回條 closed:true／false；落盤成功／失敗；W6 offer／開埠失敗；保管關閉 closed:true／false；登入只有成功。
   - 外部事件：拔除、只有清單判定消失、插回同路徑、插回新路徑、改指、clear、recover、`recover --force`、`session.attach`、`device.attach`、release、shutdown、bind。
   - 計時器推進 4 秒（超過停止期限 3 秒、issue 300 重試 1 秒）。
-- **起點**（24 個）：`READY`、`ATTACHED`、`DETACHED`（在線與離線）、`RELEASED`，各來源的開埠在途（熱插、`session.attach`、`device.attach`、落盤中的 `device.attach`、recover、黏著重開、issue 300 重試、出生即接管、W6 外部保管），fallback session 的變體，以及以前置順序推到的中間時點（一般拔除的排空在途、clear 收尾後等再解析、開埠成功後依 O2 退休而舊 handle 仍在關閉、落盤失敗之後、release 等退休回條且首次期限已過、bind 等在途工作而尚未逾時）。
+- **起點**（25 個）：`READY`、`ATTACHED`、`DETACHED`（在線與離線）、`RELEASED`，各來源的開埠在途（熱插、`session.attach`、`device.attach`、落盤中的 `device.attach`、recover、黏著重開、issue 300 重試、出生即接管、W6 外部保管），fallback session 的變體，以及以前置順序推到的中間時點（一般拔除的排空在途、clear 收尾後等再解析、開埠成功後依 O2 退休而舊 handle 仍在關閉、落盤失敗之後、release 等退休回條且首次期限已過、bind 等在途工作而尚未逾時、`RELEASED` 上的 `device.attach` 落盤失敗後 bind 逾時）。
 - **搜尋**：依深度 BFS。每個節點從起點重播，以「actor 在途標記快照＋測試台待送達項目＋檢查器簿記」去重。BFS 給出的就是最短順序。每條順序最多 3 個外部事件、總長最多 3 步（不含前置順序）。
 - **檢查**：Q3 與重複回覆每一步都檢查。Q1、Q2、Q4、Q5、Q6，以及「不在 `RELEASED` 就不得帶 `released_by`／`released_at`／`released_reason`」在靜止時檢查：待送達項目清空、計時器推進到不再產生新工作。到深度上限的節點，以預設結果推進到靜止之後再檢查。被拒絕的 clear、attach、release（回 `SESSION_RECOVERING`）不改變 Q5／Q6 的簿記。
 - **違反類別**：Q 編號＋終態簽章。每個起點、每類只保留第一條（最短）順序。
@@ -340,6 +352,9 @@ decd40e-4 的格子（W6 外部 attach × 開啟中停住 × [改指] × 成功 
 | actor | 3（預設） | 未修（23 個起點） | 42,371 節點 | 38.4 秒 | 21 類、159 條 |
 | actor | 3（預設） | 修正後（24 個起點） | 49,658 節點 | 43.2 秒 | 0 |
 | actor | 4（`SW_V053_CONV_DEPTH=4`） | 修正後（24 個起點） | 264,095 節點（第 4 層 214,437） | 304.3 秒 | 0 |
+| actor | 3（預設） | 加入「`RELEASED`、bind 逾時」起點，修正前 | 51,451 節點 | 22.8 秒 | 1 類（`RELEASED` 欄位殘留）、1 條 |
+| actor | 3（預設） | 同上，修正後（25 個起點） | 51,256 節點 | 24.8 秒 | 0 |
+| actor | 4 | 同上，只跑新起點 | 7,648 節點 | 29.2 秒 | 1 條，屬檢查器簿記（下方說明） |
 | manager | 2（預設） | 未修（只有第一個乘積） | 551 格 | 216.0 秒 | 4 類、77 格 |
 | manager | 2（預設） | 修正後（兩個乘積） | 906 格 | 29.9 秒 | 0 |
 | manager | 3（`SW_V053_MGR_DEPTH=3`） | 修正後（兩個乘積） | 3,571 格 | 118.5 秒 | 0 |
@@ -353,6 +368,7 @@ decd40e-4 的格子（W6 外部 attach × 開啟中停住 × [改指] × 成功 
 - (e) actor 深度 4：（各來源的開埠在途）→ bind、拔插、開埠成功、改綁落盤失敗（Q5，7 條）。改綁落盤失敗一律再解析會破壞 OD-63 parked 的既有契約（第 8 節第 5 項），改為只在 bind 等待期間同一 by_id 曾拔除又插回時再解析（5.1）；issue 300 重試起點的那一條走 bind 接手在途開埠的路徑，插回記在 `attach_seen_during_open_stop`，同樣在結算時轉成欠重開交給 `apply_bind`。
 - (f) manager 深度 3，第二個乘積：parked × 改綁離開、停在已結算 × [`device.attach`、改指、拔插]（Q5）。插回的要求登記在正由 bind 關閉的作業上，作業移出時遺失。修正：第 4 節，`close_parked_for_bind` 帶回要求。
 - (g) manager 深度 3，第二個乘積：退休途中 × [拔插、`device.attach`、改指]（Q6，落盤成功與失敗各 1 格）。已因改指取消的交接作業收尾時仍通知 session。與 decd40e-3 同型，修正：第 4 節，取消的作業不再代為通知。
+- (h) actor 深度 4，加入「`RELEASED`、bind 逾時」起點之後（只跑這個起點）：① 又一次 bind 等待中、拔插、改綁落盤失敗（Q5）：`RELEASED` 期間不處理拔插，插回沒有人記得，改記在 `BindWait::replug`（5.1）。② 又一次 bind 等待中、clear、改綁落盤失敗（報成 Q5）：這個 clear 回 `released:true`、依 5.2 什麼都不做，檢查器卻仍記成欠一次重開；最後停在 `DETACHED` 符合第 8 節第 5 項。這是檢查器的簿記差異，不是產品缺陷，檢查器未改。其餘起點沒有重跑深度 4。
 
 修正後再加一層，兩支都是 0 個違反，沒有新的類別，因此預設深度定為 actor 3 步、manager 2 個事件。actor 深度 5 沒有跑（依節點成長估計超過 20 分鐘）。
 
