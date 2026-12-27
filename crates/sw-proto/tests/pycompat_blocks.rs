@@ -37,6 +37,20 @@ fn allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (value, count)
 }
 
+#[test]
+fn source_ranges_without_terminal_controls_only_allocate_the_result() {
+    for (raw, expected, ranges) in [
+        ("abc", "abc", vec![0..1, 1..2, 2..3]),
+        ("é🙂\r\n中\r!", "é🙂\n中!", vec![0..2, 2..6, 6..8, 8..11, 12..13]),
+        ("\0\t\u{01}", "\0\t\u{01}", vec![0..1, 1..2, 2..3]),
+    ] {
+        let ((cleaned, sources), count) = allocations(|| pycompat::clean_text_with_source_ranges(raw));
+        assert_eq!(cleaned, expected);
+        assert_eq!(sources, ranges);
+        assert_eq!(count, 2, "不需終端控制清理時只配置輸出文字與來源範圍");
+    }
+}
+
 fn next(seed: &mut u64) -> usize {
     *seed ^= *seed << 13;
     *seed ^= *seed >> 7;

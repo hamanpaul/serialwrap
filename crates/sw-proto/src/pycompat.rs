@@ -1170,6 +1170,7 @@ pub fn clean_text(text: &str) -> String {
 pub fn clean_text_with_source_ranges(text: &str) -> (String, Vec<Range<usize>>) {
     let mut normalized = String::with_capacity(text.len());
     let mut normalized_sources = Vec::with_capacity(text.chars().count());
+    let mut needs_cleaning = false;
     let mut input = text.char_indices().peekable();
     while let Some((start, ch)) = input.next() {
         let end = start + ch.len_utf8();
@@ -1181,8 +1182,14 @@ pub fn clean_text_with_source_ranges(text: &str) -> (String, Vec<Range<usize>>) 
             }
             continue;
         }
+        needs_cleaning |= matches!(ch, '\u{1b}' | '\u{07}' | '\u{08}' | '\u{7f}');
         normalized.push(ch);
         normalized_sources.push(start..end);
+    }
+
+    // CRLF 與來源座標已在第一輪完成；沒有終端控制字元時直接沿用這兩份結果。
+    if !needs_cleaning {
+        return (normalized, normalized_sources);
     }
 
     let mut out = String::with_capacity(normalized.len());
