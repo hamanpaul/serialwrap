@@ -3693,6 +3693,9 @@ fn panicked_hub_hands_over_rx_before_its_disconnects_are_delivered() {
     hub_wait("hub 標記結束", || old.has_ended());
     assert_eq!(old.closed.try_recv(), Err(crossbeam_channel::TryRecvError::Empty), "前置：斷線通知還沒送出");
     assert!(old_user.closed(), "舊 PTY 已關閉");
+    // 正式路徑重建時就放掉舊 hub 的最後一個 handle，通知不得因此遺失。
+    let old_closed = old.closed.clone();
+    drop(old);
 
     exec.ensure_console_hub(&tx);
     let new = exec.hub.clone().expect("重建");
@@ -3704,6 +3707,6 @@ fn panicked_hub_hands_over_rx_before_its_disconnects_are_delivered() {
     hub_wait("舊 console 的斷線通知", || {
         data.try_iter().any(|event| matches!(event, DataEvent::ConsoleDisconnected { client_lifetime: 1, .. }))
     });
-    assert!(old.closed.recv_timeout(WAIT).is_err_and(|e| e.is_disconnected()));
+    assert!(old_closed.recv_timeout(WAIT).is_err_and(|e| e.is_disconnected()));
     new.shutdown();
 }
