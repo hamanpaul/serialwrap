@@ -189,7 +189,7 @@ pub enum ErrorCode {
     ShareProviderUnavailable,
     /// 無法取得代理或已認證分享的傳輸；沒有遠端停止證據，不會改連本機 daemon
     ShareTunnelUnreachable,
-    /// share 只支援 Windows，或缺少同目錄 helper
+    /// share 只支援 Windows，或找不到隨附的 serialwrap-share.exe
     ShareUnsupported,
     /// 連線失敗（connect 或 send／recv 的 OS 錯誤，或平台不支援 AF_UNIX）
     SocketError,

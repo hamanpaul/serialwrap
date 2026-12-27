@@ -1265,7 +1265,7 @@ codes:
     rust_only: true
     reachable: true
     scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [posix, windows]}
-    meaning: "share 只支援 Windows，或缺少同目錄 helper"
+    meaning: "share 只支援 Windows，或找不到隨附的 serialwrap-share.exe"
     side_effect: "不啟動行程、不開 COM"
     retryable: "no"
     uart_tx: none

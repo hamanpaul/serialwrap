@@ -3515,7 +3515,7 @@
       "share stop [--keep-log FILE | --discard-log]",
       "share status"
     ],
-    "dispatch": "主 CLI 只看第一個參數是否為 share；Windows 上把含 share 的完整參數原樣轉交同目錄的 serialwrap-share.exe 並回傳其結束碼，不解析內容。其他平台或缺檔回 SHARE_UNSUPPORTED。serialwrap-share 無參數時仍是 x-rust-share-helper。",
+    "dispatch": "主 CLI 只看第一個參數是否為 share；Windows 上把含 share 的完整參數原樣轉交同目錄的 serialwrap-share.exe（安裝根 bin 沒有時，用同一安裝根同版本的 versions/<版本>/bin）並回傳其結束碼，不解析內容。其他平台或缺檔回 SHARE_UNSUPPORTED。serialwrap-share 無參數時仍是 x-rust-share-helper。",
     "order": [
       "verify provider digest",
       "isolated daemon READY or ATTACHED",

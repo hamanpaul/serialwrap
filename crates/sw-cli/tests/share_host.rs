@@ -1,4 +1,4 @@
-//! issue 414 W5：主 CLI 的 `share` 只轉交同目錄 helper；非 Windows 回明確的不支援錯誤。
+//! issue 414 W5：主 CLI 的 `share` 只轉交隨附 helper（安裝後的位置見 `share_client` 的單元測試）；非 Windows 回明確的不支援錯誤。
 use std::{
     ffi::OsString,
     sync::{Arc, Mutex},
@@ -44,7 +44,7 @@ fn share_hands_over_to_the_sibling_helper_without_interpreting_arguments() {
     assert_eq!(calls.len(), 1);
     let (argv, env) = &calls[0];
     let expected = std::env::current_exe().unwrap().with_file_name("serialwrap-share.exe");
-    assert_eq!(argv[0], expected.as_os_str(), "只用同目錄 helper，不查 PATH");
+    assert_eq!(argv[0], expected.as_os_str(), "只用隨附 helper，不查 PATH");
     assert_eq!(argv[1..], ["share", "COM5", "--profile", "op3-template", "--json"].map(OsString::from));
     assert_eq!(*env, 0, "不得以環境變數傳遞任何內容");
     // 不帶 COM 時 helper 仍要收到 `share`，否則會被當成沒有參數的私有 pipe 模式。

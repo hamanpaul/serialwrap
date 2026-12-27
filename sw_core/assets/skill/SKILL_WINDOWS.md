@@ -523,7 +523,7 @@ systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 
 | `SHARE_PROBE_FAILED` | proc／windows | 視情況 | 無法從公開入口或本機 console 驗證分享 | 檢查網路後重新分享 |
 | `SHARE_PROVIDER_UNAVAILABLE` | proc／windows | 視情況 | cloudflared 缺少、結束或逾時 | 檢查安裝與對外連線後重新分享 |
 | `SHARE_TUNNEL_UNREACHABLE` | proc／posix | 視情況 | 無法取得代理或已認證分享的傳輸；沒有遠端停止證據，不會改連本機 daemon | 檢查 benches 的證據狀態；重新取得分享或 connect <代號> --close |
-| `SHARE_UNSUPPORTED` | proc／posix、windows | 否 | share 只支援 Windows，或缺少同目錄 helper | 在接著 UART 的 Windows 執行 |
+| `SHARE_UNSUPPORTED` | proc／posix、windows | 否 | share 只支援 Windows，或找不到隨附的 serialwrap-share.exe | 在接著 UART 的 Windows 執行 |
 | `SOCKET_ERROR` | cli_client／posix、windows | 視情況 | 連線失敗（connect 或 send／recv 的 OS 錯誤，或平台不支援 AF_UNIX） | 僅白名單唯讀方法可由 CLI 自動重試；其他方法先以 health.ping 確認 daemon 狀態再決定 |
 | `SOCKET_UNAVAILABLE` | proc／posix | 否 | socket 路徑存在但 connect 失敗（非 ENOENT 與 ECONNREFUSED），非 JSON 回應，以 stderr 行與 exit 2 表示 | 檢查 socket 路徑的權限與殘留檔案後重試 |
 | `SOURCE_RESERVED` | rpc、cli_local／posix、windows | 修正參數後 | 外部來源或 owner 使用 daemon 內部保留的 system 前綴 | 自動化使用 agent:<名>；人工操作使用 human:<名>，不可使用 system 或 system:* |

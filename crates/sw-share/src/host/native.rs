@@ -134,6 +134,13 @@ impl Site {
     fn program(&self, name: &str) -> PathBuf {
         self.bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     }
+    /// 隧道程式可放在程式目錄，或本使用者專屬的分享工作目錄（安裝版的程式目錄有完整性清單，不能放額外檔案）。
+    /// 兩處都要通過同一個摘要核對才會執行。
+    fn provider(&self) -> [PathBuf; 2] {
+        let beside = self.program("cloudflared");
+        let placed = self.base.join(beside.file_name().unwrap_or_default());
+        [beside, placed]
+    }
     fn exclusions(&self) -> Result<Exclusions, Failure> {
         let text = match self.config.as_ref().map(fs::read_to_string) {
             None => None,
@@ -371,7 +378,8 @@ impl ProviderChild for NativeProvider {
     }
 }
 struct NativeProviders {
-    program: PathBuf,
+    /// 依序尋找的位置；核對通過後只剩實際使用的那一個。
+    places: Vec<PathBuf>,
     dir: PathBuf,
     digest: String,
     /// 核對後保持開啟；Windows 上其他程序在分享期間不能改寫或替換這個檔案。
@@ -381,13 +389,16 @@ struct NativeProviders {
 }
 impl Providers for NativeProviders {
     fn verify(&mut self) -> Result<(), Failure> {
-        let missing = |_: io::Error| Failure::new(PROVIDER_UNAVAILABLE, format!("找不到或無法讀取 {}（需要 cloudflared {PROVIDER_VERSION}），未開啟任何 COM", self.program.display()));
-        let mut file = share_host::open_pinned(&self.program).map_err(missing)?;
+        let places = self.places.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" 或 ");
+        let missing = |_: io::Error| Failure::new(PROVIDER_UNAVAILABLE, format!("找不到或無法讀取 cloudflared {PROVIDER_VERSION}，請放在 {places}；未開啟任何 COM"));
+        let program = self.places.iter().find(|p| p.exists()).or(self.places.first()).cloned().unwrap_or_default();
+        let mut file = share_host::open_pinned(&program).map_err(missing)?;
         let mut hash = Sha256::new();
         io::copy(&mut file, &mut hash).map_err(missing)?;
         if hex(&hash.finalize()) != self.digest {
-            return Err(Failure::new(INTEGRITY_FAILED, format!("{} 的 SHA-256 與 cloudflared {PROVIDER_VERSION} 不符，未執行也未開啟任何 COM", self.program.display())));
+            return Err(Failure::new(INTEGRITY_FAILED, format!("{} 的 SHA-256 與 cloudflared {PROVIDER_VERSION} 不符，未執行也未開啟任何 COM", program.display())));
         }
+        self.places = vec![program];
         self.pinned = Some(file);
         Ok(())
     }
@@ -396,7 +407,8 @@ impl Providers for NativeProviders {
         // 明確給私有設定檔，避免採用使用者既有的 tunnel 設定或憑證。
         let config = self.dir.join("config.yml");
         fs::write(&config, "no-autoupdate: true\n").map_err(failed)?;
-        let mut command = Process::new(&self.program);
+        let Some(program) = self.pinned.as_ref().and(self.places.first()) else { return Err(failed(io::ErrorKind::NotFound.into())) };
+        let mut command = Process::new(program);
         command.args(["tunnel", "--config"]).arg(&config).args(["--no-autoupdate", "--url"]).arg(format!("http://{origin}"))
             .env_clear().current_dir(&self.dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         for key in ["SystemRoot", "SystemDrive", "windir"] {
@@ -717,7 +729,7 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         let stop_command = format!("& '{}' share stop", site.program("serialwrap").display().to_string().replace('\'', "''"));
         let parts = Parts {
             daemons: Box::new(NativeDaemons { program: site.program("serialwrapd"), root, com: com.clone(), registry: site.registry.clone(), first, children: home.children(&journal), stuck: stuck.clone() }),
-            providers: Box::new(NativeProviders { program: site.program("cloudflared"), dir, digest: site.digest.clone(), pinned: None, children: home.children(&journal), stuck: stuck.clone() }),
+            providers: Box::new(NativeProviders { places: site.provider().into(), dir, digest: site.digest.clone(), pinned: None, children: home.children(&journal), stuck: stuck.clone() }),
             public: Box::new(Dial { fake: site.fake.clone(), reply: None }),
             timer: Arc::new(WallTimer { begun: Instant::now(), stop: stop.clone() }),
             screen: Box::new(Terminal { json: options.json, stop_command, invited: invited.clone(), stop: stop.clone() }),
