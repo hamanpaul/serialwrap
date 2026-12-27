@@ -540,3 +540,94 @@ fn p9_retry_snapshot_does_not_mix_diagnostic_versions() {
         assert!(rows[0].get(key).is_none_or(|v| *v == PyValue::Null), "P9 不同版診斷必須留空：{key}");
     }
 }
+
+fn pause_console_hub(r: &ServiceRig) -> (std::sync::Arc<sw_core::human_console::hub::HubHandle>, PausedHub) {
+    let hub = r.mgr.console_hub_for_test("COM0").unwrap();
+    let gate = std::sync::Arc::new(sw_core::human_console::hub::StallGate::default());
+    hub.cmd.send(sw_core::human_console::hub::HubCmd::TestStall(gate.clone())).unwrap();
+    hub.waker.wake();
+    wait_until_within("舊 hub 已暫停", Duration::from_secs(30),
+        || gate.entered.load(std::sync::atomic::Ordering::Acquire));
+    (hub, PausedHub(gate))
+}
+
+/// V053-3ff146a-1：RPC 提早取樣 A，實際改綁 B→C 時必須等待 B。
+#[test]
+fn concurrent_bind_waits_for_actual_retired_hub() {
+    let r = ServiceRig::with_console_port_map(&[(BY_ID_A, free_port()), (BY_ID_B, free_port())], false);
+    let (entered, at_request) = crossbeam_channel::bounded(1);
+    let (resume, resume_rx) = crossbeam_channel::bounded(1);
+    r.mgr.set_bind_console_hooks_for_test(Some(Box::new(move || {
+        entered.send(()).unwrap();
+        sw_pal::fakes::settle::stall_until_ready("C 請求尚未送出", &resume_rx);
+        resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    })), None);
+    let svc = r.svc.clone();
+    let (done, result) = crossbeam_channel::bounded(1);
+    let first = std::thread::spawn(move || done.send(svc.rpc("session.bind", &sw_proto::pydict! {
+        "selector" => "COM0", "device_by_id" => "offline-C" })).unwrap());
+    at_request.recv_timeout(Duration::from_secs(30)).unwrap();
+    assert_eq!(r.call("session.bind", &format!(r#"{{"selector":"COM0","device_by_id":"{BY_ID_B}"}}"#)).get("ok"), Some(&PyValue::Bool(true)));
+    r.mgr.update_devices(&[scan_device(BY_ID_B, REAL_B, &[])]);
+    r.wait_state("COM0", "READY");
+    let address = endpoint(&r);
+    let (hub, paused) = pause_console_hub(&r);
+    let (waiting, at_wait) = crossbeam_channel::bounded(1);
+    r.mgr.set_bind_console_hooks_for_test(None, Some(Box::new(move || waiting.send(()).unwrap())));
+    resume.send(()).unwrap();
+    at_wait.recv_timeout(Duration::from_secs(30)).unwrap();
+    // 清單回來時，B 尚未關閉，C 的 bind 也必須仍在等待。
+    assert_eq!(r.mgr.list_sessions()[0].get("device_by_id").and_then(PyValue::as_str), Some("offline-C"));
+    assert!(!hub.status.exited.load(std::sync::atomic::Ordering::Acquire));
+    let early = result.recv_timeout(Duration::from_millis(150)).ok();
+    drop(paused);
+    let response = early.clone().unwrap_or_else(|| result.recv_timeout(Duration::from_secs(30)).unwrap()).unwrap();
+    first.join().unwrap();
+    assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)));
+    assert!(early.is_none(), "不可用早已結束的 A 回條代替 B");
+    let port = address.rsplit(':').next().unwrap().parse().unwrap();
+    assert!(sw_pal::console_tcp::bind_loopback_console_at(port).is_ok());
+}
+
+/// V053-3ff146a-2：A→B→A 的新 listener 也要等最早的 A 釋放固定埠。
+#[test]
+fn concurrent_return_to_a_reuses_original_fixed_port() {
+    let port = free_port();
+    let r = ServiceRig::with_console_ports(port);
+    let (_old, paused) = pause_console_hub(&r);
+    let (entered, at_wait) = crossbeam_channel::bounded(1);
+    let (resume, resume_rx) = crossbeam_channel::bounded(1);
+    r.mgr.set_bind_console_hooks_for_test(None, Some(Box::new(move || {
+        entered.send(()).unwrap();
+        sw_pal::fakes::settle::stall_until_ready("A→B 等待舊 A", &resume_rx);
+        resume_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    })));
+    let svc = r.svc.clone();
+    let first = std::thread::spawn(move || svc.rpc("session.bind", &sw_proto::pydict! {
+        "selector" => "COM0", "device_by_id" => BY_ID_B }));
+    at_wait.recv_timeout(Duration::from_secs(30)).unwrap();
+    let response = r.call("session.bind", &format!(r#"{{"selector":"COM0","device_by_id":"{BY_ID_A}"}}"#));
+    assert_eq!(response.get("ok"), Some(&PyValue::Bool(true)));
+    r.settle(); // 舊實作已完成隨機綁埠；修正後開埠工作停在舊 A 的關閉回條。
+    drop(paused);
+    resume.send(()).unwrap();
+    assert_eq!(first.join().unwrap().unwrap().get("ok"), Some(&PyValue::Bool(true)));
+    r.wait_state("COM0", "READY");
+    assert_eq!(endpoint(&r), format!("127.0.0.1:{port}"), "舊 A 在原期限內釋放時必須保留固定埠");
+}
+
+/// V053-3ff146a-3：一次 mux 建立失敗不能永久失去 console 或殺掉 actor。
+#[test]
+fn replacement_hub_creation_failure_recovers_on_clear() {
+    let port = free_port();
+    let r = ServiceRig::with_console_port_map(&[(BY_ID_A, free_port()), (BY_ID_B, port)], false);
+    r.console.as_ref().unwrap().fail_next_mux();
+    assert_eq!(r.call("session.bind", &format!(r#"{{"selector":"COM0","device_by_id":"{BY_ID_B}"}}"#)).get("ok"), Some(&PyValue::Bool(true)));
+    r.mgr.update_devices(&[scan_device(BY_ID_B, REAL_B, &[])]);
+    r.wait_state("COM0", "READY");
+    assert_eq!(r.call("session.clear", r#"{"selector":"COM0"}"#).get("ok"), Some(&PyValue::Bool(true)));
+    r.wait_state("COM0", "READY");
+    assert!(r.mgr.console_hub_for_test("COM0").is_some(), "資源恢復後 clear 必須重建缺少的 hub");
+    assert_eq!(endpoint(&r), format!("127.0.0.1:{port}"));
+    let _connected = greeting(&endpoint(&r));
+}

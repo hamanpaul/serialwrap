@@ -1195,6 +1195,10 @@ struct Shared {
     /// 一次性暫停點（重現 actor 處理 `DeviceOnline` 前插入的 release／shutdown／bind；wp510 第七次整包審查 High）。
     #[cfg(feature = "test-fakes")]
     bind_pre_device_online_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(feature = "test-fakes")]
+    bind_pre_request_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(feature = "test-fakes")]
+    bind_console_wait_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 只供測試：DeviceOnline 逾時後、登記送達義務前的交錯窗口。
     #[cfg(feature = "test-fakes")]
     bind_delivery_pre_register_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -9226,6 +9230,10 @@ impl SessionManager {
             #[cfg(feature = "test-fakes")]
             bind_pre_device_online_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
+            bind_pre_request_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            bind_console_wait_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
             bind_delivery_pre_register_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             spawned_workers: std::sync::atomic::AtomicUsize::new(0),
@@ -10192,6 +10200,11 @@ impl SessionManager {
         // 回覆即送 `BindDeadlineElapsed`（Python `bind_session` 以實時等待作業 `done`，`:3695-3710`）。
         let old_by_id = lock(&io.profile).device_by_id.clone();
         let old_hub = lock(&io.hub).clone();
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = lock(&self.shared.bind_pre_request_hook).take();
+            if let Some(hook) = hook { hook(); }
+        }
         let mut result = match self.shared.actor_of(&sid) {
             Some(actor) => actor.request_with_ack_notice(
                 |ack| SessionRequest::BindWithAck {
@@ -10211,6 +10224,11 @@ impl SessionManager {
         };
         if !is_ok(&result) || result.get("already_bound") == Some(&PyValue::Bool(true)) {
             return Ok(result);
+        }
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = lock(&self.shared.bind_console_wait_hook).take();
+            if let Some(hook) = hook { hook(); }
         }
         // P12：等待不持有 manager／actor 的鎖；同埠的下一次 attach 也在此等待後才啟動。
         if old_by_id != by_id {
@@ -11903,6 +11921,13 @@ impl SessionManager {
         hook: Box<dyn FnOnce() + Send>,
     ) {
         *lock(&self.shared.finish_attach_op_pre_lock_hook) = Some((by_id.to_string(), hook));
+    }
+
+    /// 暫停 RPC 送 actor 前或成功後等待關閉前，供並行改綁交握。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_bind_console_hooks_for_test(&self, before: Option<Box<dyn FnOnce() + Send>>, waiting: Option<Box<dyn FnOnce() + Send>>) {
+        *lock(&self.shared.bind_pre_request_hook) = before;
+        *lock(&self.shared.bind_console_wait_hook) = waiting;
     }
 
     /// 只供測試（test-fakes）：設定 `session.bind` 送出 `DeviceOnline` 之前的一次性暫停點（見 `bind_pre_device_online_hook`）。

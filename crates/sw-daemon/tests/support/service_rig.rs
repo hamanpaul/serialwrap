@@ -296,9 +296,14 @@ pub struct RigPtyFactory {
     native_com0com: bool,
     serial_console: Option<SerialConsoleMap>,
     opened_serial_consoles: Mutex<Vec<String>>,
+    mux_failure: Mutex<Option<sw_pal::traits::PalError>>,
 }
 
 impl RigPtyFactory {
+    /// 下一次 new_mux 模擬資源不足，之後自動恢復。
+    pub fn fail_next_mux(&self) {
+        *self.mux_failure.lock().unwrap() = Some(sw_pal::traits::PalError::plain(sw_pal::traits::PalErrorKind::Io, "測試 mux 資源不足"));
+    }
     /// 依建立順序的 (slave_path, io 參照)。
     pub fn created(&self) -> Vec<(String, sw_pal::fakes::console::FakeConsoleRef)> {
         self.created.lock().unwrap().clone()
@@ -344,6 +349,7 @@ impl ConsoleTransportFactory for RigPtyFactory {
         self.fake.slave_path_exists(path)
     }
     fn new_mux(&self) -> PalResult<Box<dyn sw_pal::console_mux::ConsoleMux>> {
+        if let Some(error) = self.mux_failure.lock().unwrap().take() { return Err(error); }
         if self.native_tcp {
             sw_pal::console_pty::NativeConsoleFactory::new(ConsoleKind::TcpTelnet).new_mux()
         } else {
@@ -844,6 +850,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_console(spec, Some(console))
     }
@@ -879,6 +886,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity(
             spec,
@@ -923,6 +931,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity_and_observers(
             spec,
@@ -972,6 +981,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         Self::build_with_code_identity_and_observers_and_clock(
             spec,
@@ -1031,6 +1041,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1058,6 +1069,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         Self::build_with_code_identity_and_observers_and_clock(
             RigSpec {
@@ -1108,6 +1120,7 @@ impl ServiceRig {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
             created: Mutex::new(Vec::new()), native_tcp: true, native_com0com: false,
             serial_console: None, opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         let mut options = ServiceRigBuildOptions::legacy(Some(factory), None, None, None, LoadedState::default(), None);
         for (by_id, port) in ports { options.console_ports.ports.insert((*by_id).into(), *port); }
@@ -1172,6 +1185,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: Some(map),
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1209,6 +1223,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: Some(map),
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1233,6 +1248,7 @@ impl ServiceRig {
             native_com0com,
             serial_console,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1263,6 +1279,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         Self::build_formula_line_quiet_with_console(spec, Some(console))
     }
@@ -1364,6 +1381,7 @@ impl ServiceRig {
             native_com0com: false,
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
+            mux_failure: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity(
             spec,
