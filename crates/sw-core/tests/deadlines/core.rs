@@ -286,3 +286,27 @@ fn j24_human_suppression_before_one_ns_and_at_deadline() {
     // _human_active_locked 含 60 秒端點。
     h.boundary(h.clock.mono_ns() + 60_000_000_001, "login");
 }
+
+
+#[test]
+fn j27_state_query_does_not_wait_for_unrelated_tx_fence() {
+    let mut fence = None;
+    let h = DeadlineRig::new(|c, _| {
+        c.state = SessionState::Ready;
+        c.last_error = None;
+        fence = Some(c.deps.fence.clone());
+    });
+    let fence = fence.unwrap();
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    let writer = std::thread::spawn(move || fence.with(|_| {
+        entered_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    }));
+    entered_rx.recv().unwrap();
+    // 模擬 OS 提交持鎖；唯讀查詢沒有到期工作，不能順帶等待 TX fence。
+    let result = h.actor.request(SessionRequest::GetState, Duration::from_millis(200));
+    release_tx.send(()).unwrap();
+    writer.join().unwrap();
+    assert!(result.is_ok(), "閒置期限重評阻塞唯讀查詢：{result:?}");
+}

@@ -8615,18 +8615,15 @@ impl SessionCore {
         effects.extend(self.reboot_recovery_tick(now));
         effects.extend(self.reprobe_tick(now));
         // P8 Task 8（SC-35）：probe 窗口與 manager 標記的 flash-critical 期間都不升 READY（Python `_flash_busy_locked`）。
-        let flash_off = self
-            .deps
-            .fence
-            .with(|f| f.flash_mode == FlashMode::Off && !f.flash_critical);
         if self.is_passthrough()
             && self.state == SessionState::Attached
             && self.generations.conn_epoch.is_some()
             && self.stop.is_none()
-            && flash_off
             && self.quiet_since.is_some_and(|since| {
                 now.saturating_sub(since) as f64 / 1_000_000_000.0 >= PASSTHROUGH_READY_QUIET_S
             })
+            // 只有到期的 passthrough 轉態才讀 TX fence；一般查詢不能等 OS 提交釋鎖。
+            && self.deps.fence.with(|f| f.flash_mode == FlashMode::Off && !f.flash_critical)
         {
             self.reset_reprobe_progress();
             self.set_last_error(None, None);
@@ -8656,6 +8653,10 @@ impl SessionCore {
 
     /// P7 Task 5：`reconcile_readiness` 的單一 session 部分（`_prepare_reprobe_locked`＋worker 寫入前最終驗證）。
     fn reprobe_tick(&mut self, now: Mono) -> Vec<Effect> {
+        // 無重探資格時不刷新 probe 的 TCP lease 閘門，避免一般查詢等待無關的 TX 提交。
+        if !(self.state == SessionState::Ready && self.quiet.pending)
+            && !crate::reprobe::is_reprobe_prompt_error(self.state.as_str(), self.last_error.as_deref())
+        { return Vec::new(); }
         if self.first_reprobe_at.is_some_and(|at| now < at) { return Vec::new(); }
         if self.shutdown_requested
             || self.stop.is_some()
