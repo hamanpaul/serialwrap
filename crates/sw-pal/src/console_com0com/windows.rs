@@ -57,6 +57,7 @@ struct ReadQueue {
 }
 
 struct Com0comState {
+    absent_completions: AtomicU32,
     reads: Mutex<ReadQueue>,
     write_error: Mutex<Option<PalError>>,
     write_start: Mutex<()>,
@@ -357,6 +358,7 @@ pub fn open(port: &str) -> PalResult<Box<dyn ConsoleIo>> {
     let (writer_tx, writer_rx) = bounded(WRITER_CHANNEL_CAPACITY);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let state = Arc::new(Com0comState {
+        absent_completions: AtomicU32::new(0),
         reads: Mutex::new(ReadQueue {
             receiver,
             buffered: VecDeque::new(),
@@ -446,6 +448,11 @@ pub(crate) fn api_call_counts(id: u64) -> (u32, u32) {
     })
 }
 
+#[cfg(feature = "test-fakes")]
+pub(crate) fn absent_completions(id: u64) -> u32 {
+    state_for(id).map_or(0, |state| state.absent_completions.load(Ordering::SeqCst))
+}
+
 fn read_loop(handle: HANDLE, sender: Sender<ReaderEvent>, state: Arc<Com0comState>) {
     let event = match create_event() {
         Ok(event) => event,
@@ -494,18 +501,20 @@ fn write_loop(handle: HANDLE, receiver: Receiver<Vec<u8>>, state: Arc<Com0comSta
                 Ok(WriteStart::Pending(pending)) => finish_write_overlapped(handle, pending),
                 Err(error) => Err(error),
             };
-            match result {
-                Ok(count) if count > 0 => offset += count,
-                Ok(_) => {
-                    state.fail_writer(PalError::plain(
-                        PalErrorKind::Io,
-                        "com0com console overlapped write 未前進",
-                    ));
-                    return;
+            if state.stopping.load(Ordering::SeqCst) { return; }
+            match super::classify_write(&result) {
+                super::WriteDisposition::Progress(count) => offset += count,
+                super::WriteDisposition::DropDisplay => {
+                    // 只丟本 console 的顯示；最多清掉一個固定容量，不追逐持續到達的 RX。
+                    // handle 與 reader 保留，下一筆新輸出再試。UART／WAL 不在此 worker 上。
+                    for _ in 0..WRITER_CHANNEL_CAPACITY {
+                        if receiver.try_recv().is_err() { break; }
+                    }
+                    state.absent_completions.fetch_add(1, Ordering::SeqCst);
+                    break;
                 }
-                Err(_) if state.stopping.load(Ordering::SeqCst) => return,
-                Err(error) => {
-                    state.fail_writer(error);
+                super::WriteDisposition::Remove => {
+                    state.fail_writer(result.unwrap_err());
                     return;
                 }
             }

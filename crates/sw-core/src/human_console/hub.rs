@@ -16,7 +16,7 @@ use std::time::Duration;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use sw_pal::console_mux::{ConsoleMux, MuxEntry, MuxEvent, MuxId};
 use sw_pal::console_pty::{ConsoleListener, ConsoleTransportFactory, KeepAlive};
-use sw_pal::traits::{Clock, IoWaker, ReadOutcome};
+use sw_pal::traits::{Clock, IoWaker, ReadOutcome, PalErrorKind};
 use sw_pal::{ConsoleKind, Platform, PtyPair};
 use sw_proto::constants::telnet::TELNET_GREETING;
 use sw_proto::constants::{
@@ -107,6 +107,8 @@ pub struct HubCritical {
 
 /// hub 對外可讀的狀態。
 pub struct HubStatus {
+    /// SC-29：沒有開成時也保留原因，公開清單不必依賴 console 已登記。
+    pub serial_console: Mutex<Option<SerialConsoleStatus>>,
     pub endpoint: Mutex<Option<String>>,
     pub listener_up: AtomicBool,
     pub rx_dropped_chunks: AtomicU64,
@@ -166,6 +168,7 @@ impl Default for HubStatus {
 impl HubStatus {
     pub fn new() -> HubStatus {
         HubStatus {
+            serial_console: Mutex::new(None),
             endpoint: Mutex::new(None),
             listener_up: AtomicBool::new(false),
             rx_dropped_chunks: AtomicU64::new(0),
@@ -226,6 +229,22 @@ impl HubStatus {
         }
         w.push_back(line);
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct SerialConsoleStatus {
+    pub port: String,
+    pub connected: bool,
+    pub error: Option<String>,
+}
+
+struct SerialRetry {
+    port: String,
+    last_client_id: Option<String>,
+    next: Option<Mono>,
+    failures: u32,
+    last_error: Option<String>,
+    ever_opened: bool,
 }
 
 /// actor 持有的 hub 句柄；所有方法永不阻塞。
@@ -420,6 +439,7 @@ pub(crate) fn spawn_hub_with_generation(
         by_cid: HashMap::new(),
         closed_before_adopt: VecDeque::new(),
         active_serial_consoles: HashMap::new(),
+        serial_retry: None,
         listener: None,
         parked_listener: None,
         next_id: 1,
@@ -505,6 +525,8 @@ struct Hub {
     closed_before_adopt: VecDeque<String>,
     /// 實際已加入 mux 的 com0com console；close_all/remove_client 時同步移除。
     active_serial_consoles: HashMap<MuxId, String>,
+    /// 每 session 最多一個設定；跟 hub 一起退休，絕不交給另一塊板的新 hub。
+    serial_retry: Option<SerialRetry>,
     listener: Option<MuxId>,
     /// 達 Telnet 上限時暫停 accept：listener 自 mux 移出暫存於此（SC-31(d)）。
     parked_listener: Option<Box<dyn ConsoleListener>>,
@@ -556,7 +578,7 @@ impl Hub {
             }
             // (b)
             let now = self.clock.mono_ns();
-            let to_scan = Duration::from_nanos(self.next_scan.saturating_sub(now));
+            let to_scan = Duration::from_nanos(self.next_deadline().saturating_sub(now));
             let idle = if self.pending.is_empty() {
                 Duration::from_millis(200)
             } else {
@@ -586,6 +608,7 @@ impl Hub {
                         Err(_) => break,
                     }
                 }
+                self.retry_serial();
                 self.maybe_scan();
                 self.flush_pending();
                 self.flush_rings();
@@ -643,6 +666,7 @@ impl Hub {
                 self.process_mux_event(ev, epoch_snapshot);
             }
             // peer scan（以注入的 Clock 計算到期）
+            self.retry_serial();
             self.maybe_scan();
             // (f) pending FIFO
             self.flush_pending();
@@ -677,7 +701,7 @@ impl Hub {
         let critical = Arc::clone(&self.critical);
         let waker = Arc::clone(&self.settle_waker);
         sw_pal::fakes::settle::ParkSpec::new(what)
-            .wake_at(self.next_scan)
+            .wake_at(self.next_deadline())
             .pending(move || {
                 let flushable = match front {
                     Some(true) => !data.is_full(),
@@ -726,6 +750,9 @@ impl Hub {
         for cid in taken.close {
             if let Some(id) = self.by_cid.get(&cid).copied() {
                 self.remove_client(id, false);
+            } else if self.serial_retry.as_ref().is_some_and(|r| r.last_client_id.as_ref() == Some(&cid)) {
+                // I/O 撤除後仍記住原 id，明確移除必須取消尚未到期的重開。
+                self.close_serial();
             } else {
                 if self.closed_before_adopt.len() >= CONSOLE_HUB_CTRL_QUEUE {
                     self.closed_before_adopt.pop_front();
@@ -797,6 +824,7 @@ impl Hub {
         for id in ids {
             self.remove_client(id, notify);
         }
+        if !notify { self.cancel_serial(); }
     }
 
     /// issue 329（BC-39 L1）：保留 `keep` 的 console（fd、路徑、ring 不動），其餘照 [`Self::close_everything`] 關閉；`keep`
@@ -811,6 +839,7 @@ impl Hub {
         for id in ids {
             self.remove_client(id, false);
         }
+        if self.active_serial_consoles.is_empty() { self.cancel_serial(); }
         self.keep_unadopted.retain(|cid, _| keep.contains(cid));
         for cid in keep {
             if !self.by_cid.contains_key(cid) {
@@ -848,7 +877,12 @@ impl Hub {
         let Some(client) = self.clients.remove(&id) else {
             return;
         };
-        self.active_serial_consoles.remove(&id);
+        if let Some(port) = self.active_serial_consoles.remove(&id) {
+            crate::daemon_log::line(crate::daemon_log::Level::Info,
+                &format!("serial console 關閉（com={} port={port}）", self.com));
+            if notify { self.serial_failed("console I/O 中斷或裝置消失".into()); }
+            else { self.cancel_serial(); }
+        }
         self.by_cid.remove(&client.cid);
         if let Some(MuxEntry::Io(io)) = self.mux.remove(id) {
             io.close();
@@ -974,49 +1008,11 @@ impl Hub {
                 if close_generation != self.close_gen || close_generation != requested_generation {
                     return;
                 }
-                match self.factory.open_com0com_console(&port) {
-                    Ok(io) => {
-                        let id = self.alloc_id();
-                        if let Err(e) = self.mux.add_io(id, io) {
-                            self.warn(format!(
-                                "serial console 開啟失敗（com={} port={port}）：{}",
-                                self.com, e.py_message
-                            ));
-                            return;
-                        }
-                        self.active_serial_consoles.insert(id, port.clone());
-                        let cid = self.new_client_id();
-                        self.stream_lifetime += 1;
-                        let lifetime = self.stream_lifetime;
-                        let now = self.clock.mono_ns();
-                        self.insert_client(
-                            id,
-                            HubClient {
-                                cid: cid.clone(),
-                                lifetime,
-                                kind: ConsoleTransportKind::Com0com,
-                                ring: OutRing::new(CONSOLE_OUT_RING_BYTES),
-                                telnet: None,
-                                attached_at: now,
-                                pty_path: None,
-                                _keepalive: None,
-                            },
-                        );
-                        self.pending
-                            .push_back(Pending::Control(ControlEvent::ConsoleConnected {
-                                client_id: cid,
-                                client_lifetime: lifetime,
-                                label: format!("serial:{port}"),
-                                vtty: port,
-                                kind: ConsoleTransportKind::Com0com,
-                                close_gen: self.close_gen,
-                            }));
-                    }
-                    Err(e) => self.warn(format!(
-                        "serial console 開啟失敗（com={} port={port}）：{}",
-                        self.com, e.py_message
-                    )),
-                }
+                if self.serial_retry.as_ref().is_some_and(|r| r.port == port) { return; }
+                self.close_serial();
+                self.serial_retry = Some(SerialRetry { port, next: Some(self.clock.mono_ns()),
+                    last_client_id: None, failures: 0, last_error: None, ever_opened: false });
+                self.retry_serial();
             }
             HubCmd::Out { client_id, item } => {
                 let Some(id) = self.by_cid.get(&client_id).copied() else {
@@ -1040,6 +1036,77 @@ impl Hub {
             #[cfg(feature = "test-fakes")]
             HubCmd::TestBeforeRx(gate) => self.stall_before_rx = Some(gate),
         }
+    }
+
+    fn next_deadline(&self) -> Mono {
+        self.serial_retry.as_ref().and_then(|r| r.next).map_or(self.next_scan, |n| n.min(self.next_scan))
+    }
+
+    fn cancel_serial(&mut self) {
+        self.serial_retry = None;
+        if let Some(status) = self.status.serial_console.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            status.connected = false;
+            status.error = Some("console 已主動關閉".into());
+        }
+    }
+
+    fn close_serial(&mut self) {
+        let ids: Vec<_> = self.active_serial_consoles.keys().copied().collect();
+        for id in ids { self.remove_client(id, false); }
+        self.cancel_serial();
+    }
+
+    fn serial_failed(&mut self, error: String) {
+        let Some(retry) = self.serial_retry.as_mut() else { return; };
+        retry.failures = retry.failures.saturating_add(1).min(6);
+        let seconds = (1u64 << (retry.failures - 1)).min(30);
+        retry.next = Some(self.clock.mono_ns().saturating_add(secs_ns(seconds as f64)));
+        let port = retry.port.clone();
+        let changed = retry.last_error.as_ref() != Some(&error);
+        retry.last_error = Some(error.clone());
+        *self.status.serial_console.lock().unwrap_or_else(|e| e.into_inner()) = Some(SerialConsoleStatus {
+            port: port.clone(), connected: false, error: Some(error.clone()),
+        });
+        if changed { self.warn(format!("serial console 開啟／I/O 失敗（com={} port={port}）：{error}", self.com)); }
+    }
+
+    fn retry_serial(&mut self) {
+        if !self.serial_retry.as_ref().and_then(|r| r.next).is_some_and(|n| n <= self.clock.mono_ns()) { return; }
+        // 重開與初次開啟都受 critical close-all 約束，不能在 release 後復活。
+        if self.process_critical() { return; }
+        let Some(retry) = self.serial_retry.as_ref() else { return; };
+        let port = retry.port.clone();
+        let reopening = retry.ever_opened;
+        let io = match self.factory.open_com0com_console(&port) {
+            Ok(io) => io,
+            Err(error) => { self.serial_failed(error.py_message); return; }
+        };
+        // 開埠期間若已要求關閉，尚未加入 mux 的唯一 handle 直接釋放。
+        if self.process_critical() || self.serial_retry.is_none() { io.close(); return; }
+        let id = self.alloc_id();
+        if let Err(error) = self.mux.add_io(id, io) {
+            self.serial_failed(error.py_message); return;
+        }
+        self.active_serial_consoles.insert(id, port.clone());
+        let cid = self.new_client_id();
+        self.stream_lifetime += 1;
+        let lifetime = self.stream_lifetime;
+        self.insert_client(id, HubClient { cid: cid.clone(), lifetime,
+            kind: ConsoleTransportKind::Com0com, ring: OutRing::new(CONSOLE_OUT_RING_BYTES),
+            telnet: None, attached_at: self.clock.mono_ns(), pty_path: None, _keepalive: None });
+        if let Some(retry) = self.serial_retry.as_mut() {
+            retry.next = None; retry.failures = 0; retry.last_error = None; retry.ever_opened = true;
+            retry.last_client_id = Some(cid.clone());
+        }
+        *self.status.serial_console.lock().unwrap_or_else(|e| e.into_inner()) = Some(SerialConsoleStatus {
+            port: port.clone(), connected: true, error: None,
+        });
+        crate::daemon_log::line(crate::daemon_log::Level::Info,
+            &format!("serial console {}（com={} port={port}）", if reopening { "重開" } else { "開啟" }, self.com));
+        self.pending.push_back(Pending::Control(ControlEvent::ConsoleConnected {
+            client_id: cid, client_lifetime: lifetime, label: format!("serial:{port}"),
+            vtty: port, kind: ConsoleTransportKind::Com0com, close_gen: self.close_gen,
+        }));
     }
 
     fn start_listener(&mut self) {
@@ -1140,7 +1207,7 @@ impl Hub {
                 pty_path: None,
                 _keepalive: None,
             };
-            let _ = Self::write_ring(&mut *self.mux, id, &mut client.ring);
+            let _ = Self::write_ring(&mut *self.mux, id, &mut client.ring, client.kind == ConsoleTransportKind::Com0com);
             self.insert_client(id, client);
             let endpoint = self
                 .status
@@ -1247,7 +1314,7 @@ impl Hub {
             }
             MuxEvent::Writable(id) => {
                 if let Some(client) = self.clients.get_mut(&id) {
-                    if Self::write_ring(&mut *self.mux, id, &mut client.ring).is_err() {
+                    if Self::write_ring(&mut *self.mux, id, &mut client.ring, client.kind == ConsoleTransportKind::Com0com).is_err() {
                         self.remove_client(id, true);
                     }
                 }
@@ -1398,11 +1465,18 @@ impl Hub {
     }
 
     /// 寫出 ring front；`Err` 表示 io 已失效。
-    fn write_ring(mux: &mut dyn ConsoleMux, id: MuxId, ring: &mut OutRing) -> Result<(), ()> {
+    fn write_ring(mux: &mut dyn ConsoleMux, id: MuxId, ring: &mut OutRing, serial: bool) -> Result<(), ()> {
         while let Some(front) = ring.front() {
             match mux.try_write(id, front) {
                 Ok(0) => break,
                 Ok(n) => ring.consume(n),
+                Err(error) if serial && error.kind == PalErrorKind::TimedOut => {
+                    // 替身直接回傳完成逾時；原生 PAL 的 worker 在完成時做同樣分類。
+                    let remaining = front.len();
+                    ring.consume(remaining);
+                    ring.clear_display();
+                    break;
+                }
                 Err(_) => return Err(()),
             }
         }
@@ -1415,7 +1489,7 @@ impl Hub {
         for id in ids {
             let failed = match self.clients.get_mut(&id) {
                 Some(client) if !client.ring.is_empty() => {
-                    Self::write_ring(&mut *self.mux, id, &mut client.ring).is_err()
+                    Self::write_ring(&mut *self.mux, id, &mut client.ring, client.kind == ConsoleTransportKind::Com0com).is_err()
                 }
                 _ => false,
             };

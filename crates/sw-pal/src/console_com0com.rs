@@ -3,7 +3,21 @@
 //! （與 P4 的 `com0com.rs`（setupc 安裝／移除 helper）不同。）
 
 use crate::console_pty::ConsoleIo;
-use crate::traits::PalResult;
+use crate::traits::{PalResult, PalErrorKind};
+
+/// 已完成的 OS 寫入結果；不能用於 `try_write` 的佇列滿載回傳值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteDisposition { Progress(usize), DropDisplay, Remove }
+
+/// SC-29／issue 393：沒有前進只是 peer 尚未開啟，真正 I/O 錯誤才撤除 handle。
+pub fn classify_write(result: &PalResult<usize>) -> WriteDisposition {
+    match result {
+        Ok(0) => WriteDisposition::DropDisplay,
+        Ok(n) => WriteDisposition::Progress(*n),
+        Err(e) if e.kind == PalErrorKind::TimedOut => WriteDisposition::DropDisplay,
+        Err(_) => WriteDisposition::Remove,
+    }
+}
 
 #[cfg(unix)]
 pub mod posix;

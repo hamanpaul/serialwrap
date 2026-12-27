@@ -2864,6 +2864,35 @@ impl Shared {
         }
     }
 
+    /// SC-29：清單中的設定與執行結果來自目前 hub，不混入退休 hub 的診斷。
+    fn annotate_serial_console(&self, io: &SessionIo, row: &mut PyDict) {
+        let by_id = lock(&io.profile).device_by_id.clone();
+        if row.get("device_by_id").and_then(PyValue::as_str).is_some_and(|id| id != by_id) { return; }
+        let Some(pair) = self.windows_serial_console.as_ref().and_then(|map| map.0.get(&by_id)) else { return; };
+        let status = lock(&io.hub).as_ref().and_then(|hub| lock(&hub.status.serial_console).clone())
+            .filter(|status| status.port == pair.console_port);
+        let serial = pydict! {
+            "transport" => "com0com", "console_port" => pair.console_port.clone(),
+            "peer_port" => pair.peer_port.clone(),
+            "connected" => status.as_ref().is_some_and(|status| status.connected),
+            "error" => status.as_ref().map(|status| status.error.clone()).unwrap_or_else(|| Some("console 尚未開啟".into()))
+        };
+        row.insert("serial_console", PyValue::Dict(serial.clone()));
+        if let Some(PyValue::List(consoles)) = row.0.get_mut("consoles") {
+            for console in consoles {
+                if let PyValue::Dict(console) = console {
+                    if console.get("vtty").and_then(PyValue::as_str) == Some(pair.console_port.as_str()) {
+                        console.insert("transport", PyValue::from("com0com"));
+                        console.insert("peer_port", PyValue::from(pair.peer_port.clone()));
+                    }
+                }
+            }
+        }
+        if let Some(PyValue::Dict(session)) = row.0.get_mut("session") {
+            session.insert("serial_console", PyValue::Dict(serial));
+        }
+    }
+
     /// actor 的 `session` 公開欄位（GetState）。
     fn session_public(&self, sid: &str) -> Option<PyDict> {
         self.send_console_scan(sid);
@@ -2881,6 +2910,7 @@ impl Shared {
         if let Some(e) = lock(&self.inner).sessions.get(sid) {
             s.insert("alias", PyValue::from(e.profile.alias.clone()));
             annotate_console_port(&mut s, lock(&e.io.console_binding).clone());
+            self.annotate_serial_console(&e.io, &mut s);
         }
         Some(s)
     }
@@ -2896,6 +2926,7 @@ impl Shared {
         if let Some(e) = lock(&self.inner).sessions.get(sid) {
             s.insert("alias", PyValue::from(e.profile.alias.clone()));
             annotate_console_port(&mut s, lock(&e.io.console_binding).clone());
+            self.annotate_serial_console(&e.io, &mut s);
         }
         Ok(s)
     }
@@ -3069,11 +3100,6 @@ impl Shared {
         *lock(&io.hub) = hub.clone();
         let configured_yaml_alias =
             (profile_source == "yaml-target").then(|| profile.alias.clone());
-        let serial_console_port = self
-            .windows_serial_console
-            .as_ref()
-            .and_then(|map| map.0.get(&profile.device_by_id))
-            .map(|pair| pair.console_port.clone());
         // agent log 檔名以平台 Clock 的本地時間組成（Python `time.strftime` 本地時間；審查 F34）。
         core.set_capture_env(crate::capture::CaptureEnv {
             clock: Some(self.clock.clone()),
@@ -3110,7 +3136,6 @@ impl Shared {
             hub_input_epoch: input_epoch_pub,
             hub_generation: 0,
             bind_console_watches: Vec::new(),
-            serial_console_port,
             pumps: HashMap::new(),
             open_jobs: JobQueue::new("open", &self.clock, self.background_jobs.clone()),
             persist_jobs: JobQueue::new("persist", &self.clock, self.background_jobs.clone()),
@@ -6585,8 +6610,6 @@ struct ManagerExec {
     hub_input_epoch: Arc<AtomicU64>,
     hub_generation: u64,
     bind_console_watches: Vec<ConsoleBindWatch>,
-    /// 07 D-12：此 session 設定的 com0com console-side 埠。
-    serial_console_port: Option<String>,
     /// P6 Task 6（07 D-15(5)）：每個 epoch 一條 human TX pump。
     pumps: HashMap<u64, crate::human_console::human_tx::HumanTxPump>,
     /// 開埠工作者：`OpenBridge` 的同步開埠在 actor 外執行，完成以 `BridgeOpened` 回報（sol-backfill p5 #2）。
@@ -8696,7 +8719,11 @@ impl EffectExecutor for ManagerExec {
                         *lock(&self.io.current_rx) = self.rx.clone();
                     }
                 }
-                if let Some(port) = self.serial_console_port.as_ref() {
+                // 依當前裝置查設定；異板改綁後的新 hub 不能沿用舊板的 console 埠。
+                let by_id = lock(&self.io.profile).device_by_id.clone();
+                let serial_port = self.shared.windows_serial_console.as_ref()
+                    .and_then(|map| map.0.get(&by_id)).map(|pair| pair.console_port.clone());
+                if let Some(port) = serial_port.as_ref() {
                     if let Some(hub) = self.hub.as_ref() {
                         if hub
                             .cmd
@@ -9895,6 +9922,7 @@ impl SessionManager {
                     || row.get("console_endpoint").and_then(PyValue::as_str) == a.endpoint.as_deref())) {
                 annotate_console_port(&mut row, snapshot);
             }
+            self.shared.annotate_serial_console(&io, &mut row);
             row
         }).collect()
     }
@@ -11197,10 +11225,14 @@ impl SessionManager {
             return Ok(console_not_ready(selector));
         };
         self.shared.send_console_scan(&sid);
-        Ok(with_raw_selector(
-            self.shared.request(&sid, req, timeout)?,
-            selector,
-        ))
+        let is_list = matches!(req, SessionRequest::ConsoleList);
+        let mut response = self.shared.request(&sid, req, timeout)?;
+        if is_list {
+            if let Some(entry) = lock(&self.shared.inner).sessions.get(&sid) {
+                self.shared.annotate_serial_console(&entry.io, &mut response);
+            }
+        }
+        Ok(with_raw_selector(response, selector))
     }
 
     /// interactive_send／status／close 只帶 interactive_id，以 manager 的索引路由；查無 → `INTERACTIVE_NOT_FOUND`。
