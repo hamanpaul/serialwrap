@@ -113,20 +113,69 @@ fn daemon_releases_top_pages_after_temporary_allocations() {
         return;
     }
     let _platform = sw_pal::native_daemon();
-    // 預熱統計本身的配置，再建立確實寫入的暫存頁（允許走 mmap）。
+    // 每份小於產品 mmap 分界；統計容器先配置，避免其成長釘住 heap 頂端。
+    let mut blocks = Vec::with_capacity(128);
     for _ in 0..4 { std::hint::black_box(anonymous_kib()); }
     let before = anonymous_kib();
-    let mut blocks = Vec::with_capacity(16);
-    for i in 0..16 { blocks.push(vec![i as u8; 64 * 1024]); }
+    let arena_before = unsafe { libc::mallinfo2() };
+    for i in 0..128 { blocks.push(vec![i as u8; 8 * 1024]); }
+    let arena_peak = unsafe { libc::mallinfo2() };
     for (i, block) in blocks.iter().enumerate() {
         assert!(block.iter().all(|byte| *byte == i as u8));
     }
+    assert_eq!(arena_peak.hblks, arena_before.hblks, "頂端歸還測試不能靠 mmap 配置通過");
+    assert_eq!(arena_peak.hblkhd, arena_before.hblkhd, "mmap 配置量必須維持不變");
+    assert!(arena_peak.uordblks >= arena_before.uordblks + 1024 * 1024,
+        "1 MiB 暫存必須確實來自 arena：{} -> {} bytes", arena_before.uordblks, arena_peak.uordblks);
     let peak = anonymous_kib();
     assert!(peak >= before + 960, "暫存配置必須實際觸及至少 960 KiB：{before} -> {peak}");
     while blocks.pop().is_some() {}
     let after = anonymous_kib();
     eprintln!("匿名頁 KiB：配置前 {before}，峰值 {peak}，釋放後 {after}");
     assert!(after <= before + 64, "釋放後仍留下超過 64 KiB 暫存頁：{before} -> {after}");
+}
+
+/// 中型配置須由正式組裝點設的 mmap 分界生效；與 arena 頂端歸還分開驗證。
+#[test]
+fn daemon_maps_medium_allocations_after_startup_holes_are_consumed() {
+    const CHILD: &str = "SW_V053_MMAP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "daemon_maps_medium_allocations_after_startup_holes_are_consumed", "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("MALLOC_TRIM_THRESHOLD_")
+            .env_remove("MALLOC_TOP_PAD_")
+            .env_remove("MALLOC_MMAP_THRESHOLD_")
+            .env_remove("MALLOC_MMAP_MAX_")
+            .env_remove("MALLOC_ARENA_MAX")
+            .env_remove("GLIBC_TUNABLES")
+            .output().unwrap();
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "隔離 mmap 分界測試失敗：\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    // 先給定較高分界，正式 native_daemon 必須覆寫；不能依賴主機的 glibc 預設值。
+    assert_eq!(unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 2 * 1024 * 1024) }, 1);
+    let _platform = sw_pal::native_daemon();
+    const BLOCK: usize = 32 * 1024;
+    // 允許重用既有 arena 空洞；工作量超過全部既有空槽再加 64 份中型配置。
+    let count = unsafe { libc::mallinfo2() }.fordblks / BLOCK + 64;
+    let mut blocks = Vec::with_capacity(count);
+    let before = unsafe { libc::mallinfo2() };
+    for i in 0..count { blocks.push(vec![i as u8; BLOCK]); }
+    let peak = unsafe { libc::mallinfo2() };
+    for (i, block) in blocks.iter().enumerate() {
+        assert!(block.iter().all(|byte| *byte == i as u8));
+    }
+    eprintln!("32 KiB 暫存 {count} 份，啟動空槽 {} bytes，mmap 筆數 {} -> {}，mmap bytes {} -> {}",
+        before.fordblks, before.hblks, peak.hblks, before.hblkhd, peak.hblkhd);
+    assert!(peak.hblks >= before.hblks + 32, "既有空洞用完後至少 32 份中型配置須走 mmap");
+    assert!(peak.hblkhd >= before.hblkhd + 32 * BLOCK, "mmap bytes 必須涵蓋至少 1 MiB 中型暫存");
+    while blocks.pop().is_some() {}
+    let after = unsafe { libc::mallinfo2() };
+    assert_eq!(after.hblks, before.hblks, "全部中型配置釋放後須解除 mmap");
+    assert_eq!(after.hblkhd, before.hblkhd, "不得留下 mmap 暫存頁");
 }
 
 /// 結案後才空出的 arena 中段頁也須歸還；保留交錯的小配置，不能只靠頂端 free。
