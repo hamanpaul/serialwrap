@@ -24,7 +24,7 @@ python3 scripts/rust/bench_v053/run.py <子命令> ...
 | `rx` | 115200 baud 持續接收、boot-quiet 窗口、整批灌入的每 MB CPU | 兩個 guard 列只防退步 |
 | `wal` | 63 MiB WAL 的啟動、最新 50 筆、尾端範圍查詢、單次 `wal.range` 峰值記憶體 | WAL 樣板為固定內容，兩版逐位元組相同 |
 | `startup` | 1／4／8 條 session 的啟動到可用 | |
-| `mgmt` | `daemon start`、`doctor`、`setup` 重跑 | 一律在空的 user＋pid＋mount＋net namespace 內跑，做不到就是證據不足 |
+| `mgmt` | 已安裝入口的 `daemon start`、`doctor`、`setup`，以及外部安裝包再安裝 | 兩側都需完整安裝包；一律在空的 user＋pid＋mount＋net namespace 內跑，做不到就是證據不足 |
 | `memory` | 閒置、READY、4／8 條 session、1000 命令後、5 次 capture 後、重啟峰值的 RSS／anon | |
 | `mixed` | 多 session 同時收發的混合負載 CPU | |
 | `all` | 依序跑上面全部 | 耗時很長，只在安靜的主機上跑 |
@@ -41,6 +41,48 @@ python3 scripts/rust/bench_v053/run.py <子命令> ...
 - `--wait-quiet SEC`：每輪前最多等 SEC 秒讓 load 降下來；等不到就照實量，最後判 INVALID。
 - `--out DIR`：輸出目錄，預設在 `/tmp` 底下新建。**輸出含主機名稱，不得放進版本庫、也不得提交**。
 - `--keep`：保留沙箱目錄，除錯用。
+
+## 工作成果驗證（W1～W5）
+
+每筆數字都要有完成證據。CLI 必須結束碼為 0、輸出完整 JSON 且 `ok: true`；RPC 同樣要求
+`ok: true`，再核對各情境的成果。核對在計時或 CPU 取樣結束後進行，失敗只留下原因與輸出摘要，
+不回傳該筆毫秒數。worker 異常退出、收尾失敗或殘留行程也會清除該次數值。
+
+- 查詢：ping 必須有 `pong`；session 的筆數、COM 與初始裝置集合必須相符；status 必須是本次 daemon 的 PID、執行狀態與 session 數。
+- 命令：只接受無錯誤的 `done`，輪詢有總期限；echo 與短 cat 必須包含完整預期輸出。大輸出另以送端完成紀錄及全量 WAL 證明傳輸完成，stdout 依 Python 基線的 131,072 字元視窗核對尾段，並依 BC-22 裁掉已知字面 prompt（含同行尾綴）；必要 post-TX RX 被視窗裁掉時必須回 `partial=true`，不能把契約允許的視窗裁切當成傳輸失敗。capture 逐頁讀完，依基線逐塊 `clean_text`、略過空塊後重播保留與正常淘汰；錯誤內容、游標或不明終態均拒收。
+- RX／混合負載：核對假板實送量與 WAL 實收量；boot-quiet 必須實際觀測到靜默窗。混合負載另外核對每個命令時槽與 console 收到的完整內容。
+- WAL：依沙箱原始 WAL 核對查詢的序號、筆數與 payload；文字查詢依 Python 基線的文字正規化規則比對。空回應不能充當完成證據。
+- 隔離：HOME、TMPDIR、XDG 與 SERIALWRAP 路徑不可缺漏，解析 `..` 與 symlink 後仍須留在沙箱；建立目錄前先檢查。PATH 第一段必須是沙箱替身，只允許沙箱與標準系統目錄；systemctl、loginctl、sudo、journalctl 都是假指令。
+
+大輸出與 capture 的固定 1／2／4／10 MB 負載使用獨立核對後釘住的 SHA-256，摘要涵蓋命令回顯、全部負載與字面 prompt。
+固定列為 `[12345.678901] wlan0: STA aa:bb:cc:dd:ee:ff IEEE 802.11: associated (aid 1)` 加 CRLF，
+每 65,536 bytes 重新從列首填充，末塊裁至指定 bytes；摘要不在量測時呼叫假板產生器推導。
+因此即使送端、WAL 與 capture 同時出現等長錯誤內容，也無法取樣。未登記摘要的負載一律拒收。
+capture 的 `from_seq` 必須晚於送出前水位，且分別不晚於命令 TX 與第一筆 RX；UART 已寫入後，RX 可以先於 TX 確認紀錄落入 WAL。
+`last_seq` 必須等於最後一筆實際納入的非空 RX 序號。完整設定要求五個互異 capture ID，記憶體取樣前仍須逐一按原 ID 重新讀完五份成果。
+
+`mgmt` 必須同時指定 `--base-bundle`、`--cand-bundle`，接受完整版本目錄或含 `versions/` 的發行根目錄。
+工具先核對 manifest、SHA256SUMS、runtime／Python 樹／資產摘要及兩個執行檔的身分，再複製到沙箱內執行；
+缺少安裝包就回報「缺少安裝包」，不退回裸執行檔。兩側各自在全新安裝根目錄進行初次安裝，之後量：
+
+| 指標 | 入口與完成條件 | 門檻 |
+|---|---|---|
+| `mgmt.setup_rerun_ms` | 外部安裝包的 setup 再安裝；須有成功 update 步驟、正確版本目錄、清單、current-release 與安裝入口 | 沿用 170 ms |
+| `mgmt.setup_installed_ms` | 已安裝入口重跑 setup；須有 applied 紀錄且安裝仍完整 | 僅公布 |
+| `mgmt.doctor_ms` | 已安裝入口；整體成功、必要 checks 完整，Python／PyYAML 有實際版本 | 沿用原門檻 |
+| `mgmt.daemon_start_ms` | 已安裝入口；本次 socket 回報正確 PID、版本、WAL 路徑且預期 session 全部 READY | 沿用原門檻 |
+
+```bash
+python3 -m scripts.rust.bench_v053 mgmt \
+  --base-bin <基準 bin> --cand-bin <候選 bin> \
+  --base-bundle <基準完整安裝包> --cand-bundle <候選完整安裝包> \
+  --quick --rounds 1 --out /tmp/sw.bench-mgmt
+```
+
+原始 JSON 只新增排程紀錄的 `run_details`（輪次、側別與 extras）；管理情境在 extras 的
+`validated_outputs` 留下已驗證 JSON，`rejected_outputs` 保留拒收時的 JSON、原始輸出與錯誤；
+未產生數字的原因放在 `unreported`。既有欄位不變，舊原始檔仍可
+使用 `report` 重算；新增欄位不會替舊資料補上完成證據，也不會讓缺輪或 quick 資料通過。
 
 ## 公平性與隔離
 
@@ -154,3 +196,17 @@ C6 收尾（X14～X17）：hub 空閒時第一塊 RX 立即喚醒；處理後開
 tracer 會交付受測程式的訊號（含 SIGTRAP），明確拒絕缺段、巢狀、多段與未結束標記；Python `-O` 不會停用這些檢查。受測程式失敗時保留其退出碼，資料不能當作通過證據。
 
 X2 的查詢預算由獨立 `x2_append_file_status_query_budget` 斷言驗證；保留全部即時觀測的現況會失敗，不能用刪檔重建相容性測試通過取代成本上限。X4 另有原始碼守門；只把 `trim_to_limit` 的快取讀取還原成 `self.text.chars().count()`，該守門就必須失敗。
+
+## 成果核對與 console 隔離
+
+Linux `doctor` 必須包含完整安裝入口的全部檢查，且必要項目成功；只有產品既定的 advisory 項目可依 advisory 回報。runtime 的 Python／PyYAML 必須有實際版本。`READY` 同時核對每一組 COM 與裝置配對。WAL 尾端查詢以穩定磁碟快照決定範圍，另驗證 daemon 自報序號，必須讀到最後 20 筆及正確內容。
+
+假板大輸出沿用每 65,536 bytes 重新從固定列開頭填充的工作量。前景 1 MB／4 MB 命令先以送端完成紀錄、實送量及 WAL 全量內容核對傳輸，再呼叫 Python 基線的 RX 視窗與 stdout 擷取方法，精確比對 131,072 字元視窗內的輸出尾段；不要求 stdout 保存整份負載。所有成果核對都在計時結束後執行。
+
+五次 10 MB capture 同樣先以送端及 WAL 證明全量傳輸；每個 WAL RX 塊各自呼叫基線 `clean_text`，略過空塊後以 `BackgroundCapture.add_chunk` 重播保留與淘汰，核對保留尾段、終態、絕對游標、`lost` 與 `dropped_chunks`。五份必須有不同的命令 ID，記憶體取樣前再按各自原 ID 完整分頁讀回並驗證，拒收只剩最新一份的情況。每份 `from_seq` 必須晚於送出前 WAL 水位且不晚於該命令的 TX；`last_seq` 必須等於最後一筆清理後非空、實際納入 capture 的 RX 序號。正常淘汰可通過，缺段或錯誤淘汰紀錄仍拒收。boot-quiet RX 記錄查詢前的單調時刻及最後一個 byte 的送出時刻，整段工作必須落在觀測期限內。
+
+使用 console 的 worker（`idle_console1`、`command_echo`、`mixed_main`）強制建立私有 devpts；host 對照仍保留主機 PID 視野。既有 pidns 與 mgmt worker 同樣使用私有 devpts。user namespace 將啟動者映射為 namespace 內的 root，讓 devpts 掛載可執行；基準與候選使用相同身分。所有掛載步驟必須成功，缺少 namespace 能力即拒收。開啟 console 前核對 devpts 與外層不同、daemon 在同一 mount namespace，且該 PTY 的 master 確由該 daemon 持有；開啟後再次核對，才進入 raw 模式或寫入。HOME、XDG 與服務管理替身仍全部位於拋棄式沙箱。
+
+新增的送出時刻與靜默窗證據只放在原始資料的額外欄位；既有原始檔仍可用 `report` 重算。本節修正不會把舊資料的失敗或證據不足改成通過。
+
+worker 先將整個 `/run` 掛成私有 tmpfs，再建立 `user` 與 `systemd/system` 目錄，不依賴主機已存在掛載點；即使外層 `/run` 為空也能執行。管理情境使用其中的 `systemd/system` 存在標記，供 WSL 的 on-demand setup 判定前置條件；manager socket 保持不存在，服務管理仍全部走替身。缺少這個標記時 setup 會提出修改 WSL 設定的 `pending_sudo`，該結果仍須拒收，不能產生量測數字。
