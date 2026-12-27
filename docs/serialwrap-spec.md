@@ -1277,7 +1277,7 @@ targets:
 | P5 | Windows 在 bind 前設定 SO_EXCLUSIVEADDRUSE，accepted socket 使用 SO_LINGER={1,0}，關閉以 TCP reset 避免等待狀態阻擋立即重綁（尚未送出的 console 輸出會丟棄）；POSIX 不啟用 SO_REUSEPORT，拒絕第二個 listener。 |
 | P6 | session actor 結束時停止並等待 hub 回收 listener；daemon 停止與移除 session 均釋放 port。 |
 
-P7～P9 收斂（優先於上表 P4 的保留範圍）：listener 只在同一個 session、同一個 `device_by_id` 內跨 attach／clear／換 template 保留。與 0.5.2 相同，`session.bind` 改變 `device_by_id` 時更換全新 hub：清掉 primary 與清單，新裝置的 reader 僅持有新 hub 的 RX 通道，舊 hub 從此不可能收到新板資料；舊 hub 收到停止後自行關閉全部 clients 與 listener 並結束（P11）。RPC 在 actor 外最多等待兩秒確認舊 hub 已關閉；逾時記一次 WARNING 並照常成功，清單不受等待影響。同固定 port 在此次等待後仍無法綁定時依 P3 退回隨機（P12）。原 close-all 計數僅續接在途連線登記的拒收規則，資料隔離不依賴它。下次 attach 依新裝置設定重建。設定 port 只以同一次裝置掃描確認的名稱集合比對，`COM20` 與 `\\.\COM20` 任一種設定名稱均有效；切換這兩個名稱仍斷線重連，但固定 port 不變。名稱歧義或同板名稱設定衝突時不採用並記 WARNING 原因。
+P7～P9 收斂（優先於上表 P4 的保留範圍）：listener 只在同一個 session、同一個 `device_by_id` 內跨 attach／clear／換 template 保留。與 0.5.2 相同，`session.bind` 改變 `device_by_id` 時更換全新 hub：清掉 primary 與清單，新裝置的 reader 僅持有新 hub 的 RX 通道，舊 hub 從此不可能收到新板資料；舊 hub 收到停止後自行關閉全部 clients 與 listener 並結束（P11）。RPC 在 actor 外最多等待兩秒確認舊 hub 已關閉；逾時記一次 WARNING 並照常成功，清單不受等待影響。並行改綁各自等待 actor 實際退役的 hub 回條；後續 attach 要用尚未釋放的固定埠時，共用該回條與原始兩秒截止時間。同固定 port 在此次等待後仍無法綁定時依 P3 退回隨機（P12）。替代 hub 的 mux 或執行緒建立失敗時記錄 WARNING，下次 attach（含 clear）會重建缺少的 hub。原 close-all 計數僅續接在途連線登記的拒收規則，資料隔離不依賴它。下次 attach 依新裝置設定重建。設定 port 只以同一次裝置掃描確認的名稱集合比對，`COM20` 與 `\\.\COM20` 任一種設定名稱均有效；切換這兩個名稱仍斷線重連，但固定 port 不變。名稱歧義或同板名稱設定衝突時不採用並記 WARNING 原因。
 
 設定 port、實際端點、失敗原因與所屬 `device_by_id` 以一份不可變資料整份替換；清單在登記取樣時短暫取用，取得 actor 端點後再比對同份不可變資料的版本，不等待 hub 或在途作業；版本不同時該次診斷留空。只有列的裝置相同且端點相符時才補入這份診斷（RELEASED 與 stale 列維持既有端點語意）；不同時不帶出診斷欄位（尚無有效設定時亦省略），不得將 B 的 port 或端點列於 A 名下。既有全部 actor 共用三秒期限不因 console 診斷而延長。
 

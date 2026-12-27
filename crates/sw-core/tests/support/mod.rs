@@ -1329,6 +1329,10 @@ impl EffectExecutor for RigExec {
 
     fn execute(&mut self, e: Effect, tx: &sw_core::mailbox::ControlSender, safety: &sw_core::mailbox::ControlSender) {
         match e {
+            Effect::WatchBindConsole { receipt, .. } => {
+                // sans-IO 執行器沒有實體 hub；真實關閉回條由 daemon loopback 回歸驗證。
+                let _ = receipt.try_send(None);
+            }
             Effect::Reply(reply, result) => {
                 let _ = reply.try_send(result);
             }
@@ -4171,6 +4175,7 @@ impl P6HarnessState {
 fn effect_kind(e: &Effect) -> &'static str {
     match e {
         Effect::Reply(..) => "Reply",
+        Effect::WatchBindConsole { .. } => "WatchBindConsole",
         Effect::PublishBinding { .. } => "PublishBinding",
         Effect::AdoptBridge { .. } => "AdoptBridge",
         Effect::OpenBridge { .. } => "OpenBridge",

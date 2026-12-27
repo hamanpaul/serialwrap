@@ -308,6 +308,31 @@ impl PendingPty {
     }
 }
 
+/// 一次實際退役的 hub 與它的原始期限；關閉後可供多個 RPC／開埠工作觀察。
+/// 不保留 client 或 RX 通道，新裝置只能使用新 hub。
+pub struct ConsoleRetirement {
+    closed: Receiver<()>,
+    port: Option<u16>,
+    deadline: Instant,
+}
+
+impl ConsoleRetirement {
+    fn wait(&self) -> bool {
+        #[cfg(feature = "test-fakes")]
+        let _settle = sw_pal::fakes::settle::park(
+            sw_pal::fakes::settle::ParkSpec::new("P12 等待實際退役 hub").stall(),
+        );
+        self.closed.recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
+            != Err(crossbeam_channel::RecvTimeoutError::Timeout)
+    }
+}
+
+struct ConsoleBindWatch {
+    reply: crate::mailbox::Reply,
+    sender: Sender<Option<Arc<ConsoleRetirement>>>,
+    retired: Option<Arc<ConsoleRetirement>>,
+}
+
 /// actor executor 與 manager 共享的 per-session I/O 狀態。
 struct SessionIo {
     sid: Mutex<String>,
@@ -327,6 +352,7 @@ struct SessionIo {
     console_binding: Mutex<Option<Arc<ConsoleBinding>>>,
     /// P11：僅管理端取目前 hub；reader 只持有開埠時取得的獨立 tap。
     hub: Mutex<Option<Arc<crate::human_console::hub::HubHandle>>>,
+    console_retirements: Mutex<Vec<Arc<ConsoleRetirement>>>,
 }
 
 /// manager 的 session 鏡像（selector 解析、rank、管理操作用；狀態本身以 actor 為準）。
@@ -3025,6 +3051,7 @@ impl Shared {
             next_pty_token: AtomicU64::new(0),
             console_binding: Mutex::new(None),
             hub: Mutex::new(None),
+            console_retirements: Mutex::new(Vec::new()),
         });
         let mailbox = Mailbox::new(MAILBOX_CONTROL_CAP, MAILBOX_DATA_CHUNKS_CAP);
         // P6 Task 9：每 session 一個 ConsoleHub；只有 PAL 無法建立 mux 時略過（Windows 使用 WinConsoleMux）。
@@ -3034,7 +3061,7 @@ impl Shared {
             mailbox.control_sender(),
             mailbox.data_sender(),
             self.clock.clone(),
-            input_epoch_pub,
+            input_epoch_pub.clone(),
         )
         .ok()
         .map(Arc::new);
@@ -3079,6 +3106,9 @@ impl Shared {
             workers: workers.clone(),
             runners: HashMap::new(),
             hub,
+            hub_input_epoch: input_epoch_pub,
+            hub_generation: 0,
+            bind_console_watches: Vec::new(),
             serial_console_port,
             pumps: HashMap::new(),
             open_jobs: JobQueue::new("open", &self.clock, self.background_jobs.clone()),
@@ -6550,6 +6580,10 @@ struct ManagerExec {
     runners: HashMap<u64, OpRunner>,
     /// P6 Task 9：該 session 的 ConsoleHub（RX 分流、console I/O）。
     hub: Option<Arc<crate::human_console::hub::HubHandle>>,
+    /// hub 建立失敗時仍保留 actor 的輸入屏障與登記世代，供下次 attach 重建。
+    hub_input_epoch: Arc<AtomicU64>,
+    hub_generation: u64,
+    bind_console_watches: Vec<ConsoleBindWatch>,
     /// 07 D-12：此 session 設定的 com0com console-side 埠。
     serial_console_port: Option<String>,
     /// P6 Task 6（07 D-15(5)）：每個 epoch 一條 human TX pump。
@@ -6690,6 +6724,12 @@ impl OpenCtx {
             if bound.by_id == by_id && bound.endpoint.is_some() { return bound.endpoint.clone(); }
         }
         let requested = self.console_port_for(&by_id);
+        // A→B→A：所有尚未釋放的同埠 hub 共用各自原始截止時間，不另起兩秒。
+        let retiring = lock(&self.io.console_retirements).clone();
+        // listener 尚在建立、端點未發布時，也可能占住所需固定埠。
+        for old in retiring.iter().filter(|old| requested.is_some() && (old.port.is_none() || old.port == requested)) {
+            old.wait();
+        }
         let (done, reply) = crossbeam_channel::bounded(1);
         let (shared, io, com) = (self.shared.clone(), self.io.clone(), self.com.clone());
         hub.cmd.send(crate::human_console::hub::HubCmd::BindListener { bind: Box::new(move || {
@@ -7737,8 +7777,20 @@ enum OpenJobKind {
 }
 
 impl ManagerExec {
+    fn ensure_console_hub(&mut self, tx: &ControlSender) {
+        if self.hub.is_some() { return; }
+        self.hub = crate::human_console::hub::spawn_hub_with_generation(
+            self.com(), self.shared.console.clone(), tx.clone(), self.data.clone(),
+            self.shared.clock.clone(), self.hub_input_epoch.clone(), self.hub_generation,
+        ).map(Arc::new).map_err(|error| {
+            self.shared.warn(format!("console hub 建立失敗：{error:?}；下次 attach 重試"));
+        }).ok();
+        *lock(&self.io.hub) = self.hub.clone();
+    }
+
     /// 把開埠工作交給本 session 的開埠工作者；結果以 `BridgeOpened` 回送（actor 已結束時交回收者排空）。
     fn submit_open_job(&mut self, tx: &ControlSender, kind: OpenJobKind) {
+        self.ensure_console_hub(tx);
         let ctx = OpenCtx {
             profile_generation: self.io.profile_generation.load(Ordering::SeqCst),
             shared: self.shared.clone(),
@@ -8533,23 +8585,37 @@ impl EffectExecutor for ManagerExec {
             }
         }
         match e {
+            Effect::WatchBindConsole { reply, receipt } => {
+                self.bind_console_watches.push(ConsoleBindWatch { reply, sender: receipt, retired: None });
+            }
             Effect::Reply(reply, result) => {
+                if let Some(index) = self.bind_console_watches.iter().position(|watch| watch.reply.same_channel(&reply)) {
+                    let watch = self.bind_console_watches.remove(index);
+                    let _ = watch.sender.try_send(watch.retired);
+                }
                 let _ = reply.try_send(result);
             }
             Effect::PublishBinding { by_id, bind_gen } => {
                 if lock(&self.io.profile).device_by_id != by_id {
-                    // P11：換掉整個 hub，舊、新 reader 永遠沒有共用的輸出通道。
-                    // 只送 shutdown；P12 的有界等待在 RPC thread，actor 仍可回應清單。
+                    // P11：全新 hub 與通道；actor 只登記回條，RPC／開埠工作在 actor 外等待。
                     if let Some(old) = self.hub.take() {
+                        self.hub_generation = old.close_generation() + 1;
+                        let retired = Arc::new(ConsoleRetirement {
+                            closed: old.closed.clone(),
+                            port: lock(&self.io.console_binding).as_ref()
+                                .and_then(|binding| binding.endpoint.as_ref())
+                                .and_then(|endpoint| endpoint.rsplit(':').next()?.parse().ok()),
+                            deadline: Instant::now() + Duration::from_secs(2),
+                        });
+                        let mut retiring = lock(&self.io.console_retirements);
+                        retiring.retain(|item| item.closed.try_recv() != Err(crossbeam_channel::TryRecvError::Disconnected));
+                        retiring.push(retired.clone());
+                        for watch in &mut self.bind_console_watches {
+                            if watch.retired.is_none() { watch.retired = Some(retired.clone()); }
+                        }
                         old.shutdown();
-                        self.hub = crate::human_console::hub::spawn_hub_with_generation(
-                            self.com(), self.shared.console.clone(), tx.clone(), self.data.clone(),
-                            self.shared.clock.clone(), old.input_epoch.clone(), old.close_generation() + 1,
-                        ).map(Arc::new).map_err(|error| {
-                            self.shared.warn(format!("console hub 建立失敗：{error:?}"));
-                        }).ok();
                     }
-                    *lock(&self.io.hub) = self.hub.clone();
+                    self.ensure_console_hub(tx);
                     *lock(&self.io.console_binding) = None;
                 }
                 let mut inner = lock(&self.shared.inner);
@@ -10199,7 +10265,7 @@ impl SessionManager {
         // SPEC-GAP 2（編排者 2026-11-11）：BindWait 期限以實時起算，actor 受理等待時以 `WaitAck::Bind` 告知，期限到仍未
         // 回覆即送 `BindDeadlineElapsed`（Python `bind_session` 以實時等待作業 `done`，`:3695-3710`）。
         let old_by_id = lock(&io.profile).device_by_id.clone();
-        let old_hub = lock(&io.hub).clone();
+        let (receipt_tx, receipt_rx) = crossbeam_channel::bounded(1);
         #[cfg(feature = "test-fakes")]
         {
             let hook = lock(&self.shared.bind_pre_request_hook).take();
@@ -10207,7 +10273,8 @@ impl SessionManager {
         }
         let mut result = match self.shared.actor_of(&sid) {
             Some(actor) => actor.request_with_ack_notice(
-                |ack| SessionRequest::BindWithAck {
+                |ack| SessionRequest::BindWithConsoleAck {
+                    receipt: receipt_tx,
                     by_id: by_id.clone(),
                     ack,
                     opening_token,
@@ -10230,16 +10297,10 @@ impl SessionManager {
             let hook = lock(&self.shared.bind_console_wait_hook).take();
             if let Some(hook) = hook { hook(); }
         }
-        // P12：等待不持有 manager／actor 的鎖；同埠的下一次 attach 也在此等待後才啟動。
-        if old_by_id != by_id {
-            if let Some(hub) = old_hub {
-                #[cfg(feature = "test-fakes")]
-                let _settle = sw_pal::fakes::settle::park(
-                    sw_pal::fakes::settle::ParkSpec::new("P12 等待舊 hub 關閉").stall(),
-                );
-                if hub.closed.recv_timeout(Duration::from_secs(2)) == Err(crossbeam_channel::RecvTimeoutError::Timeout) {
-                    self.shared.warn(format!("console hub 關閉超過 2 秒（session={sid}）；改綁已成功，舊 hub 繼續收尾"));
-                }
+        // P12：回條由實際執行 PublishBinding 的 actor 配對，不受並行 RPC 的事前取樣影響。
+        if let Ok(Some(retired)) = receipt_rx.try_recv() {
+            if !retired.wait() {
+                self.shared.warn(format!("console hub 關閉超過 2 秒（session={sid}）；改綁已成功，舊 hub 繼續收尾"));
             }
         }
         // BC-34 H1：改綁到等待名稱穩定的裝置（指定正式名稱或別名）→ 結束等待，照改綁結果處理（手動路徑優先）。

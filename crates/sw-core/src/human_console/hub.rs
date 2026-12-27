@@ -452,7 +452,7 @@ pub(crate) fn spawn_hub_with_generation(
             hub.run();
             drop(closed_tx);
         })
-        .expect("建立 ConsoleHub thread");
+        .map_err(|error| sw_pal::traits::PalError::plain(sw_pal::traits::PalErrorKind::Io, &format!("建立 ConsoleHub thread：{error}")))?;
     Ok(HubHandle {
         cmd: cmd_tx,
         rx: rx_tx,

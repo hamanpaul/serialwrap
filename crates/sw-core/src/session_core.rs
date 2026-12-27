@@ -332,6 +332,13 @@ pub enum SessionRequest {
         ack: crossbeam_channel::Sender<crate::mailbox::WaitAck>,
         opening_token: Option<u64>,
     },
+    /// manager 的改綁請求另外取得實際舊 hub 的關閉回條，不使用 RPC 事前快照。
+    BindWithConsoleAck {
+        by_id: String,
+        ack: crossbeam_channel::Sender<crate::mailbox::WaitAck>,
+        opening_token: Option<u64>,
+        receipt: crossbeam_channel::Sender<Option<Arc<crate::session_manager::ConsoleRetirement>>>,
+    },
     /// S2-PAR-wp510r R3（設計 C7、§3.1.4 W6 協定的同步接受）：manager 把預開 handle（帳本紀錄 `token`）交給既有 session
     /// 之前先同步詢問。actor 可接受時（by_id 相符、非 RELEASED、無停止、無 bridge、無其他保管在途）記下
     /// `external_attach{token}` 並發 `Effect::ClaimOffered` 把紀錄轉為本 session 所有，`open_now` 時立即以
@@ -387,6 +394,11 @@ pub enum SessionRequest {
 /// `SessionCore::on_event` 的輸出效果；由 actor executor 執行（sans-IO）。
 pub enum Effect {
     Reply(Reply, Result<PyDict, PyErr>),
+    /// 綁定請求與內部關閉回條配對；不改變對外 RPC 回應。
+    WatchBindConsole {
+        reply: Reply,
+        receipt: crossbeam_channel::Sender<Option<Arc<crate::session_manager::ConsoleRetirement>>>,
+    },
     /// actor 已套用的綁定事實；先於 RPC 回覆同步 manager，回覆逾時也不撤銷。
     /// T14：只同步既成事實與撤銷舊義務，Open／Pending／Permanent 均執行，不啟動 I/O。
     PublishBinding {
@@ -4159,6 +4171,11 @@ impl SessionCore {
                 ack,
                 deadline,
             } => self.release_request_with_ack(source, reason, reply, Some(ack), deadline, now),
+            SessionRequest::BindWithConsoleAck { by_id, ack, opening_token, receipt } => {
+                let mut effects = vec![Effect::WatchBindConsole { reply: reply.clone(), receipt }];
+                effects.extend(self.handle_request(SessionRequest::BindWithAck { by_id, ack, opening_token }, reply, now));
+                effects
+            }
             SessionRequest::BindWithAck { .. } if self.drain_in_progress() => {
                 vec![Effect::Reply(reply, Ok(self.session_recovering_reply(now)))]
             }
