@@ -212,21 +212,52 @@ impl QuietState {
         if profile.template.platform == "passthrough" {
             return QuietTransition::None;
         }
-        let mut window = last_chars(&self.boot_banner_tail, BOOT_BANNER_TAIL_CHARS).to_string();
+        let window = self.window_with(chunk);
+        let transition = self.judge_window(&window, patterns);
+        match transition {
+            QuietTransition::Armed => {
+                // `_update_boot_quiet_locked`（`session_manager.py:4560-4564`）：banner 即開機證據，先解除
+                // 非同步 reboot 的證據等待，再照舊重臂 quiet（`arm` 本身不清等待、不延長 reconfirm deadline）。
+                self.note_boot_evidence();
+                self.arm(now);
+            }
+            QuietTransition::Cleared => self.clear_quiet(),
+            QuietTransition::None => {
+                self.boot_banner_tail = last_chars(&window, BOOT_BANNER_TAIL_CHARS).to_string();
+            }
+        }
+        transition
+    }
+
+    /// 只複製 [`QuietState::would_transition`] 用到的欄位，沿用既有緩衝。
+    pub(crate) fn copy_judgement_from(&mut self, other: &QuietState) {
+        self.boot_quiet_until = other.boot_quiet_until;
+        self.boot_banner_tail.clone_from(&other.boot_banner_tail);
+    }
+
+    /// 這塊 RX 現在交給 [`QuietState::on_rx_text_with`] 是否會改變判定；不改狀態（C9 合併發布前的內容檢查）。
+    pub(crate) fn would_transition(&self, chunk: &str, patterns: &TemplatePatterns) -> bool {
+        self.judge_window(&self.window_with(chunk), patterns) != QuietTransition::None
+    }
+
+    fn window_with(&self, chunk: &str) -> String {
+        let tail = last_chars(&self.boot_banner_tail, BOOT_BANNER_TAIL_CHARS);
+        let mut window = String::with_capacity(tail.len() + chunk.len());
+        window.push_str(tail);
         window.push_str(chunk);
-        if detect_boot_banner(&window) {
-            // `_update_boot_quiet_locked`（`session_manager.py:4560-4564`）：banner 即開機證據，先解除
-            // 非同步 reboot 的證據等待，再照舊重臂 quiet（`arm` 本身不清等待、不延長 reconfirm deadline）。
-            self.note_boot_evidence();
-            self.arm(now);
+        window
+    }
+
+    /// `window` 為先前尾段加上新內容；只判定、不改狀態。
+    fn judge_window(&self, window: &str, patterns: &TemplatePatterns) -> QuietTransition {
+        if detect_boot_banner(window) {
             return QuietTransition::Armed;
         }
-        let tail = last_chars(&window, BOOT_BANNER_TAIL_CHARS).to_string();
-        self.boot_banner_tail = tail.clone();
         if self.boot_quiet_until == 0 {
             return QuietTransition::None;
         }
-        if matches_any_bootloader_regex(&tail, &patterns.bootloader).is_some() {
+        let tail = last_chars(window, BOOT_BANNER_TAIL_CHARS);
+        if matches_any_bootloader_regex(tail, &patterns.bootloader).is_some() {
             return QuietTransition::None;
         }
         // #234 `boot_done_regex`：profile 宣告的開機完成訊號（如 askconsole「Please press Enter to activate this
@@ -236,8 +267,7 @@ impl QuietState {
             if pattern.pattern().is_empty() {
                 continue;
             }
-            if pattern.search_ok(&tail) == Some(true) {
-                self.clear_quiet();
+            if pattern.search_ok(tail) == Some(true) {
                 return QuietTransition::Cleared;
             }
         }

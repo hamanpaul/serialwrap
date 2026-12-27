@@ -323,6 +323,13 @@ impl RxObserver for CoordRx {
             coord.rx_observer(com, data);
         }
     }
+
+    fn needs_immediate_rx(&self, com: &str) -> bool {
+        self.0.upgrade().is_some_and(|coord| {
+            let shared = lock(&coord.shared);
+            shared.rx_buffers.contains_key(com) || shared.active_com.as_deref() == Some(com)
+        })
+    }
 }
 
 /// detection 期間的 [`ProbeTransport`]（Python `_BridgeProbe`）。

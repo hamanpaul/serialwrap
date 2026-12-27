@@ -1,0 +1,402 @@
+//! 0.5.3 C9：低速接收的合併發布。
+//!
+//! reader 照常立即讀取並記下到達時間；沒有人在等這些資料時，相隔很近的小段先留在這裡，最多
+//! [`RX_HOLD_WINDOW_NS`] 才一次寫入 WAL、通知 observer、寫入 RX 視窗、送 hub 與 actor。距上次發布已滿一個窗口的
+//! 第一段一律立即發布。情況表見 `docs/serialwrap-spec.md` 的「低速接收合併」。
+//!
+//! 預設不合併：actor 每次停下來等事件之前才發許可（[`RxShared::permit_rx_hold`]），處理任何非 RX 事件之前先收回許可
+//! 並把保留的資料拿走（[`RxShared::settle_held_rx`]）。許可、保留內容與發布都在同一把鎖內，由需要資料的執行緒自己
+//! 發布，不必喚醒 reader 再等它回覆，沒有漏喚醒的窗口。
+//!
+//! 鎖序：`receive_publication` → 本鎖 → WAL／observer／dispatch gate state／RX 視窗／hub 排序鎖。呼叫端不得持有後列
+//! 任一把鎖；鎖內送 data lane 只用 `try_send`。
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use sw_pal::traits::{Clock, PalError, PalErrorKind};
+use sw_proto::pycompat::{clean_text, decode_utf8_replace_cow};
+
+use crate::Mono;
+use crate::human_console::hub::HubTap;
+use crate::mailbox::{DataEvent, DataSender};
+use crate::quiet_gate::QuietState;
+use crate::template_patterns::TemplatePatterns;
+use crate::tx_writer::EvidenceGap;
+use crate::uart_bridge::{RawPublicationToken, RxObserver, RxShared, append_rx_wal};
+use crate::wal::WalWriter;
+
+/// 合併窗口：自上次發布起算，保留的資料最晚在此之後發布。`poll` 以毫秒進位，實際等待不超過 20 ms。
+pub const RX_HOLD_WINDOW_NS: Mono = 16_000_000;
+/// 單次讀到超過此長度時不保留（高速或大量輸出沿用逐段發布）。
+pub const RX_HOLD_CHUNK_MAX: usize = 256;
+/// 保留內容達到此長度即發布。
+pub const RX_HOLD_BYTES_MAX: usize = 1024;
+
+/// 保留的資料發布時要用到的依賴；reader 啟動時裝上、結束時取下。
+pub(crate) struct HoldSink {
+    pub(crate) com: String,
+    pub(crate) epoch: u64,
+    pub(crate) wal: Arc<WalWriter>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) hub: Option<HubTap>,
+    pub(crate) data: DataSender,
+    pub(crate) observers: Vec<Arc<dyn RxObserver>>,
+    pub(crate) after_rx_append: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) warning_sink: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+/// actor 發的許可：到 `processed` 為止的 RX 都已處理，而且沒有任何工作在等 RX。
+struct Permit {
+    epoch: u64,
+    processed: u64,
+    /// actor 目前的開機判定狀態；reader 據此判斷新資料會不會改變判定，會的話立即發布。
+    quiet: QuietState,
+    patterns: Arc<TemplatePatterns>,
+}
+
+struct Held {
+    bytes: Vec<u8>,
+    /// 最後一段的到達時間。
+    last_at: Mono,
+    rx_seq: u64,
+    deadline: Mono,
+    publication: Option<RawPublicationToken>,
+}
+
+#[derive(Default)]
+struct HoldState {
+    sink: Option<Arc<HoldSink>>,
+    permit: Option<Permit>,
+    held: Option<Held>,
+    /// 已發布但 data lane 已滿的事件，由 reader（可阻塞）或 actor 接手。與 `held` 不會同時存在。
+    undelivered: Option<DataEvent>,
+    /// 最近一次發布的時間（逐段與合併都算）。
+    last_publish: Option<Mono>,
+    /// 最後一筆合併發布的 RX 序號。
+    published_seq: u64,
+    /// 最後一筆已送進 data lane 的合併發布序號。
+    lane_seq: u64,
+    gaps: Vec<EvidenceGap>,
+}
+
+/// [`RxShared`] 內的保留區。
+#[derive(Default)]
+pub(crate) struct RxHold(Mutex<HoldState>);
+
+/// reader 剛讀到的一段。
+pub(crate) struct Arrival<'a> {
+    pub(crate) raw: &'a [u8],
+    pub(crate) at: Mono,
+    pub(crate) rx_seq: u64,
+    pub(crate) publication: Option<RawPublicationToken>,
+    /// reader 逐段發布、已送進 data lane 的最後序號。
+    pub(crate) queued_seq: u64,
+}
+
+/// actor 處理非 RX 事件之前取回的內容。
+#[derive(Default)]
+pub(crate) struct SettledRx {
+    /// 保留中的資料，已完成 WAL 與視窗發布，由 actor 直接處理。
+    pub(crate) event: Option<DataEvent>,
+    /// 已送進 data lane 的合併發布序號；actor 要先處理到這裡。
+    pub(crate) lane_seq: u64,
+}
+
+/// reader 結束時交回的帳。
+pub(crate) struct HoldExit {
+    pub(crate) lane_seq: u64,
+    pub(crate) gaps: Vec<EvidenceGap>,
+}
+
+impl RxHold {
+    fn lock(&self) -> MutexGuard<'_, HoldState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl HoldState {
+    fn permits(&self, arrival: &Arrival<'_>) -> bool {
+        let (Some(sink), Some(permit)) = (&self.sink, &self.permit) else {
+            return false;
+        };
+        permit.epoch == sink.epoch
+            && permit.processed >= arrival.queued_seq.max(self.published_seq)
+            && self.undelivered.is_none()
+            && arrival.raw.len() <= RX_HOLD_CHUNK_MAX
+            && sink.hub.as_ref().is_none_or(|hub| !hub.status.rx_immediate())
+            && !sink.observers.iter().any(|o| o.needs_immediate_rx(&sink.com))
+    }
+
+    /// 保留到目前為止的內容若現在發布，actor 是否會改變開機靜默判定。
+    fn changes_boot_state(&self) -> bool {
+        let (Some(permit), Some(held)) = (&self.permit, &self.held) else {
+            return false;
+        };
+        let chunk = clean_text(&decode_utf8_replace_cow(&held.bytes));
+        !chunk.is_empty() && permit.quiet.would_transition(&chunk, &permit.patterns)
+    }
+
+    /// 發布保留的內容；回傳要交給 actor 的事件。
+    fn publish(&mut self, rx: &RxShared) -> Option<DataEvent> {
+        let mut held = self.held.take()?;
+        let sink = self.sink.clone()?;
+        self.published_seq = held.rx_seq;
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let entry = append_rx_wal(&sink.wal, &sink.com, &held.bytes);
+            if entry.loss_flag {
+                let message = sink
+                    .wal
+                    .health()
+                    .last_write_error
+                    .unwrap_or_else(|| "RX WAL append failed".to_string());
+                self.gap(held.bytes.len(), message);
+            }
+            for obs in &sink.observers {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    obs.on_held_rx(&sink.com, &held.bytes, entry.seq)
+                }));
+            }
+            rx.append_held(
+                &held.bytes,
+                held.last_at,
+                sink.epoch,
+                held.rx_seq,
+                entry.seq,
+                held.publication.as_mut(),
+            );
+            if let Some(hook) = &sink.after_rx_append {
+                hook();
+            }
+            if let Some(hub) = &sink.hub {
+                hub.push(&held.bytes, &*sink.warning_sink);
+            }
+            entry.seq
+        }));
+        self.last_publish = Some(sink.clock.mono_ns());
+        match result {
+            Ok(wal_seq) => Some(DataEvent::UartRxMerged {
+                epoch: sink.epoch,
+                rx_seq: held.rx_seq,
+                received_at: held.last_at,
+                wal_seq,
+                bytes: held.bytes,
+            }),
+            Err(_) => {
+                crate::uart_bridge::warn_rx_handler_panic(&sink.com, &*sink.warning_sink);
+                None
+            }
+        }
+    }
+
+    /// 發布並送進 data lane；lane 已滿時留在 `undelivered`。回傳 reader 是否需要接手。
+    fn publish_to_lane(&mut self, rx: &RxShared) -> bool {
+        let Some(event) = self.publish(rx) else {
+            return false;
+        };
+        let Some(sink) = self.sink.clone() else {
+            return false;
+        };
+        match sink.data.try_send(event) {
+            Ok(()) => {
+                self.lane_seq = self.published_seq;
+                false
+            }
+            Err(crossbeam_channel::TrySendError::Full(event)) => {
+                self.undelivered = Some(event);
+                true
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(event)) => {
+                let len = match &event {
+                    DataEvent::UartRxMerged { bytes, .. } => bytes.len(),
+                    _ => 0,
+                };
+                self.gap(len, "RX event 無法交付：接收端已關閉".to_string());
+                false
+            }
+        }
+    }
+
+    fn gap(&mut self, len: usize, message: String) {
+        if self.gaps.len() < crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX {
+            self.gaps.push(EvidenceGap {
+                op_id: None,
+                dir: "RX",
+                len,
+                error: PalError::plain(PalErrorKind::Io, message),
+            });
+        }
+    }
+}
+
+impl RxShared {
+    /// reader 啟動時裝上發布依賴；只有支援短等待的平台會呼叫。
+    pub(crate) fn install_rx_hold(self: &Arc<Self>, sink: HoldSink) {
+        if let Some(hub) = &sink.hub {
+            hub.status.set_held_rx(Arc::downgrade(self));
+        }
+        self.hold.lock().sink = Some(Arc::new(sink));
+    }
+
+    /// reader 結束：取下依賴。呼叫前 reader 已發布並交付保留的內容。
+    pub(crate) fn uninstall_rx_hold(&self) -> HoldExit {
+        let mut state = self.hold.lock();
+        state.sink = None;
+        state.permit = None;
+        HoldExit {
+            lane_seq: state.lane_seq,
+            gaps: std::mem::take(&mut state.gaps),
+        }
+    }
+
+    /// 目前的 reader 是否可能保留 RX。
+    pub(crate) fn can_hold_rx(&self) -> bool {
+        self.hold.lock().sink.is_some()
+    }
+
+    /// actor 停下來等事件之前呼叫；`quiet` 為 `None` 表示有工作在等 RX，維持逐段即時處理。
+    pub(crate) fn permit_rx_hold(
+        &self,
+        processed: (u64, u64),
+        quiet: Option<(&QuietState, &Arc<TemplatePatterns>)>,
+    ) {
+        let mut state = self.hold.lock();
+        let Some((quiet, patterns)) = quiet else {
+            state.permit = None;
+            return;
+        };
+        if let Some(permit) = state.permit.as_mut() {
+            permit.epoch = processed.0;
+            permit.processed = processed.1;
+            permit.quiet.copy_judgement_from(quiet);
+            if !Arc::ptr_eq(&permit.patterns, patterns) {
+                permit.patterns = patterns.clone();
+            }
+        } else {
+            state.permit = Some(Permit {
+                epoch: processed.0,
+                processed: processed.1,
+                quiet: quiet.clone(),
+                patterns: patterns.clone(),
+            });
+        }
+    }
+
+    /// actor 處理非 RX 事件之前呼叫：收回許可，並取回保留的資料。
+    pub(crate) fn settle_held_rx(&self) -> SettledRx {
+        let mut state = self.hold.lock();
+        state.permit = None;
+        let event = state.undelivered.take().or_else(|| state.publish(self));
+        SettledRx {
+            event,
+            lane_seq: state.lane_seq,
+        }
+    }
+
+    /// 立即發布保留的資料（reader 的非資料結果、窗口到期，以及 hub 取 RX 界線之前）。
+    pub(crate) fn flush_held_rx(&self) {
+        if self.hold.lock().publish_to_lane(self) {
+            // data lane 已滿：由可阻塞的 reader 交付。
+            self.wake_reader();
+        }
+    }
+
+    /// reader 每輪讀取前呼叫：到期即發布，否則回傳距離到期的時間。
+    pub(crate) fn held_rx_wait(&self, now: Mono) -> Option<Duration> {
+        let mut state = self.hold.lock();
+        let deadline = state.held.as_ref()?.deadline;
+        if now >= deadline {
+            state.publish_to_lane(self);
+            return None;
+        }
+        Some(Duration::from_nanos(deadline - now))
+    }
+
+    /// reader 取走 data lane 已滿時留下的事件。
+    pub(crate) fn take_undelivered_rx(&self) -> Option<DataEvent> {
+        self.hold.lock().undelivered.take()
+    }
+
+    /// 最後一筆合併發布的 RX 序號。
+    pub(crate) fn held_published_seq(&self) -> u64 {
+        self.hold.lock().published_seq
+    }
+
+    /// reader 讀到一段未經遮罩改動的資料。回傳 `Ok` 表示已保留（或已併入先前保留的內容一起發布）；`Err` 表示先前保留的
+    /// 內容已發布，這一段由 reader 照原路徑立即發布。
+    pub(crate) fn hold_rx(
+        &self,
+        mut arrival: Arrival<'_>,
+    ) -> Result<(), Option<RawPublicationToken>> {
+        let waiting = self.has_rx_waiters();
+        let mut state = self.hold.lock();
+        let recent = state
+            .last_publish
+            .is_some_and(|at| arrival.at.saturating_sub(at) < RX_HOLD_WINDOW_NS);
+        if waiting || !state.permits(&arrival) || (state.held.is_none() && !recent) {
+            state.publish_to_lane(self);
+            state.last_publish = Some(arrival.at);
+            return Err(arrival.publication.take());
+        }
+        let deadline = state
+            .last_publish
+            .unwrap_or(arrival.at)
+            .saturating_add(RX_HOLD_WINDOW_NS);
+        let held = state.held.get_or_insert_with(|| Held {
+            bytes: Vec::with_capacity(RX_HOLD_CHUNK_MAX),
+            last_at: arrival.at,
+            rx_seq: arrival.rx_seq,
+            deadline,
+            publication: None,
+        });
+        held.bytes.extend_from_slice(arrival.raw);
+        held.last_at = arrival.at;
+        held.rx_seq = arrival.rx_seq;
+        match (held.publication.as_mut(), arrival.publication.take()) {
+            (Some(kept), Some(more)) => kept.absorb(more),
+            (None, more) => held.publication = more,
+            (Some(_), None) => {}
+        }
+        let full = held.bytes.len() >= RX_HOLD_BYTES_MAX;
+        if full || arrival.at >= deadline || state.changes_boot_state() {
+            state.publish_to_lane(self);
+        }
+        Ok(())
+    }
+
+    /// 測試用：目前保留、尚未發布的位元組數。
+    #[cfg(feature = "test-fakes")]
+    pub fn held_rx_len_for_test(&self) -> usize {
+        self.hold.lock().held.as_ref().map_or(0, |held| held.bytes.len())
+    }
+
+    /// 測試用：不經 actor 直接發許可（reader 單獨運作的測試台）。
+    #[cfg(feature = "test-fakes")]
+    pub fn permit_rx_hold_for_test(
+        &self,
+        processed: (u64, u64),
+        quiet: &QuietState,
+        template: &sw_proto::config_types::ProfileTemplate,
+    ) {
+        self.permit_rx_hold(processed, Some((quiet, &TemplatePatterns::for_template(template))));
+    }
+
+    /// 測試用：同 actor 處理非 RX 事件之前的收回；回傳取回的事件。
+    #[cfg(feature = "test-fakes")]
+    pub fn settle_held_rx_for_test(&self) -> Option<DataEvent> {
+        self.settle_held_rx().event
+    }
+
+    /// 測試用：由 reader 以外的執行緒發布保留的 RX（hub 取界線的路徑）。
+    #[cfg(feature = "test-fakes")]
+    pub fn flush_held_rx_for_test(&self) {
+        self.flush_held_rx();
+    }
+
+    /// 測試用：actor 目前是否許可合併。
+    #[cfg(feature = "test-fakes")]
+    pub fn rx_hold_permitted_for_test(&self) -> bool {
+        self.hold.lock().permit.is_some()
+    }
+}

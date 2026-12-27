@@ -41,6 +41,7 @@ pub mod recover;
 pub mod reprobe;
 pub mod rescue;
 pub mod resources;
+pub mod rx_hold;
 pub mod self_test;
 pub mod session_auth;
 pub mod session_core;

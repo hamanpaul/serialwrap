@@ -185,6 +185,17 @@ fn observer_writes_clean_text_and_counts_like_python() {
     assert_eq!(obs.remove("cap-1"), None);
 }
 
+/// 0.5.3 C9：agent log 進行中不得合併 RX。
+#[test]
+fn active_log_needs_every_chunk_at_once() {
+    let obs = CaptureObserver::new();
+    assert!(!obs.needs_immediate_rx("COM0"));
+    obs.install("cap-1".into(), Box::new(MemFile::default()));
+    assert!(obs.needs_immediate_rx("COM0"));
+    obs.remove("cap-1");
+    assert!(!obs.needs_immediate_rx("COM0"));
+}
+
 #[test]
 fn stop_waits_for_inflight_write() {
     // reader 正寫入時 stop：`remove` 取同一把鎖，回傳的計數包含該 chunk（Python 同在 manager 鎖內）。

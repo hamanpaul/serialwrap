@@ -330,7 +330,7 @@ impl SessionCore {
         self.foreground.is_some() || self.replay_hold_active()
     }
 
-    fn replay_hold_active(&self) -> bool {
+    pub(super) fn replay_hold_active(&self) -> bool {
         self.human.replay_hold.as_ref().is_some_and(|h| !h.revoked)
     }
 

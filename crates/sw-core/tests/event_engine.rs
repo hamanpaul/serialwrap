@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use common::p7::{golden_rows, rule_json};
 use sw_core::event_engine::{BridgeQueries, EngineDeps, EventEngine};
+use sw_core::uart_bridge::RxObserver;
 use sw_pal::fakes::{FakeClock, FakeEnv, FakeHandlerSpawner};
 use sw_pal::traits::{Clock, HandlerOutcome, HandlerSpawner, SysEnv};
 use sw_proto::pyjson::{self, PyDict, PyValue};
@@ -762,4 +763,29 @@ fn u7_time_coercion_shared_schema_cases() {
         }
     }
     h.engine.stop(Instant::now() + Duration::from_secs(30));
+}
+
+/// 0.5.3 C9：沒有啟用規則時才可合併；合併期間到達的內容只接續行緩衝、不比對，與逐段發布相同。
+#[test]
+fn merged_rx_only_continues_the_line_buffer() {
+    let h = harness(&["COM0"]);
+    h.engine.com_disable("COM0").unwrap();
+    assert!(!h.engine.needs_immediate_rx("COM0"), "這時到達的 RX 可以保留");
+    h.engine
+        .rule_set(&rule(r#"{"selectors":["COM0"],"pattern":{"kind":"contains","value":"panic"}}"#))
+        .unwrap();
+    h.engine.com_enable("COM0").unwrap();
+    assert!(h.engine.needs_immediate_rx("COM0"), "啟用後逐段送到");
+    // 啟用之前到達、啟用之後才發布的內容。
+    h.engine.on_held_rx("COM0", b"panic early\npan", 1);
+    h.engine.feed_rx("COM0", b"ic now\n", 2);
+    h.wait_type("fire_completed", 1);
+    let hits: Vec<_> = h
+        .log()
+        .iter()
+        .filter(|e| e.get("type").and_then(PyValue::as_str) == Some("match_recorded"))
+        .map(|e| e.get("wal_seq").and_then(PyValue::as_i64))
+        .collect();
+    assert_eq!(hits, [Some(2)], "啟用前到達的行不比對；跨越啟用時刻的行照常組成一行");
+    h.engine.stop(Instant::now() + Duration::from_secs(5));
 }

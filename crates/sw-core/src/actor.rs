@@ -630,6 +630,8 @@ pub fn try_spawn_actor_with_reaper(
             let mut immediate_feedback: std::collections::VecDeque<ControlEvent> =
                 std::collections::VecDeque::new();
             let mut processed = (0u64, 0u64);
+            // C9：已取出、但要等先到的保留 RX 處理完才分派的事件。
+            let mut carried: Option<MailboxItem> = None;
             core.arm_first_reprobe(clock.mono_ns());
             let mut next_tick = core.next_tick_deadline(clock.mono_ns());
             let safety_ns = sw_pal::clock::idle_safety_interval().map(|d| d.as_nanos() as u64);
@@ -674,8 +676,18 @@ pub fn try_spawn_actor_with_reaper(
                     Ordering::Release,
                 );
 
+                // C9：處理任何非 RX 事件（含到期的 timer、tick）之前，先處理在它之前到達而仍保留的 RX。
+                let due = carried.is_some()
+                    || !immediate_feedback.is_empty()
+                    || timers.iter().any(|(at, _)| *at <= now)
+                    || next_tick.is_some_and(|at| now >= at)
+                    || safety_at.is_some_and(|at| now >= at);
+                let held = if due { take_settled_rx(&core, &mut mailbox, processed) } else { None };
+
                 // 立即回饋佇列最高優先級處理
-                if let Some(event) = immediate_feedback.pop_front() {
+                if held.is_some() {
+                    // 直接到下方以 RX 分派。
+                } else if let Some(event) = immediate_feedback.pop_front() {
                     if dispatch(
                         &mut core,
                         MailboxItem::Control(event),
@@ -697,7 +709,7 @@ pub fn try_spawn_actor_with_reaper(
                     continue;
                 }
 
-                if let Some(index) = timers.iter().position(|(at, _)| *at <= now) {
+                if let Some(index) = timers.iter().position(|(at, _)| *at <= now).filter(|_| held.is_none()) {
                     let (_due, event) = timers.remove(index);
                     // 測試決定性（二）步驟 1：延遲注入點（test-fakes；未設定 `SERIALWRAP_TEST_SETTLE_DELAY_MS` 時為空操作）。
                     #[cfg(feature = "test-fakes")]
@@ -729,7 +741,9 @@ pub fn try_spawn_actor_with_reaper(
                     next_tick = core.next_tick_deadline(now);
                     continue;
                 }
-                if next_tick.is_some_and(|at| now >= at) || safety_at.is_some_and(|at| now >= at) {
+                if held.is_none()
+                    && (next_tick.is_some_and(|at| now >= at) || safety_at.is_some_and(|at| now >= at))
+                {
                     #[cfg(feature = "test-fakes")]
                     sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Actor);
                     #[cfg(feature = "test-fakes")]
@@ -767,12 +781,28 @@ pub fn try_spawn_actor_with_reaper(
                     continue;
                 }
 
-                let deadline = timers.iter().map(|(at, _)| *at)
-                    .chain(next_tick).chain(safety_at).min();
-                let Some(item) =
-                    mailbox.recv_next(processed, core.generations().conn_epoch, deadline, &*clock)
-                else {
-                    continue;
+                let item = if let Some(item) = held.or_else(|| carried.take()) {
+                    item
+                } else {
+                    let deadline = timers.iter().map(|(at, _)| *at)
+                        .chain(next_tick).chain(safety_at).min();
+                    // 前面的事件與效果都已完成；停下來等待期間才可合併 RX。
+                    core.permit_rx_hold(processed);
+                    let Some(item) =
+                        mailbox.recv_next(processed, core.generations().conn_epoch, deadline, &*clock)
+                    else {
+                        continue;
+                    };
+                    match item {
+                        MailboxItem::Data(DataEvent::UartRxChunk { .. } | DataEvent::UartRxMerged { .. }) => item,
+                        item => match take_settled_rx(&core, &mut mailbox, processed) {
+                            Some(held) => {
+                                carried = Some(item);
+                                held
+                            }
+                            None => item,
+                        },
+                    }
                 };
                 core.observe_reprobe_dequeue(clock.mono_ns());
                 #[cfg(feature = "test-fakes")]
@@ -843,9 +873,10 @@ pub fn try_spawn_actor_with_reaper(
                 #[cfg(feature = "test-fakes")]
                 sw_pal::fakes::settle::delay(sw_pal::fakes::settle::DelayPoint::Actor);
                 let data_mark = match &item {
-                    MailboxItem::Data(DataEvent::UartRxChunk { epoch, rx_seq, .. }) => {
-                        Some((*epoch, *rx_seq))
-                    }
+                    MailboxItem::Data(
+                        DataEvent::UartRxChunk { epoch, rx_seq, .. }
+                        | DataEvent::UartRxMerged { epoch, rx_seq, .. },
+                    ) => Some((*epoch, *rx_seq)),
                     _ => None,
                 };
                 let done = dispatch(
@@ -944,6 +975,16 @@ pub fn spawn_actor(
     clock: Arc<dyn Clock>,
 ) -> ActorHandle {
     try_spawn_actor(core, mailbox, exec, clock).expect("建立 session actor thread")
+}
+
+/// C9：收回合併許可並取出仍保留、或已在 data lane 的合併 RX；沒有就回 `None`。
+fn take_settled_rx(core: &SessionCore, mailbox: &mut Mailbox, processed: (u64, u64)) -> Option<MailboxItem> {
+    let settled = core.settle_held_rx();
+    if let Some(event) = settled.event {
+        return Some(MailboxItem::Data(event));
+    }
+    let behind = core.generations().conn_epoch.is_some_and(|epoch| processed < (epoch, settled.lane_seq));
+    if settled.lane_seq > 0 && behind { mailbox.try_take_data() } else { None }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1086,6 +1127,7 @@ fn dispatch(
             MailboxItem::Data(DataEvent::TestBarrier { .. }) => false,
             MailboxItem::Data(
                 DataEvent::UartRxChunk { .. }
+                | DataEvent::UartRxMerged { .. }
                 | DataEvent::ConsoleInputBytes { .. }
                 | DataEvent::ConsoleDisconnected { .. }
                 | DataEvent::ConsoleInputBarrier { .. },

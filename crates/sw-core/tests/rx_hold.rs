@@ -1,0 +1,648 @@
+//! 0.5.3 C9：低速接收的合併發布（情況表見 `docs/serialwrap-spec.md`「低速接收合併」）。
+//!
+//! 假裝置的短等待由測試決定何時到期（`expire_short_wait`），時鐘為 `FakeClock`；所有判準都是「已靜止時的狀態」或
+//! 明確事件，不以實時逾時判定。
+#![cfg(feature = "test-fakes")]
+mod support;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use support::*;
+use sw_core::mailbox::{ControlEvent, DataEvent};
+use sw_core::quiet_gate::QuietState;
+use sw_core::rx_hold::{RX_HOLD_BYTES_MAX, RX_HOLD_CHUNK_MAX, RX_HOLD_WINDOW_NS};
+use sw_core::session_core::SessionRequest;
+use sw_core::uart_bridge::{spawn_reader_observed, ReaderCtx, ReaderExit, RxObserver, RxShared};
+use sw_core::wal::{WalConfig, WalWriter};
+use sw_pal::fakes::clock::FakeClock;
+use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
+use sw_pal::fakes::wal_fs::FakeWalFs;
+use sw_pal::traits::{DevicePath, IoWaker, SerialBackend, SerialConfig};
+use sw_proto::pycompat::a2b_base64_lenient;
+use sw_proto::pyjson::{loads, PyDict, PyValue};
+
+const MS: Duration = Duration::from_millis(1);
+const WINDOW: Duration = Duration::from_nanos(RX_HOLD_WINDOW_NS);
+
+fn payload(row: &PyDict) -> Vec<u8> {
+    a2b_base64_lenient(row.get("payload_b64").and_then(|v| v.as_str()).unwrap().as_bytes()).unwrap()
+}
+
+fn dir(row: &PyDict) -> &str {
+    row.get("dir").and_then(|v| v.as_str()).unwrap()
+}
+
+/// READY、沒有任何工作在等 RX、距上次 RX 已遠的 session。
+fn ready_rig() -> ActorRig {
+    let rig = ActorRig::new(SHELL_PROFILE);
+    rig.dev.script_short_waits();
+    let rig = rig.ready();
+    rig.settle("READY 之後");
+    rig.clock.advance_now(Duration::from_secs(1));
+    rig
+}
+
+fn rx_rows(rig: &ActorRig) -> Vec<Vec<u8>> {
+    rig.wal_rows().iter().filter(|r| dir(r) == "RX").map(payload).collect()
+}
+
+/// 第一段立即發布，之後的 `rest` 逐段相隔 `gap` 到達並保留。
+fn hold(rig: &ActorRig, first: &[u8], rest: &[&[u8]], gap: Duration) {
+    rig.inject_rx(first);
+    assert_eq!(rig.rx.held_rx_len_for_test(), 0, "第一段應立即發布");
+    for chunk in rest {
+        rig.clock.advance_now(gap);
+        rig.inject_rx(chunk);
+    }
+    assert_eq!(
+        rig.rx.held_rx_len_for_test(),
+        rest.iter().map(|c| c.len()).sum::<usize>(),
+        "窗口內的小段應保留"
+    );
+}
+
+fn screen(rig: &ActorRig) -> String {
+    rig.rx.text_from(0)
+}
+
+// ---------------------------------------------------------------- 可合併的情況
+
+#[test]
+fn first_chunk_is_immediate_and_followers_share_one_row() {
+    let rig = ready_rig();
+    let before = rx_rows(&rig).len();
+    rig.inject_rx(b"a1 ");
+    assert_eq!(rx_rows(&rig)[before..], [b"a1 ".to_vec()]);
+    assert_eq!(rig.dev.last_read_timeout(), None, "沒有保留時不設期限，閒置不多醒來");
+
+    rig.clock.advance_now(4 * MS);
+    rig.inject_rx(b"b2 ");
+    assert_eq!(rig.rx.held_rx_len_for_test(), 3);
+    assert_eq!(rx_rows(&rig).len(), before + 1, "窗口內不寫 WAL");
+    assert_eq!(rig.dev.last_read_timeout(), Some(WINDOW - 4 * MS), "等待以上次發布起算的窗口為限");
+
+    rig.clock.advance_now(4 * MS);
+    rig.inject_rx(b"c3\r\n");
+    assert_eq!(rig.dev.last_read_timeout(), Some(WINDOW - 8 * MS), "後到的小段不延長窗口");
+
+    rig.dev.expire_short_wait();
+    rig.settle("窗口到期");
+    assert_eq!(rx_rows(&rig)[before + 1..], [b"b2 c3\r\n".to_vec()], "一筆 WAL、順序不變");
+    assert!(screen(&rig).ends_with("a1 b2 c3\r\n"));
+    assert_eq!(rig.dev.last_read_timeout(), None, "發布後回到無期限等待");
+}
+
+#[test]
+fn chunk_after_the_window_ends_the_hold() {
+    let rig = ready_rig();
+    let before = rx_rows(&rig).len();
+    hold(&rig, b"1", &[b"2"], 4 * MS);
+    rig.clock.advance_now(WINDOW);
+    rig.inject_rx(b"3");
+    assert_eq!(rx_rows(&rig)[before..], [b"1".to_vec(), b"23".to_vec()]);
+    assert_eq!(rig.rx.held_rx_len_for_test(), 0);
+}
+
+#[test]
+fn window_is_within_the_documented_limit() {
+    // `poll` 以毫秒進位，窗口本身要再留一點餘裕。
+    assert!(WINDOW + MS <= 20 * MS);
+}
+
+// ---------------------------------------------------------------- 量大：不等待
+
+#[test]
+fn large_chunk_and_full_hold_publish_at_once() {
+    let rig = ready_rig();
+    let before = rx_rows(&rig).len();
+    hold(&rig, b"1", &[b"2"], MS);
+    let big = vec![b'x'; RX_HOLD_CHUNK_MAX + 1];
+    rig.inject_rx(&big);
+    assert_eq!(rx_rows(&rig)[before..], [b"1".to_vec(), b"2".to_vec(), big], "大段逐段發布，先到的在前");
+
+    let mid = rx_rows(&rig).len();
+    let piece = vec![b'y'; RX_HOLD_CHUNK_MAX];
+    for _ in 0..RX_HOLD_BYTES_MAX / RX_HOLD_CHUNK_MAX {
+        rig.inject_rx(&piece);
+    }
+    let rows = rx_rows(&rig);
+    assert_eq!(rig.rx.held_rx_len_for_test(), 0, "累計達上限即發布，不等窗口");
+    assert_eq!(rows[mid..].iter().map(Vec::len).sum::<usize>(), RX_HOLD_BYTES_MAX);
+}
+
+// ---------------------------------------------------------------- 非 RX 事件立即結束等待
+
+#[test]
+fn rpc_is_handled_after_rx_that_arrived_before_it() {
+    let rig = ready_rig();
+    let before = rx_rows(&rig).len();
+    hold(&rig, b"log1 ", &[b"log2\r\n"], 4 * MS);
+    let _ = rig.get_state();
+    assert_eq!(rx_rows(&rig)[before..], [b"log1 ".to_vec(), b"log2\r\n".to_vec()]);
+    assert!(screen(&rig).ends_with("log1 log2\r\n"));
+}
+
+#[test]
+fn command_tx_is_recorded_after_earlier_rx_and_output_is_immediate() {
+    let rig = ready_rig();
+    rig.dev.on_tx_reply(b"uname\n", b"uname\r\nLinux\r\nroot@t:/# ");
+    hold(&rig, b"noise1\r\n", &[b"noise2\r\n"], 4 * MS);
+    let id = rig.submit_ok("uname");
+    let done = rig.wait_done(&id);
+    let stdout = done.get("stdout").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    assert!(stdout.contains("Linux") && !stdout.contains("noise"), "先到的 RX 不屬於命令輸出：{stdout:?}");
+    let rows = rig.wal_rows();
+    let noise = rows.iter().position(|r| dir(r) == "RX" && payload(r) == b"noise2\r\n");
+    let tx = rows.iter().rposition(|r| dir(r) == "TX" && payload(r).starts_with(b"uname"));
+    assert!(noise.is_some() && noise < tx, "WAL 維持實際先後：noise={noise:?} tx={tx:?}");
+}
+
+#[test]
+fn work_that_waits_for_rx_or_owns_input_never_merges() {
+    let open = |allow_attached| SessionRequest::InteractiveOpen {
+        owner: "agent:a".into(),
+        timeout_s: 60.0,
+        command: String::new(),
+        allow_attached,
+    };
+    let cases: Vec<(&str, Box<dyn Fn(&ActorRig)>)> = vec![
+        ("前景命令", Box::new(|rig| {
+            let id = rig.submit_ok("sleep-forever");
+            rig.wait_running(&id);
+        })),
+        ("背景擷取", Box::new(|rig| {
+            rig.dev.on_tx_reply(b"bg\n", b"bg\r\nroot@t:/# ");
+            let id = rig.submit_with("bg", |req| req.mode = "background".into());
+            rig.wait_done(&id);
+        })),
+        ("agent log", Box::new(|rig| {
+            let resp = rig.request(SessionRequest::LogStart);
+            assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+        })),
+        ("agent lease", Box::new(move |rig| {
+            let resp = rig.request(open(false));
+            assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+        })),
+        ("更新交接凍結", Box::new(|rig| {
+            let _ = rig.reg.admission_gate().freeze_if_idle("update");
+        })),
+    ];
+    for (what, enter) in cases {
+        let rig = ready_rig();
+        enter(&rig);
+        rig.settle(what);
+        rig.clock.advance_now(Duration::from_secs(1));
+        let before = rx_rows(&rig).len();
+        for chunk in [b"p1", b"p2", b"p3"] {
+            rig.inject_rx(chunk);
+            assert_eq!(rig.rx.held_rx_len_for_test(), 0, "{what}：不得保留");
+        }
+        assert_eq!(rx_rows(&rig).len(), before + 3, "{what}：逐段立即發布");
+        assert!(!rig.rx.rx_hold_permitted_for_test(), "{what}：不得許可合併");
+    }
+}
+
+#[test]
+fn login_and_attached_states_never_merge() {
+    // 板端不回應：登入等待中。
+    let rig = ActorRig::new(SHELL_PROFILE);
+    rig.dev.script_short_waits();
+    let rig = rig.attach();
+    rig.settle("登入進行中");
+    let before = rx_rows(&rig).len();
+    for chunk in [b"b1", b"b2", b"b3"] {
+        rig.inject_rx(chunk);
+    }
+    assert_eq!(rx_rows(&rig).len(), before + 3, "登入進行中逐段立即發布");
+
+    let rig = ActorRig::new(PASSTHROUGH_PROFILE);
+    rig.dev.script_short_waits();
+    let rig = rig.attach();
+    rig.wait_state("ATTACHED");
+    rig.settle("ATTACHED");
+    let before = rx_rows(&rig).len();
+    for chunk in [b"b1", b"b2", b"b3"] {
+        rig.inject_rx(chunk);
+    }
+    assert_eq!(rx_rows(&rig).len(), before + 3, "ATTACHED 逐段立即發布");
+}
+
+#[test]
+fn release_publishes_held_rx_before_stopping() {
+    let rig = ready_rig();
+    let before = rx_rows(&rig).len();
+    hold(&rig, b"t1 ", &[b"t2"], 4 * MS);
+    let resp = rig.request(SessionRequest::Release { source: "agent:a".into(), reason: PyValue::Null });
+    assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+    assert_eq!(rx_rows(&rig)[before..], [b"t1 ".to_vec(), b"t2".to_vec()]);
+}
+
+// ---------------------------------------------------------------- 判定以到達時間為準（K6）
+
+/// 開機判定期間的 session：banner 已到、quiet 生效中。
+fn quiet_rig() -> ActorRig {
+    let rig = ready_rig();
+    rig.inject_rx(b"U-Boot 2024.01\r\n");
+    assert!(rig.fence.with(|f| f.quiet_active), "banner 應立即使 quiet 生效");
+    rig.settle("quiet 生效");
+    rig.clock.advance_now(Duration::from_secs(1));
+    rig
+}
+
+#[test]
+fn boot_evidence_ends_the_hold_even_when_split_across_chunks() {
+    let rig = ready_rig();
+    hold(&rig, b"x\r\n", &[b"U-Bo"], 4 * MS);
+    rig.clock.advance_now(4 * MS);
+    rig.inject_rx(b"ot 2024.01\r\n");
+    assert_eq!(rig.rx.held_rx_len_for_test(), 0);
+    assert!(rig.fence.with(|f| f.quiet_active), "banner 湊齊的那一刻 quiet 即生效");
+
+    let rig = quiet_rig();
+    hold(&rig, b"[ 1.0] init\r\n", &[b"[ 1.1] up\r\n", b"root@t"], 4 * MS);
+    rig.inject_rx(b":/# ");
+    assert_eq!(rig.rx.held_rx_len_for_test(), 0);
+    assert!(!rig.fence.with(|f| f.quiet_active), "prompt 湊齊的那一刻 quiet 即解除");
+}
+
+#[test]
+fn boot_log_merges_during_quiet() {
+    let rig = quiet_rig();
+    let before = rx_rows(&rig).len();
+    hold(&rig, b"[ 1.0] a\r\n", &[b"[ 1.1] b\r\n", b"[ 1.2] c\r\n"], 4 * MS);
+    rig.dev.expire_short_wait();
+    rig.settle("窗口到期");
+    assert_eq!(rx_rows(&rig).len(), before + 2);
+    assert!(rig.fence.with(|f| f.quiet_active));
+}
+
+#[test]
+fn deadlines_count_from_the_arrival_of_held_rx() {
+    // quiet（180 秒）結束後的自動重探另要求 RX 靜默滿 3 秒。第一段在 quiet 結束前 1 秒到達，所以期限由靜默決定；
+    // 第二段在第一段之後 10 ms 到達並保留。
+    let rig = quiet_rig();
+    rig.clock.advance_now(Duration::from_secs(178));
+    rig.inject_rx(b"tail1\r\n");
+    let sent = rig.dev.tx_len();
+    rig.clock.advance_now(10 * MS);
+    rig.inject_rx(b"tail2\r\n");
+    assert_eq!(rig.rx.held_rx_len_for_test(), 7);
+
+    // 第一段起算已滿 3 秒、第二段起算還差 5 ms：期限到了先處理保留的 RX，不得提前重探。
+    rig.clock.advance(Duration::from_secs(3) - 5 * MS);
+    rig.settle("第一段起算的期限");
+    assert_eq!(rig.rx.held_rx_len_for_test(), 0, "期限事件之前先處理保留的 RX");
+    assert_eq!(rig.dev.tx_len(), sent, "靜默以最後一段的到達時間起算");
+
+    // 以到達時間起算滿 3 秒即重探；若以處理時間起算，這裡還差將近 3 秒。
+    rig.clock.advance(6 * MS);
+    rig.settle("第二段起算的期限");
+    assert!(rig.dev.tx_len() > sent, "處理得晚不得延後期限");
+}
+
+// ---------------------------------------------------------------- console
+
+#[test]
+fn attached_console_gets_every_chunk_at_once() {
+    let rig = ActorRig::c6_counting_rig(None);
+    rig.dev.script_short_waits();
+    let rig = rig.ready();
+    rig.c6_holders(false);
+    // 第一段讓 hub 確認目前沒有人在看。
+    rig.inject_rx(b"warmup");
+    rig.clock.advance(Duration::from_secs(1));
+    rig.settle("hub 已確認沒有人在看");
+    hold(&rig, b"old1 ", &[b"old2 "], 4 * MS);
+
+    let console = rig.attach_pty_console("viewer");
+    rig.settle("console 已接上");
+    let seen = console.written_len();
+    for chunk in [b"n1", b"n2", b"n3"] {
+        rig.inject_rx(chunk);
+        assert_eq!(rig.rx.held_rx_len_for_test(), 0, "有 console 時不得保留");
+    }
+    let written = console.written();
+    assert_eq!(&written[seen..], b"n1n2n3");
+    assert!(!written.windows(4).any(|w| w == b"old2"), "接上之前到達的 RX 不屬於新 console");
+}
+
+#[test]
+fn tcp_client_boundary_covers_held_rx() {
+    let hub = hub::HubHarness::tcp("COM0");
+    hub.hub.cmd.try_send(sw_core::human_console::hub::HubCmd::StartListener).unwrap();
+    hub.settle();
+    let port = ReaderRig::with(Some(hub.hub.tap()), Vec::new(), 16);
+    port.push(b"seed");
+    hub.settle();
+    port.grant();
+    port.clock.advance_now(4 * MS);
+    port.push(b"before-accept");
+    assert_eq!(port.rx.held_rx_len_for_test(), 13, "還沒有人連上時保留");
+
+    // accept 由 hub 執行緒處理，不經 actor：取界線之前先發布保留的 RX。
+    let client = hub.fake.connect();
+    hub.settle();
+    assert_eq!(port.rx.held_rx_len_for_test(), 0);
+    // 即使 actor 又發了許可（它還沒處理到連線事件），hub 已知道有人在看就不保留。
+    port.grant();
+    port.push(b"after-accept");
+    assert_eq!(port.rx.held_rx_len_for_test(), 0, "連上之後逐段立即發布");
+    hub.settle();
+    let written = client.written();
+    assert!(written.ends_with(b"after-accept"));
+    assert!(!written.windows(13).any(|w| w == b"before-accept"), "連上之前到達的 RX 不回放");
+    port.stop();
+}
+
+// ---------------------------------------------------------------- reader 端（不經 actor）
+
+struct ReaderRig {
+    dev: FakeDevice,
+    waker: Arc<dyn IoWaker>,
+    clock: Arc<FakeClock>,
+    wal: Arc<WalWriter>,
+    fs: Arc<FakeWalFs>,
+    rx: Arc<RxShared>,
+    data: sw_core::mailbox::DataReceiver,
+    data_tx: sw_core::mailbox::DataSender,
+    control: sw_core::mailbox::ControlReceiver,
+    stop: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<ReaderExit>,
+    _keep: (Arc<FakeSerialBackend>, sw_pal::traits::CloseToken),
+}
+
+const EPOCH: u64 = 7;
+
+impl ReaderRig {
+    fn new() -> ReaderRig {
+        Self::with(None, Vec::new(), 16)
+    }
+
+    fn with(
+        hub: Option<sw_core::human_console::hub::HubTap>,
+        observers: Vec<Arc<dyn RxObserver>>,
+        lane: usize,
+    ) -> ReaderRig {
+        Self::open(hub, observers, lane, true)
+    }
+
+    fn open(
+        hub: Option<sw_core::human_console::hub::HubTap>,
+        observers: Vec<Arc<dyn RxObserver>>,
+        lane: usize,
+        short_waits: bool,
+    ) -> ReaderRig {
+        let backend = FakeSerialBackend::new();
+        let dev = backend.add_device("/dev/f");
+        if short_waits {
+            dev.script_short_waits();
+        }
+        let handle = backend
+            .open_exclusive(
+                &DevicePath("/dev/f".into()),
+                &SerialConfig::from_uart_profile(115200, 8, "N", 1, "none", false),
+            )
+            .unwrap();
+        let (reader, _writer, waker, close) = handle.split();
+        let clock = FakeClock::at(1_000_000_000, 0);
+        let fs = FakeWalFs::new();
+        let wal = Arc::new(WalWriter::open(
+            WalConfig { dir: "/w".into(), rotate_bytes: 1 << 26 },
+            fs.clone(),
+            clock.clone(),
+        ));
+        let rx = RxShared::new(4096, 0);
+        let (data_tx, data) = sw_core::mailbox::data_channel(lane);
+        let (control_tx, control) = sw_core::mailbox::control_channel(16);
+        rx.install_reader_drain_for_test(EPOCH, waker.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker = spawn_reader_observed(
+            reader,
+            ReaderCtx {
+                com: "COM0".into(),
+                epoch: EPOCH,
+                wal: wal.clone(),
+                rx: rx.clone(),
+                sentinel: None,
+                data: data_tx.clone(),
+                control: control_tx,
+                clock: clock.clone(),
+                hub,
+            },
+            stop.clone(),
+            observers,
+        );
+        ReaderRig { dev, waker, clock, wal, fs, rx, data, data_tx, control, stop, worker, _keep: (backend, close) }
+    }
+
+    fn settle(&self) {
+        self.clock.settle("reader 靜止");
+    }
+
+    fn push(&self, bytes: &[u8]) {
+        self.settle();
+        self.dev.push_rx(bytes);
+        self.settle();
+    }
+
+    /// 許可合併，視同 actor 已處理到目前為止的 RX。
+    fn grant(&self) {
+        let template = profile_of(SHELL_PROFILE).template;
+        self.rx.permit_rx_hold_for_test(self.rx.watermark(), &QuietState::default(), &template);
+    }
+
+    /// 送出一段讓「最近發布過」成立，取走事件並許可合併。
+    fn primed(self) -> ReaderRig {
+        self.push(b"seed");
+        assert!(self.data.try_recv().is_ok());
+        self.grant();
+        self.clock.advance_now(4 * MS);
+        self
+    }
+
+    fn rows(&self) -> Vec<Vec<u8>> {
+        String::from_utf8(self.fs.contents(&self.wal.wal_path()).unwrap_or_default())
+            .unwrap()
+            .lines()
+            .map(|line| match loads(line).unwrap() {
+                PyValue::Dict(row) => payload(&row),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn events(&self) -> Vec<Vec<u8>> {
+        std::iter::from_fn(|| self.data.try_recv().ok()).map(|e| event_bytes(&e)).collect()
+    }
+
+    fn stop(self) -> ReaderExit {
+        self.stop.store(true, Ordering::Release);
+        self.waker.wake();
+        self.worker.join().unwrap()
+    }
+}
+
+fn event_bytes(event: &DataEvent) -> Vec<u8> {
+    match event {
+        DataEvent::UartRxChunk { bytes, .. } | DataEvent::UartRxMerged { bytes, .. } => bytes.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn both_orders_of_hold_and_revoke_leave_nothing_behind() {
+    // 先收回許可、後到資料：立即發布。
+    let port = ReaderRig::new().primed();
+    assert!(port.rx.settle_held_rx_for_test().is_none());
+    port.push(b"late");
+    assert_eq!(port.rx.held_rx_len_for_test(), 0);
+    assert_eq!(port.events(), [b"late".to_vec()]);
+    port.stop();
+
+    // 先保留、後收回許可：由收回的一方取得，WAL 與視窗在返回前已寫入，不需要 reader 醒來。
+    let port = ReaderRig::new().primed();
+    port.push(b"early");
+    assert_eq!(port.rx.held_rx_len_for_test(), 5);
+    port.dev.hold_rx_reads();
+    let event = port.rx.settle_held_rx_for_test().expect("保留的 RX 交給收回許可的一方");
+    assert_eq!(event_bytes(&event), b"early");
+    assert_eq!(port.rows().last().unwrap(), b"early");
+    assert!(port.rx.text_from(0).ends_with("early"));
+    assert!(port.events().is_empty(), "不得重複送進 data lane");
+    port.dev.release_rx_reads();
+    port.stop();
+}
+
+#[test]
+fn nothing_is_held_until_the_actor_has_caught_up() {
+    let port = ReaderRig::new();
+    port.push(b"one");
+    let behind = (EPOCH, port.rx.watermark().1 - 1);
+    let template = profile_of(SHELL_PROFILE).template;
+    port.rx.permit_rx_hold_for_test(behind, &QuietState::default(), &template);
+    port.push(b"two");
+    assert_eq!(port.rx.held_rx_len_for_test(), 0, "actor 的開機判定狀態還不含前一段");
+    // 其他連線的許可也不算。
+    port.rx.permit_rx_hold_for_test((EPOCH - 1, u64::MAX), &QuietState::default(), &template);
+    port.push(b"three");
+    assert_eq!(port.rx.held_rx_len_for_test(), 0);
+    port.stop();
+}
+
+#[test]
+fn reader_without_short_wait_support_never_merges() {
+    let port = ReaderRig::open(None, Vec::new(), 16, false).primed();
+    port.push(b"w1");
+    port.push(b"w2");
+    assert_eq!(port.rows(), [b"seed".to_vec(), b"w1".to_vec(), b"w2".to_vec()], "Windows 維持逐段處理");
+    port.stop();
+}
+
+#[test]
+fn stop_eof_and_read_error_publish_held_rx_first() {
+    let port = ReaderRig::new().primed();
+    port.push(b"at-stop");
+    let (rows, wal) = (port.fs.clone(), port.wal.clone());
+    let exit = port.stop();
+    assert!(String::from_utf8(rows.contents(&wal.wal_path()).unwrap()).unwrap().lines().count() == 2);
+    assert!(exit.unrecorded.is_empty());
+
+    let order = Arc::new(ErrorOrder::default());
+    let port = ReaderRig::with(None, vec![order.clone()], 16).primed();
+    *order.control.lock().unwrap() = Some(port.control.clone());
+    port.push(b"at-error");
+    port.dev.remove();
+    port.settle();
+    assert_eq!(port.rows().last().unwrap(), b"at-error");
+    assert!(matches!(port.control.try_recv(), Ok(ControlEvent::UartIoError { .. })));
+    assert_eq!(port.events(), [b"at-error".to_vec()]);
+    assert_eq!(*order.reported_first.lock().unwrap(), [false], "發布保留的 RX 時還沒有回報錯誤");
+    port.stop();
+}
+
+/// 記下每次發布保留的 RX 時，reader 是否已先回報了錯誤。
+#[derive(Default)]
+struct ErrorOrder {
+    control: Mutex<Option<sw_core::mailbox::ControlReceiver>>,
+    reported_first: Mutex<Vec<bool>>,
+}
+
+impl RxObserver for ErrorOrder {
+    fn on_rx(&self, _com: &str, _data: &[u8], _wal_seq: u64) {}
+    fn needs_immediate_rx(&self, _com: &str) -> bool {
+        false
+    }
+    fn on_held_rx(&self, _com: &str, _data: &[u8], _wal_seq: u64) {
+        let reported = self.control.lock().unwrap().as_ref().is_some_and(|control| !control.is_empty());
+        self.reported_first.lock().unwrap().push(reported);
+    }
+}
+
+#[test]
+fn full_data_lane_hands_the_event_back_to_the_reader_in_order() {
+    let port = ReaderRig::with(None, Vec::new(), 1).primed();
+    port.push(b"held");
+    // data lane 在保留期間被其他事件占滿。
+    let (reply, _barrier) = crossbeam_channel::bounded(1);
+    port.data_tx.try_send(DataEvent::TestBarrier { reply }).unwrap();
+    port.rx.flush_held_rx_for_test();
+    assert_eq!(port.rows().last().unwrap(), b"held", "WAL 不受 data lane 影響");
+    assert!(matches!(port.data.try_recv(), Ok(DataEvent::TestBarrier { .. })));
+    port.settle();
+    assert_eq!(port.events(), [b"held".to_vec()], "騰出空位後由 reader 交付，不必等下一段 RX");
+    port.push(b"next");
+    assert_eq!(port.events(), [b"next".to_vec()]);
+    port.stop();
+}
+
+#[test]
+fn wal_failure_of_held_rx_is_reported_as_a_gap() {
+    let port = ReaderRig::new().primed();
+    port.push(b"lost");
+    port.fs.fail_next_writes(
+        &port.wal.wal_path(),
+        2,
+        sw_pal::PalError::plain(sw_pal::PalErrorKind::Io, "注入 WAL 寫入失敗"),
+    );
+    port.dev.expire_short_wait();
+    port.settle();
+    let exit = port.stop();
+    assert!(exit.unrecorded.iter().any(|gap| gap.dir == "RX" && gap.len == 4), "{:?}", exit.unrecorded);
+}
+
+// ---------------------------------------------------------------- 事件規則
+
+#[derive(Default)]
+struct Switch {
+    immediate: AtomicBool,
+    live: Mutex<Vec<Vec<u8>>>,
+    held: Mutex<Vec<Vec<u8>>>,
+}
+
+impl RxObserver for Switch {
+    fn on_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
+        self.live.lock().unwrap().push(data.to_vec());
+    }
+    fn needs_immediate_rx(&self, _com: &str) -> bool {
+        self.immediate.load(Ordering::SeqCst)
+    }
+    fn on_held_rx(&self, _com: &str, data: &[u8], _wal_seq: u64) {
+        self.held.lock().unwrap().push(data.to_vec());
+    }
+}
+
+#[test]
+fn enabling_a_rule_mid_hold_applies_only_to_later_rx() {
+    let rule = Arc::new(Switch::default());
+    let port = ReaderRig::with(None, vec![rule.clone()], 16).primed();
+    port.push(b"old\n");
+    assert_eq!(port.rx.held_rx_len_for_test(), 4);
+    rule.immediate.store(true, Ordering::SeqCst);
+    port.push(b"new\n");
+    assert_eq!(*rule.held.lock().unwrap(), [b"old\n".to_vec()], "啟用之前到達的不比對");
+    assert_eq!(rule.live.lock().unwrap().last().unwrap(), b"new\n");
+    assert_eq!(port.rows().last().unwrap(), b"new\n", "啟用之後逐段立即發布");
+    port.stop();
+}
