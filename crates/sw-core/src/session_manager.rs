@@ -2976,14 +2976,19 @@ impl Shared {
             .request(SessionRequest::GetState, self.query_timeout())
             .ok()?;
         let mut s = session_of(&r)?;
-        // alias 以 manager 鏡像為準（`alias.set` 只改 manager 側 profile；重啟後由 YAML／template 重算）。
+        self.annotate_public(sid, &mut s);
+        Some(s)
+    }
+
+    /// 補上只有 manager 知道的公開欄位。alias 以 manager 鏡像為準（`alias.set` 只改 manager 側 profile；重啟後由
+    /// YAML／template 重算）。
+    fn annotate_public(&self, sid: &str, s: &mut PyDict) {
         let entry = lock(&self.inner).sessions.get(sid).map(|e| (e.profile.alias.clone(), e.io.clone()));
         if let Some((alias, io)) = entry {
             s.insert("alias", PyValue::from(alias));
-            annotate_console_port(&mut s, lock(&io.console_binding).clone());
-            self.annotate_serial_console(&io, &mut s);
+            annotate_console_port(s, lock(&io.console_binding).clone());
+            self.annotate_serial_console(&io, s);
         }
-        Some(s)
     }
 
     /// 同 [`Self::session_public_scanned`]，查詢失敗回錯誤（交接專用）。呼叫端已先送過本次請求的 `ConsoleScan`（Q6）。
@@ -2994,12 +2999,7 @@ impl Shared {
         let r = actor.request(SessionRequest::GetState, self.query_timeout())?;
         let mut s = session_of(&r)
             .ok_or_else(|| PyErr::value_error(format!("session state unavailable: {sid}")))?;
-        let entry = lock(&self.inner).sessions.get(sid).map(|e| (e.profile.alias.clone(), e.io.clone()));
-        if let Some((alias, io)) = entry {
-            s.insert("alias", PyValue::from(alias));
-            annotate_console_port(&mut s, lock(&io.console_binding).clone());
-            self.annotate_serial_console(&io, &mut s);
-        }
+        self.annotate_public(sid, &mut s);
         Ok(s)
     }
 
@@ -9993,15 +9993,47 @@ impl SessionManager {
             // FLASHING 或 flash probe 臨界區不得 detach bridge（#69 r5；#83 RACE-2 final）；Python 鍵序 ok／error_code／selector／session。
             return Ok(flashing_busy(public));
         }
-        if str_of(&public, "state").as_deref() == Some("RELEASED")
-            || self.shared.released_by_ids().contains(&by_id)
-        {
-            return Ok(pydict! { "ok" => true, "released" => true, "session" => public });
+        let released_reply = |public: PyDict| pydict! { "ok" => true, "released" => true, "session" => public };
+        if str_of(&public, "state").as_deref() == Some("RELEASED") {
+            return Ok(released_reply(public));
+        }
+        // 快照之後 release 可能剛完成：`released:true` 與附帶的 session 必須是同一時點的事實（Python `clear_session` 在同一把
+        // 鎖內判定並取快照，`origin/main:sw_core/session_manager.py:3045`），不得沿用查詢之前的快照。
+        let own_row = lock(&self.shared.model).materialized_release(sid).is_some();
+        let mut foreign_row = false;
+        if !own_row && self.shared.released_by_ids().contains(&by_id) {
+            // 保護來自別的 session 的紀錄：本 session 沒有持有裝置才照舊回 released。已用 `device.attach` 接上者照一般 clear。
+            match self.shared.session_public(sid) {
+                Some(public) if public.get("attached_real_path").is_none_or(|path| *path == PyValue::Null) => {
+                    return Ok(released_reply(public));
+                }
+                _ => foreign_row = true,
+            }
         }
         if lock(&self.shared.inner).stopping {
-            return Err(stopping_error());
+            // RELEASED 判定先於 stopping 例外；停止中不把 clear 交給 actor。
+            return match self.shared.session_public(sid) {
+                Some(public) if own_row && str_of(&public, "state").as_deref() == Some("RELEASED") => {
+                    Ok(released_reply(public))
+                }
+                _ => Err(stopping_error()),
+            };
         }
-        let result = self.shared.request(sid, SessionRequest::Clear, timeout)?;
+        // 自己的紀錄由 actor 判定：仍為 RELEASED 即只回覆當下欄位，已由 `device.attach` 接回則照一般 clear。
+        let mut result = self.shared.request(sid, SessionRequest::Clear, timeout)?;
+        if result.get("released") == Some(&PyValue::Bool(true)) {
+            if let Some(PyValue::Dict(session)) = result.0.get_mut("session") {
+                self.shared.annotate_public(sid, session);
+            }
+            return Ok(result);
+        }
+        if foreign_row && is_ok(&result) {
+            // 自動再解析會被別的紀錄擋下；`device.attach` 已明示接上這塊板，clear 之後照同一路徑接回。
+            let real_path = lock(&self.shared.inner).device_path(&by_id).map(str::to_string);
+            if let Some(real_path) = real_path {
+                self.shared.send_control(sid, ControlEvent::DeviceAttached { by_id: by_id.clone(), real_path });
+            }
+        }
         let settled = session_of(&result);
         let detached =
             settled.as_ref().and_then(|s| str_of(s, "state")).as_deref() == Some("DETACHED");
