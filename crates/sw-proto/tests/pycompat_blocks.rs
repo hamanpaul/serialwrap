@@ -51,6 +51,16 @@ fn source_ranges_without_terminal_controls_only_allocate_the_result() {
     }
 }
 
+#[test]
+fn discarded_carriage_returns_do_not_allocate_source_ranges() {
+    for raw in [String::new(), "\r".into(), "\r".repeat(131_072)] {
+        let ((cleaned, sources), count) = allocations(|| pycompat::clean_text_with_source_ranges(&raw));
+        assert!(cleaned.is_empty());
+        assert!(sources.is_empty());
+        assert_eq!(count, 0, "全部移除的 ASCII 區段不建立文字或座標儲存空間");
+    }
+}
+
 fn next(seed: &mut u64) -> usize {
     *seed ^= *seed << 13;
     *seed ^= *seed >> 7;
