@@ -1082,9 +1082,9 @@ mod compact_index_tests {
     }
 
     /// N7：10 MB 的擷取結案時約保留 1,050 段、索引容量 2,048 格。空槽雖近一半，但只有約 30 KiB、不足 64 KiB，
-    /// 不得持鎖配置或搬移。
+    /// 不得持鎖配置或搬移。（函式名沿用第 1 輪，供以舊名定向重跑；斷言是恢復下限之後的「留在原處」。）
     #[test]
-    fn finished_ten_megabyte_capture_keeps_its_index_in_place() {
+    fn finished_ten_megabyte_capture_returns_its_unused_index() {
         let mut slots = VecDeque::with_capacity(2048);
         for chars in 0..1074 { slots.push_back(Slot::Mem { text: Arc::from("中"), chars }); }
         let before = slots.as_slices().0.as_ptr();
