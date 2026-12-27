@@ -23,6 +23,23 @@
 //! | READY | release 完成、又 `device.attach` 接回 READY | 照一般 clear 執行，不回 `released:true` |
 //! | DETACHED，板子受另一個 session 的 RELEASED 紀錄保護 | — | 照舊 `released:true`，不開埠 |
 //! | READY（已用 `device.attach` 接上受別的紀錄保護的板子） | — | 照一般 clear 執行並接回，不回 `released:true` |
+//!
+//! F1「RELEASED 上的 `device.attach` 開埠成功但落盤失敗，之後 bind 逾時」。落盤失敗時釋出沒有解除（`docs/session-convergence.md`
+//! §5.5：寬限到期回到 RELEASED），所以期間的 `RECOVERING` 只是暫時狀態；其他操作不得把它當成一般的 `RECOVERING`。Python 的
+//! `recover_session`、`clear_session` 遇到仍在 `_released_by_ids` 的 by_id 一律只回 `released:true`（`:3045`、`:7953`）：
+//!
+//! | 停在 RECOVERING 的時點 | 事件 | 預期 |
+//! |---|---|---|
+//! | 舊 handle 還在關閉、寬限中、舊 handle 關閉失敗 | `session.recover`（帶不帶 `--force`）、`session.clear` | `released:true`，立即回到 RELEASED；釋出者、時間、理由、`last_error` 不變；不開埠 |
+//! | 舊 handle 還在關閉、寬限中 | 拔除、清單判定消失、改指 | 同 RELEASED：不改狀態，寬限到期回到 RELEASED |
+//! | 同上 | 重試 `session.bind` | 照舊改綁；釋出欄位一起清掉 |
+//!
+//! 落盤失敗之後的 `state.json`（失敗的那次寫入沒有發生，釋出紀錄必須留著）：
+//!
+//! | 落盤失敗後 | 預期 |
+//! |---|---|
+//! | 任何一次成功的存檔（例如 `alias.set`） | `state.json` 仍有這筆釋出紀錄，重啟後仍是 RELEASED |
+//! | 落盤途中收到 `device.release` 或 shutdown | 同上 |
 
 #![cfg(feature = "test-fakes")]
 
@@ -31,9 +48,10 @@ mod support;
 use std::time::Duration;
 
 use support::*;
-use sw_core::session_core::SessionRequest;
+use sw_core::mailbox::{ControlEvent, DetachReason};
+use sw_core::session_core::{Effect, SessionRequest};
 use sw_core::session_manager::SessionManager;
-use sw_core::state_store::{LoadedState, ReleasedRow};
+use sw_core::state_store::{LoadedState, ReleasedRow, StateDelta};
 use sw_pal::fakes::serial::FakeDevice;
 use sw_pal::traits::DeviceInfo;
 use sw_pal::traits::{OpenError, PalError, PalErrorKind};
@@ -403,4 +421,321 @@ fn f2_clear_of_session_whose_board_is_released_by_other_session() {
     assert_eq!(reply.get("released"), None, "COM0 正持有這塊板：{reply:?}");
     wait_until("clear 之後重新開埠", || dev.open_count() == 2);
     m.wait_state(COM, "READY");
+}
+
+// ───────────────────────────── F1 ─────────────────────────────
+
+/// bind 等待期限與逾時後的寬限（`resources::DRAIN_TIMEOUT_MS`）再多 100 ms。
+const PAST_DRAIN: Duration = Duration::from_millis(sw_core::resources::DRAIN_TIMEOUT_MS + 100);
+
+/// 原本 RELEASED 的 session 因 bind 停在 RECOVERING 的時點。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stalled {
+    /// bind 已逾時，退休 bridge 的舊 handle 還在關閉。
+    Closing,
+    /// 舊 handle 已確認關閉，寬限計時中。
+    Grace,
+    /// 舊 handle 關閉失敗（未確認關閉），bind 立即回覆。
+    CloseFailed,
+}
+
+fn released_fields(session: &PyDict) -> Vec<Option<PyValue>> {
+    [
+        "state",
+        "released_by",
+        "released_at",
+        "released_reason",
+        "last_error",
+        "device_by_id",
+    ]
+    .iter()
+    .map(|key| session.get(key).cloned())
+    .collect()
+}
+
+/// RELEASED 上的 `device.attach` 開埠成功、落盤失敗：狀態還原為 RELEASED，退休 bridge 的舊 handle 還在關閉。
+fn released_attach_commit_fails(h: &mut CoreHarness) -> (u64, sw_core::drain::StopId) {
+    h.to_ready();
+    let (released, _) = h.rpc_deferred(SessionRequest::Release {
+        source: "agent:f1".into(),
+        reason: PyValue::from("handoff"),
+    });
+    let (epoch, stop) = h.pending_stop();
+    h.receipt(epoch, stop).feed();
+    assert!(is_ok(&released.try_recv().expect("release 收尾").unwrap()));
+    h.state_store.fail_next_commit(no_space());
+    let (attach, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: true });
+    let opened = h.opened_bridge(REAL_PATH);
+    h.feed(ControlEvent::BridgeOpened {
+        epoch_hint: 0,
+        result: Ok(opened),
+    });
+    assert!(attach.try_recv().expect("落盤失敗應回覆").is_err());
+    assert_eq!(h.public()["state"], PyValue::from("RELEASED"), "前置");
+    h.pending_stop()
+}
+
+/// 前置走完後停在 RECOVERING；回傳 RELEASED 時的公開欄位與（還在關閉時的）回條身分。
+fn stall_from_released(
+    h: &mut CoreHarness,
+    phase: Stalled,
+) -> (Vec<Option<PyValue>>, Option<(u64, sw_core::drain::StopId)>) {
+    let (epoch, stop) = released_attach_commit_fails(h);
+    let before = released_fields(&h.public());
+    let (bind, _) = h.rpc_deferred(SessionRequest::Bind { by_id: B.into() });
+    if phase == Stalled::CloseFailed {
+        h.receipt(epoch, stop).handle_closed(false).feed();
+    } else {
+        h.advance(PAST_DRAIN);
+    }
+    let reply = bind.try_recv().expect("bind 應回覆").unwrap();
+    assert_eq!(
+        code(&reply).as_deref(),
+        Some("SESSION_RECOVERING"),
+        "{reply:?}"
+    );
+    if phase == Stalled::Grace {
+        h.receipt(epoch, stop).handle_closed(true).feed();
+    }
+    assert_eq!(h.public()["state"], PyValue::from("RECOVERING"), "前置");
+    (before, (phase == Stalled::Closing).then_some((epoch, stop)))
+}
+
+fn opens(effects: &[Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| matches!(effect, Effect::OpenBridge { .. } | Effect::Reattach { .. }))
+        .count()
+}
+
+/// 舊 handle 之後才確認關閉、所有期限都過去：仍是 RELEASED，欄位不變，沒有自動開埠。
+fn assert_stays_released(
+    h: &mut CoreHarness,
+    before: &[Option<PyValue>],
+    closing: Option<(u64, sw_core::drain::StopId)>,
+    what: &str,
+) {
+    let mut effects = Vec::new();
+    if let Some((epoch, stop)) = closing {
+        effects.extend(h.receipt(epoch, stop).handle_closed(true).feed());
+    }
+    effects.extend(h.advance(PAST_DRAIN));
+    effects.extend(h.advance(PAST_DRAIN));
+    assert_eq!(released_fields(&h.public()), before, "{what}：最後");
+    assert_eq!(opens(&effects), 0, "{what}：不自動開埠");
+}
+
+#[test]
+fn f1_recover_and_clear_while_bind_stalled_return_to_released() {
+    let recover = |force| SessionRequest::Recover {
+        timeout_s: 2.0,
+        force,
+    };
+    for phase in [Stalled::Closing, Stalled::Grace, Stalled::CloseFailed] {
+        for (name, req) in [
+            ("recover", recover(false)),
+            ("recover --force", recover(true)),
+            ("clear", SessionRequest::Clear),
+        ] {
+            let what = format!("{phase:?} {name}");
+            let mut h = CoreHarness::new(SHELL_PROFILE);
+            let (before, closing) = stall_from_released(&mut h, phase);
+            let (rx, effects) = h.rpc_deferred(req);
+            let reply = rx.try_recv().expect("應立即回覆").unwrap();
+            assert!(is_ok(&reply), "{what}：{reply:?}");
+            assert_eq!(
+                reply.get("released"),
+                Some(&PyValue::Bool(true)),
+                "{what}：{reply:?}"
+            );
+            assert_eq!(
+                released_fields(&session_of(&reply)),
+                before,
+                "{what}：回覆的 session"
+            );
+            assert_eq!(released_fields(&h.public()), before, "{what}：公開欄位");
+            assert_eq!(opens(&effects), 0, "{what}：不開埠");
+            // 關閉失敗要由人處理：回到 RELEASED 不得抹掉這項證據。
+            assert_eq!(
+                h.public()["drain_stalled"],
+                PyValue::Bool(phase == Stalled::CloseFailed),
+                "{what}：drain_stalled"
+            );
+            assert_stays_released(&mut h, &before, closing, &what);
+        }
+    }
+}
+
+#[test]
+fn f1_device_events_while_bind_stalled_keep_release() {
+    let detached = |reason| ControlEvent::DeviceDetached {
+        by_id: DEVICE_BY_ID.into(),
+        reason,
+    };
+    let attached = |path: &str| ControlEvent::DeviceAttached {
+        by_id: DEVICE_BY_ID.into(),
+        real_path: path.into(),
+    };
+    for phase in [Stalled::Closing, Stalled::Grace] {
+        for case in ["拔除", "清單判定消失", "拔除又插回", "改指"] {
+            let what = format!("{phase:?} {case}");
+            let mut h = CoreHarness::new(SHELL_PROFILE);
+            let (before, closing) = stall_from_released(&mut h, phase);
+            let events = match case {
+                "拔除" => vec![detached(DetachReason::Removed)],
+                "清單判定消失" => {
+                    vec![ControlEvent::DeviceMissing, detached(DetachReason::Removed)]
+                }
+                "拔除又插回" => vec![detached(DetachReason::Removed), attached(REAL_PATH)],
+                _ => vec![detached(DetachReason::Rebound), attached("/fake/tty-moved")],
+            };
+            for event in events {
+                let effects = h.feed(event);
+                assert_eq!(opens(&effects), 0, "{what}：不開埠");
+            }
+            assert_stays_released(&mut h, &before, closing, &what);
+        }
+    }
+}
+
+/// 對照：寬限中重試 bind 照舊改綁，釋出欄位一起清掉。
+#[test]
+fn f1_rebind_while_bind_stalled_clears_release() {
+    let mut h = CoreHarness::new(SHELL_PROFILE);
+    stall_from_released(&mut h, Stalled::Grace);
+    let reply = h.rpc(SessionRequest::Bind { by_id: B.into() }).unwrap();
+    assert!(is_ok(&reply), "{reply:?}");
+    let session = h.public();
+    assert_eq!(session["state"], PyValue::from("DETACHED"));
+    assert_eq!(session["device_by_id"], PyValue::from(B));
+    for key in ["released_by", "released_at", "released_reason"] {
+        assert_eq!(session[key], PyValue::Null, "{key}");
+    }
+}
+
+/// 落盤途中又收到 `device.release` 或 shutdown，之後落盤失敗：釋出紀錄同樣要補回 `state.json`。
+#[test]
+fn f1_attach_commit_failure_under_stop_writes_release_row_back() {
+    for case in ["release", "shutdown"] {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_ready();
+        let (released, _) = h.rpc_deferred(SessionRequest::Release {
+            source: "agent:f1".into(),
+            reason: PyValue::from("handoff"),
+        });
+        let (epoch, stop) = h.pending_stop();
+        h.receipt(epoch, stop).feed();
+        assert!(is_ok(&released.try_recv().expect("release 收尾").unwrap()));
+        let row = h.state_store.last_released();
+        assert_eq!(row.len(), 1, "前置");
+
+        h.defer_state_commits();
+        let (_attach, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: true });
+        let opened = h.opened_bridge(REAL_PATH);
+        h.feed(ControlEvent::BridgeOpened {
+            epoch_hint: 0,
+            result: Ok(opened),
+        });
+        let unrelease = h.pending_state_commit_ids();
+        assert_eq!(unrelease.len(), 1, "{case}：前置");
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        if case == "release" {
+            h.feed(ControlEvent::Request {
+                req: SessionRequest::Release {
+                    source: "agent:other".into(),
+                    reason: PyValue::Null,
+                },
+                reply: release_tx,
+            });
+        } else {
+            h.feed(ControlEvent::Shutdown { reply: release_tx });
+        }
+        // manager 送出落盤時已把紀錄從記憶體 model 拿掉；失敗後要再寫一次才補得回來。
+        h.state_store
+            .apply(StateDelta::Unreleased {
+                sid: row.keys().next().expect("一筆紀錄").clone(),
+            })
+            .unwrap();
+        h.fail_state_commit(unrelease[0], no_space());
+        let (epoch, stop) = h.pending_stop();
+        h.receipt(epoch, stop).handle_closed(true).feed();
+        for commit in h.pending_state_commit_ids() {
+            h.complete_state_commit(commit);
+        }
+        assert_eq!(h.state_store.last_released(), row, "{case}：釋出紀錄");
+        assert!(
+            is_ok(&release_rx.try_recv().expect("停止應回覆").unwrap()),
+            "{case}"
+        );
+    }
+}
+
+fn assert_release_persisted(m: &ManagerRig, sid: &str, before: &[Option<PyValue>], what: &str) {
+    m.settle(what);
+    assert_eq!(released_fields(&m.session(COM)), before, "{what}：公開欄位");
+    let row = m
+        .load_state_now()
+        .released
+        .get(sid)
+        .cloned()
+        .unwrap_or_else(|| panic!("{what}：state.json 遺失釋出紀錄 {}", m.state_text()));
+    assert_eq!(row.by_id, PyValue::from(A), "{what}");
+    assert_eq!(Some(row.released_by), before[1], "{what}");
+    assert_eq!(Some(row.released_at), before[2], "{what}");
+    assert_eq!(Some(row.reason), before[3], "{what}");
+}
+
+/// `device.attach` 的落盤失敗後，之後任何一次成功的存檔都不得把釋出紀錄從 `state.json` 拿掉。
+#[test]
+fn f1_failed_attach_commit_keeps_release_row_in_later_saves() {
+    let m = ready_rig();
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    assert!(is_ok(&release(&m.mgr, &sid)));
+    let before = released_fields(&m.session(COM));
+    m.fs.fail_next_atomic_write(no_space());
+    let attach = SessionRequest::DeviceAttach { force: true };
+    assert!(m.mgr.route(&sid, attach, RPC).is_err(), "前置：落盤失敗");
+    assert_release_persisted(&m, &sid, &before, "落盤失敗後");
+    assert!(is_ok(&m.mgr.alias_set(&sid, "renamed").expect("alias")));
+    assert_release_persisted(&m, &sid, &before, "之後的存檔");
+}
+
+/// F1 的完整順序：落盤失敗 → bind 逾時進 RECOVERING → `session.recover --force`。
+#[test]
+fn f1_recover_force_after_bind_timeout_keeps_release_everywhere() {
+    let m = ready_rig();
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    assert!(is_ok(&release(&m.mgr, &sid)));
+    let before = released_fields(&m.session(COM));
+    m.dev.pause_next_close();
+    m.fs.fail_next_atomic_write(no_space());
+    let attach = SessionRequest::DeviceAttach { force: true };
+    assert!(m.mgr.route(&sid, attach, RPC).is_err(), "前置：落盤失敗");
+    assert!(m.dev.wait_paused(RPC), "前置：舊 handle 停在關閉途中");
+    let bind = m.mgr.bind(&sid, "/s/by-id/f1-target").expect("bind 應回覆");
+    assert_eq!(
+        code(&bind).as_deref(),
+        Some("SESSION_RECOVERING"),
+        "前置：{bind:?}"
+    );
+    assert_eq!(m.state_of(COM).as_deref(), Some("RECOVERING"), "前置");
+    m.dev.release_pause();
+    m.settle("舊 handle 關閉");
+    let opens = m.serial.open_attempts(A_REAL);
+
+    let recover = SessionRequest::Recover {
+        timeout_s: 2.0,
+        force: true,
+    };
+    let reply = m.mgr.route(&sid, recover, RPC).expect("recover 應回覆");
+    assert_eq!(
+        reply.get("released"),
+        Some(&PyValue::Bool(true)),
+        "{reply:?}"
+    );
+    assert!(is_ok(&m.mgr.alias_set(&sid, "renamed").expect("alias")));
+    assert_release_persisted(&m, &sid, &before, "recover 之後");
+    m.advance(PAST_DRAIN);
+    assert_release_persisted(&m, &sid, &before, "期限都過去之後");
+    assert_eq!(m.serial.open_attempts(A_REAL), opens, "不得開埠");
 }
