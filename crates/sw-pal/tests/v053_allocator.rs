@@ -79,6 +79,21 @@ fn anonymous_kib() -> usize {
         .unwrap().split_whitespace().next().unwrap().parse().unwrap()
 }
 
+/// 由主執行緒 helper 量小配置，避免測試 harness 的 secondary arena 掩蓋主 heap 反覆伸縮。
+#[cfg(feature = "test-fakes")]
+#[test]
+fn daemon_reuses_small_top_pages_between_bursts() {
+    let output = Command::new(env!("CARGO_BIN_EXE_v053_allocator_harness"))
+        .env_remove("MALLOC_TRIM_THRESHOLD_")
+        .env_remove("MALLOC_TOP_PAD_")
+        .env_remove("MALLOC_MMAP_THRESHOLD_")
+        .env_remove("MALLOC_ARENA_MAX")
+        .env_remove("GLIBC_TUNABLES")
+        .output().unwrap();
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "隔離重用測試失敗：{}", String::from_utf8_lossy(&output.stdout));
+}
+
 #[test]
 fn daemon_releases_top_pages_after_temporary_allocations() {
     const CHILD: &str = "SW_V053_TRIM_CHILD";
