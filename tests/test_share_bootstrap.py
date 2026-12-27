@@ -51,7 +51,7 @@ for name in ("serialwrap.exe", "serialwrapd.exe", "serialwrap-share.exe", "cloud
         except OSError:
             held.append(name)
 with open(os.environ["SW_FAKE_RECORD"], "a", encoding="utf-8") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "dir": str(here), "held": held}) + "\n")
+    f.write(json.dumps({"argv": sys.argv[1:], "dir": str(here), "held": held, "cwd": os.getcwd()}) + "\n")
 journal = root / "journal.json"
 mode = os.environ.get("SW_FAKE_MODE", "")
 if sys.argv[1:3] == ["share", "stop"]:
@@ -178,8 +178,10 @@ class Scene:
         line = self.command.replace(" COM5}", f" {words}}}") + ";exit $LASTEXITCODE"
         return [self.shell, "-NoProfile", "-NonInteractive", "-Command", line]
 
-    def run(self, *args: str, **extra: str) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(self.argv(*args), env=self.env(extra), cwd=self.cwd, stdin=subprocess.DEVNULL,
+    def run(self, *args: str, before: str = "", **extra: str) -> subprocess.CompletedProcess[bytes]:
+        argv = self.argv(*args)
+        argv[-1] = before + argv[-1]
+        return subprocess.run(argv, env=self.env(extra), cwd=self.cwd, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=120, check=False)
 
     def calls(self) -> list[dict[str, Any]]:
@@ -312,6 +314,21 @@ def test_one_line_runs_the_verified_programs_and_leaves_nothing_behind(scene: Sc
     assert scene.mirror.hits == [scene.name, ZIP_NAME, PINNED["file"]]
     assert scene.left() == [scene.work().name], "結束後不留執行檔"
     assert result.stdout == b"", "進度只寫 stderr，不混進 --json 的輸出"
+
+
+def _runs_where_the_user_is(scene: Scene, tmp_path: Path) -> None:
+    """PowerShell 的 cd 不改變行程的工作目錄；相對的 --keep-log 必須落在使用者看到的那個目錄。"""
+    here = tmp_path / "目前 目錄"
+    here.mkdir()
+    result = scene.run("COM5", "--keep-log", "rx.txt", before=f"Set-Location -LiteralPath '{here}';")
+    assert result.returncode == 0, _text(result)
+    assert Path(scene.calls()[-1]["cwd"]).resolve() == here.resolve()
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+def test_relative_paths_are_resolved_where_the_user_is(scene: Scene, tmp_path: Path) -> None:
+    _runs_where_the_user_is(scene, tmp_path)
 
 
 @pytest.mark.posix_only
@@ -517,7 +534,7 @@ static class Fake {
             catch (IOException) { return true; } catch (UnauthorizedAccessException) { return true; }
         }).Select(Path.GetFileName).ToArray();
         File.AppendAllText(Environment.GetEnvironmentVariable("SW_FAKE_RECORD"),
-            "{\"argv\":[" + string.Join(",", args.Select(Q)) + "],\"dir\":" + Q(here) + ",\"held\":[" + string.Join(",", held.Select(Q)) + "]}\n",
+            "{\"argv\":[" + string.Join(",", args.Select(Q)) + "],\"dir\":" + Q(here) + ",\"held\":[" + string.Join(",", held.Select(Q)) + "],\"cwd\":" + Q(Environment.CurrentDirectory) + "}\n",
             new UTF8Encoding(false));
         string journal = Path.Combine(root, "journal.json");
         if (args.Length > 1 && args[1] == "stop") File.Delete(journal);
@@ -555,6 +572,9 @@ class TestNativeWindows:
         assert call["argv"] == ["share", "COM5", "--profile", "op3-template", "--keep-log", "C:\\我的 紀錄\\a.log"]
         assert sorted(call["held"]) == sorted([*PROGRAMS, "cloudflared.exe"]), "執行期間不得被改寫"
         assert native.left() == [native.work().name]
+
+    def test_relative_paths_are_resolved_where_the_user_is(self, native: Scene, tmp_path: Path) -> None:
+        _runs_where_the_user_is(native, tmp_path)
 
     @pytest.mark.parametrize("which", [ZIP_NAME, PINNED["file"]])
     def test_bad_download_runs_nothing_and_leaves_no_partial_files(self, native: Scene, which: str) -> None:
