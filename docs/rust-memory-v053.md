@@ -1,6 +1,6 @@
 # 0.5.3 daemon 匿名記憶體來源
 
-本輪起點為 `8af0f4fc3`，分支 `feature/v053-mem-3`。本文件記錄量測方法與結論；目前沒有產品修改。
+本輪起點為 `8af0f4fc3`，分支 `feature/v053-mem-3`。本文件記錄量測方法與結論。
 
 ## 方法
 
@@ -40,6 +40,54 @@
 | 合計 | 143,942 | 297,054 | 591,876 | 989,939 |
 
 1 至 8 session 平均存活配置僅增加約 97 KiB/session；現階段不能用縮小邏輯佇列上限解釋或解決約 635 KiB/session 的匿名頁成長。優先驗證 glibc 可歸還頁，再決定是否有具數據支持且不影響 N3 的修改。
+
+## 四輪起點參考值
+
+正式 release、完整 memory 設定、每側四輪 ABBA，中位數如下，單位 KiB。13 列均為 INVALID，負載超過既有 4.0 上限；以下依指定的 `bench-ref.py` 計算，僅供參考，不是正式 PASS。0.5.2 與起點使用相同量測台及假板。
+
+| 情境 | 0.5.2 匿名 | 起點匿名 | 匿名門檻 | 起點 RSS | RSS 門檻 |
+|---|---:|---:|---:|---:|---:|
+| 0 session | 908 | 1,086 | 830 | 7,364 | 7,300 |
+| 1 READY | 2,924 | 2,362 | 1,560 | 9,658 | 8,350 |
+| 4 READY | 8,428 | 4,296 | 3,150 | 11,550 | 10,050 |
+| 8 READY | 14,490 | 6,946 | 4,950 | 14,238 | 11,800 |
+| 1,000 筆命令 | 7,874 | 3,640 | 5,230 | 11,188 | 12,060 |
+| capture5 | 29,352 | 6,452 | 2,970 | 13,918 | 僅公布 |
+| 重啟峰值 | — | — | — | 9,708 | 9,000 |
+
+原始輸出為 `/tmp/sw.2s_vmpwq/before/memory/before.{json,md}`，另原樣保存在 `target/v053-mem-round1/before-memory/`；參考中位數為 `ref-before.txt`。這組樣本與夜間第十九批及前節單次來源快照不同，不能把差額全部視為程式變化。
+
+## glibc 歸還頁試驗
+
+隔離 release 子行程另加一條探針執行緒；只在自己建立的 pid 收到 SIGUSR2 後呼叫一次 `malloc_trim(0)`。不是產品配置，也不計為正式四輪數字。保留相同行程的歸還前後 smaps、malloc_info 與呼叫執行緒 CPU 時間：
+
+| session 數 | 歸還前匿名 KiB | 歸還後匿名 KiB | 減少 KiB | trim CPU µs |
+|---|---:|---:|---:|---:|
+| 0 | 1,120 | 816 | 304 | 69 |
+| 1 | 2,404 | 1,548 | 856 | 137 |
+| 4 | 4,252 | 3,352 | 900 | 175 |
+| 8 | 6,912 | 5,908 | 1,004 | 519 |
+
+單靠歸還空頁仍未達到 4／8 READY 的匿名門檻。8 READY 試驗的 glibc `uordblks` 為 2,781,552 bytes、`fordblks` 為 7,544,464 bytes；配置器統計含 tcache 等配置器帳目，不能把 `fordblks` 直接當作可歸還的常駐頁。優先檢驗 arena 的分散配置，而非新增高頻 trim。
+
+## arena 上限候選與驗證限制
+
+依 arena 映射的實測增量，候選只在 `sw_pal::native_daemon()` 建立平台能力包時設定 glibc `M_ARENA_MAX=2`；CLI 不套用，Windows 與其他 libc 平台不呼叫。配置器仍為 glibc，沒有調整 stack、佇列容量、資料格式、期限，也沒有加入執行期間的 trim。此設定限制 arena 數量，不限制可配置的總 bytes；配置仍由既有 glibc／Rust 路徑負責。
+
+回歸測試在全新子行程中移除外部 arena 環境覆寫，16 條執行緒同時保留各 1,024 個 1,024～2,047 bytes 配置，於全部存活時用 `malloc_info` 計數，最後驗證每份資料。未修改產品時實測 18 個 arena，超過測試上限而轉紅；候選通過同一上限測試（不超過 2 個）。原始紀錄為 `arena-red.log` 與 `arena-green.log`。這是配置器容量證據，不能代替匿名頁或 CPU 改善數字。
+
+修正後 `sw-pal`、`sw-core`、`sw-daemon` 的 Windows `--tests` 交叉編譯，帶與不帶 `test-fakes` 均通過；cfg 邊界、契約、凍結鎖 `--check`、policy 與 fragment 檢查亦通過。起點整包測試已記錄 4,150 passed、2 failed、6 ignored（執行至第一個失敗的測試 target），兩個失敗均為缺少特製 CLI：`default_cli_update_scope_cannot_bypass_foreign_daemon`、`handoff_then_successor_never_double_held`；不能把這份起點執行結果當成修改後整包通過。
+
+本輪後續工作受 heavy-slot 派工阻擋：診斷時三格顯示空閒、沒有 serialwrap hold，但已排隊的 arena 試驗、候選 release 建置及整包測試持續未開始。已向編排者要求恢復派工或指定 workaround，未變更工具、配額或繞過排程；本輪結束前逐一確認自己的 wrapper 身分及其子行程只有 sleep，再取消這三個候補並等待結束（各 rc=143，並非測試失敗或通過）。因此候選的 memory／rx／command／rpc 對照、N4 的 1.05 倍守門、修改後整包測試及 workspace Windows check 尚未完成，匿名門檻尚未驗收。
+
+| 最終比較項目 | 修正前 | 修正後 | 結論 |
+|---|---|---|---|
+| memory | 前節四輪原始資料 | 未量測 | 尚無節省量與剩餘來源的修正後數字 |
+| rx（全速 RX／大輸出 CPU） | 未量測 | 未量測 | N4 未驗證 |
+| command（命令時間／console 回顯） | 未量測 | 未量測 | N4 未驗證 |
+| rpc | 未量測 | 未量測 | 未驗證 |
+
+目前可確認的剩餘來源只有起點快照：8 READY 的 arena 4,344 KiB、pthread stack 常駐頁 1,592 KiB、其餘來源合計 888 KiB；不能據此宣稱候選已達標或已無法再減。原有有界佇列容量保持不變；受保護的 UART／WAL／console hub 檔案沒有修改。是否需要後續縮減，須先補候選量測。stack 常駐頁不是最深 stack 使用量，未據此縮小 stack。
 
 ## 原始資料
 
