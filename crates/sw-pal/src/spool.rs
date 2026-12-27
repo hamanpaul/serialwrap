@@ -1051,16 +1051,13 @@ impl ChunkStore {
     }
 }
 
-/// 空槽不到這麼多就不搬索引。10 MB 的擷取結案時約空著 32 KiB（容量 2,048 格、保留約 1,050 段）。
-const COMPACT_MIN_SPARE_BYTES: usize = 24 * 1024;
-
 // 先以可失敗的預留取得全部空間，再搬移 Slot；記憶體吃緊時保留原索引與所有內容。
 fn compact_slots(
     slots: &mut VecDeque<Slot>,
     reserve: impl FnOnce(&mut VecDeque<Slot>, usize) -> Result<(), std::collections::TryReserveError>,
 ) {
     let spare = slots.capacity() - slots.len();
-    if spare.saturating_mul(4) < slots.capacity() || spare * std::mem::size_of::<Slot>() < COMPACT_MIN_SPARE_BYTES { return; }
+    if spare.saturating_mul(4) < slots.capacity() || spare * std::mem::size_of::<Slot>() < 64 * 1024 { return; }
     let mut compacted = VecDeque::new();
     if reserve(&mut compacted, slots.len()).is_err() { return; }
     while let Some(slot) = slots.pop_front() { compacted.push_back(slot); }
@@ -1084,13 +1081,18 @@ mod compact_index_tests {
         }
     }
 
-    /// D6／G3：10 MB 的擷取結案時約保留 1,050 段、索引容量 2,048 格；空著的一半（約 32 KiB）也要歸還。
+    /// N7：10 MB 的擷取結案時約保留 1,050 段、索引容量 2,048 格。空槽雖近一半，但只有約 30 KiB、不足 64 KiB，
+    /// 不得持鎖配置或搬移。
     #[test]
-    fn finished_ten_megabyte_capture_returns_its_unused_index() {
+    fn finished_ten_megabyte_capture_keeps_its_index_in_place() {
         let mut slots = VecDeque::with_capacity(2048);
         for chars in 0..1074 { slots.push_back(Slot::Mem { text: Arc::from("中"), chars }); }
-        compact_slots(&mut slots, |dst, n| dst.try_reserve_exact(n));
-        assert_eq!(slots.capacity(), 1074);
+        let before = slots.as_slices().0.as_ptr();
+        let mut reserved = false;
+        compact_slots(&mut slots, |dst, n| { reserved = true; dst.try_reserve_exact(n) });
+        assert!(!reserved, "不足 64 KiB 不得配置第二份索引");
+        assert_eq!(slots.capacity(), 2048);
+        assert_eq!(slots.as_slices().0.as_ptr(), before, "槽位留在原處");
         assert_eq!(slots.iter().map(Slot::chars).collect::<Vec<_>>(), (0..1074).collect::<Vec<_>>());
     }
 
