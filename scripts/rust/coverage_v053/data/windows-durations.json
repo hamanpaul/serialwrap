@@ -160,6 +160,11 @@
       "source": "w4/run.tsv",
       "status": "0"
     },
+    "sw-cli::test::doctor_c8_tail": {
+      "seconds": 10.0,
+      "source": "第二十二批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-cli::test::emitted_codes": {
       "seconds": 9.5,
       "source": "w3/job.log",
@@ -665,6 +670,11 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-core::test::i393_com0com_keep": {
+      "seconds": 10.0,
+      "source": "第二十二批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::i418_cancel_recovery_key": {
       "seconds": 0.5,
       "source": "w4/run.tsv",
@@ -910,6 +920,11 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-core::test::v053_idle_deadlines": {
+      "seconds": 10.0,
+      "source": "第二十二批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::v053_idle_waits": {
       "seconds": 10.0,
       "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
@@ -1131,6 +1146,11 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-daemon::test::i393_lifecycle": {
+      "seconds": 10.0,
+      "source": "第二十二批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-daemon::test::i418_cancel_recovery_key_rpc": {
       "seconds": 0.4,
       "source": "w4/run.tsv",
@@ -1266,6 +1286,11 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-daemon::test::windows_lifecycle": {
+      "seconds": 180.0,
+      "source": "第二十二批新增；原生 Windows 未插樁單執行緒實測約 83 秒，插樁後時間為預估",
+      "status": "estimate"
+    },
     "sw-daemon::test::wintask_staging_isolation": {
       "seconds": 0.1,
       "source": "w4/run.tsv",
@@ -1367,6 +1392,16 @@
     "sw-pal::test::i322_usb_native": {
       "seconds": 10.0,
       "source": "第二十批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-pal::test::i393_native": {
+      "seconds": 10.0,
+      "source": "第二十二批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-pal::test::i393_policy": {
+      "seconds": 10.0,
+      "source": "第二十二批新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
     "sw-pal::test::legacy_supervision": {
@@ -1484,6 +1519,11 @@
       "source": "w4/run.tsv",
       "status": "0"
     },
+    "sw-pal::test::v053_allocator": {
+      "seconds": 10.0,
+      "source": "第二十二批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-pal::test::v053_idle_clock": {
       "seconds": 10.0,
       "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
@@ -1567,6 +1607,11 @@
     "sw-proto::test::i322_usb_config": {
       "seconds": 10.0,
       "source": "第二十批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-proto::test::json_string_blocks": {
+      "seconds": 10.0,
+      "source": "第二十二批新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
     "sw-proto::test::pycompat_blocks": {
@@ -1684,6 +1729,11 @@
       "seconds": 1.0,
       "source": "w4/run.tsv",
       "status": "0"
+    },
+    "sw-proto::test::v053_sort": {
+      "seconds": 10.0,
+      "source": "第二十二批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-proto::test::v053_validation": {
       "seconds": 5.0,
