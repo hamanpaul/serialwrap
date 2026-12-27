@@ -244,8 +244,13 @@ fn exec_exit_code_and_environment_are_observed_in_parent() {
 fn failed_exec_classifies_missing_executable_without_replacing_test_process() {
     let root = tempfile::tempdir().unwrap();
     let error = NativeProcessCtl.exec_or_wait_opts(
-        &[root.path().join("absent.exe").into_os_string()], &[],
-        ExecOpts { no_window: true, kill_on_close: true });
+        &[root.path().join("absent.exe").into_os_string()],
+        &[],
+        ExecOpts {
+            no_window: true,
+            kill_on_close: true,
+        },
+    );
     assert_eq!(error.kind, PalErrorKind::NotFound);
     assert_eq!(error.winerror, Some(2));
     assert!(!error.py_message.is_empty());
@@ -253,47 +258,115 @@ fn failed_exec_classifies_missing_executable_without_replacing_test_process() {
 
 #[test]
 fn terminate_and_close_reaps_only_self_created_suspended_process_handles() {
-    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+    use windows_sys::Win32::Foundation::{
+        CompareObjectHandles, DuplicateHandle, DUPLICATE_SAME_ACCESS,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    struct Child { info: PROCESS_INFORMATION, monitor: HANDLE, closed: bool }
+    struct Child {
+        info: PROCESS_INFORMATION,
+        monitors: Vec<HANDLE>,
+        job: HANDLE,
+        closed: bool,
+    }
     impl Drop for Child {
         fn drop(&mut self) {
-            if !self.closed { terminate_and_close(&self.info, ptr::null_mut()); }
+            if !self.closed {
+                terminate_and_close(&self.info, self.job);
+            }
             // 即使斷言失敗，也等自己的子行程退出並關閉觀察用副本。
-            unsafe { WaitForSingleObject(self.monitor, 120_000); CloseHandle(self.monitor); }
+            if let Some(&process) = self.monitors.first() {
+                unsafe {
+                    WaitForSingleObject(process, 120_000);
+                }
+            }
+            for handle in self.monitors.drain(..) {
+                unsafe {
+                    CloseHandle(handle);
+                }
+            }
         }
     }
     for with_job in [false, true] {
         let command = PathBuf::from(std::env::var_os("SYSTEMROOT").unwrap())
-            .join("System32").join("cmd.exe");
+            .join("System32")
+            .join("cmd.exe");
         let mut application: Vec<u16> = command.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut line = quote_command_line(&[command.into_os_string(), "/d".into(),
-            "/c".into(), "exit 37".into()]);
+        let mut line = quote_command_line(&[
+            command.into_os_string(),
+            "/d".into(),
+            "/c".into(),
+            "exit 37".into(),
+        ]);
         line.push(0);
         let mut startup = STARTUPINFOW::default();
         startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         let mut info = PROCESS_INFORMATION::default();
         // 安全性：子行程暫停啟動，從未執行 shell 命令；所有 handle 皆為測試自建。
-        assert_ne!(unsafe { CreateProcessW(application.as_mut_ptr(), line.as_mut_ptr(),
-            ptr::null(), ptr::null(), 0, CREATE_SUSPENDED | CREATE_NO_WINDOW,
-            ptr::null(), ptr::null(), &startup, &mut info) }, 0);
-        let mut child = Child { info, monitor: ptr::null_mut(), closed: false };
+        assert_ne!(
+            unsafe {
+                CreateProcessW(
+                    application.as_mut_ptr(),
+                    line.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                    ptr::null(),
+                    ptr::null(),
+                    &startup,
+                    &mut info,
+                )
+            },
+            0
+        );
+        let mut child = Child {
+            info,
+            monitors: Vec::new(),
+            job: ptr::null_mut(),
+            closed: false,
+        };
+        if with_job {
+            child.job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+            assert!(!child.job.is_null());
+        }
+        let handles: Vec<_> = [info.hProcess, info.hThread]
+            .into_iter()
+            .chain(with_job.then_some(child.job))
+            .collect();
         let current = unsafe { GetCurrentProcess() };
-        assert_ne!(unsafe { DuplicateHandle(current, info.hProcess, current,
-            &mut child.monitor, 0, 0, DUPLICATE_SAME_ACCESS) }, 0);
-        let job = if with_job { unsafe { CreateJobObjectW(ptr::null(), ptr::null()) } }
-            else { ptr::null_mut() };
-        assert!(!with_job || !job.is_null());
-        terminate_and_close(&info, job);
+        for &handle in &handles {
+            let mut duplicate = ptr::null_mut();
+            assert_ne!(
+                unsafe {
+                    DuplicateHandle(
+                        current,
+                        handle,
+                        current,
+                        &mut duplicate,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
+                    )
+                },
+                0
+            );
+            child.monitors.push(duplicate);
+        }
+        terminate_and_close(&info, child.job);
         child.closed = true;
-        assert_eq!(unsafe { WaitForSingleObject(child.monitor, 120_000) }, WAIT_OBJECT_0);
+        assert_eq!(
+            unsafe { WaitForSingleObject(child.monitors[0], 120_000) },
+            WAIT_OBJECT_0
+        );
         let mut code = 0;
-        assert_ne!(unsafe { GetExitCodeProcess(child.monitor, &mut code) }, 0);
+        assert_ne!(
+            unsafe { GetExitCodeProcess(child.monitors[0], &mut code) },
+            0
+        );
         assert_eq!(code, 1);
-        for handle in [info.hThread, info.hProcess].into_iter().chain(with_job.then_some(job)) {
-            let mut flags = 0;
-            assert_eq!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
-            assert_eq!(last_error().winerror, Some(6));
+        // 關閉值可能被其他測試執行緒重用；比對原物件的副本，仍能抓到未關閉的原 handle。
+        for (&handle, &monitor) in handles.iter().zip(&child.monitors) {
+            assert_eq!(unsafe { CompareObjectHandles(handle, monitor) }, 0);
         }
     }
 }
