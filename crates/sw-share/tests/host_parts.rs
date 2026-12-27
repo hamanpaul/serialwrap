@@ -147,7 +147,7 @@ fn private_root_has_exactly_one_target_and_stays_inside() {
     }
     for name in &names {
         let root = tempfile::tempdir().unwrap();
-        target::write_root(root.path(), "COM5", Some(name), Some(57600), &rules).unwrap();
+        target::write_root(root.path(), "COM5", Some(name), Some(57600), &rules, &|_| true).unwrap();
         let loaded = load(root.path());
         assert_eq!(loaded.profiles.len(), 1, "{name}");
         let one = &loaded.profiles[0];
@@ -165,24 +165,41 @@ fn private_root_has_exactly_one_target_and_stays_inside() {
         }
     }
     let root = tempfile::tempdir().unwrap();
-    target::write_root(root.path(), "COM5", None, None, &Exclusions::default()).unwrap();
+    target::write_root(root.path(), "COM5", None, None, &Exclusions::default(), &|_| true).unwrap();
     let loaded = load(root.path());
     assert_eq!(loaded.profiles[0].template.platform, "passthrough");
     assert_eq!(loaded.profiles[0].template.uart.baud, PyInt::Small(115200));
     let root = tempfile::tempdir().unwrap();
-    let unknown = target::write_root(root.path(), "COM5", Some("shell"), None, &Exclusions::default()).unwrap_err();
+    let unknown = target::write_root(root.path(), "COM5", Some("shell"), None, &Exclusions::default(), &|_| true).unwrap_err();
     assert_eq!(unknown.code, "INVALID_ARGS");
     assert!(unknown.message.contains("op3-template"), "{}", unknown.message);
 }
 #[test]
 fn private_root_keeps_template_semantics_of_the_bundle() {
     let root = tempfile::tempdir().unwrap();
-    target::write_root(root.path(), "COM5", Some("brcm-template"), None, &Exclusions::default()).unwrap();
+    target::write_root(root.path(), "COM5", Some("brcm-template"), None, &Exclusions::default(), &|_| true).unwrap();
     let mine = load(root.path()).profiles.remove(0).template;
     assert_eq!(mine.platform, "bcm");
     assert_eq!(mine.post_login_cmd, "sh");
     assert_eq!(mine.user_env.as_deref(), Some("BRCM_USER"));
     assert_eq!(mine.prompt_regex, "(?m)^(?:[ \\t]*|.*[^>#\\s])[>#][ \\t]*$");
+}
+
+/// 帳密檔不帶進私有根。環境變數也沒有值時若仍宣告需要帳密，daemon 會停在帳密未解析、完全不探測，
+/// 使用者先登入好的板子也永遠不會 READY。
+#[test]
+fn a_board_logged_in_beforehand_needs_no_credentials() {
+    for name in ["op3-template", "brcm-template"] {
+        for known in [0, 1, 2] {
+            let root = tempfile::tempdir().unwrap();
+            let seen = std::cell::Cell::new(0);
+            // 依序只有零、一、兩個變數有值；缺任何一個都無法登入。
+            let has = |_: &str| { seen.set(seen.get() + 1); seen.get() <= known };
+            target::write_root(root.path(), "COM5", Some(name), None, &Exclusions::default(), &has).unwrap();
+            let mine = load(root.path()).profiles.remove(0).template;
+            assert_eq!((mine.user_env.is_some(), mine.pass_env.is_some()), (known == 2, known == 2), "{name} {known}");
+        }
+    }
 }
 
 fn server(banner: &'static [u8], seen: Arc<Mutex<Vec<u8>>>) -> SocketAddr {

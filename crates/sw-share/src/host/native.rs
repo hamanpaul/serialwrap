@@ -721,7 +721,7 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
     let asked = Arc::new(Asked::default());
     let share = || -> Result<End, Failure> {
         let root = home.create(&journal)?;
-        target::write_root(&root, &com, Some(&profile), options.baud, &rules)?;
+        target::write_root(&root, &com, Some(&profile), options.baud, &rules, &|name| std::env::var(name).is_ok_and(|v| !v.is_empty()))?;
         let work = home.work(&journal);
         let dir = work.join("provider");
         share_host::owner_dir(&dir).map_err(|_| Failure::new(CLEANUP_PENDING, "無法建立本次分享的私有目錄"))?;

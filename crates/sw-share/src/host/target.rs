@@ -121,7 +121,10 @@ fn put(map: &mut YMap, key: &str, value: YValue) {
     map.0.push((text(key), value));
 }
 /// 在既有的空私有根建立 daemon 需要的設定；不複製使用者的 targets、bindings、hooks。
-pub fn write_root(root: &Path, com: &str, profile: Option<&str>, baud: Option<u32>, rules: &Exclusions) -> Result<(), Failure> {
+/// `has` 回答某個環境變數是否有值；隔離 daemon 會繼承同一份環境。
+pub fn write_root(
+    root: &Path, com: &str, profile: Option<&str>, baud: Option<u32>, rules: &Exclusions, has: &dyn Fn(&str) -> bool,
+) -> Result<(), Failure> {
     let name = profile.unwrap_or(PLAIN);
     let template = bundled().into_iter().find(|(k, _)| matches!(k, YValue::Str(s) if s == name)).map(|(_, v)| v);
     let Some(YValue::Map(mut template)) = template else {
@@ -130,6 +133,11 @@ pub fn write_root(root: &Path, com: &str, profile: Option<&str>, baud: Option<u3
     let log = text(&root.join("log").to_string_lossy());
     // 帳密檔位於一般設定目錄；分享端只用目前環境變數，不把路徑帶進私有根。
     template.0.retain(|(k, _)| !matches!(k, YValue::Str(s) if s == "env_file"));
+    // 帳密不齊就不宣告：保留宣告會讓 daemon 停在帳密未解析、不做探測，連已登入的板子都不會 READY。
+    let declared = ["user_env", "pass_env"];
+    if !declared.iter().all(|key| matches!(template.get_str(key), Some(YValue::Str(name)) if has(name))) {
+        template.0.retain(|(k, _)| !matches!(k, YValue::Str(s) if declared.contains(&s.as_str())));
+    }
     put(&mut template, "log_dir", log.clone());
     if let Some(baud) = baud {
         let mut uart = match template.get_str("uart") {
