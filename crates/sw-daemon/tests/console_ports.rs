@@ -74,10 +74,11 @@ fn p3_fallback_is_visible_once_and_p4_keeps_fallback() {
 }
 #[test]
 fn p2_configured_port_and_p6_shutdown_releases_it() {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let r = ServiceRig::with_console_ports(port);
+    let reserved = sw_pal::console_tcp::bind_loopback_console_at(0).unwrap();
+    let port = reserved.endpoint().rsplit(':').next().unwrap().parse::<u16>().unwrap();
+    assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "J33：挑埠後持續保留所有權，競爭者不可搶到");
+    let r = ServiceRig::with_reserved_console_port(reserved);
     let address = endpoint(&r);
     assert_eq!(address, format!("127.0.0.1:{port}"));
     let client = greeting(&address);

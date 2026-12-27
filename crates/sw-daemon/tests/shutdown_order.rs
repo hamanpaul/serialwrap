@@ -938,10 +938,14 @@ fn shutdown_gate_forces_freeze_after_line_settle_budget() {
         let settle = RunCancel::new(&rx);
         assert!(fence.open_transfer_line(OpId(283), settle), "測試先建立未收尾行持有");
         *stop_at_for_client.lock().unwrap() = Some(Instant::now());
-        rpc_once(&socket, STOP)
+        let reply = rpc_once(&socket, STOP);
+        // J33：固定在 daemon 返回後、測試回收 client 前被排程延遲的順序。
+        thread::sleep(STOP_CAP + Duration::from_millis(10));
+        reply
     });
 
     let code = run_with_hooks(vec!["serialwrapd".to_string()], platform, hooks);
+    let returned_at = Instant::now();
     let stop_reply = client.join().expect("stop client thread");
     let stop_started = stop_at.lock().unwrap().expect("STOP 時刻已記錄");
     let trace = trace.lock().unwrap().clone();
@@ -963,7 +967,8 @@ fn shutdown_gate_forces_freeze_after_line_settle_budget() {
         _ => None,
     });
     assert_eq!(stalled, Some(&Vec::new()), "DrainPhase2 不得 stalled：{trace:?}");
-    assert!(stop_started.elapsed() <= STOP_CAP, "自 STOP 到返回不得超過 STOP_CAP");
+    let stop_elapsed = returned_at.duration_since(stop_started);
+    assert!(stop_elapsed <= STOP_CAP, "自 STOP 到返回不得超過 STOP_CAP：{stop_elapsed:?}");
     let tx_len_at_gate = tx_at_gate.load(Ordering::SeqCst);
     assert_ne!(tx_len_at_gate, usize::MAX, "trace 應觀察到 ShutdownGate");
     assert!(dev.tx_since(tx_len_at_gate).is_empty(), "ShutdownGate 後不得再有 TX");

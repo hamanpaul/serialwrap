@@ -297,6 +297,7 @@ pub struct RigPtyFactory {
     serial_console: Option<SerialConsoleMap>,
     opened_serial_consoles: Mutex<Vec<String>>,
     mux_failure: Mutex<Option<sw_pal::traits::PalError>>,
+    reserved_listener: Mutex<Option<Box<dyn sw_pal::console_pty::ConsoleListener>>>,
 }
 
 impl RigPtyFactory {
@@ -340,6 +341,10 @@ impl ConsoleTransportFactory for RigPtyFactory {
     fn bind_tcp_console_at(&self, port: u16) -> PalResult<Box<dyn sw_pal::console_pty::ConsoleListener>> {
         self.fake.check_tcp_bind_failure()?;
         assert!(self.native_tcp, "指定埠案例必須使用原生 TCP listener");
+        if let Some(listener) = self.reserved_listener.lock().unwrap().take() {
+            assert_eq!(listener.endpoint(), format!("127.0.0.1:{port}"), "設定的埠必須原樣傳到工廠");
+            return Ok(listener);
+        }
         sw_pal::console_tcp::bind_loopback_console_at(port)
     }
     fn held_slave_paths(&self) -> Option<std::collections::HashSet<String>> {
@@ -890,6 +895,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_console(spec, Some(console))
     }
@@ -926,6 +932,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity(
             spec,
@@ -971,6 +978,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity_and_observers(
             spec,
@@ -1021,6 +1029,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         Self::build_with_code_identity_and_observers_and_clock(
             spec,
@@ -1081,6 +1090,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1109,6 +1119,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         Self::build_with_code_identity_and_observers_and_clock(
             RigSpec {
@@ -1140,6 +1151,15 @@ impl ServiceRig {
         Self::with_console_port_map(&[(BY_ID_A, port)], false)
     }
 
+    /// J33：持續持有已綁定的原生 listener，移交 hub 前不釋放埠給其他測試。
+    pub fn with_reserved_console_port(listener: Box<dyn sw_pal::console_pty::ConsoleListener>) -> ServiceRig {
+        let port = listener.endpoint().rsplit(':').next().unwrap().parse().unwrap();
+        Self::with_console_port_boot_rx_reserved(&[(BY_ID_A, port)], false, BY_ID_A,
+            vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
+                by_id: BY_ID_A.into(), real_path: REAL_A.into(), aliases: vec![], usb: None,
+            })], b"", Some(listener)).0
+    }
+
     /// SC-40：兩塊假板及可控 bind 失敗，不開啟真實序列埠。
     pub fn with_console_port_map(ports: &[(&str, u16)], fail: bool) -> ServiceRig {
         Self::with_console_port_devices(ports, fail, BY_ID_A, vec![(BY_ID_A.into(), sw_pal::traits::DeviceInfo {
@@ -1155,11 +1175,18 @@ impl ServiceRig {
     /// P11：B 的首批 RX 在開埠前就已排入；回傳真正的 B 替身供確認 reader 已讀取。
     pub fn with_console_port_boot_rx(ports: &[(&str, u16)], fail: bool, target: &str,
         devices: Vec<(String, sw_pal::traits::DeviceInfo)>, boot_rx: &[u8]) -> (ServiceRig, FakeDevice) {
+        Self::with_console_port_boot_rx_reserved(ports, fail, target, devices, boot_rx, None)
+    }
+
+    fn with_console_port_boot_rx_reserved(ports: &[(&str, u16)], fail: bool, target: &str,
+        devices: Vec<(String, sw_pal::traits::DeviceInfo)>, boot_rx: &[u8],
+        reserved: Option<Box<dyn sw_pal::console_pty::ConsoleListener>>) -> (ServiceRig, FakeDevice) {
         let factory = Arc::new(RigPtyFactory {
             fake: sw_pal::fakes::console::FakeConsoleFactory::new(ConsoleKind::TcpTelnet),
             created: Mutex::new(Vec::new()), native_tcp: true, native_com0com: false,
             serial_console: None, opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(reserved),
         });
         let mut options = ServiceRigBuildOptions::legacy(Some(factory), None, None, None, LoadedState::default(), None);
         for (by_id, port) in ports { options.console_ports.ports.insert((*by_id).into(), *port); }
@@ -1225,6 +1252,7 @@ impl ServiceRig {
             serial_console: Some(map),
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1254,6 +1282,7 @@ impl ServiceRig {
             created: Mutex::new(Vec::new()), native_tcp: false, native_com0com: false,
             serial_console: Some(map), opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         if fail_first { factory.fake.fail_next_com0com(); }
         let mut options = ServiceRigBuildOptions::legacy(Some(factory), None,
@@ -1295,6 +1324,7 @@ impl ServiceRig {
             serial_console: Some(map),
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1320,6 +1350,7 @@ impl ServiceRig {
             serial_console,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_console(
             RigSpec {
@@ -1351,6 +1382,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         Self::build_formula_line_quiet_with_console(spec, Some(console))
     }
@@ -1453,6 +1485,7 @@ impl ServiceRig {
             serial_console: None,
             opened_serial_consoles: Mutex::new(Vec::new()),
             mux_failure: Mutex::new(None),
+            reserved_listener: Mutex::new(None),
         });
         ServiceRig::build_with_code_identity(
             spec,
