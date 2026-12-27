@@ -7,8 +7,10 @@ mod common;
 
 use common::p7::{golden_rows, profile_from_json, Row};
 use sw_core::quiet_gate::*;
+use sw_core::template_patterns::TemplatePatterns;
 use sw_core::Mono;
 use sw_proto::pyjson::{dumps_dict, PyDict, PyValue, RPC_WIRE};
+use sw_proto::pyre::SharedRegex;
 
 fn t(s: f64) -> Mono {
     (s * 1e9).round() as Mono
@@ -542,4 +544,114 @@ fn wp56_ready_reconfirm_exhaustion_is_not_held_by_wait() {
     assert_eq!(q.boot_evidence_wait_until, 0, "真正翻入 failed 才清等待（`:759`）");
     assert!(r.exhausted);
     assert_eq!(r.next_reprobe_at, None);
+}
+
+/// 對照組：每塊都搜尋「舊尾段＋整塊」的完整視窗（`_update_boot_quiet_locked`，`session_manager.py:4534-4588`）。
+#[derive(Default)]
+struct FullWindow {
+    until: Mono,
+    tail: String,
+}
+
+/// 對照組用的樣式：（bootloader，login／prompt／boot_done）；每個 profile 只編譯一次。
+type Patterns = (Vec<SharedRegex>, Vec<SharedRegex>);
+
+fn patterns_of(sp: &sw_proto::config_types::SessionProfile) -> Patterns {
+    let tpl = &sp.template;
+    let done = [&tpl.login_regex, &tpl.prompt_regex, &tpl.boot_done_regex];
+    (
+        tpl.bootloader_prompts.iter().map(SharedRegex::from).collect(),
+        done.into_iter().filter(|pattern| !pattern.is_empty()).map(SharedRegex::from).collect(),
+    )
+}
+
+impl FullWindow {
+    fn on_rx_text(&mut self, chunk: &str, platform: &str, (bootloader, done): &Patterns, now: Mono) -> QuietTransition {
+        if platform == "passthrough" {
+            return QuietTransition::None;
+        }
+        let window = format!("{}{chunk}", self.tail);
+        if BOOT_BANNER_PATTERNS.iter().any(|pattern| window.contains(pattern)) {
+            self.until = now + t(180.0);
+            self.tail.clear();
+            return QuietTransition::Armed;
+        }
+        self.tail = window.chars().skip(window.chars().count().saturating_sub(256)).collect();
+        if self.until == 0 || matches_any_bootloader_regex(&self.tail, bootloader).is_some() {
+            return QuietTransition::None;
+        }
+        if !done.iter().any(|pattern| pattern.search_ok(&self.tail) == Some(true)) {
+            return QuietTransition::None;
+        }
+        *self = Self::default();
+        QuietTransition::Cleared
+    }
+}
+
+#[test] // C9：只搜尋新內容的判定，與每塊都重搜整個視窗的結果逐塊相同（含 banner 之後的普通文字、解除之後、任意切割）
+fn searching_only_new_text_equals_searching_the_whole_window() {
+    const PIECES: [&str; 14] = [
+        "U-Boot", "U-Boot 2024.04\r\n", "Hit any key to stop autoboot: 3", "CFE version 1.0\r\n", "[ 1.0] log\r\n", "\r\n",
+        "=> ", "CFE> ", "login: ", "root@prplOS:/# ", "Please press Enter to activate this console", "開機中", "ready\n", "# ",
+    ];
+    let long = ["y".repeat(300), "記".repeat(260)];
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut pick = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let (mut armed, mut armed_across_chunks, mut cleared, mut after_armed) = (0, 0, 0, 0);
+    for row in golden_rows("quiet_rx") {
+        let sp = profile_from_json(&row["profile"]);
+        let patterns = patterns_of(&sp);
+        let compiled = TemplatePatterns::for_template(&sp.template);
+        for _ in 0..40 {
+            let text: String = (0..30)
+                .map(|_| match pick(16) {
+                    n if n < PIECES.len() => PIECES[n],
+                    n => long[n - PIECES.len()].as_str(),
+                })
+                .collect();
+            let chars: Vec<char> = text.chars().collect();
+            let (mut quiet, mut full, mut at, mut now) = (QuietState::default(), FullWindow::default(), 0, t(1000.0));
+            let mut last = QuietTransition::None;
+            while at < chars.len() {
+                let longest = [3, 12, 60, 400][pick(4)];
+                let end = (at + 1 + pick(longest)).min(chars.len());
+                let chunk: String = chars[at..end].iter().collect();
+                (at, now) = (end, now + t(0.004));
+                // 命令端也會在兩塊之間重臂或解除（reboot 命令、probe 確認）。
+                match pick(40) {
+                    0 => {
+                        quiet.arm(now);
+                        (full.until, full.tail) = (now + t(180.0), String::new());
+                    }
+                    1 => {
+                        quiet.confirm_ready();
+                        full = FullWindow::default();
+                    }
+                    _ => {}
+                }
+                let expected = full.on_rx_text(&chunk, &sp.template.platform, &patterns, now);
+                let ctx = format!("{} 到第 {end} 字元，本塊 {chunk:?}", row.id());
+                assert_eq!(quiet.on_rx_text_with(&chunk, &sp, &compiled, now), expected, "{ctx}");
+                assert_eq!((quiet.boot_quiet_until, &quiet.boot_banner_tail), (full.until, &full.tail), "{ctx}");
+                after_armed += usize::from(last == QuietTransition::Armed && expected != QuietTransition::Armed);
+                match expected {
+                    QuietTransition::Armed => {
+                        armed += 1;
+                        armed_across_chunks += usize::from(!BOOT_BANNER_PATTERNS.iter().any(|p| chunk.contains(p)));
+                    }
+                    QuietTransition::Cleared => cleared += 1,
+                    QuietTransition::None => {}
+                }
+                last = expected;
+            }
+        }
+    }
+    // 上面的比對真的走到各種情形。
+    assert!(armed > 100 && armed_across_chunks > 100 && cleared > 100 && after_armed > 100,
+        "armed={armed} 跨塊={armed_across_chunks} cleared={cleared} 命中之後={after_armed}");
 }

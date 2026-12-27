@@ -1138,6 +1138,8 @@ pub struct RxShared {
     received_seq: AtomicU64,
     /// 序列化 reader 的接收時間、接收序號與 WAL append；終態序號快照不取得此鎖。
     receive_publication: Mutex<()>,
+    /// C9：低速接收時尚未發布的小段與 actor 的合併許可。
+    pub(crate) hold: crate::rx_hold::RxHold,
     /// P7 Task 10：agent log 的 reader 端寫入者（`append` 內同步呼叫；Python `_on_bridge_rx` 於 reader 執行緒寫檔）。
     capture: Mutex<Option<Arc<crate::capture::CaptureObserver>>>,
     #[cfg(feature = "test-fakes")]
@@ -1311,6 +1313,17 @@ struct SecretEchoWindow {
     human_prompt_seen: bool,
 }
 
+impl SecretEchoWindow {
+    /// daemon 或人工送出密碼後，仍在判定或遮罩回顯。
+    fn is_open(&self) -> bool {
+        self.armed.is_some()
+            || !self.released.is_empty()
+            || self.human_input_open
+            || self.human_writes_in_flight > 0
+            || self.human_rx_newlines_pending > 0
+    }
+}
+
 #[derive(Clone)]
 struct HumanSecretMaskState {
     human_input_open: bool,
@@ -1468,6 +1481,8 @@ struct MaskedRxChunk {
     wal_ready: bool,
     /// 尚未解決且只在 reader 停止時丟棄的尾端前綴長度。
     unresolved_suffix_len: usize,
+    /// C9：這一段到達之前或之後，密碼回顯窗口仍開啟；此時不合併發布。
+    secret_open: bool,
 }
 
 /// 記錄 secret 啟用時的 RX 起點；遮罩由整個登入流程的 cleanup 結束。
@@ -1584,6 +1599,7 @@ impl RxShared {
             wakers: Mutex::new(Vec::new()),
             stats_override: AtomicU64::new(u64::MAX),
             received_seq: AtomicU64::new(0),
+            hold: crate::rx_hold::RxHold::default(),
             receive_publication: Mutex::new(()),
             capture: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -3312,6 +3328,12 @@ impl RxShared {
     }
 
     /// 安裝 reader 專用的 drain request，供人類密碼 TX 前排空 UART。
+    /// 測試用：不經 `IoWorker` 直接啟動 reader 時裝上喚醒來源。
+    #[cfg(feature = "test-fakes")]
+    pub fn install_reader_drain_for_test(&self, epoch: u64, waker: Arc<dyn IoWaker>) {
+        self.install_reader_drain(epoch, waker);
+    }
+
     fn install_reader_drain(&self, epoch: u64, waker: Arc<dyn IoWaker>) {
         let (requests, requests_rx) = bounded(1);
         *self.reader_drain.lock().unwrap_or_else(|e| e.into_inner()) = Some(RxReaderDrain {
@@ -3329,7 +3351,7 @@ impl RxShared {
         }
     }
 
-    fn wake_reader(&self) {
+    pub(crate) fn wake_reader(&self) {
         if let Some(drain) = self.reader_drain.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             drain.waker.wake();
         }
@@ -3579,6 +3601,12 @@ impl RxShared {
         self.wake_reader();
         self.wake_all();
         started_new_line
+    }
+
+    /// 測試用：人工密碼送出中（回顯窗口開啟）。
+    #[cfg(feature = "test-fakes")]
+    pub fn open_human_secret_window_for_test(&self, epoch: u64) {
+        self.begin_human_secret_window_write(epoch);
     }
 
     fn finish_human_secret_window_write(
@@ -3869,6 +3897,7 @@ impl RxShared {
             bytes: visible,
             wal_ready: true,
             unresolved_suffix_len: 0,
+            secret_open: false,
         }
     }
 
@@ -3940,6 +3969,7 @@ impl RxShared {
             rx_window,
             wal_ready: true,
             unresolved_suffix_len: 0,
+            secret_open: false,
         })
     }
 
@@ -3970,6 +4000,7 @@ impl RxShared {
     /// reader 專用：只發布未構成 secret 的 bytes；已比對前綴若失配或遇行尾一律遮罩，完整命中後停用。
     fn mask_secret_echo(&self, data: &[u8]) -> MaskedRxChunk {
         let mut window = self.secret_echo.lock().unwrap_or_else(|e| e.into_inner());
+        let open_before = window.is_open();
         let mut immediate = data.to_vec();
         let mut visible = Vec::new();
         let mut rx_window = Vec::new();
@@ -4053,6 +4084,7 @@ impl RxShared {
             )
         });
 
+        let secret_open = open_before || window.is_open();
         drop(window);
         if !data.is_empty() {
             self.secret_echo_revision.fetch_add(1, Ordering::AcqRel);
@@ -4063,6 +4095,7 @@ impl RxShared {
             rx_window,
             wal_ready,
             unresolved_suffix_len,
+            secret_open,
         }
     }
 
@@ -4082,6 +4115,7 @@ impl RxShared {
                     .armed
                     .as_ref()
                     .map_or(0, |armed| armed.pending.len()),
+                secret_open: false,
             };
         }
         let mut rx_window = Vec::new();
@@ -4098,6 +4132,7 @@ impl RxShared {
             rx_window,
             wal_ready: true,
             unresolved_suffix_len: 0,
+            secret_open: false,
         }
     }
 
@@ -4124,6 +4159,7 @@ impl RxShared {
                 rx_window,
                 wal_ready: true,
                 unresolved_suffix_len: 0,
+                secret_open: false,
             },
             unresolved,
         )
@@ -4387,6 +4423,56 @@ impl RxShared {
             || clock.mono_ns(),
             publication,
         );
+    }
+
+    /// C9：合併發布的一段寫入視窗；發布時刻記為這一段的到達時間，靜置與飢餓的起算點與逐段發布相同。
+    pub(crate) fn append_held(
+        &self,
+        data: &[u8],
+        at: Mono,
+        epoch: u64,
+        rx_seq: u64,
+        wal_seq: u64,
+        publication: Option<&mut RawPublicationToken>,
+    ) {
+        self.append_with_time(
+            data,
+            data,
+            0,
+            || at,
+            epoch,
+            rx_seq,
+            false,
+            Some(wal_seq),
+            || at,
+            publication,
+        );
+    }
+
+    /// 有執行緒正在等 RX 視窗變化。
+    pub(crate) fn has_rx_waiters(&self) -> bool {
+        self.changed.waiters.load(Ordering::SeqCst) > 0
+            || !self.wakers.lock().unwrap_or_else(|error| error.into_inner()).is_empty()
+    }
+
+    /// C9：沒有 human 輸入在途、半行、待結清或結案觀察；這些狀態依每段 RX 的時刻結算，期間不合併。
+    pub(crate) fn human_gate_idle(&self) -> bool {
+        let human = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        human.human_in_flight == 0
+            && human.rescue_pending == 0
+            && human.human_lines == 0
+            && !human.human_raw_line_open
+            && !human.pending_human
+            && human.raw_human_submit.is_none()
+            && human.half_line.ctrl_c.is_none()
+            && human.half_line.settled.is_none()
+            && human.line_quiet.is_none()
+            && human.pending_quiet.is_none()
+            && human.completion_capture_op_id.is_none()
     }
 
     /// raw RX 活動統計保留原始 byte 數與到達時間，即使 secret 前綴仍在 matcher 暫存中。
@@ -6178,7 +6264,12 @@ impl Drop for RxReaderInFlight<'_> {
         } else {
             None
         };
-        self.rx.reader_gate_changed.notify_all();
+        // 正式路徑沒有執行緒在等 `in_flight` 歸零（收尾以上面的 `CheckDeadlines` 通知 actor，reader 只等 `finalizing`），
+        // 每次讀取都通知只是多一次系統呼叫；等它的只有測試的靜止判定。
+        #[cfg(feature = "test-fakes")]
+        if gate.test_idle_waiters > 0 {
+            self.rx.reader_gate_changed.notify_all();
+        }
         drop(gate);
         if let Some(sender) = wake_actor {
             let _ = sender.send(ControlEvent::CheckDeadlines);
@@ -8267,7 +8358,24 @@ fn spawn_reader_inner(
             let mut buf = [0u8; 8192];
             let mut error = None;
             let mut check_idle_after_io = false;
+            // C9：平台能便宜地短暫等待時才合併低速 RX；舊式 sentinel 直接由 reader 輸出，不合併。
+            let may_hold = reader.supports_short_wait() && sentinel.is_none();
+            if may_hold {
+                ctx.rx.install_rx_hold(crate::rx_hold::HoldSink {
+                    com: ctx.com.clone(),
+                    epoch: ctx.epoch,
+                    wal_owner: ctx.wal.rx_owner(),
+                    wal: ctx.wal.clone(),
+                    clock: ctx.clock.clone(),
+                    hub: ctx.hub.as_ref().map(|hub| hub.share()),
+                    data: ctx.data.clone(),
+                    observers: observers.clone(),
+                    after_rx_append: after_rx_append.clone(),
+                    warning_sink: warning_sink.clone(),
+                });
+            }
             let mut publisher = ReaderPublisher {
+                may_hold,
                 ctx: &ctx,
                 stop: &stop,
                 after_rx_append: after_rx_append.as_ref(),
@@ -8296,6 +8404,10 @@ fn spawn_reader_inner(
                 ) {
                     break;
                 }
+                let held_wait = match publisher.held_wait() {
+                    Ok(wait) => wait,
+                    Err(ReceiverGone) => break,
+                };
                 let human_window_generation = ctx.rx.human_window_generation();
                 let read_in_flight = ctx.rx.begin_reader_read();
                 #[cfg(feature = "test-fakes")]
@@ -8318,7 +8430,22 @@ fn spawn_reader_inner(
                 } else {
                     ctx.rx.reader_wait(ctx.clock.mono_ns())
                 };
+                // C9：有保留的 RX 才設窗口期限；沒有就照原本的期限等待，閒置時不多醒來。
+                let timeout = match (timeout, held_wait) {
+                    (Some(timeout), Some(held)) => Some(timeout.min(held)),
+                    (timeout, held) => timeout.or(held),
+                };
                 let read = reader.read(&mut buf, timeout);
+                // 窗口到期（只由保留期限決定的等待），或讀不到資料、出錯：先發布保留的 RX。
+                let flush = match &read {
+                    Ok(ReadOutcome::Data(count)) => *count == 0,
+                    Ok(ReadOutcome::Woken) => false,
+                    Ok(ReadOutcome::TimedOut) => held_wait.is_some() && timeout == held_wait,
+                    _ => true,
+                };
+                if flush && publisher.flush_held() {
+                    break;
+                }
                 #[cfg(feature = "test-fakes")]
                 drop(settle_hint);
                 match read {
@@ -8402,6 +8529,7 @@ fn spawn_reader_inner(
                 }
             }
 
+            let _ = publisher.flush_held();
             // 與 guard drop 原子結算：已解除前綴寫入 WAL；仍有歧義的前綴記成明確 evidence gap。
             let (ready, unresolved) = ctx.rx.finish_secret_echo_for_reader_exit();
             let _ = publisher.flush_deferred(unresolved);
@@ -8431,9 +8559,15 @@ fn spawn_reader_inner(
                     }
                 }
             }
-            let rx_seq = publisher.queued_rx_seq;
-            let unrecorded = std::mem::take(&mut publisher.unrecorded);
+            let mut rx_seq = publisher.queued_rx_seq;
+            let mut unrecorded = std::mem::take(&mut publisher.unrecorded);
             drop(publisher);
+            if may_hold {
+                let held = ctx.rx.uninstall_rx_hold();
+                rx_seq = rx_seq.max(held.lane_seq);
+                let room = crate::tx_writer::TX_LEDGER_UNRESOLVED_GAPS_MAX.saturating_sub(unrecorded.len());
+                unrecorded.extend(held.gaps.into_iter().take(room));
+            }
 
             ReaderExit {
                 reader,
@@ -8455,6 +8589,12 @@ fn drain_reader_requests(
     error: &mut Option<PalError>,
 ) -> bool {
     for reply in ctx.rx.take_reader_drain_requests(ctx.epoch) {
+        if publisher.flush_held() {
+            let _ = reply.send(false);
+            return true;
+        }
+        // 排空期間逐段發布，回覆時讀到的都已發布。
+        let may_hold = std::mem::replace(&mut publisher.may_hold, false);
         let mut drained = true;
         loop {
             if stop.load(Ordering::Acquire) {
@@ -8524,6 +8664,7 @@ fn drain_reader_requests(
         if !drained {
             return true;
         }
+        publisher.may_hold = may_hold;
     }
     false
 }
@@ -8544,7 +8685,12 @@ struct RecordedRxChunk {
     publication: Option<RawPublicationToken>,
 }
 
+/// data lane 的接收端已關閉，reader 應結束。
+struct ReceiverGone;
+
 struct ReaderPublisher<'a> {
+    /// C9：本 reader 可以保留低速 RX（平台支援且沒有舊式 sentinel）。
+    may_hold: bool,
     ctx: &'a ReaderCtx,
     stop: &'a AtomicBool,
     after_rx_append: Option<&'a Arc<dyn Fn() + Send + Sync>>,
@@ -8584,6 +8730,37 @@ impl ReaderPublisher<'_> {
         #[cfg(feature = "test-fakes")]
         self.ctx.rx.r2f4_before_mask_for_test();
         let chunk = self.ctx.rx.mask_secret_echo(raw);
+        let publication_token = if self.may_hold {
+            // 遮罩改動過、仍在等前綴判定，或密碼窗口開啟時的資料不保留；先前保留的一定先發布，維持到達順序。
+            let plain = chunk.wal_ready
+                && !chunk.secret_open
+                && !self.ctx.rx.human_password_window_active()
+                && self.deferred_rx.is_empty()
+                && chunk.bytes == raw
+                && chunk.rx_window == raw;
+            let held = if plain {
+                self.ctx.rx.hold_rx(crate::rx_hold::Arrival {
+                    raw,
+                    at: received_at,
+                    rx_seq,
+                    publication: publication_token,
+                    queued_seq: self.queued_rx_seq,
+                })
+            } else {
+                self.ctx.rx.flush_held_rx();
+                Err(publication_token)
+            };
+            self.rx_seq = self.rx_seq.max(self.ctx.rx.held_published_seq());
+            match held {
+                Ok(()) => {
+                    drop(publication);
+                    return self.deliver_undelivered();
+                }
+                Err(token) => token,
+            }
+        } else {
+            publication_token
+        };
         if !chunk.wal_ready {
             let unresolved_suffix_len = chunk.unresolved_suffix_len;
             self.deferred_rx.push_back(DeferredRxChunk {
@@ -8774,22 +8951,63 @@ impl ReaderPublisher<'_> {
             return false;
         }
 
-        let mut event = DataEvent::UartRxChunk {
+        // data lane 曾滿而留下的合併事件較早到達，先交付。
+        if self.may_hold && self.deliver_undelivered() {
+            return true;
+        }
+        self.deliver(DataEvent::UartRxChunk {
             epoch: self.ctx.epoch,
             rx_seq,
             received_at,
             wal_seq: wal_entry.seq,
             bytes: data.to_vec(),
+        })
+    }
+
+    /// 發布保留的 RX（C9）；回傳 `true` 表示接收端已關閉。
+    fn flush_held(&mut self) -> bool {
+        if !self.may_hold {
+            return false;
+        }
+        self.ctx.rx.flush_held_rx();
+        self.rx_seq = self.rx_seq.max(self.ctx.rx.held_published_seq());
+        self.deliver_undelivered()
+    }
+
+    /// 本輪讀取最多可等多久（C9）；沒有保留的 RX 時為 `None`。
+    fn held_wait(&mut self) -> Result<Option<Duration>, ReceiverGone> {
+        if !self.may_hold {
+            return Ok(None);
+        }
+        let wait = self.ctx.rx.held_rx_wait(self.ctx.clock.mono_ns());
+        self.rx_seq = self.rx_seq.max(self.ctx.rx.held_published_seq());
+        if self.deliver_undelivered() {
+            return Err(ReceiverGone);
+        }
+        Ok(wait)
+    }
+
+    fn deliver_undelivered(&mut self) -> bool {
+        self.ctx.rx.take_undelivered_rx().is_some_and(|event| self.deliver(event))
+    }
+
+    /// 送進 data lane；已滿時等到有空位或 reader 停止。回傳 `true` 表示接收端已關閉。
+    fn deliver(&mut self, mut event: DataEvent) -> bool {
+        let (DataEvent::UartRxChunk { rx_seq, bytes, .. }
+        | DataEvent::UartRxMerged { rx_seq, bytes, .. }) = &event
+        else {
+            return false;
         };
+        let (rx_seq, len) = (*rx_seq, bytes.len());
         loop {
             if self.stop.load(Ordering::Acquire) {
                 match self.ctx.data.try_send(event) {
                     Ok(()) => self.queued_rx_seq = rx_seq,
                     Err(crossbeam_channel::TrySendError::Full(_)) => {
-                        self.record_rx_event_gap(data.len(), "reader 停止時 event 佇列已滿")
+                        self.record_rx_event_gap(len, "reader 停止時 event 佇列已滿")
                     }
                     Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                        self.record_rx_event_gap(data.len(), "接收端已關閉")
+                        self.record_rx_event_gap(len, "接收端已關閉")
                     }
                 }
                 return false;
@@ -8811,7 +9029,7 @@ impl ReaderPublisher<'_> {
                 }
                 Err(crossbeam_channel::SendTimeoutError::Timeout(retry)) => event = retry,
                 Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
-                    self.record_rx_event_gap(data.len(), "接收端已關閉");
+                    self.record_rx_event_gap(len, "接收端已關閉");
                     return true;
                 }
             }
@@ -8874,15 +9092,7 @@ impl ReaderPublisher<'_> {
 }
 
 fn append_rx_wal(wal: &WalWriter, com: &str, payload: &[u8]) -> crate::wal::WalAppend {
-    wal.append(WalAppendReq {
-        com,
-        dir: "RX",
-        source: "device",
-        payload,
-        cmd_id: None,
-        loss_flag: false,
-        meta: None,
-    })
+    wal.append(WalAppendReq::device_rx(com, payload))
 }
 
 fn drain_sentinel_input(sentinel: &mut Option<Box<dyn ConsoleIo>>) {
@@ -8904,7 +9114,7 @@ fn drain_sentinel_input(sentinel: &mut Option<Box<dyn ConsoleIo>>) {
     }
 }
 
-fn warn_rx_handler_panic(com: &str, warning_sink: &dyn Fn(&str)) {
+pub(crate) fn warn_rx_handler_panic(com: &str, warning_sink: &dyn Fn(&str)) {
     let line = format!("WARNING uart reader RX handler 例外（com={com}），略過此塊、reader 續行");
     warning_sink(&line);
 }
@@ -9772,6 +9982,10 @@ impl RxShared {
 /// 經 [`spawn_reader_observed`]／[`IoWorker::start_observed`] 傳入（06 `ReaderCtx` 欄位不變）。
 pub trait RxObserver: Send + Sync {
     fn on_rx(&self, com: &str, data: &[u8], wal_seq: u64);
+    /// 這個 COM 的 RX 目前是否必須逐段立即送到（C9）；預設是。回 `false` 才允許 reader 合併發布。
+    fn needs_immediate_rx(&self, _com: &str) -> bool { true }
+    /// C9：合併發布的內容；每一段到達時 [`Self::needs_immediate_rx`] 都是 `false`。
+    fn on_held_rx(&self, com: &str, data: &[u8], wal_seq: u64) { self.on_rx(com, data, wal_seq) }
     fn prepare_session_event(&self, _com: &str, _event: &str) {}
     fn on_session_event(&self, _com: &str, _event: &str) -> bool { true }
 }

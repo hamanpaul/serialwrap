@@ -74,6 +74,16 @@ pub fn data_channel(cap: usize) -> (DataSender, DataReceiver) {
 }
 
 /// 資料 lane（RX chunk）。
+/// C9：合併發布內的一次讀取。文字解碼與清理依賴讀取邊界（跨段的退格、ANSI、UTF-8），合併時不得改變。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RxSegment {
+    /// 本段在合併內容中的結束位置。
+    pub end: usize,
+    pub rx_seq: u64,
+    pub received_at: Mono,
+    pub wal_seq: u64,
+}
+
 #[derive(Debug)]
 pub enum DataEvent {
     UartRxChunk {
@@ -82,6 +92,14 @@ pub enum DataEvent {
         /// reader 完成底層 read 時取得的單調時間；actor 延遲處理不得改寫 RX 發生時點。
         received_at: Mono,
         wal_seq: u64,
+        bytes: Vec<u8>,
+    },
+    /// C9：低速時合併發布的 RX。`segments` 逐一記下每次讀取，actor 依序逐段處理，結果與各送一個 `UartRxChunk` 相同；
+    /// RX 發生的時刻取該段的到達時間，不是處理時間。`rx_seq` 為最後一段的序號。
+    UartRxMerged {
+        epoch: u64,
+        rx_seq: u64,
+        segments: Vec<RxSegment>,
         bytes: Vec<u8>,
     },
     /// P6 增補 #7（07 D-02、D-17(5)）：console 輸入；`input_epoch` 為 hub 每輪 `mux.wait` 前取的快照。不帶 `rx_seq`。
@@ -636,7 +654,21 @@ impl Mailbox {
         }
         let item = self.recv_next_inner(processed, current_epoch, deadline, clock);
         #[cfg(feature = "test-fakes")]
-        match &item {
+        self.note_item(&item);
+        item
+    }
+
+    /// C9：actor 處理非 RX 事件之前，先取走已在 data lane 的合併 RX；不等待。
+    pub(crate) fn try_take_data(&mut self) -> Option<MailboxItem> {
+        let item = self.data_rx.try_recv().ok().map(MailboxItem::Data);
+        #[cfg(feature = "test-fakes")]
+        self.note_item(&item);
+        item
+    }
+
+    #[cfg(feature = "test-fakes")]
+    fn note_item(&mut self, item: &Option<MailboxItem>) {
+        match item {
             Some(MailboxItem::Data(data)) => {
                 // 此 data item 超越了目前仍在 lane／stopped 中等待的每個事件。
                 bump_first(&mut self.witness.control, self.control_rx.len());
@@ -647,7 +679,7 @@ impl Mailbox {
                 // OD-64：data lane 為 FIFO，依賴等待開始時已在 lane 中的筆數即其後最先回傳的那幾筆。
                 // P6 console 事件（ConsoleInputBytes／ConsoleDisconnected）同走 data lane：佔 FIFO 位置，但不是同 epoch RX data。
                 let rx_epoch = match data {
-                    DataEvent::UartRxChunk { epoch, .. } => Some(*epoch),
+                    DataEvent::UartRxChunk { epoch, .. } | DataEvent::UartRxMerged { epoch, .. } => Some(*epoch),
                     _ => None,
                 };
                 for pre in self.witness.stopped_pre.iter_mut().filter(|p| p.remaining > 0) {
@@ -668,7 +700,6 @@ impl Mailbox {
                 self.witness.current_pre = None;
             }
         }
-        item
     }
 
     #[cfg(feature = "test-fakes")]

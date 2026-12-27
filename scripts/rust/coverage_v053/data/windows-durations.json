@@ -780,6 +780,11 @@
       "source": "w4/run.tsv",
       "status": "0"
     },
+    "sw-core::test::rx_hold": {
+      "seconds": 10.0,
+      "source": "C9 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::rx_observer_wiring": {
       "seconds": 5.0,
       "source": "linux/run.tsv",

@@ -1115,6 +1115,11 @@ impl SerialReader for PosixSerialReader {
             }
         }
     }
+
+    /// `poll` 逾時不留下在途 I/O，資料仍在下一次 `read` 取得。
+    fn supports_short_wait(&self) -> bool {
+        true
+    }
 }
 
 struct PosixSerialWriter {
@@ -1565,6 +1570,33 @@ mod tests {
             Err(ReadError::Wait(error)) => assert_eq!(error.os_code, Some(libc::EBADF)),
             other => panic!("poll(POLLNVAL) 應回 ReadError::Wait(EBADF)，得到 {other:?}"),
         }
+    }
+
+    /// 0.5.3 C9：短等待到期不留下在途 I/O，之後到達的資料由下一次 `read` 完整取得。
+    #[test]
+    fn short_wait_expiry_leaves_later_data_for_the_next_read() {
+        use std::os::unix::net::UnixStream;
+        let (port, mut board) = UnixStream::pair().unwrap();
+        let (wake, _wake_write) = UnixStream::pair().unwrap();
+        let mut reader = PosixSerialReader {
+            fd: port.as_raw_fd(),
+            wake_fd: wake.as_raw_fd(),
+            wake_eventfd: false,
+            eio_is_pty_hangup: false,
+            _close: Arc::new(Mutex::new(PosixClose {
+                fd: None,
+                path: "<socketpair>".to_string(),
+                wake_r: None,
+                wake_w: None,
+                waker: Arc::new(PosixIoWaker::new(None, None)),
+            })),
+        };
+        assert!(reader.supports_short_wait());
+        let mut buf = [0u8; 8];
+        assert!(matches!(reader.read(&mut buf, Some(Duration::from_millis(1))), Ok(ReadOutcome::TimedOut)));
+        std::io::Write::write_all(&mut board, b"late").unwrap();
+        assert!(matches!(reader.read(&mut buf, None), Ok(ReadOutcome::Data(4))));
+        assert_eq!(&buf[..4], b"late");
     }
 
     #[test]

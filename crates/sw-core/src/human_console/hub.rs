@@ -10,7 +10,7 @@ use std::hash::BuildHasher;
 use std::num::NonZeroU64;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -166,6 +166,8 @@ pub struct HubStatus {
     /// critical 內有待處理的開啟要求或收養；只在持有 critical 鎖時改寫，hub 處理每筆命令與 RX 之前先看它。
     handoff: AtomicBool,
     rx_order: Mutex<RxOrder>,
+    /// C9：目前 reader 可能保留低速 RX 的視窗；取 RX 界線之前要先發布。
+    held_rx: Mutex<Weak<crate::uart_bridge::RxShared>>,
     #[cfg(feature = "test-fakes")]
     pub c6_rx_batches: AtomicU64,
     /// X17：單輪實際處理的 RX 塊數上限。
@@ -248,7 +250,23 @@ impl HubStatus {
     /// 跨輪界線共用一次取鎖與釋鎖；與 reader 的成功入列保持同一排序。
     #[cold]
     #[inline(never)]
-    fn rx_boundary(&self) -> u64 { self.lock_rx_order().produced }
+    fn rx_boundary(&self) -> u64 {
+        // C9：界線之前到達、仍保留在 reader 端的 RX 先入列，歸屬與逐段發布相同。
+        let held = self.held_rx.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+        if let Some(rx) = held {
+            rx.flush_held_rx();
+        }
+        self.lock_rx_order().produced
+    }
+
+    pub(crate) fn set_held_rx(&self, rx: Weak<crate::uart_bridge::RxShared>) {
+        *self.held_rx.lock().unwrap_or_else(|e| e.into_inner()) = rx;
+    }
+
+    /// 有 console 正在看（或還不能確定沒有）：RX 必須逐段立即送出。
+    pub(crate) fn rx_immediate(&self) -> bool {
+        self.rx_immediate.load(Ordering::Acquire)
+    }
 
     /// 標記 critical 內有待處理的交付，回傳當下的 RX 界線。旗標與界線在同一次排序鎖內決定：hub 取到界線之後的 RX 時必定
     /// 看得到旗標。呼叫端持有 critical 鎖（鎖序固定為 critical → rx_order）。
@@ -265,6 +283,7 @@ impl HubStatus {
             rx_immediate: AtomicBool::new(true),
             handoff: AtomicBool::new(false),
             rx_order: Mutex::new(RxOrder::default()),
+            held_rx: Mutex::new(Weak::new()),
             #[cfg(feature = "test-fakes")]
             c6_rx_batches: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
@@ -564,6 +583,11 @@ pub struct HubTap {
 }
 
 impl HubTap {
+    /// 同一個 hub 的另一個入口（C9：合併發布與 reader 共用 hub）。
+    pub(crate) fn share(&self) -> HubTap {
+        HubTap { rx: self.rx.clone(), waker: self.waker.clone(), status: self.status.clone() }
+    }
+
     /// 回 true＝已送進 hub。
     // 共用 reader 與 actor 的入口，避免各自內嵌整份合併與滿載判定。
     #[inline(never)]
@@ -1552,6 +1576,8 @@ impl Hub {
                 Ok(Some(pair)) => pair,
                 Ok(None) | Err(_) => return,
             };
+            // C9：先停止合併再取 RX 界線，連上之後到達的資料立即送出。
+            self.status.rx_immediate.store(true, Ordering::Release);
             let (io, peer) = accepted;
             let id = self.alloc_id();
             if self.mux.add_io(id, io).is_err() {

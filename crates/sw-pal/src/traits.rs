@@ -991,6 +991,12 @@ pub trait SerialReader: Send {
         buf: &mut [u8],
         timeout: Option<Duration>,
     ) -> Result<ReadOutcome, ReadError>;
+
+    /// 有限期限的 `read` 逾時時是否不取消任何在途 I/O，可以每十幾毫秒使用一次（C9 低速接收合併）。
+    /// 預設否：Windows 的逾時要取消重疊讀取，維持原本逐段處理。
+    fn supports_short_wait(&self) -> bool {
+        false
+    }
 }
 
 /// OS 提交的序列化點（arch §4.2，R0-F1）。`submit` 被撤銷時不得呼叫 `os_submit`。

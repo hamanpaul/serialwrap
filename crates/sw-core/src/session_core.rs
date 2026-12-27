@@ -2136,10 +2136,38 @@ impl SessionCore {
                 if !bytes.is_empty() && self.generations.conn_epoch == Some(epoch) {
                     // 引擎持久化的 edge latch 決定是否發出恢復；新 actor 的第一筆 RX 也能解除舊 STALL。
                     effects.0.push(Effect::SessionEvent("transport_recovered"));
+                    self.last_rx_at = Some(self.wall_iso());
                 }
                 effects
                     .0
                     .extend(self.rx_chunk(epoch, rx_seq, &bytes, wal_seq, received_at, now));
+            }
+            MailboxItem::Data(DataEvent::UartRxMerged {
+                epoch,
+                segments,
+                bytes,
+                ..
+            }) => {
+                if !bytes.is_empty() && self.generations.conn_epoch == Some(epoch) {
+                    effects.0.push(Effect::SessionEvent("transport_recovered"));
+                    // 各段在同一刻處理，時間字串只需要一次。
+                    self.last_rx_at = Some(self.wall_iso());
+                }
+                // C9：逐段處理，解碼、清理與開機判定的邊界和逐段發布相同；判定以各段實際到達的時間為準，不受合併與
+                // 排隊影響，也不早於已處理的 RX。
+                let mut start = 0;
+                for segment in segments {
+                    let at = segment.received_at.max(self.last_rx_mono).min(now);
+                    effects.0.extend(self.rx_chunk(
+                        epoch,
+                        segment.rx_seq,
+                        &bytes[start..segment.end],
+                        segment.wal_seq,
+                        segment.received_at,
+                        at,
+                    ));
+                    start = segment.end;
+                }
             }
             // P6 Slice 2.2 console 事件（07 Task 6；`session_core/console.rs`）。
             MailboxItem::Data(DataEvent::ConsoleInputBytes {
@@ -8183,7 +8211,6 @@ impl SessionCore {
         self.busy_reprobe
             .on_rx((self.last_rx_mono != 0).then_some(self.last_rx_mono), now);
         self.last_rx_mono = now;
-        self.last_rx_at = Some(self.wall_iso());
         // RX 恢復即重臂 transport stall 一次性告警（#150，Python `_mark_session_rx`）。
         self.transport_stall_warned = false;
         let chunk = clean_text(&String::from_utf8_lossy(bytes));
@@ -11142,6 +11169,72 @@ impl SessionCore {
         Self::push_settle(&mut effects, epoch, op_id, rescue_op);
         effects.extend(self.start_next(now));
         effects
+    }
+
+    /// C9：READY 且沒有任何工作在等 RX、改變輸入歸屬或正在收尾時，才讓 reader 合併低速 RX。
+    ///
+    /// 逐項列出「有」的狀態，任一成立即維持逐段處理；conn_epoch 之後的狀態都只由 actor 事件改變，而 actor 處理任何
+    /// 非 RX 事件之前會先收回許可。
+    fn rx_hold_allowed(&self) -> bool {
+        let settled = self.state == SessionState::Ready
+            && self.generations.conn_epoch.is_some()
+            && !self.is_passthrough()
+            && !self.recovering
+            && !self.shutdown_requested
+            && !self.bootloader_locked();
+        // 命令、互動、self-test、recover、登入與重探。
+        let no_ops = self.foreground.is_none()
+            && self.side_ops.is_empty()
+            && self.pending_ops.is_empty()
+            && self.queue.len() == 0
+            && self.replay_parked.is_none()
+            && self.login_run.is_none()
+            && self.reboot_recovery.is_none()
+            && self.force_recover.is_empty()
+            && !self.reprobe.inflight;
+        // 停止、release、改綁與 flash。
+        let no_stop = self.stop.is_none()
+            && self.pending_open_stop.is_none()
+            && self.pending_release.is_none()
+            && self.pending_attach.is_none()
+            && self.pending_bind.is_none()
+            && self.flash_probe_id.is_none();
+        // 背景擷取（含等待結算）與 agent log。
+        let no_capture = !self.capture_finalize_pending
+            && self.log_capture.is_none()
+            && !self.background.values().any(|capture| capture.status == "active");
+        // lease 與人類輸入；沒有人開著的 internal 哨兵由 hub 判斷。
+        let no_human = self.lease.is_none()
+            && self.stashed_human.is_none()
+            && self.retained_human.is_none()
+            && !self.replay_hold_active()
+            && self.human.lane.in_flight().is_none()
+            && self.human.lane.backlog_is_empty()
+            && self.pending_console_removals.is_empty()
+            && !self.human.consoles.values().any(|console| !console.internal);
+        settled
+            && no_ops
+            && no_stop
+            && no_capture
+            && no_human
+            && self.handoff_freeze_state() == crate::admission::HandoffFreezeState::Open
+            && self.deps.rx.human_gate_idle()
+    }
+
+    /// actor 停下來等下一個事件之前呼叫；`processed` 為已處理的最後一筆 RX。
+    pub(crate) fn permit_rx_hold(&self, processed: (u64, u64)) {
+        if !self.deps.rx.can_hold_rx() {
+            return;
+        }
+        let quiet = self
+            .rx_hold_allowed()
+            .then_some((&self.quiet, &self.patterns));
+        self.deps.rx.permit_rx_hold(processed, quiet);
+    }
+
+    /// actor 處理非 RX 事件之前呼叫，見 [`crate::rx_hold`]。
+    pub(crate) fn settle_held_rx(&self) -> crate::rx_hold::SettledRx {
+        self.deps.rx.settle_held_rx()
     }
 
     /// 發布命令或有效 `replay_hold` 的忙碌狀態給 reader 端的 agent log 與 EventEngine（P7 Task 10／16-wire）。
