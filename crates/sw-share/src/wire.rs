@@ -270,17 +270,30 @@ pub struct Server {
 }
 #[cfg(feature = "test-fakes")]
 type ReplyHook = Arc<dyn Fn(&[u8], &mut Value) + Send + Sync>;
+#[cfg(feature = "test-fakes")]
+type RequestHook = Arc<dyn Fn(u64, &[u8]) + Send + Sync>;
+#[cfg(feature = "test-fakes")]
+#[derive(Clone, Default)]
+struct Hooks {
+    request: Option<RequestHook>,
+    reply: Option<ReplyHook>,
+}
 impl Server {
     pub fn start(gateway: Arc<Gateway>, identity: Identity) -> Result<Self, ()> {
-        Self::start_inner(gateway, identity, #[cfg(feature = "test-fakes")] None)
+        Self::start_inner(gateway, identity, #[cfg(feature = "test-fakes")] Hooks::default())
+    }
+    /// 測試同步點：frame 已讀完、尚未取得派送鎖；參數是連線編號與 frame。
+    #[cfg(feature = "test-fakes")]
+    pub fn start_with_request_hook(gateway: Arc<Gateway>, identity: Identity, hook: RequestHook) -> Result<Self, ()> {
+        Self::start_inner(gateway, identity, Hooks { request: Some(hook), reply: None })
     }
     /// 測試同步點：派送鎖已釋放、逐請求回覆尚未寫出，不改變正式版路徑。
     #[cfg(feature = "test-fakes")]
     pub fn start_with_reply_hook(gateway: Arc<Gateway>, identity: Identity, hook: ReplyHook) -> Result<Self, ()> {
-        Self::start_inner(gateway, identity, Some(hook))
+        Self::start_inner(gateway, identity, Hooks { request: None, reply: Some(hook) })
     }
     fn start_inner(gateway: Arc<Gateway>, identity: Identity,
-        #[cfg(feature = "test-fakes")] hook: Option<ReplyHook>,
+        #[cfg(feature = "test-fakes")] hooks: Hooks,
     ) -> Result<Self, ()> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|_| ())?;
         listener.set_nonblocking(true).map_err(|_| ())?;
@@ -340,9 +353,9 @@ impl Server {
                         let running = r.clone();
                         let end = ending.clone();
                         #[cfg(feature = "test-fakes")]
-                        let reply_hook = hook.clone();
+                        let hooks = hooks.clone();
                         let worker = thread::spawn(move || {
-                            let _ = serve(socket, g, id, config, a, running, end, #[cfg(feature = "test-fakes")] reply_hook);
+                            let _ = serve(socket, g, id, config, a, running, end, #[cfg(feature = "test-fakes")] hooks);
                         });
                         peers.push(Peer {
                             id,
@@ -424,7 +437,7 @@ fn serve(
     authenticated: Arc<AtomicBool>,
     run: Arc<AtomicBool>,
     ending_peer: Arc<AtomicU64>,
-    #[cfg(feature = "test-fakes")] hook: Option<ReplyHook>,
+    #[cfg(feature = "test-fakes")] hooks: Hooks,
 ) -> Result<(), ()> {
     let ws = tungstenite::accept_hdr_with_config(
         socket,
@@ -454,10 +467,12 @@ fn serve(
             }
             return Ok(());
         };
+        #[cfg(feature = "test-fakes")]
+        if let Some(hook) = &hooks.request { hook(id, &body); }
         #[allow(unused_mut)]
         let mut reply = gateway.handle(id, &body);
         #[cfg(feature = "test-fakes")]
-        if let Some(hook) = &hook { hook(&body, &mut reply); }
+        if let Some(hook) = &hooks.reply { hook(&body, &mut reply); }
         // 鎖內已完成的結果照常回覆；下一輪另送 ended，不覆寫 ticket 或結果未知。
         if gateway.active(id) {
             // 逾時只用來檢查停止；部分 frame 保留，閒置不撤銷認證。

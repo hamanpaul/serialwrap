@@ -33,3 +33,16 @@ def test_stop_evidence_is_authenticated_and_bounded():
     assert "300 ms" in gateway["stop_evidence"]
     assert "內層 TLS" in gateway["stop_evidence"]
     assert "不推論 ended" in cli["stop_evidence"]
+
+
+def test_operator_guide_agrees_that_formal_stop_sends_ended():
+    """操作說明的狀態表、連線端與 helper 三處對正式停止的說法必須一致。"""
+    guide = (ROOT / "docs/share-uart.md").read_text(encoding="utf-8")
+    for stale in ["尚無 authenticated ended", "沒有 `ended` 通知", "只關閉撤權 stream"]:
+        assert stale not in guide, stale
+    lines = guide.splitlines()
+    row = next(line for line in lines if line.startswith("| W4 |"))
+    states = next(line for line in lines if line.startswith("`benches` 的臨時列"))
+    for text in (row, states):
+        assert "正式停止" in text and "ended" in text
+    assert "單獨撤權、網路中斷或 helper 被殺都不能推論 ended" in guide

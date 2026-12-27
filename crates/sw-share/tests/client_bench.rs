@@ -49,7 +49,21 @@ impl Daemon for FakeDaemon {
         })
     }
 }
+/// 單一 fixture 的步驟紀錄；事件由動作本身寫入，搬動呼叫位置時紀錄一定跟著變。
+#[derive(Default)]
+struct Steps(Vec<&'static str>);
+impl Steps {
+    fn build_pair(&mut self) {
+        let _ = binaries::cli();
+        self.0.push("pair_built");
+    }
+    fn publish(&mut self, gateway: &Gateway, pin: &str) -> String {
+        self.0.push("publish_begins");
+        gateway.publish("demo.trycloudflare.com", pin, 0).unwrap()
+    }
+}
 struct Fixture {
+    steps: Steps,
     root: tempfile::TempDir,
     gateway: Arc<Gateway>,
     server: Server,
@@ -70,7 +84,8 @@ impl Fixture {
     }
     fn with_server(start: impl FnOnce(Arc<Gateway>, Identity) -> Result<Server, ()>) -> Self {
         // 冷建置必須早於啟動邀請時鐘與 publish。
-        let _ = binaries::cli();
+        let mut steps = Steps::default();
+        steps.build_pair();
         let root = tempfile::tempdir().unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let fail_submit = Arc::new(AtomicBool::new(false));
@@ -103,7 +118,7 @@ impl Fixture {
         )
         .unwrap();
         assert_eq!(client.call(json!({"method":"probe","params":{"share_id":creds.share_id,"secret":creds.probe}})).unwrap()["ok"], true);
-        let code = gateway.publish("demo.trycloudflare.com", &pin, 0).unwrap();
+        let code = steps.publish(&gateway, &pin);
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let provider = listener.local_addr().unwrap().to_string();
@@ -148,6 +163,7 @@ impl Fixture {
             }
         });
         Self {
+            steps,
             root,
             gateway,
             server,
@@ -598,9 +614,72 @@ fn lost_submit_reply_never_replays_tx_formal_stop_preserves_result() {
     }
 }
 
+// 固定「已讀完 frame、尚未取鎖」時正式停止先關閉受理；此筆從未派送，bench 必須是 ended。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn stop_revokes_live_and_resuming_peers_request_read_before_stop_is_ended() {
+    for method in ["session.list", "command.submit"] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let arm = armed.clone();
+        let mut f = Fixture::with_server(|g, i| {
+            let gateway = g.clone();
+            Server::start_with_request_hook(g, i, Arc::new(move |peer, body| {
+                let req: Value = serde_json::from_slice(body).unwrap();
+                if req["method"] != method || !arm.swap(false, Ordering::SeqCst) { return; }
+                reached_tx.send(peer).unwrap();
+                // 就地等到撤權完成才續行，不經測試執行緒放行，避免耗掉停止的 300 ms 寫回時間。
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while gateway.active(peer) {
+                    assert!(Instant::now() < deadline, "停止沒有撤權");
+                    std::thread::yield_now();
+                }
+            }))
+        });
+        let alias = f.connect();
+        // 領取完成後才啟用；session.list 由代理的健康輪詢自然觸發，submit 由 CLI 觸發。
+        armed.store(true, Ordering::SeqCst);
+        std::thread::scope(|scope| {
+            let root = f.root.path().to_path_buf();
+            let code = &alias;
+            let submit = (method == "command.submit").then(|| scope.spawn(move || {
+                let output = Command::new(binaries::cli()).args(["--bench", code, "--retries", "3", "cmd", "submit", "--selector", "COM20", "--source", "agent:test", "--cmd", "echo w4-marker"])
+                    .env_clear().env("HOME", &root).env("SERIALWRAP_CONFIG_DIR", root.join("config"))
+                    .env("SERIALWRAP_STATE_DIR", root.join("state")).env("SERIALWRAP_RUN_DIR", root.join("run"))
+                    .env("SERIALWRAP_BENCH_STATE", root.join("state/benches.state.json")).output().unwrap();
+                serde_json::from_slice::<Value>(&output.stdout).unwrap()
+            }));
+            let peer = reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(f.gateway.active(peer), "停止前必須是已認證的連線");
+            // 唯一的已認證連線停在同步點，此刻起到停止返回都不得再有派送。
+            let before = f.calls.lock().unwrap().len();
+            f.server.stop();
+            assert_eq!(f.calls.lock().unwrap().len(), before, "停止已先關閉受理，{method} 不得派送");
+            if let Some(submit) = submit {
+                let reply = submit.join().unwrap();
+                assert_eq!(reply["error_code"], "SHARE_OUTCOME_UNKNOWN", "{reply}");
+            }
+        });
+        let before = f.calls.lock().unwrap().len();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let v = f.value(&["benches"]);
+            let state = v["benches"][0]["state"].as_str().unwrap();
+            if state == "ended" { break; }
+            assert_eq!(state, "connected", "正式停止不得報成其他狀態：{v}");
+            assert!(Instant::now() < deadline, "{v}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(f.value(&["--bench", &alias, "session", "list"])["error_code"], "SHARE_ENDED");
+        assert_eq!(f.calls.lock().unwrap().len(), before);
+        assert!(!f.calls.lock().unwrap().iter().any(|m| m == "command.submit"));
+    }
+}
+
 #[test]
 #[cfg(feature = "test-fakes")]
 fn invite_deadline_is_exclusive_fixture_prepares_pair_before_publish() {
-    let _f = Fixture::new();
-    assert!(binaries::prepared(), "不能讓冷建置消耗邀請的五分鐘期限");
+    let f = Fixture::new();
+    // 逐項相等：順序調換、漏掉準備或繞過紀錄都會轉紅，不受其他案例先填入的快取影響。
+    assert_eq!(f.steps.0, ["pair_built", "publish_begins"], "不能讓冷建置消耗邀請的五分鐘期限");
 }

@@ -57,9 +57,8 @@ fn used_invite_and_url_only_have_no_authority_code_stdin() {
 fn disconnect_diagnosis_requires_authenticated_evidence_missing_helper() {
     let bundle = tempfile::tempdir().unwrap();
     let exe = bundle.path().join(format!("serialwrap{}", std::env::consts::EXE_SUFFIX));
-    let source = if sw_pal::native().caps.native_backend == sw_pal::BackendKind::Win {
-        binaries::cli().as_path()
-    } else { std::path::Path::new(env!("CARGO_BIN_EXE_serialwrap")) };
+    // 只有 WSL staging 讀不到建置端的絕對路徑；其餘（含原生 Windows Cargo）直接用本次建置的 CLI。
+    let source = binaries::staged_here().map_or_else(|| env!("CARGO_BIN_EXE_serialwrap").into(), |(cli, _)| cli);
     std::fs::copy(source, &exe).unwrap();
     let result = cli_at(&exe, &["connect", "--code-stdin"], b"sw1:missing-helper-canary\n");
     assert_eq!(result.status.code(), Some(1));
@@ -67,4 +66,20 @@ fn disconnect_diagnosis_requires_authenticated_evidence_missing_helper() {
     assert!(out.contains("SHARE_TUNNEL_UNREACHABLE"), "{out}");
     assert!(!out.contains("missing-helper-canary"));
     assert!(!String::from_utf8(result.stderr).unwrap().contains("missing-helper-canary"));
+}
+
+/// 原生 Windows CI 直接跑 `cargo test --workspace`，沒有 staging；只有明確收到路徑才採用配對。
+#[test]
+fn pair_comes_from_staging_only_when_path_is_given() {
+    use sw_pal::BackendKind::{Posix, Win};
+    for native in [Posix, Win] {
+        assert_eq!(binaries::staged(native, None), None, "{native:?} 未收到配對路徑時必須由 Cargo 提供");
+    }
+    let dir = std::path::Path::new("staging");
+    for (native, suffix) in [(Posix, ""), (Win, ".exe")] {
+        assert_eq!(
+            binaries::staged(native, Some(dir.into())),
+            Some((dir.join(format!("serialwrap{suffix}")), dir.join(format!("serialwrap-share-client{suffix}")))),
+        );
+    }
 }

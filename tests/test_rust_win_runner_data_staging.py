@@ -41,8 +41,9 @@ else
 fi
 """
 
-# 假的測試執行檔：列出 staging 資料根下的所有檔案（相對路徑）。
+# 假的測試執行檔：列出 staging 資料根下的所有檔案（相對路徑），並記下收到的配對路徑設定與執行位置。
 FAKE_EXE = r"""#!/usr/bin/env bash
+printf '%s\n' "${SW_TEST_SHARE_PAIR_DIR-<unset>}" "$PWD" "${WSLENV-}" > "$FAKE_DIR/pair_env.txt"
 cd "$SW_TEST_DATA_DIR" || exit 97
 find . -type f -printf '%P\n' | sort > "$FAKE_DIR/staged.txt"
 """
@@ -59,7 +60,7 @@ def _scanned_rust_sources() -> set[str]:
     return found
 
 
-def _staged(tmp_path: Path, exe_name: str, share_pair: bool = False) -> set[str]:
+def _staged(tmp_path: Path, exe_name: str, share_pair: bool = False, **extra: str) -> set[str]:
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name, body in {"cmd.exe": FAKE_CMD, "wslpath": FAKE_WSLPATH, "fsutil.exe": "#!/usr/bin/env bash\nexit 0\n"}.items():
@@ -82,7 +83,7 @@ def _staged(tmp_path: Path, exe_name: str, share_pair: bool = False) -> set[str]
     exe.chmod(0o755)
     clean = [p for p in os.environ["PATH"].split(":") if not p.startswith("/mnt/")]
     env = {key: value for key, value in os.environ.items() if not key.startswith(("SW_WIN_", "SW_TEST_"))}
-    env.update(PATH=":".join([str(bindir), *clean]), FAKE_DIR=str(tmp_path), SW_WIN_PROBE_DELAYS="0 0 0")
+    env.update(PATH=":".join([str(bindir), *clean]), FAKE_DIR=str(tmp_path), SW_WIN_PROBE_DELAYS="0 0 0", **extra)
     assert shutil.which("cmd.exe", path=env["PATH"]) == str(bindir / "cmd.exe")
     out = subprocess.run(
         ["bash", str(RUNNER), str(exe)], text=True, capture_output=True, env=env, check=False, timeout=300
@@ -118,3 +119,15 @@ def test_runner_stages_the_unicode_name_table_for_the_sw_proto_lib_tests(tmp_pat
 def test_share_connect_stages_cargo_reported_pair_without_windows_cargo(tmp_path: Path) -> None:
     """建置在 WSL 端完成；staging 只帶 Cargo 回報的配對入口，Windows 不需 Cargo。"""
     _staged(tmp_path, "share_connect-0123456789abcdef.exe", share_pair=True)
+    pair, cwd, wslenv = (tmp_path / "pair_env.txt").read_text(encoding="utf-8").splitlines()
+    assert pair == cwd, "runner 必須把本次 staging 明確傳給測試；沒有設定時測試會改由 Cargo 建置"
+    assert "SW_TEST_SHARE_PAIR_DIR/p" in wslenv.split(":"), "配對路徑必須轉成 Windows 路徑後送達"
+
+
+@needs_bash
+def test_runner_does_not_pass_a_share_pair_to_other_executables(tmp_path: Path) -> None:
+    """外層殘留的設定不得流入沒有配對產物的測試執行檔。"""
+    _staged(tmp_path, "endpoint_resolve-0123456789abcdef.exe", SW_TEST_SHARE_PAIR_DIR="/stale")
+    pair, _, wslenv = (tmp_path / "pair_env.txt").read_text(encoding="utf-8").splitlines()
+    assert pair == "<unset>"
+    assert "SW_TEST_SHARE_PAIR_DIR" not in wslenv

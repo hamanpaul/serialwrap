@@ -1,17 +1,23 @@
 //! 配對入口在建置端取得實際產物路徑；Windows staging 不需要 Cargo 或 workspace。
-use std::{path::PathBuf, sync::OnceLock};
+use std::{ffi::OsString, path::PathBuf, sync::OnceLock};
+use sw_pal::BackendKind;
 #[path = "../common/mod.rs"]
 mod common;
 static CLI: OnceLock<PathBuf> = OnceLock::new();
-#[allow(dead_code)]
-pub fn prepared() -> bool { CLI.get().is_some() }
+/// 已備妥的（CLI, helper）配對；`None` 表示要由 Cargo 建置。
+pub fn staged(native: BackendKind, _configured: Option<OsString>) -> Option<(PathBuf, PathBuf)> {
+    let suffix = if native == BackendKind::Win { ".exe" } else { return None };
+    let test = std::env::current_exe().unwrap();
+    let dir = test.parent().unwrap();
+    Some((dir.join(format!("serialwrap{suffix}")), dir.join(format!("serialwrap-share-client{suffix}"))))
+}
+/// 目前行程實際採用的配對；環境變數只由 `win-runner.sh` 設定。
+pub fn staged_here() -> Option<(PathBuf, PathBuf)> {
+    staged(sw_pal::native().caps.native_backend, std::env::var_os("SW_TEST_SHARE_PAIR_DIR"))
+}
 pub fn cli() -> &'static PathBuf {
     CLI.get_or_init(|| {
-        let (cli, helper) = if sw_pal::native().caps.native_backend == sw_pal::BackendKind::Win {
-            let test = std::env::current_exe().unwrap();
-            let staging = test.parent().unwrap();
-            (staging.join("serialwrap.exe"), staging.join("serialwrap-share-client.exe"))
-        } else {
+        let (cli, helper) = if let Some(pair) = staged_here() { pair } else {
             use std::process::Command;
             let test = std::env::current_exe().unwrap();
             let profile = test.parent().unwrap().parent().unwrap();
