@@ -2136,6 +2136,7 @@ impl SessionCore {
                 if !bytes.is_empty() && self.generations.conn_epoch == Some(epoch) {
                     // 引擎持久化的 edge latch 決定是否發出恢復；新 actor 的第一筆 RX 也能解除舊 STALL。
                     effects.0.push(Effect::SessionEvent("transport_recovered"));
+                    self.last_rx_at = Some(self.wall_iso());
                 }
                 effects
                     .0
@@ -2149,6 +2150,8 @@ impl SessionCore {
             }) => {
                 if !bytes.is_empty() && self.generations.conn_epoch == Some(epoch) {
                     effects.0.push(Effect::SessionEvent("transport_recovered"));
+                    // 各段在同一刻處理，時間字串只需要一次。
+                    self.last_rx_at = Some(self.wall_iso());
                 }
                 // C9：逐段處理，解碼、清理與開機判定的邊界和逐段發布相同；判定以各段實際到達的時間為準，不受合併與
                 // 排隊影響，也不早於已處理的 RX。
@@ -8208,7 +8211,6 @@ impl SessionCore {
         self.busy_reprobe
             .on_rx((self.last_rx_mono != 0).then_some(self.last_rx_mono), now);
         self.last_rx_mono = now;
-        self.last_rx_at = Some(self.wall_iso());
         // RX 恢復即重臂 transport stall 一次性告警（#150，Python `_mark_session_rx`）。
         self.transport_stall_warned = false;
         let chunk = clean_text(&String::from_utf8_lossy(bytes));

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use support::*;
 use sw_core::mailbox::{ControlEvent, DataEvent};
-use sw_core::quiet_gate::QuietState;
+use sw_core::quiet_gate::{QuietState, QuietTransition};
 use sw_core::rx_hold::{RX_HOLD_BYTES_MAX, RX_HOLD_CHUNK_MAX, RX_HOLD_WINDOW_NS};
 use sw_core::session_core::SessionRequest;
 use sw_core::uart_bridge::{spawn_reader_observed, ReaderCtx, ReaderExit, RxObserver, RxShared};
@@ -362,6 +362,30 @@ fn merged_and_immediate_rx_give_the_same_result_for_any_split() {
         assert_eq!(plain.3, chunks.len(), "{what}：對照組逐段發布");
         assert!(merged.3 < plain.3, "{what}：前置：確實合併過");
         assert_eq!((merged.0, merged.1, merged.2), (plain.0, plain.1, plain.2), "{what}");
+    }
+}
+
+/// 開機判定只搜尋新內容與它前面的一小段：任何切點都要找得到 banner，尾段與逐字元取最後 256 字元相同。
+#[test]
+fn banner_is_found_at_every_split_after_any_tail() {
+    let profile = profile_of(SHELL_PROFILE);
+    for pattern in sw_core::quiet_gate::BOOT_BANNER_PATTERNS {
+        for filler in ["", "x", &"log ".repeat(80), &"開機".repeat(140), &format!("{}中", "a".repeat(255))] {
+            for split in 1..pattern.len() {
+                let mut quiet = QuietState::default();
+                let head = format!("{filler}{}", &pattern[..split]);
+                assert_eq!(quiet.on_rx_text(&head, &profile, 1), QuietTransition::None);
+                let skip = head.chars().count().saturating_sub(256);
+                assert_eq!(quiet.boot_banner_tail, head.chars().skip(skip).collect::<String>());
+                assert_eq!(quiet.on_rx_text(&pattern[split..], &profile, 2), QuietTransition::Armed, "{pattern:?} 切在 {split}");
+            }
+            // 一次一個字元。
+            let mut quiet = QuietState::default();
+            quiet.on_rx_text(filler, &profile, 1);
+            let steps: Vec<_> = pattern.chars().map(|c| quiet.on_rx_text(&c.to_string(), &profile, 2)).collect();
+            let armed = steps.iter().position(|step| *step == QuietTransition::Armed);
+            assert_eq!(armed, Some(steps.len() - 1), "{pattern:?} 逐字元到達");
+        }
     }
 }
 

@@ -410,6 +410,9 @@ impl EventEngine {
 
     fn split_lines(&self, com: &str, data: &[u8]) -> Vec<String> {
         let mut b = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buffer) = b.get_mut(com) {
+            return buffer.feed(data);
+        }
         b.entry(com.to_string())
             .or_insert_with(|| LineBuffer::new(LINE_MAX_BYTES))
             .feed(data)

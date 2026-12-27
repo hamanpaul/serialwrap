@@ -34,6 +34,17 @@ pub const READY_RECONFIRM_MAX_ATTEMPTS: u32 = 5;
 const BOOT_EVIDENCE_GRACE_NS: Mono = (sw_proto::constants::BOOT_EVIDENCE_GRACE_S * 1e9) as Mono;
 /// `BOOT_BANNER_TAIL_CHARS`。
 const BOOT_BANNER_TAIL_CHARS: usize = 256;
+/// 最長 banner 字樣的長度減 1：尾段本身不含 banner，跨到新內容的字樣最多從這麼前面開始。
+const BOOT_BANNER_OVERLAP: usize = {
+    let (mut longest, mut i) = (0, 0);
+    while i < BOOT_BANNER_PATTERNS.len() {
+        if BOOT_BANNER_PATTERNS[i].len() > longest {
+            longest = BOOT_BANNER_PATTERNS[i].len();
+        }
+        i += 1;
+    }
+    longest - 1
+};
 
 /// boot quiet 與 Ready Reconfirm 的狀態（05 §7）。`0` 表示未設定（Python 以 `0.0` 表示）。
 #[derive(Default, Debug, Clone)]
@@ -58,6 +69,12 @@ pub enum QuietTransition {
 }
 
 fn last_chars(text: &str, n: usize) -> &str {
+    if text.len() <= n {
+        return text;
+    }
+    if text.is_ascii() {
+        return &text[text.len() - n..];
+    }
     let count = text.chars().count();
     if count <= n {
         return text;
@@ -213,7 +230,7 @@ impl QuietState {
             return QuietTransition::None;
         }
         let window = window_with(&self.boot_banner_tail, chunk);
-        let transition = self.judge_window(&window, patterns);
+        let transition = self.judge_window(&window, chunk.len(), patterns);
         match transition {
             QuietTransition::Armed => {
                 // `_update_boot_quiet_locked`（`session_manager.py:4560-4564`）：banner 即開機證據，先解除
@@ -223,7 +240,8 @@ impl QuietState {
             }
             QuietTransition::Cleared => self.clear_quiet(),
             QuietTransition::None => {
-                self.boot_banner_tail = last_chars(&window, BOOT_BANNER_TAIL_CHARS).to_string();
+                self.boot_banner_tail.clear();
+                self.boot_banner_tail.push_str(last_chars(&window, BOOT_BANNER_TAIL_CHARS));
             }
         }
         transition
@@ -253,7 +271,7 @@ impl QuietState {
             return false;
         }
         let window = window_with(tail, chunk);
-        if self.judge_window(&window, patterns) != QuietTransition::None {
+        if self.judge_window(&window, chunk.len(), patterns) != QuietTransition::None {
             return true;
         }
         tail.clear();
@@ -261,9 +279,16 @@ impl QuietState {
         false
     }
 
-    /// `window` 為先前尾段加上新內容；只判定、不改狀態。
-    fn judge_window(&self, window: &str, patterns: &TemplatePatterns) -> QuietTransition {
-        if detect_boot_banner(window) {
+    /// `window` 為先前尾段加上新內容（後 `added` bytes）；只判定、不改狀態。
+    ///
+    /// 尾段一定不含 banner：只有判定為 [`QuietTransition::None`] 的視窗會留下尾段，arm 與 clear 都會清空。因此只要搜尋
+    /// 新內容與它前面的 [`BOOT_BANNER_OVERLAP`] bytes，結果與搜尋整個視窗相同。
+    fn judge_window(&self, window: &str, added: usize, patterns: &TemplatePatterns) -> QuietTransition {
+        let mut from = (window.len() - added).saturating_sub(BOOT_BANNER_OVERLAP);
+        while !window.is_char_boundary(from) {
+            from -= 1;
+        }
+        if detect_boot_banner(&window[from..]) {
             return QuietTransition::Armed;
         }
         if self.boot_quiet_until == 0 {
