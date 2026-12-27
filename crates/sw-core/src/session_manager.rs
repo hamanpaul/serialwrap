@@ -33,7 +33,7 @@ use sw_pal::traits::{
 };
 use sw_pal::Capabilities;
 use sw_proto::config_types::{
-    LoadResult, ProfileTemplate, SerialConsoleMap, SessionProfile, UartProfile,
+    LoadResult, ProfileTemplate, SerialConsoleMap, SerialConsolePair, SessionProfile, UartProfile,
     DEFAULT_TIMEOUT_RECOVERY_KEYS,
 };
 use sw_proto::pycompat::{clean_text, iso_utc_now, PyErr};
@@ -2864,11 +2864,36 @@ impl Shared {
         }
     }
 
+    /// SC-29：開埠與清單共用同一次掃描的同板名稱證據；只採用唯一 pair。
+    fn serial_console_for(&self, by_id: &str) -> Result<Option<SerialConsolePair>, &'static str> {
+        let Some(map) = self.windows_serial_console.as_ref() else { return Ok(None); };
+        let snapshot = lock(&self.inner).raw_devices.clone();
+        let mut selected = None;
+        for (name, pair) in &map.0 {
+            let related = name == by_id || same_scanned_device(&snapshot, by_id, name)
+                || snapshot.iter().any(|(key, info)| {
+                    let names = scan_names(key, info);
+                    names.contains(&by_id) && names.contains(&name.as_str())
+                });
+            if !related { continue; }
+            if scan_identity(&snapshot, by_id).is_err() || scan_identity(&snapshot, name).is_err() {
+                return Err("掃描名稱有歧義");
+            }
+            if name == by_id || same_scanned_device(&snapshot, by_id, name) {
+                if selected.as_ref().is_some_and(|old| old != pair) {
+                    return Err("同板名稱設定有歧義");
+                }
+                selected = Some(pair.clone());
+            }
+        }
+        Ok(selected)
+    }
+
     /// SC-29：清單中的設定與執行結果來自目前 hub，不混入退休 hub 的診斷。
     fn annotate_serial_console(&self, io: &SessionIo, row: &mut PyDict) {
         let by_id = lock(&io.profile).device_by_id.clone();
         if row.get("device_by_id").and_then(PyValue::as_str).is_some_and(|id| id != by_id) { return; }
-        let Some(pair) = self.windows_serial_console.as_ref().and_then(|map| map.0.get(&by_id)) else { return; };
+        let Ok(Some(pair)) = self.serial_console_for(&by_id) else { return; };
         let status = lock(&io.hub).as_ref().and_then(|hub| lock(&hub.status.serial_console).clone())
             .filter(|status| status.port == pair.console_port);
         let serial = pydict! {
@@ -2907,10 +2932,11 @@ impl Shared {
             .ok()?;
         let mut s = session_of(&r)?;
         // alias 以 manager 鏡像為準（`alias.set` 只改 manager 側 profile；重啟後由 YAML／template 重算）。
-        if let Some(e) = lock(&self.inner).sessions.get(sid) {
-            s.insert("alias", PyValue::from(e.profile.alias.clone()));
-            annotate_console_port(&mut s, lock(&e.io.console_binding).clone());
-            self.annotate_serial_console(&e.io, &mut s);
+        let entry = lock(&self.inner).sessions.get(sid).map(|e| (e.profile.alias.clone(), e.io.clone()));
+        if let Some((alias, io)) = entry {
+            s.insert("alias", PyValue::from(alias));
+            annotate_console_port(&mut s, lock(&io.console_binding).clone());
+            self.annotate_serial_console(&io, &mut s);
         }
         Some(s)
     }
@@ -2923,10 +2949,11 @@ impl Shared {
         let r = actor.request(SessionRequest::GetState, self.query_timeout())?;
         let mut s = session_of(&r)
             .ok_or_else(|| PyErr::value_error(format!("session state unavailable: {sid}")))?;
-        if let Some(e) = lock(&self.inner).sessions.get(sid) {
-            s.insert("alias", PyValue::from(e.profile.alias.clone()));
-            annotate_console_port(&mut s, lock(&e.io.console_binding).clone());
-            self.annotate_serial_console(&e.io, &mut s);
+        let entry = lock(&self.inner).sessions.get(sid).map(|e| (e.profile.alias.clone(), e.io.clone()));
+        if let Some((alias, io)) = entry {
+            s.insert("alias", PyValue::from(alias));
+            annotate_console_port(&mut s, lock(&io.console_binding).clone());
+            self.annotate_serial_console(&io, &mut s);
         }
         Ok(s)
     }
@@ -8721,14 +8748,20 @@ impl EffectExecutor for ManagerExec {
                 }
                 // 依當前裝置查設定；異板改綁後的新 hub 不能沿用舊板的 console 埠。
                 let by_id = lock(&self.io.profile).device_by_id.clone();
-                let serial_port = self.shared.windows_serial_console.as_ref()
-                    .and_then(|map| map.0.get(&by_id)).map(|pair| pair.console_port.clone());
+                let serial_port = match self.shared.serial_console_for(&by_id) {
+                    Ok(pair) => pair.map(|pair| pair.console_port),
+                    Err(reason) => {
+                        self.shared.warn(format!("serial console 未採用（by_id={by_id}）：{reason}"));
+                        None
+                    }
+                };
                 if let Some(port) = serial_port.as_ref() {
                     if let Some(hub) = self.hub.as_ref() {
                         if hub
                             .cmd
                             .try_send(crate::human_console::hub::HubCmd::OpenCom0com {
                                 port: port.clone(),
+                                serial_generation: hub.serial_generation(),
                                 close_generation: hub.close_generation(),
                             })
                             .is_ok()
@@ -8922,6 +8955,9 @@ impl EffectExecutor for ManagerExec {
                 if let Some(hub) = self.hub.as_ref() {
                     hub.close(&client_id);
                 }
+            }
+            Effect::ConsoleStopSerial => {
+                if let Some(hub) = self.hub.as_ref() { hub.stop_serial(); }
             }
             Effect::ConsoleCloseAll => {
                 if let Some(hub) = self.hub.as_ref() {
@@ -11228,8 +11264,9 @@ impl SessionManager {
         let is_list = matches!(req, SessionRequest::ConsoleList);
         let mut response = self.shared.request(&sid, req, timeout)?;
         if is_list {
-            if let Some(entry) = lock(&self.shared.inner).sessions.get(&sid) {
-                self.shared.annotate_serial_console(&entry.io, &mut response);
+            let io = lock(&self.shared.inner).sessions.get(&sid).map(|e| e.io.clone());
+            if let Some(io) = io {
+                self.shared.annotate_serial_console(&io, &mut response);
             }
         }
         Ok(with_raw_selector(response, selector))

@@ -474,6 +474,7 @@ fn com0com_open_failure_logs_and_continues() {
         .cmd
         .try_send(HubCmd::OpenCom0com {
             port: "COM40".into(),
+            serial_generation: t.hub.serial_generation(),
             close_generation: t.hub.close_generation(),
         })
         .unwrap();
@@ -486,6 +487,7 @@ fn com0com_open_failure_logs_and_continues() {
         .cmd
         .try_send(HubCmd::OpenCom0com {
             port: "COM41".into(),
+            serial_generation: t.hub.serial_generation(),
             close_generation: t.hub.close_generation(),
         })
         .unwrap();

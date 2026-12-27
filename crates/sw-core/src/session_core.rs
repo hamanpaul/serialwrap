@@ -495,6 +495,8 @@ pub enum Effect {
     },
     /// P6 增補 #10：release 時關閉全部 console。
     ConsoleCloseAll,
+    /// issue 393 O3/O4：DUT 移除時撤銷 serial console 的重開資格並釋放 handle。
+    ConsoleStopSerial,
     /// issue 329（BC-39 L1）：release 時關閉 `keep` 以外的全部 console；`keep` 為外部仍開著（或掃描失敗而不知道）的
     /// PTY console，fd、路徑與 client id 不變。close 世代照 `ConsoleCloseAll` 遞增。沒有任何保留時仍送 `ConsoleCloseAll`。
     ConsoleCloseAllExcept {

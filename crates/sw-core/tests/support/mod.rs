@@ -1586,6 +1586,9 @@ impl EffectExecutor for RigExec {
                     hub.close(&client_id);
                 }
             }
+            Effect::ConsoleStopSerial => {
+                if let Some(hub) = self.hub.as_ref() { hub.stop_serial(); }
+            }
             Effect::ConsoleCloseAll => {
                 if let Some(hub) = self.hub.as_ref() {
                     hub.close_all();
@@ -4191,6 +4194,7 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::ConsoleOut { .. } => "ConsoleOut",
         Effect::ConsoleClose { .. } => "ConsoleClose",
         Effect::ConsoleCloseAll => "ConsoleCloseAll",
+        Effect::ConsoleStopSerial => "ConsoleStopSerial",
         Effect::ConsoleCloseAllExcept { .. } => "ConsoleCloseAllExcept",
         Effect::ConsoleInputBarrier { .. } => "ConsoleInputBarrier",
         Effect::ConsoleAdopt { .. } => "ConsoleAdopt",

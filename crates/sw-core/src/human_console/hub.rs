@@ -62,6 +62,8 @@ pub enum HubCmd {
     /// 07 D-12。
     OpenCom0com {
         port: String,
+        /// 所屬 bridge 的 serial 關閉世代；DUT 移除前排入的命令不得重新取得 handle。
+        serial_generation: u64,
         /// close-all 世代快照；release 之前排入的命令不得越過 critical close-all。
         close_generation: u64,
     },
@@ -90,6 +92,8 @@ pub struct StallGate {
 /// channel 滿時的關閉旁路（07 D-17(4)）。
 #[derive(Default)]
 pub struct HubCritical {
+    pub stop_serial: bool,
+    pub serial_generation: u64,
     /// ≤ console 數。
     pub close: Vec<String>,
     pub close_all: bool,
@@ -240,6 +244,7 @@ pub struct SerialConsoleStatus {
 
 struct SerialRetry {
     port: String,
+    generation: u64,
     last_client_id: Option<String>,
     next: Option<Mono>,
     failures: u32,
@@ -285,6 +290,18 @@ impl HubHandle {
             c.close_all_requests += 1;
             c.close_generation += 1;
         });
+    }
+
+    /// DUT 移除時撤銷 serial console 的持有與重開；不影響同 session 的 PTY／TCP console。
+    pub fn stop_serial(&self) {
+        self.critical(|c| {
+            c.stop_serial = true;
+            c.serial_generation += 1;
+        });
+    }
+
+    pub fn serial_generation(&self) -> u64 {
+        self.critical.lock().unwrap_or_else(|e| e.into_inner()).serial_generation
     }
 
     /// issue 329（BC-39 L1、L2）：關閉 `keep` 以外的全部 console，close 世代照 [`Self::close_all`] 遞增；寫 critical＋wake，
@@ -712,6 +729,7 @@ impl Hub {
                 let critical = critical.try_lock().map_or(true, |c| {
                     !c.close.is_empty()
                         || c.close_all
+                        || c.stop_serial
                         || c.close_all_requests > 0
                         || c.shutdown
                         || c.input_barrier.is_some()
@@ -725,6 +743,8 @@ impl Hub {
         let taken = {
             let mut critical = self.critical.lock().unwrap_or_else(|e| e.into_inner());
             HubCritical {
+                stop_serial: std::mem::replace(&mut critical.stop_serial, false),
+                serial_generation: critical.serial_generation,
                 close: std::mem::take(&mut critical.close),
                 close_all: std::mem::replace(&mut critical.close_all, false),
                 close_all_keep: critical.close_all_keep.take(),
@@ -736,6 +756,11 @@ impl Hub {
         };
         if taken.shutdown {
             return true;
+        }
+        if taken.stop_serial {
+            let ids: Vec<_> = self.active_serial_consoles.keys().copied().collect();
+            for id in ids { self.remove_client(id, true); }
+            self.cancel_serial();
         }
         if taken.close_all {
             match taken.close_all_keep.as_deref() {
@@ -987,13 +1012,9 @@ impl Hub {
                 self.status.listener_up.store(false, Ordering::Release);
                 *self.status.endpoint.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
-            HubCmd::OpenCom0com { port, .. }
-                if self
-                    .active_serial_consoles
-                    .values()
-                    .any(|active| active == &port) => {}
             HubCmd::OpenCom0com {
                 port,
+                serial_generation,
                 close_generation,
             } => {
                 // critical close-all 可能在本輪頂端快照後、此命令出列前到達；先套用它再核對世代。
@@ -1005,12 +1026,15 @@ impl Hub {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .close_generation;
-                if close_generation != self.close_gen || close_generation != requested_generation {
+                let current_serial = self.critical.lock().unwrap_or_else(|e| e.into_inner()).serial_generation;
+                if close_generation != self.close_gen || close_generation != requested_generation
+                    || serial_generation != current_serial {
                     return;
                 }
+                if self.active_serial_consoles.values().any(|active| active == &port) { return; }
                 if self.serial_retry.as_ref().is_some_and(|r| r.port == port) { return; }
                 self.close_serial();
-                self.serial_retry = Some(SerialRetry { port, next: Some(self.clock.mono_ns()),
+                self.serial_retry = Some(SerialRetry { port, generation: serial_generation, next: Some(self.clock.mono_ns()),
                     last_client_id: None, failures: 0, last_error: None, ever_opened: false });
                 self.retry_serial();
             }
@@ -1076,6 +1100,8 @@ impl Hub {
         // 重開與初次開啟都受 critical close-all 約束，不能在 release 後復活。
         if self.process_critical() { return; }
         let Some(retry) = self.serial_retry.as_ref() else { return; };
+        let generation = retry.generation;
+        if generation != self.critical.lock().unwrap_or_else(|e| e.into_inner()).serial_generation { return; }
         let port = retry.port.clone();
         let reopening = retry.ever_opened;
         let io = match self.factory.open_com0com_console(&port) {
@@ -1083,7 +1109,10 @@ impl Hub {
             Err(error) => { self.serial_failed(error.py_message, true); return; }
         };
         // 開埠期間若已要求關閉，尚未加入 mux 的唯一 handle 直接釋放。
-        if self.process_critical() || self.serial_retry.is_none() { io.close(); return; }
+        if self.process_critical() || self.serial_retry.is_none()
+            || generation != self.critical.lock().unwrap_or_else(|e| e.into_inner()).serial_generation {
+            io.close(); return;
+        }
         let id = self.alloc_id();
         if let Err(error) = self.mux.add_io(id, io) {
             self.serial_failed(error.py_message, true); return;

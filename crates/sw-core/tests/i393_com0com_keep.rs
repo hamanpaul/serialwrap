@@ -38,6 +38,7 @@ impl Rig {
     }
     fn open(&self) {
         self.hub.cmd.try_send(HubCmd::OpenCom0com { port: "COM22".into(),
+            serial_generation: self.hub.serial_generation(),
             close_generation: self.hub.close_generation() }).ok().unwrap();
         self.barrier();
     }

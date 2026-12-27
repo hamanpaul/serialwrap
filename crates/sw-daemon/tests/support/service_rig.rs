@@ -1219,12 +1219,19 @@ impl ServiceRig {
         if fail_first { factory.fake.fail_next_com0com(); }
         let mut options = ServiceRigBuildOptions::legacy(Some(factory), None,
             Some("/fake/bundle".into()), None, LoadedState::default(), None);
+        let serial = FakeSerialBackend::new();
+        let board_a = serial.add_device(REAL_A);
+        let board_b = serial.add_device(REAL_B);
+        options.serial_backend = Some(serial);
         options.initial_devices = Some(devices.clone());
-        Self::build_with_code_identity_and_state_fs_and_observers(RigSpec {
+        let mut rig = Self::build_with_code_identity_and_state_fs_and_observers(RigSpec {
             yaml: format!("profiles:\n  t:\n    platform: passthrough\ntargets:\n{}", target_line("COM0", target)),
             devices: devices.iter().map(|(name, info)| (name.clone(), info.real_path.clone())).collect(),
             explicit_target_count: 1, allowlist: None, wait_ready: Vec::new(),
-        }, options, Arc::new(RigFs::default()), Vec::new())
+        }, options, Arc::new(RigFs::default()), Vec::new());
+        rig.devices.insert(REAL_A.into(), board_a);
+        rig.devices.insert(REAL_B.into(), board_b);
+        rig
     }
 
     /// Fake TCP hub 與 fake com0com，shell 假 DUT 可完成 force recover 的 reattach／READY 流程。
