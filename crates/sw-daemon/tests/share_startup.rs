@@ -117,12 +117,40 @@ mod isolated {
             assert!(report.is_empty());
         }
     }
+    fn com5_fixture(root: &Path) -> (sw_pal::Platform, Arc<RecordingSerial>) {
+        std::fs::create_dir(root.join("profiles")).unwrap();
+        std::fs::write(root.join("profiles/target.yaml"), "profiles:\n  p:\n    platform: passthrough\ntargets:\n  - {com: COM5, profile: p, device_by_id: COM5}\n").unwrap();
+        let mut p = base(root);
+        let raw = FakeSerialBackend::new();
+        raw.add_device("COM5");
+        let recording = Arc::new(RecordingSerial { raw, attempts: Mutex::new(Vec::new()) });
+        p.serial = recording.clone();
+        p.devices = Box::new(|_| Box::new(FakeDeviceSource::new(vec![("COM5".into(), DeviceInfo::new("COM5", "COM5"))]).0));
+        (p, recording)
+    }
     #[test]
     fn pick_com_cancel_opens_nothing_when_report_pipe_is_read_end() {
+        // 先以同一 fixture 的合法寫端證明可到初掃，避免缺 target 造成假綠。
+        let valid = tempfile::tempdir().unwrap();
+        let (p, _) = com5_fixture(valid.path());
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let trace = stages.clone();
+        let (mut read, pipe) = sw_pal::share_pipe::test_pipe().unwrap();
+        let argv = args(valid.path(), pipe);
+        let daemon = std::thread::spawn(move || run_with_hooks(argv, p, DaemonHooks {
+            trace: Some(Box::new(move |s| trace.lock().unwrap().push(s))), ..Default::default()
+        }));
+        let mut report = String::new();
+        read.read_to_string(&mut report).unwrap();
+        let value = pyjson::loads(&report).unwrap();
+        let endpoint = value["endpoint"].as_str().unwrap();
+        let _ = call(endpoint, "daemon.stop", "{}");
+        assert_eq!(daemon.join().unwrap(), 0);
+        assert!(stages.lock().unwrap().contains(&TraceEvent::InitialScan));
+        assert!(valid.path().join("state").exists());
+
         let root = tempfile::tempdir().unwrap();
-        let mut p = base(root.path());
-        let recording = Arc::new(RecordingSerial { raw: FakeSerialBackend::new(), attempts: Mutex::new(Vec::new()) });
-        p.serial = recording.clone();
+        let (p, recording) = com5_fixture(root.path());
         let stages = Arc::new(Mutex::new(Vec::new()));
         let trace = stages.clone();
         let (read, writer) = sw_pal::share_pipe::test_pipe().unwrap();
@@ -136,6 +164,7 @@ mod isolated {
         drop(sw_pal::share_pipe::SharePipe::inherited(writer).unwrap());
         assert_eq!(code, 2);
         assert!(!scanned, "回報讀端必須在初掃前拒絕");
+        assert!(!root.path().join("state").exists(), "讀端須在建立 state 前拒絕");
         assert!(recording.attempts.lock().unwrap().is_empty(), "無論指定或其他 COM 都不得嘗試開埠");
     }
     fn call(endpoint: &str, method: &str, params: &str) -> PyValue {
@@ -146,10 +175,12 @@ mod isolated {
         BufReader::new(conn).read_line(&mut line).unwrap();
         pyjson::loads(&line).unwrap()
     }
-    struct HeldSerial { attempts: std::sync::atomic::AtomicUsize }
+    struct HeldSerial { attempts: std::sync::atomic::AtomicUsize, held: std::sync::mpsc::Sender<()>, thread: Mutex<Option<std::thread::ThreadId>> }
     impl SerialBackend for HeldSerial {
         fn open_exclusive(&self, _: &DevicePath, _: &SerialConfig) -> Result<Box<dyn SerialHandle>, OpenError> {
+            *self.thread.lock().unwrap() = Some(std::thread::current().id());
             self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.held.send(()).unwrap();
             Err(OpenError::Held(HolderReport { pids: vec![], holder_unknown: true, status: HolderScanStatus::Unsupported }))
         }
     }
@@ -161,26 +192,49 @@ mod isolated {
         std::fs::write(root.path().join("profiles/target.yaml"), "profiles:\n  p:\n    platform: passthrough\ntargets:\n  - {com: COM5, profile: p, device_by_id: COM5}\n").unwrap();
         let mut p = base(root.path());
         p.registry = KnownRegistry::new();
-        let held = Arc::new(HeldSerial { attempts: std::sync::atomic::AtomicUsize::new(0) });
+        let clock = FakeClock::at(0, 0);
+        p.clock = clock.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let held = Arc::new(HeldSerial { attempts: std::sync::atomic::AtomicUsize::new(0), held: held_tx, thread: Mutex::new(None) });
+        let (backoff_tx, backoff_rx) = std::sync::mpsc::sync_channel(1);
+        let retry = held.clone();
+        clock.set_threaded_wait_hook_for_test(Some(Arc::new(move |event| {
+            if event == sw_pal::fakes::clock::ThreadedWaitEvent::BeforeSelect
+                && *retry.thread.lock().unwrap() == Some(std::thread::current().id()) {
+                let _ = backoff_tx.try_send(());
+            }
+        })));
         p.serial = held.clone();
         p.devices = Box::new(|_| Box::new(FakeDeviceSource::new(vec![("COM5".into(), DeviceInfo::new("COM5", "COM5"))]).0));
         let (mut read, pipe) = sw_pal::share_pipe::test_pipe().unwrap();
         let argv = args(root.path(), pipe);
-        let daemon = std::thread::spawn(move || run_with_hooks(argv, p, DaemonHooks::default()));
+        let (manager_tx, manager_rx) = std::sync::mpsc::channel();
+        let daemon = std::thread::spawn(move || run_with_hooks(argv, p, DaemonHooks {
+            on_manager: Some(Box::new(move |manager| {
+                manager_tx.send(manager).unwrap();
+            })), ..Default::default()
+        }));
         let mut report = String::new(); read.read_to_string(&mut report).unwrap();
         let value = pyjson::loads(&report).unwrap();
         let endpoint = value["endpoint"].as_str().unwrap();
         let checked = std::panic::catch_unwind(|| {
+            held_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            backoff_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(held.attempts.load(Ordering::SeqCst), 1, "時鐘未推進，固定第一次 Held");
+            let endpoint = endpoint.to_string();
+            let release = std::thread::spawn(move || call(&endpoint, "device.release", r#"{"selector":"COM5"}"#));
+            // 固定假時鐘，直接核對帳本的取消登記；確認後才跨過首輪退避期限。
+            let manager = manager_rx.recv_timeout(Duration::from_secs(3)).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while held.attempts.load(Ordering::SeqCst) == 0 {
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(1));
+            loop {
+                if manager.custody_for_test("COM5").is_some_and(|rec| rec.cancel == Some(sw_core::custody::CustodyCancel::Release)) { break; }
+                assert!(std::time::Instant::now() < deadline, "release 必須先在帳本登記取消");
+                std::thread::yield_now();
             }
-            let before = held.attempts.load(Ordering::SeqCst);
-            let response = call(endpoint, "device.release", r#"{"selector":"COM5"}"#);
+            clock.advance(Duration::from_millis(100));
+            let response = release.join().unwrap();
             assert_eq!(response["ok"], true, "release 必須結束已取消的開埠：{response:?}");
-            std::thread::sleep(Duration::from_millis(250));
-            assert_eq!(held.attempts.load(Ordering::SeqCst), before, "取消後不可再嘗試底層 open");
+            assert_eq!(held.attempts.load(Ordering::SeqCst), 1, "取消後不可再嘗試底層 open");
         });
         let _ = call(endpoint, "daemon.stop", "{}");
         assert_eq!(daemon.join().unwrap(), 0);
@@ -278,5 +332,24 @@ fn no_share_argument_help_after_terminator_preserves_stdout() {
         assert_eq!(got.status.code(), baseline.status.code());
         assert_eq!(got.stdout, baseline.stdout);
         assert_eq!(got.stderr, baseline.stderr);
+    }
+}
+
+#[test]
+fn pick_com_cancel_opens_nothing_help_before_share_preserves_invalid_environment() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| std::process::Command::new(env!("CARGO_BIN_EXE_serialwrapd"))
+        .env_clear().env("HOME", root.path()).env("USERPROFILE", root.path())
+        .env("SERIALWRAP_TCP_PORT", "bad").args(args).output().unwrap();
+    let baseline = run(&["--help"]);
+    assert_eq!(baseline.status.code(), Some(1));
+    assert!(baseline.stdout.is_empty());
+    assert!(!baseline.stderr.is_empty());
+    for args in [vec!["--help", "--share-device", "COM5"], vec!["-h", "--share-device=COM5"],
+        vec!["--he", "--share-device", "COM5"], vec!["--help", "--", "--share-device"]] {
+        let got = run(&args);
+        assert_eq!(got.status.code(), baseline.status.code(), "argv={args:?}");
+        assert_eq!(got.stdout, baseline.stdout, "argv={args:?}");
+        assert_eq!(got.stderr, baseline.stderr, "argv={args:?}");
     }
 }

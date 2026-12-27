@@ -76,6 +76,31 @@ mod fake_cases {
         assert_eq!(stopped.try_recv(), Ok(()));
     }
     #[test]
+    fn all_open_attempts_stay_on_physical_com5_source_only_seen_then_empty_revokes_before_replacement() {
+        let reg = FakeRegistry::new(vec![], &[]);
+        let guard = ShareDevice::new("COM5", reg, vec![], vec![]).unwrap();
+        let (stop, stopped) = crossbeam_channel::bounded(1);
+        guard.stop_on_invalidation(stop);
+        let board = vec![("COM5".into(), DeviceInfo::new("COM5", "COM5"))];
+        let (inner, script) = FakeDeviceSource::new(board.clone());
+        let mut source = ShareSource { inner: Box::new(inner), guard: guard.clone() };
+        assert_eq!(source.scan().unwrap().len(), 1, "登錄尚未看到 A，只有來源看到 A");
+        script.set(vec![]);
+        assert!(source.scan().unwrap().is_empty());
+        let notified = stopped.try_recv();
+        // 同號 B 晚到；不能把它當成這一世代的第一塊板。
+        script.set(board);
+        let raw = FakeSerialBackend::new();
+        let replacement = raw.add_device("COM5");
+        let (_cancel, cancelled) = crossbeam_channel::bounded(0);
+        let serial = ShareSerial::new(raw, guard, FakeClock::new(), cancelled);
+        let opened = serial.open_exclusive(&DevicePath("COM5".into()), &cfg());
+        assert_eq!(replacement.open_attempts(), 0, "B 的底層開埠次數必須為零");
+        assert!(opened.is_err());
+        assert_eq!(notified, Ok(()), "空快照當下就必須通知停止");
+        assert!(source.scan().unwrap().is_empty(), "B 不得恢復已撤銷的世代");
+    }
+    #[test]
     fn all_open_attempts_stay_on_physical_com5_unknown_identity_never_adopts_replacement() {
         let reg = KnownRegistry::new();
         *reg.0.lock().unwrap() = None;
