@@ -408,7 +408,9 @@ mod fake {
         });
         let health = env.call("health.status", "{}");
         assert_eq!(health["wal"]["healthy"], false);
-        assert_eq!(health["wal"]["unhealthy_reason"], "write_failed");
+        // 啟動時就看出目錄不可寫，不必等第一筆記錄寫入失敗；因此登入探測一個位元組都不送。
+        assert_eq!(health["wal"]["unhealthy_reason"], "dir_unwritable");
+        assert_eq!(health["wal"]["wal_dir_writable"], false);
         assert!(snapshot(&env).is_empty());
         assert_eq!(env.call("command.submit", r#"{"selector":"COM0","cmd":"echo x"}"#)["error_code"], "SESSION_NOT_READY");
         assert!(snapshot(&env).is_empty());
@@ -431,8 +433,9 @@ mod fake {
         wait("agent 命令完成", || env.call("command.get", &format!("{{\"cmd_id\":{}}}", json(id)))["command"]["status"] == "done");
         let before = snapshot(&env);
         assert!(before.windows(b"echo issue269\n".len()).any(|w| w == b"echo issue269\n"));
-        env.wait_call("self-test 已完成失敗的 probe，而非忙碌回覆", "session.self_test", RELEASE,
-            |v| v["ok"] == true && v["probe_ok"] == false);
+        // probe 必須因 WAL 不健康在寫出前被拒；忙碌回覆不算，等到真正執行為止。
+        env.wait_call("self-test 的 probe 因 WAL 不健康被拒", "session.self_test", RELEASE, |v| v["ok"] == false
+            && v["message"].as_str().is_some_and(|m| m.starts_with("tx incomplete: not_submitted 0/") && m.ends_with("wal_unhealthy")));
         assert_eq!(snapshot(&env), before, "WAL fault 時自動 probe 零 TX");
         acl.restore();
         stop(&env, &mut d);
