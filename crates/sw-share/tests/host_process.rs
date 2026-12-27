@@ -315,12 +315,15 @@ impl Ended {
     }
     /// 執行 `share stop`；`die` 為在第幾個步驟之後立即結束行程，0 為不中斷。
     fn stop(&self, die: u32, args: &[&str]) -> (i32, Value) {
+        let done = self.stop_output(die, args);
+        (done.status.code().unwrap_or(-1), serde_json::from_slice(&done.stdout).unwrap_or_default())
+    }
+    fn stop_output(&self, die: u32, args: &[&str]) -> std::process::Output {
         let site = json!({"base":self.base(),"bin":self.at("bin"),"config":self.at("config.yaml"),"ports":self.at("ports.json"),
             "digest":"","public":self.at("public"),"die_after":die});
         fs::write(self.at("site.json"), site.to_string()).unwrap();
-        let done = Command::new(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share"))).args(["share", "stop"]).args(args)
-            .env("SERIALWRAP_TEST_SHARE_SITE", self.at("site.json")).stdin(Stdio::null()).output().unwrap();
-        (done.status.code().unwrap_or(-1), serde_json::from_slice(&done.stdout).unwrap_or_default())
+        Command::new(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share"))).args(["share", "stop"]).args(args)
+            .env("SERIALWRAP_TEST_SHARE_SITE", self.at("site.json")).stdin(Stdio::null()).output().unwrap()
     }
     /// 來源仍完整：兩個 WAL 檔都在。刪除只會整檔移除，不會改寫內容。
     fn source(&self) -> bool {
@@ -350,6 +353,28 @@ fn stop_log_disposition_is_retryable_when_the_record_points_inside_the_share() {
     assert_eq!((code, &answer["log"]), (0, &json!(out)), "{answer}");
     assert!(ended.saved("comb.log"), "命令返回後，回報的檔案必須存在且內容完整");
     assert!(ended.clean());
+}
+/// 已有確認過的匯出檔時不會再存一份；沒說出來，使用者會到新指定的位置找檔案。
+#[test]
+fn stop_says_where_the_log_already_is_when_another_place_is_requested() {
+    let note = "沒有另存到";
+    for (asked, said) in [("b.log", true), ("sub/../a.log", false)] {
+        let ended = Ended::new();
+        fs::create_dir(ended.at("sub")).unwrap();
+        let (kept, asked) = (ended.at("a.log"), ended.at(asked));
+        fs::write(&kept, RX).unwrap();
+        let sha256: String = Sha256::digest(RX).iter().map(|b| format!("{b:02x}")).collect();
+        let journal = json!({"generation":"a".repeat(32),"com":"COM5","exported":kept,"sha256":sha256});
+        fs::write(ended.base().join("journal.json"), journal.to_string()).unwrap();
+        let done = ended.stop_output(0, &["--keep-log", asked.to_str().unwrap()]);
+        let (answer, text) = (String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap());
+        assert_eq!(done.status.code(), Some(0), "{answer} {text}");
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["log"], json!(kept));
+        assert!(ended.saved("a.log") && !ended.at("b.log").exists() && ended.clean());
+        assert_eq!(text.contains(note), said, "{text}");
+        assert!(!said || (text.contains(kept.to_str().unwrap()) && text.contains(asked.to_str().unwrap())), "{text}");
+    }
 }
 /// 在每一個步驟之後中止，再以每一種選項重試。步驟數由程式自己決定，之後新增步驟也會自動納入。
 #[test]
@@ -508,6 +533,21 @@ fn stop_after_a_crash_ends_only_processes_proven_to_belong_to_the_share() {
     drop(other);
     assert_eq!(ended.stop(0, &["--discard-log"]).0, 0);
     assert!(ended.clean());
+}
+/// 重開機後同一個 pid 可能屬於系統服務，目前使用者無權查看；原本的行程不可能還在，補清不得一直被擋住。
+#[test]
+fn stop_after_a_reboot_is_not_blocked_by_a_system_process_reusing_the_pid() {
+    let pid = if cfg!(windows) { 4 } else { 1 };
+    let row = child(&ProcessMark { pid, created: u64::MAX, image: "serialwrapd".into() });
+    for keep in [true, false] {
+        let ended = Ended::new();
+        ended.children(&row.repeat(2));
+        let out = ended.at("rx.log");
+        let args = if keep { vec!["--keep-log", out.to_str().unwrap()] } else { vec!["--discard-log"] };
+        let (code, answer) = ended.stop(0, &args);
+        assert_eq!(code, 0, "{answer}");
+        assert!(ended.clean() && ended.saved("rx.log") == keep);
+    }
 }
 #[test]
 fn stop_after_a_crash_keeps_everything_when_the_process_record_is_unreadable() {

@@ -248,8 +248,17 @@ mod tests {
     };
     use crate::share_host::on_stop_signal;
     use windows_sys::Win32::{
-        Foundation::WAIT_TIMEOUT,
-        System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT},
+        Foundation::{LUID, WAIT_TIMEOUT},
+        Security::{
+            AdjustTokenPrivileges,
+            Authorization::{SetSecurityInfo, SE_KERNEL_OBJECT},
+            InitializeAcl, LookupPrivilegeValueW, ACL, ACL_REVISION, DACL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+            SE_DEBUG_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+        },
+        System::{
+            Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT},
+            Threading::OpenProcessToken,
+        },
     };
     const ROLE: &str = "SW_TEST_SHARE_HOST_ROLE";
     fn role(name: &str) -> Command {
@@ -329,6 +338,40 @@ mod tests {
             CloseHandle(worker);
         }
         assert_eq!(alive, WAIT_TIMEOUT, "子程序不得直接收到中斷，否則會搶在撤權前釋放 COM");
+    }
+    /// 讓目前使用者也無權開啟這個子行程，如同它屬於另一個帳戶：設為空的 DACL（NULL DACL 反而是全開），
+    /// 並停用本測試行程可略過 DACL 的除錯權限；以系統管理員執行時才會持有。
+    fn lock_out(child: &std::process::Child) {
+        let mut acl = [0u64; 1];
+        let mut token: HANDLE = ptr::null_mut();
+        let mut debug = LUID::default();
+        // SAFETY: acl 對齊且恰為一個 ACL 標頭；child 的 handle 由標準程式庫持有，含 WRITE_DAC；token 只在此使用並關閉。
+        unsafe {
+            assert_ne!(InitializeAcl(acl.as_mut_ptr().cast(), std::mem::size_of::<ACL>() as u32, ACL_REVISION), 0);
+            assert_eq!(SetSecurityInfo(child.as_raw_handle(), SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+                ptr::null_mut(), ptr::null_mut(), acl.as_ptr().cast(), ptr::null()), 0);
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token), 0);
+            assert_ne!(LookupPrivilegeValueW(ptr::null(), SE_DEBUG_NAME, &mut debug), 0);
+            let off = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: debug, Attributes: 0 }] };
+            assert_ne!(AdjustTokenPrivileges(token, 0, &off, 0, ptr::null_mut(), ptr::null_mut()), 0);
+            CloseHandle(token);
+        }
+    }
+    #[test]
+    fn a_process_that_cannot_be_opened_is_judged_by_its_creation_time() {
+        let mut child = worker();
+        let mark = mark(&child).unwrap();
+        lock_out(&child);
+        assert!(open_process(mark.pid, PROCESS_QUERY_LIMITED_INFORMATION).is_err(), "前提：這個行程確實開不了");
+        let limit = Duration::from_secs(5);
+        let before = ProcessMark { created: mark.created - 1, ..mark.clone() };
+        let (reused, same) = (end(&before, limit), end(&mark, limit));
+        let alive = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(reused, Ending::Gone, "建立時間不同：原本的行程已經結束");
+        assert_eq!(same, Ending::Unproven, "同一個行程仍在執行而無法終止：不得當成已結束");
+        assert!(alive, "開不了的行程一律不終止");
     }
     #[test]
     fn owner_directory_is_inherited_by_new_files() {

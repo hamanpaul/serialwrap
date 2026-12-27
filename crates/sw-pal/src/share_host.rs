@@ -209,6 +209,13 @@ mod tests {
         assert!(child.try_wait().unwrap().is_some());
         assert_eq!(mark.end(limit), Ending::Gone);
     }
+    /// 重開機後 pid 可能由系統行程使用，目前使用者無權查看它；建立時間不同就足以證明原本的行程已經結束。
+    #[test]
+    fn a_pid_reused_by_a_system_process_counts_as_ended() {
+        let pid = if cfg!(windows) { 4 } else { 1 };
+        let mark = ProcessMark { pid, created: u64::MAX, image: "serialwrapd".into() };
+        assert_eq!(mark.end(Duration::from_secs(1)), Ending::Gone);
+    }
     #[test]
     fn identity_follows_the_directory_not_its_name() {
         let root = tempfile::tempdir().unwrap();
