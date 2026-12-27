@@ -56,24 +56,46 @@
 //! | 同上，命中之後、讀 RX 之前又來了一部分結果 | 其餘結果與 prompt 到齊 | 照常傳輸 |
 //! | 回顯之後的 prompt，沒有 sentinel（含不回顯、回顯被截短的目標） | — | 照舊立即回工具缺少 |
 //! | 回顯之後的 prompt 與 sentinel，讀 RX 之前又來了 log 蓋住 prompt | — | 照舊採用 sentinel |
+//!
+//! F3「ConsoleHub 不存在或已結束時 `session.console-attach`」。ConsoleHub 是轉送 console 與 UART 的執行緒；沒有它，交出去的
+//! PTY 沒有人讀寫（Python 沒有這個執行緒，attach 直接掛在 bridge 上，不會有這種狀態）。沿用 `SESSION_NOT_READY`＋`selector`
+//! （retryable：conditional），不新增錯誤碼：
+//!
+//! | ConsoleHub | 事件 | 預期 |
+//! |---|---|---|
+//! | 建立失敗（例如 fd 用盡），還是建不起來 | `console-attach` | `SESSION_NOT_READY`；不留 console 與 human lease，PTY 關閉 |
+//! | 同上，資源恢復 | 再下 `console-attach` | 不必重新開埠就重建；新 PTY 收得到 RX、打得進 UART、拿到 raw 操作權 |
+//! | 執行緒已結束 | `console-attach` | 同上兩列 |
+//! | 執行緒因未攔截的 panic 結束 | — | 它持有的 console 當場視為斷線，操作權與 lease 一併釋放 |
+//! | 重建之前綁到另一塊板 | 舊板的 reader 還有 RX | 不送進新板的 ConsoleHub |
+//! | TCP console，執行緒已結束 | `console-attach` | `SESSION_NOT_READY`；下次開埠時重建並換新端點 |
+//! | 沒有 ConsoleHub 期間 release，之後 attach | TCP client 連入 | 照常登記，不被當成 release 之前的連線 |
 
 #![cfg(feature = "test-fakes")]
 
 mod support;
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use support::fake_shell::{FakeShell, FixedIds, MemFiles, RxScript, ShellCaps};
 use support::file_transfer_session::{push_req, XferRig, XFER_WAIT};
 use support::*;
 use sw_core::file_transfer::{pull_file, push_file, templates, PullParams, PushParams};
+use sw_core::human_console::hub::HubCmd;
 use sw_core::mailbox::{ControlEvent, DetachReason};
 use sw_core::session_core::{Effect, SessionRequest};
 use sw_core::session_manager::SessionManager;
 use sw_core::state_store::{LoadedState, ReleasedRow, StateDelta};
+use sw_pal::console_mux::ConsoleMux;
+use sw_pal::console_pty::{ConsoleListener, ConsoleTransportFactory, PtyPair};
+use sw_pal::fakes::console::{FakeConsoleFactory, FakeConsoleRef, FakeIo};
 use sw_pal::fakes::serial::FakeDevice;
 use sw_pal::traits::DeviceInfo;
-use sw_pal::traits::{OpenError, PalError, PalErrorKind};
+use sw_pal::traits::{OpenError, PalError, PalErrorKind, PalResult};
+use sw_pal::ConsoleKind;
 use sw_proto::pyjson::{PyDict, PyValue};
 use sw_proto::pypath::PathFlavor;
 
@@ -1088,4 +1110,319 @@ fn f5_push_over_uart_survives_echo_paused_at_redirect() {
         .expect("傳輸不應中止");
     assert!(is_ok(&reply), "{reply:?}");
     assert_eq!(x.peer.file("/tmp/f5.bin").as_deref(), Some(&data[..]));
+}
+
+// ───────────────────────────── F3 ─────────────────────────────
+
+/// 可以切換成「建不起 ConsoleHub」的 console 工廠，並保留每個 PTY 的使用者端。
+struct HubConsole {
+    inner: FakeConsoleFactory,
+    no_hub: AtomicBool,
+    ptys: Mutex<Vec<FakeConsoleRef>>,
+}
+
+impl HubConsole {
+    fn new(kind: ConsoleKind, no_hub: bool) -> Arc<HubConsole> {
+        Arc::new(HubConsole {
+            inner: FakeConsoleFactory::new(kind),
+            no_hub: AtomicBool::new(no_hub),
+            ptys: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn allow_hub(&self, allow: bool) {
+        self.no_hub.store(!allow, Ordering::SeqCst);
+    }
+
+    fn last_pty(&self) -> FakeConsoleRef {
+        self.ptys
+            .lock()
+            .unwrap()
+            .last()
+            .expect("已建立 PTY")
+            .clone()
+    }
+}
+
+impl ConsoleTransportFactory for HubConsole {
+    fn kind(&self) -> ConsoleKind {
+        self.inner.kind()
+    }
+    fn create_pty(&self) -> PalResult<PtyPair> {
+        let io = FakeIo::unbounded();
+        self.ptys.lock().unwrap().push(io.reference());
+        Ok(self.inner.pty_pair_from(io))
+    }
+    fn bind_tcp_console(&self) -> PalResult<Box<dyn ConsoleListener>> {
+        self.inner.bind_tcp_console()
+    }
+    fn held_slave_paths(&self) -> Option<HashSet<String>> {
+        self.inner.held_slave_paths()
+    }
+    fn new_mux(&self) -> PalResult<Box<dyn ConsoleMux>> {
+        if self.no_hub.load(Ordering::SeqCst) {
+            return Err(PalError::io(24, "[Errno 24] Too many open files"));
+        }
+        self.inner.new_mux()
+    }
+    fn slave_path_exists(&self, path: &str) -> bool {
+        self.inner.slave_path_exists(path)
+    }
+}
+
+/// COM0 READY；`console` 決定 ConsoleHub 能不能建立。
+fn hub_rig(console: &Arc<HubConsole>) -> ManagerRig {
+    let m = ManagerRig::with_console(
+        &manager_yaml(&[SHELL]),
+        LoadedState::default(),
+        Some((A, A_REAL)),
+        console.clone(),
+    );
+    persistent_shell(&m.dev);
+    let m = m.ready();
+    m.settle("READY 之後");
+    m
+}
+
+fn attach(m: &ManagerRig) -> PyDict {
+    m.mgr
+        .console_attach(COM, None, RPC)
+        .expect("console_attach 應回覆")
+}
+
+/// 讓目前的 ConsoleHub 執行緒結束；`panic` 為未攔截的 panic，否則為正常結束。
+fn end_hub(m: &ManagerRig, panic: bool) {
+    let hub = m
+        .mgr
+        .console_hub_for_test(COM)
+        .expect("前置：有 ConsoleHub");
+    if panic {
+        let cmd = HubCmd::TestRun(Box::new(|| panic!("測試注入：ConsoleHub 未攔截的 panic")));
+        assert!(hub.cmd.try_send(cmd).is_ok());
+        hub.waker.wake();
+    } else {
+        hub.shutdown();
+    }
+    assert_eq!(
+        hub.closed.recv_timeout(RPC),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+        "前置：ConsoleHub 執行緒結束"
+    );
+}
+
+/// 拒絕的回應：沿用 `SESSION_NOT_READY`，不留下 console 與 human lease，也不留下沒人讀寫的 PTY。
+fn assert_attach_refused(m: &ManagerRig, console: &HubConsole, consoles_before: i64, what: &str) {
+    let reply = attach(m);
+    assert_eq!(
+        code(&reply).as_deref(),
+        Some("SESSION_NOT_READY"),
+        "{what}：{reply:?}"
+    );
+    assert_eq!(
+        s_of(&reply, "selector").as_deref(),
+        Some(COM),
+        "{what}：{reply:?}"
+    );
+    assert_eq!(reply.get("vtty"), None, "{what}：{reply:?}");
+    m.settle("拒絕之後的清理");
+    assert!(console.last_pty().closed(), "{what}：PTY 應關閉");
+    let row = row(m);
+    assert_eq!(
+        row.get("console_count"),
+        Some(&PyValue::from(consoles_before)),
+        "{what}：{row:?}"
+    );
+    assert_eq!(
+        row.get("interactive_session_id"),
+        Some(&PyValue::Null),
+        "{what}：{row:?}"
+    );
+}
+
+/// COM0 目前公開的 session 欄位。
+fn row(m: &ManagerRig) -> PyDict {
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    let mut sessions = m.mgr.list_sessions().into_iter();
+    sessions
+        .find(|s| s_of(s, "session_id") == Some(sid.clone()))
+        .expect("COM0")
+}
+
+/// 成功的回應必須真的能用：拿到 raw 操作權，RX 送到新 PTY、輸入送到 UART，而且沒有重新開埠。
+fn assert_attach_usable(m: &ManagerRig, console: &HubConsole, what: &str) {
+    let opens = m.serial.open_attempts(A_REAL);
+    let reply = attach(m);
+    assert!(is_ok(&reply), "{what}：{reply:?}");
+    assert!(
+        matches!(reply.get("interactive_session_id"), Some(PyValue::Str(_))),
+        "{what}：應拿到 raw 操作權：{reply:?}"
+    );
+    let user = console.last_pty();
+    m.settle("console 交給 ConsoleHub");
+    assert!(!user.closed(), "{what}：PTY 應保持開啟");
+    let line = format!("rx-{what}\r\n");
+    m.dev.push_rx(line.as_bytes());
+    wait_until("RX 送到新的 PTY", || {
+        String::from_utf8_lossy(&user.written()).contains(&line)
+    });
+    let sent = m.dev.tx_len();
+    user.push_input(b"typed-by-human\r");
+    wait_until("輸入送到 UART", || {
+        m.dev
+            .tx_since(sent)
+            .windows(14)
+            .any(|w| w == b"typed-by-human")
+    });
+    assert_eq!(
+        m.serial.open_attempts(A_REAL),
+        opens,
+        "{what}：不必重新開埠"
+    );
+}
+
+#[test]
+fn f3_attach_without_hub_is_refused_then_rebuilds() {
+    let console = HubConsole::new(ConsoleKind::Pty, true);
+    let m = hub_rig(&console);
+    assert!(
+        m.mgr.console_hub_for_test(COM).is_none(),
+        "前置：沒有 ConsoleHub"
+    );
+    // 只有明示的 attach 會建立 PTY（沒有 hub 時不建哨兵）。
+    assert_attach_refused(&m, &console, 0, "建不起來");
+    assert_attach_refused(&m, &console, 0, "再試仍建不起來");
+    console.allow_hub(true);
+    assert_attach_usable(&m, &console, "資源恢復");
+}
+
+#[test]
+fn f3_attach_after_hub_ended_is_refused_or_rebuilt() {
+    let console = HubConsole::new(ConsoleKind::Pty, false);
+    let m = hub_rig(&console);
+    end_hub(&m, false);
+    console.allow_hub(false);
+    // 正常結束不通知 session：哨兵的登記（1 個）照舊留著。
+    assert_attach_refused(&m, &console, 1, "已結束又建不起來");
+    console.allow_hub(true);
+    assert_attach_usable(&m, &console, "已結束後重建");
+    // 重建的 hub 再結束一次：reader 仍拿著最早的入口，也要接得上。
+    assert_eq!(detach_all_users(&m), 1);
+    end_hub(&m, false);
+    assert_attach_usable(&m, &console, "第二次重建");
+}
+
+/// 卸下所有非哨兵的 console；回傳卸下的數量。
+fn detach_all_users(m: &ManagerRig) -> usize {
+    let list = m
+        .mgr
+        .console_request(COM, SessionRequest::ConsoleList, RPC)
+        .expect("console_list");
+    let Some(PyValue::List(rows)) = list.get("consoles") else {
+        panic!("缺 consoles：{list:?}");
+    };
+    let users: Vec<String> = rows
+        .iter()
+        .filter_map(|row| match row {
+            PyValue::Dict(row) if s_of(row, "label").as_deref() != Some("primary") => {
+                s_of(row, "client_id")
+            }
+            _ => None,
+        })
+        .collect();
+    for client_id in &users {
+        let req = SessionRequest::ConsoleDetach {
+            client_id: client_id.clone(),
+        };
+        assert!(is_ok(
+            &m.mgr
+                .console_request(COM, req, RPC)
+                .expect("console_detach")
+        ));
+    }
+    users.len()
+}
+
+#[test]
+fn f3_hub_panic_releases_its_consoles_and_attach_rebuilds() {
+    let console = HubConsole::new(ConsoleKind::Pty, false);
+    let m = hub_rig(&console);
+    assert_attach_usable(&m, &console, "panic 之前");
+    let old = console.last_pty();
+    end_hub(&m, true);
+    wait_until("持有的 console 視為斷線", || {
+        m.settle("斷線事件");
+        let row = row(&m);
+        row.get("console_count") == Some(&PyValue::from(0_i64))
+            && row.get("interactive_session_id") == Some(&PyValue::Null)
+    });
+    assert!(old.closed(), "舊 PTY 已關閉");
+    assert_attach_usable(&m, &console, "panic 之後");
+}
+
+#[test]
+fn f3_tcp_attach_with_ended_hub_is_refused_until_reopened() {
+    let console = HubConsole::new(ConsoleKind::TcpTelnet, false);
+    let m = hub_rig(&console);
+    let before = attach(&m);
+    let endpoint = s_of(&before, "endpoint").expect("前置：有端點");
+    end_hub(&m, false);
+    let reply = attach(&m);
+    assert_eq!(
+        code(&reply).as_deref(),
+        Some("SESSION_NOT_READY"),
+        "{reply:?}"
+    );
+    assert_eq!(s_of(&reply, "selector").as_deref(), Some(COM), "{reply:?}");
+
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    let clear = m
+        .mgr
+        .route(&sid, SessionRequest::Clear, RPC)
+        .expect("clear");
+    assert!(is_ok(&clear), "{clear:?}");
+    m.wait_state(COM, "READY");
+    m.settle("重新開埠");
+    let after = attach(&m);
+    assert!(is_ok(&after), "{after:?}");
+    assert_ne!(
+        s_of(&after, "endpoint"),
+        Some(endpoint),
+        "端點隨新的 ConsoleHub 更換"
+    );
+    assert_tcp_client_registers(&m, &console);
+}
+
+/// 沒有 hub 期間的 release 同樣讓 console 世代前進；之後重建的 hub 必須跟上，否則新連線會被當成 release 之前的連線。
+#[test]
+fn f3_hub_rebuilt_after_release_accepts_tcp_clients() {
+    let console = HubConsole::new(ConsoleKind::TcpTelnet, true);
+    let m = hub_rig(&console);
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    let release = SessionRequest::Release {
+        source: "tester".into(),
+        reason: PyValue::Null,
+    };
+    let release = m.mgr.route(&sid, release, RPC).expect("release");
+    assert!(is_ok(&release), "{release:?}");
+    m.wait_state(COM, "RELEASED");
+    console.allow_hub(true);
+    let attached = m
+        .mgr
+        .route(&sid, SessionRequest::DeviceAttach { force: false }, RPC)
+        .expect("device_attach");
+    assert!(is_ok(&attached), "{attached:?}");
+    m.wait_state(COM, "READY");
+    m.settle("重新開埠");
+    assert_tcp_client_registers(&m, &console);
+}
+
+fn assert_tcp_client_registers(m: &ManagerRig, console: &HubConsole) {
+    let user = console.inner.connect();
+    wait_until("TCP client 登記", || {
+        row(m).get("console_count") == Some(&PyValue::from(1_i64))
+    });
+    m.dev.push_rx(b"tcp-rx\r\n");
+    wait_until("RX 送到 TCP client", || {
+        user.written().windows(6).any(|w| w == b"tcp-rx")
+    });
 }
