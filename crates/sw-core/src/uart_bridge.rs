@@ -1215,6 +1215,9 @@ pub struct RxShared {
     /// 一次性觀察實際交給 Condvar 的等待長度；回呼只可傳送數值，不可回讀 RX。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_sleep_hook: Mutex<Option<Arc<dyn Fn(Mono, Duration) + Send + Sync>>>,
+    /// 每次命令等待返回時是否收到時鐘通知；用來分辨通知與真實逾時。
+    #[cfg(feature = "test-fakes")]
+    clock_wakes_for_test: Mutex<Vec<bool>>,
     /// 測試交錯：predicate 已依 snapshot 完成評估、等待器尚未重取 RX 鎖時暫停。
     #[cfg(feature = "test-fakes")]
     snapshot_wait_evaluated_hook: Mutex<Option<SnapshotWaitHook>>,
@@ -1637,6 +1640,8 @@ impl RxShared {
             snapshot_wait_enter_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_sleep_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            clock_wakes_for_test: Mutex::new(Vec::new()),
             #[cfg(feature = "test-fakes")]
             snapshot_wait_evaluated_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -5467,7 +5472,9 @@ impl RxShared {
         self.observe_snapshot_sleep_for_test(clock.mono_ns(), remaining);
         let _ = select.ready_timeout(remaining);
         let _ = events.0.try_recv();
-        let _ = events.1.try_recv();
+        let _clock_changed = events.1.try_recv().is_ok();
+        #[cfg(feature = "test-fakes")]
+        self.clock_wakes_for_test.lock().unwrap_or_else(|e| e.into_inner()).push(_clock_changed);
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -10528,6 +10535,8 @@ mod issue264_half_line_tests {
         if done.is_err() { rx.wake_all(); }
         waiter.join().unwrap();
         assert!(!done.expect("只靠時鐘通知必須在期限當下返回"));
+        // 剩 1 ns 時真實逾時也會立刻返回；兩次都必須確實收到時鐘通知，才算沒有漏訂閱。
+        assert_eq!(*rx.clock_wakes_for_test.lock().unwrap(), [true, true], "期限前與期限當下各有一次時鐘通知");
     }
 
     #[test]
