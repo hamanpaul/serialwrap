@@ -16,7 +16,7 @@ SCRIPTS = ROOT / "scripts" / "rust"
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-pytestmark = [pytest.mark.posix_only, pytest.mark.memory_only]
+pytestmark = pytest.mark.posix_only
 
 PROVIDER = ROOT / "tools" / "share" / "provider.json"
 SCHEMA = ROOT / "contracts" / "release_manifest.schema.json"
@@ -33,6 +33,7 @@ def _code(path: Path) -> str:
 
 
 @pytest.mark.parametrize("name", SHARE_NAMES)
+@pytest.mark.memory_only
 def test_share_binaries_may_only_contain_the_common_parity_hook(tmp_path: Path, name: str) -> None:
     checker = importlib.import_module("check_test_hook_markers")
     binary = tmp_path / name
@@ -43,6 +44,7 @@ def test_share_binaries_may_only_contain_the_common_parity_hook(tmp_path: Path, 
         assert checker.inspect_binary(binary) == [hook], "分享用執行檔不得帶著測試專用的位置或裝置設定出貨"
 
 
+@pytest.mark.memory_only
 def test_unknown_binaries_get_no_hook_exemption(tmp_path: Path) -> None:
     checker = importlib.import_module("check_test_hook_markers")
     binary = tmp_path / "serialwrap-other"
@@ -53,6 +55,7 @@ def test_unknown_binaries_get_no_hook_exemption(tmp_path: Path) -> None:
 # ---- 隧道程式：版本、來源與摘要只有一份 ----
 
 
+@pytest.mark.memory_only
 def test_provider_is_pinned_once_and_matches_the_helper() -> None:
     provider = json.loads(PROVIDER.read_text(encoding="utf-8"))
     assert set(provider) == {"name", "version", "file", "url", "sha256", "license"}
@@ -75,6 +78,7 @@ def _share_schema() -> dict:
     return schema["properties"]["components"]["properties"]["share"]
 
 
+@pytest.mark.memory_only
 def test_manifest_schema_describes_the_share_component() -> None:
     jsonschema = pytest.importorskip("jsonschema")
     schema = _share_schema()
@@ -92,6 +96,7 @@ def test_manifest_schema_describes_the_share_component() -> None:
         assert list(validator.iter_errors(bad)), bad
 
 
+@pytest.mark.memory_only
 def test_share_component_is_optional_for_older_manifests() -> None:
     schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     assert "share" not in schema["properties"]["components"]["required"], "0.5.2 以前的 manifest 仍須通過"
@@ -101,6 +106,7 @@ def test_share_component_is_optional_for_older_manifests() -> None:
 # ---- Linux 與 Windows 建包 ----
 
 
+@pytest.mark.memory_only
 def test_linux_release_bundle_carries_the_share_client() -> None:
     code = _code(SCRIPTS / "mkbundle.sh")
     # 獨立一次 cargo：與主執行檔同次建置會合併 feature，讓 CLI 帶上不需要的引擎。
@@ -119,6 +125,7 @@ def test_linux_release_bundle_carries_the_share_client() -> None:
     assert '"share"' in code and '"helper"' in code
 
 
+@pytest.mark.memory_only
 def test_windows_release_bundle_carries_the_share_host() -> None:
     code = _code(SCRIPTS / "mkbundle-windows.ps1")
     assert "$releaseBinaries = @('serialwrap.exe', 'serialwrapd.exe', 'serialwrap-share.exe')" in code
@@ -138,6 +145,7 @@ def _windows_version_dir(tmp_path: Path) -> Path:
     return version_dir
 
 
+@pytest.mark.memory_only
 def test_windows_manifest_records_helper_and_provider(tmp_path: Path) -> None:
     helper = importlib.import_module("mkbundle_windows")
     version_dir = _windows_version_dir(tmp_path)
@@ -152,6 +160,7 @@ def test_windows_manifest_records_helper_and_provider(tmp_path: Path) -> None:
         helper._share_manifest_record(version_dir, ROOT)
 
 
+@pytest.mark.memory_only
 def test_windows_validator_requires_a_matching_share_component(tmp_path: Path) -> None:
     helper = importlib.import_module("mkbundle_windows")
     version_dir = _windows_version_dir(tmp_path)
@@ -174,6 +183,7 @@ def test_windows_validator_requires_a_matching_share_component(tmp_path: Path) -
 # ---- 授權、體積與連結設定 ----
 
 
+@pytest.mark.memory_only
 def test_license_lists_cover_the_share_binaries() -> None:
     licenses = importlib.import_module("third_party_licenses")
     assert licenses.PLATFORMS["linux"][1]["sw-share"] == ("serialwrap-share-client", ())
@@ -187,6 +197,7 @@ def test_license_lists_cover_the_share_binaries() -> None:
             assert used_by == [name], "TLS／WebSocket 只能連入分享用執行檔"
 
 
+@pytest.mark.memory_only
 def test_share_size_is_listed_without_borrowing_the_main_limits(tmp_path: Path) -> None:
     gate = importlib.import_module("bench_v053.size_gate")
     config = gate.load_config()
@@ -206,6 +217,7 @@ def test_share_size_is_listed_without_borrowing_the_main_limits(tmp_path: Path) 
     assert any("serialwrap-share-client" in line and "沒有" in line for line in lines), lines
 
 
+@pytest.mark.memory_only
 def test_link_profile_covers_the_share_binaries() -> None:
     checker = importlib.import_module("check_link_profile")
     for name in ("serialwrap-share-client", "serialwrap-share.exe"):
@@ -213,6 +225,7 @@ def test_link_profile_covers_the_share_binaries() -> None:
         assert checker.ROLES[name] == "serialwrap"
 
 
+@pytest.mark.memory_only
 def test_windows_import_check_includes_the_share_host() -> None:
     assets = importlib.import_module("release_assets")
     plan = {"use_source_scripts": False, "has_symbols": True, "has_com0com": True, "version": "9.9.9"}
@@ -222,6 +235,7 @@ def test_windows_import_check_includes_the_share_host() -> None:
     assert not any("share" in item for item in legacy), "0.5.2 以前的 bundle 沒有這支執行檔"
 
 
+@pytest.mark.memory_only
 def test_smoke_runs_the_share_host_from_the_installed_cli() -> None:
     code = _code(SCRIPTS / "smoke-windows-bundle.ps1")
     # 安裝後的 bin\serialwrap.exe 必須找得到版本目錄內的 helper；只問用法與狀態，不開 COM、不需要隧道程式。
@@ -230,6 +244,7 @@ def test_smoke_runs_the_share_host_from_the_installed_cli() -> None:
     assert "share status" in code[installed:]
 
 
+@pytest.mark.process_rpc
 def test_scripts_stay_parseable_by_bash() -> None:
     done = subprocess.run(["bash", "-n", str(SCRIPTS / "mkbundle.sh")], capture_output=True, text=True, check=False)
     assert done.returncode == 0, done.stderr
