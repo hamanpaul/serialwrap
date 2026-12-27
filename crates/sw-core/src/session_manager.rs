@@ -3207,6 +3207,7 @@ impl Shared {
             hub,
             hub_input_epoch: input_epoch_pub,
             hub_generation: 0,
+            hub_waiting: None,
             bind_console_watches: Vec::new(),
             pumps: HashMap::new(),
             open_jobs: JobQueue::new("open", &self.clock, self.background_jobs.clone()),
@@ -6724,6 +6725,9 @@ struct ManagerExec {
     /// hub 建立失敗時仍保留 actor 的輸入屏障與登記世代，供下次 attach 重建。
     hub_input_epoch: Arc<AtomicU64>,
     hub_generation: u64,
+    /// ConsoleHub 建立失敗、等待重建時，reader 手上空入口的狀態；重建的 hub 由此接手。只在 `hub` 為 `None` 時有值，換綁到
+    /// 另一塊板時清掉，舊板的 RX 不會送進新板的 hub。
+    hub_waiting: Option<Arc<crate::human_console::hub::HubStatus>>,
     bind_console_watches: Vec<ConsoleBindWatch>,
     /// P6 Task 6（07 D-15(5)）：每個 epoch 一條 human TX pump。
     pumps: HashMap<u64, crate::human_console::human_tx::HumanTxPump>,
@@ -6822,8 +6826,10 @@ struct OpenCtx {
     fence: Arc<Fence>,
     data: crate::mailbox::DataSender,
     com: String,
-    /// P6 Task 9：該 session 的 ConsoleHub（reader tap、哨兵／TCP listener 交給 hub）。
+    /// P6 Task 9：該 session 的 ConsoleHub（哨兵／TCP listener 交給 hub）。
     hub: Option<Arc<crate::human_console::hub::HubHandle>>,
+    /// reader 送 RX 給 ConsoleHub 的入口；hub 建立失敗時為待接手的空入口（[`ManagerExec::reader_tap`]）。
+    hub_tap: Option<crate::human_console::hub::HubTap>,
     /// actor 的不可變身分（開埠登記、認領與停止均以此比對）。
     actor_id: crate::custody::ActorId,
 }
@@ -7597,7 +7603,7 @@ impl OpenCtx {
                 // console_count／vtty 由 core 的 human.consoles 計算）。
                 sentinel: None,
                 sentinel_keepalive: None,
-                hub: self.hub.as_ref().map(|h| h.tap()),
+                hub: self.hub_tap.as_ref().map(crate::human_console::hub::HubTap::share),
                 data: self.data.clone(),
                 control: control.clone(),
                 clock: self.shared.clock.clone(),
@@ -7924,18 +7930,47 @@ enum OpenJobKind {
 }
 
 impl ManagerExec {
+    /// 沒有可用的 ConsoleHub（先前建立失敗，或執行緒已結束）時建立一個；建不起來就維持沒有，下次開埠或 `console-attach`
+    /// 再試。目前的 bridge 不重開：它的 reader 仍拿著舊入口，RX 由新 hub 接手。
     fn ensure_console_hub(&mut self, tx: &ControlSender) {
-        if self.hub.is_some() { return; }
-        self.hub = crate::human_console::hub::spawn_hub_with_generation(
+        let waiting = match self.hub.take() {
+            Some(hub) if !hub.has_ended() => {
+                self.hub = Some(hub);
+                return;
+            }
+            Some(ended) => {
+                self.hub_generation = ended.close_generation();
+                // listener 隨舊 hub 關閉，舊端點不得沿用。
+                *lock(&self.io.console_binding) = None;
+                Some(ended.status.clone())
+            }
+            None => self.hub_waiting.take(),
+        };
+        match crate::human_console::hub::spawn_hub_with_generation(
             self.com(), self.shared.console.clone(), tx.clone(), self.data.clone(),
             self.shared.clock.clone(), self.hub_input_epoch.clone(), self.hub_generation,
-        ).map(Arc::new).map_err(|error| {
-            // 未提供 console 的 PAL 以 Unsupported 表示能力缺席，沿用初建時的靜默行為。
-            if error.kind != PalErrorKind::Unsupported {
-                self.shared.warn(format!("console hub 建立失敗：{error:?}；下次 attach 重試"));
+        ) {
+            Ok(hub) => {
+                if let Some(waiting) = waiting { waiting.succeed(hub.tap()); }
+                self.hub = Some(Arc::new(hub));
             }
-        }).ok();
+            // 未提供 console 的 PAL 以 Unsupported 表示能力缺席，沿用初建時的靜默行為。
+            Err(error) if error.kind == PalErrorKind::Unsupported => {}
+            Err(error) => {
+                self.shared.warn(format!("console hub 建立失敗：{error:?}；下次 attach 重試"));
+                self.hub_waiting = Some(waiting.unwrap_or_default());
+            }
+        }
         *lock(&self.io.hub) = self.hub.clone();
+    }
+
+    /// 新 bridge 的 reader 要用的 ConsoleHub 入口。
+    fn reader_tap(&self) -> Option<crate::human_console::hub::HubTap> {
+        use crate::human_console::hub::HubTap;
+        match (&self.hub, &self.hub_waiting) {
+            (Some(hub), _) => Some(hub.tap()),
+            (None, waiting) => waiting.clone().map(HubTap::vacant),
+        }
     }
 
     /// 把開埠工作交給本 session 的開埠工作者；結果以 `BridgeOpened` 回送（actor 已結束時交回收者排空）。
@@ -7949,6 +7984,7 @@ impl ManagerExec {
             data: self.data.clone(),
             com: self.com(),
             hub: self.hub.clone(),
+            hub_tap: self.reader_tap(),
             actor_id: self.actor_id,
         };
         let control = tx.clone();
@@ -8071,6 +8107,7 @@ impl ManagerExec {
             data: self.data.clone(),
             com: self.com(),
             hub: self.hub.clone(),
+            hub_tap: self.reader_tap(),
             actor_id: self.actor_id,
         };
         let control = tx.clone();
@@ -8463,9 +8500,13 @@ impl ManagerExec {
         client_lifetime: u64,
         label: String,
         response: Option<PyDict>,
+        tx: &ControlSender,
         feedback: &mut VecDeque<ControlEvent>,
     ) {
         let pending = lock(&self.io.pending_pty).remove(&token);
+        if pending.is_some() {
+            self.ensure_console_hub(tx);
+        }
         let adopted = match (self.hub.as_ref(), pending) {
             (Some(hub), Some(pending)) => {
                 let mut pending_state = lock(&pending.state);
@@ -8603,6 +8644,7 @@ impl EffectExecutor for ManagerExec {
                 client_lifetime,
                 label,
                 response,
+                tx,
                 feedback,
             ),
             Effect::PrepareHandoffWorker => self.prepare_handoff_worker(feedback),
@@ -8778,6 +8820,7 @@ impl EffectExecutor for ManagerExec {
                     } else {
                         // 沒有舊 hub（先前建立失敗）時 actor 照樣前進一代；不跟著前進，之後重建的 hub 送出的連線都會被當成過期。
                         self.hub_generation += 1;
+                        self.hub_waiting = None;
                     }
                     self.ensure_console_hub(tx);
                     *lock(&self.io.console_binding) = None;
@@ -9062,16 +9105,15 @@ impl EffectExecutor for ManagerExec {
             Effect::ConsoleStopSerial => {
                 if let Some(hub) = self.hub.as_ref() { hub.stop_serial(); }
             }
-            Effect::ConsoleCloseAll => {
-                if let Some(hub) = self.hub.as_ref() {
-                    hub.close_all();
-                }
-            }
-            Effect::ConsoleCloseAllExcept { keep } => {
-                if let Some(hub) = self.hub.as_ref() {
-                    hub.close_all_except(&keep);
-                }
-            }
+            // 沒有 hub 時 actor 照樣前進一代，重建的 hub 必須跟上（同 `PublishBinding`）。
+            Effect::ConsoleCloseAll => match self.hub.as_ref() {
+                Some(hub) => hub.close_all(),
+                None => self.hub_generation += 1,
+            },
+            Effect::ConsoleCloseAllExcept { keep } => match self.hub.as_ref() {
+                Some(hub) => hub.close_all_except(&keep),
+                None => self.hub_generation += 1,
+            },
             Effect::ConsoleInputBarrier { token } => match self.hub.as_ref() {
                 Some(hub) => hub.input_barrier(token),
                 // 沒有 hub 就沒有 console 輸入在途：直接在 data lane 尾端送回屏障。
@@ -11457,7 +11499,17 @@ impl SessionManager {
             }
             lock(&io.pending_pty).remove(&t);
         }
-        Ok(with_raw_selector(result?, selector))
+        let response = result?;
+        // session 可用，但 console 沒有人讀寫：PTY 沒有交給 ConsoleHub，或 TCP 沒有 ConsoleHub 可監聽。不得回成功；
+        // ConsoleHub 於下次 console-attach（PTY）或下次開埠（TCP）重建，呼叫端可以重試。
+        let unusable = match &pending_pty {
+            Some(pending) => matches!(lock(&pending.state).outcome, PendingPtyOutcome::Failed),
+            None => lock(&io.hub).as_ref().is_none_or(|hub| hub.has_ended()),
+        };
+        if unusable && response.get("ok") == Some(&PyValue::Bool(true)) {
+            return Ok(console_not_ready(selector));
+        }
+        Ok(with_raw_selector(response, selector))
     }
 
     /// `detach_console`／`list_consoles`：查無 session 一律 `SESSION_NOT_READY{selector}`（Python `get_session` 為 None）。
