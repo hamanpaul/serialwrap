@@ -23,6 +23,25 @@ mod fake_cases {
     fn cfg() -> SerialConfig { SerialConfig::from_uart_profile(115200, 8, "N", 1, "none", false) }
     fn guard() -> Arc<ShareDevice> { ShareDevice::new("COM5", FakeRegistry::new(vec![("usb", "COM5")], &[]), vec![], vec![]).unwrap() }
 
+    /// 固定的假 PnP 快照；變更 instance 可模擬同號換板或查詢恢復。
+    struct KnownRegistry(Mutex<Option<String>>);
+    impl KnownRegistry { fn new() -> Arc<Self> { Arc::new(Self(Mutex::new(Some("BOARD_A".into())))) } }
+    impl RegistryView for KnownRegistry {
+        fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
+            Ok(if key == SERIALCOMM_KEY { vec![("usb".into(), "COM5".into())] } else { vec![] })
+        }
+        fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
+            Ok(if key.ends_with("\\Enum\\USB") { vec!["VID_10C4&PID_EA60".into()] }
+                else if key.ends_with("\\USB\\VID_10C4&PID_EA60") { self.0.lock().unwrap().iter().cloned().collect() }
+                else { vec![] })
+        }
+        fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>> {
+            Ok((key.contains("VID_10C4&PID_EA60") && key.ends_with("\\Device Parameters") && name == "PortName").then(|| "COM5".into()))
+        }
+        fn present_instances(&self) -> PalResult<Vec<String>> {
+            Ok(self.0.lock().unwrap().iter().map(|id| format!("USB\\VID_10C4&PID_EA60\\{id}")).collect())
+        }
+    }
     #[test]
     fn excluded_target_fails_before_open() {
         for (ports, bt, excluded) in [
@@ -55,6 +74,14 @@ mod fake_cases {
         assert!(ShareSource { inner: Box::new(source), guard: guard.clone() }.scan().unwrap().is_empty());
         assert!(guard.check().is_err(), "來源已觀察到拔除，登錄舊快照不得恢復世代");
         assert_eq!(stopped.try_recv(), Ok(()));
+    }
+    #[test]
+    fn all_open_attempts_stay_on_physical_com5_unknown_identity_never_adopts_replacement() {
+        let reg = KnownRegistry::new();
+        *reg.0.lock().unwrap() = None;
+        let guard = ShareDevice::new("COM5", reg.clone(), vec![], vec![]).unwrap();
+        *reg.0.lock().unwrap() = Some("BOARD_B".into());
+        assert!(guard.check().is_err(), "已見過但未知的板不能把後來的身分當成首次識別");
     }
     #[test]
     fn all_open_attempts_stay_on_physical_com5_unknown_identity_cannot_reopen() {
@@ -137,7 +164,7 @@ mod fake_cases {
         raw.add_device("COM5");
         let busy = Arc::new(Busy { times: Mutex::new(Vec::new()), clock: clock.clone(), raw });
         let (cancel, stopped) = crossbeam_channel::bounded(0);
-        let serial = ShareSerial::new(busy.clone(), guard(), clock, stopped);
+        let serial = ShareSerial::new(busy.clone(), ShareDevice::new("COM5", KnownRegistry::new(), vec![], vec![]).unwrap(), clock, stopped);
         assert!(serial.open_exclusive(&DevicePath("COM5".into()), &cfg()).is_ok());
         let times = busy.times.lock().unwrap();
         let delays = times.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();

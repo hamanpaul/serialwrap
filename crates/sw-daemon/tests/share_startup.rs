@@ -68,6 +68,25 @@ mod isolated {
             .signals(Arc::new(Stop)).handlers(Arc::new(FakeHandlerSpawner::default()))
             .procs(Arc::new(FakeProcScan::default())).build()
     }
+    /// 固定的假 PnP 快照；變更 instance 可模擬同號換板或查詢恢復。
+    struct KnownRegistry(Mutex<Option<String>>);
+    impl KnownRegistry { fn new() -> Arc<Self> { Arc::new(Self(Mutex::new(Some("BOARD_A".into())))) } }
+    impl RegistryView for KnownRegistry {
+        fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
+            Ok(if key == SERIALCOMM_KEY { vec![("usb".into(), "COM5".into())] } else { vec![] })
+        }
+        fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
+            Ok(if key.ends_with("\\Enum\\USB") { vec!["VID_10C4&PID_EA60".into()] }
+                else if key.ends_with("\\USB\\VID_10C4&PID_EA60") { self.0.lock().unwrap().iter().cloned().collect() }
+                else { vec![] })
+        }
+        fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>> {
+            Ok((key.contains("VID_10C4&PID_EA60") && key.ends_with("\\Device Parameters") && name == "PortName").then(|| "COM5".into()))
+        }
+        fn present_instances(&self) -> PalResult<Vec<String>> {
+            Ok(self.0.lock().unwrap().iter().map(|id| format!("USB\\VID_10C4&PID_EA60\\{id}")).collect())
+        }
+    }
     #[test]
     fn excluded_target_fails_before_open_and_initial_scan() {
         for cfg in [
@@ -106,6 +125,53 @@ mod isolated {
         BufReader::new(conn).read_line(&mut line).unwrap();
         pyjson::loads(&line).unwrap()
     }
+    struct HeldSerial { attempts: std::sync::atomic::AtomicUsize }
+    impl SerialBackend for HeldSerial {
+        fn open_exclusive(&self, _: &DevicePath, _: &SerialConfig) -> Result<Box<dyn SerialHandle>, OpenError> {
+            self.attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(OpenError::Held(HolderReport { pids: vec![], holder_unknown: true, status: HolderScanStatus::Unsupported }))
+        }
+    }
+    #[test]
+    fn busy_then_free_release_cancels_without_another_open() {
+        use std::sync::atomic::Ordering;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("profiles")).unwrap();
+        std::fs::write(root.path().join("profiles/target.yaml"), "profiles:\n  p:\n    platform: passthrough\ntargets:\n  - {com: COM5, profile: p, device_by_id: COM5}\n").unwrap();
+        let mut p = base(root.path());
+        p.registry = KnownRegistry::new();
+        let held = Arc::new(HeldSerial { attempts: std::sync::atomic::AtomicUsize::new(0) });
+        p.serial = held.clone();
+        p.devices = Box::new(|_| Box::new(FakeDeviceSource::new(vec![("COM5".into(), DeviceInfo::new("COM5", "COM5"))]).0));
+        let (mut read, pipe) = sw_pal::share_pipe::test_pipe().unwrap();
+        let argv = args(root.path(), pipe);
+        let daemon = std::thread::spawn(move || run_with_hooks(argv, p, DaemonHooks::default()));
+        let mut report = String::new(); read.read_to_string(&mut report).unwrap();
+        let value = pyjson::loads(&report).unwrap();
+        let endpoint = value["endpoint"].as_str().unwrap();
+        let checked = std::panic::catch_unwind(|| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while held.attempts.load(Ordering::SeqCst) == 0 {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let before = held.attempts.load(Ordering::SeqCst);
+            let response = call(endpoint, "device.release", r#"{"selector":"COM5"}"#);
+            assert_eq!(response["ok"], true, "release 必須結束已取消的開埠：{response:?}");
+            std::thread::sleep(Duration::from_millis(250));
+            assert_eq!(held.attempts.load(Ordering::SeqCst), before, "取消後不可再嘗試底層 open");
+        });
+        let _ = call(endpoint, "daemon.stop", "{}");
+        assert_eq!(daemon.join().unwrap(), 0);
+        if let Err(panic) = checked { std::panic::resume_unwind(panic); }
+    }
+    struct RecordingSerial { raw: Arc<FakeSerialBackend>, attempts: Mutex<Vec<String>> }
+    impl SerialBackend for RecordingSerial {
+        fn open_exclusive(&self, dev: &DevicePath, cfg: &SerialConfig) -> Result<Box<dyn SerialHandle>, OpenError> {
+            self.attempts.lock().unwrap().push(dev.0.clone());
+            self.raw.open_exclusive(dev, cfg)
+        }
+    }
     #[test]
     fn all_open_attempts_stay_on_physical_com5_rpc_and_private_endpoint() {
         let root = tempfile::tempdir().unwrap();
@@ -116,32 +182,61 @@ mod isolated {
         let five = raw.add_device(r"\\.\COM5");
         let six = raw.add_device(r"\\.\COM6");
         let seven = raw.add_device(r"\\.\COM7");
-        p.serial = raw;
+        let recording = Arc::new(RecordingSerial { raw, attempts: Mutex::new(Vec::new()) });
+        p.serial = recording.clone();
         p.devices = Box::new(|_| {
             let devices = ["COM5", "COM6", "COM7"].map(|n| (n.to_string(), DeviceInfo::new(n, format!(r"\\.\{n}")))).to_vec();
             Box::new(FakeDeviceSource::new(devices).0)
         });
         let (mut read, pipe) = sw_pal::share_pipe::test_pipe().unwrap();
         let argv = args(root.path(), pipe);
-        let daemon = std::thread::spawn(move || run_with_hooks(argv, p, DaemonHooks::default()));
+        let (manager_tx, manager_rx) = std::sync::mpsc::channel();
+        let daemon = std::thread::spawn(move || run_with_hooks(argv, p, DaemonHooks {
+            on_manager: Some(Box::new(move |manager| { manager_tx.send(manager).unwrap(); })), ..Default::default()
+        }));
         let mut report = String::new();
         read.read_to_string(&mut report).unwrap();
         let value = pyjson::loads(&report).unwrap();
         assert_eq!(value["generation"], "0123456789abcdef0123456789abcdef");
         let endpoint = value["endpoint"].as_str().unwrap().to_string();
-        let checked = std::panic::catch_unwind(|| {
+        let manager = manager_rx.recv().unwrap();
+        // 模擬掃描表殘留或後續 RPC 路徑帶入外埠：此處故意繞過 ShareSource，獨立驗真正的 open 守衛。
+        let snapshot = ["COM5", "COM8"].map(|n| (n.to_string(), DeviceInfo::new(n, format!(r"\\.\{n}"))));
+        let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             assert!(endpoint.starts_with("tcp://127.0.0.1:"));
             assert!(!endpoint.ends_with(":0"));
             assert!(std::net::TcpListener::bind(endpoint.strip_prefix("tcp://").unwrap()).is_err());
             assert_eq!(call(&endpoint, "health.ping", "{}")["ok"], true);
-            for method in ["session.bind", "session.attach", "device.attach", "session.recover"] {
-                let _ = call(&endpoint, method, r#"{"selector":"COM5","device_by_id":"COM6","force":true}"#);
+            let bound = call(&endpoint, "session.bind", r#"{"selector":"COM5","device_by_id":"COM8"}"#);
+            assert_eq!(bound["ok"], true, "改綁確實進入手動開埠路徑：{bound:?}");
+            for method in ["session.attach", "session.recover"] {
+                manager.update_devices(&snapshot);
+                let response = call(&endpoint, method, r#"{"selector":"COM5","force":true}"#);
+                assert_eq!(response["ok"], true, "既有非同步 attach／recover 回覆：{method} {response:?}");
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    let state = call(&endpoint, "session.get_state", r#"{"selector":"COM5"}"#);
+                    if state["session"]["state"] == "DETACHED" {
+                        assert_eq!(state["session"]["last_error"], "ATTACH_FAILED:OSError", "已抵達開埠，不能只回 DEVICE_NOT_FOUND：{state:?}");
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "等待拒絕：{state:?}");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
+            let released = call(&endpoint, "device.release", r#"{"selector":"COM5"}"#);
+            assert_eq!(released["ok"], true, "{released:?}");
+            manager.update_devices(&snapshot);
+            let response = call(&endpoint, "device.attach", r#"{"selector":"COM5","force":true}"#);
+            assert_eq!(response["ok"], true, "既有非同步 device.attach 回覆：{response:?}");
+            assert_eq!(response["session"]["last_error"], "ATTACH_FAILED:OSError", "{response:?}");
+            assert!(recording.attempts.lock().unwrap().iter().all(|p| sw_pal::share_device::ShareDevice::new(
+                "COM5", FakeRegistry::new(vec![("usb", "COM5")], &[]), vec![], vec![]).unwrap().matches(p)));
             assert!(five.open_attempts() > 0, "合法目標確實到達底層 backend");
             assert_eq!(six.open_attempts(), 0);
             assert_eq!(seven.open_attempts(), 0);
             assert!(!root.path().join("config/config.yaml").exists(), "分享端點不能寫回一般 config");
-        });
+        }));
         let _ = call(&endpoint, "daemon.stop", "{}");
         assert_eq!(daemon.join().unwrap(), 0);
         if let Err(panic) = checked { std::panic::resume_unwind(panic); }
