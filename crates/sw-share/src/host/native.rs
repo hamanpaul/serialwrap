@@ -3,7 +3,7 @@
 //! 連線碼只經 [`Terminal::invite`] 交給使用者；不寫檔、不進 argv、環境變數、狀態查詢或錯誤訊息。
 use super::{
     options::{parse, Command, LogChoice, Start, USAGE},
-    record::{Home, Journal, HOW},
+    record::{step, Children, Home, Journal, HOW},
     run,
     target::{self, Exclusions},
     DaemonChild, DaemonState, Daemons, Device, End, Failure, Invitation, Parts, Plan, ProbeState, ProviderChild,
@@ -84,6 +84,14 @@ fn reaped(child: &Mutex<Child>, limit: Duration) -> bool {
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+/// 記下剛啟動的子程序；記不下來就結束它，不留下日後無法證明身分的行程。
+fn recorded(children: &Children, role: &str, child: &mut Child) -> io::Result<()> {
+    step();
+    children.add(role, child).inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })
 }
 fn killed(child: &Mutex<Child>) -> bool {
     let _ = held(child).kill();
@@ -257,6 +265,7 @@ struct NativeDaemons {
     com: String,
     registry: Arc<dyn RegistryView + Sync>,
     first: Option<UsbIdentity>,
+    children: Children,
     stuck: Stuck,
 }
 impl Daemons for NativeDaemons {
@@ -270,6 +279,7 @@ impl Daemons for NativeDaemons {
             .current_dir(&self.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
         share_host::isolate(&mut command);
         let mut child = command.spawn().map_err(failed)?;
+        recorded(&self.children, "serialwrapd", &mut child).map_err(failed)?;
         // 立即放掉本行程的寫端：後續啟動的子程序不會繼承，daemon 退出時讀端也能看到 EOF。
         let reader = pipe.into_reader();
         let errors = child.stderr.take();
@@ -366,6 +376,7 @@ struct NativeProviders {
     digest: String,
     /// 核對後保持開啟；Windows 上其他程序在分享期間不能改寫或替換這個檔案。
     pinned: Option<File>,
+    children: Children,
     stuck: Stuck,
 }
 impl Providers for NativeProviders {
@@ -398,6 +409,7 @@ impl Providers for NativeProviders {
         }
         share_host::isolate(&mut command);
         let mut child = command.spawn().map_err(failed)?;
+        recorded(&self.children, "cloudflared", &mut child).map_err(failed)?;
         let seen = Arc::new(Mutex::new(Tunnel::default()));
         let (errors, lines) = (child.stderr.take(), seen.clone());
         thread::spawn(move || {
@@ -704,8 +716,8 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         let first = read_usb_identities(&*site.registry).remove(&com);
         let stop_command = format!("& '{}' share stop", site.program("serialwrap").display().to_string().replace('\'', "''"));
         let parts = Parts {
-            daemons: Box::new(NativeDaemons { program: site.program("serialwrapd"), root, com: com.clone(), registry: site.registry.clone(), first, stuck: stuck.clone() }),
-            providers: Box::new(NativeProviders { program: site.program("cloudflared"), dir, digest: site.digest.clone(), pinned: None, stuck: stuck.clone() }),
+            daemons: Box::new(NativeDaemons { program: site.program("serialwrapd"), root, com: com.clone(), registry: site.registry.clone(), first, children: home.children(&journal), stuck: stuck.clone() }),
+            providers: Box::new(NativeProviders { program: site.program("cloudflared"), dir, digest: site.digest.clone(), pinned: None, children: home.children(&journal), stuck: stuck.clone() }),
             public: Box::new(Dial { fake: site.fake.clone(), reply: None }),
             timer: Arc::new(WallTimer { begun: Instant::now(), stop: stop.clone() }),
             screen: Box::new(Terminal { json: options.json, stop_command, invited: invited.clone(), stop: stop.clone() }),

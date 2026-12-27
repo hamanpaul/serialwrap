@@ -12,7 +12,10 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
 };
-use sw_pal::{share_device::canonical_com, share_host::owner_dir};
+use sw_pal::{
+    share_device::canonical_com,
+    share_host::{owner_dir, Ending, ProcessMark},
+};
 
 pub const HOW: &str = "執行 serialwrap share stop --keep-log <檔案> 保留，或 serialwrap share stop --discard-log 丟棄";
 const WAL: &str = "raw.wal.ndjson";
@@ -44,6 +47,46 @@ pub struct Journal {
 }
 pub struct Home(PathBuf);
 
+/// 本次分享啟動過的子程序；supervisor 被終止後，補清以此確認它們都已結束。
+#[derive(Clone)]
+pub struct Children(PathBuf);
+impl Children {
+    /// 啟動後立即記下。失敗時呼叫端必須結束該行程，不留下無法證明身分的子程序。
+    pub fn add(&self, role: &str, child: &std::process::Child) -> io::Result<()> {
+        let mark = ProcessMark::of(child)?;
+        let row = json!({"role":role,"pid":mark.pid,"created":mark.created,"image":mark.image});
+        let mut file = fs::OpenOptions::new().append(true).create(true).open(&self.0)?;
+        file.write_all(format!("{row}\n").as_bytes())?;
+        step();
+        Ok(())
+    }
+    /// 確認每一個都已結束；仍在執行的只有證明是同一個行程才終止。全部讀懂之後才開始動手。
+    fn settle(&self) -> Result<(), Failure> {
+        let unreadable = || pending(format!("無法辨識子程序記錄 {}，沒有終止任何行程，也沒有刪除任何檔案", self.0.display()));
+        let text = match fs::read_to_string(&self.0) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(unreadable()),
+        };
+        let mut children = Vec::new();
+        // 沒有換行結尾的最後一列是寫到一半就被終止；那個子程序與 supervisor 同生共死，不需要另外處理。
+        for line in text.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')) {
+            let row: Value = serde_json::from_str(line).map_err(|_| unreadable())?;
+            let pid = row["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 0);
+            let (Some(role), Some(pid), Some(created), Some(image)) = (row["role"].as_str(), pid, row["created"].as_u64(), row["image"].as_str())
+            else { return Err(unreadable()) };
+            children.push((role.to_string(), ProcessMark { pid, created, image: image.into() }));
+        }
+        // 先看完全部：有任何一個無法確認就不刪除檔案，但已確認的仍要結束，COM 才會釋放。
+        let unproven: Vec<String> = children.iter().filter(|(_, mark)| mark.end(std::time::Duration::from_secs(10)) == Ending::Unproven)
+            .map(|(role, mark)| format!("{role}（pid {}，{}）", mark.pid, mark.image)).collect();
+        if unproven.is_empty() {
+            return Ok(());
+        }
+        Err(pending(format!("無法確認 {} 是否為這場分享留下的行程，沒有終止它，也沒有刪除任何檔案；請先自行確認並結束它，再執行一次 serialwrap share stop", unproven.join("、"))))
+    }
+}
+
 fn pending(message: impl Into<String>) -> Failure {
     Failure::new(CLEANUP_PENDING, message)
 }
@@ -67,6 +110,9 @@ impl Home {
     /// 本次世代專用目錄；停止時整個移除。
     pub fn work(&self, journal: &Journal) -> PathBuf {
         self.0.join(&journal.generation)
+    }
+    pub fn children(&self, journal: &Journal) -> Children {
+        Children(self.work(journal).join("processes.ndjson"))
     }
     /// 匯出位置是否在分享工作目錄內；那裡的檔案會隨清理刪除，或被 [`Self::save`] 改寫。
     /// 比對實際目錄與檔案系統識別，因此連結、`..`、短檔名與網路路徑別名都不能繞過；無法解析時回錯誤，呼叫端不得匯出。
@@ -148,7 +194,15 @@ impl Home {
     }
     /// 依選擇處置本次 RX 紀錄並移除工作目錄；失敗時保留來源與記錄，可再執行一次。
     pub fn finish(&self, choice: &LogChoice) -> Result<Value, Failure> {
-        let Some(mut journal) = self.journal()? else { return Ok(json!({"ok":true})) };
+        let Some(mut journal) = self.journal()? else {
+            // 第一次寫入記錄就被終止時只留下草稿；當時還沒有建立任何其他資源。
+            return match fs::remove_file(self.draft()) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(pending(format!("{} 無法刪除", self.draft().display()))),
+                _ => Ok(json!({"ok":true})),
+            };
+        };
+        // 子程序確定結束之後，紀錄才不會再變動，也才能刪除它們用過的檔案。
+        self.children(&journal).settle()?;
         let work = self.work(&journal);
         let wal = work.join("daemon").join("wal");
         let mut skipped = 0;

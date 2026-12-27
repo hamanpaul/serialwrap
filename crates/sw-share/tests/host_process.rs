@@ -523,6 +523,51 @@ fn stop_after_a_crash_keeps_everything_when_the_process_record_is_unreadable() {
     assert_eq!(ended.stop(0, &["--discard-log"]).0, 0);
     assert!(ended.clean());
 }
+/// 讓檔案刪不掉，直到回傳值被釋放：Windows 由另一個 handle 占住；Linux 沒有這種鎖，以不可寫的目錄代替。
+#[cfg(all(test, windows))]
+fn occupy(path: &Path) -> Option<fs::File> {
+    Some(sw_pal::share_host::open_pinned(path).unwrap())
+}
+#[cfg(all(test, unix))]
+fn occupy(path: &Path) -> Option<Writable> {
+    let dir = path.parent().unwrap().to_path_buf();
+    let mut mode = fs::metadata(&dir).unwrap().permissions();
+    let before = mode.clone();
+    mode.set_readonly(true);
+    fs::set_permissions(&dir, mode).unwrap();
+    let held = Writable(dir.clone(), before);
+    // root 不受目錄權限限制，無法模擬。
+    fs::File::create(dir.join("probe")).is_err().then_some(held)
+}
+#[cfg(all(test, unix))]
+struct Writable(PathBuf, fs::Permissions);
+#[cfg(all(test, unix))]
+impl Drop for Writable {
+    fn drop(&mut self) {
+        fs::set_permissions(&self.0, self.1.clone()).unwrap();
+        let _ = fs::remove_file(self.0.join("probe"));
+    }
+}
+#[test]
+fn stop_after_a_crash_resumes_once_an_occupied_file_is_released() {
+    for (name, keep) in [("wal/raw.wal.ndjson", true), ("wal/raw.wal.ndjson", false), ("config/config.yaml", true), ("config/config.yaml", false)] {
+        let ended = Ended::new();
+        let out = ended.at("rx.log");
+        let args = if keep { vec!["--keep-log", out.to_str().unwrap()] } else { vec!["--discard-log"] };
+        let Some(held) = occupy(&ended.base().join("a".repeat(32)).join("daemon").join(name)) else { return };
+        for _ in 0..2 {
+            let (code, answer) = ended.stop(0, &args);
+            assert_eq!((code, &answer["error_code"]), (1, &json!("SHARE_CLEANUP_PENDING")), "{name} {answer}");
+            let file = Path::new(name).file_name().unwrap().to_str().unwrap();
+            assert!(answer["message"].as_str().unwrap().contains(file), "要指出被占住的檔案：{answer}");
+            assert!(!keep || ended.saved("rx.log"), "{answer}");
+        }
+        drop(held);
+        let (code, answer) = ended.stop(0, &args);
+        assert_eq!((code, answer["log"].is_null()), (0, !keep), "{answer}");
+        assert!(ended.clean() && ended.saved("rx.log") == keep);
+    }
+}
 /// 上一場沒有清完，直接再開一場：留下的行程要先結束，才會碰 COM。
 #[test]
 fn share_after_a_crash_first_ends_leftovers_of_the_previous_share() {
