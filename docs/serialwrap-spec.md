@@ -1273,12 +1273,12 @@ targets:
 | P1 | port 僅接受 1024～65535 的整數，不接受字串、布林或浮點數。格式錯誤、重複 port 的所有相關筆目、與實際 daemon RPC port 衝突的筆目不採用，各記 WARNING；doctor 與 daemon 共用 endpoint parser（包含大寫 TCP scheme），逐筆指出。其他有效筆目繼續使用。 |
 | P2 | 有效設定綁指定 port；未設定維持隨機 port。地址固定 127.0.0.1，不接受外部介面地址。 |
 | P3 | 指定 port 綁定失敗（含占用或系統保留）就退回隨機 port，每個 session listener 只記一次 WARNING。session.list 的 console_port_configured 為原設定整數、console_port_fallback 為是否退回、console_port_error 為失敗原因（成功時 null）；console_port_endpoint 為 listener 實際端點，RELEASED 也保留（既有 console_endpoint 維持 null）；指定與隨機 bind 都失敗時仍保留三個診斷欄位，console_port_endpoint 為 null，原因包含兩次失敗，下次 attach 成功更新診斷。doctor 的 console_ports 檢查失敗時列出原因與端點，沒有端點時明示「尚無 listener」；拿不到 session 清單時不能宣稱綁定成功。 |
-| P4 | listener 由 session 持有，獨立於 bridge epoch。同裝置重新 attach、clear、換 template 沿用原 listener，包括 fallback port。異板改綁提交前先等待舊 listener 與全部 clients 關閉，再公開新裝置身分並依新裝置設定重建 listener。clear 保留既有 TCP clients 的 session 歸屬；重新 attach 期間接入者使用同一 listener，UART 寫入仍受既有 epoch fence 保護。 |
+| P4 | listener 由 session 持有，獨立於 bridge epoch。同裝置重新 attach、clear、換 template 沿用原 listener，包括 fallback port。異板改綁依下述 P11／P12 更換 hub 並等待舊資源收尾。clear 保留既有 TCP clients 的 session 歸屬；重新 attach 期間接入者使用同一 listener，UART 寫入仍受既有 epoch fence 保護。 |
 | P5 | Windows 在 bind 前設定 SO_EXCLUSIVEADDRUSE，accepted socket 使用 SO_LINGER={1,0}，關閉以 TCP reset 避免等待狀態阻擋立即重綁（尚未送出的 console 輸出會丟棄）；POSIX 不啟用 SO_REUSEPORT，拒絕第二個 listener。 |
 | P6 | session actor 結束時停止並等待 hub 回收 listener；daemon 停止與移除 session 均釋放 port。 |
 
-P7～P9 收斂（優先於上表 P4 的保留範圍）：listener 只在同一個 session、同一個 `device_by_id` 內跨 attach／clear／換 template 保留。與 0.5.2 相同，`session.bind` 改變 `device_by_id` 時使用既有斷線流程：關閉全部 console、清掉 primary 與清單、遞增關閉世代並關閉 listener，下次 attach 依新裝置設定重建。設定 port 只以同一次裝置掃描確認的名稱集合比對，`COM20` 與 `\\.\COM20` 任一種設定名稱均有效；切換這兩個名稱仍斷線重連，但固定 port 不變。名稱歧義或同板名稱設定衝突時不採用並記 WARNING 原因。
+P7～P9 收斂（優先於上表 P4 的保留範圍）：listener 只在同一個 session、同一個 `device_by_id` 內跨 attach／clear／換 template 保留。與 0.5.2 相同，`session.bind` 改變 `device_by_id` 時更換全新 hub：清掉 primary 與清單，新裝置的 reader 僅持有新 hub 的 RX 通道，舊 hub 從此不可能收到新板資料；舊 hub 收到停止後自行關閉全部 clients 與 listener 並結束（P11）。RPC 在 actor 外最多等待兩秒確認舊 hub 已關閉；逾時記一次 WARNING 並照常成功，清單不受等待影響。同固定 port 在此次等待後仍無法綁定時依 P3 退回隨機（P12）。原 close-all 計數僅續接在途連線登記的拒收規則，資料隔離不依賴它。下次 attach 依新裝置設定重建。設定 port 只以同一次裝置掃描確認的名稱集合比對，`COM20` 與 `\\.\COM20` 任一種設定名稱均有效；切換這兩個名稱仍斷線重連，但固定 port 不變。名稱歧義或同板名稱設定衝突時不採用並記 WARNING 原因。
 
-設定 port、實際端點、失敗原因與所屬 `device_by_id` 以一份不可變資料整份替換；清單在登記取樣時短暫取用一次，不等待 hub 或在途作業。只有列的裝置相同時才補入這份診斷；不同時不帶出診斷欄位（尚無有效設定時亦省略），不得將 B 的 port 或端點列於 A 名下。既有全部 actor 共用三秒期限不因 console 診斷而延長。
+設定 port、實際端點、失敗原因與所屬 `device_by_id` 以一份不可變資料整份替換；清單在登記取樣時短暫取用，取得 actor 端點後再比對同份不可變資料的版本，不等待 hub 或在途作業；版本不同時該次診斷留空。只有列的裝置相同且端點相符時才補入這份診斷（RELEASED 與 stale 列維持既有端點語意）；不同時不帶出診斷欄位（尚無有效設定時亦省略），不得將 B 的 port 或端點列於 A 名下。既有全部 actor 共用三秒期限不因 console 診斷而延長。
 
 設定於 daemon 啟動時載入；daemon.reload 不重讀 config.yaml。未設定固定 port 的 session 不增加診斷欄位。此功能不新增 CLI 子命令、RPC 方法或 error_code，綁定失敗以 WARNING 與 session／doctor 診斷表示。Python 0.4.x 與其 CLI help golden 不變。POSIX loopback 實跑見 sw-pal、sw-daemon 的 console_ports 測試；Windows 專用綁定仍須原生 cap_windows 案例驗收。

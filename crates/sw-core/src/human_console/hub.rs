@@ -55,7 +55,7 @@ pub enum HubCmd {
     },
     /// TcpTelnet：bridge 起來時。
     StartListener,
-    /// SC-40：先處理既有停止流程，再綁定 listener；不讓重連撞到自己的固定埠。
+    /// SC-40：在所屬 hub 安裝 listener。
     BindListener { bind: Box<dyn FnOnce() -> Option<Box<dyn ConsoleListener>> + Send> },
     /// bridge 停止時（ephemeral port，UIO-12.8-c）。
     StopListener,
@@ -93,7 +93,6 @@ pub struct HubCritical {
     /// ≤ console 數。
     pub close: Vec<String>,
     pub close_all: bool,
-    pub stop_listener: bool,
     /// issue 329（BC-39 L1）：待處理的 close-all 要保留的 client（`None`＝全部關閉）。多筆請求合併：任一筆不保留即全部
     /// 關閉，都帶保留清單時取交集。
     pub close_all_keep: Option<Vec<String>>,
@@ -242,6 +241,8 @@ pub struct HubHandle {
     pub input_epoch: Arc<AtomicU64>,
     /// hub thread（`shutdown` 後可 join）。
     pub join: Mutex<Option<JoinHandle<()>>>,
+    /// P12：hub 關閉全部資源並離開後，送端卸除；可供多個等待者觀察。
+    pub closed: Receiver<()>,
 }
 
 impl HubHandle {
@@ -258,14 +259,8 @@ impl HubHandle {
             }
         });
     }
-    pub fn close_all(&self) { self.close_all_inner(false); }
-
-    /// P7：既有 close-all 世代與 listener 停止原子提交，不等 hub。
-    pub fn stop_listener(&self) { self.close_all_inner(true); }
-
-    fn close_all_inner(&self, stop_listener: bool) {
+    pub fn close_all(&self) {
         self.critical(|c| {
-            c.stop_listener |= stop_listener;
             c.close_all = true;
             c.close_all_keep = None;
             c.close_all_requests += 1;
@@ -387,11 +382,25 @@ pub fn spawn_hub_with(
     clock: Arc<dyn Clock>,
     input_epoch: Arc<AtomicU64>,
 ) -> sw_pal::traits::PalResult<HubHandle> {
+    spawn_hub_with_generation(com, factory, control, data, clock, input_epoch, 0)
+}
+
+/// 新 hub 沿用 actor 的既有 close-all 計數，僅用於拒絕在途的舊連線登記事件；RX 通道完全獨立。
+pub(crate) fn spawn_hub_with_generation(
+    com: String,
+    factory: Arc<dyn ConsoleTransportFactory>,
+    control: ControlSender,
+    data: DataSender,
+    clock: Arc<dyn Clock>,
+    input_epoch: Arc<AtomicU64>,
+    close_generation: u64,
+) -> sw_pal::traits::PalResult<HubHandle> {
     let mux = factory.new_mux()?;
     let waker = mux.waker();
+    let (closed_tx, closed) = bounded::<()>(0);
     let (cmd_tx, cmd_rx) = bounded::<HubCmd>(CONSOLE_HUB_CTRL_QUEUE);
     let (rx_tx, rx_rx) = bounded::<Arc<[u8]>>(CONSOLE_HUB_RX_QUEUE);
-    let critical = Arc::new(Mutex::new(HubCritical::default()));
+    let critical = Arc::new(Mutex::new(HubCritical { close_generation, ..HubCritical::default() }));
     let status = Arc::new(HubStatus::new());
     let _ = status.com.set(com.clone());
     let now = clock.mono_ns();
@@ -418,7 +427,7 @@ pub fn spawn_hub_with(
         pending_full_warned: false,
         next_scan: now.saturating_add(secs_ns(HUMAN_PEER_GRACE_S)),
         stream_lifetime: 1 << 40,
-        close_gen: 0,
+        close_gen: close_generation,
         keep_unadopted: HashMap::new(),
         id_seq: 0,
         id_hash: RandomState::new(),
@@ -440,7 +449,8 @@ pub fn spawn_hub_with(
         .spawn(move || {
             #[cfg(feature = "test-fakes")]
             let _settle_bound = settle_unit.as_ref().map(sw_pal::fakes::settle::Unit::bind);
-            hub.run()
+            hub.run();
+            drop(closed_tx);
         })
         .expect("建立 ConsoleHub thread");
     Ok(HubHandle {
@@ -451,6 +461,7 @@ pub fn spawn_hub_with(
         status,
         input_epoch,
         join: Mutex::new(Some(join)),
+        closed,
     })
 }
 
@@ -692,7 +703,6 @@ impl Hub {
             HubCritical {
                 close: std::mem::take(&mut critical.close),
                 close_all: std::mem::replace(&mut critical.close_all, false),
-                stop_listener: std::mem::replace(&mut critical.stop_listener, false),
                 close_all_keep: critical.close_all_keep.take(),
                 close_all_requests: std::mem::replace(&mut critical.close_all_requests, 0),
                 close_generation: critical.close_generation,
@@ -703,13 +713,12 @@ impl Hub {
         if taken.shutdown {
             return true;
         }
-        if taken.stop_listener { self.process_cmd(HubCmd::StopListener); }
         if taken.close_all {
             match taken.close_all_keep.as_deref() {
                 Some(keep) => self.close_everything_except(keep, taken.close_generation),
                 None => {
                     self.keep_unadopted.clear();
-                    self.close_everything(taken.stop_listener);
+                    self.close_everything(false);
                 }
             }
         }
@@ -934,10 +943,7 @@ impl Hub {
             }
             HubCmd::StartListener => self.start_listener(),
             HubCmd::BindListener { bind } => {
-                // 途中到達的停止請求也必須先處理，才可重用同一個 port。
-                if !self.process_critical() {
-                    if let Some(listener) = bind() { self.install_listener(listener); }
-                }
+                if let Some(listener) = bind() { self.install_listener(listener); }
             }
             HubCmd::StopListener => {
                 if let Some(id) = self.listener.take() {

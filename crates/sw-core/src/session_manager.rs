@@ -325,6 +325,8 @@ struct SessionIo {
     next_pty_token: AtomicU64,
     /// SC-40：listener 與診斷跟隨 session，跨 bridge epoch 保留。
     console_binding: Mutex<Option<Arc<ConsoleBinding>>>,
+    /// P11：僅管理端取目前 hub；reader 只持有開埠時取得的獨立 tap。
+    hub: Mutex<Option<Arc<crate::human_console::hub::HubHandle>>>,
 }
 
 /// manager 的 session 鏡像（selector 解析、rank、管理操作用；狀態本身以 actor 為準）。
@@ -349,9 +351,6 @@ struct Entry {
     /// 只供 test-fakes 等待讀取與 actor RX dispatch 收斂。
     #[cfg(feature = "test-fakes")]
     rx: Arc<RxShared>,
-    /// P6 ConsoleHub；只供 `test-fakes` 驗證 ring 上限與丟棄診斷。
-    #[cfg(feature = "test-fakes")]
-    hub: Option<Arc<crate::human_console::hub::HubHandle>>,
     #[cfg(feature = "test-fakes")]
     history: Arc<Mutex<Vec<String>>>,
 }
@@ -3021,6 +3020,7 @@ impl Shared {
             pending_pty: Mutex::new(HashMap::new()),
             next_pty_token: AtomicU64::new(0),
             console_binding: Mutex::new(None),
+            hub: Mutex::new(None),
         });
         let mailbox = Mailbox::new(MAILBOX_CONTROL_CAP, MAILBOX_DATA_CHUNKS_CAP);
         // P6 Task 9：每 session 一個 ConsoleHub；只有 PAL 無法建立 mux 時略過（Windows 使用 WinConsoleMux）。
@@ -3034,8 +3034,7 @@ impl Shared {
         )
         .ok()
         .map(Arc::new);
-        #[cfg(feature = "test-fakes")]
-        let hub_for_entry = hub.clone();
+        *lock(&io.hub) = hub.clone();
         let configured_yaml_alias =
             (profile_source == "yaml-target").then(|| profile.alias.clone());
         let serial_console_port = self
@@ -3129,8 +3128,6 @@ impl Shared {
                 workers,
                 #[cfg(feature = "test-fakes")]
                 rx: rx_for_entry,
-                #[cfg(feature = "test-fakes")]
-                hub: hub_for_entry,
                 #[cfg(feature = "test-fakes")]
                 history,
             },
@@ -8537,7 +8534,18 @@ impl EffectExecutor for ManagerExec {
             }
             Effect::PublishBinding { by_id, bind_gen } => {
                 if lock(&self.io.profile).device_by_id != by_id {
-                    if let Some(hub) = self.hub.as_ref() { hub.stop_listener(); }
+                    // P11：換掉整個 hub，舊、新 reader 永遠沒有共用的輸出通道。
+                    // 只送 shutdown；P12 的有界等待在 RPC thread，actor 仍可回應清單。
+                    if let Some(old) = self.hub.take() {
+                        old.shutdown();
+                        self.hub = crate::human_console::hub::spawn_hub_with_generation(
+                            self.com(), self.shared.console.clone(), tx.clone(), self.data.clone(),
+                            self.shared.clock.clone(), old.input_epoch.clone(), old.close_generation() + 1,
+                        ).map(Arc::new).map_err(|error| {
+                            self.shared.warn(format!("console hub 建立失敗：{error:?}"));
+                        }).ok();
+                    }
+                    *lock(&self.io.hub) = self.hub.clone();
                     *lock(&self.io.console_binding) = None;
                 }
                 let mut inner = lock(&self.shared.inner);
@@ -9725,7 +9733,7 @@ impl SessionManager {
             let model = lock(&self.shared.model);
             inner.sessions.values().map(|entry| (
                 entry.sid.clone(), entry.actor.clone(),
-                entry.stale_public(model.materialized_release(&entry.sid), &inner.raw_devices), lock(&entry.io.console_binding).clone(),
+                entry.stale_public(model.materialized_release(&entry.sid), &inner.raw_devices), (lock(&entry.io.console_binding).clone(), entry.io.clone()),
             )).collect()
         };
         #[cfg(feature = "test-fakes")]
@@ -9796,7 +9804,15 @@ impl SessionManager {
             }
         }
         entries.into_iter().map(|(_, _, mut row, binding)| {
-            annotate_console_port(&mut row, binding);
+            let (snapshot, io) = binding;
+            let current = lock(&io.console_binding).clone();
+            // P9：端點回覆期間若整份資料已換版，省略該次診斷，避免混入重試前的原因。
+            if snapshot.as_ref().zip(current.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)
+                && (row.get("stale") == Some(&PyValue::Bool(true))
+                    || row.get("state").and_then(PyValue::as_str) == Some("RELEASED")
+                    || row.get("console_endpoint").and_then(PyValue::as_str) == a.endpoint.as_deref())) {
+                annotate_console_port(&mut row, snapshot);
+            }
             row
         }).collect()
     }
@@ -9830,7 +9846,8 @@ impl SessionManager {
         let Some(entry) = inner.resolve(selector) else {
             return Vec::new();
         };
-        let Some(hub) = entry.hub.as_ref() else {
+        let current_hub = lock(&entry.io.hub).clone();
+        let Some(hub) = current_hub.as_ref() else {
             return Vec::new();
         };
         let display = lock(&hub.status.ring_display);
@@ -9855,7 +9872,8 @@ impl SessionManager {
     ) -> Option<Arc<crate::human_console::hub::HubHandle>> {
         let inner = lock(&self.shared.inner);
         let entry = inner.resolve(selector)?;
-        entry.hub.clone()
+        let hub = lock(&entry.io.hub).clone();
+        hub
     }
 
     /// `test-fakes`：暫停下一個 human TX 完成事件進入 core 前，供交錯測試控制回報時序。
@@ -9914,7 +9932,8 @@ impl SessionManager {
             let Some(entry) = inner.resolve(selector) else {
                 return false;
             };
-            let Some(hub) = &entry.hub else {
+            let current_hub = lock(&entry.io.hub).clone();
+            let Some(hub) = &current_hub else {
                 return false;
             };
             (
@@ -10172,6 +10191,7 @@ impl SessionManager {
         // SPEC-GAP 2（編排者 2026-11-11）：BindWait 期限以實時起算，actor 受理等待時以 `WaitAck::Bind` 告知，期限到仍未
         // 回覆即送 `BindDeadlineElapsed`（Python `bind_session` 以實時等待作業 `done`，`:3695-3710`）。
         let old_by_id = lock(&io.profile).device_by_id.clone();
+        let old_hub = lock(&io.hub).clone();
         let mut result = match self.shared.actor_of(&sid) {
             Some(actor) => actor.request_with_ack_notice(
                 |ack| SessionRequest::BindWithAck {
@@ -10191,6 +10211,18 @@ impl SessionManager {
         };
         if !is_ok(&result) || result.get("already_bound") == Some(&PyValue::Bool(true)) {
             return Ok(result);
+        }
+        // P12：等待不持有 manager／actor 的鎖；同埠的下一次 attach 也在此等待後才啟動。
+        if old_by_id != by_id {
+            if let Some(hub) = old_hub {
+                #[cfg(feature = "test-fakes")]
+                let _settle = sw_pal::fakes::settle::park(
+                    sw_pal::fakes::settle::ParkSpec::new("P12 等待舊 hub 關閉").stall(),
+                );
+                if hub.closed.recv_timeout(Duration::from_secs(2)) == Err(crossbeam_channel::RecvTimeoutError::Timeout) {
+                    self.shared.warn(format!("console hub 關閉超過 2 秒（session={sid}）；改綁已成功，舊 hub 繼續收尾"));
+                }
+            }
         }
         // BC-34 H1：改綁到等待名稱穩定的裝置（指定正式名稱或別名）→ 結束等待，照改綁結果處理（手動路徑優先）。
         {
