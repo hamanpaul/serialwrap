@@ -756,12 +756,16 @@ fn c6_x14_idle_has_no_rx_deadline_or_holder_queries() {
     c6_wait(&t);
     let loops = t.loops();
     let scans = t.fake.held_calls();
+    let started = Instant::now();
     for _ in 0..200 {
         t.clock.advance_now(Duration::from_millis(50));
         c6_wait(&t);
     }
     // 只有原有每 3 秒 peer scan；替身不以假時鐘推進既有 200 ms OS 等待。
-    assert!(t.loops() - loops <= 3, "X14：沒有 RX 仍因 50 ms 期限醒來：{}", t.loops() - loops);
+    // 200 ms 的 OS 閒置等待走實時：主機忙碌使本迴圈拖長時，每 200 ms 實時容許多醒一次；50 ms 期限造成的則是 200 次。
+    // 另加一次：計時開始前就已在等的那一輪。
+    let real_idle_wakes = (started.elapsed().as_millis() / 200) as u64 + 1;
+    assert!(t.loops() - loops <= 3 + real_idle_wakes, "X14：沒有 RX 仍因 50 ms 期限醒來：{}", t.loops() - loops);
     assert_eq!(t.fake.held_calls() - scans, 3, "X15：僅保留既有 peer scan");
 }
 
@@ -794,7 +798,10 @@ fn c6_x14_leading_edge_trailing_edge_and_close_enqueue_orders() {
             assert!(t.reader_push(b"tail"));
             assert_eq!(t.status().c6_rx_wakes.load(Ordering::Relaxed), wakes,
                 "V053-8cb89bb-3：關窗前入列必須靜默，不能以額外 wake 掩蓋漏喚醒");
+            t.status().c6_min_wait_ns.store(u64::MAX, Ordering::Release);
             t.unstall(); c6_wait(&t);
+            assert_eq!(t.status().c6_min_wait_ns.load(Ordering::Acquire), 0,
+                "V053-d22d3dc-2：視窗已到期且佇列非空時必須立即處理，不得排到下一個閒置等待");
         } else {
             // wait_settled 確認 hub 已判斷到期且佇列空，再讓 reader 入列。
             t.unstall(); c6_wait(&t);

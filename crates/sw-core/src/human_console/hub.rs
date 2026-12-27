@@ -145,6 +145,9 @@ pub struct HubStatus {
     /// C6：正式 reader 向 hub 發出的喚醒次數。
     #[cfg(feature = "test-fakes")]
     pub c6_rx_wakes: AtomicU64,
+    /// 測試用：hub 選過的最短等待（ns）；用來核對關窗時沒有把已入列的尾塊排到下一個 200 ms。
+    #[cfg(feature = "test-fakes")]
+    pub c6_min_wait_ns: AtomicU64,
     /// 不經控制佇列或 mux wake，停在到期關窗判定之前。
     #[cfg(feature = "test-fakes")]
     pub c6_rx_wait_gate: Mutex<Option<Arc<StallGate>>>,
@@ -226,6 +229,8 @@ impl HubStatus {
             c6_max_rx_batch: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             c6_rx_wakes: AtomicU64::new(0),
+            #[cfg(feature = "test-fakes")]
+            c6_min_wait_ns: AtomicU64::new(u64::MAX),
             #[cfg(feature = "test-fakes")]
             c6_rx_wait_gate: Mutex::new(None),
             endpoint: Mutex::new(None),
@@ -679,9 +684,12 @@ impl Hub {
             #[cfg(feature = "test-fakes")]
             let settle_hint = sw_pal::fakes::settle::hint(self.settle_spec("hub 附加條件"));
             // close-all 後已無目的地時沿用等待步調，不為剩餘 RX 連續空轉。
-            let waited = self.mux.wait(if self.deferred_cmd.is_some() || !self.cmd_rx.is_empty() || self.continue_rx {
+            let timeout = if self.deferred_cmd.is_some() || !self.cmd_rx.is_empty() || self.continue_rx {
                 Duration::ZERO
-            } else { to_scan.min(idle).min(to_rx) });
+            } else { to_scan.min(idle).min(to_rx) };
+            #[cfg(feature = "test-fakes")]
+            self.status.c6_min_wait_ns.fetch_min(timeout.as_nanos() as u64, Ordering::AcqRel);
+            let waited = self.mux.wait(timeout);
             #[cfg(feature = "test-fakes")]
             drop(settle_hint);
             let events = match waited {
