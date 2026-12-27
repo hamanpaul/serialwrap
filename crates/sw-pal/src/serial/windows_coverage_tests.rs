@@ -616,7 +616,8 @@ fn named_pipe_read_pending_timeout_wake_and_drop_cancel_are_collected() {
         assert_eq!(reader.pending_ops.load(Ordering::SeqCst), 0);
     }
     let (server, _client) = pipe_pair();
-    let mut reader = pipe_reader(server);
+    // OVERLAPPED 的地址直到取消收集完成都不可改變；drop 只搬移 Box 的指標。
+    let mut reader = Box::new(pipe_reader(server));
     reader.reset_operation().unwrap();
     // 安全性：buffer 與 OVERLAPPED 由 reader 擁有，drop 必須先取消再釋放。
     assert_eq!(
@@ -658,6 +659,8 @@ fn pipe_handle_split_close_and_invalid_io_report_results() {
     });
     assert!(handle.is_alive());
     assert!(handle.set_baud(115200).is_err()); // 管道不能當成 COM 設定。
+    let read_wake = Arc::clone(&handle.read_wake);
+    let write_wake = Arc::clone(&handle.write_wake);
     let (rx, tx, waker, close) = handle.split();
     assert!(close.is_alive());
     assert!(close
@@ -665,14 +668,17 @@ fn pipe_handle_split_close_and_invalid_io_report_results() {
             115200, 8, "N", 1, "none", false
         ))
         .is_err());
+    assert!(!read_wake.consume_if_signaled().unwrap());
+    assert!(!write_wake.consume_if_signaled().unwrap());
     waker.wake();
+    assert!(read_wake.consume_if_signaled().unwrap());
+    assert!(write_wake.consume_if_signaled().unwrap());
     drop(waker);
     let receipt = close.close(rx, tx);
     assert!(receipt.closed && receipt.excl_cleared);
     assert!(receipt.error.is_none());
     assert!(!port.is_open());
     assert!(port.close_once().is_ok());
-    assert_eq!(port.in_waiting().unwrap_err().winerror, Some(6));
 
     struct RevokeAfterSubmit;
     impl SubmitGate for RevokeAfterSubmit {
@@ -691,4 +697,12 @@ fn pipe_handle_split_close_and_invalid_io_report_results() {
     assert_eq!(result.error.unwrap().winerror, Some(6));
     assert_eq!(take_debug_tx_write_count(), Some(1));
     assert_eq!(WindowsSerialBackend::default().pending_ops.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn null_handle_in_waiting_reports_invalid_handle() {
+    // NULL 不會被別支測試重用，與已關閉但可能重新分配的 handle 值不同。
+    let port = WinPort::new(std::ptr::null_mut());
+    port.closed.store(true, Ordering::SeqCst);
+    assert_eq!(port.in_waiting().unwrap_err().winerror, Some(6));
 }
