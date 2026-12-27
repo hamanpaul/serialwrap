@@ -401,6 +401,78 @@ fn stop_log_disposition_is_retryable_when_the_destination_would_be_removed_with_
     assert_eq!(fs::read(&out).unwrap(), RX);
     assert!(!root.exists());
 }
+/// 把分享記錄改成「已匯出到 `path`」，其餘欄位不動；`extra` 補上其他欄位。
+fn recorded(base: &Path, path: &Path, extra: serde_json::Value) {
+    let file = base.join("journal.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    value["exported"] = path.to_string_lossy().as_ref().into();
+    value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    fs::write(file, value.to_string()).unwrap();
+}
+/// 記錄裡的匯出位置也要重新確認：在會被清理的範圍內時不得清理，換到外面匯出後才能刪除來源。
+#[test]
+fn stop_log_disposition_is_retryable_when_the_recorded_export_is_inside_the_share() {
+    for place in ["generation", "wal", "base"] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("work");
+        let (home, root) = ended(&base);
+        let own = home.work(&home.journal().unwrap().unwrap());
+        let inside = match place { "generation" => own.clone(), "wal" => root.join("wal"), _ => base.clone() }.join("saved.log");
+        fs::write(&inside, RX).unwrap();
+        recorded(&base, &inside, serde_json::json!({}));
+        for choice in [LogChoice::Ask, LogChoice::Keep(own.join("again.log")), LogChoice::Keep(inside.clone())] {
+            let failure = home.finish(&choice).unwrap_err();
+            assert_eq!(failure.code, "SHARE_CLEANUP_PENDING", "{place} {choice:?}");
+            assert!(failure.message.contains("--keep-log"), "要說明怎麼續做：{}", failure.message);
+            assert_eq!(fs::read(&inside).unwrap(), RX, "{place} {choice:?}");
+            assert!(root.join("wal/raw.wal.ndjson").exists(), "{place} {choice:?}");
+            assert!(home.journal().unwrap().is_some());
+        }
+        let out = temp.path().join("comb.log");
+        let done = home.finish(&LogChoice::Keep(out.clone())).unwrap();
+        assert_eq!(done["log"], out.to_string_lossy().as_ref(), "回報的必須是真的留下來的那一份");
+        assert_eq!(fs::read(&out).unwrap(), RX);
+        assert!(!own.exists() && home.journal().unwrap().is_none());
+    }
+}
+/// 匯出檔在清理之前遺失、被截短或改動：來源還在，就不能當成已經保留。
+#[test]
+fn stop_log_disposition_is_retryable_when_the_recorded_export_is_lost_or_changed() {
+    let digest = "0".repeat(64);
+    for (content, extra) in [
+        (None, serde_json::json!({})), (Some(&RX[..3]), serde_json::json!({})), (Some(RX), serde_json::json!({"sha256":digest})),
+        (Some(&b"edited"[..]), serde_json::json!({"sha256":digest})),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("work");
+        let (home, root) = ended(&base);
+        let before = temp.path().join("before.log");
+        if let Some(content) = content {
+            fs::write(&before, content).unwrap();
+        }
+        recorded(&base, &before, extra);
+        assert_eq!(home.finish(&LogChoice::Ask).unwrap_err().code, "SHARE_CLEANUP_PENDING", "{content:?}");
+        assert!(root.join("wal/raw.wal.ndjson").exists(), "{content:?}");
+        let out = temp.path().join("rx.log");
+        assert_eq!(home.finish(&LogChoice::Keep(out.clone())).unwrap()["log"], out.to_string_lossy().as_ref());
+        assert_eq!(fs::read(&out).unwrap(), RX);
+        assert!(!root.exists());
+        assert_eq!(fs::read(&before).ok().as_deref(), content, "不動使用者的檔案");
+    }
+}
+/// 明確指定丟棄時照做，但不得宣稱仍有保留的紀錄。
+#[test]
+fn stop_log_disposition_is_retryable_discard_never_reports_a_log_it_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("work");
+    let (home, root) = ended(&base);
+    let inside = root.join("saved.log");
+    fs::write(&inside, RX).unwrap();
+    recorded(&base, &inside, serde_json::json!({}));
+    let done = home.finish(&LogChoice::Discard).unwrap();
+    assert!(done["log"].is_null(), "{done}");
+    assert!(!root.exists() && home.journal().unwrap().is_none());
+}
 #[test]
 fn journal_rejects_foreign_or_malformed_records() {
     let temp = tempfile::tempdir().unwrap();

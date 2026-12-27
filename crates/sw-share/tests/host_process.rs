@@ -13,7 +13,7 @@ use std::{
     process::{Child, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
 };
-use sw_share::wire::{Client, ConnectionCode};
+use sw_share::{host::record::Home, wire::{Client, ConnectionCode}};
 
 struct Site(tempfile::TempDir);
 fn suffix() -> &'static str {
@@ -277,6 +277,164 @@ fn stop_log_disposition_is_retryable_reported_log_exists_after_the_command_retur
     assert_eq!(done["log"], kept.to_str().unwrap());
     assert_eq!(fs::read(&kept).unwrap(), b"boot log\n");
     assert!(!own.exists());
+}
+/// 一場已結束、紀錄待處置的分享；只有 `share stop` 會用到，不需要假 daemon 與假隧道。
+struct Ended(tempfile::TempDir);
+const RX: &[u8] = b"boot\nlogin: \xff\nready\n";
+/// 模擬中途被終止時的結束碼。
+const DIED: i32 = 86;
+impl Ended {
+    fn new() -> Self {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let ended = Self(tempfile::tempdir().unwrap());
+        let home = Home::open(&ended.base()).unwrap();
+        fs::write(ended.base().join("journal.json"), json!({"generation":"a".repeat(32),"com":"COM5","exported":null}).to_string()).unwrap();
+        let root = home.create(&home.journal().unwrap().unwrap()).unwrap();
+        for dir in ["wal", "config", "profiles"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("config/config.yaml"), "x: 1\n").unwrap();
+        fs::write(root.join("profiles/share.yaml"), "x: 1\n").unwrap();
+        let line = |payload: &[u8]| format!("{}\n", json!({"seq":1,"com":"COM5","dir":"RX","payload_b64":STANDARD.encode(payload)}));
+        fs::write(root.join("wal/raw.wal.ndjson.20270101T000000Z"), line(&RX[..5])).unwrap();
+        fs::write(root.join("wal/raw.wal.ndjson"), line(&RX[5..])).unwrap();
+        ended
+    }
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+    fn base(&self) -> PathBuf {
+        self.at("work")
+    }
+    /// 執行 `share stop`；`die` 為在第幾個步驟之後立即結束行程，0 為不中斷。
+    fn stop(&self, die: u32, args: &[&str]) -> (i32, Value) {
+        let site = json!({"base":self.base(),"bin":self.at("bin"),"config":self.at("config.yaml"),"ports":self.at("ports.json"),
+            "digest":"","public":self.at("public"),"die_after":die});
+        fs::write(self.at("site.json"), site.to_string()).unwrap();
+        let done = Command::new(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share"))).args(["share", "stop"]).args(args)
+            .env("SERIALWRAP_TEST_SHARE_SITE", self.at("site.json")).stdin(Stdio::null()).output().unwrap();
+        (done.status.code().unwrap_or(-1), serde_json::from_slice(&done.stdout).unwrap_or_default())
+    }
+    /// 來源仍完整：兩個 WAL 檔都在。刪除只會整檔移除，不會改寫內容。
+    fn source(&self) -> bool {
+        ["raw.wal.ndjson.20270101T000000Z", "raw.wal.ndjson"].iter()
+            .all(|name| self.base().join("a".repeat(32)).join("daemon/wal").join(name).is_file())
+    }
+    fn saved(&self, name: &str) -> bool {
+        fs::read(self.at(name)).is_ok_and(|raw| raw == RX)
+    }
+    /// 除了跨行程鎖檔，不留下任何東西。
+    fn clean(&self) -> bool {
+        fs::read_dir(self.base()).unwrap().all(|e| e.unwrap().file_name() == "lock")
+    }
+}
+#[test]
+fn stop_log_disposition_is_retryable_when_the_record_points_inside_the_share() {
+    let ended = Ended::new();
+    let inside = ended.base().join("a".repeat(32)).join("saved.log");
+    fs::write(&inside, RX).unwrap();
+    let journal = json!({"generation":"a".repeat(32),"com":"COM5","exported":inside});
+    fs::write(ended.base().join("journal.json"), journal.to_string()).unwrap();
+    let (code, answer) = ended.stop(0, &[]);
+    assert_eq!((code, &answer["error_code"]), (1, &json!("SHARE_CLEANUP_PENDING")), "{answer}");
+    assert!(ended.source() && fs::read(&inside).unwrap() == RX);
+    let out = ended.at("comb.log");
+    let (code, answer) = ended.stop(0, &["--keep-log", out.to_str().unwrap()]);
+    assert_eq!((code, &answer["log"]), (0, &json!(out)), "{answer}");
+    assert!(ended.saved("comb.log"), "命令返回後，回報的檔案必須存在且內容完整");
+    assert!(ended.clean());
+}
+/// 在每一個步驟之後中止，再以每一種選項重試。步驟數由程式自己決定，之後新增步驟也會自動納入。
+#[test]
+fn stop_log_disposition_is_retryable_after_being_killed_at_any_step() {
+    let mut steps = 0;
+    for again in ["same", "other", "ask", "discard"] {
+        for die in 1.. {
+            let ended = Ended::new();
+            let (first, other) = (ended.at("rx.log"), ended.at("other.log"));
+            let (first, other) = (first.to_str().unwrap(), other.to_str().unwrap());
+            let (code, answer) = ended.stop(die, &["--keep-log", first]);
+            if code != DIED {
+                assert_eq!((code, &answer["log"]), (0, &json!(first)), "{answer}");
+                assert!(ended.saved("rx.log") && ended.clean());
+                break;
+            }
+            steps = steps.max(die);
+            let place = format!("第 {die} 步後中止，再以 {again} 重試");
+            assert!(ended.source() || ended.saved("rx.log"), "{place}：兩份都不完整");
+            let args = match again { "same" => vec!["--keep-log", first], "other" => vec!["--keep-log", other], "ask" => vec![], _ => vec!["--discard-log"] };
+            let (code, answer) = ended.stop(0, &args);
+            if let Some(log) = answer["log"].as_str() {
+                assert_eq!(fs::read(log).unwrap(), RX, "{place}：{answer}");
+            }
+            if code == 0 {
+                assert!(ended.clean(), "{place}");
+                assert!(again == "discard" || !answer["log"].is_null() || ended.saved("rx.log"), "{place}：{answer}");
+                continue;
+            }
+            // 只有「還沒選擇」與「上次留下半份同名檔」需要使用者再指定一次；來源必須完整。
+            assert!(["same", "ask"].contains(&again), "{place}：{answer}");
+            assert_eq!(answer["error_code"], "SHARE_CLEANUP_PENDING", "{place}");
+            assert!(ended.source(), "{place}：回錯時必須保留來源");
+            let (code, answer) = ended.stop(0, &["--keep-log", other]);
+            assert_eq!((code, &answer["log"]), (0, &json!(other)), "{place}：{answer}");
+            assert!(ended.saved("other.log") && ended.clean(), "{place}");
+        }
+    }
+    assert!(steps >= 12, "匯出、記錄與逐檔刪除都要能在中間中止；目前只有 {steps} 步");
+}
+#[test]
+fn stop_log_disposition_is_retryable_after_a_discard_was_killed_at_any_step() {
+    let mut steps = 0;
+    for again in ["keep", "ask", "discard"] {
+        for die in 1.. {
+            let ended = Ended::new();
+            let (code, answer) = ended.stop(die, &["--discard-log"]);
+            if code != DIED {
+                assert!(code == 0 && answer["log"].is_null() && ended.clean(), "{answer}");
+                break;
+            }
+            steps = steps.max(die);
+            let whole = ended.source();
+            let out = ended.at("rx.log");
+            let args = match again { "keep" => vec!["--keep-log", out.to_str().unwrap()], "ask" => vec![], _ => vec!["--discard-log"] };
+            let (code, answer) = ended.stop(0, &args);
+            let place = format!("丟棄到第 {die} 步後中止，再以 {again} 重試：{answer}");
+            if !answer["log"].is_null() {
+                assert!(ended.saved("rx.log"), "{place}：不得把剩下的部分當成完整紀錄");
+            }
+            // 一旦開始刪除來源，丟棄就會做完；還沒開始時沒有指定就再問一次。
+            assert!(code == 0 || (whole && again == "ask") || (!whole && again == "keep"), "{place}");
+            assert_eq!(code == 0, ended.clean(), "{place}");
+            if code != 0 {
+                assert_eq!(ended.stop(0, &["--discard-log"]).0, 0, "{place}");
+                assert!(ended.clean(), "{place}");
+            }
+        }
+    }
+    assert!(steps >= 8, "目前只有 {steps} 步");
+}
+/// 每次都在很前面就被終止，最後仍會做完，而且途中隨時至少有一份完整紀錄。
+#[test]
+fn stop_log_disposition_is_retryable_under_repeated_kills() {
+    let ended = Ended::new();
+    let out = ended.at("rx.log");
+    let mut rounds = 0;
+    loop {
+        // 半份同名檔不會被覆寫，由使用者移走後再試。
+        if out.exists() && !ended.saved("rx.log") {
+            fs::remove_file(&out).unwrap();
+        }
+        let (code, answer) = ended.stop(4 + rounds % 3, &["--keep-log", out.to_str().unwrap()]);
+        assert!(ended.source() || ended.saved("rx.log"), "第 {rounds} 次");
+        if code != DIED {
+            assert_eq!(code, 0, "{answer}");
+            break;
+        }
+        rounds += 1;
+        assert!(rounds < 200, "沒有進展");
+    }
+    assert!(rounds > 1 && ended.saved("rx.log") && ended.clean());
 }
 #[test]
 fn share_refuses_a_log_destination_inside_its_own_work_directory_before_opening_any_port() {
