@@ -13,6 +13,7 @@ import yaml
 import fakes_ab_diff as fakes
 from tools.stage3.ab_diff import diff_l15, load_rules
 from tools.stage3.reason_codes import HarnessError
+from acceptance import regen_lock
 
 pytestmark = [pytest.mark.core_portable]
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,7 +22,15 @@ SCHEMA = ROOT / "contracts/ab_expected_differences.schema.json"
 
 
 def _session(**values):
-    return {"session_id": "fixture-session", "com": "COM0", "state": "ATTACHING", **values}
+    # 正例必須是契約完整快照，不能用只有識別欄位的物件替代。
+    schema = json.loads((ROOT / "contracts/rpc_schema.json").read_text())["$defs"]["SessionPublic"]
+    session = {}
+    for key in schema["required"]:
+        spec = schema["properties"][key]
+        types = spec["type"] if isinstance(spec["type"], list) else [spec["type"]]
+        session[key] = (None if "null" in types else spec["enum"][0] if "enum" in spec
+                        else {"string": "fixture", "integer": 0, "number": 0.0, "boolean": False}[types[0]])
+    return {**session, "session_id": "fixture-session", "com": "COM0", "state": "ATTACHING", **values}
 
 
 def _responses(kind):
@@ -232,3 +241,104 @@ def test_existing_disposition_rows_and_lock_bytes_are_unchanged():
     for path in (ROOT / "tests/acceptance").glob("*.lock.json"):
         original = subprocess.check_output(["git", "show", f"9ef1a8c47:{path.relative_to(ROOT)}"], cwd=ROOT)
         assert path.read_bytes() == original, path.name
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("field", json.loads((ROOT / "contracts/rpc_schema.json").read_text())["$defs"]["SessionPublic"]["required"])
+def test_rejected_session_keeps_each_missing_required_field(tmp_path, field):
+    argv, left, right = _responses("reject")
+    right["session"].pop(field)
+    assert _compare(tmp_path, CASES["reject"], argv, left, right, rc=2)["differences"]
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("field,value", [("device_by_id", 42), ("state", "UNKNOWN"),
+    ("console_count", True), ("last_probe_at", "not-a-timestamp"),
+    ("capture", {"capture_id": "fixture"})])
+def test_rejected_session_keeps_invalid_snapshot_fields(tmp_path, field, value):
+    argv, left, right = _responses("reject")
+    right["session"][field] = value
+    assert _compare(tmp_path, CASES["reject"], argv, left, right, rc=2)["differences"]
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("field", ["last_tx_at", "last_probe_at"])
+@pytest.mark.parametrize("value", ["not-a-timestamp", "2026-02-30T00:00:00Z", "2026-12-22T00:00:00",
+    "2026-12-22", "2026-12-22T24:00:00Z", "2026-12-22T00:00:00+24:00"])
+def test_activity_timestamp_keeps_invalid_date_time(tmp_path, field, value):
+    left = {"ok": True, "sessions": [_session(**{field: None})]}
+    right = {"ok": True, "sessions": [_session(**{field: value})]}
+    assert _compare(tmp_path, CASES["activity"], ["session", "list"], left, right)["differences"]
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("case", yaml.safe_load(RULES.read_text())["expected_differences"][2]["cases"])
+@pytest.mark.parametrize("variant", ["approved", "reverse", "missing", "selector", "fixed-argument", "other-case", "other-template"])
+def test_console_detach_matches_template_with_distinct_client_ids(tmp_path, monkeypatch, case, variant):
+    original = fakes.bridge_op_tags
+    def tags(index, argv, stdout):
+        result = original(index, argv, stdout)
+        template = list(argv)
+        template[template.index("--client-id") + 1] = "{con.client_id}"
+        if variant == "other-template" and "client-b" in argv:
+            template[template.index("--client-id") + 1] = "{other.client_id}"
+        # 相同模板不能遮住實際 selector 或固定參數變動。
+        if variant in {"selector", "fixed-argument"}:
+            template = ["session", "console-detach", "--selector", "COM0", "--client-id", "{con.client_id}"]
+        result["argv_template"] = template
+        return result
+    monkeypatch.setattr(fakes, "bridge_op_tags", tags)
+    argv = ["session", "console-detach", "--selector", "COM0", "--client-id", "client-a"]
+    argv_b = [*argv[:-1], "client-b"]
+    left = {"ok": True, "session": _session(last_tx_age_s=None, last_probe_at=None)}
+    right = {"ok": True, "session": _session(last_tx_age_s=0.5, last_probe_at="2026-12-22T00:00:00Z")}
+    if variant == "reverse":
+        left, right = right, left
+    elif variant == "missing":
+        left["session"].pop("last_probe_at")
+    elif variant == "selector":
+        argv_b[3] = "COM1"
+    elif variant == "fixed-argument":
+        argv_b.append("--unexpected")
+    elif variant == "other-case":
+        case = "unregistered-case"
+    result = _compare(tmp_path, case, argv, left, right, argv_b=argv_b)
+    assert bool(result["differences"]) is (variant != "approved")
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("mutation", ["add-node", "remove-node", "change-selector", "add-row", "change-row", "remove-row"])
+def test_baseline_guard_allows_additions_and_rejects_old_entry_changes(tmp_path, monkeypatch, mutation):
+    # 僅在替身樹上重放永久保護測試，不改真正的處置表或凍結鎖。
+    import subprocess
+    import sys
+    before = {"rows": [{"exit": "fixture-exit", "platform": "linux", "case_id": "old", "disposition": "FULL"}]}
+    selector = {"argv": ["-q", "tests/fixture.py"], "paths": ["tests/fixture.py"], "markexpr": ""}
+    lock = {"schema_version": 1, "sets": {"fixture": {"linux": {"selector": selector, "nodeids": ["old"]}}}}
+    after, updated = copy.deepcopy(before), copy.deepcopy(lock)
+    spec = updated["sets"]["fixture"]["linux"]
+    if mutation == "add-node":
+        spec["nodeids"].append("new")
+    elif mutation == "remove-node":
+        spec["nodeids"].clear()
+    elif mutation == "change-selector":
+        spec["selector"]["markexpr"] = "narrower"
+    elif mutation == "add-row":
+        after["rows"].append({**before["rows"][0], "case_id": "new"})
+    elif mutation == "change-row":
+        after["rows"][0]["disposition"] = "NA_A"
+    else:
+        after["rows"].clear()
+    (tmp_path / "contracts").mkdir()
+    (tmp_path / "tests/acceptance").mkdir(parents=True)
+    (tmp_path / "contracts/stage3_case_disposition.yaml").write_text(yaml.safe_dump(after))
+    (tmp_path / "tests/acceptance/l1_required.lock.json").write_text(json.dumps(updated))
+    def show(argv, **kwargs):
+        return json.dumps(lock if argv[-1].endswith(".lock.json") else before).encode()
+    monkeypatch.setattr(subprocess, "check_output", show)
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    if mutation in {"add-node", "add-row"}:
+        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
+    else:
+        with pytest.raises(AssertionError):
+            test_existing_disposition_rows_and_lock_bytes_are_unchanged()
