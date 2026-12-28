@@ -254,6 +254,35 @@ impl<S: Read + Write> Read for ReceiveOnly<'_, S> {
         }
     }
 }
+/// 讀取最久等多久就回來檢查停止。
+const POLL: Duration = Duration::from_millis(50);
+/// 接受的連線。讀取一律每 [`POLL`] 回來一次：Windows 上從別的執行緒關閉 socket 叫不醒正在等的讀取。
+/// WebSocket 交握不能從逾時接續，所以交握期間在這裡重試，直到要求停止或連線被關閉。
+struct Accepted {
+    socket: TcpStream,
+    run: Arc<AtomicBool>,
+    greeting: bool,
+}
+impl Read for Accepted {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.socket.read(out) {
+                Err(e) if self.greeting && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if !self.run.load(Ordering::SeqCst) { return Err(ioerr(())); }
+                }
+                result => return result,
+            }
+        }
+    }
+}
+impl Write for Accepted {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.socket.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
 struct Peer {
     id: u64,
     socket: TcpStream,
@@ -339,7 +368,7 @@ impl Server {
                         accepts += 1;
                         next += 1;
                         let id = next;
-                        let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+                        if socket.set_read_timeout(Some(POLL)).is_err() { continue; }
                         let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
                         let _ = socket.set_nodelay(true);
                         let Ok(control) = socket.try_clone() else {
@@ -401,7 +430,7 @@ impl Drop for Server {
         self.stop();
     }
 }
-/// 讀取逾時保留 header／body 進度，避免停止輪詢截斷分批抵達的 frame。
+/// 逾時只用來檢查停止：保留 header／body 進度，不截斷分批抵達的 frame，閒置也不撤銷認證。
 fn read_interruptible_frame(reader: &mut impl Read, run: &AtomicBool) -> io::Result<Option<Vec<u8>>> {
     let mut raw = vec![0; 4];
     let mut used = 0;
@@ -434,7 +463,7 @@ fn serve(
     #[cfg(feature = "test-fakes")] hooks: Hooks,
 ) -> Result<(), ()> {
     let ws = tungstenite::accept_hdr_with_config(
-        socket,
+        Accepted { socket, run: run.clone(), greeting: true },
         |req: &tungstenite::handshake::server::Request,
          response: tungstenite::handshake::server::Response| {
             if req.uri().path() != "/v1/share" || req.uri().query().is_some() {
@@ -452,6 +481,7 @@ fn serve(
         rustls::ServerConnection::new(config).map_err(|_| ())?,
         WsIo::new(ws),
     );
+    tls.sock.socket.get_mut().greeting = false;
     loop {
         let Some(body) = read_interruptible_frame(&mut tls, &run).map_err(|_| ())? else {
             // 選定連線由閘道在撤權鎖內記錄，亦涵蓋 claim 回覆與停止交錯。
@@ -469,8 +499,6 @@ fn serve(
         if let Some(hook) = &hooks.reply { hook(&body, &mut reply); }
         // 停止前已完成的結果照常回覆，下一輪另送 ended；停止先取鎖時 reply 本身就是 ended。
         if gateway.active(id) {
-            // 逾時只用來檢查停止；部分 frame 保留，閒置不撤銷認證。
-            tls.sock.socket.get_ref().set_read_timeout(Some(Duration::from_millis(50))).map_err(|_| ())?;
             authenticated.store(true, Ordering::SeqCst);
         }
         write_frame(&mut tls, &serde_json::to_vec(&reply).map_err(|_| ())?).map_err(|_| ())?;

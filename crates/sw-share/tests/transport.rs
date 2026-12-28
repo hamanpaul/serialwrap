@@ -39,6 +39,27 @@ fn connect(address: std::net::SocketAddr, pin: &str) -> Result<Client<TcpStream>
     s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
     Client::connect(s, "demo.trycloudflare.com", pin)
 }
+/// 入口是公開的：連上後不說話、或只做完 WebSocket 交握就停住的陌生連線，都不能延後停止。
+/// Windows 上關閉 socket 叫不醒另一個執行緒正在等的讀取，停止不可以依賴它。
+#[test]
+fn silent_strangers_do_not_delay_the_stop() {
+    let (g, _) = Gateway::new(Box::new(FakeDaemon(Default::default())), Arc::new(ClockZero), "COM20", "s", true);
+    let mut server = Server::start(g, Identity::generate().unwrap()).unwrap();
+    let _silent = TcpStream::connect(server.address).unwrap();
+    let mut greeted = TcpStream::connect(server.address).unwrap();
+    greeted.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    // 分兩段送、中間停頓超過一次輪詢：交握要接得起來。
+    let (first, rest) = "GET /v1/share HTTP/1.1\r\nHost: demo.trycloudflare.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".split_at(40);
+    greeted.write_all(first.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    greeted.write_all(rest.as_bytes()).unwrap();
+    let mut answer = String::new();
+    BufReader::new(greeted.try_clone().unwrap()).read_line(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 101"), "{answer}");
+    let start = std::time::Instant::now();
+    server.stop();
+    assert!(start.elapsed() < Duration::from_secs(1), "停止花了 {:?}", start.elapsed());
+}
 #[test]
 fn public_self_probe_required_before_publish() {
     let calls = Arc::new(Mutex::new(Vec::new()));
