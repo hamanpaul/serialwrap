@@ -1,7 +1,7 @@
 # 測試決定性（二）：逐支結果與保留的實時睡眠
 
 > 規則依據：`docs/rust-refactor/reviews/rulings/v053.md`（`docs/parity-amendments` 分支）「測試的決定性（二）」T1～T8。
-> 變更摘要見 `changelog.d/v053-test-settle.md`。本檔不改變任何判準，只記錄注入結果與保留理由。
+> 變更摘要見 `CHANGELOG.md` 的 0.5.3 段落。本檔不改變任何判準，只記錄注入結果與保留理由。
 
 ## 一、變慢手段
 

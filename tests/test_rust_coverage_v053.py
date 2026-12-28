@@ -1411,6 +1411,10 @@ def test_k6_binary_env_sets_coverage_instrumented_marker():
     assert env["RUST_TEST_THREADS"] == "4"
     assert env["CARGO_PKG_NAME"] == "sw-core"
     assert env["CARGO_MANIFEST_DIR"] == str(Path("/repo/crates/sw-core"))
+    # 測試內的巢狀 cargo 必須沿用 repo 釘住的工具鏈，不得依相依套件的 rust-toolchain.toml 自行補裝元件
+    assert f'channel = "{env["RUSTUP_TOOLCHAIN"]}"' in (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8")
+    kept = runner.binary_env({"PATH": "/usr/bin", "RUSTUP_TOOLCHAIN": "custom"}, b, threads="4")
+    assert kept["RUSTUP_TOOLCHAIN"] == "custom"
 
 
 def test_k6_console_echo_latency_enables_show_output_for_t9_logs(tmp_path):

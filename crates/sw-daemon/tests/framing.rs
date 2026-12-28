@@ -548,6 +548,7 @@ fn stop_bounds_total_write_time_with_trickle_reader() {
     let reader = {
         let done = done.clone();
         let mut c2 = c.try_clone().unwrap();
+        c2.set_read_timeout(Some(Duration::from_secs(60))).unwrap();  // 覆蓋率插樁下，第一個位元組可能要等數秒的編碼
         std::thread::spawn(move || {
             let mut buf = vec![0u8; 16 * 1024];
             while !done.load(Ordering::SeqCst) {
