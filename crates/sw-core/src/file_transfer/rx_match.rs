@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use super::templates::{checksum_marks, MD5_SENTINEL};
+use super::templates::{checksum_mark, MD5_SENTINEL};
 use sw_proto::pycompat::{py_is_space, strip_ansi};
 use sw_proto::pyre::{compile, PyFlags, PyRegex};
 
@@ -88,13 +88,14 @@ fn md5_from_line(line: &str) -> Option<String> {
 
 /// `text` 裡 [`super::templates::checksum_command`] 印出的 digest，小寫。
 ///
-/// 只有一條規則：前標記、32 個十六進位字元、後標記緊緊相接。其他地方的 digest 都不看，中間插進任何文字就是讀不到。
+/// 只看這次傳輸的標記之後、結果標記之前，逐行套用 Python 的規則（`md5_from_line`）。與 Python 只有一處不同：這一段有兩個以上
+/// 不同的 digest 時（log 剛好插進來），不知道是哪一個，回 `None`。
 pub fn checksum_in(text: &str, id: &str) -> Option<String> {
-    let [open, close] = checksum_marks(id);
-    text.match_indices(&open).find_map(|(at, _)| {
-        let (digest, rest) = text[at + open.len()..].split_at_checked(32)?;
-        (rest.starts_with(&close) && digest.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digest.to_ascii_lowercase())
-    })
+    let (_, own) = text.split_once(&checksum_mark(id))?;
+    let (own, _) = own.split_once("SW_XFER_MD5_")?;
+    let mut digests = sw_proto::pycompat::splitlines(own).into_iter().filter_map(md5_from_line);
+    let digest = digests.next()?;
+    digests.all(|other| other == digest).then_some(digest)
 }
 
 /// 只看得到回顯的開頭時，用來辨認的字元數。
@@ -212,33 +213,54 @@ mod tests {
     fn checksum_is_only_read_between_the_marks() {
         let (id, digest) = ("ft-0123abcd", "0123456789abcdef0123456789ABCDEF");
         let other = "00000000000000000000000000000000";
-        let [open, close] = t::checksum_marks(id);
-        for before in ["", "[ 1.2] usb:", "ffff", "\\", "00000000000000000000000000000000  -\r\n"] {
-            for after in ["", "\r\n", "[ 1.2] usb", "ffff"] {
-                let text = format!("{before}{open}{digest}{close}{after}");
-                assert_eq!(checksum_in(&text, id), Some(digest.to_ascii_lowercase()), "{text:?}");
+        let (mark, end) = (t::checksum_mark(id), "\r\nSW_XFER_MD5_42\r\n");
+        let found = Some(digest.to_ascii_lowercase());
+        // 標記之間：一行合法的 digest，前後可以有不是 digest 的行。
+        for own in [
+            format!("{digest}  -"),
+            format!("{digest}\t-"),
+            format!("{digest} *-"),
+            digest.to_string(),
+            format!("\\{digest}  a"),
+            format!("  {digest}  -"),
+            format!("\r\n{digest}  -"),
+            format!("[ 1.2] usb\r\n{digest}  -"),
+            format!("build {other}\r\n{digest}  -"),
+            format!("{digest}  -\r\n[ 1.2] {other}"),
+            format!("{digest}  -\r\n{digest}  -"),
+            format!("{digest}  -\r\n{}  -", digest.to_ascii_lowercase()),
+        ] {
+            // 標記之外：什麼都不影響。
+            for before in ["", "[ 1.2] usb:", "ffff", "\\", "00000000000000000000000000000000  -\r\n", "SW_XFER_MD5_42\r\n"] {
+                for after in ["", "00000000000000000000000000000000  -\r\n"] {
+                    let text = format!("{before}{mark}{own}{end}{after}");
+                    assert_eq!(checksum_in(&text, id), found, "{text:?}");
+                }
             }
         }
+        assert_eq!(checksum_in(&format!("{mark}{digest}SW_XFER_MD5_42"), id), found, "沒有換行");
         let short = &digest[1..];
-        let [wrong_open, wrong_close] = t::checksum_marks("ft-0123abce");
+        let wrong_mark = t::checksum_mark("ft-0123abce");
         for text in [
-            format!("{open}{digest}"),
-            format!("{open}{digest}\r\n"),
-            format!("{open}{digest}  -\r\n"),
-            format!("{open}{digest}  -{close}"),
-            format!("{open}{other}\r\n{digest}{close}"),
-            format!("{open}{other}  -\r\n{digest}{close}"),
-            format!("{open}{digest}[ 1.2] usb\r\n{close}"),
-            format!("{open}\r\n{digest}{close}"),
-            format!("{open} {digest}{close}"),
-            format!("{open}{short}{close}"),
-            format!("{open}0{digest}{close}"),
-            format!("{open}{short}é{close}"),
-            format!("{wrong_open}{digest}{close}"),
-            format!("{open}{digest}{wrong_close}"),
-            format!("{open}{close}"),
-            format!("{digest}{close}"),
-            format!("{digest}  -\r\n"),
+            // 沒有合法的行。
+            format!("{mark}SW_XFER_MD5_43\r\n"),
+            format!("{mark}{end}"),
+            format!("{mark}{short}  -{end}"),
+            format!("{mark}0{digest}  -{end}"),
+            format!("{mark}{short}é  -{end}"),
+            format!("{mark}{digest}[ 1.2] usb\r\n  -{end}"),
+            format!("{mark}{}[ 1.2] usb\r\n{}  -{end}", &digest[..16], &digest[16..]),
+            format!("{mark}tool build {digest}{end}"),
+            format!("{mark}\\\\{digest}  -{end}"),
+            // 兩個不同的 digest。
+            format!("{mark}{other}\r\n{digest}  -{end}"),
+            format!("{mark}{digest}  -\r\n{other}  -{end}"),
+            format!("{mark}{digest}  -\r\n{digest}  -\r\n{other}  -{end}"),
+            // 少了標記。
+            format!("{mark}{digest}  -\r\n"),
+            format!("{wrong_mark}{digest}  -{end}"),
+            format!("{digest}  -{end}"),
+            format!("{digest}  -{end}{mark}"),
         ] {
             assert_eq!(checksum_in(&text, id), None, "{text:?}");
         }
@@ -246,13 +268,13 @@ mod tests {
 
     /// 回顯在任何位置被另一段文字打斷，都湊不出標記。
     #[test]
-    fn echo_never_contains_the_checksum_marks() {
+    fn echo_never_contains_the_checksum_mark() {
         let id = "ft-0123abcd";
         let cmd = t::checksum_command("/tmp/a", id);
         for at in (0..=cmd.len()).filter(|at| cmd.is_char_boundary(*at)) {
             for log in ["", "0123456789abcdef0123456789abcdef  -\r\n", "=0123456789abcdef0123456789abcdef  -\r\n"] {
                 let text = format!("{}{log}{}", &cmd[..at], &cmd[at..]);
-                assert!(!text.contains(&t::checksum_marks(id)[0]), "{text}");
+                assert!(!text.contains(&t::checksum_mark(id)), "{text}");
             }
         }
     }

@@ -1,8 +1,8 @@
 """`bb_l15` 假 DUT 的傳檔命令解析（純函式，不啟動 daemon，也不需要 PTY）。
 
 傳檔命令的結尾會印出結果標記，寫法依版本不同：Python 與 0.5.2 以前只在成功時印，Rust 0.5.3 起成敗都印。假 DUT 只能去掉
-結尾的這一段；檔名可以含有 `;`、`&&`，甚至與標記相同的文字。讀 checksum 的命令 Rust 0.5.3 起另有寫法：從 stdin 讀，digest
-印在這次傳輸專屬的兩個標記中間。
+結尾的這一段；檔名可以含有 `;`、`&&`，甚至與標記相同的文字。讀 checksum 的命令 Rust 0.5.3 起另有寫法：從 stdin 讀，
+md5sum 的輸出印在這次傳輸專屬的標記後面，之後是結果標記。
 """
 
 from __future__ import annotations
@@ -58,11 +58,10 @@ def test_file_name_is_not_cut_at_the_result_mark(tmp_path: Path, trailer: str, n
     digest = hashlib.md5(DATA * 2).hexdigest()
     assert run(f"md5sum {quoted}", "MD5") == f"{digest}  {name}\r\nSW_XFER_MD5_42\r\n".encode()
     marked = (
-        "(set -f +ex; command unset IFS; printf SW'_ft-0123abcd=%b=ft-0123abcd\\n' "
-        f"$(md5sum < {quoted}; printf ' \\\\nSW_XFER_MD5_%s\\\\n' $((42+$?))))"
+        "(set +ex; printf SW'_ft-0123abcd=%s\\n' "
+        f"\"$(md5sum < {quoted}; echo \"SW_XFER_MD5_$((42+$?))\")\")"
     )
-    fields = (digest, "-", "\r\nSW_XFER_MD5_42\r\n")
-    expected = "".join(f"SW_ft-0123abcd={field}=ft-0123abcd\r\n" for field in fields).encode()
+    expected = f"SW_ft-0123abcd={digest}  -\r\nSW_XFER_MD5_42\r\n".encode()
     assert bb._target_command(marked, files, tmp_path) == (expected, False)
     assert run(f"mv {quoted} /tmp/moved", "MV") == b"SW_XFER_MV_42\r\n"
     assert files == {"/tmp/moved": DATA * 2}

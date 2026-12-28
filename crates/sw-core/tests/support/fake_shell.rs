@@ -421,12 +421,12 @@ impl FakeShell {
             return self.run_chunk(rest);
         }
         if let Some((path, before, after)) = md5_target(cmd) {
-            let run = |shown: String| if before.is_empty() { shown } else { format!("{shown}{before}{after}\n") };
+            // 失敗時 md5sum 沒有輸出，結果標記緊接在 `before` 後面（由 `run` 補上）。
             if !self.caps.md5sum {
-                return run("sh: md5sum: not found\n".into());
+                return format!("sh: md5sum: not found\n{before}");
             }
             return match self.files.get(&path) {
-                None => run(format!("md5sum: {path}: No such file or directory\n")),
+                None => format!("md5sum: {path}: No such file or directory\n{before}"),
                 Some(d) => {
                     let mut h = t::md5_hex(d);
                     if self.caps.corrupt_md5 {
@@ -572,17 +572,16 @@ impl FakeShell {
 
 /// 讀 checksum 的命令 → `(檔案, digest 之前, digest 之後)`；其他命令為 `None`。
 ///
-/// 兩種寫法：`md5sum <檔案>`（Python 的樣板，digest 之後是分隔與檔名），以及把 digest 印在兩個標記中間的寫法。後者在真的
-/// shell 上還會印出 md5sum 的其他欄位，見 `v053_final_bugs2.rs` 的 `j5_checksum_does_not_depend_on_the_state_of_the_shell`。
+/// 兩種寫法：`md5sum <檔案>`（Python 的樣板），以及先印這次傳輸的標記、讓 `md5sum` 讀 stdin 的寫法。後者在真的 shell 上的
+/// 輸出見 `v053_final_bugs2.rs` 的 `j5_checksum_does_not_depend_on_the_state_of_the_shell`。
 fn md5_target(cmd: &str) -> Option<(String, String, String)> {
     if let Some(rest) = cmd.strip_prefix("md5sum ") {
         let (path, _) = unquote_first(rest);
         return Some((path.clone(), String::new(), format!("  {path}")));
     }
-    let (id, rest) = cmd.split_once(" printf SW'_")?.1.split_once("=%b=")?;
-    let (path, _) = unquote_first(rest.split_once(" $(md5sum < ")?.1);
-    let [open, close] = t::checksum_marks(id);
-    Some((path, open, close))
+    let (id, rest) = cmd.split_once(" printf SW'_")?.1.split_once("=%s")?;
+    let (path, _) = unquote_first(rest.split_once("$(md5sum < ")?.1);
+    Some((path, t::checksum_mark(id), "  -".to_string()))
 }
 
 /// 不論成敗都印標記的命令（[`t::with_status`]、[`t::checksum_command`]）所用的標記前綴；其他命令為 `None`。

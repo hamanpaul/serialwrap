@@ -348,7 +348,9 @@ impl<'a> Session<'a> {
     /// `_remote_md5`。
     fn remote_md5(&mut self, path: &str, prefix: &str) -> Res<Option<String>> {
         let cmd = t::checksum_command(path, prefix);
-        let done = self.run(&cmd, &format!("{prefix}-md5"), "SW_XFER_MD5_", None)?;
+        let pre = self.port.rx_snapshot_len();
+        self.send(&cmd, &format!("{prefix}-md5"), None)?;
+        let done = self.finish(pre, &ResultMarks::checksum(&cmd, prefix), None)?;
         Ok(if done.ok() { m::checksum_in(&done.text, prefix) } else { None })
     }
 

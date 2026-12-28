@@ -5,7 +5,7 @@
 
 use std::sync::LazyLock;
 
-use super::templates::{ENCODER_FAILURE_SENTINEL, SENTINEL_BEGIN, SENTINEL_END};
+use super::templates::{checksum_mark, ENCODER_FAILURE_SENTINEL, SENTINEL_BEGIN, SENTINEL_END};
 use sw_proto::pyre::{compile, PyFlags, PyRegex};
 
 /// 命令執行之後才會完整出現的標記。
@@ -73,12 +73,20 @@ pub struct ResultMarks {
     /// `(標記, 命令文字本身是否含有完整的標記)`。後者（例如檔名就叫 `SW_XFER_MV_42`）會出現在回顯與錯誤訊息裡，標記要
     /// 獨立成行才算。
     marks: Vec<(Mark, bool)>,
+    /// 標記緊接在這段文字之後也算獨立成行。
+    lead: Option<String>,
 }
 
 impl ResultMarks {
     pub fn new(cmd: &str, marks: &[Mark]) -> Self {
         let in_cmd = |mark: Mark| cmd.match_indices(mark.needle()).any(|(at, _)| mark.parse(&cmd[at..]).is_some());
-        ResultMarks { marks: marks.iter().map(|mark| (*mark, in_cmd(*mark))).collect() }
+        ResultMarks { marks: marks.iter().map(|mark| (*mark, in_cmd(*mark))).collect(), lead: None }
+    }
+
+    /// 讀 checksum 的命令（[`super::templates::checksum_command`]）的結果標記。`md5sum` 失敗而沒有輸出時，它緊接在這次傳輸
+    /// 的標記後面，前面沒有換行。
+    pub fn checksum(cmd: &str, id: &str) -> Self {
+        ResultMarks { lead: Some(checksum_mark(id)), ..Self::new(cmd, &[Mark::Status("SW_XFER_MD5_")]) }
     }
 
     /// `text`（這筆命令送出之後的 RX）中最先出現的結果標記；可以接在沒有換行的 log 後面，後面也可以直接接 log。
@@ -87,7 +95,9 @@ impl ResultMarks {
             text.match_indices(mark.needle()).find_map(|(start, _)| {
                 let (len, ok) = mark.parse(&text[start..])?;
                 let end = start + len;
-                let alone = (start == 0 || text[..start].ends_with('\n'))
+                let before = &text[..start];
+                let after_lead = self.lead.as_ref().is_some_and(|lead| before.ends_with(lead.as_str()));
+                let alone = (before.is_empty() || before.ends_with('\n') || after_lead)
                     && (text[end..].starts_with('\n') || text[end..].starts_with("\r\n"));
                 (alone || !own_line).then_some(Found { mark: index, ok, start, end })
             })
@@ -145,5 +155,24 @@ mod tests {
         assert_eq!(find(&format!("{cmd}\r\nSW_XFER_MV_43\n# "), cmd), Some((false, "SW_XFER_MV_43")));
         // 只有同一種標記受限。
         assert_eq!(find("log===SW_XFER_END===", cmd), Some((true, "===SW_XFER_END===")));
+    }
+
+    /// 讀 checksum 而檔名就含有完整的標記：緊接在這次傳輸的標記後面也算獨立，其他位置照舊。
+    #[test]
+    fn checksum_mark_may_be_glued_to_the_transfer_mark() {
+        let id = "ft-0123abcd";
+        let cmd = super::super::templates::checksum_command("/tmp/SW_XFER_MD5_42", id);
+        let marks = ResultMarks::checksum(&cmd, id);
+        for (text, expect) in [
+            ("SW_ft-0123abcd=SW_XFER_MD5_43\r\n", Some(false)),
+            ("log SW_ft-0123abcd=SW_XFER_MD5_169\n", Some(false)),
+            ("SW_ft-0123abcd=0123  -\r\nSW_XFER_MD5_42\r\n", Some(true)),
+            ("SW_ft-0123abcd=SW_XFER_MD5_43", None),
+            ("SW_ft-0123abce=SW_XFER_MD5_42\r\n", None),
+            ("sh: can't open /tmp/SW_XFER_MD5_42\r\n", None),
+            (cmd.as_str(), None),
+        ] {
+            assert_eq!(marks.find(text).map(|found| found.ok), expect, "{text:?}");
+        }
     }
 }
