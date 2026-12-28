@@ -1,6 +1,6 @@
 //! 分享端狀態機；所有等待都經 `tick`，停止、期限與 provider 退出在任何階段都看得到。
 use super::{
-    relay::Relay, DaemonChild, DaemonState, Device, End, Failure, Invitation, Parts, Plan, ProbeState, ProviderChild,
+    relay::Relay, DaemonChild, DaemonState, Device, End, Failure, Holder, Invitation, Parts, Plan, ProbeState, ProviderChild,
     ProviderState, CLEANUP_PENDING, DAEMON_DOWN, EXCLUDED, PROBE_FAILED, PROVIDER_UNAVAILABLE,
 };
 use crate::{
@@ -20,6 +20,8 @@ const POLL: Duration = Duration::from_millis(200);
 const REPORT_LIMIT: Duration = Duration::from_secs(30);
 /// 已取得 COM 但登入／接線未完成的期限；自最後一次「被占用」起算，占用本身不設期限。
 const ATTACH_LIMIT: Duration = Duration::from_secs(300);
+/// 等候占用者查詢的期限；查不完就說未知。
+const HOLDER_LIMIT: Duration = Duration::from_secs(5);
 const PROVIDER_LIMIT: Duration = Duration::from_secs(60);
 const PROBE_LIMIT: Duration = Duration::from_secs(120);
 const CONSOLE_LIMIT: Duration = Duration::from_secs(10);
@@ -64,6 +66,15 @@ fn find(reply: &Value, com: &str) -> Option<Row> {
 }
 fn usable(state: &str) -> bool {
     matches!(state, "READY" | "ATTACHED")
+}
+/// 占用提示；只有查得到證據的程式才列出。檔名由對方決定，不得帶控制字元到使用者的終端。
+fn occupied(com: &str, holders: &[Holder]) -> String {
+    let names: Vec<String> = holders.iter()
+        .map(|h| format!("{}（pid {}）", h.name.chars().filter(|c| !c.is_control()).take(80).collect::<String>(), h.pid)).collect();
+    if names.is_empty() {
+        return format!("{com} 尚無法獨占，持有者未知。請在直接連 {com} 的終端中斷連線；正在等候……");
+    }
+    format!("{com} 尚無法獨占，持有者是 {}。請在該程式中斷與 {com} 的連線；正在等候……", names.join("、"))
 }
 /// 閘道、console 轉接與狀態機共同看到的 daemon；只有狀態機能改變階段。
 struct Link {
@@ -254,15 +265,24 @@ impl Host<'_> {
     }
     /// 啟動隔離 daemon 並等到所選 COM 可用，但還不開放使用；第一次啟動與重建共用。
     fn launch(&mut self) -> Result<Row, Halt> {
+        let row = self.attach();
+        // 任何離開的路徑都不留下查詢。
+        self.p.holders.stop();
+        row
+    }
+    fn attach(&mut self) -> Result<Row, Halt> {
         let child = self.p.daemons.start()?;
         self.daemon = Some(child.clone());
         let begun = self.p.timer.now();
         let mut idle = begun;
-        let mut told = false;
+        // 占用者查詢開始的時間，以及是否已說明過；一次啟動只查一次、說一次。
+        let (mut asked, mut told) = (None, false);
         let mut rpc: Option<Box<dyn Daemon>> = None;
         let mut last = String::from("未知");
         loop {
             match child.state() {
+                // 認不出身分的埠一被占用，daemon 就會結束；先說出是誰占用，再回報原因。
+                DaemonState::Exited if asked.is_some() && !told => {}
                 DaemonState::Exited => {
                     return Err(child.reason().unwrap_or_else(|| Failure::new(DAEMON_DOWN, "隔離 daemon 在接上 COM 之前結束")).into());
                 }
@@ -273,11 +293,10 @@ impl Host<'_> {
                 DaemonState::Up => {
                     if child.busy() {
                         idle = self.p.timer.now();
-                        if !told {
-                            told = true;
+                        if asked.is_none() {
+                            asked = Some(idle);
                             self.phase("waiting");
-                            let com = &self.plan.com;
-                            self.p.screen.progress(&format!("{com} 尚無法獨占，持有者未知。請在直接連 {com} 的終端中斷連線；正在等候……"));
+                            self.p.holders.start(child.pid());
                         }
                     }
                     if rpc.is_none() {
@@ -298,6 +317,14 @@ impl Host<'_> {
                     if self.elapsed(idle) >= ATTACH_LIMIT {
                         return Err(Failure::new(DAEMON_DOWN, format!("{} 沒有在期限內就緒（狀態 {last}）", self.plan.com)).into());
                     }
+                }
+            }
+            if let Some(since) = asked.filter(|_| !told) {
+                let found = self.p.holders.poll();
+                if found.is_some() || self.elapsed(since) >= HOLDER_LIMIT {
+                    told = true;
+                    self.p.holders.stop();
+                    self.p.screen.progress(&occupied(&self.plan.com, &found.unwrap_or_default()));
                 }
             }
             self.tick(POLL)?;

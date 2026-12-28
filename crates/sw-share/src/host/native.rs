@@ -352,13 +352,72 @@ fn note(notes: &mut Notes, line: &str) {
     }
 }
 
-struct NativeHolders;
-impl Holders for NativeHolders {
-    fn start(&mut self, _daemon: u32) {}
-    fn poll(&mut self) -> Option<Vec<Holder>> {
-        Some(Vec::new())
+/// 私有參數：supervisor 以它重新執行同目錄的 `serialwrap-share`，查詢誰占用了 COM。
+const LOOKUP: &str = "port-holders";
+#[derive(serde::Deserialize)]
+struct Lookup {
+    com: String,
+    ours: Vec<u32>,
+}
+#[derive(serde::Deserialize)]
+struct Found {
+    pid: u32,
+    name: String,
+}
+/// 查詢行程本身：stdin 收一行要求，stdout 回一行清單；任何失敗都是空清單。卡住的執行緒隨行程結束。
+fn lookup() -> i32 {
+    let asked = read_line(&mut io::stdin().lock(), 4096).ok().flatten().and_then(|raw| serde_json::from_slice::<Lookup>(&raw).ok());
+    let found = asked.and_then(|a| share_host::port_holders(&canonical_com(&a.com)?, &a.ours).ok()).unwrap_or_default();
+    print(&found.iter().map(|h| json!({"pid":h.pid,"name":h.name})).collect())
+}
+/// 每次查詢都在一個用完即丟的行程進行：名稱查詢可能永遠不返回，只有結束行程才收得回來。
+struct NativeHolders {
+    program: PathBuf,
+    com: String,
+    children: Children,
+    running: Option<(Mutex<Child>, mpsc::Receiver<Vec<Holder>>)>,
+    /// 曾有查詢行程無法確認結束；之後不再啟動新的，避免越積越多。
+    lost: bool,
+}
+impl NativeHolders {
+    fn launch(&self, daemon: u32) -> io::Result<(Mutex<Child>, mpsc::Receiver<Vec<Holder>>)> {
+        let mut command = Process::new(&self.program);
+        command.arg(LOOKUP).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        share_host::isolate(&mut command);
+        let mut child = command.spawn()?;
+        // 收到要求之前它不會結束，因此一定記得到身分。
+        recorded(&self.children, "serialwrap-share", &mut child)?;
+        let (ask, answer) = (child.stdin.take(), child.stdout.take());
+        if let Some(mut ask) = ask {
+            let _ = writeln!(ask, "{}", json!({"com":self.com,"ours":[std::process::id(), daemon]}));
+        }
+        let (send, receive) = mpsc::channel();
+        thread::spawn(move || {
+            let raw = answer.and_then(|answer| read_line(&mut BufReader::new(answer), 65536).ok().flatten());
+            let rows = raw.and_then(|raw| serde_json::from_slice::<Vec<Found>>(&raw).ok()).unwrap_or_default();
+            let _ = send.send(rows.into_iter().filter(|r| !r.name.is_empty()).map(|r| Holder { pid: r.pid, name: r.name }).collect());
+        });
+        Ok((Mutex::new(child), receive))
     }
-    fn stop(&mut self) {}
+}
+impl Holders for NativeHolders {
+    fn start(&mut self, daemon: u32) {
+        self.stop();
+        self.running = if self.lost { None } else { self.launch(daemon).ok() };
+    }
+    fn poll(&mut self) -> Option<Vec<Holder>> {
+        match self.running.as_ref().map(|(_, answer)| answer.try_recv()) {
+            Some(Err(mpsc::TryRecvError::Empty)) => None,
+            Some(Ok(found)) => Some(found),
+            _ => Some(Vec::new()),
+        }
+    }
+    fn stop(&mut self) {
+        if let Some((child, _)) = self.running.take() {
+            let _ = held(&child).kill();
+            self.lost |= !reaped(&child, Duration::from_secs(1));
+        }
+    }
 }
 
 struct NativeProvider {
@@ -630,6 +689,9 @@ fn lock(home: &Home, limit: Duration) -> Result<Option<sw_pal::fs_ops::FileLockG
 
 /// `serialwrap share …` 的入口；第一個參數固定是主 CLI 轉交時保留的 `share`。
 pub fn main(args: &[OsString]) -> i32 {
+    if matches!(args, [only] if only == LOOKUP) {
+        return lookup();
+    }
     let args: Option<Vec<String>> = args.iter().map(|a| a.to_str().map(str::to_string)).collect();
     let parsed = match args.as_deref() {
         Some([first, rest @ ..]) if first == "share" => parse(rest),
@@ -766,7 +828,7 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         let stop_command = format!("& '{}' share stop", site.program("serialwrap").display().to_string().replace('\'', "''"));
         let parts = Parts {
             daemons: Box::new(NativeDaemons { program: site.program("serialwrapd"), root, com: com.clone(), registry: site.registry.clone(), approved, children: home.children(&journal), stuck: stuck.clone() }),
-            holders: Box::new(NativeHolders),
+            holders: Box::new(NativeHolders { program: site.program("serialwrap-share"), com: com.clone(), children: home.children(&journal), running: None, lost: false }),
             providers: Box::new(NativeProviders { places: site.provider().into(), dir, digest: site.digest.clone(), pinned: None, children: home.children(&journal), stuck: stuck.clone() }),
             public: Box::new(Dial { fake: site.fake.clone(), reply: None }),
             timer: Arc::new(WallTimer {

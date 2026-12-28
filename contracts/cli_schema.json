@@ -3517,6 +3517,16 @@
       "share status"
     ],
     "dispatch": "主 CLI 只看第一個參數是否為 share；Windows 上把含 share 的完整參數原樣轉交同目錄的 serialwrap-share.exe（安裝根 bin 沒有時，用同一安裝根同版本的 versions/<版本>/bin）並回傳其結束碼，不解析內容。其他平台或缺檔回 SHARE_UNSUPPORTED。serialwrap-share 無參數時仍是 x-rust-share-helper。",
+    "holder_lookup": {
+      "argv": [
+        "port-holders"
+      ],
+      "visibility": "supervisor 重新執行自己的執行檔時使用的私有參數，不是使用者命令",
+      "stdin": "一行 {\"com\":\"COM<n>\",\"ours\":[本次分享自己的 pid]}",
+      "stdout": "一行 [{\"pid\":<n>,\"name\":\"<執行檔名稱>\"}]；證明不了、無法查詢或要求不合法時為 []",
+      "proof": "以目前使用者的權限讀取 handle 資訊，只有持有的物件名稱與該 COM 的裝置物件完全相同才列出；不提權、不注入、不終止對方",
+      "limits": "五秒內沒有回答就結束查詢行程並顯示持有者未知"
+    },
     "order": [
       "verify provider digest",
       "isolated daemon READY or ATTACHED",

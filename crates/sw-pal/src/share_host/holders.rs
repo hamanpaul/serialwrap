@@ -1,14 +1,35 @@
 //! 占用者查詢的判定（Windows）：解讀系統的 handle 清單、限時逐筆詢問、比對裝置物件。
 //! 判定與限時不碰作業系統，兩個平台都執行測試。
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
+
+/// 讀或寫資料的權限；只能查詢屬性的 handle 不會占用序列埠。
+const DATA: u64 = 0x3;
+/// 清單每一筆的欄位數，各 8 位元組：物件位址、pid、handle、（權限 32 位元、建立堆疊 16 位元、類型 16 位元）、屬性。
+const FIELDS: usize = 5;
 
 /// 從系統的 handle 清單取出值得詢問的（pid、handle）；`None` 表示清單無法解讀。
-pub fn candidates(_list: &[u64], _own: (u32, u64), _ours: &[u32]) -> Option<Vec<(u32, u64)>> {
-    None
+///
+/// 開頭兩欄是筆數與保留值。「檔案」類型的編號隨 Windows 版本改變，以自己確定是檔案的 handle（`own`）反查。
+/// 不能用常見的權限值 0x0012019F 排除 pipe：序列埠以讀寫方式開啟時也是這個值。
+pub fn candidates(list: &[u64], own: (u32, u64), ours: &[u32]) -> Option<Vec<(u32, u64)>> {
+    let (head, rows) = list.split_at_checked(2)?;
+    let len = usize::try_from(head[0]).ok()?.checked_mul(FIELDS)?;
+    let rows = || rows.get(..len).map(|rows| rows.chunks_exact(FIELDS));
+    let kind = |row: &[u64]| row[3] >> 48;
+    let file = rows()?.find(|row| (row[1], row[2]) == (u64::from(own.0), own.1)).map(kind)?;
+    Some(rows()?.filter(|row| kind(row) == file && row[3] & DATA != 0)
+        .filter_map(|row| Some((u32::try_from(row[1]).ok()?, row[2])))
+        .filter(|(pid, _)| *pid != own.0 && !ours.contains(pid)).collect())
 }
 /// 逐筆詢問的界限。
 pub struct Limits {
-    /// 這段時間沒有任何一筆完成，就視為卡住，另開執行緒繼續往下問。
+    /// 這段時間沒有任何一筆完成，就視為卡住，加開執行緒繼續往下問。
     pub stuck: Duration,
     /// 全部發出之後，再等這段時間給還沒回答的。
     pub last: Duration,
@@ -16,12 +37,47 @@ pub struct Limits {
     pub threads: usize,
 }
 /// 對 `0..count` 逐一呼叫 `ask`，收集有答案的；卡住的那幾筆不影響其餘各筆。
-pub fn sweep<T: Send + 'static>(_count: usize, _limits: &Limits, _ask: impl Fn(usize) -> Option<T> + Send + Sync + 'static) -> Vec<T> {
-    Vec::new()
+///
+/// 卡住的執行緒無法收回，只能隨行程結束，所以呼叫端必須是用完即丟的行程。
+pub fn sweep<T: Send + 'static>(count: usize, limits: &Limits, ask: impl Fn(usize) -> Option<T> + Send + Sync + 'static) -> Vec<T> {
+    let begun = Instant::now();
+    let (send, receive) = mpsc::channel();
+    let (next, ask) = (Arc::new(AtomicUsize::new(0)), Arc::new(ask));
+    let (mut threads, mut done, mut found) = (0, 0, Vec::new());
+    let mut widen = true;
+    while done < count {
+        if std::mem::take(&mut widen) {
+            // 每次加倍：很多筆同時卡住時，也能很快問到後面的。
+            for _ in threads..(threads * 2).clamp(1, limits.threads) {
+                threads += 1;
+                let (send, next, ask) = (send.clone(), next.clone(), ask.clone());
+                std::thread::spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= count || send.send(ask(i)).is_err() {
+                        return;
+                    }
+                });
+            }
+        }
+        let left = limits.total.saturating_sub(begun.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        let issued = next.load(Ordering::SeqCst) >= count;
+        match receive.recv_timeout(left.min(if issued { limits.last } else { limits.stuck })) {
+            Ok(answer) => {
+                done += 1;
+                found.extend(answer);
+            }
+            Err(_) if issued => break,
+            Err(_) => widen = true,
+        }
+    }
+    found
 }
 /// `object` 是否就是 `device` 這個裝置物件；兩者都是物件管理員給的完整名稱。
-pub fn same_device(_device: &str, _object: &str) -> bool {
-    false
+pub fn same_device(device: &str, object: &str) -> bool {
+    device.starts_with(r"\Device\") && device.eq_ignore_ascii_case(object)
 }
 
 #[cfg(test)]

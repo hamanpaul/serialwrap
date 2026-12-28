@@ -1,5 +1,8 @@
 //! Windows 正式實作：限使用者 DACL、kill-on-close Job Object、named pipe 控制通道。
-use super::{listed, Ending, PortHolder, ProcessMark};
+use super::{
+    holders::{self, Limits},
+    listed, Ending, PortHolder, ProcessMark,
+};
 use crate::fs_ops::windows as acl;
 use std::{
     fs::File,
@@ -14,16 +17,19 @@ use std::{
     ptr,
     time::{Duration, Instant},
 };
-use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+use windows_sys::Wdk::{
+    Foundation::{NtQueryObject, OBJECT_NAME_INFORMATION},
+    System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation, SYSTEM_INFORMATION_CLASS},
+};
 use windows_sys::Win32::{
     Foundation::{
-        CloseHandle, SetHandleInformation, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY,
+        CloseHandle, DuplicateHandle, SetHandleInformation, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY,
         ERROR_PIPE_CONNECTED, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
         WAIT_OBJECT_0,
     },
     Security::SECURITY_ATTRIBUTES,
     Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
+        GetFileInformationByHandle, QueryDosDeviceW, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
         FILE_READ_ATTRIBUTES, FILE_SHARE_READ, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
     },
     System::{
@@ -37,7 +43,7 @@ use windows_sys::Win32::{
         },
         Threading::{
             GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
         WindowsProgramming::SYSTEM_PROCESS_INFORMATION,
@@ -130,27 +136,30 @@ const _: () = assert!(
     listed::CREATED == std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, Reserved1) + 24
         && listed::PID == std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessId)
 );
-/// 不開啟行程就取得它的建立時間；意義見 [`listed::created`]。
-fn created_unopened(pid: u32) -> Option<Option<u64>> {
+/// 系統目前的行程或 handle 清單。
+fn system_list(class: SYSTEM_INFORMATION_CLASS) -> Option<Vec<u64>> {
     // 從 512 KB 開始，每次加倍，最多 64 MB。
     for shift in 0..8 {
         let mut list = vec![0u64; (64 << 10) << shift];
         let size = u32::try_from(list.len() * 8).ok()?;
         // SAFETY: list 對齊 8 位元組，可寫入 size 個位元組；不需要實際長度時最後一個參數可為 null。
-        let status = unsafe { NtQuerySystemInformation(SystemProcessInformation, list.as_mut_ptr().cast(), size, ptr::null_mut()) };
-        if status == STATUS_INFO_LENGTH_MISMATCH {
-            continue;
+        let status = unsafe { NtQuerySystemInformation(class, list.as_mut_ptr().cast(), size, ptr::null_mut()) };
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return (status >= 0).then_some(list);
         }
-        // 先以本行程對照兩種來源的建立時間；對不上就不採用，不得把仍在執行的行程當成已結束。
-        // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
-        let own = created(unsafe { GetCurrentProcess() });
-        return if status >= 0 && own.is_some() && listed::created(&list, std::process::id()) == Some(own) {
-            listed::created(&list, pid)
-        } else {
-            None
-        };
     }
     None
+}
+/// 不開啟行程就取得它的建立時間；意義見 [`listed::created`]。
+fn created_unopened(pid: u32) -> Option<Option<u64>> {
+    let list = system_list(SystemProcessInformation)?;
+    // 先以本行程對照兩種來源的建立時間；對不上就不採用，不得把仍在執行的行程當成已結束。
+    // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
+    let own = created(unsafe { GetCurrentProcess() });
+    if own.is_none() || listed::created(&list, std::process::id()) != Some(own) {
+        return None;
+    }
+    listed::created(&list, pid)
 }
 pub fn end(mark: &ProcessMark, limit: Duration) -> Ending {
     let query = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
@@ -183,8 +192,69 @@ pub fn end(mark: &ProcessMark, limit: Duration) -> Ending {
 pub fn open_pinned(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
 }
-pub fn port_holders(_com: &str, _ours: &[u32]) -> io::Result<Vec<PortHolder>> {
-    Err(io::ErrorKind::Unsupported.into())
+/// SystemExtendedHandleInformation；windows-sys 沒有收錄。一般使用者即可查詢。
+const HANDLE_LIST: SYSTEM_INFORMATION_CLASS = 64;
+/// ObjectNameInformation；windows-sys 沒有收錄。
+const OBJECT_NAME: i32 = 1;
+/// 很多行程都有正在等候讀取的 pipe，每一個都可能卡住一條執行緒；上限要夠大才問得到後面的占用者。
+const LIMITS: Limits =
+    Limits { stuck: Duration::from_millis(50), last: Duration::from_millis(300), total: Duration::from_secs(3), threads: 256 };
+/// COM 名稱目前對應的裝置物件，例如 `\Device\VCP0`。
+fn device_of(name: &str) -> io::Result<String> {
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut target = vec![0u16; 4096];
+    // SAFETY: name 以 NUL 結尾；target 可寫入所給的長度。
+    if unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // 可能有多個對應，第一個是目前生效的。
+    let first = target.split(|c| *c == 0).next().unwrap_or_default();
+    String::from_utf16(first).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+/// 對方以同步方式開啟而且正在等候 I/O 時，這個呼叫會等到那次 I/O 結束，可能永遠不返回。
+fn object_name(object: HANDLE) -> Option<String> {
+    // 名稱最多 65,535 位元組，前面是描述它的結構。
+    let mut data = vec![0u64; (64 << 10) / 8 + 2];
+    let size = (data.len() * 8) as u32;
+    // SAFETY: data 對齊 8 位元組，可寫入 size 個位元組。
+    if unsafe { NtQueryObject(object, OBJECT_NAME, data.as_mut_ptr().cast(), size, ptr::null_mut()) } < 0 {
+        return None;
+    }
+    // SAFETY: 成功時 data 開頭就是這個結構，Buffer 指向 data 內長 Length 位元組的 UTF-16 文字；沒有名稱時為 null。
+    let wide = unsafe {
+        let name = &(*data.as_ptr().cast::<OBJECT_NAME_INFORMATION>()).Name;
+        if name.Buffer.is_null() {
+            return None;
+        }
+        std::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2)
+    };
+    String::from_utf16(wide).ok()
+}
+/// 這個 handle 現在確實指向 `device` 時，回傳持有它的程式。名稱與 handle 取自同一個行程物件，pid 換人也不會張冠李戴。
+fn holder(device: &str, pid: u32, handle: u64) -> Option<PortHolder> {
+    let process = open_process(pid, PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION).ok()??;
+    let mut copy: HANDLE = ptr::null_mut();
+    // SAFETY: 不要求任何權限也不繼承的複本；來源行程由 process 持有，輸出欄位可寫。
+    if unsafe { DuplicateHandle(process.as_raw_handle(), handle as usize as HANDLE, GetCurrentProcess(), &mut copy, 0, 0, 0) } == 0 {
+        return None;
+    }
+    // SAFETY: 剛取得的複本由此唯一持有；只借用它的關閉行為。
+    let copy = unsafe { File::from_raw_handle(copy) };
+    let same = object_name(copy.as_raw_handle()).is_some_and(|name| holders::same_device(device, &name));
+    drop(copy);
+    let image = image(process.as_raw_handle()).filter(|_| same)?;
+    Some(PortHolder { pid, name: Path::new(&image).file_name()?.to_str()?.into() })
+}
+pub fn port_holders(com: &str, ours: &[u32]) -> io::Result<Vec<PortHolder>> {
+    let unreadable = || io::Error::from(io::ErrorKind::InvalidData);
+    let device = device_of(com)?;
+    let own = File::open(std::env::current_exe()?)?;
+    let list = system_list(HANDLE_LIST).ok_or_else(unreadable)?;
+    let asked = holders::candidates(&list, (std::process::id(), raw(&own)), ours).ok_or_else(unreadable)?;
+    let mut found = holders::sweep(asked.len(), &LIMITS, move |i| holder(&device, asked[i].0, asked[i].1));
+    found.sort_by_key(|h| h.pid);
+    found.dedup_by_key(|h| h.pid);
+    Ok(found)
 }
 pub fn report_pipe() -> io::Result<(File, File)> {
     let attributes = SECURITY_ATTRIBUTES {
