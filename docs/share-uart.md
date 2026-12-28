@@ -120,7 +120,7 @@ PS> serialwrap share stop --discard-log
 **驗證界線。** `tests/test_share_bootstrap.py` 在 Linux 以 PowerShell 7 執行正式腳本，只替換「平台」區段。以下須在原生 Windows 執行，尚無證據：
 
 - `scripts/stage0/win-pytest.sh -m windows_native tests/test_share_bootstrap.py`：Windows PowerShell 5.1 與 pwsh 執行未替換的腳本，核對路徑含空白與非 ASCII、目錄 ACL、摘要不符、執行中的檔案不被刪除。使用假執行檔與本機 mirror，不開 COM。
-- `sw_pal-<hash>.exe share_host::`：含把自己的子行程設為無權限開啟後，依建立時間判定已結束或保留，以及行程清單的建立時間與正常查詢完全相同；另以 `NUL` 代替 COM，核對只有開著同一個裝置物件的行程才算占用者。不開 COM。
+- `sw_pal-<hash>.exe share_host::`：含把自己的子行程設為無權限開啟後，依建立時間判定已結束或保留，以及行程清單的建立時間與正常查詢完全相同；另以 `NUL` 代替 COM，核對只有開著同一個裝置物件、帳戶與登入方式也相同的行程才算占用者；帳戶不同的情況由測試改寫「執行分享的帳戶」造成，不需要第二個使用者。不開 COM。
 - 乾淨 Windows 11 標準使用者、Ctrl+C 在 Windows 主控台的行為、防毒對一行命令的反應，屬 W7。
 
 ## W7 驗收對照（A1～A9）
