@@ -103,22 +103,25 @@ const ECHO_HEAD: usize = 16;
 /// `text`（送出 `cmd` 之後的 RX）裡這筆命令自己的輸出，也就是最後一次回顯之後的部分；看不到回顯（板子不回顯）就是全部。
 ///
 /// 回顯走完命令才會執行，所以看得到回顯的結尾時從那裡算起，只看得到開頭（命令被截短，或結尾被 log 打斷）時從開頭算起。診斷訊息
-/// 也會引用命令，不是回顯：回顯的開頭在行首或 `prompt` 之後，結尾在行尾，同一行的前面也不會有 shell 錯誤。
+/// 也會引用命令，不是回顯：回顯的開頭在行首或 `prompt` 之後，結尾在行尾，同一行的前面也不會有 shell 錯誤。prompt 裡的目錄
+/// 名稱可能剛好像 shell 錯誤，所以開頭之前以 prompt 字元結尾時仍是 prompt；診斷引用命令之前是引號或冒號。
 pub fn own_output<'a>(text: &'a str, cmd: &str, prompt: &PyRegex) -> &'a str {
-    let line_before = |at: usize| {
-        let line = strip_ansi(text[..at].rsplit(['\r', '\n']).next().unwrap_or_default());
-        SHELL_ERROR.search(&line).is_none().then_some(line)
+    let line_before = |at: usize| strip_ansi(text[..at].rsplit(['\r', '\n']).next().unwrap_or_default());
+    let has_error = |line: &str| SHELL_ERROR.search(line).is_some();
+    let is_prompt = |line: &str| {
+        prompt.search(line).is_some() && (!has_error(line) || line.trim_end().ends_with(['#', '$', '>', '%']))
     };
     let head = cmd.char_indices().nth(ECHO_HEAD).and_then(|(end, _)| {
         after_echo(text, &cmd[..end], |at, _| {
-            line_before(at).is_some_and(|line| line.trim().is_empty() || prompt.search(&line).is_some())
+            let line = line_before(at);
+            line.trim().is_empty() || is_prompt(&line)
         })
     });
     let tail = cmd.rfind("'SW_XFER_").and_then(|start| {
         after_echo(text, &cmd[start..], |at, rest| {
             let next = skip_fold(rest);
             let ends = next.is_empty() || rest[..rest.len() - next.len()].contains(['\r', '\n']);
-            ends && line_before(at).is_some()
+            ends && !has_error(&line_before(at))
         })
     });
     head.into_iter().chain(tail).min_by_key(|rest| rest.len()).unwrap_or(text)
@@ -181,7 +184,8 @@ mod tests {
             assert_eq!(own(&format!("old <{}\r\nnew", &cmd[200..])), "\r\nnew");
             // 只有開頭：在行首或 prompt 之後才算。
             let (piece, rest) = (&cmd[..40], &cmd[ECHO_HEAD..40]);
-            for before in ["", "old\r\n", "old\r", "old\r\n# ", "old\r\n# \x1b[J", "old\r\nroot@t:/# "] {
+            let named = "old\r\nroot@t:/tmp/permission denied# ";
+            for before in ["", "old\r\n", "old\r", "old\r\n# ", "old\r\n# \x1b[J", "old\r\nroot@t:/# ", named] {
                 assert_eq!(own(&format!("{before}{piece}\r\nnew")), format!("{rest}\r\nnew"), "{before:?}");
             }
             // 前一次的回顯完整，這一次只有開頭。
@@ -191,6 +195,7 @@ mod tests {
                 &format!("old {piece}\r\nnew"),
                 &format!("sh: syntax error near '{piece}'\r\n"),
                 &format!("# sh: syntax error near '{piece}'\r\n"),
+                &format!("root@t:/tmp/permission denied# sh: syntax error near '{piece}'\r\n"),
                 &format!("sh: syntax error: {cmd}\r\n"),
                 &format!("sh: syntax error\r\nsh: '{cmd}'\r\n"),
                 "old\r\nnew",
