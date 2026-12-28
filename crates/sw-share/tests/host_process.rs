@@ -618,16 +618,16 @@ fn status_never_guesses_who_is_holding_the_share() {
     std::thread::scope(|scope| {
         for (case, com, daemon, channel, held, free) in cases {
             scope.spawn(move || {
-                let ended = Ended::new();
-                let own = ended.base().join("a".repeat(32));
+                let (ended, generation) = Ended::distinct();
+                let own = ended.base().join(&generation);
                 match com {
                     None => fs::remove_file(ended.base().join("journal.json")).unwrap(),
-                    Some(com) => fs::write(ended.base().join("journal.json"), json!({"generation":"a".repeat(32),"com":com}).to_string()).unwrap(),
+                    Some(com) => fs::write(ended.base().join("journal.json"), json!({"generation":generation,"com":com}).to_string()).unwrap(),
                 }
                 if !daemon {
                     fs::remove_dir_all(own.join("daemon/wal")).unwrap();
                 }
-                let control = channel.then(|| sw_pal::share_host::ControlListener::bind(&own, &"a".repeat(32)).unwrap());
+                let control = channel.then(|| sw_pal::share_host::ControlListener::bind(&own, &generation).unwrap());
                 let lock = sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap();
                 let ask = || {
                     let done = ended.command(0, "status").output().unwrap();
@@ -1387,10 +1387,15 @@ mod terminal {
             assert_eq!(site.daemons().len(), 1, "還沒處置完，不得再開一個 COM");
             assert!(own.join("daemon/wal/raw.wal.ndjson").exists());
 
-            let second = site.share(&["stop", "--discard-log"]);
+            // 後來的停止命令確實遇到有人持有鎖之後，那個視窗才作答。
+            let pause = Pause::new(site.0.path());
+            let mut second = site.share(&["stop", "--discard-log"]);
+            pause.reached(&mut second.child);
             pair.master.try_write(b"\n").unwrap();
             let (code, out, log) = first.finish();
             assert!(code == Some(1) && out.contains("SHARE_CLEANUP_PENDING"), "{out} {log}");
+            assert!(own.join("daemon/wal/raw.wal.ndjson").exists(), "接手之前，任何命令都不得動這份紀錄");
+            pause.resume();
             let (code, out, log) = second.finish();
             assert_eq!((code, serde_json::from_str::<Value>(&out).unwrap()), (Some(0), json!({"ok":true,"com":"COM5"})), "{log}");
             nothing_left_but_the_lock(&site);
