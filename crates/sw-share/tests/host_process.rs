@@ -707,36 +707,49 @@ fn shares_in_both_places_are_settled_one_command_at_a_time() {
     assert!(ended.saved("b.log") && !ended.at("old/journal.json").exists());
     assert_eq!(ended.stop(0, &[]).0, 0);
 }
-/// 連有沒有分享都看不到時，不得說已停止或沒有分享。
+/// 連有沒有分享都看不到時，不得說已停止或沒有分享，也不得動另一處的紀錄。
 #[cfg(all(test, unix))]
 #[test]
 fn a_place_that_cannot_be_checked_is_never_reported_as_no_share() {
-    let ended = Ended::new();
-    let shut = ended.at("shut");
-    let mode = |mode: &str| assert!(Command::new("chmod").arg(mode).arg(&shut).status().unwrap().success());
-    fs::create_dir(&shut).unwrap();
-    fs::rename(ended.base(), shut.join("work")).unwrap();
-    for (name, other) in [("base", "old"), ("old", "base")] {
-        for (action, args) in [("status", &[][..]), ("stop", &["--discard-log"]), ("stop", &[])] {
-            let mut command = ended.command(0, action);
-            let mut site: Value = serde_json::from_slice(&fs::read(ended.at("site.json")).unwrap()).unwrap();
-            site[name] = json!(shut.join("work"));
-            site[other] = json!(ended.at("none"));
-            fs::write(ended.at("site.json"), site.to_string()).unwrap();
-            mode("000");
-            // root 不受目錄權限限制，無法模擬。
-            let seen = fs::symlink_metadata(shut.join("work")).is_ok();
-            let done = command.args(args).output().unwrap();
-            mode("700");
-            if seen {
-                return;
+    // 路徑被一般檔案占住時，任何使用者都查不到；沒有權限的情況 root 不受限制，只有一般使用者能模擬。
+    for no_permission in [false, true] {
+        let ended = Ended::new();
+        let shut = ended.at("shut");
+        let mode = |mode: &str| assert!(Command::new("chmod").arg(mode).arg(&shut).status().unwrap().success());
+        let kept = if no_permission {
+            fs::create_dir(&shut).unwrap();
+            fs::rename(ended.base(), shut.join("work")).unwrap();
+            shut.join("work")
+        } else {
+            fs::write(&shut, "").unwrap();
+            ended.base()
+        };
+        for (name, other) in [("base", "old"), ("old", "base")] {
+            for (action, args) in [("status", &[][..]), ("stop", &["--discard-log"]), ("stop", &[])] {
+                let mut command = ended.command(0, action);
+                let mut site: Value = serde_json::from_slice(&fs::read(ended.at("site.json")).unwrap()).unwrap();
+                site[name] = json!(shut.join("work"));
+                site[other] = json!(if no_permission { ended.at("none") } else { ended.base() });
+                fs::write(ended.at("site.json"), site.to_string()).unwrap();
+                if no_permission {
+                    mode("000");
+                }
+                let seen = fs::symlink_metadata(shut.join("work")).is_ok();
+                let done = command.args(args).output().unwrap();
+                if no_permission {
+                    mode("700");
+                }
+                if seen {
+                    assert!(no_permission, "這個障礙對任何使用者都要成立");
+                    return;
+                }
+                let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
+                assert_eq!((done.status.code(), &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{name} {action} {args:?}：{answer}");
+                assert!(answer["message"].as_str().unwrap().contains(shut.to_str().unwrap()), "要指出是哪個位置：{answer}");
+                assert!(Ended::source_of(&kept, "a"), "{name} {action} {args:?}：{answer}");
             }
-            let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
-            assert_eq!((done.status.code(), &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{name} {action} {args:?}：{answer}");
-            assert!(answer["message"].as_str().unwrap().contains(shut.to_str().unwrap()), "要指出是哪個位置：{answer}");
         }
     }
-    assert!(Ended::source_of(&shut.join("work"), "a"));
 }
 /// 上一場沒有清完，直接再開一場：留下的行程要先結束，才會碰 COM。
 #[test]

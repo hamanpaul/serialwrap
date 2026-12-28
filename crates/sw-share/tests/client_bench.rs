@@ -521,42 +521,53 @@ fn stale_share_alias_cannot_fall_back_to_local_com_remember_failure_rolls_back()
 #[test]
 #[cfg(feature = "test-fakes")]
 fn a_close_that_cannot_update_the_bench_memory_can_be_retried() {
-    let mut f = Fixture::new();
-    let alias = f.connect();
-    f.alias = None;
-    let (work, state) = (f.root.path().join("run/shares").join(&alias), f.root.path().join("state"));
-    let mode = |mode: &str| assert!(Command::new("chmod").arg(mode).arg(&state).status().unwrap().success());
-    let remembered = || {
-        let state: Value = serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap();
-        state.get("benches").unwrap_or(&state).get(&alias).is_some()
-    };
-    mode("500");
-    // root 不受目錄權限限制，無法模擬。
-    if std::fs::File::create(state.join("probe")).is_ok() {
-        mode("700");
-        assert_eq!(f.value(&["connect", &alias, "--close"])["ok"], true);
-        return;
-    }
-    // 第二次時代理早已結束，由命令自己補清；結果必須相同。
-    for _ in 0..2 {
-        let begun = std::time::Instant::now();
-        let reply = f.value(&["connect", &alias, "--close"]);
-        let kept = work.join("record.json").exists();
-        let listed = f.value(&["benches"]);
-        if reply["ok"] == true || !kept {
-            mode("700");
+    // 鎖檔的位置是目錄時，任何使用者都更新不了；目錄不可寫的情況 root 不受限制，只有一般使用者能模擬。
+    for read_only in [false, true] {
+        let mut f = Fixture::new();
+        let alias = f.connect();
+        let (work, state) = (f.root.path().join("run/shares").join(&alias), f.root.path().join("state"));
+        let (memory, lock) = (f.state_path(), state.join("benches.state.json.lock"));
+        let block = |on: bool| {
+            if read_only {
+                assert!(Command::new("chmod").arg(if on { "500" } else { "700" }).arg(&state).status().unwrap().success());
+            } else if on {
+                std::fs::remove_file(&lock).unwrap();
+                std::fs::create_dir(&lock).unwrap();
+            } else {
+                std::fs::remove_dir(&lock).unwrap();
+            }
+        };
+        let remembered = || {
+            let state: Value = serde_json::from_slice(&std::fs::read(&memory).unwrap()).unwrap();
+            state.get("benches").unwrap_or(&state).get(&alias).is_some()
+        };
+        block(true);
+        if read_only && std::fs::File::create(state.join("probe")).is_ok() {
+            block(false);
+            return;
         }
-        assert!(kept, "補清所需的記錄已經不在：{reply}");
-        assert_eq!((&reply["ok"], &reply["error_code"]), (&json!(false), &json!("SHARE_CLEANUP_PENDING")), "{reply}");
-        let message = reply["message"].as_str().unwrap();
-        assert!(message.contains(&format!("connect {alias} --close")) && message.contains("benches.state.json"), "{message}");
-        assert!(begun.elapsed() < std::time::Duration::from_secs(20), "已知失敗就不必等到期限");
-        assert_eq!((&listed["benches"][0]["code"], &listed["benches"][0]["alive"]), (&json!(alias), &json!(false)), "{listed}");
-        assert!(remembered());
+        f.alias = None;
+        // 第二次時代理早已結束，由命令自己補清；結果必須相同。
+        for _ in 0..2 {
+            let begun = std::time::Instant::now();
+            let reply = f.value(&["connect", &alias, "--close"]);
+            let kept = work.join("record.json").exists();
+            let listed = f.value(&["benches"]);
+            if reply["ok"] == true || !kept {
+                block(false);
+            }
+            assert!(kept, "補清所需的記錄已經不在：{reply}");
+            assert_eq!((&reply["ok"], &reply["error_code"]), (&json!(false), &json!("SHARE_CLEANUP_PENDING")), "{reply}");
+            let message = reply["message"].as_str().unwrap();
+            assert!(message.contains(&format!("connect {alias} --close")) && message.contains("benches.state.json"), "{message}");
+            assert!(begun.elapsed() < std::time::Duration::from_secs(20), "已知失敗就不必等到期限");
+            assert_eq!((&listed["benches"][0]["code"], &listed["benches"][0]["alive"]), (&json!(alias), &json!(false)), "{listed}");
+            assert!(remembered());
+        }
+        block(false);
+        assert_eq!(f.value(&["connect", &alias, "--close"])["ok"], true);
+        assert!(!work.exists() && !remembered());
     }
-    mode("700");
-    assert_eq!(f.value(&["connect", &alias, "--close"])["ok"], true);
-    assert!(!work.exists() && !remembered());
 }
 /// 清到一半就中斷的代號：沒有記錄檔、也沒有代理，仍要能用同一個命令清掉。
 #[test]
