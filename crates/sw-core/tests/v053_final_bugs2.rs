@@ -24,6 +24,37 @@
 //!
 //! 最後一列是 G2 的必要代價：只收到一個 prompt 時，「遲到的 prompt」和「不回顯的板子已經做完」看起來完全相同，只能看
 //! 接下來有沒有回顯。只影響不回顯的板子而且命令失敗的時候。
+//!
+//! J2～J4「這一筆命令何時算做完」。G1、G2 仍靠回顯與 prompt 推論失敗，板子不回顯、回答較慢，或 log 蓋住 prompt 時還是會
+//! 判錯。改成一條規則，每個階段共用：**看到這筆命令自己印出的結果標記才算做完**。標記在回顯裡是拆開寫的，只有命令執行
+//! 之後才會完整出現；成功與失敗都會印（失敗時數字不是 42）。prompt 只決定什麼時候送下一筆：標記之後至多再等 1 秒。每次
+//! 醒來（條件命中、任何新 RX、期限到）都先判定，再決定繼續等或推進讀取位置。
+//!
+//! | 標記 | 標記之後的 prompt | 預期 |
+//! |---|---|---|
+//! | 成功 | 看得到 | 立即完成 |
+//! | 成功 | 被 log 蓋住，或沒有出現 | 至多再等 1 秒就採用成功 |
+//! | 失敗 | 看得到 | 立即回該階段的失敗碼 |
+//! | 失敗 | 被 log 蓋住，或沒有出現 | 至多再等 1 秒，同上 |
+//! | 沒有 | 任何情形 | 等到該階段的期限，回逾時碼；探測看得到 shell 錯誤時回 `TRANSFER_PROBE_FAILED` |
+//!
+//! 下列各項的任何組合都不改變上表的結果：
+//!
+//! | 項目 | 情形 |
+//! |---|---|
+//! | 回顯 | 完整、分段（停在會命中 prompt 樣式的字元）、沒有、被 log 打斷 |
+//! | 標記之前的 prompt | 沒有、上一筆遲到的 |
+//! | 標記的位置 | 獨立成行、接在沒換行的 log 後面、後面直接接 log |
+//! | 到達切段 | 同一批、逐字元、從標記中間切開並跨過 pull 的輪詢片段或強制搬移的位置 |
+//!
+//! 例外與補充：
+//!
+//! | 情形 | 預期 |
+//! |---|---|
+//! | 命令文字本身含有完整的標記（例如檔名就叫 `SW_XFER_MV_42`） | 標記要獨立成行才算；回顯、md5 與錯誤訊息裡的檔名不算 |
+//! | pull 已經開始收內容，未完成的最後一行就是這個 shell 的 prompt（例如 `session.recover` 送了 Ctrl-C） | 立即回 `PULL_PARSE_FAILED`，不等期限（BC-46 P5） |
+//! | pull 已經開始收內容，log 收到一半，剛好命中 prompt 樣式 | 不算，繼續收 |
+//! | 標記本身被 log 從中間切斷 | 看不到標記，等到期限（已知限制） |
 
 #![cfg(feature = "test-fakes")]
 
@@ -457,6 +488,403 @@ fn g2_log_resembling_the_echo_start_does_not_block() {
         });
         run.assert("失敗之後的 log 像回顯的開頭", Err(stage.failed()), Duration::ZERO);
     }
+}
+
+// ─────────────────────────── J2～J4 ───────────────────────────
+
+/// 沒有換行的 log：標記或 prompt 會接在它後面。
+const PARTIAL_LOG: &str = "[   12.345678] usb 1-1: ";
+/// 標記之後等 prompt 的上限。
+const PROMPT_WAIT: Duration = Duration::from_secs(1);
+/// pull 本體每次輪詢的上限；prompt 沒出現時，最晚這麼久之後才看到標記。
+const POLL: Duration = Duration::from_millis(250);
+
+impl Stage {
+    /// 命令執行失敗時印出的結果標記。
+    fn failure_mark(self) -> &'static str {
+        match self {
+            Stage::PushProbe => "SW_XFER_DECODER_OPENSSL_43",
+            Stage::Chunk => "SW_XFER_CHUNK_43",
+            Stage::PushMd5 | Stage::PullMd5 => "SW_XFER_MD5_43",
+            Stage::Mv => "SW_XFER_MV_43",
+            Stage::Cleanup => "SW_XFER_CLEANUP_43",
+            Stage::PullProbe => "SW_XFER_ENCODER_OPENSSL_43",
+            Stage::PullBody => templates::ENCODER_FAILURE_SENTINEL,
+        }
+    }
+
+    /// 看到失敗標記時的錯誤碼。
+    fn rejected(self) -> &'static str {
+        match self {
+            Stage::PullBody => "TARGET_ENCODER_FAILED",
+            _ => self.failed(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Echo {
+    Whole,
+    /// 停在會命中 prompt 樣式的字元（檔名的 `#`、探測的 `2>`，其餘停在標記的 `'$`）。
+    Split,
+    None,
+    Logged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    Success,
+    Failure,
+    Missing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum After {
+    Prompt,
+    /// prompt 後面緊接著 log。
+    Covered,
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    Once,
+    Chars,
+    /// 從結果的中間切開，隔 300 ms（超過 pull 的一個輪詢片段）。
+    Cut,
+}
+
+/// 一筆命令的 RX：`(遲到的 prompt, 回顯, 標記, 標記之後, 到達切段)`。
+type Case = (bool, Echo, Mark, After, Arrival);
+
+fn timeline(stage: Stage, case: Case, cmd: &str, out: &str) -> RxScript {
+    let (late, echo, mark, after, arrival) = case;
+    let mut head = vec![if late { "# ".to_string() } else { String::new() }];
+    match echo {
+        Echo::Whole => head.push(format!("{cmd}\r\n")),
+        Echo::Split => {
+            let cut = pauses(cmd).last().expect("會停住的位置").1;
+            head.extend([cmd[..cut].to_string(), format!("{}\r\n", &cmd[cut..])]);
+        }
+        Echo::None => {}
+        Echo::Logged => head.push(format!("{}\r\n{LOG}{}\r\n", &cmd[..20], &cmd[20..])),
+    }
+    let result = match mark {
+        Mark::Success => out.strip_suffix("# ").expect("prompt").to_string(),
+        Mark::Failure => format!("sh: failed\r\n{}\r\n", stage.failure_mark()),
+        Mark::Missing => "sh: failed\r\n".to_string(),
+    };
+    let tail = match after {
+        After::Prompt => "# ".to_string(),
+        After::Covered => format!("# {LOG}"),
+        After::Nothing => String::new(),
+    };
+    let mut segments: Vec<(Duration, String)> = Vec::new();
+    let mut push = |delay, text: String| {
+        if !text.is_empty() {
+            segments.push((delay, text));
+        }
+    };
+    match arrival {
+        Arrival::Once => {
+            let (last, first) = head.split_last().expect("至少一段");
+            first.iter().for_each(|text| push(Duration::ZERO, text.clone()));
+            push(Duration::ZERO, format!("{last}{result}{tail}"));
+        }
+        Arrival::Chars => {
+            for c in head.concat().chars().chain(result.chars()) {
+                push(Duration::ZERO, c.to_string());
+            }
+            push(Duration::ZERO, tail);
+        }
+        Arrival::Cut => {
+            head.iter().for_each(|text| push(Duration::ZERO, text.clone()));
+            let cut = result.trim_end().len() - 3;
+            push(Duration::ZERO, result[..cut].to_string());
+            push(Duration::from_millis(300), format!("{}{tail}", &result[cut..]));
+        }
+    }
+    script(&segments)
+}
+
+/// 上表的規則：只看標記與它之後的 prompt。
+fn expected(stage: Stage, prompt: &str, case: Case) -> (Result<(), &'static str>, Duration, Duration) {
+    let (_, _, mark, after, arrival) = case;
+    let outcome = match mark {
+        Mark::Success => stage.normal(),
+        Mark::Failure => Err(stage.rejected()),
+        Mark::Missing => return (Err(stage.timed_out()), TIMEOUT, TIMEOUT),
+    };
+    let arrived = if arrival == Arrival::Cut { Duration::from_millis(300) } else { Duration::ZERO };
+    // 不看行尾的樣式被 log 接上之後仍然命中。
+    let visible = after == After::Prompt || after == After::Covered && prompt == OPEN;
+    let (least, slack) = match (visible, stage) {
+        (true, _) => (arrived, Duration::ZERO),
+        (false, Stage::PullBody) => (arrived + PROMPT_WAIT, POLL),
+        (false, _) => (arrived + PROMPT_WAIT, Duration::ZERO),
+    };
+    (outcome, least, least + slack)
+}
+
+/// 情況表的完整組合：每個階段 × 遲到的 prompt × 回顯 × 標記 × 標記之後 × 到達切段。
+#[test]
+fn j2_every_stage_follows_its_own_mark() {
+    let mut wrong = Vec::new();
+    for stage in Stage::ALL {
+        for prompt in [BRCM, TAIL, OPEN] {
+            for late in [false, true] {
+                for echo in [Echo::Whole, Echo::Split, Echo::None, Echo::Logged] {
+                    for mark in [Mark::Success, Mark::Failure, Mark::Missing] {
+                        for after in [After::Prompt, After::Covered, After::Nothing] {
+                            for arrival in [Arrival::Once, Arrival::Chars, Arrival::Cut] {
+                                if arrival == Arrival::Chars && prompt != BRCM {
+                                    continue;
+                                }
+                                let case = (late, echo, mark, after, arrival);
+                                let run = std::panic::catch_unwind(|| {
+                                    stage.run(prompt, move |cmd, out| timeline(stage, case, cmd, out))
+                                });
+                                let (outcome, least, most) = expected(stage, prompt, case);
+                                let ok = run.as_ref().is_ok_and(|run| {
+                                    run.outcome == outcome.map_err(str::to_string)
+                                        && (ns(least)..=ns(most)).contains(&run.sh.now_ns)
+                                });
+                                if !ok {
+                                    let got = run.map(|run| (run.outcome, run.sh.now_ns)).ok();
+                                    wrong.push(format!("{stage:?} {prompt} {case:?}：{got:?}，應為 {outcome:?}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} 種組合不符：\n{}", wrong.len(), wrong[..wrong.len().min(12)].join("\n"));
+}
+
+/// 標記接在沒換行的 log 後面，或後面直接接 log。
+#[test]
+fn j2_mark_glued_to_a_log_line_counts() {
+    for stage in Stage::ALL {
+        for (before, after) in [(PARTIAL_LOG, "\r\n"), ("", LOG), (PARTIAL_LOG, LOG)] {
+            let run = stage.run(BRCM, move |cmd, out| {
+                // pull 的內容從開始標記到結束標記：log 只會接在開始標記前面、結束標記後面。
+                let body = out.strip_suffix("\n# ").expect("標記與 prompt");
+                let at = if stage == Stage::PullBody { 0 } else { body.rfind('\n').map_or(0, |at| at + 1) };
+                at_once(&[&format!("{cmd}\r\n{}{before}{}{after}# ", &body[..at], &body[at..])])
+            });
+            run.assert(&format!("標記前 {before:?}、後 {after:?}"), stage.normal(), Duration::ZERO);
+        }
+        let run = stage.run(BRCM, move |cmd, _| {
+            at_once(&[&format!("{cmd}\r\n{PARTIAL_LOG}{}{LOG}# ", stage.failure_mark())])
+        });
+        run.assert("失敗標記前後都是 log", Err(stage.rejected()), Duration::ZERO);
+    }
+}
+
+/// 對照：結束碼可能是一到三位數（例如 127 找不到命令），標記的數字是 42 加上結束碼。
+#[test]
+fn j2_any_failure_status_is_a_failure() {
+    for status in [1, 2, 57, 58, 127, 130, 137, 255] {
+        for (stage, prefix) in [(Stage::Chunk, "SW_XFER_CHUNK_"), (Stage::Mv, "SW_XFER_MV_"), (Stage::PullMd5, "SW_XFER_MD5_")] {
+            let run = stage.run(BRCM, move |cmd, _| {
+                at_once(&[&format!("{cmd}\r\nsh: failed\r\n{prefix}{}\r\n# ", 42 + status)])
+            });
+            run.assert(&format!("結束碼 {status}"), Err(stage.failed()), Duration::ZERO);
+        }
+    }
+}
+
+/// 板子上的 shell 不印任何標記就回到 prompt（命令被截短、語法不支援）：不能靠 prompt 推論，等到期限。
+#[test]
+fn j4_shell_error_is_reported_when_the_probe_times_out() {
+    for stage in [Stage::PushProbe, Stage::PullProbe] {
+        for echo in [true, false] {
+            let run = stage.run(BRCM, move |cmd, _| {
+                let echo = if echo { format!("{cmd}\r\n") } else { String::new() };
+                at_once(&[&format!("{echo}sh: syntax error: unexpected \"then\"\r\n# ")])
+            });
+            run.assert("探測只有 shell 錯誤", Err("TRANSFER_PROBE_FAILED"), TIMEOUT);
+        }
+    }
+}
+
+/// 以 `remote` 為板子上的檔名跑一次；`body` 決定指定命令的 RX。
+fn transfer_named(
+    pull: bool,
+    remote: &str,
+    suffix: &'static str,
+    timeline: impl Fn(&str, &str) -> RxScript + Send + Sync + 'static,
+) -> (PyDict, FakeShell) {
+    let mut caps = ShellCaps::busybox_base64();
+    caps.rx_timeline = Some((suffix, Arc::new(timeline)));
+    let mut sh = FakeShell::new(caps);
+    let files = MemFiles::with("/host/a.bin", DATA);
+    let reply = if pull {
+        sh.put_file(remote, DATA);
+        pull_file(
+            &mut sh,
+            &files,
+            &mut FixedIds::new(&["eeeeeeee"]),
+            &PullParams {
+                remote_path: remote.into(),
+                local_path: Some("/host/out.bin".into()),
+                timeout: TIMEOUT,
+                prompt_regex: BRCM.into(),
+                source: "agent".into(),
+                max_console_line_chars: None,
+                path_flavor: PathFlavor::Posix,
+            },
+        )
+    } else {
+        push_file(
+            &mut sh,
+            &files,
+            &mut FixedIds::new(&["0123456789ab", "bbbbbbbb"]),
+            &PushParams {
+                local_path: "/host/a.bin".into(),
+                remote_path: remote.into(),
+                chunk_size: 512,
+                timeout: TIMEOUT,
+                prompt_regex: BRCM.into(),
+                source: "agent".into(),
+                ack_mode: "none".into(),
+                echo_slice_size: 64,
+                echo_timeout: Duration::from_secs(5),
+                max_console_line_chars: None,
+            },
+        )
+    };
+    (reply.expect("傳輸不應中止"), sh)
+}
+
+/// 檔名裡就有完整的標記：回顯（含剛好在檔名前後折行）、md5 的輸出與錯誤訊息都不是結果。
+#[test]
+fn j2_mark_inside_the_file_name_is_not_a_result() {
+    for (pull, remote, suffix, stuck) in [
+        (false, "SW_XFER_MV_42", "-mv", "MOVE_TIMEOUT"),
+        (false, "/tmp/SW_XFER_MV_57", "-mv", "MOVE_TIMEOUT"),
+        (true, "/etc/SW_XFER_MD5_42", "-md5", "CHECKSUM_VERIFY_FAILED"),
+        (true, "/etc/SW_XFER_ENCODER_FAILED_42", "-b64", "TRANSFER_TIMEOUT"),
+        (true, "/etc/===SW_XFER_END===", "-b64", "TRANSFER_TIMEOUT"),
+    ] {
+        let name = remote.rsplit('/').next().expect("檔名").to_string();
+        let (reply, _) = transfer_named(pull, remote, suffix, |cmd, out| at_once(&[cmd, "\r\n", out]));
+        assert!(is_ok(&reply), "{remote}：{reply:?}");
+        let (reply, sh) = transfer_named(pull, remote, suffix, move |cmd, _| {
+            let at = cmd.find(&name).expect("命令裡的檔名");
+            let (before, rest) = cmd.split_at(at);
+            at_once(&[before, "\r\n", &name, &rest[name.len()..], "\r\n", &format!("sh: can't open '{name}'\r\n# ")])
+        });
+        assert_eq!(code(&reply).as_deref(), Some(stuck), "{remote}：{reply:?}");
+        assert!(sh.now_ns >= ns(TIMEOUT), "{remote}：等到期限");
+    }
+}
+
+/// 逐項重現補審的三個案例。
+#[test]
+fn j2_move_done_with_the_prompt_covered_is_a_success() {
+    let run = Stage::Mv.run(BRCM, |cmd, out| {
+        let at = cmd.find("#1.bin").expect("路徑") + 1;
+        at_once(&[&cmd[..at], &format!("{}\r\n{out}{LOG}", &cmd[at..])])
+    });
+    run.assert("搬移完成，prompt 被 log 蓋住", Ok(()), PROMPT_WAIT);
+}
+
+#[test]
+fn j3_pull_received_with_the_prompt_covered_is_a_success() {
+    let run = Stage::PullBody.run(BRCM, |cmd, out| {
+        let at = cmd.find("#1.bin").expect("路徑") + 1;
+        at_once(&[&cmd[..at], &format!("{}\r\n{out}\n{LOG}", &cmd[at..])])
+    });
+    assert_eq!(run.outcome, Ok(()));
+    assert_eq!(run.files.get("/host/out.bin").as_deref(), Some(DATA));
+    assert!(run.sh.now_ns <= ns(PROMPT_WAIT + POLL), "{}", run.sh.now_ns);
+}
+
+#[test]
+fn j4_slow_board_without_echo_still_reports_its_tool() {
+    for stage in [Stage::PushProbe, Stage::PullProbe] {
+        for wait in [1500, 9000].map(Duration::from_millis) {
+            let run = stage.run(BRCM, move |_, out| script(&[(Duration::ZERO, "# ".into()), (wait, out.to_owned())]));
+            run.assert("不回顯，上一筆的 prompt 遲到，結果較慢", Ok(()), wait);
+        }
+    }
+}
+
+/// 對照：pull 收到一半時，結束標記跨過輪詢片段，或跨過沒有換行的超長片段被強制搬移的位置。
+#[test]
+fn j3_end_mark_split_by_the_read_position_counts() {
+    let big: Vec<u8> = (0u8..=250).cycle().take(60_000).collect();
+    let encoded = templates::b64encode(&big);
+    for cut in 1..templates::SENTINEL_END.len() {
+        let mut caps = ShellCaps::busybox_base64();
+        let body = encoded.clone();
+        caps.rx_timeline = Some((
+            "-b64",
+            Arc::new(move |cmd: &str, _: &str| {
+                let (head, tail) = templates::SENTINEL_END.split_at(cut);
+                script(&[
+                    (Duration::ZERO, format!("{cmd}\r\n{}\r\n{body}{head}", templates::SENTINEL_BEGIN)),
+                    (Duration::from_millis(700), format!("{tail}\r\n# ")),
+                ])
+            }),
+        ));
+        let mut sh = FakeShell::new(caps);
+        sh.put_file("/etc/big", &big);
+        let files = MemFiles::empty();
+        let reply = pull_file(
+            &mut sh,
+            &files,
+            &mut FixedIds::new(&["eeeeeeee"]),
+            &PullParams {
+                remote_path: "/etc/big".into(),
+                local_path: Some("/host/big".into()),
+                timeout: TIMEOUT,
+                prompt_regex: BRCM.into(),
+                source: "agent".into(),
+                max_console_line_chars: None,
+                path_flavor: PathFlavor::Posix,
+            },
+        )
+        .expect("傳輸不應中止");
+        assert!(is_ok(&reply), "切在第 {cut} 字：{reply:?}");
+        assert_eq!(files.get("/host/big").as_deref(), Some(big.as_slice()));
+    }
+}
+
+/// pull 收內容時：只收到一半的 log 命中 prompt 樣式不算結束；shell 真的回到 prompt 才立即結束。
+#[test]
+fn j3_only_the_shell_prompt_itself_ends_a_started_pull() {
+    let second = Duration::from_secs(1);
+    for partial in ["<6>", "[   12.345678] eth0: <LINK> #", "root@other:/# "] {
+        let run = Stage::PullBody.run(BRCM, move |cmd, out| {
+            let (begin, rest) = out.split_once('\n').expect("開始標記");
+            script(&[
+                (Duration::ZERO, format!("{partial}")),
+                (Duration::ZERO, format!("{cmd}\r\n{begin}\r\n")),
+                (Duration::ZERO, rest.to_string()),
+            ])
+        });
+        run.assert(&format!("開始標記之前的 {partial:?}"), Ok(()), Duration::ZERO);
+        // 開始收內容之後才出現的半行 log：接著 log 走完，再收到內容。log 本身是獨立的一行，不會混進內容。
+        let run = Stage::PullBody.run(BRCM, move |cmd, _| {
+            script(&[
+                (Duration::ZERO, format!("{cmd}\r\n{}\r\n", templates::SENTINEL_BEGIN)),
+                (second, partial.to_string()),
+                (second, format!(" (\r\n{}\r\n{}\r\n{}\r\n# ", templates::SENTINEL_BEGIN, templates::b64encode(DATA), templates::SENTINEL_END)),
+            ])
+        });
+        run.assert(&format!("收內容途中的 {partial:?}"), Ok(()), second * 2);
+    }
+    let run = Stage::PullBody.run(BRCM, move |cmd, _| {
+        script(&[
+            (Duration::ZERO, format!("{cmd}\r\n{}\r\nZmlu\r\n", templates::SENTINEL_BEGIN)),
+            (second, "^C\r\n# ".into()),
+        ])
+    });
+    run.assert("shell 回到 prompt", Err("PULL_PARSE_FAILED"), second);
 }
 
 /// 傳輸速度：每筆命令只等一次，1 MB 推送的送出次數與等待次數不變（探測、每個 chunk、md5、mv 各一次）。
