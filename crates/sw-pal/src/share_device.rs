@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use crate::traits::*;
-use crate::device_source::windows_usb::{read_usb_identities, UsbExclusion, UsbIdentity};
+use crate::device_source::windows_usb::{read_usb_identities_noting, UsbExclusion, UsbIdentity};
 
 /// daemon stderr 的占用提示；分享 supervisor 據此告訴使用者正在等候。
 pub const WAITING_LINE: &str = "分享 COM 尚無法獨占，持有者未知；正在等候";
@@ -85,6 +85,8 @@ impl ShareDevice {
         guard.check().map_err(classified)?;
         Ok(guard)
     }
+    /// 查核時看到的那一塊：外層 `None` 是還沒看到這個 COM，`Some(None)` 是看到了但認不出身分。
+    pub fn board(&self) -> Option<Option<UsbIdentity>> { self.pinned().clone() }
     pub fn matches(&self, dev: &str) -> bool { physical_com(dev).as_deref() == Some(self.com.as_str()) }
     /// 排除規則每次重新查核；沒有 USB 身分時不猜測。已辨識的板被替換後不再開埠。
     pub fn check(&self) -> PalResult<()> { self.check_with(None) }
@@ -128,17 +130,24 @@ impl ShareDevice {
         }
         // 來源與登錄並非同一次列舉；任一邊曾見過板子，後續任一邊的空快照都必須撤銷。
         if pinned.is_some() && (!present || matches!(source, Some(None))) { return Err(denied(refused::CHANGED)); }
-        let ids = read_usb_identities(&*self.registry);
+        let mut unread = false;
+        let ids = read_usb_identities_noting(&*self.registry, &mut unread);
         let id = ids.get(&self.com);
+        // 認不出身分，或規則要比對的欄位缺了：讀取有失敗時不能當成真的沒有。無關的裝置讀不到則不影響。
+        let unread = unread && id.is_none_or(|id| self.usb.iter().any(|r| (r.serial.is_some() && id.serial.is_none())
+            || (r.location.is_some() && id.location.is_none())));
         let ruled = if self.excluded.contains(&self.com) || id.is_some_and(|id| self.usb.iter().any(|r| r.matches(id))) { refused::RULE }
             else if bluetooth || self.bluetooth()? { refused::BLUETOOTH }
+            else if !self.usb.is_empty() && unread { refused::REGISTRY }
             else if !self.usb.is_empty() && id.is_none() { refused::IDENTITY }
             else { "" };
         if !ruled.is_empty() { return Err(denied(ruled)); }
         let sighted = source.flatten();
         let carried = sighted.and_then(|d| d.usb.as_ref());
         // 呼叫端已核准裝置時，第一次核對就要在場而且相同；通過後由下一行記住，之後與自己看到的板同樣處理。
-        if pinned.is_none() && self.chosen.as_ref().is_some_and(|chosen| !present || id.map_or("", |id| &id.instance) != chosen) { return Err(denied(refused::CHANGED)); }
+        if pinned.is_none() && self.chosen.as_ref().is_some_and(|chosen| !present || id.map_or("", |id| &id.instance) != chosen) {
+            return Err(denied(if present && unread { refused::REGISTRY } else { refused::CHANGED }));
+        }
         if pinned.is_none() && (present || sighted.is_some()) { *pinned = Some(carried.or(id).cloned()); }
         // 登錄還沒有這個 COM 時只有來源的說法；其餘情況兩邊都要與記住的板相同。
         if pinned.as_ref().is_some_and(|old| (present && old.as_ref() != id)
@@ -146,14 +155,17 @@ impl ShareDevice {
         Ok(())
     }
     /// 所選 COM 是不是藍牙埠。埠名只在「裝置＼實例＼Device Parameters」；實例下的 Properties 只有 SYSTEM 可讀，不往下走。
-    /// 這三層讀不到就無法排除藍牙埠，一律回錯。沒有藍牙的電腦沒有 ROOT，列舉結果是空的。
+    /// 每一層讀不到都無法排除藍牙埠，一律回錯。沒有藍牙的電腦沒有 ROOT，列舉結果是空的。
     #[inline(never)]
     fn bluetooth(&self) -> PalResult<bool> {
         const ROOT: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Enum\\BTHENUM";
         for device in self.registry.enum_subkeys(ROOT)? {
             let device = format!("{ROOT}\\{device}");
             for instance in self.registry.enum_subkeys(&device)? {
-                let port = self.registry.query_string(&format!("{device}\\{instance}\\Device Parameters"), "PortName")?;
+                let instance = format!("{device}\\{instance}");
+                // 以完整路徑開啟下層不會核對實例本身是否可讀，要另外確認；結果只當作證明，不用來篩選。
+                self.registry.enum_subkeys(&instance)?;
+                let port = self.registry.query_string(&format!("{instance}\\Device Parameters"), "PortName")?;
                 if port.is_some_and(|port| self.matches(&port)) { return Ok(true); }
             }
         }

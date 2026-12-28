@@ -1,7 +1,7 @@
 //! issue 322（SC-41）：USB 識別、條件比對與 Windows 裝置篩選；僅讀 RegistryView，不開埠。
 use std::collections::{HashMap, HashSet};
 use super::windows_model::{exclude_bluetooth, RegistryView};
-use crate::traits::DeviceInfo;
+use crate::traits::{DeviceInfo, PalResult};
 
 const ENUM: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Enum";
 
@@ -48,24 +48,32 @@ fn vid_pid(id: &str) -> Option<String> {
 /// 以 Enum\USB／Enum\FTDIBUS 的 Device Parameters\PortName 反查 COM。
 /// 登錄讀取失敗、無 USB 識別或同 COM 對到不同 instance 時不猜測；呼叫端依 U4 維持接管。
 pub fn read_usb_identities(view: &dyn RegistryView) -> HashMap<String, UsbIdentity> {
-    let Ok(present) = view.present_instances() else { return HashMap::new(); };
+    read_usb_identities_noting(view, &mut false)
+}
+/// 同 [`read_usb_identities`]，另外在任何一處讀不到時把 `unread` 設為真：這時缺少的 COM 或欄位不代表真的沒有。
+pub fn read_usb_identities_noting(view: &dyn RegistryView, unread: &mut bool) -> HashMap<String, UsbIdentity> {
+    let Ok(present) = view.present_instances() else { *unread = true; return HashMap::new(); };
     let present: HashSet<_> = present.into_iter().map(|id| id.to_ascii_uppercase()).collect();
-    read_usb_identities_present(view, &present)
+    read_usb_identities_present(view, &present, unread)
 }
 
 // 掃描器將本輪的 PnP 快照傳入，避免讀樹時再次查詢、混用兩輪身分。
-fn read_usb_identities_present(view: &dyn RegistryView, present: &HashSet<String>) -> HashMap<String, UsbIdentity> {
+fn read_usb_identities_present(view: &dyn RegistryView, present: &HashSet<String>, unread: &mut bool) -> HashMap<String, UsbIdentity> {
+    fn noted<T: Default>(read: PalResult<T>, unread: &mut bool) -> T {
+        *unread |= read.is_err();
+        read.unwrap_or_default()
+    }
     let mut nodes = Vec::new();
     for bus in ["USB", "FTDIBUS"] {
         let root = format!("{ENUM}\\{bus}");
-        for id in view.enum_subkeys(&root).unwrap_or_default() {
+        for id in noted(view.enum_subkeys(&root), unread) {
             let Some(vp) = vid_pid(&id) else { continue; };
-            for instance in view.enum_subkeys(&format!("{root}\\{id}")).unwrap_or_default() {
+            for instance in noted(view.enum_subkeys(&format!("{root}\\{id}")), unread) {
                 // PortName 會留在離線裝置的登錄列；必須先核對目前在場的 PnP instance。
                 if !present.contains(&format!("{bus}\\{id}\\{instance}").to_ascii_uppercase()) { continue; }
                 let path = format!("{root}\\{id}\\{instance}");
-                let location = view.query_string(&path, "LocationInformation").ok().flatten();
-                let port = view.query_string(&format!("{path}\\Device Parameters"), "PortName").ok().flatten();
+                let location = noted(view.query_string(&path, "LocationInformation"), unread);
+                let port = noted(view.query_string(&format!("{path}\\Device Parameters"), "PortName"), unread);
                 nodes.push((bus, id.clone(), instance, vp.clone(), location, port));
             }
         }
@@ -141,7 +149,7 @@ impl WindowsUsbFilter {
                         self.identities.clear();
                     }
                     if candidates.iter().any(|com| !self.identities.contains_key(&com.to_ascii_uppercase())) {
-                        let mut ids = read_usb_identities_present(view, &present);
+                        let mut ids = read_usb_identities_present(view, &present, &mut false);
                         for com in &candidates {
                             let key = com.to_ascii_uppercase();
                             if !self.identities.contains_key(&key) { self.identities.insert(key.clone(), ids.remove(&key)); }

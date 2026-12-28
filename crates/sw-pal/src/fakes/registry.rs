@@ -204,6 +204,12 @@ impl RegistryView for FakeRegistry {
         }
     }
 
+    /// 這個替身的埠都沒有 USB 裝置；列舉得到空清單，與讀不到不同。
+    fn present_instances(&self) -> PalResult<Vec<String>> {
+        self.check_hklm()?;
+        Ok(Vec::new())
+    }
+
     fn user_path(&self) -> PalResult<Option<UserPathValue>> {
         self.check()?;
         Ok(self.current_user_path())
