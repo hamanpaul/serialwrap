@@ -155,10 +155,7 @@ class DaemonAttachableTarget(FakeTarget):
         os.write(self.master_fd, data)
 
     def _execute_target_command(self, command: str) -> bytes | None:
-        """模擬黑箱測試需要的 shell 命令與檔案傳輸協定。
-
-        傳檔命令結尾的結果標記，Python 以 ` && printf` 接、Rust 0.5.3 起以 `; printf` 接（成敗都印），兩種都接受。
-        """
+        """模擬黑箱測試需要的 shell 命令與檔案傳輸協定。"""
         if command == "hold":
             return None
         if "SW_XFER_DECODER_B64_" in command:
@@ -168,7 +165,7 @@ class DaemonAttachableTarget(FakeTarget):
 
         chunk = re.search(
             r"printf '%s' (?P<payload>'[^']*'|[^ ]+) \| base64 -d "
-            r"(?P<op>>>|>) (?P<path>'[^']+'|[^ ;]+)(?: &&|;)",
+            r"(?P<op>>>|>) (?P<path>'[^']+'|[^ ]+) &&",
             command,
         )
         if chunk:
@@ -181,20 +178,20 @@ class DaemonAttachableTarget(FakeTarget):
             )
             return b"SW_XFER_CHUNK_42\r\n"
 
-        digest = re.search(r"^md5sum ('[^']+'|[^ ;]+)(?: &&|;)", command)
+        digest = re.search(r"^md5sum ('[^']+'|[^ ]+) &&", command)
         if digest:
             path = digest.group(1).strip("'")
             data = self.remote_files.get(path, b"")
             md5 = hashlib.md5(data).hexdigest().encode("ascii")
             return md5 + b"  " + path.encode("utf-8") + b"\r\nSW_XFER_MD5_42\r\n"
 
-        move = re.search(r"^mv ('[^']+'|[^ ]+) ('[^']+'|[^ ;]+)(?: &&|;)", command)
+        move = re.search(r"^mv ('[^']+'|[^ ]+) ('[^']+'|[^ ]+) &&", command)
         if move:
             source, destination = (value.strip("'") for value in move.groups())
             self.remote_files[destination] = self.remote_files.pop(source, b"")
             return b"SW_XFER_MV_42\r\n"
 
-        cleanup = re.search(r"^rm -f ('[^']+'|[^ ;]+)(?: &&|;)", command)
+        cleanup = re.search(r"^rm -f ('[^']+'|[^ ]+) &&", command)
         if cleanup:
             self.remote_files.pop(cleanup.group(1).strip("'"), None)
             return b"SW_XFER_CLEANUP_42\r\n"

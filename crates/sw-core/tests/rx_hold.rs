@@ -1187,26 +1187,32 @@ fn typed_keys_reach_the_board_in_order_while_rx_is_merged() {
 }
 
 /// console 斷線排在它自己的輸入之後：不得先處理而讓輸入變成不明 client；斷線之後的輸入則不得再送到板子。
+///
+/// 同一個 console 的丟棄警告只記第一筆，所以分兩輪：斷線之後沒有輸入時不得有警告（斷線沒有越過前面那筆），有輸入時警告的是它
+/// （斷線確實處理了）。前面那筆是否趕在斷線之前寫到板子不在此列，寫出是非同步的。
 #[test]
 fn disconnect_does_not_overtake_the_input_before_it() {
-    let rig = ready_rig();
-    rig.send_control(connected("c1"));
-    rig.settle("console 已登記");
-    rig.clock.advance_now(Duration::from_secs(1));
-    rig.inject_rx(b"1");
-    grant(&rig);
-    rig.clock.advance_now(4 * MS);
-    rig.inject_rx(b"2");
-    let sent = rig.dev.tx_len();
-    while_publishing(&rig, || rig.dev.expire_short_wait(), || {
-        rig.data_sender().send(input(&rig, "c1", b"a")).unwrap();
-        rig.data_sender().send(gone("c1")).unwrap();
-        rig.data_sender().send(input(&rig, "c1", b"zz")).unwrap();
-    });
-    // 沒有紀錄：斷線沒有處理；兩筆：斷線越過了前面的輸入。前面那筆是否趕在斷線之前寫到板子不在此列（寫出是非同步的）。
-    assert_eq!(dropped_inputs(&rig), ["c1:unknown_client"], "只有斷線之後的輸入被丟棄");
-    assert!(rig.stderr_lines().iter().any(|line| line.contains("reason=unknown_client bytes=2")), "被丟棄的是後面那筆");
-    assert!(!rig.dev.tx_since(sent).contains(&b'z'), "斷線之後的輸入不得送到板子");
+    for after in [None, Some(b"zz")] {
+        let rig = ready_rig();
+        rig.send_control(connected("c1"));
+        rig.settle("console 已登記");
+        rig.clock.advance_now(Duration::from_secs(1));
+        rig.inject_rx(b"1");
+        grant(&rig);
+        rig.clock.advance_now(4 * MS);
+        rig.inject_rx(b"2");
+        let sent = rig.dev.tx_len();
+        while_publishing(&rig, || rig.dev.expire_short_wait(), || {
+            rig.data_sender().send(input(&rig, "c1", b"a")).unwrap();
+            rig.data_sender().send(gone("c1")).unwrap();
+            if let Some(keys) = after {
+                rig.data_sender().send(input(&rig, "c1", keys)).unwrap();
+            }
+        });
+        let expected: &[&str] = if after.is_some() { &["c1:unknown_client"] } else { &[] };
+        assert_eq!(dropped_inputs(&rig), expected, "斷線之後的輸入：{after:?}");
+        assert!(!rig.dev.tx_since(sent).contains(&b'z'), "斷線之後的輸入不得送到板子");
+    }
 }
 
 /// console 連上走 control lane；為了合併 RX 而先處理 data lane 時，不得把它的輸入排到連上之前。
