@@ -76,7 +76,9 @@ serialwrap file pull --selector COM0 --remote /etc/config --local ./config
 - 命令文字本身就含有完整的標記時（例如遠端檔名叫 `SW_XFER_MV_42`），標記要獨立成行才算。
 - 例外只有一個：pull 已經開始收內容，而還沒走完的最後一行符合 prompt 樣式，並以工具探測做完時看到的 prompt 開頭，表示 shell 已回到 prompt（例如 `session recover` 送了 Ctrl-C），不會再有結果，立即回 `PULL_PARSE_FAILED`。只命中 prompt 樣式不算，log 收到一半（例如 `<6>`）也可能命中。prompt 每次都不同（例如含時間或上一筆的結束碼）的 shell 認不出來，照閒置期限逾時。
 - 標記不會出現的情形一律等到期限：命令被截短、shell 語法錯誤、命令被 Ctrl-C 中斷，或標記本身被 log 從中間切斷。先前的版本在看到 prompt 時就判定失敗，回得比較快，但也會把還在執行或已經成功的命令判成失敗。
-- 命令長度不變（工具探測少 3 個字元），每筆命令仍是一次往返。
+- 命令的形式是 `<命令> && : end; echo 'SW_XFER_<階段>_'$((42+$?))`。命令失敗時它不是最後一個，操作者的 shell 開了 `set -e` 也不會因此退出，結束碼照樣印得出來。`:` 的參數沒有作用，只讓長度與 Python 的樣板相同（工具探測少 3 個字元），所以 `max_console_line_chars` 的門檻與由它算出的 chunk 大小不變。每筆命令仍是一次往返。
+- 標記以外還要讀回來的東西（md5 的 checksum、工具探測的 shell 錯誤）只看這筆命令自己的輸出，也就是回顯之後的部分（`rx_match.rs` 的 `own_output`）。回顯走完命令才會執行，所以看得到回顯的結尾時從那裡算起，折行、重印或只剩結尾都認得；只看得到開頭（命令被截短，或結尾被 log 打斷）時從開頭算起；不回顯的板子看全部。
+- checksum 取 `<digest>  <這個檔案的路徑>` 那一行，前面可以接著沒換行的 log。沒有這樣的行（只印 digest、檔名經過跳脫）時與 Python 相同，取第一個以 digest 開頭的行。log 裡其他的 32 個十六進位字元不算。
 - `file_transfer/templates.rs` 的樣板與 `rx_match.rs` 的判讀函式與 Python 同形，由 `contracts/golden/file_transfer.ndjson` 對照；Rust 送出前以 `templates::with_status` 轉成上述形式。Python 0.4.x 不變（成功才印標記，以 prompt 判斷命令結束）。
 
 ### Pull 的時限（Rust 0.5.3 起，BC-46，issue 441）
