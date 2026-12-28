@@ -36,11 +36,18 @@ def _saved_baseline():
 
 
 def _historical_paths(rev):
-    """只在缺少提交時讀凍結測試資料；已有提交的讀取失敗仍須報錯。"""
+    """只在有效淺層 checkout 明確缺少提交時讀凍結測試資料。"""
+    shallow = subprocess.check_output(
+        ["git", "rev-parse", "--is-shallow-repository"], cwd=ROOT, stderr=subprocess.PIPE,
+    ).strip()
+    assert shallow in (b"true", b"false"), shallow
     try:
-        subprocess.check_output(["git", "rev-parse", "--verify", f"{rev}^{{commit}}"],
-                                cwd=ROOT, stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError:
+        subprocess.check_output(["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+                                cwd=ROOT, stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        # --quiet 的 1 明確表示找不到提交；128 等 Git 錯誤不得以快照掩蓋。
+        if shallow != b"true" or exc.returncode != 1:
+            raise
         saved = _saved_baseline()
         assert rev in saved["revisions"], rev
         return sorted(saved["locks"]), False
@@ -84,8 +91,11 @@ def _assert_add_only_lock(relative, before, after):
         for set_id, members in before["sets"].items():
             assert set(members) <= set(after["sets"][set_id]), set_id
         for case_id, attrs in before["case_attrs"].items():
-            assert attrs == after["case_attrs"][case_id], case_id
+            assert json.dumps(attrs, sort_keys=True) == json.dumps(
+                after["case_attrs"][case_id], sort_keys=True,
+            ), case_id
     elif name == "p4_required.lock.json":
+        assert after.get("case_set_sha256") == check_p4_cases._set_digest(after["cases"]), relative
         for row in before["cases"]:
             assert row in after["cases"], row["case_id"]
         assert set(before["error_codes_at_freeze"]) <= set(after["error_codes_at_freeze"])
@@ -394,6 +404,7 @@ def test_current_guard_protects_every_lock(tmp_path, monkeypatch, lock_name, mut
             lock["cases"][0]["sha256"] = "changed"
         else:
             lock["cases"].append({"case_id": "fixture-new-case", "sha256": "fixture", "tests": ["new"]})
+            lock["case_set_sha256"] = check_p4_cases._set_digest(lock["cases"])
     else:
         spec = next(iter(next(iter(lock["sets"].values())).values()))
         if mutation == "remove":
@@ -531,6 +542,8 @@ def test_available_commit_read_failure_is_not_replaced_by_fixture(monkeypatch, o
     def git(argv, **kwargs):
         if argv[1] == operation:
             raise subprocess.CalledProcessError(128, argv)
+        if "--is-shallow-repository" in argv:
+            return b"false\n"
         return b"fixture-commit\n"
 
     monkeypatch.setattr(subprocess, "check_output", git)
