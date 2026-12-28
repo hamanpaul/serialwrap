@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use support::*;
-use sw_core::mailbox::{ControlEvent, DataEvent};
+use sw_core::human_console::ConsoleTransportKind;
+use sw_core::mailbox::{BarrierDrop, ControlEvent, DataEvent};
 use sw_core::quiet_gate::{QuietState, QuietTransition};
 use sw_core::rx_hold::{RX_HOLD_BYTES_MAX, RX_HOLD_CHUNK_MAX, RX_HOLD_WINDOW_NS};
 use sw_core::session_core::SessionRequest;
@@ -19,7 +20,7 @@ use sw_core::wal::{WalAppendReq, WalConfig, WalWriter};
 use sw_pal::fakes::clock::FakeClock;
 use sw_pal::fakes::serial::{FakeDevice, FakeSerialBackend};
 use sw_pal::fakes::wal_fs::FakeWalFs;
-use sw_pal::traits::{DevicePath, IoWaker, SerialBackend, SerialConfig};
+use sw_pal::traits::{Clock, DevicePath, IoWaker, SerialBackend, SerialConfig};
 use sw_proto::pycompat::a2b_base64_lenient;
 use sw_proto::pyjson::{loads, PyDict, PyValue};
 
@@ -1029,4 +1030,422 @@ fn enabling_a_rule_mid_hold_applies_only_to_later_rx() {
     assert_eq!(rule.live.lock().unwrap().last().unwrap(), b"new\n");
     assert_eq!(port.rows().last().unwrap(), b"new\n", "啟用之後逐段立即發布");
     port.stop();
+}
+
+// ---------------------------------------------------------------- data lane 的先後（final-bugs3 P1）
+//
+// console 的輸入、斷線、輸入屏障與 RX 走同一條 data lane。actor 處理別的事件之前要先處理已合併發布的 RX，這時：
+//
+// | actor 取出的事件 | data lane 內其後 | 保留中（尚未進 lane）的 RX | 處理順序 |
+// |---|---|---|---|
+// | RX | 任意 | — | 立即處理 |
+// | console 事件 A | B、合併 RX | — | A、B、合併 RX：與 lane 相同 |
+// | console 事件 A | — | 有 | 保留的 RX、A（RX 沒有進過 lane） |
+// | 控制事件（RPC、timer、停止） | A、B、合併 RX | — | A、B、合併 RX、控制事件 |
+// | console 連上 | 任意、合併 RX | — | 連上、lane 內容：與沒有合併 RX 時相同，control lane 先於 data lane |
+// | console 連上 | — | 有 | 保留的 RX、連上 |
+
+/// data lane 上的一筆 console 事件。
+#[derive(Clone, Copy, Debug)]
+enum Ev {
+    /// 沒有登記的 client 送來的輸入：actor 記一行警告，警告的先後就是處理的先後。
+    In(&'static str),
+    /// 輸入屏障帶回的丟棄紀錄，同樣記一行警告。
+    Barrier(&'static str),
+    Gone(&'static str),
+}
+
+fn input(rig: &ActorRig, client_id: &str, bytes: &[u8]) -> DataEvent {
+    DataEvent::ConsoleInputBytes {
+        client_id: client_id.into(),
+        client_lifetime: 1,
+        input_epoch: rig.fence.with(|f| f.input_epoch),
+        bytes: bytes.to_vec(),
+    }
+}
+
+fn gone(client_id: &str) -> DataEvent {
+    DataEvent::ConsoleDisconnected { client_id: client_id.into(), client_lifetime: 1 }
+}
+
+fn connected(client_id: &str) -> ControlEvent {
+    ControlEvent::ConsoleConnected {
+        client_id: client_id.into(),
+        client_lifetime: 1,
+        label: "127.0.0.1:50000".into(),
+        vtty: "127.0.0.1:50000".into(),
+        kind: ConsoleTransportKind::TcpTelnet,
+        close_gen: 0,
+    }
+}
+
+impl Ev {
+    fn build(self, rig: &ActorRig) -> DataEvent {
+        match self {
+            Ev::In(id) => input(rig, id, b"k"),
+            Ev::Gone(id) => gone(id),
+            Ev::Barrier(id) => DataEvent::ConsoleInputBarrier {
+                token: u64::MAX,
+                dropped: vec![BarrierDrop {
+                    client_id: id.into(),
+                    client_lifetime: 1,
+                    input_epoch: rig.fence.with(|f| f.input_epoch),
+                    bytes: 1,
+                }],
+            },
+        }
+    }
+}
+
+/// `trigger` 讓保留的 RX 發布；發布已開始、還沒送進 data lane 時執行 `during`，合併 RX 因此一定排在 `during` 送出的事件
+/// 之後。此時 actor 可能已取出第一筆而停在收回許可，也可能還沒取：兩種交錯的處理順序必須相同。
+fn while_publishing(rig: &ActorRig, trigger: impl FnOnce(), during: impl FnOnce()) {
+    let pause = rig.pause_next_wal_write_for_test();
+    trigger();
+    assert!(pause.wait_paused(Duration::from_secs(10)), "保留的 RX 應開始發布");
+    during();
+    pause.release();
+    rig.settle("合併 RX 與排在它前面的事件都已處理");
+}
+
+/// 直接許可合併：ActorRig 沒有「沒人開著的 primary PTY」（產品中唯一允許合併的 console），以一般 console 代替。
+fn grant(rig: &ActorRig) {
+    let template = profile_of(SHELL_PROFILE).template;
+    rig.rx.permit_rx_hold_for_test(rig.rx.watermark(), &QuietState::default(), &template);
+}
+
+/// 依處理先後列出被丟棄的 console 輸入：`client_id:reason`。
+fn dropped_inputs(rig: &ActorRig) -> Vec<String> {
+    let field = |line: &str, key: &str| {
+        line.split_whitespace().find_map(|word| word.strip_prefix(key)).unwrap_or_default().to_string()
+    };
+    rig.stderr_lines()
+        .iter()
+        .filter(|line| line.contains("console 輸入因上下文失效丟棄"))
+        .map(|line| format!("{}:{}", field(line, "client_id="), field(line, "reason=")))
+        .collect()
+}
+
+/// RX 是湊成開機 banner 的最後一段：它處理完之後，先前世代的輸入會改以 `stale_epoch` 丟棄，因此也看得出 RX 的位置。
+#[test]
+fn console_events_ahead_of_merged_rx_keep_their_lane_order() {
+    use Ev::*;
+    let cases: [(&[Ev], &[&str]); 5] = [
+        (&[In("a"), In("b")], &["a:unknown_client", "b:unknown_client"]),
+        (&[In("a"), Barrier("b"), In("c")], &["a:unknown_client", "b:release", "c:unknown_client"]),
+        (&[Barrier("a"), In("b"), In("c")], &["a:release", "b:unknown_client", "c:unknown_client"]),
+        (&[In("a"), Gone("x"), In("b")], &["a:unknown_client", "b:unknown_client"]),
+        (&[Gone("x"), In("a"), In("b")], &["a:unknown_client", "b:unknown_client"]),
+    ];
+    for (events, expected) in cases {
+        for with_rpc in [false, true] {
+            let rig = ready_rig();
+            hold(&rig, b"x\r\n", &[b"U-Bo"], 4 * MS);
+            let mut reply = None;
+            while_publishing(&rig, || rig.dev.push_rx(b"ot 2024.01\r\n"), || {
+                for event in events {
+                    rig.data_sender().send(event.build(&rig)).unwrap();
+                }
+                if with_rpc {
+                    reply = Some(rig.request_async(SessionRequest::GetState));
+                }
+            });
+            assert_eq!(dropped_inputs(&rig), expected, "{events:?}，with_rpc={with_rpc}");
+            assert!(rig.fence.with(|f| f.quiet_active), "{events:?}：banner 已處理");
+            if let Some(reply) = reply {
+                assert!(quiet_remaining(&reply).is_some(), "{events:?}：查詢看得到先發布的 banner");
+            }
+        }
+    }
+}
+
+/// `session.get_state` 回覆中的 `boot_quiet_remaining_s`；沒有開機靜默時為 `None`。
+fn quiet_remaining(reply: &crossbeam_channel::Receiver<Result<PyDict, sw_proto::pycompat::PyErr>>) -> Option<PyValue> {
+    let reply = reply.recv_timeout(Duration::from_secs(10)).expect("get_state 應回覆").expect("get_state");
+    let Some(PyValue::Dict(session)) = reply.get("session") else { panic!("{reply:?}") };
+    session.get("boot_quiet_remaining_s").filter(|v| **v != PyValue::Null).cloned()
+}
+
+/// 同一個 console 連續打的字，送到板子的順序不變。
+#[test]
+fn typed_keys_reach_the_board_in_order_while_rx_is_merged() {
+    let rig = ready_rig();
+    rig.send_control(connected("c1"));
+    rig.settle("console 已登記");
+    rig.clock.advance_now(Duration::from_secs(1));
+    rig.inject_rx(b"1");
+    grant(&rig);
+    rig.clock.advance_now(4 * MS);
+    rig.inject_rx(b"2");
+    assert_eq!(rig.rx.held_rx_len_for_test(), 1);
+    let sent = rig.dev.tx_len();
+    while_publishing(&rig, || rig.dev.expire_short_wait(), || {
+        for key in [b"a", b"b", b"c"] {
+            rig.data_sender().send(input(&rig, "c1", key)).unwrap();
+        }
+    });
+    assert_eq!(rig.dev.tx_since(sent), b"abc");
+}
+
+/// console 斷線排在它自己的輸入之後：不得先處理而讓輸入變成不明 client；斷線之後的輸入則不得再送到板子。
+///
+/// 同一個 console 的丟棄警告只記第一筆，所以分兩輪：斷線之後沒有輸入時不得有警告（斷線沒有越過前面那筆），有輸入時警告的是它
+/// （斷線確實處理了）。前面那筆是否趕在斷線之前寫到板子不在此列，寫出是非同步的。
+#[test]
+fn disconnect_does_not_overtake_the_input_before_it() {
+    for after in [None, Some(b"zz")] {
+        let rig = ready_rig();
+        rig.send_control(connected("c1"));
+        rig.settle("console 已登記");
+        rig.clock.advance_now(Duration::from_secs(1));
+        rig.inject_rx(b"1");
+        grant(&rig);
+        rig.clock.advance_now(4 * MS);
+        rig.inject_rx(b"2");
+        let sent = rig.dev.tx_len();
+        while_publishing(&rig, || rig.dev.expire_short_wait(), || {
+            rig.data_sender().send(input(&rig, "c1", b"a")).unwrap();
+            rig.data_sender().send(gone("c1")).unwrap();
+            if let Some(keys) = after {
+                rig.data_sender().send(input(&rig, "c1", keys)).unwrap();
+            }
+        });
+        let expected: &[&str] = if after.is_some() { &["c1:unknown_client"] } else { &[] };
+        assert_eq!(dropped_inputs(&rig), expected, "斷線之後的輸入：{after:?}");
+        assert!(!rig.dev.tx_since(sent).contains(&b'z'), "斷線之後的輸入不得送到板子");
+    }
+}
+
+/// console 連上走 control lane；為了合併 RX 而先處理 data lane 時，不得把它的輸入排到連上之前。
+#[test]
+fn input_of_a_new_console_is_not_handled_before_it_is_registered() {
+    let rig = ready_rig();
+    hold(&rig, b"1", &[b"2"], 4 * MS);
+    let sent = rig.dev.tx_len();
+    while_publishing(&rig, || rig.dev.expire_short_wait(), || {
+        rig.send_control(connected("c1"));
+        for key in [b"a", b"b"] {
+            rig.data_sender().send(input(&rig, "c1", key)).unwrap();
+        }
+    });
+    assert_eq!(dropped_inputs(&rig), Vec::<String>::new());
+    assert_eq!(rig.dev.tx_since(sent), b"ab");
+}
+
+/// 接連連上的 console：每一個都要先登記，才處理 lane 裡的輸入；第一個連上的仍是 raw owner。
+///
+/// 期望值取自沒有合併 RX 的情況（control lane 先於 data lane）；有合併 RX 時必須相同。raw owner 還在時，別的 console 打的
+/// 整行不會送到板子，所以那幾列只看有沒有被丟棄。
+#[test]
+fn consoles_connecting_together_are_all_registered_before_their_input() {
+    use Step::*;
+    let cases: [(&[Step], &[&str], &str); 6] = [
+        (&[On("c1"), On("c2"), Type("c2")], &["c1:owner", "c2"], ""),
+        (&[On("c1"), On("c2"), Type("c1"), Type("c2")], &["c1:owner", "c2"], "k\r"),
+        (&[On("c1"), Type("c1"), On("c2"), Type("c2")], &["c1:owner", "c2"], "k\r"),
+        (&[On("c1"), On("c2"), On("c3"), Type("c3"), Type("c2")], &["c1:owner", "c2", "c3"], ""),
+        // 同一瞬間連上又斷線：c2 在 c1 斷線之前登記，不接手 raw owner，整行送出。
+        (&[On("c1"), Off("c1"), On("c2"), Type("c2")], &["c2"], "k\n"),
+        (&[On("c1"), Off("c1"), On("c2"), Off("c2")], &[], ""),
+    ];
+    for (steps, consoles, typed) in cases {
+        for merged in [false, true] {
+            let rig = ready_rig();
+            let send = || steps.iter().for_each(|step| step.send(&rig));
+            let sent;
+            if merged {
+                hold(&rig, b"1", &[b"2"], 4 * MS);
+                sent = rig.dev.tx_len();
+                while_publishing(&rig, || rig.dev.expire_short_wait(), send);
+            } else {
+                sent = rig.dev.tx_len();
+                let pause = rig.pause_before_event("Request");
+                let query = rig.request_async(SessionRequest::GetState);
+                pause.entered.recv_timeout(Duration::from_secs(10)).expect("actor 停在查詢");
+                send();
+                rig.inject_rx(b"2");
+                pause.resume.send(()).unwrap();
+                query.recv_timeout(Duration::from_secs(10)).expect("get_state 應回覆").expect("get_state");
+                rig.settle("全部處理完");
+            }
+            rig.advance(Duration::from_secs(3)); // 整行送出前要等板子安靜
+            let case = format!("{steps:?}，merged={merged}");
+            assert_eq!(dropped_inputs(&rig), Vec::<String>::new(), "{case}");
+            assert_eq!(console_owners(&rig), consoles, "{case}");
+            assert_eq!(String::from_utf8_lossy(&rig.dev.tx_since(sent)), typed, "{case}");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    On(&'static str),
+    /// 帶行尾：不是 raw owner 的 console 要湊成一行才送到板子。
+    Type(&'static str),
+    Off(&'static str),
+}
+
+impl Step {
+    fn send(self, rig: &ActorRig) {
+        match self {
+            Step::On(id) => rig.send_control(connected(id)),
+            Step::Type(id) => rig.data_sender().send(input(rig, id, b"k\r")).unwrap(),
+            Step::Off(id) => rig.data_sender().send(gone(id)).unwrap(),
+        }
+    }
+}
+
+/// 依連上的先後列出 console；raw owner 標上 `:owner`。
+fn console_owners(rig: &ActorRig) -> Vec<String> {
+    let list = rig.request(SessionRequest::ConsoleList);
+    let Some(PyValue::List(rows)) = list.get("consoles") else { panic!("{list:?}") };
+    rows.iter()
+        .map(|row| {
+            let PyValue::Dict(row) = row else { panic!("{row:?}") };
+            let id = row.get("client_id").and_then(|v| v.as_str()).expect("client_id");
+            let owner = row.get("interactive_owner") == Some(&PyValue::Bool(true));
+            if owner { format!("{id}:owner") } else { id.to_string() }
+        })
+        .collect()
+}
+
+/// 對照：保留中的 RX 還沒有進 data lane，照舊先於之後的 console 事件處理。
+#[test]
+fn held_rx_is_still_handled_before_a_later_console_event() {
+    let rig = ready_rig();
+    hold(&rig, b"x\r\n", &[b"U-Bo"], 4 * MS);
+    let before = rx_rows(&rig).len();
+    rig.data_sender().send(Ev::In("a").build(&rig)).unwrap();
+    rig.data_sender().send(Ev::In("b").build(&rig)).unwrap();
+    rig.settle("兩筆輸入");
+    assert_eq!(rx_rows(&rig)[before..], [b"U-Bo".to_vec()], "處理輸入之前已發布保留的 RX");
+    assert_eq!(dropped_inputs(&rig), ["a:unknown_client", "b:unknown_client"]);
+}
+
+/// 對照：console 連上也一樣，保留中的 RX 先處理。
+#[test]
+fn held_rx_is_handled_before_a_console_is_registered() {
+    let rig = ready_rig();
+    hold(&rig, b"x\r\n", &[b"abc"], 4 * MS);
+    let before = rx_rows(&rig).len();
+    rig.send_control(connected("c1"));
+    rig.settle("console 已登記");
+    assert_eq!(rx_rows(&rig)[before..], [b"abc".to_vec()], "登記之前已發布保留的 RX");
+    assert_eq!(console_owners(&rig), ["c1:owner"]);
+}
+
+// ---------------------------------------------------------------- data lane 已滿（final-bugs3 P2）
+//
+// | 等待入列的合併 RX | 期間發生 | 預期 |
+// |---|---|---|
+// | 有 | actor 處理控制事件 | actor 先接手並處理這筆 RX；reader 不再重送 |
+// | 有 | 騰出空位 | reader 送進 lane，並讓 actor 看得到已送到哪裡 |
+// | 有 | 後面又來了 RX | 維持先後，不越過等待中的這筆 |
+// | 有 | reader 停止、仍沒有空位 | 記一筆 RX 缺口，長度正確；不卡住 |
+// | 有 | actor 已結束 | 同上 |
+
+/// data lane 只有一格且已被占滿；`held` 已發布（寫入 WAL），正等待入列。
+fn lane_full_with_waiting_rx() -> ReaderRig {
+    let port = ReaderRig::with(None, Vec::new(), 1).primed();
+    port.push(b"held");
+    let (reply, _barrier) = crossbeam_channel::bounded(1);
+    port.data_tx.try_send(DataEvent::TestBarrier { reply }).unwrap();
+    port.rx.flush_held_rx_for_test();
+    assert_eq!(port.rows().last().unwrap(), b"held");
+    port.settle();
+    port
+}
+
+#[test]
+fn state_query_sees_the_banner_that_waits_for_a_full_lane() {
+    let rig = ready_rig();
+    rig.inject_rx(b"x\r\n");
+    // 停住 actor，讓 data lane 填滿；許可照「剛停下來等事件」的狀態補上。
+    let pause = rig.pause_before_event("Request");
+    let first = rig.request_async(SessionRequest::GetState);
+    pause.entered.recv_timeout(Duration::from_secs(10)).expect("actor 停在第一次查詢");
+    grant(&rig);
+    rig.clock.advance_now(4 * MS);
+    rig.inject_rx(b"U-Bo");
+    assert_eq!(rig.rx.held_rx_len_for_test(), 4);
+    while rig.data_sender().try_send(Ev::In("a").build(&rig)).is_ok() {}
+    rig.inject_rx(b"ot 2024.01\r\n");
+    assert_eq!(rig.rx.held_rx_len_for_test(), 0, "banner 已發布，等待入列");
+    let second = rig.request_async(SessionRequest::GetState);
+    pause.resume.send(()).unwrap();
+    assert!(quiet_remaining(&first).is_none(), "前置：第一次查詢早於 banner");
+    assert!(quiet_remaining(&second).is_some(), "第二次查詢晚於已發布的 banner");
+    rig.settle("data lane 排空");
+    assert_eq!(screen(&rig).matches("U-Boot").count(), 1);
+}
+
+#[test]
+fn rx_waiting_for_a_full_lane_is_handed_to_the_actor_once() {
+    let port = lane_full_with_waiting_rx();
+    let taken = port.rx.settle_held_rx_for_test().expect("等待入列的 RX 對 actor 可見");
+    assert_eq!(event_bytes(&taken), b"held");
+    assert!(matches!(port.data.try_recv(), Ok(DataEvent::TestBarrier { .. })));
+    port.settle();
+    assert_eq!(port.events(), Vec::<Vec<u8>>::new(), "actor 已接手，reader 不得重送");
+    port.push(b"next");
+    assert_eq!(port.events(), [b"next".to_vec()]);
+    assert!(port.stop().unrecorded.is_empty());
+}
+
+#[test]
+fn rx_sent_after_waiting_is_counted_as_queued() {
+    let port = lane_full_with_waiting_rx();
+    assert!(matches!(port.data.try_recv(), Ok(DataEvent::TestBarrier { .. })));
+    port.settle();
+    let (published, queued) = port.rx.rx_hold_progress_for_test();
+    assert_eq!(queued, published, "actor 據此先處理 lane 內的 RX 再處理控制事件");
+    port.push(b"next");
+    assert_eq!(port.events(), [b"held".to_vec()], "只有一格：後到的 RX 仍在等");
+    port.settle();
+    assert_eq!(port.events(), [b"next".to_vec()]);
+    port.stop();
+}
+
+#[test]
+fn stop_or_closed_actor_while_waiting_records_the_gap() {
+    let gaps = |exit: &ReaderExit| exit.unrecorded.iter().map(|gap| (gap.dir, gap.len)).collect::<Vec<_>>();
+    let port = lane_full_with_waiting_rx();
+    assert_eq!(gaps(&port.stop()), [("RX", 4)], "停止時仍沒有空位");
+
+    let port = lane_full_with_waiting_rx();
+    let ReaderRig { data, worker, _keep, .. } = port;
+    drop(data);
+    assert_eq!(gaps(&worker.join().unwrap()), [("RX", 4)], "actor 已結束");
+}
+
+// ---------------------------------------------------------------- 最後收訊時間（final-bugs3 P3）
+
+/// `last_rx_at` 與 `last_rx_age_s` 指同一個時刻：最後一段實際到達的時間，不是合併之後處理的時間。
+#[test]
+fn last_rx_at_is_the_arrival_of_the_last_merged_segment() {
+    let m = ManagerRig::single_target(&manager_yaml(&[
+        "{com: COM0, profile: t, act_no: 1, alias: lab, device_by_id: /s/by-id/usb-A}",
+    ]));
+    install_shell_replies(&m.dev);
+    m.dev.script_short_waits();
+    let m = m.ready();
+    let sid = m.mgr.resolve("COM0").expect("COM0");
+    m.advance(Duration::from_secs(1));
+    let push = |bytes: &[u8]| {
+        m.dev.push_rx(bytes);
+        m.settle("RX");
+    };
+    push(b"1");
+    for chunk in [b"2", b"3"] {
+        m.clock.advance_now(2 * MS);
+        push(chunk);
+    }
+    let arrived = m.clock.wall_unix_us();
+    // `last_rx_age_s` 只有一位小數；窗口由測試控制，不會自己到期。
+    m.clock.advance_now(300 * MS);
+    let reply = m.mgr.route(&sid, SessionRequest::GetState, Duration::from_secs(10)).expect("get_state");
+    let Some(PyValue::Dict(session)) = reply.get("session") else { panic!("{reply:?}") };
+    assert_eq!(session.get("last_rx_age_s"), Some(&PyValue::Float(0.3)), "{session:?}");
+    let expected = sw_proto::pycompat::iso_utc_now(arrived);
+    assert_eq!(session.get("last_rx_at").and_then(|v| v.as_str()), Some(expected.as_str()));
 }

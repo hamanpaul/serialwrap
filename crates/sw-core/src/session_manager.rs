@@ -386,7 +386,7 @@ impl Entry {
         let released = released.filter(|row| status.state.as_str() == "RELEASED"
             && row.by_id_str().is_some_and(|name| same_scanned_device(devices, name, &self.profile.device_by_id)));
         let (released_by, released_at, released_reason) = released
-            .map(release_public_fields).unwrap_or((None, None, PyValue::Null));
+            .map(ReleasedRow::public_fields).unwrap_or((None, None, PyValue::Null));
         pydict! {
             "session_id" => self.sid.clone(),
             "profile" => self.profile.template.profile_name.clone(),
@@ -1806,16 +1806,6 @@ fn is_ok(d: &PyDict) -> bool {
     d.get("ok") == Some(&PyValue::Bool(true))
 }
 
-/// 已載入 release 紀錄的公開轉換；正常 actor 與 stale 列共用，保留既有非字串文字化行為。
-fn release_public_fields(row: &ReleasedRow) -> (Option<String>, Option<String>, PyValue) {
-    let text = |value: &PyValue| match value {
-        PyValue::Str(s) => Some(s.clone()),
-        PyValue::Null => None,
-        other => Some(format!("{other:?}")),
-    };
-    (text(&row.released_by), text(&row.released_at), row.reason.clone())
-}
-
 impl Shared {
     fn list_query_timeout(&self) -> Duration {
         #[cfg(feature = "test-fakes")]
@@ -3087,8 +3077,7 @@ impl Shared {
             core.init_session_id(sid.clone());
         }
         if let Some(row) = released {
-            let (by, at, reason) = release_public_fields(row);
-            core.init_released(by, at, reason);
+            core.init_released_row(row.clone());
         }
         if released_placeholder {
             // S2-PAR-wp510r R5：佔位的 `device.attach` 由佔位 actor 走 W1（設計 §3.1.4 W1）。
@@ -3208,6 +3197,9 @@ impl Shared {
             hub_input_epoch: input_epoch_pub,
             hub_generation: 0,
             hub_waiting: None,
+            unanswered_barrier: None,
+            #[cfg(feature = "test-fakes")]
+            fail_barrier_thread: false,
             bind_console_watches: Vec::new(),
             pumps: HashMap::new(),
             open_jobs: JobQueue::new("open", &self.clock, self.background_jobs.clone()),
@@ -6737,6 +6729,10 @@ struct ManagerExec {
     /// ConsoleHub 建立失敗、等待重建時，reader 手上空入口的狀態；重建的 hub 由此接手。只在 `hub` 為 `None` 時有值，換綁到
     /// 另一塊板時清掉，舊板的 RX 不會送進新板的 hub。
     hub_waiting: Option<Arc<crate::human_console::hub::HubStatus>>,
+    /// data lane 滿而且等空位的執行緒建不起來時，還沒送出的輸入屏障；每筆事件處理完再試一次（[`Self::answer_input_barrier`]）。
+    unanswered_barrier: Option<u64>,
+    #[cfg(feature = "test-fakes")]
+    fail_barrier_thread: bool,
     bind_console_watches: Vec<ConsoleBindWatch>,
     /// P6 Task 6（07 D-15(5)）：每個 epoch 一條 human TX pump。
     pumps: HashMap<u64, crate::human_console::human_tx::HumanTxPump>,
@@ -7974,16 +7970,34 @@ impl ManagerExec {
     }
 
     /// 代替 hub 送回輸入屏障。data lane 滿時由另一條執行緒等空位：本執行緒就是 data lane 的消費者，不能在這裡等；
-    /// 不送則 console 的輸入會一直被丟棄。
-    fn answer_input_barrier(&self, token: u64) {
+    /// 不送則 console 的輸入會一直被丟棄。執行緒也建不起來時留下 token，由 [`Self::retry_input_barrier`] 再送：lane 是滿的，
+    /// 本執行緒必定還會處理下一筆事件。
+    fn answer_input_barrier(&mut self, token: u64) {
+        self.unanswered_barrier = None;
         let answer = DataEvent::ConsoleInputBarrier { token, dropped: Vec::new() };
         let Err(crossbeam_channel::TrySendError::Full(answer)) = self.data.try_send(answer) else { return };
         let data = self.data.clone();
-        let spawned = std::thread::Builder::new()
-            .name(format!("serialwrap-barrier-{}", self.com()))
-            .spawn(move || { let _ = data.send(answer); });
-        if let Err(error) = spawned {
-            self.shared.warn(format!("console 輸入屏障送不出去（com={}）：{error}；重新開埠後恢復輸入", self.com()));
+        let spawn = || {
+            #[cfg(feature = "test-fakes")]
+            if self.fail_barrier_thread {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            std::thread::Builder::new()
+                .name(format!("serialwrap-barrier-{}", self.com()))
+                .spawn(move || { let _ = data.send(answer); })
+        };
+        if let Err(error) = spawn() {
+            self.unanswered_barrier = Some(token);
+            self.shared.warn(format!("console 輸入屏障的執行緒建立失敗（com={}）：{error}；有空位時再送", self.com()));
+        }
+    }
+
+    /// 補送 [`Self::answer_input_barrier`] 沒送出的屏障；還是滿的就等下一筆事件。
+    fn retry_input_barrier(&mut self) {
+        let Some(token) = self.unanswered_barrier else { return };
+        let answer = DataEvent::ConsoleInputBarrier { token, dropped: Vec::new() };
+        if !matches!(self.data.try_send(answer), Err(crossbeam_channel::TrySendError::Full(_))) {
+            self.unanswered_barrier = None;
         }
     }
 
@@ -8629,6 +8643,7 @@ impl EffectExecutor for ManagerExec {
     }
     fn finish_event(&mut self) {
         self.prepared_human_guards.clear();
+        self.retry_input_barrier();
     }
     /// `Effect::ClaimForStop` 在 actor 執行緒上、manager 鎖內處理本 session 的帳本紀錄，結果以立即回饋
     /// `CustodyClaimed` 先於下一個 mailbox 事件交回 actor（設計 §3.1.2 C4、C5）；交出的 handle 交關閉工作者。

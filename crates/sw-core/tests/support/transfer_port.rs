@@ -12,6 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
+use super::fake_shell::status_mark;
 use sw_core::arbiter::CommandRegistry;
 use sw_core::drain::{StopId, WorkerStoppedReceipt};
 use sw_core::file_transfer::templates as t;
@@ -336,10 +337,12 @@ fn spawn_dut(dev: FakeDevice, spec: FakeDut, stop: Arc<AtomicBool>, processed: A
                     }
                     if spec.shell {
                         let cmd = String::from_utf8_lossy(&line).to_string();
-                        if cmd == t::decoder_probe_command() {
+                        if cmd == t::with_status(&t::decoder_probe_command()) {
                             out.extend_from_slice(
                                 format!("{}\r\n", t::DECODER_B64_SENTINEL).as_bytes(),
                             );
+                        } else if let Some(prefix) = status_mark(&cmd) {
+                            out.extend_from_slice(format!("{prefix}42\r\n").as_bytes());
                         }
                         out.extend_from_slice(b"# ");
                     }

@@ -62,7 +62,7 @@ fn human_wal_rows(r: &ServiceRig, payload_b64: &str) -> usize {
 }
 
 fn words(command: &str) -> Vec<String> {
-    command.split(' ').map(|word| word.replace('\'', "")).collect()
+    command.split(' ').map(|word| word.replace('\'', "").trim_end_matches(';').to_string()).collect()
 }
 
 fn run_remote_shell(fs: &RemoteFs, command: &str) -> String {
@@ -95,9 +95,13 @@ fn run_remote_shell(fs: &RemoteFs, command: &str) -> String {
                 .collect();
             format!("{}\r\n{body}{}\r\n", xfer::SENTINEL_BEGIN, xfer::SENTINEL_END)
         }
-        Some("md5sum") => {
-            let data = fs.get(&words[1]).cloned().unwrap_or_default();
-            format!("{}  {}\r\n{}\r\n", xfer::md5_hex(&data), words[1], xfer::MD5_SENTINEL)
+        Some("(set") => {
+            // (set …; printf SW'_<id>=%s\n' "$(md5sum < <path>; …)")
+            let at = words.iter().position(|word| word == "<").expect("md5sum < <path>");
+            let data = fs.get(&words[at + 1]).cloned().unwrap_or_default();
+            let mark = words.iter().find_map(|word| word.strip_prefix("SW_")).expect("checksum 的標記");
+            let mark = xfer::checksum_mark(mark.split('=').next().unwrap_or_default());
+            format!("{mark}{}  -\r\n{}\r\n", xfer::md5_hex(&data), xfer::MD5_SENTINEL)
         }
         Some("mv") => {
             let data = fs.remove(&words[1]).unwrap_or_default();

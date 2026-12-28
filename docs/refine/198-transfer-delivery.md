@@ -23,6 +23,10 @@ push 先用已知 payload 做真正的 base64 解碼驗證；pull 先做真正�
 若 shell probe 本身逾時或發生語法／執行環境錯誤，分別保留 `TRANSFER_TIMEOUT` 或
 `TRANSFER_PROBE_FAILED`，不會降級成工具缺失。
 
+Rust 0.5.3 起，每筆命令不論成敗都印 sentinel（數字是 42 加結束碼），工具缺少、解碼失敗與
+搬移失敗都以這個失敗 sentinel 為證據；沒有 sentinel 就等到該階段的期限，不再從 prompt 推論
+（見 `docs/design-file-transfer.md`「每筆命令何時算做完」）。本節其餘是 Python 的行為。
+
 每一段 push、checksum、mv 與 pull 的資料命令也必須回傳 execution sentinel；工具在
 探測成功後失效時，不會因 prompt 回來就算成功，而會回傳明確的
 `TARGET_DECODER_FAILED`／`TARGET_ENCODER_FAILED`；即使 encoder 先吐出未換行的 partial
@@ -56,7 +60,8 @@ effective_chunk = min(user_chunk_size, raw_capacity)
 目前命令樣板的代表值（暫存路徑長度 28 bytes；mv 目的路徑亦取 28 bytes）為：decoder
 probe 282 bytes、encoder probe 273 bytes；空資料 chunk 為 base64 100 bytes、OpenSSL
 116 bytes（`>>` append），md5 75 bytes、mv 99 bytes、cleanup 78 bytes。實際路徑較長時
-以產生後的完整命令為準。
+以產生後的完整命令為準。Rust 0.5.3 起 decoder probe 為 279 bytes、encoder probe 為 270 bytes，
+其餘長度相同。
 
 因此 `max_console_line_chars: 505` 會自動縮小使用者指定的 `chunk_size`；若 probe、固定
 命令或空 chunk 都放不進預算，會回傳 `CONSOLE_LINE_LIMIT_TOO_SMALL` 且不送出資料命令。

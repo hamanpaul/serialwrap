@@ -1143,7 +1143,7 @@ def test_update_busy_l15_zero_tx(tmp_path: Path, env: dict[str, str]) -> None:
     時序設計（量測依據）：push 採 ACK-gated（`ack_mode=auto`，每個 chunk 等板端 `SW_XFER_CHUNK_42`），
     DUT 於首個 chunk 延遲 `BUSY_FIRST_ACK_DELAY_MS` 才回 ACK。CLI 在 ACK 到來前不送下一個 chunk，故首個 chunk TX 之後、
     ACK 之前的視窗內 TX 靜止；更新必須在該視窗內被拒，TX 差值為零。`wait_wire_contains` 對 TX 比對的是
-    chunk 指令文字（`SW_XFER_CHUNK_` 前綴，數值由目標端 `$((6*7))` 展開），而非 ACK 字串 `SW_XFER_CHUNK_42`。
+    chunk 指令文字（`SW_XFER_CHUNK_` 前綴，數值由目標端的 shell 算出），而非 ACK 字串 `SW_XFER_CHUNK_42`。
 
     檔案大小依量測：ACK-gated 路徑於 WSL2 bridge 實測約 2.2 KiB/s（64 KiB 約 30 s），因此本案例改用 16 KiB
     （4 個 chunk，約 8 s 完成＋首個 ACK 延遲 `BUSY_FIRST_ACK_DELAY_MS`），仍為多 chunk 且 push 全程在 join 逾時內結束。
@@ -1158,7 +1158,13 @@ def test_update_busy_l15_zero_tx(tmp_path: Path, env: dict[str, str]) -> None:
     try:
         push_thread, push_rows = start_file_push(new_cli, env, source, remote, ack_mode="auto", chunk_timeout_s=BUSY_CHUNK_TIMEOUT_S)
         # 等整行 chunk 指令（含行尾換行）都已寫入 TX，避免快照落在半行上；此後 CLI 等待首個 ACK，TX 靜止。
-        wait_wire_contains(bridge.evidence_dir, b"SW_XFER_CHUNK_'$((6*7))\n", timeout_s=30.0)
+        # 送出的是舊版 daemon：0.5.3 起標記的數字是 `42+$?`，之前是 `6*7`。
+        wait_wire_contains(
+            bridge.evidence_dir,
+            b"SW_XFER_CHUNK_'$((42+$?))\n",
+            b"SW_XFER_CHUNK_'$((6*7))\n",
+            timeout_s=30.0,
+        )
         tx_before = tx_bytes(bridge.evidence_dir)
         result = run_cli(new_cli, ["setup", "--on-demand"], env, timeout_s=30.0)
         data = json_stdout(result)

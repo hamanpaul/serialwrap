@@ -25,8 +25,8 @@ pub struct ShellCaps {
     pub echo_stall_after_chars: Option<usize>,
     pub corrupt_md5: bool,
     pub mv_fails: bool,
-    /// 某 cmd_id 後綴不回 prompt。
-    pub drop_prompt_on: Option<&'static str>,
+    /// cmd_id 以此結尾的命令停在執行中：只有回顯，沒有輸出（也就沒有結果標記）、沒有 prompt。
+    pub stall_on: Option<&'static str>,
     pub inject_noise: Option<String>,
     /// 第 n 次（1 起算，含被拒的嘗試）送出回 `TxRejected`。
     pub reject_on_send_n: Option<(usize, TxRejection)>,
@@ -99,7 +99,7 @@ impl ShellCaps {
             echo_stall_after_chars: None,
             corrupt_md5: false,
             mv_fails: false,
-            drop_prompt_on: None,
+            stall_on: None,
             inject_noise: None,
             reject_on_send_n: None,
             probe_shell_error: false,
@@ -388,43 +388,52 @@ impl FakeShell {
         if let Some(noise) = &self.caps.inject_noise {
             out.push_str(noise);
         }
+        if self.caps.stall_on.is_some_and(|suffix| cmd_id.is_some_and(|id| id.ends_with(suffix))) {
+            return out;
+        }
         out.push_str(&self.run(cmd));
-        let suppressed = std::mem::take(&mut self.suppress_prompt);
-        let dropped = suppressed
-            || match (self.caps.drop_prompt_on, cmd_id) {
-                (Some(suffix), Some(id)) => id.ends_with(suffix),
-                _ => false,
-            };
-        if !dropped {
+        if !std::mem::take(&mut self.suppress_prompt) {
             out.push_str("# ");
         }
         out
     }
 
+    /// 命令的輸出。會印結束碼的命令（[`status_mark`]）不論成敗都印標記；命令本身有語法錯誤時整行都不執行，沒有標記。
     fn run(&mut self, cmd: &str) -> String {
-        if cmd == t::decoder_probe_command() {
+        let mut out = self.run_body(cmd);
+        if let Some(prefix) = status_mark(cmd) {
+            if !out.contains("syntax error") && !out.ends_with("_42\n") {
+                out.push_str(&format!("{prefix}43\n"));
+            }
+        }
+        out
+    }
+
+    fn run_body(&mut self, cmd: &str) -> String {
+        let is = |template: &str| cmd == template || cmd == t::with_status(template);
+        if is(&t::decoder_probe_command()) {
             return self.probe(cmd, "SW_XFER_DECODER_B64_42", "SW_XFER_DECODER_OPENSSL_42");
         }
-        if cmd == t::encoder_probe_command() {
+        if is(&t::encoder_probe_command()) {
             return self.probe(cmd, "SW_XFER_ENCODER_B64_42", "SW_XFER_ENCODER_OPENSSL_42");
         }
         if let Some(rest) = cmd.strip_prefix("printf '%s' ") {
             return self.run_chunk(rest);
         }
-        if let Some(rest) = cmd.strip_prefix("md5sum ") {
-            let (path, _) = unquote_first(rest);
+        if let Some((path, before, after)) = md5_target(cmd) {
+            // 失敗時 md5sum 沒有輸出，結果標記緊接在 `before` 後面（由 `run` 補上）。
             if !self.caps.md5sum {
-                return "sh: md5sum: not found\n".into();
+                return format!("sh: md5sum: not found\n{before}");
             }
             return match self.files.get(&path) {
-                None => format!("md5sum: {path}: No such file or directory\n"),
+                None => format!("md5sum: {path}: No such file or directory\n{before}"),
                 Some(d) => {
                     let mut h = t::md5_hex(d);
                     if self.caps.corrupt_md5 {
                         let first = if h.starts_with('0') { "1" } else { "0" };
                         h.replace_range(..1, first);
                     }
-                    format!("{h}  {path}\n{}\n", t::MD5_SENTINEL)
+                    format!("{before}{h}{after}\n{}\n", t::MD5_SENTINEL)
                 }
             };
         }
@@ -561,7 +570,29 @@ impl FakeShell {
     }
 }
 
-/// 解析一個 shell 詞（支援 `'…'`、`"…"`、裸字元拼接），回傳 (值, 剩餘)。
+/// 讀 checksum 的命令 → `(檔案, digest 之前, digest 之後)`；其他命令為 `None`。
+///
+/// 兩種寫法：`md5sum <檔案>`（Python 的樣板），以及先印這次傳輸的標記、讓 `md5sum` 讀 stdin 的寫法。後者在真的 shell 上的
+/// 輸出見 `v053_final_bugs2.rs` 的 `j5_checksum_does_not_depend_on_the_state_of_the_shell`。
+fn md5_target(cmd: &str) -> Option<(String, String, String)> {
+    if let Some(rest) = cmd.strip_prefix("md5sum ") {
+        let (path, _) = unquote_first(rest);
+        return Some((path.clone(), String::new(), format!("  {path}")));
+    }
+    let (id, rest) = cmd.split_once(" printf SW'_")?.1.split_once("=%s")?;
+    let (path, _) = unquote_first(rest.split_once("$(md5sum < ")?.1);
+    Some((path, t::checksum_mark(id), "  -".to_string()))
+}
+
+/// 不論成敗都印標記的命令（[`t::with_status`]、[`t::checksum_command`]）所用的標記前綴；其他命令為 `None`。
+pub fn status_mark(cmd: &str) -> Option<&str> {
+    let (head, _) = cmd.rsplit_once("$((42+$?))")?;
+    let mark = &head[head.rfind("SW_XFER_")?..];
+    let len = mark.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(mark.len());
+    Some(&mark[..len])
+}
+
+/// 解析一個 shell 詞（支援 `'…'`、`"…"`、裸字元拼接；遇到空白或 `;` 結束），回傳 (值, 剩餘)。
 fn unquote_first(s: &str) -> (String, &str) {
     let mut out = String::new();
     let mut i = 0;
@@ -578,7 +609,7 @@ fn unquote_first(s: &str) -> (String, &str) {
                 out.push_str(&s[i + 1..j]);
                 i = j + 1;
             }
-            ' ' => break,
+            ' ' | ';' => break,
             _ => {
                 out.push(c);
                 i += c.len_utf8();

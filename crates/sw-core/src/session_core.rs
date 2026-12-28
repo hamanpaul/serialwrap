@@ -853,6 +853,9 @@ pub struct SessionCore {
     pending_bind_commit: Option<PendingBindCommit>,
     /// [`Self::restore_released_row`] 送出、還沒有結果的存檔；存檔依序處理，同時至多一筆。
     restoring_release_commit: Option<u64>,
+    /// 補寫還沒有結果，或已失敗：`state.json` 可能沒有這筆釋出紀錄，下一次 `device.release` 要真的存檔。與
+    /// `release_persist_pending` 分開，因為後者會讓 `device.attach` 回 `SESSION_RECOVERING`，補寫失敗不擋接上。
+    release_row_unsaved: bool,
     release_persist_pending: bool,
     retired_stops: VecDeque<RetiredStop>,
     /// S2-PAR-wp510r R3（設計 §3.1.3）：退休 bridge 的排空項目（由 `retired_open_closes` 改寫而來），承接所有
@@ -900,6 +903,9 @@ pub struct SessionCore {
     released_at: Option<String>,
     /// Python `released_reason`：RPC `device.release` 的 `reason` 原樣（任意 JSON；未帶為 null）。
     released_reason: PyValue,
+    /// 啟動時由 `state.json` 還原的那一列（原值），釋出解除時清除。保護以它的 `by_id` 為準，可能是目前綁定裝置的另一個路徑；
+    /// 再存檔時沿用（[`Self::released_row`]），不得改記目前的綁定。
+    restored_release: Option<ReleasedRow>,
     /// agent Interactive Lease（P5-T14；`interactive_session_id` 由此導出）。
     lease: Option<InteractiveLease>,
     /// p279：明確 close／detach 撤權的 TCP client lifetime；只供 mirror lease 簿記判斷。
@@ -1472,6 +1478,7 @@ impl SessionCore {
             attach_failed_commit: Vec::new(),
             pending_bind_commit: None,
             restoring_release_commit: None,
+            release_row_unsaved: false,
             release_persist_pending: false,
             retired_stops: VecDeque::new(),
             retired_drains: Vec::new(),
@@ -1495,6 +1502,7 @@ impl SessionCore {
             released_by: None,
             released_at: None,
             released_reason: PyValue::Null,
+            restored_release: None,
             lease: None,
             tcp_mirror_revocations: HashSet::new(),
             tombstones: Tombstones::new(),
@@ -2166,8 +2174,10 @@ impl SessionCore {
             }) => {
                 if !bytes.is_empty() && self.generations.conn_epoch == Some(epoch) {
                     effects.0.push(Effect::SessionEvent("transport_recovered"));
-                    // 各段在同一刻處理，時間字串只需要一次。
-                    self.last_rx_at = Some(self.wall_iso());
+                    // 最後一段到達的時間，與下方 `rx_chunk` 記下的 `last_rx_mono`（`last_rx_age_s`）是同一刻。
+                    let arrived = segments.last().map_or(now, |segment| segment.received_at);
+                    let at = arrived.max(self.last_rx_mono).min(now);
+                    self.last_rx_at = Some(self.deps.wal.wall_iso_at_mono(at));
                 }
                 // C9：逐段處理，解碼、清理與開機判定的邊界和逐段發布相同；判定以各段實際到達的時間為準，不受合併與
                 // 排隊影響，也不早於已處理的 RX。
@@ -2762,6 +2772,13 @@ impl SessionCore {
         self.released_by = released_by;
         self.released_at = released_at;
         self.released_reason = reason;
+    }
+
+    /// 同 [`Self::init_released`]，並保留 `state.json` 那一列的原值。
+    pub fn init_released_row(&mut self, row: ReleasedRow) {
+        let (by, at, reason) = row.public_fields();
+        self.init_released(by, at, reason);
+        self.restored_release = Some(row);
     }
 
     /// P5-T16：還原 RELEASED 動態 session 時沿用 `state.json` 的 session_id（Python `session_id_override`；
@@ -3478,13 +3495,26 @@ impl SessionCore {
 
     /// Python `_save_state` 的 released 列直接取 session 欄位（`origin/main:sw_core/session_manager.py:1453-1461`）；
     /// 首次 release 已由 `finish_release` 寫入，已 RELEASED（含佔位）的重試沿用既有或補齊後的值。
+    /// 啟動時還原、之後沒有解除過的釋出沿用原本那一列。
     fn released_row(&self) -> ReleasedRow {
+        if let Some(row) = &self.restored_release {
+            return row.clone();
+        }
         ReleasedRow {
             by_id: PyValue::from(self.profile.device_by_id.clone()),
             released_by: option_string(self.released_by.as_deref()),
             released_at: option_string(self.released_at.as_deref()),
             reason: self.released_reason.clone(),
         }
+    }
+
+    /// 釋出已解除：公開欄位與還原的原值一起清掉。
+    fn clear_release_record(&mut self) {
+        self.released_by = None;
+        self.released_at = None;
+        self.released_reason = PyValue::Null;
+        self.restored_release = None;
+        self.release_row_unsaved = false;
     }
 
     fn persist_release(&mut self, waiters: Vec<(Reply, bool)>) -> Vec<Effect> {
@@ -3602,13 +3632,17 @@ impl SessionCore {
         }
         if self.restoring_release_commit == Some(commit_id) {
             self.restoring_release_commit = None;
-            // 沒有等待者可以收到這個錯誤：只能告警。
-            return result.err().map_or_else(Vec::new, |error| {
-                vec![Effect::Warn(format!(
+            // 沒有等待者可以收到這個錯誤：先告警，下一次 `device.release` 再存檔並回報結果。
+            return result.err().map_or_else(
+                || {
+                    self.release_row_unsaved = false;
+                    Vec::new()
+                },
+                |error| vec![Effect::Warn(format!(
                     "釋出紀錄補寫失敗（session={}）：{}；下次存檔成功之前重啟 daemon，可能不會維持 RELEASED",
                     self.sid, error.py_message
-                ))]
-            });
+                ))],
+            );
         }
         let Some(pending) = self.pending_commit.take() else {
             return Vec::new();
@@ -3628,6 +3662,7 @@ impl SessionCore {
                 match result {
                     Ok(()) => {
                         self.release_persist_pending = false;
+                        self.release_row_unsaved = false;
                         if self.shutdown_requested
                             && self.pending_bind_commit.is_none()
                             && self.attach_failed_commit.is_empty()
@@ -3682,9 +3717,7 @@ impl SessionCore {
                             self.release_persist_pending = true;
                         } else {
                             self.release_persist_pending = false;
-                            self.released_by = None;
-                            self.released_at = None;
-                            self.released_reason = PyValue::Null;
+                            self.clear_release_record();
                             if pending_stop.kind != StopKind::Release {
                                 self.pending_release = None;
                             }
@@ -3695,9 +3728,7 @@ impl SessionCore {
                         return effects;
                     }
                     self.release_persist_pending = false;
-                    self.released_by = None;
-                    self.released_at = None;
-                    self.released_reason = PyValue::Null;
+                    self.clear_release_record();
                     self.pending_release = None;
                     self.pending_attach = None;
                     if self.open_removal.is_some() {
@@ -4018,6 +4049,7 @@ impl SessionCore {
     fn restore_released_row(&mut self) -> Effect {
         let commit_id = self.next_commit();
         self.restoring_release_commit = Some(commit_id);
+        self.release_row_unsaved = true;
         Effect::Persist {
             commit_id,
             delta: StateDelta::Released {
@@ -4602,6 +4634,7 @@ impl SessionCore {
                         return self.begin_released_release(&source, reply, now);
                     }
                     if self.release_persist_pending
+                        || self.release_row_unsaved
                         || matches!(&self.pending_commit, Some(PendingCommit::Release { .. }))
                     {
                         return self.retry_release_persistence(reply);
@@ -5598,9 +5631,7 @@ impl SessionCore {
             self.release_persist_pending = false;
             self.pending_release = None;
         }
-        self.released_by = None;
-        self.released_at = None;
-        self.released_reason = PyValue::Null;
+        self.clear_release_record();
         self.profile.device_by_id = target;
         self.device_present = false;
         self.known_real_path = None;
@@ -6618,10 +6649,17 @@ impl SessionCore {
                     .clone()
                     .unwrap_or_else(|| "cli".to_string());
                 if self.released_by.as_deref().is_none_or(str::is_empty) {
+                    if let Some(row) = &mut self.restored_release {
+                        row.released_by = PyValue::from(source.clone());
+                    }
                     self.released_by = Some(source);
                 }
                 if self.released_at.as_deref().is_none_or(str::is_empty) {
-                    self.released_at = Some(self.wall_iso());
+                    let at = self.wall_iso();
+                    if let Some(row) = &mut self.restored_release {
+                        row.released_at = PyValue::from(at.clone());
+                    }
+                    self.released_at = Some(at);
                 }
                 // 收尾的持久化沒有 RPC 呼叫端承接例外（失敗時告警一次）；等待中的 release 於其後各自重試（Python release 見
                 // `_release_persist_pending` 仍為真即再 `_persist_release_state`，`:3206-3207`）。
@@ -7656,9 +7694,7 @@ impl SessionCore {
                 // Python `attach_device` 先在記憶體設 DETACHED 並清除 released provenance，再呼叫 `_save_state()`；落盤失敗
                 // 拋出時不回滾（`origin/main:sw_core/session_manager.py:3528-3560`）。不得留到落盤回條才清：其間 session 可能
                 // 已由別的事件接手（插回後重開、新的 release），那時清除會漏清或清掉別人的值。
-                self.released_by = None;
-                self.released_at = None;
-                self.released_reason = PyValue::Null;
+                self.clear_release_record();
                 let id = self.next_commit();
                 // 前一次失敗的落盤可能還在等（其間又有 attach 開埠失敗）：各自排隊，各自回覆（Q2）。
                 self.attach_failed_commit.push(PendingAttachFailed {
@@ -9568,7 +9604,7 @@ impl SessionCore {
         match kind {
             StopKind::Release => {
                 if stop.already_released {
-                    if self.release_persist_pending {
+                    if self.release_persist_pending || self.release_row_unsaved {
                         effects.extend(
                             self.persist_release(
                                 stop.waiters
@@ -9815,6 +9851,10 @@ impl SessionCore {
         self.released_by = Some(source);
         self.released_at = Some(self.wall_iso());
         self.released_reason = reason;
+        // 還原的釋出還沒有解除（bind 逾時停在 RECOVERING）就再次 release：釋出者照這一次，保護的 `by_id` 不變。
+        if let Some(by_id) = self.restored_release.take().map(|row| row.by_id) {
+            self.restored_release = Some(ReleasedRow { by_id, ..self.released_row() });
+        }
         self.set_last_error(Some("RELEASED".into()), None);
         // S1X-a-7（G15）：比照 0.3.2 release 更新 `detached_at` 並重置 reprobe 進度——drain 收尾
         // `_complete_drain` `session_manager.py:2925-2927`；無 bridge／開埠在途經 `_detach_session_locked`

@@ -49,35 +49,54 @@ serialwrap file pull --selector COM0 --remote /etc/config --local ./config
 
 ### 每筆命令何時算做完（Rust 0.5.3 起）
 
-工具探測、每個 chunk、md5、mv、清理與 pull 本體都是「送出一筆命令，等它做完，再決定下一步」，共用同一套判定（`file_transfer/rx_match.rs` 的 `Completion`）。只看「命中 prompt」不夠：prompt 樣式可能命中命令自己的回顯（例如 `brcm-template` 的樣式會命中探測命令裡的 `2>`，或路徑裡的 `#`），也可能命中前一筆命令遲到的 prompt。
+工具探測、每個 chunk、md5、mv、清理與 pull 本體都是「送出一筆命令，等它做完，再決定下一步」，共用同一條規則（`file_transfer/result_mark.rs`）：**看到這筆命令自己印出的結果標記才算做完**。
 
-每筆命令成功時最後都會印出結果標記（`…_42`，pull 本體為 `===SW_XFER_END===`）。標記只有命令執行之後才會完整出現，所以優先看它：
+- 不論成功或失敗，命令最後都會印出標記 `SW_XFER_<階段>_<42 + 結束碼>`：`…_42` 是成功，其他數字是失敗。pull 本體印的是 `===SW_XFER_END===` 或 `SW_XFER_ENCODER_FAILED_42`。
+- 標記在命令文字裡是拆開寫的（`'SW_XFER_MV_'$((42+$?))`），命令回顯裡看不到完整的標記，所以不必分辨回顯。
+- prompt 與回顯不能證明什麼：prompt 樣式可能命中命令自己的回顯（例如 `brcm-template` 的樣式會命中探測命令裡的 `2>`，或路徑裡的 `#`），也可能是前一筆命令遲到的 prompt；log 也可能把 prompt 蓋住。prompt 只決定什麼時候送下一筆命令。
 
-| RX 的內容 | 判定 |
-|---|---|
-| 有結果標記，標記之後有 prompt | 做完，不看回顯 |
-| 有結果標記，目前沒有任何 prompt（剛好被後來的 log 蓋住） | 做完 |
-| 有結果標記，但命中的 prompt 都在標記之前 | 再等 prompt，至多 1 秒；期滿仍採用結果 |
-| 沒有結果標記，最後一個 prompt 在回顯之後 | 做完，命令失敗；立即回該階段的錯誤碼 |
-| 沒有結果標記，最後一個 prompt 在回顯開始之前或回顯之內 | 還沒做完，在同一個期限內等新的 RX |
-| 沒有結果標記，目前也沒有任何 prompt（剛命中就被新的輸出蓋住） | 還沒做完，同上 |
-| 沒有結果標記，有 prompt 但完全看不到回顯 | 至多等 1 秒看回顯有沒有開始；沒有就當作命令已經失敗 |
+| 結果標記 | 標記之後的 prompt | 判定 |
+|---|---|---|
+| 成功 | 看得到 | 成功，立即送下一筆 |
+| 成功 | 被 log 蓋住，或沒有出現 | 至多再等 1 秒，仍是成功 |
+| 失敗 | 看得到 | 立即回該階段的失敗碼 |
+| 失敗 | 被 log 蓋住，或沒有出現 | 至多再等 1 秒，仍回該階段的失敗碼 |
+| 沒有 | 任何情形 | 等到該階段的期限，回該階段的逾時碼 |
 
-- 等待與該階段原有的期限共用，新的 RX 不會重新起算；到期回該階段原有的逾時碼（探測、chunk、pull 本體 `TRANSFER_TIMEOUT`，md5 `CHECKSUM_VERIFY_FAILED`，mv `MOVE_TIMEOUT`）。
-- 最後一列是必要的代價：只收到一個 prompt 時，「前一筆命令遲到的 prompt」與「不回顯的板子已經做完」看起來相同。只影響看不到完整回顯開頭的情況（板子不回顯，或回顯開頭被 log 打斷），而且只在命令失敗時多等 1 秒；成功時有結果標記，立即完成。
-- 「回顯之內」的判定：去掉 ANSI、空白與被退格蓋掉的字元後，到命中結尾為止的最後 12 個字元出現在命令文字中；回顯才剛開始、不足 12 個字元時，改看結尾是不是命令的開頭。「看得到回顯」則是找得到命令的前 12 個字元，所以把長行截短的板子照舊能立即判定失敗。
-- 工具探測另外看 shell 錯誤：回顯開始之後出現的才算，回 `TRANSFER_PROBE_FAILED`。
-- pull 本體的開始標記搬進本地緩衝之後，命令已在執行，命中 prompt 就是做完，不再重看整段內容。
-- 已知限制：板子先由 tty 回顯整行、印出遲到的 prompt、再由 shell 重新回顯一次時，若第二次回顯還沒開始就先讀到那個 prompt，仍會當成命令失敗。
+| 階段 | 失敗碼 | 逾時碼 |
+|---|---|---|
+| 工具探測 | `TARGET_DECODER_MISSING`／`TARGET_ENCODER_MISSING` | `TRANSFER_TIMEOUT`；這筆命令的回顯之後看得到 shell 錯誤時為 `TRANSFER_PROBE_FAILED` |
+| chunk | `TARGET_DECODER_FAILED` | `TRANSFER_TIMEOUT` |
+| md5 | `CHECKSUM_VERIFY_FAILED` | 同左 |
+| mv | `MOVE_FAILED` | `MOVE_TIMEOUT` |
+| pull 本體 | `TARGET_ENCODER_FAILED` | `TRANSFER_TIMEOUT` |
+
+- 不受下列情形影響：板子不回顯、回顯分段或被 log 打斷；標記接在沒有換行的 log 後面，或後面直接接 log；標記逐字元到達，或從中間切開。
+- 每次醒來（等待條件命中、任何新的 RX、期限到）都先判定，再決定繼續等待或搬移 pull 的讀取位置。等待共用該階段原有的期限，新的 RX 不會重新起算；標記之後等 prompt 的 1 秒也不超過這個期限。
+- 命令文字本身就含有完整的標記時（例如遠端檔名叫 `SW_XFER_MV_42`），標記要獨立成行才算。讀 checksum 不用這條，見下。
+- 例外只有一個：pull 已經開始收內容，而還沒走完的最後一行符合 prompt 樣式，並以工具探測做完時看到的 prompt 開頭，表示 shell 已回到 prompt（例如 `session recover` 送了 Ctrl-C），不會再有結果，立即回 `PULL_PARSE_FAILED`。只命中 prompt 樣式不算，log 收到一半（例如 `<6>`）也可能命中。prompt 每次都不同（例如含時間或上一筆的結束碼）的 shell 認不出來，照閒置期限逾時。
+- 標記不會出現的情形一律等到期限：命令被截短、shell 語法錯誤、命令被 Ctrl-C 中斷，或標記本身被 log 從中間切斷。先前的版本在看到 prompt 時就判定失敗，回得比較快，但也會把還在執行或已經成功的命令判成失敗。
+- 除了讀 checksum（見下），命令的形式是 `<命令> && : end; echo 'SW_XFER_<階段>_'$((42+$?))`。命令失敗時它不是最後一個，操作者的 shell 開了 `set -e` 也不會因此退出，結束碼照樣印得出來。`:` 的參數沒有作用，只讓長度與 Python 的樣板相同（工具探測少 3 個字元），所以 `max_console_line_chars` 的門檻與由它算出的 chunk 大小不變。每筆命令仍是一次往返。
+- checksum 的命令是 `(set +ex; printf SW'_ft-<隨機值>=%s\n' "$(md5sum < <路徑>; echo "SW_XFER_MD5_$((42+$?))")")`，push 與 pull 共用（`templates::checksum_command`）。板子照原樣印出 md5sum 的輸出：前面緊接這次傳輸的標記 `SW_ft-<隨機值>=`，最後一行是結果標記。板端不切欄、不解讀。
+  - 取值規則只有一條（`rx_match::checksum_in`）：只看這次傳輸的標記之後、結果標記之前（`result_mark::checksum_output`），逐行套用 Python 0.4.x 的規則——行首（可有空白與一個 `\`）、剛好 32 個十六進位字元、之後是空白或行尾。沒有這樣的行，或少了任何一個標記，都回 `CHECKSUM_VERIFY_FAILED`；標記之外的 digest 一律不看。標記在命令文字裡是拆開寫的，回顯裡不會有。
+  - 結果標記是這次傳輸的標記之後第一個**完整**的 `SW_XFER_MD5_<42 + 結束碼>`；判定命令做完與取值用的是同一個。md5sum 自己印的說明含有 `SW_XFER_MD5_MODE` 之類的文字時不是標記。這一段不會有檔名，所以檔名與結果標記相同時也不要求獨立成行，md5sum 的輸出沒有換行、前後黏著 log 都認得；這次傳輸的標記之前出現的檔名（回顯、錯誤訊息）一律不算。
+  - 這次傳輸的標記被 log 切斷時，看到結果標記就回 `CHECKSUM_VERIFY_FAILED`；檔名就含有完整的結果標記時分不出看到的是不是檔名，等到期限才回同一個錯誤碼。
+  - 與 Python 唯一的不同：這一段有兩個以上**不同**的合法 digest 時（log 剛好插進來），Python 取第一個，這裡不猜，回 `CHECKSUM_VERIFY_FAILED`。同一個 digest 重複出現不算。
+  - 標記與 md5sum 的輸出由同一個 `printf` 印出，計算大檔期間的 log 不會插在中間。印出途中插進的 log 只要不切斷 digest 那一行，也不是另一個合法的 digest，照樣讀得到。digest 那一行被切斷、插進來的 log 又剛好是一行合法的 digest 時，兩者分不出來：讀到的是那一行，與內容不符，回 `CHECKSUM_MISMATCH`。
+  - md5sum 讀 stdin，與遠端路徑裡的引號、空白、`\`、換行無關。md5sum 失敗、不存在或檔案打不開時沒有 digest，結果標記照樣印出它的結束碼。
+  - 命令在子 shell 裡執行，不使用變數，先關掉 `-e` 與 `-x`，所有展開都在雙引號內，所以與操作者 shell 的選項、唯讀變數和 `IFS`（包括唯讀的自訂值）無關，也不影響它。
+  - 這筆命令比 Python 的樣板長，但一定短於同一次傳輸的工具探測（push）或 pull 本體（pull），所以 `max_console_line_chars` 的門檻不變。
+- 工具探測的 shell 錯誤只看這筆命令自己的輸出，也就是最後一次回顯之後的部分（`rx_match::own_output`）；不回顯的板子看全部。看得到回顯的結尾時從那裡算起，折行、重印或只剩結尾都認得；只看得到開頭（命令被截短，或結尾被 log 打斷）時從開頭算起。shell 的錯誤訊息也會引用命令：以 shell 的名稱開頭（行首或 prompt 之後的 `sh: `、`-sh: `、`ash: `、`bash: `、`-bash: `、`/bin/sh: ` 等）的行整行都是錯誤，裡面的命令片段或像 prompt 的文字都不算回顯。其他的行，開頭要在行首或 prompt 之後、結尾要在行尾，同一行的前面也不能有 shell 錯誤，才算回顯。例外是 prompt 裡的目錄名稱含有錯誤關鍵字（例如 `/tmp/permission denied# `）：符合 prompt 樣式並以 `#`、`$`、`>` 或 `%` 結尾時仍是 prompt。
+- `file_transfer/templates.rs` 的樣板與 `rx_match.rs` 的判讀函式與 Python 同形，由 `contracts/golden/file_transfer.ndjson` 對照；Rust 送出前以 `templates::with_status` 轉成上述形式，讀 checksum 則改用 `checksum_command`。Python 0.4.x 不變（成功才印標記，以 prompt 判斷命令結束）。
 
 ### Pull 的時限（Rust 0.5.3 起，BC-46，issue 441）
 
-- **接收階段（送出 pull 命令之後、等到 prompt 之前）的時限是「距上次有效進展多久」**，不是總時間。秒數來源不變：`chunk_timeout_s`（CLI `--chunk-timeout`），未給時 `max(profile timeout_s, 30)`。原本以總時間計，115200 鮑率拉 256 KiB 純傳輸約需 31 秒，必定 `TRANSFER_TIMEOUT`。
+- **接收階段（送出 pull 命令之後、看到結果標記之前）的時限是「距上次有效進展多久」**，不是總時間。秒數來源不變：`chunk_timeout_s`（CLI `--chunk-timeout`），未給時 `max(profile timeout_s, 30)`。原本以總時間計，115200 鮑率拉 256 KiB 純傳輸約需 31 秒，必定 `TRANSFER_TIMEOUT`。
 - **有效進展**：含開始標記 `===SW_XFER_BEGIN===` 或結束標記 `===SW_XFER_END===` 的行；或位於兩標記之間、去掉前後空白後非空、只含 base64 字母表、`=` 只在結尾且至多 2 個、長度為 4 的倍數的行（強制搬走的無換行超長片段不檢查長度）。開始標記之前、結束標記之後的任何輸出，以及本體中含其他字元的行（kernel log、prompt 重畫、別的程式輸出）不重設計時；命令回顯以引號拆開標記，不算開始。判定只掃每輪新搬進本地緩衝的文字，不另外配置記憶體。
 - **逾時**：完全沒有輸出、只有 log、傳到一半停住之後只有 log，都在最後一次進展後 N 秒回 `TRANSFER_TIMEOUT`（誤差至多一個 250 ms 輪詢片段）。計時以輪詢片段累計：沒命中 prompt 的等待一律等滿片段才返回，所以累計值不會比實際經過的時間長。`timeout` 為 0 時照舊只檢查一次。
 - **總上限**：接收階段另以同一套片段自送出 pull 命令起累計，滿 `max(N, 600 秒)`（600 秒＝daemon 端 file.* 回覆上限 `sw_proto::constants::FILE_TRANSFER_REPLY_TIMEOUT_S`）即回 `TRANSFER_TIMEOUT`、不寫本地檔，即使一直有進展。來源不會結束（例如 `/dev/zero`）、停住後週期性出現形如 base64 的行、內容極慢地滴入，都一定在總上限結束；本地緩衝至多是總上限內收到的內容（固定秒數 × 鮑率），不隨來源持續的時間成長。取 max 使任何設定下都不比修正前的總時限 N 早結束。
 - **判定不變**：本判定只決定何時放棄等待；成功與否仍由兩標記之間的完整內容解碼與 md5 比對決定，內容夾雜 log 時的結果與修正前相同。encoder 探測、md5 與清理等前後步驟仍是一次 N 秒的總時限。
-- **中止不變**：release 與 shutdown 的 drain 取消傳輸等待，引擎在被取消的那次等待立即返回（`COMMAND_ABORTED_IN_FLIGHT`，不送 md5、不寫本地檔）；READY 的 `session recover` 照舊與傳輸並行送救援鍵，shell 回到 prompt 時 pull 以命中 prompt 結束（缺結束標記回 `PULL_PARSE_FAILED`）。
+- **中止不變**：release 與 shutdown 的 drain 取消傳輸等待，引擎在被取消的那次等待立即返回（`COMMAND_ABORTED_IN_FLIGHT`，不送 md5、不寫本地檔）；READY 的 `session recover` 照舊與傳輸並行送救援鍵，shell 回到 prompt 時 pull 立即結束（缺結束標記回 `PULL_PARSE_FAILED`，條件見上一節的例外）。
 - **CLI 等待**：`file pull` 沒有指定 `--timeout` 時等 630 秒（daemon 端 file.* 回覆上限 600 秒加 30 秒餘裕，`sw_proto::constants::FILE_PULL_CLI_TIMEOUT_S`），daemon 的回覆一定先到；有指定時照使用者的值。daemon 停止或連線中斷時連線關閉或出錯，CLI 立即返回；daemon 卡住而連線不斷時至多等 630 秒。`file push` 不變（5 秒）。
 - **已知限制**：
   - 本體中剛好形如 base64 的 log 行（例如全英數且長度為 4 的倍數）會被當成進展而延長等待，至多到總上限；這種行同時混進內容，解碼或 md5 比對失敗，不會靜默成功。

@@ -33,6 +33,27 @@ pub fn runtime_sentinel(prefix: &str) -> String {
     format!("printf '%s\\n' '{prefix}'$((6*7))")
 }
 
+/// 把樣板（與 Python 同形，成功才印標記）改成 Rust 實際送出的命令：不論成敗都印標記，數字是「42 + 結束碼」，所以失敗也有
+/// 這筆命令自己的證據，不必從 prompt 推論。pull 本體本來就有失敗標記，不需要轉換。
+///
+/// - 命令後面的 `&& :` 讓失敗的命令不是最後一個：操作者的 shell 開了 `set -e` 時不會因此退出，`$?` 仍是命令的結束碼。
+/// - `:` 的參數沒有作用，只是讓長度與樣板相同（工具探測短 3 個字元）：`max_console_line_chars` 的門檻與由它算出的 chunk
+///   大小都不變。
+pub fn with_status(template: &str) -> String {
+    let status = |run: &str, mark: &str| {
+        let mark = mark.replace("printf '%s\\n' ", "echo ").replace("$((6*7))", "$((42+$?))");
+        format!("{run} && : end; {mark}")
+    };
+    // 工具探測：最後一個工具的測試結果就是整筆命令的結果。
+    if template.starts_with("if test ") {
+        let (head, last) = template.split_once("; elif test ").expect("探測樣板的形狀固定");
+        let (test, mark) = last.split_once("; then ").expect("探測樣板的形狀固定");
+        return format!("{head}; else {}", status(&format!("test {test}"), mark));
+    }
+    let (run, mark) = template.rsplit_once(" && ").expect("樣板以 && 接標記");
+    status(run, mark)
+}
+
 /// 以 quote-split 生成 marker，避免完整 marker 出現在 command echo。
 pub fn marker_expression(marker: &str) -> Result<String, TemplateError> {
     const HEAD: &str = "===SW_XFER_";
@@ -96,8 +117,27 @@ pub fn chunk_command(encoded: &str, decoder: &str, op: &str, path: &str) -> Resu
     ))
 }
 
+/// Python 的樣板，只供 golden 對照；引擎送的是 [`checksum_command`]。
 pub fn md5_command(path: &str) -> String {
     format!("md5sum {} && {}", shlex_quote(path), runtime_sentinel("SW_XFER_MD5_"))
+}
+
+/// 引擎讀 checksum 的命令：先印這次傳輸的標記（[`checksum_mark`]），緊接著是 `md5sum` 的輸出，照原樣；最後是結果標記（同
+/// [`with_status`]，42 加上結束碼）。板端不解讀輸出，取值在 [`super::rx_match::checksum_in`]。`id` 為本次傳輸的 cmd_id
+/// 前綴，帶隨機值。
+///
+/// - 標記與 `md5sum` 的輸出由同一個 `printf` 印出：先印標記再執行 `md5sum`，計算大檔期間的 log 就會插在兩者中間。
+/// - `md5sum` 讀 stdin：輸出與遠端路徑無關。
+/// - 整筆在子 shell 裡，先關掉操作者的 `-e`（失敗的 `md5sum` 會直接結束子 shell）與 `-x`（追蹤會先印出結果標記）。所有展開
+///   都在雙引號內，也不使用變數，所以與 `IFS`、檔名展開和唯讀變數無關。
+pub fn checksum_command(path: &str, id: &str) -> String {
+    let path = shlex_quote(path);
+    format!("(set +ex; printf SW'_{id}=%s\\n' \"$(md5sum < {path}; echo \"SW_XFER_MD5_$((42+$?))\")\")")
+}
+
+/// [`checksum_command`] 的輸出開頭。命令文字裡是拆開寫的，回顯裡不會有。
+pub fn checksum_mark(id: &str) -> String {
+    format!("SW_{id}=")
 }
 
 pub fn mv_command(source_path: &str, remote_path: &str) -> String {
@@ -154,4 +194,52 @@ pub fn b64encode(data: &[u8]) -> String {
 pub fn md5_hex(data: &[u8]) -> String {
     let digest = Md5::digest(data);
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 讀 checksum 的命令比 Python 的樣板長，但不會是一次傳輸裡最長的一筆：`max_console_line_chars` 的門檻不變。
+    #[test]
+    fn checksum_command_is_never_the_longest_one() {
+        let id = "ft-0123abcd";
+        assert_eq!(
+            checksum_command("/tmp/a b", id),
+            r#"(set +ex; printf SW'_ft-0123abcd=%s\n' "$(md5sum < '/tmp/a b'; echo "SW_XFER_MD5_$((42+$?))")")"#
+        );
+        for path in ["/a".to_string(), "/tmp/it's".into(), "/tmp/a b".into(), "x".repeat(4000)] {
+            let cmd = checksum_command(&path, id);
+            assert!(cmd.len() < pull_command(&path, "base64").unwrap().len(), "{cmd}");
+            assert_eq!(cmd.matches(&shlex_quote(&path)).count(), 1, "路徑只出現一次：{cmd}");
+        }
+        let push = checksum_command("/tmp/.sw_upload_0123456789ab", id);
+        assert!(push.len() < with_status(&decoder_probe_command()).len(), "{push}");
+    }
+
+    #[test]
+    fn with_status_only_changes_how_the_result_is_printed() {
+        // 檔名含有樣板裡的分隔文字時，只有結尾的標記會變。
+        let path = "/tmp/a && b; elif test x; then $((6*7))";
+        let quoted = shlex_quote(path);
+        assert_eq!(
+            with_status(&mv_command("/tmp/x", path)),
+            format!("mv /tmp/x {quoted} && : end; echo 'SW_XFER_MV_'$((42+$?))")
+        );
+        for template in [
+            md5_command(path),
+            mv_command(path, path),
+            cleanup_command(path),
+            chunk_command("QUJD", "base64", ">", path).unwrap(),
+            chunk_command("", "openssl", ">>", path).unwrap(),
+        ] {
+            assert_eq!(with_status(&template).len(), template.len(), "{template}");
+        }
+        for (template, tool) in [(decoder_probe_command(), "DECODER"), (encoder_probe_command(), "ENCODER")] {
+            let cmd = with_status(&template);
+            assert_eq!(cmd.len(), template.len() - 3, "{cmd}");
+            assert!(cmd.contains(&format!("; then printf '%s\\n' 'SW_XFER_{tool}_B64_'$((6*7)); else test ")), "{cmd}");
+            assert!(cmd.ends_with(&format!(" && : end; echo 'SW_XFER_{tool}_OPENSSL_'$((42+$?)); fi")), "{cmd}");
+        }
+    }
 }

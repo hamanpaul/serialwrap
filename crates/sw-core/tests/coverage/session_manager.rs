@@ -317,6 +317,41 @@ fn input_barrier_without_hub_survives_a_full_data_lane() {
     ) {}
 }
 
+/// J6：data lane 滿、等空位的執行緒也建不起來時，屏障在騰出空位之後的下一筆事件送出，只送一次；只告警一次。期間若又要求
+/// 新的屏障，只送新的。
+#[test]
+fn input_barrier_is_retried_when_the_waiting_thread_cannot_start() {
+    for superseded in [false, true] {
+        let m = rig();
+        let (mut exec, mailbox) = executor(&m);
+        let (tx, _events) = crate::mailbox::control_channel(8);
+        exec.fail_barrier_thread = true;
+        let filler = || DataEvent::ConsoleInputBarrier { token: 0, dropped: Vec::new() };
+        while exec.data.try_send(filler()).is_ok() {}
+        exec.execute(Effect::ConsoleInputBarrier { token: 81 }, &tx, &tx);
+        if superseded {
+            exec.execute(Effect::ConsoleInputBarrier { token: 82 }, &tx, &tx);
+        }
+        exec.finish_event();
+        let data = mailbox.data_receiver_for_test();
+        let warned = m.warnings().len();
+        // actor 收下一筆事件、處理完。
+        for _ in 0..2 {
+            assert!(matches!(data.try_recv(), Ok(DataEvent::ConsoleInputBarrier { token: 0, .. })));
+            exec.finish_event();
+        }
+        let sent: Vec<u64> = data
+            .try_iter()
+            .filter_map(|event| match event {
+                DataEvent::ConsoleInputBarrier { token, .. } if token != 0 => Some(token),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [if superseded { 82 } else { 81 }]);
+        assert_eq!(m.warnings().len(), warned, "重試不再告警");
+    }
+}
+
 #[test]
 fn bind_validation_and_placeholder_return_before_side_effects() {
     let m = rig();
@@ -872,6 +907,8 @@ fn executor(m: &ManagerRig) -> (ManagerExec, Mailbox) {
         hub_input_epoch: Arc::new(AtomicU64::new(0)),
         hub_generation: 0,
         hub_waiting: None,
+        unanswered_barrier: None,
+        fail_barrier_thread: false,
         bind_console_watches: Vec::new(),
         open_jobs: JobQueue::new(
             "coverage-open",

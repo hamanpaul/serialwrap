@@ -291,10 +291,11 @@ fn c2_file_transfer_reuses_profile_prompt() {
         "SW_XFER_",
         Box::new(|line: &[u8]| {
             let cmd = String::from_utf8_lossy(line).trim_end().to_string();
-            let output = if cmd == templates::encoder_probe_command() {
+            let output = if cmd == templates::with_status(&templates::encoder_probe_command()) {
                 templates::ENCODER_B64_SENTINEL.to_string()
-            } else if cmd.starts_with("md5sum") {
-                format!("{}  /tmp/c2.bin\r\n{}", templates::md5_hex(BODY), templates::MD5_SENTINEL)
+            } else if let Some((_, args)) = cmd.split_once(" printf SW'_") {
+                let mark = templates::checksum_mark(args.split('=').next().expect("標記"));
+                format!("{mark}{}  -\r\n{}", templates::md5_hex(BODY), templates::MD5_SENTINEL)
             } else {
                 let body = templates::b64encode(BODY);
                 format!("{}\r\n{body}\r\n{}", templates::SENTINEL_BEGIN, templates::SENTINEL_END)
