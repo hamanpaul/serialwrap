@@ -122,6 +122,9 @@ fn serve(id: u64, client: TcpStream, run: &AtomicBool, open: &Open, upstream: &U
     open.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
     Ok(())
 }
+fn later(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+}
 /// 一個方向的轉送；最多只暫存一次讀到的內容。
 struct Lane {
     buf: Box<[u8]>,
@@ -146,25 +149,34 @@ impl Lane {
     fn writes(&self) -> bool {
         !self.left.is_empty()
     }
-    /// 讀一次、盡量送出，不等待；回傳有沒有進展。
-    fn step(&mut self, mut from: &TcpStream, mut to: &TcpStream) -> bool {
-        let later = |e: &io::Error| matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted);
-        let mut moved = false;
-        if self.reads() {
-            match from.read(&mut self.buf) {
-                Err(e) if later(&e) => {}
-                Ok(n) if n > 0 => {
-                    self.left = if self.refused { 0..0 } else { 0..n };
-                    moved = true;
-                }
-                _ => self.ended = true,
+    /// 不再送出：丟棄手上的內容，之後讀到的也都丟棄。
+    fn refuse(&mut self) {
+        (self.refused, self.left) = (true, 0..0);
+    }
+    /// 讀一次，不等待；回傳有沒有進展。
+    fn fill(&mut self, mut from: &TcpStream) -> bool {
+        if !self.reads() {
+            return false;
+        }
+        match from.read(&mut self.buf) {
+            Err(e) if later(&e) => return false,
+            Ok(n) if n > 0 => self.left = if self.refused { 0..0 } else { 0..n },
+            _ => {
+                self.ended = true;
+                return false;
             }
         }
+        self.moved = Instant::now();
+        true
+    }
+    /// 盡量送出，不等待；回傳有沒有進展。
+    fn send(&mut self, mut to: &TcpStream) -> bool {
+        let mut moved = false;
         while self.writes() {
             match to.write(&self.buf[self.left.clone()]) {
                 Err(e) if later(&e) => break,
                 Ok(n) if n > 0 => self.left.start += n,
-                _ => (self.refused, self.left) = (true, 0..0),
+                _ => self.refuse(),
             }
             moved = true;
         }
@@ -182,21 +194,26 @@ impl Lane {
 /// 雙向原樣轉送，直到兩邊都結束、要求停止或到達期限。
 ///
 /// 不靠 `shutdown` 叫醒誰，也不靠讀取逾時輪詢（見 [`SocketWaiter`]）；沒有內容時一直睡著。
-/// 一方結束只關閉對應的方向，另一方向還在路上的內容照送。
+/// 一方結束只關閉對應的方向，另一方向還在路上的內容照送。停止之後只送板子的輸出，終端的輸入一律丟棄。
 fn pump(client: &TcpStream, board: &TcpStream, waiter: &SocketWaiter, run: &AtomicBool) {
     let (mut up, mut down) = (Lane::new(), Lane::new());
     let mut limit: Option<Instant> = None;
     let (mut stopping, mut ready) = (false, false);
     loop {
-        let moved = up.step(client, board) | down.step(board, client);
+        let mut moved = up.fill(client) | down.fill(board);
+        // 一定要在讀完終端之後、送往板子之前看：停止之後才輸入的內容讀得到時，這裡必定已看得到停止。
+        if !stopping && !run.load(Ordering::SeqCst) {
+            stopping = true;
+            let at = Instant::now() + STOPPING;
+            limit = Some(limit.map_or(at, |limit| limit.min(at)));
+            // 只丟棄輸入，先不告訴板子那一端：daemon 可能因此關閉連線，還沒轉送的輸出就沒了。
+            up.refuse();
+        }
+        moved |= up.send(board) | down.send(client);
         if up.closed && down.closed {
             return;
         }
         let now = Instant::now();
-        if !stopping && !run.load(Ordering::SeqCst) {
-            stopping = true;
-            limit = Some(limit.map_or(now + STOPPING, |at| at.min(now + STOPPING)));
-        }
         if limit.is_none() && [&up, &down].iter().any(|lane| lane.ended || lane.refused) {
             limit = Some(now + CLOSING);
         }
@@ -227,9 +244,9 @@ fn pump(client: &TcpStream, board: &TcpStream, waiter: &SocketWaiter, run: &Atom
     }
     // 還有沒讀的輸入就關閉，連線會被重置，終端可能連帶失去還沒讀的輸出；先收到它結束為止。
     let end = Instant::now() + LINGER;
-    let mut rest = Lane { refused: true, ..up };
-    while !rest.ended && Instant::now() < end {
-        if !rest.step(client, board) {
+    up.refuse();
+    while !up.ended && Instant::now() < end {
+        if !up.fill(client) && !up.ended {
             let left = end.saturating_duration_since(Instant::now());
             if waiter.wait(&[Interest { socket: client, read: true, write: false }], Some(left)).is_err() {
                 break;
