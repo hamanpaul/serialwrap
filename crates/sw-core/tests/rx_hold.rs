@@ -1042,7 +1042,8 @@ fn enabling_a_rule_mid_hold_applies_only_to_later_rx() {
 // | console 事件 A | B、合併 RX | — | A、B、合併 RX：與 lane 相同 |
 // | console 事件 A | — | 有 | 保留的 RX、A（RX 沒有進過 lane） |
 // | 控制事件（RPC、timer、停止） | A、B、合併 RX | — | A、B、合併 RX、控制事件 |
-// | console 連上 | 該 console 的輸入 A、B、合併 RX | — | 連上、A、B、合併 RX：輸入是連上之後才送的 |
+// | console 連上 | 任意、合併 RX | — | 連上、lane 內容：與沒有合併 RX 時相同，control lane 先於 data lane |
+// | console 連上 | — | 有 | 保留的 RX、連上 |
 
 /// data lane 上的一筆 console 事件。
 #[derive(Clone, Copy, Debug)]
@@ -1229,6 +1230,83 @@ fn input_of_a_new_console_is_not_handled_before_it_is_registered() {
     });
     assert_eq!(dropped_inputs(&rig), Vec::<String>::new());
     assert_eq!(rig.dev.tx_since(sent), b"ab");
+}
+
+/// 接連連上的 console：每一個都要先登記，才處理 lane 裡的輸入；第一個連上的仍是 raw owner。
+///
+/// 期望值取自沒有合併 RX 的情況（control lane 先於 data lane）；有合併 RX 時必須相同。raw owner 還在時，別的 console 打的
+/// 整行不會送到板子，所以那幾列只看有沒有被丟棄。
+#[test]
+fn consoles_connecting_together_are_all_registered_before_their_input() {
+    use Step::*;
+    let cases: [(&[Step], &[&str], &str); 6] = [
+        (&[On("c1"), On("c2"), Type("c2")], &["c1:owner", "c2"], ""),
+        (&[On("c1"), On("c2"), Type("c1"), Type("c2")], &["c1:owner", "c2"], "k\r"),
+        (&[On("c1"), Type("c1"), On("c2"), Type("c2")], &["c1:owner", "c2"], "k\r"),
+        (&[On("c1"), On("c2"), On("c3"), Type("c3"), Type("c2")], &["c1:owner", "c2", "c3"], ""),
+        // 同一瞬間連上又斷線：c2 在 c1 斷線之前登記，不接手 raw owner，整行送出。
+        (&[On("c1"), Off("c1"), On("c2"), Type("c2")], &["c2"], "k\n"),
+        (&[On("c1"), Off("c1"), On("c2"), Off("c2")], &[], ""),
+    ];
+    for (steps, consoles, typed) in cases {
+        for merged in [false, true] {
+            let rig = ready_rig();
+            let send = || steps.iter().for_each(|step| step.send(&rig));
+            let sent;
+            if merged {
+                hold(&rig, b"1", &[b"2"], 4 * MS);
+                sent = rig.dev.tx_len();
+                while_publishing(&rig, || rig.dev.expire_short_wait(), send);
+            } else {
+                sent = rig.dev.tx_len();
+                let pause = rig.pause_before_event("Request");
+                let query = rig.request_async(SessionRequest::GetState);
+                pause.entered.recv_timeout(Duration::from_secs(10)).expect("actor 停在查詢");
+                send();
+                rig.inject_rx(b"2");
+                pause.resume.send(()).unwrap();
+                query.recv_timeout(Duration::from_secs(10)).expect("get_state 應回覆").expect("get_state");
+                rig.settle("全部處理完");
+            }
+            rig.advance(Duration::from_secs(3)); // 整行送出前要等板子安靜
+            let case = format!("{steps:?}，merged={merged}");
+            assert_eq!(dropped_inputs(&rig), Vec::<String>::new(), "{case}");
+            assert_eq!(console_owners(&rig), consoles, "{case}");
+            assert_eq!(String::from_utf8_lossy(&rig.dev.tx_since(sent)), typed, "{case}");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    On(&'static str),
+    /// 帶行尾：不是 raw owner 的 console 要湊成一行才送到板子。
+    Type(&'static str),
+    Off(&'static str),
+}
+
+impl Step {
+    fn send(self, rig: &ActorRig) {
+        match self {
+            Step::On(id) => rig.send_control(connected(id)),
+            Step::Type(id) => rig.data_sender().send(input(rig, id, b"k\r")).unwrap(),
+            Step::Off(id) => rig.data_sender().send(gone(id)).unwrap(),
+        }
+    }
+}
+
+/// 依連上的先後列出 console；raw owner 標上 `:owner`。
+fn console_owners(rig: &ActorRig) -> Vec<String> {
+    let list = rig.request(SessionRequest::ConsoleList);
+    let Some(PyValue::List(rows)) = list.get("consoles") else { panic!("{list:?}") };
+    rows.iter()
+        .map(|row| {
+            let PyValue::Dict(row) = row else { panic!("{row:?}") };
+            let id = row.get("client_id").and_then(|v| v.as_str()).expect("client_id");
+            let owner = row.get("interactive_owner") == Some(&PyValue::Bool(true));
+            if owner { format!("{id}:owner") } else { id.to_string() }
+        })
+        .collect()
 }
 
 /// 對照：保留中的 RX 還沒有進 data lane，照舊先於之後的 console 事件處理。
