@@ -134,8 +134,7 @@ impl ShareDevice {
         let ids = read_usb_identities_noting(&*self.registry, &mut unread);
         let id = ids.get(&self.com);
         // 認不出身分，或規則要比對的欄位缺了：讀取有失敗時不能當成真的沒有。無關的裝置讀不到則不影響。
-        let unread = unread && id.is_none_or(|id| self.usb.iter().any(|r| (r.serial.is_some() && id.serial.is_none())
-            || (r.location.is_some() && id.location.is_none())));
+        let unread = unread && id.is_none_or(|id| self.usb.iter().any(|r| r.undecided(id)));
         let ruled = if self.excluded.contains(&self.com) || id.is_some_and(|id| self.usb.iter().any(|r| r.matches(id))) { refused::RULE }
             else if bluetooth || self.bluetooth()? { refused::BLUETOOTH }
             else if !self.usb.is_empty() && unread { refused::REGISTRY }

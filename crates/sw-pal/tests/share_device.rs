@@ -274,7 +274,8 @@ mod fake_cases {
     const USB: &str = r"HKLM\SYSTEM\CurrentControlSet\Enum\USB";
     const FTDIBUS: &str = r"HKLM\SYSTEM\CurrentControlSet\Enum\FTDIBUS";
     const PNP: &str = "PnP 清單";
-    /// COM5 是 CP210x，COM6 是 FTDI（序號要由 USB 父節點核對），COM7 沒有 USB 身分，另有一台與序列埠無關的 USB 印表機。
+    /// COM5 是 CP210x，COM6 是 FTDI（序號要由 USB 父節點核對），COM7 沒有 USB 身分，COM8 是沒有序號的 CH340，
+    /// 另有一台與序列埠無關的 USB 印表機。
     /// `denied` 是讀不到的機碼，只影響那一層；[`PNP`] 表示列舉不了在場裝置。
     struct UsbPorts { denied: String }
     impl UsbPorts {
@@ -284,15 +285,16 @@ mod fake_cases {
     }
     impl RegistryView for UsbPorts {
         fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
-            let rows = [(r"\Device\VCP0", "COM5"), (r"\Device\VCP1", "COM6"), (r"\Device\com0com10", "COM7")];
+            let rows = [(r"\Device\VCP0", "COM5"), (r"\Device\VCP1", "COM6"), (r"\Device\com0com10", "COM7"), (r"\Device\Serial2", "COM8")];
             self.read(key, if key == SERIALCOMM_KEY { rows.map(|(k, v)| (k.into(), v.into())).to_vec() } else { vec![] })
         }
         fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
             let below = |bus: &str| key.strip_prefix(bus).map(|rest| rest.trim_start_matches('\\').to_string());
             let names: &[&str] = match (below(USB).as_deref(), below(FTDIBUS).as_deref()) {
-                (Some(""), _) => &["VID_10C4&PID_EA60", "VID_0403&PID_6001", "VID_04A9&PID_1909"],
+                (Some(""), _) => &["VID_10C4&PID_EA60", "VID_0403&PID_6001", "VID_1A86&PID_7523", "VID_04A9&PID_1909"],
                 (Some("VID_10C4&PID_EA60"), _) => &["BOARD-A17"],
                 (Some("VID_0403&PID_6001"), _) => &["FT9XYZ"],
+                (Some("VID_1A86&PID_7523"), _) => &["5&1A2B3C&0&2"],
                 (Some("VID_04A9&PID_1909"), _) => &["PRINTER"],
                 (_, Some("")) => &["VID_0403+PID_6001+FT9XYZA"],
                 (_, Some("VID_0403+PID_6001+FT9XYZA")) => &["0000"],
@@ -303,11 +305,11 @@ mod fake_cases {
         fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>> {
             let port = |board: &str, com: &str| (name == "PortName" && key.contains(board)).then(|| com.to_string());
             let place = (name == "LocationInformation" && key.ends_with("BOARD-A17")).then(|| "Port_#0002.Hub_#0001".to_string());
-            self.read(key, port("BOARD-A17", "COM5").or(port("FTDIBUS", "COM6")).or(place))
+            self.read(key, port("BOARD-A17", "COM5").or(port("FTDIBUS", "COM6")).or(port("5&1A2B3C&0&2", "COM8")).or(place))
         }
         fn present_instances(&self) -> PalResult<Vec<String>> {
             self.read(PNP, [r"USB\VID_10C4&PID_EA60\BOARD-A17", r"USB\VID_0403&PID_6001\FT9XYZ", r"USB\VID_04A9&PID_1909\PRINTER",
-                r"FTDIBUS\VID_0403+PID_6001+FT9XYZA\0000"].map(String::from).to_vec())
+                r"USB\VID_1A86&PID_7523\5&1A2B3C&0&2", r"FTDIBUS\VID_0403+PID_6001+FT9XYZA\0000"].map(String::from).to_vec())
         }
     }
     /// 情況表〈USB 身分〉：讀得到但沒有身分，與根本讀不到，是兩種不同的拒絕。
@@ -317,6 +319,7 @@ mod fake_cases {
         let other = UsbExclusion { vid_pid: Some("ffff:0001".into()), ..Default::default() };
         let by_serial = UsbExclusion { serial: Some("ft9xyz".into()), ..Default::default() };
         let by_place = UsbExclusion { location: Some("port_#0002.hub_#0001".into()), ..Default::default() };
+        let elsewhere = UsbExclusion { vid_pid: Some("ffff:0001".into()), ..by_place.clone() };
         let board = format!(r"{USB}\VID_10C4&PID_EA60");
         let printer = format!(r"{USB}\VID_04A9&PID_1909\PRINTER\Device Parameters");
         let mut wrong = Vec::new();
@@ -331,7 +334,10 @@ mod fake_cases {
             // 認得出是哪一塊，但規則要比對的欄位讀不到：不能當成沒有命中。
             ("COM6", Some(&by_serial), USB.into(), "registry"), ("COM5", Some(&by_place), format!(r"{board}\BOARD-A17"), "registry"),
             // 與判斷無關的裝置讀不到，不影響認得出身分的埠；認不出的埠則無法證明那不是它。
-            ("COM5", Some(&other), printer.clone(), ""), ("COM7", Some(&other), printer, "registry"),
+            ("COM5", Some(&other), printer.clone(), ""), ("COM7", Some(&other), printer.clone(), "registry"),
+            // CH340 本來就沒有序號，不是讀不到；規則的其他欄位已經不符時，缺的欄位也不影響結果。
+            ("COM8", Some(&by_serial), printer.clone(), ""), ("COM8", Some(&elsewhere), printer.clone(), ""),
+            ("COM8", Some(&by_place), String::new(), ""), ("COM8", Some(&by_place), printer, "registry"),
             // 沒有規則就不需要身分。
             ("COM5", None, PNP.into(), ""), ("COM7", None, USB.into(), ""),
         ] {

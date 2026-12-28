@@ -22,14 +22,18 @@ pub struct UsbExclusion {
 
 impl UsbExclusion {
     /// 一筆內為 AND，多筆由呼叫端取 OR；空條件絕不匹配。
-    pub fn matches(&self, id: &UsbIdentity) -> bool {
-        fn equal(want: &Option<String>, actual: Option<&str>) -> bool {
-            want.as_ref().is_none_or(|w| actual.is_some_and(|a| w.to_lowercase() == a.to_lowercase()))
+    pub fn matches(&self, id: &UsbIdentity) -> bool { self.fits(id, false) }
+    /// 讀取有失敗時，缺少的欄位可能正好是規則要的值；這樣假設仍會命中，就無法斷定這塊板不在規則內。
+    /// USB 節點的序號取自 instance 名稱，不會因讀不到而缺；只有 FTDIBUS 的序號來自父節點。
+    pub fn undecided(&self, id: &UsbIdentity) -> bool { self.fits(id, true) }
+    fn fits(&self, id: &UsbIdentity, unread: bool) -> bool {
+        fn equal(want: &Option<String>, actual: Option<&str>, absent: bool) -> bool {
+            want.as_ref().is_none_or(|w| actual.map_or(absent, |a| w.to_lowercase() == a.to_lowercase()))
         }
         (self.vid_pid.is_some() || self.serial.is_some() || self.location.is_some())
-            && equal(&self.vid_pid, Some(&id.vid_pid))
-            && equal(&self.serial, id.serial.as_deref())
-            && equal(&self.location, id.location.as_deref())
+            && equal(&self.vid_pid, Some(&id.vid_pid), false)
+            && equal(&self.serial, id.serial.as_deref(), unread && id.instance.starts_with("FTDIBUS"))
+            && equal(&self.location, id.location.as_deref(), unread)
     }
 }
 

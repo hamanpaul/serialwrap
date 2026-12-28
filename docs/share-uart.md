@@ -91,8 +91,8 @@ supervisor 與隔離 daemon 用同一套檢查。daemon 拒絕啟動時只在 st
 |---|---|---|
 | 設了 `exclude_usb`，都讀得到，這個 COM 沒有 USB 身分 | 拒絕，`identity` | `an_unreadable_usb_registry_is_not_mistaken_for_a_port_without_identity` |
 | 設了 `exclude_usb`，在場裝置清單或 USB 登錄任一層讀不到，因此認不出這個 COM | 拒絕，`registry` | 同上 |
-| 認得出是哪一塊，但規則要比對的序號或位置缺了，而且有讀取失敗 | 拒絕，`registry`；不當成沒有命中 | 同上 |
-| 只有別的裝置讀不到，這個 COM 的身分與規則要比對的欄位都在 | 照規則判斷 | 同上 |
+| 認得出是哪一塊，而且有讀取失敗；規則要比對的位置或 FTDI 序號缺了，其他欄位都符合 | 拒絕，`registry`；不當成沒有命中 | 同上 |
+| 只有別的裝置讀不到，缺的欄位不影響結果：該比對的都在、其他欄位已經不符，或板子本來就沒有序號（CH340） | 照規則判斷 | 同上 |
 | 沒有設 `exclude_usb` | 不需要身分，照常分享；認不出身分的埠只開一次 | 同上 |
 | 選定的是認得出的板，daemon 啟動時讀不到身分 | 拒絕，`registry`；不說成換了板子 | `an_unreadable_usb_registry_is_not_mistaken_for_another_board` |
 | 列出清單時有些 COM 因讀不到登錄而被拒 | 其餘可分享的照列；一個都不剩時才回報讀不到登錄 | `unreadable_usb_devices_are_reported_without_hiding_the_ports_that_can_be_proven`、`an_unreadable_registry_is_reported_as_such_instead_of_as_an_exclusion`（`crates/sw-share/tests/host_parts.rs`） |
