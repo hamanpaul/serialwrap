@@ -35,6 +35,16 @@ pub(crate) fn ensure_winsock() -> PalResult<()> {
 }
 
 pub fn bind_at(port: u16) -> PalResult<Box<dyn ConsoleListener>> {
+    let listener = bind_raw(port)?;
+    let endpoint = listener.local_addr().map_err(map_std_io_error)?.to_string();
+    Ok(Box::new(TcpConsoleListener {
+        inner: listener,
+        endpoint,
+    }))
+}
+
+/// 獨占綁定 `127.0.0.1:<port>`，backlog 8、nonblocking。
+pub(crate) fn bind_raw(port: u16) -> PalResult<TcpListener> {
     ensure_winsock()?;
     // SAFETY: 參數是有效的 IPv4 TCP socket 組合。
     let raw = unsafe { wsa_socket(i32::from(AF_INET), SOCK_STREAM, IPPROTO_TCP) };
@@ -85,11 +95,7 @@ pub fn bind_at(port: u16) -> PalResult<Box<dyn ConsoleListener>> {
         return Err(last_wsa_error());
     }
     listener.set_nonblocking(true).map_err(map_std_io_error)?;
-    let endpoint = listener.local_addr().map_err(map_std_io_error)?.to_string();
-    Ok(Box::new(TcpConsoleListener {
-        inner: listener,
-        endpoint,
-    }))
+    Ok(listener)
 }
 
 struct TcpConsoleListener {

@@ -112,9 +112,79 @@
 | `-z noseparate-code` | 5,201,672 | 3,461,920 | 大小相同 |
 | `-C llvm-args=-enable-machine-outliner=always` | 5,215,512 | 3,501,120 | 反而變大 |
 
-## 5. 最終大小與上限（E10～E14；保留 E5、E9 歷史）
+## 5. 最終大小與上限（第四段；保留 E5、E9、E10～E14 歷史）
 
-**E2 第三段目前結果（E10～E14）**
+**E2 第四段目前結果（第二十四批合併之後）**
+
+第二十四批合併後，CI 的 size-gate 回報 `serialwrapd` 剝符號後 5,078,792 B（CI 建置的值，下表是本機正式 bundle），超出上限 11,266 B。本段不改上限、最佳化等級、panic 策略、`perf` 字面過濾、輸出格式或診斷，只合併重複的泛型實例。
+
+| Linux 執行檔 | 本段起點 `9ef1a8c47` | 候選 `a01250064` | 減少 | 上限 | 餘裕 |
+|---|---:|---:|---:|---:|---:|
+| `serialwrapd` | 5,079,064 | 4,984,976 | 94,088 | 5,067,526 | 82,550 |
+| `serialwrap` | 3,564,840 | 3,525,184 | 39,656 | 3,610,910 | 85,726 |
+
+候選由 `scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release` 在乾淨工作樹產生；兩欄都是正式 bundle 內執行檔的實際位元組數。daemon 低於本段目標 5,020,000。`python3 -m scripts.rust.bench_v053 size-gate --bin-dir <bundle>/bin` 結果：
+
+```text
+serialwrapd：剝符號後 4,984,976 B，上限 5,067,526 B（0.98 倍上限），未超限
+serialwrap：剝符號後 3,525,184 B，上限 3,610,910 B（0.98 倍上限），未超限
+```
+
+同一提交、同一建置路徑與參數重新完整編譯後，三支執行檔（含 `serialwrap-share-client`）、三份除錯符號檔與 `SYMBOLS.json` 逐位元組相同。SHA-256：daemon `56abd1fc2f8cd1657976bed9234906bada1816e5f5bf284918cbd11c810de164`，CLI `ae27f42c1fc6e3371fc44a317747ec6fafd4139d3a361047e163317eab96342f`。這是相同環境與路徑的重建證據，未主張跨環境重建。
+
+*增加的約 100 KB 來自哪裡*：比較基準用 `9373c8529`（bundle 內 daemon 4,974,128），不用 `e68189dcd`。後者還含第三段已刪掉的約 11 萬 B，與新增的部分互相抵銷，看不出來源；`9373c8529` 已含 `7fb5fedd9`，大小只差 2,352 B。`9373c8529` 到 `9ef1a8c47` 的節區增量：`.text` +78,624、`.eh_frame` +14,848、`.gcc_except_table` +5,016、`.rodata` +2,392、`.eh_frame_hdr` +1,888、`.data.rel.ro` +1,744。增加的主要是新功能的程式碼，字串與常數很少。符號增量前 20 項（bytes）：
+
+| # | 增量 | 之前 | 之後 | 函式 | 來源 |
+|---|---:|---:|---:|---|---|
+| 1 | +14,259 | 0 | 14,259 | `sw_core::wal::WalWriter::append_locked` | `crates/sw-core/src/wal.rs:608` |
+| 2 | +9,423 | 0 | 9,423 | `sw_pal::share_device::ShareDevice::check_with` | `crates/sw-pal/src/share_device.rs:94` |
+| 3 | +7,307 | 130,759 | 138,066 | `std::sys::backtrace::__rust_begin_short_backtrace` | 泛型，見表後說明 |
+| 4 | +6,297 | 109,942 | 116,239 | `sw_daemon::daemon_main::run_inner` | `crates/sw-daemon/src/daemon_main.rs:1442` |
+| 5 | +5,800 | 0 | 5,800 | `sw_daemon::daemon_main::parse_args_tracking_share` | `crates/sw-daemon/src/daemon_main.rs:319` |
+| 6 | +4,042 | 31,093 | 35,135 | `<sw_core::session_manager::ManagerExec as sw_core::actor::EffectExecutor>::execute` | `crates/sw-core/src/session_manager.rs:8803` |
+| 7 | +3,448 | 0 | 3,448 | `sw_core::rx_hold::HoldState::publish` | `crates/sw-core/src/rx_hold.rs:170` |
+| 8 | +2,470 | 4,376 | 6,846 | `sw_core::uart_bridge::ReaderPublisher::publish_raw_rx` | `crates/sw-core/src/uart_bridge.rs:8709` |
+| 9 | +2,258 | 9,583 | 11,841 | `sw_core::session_manager::SessionManager::route_inner` | `crates/sw-core/src/session_manager.rs:9887` |
+| 10 | +2,090 | 725 | 2,815 | `sw_core::file_transfer::Session::probe` | `crates/sw-core/src/file_transfer.rs:358` |
+| 11 | +2,073 | 0 | 2,073 | `sw_core::session_core::SessionCore::rx_chunk` | `crates/sw-core/src/session_core.rs:8305` |
+| 12 | +1,810 | 0 | 1,810 | `sw_pal::share_device::ShareDevice::bluetooth` | `crates/sw-pal/src/share_device.rs:159` |
+| 13 | +1,674 | 0 | 1,674 | `sw_proto::config_usb::<impl sw_proto::config_types::RuntimeConfig>::windows_exclude_usb` | `crates/sw-proto/src/config_usb.rs:14` |
+| 14 | +1,531 | 1,508 | 3,039 | `crossbeam_channel::channel::Receiver<T>::try_recv` | 泛型，見表後說明 |
+| 15 | +1,489 | 0 | 1,489 | `<sw_pal::share_device::ShareSerial as sw_pal::traits::SerialBackend>::open_exclusive_cancellable` | `crates/sw-pal/src/share_device.rs:200` |
+| 16 | +1,471 | 0 | 1,471 | `sw_core::event_engine::EventEngine::split_lines` | `crates/sw-core/src/event_engine/mod.rs:411` |
+| 17 | +1,267 | 0 | 1,267 | `sw_core::op_runner::WrapEvidence::clean` | `crates/sw-core/src/op_runner.rs:323` |
+| 18 | +1,144 | 2,455 | 3,599 | `sw_core::login_fsm::wait_step_window::{{closure}}` | `crates/sw-core/src/login_fsm.rs:839` |
+| 19 | +1,119 | 0 | 1,119 | `sw_proto::config_types::RuntimeConfig::windows_device_excludes` | `crates/sw-proto/src/config_types.rs:1123` |
+| 20 | +1,014 | 0 | 1,014 | `sw_core::file_transfer::Session::finish` | `crates/sw-core/src/file_transfer.rs:273` |
+
+第 1 項主要是由 `WalWriter::append`（−14,322）搬來，不是淨增加；第 3 項是各執行緒進入點（reader、hub、actor、op runner）內嵌內容的合計，第 14 項是 `QueuedCmd` 的新實例。這些多是第二十四批的功能本體，刪減就會動到功能，所以本段改從既有的重複泛型實例下手：
+
+1. **剩餘的自有排序改走共用索引排序**（`992d47451`）：平台層的裝置、行程、環境排序，以及 `sw-core`、`sw-proto` 各一處排序，改用只排索引的共用函式。共用函式本身由標準庫的不穩定排序改為由下而上的合併排序，同鍵取左段即為穩定，不必再以原索引打破平手；標準庫的排序即使元素同為 `usize` 也要約 4 KB，合併排序約 1 KB。`sw-pal` 不得依賴 `sw-proto`，兩個 crate 各有一份（`sw_pal::ordered`、`sw_proto::sort`），連結器沒有把它們折疊。
+2. **列數少的有序表改用排序的 `Vec`**（`924f6eec9`）：准入閘門的旗標與忙碌列、人類輸入閘門、session 事件決定與 profile 快照由 `BTreeMap`／`BTreeSet` 改為 `OrdMap`／`OrdSet`。鍵序、覆寫與移除語意由逐步對照測試固定；鎖的取得順序、持鎖範圍與通知時機沒有改動。插入與移除是 O(n)，只用在列數少的表。准入閘門的在途 ticket 表由全 daemon 共用、沒有總數上限，且多半依受理順序歸還，排序的 `Vec` 每次都要在鎖內搬移其後全部的列，因此維持 `BTreeMap`（`9f8f7269c`，與下述歷史淘汰的修正合計使 daemon 增加 9,200 B）。
+
+daemon 內名稱含 `slice::sort` 的符號合計由 108,793 B 降為 62,844 B，名稱含 `BTreeMap` 或 `btree::` 的由 107,954 B 降為 79,692 B。YAML 的兩個非全序比較器、JSON 輸出的鍵排序（熱路徑）、第三方與 backtrace 的排序保留原樣。
+
+*熱路徑*：逐一追過共用排序的呼叫端，RX 處理與 WAL 寫入路徑都沒有用到。隨命令執行的只有三處：
+
+- `evict_history_locked`（命令受理與收尾）：歷史滿 512 筆後每次只多出一筆，改為走訪一次取最早完成者、同時間取先提交者，不再複製與排序全部候選（`a01250064`）。一次超出兩筆以上時才排序；這時的候選只會是剛結束的命令，或 session 沖刷整批終結後留下的紀錄，同一次沖刷的完成時間相同。
+- 背景擷取登記（`capture.rs`，背景命令開始時）：擷取超過 64 筆才排序；依登記順序走訪、以登記時間為鍵，輸入近乎有序。
+- regex 轉譯（`merge_ranges`）：編譯樣式時執行。profile 樣式只編譯一次；命令自帶 `--completion-regex` 與 self-test 的標記才會隨命令編譯。
+
+其餘呼叫端是裝置、行程與環境掃描、規則與設定載入、列表回應、保管補收計時、停止與診斷。
+
+淘汰一筆歷史的獨立微基準 `evict_one`（`opt-level = 2`、513 筆，執行 3 次、每次 15 輪，取最小值，單位 µs），「第 1 輪」是只換共用排序、尚未改成單次走訪的 `924f6eec9`：
+
+| 完成順序相對於提交順序 | 起點 | 第 1 輪 | 現況 | 現況／起點 |
+|---|---:|---:|---:|---:|
+| 相同 | 17.03 | 16.92 | 5.51 | 0.32 |
+| 近乎相同 | 33.56 | 22.27 | 5.52 | 0.16 |
+| 亂序 | 35.68 | 34.79 | 5.58 | 0.16 |
+| 大量同時間 | 35.21 | 34.79 | 5.78 | 0.16 |
+| 相反 | 17.62 | 28.64 | 5.55 | 0.31 |
+
+另一個微基準 `sorted_indices`（`opt-level = "z"`）只比較排序步驟：第三段的索引 quicksort 對本段的合併排序。64 筆（背景擷取的上限）已排序時新／舊為 0.81，512 筆為 0.79；亂序為 1.02 與 1.45，全反序為 6.15（255 → 1,570 ns）與 8.34（2,051 → 17,115 ns），前兩處的輸入都不是這兩種形狀。4～16 筆的小輸入每次最多多約 150 ns。本段才由標準庫排序改過來的呼叫端不適用這組數字，其中只有 regex 轉譯會隨命令執行，另外直接比較起點與 `924f6eec9` 的整個編譯（之後沒有再改這條路徑）：6 種樣式各 15 輪交錯，中位數比 0.99～1.01（每次編譯 59～1,119 µs）。以上是單機參考值，正式效能量測由編排者統一進行，本段不作效能通過判定。
+
+**E2 第三段歷史（E10～E14；目前大小以上方第四段為準）**
 
 | Linux 執行檔 | 本段起點 `e68189dcd` | 候選 `7fb5fedd9` | 減少 | 上限 | 餘裕 |
 |---|---:|---:|---:|---:|---:|

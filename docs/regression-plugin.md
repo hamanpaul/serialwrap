@@ -102,11 +102,12 @@ scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite all --dry-run
   - **執行方式**：`both` 先以 `testpilot run serialwrap_reliability` 跑 P0＋P1 非破壞性案例，接著整組換新（停 daemon 與假板、清空 daemon 狀態／WAL／執行目錄與兩板家目錄（刪不乾淨即視為未恢復）、以 plugin 同一個 `TMUX_TMPDIR` 掃除殘留 tmux 並再列舉確認、確認 bench 鎖已放開，再以同一份設定檔重啟）並核對 session 與設定檔指紋與基準相同，才以 `python3 -m realhw --tier p0,p1 --config <同一份 testbed 導出的 JSON>` 跑同一批案例；其餘（破壞性等）案例在第二次換新後仍由 plugin 執行，每案在總報表恰一列。做不到相同起點就不比對、整體 `FAIL`；`python3 -m realhw` 的結束碼須與逐列結果相符（0＝無 `FAIL`、1＝有 `FAIL`），非零而逐列無 `FAIL`、或被訊號終止，一律整體 `FAIL`（報告 JSON 保留作診斷）。`standalone` 則只讓這批案例走 `python3 -m realhw`。
   - **比對規則**：逐案比對 `verdict`、`category`、`reason_code`；不一致、少一案、多一案、重複列、兩邊受測 daemon 版本或身分不同，都使整體 `FAIL`，報告「雙前端一致性」段列出兩邊的值。兩邊都是環境不支援視為一致並列出數量；容器本來就不執行的環境不支援案例兩邊套用同一條規則。相依與略過規則兩邊相同，差異一律照實列出，不改案例、不放寬判定。
   - **結果位置**：`testpilot-report.json` 的 `frontend`（含逐案兩邊的值與起點核對）與 `testpilot-report.md`；兩邊原始報告在 `<報告目錄>/raw-realhw/realhw-frontend-plugin/` 與 `realhw-frontend-standalone/`。`both` 約多一倍 P0＋P1 的執行時間，單片仍須在 20 分鐘上限內。
-- **容器環境先天不支援的 20 支案例**：
+- **容器環境先天不支援的 25 支案例**：
   - 需要真實核心重開（`boot_id` 改變，C4 禁止假造）或 U-Boot 提示符（13 支）：`f5-deferred-dropped-after-reboot`、F9 重開機 10 支、`p1-rst-reboot`、`p1-rst-bootwindow`。
   - 需要實體硬體／Windows／舊版 systemd（4 支）：`f4-usb-fast-reattach`（Windows com0com）、`f8-legacy-attached-upgrade`（0.3.x＋真實 `systemd --user`）、`p1-hp-cycle`／`p1-hp-reorder`（USB-UART＋`usbipd`）。
   - 受 `--network none` 與禁掛 `docker.sock` 隔離限制（3 支）：`rm-live-e2e`、`rm-live-orphan`、`rm-live-cycle`。
-  - 上述 20 支之外，其餘 68 支皆於容器內實跑；執行中發生的 `SKIP` 維持 `SKIP（未通過）`，絕不改寫成環境不支援。
+  - 需要原生 Windows 分享測試台（5 支）：`f10-share-*`（issue 414）。
+  - 上述 25 支之外，其餘 68 支皆於容器內實跑；執行中發生的 `SKIP` 維持 `SKIP（未通過）`，絕不改寫成環境不支援。
 
 ## testbed 組態
 
@@ -118,6 +119,7 @@ scripts/docker/run-testpilot.sh --bundle <候選包目錄> --suite all --dry-run
 | `bench_lock_path` | Linux：`~/.local/state/serialwrap/bench.lock`；Windows：必填 | regression、reliability 與 wifi_llapi 共用的跨工具 bench lock |
 | `human_frontend` | `auto` | `auto` 在 POSIX 選 tmux/minicom，在 Windows 選 loopback Telnet；亦可指定 `tmux` 或 `telnet` |
 | `com0com_control_argv` | 未設定 | F4 issue 300 的 owner-provided helper argv；須只操作指定 pair，且 `reconnect` 必須冪等，讓 disconnect 逾時／失敗後的 finally 清理可安全重試；缺少時 `f4-usb-fast-reattach` 以 SKIP 結束，不算 PASS |
+| `share_bench` | 未設定 | `f10-share-*`（issue 414）的 Windows 分享測試台：`com`、`profile`、`other_com`、`guest_argv`、`helper_argv`、`helper_actions`，見下方「需擁有者實跑的 F10 分享 case」。沒有設定、不是原生 Windows、或 helper 沒有宣告需要的動作時，對應案例歸「環境不支援」（`env_unsupported:share_*`），不算通過 |
 | `cross_os_probe_argv` | `[]` | regression 根組態與 reliability 的 `serialwrap_reliability` 區段皆可設定；輸出須有 `sessions` 陣列，依實體 serial／`device_by_id` 比對，不依賴 COM 編號；持有時拒跑，無法確認時記錄守衛狀態（OD-10） |
 | `allow_destructive` | `false` | `true` 才實跑 F9（reboot）／F10（throwaway 交接）；否則預設執行於 `prepare_run()` 排除並逐支列於「未執行：破壞性未解鎖」，`--case` 點名則丟例外拒跑 |
 | `boards` | COM0=prpl、COM1=bcm | bench 板卡（com／alias／serial／platform） |
@@ -206,6 +208,7 @@ realhw 的重啟案例以 daemon `MainPID` 前後不同證明，拔插案例以 
 | F9 開機/U-Boot／BRCM 登入 | #69 #130 #139 #44 #14 #20 #224 #242 #243 #308 #325 #326 | autoboot 窗不被 probe 打斷、quiet window 不擋 human／真 READY 後的 agent 命令、自發重開機過渡態 agent 命令被 `AUTOBOOT_QUIET` 攔下（#139）、開機中 attach 自動 reprobe、U-Boot 停留不踢 console；中斷 autoboot 停在 U-Boot 時不判 READY、收斂為 `ATTACHED`＋`BOOTLOADER_STUCK` 且沒有 `sh`／ready probe 打進 U-Boot，`reset` 後自動回 READY（BC-37，`f9-uboot-interrupt-not-ready`，需要可重開的板子）；agent 送 reboot 後立即以 `interactive-open --allow-attached` 取得 `boot_interrupt` lease、banner 與倒數行不撤銷、倒數窗內停在 U-Boot，lease 結束收斂為 `ATTACHED`＋`BOOTLOADER_STUCK`，以救援 lease 送 `reset` 後自動回 READY（BC-38，`f9-reboot-boot-interrupt-lease`，需要可重開的板子；寫成後尚未上板跑過）；BRCM 重開後帶前導空白的 BDK prompt 能自動登入、切 `sh` 並回 READY；passthrough 真板 attach 零 TX、靜默 30 秒升 READY 並以 `--completion-regex` 完成（SC-35，`pt-quiet-ready`）；`cmd submit --expect-reboot` 的串接 reboot（`f9-expect-reboot-chained`）；prpl 命令逾時只送 Ctrl-C、不登出 ash（BC-09，`f9-prpl-timeout-ctrl-c-no-logout`，需 owner 實板驗證） | **是（reboot 與 prpl timeout recovery；需 owner／硬體證據）** |
 | F10 登入帳密 | #140 #19 | 帳密解析空→`CREDENTIALS_UNRESOLVED` 終態不送空帳密、補帳密後恢復 | **是（throwaway＋release）** |
 | F10 裝置交接（`f10_device_handoff.py`） | Stage 0 待補（`f10-release-drain-receipt`、`f10-release-aborts-inflight-command`，見下節） | release 的 ok 回條只在 handle 關閉後送出（BC-04／SC-04）；在途命令於 release 後 `COMMAND_ABORTED_IN_FLIGHT` 且 TX 不重送（BC-03） | **是（throwaway＋release）** |
+| F10 單一 COM 分享（`f10_share.py`） | #414 | 雙 NAT 兩端同畫面、Tera Term 開 `telnet://`、其他 COM 零開啟嘗試、占用者名稱與自動接手、任何時點中斷後都能還原 | 否（只在設定 `share_bench` 後執行；不碰受測 daemon 持有的板子） |
 | F11 RX 洪水/傳輸層 | #153 #150 | 洪水下 probe 失敗分類為 `RX_FLOOD`（等排空、排空後自癒回 READY）、`rx_bytes_last_10s`／`last_rx_age_s`／`last_tx_age_s`／`last_error_detail` 觀測面存在且合理（真 usbip stall 需人工操作、排除自動化，heuristic 由 pytest 覆蓋） | **部分（flood case 佔用 COM0 數十秒）** |
 | F12 診斷保真 | #154 #148 | `daemon status` 直接帶 `version` 欄位（不靠 `/proc cmdline + importlib.metadata` 繞路）、且與 pinned CLI `--version` 一致——版本欄位悄悄消失時 preflight 的 fallback 會靜默接手掩蓋，僅此 case 斷言快路徑本身；`daemon status` 的 `wal_path` 真實存在且送一筆命令後讀回含 marker 之新增 WAL 紀錄並驗證 CRC 判定活性（非死路徑）、`doctor` 報告含 `wal_dir` 檢查項（#148） | 否 |
 
@@ -244,6 +247,30 @@ Stage 0 行為變更（BC-02、BC-03、BC-04／SC-04、SC-35）的實機 case �
 | case id | family | 行為 | 實跑入口 | 狀態 |
 |---|---|---|---|---|
 | `f8-legacy-attached-upgrade` | F8 | 0.3.x daemon 由 systemd --user 監管、attach 實體 UART，且同使用者有真實 `systemd --user` 與 `(sd-pam)` 時，候選 bundle 的 `setup --user` 在 120 s 內成功並帶 `legacy_stop`（不得等滿 330 s 回 `TIMEOUT`／`legacy_stop_pending`）；舊行程樹結束、只剩一個 serialwrapd、新 daemon 為候選版本、原 COM 重新 attach 同一 tty | TestPilot（`allow_destructive: true`，以 `--case` 單獨執行）；前置條件由擁有者備妥：0.3.x pipx 安裝＋`setup --user`、session 已 attach、testbed `legacy_upgrade.bundle` 指向候選 bundle；不符即 SKIP、不改動安裝；case 不還原 0.3.x | BLOCKED-OWNER（接板 Linux／WSL 實跑；issue #257）。Docker `attached-legacy` 情境（PTY 假裝置）是自動化部分，不取代本 case |
+
+### 需擁有者實跑的 F10 分享 case（#414）
+
+以下五支在擁有者備妥測試台之前都是 **BLOCKED-OWNER**；`tests/test_regression_share.py` 只驗判定邏輯，不是實機證據。可在 Linux 驗證的部分見[驗收對照](share-uart.md)。
+
+| case id | 驗收項目 | 需要的能力 | PASS 條件 |
+|---|---|---|---|
+| `f10-share-two-nat-same-screen` | A2 | `guest_argv`、`nat` | 兩端都不能直接連到對方；受邀端命令的答案同時出現在 `cmd status` 與本機固定 console |
+| `f10-share-tera-term-opens-url` | A3 | `tera-term` | 桌面以使用者選配的 Tera Term 5 開啟輸出的 URL，鍵入的命令由板子執行，答案出現在畫面 |
+| `f10-share-never-opens-other-com` | A4 | `other_com`、`io-trace` | 追蹤看得到兩個 COM，而分享的行程對另一個 COM 沒有任何開啟嘗試，含失敗的 |
+| `f10-share-busy-holder-and-takeover` | A5 | `tera-term`、`other-user` | 占用時不公布連線碼，指出 Tera Term 或說明持有者未知，放開後自動接手。Tera Term 必須被指名，只顯示「持有者未知」是 FAIL `share_holder_unnamed`。請以標準使用者執行 |
+| `f10-share-restores-after-any-ending` | A8 | `vm` | 四個啟動階段各以關窗、強制終止、重開 VM 結束，`share stop` 之後 PATH、設定、行程、工作目錄與 COM 都還原 |
+
+執行前：`share_bench.com` 不可由受測 daemon 持有（先 `serialwrap device release`），也不可在 `config.yaml` 的排除清單；`cloudflared.exe` 依[分享說明](share.md)放好。這些案例會使用真公網。
+
+`helper_argv` 是擁有者提供的程式，不經 shell 執行；案例在後面加上動作，讀取 stdout 的一個 JSON 物件，必須含 `"ok":true`。helper 只回報看到的事實，不判斷通過與否。`helper_actions` 列出它提供的類別：
+
+| 類別 | 動作與回覆 |
+|---|---|
+| `nat` | `reachability` → `host_to_guest`、`guest_to_host`：能不能直接建立連線（布林） |
+| `tera-term` | `open-url <url>` 以系統預設程式開啟 → `handler`（實際執行的程式路徑）、`version`；`type <文字>` 鍵入並按 Enter；`screen` → `text`；`open-com <COM>` 直接占用；`close` |
+| `other-user` | `open-com <COM>`、`close`：以另一個使用者占用與放開 |
+| `io-trace` | `start`；`replug <COM>` 重新插拔；`touch <COM>` 由 helper 自己開一次；`stop` → `opens`：每次開啟嘗試的 `process`、`pid`、`com`、`result`，含失敗的 |
+| `vm` | `snapshot` → `user_path`、`config`（檔案與雜湊）、`processes`、`work_root`、`com_openable`；`share-until <COM> <profile> <文字>` 起動分享並等到輸出出現該文字（空字串為行程剛建立）；`close-window`、`kill`、`reboot`（等到可再執行命令）；`share-stop` 執行 `serialwrap share stop --discard-log` → `rc`；`reset` 還原快照 |
 
 Stage 0 實機程序與腳本（非 TestPilot case，手動執行，各檔首段含 `entry`、`revision`、`expected`、`owner`、`evidence_dir`、`rollback`）：
 

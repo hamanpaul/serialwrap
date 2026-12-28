@@ -908,6 +908,13 @@ pub trait SerialBackend: Send + Sync {
         dev: &DevicePath,
         cfg: &SerialConfig,
     ) -> Result<Box<dyn SerialHandle>, OpenError>;
+    /// 分享退避可觀察作業取消；一般後端仍沿用單次 open 的既有語意。
+    fn open_exclusive_cancellable(
+        &self, dev: &DevicePath, cfg: &SerialConfig, _cancelled: &dyn Fn() -> bool,
+    ) -> Result<Box<dyn SerialHandle>, OpenError> {
+        self.open_exclusive(dev, cfg)
+    }
+
 }
 
 pub trait SerialHandle: Send {
@@ -1168,6 +1175,8 @@ pub trait RpcListenerFactory: Send + Sync {
 
 /// RPC listener（arch §4.6）。
 pub trait RpcListener: Send {
+    /// 已持有的 TCP listener 實際端點；不探測空 port。
+    fn bound_endpoint(&self) -> Option<EndpointSpec> { None }
     /// J7：只等可讀或停止；自訂記憶體 listener 預設已有可取項目。
     fn wait_ready(&mut self, _wake: &crate::rpc_transport::RpcWake) -> PalResult<bool> { Ok(true) }
     /// J7：原生後端覆寫成非阻塞 accept；舊替身維持原有接點。

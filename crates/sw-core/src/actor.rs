@@ -630,7 +630,7 @@ pub fn try_spawn_actor_with_reaper(
             let mut immediate_feedback: std::collections::VecDeque<ControlEvent> =
                 std::collections::VecDeque::new();
             let mut processed = (0u64, 0u64);
-            // C9：已取出、但要等先到的保留 RX 處理完才分派的事件。
+            // C9：已取出、但要等先到的 RX 處理完才分派的事件。data lane 的事件仍是該 lane 的隊首，見 `take_settled_rx`。
             let mut carried: Option<MailboxItem> = None;
             core.arm_first_reprobe(clock.mono_ns());
             let mut next_tick = core.next_tick_deadline(clock.mono_ns());
@@ -682,7 +682,7 @@ pub fn try_spawn_actor_with_reaper(
                     || timers.iter().any(|(at, _)| *at <= now)
                     || next_tick.is_some_and(|at| now >= at)
                     || safety_at.is_some_and(|at| now >= at);
-                let held = if due { take_settled_rx(&core, &mut mailbox, processed) } else { None };
+                let held = if due { take_settled_rx(&core, &mut mailbox, &mut carried, processed) } else { None };
 
                 // 立即回饋佇列最高優先級處理
                 if held.is_some() {
@@ -795,13 +795,12 @@ pub fn try_spawn_actor_with_reaper(
                     };
                     match item {
                         MailboxItem::Data(DataEvent::UartRxChunk { .. } | DataEvent::UartRxMerged { .. }) => item,
-                        item => match take_settled_rx(&core, &mut mailbox, processed) {
-                            Some(held) => {
-                                carried = Some(item);
-                                held
-                            }
-                            None => item,
-                        },
+                        item => {
+                            carried = Some(item);
+                            let first = take_settled_rx(&core, &mut mailbox, &mut carried, processed);
+                            let Some(item) = first.or_else(|| carried.take()) else { continue };
+                            item
+                        }
                     }
                 };
                 core.observe_reprobe_dequeue(clock.mono_ns());
@@ -977,15 +976,36 @@ pub fn spawn_actor(
     try_spawn_actor(core, mailbox, exec, clock).expect("建立 session actor thread")
 }
 
-/// C9：收回合併許可並取出仍保留、或已在 data lane 的合併 RX；沒有就回 `None`。
-fn take_settled_rx(core: &SessionCore, mailbox: &mut Mailbox, processed: (u64, u64)) -> Option<MailboxItem> {
+/// C9：收回合併許可，取出要在 `carried` 之前分派的下一個事件；沒有就回 `None`。
+///
+/// 同一條 data lane 的事件一律照進入的順序分派（final-bugs3 P1）：
+/// - 還沒進 lane 的 RX（保留中，或 lane 已滿而在等空位）直接先分派。這種 RX 只在先前的 RX 都已處理時才會有
+///   （`HoldState::permits`），RX 之間不會顛倒。
+/// - 合併 RX 已在 lane 時，照 lane 的順序逐筆分派到它為止。`carried` 若是已取出的 data 事件，它就是隊首。
+/// - `carried` 是 console 連上時，連上先分派，再處理 lane：與沒有合併 RX 時相同（control lane 先於 data lane），接連連上的
+///   console 都會先登記，才輪到它們的輸入。
+fn take_settled_rx(
+    core: &SessionCore,
+    mailbox: &mut Mailbox,
+    carried: &mut Option<MailboxItem>,
+    processed: (u64, u64),
+) -> Option<MailboxItem> {
     let settled = core.settle_held_rx();
     if let Some(event) = settled.event {
         return Some(MailboxItem::Data(event));
     }
     // 只看目前這次連線送進 data lane 的；前一次連線的序號不得讓其他 data 提前處理。
     let behind = core.generations().conn_epoch == Some(settled.lane.0) && processed < settled.lane;
-    if behind { mailbox.try_take_data() } else { None }
+    if !behind {
+        return None;
+    }
+    if matches!(
+        carried,
+        Some(MailboxItem::Data(_) | MailboxItem::Control(ControlEvent::ConsoleConnected { .. }))
+    ) {
+        return carried.take();
+    }
+    mailbox.try_take_data()
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1,0 +1,1 @@
+{"method":"command.submit","params":{"selector":"COM20","cmd":"echo marker","source":"agent","mode":"line","priority":10,"timeout_s":10.0}}

@@ -52,6 +52,25 @@ fn vars_survive_non_utf8_values() {
     assert_eq!(got.as_deref(), Some("ab\u{FFFD}cd"));
 }
 
+/// 環境變數依名稱排序：呼叫端以此決定重複鍵與輸出順序。
+#[cfg(unix)]
+#[test]
+fn vars_are_sorted_by_name() {
+    let keys = ["SW_PAL_ORDER_C", "SW_PAL_ORDER_A", "SW_PAL_ORDER_B"];
+    for key in keys {
+        std::env::set_var(key, "1");
+    }
+    let names: Vec<String> = native_client().env.vars().into_iter().map(|(key, _)| key).collect();
+    for key in keys {
+        std::env::remove_var(key);
+    }
+    let mut expected = names.clone();
+    expected.sort();
+    assert_eq!(names, expected);
+    let mine: Vec<&str> = names.iter().map(String::as_str).filter(|name| keys.contains(name)).collect();
+    assert_eq!(mine, ["SW_PAL_ORDER_A", "SW_PAL_ORDER_B", "SW_PAL_ORDER_C"]);
+}
+
 #[cfg(unix)]
 fn expected_system_config_dir() -> String {
     "/etc/serialwrap".to_string()

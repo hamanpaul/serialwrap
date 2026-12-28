@@ -10,9 +10,10 @@
 # console_port_endpoint 提供 RELEASED listener 地址；兩次 bind 失敗以 null 地址與合併原因回報。
 # Rust SC-44（issue 393，擴充 SC-29）：serial_console.error 為診斷文字、helper 失敗保留 setupc stdout／stderr，無新增 error_code。
 schema_version: 1
-revision: 9
+revision: 10
 namespace: error_code
 codes:
+
   - code: ALIAS_NOT_FOUND
     status: EXISTING
     reachable: true
@@ -1062,7 +1063,7 @@ codes:
     status: IMPLEMENTED
     reachable: true
     scope: {interfaces: [rpc, rec], methods: ["command.submit", "file.pull", "file.push", "session.attach", "session.console_attach", "session.console_detach", "session.console_list", "session.interactive_open", "session.interactive_send", "session.interactive_status", "session.recover", "command.get"], platforms: [posix, windows]}
-    meaning: "session 狀態不符（非 READY，或 bridge 不存在）；session.attach／session.recover 失敗時另附 last_error、last_error_detail；passthrough ATTACHED 時附 passthrough_ready_in_s"
+    meaning: "session 狀態不符（非 READY，或 bridge 不存在）；session.console_attach 於 console 轉送執行緒不可用，或 TCP console 沒有可連的端點時亦回此碼（Rust 0.5.3 起）；session.attach／session.recover 失敗時另附 last_error、last_error_detail；passthrough ATTACHED 時附 passthrough_ready_in_s"
     side_effect: "無（gate 拒絕）；例外：session.attach／session.recover 於 probe 之後回此碼時，probe 位元組可能已送出"
     retryable: "conditional"
     uart_tx: none
@@ -1097,6 +1098,183 @@ codes:
     contract_tests: ["tests/test_attach_error_surface.py::TestAttachErrorSurface::test_attach_human_lease_recovering_maps_session_recovering", "tests/test_attach_error_surface.py::TestAttachErrorSurface::test_attach_recovering_bridge_surfaces_error", "tests/test_stage0_gate_codes.py::test_submit_time_state_codes", "tests/test_stage0_gate_codes.py::test_interactive_open_state_codes", "tests/test_stage0_gate_codes.py::test_gate_reject_zero_side_effects"]
     behavior_change: ["SC-01", "SC-04"]
     sources: ["sw_core/session_manager.py:2145", "sw_core/session_manager.py:3660"]
+  - code: SHARE_CLEANUP_PENDING
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share, serialwrap-share-client], platforms: [posix, windows]}
+    meaning: "已有一場分享、RX 紀錄尚未處置、無法確認有沒有分享，或連線端的代號還沒清完"
+    side_effect: "不開 COM；保留既有紀錄"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "依 message 處理後執行 share stop --keep-log 或 --discard-log；連線端用 connect <代號> --close"
+    extra_fields: []
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface", "tests/test_share_client_contract.py::test_unfinished_cleanup_is_reported_by_both_ends"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/host/mod.rs", "crates/sw-share/src/client_main.rs"]
+
+  - code: SHARE_DAEMON_DOWN
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: ["serialwrap-share"], platforms: [posix, windows]}
+    meaning: "已認證分享的私有 daemon 無法提供狀態或命令結果"
+    side_effect: "分享閘道限制；不暴露 daemon 詳細錯誤與秘密"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "由分享端確認授權與連線；不自動重送 submit"
+    extra_fields: []
+    contract_tests: ["tests/test_share_gateway_contract.py::test_gateway_errors_are_private_rust_only"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/gateway.rs"]
+
+  - code: SHARE_DEVICE_EXCLUDED
+    rust_only: true
+    status: IMPLEMENTED
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrapd], platforms: [posix, windows]}
+    meaning: "私有分享目標命中排除條件，或無法完整驗證限制；初掃前拒絕啟動"
+    side_effect: "零 serial open；不讀取一般 daemon 的設定或狀態"
+    retryable: "fix_args"
+    uart_tx: none
+    agent_action: "檢查私有設定中的排除規則與實體 COM；不可停用排除規則來繼續分享"
+    extra_fields: []
+    contract_tests: ["tests/test_share_startup_contract.py::test_excluded_target_is_private_rust_process_error"]
+    behavior_change: []
+    sources: ["crates/sw-daemon/src/daemon_main.rs", "crates/sw-pal/src/share_device.rs"]
+
+  - code: SHARE_ENDED
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share, serialwrap-share-client], platforms: [posix, windows]}
+    meaning: "僅依內層已認證的結束通知回報；傳輸中斷不能推論分享已停止"
+    side_effect: "不重送 submit，不啟動本機 daemon"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "檢查 benches 的證據狀態；重新取得分享或 connect <代號> --close"
+    extra_fields: []
+    contract_tests: ["tests/test_share_client_contract.py::test_private_client_contract"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/client_main.rs", "crates/sw-share/src/gateway.rs", "crates/sw-share/src/wire.rs"]
+  - code: SHARE_FORBIDDEN
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: ["serialwrap-share"], platforms: [posix, windows]}
+    meaning: "分享方法、欄位、selector、ticket 或能力不允許；沒有 profile 或未 READY 時零 submit"
+    side_effect: "分享閘道限制；不暴露 daemon 詳細錯誤與秘密"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "由分享端確認授權與連線；不自動重送 submit"
+    extra_fields: []
+    contract_tests: ["tests/test_share_gateway_contract.py::test_gateway_errors_are_private_rust_only", "tests/test_share_gateway_contract.py::test_wire_shapes_match_runtime_rejections"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/gateway.rs"]
+
+  - code: SHARE_INTEGRITY_FAILED
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [windows]}
+    meaning: "隨附 cloudflared 的 SHA-256 不符"
+    side_effect: "不執行該檔、不開 COM"
+    retryable: "no"
+    uart_tx: none
+    agent_action: "重新安裝；不要略過核對"
+    extra_fields: []
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/host/mod.rs"]
+
+  - code: SHARE_INVITE_INVALID
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: ["serialwrap-share"], platforms: [posix, windows]}
+    meaning: "未認證、邀請無效或過期、重放、世代撤銷；未認證者一律相同回覆"
+    side_effect: "分享閘道限制；不暴露 daemon 詳細錯誤與秘密"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "由分享端確認授權與連線；不自動重送 submit"
+    extra_fields: []
+    contract_tests: ["tests/test_share_gateway_contract.py::test_gateway_errors_are_private_rust_only"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/gateway.rs"]
+
+  - code: SHARE_OUTCOME_UNKNOWN
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: ["serialwrap-share"], platforms: [posix, windows]}
+    meaning: "submit 可能已抵達私有 daemon，但未取得可確認結果；不可自動重送"
+    side_effect: "分享閘道限制；不暴露 daemon 詳細錯誤與秘密"
+    retryable: "conditional"
+    uart_tx: possible
+    agent_action: "由分享端確認授權與連線；不自動重送 submit"
+    extra_fields: []
+    contract_tests: ["tests/test_share_gateway_contract.py::test_gateway_errors_are_private_rust_only"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/gateway.rs"]
+  - code: SHARE_PROBE_FAILED
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [windows]}
+    meaning: "無法從公開入口或本機 console 驗證分享"
+    side_effect: "不公布連線碼，已釋放 COM"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "檢查網路後重新分享"
+    extra_fields: []
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/host/mod.rs"]
+
+  - code: SHARE_PROVIDER_UNAVAILABLE
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [windows]}
+    meaning: "cloudflared 缺少、結束或逾時"
+    side_effect: "不公布連線碼，已釋放 COM"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "檢查安裝與對外連線後重新分享"
+    extra_fields: []
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/host/mod.rs"]
+
+  - code: SHARE_TUNNEL_UNREACHABLE
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share-client], platforms: [posix]}
+    meaning: "無法取得代理或已認證分享的傳輸；沒有遠端停止證據，不會改連本機 daemon"
+    side_effect: "不重送 submit，不啟動本機 daemon"
+    retryable: "conditional"
+    uart_tx: none
+    agent_action: "檢查 benches 的證據狀態；重新取得分享或 connect <代號> --close"
+    extra_fields: []
+    contract_tests: ["tests/test_share_client_contract.py::test_private_client_contract"]
+    behavior_change: []
+    sources: ["crates/sw-share/src/client_main.rs"]
+  - code: SHARE_UNSUPPORTED
+    status: IMPLEMENTED
+    rust_only: true
+    reachable: true
+    scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [posix, windows]}
+    meaning: "share 只支援 Windows，或找不到隨附的 serialwrap-share.exe"
+    side_effect: "不啟動行程、不開 COM"
+    retryable: "no"
+    uart_tx: none
+    agent_action: "在接著 UART 的 Windows 執行"
+    extra_fields: []
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface"]
+    behavior_change: []
+    sources: ["crates/sw-cli/src/share_client.rs", "crates/sw-share/src/host/native.rs"]
+
   - code: SOCKET_ERROR
     status: EXISTING
     reachable: true
@@ -1486,4 +1664,6 @@ codes:
     contract_tests: ["tests/test_wal_missing_detection.py::TestReadPathsReportMissing::test_tail_raw_reports_wal_missing", "tests/test_wal_missing_detection.py::TestReadPathsReportMissing::test_tail_text_reports_wal_missing"]
     behavior_change: []
     sources: ["sw_core/service.py:545"]
+
+
 passthrough: []

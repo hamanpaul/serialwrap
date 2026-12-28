@@ -163,6 +163,7 @@ def _refresh_windows_stage2_validator_fixture(
     root_bin.mkdir(parents=True, exist_ok=True)
     (version_bin / "serialwrapd.exe").write_bytes(daemon)
     (version_bin / "serialwrap.exe").write_bytes(cli)
+    (version_bin / "serialwrap-share.exe").write_bytes(b"rust-share-fixture")
     shutil.copyfile(LICENSE_LISTS / "THIRD-PARTY-LICENSES-windows.txt", version_dir / LICENSE_FILE)
     shutil.copy2(version_bin / "serialwrapd.exe", root_bin / "serialwrapd.exe")
     shutil.copy2(version_bin / "serialwrap.exe", root_bin / "serialwrap.exe")
@@ -629,6 +630,7 @@ def test_windows_stage2_manifest_uses_rust_daemon_binary_fingerprint(tmp_path: P
         (py_dir / "python.exe", b"embedded-python-fixture"),
         (bin_dir / "serialwrap.exe", b"rust-cli-fixture"),
         (bin_dir / "serialwrapd.exe", b"rust-daemon-fixture"),
+        (bin_dir / "serialwrap-share.exe", b"rust-share-fixture"),
     ):
         path.write_bytes(content)
     daemon_fingerprint = _sha256(bin_dir / "serialwrapd.exe")[:12]
@@ -681,6 +683,9 @@ raise SystemExit(helper.main())
     assert daemon["entry"] == ["bin/serialwrapd.exe"]
     assert daemon["launcher"]["sha256"] == _sha256(bin_dir / "serialwrapd.exe")
     assert daemon["code_fingerprint"] == daemon_fingerprint
+    share = manifest["components"]["share"]
+    assert share["helper"] == {"path": "bin/serialwrap-share.exe", "sha256": _sha256(bin_dir / "serialwrap-share.exe")}
+    assert share["provider"]["name"] == "cloudflared"
     schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     errors = list(jsonschema.validators.validator_for(schema)(schema).iter_errors(manifest))
     assert not errors, "; ".join(f"{list(error.absolute_path)}: {error.message}" for error in errors)
@@ -726,6 +731,31 @@ def test_windows_stage2_manifest_records_com0com_and_sums_files(tmp_path: Path) 
     assert expected_paths <= sum_paths
     accepted = _validate_windows_stage2_bundle(root, require_com0com=True)
     assert accepted.returncode == 0, accepted.stderr
+
+
+def test_windows_bundle_from_the_builder_yields_the_share_script_for_every_release_route(tmp_path: Path) -> None:
+    """issue 414：正式的 manifest → validate → zip 輸出，直接交給發布用的 share-script；全程沒有手寫的 manifest。"""
+    root = tmp_path / f"serialwrap-{VERSION}-windows-x86_64"
+    _make_windows_stage2_validator_fixture(root, b"rust-daemon-fixture", b"rust-cli-fixture", with_com0com=True)
+    accepted = _validate_windows_stage2_bundle(root, require_com0com=True)
+    assert accepted.returncode == 0, accepted.stderr
+    zip_path = tmp_path / f"{root.name}.zip"
+    zipped = _run_windows_bundle_helper("zip", "--bundle-root", str(root), "--output", str(zip_path))
+    assert zipped.returncode == 0, zipped.stderr
+    provider = _manifest(root)["components"]["share"]["provider"]
+    for tag in (f"v{VERSION}-rc.1", f"v{VERSION}"):
+        out = tmp_path / f"{tag}.ps1"
+        result = subprocess.run(
+            [sys.executable, str(REPO / "scripts/rust/release_assets.py"), "share-script",
+             "--tag", tag, "--bundle", str(zip_path), "--out", str(out)],
+            cwd=REPO, capture_output=True, text=True, timeout=120, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        script = out.read_text(encoding="utf-8-sig")
+        assert f"/releases/download/{tag}/{zip_path.name}" in script
+        for pinned in (_sha256(zip_path), provider["url"], provider["sha256"], provider["url"].rsplit("/", 1)[1]):
+            assert f"'{pinned}'" in script
+        assert _sha256(out) in result.stdout.lower(), "Release 頁面的一行命令要釘住剛產生的腳本"
 
 
 def test_windows_com0com_manifest_digest_loads_in_python_isolated_mode(tmp_path: Path) -> None:
@@ -1166,7 +1196,7 @@ def test_formal_stage2_build_passes_version_to_rust_daemon(tmp_path: Path) -> No
 
 
 def _run_release_bundle_stage1_with_fake_cargo(tmp_path: Path, target_dir: str) -> tuple[subprocess.CompletedProcess, Path]:
-    """Stage 1 正式候選依序呼叫 daemon、CLI 兩次 cargo；假 cargo 不產生執行檔，只留下逐次的 argv 軌跡。"""
+    """Stage 1 正式候選依序呼叫 daemon、CLI、分享連線端三次 cargo；假 cargo 不產生執行檔，只留下逐次的 argv 軌跡。"""
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     trace = tmp_path / "cargo-trace"
@@ -1197,19 +1227,19 @@ def _run_release_bundle_stage1_with_fake_cargo(tmp_path: Path, target_dir: str) 
 
 def test_release_bundle_remaps_workspace_and_target_paths_in_every_cargo_call(tmp_path: Path) -> None:
     """R8（V053-16bb798-1）：除錯資訊（DW_AT_comp_dir 與行號表）會寫入絕對路徑，不同目錄建出的位元組因此不同。
-    正式候選的每一次 cargo 呼叫（daemon、CLI 各一）都要以 `--config` 把工作樹換成 /workspace、target 目錄換成 /target；
+    正式候選的每一次 cargo 呼叫（daemon、CLI、分享連線端各一）都要以 `--config` 把工作樹換成 /workspace、target 目錄換成 /target；
     設定用 `target.<host>.rustflags`（與 .cargo/config.toml 的 ICF／RELR 同一個鍵，陣列會合併；`build.rustflags` 會被前者蓋掉），
     且工作樹先於 target 目錄（target 在工作樹之內時，rustc 取最後符合的那條，較窄的 target 才不被工作樹吃掉）。"""
     target_dir = str(tmp_path / "cargo-target")
     result, trace = _run_release_bundle_stage1_with_fake_cargo(tmp_path, target_dir)
     assert trace.is_file(), result.stderr
     calls = trace.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 2, calls
+    assert len(calls) == 3, calls
     expected = (
         "--config target.x86_64-unknown-linux-gnu.rustflags="
         f'["--remap-path-prefix={REPO}=/workspace","--remap-path-prefix={target_dir}=/target"]'
     )
-    for call, package in zip(calls, ("sw-daemon", "sw-cli")):
+    for call, package in zip(calls, ("sw-daemon", "sw-cli", "sw-share --bin serialwrap-share-client")):
         assert call.startswith(f"ARGV=build -p {package} --release"), call
         assert expected in call, call
 

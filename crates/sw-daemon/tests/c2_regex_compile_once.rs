@@ -288,13 +288,15 @@ fn c2_file_transfer_reuses_profile_prompt() {
     install_echo(&dev, PROMPT);
     warm_up(&r);
     dev.on_tx_match(
-        "SW_XFER_",
+        "SW_",
         Box::new(|line: &[u8]| {
             let cmd = String::from_utf8_lossy(line).trim_end().to_string();
-            let output = if cmd == templates::encoder_probe_command() {
+            let output = if cmd == templates::with_status(&templates::encoder_probe_command()) {
                 templates::ENCODER_B64_SENTINEL.to_string()
-            } else if cmd.starts_with("md5sum") {
-                format!("{}  /tmp/c2.bin\r\n{}", templates::md5_hex(BODY), templates::MD5_SENTINEL)
+            } else if let Some((_, args)) = cmd.split_once(" printf SW_") {
+                let id = args.split('=').next().expect("標記").replace('\'', "");
+                let [mark, end] = templates::checksum_marks(&id);
+                format!("{mark}{}  -\r\n{end}42", templates::md5_hex(BODY))
             } else {
                 let body = templates::b64encode(BODY);
                 format!("{}\r\n{body}\r\n{}", templates::SENTINEL_BEGIN, templates::SENTINEL_END)

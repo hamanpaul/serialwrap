@@ -181,7 +181,7 @@ pub struct EventEngine {
     buffers: Mutex<HashMap<String, LineBuffer>>,
     session_stalls: Mutex<BTreeSet<String>>,
     session_stalls_path: PathBuf,
-    pending_session_decisions: Mutex<std::collections::BTreeMap<String, std::collections::VecDeque<(String, bool)>>>,
+    pending_session_decisions: Mutex<sw_pal::ordered::OrdMap<String, std::collections::VecDeque<(String, bool)>>>,
 }
 
 impl EventEngine {
@@ -423,7 +423,7 @@ impl EventEngine {
         let mut decisions = self.pending_session_decisions.lock().unwrap_or_else(|e| e.into_inner());
         let inner = self.inner();
         let notify = !inner.intake_closed && inner.enabled.contains(com);
-        decisions.entry(com.into()).or_default().push_back((name.into(), notify));
+        decisions.get_or_insert_with(com.into(), Default::default).push_back((name.into(), notify));
     }
 
     /// T2：先保存 edge 再交給既有 matcher；停用期間也更新 edge，不補送歷史通知。
@@ -431,7 +431,7 @@ impl EventEngine {
         let mut stalls = self.session_stalls.lock().unwrap_or_else(|e| e.into_inner());
         let active = match name { "transport_stall" => true, "transport_recovered" => false, _ => return Err(PyErr::value_error("不支援的 session event")) };
         let mut decisions=self.pending_session_decisions.lock().unwrap_or_else(|e|e.into_inner());
-        let queue = decisions.entry(com.into()).or_default();
+        let queue = decisions.get_or_insert_with(com.into(), Default::default);
         if stalls.contains(com) == active {
             if queue.front().is_some_and(|(queued, _)| queued == name) { queue.pop_front(); }
             return Ok(());

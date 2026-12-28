@@ -9,17 +9,19 @@
 //! 發布，不必喚醒 reader 再等它回覆，沒有漏喚醒的窗口。
 //!
 //! 鎖序：`receive_publication` → 本鎖 → WAL／observer／dispatch gate state／RX 視窗／hub 排序鎖。呼叫端不得持有後列
-//! 任一把鎖；鎖內送 data lane 只用 `try_send`。
+//! 任一把鎖；鎖內送 data lane 只用 `try_send` 或已預留的名額，不等待。
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use crossbeam_channel::TrySendError;
 use sw_pal::traits::{Clock, PalError, PalErrorKind};
 use sw_proto::pycompat::{clean_text, decode_utf8_replace_cow};
 
 use crate::Mono;
 use crate::human_console::hub::HubTap;
+use crate::lane::Slot;
 use crate::mailbox::{DataEvent, DataSender, RxSegment};
 use crate::quiet_gate::QuietState;
 use crate::template_patterns::TemplatePatterns;
@@ -94,7 +96,8 @@ struct HoldState {
     sink: Option<Arc<HoldSink>>,
     permit: Option<Permit>,
     held: Option<Held>,
-    /// 已發布但 data lane 已滿的事件，由 reader（可阻塞）或 actor 接手。與 `held` 不會同時存在。
+    /// 已發布但 data lane 已滿的事件。送出之前一直留在這裡，由 reader 等到空位後送出，或由 actor 直接接手；與 `held`
+    /// 不會同時存在。
     undelivered: Option<DataEvent>,
     /// 最近一次發布的時間（逐段與合併都算）。
     last_publish: Option<Mono>,
@@ -228,26 +231,42 @@ impl HoldState {
         let Some(event) = self.publish(rx) else {
             return false;
         };
-        let Some(sink) = self.sink.clone() else {
-            return false;
-        };
-        match sink.data.try_send(event) {
-            Ok(()) => {
-                self.lane = (sink.epoch, self.published_seq);
-                false
-            }
-            Err(crossbeam_channel::TrySendError::Full(event)) => {
-                self.undelivered = Some(event);
-                true
-            }
-            Err(crossbeam_channel::TrySendError::Disconnected(event)) => {
-                let len = match &event {
-                    DataEvent::UartRxMerged { bytes, .. } => bytes.len(),
-                    _ => 0,
-                };
+        self.undelivered = Some(event);
+        match self.send_waiting(None) {
+            Ok(()) => false,
+            Err(TrySendError::Full(_)) => true,
+            Err(TrySendError::Disconnected(len)) => {
                 self.gap(len, "RX event 無法交付：接收端已關閉".to_string());
                 false
             }
+        }
+    }
+
+    /// 把 `undelivered` 送進 data lane（`slot` 為已預留的名額），同時記下已送到哪裡；沒有事件時視為成功。`Full` 時事件留在
+    /// 原處。錯誤帶回事件的長度。
+    fn send_waiting(&mut self, slot: Option<Slot<'_, DataEvent>>) -> Result<(), TrySendError<usize>> {
+        let (Some(event), Some(sink)) = (self.undelivered.take(), &self.sink) else {
+            return Ok(());
+        };
+        let len = |event: &DataEvent| match event {
+            DataEvent::UartRxMerged { bytes, .. } => bytes.len(),
+            _ => 0,
+        };
+        let sent = match slot {
+            Some(slot) => slot.send(event).map_err(TrySendError::Disconnected),
+            None => sink.data.try_send(event),
+        };
+        match sent {
+            Ok(()) => {
+                self.lane = (sink.epoch, self.published_seq);
+                Ok(())
+            }
+            Err(TrySendError::Full(event)) => {
+                let len = len(&event);
+                self.undelivered = Some(event);
+                Err(TrySendError::Full(len))
+            }
+            Err(TrySendError::Disconnected(event)) => Err(TrySendError::Disconnected(len(&event))),
         }
     }
 
@@ -349,9 +368,28 @@ impl RxShared {
         Some(Duration::from_nanos(deadline - now))
     }
 
-    /// reader 取走 data lane 已滿時留下的事件。
-    pub(crate) fn take_undelivered_rx(&self) -> Option<DataEvent> {
-        self.hold.lock().undelivered.take()
+    /// 是否有事件因 data lane 已滿而在等空位。
+    pub(crate) fn rx_awaits_lane(&self) -> bool {
+        self.hold.lock().undelivered.is_some()
+    }
+
+    /// reader 取得名額後送出等待中的事件；actor 已接手時不送。錯誤帶回未送出的長度。
+    pub(crate) fn send_waiting_rx(&self, slot: Slot<'_, DataEvent>) -> Result<(), TrySendError<usize>> {
+        self.hold.lock().send_waiting(Some(slot))
+    }
+
+    /// reader 停止或接收端已關閉：最後試一次，仍送不出去就不再等待。錯誤帶回未送出的長度。
+    pub(crate) fn finish_waiting_rx(&self) -> Result<(), TrySendError<usize>> {
+        let mut state = self.hold.lock();
+        let sent = state.send_waiting(None);
+        state.undelivered = None;
+        sent
+    }
+
+    /// 測試決定性（二）：同 [`RxShared::rx_awaits_lane`]，不等鎖；鎖被占用時視為沒有在等。
+    #[cfg(feature = "test-fakes")]
+    pub(crate) fn rx_awaits_lane_hint(&self) -> bool {
+        self.hold.0.try_lock().is_ok_and(|state| state.undelivered.is_some())
     }
 
     /// 最後一筆合併發布的 RX 序號。

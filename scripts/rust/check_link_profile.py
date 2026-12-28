@@ -37,7 +37,9 @@ DEFAULT_BASELINE = pathlib.Path(__file__).resolve().with_name("link_baseline_052
 SPECIAL_TAGS = {"GLIBC_ABI_DT_RELR": (2, 36)}
 NEED_ENTRY = re.compile(r"Name:\s+(\S+)\s+Flags:")
 NUMERIC_TAG = re.compile(r"^([A-Za-z][A-Za-z0-9]*)_([0-9]+(?:\.[0-9]+)*)$")
-ROLES = {"serialwrapd": "serialwrapd", "serialwrapd.exe": "serialwrapd", "serialwrap": "serialwrap", "serialwrap.exe": "serialwrap"}
+ROLES = {"serialwrapd": "serialwrapd", "serialwrapd.exe": "serialwrapd", "serialwrap": "serialwrap", "serialwrap.exe": "serialwrap",
+         # 分享用執行檔（issue 414）是 0.5.3 新增的，比照主 CLI 的基準：不得要求比它更新的系統。
+         "serialwrap-share-client": "serialwrap", "serialwrap-share.exe": "serialwrap"}
 
 
 def _version(text: str) -> tuple[int, ...]:

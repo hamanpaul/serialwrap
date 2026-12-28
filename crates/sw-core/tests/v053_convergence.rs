@@ -205,6 +205,19 @@ const STARTS: &[StartPoint] = &[
             Act::Expire,
         ],
     ),
+    // 中間時點（final-bugs F1）：RELEASED 上的 `device.attach` 落盤失敗、退休 bridge 仍在關閉，bind 等到期限後停在
+    // `RECOVERING`。之後的任何操作、拔插都不得留下「不是 RELEASED 卻帶著釋出欄位」的 session。
+    (
+        Start::Released,
+        false,
+        &[
+            Act::DeviceAttach,
+            Act::Open(0, OpenRes::Ok),
+            Act::Commit(0, false),
+            Act::Bind,
+            Act::Expire,
+        ],
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

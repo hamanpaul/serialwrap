@@ -219,13 +219,14 @@ Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
 - 每個已掛上 bridge 的 session 都至少有一個 primary console PTY
 - `session.console_attach` 會再建立一個專屬 PTY
 - 所有 console 都收到同一份 RX fan-out
+- **console 轉送執行緒不可用（Rust 0.5.3 起）**：Rust 每個 session 有一條執行緒（ConsoleHub）轉送 console 與 UART，Python 0.4.x 沒有這一層。它建不起來（例如 fd 用盡）或已結束時，`session.console_attach` 會先重建，不重新開埠；仍建不起來就回 `SESSION_NOT_READY`＋`selector`，不留下 console、human lease 與 PTY，可稍後重試。TCP console（Windows）的監聽端點隨它關閉，`session.console_attach` 同樣回 `SESSION_NOT_READY`，下次開埠時才重建並換新端點，例如 `session clear` 之後；監聽本身沒開成（指定的 port 與退而使用的隨機 port 都綁不到，例如 port 用盡）時也一樣回 `SESSION_NOT_READY`，不回 `ok:true` 加空的 `endpoint`。它因內部錯誤結束時，原本的 console 全部關閉，視同斷線
 
 #### device release／attach 與開著的 console（Rust 0.5.3 起，BC-39，issue 329）
 
 - **release 保留人開著的 PTY console**：`device release` 只關閉沒人開著的 console；外部程式（minicom 等）仍開著的 POSIX PTY console 保留，fd、路徑、client id、label、順序不變。只要有任一個 console 保留，internal primary console（`session list` 的 vtty）即使沒人開著也一起保留，vtty 不變：`serialwrap-minicom` 開的是自己 attach 的 console，不是 primary。都沒有人開著時全部關閉。剛 attach、仍在 2 秒 grace 內的，或持有者掃描失敗、不知道有沒有人開著的，都視為有人開著。Windows 的 TCP console 照舊關閉。UART fd 的釋放順序、期限與 `released` 的時點不因保留而改變。
 - **回應**：有保留時多一個選填欄位 `retained_consoles`（保留數），`closed_consoles` 只算真的關掉的；沒有保留時不出現該欄位，release 與 attach 的回應與修正前逐位元組相同。
 - **RELEASED 期間**：保留的 console 收到一行說明「`[serialwrap] <COM> 已由 <source> 釋出（原因：<reason>）。收回前在此輸入的內容不會送出。`」（source 與 reason 清掉控制字元、各以 64 字元為上限）；人打的字（半行、整行、連打）一律丟棄，每段記一筆 WARNING 與 `console_input_rejected` WAL META（reason=release，BC-28），收回後不補送。minicom 不會斷線，只是沒有 UART 資料。
-- **收回**：`device attach` 沿用保留的 PTY、不為它們另建 console；`session list` 的 vtty 與 release 前相同。收回時再依最新持有者用同一規則判定：關閉已沒人開著的，全部沒人開著時全部關閉並建新的 primary。release 之前 primary 已被 `console-detach` 移除時，收回另建新的 internal primary console 並由它接手 vtty。hub 先讀完收回前還留在 PTY 內的輸入（同樣丟棄並記錄）才開放輸入，console 顯示一行「`[serialwrap] <COM> 已收回，此 console 恢復輸入。`」；之後 UART 輸出照常送到原本的 minicom。release 前的 `interactive_id` 失效（DF-20 不變），收回後以新 id 把 human 的 raw 操作權交還原本的 console。attach 失敗（外部仍占用、裝置不在）期間仍是 `RELEASED`，console 照樣保留。
+- **收回**：`device attach` 沿用保留的 PTY、不為它們另建 console；`session list` 的 vtty 與 release 前相同。收回時再依最新持有者用同一規則判定：關閉已沒人開著的，全部沒人開著時全部關閉並建新的 primary。release 之前 primary 已被 `console-detach` 移除時，收回另建新的 internal primary console 並由它接手 vtty。hub 先讀完收回前還留在 PTY 內的輸入（同樣丟棄並記錄）才開放輸入，console 顯示一行「`[serialwrap] <COM> 已收回，此 console 恢復輸入。`」；之後 UART 輸出照常送到原本的 minicom。release 前的 `interactive_id` 失效（DF-20 不變），收回後以新 id 把 human 的 raw 操作權交還原本的 console。attach 失敗（外部仍占用、裝置不在）期間仍是 `RELEASED`，console 照樣保留。例外：hub 在讀完收回前的輸入之前就結束，或還沒讀完就改綁到另一塊板時，保留的 console 已關閉，直接開放輸入，之後新接的 console 照常可用。
 - **人離開**：`RELEASED` 期間人離開 minicom，照一般回收規則處理；全部離開後再 attach，行為與今天相同（新建 primary console）。`clear`、`recover`、拔除、停止 daemon、`FLASHING` 的 console 處理不變；`RELEASED` 期間再下 `session clear`、拔插時保留的 console 照該操作原本的規則不動，停止 daemon 時隨行程關閉。
 - **daemon 重啟**：PTY 必然換號、無法保留。`serialwrap-minicom` 發現自己開的 vtty 消失時，結束自己啟動的 minicom、印出原因，session 可用時自動接上新的 vtty 並印出新路徑；`SERIALWRAP_MINICOM_RECONNECT_TIMEOUT_S`（預設 60 秒）內等不到就以非 0 結束並說明。正常退出 minicom 或 Ctrl-C 時不重接，別人的 minicom 不受影響。直接 `minicom -D <vtty>` 開的不在此列，需自行以 `serialwrap session list` 查新的 vtty。
 - Python 0.4.x 不變：release 照舊關閉所有 console，attach 建新的 primary console。
@@ -839,12 +840,13 @@ ConsoleHub 依既有 holder 判定，未知或仍在 grace 內視同有人。有
 | 12 | 保留期間 actor 要處理任何其他事件（RPC、命令、停止、console 連線、timer 或週期檢查到期） | 先發布並處理保留的內容，再處理該事件 |
 | 13 | 保留期間有新的 console 連上，或 hub 要取 RX 界線 | 先發布保留的內容再取界線，歸屬與逐段發布相同 |
 | 14 | 保留期間 reader 停止、EOF、讀取出錯，或停止前排空 | 先發布保留的內容，再處理該結果 |
-| 15 | data lane 已滿 | 內容已寫入 WAL；由 reader 等到有空位後依序交付，不丟棄 |
+| 15 | data lane 已滿 | 內容已寫入 WAL；由 reader 等到有空位後依序交付，不丟棄。等待期間 actor 要處理其他事件時直接接手（同第 12 列），狀態查詢看得到這段內容 |
 | 16 | 保留期間有其他寫入 WAL 的動作（別的 COM、TX、META、`wal reset`、延後輪替、關閉） | 先寫出保留內容的 WAL 列，再做該動作；不提早喚醒 actor。延後輪替由定時檢查執行時，保留的 RX 寫進新檔，不另寫 `WAL_ROTATED_AFTER_DEFERRAL`，與 RX 稍晚到達的結果相同 |
 
 第 12～14 列由需要資料的執行緒自己在同一把鎖內取走並發布，不必喚醒 reader 再等它回覆，因此沒有漏喚醒的問題。
 
-- **判定時間**：開機靜默、RX 靜默與閒置期限以每一段實際到達的時間為準，不是發布或處理的時間。
+- **先後**：console 的輸入、斷線與 RX 走同一條 data lane，一律照進入的順序處理，不因合併而改變。已合併發布的 RX 若排在 console 事件之後，先處理前面的 console 事件，再處理 RX，最後才是第 12 列的其他事件。輪到處理的事件是 console 連上時例外：先登記再處理 lane 的內容，與沒有合併時相同，接連連上的 console 都先登記，才輪到它們的輸入。
+- **判定時間**：開機靜默、RX 靜默與閒置期限以每一段實際到達的時間為準，不是發布或處理的時間；`last_rx_at` 與 `last_rx_age_s` 都是最後一段到達的時間。
 - **讀取邊界**：合併只減少寫檔與喚醒。UTF-8 解碼、控制字元清理與開機判定仍以每次讀取為單位依序處理（跨段的退格、ANSI 序列與多位元組字元），結果與逐段發布相同；第 4 列的預判使用同一套逐段結果。
 - **WAL**：內容、欄位與檔案檢查規則不變，只有一筆的長度可能變大。保留的內容在到達當下就排進 WAL 的先後，任何較晚的寫入都排在它之後（第 16 列），所以 `seq` 的先後與逐段寫入相同，不同 COM 之間也一樣。兩個 COM 交錯輸出時，WAL 會退回接近逐段寫入，actor 與 console 端的處理仍然合併。`mono_ts_ns` 與 `wall_ts` 仍是寫入 WAL 的時間，合併的一筆最多比其中第一段的到達時間晚一個窗口。直接讀 WAL 檔或以 `log.tail_*`、`wal.range` 查詢的一方，最多晚一個窗口看到這些內容。
 - **行程被強制終止**（`SIGKILL`、主機當機）：相較逐段寫入，最多多遺失一個窗口內已讀取而尚未寫入的內容：時間上不超過 20 ms（窗口 16 ms，加上 `poll` 以毫秒進位），長度上不超過 1,024 bytes 再加正在處理的一段。正常停止、release 與更新交接都會先發布，沒有這項損失。

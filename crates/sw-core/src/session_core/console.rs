@@ -2110,17 +2110,19 @@ impl SessionCore {
         if self.tick_close_hold.is_some() {
             return self.selector_error("SESSION_INTERACTIVE_BUSY");
         }
-        let endpoint = self.human.console_endpoint.clone();
+        // listener 沒開成（指定的 port 與隨機 port 都綁不到）：沒有可連的端點，不得回成功；重新開埠時再試。
+        let Some(endpoint) = self.human.console_endpoint.clone() else {
+            return self.selector_error("SESSION_NOT_READY");
+        };
         if self.human.vtty_cache.is_none() {
-            self.human.vtty_cache = endpoint.clone();
+            self.human.vtty_cache = Some(endpoint.clone());
         }
-        let ep = |v: &Option<String>| v.clone().map(PyValue::from).unwrap_or(PyValue::Null);
         let mut payload = pydict! {
             "ok" => true,
             "client_id" => PyValue::Null,
             "label" => label.map(PyValue::from).unwrap_or(PyValue::Null),
-            "vtty" => ep(&endpoint),
-            "endpoint" => ep(&endpoint),
+            "vtty" => endpoint.clone(),
+            "endpoint" => endpoint,
             "transport" => "tcp",
             "protocol" => "telnet",
         };
@@ -2506,6 +2508,8 @@ impl SessionCore {
         self.human.primary_client_id = None;
         self.retained_human = None;
         self.human.vtty_cache = None;
+        // 保留的 console 都沒了，閘門沒有要保護的對象；換板時舊 hub 也不會再送回屏障。
+        self.released_input_gate = ReleasedInputGate::Off;
     }
 
     /// 06 命令出列時的前景 hook（D-10：只有 `SubmitOrigin::HumanConsole` 不 suspend）。

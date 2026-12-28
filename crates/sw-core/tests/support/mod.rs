@@ -1627,15 +1627,14 @@ impl EffectExecutor for RigExec {
                     hub.close_all_except(&keep);
                 }
             }
-            Effect::ConsoleInputBarrier { token } => match self.hub.as_ref() {
-                Some(hub) => hub.input_barrier(token),
-                None => {
+            Effect::ConsoleInputBarrier { token } => {
+                if !self.hub.as_ref().is_some_and(|hub| hub.input_barrier(token)) {
                     let _ = self.data.try_send(DataEvent::ConsoleInputBarrier {
                         token,
                         dropped: Vec::new(),
                     });
                 }
-            },
+            }
             Effect::ConsoleAdopt {
                 token,
                 client_id,

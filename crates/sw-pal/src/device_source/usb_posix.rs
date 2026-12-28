@@ -172,7 +172,7 @@ impl SysfsUsbTopology {
                 ports.push(format!("/dev/{}", entry.file_name().to_string_lossy()));
             }
         }
-        ports.sort();
+        crate::ordered::stable_sort(&mut ports);
         ports.dedup();
         if !ports.iter().any(|p| p == real_path) { return Err(unavailable()); }
         let auth = device.join("authorized");

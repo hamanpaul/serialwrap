@@ -386,7 +386,7 @@ impl Entry {
         let released = released.filter(|row| status.state.as_str() == "RELEASED"
             && row.by_id_str().is_some_and(|name| same_scanned_device(devices, name, &self.profile.device_by_id)));
         let (released_by, released_at, released_reason) = released
-            .map(release_public_fields).unwrap_or((None, None, PyValue::Null));
+            .map(ReleasedRow::public_fields).unwrap_or((None, None, PyValue::Null));
         pydict! {
             "session_id" => self.sid.clone(),
             "profile" => self.profile.template.profile_name.clone(),
@@ -1273,6 +1273,9 @@ struct Shared {
     /// 只供測試：第一個登記快照之後的單次交握。
     #[cfg(feature = "test-fakes")]
     list_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// 只供測試：`session.clear` 取得第一份快照之後、查 RELEASED 保護之前的單次交握。
+    #[cfg(feature = "test-fakes")]
+    clear_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// 只供測試（test-fakes）：覆寫傳檔 RPC 等待期限，驗證 actor timeout 後仍由操作持有 admission。
     #[cfg(feature = "test-fakes")]
     file_transfer_timeout_override: Mutex<Option<Duration>>,
@@ -1801,16 +1804,6 @@ fn str_of(d: &PyDict, key: &str) -> Option<String> {
 
 fn is_ok(d: &PyDict) -> bool {
     d.get("ok") == Some(&PyValue::Bool(true))
-}
-
-/// 已載入 release 紀錄的公開轉換；正常 actor 與 stale 列共用，保留既有非字串文字化行為。
-fn release_public_fields(row: &ReleasedRow) -> (Option<String>, Option<String>, PyValue) {
-    let text = |value: &PyValue| match value {
-        PyValue::Str(s) => Some(s.clone()),
-        PyValue::Null => None,
-        other => Some(format!("{other:?}")),
-    };
-    (text(&row.released_by), text(&row.released_at), row.reason.clone())
 }
 
 impl Shared {
@@ -2973,14 +2966,19 @@ impl Shared {
             .request(SessionRequest::GetState, self.query_timeout())
             .ok()?;
         let mut s = session_of(&r)?;
-        // alias 以 manager 鏡像為準（`alias.set` 只改 manager 側 profile；重啟後由 YAML／template 重算）。
+        self.annotate_public(sid, &mut s);
+        Some(s)
+    }
+
+    /// 補上只有 manager 知道的公開欄位。alias 以 manager 鏡像為準（`alias.set` 只改 manager 側 profile；重啟後由
+    /// YAML／template 重算）。
+    fn annotate_public(&self, sid: &str, s: &mut PyDict) {
         let entry = lock(&self.inner).sessions.get(sid).map(|e| (e.profile.alias.clone(), e.io.clone()));
         if let Some((alias, io)) = entry {
             s.insert("alias", PyValue::from(alias));
-            annotate_console_port(&mut s, lock(&io.console_binding).clone());
-            self.annotate_serial_console(&io, &mut s);
+            annotate_console_port(s, lock(&io.console_binding).clone());
+            self.annotate_serial_console(&io, s);
         }
-        Some(s)
     }
 
     /// 同 [`Self::session_public_scanned`]，查詢失敗回錯誤（交接專用）。呼叫端已先送過本次請求的 `ConsoleScan`（Q6）。
@@ -2991,12 +2989,7 @@ impl Shared {
         let r = actor.request(SessionRequest::GetState, self.query_timeout())?;
         let mut s = session_of(&r)
             .ok_or_else(|| PyErr::value_error(format!("session state unavailable: {sid}")))?;
-        let entry = lock(&self.inner).sessions.get(sid).map(|e| (e.profile.alias.clone(), e.io.clone()));
-        if let Some((alias, io)) = entry {
-            s.insert("alias", PyValue::from(alias));
-            annotate_console_port(&mut s, lock(&io.console_binding).clone());
-            self.annotate_serial_console(&io, &mut s);
-        }
+        self.annotate_public(sid, &mut s);
         Ok(s)
     }
 
@@ -3084,8 +3077,7 @@ impl Shared {
             core.init_session_id(sid.clone());
         }
         if let Some(row) = released {
-            let (by, at, reason) = release_public_fields(row);
-            core.init_released(by, at, reason);
+            core.init_released_row(row.clone());
         }
         if released_placeholder {
             // S2-PAR-wp510r R5：佔位的 `device.attach` 由佔位 actor 走 W1（設計 §3.1.4 W1）。
@@ -3204,6 +3196,10 @@ impl Shared {
             hub,
             hub_input_epoch: input_epoch_pub,
             hub_generation: 0,
+            hub_waiting: None,
+            unanswered_barrier: None,
+            #[cfg(feature = "test-fakes")]
+            fail_barrier_thread: false,
             bind_console_watches: Vec::new(),
             pumps: HashMap::new(),
             open_jobs: JobQueue::new("open", &self.clock, self.background_jobs.clone()),
@@ -4110,12 +4106,13 @@ impl Shared {
 
     /// 手動接上（`device.attach`、`session.attach`、`session.recover`）送進 actor 之前（BC-34）：
     /// - H6：DETACHED 的 target 仍沿用舊同板 override → 先改用宣告值。
-    /// - H1：裝置在等待名稱穩定時，actor 還沒收到裝置在線的通知；`notify` 者先送 `DevicePresent`（與請求同一條 control
-    ///   lane、先進先出），由請求自行開埠，回應不受開埠快慢影響。`device.attach` 自帶裝置快照，不送。等待由開埠的登記點
-    ///   結束（`register_plain_open`）。
-    /// - 0.5.3 收斂（Q4）：綁定的裝置有未消費的預開 handle（OD-63 parked，改綁落盤失敗後留下）時同樣先送：actor 改綁後不
-    ///   知道裝置在線，請求會以 DEVICE_NOT_FOUND 被拒，parked handle 就沒有人接手（Python `attach_session` 直接查
-    ///   `_devices`）。
+    /// - 裝置表有這個綁定的裝置（在線）時，`notify` 者先送 `DevicePresent`（與請求同一條 control lane、先進先出），由請求
+    ///   自行開埠，回應不受開埠快慢影響：是否在線以裝置表為準（Python `attach_session`／`recover_session` 直接查
+    ///   `_devices`，`origin/main:sw_core/session_manager.py:3933`）。actor 記的是上一次通知，兩種情況會落後而以
+    ///   DEVICE_NOT_FOUND 拒絕在線的裝置：改綁落盤失敗之後（bind 回例外，不送 `DeviceOnline`；含留下未消費預開 handle 的
+    ///   OD-63 parked），與等待名稱穩定期間（H1）。等待由開埠的登記點結束（`register_plain_open`）。`device.attach` 自帶
+    ///   裝置快照，不送。仍受 RELEASED 保護的裝置（含紀錄屬於別的 session）不送，否則會不經 `device.attach` 就打開它。
+    /// - 改綁到在線裝置的別名而落盤失敗時，裝置表還是舊名稱 → 先改用綁定的名稱（`name_device_as_bound`）。
     fn before_manual_attach(&self, sid: &str, notify: bool) {
         let legacy = {
             let inner = lock(&self.inner);
@@ -4125,9 +4122,11 @@ impl Shared {
                         && self.declared_alias_locked(&inner, e).is_some()
                 })
         };
-        let switched = legacy
-            && self.session_state(sid).as_deref() == Some("DETACHED")
-            && self.switch_to_declared(sid).is_some();
+        if legacy && self.session_state(sid).as_deref() == Some("DETACHED") {
+            let _ = self.switch_to_declared(sid);
+        }
+        let released = self.released_by_ids();
+        self.name_device_as_bound(sid, &released);
         if !notify {
             return;
         }
@@ -4135,18 +4134,47 @@ impl Shared {
             let inner = lock(&self.inner);
             inner.sessions.get(sid).and_then(|e| {
                 let by_id = &e.profile.device_by_id;
-                let parked = inner
-                    .inflight
-                    .get(by_id)
-                    .is_some_and(|op| op.parked.load(Ordering::SeqCst));
-                (switched || parked || inner.settling.values().any(|s| s.key == *by_id))
-                    .then(|| inner.device_path(by_id))
-                    .flatten()
+                inner
+                    .device_path(by_id)
+                    .filter(|_| !released.contains(by_id))
                     .map(|real| (by_id.clone(), real.to_string()))
             })
         };
         if let Some((by_id, real_path)) = present {
             self.send_control(sid, ControlEvent::DevicePresent { by_id, real_path });
+        }
+    }
+
+    /// 綁定的名稱不在裝置表、卻是表中某個裝置的其他路徑時，把該項改用綁定的名稱（改綁成功時由 `rename_for_bound_alias`
+    /// 處理；改綁落盤失敗時不自動接回，留到手動接上才改名）。下一次掃描依同一個綁定命名，結果相同。由另一個 session 持有、
+    /// 仍受 RELEASED 保護或關閉未確認的裝置不改名，否則會繞過以 by_id 登記的保護（同 `switch_to_declared`）。
+    fn name_device_as_bound(&self, sid: &str, released: &HashSet<String>) {
+        let mut inner = lock(&self.inner);
+        let Some(bound) = inner.sessions.get(sid).map(|e| e.profile.device_by_id.clone()) else {
+            return;
+        };
+        if inner.stopping || bound.is_empty() || inner.devices.contains_key(&bound) {
+            return;
+        }
+        let Some(key) = inner
+            .devices
+            .iter()
+            .find(|(_, info)| device_names(info).contains(&bound.as_str()))
+            .map(|(key, _)| key.clone())
+        else {
+            return;
+        };
+        if released.contains(&key)
+            || inner.session_by_id(&key).is_some()
+            || inner.inflight.contains_key(&key)
+            || self.unconfirmed_closes.contains(&key)
+            || inner.custody.is_open_blocked(&key)
+        {
+            return;
+        }
+        inner.end_name_wait(&key);
+        if let Some(info) = inner.devices.remove(&key) {
+            inner.devices.insert(bound, info);
         }
     }
 
@@ -4912,6 +4940,13 @@ impl Shared {
         }
     }
 
+    /// issue 414：分享退避沿用該次開埠的帳本取消，release 不必等整個 daemon 停止。
+    fn open_cancelled(&self, by_id: &str, token: Option<u64>) -> bool {
+        let inner = lock(&self.inner);
+        inner.stopping || token.is_some_and(|token| inner.custody.get_custody(by_id)
+            .is_none_or(|rec| rec.token != token || rec.cancel.is_some()))
+    }
+
     /// 開埠 gate（R1-F2）：持 manager 鎖檢查 stopping／取消／裝置路徑，通過後才 `open_exclusive`
     /// （PROBE 以 `UartProfile` 預設值開啟）。`None`＝gate 拒絕（未呼叫 open）。
     fn gated_open(
@@ -4923,9 +4958,10 @@ impl Shared {
         if !self.still_valid(by_id, real, op) {
             return None;
         }
-        Some(self.serial.open_exclusive(
+        Some(self.serial.open_exclusive_cancellable(
             &DevicePath(real.to_string()),
             &serial_config(&UartProfile::default()),
+            &|| !self.still_valid(by_id, real, op),
         ))
     }
 
@@ -5752,9 +5788,10 @@ impl Shared {
             self.abort_external_attach(sid, by_id, token, None);
             return;
         }
-        let opened = self.serial.open_exclusive(
+        let opened = self.serial.open_exclusive_cancellable(
             &DevicePath(real.clone()),
             &serial_config(&UartProfile::default()),
+            &|| !self.external_still_valid(by_id, &real, op, token),
         );
         let handle = match opened {
             Ok(h) => h,
@@ -6689,6 +6726,13 @@ struct ManagerExec {
     /// hub 建立失敗時仍保留 actor 的輸入屏障與登記世代，供下次 attach 重建。
     hub_input_epoch: Arc<AtomicU64>,
     hub_generation: u64,
+    /// ConsoleHub 建立失敗、等待重建時，reader 手上空入口的狀態；重建的 hub 由此接手。只在 `hub` 為 `None` 時有值，換綁到
+    /// 另一塊板時清掉，舊板的 RX 不會送進新板的 hub。
+    hub_waiting: Option<Arc<crate::human_console::hub::HubStatus>>,
+    /// data lane 滿而且等空位的執行緒建不起來時，還沒送出的輸入屏障；每筆事件處理完再試一次（[`Self::answer_input_barrier`]）。
+    unanswered_barrier: Option<u64>,
+    #[cfg(feature = "test-fakes")]
+    fail_barrier_thread: bool,
     bind_console_watches: Vec<ConsoleBindWatch>,
     /// P6 Task 6（07 D-15(5)）：每個 epoch 一條 human TX pump。
     pumps: HashMap<u64, crate::human_console::human_tx::HumanTxPump>,
@@ -6787,8 +6831,10 @@ struct OpenCtx {
     fence: Arc<Fence>,
     data: crate::mailbox::DataSender,
     com: String,
-    /// P6 Task 9：該 session 的 ConsoleHub（reader tap、哨兵／TCP listener 交給 hub）。
+    /// P6 Task 9：該 session 的 ConsoleHub（哨兵／TCP listener 交給 hub）。
     hub: Option<Arc<crate::human_console::hub::HubHandle>>,
+    /// reader 送 RX 給 ConsoleHub 的入口；hub 建立失敗時為待接手的空入口（[`ManagerExec::reader_tap`]）。
+    hub_tap: Option<crate::human_console::hub::HubTap>,
     /// actor 的不可變身分（開埠登記、認領與停止均以此比對）。
     actor_id: crate::custody::ActorId,
 }
@@ -7267,7 +7313,7 @@ impl OpenCtx {
                 return no_handle(OpenFailure::Held(report));
             }
         }
-        let handle = match self.shared.serial.open_exclusive(&dev, &cfg) {
+        let handle = match self.shared.serial.open_exclusive_cancellable(&dev, &cfg, &|| self.shared.open_cancelled(&by_id, Some(token))) {
             Ok(handle) => handle,
             Err(error) => return no_handle(open_failure(error)),
         };
@@ -7431,7 +7477,7 @@ impl OpenCtx {
                         return Err(OpenFailure::Held(report));
                     }
                 }
-                match self.shared.serial.open_exclusive(&dev, &cfg) {
+                match self.shared.serial.open_exclusive_cancellable(&dev, &cfg, &|| self.shared.open_cancelled(&by_id, custody_token)) {
                     Ok(handle) => handle,
                     Err(error) => {
                         if fresh_open {
@@ -7562,7 +7608,7 @@ impl OpenCtx {
                 // console_count／vtty 由 core 的 human.consoles 計算）。
                 sentinel: None,
                 sentinel_keepalive: None,
-                hub: self.hub.as_ref().map(|h| h.tap()),
+                hub: self.hub_tap.as_ref().map(crate::human_console::hub::HubTap::share),
                 data: self.data.clone(),
                 control: control.clone(),
                 clock: self.shared.clock.clone(),
@@ -7889,18 +7935,79 @@ enum OpenJobKind {
 }
 
 impl ManagerExec {
+    /// 沒有可用的 ConsoleHub（先前建立失敗，或執行緒已結束）時建立一個；建不起來就維持沒有，下次開埠或 `console-attach`
+    /// 再試。目前的 bridge 不重開：它的 reader 仍拿著舊入口，RX 由新 hub 接手。
     fn ensure_console_hub(&mut self, tx: &ControlSender) {
-        if self.hub.is_some() { return; }
-        self.hub = crate::human_console::hub::spawn_hub_with_generation(
+        let waiting = match self.hub.take() {
+            Some(hub) if !hub.has_ended() => {
+                self.hub = Some(hub);
+                return;
+            }
+            Some(ended) => {
+                self.hub_generation = ended.close_generation();
+                // listener 隨舊 hub 關閉，舊端點不得沿用。
+                *lock(&self.io.console_binding) = None;
+                Some(ended.status.clone())
+            }
+            None => self.hub_waiting.take(),
+        };
+        match crate::human_console::hub::spawn_hub_with_generation(
             self.com(), self.shared.console.clone(), tx.clone(), self.data.clone(),
             self.shared.clock.clone(), self.hub_input_epoch.clone(), self.hub_generation,
-        ).map(Arc::new).map_err(|error| {
-            // 未提供 console 的 PAL 以 Unsupported 表示能力缺席，沿用初建時的靜默行為。
-            if error.kind != PalErrorKind::Unsupported {
-                self.shared.warn(format!("console hub 建立失敗：{error:?}；下次 attach 重試"));
+        ) {
+            Ok(hub) => {
+                if let Some(waiting) = waiting { waiting.succeed(hub.tap()); }
+                self.hub = Some(Arc::new(hub));
             }
-        }).ok();
+            // 未提供 console 的 PAL 以 Unsupported 表示能力缺席，沿用初建時的靜默行為。
+            Err(error) if error.kind == PalErrorKind::Unsupported => {}
+            Err(error) => {
+                self.shared.warn(format!("console hub 建立失敗：{error:?}；下次 attach 重試"));
+                self.hub_waiting = Some(waiting.unwrap_or_default());
+            }
+        }
         *lock(&self.io.hub) = self.hub.clone();
+    }
+
+    /// 代替 hub 送回輸入屏障。data lane 滿時由另一條執行緒等空位：本執行緒就是 data lane 的消費者，不能在這裡等；
+    /// 不送則 console 的輸入會一直被丟棄。執行緒也建不起來時留下 token，由 [`Self::retry_input_barrier`] 再送：lane 是滿的，
+    /// 本執行緒必定還會處理下一筆事件。
+    fn answer_input_barrier(&mut self, token: u64) {
+        self.unanswered_barrier = None;
+        let answer = DataEvent::ConsoleInputBarrier { token, dropped: Vec::new() };
+        let Err(crossbeam_channel::TrySendError::Full(answer)) = self.data.try_send(answer) else { return };
+        let data = self.data.clone();
+        let spawn = || {
+            #[cfg(feature = "test-fakes")]
+            if self.fail_barrier_thread {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            std::thread::Builder::new()
+                .name(format!("serialwrap-barrier-{}", self.com()))
+                .spawn(move || { let _ = data.send(answer); })
+        };
+        if let Err(error) = spawn() {
+            self.unanswered_barrier = Some(token);
+            self.shared.warn(format!("console 輸入屏障的執行緒建立失敗（com={}）：{error}；有空位時再送", self.com()));
+        }
+    }
+
+    /// 補送 [`Self::answer_input_barrier`] 沒送出的屏障；還是滿的就等下一筆事件。
+    fn retry_input_barrier(&mut self) {
+        let Some(token) = self.unanswered_barrier else { return };
+        let answer = DataEvent::ConsoleInputBarrier { token, dropped: Vec::new() };
+        if !matches!(self.data.try_send(answer), Err(crossbeam_channel::TrySendError::Full(_))) {
+            self.unanswered_barrier = None;
+        }
+    }
+
+    /// 新 bridge 的 reader 要用的 ConsoleHub 入口。
+    fn reader_tap(&self) -> Option<crate::human_console::hub::HubTap> {
+        use crate::human_console::hub::HubTap;
+        match (&self.hub, &self.hub_waiting) {
+            (Some(hub), _) => Some(hub.tap()),
+            (None, waiting) => waiting.clone().map(HubTap::vacant),
+        }
     }
 
     /// 把開埠工作交給本 session 的開埠工作者；結果以 `BridgeOpened` 回送（actor 已結束時交回收者排空）。
@@ -7914,6 +8021,7 @@ impl ManagerExec {
             data: self.data.clone(),
             com: self.com(),
             hub: self.hub.clone(),
+            hub_tap: self.reader_tap(),
             actor_id: self.actor_id,
         };
         let control = tx.clone();
@@ -8036,6 +8144,7 @@ impl ManagerExec {
             data: self.data.clone(),
             com: self.com(),
             hub: self.hub.clone(),
+            hub_tap: self.reader_tap(),
             actor_id: self.actor_id,
         };
         let control = tx.clone();
@@ -8428,9 +8537,13 @@ impl ManagerExec {
         client_lifetime: u64,
         label: String,
         response: Option<PyDict>,
+        tx: &ControlSender,
         feedback: &mut VecDeque<ControlEvent>,
     ) {
         let pending = lock(&self.io.pending_pty).remove(&token);
+        if pending.is_some() {
+            self.ensure_console_hub(tx);
+        }
         let adopted = match (self.hub.as_ref(), pending) {
             (Some(hub), Some(pending)) => {
                 let mut pending_state = lock(&pending.state);
@@ -8530,6 +8643,7 @@ impl EffectExecutor for ManagerExec {
     }
     fn finish_event(&mut self) {
         self.prepared_human_guards.clear();
+        self.retry_input_barrier();
     }
     /// `Effect::ClaimForStop` 在 actor 執行緒上、manager 鎖內處理本 session 的帳本紀錄，結果以立即回饋
     /// `CustodyClaimed` 先於下一個 mailbox 事件交回 actor（設計 §3.1.2 C4、C5）；交出的 handle 交關閉工作者。
@@ -8568,6 +8682,7 @@ impl EffectExecutor for ManagerExec {
                 client_lifetime,
                 label,
                 response,
+                tx,
                 feedback,
             ),
             Effect::PrepareHandoffWorker => self.prepare_handoff_worker(feedback),
@@ -8743,6 +8858,7 @@ impl EffectExecutor for ManagerExec {
                     } else {
                         // 沒有舊 hub（先前建立失敗）時 actor 照樣前進一代；不跟著前進，之後重建的 hub 送出的連線都會被當成過期。
                         self.hub_generation += 1;
+                        self.hub_waiting = None;
                     }
                     self.ensure_console_hub(tx);
                     *lock(&self.io.console_binding) = None;
@@ -9027,26 +9143,21 @@ impl EffectExecutor for ManagerExec {
             Effect::ConsoleStopSerial => {
                 if let Some(hub) = self.hub.as_ref() { hub.stop_serial(); }
             }
-            Effect::ConsoleCloseAll => {
-                if let Some(hub) = self.hub.as_ref() {
-                    hub.close_all();
-                }
-            }
-            Effect::ConsoleCloseAllExcept { keep } => {
-                if let Some(hub) = self.hub.as_ref() {
-                    hub.close_all_except(&keep);
-                }
-            }
-            Effect::ConsoleInputBarrier { token } => match self.hub.as_ref() {
-                Some(hub) => hub.input_barrier(token),
-                // 沒有 hub 就沒有 console 輸入在途：直接在 data lane 尾端送回屏障。
-                None => {
-                    let _ = self.data.try_send(DataEvent::ConsoleInputBarrier {
-                        token,
-                        dropped: Vec::new(),
-                    });
-                }
+            // 沒有 hub 時 actor 照樣前進一代，重建的 hub 必須跟上（同 `PublishBinding`）。
+            Effect::ConsoleCloseAll => match self.hub.as_ref() {
+                Some(hub) => hub.close_all(),
+                None => self.hub_generation += 1,
             },
+            Effect::ConsoleCloseAllExcept { keep } => match self.hub.as_ref() {
+                Some(hub) => hub.close_all_except(&keep),
+                None => self.hub_generation += 1,
+            },
+            Effect::ConsoleInputBarrier { token } => {
+                // 沒有 hub 或它已離開，就沒有未讀的 console 輸入：直接在 data lane 尾端送回屏障。
+                if !self.hub.as_ref().is_some_and(|hub| hub.input_barrier(token)) {
+                    self.answer_input_barrier(token);
+                }
+            }
             Effect::ConsoleAdopt {
                 ..
             } => unreachable!("ConsoleAdopt 必須經 execute_with_feedback 處理"),
@@ -9463,6 +9574,8 @@ impl SessionManager {
             list_wait_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             list_snapshot_hook: Mutex::new(None),
+            #[cfg(feature = "test-fakes")]
+            clear_snapshot_hook: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
             file_transfer_timeout_override: Mutex::new(None),
             #[cfg(feature = "test-fakes")]
@@ -9946,20 +10059,57 @@ impl SessionManager {
         let Some(public) = self.shared.session_public(sid) else {
             return self.shared.request(sid, SessionRequest::Clear, timeout);
         };
+        #[cfg(feature = "test-fakes")]
+        {
+            let hook = lock(&self.shared.clear_snapshot_hook).take();
+            if let Some(hook) = hook { hook(); }
+        }
         let by_id = str_of(&public, "device_by_id").unwrap_or_default();
         if str_of(&public, "state").as_deref() == Some("FLASHING") || self.flash_critical_sid(sid) {
             // FLASHING 或 flash probe 臨界區不得 detach bridge（#69 r5；#83 RACE-2 final）；Python 鍵序 ok／error_code／selector／session。
             return Ok(flashing_busy(public));
         }
-        if str_of(&public, "state").as_deref() == Some("RELEASED")
-            || self.shared.released_by_ids().contains(&by_id)
-        {
-            return Ok(pydict! { "ok" => true, "released" => true, "session" => public });
+        let released_reply = |public: PyDict| pydict! { "ok" => true, "released" => true, "session" => public };
+        if str_of(&public, "state").as_deref() == Some("RELEASED") {
+            return Ok(released_reply(public));
+        }
+        // 快照之後 release 可能剛完成：`released:true` 與附帶的 session 必須是同一時點的事實（Python `clear_session` 在同一把
+        // 鎖內判定並取快照，`origin/main:sw_core/session_manager.py:3045`），不得沿用查詢之前的快照。
+        let own_row = lock(&self.shared.model).materialized_release(sid).is_some();
+        let mut foreign_row = false;
+        if !own_row && self.shared.released_by_ids().contains(&by_id) {
+            // 保護來自別的 session 的紀錄：本 session 沒有持有裝置才照舊回 released。已用 `device.attach` 接上者照一般 clear。
+            match self.shared.session_public(sid) {
+                Some(public) if public.get("attached_real_path").is_none_or(|path| *path == PyValue::Null) => {
+                    return Ok(released_reply(public));
+                }
+                _ => foreign_row = true,
+            }
         }
         if lock(&self.shared.inner).stopping {
-            return Err(stopping_error());
+            // RELEASED 判定先於 stopping 例外；停止中不把 clear 交給 actor。
+            return match self.shared.session_public(sid) {
+                Some(public) if own_row && str_of(&public, "state").as_deref() == Some("RELEASED") => {
+                    Ok(released_reply(public))
+                }
+                _ => Err(stopping_error()),
+            };
         }
-        let result = self.shared.request(sid, SessionRequest::Clear, timeout)?;
+        // 自己的紀錄由 actor 判定：仍為 RELEASED 即只回覆當下欄位，已由 `device.attach` 接回則照一般 clear。
+        let mut result = self.shared.request(sid, SessionRequest::Clear, timeout)?;
+        if result.get("released") == Some(&PyValue::Bool(true)) {
+            if let Some(PyValue::Dict(session)) = result.0.get_mut("session") {
+                self.shared.annotate_public(sid, session);
+            }
+            return Ok(result);
+        }
+        if foreign_row && is_ok(&result) {
+            // 自動再解析會被別的紀錄擋下；`device.attach` 已明示接上這塊板，clear 之後照同一路徑接回。
+            let real_path = lock(&self.shared.inner).device_path(&by_id).map(str::to_string);
+            if let Some(real_path) = real_path {
+                self.shared.send_control(sid, ControlEvent::DeviceAttached { by_id: by_id.clone(), real_path });
+            }
+        }
         let settled = session_of(&result);
         let detached =
             settled.as_ref().and_then(|s| str_of(s, "state")).as_deref() == Some("DETACHED");
@@ -11383,7 +11533,17 @@ impl SessionManager {
             }
             lock(&io.pending_pty).remove(&t);
         }
-        Ok(with_raw_selector(result?, selector))
+        let response = result?;
+        // session 可用，但 console 沒有人讀寫：PTY 沒有交給 ConsoleHub，或 TCP 沒有 ConsoleHub 可監聽。不得回成功；
+        // ConsoleHub 於下次 console-attach（PTY）或下次開埠（TCP）重建，呼叫端可以重試。
+        let unusable = match &pending_pty {
+            Some(pending) => matches!(lock(&pending.state).outcome, PendingPtyOutcome::Failed),
+            None => lock(&io.hub).as_ref().is_none_or(|hub| hub.has_ended()),
+        };
+        if unusable && response.get("ok") == Some(&PyValue::Bool(true)) {
+            return Ok(console_not_ready(selector));
+        }
+        Ok(with_raw_selector(response, selector))
     }
 
     /// `detach_console`／`list_consoles`：查無 session 一律 `SESSION_NOT_READY{selector}`（Python `get_session` 為 None）。
@@ -13022,6 +13182,12 @@ impl SessionManager {
     #[cfg(feature = "test-fakes")]
     pub fn set_list_snapshot_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
         *lock(&self.shared.list_snapshot_hook) = Some(hook);
+    }
+
+    /// 只供測試：`session.clear` 取得第一份快照之後執行一次操作（固定「查詢途中 release 完成」的順序）。
+    #[cfg(feature = "test-fakes")]
+    pub fn set_clear_snapshot_hook_for_test(&self, hook: Box<dyn FnOnce() + Send>) {
+        *lock(&self.shared.clear_snapshot_hook) = Some(hook);
     }
 
     /// 只供測試：經正式重物化流程改變 SID，保留同一個 actor 與 SessionIo。

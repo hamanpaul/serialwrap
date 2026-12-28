@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.rust.bench_v053 import cli, isolation, rig, runner, schedule
+from scripts.rust.bench_v053 import cli, isolation, rig, runner, scenarios, schedule
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -267,6 +267,45 @@ def test_runner_runs_a_scenario_with_stub_daemon_and_cleans_up(tmp_path, spy_san
     assert res.procs and res.procs > 0 and res.load
     assert run.leftovers == []
     assert spy_sandboxes and all(not os.path.exists(p) for p in spy_sandboxes)
+
+
+def test_startup_flushes_sandbox_writes_before_every_timed_spawn(tmp_path, monkeypatch, bench_root):
+    """每輪剛建沙箱、刪上一輪的寫回，不得算進 daemon 第一個 fsync（實例鎖）的時間；兩側都要做。
+
+    量測端在計時前建立的檔案（含 `daemon.err`）都要在落盤之前就存在，否則它的目錄更新仍由 daemon 代為等待。
+    """
+    events: list[str] = []
+
+    def spy(owner, name, label):
+        real = getattr(owner, name)
+        monkeypatch.setattr(owner, name, lambda *a, **kw: (events.append(label), real(*a, **kw))[1])
+
+    spy(rig, "write_profile", "profile")
+    spy(rig.subprocess, "Popen", "spawn")
+    flushed: list[set[str]] = []
+
+    def sync():
+        events.append("sync")
+        rep = bench_root / f"rep{len(flushed)}"
+        flushed.append({str(p.relative_to(rep)) for p in rep.rglob("*")})
+
+    monkeypatch.setattr(os, "sync", sync)
+    popen = rig.subprocess.Popen  # 已包過 spy
+
+    def spawn(argv, **kw):
+        rep = Path(kw["cwd"])
+        assert {str(p.relative_to(rep)) for p in rep.rglob("*")} == flushed[-1], "落盤之後量測端又建立了檔案"
+        return popen(argv, **kw)
+
+    monkeypatch.setattr(rig.subprocess, "Popen", spawn)
+    ctx = scenarios.Ctx(scenario="startup_s1", side="base", bin_dir=_make_bin(tmp_path), root=bench_root,
+                        env=isolation.make_sandbox(bench_root), params=dict(_params(), startup_reps=3))
+    try:
+        assert scenarios.startup(ctx)[STARTUP_ID] > 0
+    finally:
+        assert ctx.cleanup.run() == []
+    assert events == ["profile", "sync", "spawn"] * 3
+    assert len(flushed) == 3 and all("daemon.err" in files for files in flushed)
 
 
 def test_runner_reports_unknown_scenario_as_error_not_exception(tmp_path, spy_sandboxes, bench_root):

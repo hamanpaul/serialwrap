@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/hamanpaul/serialwrap/contracts/cli_schema.json",
   "title": "serialwrap CLI contract",
-  "x-catalog-revision": 14,
+  "x-catalog-revision": 16,
   "x-serial-console": {"rust_only":true,"config_key":"windows.serial_console","lifetime":"有 bridge 時持有 console_port；peer 不在的零進展完成／逾時只丟顯示。真正 I/O 錯誤關閉後以 1、2、4、8、16、30 秒退避重開，成功歸零；主動移除、session 結束、daemon 停止取消重開並釋放。","diagnostics":"session.list、session.console_list 的 serial_console；com0com console 列附 transport=com0com、peer_port。未開成時保留 error 原因。","helper":"sw-com0com-helper install --pair CNCA0=COM22,CNCB0=COM23 [--physical-port COM3]；需管理員，FriendlyName 失敗只 WARNING；daemon 不寫登錄。"},
   "x-console-ports": {"rust_only": true,"config_key": "windows.console_ports","key": "裝置 by_id；Windows 為實體 COM 名","value": {"type": "integer","minimum": 1024,"maximum": 65535},"invalid_entries": "逐筆忽略並 WARNING；重複 port 的所有相關筆目與有效 RPC port 衝突的筆目均拒絕","bind": "127.0.0.1；未設定使用隨機 port；綁定失敗退回隨機 port 並只 WARNING 一次","lifetime": "session；同裝置 reattach、clear、換 template 保留；異板改綁先關舊 listener 與 clients，再依新裝置設定重建；session 移除或 daemon 停止釋放"},
   "x-console-ports-doctor": {"check": "console_ports", "failure": "逐筆設定錯誤，或設定的 port 沒綁到及其原因與實際端點；無 session 清單時無法確認", "session_list_fields": ["console_port_configured", "console_port_fallback", "console_port_error", "console_port_endpoint"]},
@@ -3380,7 +3380,13 @@
     "rust_only": true,
     "field": "stop_diagnostics",
     "type": "array",
-    "contexts": ["service stop failure", "service restart failure", "daemon stop routed to service", "daemon restart exit timeout", "doctor.single_daemon"],
+    "contexts": [
+      "service stop failure",
+      "service restart failure",
+      "daemon stop routed to service",
+      "daemon restart exit timeout",
+      "doctor.single_daemon"
+    ],
     "item_fields": {
       "pid": "integer|null",
       "status": "observed|stopped|unavailable",
@@ -3437,5 +3443,221 @@
       ],
       "condition": "僅 reconcile 收到 restart_daemon=true 時加入；systemd-system 未授權時為 pending_sudo，逾時／模式轉換為 null"
     }
+  },
+  "x-rust-private-daemon-share": {
+    "flags": {
+      "--share-device": "不可變的 COM<n> 限制（n=1..65535，禁止前導零）",
+      "--share-root": "supervisor 建立的私有絕對根目錄",
+      "--share-report-pipe": "本次子程序繼承的匿名 pipe handle；只接受 pipe",
+      "--share-generation": "supervisor 產生的 32 個 hex 字元世代"
+    },
+    "requires": "四個旗標一併指定；缺值、非法值或排除設定不完整時，初掃前 exit 2",
+    "isolation": "所有 SERIALWRAP_* 繼承值清除，目錄及設定只取 share-root 下的固定位置；--socket／--lock／--profile-dir 在此模式不可覆寫",
+    "compatibility": "無 --share-device 的一般 daemon 與 Python 0.4.x、cli_help golden 維持原行為",
+    "status": "W2 已實作；W5 由 serialwrap-share 的分享端啟動"
+  },
+  "x-rust-share-helper": {
+    "binary": "serialwrap-share",
+    "argv": [],
+    "control": "supervisor 私有 stdin/stdout NDJSON；EOF／錯誤先撤銷並關閉通道；不讀全域設定、不寫 state/WAL/log；完整主動交付碼不得進入 daemon request",
+    "failure_evidence": "未認證者一律 SHARE_INVITE_INVALID；W3 不宣告 daemon 退出；已授權的請求遇到 daemon 沒有回應時回 SESSION_RECOVERING（可重試，submit 尚未送出）；可證明未入列的拒絕回 SHARE_FORBIDDEN，結果不明才回 SHARE_OUTCOME_UNKNOWN",
+    "setup": {
+      "required": [
+        "endpoint",
+        "com",
+        "session_id",
+        "profile"
+      ],
+      "endpoint": "已綁定的 tcp://127.0.0.1:<port>，只連一次、永不 fallback",
+      "com": "COM1..COM65535 裸名且大小寫精確",
+      "profile": "是否由 supervisor 明確提供 profile；不得由 READY 推導"
+    },
+    "ready": [
+      "endpoint",
+      "fingerprint",
+      "share_id",
+      "probe"
+    ],
+    "publish": {
+      "input": [
+        "op=publish",
+        "host",
+        "expires_at"
+      ],
+      "precondition": "先從 provider 公開路徑驗過本代一次性 probe；只允許合法 quick hostname",
+      "output": [
+        "ok",
+        "code"
+      ]
+    },
+    "revoke": {
+      "input": [
+        "op=revoke"
+      ],
+      "output": [
+        "ok"
+      ],
+      "order": "先關閉 admission、清秘密，再對已認證連線傳送 SHARE_ENDED；最多等候 300 ms 後關閉舊 stream，再回覆"
+    },
+    "secret_transport": "只有主動交付的連線碼與 supervisor 私有 pipe 可含秘密；不得 argv／檔案／診斷輸出",
+    "errors": [
+      "SHARE_INVITE_INVALID",
+      "SHARE_FORBIDDEN",
+      "SHARE_DAEMON_DOWN",
+      "SHARE_OUTCOME_UNKNOWN",
+      "SHARE_ENDED",
+      "SESSION_RECOVERING"
+    ]
+  },
+  "x-rust-share-host": {
+    "binary": "serialwrap-share",
+    "argv": [
+      "share [COM<n>] [--profile NAME] [--baud N] [--json] [--keep-log FILE | --discard-log]",
+      "share stop [--keep-log FILE | --discard-log]",
+      "share status"
+    ],
+    "dispatch": "主 CLI 只看第一個參數是否為 share；Windows 上把含 share 的完整參數原樣轉交同目錄的 serialwrap-share.exe（安裝根 bin 沒有時，用同一安裝根同版本的 versions/<版本>/bin）並回傳其結束碼，不解析內容。其他平台或缺檔回 SHARE_UNSUPPORTED。serialwrap-share 無參數時仍是 x-rust-share-helper。",
+    "holder_lookup": {
+      "argv": [
+        "port-holders"
+      ],
+      "visibility": "supervisor 重新執行自己的執行檔時使用的私有參數，不是使用者命令",
+      "stdin": "一行 {\"com\":\"COM<n>\",\"ours\":[本次分享自己的 pid]}",
+      "stdout": "一行 [{\"pid\":<n>,\"name\":\"<執行檔名稱>\"}]；證明不了、無法查詢或要求不合法時為 []",
+      "proof": "以目前使用者的權限讀取 handle 資訊，只有持有的物件名稱與該 COM 的裝置物件完全相同，而且使用者 SID 與登入方式（是否為 Windows 服務）和執行分享的相同才列出；系統服務一律不列出，即使執行分享的也是同一個帳戶的服務；不提權、不注入、不終止對方",
+      "limits": "五秒內沒有回答就結束查詢行程並顯示持有者未知"
+    },
+    "order": [
+      "verify provider digest",
+      "isolated daemon READY or ATTACHED",
+      "local console and gateway",
+      "provider ready",
+      "probe through public entry",
+      "recheck daemon, provider and console",
+      "print invitation"
+    ],
+    "stop_order": [
+      "revoke invitation, resume and live peers",
+      "provider",
+      "local console",
+      "daemon",
+      "RX log disposition"
+    ],
+    "success": {
+      "required": [
+        "ok",
+        "com",
+        "state",
+        "capabilities",
+        "console_url",
+        "connect_command",
+        "connect_stdin_command",
+        "connection_code",
+        "expires_at",
+        "stop_command"
+      ],
+      "capabilities": {
+        "command": "true 只在明確給 --profile 且狀態為 READY"
+      },
+      "console_url": "telnet://127.0.0.1:<port>；同一場分享內不變",
+      "connect_command": "可直接貼上的一行，含一次性連線碼；貼上執行後，連線碼在受邀端主機的行程參數與 shell history 看得到",
+      "connect_stdin_command": "不含連線碼的替代用法；執行後再輸入 connection_code，多人共用的主機應使用它",
+      "connection_code": "一次性連線碼，與 connect_command 內的相同；兩者只寫 stdout，分享端不把它放進子行程參數、環境變數、日誌、state、status 或錯誤訊息",
+      "expires_at": "UTC 秒，只供顯示；授權以單調時鐘計五分鐘"
+    },
+    "status": {
+      "running": [
+        "ok",
+        "active",
+        "com",
+        "phase",
+        "remote",
+        "console_url",
+        "expires_at"
+      ],
+      "idle": [
+        "ok",
+        "active",
+        "log_pending"
+      ],
+      "idle_optional": [
+        "com"
+      ],
+      "phase": [
+        "choosing",
+        "starting",
+        "waiting",
+        "connecting",
+        "sharing",
+        "reconnecting",
+        "daemon_down",
+        "stopping"
+      ],
+      "choosing": "還在等使用者從清單選擇 COM；com 為 null，stop 會立即取消它",
+      "unanswered": "有人持有鎖但沒有分享回答時：能證明那一場已經結束（隔離 daemon 啟動過、控制通道沒有人）就回 log_pending=true 與 com，stderr 說明另一個命令正在處置；證明不了就回 SHARE_CLEANUP_PENDING，說明有另一個命令正在處理"
+    },
+    "stop": {
+      "required": [
+        "ok"
+      ],
+      "optional": [
+        "com",
+        "log",
+        "skipped_records"
+      ],
+      "target": "只處置命令開始時就讀到記錄的那一場。還讀不到記錄（正在啟動或剛換場），或等待期間換成另一場而且仍有人持有鎖時，不停止也不處置，回 SHARE_CLEANUP_PENDING"
+    },
+    "exit_codes": {
+      "0": "公布後停止或到期；stop／status 成功",
+      "1": "失敗",
+      "2": "INVALID_ARGS",
+      "130": "公布前取消"
+    },
+    "streams": "stdout 只有一份成功或失敗內容；進度與公布後的錯誤走 stderr",
+    "state": "<系統記錄的使用者設定檔目錄>\\AppData\\Local\\serialwrap-share-<使用者 SID>，限目前使用者；不使用環境變數，每個視窗都相同。journal 只含世代、COM 與匯出位置，不含秘密",
+    "no_share": "只有確定沒有分享時，stop 與 status 才回沒有；無法確認時回 SHARE_CLEANUP_PENDING",
+    "errors": [
+      "SHARE_CLEANUP_PENDING",
+      "SHARE_DAEMON_DOWN",
+      "SHARE_DEVICE_EXCLUDED",
+      "SHARE_INTEGRITY_FAILED",
+      "SHARE_PROBE_FAILED",
+      "SHARE_PROVIDER_UNAVAILABLE",
+      "SHARE_UNSUPPORTED",
+      "DEVICE_NOT_FOUND",
+      "INVALID_ARGS"
+    ],
+    "compatibility": "Rust 擴充；Python 0.4.x CLI 與 cli_help golden 不變"
+  },
+  "x-rust-share-client": {
+    "binary": "serialwrap-share-client",
+    "argv": [],
+    "connect": [
+      "connect sw1:<code>",
+      "connect --code-stdin"
+    ],
+    "close": "connect <share-alias> --close",
+    "dispatch": "sw1: 與 --code-stdin 在固定 bench 查詢之前辨識；其餘 connect argparse、輸出與錯誤維持原狀。Rust 擴充不改 Python／cli_help golden。",
+    "secrets": "CLI 以私有 stdin pipe 交付；TTY 輸入關閉回顯；續連秘密只在 helper 記憶體，不寫 argv、env、state 或診斷。",
+    "bench": "share- 加 16 個隨機 hex；configured 與 remembered 都不能碰撞；0700 目錄、0600 Unix socket、peer UID 檢查。固定 bench endpoint 格式不變。",
+    "states": [
+      "connected",
+      "unreachable",
+      "revoked",
+      "ended",
+      "daemon_down",
+      "authorization_expired"
+    ],
+    "reconnect": "只重建傳輸／resume；1、2、4…30 秒加 0..250ms 抖動；submit 永不自動重送。",
+    "rollback": "記憶失敗停止本次代理並移除本次 socket；close 只清除仍指向本次 endpoint 的記憶，lease 證明已退出才補清。先確認記憶已清除，才刪除代號的目錄；做不到時保留目錄並回 SHARE_CLEANUP_PENDING，同一個 close 可以重試。目錄內的記錄讀不到，或代號、endpoint 不是這一個時，不要求停止也不刪除任何東西，同樣回 SHARE_CLEANUP_PENDING；只有確定沒有記錄才當成清到一半的代號繼續清完。",
+    "errors": [
+      "SHARE_INVITE_INVALID",
+      "SHARE_TUNNEL_UNREACHABLE",
+      "SHARE_OUTCOME_UNKNOWN",
+      "SHARE_DAEMON_DOWN",
+      "SHARE_ENDED",
+      "SHARE_CLEANUP_PENDING"
+    ],
+    "stop_evidence": "正式停止先撤權，再在已認證的內層 TLS 傳送 SHARE_ENDED，最多等待 300 ms 後關閉通道；網路中斷或行程被殺不推論 ended。"
   }
 }

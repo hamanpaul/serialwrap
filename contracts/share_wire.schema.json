@@ -1,0 +1,203 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "分享閘道 v1 請求",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "probe"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "share_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "secret": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "share_id",
+            "secret"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "claim"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "share_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "invite": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "resume_secret": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "share_id",
+            "invite",
+            "resume_secret"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "resume"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "share_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{32}$"
+            },
+            "resume_secret": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "share_id",
+            "resume_secret"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "session.list"
+        },
+        "params": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "command.get"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "cmd_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "required": [
+            "cmd_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "method": {
+          "const": "command.submit"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "selector": {
+              "type": "string",
+              "pattern": "^COM[1-9][0-9]{0,4}$"
+            },
+            "cmd": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+            },
+            "source": {
+              "type": "string",
+              "pattern": "^(agent|agent:[A-Za-z0-9_.:-]{1,64})$"
+            },
+            "mode": {
+              "const": "line",
+              "default": "line"
+            },
+            "priority": {
+              "const": 10,
+              "default": 10
+            },
+            "timeout_s": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 60,
+              "default": 10
+            }
+          },
+          "required": [
+            "selector",
+            "cmd",
+            "source"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    }
+  ],
+  "description": "runtime 另外以 UTF-8 bytes 限制 cmd 4096、整份請求 8192，拒絕重複鍵、跨目標 selector 與外部 cmd_id。"
+}

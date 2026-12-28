@@ -937,7 +937,7 @@ def test_reliability_cli_unhandled_teardown_exception_exits_nonzero_and_reports_
 def test_regression_cli_list_plugins_and_cases_zero_warnings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
-    """432 AC#1：在 core 1.0.0 上，testpilot list-plugins 零警告，list-cases 列出全部 51 個 case。"""
+    """432 AC#1：在 core 1.0.0 上，testpilot list-plugins 零警告，list-cases 列出全部 56 個 case。"""
     from serialwrap_regression import core as reg_core
 
     monkeypatch.setenv("SW_RELIABILITY_TESTBED", str(REPO_ROOT / "reliability" / "serialwrap_reliability" / "testbed.yaml.example"))
@@ -954,7 +954,7 @@ def test_regression_cli_list_plugins_and_cases_zero_warnings(
     res_cases = runner.invoke(tp_cli.main, ["--root", str(tmp_path), "list-cases", "serialwrap_regression"])
     assert res_cases.exit_code == 0, res_cases.output
     all_ids = [case.id for case in reg_core.load_registry()]
-    assert len(all_ids) == 51
+    assert len(all_ids) == 56
     for cid in all_ids:
         assert cid in res_cases.output, cid
 
@@ -962,7 +962,7 @@ def test_regression_cli_list_plugins_and_cases_zero_warnings(
 def test_regression_cli_n1_default_excludes_unlocked_destructive_and_explicit_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """N1／432 AC#3：預設執行排除 21 支未解鎖破壞性案例且 30 支非破壞性全過 → exit 0；--case 點名未解鎖破壞性 → exit 3。"""
+    """N1／432 AC#3：預設執行排除 21 支未解鎖破壞性案例、5 支缺分享測試台的案例，其餘 30 支非破壞性全過 → exit 0；--case 點名未解鎖破壞性 → exit 3。"""
     from realhw import harness
     from serialwrap_regression import core as reg_core
 
@@ -975,7 +975,11 @@ def test_regression_cli_n1_default_excludes_unlocked_destructive_and_explicit_ra
     all_cases = reg_core.load_registry()
     nondestructive_ids = {c.id for c in all_cases if not c.destructive}
     destructive_ids = {c.id for c in all_cases if c.destructive}
-    assert len(all_cases) == 51 and len(destructive_ids) > 0
+    # 假測試台沒有設定 share_bench：這些案例必須以「環境不支援」列出，不得執行，也不得從報告消失。
+    unsupported_ids = {c.id for c in all_cases if "share_bench" in c.requires and not c.destructive}
+    assert len(unsupported_ids) == 5
+    runnable_ids = nondestructive_ids - unsupported_ids
+    assert len(all_cases) == 56 and len(destructive_ids) > 0
 
     try:
         res_default = CliRunner().invoke(tp_cli.main, ["--root", str(_mkdir(tmp_path / "r-def")), "run", "serialwrap_regression"])
@@ -984,19 +988,19 @@ def test_regression_cli_n1_default_excludes_unlocked_destructive_and_explicit_ra
         bench.bench_fds.clear()
 
     assert res_default.exit_code == 0, res_default.output
-    assert set(executed) == nondestructive_ids
+    assert set(executed) == runnable_ids
     rep_json, rep_md = _find_plugin_report(Path(os.environ["HOME"]), "regression-reports")
     assert rep_json["overall"] == "PASS"
     assert "fw_ver" not in rep_json["meta"]
     assert rep_json["summary"] == {
         "total": len(all_cases),
-        "passed": len(nondestructive_ids),
+        "passed": len(runnable_ids),
         "failed": 0,
-        "env_unsupported": 0,
+        "env_unsupported": len(unsupported_ids),
         "destructive_locked": len(destructive_ids),
         "runtime_skipped": 0,
     }
-    assert {row["id"] for row in rep_json["excluded"]} == destructive_ids
+    assert {row["id"] for row in rep_json["excluded"]} == destructive_ids | unsupported_ids
     assert "## 未執行：破壞性未解鎖" in rep_md
 
     # 點名未解鎖的破壞性案例（即使與非破壞性案例混排）→ 必須拋例外（exit 3）、零案例執行、不寫通過報告

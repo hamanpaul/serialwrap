@@ -57,13 +57,13 @@ class Ctx:
         return b
 
     def daemon(self, n: int, boards: rig.Boards, *, root: Path | None = None, env: dict[str, str] | None = None,
-               ready: bool = True) -> rig.DaemonProc:
+               ready: bool = True, flush: bool = False) -> rig.DaemonProc:
         root = root or self.root
         env = env or self.env
         rig.write_profile(root, [boards.path(i) for i in range(n)])
         d = rig.DaemonProc(self.bin_dir, root, env, n)
         self.cleanup.add(d.stop)
-        d.start()
+        d.start(flush=flush)
         if ready:
             d.wait_ready()
         return d
@@ -557,7 +557,9 @@ def startup(ctx: Ctx) -> dict[str, float | None]:
     for rep in range(_p(ctx, "startup_reps")):
         sub = ctx.root / f"rep{rep}"  # 每輪全新狀態（空 WAL）；子沙箱仍在 worker 的 /tmp/sw.* 底下
         env = isolation.make_sandbox(sub)
-        d = ctx.daemon(n, boards, root=sub, env=env, ready=False)
+        # 先落盤：剛建的沙箱與上一輪刪除的檔案若還沒寫回，daemon 第一個 fsync（實例鎖）會代為等待，多約 10 ms，
+        # 而且取決於上一輪留下多少檔案，不是受測版本的啟動成本（docs/bench-v053.md「啟動時間線」）。
+        d = ctx.daemon(n, boards, root=sub, env=env, ready=False, flush=True)
         vals.append(d.wait_ready())
         d.stop()
         shutil.rmtree(sub, ignore_errors=True)

@@ -787,6 +787,88 @@ fn history_evicts_oldest_done_by_done_at_string() {
     assert_eq!(field(&rec(&r2, "a0"), "error_code"), PyValue::from("FLUSHED_BY_RECOVERY"));
 }
 
+/// 依提交順序建立 `ids`（全部屬於 `session`，尚未開始）。
+fn admit_all(r: &CommandRegistry, session: &str, ids: &[String]) {
+    for id in ids {
+        let mut request = req("x");
+        request.session_id = session.into();
+        r.admit(request, true, id.clone(), T).expect("admit");
+    }
+}
+
+/// 目前保留的紀錄（依提交順序）。
+fn kept(r: &CommandRegistry) -> Vec<String> {
+    r.error_codes().into_iter().map(|(cmd_id, _)| cmd_id).collect()
+}
+
+fn ids(prefix: &str) -> Vec<String> {
+    (0..256).map(|i| format!("{prefix}{i}")).collect()
+}
+
+#[test]
+fn history_evicts_by_done_at_when_completion_order_is_reversed() {
+    let r = CommandRegistry::new();
+    let submitted = [ids("a"), ids("b")].concat();
+    admit_all(&r, SID, &submitted[..256]);
+    admit_all(&r, "q:COM1", &submitted[256..]);
+    for (n, id) in submitted.iter().rev().enumerate() {
+        r.cancel(id, &ts(n));
+    }
+
+    // 逐筆提交、逐筆淘汰：最早完成的是最後提交的紀錄；尚未完成的新命令不淘汰。
+    let mut expected = submitted;
+    for i in 0..5 {
+        let id = format!("new{i}");
+        admit_all(&r, SID, std::slice::from_ref(&id));
+        expected.remove(511 - i);
+        expected.push(id);
+        assert_eq!(kept(&r), expected, "第 {i} 次淘汰");
+    }
+}
+
+#[test]
+fn history_evicts_first_submitted_when_done_at_is_equal() {
+    let r = CommandRegistry::new();
+    let submitted = [ids("a"), ids("b")].concat();
+    admit_all(&r, SID, &submitted[..256]);
+    admit_all(&r, "q:COM1", &submitted[256..]);
+    for id in submitted.iter().rev() {
+        r.cancel(id, T);
+    }
+
+    // 同時間完成：Python 的穩定排序保留提交順序，先淘汰先提交者。
+    let mut expected = submitted;
+    for i in 0..5 {
+        let id = format!("new{i}");
+        admit_all(&r, SID, std::slice::from_ref(&id));
+        expected.remove(0);
+        expected.push(id);
+        assert_eq!(kept(&r), expected, "第 {i} 次淘汰");
+    }
+}
+
+#[test]
+fn history_evicts_many_after_flush_by_done_at_then_submit_order() {
+    let r = CommandRegistry::new();
+    let (a, b, c) = (ids("a"), ids("b"), ids("c"));
+    admit_all(&r, SID, &a);
+    admit_all(&r, "q:COM1", &b);
+    admit_all(&r, "r:COM2", &c);
+    assert_eq!(r.len(), 768, "全為 accepted 時不可淘汰");
+
+    // 沖刷本身不淘汰，超量留到下一次提交；後提交的 session 先沖刷，完成時間較早。
+    r.flush_session("q:COM1", "FLUSHED_BY_RECOVERY", &ts(1));
+    r.flush_session(SID, "FLUSHED_BY_RECOVERY", &ts(2));
+    assert_eq!(r.len(), 768);
+    admit_all(&r, SID, &["new".to_string()]);
+
+    // 超出 257 筆：先淘汰整批 b，再淘汰 a 中最先提交的一筆。
+    let mut expected = a[1..].to_vec();
+    expected.extend(c);
+    expected.push("new".into());
+    assert_eq!(kept(&r), expected);
+}
+
 #[test]
 fn history_never_evicts_in_flight_canceled() {
     let r = CommandRegistry::new();

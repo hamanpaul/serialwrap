@@ -922,7 +922,7 @@ fn idle_probe_reserves_slot_before_tx() {
     let tx_unchanged_before_release = h.dev.tx_len() == first_tx;
 
     h.dev.release_pause();
-    let (probe_tx, _) = read_self_test_probe(&h, first_tx);
+    let _ = read_self_test_probe(&h, first_tx);
     let first_reply = first
         .recv_timeout(Duration::from_secs(5))
         .expect("第一個 probe 應完成")
@@ -930,9 +930,10 @@ fn idle_probe_reserves_slot_before_tx() {
     h.wait_done(&cmd_id);
     let second_reply = second_reply.or_else(|| second.recv_timeout(Duration::from_secs(5)).ok());
     let tx = String::from_utf8_lossy(&h.dev.tx_since(first_tx)).into_owned();
+    // 依內容找出 probe 那一行的結尾；放行後才讀到的長度可能已含命令，不能當成 probe 長度。
     let command_after_probe = tx
-        .find("i306-slot-command\n")
-        .is_some_and(|command_at| command_at >= probe_tx.len());
+        .split_once('\n')
+        .is_some_and(|(probe, rest)| probe.contains("__READY__") && rest == "i306-slot-command\n");
 
     let interactive_rig = ActorRig::new(SHELL_PROFILE).ready();
     install_executing_shell_target(&interactive_rig);

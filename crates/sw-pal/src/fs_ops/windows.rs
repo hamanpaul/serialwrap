@@ -7,35 +7,41 @@ use crate::traits::{
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::FileTypeExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT,
+};
 use windows_sys::Win32::Security::{
-    AddAccessAllowedAce, CreateWellKnownSid, EqualSid, GetLengthSid, GetTokenInformation,
+    AddAccessAllowedAceEx, CreateWellKnownSid, EqualSid, GetLengthSid, GetTokenInformation,
     InitializeAcl, InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorControl,
-    SetSecurityDescriptorDacl, TokenUser, ACCESS_ALLOWED_ACE, ACL, ACL_REVISION,
+    SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TokenUser, ACCESS_ALLOWED_ACE, ACE_FLAGS, ACL,
+    ACL_REVISION, CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
     DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
-    TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, CreateSymbolicLinkW, GetFileAttributesW, GetFileInformationByHandle, GetFileType, CREATE_NEW,
+    CreateDirectoryW, CreateFileW, CreateSymbolicLinkW, GetFileAttributesW, GetFileInformationByHandle, GetFileType, CREATE_NEW,
     FILE_GENERIC_WRITE,
     LockFileEx, MoveFileExW, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION, FILE_ALL_ACCESS,
     FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, INVALID_FILE_ATTRIBUTES,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
     MOVEFILE_WRITE_THROUGH, OPEN_ALWAYS, READ_CONTROL, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     SYMBOLIC_LINK_FLAG_DIRECTORY, SYNCHRONIZE, WRITE_DAC,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
 /// `SECURITY_DESCRIPTOR_REVISION`（Win32 固定常數 1）。
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -366,6 +372,11 @@ pub(crate) struct OwnerOnlyDacl {
 
 impl OwnerOnlyDacl {
     fn build() -> PalResult<Self> {
+        Self::build_with(0)
+    }
+
+    /// `inherit` 為 ACE 繼承旗標；目錄要讓其中新建的檔案也只限同一批帳戶。
+    fn build_with(inherit: ACE_FLAGS) -> PalResult<Self> {
         let user_sid = query_current_user_sid()?;
         let system_sid = create_well_known_sid(WinLocalSystemSid)?;
         let admins_sid = create_well_known_sid(WinBuiltinAdministratorsSid)?;
@@ -404,7 +415,13 @@ impl OwnerOnlyDacl {
         for sid in &sids {
             // SAFETY: acl_ptr 已初始化且容量足夠，sid 為有效 SID。
             if unsafe {
-                AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sid.as_ptr() as PSID)
+                AddAccessAllowedAceEx(
+                    acl_ptr,
+                    ACL_REVISION,
+                    inherit,
+                    FILE_ALL_ACCESS,
+                    sid.as_ptr() as PSID,
+                )
             } == 0
             {
                 return Err(last_win32_error());
@@ -455,16 +472,27 @@ impl Drop for OwnedHandle {
 }
 
 fn query_current_user_sid() -> PalResult<Vec<u64>> {
+    // SAFETY: GetCurrentProcess 回傳虛擬 handle，永遠有效。
+    process_user_sid(unsafe { GetCurrentProcess() })
+}
+
+fn open_token(process: HANDLE) -> PalResult<OwnedHandle> {
     let mut raw_token: HANDLE = std::ptr::null_mut();
-    // SAFETY: GetCurrentProcess 回傳虛擬 handle；OpenProcessToken 只取 TOKEN_QUERY。
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+    // SAFETY: process 由呼叫端持有；OpenProcessToken 只取 TOKEN_QUERY。
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) } == 0 {
         return Err(last_win32_error());
     }
-    let token = OwnedHandle(raw_token);
+    Ok(OwnedHandle(raw_token))
+}
+
+/// 行程主要權杖的一項資訊；`process` 須含 `PROCESS_QUERY_LIMITED_INFORMATION`。
+/// 內容裡的指標指向這個緩衝本身，只在它存活期間有效。
+pub(crate) fn process_token(process: HANDLE, class: TOKEN_INFORMATION_CLASS) -> PalResult<Vec<u64>> {
+    let token = open_token(process)?;
     let mut needed = 0u32;
     // SAFETY: null buffer 只查詢所需大小。
     unsafe {
-        GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        GetTokenInformation(token.0, class, std::ptr::null_mut(), 0, &mut needed);
     }
     if needed == 0 {
         return Err(last_win32_error());
@@ -474,7 +502,7 @@ fn query_current_user_sid() -> PalResult<Vec<u64>> {
     if unsafe {
         GetTokenInformation(
             token.0,
-            TokenUser,
+            class,
             buf.as_mut_ptr().cast(),
             (buf.len() * 8) as u32,
             &mut needed,
@@ -483,12 +511,17 @@ fn query_current_user_sid() -> PalResult<Vec<u64>> {
     {
         return Err(last_win32_error());
     }
+    Ok(buf)
+}
+
+fn process_user_sid(process: HANDLE) -> PalResult<Vec<u64>> {
+    let buf = process_token(process, TokenUser)?;
     // SAFETY: GetTokenInformation(TokenUser) 在緩衝起點填入 TOKEN_USER。
     let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
     let sid = user.User.Sid;
     // SAFETY: sid 來自有效的 TOKEN_USER。
     if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
-        return Err(PalError::plain(PalErrorKind::Io, "目前使用者 SID 無效"));
+        return Err(PalError::plain(PalErrorKind::Io, "使用者 SID 無效"));
     }
     // SAFETY: sid 已通過 IsValidSid。
     let len = unsafe { GetLengthSid(sid) } as usize;
@@ -658,6 +691,196 @@ pub(crate) fn create_new_private_file(p: &Path) -> PalResult<File> {
     }
     // SAFETY: handle 由 CreateFileW 剛配置，移交給 File 唯一持有。
     Ok(unsafe { File::from_raw_handle(handle as _) })
+}
+
+/// issue 414：供 `CreateNamedPipeW` 等 API 使用的擁有者限定安全屬性；借用期間須保持存活。
+pub(crate) struct OwnerSecurity {
+    dacl: OwnerOnlyDacl,
+    owner: Vec<u64>,
+    descriptor: SECURITY_DESCRIPTOR,
+    attributes: SECURITY_ATTRIBUTES,
+}
+
+impl OwnerSecurity {
+    pub(crate) fn new() -> PalResult<Self> {
+        Self::with_inheritance(0)
+    }
+
+    fn with_inheritance(inherit: ACE_FLAGS) -> PalResult<Self> {
+        Ok(Self {
+            dacl: OwnerOnlyDacl::build_with(inherit)?,
+            owner: query_current_user_sid()?,
+            descriptor: SECURITY_DESCRIPTOR::default(),
+            attributes: SECURITY_ATTRIBUTES::default(),
+        })
+    }
+
+    /// 回傳的指標只在 `self` 未移動且存活時有效。
+    pub(crate) fn attributes(&mut self) -> PalResult<*const SECURITY_ATTRIBUTES> {
+        self.descriptor = self.dacl.make_protected_sd()?;
+        let descriptor = (&mut self.descriptor as *mut SECURITY_DESCRIPTOR) as PSECURITY_DESCRIPTOR;
+        // SAFETY: descriptor 已初始化；owner 為有效 SID，兩者都由 self 持有。
+        if unsafe { SetSecurityDescriptorOwner(descriptor, self.owner.as_ptr() as PSID, 0) } == 0 {
+            return Err(last_win32_error());
+        }
+        self.attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.cast(),
+            bInheritHandle: 0,
+        };
+        Ok(&self.attributes)
+    }
+}
+
+/// 目前使用者的設定檔目錄，由系統依帳戶查出；不看 `USERPROFILE` 這類可以逐個視窗改變的環境變數。
+pub(crate) fn profile_dir() -> PalResult<PathBuf> {
+    // SAFETY: GetCurrentProcess 回傳虛擬 handle，永遠有效。
+    let token = open_token(unsafe { GetCurrentProcess() })?;
+    let mut text = vec![0u16; 32_768];
+    let mut len = text.len() as u32;
+    // SAFETY: text 可寫入 len 個 u16；token 含 TOKEN_QUERY。
+    if unsafe { GetUserProfileDirectoryW(token.0, text.as_mut_ptr(), &mut len) } == 0 {
+        return Err(last_win32_error());
+    }
+    let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+    Ok(std::ffi::OsString::from_wide(&text[..end]).into())
+}
+
+/// 目前使用者 SID 的文字形式（`S-1-…`），用於每位使用者各自的目錄名稱。
+pub(crate) fn current_user_sid_text() -> PalResult<String> {
+    // SAFETY: GetCurrentProcess 回傳虛擬 handle，永遠有效。
+    user_sid_text(unsafe { GetCurrentProcess() })
+}
+
+/// 行程使用者 SID 的文字形式；`process` 的要求同 [`process_token`]。
+pub(crate) fn user_sid_text(process: HANDLE) -> PalResult<String> {
+    let sid = process_user_sid(process)?;
+    let mut text = std::ptr::null_mut();
+    // SAFETY: sid 有效；text 成功時由 LocalFree 釋放。
+    if unsafe { ConvertSidToStringSidW(sid.as_ptr() as PSID, &mut text) } == 0 {
+        return Err(last_win32_error());
+    }
+    // SAFETY: 成功時 text 為 NUL 結尾 UTF-16。
+    unsafe {
+        let len = (0..).take_while(|i| *text.add(*i) != 0).count();
+        let value = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Ok(value)
+    }
+}
+
+/// issue 414：建立只限目前使用者的目錄（內容繼承同一 DACL）。已存在時必須是目前使用者擁有的真實目錄，
+/// 其他帳戶預先建立的同名目錄或 reparse point 一律拒絕；驗證與收緊使用同一個 handle。
+pub(crate) fn owner_dir(path: &Path) -> PalResult<()> {
+    let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    let mut security = OwnerSecurity::with_inheritance(inherit)?;
+    let attributes = security.attributes()?;
+    let wide = wide_path(path);
+    // SAFETY: wide 以 NUL 結尾；attributes 由 security 持有。
+    if unsafe { CreateDirectoryW(wide.as_ptr(), attributes) } == 0 {
+        // SAFETY: 緊接在失敗的 Win32 呼叫之後讀取。
+        let code = unsafe { GetLastError() };
+        if code != ERROR_ALREADY_EXISTS {
+            return Err(windows_win32_error(code));
+        }
+    }
+    // SAFETY: wide 以 NUL 結尾；以 backup semantics 開目錄本身且不跟隨連結。
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(last_win32_error());
+    }
+    let handle = OwnedHandle(handle);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: handle 有效，info 可寫。
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0 {
+        return Err(last_win32_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(PalError::plain(PalErrorKind::InvalidInput, "分享工作目錄必須是真實目錄"));
+    }
+    let (mut owner, mut descriptor): (PSID, PSECURITY_DESCRIPTOR) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: 只查詢 owner；descriptor 於下方釋放。
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(windows_win32_error(status));
+    }
+    // SAFETY: owner 指向 descriptor 內的有效 SID，比較後才釋放 descriptor。
+    let mine = unsafe {
+        let equal = !owner.is_null() && EqualSid(owner, security.owner.as_ptr() as PSID) != 0;
+        LocalFree(descriptor);
+        equal
+    };
+    if !mine {
+        return Err(PalError::plain(PalErrorKind::PermissionDenied, "分享工作目錄不屬於目前使用者"));
+    }
+    apply_owner_dacl_to_handle(handle.0, &security.dacl, path)
+}
+
+/// 測試用：DACL 只含目前使用者、SYSTEM 與 Administrators 的允許項目。
+#[cfg(test)]
+pub(crate) fn only_owner_entries(path: &Path) -> PalResult<bool> {
+    use windows_sys::Win32::Security::{Authorization::GetNamedSecurityInfoW, GetAce};
+    let allowed = [
+        query_current_user_sid()?,
+        create_well_known_sid(WinLocalSystemSid)?,
+        create_well_known_sid(WinBuiltinAdministratorsSid)?,
+    ];
+    let wide = wide_path(path);
+    let (mut dacl, mut descriptor): (*mut ACL, PSECURITY_DESCRIPTOR) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: 只查詢 DACL；descriptor 於下方釋放。
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(windows_win32_error(status));
+    }
+    // SAFETY: dacl 在 descriptor 釋放前有效；每個 ACE 的 SID 緊接在 SidStart。
+    unsafe {
+        let mut only = !dacl.is_null() && (*dacl).AceCount > 0;
+        for index in 0..if dacl.is_null() { 0 } else { (*dacl).AceCount } {
+            let mut entry = std::ptr::null_mut();
+            only &= GetAce(dacl, u32::from(index), &mut entry) != 0;
+            if !only {
+                break;
+            }
+            let sid = std::ptr::addr_of!((*entry.cast::<ACCESS_ALLOWED_ACE>()).SidStart) as PSID;
+            only &= allowed.iter().any(|a| EqualSid(sid, a.as_ptr() as PSID) != 0);
+        }
+        LocalFree(descriptor);
+        Ok(only)
+    }
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -903,6 +1126,7 @@ mod tests {
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 

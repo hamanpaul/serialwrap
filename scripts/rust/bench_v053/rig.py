@@ -267,11 +267,14 @@ class DaemonProc:
     def cli(self) -> str:
         return str(self.bin_dir / "serialwrap")
 
-    def start(self, connect_timeout: float = 60.0) -> None:
+    def start(self, connect_timeout: float = 60.0, *, flush: bool = False) -> None:
+        """啟動並等到 socket 可連。`flush` 時在量測端的檔案都建好之後、計時之前先落盤。"""
         isolation.assert_inside(self.root, self.env, extra_paths=[self.sock])
         argv = [str(self.bin_dir / "serialwrapd"), "--profile-dir", str(self.root / "prof"), "--socket", self.sock,
                 "--lock", str(self.root / "run" / "s.lock")]
         self._err = open(self.root / "daemon.err", "ab")
+        if flush:
+            os.sync()  # 必須在 daemon.err 建立之後：之後到 t_spawn 之間量測端不再建立檔案
         self.t_spawn = time.monotonic_ns()
         self.p = subprocess.Popen(argv, env=self.env, cwd=self.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=self._err, start_new_session=True)

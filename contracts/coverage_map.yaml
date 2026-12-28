@@ -4589,6 +4589,58 @@ entries:
     - cargo:sw-daemon::profile_reload::l1_invalid_yaml_preserves_catalog_and_names_file
     - cargo:sw-daemon::profile_reload::l1_disappearing_and_rewritten_file_rejects_entire_snapshot
     owner_phase: P7
+  error_code:SHARE_CLEANUP_PENDING:
+    nodeids:
+    - cargo:sw-share::host_process::stop_after_a_crash_resumes_once_an_occupied_file_is_released
+    owner_phase: P7
+  error_code:SHARE_DAEMON_DOWN:
+    nodeids:
+    - cargo:sw-share::client_bench::disconnect_diagnosis_requires_authenticated_evidence_confirmed_daemon_exit
+    - cargo:sw-share::host::daemon_failures_before_ready_keep_their_reason
+    owner_phase: P7
+  error_code:SHARE_DEVICE_EXCLUDED:
+    nodeids:
+    - cargo:sw-share::host_parts::excluded_target_fails_before_open_with_reason
+    - cargo:sw-share::host_process::board_swapped_before_the_daemon_is_ready_is_never_published
+    owner_phase: P7
+  error_code:SHARE_ENDED:
+    nodeids:
+    - cargo:sw-share::client_bench::disconnect_diagnosis_requires_authenticated_evidence_formal_stop_is_ended
+    owner_phase: P7
+  error_code:SHARE_FORBIDDEN:
+    nodeids:
+    - cargo:sw-share::gateway::console_only_rejects_submit_even_after_quiet
+    - cargo:sw-share::gateway::gateway_denies_cross_target_file_and_foreign_ticket
+    owner_phase: P7
+  error_code:SHARE_INTEGRITY_FAILED:
+    nodeids:
+    - cargo:sw-share::host::provider_failures_are_distinguishable_and_never_publish
+    owner_phase: P7
+  error_code:SHARE_INVITE_INVALID:
+    nodeids:
+    - cargo:sw-share::gateway::used_invite_and_url_only_have_no_authority
+    owner_phase: P7
+  error_code:SHARE_OUTCOME_UNKNOWN:
+    nodeids:
+    - cargo:sw-cli::share_proxy_failure::lost_submit_reply_never_replays_tx_when_local_proxy_dies
+    - cargo:sw-share::client_bench::lost_submit_reply_never_replays_tx_proxy
+    owner_phase: P7
+  error_code:SHARE_PROBE_FAILED:
+    nodeids:
+    - cargo:sw-share::host::public_self_probe_required_before_publish_every_probe_failure_reclaims
+    owner_phase: P7
+  error_code:SHARE_PROVIDER_UNAVAILABLE:
+    nodeids:
+    - cargo:sw-share::host::provider_failures_are_distinguishable_and_never_publish
+    owner_phase: P7
+  error_code:SHARE_TUNNEL_UNREACHABLE:
+    nodeids:
+    - cargo:sw-share::client_bench::disconnect_diagnosis_requires_authenticated_evidence_provider_unreachable
+    owner_phase: P7
+  error_code:SHARE_UNSUPPORTED:
+    nodeids:
+    - cargo:sw-cli::share_host::share_is_rejected_clearly_where_it_is_not_supported
+    owner_phase: P7
   error_code:USB_RESET_BUSY:
     nodeids:
     - cargo:sw-cli::usb_reset_i233::u3_busy_states_and_external_holder_are_zero_write

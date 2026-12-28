@@ -197,6 +197,40 @@ def _validate_com0com_record(vdir: pathlib.Path, component: object, errors: list
         errors.append("com0com 元件 helper SHA-256 不符")
 
 
+SHARE_HELPER = "bin/serialwrap-share.exe"
+
+
+def _share_provider(source: pathlib.Path) -> dict:
+    """分享端隧道程式的固定版本（`tools/share/provider.json`）。
+
+    `file` 不寫進 manifest，也沒有產生步驟讀它：免安裝腳本的下載檔名取自 `url` 的最後一段
+    （`share_bootstrap.py`），`file` 只在來源檔裡註明那個檔名，兩者必須一致。
+    """
+    provider = json.loads((source / "tools" / "share" / "provider.json").read_text(encoding="utf-8"))
+    return {key: provider[key] for key in ("name", "version", "url", "sha256", "license")}
+
+
+def _share_manifest_record(vdir: pathlib.Path, source: pathlib.Path) -> dict:
+    helper = vdir / SHARE_HELPER
+    if helper.is_symlink() or not helper.is_file():
+        raise SystemExit(f"缺少分享用執行檔 {SHARE_HELPER}，或不是一般檔案")
+    return {"helper": {"path": SHARE_HELPER, "sha256": sha256_file(helper)}, "provider": _share_provider(source)}
+
+
+def _validate_share_record(vdir: pathlib.Path, component: object, source: pathlib.Path, errors: list[str]) -> None:
+    """分享用執行檔必須存在而且與 manifest 相符；隧道程式只登記固定版本，不隨安裝包散布。"""
+    try:
+        expected = _share_manifest_record(vdir, source)
+    except SystemExit as error:
+        errors.append(str(error))
+        return
+    if component != expected:
+        errors.append(f"manifest components.share 與實際檔案或 tools/share/provider.json 不符：{component!r}")
+    for path in vdir.rglob("*"):
+        if path.name.lower().startswith("cloudflared"):
+            errors.append(f"安裝包不得包含隧道程式：{path.relative_to(vdir).as_posix()}")
+
+
 def _version_dir(path: str) -> pathlib.Path:
     return pathlib.Path(path).resolve()
 
@@ -267,6 +301,7 @@ def build_stage_manifest(
     task_xml_template_sha: str,
     dev: bool = False,
     com0com: dict | None = None,
+    share: dict | None = None,
 ) -> dict:
     """組裝 Windows Stage 1／2 release-manifest.json 物件（供 mkbundle-windows 與 gate_prereqs_windows 共用）。"""
     is_stage2 = stage == "2"
@@ -327,6 +362,8 @@ def build_stage_manifest(
     }
     if com0com is not None:
         manifest["components"]["com0com"] = com0com
+    if share is not None:
+        manifest["components"]["share"] = share
     return manifest
 
 
@@ -405,6 +442,7 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         task_xml_template_sha=_task_xml_template_sha(source / "crates" / "sw-pal" / "src" / "service_ctl.rs"),
         dev=False,
         com0com=com0com_record,
+        share=_share_manifest_record(vdir, source),
     )
     with (vdir / "release-manifest.json").open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(manifest, handle, ensure_ascii=False, indent=2, sort_keys=True)
@@ -466,6 +504,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
             errors.append("manifest 缺少 com0com 元件 components.com0com")
     else:
         _validate_com0com_record(vdir, component, errors)
+    _validate_share_record(vdir, components.get("share") if isinstance(components, dict) else None, source, errors)
     values = {
         "bundle_version": manifest.get("bundle_version"),
         "components.cli.version": manifest["components"]["cli"]["version"],

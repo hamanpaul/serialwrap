@@ -417,6 +417,18 @@ impl<T> GatedSender<T> {
         self.push(msg).map_err(SendTimeoutError::Disconnected)
     }
 
+    /// 只等名額、不帶值：等待期間要送的值留在呼叫端的共用狀態，讓別的執行緒仍可接手。`Err(true)` 表示接收端已全部關閉，
+    /// `Err(false)` 表示期限到。
+    pub(crate) fn reserve_timeout(&self, timeout: Duration) -> Result<Slot<'_, T>, bool> {
+        if self.gate.closed() {
+            return Err(true);
+        }
+        if !self.gate.try_reserve() {
+            self.gate.wait_reserve(Instant::now().checked_add(timeout))?;
+        }
+        Ok(Slot(Some(self)))
+    }
+
     /// 已排入（含已預留、尚未排入）的筆數。
     #[inline]
     pub fn len(&self) -> usize {
@@ -436,6 +448,27 @@ impl<T> GatedSender<T> {
     #[inline]
     pub fn capacity(&self) -> Option<usize> {
         Some(self.gate.cap)
+    }
+}
+
+/// [`GatedSender::reserve_timeout`] 取得的名額；沒有送出就 drop 時歸還，並喚醒其他等待者。
+pub(crate) struct Slot<'a, T>(Option<&'a GatedSender<T>>);
+
+impl<T> Slot<'_, T> {
+    /// 使用名額排入；接收端已全部關閉時回傳原值。
+    pub(crate) fn send(mut self, msg: T) -> Result<(), T> {
+        match self.0.take() {
+            Some(sender) => sender.push(msg),
+            None => Err(msg),
+        }
+    }
+}
+
+impl<T> Drop for Slot<'_, T> {
+    fn drop(&mut self) {
+        if let Some(sender) = self.0 {
+            sender.gate.unreserve();
+        }
     }
 }
 
@@ -508,6 +541,27 @@ impl<T> GatedReceiver<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 預留的名額：送出時照常排入；放棄時歸還並喚醒正在等名額的送出端；滿載與接收端關閉照原本的方式回報。
+    #[test]
+    fn reserved_slot_is_used_or_returned() {
+        let (tx, rx) = gated::<u8>(1);
+        let slot = tx.reserve_timeout(Duration::ZERO).ok().expect("有空位");
+        assert!(matches!(tx.try_send(9), Err(TrySendError::Full(9))), "名額已被預留");
+        assert!(matches!(tx.reserve_timeout(Duration::ZERO), Err(false)));
+        let other = tx.clone();
+        let waiter = std::thread::spawn(move || other.send(1));
+        drop(slot);
+        waiter.join().unwrap().unwrap();
+        assert_eq!(rx.recv(), Ok(1));
+        assert_eq!(tx.reserve_timeout(Duration::ZERO).ok().expect("有空位").send(2), Ok(()));
+        assert_eq!(rx.try_recv(), Ok(2));
+        let slot = tx.reserve_timeout(Duration::ZERO).ok().expect("有空位");
+        drop(rx);
+        assert_eq!(slot.send(3), Err(3));
+        assert!(matches!(tx.reserve_timeout(Duration::ZERO), Err(true)));
+        assert_eq!(tx.len(), 0, "名額全部歸還");
+    }
 
     /// M2 閘門：多個送出端併發時排入的筆數不超過上限；每筆取出（含經 `raw()`＋`mark_received`）恰好歸還一個名額；
     /// 每個送出端的值依送出順序到達；全部取完後計數歸零。

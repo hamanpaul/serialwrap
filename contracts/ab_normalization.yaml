@@ -13,7 +13,7 @@
 # - P2 bridge 比較器的 APPROVED_RULES（tools/uart_stdio_bridge/.../compare/rules.py）不受本檔影響。
 # - 本檔屬測試資產（§10.4）：任何變更須非實作者獨立審閱，變更即提升 approved_revision；
 #   P9-T7B（10-stage3-canary.md Task 7B）只追加鍵，不改既有映射。
-approved_revision: 6
+approved_revision: 7
 reviewed_by:
   - codex-gpt-6.1-terra-xhigh  # approved_revision 4 的非實作者獨立審閱（B11 第 1～2 輪，第 2 輪 0/0/0）；approved_revision 3 為 T7B 第 1～5 輪
   - codex-gpt-6-astra  # approved_revision 5（Stage 3 N1b-1a：新增 l15_case_scope）的非實作者獨立審閱（N1b-1a 與 N3 各段審查，最終輪可放行）；
@@ -116,3 +116,218 @@ b11_foreign_holders_self_snapshot:
   key: foreign_holders
   device_prefix: "/dev/"
   value: response_top_level_pid
+
+# approved_revision 7：比較規則提案；編排者裁決，擁有者可推翻。
+# 核可依據僅限 rulings/s3.md 2026-12-22 (a)～(c)，不宣稱本版提案已由擁有者核可。
+# 封閉 schema：contracts/ab_expected_differences.schema.json；未知鍵／種類／命令／欄位拒收。
+# last_tx_at／last_probe_at 保留 null 與缺鍵；雙側字串仍用既有 *_at 映射。
+expected_differences:
+- kind: bc43_activity_null_to_value
+  change_id: BC-43
+  commands:
+  - - session
+    - list
+  fields:
+  - last_tx_age_s
+  - last_tx_at
+  - last_probe_at
+  cases:
+  - brcm-01-login-flow
+  - co-01-line-buffering
+  - cowork-01-agent-bad-cmd
+  - ev-01-spawn-handler
+  - ha-01-human-then-agent
+  - ha-05-concurrent-submit
+  - hk-01-special-keys-raw
+  - hk-02-agent-preempt-human
+  - hk-03-deferred-input-flush
+  - hk-04-minicom-exit-cleanup
+  - l15-context-switch-deferred-input
+  - l15-delayed-reply
+  - l15-dut-reboot-port-alive
+  - l15-dut-silent
+  - l15-exclusive-open
+  - l15-half-prompt
+  - l15-multi-source-contention-cli
+  - l15-multi-source-contention-console
+  - l15-reboot-min-guard
+  - l15-reject-zero-tx
+  - l15-release-inflight
+  - l15-slow-reader-backpressure
+  - l15-stale-event-delay
+  - l15-transport-disconnect
+  - rc-01-interactive-mode-switch
+  - sm-01-attach-to-ready
+  - sm-04-device-unplug
+  reason: BC-43；擁有者 2026-12-22 核可 A null → B 有值；只限 N-01 具名案例與活動葉。
+- kind: bc43_activity_null_to_value
+  change_id: BC-43
+  commands:
+  - - session
+    - console-attach
+  fields:
+  - last_tx_age_s
+  - last_tx_at
+  - last_probe_at
+  cases:
+  - co-01-line-buffering
+  - cowork-01-agent-bad-cmd
+  - ha-01-human-then-agent
+  - hk-01-special-keys-raw
+  - hk-02-agent-preempt-human
+  - hk-03-deferred-input-flush
+  - hk-04-minicom-exit-cleanup
+  - l15-context-switch-deferred-input
+  - l15-dut-reboot-port-alive
+  - l15-multi-source-contention-console
+  - rc-01-interactive-mode-switch
+  reason: BC-43；擁有者 2026-12-22 核可 A null → B 有值；只限 N-01 具名案例與活動葉。
+- kind: bc43_activity_null_to_value
+  change_id: BC-43
+  commands:
+  - - session
+    - console-detach
+  fields:
+  - last_tx_age_s
+  - last_tx_at
+  - last_probe_at
+  cases:
+  - co-01-line-buffering
+  - cowork-01-agent-bad-cmd
+  - ha-01-human-then-agent
+  - hk-01-special-keys-raw
+  - hk-02-agent-preempt-human
+  - hk-03-deferred-input-flush
+  - hk-04-minicom-exit-cleanup
+  - l15-context-switch-deferred-input
+  - rc-01-interactive-mode-switch
+  reason: BC-43；擁有者 2026-12-22 核可 A null → B 有值；只限 N-01 具名案例與活動葉。
+- kind: bc43_activity_null_to_value
+  change_id: BC-43
+  commands:
+  - - session
+    - console-list
+  fields:
+  - last_tx_age_s
+  - last_tx_at
+  - last_probe_at
+  cases:
+  - hk-01-special-keys-raw
+  - hk-04-minicom-exit-cleanup
+  reason: BC-43；擁有者 2026-12-22 核可 A null → B 有值；只限 N-01 具名案例與活動葉。
+- kind: bc43_activity_null_to_value
+  change_id: BC-43
+  commands:
+  - - session
+    - interactive-open
+  fields:
+  - last_tx_age_s
+  - last_tx_at
+  - last_probe_at
+  cases:
+  - l15-context-switch-deferred-input
+  reason: BC-43；擁有者 2026-12-22 核可 A null → B 有值；只限 N-01 具名案例與活動葉。
+- kind: bc43_activity_null_to_value
+  change_id: BC-43
+  commands:
+  - - session
+    - recover
+  fields:
+  - last_tx_age_s
+  - last_tx_at
+  - last_probe_at
+  cases:
+  - l15-context-switch-deferred-input
+  - l15-dut-silent
+  - l15-stale-event-delay
+  reason: BC-43；擁有者 2026-12-22 核可 A null → B 有值；只限 N-01 具名案例與活動葉。
+- kind: bc43_activity_null_to_value
+  change_id: BC-43
+  commands:
+  - - session
+    - activity
+  fields:
+  - last_tx_age_s
+  - last_tx_at
+  - last_probe_at
+  cases:
+  - l15-dut-silent
+  reason: BC-43；擁有者 2026-12-22 核可 A null → B 有值；只限 N-01 具名案例與活動葉。
+- kind: bc43_activity_null_to_value
+  change_id: BC-43
+  commands:
+  - - device
+    - attach
+  fields:
+  - last_tx_age_s
+  - last_tx_at
+  - last_probe_at
+  cases:
+  - l15-context-switch-deferred-input
+  - l15-exclusive-open
+  - l15-release-inflight
+  reason: BC-43；擁有者 2026-12-22 核可 A null → B 有值；只限 N-01 具名案例與活動葉。
+- kind: bc43_activity_null_to_value
+  change_id: BC-43
+  commands:
+  - - device
+    - release
+  fields:
+  - last_tx_age_s
+  - last_tx_at
+  - last_probe_at
+  cases:
+  - l15-context-switch-deferred-input
+  - l15-exclusive-open
+  - l15-release-inflight
+  reason: BC-43；擁有者 2026-12-22 核可 A null → B 有值；只限 N-01 具名案例與活動葉。
+- kind: bc43_activity_null_to_value
+  change_id: BC-43
+  commands:
+  - - cmd
+    - submit
+  fields:
+  - last_tx_age_s
+  - last_tx_at
+  - last_probe_at
+  cases:
+  - l15-reboot-min-guard
+  reason: BC-43；擁有者 2026-12-22 核可 A null → B 有值；只限 N-01 具名案例與活動葉。
+- kind: bc43_attaching_null_to_value
+  change_id: BC-43
+  commands:
+  - - device
+    - attach
+  fields:
+  - attached_real_path
+  - vtty
+  - rx_bytes_last_10s
+  - rx_rate_bps
+  cases:
+  - l15-context-switch-deferred-input
+  - l15-exclusive-open
+  - l15-release-inflight
+  reason: BC-43；擁有者 2026-12-22 核可三個重新接上案例的 ATTACHING A null → B 有值。
+- kind: bc43_console_zero_to_one
+  change_id: BC-43
+  commands:
+  - - device
+    - attach
+  fields:
+  - console_count
+  cases:
+  - l15-context-switch-deferred-input
+  - l15-exclusive-open
+  - l15-release-inflight
+  reason: BC-43；擁有者 2026-12-22 核可範圍內，僅三案重新接上時 console_count 0 → 1。
+- kind: bc44_rejected_session_added
+  change_id: BC-44
+  commands:
+  - - cmd
+    - submit
+  fields:
+  - session
+  cases:
+  - l15-multi-source-contention-cli
+  - l15-reject-zero-tx
+  reason: BC-44；擁有者 2026-12-22 核可保留 admission reject session；只限兩案既有錯誤與相同 selector。

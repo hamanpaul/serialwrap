@@ -1430,13 +1430,15 @@ def start_file_push(
     return thread, result
 
 
-def wait_wire_contains(evidence_dir: Path, needle: bytes, *, timeout_s: float = 10.0) -> None:
+def wait_wire_contains(evidence_dir: Path, *needles: bytes, timeout_s: float = 10.0) -> None:
+    """等 TX 出現 `needles` 其中之一（新舊版本送出的命令寫法可能不同）。"""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if needle in tx_bytes(evidence_dir, allow_incomplete_tail=True):
+        wire = tx_bytes(evidence_dir, allow_incomplete_tail=True)
+        if any(needle in wire for needle in needles):
             return
         time.sleep(0.02)
-    raise AssertionError(f"P2 wire.ndjson 未觀察到 TX：{needle!r}")
+    raise AssertionError(f"P2 wire.ndjson 未觀察到 TX：{needles!r}")
 
 
 def wait_rx_contains(evidence_dir: Path, needle: bytes, *, timeout_s: float = 10.0) -> None:
@@ -1468,6 +1470,26 @@ def _parse_shell_arg(value: str) -> str:
     return shlex.split(value)[0]
 
 
+#: 傳檔命令結尾印結果標記的部分：Python 與 0.5.2 以前只在成功時印，Rust 0.5.3 起成敗都印。
+_RESULT_MARK_RE = re.compile(
+    r" && (?:printf '%s\\n' 'SW_XFER_[A-Z0-9_]+_'\$\(\(6\*7\)\)|: end; echo 'SW_XFER_[A-Z0-9_]+_'\$\(\(42\+\$\?\)\))\Z"
+)
+
+
+def _command_body(command: str) -> str:
+    """去掉結尾印結果標記的部分；檔名裡相同的文字不受影響。"""
+    return _RESULT_MARK_RE.sub("", command)
+
+
+#: 讀 checksum 的命令：Rust 0.5.3 起從 stdin 讀，md5sum 的輸出印在兩個標記之間，標記都帶這次傳輸的隨機值，
+#: 在命令文字裡從隨機值的中間拆開。
+_MARKED_MD5_RE = re.compile(
+    r"\(set \+ex; printf SW_ft-(?P<head>\w{4})'(?P<tail>\w{4})=%s\\n' "
+    r"\"\$\(md5sum < (?P<path>.+); echo SW_(?P=head)\"(?P=tail)_\$\(\(42\+\$\?\)\)\"\)\"\)",
+    re.DOTALL,
+)
+
+
 def _target_command(command: str, files: dict[str, bytes], root: Path) -> tuple[bytes | None, bool]:
     if command == "hold":
         return None, True
@@ -1478,7 +1500,7 @@ def _target_command(command: str, files: dict[str, bytes], root: Path) -> tuple[
     if command.startswith("printf '%s' ") and " | base64 -d " in command:
         head, tail = command.split(" | base64 -d ", 1)
         encoded = _parse_shell_arg(head[len("printf '%s' "):])
-        op_and_path = tail.split(" &&", 1)[0]
+        op_and_path = _command_body(tail)
         if op_and_path.startswith(">> "):
             op, path_text = ">>", op_and_path[3:]
         elif op_and_path.startswith("> "):
@@ -1496,13 +1518,18 @@ def _target_command(command: str, files: dict[str, bytes], root: Path) -> tuple[
         else:
             remote_file.write_bytes(data)
         return b"SW_XFER_CHUNK_42\r\n", False
+    marked = _MARKED_MD5_RE.fullmatch(command)
+    if marked:
+        value = marked["head"] + marked["tail"]
+        digest = hashlib.md5(files.get(_parse_shell_arg(marked["path"]), b"")).hexdigest()
+        return f"SW_ft-{value}={digest}  -\r\nSW_{value}_42\r\n".encode("ascii"), False
     if command.startswith("md5sum "):
-        path = _parse_shell_arg(command[len("md5sum "):].split(" &&", 1)[0])
+        path = _parse_shell_arg(_command_body(command)[len("md5sum "):])
         data = files.get(path, b"")
         digest = hashlib.md5(data).hexdigest().encode("ascii")
         return digest + b"  " + path.encode("utf-8") + b"\r\nSW_XFER_MD5_42\r\n", False
     if command.startswith("mv "):
-        args = shlex.split(command.split(" &&", 1)[0])
+        args = shlex.split(_command_body(command))
         if len(args) == 3:
             source, destination = args[1:]
             files[destination] = files.pop(source, b"")
@@ -1510,7 +1537,7 @@ def _target_command(command: str, files: dict[str, bytes], root: Path) -> tuple[
             (root / Path(source).name).unlink(missing_ok=True)
             return b"SW_XFER_MV_42\r\n", False
     if command.startswith("rm -f "):
-        path = _parse_shell_arg(command[len("rm -f "):].split(" &&", 1)[0])
+        path = _parse_shell_arg(_command_body(command)[len("rm -f "):])
         files.pop(path, None)
         (root / Path(path).name).unlink(missing_ok=True)
         return b"SW_XFER_CLEANUP_42\r\n", False
@@ -1564,7 +1591,7 @@ def _dut_main(argv: list[str]) -> int:
             if hold:
                 holding = True
                 continue
-            # 送出的 chunk 指令只含 sentinel 前綴 `SW_XFER_CHUNK_`（數值於 target 端 `$((6*7))` 展開），
+            # 送出的 chunk 指令只含 sentinel 前綴 `SW_XFER_CHUNK_`（數值由 target 端的 shell 算出），
             # 不含 `SW_XFER_CHUNK_42` 全字；舊判斷永不成立，delay_ms 形同虛設。改為首個 chunk 延遲一次。
             if delay_ms and "SW_XFER_CHUNK_" in command:
                 time.sleep(delay_ms / 1000)

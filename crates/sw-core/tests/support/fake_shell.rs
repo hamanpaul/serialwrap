@@ -4,7 +4,7 @@
 //! 再依 `ShellCaps` 加入輸出與 prompt `# `。
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sw_core::file_transfer::templates as t;
@@ -25,8 +25,8 @@ pub struct ShellCaps {
     pub echo_stall_after_chars: Option<usize>,
     pub corrupt_md5: bool,
     pub mv_fails: bool,
-    /// 某 cmd_id 後綴不回 prompt。
-    pub drop_prompt_on: Option<&'static str>,
+    /// cmd_id 以此結尾的命令停在執行中：只有回顯，沒有輸出（也就沒有結果標記）、沒有 prompt。
+    pub stall_on: Option<&'static str>,
     pub inject_noise: Option<String>,
     /// 第 n 次（1 起算，含被拒的嘗試）送出回 `TxRejected`。
     pub reject_on_send_n: Option<(usize, TxRejection)>,
@@ -59,6 +59,33 @@ pub struct ShellCaps {
     pub log_period_waits: Option<usize>,
     /// issue 441：第 n 次（1 起算）`wait_for_regex_from` 回 `TxRejected`（等待被取消）。
     pub reject_wait_on_n: Option<(usize, TxRejection)>,
+    /// final-bugs F5：cmd_id 以該後綴結尾的命令不解譯，改依腳本分段進 RX（見 [`RxScript`]）。
+    pub rx_script: Option<(&'static str, RxScript)>,
+    /// final-bugs2 G1／G2：cmd_id 以該後綴結尾的命令照常執行，但 RX 依函式回傳的腳本抵達（見 [`RxTimeline`]）。
+    pub rx_timeline: Option<(&'static str, RxTimeline)>,
+}
+
+/// final-bugs2 G1／G2：由 `(命令, 命令的輸出與 prompt)` 決定這筆命令的 RX（含回顯）如何抵達。
+pub type RxTimeline = Arc<dyn Fn(&str, &str) -> RxScript + Send + Sync>;
+
+/// final-bugs F5：一筆命令送出後的 RX（含回顯與 prompt）逐段抵達的情形。等待先看目前的 RX，沒命中才收下一段，
+/// 所以停在回顯中途的那個時點看得到。
+#[derive(Clone, Default)]
+pub struct RxScript {
+    /// `(距前一段的虛擬時間, 文字)`；第一段在送出時立即進 RX。
+    pub segments: Vec<(Duration, String)>,
+    /// 第一次命中的等待返回之後、引擎讀 RX 之前才抵達的文字。
+    pub after_first_hit: Option<String>,
+}
+
+impl RxScript {
+    /// 各段依序抵達，不計時間。
+    pub fn of(segments: &[&str]) -> Self {
+        RxScript {
+            segments: segments.iter().map(|s| (Duration::ZERO, s.to_string())).collect(),
+            after_first_hit: None,
+        }
+    }
 }
 
 impl ShellCaps {
@@ -72,7 +99,7 @@ impl ShellCaps {
             echo_stall_after_chars: None,
             corrupt_md5: false,
             mv_fails: false,
-            drop_prompt_on: None,
+            stall_on: None,
             inject_noise: None,
             reject_on_send_n: None,
             probe_shell_error: false,
@@ -90,6 +117,8 @@ impl ShellCaps {
             log_per_wait: None,
             log_period_waits: None,
             reject_wait_on_n: None,
+            rx_script: None,
+            rx_timeline: None,
         }
     }
     pub fn openssl_only() -> Self {
@@ -139,6 +168,9 @@ pub struct FakeShell {
     prerendered: Option<(String, String, String)>,
     /// 目前這一行命令不回 prompt（`run` 內設定，`execute` 讀取後清除）。
     suppress_prompt: bool,
+    /// final-bugs F5：尚未抵達的腳本 RX（[`ShellCaps::rx_script`]）。
+    script: VecDeque<(Duration, String)>,
+    script_after_hit: Option<String>,
 }
 
 impl FakeShell {
@@ -161,6 +193,8 @@ impl FakeShell {
             flood_waits: 0,
             prerendered: None,
             suppress_prompt: false,
+            script: VecDeque::new(),
+            script_after_hit: None,
         }
     }
     pub fn put_file(&mut self, path: &str, data: &[u8]) {
@@ -191,6 +225,11 @@ impl FakeShell {
     pub fn prerender(&mut self, cmd: &str, cmd_id: &str) {
         let out = self.render(cmd, Some(cmd_id));
         self.prerendered = Some((cmd.to_string(), cmd_id.to_string(), out));
+    }
+
+    /// 腳本 RX 是否還有沒抵達的部分（引擎在命令做完之前就離開）。
+    pub fn script_pending(&self) -> bool {
+        !self.script.is_empty() || self.script_after_hit.is_some()
     }
 
     /// 預先產生的輸出是否仍未被送出的命令取用。
@@ -247,6 +286,34 @@ impl FakeShell {
         }
     }
 
+    /// 腳本 RX 的等待：先比對再收下一段；時間推進到命中那一刻，或整個 `timeout`。
+    fn wait_script(&mut self, re: &PyRegex, from_offset: u64, timeout: Duration) -> bool {
+        let mut left = timeout;
+        loop {
+            if re.search(&self.rx_text_from(from_offset)).is_some() {
+                if let Some(late) = self.script_after_hit.take() {
+                    self.append_rx(&late);
+                }
+                return true;
+            }
+            match self.script.front_mut() {
+                Some((delay, _)) if *delay <= left => {
+                    let (delay, text) = self.script.pop_front().expect("剛看過第一段");
+                    left -= delay;
+                    self.now_ns += delay.as_nanos() as u64;
+                    self.append_rx(&text);
+                }
+                front => {
+                    if let Some((delay, _)) = front {
+                        *delay -= left;
+                    }
+                    self.now_ns += left.as_nanos() as u64;
+                    return false;
+                }
+            }
+        }
+    }
+
     fn check_reject(&mut self) -> Result<(), TransferAbort> {
         self.attempts += 1;
         if let Some((n, r)) = self.caps.reject_on_send_n {
@@ -261,6 +328,27 @@ impl FakeShell {
         self.commands.push(cmd.to_string());
         if let Some(id) = cmd_id {
             self.cmd_ids.push(id.to_string());
+        }
+        assert!(!self.script_pending(), "上一筆命令的 RX 還沒到齊就送出 {cmd_id:?}");
+        let mut script = None;
+        if let Some((suffix, fixed)) = &self.caps.rx_script {
+            if cmd_id.is_some_and(|id| id.ends_with(suffix)) {
+                script = Some(fixed.clone());
+            }
+        }
+        if let Some((suffix, timeline)) = self.caps.rx_timeline.clone() {
+            if cmd_id.is_some_and(|id| id.ends_with(suffix)) {
+                let out = self.render(cmd, cmd_id);
+                script = Some(timeline(cmd, &out));
+            }
+        }
+        if let Some(script) = script {
+            self.script = script.segments.into();
+            self.script_after_hit = script.after_first_hit;
+            if let Some((_, first)) = self.script.pop_front() {
+                self.append_rx(&first);
+            }
+            return;
         }
         if let Some(limit) = self.caps.line_limit {
             if cmd.chars().count() > limit {
@@ -300,43 +388,53 @@ impl FakeShell {
         if let Some(noise) = &self.caps.inject_noise {
             out.push_str(noise);
         }
+        if self.caps.stall_on.is_some_and(|suffix| cmd_id.is_some_and(|id| id.ends_with(suffix))) {
+            return out;
+        }
         out.push_str(&self.run(cmd));
-        let suppressed = std::mem::take(&mut self.suppress_prompt);
-        let dropped = suppressed
-            || match (self.caps.drop_prompt_on, cmd_id) {
-                (Some(suffix), Some(id)) => id.ends_with(suffix),
-                _ => false,
-            };
-        if !dropped {
+        if !std::mem::take(&mut self.suppress_prompt) {
             out.push_str("# ");
         }
         out
     }
 
+    /// 命令的輸出。會印結束碼的命令（[`status_mark`]）不論成敗都印標記；命令本身有語法錯誤時整行都不執行，沒有標記。
     fn run(&mut self, cmd: &str) -> String {
-        if cmd == t::decoder_probe_command() {
+        let mut out = self.run_body(cmd);
+        if let Some(prefix) = status_mark(cmd) {
+            if !out.contains("syntax error") && !out.ends_with("_42\n") {
+                out.push_str(&format!("{prefix}43\n"));
+            }
+        }
+        out
+    }
+
+    fn run_body(&mut self, cmd: &str) -> String {
+        let is = |template: &str| cmd == template || cmd == t::with_status(template);
+        if is(&t::decoder_probe_command()) {
             return self.probe(cmd, "SW_XFER_DECODER_B64_42", "SW_XFER_DECODER_OPENSSL_42");
         }
-        if cmd == t::encoder_probe_command() {
+        if is(&t::encoder_probe_command()) {
             return self.probe(cmd, "SW_XFER_ENCODER_B64_42", "SW_XFER_ENCODER_OPENSSL_42");
         }
         if let Some(rest) = cmd.strip_prefix("printf '%s' ") {
             return self.run_chunk(rest);
         }
-        if let Some(rest) = cmd.strip_prefix("md5sum ") {
-            let (path, _) = unquote_first(rest);
+        if let Some((path, before, after)) = md5_target(cmd) {
+            // 失敗時 md5sum 沒有輸出，結果標記緊接在 `before` 後面（由 `run` 補上）。
             if !self.caps.md5sum {
-                return "sh: md5sum: not found\n".into();
+                return format!("sh: md5sum: not found\n{before}");
             }
             return match self.files.get(&path) {
-                None => format!("md5sum: {path}: No such file or directory\n"),
+                None => format!("md5sum: {path}: No such file or directory\n{before}"),
                 Some(d) => {
                     let mut h = t::md5_hex(d);
                     if self.caps.corrupt_md5 {
                         let first = if h.starts_with('0') { "1" } else { "0" };
                         h.replace_range(..1, first);
                     }
-                    format!("{h}  {path}\n{}\n", t::MD5_SENTINEL)
+                    let end = status_mark(cmd).map_or(t::MD5_SENTINEL.into(), |prefix| format!("{prefix}42"));
+                    format!("{before}{h}{after}\n{end}\n")
                 }
             };
         }
@@ -473,7 +571,28 @@ impl FakeShell {
     }
 }
 
-/// 解析一個 shell 詞（支援 `'…'`、`"…"`、裸字元拼接），回傳 (值, 剩餘)。
+/// 讀 checksum 的命令 → `(檔案, digest 之前, digest 之後)`；其他命令為 `None`。
+///
+/// 兩種寫法：`md5sum <檔案>`（Python 的樣板），以及先印這次傳輸的標記、讓 `md5sum` 讀 stdin 的寫法。後者在真的 shell 上的
+/// 輸出見 `v053_final_bugs2.rs` 的 `j5_checksum_does_not_depend_on_the_state_of_the_shell`。
+fn md5_target(cmd: &str) -> Option<(String, String, String)> {
+    if let Some(rest) = cmd.strip_prefix("md5sum ") {
+        let (path, _) = unquote_first(rest);
+        return Some((path.clone(), String::new(), format!("  {path}")));
+    }
+    let (id, rest) = cmd.split_once(" printf SW_")?.1.split_once("=%s")?;
+    let (path, _) = unquote_first(rest.split_once("$(md5sum < ")?.1);
+    let [mark, _] = t::checksum_marks(&id.replace('\'', ""));
+    Some((path, mark, "  -".to_string()))
+}
+
+/// 不論成敗都印標記的命令（[`t::with_status`]、[`t::checksum_command`]）所用的標記前綴；其他命令為 `None`。
+pub fn status_mark(cmd: &str) -> Option<String> {
+    let (head, _) = cmd.rsplit_once("$((42+$?))")?;
+    Some(head.rsplit(' ').next()?.replace(['\'', '"'], ""))
+}
+
+/// 解析一個 shell 詞（支援 `'…'`、`"…"`、裸字元拼接；遇到空白或 `;` 結束），回傳 (值, 剩餘)。
 fn unquote_first(s: &str) -> (String, &str) {
     let mut out = String::new();
     let mut i = 0;
@@ -490,7 +609,7 @@ fn unquote_first(s: &str) -> (String, &str) {
                 out.push_str(&s[i + 1..j]);
                 i = j + 1;
             }
-            ' ' => break,
+            ' ' | ';' => break,
             _ => {
                 out.push(c);
                 i += c.len_utf8();
@@ -567,6 +686,10 @@ impl TransferPort for FakeShell {
         Ok(())
     }
 
+    fn mono_ns(&self) -> u64 {
+        self.now_ns
+    }
+
     fn rx_snapshot_len(&self) -> u64 {
         self.trimmed + self.rx.chars().count() as u64
     }
@@ -598,6 +721,9 @@ impl TransferPort for FakeShell {
         }
         if timeout.is_zero() {
             return Ok(false);
+        }
+        if self.script_pending() {
+            return Ok(self.wait_script(re, from_offset, timeout));
         }
         let released = self.release(timeout);
         if let Some((suffix, log)) = self.caps.log_per_wait.clone() {

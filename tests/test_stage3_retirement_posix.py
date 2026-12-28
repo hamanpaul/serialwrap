@@ -347,7 +347,7 @@ def _assert_stage3_manifest(manifest: dict[str, Any], vdir: Path, *, dev: bool) 
     assert manifest["pairing"] == {"rule": "exact", "cli_version": BUNDLE_VERSION, "daemon_version": BUNDLE_VERSION}
 
     components = manifest["components"]
-    assert set(components) == {"cli", "daemon", "assets", "supervisor"}, "退役 manifest 不得有 python_cli_delegate"
+    assert set(components) == {"cli", "daemon", "assets", "supervisor"} | (set() if dev else {"share"}), "退役 manifest 不得有 python_cli_delegate"
     assert "python_cli_delegate" not in components
     daemon = components["daemon"]
     assert set(daemon) == STAGE3_DAEMON_KEYS, f"daemon 只有 rust launcher 與 code_fingerprint：{sorted(daemon)}"
@@ -360,6 +360,11 @@ def _assert_stage3_manifest(manifest: dict[str, Any], vdir: Path, *, dev: bool) 
     assert components["cli"]["version"] == BUNDLE_VERSION
     assert components["cli"]["path"] == "bin/serialwrap"
     assert components["cli"]["sha256"] == _sha256(vdir / "bin" / "serialwrap")
+    # 分享連線端只隨正式套件出貨；manifest 宣告的就是版本根內那一支。
+    helper = "bin/serialwrap-share-client"
+    assert (vdir / helper).exists() != dev
+    if not dev:
+        assert components["share"] == {"helper": {"path": helper, "sha256": _sha256(vdir / helper)}}
 
     jsonschema.Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8"))).validate(manifest)
 

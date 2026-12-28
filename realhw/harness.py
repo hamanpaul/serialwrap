@@ -374,7 +374,16 @@ class Ctx:
 
 
 # C5：bench 本身缺的條件（不是工具或版本缺項）。鍵為能力名稱，值為三個入口共用的說明。
-UNSUPPORTED_CAPS = {"second_board": "環境不支援：需要兩塊板"}
+UNSUPPORTED_CAPS = {
+    "second_board": "環境不支援：需要兩塊板",
+    # issue 414：分享案例的測試台；由 regression 的 preflight 依 testbed ``share_bench`` 判定。
+    "share_bench": "環境不支援：需要原生 Windows 與 testbed share_bench",
+    "share_guest": "環境不支援：需要另一個 NAT 後面的受邀端",
+    "share_tera_term": "環境不支援：需要可操作的 Tera Term 5 桌面",
+    "share_other_user": "環境不支援：需要以另一個使用者占用 COM",
+    "share_io_trace": "環境不支援：需要 OS 開檔追蹤與第二個 COM",
+    "share_vm": "環境不支援：需要可重開的乾淨 Windows VM",
+}
 
 
 def capability_note(req: str) -> str:

@@ -17,10 +17,12 @@ pub mod device_source;
 pub mod device_watcher;
 mod daemon_allocator;
 pub mod diag;
+mod dir_names;
 #[cfg(feature = "test-fakes")]
 pub mod fakes;
 pub mod fs_ops;
 pub mod lock;
+pub mod ordered;
 pub mod osstr;
 pub mod path_norm;
 pub mod proc_scan;
@@ -34,6 +36,11 @@ pub mod proc_holders {
 pub mod rpc_transport;
 pub mod select;
 pub mod serial;
+pub mod share_device;
+pub mod share_client;
+pub mod share_host;
+pub mod share_pipe;
+pub mod share_root;
 pub mod service_ctl;
 pub mod signal;
 pub mod spool;
@@ -317,6 +324,7 @@ pub fn native_client() -> ClientPlatform {
 /// （CLI 體積守門，編排者 12-26 裁決）。Windows 與 [`native`] 相同。
 pub fn native_daemon() -> Platform {
     daemon_allocator::configure();
+    daemon_allocator::reserve_fd_table();
     let p = native();
     #[cfg(unix)]
     let p = Platform {

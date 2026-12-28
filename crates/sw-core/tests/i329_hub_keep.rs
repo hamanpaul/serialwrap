@@ -161,7 +161,7 @@ fn l3_input_barrier_drains_unread_pty_input() {
     h.settle();
     h.stall();
     c.push_input(b"typed-while-released");
-    h.hub.input_barrier(1);
+    assert!(h.hub.input_barrier(1));
     h.unstall();
     h.settle();
     assert_eq!(input_bytes(&h, &c.client_id()), b"early".to_vec(), "屏障前讀到的字不得以輸入送出");
@@ -193,8 +193,8 @@ fn l3_input_barrier_drains_unread_pty_input() {
 fn l3_input_barrier_without_consoles_and_coalesced() {
     let h = HubHarness::pty("COM0");
     h.stall();
-    h.hub.input_barrier(3);
-    h.hub.input_barrier(4);
+    assert!(h.hub.input_barrier(3));
+    assert!(h.hub.input_barrier(4));
     h.unstall();
     h.settle();
     let got = barriers(&h);

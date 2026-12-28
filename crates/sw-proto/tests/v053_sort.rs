@@ -43,6 +43,45 @@ fn long_permutation_matches_stable_oracle_without_quadratic_comparisons() {
     assert!(comparisons < actual.len() * 64, "比較次數 {comparisons}");
 }
 
+/// 合併的每一種段長與不滿整段的尾端：各長度與輸入形狀都和標準庫的穩定排序相同。
+#[test]
+fn every_short_length_matches_slice_for_each_input_shape() {
+    let mut seed = 5u64;
+    for len in 0..70usize {
+        for shape in 0..4 {
+            let input: Vec<(u64, usize)> = (0..len)
+                .map(|i| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let key = match shape {
+                        0 => (seed >> 33) % 5,
+                        1 => i as u64 / 3,
+                        2 => (len - i) as u64 / 2,
+                        _ => seed >> 33,
+                    };
+                    (key, i)
+                })
+                .collect();
+            let mut expected = input.clone();
+            expected.sort_by_key(|row| row.0);
+            let mut actual = input;
+            stable_sort_by_key(&mut actual, |row| row.0);
+            assert_eq!(actual, expected, "長度 {len}、形狀 {shape}");
+        }
+    }
+}
+
+/// 命令紀錄淘汰等輸入平常就依時間排好：不得多花比較。
+#[test]
+fn sorted_input_is_compared_once_per_neighbour() {
+    let mut values: Vec<usize> = (0..512).map(|i| i / 2).collect();
+    let mut comparisons = 0;
+    stable_sort_by(&mut values, |a, b| {
+        comparisons += 1;
+        a.cmp(b)
+    });
+    assert_eq!(comparisons, 511);
+}
+
 #[test]
 fn comparator_panic_leaves_owned_values_intact() {
     let mut values = vec![String::from("丙"), String::from("甲"), String::from("乙")];

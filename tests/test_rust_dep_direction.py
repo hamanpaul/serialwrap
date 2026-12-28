@@ -25,6 +25,7 @@ OK_LAYOUT: dict[str, list[tuple[str, str]]] = {
     "sw-daemon": [("sw-core", "normal"), ("sw-proto", "normal"), ("sw-pal", "normal")],
     "sw-cli": [("sw-proto", "normal"), ("sw-pal", "normal"), ("sw-pal", "dev")],
     "sw-com0com-helper": [("sw-pal", "normal")],
+    "sw-share": [],
 }
 
 
@@ -94,6 +95,9 @@ VIOLATIONS = [
     ("proto_to_pal", _plus(OK_LAYOUT, "sw-proto", ("sw-pal", "normal")), "sw-proto -> sw-pal"),
     ("core_to_cli", _plus(OK_LAYOUT, "sw-core", ("sw-cli", "normal")), "sw-core -> sw-cli"),
     ("daemon_to_cli", _plus(OK_LAYOUT, "sw-daemon", ("sw-cli", "normal")), "sw-daemon -> sw-cli"),
+    ("cli_to_share", _plus(OK_LAYOUT, "sw-cli", ("sw-share", "normal")), "sw-cli -> sw-share"),
+    ("daemon_to_share", _plus(OK_LAYOUT, "sw-daemon", ("sw-share", "normal")), "sw-daemon -> sw-share"),
+    ("share_to_cli", _plus(OK_LAYOUT, "sw-share", ("sw-cli", "normal")), "sw-share -> sw-cli"),
     ("core_to_libc", _plus(OK_LAYOUT, "sw-core", ("libc", "normal")), "sw-core -> libc"),
 ]
 
@@ -115,6 +119,7 @@ def test_missing_member_is_tool_error(tmp_path):
         "sw-daemon": [("sw-core", "normal")],
         "sw-client": [("sw-core", "normal")],
         "sw-com0com-helper": [("sw-pal", "normal")],
+        "sw-share": [],
     }
     ws = _make_ws(tmp_path, layout)
     r = _run(ws)

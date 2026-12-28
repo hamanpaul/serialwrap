@@ -170,15 +170,15 @@ fn mutating_methods() -> Vec<String> {
 type Fs = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 
 fn words(cmd: &str) -> Vec<String> {
-    cmd.split(' ').map(|w| w.replace('\'', "")).collect()
+    cmd.split(' ').map(|w| w.replace('\'', "").trim_end_matches(';').to_string()).collect()
 }
 
 /// busybox shell 的最小解譯（只認 T3 樣板；同 `file_transfer_rpc.rs`）；回傳 prompt 之前的輸出。
 fn mini_shell(fs: &Fs, cmd: &str) -> String {
-    if cmd == t::decoder_probe_command() {
+    if cmd == t::with_status(&t::decoder_probe_command()) {
         return format!("{}\r\n", t::DECODER_B64_SENTINEL);
     }
-    if cmd == t::encoder_probe_command() {
+    if cmd == t::with_status(&t::encoder_probe_command()) {
         return format!("{}\r\n", t::ENCODER_B64_SENTINEL);
     }
     let w = words(cmd);
@@ -194,9 +194,13 @@ fn mini_shell(fs: &Fs, cmd: &str) -> String {
             }
             format!("{}\r\n", t::CHUNK_SENTINEL)
         }
-        Some("md5sum") => {
-            let data = fs.get(&w[1]).cloned().unwrap_or_default();
-            format!("{}  {}\r\n{}\r\n", t::md5_hex(&data), w[1], t::MD5_SENTINEL)
+        Some("(set") => {
+            // (set …; printf SW_<id>=%s\n "$(md5sum < <path>; …)")，引號開在 id 的中間
+            let at = w.iter().position(|word| word == "<").expect("md5sum < <path>");
+            let data = fs.get(&w[at + 1]).cloned().unwrap_or_default();
+            let mark = w.iter().find_map(|word| word.strip_prefix("SW_")).expect("checksum 的標記");
+            let [mark, end] = t::checksum_marks(mark.split('=').next().unwrap_or_default());
+            format!("{mark}{}  -\r\n{end}42\r\n", t::md5_hex(&data))
         }
         Some("mv") => {
             let data = fs.remove(&w[1]).unwrap_or_default();
@@ -237,7 +241,7 @@ impl XferShell {
             held_finalize.clone(),
         );
         dev.on_tx_match(
-            "SW_XFER_",
+            "SW_",
             Box::new(move |line: &[u8]| {
                 let cmd = String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']).to_string();
                 c.lock().unwrap().push(cmd.clone());

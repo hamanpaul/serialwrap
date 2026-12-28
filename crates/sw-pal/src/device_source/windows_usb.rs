@@ -1,7 +1,7 @@
 //! issue 322（SC-41）：USB 識別、條件比對與 Windows 裝置篩選；僅讀 RegistryView，不開埠。
 use std::collections::{HashMap, HashSet};
 use super::windows_model::{exclude_bluetooth, RegistryView};
-use crate::traits::DeviceInfo;
+use crate::traits::{DeviceInfo, PalResult};
 
 const ENUM: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Enum";
 
@@ -22,15 +22,33 @@ pub struct UsbExclusion {
 
 impl UsbExclusion {
     /// 一筆內為 AND，多筆由呼叫端取 OR；空條件絕不匹配。
-    pub fn matches(&self, id: &UsbIdentity) -> bool {
-        fn equal(want: &Option<String>, actual: Option<&str>) -> bool {
-            want.as_ref().is_none_or(|w| actual.is_some_and(|a| w.to_lowercase() == a.to_lowercase()))
+    pub fn matches(&self, id: &UsbIdentity) -> bool { self.fits(id, false, false) }
+    /// 讀不到的欄位可能正好是規則要的值；這樣假設仍會命中，就無法斷定這塊板不在規則內。
+    /// 已查明沒有值的欄位不算讀不到。
+    pub fn undecided(&self, id: &UsbIdentity, unread: &Unread) -> bool { self.fits(id, unread.serial, unread.location) }
+    fn fits(&self, id: &UsbIdentity, serial: bool, location: bool) -> bool {
+        fn equal(want: &Option<String>, actual: Option<&str>, unread: bool) -> bool {
+            want.as_ref().is_none_or(|w| unread || actual.is_some_and(|a| w.to_lowercase() == a.to_lowercase()))
         }
         (self.vid_pid.is_some() || self.serial.is_some() || self.location.is_some())
-            && equal(&self.vid_pid, Some(&id.vid_pid))
-            && equal(&self.serial, id.serial.as_deref())
-            && equal(&self.location, id.location.as_deref())
+            && equal(&self.vid_pid, Some(&id.vid_pid), false)
+            && equal(&self.serial, id.serial.as_deref(), serial)
+            && equal(&self.location, id.location.as_deref(), location)
     }
+}
+
+/// 查詢某一個 COM 時，哪些缺少的內容是因為讀取失敗，而不是真的沒有。其他裝置的欄位讀不到不算在內。
+#[derive(Default)]
+pub struct Unread {
+    com: String,
+    /// 這個 COM 的身分可能被藏住：在場清單、裝置列舉或某個 PortName 讀不到。
+    pub identity: bool,
+    /// 序號要由 USB 父節點核對，而列舉父節點失敗。
+    pub serial: bool,
+    pub location: bool,
+}
+impl Unread {
+    pub fn of(com: &str) -> Self { Self { com: com.into(), ..Self::default() } }
 }
 
 fn vid_pid(id: &str) -> Option<String> {
@@ -48,28 +66,45 @@ fn vid_pid(id: &str) -> Option<String> {
 /// 以 Enum\USB／Enum\FTDIBUS 的 Device Parameters\PortName 反查 COM。
 /// 登錄讀取失敗、無 USB 識別或同 COM 對到不同 instance 時不猜測；呼叫端依 U4 維持接管。
 pub fn read_usb_identities(view: &dyn RegistryView) -> HashMap<String, UsbIdentity> {
-    let Ok(present) = view.present_instances() else { return HashMap::new(); };
+    read_usb_identities_noting(view, &mut Unread::default())
+}
+/// 同 [`read_usb_identities`]，另外記下 `unread` 指定的那個 COM 有哪些內容讀不到。
+pub fn read_usb_identities_noting(view: &dyn RegistryView, unread: &mut Unread) -> HashMap<String, UsbIdentity> {
+    let Ok(present) = view.present_instances() else { unread.identity = true; return HashMap::new(); };
     let present: HashSet<_> = present.into_iter().map(|id| id.to_ascii_uppercase()).collect();
-    read_usb_identities_present(view, &present)
+    read_usb_identities_present(view, &present, unread)
 }
 
 // 掃描器將本輪的 PnP 快照傳入，避免讀樹時再次查詢、混用兩輪身分。
-fn read_usb_identities_present(view: &dyn RegistryView, present: &HashSet<String>) -> HashMap<String, UsbIdentity> {
+fn read_usb_identities_present(view: &dyn RegistryView, present: &HashSet<String>, unread: &mut Unread) -> HashMap<String, UsbIdentity> {
+    fn noted<T: Default>(read: PalResult<T>, failed: &mut bool) -> T {
+        *failed |= read.is_err();
+        read.unwrap_or_default()
+    }
     let mut nodes = Vec::new();
+    // 列舉失敗的 USB 型號，FTDI 的父節點可能就在裡面；空字串代表整個 USB 分支。
+    let mut hidden = Vec::new();
     for bus in ["USB", "FTDIBUS"] {
         let root = format!("{ENUM}\\{bus}");
-        for id in view.enum_subkeys(&root).unwrap_or_default() {
+        let mut lost = false;
+        let ids = noted(view.enum_subkeys(&root), &mut lost);
+        if lost { hidden.push((bus, String::new())); }
+        for id in ids {
             let Some(vp) = vid_pid(&id) else { continue; };
-            for instance in view.enum_subkeys(&format!("{root}\\{id}")).unwrap_or_default() {
+            let mut lost = false;
+            let instances = noted(view.enum_subkeys(&format!("{root}\\{id}")), &mut lost);
+            if lost { hidden.push((bus, vp.clone())); }
+            for instance in instances {
                 // PortName 會留在離線裝置的登錄列；必須先核對目前在場的 PnP instance。
                 if !present.contains(&format!("{bus}\\{id}\\{instance}").to_ascii_uppercase()) { continue; }
                 let path = format!("{root}\\{id}\\{instance}");
-                let location = view.query_string(&path, "LocationInformation").ok().flatten();
-                let port = view.query_string(&format!("{path}\\Device Parameters"), "PortName").ok().flatten();
+                let location = view.query_string(&path, "LocationInformation").ok();
+                let port = noted(view.query_string(&format!("{path}\\Device Parameters"), "PortName"), &mut unread.identity);
                 nodes.push((bus, id.clone(), instance, vp.clone(), location, port));
             }
         }
     }
+    unread.identity |= !hidden.is_empty();
     let mut found = HashMap::new();
     let mut ambiguous = HashSet::new();
     for (bus, id, instance, vp, location, port) in &nodes {
@@ -81,7 +116,8 @@ fn read_usb_identities_present(view: &dyn RegistryView, present: &HashSet<String
         }
         if ambiguous.contains(&port) { continue; }
         let mut serial = None;
-        let mut location = location.clone();
+        let (mut location, mut lost) = (location.clone().flatten(), location.is_none());
+        let mine = port == unread.com;
         if *bus == "USB" {
             // 含 & 的 instance 為 Windows 產生的位置識別，不能當作硬體序號。
             if !instance.contains('&') { serial = Some(instance.clone()); }
@@ -95,9 +131,16 @@ fn read_usb_identities_present(view: &dyn RegistryView, present: &HashSet<String
             }).collect();
             if parents.len() == 1 {
                 serial = Some(parents[0].2.clone());
-                if location.is_none() { location = parents[0].4.clone(); }
+                if location.is_none() {
+                    lost |= parents[0].4.is_none();
+                    location = parents[0].4.clone().flatten();
+                }
+            } else if mine && hidden.iter().any(|(b, v)| *b == "USB" && (v.is_empty() || v == vp)) {
+                unread.serial = true;
+                lost |= location.is_none();
             }
         }
+        if mine { unread.location = lost; }
         let identity = UsbIdentity {
             vid_pid: vp.clone(), instance: format!("{bus}\\{id}\\{instance}"), serial, location,
         };
@@ -141,7 +184,7 @@ impl WindowsUsbFilter {
                         self.identities.clear();
                     }
                     if candidates.iter().any(|com| !self.identities.contains_key(&com.to_ascii_uppercase())) {
-                        let mut ids = read_usb_identities_present(view, &present);
+                        let mut ids = read_usb_identities_present(view, &present, &mut Unread::default());
                         for com in &candidates {
                             let key = com.to_ascii_uppercase();
                             if !self.identities.contains_key(&key) { self.identities.insert(key.clone(), ids.remove(&key)); }

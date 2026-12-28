@@ -41,8 +41,9 @@ else
 fi
 """
 
-# 假的測試執行檔：列出 staging 資料根下的所有檔案（相對路徑）。
+# 假的測試執行檔：列出 staging 資料根下的所有檔案（相對路徑），並記下收到的配對路徑設定與執行位置。
 FAKE_EXE = r"""#!/usr/bin/env bash
+printf '%s\n' "${SW_TEST_SHARE_PAIR_DIR-<unset>}" "$PWD" "${WSLENV-}" "${entry-<unset>}" > "$FAKE_DIR/pair_env.txt"
 cd "$SW_TEST_DATA_DIR" || exit 97
 find . -type f -printf '%P\n' | sort > "$FAKE_DIR/staged.txt"
 """
@@ -59,7 +60,9 @@ def _scanned_rust_sources() -> set[str]:
     return found
 
 
-def _staged(tmp_path: Path, exe_name: str, *, lifecycle: bool = False) -> set[str]:
+def _staged(
+    tmp_path: Path, exe_name: str, share_pair: bool = False, *, lifecycle: bool = False, **extra: str
+) -> set[str]:
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name, body in {"cmd.exe": FAKE_CMD, "wslpath": FAKE_WSLPATH, "fsutil.exe": "#!/usr/bin/env bash\nexit 0\n"}.items():
@@ -69,6 +72,15 @@ def _staged(tmp_path: Path, exe_name: str, *, lifecycle: bool = False) -> set[st
     (tmp_path / "lad").mkdir()
     exe = tmp_path / exe_name
     body = FAKE_EXE
+    if share_pair:
+        pair = tmp_path / "artifact-triple/debug"
+        pair.mkdir(parents=True)
+        for name in ("serialwrap.exe", "serialwrap-share-client.exe"):
+            (pair / name).write_text(name, encoding="utf-8")
+        cargo = bindir / "cargo"
+        cargo.write_text("#!/usr/bin/env python3\nimport json, os\nfrom pathlib import Path\np = Path(os.environ['FAKE_DIR']) / 'artifact-triple/debug'\nfor name in ('serialwrap', 'serialwrap-share-client'):\n print(json.dumps({'reason':'compiler-artifact','target':{'name':name,'kind':['bin']},'executable':str(p / (name + '.exe'))}))\n", encoding="utf-8")
+        cargo.chmod(0o755)
+        body = "#!/usr/bin/env bash\nfor name in serialwrap.exe serialwrap-share-client.exe; do\n test -f \"$name\" || exit 96\n test \"$(cat \"$name\")\" = \"$name\" || exit 95\ndone\n" + FAKE_EXE
     if lifecycle:
         # 只列印自己的 staging；假 .exe 都是文字資料，絕不啟動 Windows 程式。
         body += '\nfind "$(dirname "$SW_TEST_DATA_DIR")" -maxdepth 1 -type f -printf "%f\\n" | sort > "$FAKE_DIR/binaries.txt"\n'
@@ -76,7 +88,7 @@ def _staged(tmp_path: Path, exe_name: str, *, lifecycle: bool = False) -> set[st
     exe.chmod(0o755)
     clean = [p for p in os.environ["PATH"].split(":") if not p.startswith("/mnt/")]
     env = {key: value for key, value in os.environ.items() if not key.startswith(("SW_WIN_", "SW_TEST_"))}
-    env.update(PATH=":".join([str(bindir), *clean]), FAKE_DIR=str(tmp_path), SW_WIN_PROBE_DELAYS="0 0 0")
+    env.update(PATH=":".join([str(bindir), *clean]), FAKE_DIR=str(tmp_path), SW_WIN_PROBE_DELAYS="0 0 0", **extra)
     if lifecycle:
         products = tmp_path / "formal-products"
         products.mkdir()
@@ -112,6 +124,38 @@ def test_runner_stages_the_unicode_name_table_for_the_sw_proto_lib_tests(tmp_pat
     staged = _staged(tmp_path, "sw_proto-0123456789abcdef.exe")
     assert TSV in staged, f"sw-proto lib 測試在執行期讀 {TSV}，staging 缺少此檔"
     assert (tmp_path / "staged.txt").is_file()
+
+
+@needs_bash
+def test_share_connect_stages_cargo_reported_pair_without_windows_cargo(tmp_path: Path) -> None:
+    """建置在 WSL 端完成；staging 只帶 Cargo 回報的配對入口，Windows 不需 Cargo。
+
+    外層 WSLENV 殘留同名項目（任何旗標、任意重複）時，仍只能以一筆 `/p` 轉送；其他項目原樣保留。
+    """
+    unrelated = ["KEEP_A/p", "SW_TEST_SHARE_PAIR_DIR_OLD/w", "KEEP_B"]
+    inherited = [unrelated[0], "SW_TEST_SHARE_PAIR_DIR", unrelated[1], "SW_TEST_SHARE_PAIR_DIR/w", unrelated[2]]
+    _staged(tmp_path, "share_connect-0123456789abcdef.exe", share_pair=True, entry="fixture", WSLENV=":".join(inherited))
+    pair, cwd, wslenv, caller_entry = (tmp_path / "pair_env.txt").read_text(encoding="utf-8").splitlines()
+    assert pair == cwd, "runner 必須把本次 staging 明確傳給測試；沒有設定時測試會改由 Cargo 建置"
+    entries = wslenv.split(":")
+    forwarded = [entry for entry in entries if entry.split("/")[0] == "SW_TEST_SHARE_PAIR_DIR"]
+    assert forwarded == ["SW_TEST_SHARE_PAIR_DIR/p"], "配對路徑必須轉成 Windows 路徑後送達"
+    assert [entry for entry in entries if entry in unrelated] == unrelated, "無關的外層轉送項目不得更動"
+    assert caller_entry == "fixture", "runner 的迴圈變數不得改寫呼叫者匯出的同名環境變數"
+
+
+@needs_bash
+def test_runner_does_not_pass_a_share_pair_to_other_executables(tmp_path: Path) -> None:
+    """外層殘留的設定（變數值與 WSLENV 項目）不得流入沒有配對產物的測試執行檔。"""
+    unrelated = ["KEEP_A/p", "KEEP_B"]
+    inherited = ["SW_TEST_SHARE_PAIR_DIR", unrelated[0], "SW_TEST_SHARE_PAIR_DIR/p", unrelated[1]]
+    _staged(
+        tmp_path, "endpoint_resolve-0123456789abcdef.exe", SW_TEST_SHARE_PAIR_DIR="/stale", WSLENV=":".join(inherited)
+    )
+    pair, _, wslenv, _ = (tmp_path / "pair_env.txt").read_text(encoding="utf-8").splitlines()
+    assert pair == "<unset>"
+    assert "SW_TEST_SHARE_PAIR_DIR" not in wslenv
+    assert [entry for entry in wslenv.split(":") if entry in unrelated] == unrelated, "無關的外層轉送項目不得更動"
 
 
 @needs_bash

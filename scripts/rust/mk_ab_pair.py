@@ -258,6 +258,13 @@ def _load_candidate(candidate: Path) -> tuple[bytes, dict[str, Any]]:
             raise PairError(EXIT_INPUT, f"candidate {label} component is invalid")
         if not stat.S_ISREG(_lstat_mode(candidate / rel)):
             raise PairError(EXIT_INPUT, f"candidate {label} file is not a regular file")
+    share = _get(doc, "components", "share")
+    if share is not None:
+        helper = _get(doc, "components", "share", "helper")
+        if (not isinstance(helper, dict) or helper.get("path") != ab_pair_tree.SHARE_HELPER
+                or not _is_hex64(helper.get("sha256"))
+                or not stat.S_ISREG(_lstat_mode(candidate / ab_pair_tree.SHARE_HELPER))):
+            raise PairError(EXIT_INPUT, "candidate share helper component is invalid")
     return data, doc
 
 
@@ -667,11 +674,16 @@ def _check_cli_bytes(staging: Path, candidate_doc: dict[str, Any]) -> None:
                           ("bin/serialwrapd", _get(candidate_doc, "components", "daemon", "launcher", "sha256"))):
         if ab_pair_tree.sha256_regular(staging / rel) != declared:
             raise PairError(EXIT_PAIRING, "the pair CLI or launcher bytes differ from the candidate")
+    declared = _get(candidate_doc, "components", "share", "helper", "sha256")
+    if declared is not None and ab_pair_tree.sha256_regular(staging / ab_pair_tree.SHARE_HELPER) != declared:
+        raise PairError(EXIT_PAIRING, "the pair share helper bytes differ from the candidate")
 
 
 def _assemble(staging: Path, candidate: Path, candidate_doc: dict[str, Any], pyin: PyInput) -> None:
     for rel in ("bin/serialwrap", "bin/serialwrapd"):
         _copy(candidate / rel, staging / rel)
+    if _get(candidate_doc, "components", "share") is not None:
+        _copy(candidate / ab_pair_tree.SHARE_HELPER, staging / ab_pair_tree.SHARE_HELPER)
     _check_cli_bytes(staging, candidate_doc)
     version_text = f"{candidate_doc['bundle_version']}\n".encode("utf-8")
     for rel in pyin.files:
@@ -772,6 +784,9 @@ def build_pair(candidate: Path, py_bundle: Path | None, out: Path, *, repo: Path
         manifest["components"]["cli"]["sha256"] = _get(candidate_doc, "components", "cli", "sha256")
         manifest["components"]["daemon"]["launcher"]["sha256"] = _get(
             candidate_doc, "components", "daemon", "launcher", "sha256")
+        manifest["components"].pop("share", None)                       # 分享連線端與 CLI 同源：有無與雜湊都以 B 為準
+        if (share := _get(candidate_doc, "components", "share")) is not None:
+            manifest["components"]["share"] = share
         manifest["stage"] = ab_pair_tree.STAGE
         manifest["ab_pair"] = {"path": ab_pair_tree.PAIR, "sha256": _sha256(pair_bytes)}
         manifest.pop("retirement", None)

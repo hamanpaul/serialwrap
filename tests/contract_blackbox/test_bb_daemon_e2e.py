@@ -178,6 +178,12 @@ class DaemonAttachableTarget(FakeTarget):
             )
             return b"SW_XFER_CHUNK_42\r\n"
 
+        marked = re.search(r"^\(set .* printf SW_ft-([^=]+)=%s\\n' \"\$\(md5sum < ('[^']+'|[^ ;]+);", command)
+        if marked:
+            mark, path = marked.group(1).replace("'", ""), marked.group(2)
+            md5 = hashlib.md5(self.remote_files.get(path.strip("'"), b"")).hexdigest()
+            return f"SW_ft-{mark}={md5}  -\r\nSW_{mark}_42\r\n".encode("ascii")
+
         digest = re.search(r"^md5sum ('[^']+'|[^ ]+) &&", command)
         if digest:
             path = digest.group(1).strip("'")
