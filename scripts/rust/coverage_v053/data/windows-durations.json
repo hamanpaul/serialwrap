@@ -325,6 +325,21 @@
       "source": "w4/run.tsv",
       "status": "0"
     },
+    "sw-cli::test::share_connect": {
+      "seconds": 33.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-cli::test::share_host": {
+      "seconds": 3.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-cli::test::share_proxy_failure": {
+      "seconds": 3.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-cli::test::skill_cmd": {
       "seconds": 0.0,
       "source": "w3/job.log",
@@ -920,6 +935,16 @@
       "source": "w3/job.log",
       "status": "TIMEOUT"
     },
+    "sw-core::test::v053_final_bugs": {
+      "seconds": 12.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-core::test::v053_final_bugs2": {
+      "seconds": 8.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::v053_fr_core": {
       "seconds": 5.0,
       "source": "linux/run.tsv",
@@ -1241,6 +1266,11 @@
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
     },
+    "sw-daemon::test::share_startup": {
+      "seconds": 3.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-daemon::test::shutdown_order": {
       "seconds": 9.4,
       "source": "w4/run.tsv",
@@ -1498,6 +1528,16 @@
       "seconds": 5.0,
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-pal::test::share_client_tty": {
+      "seconds": 3.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-pal::test::share_device": {
+      "seconds": 12.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-pal::test::slice21_additions": {
       "seconds": 0.0,
@@ -1774,6 +1814,61 @@
       "seconds": 5.0,
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-share::bin::serialwrap-share": {
+      "seconds": 3.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-share::bin::serialwrap-share-client": {
+      "seconds": 3.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-share::lib::sw_share": {
+      "seconds": 3.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-share::test::client_bench": {
+      "seconds": 25.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-share::test::end_to_end": {
+      "seconds": 75.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-share::test::gateway": {
+      "seconds": 3.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-share::test::host": {
+      "seconds": 5.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-share::test::host_parts": {
+      "seconds": 5.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-share::test::host_process": {
+      "seconds": 100.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-share::test::host_release": {
+      "seconds": 3.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-share::test::transport": {
+      "seconds": 20.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     }
   },
   "build_seconds": 698.3,
