@@ -303,7 +303,8 @@ def test_mgmt_measures_installed_and_external_setup_separately(tmp_path, monkeyp
                 r = {'ok': True}
             else:
                 assert argv == [str(install_root / 'bin/serialwrap'), 'doctor']
-                r = {'ok': doctor_ok, 'checks': [{'check': c, 'ok': True, 'detail': '3.12.3'} for c in
+                # 失敗時由一項必要檢查造成；總結與各項檢查必須一致。
+                r = {'ok': doctor_ok, 'checks': [{'check': c, 'ok': doctor_ok or c != 'python', 'detail': '3.12.3'} for c in
                      ('python', 'pyyaml', 'serialwrap_on_path', 'serialwrapd_on_path', 'endpoint_reachable', 'version_pairing',
                       'dialout', 'wal_writable', 'supervision_mode', 'single_daemon', 'other_serialwrap_installs',
                       'serialwrap_minicom_on_path', 'jq_on_path', 'minicom_on_path', 'systemd', 'daemon_code_current',
@@ -318,7 +319,7 @@ def test_mgmt_measures_installed_and_external_setup_separately(tmp_path, monkeyp
             assert values['mgmt.doctor_ms'] == 2.0
         else:
             assert 'mgmt.doctor_ms' not in values
-            assert 'doctor 未成功' in ctx.extras['unreported']['mgmt.doctor_ms']
+            assert 'doctor 必要檢查失敗' in ctx.extras['unreported']['mgmt.doctor_ms']
         setups = [a[0] for a in calls if a[1:] == ['setup', '--on-demand']]
         assert setups == [str(root / 'bundle/bin/serialwrap'), str(root / 'setup0/install/bin/serialwrap'),
                           str(root / 'bundle/bin/serialwrap')]

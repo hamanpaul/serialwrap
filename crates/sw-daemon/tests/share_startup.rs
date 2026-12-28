@@ -324,6 +324,14 @@ mod isolated {
             assert!(!endpoint.ends_with(":0"));
             assert!(std::net::TcpListener::bind(endpoint.strip_prefix("tcp://").unwrap()).is_err());
             assert_eq!(call(&endpoint, "health.ping", "{}")["ok"], true);
+            // 端點先於開機接板就緒；接板還在途時改綁會回 SESSION_RECOVERING。
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let state = call(&endpoint, "session.get_state", r#"{"selector":"COM5"}"#);
+                if state["session"]["state"] == "ATTACHED" { break; }
+                assert!(std::time::Instant::now() < deadline, "開機接板未完成：{state:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let bound = call(&endpoint, "session.bind", r#"{"selector":"COM5","device_by_id":"COM8"}"#);
             assert_eq!(bound["ok"], true, "改綁確實進入手動開埠路徑：{bound:?}");
             for method in ["session.attach", "session.recover"] {

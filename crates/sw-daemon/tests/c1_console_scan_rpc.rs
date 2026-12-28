@@ -16,6 +16,13 @@ const TEMPLATES: &str =
     "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    timeout_s: 2.0\n";
 
 /// `n` 個 shell target（COM0…），全部等到 READY；console 走 PTY 替身（每個 session 有 hub）。
+/// console 替身共用一個全域喚醒計數，每個 session 有一個 hub 執行緒：多個測試同時開滿 session 時互相叫醒，
+/// 在慢的機器（覆蓋率插樁）上一直等不到靜止。開多個 session 的測試輪流執行。
+fn many_sessions_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn rig(n: usize) -> ServiceRig {
     let mut yaml = format!("{TEMPLATES}targets:\n");
     let mut devices = Vec::new();
@@ -61,6 +68,7 @@ fn j(d: &PyDict) -> String {
 /// Q6：1、4、8 個 session 的 `session.list` 掃描 `/proc` 都 ≤1 次；送給每個 session 的快照時間點一致。
 #[test]
 fn q6_session_list_scans_proc_at_most_once_and_shares_snapshot() {
+    let _turn = many_sessions_turn();
     // 先量完三種規模再判定，失敗訊息同時列出 1／4／8 的實際次數。
     let mut counts = Vec::new();
     for n in [1usize, 4, 8] {
@@ -102,6 +110,7 @@ fn q6_session_list_rows_match_get_state_field_by_field() {
 /// 呼叫會重新列舉 `/proc` 的 `multi_open_tty_holders`（health 不隨 tty 數成長）。
 #[test]
 fn q6_health_status_scans_proc_once_regardless_of_session_count() {
+    let _turn = many_sessions_turn();
     // （session 數, console 持有者掃描, serialwrapd 列舉, 重新列舉的 multi_open_tty_holders）
     let mut counts = Vec::new();
     for n in [1usize, 4, 8] {
@@ -132,6 +141,7 @@ fn q6_health_status_scans_proc_once_regardless_of_session_count() {
 /// C8：已知 daemon 的 fd 也只掃一次；每次 RPC 重取，不沿用上一個請求的結果。
 #[test]
 fn c8_health_status_scans_daemon_fds_once_per_request() {
+    let _turn = many_sessions_turn();
     let mut counts = Vec::new();
     for n in [0usize, 1, 4, 8] {
         let r = rig(n);
