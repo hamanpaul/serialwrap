@@ -1215,11 +1215,11 @@ fn j5_prompt_naming_an_error_is_not_a_shell_error() {
 }
 
 /// 測試用的互動 shell。`--noediting`：沒有終端時 readline 會把輸入的命令再印一次。
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 const SHELLS: [&[&str]; 2] = [&["sh", "-i"], &["bash", "--norc", "--noediting", "-i"]];
 
 /// 在 `dir` 以互動 shell 執行 `script`，回它的輸出；`stderr`：連同 prompt、錯誤訊息與 `set -x` 的追蹤，照印出的順序。
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn interactive(shell: &[&str], dir: &std::path::Path, script: &str, stderr: bool) -> String {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
@@ -1320,7 +1320,7 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
 
 /// 操作者的 shell 可能已有的狀態（選項、唯讀變數、`IFS`）與 md5sum 可能的輸出格式，都不影響 checksum：真的 shell 印出的
 /// 內容交給正式入口 `pull_file`，而且結果標記一到就要讀得到（後面的輸出晚 2 秒才來）；shell 也要能繼續執行下一行。
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 #[test]
 fn j5_checksum_does_not_depend_on_the_state_of_the_shell() {
     let dir = tempfile::tempdir().expect("暫存目錄");
@@ -1377,7 +1377,7 @@ fn j5_checksum_does_not_depend_on_the_state_of_the_shell() {
 
 /// 凍結的 Python golden 中每一種 md5sum 輸出，由真的 shell 上的 checksum 命令處理：Python 讀得到的要讀到同一個，讀不到的
 /// 一樣讀不到。開頭的 `\\` 除外：那是檔名的跳脫，這筆命令讓 md5sum 讀 stdin，不會有。
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 #[test]
 fn j5_board_reads_the_golden_md5sum_output() {
     use sw_core::file_transfer::rx_match::{checksum_in, runtime_sentinel_seen, strip_command_echo};
