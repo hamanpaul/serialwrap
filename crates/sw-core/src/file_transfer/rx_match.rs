@@ -245,6 +245,9 @@ mod tests {
             format!("\r\n{digest}  -"),
             format!("[ 1.2] usb\r\n{digest}  -"),
             format!("build {other}\r\n{digest}  -"),
+            // 不是完整的結果標記。
+            format!("tool: SW_XFER_MD5_MODE=stdin\r\n{digest}  -"),
+            format!("SW_XFER_MD5_\r\nSW_XFER_MD5_4\r\nSW_XFER_MD5_16\r\n{digest}  -"),
             format!("{digest}  -\r\n[ 1.2] {other}"),
             format!("{digest}  -\r\n{digest}  -"),
             format!("{digest}  -\r\n{}  -", digest.to_ascii_lowercase()),
@@ -275,8 +278,11 @@ mod tests {
             format!("{mark}{other}\r\n{digest}  -{end}"),
             format!("{mark}{digest}  -\r\n{other}  -{end}"),
             format!("{mark}{digest}  -\r\n{digest}  -\r\n{other}  -{end}"),
+            format!("{mark}{digest}  -\r\ntool: SW_XFER_MD5_MODE=stdin\r\n{other}  -{end}"),
             // 少了標記。
             format!("{mark}{digest}  -\r\n"),
+            format!("{mark}{digest}  -\r\nSW_XFER_MD5_"),
+            format!("SW_XFER_MD5_42\r\n{mark}{digest}  -\r\nSW_XFER_MD5_4"),
             format!("{wrong_mark}{digest}  -{end}"),
             format!("{digest}  -{end}"),
             format!("{digest}  -{end}{mark}"),
