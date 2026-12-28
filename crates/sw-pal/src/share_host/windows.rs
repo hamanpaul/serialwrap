@@ -447,6 +447,7 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(120));
             }
             Ok("worker") => std::thread::sleep(Duration::from_secs(120)),
+            Ok("place") => println!("\nPLACE={}", base_dir().unwrap().display()),
             Ok("holder") => {
                 let _held = std::fs::OpenOptions::new().read(true).write(true).open("NUL").unwrap();
                 println!("\nHOLDING");
@@ -456,6 +457,27 @@ mod tests {
             }
             _ => {}
         }
+    }
+    /// 兩個視窗的環境變數不同（例如 TEMP）時，仍要找到同一場分享。
+    #[test]
+    fn the_work_directory_is_the_same_whatever_the_environment_says() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let place = |moved: bool| {
+            let mut command = role("place");
+            if moved {
+                for name in ["TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOMEPATH"] {
+                    command.env(name, elsewhere.path());
+                }
+            }
+            let done = command.stdout(Stdio::piped()).output().unwrap();
+            let text = String::from_utf8(done.stdout).unwrap();
+            PathBuf::from(text.lines().find_map(|l| l.strip_prefix("PLACE=")).unwrap_or_else(|| panic!("{text}")))
+        };
+        let usual = place(false);
+        assert_eq!(usual, base_dir().unwrap());
+        assert_eq!(place(true), usual);
+        assert!(usual.is_absolute() && usual.parent().unwrap().ends_with(r"AppData\Local"), "{usual:?}");
+        assert_eq!(usual.file_name().unwrap().to_str().unwrap(), format!("serialwrap-share-{}", acl::current_user_sid_text().unwrap()));
     }
     #[test]
     fn killed_supervisor_takes_its_children_down() {

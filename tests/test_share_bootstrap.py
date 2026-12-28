@@ -58,7 +58,7 @@ with open(os.environ["SW_FAKE_RECORD"], "a", encoding="utf-8") as f:
 journal = root / "journal.json"
 mode = os.environ.get("SW_FAKE_MODE", "")
 if sys.argv[1:3] == ["share", "stop"]:
-    journal.unlink(missing_ok=True)
+    pathlib.Path(os.environ.get("SW_FAKE_SETTLES", journal)).unlink(missing_ok=True)
 elif mode == "pending":
     journal.write_text("{}")
 elif mode == "running":
@@ -84,6 +84,7 @@ sys.exit(int(os.environ.get("SW_FAKE_EXIT", "0")))
 PLATFORM_POSIX = r'''
 function Assert-Platform { }
 function Get-WorkRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), 'serialwrap-share-test') }
+function Get-OldRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), 'old', 'serialwrap-share-test') }
 function Assert-PrivateDirectory([string]$Path) {
     $item = New-Object IO.DirectoryInfo $Path
     if (-not $item.Exists -or $null -ne $item.LinkTarget) { throw "$Path 不是目前使用者專屬的真實目錄" }
@@ -101,6 +102,19 @@ def _module():
     import share_bootstrap
 
     return share_bootstrap
+
+
+def _region() -> str:
+    """正式腳本的「平台」區段。"""
+    text = _module().TEMPLATE.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+    return text.split("#region 平台\n", 1)[1].split("#endregion", 1)[0]
+
+
+def _function(name: str) -> str:
+    """平台區段裡的一個函式；到下一個頂層定義、註解或區段結尾為止。"""
+    found = re.search(rf"(?ms)^function {name}\b.*?(?=^function |^#|\Z)", _region())
+    assert found, name
+    return found.group(0)
 
 
 def _sha(data: bytes) -> str:
@@ -272,6 +286,17 @@ def test_formal_script_cannot_be_redirected_and_changes_no_system_setting() -> N
     for banned in ("Invoke-Expression", "iex ", "Set-ExecutionPolicy", "RunAs", "New-Service", "schtasks", "Set-ItemProperty",
                    "HKLM", "HKCU", "SecurityProtocol", "ServerCertificateValidationCallback", "SetEnvironmentVariable"):
         assert banned.lower() not in text.lower(), banned
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_the_place_of_the_share_does_not_depend_on_the_environment() -> None:
+    """兩個視窗的 TEMP 不同時也要看到同一場分享；暫存目錄只用來找舊版留下的分享。"""
+    place = _function("Get-WorkRoot")
+    assert "ProfileList" in place and "$Me" in place
+    for changeable in ("GetTempPath", "$env:", "GetFolderPath", "GetEnvironmentVariable", "ExpandEnvironmentVariables"):
+        assert changeable.lower() not in place.lower(), changeable
+    assert "GetTempPath" in _function("Get-OldRoot")
 
 
 @pytest.mark.core_portable
@@ -474,6 +499,43 @@ def test_stop_without_a_share_downloads_nothing(scene: Scene) -> None:
 
 @pytest.mark.posix_only
 @pytest.mark.process_rpc
+def test_a_share_left_in_the_old_place_is_stopped_and_its_programs_removed(scene: Scene) -> None:
+    """舊版的工作目錄在暫存目錄：那裡還有分享記錄時，`-Stop` 不得說沒有分享。"""
+    old = scene.temp / "old" / "serialwrap-share-test"
+    stale = old / f"bundle-{'a' * 32}"
+    stale.mkdir(parents=True)
+    (stale / "serialwrap.exe").write_bytes(b"old")
+    (old / "journal.json").write_text("{}", encoding="utf-8")
+    result = scene.run("-Stop", "--discard-log", SW_FAKE_SETTLES=str(old / "journal.json"))
+    assert result.returncode == 0, _text(result)
+    assert [call["argv"] for call in scene.calls()] == [["share", "stop", "--discard-log"]], _text(result)
+    assert not stale.exists() and scene.work().name == "serialwrap-share-test"
+    result = scene.run("-Stop")
+    assert "沒有進行中" in _text(result) and len(scene.calls()) == 1
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("which", ["serialwrap-share-test", "old/serialwrap-share-test"])
+def test_a_place_that_cannot_be_checked_is_never_reported_as_no_share(scene: Scene, which: str) -> None:
+    place = scene.temp / which
+    place.mkdir(parents=True)
+    (place / "journal.json").write_text("{}", encoding="utf-8")
+    place.chmod(0)
+    try:
+        if os.access(place, os.X_OK):
+            pytest.skip("root 不受目錄權限限制，無法模擬")
+        result = scene.run("-Stop")
+    finally:
+        place.chmod(0o700)
+    assert result.returncode != 0 and "沒有進行中" not in _text(result) and scene.calls() == [], _text(result)
+    # 錯誤文字會依視窗寬度折行並加上顏色與框線。
+    said = re.sub(r"\x1b\[[0-9;]*m|[\s|]", "", _text(result))
+    assert "無法確認" in said and "".join(str(place).split()) in said, _text(result)
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
 def test_leftover_programs_are_removed_without_touching_anything_else(scene: Scene, tmp_path: Path) -> None:
     """Z17：前一次被強制結束留下的執行檔會清掉；不認得的名稱、多出的檔案與連結指到的內容都保留。"""
     work = scene.temp / "serialwrap-share-test"
@@ -632,7 +694,11 @@ def native(request: pytest.FixtureRequest, tmp_path: Path, mirror: Mirror) -> Sc
     source.write_text(FAKE_WINDOWS, encoding="utf-8-sig")
     compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
     subprocess.run([str(compiler), "/nologo", f"/out:{program}", str(source)], check=True, capture_output=True, timeout=120)
-    return Scene(tmp_path, mirror, program.read_bytes(), shell, platform=None)
+    # 正式的工作目錄每位使用者只有一個，可能正有真的分享；只把位置換到本測試的暫存目錄，其餘平台區段照舊。
+    place = "function Get-WorkRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), \"serialwrap-share-$Me\") }\n"
+    old = "function Get-OldRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), 'old', \"serialwrap-share-$Me\") }\n"
+    platform = _region().replace(_function("Get-WorkRoot"), place).replace(_function("Get-OldRoot"), old)
+    return Scene(tmp_path, mirror, program.read_bytes(), shell, platform=platform)
 
 
 @pytest.mark.windows_native
@@ -647,6 +713,29 @@ class TestNativeWindows:
         assert call["argv"] == ["share", "COM5", "--profile", "op3-template", "--keep-log", "C:\\我的 紀錄\\a.log"]
         assert sorted(call["held"]) == sorted([*PROGRAMS, "cloudflared.exe"]), "執行期間不得被改寫"
         assert native.left() == [native.work().name]
+
+    def test_the_place_is_the_same_in_every_window_of_the_user(self, native: Scene, tmp_path: Path) -> None:
+        """與 `serialwrap share` 相同：作業系統依使用者查出的設定檔目錄，改環境變數不會變。"""
+        import ctypes
+        from ctypes import wintypes
+
+        token, size = wintypes.HANDLE(), wintypes.DWORD(32768)
+        text = ctypes.create_unicode_buffer(size.value)
+        ctypes.windll.kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        assert ctypes.windll.advapi32.OpenProcessToken(wintypes.HANDLE(ctypes.windll.kernel32.GetCurrentProcess()), 8, ctypes.byref(token))
+        assert ctypes.windll.userenv.GetUserProfileDirectoryW(token, text, ctypes.byref(size))
+        ctypes.windll.kernel32.CloseHandle(token)
+        moved = {name: str(tmp_path) for name in ("TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOMEPATH")}
+        ask = _region() + "\n[Console]::OutputEncoding=[Text.Encoding]::UTF8;[Console]::Out.Write((Get-WorkRoot))"
+        script = tmp_path / "ask.ps1"
+        script.write_text(ask, encoding="utf-8-sig")
+        for extra in ({}, moved):
+            line = f"&([scriptblock]::Create([IO.File]::ReadAllText('{script}')))"
+            done = subprocess.run([native.shell, "-NoProfile", "-NonInteractive", "-Command", line], env={**os.environ, **extra},
+                                  capture_output=True, timeout=60, check=True)
+            place = Path(done.stdout.decode("utf-8"))
+            assert place.parent == Path(text.value) / "AppData" / "Local", place
+            assert re.fullmatch(r"serialwrap-share-S-1-[\d-]+", place.name), place
 
     def test_relative_paths_are_resolved_where_the_user_is(self, native: Scene, tmp_path: Path) -> None:
         _runs_where_the_user_is(native, tmp_path)
