@@ -326,7 +326,7 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// 送出 `cmd`（[`t::with_status`] 的命令）並等它做完；`prefix` 是標記的前綴。
+    /// 送出 `cmd`（以結果標記結尾的命令）並等它做完；`prefix` 是標記的前綴。
     fn run(
         &mut self,
         cmd: &str,
@@ -347,10 +347,9 @@ impl<'a> Session<'a> {
 
     /// `_remote_md5`。
     fn remote_md5(&mut self, path: &str, prefix: &str) -> Res<Option<String>> {
-        let cmd = t::with_status(&t::md5_command(path));
+        let cmd = t::checksum_command(path, prefix);
         let done = self.run(&cmd, &format!("{prefix}-md5"), "SW_XFER_MD5_", None)?;
-        let found = done.found.filter(|found| found.ok);
-        Ok(found.and_then(|found| m::md5_in_output(&done.text[..found.start], &cmd, path)))
+        Ok(if done.ok() { m::checksum_in(&done.text, prefix) } else { None })
     }
 
     /// `_probe_decoder`／`_probe_encoder`：回 `(工具, 錯誤碼)`。
@@ -374,7 +373,7 @@ impl<'a> Session<'a> {
         let done = self.finish(pre, &ResultMarks::new(&cmd, &marks), None)?;
         let Some(found) = done.found else {
             // 回顯之前的錯誤是前一筆命令的。
-            let shell_error = m::probe_shell_error(m::own_output(&done.text, &cmd), &cmd);
+            let shell_error = m::probe_shell_error(m::own_output(&done.text, &cmd, self.re()?), &cmd);
             return Ok(Err(if shell_error { "TRANSFER_PROBE_FAILED" } else { "TRANSFER_TIMEOUT" }));
         };
         let line = result_mark::last_line(&done.text[found.end..]);
@@ -422,8 +421,11 @@ pub fn push_file(
     let prefix = format!("ft-{}", ids.hex(8));
     let budget = p.max_console_line_chars;
 
-    let fixed = [t::md5_command(&tmp), t::mv_command(&tmp, &p.remote_path), t::cleanup_command(&tmp)]
-        .map(|cmd| t::with_status(&cmd));
+    let fixed = [
+        t::checksum_command(&tmp, &prefix),
+        t::with_status(&t::mv_command(&tmp, &p.remote_path)),
+        t::with_status(&t::cleanup_command(&tmp)),
+    ];
     if t::line_budget_exceeded(&fixed.iter().map(String::as_str).collect::<Vec<_>>(), budget) {
         return Ok(line_limit_error(budget));
     }
@@ -712,7 +714,7 @@ pub fn pull_file(
     let prefix = format!("ft-{}", ids.hex(8));
     let budget = p.max_console_line_chars;
 
-    let md5_cmd = t::with_status(&t::md5_command(&p.remote_path));
+    let md5_cmd = t::checksum_command(&p.remote_path, &prefix);
     let probe_cmd = t::with_status(&t::encoder_probe_command());
     if t::line_budget_exceeded(&[probe_cmd.as_str(), md5_cmd.as_str()], budget) {
         return Ok(line_limit_error(budget));

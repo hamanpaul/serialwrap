@@ -194,9 +194,10 @@ fn mini_shell(fs: &Fs, cmd: &str) -> String {
             }
             format!("{}\r\n", t::CHUNK_SENTINEL)
         }
-        Some("md5sum") => {
-            let data = fs.get(&w[1]).cloned().unwrap_or_default();
-            format!("{}  {}\r\n{}\r\n", t::md5_hex(&data), w[1], t::MD5_SENTINEL)
+        Some("(s=$(md5sum") => {
+            // (s=$(md5sum < <path>) && :; printf '…' <id> "$s" …)
+            let data = fs.get(w[2].trim_end_matches(')')).cloned().unwrap_or_default();
+            format!("{}{}  -\r\n{}\r\n", t::checksum_mark(&w[7]), t::md5_hex(&data), t::MD5_SENTINEL)
         }
         Some("mv") => {
             let data = fs.remove(&w[1]).unwrap_or_default();

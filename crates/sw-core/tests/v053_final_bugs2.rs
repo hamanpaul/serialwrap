@@ -1187,13 +1187,15 @@ fn j5_shell_error_quoting_the_command_is_still_reported() {
     assert!(wrong.is_empty(), "{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
 }
 
-/// 真的互動 shell 開了 `set -e`：命令失敗時照樣印出失敗標記，shell 不退出，下一行照常執行。
+/// 真的互動 shell 開了 `set -e`：命令失敗時照樣印出失敗標記，shell 不退出，下一行照常執行。checksum 命令另外核對讀到的
+/// digest：檔案在時就是它的內容，與路徑無關；不存在、是目錄，或沒有 md5sum 時讀不到。
 #[cfg(all(test, unix))]
 #[test]
 fn j5_failed_command_does_not_end_an_errexit_shell() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
     use sw_core::file_transfer::result_mark::{Mark, ResultMarks, PULL_MARKS};
+    use sw_core::file_transfer::rx_match::checksum_in;
 
     let dir = tempfile::tempdir().expect("暫存目錄");
     std::fs::create_dir(dir.path().join("dir")).unwrap();
@@ -1203,12 +1205,13 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
     let decoder = || marked(templates::decoder_probe_command(), &["SW_XFER_DECODER_B64_", "SW_XFER_DECODER_OPENSSL_"]);
     let encoder = || marked(templates::encoder_probe_command(), &["SW_XFER_ENCODER_B64_", "SW_XFER_ENCODER_OPENSSL_"]);
     let chunk = |op, path| marked(templates::chunk_command("QUJD", "base64", op, path).unwrap(), &["SW_XFER_CHUNK_"]);
-    let md5 = |path| marked(templates::md5_command(path), &["SW_XFER_MD5_"]);
+    const ID: &str = "ft-0123abcd";
+    let md5 = |path| (templates::checksum_command(path, ID), vec![Mark::Status("SW_XFER_MD5_")]);
     let mv = |from, to| marked(templates::mv_command(from, to), &["SW_XFER_MV_"]);
     let cleanup = |path| marked(templates::cleanup_command(path), &["SW_XFER_CLEANUP_"]);
     let pull = |path| (templates::pull_command(path, "base64").unwrap(), PULL_MARKS.to_vec());
     // `(先執行的設定, (命令, 它的標記), 是否成功)`；同一個 shell 依序執行，前面留下的檔案給後面用。
-    let steps = [
+    let mut steps = vec![
         ("", decoder(), true),
         ("", encoder(), true),
         ("", chunk(">", "a"), true),
@@ -1219,12 +1222,22 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
         ("", cleanup("b"), true),
         ("", chunk(">", "missing/a"), false),
         ("", md5("missing"), false),
+        ("", md5("dir"), false),
         ("", pull("missing"), false),
         ("", mv("missing", "b"), false),
         ("", cleanup("dir"), false),
-        ("PATH=/nonexistent", decoder(), false),
-        ("PATH=/nonexistent", encoder(), false),
     ];
+    for path in ["it's", "a b", "a\\b", "a\nb", "a!b", "a\"b", "a  -", "$(x)", "ffffffffffffffffffffffffffffffff"] {
+        let written = [chunk(">", path), chunk(">>", path), md5(path), pull(path), mv(path, "moved")];
+        steps.extend(written.map(|step| ("", step, true)));
+        steps.push(("", md5(path), false));
+    }
+    // `mv` 會把 `-` 開頭的檔名當成選項，這裡只看讀取。
+    steps.extend([chunk(">", "-rf"), chunk(">>", "-rf"), md5("-rf"), pull("-rf")].map(|step| ("", step, true)));
+    for step in [decoder(), encoder(), md5("moved")] {
+        steps.push(("PATH=/nonexistent", step, false));
+    }
+    let digest = templates::md5_hex(b"ABCABC");
     for shell in [vec!["sh", "-i"], vec!["bash", "--norc", "-i"]] {
         // setsid：從終端執行測試時，互動 shell 不得接管那個終端。HOME：沒有設定時 bash 會自己查出使用者的家目錄，結束時
         // 把這些命令寫進 `~/.bash_history` 並截短它。
@@ -1254,6 +1267,9 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
             };
             let found = ResultMarks::new(cmd, marks).find(own).map(|found| found.ok);
             assert_eq!(found, Some(*ok), "{shell:?}：{cmd}：{own}");
+            if cmd.contains("md5sum") {
+                assert_eq!(checksum_in(own, ID), ok.then(|| digest.clone()), "{shell:?}：{cmd}：{own}");
+            }
             rest = after;
         }
     }

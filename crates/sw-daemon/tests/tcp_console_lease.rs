@@ -95,9 +95,10 @@ fn run_remote_shell(fs: &RemoteFs, command: &str) -> String {
                 .collect();
             format!("{}\r\n{body}{}\r\n", xfer::SENTINEL_BEGIN, xfer::SENTINEL_END)
         }
-        Some("md5sum") => {
-            let data = fs.get(&words[1]).cloned().unwrap_or_default();
-            format!("{}  {}\r\n{}\r\n", xfer::md5_hex(&data), words[1], xfer::MD5_SENTINEL)
+        Some("(s=$(md5sum") => {
+            // (s=$(md5sum < <path>) && :; printf '…' <id> "$s" …)
+            let data = fs.get(words[2].trim_end_matches(')')).cloned().unwrap_or_default();
+            format!("{}{}  -\r\n{}\r\n", xfer::checksum_mark(&words[7]), xfer::md5_hex(&data), xfer::MD5_SENTINEL)
         }
         Some("mv") => {
             let data = fs.remove(&words[1]).unwrap_or_default();

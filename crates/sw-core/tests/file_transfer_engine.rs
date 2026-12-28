@@ -501,7 +501,7 @@ fn pull_local_write_error() {
 fn pull_budget_pull_cmd() {
     let remote = format!("/etc/{}", "a".repeat(300));
     let probe = t::with_status(&t::encoder_probe_command()).len();
-    let md5 = t::md5_command(&remote).len();
+    let md5 = t::checksum_command(&remote, "ft-eeeeeeee").len();
     let pulls = t::ENCODERS.iter().map(|e| t::pull_command(&remote, e).unwrap().len()).min().unwrap();
     let budget = probe.max(md5);
     assert!(budget < pulls, "測試前提：budget 介於 probe/md5 與 pull 命令之間");

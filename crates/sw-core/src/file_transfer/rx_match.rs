@@ -2,12 +2,12 @@
 //!
 //! 所有函式只看傳入的文字，不假設 RX 視窗大小（OD-80：pull 不依賴 131072 字元視窗）。輸出由
 //! `contracts/golden/file_transfer.ndjson` 與 Python 對照；`runtime_sentinel_seen`、`failure_sentinel_seen` 與
-//! `remote_md5_from_output` 只剩這個用途，引擎改以 [`super::result_mark`] 判定命令做完了沒有。命令自己的輸出從哪裡開始
-//! （[`own_output`]）與 md5 的判讀（[`md5_in_output`]）是引擎用的版本，後者與 golden 共用 [`md5_from_line`]。
+//! `remote_md5_from_output` 只剩這個用途，引擎改以 [`super::result_mark`] 判定命令做完了沒有。[`checksum_in`] 與
+//! [`own_output`] 是引擎用的版本。
 
 use std::sync::LazyLock;
 
-use super::templates::MD5_SENTINEL;
+use super::templates::{checksum_mark, MD5_SENTINEL};
 use sw_proto::pycompat::{py_is_space, strip_ansi};
 use sw_proto::pyre::{compile, PyFlags, PyRegex};
 
@@ -86,39 +86,55 @@ fn md5_from_line(line: &str) -> Option<String> {
     Some(digest.to_ascii_lowercase())
 }
 
-/// `text`（送出 `cmd` 之後、結果標記之前的 RX）裡 `md5sum path` 印出的 digest，小寫。
+/// `text` 裡 [`super::templates::checksum_command`] 印出的 digest，小寫。
 ///
-/// `<digest>  <path>` 這一行最明確，前面可以接著沒換行的 log。沒有這樣的行（只印 digest、檔名經過跳脫）時與 Python 相同：
-/// 命令自己的輸出中，第一個以 digest 開頭的行。
-pub fn md5_in_output(text: &str, cmd: &str, path: &str) -> Option<String> {
-    let of_path = |line: &str| {
-        let line = line.strip_suffix(path)?;
-        let line = line.strip_suffix("  ").or_else(|| line.strip_suffix(" *"))?;
-        md5_from_line(line.rsplit(py_is_space).next()?)
-    };
-    let lines = |text| sw_proto::pycompat::splitlines(text).into_iter();
-    lines(text).find_map(of_path).or_else(|| lines(own_output(text, cmd)).find_map(md5_from_line))
+/// 只有一條規則：標記緊接 32 個十六進位字元，再接 `md5sum` 自己的分隔與檔名（讀 stdin，檔名是 `-`；只印 digest 的直接換行）。
+/// 其他地方的 digest 都不看，標記之後被 log 插斷就是讀不到。
+pub fn checksum_in(text: &str, id: &str) -> Option<String> {
+    let mark = checksum_mark(id);
+    text.match_indices(&mark).find_map(|(at, _)| {
+        let (digest, rest) = text[at + mark.len()..].split_at_checked(32)?;
+        let whole = ["  -", " *-", "\r", "\n"].iter().any(|end| rest.starts_with(end));
+        (whole && digest.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digest.to_ascii_lowercase())
+    })
 }
 
 /// 只看得到回顯的開頭時，用來辨認的字元數。
 const ECHO_HEAD: usize = 16;
 
-/// `text`（送出 `cmd` 之後的 RX）裡這筆命令自己的輸出，也就是回顯之後的部分。
+/// `text`（送出 `cmd` 之後的 RX）裡這筆命令自己的輸出，也就是最後一次回顯之後的部分；看不到回顯（板子不回顯）就是全部。
 ///
-/// 回顯走完命令才會執行，所以看得到回顯的結尾時從那裡算起。只看得到開頭（命令被截短，或結尾被 log 打斷）時從開頭算起；都看
-/// 不到（板子不回顯）就是全部。shell 可能重印回顯，取最後一次。
-pub fn own_output<'a>(text: &'a str, cmd: &str) -> &'a str {
-    let tail = cmd.rfind("'SW_XFER_").map(|at| &cmd[at..]);
-    let head = cmd.char_indices().nth(ECHO_HEAD).map(|(at, _)| &cmd[..at]);
-    [tail, head].into_iter().flatten().find_map(|piece| after_echo(text, piece)).unwrap_or(text)
+/// 回顯走完命令才會執行，所以看得到回顯的結尾時從那裡算起，只看得到開頭（命令被截短，或結尾被 log 打斷）時從開頭算起。診斷訊息
+/// 也會引用命令，不是回顯：回顯的開頭在行首或 `prompt` 之後，結尾在行尾，同一行的前面也不會有 shell 錯誤。
+pub fn own_output<'a>(text: &'a str, cmd: &str, prompt: &PyRegex) -> &'a str {
+    let line_before = |at: usize| {
+        let line = strip_ansi(text[..at].rsplit(['\r', '\n']).next().unwrap_or_default());
+        SHELL_ERROR.search(&line).is_none().then_some(line)
+    };
+    let head = cmd.char_indices().nth(ECHO_HEAD).and_then(|(end, _)| {
+        after_echo(text, &cmd[..end], |at, _| {
+            line_before(at).is_some_and(|line| line.trim().is_empty() || prompt.search(&line).is_some())
+        })
+    });
+    let tail = cmd.rfind("'SW_XFER_").and_then(|start| {
+        after_echo(text, &cmd[start..], |at, rest| {
+            let next = skip_fold(rest);
+            let ends = next.is_empty() || rest[..rest.len() - next.len()].contains(['\r', '\n']);
+            ends && line_before(at).is_some()
+        })
+    });
+    head.into_iter().chain(tail).min_by_key(|rest| rest.len()).unwrap_or(text)
 }
 
-/// 回顯的片段 `piece` 最後一次出現之後的文字；終端折行夾進來的空白與控制碼不計。
-fn after_echo<'a>(text: &'a str, piece: &str) -> Option<&'a str> {
+/// 回顯的片段 `piece` 最後一次出現、而且 `is_echo(位置, 之後的文字)` 成立時，它之後的文字；終端折行夾進來的空白與控制碼不計。
+fn after_echo<'a>(text: &'a str, piece: &str, is_echo: impl Fn(usize, &str) -> bool) -> Option<&'a str> {
     let mut visible = piece.chars().filter(|c| !c.is_whitespace());
     let first = visible.next()?;
     text.char_indices().rev().filter(|(_, c)| *c == first).find_map(|(at, _)| {
-        visible.clone().try_fold(&text[at + first.len_utf8()..], |rest, want| skip_fold(rest).strip_prefix(want))
+        let rest = visible
+            .clone()
+            .try_fold(&text[at + first.len_utf8()..], |rest, want| skip_fold(rest).strip_prefix(want))?;
+        is_echo(at, rest).then_some(rest)
     })
 }
 
@@ -153,47 +169,81 @@ mod tests {
     #[test]
     fn own_output_starts_after_the_last_visible_echo() {
         let cmd = &t::with_status(&t::decoder_probe_command());
-        let own = |text: &str| own_output(text, cmd).to_string();
-        assert_eq!(own(&format!("old\r\n# {cmd}\r\nnew")), "\r\nnew");
-        assert_eq!(own(&format!("{cmd}\r\nold\r\n# {cmd}\r\nnew")), "\r\nnew");
-        // 結尾被折行，或只剩結尾。
-        let (head, tail) = cmd.split_at(cmd.len() - 9);
-        for fold in ["\r\n", " \r", "\x1b[K\r\n\x1b[12;40H", "\x08"] {
-            assert_eq!(own(&format!("old {head}{fold}{tail}\r\nnew")), "\r\nnew", "{fold:?}");
-        }
-        assert_eq!(own(&format!("old <{}\r\nnew", &cmd[200..])), "\r\nnew");
-        // 只有開頭。
-        assert_eq!(own(&format!("old {}\r\nnew", &cmd[..40])), format!("{}\r\nnew", &cmd[ECHO_HEAD..40]));
-        // 不回顯，或還認不出來。
-        for text in ["old\r\nnew", "old if test", "\x1b[", ""] {
-            assert_eq!(own(text), text);
+        // 出貨 profile 的兩種寫法：比對到行尾，以及只比對 prompt 的開頭。
+        for prompt in [r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$", r"(?m)^(?:root@t:.*)?# "] {
+            let prompt = compile(prompt, PyFlags(0)).unwrap();
+            let own = |text: &str| own_output(text, cmd, &prompt).to_string();
+            assert_eq!(own(&format!("old\r\n# {cmd}\r\nnew")), "\r\nnew");
+            assert_eq!(own(&format!("{cmd}\r\nold\r\n# {cmd}\r\nnew")), "\r\nnew");
+            // 結尾被折行，或只剩結尾。
+            let (head, tail) = cmd.split_at(cmd.len() - 9);
+            for fold in ["\r\n", " \r", "\x1b[K\r\n\x1b[12;40H", "\x08"] {
+                assert_eq!(own(&format!("old {head}{fold}{tail}\r\nnew")), "\r\nnew", "{fold:?}");
+            }
+            assert_eq!(own(&format!("old <{}\r\nnew", &cmd[200..])), "\r\nnew");
+            // 只有開頭：在行首或 prompt 之後才算。
+            let (piece, rest) = (&cmd[..40], &cmd[ECHO_HEAD..40]);
+            for before in ["", "old\r\n", "old\r", "old\r\n# ", "old\r\n# \x1b[J", "old\r\nroot@t:/# "] {
+                assert_eq!(own(&format!("{before}{piece}\r\nnew")), format!("{rest}\r\nnew"), "{before:?}");
+            }
+            // 前一次的回顯完整，這一次只有開頭。
+            assert_eq!(own(&format!("{cmd}\r\nold\r\n# {piece}\r\nnew")), format!("{rest}\r\nnew"));
+            // 診斷訊息的引用、不回顯，或還認不出來。
+            for text in [
+                &format!("old {piece}\r\nnew"),
+                &format!("sh: syntax error near '{piece}'\r\n"),
+                &format!("# sh: syntax error near '{piece}'\r\n"),
+                &format!("sh: syntax error: {cmd}\r\n"),
+                &format!("sh: syntax error\r\nsh: '{cmd}'\r\n"),
+                "old\r\nnew",
+                "old if test",
+                "\x1b[",
+                "",
+            ] {
+                assert_eq!(own(text), text);
+            }
         }
     }
 
     #[test]
-    fn md5_prefers_the_line_that_names_the_file() {
-        let (a, b) = ("0123456789abcdef0123456789ABCDEF", "ffffffffffffffffffffffffffffffff");
-        let read = |path: &str, output: &str| {
-            let cmd = t::with_status(&t::md5_command(path));
-            let echoed = md5_in_output(&format!("{cmd}\r\n{output}"), &cmd, path);
-            assert_eq!(md5_in_output(output, &cmd, path), echoed, "不回顯時相同：{output:?}");
-            echoed
-        };
-        let lower = Some(a.to_ascii_lowercase());
-        assert_eq!(read("/etc/x", &format!("{a}  /etc/x\n")), lower);
-        assert_eq!(read("/etc/x", &format!("{a} */etc/x\r\n")), lower);
-        assert_eq!(read("/etc/x\\y", &format!("\\{a}  /etc/x\\\\y\r\n")), lower);
-        // 檔名裡的 digest。
-        let named = format!("/tmp/{b}");
-        assert_eq!(read(&named, &format!("{a}  {named}\r\n")), lower);
-        // 接在沒換行的 log 後面，或之前、之後有整行 log。
-        assert_eq!(read("/etc/x", &format!("[ 1.2] usb: {a}  /etc/x\r\n")), lower);
-        assert_eq!(read("/etc/x", &format!("{b} old\r\n{a}  /etc/x\r\n[ 1.2] usb\r\n")), lower);
-        assert_eq!(read("/etc/x", &format!("{a}\r\n{b} new\r\n")), lower);
-        // 不是剛好 32 個十六進位字元、沒有獨立成一欄，或沒有 digest。
-        for output in [&format!("{}  /etc/x\n", &a[1..]), &format!("{b}{a}  /etc/x\n"), &format!("log:{a}  /etc/x\n")] {
-            assert_eq!(read("/etc/x", output), None, "{output:?}");
+    fn checksum_is_only_read_behind_the_mark() {
+        let (id, digest) = ("ft-0123abcd", "0123456789abcdef0123456789ABCDEF");
+        let mark = t::checksum_mark(id);
+        let lower = Some(digest.to_ascii_lowercase());
+        for end in ["  -", " *-", "\r\n", "\n", "  -[ 1.2] usb"] {
+            for before in ["", "[ 1.2] usb:", "ffff", "\\", "00000000000000000000000000000000  -\r\n"] {
+                assert_eq!(checksum_in(&format!("{before}{mark}{digest}{end}"), id), lower, "{before:?} {end:?}");
+            }
         }
-        assert_eq!(read("/etc/x", "md5sum: /etc/x: No such file\n"), None);
+        let short = &digest[1..];
+        for text in [
+            format!("{mark}{digest}"),
+            format!("{mark}{digest} "),
+            format!("{mark}{digest}  /tmp/a\r\n"),
+            format!("{mark}{digest}[ 1.2] usb\r\n  -"),
+            format!("{mark}\r\n{digest}  -\r\n"),
+            format!("{mark} {digest}  -\r\n"),
+            format!("{mark}{short}  -\r\n"),
+            format!("{mark}0{digest}  -\r\n"),
+            format!("{mark}{short}é  -\r\n"),
+            format!("{}{digest}  -\r\n", t::checksum_mark("ft-0123abce")),
+            format!("{digest}  -\r\n"),
+            mark.clone(),
+        ] {
+            assert_eq!(checksum_in(&text, id), None, "{text:?}");
+        }
+    }
+
+    /// 回顯在任何位置被另一段文字打斷，都湊不出標記。
+    #[test]
+    fn echo_never_contains_the_checksum_mark() {
+        let id = "ft-0123abcd";
+        let cmd = t::checksum_command("/tmp/a", id);
+        for at in (0..=cmd.len()).filter(|at| cmd.is_char_boundary(*at)) {
+            for log in ["", "0123456789abcdef0123456789abcdef  -\r\n", "=0123456789abcdef0123456789abcdef  -\r\n"] {
+                let text = format!("{}{log}{}", &cmd[..at], &cmd[at..]);
+                assert!(!text.contains(&t::checksum_mark(id)), "{text}");
+            }
+        }
     }
 }

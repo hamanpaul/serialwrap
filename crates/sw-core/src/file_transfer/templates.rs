@@ -117,8 +117,25 @@ pub fn chunk_command(encoded: &str, decoder: &str, op: &str, path: &str) -> Resu
     ))
 }
 
+/// Python 的樣板，只供 golden 對照；引擎送的是 [`checksum_command`]。
 pub fn md5_command(path: &str) -> String {
     format!("md5sum {} && {}", shlex_quote(path), runtime_sentinel("SW_XFER_MD5_"))
+}
+
+/// 引擎讀 checksum 的命令：印出 [`checksum_mark`]、緊接 `md5sum` 的輸出，下一行是結果標記（同 [`with_status`]，42 加上
+/// 結束碼）。`id` 為本次傳輸的 cmd_id 前綴，帶隨機值。
+///
+/// - 標記與 digest 由同一個 `printf` 印出：先印標記再執行 `md5sum`，計算大檔期間的 log 就會插在兩者中間。
+/// - `md5sum` 讀 stdin，印出的檔名固定是 `-`；帶路徑時 GNU 會跳脫 `\` 與換行，busybox 不會。
+/// - 路徑不放在 `"$(…)"` 裡：互動 bash 會展開雙引號裡的 `!`。變數在子 shell 裡，不影響操作者的 shell。
+pub fn checksum_command(path: &str, id: &str) -> String {
+    let path = shlex_quote(path);
+    format!("(s=$(md5sum < {path}) && :; printf 'SW_%s=%s\\n%s\\n' {id} \"$s\" 'SW_XFER_MD5_'$((42+$?)))")
+}
+
+/// [`checksum_command`] 的輸出中緊接在 digest 之前的文字。命令文字裡是拆開寫的，回顯裡不會有。
+pub fn checksum_mark(id: &str) -> String {
+    format!("SW_{id}=")
 }
 
 pub fn mv_command(source_path: &str, remote_path: &str) -> String {
@@ -180,6 +197,19 @@ pub fn md5_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 讀 checksum 的命令比 Python 的樣板長，但不會是一次傳輸裡最長的一筆：`max_console_line_chars` 的門檻不變。
+    #[test]
+    fn checksum_command_is_never_the_longest_one() {
+        let id = "ft-0123abcd";
+        for path in ["/a".to_string(), "/tmp/it's".into(), "/tmp/a b".into(), "x".repeat(4000)] {
+            let cmd = checksum_command(&path, id);
+            assert!(cmd.len() < pull_command(&path, "base64").unwrap().len(), "{cmd}");
+            assert_eq!(cmd.matches(&shlex_quote(&path)).count(), 1, "路徑只出現一次：{cmd}");
+        }
+        let push = checksum_command("/tmp/.sw_upload_0123456789ab", id);
+        assert!(push.len() < with_status(&decoder_probe_command()).len(), "{push}");
+    }
 
     #[test]
     fn with_status_only_changes_how_the_result_is_printed() {
