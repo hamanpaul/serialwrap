@@ -149,7 +149,7 @@ impl ProcScan for PosixProcScan {
                 pids.push(pid);
             }
         }
-        pids.sort_unstable();
+        crate::ordered::stable_sort(&mut pids);
         pids
     }
 
@@ -186,7 +186,7 @@ impl ProcScan for PosixProcScan {
                 }],
             });
         }
-        daemons.sort_by_key(|daemon| daemon.pid);
+        super::sort_daemons(&mut daemons);
         Ok(daemons)
     }
 
@@ -433,7 +433,7 @@ impl FdScan {
             worst = worst.max(severity);
             blocked |= blocks;
         }
-        uninspectable.sort_by_key(|item| item.pid);
+        super::sort_uninspectable(&mut uninspectable);
         if blocked {
             return match worst_status(worst) {
                 HolderScanStatus::Permission => HolderScanOutcome::Permission(uninspectable),

@@ -1,7 +1,6 @@
 //! POSIX `execve` 委派。
 
 use crate::traits::{posix_io_error, PalError, PalErrorKind, ProcessCtl};
-use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -10,6 +9,26 @@ use std::process::{Command, Stdio};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeProcessCtl;
+
+/// 目前環境加上 `added`：依鍵排序，同鍵以後者為準。
+fn merged_environment(
+    current: impl Iterator<Item = (OsString, OsString)>,
+    added: &[(String, String)],
+) -> Vec<(OsString, OsString)> {
+    let mut rows: Vec<(OsString, OsString)> = current
+        .chain(added.iter().map(|(key, value)| (OsString::from(key), OsString::from(value))))
+        .collect();
+    crate::ordered::stable_sort_by(&mut rows, |a, b| a.0.cmp(&b.0));
+    // `later` 緊接在 `kept` 之後：同鍵時先換成後者的值，再移除這一列。
+    rows.dedup_by(|later, kept| {
+        let same = later.0 == kept.0;
+        if same {
+            std::mem::swap(later, kept);
+        }
+        same
+    });
+    rows
+}
 
 impl ProcessCtl for NativeProcessCtl {
     fn spawn_elevated(
@@ -36,10 +55,7 @@ impl ProcessCtl for NativeProcessCtl {
             Err(_) => return PalError::plain(PalErrorKind::InvalidInput, "embedded null byte"),
         };
 
-        let mut environment: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
-        for (key, value) in env_add {
-            environment.insert(OsString::from(key), OsString::from(value));
-        }
+        let environment = merged_environment(std::env::vars_os(), env_add);
         let c_env: Result<Vec<CString>, _> = environment
             .into_iter()
             .map(|(key, value)| {
@@ -219,6 +235,29 @@ mod tests {
     use super::*;
     use crate::traits::ChildHandle;
     use std::path::Path;
+
+    /// 子行程環境與有序表逐筆插入的結果相同：依鍵排序，重複鍵以最後一筆為準。
+    #[test]
+    fn merged_environment_matches_ordered_map_with_last_duplicate() {
+        let os = |rows: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            rows.iter().map(|(k, v)| (OsString::from(k), OsString::from(v))).collect()
+        };
+        for current in [
+            os(&[]),
+            os(&[("PATH", "/bin")]),
+            os(&[("Z", "1"), ("A", "2"), ("M", "3"), ("A", "4"), ("Z", "5"), ("A", "6")]),
+        ] {
+            for added in [vec![], vec![("A", "新"), ("B", ""), ("A", "再新")]] {
+                let added: Vec<(String, String)> =
+                    added.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+                let mut expected: std::collections::BTreeMap<OsString, OsString> = current.iter().cloned().collect();
+                for (key, value) in &added {
+                    expected.insert(OsString::from(key), OsString::from(value));
+                }
+                assert_eq!(merged_environment(current.clone().into_iter(), &added), expected.into_iter().collect::<Vec<_>>());
+            }
+        }
+    }
 
     #[test]
     fn native_process_ctl_error_paths_signal_exit_and_helpers() {

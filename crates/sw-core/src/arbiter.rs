@@ -1013,11 +1013,28 @@ fn pending_locked(inner: &RegistryInner, session_id: &str) -> usize {
 }
 
 fn evict_history_locked(inner: &mut RegistryInner) {
-    if inner.records.len() <= CMD_HISTORY_MAX {
+    let excess = inner.records.len().saturating_sub(CMD_HISTORY_MAX);
+    if excess == 0 {
         return;
     }
 
     let in_flight: HashSet<String> = inner.in_flight.values().cloned().collect();
+    // 歷史已滿時每次受理或收尾只多出一筆：單次走訪取最早完成者，同時間取先提交者（`min_by` 平手時回傳第一個），
+    // 與下方穩定排序取第一筆相同。超出兩筆以上時，候選只會是剛結束的命令，或 `flush_session` 整批終結（當下不淘汰、
+    // 每次沖刷同一時間）留到這次才處理的紀錄。
+    if excess == 1 {
+        let oldest = inner
+            .records
+            .iter()
+            .filter(|(cmd_id, record)| record.done_truthy() && !in_flight.contains(*cmd_id))
+            .min_by(|(_, left), (_, right)| left.done_at.as_deref().cmp(&right.done_at.as_deref()))
+            .map(|(cmd_id, _)| cmd_id.clone());
+        if let Some(cmd_id) = oldest {
+            inner.records.shift_remove(&cmd_id);
+        }
+        return;
+    }
+
     let mut completed = Vec::new();
     for (cmd_id, record) in &inner.records {
         if record.done_truthy() && !in_flight.contains(cmd_id) {
@@ -1027,7 +1044,6 @@ fn evict_history_locked(inner: &mut RegistryInner) {
     }
     sw_proto::sort::stable_sort_by(&mut completed, |left, right| left.0.cmp(&right.0));
 
-    let excess = inner.records.len().saturating_sub(CMD_HISTORY_MAX);
     for (_, cmd_id) in completed.into_iter().take(excess) {
         inner.records.shift_remove(&cmd_id);
     }

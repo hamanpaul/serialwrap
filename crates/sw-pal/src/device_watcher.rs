@@ -316,8 +316,8 @@ fn device_changed(old: &DeviceInfo, new: &DeviceInfo) -> bool {
     }
     let mut a: Vec<&String> = old.aliases.iter().collect();
     let mut b: Vec<&String> = new.aliases.iter().collect();
-    a.sort();
-    b.sort();
+    crate::ordered::stable_sort(&mut a);
+    crate::ordered::stable_sort(&mut b);
     a != b
 }
 

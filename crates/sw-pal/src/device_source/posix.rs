@@ -24,7 +24,7 @@ pub fn posix_scan(
         let mut paths = entries
             .map(|entry| entry.map(|entry| entry.path()).map_err(map_io_error))
             .collect::<PalResult<Vec<_>>>()?;
-        paths.sort();
+        crate::ordered::stable_sort(&mut paths);
 
         for path in paths {
             let by_id = path.display().to_string();

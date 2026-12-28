@@ -150,7 +150,7 @@ impl UsbResetHost {
                 );
             }
         }
-        ports.sort();
+        crate::ordered::stable_sort(&mut ports);
         ports.dedup();
         if !ports.contains(&tty.to_string_lossy().into_owned()) {
             return Err(fail());
@@ -212,7 +212,7 @@ impl UsbResetHost {
                 }
             }
         }
-        pids.sort();
+        crate::ordered::stable_sort(&mut pids);
         pids.dedup();
         Ok(pids)
     }

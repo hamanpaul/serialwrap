@@ -447,7 +447,7 @@ fn casefold_ranges(ranges: &[(u32, u32)], ascii: bool) -> Vec<(u32, u32)> {
 }
 
 fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    ranges.sort_unstable();
+    crate::sort::stable_sort(&mut ranges);
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
         if let Some(last) = merged.last_mut() {
