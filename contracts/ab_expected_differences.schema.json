@@ -1,0 +1,714 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ab_expected_differences.schema.json",
+  "title": "0.5.3 具名方向差異提案",
+  "type": "array",
+  "uniqueItems": true,
+  "items": {
+    "oneOf": [
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_activity_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "session",
+                "list"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "last_tx_age_s",
+              "last_tx_at",
+              "last_probe_at"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "brcm-01-login-flow",
+                "co-01-line-buffering",
+                "cowork-01-agent-bad-cmd",
+                "ev-01-spawn-handler",
+                "ha-01-human-then-agent",
+                "ha-05-concurrent-submit",
+                "hk-01-special-keys-raw",
+                "hk-02-agent-preempt-human",
+                "hk-03-deferred-input-flush",
+                "hk-04-minicom-exit-cleanup",
+                "l15-context-switch-deferred-input",
+                "l15-delayed-reply",
+                "l15-dut-reboot-port-alive",
+                "l15-dut-silent",
+                "l15-exclusive-open",
+                "l15-half-prompt",
+                "l15-multi-source-contention-cli",
+                "l15-multi-source-contention-console",
+                "l15-reboot-min-guard",
+                "l15-reject-zero-tx",
+                "l15-release-inflight",
+                "l15-slow-reader-backpressure",
+                "l15-stale-event-delay",
+                "l15-transport-disconnect",
+                "rc-01-interactive-mode-switch",
+                "sm-01-attach-to-ready",
+                "sm-04-device-unplug"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_activity_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "session",
+                "console-attach"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "last_tx_age_s",
+              "last_tx_at",
+              "last_probe_at"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "co-01-line-buffering",
+                "cowork-01-agent-bad-cmd",
+                "ha-01-human-then-agent",
+                "hk-01-special-keys-raw",
+                "hk-02-agent-preempt-human",
+                "hk-03-deferred-input-flush",
+                "hk-04-minicom-exit-cleanup",
+                "l15-context-switch-deferred-input",
+                "l15-dut-reboot-port-alive",
+                "l15-multi-source-contention-console",
+                "rc-01-interactive-mode-switch"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_activity_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "session",
+                "console-detach"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "last_tx_age_s",
+              "last_tx_at",
+              "last_probe_at"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "co-01-line-buffering",
+                "cowork-01-agent-bad-cmd",
+                "ha-01-human-then-agent",
+                "hk-01-special-keys-raw",
+                "hk-02-agent-preempt-human",
+                "hk-03-deferred-input-flush",
+                "hk-04-minicom-exit-cleanup",
+                "l15-context-switch-deferred-input",
+                "rc-01-interactive-mode-switch"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_activity_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "session",
+                "console-list"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "last_tx_age_s",
+              "last_tx_at",
+              "last_probe_at"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "hk-01-special-keys-raw",
+                "hk-04-minicom-exit-cleanup"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_activity_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "session",
+                "interactive-open"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "last_tx_age_s",
+              "last_tx_at",
+              "last_probe_at"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "l15-context-switch-deferred-input"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_activity_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "session",
+                "recover"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "last_tx_age_s",
+              "last_tx_at",
+              "last_probe_at"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "l15-context-switch-deferred-input",
+                "l15-dut-silent",
+                "l15-stale-event-delay"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_activity_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "session",
+                "activity"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "last_tx_age_s",
+              "last_tx_at",
+              "last_probe_at"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "l15-dut-silent"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_activity_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "device",
+                "attach"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "last_tx_age_s",
+              "last_tx_at",
+              "last_probe_at"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "l15-context-switch-deferred-input",
+                "l15-exclusive-open",
+                "l15-release-inflight"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_activity_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "device",
+                "release"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "last_tx_age_s",
+              "last_tx_at",
+              "last_probe_at"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "l15-context-switch-deferred-input",
+                "l15-exclusive-open",
+                "l15-release-inflight"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_activity_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "cmd",
+                "submit"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "last_tx_age_s",
+              "last_tx_at",
+              "last_probe_at"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "l15-reboot-min-guard"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_attaching_null_to_value"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "device",
+                "attach"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "attached_real_path",
+              "vtty",
+              "rx_bytes_last_10s",
+              "rx_rate_bps"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "l15-context-switch-deferred-input",
+                "l15-exclusive-open",
+                "l15-release-inflight"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc43_console_zero_to_one"
+          },
+          "change_id": {
+            "const": "BC-43"
+          },
+          "commands": {
+            "const": [
+              [
+                "device",
+                "attach"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "console_count"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "l15-context-switch-deferred-input",
+                "l15-exclusive-open",
+                "l15-release-inflight"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      },
+      {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "change_id",
+          "commands",
+          "fields",
+          "cases",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "const": "bc44_rejected_session_added"
+          },
+          "change_id": {
+            "const": "BC-44"
+          },
+          "commands": {
+            "const": [
+              [
+                "cmd",
+                "submit"
+              ]
+            ]
+          },
+          "fields": {
+            "const": [
+              "session"
+            ]
+          },
+          "cases": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "l15-multi-source-contention-cli",
+                "l15-reject-zero-tx"
+              ]
+            }
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S"
+          }
+        }
+      }
+    ]
+  }
+}

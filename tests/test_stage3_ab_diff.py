@@ -2410,8 +2410,9 @@ def test_b11_contract_key_matches_owner_ratified_rule():
         "value": "response_top_level_pid",
     }
     # N1b-1a 加入 `l15_case_scope` 時依設計 §6.6 前進 4 → 5；D-PR1 把它遷移到處置表並自本檔移除，
-    # 依 Stage 3 機制設計 r4 DP-3／§5 前進 5 → 6。B11 內容不變。
-    assert rules["approved_revision"] == 6
+    # 依 Stage 3 機制設計 r4 DP-3／§5 前進 5 → 6；0.5.3 提案前進 6 → 7。
+    # B11 契約鍵不變，雙側適用條件依擁有者 2026-12-22 核可收緊。
+    assert rules["approved_revision"] == 7
 
 
 @pytest.mark.parametrize("argv", [["daemon", "status"], ["health.status"]], ids=["daemon-status", "health-status"])
@@ -2433,8 +2434,13 @@ def test_b11_owner_ratified_status_snapshots_are_ignored(tmp_path: Path, argv: l
         b_argv=argv,
     )
 
-    assert result["differences"] == []
-    assert result["ok"] is True
+    if empty:
+        # 擁有者 12-22 要求兩側都空或只列自己；缺鍵並非空快照，必須報出。
+        assert [row["path"] for row in result["differences"]] == ["op[s000-cli].call[0].foreign_holders"]
+        assert result["ok"] is False
+    else:
+        assert result["differences"] == []
+        assert result["ok"] is True
 
 
 @pytest.mark.parametrize("argv", [["session", "list"], ["device", "status"]], ids=["session-list", "device-status"])

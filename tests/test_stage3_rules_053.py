@@ -14,7 +14,7 @@ import fakes_ab_diff as fakes
 from tools.stage3.ab_diff import diff_l15, load_rules
 from tools.stage3.reason_codes import HarnessError
 
-pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
+pytestmark = [pytest.mark.core_portable]
 ROOT = Path(__file__).resolve().parents[1]
 RULES = ROOT / "contracts/ab_normalization.yaml"
 SCHEMA = ROOT / "contracts/ab_expected_differences.schema.json"
@@ -58,6 +58,7 @@ def _compare(tmp_path, case, argv, left, right, *, rc=0, mode="ab", argv_b=None,
     return result
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("kind", CASES)
 @pytest.mark.parametrize("variant", ["approved", "reverse", "other-case", "other-command", "missing", "bb"])
 def test_expected_difference_has_exact_direction_and_scope(tmp_path, kind, variant):
@@ -80,6 +81,7 @@ def test_expected_difference_has_exact_direction_and_scope(tmp_path, kind, varia
     assert bool(result["differences"]) is (variant != "approved"), result["differences"]
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("field,value", [("last_tx_at", "2026-12-22T00:00:00Z"),
                                          ("last_probe_at", "2026-12-22T00:00:00Z")])
 @pytest.mark.parametrize("variant", ["approved", "reverse", "missing", "other-command"])
@@ -97,6 +99,7 @@ def test_activity_timestamp_preserves_null_and_presence(tmp_path, field, value, 
     assert bool(result["differences"]) is (variant != "approved")
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("command,case", [
     (["session", "console-attach"], "hk-01-special-keys-raw"),
     (["session", "console-detach"], "hk-01-special-keys-raw"),
@@ -127,6 +130,7 @@ def test_activity_scopes_include_observed_commands_only(tmp_path, command, case,
     assert bool(result["differences"]) is (variant != "approved")
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("rc,error_code", [(0, None), (2, "SESSION_NOT_READY")])
 def test_submit_activity_waiver_requires_observed_quiet_rejection(tmp_path, rc, error_code):
     left = {"ok": rc == 0, "session": _session(last_tx_age_s=None)}
@@ -138,6 +142,7 @@ def test_submit_activity_waiver_requires_observed_quiet_rejection(tmp_path, rc, 
     assert result["differences"]
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("kind", CASES)
 @pytest.mark.parametrize("mutation", ["identity", "type", "different-value", "rc", "argv"])
 def test_expected_difference_keeps_unapproved_shape(tmp_path, kind, mutation):
@@ -170,6 +175,7 @@ def test_expected_difference_keeps_unapproved_shape(tmp_path, kind, mutation):
     assert result["differences"]
 
 
+@pytest.mark.memory_only
 @pytest.mark.parametrize("variant", ["both-self", "foreign", "missing", "unknown", "failed", "other-command"])
 def test_b11_requires_both_safe_snapshots(tmp_path, variant):
     left = {"ok": True, "pid": 101, "foreign_holders": {"/dev/fixture-a": {
@@ -193,6 +199,7 @@ def test_b11_requires_both_safe_snapshots(tmp_path, variant):
     assert bool(result["differences"]) is (variant != "both-self")
 
 
+@pytest.mark.memory_only
 def test_new_rule_kinds_have_closed_schema_and_runtime_validation(tmp_path):
     rules = yaml.safe_load(RULES.read_text())
     entries = rules["expected_differences"]
@@ -213,6 +220,7 @@ def test_new_rule_kinds_have_closed_schema_and_runtime_validation(tmp_path):
             load_rules(path)
 
 
+@pytest.mark.process_rpc
 def test_existing_disposition_rows_and_lock_bytes_are_unchanged():
     """新案是鎖外提案；不得藉改舊列／分母取得通過。"""
     import subprocess
