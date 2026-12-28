@@ -1322,6 +1322,18 @@ fn held_rx_is_still_handled_before_a_later_console_event() {
     assert_eq!(dropped_inputs(&rig), ["a:unknown_client", "b:unknown_client"]);
 }
 
+/// 對照：console 連上也一樣，保留中的 RX 先處理。
+#[test]
+fn held_rx_is_handled_before_a_console_is_registered() {
+    let rig = ready_rig();
+    hold(&rig, b"x\r\n", &[b"abc"], 4 * MS);
+    let before = rx_rows(&rig).len();
+    rig.send_control(connected("c1"));
+    rig.settle("console 已登記");
+    assert_eq!(rx_rows(&rig)[before..], [b"abc".to_vec()], "登記之前已發布保留的 RX");
+    assert_eq!(console_owners(&rig), ["c1:owner"]);
+}
+
 // ---------------------------------------------------------------- data lane 已滿（final-bugs3 P2）
 //
 // | 等待入列的合併 RX | 期間發生 | 預期 |
