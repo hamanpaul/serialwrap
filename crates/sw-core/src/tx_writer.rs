@@ -1773,19 +1773,23 @@ impl TxWriter {
     /// 沒有「已取出、仍記為停放」的空窗。停放述詞為任一 channel 非空。
     #[cfg(feature = "test-fakes")]
     fn settle_wait_ready(&self) {
-        use sw_pal::fakes::settle::{bound, park, ParkSpec};
+        use sw_pal::fakes::settle::{bound, park, wait_until_pending, ParkSpec};
         if !bound() {
             return;
         }
-        let (jobs, settle, stop) = (self.jobs.clone(), self.settle.clone(), self.stop.clone());
-        let _park = park(ParkSpec::new("TxWriter 等 job").pending(move || {
-            !jobs.is_empty() || !settle.is_empty() || !stop.is_empty()
-        }));
-        let mut select = crossbeam_channel::Select::new();
-        select.recv(&self.stop);
-        select.recv(&self.settle);
-        select.recv(self.jobs.raw());
-        let _ = select.ready();
+        let pending = || !self.jobs.is_empty() || !self.settle.is_empty() || !self.stop.is_empty();
+        wait_until_pending(pending, || {
+            let (jobs, settle, stop) = (self.jobs.clone(), self.settle.clone(), self.stop.clone());
+            let _park = park(ParkSpec::new("TxWriter 等 job").pending(move || {
+                !jobs.is_empty() || !settle.is_empty() || !stop.is_empty()
+            }));
+            let mut select = crossbeam_channel::Select::new();
+            select.recv(&self.stop);
+            select.recv(&self.settle);
+            select.recv(self.jobs.raw());
+            select.ready();
+            true
+        });
     }
 
     fn run(mut self) -> (Box<dyn SerialWriter>, TxLedger) {
