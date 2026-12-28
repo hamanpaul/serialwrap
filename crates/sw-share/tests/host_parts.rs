@@ -438,9 +438,10 @@ fn keys_typed_after_stopping_never_reach_the_board_while_its_output_still_arrive
     let sent = filled.recv_timeout(Duration::from_secs(30)).unwrap();
     let stopping = std::thread::spawn(move || stopped(relay));
     // 入口關閉之後，停止必定已經開始；輸出還塞著，所以這條連線仍在收尾。
+    // Windows 對已關閉的埠會重試約兩秒才回報拒絕，等它就超過收尾期限；還開著的本機入口立即接受，短期限足以分辨。
     std::thread::sleep(Duration::from_millis(100));
     let end = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(address).is_ok() {
+    while TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
         assert!(Instant::now() < end, "停止後入口沒有關閉");
         std::thread::sleep(Duration::from_millis(20));
     }
