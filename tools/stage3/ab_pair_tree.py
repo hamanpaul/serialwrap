@@ -38,6 +38,8 @@ METADATA_FILES = (SUMS, TREE, PAIR, MANIFEST)
 # SHA256SUMS 的豁免只限根目錄的這兩個檔（與 mkbundle 相同，P-5）。
 SUMS_EXEMPT = frozenset({MANIFEST, SUMS})
 
+# 分享連線端（issue 414）；0.5.2 以前的 bundle 沒有。與 CLI 相同，A 包一律取候選 B 的位元組。
+SHARE_HELPER = "bin/serialwrap-share-client"
 _SITE = r"py/lib/python\d+\.\d+/site-packages"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _CHUNK = 1 << 20
@@ -87,7 +89,7 @@ def sha256_regular(path: str | Path) -> str | None:
 
 def classify(rel: str) -> str | None:
     """酬載檔的類別（P-15 的 C-1～C-5）；不屬任何一類回 ``None``（未分類，一律拒收）。"""
-    if rel in ("bin/serialwrap", "bin/serialwrapd"):
+    if rel in ("bin/serialwrap", "bin/serialwrapd", SHARE_HELPER):
         return "C-1"
     if rel == "py/serialwrapd.py" or rel.startswith("py/sw_core/") or re.match(rf"{_SITE}/sw_core/", rel):
         return "C-2"

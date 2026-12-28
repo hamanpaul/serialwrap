@@ -63,7 +63,7 @@ def _reject(world: fp.World, capfd: Any, code: int, **argv_kwargs: Any) -> fp.Ru
 
 def _class_of(rel: str) -> str:
     """測試端對路徑的分類（§5.2 P-15 的 C-1～C-5）。"""
-    if rel in ("bin/serialwrap", "bin/serialwrapd"):
+    if rel in ("bin/serialwrap", "bin/serialwrapd", "bin/serialwrap-share-client"):
         return "C-1"
     if rel.startswith(("py/sw_core/", f"{SITE}/sw_core/")) or rel == "py/serialwrapd.py":
         return "C-2"
@@ -116,6 +116,44 @@ def test_pair_copies_cli_and_launcher_bytes(tmp_path, capfd):
     a = fp.manifest_of(world.out)
     assert a["components"]["cli"]["sha256"] == b["components"]["cli"]["sha256"]
     assert a["components"]["daemon"]["launcher"]["sha256"] == b["components"]["daemon"]["launcher"]["sha256"]
+
+
+@pytest.mark.parametrize("in_a, in_b", [(True, True), (True, False), (False, True)], ids=["both", "py_only", "candidate_only"])
+def test_pair_share_helper_follows_the_candidate(tmp_path, capfd, in_a, in_b):
+    """分享連線端與 CLI 同源：有無、位元組與 manifest 宣告都以候選 B 為準。"""
+    world = _world(tmp_path)
+    rel = "bin/serialwrap-share-client"
+
+    def declare(root: Path, data: bytes) -> Callable[[dict[str, Any]], None]:
+        (root / rel).write_bytes(data)
+        digest = fp.sha256_file(root / rel)
+        return lambda doc: doc["components"].update(share={"helper": {"path": rel, "sha256": digest}})
+
+    if in_a:
+        edit = declare(world.py_bundle, b"helper from the python bundle")
+        path = world.py_bundle / "release-manifest.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        edit(doc)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+    if in_b:
+        world.rewrite_candidate(declare(world.candidate, b"helper from the candidate"))
+    fp.build_ok(world, capfd)
+    a = fp.manifest_of(world.out)
+    assert a["components"].get("share") == world.candidate_manifest()["components"].get("share")
+    assert (world.out / rel).exists() == in_b
+    if in_b:
+        assert (world.out / rel).read_bytes() == b"helper from the candidate"
+
+
+@pytest.mark.parametrize("variant", ["missing", "digest"])
+def test_pair_rejects_a_candidate_with_a_broken_share_helper(tmp_path, tmp_path_factory, capfd, variant):
+    _clean(tmp_path_factory)
+    world = _world(tmp_path)
+    rel = "bin/serialwrap-share-client"
+    if variant == "digest":
+        (world.candidate / rel).write_bytes(b"other bytes")
+    world.rewrite_candidate(lambda doc: doc["components"].update(share={"helper": {"path": rel, "sha256": "0" * 64}}))
+    _reject(world, capfd, 2 if variant == "missing" else 3)
 
 
 def test_pair_manifest_fields_rewritten(tmp_path, capfd):
