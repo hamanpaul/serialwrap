@@ -4,6 +4,7 @@
 //! `cut` 存在期間切斷並拒絕所有公開連線，移除後恢復；`tunnel-exit` 讓隧道行程結束。
 //! `holders` 的內容原樣當作占用者查詢的回答，沒有這個檔案時回空清單；`holders-stuck` 讓查詢永遠沒有回答。
 //! `busy-exit` 讓 daemon 回報 endpoint 後說一次 COM 被占用就立即結束。
+//! `refuse` 讓 daemon 把檔案內容原樣寫到 stderr 就結束，不回報 endpoint。
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -67,6 +68,10 @@ fn daemon(stage: &Stage, args: &[String]) {
     // 大量診斷不得讓 supervisor 或本行程停住。
     for _ in 0..2000 {
         eprintln!("診斷輸出 {}", "x".repeat(80));
+    }
+    if let Ok(lines) = fs::read_to_string(stage.dir.join("refuse")) {
+        eprint!("{lines}");
+        std::process::exit(2);
     }
     let rpc = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let console = TcpListener::bind(("127.0.0.1", 0)).unwrap();

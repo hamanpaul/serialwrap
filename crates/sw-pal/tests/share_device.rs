@@ -72,6 +72,75 @@ mod fake_cases {
         reg.fail();
         assert!(ShareDevice::new("COM5", reg, vec![], vec![]).is_err(), "無法驗證排除條件時拒絕啟動");
     }
+    const BTHENUM: &str = r"HKLM\SYSTEM\CurrentControlSet\Enum\BTHENUM";
+    const BT_SERIAL: &str = r"{00001101-0000-1000-8000-00805f9b34fb}_LOCALMFG&0002";
+    const BT_NODE: &str = r"7&2f6c1b0a&0&A1B2C3D4E5F6_C00000000";
+    /// 有藍牙裝置的電腦：COM7、COM9 是藍牙埠，另有一副沒有序列埠的耳機。埠名只在「裝置＼實例＼Device Parameters」；
+    /// 實例下的 `Properties` 只有 SYSTEM 可讀。`denied` 是另外讀不到的機碼，其下全部一併被拒。
+    struct Bluetooth { denied: Option<String> }
+    impl Bluetooth {
+        fn with(denied: Option<&str>) -> Arc<Self> { Arc::new(Self { denied: denied.map(str::to_string) }) }
+        fn open<'a>(&self, key: &'a str) -> PalResult<Option<Vec<&'a str>>> {
+            let below = |top: &str| key == top || key.strip_prefix(top).is_some_and(|rest| rest.starts_with('\\'));
+            if key.contains(r"\Properties") || self.denied.as_deref().is_some_and(below) {
+                return Err(PalError::plain(PalErrorKind::PermissionDenied, "存取被拒"));
+            }
+            Ok(below(BTHENUM).then(|| key[BTHENUM.len()..].split('\\').skip(1).collect()))
+        }
+    }
+    impl RegistryView for Bluetooth {
+        fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
+            // 值的名稱看不出是藍牙，只能由 BTHENUM 得知。
+            let rows = [(r"\Device\VCP0", "COM5"), (r"\Device\Serial3", "COM7"), (r"\Device\Serial4", "COM9")];
+            Ok(if key == SERIALCOMM_KEY { rows.map(|(k, v)| (k.into(), v.into())).to_vec() } else { vec![] })
+        }
+        fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
+            Ok(match self.open(key)?.as_deref() {
+                Some([]) => vec!["{0000110b-0000-1000-8000-00805f9b34fb}_VID&0001004c".into(), BT_SERIAL.into()],
+                Some([BT_SERIAL]) => vec![format!("{BT_NODE}0"), format!("{BT_NODE}1")],
+                Some([_]) => vec![BT_NODE.into()],
+                Some([_, _]) => vec!["Device Parameters".into(), "Properties".into()],
+                _ => vec![],
+            })
+        }
+        fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>> {
+            Ok(match self.open(key)?.as_deref() {
+                Some([BT_SERIAL, node, "Device Parameters"]) if name == "PortName" => {
+                    Some(if node.ends_with('0') && node.len() > BT_NODE.len() { "COM7" } else { "COM9" }.into())
+                }
+                _ => None,
+            })
+        }
+    }
+    fn select(com: &str, denied: Option<&str>) -> PalResult<Arc<ShareDevice>> {
+        ShareDevice::new(com, Bluetooth::with(denied), vec![], vec![])
+    }
+    /// 每台有藍牙裝置的 Windows 都有只有 SYSTEM 可讀的 `Properties`；它不含埠名，不得因此擋下其他 COM。
+    #[test]
+    fn a_bluetooth_adapter_with_system_only_properties_does_not_block_other_ports() {
+        assert!(select("COM5", None).is_ok(), "不是藍牙埠");
+        for com in ["COM7", "COM9"] {
+            assert!(select(com, None).is_err(), "{com} 是藍牙埠，每個實例都要看到");
+        }
+    }
+    /// 可能列出藍牙埠的每一層都必須讀得到，否則無法證明所選 COM 不是藍牙埠。
+    #[test]
+    fn excluded_target_fails_before_open_when_any_level_naming_bluetooth_ports_is_unreadable() {
+        let device = format!(r"{BTHENUM}\{BT_SERIAL}");
+        let instance = format!(r"{device}\{BT_NODE}1");
+        for denied in [BTHENUM.to_string(), device, instance.clone(), format!(r"{instance}\Device Parameters")] {
+            for com in ["COM5", "COM7", "COM9"] {
+                assert!(select(com, Some(&denied)).is_err(), "{denied} 讀不到時不得開啟 {com}");
+            }
+        }
+    }
+    /// 沒有藍牙的電腦沒有這個機碼；真實登錄對不存在的機碼回空清單，不是錯誤。
+    #[test]
+    fn a_computer_without_bluetooth_has_no_bluetooth_ports() {
+        let none = FakeRegistry::new(vec![("usb", "COM5")], &[]);
+        assert!(none.enum_subkeys(BTHENUM).unwrap().is_empty());
+        assert!(ShareDevice::new("COM5", none, vec![], vec![]).is_ok());
+    }
     #[test]
     fn excluded_target_fails_before_open_for_both_physical_names() {
         for com in ["COM5", "com5"] {

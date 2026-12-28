@@ -2,9 +2,9 @@
 use std::{
     fs,
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use sw_pal::{device_source::windows_usb::UsbIdentity, traits::SERIALCOMM_KEY, PalError, PalErrorKind, PalResult, RegistryView};
@@ -17,8 +17,11 @@ use sw_share::host::{
 };
 
 /// COM5、COM8 是有序號的 USB 埠，COM6 是藍牙埠，COM22／COM23 是虛擬 console 對。
+#[derive(Default)]
 struct Ports {
     broken: bool,
+    /// 序列埠清單讀得到，但藍牙裝置的登錄資料讀不到。
+    hidden: bool,
 }
 const ENUM: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Enum";
 impl RegistryView for Ports {
@@ -31,6 +34,9 @@ impl RegistryView for Ports {
         Ok(if key == SERIALCOMM_KEY { rows.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() } else { vec![] })
     }
     fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
+        if self.hidden && key.contains("BTHENUM") {
+            return Err(PalError::plain(PalErrorKind::PermissionDenied, r"拒絕存取 C:\Users\someone"));
+        }
         Ok(if key == format!("{ENUM}\\USB") {
             vec!["VID_10C4&PID_EA60".into(), "VID_0403&PID_6001".into()]
         } else if key == format!("{ENUM}\\USB\\VID_10C4&PID_EA60") {
@@ -53,7 +59,7 @@ impl RegistryView for Ports {
     }
 }
 fn ports() -> Arc<dyn RegistryView + Sync> {
-    Arc::new(Ports { broken: false })
+    Arc::new(Ports::default())
 }
 const CONFIG: &str = "windows:\n  exclude_coms: [COM8]\n  serial_console:\n    DUT:\n      console_port: COM22\n      peer_port: COM23\n";
 
@@ -82,8 +88,34 @@ fn excluded_target_fails_before_open_with_reason() {
     let absent = target::check("COM9", &ports(), &rules).unwrap_err();
     assert_eq!(absent.code, "DEVICE_NOT_FOUND");
     assert!(absent.message.contains("COM5"), "{}", absent.message);
-    let broken: Arc<dyn RegistryView + Sync> = Arc::new(Ports { broken: true });
+    let broken: Arc<dyn RegistryView + Sync> = Arc::new(Ports { broken: true, ..Ports::default() });
     assert_eq!(target::check("COM5", &broken, &rules).unwrap_err().code, "SHARE_DEVICE_EXCLUDED");
+}
+/// 使用者要看得出是哪一種拒絕，才知道該改設定、換埠還是檢查權限。
+#[test]
+fn each_refusal_before_the_share_says_why() {
+    let usb = "windows:\n  exclude_usb: [{vid_pid: '10c4:ea60'}]\n";
+    for (com, config, says) in [
+        ("COM8", CONFIG, "排除規則"), ("COM22", CONFIG, "排除規則"), ("COM5", usb, "排除規則"),
+        ("COM6", CONFIG, "藍牙"), ("COM22", usb, "沒有 USB 身分"),
+    ] {
+        let refused = target::check(com, &ports(), &target::exclusions(Some(config)).unwrap()).unwrap_err();
+        assert_eq!(refused.code, "SHARE_DEVICE_EXCLUDED");
+        assert!(refused.message.contains(com) && refused.message.contains(says), "{com} 應說明「{says}」：{}", refused.message);
+    }
+}
+/// 讀不到登錄不是「在排除清單中」，也不是「沒有可分享的 COM」。
+#[test]
+fn an_unreadable_registry_is_reported_as_such_instead_of_as_an_exclusion() {
+    let hidden: Arc<dyn RegistryView + Sync> = Arc::new(Ports { hidden: true, ..Ports::default() });
+    let rules = Exclusions::default();
+    for refused in [target::check("COM5", &hidden, &rules).unwrap_err(), target::candidates(&hidden, &rules).unwrap_err()] {
+        assert_eq!(refused.code, "SHARE_DEVICE_EXCLUDED");
+        assert!(refused.message.contains("登錄"), "{}", refused.message);
+        assert!(!refused.message.contains("someone") && !refused.message.contains("排除清單"), "{}", refused.message);
+    }
+    let absent = target::check("COM9", &hidden, &rules).unwrap_err();
+    assert_eq!(absent.code, "DEVICE_NOT_FOUND", "埠不存在仍以不存在回報：{}", absent.message);
 }
 #[test]
 fn excluded_target_fails_before_open_when_rules_are_unreadable() {
@@ -230,7 +262,7 @@ fn network_recovers_with_same_alias_and_console_url_fixed_console_follows_curren
     let seen = Arc::new(Mutex::new(Vec::new()));
     let current = Arc::new(Mutex::new(Some(server(b"one", seen.clone()))));
     let lookup = current.clone();
-    let mut relay = Relay::start(None, Arc::new(move || *lookup.lock().unwrap())).unwrap();
+    let relay = Relay::start(None, Arc::new(move || *lookup.lock().unwrap())).unwrap();
     let address = relay.address();
     assert!(address.ip().is_loopback() && address.is_ipv4() && address.port() != 0);
     let mut buf = [0; 3];
@@ -255,7 +287,7 @@ fn network_recovers_with_same_alias_and_console_url_fixed_console_follows_curren
     assert_eq!(&buf, b"two");
     assert_eq!(relay.address(), address);
     assert!(!String::from_utf8_lossy(&seen.lock().unwrap()).contains("typed"));
-    relay.stop();
+    stopped(relay);
     assert!(matches!(again.read(&mut buf), Ok(0) | Err(_)), "停止後既有連線也要關閉");
     buf = [0; 3];
     // 埠可能立刻被其他測試重用，因此確認的是不再轉到這個 daemon。
@@ -264,6 +296,101 @@ fn network_recovers_with_same_alias_and_console_url_fixed_console_follows_curren
         socket.read_exact(&mut buf)
     });
     assert!(reached.is_err() || &buf != b"two", "停止後不得再接受本機連線");
+}
+/// 停止必須在期限內返回。原生 Windows 曾永遠不返回；逾時要讓測試失敗，不是跟著掛住。
+fn stopped(mut relay: Relay) -> Duration {
+    let (done, finished) = mpsc::channel();
+    let begun = Instant::now();
+    std::thread::spawn(move || {
+        relay.stop();
+        let _ = done.send(());
+    });
+    finished.recv_timeout(Duration::from_secs(20)).expect("停止沒有在期限內完成");
+    begun.elapsed()
+}
+/// 只接一條連線的上游，扮演 daemon console。
+fn relay_to(board: impl FnOnce(TcpStream) + Send + 'static) -> Relay {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || board(listener.accept().unwrap().0));
+    Relay::start(None, Arc::new(move || Some(address))).unwrap()
+}
+/// 第 `from` 個位元組起的輸出；內容隨位置變動，遺失、重複或順序錯都看得出來。
+fn output(from: usize, len: usize) -> Vec<u8> {
+    (from..from + len).map(|i| (i % 251) as u8).collect()
+}
+fn same_output(seen: &[u8], len: usize) {
+    let differs = seen.iter().zip(output(0, len)).position(|(a, b)| *a != b);
+    assert_eq!((seen.len(), differs), (len, None), "輸出不得遺失、重複或改變順序");
+}
+/// 任一方先結束輸出，另一方向還在路上的內容仍要完整送到。
+#[test]
+fn the_last_output_arrives_when_either_side_finishes_first() {
+    const LEN: usize = 300_000;
+    // 終端先結束輸入：板子看到之後才輸出最後一段。
+    let (typed, received) = mpsc::channel();
+    let relay = relay_to(move |mut board| {
+        let mut keys = Vec::new();
+        let _ = board.read_to_end(&mut keys);
+        typed.send(keys).unwrap();
+        let _ = board.write_all(&output(0, LEN));
+    });
+    let mut console = connect(relay.address());
+    console.write_all(b"reboot\r").unwrap();
+    console.shutdown(Shutdown::Write).unwrap();
+    let mut seen = Vec::new();
+    let _ = console.read_to_end(&mut seen);
+    assert_eq!(received.recv_timeout(Duration::from_secs(10)).unwrap(), b"reboot\r");
+    same_output(&seen, LEN);
+    stopped(relay);
+
+    // 板子先結束：終端晚一點才開始讀，也要讀到全部，然後看到連線關閉。
+    let relay = relay_to(|mut board| {
+        let _ = board.write_all(&output(0, LEN));
+    });
+    let mut console = connect(relay.address());
+    std::thread::sleep(Duration::from_millis(300));
+    let mut seen = Vec::new();
+    console.read_to_end(&mut seen).unwrap();
+    same_output(&seen, LEN);
+    stopped(relay);
+}
+/// 停止之前已經到達的輸出要先送完，才關閉本機連線。
+#[test]
+fn stopping_first_delivers_the_output_that_has_already_arrived() {
+    let (full, filled) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let relay = relay_to(move |mut board| {
+        board.set_nonblocking(true).unwrap();
+        let (mut sent, mut idle) = (0, Instant::now());
+        // 終端還沒開始讀：寫到各段緩衝都滿、一段時間沒有進展為止。
+        while idle.elapsed() < Duration::from_millis(500) {
+            match board.write(&output(sent, 4096)) {
+                Ok(n) => (sent, idle) = (sent + n, Instant::now()),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        full.send(sent).unwrap();
+        let _ = held.recv();
+    });
+    let mut console = connect(relay.address());
+    let sent = filled.recv_timeout(Duration::from_secs(30)).unwrap();
+    let stopping = std::thread::spawn(move || stopped(relay));
+    let mut seen = Vec::new();
+    console.read_to_end(&mut seen).unwrap();
+    same_output(&seen, sent);
+    assert!(stopping.join().unwrap() < Duration::from_secs(10));
+    drop(release);
+}
+/// 終端不再讀取、板子又持續輸出時，停止仍有上限。
+#[test]
+fn stopping_is_bounded_when_the_console_no_longer_reads() {
+    let relay = relay_to(|mut board| while board.write_all(&[b'x'; 4096]).is_ok() {});
+    let console = connect(relay.address());
+    std::thread::sleep(Duration::from_millis(500));
+    let took = stopped(relay);
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    drop(console);
 }
 #[test]
 fn fixed_console_prefers_com_port_and_falls_back_when_taken() {

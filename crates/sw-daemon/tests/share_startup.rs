@@ -117,6 +117,48 @@ mod isolated {
             assert!(report.is_empty());
         }
     }
+    /// 只由下方測試以子程序執行，扮演被拒絕啟動的隔離 daemon；直接跑整套時立即返回。
+    #[test]
+    fn refused_daemon_process() {
+        let Some(root) = std::env::var_os("SW_TEST_SHARE_REFUSED") else { return };
+        let root = Path::new(&root);
+        let mut p = base(root);
+        match std::fs::read_to_string(root.join("registry")).unwrap_or_default().as_str() {
+            "unreadable" => { let reg = FakeRegistry::new(vec![("usb", "COM5")], &[]); reg.fail(); p.registry = reg; }
+            "bluetooth" => p.registry = FakeRegistry::new(vec![("usb", "COM5")], &["COM5"]),
+            _ => {}
+        }
+        let (_read, pipe) = sw_pal::share_pipe::test_pipe().unwrap();
+        std::process::exit(run_with_hooks(args(root, pipe), p, DaemonHooks::default()));
+    }
+    /// 啟動被拒時，stderr 恰有一行「錯誤碼: 分類」供 supervisor 說明原因；分類是固定的字，不含私有路徑。
+    #[test]
+    fn a_refused_start_reports_one_fixed_reason_without_private_paths() {
+        const TARGET: &str = "profiles:\n  p:\n    platform: passthrough\ntargets:\n  - {com: COM5, profile: p, device_by_id: COM5}\n";
+        let second = format!("{TARGET}  - {{com: COM6, profile: p, device_by_id: COM6}}\n");
+        let outside = TARGET.replace("passthrough\n", "passthrough\n    log_dir: /elsewhere/someone\n");
+        for (reason, files) in [
+            ("rule", vec![("config/config.yaml", "windows:\n  exclude_coms: [COM5]\n")]),
+            ("identity", vec![("config/config.yaml", "windows:\n  exclude_usb: [{vid_pid: '10c4:ea60'}]\n")]),
+            ("settings", vec![("config/config.yaml", "windows:\n  exclude_coms: COM5\n")]),
+            ("registry", vec![("registry", "unreadable")]),
+            ("bluetooth", vec![("registry", "bluetooth")]),
+            ("changed", vec![("chosen-device", r"USB\VID_10C4&PID_EA60\BOARD-A17")]),
+            ("profile", vec![("profiles/target.yaml", second.as_str())]),
+            ("profile", vec![("profiles/target.yaml", outside.as_str())]),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            for dir in ["config", "profiles"] { std::fs::create_dir(root.path().join(dir)).unwrap(); }
+            std::fs::write(root.path().join("profiles/target.yaml"), TARGET).unwrap();
+            for (name, text) in files { std::fs::write(root.path().join(name), text).unwrap(); }
+            let done = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "isolated::refused_daemon_process", "--nocapture"])
+                .env("SW_TEST_SHARE_REFUSED", root.path()).output().unwrap();
+            let said = String::from_utf8_lossy(&done.stderr);
+            assert_eq!(done.status.code(), Some(2), "{reason}：{said}");
+            assert_eq!(said.lines().collect::<Vec<_>>(), [format!("serialwrapd: SHARE_DEVICE_EXCLUDED: {reason}")], "{reason}");
+        }
+    }
     fn com5_fixture(root: &Path) -> (sw_pal::Platform, Arc<RecordingSerial>) {
         std::fs::create_dir(root.join("profiles")).unwrap();
         std::fs::write(root.join("profiles/target.yaml"), "profiles:\n  p:\n    platform: passthrough\ntargets:\n  - {com: COM5, profile: p, device_by_id: COM5}\n").unwrap();

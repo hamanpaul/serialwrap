@@ -113,6 +113,37 @@ fn board_swapped_before_the_daemon_is_ready_is_never_published() {
         site.everything_ended();
     }
 }
+/// 隔離 daemon 拒絕啟動時，使用者要看到是哪一種原因；只說明固定的分類，不轉出其他內容。
+#[test]
+fn the_reason_the_daemon_refused_the_port_reaches_the_user() {
+    let refused = "serialwrapd: SHARE_DEVICE_EXCLUDED";
+    let private = format!(r"{refused}: C:\Users\someone\root token=abc123");
+    let waiting = sw_pal::share_device::WAITING_LINE;
+    for (stderr, code, says) in [
+        (format!("{refused}: registry"), "SHARE_DEVICE_EXCLUDED", "登錄"),
+        (format!("{refused}: rule"), "SHARE_DEVICE_EXCLUDED", "排除規則"),
+        (format!("{refused}: bluetooth"), "SHARE_DEVICE_EXCLUDED", "藍牙"),
+        (format!("{refused}: identity"), "SHARE_DEVICE_EXCLUDED", "沒有 USB 身分"),
+        (format!("{refused}: changed"), "SHARE_DEVICE_EXCLUDED", "與選定時不同"),
+        (format!("{refused}: settings"), "SHARE_DEVICE_EXCLUDED", "排除設定"),
+        (format!("{refused}: profile"), "SHARE_DEVICE_EXCLUDED", "profile"),
+        (private, "SHARE_DEVICE_EXCLUDED", "拒絕"),
+        (refused.into(), "SHARE_DEVICE_EXCLUDED", "拒絕"),
+        // 只有啟動時的拒絕算數：等候被占用的埠時，其他診斷提到同一個錯誤碼不得蓋掉真正的原因。
+        (format!("{waiting}\nserialwrapd: WARNING: COM5 SHARE_DEVICE_EXCLUDED: changed"), "SHARE_DAEMON_DOWN", "關閉占用的程式"),
+    ] {
+        let site = Site::new();
+        fs::write(site.at("bin/refuse"), format!("{stderr}\n")).unwrap();
+        let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+        let answer = share.invitation();
+        let message = answer["message"].as_str().unwrap();
+        assert_eq!(answer["error_code"], code, "{stderr}：{answer}");
+        assert!(message.contains(says), "{stderr} 應說明「{says}」：{message}");
+        assert!(!message.contains("someone") && !message.contains("abc123"), "{message}");
+        assert_eq!(share.finish().0, Some(1));
+        assert!(site.public().is_none());
+    }
+}
 #[test]
 fn stop_log_disposition_is_retryable_latest_explicit_choice_wins() {
     let site = Site::new();
@@ -948,5 +979,36 @@ mod native {
         assert!(dial(&site, &code).is_err());
         assert_eq!(site.json(&["status"])["active"], false, "supervisor 不得在主 CLI 結束後繼續分享");
         assert!(site.command_of(cli, &["stop", "--discard-log"]).status().unwrap().success());
+    }
+}
+/// 需要終端的操作；PTY 只在這個平台有。
+#[cfg(all(test, unix))]
+mod terminal {
+    use super::*;
+    use sw_pal::{console_pty::{ConsoleTransportFactory, NativeConsoleFactory}, ConsoleKind};
+    /// 選單列出 COM 之後、選定之前換板：以列出當時的裝置為準，不得把新板當成使用者選定的那一塊。
+    #[test]
+    fn a_board_swapped_while_choosing_from_the_list_is_never_shared() {
+        for (now, shared) in [("BOARD-A17", true), ("BOARD-B22", false), ("", false)] {
+            let site = Site::new();
+            let mut pair = NativeConsoleFactory::new(ConsoleKind::Pty).create_pty().unwrap();
+            let keyboard = fs::OpenOptions::new().read(true).write(true).open(&pair.slave_path).unwrap();
+            let mut command = site.command(&["--json", "--discard-log"]);
+            command.stdin(keyboard);
+            let mut share = site.start(command);
+            eventually("列出可分享的 COM", || share.log.lock().unwrap().contains("輸入編號"));
+            site.board(now);
+            pair.master.try_write(b"COM5\n").unwrap();
+            let answer = share.invitation();
+            assert_eq!(answer["ok"], shared, "BOARD-A17→{now:?}：{answer}");
+            if shared {
+                assert_eq!(site.json(&["stop"])["ok"], true);
+                assert_eq!(share.finish().0, Some(0));
+            } else {
+                assert_eq!(answer["error_code"], "SHARE_DEVICE_EXCLUDED", "{answer}");
+                assert_eq!(share.finish().0, Some(1));
+                assert!(site.daemons().is_empty(), "核對不過就不得啟動 daemon，也就不會開 COM");
+            }
+        }
     }
 }

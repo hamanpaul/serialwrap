@@ -255,6 +255,12 @@ mod tests {
         ] {
             assert_eq!(named(object, account, program), None, "{why}：維持持有者未知");
         }
+        // 分享端自己也可能由服務啟動，而且兩者是同一個帳戶；占用者仍是系統服務，不指名。
+        for user in ["S-1-5-18", "S-1-5-21-7-1001"] {
+            let service = account(user, true);
+            let holder = Told(PORT, Some(service.clone()), TERM);
+            assert_eq!(proven(r"\Device\VCP1", &service, &holder), None, "{user}：雙方都是服務也不指名");
+        }
     }
     #[test]
     fn only_the_very_same_device_object_counts_as_the_port() {

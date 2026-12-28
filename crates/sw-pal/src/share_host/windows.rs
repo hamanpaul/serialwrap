@@ -534,17 +534,22 @@ mod tests {
         let pids = |ours: &[u32]| port_holders("NUL", ours).unwrap();
         let found = pids(&[]);
         let name = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(found.iter().filter(|h| **h == PortHolder { pid: held.id(), name: name.clone() }).count(), 1, "{found:?}");
+        // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
+        let me = account(unsafe { GetCurrentProcess() }).unwrap();
+        // 測試若由服務執行，子行程也是服務；同一個帳戶的服務一樣不指名。
+        let named = usize::from(!me.service);
+        assert_eq!(found.iter().filter(|h| **h == PortHolder { pid: held.id(), name: name.clone() }).count(), named, "{me:?}：{found:?}");
         assert!(found.iter().all(|h| h.pid != hidden.id()), "開不了的行程無從證明，不得列出：{found:?}");
         assert!(found.iter().all(|h| h.pid != std::process::id()), "{found:?}");
         assert!(pids(&[held.id()]).iter().all(|h| h.pid != held.id()), "本次分享自己的行程不算占用者");
         assert!(port_holders("COM250", &[]).unwrap_or_default().is_empty(), "沒有這個 COM");
         // 同一個開得了、裝置與名稱都相符的子行程，只因帳戶或登入方式與執行分享的不同就不得列出。
-        // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
-        let me = account(unsafe { GetCurrentProcess() }).unwrap();
         assert_eq!(me.user, acl::current_user_sid_text().unwrap());
         assert_eq!(account(held.as_raw_handle()).as_ref(), Some(&me), "子行程沿用同一個帳戶");
-        for other in [Account { user: "S-1-5-18".into(), ..me.clone() }, Account { service: !me.service, ..me }] {
+        // 由目前帳戶選出確定不同的 SID：以 LocalSystem 執行時不能再拿 LocalSystem 當作別人。
+        let stranger = if me.user == "S-1-5-18" { "S-1-5-19" } else { "S-1-5-18" };
+        for other in [Account { user: stranger.into(), ..me.clone() }, Account { service: !me.service, ..me.clone() }] {
+            assert_ne!(other, me, "對照組必須真的是另一個帳戶或登入方式");
             let found = holders_for(other.clone(), "NUL", &[]).unwrap();
             assert!(found.iter().all(|h| h.pid != held.id()), "{other:?}：{found:?}");
         }
