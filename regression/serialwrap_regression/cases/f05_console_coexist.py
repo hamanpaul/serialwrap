@@ -61,6 +61,21 @@ def _await_terminal(ctx, cmd_id, *, timeout_s: float, poll_s: float = 0.5) -> di
     return last
 
 
+def _clear_line_and_close(human: Any, *, typed: bool) -> None:
+    """清掉本案打在板端的半行再關 console；判定失敗時也要清。
+
+    沒按 Enter 的半行會被 daemon 視為 human 仍在使用而擋下後續 agent 命令，
+    留著會讓同一塊板的後續案例跟著失敗。
+    """
+    try:
+        if typed:
+            human.send_key("C-u")
+    except Exception:  # noqa: BLE001 - frontend 已消失時仍要關閉，且不得蓋掉原判定
+        pass
+    finally:
+        human.close()
+
+
 def _tab_complete_check(ctx, human: Any) -> bool:
     """照 ``p0-console-raw`` 手法：送 "ec"（不含 Enter）＋Tab，capture 應含 "echo"。
 
@@ -89,6 +104,7 @@ def f5_raw_ownership_survives_agent_rounds(ctx):
     """開 console 拿 ownership → 連續 5 輪 agent 命令 → ownership 與 Tab 補完須仍在（#78 回歸）。"""
     com = ctx.cfg["boards"][0]["com"]
     human = ctx.human("f5rnd", "minicom")
+    typed = False
     human.open(com)
     try:
         time.sleep(6)  # 等 console frontend attach
@@ -126,6 +142,7 @@ def f5_raw_ownership_survives_agent_rounds(ctx):
                 reason_code="raw_ownership_lost_after_rounds",
             )
 
+        typed = True
         if not _tab_complete_check(ctx, human):
             return CaseResult(
                 "FAIL",
@@ -133,10 +150,9 @@ def f5_raw_ownership_survives_agent_rounds(ctx):
                 category="test",
                 reason_code="raw_fallback_linebuffer",
             )
-        human.send_key("C-u")  # 清掉半行 "ec"，還原乾淨 prompt
         return CaseResult("PASS")
     finally:
-        human.close()
+        _clear_line_and_close(human, typed=typed)
         time.sleep(3)  # 等 router 清理 detach
 
 
@@ -155,6 +171,7 @@ def f5_deferred_bytes_flushed(ctx):
     """命令執行中送 "ec"（不含 Enter）→ 命令結束後補 Tab → 應出現 "echo"（#78 回歸）。"""
     com = ctx.cfg["boards"][0]["com"]
     human = ctx.human("f5def", "minicom")
+    typed = False
     human.open(com)
     try:
         time.sleep(6)  # 等 console frontend attach
@@ -179,6 +196,7 @@ def f5_deferred_bytes_flushed(ctx):
             )
 
         time.sleep(0.5)  # 讓 daemon 進入該命令、suspend_interactive() 已生效
+        typed = True
         human.send_text("ec")  # 命令執行中送鍵，應進 deferred buffer
 
         terminal = _await_terminal(ctx, cmd_id, timeout_s=10.0)
@@ -197,10 +215,9 @@ def f5_deferred_bytes_flushed(ctx):
                 category="test",
                 reason_code="deferred_bytes_lost",
             )
-        human.send_key("C-u")  # 清掉半行，還原乾淨 prompt
         return CaseResult("PASS")
     finally:
-        human.close()
+        _clear_line_and_close(human, typed=typed)
         time.sleep(3)  # 等 router 清理 detach
 
 
