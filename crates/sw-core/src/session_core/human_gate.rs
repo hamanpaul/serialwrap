@@ -53,8 +53,8 @@ pub(super) struct HumanGateWait {
 /// 閘門的 actor 端狀態。
 #[derive(Debug, Default)]
 pub(super) struct HumanGateState {
-    /// 等待中的命令（cmd_id → 等待資訊）；BTreeMap 讓 META 寫出順序穩定。
-    waits: std::collections::BTreeMap<String, HumanGateWait>,
+    /// 等待中的命令（cmd_id → 等待資訊）；依 cmd_id 排序，META 寫出順序穩定。
+    waits: sw_pal::ordered::OrdMap<String, HumanGateWait>,
     /// `start_next` 因閘門而未出列；開閘後須再試一次。
     deferred: bool,
     /// 目前應排定於 actor 計時器清單的到期時刻（`None`＝不應有任何 `HumanGateExpiry`）。
@@ -188,8 +188,7 @@ impl SessionCore {
             let wait = self
                 .human_gate
                 .waits
-                .entry(command.cmd_id.clone())
-                .or_insert_with(|| HumanGateWait {
+                .get_or_insert_with(command.cmd_id.clone(), || HumanGateWait {
                     first_blocked: now,
                     human_client_id: snapshot.client_id.clone(),
                 });

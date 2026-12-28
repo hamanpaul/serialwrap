@@ -116,13 +116,13 @@ fn read_snapshot(
     mtime: &dyn Fn(&str) -> Result<i128, ReloadError>,
     validate: bool,
 ) -> Result<ProfileCandidate, ReloadError> {
-    use std::collections::BTreeMap;
+    use sw_pal::ordered::OrdMap;
     use sw_proto::config_types::{load_profiles, ProfileFs};
     use sw_proto::pycompat::PyOsError;
     use sw_proto::pypath::PathFlavor;
     struct Snapshot<'a> {
         source: &'a dyn ProfileFs,
-        files: BTreeMap<String, Vec<u8>>,
+        files: OrdMap<String, Vec<u8>>,
         dir: &'a str,
     }
     impl ProfileFs for Snapshot<'_> {
@@ -161,7 +161,7 @@ fn read_snapshot(
     let first = names()?;
     let mut snapshot = Snapshot {
         source: fs,
-        files: BTreeMap::new(),
+        files: OrdMap::new(),
         dir,
     };
     let mut refs = Vec::new();
@@ -177,7 +177,7 @@ fn read_snapshot(
         }
         let mut one = Snapshot {
             source: fs,
-            files: BTreeMap::new(),
+            files: OrdMap::new(),
             dir,
         };
         one.files.insert(name.clone(), bytes.clone());

@@ -10,11 +10,12 @@
 //! - `thaw(token)`：只撤銷由 `freeze_if_idle` **新建立**且 token 相符的凍結（TX fence 逾時、交接未成立）。
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use sw_pal::ordered::{OrdMap, OrdSet};
 
 /// 一項尚未完成的有副作用操作（Python `Ticket(kind, com, seq)`）。只能經 [`AdmissionGate::done`] 歸還。
 #[derive(Debug, PartialEq, Eq)]
@@ -100,7 +101,7 @@ pub struct BusyCom {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Busy {
     /// COM → 忙碌內容（依 COM 排序；`com=None` 的 ticket 列於 `"*"`）。
-    pub by_com: BTreeMap<String, BusyCom>,
+    pub by_com: OrdMap<String, BusyCom>,
     /// 任一 COM 有 `flashing` 旗標，或任一 ticket kind 以 `flash.` 開頭（交接回 `FLASHING_BUSY`）。
     pub flashing: bool,
 }
@@ -124,8 +125,9 @@ pub enum HandoffFreezeState {
 
 #[derive(Default)]
 struct GateInner {
-    tickets: BTreeMap<u64, (String, Option<String>)>,
-    flags: BTreeMap<String, BTreeSet<AdmissionFlag>>,
+    /// 序號遞增，新 ticket 一律接在尾端。
+    tickets: OrdMap<u64, (String, Option<String>)>,
+    flags: OrdMap<String, OrdSet<AdmissionFlag>>,
     next_seq: u64,
     changes: Vec<crossbeam_channel::Sender<()>>,
     frozen: bool,
@@ -254,7 +256,7 @@ impl AdmissionGate {
     /// 發布 COM 的狀態旗標（Python `set_flag(com, flag, on)`）。
     pub fn set_flag(&self, com: &str, flag: AdmissionFlag, on: bool) {
         let mut g = self.lock();
-        let flags = g.flags.entry(com.to_string()).or_default();
+        let flags = g.flags.get_or_insert_with(com.to_string(), OrdSet::default);
         if on {
             flags.insert(flag);
         } else {
@@ -365,32 +367,26 @@ impl AdmissionGate {
             let token = g.token.get_or_insert_with(new_token).clone();
             return FreezeOutcome::Frozen { token, created: false };
         }
-        let mut by_com: BTreeMap<String, (BTreeSet<String>, BTreeSet<AdmissionFlag>)> = BTreeMap::new();
+        // 依 COM 排序；`ops` 去重且依字典序，旗標沿用 `g.flags` 的順序。
+        let mut by_com = OrdMap::<String, (OrdSet<String>, Vec<AdmissionFlag>)>::new();
         let mut flashing = false;
         for (kind, com) in g.tickets.values() {
             let key = com.clone().unwrap_or_else(|| "*".to_string());
-            by_com.entry(key).or_default().0.insert(kind.clone());
+            by_com.get_or_insert_with(key, Default::default).0.insert(kind.clone());
             flashing |= kind.starts_with("flash.");
         }
-        for (com, flags) in &g.flags {
-            let row = by_com.entry(com.clone()).or_default();
+        for (com, flags) in g.flags.iter() {
+            let row = by_com.get_or_insert_with(com.clone(), Default::default);
             row.1.extend(flags.iter().copied());
             flashing |= flags.contains(&AdmissionFlag::Flashing);
         }
         if !by_com.is_empty() {
+            let mut rows = OrdMap::new();
+            for (com, (ops, flags)) in by_com {
+                rows.insert(com, BusyCom { ops: ops.into_vec(), flags });
+            }
             return FreezeOutcome::Busy(Busy {
-                by_com: by_com
-                    .into_iter()
-                    .map(|(com, (ops, flags))| {
-                        (
-                            com,
-                            BusyCom {
-                                ops: ops.into_iter().collect(),
-                                flags: flags.into_iter().collect(),
-                            },
-                        )
-                    })
-                    .collect(),
+                by_com: rows,
                 flashing,
             });
         }
