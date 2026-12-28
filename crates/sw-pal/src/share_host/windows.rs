@@ -1,20 +1,22 @@
 //! Windows 正式實作：限使用者 DACL、kill-on-close Job Object、named pipe 控制通道。
 use super::{
     holders::{self, Account, Evidence, Limits},
-    listed, Ending, PortHolder, ProcessMark,
+    listed, Ending, Interest, PortHolder, ProcessMark,
 };
+use crate::console_mux::windows::{poll_sockets, WinWakePair};
 use crate::fs_ops::windows as acl;
 use std::{
     fs::File,
     io,
     os::windows::{
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle},
+        io::{AsRawHandle, AsRawSocket, FromRawHandle},
         process::CommandExt,
     },
     path::{Path, PathBuf},
     process::Command,
     ptr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use windows_sys::Wdk::{
@@ -22,6 +24,7 @@ use windows_sys::Wdk::{
     System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation, SYSTEM_INFORMATION_CLASS},
 };
 use windows_sys::Win32::{
+    Networking::WinSock::{POLLRDNORM, POLLWRNORM, SOCKET, WSAPOLLFD},
     Foundation::{
         CloseHandle, DuplicateHandle, SetHandleInformation, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY,
         ERROR_PIPE_CONNECTED, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
@@ -54,6 +57,22 @@ pub type Stream = File;
 
 fn plain(error: crate::PalError) -> io::Error {
     error.winerror.map_or_else(|| io::Error::other(error.py_message), io::Error::from_raw_os_error)
+}
+pub type Wake = WinWakePair;
+pub fn wake() -> io::Result<Arc<Wake>> {
+    WinWakePair::new().map_err(plain)
+}
+pub fn wait<'a>(wake: &Wake, sockets: impl Iterator<Item = &'a Interest<'a>>, limit: Option<Duration>) -> io::Result<bool> {
+    let mut fds = vec![WSAPOLLFD { fd: wake.read_socket(), events: POLLRDNORM, revents: 0 }];
+    fds.extend(sockets.map(|s| {
+        let events = if s.read { POLLRDNORM } else { 0 } | if s.write { POLLWRNORM } else { 0 };
+        WSAPOLLFD { fd: s.socket.as_raw_socket() as SOCKET, events, revents: 0 }
+    }));
+    poll_sockets(&mut fds, limit).map_err(plain)?;
+    if fds[0].revents != 0 {
+        wake.drain();
+    }
+    Ok(fds[1..].iter().any(|fd| fd.revents != 0))
 }
 pub fn base_dir() -> io::Result<PathBuf> {
     let sid = acl::current_user_sid_text().map_err(plain)?;

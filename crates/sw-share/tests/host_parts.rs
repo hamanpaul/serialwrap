@@ -1,7 +1,7 @@
 //! issue 414 W5：分享端的選埠、私有設定、固定 console、參數與 RX 紀錄處置；不開任何序列埠。
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{mpsc, Arc, Mutex},
@@ -382,15 +382,22 @@ fn stopping_first_delivers_the_output_that_has_already_arrived() {
     assert!(stopping.join().unwrap() < Duration::from_secs(10));
     drop(release);
 }
-/// 終端不再讀取、板子又持續輸出時，停止仍有上限。
+/// 板子持續輸出時，不論終端還在讀或已經不讀，停止都有上限。
 #[test]
-fn stopping_is_bounded_when_the_console_no_longer_reads() {
-    let relay = relay_to(|mut board| while board.write_all(&[b'x'; 4096]).is_ok() {});
-    let console = connect(relay.address());
-    std::thread::sleep(Duration::from_millis(500));
-    let took = stopped(relay);
-    assert!(took < Duration::from_secs(10), "{took:?}");
-    drop(console);
+fn stopping_is_bounded_while_the_board_keeps_printing() {
+    for reading in [true, false] {
+        let relay = relay_to(|mut board| while board.write_all(&[b'x'; 4096]).is_ok() {});
+        let mut console = connect(relay.address());
+        let mut other = console.try_clone().unwrap();
+        let terminal = reading.then(|| std::thread::spawn(move || io::copy(&mut other, &mut io::sink())));
+        std::thread::sleep(Duration::from_millis(300));
+        let took = stopped(relay);
+        assert!(took < Duration::from_secs(10), "reading={reading}：{took:?}");
+        match terminal {
+            Some(terminal) => assert!(terminal.join().unwrap().is_ok(), "正常關閉，不是重置"),
+            None => assert!(console.read(&mut [0]).is_ok()),
+        }
+    }
 }
 #[test]
 fn fixed_console_prefers_com_port_and_falls_back_when_taken() {

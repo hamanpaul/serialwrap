@@ -1,5 +1,6 @@
 //! 測試用 POSIX 實作；正式分享端不在此平台提供。
-use super::{Ending, PortHolder, ProcessMark};
+use super::{Ending, Interest, PortHolder, ProcessMark};
+use crate::console_mux::posix::{timeout_ms, WakeFd};
 use crate::share_client::{LocalListener, LocalStream};
 use std::{
     fs::File,
@@ -11,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     ptr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -108,6 +110,29 @@ pub fn raw(file: &File) -> u64 {
 }
 pub fn open_pinned(path: &Path) -> io::Result<File> {
     File::open(path)
+}
+pub type Wake = WakeFd;
+pub fn wake() -> io::Result<Arc<Wake>> {
+    WakeFd::new().map_err(|e| io::Error::other(e.py_message))
+}
+pub fn wait<'a>(wake: &Wake, sockets: impl Iterator<Item = &'a Interest<'a>>, limit: Option<Duration>) -> io::Result<bool> {
+    let begun = Instant::now();
+    let mut fds = vec![libc::pollfd { fd: wake.read_fd(), events: libc::POLLIN, revents: 0 }];
+    fds.extend(sockets.map(|s| {
+        let events = if s.read { libc::POLLIN } else { 0 } | if s.write { libc::POLLOUT } else { 0 };
+        libc::pollfd { fd: s.socket.as_raw_fd(), events, revents: 0 }
+    }));
+    // SAFETY: fds 為有效陣列，各 fd 在呼叫期間由呼叫端持有。
+    while unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms(begun, limit)) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    if fds[0].revents != 0 {
+        wake.drain();
+    }
+    Ok(fds[1..].iter().any(|fd| fd.revents != 0))
 }
 fn socket(dir: &Path) -> PathBuf {
     dir.join("control.sock")
