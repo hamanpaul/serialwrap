@@ -33,6 +33,22 @@ pub fn runtime_sentinel(prefix: &str) -> String {
     format!("printf '%s\\n' '{prefix}'$((6*7))")
 }
 
+/// 把上面的樣板（與 Python 同形，成功才印標記）改成 Rust 實際送出的命令：不論成敗都印標記，數字是「42 + 結束碼」，所以
+/// 失敗也有這筆命令自己的證據，不必從 prompt 推論。長度與樣板相同，工具探測短 3 個字元。
+///
+/// pull 本體本來就有失敗標記，不需要轉換。
+pub fn with_status(template: &str) -> String {
+    let status = |mark: &str| mark.replace("$((6*7))", "$((42+$?))");
+    // 工具探測：最後一個工具的測試結果就是整筆命令的結果。
+    if template.starts_with("if test ") {
+        let (head, last) = template.split_once("; elif test ").expect("探測樣板的形狀固定");
+        let (test, mark) = last.split_once("; then ").expect("探測樣板的形狀固定");
+        return format!("{head}; else test {test}; {}", status(mark));
+    }
+    let (run, mark) = template.rsplit_once(" && ").expect("樣板以 && 接標記");
+    format!("{run}; {}", status(mark))
+}
+
 /// 以 quote-split 生成 marker，避免完整 marker 出現在 command echo。
 pub fn marker_expression(marker: &str) -> Result<String, TemplateError> {
     const HEAD: &str = "===SW_XFER_";
@@ -154,4 +170,35 @@ pub fn b64encode(data: &[u8]) -> String {
 pub fn md5_hex(data: &[u8]) -> String {
     let digest = Md5::digest(data);
     digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_status_only_changes_how_the_result_is_printed() {
+        // 檔名含有樣板裡的分隔文字時，只有結尾的標記會變。
+        let path = "/tmp/a && b; elif test x; then $((6*7))";
+        let quoted = shlex_quote(path);
+        assert_eq!(
+            with_status(&mv_command("/tmp/x", path)),
+            format!("mv /tmp/x {quoted}; printf '%s\\n' 'SW_XFER_MV_'$((42+$?))")
+        );
+        for template in [
+            md5_command(path),
+            mv_command(path, path),
+            cleanup_command(path),
+            chunk_command("QUJD", "base64", ">", path).unwrap(),
+            chunk_command("", "openssl", ">>", path).unwrap(),
+        ] {
+            assert_eq!(with_status(&template).len(), template.len(), "{template}");
+        }
+        for (template, tool) in [(decoder_probe_command(), "DECODER"), (encoder_probe_command(), "ENCODER")] {
+            let cmd = with_status(&template);
+            assert_eq!(cmd.len(), template.len() - 3, "{cmd}");
+            assert!(cmd.contains(&format!("; then printf '%s\\n' 'SW_XFER_{tool}_B64_'$((6*7)); else test ")), "{cmd}");
+            assert!(cmd.ends_with(&format!("; printf '%s\\n' 'SW_XFER_{tool}_OPENSSL_'$((42+$?)); fi")), "{cmd}");
+        }
+    }
 }
