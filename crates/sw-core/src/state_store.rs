@@ -48,6 +48,16 @@ impl ReleasedRow {
             _ => None,
         }
     }
+
+    /// 公開欄位（釋出者、時間、理由）；正常 actor 與 stale 列共用，保留既有非字串文字化行為。
+    pub fn public_fields(&self) -> (Option<String>, Option<String>, PyValue) {
+        let text = |value: &PyValue| match value {
+            PyValue::Str(s) => Some(s.clone()),
+            PyValue::Null => None,
+            other => Some(format!("{other:?}")),
+        };
+        (text(&self.released_by), text(&self.released_at), self.reason.clone())
+    }
 }
 
 /// 狀態變更（一次 commit 的增量）。

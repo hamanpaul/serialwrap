@@ -220,7 +220,9 @@ bind 之前是 `RELEASED` 時，釋出一直沒有解除，`RECOVERING` 只是�
 | 重試 bind | 照常改綁，釋出欄位一起清掉 |
 | `device.attach`、`session.attach` | 照其他 `RECOVERING` 回 `SESSION_RECOVERING` |
 
-`RELEASED` 上的 `device.attach` 落盤失敗時狀態還原為 `RELEASED`。manager 送出落盤時已把釋出紀錄從記憶體 model 拿掉，而存檔寫的是整份 model，所以 actor 隨即再送一次落盤補回這筆紀錄；否則之後任何一次成功的存檔都會把它從 `state.json` 拿掉，重啟後就不再是 `RELEASED`。補寫又失敗時發一筆 WARNING（「釋出紀錄補寫失敗」，附 session 與原因），由下一次成功的存檔寫入。
+`RELEASED` 上的 `device.attach` 落盤失敗時狀態還原為 `RELEASED`。manager 送出落盤時已把釋出紀錄從記憶體 model 拿掉，而存檔寫的是整份 model，所以 actor 隨即再送一次落盤補回這筆紀錄；否則之後任何一次成功的存檔都會把它從 `state.json` 拿掉，重啟後就不再是 `RELEASED`。補寫又失敗時發一筆 WARNING（「釋出紀錄補寫失敗」，附 session 與原因），由下一次成功的存檔寫入。補寫還沒有結果或已失敗時，下一次 `device.release` 會真的存檔並回報結果，不直接回 `already_released`；`device.attach` 不因此被拒。
+
+啟動時由 `state.json` 還原的釋出紀錄，在釋出解除之前保留整列原值，任何一次再存檔（補寫、`device.release` 重試、停止收尾）都沿用。`by_id` 尤其不得改記目前綁定的路徑：保護以紀錄的 `by_id` 為準，它可能是同一塊板的另一個路徑，改掉之後板子拔插、以原本的路徑出現時就不再受保護。只有原本是空的釋出者與時間會由之後的 `device.release` 補上；bind 逾時停在 `RECOVERING` 時再下 `device.release`，釋出者、時間、理由照這一次，`by_id` 仍是原值。
 
 寬限期間使用者的操作照常生效，計時器到期後不再動作。寬限的用途是讓重試 bind 能直接改綁：如果結算當下就以舊綁定重新開埠，重試的 bind 又得取消並等待這次開埠，可能再次逾時。
 

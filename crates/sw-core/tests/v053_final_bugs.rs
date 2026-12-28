@@ -1132,7 +1132,10 @@ fn j5_release_reports_its_own_save_result() {
             if saved {
                 h.complete_state_commit(own[0]);
             } else {
-                h.fail_state_commit(own[0], no_space());
+                // 停止收尾的存檔沒有等待者，失敗後由 release 自己再存一次。
+                while let Some(commit) = h.pending_state_commit_ids().first().copied() {
+                    h.fail_state_commit(commit, no_space());
+                }
             }
             let reply = released.try_recv().unwrap_or_else(|_| panic!("{what}：應回覆"));
             assert_eq!(reply.is_ok(), saved, "{what}：{reply:?}");

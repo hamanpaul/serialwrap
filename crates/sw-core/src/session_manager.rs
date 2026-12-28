@@ -386,7 +386,7 @@ impl Entry {
         let released = released.filter(|row| status.state.as_str() == "RELEASED"
             && row.by_id_str().is_some_and(|name| same_scanned_device(devices, name, &self.profile.device_by_id)));
         let (released_by, released_at, released_reason) = released
-            .map(release_public_fields).unwrap_or((None, None, PyValue::Null));
+            .map(ReleasedRow::public_fields).unwrap_or((None, None, PyValue::Null));
         pydict! {
             "session_id" => self.sid.clone(),
             "profile" => self.profile.template.profile_name.clone(),
@@ -1806,16 +1806,6 @@ fn is_ok(d: &PyDict) -> bool {
     d.get("ok") == Some(&PyValue::Bool(true))
 }
 
-/// 已載入 release 紀錄的公開轉換；正常 actor 與 stale 列共用，保留既有非字串文字化行為。
-fn release_public_fields(row: &ReleasedRow) -> (Option<String>, Option<String>, PyValue) {
-    let text = |value: &PyValue| match value {
-        PyValue::Str(s) => Some(s.clone()),
-        PyValue::Null => None,
-        other => Some(format!("{other:?}")),
-    };
-    (text(&row.released_by), text(&row.released_at), row.reason.clone())
-}
-
 impl Shared {
     fn list_query_timeout(&self) -> Duration {
         #[cfg(feature = "test-fakes")]
@@ -3087,8 +3077,7 @@ impl Shared {
             core.init_session_id(sid.clone());
         }
         if let Some(row) = released {
-            let (by, at, reason) = release_public_fields(row);
-            core.init_released(by, at, reason);
+            core.init_released_row(row.clone());
         }
         if released_placeholder {
             // S2-PAR-wp510r R5：佔位的 `device.attach` 由佔位 actor 走 W1（設計 §3.1.4 W1）。
