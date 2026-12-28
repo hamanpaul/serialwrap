@@ -118,7 +118,7 @@ impl Site {
             return Self::fake(Path::new(&path)).ok_or_else(|| Failure::new(UNSUPPORTED, "測試位置無法讀取"));
         }
         let base = share_host::base_dir().map_err(|_| Failure::new(UNSUPPORTED, "share 只能在 Windows 執行"))?;
-        let old = share_host::old_base_dir().ok().filter(|old| *old != base);
+        let old = share_host::old_base_dir().ok();
         let bin = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
             .ok_or_else(|| Failure::new(UNSUPPORTED, "找不到安裝目錄"))?;
         let platform = sw_pal::native_client();
@@ -136,14 +136,23 @@ impl Site {
         })
     }
     /// 已經存在的工作目錄。只有確定不存在才略過；看不到或不是只屬於目前使用者時失敗，不得當成沒有分享。
+    /// 兩個位置可能是同一個目錄的不同名稱（`..`、短檔名、連結），依檔案系統識別只列一次，否則會把自己的鎖當成另一場。
     fn homes(&self) -> Result<Vec<Home>, Failure> {
-        let mut homes = Vec::new();
+        let (mut homes, mut known) = (Vec::new(), Vec::new());
         for base in std::iter::once(&self.base).chain(&self.old) {
+            let unsure = |e: io::Error| Failure::new(CLEANUP_PENDING, format!(
+                "無法確認 {} 是否還有分享（{}）；沒有停止或刪除任何東西，請確認可以讀取這個位置後再執行一次", base.display(), e.kind()));
             match fs::symlink_metadata(base) {
-                Ok(_) => homes.push(Home::open(base)?),
+                Ok(_) => {
+                    let home = Home::open(base)?;
+                    let id = share_host::identity(base).map_err(unsure)?;
+                    if !known.contains(&id) {
+                        known.push(id);
+                        homes.push(home);
+                    }
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Failure::new(CLEANUP_PENDING, format!(
-                    "無法確認 {} 是否還有分享（{}）；沒有停止或刪除任何東西，請確認可以讀取這個位置後再執行一次", base.display(), e.kind()))),
+                Err(e) => return Err(unsure(e)),
             }
         }
         Ok(homes)
