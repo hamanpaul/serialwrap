@@ -926,6 +926,42 @@ mod native {
             let _ = std::io::stdin().read(&mut [0]);
         }
     }
+    /// 由另一個程式持有 COM20，確認已開啟才返回；附上它的檔名。
+    fn hold_com20() -> (Child, String) {
+        let program = std::env::current_exe().unwrap();
+        let mut holder = Command::new(&program).args(["--exact", "native::port_holding_process", "--nocapture"])
+            .env("SW_TEST_SHARE_HOLD", "COM20").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        assert!(std::io::BufReader::new(holder.stdout.take().unwrap()).lines().map_while(Result::ok).any(|l| l == "HOLDING"));
+        (holder, program.file_name().unwrap().to_string_lossy().into_owned())
+    }
+    /// 正式 `serialwrapd` 遇到沒有 USB 身分的埠（com0com）被占用：說出占用者後結束，放開之後重新分享就可以用。
+    /// 占用查詢、開埠與 daemon 都是真的；supervisor 看到的 COM 登錄來自 `ports.json`。
+    #[test]
+    #[ignore = "cap:windows_com"]
+    #[allow(non_snake_case)]
+    fn cap_windows_com__busy_port_without_usb_identity_names_its_holder_and_needs_a_new_share() {
+        only_the_assigned_pairs();
+        let site = Site::new();
+        fs::copy(std::env::var_os("SW_TEST_SERIALWRAPD").unwrap(), site.at("bin/serialwrapd.exe")).unwrap();
+        fs::copy(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")), site.at("bin/serialwrap-share.exe")).unwrap();
+        fs::write(site.at("ports.json"), json!({"COM20":""}).to_string()).unwrap();
+        let _board = board::Board::on_com("COM21");
+        let (mut holder, name) = hold_com20();
+        let mut share = site.share(&["COM20", "--json", "--discard-log"]);
+        let answer = share.invitation();
+        assert_eq!(answer["error_code"], "SHARE_DAEMON_DOWN", "{answer}");
+        let (exit, _, log) = share.finish();
+        assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(1), 1), "{log}");
+        assert!(log.contains(&format!("COM20 尚無法獨占，持有者是 {name}（pid {}）。", holder.id())), "{log}");
+        assert!(holder.try_wait().unwrap().is_none(), "不得影響占用的程式");
+        drop(holder.stdin.take());
+        assert!(holder.wait().unwrap().success());
+        let mut again = site.share(&["COM20", "--json", "--discard-log"]);
+        assert_eq!(again.invitation()["ok"], true);
+        assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+        assert_eq!(again.finish().0, Some(0));
+        drop(port("COM20"));
+    }
     /// A5：COM20 先由另一個程式持有；顯示的名稱與 pid 必須就是它，放開後同一場分享自動接手。
     /// 占用查詢與開埠都是真的 Windows 行為；選埠與認板用的 COM 登錄來自 `ports.json`，因為 com0com 沒有 USB 序號，
     /// 正式 daemon 遇到占用就會要求重新分享。因此 daemon 用 `share_e2e_daemon.exe`（`SW_TEST_SHARE_E2E_DAEMON`）。
@@ -939,14 +975,11 @@ mod native {
         fs::write(site.at("ports.json"), json!({"COM20":"BOARD-A17"}).to_string()).unwrap();
         fs::write(site.at("bin/ttys.json"), json!({"COM20":"COM20"}).to_string()).unwrap();
         let _board = board::Board::on_com("COM21");
-        let program = std::env::current_exe().unwrap();
-        let mut holder = Command::new(&program).args(["--exact", "native::port_holding_process", "--nocapture"])
-            .env("SW_TEST_SHARE_HOLD", "COM20").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-        assert!(std::io::BufReader::new(holder.stdout.take().unwrap()).lines().map_while(Result::ok).any(|l| l == "HOLDING"));
+        let (mut holder, name) = hold_com20();
 
         let mut share = site.share(&["COM20", "--profile", "op3-template", "--json", "--discard-log"]);
         eventually("說明占用者", || !told(&share).is_empty());
-        let wanted = format!("COM20 尚無法獨占，持有者是 {}（pid {}）。", program.file_name().unwrap().to_string_lossy(), holder.id());
+        let wanted = format!("COM20 尚無法獨占，持有者是 {name}（pid {}）。", holder.id());
         assert!(told(&share)[0].starts_with(&wanted), "{:?}", told(&share));
         assert!(holder.try_wait().unwrap().is_none(), "查詢不得影響占用的程式");
         drop(holder.stdin.take());
