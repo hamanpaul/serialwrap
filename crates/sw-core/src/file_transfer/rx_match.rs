@@ -7,7 +7,8 @@
 
 use std::sync::LazyLock;
 
-use super::templates::{checksum_mark, MD5_SENTINEL};
+use super::result_mark::checksum_output;
+use super::templates::MD5_SENTINEL;
 use sw_proto::pycompat::{py_is_space, strip_ansi};
 use sw_proto::pyre::{compile, PyFlags, PyRegex};
 
@@ -93,11 +94,11 @@ fn md5_from_line(line: &str) -> Option<String> {
 
 /// `text` 裡 [`super::templates::checksum_command`] 印出的 digest，小寫。
 ///
-/// 只看這次傳輸的標記之後、結果標記之前，逐行套用 Python 的規則（`md5_from_line`）。與 Python 只有一處不同：這一段有兩個以上
-/// 不同的 digest 時（log 剛好插進來），不知道是哪一個，回 `None`。
+/// 只看這次傳輸的標記之後、結果標記之前（[`checksum_output`]，與「命令做完了沒有」用的是同一個標記），逐行套用 Python 的規則
+/// （`md5_from_line`）。與 Python 只有一處不同：這一段有兩個以上不同的 digest 時（log 剛好插進來），不知道是哪一個，回 `None`。
 pub fn checksum_in(text: &str, id: &str) -> Option<String> {
-    let (_, own) = text.split_once(&checksum_mark(id))?;
-    let (own, _) = own.split_once("SW_XFER_MD5_")?;
+    let (from, end) = checksum_output(text, id)?;
+    let own = &text[from..end?.start];
     let mut digests = sw_proto::pycompat::splitlines(own).into_iter().filter_map(md5_from_line);
     let digest = digests.next()?;
     digests.all(|other| other == digest).then_some(digest)
