@@ -294,15 +294,18 @@ mod tests {
         }
     }
 
-    /// 回顯在任何位置被另一段文字打斷，都湊不出標記。
+    /// 回顯在任何兩個位置被 log 打斷，都湊不出任何一個標記：命令文字裡沒有連在一起的隨機值，log 也不會知道它。
     #[test]
-    fn echo_never_contains_the_checksum_mark() {
+    fn echo_never_contains_the_checksum_marks() {
         let id = "ft-0123abcd";
         let cmd = t::checksum_command("/tmp/a", id);
-        for at in (0..=cmd.len()).filter(|at| cmd.is_char_boundary(*at)) {
-            for log in ["", "0123456789abcdef0123456789abcdef  -\r\n", "=0123456789abcdef0123456789abcdef  -\r\n"] {
-                let text = format!("{}{log}{}", &cmd[..at], &cmd[at..]);
-                assert!(!text.contains(&t::checksum_marks(id)[0]), "{text}");
+        assert!(!cmd.contains("0123abcd"), "{cmd}");
+        let digests = ["0123456789abcdef0123456789abcdef  -\r\n", "=0123456789abcdef0123456789abcdef  -\r\n"];
+        let logs = ["", "S", "SW", "SW_", "SW_ft-", "42 usb\r\n", "_42", digests[0], digests[1]];
+        for (at, then) in (0..=cmd.len()).flat_map(|at| (at..=cmd.len()).map(move |then| (at, then))) {
+            for (first, second) in logs.iter().flat_map(|first| logs.map(|second| (first, second))) {
+                let text = format!("{}{first}{}{second}{}", &cmd[..at], &cmd[at..then], &cmd[then..]);
+                assert_eq!(checksum_output(&text, id), (None, None), "{text}");
             }
         }
     }

@@ -76,7 +76,7 @@
 //! | 兩個標記之外有別的 digest：回顯之前或之後、行首、`<digest>  <同一個路徑>`、檔名本身 | 不看 |
 //! | 標記黏在任何字元後面（空格、冒號、十六進位字元、prompt） | 不影響 |
 //! | 檔名是固定的標記文字（例如 `SW_XFER_MD5_42`），甚至在回顯裡獨立成行 | 不影響：標記帶有這次傳輸的隨機值 |
-//! | 回顯折行，或被 log 打斷（包括數字開頭的 log 剛好接在結果標記的前綴後面） | 不影響：回顯不是結果 |
+//! | 回顯折行，或被 log 打斷，不論幾段、插在哪裡（包括剛好補上標記的開頭或結尾） | 不影響：命令文字裡沒有連在一起的隨機值 |
 //! | 路徑含單引號、空白、`\\`、換行、`!`、`#`，或就是 32 個十六進位字元 | 不影響 |
 //! | shell 開了 `set -e`、`-f`、`-u`、`-v`、`-x`，有唯讀變數，或改過 `IFS`（包括唯讀） | 不影響；結果標記不會比 digest 先到 |
 //! | 這次傳輸的標記被 log 插斷，或沒有出現 | 讀不到 |
@@ -1165,6 +1165,48 @@ fn j5_echo_is_never_the_checksum_result() {
         }
     }
     assert!(wrong.is_empty(), "{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// 兩段 log 分別插在回顯的不同位置，第二段剛好接在其中一個標記的前綴後面：不知道這次的隨機值就湊不出任何標記。
+#[test]
+fn j5_echo_broken_twice_is_never_a_checksum_mark() {
+    const LATER: Duration = Duration::from_secs(3);
+    let mut wrong = Vec::new();
+    for stage in [Stage::PushMd5, Stage::PullMd5] {
+        // 第一段停在標記的開頭、還沒換行；第二段補上標記的結尾。
+        for first in ["uart rx\r\n", "", "USB S", "USB SW", "USB SW_", "USB SW_ft-"] {
+            for (second, before) in [("42 usb\r\n", "$(("), ("_42 usb\r\n", "$(("), ("169.254.1.1 up\r\n", "$(("), ("=0\r\n", "=%s")] {
+                for back in 0..32 {
+                    let run = stage.run(BRCM, move |cmd, out| {
+                        let end = cmd.rfind(before).expect("標記的結尾");
+                        let start = end - back;
+                        let echo = format!("{}{first}{}{second}{}", &cmd[..start], &cmd[start..end], &cmd[end..]);
+                        script(&[(Duration::ZERO, format!("{echo}\r\n")), (LATER, out.to_string())])
+                    });
+                    if run.outcome != Ok(()) || run.sh.now_ns != ns(LATER) {
+                        let what = format!("{stage:?} {first:?} 在 {before:?} 之前 {back} 字，再插進 {second:?}");
+                        wrong.push(format!("{what}：{:?}，經過 {} ns", run.outcome, run.sh.now_ns));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// 上一項的實例（審查者的反例）：檔名像固定寫法的標記，兩段 log 都有換行。
+#[test]
+fn j5_echo_broken_around_the_result_mark_waits_for_the_output() {
+    const LATER: Duration = Duration::from_secs(3);
+    let (reply, sh) = transfer_named(true, "/etc/SW_XFER_MD5_42", "-md5", |cmd, out| {
+        let (quote, end) = (cmd.rfind("echo ").expect("結果標記") + 5, cmd.rfind("$((").expect("結束碼"));
+        // 緊接在 `echo ` 與它的引號（如果有）之後。
+        let start = quote + usize::from(cmd[quote..].starts_with('"'));
+        let echo = format!("{}uart rx\r\n{}42 usb\r\n{}", &cmd[..start], &cmd[start..end], &cmd[end..]);
+        script(&[(Duration::ZERO, format!("{echo}\r\n")), (LATER, out.to_string())])
+    });
+    assert!(is_ok(&reply), "{reply:?}");
+    assert_eq!(sh.now_ns, ns(LATER));
 }
 
 /// 結果標記被 log 從中間切斷：不知道命令做完了沒有，等到期限；已經收到的 digest 也不採用。
