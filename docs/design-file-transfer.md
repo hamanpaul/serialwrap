@@ -65,7 +65,7 @@ serialwrap file pull --selector COM0 --remote /etc/config --local ./config
 
 | 階段 | 失敗碼 | 逾時碼 |
 |---|---|---|
-| 工具探測 | `TARGET_DECODER_MISSING`／`TARGET_ENCODER_MISSING` | `TRANSFER_TIMEOUT`；看得到 shell 錯誤時為 `TRANSFER_PROBE_FAILED` |
+| 工具探測 | `TARGET_DECODER_MISSING`／`TARGET_ENCODER_MISSING` | `TRANSFER_TIMEOUT`；這筆命令的回顯之後看得到 shell 錯誤時為 `TRANSFER_PROBE_FAILED` |
 | chunk | `TARGET_DECODER_FAILED` | `TRANSFER_TIMEOUT` |
 | md5 | `CHECKSUM_VERIFY_FAILED` | 同左 |
 | mv | `MOVE_FAILED` | `MOVE_TIMEOUT` |
@@ -74,7 +74,7 @@ serialwrap file pull --selector COM0 --remote /etc/config --local ./config
 - 不受下列情形影響：板子不回顯、回顯分段或被 log 打斷；標記接在沒有換行的 log 後面，或後面直接接 log；標記逐字元到達，或從中間切開。
 - 每次醒來（等待條件命中、任何新的 RX、期限到）都先判定，再決定繼續等待或搬移 pull 的讀取位置。等待共用該階段原有的期限，新的 RX 不會重新起算；標記之後等 prompt 的 1 秒也不超過這個期限。
 - 命令文字本身就含有完整的標記時（例如遠端檔名叫 `SW_XFER_MV_42`），標記要獨立成行才算。
-- 例外只有一個：pull 已經開始收內容，而還沒走完的最後一行和工具探測做完時看到的 prompt 完全相同，表示 shell 已回到 prompt（例如 `session recover` 送了 Ctrl-C），不會再有結果，立即回 `PULL_PARSE_FAILED`。只命中 prompt 樣式不算，log 收到一半（例如 `<6>`）也可能命中。
+- 例外只有一個：pull 已經開始收內容，而還沒走完的最後一行符合 prompt 樣式，並以工具探測做完時看到的 prompt 開頭，表示 shell 已回到 prompt（例如 `session recover` 送了 Ctrl-C），不會再有結果，立即回 `PULL_PARSE_FAILED`。只命中 prompt 樣式不算，log 收到一半（例如 `<6>`）也可能命中。prompt 每次都不同（例如含時間或上一筆的結束碼）的 shell 認不出來，照閒置期限逾時。
 - 標記不會出現的情形一律等到期限：命令被截短、shell 語法錯誤、命令被 Ctrl-C 中斷，或標記本身被 log 從中間切斷。先前的版本在看到 prompt 時就判定失敗，回得比較快，但也會把還在執行或已經成功的命令判成失敗。
 - 命令長度不變（工具探測少 3 個字元），每筆命令仍是一次往返。
 - `file_transfer/templates.rs` 的樣板與 `rx_match.rs` 的判讀函式與 Python 同形，由 `contracts/golden/file_transfer.ndjson` 對照；Rust 送出前以 `templates::with_status` 轉成上述形式。Python 0.4.x 不變（成功才印標記，以 prompt 判斷命令結束）。

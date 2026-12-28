@@ -234,7 +234,7 @@ struct Session<'a> {
     source: &'a str,
     timeout: Duration,
     prompt_regex: &'a SharedRegex,
-    /// 工具探測做完時看到的 prompt 那一行，原樣。
+    /// 工具探測做完時看到的 prompt 那一行，去掉結尾空白。樣式可能在 prompt 走完之前就命中，所以可能只有前半段。
     prompt_line: Option<String>,
 }
 
@@ -371,12 +371,14 @@ impl<'a> Session<'a> {
         self.send(&cmd, &format!("{prefix}-probe"), None)?;
         let done = self.finish(pre, &ResultMarks::new(&cmd, &marks), None)?;
         let Some(found) = done.found else {
-            let shell_error = m::probe_shell_error(&done.text, &cmd);
+            // 回顯之前的錯誤是前一筆命令的；看不到完整的回顯就無從分辨，看全部。
+            let own = done.text.rfind(&cmd).map_or(done.text.as_str(), |at| &done.text[at..]);
+            let shell_error = m::probe_shell_error(own, &cmd);
             return Ok(Err(if shell_error { "TRANSFER_PROBE_FAILED" } else { "TRANSFER_TIMEOUT" }));
         };
         let line = result_mark::last_line(&done.text[found.end..]);
         let is_prompt = !line.trim().is_empty() && self.re()?.search(line).is_some();
-        self.prompt_line = is_prompt.then(|| line.to_string());
+        self.prompt_line = is_prompt.then(|| line.trim_end().to_string());
         Ok(if found.ok { Ok(["base64", "openssl"][found.mark]) } else { Err(missing) })
     }
 }
@@ -606,11 +608,11 @@ fn collect_pull(sess: &mut Session<'_>, pre: u64, marks: &ResultMarks) -> Res<Pu
             acc.push_str(&sess.await_prompt(offset, marks, (text, seen, found), left, None)?);
             return Ok(if found.ok { Pulled::Received(acc) } else { Pulled::EncoderFailed });
         }
-        // 開始標記之後命令已在執行，之前遲到的 prompt 不會再出現；內容與 log 也不會剛好整行就是這個 shell 的 prompt。
-        // 只命中 prompt 樣式不算：log 收到一半（例如 `<6>`）也可能命中。
-        if (progress.begun || text.contains(t::SENTINEL_BEGIN))
-            && sess.prompt_line.as_deref() == Some(result_mark::last_line(&text))
-        {
+        // 開始標記之後命令已在執行，之前遲到的 prompt 不會再出現；還沒走完的最後一行就是這個 shell 的 prompt 時，命令已經
+        // 結束。只命中 prompt 樣式不算：log 收到一半（例如 `<6>`）也可能命中。
+        let line = result_mark::last_line(&text);
+        let at_prompt = sess.prompt_line.as_deref().is_some_and(|known| line.starts_with(known));
+        if at_prompt && (progress.begun || text.contains(t::SENTINEL_BEGIN)) && re.search(line).is_some() {
             return Ok(Pulled::Interrupted);
         }
         wait_new = hit.then_some(seen);
