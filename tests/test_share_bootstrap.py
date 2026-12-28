@@ -666,12 +666,18 @@ class TestNativeWindows:
         [bundle] = [p for p in native.work().iterdir() if p.is_dir()]
         for path in (native.work(), bundle, bundle / "serialwrap.exe"):
             literal = str(path).replace("'", "''")
-            query = (f"$a=Get-Acl -LiteralPath '{literal}';$t=[Security.Principal.SecurityIdentifier];"
+            # 從 pwsh 啟動 powershell 時會繼承 PSModulePath，Get-Acl 可能載入失敗；與正式腳本相同，直接用 .NET。
+            query = (f"$ErrorActionPreference='Stop';$i=Get-Item -LiteralPath '{literal}';"
+                     "$x='System.IO.FileSystemAclExtensions' -as [type];$t=[Security.Principal.SecurityIdentifier];"
+                     "if($x){$a=$x::GetAccessControl($i)}else{$a=$i.GetAccessControl()};"
                      "$a.GetOwner($t).Value;$a.GetAccessRules($true,$true,$t)|%{$_.IdentityReference.Value};"
                      "'me='+[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")
             lines = subprocess.run([native.shell, "-NoProfile", "-Command", query], check=True, capture_output=True, timeout=60).stdout.decode().split()
             me = lines[-1].removeprefix("me=")
-            assert lines[0] == me and set(lines[1:-1]) <= {me, "S-1-5-18", "S-1-5-32-544"}, lines
+            # 目錄由腳本指定擁有者；提權行程建立的檔案，Windows 預設擁有者是 Administrators。
+            owners = {me} if path != bundle / "serialwrap.exe" else {me, "S-1-5-32-544"}
+            assert len(lines) > 2 and lines[0] in owners, (path, lines)
+            assert set(lines[1:-1]) <= {me, "S-1-5-18", "S-1-5-32-544"}, (path, lines)
         native.mirror.hits.clear()
         result = native.run("-Stop", "--discard-log")
         assert result.returncode == 0, _text(result)
