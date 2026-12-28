@@ -730,6 +730,27 @@ fn journal_rejects_foreign_or_malformed_records() {
     fs::write(base.join("journal.json"), "{").unwrap();
     assert_eq!(home.journal().unwrap_err().code, "SHARE_CLEANUP_PENDING");
 }
+/// 還在等候選擇就中斷的分享：沒有 RX，任何選項都直接清掉，也不匯出空檔；有 WAL 卻沒有 COM 的記錄則不可信。
+#[test]
+fn a_record_without_a_chosen_port_is_cleaned_unless_it_has_a_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("work");
+    let out = temp.path().join("rx.log");
+    for choice in [LogChoice::Ask, LogChoice::Discard, LogChoice::Keep(out.clone())] {
+        let home = Home::open(&base).unwrap();
+        let journal = Journal { generation: "a".repeat(32), ..Journal::default() };
+        home.save(&journal).unwrap();
+        let root = home.create(&journal).unwrap();
+        assert_eq!(home.journal().unwrap(), Some(journal));
+        assert_eq!(home.finish(&choice).unwrap(), serde_json::json!({"ok":true}));
+        assert!(!root.exists() && !out.exists() && home.journal().unwrap().is_none());
+    }
+    let (home, root) = ended(&base);
+    let text = fs::read_to_string(base.join("journal.json")).unwrap();
+    fs::write(base.join("journal.json"), text.replace("COM5", "")).unwrap();
+    assert_eq!(home.finish(&LogChoice::Discard).unwrap_err().code, "SHARE_CLEANUP_PENDING");
+    assert!(root.join("wal").exists());
+}
 #[test]
 fn stop_request_wakes_waiters_immediately() {
     let stop = sw_share::host::Stop::default();

@@ -614,10 +614,9 @@ fn shares_in_both_places_are_settled_one_command_at_a_time() {
 #[cfg(all(test, unix))]
 #[test]
 fn a_place_that_cannot_be_checked_is_never_reported_as_no_share() {
-    use std::os::unix::fs::PermissionsExt;
     let ended = Ended::new();
     let shut = ended.at("shut");
-    let mode = |mode| fs::set_permissions(&shut, fs::Permissions::from_mode(mode)).unwrap();
+    let mode = |mode: &str| assert!(Command::new("chmod").arg(mode).arg(&shut).status().unwrap().success());
     fs::create_dir(&shut).unwrap();
     fs::rename(ended.base(), shut.join("work")).unwrap();
     for (name, other) in [("base", "old"), ("old", "base")] {
@@ -627,11 +626,11 @@ fn a_place_that_cannot_be_checked_is_never_reported_as_no_share() {
             site[name] = json!(shut.join("work"));
             site[other] = json!(ended.at("none"));
             fs::write(ended.at("site.json"), site.to_string()).unwrap();
-            mode(0o000);
+            mode("000");
             // root 不受目錄權限限制，無法模擬。
             let seen = fs::symlink_metadata(shut.join("work")).is_ok();
             let done = command.args(args).output().unwrap();
-            mode(0o700);
+            mode("700");
             if seen {
                 return;
             }

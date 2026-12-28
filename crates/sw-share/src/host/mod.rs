@@ -165,6 +165,8 @@ impl Stop {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub phase: &'static str,
+    /// 還在等使用者選擇時沒有。
+    pub com: Option<String>,
     pub remote: bool,
     pub console_url: Option<String>,
     pub expires_at: Option<u64>,

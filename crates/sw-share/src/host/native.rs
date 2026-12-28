@@ -651,8 +651,8 @@ impl Screen for Terminal {
     }
 }
 
-fn snapshot(com: &str, s: &Snapshot) -> Value {
-    json!({"ok":true,"active":true,"com":com,"phase":s.phase,"remote":s.remote,"console_url":s.console_url,"expires_at":s.expires_at})
+fn snapshot(s: &Snapshot) -> Value {
+    json!({"ok":true,"active":true,"com":s.com,"phase":s.phase,"remote":s.remote,"console_url":s.console_url,"expires_at":s.expires_at})
 }
 /// 由另一個終端的 `share stop` 提出的要求。
 #[derive(Default)]
@@ -662,25 +662,25 @@ struct Asked {
     settles: AtomicBool,
 }
 /// 控制通道只有兩個動作；`stop` 只提出要求，實際收尾仍由狀態機的唯一路徑完成。
-fn serve_control(mut listener: ControlListener, com: String, status: Status, stop: Stop, asked: Arc<Asked>) {
+fn serve_control(mut listener: ControlListener, status: Status, stop: Stop, asked: Arc<Asked>) {
     thread::spawn(move || loop {
         let Ok(stream) = listener.accept() else {
             thread::sleep(Duration::from_millis(100));
             continue;
         };
-        let (com, status, stop, asked) = (com.clone(), status.clone(), stop.clone(), asked.clone());
+        let (status, stop, asked) = (status.clone(), stop.clone(), asked.clone());
         thread::spawn(move || {
             let mut stream = BufReader::new(stream);
             let Ok(Some(raw)) = read_line(&mut stream, 256) else { return };
             let request: Value = serde_json::from_slice(&raw).unwrap_or_default();
             let reply = match request["op"].as_str() {
-                Some("status") => snapshot(&com, &status.get()),
+                Some("status") => snapshot(&status.get()),
                 Some("stop") => {
                     // 先記下再喚醒；狀態機醒來時就能看到由誰處置 RX 紀錄。
                     asked.settles.fetch_or(request["log"] == true, Ordering::SeqCst);
                     asked.stop.store(true, Ordering::SeqCst);
                     stop.request();
-                    json!({"ok":true})
+                    json!({"ok":true,"com":status.get().com})
                 }
                 _ => json!({"ok":false}),
             };
@@ -753,8 +753,8 @@ fn print(value: &Value) -> i32 {
     i32::from(writeln!(io::stdout().lock(), "{value}").is_err())
 }
 
-/// 由候選清單選擇；沒有終端時不猜測。
-fn choose(site: &Site, rules: &Exclusions) -> Result<Option<Port>, Failure> {
+/// 可以讓使用者選擇的候選清單；沒有終端時不猜測。
+fn listed(site: &Site, rules: &Exclusions) -> Result<Vec<Port>, Failure> {
     let ports = target::candidates(&site.registry, rules)?;
     if ports.is_empty() {
         return Err(Failure::new(target::NO_TARGET, "目前沒有可分享的 COM"));
@@ -762,19 +762,10 @@ fn choose(site: &Site, rules: &Exclusions) -> Result<Option<Port>, Failure> {
     if !io::stdin().is_terminal() {
         return Err(Failure::new("INVALID_ARGS", format!("請指定要分享的 COM；可分享：{}", target::names(&ports))));
     }
-    say("可分享的 COM：");
-    for (i, port) in ports.iter().enumerate() {
-        say(&format!("  {}. {}", i + 1, port.com));
-    }
-    say("輸入編號或 COM 名稱（直接按 Enter 取消）：");
-    let mut line = String::new();
-    let _ = io::stdin().lock().read_line(&mut line);
-    Ok(target::pick(&line, &ports))
+    Ok(ports)
 }
-/// 收尾時詢問 RX 紀錄去留；再按一次 Ctrl+C、EOF 或空白都是稍後再決定。
-fn ask_log(stop: &Stop) -> LogChoice {
-    say("要保留這次的 RX 紀錄嗎？輸入檔案路徑保留，輸入 discard 丟棄，直接按 Enter 稍後再決定：");
-    let seen = stop.count();
+/// 讀使用者輸入的一行；停止要求的次數超過 `seen` 時不再等待，回 `None`。EOF 與讀取失敗都是空字串。
+fn typed(stop: &Stop, seen: u32) -> Option<String> {
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
         let mut line = String::new();
@@ -783,15 +774,29 @@ fn ask_log(stop: &Stop) -> LogChoice {
     });
     loop {
         if let Ok(line) = receive.try_recv() {
-            return match line.trim() {
-                "" => LogChoice::Ask,
-                "discard" => LogChoice::Discard,
-                path => super::options::log_path(path).map_or_else(|e| { say(&e); LogChoice::Ask }, LogChoice::Keep),
-            };
+            return Some(line);
         }
         if stop.wait_beyond(seen, Duration::from_millis(100)) {
-            return LogChoice::Ask;
+            return None;
         }
+    }
+}
+/// 由清單選擇；取消、Ctrl+C 與另一個視窗的 `share stop` 都回 `None`。
+fn choose(ports: &[Port], stop: &Stop) -> Option<Port> {
+    say("可分享的 COM：");
+    for (i, port) in ports.iter().enumerate() {
+        say(&format!("  {}. {}", i + 1, port.com));
+    }
+    say("輸入編號或 COM 名稱（直接按 Enter 取消）：");
+    target::pick(&typed(stop, 0)?, ports)
+}
+/// 收尾時詢問 RX 紀錄去留；再按一次 Ctrl+C、EOF 或空白都是稍後再決定。
+fn ask_log(stop: &Stop) -> LogChoice {
+    say("要保留這次的 RX 紀錄嗎？輸入檔案路徑保留，輸入 discard 丟棄，直接按 Enter 稍後再決定：");
+    match typed(stop, stop.count()).unwrap_or_default().trim() {
+        "" => LogChoice::Ask,
+        "discard" => LogChoice::Discard,
+        path => super::options::log_path(path).map_or_else(|e| { say(&e); LogChoice::Ask }, LogChoice::Keep),
     }
 }
 fn dispose(home: &Home, choice: &LogChoice, stop: &Stop) -> Result<Value, Failure> {
@@ -832,34 +837,42 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
     share_host::bind_lifetime().map_err(|_| Failure::new(DAEMON_DOWN, "無法綁定子程序壽命，未開啟任何 COM"))?;
     let rules = site.exclusions()?;
     // 選定的裝置就是列出或核對這個 COM 時看到的那一塊；之後的每一步都以它為準，考慮期間換板會被發現。
-    let Port { com, board: approved } = match &options.com {
-        Some(com) => target::check(com, &site.registry, &rules)?,
-        None => match choose(site, &rules)? {
-            Some(port) => port,
-            None => {
-                say("已取消，未開啟任何 COM。");
-                return Ok(130);
-            }
-        },
+    let (mut port, ports) = match &options.com {
+        Some(com) => (Some(target::check(com, &site.registry, &rules)?), Vec::new()),
+        None => (None, listed(site, &rules)?),
     };
     let stop = Stop::default();
     let signalled = stop.clone();
     share_host::on_stop_signal(move || signalled.request()).map_err(|_| Failure::new(DAEMON_DOWN, "無法接管 Ctrl+C，未開啟任何 COM"))?;
 
-    let journal = Journal { generation: generation()?, com: com.clone(), ..Journal::default() };
+    let com = port.as_ref().map_or(String::new(), |port| port.com.clone());
+    let mut journal = Journal { generation: generation()?, com, ..Journal::default() };
     home.save(&journal)?;
     let stuck = Stuck::default();
     let asked = Arc::new(Asked::default());
-    let share = || -> Result<End, Failure> {
+    let mut share = || -> Result<End, Failure> {
         let root = home.create(&journal)?;
-        target::write_root(&root, &com, Some(&profile), options.baud, &rules, &|name| std::env::var(name).is_ok_and(|v| !v.is_empty()))?;
         let work = home.work(&journal);
-        let dir = work.join("provider");
-        share_host::owner_dir(&dir).map_err(|_| Failure::new(CLEANUP_PENDING, "無法建立本次分享的私有目錄"))?;
         let status = Status::default();
+        status.update(|s| {
+            s.phase = if port.is_some() { "starting" } else { "choosing" };
+            s.com = port.as_ref().map(|port| port.com.clone());
+        });
+        // 等待選擇之前就要能停止：使用者可能一直不回答，另一個視窗不該空等。
         let listener = ControlListener::bind(&work, &journal.generation)
             .map_err(|_| Failure::new(CLEANUP_PENDING, "無法建立停止通道，未開啟任何 COM"))?;
-        serve_control(listener, com.clone(), status.clone(), stop.clone(), asked.clone());
+        serve_control(listener, status.clone(), stop.clone(), asked.clone());
+        if port.is_none() {
+            port = choose(&ports, &stop);
+            let Some(port) = &port else { return Ok(End::Cancelled) };
+            journal.com = port.com.clone();
+            home.save(&journal)?;
+            status.update(|s| s.com = Some(port.com.clone()));
+        }
+        let Some(Port { com, board: approved }) = port.take() else { return Ok(End::Cancelled) };
+        target::write_root(&root, &com, Some(&profile), options.baud, &rules, &|name| std::env::var(name).is_ok_and(|v| !v.is_empty()))?;
+        let dir = work.join("provider");
+        share_host::owner_dir(&dir).map_err(|_| Failure::new(CLEANUP_PENDING, "無法建立本次分享的私有目錄"))?;
         let stop_command = format!("& '{}' share stop", site.program("serialwrap").display().to_string().replace('\'', "''"));
         let parts = Parts {
             daemons: Box::new(NativeDaemons { program: site.program("serialwrapd"), root, com: com.clone(), registry: site.registry.clone(), approved, children: home.children(&journal), stuck: stuck.clone() }),
@@ -878,6 +891,15 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         run(&Plan { com: com.clone(), commands: options.profile.is_some(), profile: profile.clone() }, parts)
     };
     let result = share();
+    let com = journal.com.clone();
+    if com.is_empty() {
+        // 還沒選定就結束：沒有啟動過子程序，也沒有 RX 要處置。
+        let cleaned = home.finish(&LogChoice::Ask);
+        result?;
+        cleaned?;
+        say("已取消，未開啟任何 COM。");
+        return Ok(130);
+    }
     if matches!(result, Ok(End::Expired)) {
         say("已達單次分享的八小時上限。");
     }
@@ -961,9 +983,12 @@ fn settle(home: &Home, mut target: Option<String>, choice: &LogChoice) -> Result
             if *target.get_or_insert_with(|| journal.generation.clone()) != journal.generation {
                 return other();
             }
-            if !asked && ask_running(home, &journal, json!({"op":"stop","log":*choice != LogChoice::Ask})).is_some() {
-                say("已要求停止，正在撤銷授權並釋放 COM……");
-                asked = true;
+            if !asked {
+                if let Some(answer) = ask_running(home, &journal, json!({"op":"stop","log":*choice != LogChoice::Ask})) {
+                    let choosing = answer["com"].is_null();
+                    say(if choosing { "已要求停止；那個視窗還在等候選擇 COM，沒有開啟任何 COM。" } else { "已要求停止，正在撤銷授權並釋放 COM……" });
+                    asked = true;
+                }
             }
         }
         if Instant::now() >= end {
@@ -990,13 +1015,14 @@ fn status(site: &Site) -> Result<Value, Failure> {
     for home in site.homes()? {
         let journal = home.journal()?;
         if lock(&home, Duration::ZERO)?.is_some() {
-            if let Some(journal) = journal {
+            // 沒選定 COM 就中斷的那一場沒有紀錄要處置，下一次分享或停止時會自動清掉。
+            if let Some(journal) = journal.filter(|j| !j.com.is_empty()) {
                 return Ok(json!({"ok":true,"active":false,"log_pending":true,"com":journal.com}));
             }
             continue;
         }
         let answer = journal.as_ref().and_then(|j| ask_running(&home, j, json!({"op":"status"})));
-        return Ok(answer.unwrap_or_else(|| json!({"ok":true,"active":true,"phase":"starting","com":journal.map(|j| j.com)})));
+        return Ok(answer.unwrap_or_else(|| json!({"ok":true,"active":true,"phase":"starting","com":journal.map(|j| j.com).filter(|com| !com.is_empty())})));
     }
     Ok(json!({"ok":true,"active":false,"log_pending":false}))
 }
