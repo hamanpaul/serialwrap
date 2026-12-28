@@ -324,6 +324,7 @@ pub fn native_client() -> ClientPlatform {
 /// （CLI 體積守門，編排者 12-26 裁決）。Windows 與 [`native`] 相同。
 pub fn native_daemon() -> Platform {
     daemon_allocator::configure();
+    daemon_allocator::reserve_fd_table();
     let p = native();
     #[cfg(unix)]
     let p = Platform {

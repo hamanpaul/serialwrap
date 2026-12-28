@@ -1,4 +1,4 @@
-//! daemon 的 glibc arena 與空頁策略；不替換配置器，也不改動任何佇列容量。
+//! daemon 啟動時的行程設定：glibc arena 與空頁策略、核心 fd 表預留。不替換配置器，也不改動任何佇列容量。
 
 /// 在 daemon 建立平台能力包、啟動工作執行緒之前設定。
 ///
@@ -15,5 +15,26 @@ pub(crate) fn configure() {
         let _ = libc::mallopt(libc::M_MMAP_THRESHOLD, 16 * 1024);
         let _ = libc::mallopt(libc::M_TRIM_THRESHOLD, 32 * 1024);
         let _ = libc::mallopt(libc::M_TOP_PAD, 4 * 1024);
+    }
+}
+
+/// 趁行程還是單執行緒，先讓核心把 fd 表撐到 256 格。
+///
+/// 64 位元 Linux 的 fd 表初始為 64 格。多執行緒行程要更多格時，核心須等一段 RCU 寬限期才換表，這段期間
+/// 需要新格的執行緒都得等；實測 8 個 session 開機時會撞上，約 30 ms。表只會變大，所以取得高編號 fd 後
+/// 立即關閉即可。fd 上限低於 256 等情況會失敗，行為與未預留相同，因此不回報。
+/// 交給 Python daemon 的 launcher 路徑也會經過這裡；較大的表隨 `execve` 保留，只多用約 2 KiB 核心記憶體。
+pub(crate) fn reserve_fd_table() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let fd = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return;
+        }
+        let high = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 255);
+        if high >= 0 {
+            libc::close(high);
+        }
+        libc::close(fd);
     }
 }
