@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import copy
+import gzip
+import hashlib
 import json
+import subprocess
 from pathlib import Path
 
 import jsonschema
@@ -19,6 +22,47 @@ pytestmark = [pytest.mark.core_portable]
 ROOT = Path(__file__).resolve().parents[1]
 RULES = ROOT / "contracts/ab_normalization.yaml"
 SCHEMA = ROOT / "contracts/ab_expected_differences.schema.json"
+BASELINE = ROOT / "tests/fixtures/stage3_rules_053_baseline.json.gz"
+
+
+def _saved_baseline():
+    # 固定兩個提交各以 ls-tree 列舉後逐 blob 核對，內容相同才共用快照。
+    # gzip 僅壓縮測試資料，mtime=0；不重算、不改寫任何凍結鎖。
+    raw = gzip.decompress(BASELINE.read_bytes())
+    assert hashlib.sha256(raw).hexdigest() == "a7493b814ca52b19b51aaff3f2a116a63e16d56b9b09359670d2874528bf6b1d"
+    return json.loads(raw)
+
+
+def _replay_baseline(tmp_path, monkeypatch, *, snapshots=None, missing_history=False):
+    """只在替身樹改動鎖；模擬 git 的提交內容與清單。"""
+    import sys
+
+    saved = _saved_baseline()
+    for relative, raw in saved["locks"].items():
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw)
+    path = tmp_path / "contracts/stage3_case_disposition.yaml"
+    path.parent.mkdir()
+    path.write_text(yaml.safe_dump({"rows": saved["rows"]}))
+    snapshots = snapshots or {rev: copy.deepcopy(saved) for rev in saved["revisions"]}
+
+    def git(argv, **kwargs):
+        if missing_history:
+            raise subprocess.CalledProcessError(128, argv)
+        if argv[1] == "ls-tree":
+            return ("\n".join(sorted(snapshots[argv[4]]["locks"])) + "\n").encode()
+        if argv[1] == "rev-parse":
+            return b"fixture-commit\n"
+        assert argv[1] == "show", argv
+        rev, relative = argv[-1].split(":", 1)
+        if relative == "contracts/stage3_case_disposition.yaml":
+            return yaml.safe_dump({"rows": snapshots[rev]["rows"]}).encode()
+        return snapshots[rev]["locks"][relative].encode()
+
+    monkeypatch.setattr(subprocess, "check_output", git)
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    return saved
 
 
 def _session(**values):
@@ -257,6 +301,132 @@ def test_first_round_preserved_fixed_baseline_rows_and_lock_bytes():
     for path in (ROOT / "tests/acceptance").glob("*.lock.json"):
         relative = path.relative_to(ROOT)
         assert show("9ef1a8c47", relative) == show("0f165455f", relative), path.name
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("lock_name", ["stage3_required_cases", "cases", "p4_required", "l1_required"])
+@pytest.mark.parametrize("mutation", ["remove", "attribute", "add"])
+def test_current_guard_protects_every_lock(tmp_path, monkeypatch, lock_name, mutation):
+    _replay_baseline(tmp_path, monkeypatch)
+    path = tmp_path / f"tests/acceptance/{lock_name}.lock.json"
+    lock = json.loads(path.read_text())
+    if lock_name == "stage3_required_cases":
+        spec = lock["exits"]["S3-L15-RELEASE-AB-LINUX"]["linux"]
+        if mutation == "remove":
+            spec["case_ids"].remove("l15-reject-zero-tx")
+        elif mutation == "attribute":
+            spec["layer"] = "L3"
+        else:
+            spec["case_ids"].append("fixture-new-case")
+    elif lock_name == "cases":
+        spec = next(iter(lock["case_attrs"].values()))
+        if mutation == "remove":
+            next(iter(lock["sets"].values())).pop()
+        elif mutation == "attribute":
+            spec["expected"] = "INSUFFICIENT"
+        else:
+            next(iter(lock["sets"].values())).append("fixture-new-case")
+            lock["case_attrs"]["fixture-new-case"] = copy.deepcopy(spec)
+    elif lock_name == "p4_required":
+        if mutation == "remove":
+            lock["cases"].pop()
+        elif mutation == "attribute":
+            lock["cases"][0]["sha256"] = "changed"
+        else:
+            lock["cases"].append({"case_id": "fixture-new-case", "sha256": "fixture", "tests": ["new"]})
+    else:
+        spec = next(iter(next(iter(lock["sets"].values())).values()))
+        if mutation == "remove":
+            spec["nodeids"].pop()
+        elif mutation == "attribute":
+            spec["selector"]["markexpr"] = "narrower"
+        else:
+            spec["nodeids"].append("fixture-new-node")
+    path.write_text(json.dumps(lock))
+    if mutation == "add":
+        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
+    else:
+        with pytest.raises(AssertionError):
+            test_existing_disposition_rows_and_lock_bytes_are_unchanged()
+
+
+@pytest.mark.memory_only
+def test_historical_guard_ignores_new_worktree_lock(tmp_path, monkeypatch):
+    _replay_baseline(tmp_path, monkeypatch)
+    (tmp_path / "tests/acceptance/future.lock.json").write_text("{}")
+    test_first_round_preserved_fixed_baseline_rows_and_lock_bytes()
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("mutation", ["added", "removed", "content"])
+def test_historical_guard_rejects_commit_lock_changes(tmp_path, monkeypatch, mutation):
+    saved = _saved_baseline()
+    snapshots = {rev: copy.deepcopy(saved) for rev in saved["revisions"]}
+    locks = snapshots["0f165455f"]["locks"]
+    if mutation == "added":
+        locks["tests/acceptance/future.lock.json"] = "{}"
+    elif mutation == "removed":
+        locks.pop("tests/acceptance/p4_required.lock.json")
+    else:
+        locks["tests/acceptance/p4_required.lock.json"] += "\n"
+    _replay_baseline(tmp_path, monkeypatch, snapshots=snapshots)
+    with pytest.raises(AssertionError):
+        test_first_round_preserved_fixed_baseline_rows_and_lock_bytes()
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("remove", [False, True])
+def test_shallow_checkout_uses_saved_members(tmp_path, monkeypatch, remove):
+    _replay_baseline(tmp_path, monkeypatch, missing_history=True)
+    if remove:
+        path = tmp_path / "tests/acceptance/stage3_required_cases.lock.json"
+        lock = json.loads(path.read_text())
+        lock["exits"]["S3-L15-RELEASE-AB-LINUX"]["linux"]["case_ids"].remove("l15-reject-zero-tx")
+        path.write_text(json.dumps(lock))
+        with pytest.raises(AssertionError):
+            test_existing_disposition_rows_and_lock_bytes_are_unchanged()
+    else:
+        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
+        test_first_round_preserved_fixed_baseline_rows_and_lock_bytes()
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("fraction", ["", ".1", ".123", ".123456", ".123456789"])
+@pytest.mark.parametrize("zone", ["Z", "+08:00"])
+@pytest.mark.parametrize("date_time,valid", [
+    ("2026-12-22T08:00:00", True), ("2026-02-30T08:00:00", False),
+    ("2026-12-22T25:00:00", False),
+])
+def test_date_time_fraction_is_independent_of_python_parser(monkeypatch, fraction, zone, date_time, valid):
+    from datetime import datetime
+    from tools.stage3 import session_snapshot
+
+    class Python310DateTime:
+        @staticmethod
+        def fromisoformat(value):
+            # 3.10 只接受 3 或 6 位小數；合法任意精度不得交給它解析。
+            import re
+            match = re.search(r"\.([0-9]+)", value)
+            if match and len(match[1]) not in (3, 6):
+                raise ValueError("Python 3.10 小數秒限制")
+            return datetime.fromisoformat(value)
+
+    value = date_time + fraction + zone
+    assert session_snapshot.valid_date_time(value) is valid
+    monkeypatch.setattr(session_snapshot, "datetime", Python310DateTime)
+    assert session_snapshot.valid_date_time(value) is valid
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("value", [
+    "2026-12-22T08:00:00", "2026-12-22T08:00:00.123456789",
+    "2026-12-22T08:00:00+24:00", "2026-12-22T08:00:00-08:60",
+    "2026-12-22T08:00:00.Z", "2026-12-22T08:60:00Z", "2026-12-22T08:00:60Z",
+])
+def test_date_time_still_rejects_invalid_format_and_ranges(value):
+    from tools.stage3.session_snapshot import valid_date_time
+
+    assert not valid_date_time(value)
 
 
 @pytest.mark.memory_only
