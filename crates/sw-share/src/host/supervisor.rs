@@ -253,10 +253,12 @@ impl Host<'_> {
         Ok(())
     }
     fn chosen(&mut self) -> Result<(), Halt> {
-        if self.p.daemons.chosen() {
-            return Ok(());
-        }
-        Err(Failure::new(EXCLUDED, format!("{} 上的裝置與選定時不同，或已無法核對身分；沒有公布連線碼，請確認接線後重新分享", self.plan.com)).into())
+        let why = match self.p.daemons.chosen() {
+            Device::Same => return Ok(()),
+            Device::Unreadable => "現在讀不到裝置的登錄資料，無法核對是不是選定的那一個；沒有公布連線碼，請稍後重新分享",
+            _ => "上的裝置與選定時不同，或已無法核對身分；沒有公布連線碼，請確認接線後重新分享",
+        };
+        Err(Failure::new(EXCLUDED, format!("{} {why}", self.plan.com)).into())
     }
     /// 開始讓閘道與本機 console 使用目前的 daemon；重建時必須先完成所有核對。
     fn admit(&mut self) {
@@ -448,10 +450,17 @@ impl Host<'_> {
                 Device::Unproven => {
                     return Err(self.down("無法證明目前插著的是同一個裝置，不沿用原有授權"));
                 }
+                Device::Unreadable => {
+                    return Err(self.down("讀不到裝置的登錄資料，無法確認是不是原本的裝置，不沿用原有授權"));
+                }
+                // 暫時不在與暫時列不出來都可能恢復，等到期限為止。
                 Device::Missing if self.elapsed(begun) >= RETURN_LIMIT => {
                     return Err(self.down("裝置沒有在期限內回來"));
                 }
-                Device::Missing => {}
+                Device::Unlisted if self.elapsed(begun) >= RETURN_LIMIT => {
+                    return Err(self.down("一直讀不到序列埠清單，無法確認裝置是否還在"));
+                }
+                Device::Missing | Device::Unlisted => {}
                 Device::Same => {
                     let started = match self.launch() {
                         Ok(row) => Some(row),

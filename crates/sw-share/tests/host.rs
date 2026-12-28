@@ -49,7 +49,7 @@ struct Inner {
     console: Option<SocketAddr>,
     calls: Vec<String>,
     device: Device,
-    chosen: bool,
+    chosen: Device,
     verify: Result<(), Failure>,
     start_provider: Result<(), Failure>,
     provider: ProviderState,
@@ -91,7 +91,7 @@ impl World {
                 console: Some(echo_console(b"")),
                 calls: Vec::new(),
                 device: Device::Same,
-                chosen: true,
+                chosen: Device::Same,
                 verify: Ok(()),
                 start_provider: Ok(()),
                 provider: ProviderState::Ready("demo.trycloudflare.com".into()),
@@ -301,7 +301,7 @@ impl Daemons for World {
         }
         Ok(Arc::new(Child(self.clone(), index)))
     }
-    fn chosen(&mut self) -> bool {
+    fn chosen(&mut self) -> Device {
         self.lock().chosen
     }
     fn device(&mut self) -> Device {
@@ -702,13 +702,13 @@ fn a_port_taken_while_rebuilding_is_looked_up_again() {
 fn board_swapped_after_selection_is_never_opened_or_published() {
     // 啟動之前就已不同：連隔離 daemon 都不啟動，不會開埠。
     let w = World::new();
-    w.lock().chosen = false;
+    w.lock().chosen = Device::Unproven;
     assert_eq!(w.run(true).unwrap_err().code, "SHARE_DEVICE_EXCLUDED");
     assert!(w.lock().alive.is_empty(), "已知換板時不得啟動 daemon");
     w.assert_never_published();
     // 啟動途中才換：立即釋放，不啟動隧道。
     let w = World::new();
-    w.lock().on_daemon_start = Some(Box::new(|w: &World| w.lock().chosen = false));
+    w.lock().on_daemon_start = Some(Box::new(|w: &World| w.lock().chosen = Device::Unproven));
     assert_eq!(w.run(true).unwrap_err().code, "SHARE_DEVICE_EXCLUDED");
     assert!(!w.steps().contains(&"provider.start".to_string()));
     w.assert_never_published();

@@ -32,7 +32,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use sw_pal::{
-    device_source::windows_usb::{read_usb_identities, UsbIdentity},
+    device_source::windows_usb::{read_usb_identities_noting, Unread, UsbIdentity},
     share_device::{canonical_com, CHOSEN_FILE, WAITING_LINE},
     share_host::{self, ControlListener, ControlStream, ReportPipe},
     traits::SERIALCOMM_KEY,
@@ -316,6 +316,15 @@ struct NativeDaemons {
     children: Children,
     stuck: Stuck,
 }
+impl NativeDaemons {
+    /// 目前插在所選 COM 上的裝置；與核准的那一個比對不上時，`unread` 說明是不是因為有內容讀不到。
+    fn now(&self) -> (Option<UsbIdentity>, bool) {
+        let mut unread = Unread::of(&self.com);
+        let now = read_usb_identities_noting(&*self.registry, &mut unread).remove(&self.com);
+        let unread = if now.is_some() { unread.serial } else { unread.identity };
+        (now, unread)
+    }
+}
 impl Daemons for NativeDaemons {
     fn start(&mut self) -> Result<Arc<dyn DaemonChild>, Failure> {
         let failed = |_: io::Error| Failure::new(DAEMON_DOWN, "無法啟動同目錄的 serialwrapd");
@@ -351,22 +360,24 @@ impl Daemons for NativeDaemons {
         });
         Ok(Arc::new(NativeDaemon { com: self.com.clone(), child: Mutex::new(child), endpoint, notes, stuck: self.stuck.clone() }))
     }
-    fn chosen(&mut self) -> bool {
-        let now = read_usb_identities(&*self.registry).remove(&self.com);
-        let same = now == self.approved || target::same_board(self.approved.as_ref(), now.as_ref());
-        if same {
+    fn chosen(&mut self) -> Device {
+        let (now, unread) = self.now();
+        // 選定時就讀不到序號而沒有規則需要它的裝置，仍是同一個節點就算相同；兩次都認不出身分時，則不能有內容讀不到。
+        let unchanged = now == self.approved && (now.is_some() || !unread);
+        if unchanged || target::same_board(self.approved.as_ref(), now.as_ref()) {
             self.approved = now;
+            return Device::Same;
         }
-        same
+        if unread { Device::Unreadable } else { Device::Unproven }
     }
     fn device(&mut self) -> Device {
-        let Ok(rows) = self.registry.enum_values(SERIALCOMM_KEY) else { return Device::Missing };
+        let Ok(rows) = self.registry.enum_values(SERIALCOMM_KEY) else { return Device::Unlisted };
         if !rows.iter().any(|(_, com)| canonical_com(com).as_deref() == Some(self.com.as_str())) {
             return Device::Missing;
         }
-        let now = read_usb_identities(&*self.registry).remove(&self.com);
+        let (now, unread) = self.now();
         if !target::same_board(self.approved.as_ref(), now.as_ref()) {
-            return Device::Unproven;
+            return if unread { Device::Unreadable } else { Device::Unproven };
         }
         // 同一塊板重新列舉後，PnP 節點可能不同；之後以新的為準。
         self.approved = now;
@@ -1039,6 +1050,7 @@ fn status(site: &Site) -> Result<Value, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sw_pal::device_source::windows_usb::read_usb_identities;
     /// COM5 上的 FTDI 轉接器：（序號、PnP 節點）。同一塊板重新列舉後節點可能不同，序號不變。
     struct Ftdi(Mutex<(&'static str, &'static str)>);
     impl RegistryView for Ftdi {
@@ -1079,19 +1091,19 @@ mod tests {
             fs::read_to_string(root.join(CHOSEN_FILE)).unwrap_or_else(|e| e.to_string())
         };
         let node = |serial: &str, node: &str| format!(r"FTDIBUS\VID_0403+PID_6001+{serial}A\{node}");
-        assert!(daemons.chosen());
+        assert_eq!(daemons.chosen(), Device::Same);
         assert_eq!(told(&mut daemons), node("A17X4K2P", "0000"));
         // 核對之後才換板：告訴 daemon 的仍是核准的那一塊，由 daemon 拒絕。
         *held(&board.0) = ("B22Q9M3R", "0000");
         assert_eq!(told(&mut daemons), node("A17X4K2P", "0000"));
         assert_eq!(daemons.device(), Device::Unproven);
-        assert!(!daemons.chosen());
+        assert_eq!(daemons.chosen(), Device::Unproven);
         // 同一塊板以新節點回來：重新核准後要告訴 daemon 新的節點，重建才不會被誤擋。
         *held(&board.0) = ("A17X4K2P", "0001");
         assert_eq!(daemons.device(), Device::Same);
         assert_eq!(told(&mut daemons), node("A17X4K2P", "0001"));
         *held(&board.0) = ("A17X4K2P", "0002");
-        assert!(daemons.chosen());
+        assert_eq!(daemons.chosen(), Device::Same);
         assert_eq!(told(&mut daemons), node("A17X4K2P", "0002"));
         // 認不出身分的埠也要明確告知，不能與「沒有限制」混在一起。
         daemons.approved = None;
@@ -1102,6 +1114,43 @@ mod tests {
         daemons.program = std::env::current_exe().unwrap();
         assert!(daemons.start().is_err());
         assert!(!home.work(&journal).join("processes.ndjson").exists(), "記不下核准的裝置時不得啟動 daemon");
+    }
+    /// 序號要由 USB 父節點核對；父節點列不出來時沒有序號，但裝置節點仍看得到。
+    struct ParentUnreadable(Ftdi);
+    impl RegistryView for ParentUnreadable {
+        fn enum_values(&self, key: &str) -> sw_pal::PalResult<Vec<(String, String)>> {
+            self.0.enum_values(key)
+        }
+        fn enum_subkeys(&self, key: &str) -> sw_pal::PalResult<Vec<String>> {
+            if key.ends_with("VID_0403&PID_6001") {
+                return Err(sw_pal::PalError::plain(PalErrorKind::PermissionDenied, "x"));
+            }
+            self.0.enum_subkeys(key)
+        }
+        fn query_string(&self, key: &str, name: &str) -> sw_pal::PalResult<Option<String>> {
+            self.0.query_string(key, name)
+        }
+        fn present_instances(&self) -> sw_pal::PalResult<Vec<String>> {
+            self.0.present_instances()
+        }
+    }
+    /// 沒有規則需要序號時，序號讀不到不妨礙第一次分享；重建則一定要有序號才能證明是同一塊。
+    #[test]
+    fn an_unreadable_serial_blocks_only_the_rebuild() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(&temp.path().join("work")).unwrap();
+        let journal = Journal { generation: "a".repeat(32), com: "COM5".into(), ..Journal::default() };
+        let adapter = Arc::new(ParentUnreadable(Ftdi(Mutex::new(("A17X4K2P", "0000")))));
+        let approved = read_usb_identities(&*adapter).remove("COM5");
+        assert!(approved.as_ref().is_some_and(|id| id.serial.is_none()), "{approved:?}");
+        let mut daemons = NativeDaemons {
+            program: temp.path().join("missing"), root: home.create(&journal).unwrap(), com: "COM5".into(), registry: adapter.clone(),
+            approved, children: home.children(&journal), stuck: Stuck::default(),
+        };
+        assert_eq!(daemons.chosen(), Device::Same);
+        assert_eq!(daemons.device(), Device::Unreadable);
+        *held(&adapter.0 .0) = ("B22Q9M3R", "0000");
+        assert_eq!(daemons.chosen(), Device::Unreadable, "換了節點而讀不到序號，無從判斷");
     }
     /// 雙通道 FTDI：A 通道原本是 COM5，重新列舉後 COM5 變成 B 通道，另一塊板接在那裡。
     struct TwoChannels(Mutex<[(&'static str, &'static str); 2]>);
@@ -1136,11 +1185,11 @@ mod tests {
             program: temp.path().join("missing"), root: home.create(&journal).unwrap(), com: "COM5".into(), registry: adapter.clone(),
             approved: read_usb_identities(&*adapter).remove("COM5"), children: home.children(&journal), stuck: Stuck::default(),
         };
-        assert!(daemons.chosen());
+        assert_eq!(daemons.chosen(), Device::Same);
         assert_eq!(daemons.device(), Device::Same, "對照：仍是原本的通道");
         *held(&adapter.0) = [("A", "COM6"), ("B", "COM5")];
         assert_eq!(daemons.device(), Device::Unproven);
-        assert!(!daemons.chosen());
+        assert_eq!(daemons.chosen(), Device::Unproven);
         *held(&adapter.0) = [("A", "COM5"), ("B", "COM6")];
         assert_eq!(daemons.device(), Device::Same, "拒絕之後，核准的仍是原本那一條");
     }

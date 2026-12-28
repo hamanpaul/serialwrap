@@ -67,12 +67,16 @@ pub enum Device {
     Missing,
     /// 不同裝置，或沒有可證明身分的序號；一律不沿用原有授權。
     Unproven,
+    /// 裝置的身分讀不到，無從判斷；同樣不沿用授權，但這不是換了裝置。
+    Unreadable,
+    /// 序列埠清單讀不到，不知道裝置在不在。
+    Unlisted,
 }
 pub trait Daemons {
     fn start(&mut self) -> Result<Arc<dyn DaemonChild>, Failure>;
     /// 首次啟動時，目前的裝置是否仍是使用者選定的那一個。與重建不同，這裡不要求有序號：
-    /// 選定時就認不出身分的埠，仍認不出才算相同。
-    fn chosen(&mut self) -> bool;
+    /// 選定時就認不出身分的埠，仍認不出才算相同。只回 `Same`、`Unproven` 或 `Unreadable`。
+    fn chosen(&mut self) -> Device;
     fn device(&mut self) -> Device;
 }
 /// 正在使用所選 COM 的程式；只有作業系統能證明它持有這個裝置時才會有。
