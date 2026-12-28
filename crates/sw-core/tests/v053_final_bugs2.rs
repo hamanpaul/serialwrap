@@ -1020,6 +1020,8 @@ fn j5_interrupted_checksum_is_not_replaced_by_another_one() {
     each_checksum(
         &[
             ("標記之後插進同一個路徑的 log", |m, d, n, p| format!("{m}{OTHER}  {p}\r\n{d}{n}\r\n")),
+            ("標記之後插進單獨一行 digest", |m, d, n, _| format!("{m}{OTHER}\r\n{d}{n}\r\n")),
+            ("標記之後插進也是從 stdin 讀的 log", |m, d, n, _| format!("{m}{OTHER}  -\r\n{d}{n}\r\n")),
             ("標記之後插進別的 log", |m, d, n, _| format!("{m}{LOG}{d}{n}\r\n")),
             ("標記之後只有換行", |m, d, n, _| format!("{m}\r\n{d}{n}\r\n")),
             ("標記從中間斷開", |m, d, n, p| {
