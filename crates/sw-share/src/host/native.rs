@@ -862,7 +862,7 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         return Err(Failure::new(CLEANUP_PENDING, "已有一場分享正在執行，未開啟任何 COM；請先執行 serialwrap share stop"));
     };
     for old in homes.iter().filter(|other| other.path() != home.path()) {
-        if target(old)?.is_some() {
+        if target(old).map_err(|f| Failure::new(f.code, format!("未開啟任何 COM。{}", f.message)))?.is_some() {
             return Err(Failure::new(CLEANUP_PENDING, format!("{} 還有舊版留下的分享，未開啟任何 COM；請先執行 serialwrap share stop", old.path().display())));
         }
     }
@@ -966,31 +966,39 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
     }
 }
 
-/// 停止命令開始時看到的分享，之後只處置這一場。`None` 表示確定沒有分享，也沒有待處置的記錄；
-/// 內層的 `None` 表示有分享在執行，但它的記錄還沒寫好。
-fn target(home: &Home) -> Result<Option<Option<String>>, Failure> {
-    let before = home.journal();
-    if let Ok(Some(journal)) = &before {
-        return Ok(Some(Some(journal.generation.clone())));
+/// 停止命令開始時看到的分享，之後只處置這一場。`None` 表示確定沒有分享，也沒有待處置的記錄。
+/// 只有第一次就讀到的記錄算數：之後才出現的可能是同一場稍後寫下的，也可能已經換了一場，無從證明就不停止也不處置。
+fn target(home: &Home) -> Result<Option<String>, Failure> {
+    if let Ok(Some(journal)) = home.journal() {
+        return Ok(Some(journal.generation));
     }
-    let Some(_lock) = lock(home, Duration::ZERO)? else { return Ok(Some(None)) };
-    match home.journal()? {
-        // 只有寫到一半的草稿時順便清掉。
-        None => home.finish(&LogChoice::Ask).map(|_| None),
-        // 上一次讀取失敗而現在讀得到，就是同一份；原本沒有的則是剛剛才出現的另一場。
-        Some(journal) => Ok(Some(before.is_err().then_some(journal.generation))),
+    // 查看狀態、另一個停止命令與正在結束的行程只會短暫持有鎖；放開後仍沒有記錄才是沒有分享。
+    let free = lock(home, Duration::from_secs(2))?;
+    if home.journal()?.is_none() && free.is_some() {
+        // 可能有寫到一半的草稿，順便清掉。
+        return home.finish(&LogChoice::Ask).map(|_| None);
     }
+    Err(Failure::new(CLEANUP_PENDING, format!(
+        "{} 有一場分享正在啟動，或剛剛換了一場，無法確認是不是要停止的那一場；沒有停止它，也沒有處置 RX 紀錄。請再執行一次 serialwrap share stop", home.path().display())))
 }
 /// 一個命令只處置一場分享；另一個位置還有時回錯誤，不說全部停止。
 fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
-    let homes = site.homes()?;
+    let mut homes = site.homes()?;
+    // 有人持有鎖的先處理：使用者要停的是仍在線的那一場，`choice` 也是給它的，不能先拿去處置另一處留下的紀錄。
+    homes.sort_by_cached_key(|home| !matches!(lock(home, Duration::ZERO), Ok(None)));
     let mut done: Option<Value> = None;
     for home in &homes {
-        let Some(target) = target(home)? else { continue };
-        if let Some(done) = done {
+        let found = target(home);
+        if let Some(done) = &done {
+            let rest = match found {
+                Ok(None) => continue,
+                Ok(Some(_)) => format!("{} 還有另一場，請再執行一次 serialwrap share stop", home.path().display()),
+                Err(failure) => failure.message,
+            };
             let kept = done["log"].as_str().map_or(String::new(), |path| format!("，RX 紀錄存放於 {path}"));
-            return Err(Failure::new(CLEANUP_PENDING, format!("已停止一場分享{kept}；{} 還有另一場，請再執行一次 serialwrap share stop", home.path().display())));
+            return Err(Failure::new(CLEANUP_PENDING, format!("已停止一場分享{kept}；{rest}")));
         }
+        let Some(target) = found? else { continue };
         if let LogChoice::Keep(path) = choice {
             // 匯出時會核對它自己的工作目錄；這裡補上另一個，那裡的內容之後也會被清理。
             if let Some(other) = homes.iter().find(|other| other.path() != home.path() && other.holds(path).is_ok_and(|inside| inside)) {
@@ -1001,25 +1009,22 @@ fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
     }
     Ok(done.unwrap_or_else(|| json!({"ok":true})))
 }
-/// 停止並處置 `target` 那一場；之後才開始的分享不動。
-fn settle(home: &Home, mut target: Option<String>, choice: &LogChoice) -> Result<Value, Failure> {
+/// 停止並處置 `target` 那一場；之後才開始的分享不動。成功返回時持有過鎖，所以這個位置當下沒有分享在執行。
+fn settle(home: &Home, target: String, choice: &LogChoice) -> Result<Value, Failure> {
     let end = Instant::now() + Duration::from_secs(60);
     let mut asked = false;
-    let other = || {
-        say("要停止的那一場分享已經結束；之後的另一場沒有停止，它的 RX 紀錄也沒有處置。需要時請再執行一次 share stop。");
-        Ok(json!({"ok":true}))
-    };
     let _lock = loop {
         if let Some(lock) = lock(home, Duration::from_millis(300))? {
             break lock;
         }
         if let Ok(Some(journal)) = home.journal() {
-            if *target.get_or_insert_with(|| journal.generation.clone()) != journal.generation {
-                return other();
+            if journal.generation != target {
+                return Err(Failure::new(CLEANUP_PENDING, "要停止的那一場分享已經結束，但現在有另一場正在執行；沒有停止它，也沒有處置它的 RX 紀錄。要停止它請再執行一次 serialwrap share stop"));
             }
             if !asked {
                 if let Some(answer) = ask_running(home, &journal, json!({"op":"stop","log":*choice != LogChoice::Ask})) {
-                    let choosing = answer["com"].is_null();
+                    // 舊版的回覆沒有 `com`；只有明確說還沒選定才算。
+                    let choosing = answer.get("com").is_some_and(Value::is_null);
                     say(if choosing { "已要求停止；那個視窗還在等候選擇 COM，沒有開啟任何 COM。" } else { "已要求停止，正在撤銷授權並釋放 COM……" });
                     asked = true;
                 }
@@ -1030,8 +1035,9 @@ fn settle(home: &Home, mut target: Option<String>, choice: &LogChoice) -> Result
         }
     };
     // 等鎖的時候可能已經換了一場。從這裡到處置完成都持有鎖，記錄不會再換。
-    if home.journal()?.is_some_and(|now| Some(now.generation) != target) {
-        return other();
+    if home.journal()?.is_some_and(|now| now.generation != target) {
+        say("要停止的那一場分享已經結束；之後的另一場沒有停止，它的 RX 紀錄也沒有處置。需要時請再執行一次 share stop。");
+        return Ok(json!({"ok":true}));
     }
     let done = dispose(home, choice, &Stop::default());
     if let (LogChoice::Keep(wanted), Ok(done)) = (choice, &done) {
@@ -1045,20 +1051,46 @@ fn settle(home: &Home, mut target: Option<String>, choice: &LogChoice) -> Result
     }
     done.map_err(|f| if f.message.contains(HOW) { Failure::new(f.code, format!("分享已停止，但{}", f.message)) } else { f })
 }
-fn status(site: &Site) -> Result<Value, Failure> {
-    for home in site.homes()? {
-        let journal = home.journal()?;
-        if lock(&home, Duration::ZERO)?.is_some() {
-            // 沒選定 COM 就中斷的那一場沒有紀錄要處置，下一次分享或停止時會自動清掉。
-            if let Some(journal) = journal.filter(|j| !j.com.is_empty()) {
-                return Ok(json!({"ok":true,"active":false,"log_pending":true,"com":journal.com}));
-            }
-            continue;
-        }
-        let answer = journal.as_ref().and_then(|j| ask_running(&home, j, json!({"op":"status"})));
-        return Ok(answer.unwrap_or_else(|| json!({"ok":true,"active":true,"phase":"starting","com":journal.map(|j| j.com).filter(|com| !com.is_empty())})));
+/// 一個位置現在的狀態；`None` 表示沒有分享，也沒有待處置的紀錄。
+fn look(home: &Home) -> Result<Option<Value>, Failure> {
+    let journal = home.journal()?;
+    if lock(home, Duration::ZERO)?.is_some() {
+        // 沒選定 COM 就中斷的那一場沒有紀錄要處置，下一次分享或停止時會自動清掉。
+        return Ok(journal.filter(|j| !j.com.is_empty()).map(|j| json!({"ok":true,"active":false,"log_pending":true,"com":j.com})));
     }
-    Ok(json!({"ok":true,"active":false,"log_pending":false}))
+    let answer = journal.as_ref().and_then(|j| ask_running(home, j, json!({"op":"status"})));
+    Ok(Some(answer.unwrap_or_else(|| json!({"ok":true,"active":true,"phase":"starting","com":journal.map(|j| j.com).filter(|com| !com.is_empty())}))))
+}
+/// 看完每一處才回答：仍在執行的優先回報，另一處的情況另外說明；兩處都確定沒有在執行，才說沒有。
+fn status(site: &Site) -> Result<Value, Failure> {
+    let (mut found, mut unsure) = (Vec::new(), None);
+    for home in site.homes()? {
+        match look(&home) {
+            Ok(Some(state)) => found.push((home, state)),
+            Ok(None) => {}
+            Err(failure) => unsure = Some(failure),
+        }
+    }
+    found.sort_by_key(|(_, state)| state["active"] != true);
+    let mut found = found.into_iter();
+    let first = found.next().map(|(_, state)| state);
+    if let Some(failure) = unsure {
+        if first.as_ref().is_none_or(|state| state["active"] != true) {
+            return Err(failure);
+        }
+        say(&failure.message);
+    }
+    let mut answer = first.unwrap_or_else(|| json!({"ok":true,"active":false,"log_pending":false}));
+    for (home, other) in found {
+        let com = other["com"].as_str().unwrap_or("尚未選定的 COM");
+        if other["active"] == true {
+            say(&format!("{} 另有一場分享（{com}）正在執行。", home.path().display()));
+        } else {
+            answer["log_pending"] = json!(true);
+            say(&format!("{} 另有 {com} 的 RX 紀錄待處置。", home.path().display()));
+        }
+    }
+    Ok(answer)
 }
 
 #[cfg(test)]
@@ -1217,11 +1249,11 @@ mod tests {
         assert_eq!(target(&home).unwrap(), None);
         assert!(!home.path().join("journal.new").exists());
         let running = lock(&home, Duration::ZERO).unwrap().unwrap();
-        assert_eq!(target(&home).unwrap(), Some(None), "正在啟動，記錄還沒寫好");
+        assert_eq!(target(&home).unwrap_err().code, CLEANUP_PENDING, "正在啟動，記錄還沒寫好：無法證明是哪一場");
         home.save(&journal("a")).unwrap();
-        assert_eq!(target(&home).unwrap(), Some(Some("a".repeat(32))));
+        assert_eq!(target(&home).unwrap(), Some("a".repeat(32)));
         drop(running);
-        assert_eq!(target(&home).unwrap(), Some(Some("a".repeat(32))), "上一場異常結束，等待處置");
+        assert_eq!(target(&home).unwrap(), Some("a".repeat(32)), "上一場異常結束，等待處置");
         fs::write(home.path().join("journal.json"), "{").unwrap();
         assert_eq!(target(&home).unwrap_err().code, CLEANUP_PENDING, "讀不懂的記錄不能當成沒有分享");
     }
