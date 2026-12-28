@@ -50,7 +50,9 @@
 //! |---|---|
 //! | 命令文字本身含有完整的標記（例如檔名就叫 `SW_XFER_MV_42`） | 標記要獨立成行才算；回顯、md5 與錯誤訊息裡的檔名不算 |
 //! | pull 已經開始收內容，未完成的最後一行就是這個 shell 的 prompt（例如 `session.recover` 送了 Ctrl-C） | 立即回 `PULL_PARSE_FAILED`，不等期限（BC-46 P5） |
+//! | 同上，而探測做完時 prompt 只收到一半（樣式先命中，其餘和下一筆的回顯一起到） | 同上 |
 //! | pull 已經開始收內容，log 收到一半，剛好命中 prompt 樣式 | 不算，繼續收 |
+//! | 探測沒有標記，shell 錯誤在這次的回顯之前（前一筆命令遲到的輸出） | 不算這次的錯誤，回 `TRANSFER_TIMEOUT` |
 //! | 標記本身被 log 從中間切斷 | 看不到標記，等到期限（已知限制） |
 
 #![cfg(feature = "test-fakes")]
@@ -705,6 +707,15 @@ fn j4_shell_error_is_reported_when_the_probe_times_out() {
     }
 }
 
+/// 前一筆命令遲到的 shell 錯誤在這次探測的回顯之前：不是這次探測的錯誤。
+#[test]
+fn j4_shell_error_before_the_echo_is_not_this_probe() {
+    for stage in [Stage::PushProbe, Stage::PullProbe] {
+        let run = stage.run(BRCM, |cmd, _| at_once(&["sh: x: permission denied\r\n# ", &format!("{cmd}\r\n")]));
+        run.assert("前一筆命令的 shell 錯誤", Err("TRANSFER_TIMEOUT"), TIMEOUT);
+    }
+}
+
 /// 以 `remote` 為板子上的檔名跑一次；`body` 決定指定命令的 RX。
 fn transfer_named(
     pull: bool,
@@ -880,6 +891,34 @@ fn j3_only_the_shell_prompt_itself_ends_a_started_pull() {
         ])
     });
     run.assert("shell 回到 prompt", Err("PULL_PARSE_FAILED"), second);
+}
+
+/// 探測做完時 prompt 可能只收到一半（樣式在 prompt 走完之前就命中），其餘部分和下一筆命令的回顯一起到。之後 shell 回到
+/// prompt 時照樣認得出來。
+#[test]
+fn j3_prompt_seen_only_in_part_still_ends_a_started_pull() {
+    let second = Duration::from_secs(1);
+    for (style, prompt, seen) in [
+        (BRCM, "# ", "# "),
+        (BRCM, "# ", "#"),
+        (BRCM, "root@t:/tmp# ", "root@t:/tmp#"),
+        // 不看行尾的樣式（例如只比對 prompt 的開頭）。
+        (r"(?m)^root@t:", "root@t:/tmp# ", "root@t:"),
+    ] {
+        let timeline: RxTimeline = Arc::new(move |cmd, out| {
+            if cmd.starts_with("if test ") {
+                let body = out.strip_suffix("# ").expect("prompt");
+                return at_once(&[&format!("{cmd}\r\n{body}{seen}")]);
+            }
+            let rest = &prompt[seen.len()..];
+            script(&[
+                (Duration::ZERO, format!("{rest}{cmd}\r\n{}\r\nZmlu\r\n", templates::SENTINEL_BEGIN)),
+                (second, format!("^C\r\n{prompt}")),
+            ])
+        });
+        let run = Stage::PullBody.run_all(style, "", timeline);
+        run.assert(&format!("探測時只看到 {seen:?}，shell 回到 {prompt:?}"), Err("PULL_PARSE_FAILED"), second);
+    }
 }
 
 /// 傳輸速度：每筆命令只等一次，1 MB 推送的送出次數與等待次數不變（探測、每個 chunk、md5、mv 各一次）。
