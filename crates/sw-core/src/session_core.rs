@@ -2166,8 +2166,10 @@ impl SessionCore {
             }) => {
                 if !bytes.is_empty() && self.generations.conn_epoch == Some(epoch) {
                     effects.0.push(Effect::SessionEvent("transport_recovered"));
-                    // 各段在同一刻處理，時間字串只需要一次。
-                    self.last_rx_at = Some(self.wall_iso());
+                    // 最後一段到達的時間，與下方 `rx_chunk` 記下的 `last_rx_mono`（`last_rx_age_s`）是同一刻。
+                    let arrived = segments.last().map_or(now, |segment| segment.received_at);
+                    let at = arrived.max(self.last_rx_mono).min(now);
+                    self.last_rx_at = Some(self.deps.wal.wall_iso_at_mono(at));
                 }
                 // C9：逐段處理，解碼、清理與開機判定的邊界和逐段發布相同；判定以各段實際到達的時間為準，不受合併與
                 // 排隊影響，也不早於已處理的 RX。

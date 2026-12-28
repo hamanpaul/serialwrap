@@ -8987,8 +8987,42 @@ impl ReaderPublisher<'_> {
         Ok(wait)
     }
 
+    /// 送出 data lane 已滿時留下的合併事件，等到有空位或 reader 停止。等待期間事件留在共用狀態，actor 處理別的事件之前可
+    /// 直接接手（final-bugs3 P2）。回傳 `true` 表示接收端已關閉。
     fn deliver_undelivered(&mut self) -> bool {
-        self.ctx.rx.take_undelivered_rx().is_some_and(|event| self.deliver(event))
+        while self.ctx.rx.rx_awaits_lane() {
+            if self.stop.load(Ordering::Acquire) {
+                match self.ctx.rx.finish_waiting_rx() {
+                    Ok(()) => {}
+                    Err(crossbeam_channel::TrySendError::Full(len)) => {
+                        self.record_rx_event_gap(len, "reader 停止時 event 佇列已滿")
+                    }
+                    Err(crossbeam_channel::TrySendError::Disconnected(len)) => {
+                        self.record_rx_event_gap(len, "接收端已關閉")
+                    }
+                }
+                return false;
+            }
+            // 測試決定性（二）：等空位時停放；騰出空位或 actor 接手之後即算忙。
+            #[cfg(feature = "test-fakes")]
+            let _settle = self.ctx.data.is_full().then(|| {
+                let (data, rx) = (self.ctx.data.clone(), Arc::clone(&self.ctx.rx));
+                sw_pal::fakes::settle::park(
+                    sw_pal::fakes::settle::ParkSpec::new("reader 等 data lane 空位")
+                        .pending(move || !data.is_full() || !rx.rx_awaits_lane_hint()),
+                )
+            });
+            let sent = match self.ctx.data.reserve_timeout(DATA_SEND_POLL) {
+                Ok(slot) => self.ctx.rx.send_waiting_rx(slot),
+                Err(false) => continue,
+                Err(true) => self.ctx.rx.finish_waiting_rx(),
+            };
+            if let Err(error) = sent {
+                self.record_rx_event_gap(error.into_inner(), "接收端已關閉");
+                return true;
+            }
+        }
+        false
     }
 
     /// 送進 data lane；已滿時等到有空位或 reader 停止。回傳 `true` 表示接收端已關閉。

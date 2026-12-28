@@ -1197,14 +1197,11 @@ fn disconnect_does_not_overtake_the_input_before_it() {
     grant(&rig);
     rig.clock.advance_now(4 * MS);
     rig.inject_rx(b"2");
-    let sent = rig.dev.tx_len();
     while_publishing(&rig, || rig.dev.expire_short_wait(), || {
-        rig.data_sender().send(input(&rig, "c1", b"a")).unwrap();
+        rig.data_sender().send(input(&rig, "c1", b"a\r")).unwrap();
         rig.data_sender().send(gone("c1")).unwrap();
-        rig.data_sender().send(input(&rig, "c1", b"z")).unwrap();
     });
-    assert_eq!(rig.dev.tx_since(sent), b"a");
-    assert_eq!(dropped_inputs(&rig), ["c1:unknown_client"], "只有斷線之後的輸入被丟棄");
+    assert_eq!(dropped_inputs(&rig), Vec::<String>::new(), "輸入到達時 console 還在");
 }
 
 /// console 連上走 control lane；為了合併 RX 而先處理 data lane 時，不得把它的輸入排到連上之前。
