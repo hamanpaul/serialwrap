@@ -590,6 +590,50 @@ fn stop_never_reports_success_while_another_share_is_running() {
     assert!(Ended::source_of(&ended.base(), "b"));
     drop(held);
 }
+/// 有人持有鎖時，狀態只說證明得了的事；放開之後，記錄就是全部的事實。
+#[test]
+fn status_never_guesses_who_is_holding_the_share() {
+    let idle = json!({"ok":true,"active":false,"log_pending":false});
+    let pending = json!({"ok":true,"active":false,"log_pending":true,"com":"COM5"});
+    // 記錄裡的 COM、隔離 daemon 是否啟動過（留有 WAL）、控制通道是否還有人；持有期間說得準的結果、放開之後的結果。
+    let cases = [
+        ("還沒寫下記錄", None, false, false, None, &idle),
+        ("還沒選定 COM", Some(""), false, false, None, &idle),
+        ("剛寫下記錄，通道還沒建立", Some("COM5"), false, false, None, &pending),
+        ("通道還在，但沒有回答", Some("COM5"), true, true, None, &pending),
+        ("分享已經不在，由別的命令持有鎖", Some("COM5"), true, false, Some(&pending), &pending),
+    ];
+    std::thread::scope(|scope| {
+        for (case, com, daemon, channel, held, free) in cases {
+            scope.spawn(move || {
+                let ended = Ended::new();
+                let own = ended.base().join("a".repeat(32));
+                match com {
+                    None => fs::remove_file(ended.base().join("journal.json")).unwrap(),
+                    Some(com) => fs::write(ended.base().join("journal.json"), json!({"generation":"a".repeat(32),"com":com}).to_string()).unwrap(),
+                }
+                if !daemon {
+                    fs::remove_dir_all(own.join("daemon/wal")).unwrap();
+                }
+                let control = channel.then(|| sw_pal::share_host::ControlListener::bind(&own, &"a".repeat(32)).unwrap());
+                let lock = sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap();
+                let ask = || {
+                    let done = ended.command(0, "status").output().unwrap();
+                    (done.status.code(), serde_json::from_slice::<Value>(&done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap())
+                };
+                let (code, answer, log) = ask();
+                match held {
+                    Some(sure) => assert_eq!((code, &answer), (Some(0), sure), "{case}"),
+                    None => assert_eq!((code, &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{case}：{answer}"),
+                }
+                assert!(log.contains("另一個命令"), "{case}：{log}");
+                drop((lock, control));
+                let (code, answer, _) = ask();
+                assert_eq!((code, &answer), (Some(0), free), "{case}，放開之後");
+            });
+        }
+    });
+}
 /// 記錄讀不懂時不能說沒有分享，也不能動它的紀錄；不論當時有沒有人持有鎖。
 #[test]
 fn an_unreadable_record_is_never_reported_as_no_share() {
@@ -1258,15 +1302,56 @@ fn a_board_plugged_in_just_before_the_port_is_checked_is_shared() {
 mod terminal {
     use super::*;
     use sw_pal::{console_pty::{ConsoleTransportFactory, NativeConsoleFactory, PtyPair}, ConsoleKind};
-    /// 不指定 COM 啟動分享，等到清單列出為止。
-    fn menu(site: &Site) -> (PtyPair, Share) {
+    /// 在終端執行一個命令，等到它問 `question` 為止。
+    fn asking(site: &Site, args: &[&str], question: &str) -> (PtyPair, Share) {
         let pair = NativeConsoleFactory::new(ConsoleKind::Pty).create_pty().unwrap();
         let keyboard = fs::OpenOptions::new().read(true).write(true).open(&pair.slave_path).unwrap();
-        let mut command = site.command(&["--json", "--discard-log"]);
+        let mut command = site.command(args);
         command.stdin(keyboard);
         let share = site.start(command);
-        eventually("列出可分享的 COM", || share.log.lock().unwrap().contains("輸入編號"));
+        eventually(question, || share.log.lock().unwrap().contains(question));
         (pair, share)
+    }
+    /// 不指定 COM 啟動分享，等到清單列出為止。
+    fn menu(site: &Site) -> (PtyPair, Share) {
+        asking(site, &["--json", "--discard-log"], "輸入編號")
+    }
+    /// 分享已被強制結束，另一個視窗的停止命令正在問 RX 去留並持有鎖：這不是正在啟動的分享。
+    /// 其他命令看得出它待處置，也不能搶先處置；那個視窗決定「稍後再說」之後，後來的停止命令才接手。
+    #[test]
+    fn a_stop_that_is_asking_about_the_log_is_not_a_share_starting() {
+        // 被強制結束的分享可能留下控制通道的檔案，也可能沒有。
+        for channel_file in [true, false] {
+            let site = Site::new();
+            let mut share = site.share(&["COM5", "--json"]);
+            assert_eq!(share.invitation()["ok"], true);
+            share.child.kill().unwrap();
+            share.child.wait().unwrap();
+            site.everything_ended();
+            let journal: Value = serde_json::from_slice(&fs::read(site.at("work/journal.json")).unwrap()).unwrap();
+            let own = site.at("work").join(journal["generation"].as_str().unwrap());
+            if !channel_file {
+                fs::remove_file(own.join("control.sock")).unwrap();
+            }
+            let (mut pair, first) = asking(&site, &["stop"], "要保留這次的 RX 紀錄嗎");
+
+            let (code, out, log) = site.run(&["status"]);
+            let status: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!((code, &status), (0, &json!({"ok":true,"active":false,"log_pending":true,"com":"COM5"})));
+            assert!(log.contains("另一個命令"), "{log}");
+            let (code, out, _) = site.run(&["COM8", "--json"]);
+            assert!(code == 1 && out.contains("SHARE_CLEANUP_PENDING") && out.contains("另一個命令"), "{out}");
+            assert_eq!(site.daemons().len(), 1, "還沒處置完，不得再開一個 COM");
+            assert!(own.join("daemon/wal/raw.wal.ndjson").exists());
+
+            let second = site.share(&["stop", "--discard-log"]);
+            pair.master.try_write(b"\n").unwrap();
+            let (code, out, log) = first.finish();
+            assert!(code == Some(1) && out.contains("SHARE_CLEANUP_PENDING"), "{out} {log}");
+            let (code, out, log) = second.finish();
+            assert_eq!((code, serde_json::from_str::<Value>(&out).unwrap()), (Some(0), json!({"ok":true,"com":"COM5"})), "{log}");
+            nothing_left_but_the_lock(&site);
+        }
     }
     /// 清單列得出來的每一列，記下的都是列出時看到的那一塊；剛插上的板子也一樣。
     #[test]
@@ -1310,6 +1395,9 @@ mod terminal {
     }
     fn nothing_left(site: &Site) {
         assert!(site.daemons().is_empty() && site.public().is_none());
+        nothing_left_but_the_lock(site);
+    }
+    fn nothing_left_but_the_lock(site: &Site) {
         let left: Vec<_> = files(&site.at("work")).into_iter().filter(|p| p.file_name().unwrap() != "lock").collect();
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(site.json(&["status"]), json!({"ok":true,"active":false,"log_pending":false}));

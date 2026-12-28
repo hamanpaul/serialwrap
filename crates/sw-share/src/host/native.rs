@@ -1264,14 +1264,16 @@ mod tests {
     /// 查看狀態或另一個停止命令只會短暫持有鎖；放開之後沒有記錄，就是確定沒有分享。
     #[test]
     fn a_stop_waits_out_a_brief_holder_before_deciding() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = Home::open(&temp.path().join("work")).unwrap();
-        let brief = lock(&home, Duration::ZERO).unwrap().unwrap();
-        // 確實遇到有人持有鎖之後，持有者才放開。
-        CONTENDED.set(Some(Box::new(move || drop(brief))));
-        let answer = stop(&site(&home), &LogChoice::Ask);
-        assert!(CONTENDED.take().is_none(), "停止命令沒有遇到有人持有鎖");
-        assert_eq!(answer.map_err(|f| f.message), Ok(json!({"ok":true})));
+        for (command, sure) in [("stop", json!({"ok":true})), ("status", json!({"ok":true,"active":false,"log_pending":false}))] {
+            let temp = tempfile::tempdir().unwrap();
+            let home = Home::open(&temp.path().join("work")).unwrap();
+            let brief = lock(&home, Duration::ZERO).unwrap().unwrap();
+            // 確實遇到有人持有鎖之後，持有者才放開。
+            CONTENDED.set(Some(Box::new(move || drop(brief))));
+            let answer = if command == "stop" { stop(&site(&home), &LogChoice::Ask) } else { status(&site(&home)) };
+            assert!(CONTENDED.take().is_none(), "{command} 沒有遇到有人持有鎖");
+            assert_eq!(answer.map_err(|f| f.message), Ok(sure), "{command}");
+        }
     }
     #[test]
     fn public_host_accepts_only_this_quick_tunnel() {
