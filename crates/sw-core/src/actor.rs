@@ -982,7 +982,8 @@ pub fn spawn_actor(
 /// - 還沒進 lane 的 RX（保留中，或 lane 已滿而在等空位）直接先分派。這種 RX 只在先前的 RX 都已處理時才會有
 ///   （`HoldState::permits`），RX 之間不會顛倒。
 /// - 合併 RX 已在 lane 時，照 lane 的順序逐筆分派到它為止。`carried` 若是已取出的 data 事件，它就是隊首。
-/// - `carried` 是 console 連上、隊首是同一個 console 的事件時，連上先分派，隊首改為留置。
+/// - `carried` 是 console 連上時，連上先分派，再處理 lane：與沒有合併 RX 時相同（control lane 先於 data lane），接連連上的
+///   console 都會先登記，才輪到它們的輸入。
 fn take_settled_rx(
     core: &SessionCore,
     mailbox: &mut Mailbox,
@@ -998,23 +999,13 @@ fn take_settled_rx(
     if !behind {
         return None;
     }
-    if matches!(carried, Some(MailboxItem::Data(_))) {
+    if matches!(
+        carried,
+        Some(MailboxItem::Data(_) | MailboxItem::Control(ControlEvent::ConsoleConnected { .. }))
+    ) {
         return carried.take();
     }
-    let next = mailbox.try_take_data()?;
-    let own_input = match (&*carried, &next) {
-        (
-            Some(MailboxItem::Control(ControlEvent::ConsoleConnected { client_id: opened, .. })),
-            MailboxItem::Data(
-                DataEvent::ConsoleInputBytes { client_id, .. } | DataEvent::ConsoleDisconnected { client_id, .. },
-            ),
-        ) => client_id == opened,
-        _ => false,
-    };
-    if own_input {
-        return carried.replace(next);
-    }
-    Some(next)
+    mailbox.try_take_data()
 }
 
 #[allow(clippy::too_many_arguments)]
