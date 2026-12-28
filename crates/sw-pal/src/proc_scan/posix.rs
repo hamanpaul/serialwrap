@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::dir_names::DirNames;
 #[cfg(unix)]
 use crate::proc_holders::posix::{same_tty, HolderFs, RealHolderFs, TtyStat};
 use crate::proc_scan::{
@@ -88,35 +89,36 @@ pub fn held_tty_paths_with(
 ) -> Option<std::collections::HashSet<String>> {
     let self_pid = std::process::id().to_string();
     let mut held = std::collections::HashSet::new();
-    for entry in fs::read_dir(proc_root).ok()?.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
+    // 列舉中途失敗時，以已列出的行程為準。
+    let _ = DirNames::open(proc_root).ok()?.for_each(&mut |pid| {
+        let name = pid.to_string_lossy();
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) || name == self_pid {
-            continue;
+            return;
         }
-        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
-            continue;
+        let fd_dir = proc_root.join(pid).join("fd");
+        let Ok(fds) = DirNames::open(&fd_dir) else {
+            return;
         };
-        for fd in fds.flatten() {
-            let fd_path = fd.path();
+        let _ = fds.for_each(&mut |fd| {
+            let fd_path = fd_dir.join(fd);
             let Ok(target) = readlink(&fd_path) else {
-                continue;
+                return;
             };
             let target = target.to_string_lossy().into_owned();
             if !target.starts_with("/dev/") {
-                continue;
+                return;
             }
             let Ok(fd_id) = stat(&fd_path) else {
-                continue;
+                return;
             };
             let Ok(target_id) = stat(Path::new(&target)) else {
-                continue;
+                return;
             };
             if crate::tty_identity::same_tty(&fd_id, &target_id) {
                 held.insert(target);
             }
-        }
-    }
+        });
+    });
     Some(held)
 }
 

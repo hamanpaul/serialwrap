@@ -64,9 +64,8 @@ pub struct RealHolderFs;
 impl HolderFs for RealHolderFs {
     fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {
         let mut names = Vec::new();
-        for entry in fs::read_dir(path)? {
-            names.push(entry?.file_name().to_string_lossy().into_owned());
-        }
+        crate::dir_names::DirNames::open(path)?
+            .for_each(&mut |name| names.push(name.to_string_lossy().into_owned()))?;
         Ok(names)
     }
 

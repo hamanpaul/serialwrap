@@ -17,6 +17,7 @@ pub mod device_source;
 pub mod device_watcher;
 mod daemon_allocator;
 pub mod diag;
+mod dir_names;
 #[cfg(feature = "test-fakes")]
 pub mod fakes;
 pub mod fs_ops;
