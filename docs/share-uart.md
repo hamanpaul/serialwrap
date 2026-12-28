@@ -80,13 +80,13 @@ PS> serialwrap share stop --discard-log
 | 有人持有鎖，但沒有記錄、還沒開過 COM，或分享的通道沒有回答 | 最多等數秒，仍不確定就回 `SHARE_CLEANUP_PENDING`，說明有另一個命令正在處理 | 有記錄時同上；沒有記錄時見「認不出是哪一場」 | `status_never_guesses_who_is_holding_the_share` |
 | 位置無法確認（權限不足、被別的檔案占住），或記錄讀不懂 | `SHARE_CLEANUP_PENDING`，指出是哪個位置或檔案 | 同左，不停止也不刪除 | `a_place_that_cannot_be_checked_is_never_reported_as_no_share`、`an_unreadable_record_is_never_reported_as_no_share` |
 | 認不出是哪一場：有人持有鎖，但還沒寫下記錄或剛換場 | 見上兩列 | 最多等兩秒；不停止也不處置，回 `SHARE_CLEANUP_PENDING`，再執行一次即可 | `src/host/native.rs` 的 `a_stop_during_start_up_never_*`、`a_stop_that_first_read_a_broken_record_never_adopts_a_later_one` |
-| 只有另一個查詢短暫持有鎖 | 等它放開後照實回答 | 同左 | `src/host/native.rs` 的 `a_stop_waits_out_a_brief_holder_before_deciding` |
+| 另一個命令只短暫持有鎖，不論有沒有記錄 | 放開後依當下的記錄回答，不說還有別的命令在處理 | 等它放開後照實回答 | `status_answers_from_the_record_once_a_brief_holder_lets_go`；沒有記錄時是 `src/host/native.rs` 的 `a_stop_waits_out_a_brief_holder_before_deciding` |
 | 等待期間換成另一場，而且仍有人持有鎖 | 不適用 | 不停止也不處置，回 `SHARE_CLEANUP_PENDING` | `stop_never_reports_success_while_another_share_is_running` |
 | 取得鎖時已是下一場分享（沒有在執行） | 不適用 | 保留下一場並說明 | `stop_that_gets_the_lock_late_never_touches_the_next_share` |
 
 另一個命令持有鎖時，`serialwrap share` 不開啟任何 COM，回 `SHARE_CLEANUP_PENDING`：分享執行中的測試是 `secret_never_in_argv_env_logs_state_or_diagnostics_and_stop_leaves_nothing`，另一個停止命令正在詢問的是 `a_stop_that_is_asking_about_the_log_is_not_a_share_starting`。
 
-「分享已結束」的證據是：隔離 daemon 啟動過（留有 WAL），而控制通道已沒有人；控制通道先於 daemon 建立，分享結束前一直有人。
+「分享已結束」的證據是：隔離 daemon 啟動過（留有 WAL），而控制通道已沒有人；控制通道先於 daemon 建立，分享結束前一直有人。查詢控制通道可能等上數秒，所以查完之後會再確認一次鎖，仍有人持有才說另一個命令正在處理。
 
 ### 拒絕原因
 
