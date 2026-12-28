@@ -84,7 +84,9 @@ PS> serialwrap share stop --discard-log
 | 等待期間換成另一場，而且仍有人持有鎖 | 不適用 | 不停止也不處置，回 `SHARE_CLEANUP_PENDING` | `stop_never_reports_success_while_another_share_is_running` |
 | 取得鎖時已是下一場分享（沒有在執行） | 不適用 | 保留下一場並說明 | `stop_that_gets_the_lock_late_never_touches_the_next_share` |
 
-另一個命令持有鎖時，`serialwrap share` 不開啟任何 COM，回 `SHARE_CLEANUP_PENDING`。「分享已結束」的證據是：隔離 daemon 啟動過（留有 WAL），而控制通道已沒有人；控制通道先於 daemon 建立，分享結束前一直有人。
+另一個命令持有鎖時，`serialwrap share` 不開啟任何 COM，回 `SHARE_CLEANUP_PENDING`：分享執行中的測試是 `secret_never_in_argv_env_logs_state_or_diagnostics_and_stop_leaves_nothing`，另一個停止命令正在詢問的是 `a_stop_that_is_asking_about_the_log_is_not_a_share_starting`。
+
+「分享已結束」的證據是：隔離 daemon 啟動過（留有 WAL），而控制通道已沒有人；控制通道先於 daemon 建立，分享結束前一直有人。
 
 ### 拒絕原因
 
