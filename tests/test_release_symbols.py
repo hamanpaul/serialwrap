@@ -525,7 +525,11 @@ def test_windows_tag_and_backfill_job_packages_verifies_and_uploads_symbols(tmp_
     job = "publish-windows-bundle"
     mkbundle = _job_step(job, "mkbundle")["run"]
     # 符號輸出與驗證的參數由 backfill-run 決定：workflow 傳入 -debug 路徑並執行 verify-symbols 命令。
-    assert '--symbols-out "$out-debug"' in mkbundle and '--symbols-zip-path "dist\\$name-debug.zip"' in mkbundle
+    assert '--symbols-out "$out-debug"' in mkbundle and '--symbols-zip-path "$zipDir\\$name-debug.zip"' in mkbundle
+    # 建包器拒絕把 zip 寫進原始碼樹；tag 路徑的 SOURCE_DIR 是 repo 根目錄，build 不得直接輸出到 dist\\。
+    build_line = next(line for line in mkbundle.splitlines() if "backfill-run --kind build" in line)
+    assert "dist\\" not in build_line and "$zipDir = Join-Path $env:RUNNER_TEMP" in mkbundle
+    assert mkbundle.index("--kind build") < mkbundle.index("Copy-Item -Path (Join-Path $zipDir '*.zip')") < mkbundle.index("--kind imports")
     assert "backfill-run --kind verify-symbols" in mkbundle
     out = "/tmp/b/serialwrap-0.5.3-windows-x86_64"
     src = tmp_path / "src"
