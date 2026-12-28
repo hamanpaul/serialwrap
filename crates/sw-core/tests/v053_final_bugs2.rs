@@ -1183,13 +1183,70 @@ fn j5_shell_error_quoting_the_command_is_still_reported() {
     assert!(wrong.is_empty(), "{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// 目前目錄的名稱含有錯誤關鍵字：prompt 裡的不是診斷，後面的回顯照樣認得；診斷寫在 prompt 後面、同一行時仍是錯誤。
+#[test]
+fn j5_prompt_naming_an_error_is_not_a_shell_error() {
+    const OWN: &str = "sh: syntax error: unexpected \"then\"\r\n";
+    let rows: [(&str, fn(&str) -> String, &str); 7] = [
+        ("完整回顯", |cmd| format!("{cmd}\r\n"), "TRANSFER_TIMEOUT"),
+        ("折行", |cmd| folded(cmd, 80, "\r\n") + "\r\n", "TRANSFER_TIMEOUT"),
+        ("被截短", |cmd| format!("{}\r\n", &cmd[..150]), "TRANSFER_TIMEOUT"),
+        ("回顯之後有錯誤", |cmd| format!("{cmd}\r\n{OWN}"), "TRANSFER_PROBE_FAILED"),
+        ("回顯之後的錯誤引用命令", |cmd| format!("{cmd}\r\nsh: syntax error: {cmd}\r\n"), "TRANSFER_PROBE_FAILED"),
+        ("同一行是引用命令開頭的錯誤", |cmd| format!("sh: syntax error near '{}'\r\n", &cmd[..32]), "TRANSFER_PROBE_FAILED"),
+        ("同一行是引用整筆命令的錯誤", |cmd| format!("sh: syntax error: {cmd}\r\n"), "TRANSFER_PROBE_FAILED"),
+    ];
+    let mut wrong = Vec::new();
+    for stage in [Stage::PushProbe, Stage::PullProbe] {
+        // 最後兩種：出貨 passthrough profile 的樣式，以及只比對 prompt 開頭的樣式。
+        for prompt in [BRCM, TAIL, OPEN, ".*", r"(?m)^root@t:"] {
+            for shown in ["root@t:/tmp/permission denied# ", "log\r\nroot@t:/tmp/syntax error# "] {
+                for (what, rest, expect) in rows {
+                    let run = stage.run(prompt, move |cmd, _| at_once(&[&format!("{shown}{}", rest(cmd))]));
+                    if run.outcome != Err(expect.into()) || run.sh.now_ns != ns(TIMEOUT) {
+                        wrong.push(format!("{stage:?} {prompt} {shown:?} {what}：{:?}，應為 {expect}", run.outcome));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// 測試用的互動 shell。`--noediting`：沒有終端時 readline 會把輸入的命令再印一次。
+#[cfg(unix)]
+const SHELLS: [&[&str]; 2] = [&["sh", "-i"], &["bash", "--norc", "--noediting", "-i"]];
+
+/// 在 `dir` 以互動 shell 執行 `script`，回它的輸出；`stderr`：連同 prompt、錯誤訊息與 `set -x` 的追蹤，照印出的順序。
+#[cfg(unix)]
+fn interactive(shell: &[&str], dir: &std::path::Path, script: &str, stderr: bool) -> String {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    // setsid：從終端執行測試時，互動 shell 不得接管那個終端。HOME：沒有設定時 bash 會自己查出使用者的家目錄，結束時把這些
+    // 命令寫進 `~/.bash_history` 並截短它。
+    let mut child = Command::new("setsid")
+        .args(["sh", "-c", if stderr { "exec \"$@\" 2>&1" } else { "exec \"$@\" 2>/dev/null" }, "sh"])
+        .args(shell)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("PS1", "# ")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|error| panic!("{shell:?}：{error}"));
+    // shell 提早退出時寫入會失敗，由呼叫端的檢查指出是哪一筆命令。
+    let _ = child.stdin.take().expect("stdin").write_all(script.as_bytes());
+    String::from_utf8(child.wait_with_output().expect("shell 結束").stdout).expect("UTF-8")
+}
+
 /// 真的互動 shell 開了 `set -e`：命令失敗時照樣印出失敗標記，shell 不退出，下一行照常執行。checksum 命令另外核對讀到的
 /// digest：檔案在時就是它的內容，與路徑、md5sum 印出的分隔與檔名都無關；不存在、是目錄，或沒有 md5sum 時讀不到。
 #[cfg(all(test, unix))]
 #[test]
 fn j5_failed_command_does_not_end_an_errexit_shell() {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
     use sw_core::file_transfer::result_mark::{Mark, ResultMarks, PULL_MARKS};
     use sw_core::file_transfer::rx_match::checksum_in;
 
@@ -1237,28 +1294,12 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
     let digest = templates::md5_hex(b"ABCABC");
     let formats = ["", "  -", " *-", "  "].map(|name| format!("md5sum() {{ printf '%s\\n' '{digest}{name}'; }}"));
     steps.extend(formats.iter().map(|setup| (setup.as_str(), md5("moved"), true)));
-    for shell in [vec!["sh", "-i"], vec!["bash", "--norc", "-i"]] {
-        // setsid：從終端執行測試時，互動 shell 不得接管那個終端。HOME：沒有設定時 bash 會自己查出使用者的家目錄，結束時
-        // 把這些命令寫進 `~/.bash_history` 並截短它。
-        let mut child = Command::new("setsid")
-            .args(&shell)
-            .current_dir(dir.path())
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", dir.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap_or_else(|error| panic!("{shell:?}：{error}"));
+    for shell in SHELLS {
         let mut script = String::from("set -e\n");
         for (at, (setup, (cmd, _), _)) in steps.iter().enumerate() {
             script.push_str(&format!("{setup}\n{cmd}\nprintf '%s\\n' ALIVE-{at}\n"));
         }
-        // shell 提早退出時寫入會失敗，由下面的檢查指出是哪一筆命令。
-        let _ = child.stdin.take().expect("stdin").write_all(script.as_bytes());
-        let output = child.wait_with_output().expect("shell 結束").stdout;
-        let output = String::from_utf8(output).expect("UTF-8");
+        let output = interactive(shell, dir.path(), &script, false);
         let mut rest = output.as_str();
         for (at, (_, (cmd, marks), ok)) in steps.iter().enumerate() {
             let Some((own, after)) = rest.split_once(&format!("ALIVE-{at}\n")) else {
@@ -1271,6 +1312,108 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
             }
             rest = after;
         }
+    }
+}
+
+/// 操作者的 shell 可能已有的狀態（選項、唯讀變數、`IFS`）與 md5sum 可能的輸出格式，都不影響 checksum：真的 shell 印出的
+/// 內容交給正式入口 `pull_file`，而且結果標記一到就要讀得到（後面的輸出晚 2 秒才來）；shell 也要能繼續執行下一行。
+#[cfg(unix)]
+#[test]
+fn j5_checksum_does_not_depend_on_the_state_of_the_shell() {
+    let dir = tempfile::tempdir().expect("暫存目錄");
+    std::fs::write(dir.path().join("a b"), DATA).unwrap();
+    let remote = dir.path().join("a b").to_str().expect("UTF-8").to_string();
+    let prints = |text: &str| format!("md5sum() {{ printf '{}'; }}", text.replace("{d}", &templates::md5_hex(DATA)));
+    let setups = [
+        "",
+        "set -e",
+        "set -ex",
+        "set -eu",
+        "set -ev",
+        "set -e; readonly s=keep",
+        "set -e; readonly IFS",
+        "IFS=:",
+        "IFS=_",
+        "IFS=",
+        "IFS=0123456789abcdef",
+        &prints("{d}  -\\n"),
+        &prints("{d} *-\\n"),
+        &prints("{d}\\t-\\n"),
+        &prints("{d}\\n"),
+        &prints("{d}"),
+        &prints("  {d}  -\\n"),
+        &prints("md5sum 1.0\\n{d}  -\\n"),
+    ];
+    let mut wrong = Vec::new();
+    for shell in SHELLS {
+        for setup in setups {
+            let output = Arc::new(std::sync::Mutex::new(String::new()));
+            let (seen, script, dir) = (Arc::clone(&output), setup.to_string(), dir.path().to_path_buf());
+            let (reply, _) = transfer_named(true, &remote, "-md5", move |cmd, _| {
+                let out = interactive(shell, &dir, &format!("{script}\n{cmd}\necho ALIVE\n"), true);
+                let mark = out.find(templates::MD5_SENTINEL).map_or(out.len(), |at| at + templates::MD5_SENTINEL.len());
+                let cut = out[mark..].find('\n').map_or(out.len(), |at| mark + at + 1);
+                seen.lock().unwrap().push_str(&out);
+                RxScript {
+                    segments: vec![
+                        (Duration::ZERO, format!("{cmd}\r\n{}", &out[..cut])),
+                        (Duration::from_secs(2), out[cut..].to_string()),
+                    ],
+                    after_first_hit: None,
+                }
+            });
+            let output = output.lock().unwrap();
+            let alive = output.lines().any(|line| line.trim_start_matches("# ") == "ALIVE");
+            if !is_ok(&reply) || !alive {
+                wrong.push(format!("{shell:?} {setup:?}：{reply:?}，下一行照常執行：{alive}\n{output}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// 凍結的 Python golden 中每一種 md5sum 輸出，由真的 shell 上的 checksum 命令處理：Python 讀得到的要讀到同一個，讀不到的
+/// 一樣讀不到。開頭的 `\\` 除外：那是檔名的跳脫，這筆命令讓 md5sum 讀 stdin，不會有。
+#[cfg(unix)]
+#[test]
+fn j5_board_reads_the_golden_md5sum_output() {
+    use sw_core::file_transfer::rx_match::{checksum_in, runtime_sentinel_seen, strip_command_echo};
+
+    const ID: &str = "ft-0123abcd";
+    let golden = include_str!("../../../contracts/golden/file_transfer.ndjson");
+    let dir = tempfile::tempdir().expect("暫存目錄");
+    let mut expect = std::collections::BTreeMap::new();
+    for line in golden.lines() {
+        let Ok(PyValue::Dict(row)) = sw_proto::pyjson::loads(line) else { panic!("{line}") };
+        if row.get("fn").and_then(PyValue::as_str) != Some("remote_md5_from_output") {
+            continue;
+        }
+        let Some(PyValue::List(args)) = row.get("args") else { panic!("{line}") };
+        let [raw, cmd] = [0, 1].map(|at| args[at].as_str().expect("字串"));
+        let output = strip_command_echo(raw, Some(cmd)).split(templates::MD5_SENTINEL).next().unwrap();
+        if runtime_sentinel_seen(raw, templates::MD5_SENTINEL, Some(cmd)) && !output.starts_with('\\') {
+            expect.insert(output.to_string(), row.get("out").and_then(PyValue::as_str).map(str::to_string));
+        }
+    }
+    assert!(expect.len() >= 30 && expect.values().flatten().count() >= 20, "golden 只有 {} 種", expect.len());
+    let mut script = String::new();
+    for (at, output) in expect.keys().enumerate() {
+        std::fs::write(dir.path().join(at.to_string()), output).unwrap();
+        let cmd = templates::checksum_command("/dev/null", ID);
+        script.push_str(&format!("md5sum() {{ cat {at}; }}\n{cmd}\necho ALIVE-{at}\n"));
+    }
+    for shell in SHELLS {
+        let output = interactive(shell, dir.path(), &script, false);
+        let mut rest = output.as_str();
+        let mut wrong = Vec::new();
+        for (at, (printed, digest)) in expect.iter().enumerate() {
+            let (own, after) = rest.split_once(&format!("ALIVE-{at}\n")).expect("下一行照常執行");
+            if checksum_in(own, ID) != *digest {
+                wrong.push(format!("{printed:?}：應為 {digest:?}：{own}"));
+            }
+            rest = after;
+        }
+        assert!(wrong.is_empty(), "{shell:?}：{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
     }
 }
 
