@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use crate::traits::*;
-use crate::device_source::windows_usb::{read_usb_identities_noting, UsbExclusion, UsbIdentity};
+use crate::device_source::windows_usb::{read_usb_identities_noting, Unread, UsbExclusion, UsbIdentity};
 
 /// daemon stderr 的占用提示；分享 supervisor 據此告訴使用者正在等候。
 pub const WAITING_LINE: &str = "分享 COM 尚無法獨占，持有者未知；正在等候";
@@ -130,11 +130,11 @@ impl ShareDevice {
         }
         // 來源與登錄並非同一次列舉；任一邊曾見過板子，後續任一邊的空快照都必須撤銷。
         if pinned.is_some() && (!present || matches!(source, Some(None))) { return Err(denied(refused::CHANGED)); }
-        let mut unread = false;
+        let mut unread = Unread::of(&self.com);
         let ids = read_usb_identities_noting(&*self.registry, &mut unread);
         let id = ids.get(&self.com);
-        // 認不出身分，或規則要比對的欄位缺了：讀取有失敗時不能當成真的沒有。無關的裝置讀不到則不影響。
-        let unread = unread && id.is_none_or(|id| self.usb.iter().any(|r| r.undecided(id)));
+        // 認不出身分，或規則要比對的欄位缺了：是讀取失敗造成的就不能當成真的沒有。
+        let unread = id.map_or(unread.identity, |id| self.usb.iter().any(|r| r.undecided(id, &unread)));
         let ruled = if self.excluded.contains(&self.com) || id.is_some_and(|id| self.usb.iter().any(|r| r.matches(id))) { refused::RULE }
             else if bluetooth || self.bluetooth()? { refused::BLUETOOTH }
             else if !self.usb.is_empty() && unread { refused::REGISTRY }
