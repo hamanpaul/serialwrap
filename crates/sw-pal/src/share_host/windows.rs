@@ -74,15 +74,10 @@ pub fn wait<'a>(wake: &Wake, sockets: impl Iterator<Item = &'a Interest<'a>>, li
     }
     Ok(fds[1..].iter().any(|fd| fd.revents != 0))
 }
-fn dir_name() -> io::Result<String> {
-    Ok(format!("serialwrap-share-{}", acl::current_user_sid_text().map_err(plain)?))
-}
 pub fn base_dir() -> io::Result<PathBuf> {
+    let sid = acl::current_user_sid_text().map_err(plain)?;
     // `bootstrap.ps1` 的 `Get-WorkRoot` 由同一份登錄資料（ProfileList）算出，兩者必須相同。
-    Ok(acl::profile_dir().map_err(plain)?.join(r"AppData\Local").join(dir_name()?))
-}
-pub fn old_base_dir() -> io::Result<PathBuf> {
-    Ok(std::env::temp_dir().join(dir_name()?))
+    Ok(acl::profile_dir().map_err(plain)?.join(r"AppData\Local").join(format!("serialwrap-share-{sid}")))
 }
 pub fn owner_dir(path: &Path) -> io::Result<()> {
     acl::owner_dir(path).map_err(plain)

@@ -58,7 +58,7 @@ with open(os.environ["SW_FAKE_RECORD"], "a", encoding="utf-8") as f:
 journal = root / "journal.json"
 mode = os.environ.get("SW_FAKE_MODE", "")
 if sys.argv[1:3] == ["share", "stop"]:
-    pathlib.Path(os.environ.get("SW_FAKE_SETTLES", journal)).unlink(missing_ok=True)
+    journal.unlink(missing_ok=True)
 elif mode == "pending":
     journal.write_text("{}")
 elif mode == "running":
@@ -84,7 +84,6 @@ sys.exit(int(os.environ.get("SW_FAKE_EXIT", "0")))
 PLATFORM_POSIX = r'''
 function Assert-Platform { }
 function Get-WorkRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), 'serialwrap-share-test') }
-function Get-OldRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), 'old', 'serialwrap-share-test') }
 function Assert-PrivateDirectory([string]$Path) {
     $item = New-Object IO.DirectoryInfo $Path
     if (-not $item.Exists -or $null -ne $item.LinkTarget) { throw "$Path 不是目前使用者專屬的真實目錄" }
@@ -291,12 +290,12 @@ def test_formal_script_cannot_be_redirected_and_changes_no_system_setting() -> N
 @pytest.mark.core_portable
 @pytest.mark.memory_only
 def test_the_place_of_the_share_does_not_depend_on_the_environment() -> None:
-    """兩個視窗的 TEMP 不同時也要看到同一場分享；暫存目錄只用來找舊版留下的分享。"""
+    """兩個視窗的 TEMP 不同時也要看到同一場分享。"""
     place = _function("Get-WorkRoot")
     assert "ProfileList" in place and "$Me" in place
     for changeable in ("GetTempPath", "$env:", "GetFolderPath", "GetEnvironmentVariable", "ExpandEnvironmentVariables"):
         assert changeable.lower() not in place.lower(), changeable
-    assert "GetTempPath" in _function("Get-OldRoot")
+    assert "GetTempPath" not in _formal().decode("utf-8-sig")
 
 
 @pytest.mark.core_portable
@@ -499,26 +498,8 @@ def test_stop_without_a_share_downloads_nothing(scene: Scene) -> None:
 
 @pytest.mark.posix_only
 @pytest.mark.process_rpc
-def test_a_share_left_in_the_old_place_is_stopped_and_its_programs_removed(scene: Scene) -> None:
-    """舊版的工作目錄在暫存目錄：那裡還有分享記錄時，`-Stop` 不得說沒有分享。"""
-    old = scene.temp / "old" / "serialwrap-share-test"
-    stale = old / f"bundle-{'a' * 32}"
-    stale.mkdir(parents=True)
-    (stale / "serialwrap.exe").write_bytes(b"old")
-    (old / "journal.json").write_text("{}", encoding="utf-8")
-    result = scene.run("-Stop", "--discard-log", SW_FAKE_SETTLES=str(old / "journal.json"))
-    assert result.returncode == 0, _text(result)
-    assert [call["argv"] for call in scene.calls()] == [["share", "stop", "--discard-log"]], _text(result)
-    assert not stale.exists() and scene.work().name == "serialwrap-share-test"
-    result = scene.run("-Stop")
-    assert "沒有進行中" in _text(result) and len(scene.calls()) == 1
-
-
-@pytest.mark.posix_only
-@pytest.mark.process_rpc
-@pytest.mark.parametrize("which", ["serialwrap-share-test", "old/serialwrap-share-test"])
-def test_a_place_that_cannot_be_checked_is_never_reported_as_no_share(scene: Scene, which: str) -> None:
-    place = scene.temp / which
+def test_a_place_that_cannot_be_checked_is_never_reported_as_no_share(scene: Scene) -> None:
+    place = scene.temp / "serialwrap-share-test"
     place.mkdir(parents=True)
     (place / "journal.json").write_text("{}", encoding="utf-8")
     place.chmod(0)
@@ -696,8 +677,7 @@ def native(request: pytest.FixtureRequest, tmp_path: Path, mirror: Mirror) -> Sc
     subprocess.run([str(compiler), "/nologo", f"/out:{program}", str(source)], check=True, capture_output=True, timeout=120)
     # 正式的工作目錄每位使用者只有一個，可能正有真的分享；只把位置換到本測試的暫存目錄，其餘平台區段照舊。
     place = "function Get-WorkRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), \"serialwrap-share-$Me\") }\n"
-    old = "function Get-OldRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), 'old', \"serialwrap-share-$Me\") }\n"
-    platform = _region().replace(_function("Get-WorkRoot"), place).replace(_function("Get-OldRoot"), old)
+    platform = _region().replace(_function("Get-WorkRoot"), place)
     return Scene(tmp_path, mirror, program.read_bytes(), shell, platform=platform)
 
 

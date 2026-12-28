@@ -100,10 +100,8 @@ fn killed(child: &Mutex<Child>) -> bool {
 
 /// 本機元件與既有設定的位置。
 struct Site {
-    /// 本使用者固定的分享工作目錄；新的分享只放這裡。
+    /// 本使用者固定的分享工作目錄。
     base: PathBuf,
-    /// 舊版的工作目錄，隨視窗的 `TEMP` 而變；只看有沒有那時留下的分享。
-    old: Option<PathBuf>,
     bin: PathBuf,
     config: Option<PathBuf>,
     registry: Arc<dyn RegistryView + Sync>,
@@ -118,12 +116,11 @@ impl Site {
             return Self::fake(Path::new(&path)).ok_or_else(|| Failure::new(UNSUPPORTED, "測試位置無法讀取"));
         }
         let base = share_host::base_dir().map_err(|_| Failure::new(UNSUPPORTED, "share 只能在 Windows 執行"))?;
-        let old = share_host::old_base_dir().ok();
         let bin = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
             .ok_or_else(|| Failure::new(UNSUPPORTED, "找不到安裝目錄"))?;
         let platform = sw_pal::native_client();
         let config = user_config(&platform)?;
-        Ok(Self { base, old, bin, config: Some(config), registry: platform.registry, digest: PROVIDER_SHA256.into(), fake: None })
+        Ok(Self { base, bin, config: Some(config), registry: platform.registry, digest: PROVIDER_SHA256.into(), fake: None })
     }
     #[cfg(feature = "test-fakes")]
     fn fake(path: &Path) -> Option<Self> {
@@ -131,31 +128,18 @@ impl Site {
         let at = |key: &str| site[key].as_str().map(PathBuf::from);
         super::record::DIE_AFTER.store(site["die_after"].as_u64().unwrap_or(0) as u32, Ordering::SeqCst);
         Some(Self {
-            base: at("base")?, old: at("old"), bin: at("bin")?, config: at("config"), registry: Arc::new(TestPorts(at("ports")?)),
+            base: at("base")?, bin: at("bin")?, config: at("config"), registry: Arc::new(TestPorts(at("ports")?)),
             digest: site["digest"].as_str()?.into(), fake: Some(at("public")?),
         })
     }
-    /// 已經存在的工作目錄。只有確定不存在才略過；看不到或不是只屬於目前使用者時失敗，不得當成沒有分享。
-    /// 兩個位置可能是同一個目錄的不同名稱（`..`、短檔名、連結），依檔案系統識別只列一次，否則會把自己的鎖當成另一場。
-    fn homes(&self) -> Result<Vec<Home>, Failure> {
-        let (mut homes, mut known) = (Vec::new(), Vec::new());
-        for base in std::iter::once(&self.base).chain(&self.old) {
-            let unsure = |e: io::Error| Failure::new(CLEANUP_PENDING, format!(
-                "無法確認 {} 是否還有分享（{}）；沒有停止或刪除任何東西，請確認可以讀取這個位置後再執行一次", base.display(), e.kind()));
-            match fs::symlink_metadata(base) {
-                Ok(_) => {
-                    let home = Home::open(base)?;
-                    let id = share_host::identity(base).map_err(unsure)?;
-                    if !known.contains(&id) {
-                        known.push(id);
-                        homes.push(home);
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(unsure(e)),
-            }
+    /// 已經存在的工作目錄；`None` 只表示確定不存在。看不到或不是只屬於目前使用者時失敗，不得當成沒有分享。
+    fn home(&self) -> Result<Option<Home>, Failure> {
+        match fs::symlink_metadata(&self.base) {
+            Ok(_) => Home::open(&self.base).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Failure::new(CLEANUP_PENDING, format!(
+                "無法確認 {} 是否還有分享（{}）；沒有停止或刪除任何東西，請確認可以讀取這個位置後再執行一次", self.base.display(), e.kind()))),
         }
-        Ok(homes)
     }
     fn program(&self, name: &str) -> PathBuf {
         self.bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
@@ -864,20 +848,14 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         }
     }
     let home = Home::open(&site.base)?;
-    let homes = site.homes()?;
     if let LogChoice::Keep(path) = &options.log {
-        if let Some(inside) = homes.iter().find(|home| home.holds(path).unwrap_or(true)) {
-            return Err(Failure::new("INVALID_ARGS", format!("--keep-log 的目的檔必須在分享的工作目錄 {} 之外", inside.path().display())));
+        if home.holds(path).unwrap_or(true) {
+            return Err(Failure::new("INVALID_ARGS", format!("--keep-log 的目的檔必須在分享的工作目錄 {} 之外", site.base.display())));
         }
     }
     let Some(_lock) = lock(&home, Duration::from_secs(2))? else {
         return Err(Failure::new(CLEANUP_PENDING, "已有一場分享正在執行，未開啟任何 COM；請先執行 serialwrap share stop"));
     };
-    for old in homes.iter().filter(|other| other.path() != home.path()) {
-        if target(old).map_err(|f| Failure::new(f.code, format!("未開啟任何 COM。{}", f.message)))?.is_some() {
-            return Err(Failure::new(CLEANUP_PENDING, format!("{} 還有舊版留下的分享，未開啟任何 COM；請先執行 serialwrap share stop", old.path().display())));
-        }
-    }
     // 前一場沒有留下 RX 時直接清掉；有內容就必須先由使用者決定。
     home.finish(&LogChoice::Ask).map_err(|f| Failure::new(f.code, format!("前一場分享尚未處置，未開啟任何 COM。{}", f.message)))?;
     share_host::bind_lifetime().map_err(|_| Failure::new(DAEMON_DOWN, "無法綁定子程序壽命，未開啟任何 COM"))?;
@@ -993,36 +971,10 @@ fn target(home: &Home) -> Result<Option<String>, Failure> {
     Err(Failure::new(CLEANUP_PENDING, format!(
         "{} 有一場分享正在啟動，或剛剛換了一場，無法確認是不是要停止的那一場；沒有停止它，也沒有處置 RX 紀錄。請再執行一次 serialwrap share stop", home.path().display())))
 }
-/// 一個命令只處置一場分享；另一個位置還有時回錯誤，不說全部停止。
+/// 停止並處置命令開始時看到的那一場；之後才開始的分享不動。成功返回時持有過鎖，所以當下沒有分享在執行。
 fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
-    let mut homes = site.homes()?;
-    // 有人持有鎖的先處理：使用者要停的是仍在線的那一場，`choice` 也是給它的，不能先拿去處置另一處留下的紀錄。
-    homes.sort_by_cached_key(|home| !matches!(lock(home, Duration::ZERO), Ok(None)));
-    let mut done: Option<Value> = None;
-    for home in &homes {
-        let found = target(home);
-        if let Some(done) = &done {
-            let rest = match found {
-                Ok(None) => continue,
-                Ok(Some(_)) => format!("{} 還有另一場，請再執行一次 serialwrap share stop", home.path().display()),
-                Err(failure) => failure.message,
-            };
-            let kept = done["log"].as_str().map_or(String::new(), |path| format!("，RX 紀錄存放於 {path}"));
-            return Err(Failure::new(CLEANUP_PENDING, format!("已停止一場分享{kept}；{rest}")));
-        }
-        let Some(target) = found? else { continue };
-        if let LogChoice::Keep(path) = choice {
-            // 匯出時會核對它自己的工作目錄；這裡補上另一個，那裡的內容之後也會被清理。
-            if let Some(other) = homes.iter().find(|other| other.path() != home.path() && other.holds(path).is_ok_and(|inside| inside)) {
-                return Err(Failure::new(CLEANUP_PENDING, format!("RX 紀錄不能放在分享的工作目錄 {} 內；沒有停止或刪除任何東西，請換一個位置再執行一次", other.path().display())));
-            }
-        }
-        done = Some(settle(home, target, choice)?);
-    }
-    Ok(done.unwrap_or_else(|| json!({"ok":true})))
-}
-/// 停止並處置 `target` 那一場；之後才開始的分享不動。成功返回時持有過鎖，所以這個位置當下沒有分享在執行。
-fn settle(home: &Home, target: String, choice: &LogChoice) -> Result<Value, Failure> {
+    let Some(home) = &site.home()? else { return Ok(json!({"ok":true})) };
+    let Some(target) = target(home)? else { return Ok(json!({"ok":true})) };
     let end = Instant::now() + Duration::from_secs(60);
     let mut asked = false;
     let _lock = loop {
@@ -1063,46 +1015,16 @@ fn settle(home: &Home, target: String, choice: &LogChoice) -> Result<Value, Fail
     }
     done.map_err(|f| if f.message.contains(HOW) { Failure::new(f.code, format!("分享已停止，但{}", f.message)) } else { f })
 }
-/// 一個位置現在的狀態；`None` 表示沒有分享，也沒有待處置的紀錄。
-fn look(home: &Home) -> Result<Option<Value>, Failure> {
-    let journal = home.journal()?;
-    if lock(home, Duration::ZERO)?.is_some() {
-        // 沒選定 COM 就中斷的那一場沒有紀錄要處置，下一次分享或停止時會自動清掉。
-        return Ok(journal.filter(|j| !j.com.is_empty()).map(|j| json!({"ok":true,"active":false,"log_pending":true,"com":j.com})));
-    }
-    let answer = journal.as_ref().and_then(|j| ask_running(home, j, json!({"op":"status"})));
-    Ok(Some(answer.unwrap_or_else(|| json!({"ok":true,"active":true,"phase":"starting","com":journal.map(|j| j.com).filter(|com| !com.is_empty())}))))
-}
-/// 看完每一處才回答：仍在執行的優先回報，另一處的情況另外說明；兩處都確定沒有在執行，才說沒有。
 fn status(site: &Site) -> Result<Value, Failure> {
-    let (mut found, mut unsure) = (Vec::new(), None);
-    for home in site.homes()? {
-        match look(&home) {
-            Ok(Some(state)) => found.push((home, state)),
-            Ok(None) => {}
-            Err(failure) => unsure = Some(failure),
-        }
+    let idle = json!({"ok":true,"active":false,"log_pending":false});
+    let Some(home) = site.home()? else { return Ok(idle) };
+    let journal = home.journal()?;
+    if lock(&home, Duration::ZERO)?.is_some() {
+        // 沒選定 COM 就中斷的那一場沒有紀錄要處置，下一次分享或停止時會自動清掉。
+        return Ok(journal.filter(|j| !j.com.is_empty()).map_or(idle, |j| json!({"ok":true,"active":false,"log_pending":true,"com":j.com})));
     }
-    found.sort_by_key(|(_, state)| state["active"] != true);
-    let mut found = found.into_iter();
-    let first = found.next().map(|(_, state)| state);
-    if let Some(failure) = unsure {
-        if first.as_ref().is_none_or(|state| state["active"] != true) {
-            return Err(failure);
-        }
-        say(&failure.message);
-    }
-    let mut answer = first.unwrap_or_else(|| json!({"ok":true,"active":false,"log_pending":false}));
-    for (home, other) in found {
-        let com = other["com"].as_str().unwrap_or("尚未選定的 COM");
-        if other["active"] == true {
-            say(&format!("{} 另有一場分享（{com}）正在執行。", home.path().display()));
-        } else {
-            answer["log_pending"] = json!(true);
-            say(&format!("{} 另有 {com} 的 RX 紀錄待處置。", home.path().display()));
-        }
-    }
-    Ok(answer)
+    let answer = journal.as_ref().and_then(|j| ask_running(&home, j, json!({"op":"status"})));
+    Ok(answer.unwrap_or_else(|| json!({"ok":true,"active":true,"phase":"starting","com":journal.map(|j| j.com).filter(|com| !com.is_empty())})))
 }
 
 #[cfg(test)]
@@ -1272,7 +1194,7 @@ mod tests {
     /// 只有工作目錄是真的；停止與查詢都不用其他元件。
     fn site(home: &Home) -> Site {
         let ports = Arc::new(Ftdi(Mutex::new(("A17X4K2P", "0000"))));
-        Site { base: home.path().into(), old: None, bin: home.path().into(), config: None, registry: ports, digest: String::new(), fake: None }
+        Site { base: home.path().into(), bin: home.path().into(), config: None, registry: ports, digest: String::new(), fake: None }
     }
     /// 停止命令第一次看時還讀不到持有者的記錄（`first` 是當時的內容），等鎖的期間記錄才出現。
     /// `changed`：中間換了持有者。`exits`：寫下記錄後就結束；否則持續執行，收到停止要求才結束。

@@ -226,9 +226,8 @@ impl Ended {
     fn stop_output(&self, die: u32, args: &[&str]) -> std::process::Output {
         self.command(die, "stop").args(args).output().unwrap()
     }
-    /// 固定位置是 `base()`，舊版的位置是 `old`（多數測試沒有這個目錄）。
     fn command(&self, die: u32, action: &str) -> Command {
-        let site = json!({"base":self.base(),"old":self.at("old"),"bin":self.at("bin"),"config":self.at("config.yaml"),"ports":self.at("ports.json"),
+        let site = json!({"base":self.base(),"bin":self.at("bin"),"config":self.at("config.yaml"),"ports":self.at("ports.json"),
             "digest":"","public":self.at("public"),"die_after":die});
         fs::write(self.at("site.json"), site.to_string()).unwrap();
         let mut command = Command::new(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")));
@@ -591,126 +590,23 @@ fn stop_never_reports_success_while_another_share_is_running() {
     assert!(Ended::source_of(&ended.base(), "b"));
     drop(held);
 }
-/// 一處有待處置的紀錄、另一處仍在分享：狀態要說出仍在線的那一場，停止也先停它；
-/// 否則使用者照狀態丟棄紀錄，丟掉的會是另一處的那一份。
+/// 記錄讀不懂時不能說沒有分享，也不能動它的紀錄；不論當時有沒有人持有鎖。
 #[test]
-fn a_running_share_comes_before_a_leftover_in_the_other_place() {
-    for (running, leftover) in [("old", "base"), ("base", "old")] {
-        let place = format!("仍在執行的在 {running}，待處置的在 {leftover}");
-        let site = Site::new();
-        let mut share = site.share(&["COM5", "--json"]);
-        assert_eq!(share.invitation()["ok"], true);
-        let left = site.at("left");
-        Ended::record(&left, "b");
-        let journal = json!({"generation":"b".repeat(32),"com":"COM8","exported":null});
-        fs::write(left.join("journal.json"), journal.to_string()).unwrap();
-        site.set(running, json!(site.at("work")));
-        site.set(leftover, json!(left));
-
-        let (code, out, log) = site.run(&["status"]);
-        let status: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!((code, &status["active"], &status["com"], &status["phase"]), (0, &json!(true), &json!("COM5"), &json!("sharing")), "{place}：{status}");
-        assert_eq!(status["log_pending"], true, "{place}：另一處待處置也要說：{status}");
-        assert!(log.contains("COM8") && log.contains(left.to_str().unwrap()), "{place}：{log}");
-
-        let (code, out, _) = site.run(&["stop", "--discard-log"]);
-        assert!(Ended::source_of(&left, "b"), "{place}：先丟棄了另一處的紀錄：{out}");
-        let answer: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!((code, &answer["error_code"]), (1, &json!("SHARE_CLEANUP_PENDING")), "{place}：{answer}");
-        assert!(answer["message"].as_str().unwrap().contains(left.to_str().unwrap()), "{place}：{answer}");
-        assert_eq!(share.finish().0, Some(0), "{place}");
-        site.everything_ended();
-        let status = site.json(&["status"]);
-        assert_eq!((&status["active"], &status["log_pending"], &status["com"]), (&json!(false), &json!(true), &json!("COM8")), "{place}：{status}");
-        assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
-        assert_eq!(site.json(&["status"]), json!({"ok":true,"active":false,"log_pending":false}));
-    }
-}
-/// 另一處的記錄讀不懂：仍在線的那一場照樣要說、要停得掉，而且已經保留的紀錄在哪裡不能因為另一處失敗就不說。
-#[test]
-fn an_unreadable_record_in_one_place_does_not_hide_the_share_in_the_other() {
-    for (running, broken) in [("old", "base"), ("base", "old")] {
-        let site = Site::new();
-        let mut share = site.share(&["COM5", "--json"]);
-        assert_eq!(share.invitation()["ok"], true);
-        let bad = site.at("bad");
-        fs::write(Home::open(&bad).unwrap().path().join("journal.json"), "{").unwrap();
-        site.set(running, json!(site.at("work")));
-        site.set(broken, json!(bad));
-        let (code, out, log) = site.run(&["status"]);
-        let status: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!((code, &status["active"], &status["com"]), (0, &json!(true), &json!("COM5")), "{running}：{status}");
-        assert!(log.contains(bad.to_str().unwrap()), "{running}：{log}");
-        let kept = site.at("rx.log");
-        let (code, out, _) = site.run(&["stop", "--keep-log", kept.to_str().unwrap()]);
-        assert_eq!((code, fs::read(&kept).unwrap_or_default()), (1, b"boot log\n".to_vec()), "{running}：{out}");
-        let answer: Value = serde_json::from_str(&out).unwrap();
-        for path in [&kept, &bad] {
-            assert!(answer["message"].as_str().unwrap().contains(path.to_str().unwrap()), "{running}：{answer}");
+fn an_unreadable_record_is_never_reported_as_no_share() {
+    for held in [false, true] {
+        let ended = Ended::new();
+        fs::write(ended.base().join("journal.json"), "{").unwrap();
+        let _lock = held.then(|| sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap());
+        for args in [&["status"][..], &["stop"], &["stop", "--discard-log"]] {
+            let done = ended.command(0, args[0]).args(&args[1..]).output().unwrap();
+            let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
+            assert_eq!((done.status.code(), &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{args:?}：{answer}");
+            assert!(answer["message"].as_str().unwrap().contains(ended.base().join("journal.json").to_str().unwrap()), "{args:?}：{answer}");
+            assert!(ended.source(), "{args:?}：{answer}");
         }
-        assert_eq!(share.finish().0, Some(0));
-        site.everything_ended();
-        let (code, out, _) = site.run(&["status"]);
-        assert!(code == 1 && out.contains("SHARE_CLEANUP_PENDING"), "讀不懂就不能說沒有分享：{out}");
     }
 }
-/// 舊位置與固定位置可能是同一個目錄的兩個名稱；不得把自己的鎖當成另一場分享。
-#[test]
-fn two_names_of_the_same_place_are_one_place() {
-    let site = Site::new();
-    fs::create_dir(site.at("another")).unwrap();
-    site.set("old", json!(site.at("another").join("..").join("work")));
-    let mut share = site.share(&["COM5", "--json"]);
-    let answer = share.invitation();
-    assert_eq!((&answer["ok"], &answer["com"]), (&json!(true), &json!("COM5")), "{answer}");
-    let status = site.json(&["status"]);
-    assert_eq!((&status["active"], &status["log_pending"]), (&json!(true), &Value::Null), "{status}");
-    assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
-    assert_eq!(share.finish().0, Some(0));
-}
-/// 舊版把工作目錄放在暫存目錄；換成固定位置後，仍要看得到、停得掉當時留下的分享，也不能同時再開一場。
-#[test]
-fn a_share_in_the_old_place_is_reported_refuses_another_one_and_can_be_stopped() {
-    let site = Site::new();
-    let mut share = site.share(&["COM5", "--json"]);
-    assert_eq!(share.invitation()["ok"], true);
-    // 另一個視窗：固定位置是 fixed，剛才那一場留在舊位置。
-    site.set("base", json!(site.at("fixed")));
-    site.set("old", json!(site.at("work")));
-    let status = site.json(&["status"]);
-    assert_eq!((&status["active"], &status["com"]), (&json!(true), &json!("COM5")), "{status}");
-    let (code, out, _) = site.run(&["COM8", "--json"]);
-    assert_eq!((code, out.contains("SHARE_CLEANUP_PENDING")), (1, true), "{out}");
-    assert_eq!(site.daemons().len(), 1, "仍有分享時不得再開一個 COM");
-    let kept = site.at("rx.log");
-    let done = site.json(&["stop", "--keep-log", kept.to_str().unwrap()]);
-    assert_eq!(done["log"], kept.to_str().unwrap(), "{done}");
-    assert_eq!(fs::read(&kept).unwrap(), b"boot log\n");
-    assert_eq!(share.finish().0, Some(0));
-    site.everything_ended();
-    assert_eq!(site.json(&["status"])["active"], false);
-    let mut again = site.share(&["COM5", "--json", "--discard-log"]);
-    assert_eq!(again.invitation()["ok"], true);
-    assert!(site.at("fixed/journal.json").exists() && !site.at("work/journal.json").exists(), "新的分享只用固定位置");
-    assert_eq!(site.json(&["stop"])["ok"], true);
-    assert_eq!(again.finish().0, Some(0));
-}
-/// 兩個位置都有分享時一次只處置一場，另一場要說出來；不得回報全部停止。
-#[test]
-fn shares_in_both_places_are_settled_one_command_at_a_time() {
-    let ended = Ended::new();
-    Ended::record(&ended.at("old"), "b");
-    let (a, b) = (ended.at("a.log"), ended.at("b.log"));
-    let (code, answer) = ended.stop(0, &["--keep-log", a.to_str().unwrap()]);
-    assert_eq!((code, &answer["error_code"]), (1, &json!("SHARE_CLEANUP_PENDING")), "{answer}");
-    assert!(answer["message"].as_str().unwrap().contains(ended.at("old").to_str().unwrap()), "{answer}");
-    assert!(ended.saved("a.log") && ended.clean() && Ended::source_of(&ended.at("old"), "b"));
-    let (code, answer) = ended.stop(0, &["--keep-log", b.to_str().unwrap()]);
-    assert_eq!((code, &answer["log"]), (0, &json!(b)), "{answer}");
-    assert!(ended.saved("b.log") && !ended.at("old/journal.json").exists());
-    assert_eq!(ended.stop(0, &[]).0, 0);
-}
-/// 連有沒有分享都看不到時，不得說已停止或沒有分享，也不得動另一處的紀錄。
+/// 連有沒有分享都看不到時，不得說已停止或沒有分享，也不得動裡面的紀錄。
 #[cfg(all(test, unix))]
 #[test]
 fn a_place_that_cannot_be_checked_is_never_reported_as_no_share() {
@@ -727,30 +623,27 @@ fn a_place_that_cannot_be_checked_is_never_reported_as_no_share() {
             fs::write(&shut, "").unwrap();
             ended.base()
         };
-        for (name, other) in [("base", "old"), ("old", "base")] {
-            for (action, args) in [("status", &[][..]), ("stop", &["--discard-log"]), ("stop", &[])] {
-                let mut command = ended.command(0, action);
-                let mut site: Value = serde_json::from_slice(&fs::read(ended.at("site.json")).unwrap()).unwrap();
-                site[name] = json!(shut.join("work"));
-                site[other] = json!(if no_permission { ended.at("none") } else { ended.base() });
-                fs::write(ended.at("site.json"), site.to_string()).unwrap();
-                if no_permission {
-                    mode("000");
-                }
-                let seen = fs::symlink_metadata(shut.join("work")).is_ok();
-                let done = command.args(args).output().unwrap();
-                if no_permission {
-                    mode("700");
-                }
-                if seen {
-                    assert!(no_permission, "這個障礙對任何使用者都要成立");
-                    return;
-                }
-                let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
-                assert_eq!((done.status.code(), &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{name} {action} {args:?}：{answer}");
-                assert!(answer["message"].as_str().unwrap().contains(shut.to_str().unwrap()), "要指出是哪個位置：{answer}");
-                assert!(Ended::source_of(&kept, "a"), "{name} {action} {args:?}：{answer}");
+        for (action, args) in [("status", &[][..]), ("stop", &["--discard-log"]), ("stop", &[])] {
+            let mut command = ended.command(0, action);
+            let mut site: Value = serde_json::from_slice(&fs::read(ended.at("site.json")).unwrap()).unwrap();
+            site["base"] = json!(shut.join("work"));
+            fs::write(ended.at("site.json"), site.to_string()).unwrap();
+            if no_permission {
+                mode("000");
             }
+            let seen = fs::symlink_metadata(shut.join("work")).is_ok();
+            let done = command.args(args).output().unwrap();
+            if no_permission {
+                mode("700");
+            }
+            if seen {
+                assert!(no_permission, "這個障礙對任何使用者都要成立");
+                return;
+            }
+            let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
+            assert_eq!((done.status.code(), &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{action} {args:?}：{answer}");
+            assert!(answer["message"].as_str().unwrap().contains(shut.to_str().unwrap()), "要指出是哪個位置：{answer}");
+            assert!(Ended::source_of(&kept, "a"), "{action} {args:?}：{answer}");
         }
     }
 }

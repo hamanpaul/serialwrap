@@ -29,10 +29,6 @@ mod listed;
 pub fn base_dir() -> io::Result<PathBuf> {
     native::base_dir()
 }
-/// 舊版的工作目錄位置，隨這個行程的 `TEMP` 而變；只用來找出並停止那時留下的分享，不建立。
-pub fn old_base_dir() -> io::Result<PathBuf> {
-    native::old_base_dir()
-}
 /// 建立或驗證只有目前使用者可用的目錄；拒絕連結與其他擁有者預先建立的目錄。
 pub fn owner_dir(path: &Path) -> io::Result<()> {
     native::owner_dir(path)
