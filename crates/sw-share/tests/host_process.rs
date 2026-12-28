@@ -655,6 +655,23 @@ fn a_busy_com_names_its_proven_holder_and_is_taken_over_after_release() {
     assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(0), 1), "{log}");
     site.everything_ended();
 }
+/// 真的行程與真的輸出 pipe：daemon 說完占用就結束，supervisor 來不及看到它還活著的樣子。
+#[test]
+fn a_daemon_that_exits_right_after_reporting_a_busy_com_still_gets_its_holder_named() {
+    let site = Site::new();
+    fs::write(site.at("bin/busy-exit"), "").unwrap();
+    fs::write(site.at("bin/holders"), "[{\"pid\":4242,\"name\":\"ttermpro.exe\"}]\n").unwrap();
+    let mut share = site.share(&["COM5", "--profile", "op3-template", "--json", "--discard-log"]);
+    let answer = share.invitation();
+    assert_eq!(answer["error_code"], "SHARE_DAEMON_DOWN", "{answer}");
+    assert!(answer.to_string().contains("請先關閉占用的程式再重新分享"), "{answer}");
+    let (exit, _, log) = share.finish();
+    assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(1), 1), "{log}");
+    assert!(log.contains("COM5 尚無法獨占，持有者是 ttermpro.exe（pid 4242）。"), "{log}");
+    assert_eq!((site.daemons().len(), site.lookups().len()), (1, 1));
+    assert!(site.public().is_none(), "沒有取得 COM，不得建立公開入口");
+    site.everything_ended();
+}
 /// 查詢程式壞掉或不在時，分享照常等候；看不懂的回答不得變成某個程式的名稱。
 #[test]
 fn an_unusable_holder_answer_is_reported_as_unknown() {

@@ -3,6 +3,7 @@
 //! 同目錄 `plan.json` 給 COM；假公開位址由隧道寫入 `public`；同目錄出現 `hold`、`daemon-exit`、`no-tunnel` 時改變行為。
 //! `cut` 存在期間切斷並拒絕所有公開連線，移除後恢復；`tunnel-exit` 讓隧道行程結束。
 //! `holders` 的內容原樣當作占用者查詢的回答，沒有這個檔案時回空清單；`holders-stuck` 讓查詢永遠沒有回答。
+//! `busy-exit` 讓 daemon 回報 endpoint 後說一次 COM 被占用就立即結束。
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -74,6 +75,10 @@ fn daemon(stage: &Stage, args: &[String]) {
     let mut pipe = sw_pal::share_pipe::SharePipe::inherited(value(args, "--share-report-pipe").parse().unwrap()).unwrap();
     pipe.report(&format!("tcp://{endpoint}"), &value(args, "--share-generation")).unwrap();
     record_rx(&root, &com);
+    if stage.flag("busy-exit") {
+        eprintln!("{}", sw_pal::share_device::WAITING_LINE);
+        std::process::exit(3);
+    }
     let console_endpoint = console.local_addr().unwrap().to_string();
     thread::spawn(move || {
         while let Ok((mut socket, _)) = console.accept() {

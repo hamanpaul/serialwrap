@@ -75,6 +75,25 @@ pub fn sweep<T: Send + 'static>(count: usize, limits: &Limits, ask: impl Fn(usiz
     }
     found
 }
+/// 行程以哪個帳戶登入；取自它自己的權杖。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    /// 使用者 SID 的文字形式。
+    pub user: String,
+    /// 是否以 Windows 服務的方式登入；服務也可能設定成使用者自己的帳戶。
+    pub service: bool,
+}
+/// 作業系統對一個 handle 的說法，全部取自同一個已開啟的行程；問不到就是 `None`。
+pub trait Evidence {
+    fn object(&self) -> Option<String>;
+    fn account(&self) -> Option<Account>;
+    fn program(&self) -> Option<String>;
+}
+/// 持有 `device` 的程式名稱；`me` 是執行分享的帳戶。
+pub fn proven(device: &str, _me: &Account, of: &impl Evidence) -> Option<String> {
+    of.object().filter(|object| same_device(device, object))?;
+    of.program()
+}
 /// `object` 是否就是 `device` 這個裝置物件；兩者都是物件管理員給的完整名稱。
 pub fn same_device(device: &str, object: &str) -> bool {
     device.starts_with(r"\Device\") && device.eq_ignore_ascii_case(object)
@@ -196,6 +215,42 @@ mod tests {
         let begun = Instant::now();
         assert!(sweep(0, &limits(), Some).is_empty());
         assert!(begun.elapsed() < Duration::from_secs(5));
+    }
+    struct Told(Option<&'static str>, Option<Account>, Option<&'static str>);
+    impl Evidence for Told {
+        fn object(&self) -> Option<String> {
+            self.0.map(str::to_string)
+        }
+        fn account(&self) -> Option<Account> {
+            self.1.clone()
+        }
+        fn program(&self) -> Option<String> {
+            self.2.map(str::to_string)
+        }
+    }
+    fn account(user: &str, service: bool) -> Account {
+        Account { user: user.into(), service }
+    }
+    /// 情況表〈占用者名稱〉：開得了對方、裝置也相符，仍要是執行分享的帳戶才指名。
+    #[test]
+    fn only_a_program_of_the_sharing_account_is_named() {
+        const PORT: Option<&str> = Some(r"\Device\VCP1");
+        const TERM: Option<&str> = Some("ttermpro.exe");
+        let me = account("S-1-5-21-7-1001", false);
+        let named = |object, account, program| proven(r"\Device\VCP1", &me, &Told(object, account, program));
+        assert_eq!(named(PORT, Some(me.clone()), TERM).as_deref(), TERM, "對照：同一個帳戶的程式要指名");
+        for (why, object, account, program) in [
+            ("別的使用者", PORT, Some(account("S-1-5-21-7-1002", false)), TERM),
+            ("SID 只差結尾", PORT, Some(account("S-1-5-21-7-10010", false)), TERM),
+            ("系統帳戶的服務", PORT, Some(account("S-1-5-18", false)), TERM),
+            ("以同一個帳戶執行的服務", PORT, Some(account("S-1-5-21-7-1001", true)), TERM),
+            ("讀不到對方的帳戶", PORT, None, TERM),
+            ("別的裝置", Some(r"\Device\VCP2"), Some(me.clone()), TERM),
+            ("問不到物件名稱", None, Some(me.clone()), TERM),
+            ("問不到程式名稱", PORT, Some(me.clone()), None),
+        ] {
+            assert_eq!(named(object, account, program), None, "{why}：維持持有者未知");
+        }
     }
     #[test]
     fn only_the_very_same_device_object_counts_as_the_port() {

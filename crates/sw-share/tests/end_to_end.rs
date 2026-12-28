@@ -246,6 +246,27 @@ fn other_ports_get_no_open_attempt_through_retry_hotplug_and_hostile_methods() {
     assert_eq!(bench.five.ran("sum 4 4"), 0);
 }
 
+/// 認不出 USB 身分的埠被占用時，真的 daemon 第二次嘗試前就撤銷並結束；仍要先說出是誰占用，再回報原因。
+#[test]
+fn an_unidentified_busy_port_names_its_holder_before_the_share_ends() {
+    let bench = Bench::new();
+    bench.plug(&[("COM5", "", &bench.five), ("COM6", "OTHER-B02", &bench.six)]);
+    fs::write(bench.site.at("bin/holders"), "[{\"pid\":4242,\"name\":\"ttermpro.exe\"}]\n").unwrap();
+    let config = sw_pal::traits::SerialConfig::from_uart_profile(115200, 8, "N", 1, "none", false);
+    let _holder = sw_pal::native().serial.open_exclusive(&sw_pal::traits::DevicePath(bench.five.port.clone()), &config)
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let mut share = bench.site.share(&PROFILE);
+    let answer = share.invitation();
+    assert_eq!(answer["error_code"], "SHARE_DAEMON_DOWN", "{answer}");
+    let (exit, _, log) = share.finish();
+    assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(1), 1), "{log}");
+    assert!(log.contains("COM5 尚無法獨占，持有者是 ttermpro.exe（pid 4242）。"), "{log}");
+    assert_eq!(bench.site.lookups().len(), 1);
+    assert_eq!(bench.opens().len(), 1, "無法證明仍是同一塊板，不得再開");
+    bench.only_com5_was_opened();
+    bench.site.everything_ended();
+}
+
 /// Z2 第二項與 A7：沒有授權、碼已用過、逾期、停止後的連線與舊 stream，daemon 一筆請求都沒收到。
 #[test]
 fn rejected_connections_are_never_dispatched_to_the_daemon() {

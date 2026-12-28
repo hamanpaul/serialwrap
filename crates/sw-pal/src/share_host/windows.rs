@@ -1,6 +1,6 @@
 //! Windows 正式實作：限使用者 DACL、kill-on-close Job Object、named pipe 控制通道。
 use super::{
-    holders::{self, Limits},
+    holders::{self, Account, Evidence, Limits},
     listed, Ending, PortHolder, ProcessMark,
 };
 use crate::fs_ops::windows as acl;
@@ -27,7 +27,7 @@ use windows_sys::Win32::{
         ERROR_PIPE_CONNECTED, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
         WAIT_OBJECT_0,
     },
-    Security::SECURITY_ATTRIBUTES,
+    Security::{IsWellKnownSid, TokenGroups, WinServiceSid, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_GROUPS},
     Storage::FileSystem::{
         GetFileInformationByHandle, QueryDosDeviceW, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
         FILE_READ_ATTRIBUTES, FILE_SHARE_READ, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
@@ -230,8 +230,35 @@ fn object_name(object: HANDLE) -> Option<String> {
     };
     String::from_utf16(wide).ok()
 }
-/// 這個 handle 現在確實指向 `device` 時，回傳持有它的程式。名稱與 handle 取自同一個行程物件，pid 換人也不會張冠李戴。
-fn holder(device: &str, pid: u32, handle: u64) -> Option<PortHolder> {
+/// 行程的帳戶；`process` 須含 `PROCESS_QUERY_LIMITED_INFORMATION`。
+fn account(process: HANDLE) -> Option<Account> {
+    let user = acl::user_sid_text(process).ok()?;
+    let groups = acl::process_token(process, TokenGroups).ok()?;
+    // SAFETY: 成功時 groups 開頭是 TOKEN_GROUPS，Groups 起連續 GroupCount 筆；各 SID 都在同一個仍存活的緩衝內。
+    let service = unsafe {
+        let list = groups.as_ptr().cast::<TOKEN_GROUPS>();
+        let rows = ptr::addr_of!((*list).Groups).cast::<SID_AND_ATTRIBUTES>();
+        std::slice::from_raw_parts(rows, (*list).GroupCount as usize).iter().any(|g| IsWellKnownSid(g.Sid, WinServiceSid) != 0)
+    };
+    Some(Account { user, service })
+}
+/// 開啟的行程，以及從它複製出來的一個 handle；帳戶、名稱與 handle 取自同一個行程物件，pid 換人也不會張冠李戴。
+struct Held {
+    process: File,
+    copy: File,
+}
+impl Evidence for Held {
+    fn object(&self) -> Option<String> {
+        object_name(self.copy.as_raw_handle())
+    }
+    fn account(&self) -> Option<Account> {
+        account(self.process.as_raw_handle())
+    }
+    fn program(&self) -> Option<String> {
+        Some(Path::new(&image(self.process.as_raw_handle())?).file_name()?.to_str()?.into())
+    }
+}
+fn holder(device: &str, me: &Account, pid: u32, handle: u64) -> Option<PortHolder> {
     let process = open_process(pid, PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION).ok()??;
     let mut copy: HANDLE = ptr::null_mut();
     // SAFETY: 不要求任何權限也不繼承的複本；來源行程由 process 持有，輸出欄位可寫。
@@ -240,18 +267,21 @@ fn holder(device: &str, pid: u32, handle: u64) -> Option<PortHolder> {
     }
     // SAFETY: 剛取得的複本由此唯一持有；只借用它的關閉行為。
     let copy = unsafe { File::from_raw_handle(copy) };
-    let same = object_name(copy.as_raw_handle()).is_some_and(|name| holders::same_device(device, &name));
-    drop(copy);
-    let image = image(process.as_raw_handle()).filter(|_| same)?;
-    Some(PortHolder { pid, name: Path::new(&image).file_name()?.to_str()?.into() })
+    let name = holders::proven(device, me, &Held { process, copy })?;
+    Some(PortHolder { pid, name })
 }
 pub fn port_holders(com: &str, ours: &[u32]) -> io::Result<Vec<PortHolder>> {
+    // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
+    let me = account(unsafe { GetCurrentProcess() }).ok_or(io::ErrorKind::InvalidData)?;
+    holders_for(me, com, ours)
+}
+fn holders_for(me: Account, com: &str, ours: &[u32]) -> io::Result<Vec<PortHolder>> {
     let unreadable = || io::Error::from(io::ErrorKind::InvalidData);
     let device = device_of(com)?;
     let own = File::open(std::env::current_exe()?)?;
     let list = system_list(HANDLE_LIST).ok_or_else(unreadable)?;
     let asked = holders::candidates(&list, (std::process::id(), raw(&own)), ours).ok_or_else(unreadable)?;
-    let mut found = holders::sweep(asked.len(), &LIMITS, move |i| holder(&device, asked[i].0, asked[i].1));
+    let mut found = holders::sweep(asked.len(), &LIMITS, move |i| holder(&device, &me, asked[i].0, asked[i].1));
     found.sort_by_key(|h| h.pid);
     found.dedup_by_key(|h| h.pid);
     Ok(found)
@@ -509,6 +539,15 @@ mod tests {
         assert!(found.iter().all(|h| h.pid != std::process::id()), "{found:?}");
         assert!(pids(&[held.id()]).iter().all(|h| h.pid != held.id()), "本次分享自己的行程不算占用者");
         assert!(port_holders("COM250", &[]).unwrap_or_default().is_empty(), "沒有這個 COM");
+        // 同一個開得了、裝置與名稱都相符的子行程，只因帳戶或登入方式與執行分享的不同就不得列出。
+        // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
+        let me = account(unsafe { GetCurrentProcess() }).unwrap();
+        assert_eq!(me.user, acl::current_user_sid_text().unwrap());
+        assert_eq!(account(held.as_raw_handle()).as_ref(), Some(&me), "子行程沿用同一個帳戶");
+        for other in [Account { user: "S-1-5-18".into(), ..me.clone() }, Account { service: !me.service, ..me }] {
+            let found = holders_for(other.clone(), "NUL", &[]).unwrap();
+            assert!(found.iter().all(|h| h.pid != held.id()), "{other:?}：{found:?}");
+        }
         let gone = held.id();
         end(held);
         end(hidden);

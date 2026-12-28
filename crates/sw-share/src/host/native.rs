@@ -214,6 +214,8 @@ struct Notes {
     waited: bool,
     excluded: bool,
     last: String,
+    /// stderr 已讀到結尾，之後不會再有新內容。
+    ended: bool,
 }
 struct NativeDaemon {
     child: Mutex<Child>,
@@ -246,6 +248,9 @@ impl DaemonChild for NativeDaemon {
     }
     fn busy(&self) -> bool {
         std::mem::take(&mut held(&self.notes).busy)
+    }
+    fn settled(&self) -> bool {
+        held(&self.notes).ended
     }
     fn reason(&self) -> Option<Failure> {
         let notes = held(&self.notes);
@@ -310,6 +315,7 @@ impl Daemons for NativeDaemons {
             if let Some(errors) = errors {
                 each_line(errors, |line| note(&mut held(&seen), line));
             }
+            held(&seen).ended = true;
         });
         Ok(Arc::new(NativeDaemon { child: Mutex::new(child), endpoint, notes, stuck: self.stuck.clone() }))
     }

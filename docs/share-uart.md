@@ -71,19 +71,22 @@ PS> serialwrap share stop --discard-log
 
 ### 占用者情況表
 
-所選 COM 被占用時，supervisor 以私有參數 `port-holders` 重新執行同目錄的 `serialwrap-share`，由這個用完即丟的行程查詢占用者。它先取得這個 COM 的裝置物件名稱，再從系統的 handle 清單挑出「檔案類型、具有讀或寫資料權限、不屬於本次分享」的 handle，逐一以目前使用者的權限複製成不帶任何權限的複本並查詢物件名稱；只有名稱與該裝置物件完全相同，才算持有。不提權、不注入，也不影響對方。
+所選 COM 被占用時，supervisor 以私有參數 `port-holders` 重新執行同目錄的 `serialwrap-share`，由這個用完即丟的行程查詢占用者。它先取得這個 COM 的裝置物件名稱，再從系統的 handle 清單挑出「檔案類型、具有讀或寫資料權限、不屬於本次分享」的 handle，逐一以目前使用者的權限複製成不帶任何權限的複本並查詢物件名稱；只有名稱與該裝置物件完全相同，才算持有。指名前還要從同一個行程的權杖核對帳戶：使用者 SID 與登入方式（是否為 Windows 服務）都要和執行分享的相同，即使開得了別人的行程也不指名。不提權、不注入，也不影響對方。
 
 | 狀況 | 顯示與行為 | 測試 |
 |---|---|---|
 | 有行程持有這個 COM 的裝置物件 | 程式名稱與 pid，一次占用只說一次；放開後由同一個 daemon 自動接手 | `an_occupied_port_names_only_a_proven_holder_and_is_taken_over`、`a_busy_com_names_its_proven_holder_and_is_taken_over_after_release` |
 | 只有名稱相近的裝置、其他類型或沒有資料權限的 handle | 不算持有 | `only_the_very_same_device_object_counts_as_the_port`、`only_file_handles_with_data_access_from_other_processes_are_asked` |
-| 別的使用者、系統服務或權限不足；清單無法解讀 | 持有者未知 | `a_holder_is_proven_by_the_device_object_it_has_open`（原生）、`a_list_that_cannot_be_trusted_names_nobody` |
+| 裝置相符、對方也開得了，但屬於別的使用者或系統服務，或讀不到它的帳戶 | 持有者未知 | `only_a_program_of_the_sharing_account_is_named`、`a_holder_is_proven_by_the_device_object_it_has_open`（原生） |
+| 權限不足，開不了對方；清單無法解讀 | 持有者未知 | `a_holder_is_proven_by_the_device_object_it_has_open`（原生）、`a_list_that_cannot_be_trusted_names_nobody` |
 | 某些 handle 的名稱查詢永遠不返回 | 跳過它們，其餘照問；執行緒數與總時間都有上限，行程結束時全部消失 | `handles_that_never_answer_do_not_hide_the_others`、`threads_and_time_stay_bounded_when_nothing_answers` |
 | 查詢行程五秒內沒有回答 | 結束該行程，顯示持有者未知；分享流程不受影響 | `a_holder_lookup_that_never_answers_does_not_hold_up_the_share`、`a_stuck_holder_lookup_is_ended_and_never_holds_up_the_share` |
 | 查詢程式不在，或回答看不懂 | 持有者未知 | `an_unusable_holder_answer_is_reported_as_unknown` |
 | 有答案之前 COM 已放開 | 直接接手，不提占用 | `a_port_released_before_the_answer_is_not_reported_as_occupied` |
 | 查詢途中停止分享，或 supervisor 被終止 | 查詢行程一併結束 | `stopping_during_a_holder_lookup_abandons_it`、`a_stuck_holder_lookup_is_ended_and_never_holds_up_the_share` |
 | daemon 因占用而結束（認不出身分的埠不能等候接手） | 先說出占用者，再回報原因 | `a_daemon_that_gives_up_on_a_busy_port_still_gets_its_holder_named` |
+| 占用通知與 daemon 結束都落在兩次輪詢之間，或結束之後才讀到通知 | 同上：先讀完 daemon 的輸出（最多等兩秒）再決定要不要查，恰好查一次 | `a_daemon_gone_before_the_next_poll_still_gets_its_holder_named`、`a_daemon_that_exits_right_after_reporting_a_busy_com_still_gets_its_holder_named`、`an_unidentified_busy_port_names_its_holder_before_the_share_ends`（真 daemon） |
+| daemon 因其他原因結束 | 不查占用者，直接回報原因 | `a_daemon_gone_for_another_reason_is_reported_without_a_holder_lookup` |
 | 重建時才被占用 | 重新查詢一次 | `a_port_taken_while_rebuilding_is_looked_up_again` |
 
 已知限制：

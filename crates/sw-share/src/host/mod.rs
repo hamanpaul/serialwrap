@@ -53,6 +53,8 @@ pub trait DaemonChild: Send + Sync {
     fn connect(&self) -> Result<Box<dyn Daemon>, DaemonError>;
     /// 自上次詢問後，daemon 是否又回報 COM 被占用。
     fn busy(&self) -> bool;
+    /// daemon 的輸出是否已全部讀完；讀取的執行緒可能比行程結束晚一步，之前的 `busy` 與 `reason` 還不是最後答案。
+    fn settled(&self) -> bool;
     /// 退出原因；沒有可辨識的原因時由狀態機給一般說明。
     fn reason(&self) -> Option<Failure>;
     /// 有序停止，逾時才強制終止；`true` 表示已確認退出。

@@ -26,7 +26,7 @@ use windows_sys::Win32::Security::{
     ACL_REVISION, CONTAINER_INHERIT_ACE, OBJECT_INHERIT_ACE, OWNER_SECURITY_INFORMATION,
     DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
-    TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, CreateSymbolicLinkW, GetFileAttributesW, GetFileInformationByHandle, GetFileType, CREATE_NEW,
@@ -471,16 +471,23 @@ impl Drop for OwnedHandle {
 }
 
 fn query_current_user_sid() -> PalResult<Vec<u64>> {
+    // SAFETY: GetCurrentProcess 回傳虛擬 handle，永遠有效。
+    process_user_sid(unsafe { GetCurrentProcess() })
+}
+
+/// 行程主要權杖的一項資訊；`process` 須含 `PROCESS_QUERY_LIMITED_INFORMATION`。
+/// 內容裡的指標指向這個緩衝本身，只在它存活期間有效。
+pub(crate) fn process_token(process: HANDLE, class: TOKEN_INFORMATION_CLASS) -> PalResult<Vec<u64>> {
     let mut raw_token: HANDLE = std::ptr::null_mut();
-    // SAFETY: GetCurrentProcess 回傳虛擬 handle；OpenProcessToken 只取 TOKEN_QUERY。
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == 0 {
+    // SAFETY: process 由呼叫端持有；OpenProcessToken 只取 TOKEN_QUERY。
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) } == 0 {
         return Err(last_win32_error());
     }
     let token = OwnedHandle(raw_token);
     let mut needed = 0u32;
     // SAFETY: null buffer 只查詢所需大小。
     unsafe {
-        GetTokenInformation(token.0, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        GetTokenInformation(token.0, class, std::ptr::null_mut(), 0, &mut needed);
     }
     if needed == 0 {
         return Err(last_win32_error());
@@ -490,7 +497,7 @@ fn query_current_user_sid() -> PalResult<Vec<u64>> {
     if unsafe {
         GetTokenInformation(
             token.0,
-            TokenUser,
+            class,
             buf.as_mut_ptr().cast(),
             (buf.len() * 8) as u32,
             &mut needed,
@@ -499,12 +506,17 @@ fn query_current_user_sid() -> PalResult<Vec<u64>> {
     {
         return Err(last_win32_error());
     }
+    Ok(buf)
+}
+
+fn process_user_sid(process: HANDLE) -> PalResult<Vec<u64>> {
+    let buf = process_token(process, TokenUser)?;
     // SAFETY: GetTokenInformation(TokenUser) 在緩衝起點填入 TOKEN_USER。
     let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
     let sid = user.User.Sid;
     // SAFETY: sid 來自有效的 TOKEN_USER。
     if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
-        return Err(PalError::plain(PalErrorKind::Io, "目前使用者 SID 無效"));
+        return Err(PalError::plain(PalErrorKind::Io, "使用者 SID 無效"));
     }
     // SAFETY: sid 已通過 IsValidSid。
     let len = unsafe { GetLengthSid(sid) } as usize;
@@ -717,7 +729,13 @@ impl OwnerSecurity {
 
 /// 目前使用者 SID 的文字形式（`S-1-…`），用於每位使用者各自的目錄名稱。
 pub(crate) fn current_user_sid_text() -> PalResult<String> {
-    let sid = query_current_user_sid()?;
+    // SAFETY: GetCurrentProcess 回傳虛擬 handle，永遠有效。
+    user_sid_text(unsafe { GetCurrentProcess() })
+}
+
+/// 行程使用者 SID 的文字形式；`process` 的要求同 [`process_token`]。
+pub(crate) fn user_sid_text(process: HANDLE) -> PalResult<String> {
+    let sid = process_user_sid(process)?;
     let mut text = std::ptr::null_mut();
     // SAFETY: sid 有效；text 成功時由 LocalFree 釋放。
     if unsafe { ConvertSidToStringSidW(sid.as_ptr() as PSID, &mut text) } == 0 {

@@ -36,6 +36,8 @@ struct Inner {
     alive: Vec<bool>,
     up: bool,
     busy: bool,
+    /// daemon 的輸出是否已全部讀完。
+    settled: bool,
     /// 占用者查詢的答案；`None` 為還沒有答案。
     holders: Option<Vec<Holder>>,
     /// 每次查詢一列：當時的 daemon pid。
@@ -79,6 +81,7 @@ impl World {
                 alive: Vec::new(),
                 up: true,
                 busy: false,
+                settled: true,
                 holders: Some(Vec::new()),
                 lookups: Vec::new(),
                 looking: false,
@@ -243,6 +246,9 @@ impl DaemonChild for Child {
     }
     fn busy(&self) -> bool {
         self.0.lock().busy
+    }
+    fn settled(&self) -> bool {
+        self.0.lock().settled
     }
     fn reason(&self) -> Option<Failure> {
         self.0.lock().reason.clone()
@@ -622,6 +628,46 @@ fn a_daemon_that_gives_up_on_a_busy_port_still_gets_its_holder_named() {
         assert_eq!(told.len(), 1, "{:?}", w.progress());
         assert!(told[0].contains(wanted), "{told:?}");
         assert!(w.lock().now < Duration::from_secs(8), "查詢有期限");
+        w.assert_reclaimed();
+    }
+}
+/// daemon 在 supervisor 第一次看它之前就結束；`busy` 與 `settled` 是當時讀到的占用通知與輸出是否讀完。
+fn gone_at_once(busy: bool, settled: bool) -> World {
+    let w = World::new();
+    {
+        let mut inner = w.lock();
+        (inner.busy, inner.settled) = (busy, settled);
+        inner.holders = Some(vec![holder("ttermpro.exe", 4242)]);
+        inner.reason = Some(Failure::new("SHARE_DAEMON_DOWN", "請先關閉占用的程式"));
+        inner.on_daemon_start = Some(Box::new(World::kill_daemon));
+    }
+    w
+}
+/// 占用通知與結束都落在兩次輪詢之間；讀取輸出的執行緒也可能比行程結束晚一步。
+#[test]
+fn a_daemon_gone_before_the_next_poll_still_gets_its_holder_named() {
+    for late in [false, true] {
+        let w = gone_at_once(!late, !late);
+        w.at(1, |w| {
+            let mut inner = w.lock();
+            (inner.busy, inner.settled) = (true, true);
+        });
+        assert_eq!(w.run(true).unwrap_err().message, "請先關閉占用的程式");
+        assert_eq!(w.lock().lookups, [900], "通知晚到={late}：恰好查一次");
+        let told = told(&w);
+        assert_eq!(told.len(), 1, "{:?}", w.progress());
+        assert!(told[0].contains("持有者是 ttermpro.exe（pid 4242）"), "{told:?}");
+        w.assert_reclaimed();
+    }
+}
+/// 沒有占用通知就不查也不提；輸出一直讀不完時，等待有期限。
+#[test]
+fn a_daemon_gone_for_another_reason_is_reported_without_a_holder_lookup() {
+    for settled in [true, false] {
+        let w = gone_at_once(false, settled);
+        assert_eq!(w.run(true).unwrap_err().message, "請先關閉占用的程式");
+        assert!(w.lock().lookups.is_empty() && told(&w).is_empty(), "{:?}", w.progress());
+        assert!(w.lock().now < Duration::from_secs(5), "輸出讀完={settled}：{:?}", w.lock().now);
         w.assert_reclaimed();
     }
 }
