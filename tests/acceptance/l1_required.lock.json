@@ -7269,7 +7269,8 @@
           "cargo:sw-share::transport::fake_provider_cannot_read_invite_or_commands_header_observation_control",
           "cargo:sw-share::transport::helper_control_uses_stdin_and_never_logs_secrets",
           "cargo:sw-share::transport::network_recovers_with_same_alias_and_console_url_authenticated_idle",
-          "cargo:sw-share::transport::public_self_probe_required_before_publish"
+          "cargo:sw-share::transport::public_self_probe_required_before_publish",
+          "cargo:sw-share::transport::silent_strangers_do_not_delay_the_stop"
         ],
         "selector": {
           "argv": [
@@ -16865,6 +16866,11 @@
           "tests/test_stage3_ab_manifest.py::test_v5_other_layers_keep_longrun_references_and_report_nothing[l1.5]",
           "tests/test_stage3_ab_manifest.py::test_v5_other_layers_keep_longrun_references_and_report_nothing[l2]",
           "tests/test_stage3_ab_manifest.py::test_v6_formal_l3_linux_required_set_passes_and_skips_exactly_zero_tx_on_reject",
+          "tests/test_stage3_ab_pair_builder.py::test_pair_rejects_a_candidate_with_a_broken_share_helper[digest]",
+          "tests/test_stage3_ab_pair_builder.py::test_pair_rejects_a_candidate_with_a_broken_share_helper[missing]",
+          "tests/test_stage3_ab_pair_builder.py::test_pair_share_helper_follows_the_candidate[both]",
+          "tests/test_stage3_ab_pair_builder.py::test_pair_share_helper_follows_the_candidate[candidate_only]",
+          "tests/test_stage3_ab_pair_builder.py::test_pair_share_helper_follows_the_candidate[py_only]",
           "tests/test_stage3_ab_pair_builder.py::test_v053_pair_accepts_launcher_runtime_and_a_daemon_keeps_identity",
           "tests/test_stage3_ab_runner.py::test_case_scoped_identity_backfill_same_rule",
           "tests/test_stage3_ab_runner.py::test_case_scoped_identity_safety_violation[no_case]",
@@ -38294,7 +38300,8 @@
           "cargo:sw-share::transport::fake_provider_cannot_read_invite_or_commands_header_observation_control",
           "cargo:sw-share::transport::helper_control_uses_stdin_and_never_logs_secrets",
           "cargo:sw-share::transport::network_recovers_with_same_alias_and_console_url_authenticated_idle",
-          "cargo:sw-share::transport::public_self_probe_required_before_publish"
+          "cargo:sw-share::transport::public_self_probe_required_before_publish",
+          "cargo:sw-share::transport::silent_strangers_do_not_delay_the_stop"
         ],
         "selector": {
           "argv": [
@@ -51604,6 +51611,11 @@
           "tests/test_stage3_ab_manifest.py::test_v5_other_layers_keep_longrun_references_and_report_nothing[l1.5]",
           "tests/test_stage3_ab_manifest.py::test_v5_other_layers_keep_longrun_references_and_report_nothing[l2]",
           "tests/test_stage3_ab_manifest.py::test_v6_formal_l3_linux_required_set_passes_and_skips_exactly_zero_tx_on_reject",
+          "tests/test_stage3_ab_pair_builder.py::test_pair_rejects_a_candidate_with_a_broken_share_helper[digest]",
+          "tests/test_stage3_ab_pair_builder.py::test_pair_rejects_a_candidate_with_a_broken_share_helper[missing]",
+          "tests/test_stage3_ab_pair_builder.py::test_pair_share_helper_follows_the_candidate[both]",
+          "tests/test_stage3_ab_pair_builder.py::test_pair_share_helper_follows_the_candidate[candidate_only]",
+          "tests/test_stage3_ab_pair_builder.py::test_pair_share_helper_follows_the_candidate[py_only]",
           "tests/test_stage3_ab_pair_builder.py::test_v053_pair_accepts_launcher_runtime_and_a_daemon_keeps_identity",
           "tests/test_stage3_ab_runner.py::test_case_scoped_identity_backfill_same_rule",
           "tests/test_stage3_ab_runner.py::test_case_scoped_identity_safety_violation[no_case]",
@@ -60287,7 +60299,8 @@
           "cargo:sw-share::transport::fake_provider_cannot_read_invite_or_commands_header_observation_control",
           "cargo:sw-share::transport::helper_control_uses_stdin_and_never_logs_secrets",
           "cargo:sw-share::transport::network_recovers_with_same_alias_and_console_url_authenticated_idle",
-          "cargo:sw-share::transport::public_self_probe_required_before_publish"
+          "cargo:sw-share::transport::public_self_probe_required_before_publish",
+          "cargo:sw-share::transport::silent_strangers_do_not_delay_the_stop"
         ],
         "selector": {
           "argv": [
