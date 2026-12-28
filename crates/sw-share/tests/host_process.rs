@@ -936,6 +936,18 @@ mod native {
         assert!(out.by_ref().lines().map_while(Result::ok).any(|l| l == "HOLDING"));
         (holder, out, program.file_name().unwrap().to_string_lossy().into_owned())
     }
+    /// 占用 COM20 的 `holder` 應該怎麼顯示。它沿用本測試的權杖：以 Windows 服務執行時（群組含 `S-1-5-6`）一律不指名。
+    /// 由系統的 `whoami` 判斷，不沿用產品自己的判定。
+    fn occupied_by(holder: &Child, name: &str) -> String {
+        let whoami = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\whoami.exe");
+        let told = Command::new(whoami).args(["/groups", "/fo", "csv", "/nh"]).output().unwrap();
+        let groups = String::from_utf8_lossy(&told.stdout);
+        assert!(told.status.success() && groups.contains("\"S-1-1-0\""), "每個權杖都有 Everyone；沒有就是讀不懂：{groups}");
+        if groups.contains("\"S-1-5-6\"") {
+            return "COM20 尚無法獨占，持有者未知。".into();
+        }
+        format!("COM20 尚無法獨占，持有者是 {name}（pid {}）。", holder.id())
+    }
     /// 正式 `serialwrapd` 遇到沒有 USB 身分的埠（com0com）被占用：說出占用者後結束，放開之後重新分享就可以用。
     /// 占用查詢、開埠與 daemon 都是真的；supervisor 看到的 COM 登錄來自 `ports.json`。
     #[test]
@@ -954,7 +966,8 @@ mod native {
         assert_eq!(answer["error_code"], "SHARE_DAEMON_DOWN", "{answer}");
         let (exit, _, log) = share.finish();
         assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(1), 1), "{log}");
-        assert!(log.contains(&format!("COM20 尚無法獨占，持有者是 {name}（pid {}）。", holder.id())), "{log}");
+        let wanted = occupied_by(&holder, &name);
+        assert!(log.contains(&wanted), "應為 {wanted}：{log}");
         assert!(holder.try_wait().unwrap().is_none(), "不得影響占用的程式");
         drop(holder.stdin.take());
         assert!(holder.wait().unwrap().success());
@@ -981,7 +994,7 @@ mod native {
 
         let mut share = site.share(&["COM20", "--profile", "op3-template", "--json", "--discard-log"]);
         eventually("說明占用者", || !told(&share).is_empty());
-        let wanted = format!("COM20 尚無法獨占，持有者是 {name}（pid {}）。", holder.id());
+        let wanted = occupied_by(&holder, &name);
         assert!(told(&share)[0].starts_with(&wanted), "{:?}", told(&share));
         assert!(holder.try_wait().unwrap().is_none(), "查詢不得影響占用的程式");
         drop(holder.stdin.take());
