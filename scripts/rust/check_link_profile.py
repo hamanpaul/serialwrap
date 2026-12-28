@@ -181,4 +181,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Windows runner 的主控台編碼是 cp1252，直接印中文會 UnicodeEncodeError（-I 模式也不吃 PYTHONIOENCODING）。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
     sys.exit(main())

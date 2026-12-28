@@ -218,6 +218,34 @@ def test_f9_formal_page_links_install_guide_at_the_tag(tmp_path: Path) -> None:
     assert f"{REPO_URL}/blob/v0.5.2/CHANGELOG.md" in text
 
 
+PAGE_END = "<!-- release-page-end -->"
+
+
+@pytest.mark.process_rpc
+def test_f17_formal_page_stops_at_the_marker_and_links_the_full_changelog(tmp_path: Path) -> None:
+    details = "### Added\n" + "- 逐項內容" * 40000  # 逐項變更本身超過 GitHub 上限也不影響摘要頁
+    section = f"### 重點\n\n- 摘要\n\n{PAGE_END}\n\n{details}"
+    repo = _formal_repo(tmp_path, _changelog(("0.5.2", "2026-12-24", section)))
+    result, out = _notes(repo, "v0.5.2", tmp_path)
+    assert result.returncode == 0, result.stderr
+    text = out.read_text(encoding="utf-8")
+    assert "- 摘要" in text and "逐項內容" not in text and PAGE_END not in text
+    assert f"逐項變更與完整變更歷史：[CHANGELOG.md]({REPO_URL}/blob/v0.5.2/CHANGELOG.md)" in text
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize(
+    "section",
+    [f"{PAGE_END}\n\n### Added\n- x", f"### 重點\n- a\n\n{PAGE_END}\n- b\n{PAGE_END}\n- c"],
+    ids=["no-summary", "duplicate-marker"],
+)
+def test_f18_formal_ambiguous_marker_fails_before_writing(tmp_path: Path, section: str) -> None:
+    repo = _formal_repo(tmp_path, _changelog(("0.5.2", "2026-12-24", section)))
+    result, out = _notes(repo, "v0.5.2", tmp_path)
+    assert result.returncode != 0 and PAGE_END in result.stderr
+    assert not out.exists()
+
+
 @pytest.mark.process_rpc
 def test_f10_formal_body_over_github_limit_fails_instead_of_truncating(tmp_path: Path) -> None:
     big = "### Added\n" + "".join(f"- 項目 {i}：" + "字" * 90 + "\n" for i in range(1500))
@@ -269,6 +297,8 @@ def test_f14_formal_section_equals_policy_engine_extract(tmp_path: Path) -> None
     (repo / "CHANGELOG.md").write_text(text, encoding="utf-8", newline="\n")
     for version in versions:
         expected = changelog_mod.extract_section(text, version)
+        if f"\n{PAGE_END}\n" in expected:  # 有標記的版本，頁面只放標記之前的摘要
+            expected = expected.split(f"\n{PAGE_END}\n", 1)[0].strip()
         result, out = _notes(repo, f"v{version}", tmp_path)
         if len(expected) + 2000 > GITHUB_BODY_LIMIT:
             assert result.returncode != 0, f"{version} 超過上限時必須失敗"

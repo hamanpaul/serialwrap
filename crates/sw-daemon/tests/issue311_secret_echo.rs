@@ -2262,21 +2262,18 @@ fn issue311_login_echo_is_masked_at_rpc_and_every_rx_exit() {
     assert_echo_outputs_masked(&rig, &log_path, None);
 
     // 守衛解除後，相同字串屬普通 RX，必須原樣寫入。
-    let before = rig.service.wal.current_seq();
+    // 等這筆 RX 本身出現：READY 之後的 META 也會推進 seq，只看 seq 會提早讀檔。
     rig.device.push_rx(SECRET.as_bytes());
-    support::wait_until("守衛外 RX 寫入 WAL", || {
-        rig.service.wal.current_seq() > before
+    support::wait_until("守衛外 RX 原樣寫入 WAL", || {
+        let wal = rig
+            .service
+            .wfs
+            .contents(&rig.service.wal.wal_path())
+            .unwrap();
+        decode_wal_payloads(&String::from_utf8_lossy(&wal))
+            .windows(SECRET.len())
+            .any(|window| window == SECRET.as_bytes())
     });
-    let wal = rig
-        .service
-        .wfs
-        .contents(&rig.service.wal.wal_path())
-        .unwrap();
-    let wal_text = String::from_utf8(wal).unwrap();
-    let decoded = decode_wal_payloads(&wal_text);
-    assert!(decoded
-        .windows(SECRET.len())
-        .any(|window| window == SECRET.as_bytes()));
 }
 
 /// issue 353 第 2 項回歸：fake DUT 扣住 secret 回顯期間，secret 寫入不得持有 session 的 TX Fence 鎖，扣住期間

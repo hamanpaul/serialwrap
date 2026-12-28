@@ -525,7 +525,11 @@ def test_windows_tag_and_backfill_job_packages_verifies_and_uploads_symbols(tmp_
     job = "publish-windows-bundle"
     mkbundle = _job_step(job, "mkbundle")["run"]
     # 符號輸出與驗證的參數由 backfill-run 決定：workflow 傳入 -debug 路徑並執行 verify-symbols 命令。
-    assert '--symbols-out "$out-debug"' in mkbundle and '--symbols-zip-path "dist\\$name-debug.zip"' in mkbundle
+    assert '--symbols-out "$out-debug"' in mkbundle and '--symbols-zip-path "$zipDir\\$name-debug.zip"' in mkbundle
+    # 建包器拒絕把 zip 寫進原始碼樹；tag 路徑的 SOURCE_DIR 是 repo 根目錄，build 不得直接輸出到 dist\\。
+    build_line = next(line for line in mkbundle.splitlines() if "backfill-run --kind build" in line)
+    assert "dist\\" not in build_line and "$zipDir = Join-Path $env:RUNNER_TEMP" in mkbundle
+    assert mkbundle.index("--kind build") < mkbundle.index("Copy-Item -Path (Join-Path $zipDir '*.zip')") < mkbundle.index("--kind imports")
     assert "backfill-run --kind verify-symbols" in mkbundle
     out = "/tmp/b/serialwrap-0.5.3-windows-x86_64"
     src = tmp_path / "src"
@@ -982,3 +986,22 @@ def test_g2_check_paths_rejects_file_outputs_that_are_ancestors_or_have_file_par
         assert res.returncode == 1, f"{label} 必須拒絕：{res.stdout}{res.stderr}"
     assert _snapshot_tree(out) == before_out
     assert plain.read_bytes() == b"i-am-a-file"
+
+
+@pytest.mark.memory_only
+def test_windows_bundle_python_helpers_print_utf8_regardless_of_console_encoding() -> None:
+    """hosted Windows 的主控台編碼是 cp1252：建包流程呼叫、會把中文印到 stdout 的腳本必須自行改用 UTF-8。"""
+    scripts = ROOT / "scripts" / "rust"
+    builder = (scripts / "mkbundle-windows.ps1").read_text(encoding="utf-8-sig")
+    names = sorted(set(re.findall(r"[a-z0-9_]+\.py", builder)))
+    assert "check_link_profile.py" in names and "mkbundle_windows.py" in names
+    missing = []
+    for name in names:
+        path = scripts / name
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        prints = [line for line in text.splitlines() if re.search(r"\bprint\(", line) and "sys.stderr" not in line]
+        if any(not line.isascii() for line in prints) and "reconfigure" not in text:
+            missing.append(name)
+    assert not missing, f"會在 cp1252 主控台中斷：{missing}"

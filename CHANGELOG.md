@@ -4,6 +4,706 @@
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-30
+
+### 重點
+
+0.5.3 讓 daemon 更小、更省，並新增 Windows COM 分享。
+
+| 相對 0.5.2 | 0.5.2 | 0.5.3 | 改善 |
+|---|---:|---:|---:|
+| Linux daemon／CLI 執行檔 | 50.7／36.1 MB | 5.0／3.5 MB | 10.1×／10.2× |
+| Windows daemon／CLI 執行檔 | 50.7／36.2 MB | 4.7／3.3 MB | 10.8×／10.9× |
+| Linux 下載檔（`tar.gz`；新增 `tar.xz`） | 38.7 MB | 7.4 MB；4.5 MB | 5.2×；8.5× |
+| Windows 安裝包 zip | 57.1 MB | 21.8 MB | 2.6× |
+| daemon 私有記憶體（8 個 session） | 13.1 MB | 3.9 MB | 3.3× |
+| 閒置 CPU（8 個 session，60 秒） | 743 ms | 23 ms | 31× |
+| 接收 CPU（115200 baud，每 MB） | 4.86 s | 1.37 s | 3.5× |
+| `session list`（8 個 session） | 12.7 ms | 0.74 ms | 17× |
+| 查最新 50 筆 WAL（約 64 MiB） | 475 ms | 0.79 ms | 600× |
+| 命令總時間 | 57.3 ms | 56.9 ms | 幾乎不變 |
+
+原訂目標是體積、記憶體 10 倍，效率 100 倍；只有部分項目達到。全部數據、量測條件與未達項目見[完整說明](https://github.com/hamanpaul/serialwrap/blob/v0.5.3/docs/release-0.5.3.md)。
+
+**新增**
+
+- 用一行命令把 Windows 上的一個 COM 暫時分享給 WSL／Linux 使用者，結束即撤銷（`docs/share.md`）。
+- 改 profile 不必重啟 daemon；`device release` 後，開著的 minicom 不會失效。
+- 板子停在 bootloader 時不再誤判為 `READY`。
+
+**升級前請注意**
+
+- **帳密**：曾在 YAML 設帳密、又在該板離線時插過別塊板，帳密可能已送到那塊板上，請評估更換密碼。
+- **WAL** 改為只有擁有者可讀；升級前的歸檔檔不會自動收緊。
+- YAML 指定的板子離線時，不再由新板接手；換板請用 `session bind`。
+- session 離開 `READY` 時，還沒開始的命令會以 `FLUSHED_BY_RECOVERY` 結束，請自行重送。
+- Linux 需要主機的 `/usr/bin/python3.12`。
+
+**尚未驗證**：分享功能經公開網路的實際連線，以及接上實體板子的分享。24 小時長跑在發布後進行。
+
+---
+
+### Highlights
+
+0.5.3 makes the daemon smaller and lighter, and adds Windows COM port sharing. The table above compares it with 0.5.2: binaries about 10x smaller, private memory 3.3x lower with 8 sessions, idle CPU 31x lower, and recent WAL queries 600x faster. Total command time is almost unchanged. The original goals were 10x for size and memory and 100x for efficiency, and only some items reached them. See the [full notes](https://github.com/hamanpaul/serialwrap/blob/v0.5.3/docs/release-0.5.3.md) for all numbers, conditions, and misses.
+
+**New**
+
+- Share one Windows COM port with a WSL/Linux user using a single command; access is revoked when you stop (`docs/share.md`).
+- Profile changes no longer need a daemon restart, and an open minicom survives `device release`.
+- A board sitting in its bootloader is no longer reported as `READY`.
+
+**Before you upgrade**
+
+- **Credentials**: if you set credentials in YAML and ever plugged in a different board while the configured one was offline, they may have been sent to that board. Consider changing them.
+- **The WAL** is now readable only by its owner. Archives from before the upgrade keep their old permissions.
+- When a board named in YAML is offline, a new board no longer takes its place. Use `session bind` to swap boards.
+- Commands that have not started when a session leaves `READY` end with `FLUSHED_BY_RECOVERY`; resend them.
+- Linux needs `/usr/bin/python3.12` on the host.
+
+**Not yet verified**: sharing over the public internet, and sharing with a physical board attached. The 24-hour soak test runs after the release.
+
+<!-- release-page-end -->
+
+### Added
+- daemon 新增控制平面記錄（issue 171）：啟停、endpoint、取鎖、監管模式、session 狀態轉移與原因、quiet／reconfirm／bootloader 閘門進出、裝置出現與消失寫到 stderr 與 `<STATE_DIR>/serialwrapd.log`；DEBUG 另記每個 RPC 的 method、耗時、結果與 error_code、連線開關與 reprobe 排程。
+  
+  - **等級**：`SERIALWRAP_LOG_LEVEL`＝`ERROR`／`WARNING`（預設）／`INFO`／`DEBUG`，不分大小寫；無效值退回 `WARNING` 並只記一筆警告、不轉述原值。`serialwrap -v daemon start`（`-vv`）以 `INFO`（`DEBUG`）啟動 on-demand daemon；`-v` 對其他命令（含其觸發的自動啟動）與 `daemon restart` 仍只影響 CLI。
+  - **記錄檔**：權限 0600，超過 4 MiB 改名為 `serialwrapd.log.1`、只留一代，取得實例鎖之前不輪替。寫檔由獨立執行緒處理，磁碟停住時 RPC、RX 與 session 事件不等待；寫入失敗或佇列滿不影響服務，stderr 只提示一次，約 5 秒後再試。on-demand 背景 daemon 的 stderr 丟棄，WARNING 以上改由記錄檔保留；systemd 模式的 stderr 仍進 journal。
+  - **相容**：預設等級下 stderr 與改版前逐位元組相同，CLI 的 JSON 輸出不變。停用的等級不格式化也不配置；預設等級下 RX 熱路徑不多讀等級，RPC 每條連線只讀一次。
+  - **隱私**：記錄不含帳密、命令內容、completion_regex、UART 資料與環境變數值（執行期路徑與生效的 endpoint 除外）；會轉述原值的後端、endpoint 與 YAML 解析錯誤，stderr 照舊，記錄檔只留變數或來源名稱與錯誤類別。
+  - **啟動前失敗**：`serialwrap -v daemon start` 啟動的 daemon 若在就緒前結束（參數錯誤、allowlist 拒絕、狀態目錄建不出來），在錯誤行之後多印一行結束碼，並提示加上 `--foreground` 查看原因；預設輸出不變。
+  - **CLI 連線失敗**：`-v` 時在錯誤行之後多印一行 endpoint（家目錄以 `~` 表示，TCP 為 `host:port`）、來源與 errno。
+  - 契約 `contracts/daemon_logging.yaml` 前進到 revision 2，新增 `rust_records` 區段列出全部記錄。
+- 新增 `serialwrap daemon reload`（RPC `daemon.reload`，issue 182）：改完 profile YAML 不必再重啟 daemon。
+  
+  - 整批讀取並驗證後一次套用；任何一個檔有誤或與現有裝置衝突時，全部保留舊設定並說明是哪個 COM、要改哪個檔（只列有關的檔）。
+  - 重讀本身不送任何資料到板子，既有連線、lease、console、擷取與背景命令都不受影響。各 session 在下一次 `session clear` 或沒有連線時的 attach 才套用新設定。
+  - 新增 target 只在板子還沒插上，而且裝置、COM 與 alias 都沒有被占用時接受。板子已經在線時，請用 session pin 加 `session clear` 套用，或重啟 daemon。
+  - 有 session 正在自動偵測 profile 時會請你稍後重試，並列出是哪個 COM。
+  - `daemon status` 多了設定的世代、載入時間與來源檔摘要。`config.yaml` 不在重讀範圍。
+- 序列埠卡死（`TRANSPORT_STALL`）時可以主動通知，並新增明確的 USB 重置命令（issue 233）。
+  
+  - **通知**：Event Engine 多一種規則 `session_event`，可在 `transport_stall`、`transport_recovered` 時執行 handler。同一次卡死只通知一次，重探或重啟 daemon 不會重複，板子恢復送資料後才會再次通知。輸出量很大、規則比對來不及時，會丟棄較舊的輸出行，但不會丟掉這類通知。`serialwrap event test` 可以先預覽規則會不會命中，不會真的執行。
+  - **重置**：`serialwrap device usb-reset --selector <COM> [--force]`（只支援 Linux）由 CLI 在同一次執行內核對裝置、寫入並等待重新出現，再分別回報裝置與 session 是否恢復。daemon 不會自行重置 USB。
+  - **保護**：session 忙碌、有人正在使用、同一個 USB 裝置上還有其他序列埠，或另有程式開著該埠時，需要明確加 `--force`。無法確認裝置身分，或回應的不是本機的 `serialwrapd`（例如經隧道連到別台主機）時一律拒絕，`--force` 也不能略過。
+  - **權限**：沒有寫入權限時不會嘗試提權，會印出完整的 `sudo` 命令供你執行。
+  
+  已知限制：最後一次核對到寫入之間（毫秒級）換板無法偵測。真實 USB 裝置的重新列舉尚未在實機驗證。
+- WAL 查詢與 daemon 啟動不再把整個 WAL 讀進記憶體（issue 272）。對外結果與 0.5.2 相同，只多了下面第一項的兩個欄位。
+  
+  - **範圍模式的輪替欄位（BC-36，只適用 Rust）**：`log.tail_raw`、`log.tail_text` 帶 `from_seq` 時，回應在 `wal_file_exists` 之後多 `available_from_seq` 與 `rotated_out`，語意同 `wal.range`。`rotated_out:true` 表示 `from_seq` 之後有記錄已輪替到歸檔檔、這次沒有回傳。latest 模式不加這兩欄。
+  - **最新 N 筆**：由檔尾往前分塊讀，湊滿 N 筆就停，讀取量不隨檔案大小成長。
+  - **範圍查詢**：寫入端維護稀疏位移索引（上限 64 KiB），查詢由索引定位後循序讀，`limit` 滿就停。
+  - **`available_from_seq`**：寫入端記住現行檔第一列；查詢時只讀第一列比對，不符才由檔頭掃描。
+  - **daemon 啟動**：以固定大小緩衝串流掃描取得 seq 範圍，不建 JSON 物件；損壞列、seq 溢位、結尾半列的判斷與 0.5.2 相同。
+  - **外部變動**：採用索引的範圍查詢會驗證檔案身分、長度、第一列、索引指到的那一列與尾端 64 bytes；檔案被外部刪除、改名、替換、截斷，或截斷後又長回時，放棄索引、從檔頭掃描，結果仍與 0.5.2 相同（下列兩種情形除外）。寫入端只沿用既有的路徑 `stat` 比對長度，每筆寫入的系統呼叫次數與 0.5.2 相同。
+  - **不保證察覺的外部變動**：(1) 以同一個 inode 原地改寫中間的列，而長度、第一列、索引指到的列與尾端都不變；(2) 截斷後長回到恰好原長度、第一列與索引指到的列也相同，且下一次採用索引的範圍查詢之前又寫入了新記錄。這時範圍查詢可能漏掉被改寫的列，見 `docs/serialwrap-spec.md` 10.1。
+  - **查詢期間持續寫入**：查詢開始時取得一次檔案長度，之後（含退回整檔掃描）都只讀到這個長度；讀檔期間不持有 WAL 寫入鎖，不延遲寫入。
+  - `WalFs` 新增帶位移讀取的 `open_read`（POSIX 用 `pread`；Windows 用 `seek_read`，以讀、寫、刪除共用模式開檔）。
+  - WAL 寫入格式、fsync 時機、輪替與自我修復（BC-01）不變。
+- Windows 的 TCP console 可以依裝置固定 port（`config.yaml` 的 `windows.console_ports`，以實體 COM 為鍵），Tera Term 的連線設定不必每次重改（issue 280）。同一塊板重新 attach、clear、換 template 時 port 與連線都不變；改綁到另一塊板時照舊斷線，而且舊連線不會收到新板的任何輸出。指定的 port 綁不到時退回隨機 port，並在 `session list` 與 `doctor` 說明原因；設定有誤的那一筆不採用。沒有設定時行為不變。
+- Windows daemon 可以依 USB 識別排除裝置（`config.yaml` 的 `windows.exclude_usb`：VID:PID、序號、位置），被排除的裝置完全不開埠、不建立 session，重插或換 COM 號後仍然有效；同一個 COM 號換成另一塊板時，下一次掃描就會重新辨識。`session list` 與 `doctor` 會顯示裝置的 USB 識別，方便和 `usbipd list` 對照；README 補上 Windows 與 WSL 之間交接裝置的步驟（issue 322）。沒有設定時行為不變。
+- 新增 Windows 免安裝分享的一行 PowerShell（issue 414）。一行命令釘住腳本的 SHA-256，腳本再釘住安裝包、三支執行檔與 cloudflared 的固定版本位址和 SHA-256；全部在記憶體核對相符才寫入目前使用者專屬的工作目錄，執行期間由核對過的 handle 持有。摘要不符或下載中斷時不執行任何下載物，也不留半成品。結束後自動清掉執行檔；RX 紀錄還沒處置時先保留，以同一行的 `-Stop` 續做。腳本隨 0.5.3 起的 Release 以 `serialwrap-share-<版本>.ps1` 發布，Release 頁面附上可直接複製的命令。
+- 發行 bundle 納入分享用執行檔（issue 414）：Windows 為 `serialwrap-share.exe`、Linux 為 `serialwrap-share-client`，放在 `versions/<版本>/bin/`，不連進兩支主執行檔。`release-manifest.json` 新增選用的 `components.share`，Windows 另記錄隧道程式 cloudflared 的固定版本、下載位址與 SHA-256；bundle 本身不含 cloudflared。授權清單涵蓋分享用執行檔的相依，發行檔沒附授權全文的套件改用已核對版本與摘要的補充檔。分享用執行檔另列體積，不計入主執行檔上限。
+- 新增 WSL／Linux 的臨時分享 bench：以私有 pipe 啟動獨立連線 helper，支援 stdin 隱藏輸入、Unix socket 代理、benches 狀態、明確中斷、同一分享續連及 submit 結果未知保護。TLS／WebSocket 維持在 helper，固定 bench 的連線流程維持原狀。
+- - `serialwrap share` 公布連線碼時多印一行替代用法：對方的主機有其他使用者時，請改執行 `serialwrap connect --code-stdin` 再貼上連線碼，連線碼就不會出現在行程參數。原本可直接貼上的一行不變（issue 414）。
+  - `share --json` 新增 `connect_stdin_command` 與 `connection_code`，把指令與連線碼分開提供；既有欄位不變（issue 414）。
+- 新增 Windows 分享端 `serialwrap share [COMx]`、`share stop` 與 `share status`（issue 414）。隔離 daemon 只開所選 COM；公開入口連回驗證通過後才印出一次性連線碼；本機 console 在整場分享中固定為同一個 `telnet://127.0.0.1` 入口。Ctrl+C、`share stop` 與到期都先撤銷授權再釋放 COM，RX 紀錄可用 `--keep-log` 保留或 `--discard-log` 丟棄。匯出位置不可在分享的工作目錄內，被拒絕時來源仍保留。supervisor 放在獨立的 `serialwrap-share`，主 CLI 只轉交參數；非 Windows 平台回 `SHARE_UNSUPPORTED`。
+- 分享用的 daemon 只能看到並開啟所選的那一個 COM，其他 COM 一律不碰（issue 414）。
+- 分享時選定的 COM 正被別的程式使用，會指出程式名稱與 pid（例如「持有者是 ttermpro.exe（pid 4242）」），放開後自動接手。只有作業系統的 handle 資訊證明該程式持有這個 COM 的裝置物件時才指名；權限不足、屬於別的使用者或系統服務、或五秒內查不完時仍顯示「持有者未知」。查詢以目前使用者的權限在用完即丟的行程進行，不影響對方，也不會卡住分享（issue 414）。
+- 分享的視窗被強制關閉、檔案被其他程式占住或電腦重開機之後，再執行一次 `serialwrap share stop` 即可把殘留清乾淨（issue 414）。分享時會記下自己啟動的行程；補清只終止建立時間與映像路徑都相同的那一個，無法證明時不終止也不刪除，並指出是哪個行程或檔案。
+- 沒有實機時，也能用容器假板對任一 0.5.2 以上的候選安裝包跑完全部 TestPilot 案例（目前 88 支）（issue 431、432；`serialwrap_regression`、`serialwrap_reliability` 皆在 testpilot-core 1.0 上執行）。
+  
+  - **入口**：`scripts/docker/run-testpilot.sh --bundle <安裝包>`，逐支列出通過、失敗、略過與環境不支援。映像以 digest 固定、不預裝 `serialwrap`；兩塊 PTY 假板跑真的 `busybox ash`，節流到 115200。容器沒有網路，資源名稱隨機並在結束後清理。
+  - **不會把不完整的執行當成通過**：案例放錯分片、漏跑、重複、子步驟失敗、跑到別的版本、設定檔或安裝包缺少核對用的雜湊，一律整體失敗。防的是意外，不防刻意竄改子報告。
+  - **案例修正**：假板改回真實的命令回顯；`p1-con-busy` 由 daemon 對 `interactive-open` 的回覆判定，不再自行解析 WAL 與提示字；`p1-ho-cycle` 先確認本次的 minicom 真的開著裝置才開始交接。
+  - **輸出目錄**：只開放給擁有者與容器帳號。
+  - 用法見 `docs/regression-plugin.md`「沒有實機時怎麼跑」。20 支需要實體設備的案例會標為環境不支援，不算通過。
+- 將 `serialwrap_reliability` TestPilot plugin 遷移至 `testpilot-core` 1.0（SDK 2.0，issue 431，v0.5.3 裁決 N2～N5）。
+  
+  - 升級 `api_version` 與 `PLUGIN_API_VERSION` 至 `"2.0"`，相依改為 `testpilot-core>=1.0,<2.0`、`requires-python = ">=3.11"`。
+  - 失敗分類改用 `testpilot.api.fail()`，空 category（含未捕捉例外）明確指定 `Inconclusive`；`execute_step()` 明確標示 `outcome="completed"`，確保實機案例刻意製造的逾時不轉成 `OutcomeUnknown`（N4）。
+  - 移除 SDK 2.0 已廢止的 `report_formats()`、`capture_dut_firmware_version()`、報告 `meta.fw_ver`，以及 `testbed.yaml.example` 的 `run_backend`／`transport`。
+  - 於 `prepare_run()` 事先排除缺能力案例（「環境不支援：<能力>」）與預設未解鎖破壞性案例（「未執行：破壞性未解鎖」），執行中 SKIP 維持非 0 結束碼（N2）；結束碼反映實際執行案例、全部被排除時回非 0（N5）；報告與 runner 強制檢查五類加總等於案例總數（N3）。
+  - 同時修正 `5b177e9-2`（reliability 支援 `SW_RELIABILITY_TESTBED`，缺 `serialwrap_reliability` 區段時於碰觸 daemon 前拒跑）與 `5b177e9-3`（同時缺 `second_board` 與其他能力時，理由與 `reason_code` 取同一能力）。
+- 將 `serialwrap_regression` TestPilot plugin 遷移至 `testpilot-core` 1.0（SDK 2.0，issue 432，v0.5.3 裁決 N1～N3、N5）。
+  
+  - 升級 `api_version` 至 `"2.0"`，相依改為 `testpilot-core>=1.0,<2.0`、`requires-python = ">=3.11"`。
+  - 失敗分類改用 `testpilot.api.fail()`，`execute_step()` 明確標示 `outcome="completed"`；移除 SDK 2.0 已廢止的 `report_formats()`、`capture_dut_firmware_version()` 與報告 `meta.fw_ver`。
+  - 實作 N1：預設全套執行於 `prepare_run()` 排除未解鎖破壞性案例並逐支列於「未執行：破壞性未解鎖」；以 `--case` 顯式點名未解鎖破壞性案例時拋出例外並放開 benchlock，絕不顯示通過。
+  - 實作 N2／N3／N5：事先可判定缺能力案例於 `prepare_run()` 排除（「環境不支援：<能力>」），執行中 SKIP 維持非 0 結束碼；結束碼反映實際執行案例、全部被排除時回非 0；runner 與 reporter 強制核對五類加總等於案例總數並同步處理 teardown 中斷狀態。
+  - 更新 `docs/regression-plugin.md` 的 1.0.0 升級與 `uv pip install` 安裝步驟、openspec 規格及單測基準。
+- 案例處置表新增選填欄位 `daemonless: true`，標示該案本身不啟動任何 daemon，不再誤報缺少 daemon 身分。
+- T6-2 前置：新增 L2／L3 的逐案比較、NA 紀錄判定與單側 FAIL 收集（T6-2 L2／L3 接線設計 §2.11，CP-1～CP-8）。
+  
+  - **新模組 `tools/stage3/l23_compare.py`**：`compare_cases` 讀兩側的 `testpilot/report.json`（L2）或 `realhw/report.json`（L3），沿用既有的 L2 逐案計分，輸出可直接交給合併判定。報告讀不到、不是 JSON 物件時該側判不完整，不拋例外。
+  - **NA 紀錄**：比較器現在也讀 `regression`、`realhw` 的 run 目錄。缺紀錄、紀錄不合、處置規定不跑卻有結果、該跑的案出現紀錄，都讓該側判不完整；沒有凍結處置表時不接受任何 NA。讀不懂的紀錄檔不會被無聲略過。
+  - **單側收集**：`collect_side_findings` 在本側中止時保住引擎報告中的 FAIL；只有 suite 狀態是 FAIL 的必要案例列為已核實，其餘列為未核實。`source_ref` 與比較器相同，執行器的去重鍵可合併。
+  - `ab_verdict.compare_l2_reports` 新增選填參數 `not_applicable`；不傳時輸出與原本相同。L1.5 的差分輸出不變。
+  - L2／L3 正式比較遇到報告裡有不在必要集合的案例時，該側判不完整；B 側這些案例的 FAIL 只列為未核實，不成為產品 FAIL。通用的 `compare_l2_reports` 預設行為不變。
+- Stage 3 T6-2 前置：Linux L2／L3 的 A/B 實例改為完全隔離，並收緊 manifest 規則與板子就緒檢查。L1.5 與 Windows 的行為不變。
+- Stage 3 L2／L3 接線：新增命令列、引擎收尾、殘留清點、執行前守門與本側 daemon 起停模組（T6-2）。
+- A/B 執行器（`python3 -m tools.stage3 ab-run`）接上 Linux 的 L2 與 L3 硬體層，不再一律回「尚未交付」。
+- 新增 0.5.3 量測台 `scripts/rust/bench_v053/`：可重跑的體積、效率與記憶體量測，並把「這個倍數能不能算數」一併判定。使用說明見 `docs/bench-v053.md`。
+- 容器 TestPilot 驗證台新增 `--frontend plugin|standalone|both`（issue 431 最後一項驗收條件）：
+  
+  - 預設 `plugin`，既有命令列、容器行為與報告格式不變；`both` 與 `standalone` 只適用 `--suite realhw`，在同一個容器、同一組假板與設定下，先後以 plugin 與 `python3 -m realhw` 各跑一次 P0＋P1 非破壞性案例。
+  - 兩次之間整組換新假板與 daemon、清空狀態並核對指紋與基準相同，做不到就不比對、整體 `FAIL`；彙整逐案 `verdict`／`category`／`reason_code`，不一致、少一案、多一案、重複列或受測 daemon 身分不同一律整體 `FAIL`，兩邊都是環境不支援算一致並列出數量；總報表新增「雙前端一致性」段。
+  - 審查修正：standalone 結束碼須與逐列結果相符（JSON 全 PASS 但行程非零或被訊號終止不再放行）；起點重置以 plugin 同一個 `TMUX_TMPDIR` 掃 tmux 並再列舉確認、假板家目錄刪不乾淨即視為未恢復；`fcntl` 改為延遲匯入，Windows 可載入執行器的純邏輯。
+- 安裝包附第三方授權清單：版本根的 `THIRD-PARTY-LICENSES.txt` 逐一列出執行檔靜態連結的 Rust 套件、版本、來源、校驗碼與授權全文（Linux 與 Windows 各一份）。清單由 `scripts/rust/third_party_licenses.py` 依 `Cargo.lock` 產生，建包時核對，與相依不符就中止。
+
+### Changed
+- 補充 OpenSpec 版本驗證方式、規格目的與既有互動 console scenario（issue 244）。
+- 新增 issue 270 的 pytest-bdd Linux 試點：由既有 YAML 產生三個 feature，沿用原 runner、harness 與 wire/WAL 判定，加入同步檢查、能力 tags、固定測試相依與 CI 安裝；既有測試留待 1.0.0 之後評估轉換。試點在 Python 最佳化模式（`-O`）下仍保有判定，子行程不汙染外層證據檔，Python 3.10 另裝 `tomli`。
+- 補齊背景工作在沒有 setsid 時的替代方式、WAL 輪替判讀及 stdout 混入 prompt 的排查，並同步 Windows 操作指南（issue 273）。
+- issue 326 登入等待調查：以逐實例交握固定 RX 副本、判定、清空喚醒與進入時鐘等待之間的順序，檢查登入、regex、shutdown 等待及 FakeClock 的通知保留；另以原始 Recover 情境固定 raw RX 與文字發布分開喚醒兩次的順序。鉤子僅存在於 `test-fakes`，未變更登入判定或產品等待行為；原始偶發卡住尚未重現，不能視為已修復。
+- - `docs/share-uart.md` 新增 A1～A9 驗收對照：分開列出 Linux 已執行、原生 Windows 已執行，以及仍未驗、需要實機環境的項目。
+  - `regression/` 登記五支需要實機的分享案例（`f10-share-*`），以 testbed 的 `share_bench` 啟用；沒有對應環境時歸「環境不支援」，不算通過。
+- 新增一頁式的[分享一條 UART](docs/share.md)（issue 414）：怎麼分享、連線、停止與補清，受邀者能做什麼，以及連線碼、公網加密、本機 telnet 入口與 RX 紀錄的安全須知。
+- CI 對 Rust daemon 的黑箱契約測試補跑原本沒有執行的 89 支，並加上守門，測試不會再悄悄從 CI 消失。
+  
+  - **補跑**：`rust-linux-blackbox` 原本只選 `core_portable` 或 `posix_only`，76 支 `cap_posix_pty`、10 支只標資源的 `test_state_file_compat.py` 與 3 支沒有標記的管理面測試因此從未執行。選取改成「排除 Windows 專用」，漏掛標記的測試預設會執行。
+  - **排除清單**：不執行的 40 支逐支列在 `scripts/ci/blackbox_excluded.json` 並附理由；匯總核對實際排除集合與清單完全相同，多一支少一支都失敗，執行時被 skip 也失敗。
+  - **ignored 清單**：被標成 `#[ignore]` 的 cargo 測試，`cargo test` 照樣回報成功。已登記在 L1 鎖的節點原本就由 `tests/test_l1_judge.py` 擋下；尚未登記的測試沒有任何檢查。現在 ignored 的 54 支逐支列在 `scripts/ci/cargo_ignored.json` 並附理由，`cargo_coverage.py` 核對實際結果與清單完全相同。
+- `rust-linux` 由單一 job（約 85 分鐘）拆成平行的 job，每個約 25 分鐘；`rust-linux` 沿用原名作匯總，任何一個 job 失敗、取消或涵蓋不齊都判失敗。
+  
+  - `rust-linux-cargo`：架構邊界、`cargo check`、`cargo test`、Rust 相關 pytest、Stage 1A 委派回歸與 L1.5 smoke。`cargo test` 命令不變、不拆；跑完後由 `scripts/ci/cargo_coverage.py` 以各執行檔的 `--list` 核對每支測試恰好執行一次。
+  - `rust-linux-blackbox`：黑箱契約 harness（原本約 61 分鐘）分 3 批，沿用 `scripts/ci/shard_tests.py` 的分批與核對。診斷 artifact 改為每批一個（`rust-linux-blackbox-diagnostics-<批號>`）與 `rust-linux-stage1a-diagnostics`。
+  - `pytest-shard` 由 9 批改為 8 批，讓一張 PR 的長 job 總數維持在 20 個並行名額內。
+  - 同一 PR 的新推送會取消較舊的一輪 CI（`tests.yml`、`rust.yml` 逐 job，`architecture-html.yml`、`package.yml`、`policy-check.yml` 在 workflow 層級），不再占用並行名額；push、tag、手動觸發、排程與 `release.yml` 都不會被取消，自架 COM 測試也不受影響。
+- CI 的整套 pytest 改成分批平行執行，單次測試的牆鐘時間由約 4 小時降到約 35 分鐘；每支收集到的測試仍在每種環境恰好執行一次，由同名匯總 job 逐支核對。
+- 登記兩項只適用 Rust（0.5.0 起）的行為差異，產品行為不變。來源是 Stage 3 N-01 比對與擁有者 2026-12-22 的裁決。
+  
+  - **BC-43**：session 狀態欄位比 Python 0.4.x 多給資訊。`last_tx_at`／`last_tx_age_s` 在任何送出都更新（含登入探測、human 打字、救援鍵），`last_probe_at` 在 attach 收尾、登入與重探結果、reboot 恢復與 self-test 實際探測時更新；`ATTACHING` 期間開埠後就公開 `attached_real_path`、`vtty`、`console_count`、`console_endpoint`、`rx_*`，但 `console-attach` 仍拒絕。
+  - **BC-44**：`command.submit` 在入列前被拒（太長、含換行、佇列滿）時，回應另附 `session`；`error_code`、提示與 CLI 結束碼不變。
+  - spec 與兩份 SKILL 補上「怎麼判斷板子沒反應」：看 `last_rx_age_s`，不要看 `idle_for_ms`。
+- 0.5.3 執行檔體積第一段（v053 裁決「執行檔體積」S1～S4）：縮小名稱表、移除 regex 的 Unicode 屬性表，發布執行檔改為剝除符號並另行上傳符號檔。
+  
+  - **S1 名稱表**：`\N{名稱}` 仍然支援，解析結果與現行名稱表逐筆相同。CJK 統一表意文字與韓文音節改用規則計算；其餘 35,296 個名稱改為逐塊壓縮的精確資料（約 169 KB），不存在的名稱一律拒絕（見 regex 修正條目）。`unicode_names.tsv` 只作產生來源與測試對照，不再嵌入執行檔；產生器為 `scripts/rust/goldens/gen_pyre_names.py`。
+  - **S2 regex 特徵**：`fancy-regex`、`regex-automata` 不再帶 Unicode 屬性表。Python 的 `\w \d \s \b` 與 IGNORECASE 照舊由 pyre 展開成明確範圍，相容性語料結果不變。YAML `!!timestamp` 的內部樣式改用 `[0-9]`，與 PyYAML 一致：含非 ASCII 數字的時間戳現在回報格式錯誤，而不是年份錯誤。
+  - **S3 符號另存**：`mkbundle.sh --release-bundle` 與 `mkbundle-windows.ps1` 在計算程式碼指紋之前用 `objcopy` 拆出符號檔並剝除執行檔。Linux 以 GNU build-id 配對，並寫入 `.gnu_debuglink`；Windows（PE 無 build-id）在剝除後的執行檔寫入 `.gnu_debuglink`（`.debug` 的檔名與 CRC32），驗證時以它確認同一次建置，`SYMBOLS.json` 另記 SHA-256。執行檔與符號檔必須是該平台的格式，跨平台或另一次建置的符號檔一律拒收。符號檔不放進安裝包，另以 `serialwrap-<版本>-linux-x86_64-debug.tar.gz`、`serialwrap-<版本>-windows-x86_64-debug.zip` 上傳，並寫進外層 `SHA256SUMS`。tag 建置、RC（`publish_rc_assets.sh`）、RC 轉正式版（promote）與 Windows `workflow_dispatch` 補傳都會產生並上傳符號資產；RC 與 promote 共用 `release_assets.py` 的同一份資產白名單，新增 `verify-symbols` 檢查配對。
+  - **S4**：`panic` 維持 `unwind`，`[profile.release]` 的 `opt-level`、`lto`、`panic` 都沒有改。
+- 判斷 console 有沒有外部程式（minicom 等）開著，改成有事件才掃描（0.5.3 效率計畫 C1）。0.5.0～0.5.2 的 Rust daemon 每次判斷都走訪全機 `/proc/*/fd`（約 600 個行程時一次約 30 ms）：閒置時每個 session 每 3 秒一次，`session.list` 與 `health.status` 又對每個 session 各掃一次。
+  
+  - **判定不變**：誰持有、有幾個，仍由原本的掃描決定。Linux 以 inotify 監看 daemon 自己建立的 vtty，事件只回答「上次掃描之後有沒有人開過或關過」。沒有事件就沿用上次結果；有事件就當下掃一次，100 ms 後再掃一次才算穩定。掃描期間不持鎖，建立 PTY、移除監看與其他查詢不必等這次掃描。
+  - **事件不可靠時退回每次都掃**：inotify 建立失敗、佇列溢位、監看被非預期移除、讀取失敗，以及沒有 inotify 的平台。退回與恢復各記一行 WARNING。沒有事件時仍保底掃描：上次結果中有 daemon 監看的 vtty 有人開著時每 60 秒一次，否則每 600 秒一次（全 daemon 共用一個開關，合計不隨 session 數增加；有持有者時等於每 60 秒多一次約 30～50 ms 的全機掃描，0.5.2 是每個 session 每 3 秒一次）。保底結果與事件推得的狀態不同時記一行 WARNING，同一次差異只記一次，持有者沒有變化時不記。
+  - **一次請求最多走訪 `/proc` 兩次，不隨 session 數增加**：`session.list` 每次請求的 console 持有者掃描最多一次，所有 session 共用同一份結果。`health.status`（`daemon status`）每次請求的持有者掃描最多一次（穩態命中快取）、serialwrapd 行程列舉最多一次，合計最多兩次；1、4、8 個 session 的次數相同。0.5.2 在 8 個 session 時約 17 次（持有者掃描 8 次、列舉 1 次、每個 tty 的 multi-open 檢查各再列舉一次）。
+  - **只有 daemon 掛事件開關**：開關由 `serialwrapd` 的組裝點注入，`serialwrap` CLI 不連結這段程式，CLI 的持有者查詢照舊每次都掃。
+  - **已知限制**：IN_CLOSE 在核心放掉最後一個 file 參照時才送出。(1) 多執行緒程式在另一條執行緒卡在 `read()` 時關閉 vtty，fd 立刻從 `/proc` 消失，關閉事件要等那個 `read` 返回（UART 有資料進來）才送出，這段期間仍算有人開著；0.5.2 在 3 秒內看到已關閉，本版要等到有 RX，或最長約 60 秒的保底（再加最多一個 3 秒的 hub 週期）；這是與 0.5.2 仍有的差異。minicom、picocom、screen、tio 是單執行緒，不受影響。(2) 以 SCM_RIGHTS 把 vtty 的 fd 傳給別的行程時，傳遞途中沒有行程持有、接收端取得時也沒有開啟事件；途中剛好有別的事件觸發掃描時，會記成沒有人持有，直到下一個事件或保底掃描（此時已記成沒有持有者，保底為 600 秒）。
+  - 錯誤碼、JSON 欄位、WAL 不變。Windows（TCP console、com0com）不受影響。
+  - **體積**（ff19ef75，release、`strip` 後，對 main dded13da 同法建置）：daemon 6,081,120 bytes，多 16,912 bytes；CLI 3,611,480 bytes，少 208 bytes（`nm` 查無 ScanGate、inotify 符號，只有 trait 預設方法 `scan_gate_stats`，回 `None`）。
+  
+  **量測**（2026-12-25 23:01～23:51；release、剝符號；本分支 022e3dc0、main dded13da、0.5.2 三方交錯，逐輪對調先後；依編排者裁決，load ≤ 10 的輪次採計，量測期間 load 5～10、行程數 588～619。倍數為逐輪配對比值的中位數。有效輪少於 5 輪的列標為**初步**，正式數字由編排者在發布前的安靜時段以最終版本統一重量。之後的修正只動鎖內的時間戳讀取、保底比對前多讀一次事件、daemon 端的組裝與有持有者時的 60 秒保底，未重量時間類數字。表中閒置情境沒有 console 也沒有持有者，60 秒保底不會觸發）：
+  
+  | 項目 | 有效輪 | 本分支 | main dded13da | 0.5.2 | 本分支／main |
+  |---|---|---|---|---|---|
+  | 閒置 1 session：CPU（ms／60 s） | 3（初步） | 426 | 1,076 | 1,064 | 0.394 |
+  | 閒置 1 session：user-space 指令數（／60 s） | 3（初步） | 2,891 萬 | 4.72 億 | 4.21 億 | 0.061 |
+  | 閒置 8 session：CPU（ms／60 s） | 2（初步） | 856 | 7,445 | 6,169 | 0.115 |
+  | 閒置 8 session：user-space 指令數（／60 s） | 2（初步） | 6,919 萬 | 37.4 億 | 33.6 億 | 0.019 |
+  | 閒置喚醒（次／s，1／8 session） | 3／2（初步） | 184.6／396.8 | 184.6／399.6 | 184.6／397.1 | 1.000／0.993 |
+  | `session.list` p50（ms，1 session） | 4（初步） | 0.256 | 29.9 | 30.3 | 0.009 |
+  | `session.list` p50／p99（ms，8 session） | 1（初步） | 1.32／1.84 | 249／322 | 238／263 | 0.005／0.006 |
+  | `session.list` 每次指令數（8 session） | 1（初步） | 191 萬 | 1.86 億 | 1.66 億 | 0.010 |
+  | 開關 vtty 後第一筆 `session.list`（ms，8 session） | 1（初步） | 31.5 | 244 | 232 | 0.129 |
+  | `daemon status` p50（ms，1／8 session） | 4／1（初步） | 8.6／10.8 | 48.2／305 | 47.3／323 | 0.180／0.035 |
+  | 8 session 到 READY（ms） | 4（初步） | 119 | 505 | 497 | 0.237 |
+  | 守門：1 session 到 READY（ms） | 5 | 80.2 | 84.1 | 76.9 | 0.933（0.874～1.104） |
+  | 守門：RPC ping p50（µs） | 4（初步） | 134.0 | 134.9 | 132.7 | 0.999（0.944～1.055） |
+  | 守門：console 回顯 p50（ms） | 4（初步） | 0.656 | 0.653 | 0.672 | 0.998（0.953～1.097） |
+  
+  - 4 session 的 `session.list` 是在前一版 bdf4a17c 量的（2 輪，初步；穩態查詢路徑與 022e3dc0 相同）：p50／p99 為 0.769／0.977 ms，main 為 123／135 ms，0.5.2 為 119／131 ms。
+  - 守門三列的中位數在 1.05 倍內，但單輪上限分別為 1.104、1.055、1.097，超過 1.05；量測時 load 5～10，超過 brief 的 4。
+  - 閒置 0、4 session 與 8 session 的 `health.status` p50 本次沒有量。時間類數字在負載下分散，正式數字待發布前的安靜時段重量。
+  - 量測期間各方 daemon.err 都沒有出現事件開關退回或保底不一致的 WARNING。
+- - 命令輸出及 WAL mirror 的文字清理改為位元組區段處理；不需轉換時可借用原文，維持既有 UTF-8、ANSI、CR、退格及控制字元語意。新增 100,000 組逐批隨機對打、配置次數及 Python golden 防線（計畫 C3）。
+- - prompt 候選分類器沿用區塊清理的借用結果，避免對無須清理的命令輸出配置整段副本；新增直接監測正式分類器的 T2 配置回歸，維持既有分類與秘密遮罩判定（計畫 C3）。
+- 降低背景擷取結案並讀回之後常駐的記憶體：
+  
+  - 讀回大量擷取內容（一條連線累積 256 KiB 以上）後，在讀完或連線結束、回應已寫出並釋放時，把配置器留著的空頁還給系統。沿用既有的落地檔寫入執行緒；它不在時由該連線的執行緒整理，不新增執行緒或定時工作。
+  - 組裝 RPC 回應時搬移內容，不再把整份回應多複製一次。
+  
+  保留份數、內容、分頁位置與丟棄計數不變。
+- - sw-cli 清空子行程環境的測試只在量測時傳遞 `LLVM_PROFILE_FILE`，讓既有六次 CLI 呼叫的覆蓋率計數進入指定池；產品啟動行為與環境隔離斷言不變。
+- 命令完成判定不再依輸出長度建立逐字元位置表。先前 16 KB 的輸出，每個命令要為折行表、回顯比對表與多份字元陣列配置約 4.4 MB 暫存，每張都超過配置器的 mmap 分界，於是反覆映射、缺頁再解除。現在：
+  
+  - 折行標記只記出現的位置；第一行就是完整命令回顯時直接比對，不為其餘輸出建立索引。
+  - 尾行 prompt 的判斷只取最後一行，判定過程共用同一份清理後文字，只在交出結果時複製一次。
+  - 取較早一批發布的內容時，只複製到該批為止的文字。
+  
+  命令輸出、判定方法與 prompt 學習結果不變。
+- 補上 sw-core 約 600 行未測路徑（保管權交接、停止回收、別名與綁定、登入結果收尾、持久化失敗回覆），並移除已被前置條件涵蓋、不可能執行到的分支；正式版行為不變。
+- 補齊 CLI 的 `setup` 更新與回滾、交接、profile 遷移及其餘命令的測試。不改產品碼。
+- 補齊 Rust 測試覆蓋率，並讓 CI 在 Windows 量測覆蓋率；規則與結果見 `docs/rust-coverage-v053.md`。不改產品碼。
+- 新增覆蓋率量測工具、豁免檢查器與 CI（`scripts/rust/coverage_v053/`、`docs/rust-coverage-v053.md`）。不改產品碼。
+- 每個 session 的固定記憶體配置縮小（0.5.3 記憶體計畫 D1）。佇列容量、優先序、先後順序、滿載行為與所有 RPC 回應都不變。
+  
+  - control、safety 與 TX 工作佇列的每一格只放一個指標，內容另外配置、取出即釋放（M1）。每格由完整的事件內容縮成 16 bytes：容量 256 的 control、safety 佇列各由 201,344 bytes 降為 4,736 bytes，TX 工作佇列由 23,680 bytes 降為 1,664 bytes（heap 追蹤）。
+  - `deferred_control` 與資料佇列改為用到才配置，上限照舊；一陣大量輸入過後，多出的容量在取完後還回去（M2）。修正前每個 session 建立時就先配置好容量 1024 的資料佇列與預留 256 格的 `deferred_control`；heap 追蹤中建立 session 的呼叫點由 308,464 bytes 降為 25,320 bytes（差額約 283 KB，未逐筆拆分）。
+  - 事件處理執行緒改為有事件時才建立，上限仍為 8；沒有事件規則時一條也不建，閒置 60 秒的執行緒會收回（M4）。60 秒遠長於事件之間的一般間隔，連續事件會沿用同一條執行緒；第一個事件額外延遲約 50 µs（單元測試 20 次的中位數）。建立執行緒失敗時，該事件記為 `fire_failed`，原因為 `can't start new thread`，並釋放名額，daemon 不會中止。
+  - 命令紀錄改用固定欄位的結構保存，只在回應時組成字典（M3）。1,000 筆命令後，保留的每筆紀錄由約 4,068 bytes 降為約 579 bytes（單元測試以計數配置器量測，daemon 層的 1,000 筆命令列這次沒量到）；`command.get` 等回應與修正前逐位元組相同。
+  
+  1 個 READY session 相對 0 個 session 多出的存活配置（heap 追蹤，release；兩邊各 3 次，其中 2 次完全相同、另 1 次少 96 bytes，下列取相同的 2 次；2026-12-25 21:09～21:11 量，當時 load 7.7～9.1；配置筆數與 bytes 不受負載影響）：由 879,634 bytes 降為 184,018 bytes。其中 100,185 bytes 是已編譯的 regex 與其比對快取，179 bytes 是 RX 視窗內容；扣除兩者後還剩 83,654 bytes，未達 60 KB 的目標。剩下的主要是建立 session 呼叫點的 30 筆配置（25,320 bytes，未拆細）、TX writer 的 settle 佇列（約 4.7 KB）、control／safety／TX 工作佇列（約 11 KB）與 human console hub 的緩衝（約 7.7 KB）。
+  
+  daemon 剝除符號後增加 2,456 bytes。
+  
+  量測台（`python3 -m scripts.rust.bench_v053`，release、剝符號，與 main dded13da 逐輪交錯、逐輪對調先後，各 6 輪，2026-12-25 22:07～23:27）。全程主機 load 都在 4 以上（4.9～35.6），依計畫條件全部作廢；下列依編排者同日的量測條件（load ≤10 的輪次可用；記憶體列直接採用）列出，正式數字待安靜時段重量：
+  
+  | 項目 | main dded13da | 本版 | 說明 |
+  |---|---:|---:|---|
+  | 匿名記憶體，0 session | 1,148 KB | 988 KB | 6 輪中位數；各輪 984～988 KB |
+  | 匿名記憶體，1 READY | 2,642 KB | 2,100 KB | 6 輪中位數，6 輪 load 皆 ≤10 |
+  | RSS，0 session | 7,154 KB | 7,090 KB | 6 輪中位數 |
+  | RSS，1 READY | 9,738 KB | 9,104 KB | 6 輪中位數 |
+  | 守門：全速 RX CPU | — | 候選／基準 1.028 | load ≤10 的 4 輪配對比值中位數，範圍 1.006～1.061 |
+  | 守門：大輸出命令 CPU | — | 候選／基準 0.983 | load ≤10 的 4 輪，範圍 0.935～1.072 |
+  | 守門：16 KB 命令 CPU | — | 候選／基準 0.968 | load ≤10 的只有 2 輪，範圍 0.957～0.978 |
+  
+  匿名記憶體的 1 READY − 0 session 由約 1,494 KB 降為約 1,112 KB；heap 存活配置省下的約 700 KB 只有約 380 KB 反映在匿名記憶體，差距的來源這次沒有拆分（可能是執行緒的 glibc arena 與堆疊，未量證）。調查報告第 2 節的 0.5.2 數字（量法不同，只作對照）：0 session 匿名 956 KB、RSS 8,252 KB；1 READY 匿名 2,580 KB、RSS 11,472 KB。4／8 READY、1,000 筆命令後、RX 100 MB 後、RPC ping、console 回顯與啟動時間這次沒有量到。
+- background 命令的擷取內容與完成命令的大輸出改放磁碟（0.5.3 記憶體計畫 D2）。`command.result_tail`、`command.get` 的回應與修正前逐位元組相同：cursor、`dropped_chunks`、`lost`、上限、截斷、多位元組字元與換行全部不變，只換存放位置。
+  
+  - 落地檔放在 `<state_dir>/spool/`（預設 `~/.local/state/serialwrap/spool/`，不放 `/run`、`/tmp`；WAL 目錄改放別處時跟著放在 `<wal_dir>/spool/`），目錄 0700、檔案 0600（Windows 的落地檔建立當下即只有擁有者可讀，不繼承父目錄的 ACL），檔名 `swsp-<實例>-<c|o><序號>.spool`。目錄已存在而權限較寬時收緊為 0700。目錄本身是符號連結、不是目錄或不屬於本人時拒用，全部留在記憶體。所有操作都相對於開啟後的目錄 handle，不跟隨符號連結，建檔一律 `O_EXCL`。
+  - capture 的每段 RX 依約 1 MiB 一個檔寫出，記憶體只留每段的檔案、位置、bytes 與字元數（每段 32 bytes）、計數與尚未寫出的段。完成命令的 `stdout` 超過 1024 bytes（UTF-8）才落地，小輸出照舊放記憶體。
+  - 門檻依據：落地紀錄每筆固定留 146 bytes，與輸出大小無關（`v053_spool_mem` 以計數配置器量測 1,025～100,000 bytes 各 512 筆）。1024 bytes 時記憶體省 86%。門檻再低，省下的不到 1 KB，每筆命令卻要多一次建檔、寫入與刪檔。
+  - 寫入只在一條寫入執行緒上做，有工作才建立，閒置 10 秒收回。RX 與 session actor 只把內容放進記憶體並排工作。慢磁碟時來不及寫的內容留在記憶體，仍受原本的上限約束（注入每次寫入停 1 秒：RX 不漏，另一個 session 不受影響）。
+  - 寫不進磁碟（磁碟滿、目錄不可寫、寫到一半失敗）時，該份擷取之後全留記憶體，上限不變，已寫出的部分照舊從檔案讀，每份擷取只記一次 WARNING。讀取失敗時 `command.result_tail`／`command.get` 回 RPC 例外（`EXCEPTION`），不回空內容。
+  - 擷取或命令紀錄被淘汰、session 結束時刪除對應的檔；daemon 停止時全部刪除；被強制終止留下的檔由下次啟動清掉。`wal reset` 與 `session clear` 不刪，和修正前一樣，擷取照舊讀得到。清理只刪專用目錄內名稱完全符合、屬於本人的一般檔案。共用同一個 state 目錄的第二個 daemon 拿不到目錄鎖，全部留在記憶體，也不碰目錄內的檔。daemon 停止時清完落地檔即交出目錄鎖（不等行程結束），交出後不再建立、刪除或列出目錄內的檔。下一次啟動的是不含落地檔的舊版（0.5.2 以前或 Python）或改用別的 state 目錄時，被強制終止留下的檔不會自動清掉。
+  - 內容搬到檔案後釋放的記憶體，glibc 通常留在 arena 內。寫入執行緒在兩個時點以 `malloc_trim(0)` 還給系統：佇列清空且搬出至少 1 MiB 時（兩次至少隔 1 秒），以及閒置收回前。A/B 各 3 輪中位數：1 份擷取 6,716 → 5,396 KB，5 份 8,488 → 7,016 KB，512 筆 4 KB 輸出 4,276 → 3,540 KB。
+  - 儲存機制（寫入執行緒、段索引、命令輸出）放在 `sw_pal::spool`，sw-core 重新匯出。原因：sw-core 的 release 為熱路徑調成 opt-level 2，這段不是熱路徑，在 sw-pal（opt-level z）編譯，daemon 增量由 49,888 bytes 降到 37,000 bytes。
+  
+  daemon 剝符號後增加 37,000 bytes，**超過 25 KB 的守門**，經編排者裁決接受；CLI 增加 40 bytes（以上為 4c47bd59 的建置）。測試專用的方法與分支改為只在 test-fakes 下編譯之後的體積尚未重量（由整合時的 release 建置量測）。
+  
+  CPU 守門（`bench_v053 rx --only rx_full`；0602d2b8 與本版各 5 輪交錯，2026-12-26 04:05～04:28；受測本版為 4c47bd59 的 release 建置，之後的 commit 只動測試用計數、孤兒行判斷與停止時交出目錄鎖，不在 RX 與大輸出的路徑上）。CPU ms／MB，5 輪中位數（範圍）：
+  
+  | 項目 | 0602d2b8 | 本版 | 本版／0602d2b8（中位數） | 逐輪比 |
+  |---|---:|---:|---:|---:|
+  | 全速 RX（20 MB） | 78.98（75.19～81.31） | 76.86（75.45～79.72） | 0.973 | 0.933～1.018 |
+  | 大輸出命令（前景 `cat`，4 MB） | 123.71（111.10～126.56） | 115.15（108.18～119.93） | 0.931 | 0.874～1.037 |
+  
+  - 兩項都在 1.05 倍以內，每一輪也都在 1.05 倍以內。
+  - load 5.2～10.4，超過 10 的只有基準第 2 輪（10.4）；量測期間同機另有編譯。量測台自己的 load 上限是 4，報告因此判 INVALID（大輸出命令另因基準各輪差距 12.5% 超過 10%），這裡依「load ≤10 可用」照實列出原始輪次。
+  
+  量測（release、剝符號；0.5.2、0602d2b8 與本版逐輪交錯、逐輪輪轉並交替反轉先後，各 5 輪；PTY 假板，`cat 10000000` 以 background 模式執行，等擷取結束；最後一筆工作後 15 秒取樣，此時寫入執行緒已閒置收回；2026-12-26 02:30～03:14。load 4.9～33.9，超過 10 的只有最後一輪 rx50 的 3 格；記憶體列依 D1 的前例照用）。匿名記憶體，5 輪中位數（範圍）：
+  
+  | 項目 | 0.5.2 | 0602d2b8 | 本版 |
+  |---|---:|---:|---:|
+  | 1 份滿載擷取（10 MB RX） | 12,104 KB | 10,976 KB | 5,936 KB（5,200～6,072） |
+  | 5 份滿載擷取（50 MB RX） | 29,440 KB | 29,296 KB | 7,096 KB（6,876～7,232） |
+  | 512 筆 4 KB 輸出 | 9,580 KB | 6,300 KB | 3,520 KB（3,492～3,600） |
+  | 512 筆 100 KB 輸出 | 58,500 KB | 55,296 KB | 5,068 KB（4,628～5,216） |
+  | 對照：50 MB RX、沒有擷取 | 4,880 KB | 4,292 KB | 4,376 KB（4,144～4,948） |
+  
+  RSS（同一取樣，中位數）：1 份擷取 20,796／18,168／13,200 KB，5 份 38,144／36,388／14,308 KB，512 筆 4 KB 18,220／13,392／10,764 KB，512 筆 100 KB 67,072／62,432／12,296 KB（0.5.2／0602d2b8／本版）。
+  
+  - 512 筆 4 KB 輸出：比 0.5.2 少 63%，達「至少少一半」的目標。
+  - 5 份滿載擷取：**未達 ≤2,970 KB（0.5.2 的十分之一）的目標**，為 0.5.2 的 24%。
+    - 同樣灌 50 MB RX、但沒有擷取時，三個版本都留下 4.3～4.9 MB，已超過目標。這部分是 RX 路徑在灌入期間的暫存（峰值 RSS 約 11 MB）事後沒有還給系統，不屬於擷取內容，本項沒有處理。
+    - 本版 5 份擷取比對照多 2.7 MB，修正前多 25.0 MB；多出的部分推測是灌入期間擷取的段暫存在記憶體造成的碎片（峰值 RSS 約 20 MB），未量證。
+- 加快診斷與狀態查詢：
+  
+  - `doctor` 約由 85 ms 降到 33 ms（參考值）：Python 與 PyYAML 只啟動一次直譯器檢查，並和其他檢查同時進行；輸出順序、內容與逾時不變，其中一項失敗、中斷或逾時不影響其他結果。
+  - 安裝包附上 PyYAML 的編譯檔，內容可重現並列入 `SHA256SUMS`。
+  - `health.status` 與 `daemon status` 每次查詢只掃描一次行程，8 個 session 時約快一倍；每次仍重新掃描，不沿用舊結果。
+- 閒置時不再定時輪詢：session 管理、回收、事件比對、裝置送達與 ttyMCU 端點改成有事件、停止通知或真正到期才醒。沒有板子時每秒喚醒由約 100 次降到 22 次，一塊板子時由約 175 次降到 53 次（參考值）。各項期限、重試間隔與停止時限不變。
+  
+  正式版另留 30 秒一次的保底檢查：醒來發現有工作就照常處理，只記一行 DEBUG；`health.status` 沒有新增欄位。RPC 連線、session 執行緒、裝置監看、接收執行緒與 console 的輪詢由後續變更處理。
+- daemon 閒置時不再定時醒來輪詢：RPC 接受連線與保持開啟的連線改為有資料或停止通知才醒，Linux 的裝置偵測改用 inotify，插拔時立即掃描（50 ms 內的連續變動合併成一次），沒有變動時每 30 秒保底掃描一次；監看失敗時自動退回每秒掃描並記一次 WARNING。連線數或檔案描述元用盡時保留等待中的連線，不再丟棄已接受的請求。
+- 板子接著但沒有動靜時，daemon 幾乎不再醒來：
+  
+  - 每多接一塊板子，每秒喚醒由約 12 次降到 1 次以下（參考值）。接收資料、console、登入重探、背景擷取與命令等待都改成有資料、有人操作或真正到期才醒，另留 30 秒一次的保底檢查。
+  - 沒有開著 console 時不再每 3 秒掃描。minicom、picocom、screen、tio 關閉後的偵測時間不變；多執行緒的終端程式最長可能約 60 秒才被發現（BC-48）。
+  - Linux 只在序列裝置的路徑變動時重掃，`/tmp` 之類的其他檔案變動不再觸發。
+  - 首次自動重新探測不會再多等近一秒；交接取消後，被暫停的期限會立即恢復。
+  - 命令期限、靜置判定、密碼遮罩與擷取內容的規則不變。
+- 發布執行檔改用 fat LTO、分 crate 最佳化等級、ICF 與 RELR 連結，並讓同一 commit 的正式建置逐位元組可重現；`panic` 維持 `unwind`。設定與量測見 `docs/rust-link-size.md`。
+- 降低 daemon 的常駐記憶體（Linux）：
+  
+  - 私有記憶體明顯減少，正式量測見 `docs/release-0.5.3.md`。
+  - 做法：執行緒共用較少的記憶體區、背景擷取結束後歸還索引與空頁，命令執行期間保留少量頁面重複使用。沒有新增執行緒或定時工作。
+  - 大型擷取結束時的整理移到放行接收之後，不會擋住下一筆 UART 讀取。
+  - 命令輸出、游標與保留數量的規則不變。
+- 補上 Windows 平台層約 400 行未測路徑（序列讀寫與取消、登錄讀寫、子行程終止、RPC 連線、檔案操作、console 多工），每項都核對結果。兩個平台合計覆蓋率 95.39%，每個模組都在 90% 以上，達成 0.5.3 的目標；之後低於 95%／90% 會被擋下。產品行為不變。
+- 補強 sw-proto 的 YAML、Python 相容語意、設定轉型、release manifest 安全檢查與 session 錯誤字串測試，保留 Python 3.12／PyYAML 6.0.3 產生的輸入與期望值。
+- 0.5.3 測試決定性：Python 測試不再用短的實時上限等另一條執行緒。只改測試與測試替身，產品行為不變。
+  
+  - 新增 `tests/wait_limits.py`：`EVENT_WAIT_S`（30 秒，外層安全網）、`GATE_HOLD_S`（300 秒，內層閘門）、`join_or_fail`、`join_reprobe_or_fail`、`wait_until`。機器忙時另一條執行緒一兩秒內排不到，不再被誤判成產品錯誤。
+  - 內層閘門（替身扣住、等主測試放行）一律長於外層等待，避免內層先逾時讓流程改走另一條路。
+  - 被外層等待包住的產品期限（drain、reboot recovery）在相關案例中一併拉長，只留直接路徑能讓斷言成立。
+  - `join` 之後補上存活檢查，卡住的執行緒不再悄悄放過。
+  - 上限本身是判準的地方保留短值並註明理由，能改成直接證明的（不等 nonce、不持鎖排空）改用呼叫紀錄斷言。
+  - 新增守門測試 `tests/test_wait_limits_guard.py`：`tests/` 內解析得到 3 秒以下的等待（含產品的 `wait_for_regex`／`wait_for_regex_from`、`subprocess` 的 `timeout=`、`range(a, b)` 次數輪詢）必須登記理由；`tests/contract_blackbox/` 在 Stage 3 凍結清單內，本次不修改，只逐檔記筆數。
+- CI 的 re2 測試由單一 job 改成 2 批平行，避免較慢的 runner 碰到 60 分鐘上限。
+  
+  - `pytest-re2-shard` 沿用 `scripts/ci/shard_tests.py` 的分批，每批各自安裝 google-re2 並收集整套測試，再從可能受 re2 影響的檔案中只跑自己那批；`pytest-re2` 沿用原名，改為匯總，核對兩批合起來恰好各執行一次。缺批、漏跑、重複、範圍不同、有一批失敗或被取消都判失敗。
+  - `release.yml` 的 `publish-pytest-re2-shard`、`publish-pytest-re2` 使用相同結構，`publish` 仍等匯總通過才發布。
+  - 分批改用 re2 專用權重（`linux-re2`），每批預估 34 分鐘；「每批不超過 35 分鐘」的測試一併檢查這個 job。
+- daemon 的正規表示式只編譯一次（0.5.3 效率計畫 C2）。0.5.0～0.5.2 的 Rust daemon 每筆命令會重編 5 次正規表示式（profile 的 prompt 2 次、`echo b > /proc/sysrq-trigger` 判定 3 次），帶 `--completion-regex` 時該樣式再重編 5 次；登入一次會重編 prompt 與 bootloader prompt 十多次；開機靜默期每收到一塊 RX 都重編 login、prompt、`boot_done_regex` 與 bootloader prompt，靜默期的 CPU 用量因此大幅上升。
+  
+  - profile 的 `prompt_regex`、`login_regex`、`password_regex`、`boot_done_regex` 與 `bootloader_prompts` 在 template 建立或更換時編好，session、命令執行、登入流程與檔案傳輸共用同一份。內容相同的 template 共用；template 換掉後改用新樣式，舊樣式在不再被使用後釋放。
+  - `--completion-regex` 每筆命令只編一次：RPC 檢查、排入佇列、執行前檢查與完成判定共用同一份結果。
+  - 固定樣式（`echo b > /proc/sysrq-trigger` 判定、U-Boot 預設 bootloader prompt、檔案傳輸的固定樣式、永不命中的 `(?!)`）在行程內只編一次。
+  - 比對結果、錯誤碼與錯誤訊息、ReDoS 拒絕條件都不變；不合法的樣式也只編一次，各處照舊略過、回錯或改用永不命中的樣式。
+  - 仍會在執行期編譯的只有每次產生的樣式：READY probe 的 nonce、self-test 的標記，以及 event 規則註冊時的樣式。
+- regex 引擎只留需要的，daemon 與 CLI 分開建置（0.5.3 執行檔瘦身 E2 第二項，裁決 R1～R6、R8）。`fancy-regex` 0.16.2 固定開啟 `dfa`、`hybrid`、`nfa-backtrack`，兩支執行檔都帶了用不到的引擎；現在 daemon 只帶 lazy DFA 與字面前置過濾（PikeVM 後備），CLI 只帶 PikeVM。
+  
+  - **副本**：`vendor/fancy-regex` 是 crates.io 0.16.2 的逐檔副本（`[patch.crates-io]`），只改 `Cargo.toml` 的特徵清單；`vendor/fancy-regex.upstream.json` 登記上游 `.crate` 與每個檔案的 SHA-256，`tests/test_vendor_fancy_regex.py` 核對。第三方授權清單註明它是副本。
+  - **特徵**：`sw-proto` 新增 `regex-lazy-dfa`、`regex-perf`，`sw-core` 轉送，只有 `sw-daemon` 開。lazy DFA 放棄或反覆清快取時自動退回 PikeVM，結果不變（`regex_engine_fallback` 以 CPython 的結果驗證起點版本、PikeVM、lazy DFA 三者一致）。
+  - **分開建置**：cargo 會合併同一次建置的特徵，所以 `mkbundle.sh`、`mkbundle-windows.ps1`、`release.yml`、`tests.yml` 都改成 daemon、CLI 各自呼叫 cargo；執行檔內嵌 `SW-REGEX-ENGINE=` 標記，建包時由 `scripts/rust/check_regex_engine.py` 核對標記與引擎程式碼，不符就中止。合併建置的 CLI（帶著 lazy DFA）會被擋下。
+  - **R6 停損**：只留 lazy DFA 時，大量事件規則一列的 CPU 為起點的 1.18 倍，超過 1.1 倍，所以 daemon 加回字面前置過濾（`perf`）；加回後七列（131,072 字元視窗兩種、事件規則、16 KB 命令、持續 1 MB/s、全速接收、Unicode 最壞情況）中位數比值 0.98～1.03。
+  - **體積**（剝符號後）：Linux daemon 7,800,048 → 7,600,720，CLI 5,564,912 → 4,881,528；Windows（交叉編譯）daemon 7,339,008 → 7,149,056，CLI 5,322,752 → 4,672,000。離目標（daemon 約 5.07 MB、CLI 約 3.61 MB）還有缺口，其餘由下一項建置設定處理。
+  - **測試與 CI**：`cargo test -p sw-proto` 在 PikeVM 與 daemon 引擎兩種組合下各跑一次，CI 多一步 PikeVM 的 sw-proto 測試（約 1 分鐘）。分開建置讓乾淨的 release 建置多約 20～45 秒。同一 commit 在兩個全新 target 目錄建出的剝除執行檔、符號檔與 `SYMBOLS.json` 逐位元組相同。
+  - 說明見 `docs/rust-regex-engines.md`。Windows 只做過交叉編譯驗證。
+- GitHub Release 頁面可以只放摘要：`CHANGELOG.md` 的版本段落有 `<!-- release-page-end -->` 標記時，頁面只取標記之前的內容，逐項變更以連結提供。另修正 Windows 安裝包在發布流程中因輸出位置落在原始碼目錄內而建不起來。
+- 降低 Linux 上每筆 RPC 的固定成本：
+  
+  - 連線自己記住讀取期限，不再於每次讀取前向核心查詢（`getsockopt`），每筆請求少 1 次系統呼叫。
+  - 接受已就緒的連線時不再多查詢一次可讀狀態（`poll`），每條新連線少 1 次系統呼叫。
+  
+  等待下一筆請求仍是每次 1 次 `poll`。改為直接阻塞在讀取上可以省掉它，但 Unix socket 會因此每筆多一次喚醒、往返變慢，所以不採用。逾時、停止、對端關閉、半關閉與錯誤碼不變；Windows 不變。
+- 接收板子輸出的 CPU 成本降低：WAL 一行直接組成、不再逐筆重建健康資訊；WAL 與 mirror 檔在連續接收時只各查一次路徑，每 50 ms 或一有異常就做完整檢查，外部刪檔照樣偵測得到；沒有人開 console 時，console 不再因為每一小段資料醒來，有人看時第一段立即顯示、後續 50 ms 內合併。WAL 與 mirror 的內容逐位元組不變。
+- 降低 115200 等低速接收的 CPU：沒有人在看、沒有工作在等板子輸出時，16 ms 內連續到達的小段合併成一筆寫入 WAL 並處理一次；隔了一段時間才到的第一段仍立即處理。有 console 連線、命令執行、登入、背景擷取、log 擷取、lease、停止或 release，以及有啟用中的事件規則時，維持逐段即時處理。WAL 的內容與先後不變（包含不同 COM 之間）；行程被強制終止時，最多比以前多遺失 20 ms 內的輸出。只在 Linux 生效，Windows 不變。
+- 合併重複的排序、JSON 與文字處理程式碼，Linux 正式版 CLI 與 daemon 剝除符號後都降到 0.5.2 的十分之一以下；建置時體積超限會失敗。既有命令、Unicode 處理與錯誤診斷不變。
+- Linux 安裝包瘦身：`py/` 不再內附直譯器複本與 pip，Linux release 另發 `.tar.xz`。
+  
+  - **啟動檔**：`py/bin/python3` 改為內容固定的 bash 啟動檔（`#!/bin/bash -p`），以 `exec -a` 執行主機的 `/usr/bin/python3.12`，與 0.5.2 venv 綁定的直譯器相同。`sys.prefix`、`sys.executable`、`-I -B`、PyYAML（含 C 擴充）、結束碼與 SIGTERM／SIGINT 行為與 0.5.2 相同。主機沒有 `/usr/bin/python3.12` 時，stderr 印一行說明（`sudo apt install python3.12`）並以 127 結束。可觀察差異：daemon 等 Python 行程的 `/proc/<pid>/exe` 變成 `/usr/bin/python3.12`，argv[0] 仍是 bundle 內的 `py/bin/python3`。
+  - **`py/` 內容**：不含 pip、`python`／`python3.12` 複本、`activate` 腳本、`include/`、`lib64` 與 `__pycache__`；兩份 `sw_core` 保留。`py/` 改由 `scripts/rust/bundle_python_runtime.py` 組出，`pyvenv.cfg` 固定五個鍵且不含建置路徑。
+  - **身分核對**：Stage 3 的 daemon 身分核對、`release_check` 的殘留行程掃描與部署檢查認得啟動檔：argv[0] 須解析到本安裝的啟動檔，且行程 image 為主機直譯器，才判為本安裝的 daemon；主機上其他 `python3.12` 行程不再被當成本安裝的 daemon。0.5.2 複本的核對規則不變。
+  - **xz 發布**：Linux 同時發布內容逐檔相同的 `.tar.xz` 與 `.tar.gz`，兩者都列入 `SHA256SUMS`；tag、RC、升級正式版與補傳四條發布路徑都帶上 xz。`install.sh` 主機有 `xz` 時取 `.tar.xz`，沒有時取 `.tar.gz`，兩者都核對 `SHA256SUMS`；雜湊不符時直接失敗，不退回 gzip。0.5.2 以前的 `install.sh` 照舊取 `.tar.gz`。`install.sh --bundle` 接受 `.tar.xz`。
+  - **可重現**：Linux 壓縮檔由 `release_assets.py package-linux-bundle` 產生（PAX、條目排序、uid／gid 0、mtime 取 manifest `created_at`）；manifest 的 `created_at` 改為 HEAD 提交時間，同一組執行檔組兩次包內容與雜湊相同。Windows manifest 同樣改用提交時間；Windows zip（tag 路徑的 `mkbundle_windows.py zip` 與 RC 路徑的重新封裝）的條目時間改取 manifest `created_at`，不受檔案時間影響。
+  - Windows zip 根 `bin\` 的 exe 複本仍保留：`p7_gate_report`、`smoke-windows-bundle.ps1`、`release_assets.py` 與 `mkbundle-windows.ps1` 都會讀取它。
+- 0.5.3 整包放慢掃描（`SERIALWRAP_TEST_SETTLE_DELAY_MS`）的後續處理：只改測試與 `test-fakes` 下的測試替身，正式產物不變。
+- `daemon start`、`doctor`、`setup` 更快：
+  
+  - 啟動後立刻詢問 daemon 是否就緒，間隔由 5 ms 逐步拉長到 50 ms；之前固定每 200 ms 問一次。
+  - 同一次命令內，同一個檔案只讀取計算一次雜湊；安裝後的重新驗證照樣保留。
+  - daemon 剛回應就結束時，會正確回報啟動失敗，不再誤報成功。
+  - `doctor` 查詢 daemon 的期限由 0.5 秒改為 2 秒，session 多時不再誤報連不上。
+- 主機行程多時，daemon 啟動到 `session.list` 看見全部 session 為 READY 的時間縮短：約 130 個行程時，4 個 session 由 39.4 降為 24.5 ms（0.5.2 為 38.4），8 個由 88.1 降為 59.3 ms（0.5.2 為 91.6），1 個由 24.1 降為 20.7 ms（0.5.2 為 20.3）。
+  
+  - 原因：0.5.3 為了省記憶體，把 daemon 的 glibc mmap 分界降為 16 KiB。每次開埠後要掃描 `/proc` 確認沒有別的程式持有同一個 UART，而 `opendir` 每列一個行程的 fd 目錄都要 32 KiB 緩衝，於是每個行程都做一次映射、缺頁與解除；多條開埠執行緒同時掃描時互相等待。行程與 session 越多越明顯；約 130 個行程的主機上，daemon 讓全部 session 進入 READY 的時間，4 個 session 多約 11 ms，1 個 session 多約 3 ms。
+  - 修正：Linux 的掃描改用 stack 上的固定緩衝列目錄，不再為每個行程映射記憶體。記憶體設定不變；持有者的判定規則、掃描次數與時機、錯誤處理都不變，也沒有縮短任何等待。
+  - console 持有者掃描（`session.list` 與 console 監看）用同一個方法，一併受惠。
+  - 量測台：`startup` 在每次計時前先落盤，而且在量測端的檔案都建好之後才做。先前剛建沙箱、刪除上一輪目錄的寫回，會讓 daemon 第一個 fsync 多等約 10 ms，而且取決於上一輪留下多少檔案。
+- 0.5.3 測試決定性（二）：測試台改以「靜止」推進假時鐘，根治高負載下假時間跑在處理之前的偶發失敗。只改測試、測試替身與 `test-fakes` 下的觀察點，正式產物不變。
+- 補測 Windows 平台層不需要開序列埠的部分：環境查詢、子行程、唯讀登錄、行程掃描、WAL 與歸檔碰撞、TCP console、序列 I/O 的狀態轉換與取消、等待時間換算與字碼頁解碼。需要 POSIX 終端的測試在 Windows 上自動略過。Unicode 窮舉只在量測覆蓋率時改為抽樣，一般執行照舊全部跑。產品行為沒有變更。
+
+### Fixed
+- daemon 停不下來時會說明原因（issue 228）：`daemon stop`、`service stop` 等不到行程結束時，附上行程狀態、卡在核心的哪裡，以及復原步驟。卡在核心等待（狀態 D）時會明講再送 SIGKILL 沒有用。`doctor` 也把這種殘留和「開了多個 daemon」分開說明。
+  
+  停止的步驟、等待時間與結束碼都不變。這類卡死多半來自 WSL2 的 USB/IP 異常，使用者空間無法根治；文件寫明 `usbipd` 重新連接與 `wsl --shutdown` 的影響，以及哪些還沒有實測。
+- 保留 OpenSpec 租約拆分前的共同原子區段，收回 recovery close 與缺失 session 情境的適用範圍，將鎖外 peer 掃描規則限定於週期 self-heal／reaper 的 ownership 判斷，並以定向回歸檢查守住原有前提（issue 244）。
+- 補齊先前只在 Linux 執行的 17 項 daemon 生命週期測試（issue 269）：
+  
+  - 14 項改寫成一般 Windows 測試，由 CI 的 Windows 機器每次實跑，涵蓋目錄不可寫、停止事件、行程終止與重啟、recover 中斷、交接期間不得送出資料等情況。
+  - 2 項需要真實序列埠，寫成 com0com 能力測試，由 Windows 實機驗證。
+  - 1 項測的是 Linux 專有的權限機制，在 Windows 不適用；另驗證 Windows 明確回報「不支援」。
+  
+  另外新增一項：關閉啟動用的終端後，背景 daemon 必須繼續服務（需要真正的桌面視窗，由 Windows 實機驗證）。產品行為不變。
+- reboot 之後可以取得並保有中斷 autoboot 用的 lease（issue 325，BC-38）。原本 agent 送出 `reboot` 之後，session 名義上仍是 `READY`（非同步 reboot）或是 `RECOVERING`（同步 reboot），`interactive-open --allow-attached` 只拿到一般 lease 或回 `SESSION_RECOVERING`；一般 lease 又在 U-Boot banner 出現時被撤銷，按鍵送不進 autoboot 倒數窗。
+  
+  - **開機週期內授予救援 lease**：`READY` 而 quiet armed、`ready_reconfirm_pending` 或開機證據等待中，或 `RECOVERING` 而在 reboot 恢復的被動等待段（還沒有起登入）時，帶 `--allow-attached` 開 lease 回 `recovery_mode: true`、`boot_interrupt: true`，期限上限 120 秒，不看 RX 尾行，不必等 banner 或倒數行出現。
+  - **不撤銷**：之後的 U-Boot banner、autoboot 倒數行、又一次重開機的 banner，以及 bootloader 自己的輸出都不撤銷救援 lease，已送出的按鍵不失效；`ATTACHED` 以 `--allow-attached` 開的救援 lease 也一樣。這個豁免只到開機週期結束：session 已確認回到 `READY` 之後才出現的 banner 是下一次開機，lease 照 DF-20 失效。
+  - **lease 期間 daemon 零 TX**：READY 再確認、自動重探與 reboot 恢復都不起跑，也不判逾時；lease 開得比 READY 再確認的 300 秒期限還久時，`cmd submit` 仍回可重試的 `AUTOBOOT_QUIET`，不會在 lease 期間變成 `READY_UNCONFIRMED`。
+  - **lease 結束**：`interactive-close` 或到期的當下就判斷（不等下一個 tick；結束時還有 `interactive-send` 或命令在途就等它結束）。板子仍停在 U-Boot prompt → 立即收斂為 `ATTACHED`、`last_error=BOOTLOADER_STUCK` 並鎖定（BC-37），不送空 Enter；板子已開到 Linux → 照常再確認回 `READY`，READY 再確認的期限與同步 reboot 的恢復期限都自 lease 結束重新起算。lease 結束時 BC-37 鎖定仍在則維持鎖定、零 TX。lease 開著時下 `session recover`：lease 照 DF-20 失效，板子停在 U-Boot 時不帶 `--force` 回 `BOOTLOADER_STUCK`、零 TX，不把救援鍵送進 U-Boot。
+  - **重開機恢復先看尾行**：同步 reboot 的恢復在送出第一個空 Enter 之前，板子已停在 U-Boot prompt 就直接收斂為 `BOOTLOADER_STUCK`、零 TX（不論有沒有開過 lease）；U-Boot 收到空 Enter 會重跑上一個命令，例如 `sf erase`。console 解鎖 profile 與 passthrough 不變。
+  - **排隊的命令**：板子停在 U-Boot 而收斂為 `BOOTLOADER_STUCK` 時，還在佇列的命令以 `FLUSHED_BY_RECOVERY` 結束，不會送進 U-Boot。
+  - **不變**：開機前就開著的一般 lease 在 banner 出現時照舊失效（DF-20），舊 `interactive_id` 回 `INTERACTIVE_NOT_FOUND`、零 TX；沒有開機週期狀態的 `READY` 仍開一般 lease；reboot 恢復的登入已在跑時仍回 `SESSION_RECOVERING`，READY 再確認的登入在跑時回 `SESSION_INTERACTIVE_BUSY`；human console 正在使用時 human 優先（閒置時 stash human lease，回應帶 `soft_preempted: true`；同步 reboot 的恢復期間 Windows TeraTerm／PuTTY console 也一樣，close 後還原其 raw ownership）；沒帶 `--allow-attached`，或 `--owner human` 時行為不變。
+  - 實機回歸：`regression/` 新增 `f9-reboot-boot-interrupt-lease`（需要可重開的板子）。
+  - 契約：`contracts/behavior_changes.yaml` revision 75 新增 BC-38，DF-20 記明豁免範圍；`contracts/rpc_schema.json` 的 `allow_attached` 與 `boot_interrupt` 補說明，欄位不變。
+- 板子停在 bootloader 時不再判為 READY（issue 326，BC-37）：RX 視窗最後一個非空行符合 profile 的 `bootloader_prompts`（未設定時用內建 `^=> $`、`^U-Boot> $`、`^CFE> $`）即為 bootloader 尾行，登入流程任何一步看到它都不採用 prompt 命中。
+  
+  - **立即收斂**：首次 attach、`session recover`、自動重探、READY 再確認與 reboot 恢復都停在 `ATTACHED`、`last_error=BOOTLOADER_STUCK`（`last_error_detail=matched_prompt=<pattern>`），不等滿逾時、不再自動重探。READY 再確認以期限結束時也一樣；`U-Boot> ` 的回應本身含開機 banner 字樣而撤銷 probe 時，也不再記成 `PROMPT_UNAVAILABLE` 或等到恢復逾時。
+  - **不打字進 bootloader**：第一個 probe 就看到 bootloader 尾行時，帳號、`post_login_cmd` 與 ready probe 都不送；每個登入步驟（含密碼）送出前也再看一次尾行；U-Boot 自己的 `echo` 印出 nonce 也不算 READY。brcm 的寬鬆 prompt 遇到只到一半的 `=>` 也照此判斷。
+  - **動態偵測**：尾行是 bootloader 尾行時不選 template、不寫 sticky，fallback 的 passthrough session 記 `BOOTLOADER_STUCK`。
+  - **停在 bootloader 時鎖定（U7 改版）**：收斂為 `BOOTLOADER_STUCK` 時鎖定本連線，鎖定期間 daemon 不主動送出任何位元組（自動重探、READY 再確認、quiet 期滿後的動作、`post_login_cmd`、ready probe 都不送），`last_error` 一直是 `BOOTLOADER_STUCK`。第一版收到開機 banner 或像 prompt 的尾行就重新確認，U-Boot 重畫 prompt、命令回顯、`Loading: ###` 進度與 `printenv` 輸出都會解除，之後送出的空 Enter 會執行 human 打到一半的命令或重複上一個命令；改版後這些都不解除。
+  - **只認正面證據解除**：kernel 開機訊息（行首的 `Starting kernel`、`Linux version <數字>`、`Booting Linux on`，或以 kernel 時間戳開頭的行）、尾行是 login 或 `boot_done` 樣式、尾行是含 `名稱@名稱` 的 prompt；三者都要求尾行不是 bootloader 尾行或 bootloader 命令的回顯（kernel 訊息之後板子又回到 `=> `，例如 U-Boot 的 `echo Starting kernel`，同一塊 RX 內不解除、`last_error` 不來回）。解除後改回 `PROMPT_UNAVAILABLE` 重新確認，板子已在 shell 時自動回到 READY。一行被切成多塊 RX 也能判斷。
+  - **再鎖定**：`ATTACHED` 且 `last_error` 可自動重探時（含剛解除、也含從未鎖定），任何一塊 RX（含退格回顯這種單獨清理後為空的一塊）處理完尾行是 bootloader 尾行就立即收斂並鎖定，不等到送出前才看、不先送空行；自動重探送出前以同一個尾行判斷再看一次。
+  - **手動確認**：鎖定中 `session recover`（不帶 `--force`）與 `session attach` 只在尾行像 prompt 時送出確認，否則回 `BOOTLOADER_STUCK`、零 TX；`self-test` 在 `ATTACHED` 不送出；`recover --force` 不變。human 與 lease 的輸入照常送出、不解除鎖定。shutdown 或有停止待決時不改判為 `BOOTLOADER_STUCK`。
+  - **出貨 profile**：可執行命令的出貨 profile 的 `bootloader_prompts` 補齊內建三式（`prpl-template` 補 `^CFE> $`、`brcm-template` 補 `^U-Boot> $`、`smart4R-profile` 補三式；`op3-template` 未設、用內建三式）。Python 基線讀同一份 profile，以清單判斷的地方（自動重探耗盡時的 `BOOTLOADER_STUCK`、recovery lease 的 bootloader 比對、smart4R 的 `CONSOLE_UNLOCK_BOOTLOADER`）因此多認這幾種 prompt。`contracts/golden/p7` 的 `login_fsm_scenarios`、`quiet_rx` 重新擷取，只有內嵌 profile 的清單改變。
+  - **效能**：未鎖定且 `READY` 時每塊 RX 不多做任何正規化或比對；鎖定與再鎖定的判斷只在 `ATTACHED` 計算。
+  - **已知限制**：鎖定不跨連線，daemon 重開或重新開埠後的第一個 probe 仍送一個空行；沒有 kernel 訊息、沒有登入提示、prompt 只有 `# ` 的板子開機後停在 `BOOTLOADER_STUCK`，要以 `session recover` 手動確認。在 U-Boot 內自行 `echo` 出行首的 `Starting kernel`（與真的開機在文字上無法區分），且之後超過 3 秒才回到 prompt 時，會先解除鎖定並可能送一個空行；prompt 一出現就再鎖定。非 passthrough 的 profile 若以 `=> `、`U-Boot> `、`CFE> ` 當命令 prompt 且未設 `bootloader_prompts`，內建清單會把它判為 bootloader 尾行，session 永遠停在 `ATTACHED`＋`BOOTLOADER_STUCK`；要操作 bootloader 請用 passthrough 的 `uboot-template`，或明確設定不含該 prompt 的 `bootloader_prompts`。
+  - **不變**：shell 輸出中間出現 `=> `、尾行是正常 prompt 時照舊 READY；passthrough 與 console unlock profile 的判斷規則不變；沒有 bootloader 輸出時結果不變。
+  - 實機回歸：`regression/` 新增 `f9-uboot-interrupt-not-ready`（中斷 autoboot 後不得 READY，需要可重開的板子）。
+  - 契約：`contracts/behavior_changes.yaml` revision 74（BC-37 補 U7 改版、SC-30 補 bootloader 尾行例外）；`contracts/session_last_errors.yaml` revision 6，`BOOTLOADER_STUCK` 為非終態、鎖定期間維持不變。
+- 修正 issue 326 帳密 Recover 測試的前置競態：先以帳密未解析終態保留 bridge，設定板端回覆並補齊帳密後再手動 Recover，避免同時刻 Tick 對舊登入提示啟動自動重探，使測試停在不再推進的假時鐘。新增固定交握案例，核對原始等待計數與已分派的舊回覆。
+- `device release`／`device attach` 之後，人開著的 minicom 不再失效（issue 329，BC-39，只適用 Rust 的 POSIX PTY console）。以前 release 會關掉所有 console 的 PTY，收回後拿到新的編號；minicom 還開著，但連的路徑已經消失。Python 0.4.x 不變。
+  
+  - **release 保留開著的 console**：外部程式仍開著的 PTY console 保留，fd、路徑、client id、label、順序都不變。只要有任一個 console 保留，`session list` 的 vtty 所指的 primary console 即使沒人開著也一起保留，所以只開 `serialwrap-minicom` 時 vtty 同樣不變；剛 attach、仍在 2 秒 grace 內的，或持有者掃描失敗、不知道有沒有人開著的，都視為有人開著。沒人開著的照舊關閉。UART fd 的釋放順序、期限與 `released` 的時點不變，console 讀寫塞住也不會延後交出 UART。Windows 的 TCP console 照舊關閉。
+  - **回應**：有保留時多一個選填欄位 `retained_consoles`（保留數），`closed_consoles` 只算真的關掉的；沒有保留時不出現該欄位，release 與 attach 的回應與修正前逐位元組相同。
+  - **RELEASED 期間**：保留的 console 顯示一行說明（誰、原因、收回前輸入不會送出；source 與 reason 清掉控制字元、各以 64 字元為上限）。人打的字（半行、整行、連打，包括 release 前 line editor 裡的半行）一律丟棄，每段記一筆 WARNING 與 `console_input_rejected`（reason=release，BC-28），收回後不補送。
+  - **收回**：`device attach` 沿用保留的 PTY、不為它們另建 console；`session list` 的 vtty 與 release 前相同，保留的 console 之後不論怎麼離開都有效（release 前 primary 已被 `console-detach` 移除時，收回另建 primary console 並由它接手 vtty）。收回時依最新持有者判定關閉已沒人開著的。hub 先讀完收回前還在 PTY 內的輸入（同樣丟棄並記錄）才開放輸入，並顯示一行已收回。release 前的 `interactive_id` 失效（DF-20 不變），收回後以新 id 把 human 的 raw 操作權交還原本的 console。attach 失敗（外部仍占用、裝置不在）期間仍是 `RELEASED`，console 照樣保留。
+  - **其他路徑不變**：`RELEASED` 期間人離開 minicom 照一般規則回收，全部離開後再 attach 與以前相同（新建 primary console）；`clear`、`recover`、拔除、停止 daemon、`FLASHING` 的 console 處理不變，`RELEASED` 期間的 `session clear`、拔插不動保留的 console，停止 daemon 時隨行程關閉。
+  - **`serialwrap-minicom`**：daemon 重啟後 PTY 必然換號。router 發現自己開的 vtty 消失時，只結束自己啟動的 minicom、印出原因，session 可用時自動接上新的 vtty 並印出新路徑；`SERIALWRAP_MINICOM_RECONNECT_TIMEOUT_S`（預設 60 秒）內等不到即以 3 結束並說明。正常退出 minicom、Ctrl-C 與一開始就不存在的路徑不重接，別人的 minicom 不受影響。
+  - 契約：`contracts/rpc_schema.json` 的 `device.release` 回應新增選填欄位 `retained_consoles`。
+- 修正 bc19 重新探測測試的偶發失敗：測試在提示字元真正發布前就開始重探。現在等到發布完成才繼續，其他相同寫法的測試一併修正；產品行為不變。
+- 修正開埠交接被取消之後 session 卡在 `RECOVERING`、所有操作回 `SESSION_RECOVERING` 的問題（issue 384），並補上 READY recover 期間的重探抑制（issue 353 第 1 項）與 self-test 期限補判。只影響 Rust daemon；Python 0.4.x 不變。
+  
+  - **開埠交接（BC-40）**：開埠工作發現保管紀錄已被改指關閉時，0.5.0～0.5.2 讓 session 停在 `ATTACHING` 而沒有任何在途工作，隨後改指的事件建立一個永遠等不到結果的停止，session 停在 `RECOVERING`、期限到後 `drain_stalled`，`session.clear`、`session.recover --force`、`session.attach`、`device.release` 都無法結束（sticky 改指的取走前窗口實際重現）。停止流程改以明確的在途標記判斷「開埠在途」，不再由 `ATTACHING` 推定。被取消的開埠立即收斂為 `DETACHED`，等待中的 `session.attach`／`device.attach` 照 0.5.2 回覆；改指與取消不論先後，都收斂為契約規定的 `DETACHED`＋`DEVICE_REBOUND_REQUIRED`，同一次改指的新路徑不自動開埠。之後 `session.attach` 開新路徑一次；原路徑回來時以原路徑接回，拔除後重插照常接回。`DETACHED` 上的 attach RPC 等開埠結果時遇到改指，照一般停止等開埠結果、回 `SESSION_RECOVERING`，不在舊開埠在途時另開新路徑。開埠仍在途時照 0.5.2 等開埠結果。
+  - **recover 與重探（BC-41）**：READY 的 `session.recover` 等救援鍵之後的 prompt 時，自動重探不再起跑（不送換行、不清 RX 視窗），recover 不會再因為重探清掉 prompt 而誤判失敗。recover 結束後下一個 tick 照原本的條件重新評估重探。
+  - **self-test 補判（BC-42）**：`session.self_test` 的 marker 與 prompt 等待在期限到時，先以當下 RX 視窗內容再判一次，回應已在期限前進入視窗就判通過；真的沒有回應照舊逾時。開始時期限已過者照舊立即逾時。
+  - `docs/serialwrap-spec.md` 的狀態機與 recover／self-test 章節補上上述規則；`contracts/behavior_changes.yaml` revision 64→65。
+- Windows 的 com0com console（`windows.serial_console`）不再因為對端沒人開而消失：
+  
+  - session 有連線期間一直持有 console 埠；對端沒開或中途關閉時只丟棄那段畫面，之後再開就會繼續顯示，UART、WAL 與其他 console 不受影響。
+  - 埠真的出錯才關閉，並以 1～30 秒遞增的間隔自動重開；同樣的錯誤只記一次。
+  - 拔掉板子（包括清除 session 途中拔掉）會放開埠，重新接上後再開。
+  - `session list` 與 `console-list` 會顯示 com0com console、對端埠名與開不成的原因；設定有歧義時不開啟並警告。
+  - `sw-com0com-helper` 失敗時會帶出 setupc 的原因，`install --physical-port` 可替兩端設定容易辨認的名稱（需要系統管理員權限）。
+- 有藍牙裝置的 Windows 電腦可以分享 COM 了：確認選定的不是藍牙埠時，只讀登錄中實際記載埠名的那一層，不再因為只有系統帳戶可讀的 `Properties` 而拒絕所有 COM。記載埠名的各層只要有一層讀不到就仍然拒絕（issue 414）。
+- - 分享期間同號 COM 直接換成另一塊板子、中間沒有任何空檔時，不會再把後來的板子當成原本那一塊：無法證明是同一塊就停止分享。使用者選定 COM 之後、隔離 daemon 接上之前換板，也不會公布連線碼（issue 414）。
+- 選定 COM 之後、隔離 daemon 啟動之前換板，不再會開啟換上的那一塊：supervisor 把核准的裝置交給 daemon，daemon 建立守衛時就核對；不在場、換成別的板或讀不到核准內容都回 `SHARE_DEVICE_EXCLUDED`，不開埠也不公布連線碼（issue 414）。
+- - 修正 `serialwrap connect <代號> --close` 在 bench 記憶（`benches.state.json`）寫不進去時，已先刪掉辨識代號的目錄，之後無法補清：現在先確認記憶已清除才刪除；失敗時立即回 `SHARE_CLEANUP_PENDING` 並說明哪裡寫不進去，恢復後再執行同一個命令即可。清到一半的代號也能用同一個命令清完（issue 414）。
+  - 重貼同一個連線碼而原本的代理剛好結束時，不再回報那個已不能用的代號，也不留下指向它的 bench 記憶（issue 414）。
+  - `serialwrap connect <代號> --close` 遇到目錄內的記錄讀不到，或寫的是別的代號時，不停止也不刪除任何東西，回 `SHARE_CLEANUP_PENDING` 並指出是哪個檔案（issue 414）。
+- Tera Term 還連著時 `serialwrap share stop` 不再卡住；停止與任一邊先斷線都在幾秒內結束，已經到達的輸出會先送完；停止一開始就不再把按鍵送到板子（issue 414）。
+- 授權仍有效但分享端的 daemon 暫時沒有回應（例如正在重建）時，遠端命令改回既有的 `SESSION_RECOVERING`，表示稍後可重試、命令沒有送出，不再誤報為 `SHARE_FORBIDDEN`。已確認退出仍回 `SHARE_DAEMON_DOWN`；未授權、已撤銷或逾期的連線不論 daemon 狀況都只會得到 `SHARE_INVITE_INVALID`（issue 414）。
+- - 修正兩個 PowerShell 視窗的 `TEMP` 不同時，`serialwrap share stop` 與免安裝腳本的 `-Stop` 看不到對方的分享，卻回報已停止：分享的工作目錄改放每位使用者固定的位置（設定檔目錄下的 `AppData\Local\serialwrap-share-<使用者 SID>`），不再隨環境變數改變，同一使用者的提權與一般視窗也相同（issue 414）。
+  - `share stop` 與 `share status` 只有確定沒有分享時才回報成功；位置或記錄讀不到時改回 `SHARE_CLEANUP_PENDING` 並指出是哪一處（issue 414）。
+- 指出占用 COM 的程式之前，另外核對它的帳戶：使用者與登入方式都和執行分享的相同才指名。屬於別的使用者或系統服務時，即使作業系統允許查看，也只顯示「持有者未知」（issue 414）。
+- 認不出 USB 身分的 COM 被占用時，隔離 daemon 很快就會結束；分享端現在會先讀完它最後的輸出並查詢占用者，再回報分享結束，不會因為它結束得太快而漏掉占用者（issue 414）。
+- 修正分享停止時可能遺失 RX 紀錄的問題（issue 414）。刪除來源之前，一律重新確認匯出檔在分享工作目錄之外、讀得回來，而且內容與匯出時相同；確認不了就保留來源並說明原因。清理中途被中止、匯出檔遺失或被改動時，再執行一次 `share stop` 會從中斷的步驟續做，不會把剩下的部分當成完整紀錄。
+- - 分享時指定需要帳密的 profile（例如 `op3-template`、`brcm-template`），而目前環境變數沒有帳密時，不再停在「帳密未解析」：先在自己的終端登入好的板子會正常變成 `READY`，受邀者可以下命令（issue 414）。
+- 在 COM 清單前考慮時換了板子，不再會分享換上的那一塊：核准的是列出清單時的裝置，不同就回 `SHARE_DEVICE_EXCLUDED`，不開埠；剛插上就選定的板子也能正常分享（issue 414）。
+- Windows 測試執行腳本不再受外層殘留的 `WSLENV` 影響：分享測試的配對路徑一律轉成 Windows 路徑後送達，沒有配對時不轉送，其他轉送項目維持不變（issue 414）。
+- `SHARE_DEVICE_EXCLUDED` 會說明是哪一種情況：命中排除規則、藍牙埠、讀不到登錄、沒有 USB 身分可比對、裝置已更換或拔除、排除設定無法驗證、profile 不符合分享限制。說明不含路徑、帳密或系統訊息；登錄讀取失敗不再說成「沒有可分享的 COM」（issue 414）。
+- 修正 issue 414 免安裝分享腳本無法由正式的 Windows 安裝包產生：產生器原本讀取 manifest 沒有的下載檔名，會讓 RC、正式版與補傳都中止。檔名改由固定版本位址的最後一段取得，並維持原有的字元檢查。發布測試的假安裝包改用正式建包程式寫出的 manifest。
+- 補強 issue 414 同號替換板回歸測試：核對 B 同時出現在裝置來源與登錄且身分可辨識，避免登錄缺席掩蓋世代撤銷失效。
+- 修正 issue 414 重開機後的補清可能一直被擋住：分享留下的 pid 若已由沒有權限查看的系統行程使用，`serialwrap share stop` 現在改由系統的行程清單比對建立時間，證明原本的行程已結束後照常清理；仍無法判斷時才保留並說明。另外，RX 紀錄先前已保留而又指定另一個 `--keep-log` 位置時，會說明檔案在哪裡、沒有另存。
+- 修正 issue 414 私有 daemon 的排除 COM 別名與設定型別驗證、未知身分及移除後世代撤銷、Windows 回報 pipe 寫入權限、忙碌開埠作業取消、help 輸出相容性與 endpoint port 契約；補上記錄所有底層開埠路徑的 RPC 回歸。
+- - 分享用的 daemon 中途結束後要接回時，同一顆多通道 FTDI 轉接器的另一個通道不再被當成原本那一條 UART：序號與型號相同、但 Windows 把同一個 COM 名稱改配給另一個通道時，停止分享並要求重新分享（issue 414）。
+- 占用 COM 的是系統服務時一律顯示「持有者未知」，即使分享端自己也是同一個帳戶的服務（issue 414）。
+- 分享 daemon 的裝置來源快照只要曾見過指定板子，後續空快照即撤銷本次世代，禁止同號替換板開埠。啟動模式依正式參數解析順序判定，先遇到 help 時保留一般 daemon 的環境解析與輸出。補強回報 pipe 讀端的合法 target 對照，以及取消忙碌開埠的固定時鐘回歸測試（issue 414）。
+- 分享正式停止與請求同時發生時，停止先關閉受理的連線一律得到已停止的證據，不再被報成撤權；該請求不派送，停止前已完成的請求保留原結果。跨執行檔測試只在執行腳本明確提供路徑時採用預先備妥的配對，原生 Windows 改由 Cargo 建置；操作說明同步更正停止通知的描述（issue 414）。
+- 分享閘道正式停止時先撤權，再向已認證連線傳送結束通知；等待有界，網路中斷與行程被殺仍維持不可達。跨執行檔測試明確建置 CLI 與 helper，另覆蓋缺少 helper 的失敗情境（issue 414）。
+- - 修正 `serialwrap share stop` 等待上一場分享結束時，可能把之後才開始的另一場當成要停的那一場：丟棄會刪掉下一場的 RX 紀錄，`--keep-log` 會把它當成這一場匯出。停止命令現在只處置它一開始看到的那一場；等到鎖時已經換了一場，就不動新的那一場並說明（issue 414）。
+  - 分享剛啟動、還認不出是哪一場時執行 `share stop`，不再採認之後才出現的分享：不停止、不處置任何紀錄，回可重試的 `SHARE_CLEANUP_PENDING`。等待期間換成另一場而且它仍在執行時，也不再回報成功（issue 414）。
+  - 另一個視窗的 `share stop` 正在問 RX 紀錄去留時，`share status` 不再說成正在啟動的分享：能證明那一場已經結束就回 `log_pending` 與 COM，並說明另一個命令正在處置；證明不了是誰在處理時回 `SHARE_CLEANUP_PENDING`，不猜測；查詢期間那個命令已經放開時，改以當下的記錄回答（issue 414）。
+- 分享正式停止時保留已派送請求的結果，僅收到結束通知的在途命令回報結果未知；授權到期的連線不再收到停止通知。跨執行檔測試依 Cargo 產物位置提供配對入口，並在公布邀請前完成建置。
+- - `serialwrap share` 不指定 COM 而停在清單等待選擇時，另一個視窗的 `serialwrap share stop` 現在會立即取消它；之前會空等 60 秒後失敗。`share status` 以 `phase` 為 `choosing`、`com` 為 `null` 表示這個階段（issue 414）。
+  - 在清單按 Ctrl+C 與直接按 Enter 相同：不開啟任何 COM，以結束碼 130 結束（issue 414）。
+  - 停止舊版啟動的分享時，不再把已開啟的 COM 說成還在等候選擇（issue 414）。
+- - 分享進行中 Windows 登錄暫時讀不到時，不再說成插著的是另一個裝置：讀不到裝置身分與讀不到序列埠清單各有自己的說明。沒有證明是同一塊板就不沿用授權的規則不變；清單讀不到時會等到期限，期間恢復就照常接回（issue 414）。
+- - 設有 `exclude_usb` 時，只有所選 COM 自己的身分、序號或位置讀不到，而且排除規則需要它，才會拒絕分享；別的 USB 裝置（例如印表機）讀不到不再影響已查明身分的 COM（issue 414）。
+- 設定了 `exclude_usb` 而讀不到 USB 登錄時，`serialwrap share` 會說明是登錄讀不到，不再說成這個 COM 沒有 USB 身分；規則要比對的序號或位置讀不到時改為拒絕分享，不再當成沒有命中規則。只有部分裝置讀不到時，其他可以分享的 COM 照樣列出（issue 414）。
+- 依 issue 415 後續 C1～C5 裁決，human 行與 pending 共用 RX 連續性記帳。同批 prompt＋未完成文字視同已足夠，C 從該批發布起算；候選反覆不足但相鄰 RX 間隔小於 Q 時不重設 C，避免持續 log 造成飢餓。候選不足期間曾靜置滿 Q，下一個足夠候選才重新起算 C 並等滿 Q；晚按 Ctrl-U 的清行回顯與停頓後補完輸出皆適用。Ctrl-C 恢復半行規則 3 的邊界登記，後續 prompt＋Q 開閘。相鄰批次間隔小於 Q 的任意切分結果一致；間隔達 Q 後已送命令無法撤回，不在一致保證內。
+- 修正 issue 415 同批候選與分塊邊界：中間 prompt 後的持續 log 即使每批都停在未完成行，也在首批＋C 放行；不足期間先靜置滿 Q 則等待新候選。同批新 prompt 隨後接半行仍以該批重新起算 C，重掃舊 prompt 的普通文字不重新起算。Ctrl-U 回顯後接完整 log 時，human 行與 BC-22 pending 同時在 Q 結清；未完成 log 共用同一套 Q／C 判定。
+- 人機仲裁閘門不再因 human 輸出中的 prompt 樣式行提早打開（issue 415，BC-27 擴充）：例如 `cat` 一份含 `root@t:/# ls` 的 log 時，0.5.2 在該批 RX 發布當下就結案、放行排隊中的 agent 命令；0.5.3 起最後一條在途 human 行的 prompt 候選改為結案觀察，自最近一批 RX 起靜置滿 Q，或自首個足夠的候選起滿飢餓上限 C，才結案（Q、C 與 agent `line` 命令的 BC-30 同一組，依 session 的 UART 設定；115200 bps 時 Q 約 56 ms，C 為 max(500 ms, 2Q)）。
+  
+  - **重新分類**：觀察期間每批 RX 都重算靜置起點並以同一個分類器重新分類；`cat` 持續輸出、短於 C 時，閘門等到真正的 prompt 靜置滿 Q 才開。同批 prompt＋未完成文字視同已足夠，C 從該批發布起算；相鄰 RX 間隔小於 Q 時不重設 C，候選不足期間曾靜置滿 Q 時由下一個足夠候選的發布時刻重新起算 C，並重新等滿 Q。
+  - **多行**：一次送多行時，最後一條以外的行仍在候選當下關閉，只有最後一條要觀察。
+  - **pending_human**：BC-22 `pending_human` 以同一時機結清，`PromptSettled` 的事件時間是到期時刻，處理延遲不改變它與 agent 命令完成判定的先後。
+  - **半行**：issue 264 的 200 ms 判定仍從採用的 prompt 發布時刻起算，開閘取兩者較晚者（低鮑率 Q 長於 200 ms 時在 prompt＋Q）。
+  - **期限**：觀察期間閘門維持關閉、不算卡住、不判到期；原期限落在觀察期內的命令延到結案或重新分類的時刻處理。沿用既有的 `HumanGateExpiry` 計時器（清單至多一筆），沒有在途 human 行也沒有 `pending_human` 時 RX 路徑不多做事。
+  - **收斂**：連線結束或換連線時觀察一起作廢；recover、clear、release、拔除、開機 banner 都清掉 human 行的觀察。
+  - **刻意的代價**：human 命令結束後，排隊中的 agent 命令多等 Q；human 的輸出持續時多等到 C。
+  - **仍做不到**：樣式行之後停頓超過 Q，或輸出連續超過 C，閘門仍可能提早打開。prompt 與重新顯示的半行或未完成 log 同批、或相鄰 RX 間隔小於 Q 時，human 行保持在途；Enter 以本筆 TX 位置開新行，回顯不算新行候選。Ctrl-U 清行回顯還原 prompt 後觀察 Q；若不足期間早已靜置滿 Q，即使 Ctrl-U 晚於原 C 也重新等滿 Q。Ctrl-C 依半行規則 3，邊界後的 prompt 結束半行，prompt 靜置 Q 開閘。退格、方向鍵、`q` 等其他按鍵維持半行，等 Enter、Ctrl-U、Ctrl-C 後 prompt 或 W。任意切分後相鄰 RX 間隔小於 Q 時結果一致；間隔 ≥ Q 時閘門可能已開，已送命令無法撤回，不在切分一致保證內。
+- 修正 issue 415 prompt 身分的跨重畫拼接：human 行、pending 與半行字面只採用相鄰行首／CR／CSI G／1G 起點之間的獨立範圍，避免兩次清行各印出部分文字時拼成不存在的新 prompt、丟掉既定半行保護。真正重畫出完整 prompt 時仍重新等滿 200 ms。
+- 修正 issue 415 RX 仲裁：human 行與 pending_human 依換行逐段附加與重判，每段只看至該段末端並沿用原批次時刻，補完舊 log 後立即開始下一行也能正確重啟 C。prompt 身分與 Q／C 採用資格分開保存，less 按 q 後資格切換不再重設半行的 200 ms；W 後重判失去期限時，done_at 記錄實際結束觀察的時刻。沒有 human 行與 pending 時保留不切段的路徑。
+- 修正 issue 415 prompt 身分與結清歷史：同一行 CR 清除後的新 prompt 依原始 RX 位置重新起算半行 200 ms，避免沿用舊判定提早送出 agent 命令；同一 prompt 從暫不可採用恢復時，human 行與 pending_human 結清不得早於恢復當批 RX，保留原發布時刻與半行判定，避免 PromptSettled 與歷史快照倒填。
+- 修正 issue 415 prompt 身分：human 行與 pending 共用原始 RX 中實際含 prompt 的最後重畫起點（行首、CR、CSI G／1G），避免 log 的 CR 丟棄已定下的半行保護，並讓真正重畫的新 prompt 重新等滿 200 ms。批次中途結清後一次附加與修剪剩餘 RX；依 E3 更正 G36 為最後 prompt 靜置滿 Q 放行，保留 G37；200 組切分性質測試維持組數並移除牆鐘 10 秒斷言。其他罕見 CSI 定位重畫列為已知限制。
+- 修正 prompt 與先打好的半行、或換行後未完成的 log 在同一批 RX 出現時，human 按 Enter 的回顯讓仲裁閘門提早打開（issue 415 後續）。同批與分批共用重新分類狀態：Enter 以本筆 TX 位置開新行，回顯整行不算新行候選，等新命令之後的 prompt 靜置滿 Q；Ctrl-U 的清行回顯恢復 prompt 後重新觀察。Ctrl-C 恢復登記 TX 邊界，邊界後出現 prompt 即結束半行、prompt 靜置 Q 開閘；其他不含 Enter／Ctrl-U 的按鍵（退格、方向鍵、`q`）維持半行，等待 Enter、Ctrl-U、Ctrl-C 後 prompt 或 W。
+  
+  BC-22 pending 與閘門採用相同的分類記帳；快照等待同時納入 pending 的結清期限，避免多等一次輪詢。沒有 human 在途時不增加候選掃描；一般 `cat` 完整樣式行、`less` 單鍵退出與 issue 415 的 Q／C 機制維持既有行為。任意切分後的相鄰 RX 間隔小於 Q 時保證結果一致，間隔 ≥ Q 時閘門可能已開、已送命令無法撤回，不在保證內。
+- console 由清理程序移除時，佇列中已收下的按鍵不再無記錄消失（issue 416，BC-28 擴充，只適用 Rust）。0.5.1、0.5.2 的 Rust daemon 在 `session.console_list` 順便清理失聯的 console（prune）或 hub 掃描回收沒有外部持有者的 console（reap）時，直接刪掉該 client 在 human TX lane 中還沒處理的佇列項目：不送出，也沒有 WARNING 或 WAL 紀錄。Python 基線不變。
+  
+  - 改與正常斷線相同：佇列有項目時先結算再移除 client。仍是 raw owner 的照 raw 送出；已失去 ownership 的改走 line 路由，完整行交給命令佇列執行。每段只送出一次。
+  - 送不出去的（結算前遇到 BC-02 失效、裝置移除、release 或關機）記一筆 WARNING 與一筆 `console_input_rejected` WAL META，同一 client 的多筆合併為一筆。佇列結算後仍留在 line editor 的半行，移除時記一筆 `client_gone_fragment`；正常斷線與 `session.console_detach` 的延後移除同樣適用。
+  - 清理當下照常送出關閉 console 的指令；結算期間該 console 不出現在 `session.console_list`、不計入 `console_count`，`session.console_detach` 回 `CONSOLE_NOT_FOUND`（不因此關閉該 client 的 human lease，由結算完成後的 lease 刷新收尾）。再次清理不會重複送出或重複記錄。
+  - 佇列沒有項目時照原本立即移除，輸出與時序不變。
+- 取消執行中的命令後，命令期限到時照常送逾時救援鍵（issue 418）。0.5.0～0.5.2 的 Rust daemon 在 `command.cancel` 已送出、仍在執行的命令後，期限到不送 Ctrl-C、session 留在 `READY`，佇列中的下一筆命令會被直接送進板子上還在跑的程式（例如寫進 `cat > /etc/x` 的檔案）。Python 0.4.x 沒有這個問題。
+  
+  - 救援鍵改用自己的 TX 授權，不再沿用已被取消撤銷的命令授權。取消後的結果與沒有取消時相同：救回則留 `READY` 並沖刷佇列，救不回則轉 `ATTACHED`，之後的命令回 `SESSION_NOT_READY`；第一個救援鍵之後才取消，後續的鍵照送；開機靜默窗期間到期仍不送鍵、轉 `ATTACHED`。
+  - 命令本身尚未送出的部分照舊不送，命令紀錄維持 `canceled`。救援鍵照舊受連線世代、凍結、交接、開機靜默與 WAL 健康狀態的檢查。
+  - 修正前，取消與救援開始的時間點若交錯，`timeout_recovery_keys: []` 的命令也可能留在 `READY` 並送出下一筆；一併修正。
+  - `docs/command-completion.md` 新增「取消執行中的命令」一節，列出各取消時點的效果。
+- `command.submit` 的 `mode=interactive` 命令不再搶走既有的 interactive lease（issue 419，BC-35，只適用 Rust）。修正前（Python 0.4.x 與 Rust 0.5.2 相同）命令出列時直接以新 lease 取代既有 lease：agent 會把正在打字的 human 或另一個 agent 的 lease 換掉，被換掉的 human 不會還原，Rust 端舊 lease 的索引也留著。Python 基線維持原行為。
+  
+  - 出列時改與 `session.interactive_open` 共用同一套判斷：既有 agent lease（含同一 owner）或 60 秒內有鍵入的 human lease，命令以 `error`／`SESSION_INTERACTIVE_BUSY` 結束，附 `interactive_session_id`，不送任何 bytes，human 之後打的字照常送到 UART；閒置的 human lease 走 soft preempt，命令結束後還原 human 並回放延後的鍵入；human 行在途時命令留在佇列。可信 human 遇 agent lease 也回 `SESSION_INTERACTIVE_BUSY`，與 line mode 一致。
+  - 以新 lease 取代舊 lease 時（例如可信 human 換新 id），一併移除舊 id 的索引。
+  - 併修：命令被取消後，不論以 clear、detach、release、daemon 停止或正常結束收尾，命令登錄表的在途指標都會結算；修正前 `pending` 會多算，最終讓下一批命令提早撞到佇列上限。
+  - 併修：op 執行緒 panic 時，前景槽釋放、命令以 `error`／`EXCEPTION` 結束（interactive 命令一併關閉自己的 lease）、session 轉 `ATTACHED`，daemon 與其他 session 不受影響；修正前前景槽卡住，之後的命令全部排隊不動。
+  - op 執行緒 panic 時的警告照實寫結果：停止流程進行中、`FLASHING`、`RELEASED` 時寫「狀態維持」，其他情況才寫轉 `ATTACHED`。
+- YAML `targets` 的裝置宣告改為 COM 的權威（Rust daemon，BC-34；issue 412、420）。
+  
+  - **帳密不再送到別塊板**：0.5.2 以前（含 Python 0.4.x），YAML 明列的板子離線時（拔掉，或 daemon 啟動時沒插），插入另一塊板會占走該 target 的 COM，並**用該 target 的帳號與密碼登入新板**；占用寫進 `state.json`，重啟後仍然有效，原板插回只拿到別的 COM，之後對該 COM 或 alias 下的命令都打到新板。**如果你曾在 YAML target 的板子離線時插過別塊板，該 target 的帳密可能已經送到那塊板上，請評估是否需要更換密碼。**
+  - 現在 YAML target 的 `device_by_id`（Windows 為 COM 名稱）是真實裝置宣告時——位於 by-id／by-path 目錄之下（`SERIALWRAP_BY_ID_DIR`／`SERIALWRAP_BY_PATH_DIR`）、以 `/dev/` 開頭，或形如 `COM<數字>`——該 target 離線也不會被占用：新板只繼承動態 session 的空槽，沒有就走動態偵測取下一個空 COM；動態 session 已達 `max_sessions` 時忽略新板並警告。原板插回仍是 YAML 指定的 COM。判斷用 YAML 原始宣告值。
+  - 寫佔位值（例如 `placeholder`）的 target 照舊由第一塊插入的板子自動綁定；之後該 target 已有 binding override（自動綁定或 `session bind` 寫入，兩者無法區分），離線時同樣不會被別塊板占用，要換板請用 `serialwrap session bind`。曾以 `session bind` 改綁的 target 離線時也不會被占用。
+  - **舊占用紀錄的還原**：`state.json` 的 `bindings` 留著與 YAML 宣告不同的 override 時，daemon 無法分辨那是 0.5.2 的占用還是你自己 `session bind` 的結果，所以沿用，並在每次啟動記一筆 WARNING，寫明 COM、宣告值與現值。要改回 YAML 宣告，執行 WARNING 裡的 `serialwrap session bind --selector <COM> --device-by-id <宣告值>`。原板插回後若已拿到另一個 COM（動態 session），這個命令會回 `DEVICE_ALREADY_BOUND`；這時停 daemon、備份 `state.json` 後刪除 `bindings` 中該 YAML target 的項目（鍵為 `<profile>:<COM>`）再啟動，原板就回到 YAML 指定的 COM。YAML 宣告的是 by-path 或 `/dev/` 路徑時，override 可能正是同一塊板的 by-id 路徑（0.5.2 改綁時寫下的）：daemon 啟動時這塊板在線、裝置掃描確認兩者是同一塊板，就不記上面那筆 WARNING，直接照宣告值接上並清掉這筆 override（另記一筆清除通知），不必手動還原；板子不在線時照記 WARNING 並寫明可能是同一塊板，之後上線確認時同樣自動清掉。
+  - **YAML target 改 profile 名稱後的 RELEASED 列（issue 412）**：`device_by_id` 不變、只改 profile 名稱時，`state.json` 裡舊 session id 的 RELEASED 列原本會重建成另一個同 COM 名稱的 session、占住同一裝置，新 target 永遠停在 DETACHED。現在啟動時該列改歸現在宣告同一裝置的 target，維持 RELEASED（之後 `device attach` 用 YAML 的 profile，passthrough 零 TX），移除舊 id 的 released、binding 與自動 alias（`profile_pins` 不動），記一筆 WARNING 與 WAL META `released_row_migrated`。target 已有自己的 RELEASED 列時保留目標的、丟棄舊列。target 的 override 指到別的裝置，或同一裝置被兩個 target 宣告時不搬移，照舊由舊列重建。連續重啟結果相同。
+  - **同一塊板的其他路徑**：Linux 的裝置掃描先掃 by-id、再掃 by-path，以實體路徑去重，同一塊板只以一個路徑出現（通常是 by-id）；現在掃描會把被略過的連結一起帶出，YAML 宣告這塊板的 by-path、另一個 by-id 連結或 `/dev/…` 實體路徑時，daemon 認得是宣告的板，接回宣告它的 target（用該 target 的 profile），不另建動態 session、不寫 binding override、不記占用 WARNING。只認同一次掃描中解析到同一個實體裝置的路徑，別塊板（包括插在同一集線器其他埠的板子）不會被當成宣告的板；by-path 宣告的是插孔，換插孔後就不是同一個宣告。兩個 target 分別宣告同一塊板的不同路徑時只有一個取得（與同一裝置被兩個 target 宣告相同）。`device.list` 照舊列出掃描保留的路徑。自訂 udev 規則建立、不在 by-id／by-path 目錄下的 `/dev` 連結不在比對範圍內。
+  - **等待裝置名稱穩定**：udev 常先建 by-id、稍後才建 by-path 連結。有 YAML target 以真實裝置宣告、而它的板子不在線時，新插入的板子會先等名稱連續兩次掃描相同（約多等 1 秒；名稱一直變時最多 3 秒）才走動態偵測，期間宣告的名稱一出現就直接接回宣告的 target，不會先被動態 session 接走；等待中拔掉的板子不留任何紀錄。等待期間手動接上（`device attach`、`session attach`、`session recover`、`session clear`、`session bind`）的板子就歸那個 session，不會在宣告的名稱出現時被轉走；`device attach`、`session attach`、`session recover` 開埠失敗則繼續等待。沒有這種 target 時不延遲；daemon 啟動時板子已插著、連結已齊全也不會多等。
+  - **已知限制**：板子已由動態 session 接上之後才出現宣告的名稱時（by-path 連結晚於上述等待才出現），daemon 不在線上換手、不中斷該 session，只記一筆 WARNING，寫明板子目前的 COM、宣告它的 COM 與宣告值；拔插或重啟 daemon 後才會回到宣告的 COM。宣告的 target 自己以舊的同板 override 在線時，同樣不重新開埠，下次 attach（含 `session clear`、`session recover --force`）或重啟時才照宣告值接上並清掉 override；`device release` 之後的 `device attach` 仍照 override 接上，override 留到之後的一般 attach 或重啟才清掉。
+  - **沒有人接上的板子**：動態 session 認領了板子、但開埠失敗而停在 DETACHED 時，之後出現宣告的名稱就直接回宣告的 COM，不必拔插；該 session 留在 DETACHED，原本的錯誤訊息不變。
+  - **修正接上後又立刻斷開**：daemon 自動把板子改綁到某個 COM 並重新接上時（YAML target 清掉舊 override，或新板接手動態 session 的空槽），背景作業收尾可能誤刪該 session 剛登記的開埠紀錄，結果埠開成功後又被關掉，session 停在 `DETACHED`（`ATTACH_FAILED:OSError`）而且不會自動重試。現在背景作業只清理自己的紀錄。
+  - `serialwrap session bind` 指定的名稱若是線上某塊板的別名（例如 by-path），而該板由另一個 session 持有，與指定正式名稱相同，回 `DEVICE_ALREADY_BOUND`，不會中斷那個 session；同一 session 改用自己所持板子的別名照常允許。
+  - `state.json` 格式不變，0.5.2 可讀回；Python 0.4.x 行為不變。
+- 修正 YAML target 改 profile 名稱後，舊 RELEASED 列因同板別名不同而無法改歸目前 target（issue 435，僅 Rust 0.5.3）。
+  
+  - E1：只在啟動時判定一次，沿用啟動本來就要做的那次掃描。舊列 by_id 與 YAML 原始宣告字串相同，或掃描唯一證明兩名屬於同一非空實體路徑時，才依既有規則搬移；涵蓋 by-id、by-path、實體路徑任意組合。不以名稱交集作傳遞合併。已知同名多板、符合多個 target 或 target 原始 override 指向別板時不搬移。
+  - E2：搬移後維持 RELEASED、不自動 attach；舊列名稱與 target 目前使用的名稱都受釋出保護。保留 released 欄位、既有 WARNING 與 WAL META `released_row_migrated`，連續重啟結果相同。裝置表依 released 列的 sid 找擁有者。不改 state.json 格式、不增加掃描。
+  - E3：離線、掃描失敗或無法證明時不新增判斷，與 0.5.2 相同，不在 spawn_attach 重查身分。之後上線不重試搬移；同輪出現兩名由 Y12 的掃描別名維持釋出保護。未知名稱先到時沿用 BC-34 H1 的名稱穩定等待；宣告名先到、舊名尚未出現時，照既有行為接上 target，不能保證零自動開埠。
+  - E4：明確 `device attach` 開啟 target 目前宣告的裝置，與未搬移的列相同；不要求舊名與宣告名仍屬同板，成功後整個釋出狀態結束。
+  
+  初掃在 RELEASED 實體化前執行，rank、update 與 watcher baseline 共用結果；console 診斷仍在原成功啟動階段輸出。沒有新 RPC、CLI、錯誤碼、設定鍵或相依，Python 0.4.x 基線不變。Windows 沒有 DeviceInfo.aliases 的一般 COM 名稱沿用字串相等規則。以記憶體 UART、真 state.json 及正式 watcher 覆蓋回歸，無須實機 case。
+  
+  正式 watcher 的逐輪回歸先確認 manager 接受 Delta 並已列出該輪裝置，再等待 actor 與背景開埠工作結算才取樣；消費端拒收不得推進測試 baseline。另以可控制的開埠暫停與拒收 ack 驗證測試本身，避免把尚未完成開埠或尚未收到上線快照誤認為既有行為。
+- `file pull` 的接收時限改為「距上次有效進展多久」（issue 441，BC-46，只適用 Rust）。原本在總時間到期就放棄：115200 鮑率拉 256 KiB 純傳輸約需 31 秒，沒有 `--chunk-timeout` 時預設 `max(profile timeout_s, 30)` 秒，必定回 `TRANSFER_TIMEOUT`。
+  
+  - **時限**：秒數來源不變（`--chunk-timeout`，否則 `max(profile timeout_s, 30)`）；只要持續收到這次 pull 的 base64 內容行，或開始、結束標記，就繼續等。開始標記之前、結束標記之後的輸出，以及內容中夾雜的 kernel log、prompt 重畫等其他輸出不算進展；完全沒有輸出、只有 log、傳到一半停住之後只有 log，都在最後一次進展後 N 秒回 `TRANSFER_TIMEOUT`。
+  - **CLI**：`file pull` 沒有指定 `--timeout` 時等到 daemon 回覆（最多 630 秒：daemon 端回覆上限 600 秒加 30 秒餘裕），不再 5 秒就回 `TIMEOUT`；有指定時照使用者的值。daemon 停止或連線中斷時照舊立即返回。
+  - **不變**：encoder 探測與 md5 等前後步驟仍是一次的總時限；release、recover、shutdown 照舊立即中止；內容夾雜 log 時的成功或失敗判定、錯誤碼、JSON 欄位、`file push` 與 Python 0.4.x 都不變；1 MiB 的配置峰值與修正前相同。
+  - **總上限**：接收階段另有總上限，自送出 pull 命令起 `max(N, 600 秒)`（600 秒＝daemon 端 file.* 回覆上限），到達即回 `TRANSFER_TIMEOUT`、不寫本地檔；來源不會結束、停住後週期性出現形如 base64 的行時也一定結束，本地緩衝至多是總上限內收到的內容。
+  - **限制**：接收階段需要超過 600 秒的 pull（預設 N 下 115200 鮑率約 5 MiB 以上）會先在 600 秒收到 daemon 的 internal timeout，N ≤ 600 秒時傳輸隨後以 `TRANSFER_TIMEOUT` 結束；總上限之前要停止可用 `device release` 中止。
+- WAL 與 mirror 檔改成只有擁有者可讀（issue 444，BC-49）：`raw.wal.ndjson`、`raw.mirror.log` 與輪替、外部刪檔後重建的新檔，POSIX 以 `0600` 建立（不受 umask 與目錄預設 ACL 影響，建檔與收緊之間沒有空窗），Windows 為只含目前使用者、`SYSTEM`、`Administrators` 的受保護 DACL。WAL 會記錄人在登入提示輸入的密碼，之前同機其他帳號可直接讀取。
+  
+  - **既有檔案**：daemon 開檔時就地收緊（內容與 inode 不變）；收緊失敗（例如擁有者不同、檔案系統不支援）照常寫入，整個 daemon 生命週期只記一筆 WARNING，WAL 不因此停止記錄。
+  - **非一般檔案（POSIX）**：檔案本身是符號連結、FIFO、目錄時拒絕，走既有的 WAL 開檔失敗處理；WAL 目錄是符號連結照常可用。
+  - **Windows 只有兩級**：先以能收緊權限的存取權開檔；被拒絕時改用 0.5.2 原本的開檔參數照常寫入，並記為收緊失敗。
+  - **已知限制**：升級後尚未追加就執行 `wal reset`，尚未開過的非空現行檔以原權限歸檔；讀取端、`wal reset`、錯誤類別與寫入熱路徑維持 0.5.2 行為。
+  - **共用實作**：與 daemon 記錄檔（`serialwrapd.log`）共用同一套私有開檔（`FsOps::open_append_private`）。
+  - **行為變更**：其他帳號不能再直接讀 WAL，需要時用 `serialwrap wal export`。WAL 格式、輪替、讀取、`wal export`、`wal reset` 不變；Python 0.4.x 不改。
+- `serialwrap session list` 不再無聲少列：某個 session 的執行緒卡住時，仍會列出它並標示 `stale: true`，不再像是板子不見了。等待沒回應的 session 合計最多 3 秒（之前是逐一累加 5 秒），所以 CLI 與 minicom 連線腳本在預設期限內都收得到清單。沒回應的 session 不會被當成可以送命令、可燒錄或可安全更新。
+- Windows bundle 的發布 smoke 改依 `release-manifest.json` 記載的 daemon 實作核對 `doctor`：Python daemon 才要求 `pyserial`，Rust daemon 要求不列出，實作不明就失敗。原本一律要求 `pyserial`，使 Rust daemon 的 bundle 在上傳前被擋下（v0.5.2 首次遇到）。
+- Stage 3 的殘留掃描排除執行中的 setuid 程式。
+- 日期時間以整秒驗證日曆與時區，統一 Python 3.10 與 3.12 對小數秒的判定；補正差異對照表，不增加比較豁免。
+- BC-44 僅吸收符合完整 session 單列契約的原始快照，BC-43 時間欄位須符合有時區的日期時間格式。console-detach 依已核對模板允許動態 client ID 不同，固定參數、selector、session、案例及差異方向仍受原規則限制。
+- 補齊零點五點三行為差異對照；以封閉種類與 schema 限定 BC-43、BC-44 的案例、命令、欄位及方向，B11 改為雙側安全快照才忽略。保留活動時間的 null、缺鍵與逆向差異。七個條件式實機案不入 Stage 3 分母，處置列與凍結鎖不變。
+- 修正 Stage 3 L2／L3 接線用的案例引擎與轉接層（T6-2 前置）。
+- 關機時，事件 handler 逾時被終止後，等待行程回收的寬限由 100 毫秒改為最多 3 秒，回收完就立即返回。主機忙碌時回收常超過 100 毫秒，原本 handler 已經終止，daemon 仍回報未收斂並以 1 結束（systemd 會記為失敗）。超過 3 秒仍未回收時照舊回報。
+- 效能量測台可以量 `doctor` 了：管理類情境跑在隔離的 user namespace，對應不到主機的 `dialout` 群組，先前因此整筆作廢。現在只在這個隔離環境容許 `dialout` 一項不過，其他檢查照舊必須通過。
+- 量測工具：閒置量測保留每條執行緒的原始計數，可重新核算喚醒次數；記憶體來源探針改為寫完才發布樣本，並修正位址重用時的漏記。只影響開發量測，不進產品。
+- 效能量測台現在會確認工作真的做完才產生數字：先前 `doctor` 與 `setup` 用沒有安裝包的裸執行檔量，指令提早結束卻被當成很快。每個情境都核對結果內容（安裝紀錄、查詢筆數、命令輸出、實際收到的資料量、背景擷取），不符就判失敗並附摘要；`mgmt` 必須提供兩側完整的安裝包。
+- console 控制佇列滿時，com0com 開啟要求與 PTY console 的收養不再遺失。
+  
+  - **com0com 開啟要求**：以前在 bridge 接上裝置時用控制佇列送出，佇列滿（64 筆）就只留警告，之後沒有任何路徑重試，該 session 的 com0com console 一直開不起來。改放在 hub 的關鍵狀態，只保留最新一筆，由 hub 迴圈取用；actor 不等待 hub。裝置移除、全部關閉、釋放、改綁異板或重建 hub 之前提出的要求仍不會生效；沒有設定 com0com 的 session 不多出任何動作或喚醒。
+  - **PTY console**：佇列滿時收養要求以前會被丟掉，內建的 console 要等下一次接上裝置才恢復，而 `session console-attach` 仍回成功、給出的 PTY 卻已關閉。改由同一個關鍵狀態交付；交付前就被關閉的，直接移除並關閉 PTY。
+  - 兩者都只顯示提出要求之後收到的資料，與排入佇列時相同。同一個埠在開啟前重複要求時以第一次為準，兩次要求之間收到的資料照常顯示。
+- Windows 插樁量測改用 job 共同截止時刻扣除前置耗時，預留收尾與上傳時間。洪流只計入負載仍持續時送抵 UART 的資料；release 於 actor 產生成功回覆處核對舊 handle 已關閉，並補固定順序的負對照。
+- `\N{名稱}` 改為精確比對（v053 裁決「名稱表改為精確比對」）：0.5.3 體積第一段（S1）的 44 位元雜湊表只比名稱鍵，與表內名稱鍵碰撞的不存在名稱會被接受（例如 `\N{ZQAATAGFQB}` 被當成 U+1D698），與 Python 不同；現在不存在的名稱一律拒絕。
+  
+  - CJK 統一漢字與韓文音節照舊以規則計算。其餘 35,296 個名稱（含別名）依名稱排序，每 256 筆一塊、各自以 raw deflate 壓縮，內嵌資料約 169 KB（原雜湊表 282 KB）。
+  - 查詢只解壓名稱所在的一塊（解壓後不超過 32 KiB，配置於查詢期間、查完即釋放，不做快取），核對長度與 CRC-32 後比對完整名稱；只有樣式含 `\N{` 時才會執行。
+  - 解壓器為 sw-proto 內建的最小實作，只支援產生程式實際輸出的固定與動態 Huffman 區塊；資料損壞、截斷或格式不符時回錯誤，不會 panic。產生程式 `scripts/rust/goldens/gen_pyre_names.py` 改為輸出此格式並記錄所用的 zlib 版本。
+- 修正 0.5.3 候選凍結前記下的既有缺陷。只影響 Rust daemon；錯誤碼與 RPC 欄位不變。
+  
+  - **改綁存檔失敗後可以馬上手動接上**：`session bind` 寫 `state.json` 失敗（例如磁碟滿）時，session 停在 DETACHED；裝置明明在線，接著下 `session attach` 卻回 `DEVICE_NOT_FOUND`、`session recover` 回 `SESSION_NOT_READY`，要拔插才接得回來。現在以裝置清單判斷是否在線，照目前路徑開一次。改綁的目標是同一塊板的另一個路徑時也一樣，`device attach` 不再回 `DEVICE_NOT_PRESENT`。裝置真的不在線時照舊回 `DEVICE_NOT_FOUND`；沒有下任何指令時照舊不自動接回。
+  - **`session clear` 遇到剛完成的釋出時，回應前後一致**：查詢途中 `device release` 剛好完成時，clear 會回 `released:true`，附帶的 session 卻還是釋出之前的 READY。現在附帶的是當下的欄位（RELEASED、釋出者與時間）。板子在 `state.json` 裡另有別的 session 的釋出紀錄、而這個 session 已用 `device attach` 接上時，clear 也不再回 `released:true` 而什麼都不做，會照一般 clear 斷開再接回。
+  - **已釋出的裝置，不會因為一次失敗的 `device attach` 就變成半釋出**：對已釋出的 session 下 `device attach`，若寫 `state.json` 失敗（例如磁碟滿），接著又遇到 `session bind` 逾時，這段期間下 `session recover`（含 `--force`）、`session clear` 或拔插裝置，session 會離開 RELEASED，釋出者與時間卻還留著，甚至自己重新開埠。現在維持釋出：recover 與 clear 回 `released:true` 並立即回到 RELEASED，拔插不改狀態。
+  - **釋出紀錄不會被之後的存檔弄丟**：上述寫入失敗後，畫面上仍是 RELEASED，但下一次成功的存檔（例如改 alias）會把這筆紀錄從 `state.json` 拿掉，重啟 daemon 後就會自動接管裝置。現在失敗後會補寫這筆紀錄。
+  - **`file push`／`file pull` 不再把「還沒有結果」說成目標缺工具**：在 `brcm-template` 這類 prompt 樣式會命中 `>` 的板子上，探測命令的回顯剛好停在 `2>` 時，會立即回 `TARGET_DECODER_MISSING`（pull 是 `TARGET_ENCODER_MISSING`），重試又正常。現在會等到這筆命令自己印出結果才下結論；一直沒有結果時在原本的期限回 `TRANSFER_TIMEOUT`。確定沒有工具時照舊立即回報。
+  - **`session console-attach` 不再給出打不進也看不到輸出的 console**：daemon 內負責轉送 console 的執行緒建不起來（例如 fd 用盡）或意外結束時，`console-attach` 會回成功並給一個沒有人讀寫的 PTY，minicom 開得起來卻完全沒反應，要重新開埠才好。現在會先重建，不必重新開埠就能使用；仍建不起來時回 `SESSION_NOT_READY`，稍後可以重試。這條執行緒不可用時，Windows 的 TCP console 也改回 `SESSION_NOT_READY`，不再回空的或已關閉的端點；要等下次開埠（例如 `session clear`）才恢復。該執行緒意外結束時，原本的 console 會當成斷線處理，不再留在 `console-list` 裡。
+- 修正 0.5.3 候選凍結前同類的殘留缺陷。只影響 Rust daemon；錯誤碼與 RPC 欄位不變。
+  
+  - **`file push`／`file pull` 每一步都等到命令真的做完**：在 `brcm-template` 這類 prompt 樣式會命中 `>`、`#` 的板子上，命令的回顯剛好停在這些字元，或前一筆命令的 prompt 晚到時，傳資料、驗證 md5、改名各步可能提早送下一筆，或把還沒做完說成失敗。現在一律以這筆命令自己印出的結果判定。1 MB 推送的送出次數與往返次數不變。
+  - **Windows 的 TCP console 沒有開成時，`session console-attach` 不再回成功**：指定的 port 與退而使用的隨機 port 都綁不到時（例如 port 用盡），原本回 `ok:true` 加空的 `endpoint`。現在回 `SESSION_NOT_READY`；排除原因後重新開埠（例如 `session clear`）即可使用。只有指定的 port 被占用時照舊改用隨機 port，不受影響。
+  - **`device attach` 收回之後，console 不會一直打不進字**：`device release` 時開著的 minicom 會保留，收回時先丟棄釋出期間打的字才恢復輸入。若負責轉送 console 的執行緒剛好在這時意外結束，或還沒恢復就改綁到另一塊板，之後連新接的 console 打的字也一直被丟棄。現在會照常恢復輸入。
+  - **釋出紀錄補寫失敗時會告警**：已釋出的裝置 `device attach` 時若寫 `state.json` 失敗，會再補寫一次釋出紀錄。補寫也失敗時原本沒有任何訊息，現在記一筆 WARNING，附 session 與原因。
+- 修正 0.5.3 候選凍結前補審找到的缺陷。只影響 Rust daemon；不新增錯誤碼，RPC 欄位不變。
+  
+  - **同一個 console 打的字不會前後顛倒**：板子大量輸出、daemon 正在合併處理 RX 時，先打的一段字可能排到後打的那一段之後才送到板子。現在照打字的順序送出；開關 console 與輸入的先後也不會對調。
+  - **大量輸出時，查詢看得到剛收到的內容**：daemon 忙不過來時，板子剛印出的重開機訊息可能還沒處理，`session list` 等查詢就先用舊狀態回覆。現在查詢之前收到的內容會先處理。`last_rx_at` 也改為最後一段 RX 實際到達的時間，不再是處理它的時間，與 `last_rx_age_s` 一致。
+  - **`file push`／`file pull` 已經做完就不會再回失敗**：檔案已搬到目的路徑，但 prompt 剛好被 kernel log 蓋住，`file push` 會等到期限回 `MOVE_TIMEOUT`；`file pull` 內容收齊也可能回 `TRANSFER_TIMEOUT`；不回顯而且回應較慢的板子會被說成 `TARGET_DECODER_MISSING`。現在每一步的命令不論成敗都會印出自己的結果，daemon 只看這個結果，不再從 prompt 或回顯猜測；板子的 shell 開了 `set -e` 也不會因為傳檔命令失敗而退出。`max_console_line_chars` 的門檻與往返次數不變。
+  - **正確的檔案不會因為 log 而驗證失敗**：板子印出的 checksum 接在一段沒換行的 kernel log 後面時，原本回 `CHECKSUM_VERIFY_FAILED`，現在讀得到。
+  - **傳檔命令沒有印出結果時，改為等到期限才回報**：命令被板子截短、shell 不支援該語法，或執行途中被 Ctrl-C 中斷時，原本看到 prompt 就回失敗碼，現在等到該步驟的期限，回 `TRANSFER_TIMEOUT` 或 `MOVE_TIMEOUT`（工具探測看得到 shell 錯誤時仍是 `TRANSFER_PROBE_FAILED`）。`file pull` 收到一半被 `session recover` 中斷時照舊立即回 `PULL_PARSE_FAILED`；`file push` 與驗證 md5 途中被中斷時，則等到該步驟的期限，這段期間這個 session 仍是忙碌。
+  - **已釋出的板子，重啟並拔插之後仍然受保護**：重啟 daemon 後，已釋出的 session 下 `device attach` 時若寫 `state.json` 失敗，補寫的釋出紀錄會換成另一個裝置路徑；接著把板子拔插，daemon 就可能自己打開還在燒錄中的板子。現在補寫的是原本那筆紀錄。
+  - **釋出紀錄沒寫成功時，再下一次 `device release` 會真的重寫**：原本直接回成功，`state.json` 裡卻沒有這筆紀錄，重啟後 daemon 會自動接管裝置。現在會重新存檔，仍寫不進去時回報錯誤。
+  - **資源不足之後，console 輸入會自己恢復**：板子大量輸出、系統又剛好建不起執行緒時，console 之後打的字會一直被丟棄，要重新開埠才好。現在會自動再試。
+- 修正 0.5.3 候選凍結前傳檔判讀與 console 輸入的殘留缺陷。只影響 Rust daemon；錯誤碼與 RPC 欄位不變。
+  
+  - **log 裡的 checksum 不會被當成這次傳輸的**：板子上別的程式剛好印出同一個檔案路徑的 md5（例如背景的檢查程式），或 log 沒換行就接上 checksum 時，正確的檔案會被說成 `CHECKSUM_MISMATCH` 或 `CHECKSUM_VERIFY_FAILED`。現在 `file push` 與 `file pull` 都讓板子把 checksum 印在這次傳輸專屬的標記後面，只讀那一段；標記或 checksum 本身被 log 從中間切斷時，照舊回 `CHECKSUM_VERIFY_FAILED`。檔名含有引號、空白、反斜線或換行時也讀得到。
+  - **工具探測的 shell 錯誤不會被說成逾時**：板子的 shell 回報語法錯誤、訊息裡又引用了送出的命令時，原本回 `TRANSFER_TIMEOUT`，現在照實回 `TRANSFER_PROBE_FAILED`。
+  - **兩個 console 接連連上時，第二個打的第一筆字不會不見**：daemon 正在合併處理 RX 時，若兩個 console 幾乎同時連上、第二個馬上送字，那一筆會被丟棄並記一行 `unknown_client` 警告。現在先登記完接連連上的 console，才處理它們的輸入。
+- 收尾 0.5.3 傳檔 checksum 與工具探測錯誤的判讀。只影響 Rust daemon；錯誤碼與 RPC 欄位不變。
+  
+  - **不猜 checksum**：`file push`／`file pull` 校驗時，md5sum 的輸出裡出現兩個不同的 checksum（板子的 log 剛好插進來）時，0.5.2 會取第一個，可能把正確的檔案說成 `CHECKSUM_MISMATCH`。現在回 `CHECKSUM_VERIFY_FAILED`，不任選一個比對。
+  - **只認 md5sum 結果該有的格式**：與 0.5.2 相同，只看每行的第一欄。md5sum 印出的版本或建置資訊裡剛好有 32 位十六進位字元時不會被當成 checksum，讀不到就回 `CHECKSUM_VERIFY_FAILED`，不會說成功。
+  - **與板子 shell 的設定無關**：操作者開了 `set -e`、`set -x`，或把 `IFS` 設成唯讀的自訂值，都不影響校驗，也不會因為校驗失敗而退出 shell。
+  - **工具探測的 shell 錯誤照實回報**：錯誤訊息引用了送出的命令，不論前面剛好以 `>`、`#` 或 `$` 結尾，或命令另起一行，都與 0.5.2 相同回 `TRANSFER_PROBE_FAILED`，不會說成 `TRANSFER_TIMEOUT`。
+- `file push`／`file pull` 校驗時，板子印出的文字剛好像 serialwrap 的結束標記，也不會誤判。只影響 Rust daemon；錯誤碼與 RPC 欄位不變。
+  
+  - **標記每次傳輸都不同**：0.5.2 以固定的一行 `SW_XFER_MD5_42` 判斷校驗做完了。md5sum 的包裝程式若在 checksum 之前印出同樣的一行，正確的檔案會回 `CHECKSUM_VERIFY_FAILED`。現在標記帶有這次傳輸的隨機值，工具的說明、板子的 log 與檔名都不會剛好相同；板子回顯命令時被 log 打斷，也不會誤判。`max_console_line_chars` 的門檻與往返次數不變。
+- 修正 0.5.3 整包審查（session 狀態機）找到的問題。只影響 Rust daemon；Python 0.4.x 不變。
+  
+  - **登入 run 的等待者恰好回覆一次（BC-47）**：ATTACHED 的自動重探進行中下 `session recover`（不帶 `--force`）或 `session attach`，自動重探以 READY 結束時，0.5.2 會在 READY 上另起一次 probe 並丟棄其結果，兩個 RPC 永遠收不到回覆、`login_run` 一直殘留；之後 `self-test` 一直回 `SESSION_BUSY`、命令逾時後不再自動重探、停在 bootloader 時不再鎖定、`--allow-attached` 救援 lease 回 `SESSION_INTERACTIVE_BUSY`，要 clear、`recover --force` 或拔插才會恢復。現在直接以目前狀態回覆，不再送 probe。登入結束時 session 已離開 ATTACHED／ATTACHING 的其他情況同樣取走 run、回覆等待者。
+  - **佇列只在 READY 註冊（BC-47）**：session 離開 READY 時，佇列中尚未開始的命令一律以 `FLUSHED_BY_RECOVERY` 結束，重新 READY 才再收命令；正在執行的命令不受影響。0.5.2 在 READY 再確認失敗（NotReady、Failed、例外、帳密失效）轉 ATTACHED、bind 的 attach 作業逾時或遇到未確認關閉的舊 bridge 而轉 RECOVERING 時沒有沖刷：佇列中的命令停在 `accepted`，human console 打的整行照樣被收下卻不執行，之後回到 READY 才突然送出，或一直留在 `accepted`。現在這些整行立即以 `SESSION_NOT_READY` 被拒並記 WARNING，與一般 ATTACHED 相同。原本就會沖刷的情況（命令逾時、reboot、停止流程等）結束碼不變。進入 FLASHING 時佇列中的命令以 `FLASHING_BUSY` 結束（0.5.2 會保留到燒錄結束後才送出），與 Python 在燒錄期間出列時的結果相同。
+  - **舊連線的 op panic 不再改 session 狀態**：`session self-test` 的 op 在裝置拔除、排空完成之後才回報 panic 時，0.5.2 會把 DETACHED 改成沒有 bridge 的 ATTACHED，插回後不再自動開埠，要手動 `session attach` 或 `clear`；panic 若在新連線已 READY 之後才到，則會把健康的 READY 打成 ATTACHED 並沖刷佇列。現在 op 不屬於目前連線時只回覆該 RPC 並記 WARNING（寫明 op 屬於已結束的連線），狀態與佇列不變；同一連線內的 op panic 照舊轉 ATTACHED（issue 419）。
+- 修正 0.5.3 整包審查（io 份）的 8 項問題（FR-io-01～08）：
+  
+  - **F1（FR-io-01）**：`FileSink` 改以單一步驟 `open_append_private` 開啟記錄檔（POSIX `O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`、Windows `OPEN_ALWAYS | FILE_FLAG_OPEN_REPARSE_POINT`），消除首次建檔時競爭行程覆蓋現役 log 的競態，並拒絕符號連結與非一般檔案，既有檔內容保留、輪替照舊。
+  - **F2（FR-io-02）**：POSIX 開檔時在同一個 fd 上收緊為 `0600` 並於 Linux 清除繼承／既有的 `system.posix_acl_access`；Windows 建檔時即以 `SECURITY_ATTRIBUTES` 套用受保護（`SE_DACL_PROTECTED`）且僅含目前使用者、`SYSTEM`、`Administrators` 的 DACL，既有檔於同一 handle 以 `SetSecurityInfo` 收緊（開檔權限含 `READ_CONTROL` 與 `WRITE_DAC`；缺 `READ_CONTROL` 時 Windows 一律拒絕收緊、記錄檔完全不寫），收緊失敗即拒絕寫入並依契約提示一次。
+  - **F3（FR-io-03）**：op 執行緒 panic 的結算警告改帶固定 op 類別（`command`／`interactive_command`／`recover`／`self_test`／`interactive_send`／`interactive_open`／`file_transfer`／`other`）與結果狀態，不再將 panic 本文寫入記錄檔；panic 本文仍只印到 stderr（panic hook 抽成 `daemon_main::install_panic_hook`，行為不變）。
+  - **F4（FR-io-04）**：daemon 控制平面診斷行的 stderr 輸出改由獨立、有界的非同步 `StderrSink`（256 KiB）處理，與檔案 sink 隔離；管線塞滿時 `command.submit` 與 `daemon.stop` 不再被反壓阻塞，佇列滿時捨棄並計數，恢復後補出一行丟棄計數（寫在第一筆被捨棄的行原本的位置：之前已入佇的行先寫完，之後入佇的行排在提示之後）；啟動失敗的致命訊息維持先有界沖刷前置訊息再同步輸出的原順序。
+  - **F5（FR-io-05）**：WAL 啟動掃描與正／反向讀取改採固定緩衝與串流分類，消除單列無換行時無界配置記憶體的問題；合法超長列（如 1 MiB）照常回傳且損壞列不影響鄰近正常列。
+  - **F6（FR-io-06）**：取消 WAL 首列錨點 64 KiB 上限，改為只保存長度、seq 與摘要並以分塊串流雜湊驗證，首列超過 64 KiB 時檔尾查詢仍走稀疏索引。
+  - **F7（FR-io-07）**：`available_with` 與相關回報路徑將讀取首列的 I/O 錯誤以 `Err` 傳回 RPC，不再偽裝為 `available_from_seq: null`；從檔頭掃描時順記第一個可見 seq，空檔仍維持 `null`。
+  - **F8（FR-io-08）**：CLI 在 `-v` 下的失敗提示改依最後一次嘗試的型別化失敗階段決定（涵蓋一般 RPC、event RPC 與 on-demand 自動啟動後的重試）；僅解析端點或連線階段失敗（含 connect 逾時）才印連線提示，送出後（send／recv）失敗明確標示「請求可能已送達」。失敗階段只給提示用：端點無法解析、AF_UNIX 不可用各有獨立的階段值、不併入連線失敗，型別化失敗資訊（`RpcFailure`）與修正前相同，rollback 健康判定原因、`windows-task` 停止序、自動啟動與重試、結束碼與 stdout JSON 皆不變。
+- 修正 0.5.3 整包審查（proto 份）的 10 項問題（FR-proto-01～10，規則 G1～G9）：
+  
+  - **G1（FR-proto-01）**：`scripts/rust/release_assets.py` 的 `package_linux_bundle`、`prepare_rc_assets` 與 `prepare_formal_assets` 改為每次呼叫建立獨占暫存目錄，僅清理自己建立的檔案，並以不覆寫既有檔的方式（`os.link`／`O_CREAT | O_EXCL`）交付成品，避免並發或失敗時誤刪既有檔案與別人的 `.partial` 檔。
+  - **G2（FR-proto-02、FR-proto-08）**：`scripts/rust/mkbundle_windows.py` 新增 `check-paths` 子命令，`scripts/rust/mkbundle-windows.ps1` 在任何刪除或寫入之前完成全部路徑關係（`Out`／`SymbolsOut` 相等或包含、`ZipPath`／`SymbolsZipPath` 依 Windows 規則互異含大小寫與 `.`/`..`、任何輸出不在輸入樹內）與兩邊目錄所有權檢查；`cmd_zip` 同步改用獨占暫存與不覆寫交付，被拒絕時既有檔案內容不變。
+  - **G3（FR-proto-03）**：`.github/workflows/release.yml` 與 `scripts/rust/release_assets.py` 新增 `check-legacy-fallback`，0.5.3 起的正式 tag 找不到可驗證且提交相容的同版 RC 時，在建立或公開任何 Release 之前即失敗並阻止進入舊流程；0.5.2 以前的舊 tag 維持既有行為。
+  - **G4（FR-proto-04）**：Windows 補傳改以 `release_assets.py` 的 `check-backfill-prereqs` 與 `verify-backfill-assets` 依版本列舉必要資產，上傳前即核對既有 Linux 資產與 `SHA256SUMS` 齊全，上傳後下載全部必要資產逐一核對存在與雜湊，不再使用 `sha256sum -c --ignore-missing`。
+  - **G5（FR-proto-05）**：新增 `release_assets.py backfill-plan`，舊 tag 補傳依該版規則分流（v0.5.0 使用該版無 com0com／無符號建包器、v0.5.1～v0.5.2 使用該版含 com0com 無符號建包器、v0.5.3 起套用 0.5.3 授權／符號／xz 規則），低於 v0.5.0 或缺必要檔的版本在開頭即拒絕並寫明最舊可補傳版本為 v0.5.0。
+  - **G6（FR-proto-06）**：`scripts/ci/pytest_shard.py` 與 `scripts/ci/shard_tests.py` 的 `--forbid-skips` 納入收集階段整檔跳過（同時檢查 `shard.json` 的 `collect_skips` 與 `junit.xml`），輸出跳過模組與原因，僅放行於排除清單明確以模組路徑列出的項目並做精確集合核對；一般 pytest 批次政策不變。
+  - **G7（FR-proto-07）**：`scripts/rust/release_assets.py` 抽出共用的可重現 tar／gzip／zip 寫入器與 `package-symbols` 子命令，固定時間（manifest `created_at`）、權限（不受 `umask` 影響）、擁有者與 gzip header（無檔名、`mtime=0`、level 9）；Linux／Windows 的符號檔、安裝包、RC 路徑與 tag 路徑共用同一實作。
+  - **G8（FR-proto-09）**：`scripts/rust/third_party_licenses.py` 改為對每個（target, 出貨執行檔）以正式建置的 feature 分開執行 `cargo tree` 再合併歸屬，重新產生並提交 `packaging/third-party/THIRD-PARTY-LICENSES-{linux,windows}.txt`（`aho-corasick` 與 `memchr` 不再誤標給 `serialwrap`／`serialwrap.exe`）。
+  - **G9（FR-proto-10）**：`scripts/rust/goldens/gen_pyre_names.py` 在名稱分類前統一驗證 Unicode scalar value，拒絕 surrogate（`D800`～`DFFF`）與超界碼位（`110000` 以上），於寫出 `unicode_names_table.rs` 前中止。
+  
+  第 2 輪審查補強：
+  
+  - **G1／G2**：`release_assets.py` 的目錄成品改以一次原子、不覆寫的改名（Linux `renameat2(RENAME_NOREPLACE)`、Windows `os.rename`）交付，不再先建空目錄逐檔填入，目錄權限和直接建立時相同（依 umask），也不再遞迴清理已公開的目的目錄；檔案交付在不支援 hard link 時同樣用原子不覆寫改名，無此原語的平台於建立最終檔名前拒絕。`mkbundle_windows.py check-paths` 補：兩個 zip 輸出互為祖先、或任何輸出的既有祖先是一般檔時，在清理既有候選包之前拒絕。
+  - **G4**：0.5.2 以前的舊 tag 補傳，若既有 `SHA256SUMS` 已宣告該版 Linux xz，上傳前須確認其存在，上傳後下載並核對雜湊；沒有 xz 列的舊版行為不變。
+  - **G5**：新增 `release_assets.py backfill-run`，依版本規則選出 Windows 補傳的建包器、imports 檢查、smoke 與符號驗證命令，並在同一步執行、傳回結束碼，不會只選了命令卻沒執行（`backfill-argv` 只印出命令，供核對）；逐版（0.5.0／0.5.2／0.5.3）核對最終 argv。
+  - **G6**：`--forbid-skips` 的跨批比對收集階段整檔跳過時只比對模組集合，不再以各 runner 不同的原因文字作相等判準；一般批次維持不比對。
+- 補強閒置等待的回歸測試：在讀到舊時間與開始等待之間推進假時鐘、分開觀測回收執行緒的停止與離開通知，並以工作執行緒自己記下的時刻判定 50 ms。分別移除對應通知時，測試都會轉紅。產品行為沒有變更。
+- agent log（`session log-start`）不再偶爾漏記命令剛完成後的輸出。以前先讓呼叫端查得到「完成」，再清掉「命令執行中」的標記；daemon 剛好在兩者之間被系統暫停時，這段輸出會被當成命令的輸出而略過，事件規則也不會觸發。現在先清標記再公布結果。命令執行期間的輸出照舊不記。
+- 依 Python 3.12／PyYAML 6.0.3 的先紅案例，修正 YAML merge 對帶 tag mapping 的展開、原始 NEL 換行正規化、空與非空 binary key 的明確鍵輸出，以及正規表示式條件群組、名稱參照與 Unicode 跳脫的錯誤文字和位置。
+  規格補上 RPC 整數參數的範圍（128 位元，超出時回錯誤），行為不變。
+- 修正 YAML 1.1 區塊字串中 CR 後接 NEL 時遺失換行，以及正規表示式空反向參照與空條件群組名稱的錯誤診斷，對齊 PyYAML 6.0.3 與 Python 3.12。
+- F5 共用 console 的兩個案例在判定失敗時也會清掉自己打的半行，避免後續案例被半行保護擋下而連帶失敗；判定條件不變。
+- 修正換 profile 的瞬間送出的請求偶爾回 `SESSION_NOT_FOUND`：session 其實還在，只是內部編號剛好改變。現在會送到同一個 session，且只送一次。以 `COM`、別名或編號查詢的規則不變。
+- 密碼遮罩回歸測試（`issue311_window_regression`）的失敗保護由 3～10 秒改為 30 秒：主機忙碌時外部事件程式還沒跑完就被判失敗，main 上同樣會發生。關機期限與「不得超過」類的判準不變。`issue312_drain_timeout_recovers_and_masks_at_most_one_extra_line` 原本要等到測試自己的保護到期才往下走，改為直接注入板端回覆，真正驗到兩秒上限之後的恢復。
+- 修正開埠還沒完成時拔除或重插裝置，session 停在錯誤狀態的問題：同一塊板同一時間只會有一個 handle。只影響 Rust daemon；Python 0.4.x 不變。
+  
+  - **開埠在途時拔除**：0.5.2 會先把 session 改成 `DETACHED`、忽略拔除，插回後又送出第二次開埠。第二次開埠會被保管帳本擋下，但 session 可能顯示 `DETACHED` 而 handle 仍開著，或插回後不再接回。現在在途的開埠結算之前不改狀態、不另開；結算後 handle 立即關閉，收斂為 `DETACHED`＋`DEVICE_REMOVED`。
+  - **拔除後又插回**：等舊 handle 確認關閉後，以目前的路徑重新 attach 一次。
+  - **`last_error`**：沒有開埠在途的 `DETACHED` session 收到拔除時改為 `DEVICE_REMOVED`（與 Python 相同）；契約標為終局的錯誤（例如 `RECOVERY_TIMEOUT`）保留。
+  - `docs/serialwrap-spec.md` 的狀態機章節與 `contracts/behavior_changes.yaml` 的 BC-40 補上上述規則。
+  - **session 收斂（BC-45）**：每個在途工作結束時都經同一個結算處理，session 不再停在沒有人推進的 `ATTACHING`／`RECOVERING`。設計與驗證範圍見 `docs/session-convergence.md`，以 actor 與 manager 兩層的有界窮舉驗證。
+    - `READY`／`ATTACHED` 一般拔除的排空期間插回：排空結束後以最新路徑重新 attach 一次（0.5.2 與 Python 會停在 `DETACHED`、插著卻不接）。
+    - 等待中的 `device.attach`／`session.attach` 被 clear、shutdown、`recover --force` 接手時回 `SESSION_RECOVERING`，不再等不到回覆。
+    - 停止已逾時或關閉未確認時，release、clear、bind 的等待者立即回覆，不再等到 RPC 逾時（daemon 停止序的 shutdown 照舊以期限判定未排空）。
+    - clear、`recover --force`、`session.attach` 撞上排空中的舊 handle 或收尾中的作業時，結算後接回，不再停在 0 handle 的 `ATTACHING`。
+    - bind 等在途工作逾時之後，在途工作結算再過 3 秒寬限即離開 `RECOVERING`：裝置在線則以原本的綁定接回，原本 `RELEASED` 者回到 `RELEASED`（0.5.2 與 Python 會一直停在 `RECOVERING`）。
+    - `RELEASED` 佔位的 `device.attach` 落盤期間，這塊板改綁到既有 session 時，交接中的 handle 交給該 session，不再永久殘留、擋住之後的開埠。
+    - 改綁落盤失敗後，`session.attach` 可以接手留下的預開 handle；bind 關閉舊的預開 handle 期間到達的 release 會隨關閉完成，不再等到 `DRAIN_STALLED`。
+    - 改指時正在關閉預開 handle、期間又收到 clear 的 session，以新路徑只開一次，不再開了又關、再開。
+    - 改指後不自動開新路徑的規則（issue 384）延伸到被取消開埠的結算期間與 manager 的 clear；改指打斷開埠時，結果不隨主機忙碌程度而不同。
+    - BC-34 H9：板子改歸宣告的 target 後，原動態 session 的 `last_error` 改為 `DEVICE_REMOVED`。
+  - **clear 不再解除別人剛完成的 release**：`session clear` 先查狀態、再執行，`device release` 若在兩者之間完成，0.5.2 會把剛釋出的裝置重新打開（釋出者正要燒錄時會變成兩個讀者）。現在維持 `RELEASED`，回 `released:true`，與 Python 相同。
+  - `RELEASED` 上的 `device.attach` 開埠失敗後，`released_by` 等欄位立即清除，不會留在之後的 `READY`。
+  - `contracts/behavior_changes.yaml` 登記 BC-45（revision 72）。
+- Linux 的 daemon 在建立執行緒之前就讓核心把 fd 表撐到 256 格。實測同時開 8 個 session 時會超過初始的 64 格，等核心換表約多花 30 ms。
+- 0.5.3 測試決定性（issue 351、352、353 第 2 項、358、383 與 hosted Windows 兩個偶發）：只改測試與測試替身，產品行為不變。
+- 修正 TestPilot 與實機案例的判定缺陷（v053 裁決「TestPilot 與實機案例」C1～C8）。只動測試案例、測試工具與文件，產品行為不變。
+- 容器假板上 `f7-push-stop-midline-clean-restart` 真的會停在半行並通過，不再每輪都略過（issue 282、431）。
+  
+  - **原因**：案例用 `stty -echo` 關板端回顯，但 busybox ash 的行編輯器自己回顯字元，關掉 tty 的 ECHO 擋不住，push 照常跑完，從沒有半行。改成每隔兩個 chunk 凍結（SIGSTOP）互動 shell 3 秒：凍結中不回顯，收到的字元留在輸入佇列；這一輪沒有落在半行就解凍、復原，下一輪再試（最多 6 輪）。成功那一輪由案例送 SIGTERM。
+  - **判定沒有放寬**：仍須在兩個完整 chunk 之後、板端回顯停在沒有換行的 base64 半行、daemon 在途；停機恰好一次 Ctrl-U＋換行；重啟回 READY、self-test 通過；板端暫存檔不再變大、沒有多送 chunk、沒有建立目的檔。唯一調整：行編輯器行寬滿時的換行回顯 `\r\r\n` 不再被誤認成命令已送出（送出的 Enter 回顯是 `\r\n`，仍視為行已結束）。
+  - 沒有觸發而略過時，報告多一份診斷（push 的回覆、watcher 輪次與標記、關回顯後板端是否還在回顯、WAL 的 chunk 數）。
+- 覆蓋率量測逐支保存結果並在總預算到期前停止，前置失敗與取消時仍上傳紀錄。Windows 分組採用已保存的實測秒數；插樁下抽樣大量回合並保留滿載、資料送達與工作量邊界的檢查。修正 release 測試以固定等待推測取消已登記的排程假設。
+- 修正 Rust daemon RPC 回應寫出在停止要求後的總期限判定與 Windows 阻塞傳送問題（S1～S4、R1～R3，只影響 Rust daemon；Python 0.4.x 不變）：
+  
+  - **`sw-daemon::framing::write_line_with`（S1／S2／S4、R1～R3）**：寫出回應改以 `WRITE_CHUNK_MAX`（64 KiB）分塊；每一筆回應不論停止期限是否已到都至少嘗試送一次（R1），迴圈開頭的 `stop.write_deadline()`（停止時刻 + 2 秒）檢查只從第二次嘗試起適用。handler 在停止超過 2 秒後才完成時，小回應（≤ 64 KiB）仍一次完整送達；對端即使持續緩慢讀取使每次寫入都回 `Ok(n)`，期限到達後仍於下次嘗試前中止並關閉連線；期限內寫得完的回應（含 `daemon.stop` 回應）則完整送達，同一連線在停止後不再處理下一個要求，未要求停止時行為與大回應吞吐不變。
+  - **`sw-pal::rpc_transport::listener_windows`（S3／S4，落地 `LOCAL-WINDOWS-TODO`）**：Windows RPC server accepted `TcpStream` 維持非阻塞模式並以 `WinRpcServerStream` 封裝，寫入快路徑直接非阻塞寫入、緩衝暫滿時改以 `WSAPoll(POLLWRNORM, 100 ms)` 短輪詢，且等待之後不論到期或已可寫一律回傳 `WouldBlock`（遇 `POLLERR`／`POLLHUP` 直接回錯誤）交回 framing 重查停止期限、不在輪詢醒來後越期再送一次，不再使用阻塞模式與 Winsock `SO_SNDTIMEO`，既讓停止期限在 Windows 準時生效、避免 F102 逾時後 socket 狀態未定義風險，也讓平時慢速讀取端不再於 2 秒被截斷。
+  - **停止期限的最壞耗時（R1／R2）**：期限內已在寫出者，上限為「停止時刻 + 2 秒」加至多一次 100 ms 短輪詢（最壞約 2.1 秒）；若 handler 在停止期限已過後才完成，該筆回應最多再用一次寫入嘗試（單次上限 64 KiB，緩衝已滿時 POSIX 100 ms `SO_SNDTIMEO`／Windows 一次 100 ms `WSAPoll` 短輪詢），送不完即關線；多條連線各有獨立執行緒並行收尾並受 `join_handlers` 共用期限約束，不隨連線數線性累積（契約文字與測試容差以此為準）。
+- Windows：WAL 目錄因權限（ACL）無法寫入時，daemon 啟動時就會發現，`health.status` 立即顯示不健康，登入探測不再先送出一個位元組。先前要等第一筆記錄寫入失敗才知道。Linux 行為不變。
+
+### Security
+- 修正 issue 414 helper 在 READY 查詢跨越八小時期限後的派送、陣列參數與完整連線碼誤入私有 daemon 的路徑；恢復 provider 握手秘密觀測。已認證連線可閒置，接受正常 CLI 的預設 agent source，依 JSON 編碼大小截斷輸出，並依證據區分確定拒絕與結果未知。契約測試明確使用 UTF-8。
+- 新增 issue 414 獨立分享閘道的原子邀請、撤銷與方法投影回歸；TLS 與 WebSocket 僅置於專用 helper，主執行檔不連入網路相依。
+
 ## [0.5.2] - 2026-12-23
 
 ### 重點

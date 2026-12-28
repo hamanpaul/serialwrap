@@ -6,6 +6,7 @@ workflow 與 `publish_rc_assets.sh` 只負責呼叫本腳本，再把檔案交�
 
 - 正式版 `vX.Y.Z`：頁面內容是 `CHANGELOG.md` 中 `## [X.Y.Z] - <日期>` 段落（與 policy 引擎
   `python3 -m policy_check.changelog extract` 同一規則），之後附固定的安裝說明連結。
+  段落內有獨立一行 `<!-- release-page-end -->` 時，頁面只放標記之前的摘要，逐項變更以連結提供。
   下列任一情況失敗，且不寫出輸出檔，使流程在建立 Release 之前停下：
   沒有該版本的 dated 段落、段落是空的、`changelog.d/` 還有未收斂的 fragment、內容超過 GitHub 上限。
   「從 RC 轉正」與「沒有 RC 直接發布」都呼叫這個模式，內容與失敗條件完全相同。
@@ -30,6 +31,8 @@ GITHUB_BODY_LIMIT = 125000
 DEFAULT_REPO_URL = "https://github.com/hamanpaul/serialwrap"
 INSTALL_GUIDE = "docs/rust-refactor/stage2-release-install.md"
 SUMMARY_LIMIT = 240
+# CHANGELOG 段落中獨立一行的標記：發布頁只放標記之前的摘要，其後的逐項變更改以連結提供；沒有標記時放整段。
+PAGE_END_MARKER = "<!-- release-page-end -->"
 
 # 與 policy_check.changelog 相同的 fragment 型別對照（collate 會拒絕其他型別）。
 TYPE_TO_SECTION = {
@@ -79,6 +82,20 @@ def extract_section(changelog_text: str, version: str) -> tuple[str, str]:
     return match.group(1), body
 
 
+def page_body(body: str) -> tuple[str, bool]:
+    """回傳 (放進發布頁的內容, 是否只取摘要)；標記重複或之前沒有內容時失敗，不猜測要放哪一段。"""
+    lines = body.splitlines()
+    marks = [index for index, line in enumerate(lines) if line.strip() == PAGE_END_MARKER]
+    if not marks:
+        return body, False
+    if len(marks) > 1:
+        raise NotesError(f"CHANGELOG.md 該版本段落有 {len(marks)} 個 {PAGE_END_MARKER}，只能有一個")
+    summary = "\n".join(lines[: marks[0]]).strip()
+    if not summary:
+        raise NotesError(f"CHANGELOG.md 該版本段落的 {PAGE_END_MARKER} 之前沒有摘要")
+    return summary, True
+
+
 def _direct_fragment_names(directory: Path) -> list[str]:
     if not directory.is_dir():
         return []
@@ -88,6 +105,7 @@ def _direct_fragment_names(directory: Path) -> list[str]:
 def formal_notes(repo: Path, tag: str, version: str, repo_url: str) -> str:
     problems: list[str] = []
     date = body = ""
+    summarized = False
     changelog = repo / "CHANGELOG.md"
     try:
         changelog_text = changelog.read_text(encoding="utf-8")
@@ -95,7 +113,8 @@ def formal_notes(repo: Path, tag: str, version: str, repo_url: str) -> str:
         problems.append(f"無法讀取 CHANGELOG.md：{exc}")
     else:
         try:
-            date, body = extract_section(changelog_text, version)
+            date, section = extract_section(changelog_text, version)
+            body, summarized = page_body(section)
         except NotesError as exc:
             problems.append(str(exc))
     leftovers = _direct_fragment_names(repo / "changelog.d")
@@ -110,14 +129,16 @@ def formal_notes(repo: Path, tag: str, version: str, repo_url: str) -> str:
         raise NotesError(
             f"{tag} 不能發布為正式版，Release 尚未建立：\n" + "\n".join(f"  - {p}" for p in problems) + "\n" + hint
         )
+    heading = f"## {version} 摘要（{date}）" if summarized else f"## 變更內容（CHANGELOG [{version}] - {date}）"
+    history = "逐項變更與完整變更歷史" if summarized else "完整變更歷史"
     return (
-        f"## 變更內容（CHANGELOG [{version}] - {date}）\n\n"
+        f"{heading}\n\n"
         f"{body}\n\n"
         "---\n\n"
         "## 安裝說明\n\n"
         f"- 安裝與升級步驟：[{INSTALL_GUIDE}]({repo_url}/blob/{tag}/{INSTALL_GUIDE})\n"
         "- 下載後請先以本頁資產中的 `SHA256SUMS` 核對雜湊，再安裝。\n"
-        f"- 完整變更歷史：[CHANGELOG.md]({repo_url}/blob/{tag}/CHANGELOG.md)\n"
+        f"- {history}：[CHANGELOG.md]({repo_url}/blob/{tag}/CHANGELOG.md)\n"
     )
 
 

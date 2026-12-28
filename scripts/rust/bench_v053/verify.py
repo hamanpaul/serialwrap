@@ -212,8 +212,8 @@ def setup(result, root, source):
     installed(root, source)
 
 
-def doctor(result):
-    success(result, 'doctor')
+def doctor(result, in_namespace=False):
+    """`in_namespace`：隔離的 user namespace 對應不到主機群組，`dialout` 必然不過；只容許這一項，其他照舊。"""
     checks = result.get('checks')
     require(isinstance(checks, list) and checks, 'doctor 缺少 checks', result)
     by_name = {c.get('check'): c for c in checks}
@@ -226,8 +226,11 @@ def doctor(result):
                            'wal_writable', 'version_pairing'}
     require(len(by_name) == len(checks), 'doctor 檢查重複', result)
     require(required <= set(by_name), 'doctor 缺少必要檢查', result)
-    for c in checks:
-        require(c.get('ok') is True or (c.get('check') in advisory and c.get('advisory') is True), 'doctor 必要檢查失敗', c)
+    failed = [c for c in checks
+              if c.get('ok') is not True and not (c.get('check') in advisory and c.get('advisory') is True)]
+    for c in failed:
+        require(in_namespace and c.get('check') == 'dialout', 'doctor 必要檢查失敗', c)
+    require(result.get('ok') is (not failed), 'doctor 總結與各項檢查不符', result)
     for name in ('python', 'pyyaml'):
         c = by_name[name]
         require(c.get('ok') is True and re.fullmatch(r'\d+\.\d+(?:\.\d+)?', c.get('detail', '')),

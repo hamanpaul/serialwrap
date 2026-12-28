@@ -975,13 +975,18 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $name = "serialwrap-$env:VERSION-windows-x86_64"
           $out = Join-Path $env:RUNNER_TEMP "bundle\$name"
+          # 建包器拒絕把輸出寫進原始碼樹（tag 路徑的 SOURCE_DIR 就是 repo 根目錄，dist\ 在其內）：
+          # zip 先寫到暫存目錄，建完再複製到 dist\，之後的驗證與上傳都用 dist\ 的檔案。
+          $zipDir = Join-Path $env:RUNNER_TEMP 'windows-zip'
+          New-Item -ItemType Directory -Path $zipDir -Force | Out-Null
           # G5：建包器、imports 檢查與符號驗證的程式與完整參數由 release_assets.py backfill-run 依版本規則選出並執行
           # （0.5.2 以前用該版來源樹自己的腳本；0.5.3 起用觸發 ref 的腳本並含符號資產），workflow 只負責執行。
           $common = @('--tag', $env:TAG_NAME, '--source-root', $env:SOURCE_DIR, '--repo-root', '.')
           $com0com = @()
           if ($env:COM0COM_ZIP) { $com0com = @('--com0com-zip', $env:COM0COM_ZIP) }
-          python scripts/rust/release_assets.py backfill-run --kind build @common --out $out @com0com --zip-path "dist\$name.zip" --symbols-out "$out-debug" --symbols-zip-path "dist\$name-debug.zip"
+          python scripts/rust/release_assets.py backfill-run --kind build @common --out $out @com0com --zip-path "$zipDir\$name.zip" --symbols-out "$out-debug" --symbols-zip-path "$zipDir\$name-debug.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -Path (Join-Path $zipDir '*.zip') -Destination dist
           # 二進位只允許 allowlist 內的系統 DLL（不得帶 MinGW runtime DLL）。
           python scripts/rust/release_assets.py backfill-run --kind imports @common --out $out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

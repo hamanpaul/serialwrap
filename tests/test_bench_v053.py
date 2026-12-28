@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.rust.bench_v053 import (  # noqa: E402
-    cli, identity, isolation, judge, report, schedule, size_gate, sizing)
+    cli, identity, isolation, judge, report, schedule, size_gate, sizing, verify)
 
 PKG = ROOT / "scripts" / "rust" / "bench_v053"
 SPECS = judge.load_specs()
@@ -1450,3 +1450,28 @@ def test_collect_keeps_output_summary_without_a_failed_metric_number():
                                     load_fn=lambda: 1, warmup=False)
     assert all(s['value'] is None and '"ok":false' in s['error'] for side in ('base', 'cand') for s in entries[0][side])
     assert log['run_details'][0]['extras']['unreported']['mgmt.doctor_ms'] == 'rc=0 stdout={"ok":false}'
+
+
+def _doctor_result(failed=()):
+    advisory = {'other_serialwrap_installs', 'serialwrap_minicom_on_path', 'jq_on_path', 'minicom_on_path', 'systemd',
+                'daemon_code_current', 'wal_dir', 'profile_bootloader_prompts', 'profile_template_fields', 'devices',
+                'wsl_systemd'}
+    names = advisory | {'python', 'pyyaml', 'serialwrap_on_path', 'serialwrapd_on_path', 'dialout', 'supervision_mode',
+                        'single_daemon', 'endpoint_reachable', 'wal_writable', 'version_pairing'}
+    return {'ok': not failed, 'checks': [{'check': n, 'detail': '3.12.3', 'ok': n not in failed,
+                                          'advisory': n in advisory} for n in sorted(names)]}
+
+
+def test_doctor_only_tolerates_dialout_inside_the_namespace():
+    verify.doctor(_doctor_result())
+    verify.doctor(_doctor_result(), True)
+    verify.doctor(_doctor_result({'dialout'}), True)
+    for result, in_namespace in (
+        (_doctor_result({'dialout'}), False),
+        (_doctor_result({'dialout', 'wal_writable'}), True),
+        (_doctor_result({'single_daemon'}), True),
+        (_doctor_result({'dialout'}) | {'ok': True}, True),
+        (_doctor_result() | {'ok': False}, True),
+    ):
+        with pytest.raises(RuntimeError):
+            verify.doctor(result, in_namespace)

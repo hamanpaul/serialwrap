@@ -4253,25 +4253,19 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
             .console_hub_for_test("COM0")
             .expect("COM0 ConsoleHub");
         {
-            // 佇列已空之後 hub 再完整跑過兩輪，代表先前入列的項目都已處理（每輪最多處理一個配額，注入延遲下以進展為準）。
+            // 佇列已空即可：正在處理的最後一批排在後面的 attach 命令之前。不可等 hub 自己再跑幾輪，
+            // 閒置的 hub 只由事件或期限叫醒，Windows 沒有 peer 掃描期限，會一直睡到有事件。
             let stall_limit = Duration::from_secs(30);
             let mut deadline = Instant::now() + stall_limit;
             let mut seen = (hub.status.loops.load(Ordering::Acquire), hub.rx.len(), hub.cmd.len());
-            let mut quiet_since: Option<u64> = None;
             loop {
-                let loops = hub.status.loops.load(Ordering::Acquire);
-                let (rx, cmd) = (hub.rx.len(), hub.cmd.len());
-                if (loops, rx, cmd) != seen {
-                    seen = (loops, rx, cmd);
-                    deadline = Instant::now() + stall_limit;
+                let now = (hub.status.loops.load(Ordering::Acquire), hub.rx.len(), hub.cmd.len());
+                if now.1 == 0 && now.2 == 0 {
+                    break;
                 }
-                if rx == 0 && cmd == 0 {
-                    let base = *quiet_since.get_or_insert(loops);
-                    if loops >= base + 2 {
-                        break;
-                    }
-                } else {
-                    quiet_since = None;
+                if now != seen {
+                    seen = now;
+                    deadline = Instant::now() + stall_limit;
                 }
                 assert!(Instant::now() < deadline, "ConsoleHub 積壓 {stall_limit:?} 內沒有進展");
                 std::thread::sleep(Duration::from_millis(5));
@@ -4369,7 +4363,8 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         }
         total
     };
-    let stall_limit = Duration::from_secs(10);
+    // 比 child 自己的守衛（30 秒）長，卡住時由 child 先說出停在哪一步。
+    let stall_limit = Duration::from_secs(60);
     let mut last_progress = child_progress();
     let mut deadline = std::time::Instant::now() + stall_limit;
     loop {

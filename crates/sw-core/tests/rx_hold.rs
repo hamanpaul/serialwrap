@@ -1400,7 +1400,9 @@ fn rx_sent_after_waiting_is_counted_as_queued() {
     let (published, queued) = port.rx.rx_hold_progress_for_test();
     assert_eq!(queued, published, "actor 據此先處理 lane 內的 RX 再處理控制事件");
     port.push(b"next");
-    assert_eq!(port.events(), [b"held".to_vec()], "只有一格：後到的 RX 仍在等");
+    // 只取一筆：lane 一空出來，等待中的下一筆隨時會補進來。
+    let first = port.data.try_recv().expect("lane 內的 RX");
+    assert_eq!(event_bytes(&first), b"held", "只有一格：後到的 RX 排在後面");
     port.settle();
     assert_eq!(port.events(), [b"next".to_vec()]);
     port.stop();

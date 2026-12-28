@@ -400,9 +400,19 @@ fn i326_recover_joins_auto_probe_with_old_login_reply() {
         }
     })));
     let h = h.attach();
+    // 舊回覆的 raw 與文字各喚醒一次；第二次若晚於進入等待，會在同一秒重新等待一次。時鐘沒有前進，只放行並計數。
+    let mut rewaits = 0;
     for second in 1..=6 {
-        assert_eq!(initial_sleep_rx.recv_timeout(Duration::from_secs(10)).expect("初次登入等待"), second * 1_000_000_000);
-        initial_wake_tx.send(()).unwrap();
+        let target = second * 1_000_000_000;
+        loop {
+            let at = initial_sleep_rx.recv_timeout(Duration::from_secs(10)).expect("初次登入等待");
+            initial_wake_tx.send(()).unwrap();
+            if at == target {
+                break;
+            }
+            assert_eq!(at, target - 1_000_000_000, "重複等待只會停在前一秒");
+            rewaits += 1;
+        }
         h.settle("初次登入已進入 Clock Select");
         if second < 6 {
             h.advance(Duration::from_secs(1));
@@ -419,7 +429,7 @@ fn i326_recover_joins_auto_probe_with_old_login_reply() {
     h.clock.set_threaded_wait_hook_for_test(None);
     h.dev.on_os_submit_after_write(Box::new(|| {}));
     assert_eq!(s(&h.get_state(), "last_error").as_deref(), Some("BCM_PROMPT_TIMEOUT"));
-    assert_eq!(h.clock.sleeps.lock().unwrap().len(), 6, "初次三段等待各推進兩秒");
+    assert_eq!(h.clock.sleeps.lock().unwrap().len(), 6 + rewaits, "初次三段等待各推進兩秒");
     assert_eq!(h.actor_probe().data_items(), 1);
     assert_eq!(h.actor_probe().entries("Control").len(), 5);
 
@@ -448,7 +458,7 @@ fn i326_recover_joins_auto_probe_with_old_login_reply() {
     h.settle("Recover 加入尚未結束的 auto probe");
     assert!(reply.is_empty(), "Recover 正確等待同一 bridge 的 auto run");
     assert_eq!(h.clock.mono_ns(), 8_000_000_000);
-    assert_eq!(h.clock.sleeps.lock().unwrap().len(), 8, "舊回覆喚醒後仍須等待 prompt，多兩次假等待");
+    assert_eq!(h.clock.sleeps.lock().unwrap().len(), 8 + rewaits, "舊回覆喚醒後仍須等待 prompt，多兩次假等待");
     assert_eq!(h.actor_probe().data_items(), 2);
     assert_eq!(h.actor_probe().op_finished_count(), 0);
     assert_eq!(h.actor_probe().last_rx_dispatched(), Some((1, 2)));

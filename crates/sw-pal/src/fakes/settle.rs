@@ -638,6 +638,22 @@ pub fn bound() -> bool {
     CURRENT.with(|c| !c.borrow().is_empty())
 }
 
+/// `Select::ready` 可能沒有資料也返回（crossbeam 文件明載）：送出端先放入、後通知時，接收端可能已取走該筆並重新
+/// 等待，遲到的通知只會叫醒它一次。呼叫端接著以「忙」的狀態阻塞取出，便會一直算忙。因此返回後核對確有資料，沒有就
+/// 重新停放；連續數次都空才視為斷線（斷線時每次都立即返回）。`wait` 回 `false` 表示逾時。
+pub fn wait_until_pending(pending: impl Fn() -> bool, mut wait: impl FnMut() -> bool) -> bool {
+    const EMPTY_WAKES: usize = 4;
+    for _ in 0..EMPTY_WAKES {
+        if !wait() {
+            return false;
+        }
+        if pending() {
+            break;
+        }
+    }
+    true
+}
+
 /// 以停放狀態等待 `rx` 可讀（不取出），回傳是否在 `timeout` 內就緒；就緒後由呼叫端在「忙」的狀態下取出，
 /// 避免「已自 channel 取出、仍記為停放」的空窗。停放述詞為 channel 非空。
 pub fn wait_ready_parked<T: Send + 'static>(
@@ -645,11 +661,17 @@ pub fn wait_ready_parked<T: Send + 'static>(
     rx: &crossbeam_channel::Receiver<T>,
     timeout: Duration,
 ) -> bool {
-    let watched = rx.clone();
-    let _park = park(ParkSpec::new(what).pending(move || !watched.is_empty()));
-    let mut select = crossbeam_channel::Select::new();
-    select.recv(rx);
-    select.ready_timeout(timeout).is_ok()
+    let deadline = Instant::now().checked_add(timeout);
+    wait_until_pending(|| !rx.is_empty(), || {
+        let watched = rx.clone();
+        let _park = park(ParkSpec::new(what).pending(move || !watched.is_empty()));
+        let mut select = crossbeam_channel::Select::new();
+        select.recv(rx);
+        match deadline {
+            Some(at) => select.ready_deadline(at).is_ok(),
+            None => select.ready_timeout(timeout).is_ok(),
+        }
+    })
 }
 
 /// [`wait_ready_parked`] 的無期限版本：以停放狀態等 `rx` 可讀或斷線（不取出）。
@@ -657,11 +679,14 @@ pub fn wait_ready_parked_blocking<T: Send + 'static>(
     what: &'static str,
     rx: &crossbeam_channel::Receiver<T>,
 ) {
-    let watched = rx.clone();
-    let _park = park(ParkSpec::new(what).pending(move || !watched.is_empty()));
-    let mut select = crossbeam_channel::Select::new();
-    select.recv(rx);
-    let _ = select.ready();
+    wait_until_pending(|| !rx.is_empty(), || {
+        let watched = rx.clone();
+        let _park = park(ParkSpec::new(what).pending(move || !watched.is_empty()));
+        let mut select = crossbeam_channel::Select::new();
+        select.recv(rx);
+        select.ready();
+        true
+    });
 }
 
 /// 腳本化停住（T3）：以 stall 停放等 `release` 可讀或斷線（不取出）。放行訊號送入之後即算忙，
@@ -670,11 +695,14 @@ pub fn stall_until_ready<T: Send + 'static>(
     what: &'static str,
     release: &crossbeam_channel::Receiver<T>,
 ) {
-    let watched = release.clone();
-    let _park = park(ParkSpec::new(what).stall().pending(move || !watched.is_empty()));
-    let mut select = crossbeam_channel::Select::new();
-    select.recv(release);
-    let _ = select.ready();
+    wait_until_pending(|| !release.is_empty(), || {
+        let watched = release.clone();
+        let _park = park(ParkSpec::new(what).stall().pending(move || !watched.is_empty()));
+        let mut select = crossbeam_channel::Select::new();
+        select.recv(release);
+        select.ready();
+        true
+    });
 }
 
 /// 腳本化停住（T3）並取出放行訊號：以 stall 停放等 `release` 可讀，就緒後才在「忙」的狀態下取出。放行端已全數消失
@@ -696,13 +724,14 @@ fn stall_recv_within<T: Send + 'static>(
     release: &crossbeam_channel::Receiver<T>,
     limit: Duration,
 ) -> Result<T, crossbeam_channel::RecvError> {
-    let ready = {
+    let deadline = Instant::now() + limit;
+    let ready = wait_until_pending(|| !release.is_empty(), || {
         let watched = release.clone();
         let _park = park(ParkSpec::new(what).stall().pending(move || !watched.is_empty()));
         let mut select = crossbeam_channel::Select::new();
         select.recv(release);
-        select.ready_timeout(limit).is_ok()
-    };
+        select.ready_deadline(deadline).is_ok()
+    });
     assert!(ready, "刻意停住逾時（{limit:?} 內沒有放行）：{what}");
     release.recv()
 }
@@ -1093,5 +1122,27 @@ mod tests {
         assert!(parse_delays("actor").is_err());
         assert!(parse_delays("op=1").is_err());
         assert!(parse_delays("hub=x").is_err());
+    }
+
+    #[test]
+    fn empty_wake_is_waited_again_and_disconnect_returns() {
+        // 第一次醒來沒有資料：必須再等一次，而不是交給呼叫端阻塞取出。
+        let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+        let mut waits = 0;
+        assert!(wait_until_pending(|| !rx.is_empty(), || {
+            waits += 1;
+            if waits == 2 {
+                tx.send(()).unwrap();
+            }
+            true
+        }));
+        assert_eq!((waits, rx.len()), (2, 1));
+        // 逾時照實回報。
+        rx.recv().unwrap();
+        assert!(!wait_until_pending(|| !rx.is_empty(), || false));
+        // 斷線：不得一直重等。
+        drop(tx);
+        wait_ready_parked_blocking("斷線", &rx);
+        assert!(rx.recv().is_err());
     }
 }

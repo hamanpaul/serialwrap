@@ -6,7 +6,7 @@ GitHub Release 頁面的內容一律由 `scripts/rust/release_notes.py` 產生�
 
 | tag | 內容 | 來源 |
 |---|---|---|
-| 正式版 `vX.Y.Z` | `## 變更內容（CHANGELOG [X.Y.Z] - 日期）`＋該版本 dated 段落原文；之後固定附「安裝說明」連結（指向該 tag 的 `stage2-release-install.md` 與 `CHANGELOG.md`） | `CHANGELOG.md` 的 `## [X.Y.Z] - YYYY-MM-DD` 段落（規則與 `python3 -m policy_check.changelog extract` 相同） |
+| 正式版 `vX.Y.Z` | `## 變更內容（CHANGELOG [X.Y.Z] - 日期）`＋該版本 dated 段落原文（段落內有獨立一行 `<!-- release-page-end -->` 時，標題改為 `## X.Y.Z 摘要（日期）`，只放標記之前的摘要，逐項變更以連結提供）；之後固定附「安裝說明」連結（指向該 tag 的 `stage2-release-install.md` 與 `CHANGELOG.md`） | `CHANGELOG.md` 的 `## [X.Y.Z] - YYYY-MM-DD` 段落（規則與 `python3 -m policy_check.changelog extract` 相同） |
 | RC `vX.Y.Z-rc.N` | 「相對上一個 RC 的變更」＋「相對上一個正式版的變更摘要」＋既有試裝說明（`docs/rust-refactor/stage2-rc-install.md`） | git 中該 tag 的 `changelog.d/`；RC 階段不 collate |
 
 RC 內容的細節：

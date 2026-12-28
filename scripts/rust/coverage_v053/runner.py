@@ -373,6 +373,15 @@ def _summ(log: Path) -> tuple[int, int]:
     return passed, failed
 
 
+def pinned_toolchain() -> str:
+    """repo 根目錄 `rust-toolchain.toml` 釘住的 channel。"""
+    text = (Path(__file__).resolve().parents[3] / "rust-toolchain.toml").read_text(encoding="utf-8")
+    m = re.search(r'(?m)^channel\s*=\s*"([^"]+)"', text)
+    if m is None:
+        raise RuntimeError("rust-toolchain.toml 缺少 channel")
+    return m.group(1)
+
+
 def binary_env(env: dict[str, str], b: TestBinary, *, threads: str) -> dict[str, str]:
     """組出單一測試 binary 的執行環境（帶覆蓋率量測標記並清除建置期旗標）。"""
     e = dict(
@@ -387,6 +396,9 @@ def binary_env(env: dict[str, str], b: TestBinary, *, threads: str) -> dict[str,
     e.pop("RUSTFLAGS", None)
     e.pop("CARGO_ENCODED_RUSTFLAGS", None)
     e.pop("RUSTC_WORKSPACE_WRAPPER", None)
+    # 比照 `cargo test`：指定 repo 釘住的工具鏈。少了它，測試內的巢狀 cargo 會依相依套件自帶的 rust-toolchain.toml
+    # （proc-macro2、quote 要求 rust-src）各自並行補裝元件而互相衝突。
+    e.setdefault("RUSTUP_TOOLCHAIN", pinned_toolchain())
     return e
 
 
