@@ -122,22 +122,24 @@ pub fn md5_command(path: &str) -> String {
     format!("md5sum {} && {}", shlex_quote(path), runtime_sentinel("SW_XFER_MD5_"))
 }
 
-/// 引擎讀 checksum 的命令：先印這次傳輸的標記（[`checksum_mark`]），緊接著是 `md5sum` 的輸出，照原樣；最後是結果標記（同
-/// [`with_status`]，42 加上結束碼）。板端不解讀輸出，取值在 [`super::rx_match::checksum_in`]。`id` 為本次傳輸的 cmd_id
-/// 前綴，帶隨機值。
+/// 引擎讀 checksum 的命令：先印這次傳輸的標記，緊接著是 `md5sum` 的輸出，照原樣；最後是結果標記（[`checksum_marks`]）。板端
+/// 不解讀輸出，取值在 [`super::rx_match::checksum_in`]。`id` 為本次傳輸的 cmd_id 前綴 `ft-<8 位隨機 hex>`。
 ///
 /// - 標記與 `md5sum` 的輸出由同一個 `printf` 印出：先印標記再執行 `md5sum`，計算大檔期間的 log 就會插在兩者中間。
 /// - `md5sum` 讀 stdin：輸出與遠端路徑無關。
 /// - 整筆在子 shell 裡，先關掉操作者的 `-e`（失敗的 `md5sum` 會直接結束子 shell）與 `-x`（追蹤會先印出結果標記）。所有展開
 ///   都在雙引號內，也不使用變數，所以與 `IFS`、檔名展開和唯讀變數無關。
+/// - 引號開在隨機值的正中間，命令文字裡沒有連在一起的隨機值：回顯不論折行或被幾段 log 打斷，都湊不出標記。
 pub fn checksum_command(path: &str, id: &str) -> String {
-    let path = shlex_quote(path);
-    format!("(set +ex; printf SW'_{id}=%s\\n' \"$(md5sum < {path}; echo \"SW_XFER_MD5_$((42+$?))\")\")")
+    let (path, (head, tail)) = (shlex_quote(path), id.split_at(id.len() - 4));
+    let hex = head.trim_start_matches("ft-");
+    format!("(set +ex; printf SW_{head}'{tail}=%s\\n' \"$(md5sum < {path}; echo SW_{hex}\"{tail}_$((42+$?))\")\")")
 }
 
-/// [`checksum_command`] 的輸出開頭。命令文字裡是拆開寫的，回顯裡不會有。
-pub fn checksum_mark(id: &str) -> String {
-    format!("SW_{id}=")
+/// [`checksum_command`] 的 `[輸出開頭的標記, 結果標記]`，後者緊接 42 加上結束碼。都帶這次傳輸的隨機值，檔名、log 與 `md5sum`
+/// 自己印的文字不會剛好相同；命令文字裡都是拆開寫的，回顯裡不會有。
+pub fn checksum_marks(id: &str) -> [String; 2] {
+    [format!("SW_{id}="), format!("SW_{}_", id.trim_start_matches("ft-"))]
 }
 
 pub fn mv_command(source_path: &str, remote_path: &str) -> String {
@@ -206,7 +208,7 @@ mod tests {
         let id = "ft-0123abcd";
         assert_eq!(
             checksum_command("/tmp/a b", id),
-            r#"(set +ex; printf SW'_ft-0123abcd=%s\n' "$(md5sum < '/tmp/a b'; echo "SW_XFER_MD5_$((42+$?))")")"#
+            r#"(set +ex; printf SW_ft-0123'abcd=%s\n' "$(md5sum < '/tmp/a b'; echo SW_0123"abcd_$((42+$?))")")"#
         );
         for path in ["/a".to_string(), "/tmp/it's".into(), "/tmp/a b".into(), "x".repeat(4000)] {
             let cmd = checksum_command(&path, id);

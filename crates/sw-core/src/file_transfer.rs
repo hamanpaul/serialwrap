@@ -350,7 +350,7 @@ impl<'a> Session<'a> {
         let cmd = t::checksum_command(path, prefix);
         let pre = self.port.rx_snapshot_len();
         self.send(&cmd, &format!("{prefix}-md5"), None)?;
-        let done = self.finish(pre, &ResultMarks::checksum(&cmd, prefix), None)?;
+        let done = self.finish(pre, &ResultMarks::checksum(prefix), None)?;
         Ok(if done.ok() { m::checksum_in(&done.text, prefix) } else { None })
     }
 

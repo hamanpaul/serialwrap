@@ -2,7 +2,7 @@
 
 傳檔命令的結尾會印出結果標記，寫法依版本不同：Python 與 0.5.2 以前只在成功時印，Rust 0.5.3 起成敗都印。假 DUT 只能去掉
 結尾的這一段；檔名可以含有 `;`、`&&`，甚至與標記相同的文字。讀 checksum 的命令 Rust 0.5.3 起另有寫法：從 stdin 讀，
-md5sum 的輸出印在這次傳輸專屬的標記後面，之後是結果標記。
+md5sum 的輸出印在兩個標記之間，標記都帶這次傳輸的隨機值。
 """
 
 from __future__ import annotations
@@ -58,10 +58,10 @@ def test_file_name_is_not_cut_at_the_result_mark(tmp_path: Path, trailer: str, n
     digest = hashlib.md5(DATA * 2).hexdigest()
     assert run(f"md5sum {quoted}", "MD5") == f"{digest}  {name}\r\nSW_XFER_MD5_42\r\n".encode()
     marked = (
-        "(set +ex; printf SW'_ft-0123abcd=%s\\n' "
-        f"\"$(md5sum < {quoted}; echo \"SW_XFER_MD5_$((42+$?))\")\")"
+        "(set +ex; printf SW_ft-0123'abcd=%s\\n' "
+        f"\"$(md5sum < {quoted}; echo SW_0123\"abcd_$((42+$?))\")\")"
     )
-    expected = f"SW_ft-0123abcd={digest}  -\r\nSW_XFER_MD5_42\r\n".encode()
+    expected = f"SW_ft-0123abcd={digest}  -\r\nSW_0123abcd_42\r\n".encode()
     assert bb._target_command(marked, files, tmp_path) == (expected, False)
     assert run(f"mv {quoted} /tmp/moved", "MV") == b"SW_XFER_MV_42\r\n"
     assert files == {"/tmp/moved": DATA * 2}

@@ -96,12 +96,12 @@ fn run_remote_shell(fs: &RemoteFs, command: &str) -> String {
             format!("{}\r\n{body}{}\r\n", xfer::SENTINEL_BEGIN, xfer::SENTINEL_END)
         }
         Some("(set") => {
-            // (set …; printf SW'_<id>=%s\n' "$(md5sum < <path>; …)")
+            // (set …; printf SW_<id>=%s\n "$(md5sum < <path>; …)")，引號開在 id 的中間
             let at = words.iter().position(|word| word == "<").expect("md5sum < <path>");
             let data = fs.get(&words[at + 1]).cloned().unwrap_or_default();
             let mark = words.iter().find_map(|word| word.strip_prefix("SW_")).expect("checksum 的標記");
-            let mark = xfer::checksum_mark(mark.split('=').next().unwrap_or_default());
-            format!("{mark}{}  -\r\n{}\r\n", xfer::md5_hex(&data), xfer::MD5_SENTINEL)
+            let [mark, end] = xfer::checksum_marks(mark.split('=').next().unwrap_or_default());
+            format!("{mark}{}  -\r\n{end}42\r\n", xfer::md5_hex(&data))
         }
         Some("mv") => {
             let data = fs.remove(&words[1]).unwrap_or_default();
@@ -120,7 +120,7 @@ fn install_xfer_shell(device: &FakeDevice) -> RemoteFs {
     let fs: RemoteFs = Arc::new(Mutex::new(BTreeMap::new()));
     let shared = Arc::clone(&fs);
     device.on_tx_match(
-        "SW_XFER_",
+        "SW_",
         Box::new(move |line| {
             let command = String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']).to_string();
             format!("{}root@t:/# ", run_remote_shell(&shared, &command)).into_bytes()
