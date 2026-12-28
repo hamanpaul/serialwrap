@@ -1012,6 +1012,47 @@ mod tests {
         assert!(daemons.start().is_err());
         assert!(!home.work(&journal).join("processes.ndjson").exists(), "記不下核准的裝置時不得啟動 daemon");
     }
+    /// 雙通道 FTDI：A 通道原本是 COM5，重新列舉後 COM5 變成 B 通道，另一塊板接在那裡。
+    struct TwoChannels(Mutex<[(&'static str, &'static str); 2]>);
+    impl RegistryView for TwoChannels {
+        fn enum_values(&self, _: &str) -> sw_pal::PalResult<Vec<(String, String)>> {
+            Ok(held(&self.0).iter().map(|(channel, com)| (format!(r"\Device\VCP{channel}"), com.to_string())).collect())
+        }
+        fn enum_subkeys(&self, key: &str) -> sw_pal::PalResult<Vec<String>> {
+            Ok(match key.rsplit('\\').next().unwrap() {
+                "USB" => vec!["VID_0403&PID_6010".into()],
+                "VID_0403&PID_6010" => vec!["FT9XYZ".into()],
+                "FTDIBUS" => ["A", "B"].map(|c| format!("VID_0403+PID_6010+FT9XYZ{c}")).to_vec(),
+                _ => vec!["0000".into()],
+            })
+        }
+        fn query_string(&self, key: &str, name: &str) -> sw_pal::PalResult<Option<String>> {
+            Ok(held(&self.0).iter().find(|(c, _)| name == "PortName" && key.contains(&format!("FT9XYZ{c}\\"))).map(|(_, com)| com.to_string()))
+        }
+        fn present_instances(&self) -> sw_pal::PalResult<Vec<String>> {
+            let channels = ["A", "B"].map(|c| format!(r"FTDIBUS\VID_0403+PID_6010+FT9XYZ{c}\0000"));
+            Ok([vec![r"USB\VID_0403&PID_6010\FT9XYZ".to_string()], channels.to_vec()].concat())
+        }
+    }
+    /// 同一個 COM 名稱換到另一個通道，就是另一條 UART：啟動前與重建時都不得沿用授權。
+    #[test]
+    fn the_same_com_on_another_ftdi_channel_is_not_the_approved_board() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(&temp.path().join("work")).unwrap();
+        let journal = Journal { generation: "a".repeat(32), com: "COM5".into(), ..Journal::default() };
+        let adapter = Arc::new(TwoChannels(Mutex::new([("A", "COM5"), ("B", "COM6")])));
+        let mut daemons = NativeDaemons {
+            program: temp.path().join("missing"), root: home.create(&journal).unwrap(), com: "COM5".into(), registry: adapter.clone(),
+            approved: read_usb_identities(&*adapter).remove("COM5"), children: home.children(&journal), stuck: Stuck::default(),
+        };
+        assert!(daemons.chosen());
+        assert_eq!(daemons.device(), Device::Same, "對照：仍是原本的通道");
+        *held(&adapter.0) = [("A", "COM6"), ("B", "COM5")];
+        assert_eq!(daemons.device(), Device::Unproven);
+        assert!(!daemons.chosen());
+        *held(&adapter.0) = [("A", "COM5"), ("B", "COM6")];
+        assert_eq!(daemons.device(), Device::Same, "拒絕之後，核准的仍是原本那一條");
+    }
     #[test]
     fn public_host_accepts_only_this_quick_tunnel() {
         let banner = "2026-12-28T00:00:00Z INF |  https://calm-river-demo.trycloudflare.com                 |";

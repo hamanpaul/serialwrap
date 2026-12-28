@@ -173,6 +173,27 @@ fn same_board_requires_a_distinguishing_serial() {
         assert!(!target::same_board(Some(&a), Some(&a)), "{weak:?}");
     }
 }
+/// 多通道 FTDI 的每個通道各接一條 UART；序號與型號相同，只有裝置 ID 結尾的 A～D 分得出來。
+#[test]
+fn same_board_requires_the_same_ftdi_channel() {
+    let port = |id: &str, node: &str, location: &str| UsbIdentity {
+        vid_pid: "0403:6010".into(), instance: format!(r"FTDIBUS\VID_0403+PID_6010+{id}\{node}"),
+        serial: Some("FT9XYZ".into()), location: Some(location.into()),
+    };
+    let first = port("FT9XYZA", "0000", "Port_#0002");
+    for (id, node, location, same) in [
+        ("FT9XYZA", "0000", "Port_#0002", true), ("ft9xyza", "0001", "Port_#0004", true),
+        ("FT9XYZB", "0000", "Port_#0002", false), ("FT9XYZC", "0001", "Port_#0002", false),
+        // 裝置 ID 沒有通道，無法證明是原本那一條。
+        ("FT9XYZ", "0000", "Port_#0002", false),
+    ] {
+        assert_eq!(target::same_board(Some(&first), Some(&port(id, node, location))), same, "{id} {node} {location}");
+    }
+    // 前後都沒有通道可以比：只有完全相同的節點才算。
+    let unnamed = port("FT9XYZ", "0000", "Port_#0002");
+    assert!(target::same_board(Some(&unnamed), Some(&unnamed)));
+    assert!(!target::same_board(Some(&unnamed), Some(&port("FT9XYZ", "0001", "Port_#0002"))));
+}
 struct Disk;
 impl sw_proto::config_types::ProfileFs for Disk {
     fn flavor(&self) -> sw_proto::pypath::PathFlavor {

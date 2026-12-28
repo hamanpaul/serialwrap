@@ -321,7 +321,12 @@ mod fake_cases {
         let by_place = UsbExclusion { location: Some("port_#0002.hub_#0001".into()), ..Default::default() };
         let elsewhere = UsbExclusion { vid_pid: Some("ffff:0001".into()), ..by_place.clone() };
         let board = format!(r"{USB}\VID_10C4&PID_EA60");
-        let printer = format!(r"{USB}\VID_04A9&PID_1909\PRINTER\Device Parameters");
+        let printer_node = format!(r"{USB}\VID_04A9&PID_1909\PRINTER");
+        let printer = format!(r"{printer_node}\Device Parameters");
+        let own_node = format!(r"{USB}\VID_1A86&PID_7523\5&1A2B3C&0&2");
+        // COM6 自己沒有位置時，改用 USB 父節點的位置；兩個節點都與它有關。
+        let channel_node = format!(r"{FTDIBUS}\VID_0403+PID_6001+FT9XYZA\0000");
+        let parent_node = format!(r"{USB}\VID_0403&PID_6001\FT9XYZ");
         let mut wrong = Vec::new();
         for (com, rule, denied, wanted) in [
             // 都讀得到。
@@ -337,7 +342,13 @@ mod fake_cases {
             ("COM5", Some(&other), printer.clone(), ""), ("COM7", Some(&other), printer.clone(), "registry"),
             // CH340 本來就沒有序號，不是讀不到；規則的其他欄位已經不符時，缺的欄位也不影響結果。
             ("COM8", Some(&by_serial), printer.clone(), ""), ("COM8", Some(&elsewhere), printer.clone(), ""),
-            ("COM8", Some(&by_place), String::new(), ""), ("COM8", Some(&by_place), printer, "registry"),
+            // 只有所選 COM 自己的欄位讀不到才算；已查明沒有值的欄位不受別的裝置影響。
+            ("COM8", Some(&by_place), String::new(), ""), ("COM8", Some(&by_place), printer.clone(), ""),
+            ("COM8", Some(&by_place), printer_node.clone(), ""), ("COM8", Some(&by_place), own_node, "registry"),
+            ("COM6", Some(&by_place), printer_node.clone(), ""), ("COM6", Some(&by_place), board.clone(), ""),
+            ("COM6", Some(&by_place), channel_node, "registry"), ("COM6", Some(&by_place), parent_node, "registry"),
+            // 沒有身分的埠：別的裝置只有位置讀不到，不會把它的身分藏起來。
+            ("COM7", Some(&other), printer_node, "identity"),
             // 沒有規則就不需要身分。
             ("COM5", None, PNP.into(), ""), ("COM7", None, USB.into(), ""),
         ] {
