@@ -21,7 +21,7 @@
 # approved_revision 4：s24-xfer-no-retry-side-effect 兩列登記 daemonless（擁有者 2026-12-23 裁決），處置與其他列不變。
 # a02_extra_nodes（DP-11；rulings/s3.md 2026-12-19 第二批 Q6，2026-12-22 編排者裁定在本版補登）：coverage_map 對
 # 同一案多登記的 pytest 節點（展開成 L1 鎖的 nodeid，含各參數）。同一候選、同一平台的 L1 結果中逐節點 PASS 才算覆蓋。
-approved_revision: 5
+approved_revision: 4
 rows:
   # ---- S3-L15-RELEASE-AB-LINUX linux
   - {exit: S3-L15-RELEASE-AB-LINUX, platform: linux, case_id: bc02-deferred-context-switch-clear, disposition: FULL}
@@ -801,57 +801,3 @@ rows:
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-logon-trigger, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-restart-on-failure, disposition: FULL}
   - {exit: S3-L3-P0P1-REMOTE-WINDOWS, platform: windows, case_id: win-task-single-instance, disposition: FULL}
-
-# approved_revision 5：七案處置提案；編排者裁決，擁有者可推翻。
-# 既有 rows 全數不變；七案仍在鎖外，依 DP-2 不可寫入執行列。待編排者登記後才啟用。
-# 詳見 docs/rust-refactor/stage3-ab-expected-differences.md 的七案表與 SPEC-GAPS。
-# case_id: f9-reboot-boot-interrupt-lease
-# exit_item_id: S3-L2-FULL-AB-LINUX
-# platform: linux
-# disposition: NA_A
-# reason: BC-38 新救援 lease；Python 不保證新語意。
-# decision_ref: 編排者裁決，擁有者可推翻；待 Stage 3 分母登記
-#
-# case_id: f9-uboot-interrupt-not-ready
-# exit_item_id: S3-L2-FULL-AB-LINUX
-# platform: linux
-# disposition: NA_A
-# reason: BC-37 新 BOOTLOADER_STUCK 收斂；Python 不保證新語意。
-# decision_ref: 編排者裁決，擁有者可推翻；待 Stage 3 分母登記
-#
-# case_id: f10-share-busy-holder-and-takeover
-# exit_item_id: S3-L2-AB-WINDOWS
-# platform: windows
-# disposition: NA_A
-# reason: Python 無分享功能；B 持有者與接管安全斷言保留。
-# decision_ref: 編排者裁決，擁有者可推翻；待 Stage 3 分母登記
-#
-# case_id: f10-share-never-opens-other-com
-# exit_item_id: S3-L2-AB-WINDOWS
-# platform: windows
-# disposition: NA_A
-# reason: Python 無分享功能；B 不得開別的 COM 安全斷言保留。
-# decision_ref: 編排者裁決，擁有者可推翻；待 Stage 3 分母登記
-#
-# case_id: f10-share-restores-after-any-ending
-# exit_item_id: S3-L2-AB-WINDOWS
-# platform: windows
-# disposition: NA_A
-# reason: Python 無分享功能；B 所有結束路徑還原斷言保留。
-# decision_ref: 編排者裁決，擁有者可推翻；待 Stage 3 分母登記
-#
-# case_id: f10-share-tera-term-opens-url
-# exit_item_id: S3-L2-AB-WINDOWS
-# platform: windows
-# disposition: NA_A
-# reason: Python 無分享功能；Tera Term 原生證據維持 BLOCKED-OWNER。
-# decision_ref: 編排者裁決，擁有者可推翻；待 Stage 3 分母登記
-#
-# case_id: f10-share-two-nat-same-screen
-# exit_item_id: S3-L2-AB-WINDOWS
-# platform: windows
-# disposition: NA_A
-# reason: Python 無分享功能；雙 NAT 拓樸證據維持 BLOCKED-OWNER。
-# decision_ref: 編排者裁決，擁有者可推翻；待 Stage 3 分母登記
-#
-# 七案皆為 L2，L1.5／L3 不屬出口；share 五案不屬 Linux，Windows L2 目前不收 f9 family。

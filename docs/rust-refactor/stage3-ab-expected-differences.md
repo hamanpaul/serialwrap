@@ -56,25 +56,14 @@ L1.5 經 `tools/stage3/ab_diff.py` 比逐呼叫 JSON；bridge 另有輪詢折疊
 
 比較規則提案的封閉種類為 `bc43_activity_null_to_value`、`bc43_attaching_null_to_value`、`bc43_console_zero_to_one`、`bc44_rejected_session_added`，均限定上列案例與命令。活動欄位明列 `last_tx_age_s`、`last_tx_at`、`last_probe_at`；後兩欄不再整鍵刪除，雙側字串仍沿用 `*_at` 時間映射，null、缺鍵與反向差異保留。其他活動數字（例如 `idle_for_ms`、`last_rx_age_s`）不新增豁免。封閉 schema 在 `contracts/ab_expected_differences.schema.json`，比較器同步以封閉列舉驗證，不讀取外部 schema 作執行期依賴。BC-43 的 27 案清單明列於 `ab_normalization.yaml`，不以 runner 或名稱前綴擴張。
 
-## 七案處置提案（R5、R6）
+## 七個新增實機案的定位
 
-核對 `tests/acceptance/cases.yaml`、Stage 3 分母鎖與處置 loader：七案目前全部不在任何 Stage 3 出口鎖。依 DP-2，鎖外列必須拒收，不能直接混入 `rows`；以下同時記入處置檔註解，不改 280 個既有執行列。提案依據均為「編排者裁決，擁有者可推翻」，沒有擁有者核可的宣稱。
+`f9-reboot-boot-interrupt-lease`、`f9-uboot-interrupt-not-ready` 與五個 `f10-share-*` 案在 `tests/acceptance/cases.yaml` 都是 `necessity: conditional`。Stage 3 分母鎖只收 `required` 案例，因此這七案不入分母，也不加處置列；這與其他 `f9-*` 實機案相同。
 
-| 新案 | 出口／平台 | 處置提案 | 理由與目前機制 |
-|---|---|---|---|
-| f9-reboot-boot-interrupt-lease | S3-L2-FULL-AB-LINUX／linux；Windows L2 尚不含 f9 family | NA_A（待入鎖） | BC-38 為 Rust-only 新救援語意；Python 不保證新 lease。Linux 須先登記分母，Windows 維持不屬出口 |
-| f9-uboot-interrupt-not-ready | S3-L2-FULL-AB-LINUX／linux；Windows L2 尚不含 f9 family | NA_A（待入鎖） | BC-37 新 bootloader 收斂；Python 不保證 BOOTLOADER_STUCK。不得改 FAIL 成 PASS |
-| f10-share-busy-holder-and-takeover | S3-L2-AB-WINDOWS／windows | NA_A（待入鎖） | Python 無分享功能；B 絕對判定，持有者與 take-over 仍須驗證 |
-| f10-share-never-opens-other-com | S3-L2-AB-WINDOWS／windows | NA_A（待入鎖） | Python 無分享功能；不得略過 B 的跨 COM 安全斷言 |
-| f10-share-restores-after-any-ending | S3-L2-AB-WINDOWS／windows | NA_A（待入鎖） | Python 無分享功能；所有結束路徑的還原都要保留 |
-| f10-share-tera-term-opens-url | S3-L2-AB-WINDOWS／windows | NA_A（待入鎖） | Python 無分享功能；Tera Term 原生互動屬 BLOCKED-OWNER |
-| f10-share-two-nat-same-screen | S3-L2-AB-WINDOWS／windows | NA_A（待入鎖） | Python 無分享功能；雙 NAT 真實拓樸屬 BLOCKED-OWNER |
-
-五個 share 案只適用 Windows，Linux L2 不收；七案都是 L2，L1.5／L3 不收。現況鎖外是「不屬出口」，不是 NA／PASS 證據。不得增加 `alt_coverage:none` 或偽造 special_approval 以規避鎖。
+它們對應的都是 Rust 才有的行為（BC-37、BC-38 與單一 COM 分享），不做 A/B 比對。需要時只在 B 側單獨執行；沒有執行就不得記成 PASS 或 NA 證據。
 
 ## SPEC-GAPS
 
-- 七案的 Stage 3 分母登記：目前 `tests/acceptance/regen_lock.py` 管 L1／cases 鎖，Stage 3 分母由 `tools.stage3.required_cases --add-only` 管理；本 brief 只允許前者變更凍結鎖。本項保留鎖與既有執行列，交編排者確認登記程序後再加入正式列。
 - BC-36 範圍讀取新增的兩欄、SC-42 的 profile status 摘要、SC-41 USB 新欄位、BC-39 console 保留與 SC-40／44 的 console 持續連線，均可能影響既有案例；尚無本輪逐案單側觀測／豁免裁決，不加入猜測式遮罩。BC-49 跨使用者權限、BC-52 核心 D-state 未有現出口觸發證據。
 - BC-43 的兩側皆非空而數值不同，不在核可方向；活動值與 console_count 超出最窄條件時保留差異。BC-44 的 queue full 與未註冊佇列分支不擴充具名案。
 - 所有實機、Windows 原生、分享與擁有者出口證據維持 BLOCKED-OWNER。本輪不執行出口 driver。

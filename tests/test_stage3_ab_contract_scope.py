@@ -330,7 +330,7 @@ def test_disposition_change_requires_revision_advance(tmp_path):
     mod.check_revision_advance(previous, fd.dump(fd.document(changed, approved_revision=2)))
 
     table = _load_table(mod, fd.CONTRACT_PATH, lock)
-    assert table.approved_revision == 5
+    assert table.approved_revision == 4
     actual = {key: fd.code_of(row) for key, row in table.rows.items() if fd.code_of(row) != fd.FULL}
     assert actual == _PINNED_NON_FULL
 
@@ -790,7 +790,7 @@ def test_disposition_upd_guards_flipped_to_verdict_only():
     assert row.location == "EL-2"
     assert dict(row.artifact_under_test) == {"daemon": "release", "cli": "source_commit_build"}
     assert "OD-124" in row.decision_ref and "暫記" not in row.reason
-    assert table.approved_revision == 5
+    assert table.approved_revision == 4
     assert dict(collections.Counter(fd.code_of(item) for item in table.rows.values())) == {
         fd.FULL: 216, fd.NA_BOTH: 34, fd.NA_A: 18, fd.VERDICT_ONLY: 10, fd.EXTERNAL: 2}
 
@@ -1312,7 +1312,7 @@ def test_official_disposition_registers_only_ruled_daemonless_rows():
         mod.load_disposition(DISPOSITION_PATH, lock=lock)
     assert "case_runners" in str(excinfo.value)
     table = mod.load_disposition(DISPOSITION_PATH, lock=lock, case_runners=_runners())
-    assert table.approved_revision == document["approved_revision"] == 5
+    assert table.approved_revision == document["approved_revision"] == 4
     assert {key for key, row in table.rows.items() if row.daemonless} == _OFFICIAL_DAEMONLESS
     assert {(row["exit"], row["platform"], row["case_id"]) for row in document["rows"] if "daemonless" in row} == (
         _OFFICIAL_DAEMONLESS)
