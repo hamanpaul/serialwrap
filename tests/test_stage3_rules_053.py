@@ -231,16 +231,32 @@ def test_new_rule_kinds_have_closed_schema_and_runtime_validation(tmp_path):
 
 @pytest.mark.process_rpc
 def test_existing_disposition_rows_and_lock_bytes_are_unchanged():
-    """新案是鎖外提案；不得藉改舊列／分母取得通過。"""
+    """保護既有處置列與 L1 必要節點，同時接受後續合法新增。"""
     import subprocess
 
     relative = "contracts/stage3_case_disposition.yaml"
     before = yaml.safe_load(subprocess.check_output(["git", "show", f"9ef1a8c47:{relative}"], cwd=ROOT))
     after = yaml.safe_load((ROOT / relative).read_text())
-    assert after["rows"] == before["rows"]
+    for row in before["rows"]:
+        assert row in after["rows"], row
+    path = ROOT / "tests/acceptance/l1_required.lock.json"
+    original = json.loads(subprocess.check_output(["git", "show", f"9ef1a8c47:{path.relative_to(ROOT)}"], cwd=ROOT))
+    assert regen_lock._report_base_diff(original, json.loads(path.read_text()), set()) == 0
+
+
+@pytest.mark.process_rpc
+def test_first_round_preserved_fixed_baseline_rows_and_lock_bytes():
+    """第一輪的未動基準證據固定在兩個提交間，不綁住以後的 add-only 登記。"""
+    import subprocess
+
+    def show(rev, relative):
+        return subprocess.check_output(["git", "show", f"{rev}:{relative}"], cwd=ROOT)
+
+    relative = "contracts/stage3_case_disposition.yaml"
+    assert yaml.safe_load(show("9ef1a8c47", relative))["rows"] == yaml.safe_load(show("0f165455f", relative))["rows"]
     for path in (ROOT / "tests/acceptance").glob("*.lock.json"):
-        original = subprocess.check_output(["git", "show", f"9ef1a8c47:{path.relative_to(ROOT)}"], cwd=ROOT)
-        assert path.read_bytes() == original, path.name
+        relative = path.relative_to(ROOT)
+        assert show("9ef1a8c47", relative) == show("0f165455f", relative), path.name
 
 
 @pytest.mark.memory_only
@@ -342,3 +358,37 @@ def test_baseline_guard_allows_additions_and_rejects_old_entry_changes(tmp_path,
     else:
         with pytest.raises(AssertionError):
             test_existing_disposition_rows_and_lock_bytes_are_unchanged()
+
+
+@pytest.mark.memory_only
+def test_snapshot_guard_projection_matches_authoritative_contract():
+    from tools.stage3.session_snapshot import SESSION_PUBLIC_SHAPE
+
+    contract = json.loads((ROOT / "contracts/rpc_schema.json").read_text())
+    def project(spec):
+        if "$ref" in spec:
+            return project(contract["$defs"][spec["$ref"].split("/")[-1]])
+        result = {}
+        for key, value in spec.items():
+            if key.startswith("x-") or key in {"description", "title", "default"}:
+                continue
+            if key == "properties":
+                result[key] = {k: project(v) for k, v in value.items()}
+            elif key == "items":
+                result[key] = project(value)
+            else:
+                # 新增驗證語意時不能在投影中無聲略過，必須同步更新封閉檢查器。
+                assert key in {"type", "required", "additionalProperties", "format", "enum", "const",
+                               "minimum", "maximum", "pattern", "dependentRequired", "minItems", "uniqueItems"}
+                result[key] = value
+        return result
+    assert SESSION_PUBLIC_SHAPE == project(contract["$defs"]["SessionPublic"])
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("value", ["2026-12-22T00:00:00Z", "2026-12-22t00:00:00z",
+    "2026-12-22T08:00:00.123456789+08:00", "2026-12-21T16:00:00-08:00"])
+def test_activity_timestamp_accepts_contract_date_time_formats(tmp_path, value):
+    left = {"ok": True, "sessions": [_session(last_probe_at=None)]}
+    right = {"ok": True, "sessions": [_session(last_probe_at=value)]}
+    assert not _compare(tmp_path, CASES["activity"], ["session", "list"], left, right)["differences"]

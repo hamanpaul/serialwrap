@@ -36,6 +36,7 @@ from tools.stage3 import functest_evidence as _functest_evidence
 from tools.stage3.ab_verdict import CaseChanges, FieldScope
 from tools.stage3.jsonio import sha256_file
 from tools.stage3.reason_codes import HarnessError
+from tools.stage3.session_snapshot import valid_date_time, valid_session_snapshot
 
 
 DIFF_SCHEMA = "stage3-ab-diff.v1"
@@ -3883,7 +3884,9 @@ def _normalized_calls(
 
 
 def _expected_value_is_valid(field: str, value: Any) -> bool:
-    if field in {"attached_real_path", "vtty", "last_tx_at", "last_probe_at"}:
+    if field in {"last_tx_at", "last_probe_at"}:
+        return valid_date_time(value)
+    if field in {"attached_real_path", "vtty"}:
         return isinstance(value, str) and bool(value.strip())
     if field == "rx_bytes_last_10s":
         return isinstance(value, int) and not isinstance(value, bool) and value >= 0
@@ -3897,8 +3900,32 @@ def _same_session(left: Any, right: Any) -> bool:
                     for key in ("session_id", "com", "state")))
 
 
+def _expected_argv_matches(call_a: _Call, call_b: _Call, *, bridge_template_matched: bool) -> bool:
+    """BC-43：沿用已核對的 bridge 模板，只允許 detach 的動態 client ID 不同。"""
+    a, b = _logical_tokens(call_a.argv), _logical_tokens(call_b.argv)
+    if a == b:
+        return True
+    if not (bridge_template_matched and call_a.op is not None and call_b.op is not None
+            and call_a.op.op_id == call_b.op.op_id and a[:2] == b[:2] == ["session", "console-detach"]
+            and len(a) == len(b)):
+        return False
+    ta, tb = list(call_a.op.template), list(call_b.op.template)
+    if len(ta) != len(a) or len(tb) != len(b):
+        return False
+    positions = [i + 1 for i, token in enumerate(a[:-1]) if token == "--client-id"]
+    if len(positions) != 1:
+        return False
+    i = positions[0]
+    if not (isinstance(ta[i], str) and ta[i] == tb[i]
+            and re.fullmatch(r"\{[^{}]+\.client_id\}", ta[i]) and a[i] and b[i]):
+        return False
+    # 固定參數、selector 與其他動態參數仍須逐字相同，不能只憑模板放過。
+    return a[:i] == b[:i] and a[i + 1:] == b[i + 1:]
+
+
 def _paired_expected_differences(
     left: Any, right: Any, call_a: _Call, call_b: _Call, rules: Mapping[str, Any], case_id: str,
+    *, bridge_template_matched: bool = False,
 ) -> tuple[Any, Any]:
     """先核對原始雙側形狀，再只刪除符合具名方向的葉；不改原始觀測證據。"""
     a, b = call_a.response, call_b.response
@@ -3912,7 +3939,9 @@ def _paired_expected_differences(
         key = rules[_B11_RULE_KEY]["key"]
         left.pop(key, None)
         right.pop(key, None)
-    if rules.get("_comparison_mode") == "bb" or _logical_tokens(call_a.argv) != _logical_tokens(call_b.argv):
+    if rules.get("_comparison_mode") == "bb" or not _expected_argv_matches(
+        call_a, call_b, bridge_template_matched=bridge_template_matched,
+    ):
         return left, right
     for entry in rules.get("expected_differences", []):
         if (case_id not in entry["cases"] or _logical_tokens(call_a.argv)[:2] not in entry["commands"]
@@ -3929,7 +3958,7 @@ def _paired_expected_differences(
             if (call_a.rc == call_b.rc == 2 and a.get("ok") is False and b.get("ok") is False
                     and a.get("error_code") == b.get("error_code")
                     and a.get("error_code") in {"CMD_TOO_LONG", "CMD_CONTAINS_NEWLINE"}
-                    and "session" not in a and isinstance(session, Mapping)
+                    and "session" not in a and valid_session_snapshot(session)
                     and all(isinstance(session.get(key), str) and session[key] for key in ("session_id", "com", "state"))
                     and len(selectors) == 1 and selectors[0] in {session["session_id"], session["com"]}):
                 right.pop("session", None)
@@ -3973,10 +4002,13 @@ def _masked_pair(
     left: Any, right: Any, call_a: _Call, call_b: _Call,
     scopes: Sequence[_ScopePlan], ledger: _ScopeLedger | None, case_id: str,
     rules: Mapping[str, Any] | None = None,
+    *, bridge_template_matched: bool = False,
 ) -> tuple[Any, Any]:
     """F-3 第 3 步：對一對呼叫套用適用的欄位範圍；沒有適用的範圍時原樣回傳。"""
     if rules is not None:
-        left, right = _paired_expected_differences(left, right, call_a, call_b, rules, case_id)
+        left, right = _paired_expected_differences(
+            left, right, call_a, call_b, rules, case_id, bridge_template_matched=bridge_template_matched,
+        )
     if not scopes or ledger is None:
         return left, right
     tokens_a, tokens_b = _logical_tokens(call_a.argv), _logical_tokens(call_b.argv)
@@ -4082,7 +4114,7 @@ def _compare_bridge_calls(
         left, right = _masked_pair(
             _apply_g2(side_a.trees[call_a.source_ref], call_rules),
             _apply_g2(side_b.trees[call_b.source_ref], call_rules),
-            call_a, call_b, scopes, ledger, case_id, rules,
+            call_a, call_b, scopes, ledger, case_id, rules, bridge_template_matched=same_template,
         )
         side_a.trees[call_a.source_ref], side_b.trees[call_b.source_ref] = left, right
         untrusted = _untrusted_record_paths(call_a, call_b, prefix)
