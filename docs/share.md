@@ -10,7 +10,7 @@
 
 那一行釘住腳本的 SHA-256，腳本再釘住安裝包、執行檔與 cloudflared 的 SHA-256。任何一個不符或下載中斷，就不會執行，也不會開啟任何 COM。沒有網路時，把安裝包 zip 與 `cloudflared-windows-amd64.exe` 放在目前目錄，摘要相符就直接使用；那一行本身仍要能下載腳本。
 
-**已安裝 serialwrap**：執行 `serialwrap share COM5 --profile prpl-template`。安裝包不含隧道程式，第一次使用前先放好（貼進 PowerShell）：
+**已安裝 serialwrap**：執行 `serialwrap share COM5 --profile prpl-template`。安裝包不含隧道程式，第一次使用前先放好。請貼進一般的 PowerShell，不要用系統管理員視窗：那裡建立的目錄屬於 Administrators，分享會因為它不是你專屬的目錄而拒絕執行。
 
 ```powershell
 $dir = "$([Environment]::GetFolderPath('UserProfile'))\AppData\Local\serialwrap-share-$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"

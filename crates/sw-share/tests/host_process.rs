@@ -1192,6 +1192,27 @@ mod native {
         assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(0), 1), "{log}");
         drop(port("COM20"));
     }
+    /// 還在主控台等使用者選 COM 時，另一個視窗的停止要能取消它；正在等待輸入的讀取不得拖住結束。
+    /// 須由主控台視窗執行（清單讀 `CONIN$`），執行期間不要按鍵；不開 COM。
+    #[test]
+    #[ignore = "cap:interactive_desktop"]
+    #[allow(non_snake_case)]
+    fn cap_interactive_desktop__another_window_can_stop_a_share_that_is_still_choosing_a_port() {
+        let site = Site::new();
+        let mut command = site.command(&["--json", "--discard-log"]);
+        command.stdin(fs::OpenOptions::new().read(true).write(true).open("CONIN$").unwrap());
+        let share = site.start(command);
+        eventually("列出可分享的 COM", || share.log.lock().unwrap().contains("輸入編號"));
+        let status = site.json(&["status"]);
+        assert_eq!((&status["active"], &status["phase"], &status["com"]), (&json!(true), &json!("choosing"), &Value::Null), "{status}");
+        let begun = std::time::Instant::now();
+        assert_eq!(site.json(&["stop"]), json!({"ok":true}));
+        let (code, out, log) = share.finish();
+        assert!(begun.elapsed() < Duration::from_secs(20), "不得空等到期限：{log}");
+        assert_eq!((code, out.as_str()), (Some(130), ""), "{log}");
+        assert!(log.contains("未開啟任何 COM") && site.daemons().is_empty(), "{log}");
+        assert_eq!(site.json(&["status"]), json!({"ok":true,"active":false,"log_pending":false}));
+    }
     /// 使用者執行的是 `serialwrap.exe`：它要原樣轉回結果與結束碼，被強制結束時整場分享也必須結束。
     /// 使用假 daemon 與假隧道，不開 COM；另需 `SW_TEST_SERIALWRAP`（`serialwrap.exe`）。
     #[test]
