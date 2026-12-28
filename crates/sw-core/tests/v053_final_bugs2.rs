@@ -1099,6 +1099,68 @@ fn j5_checksum_of_a_file_named_like_the_result_mark() {
     assert!(wrong.is_empty(), "{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// 工具的說明或檔名剛好像固定寫法的結果標記，甚至獨立成行：都不是這次傳輸的結果，不論在 digest 之前或之後。
+#[test]
+fn j5_fixed_text_is_never_the_checksum_result() {
+    const LATER: Duration = Duration::from_secs(3);
+    let mut wrong = Vec::new();
+    for remote in ["/etc/plain", "/etc/SW_XFER_MD5_64BIT", "/etc/SW_XFER_MD5_42"] {
+        for text in ["tool: SW_XFER_MD5_64BIT=1", "SW_XFER_MD5_64BIT", "SW_XFER_MD5_42", "SW_XFER_MD5_43", "SW_XFER_MV_42"] {
+            for before in [true, false] {
+                // 說明先到，其餘晚 3 秒：不得在說明到達時就判定做完。
+                let (reply, sh) = transfer_named(true, remote, "-md5", move |cmd, out| {
+                    let (mark, digest, name, rest) = checksum_parts(out);
+                    let (first, then) = if before {
+                        (format!("{mark}{text}\r\n"), format!("{digest}{name}\r\n{rest}"))
+                    } else {
+                        (format!("{mark}{digest}{name}\r\n{text}\r\n"), rest.to_string())
+                    };
+                    script(&[(Duration::ZERO, format!("{cmd}\r\n{first}")), (LATER, then)])
+                });
+                if !is_ok(&reply) || sh.now_ns != ns(LATER) {
+                    wrong.push(format!("{remote} {text:?}（digest 之前：{before}）：{reply:?}；經過 {} ns", sh.now_ns));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// 回顯在任何位置折行，或被數字開頭的 log（包括這個檔案自己的 digest）打斷，都不是結果。回顯先到、輸出晚 3 秒：要等到輸出。
+#[test]
+fn j5_echo_is_never_the_checksum_result() {
+    const LATER: Duration = Duration::from_secs(3);
+    let own_digest = format!("{}  /etc/cfg#1.bin\r\n", templates::md5_hex(DATA));
+    let logs = [own_digest, "42 usb\r\n".into(), "169.254.1.1 up\r\n".into()];
+    let mut wrong = Vec::new();
+    for stage in [Stage::PushMd5, Stage::PullMd5] {
+        let mut check = |what: String, broken: Arc<dyn Fn(&str) -> String + Send + Sync>| {
+            let run = stage.run(BRCM, move |cmd, out| {
+                script(&[(Duration::ZERO, format!("{}\r\n", broken(cmd))), (LATER, out.to_string())])
+            });
+            if run.outcome != Ok(()) || run.sh.now_ns != ns(LATER) {
+                wrong.push(format!("{stage:?} {what}：{:?}，經過 {} ns", run.outcome, run.sh.now_ns));
+            }
+        };
+        let path = if stage == Stage::PushMd5 { "/tmp/.sw_upload_0123456789ab" } else { "/etc/cfg#1.bin" };
+        let len = templates::checksum_command(path, "ft-0123abcd").len();
+        for piece in FOLDS.map(str::to_string).iter().chain(&logs) {
+            for at in 1..len {
+                let inside = piece.clone();
+                check(format!("第 {at} 字插進 {piece:?}"), Arc::new(move |cmd| format!("{}{inside}{}", &cmd[..at], &cmd[at..])));
+            }
+        }
+        // 剛好在結果標記的前面折行，後面又插進 log。
+        for (fold, log) in FOLDS.into_iter().flat_map(|fold| logs.iter().map(move |log| (fold, log.clone()))) {
+            check(format!("折行 {fold:?} 又插進 {log:?}"), Arc::new(move |cmd| {
+                let (start, end) = (cmd.rfind("SW_").expect("結果標記"), cmd.rfind("$((").expect("結束碼"));
+                format!("{}{fold}{}{log}{}", &cmd[..start], &cmd[start..end], &cmd[end..])
+            }));
+        }
+    }
+    assert!(wrong.is_empty(), "{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// 結果標記被 log 從中間切斷：不知道命令做完了沒有，等到期限；已經收到的 digest 也不採用。
 #[test]
 fn j5_checksum_without_its_result_mark_is_not_used() {
