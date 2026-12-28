@@ -9202,7 +9202,19 @@
     "boundary": "既有 RPC 語意不變；公開分享僅由獨立 W3 helper 的白名單到達此私有 endpoint，不得直接發布 daemon RPC。",
     "startup_errors": [
       "SHARE_DEVICE_EXCLUDED"
-    ]
+    ],
+    "startup_refusal": {
+      "stderr": "拒絕啟動時恰一行 serialwrapd: SHARE_DEVICE_EXCLUDED: <分類>，結束碼 2；只有固定的分類字，不含路徑、裝置名稱、設定內容或系統訊息",
+      "reasons": {
+        "bluetooth": "所選 COM 是藍牙埠",
+        "changed": "裝置不在場、不是核准的那一個，或無法核對",
+        "identity": "設定了 exclude_usb，但所選 COM 沒有 USB 身分可以比對",
+        "profile": "私有根的 profile 不符合單一目標限制",
+        "registry": "讀不到登錄，無法確認所選 COM 可以分享",
+        "rule": "命中 exclude_coms、exclude_usb 或虛擬 console 埠",
+        "settings": "排除設定無法完整驗證"
+      }
+    }
   },
   "x-rust-share-gateway": {
     "wire_schema": "share_wire.schema.json",

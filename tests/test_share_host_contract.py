@@ -27,6 +27,7 @@ def test_host_contract_is_a_private_rust_surface():
     # 占用者查詢是 supervisor 對自己執行檔的私有呼叫，不列入使用者的命令。
     assert host["holder_lookup"]["argv"] == ["port-holders"]
     assert all("port-holders" not in usage for usage in host["argv"])
+    assert "系統服務一律不列出" in host["holder_lookup"]["proof"]
     # helper 既有的私有 pipe 介面（無 argv）維持原樣。
     assert cli["x-rust-share-helper"]["argv"] == []
     rpc = json.loads(_read("contracts/rpc_schema.json"))
