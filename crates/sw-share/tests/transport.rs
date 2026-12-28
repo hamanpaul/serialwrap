@@ -91,8 +91,16 @@ fn public_self_probe_required_before_publish() {
     }
     assert_eq!(calls.lock().unwrap().len(), n);
     server.stop();
-    assert_eq!(replacement.call(request("session.list", json!({}))).unwrap()["error_code"], "SHARE_ENDED");
+    assert_ended(replacement.call(request("session.list", json!({}))));
     assert_eq!(calls.lock().unwrap().len(), n);
+}
+/// 停止後才送出的請求要收到已認證的停止通知。受邀端只支援 WSL／Linux；Windows 收到連線重設時會丟棄尚未讀取的資料，
+/// 所以在 Windows 上也接受「沒有回覆」，但不得是其他回覆。
+fn assert_ended(reply: Result<Value, ()>) {
+    match reply {
+        Ok(reply) => assert_eq!(reply["error_code"], "SHARE_ENDED"),
+        Err(()) => assert!(cfg!(windows), "沒有收到已認證的停止通知"),
+    }
 }
 /// provider 可觀察的明文邊界，負向對照必須證明可捕捉 URI 與 headers。
 fn accept_provider<S: Read + Write>(socket: S, capture: &Arc<Mutex<Vec<u8>>>) -> tungstenite::WebSocket<S> {
@@ -148,7 +156,7 @@ fn network_recovers_with_same_alias_and_console_url_authenticated_idle() {
     assert_eq!(client.call(request("session.list", json!({}))).unwrap()["ok"], true);
     assert_eq!(calls.lock().unwrap().len(), n + 1);
     server.stop();
-    assert_eq!(client.call(request("session.list", json!({}))).unwrap()["error_code"], "SHARE_ENDED");
+    assert_ended(client.call(request("session.list", json!({}))));
 }
 
 /// 本機假 provider 終止外層 TLS，捕捉解密後的 WS 流量；不得看見內層秘密。
@@ -494,7 +502,7 @@ fn helper_stop_evidence(killed: bool) {
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["ok"], true);
         assert!(helper.wait().unwrap().success());
         assert!(start.elapsed() < Duration::from_secs(2));
-        assert_eq!(peer.call(request("session.list", json!({}))).unwrap()["error_code"], "SHARE_ENDED");
+        assert_ended(peer.call(request("session.list", json!({}))));
         assert!(peer.call(request("session.list", json!({}))).is_err(), "停止後不能派送工作");
         assert!(probe.call(request("session.list", json!({}))).is_err(), "未認證的 probe 不得收到 ended");
     }

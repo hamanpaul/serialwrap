@@ -334,6 +334,8 @@ impl Server {
                             let _ = socket.shutdown(Shutdown::Both);
                             continue;
                         }
+                        // Windows 接受的連線會繼承 listener 的非阻塞模式：交握會直接失敗，讀取輪詢會變成忙迴圈。
+                        if socket.set_nonblocking(false).is_err() { continue; }
                         accepts += 1;
                         next += 1;
                         let id = next;
