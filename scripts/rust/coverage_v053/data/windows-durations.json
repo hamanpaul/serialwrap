@@ -975,6 +975,11 @@
       "source": "w4/run.tsv",
       "status": "0"
     },
+    "sw-core::test::v053_registry_cost": {
+      "seconds": 1.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::v053_session_list": {
       "seconds": 10.0,
       "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
@@ -1574,9 +1579,24 @@
       "source": "第二十二批新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
+    "sw-pal::test::v053_fd_table": {
+      "seconds": 1.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-pal::test::v053_idle_clock": {
       "seconds": 10.0,
       "source": "第十八、十九批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-pal::test::v053_ordered": {
+      "seconds": 1.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-pal::test::v053_proc_scan_pages": {
+      "seconds": 1.0,
+      "source": "第二十四批新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
     "sw-pal::test::v053_rpc_syscalls": {
