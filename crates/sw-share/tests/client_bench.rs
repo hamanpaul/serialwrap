@@ -579,6 +579,59 @@ fn a_half_removed_share_alias_can_still_be_closed() {
     let state: Value = serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap();
     assert_eq!(state, json!({"benches":{"B1":"tcp://127.0.0.1:49001"}}), "只清自己的列");
 }
+/// 目錄裡的記錄讀不到，或寫的是別的代號：不能證明是這個代號的資源，就不要求停止、不改 bench 記憶、不刪任何檔案。
+/// 記錄修正後，同一個命令就能清完。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn closing_an_alias_never_removes_a_record_it_cannot_prove() {
+    let f = Fixture::new();
+    let shares = f.root.path().join("run/shares");
+    std::fs::create_dir_all(shares.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(f.state_path().parent().unwrap()).unwrap();
+    sw_pal::share_client::private_dir(&shares).unwrap();
+    let (other, elsewhere) = ("share-fedcba9876543210", shares.join("share-fedcba9876543210/rpc.sock"));
+    let mut wrong = Vec::new();
+    for (row, place) in ["代號與 endpoint 都是別人的", "只有代號不同", "只有 endpoint 不同", "內容不完整", "連結指向不存在的位置"].iter().enumerate() {
+        let alias = format!("share-{row:016x}");
+        let work = shares.join(&alias);
+        sw_pal::share_client::private_dir(&work).unwrap();
+        let (endpoint, path) = (work.join("rpc.sock"), work.join("record.json"));
+        let record = |alias: &str, endpoint: &Path| json!({"alias":alias,"endpoint":endpoint,"share_id":"s","host":"h","pin":"p"}).to_string();
+        let own = record(&alias, &endpoint);
+        let text = match row {
+            0 => record(other, &elsewhere),
+            1 => record(other, &endpoint),
+            2 => record(&alias, &elsewhere),
+            _ => own[..own.len() / 2].to_string(),
+        };
+        if row == 4 {
+            std::os::unix::fs::symlink(shares.join("missing"), &path).unwrap();
+        } else {
+            std::fs::write(&path, &text).unwrap();
+        }
+        let state = json!({"benches":{&alias:endpoint,"B1":"tcp://127.0.0.1:49001"}}).to_string();
+        std::fs::write(f.state_path(), &state).unwrap();
+        let listener = sw_pal::share_client::LocalListener::bind(&endpoint).unwrap();
+
+        let reply = f.value(&["connect", &alias, "--close"]);
+        let asked = !matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+        let kept = path.is_symlink() || std::fs::read_to_string(&path).is_ok_and(|now| now == text);
+        let remembered = std::fs::read_to_string(f.state_path()).unwrap() == state;
+        let told = reply["error_code"] == "SHARE_CLEANUP_PENDING" && reply["message"].as_str().is_some_and(|m| m.contains(path.to_str().unwrap()));
+        if reply["ok"] != false || !told || asked || !kept || !remembered {
+            wrong.push(format!("{place}：要求了停止 {asked}、記錄還在 {kept}、記憶不變 {remembered}：{reply}"));
+            continue;
+        }
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, &own).unwrap();
+        assert_eq!(f.value(&["connect", &alias, "--close"])["ok"], true, "{place}：修正後要能清完");
+        assert!(!work.exists());
+        let state: Value = serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap();
+        assert_eq!(state, json!({"benches":{"B1":"tcp://127.0.0.1:49001"}}));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
 /// 重貼同一個連線碼時，原本的代理剛好結束：不得回報一個已經不能用的代號，也不得留下指向它的記憶。
 #[test]
 #[cfg(feature = "test-fakes")]
