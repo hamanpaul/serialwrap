@@ -15,9 +15,13 @@ def test_gateway_errors_are_private_rust_only():
     cli = json.loads((ROOT / "contracts/cli_schema.json").read_text(encoding="utf-8"))
     codes = yaml.safe_load((ROOT / "contracts/error_codes.yaml").read_text(encoding="utf-8"))["codes"]
     helper = rpc["x-rust-share-gateway"]
-    assert set(helper["errors"]) == {"SHARE_INVITE_INVALID", "SHARE_FORBIDDEN", "SHARE_DAEMON_DOWN", "SHARE_OUTCOME_UNKNOWN", "SHARE_ENDED"}
+    assert set(helper["errors"]) == {"SHARE_INVITE_INVALID", "SHARE_FORBIDDEN", "SHARE_DAEMON_DOWN", "SHARE_OUTCOME_UNKNOWN", "SHARE_ENDED", "SESSION_RECOVERING"}
     assert helper["errors"] == cli["x-rust-share-helper"]["errors"]
-    for name in helper["errors"]:
+    # daemon 暫時沒有回應時沿用既有的錯誤碼，不是分享專用；它必須仍代表可重試而且沒有送出。
+    busy = next(c for c in codes if c["code"] == "SESSION_RECOVERING")
+    assert (busy["retryable"], busy["uart_tx"], busy.get("rust_only", False)) == ("yes", "none", False)
+    assert "SESSION_RECOVERING" in helper["failure_evidence"]
+    for name in set(helper["errors"]) - {"SESSION_RECOVERING"}:
         entry = next(c for c in codes if c["code"] == name)
         assert entry["rust_only"] is True
         assert entry["scope"]["interfaces"] == ["proc"]

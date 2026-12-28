@@ -18,6 +18,8 @@ mod windows;
 #[cfg(windows)]
 use windows as native;
 #[cfg(any(windows, test))]
+mod holders;
+#[cfg(any(windows, test))]
 mod listed;
 
 /// 本使用者專用的分享工作目錄位置；只回路徑，不建立。非 Windows 沒有正式位置。
@@ -78,6 +80,20 @@ impl ProcessMark {
     pub fn end(&self, limit: Duration) -> Ending {
         native::end(self, limit)
     }
+}
+/// 開著所選 COM 的行程。只有作業系統證明得了的才會列出：從它複製出來的 handle 與這個 COM 是同一個裝置物件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortHolder {
+    pub pid: u32,
+    /// 執行檔名稱，不含路徑。
+    pub name: String,
+}
+/// 查出誰開著 `com`；`ours` 是分享自己的行程，不算占用者。空清單表示無法證明，不代表沒有人占用。
+///
+/// 只用目前使用者的權限，不終止也不注入任何行程。詢問 handle 名稱可能永遠不返回，卡住的執行緒與它手上的
+/// handle 複本要到行程結束才收回，因此只能在用完就結束、呼叫端隨時可以終止的行程裡呼叫。
+pub fn port_holders(com: &str, ours: &[u32]) -> io::Result<Vec<PortHolder>> {
+    native::port_holders(com, ours)
 }
 /// 收到 Ctrl+C（Windows 另含 Ctrl+Break 與關閉視窗）時呼叫；Windows 每次都通知，POSIX 只通知第一次。
 pub fn on_stop_signal(notify: impl Fn() + Send + 'static) -> io::Result<()> {

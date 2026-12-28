@@ -47,6 +47,7 @@ pub enum DaemonState {
     Exited,
 }
 pub trait DaemonChild: Send + Sync {
+    fn pid(&self) -> u32;
     fn state(&self) -> DaemonState;
     /// 只連這個子程序自己回報的 endpoint，不接受其他位址。
     fn connect(&self) -> Result<Box<dyn Daemon>, DaemonError>;
@@ -71,6 +72,17 @@ pub trait Daemons {
     /// 選定時就認不出身分的埠，仍認不出才算相同。
     fn chosen(&mut self) -> bool;
     fn device(&mut self) -> Device;
+}
+/// 正在使用所選 COM 的程式；只有作業系統能證明它持有這個裝置時才會有。
+pub use sw_pal::share_host::PortHolder as Holder;
+/// 查詢誰占用了所選 COM。查詢可能永遠沒有答案，因此在別處進行，這裡的每個動作都立即返回。
+pub trait Holders {
+    /// `daemon` 是本次的隔離 daemon，它與 supervisor 自己都不算占用者。
+    fn start(&mut self, daemon: u32);
+    /// `None` 表示還沒有答案；空清單表示無法證明是誰。
+    fn poll(&mut self) -> Option<Vec<Holder>>;
+    /// 放棄查詢；沒有進行中的查詢時不做任何事。
+    fn stop(&mut self);
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderState {
@@ -174,6 +186,7 @@ pub struct Plan {
 }
 pub struct Parts {
     pub daemons: Box<dyn Daemons>,
+    pub holders: Box<dyn Holders>,
     pub providers: Box<dyn Providers>,
     pub public: Box<dyn Public>,
     pub timer: Arc<dyn Timer>,

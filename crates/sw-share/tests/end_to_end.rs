@@ -403,6 +403,69 @@ fn a_board_swapped_during_the_share_is_never_opened() {
     assert_eq!(other.received(), "");
 }
 
+/// 選定之後、隔離 daemon 看到裝置之前換板（V053-d6f4bba-1）：不論換成什麼，都不開埠、不公布；換回原板才會繼續。
+#[test]
+fn a_board_swapped_between_the_choice_and_the_daemon_start_is_never_opened() {
+    // 選定時的板、守衛建立時的板；`None` 為當時沒有這個 COM，之後才插上另一塊。
+    for (chosen, now) in [
+        ("BOARD-A17", Some("BOARD-B22")), ("BOARD-A17", Some("")), ("BOARD-A17", None), ("", Some("BOARD-B22")), ("", None),
+    ] {
+        let bench = Bench::new();
+        bench.plug(&[("COM5", chosen, &bench.five), ("COM6", "OTHER-B02", &bench.six)]);
+        bench.flag("gate", true);
+        let mut share = bench.site.share(&PROFILE);
+        eventually("daemon 停在建立守衛之前", || bench.site.at("bin/gate.seen").exists());
+        let other = Board::on_pty();
+        match now {
+            Some(serial) => bench.plug(&[("COM5", serial, &other), ("COM6", "OTHER-B02", &bench.six)]),
+            None => bench.plug(&[("COM6", "OTHER-B02", &bench.six)]),
+        }
+        bench.flag("gate", false);
+        if now.is_none() {
+            eventually("daemon 已看過沒有 COM5 的狀態", || {
+                !lines(&bench.site.at("bin/scans.txt")).is_empty() || share.child.try_wait().unwrap().is_some()
+            });
+            bench.plug(&[("COM5", "BOARD-B22", &other), ("COM6", "OTHER-B02", &bench.six)]);
+        }
+        let answer = share.invitation();
+        assert_eq!(bench.opens(), [""; 0], "{chosen:?}→{now:?}：換上的板子不得被開啟");
+        assert_eq!(other.received(), "", "{chosen:?}→{now:?}");
+        assert_eq!(answer["error_code"], "SHARE_DEVICE_EXCLUDED", "{chosen:?}→{now:?}：{answer}");
+        assert_eq!(share.finish().0, Some(1));
+        assert!(bench.site.public().is_none(), "不得建立公開入口");
+    }
+}
+/// 對照：板子沒有換，等得再久也照常分享；daemon 意外結束後，同一塊板仍能重建並沿用授權。
+#[test]
+fn the_chosen_board_is_shared_and_rebuilt_normally() {
+    let bench = Bench::new();
+    bench.flag("gate", true);
+    let mut share = bench.site.share(&PROFILE);
+    eventually("daemon 停在建立守衛之前", || bench.site.at("bin/gate.seen").exists());
+    bench.flag("gate", false);
+    let (_, code) = code_of(&share.invitation());
+    let (mut guest, _) = claim(&bench.site, &code, &"c3".repeat(32));
+    ready(&mut guest);
+    let started = files(&bench.site.at("work")).into_iter().find(|p| p.ends_with("processes.ndjson")).unwrap();
+    let row = lines(&started).into_iter().map(|l| serde_json::from_str::<Value>(&l).unwrap()).find(|row| row["role"] == "serialwrapd").unwrap();
+    assert!(Command::new("kill").args(["-KILL", &row["pid"].to_string()]).status().unwrap().success());
+    // 同一塊板重新出現：被殺的 daemon 設的獨占旗標會留在仍開著 master 的舊 PTY 上，真的序列埠不會。
+    let again = Board::on_pty();
+    bench.plug(&[("COM5", "BOARD-A17", &again), ("COM6", "OTHER-B02", &bench.six)]);
+    let log = share.log.clone();
+    eventually("同一塊板重新接上", || {
+        let log = log.lock().unwrap();
+        assert!(!log.contains("請停止後重新分享"), "{log}");
+        log.contains("已重新接上")
+    });
+    ready(&mut guest);
+    assert_eq!(guest.call(submit("COM5", "sum 50 1")).unwrap()["ok"], true, "沿用同一場授權");
+    eventually("板子執行了命令", || again.ran("sum 50 1") == 1);
+    bench.site.json(&["stop", "--discard-log"]);
+    assert_eq!(share.finish().0, Some(0));
+    bench.only_com5_was_opened();
+}
+
 /// 受邀者自己的 daemon：同名 COM5，另一塊板子。
 struct Local(Child);
 impl Drop for Local {

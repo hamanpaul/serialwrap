@@ -1,5 +1,5 @@
 //! 測試用 POSIX 實作；正式分享端不在此平台提供。
-use super::{Ending, ProcessMark};
+use super::{Ending, PortHolder, ProcessMark};
 use crate::share_client::{LocalListener, LocalStream};
 use std::{
     fs::File,
@@ -84,6 +84,10 @@ pub fn end(mark: &ProcessMark, limit: Duration) -> Ending {
 #[cfg(not(target_os = "linux"))]
 pub fn end(_mark: &ProcessMark, _limit: Duration) -> Ending {
     Ending::Unproven
+}
+/// 分享端只在 Windows 找占用者；這裡一律無法證明。
+pub fn port_holders(_com: &str, _ours: &[u32]) -> io::Result<Vec<PortHolder>> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 pub fn report_pipe() -> io::Result<(File, File)> {
     let mut fds = [-1; 2];

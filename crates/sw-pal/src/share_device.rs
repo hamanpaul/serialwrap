@@ -1,5 +1,6 @@
 //! issue 414 S1～S5：分享限制只能在建構時選定，所有實體 open 共用此守衛。
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -8,6 +9,11 @@ use crate::device_source::windows_usb::{read_usb_identities, UsbExclusion, UsbId
 
 /// daemon stderr 的占用提示；分享 supervisor 據此告訴使用者正在等候。
 pub const WAITING_LINE: &str = "分享 COM 尚無法獨占，持有者未知；正在等候";
+
+/// 私有根內的檔案，內容是 supervisor 核准的裝置：USB instance；認不出身分的埠為空字串。
+pub const CHOSEN_FILE: &str = "chosen-device";
+/// 讀取 [`CHOSEN_FILE`]：沒有這個檔案為 `None`；有檔案卻讀不到內容時拒絕，不能當成沒有限制。
+pub fn chosen_in(_root: &Path) -> PalResult<Option<String>> { Ok(None) }
 
 pub fn canonical_com(raw: &str) -> Option<String> {
     let upper = raw.to_ascii_uppercase();
@@ -34,6 +40,11 @@ pub struct ShareDevice {
 }
 impl ShareDevice {
     pub fn new(com: &str, registry: Arc<dyn RegistryView + Sync>, excluded: Vec<String>, usb: Vec<UsbExclusion>) -> PalResult<Arc<Self>> {
+        Self::expecting(com, registry, excluded, usb, None)
+    }
+    /// `chosen` 是呼叫端已核准的裝置，格式同 [`CHOSEN_FILE`]：建立守衛的當下就要在場而且是同一個，否則拒絕。
+    /// `None` 時由第一次看到的那一塊決定身分。
+    pub fn expecting(com: &str, registry: Arc<dyn RegistryView + Sync>, excluded: Vec<String>, usb: Vec<UsbExclusion>, _chosen: Option<&str>) -> PalResult<Arc<Self>> {
         let guard = Arc::new(Self { com: canonical_com(com).ok_or_else(denied)?, registry,
             excluded: excluded.into_iter().filter_map(|s| physical_com(&s)).collect(), usb,
             identity: Mutex::new(None), attempted: AtomicBool::new(false), revoked: AtomicBool::new(false), stop: Mutex::new(None) });

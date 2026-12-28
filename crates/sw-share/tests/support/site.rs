@@ -33,7 +33,7 @@ impl Site {
         let bin = temp.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let fake = built("share_host_fakes", env!("CARGO_BIN_EXE_share_host_fakes"));
-        for name in ["serialwrapd", "cloudflared"] {
+        for name in ["serialwrapd", "cloudflared", "serialwrap-share"] {
             fs::copy(&fake, bin.join(format!("{name}{}", suffix()))).unwrap();
         }
         fs::write(bin.join("plan.json"), json!({"com":"COM5"}).to_string()).unwrap();
@@ -113,9 +113,17 @@ impl Site {
     pub fn daemons(&self) -> Vec<SocketAddr> {
         self.events().iter().filter_map(|l| l.strip_prefix("daemon ").and_then(|a| a.parse().ok())).collect()
     }
+    /// 每次占用者查詢：查詢行程的 listener、pid 與收到的要求。
+    pub fn lookups(&self) -> Vec<(SocketAddr, u32, Value)> {
+        self.events().iter().filter_map(|l| {
+            let mut parts = l.strip_prefix("lookup ")?.splitn(3, ' ');
+            Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, serde_json::from_str(parts.next()?).ok()?))
+        }).collect()
+    }
     /// 子程序是否已結束：它們的 listener 是唯一可由外部觀察、且兩個平台相同的證據。
     pub fn everything_ended(&self) {
         let mut ports = self.daemons();
+        ports.extend(self.lookups().into_iter().map(|(port, ..)| port));
         ports.extend(self.public());
         for port in ports {
             eventually(&format!("{port} 已關閉"), || TcpStream::connect(port).is_err());

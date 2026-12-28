@@ -7,6 +7,7 @@
 //! - `opens.txt`：每次進入底層開埠的 COM，成功與失敗都記；「其他 COM 零開埠」以此為準。
 //! - `scans.txt`：每一輪裝置列舉看到的全部 COM；證明 daemon 看過熱插的埠，仍沒有開它。
 //! - `rpc.txt`：daemon 收到的每一筆 RPC；「零派送」以此為準，不由客戶端的錯誤推論。
+//! - `gate`：存在時停在建立分享守衛之前，並留下 `gate.seen`；用來在選定之後、守衛看到裝置之前換板。
 //! - `linger`：存在時，開始停止之後仍照常服務既有連線一秒。真 daemon 很快就自己拒收，會遮住「先停 daemon、後關閘道」的錯誤。
 use std::{
     fs,
@@ -110,6 +111,13 @@ fn main() {
     let exe = std::env::current_exe().unwrap();
     let dir = exe.parent().unwrap().to_path_buf();
     let bench = Bench(dir.clone());
+    let gate = dir.join("gate");
+    if gate.exists() {
+        fs::write(dir.join("gate.seen"), "").unwrap();
+        while gate.exists() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     let mut p = sw_pal::native();
     p.caps.native_device = DeviceBackendKind::Win;
     p.caps.console_kind = ConsoleKind::TcpTelnet;

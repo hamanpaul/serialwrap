@@ -6,7 +6,7 @@ use super::{
     record::{step, Children, Home, Journal, HOW},
     run,
     target::{self, Exclusions},
-    DaemonChild, DaemonState, Daemons, Device, End, Failure, Invitation, Parts, Plan, ProbeState, ProviderChild,
+    DaemonChild, DaemonState, Daemons, Device, End, Failure, Holder, Holders, Invitation, Parts, Plan, ProbeState, ProviderChild,
     ProviderState, Providers, Public, Screen, Snapshot, Status, Stop, Timer, CLEANUP_PENDING, DAEMON_DOWN, EXCLUDED,
     INTEGRITY_FAILED, PROVIDER_UNAVAILABLE,
 };
@@ -222,6 +222,9 @@ struct NativeDaemon {
     stuck: Stuck,
 }
 impl DaemonChild for NativeDaemon {
+    fn pid(&self) -> u32 {
+        held(&self.child).id()
+    }
     fn state(&self) -> DaemonState {
         match held(&self.child).try_wait() {
             Ok(Some(_)) => DaemonState::Exited,
@@ -271,7 +274,8 @@ struct NativeDaemons {
     root: PathBuf,
     com: String,
     registry: Arc<dyn RegistryView + Sync>,
-    first: Option<UsbIdentity>,
+    /// 最近一次核准的裝置；認不出身分的埠為 `None`。
+    approved: Option<UsbIdentity>,
     children: Children,
     stuck: Stuck,
 }
@@ -308,7 +312,7 @@ impl Daemons for NativeDaemons {
     }
     fn chosen(&mut self) -> bool {
         let now = read_usb_identities(&*self.registry).remove(&self.com);
-        now == self.first || target::same_board(self.first.as_ref(), now.as_ref())
+        now == self.approved || target::same_board(self.approved.as_ref(), now.as_ref())
     }
     fn device(&mut self) -> Device {
         let Ok(rows) = self.registry.enum_values(SERIALCOMM_KEY) else { return Device::Missing };
@@ -316,7 +320,7 @@ impl Daemons for NativeDaemons {
             return Device::Missing;
         }
         let now = read_usb_identities(&*self.registry);
-        if target::same_board(self.first.as_ref(), now.get(&self.com)) { Device::Same } else { Device::Unproven }
+        if target::same_board(self.approved.as_ref(), now.get(&self.com)) { Device::Same } else { Device::Unproven }
     }
 }
 /// 只接受本次世代回報的 loopback endpoint。
@@ -334,6 +338,15 @@ fn note(notes: &mut Notes, line: &str) {
     } else if !line.trim().is_empty() {
         notes.last = line.chars().filter(|c| !c.is_control()).take(200).collect();
     }
+}
+
+struct NativeHolders;
+impl Holders for NativeHolders {
+    fn start(&mut self, _daemon: u32) {}
+    fn poll(&mut self) -> Option<Vec<Holder>> {
+        Some(Vec::new())
+    }
+    fn stop(&mut self) {}
 }
 
 struct NativeProvider {
@@ -736,10 +749,11 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         let listener = ControlListener::bind(&work, &journal.generation)
             .map_err(|_| Failure::new(CLEANUP_PENDING, "無法建立停止通道，未開啟任何 COM"))?;
         serve_control(listener, com.clone(), status.clone(), stop.clone(), asked.clone());
-        let first = read_usb_identities(&*site.registry).remove(&com);
+        let approved = read_usb_identities(&*site.registry).remove(&com);
         let stop_command = format!("& '{}' share stop", site.program("serialwrap").display().to_string().replace('\'', "''"));
         let parts = Parts {
-            daemons: Box::new(NativeDaemons { program: site.program("serialwrapd"), root, com: com.clone(), registry: site.registry.clone(), first, children: home.children(&journal), stuck: stuck.clone() }),
+            daemons: Box::new(NativeDaemons { program: site.program("serialwrapd"), root, com: com.clone(), registry: site.registry.clone(), approved, children: home.children(&journal), stuck: stuck.clone() }),
+            holders: Box::new(NativeHolders),
             providers: Box::new(NativeProviders { places: site.provider().into(), dir, digest: site.digest.clone(), pinned: None, children: home.children(&journal), stuck: stuck.clone() }),
             public: Box::new(Dial { fake: site.fake.clone(), reply: None }),
             timer: Arc::new(WallTimer {
@@ -847,6 +861,71 @@ fn status(site: &Site) -> Result<Value, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sw_pal::share_device::CHOSEN_FILE;
+    /// COM5 上的 FTDI 轉接器：（序號、PnP 節點）。同一塊板重新列舉後節點可能不同，序號不變。
+    struct Ftdi(Mutex<(&'static str, &'static str)>);
+    impl RegistryView for Ftdi {
+        fn enum_values(&self, _: &str) -> sw_pal::PalResult<Vec<(String, String)>> {
+            Ok(vec![(r"\Device\VCP0".into(), "COM5".into())])
+        }
+        fn enum_subkeys(&self, key: &str) -> sw_pal::PalResult<Vec<String>> {
+            let (serial, node) = *held(&self.0);
+            Ok(match key.rsplit('\\').next().unwrap() {
+                "USB" => vec!["VID_0403&PID_6001".into()],
+                "VID_0403&PID_6001" => vec![serial.into()],
+                "FTDIBUS" => vec![format!("VID_0403+PID_6001+{serial}A")],
+                _ => vec![node.into()],
+            })
+        }
+        fn query_string(&self, key: &str, name: &str) -> sw_pal::PalResult<Option<String>> {
+            Ok((key.contains("FTDIBUS") && name == "PortName").then(|| "COM5".into()))
+        }
+        fn present_instances(&self) -> sw_pal::PalResult<Vec<String>> {
+            let (serial, node) = *held(&self.0);
+            Ok(vec![format!(r"USB\VID_0403&PID_6001\{serial}"), format!(r"FTDIBUS\VID_0403+PID_6001+{serial}A\{node}")])
+        }
+    }
+    /// 隔離 daemon 只能開啟 supervisor 剛核准的那一塊；記不下來就不啟動。
+    #[test]
+    fn the_daemon_is_told_exactly_which_board_was_approved() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(&temp.path().join("work")).unwrap();
+        let journal = Journal { generation: "a".repeat(32), com: "COM5".into(), ..Journal::default() };
+        let root = home.create(&journal).unwrap();
+        let board = Arc::new(Ftdi(Mutex::new(("A17X4K2P", "0000"))));
+        let mut daemons = NativeDaemons {
+            program: temp.path().join("missing"), root: root.clone(), com: "COM5".into(), registry: board.clone(),
+            approved: read_usb_identities(&*board).remove("COM5"), children: home.children(&journal), stuck: Stuck::default(),
+        };
+        let told = |daemons: &mut NativeDaemons| {
+            assert!(daemons.start().is_err(), "對照：沒有這個程式");
+            fs::read_to_string(root.join(CHOSEN_FILE)).unwrap_or_else(|e| e.to_string())
+        };
+        let node = |serial: &str, node: &str| format!(r"FTDIBUS\VID_0403+PID_6001+{serial}A\{node}");
+        assert!(daemons.chosen());
+        assert_eq!(told(&mut daemons), node("A17X4K2P", "0000"));
+        // 核對之後才換板：告訴 daemon 的仍是核准的那一塊，由 daemon 拒絕。
+        *held(&board.0) = ("B22Q9M3R", "0000");
+        assert_eq!(told(&mut daemons), node("A17X4K2P", "0000"));
+        assert_eq!(daemons.device(), Device::Unproven);
+        assert!(!daemons.chosen());
+        // 同一塊板以新節點回來：重新核准後要告訴 daemon 新的節點，重建才不會被誤擋。
+        *held(&board.0) = ("A17X4K2P", "0001");
+        assert_eq!(daemons.device(), Device::Same);
+        assert_eq!(told(&mut daemons), node("A17X4K2P", "0001"));
+        *held(&board.0) = ("A17X4K2P", "0002");
+        assert!(daemons.chosen());
+        assert_eq!(told(&mut daemons), node("A17X4K2P", "0002"));
+        // 認不出身分的埠也要明確告知，不能與「沒有限制」混在一起。
+        daemons.approved = None;
+        assert_eq!(told(&mut daemons), "");
+
+        fs::remove_file(root.join(CHOSEN_FILE)).unwrap();
+        fs::create_dir(root.join(CHOSEN_FILE)).unwrap();
+        daemons.program = std::env::current_exe().unwrap();
+        assert!(daemons.start().is_err());
+        assert!(!home.work(&journal).join("processes.ndjson").exists(), "記不下核准的裝置時不得啟動 daemon");
+    }
     #[test]
     fn public_host_accepts_only_this_quick_tunnel() {
         let banner = "2026-12-28T00:00:00Z INF |  https://calm-river-demo.trycloudflare.com                 |";

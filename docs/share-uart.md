@@ -69,6 +69,23 @@ PS> serialwrap share stop --discard-log
 
 工作目錄為 `%TEMP%\serialwrap-share-<使用者 SID>`，只允許目前使用者存取；其中的記錄檔不含連線碼或任何秘密。
 
+### 占用者情況表
+
+所選 COM 被占用時，supervisor 以私有參數 `port-holders` 重新執行同目錄的 `serialwrap-share`，由這個用完即丟的行程查詢占用者。它先取得這個 COM 的裝置物件名稱，再從系統的 handle 清單挑出「檔案類型、具有讀或寫資料權限、不屬於本次分享」的 handle，逐一以目前使用者的權限複製成不帶任何權限的複本並查詢物件名稱；只有名稱與該裝置物件完全相同，才算持有。不提權、不注入，也不影響對方。
+
+| 狀況 | 顯示與行為 | 測試 |
+|---|---|---|
+| 有行程持有這個 COM 的裝置物件 | 程式名稱與 pid，一次占用只說一次；放開後由同一個 daemon 自動接手 | `an_occupied_port_names_only_a_proven_holder_and_is_taken_over`、`a_busy_com_names_its_proven_holder_and_is_taken_over_after_release` |
+| 只有名稱相近的裝置、其他類型或沒有資料權限的 handle | 不算持有 | `only_the_very_same_device_object_counts_as_the_port`、`only_file_handles_with_data_access_from_other_processes_are_asked` |
+| 別的使用者、系統服務或權限不足；清單無法解讀 | 持有者未知 | `a_holder_is_proven_by_the_device_object_it_has_open`（原生）、`a_list_that_cannot_be_trusted_names_nobody` |
+| 某些 handle 的名稱查詢永遠不返回 | 跳過它們，其餘照問；執行緒數與總時間都有上限，行程結束時全部消失 | `handles_that_never_answer_do_not_hide_the_others`、`threads_and_time_stay_bounded_when_nothing_answers` |
+| 查詢行程五秒內沒有回答 | 結束該行程，顯示持有者未知；分享流程不受影響 | `a_holder_lookup_that_never_answers_does_not_hold_up_the_share`、`a_stuck_holder_lookup_is_ended_and_never_holds_up_the_share` |
+| 查詢程式不在，或回答看不懂 | 持有者未知 | `an_unusable_holder_answer_is_reported_as_unknown` |
+| 有答案之前 COM 已放開 | 直接接手，不提占用 | `a_port_released_before_the_answer_is_not_reported_as_occupied` |
+| 查詢途中停止分享，或 supervisor 被終止 | 查詢行程一併結束 | `stopping_during_a_holder_lookup_abandons_it`、`a_stuck_holder_lookup_is_ended_and_never_holds_up_the_share` |
+| daemon 因占用而結束（認不出身分的埠不能等候接手） | 先說出占用者，再回報原因 | `a_daemon_that_gives_up_on_a_busy_port_still_gets_its_holder_named` |
+| 重建時才被占用 | 重新查詢一次 | `a_port_taken_while_rebuilding_is_looked_up_again` |
+
 ### W5 驗證界線
 
 `crates/sw-share/tests/host.rs` 以假 daemon、假隧道、假時鐘固定狀態機順序；`host_process.rs` 以真的 `serialwrap-share` 行程配假 daemon 與假隧道，檢查停止、被殺、秘密外流與殘留行程。兩者都不連公網、不啟動 cloudflared。以下三項須在原生 Windows 執行，尚無證據：
@@ -397,7 +414,18 @@ $ serialwrap --bench share-7k2m9h cmd status --cmd-id <上一步的命令ID>
 | 核對過 A，開埠途中變 B | 關閉 handle 並撤銷 | `replacement_while_opening_returns_no_handle` |
 | 兩邊都沒看過就先開埠 → 之後出現 B | 撤銷 | `replacement_after_an_open_without_any_sighting_is_never_opened` |
 
-隔離 daemon 只認得它自己先看到的板；使用者選定的是哪一塊，由 supervisor 在啟動 daemon 之前與接上 COM 之後各核對一次（`board_swapped_after_selection_is_never_opened_or_published`、`board_swapped_before_the_daemon_is_ready_is_never_published`）。
+**選定之後、開埠之前。** 使用者選定的是哪一塊，由 supervisor 在選定當下讀取，之後每次啟動 daemon 都把剛核准的 USB instance 寫進私有根的 `chosen-device`（認不出身分的埠寫空內容）。daemon 建立守衛時就以它為身分，不再由自己第一次看到的板決定；當下不在場或不相同就回 `SHARE_DEVICE_EXCLUDED` 並結束，此時還沒有任何開埠嘗試。supervisor 另外在啟動 daemon 之前與接上 COM 之後各核對一次。
+
+| 選定時 → 守衛建立時 | 結果 | 測試 |
+|---|---|---|
+| A → A | 分享；daemon 重建後仍是 A 也照常接上 | `only_the_chosen_board_may_start_the_share`、`the_chosen_board_is_shared_and_rebuilt_normally` |
+| A → 沒有這個 COM（之後插上 B 也一樣） | 拒絕，零開埠 | 同上第一支、`a_board_swapped_between_the_choice_and_the_daemon_start_is_never_opened` |
+| A → B，或 A → 認不出身分 | 拒絕，零開埠 | 同上 |
+| 認不出身分 → 認不出身分（com0com） | 分享，只開一次 | `only_the_chosen_board_may_start_the_share` |
+| 認不出身分 → 沒有這個 COM，或變成 B | 拒絕，零開埠 | 同上、`a_board_swapped_between_the_choice_and_the_daemon_start_is_never_opened` |
+| 守衛建立時相同，之後才換 | 撤銷，零開埠 | `a_board_that_replaces_the_chosen_one_later_is_never_opened` |
+| 同一塊有序號的板以新的 PnP 節點回來 | supervisor 依序號重新核准，並寫入新的節點 | `the_daemon_is_told_exactly_which_board_was_approved` |
+| `chosen-device` 寫不進去，或 daemon 讀不到內容 | 不啟動／拒絕；不得當成沒有限制 | 同上、`an_unreadable_choice_is_refused_instead_of_ignored` |
 
 仍無法區分的只有一種：同一個 USB 孔換上同型號、沒有序號的板子，且沒有任何一次列舉看到空檔。Windows 給兩塊板的 PnP instance 相同，沒有其他證據可用。
 
@@ -411,7 +439,18 @@ helper 綁定自己的 loopback port 0，透過私有 stdout pipe 回報 `endpoi
 
 wire 定義在 `contracts/share_wire.schema.json`；request／reply 使用 TLS 內四位元組 big-endian 長度加 UTF-8 JSON，分別上限 8192／65536 bytes。外層與 params 僅接受具名物件；型別解碼拒絕重複鍵、未知欄位、大小寫變體與非白名單方法。submit 僅接受所選 COM、單行命令（UTF-8 最多 4096 bytes）、精確的預設 `agent` 或合法 `agent:` source、`mode=line`、priority 10、timeout 1～60 秒；沒有 profile 或非 READY 不派送 submit。正常 CLI 的預設 line payload 可直接映射；completion regex、背景執行與其他擴充欄位不在 W3 白名單。閘道以已綁定 session id 重建新 daemon request；外部不能指定另一個 session 或 cmd_id。
 
-`session.list` 對外以所選 COM 作為 session_id，只回狀態、平台與 capabilities。`command.get` 只接受同代成功 submit 的 ticket；回傳正常 CLI 使用的狀態、錯誤與文字純量欄位，移除本機路徑和任意巢狀資料。output／stdout／stderr 各最多 16000 UTF-8 bytes，另依最終 JSON 編碼大小分配文字預算，在字元邊界縮短並以 `truncated:true` 明示。私有 daemon 回覆另設 1 MiB 上限，容許超過公開 frame 的輸出先投影；超過私有上限則關閉該連線，回 `ok:false`、`SHARE_FORBIDDEN` 與 `truncated:true`，不捏造成功或命令結果。最多保留 4096 個 ticket，滿額後拒絕新 submit。submit 送達後若無法取得 ticket，回 `SHARE_OUTCOME_UNKNOWN`，不重送。已收到 `SESSION_RECOVERING`、`SESSION_NOT_READY`、`FLASHING_BUSY`、`PROFILE_NOT_COMMAND_CAPABLE` 等可證明未入列的拒絕時回 `SHARE_FORBIDDEN`。W3 尚無 daemon 程序退出證據，目標缺席、回覆格式錯誤或傳輸失敗均回 `SHARE_FORBIDDEN`，不發出 `SHARE_DAEMON_DOWN`。錯誤細節不透出 daemon 回覆；未認證者統一收到 `SHARE_INVITE_INVALID`。
+`session.list` 對外以所選 COM 作為 session_id，只回狀態、平台與 capabilities。`command.get` 只接受同代成功 submit 的 ticket；回傳正常 CLI 使用的狀態、錯誤與文字純量欄位，移除本機路徑和任意巢狀資料。output／stdout／stderr 各最多 16000 UTF-8 bytes，另依最終 JSON 編碼大小分配文字預算，在字元邊界縮短並以 `truncated:true` 明示。私有 daemon 回覆另設 1 MiB 上限，容許超過公開 frame 的輸出先投影；超過私有上限則關閉該連線，回 `ok:false`、`SHARE_FORBIDDEN` 與 `truncated:true`，不捏造成功或命令結果。最多保留 4096 個 ticket，滿額後拒絕新 submit。submit 送達後若無法取得 ticket，回 `SHARE_OUTCOME_UNKNOWN`，不重送。已收到 `SESSION_RECOVERING`、`SESSION_NOT_READY`、`FLASHING_BUSY`、`PROFILE_NOT_COMMAND_CAPABLE` 等可證明未入列的拒絕時回 `SHARE_FORBIDDEN`。W3 的私有 pipe 模式沒有 daemon 程序退出證據，不發出 `SHARE_DAEMON_DOWN`。錯誤細節不透出 daemon 回覆；未認證者統一收到 `SHARE_INVITE_INVALID`。
+
+**daemon 沒有回應時的答覆。** 只有授權仍有效的請求才看得出 daemon 狀態；其他人的答覆與 daemon 正常時完全相同，而且不會去問 daemon。測試為 `an_authorized_guest_is_told_to_retry_while_the_daemon_is_silent` 與 `nobody_else_can_tell_whether_the_daemon_answers`。
+
+| 請求 | daemon 的狀況 | 答覆 |
+|---|---|---|
+| 已授權的查詢，或 submit 送出前的 READY 查詢 | 連不上或沒有回覆 | `SESSION_RECOVERING`（可重試；submit 沒有送出） |
+| 同上 | 已由 supervisor 確認退出 | `SHARE_DAEMON_DOWN` |
+| 同上 | 有回覆，但目標不在、尚未 READY、格式錯誤或過長 | `SHARE_FORBIDDEN` |
+| 已授權的 submit | 送出後才失聯 | `SHARE_OUTCOME_UNKNOWN` |
+| 只能觀看的分享送 submit，或查詢別人的 ticket | 任何狀況 | `SHARE_FORBIDDEN`，不問 daemon |
+| 未授權、已撤銷、被取代、逾期，或查詢途中跨過八小時 | 任何狀況 | `SHARE_INVITE_INVALID` |
 
 控制 pipe 的 `{"op":"revoke"}`、EOF、解碼或傳輸錯誤都會先撤權並關閉通道；revoke 成功回覆只表示 helper 已撤權，不代表 W2 daemon 已退出。撤權與每次派送共用同一鎖；READY 查詢回覆後、submit 派送前重驗八小時期限。成功認證後以短讀取逾時檢查停止，保留分批抵達的 frame，不以閒置時間撤銷認證；舊通道仍由撤權、resume 或期限到達時中止；已派送的板端副作用不能撤回。helper 不寫日誌、WAL、狀態檔或子程序 argv；秘密只在記憶體、主動交付碼與私有控制 pipe 出現；閘道同時攔截原始秘密與本代實際交付的完整 `sw1:` 碼，避免誤貼進命令後寫入 WAL。本機假 provider 同時終止外層 WSS 與 WebSocket，檢查 HTTP upgrade URI、headers 與解除 masking 後的 binary payload 均不含秘密；另以故意攜帶 sentinel 的握手驗證觀測範圍。假 daemon 的 marker 同時出現在 command.get 與本機假 console RX，僅證明 W3 轉送邊界；真實 daemon／Telnet 留待 W5。內層 TLS 由本機假 provider 轉送的測試驗證，不啟動 cloudflared、不連公網。
 

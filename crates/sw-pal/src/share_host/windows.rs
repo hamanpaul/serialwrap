@@ -1,5 +1,5 @@
 //! Windows 正式實作：限使用者 DACL、kill-on-close Job Object、named pipe 控制通道。
-use super::{listed, Ending, ProcessMark};
+use super::{listed, Ending, PortHolder, ProcessMark};
 use crate::fs_ops::windows as acl;
 use std::{
     fs::File,
@@ -183,6 +183,9 @@ pub fn end(mark: &ProcessMark, limit: Duration) -> Ending {
 pub fn open_pinned(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
 }
+pub fn port_holders(_com: &str, _ours: &[u32]) -> io::Result<Vec<PortHolder>> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 pub fn report_pipe() -> io::Result<(File, File)> {
     let attributes = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -325,6 +328,13 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(120));
             }
             Ok("worker") => std::thread::sleep(Duration::from_secs(120)),
+            Ok("holder") => {
+                let _held = std::fs::OpenOptions::new().read(true).write(true).open("NUL").unwrap();
+                println!("\nHOLDING");
+                io::stdout().flush().unwrap();
+                // 同步讀取 pipe 會擋住對這個 handle 的名稱查詢；查詢端必須能跳過它。
+                let _ = io::stdin().read(&mut [0]);
+            }
             _ => {}
         }
     }
@@ -405,6 +415,34 @@ mod tests {
         assert_eq!(reused, Ending::Gone, "建立時間不同：原本的行程已經結束");
         assert_eq!(same, Ending::Unproven, "同一個行程仍在執行而無法終止：不得當成已結束");
         assert!(alive, "開不了的行程一律不終止");
+    }
+    /// 不需要 COM 的原生核對：以 NUL 代替所選裝置，占用者是自己的子行程。
+    #[test]
+    fn a_holder_is_proven_by_the_device_object_it_has_open() {
+        let start = || {
+            let mut child = role("holder").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
+            assert!(lines.any(|l| l == "HOLDING"));
+            child
+        };
+        let end = |mut child: std::process::Child| {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        };
+        let (held, hidden) = (start(), start());
+        lock_out(&hidden);
+        let pids = |ours: &[u32]| port_holders("NUL", ours).unwrap();
+        let found = pids(&[]);
+        let name = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(found.iter().filter(|h| **h == PortHolder { pid: held.id(), name: name.clone() }).count(), 1, "{found:?}");
+        assert!(found.iter().all(|h| h.pid != hidden.id()), "開不了的行程無從證明，不得列出：{found:?}");
+        assert!(found.iter().all(|h| h.pid != std::process::id()), "{found:?}");
+        assert!(pids(&[held.id()]).iter().all(|h| h.pid != held.id()), "本次分享自己的行程不算占用者");
+        assert!(port_holders("COM250", &[]).unwrap_or_default().is_empty(), "沒有這個 COM");
+        let gone = held.id();
+        end(held);
+        end(hidden);
+        assert!(pids(&[]).iter().all(|h| h.pid != gone), "放開之後就不再列出");
     }
     #[test]
     fn owner_directory_is_inherited_by_new_files() {

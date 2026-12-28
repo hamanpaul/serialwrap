@@ -626,6 +626,111 @@ fn busy_com_waits_then_shares_and_same_board_keeps_console_url() {
     assert_eq!(exit, Some(1), "{log}");
     site.everything_ended();
 }
+/// 選定的 COM 正被占用的一場分享；`answer` 是占用者查詢的回答。
+fn occupied(answer: &str) -> (Site, Share) {
+    let site = Site::new();
+    fs::write(site.at("bin/hold"), "").unwrap();
+    fs::write(site.at("bin/holders"), answer).unwrap();
+    let share = site.share(&["COM5", "--profile", "op3-template", "--json", "--discard-log"]);
+    (site, share)
+}
+fn told(share: &Share) -> Vec<String> {
+    share.log.lock().unwrap().lines().filter(|l| l.contains("尚無法獨占")).map(str::to_string).collect()
+}
+#[test]
+fn a_busy_com_names_its_proven_holder_and_is_taken_over_after_release() {
+    let (site, mut share) = occupied("[{\"pid\":4242,\"name\":\"ttermpro.exe\"}]\n");
+    eventually("說明占用者", || !told(&share).is_empty());
+    assert!(told(&share)[0].contains("COM5 尚無法獨占，持有者是 ttermpro.exe（pid 4242）。"), "{:?}", told(&share));
+    // 查詢只針對所選的 COM；本次分享自己的行程不算占用者。
+    let lookups = site.lookups();
+    assert_eq!(lookups.len(), 1);
+    let daemon = files(&site.at("bin")).iter().find_map(|p| p.file_name()?.to_str()?.strip_prefix("serialwrapd.")?.strip_suffix(".json")?.parse::<u32>().ok()).unwrap();
+    assert_eq!(lookups[0].2, json!({"com":"COM5","ours":[share.child.id(), daemon]}));
+    fs::remove_file(site.at("bin/hold")).unwrap();
+    assert_eq!(share.invitation()["ok"], true, "放開後自動接手，不必重新執行");
+    assert_eq!(site.daemons().len(), 1);
+    assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+    let (exit, _, log) = share.finish();
+    assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(0), 1), "{log}");
+    site.everything_ended();
+}
+/// 查詢程式壞掉或不在時，分享照常等候；看不懂的回答不得變成某個程式的名稱。
+#[test]
+fn an_unusable_holder_answer_is_reported_as_unknown() {
+    let endless = "x".repeat(300_000);
+    for answer in ["", "不是 JSON\n", "{}\n", "[{\"pid\":\"4242\",\"name\":\"a.exe\"}]\n", "[{\"pid\":4242,\"name\":\"\"}]\n", "[]\n", &endless] {
+        let (site, share) = occupied(answer);
+        eventually("說明占用者", || !told(&share).is_empty());
+        assert!(told(&share)[0].contains("持有者未知"), "{:?}", told(&share));
+        assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+        assert_eq!(share.finish().0, Some(130));
+        site.everything_ended();
+    }
+    let site = Site::new();
+    fs::write(site.at("bin/hold"), "").unwrap();
+    fs::remove_file(site.at("bin").join(format!("serialwrap-share{}", suffix()))).unwrap();
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    eventually("說明占用者", || told(&share).iter().any(|l| l.contains("持有者未知")));
+    fs::remove_file(site.at("bin/hold")).unwrap();
+    assert_eq!(share.invitation()["ok"], true);
+    assert_eq!(site.json(&["stop"])["ok"], true);
+    assert_eq!(share.finish().0, Some(0));
+}
+/// 查詢永遠沒有回答：逾時就放棄並結束查詢行程；分享的停止與被終止也都不會留下它。
+#[test]
+fn a_stuck_holder_lookup_is_ended_and_never_holds_up_the_share() {
+    for end in ["timeout", "stop", "kill"] {
+        let site = Site::new();
+        for flag in ["hold", "holders-stuck"] {
+            fs::write(site.at("bin").join(flag), "").unwrap();
+        }
+        let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+        eventually("查詢已開始", || site.lookups().len() == 1);
+        assert_eq!(site.json(&["status"])["phase"], "waiting", "還在查的時候就看得出正在等候");
+        let (port, ..) = site.lookups()[0];
+        let ended = || std::net::TcpStream::connect(port).is_err();
+        assert!(!ended() && told(&share).is_empty());
+        match end {
+            "timeout" => {
+                fs::write(site.at("bin/clock"), "6").unwrap();
+                eventually("放棄查詢", || told(&share).iter().any(|l| l.contains("持有者未知")));
+                eventually("查詢行程已結束", ended);
+                fs::remove_file(site.at("bin/hold")).unwrap();
+                assert_eq!(share.invitation()["ok"], true, "放棄查詢不影響接手");
+                assert_eq!(site.json(&["stop"])["ok"], true);
+                assert_eq!(share.finish().0, Some(0));
+            }
+            "stop" => {
+                assert_eq!(site.json(&["stop"])["ok"], true);
+                assert_eq!(share.finish().0, Some(130));
+            }
+            _ => {
+                share.child.kill().unwrap();
+                share.child.wait().unwrap();
+                site.everything_ended();
+                assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+            }
+        }
+        site.everything_ended();
+    }
+}
+/// 查詢入口本身：不是給使用者的命令，只回一行清單；證明不了任何占用者時是空清單。
+#[test]
+fn the_holder_lookup_entry_answers_with_a_list_only() {
+    let run = |input: &str| {
+        let program = built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share"));
+        let mut child = Command::new(program).arg("port-holders").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.as_bytes()).unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(run("{\"com\":\"COM250\",\"ours\":[]}\n"), "[]\n");
+    for bad in ["", "{\n", "{\"com\":\"../x\",\"ours\":[]}\n"] {
+        assert_eq!(run(bad), "[]\n", "{bad:?}");
+    }
+    let (_, help, _) = Site::new().run(&["--help"]);
+    assert!(!help.contains("port-holders"));
+}
 #[test]
 fn stop_never_sends_anything_to_whoever_took_over_the_old_daemon_port() {
     let site = Site::new();
@@ -694,6 +799,7 @@ mod signals {
 /// ```text
 /// $env:SW_TEST_SHARE_HOST_DIR = '<放三個 exe 的目錄>'
 /// $env:SW_TEST_SERIALWRAPD = '<serialwrapd.exe>'; $env:SW_TEST_SERIALWRAP = '<serialwrap.exe>'
+/// $env:SW_TEST_SHARE_E2E_DAEMON = '<share_e2e_daemon.exe>'
 /// $env:SW_TEST_COM_PAIR = 'COM20:COM21'; $env:SW_TEST_CONSOLE_PAIR = 'COM22:COM23'
 /// .\host_process.exe --ignored --test-threads=1 --nocapture cap_
 /// ```
@@ -760,6 +866,48 @@ mod native {
         }
         assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
         assert_eq!(share.finish().0, Some(0));
+        drop(port("COM20"));
+    }
+    /// 只由下方測試以子程序執行，扮演占用 COM 的程式；直接跑整套時立即返回。stdin 關閉時放開並結束。
+    #[test]
+    fn port_holding_process() {
+        if let Ok(com) = std::env::var("SW_TEST_SHARE_HOLD") {
+            let _held = port(&com);
+            println!("\nHOLDING");
+            std::io::stdout().flush().unwrap();
+            let _ = std::io::stdin().read(&mut [0]);
+        }
+    }
+    /// A5：COM20 先由另一個程式持有；顯示的名稱與 pid 必須就是它，放開後同一場分享自動接手。
+    /// 占用查詢與開埠都是真的 Windows 行為；選埠與認板用的 COM 登錄來自 `ports.json`，因為 com0com 沒有 USB 序號，
+    /// 正式 daemon 遇到占用就會要求重新分享。因此 daemon 用 `share_e2e_daemon.exe`（`SW_TEST_SHARE_E2E_DAEMON`）。
+    #[test]
+    #[ignore = "cap:windows_com"]
+    #[allow(non_snake_case)]
+    fn cap_windows_com__busy_port_names_its_holder_and_is_taken_over_after_release() {
+        only_the_assigned_pairs();
+        let site = Site::with_daemon(Path::new(&std::env::var_os("SW_TEST_SHARE_E2E_DAEMON").unwrap()));
+        fs::copy(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")), site.at("bin/serialwrap-share.exe")).unwrap();
+        fs::write(site.at("ports.json"), json!({"COM20":"BOARD-A17"}).to_string()).unwrap();
+        fs::write(site.at("bin/ttys.json"), json!({"COM20":"COM20"}).to_string()).unwrap();
+        let _board = board::Board::on_com("COM21");
+        let program = std::env::current_exe().unwrap();
+        let mut holder = Command::new(&program).args(["--exact", "native::port_holding_process", "--nocapture"])
+            .env("SW_TEST_SHARE_HOLD", "COM20").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        assert!(std::io::BufReader::new(holder.stdout.take().unwrap()).lines().map_while(Result::ok).any(|l| l == "HOLDING"));
+
+        let mut share = site.share(&["COM20", "--profile", "op3-template", "--json", "--discard-log"]);
+        eventually("說明占用者", || !told(&share).is_empty());
+        let wanted = format!("COM20 尚無法獨占，持有者是 {}（pid {}）。", program.file_name().unwrap().to_string_lossy(), holder.id());
+        assert!(told(&share)[0].starts_with(&wanted), "{:?}", told(&share));
+        assert!(holder.try_wait().unwrap().is_none(), "查詢不得影響占用的程式");
+        drop(holder.stdin.take());
+        assert!(holder.wait().unwrap().success());
+        let invitation = share.invitation();
+        assert_eq!((&invitation["ok"], &invitation["com"]), (&json!(true), &json!("COM20")), "放開後自動接手：{invitation}");
+        assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+        let (exit, _, log) = share.finish();
+        assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(0), 1), "{log}");
         drop(port("COM20"));
     }
     /// 使用者執行的是 `serialwrap.exe`：它要原樣轉回結果與結束碼，被強制結束時整場分享也必須結束。

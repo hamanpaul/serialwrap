@@ -237,6 +237,15 @@ mod fake_cases {
         fn starting_with(board: &str) -> Self {
             let reg = Arc::new(SnapshotRegistry(Mutex::new(snapshot(board))));
             let guard = ShareDevice::new("COM5", reg.clone(), vec![], vec![]).unwrap();
+            Self::guarded(reg, guard)
+        }
+        /// 使用者選定 `chosen` 之後，daemon 啟動時登錄上是 `now`。
+        fn chosen_then(chosen: &str, now: &str) -> PalResult<Self> {
+            let reg = Arc::new(SnapshotRegistry(Mutex::new(snapshot(now))));
+            let instance = if chosen == "?" { String::new() } else { usb(chosen).instance };
+            ShareDevice::expecting("COM5", reg.clone(), vec![], vec![], Some(&instance)).map(|guard| Self::guarded(reg, guard))
+        }
+        fn guarded(reg: Arc<SnapshotRegistry>, guard: Arc<ShareDevice>) -> Self {
             let (stop, stopped) = crossbeam_channel::bounded(1);
             guard.stop_on_invalidation(stop);
             let (inner, found) = FakeDeviceSource::new(vec![]);
@@ -366,6 +375,42 @@ mod fake_cases {
         let _ = swap.open();
         swap.registry("BOARD_B");
         swap.assert_replacement_never_opened();
+    }
+    /// 情況表〈選定之後、隔離 daemon 啟動之前換板〉：建立守衛時就要是選定的那一塊，否則不啟動，也就零開埠。
+    #[test]
+    fn only_the_chosen_board_may_start_the_share() {
+        for (chosen, now, starts) in [
+            ("BOARD_A", "BOARD_A", true), ("BOARD_A", "", false), ("BOARD_A", "BOARD_B", false), ("BOARD_A", "?", false),
+            ("?", "?", true), ("?", "", false), ("?", "BOARD_B", false),
+        ] {
+            let started = Swap::chosen_then(chosen, now);
+            assert_eq!(started.is_ok(), starts, "選定 {chosen:?}，啟動時 {now:?}");
+            if let Ok(swap) = started { swap.assert_share_continues(); }
+        }
+    }
+    #[test]
+    fn a_board_that_replaces_the_chosen_one_later_is_never_opened() {
+        for (chosen, later) in [("BOARD_A", "BOARD_B"), ("BOARD_A", ""), ("?", "BOARD_B"), ("?", "")] {
+            let swap = Swap::chosen_then(chosen, chosen).ok().unwrap();
+            swap.registry(later);
+            swap.assert_replacement_never_opened();
+        }
+    }
+    #[test]
+    fn an_unreadable_choice_is_refused_instead_of_ignored() {
+        use sw_pal::share_device::{chosen_in, CHOSEN_FILE};
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(CHOSEN_FILE);
+        assert!(matches!(chosen_in(root.path()), Ok(None)), "沒有這個檔案：由第一次看到的板決定");
+        for text in ["", r"USB\VID_10C4&PID_EA60\BOARD_A"] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(chosen_in(root.path()).ok().flatten().as_deref(), Some(text));
+        }
+        std::fs::write(&file, b"\xff\xfe").unwrap();
+        assert!(chosen_in(root.path()).is_err(), "內容不是文字");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(chosen_in(root.path()).is_err(), "讀不到內容");
     }
     struct Busy { times: Mutex<Vec<u64>>, clock: Arc<FakeClock>, raw: Arc<FakeSerialBackend> }
     impl SerialBackend for Busy {
