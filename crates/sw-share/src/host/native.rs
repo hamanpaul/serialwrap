@@ -737,6 +737,11 @@ fn ask_running(home: &Home, journal: &Journal, request: Value) -> Option<Value> 
     });
     receive.recv_timeout(Duration::from_secs(5)).ok()?
 }
+#[cfg(test)]
+thread_local! {
+    /// 測試的同步點：這個執行緒取鎖第一次遇到有人持有時執行一次，完成之後才繼續。
+    static CONTENDED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
 /// 整場分享與紀錄處置共用的跨行程鎖；持有者結束時由作業系統釋放。
 fn lock(home: &Home, limit: Duration) -> Result<Option<sw_pal::fs_ops::FileLockGuard>, Failure> {
     let platform = sw_pal::native_client();
@@ -745,9 +750,16 @@ fn lock(home: &Home, limit: Duration) -> Result<Option<sw_pal::fs_ops::FileLockG
         match platform.fs.file_lock_exclusive(&home.path().join("lock"), false) {
             Ok(guard) => return Ok(Some(guard)),
             Err(e) if e.kind != PalErrorKind::WouldBlock => return Err(Failure::new(CLEANUP_PENDING, "無法鎖定分享工作目錄")),
-            Err(_) if Instant::now() >= end => return Ok(None),
-            Err(_) => thread::sleep(Duration::from_millis(100)),
+            Err(_) => {}
         }
+        #[cfg(test)]
+        if let Some(meanwhile) = CONTENDED.take() {
+            meanwhile();
+        }
+        if Instant::now() >= end {
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -1257,7 +1269,12 @@ mod tests {
         fs::write(home.path().join("journal.json"), "{").unwrap();
         assert_eq!(target(&home).unwrap_err().code, CLEANUP_PENDING, "讀不懂的記錄不能當成沒有分享");
     }
-    /// 停止命令第一次看時還讀不到持有者的記錄（`first` 是當時的內容），之後記錄才出現。
+    /// 只有工作目錄是真的；停止與查詢都不用其他元件。
+    fn site(home: &Home) -> Site {
+        let ports = Arc::new(Ftdi(Mutex::new(("A17X4K2P", "0000"))));
+        Site { base: home.path().into(), old: None, bin: home.path().into(), config: None, registry: ports, digest: String::new(), fake: None }
+    }
+    /// 停止命令第一次看時還讀不到持有者的記錄（`first` 是當時的內容），等鎖的期間記錄才出現。
     /// `changed`：中間換了持有者。`exits`：寫下記錄後就結束；否則持續執行，收到停止要求才結束。
     /// 後來出現的可能是同一場稍後寫下的，也可能是下一場。兩者分不出來，所以都不停止、不刪除也不匯出，並請使用者再執行一次。
     fn never_saw_which_share_it_was(first: Option<&str>, changed: bool, exits: bool, keep: bool) {
@@ -1267,38 +1284,35 @@ mod tests {
         if let Some(text) = first {
             fs::write(home.path().join("journal.json"), text).unwrap();
         }
-        let seen = target(&home);
-        if changed {
-            drop(running.take());
-            running = lock(&home, Duration::ZERO).unwrap();
-        }
         let journal = Journal { generation: "b".repeat(32), com: "COM8".into(), ..Journal::default() };
-        let wal = home.create(&journal).unwrap().join("wal");
-        fs::create_dir(&wal).unwrap();
-        fs::write(wal.join("raw.wal.ndjson"), "{\"com\":\"COM8\",\"dir\":\"RX\",\"payload_b64\":\"TkVYVA==\"}\n").unwrap();
-        let mut control = ControlListener::bind(&home.work(&journal), &journal.generation).unwrap();
-        home.save(&journal).unwrap();
+        let wal = home.work(&journal).join("daemon").join("wal");
         let heard = Arc::new(AtomicBool::new(false));
-        if exits {
-            drop(running);
-        } else {
-            let heard = heard.clone();
-            thread::spawn(move || {
-                let mut stream = BufReader::new(control.accept().unwrap());
-                let _ = read_line(&mut stream, 256);
-                heard.store(true, Ordering::SeqCst);
-                let _ = writeln!(stream.get_mut(), "{}", json!({"ok":true,"com":"COM8"}));
-                drop(running);
-            });
-        }
+        let (later, written, source, asked) = (Home::open(home.path()).unwrap(), journal.clone(), wal.clone(), heard.clone());
+        // 執行到這裡時，停止命令已經看過一次記錄，也確定有人持有鎖。
+        CONTENDED.set(Some(Box::new(move || {
+            if changed {
+                drop(running.take());
+                running = lock(&later, Duration::ZERO).unwrap();
+            }
+            later.create(&written).unwrap();
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("raw.wal.ndjson"), "{\"com\":\"COM8\",\"dir\":\"RX\",\"payload_b64\":\"TkVYVA==\"}\n").unwrap();
+            let mut control = ControlListener::bind(&later.work(&written), &written.generation).unwrap();
+            later.save(&written).unwrap();
+            if !exits {
+                thread::spawn(move || {
+                    let mut stream = BufReader::new(control.accept().unwrap());
+                    let _ = read_line(&mut stream, 256);
+                    asked.store(true, Ordering::SeqCst);
+                    let _ = writeln!(stream.get_mut(), "{}", json!({"ok":true,"com":"COM8"}));
+                    drop(running);
+                });
+            }
+        })));
 
         let out = temp.path().join("rx.log");
-        let choice = if keep { LogChoice::Keep(out.clone()) } else { LogChoice::Discard };
-        let answer = match seen {
-            Ok(None) => Ok(json!("沒有分享")),
-            Ok(Some(target)) => settle(&home, target, &choice),
-            Err(failure) => Err(failure),
-        };
+        let answer = stop(&site(&home), &if keep { LogChoice::Keep(out.clone()) } else { LogChoice::Discard });
+        assert!(CONTENDED.take().is_none(), "停止命令沒有遇到有人持有鎖，這個案例什麼都沒測到");
         assert!(!heard.load(Ordering::SeqCst), "要求了不能證明的那一場停止：{answer:?}；匯出 {:?}；來源還在 {}",
             fs::read_to_string(&out).ok(), wal.join("raw.wal.ndjson").exists());
         assert!(wal.join("raw.wal.ndjson").exists() && !out.exists(), "{answer:?}");
@@ -1330,19 +1344,12 @@ mod tests {
     fn a_stop_waits_out_a_brief_holder_before_deciding() {
         let temp = tempfile::tempdir().unwrap();
         let home = Home::open(&temp.path().join("work")).unwrap();
-        let brief = lock(&home, Duration::ZERO).unwrap();
-        let (begin, begun) = mpsc::channel();
-        thread::scope(|scope| {
-            let stop = scope.spawn(|| {
-                begin.send(()).unwrap();
-                target(&home).map(|seen| seen.is_none())
-            });
-            // 開始之後仍持有一段時間，停止命令一定先遇到有人持有鎖；遠短於它願意等的期限。
-            begun.recv().unwrap();
-            thread::sleep(Duration::from_millis(500));
-            drop(brief);
-            assert_eq!(stop.join().unwrap(), Ok(true));
-        });
+        let brief = lock(&home, Duration::ZERO).unwrap().unwrap();
+        // 確實遇到有人持有鎖之後，持有者才放開。
+        CONTENDED.set(Some(Box::new(move || drop(brief))));
+        let answer = stop(&site(&home), &LogChoice::Ask);
+        assert!(CONTENDED.take().is_none(), "停止命令沒有遇到有人持有鎖");
+        assert_eq!(answer.map_err(|f| f.message), Ok(json!({"ok":true})));
     }
     #[test]
     fn public_host_accepts_only_this_quick_tunnel() {
