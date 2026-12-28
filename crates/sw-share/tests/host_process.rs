@@ -789,6 +789,60 @@ fn busy_com_waits_then_shares_and_same_board_keeps_console_url() {
     assert_eq!(exit, Some(1), "{log}");
     site.everything_ended();
 }
+/// 登錄讀不到不等於換了板子：一樣不沿用授權，但要說出真正的原因，使用者才知道該重試而不是檢查接線。
+/// 身分讀不到：不能證明是同一塊，立即停止重建。
+#[test]
+fn an_unreadable_registry_is_never_described_as_another_board_while_sharing() {
+    let site = Site::new();
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    assert_eq!(share.invitation()["ok"], true);
+    let log = share.log.clone();
+    let phase = || site.json(&["status"])["phase"].clone();
+    site.unreadable("devices");
+    fs::write(site.at("bin/daemon-exit"), "").unwrap();
+    eventually("停止重建", || phase() == "daemon_down");
+    assert_eq!(site.daemons().len(), 1, "核對不了身分就不得重新開埠");
+    assert!(log.lock().unwrap().contains("讀不到裝置的登錄資料") && !log.lock().unwrap().contains("同一個裝置"), "{}", log.lock().unwrap());
+    assert_eq!(site.json(&["stop"])["ok"], true);
+    assert_eq!(share.finish().0, Some(1));
+}
+/// 清單讀不到：裝置可能還在，繼續等；恢復後照常接回，一直讀不到才以這個原因結束。
+#[test]
+fn an_unreadable_port_list_is_waited_for_and_then_named_as_the_reason() {
+    let site = Site::new();
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    assert_eq!(share.invitation()["ok"], true);
+    let log = share.log.clone();
+    let phase = || site.json(&["status"])["phase"].clone();
+    site.unreadable("list");
+    fs::write(site.at("bin/daemon-exit"), "").unwrap();
+    eventually("正在確認裝置", || phase() == "reconnecting");
+    site.unreadable("");
+    eventually("接回同一塊板", || phase() == "sharing" && site.daemons().len() == 2);
+    site.unreadable("list");
+    fs::write(site.at("bin/daemon-exit"), "").unwrap();
+    eventually("正在確認裝置", || phase() == "reconnecting");
+    fs::write(site.at("bin/clock"), "3600").unwrap();
+    eventually("停止等待", || phase() == "daemon_down");
+    assert!(log.lock().unwrap().contains("讀不到序列埠清單") && !log.lock().unwrap().contains("沒有在期限內回來"), "{}", log.lock().unwrap());
+    assert_eq!(site.json(&["stop"])["ok"], true);
+    assert_eq!(share.finish().0, Some(1));
+}
+#[test]
+fn an_unreadable_registry_is_never_described_as_another_board_before_publishing() {
+    let site = Site::new();
+    fs::write(site.at("bin/hold"), "").unwrap();
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    eventually("隔離 daemon 已啟動", || site.daemons().len() == 1);
+    site.unreadable("devices");
+    fs::remove_file(site.at("bin/hold")).unwrap();
+    let answer = share.invitation();
+    let message = answer["message"].as_str().unwrap();
+    assert_eq!(answer["error_code"], "SHARE_DEVICE_EXCLUDED", "{answer}");
+    assert!(message.contains("讀不到裝置的登錄資料") && !message.contains("不同"), "{message}");
+    assert_eq!(share.finish().0, Some(1));
+    assert!(site.public().is_none());
+}
 /// 選定的 COM 正被占用的一場分享；`answer` 是占用者查詢的回答。
 fn occupied(answer: &str) -> (Site, Share) {
     let site = Site::new();

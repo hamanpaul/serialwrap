@@ -194,12 +194,19 @@ fn user_config(platform: &sw_pal::ClientPlatform) -> Result<PathBuf, Failure> {
 #[cfg(feature = "test-fakes")]
 /// 每次查詢都重讀 `{"COM5":"BOARD-A17"}`，測試可在執行中換板或拔除；序號為空字串時沒有 USB 身分。
 /// 同目錄有 `ports.next.json` 時，在列舉序列埠的前一刻換上它的內容，只換一次。
+/// 同目錄有 `ports.unreadable` 時，`list` 讀不到序列埠清單，`devices` 讀不到在場的裝置。
 struct TestPorts(PathBuf);
 #[cfg(feature = "test-fakes")]
 impl TestPorts {
     fn rows(&self) -> Vec<(String, String)> {
         let map: Value = fs::read(&self.0).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
         map.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect()
+    }
+    fn readable(&self, what: &str) -> sw_pal::PalResult<()> {
+        match fs::read_to_string(self.0.with_file_name("ports.unreadable")) {
+            Ok(broken) if broken == what => Err(sw_pal::PalError::plain(PalErrorKind::PermissionDenied, "測試：登錄讀不到")),
+            _ => Ok(()),
+        }
     }
 }
 #[cfg(feature = "test-fakes")]
@@ -208,6 +215,7 @@ impl RegistryView for TestPorts {
         if key != SERIALCOMM_KEY {
             return Ok(Vec::new());
         }
+        self.readable("list")?;
         let _ = fs::rename(self.0.with_file_name("ports.next.json"), &self.0);
         Ok(self.rows().into_iter().map(|(com, _)| (format!("\\Device\\{com}"), com)).collect())
     }
@@ -222,6 +230,7 @@ impl RegistryView for TestPorts {
         Ok(self.rows().into_iter().find(|(_, s)| !s.is_empty() && name == "PortName" && key.contains(&format!("\\{s}\\"))).map(|(com, _)| com))
     }
     fn present_instances(&self) -> sw_pal::PalResult<Vec<String>> {
+        self.readable("devices")?;
         Ok(self.rows().into_iter().map(|(_, s)| format!("USB\\VID_10C4&PID_EA60\\{s}")).collect())
     }
 }

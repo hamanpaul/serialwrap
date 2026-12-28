@@ -72,6 +72,10 @@ impl Site {
     pub fn board(&self, serial: &str) {
         fs::write(self.at("ports.json"), json!({"COM5":serial,"COM8":"OTHER-B02"}).to_string()).unwrap();
     }
+    /// 讓登錄的一部分讀不到：`list` 是序列埠清單，`devices` 是在場的裝置，空字串恢復正常。
+    pub fn unreadable(&self, what: &str) {
+        fs::write(self.at("ports.unreadable"), what).unwrap();
+    }
     /// 還沒有 COM5；下一次列舉序列埠的前一刻才插上。
     pub fn board_arrives_with_the_next_port_list(&self, serial: &str) {
         self.board(serial);
