@@ -1016,22 +1016,51 @@ mod native {
         assert!(site.command_of(cli, &["stop", "--discard-log"]).status().unwrap().success());
     }
 }
+/// 板子在列出或核對 COM 的前一刻才插上，之後一直在場：看到的就是它，照常分享。
+#[test]
+fn a_board_plugged_in_just_before_the_port_is_checked_is_shared() {
+    let site = Site::new();
+    site.board_arrives_with_the_next_port_list("BOARD-A17");
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    let answer = share.invitation();
+    assert_eq!((&answer["ok"], &answer["com"]), (&json!(true), &json!("COM5")), "{answer}");
+    assert_eq!(site.json(&["stop"])["ok"], true);
+    assert_eq!(share.finish().0, Some(0));
+}
 /// 需要終端的操作；PTY 只在這個平台有。
 #[cfg(all(test, unix))]
 mod terminal {
     use super::*;
-    use sw_pal::{console_pty::{ConsoleTransportFactory, NativeConsoleFactory}, ConsoleKind};
+    use sw_pal::{console_pty::{ConsoleTransportFactory, NativeConsoleFactory, PtyPair}, ConsoleKind};
+    /// 不指定 COM 啟動分享，等到清單列出為止。
+    fn menu(site: &Site) -> (PtyPair, Share) {
+        let pair = NativeConsoleFactory::new(ConsoleKind::Pty).create_pty().unwrap();
+        let keyboard = fs::OpenOptions::new().read(true).write(true).open(&pair.slave_path).unwrap();
+        let mut command = site.command(&["--json", "--discard-log"]);
+        command.stdin(keyboard);
+        let share = site.start(command);
+        eventually("列出可分享的 COM", || share.log.lock().unwrap().contains("輸入編號"));
+        (pair, share)
+    }
+    /// 清單列得出來的每一列，記下的都是列出時看到的那一塊；剛插上的板子也一樣。
+    #[test]
+    fn a_board_that_appears_with_the_list_can_be_chosen_from_it() {
+        let site = Site::new();
+        site.board_arrives_with_the_next_port_list("BOARD-A17");
+        let (mut pair, mut share) = menu(&site);
+        assert!(share.log.lock().unwrap().contains("1. COM5"));
+        pair.master.try_write(b"1\n").unwrap();
+        let answer = share.invitation();
+        assert_eq!((&answer["ok"], &answer["com"]), (&json!(true), &json!("COM5")), "{answer}");
+        assert_eq!(site.json(&["stop"])["ok"], true);
+        assert_eq!(share.finish().0, Some(0));
+    }
     /// 選單列出 COM 之後、選定之前換板：以列出當時的裝置為準，不得把新板當成使用者選定的那一塊。
     #[test]
     fn a_board_swapped_while_choosing_from_the_list_is_never_shared() {
         for (now, shared) in [("BOARD-A17", true), ("BOARD-B22", false), ("", false)] {
             let site = Site::new();
-            let mut pair = NativeConsoleFactory::new(ConsoleKind::Pty).create_pty().unwrap();
-            let keyboard = fs::OpenOptions::new().read(true).write(true).open(&pair.slave_path).unwrap();
-            let mut command = site.command(&["--json", "--discard-log"]);
-            command.stdin(keyboard);
-            let mut share = site.start(command);
-            eventually("列出可分享的 COM", || share.log.lock().unwrap().contains("輸入編號"));
+            let (mut pair, mut share) = menu(&site);
             site.board(now);
             pair.master.try_write(b"COM5\n").unwrap();
             let answer = share.invitation();

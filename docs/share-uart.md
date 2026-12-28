@@ -43,7 +43,7 @@ PS> serialwrap share stop --discard-log
 
 **順序。** 核對隧道程式 → 啟動只開所選 COM 的隔離 daemon，等到 `READY` 或 `ATTACHED` → 本機 console 入口與閘道就緒 → 隧道就緒 → 從公開入口連回並查到同一個 COM → 確認 daemon、隧道與 console 仍可用 → 才印連線碼。COM 被占用時指出能證明的占用者並持續等候，放開後自動接手。任何一步失敗或取消都會撤權並停止子程序，不印連線碼。
 
-**本機 console。** 分享期間固定為 `telnet://127.0.0.1:<port>`，優先用 `47000 + COM 編號`，被占用就由系統配埠；公布後不再改變。Tera Term 可執行 `ttermpro.exe 127.0.0.1:<port> /nossh /T=1`。daemon 重建時現有連線會關閉，用同一個 URL 再連即可；未連上期間的按鍵不保留也不補送。終端或 daemon 任一邊先結束時，另一邊還在路上的內容照送，最多五秒。停止分享時不必先關終端：已經到達的輸出送完就關閉；終端不收或板子一直輸出時，兩秒後不再轉送，再等終端半秒就結束。
+**本機 console。** 分享期間固定為 `telnet://127.0.0.1:<port>`，優先用 `47000 + COM 編號`，被占用就由系統配埠；公布後不再改變。Tera Term 可執行 `ttermpro.exe 127.0.0.1:<port> /nossh /T=1`。daemon 重建時現有連線會關閉，用同一個 URL 再連即可；未連上期間的按鍵不保留也不補送。終端或 daemon 任一邊先結束時，另一邊還在路上的內容照送，最多五秒。停止分享時不必先關終端：停止一開始就不再把按鍵送到板子，已經到達的輸出送完就關閉；終端不收或板子一直輸出時，兩秒後不再轉送，再等終端半秒就結束。
 
 **停止。** Ctrl+C、`serialwrap share stop`、八小時到期都走同一個順序：先撤銷邀請、續連權與現有連線，再停隧道、本機 console 與 daemon，最後才詢問 RX 紀錄。supervisor 被強制結束時，閘道隨行程消失，其餘子程序由 Job Object 結束；留下的 RX 紀錄用 `serialwrap share stop` 處置。不能確認子程序已結束時回 `SHARE_CLEANUP_PENDING`，不宣稱 COM 已釋放。
 
@@ -77,13 +77,25 @@ supervisor 與隔離 daemon 用同一套檢查。daemon 拒絕啟動時只在 st
 |---|---|---|
 | `rule` | 命中 `exclude_coms`、`exclude_usb`，或是虛擬 console 使用的埠 | 改選其他 COM，或檢查 `config.yaml` 的 `windows` 區段 |
 | `bluetooth` | 藍牙埠 | 改選其他 COM |
-| `registry` | 讀不到登錄中的裝置資料，無法排除它是藍牙埠或核對是哪一塊板 | 稍後再試；持續發生時確認目前帳戶讀得到裝置登錄 |
-| `identity` | 設定了 `exclude_usb`，但這個 COM 沒有 USB 身分可以比對 | 改選其他 COM，或調整該規則 |
+| `registry` | 讀不到登錄中的裝置資料，無法排除它是藍牙埠、比對 `exclude_usb` 或核對是哪一塊板 | 稍後再試；持續發生時確認目前帳戶讀得到裝置登錄 |
+| `identity` | 設定了 `exclude_usb`，登錄讀得到，但這個 COM 沒有 USB 身分可以比對 | 改選其他 COM，或調整該規則 |
 | `changed` | 裝置已拔除、不是選定的那一塊，或無法核對 | 確認接線後重新分享 |
 | `settings` | 排除設定無法完整驗證 | 檢查 `config.yaml` 的 `windows` 區段 |
 | `profile` | 私有的 profile 不符合分享限制 | 回報問題；正常使用不會發生 |
 
-藍牙埠的名稱只在登錄 `Enum\BTHENUM` 的「裝置＼實例＼Device Parameters」，所以只讀到這一層；實例下的 `Properties` 只有系統帳戶可讀，不需要也不去讀。這幾層有任何一處讀不到就拒絕所有 COM，因為無法證明選定的不是藍牙埠；沒有藍牙的電腦整個機碼不存在，視為沒有藍牙埠。測試：`a_bluetooth_adapter_with_system_only_properties_does_not_block_other_ports`、`excluded_target_fails_before_open_when_any_level_naming_bluetooth_ports_is_unreadable`、`a_computer_without_bluetooth_has_no_bluetooth_ports`、`the_reason_the_daemon_refused_the_port_reaches_the_user`、`a_refused_start_reports_one_fixed_reason_without_private_paths`。
+藍牙埠的名稱只在登錄 `Enum\BTHENUM` 的「裝置＼實例＼Device Parameters」，所以只讀到這一層；實例下的 `Properties` 只有系統帳戶可讀，不需要也不去讀。這幾層（藍牙裝置總表、裝置、實例、`Device Parameters`）各自核對，有任何一處讀不到就拒絕所有 COM，因為無法證明選定的不是藍牙埠；Windows 允許以完整路徑直接開啟下層，下層讀得到不代表上層讀得到。沒有藍牙的電腦整個機碼不存在，視為沒有藍牙埠。測試：`a_bluetooth_adapter_with_system_only_properties_does_not_block_other_ports`、`excluded_target_fails_before_open_when_any_level_naming_bluetooth_ports_is_unreadable`、`a_computer_without_bluetooth_has_no_bluetooth_ports`、`the_reason_the_daemon_refused_the_port_reaches_the_user`、`a_refused_start_reports_one_fixed_reason_without_private_paths`。
+
+**USB 登錄讀不到。** 讀得到但沒有 USB 身分，與根本讀不到，是兩回事。只有判斷需要身分時才會因此拒絕；一般 daemon 的掃描不受影響，讀不到仍視為身分未知。測試除另外註明外都在 `crates/sw-pal/tests/share_device.rs`。
+
+| 狀況 | 結果 | 測試 |
+|---|---|---|
+| 設了 `exclude_usb`，都讀得到，這個 COM 沒有 USB 身分 | 拒絕，`identity` | `an_unreadable_usb_registry_is_not_mistaken_for_a_port_without_identity` |
+| 設了 `exclude_usb`，在場裝置清單或 USB 登錄任一層讀不到，因此認不出這個 COM | 拒絕，`registry` | 同上 |
+| 認得出是哪一塊，但規則要比對的序號或位置缺了，而且有讀取失敗 | 拒絕，`registry`；不當成沒有命中 | 同上 |
+| 只有別的裝置讀不到，這個 COM 的身分與規則要比對的欄位都在 | 照規則判斷 | 同上 |
+| 沒有設 `exclude_usb` | 不需要身分，照常分享；認不出身分的埠只開一次 | 同上 |
+| 選定的是認得出的板，daemon 啟動時讀不到身分 | 拒絕，`registry`；不說成換了板子 | `an_unreadable_usb_registry_is_not_mistaken_for_another_board` |
+| 列出清單時有些 COM 因讀不到登錄而被拒 | 其餘可分享的照列；一個都不剩時才回報讀不到登錄 | `unreadable_usb_devices_are_reported_without_hiding_the_ports_that_can_be_proven`、`an_unreadable_registry_is_reported_as_such_instead_of_as_an_exclusion`（`crates/sw-share/tests/host_parts.rs`） |
 
 ### 占用者情況表
 
@@ -115,10 +127,10 @@ supervisor 與隔離 daemon 用同一套檢查。daemon 拒絕啟動時只在 st
 
 `crates/sw-share/tests/host.rs` 以假 daemon、假隧道、假時鐘固定狀態機順序；`host_process.rs` 以真的 `serialwrap-share` 行程配假 daemon 與假隧道，檢查停止、被殺、秘密外流與殘留行程。兩者都不連公網、不啟動 cloudflared。以下四項須在原生 Windows 執行，尚無證據：
 
-- `host_parts.exe` 與 `sw_pal-<hash>.exe share_host::`（建置與執行方式見〈W7 驗收對照〉）：本機 console 在終端還連著時停止、任一邊先結束時最後的輸出都到齊。Windows 的 `shutdown` 不會喚醒另一個執行緒中正在等待的讀取，Linux 會，所以「不會卡住」只有在原生 Windows 通過才算證明。使用 loopback，不開 COM。
+- `host_parts.exe` 與 `sw_pal-<hash>.exe share_host::`（建置與執行方式見〈W7 驗收對照〉）：本機 console 在終端還連著時停止、停止後輸入的按鍵不會送到板子、任一邊先結束時最後的輸出都到齊。Windows 的 `shutdown` 不會喚醒另一個執行緒中正在等待的讀取，Linux 會，所以「不會卡住」只有在原生 Windows 通過才算證明。使用 loopback，不開 COM。
 - `sw_pal-<hash>.exe --ignored --test-threads=1 cap_interactive_desktop__`：Ctrl+C／Ctrl+Break 只由 supervisor 處理，子程序不受影響。
 - `host_process.exe --ignored --test-threads=1 --nocapture cap_interactive_desktop__`：經由 `serialwrap.exe` 啟動，核對結束碼原樣轉回，而且主 CLI 被強制結束時整場分享一併結束。使用假 daemon 與假隧道，不開 COM；需設 `SW_TEST_SHARE_HOST_DIR` 與 `SW_TEST_SERIALWRAP`。
-- `host_process.exe --ignored --test-threads=1 --nocapture cap_windows_com__`：在 com0com 上執行，共四支。三支接真的 `serialwrapd`：一支核對只開所選 COM、停止後可重新開啟；一支由 `serialwrap.exe share` 起，經受邀端命令、本機 console 同步與 `share stop`，到 COM20 可重新獨占為止；一支 `cap_windows_com__busy_port_without_usb_identity_names_its_holder_and_needs_a_new_share` 由子行程先開啟 COM20，核對顯示的名稱與 pid 就是它、分享隨即結束，放開後重新分享可用。第四支 `cap_windows_com__busy_port_names_its_holder_and_is_taken_over_after_release` 同樣先占用 COM20，核對放開後自動接手；com0com 沒有 USB 身分，正式 daemon 不會等候接手，所以這一支改用 `share_e2e_daemon.exe`，並以測試檔提供裝置身分。環境變數見〈W7 驗收對照〉的原生執行方式。
+- `host_process.exe --ignored --test-threads=1 --nocapture cap_windows_com__`：在 com0com 上執行，共四支。三支接真的 `serialwrapd`：一支核對只開所選 COM、停止後可重新開啟；一支由 `serialwrap.exe share` 起，經受邀端命令、本機 console 同步與 `share stop`，到 COM20 可重新獨占為止；一支 `cap_windows_com__busy_port_without_usb_identity_names_its_holder_and_needs_a_new_share` 由子行程先開啟 COM20，核對顯示的名稱與 pid 就是它、分享隨即結束，放開後重新分享可用（以服務身分執行時應改為顯示持有者未知，測試依 `whoami /groups` 判斷）。第四支 `cap_windows_com__busy_port_names_its_holder_and_is_taken_over_after_release` 同樣先占用 COM20，核對放開後自動接手；com0com 沒有 USB 身分，正式 daemon 不會等候接手，所以這一支改用 `share_e2e_daemon.exe`，並以測試檔提供裝置身分。環境變數見〈W7 驗收對照〉的原生執行方式。
 
 真公網、真 cloudflared、實體 UART 與 Tera Term 同步觀看見〈W7 驗收對照〉，維持 **BLOCKED-OWNER**。
 
@@ -448,10 +460,12 @@ $ serialwrap --bench share-7k2m9h cmd status --cmd-id <上一步的命令ID>
 | 核對過 A，開埠途中變 B | 關閉 handle 並撤銷 | `replacement_while_opening_returns_no_handle` |
 | 兩邊都沒看過就先開埠 → 之後出現 B | 撤銷 | `replacement_after_an_open_without_any_sighting_is_never_opened` |
 
-**選定之後、開埠之前。** 使用者選定的是哪一塊，由 supervisor 在列出或核對 COM 之前讀取；看著清單考慮時換板，之後的核對就不會通過（`a_board_swapped_while_choosing_from_the_list_is_never_shared`）。之後每次啟動 daemon 都把剛核准的 USB instance 寫進私有根的 `chosen-device`（認不出身分的埠寫空內容）。daemon 建立守衛時就以它為身分，不再由自己第一次看到的板決定；當下不在場或不相同就回 `SHARE_DEVICE_EXCLUDED` 並結束，此時還沒有任何開埠嘗試。supervisor 另外在啟動 daemon 之前與接上 COM 之後各核對一次。
+**選定之後、開埠之前。** 使用者選定的是哪一塊，就是列出或核對這個 COM 的那一次檢查所看到的那一塊：清單的每一列都帶著當時的身分，選定時整列沿用，不另外讀取。看著清單考慮時換板，之後的核對就不會通過。之後每次啟動 daemon 都把剛核准的 USB instance 寫進私有根的 `chosen-device`（認不出身分的埠寫空內容）。daemon 建立守衛時就以它為身分，不再由自己第一次看到的板決定；當下不在場或不相同就回 `SHARE_DEVICE_EXCLUDED` 並結束，此時還沒有任何開埠嘗試。supervisor 另外在啟動 daemon 之前與接上 COM 之後各核對一次。
 
 | 選定時 → 守衛建立時 | 結果 | 測試 |
 |---|---|---|
+| 列出或核對的前一刻才插上 A，之後一直是 A | 分享 | `a_board_plugged_in_just_before_the_port_is_checked_is_shared`、`a_board_that_appears_with_the_list_can_be_chosen_from_it` |
+| 清單列出 A，選定之前換成 B 或拔除 | 拒絕，零開埠 | `a_board_swapped_while_choosing_from_the_list_is_never_shared` |
 | A → A | 分享；daemon 重建後仍是 A 也照常接上 | `only_the_chosen_board_may_start_the_share`、`the_chosen_board_is_shared_and_rebuilt_normally` |
 | A → 沒有這個 COM（之後插上 B 也一樣） | 拒絕，零開埠 | 同上第一支、`a_board_swapped_between_the_choice_and_the_daemon_start_is_never_opened` |
 | A → B，或 A → 認不出身分 | 拒絕，零開埠 | 同上 |

@@ -68,6 +68,12 @@ impl Site {
     pub fn board(&self, serial: &str) {
         fs::write(self.at("ports.json"), json!({"COM5":serial,"COM8":"OTHER-B02"}).to_string()).unwrap();
     }
+    /// 還沒有 COM5；下一次列舉序列埠的前一刻才插上。
+    pub fn board_arrives_with_the_next_port_list(&self, serial: &str) {
+        self.board(serial);
+        fs::rename(self.at("ports.json"), self.at("ports.next.json")).unwrap();
+        fs::write(self.at("ports.json"), json!({"COM8":"OTHER-B02"}).to_string()).unwrap();
+    }
     pub fn command(&self, args: &[&str]) -> Command {
         self.command_of(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")), args)
     }

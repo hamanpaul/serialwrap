@@ -76,13 +76,13 @@ mod fake_cases {
     const BT_SERIAL: &str = r"{00001101-0000-1000-8000-00805f9b34fb}_LOCALMFG&0002";
     const BT_NODE: &str = r"7&2f6c1b0a&0&A1B2C3D4E5F6_C00000000";
     /// 有藍牙裝置的電腦：COM7、COM9 是藍牙埠，另有一副沒有序列埠的耳機。埠名只在「裝置＼實例＼Device Parameters」；
-    /// 實例下的 `Properties` 只有 SYSTEM 可讀。`denied` 是另外讀不到的機碼，其下全部一併被拒。
-    struct Bluetooth { denied: Option<String> }
+    /// 實例下的 `Properties` 只有 SYSTEM 可讀。`denied` 是另外讀不到的機碼；登錄允許以完整路徑直接開啟子機碼，
+    /// 所以上層讀不到時下層可能照樣讀得到，`below` 決定其下是否一併被拒。
+    struct Bluetooth { denied: Option<String>, below: bool }
     impl Bluetooth {
-        fn with(denied: Option<&str>) -> Arc<Self> { Arc::new(Self { denied: denied.map(str::to_string) }) }
         fn open<'a>(&self, key: &'a str) -> PalResult<Option<Vec<&'a str>>> {
             let below = |top: &str| key == top || key.strip_prefix(top).is_some_and(|rest| rest.starts_with('\\'));
-            if key.contains(r"\Properties") || self.denied.as_deref().is_some_and(below) {
+            if key.contains(r"\Properties") || self.denied.as_deref().is_some_and(|top| if self.below { below(top) } else { key == top }) {
                 return Err(PalError::plain(PalErrorKind::PermissionDenied, "存取被拒"));
             }
             Ok(below(BTHENUM).then(|| key[BTHENUM.len()..].split('\\').skip(1).collect()))
@@ -112,15 +112,15 @@ mod fake_cases {
             })
         }
     }
-    fn select(com: &str, denied: Option<&str>) -> PalResult<Arc<ShareDevice>> {
-        ShareDevice::new(com, Bluetooth::with(denied), vec![], vec![])
+    fn select(com: &str, denied: Option<&str>, below: bool) -> PalResult<Arc<ShareDevice>> {
+        ShareDevice::new(com, Arc::new(Bluetooth { denied: denied.map(str::to_string), below }), vec![], vec![])
     }
     /// 每台有藍牙裝置的 Windows 都有只有 SYSTEM 可讀的 `Properties`；它不含埠名，不得因此擋下其他 COM。
     #[test]
     fn a_bluetooth_adapter_with_system_only_properties_does_not_block_other_ports() {
-        assert!(select("COM5", None).is_ok(), "不是藍牙埠");
+        assert!(select("COM5", None, false).is_ok(), "不是藍牙埠");
         for com in ["COM7", "COM9"] {
-            assert!(select(com, None).is_err(), "{com} 是藍牙埠，每個實例都要看到");
+            assert!(select(com, None, false).is_err(), "{com} 是藍牙埠，每個實例都要看到");
         }
     }
     /// 可能列出藍牙埠的每一層都必須讀得到，否則無法證明所選 COM 不是藍牙埠。
@@ -129,8 +129,12 @@ mod fake_cases {
         let device = format!(r"{BTHENUM}\{BT_SERIAL}");
         let instance = format!(r"{device}\{BT_NODE}1");
         for denied in [BTHENUM.to_string(), device, instance.clone(), format!(r"{instance}\Device Parameters")] {
-            for com in ["COM5", "COM7", "COM9"] {
-                assert!(select(com, Some(&denied)).is_err(), "{denied} 讀不到時不得開啟 {com}");
+            for below in [true, false] {
+                for com in ["COM5", "COM7", "COM9"] {
+                    let refused = select(com, Some(&denied), below).err().map(|e| e.py_message).unwrap_or_default();
+                    assert!(refused.starts_with("SHARE_DEVICE_EXCLUDED"), "{denied} 讀不到（下層一併被拒：{below}）時不得開啟 {com}");
+                    assert!(com != "COM5" || refused.ends_with(": registry"), "{denied}：{refused}");
+                }
             }
         }
     }
@@ -266,6 +270,86 @@ mod fake_cases {
         assert!(ShareDevice::new("COM5", reg, vec![], vec![UsbExclusion {
             vid_pid: Some("10c4:ea60".into()), ..Default::default()
         }]).is_err());
+    }
+    const USB: &str = r"HKLM\SYSTEM\CurrentControlSet\Enum\USB";
+    const FTDIBUS: &str = r"HKLM\SYSTEM\CurrentControlSet\Enum\FTDIBUS";
+    const PNP: &str = "PnP 清單";
+    /// COM5 是 CP210x，COM6 是 FTDI（序號要由 USB 父節點核對），COM7 沒有 USB 身分，另有一台與序列埠無關的 USB 印表機。
+    /// `denied` 是讀不到的機碼，只影響那一層；[`PNP`] 表示列舉不了在場裝置。
+    struct UsbPorts { denied: String }
+    impl UsbPorts {
+        fn read<T>(&self, key: &str, found: T) -> PalResult<T> {
+            if key == self.denied { Err(PalError::plain(PalErrorKind::PermissionDenied, "存取被拒")) } else { Ok(found) }
+        }
+    }
+    impl RegistryView for UsbPorts {
+        fn enum_values(&self, key: &str) -> PalResult<Vec<(String, String)>> {
+            let rows = [(r"\Device\VCP0", "COM5"), (r"\Device\VCP1", "COM6"), (r"\Device\com0com10", "COM7")];
+            self.read(key, if key == SERIALCOMM_KEY { rows.map(|(k, v)| (k.into(), v.into())).to_vec() } else { vec![] })
+        }
+        fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
+            let below = |bus: &str| key.strip_prefix(bus).map(|rest| rest.trim_start_matches('\\').to_string());
+            let names: &[&str] = match (below(USB).as_deref(), below(FTDIBUS).as_deref()) {
+                (Some(""), _) => &["VID_10C4&PID_EA60", "VID_0403&PID_6001", "VID_04A9&PID_1909"],
+                (Some("VID_10C4&PID_EA60"), _) => &["BOARD-A17"],
+                (Some("VID_0403&PID_6001"), _) => &["FT9XYZ"],
+                (Some("VID_04A9&PID_1909"), _) => &["PRINTER"],
+                (_, Some("")) => &["VID_0403+PID_6001+FT9XYZA"],
+                (_, Some("VID_0403+PID_6001+FT9XYZA")) => &["0000"],
+                _ => &[],
+            };
+            self.read(key, names.iter().map(|n| n.to_string()).collect())
+        }
+        fn query_string(&self, key: &str, name: &str) -> PalResult<Option<String>> {
+            let port = |board: &str, com: &str| (name == "PortName" && key.contains(board)).then(|| com.to_string());
+            let place = (name == "LocationInformation" && key.ends_with("BOARD-A17")).then(|| "Port_#0002.Hub_#0001".to_string());
+            self.read(key, port("BOARD-A17", "COM5").or(port("FTDIBUS", "COM6")).or(place))
+        }
+        fn present_instances(&self) -> PalResult<Vec<String>> {
+            self.read(PNP, [r"USB\VID_10C4&PID_EA60\BOARD-A17", r"USB\VID_0403&PID_6001\FT9XYZ", r"USB\VID_04A9&PID_1909\PRINTER",
+                r"FTDIBUS\VID_0403+PID_6001+FT9XYZA\0000"].map(String::from).to_vec())
+        }
+    }
+    /// 情況表〈USB 身分〉：讀得到但沒有身分，與根本讀不到，是兩種不同的拒絕。
+    #[test]
+    fn an_unreadable_usb_registry_is_not_mistaken_for_a_port_without_identity() {
+        use sw_pal::device_source::windows_usb::UsbExclusion;
+        let other = UsbExclusion { vid_pid: Some("ffff:0001".into()), ..Default::default() };
+        let by_serial = UsbExclusion { serial: Some("ft9xyz".into()), ..Default::default() };
+        let by_place = UsbExclusion { location: Some("port_#0002.hub_#0001".into()), ..Default::default() };
+        let board = format!(r"{USB}\VID_10C4&PID_EA60");
+        let printer = format!(r"{USB}\VID_04A9&PID_1909\PRINTER\Device Parameters");
+        let mut wrong = Vec::new();
+        for (com, rule, denied, wanted) in [
+            // 都讀得到。
+            ("COM5", Some(&other), String::new(), ""), ("COM7", Some(&other), String::new(), "identity"),
+            ("COM6", Some(&by_serial), String::new(), "rule"), ("COM5", Some(&by_place), String::new(), "rule"),
+            // 所選 COM 的身分讀不到：每一層都要分辨得出來。
+            ("COM5", Some(&other), PNP.into(), "registry"), ("COM5", Some(&other), USB.into(), "registry"),
+            ("COM5", Some(&other), board.clone(), "registry"), ("COM6", Some(&other), FTDIBUS.into(), "registry"),
+            ("COM5", Some(&other), format!(r"{board}\BOARD-A17\Device Parameters"), "registry"),
+            // 認得出是哪一塊，但規則要比對的欄位讀不到：不能當成沒有命中。
+            ("COM6", Some(&by_serial), USB.into(), "registry"), ("COM5", Some(&by_place), format!(r"{board}\BOARD-A17"), "registry"),
+            // 與判斷無關的裝置讀不到，不影響認得出身分的埠；認不出的埠則無法證明那不是它。
+            ("COM5", Some(&other), printer.clone(), ""), ("COM7", Some(&other), printer, "registry"),
+            // 沒有規則就不需要身分。
+            ("COM5", None, PNP.into(), ""), ("COM7", None, USB.into(), ""),
+        ] {
+            let said = ShareDevice::new(com, Arc::new(UsbPorts { denied: denied.clone() }), vec![], rule.cloned().into_iter().collect())
+                .err().map(|e| e.py_message.trim_start_matches("SHARE_DEVICE_EXCLUDED: ").to_string()).unwrap_or_default();
+            if said != wanted { wrong.push(format!("{com} 讀不到 {denied:?}：應為 {wanted:?}，實際 {said:?}")); }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+    /// 選定的是 A，daemon 啟動時讀不到 USB 登錄：說的是讀不到，不是換了板子。
+    #[test]
+    fn an_unreadable_usb_registry_is_not_mistaken_for_another_board() {
+        let chosen = |denied: &str, instance: &str| ShareDevice::expecting("COM5", Arc::new(UsbPorts { denied: denied.into() }), vec![], vec![],
+            Some(instance.into())).err().map(|e| e.py_message).unwrap_or_default();
+        const A: &str = r"USB\VID_10C4&PID_EA60\BOARD-A17";
+        assert_eq!(chosen("", A), "", "對照：就是選定的那一塊");
+        assert_eq!(chosen("", r"USB\VID_10C4&PID_EA60\BOARD-B22"), "SHARE_DEVICE_EXCLUDED: changed");
+        for denied in [PNP, USB] { assert_eq!(chosen(denied, A), "SHARE_DEVICE_EXCLUDED: registry", "{denied}"); }
     }
     /// 換板情況表：登錄快照以字串表示（空字串＝沒有這個 COM，`?`＝有 COM 但認不出身分，其餘為板名）。
     fn snapshot(board: &str) -> Arc<dyn RegistryView + Sync> {

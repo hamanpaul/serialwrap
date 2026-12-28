@@ -22,6 +22,8 @@ struct Ports {
     broken: bool,
     /// 序列埠清單讀得到，但藍牙裝置的登錄資料讀不到。
     hidden: bool,
+    /// 列舉不了的 USB 機碼（結尾相符）。
+    unread: Option<&'static str>,
 }
 const ENUM: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Enum";
 impl RegistryView for Ports {
@@ -36,6 +38,9 @@ impl RegistryView for Ports {
     fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
         if self.hidden && key.contains("BTHENUM") {
             return Err(PalError::plain(PalErrorKind::PermissionDenied, r"拒絕存取 C:\Users\someone"));
+        }
+        if self.unread.is_some_and(|end| key.ends_with(end)) {
+            return Err(PalError::plain(PalErrorKind::PermissionDenied, "拒絕存取"));
         }
         Ok(if key == format!("{ENUM}\\USB") {
             vec!["VID_10C4&PID_EA60".into(), "VID_0403&PID_6001".into()]
@@ -116,6 +121,24 @@ fn an_unreadable_registry_is_reported_as_such_instead_of_as_an_exclusion() {
     }
     let absent = target::check("COM9", &hidden, &rules).unwrap_err();
     assert_eq!(absent.code, "DEVICE_NOT_FOUND", "埠不存在仍以不存在回報：{}", absent.message);
+}
+/// 設了 `exclude_usb` 時，身分讀不到與沒有身分要分開說；只有一個裝置讀不到時，認得出身分的 COM 照樣列得出來。
+#[test]
+fn unreadable_usb_devices_are_reported_without_hiding_the_ports_that_can_be_proven() {
+    let rules = target::exclusions(Some("windows:\n  exclude_usb: [{vid_pid: 'ffff:0001'}]\n")).unwrap();
+    let ports = |unread| -> Arc<dyn RegistryView + Sync> { Arc::new(Ports { unread: Some(unread), ..Ports::default() }) };
+    let one = ports("VID_0403&PID_6001");
+    assert_eq!(target::candidates(&one, &rules).unwrap(), ["COM5"]);
+    assert_eq!(target::check("COM5", &one, &rules).unwrap(), "COM5");
+    let all = ports("Enum\\USB");
+    let mut refused = vec![target::candidates(&all, &rules).unwrap_err()];
+    for (com, registry) in [("COM8", &one), ("COM22", &one), ("COM5", &all)] {
+        refused.push(target::check(com, registry, &rules).unwrap_err());
+    }
+    for refused in refused {
+        assert_eq!(refused.code, "SHARE_DEVICE_EXCLUDED");
+        assert!(refused.message.contains("登錄") && !refused.message.contains("沒有 USB 身分"), "{}", refused.message);
+    }
 }
 #[test]
 fn excluded_target_fails_before_open_when_rules_are_unreadable() {
@@ -381,6 +404,50 @@ fn stopping_first_delivers_the_output_that_has_already_arrived() {
     same_output(&seen, sent);
     assert!(stopping.join().unwrap() < Duration::from_secs(10));
     drop(release);
+}
+/// 停止一開始就不再把按鍵送到板子：這時按下 Enter 不得提交命令；已經到達的輸出照樣送完。
+#[test]
+fn keys_typed_after_stopping_never_reach_the_board_while_its_output_still_arrives() {
+    let (full, filled) = mpsc::channel();
+    let (keys, typed) = mpsc::channel();
+    let relay = relay_to(move |mut board| {
+        // 停止之前輸入的有送到。
+        let mut before = [0; 3];
+        board.read_exact(&mut before).unwrap();
+        board.set_nonblocking(true).unwrap();
+        let (mut sent, mut idle) = (0, Instant::now());
+        while idle.elapsed() < Duration::from_millis(500) {
+            match board.write(&output(sent, 4096)) {
+                Ok(n) => (sent, idle) = (sent + n, Instant::now()),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        full.send(sent).unwrap();
+        board.set_nonblocking(false).unwrap();
+        let mut seen = before.to_vec();
+        let _ = board.read_to_end(&mut seen);
+        keys.send(seen).unwrap();
+    });
+    let address = relay.address();
+    let mut console = connect(address);
+    console.write_all(b"ls\r").unwrap();
+    let sent = filled.recv_timeout(Duration::from_secs(30)).unwrap();
+    let stopping = std::thread::spawn(move || stopped(relay));
+    // 入口關閉之後，停止必定已經開始；輸出還塞著，所以這條連線仍在收尾。
+    std::thread::sleep(Duration::from_millis(100));
+    let end = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(address).is_ok() {
+        assert!(Instant::now() < end, "停止後入口沒有關閉");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!stopping.is_finished(), "前提：停止還在等輸出送完");
+    console.write_all(b"AFTER_STOP\r").unwrap();
+    let mut seen = Vec::new();
+    console.read_to_end(&mut seen).unwrap();
+    same_output(&seen, sent);
+    let typed = typed.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(String::from_utf8_lossy(&typed), "ls\r", "停止後輸入的按鍵不得送到板子");
+    assert!(stopping.join().unwrap() < Duration::from_secs(10));
 }
 /// 板子持續輸出時，不論終端還在讀或已經不讀，停止都有上限。
 #[test]

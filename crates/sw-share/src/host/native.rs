@@ -176,6 +176,7 @@ fn user_config(platform: &sw_pal::ClientPlatform) -> Result<PathBuf, Failure> {
 }
 #[cfg(feature = "test-fakes")]
 /// 每次查詢都重讀 `{"COM5":"BOARD-A17"}`，測試可在執行中換板或拔除；序號為空字串時沒有 USB 身分。
+/// 同目錄有 `ports.next.json` 時，在列舉序列埠的前一刻換上它的內容，只換一次。
 struct TestPorts(PathBuf);
 #[cfg(feature = "test-fakes")]
 impl TestPorts {
@@ -187,8 +188,11 @@ impl TestPorts {
 #[cfg(feature = "test-fakes")]
 impl RegistryView for TestPorts {
     fn enum_values(&self, key: &str) -> sw_pal::PalResult<Vec<(String, String)>> {
-        let rows = self.rows().into_iter().map(|(com, _)| (format!("\\Device\\{com}"), com));
-        Ok(if key == SERIALCOMM_KEY { rows.collect() } else { Vec::new() })
+        if key != SERIALCOMM_KEY {
+            return Ok(Vec::new());
+        }
+        let _ = fs::rename(self.0.with_file_name("ports.next.json"), &self.0);
+        Ok(self.rows().into_iter().map(|(com, _)| (format!("\\Device\\{com}"), com)).collect())
     }
     fn enum_subkeys(&self, key: &str) -> sw_pal::PalResult<Vec<String>> {
         Ok(match key.rsplit_once('\\') {
