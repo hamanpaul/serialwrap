@@ -3575,9 +3575,6 @@
         "console_url",
         "expires_at"
       ],
-      "running_optional": [
-        "log_pending"
-      ],
       "idle": [
         "ok",
         "active",
@@ -3597,8 +3594,7 @@
         "stopping"
       ],
       "choosing": "還在等使用者從清單選擇 COM；com 為 null，stop 會立即取消它",
-      "unanswered": "分享仍持有鎖但沒有回答時只回 ok、active、com、phase=starting",
-      "order": "固定位置與舊位置都看完才回答，仍在執行的優先；另一處還有 RX 紀錄待處置時附 log_pending=true，位置與 COM 寫在 stderr"
+      "unanswered": "有人持有鎖但沒有分享回答時：能證明那一場已經結束（隔離 daemon 啟動過、控制通道沒有人）就回 log_pending=true 與 com，stderr 說明另一個命令正在處置；證明不了就回 SHARE_CLEANUP_PENDING，說明有另一個命令正在處理"
     },
     "stop": {
       "required": [
@@ -3609,7 +3605,7 @@
         "log",
         "skipped_records"
       ],
-      "target": "只處置命令開始時就讀到記錄的那一場，兩處都有時先處置仍在執行的。還讀不到記錄（正在啟動或剛換場），或等待期間換成另一場而且仍在執行時，不停止也不處置，回 SHARE_CLEANUP_PENDING"
+      "target": "只處置命令開始時就讀到記錄的那一場。還讀不到記錄（正在啟動或剛換場），或等待期間換成另一場而且仍有人持有鎖時，不停止也不處置，回 SHARE_CLEANUP_PENDING"
     },
     "exit_codes": {
       "0": "公布後停止或到期；stop／status 成功",
@@ -3619,8 +3615,7 @@
     },
     "streams": "stdout 只有一份成功或失敗內容；進度與公布後的錯誤走 stderr",
     "state": "<系統記錄的使用者設定檔目錄>\\AppData\\Local\\serialwrap-share-<使用者 SID>，限目前使用者；不使用環境變數，每個視窗都相同。journal 只含世代、COM 與匯出位置，不含秘密",
-    "old_state": "%TEMP%\\serialwrap-share-<使用者 SID>；只用來找出、停止並清理舊版留下的分享，還有分享時不能再開一場",
-    "no_share": "只有確定兩處都沒有分享時，stop 與 status 才回沒有；任一處無法確認時回 SHARE_CLEANUP_PENDING",
+    "no_share": "只有確定沒有分享時，stop 與 status 才回沒有；無法確認時回 SHARE_CLEANUP_PENDING",
     "errors": [
       "SHARE_CLEANUP_PENDING",
       "SHARE_DAEMON_DOWN",

@@ -43,17 +43,17 @@ def test_host_contract_is_a_private_rust_surface():
 
 
 def test_work_directory_is_described_as_the_fixed_place():
-    """工作目錄不得再寫成隨視窗改變的 TEMP；TEMP 只剩舊版殘留。"""
+    """工作目錄只有固定的一處，不得寫成隨視窗改變的 TEMP。"""
     host = json.loads(_read("contracts/cli_schema.json"))["x-rust-share-host"]
     assert "TEMP" not in host["state"] and "AppData\\Local\\serialwrap-share-" in host["state"]
-    assert "舊版" in host["old_state"] and "SHARE_CLEANUP_PENDING" in host["no_share"]
+    assert "old_state" not in host and "SHARE_CLEANUP_PENDING" in host["no_share"]
     assert host["status"]["phase"][0] == "choosing"
-    assert host["status"]["running_optional"] == ["log_pending"] and "仍在執行的優先" in host["status"]["order"]
+    # 有人持有鎖而沒有分享回答時，不得說成正在啟動。
+    assert "log_pending=true" in host["status"]["unanswered"] and "SHARE_CLEANUP_PENDING" in host["status"]["unanswered"]
+    assert "phase=starting" not in host["status"]["unanswered"]
     assert "TEMP" not in _read("docs/share.md")
-    # 第 1～10 節是核可當時的設計全文，不隨實作改寫。
-    guide = _read("docs/share-uart.md").split("\n## 1. 結論與範圍切分", 1)[0]
-    assert all("舊版" in line for line in guide.splitlines() if "%TEMP%" in line)
-    assert "AppData\\Local\\serialwrap-share-" in guide
+    guide = _read("docs/share-uart.md")
+    assert "%TEMP%" not in guide and "AppData\\Local\\serialwrap-share-" in guide
 
 
 def test_python_help_does_not_gain_share():

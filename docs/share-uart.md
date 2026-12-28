@@ -69,20 +69,22 @@ PS> serialwrap share stop --discard-log
 
 **工作目錄。** `<使用者設定檔目錄>\AppData\Local\serialwrap-share-<使用者 SID>`，只允許目前使用者存取；其中的記錄檔不含連線碼或任何秘密。設定檔目錄由系統依 SID 提供，不使用環境變數，所以同一個使用者的每個視窗（含提權的）都看到同一場分享；改用另一個帳號提權時是另一個使用者，看不到。
 
-| 狀況 | `share stop`／`share status` | 測試（`crates/sw-share/tests/host_process.rs`） |
-|---|---|---|
-| 兩處都確定沒有分享 | 回報沒有，成功 | `enter_at_the_port_list_cancels_and_leaves_no_record` |
-| 舊版位置（`%TEMP%\serialwrap-share-<使用者 SID>`）還有分享 | 看得到也停得掉；處置完之前不能再開一場 | `a_share_in_the_old_place_is_reported_refuses_another_one_and_can_be_stopped` |
-| 兩處各有一場 | 一個命令處置一場，另一場還在時不回成功 | `shares_in_both_places_are_settled_one_command_at_a_time` |
-| 一處待處置、另一處仍在執行 | 狀態回報仍在執行的那一場並附 `log_pending: true`，待處置的位置與 COM 寫在 stderr；停止也先停它 | `a_running_share_comes_before_a_leftover_in_the_other_place` |
-| 一處的記錄讀不懂、另一處仍在執行 | 狀態照常回報仍在執行的那一場；停止處置它之後回 `SHARE_CLEANUP_PENDING`，說明紀錄存放位置與讀不懂的是哪個檔案 | `an_unreadable_record_in_one_place_does_not_hide_the_share_in_the_other` |
-| 兩個位置是同一個目錄的不同名稱 | 當成一處 | `two_names_of_the_same_place_are_one_place` |
-| 任一處無法確認（權限不足、被別的檔案占住） | `SHARE_CLEANUP_PENDING` 並指出是哪一處 | `a_place_that_cannot_be_checked_is_never_reported_as_no_share` |
-| 有分享在執行，但還沒寫下記錄或剛換場，認不出是哪一場 | 最多等兩秒；不停止也不處置，回 `SHARE_CLEANUP_PENDING`，再執行一次即可 | `src/host/native.rs` 的 `a_stop_during_start_up_never_*`、`a_stop_that_first_read_a_broken_record_never_adopts_a_later_one` |
-| 等待期間換成另一場，而且它仍在執行 | 不停止也不處置，回 `SHARE_CLEANUP_PENDING` | `stop_never_reports_success_while_another_share_is_running` |
-| 取得鎖時已是下一場分享（沒有在執行） | 保留下一場並說明 | `stop_that_gets_the_lock_late_never_touches_the_next_share` |
+同一時間只有一個命令能處理這個目錄：分享中的 supervisor 與處置紀錄的停止命令都持有同一把鎖，直到結束。`share stop` 只處置它一開始看到的那一場；`share status` 只說證明得了的事。測試除另外註明外都在 `crates/sw-share/tests/host_process.rs`。
 
-`%TEMP%` 每個視窗可能不同，只能找到「這個視窗的 `%TEMP%`」之下的舊版殘留。
+| 狀況 | `share status` | `share stop` | 測試 |
+|---|---|---|---|
+| 工作目錄不存在，或沒有記錄也沒有人持有鎖 | 沒有分享 | 成功，不動作 | `enter_at_the_port_list_cancels_and_leaves_no_record` |
+| 分享正在執行，包含還在選 COM | 由分享自己回答 | 要求它停止，等它放開鎖後處置紀錄 | `secret_never_in_argv_env_logs_state_or_diagnostics_and_stop_leaves_nothing`、`another_window_can_see_and_stop_a_share_that_is_still_choosing_a_port` |
+| 分享已結束，留下待處置的紀錄，沒有人持有鎖 | `active: false`、`log_pending: true` 與 COM | 依選項處置 | `killed_supervisor_leaves_no_process_and_log_can_be_settled_later` |
+| 分享已結束，另一個停止命令正停在 RX 去留的詢問 | 同上，並在 stderr 說明另一個命令正在處置 | 最多等 60 秒；那個命令放開後接手，否則回 `SHARE_CLEANUP_PENDING` | `a_stop_that_is_asking_about_the_log_is_not_a_share_starting` |
+| 有人持有鎖，但沒有記錄、還沒開過 COM，或分享的通道沒有回答 | 最多等數秒，仍不確定就回 `SHARE_CLEANUP_PENDING`，說明有另一個命令正在處理 | 有記錄時同上；沒有記錄時見「認不出是哪一場」 | `status_never_guesses_who_is_holding_the_share` |
+| 位置無法確認（權限不足、被別的檔案占住），或記錄讀不懂 | `SHARE_CLEANUP_PENDING`，指出是哪個位置或檔案 | 同左，不停止也不刪除 | `a_place_that_cannot_be_checked_is_never_reported_as_no_share`、`an_unreadable_record_is_never_reported_as_no_share` |
+| 認不出是哪一場：有人持有鎖，但還沒寫下記錄或剛換場 | 見上兩列 | 最多等兩秒；不停止也不處置，回 `SHARE_CLEANUP_PENDING`，再執行一次即可 | `src/host/native.rs` 的 `a_stop_during_start_up_never_*`、`a_stop_that_first_read_a_broken_record_never_adopts_a_later_one` |
+| 只有另一個查詢短暫持有鎖 | 等它放開後照實回答 | 同左 | `src/host/native.rs` 的 `a_stop_waits_out_a_brief_holder_before_deciding` |
+| 等待期間換成另一場，而且仍有人持有鎖 | 不適用 | 不停止也不處置，回 `SHARE_CLEANUP_PENDING` | `stop_never_reports_success_while_another_share_is_running` |
+| 取得鎖時已是下一場分享（沒有在執行） | 不適用 | 保留下一場並說明 | `stop_that_gets_the_lock_late_never_touches_the_next_share` |
+
+另一個命令持有鎖時，`serialwrap share` 不開啟任何 COM，回 `SHARE_CLEANUP_PENDING`。「分享已結束」的證據是：隔離 daemon 啟動過（留有 WAL），而控制通道已沒有人；控制通道先於 daemon 建立，分享結束前一直有人。
 
 ### 拒絕原因
 
@@ -427,7 +429,7 @@ $ serialwrap --bench share-7k2m9h cmd status --cmd-id <上一步的命令ID>
 2. **如何解釋「分享已結束」？** 建議 UI 顯示實際證據：經內層 TLS 收到 `ended` 才是 `SHARE_ENDED`；閘道活著且觀察到子 daemon 退出是 `SHARE_DAEMON_DOWN`；DNS、502、逾時或整台 Windows 斷電只足以判定 `SHARE_TUNNEL_UNREACHABLE`。已知的本地授權最晚期限到達可另顯示「授權已到期」。這可避免網路波動時錯誤刪除仍在使用的代號。
 3. **標準權限能否可靠指出持有者？** 建議第一天用真 Win11＋Tera Term 做限時驗證。以實體 COM 對應的裝置身分與 OS 可取得的 holder 證據相符才顯示程序名；單憑 `ttermpro.exe` 正在執行不能推定它開的是 COM5。既有 Rust backend 在 access denied 明確給空 PID、`Unsupported`。`crates/sw-pal/src/serial/windows.rs:143`。若拿不到可靠對應，0.5.3 保留自動等候，請 owner 明確接受 A5 部分延期。
 4. **第一行如何兼顧短與可信？** 建議 release 頁產生可複製的 PowerShell 一行，包含**固定版本 bootstrap URL 與實際 64 位 SHA-256**；先下載腳本文字為原始 bytes、核對固定摘要，再執行。腳本內釘住 Windows zip 與 cloudflared 的摘要。避免 `irm … | iex` 或從同一可變 URL 即時取腳本及「期望摘要」。0.5.3 資產尚無本次驗證過的摘要，故此稿不提供一條貌似可執行的假下載命令。現有 Windows zip 的命名與 Rust launcher 位置見 `scripts/rust/release_assets.py:298`、`scripts/rust/mkbundle_windows.py:287`、`:299`。建議接受「短到可貼一行」，不要求能手抄完整雜湊。
-5. **崩潰後如何還原？** 建議每個 Windows 使用者同時一場分享：固定的私有 `%TEMP%\serialwrap-share-<SID>\` 容納 lock、隨機世代子目錄、bundle 與不含秘密的 journal。先寫 journal 再建資源；以 kill-on-close Job Object 持有 daemon、provider 與 helper，子程序先暫停建立、加入 job 再執行。常態 stop 經當前使用者 ACL 的控制 pipe；離線補清比對 owner、世代、程序建立時間及映像路徑，禁止跟隨 reparse point。免安裝 bundle 的 EXE 在 Windows 執行中可能不能刪；由啟動它的外層 PowerShell 等 EXE 離開再刪根，遇鎖保留 journal。匯出檔驗證成功才刪來源，`cleanup_pending` 不算還原成功。
+5. **崩潰後如何還原？** 建議每個 Windows 使用者同時一場分享：固定的私有 `<使用者設定檔目錄>\AppData\Local\serialwrap-share-<SID>\` 容納 lock、隨機世代子目錄、bundle 與不含秘密的 journal。先寫 journal 再建資源；以 kill-on-close Job Object 持有 daemon、provider 與 helper，子程序先暫停建立、加入 job 再執行。常態 stop 經當前使用者 ACL 的控制 pipe；離線補清比對 owner、世代、程序建立時間及映像路徑，禁止跟隨 reparse point。免安裝 bundle 的 EXE 在 Windows 執行中可能不能刪；由啟動它的外層 PowerShell 等 EXE 離開再刪根，遇鎖保留 journal。匯出檔驗證成功才刪來源，`cleanup_pending` 不算還原成功。
 6. **如何防止開到既有 daemon？** 分享 supervisor 直接啟動已驗證 bundle 的 `serialwrapd.exe`，使用私有設定，讓 daemon 自行 bind loopback port 0，透過繼承的私有 pipe 回報已綁的 endpoint 和世代；supervisor 監看該子程序 handle，退出即停止對該 endpoint 派送。不要探測空 port、關閉後再交給子程序搶綁，也不要呼叫一般 setup／service start。既有 Windows daemon 的預設 `48700` 與本案可能同機，依據 `README.md:408`。
 7. **一週內是否加入遠端 console 或檔案？** 建議延期。題目的主要工作是 WSL `cmd submit` 與 Windows 本機 Tera Term 同步觀察；遠端 raw console 會另開一條可輸入密碼、需仲裁且不能重播按鍵的通道，擴大驗收面。
 
