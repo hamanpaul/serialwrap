@@ -129,13 +129,15 @@ pub fn md5_command(path: &str) -> String {
 /// - `md5sum` 讀 stdin：輸出與遠端路徑無關。
 /// - 整筆在子 shell 裡，先關掉操作者的 `-e`（失敗的 `md5sum` 會直接結束子 shell）與 `-x`（追蹤會先印出結果標記）。所有展開
 ///   都在雙引號內，也不使用變數，所以與 `IFS`、檔名展開和唯讀變數無關。
+/// - 引號開在隨機值的正中間，命令文字裡沒有連在一起的隨機值：回顯不論折行或被幾段 log 打斷，都湊不出標記。
 pub fn checksum_command(path: &str, id: &str) -> String {
-    let (path, [_, result]) = (shlex_quote(path), checksum_marks(id));
-    format!("(set +ex; printf SW'_{id}=%s\\n' \"$(md5sum < {path}; echo \"{result}$((42+$?))\")\")")
+    let (path, (head, tail)) = (shlex_quote(path), id.split_at(id.len() - 4));
+    let hex = head.trim_start_matches("ft-");
+    format!("(set +ex; printf SW_{head}'{tail}=%s\\n' \"$(md5sum < {path}; echo SW_{hex}\"{tail}_$((42+$?))\")\")")
 }
 
 /// [`checksum_command`] 的 `[輸出開頭的標記, 結果標記]`，後者緊接 42 加上結束碼。都帶這次傳輸的隨機值，檔名、log 與 `md5sum`
-/// 自己印的文字不會剛好相同；命令文字裡前者是拆開寫的，後者接的是 `$((`，所以回顯裡都不完整。
+/// 自己印的文字不會剛好相同；命令文字裡都是拆開寫的，回顯裡不會有。
 pub fn checksum_marks(id: &str) -> [String; 2] {
     [format!("SW_{id}="), format!("SW_{}_", id.trim_start_matches("ft-"))]
 }
@@ -206,7 +208,7 @@ mod tests {
         let id = "ft-0123abcd";
         assert_eq!(
             checksum_command("/tmp/a b", id),
-            r#"(set +ex; printf SW'_ft-0123abcd=%s\n' "$(md5sum < '/tmp/a b'; echo "SW_0123abcd_$((42+$?))")")"#
+            r#"(set +ex; printf SW_ft-0123'abcd=%s\n' "$(md5sum < '/tmp/a b'; echo SW_0123"abcd_$((42+$?))")")"#
         );
         for path in ["/a".to_string(), "/tmp/it's".into(), "/tmp/a b".into(), "x".repeat(4000)] {
             let cmd = checksum_command(&path, id);

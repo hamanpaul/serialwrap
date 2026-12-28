@@ -96,7 +96,7 @@ fn run_remote_shell(fs: &RemoteFs, command: &str) -> String {
             format!("{}\r\n{body}{}\r\n", xfer::SENTINEL_BEGIN, xfer::SENTINEL_END)
         }
         Some("(set") => {
-            // (set …; printf SW'_<id>=%s\n' "$(md5sum < <path>; …)")
+            // (set …; printf SW_<id>=%s\n "$(md5sum < <path>; …)")，引號開在 id 的中間
             let at = words.iter().position(|word| word == "<").expect("md5sum < <path>");
             let data = fs.get(&words[at + 1]).cloned().unwrap_or_default();
             let mark = words.iter().find_map(|word| word.strip_prefix("SW_")).expect("checksum 的標記");

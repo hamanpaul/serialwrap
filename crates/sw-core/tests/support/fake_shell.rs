@@ -580,18 +580,16 @@ fn md5_target(cmd: &str) -> Option<(String, String, String)> {
         let (path, _) = unquote_first(rest);
         return Some((path.clone(), String::new(), format!("  {path}")));
     }
-    let (id, rest) = cmd.split_once(" printf SW'_")?.1.split_once("=%s")?;
+    let (id, rest) = cmd.split_once(" printf SW_")?.1.split_once("=%s")?;
     let (path, _) = unquote_first(rest.split_once("$(md5sum < ")?.1);
-    let [mark, _] = t::checksum_marks(id);
+    let [mark, _] = t::checksum_marks(&id.replace('\'', ""));
     Some((path, mark, "  -".to_string()))
 }
 
 /// 不論成敗都印標記的命令（[`t::with_status`]、[`t::checksum_command`]）所用的標記前綴；其他命令為 `None`。
-pub fn status_mark(cmd: &str) -> Option<&str> {
+pub fn status_mark(cmd: &str) -> Option<String> {
     let (head, _) = cmd.rsplit_once("$((42+$?))")?;
-    let mark = &head[head.rfind("SW_")?..];
-    let len = mark.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(mark.len());
-    Some(&mark[..len])
+    Some(head.rsplit(' ').next()?.replace(['\'', '"'], ""))
 }
 
 /// 解析一個 shell 詞（支援 `'…'`、`"…"`、裸字元拼接；遇到空白或 `;` 結束），回傳 (值, 剩餘)。

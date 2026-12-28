@@ -7,7 +7,6 @@
 use std::sync::LazyLock;
 
 use super::templates::{checksum_marks, ENCODER_FAILURE_SENTINEL, SENTINEL_BEGIN, SENTINEL_END};
-use sw_proto::pycompat::strip_ansi;
 use sw_proto::pyre::{compile, PyFlags, PyRegex};
 
 /// 命令執行之後才會完整出現的標記。
@@ -90,14 +89,11 @@ pub struct ResultMarks {
 /// 讀 checksum 的命令（[`super::templates::checksum_command`]）自己的輸出 → `(它在 text 裡的開始, 結果標記)`。兩個標記都帶這次
 /// 傳輸的隨機值，所以第一個完整的結果標記就是結果，前後直接接任何文字都算。
 ///
-/// 看得到結果標記，卻看不到開始的標記（`None`），表示後者被 log 切斷了：命令已經做完，不必再等。這時還要排除回顯，標記在命令
-/// 文字裡緊接在 `"` 後面：數字開頭的 log 剛好插在它後面時，看起來也是完整的標記。
+/// 看得到結果標記，卻看不到開始的標記（`None`），表示後者被 log 切斷了：命令已經做完，不必再等。
 pub fn checksum_output(text: &str, id: &str) -> (Option<usize>, Option<Found>) {
     let [begin, result] = checksum_marks(id);
     let from = text.find(&begin).map(|at| at + begin.len());
-    let is_echo = |at: usize| strip_ansi(&text[..at]).trim_end().ends_with('"');
-    let is_own = |at: usize| from.map_or_else(|| !is_echo(at), |from| at >= from);
-    let found = Mark::Status(&result).complete(text).find(|(start, ..)| is_own(*start));
+    let found = Mark::Status(&result).complete(text).find(|(start, ..)| *start >= from.unwrap_or(0));
     (from, found.map(|(start, end, ok)| Found { mark: 0, ok, start, end }))
 }
 
@@ -179,7 +175,7 @@ mod tests {
         assert_eq!(find("log===SW_XFER_END===", cmd), Some((true, "===SW_XFER_END===")));
     }
 
-    /// 讀 checksum：這次傳輸的標記之後，第一個完整的結果標記就是結果；看不到前者時，除了回顯裡的都算。
+    /// 讀 checksum：這次傳輸的標記之後，第一個完整的結果標記就是結果；看不到前者時都算。
     #[test]
     fn checksum_result_is_the_first_mark_after_the_transfer_mark() {
         let id = "ft-0123abcd";

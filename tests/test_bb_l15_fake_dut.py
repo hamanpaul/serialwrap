@@ -58,8 +58,8 @@ def test_file_name_is_not_cut_at_the_result_mark(tmp_path: Path, trailer: str, n
     digest = hashlib.md5(DATA * 2).hexdigest()
     assert run(f"md5sum {quoted}", "MD5") == f"{digest}  {name}\r\nSW_XFER_MD5_42\r\n".encode()
     marked = (
-        "(set +ex; printf SW'_ft-0123abcd=%s\\n' "
-        f"\"$(md5sum < {quoted}; echo \"SW_0123abcd_$((42+$?))\")\")"
+        "(set +ex; printf SW_ft-0123'abcd=%s\\n' "
+        f"\"$(md5sum < {quoted}; echo SW_0123\"abcd_$((42+$?))\")\")"
     )
     expected = f"SW_ft-0123abcd={digest}  -\r\nSW_0123abcd_42\r\n".encode()
     assert bb._target_command(marked, files, tmp_path) == (expected, False)

@@ -77,10 +77,11 @@ serialwrap file pull --selector COM0 --remote /etc/config --local ./config
 - 例外只有一個：pull 已經開始收內容，而還沒走完的最後一行符合 prompt 樣式，並以工具探測做完時看到的 prompt 開頭，表示 shell 已回到 prompt（例如 `session recover` 送了 Ctrl-C），不會再有結果，立即回 `PULL_PARSE_FAILED`。只命中 prompt 樣式不算，log 收到一半（例如 `<6>`）也可能命中。prompt 每次都不同（例如含時間或上一筆的結束碼）的 shell 認不出來，照閒置期限逾時。
 - 標記不會出現的情形一律等到期限：命令被截短、shell 語法錯誤、命令被 Ctrl-C 中斷，或標記本身被 log 從中間切斷。先前的版本在看到 prompt 時就判定失敗，回得比較快，但也會把還在執行或已經成功的命令判成失敗。
 - 除了讀 checksum（見下），命令的形式是 `<命令> && : end; echo 'SW_XFER_<階段>_'$((42+$?))`。命令失敗時它不是最後一個，操作者的 shell 開了 `set -e` 也不會因此退出，結束碼照樣印得出來。`:` 的參數沒有作用，只讓長度與 Python 的樣板相同（工具探測少 3 個字元），所以 `max_console_line_chars` 的門檻與由它算出的 chunk 大小不變。每筆命令仍是一次往返。
-- checksum 的命令是 `(set +ex; printf SW'_ft-<隨機值>=%s\n' "$(md5sum < <路徑>; echo "SW_<隨機值>_$((42+$?))")")`，push 與 pull 共用（`templates::checksum_command`）。兩處是同一個 8 位十六進位隨機值，每次傳輸不同。板子照原樣印出 md5sum 的輸出：前面緊接這次傳輸的標記 `SW_ft-<隨機值>=`，最後一行是結果標記。板端不切欄、不解讀。
-  - 取值規則只有一條（`rx_match::checksum_in`）：只看這次傳輸的標記之後、結果標記之前（`result_mark::checksum_output`），逐行套用 Python 0.4.x 的規則——行首（可有空白與一個 `\`）、剛好 32 個十六進位字元、之後是空白或行尾。沒有這樣的行，或少了任何一個標記，都回 `CHECKSUM_VERIFY_FAILED`；標記之外的 digest 一律不看。標記在命令文字裡是拆開寫的，回顯裡不會有。
+- checksum 的命令是 `(set +ex; printf SW_ft-<前 4 位>'<後 4 位>=%s\n' "$(md5sum < <路徑>; echo SW_<前 4 位>"<後 4 位>_$((42+$?))")")`，push 與 pull 共用（`templates::checksum_command`）。兩處是同一個 8 位十六進位隨機值，每次傳輸不同。板子照原樣印出 md5sum 的輸出：前面緊接這次傳輸的標記 `SW_ft-<隨機值>=`，最後一行是結果標記。板端不切欄、不解讀。
+  - 取值規則只有一條（`rx_match::checksum_in`）：只看這次傳輸的標記之後、結果標記之前（`result_mark::checksum_output`），逐行套用 Python 0.4.x 的規則——行首（可有空白與一個 `\`）、剛好 32 個十六進位字元、之後是空白或行尾。沒有這樣的行，或少了任何一個標記，都回 `CHECKSUM_VERIFY_FAILED`；標記之外的 digest 一律不看。
+  - 回顯裡不會有這兩個標記：引號開在隨機值的正中間，命令文字裡沒有連在一起的隨機值。回顯不論折行或被幾段 log 打斷，log 不知道這次的隨機值就湊不出來。
   - 結果標記是這次傳輸的標記之後第一個**完整**的 `SW_<隨機值>_<42 + 結束碼>`；判定命令做完與取值用的是同一個。沒有隨機值的固定文字（檔名、md5sum 自己印的 `SW_XFER_MD5_64BIT=1` 等）都不是標記。不要求獨立成行，md5sum 的輸出沒有換行、前後黏著 log 都認得。
-  - 這次傳輸的標記被 log 切斷時，看到結果標記就回 `CHECKSUM_VERIFY_FAILED`，不等到期限。回顯不算結果標記：隨機值的後面是 `$((`，不是數字；數字開頭的 log 剛好插在這裡時，由它前面的 `"` 認出是回顯。
+  - 這次傳輸的標記被 log 切斷時，看到結果標記就回 `CHECKSUM_VERIFY_FAILED`，不等到期限。
   - 與 Python 唯一的不同：這一段有兩個以上**不同**的合法 digest 時（log 剛好插進來），Python 取第一個，這裡不猜，回 `CHECKSUM_VERIFY_FAILED`。同一個 digest 重複出現不算。
   - 標記與 md5sum 的輸出由同一個 `printf` 印出，計算大檔期間的 log 不會插在中間。印出途中插進的 log 只要不切斷 digest 那一行，也不是另一個合法的 digest，照樣讀得到。digest 那一行被切斷、插進來的 log 又剛好是一行合法的 digest 時，兩者分不出來：讀到的是那一行，與內容不符，回 `CHECKSUM_MISMATCH`。
   - md5sum 讀 stdin，與遠端路徑裡的引號、空白、`\`、換行無關。md5sum 失敗、不存在或檔案打不開時沒有 digest，結果標記照樣印出它的結束碼。
