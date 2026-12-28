@@ -16,6 +16,8 @@ pub const MAX_REPLY: usize = 65536;
 pub(crate) const MAX_SHARE: Duration = Duration::from_secs(28800);
 const INVALID: &str = "SHARE_INVITE_INVALID";
 const FORBIDDEN: &str = "SHARE_FORBIDDEN";
+/// 既有的「暫時不可用，可重試」：daemon 沒有回應，但也沒有已退出的證據。只回給授權仍有效的請求。
+const UNANSWERED: &str = "SESSION_RECOVERING";
 pub(crate) const ENDED: &str = "SHARE_ENDED";
 /// `contracts/rpc_schema.json` 的 `command.submit` 錯誤：只有成功才入列，這些答覆都沒有派送（測試核對兩者一致）。
 const SUBMIT_REJECTIONS: [&str; 15] = [
@@ -191,8 +193,8 @@ struct State {
     secrets: Vec<Zeroizing<String>>,
 }
 enum SessionError {
-    Transport,
-    ConfirmedExit,
+    /// 沒有取得回覆；原因決定能不能稍後再試。
+    Unanswered(DaemonError),
     MalformedReply,
     TargetUnavailable,
 }
@@ -317,10 +319,7 @@ impl Gateway {
         self.state.lock().is_ok_and(|s| s.ended == Some(peer))
     }
     fn session(&self, s: &mut State) -> Result<Value, SessionError> {
-        let reply = s.daemon.call("session.list", json!({})).map_err(|e| match e {
-            DaemonError::ConfirmedExit => SessionError::ConfirmedExit,
-            _ => SessionError::Transport,
-        })?;
+        let reply = s.daemon.call("session.list", json!({})).map_err(SessionError::Unanswered)?;
         if reply["ok"] != true {
             return Err(SessionError::MalformedReply);
         }
@@ -354,6 +353,20 @@ impl Gateway {
             return Err(SessionError::MalformedReply);
         }
         Ok(row)
+    }
+    /// 已授權的請求沒有取得 daemon 回覆，而且沒有派送任何命令。
+    fn unanswered(&self, s: &mut State, why: DaemonError) -> Value {
+        // 等候回覆時可能跨過整場期限；授權已不存在，就不再透露 daemon 狀態。
+        if self.clock.now().saturating_sub(self.start) >= MAX_SHARE {
+            Self::clear(s);
+            return denied(INVALID);
+        }
+        denied(match why {
+            DaemonError::Unavailable => UNANSWERED,
+            DaemonError::ConfirmedExit => "SHARE_DAEMON_DOWN",
+            // 再試一次也一樣長，不是暫時狀況。
+            DaemonError::ReplyTooLarge => FORBIDDEN,
+        })
     }
     pub fn handle(&self, peer: u64, raw: &[u8]) -> Value {
         let Ok(mut s) = self.state.lock() else {
@@ -422,7 +435,7 @@ impl Gateway {
                 Ok(row) => {
                     json!({"ok":true,"sessions":[{"session_id":self.com,"com":self.com,"state":row["state"],"platform":row["platform"],"capabilities":{"command":self.profile && row["state"]=="READY"}}]})
                 }
-                Err(SessionError::ConfirmedExit) => denied("SHARE_DAEMON_DOWN"),
+                Err(SessionError::Unanswered(why)) => self.unanswered(&mut s, why),
                 Err(_) => denied(FORBIDDEN),
             },
             Request::Submit(c) => {
@@ -446,8 +459,10 @@ impl Gateway {
                 {
                     return denied(FORBIDDEN);
                 }
-                if !self.session(&mut s).is_ok_and(|r| r["state"] == "READY") {
-                    return denied(FORBIDDEN);
+                match self.session(&mut s) {
+                    Ok(row) if row["state"] == "READY" => {}
+                    Err(SessionError::Unanswered(why)) => return self.unanswered(&mut s, why),
+                    _ => return denied(FORBIDDEN),
                 }
                 // READY 查詢可能跨過期限；仍持同一把鎖，在第二次派送前重驗。
                 if self.clock.now().saturating_sub(self.start) >= MAX_SHARE {
@@ -486,8 +501,7 @@ impl Gateway {
                     Err(DaemonError::ReplyTooLarge) => {
                         return json!({"ok":false,"error_code":FORBIDDEN,"truncated":true})
                     }
-                    Err(DaemonError::Unavailable) => return denied(FORBIDDEN),
-                    Err(DaemonError::ConfirmedExit) => return denied("SHARE_DAEMON_DOWN"),
+                    Err(why) => return self.unanswered(&mut s, why),
                 };
                 if reply["ok"] != true || reply["command"]["cmd_id"] != g.cmd_id {
                     return denied(FORBIDDEN);
