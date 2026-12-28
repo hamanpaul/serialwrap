@@ -3551,6 +3551,8 @@
         "capabilities",
         "console_url",
         "connect_command",
+        "connect_stdin_command",
+        "connection_code",
         "expires_at",
         "stop_command"
       ],
@@ -3558,7 +3560,9 @@
         "command": "true 只在明確給 --profile 且狀態為 READY"
       },
       "console_url": "telnet://127.0.0.1:<port>；同一場分享內不變",
-      "connect_command": "含一次性連線碼，只寫 stdout；不得進入 argv、環境變數、日誌、state、status 或錯誤訊息",
+      "connect_command": "可直接貼上的一行，含一次性連線碼；貼上執行後，連線碼在受邀端主機的行程參數與 shell history 看得到",
+      "connect_stdin_command": "不含連線碼的替代用法；執行後再輸入 connection_code，多人共用的主機應使用它",
+      "connection_code": "一次性連線碼，與 connect_command 內的相同；兩者只寫 stdout，分享端不把它放進子行程參數、環境變數、日誌、state、status 或錯誤訊息",
       "expires_at": "UTC 秒，只供顯示；授權以單調時鐘計五分鐘"
     },
     "status": {

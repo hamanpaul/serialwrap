@@ -29,19 +29,22 @@ Invoke-WebRequest https://github.com/cloudflare/cloudflared/releases/download/20
 
 分享不會讀取 profile 的帳密檔。板子需要登入時，先在自己的終端登入到 shell、中斷連線，再開始分享。
 
-畫面出現兩個入口：`telnet://127.0.0.1:<port>` 給你自己的 Tera Term，`serialwrap connect 'sw1:…'` 給受邀者。連線碼五分鐘內有效、只能領取一次，請用可信的私訊傳送。
+畫面出現兩個入口：`telnet://127.0.0.1:<port>` 給你自己的 Tera Term，`serialwrap connect 'sw1:…'` 給受邀者。連線碼五分鐘內有效、只能領取一次，請用可信的私訊傳送。對方的主機有其他使用者時，請對方改用 `serialwrap connect --code-stdin`，你只傳單引號內的連線碼。
 
 **COM 正被別的程式使用時**，畫面會指出占用的程式與 pid，例如「持有者是 ttermpro.exe（pid 4242）」。在那個程式中斷連線後，分享會自動接手，不必重新執行。只有 Windows 能證明是它開著這個 COM 時才會指名；屬於別的使用者或系統服務、權限不足或查不出來時顯示「持有者未知」，一樣會等候。沒有可辨識身分的埠（例如 com0com 虛擬埠）會說出占用者但不會自動接手，分享隨即結束，放開後請重新分享。這項功能還沒有在真實的 Windows 上驗過。
 
 ## 連線（WSL／Linux）
 
 ```bash
-serialwrap connect --code-stdin          # 貼上 sw1: 開頭的連線碼；不留在 shell history
+serialwrap connect 'sw1:…'               # 直接貼上收到的那一行
+serialwrap connect --code-stdin          # 或執行後再貼上 sw1: 開頭的連線碼
 serialwrap --bench share-<代號> session list
 serialwrap --bench share-<代號> cmd submit --selector COM5 --source agent:diag --cmd 'uname -a'
 serialwrap --bench share-<代號> cmd status --cmd-id <命令ID>
 serialwrap connect share-<代號> --close  # 結束自己這一端
 ```
+
+兩種連線方式擇一。直接貼上那一行時，連線碼會出現在行程參數與 shell history，同一台主機的其他使用者執行 `ps` 就看得到；**主機有其他使用者時，請用 `--code-stdin`**。
 
 斷線會自動重連。回 `SHARE_OUTCOME_UNKNOWN` 表示命令可能已經執行，請先確認板子狀態再決定要不要重送。回 `SESSION_RECOVERING` 表示分享端暫時沒有回應，這個要求沒有送到板子，稍候再試即可。
 

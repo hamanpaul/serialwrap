@@ -38,7 +38,7 @@ PS> serialwrap share stop --discard-log
 | `COMx` | 省略時列出可分享的 COM 供選擇；沒有終端時回 `INVALID_ARGS` 並列出候選，不猜測。排除規則沿用既有 `config.yaml`，只讀不寫；命中回 `SHARE_DEVICE_EXCLUDED`。 |
 | `--profile 名稱` | 內建 template 名稱（例如 `prpl-template`）。沒有指定就用 `others-template`，不登入、不探測，**遠端只能觀看**；指定後要等狀態為 `READY` 才接受遠端命令。 |
 | `--baud 數值` | 優先於 template 的 baud。 |
-| `--json` | stdout 只有一份成功或失敗物件；成功欄位為 `ok`、`com`、`state`、`capabilities`、`console_url`、`connect_command`、`expires_at`、`stop_command`。`connect_command` 本身就是秘密。進度一律在 stderr。 |
+| `--json` | stdout 只有一份成功或失敗物件；成功欄位為 `ok`、`com`、`state`、`capabilities`、`console_url`、`connect_command`、`connect_stdin_command`、`connection_code`、`expires_at`、`stop_command`。`connect_command` 是可直接貼上的一行，`connect_stdin_command` 與 `connection_code` 把指令與連線碼分開；`connect_command` 與 `connection_code` 都是秘密。進度一律在 stderr。 |
 | `--keep-log 檔案`／`--discard-log` | 結束時匯出或丟棄這次所選 COM 的 RX 文字。目的檔不可已存在，不能放在分享的工作目錄內（那裡會隨清理移除），也不能是 `COM7`、`NUL` 等裝置名稱。被拒絕時來源仍保留，換一個位置再執行 `share stop` 即可。`share stop` 明確給了選項時，以它取代啟動時的選項。都沒給時，有終端就詢問，沒有終端就保留待選，之後用 `serialwrap share stop` 加其中一個選項處置。 |
 
 **順序。** 核對隧道程式 → 啟動只開所選 COM 的隔離 daemon，等到 `READY` 或 `ATTACHED` → 本機 console 入口與閘道就緒 → 隧道就緒 → 從公開入口連回並查到同一個 COM → 確認 daemon、隧道與 console 仍可用 → 才印連線碼。COM 被占用時指出能證明的占用者並持續等候，放開後自動接手。任何一步失敗或取消都會撤權並停止子程序，不印連線碼。
@@ -206,7 +206,7 @@ COM20 是所選的 DUT 埠，COM21 由測試扮演板子（測占用者時，COM
 
 ## WSL／Linux 連線端（W4）
 
-同 bundle 的 `serialwrap-share-client` 必須與 `serialwrap` 放在同一目錄（發行 bundle 已在 `versions/<版本>/bin/`）。以 `serialwrap connect 'sw1:…'` 領取；避免 shell history 與 argv 留碼時，執行 `serialwrap connect --code-stdin`，輸入一行碼（TTY 關閉回顯）。成功 JSON 含 `code`（`share-` 臨時代號）及 `com`。
+同 bundle 的 `serialwrap-share-client` 必須與 `serialwrap` 放在同一目錄（發行 bundle 已在 `versions/<版本>/bin/`）。以 `serialwrap connect 'sw1:…'` 領取；這一行會讓連線碼出現在行程參數與 shell history。主機有其他使用者時，改執行 `serialwrap connect --code-stdin`，再輸入一行碼（TTY 關閉回顯）。成功 JSON 含 `code`（`share-` 臨時代號）及 `com`。
 
 ```bash
 serialwrap --bench share-<代號> session list

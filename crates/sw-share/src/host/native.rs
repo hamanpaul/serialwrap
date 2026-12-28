@@ -636,12 +636,16 @@ fn say(line: &str) {
 fn invitation_text(i: &Invitation, stop_command: &str, json: bool) -> Zeroizing<String> {
     let port = i.console_url.rsplit(':').next().unwrap_or("");
     let connect = Zeroizing::new(format!("serialwrap connect '{}'", i.code));
+    // 不把連線碼放進 argv 的用法：執行後才貼上碼。
+    let stdin = "serialwrap connect --code-stdin";
     if json {
         let mut value = json!({"ok":true,"com":i.com,"state":i.state,"capabilities":{"command":i.command},"console_url":i.console_url,
-            "connect_command":*connect,"expires_at":i.expires_at,"stop_command":stop_command});
+            "connect_command":*connect,"connect_stdin_command":stdin,"connection_code":*i.code,"expires_at":i.expires_at,"stop_command":stop_command});
         let text = Zeroizing::new(format!("{value}\n"));
-        if let Value::String(code) = &mut value["connect_command"] {
-            zeroize::Zeroize::zeroize(code);
+        for key in ["connect_command", "connection_code"] {
+            if let Value::String(code) = &mut value[key] {
+                zeroize::Zeroize::zeroize(code);
+            }
         }
         return text;
     }
@@ -652,6 +656,7 @@ fn invitation_text(i: &Invitation, stop_command: &str, json: bool) -> Zeroizing<
          Tera Term：ttermpro.exe 127.0.0.1:{port} /nossh /T=1\n\
          遠端權限：{power}\n\
          請對方在 5 分鐘內執行（只能使用一次）：\n\n  {connect}\n\n\
+         對方的主機有其他使用者時，請改執行 {stdin}，再貼上單引號內的連線碼\n\
          停止：按 Ctrl+C，或在另一個 PowerShell 執行 {stop_command}\n",
         com = i.com, state = i.state, url = i.console_url, connect = *connect,
     ))
@@ -1248,7 +1253,8 @@ mod tests {
             code: "sw1:abc".into(), expires_at: 1_798_416_300,
         };
         let text = invitation_text(&invitation, "& 'C:\\x\\serialwrap.exe' share stop", false);
-        for part in ["telnet://127.0.0.1:47005", "ttermpro.exe 127.0.0.1:47005 /nossh /T=1", "serialwrap connect 'sw1:abc'", "'C:\\x\\serialwrap.exe' share stop"] {
+        for part in ["telnet://127.0.0.1:47005", "ttermpro.exe 127.0.0.1:47005 /nossh /T=1", "serialwrap connect 'sw1:abc'", "'C:\\x\\serialwrap.exe' share stop",
+            "serialwrap connect --code-stdin", "sw1:"] {
             assert_eq!(text.matches(part).count(), 1, "{part}\n{}", *text);
         }
         let line = invitation_text(&invitation, "x", true);
@@ -1256,6 +1262,8 @@ mod tests {
         let value: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["capabilities"]["command"], true);
         assert_eq!(value["connect_command"], "serialwrap connect 'sw1:abc'");
+        // 不含連線碼的指令與連線碼分開給，工具不必自己拆字串。
+        assert_eq!((&value["connect_stdin_command"], &value["connection_code"]), (&json!("serialwrap connect --code-stdin"), &json!("sw1:abc")));
         assert_eq!(value["expires_at"], 1_798_416_300);
     }
 }

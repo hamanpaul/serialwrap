@@ -23,7 +23,8 @@ def test_host_contract_is_a_private_rust_surface():
     host = cli["x-rust-share-host"]
     assert host["binary"] == "serialwrap-share"
     assert set(host["errors"]) == host_errors
-    assert host["success"]["required"] == ["ok", "com", "state", "capabilities", "console_url", "connect_command", "expires_at", "stop_command"]
+    assert host["success"]["required"] == ["ok", "com", "state", "capabilities", "console_url", "connect_command",
+                                           "connect_stdin_command", "connection_code", "expires_at", "stop_command"]
     # 占用者查詢是 supervisor 對自己執行檔的私有呼叫，不列入使用者的命令。
     assert host["holder_lookup"]["argv"] == ["port-holders"]
     assert all("port-holders" not in usage for usage in host["argv"])
@@ -53,6 +54,14 @@ def test_operator_guides_describe_the_same_commands():
     for text in (guide, _read("README.md")):
         for command in ("serialwrap share COM5", "serialwrap share stop", "serialwrap share status", "--keep-log", "--discard-log"):
             assert command in text, command
+
+
+def test_shared_hosts_are_told_to_keep_the_code_out_of_argv():
+    """一行指令會讓連線碼出現在受邀端主機的行程參數；三處都要指出替代用法。"""
+    source = _read("crates/sw-share/src/host/native.rs")
+    assert 'let stdin = "serialwrap connect --code-stdin";' in source
+    for path in ("docs/share.md", "docs/share-uart.md"):
+        assert any("--code-stdin" in line and "其他使用者" in line for line in _read(path).splitlines()), path
 
 
 def test_provider_pin_matches_documented_release():
