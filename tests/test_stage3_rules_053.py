@@ -127,6 +127,17 @@ def test_activity_scopes_include_observed_commands_only(tmp_path, command, case,
     assert bool(result["differences"]) is (variant != "approved")
 
 
+@pytest.mark.parametrize("rc,error_code", [(0, None), (2, "SESSION_NOT_READY")])
+def test_submit_activity_waiver_requires_observed_quiet_rejection(tmp_path, rc, error_code):
+    left = {"ok": rc == 0, "session": _session(last_tx_age_s=None)}
+    right = {"ok": rc == 0, "session": _session(last_tx_age_s=0.1)}
+    if error_code is not None:
+        left["error_code"] = right["error_code"] = error_code
+    result = _compare(tmp_path, "l15-reboot-min-guard", ["cmd", "submit", "--selector", "COM0"],
+                      left, right, rc=rc)
+    assert result["differences"]
+
+
 @pytest.mark.parametrize("kind", CASES)
 @pytest.mark.parametrize("mutation", ["identity", "type", "different-value", "rc", "argv"])
 def test_expected_difference_keeps_unapproved_shape(tmp_path, kind, mutation):
