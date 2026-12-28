@@ -517,6 +517,103 @@ fn stale_share_alias_cannot_fall_back_to_local_com_remember_failure_rolls_back()
     assert!(remaining.is_empty(), "{remaining:?}");
 }
 
+/// bench 記憶更新不了時，辨識這個代號所需的目錄與記錄都要留著；排除障礙後，同一個命令就能補清。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn a_close_that_cannot_update_the_bench_memory_can_be_retried() {
+    let mut f = Fixture::new();
+    let alias = f.connect();
+    f.alias = None;
+    let (work, state) = (f.root.path().join("run/shares").join(&alias), f.root.path().join("state"));
+    let mode = |mode: &str| assert!(Command::new("chmod").arg(mode).arg(&state).status().unwrap().success());
+    let remembered = || -> Value { serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap() };
+    mode("500");
+    // root 不受目錄權限限制，無法模擬。
+    if std::fs::File::create(state.join("probe")).is_ok() {
+        mode("700");
+        assert_eq!(f.value(&["connect", &alias, "--close"])["ok"], true);
+        return;
+    }
+    // 第二次時代理早已結束，由命令自己補清；結果必須相同。
+    for _ in 0..2 {
+        let begun = std::time::Instant::now();
+        let reply = f.value(&["connect", &alias, "--close"]);
+        let kept = work.join("record.json").exists();
+        let listed = f.value(&["benches"]);
+        if reply["ok"] == true || !kept {
+            mode("700");
+        }
+        assert!(kept, "補清所需的記錄已經不在：{reply}");
+        assert_eq!((&reply["ok"], &reply["error_code"]), (&json!(false), &json!("SHARE_CLEANUP_PENDING")), "{reply}");
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.contains(&format!("connect {alias} --close")) && message.contains("benches.state.json"), "{message}");
+        assert!(begun.elapsed() < std::time::Duration::from_secs(20), "已知失敗就不必等到期限");
+        assert_eq!((&listed["benches"][0]["code"], &listed["benches"][0]["alive"]), (&json!(alias), &json!(false)), "{listed}");
+        assert!(remembered()["benches"].get(&alias).is_some());
+    }
+    mode("700");
+    assert_eq!(f.value(&["connect", &alias, "--close"])["ok"], true);
+    assert!(!work.exists() && remembered()["benches"].get(&alias).is_none());
+}
+/// 清到一半就中斷的代號：沒有記錄檔、也沒有代理，仍要能用同一個命令清掉。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn a_half_removed_share_alias_can_still_be_closed() {
+    let f = Fixture::new();
+    let alias = "share-0123456789abcdef";
+    let shares = f.root.path().join("run/shares");
+    std::fs::create_dir_all(shares.parent().unwrap()).unwrap();
+    for dir in [&shares, &shares.join(alias)] {
+        sw_pal::share_client::private_dir(dir).unwrap();
+    }
+    let endpoint = shares.join(alias).join("rpc.sock");
+    std::fs::write(&endpoint, "").unwrap();
+    std::fs::create_dir_all(f.state_path().parent().unwrap()).unwrap();
+    std::fs::write(f.state_path(), json!({"benches":{alias:endpoint,"B1":"tcp://127.0.0.1:49001"}}).to_string()).unwrap();
+    let reply = f.value(&["connect", alias, "--close"]);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(!shares.join(alias).exists());
+    let state: Value = serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap();
+    assert_eq!(state, json!({"benches":{"B1":"tcp://127.0.0.1:49001"}}), "只清自己的列");
+}
+/// 重貼同一個連線碼時，原本的代理剛好結束：不得回報一個已經不能用的代號，也不得留下指向它的記憶。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn an_agent_that_ends_while_being_reused_is_not_reported_as_running() {
+    let mut f = Fixture::new();
+    let old = "share-0123456789abcdef";
+    let shares = f.root.path().join("run/shares");
+    std::fs::create_dir_all(shares.parent().unwrap()).unwrap();
+    for dir in [&shares, &shares.join(old)] {
+        sw_pal::share_client::private_dir(dir).unwrap();
+    }
+    let endpoint = shares.join(old).join("rpc.sock");
+    let code = sw_share::wire::ConnectionCode::decode(&f.code).unwrap();
+    let record = json!({"alias":old,"endpoint":endpoint,"share_id":code.share_id,"host":code.host,"pin":code.server_cert_sha256});
+    std::fs::write(shares.join(old).join("record.json"), record.to_string()).unwrap();
+    let listener = sw_pal::share_client::LocalListener::bind(&endpoint).unwrap();
+    let agent = std::thread::spawn(move || {
+        let mut stream = loop {
+            match listener.accept() {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                stream => break stream.unwrap(),
+            }
+        };
+        stream.timeout(Duration::from_secs(10)).unwrap();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(&mut stream), &mut String::new()).unwrap();
+        // 回答之後就不再受理：下一次連線會失敗。
+        drop(listener);
+        writeln!(stream, "{}", json!({"ok":true,"state":"connected","com":"COM20"})).unwrap();
+    });
+    let alias = f.connect();
+    agent.join().unwrap();
+    assert_ne!(alias, old, "已結束的代理不能重用");
+    let state: Value = serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap();
+    let rows: Vec<_> = state.get("benches").unwrap_or(&state).as_object().unwrap().keys().cloned().collect();
+    assert_eq!(rows, [alias.clone()]);
+    assert_eq!(f.value(&["connect", old, "--close"])["ok"], true);
+}
+
 #[test]
 #[cfg(feature = "test-fakes")]
 fn stale_share_alias_cannot_fall_back_to_local_com_fixed_bench_forget_coexistence() {
