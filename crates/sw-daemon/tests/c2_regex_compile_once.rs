@@ -293,9 +293,9 @@ fn c2_file_transfer_reuses_profile_prompt() {
             let cmd = String::from_utf8_lossy(line).trim_end().to_string();
             let output = if cmd == templates::with_status(&templates::encoder_probe_command()) {
                 templates::ENCODER_B64_SENTINEL.to_string()
-            } else if let Some((_, args)) = cmd.split_once(" printf 'SW_%s=%s\\n%s\\n' ") {
-                let mark = templates::checksum_mark(args.split(' ').next().expect("標記的參數"));
-                format!("{mark}{}  -\r\n{}", templates::md5_hex(BODY), templates::MD5_SENTINEL)
+            } else if let Some((_, args)) = cmd.split_once(" printf 'SW_%s=%s=%s\\n%s\\n' ") {
+                let [open, close] = templates::checksum_marks(args.split(' ').next().expect("標記的參數"));
+                format!("{open}{}{close}\r\n{}", templates::md5_hex(BODY), templates::MD5_SENTINEL)
             } else {
                 let body = templates::b64encode(BODY);
                 format!("{}\r\n{body}\r\n{}", templates::SENTINEL_BEGIN, templates::SENTINEL_END)

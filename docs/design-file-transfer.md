@@ -77,10 +77,10 @@ serialwrap file pull --selector COM0 --remote /etc/config --local ./config
 - 例外只有一個：pull 已經開始收內容，而還沒走完的最後一行符合 prompt 樣式，並以工具探測做完時看到的 prompt 開頭，表示 shell 已回到 prompt（例如 `session recover` 送了 Ctrl-C），不會再有結果，立即回 `PULL_PARSE_FAILED`。只命中 prompt 樣式不算，log 收到一半（例如 `<6>`）也可能命中。prompt 每次都不同（例如含時間或上一筆的結束碼）的 shell 認不出來，照閒置期限逾時。
 - 標記不會出現的情形一律等到期限：命令被截短、shell 語法錯誤、命令被 Ctrl-C 中斷，或標記本身被 log 從中間切斷。先前的版本在看到 prompt 時就判定失敗，回得比較快，但也會把還在執行或已經成功的命令判成失敗。
 - 除了讀 checksum（見下），命令的形式是 `<命令> && : end; echo 'SW_XFER_<階段>_'$((42+$?))`。命令失敗時它不是最後一個，操作者的 shell 開了 `set -e` 也不會因此退出，結束碼照樣印得出來。`:` 的參數沒有作用，只讓長度與 Python 的樣板相同（工具探測少 3 個字元），所以 `max_console_line_chars` 的門檻與由它算出的 chunk 大小不變。每筆命令仍是一次往返。
-- checksum 的命令是 `(s=$(md5sum < <路徑>) && :; printf 'SW_%s=%s\n%s\n' ft-<隨機值> "$s" 'SW_XFER_MD5_'$((42+$?)))`，先印 `SW_ft-<隨機值>=<digest>  -`，下一行是結果標記；push 與 pull 共用（`templates::checksum_command`）。
-  - 取值規則只有一條（`rx_match::checksum_in`）：這次傳輸的標記緊接 32 個十六進位字元，再接 md5sum 自己的分隔與檔名（`  -`；只印 digest 的 md5sum 直接換行）。其他 digest 一律不看，不論出現在哪裡、格式是否正確。標記在命令文字裡是拆開寫的，回顯裡不會有。
-  - 標記與 digest 之間或 digest 中間被 log 插斷時，讀不到就回 `CHECKSUM_VERIFY_FAILED`，不採用別的 digest。兩者由同一個 `printf` 印出，計算大檔期間的 log 不會插在中間。
-  - md5sum 讀 stdin，檔名固定是 `-`，與遠端路徑裡的引號、空白、`\`、換行無關。md5sum 失敗、不存在或檔案打不開時，digest 是空的，結果標記照樣印出它的結束碼。變數在子 shell 裡，不影響操作者的 shell。
+- checksum 的命令是 `(s=$(md5sum < <路徑>) && :; printf 'SW_%s=%s=%s\n%s\n' ft-<隨機值> "${s%% *}" ft-<隨機值> 'SW_XFER_MD5_'$((42+$?)))`，先印 `SW_ft-<隨機值>=<digest>=ft-<隨機值>`，下一行是結果標記；push 與 pull 共用（`templates::checksum_command`）。
+  - 取值規則只有一條（`rx_match::checksum_in`）：這次傳輸的前標記、32 個十六進位字元、後標記緊緊相接。其他 digest 一律不看，不論出現在哪裡、格式是否正確。標記在命令文字裡是拆開寫的，回顯裡不會有。
+  - 兩個標記中間插進任何文字（包括單獨一行 digest，或另一筆 md5sum 的輸出）時，讀不到就回 `CHECKSUM_VERIFY_FAILED`，不採用別的 digest。標記與 digest 由同一個 `printf` 印出，計算大檔期間的 log 不會插在中間。
+  - md5sum 讀 stdin，與遠端路徑裡的引號、空白、`\`、換行無關；它自己的分隔與檔名（`  -`、` *-`，有的不印）由 `${s%% *}` 在板子上去掉。md5sum 失敗、不存在或檔案打不開時，digest 是空的，結果標記照樣印出它的結束碼。變數在子 shell 裡，不影響操作者的 shell。
   - 這筆命令比 Python 的樣板長，但一定短於同一次傳輸的工具探測（push）或 pull 本體（pull），所以 `max_console_line_chars` 的門檻不變。
 - 工具探測的 shell 錯誤只看這筆命令自己的輸出，也就是最後一次回顯之後的部分（`rx_match::own_output`）；不回顯的板子看全部。看得到回顯的結尾時從那裡算起，折行、重印或只剩結尾都認得；只看得到開頭（命令被截短，或結尾被 log 打斷）時從開頭算起。shell 的錯誤訊息也會引用命令，所以開頭要在行首或 prompt 之後、結尾要在行尾，同一行的前面也不能有 shell 錯誤，才算回顯。
 - `file_transfer/templates.rs` 的樣板與 `rx_match.rs` 的判讀函式與 Python 同形，由 `contracts/golden/file_transfer.ndjson` 對照；Rust 送出前以 `templates::with_status` 轉成上述形式，讀 checksum 則改用 `checksum_command`。Python 0.4.x 不變（成功才印標記，以 prompt 判斷命令結束）。

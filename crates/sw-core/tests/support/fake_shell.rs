@@ -421,8 +421,8 @@ impl FakeShell {
         if let Some(rest) = cmd.strip_prefix("printf '%s' ") {
             return self.run_chunk(rest);
         }
-        if let Some((path, name, mark)) = md5_target(cmd) {
-            let run = |shown: String| if mark.is_empty() { shown } else { format!("{shown}{mark}\n") };
+        if let Some((path, before, after)) = md5_target(cmd) {
+            let run = |shown: String| if before.is_empty() { shown } else { format!("{shown}{before}{after}\n") };
             if !self.caps.md5sum {
                 return run("sh: md5sum: not found\n".into());
             }
@@ -434,7 +434,7 @@ impl FakeShell {
                         let first = if h.starts_with('0') { "1" } else { "0" };
                         h.replace_range(..1, first);
                     }
-                    format!("{mark}{h}  {name}\n{}\n", t::MD5_SENTINEL)
+                    format!("{before}{h}{after}\n{}\n", t::MD5_SENTINEL)
                 }
             };
         }
@@ -571,18 +571,18 @@ impl FakeShell {
     }
 }
 
-/// 讀 checksum 的命令 → `(檔案, md5sum 印出的檔名, digest 前面的標記)`；其他命令為 `None`。
+/// 讀 checksum 的命令 → `(檔案, digest 之前, digest 之後)`；其他命令為 `None`。
 ///
-/// 兩種寫法：`md5sum <檔案>`（Python 的樣板，沒有標記），以及從 stdin 讀、digest 印在標記後面的寫法。
+/// 兩種寫法：`md5sum <檔案>`（Python 的樣板，digest 之後是分隔與檔名），以及把 digest 印在兩個標記中間的寫法。
 fn md5_target(cmd: &str) -> Option<(String, String, String)> {
     if let Some(rest) = cmd.strip_prefix("md5sum ") {
         let (path, _) = unquote_first(rest);
-        return Some((path.clone(), path, String::new()));
+        return Some((path.clone(), String::new(), format!("  {path}")));
     }
     let (path, _) = unquote_first(cmd.strip_prefix("(s=$(md5sum < ")?);
-    let (_, args) = cmd.rsplit_once(" printf 'SW_%s=%s\\n%s\\n' ")?;
+    let (_, args) = cmd.rsplit_once(" printf 'SW_%s=%s=%s\\n%s\\n' ")?;
     let (id, _) = unquote_first(args);
-    Some((path.strip_suffix(')')?.to_string(), "-".into(), format!("SW_{id}=")))
+    Some((path.strip_suffix(')')?.to_string(), format!("SW_{id}="), format!("={id}")))
 }
 
 /// 不論成敗都印標記的命令（[`t::with_status`]）所用的標記前綴；其他命令為 `None`。

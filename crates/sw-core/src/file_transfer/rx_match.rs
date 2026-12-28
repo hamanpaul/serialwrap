@@ -7,7 +7,7 @@
 
 use std::sync::LazyLock;
 
-use super::templates::{checksum_mark, MD5_SENTINEL};
+use super::templates::{checksum_marks, MD5_SENTINEL};
 use sw_proto::pycompat::{py_is_space, strip_ansi};
 use sw_proto::pyre::{compile, PyFlags, PyRegex};
 
@@ -88,14 +88,12 @@ fn md5_from_line(line: &str) -> Option<String> {
 
 /// `text` 裡 [`super::templates::checksum_command`] 印出的 digest，小寫。
 ///
-/// 只有一條規則：標記緊接 32 個十六進位字元，再接 `md5sum` 自己的分隔與檔名（讀 stdin，檔名是 `-`；只印 digest 的直接換行）。
-/// 其他地方的 digest 都不看，標記之後被 log 插斷就是讀不到。
+/// 只有一條規則：前標記、32 個十六進位字元、後標記緊緊相接。其他地方的 digest 都不看，中間插進任何文字就是讀不到。
 pub fn checksum_in(text: &str, id: &str) -> Option<String> {
-    let mark = checksum_mark(id);
-    text.match_indices(&mark).find_map(|(at, _)| {
-        let (digest, rest) = text[at + mark.len()..].split_at_checked(32)?;
-        let whole = ["  -", " *-", "\r", "\n"].iter().any(|end| rest.starts_with(end));
-        (whole && digest.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digest.to_ascii_lowercase())
+    let [open, close] = checksum_marks(id);
+    text.match_indices(&open).find_map(|(at, _)| {
+        let (digest, rest) = text[at + open.len()..].split_at_checked(32)?;
+        (rest.starts_with(&close) && digest.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digest.to_ascii_lowercase())
     })
 }
 
@@ -206,29 +204,36 @@ mod tests {
     }
 
     #[test]
-    fn checksum_is_only_read_behind_the_mark() {
+    fn checksum_is_only_read_between_the_marks() {
         let (id, digest) = ("ft-0123abcd", "0123456789abcdef0123456789ABCDEF");
-        let mark = t::checksum_mark(id);
-        let lower = Some(digest.to_ascii_lowercase());
-        for end in ["  -", " *-", "\r\n", "\n", "  -[ 1.2] usb"] {
-            for before in ["", "[ 1.2] usb:", "ffff", "\\", "00000000000000000000000000000000  -\r\n"] {
-                assert_eq!(checksum_in(&format!("{before}{mark}{digest}{end}"), id), lower, "{before:?} {end:?}");
+        let other = "00000000000000000000000000000000";
+        let [open, close] = t::checksum_marks(id);
+        for before in ["", "[ 1.2] usb:", "ffff", "\\", "00000000000000000000000000000000  -\r\n"] {
+            for after in ["", "\r\n", "[ 1.2] usb", "ffff"] {
+                let text = format!("{before}{open}{digest}{close}{after}");
+                assert_eq!(checksum_in(&text, id), Some(digest.to_ascii_lowercase()), "{text:?}");
             }
         }
         let short = &digest[1..];
+        let [wrong_open, wrong_close] = t::checksum_marks("ft-0123abce");
         for text in [
-            format!("{mark}{digest}"),
-            format!("{mark}{digest} "),
-            format!("{mark}{digest}  /tmp/a\r\n"),
-            format!("{mark}{digest}[ 1.2] usb\r\n  -"),
-            format!("{mark}\r\n{digest}  -\r\n"),
-            format!("{mark} {digest}  -\r\n"),
-            format!("{mark}{short}  -\r\n"),
-            format!("{mark}0{digest}  -\r\n"),
-            format!("{mark}{short}é  -\r\n"),
-            format!("{}{digest}  -\r\n", t::checksum_mark("ft-0123abce")),
+            format!("{open}{digest}"),
+            format!("{open}{digest}\r\n"),
+            format!("{open}{digest}  -\r\n"),
+            format!("{open}{digest}  -{close}"),
+            format!("{open}{other}\r\n{digest}{close}"),
+            format!("{open}{other}  -\r\n{digest}{close}"),
+            format!("{open}{digest}[ 1.2] usb\r\n{close}"),
+            format!("{open}\r\n{digest}{close}"),
+            format!("{open} {digest}{close}"),
+            format!("{open}{short}{close}"),
+            format!("{open}0{digest}{close}"),
+            format!("{open}{short}é{close}"),
+            format!("{wrong_open}{digest}{close}"),
+            format!("{open}{digest}{wrong_close}"),
+            format!("{open}{close}"),
+            format!("{digest}{close}"),
             format!("{digest}  -\r\n"),
-            mark.clone(),
         ] {
             assert_eq!(checksum_in(&text, id), None, "{text:?}");
         }
@@ -236,13 +241,13 @@ mod tests {
 
     /// 回顯在任何位置被另一段文字打斷，都湊不出標記。
     #[test]
-    fn echo_never_contains_the_checksum_mark() {
+    fn echo_never_contains_the_checksum_marks() {
         let id = "ft-0123abcd";
         let cmd = t::checksum_command("/tmp/a", id);
         for at in (0..=cmd.len()).filter(|at| cmd.is_char_boundary(*at)) {
             for log in ["", "0123456789abcdef0123456789abcdef  -\r\n", "=0123456789abcdef0123456789abcdef  -\r\n"] {
                 let text = format!("{}{log}{}", &cmd[..at], &cmd[at..]);
-                assert!(!text.contains(&t::checksum_mark(id)), "{text}");
+                assert!(!text.contains(&t::checksum_marks(id)[0]), "{text}");
             }
         }
     }

@@ -178,11 +178,11 @@ class DaemonAttachableTarget(FakeTarget):
             )
             return b"SW_XFER_CHUNK_42\r\n"
 
-        marked = re.search(r"^\(s=\$\(md5sum < ('[^']+'|[^ ]+)\) && .* (\S+) \"\$s\" 'SW_XFER_MD5_'", command)
+        marked = re.search(r"^\(s=\$\(md5sum < ('[^']+'|[^ ]+)\) && .* \"\$\{s%% \*\}\" (\S+) 'SW_XFER_MD5_'", command)
         if marked:
             data = self.remote_files.get(marked.group(1).strip("'"), b"")
             md5 = hashlib.md5(data).hexdigest()
-            return f"SW_{marked.group(2)}={md5}  -\r\nSW_XFER_MD5_42\r\n".encode("ascii")
+            return f"SW_{marked.group(2)}={md5}={marked.group(2)}\r\nSW_XFER_MD5_42\r\n".encode("ascii")
 
         digest = re.search(r"^md5sum ('[^']+'|[^ ]+) &&", command)
         if digest:

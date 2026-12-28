@@ -122,20 +122,20 @@ pub fn md5_command(path: &str) -> String {
     format!("md5sum {} && {}", shlex_quote(path), runtime_sentinel("SW_XFER_MD5_"))
 }
 
-/// 引擎讀 checksum 的命令：印出 [`checksum_mark`]、緊接 `md5sum` 的輸出，下一行是結果標記（同 [`with_status`]，42 加上
+/// 引擎讀 checksum 的命令：digest 印在 [`checksum_marks`] 兩個標記中間，下一行是結果標記（同 [`with_status`]，42 加上
 /// 結束碼）。`id` 為本次傳輸的 cmd_id 前綴，帶隨機值。
 ///
 /// - 標記與 digest 由同一個 `printf` 印出：先印標記再執行 `md5sum`，計算大檔期間的 log 就會插在兩者中間。
-/// - `md5sum` 讀 stdin，印出的檔名固定是 `-`；帶路徑時 GNU 會跳脫 `\` 與換行，busybox 不會。
+/// - `md5sum` 讀 stdin：帶路徑時 GNU 會跳脫 `\` 與換行，busybox 不會。它的分隔與檔名（`  -`、` *-`，有的不印）由板子去掉。
 /// - 路徑不放在 `"$(…)"` 裡：互動 bash 會展開雙引號裡的 `!`。變數在子 shell 裡，不影響操作者的 shell。
 pub fn checksum_command(path: &str, id: &str) -> String {
     let path = shlex_quote(path);
-    format!("(s=$(md5sum < {path}) && :; printf 'SW_%s=%s\\n%s\\n' {id} \"$s\" 'SW_XFER_MD5_'$((42+$?)))")
+    format!("(s=$(md5sum < {path}) && :; printf 'SW_%s=%s=%s\\n%s\\n' {id} \"${{s%% *}}\" {id} 'SW_XFER_MD5_'$((42+$?)))")
 }
 
-/// [`checksum_command`] 的輸出中緊接在 digest 之前的文字。命令文字裡是拆開寫的，回顯裡不會有。
-pub fn checksum_mark(id: &str) -> String {
-    format!("SW_{id}=")
+/// [`checksum_command`] 的輸出中緊接在 digest 前、後的文字。命令文字裡是拆開寫的，回顯裡不會有。
+pub fn checksum_marks(id: &str) -> [String; 2] {
+    [format!("SW_{id}="), format!("={id}")]
 }
 
 pub fn mv_command(source_path: &str, remote_path: &str) -> String {

@@ -58,18 +58,17 @@
 //! J5「結果標記以外還要讀回來的東西」。標記說明命令成功之後，md5 還要讀 checksum；探測沒有標記時，還要分辨 shell 錯誤是不是
 //! 這次的。
 //!
-//! checksum 由板子印在這次傳輸專屬的標記後面（帶隨機值，在命令文字裡是拆開寫的），只有一條取值規則：**標記緊接 32 個十六進位
-//! 字元，再接 md5sum 自己的分隔與檔名**。命令讓 md5sum 讀 stdin，檔名固定是 `-`，與遠端路徑無關；只印 digest 的 md5sum 後面
-//! 直接是換行。
+//! checksum 由板子印在這次傳輸專屬的兩個標記中間（帶隨機值，在命令文字裡是拆開寫的），只有一條取值規則：**前標記、32 個十六
+//! 進位字元、後標記緊緊相接**。命令讓 md5sum 讀 stdin，與遠端路徑無關；md5sum 自己的分隔與檔名由板子去掉。
 //!
 //! | RX | checksum |
 //! |---|---|
-//! | 標記緊接 digest 與 `  -`（或換行） | 這個 digest |
+//! | 前標記、digest、後標記相接；md5sum 印的是 `<digest>`、`<digest>  -` 或 `<digest> *-` | 這個 digest |
 //! | 同上，另有別的 digest：回顯之前或之後、行首、`<digest>  <同一個路徑>`、檔名本身 | 同上，別的都不看 |
-//! | 同上，標記黏在任何字元後面（空格、冒號、十六進位字元、prompt），或後面直接接 log | 同上 |
+//! | 同上，前標記黏在任何字元後面（空格、冒號、十六進位字元、prompt），或後面直接接 log | 同上 |
 //! | 路徑含單引號、空白、`\\`、換行、`!`、`#`，或就是 32 個十六進位字元 | 同上 |
 //! | shell 開了 `set -x`，命令的追蹤先印出結果標記 | 同上 |
-//! | 標記與 digest 之間、digest 中間、digest 與檔名之間被 log 插斷，log 本身可能是格式正確的一行 | 讀不到 |
+//! | 標記中間、標記與 digest 之間、digest 中間被 log 插斷，log 本身可能是單獨一個 digest 或格式正確的一行 | 讀不到 |
 //! | 不是剛好 32 個十六進位字元 | 讀不到 |
 //! | 只有別的 digest，沒有標記 | 讀不到 |
 //!
@@ -957,14 +956,14 @@ fn j3_prompt_seen_only_in_part_still_ends_a_started_pull() {
 /// 別的檔案（或舊內容）的 digest。
 const OTHER: &str = "00000000000000000000000000000000";
 
-/// 假 shell 對讀 checksum 命令的輸出 → `(digest 之前, digest, digest 之後, 結果標記與 prompt)`。
+/// 假 shell 對讀 checksum 命令的輸出 → `(前標記, digest, 後標記, 結果標記與 prompt)`。
 fn checksum_parts(out: &str) -> (&str, &str, &str, &str) {
     let (line, rest) = out.split_once('\n').expect("md5sum 的輸出");
     let at = line.find(&templates::md5_hex(DATA)).expect("檔案內容的 digest");
     (&line[..at], &line[at..at + 32], &line[at + 32..], rest)
 }
 
-/// `(標記, digest, 分隔與檔名, 遠端路徑) -> 結果標記之前的輸出`。
+/// `(前標記, digest, 後標記, 遠端路徑) -> 結果標記之前的輸出`。
 type ChecksumOutput = fn(&str, &str, &str, &str) -> String;
 
 /// 每一列各跑 push 與 pull、有回顯與沒有回顯。
@@ -987,9 +986,10 @@ fn each_checksum(rows: &[(&str, ChecksumOutput)], expect: Result<(), &'static st
     assert!(wrong.is_empty(), "應為 {expect:?}：\n{}", wrong.join("\n"));
 }
 
-/// 標記緊接的 digest 就是答案，前後有什麼別的輸出都不影響。
+/// 兩個標記中間的 digest 就是答案，前後有什麼別的輸出都不影響。md5sum 自己的分隔與檔名在真的 shell 上驗，見
+/// [`j5_failed_command_does_not_end_an_errexit_shell`]。
 #[test]
-fn j5_checksum_is_the_one_behind_the_mark() {
+fn j5_checksum_is_the_one_between_the_marks() {
     each_checksum(
         &[
             ("之後的 log 含有別的 digest", |m, d, n, _| format!("{m}{d}{n}\r\n[worker] {OTHER} verified\r\n")),
@@ -999,22 +999,19 @@ fn j5_checksum_is_the_one_behind_the_mark() {
             ("之前的 log 以 digest 開頭", |m, d, n, _| format!("{OTHER} old\r\n{m}{d}{n}\r\n")),
             ("之前的 log 在行首、同一個路徑", |m, d, n, p| format!("{OTHER}  {p}\r\n{m}{d}{n}\r\n")),
             ("之前的 log 也是從 stdin 讀的", |m, d, n, _| format!("{OTHER}  -\r\n{m}{d}{n}\r\n")),
-            ("只印 digest", |m, d, _, _| format!("{m}{d}\r\n")),
-            ("只印 digest，之後的 log 是同一個路徑", |m, d, _, p| format!("{m}{d}\r\n[worker] {OTHER}  {p}\r\n")),
-            ("二進位模式的分隔", |m, d, n, _| format!("{m}{d} *{}\r\n", &n[2..])),
             ("黏在以空格結尾的 log 後面", |m, d, n, _| format!("{PARTIAL_LOG}{m}{d}{n}\r\n")),
             ("黏在以冒號結尾的 log 後面", |m, d, n, _| format!("[worker] online:{m}{d}{n}\r\n")),
             ("黏在十六進位字元後面", |m, d, n, _| format!("[worker] id={OTHER}{m}{d}{n}\r\n")),
             ("黏在反斜線後面", |m, d, n, _| format!("\\{m}{d}{n}\r\n")),
             ("接在遲到的 prompt 後面", |m, d, n, _| format!("# {m}{d}{n}\r\n")),
             ("後面直接接 log", |m, d, n, _| format!("{m}{d}{n}{LOG}")),
-            ("set -x 的追蹤", |m, d, n, _| format!("+ printf %s '{d}{n}' SW_XFER_MD5_42\r\n{m}{d}{n}\r\n")),
+            ("set -x 的追蹤", |m, d, n, _| format!("+ printf %s {OTHER} {d} SW_XFER_MD5_42\r\n{m}{d}{n}\r\n")),
         ],
         Ok(()),
     );
 }
 
-/// 標記之後讀不出完整的 digest：回讀不到，不得改用別的 digest。
+/// 兩個標記中間不是剛好一個 digest：回讀不到，不得改用別的 digest。
 #[test]
 fn j5_interrupted_checksum_is_not_replaced_by_another_one() {
     each_checksum(
@@ -1031,6 +1028,7 @@ fn j5_interrupted_checksum_is_not_replaced_by_another_one() {
                 format!("{m}{}[worker] {OTHER}  {p}\r\n{}{n}\r\n", &d[..16], &d[16..])
             }),
             ("digest 之後立即插進 log", |m, d, n, p| format!("{m}{d}[worker] {OTHER}  {p}\r\n{n}\r\n")),
+            ("後標記從中間斷開", |m, d, n, _| format!("{m}{d}{}{LOG}{}\r\n", &n[..4], &n[4..])),
             ("少一個字元", |m, d, n, p| format!("{m}{}{n}\r\n{OTHER}  {p}\r\n", &d[1..])),
             ("多一個字元", |m, d, n, p| format!("{m}{d}0{n}\r\n{OTHER}  {p}\r\n")),
             ("連續 64 個字元", |m, d, n, p| format!("{m}{d}{OTHER}{n}\r\n{OTHER}  {p}\r\n")),
@@ -1077,15 +1075,11 @@ fn j5_checksum_does_not_depend_on_the_remote_path() {
     }
     for remote in named {
         for fold in FOLDS {
-            for digest_only in [false, true] {
-                let (reply, _) = transfer_named(true, &remote, "-md5", move |cmd, out| {
-                    let (before, rest) = cmd.split_at(cmd.find(NAME).expect("命令裡的檔名"));
-                    let (mark, digest, name, result) = checksum_parts(out);
-                    let name = if digest_only { "" } else { name };
-                    at_once(&[&format!("{before}{fold}{rest}\r\n{mark}{digest}{name}\r\n{result}")])
-                });
-                assert!(is_ok(&reply), "{remote}，折行 {fold:?}，只印 digest：{digest_only}：{reply:?}");
-            }
+            let (reply, _) = transfer_named(true, &remote, "-md5", move |cmd, out| {
+                let (before, rest) = cmd.split_at(cmd.find(NAME).expect("命令裡的檔名"));
+                at_once(&[&format!("{before}{fold}{rest}\r\n{out}")])
+            });
+            assert!(is_ok(&reply), "{remote}，折行 {fold:?}：{reply:?}");
         }
     }
 }
@@ -1190,7 +1184,7 @@ fn j5_shell_error_quoting_the_command_is_still_reported() {
 }
 
 /// 真的互動 shell 開了 `set -e`：命令失敗時照樣印出失敗標記，shell 不退出，下一行照常執行。checksum 命令另外核對讀到的
-/// digest：檔案在時就是它的內容，與路徑無關；不存在、是目錄，或沒有 md5sum 時讀不到。
+/// digest：檔案在時就是它的內容，與路徑、md5sum 印出的分隔與檔名都無關；不存在、是目錄，或沒有 md5sum 時讀不到。
 #[cfg(all(test, unix))]
 #[test]
 fn j5_failed_command_does_not_end_an_errexit_shell() {
@@ -1239,7 +1233,10 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
     for step in [decoder(), encoder(), md5("moved")] {
         steps.push(("PATH=/nonexistent", step, false));
     }
+    // 各種 md5sum 讀 stdin 時的輸出。
     let digest = templates::md5_hex(b"ABCABC");
+    let formats = ["", "  -", " *-", "  "].map(|name| format!("md5sum() {{ printf '%s\\n' '{digest}{name}'; }}"));
+    steps.extend(formats.iter().map(|setup| (setup.as_str(), md5("moved"), true)));
     for shell in [vec!["sh", "-i"], vec!["bash", "--norc", "-i"]] {
         // setsid：從終端執行測試時，互動 shell 不得接管那個終端。HOME：沒有設定時 bash 會自己查出使用者的家目錄，結束時
         // 把這些命令寫進 `~/.bash_history` 並截短它。
