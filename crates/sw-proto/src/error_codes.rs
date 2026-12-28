@@ -167,7 +167,7 @@ pub enum ErrorCode {
     SessionQueueFull,
     /// session 恢復中（RECOVERING），操作暫不可用
     SessionRecovering,
-    /// 前一場分享仍在執行，或 RX 紀錄尚未處置
+    /// 已有一場分享、RX 紀錄尚未處置、無法確認有沒有分享，或連線端的代號還沒清完
     ShareCleanupPending,
     /// 已認證分享的私有 daemon 無法提供狀態或命令結果
     ShareDaemonDown,

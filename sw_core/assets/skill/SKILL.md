@@ -557,7 +557,7 @@ systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 
 | `SESSION_NOT_READY` | rpc、rec／posix、windows | 視情況 | session 狀態不符（非 READY，或 bridge 不存在）；session.attach／session.recover 失敗時另附 last_error、last_error_detail；passthrough ATTACHED 時附 passthrough_ready_in_s | session.attach／session.recover 失敗時先讀 last_error、last_error_detail 並依 Session last_error 表處置；終態值勿反覆重試，其他暫時狀況可等待 READY 後再重試 |
 | `SESSION_QUEUE_FULL` | rpc／posix、windows | 是 | session 已接受或執行中的命令（含已 cancel 但 worker 仍執行）達 256 筆上限 | 等待排隊命令完成後重試 |
 | `SESSION_RECOVERING` | rpc、rec／posix、windows | 是 | session 恢復中（RECOVERING），操作暫不可用 | 等待恢復完成（session get_state 不再顯示 RECOVERING）後重試 |
-| `SHARE_CLEANUP_PENDING` | proc／windows | 視情況 | 前一場分享仍在執行，或 RX 紀錄尚未處置 | 執行 share stop --keep-log 或 --discard-log |
+| `SHARE_CLEANUP_PENDING` | proc／posix、windows | 視情況 | 已有一場分享、RX 紀錄尚未處置、無法確認有沒有分享，或連線端的代號還沒清完 | 依 message 處理後執行 share stop --keep-log 或 --discard-log；連線端用 connect <代號> --close |
 | `SHARE_DAEMON_DOWN` | proc／posix、windows | 視情況 | 已認證分享的私有 daemon 無法提供狀態或命令結果 | 由分享端確認授權與連線；不自動重送 submit |
 | `SHARE_DEVICE_EXCLUDED` | proc／posix、windows | 修正參數後 | 私有分享目標命中排除條件，或無法完整驗證限制；初掃前拒絕啟動 | 檢查私有設定中的排除規則與實體 COM；不可停用排除規則來繼續分享 |
 | `SHARE_ENDED` | proc／posix、windows | 視情況 | 僅依內層已認證的結束通知回報；傳輸中斷不能推論分享已停止 | 檢查 benches 的證據狀態；重新取得分享或 connect <代號> --close |

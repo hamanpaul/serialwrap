@@ -1102,16 +1102,16 @@ codes:
     status: IMPLEMENTED
     rust_only: true
     reachable: true
-    scope: {interfaces: [proc], methods: [serialwrap-share], platforms: [windows]}
-    meaning: "前一場分享仍在執行，或 RX 紀錄尚未處置"
+    scope: {interfaces: [proc], methods: [serialwrap-share, serialwrap-share-client], platforms: [posix, windows]}
+    meaning: "已有一場分享、RX 紀錄尚未處置、無法確認有沒有分享，或連線端的代號還沒清完"
     side_effect: "不開 COM；保留既有紀錄"
     retryable: "conditional"
     uart_tx: none
-    agent_action: "執行 share stop --keep-log 或 --discard-log"
+    agent_action: "依 message 處理後執行 share stop --keep-log 或 --discard-log；連線端用 connect <代號> --close"
     extra_fields: []
-    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface"]
+    contract_tests: ["tests/test_share_host_contract.py::test_host_contract_is_a_private_rust_surface", "tests/test_share_client_contract.py::test_unfinished_cleanup_is_reported_by_both_ends"]
     behavior_change: []
-    sources: ["crates/sw-share/src/host/mod.rs"]
+    sources: ["crates/sw-share/src/host/mod.rs", "crates/sw-share/src/client_main.rs"]
 
   - code: SHARE_DAEMON_DOWN
     status: IMPLEMENTED

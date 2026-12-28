@@ -13,7 +13,7 @@
 **已安裝 serialwrap**：執行 `serialwrap share COM5 --profile prpl-template`。安裝包不含隧道程式，第一次使用前先放好（貼進 PowerShell）：
 
 ```powershell
-$dir = "$env:TEMP\serialwrap-share-$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
+$dir = "$([Environment]::GetFolderPath('UserProfile'))\AppData\Local\serialwrap-share-$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
 New-Item -ItemType Directory -Force $dir | Out-Null
 Invoke-WebRequest https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-windows-amd64.exe -OutFile "$dir\cloudflared.exe"
 ```
@@ -46,17 +46,19 @@ serialwrap connect share-<代號> --close  # 結束自己這一端
 
 兩種連線方式擇一。直接貼上那一行時，連線碼會出現在行程參數與 shell history，同一台主機的其他使用者執行 `ps` 就看得到；**主機有其他使用者時，請用 `--code-stdin`**。
 
-斷線會自動重連。回 `SHARE_OUTCOME_UNKNOWN` 表示命令可能已經執行，請先確認板子狀態再決定要不要重送。回 `SESSION_RECOVERING` 表示分享端暫時沒有回應，這個要求沒有送到板子，稍候再試即可。
+斷線會自動重連。回 `SHARE_OUTCOME_UNKNOWN` 表示命令可能已經執行，請先確認板子狀態再決定要不要重送。回 `SESSION_RECOVERING` 表示分享端暫時沒有回應，這個要求沒有送到板子，稍候再試即可。`--close` 回 `SHARE_CLEANUP_PENDING` 表示連線已中斷但沒有清完，照訊息排除原因後再執行一次同一個命令。
 
 ## 停止（Windows）
 
-在分享的視窗按 Ctrl+C，或在另一個視窗執行 `serialwrap share stop`。免安裝的人把原來那一行最後的 COM 與選項換成 `-Stop`。
+在分享的視窗按 Ctrl+C，或在另一個視窗執行 `serialwrap share stop`。免安裝的人把原來那一行最後的 COM 與選項換成 `-Stop`。同一個 Windows 使用者的任何視窗都可以，包含以系統管理員身分執行的；分享還停在選擇 COM 的清單時也能停。
 
 視窗被關掉、程式被強制結束或重開機之後，也是執行同一個停止命令。它會先撤銷授權並釋放 COM，再處置 RX 紀錄，然後清掉殘留：
 
 - 只終止能以建立時間與程式路徑證明屬於這場分享的行程；證明不了就保留並說明。
 - 還沒決定去留的 RX 紀錄不會被刪。用 `--keep-log 檔案` 保留，或用 `--discard-log` 丟棄。先前已保留過而且檔案還在時，不會再依新位置另存一份，會告訴你它在哪裡。
 - 檔案被其他程式占用時先保留，占用解除後再執行一次即可。
+- 只有確定沒有分享時才會說沒有。回 `SHARE_CLEANUP_PENDING` 表示還沒處理完，或查不出來；照訊息排除原因後再執行一次。
+- 一次只處置一場。執行途中若已換成下一場分享，會保留它並告訴你，不會動到它的紀錄。
 
 ## 受邀者能做什麼
 
@@ -74,5 +76,5 @@ serialwrap connect share-<代號> --close  # 結束自己這一端
 - **內容經過 Cloudflare Quick Tunnel，但另有一層端對端加密。** 業者看得到網址、IP、時間與流量大小，看不到命令、輸出與連線碼。
 - **本機的 telnet 入口沒有密碼。** 只綁 `127.0.0.1`，但同一台 Windows 上的其他程式都連得到；不要在有不信任使用者的共用主機上分享。
 - **RX 紀錄可能含密碼與板端資料。** 分享期間暫存在只限你存取的目錄，選擇保留時才會匯出，轉寄前請先檢查。
-- **換了裝置就不沿用授權。** 分享用的 daemon 中途結束時，只有能以 USB 序號確認是同一個裝置才會接回；沒有可辨識序號的埠（例如 com0com 虛擬埠與部分 CH340）會停止分享，請重新分享一次。
+- **換了裝置就不沿用授權。** 分享用的 daemon 中途結束時，只有能以 USB 序號確認是同一個裝置才會接回，多通道轉接器（例如 FT2232、FT4232）還要是同一個通道；沒有可辨識序號的埠（例如 com0com 虛擬埠與部分 CH340）會停止分享，請重新分享一次。
 - **無法證明是同一塊板就停止。** 開始分享前先插好板子，分享期間不要拔插。Windows 剛看到這個 COM 時若還讀不出 USB 身分，之後才讀到的身分一律不採信，分享會停止；重新執行一次即可。同一個 USB 孔換上同型號、沒有序號的板子，Windows 給的身分完全相同；讀不出 USB 身分的埠（例如 com0com 虛擬埠）也一樣。這兩種程式都分不出來，換板前請先停止分享。
