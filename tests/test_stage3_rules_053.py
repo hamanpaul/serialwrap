@@ -12,6 +12,7 @@ import yaml
 
 import fakes_ab_diff as fakes
 from tools.stage3.ab_diff import diff_l15, load_rules
+from tools.stage3.reason_codes import HarnessError
 
 pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,14 +86,44 @@ def test_expected_difference_has_exact_direction_and_scope(tmp_path, kind, varia
 def test_activity_timestamp_preserves_null_and_presence(tmp_path, field, value, variant):
     left = {"ok": True, "session": _session(**{field: None})}
     right = {"ok": True, "session": _session(**{field: value})}
-    argv = ["session", "state", "--selector", "COM0"]
+    argv = ["session", "activity", "--selector", "COM0"]
     if variant == "reverse":
         left, right = right, left
     elif variant == "missing":
         left["session"].pop(field)
     elif variant == "other-command":
         argv = ["device", "attach", "--selector", "COM0"]
-    result = _compare(tmp_path, CASES["activity"], argv, left, right)
+    result = _compare(tmp_path, "l15-dut-silent", argv, left, right)
+    assert bool(result["differences"]) is (variant != "approved")
+
+
+@pytest.mark.parametrize("command,case", [
+    (["session", "console-attach"], "hk-01-special-keys-raw"),
+    (["session", "console-detach"], "hk-01-special-keys-raw"),
+    (["session", "console-list"], "hk-01-special-keys-raw"),
+    (["session", "interactive-open"], "l15-context-switch-deferred-input"),
+    (["session", "recover"], "l15-context-switch-deferred-input"),
+    (["session", "activity"], "l15-dut-silent"),
+    (["device", "attach"], "l15-exclusive-open"),
+    (["device", "release"], "l15-exclusive-open"),
+    (["cmd", "submit"], "l15-reboot-min-guard"),
+])
+@pytest.mark.parametrize("variant", ["approved", "reverse", "other-listed-case", "missing"])
+def test_activity_scopes_include_observed_commands_only(tmp_path, command, case, variant):
+    left = {"ok": True, "session": _session(last_tx_age_s=None)}
+    right = {"ok": True, "session": _session(last_tx_age_s=0.1)}
+    rc = 0
+    if command == ["cmd", "submit"]:
+        rc = 2
+        for response in [left, right]:
+            response.update(ok=False, error_code="AUTOBOOT_QUIET")
+    if variant == "reverse":
+        left, right = right, left
+    elif variant == "other-listed-case":
+        case = "sm-01-attach-to-ready"
+    elif variant == "missing":
+        left["session"].pop("last_tx_age_s")
+    result = _compare(tmp_path, case, [*command, "--selector", "COM0"], left, right, rc=rc)
     assert bool(result["differences"]) is (variant != "approved")
 
 
@@ -167,7 +198,7 @@ def test_new_rule_kinds_have_closed_schema_and_runtime_validation(tmp_path):
         broken = {**rules, "expected_differences": invalid}
         path = tmp_path / "bad-rules.yaml"
         path.write_text(yaml.safe_dump(broken))
-        with pytest.raises(ValueError):
+        with pytest.raises(HarnessError):
             load_rules(path)
 
 
