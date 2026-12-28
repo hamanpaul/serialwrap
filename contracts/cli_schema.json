@@ -3575,6 +3575,9 @@
         "console_url",
         "expires_at"
       ],
+      "running_optional": [
+        "log_pending"
+      ],
       "idle": [
         "ok",
         "active",
@@ -3594,7 +3597,8 @@
         "stopping"
       ],
       "choosing": "還在等使用者從清單選擇 COM；com 為 null，stop 會立即取消它",
-      "unanswered": "分享仍持有鎖但沒有回答時只回 ok、active、com、phase=starting"
+      "unanswered": "分享仍持有鎖但沒有回答時只回 ok、active、com、phase=starting",
+      "order": "固定位置與舊位置都看完才回答，仍在執行的優先；另一處還有 RX 紀錄待處置時附 log_pending=true，位置與 COM 寫在 stderr"
     },
     "stop": {
       "required": [
@@ -3604,7 +3608,8 @@
         "com",
         "log",
         "skipped_records"
-      ]
+      ],
+      "target": "只處置命令開始時就讀到記錄的那一場，兩處都有時先處置仍在執行的。還讀不到記錄（正在啟動或剛換場），或等待期間換成另一場而且仍在執行時，不停止也不處置，回 SHARE_CLEANUP_PENDING"
     },
     "exit_codes": {
       "0": "公布後停止或到期；stop／status 成功",
@@ -3649,7 +3654,7 @@
       "authorization_expired"
     ],
     "reconnect": "只重建傳輸／resume；1、2、4…30 秒加 0..250ms 抖動；submit 永不自動重送。",
-    "rollback": "記憶失敗停止本次代理並移除本次 socket；close 只清除仍指向本次 endpoint 的記憶，lease 證明已退出才補清。先確認記憶已清除，才刪除代號的目錄；做不到時保留目錄並回 SHARE_CLEANUP_PENDING，同一個 close 可以重試。",
+    "rollback": "記憶失敗停止本次代理並移除本次 socket；close 只清除仍指向本次 endpoint 的記憶，lease 證明已退出才補清。先確認記憶已清除，才刪除代號的目錄；做不到時保留目錄並回 SHARE_CLEANUP_PENDING，同一個 close 可以重試。目錄內的記錄讀不到，或代號、endpoint 不是這一個時，不要求停止也不刪除任何東西，同樣回 SHARE_CLEANUP_PENDING；只有確定沒有記錄才當成清到一半的代號繼續清完。",
     "errors": [
       "SHARE_INVITE_INVALID",
       "SHARE_TUNNEL_UNREACHABLE",

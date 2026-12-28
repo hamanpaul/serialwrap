@@ -74,8 +74,13 @@ PS> serialwrap share stop --discard-log
 | 兩處都確定沒有分享 | 回報沒有，成功 | `enter_at_the_port_list_cancels_and_leaves_no_record` |
 | 舊版位置（`%TEMP%\serialwrap-share-<使用者 SID>`）還有分享 | 看得到也停得掉；處置完之前不能再開一場 | `a_share_in_the_old_place_is_reported_refuses_another_one_and_can_be_stopped` |
 | 兩處各有一場 | 一個命令處置一場，另一場還在時不回成功 | `shares_in_both_places_are_settled_one_command_at_a_time` |
+| 一處待處置、另一處仍在執行 | 狀態回報仍在執行的那一場並附 `log_pending: true`，待處置的位置與 COM 寫在 stderr；停止也先停它 | `a_running_share_comes_before_a_leftover_in_the_other_place` |
+| 一處的記錄讀不懂、另一處仍在執行 | 狀態照常回報仍在執行的那一場；停止處置它之後回 `SHARE_CLEANUP_PENDING`，說明紀錄存放位置與讀不懂的是哪個檔案 | `an_unreadable_record_in_one_place_does_not_hide_the_share_in_the_other` |
+| 兩個位置是同一個目錄的不同名稱 | 當成一處 | `two_names_of_the_same_place_are_one_place` |
 | 任一處無法確認（權限不足、被別的檔案占住） | `SHARE_CLEANUP_PENDING` 並指出是哪一處 | `a_place_that_cannot_be_checked_is_never_reported_as_no_share` |
-| 取得鎖時已是下一場分享 | 保留下一場並說明 | `stop_that_gets_the_lock_late_never_touches_the_next_share` |
+| 有分享在執行，但還沒寫下記錄或剛換場，認不出是哪一場 | 最多等兩秒；不停止也不處置，回 `SHARE_CLEANUP_PENDING`，再執行一次即可 | `src/host/native.rs` 的 `a_stop_during_start_up_never_*`、`a_stop_that_first_read_a_broken_record_never_adopts_a_later_one` |
+| 等待期間換成另一場，而且它仍在執行 | 不停止也不處置，回 `SHARE_CLEANUP_PENDING` | `stop_never_reports_success_while_another_share_is_running` |
+| 取得鎖時已是下一場分享（沒有在執行） | 保留下一場並說明 | `stop_that_gets_the_lock_late_never_touches_the_next_share` |
 
 `%TEMP%` 每個視窗可能不同，只能找到「這個視窗的 `%TEMP%`」之下的舊版殘留。
 
@@ -228,7 +233,7 @@ serialwrap connect share-<代號> --close
 
 `benches` 的臨時列有 `temporary:true`、`alive` 與 `state`。`connected` 表示最近一次認證／健康查詢成功；`unreachable` 是傳輸失敗，`revoked` 是經認證收到續連拒絕，`daemon_down` 須由閘道提供子 daemon 退出證據，`ended` 須有已認證結束通知，由閘道在正式停止時送出。單獨撤權、停止當下尚未完成認證或續連，或通知未送達時，只會看到 `revoked` 或 `unreachable`；失聯不能當成已停止。`authorization_expired` 是本機代理已達八小時上限。
 
-重複 connect 同一分享回同代號；續連秘密只留在原 helper 記憶體，程序崩潰後不能恢復該秘密。短暫斷線只重建傳輸及認證，1、2、4 秒倍增至 30 秒並加抖動；可能已送達的 submit 回 `SHARE_OUTCOME_UNKNOWN`，請勿自動重送。代號失效時不會連到本機 daemon。`--close` 拆除本機代理及仍屬於它的 endpoint 記憶；先確認記憶已清除，才刪除代號的目錄，做不到時回 `SHARE_CLEANUP_PENDING`，排除原因後再執行一次即可；分享端授權仍由 owner 停止。崩潰補清須取得本次 lifetime lease，不能靠 PID 猜測。
+重複 connect 同一分享回同代號；續連秘密只留在原 helper 記憶體，程序崩潰後不能恢復該秘密。短暫斷線只重建傳輸及認證，1、2、4 秒倍增至 30 秒並加抖動；可能已送達的 submit 回 `SHARE_OUTCOME_UNKNOWN`，請勿自動重送。代號失效時不會連到本機 daemon。`--close` 拆除本機代理及仍屬於它的 endpoint 記憶；先確認記憶已清除，才刪除代號的目錄，做不到時回 `SHARE_CLEANUP_PENDING`，排除原因後再執行一次即可；目錄內的記錄讀不到或寫的是別的代號時，不停止也不刪除任何東西，同樣回 `SHARE_CLEANUP_PENDING` 並指出是哪個檔案；分享端授權仍由 owner 停止。崩潰補清須取得本次 lifetime lease，不能靠 PID 猜測。
 
 固定 bench 仍使用原本的 SSH 流程與輸出。Python 0.4.x 與 `contracts/cli_help/` golden 不新增這些 Rust 擴充。
 

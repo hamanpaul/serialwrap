@@ -48,6 +48,7 @@ def test_work_directory_is_described_as_the_fixed_place():
     assert "TEMP" not in host["state"] and "AppData\\Local\\serialwrap-share-" in host["state"]
     assert "舊版" in host["old_state"] and "SHARE_CLEANUP_PENDING" in host["no_share"]
     assert host["status"]["phase"][0] == "choosing"
+    assert host["status"]["running_optional"] == ["log_pending"] and "仍在執行的優先" in host["status"]["order"]
     assert "TEMP" not in _read("docs/share.md")
     # 第 1～10 節是核可當時的設計全文，不隨實作改寫。
     guide = _read("docs/share-uart.md").split("\n## 1. 結論與範圍切分", 1)[0]
