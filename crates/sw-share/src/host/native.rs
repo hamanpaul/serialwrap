@@ -804,6 +804,8 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
     home.finish(&LogChoice::Ask).map_err(|f| Failure::new(f.code, format!("前一場分享尚未處置，未開啟任何 COM。{}", f.message)))?;
     share_host::bind_lifetime().map_err(|_| Failure::new(DAEMON_DOWN, "無法綁定子程序壽命，未開啟任何 COM"))?;
     let rules = site.exclusions()?;
+    // 在列出或核對 COM 之前就記下各埠是哪一塊板；使用者考慮期間換板，之後的核對會發現不同。
+    let mut seen = read_usb_identities(&*site.registry);
     let com = match &options.com {
         Some(com) => target::check(com, &site.registry, &rules)?,
         None => match choose(site, &rules)? {
@@ -814,8 +816,8 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
             }
         },
     };
-    // 使用者剛選定；之後的每一步都以這一塊為準。
-    let approved = read_usb_identities(&*site.registry).remove(&com);
+    // 之後的每一步都以這一塊為準。
+    let approved = seen.remove(&com);
     let stop = Stop::default();
     let signalled = stop.clone();
     share_host::on_stop_signal(move || signalled.request()).map_err(|_| Failure::new(DAEMON_DOWN, "無法接管 Ctrl+C，未開啟任何 COM"))?;
