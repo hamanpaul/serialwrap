@@ -975,7 +975,7 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $name = "serialwrap-$env:VERSION-windows-x86_64"
           $out = Join-Path $env:RUNNER_TEMP "bundle\$name"
-          # mkbundle-windows.ps1 拒絕把輸出寫進原始碼樹（tag 路徑的 SOURCE_DIR 就是 repo 根目錄，dist\ 在其內）：
+          # 建包器拒絕把輸出寫進原始碼樹（tag 路徑的 SOURCE_DIR 就是 repo 根目錄，dist\ 在其內）：
           # zip 先寫到暫存目錄，建完再複製到 dist\，之後的驗證與上傳都用 dist\ 的檔案。
           $zipDir = Join-Path $env:RUNNER_TEMP 'windows-zip'
           New-Item -ItemType Directory -Path $zipDir -Force | Out-Null
