@@ -100,7 +100,10 @@ fn killed(child: &Mutex<Child>) -> bool {
 
 /// 本機元件與既有設定的位置。
 struct Site {
+    /// 本使用者固定的分享工作目錄；新的分享只放這裡。
     base: PathBuf,
+    /// 舊版的工作目錄，隨視窗的 `TEMP` 而變；只看有沒有那時留下的分享。
+    old: Option<PathBuf>,
     bin: PathBuf,
     config: Option<PathBuf>,
     registry: Arc<dyn RegistryView + Sync>,
@@ -115,11 +118,12 @@ impl Site {
             return Self::fake(Path::new(&path)).ok_or_else(|| Failure::new(UNSUPPORTED, "測試位置無法讀取"));
         }
         let base = share_host::base_dir().map_err(|_| Failure::new(UNSUPPORTED, "share 只能在 Windows 執行"))?;
+        let old = share_host::old_base_dir().ok().filter(|old| *old != base);
         let bin = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
             .ok_or_else(|| Failure::new(UNSUPPORTED, "找不到安裝目錄"))?;
         let platform = sw_pal::native_client();
         let config = user_config(&platform)?;
-        Ok(Self { base, bin, config: Some(config), registry: platform.registry, digest: PROVIDER_SHA256.into(), fake: None })
+        Ok(Self { base, old, bin, config: Some(config), registry: platform.registry, digest: PROVIDER_SHA256.into(), fake: None })
     }
     #[cfg(feature = "test-fakes")]
     fn fake(path: &Path) -> Option<Self> {
@@ -127,9 +131,22 @@ impl Site {
         let at = |key: &str| site[key].as_str().map(PathBuf::from);
         super::record::DIE_AFTER.store(site["die_after"].as_u64().unwrap_or(0) as u32, Ordering::SeqCst);
         Some(Self {
-            base: at("base")?, bin: at("bin")?, config: at("config"), registry: Arc::new(TestPorts(at("ports")?)),
+            base: at("base")?, old: at("old"), bin: at("bin")?, config: at("config"), registry: Arc::new(TestPorts(at("ports")?)),
             digest: site["digest"].as_str()?.into(), fake: Some(at("public")?),
         })
+    }
+    /// 已經存在的工作目錄。只有確定不存在才略過；看不到或不是只屬於目前使用者時失敗，不得當成沒有分享。
+    fn homes(&self) -> Result<Vec<Home>, Failure> {
+        let mut homes = Vec::new();
+        for base in std::iter::once(&self.base).chain(&self.old) {
+            match fs::symlink_metadata(base) {
+                Ok(_) => homes.push(Home::open(base)?),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Failure::new(CLEANUP_PENDING, format!(
+                    "無法確認 {} 是否還有分享（{}）；沒有停止或刪除任何東西，請確認可以讀取這個位置後再執行一次", base.display(), e.kind()))),
+            }
+        }
+        Ok(homes)
     }
     fn program(&self, name: &str) -> PathBuf {
         self.bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
@@ -796,14 +813,20 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         }
     }
     let home = Home::open(&site.base)?;
+    let homes = site.homes()?;
     if let LogChoice::Keep(path) = &options.log {
-        if home.holds(path).unwrap_or(true) {
-            return Err(Failure::new("INVALID_ARGS", format!("--keep-log 的目的檔必須在分享的工作目錄 {} 之外", site.base.display())));
+        if let Some(inside) = homes.iter().find(|home| home.holds(path).unwrap_or(true)) {
+            return Err(Failure::new("INVALID_ARGS", format!("--keep-log 的目的檔必須在分享的工作目錄 {} 之外", inside.path().display())));
         }
     }
     let Some(_lock) = lock(&home, Duration::from_secs(2))? else {
         return Err(Failure::new(CLEANUP_PENDING, "已有一場分享正在執行，未開啟任何 COM；請先執行 serialwrap share stop"));
     };
+    for old in homes.iter().filter(|other| other.path() != home.path()) {
+        if target(old)?.is_some() {
+            return Err(Failure::new(CLEANUP_PENDING, format!("{} 還有舊版留下的分享，未開啟任何 COM；請先執行 serialwrap share stop", old.path().display())));
+        }
+    }
     // 前一場沒有留下 RX 時直接清掉；有內容就必須先由使用者決定。
     home.finish(&LogChoice::Ask).map_err(|f| Failure::new(f.code, format!("前一場分享尚未處置，未開啟任何 COM。{}", f.message)))?;
     share_host::bind_lifetime().map_err(|_| Failure::new(DAEMON_DOWN, "無法綁定子程序壽命，未開啟任何 COM"))?;
@@ -887,9 +910,6 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
     }
 }
 
-fn exists(site: &Site) -> bool {
-    fs::symlink_metadata(&site.base).is_ok()
-}
 /// 停止命令開始時看到的分享，之後只處置這一場。`None` 表示確定沒有分享，也沒有待處置的記錄；
 /// 內層的 `None` 表示有分享在執行，但它的記錄還沒寫好。
 fn target(home: &Home) -> Result<Option<Option<String>>, Failure> {
@@ -905,12 +925,28 @@ fn target(home: &Home) -> Result<Option<Option<String>>, Failure> {
         Some(journal) => Ok(Some(before.is_err().then_some(journal.generation))),
     }
 }
+/// 一個命令只處置一場分享；另一個位置還有時回錯誤，不說全部停止。
 fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
-    if !exists(site) {
-        return Ok(json!({"ok":true}));
+    let homes = site.homes()?;
+    let mut done: Option<Value> = None;
+    for home in &homes {
+        let Some(target) = target(home)? else { continue };
+        if let Some(done) = done {
+            let kept = done["log"].as_str().map_or(String::new(), |path| format!("，RX 紀錄存放於 {path}"));
+            return Err(Failure::new(CLEANUP_PENDING, format!("已停止一場分享{kept}；{} 還有另一場，請再執行一次 serialwrap share stop", home.path().display())));
+        }
+        if let LogChoice::Keep(path) = choice {
+            // 匯出時會核對它自己的工作目錄；這裡補上另一個，那裡的內容之後也會被清理。
+            if let Some(other) = homes.iter().find(|other| other.path() != home.path() && other.holds(path).is_ok_and(|inside| inside)) {
+                return Err(Failure::new(CLEANUP_PENDING, format!("RX 紀錄不能放在分享的工作目錄 {} 內；沒有停止或刪除任何東西，請換一個位置再執行一次", other.path().display())));
+            }
+        }
+        done = Some(settle(home, target, choice)?);
     }
-    let home = Home::open(&site.base)?;
-    let Some(mut target) = target(&home)? else { return Ok(json!({"ok":true})) };
+    Ok(done.unwrap_or_else(|| json!({"ok":true})))
+}
+/// 停止並處置 `target` 那一場；之後才開始的分享不動。
+fn settle(home: &Home, mut target: Option<String>, choice: &LogChoice) -> Result<Value, Failure> {
     let end = Instant::now() + Duration::from_secs(60);
     let mut asked = false;
     let other = || {
@@ -918,14 +954,14 @@ fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
         Ok(json!({"ok":true}))
     };
     let _lock = loop {
-        if let Some(lock) = lock(&home, Duration::from_millis(300))? {
+        if let Some(lock) = lock(home, Duration::from_millis(300))? {
             break lock;
         }
         if let Ok(Some(journal)) = home.journal() {
             if *target.get_or_insert_with(|| journal.generation.clone()) != journal.generation {
                 return other();
             }
-            if !asked && ask_running(&home, &journal, json!({"op":"stop","log":*choice != LogChoice::Ask})).is_some() {
+            if !asked && ask_running(home, &journal, json!({"op":"stop","log":*choice != LogChoice::Ask})).is_some() {
                 say("已要求停止，正在撤銷授權並釋放 COM……");
                 asked = true;
             }
@@ -938,7 +974,7 @@ fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
     if home.journal()?.is_some_and(|now| Some(now.generation) != target) {
         return other();
     }
-    let done = dispose(&home, choice, &Stop::default());
+    let done = dispose(home, choice, &Stop::default());
     if let (LogChoice::Keep(wanted), Ok(done)) = (choice, &done) {
         // 之前已匯出並確認過的那一份仍在時，不會再依這次的位置另存。
         let same = |kept: &str| matches!((share_host::identity(Path::new(kept)), share_host::identity(wanted)), (Ok(a), Ok(b)) if a == b);
@@ -951,17 +987,18 @@ fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
     done.map_err(|f| if f.message.contains(HOW) { Failure::new(f.code, format!("分享已停止，但{}", f.message)) } else { f })
 }
 fn status(site: &Site) -> Result<Value, Failure> {
-    let idle = json!({"ok":true,"active":false,"log_pending":false});
-    if !exists(site) {
-        return Ok(idle);
+    for home in site.homes()? {
+        let journal = home.journal()?;
+        if lock(&home, Duration::ZERO)?.is_some() {
+            if let Some(journal) = journal {
+                return Ok(json!({"ok":true,"active":false,"log_pending":true,"com":journal.com}));
+            }
+            continue;
+        }
+        let answer = journal.as_ref().and_then(|j| ask_running(&home, j, json!({"op":"status"})));
+        return Ok(answer.unwrap_or_else(|| json!({"ok":true,"active":true,"phase":"starting","com":journal.map(|j| j.com)})));
     }
-    let home = Home::open(&site.base)?;
-    let journal = home.journal()?;
-    if lock(&home, Duration::ZERO)?.is_some() {
-        return Ok(journal.map_or(idle, |j| json!({"ok":true,"active":false,"log_pending":true,"com":j.com})));
-    }
-    let answer = journal.as_ref().and_then(|j| ask_running(&home, j, json!({"op":"status"})));
-    Ok(answer.unwrap_or_else(|| json!({"ok":true,"active":true,"phase":"starting","com":journal.map(|j| j.com)})))
+    Ok(json!({"ok":true,"active":false,"log_pending":false}))
 }
 
 #[cfg(test)]

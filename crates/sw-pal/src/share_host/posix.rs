@@ -21,6 +21,9 @@ pub type Stream = LocalStream;
 pub fn base_dir() -> io::Result<PathBuf> {
     Err(io::ErrorKind::Unsupported.into())
 }
+pub fn old_base_dir() -> io::Result<PathBuf> {
+    Err(io::ErrorKind::Unsupported.into())
+}
 pub fn owner_dir(path: &Path) -> io::Result<()> {
     crate::share_client::private_dir(path)
 }

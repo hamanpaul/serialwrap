@@ -7,7 +7,7 @@ use crate::traits::{
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::FileTypeExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
 /// `SECURITY_DESCRIPTOR_REVISION`（Win32 固定常數 1）。
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -475,15 +476,19 @@ fn query_current_user_sid() -> PalResult<Vec<u64>> {
     process_user_sid(unsafe { GetCurrentProcess() })
 }
 
-/// 行程主要權杖的一項資訊；`process` 須含 `PROCESS_QUERY_LIMITED_INFORMATION`。
-/// 內容裡的指標指向這個緩衝本身，只在它存活期間有效。
-pub(crate) fn process_token(process: HANDLE, class: TOKEN_INFORMATION_CLASS) -> PalResult<Vec<u64>> {
+fn open_token(process: HANDLE) -> PalResult<OwnedHandle> {
     let mut raw_token: HANDLE = std::ptr::null_mut();
     // SAFETY: process 由呼叫端持有；OpenProcessToken 只取 TOKEN_QUERY。
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) } == 0 {
         return Err(last_win32_error());
     }
-    let token = OwnedHandle(raw_token);
+    Ok(OwnedHandle(raw_token))
+}
+
+/// 行程主要權杖的一項資訊；`process` 須含 `PROCESS_QUERY_LIMITED_INFORMATION`。
+/// 內容裡的指標指向這個緩衝本身，只在它存活期間有效。
+pub(crate) fn process_token(process: HANDLE, class: TOKEN_INFORMATION_CLASS) -> PalResult<Vec<u64>> {
+    let token = open_token(process)?;
     let mut needed = 0u32;
     // SAFETY: null buffer 只查詢所需大小。
     unsafe {
@@ -725,6 +730,20 @@ impl OwnerSecurity {
         };
         Ok(&self.attributes)
     }
+}
+
+/// 目前使用者的設定檔目錄，由系統依帳戶查出；不看 `USERPROFILE` 這類可以逐個視窗改變的環境變數。
+pub(crate) fn profile_dir() -> PalResult<PathBuf> {
+    // SAFETY: GetCurrentProcess 回傳虛擬 handle，永遠有效。
+    let token = open_token(unsafe { GetCurrentProcess() })?;
+    let mut text = vec![0u16; 32_768];
+    let mut len = text.len() as u32;
+    // SAFETY: text 可寫入 len 個 u16；token 含 TOKEN_QUERY。
+    if unsafe { GetUserProfileDirectoryW(token.0, text.as_mut_ptr(), &mut len) } == 0 {
+        return Err(last_win32_error());
+    }
+    let end = text.iter().position(|c| *c == 0).unwrap_or(text.len());
+    Ok(std::ffi::OsString::from_wide(&text[..end]).into())
 }
 
 /// 目前使用者 SID 的文字形式（`S-1-…`），用於每位使用者各自的目錄名稱。
@@ -1107,6 +1126,7 @@ mod tests {
         FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::GetUserProfileDirectoryW;
 
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 

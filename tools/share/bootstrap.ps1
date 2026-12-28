@@ -1,6 +1,6 @@
 ﻿# serialwrap @@VERSION@@ 免安裝分享（issue 414）。由 scripts/rust/share_bootstrap.py 依發行檔產生，請勿手改。
 #
-# 執行檔只放在目前使用者專屬的暫存目錄：不需要管理員權限、不安裝、不建立服務、不改系統設定。
+# 執行檔只放在目前使用者專屬的工作目錄：不需要管理員權限、不安裝、不建立服務、不改系統設定。
 # 下載物全部在記憶體核對 SHA-256，都相符才寫入磁碟；寫入後再由同一個 handle 核對並持有到程式結束，
 # 核對與執行之間沒有可被替換的空檔。分享紀錄的處置與補清由 serialwrap share stop 負責，這裡只清自己放的執行檔。
 $ErrorActionPreference = 'Stop'
@@ -22,8 +22,19 @@ $AclExtensions = 'System.IO.FileSystemAclExtensions' -as [type]
 function Assert-Platform {
     if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) { throw '只支援 64 位元 Windows；沒有下載或執行任何東西' }
 }
-# 與 serialwrap share 使用同一個工作目錄。
-function Get-WorkRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), "serialwrap-share-$Me") }
+# 與 serialwrap share 使用同一個工作目錄：系統依 SID 記錄的設定檔目錄。環境變數（例如 TEMP）每個視窗可能不同，因此不使用。
+function Get-WorkRoot {
+    $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try {
+        $key = $machine.OpenSubKey("SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Me")
+        if ($key) { try { $place = [string]$key.GetValue('ProfileImagePath') } finally { $key.Dispose() } }
+    }
+    finally { $machine.Dispose() }
+    if (-not $place) { throw '找不到目前使用者的設定檔目錄；沒有下載或執行任何東西' }
+    return [IO.Path]::Combine($place, 'AppData\Local', "serialwrap-share-$Me")
+}
+# 舊版的工作目錄；只用來停止並清理那時留下的分享。
+function Get-OldRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), "serialwrap-share-$Me") }
 function Assert-PrivateDirectory([string]$Path) {
     $item = New-Object IO.DirectoryInfo $Path
     if ($item.Exists -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -92,11 +103,13 @@ function Open-Programs([string]$Directory) {
 }
 function Close-All($Streams) { foreach ($stream in $Streams) { $stream.Dispose() } }
 # 只認工作目錄裡「bundle-<32 位十六進位>」的真實目錄；其他名稱與連結都不是這裡放的。
-function Get-Kept([string]$Root) {
-    if (-not [IO.Directory]::Exists($Root)) { return }
-    foreach ($path in [IO.Directory]::GetDirectories($Root, 'bundle-*')) {
-        $real = -not ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)
-        if ($real -and [IO.Path]::GetFileName($path) -cmatch '^bundle-[0-9a-f]{32}$') { $path }
+function Get-Kept([string[]]$Roots) {
+    foreach ($root in $Roots) {
+        if (-not [IO.Directory]::Exists($root)) { continue }
+        foreach ($path in [IO.Directory]::GetDirectories($root, 'bundle-*')) {
+            $real = -not ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)
+            if ($real -and [IO.Path]::GetFileName($path) -cmatch '^bundle-[0-9a-f]{32}$') { $path }
+        }
     }
 }
 # 先獨占開啟清單內的每個檔案，任一個仍在使用就整包不動並回 $false；清單以外的檔案一律保留。
@@ -123,8 +136,15 @@ function Remove-Programs([string]$Directory) {
     }
     catch { return $false }
 }
-# 還有分享記錄：分享仍在執行，或 RX 紀錄尚未處置。
-function Test-Unsettled([string]$Root) { return [IO.File]::Exists([IO.Path]::Combine($Root, 'journal.json')) }
+# 任一處還有分享記錄：分享仍在執行，或 RX 紀錄尚未處置。只有確定沒有這個檔案才算沒有；看不到時失敗，不得當成已停止。
+function Test-Unsettled([string[]]$Roots) {
+    foreach ($root in $Roots) {
+        try { [void][IO.File]::GetAttributes([IO.Path]::Combine($root, 'journal.json')); return $true }
+        catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { }
+        catch { throw "無法確認 $root 是否還有分享；沒有停止或刪除任何東西：$($_.Exception.Message)" }
+    }
+    return $false
+}
 # 依 Windows 的命令列規則加引號，參數原樣送達。
 function ConvertTo-Argument([string]$Text) {
     if ($Text -ne '' -and $Text -notmatch '[\s"]') { return $Text }
@@ -143,10 +163,10 @@ function Invoke-Program([string]$Program, [string[]]$Arguments) {
     return $process.ExitCode
 }
 # 另一個視窗的 share stop 可能還在使用同一份執行檔：等它結束再決定去留。
-function Close-Bundle([string]$Root, [string]$Directory) {
+function Close-Bundle([string[]]$Roots, [string]$Directory) {
     $command = "& '$([IO.Path]::Combine($Directory, 'serialwrap.exe').Replace("'", "''"))' share stop"
     for ($i = 0; $i -le $Patience * 2; $i++) {
-        if (Test-Unsettled $Root) {
+        if (Test-Unsettled $Roots) {
             if (-not (Test-InUse $Directory)) {
                 Say "分享記錄還沒有處置完，先保留 $Directory。`n處置並清掉：把原來那一行最後的 COM 與選項換成 -Stop 再執行一次（只處置紀錄：$command）"
                 return
@@ -175,10 +195,11 @@ $stopping = $words.Count -gt 0 -and $words[0] -eq '-Stop'
 if ($stopping) { $command = @('share', 'stop') + @($words | Select-Object -Skip 1) } else { $command = @('share') + $words }
 
 $root = Get-WorkRoot
-if ([IO.Directory]::Exists($root)) { Assert-PrivateDirectory $root }
-if (-not (Test-Unsettled $root)) {
+$places = @($root, (Get-OldRoot))
+foreach ($place in $places) { if ([IO.Directory]::Exists($place)) { Assert-PrivateDirectory $place } }
+if (-not (Test-Unsettled $places)) {
     # 沒有分享在進行：前一次被強制結束留下的執行檔可以清掉。
-    foreach ($path in @(Get-Kept $root)) { if (-not (Remove-Programs $path)) { Say "$path 仍在使用中，保留不動" } }
+    foreach ($path in @(Get-Kept $places)) { if (-not (Remove-Programs $path)) { Say "$path 仍在使用中，保留不動" } }
     if ($stopping) {
         Say '沒有進行中或待處置的分享。'
         $global:LASTEXITCODE = 0
@@ -191,7 +212,7 @@ $held = $null
 $started = $false
 $borrowed = $false
 try {
-    foreach ($path in @(Get-Kept $root)) {
+    foreach ($path in @(Get-Kept $places)) {
         # 另一個視窗正在使用的那一份可以共用，但去留由那個視窗決定。
         $borrowed = Test-InUse $path
         try { $held = Open-Programs $path; $directory = $path; break } catch { $held = $null }
@@ -214,8 +235,8 @@ try {
 }
 finally {
     if ($held) { Close-All $held }
-    if ($started) { if (-not $borrowed) { Close-Bundle $root $directory } }
+    if ($started) { if (-not $borrowed) { Close-Bundle $places $directory } }
     elseif ($directory) { [void](Remove-Programs $directory) }
 }
-if (-not (Test-Unsettled $root)) { foreach ($path in @(Get-Kept $root)) { [void](Remove-Programs $path) } }
+if (-not (Test-Unsettled $places)) { foreach ($path in @(Get-Kept $places)) { [void](Remove-Programs $path) } }
 $global:LASTEXITCODE = $code
