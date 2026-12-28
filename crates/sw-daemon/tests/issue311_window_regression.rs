@@ -4369,7 +4369,9 @@ fn issue312_unfinished_wal_record_survives_abrupt_process_exit() {
         }
         total
     };
-    let stall_limit = Duration::from_secs(10);
+    // 覆蓋率插樁下啟動與登入慢一個數量級，中間可能超過 10 秒沒有任何輸出。
+    let instrumented = std::env::var("SW_COVERAGE_INSTRUMENTED").as_deref() == Ok("1");
+    let stall_limit = Duration::from_secs(if instrumented { 60 } else { 10 });
     let mut last_progress = child_progress();
     let mut deadline = std::time::Instant::now() + stall_limit;
     loop {
