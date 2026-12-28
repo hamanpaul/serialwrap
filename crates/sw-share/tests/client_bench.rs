@@ -526,7 +526,10 @@ fn a_close_that_cannot_update_the_bench_memory_can_be_retried() {
     f.alias = None;
     let (work, state) = (f.root.path().join("run/shares").join(&alias), f.root.path().join("state"));
     let mode = |mode: &str| assert!(Command::new("chmod").arg(mode).arg(&state).status().unwrap().success());
-    let remembered = || -> Value { serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap() };
+    let remembered = || {
+        let state: Value = serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap();
+        state.get("benches").unwrap_or(&state).get(&alias).is_some()
+    };
     mode("500");
     // root 不受目錄權限限制，無法模擬。
     if std::fs::File::create(state.join("probe")).is_ok() {
@@ -549,11 +552,11 @@ fn a_close_that_cannot_update_the_bench_memory_can_be_retried() {
         assert!(message.contains(&format!("connect {alias} --close")) && message.contains("benches.state.json"), "{message}");
         assert!(begun.elapsed() < std::time::Duration::from_secs(20), "已知失敗就不必等到期限");
         assert_eq!((&listed["benches"][0]["code"], &listed["benches"][0]["alive"]), (&json!(alias), &json!(false)), "{listed}");
-        assert!(remembered()["benches"].get(&alias).is_some());
+        assert!(remembered());
     }
     mode("700");
     assert_eq!(f.value(&["connect", &alias, "--close"])["ok"], true);
-    assert!(!work.exists() && remembered()["benches"].get(&alias).is_none());
+    assert!(!work.exists() && !remembered());
 }
 /// 清到一半就中斷的代號：沒有記錄檔、也沒有代理，仍要能用同一個命令清掉。
 #[test]

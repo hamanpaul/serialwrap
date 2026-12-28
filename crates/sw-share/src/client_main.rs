@@ -14,6 +14,7 @@ use sw_share::wire::{Client, ConnectionCode};
 use zeroize::{Zeroize, Zeroizing};
 
 const UNREACHABLE: &str = "SHARE_TUNNEL_UNREACHABLE";
+const CLEANUP_PENDING: &str = "SHARE_CLEANUP_PENDING";
 fn denied(code: &str) -> Value {
     json!({"ok":false,"error_code":code})
 }
@@ -66,6 +67,10 @@ fn random(bytes: usize) -> Result<String, ()> {
 fn root(i: &Input) -> PathBuf {
     i.run_dir.join("shares")
 }
+/// 每個代號固定的本機 endpoint；不必讀記錄檔就能知道。
+fn endpoint(i: &Input, alias: &str) -> PathBuf {
+    root(i).join(alias).join("rpc.sock")
+}
 fn records(i: &Input) -> Result<Vec<Record>, ()> {
     let mut rows = Vec::new();
     let dir = root(i);
@@ -101,8 +106,8 @@ fn valid_alias(s: &str) -> bool {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     })
 }
-fn request_local(r: &Record, method: &str) -> Result<Value, ()> {
-    let mut stream = LocalStream::connect(&r.endpoint).map_err(|_| ())?;
+fn request_local(endpoint: &Path, method: &str) -> Result<Value, ()> {
+    let mut stream = LocalStream::connect(endpoint).map_err(|_| ())?;
     stream.timeout(Duration::from_secs(3)).map_err(|_| ())?;
     send(&mut stream, &json!({"method":method,"params":{}}))?;
     read_json(&mut BufReader::new(stream))
@@ -133,7 +138,8 @@ fn entries(doc: &mut Value) -> Result<&mut serde_json::Map<String, Value>, ()> {
     }
 }
 /// 與原本 remember／forget 使用同一把跨行程檔案鎖；只改仍屬於自己的列。
-fn remember(i: &Input, r: &Record, add: bool) -> Result<(), ()> {
+fn remember(i: &Input, alias: &str, add: bool) -> Result<(), ()> {
+    let own = json!(endpoint(i, alias));
     let p = fsops();
     let parent = i.state_path.parent().ok_or(())?;
     fs::create_dir_all(parent).map_err(|_| ())?;
@@ -142,15 +148,15 @@ fn remember(i: &Input, r: &Record, add: bool) -> Result<(), ()> {
     let mut doc = read_state(&i.state_path)?;
     let benches = entries(&mut doc)?;
     if add {
-        if benches.get(&r.alias) == Some(&json!(r.endpoint)) {
+        if benches.get(alias) == Some(&own) {
             return Ok(());
         }
-        if benches.contains_key(&r.alias) {
+        if benches.contains_key(alias) {
             return Err(());
         }
-        benches.insert(r.alias.clone(), json!(r.endpoint));
-    } else if benches.get(&r.alias) == Some(&json!(r.endpoint)) {
-        benches.remove(&r.alias);
+        benches.insert(alias.into(), own);
+    } else if benches.get(alias) == Some(&own) {
+        benches.remove(alias);
     } else {
         return Ok(());
     }
@@ -170,24 +176,63 @@ fn configured(
         _ => Err(()),
     }
 }
-fn clean(i: &Input, r: &Record) -> Result<(), ()> {
+/// 清掉一個代號；呼叫端必須持有它的 lease。失敗時可以再呼叫一次。
+fn clean(i: &Input, alias: &str) -> Result<(), ()> {
+    // 先確認 bench 記憶裡沒有指向這裡的列，才刪除目錄：代號只能由目錄辨認，順序相反就無從重試。
+    if remember(i, alias, false).is_err() {
+        // 更新不了時，讀得到而且本來就沒有這一列，也算確認。
+        let mut state = read_state(&i.state_path)?;
+        if entries(&mut state)?.get(alias) == Some(&json!(endpoint(i, alias))) {
+            return Err(());
+        }
+    }
     // 不掃 PID、不追 symlink、不遞迴刪除；三個名稱都是本次在私有目錄建立的。
-    let state_result = remember(i, r, false);
-    let dir = r.endpoint.parent().ok_or(())?;
-    local::private_dir(dir).map_err(|_| ())?;
-    for path in [
-        r.endpoint.clone(),
-        dir.join("record.json"),
-        dir.join("lease.lock"),
-    ] {
+    let dir = root(i).join(alias);
+    local::private_dir(&dir).map_err(|_| ())?;
+    for name in ["rpc.sock", "lease.lock", "record.json"] {
+        let path = dir.join(name);
         match fs::remove_file(path) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(_) => return Err(()),
         }
     }
-    fs::remove_dir(dir).map_err(|_| ())?;
-    state_result
+    fs::remove_dir(dir).map_err(|_| ())
+}
+/// 停止代理並清掉代號。不需要記錄檔：清到一半中斷的代號也能用同一個命令做完。
+fn close(i: &Input) -> Result<(), ()> {
+    let alias = i.code.as_str();
+    if !valid_alias(alias) {
+        return Err(());
+    }
+    let dir = root(i).join(alias);
+    let pending = || {
+        let mut reply = denied(CLEANUP_PENDING);
+        reply["message"] = json!(format!(
+            "連線已中斷，但 {alias} 還沒有清完；請確認可以寫入 {} 與 {}，再執行一次 serialwrap connect {alias} --close",
+            i.state_path.display(), dir.display(),
+        ));
+        report(&reply)
+    };
+    if dir.exists() {
+        local::private_dir(&dir).map_err(|_| ())?;
+        let _ = request_local(&endpoint(i, alias), "_share.close");
+    }
+    let p = fsops();
+    // 代理的網路作業可能還在有上限的等待中；它持有 lease 的期間不能當成已結束，也不能代它清理。
+    for _ in 0..1500 {
+        if !dir.exists() {
+            return if remember(i, alias, false).is_ok() { report(&json!({"ok":true})) } else { pending() };
+        }
+        // 代理持有 lease 到自己清完為止；拿得到而目錄還在，就是它異常結束或沒有清完。不依 PID 猜測。
+        match p.fs.file_lock_exclusive(&dir.join("lease.lock"), false) {
+            Ok(_lease) => return if clean(i, alias).is_ok() { report(&json!({"ok":true})) } else { pending() },
+            Err(e) if e.kind != sw_pal::PalErrorKind::WouldBlock && dir.exists() => return pending(),
+            Err(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    report(&denied(UNREACHABLE))
 }
 fn transport(i: &Input, c: &ConnectionCode) -> Result<Client<Outer>, ()> {
     #[cfg(feature = "test-fakes")]
@@ -234,13 +279,16 @@ fn connect(mut i: Input) -> Result<(), ()> {
             .map_err(|_| ())?;
     for r in records(&i)? {
         if r.share_id == c.share_id && r.host == c.host && r.pin == c.server_cert_sha256 {
-            if let Ok(state) = request_local(&r, "_share.status") {
-                if state["ok"] == true {
-                    remember(&i, &r, true)?;
+            let running = || request_local(&r.endpoint, "_share.status").ok().filter(|state| state["ok"] == true);
+            if running().is_some() {
+                remember(&i, &r.alias, true)?;
+                // 代理先停止受理才清理：補上記憶之後仍有回應，那一列就會由它自己清掉，不會留下來。
+                if let Some(state) = running() {
                     return report(
                         &json!({"ok":true,"already_running":true,"code":r.alias,"com":state["com"],"state":state["state"]}),
                     );
                 }
+                remember(&i, &r.alias, false)?;
             }
         }
     }
@@ -259,16 +307,19 @@ fn connect(mut i: Input) -> Result<(), ()> {
     let work = dir.join(&alias);
     local::private_dir(&work).map_err(|_| ())?;
     let r = Record {
+        endpoint: endpoint(&i, &alias),
         alias,
-        endpoint: work.join("rpc.sock"),
         share_id: c.share_id.clone(),
         host: c.host.clone(),
         pin: c.server_cert_sha256.clone(),
     };
+    // 持有到清理完成：在那之前，close 不會同時動手。
+    let mut lease = None;
     let result = (|| {
-        let _lease =
+        lease = Some(
             p.fs.file_lock_exclusive(&work.join("lease.lock"), false)
-                .map_err(|_| ())?;
+                .map_err(|_| ())?,
+        );
         let listener = LocalListener::bind(&r.endpoint).map_err(|_| ())?;
         let secret = Zeroizing::new(random(32)?);
         let mut client = transport(&i, &c)?;
@@ -292,19 +343,19 @@ fn connect(mut i: Input) -> Result<(), ()> {
             Some(0o600),
         )
         .map_err(|_| ())?;
-        remember(&i, &r, true)?;
+        remember(&i, &r.alias, true)?;
         local::detach().map_err(|_| ())?;
         report(&json!({"ok":true,"code":r.alias,"com":com,"temporary":true,"state":"connected"}))?;
         drop(guard);
-        serve(&i, &r, &c, &secret, &com, listener, client)
+        serve(&i, &c, &secret, &com, listener, client)
     })();
     // 啟動失敗也走同一清理，只刪確定的本次路徑。
-    let cleanup = clean(&i, &r);
+    let cleanup = clean(&i, &r.alias);
+    drop(lease);
     result.and(cleanup)
 }
 fn serve(
     i: &Input,
-    _r: &Record,
     c: &ConnectionCode,
     secret: &str,
     com: &str,
@@ -472,41 +523,12 @@ fn run() -> Result<(), ()> {
         "list" => {
             let mut rows = Vec::new();
             for r in records(&input)? {
-                let state = request_local(&r, "_share.status").ok();
+                let state = request_local(&r.endpoint, "_share.status").ok();
                 rows.push(json!({"code":r.alias,"endpoint":r.endpoint,"temporary":true,"alive":state.is_some(),"state":state.map(|v| v["state"].clone()).unwrap_or(json!("unreachable"))}));
             }
             report(&json!({"ok":true,"benches":rows}))
         }
-        "close" => {
-            if !valid_alias(&input.code) {
-                return Err(());
-            }
-            let r = records(&input)?
-                .into_iter()
-                .find(|r| r.alias == input.code)
-                .ok_or(())?;
-            let acknowledged = request_local(&r, "_share.close").is_ok();
-            // 網路作業可能尚在有上限的讀取等待；私有 close 已排入 socket，不能把尚持有 lease 誤當清理成功。
-            for _ in 0..1500 {
-                if !r.endpoint.exists()
-                    && !r.endpoint.parent().ok_or(())?.join("record.json").exists()
-                {
-                    remember(&input, &r, false)?;
-                    return report(&json!({"ok":true}));
-                }
-                if !acknowledged {
-                    // lifetime lease 已釋放才可證明代理不再持有這一世代；不依 PID 猜測。
-                    let p = fsops();
-                    let lease = r.endpoint.parent().ok_or(())?.join("lease.lock");
-                    if let Ok(_guard) = p.fs.file_lock_exclusive(&lease, false) {
-                        clean(&input, &r)?;
-                        return report(&json!({"ok":true}));
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            report(&denied(UNREACHABLE))
-        }
+        "close" => close(&input),
         _ => Err(()),
     }
 }
