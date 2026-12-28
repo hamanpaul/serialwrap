@@ -33,7 +33,7 @@ use std::{
 };
 use sw_pal::{
     device_source::windows_usb::{read_usb_identities, UsbIdentity},
-    share_device::{canonical_com, WAITING_LINE},
+    share_device::{canonical_com, CHOSEN_FILE, WAITING_LINE},
     share_host::{self, ControlListener, ControlStream, ReportPipe},
     traits::SERIALCOMM_KEY,
     PalErrorKind, RegistryView,
@@ -282,6 +282,9 @@ struct NativeDaemons {
 impl Daemons for NativeDaemons {
     fn start(&mut self) -> Result<Arc<dyn DaemonChild>, Failure> {
         let failed = |_: io::Error| Failure::new(DAEMON_DOWN, "無法啟動同目錄的 serialwrapd");
+        // 核准之後仍可能換板：告訴 daemon 核准的是哪一塊，由它在開埠前拒絕其他板子。
+        fs::write(self.root.join(CHOSEN_FILE), self.approved.as_ref().map_or("", |id| &id.instance))
+            .map_err(|_| Failure::new(DAEMON_DOWN, "無法記下所選的裝置，沒有啟動 serialwrapd"))?;
         let generation = generation()?;
         let pipe = ReportPipe::new().map_err(failed)?;
         let mut command = Process::new(&self.program);
@@ -312,15 +315,24 @@ impl Daemons for NativeDaemons {
     }
     fn chosen(&mut self) -> bool {
         let now = read_usb_identities(&*self.registry).remove(&self.com);
-        now == self.approved || target::same_board(self.approved.as_ref(), now.as_ref())
+        let same = now == self.approved || target::same_board(self.approved.as_ref(), now.as_ref());
+        if same {
+            self.approved = now;
+        }
+        same
     }
     fn device(&mut self) -> Device {
         let Ok(rows) = self.registry.enum_values(SERIALCOMM_KEY) else { return Device::Missing };
         if !rows.iter().any(|(_, com)| canonical_com(com).as_deref() == Some(self.com.as_str())) {
             return Device::Missing;
         }
-        let now = read_usb_identities(&*self.registry);
-        if target::same_board(self.approved.as_ref(), now.get(&self.com)) { Device::Same } else { Device::Unproven }
+        let now = read_usb_identities(&*self.registry).remove(&self.com);
+        if !target::same_board(self.approved.as_ref(), now.as_ref()) {
+            return Device::Unproven;
+        }
+        // 同一塊板重新列舉後，PnP 節點可能不同；之後以新的為準。
+        self.approved = now;
+        Device::Same
     }
 }
 /// 只接受本次世代回報的 loopback endpoint。
@@ -731,6 +743,8 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
             }
         },
     };
+    // 使用者剛選定；之後的每一步都以這一塊為準。
+    let approved = read_usb_identities(&*site.registry).remove(&com);
     let stop = Stop::default();
     let signalled = stop.clone();
     share_host::on_stop_signal(move || signalled.request()).map_err(|_| Failure::new(DAEMON_DOWN, "無法接管 Ctrl+C，未開啟任何 COM"))?;
@@ -749,7 +763,6 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         let listener = ControlListener::bind(&work, &journal.generation)
             .map_err(|_| Failure::new(CLEANUP_PENDING, "無法建立停止通道，未開啟任何 COM"))?;
         serve_control(listener, com.clone(), status.clone(), stop.clone(), asked.clone());
-        let approved = read_usb_identities(&*site.registry).remove(&com);
         let stop_command = format!("& '{}' share stop", site.program("serialwrap").display().to_string().replace('\'', "''"));
         let parts = Parts {
             daemons: Box::new(NativeDaemons { program: site.program("serialwrapd"), root, com: com.clone(), registry: site.registry.clone(), approved, children: home.children(&journal), stuck: stuck.clone() }),
@@ -861,7 +874,6 @@ fn status(site: &Site) -> Result<Value, Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sw_pal::share_device::CHOSEN_FILE;
     /// COM5 上的 FTDI 轉接器：（序號、PnP 節點）。同一塊板重新列舉後節點可能不同，序號不變。
     struct Ftdi(Mutex<(&'static str, &'static str)>);
     impl RegistryView for Ftdi {

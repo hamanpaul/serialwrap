@@ -13,7 +13,13 @@ pub const WAITING_LINE: &str = "分享 COM 尚無法獨占，持有者未知；�
 /// 私有根內的檔案，內容是 supervisor 核准的裝置：USB instance；認不出身分的埠為空字串。
 pub const CHOSEN_FILE: &str = "chosen-device";
 /// 讀取 [`CHOSEN_FILE`]：沒有這個檔案為 `None`；有檔案卻讀不到內容時拒絕，不能當成沒有限制。
-pub fn chosen_in(_root: &Path) -> PalResult<Option<String>> { Ok(None) }
+pub fn chosen_in(root: &Path) -> PalResult<Option<String>> {
+    match std::fs::read_to_string(root.join(CHOSEN_FILE)) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(denied()),
+    }
+}
 
 pub fn canonical_com(raw: &str) -> Option<String> {
     let upper = raw.to_ascii_uppercase();
@@ -31,6 +37,8 @@ pub struct ShareDevice {
     registry: Arc<dyn RegistryView + Sync>,
     excluded: HashSet<String>,
     usb: Vec<UsbExclusion>,
+    /// 呼叫端已核准的裝置（USB instance，認不出為空字串）；`None` 時由第一次看到的那一塊決定。
+    chosen: Option<String>,
     /// 第一次見到板子的那份快照決定身分：外層 `None` 是還沒見過，`Some(None)` 是見過但當下認不出。
     /// 認不出之後才出現的身分可能屬於另一塊同號的板，一律不採信。
     identity: Mutex<Option<Option<UsbIdentity>>>,
@@ -44,8 +52,8 @@ impl ShareDevice {
     }
     /// `chosen` 是呼叫端已核准的裝置，格式同 [`CHOSEN_FILE`]：建立守衛的當下就要在場而且是同一個，否則拒絕。
     /// `None` 時由第一次看到的那一塊決定身分。
-    pub fn expecting(com: &str, registry: Arc<dyn RegistryView + Sync>, excluded: Vec<String>, usb: Vec<UsbExclusion>, _chosen: Option<&str>) -> PalResult<Arc<Self>> {
-        let guard = Arc::new(Self { com: canonical_com(com).ok_or_else(denied)?, registry,
+    pub fn expecting(com: &str, registry: Arc<dyn RegistryView + Sync>, excluded: Vec<String>, usb: Vec<UsbExclusion>, chosen: Option<String>) -> PalResult<Arc<Self>> {
+        let guard = Arc::new(Self { com: canonical_com(com).ok_or_else(denied)?, registry, chosen,
             excluded: excluded.into_iter().filter_map(|s| physical_com(&s)).collect(), usb,
             identity: Mutex::new(None), attempted: AtomicBool::new(false), revoked: AtomicBool::new(false), stop: Mutex::new(None) });
         guard.check()?;
@@ -100,6 +108,8 @@ impl ShareDevice {
             || (!self.usb.is_empty() && id.is_none()) || id.is_some_and(|id| self.usb.iter().any(|r| r.matches(id))) { return Err(denied()); }
         let sighted = source.flatten();
         let carried = sighted.and_then(|d| d.usb.as_ref());
+        // 呼叫端已核准裝置時，第一次核對就要在場而且相同；通過後由下一行記住，之後與自己看到的板同樣處理。
+        if pinned.is_none() && self.chosen.as_ref().is_some_and(|chosen| !present || id.map_or("", |id| &id.instance) != chosen) { return Err(denied()); }
         if pinned.is_none() && (present || sighted.is_some()) { *pinned = Some(carried.or(id).cloned()); }
         // 登錄還沒有這個 COM 時只有來源的說法；其餘情況兩邊都要與記住的板相同。
         if pinned.as_ref().is_some_and(|old| (present && old.as_ref() != id)

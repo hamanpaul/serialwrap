@@ -1534,7 +1534,10 @@ fn run_inner(argv: Vec<String>, mut p: Platform, hooks: &Hooks) -> i32 {
             eprintln!("{PROG}: SHARE_DEVICE_EXCLUDED: 排除設定無法完整驗證"); return 2;
         }
         let usb = usb.into_iter().map(|r| sw_pal::device_source::windows_usb::UsbExclusion { vid_pid: r.vid_pid, serial: r.serial, location: r.location }).collect();
-        let guard = match sw_pal::share_device::ShareDevice::new(com, p.registry.clone(), excluded, usb) {
+        // supervisor 核准的裝置；讀不到內容等同無法核對。
+        let guard = sw_pal::share_device::chosen_in(args.share_root.as_deref().unwrap_or(Path::new("")))
+            .and_then(|chosen| sw_pal::share_device::ShareDevice::expecting(com, p.registry.clone(), excluded, usb, chosen));
+        let guard = match guard {
             Ok(v) => v, Err(_) => { eprintln!("{PROG}: SHARE_DEVICE_EXCLUDED"); return 2; }
         };
         p.serial = Arc::new(sw_pal::share_device::ShareSerial::new(p.serial.clone(), guard.clone(), p.clock.clone(), share_stopped));

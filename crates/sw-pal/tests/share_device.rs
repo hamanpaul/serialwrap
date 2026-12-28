@@ -243,7 +243,7 @@ mod fake_cases {
         fn chosen_then(chosen: &str, now: &str) -> PalResult<Self> {
             let reg = Arc::new(SnapshotRegistry(Mutex::new(snapshot(now))));
             let instance = if chosen == "?" { String::new() } else { usb(chosen).instance };
-            ShareDevice::expecting("COM5", reg.clone(), vec![], vec![], Some(&instance)).map(|guard| Self::guarded(reg, guard))
+            ShareDevice::expecting("COM5", reg.clone(), vec![], vec![], Some(instance)).map(|guard| Self::guarded(reg, guard))
         }
         fn guarded(reg: Arc<SnapshotRegistry>, guard: Arc<ShareDevice>) -> Self {
             let (stop, stopped) = crossbeam_channel::bounded(1);
