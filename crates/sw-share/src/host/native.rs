@@ -1216,6 +1216,86 @@ mod tests {
         fs::write(home.path().join("journal.json"), "{").unwrap();
         assert_eq!(target(&home).unwrap_err().code, CLEANUP_PENDING, "讀不懂的記錄不能當成沒有分享");
     }
+    /// 停止命令第一次看時還讀不到持有者的記錄（`first` 是當時的內容），之後記錄才出現。
+    /// `changed`：中間換了持有者。`exits`：寫下記錄後就結束；否則持續執行，收到停止要求才結束。
+    /// 後來出現的可能是同一場稍後寫下的，也可能是下一場。兩者分不出來，所以都不停止、不刪除也不匯出，並請使用者再執行一次。
+    fn never_saw_which_share_it_was(first: Option<&str>, changed: bool, exits: bool, keep: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(&temp.path().join("work")).unwrap();
+        let mut running = lock(&home, Duration::ZERO).unwrap();
+        if let Some(text) = first {
+            fs::write(home.path().join("journal.json"), text).unwrap();
+        }
+        let seen = target(&home);
+        if changed {
+            drop(running.take());
+            running = lock(&home, Duration::ZERO).unwrap();
+        }
+        let journal = Journal { generation: "b".repeat(32), com: "COM8".into(), ..Journal::default() };
+        let wal = home.create(&journal).unwrap().join("wal");
+        fs::create_dir(&wal).unwrap();
+        fs::write(wal.join("raw.wal.ndjson"), "{\"com\":\"COM8\",\"dir\":\"RX\",\"payload_b64\":\"TkVYVA==\"}\n").unwrap();
+        let mut control = ControlListener::bind(&home.work(&journal), &journal.generation).unwrap();
+        home.save(&journal).unwrap();
+        let heard = Arc::new(AtomicBool::new(false));
+        if exits {
+            drop(running);
+        } else {
+            let heard = heard.clone();
+            thread::spawn(move || {
+                let mut stream = BufReader::new(control.accept().unwrap());
+                let _ = read_line(&mut stream, 256);
+                heard.store(true, Ordering::SeqCst);
+                let _ = writeln!(stream.get_mut(), "{}", json!({"ok":true,"com":"COM8"}));
+                drop(running);
+            });
+        }
+
+        let out = temp.path().join("rx.log");
+        let choice = if keep { LogChoice::Keep(out.clone()) } else { LogChoice::Discard };
+        let answer = match seen {
+            Ok(None) => Ok(json!("沒有分享")),
+            Ok(Some(target)) => settle(&home, target, &choice),
+            Err(failure) => Err(failure),
+        };
+        assert!(!heard.load(Ordering::SeqCst), "要求了不能證明的那一場停止：{answer:?}；匯出 {:?}；來源還在 {}",
+            fs::read_to_string(&out).ok(), wal.join("raw.wal.ndjson").exists());
+        assert!(wal.join("raw.wal.ndjson").exists() && !out.exists(), "{answer:?}");
+        assert_eq!(home.journal().unwrap(), Some(journal));
+        assert_eq!(answer.map_err(|f| f.code), Err(CLEANUP_PENDING));
+    }
+    #[test]
+    fn a_stop_during_start_up_never_adopts_a_record_written_later() {
+        never_saw_which_share_it_was(None, false, false, true);
+    }
+    #[test]
+    fn a_stop_during_start_up_never_reports_success_when_the_same_share_writes_its_record_and_ends() {
+        never_saw_which_share_it_was(None, false, true, true);
+    }
+    #[test]
+    fn a_stop_during_start_up_never_exports_the_next_share() {
+        never_saw_which_share_it_was(None, true, false, true);
+    }
+    #[test]
+    fn a_stop_during_start_up_never_discards_the_next_share() {
+        never_saw_which_share_it_was(None, true, false, false);
+    }
+    #[test]
+    fn a_stop_that_first_read_a_broken_record_never_adopts_a_later_one() {
+        never_saw_which_share_it_was(Some("{"), true, false, false);
+    }
+    /// 查看狀態或另一個停止命令只會短暫持有鎖；放開之後沒有記錄，就是確定沒有分享。
+    #[test]
+    fn a_stop_waits_out_a_brief_holder_before_deciding() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(&temp.path().join("work")).unwrap();
+        let brief = lock(&home, Duration::ZERO).unwrap();
+        thread::scope(|scope| {
+            let stop = scope.spawn(|| target(&home).map(|seen| seen.is_none()));
+            drop(brief);
+            assert_eq!(stop.join().unwrap(), Ok(true));
+        });
+    }
     #[test]
     fn public_host_accepts_only_this_quick_tunnel() {
         let banner = "2026-12-28T00:00:00Z INF |  https://calm-river-demo.trycloudflare.com                 |";

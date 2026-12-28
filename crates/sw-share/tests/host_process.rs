@@ -562,11 +562,108 @@ fn stop_that_gets_the_lock_late_never_touches_the_next_share() {
             assert!(!out.exists(), "{place}：不得把下一場的 RX 當成這一場匯出");
             assert_eq!((done.status.code(), serde_json::from_str::<Value>(&answer).unwrap()), (Some(0), json!({"ok":true})), "{place}：{text}");
             assert!(text.contains("另一場"), "{place}：要說明沒有處置的是另一場：{text}");
+            // 舊版的回覆沒有 `com`；那一場的記錄寫著 COM5，不得說成還沒開啟任何 COM。
+            assert!(!text.contains("沒有開啟任何 COM"), "{place}：{text}");
+            assert_eq!(text.contains("正在撤銷授權並釋放 COM"), answered, "{place}：{text}");
             // 下一場的 RX 由之後的停止命令處置。
             assert_eq!(ended.stop(0, &["--discard-log"]).0, 0);
             assert!(ended.clean());
         }
     }
+}
+/// 等待期間已經換成另一場而且它正在執行：不停止它、不動它的紀錄，也不能回報成功。
+#[cfg(all(test, unix))]
+#[test]
+fn stop_never_reports_success_while_another_share_is_running() {
+    let ended = Ended::new();
+    let held = sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap();
+    let mut control = sw_pal::share_host::ControlListener::bind(&ended.base().join("a".repeat(32)), &"a".repeat(32)).unwrap();
+    let stop = ended.command(0, "stop").arg("--discard-log").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut asked = std::io::BufReader::new(control.accept().unwrap());
+    asked.read_line(&mut String::new()).unwrap();
+    // 已收到對第一場的停止要求；鎖一直有人持有，記錄換成下一場。
+    Ended::record(&ended.base(), "b");
+    drop((asked, control));
+    let done = stop.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!((done.status.code(), &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{answer}");
+    assert!(answer["message"].as_str().unwrap().contains("另一場"), "{answer}");
+    assert!(Ended::source_of(&ended.base(), "b"));
+    drop(held);
+}
+/// 一處有待處置的紀錄、另一處仍在分享：狀態要說出仍在線的那一場，停止也先停它；
+/// 否則使用者照狀態丟棄紀錄，丟掉的會是另一處的那一份。
+#[test]
+fn a_running_share_comes_before_a_leftover_in_the_other_place() {
+    for (running, leftover) in [("old", "base"), ("base", "old")] {
+        let place = format!("仍在執行的在 {running}，待處置的在 {leftover}");
+        let site = Site::new();
+        let mut share = site.share(&["COM5", "--json"]);
+        assert_eq!(share.invitation()["ok"], true);
+        let left = site.at("left");
+        Ended::record(&left, "b");
+        let journal = json!({"generation":"b".repeat(32),"com":"COM8","exported":null});
+        fs::write(left.join("journal.json"), journal.to_string()).unwrap();
+        site.set(running, json!(site.at("work")));
+        site.set(leftover, json!(left));
+
+        let (code, out, log) = site.run(&["status"]);
+        let status: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((code, &status["active"], &status["com"], &status["phase"]), (0, &json!(true), &json!("COM5"), &json!("sharing")), "{place}：{status}");
+        assert_eq!(status["log_pending"], true, "{place}：另一處待處置也要說：{status}");
+        assert!(log.contains("COM8") && log.contains(left.to_str().unwrap()), "{place}：{log}");
+
+        let (code, out, _) = site.run(&["stop", "--discard-log"]);
+        assert!(Ended::source_of(&left, "b"), "{place}：先丟棄了另一處的紀錄：{out}");
+        assert!(code == 1 && out.contains("SHARE_CLEANUP_PENDING") && out.contains(left.to_str().unwrap()), "{place}：{out}");
+        assert_eq!(share.finish().0, Some(0), "{place}");
+        site.everything_ended();
+        let status = site.json(&["status"]);
+        assert_eq!((&status["active"], &status["log_pending"], &status["com"]), (&json!(false), &json!(true), &json!("COM8")), "{place}：{status}");
+        assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+        assert_eq!(site.json(&["status"]), json!({"ok":true,"active":false,"log_pending":false}));
+    }
+}
+/// 另一處的記錄讀不懂：仍在線的那一場照樣要說、要停得掉，而且已經保留的紀錄在哪裡不能因為另一處失敗就不說。
+#[test]
+fn an_unreadable_record_in_one_place_does_not_hide_the_share_in_the_other() {
+    for (running, broken) in [("old", "base"), ("base", "old")] {
+        let site = Site::new();
+        let mut share = site.share(&["COM5", "--json"]);
+        assert_eq!(share.invitation()["ok"], true);
+        let bad = site.at("bad");
+        fs::write(Home::open(&bad).unwrap().path().join("journal.json"), "{").unwrap();
+        site.set(running, json!(site.at("work")));
+        site.set(broken, json!(bad));
+        let (code, out, log) = site.run(&["status"]);
+        let status: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((code, &status["active"], &status["com"]), (0, &json!(true), &json!("COM5")), "{running}：{status}");
+        assert!(log.contains(bad.to_str().unwrap()), "{running}：{log}");
+        let kept = site.at("rx.log");
+        let (code, out, _) = site.run(&["stop", "--keep-log", kept.to_str().unwrap()]);
+        assert_eq!((code, fs::read(&kept).unwrap_or_default()), (1, b"boot log\n".to_vec()), "{running}：{out}");
+        for path in [&kept, &bad] {
+            assert!(out.contains(path.to_str().unwrap()), "{running}：{out}");
+        }
+        assert_eq!(share.finish().0, Some(0));
+        site.everything_ended();
+        let (code, out, _) = site.run(&["status"]);
+        assert!(code == 1 && out.contains("SHARE_CLEANUP_PENDING"), "讀不懂就不能說沒有分享：{out}");
+    }
+}
+/// 舊位置與固定位置可能是同一個目錄的兩個名稱；不得把自己的鎖當成另一場分享。
+#[test]
+fn two_names_of_the_same_place_are_one_place() {
+    let site = Site::new();
+    fs::create_dir(site.at("another")).unwrap();
+    site.set("old", json!(site.at("another").join("..").join("work")));
+    let mut share = site.share(&["COM5", "--json"]);
+    let answer = share.invitation();
+    assert_eq!((&answer["ok"], &answer["com"]), (&json!(true), &json!("COM5")), "{answer}");
+    let status = site.json(&["status"]);
+    assert_eq!((&status["active"], &status["log_pending"]), (&json!(true), &Value::Null), "{status}");
+    assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+    assert_eq!(share.finish().0, Some(0));
 }
 /// 舊版把工作目錄放在暫存目錄；換成固定位置後，仍要看得到、停得掉當時留下的分享，也不能同時再開一場。
 #[test]
@@ -1320,6 +1417,7 @@ mod terminal {
             let text = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
             assert!(begun.elapsed() < Duration::from_secs(20), "{args:?} 不得空等到期限：{text}");
             assert_eq!(done.status.code(), Some(0), "{args:?}：{text}");
+            assert!(text.contains("還在等候選擇 COM") && !text.contains("正在撤銷授權"), "{args:?}：{text}");
             ended_before_choosing(&site, share);
             assert!(!site.at("none.log").exists());
         }
