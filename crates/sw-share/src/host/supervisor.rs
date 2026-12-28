@@ -22,6 +22,8 @@ const REPORT_LIMIT: Duration = Duration::from_secs(30);
 const ATTACH_LIMIT: Duration = Duration::from_secs(300);
 /// 等候占用者查詢的期限；查不完就說未知。
 const HOLDER_LIMIT: Duration = Duration::from_secs(5);
+/// daemon 結束後，等它最後的輸出讀完的期限。
+const OUTPUT_LIMIT: Duration = Duration::from_secs(2);
 const PROVIDER_LIMIT: Duration = Duration::from_secs(60);
 const PROBE_LIMIT: Duration = Duration::from_secs(120);
 const CONSOLE_LIMIT: Duration = Duration::from_secs(10);
@@ -277,10 +279,24 @@ impl Host<'_> {
         let mut idle = begun;
         // 占用者查詢開始的時間，以及是否已說明過；一次啟動只查一次、說一次。
         let (mut asked, mut told) = (None, false);
+        let mut exited = None;
         let mut rpc: Option<Box<dyn Daemon>> = None;
         let mut last = String::from("未知");
         loop {
-            match child.state() {
+            let state = child.state();
+            // 先看輸出是否讀完，再取占用通知；順序相反會漏掉兩者之間才讀到的那一筆。
+            let settled = child.settled();
+            // 占用後可能不到一次輪詢 daemon 就結束，所以不論它在哪個階段都要看。
+            if child.busy() {
+                idle = self.p.timer.now();
+                if asked.is_none() {
+                    asked = Some(idle);
+                    self.phase("waiting");
+                    self.p.holders.start(child.pid());
+                }
+            }
+            match state {
+                DaemonState::Exited if !settled && self.elapsed(*exited.get_or_insert(self.p.timer.now())) < OUTPUT_LIMIT => {}
                 // 認不出身分的埠一被占用，daemon 就會結束；先說出是誰占用，再回報原因。
                 DaemonState::Exited if asked.is_some() && !told => {}
                 DaemonState::Exited => {
@@ -291,14 +307,6 @@ impl Host<'_> {
                 }
                 DaemonState::Starting => {}
                 DaemonState::Up => {
-                    if child.busy() {
-                        idle = self.p.timer.now();
-                        if asked.is_none() {
-                            asked = Some(idle);
-                            self.phase("waiting");
-                            self.p.holders.start(child.pid());
-                        }
-                    }
                     if rpc.is_none() {
                         rpc = child.connect().ok();
                     }
