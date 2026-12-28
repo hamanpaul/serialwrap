@@ -10,6 +10,7 @@
 //! - `thaw(token)`：只撤銷由 `freeze_if_idle` **新建立**且 token 相符的凍結（TX fence 逾時、交接未成立）。
 
 use std::collections::hash_map::RandomState;
+use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -125,8 +126,8 @@ pub enum HandoffFreezeState {
 
 #[derive(Default)]
 struct GateInner {
-    /// 序號遞增，新 ticket 一律接在尾端。
-    tickets: OrdMap<u64, (String, Option<String>)>,
+    /// 全 daemon 共用且沒有總數上限，多半依受理順序歸還；不用 `OrdMap`，它從前端移除時要搬移其後全部的列。
+    tickets: BTreeMap<u64, (String, Option<String>)>,
     flags: OrdMap<String, OrdSet<AdmissionFlag>>,
     next_seq: u64,
     changes: Vec<crossbeam_channel::Sender<()>>,

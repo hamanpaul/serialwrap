@@ -67,7 +67,8 @@ fn sorted_indices(len: usize, compare: &mut dyn FnMut(usize, usize) -> Ordering)
 /// 依鍵排序的小型表：與 `BTreeMap` 相同的鍵序、覆寫與移除語意，以排序的 `Vec` 保存。
 ///
 /// 每種 `BTreeMap<K, V>` 會各產生 3～8 KB 的節點分裂與合併程式碼；這裡只有二分搜尋與 `Vec` 的插入、移除。
-/// 插入與移除會搬移後方元素（O(n)），只用於列數不多、或鍵遞增到達的表；其餘情況用標準庫的 `BTreeMap`。
+/// 插入與移除會搬移後方元素（O(n)），只用於列數不多的表；其餘情況用標準庫的 `BTreeMap`。
+/// 鍵遞增到達只讓插入便宜，從前端逐筆移除仍要搬移其後全部的列。
 #[derive(Clone, PartialEq, Eq)]
 pub struct OrdMap<K, V> {
     rows: Vec<(K, V)>,
