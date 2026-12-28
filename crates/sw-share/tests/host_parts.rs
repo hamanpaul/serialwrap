@@ -1,10 +1,10 @@
 //! issue 414 W5：分享端的選埠、私有設定、固定 console、參數與 RX 紀錄處置；不開任何序列埠。
 use std::{
     fs,
-    io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::{self, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use sw_pal::{device_source::windows_usb::UsbIdentity, traits::SERIALCOMM_KEY, PalError, PalErrorKind, PalResult, RegistryView};
@@ -17,8 +17,13 @@ use sw_share::host::{
 };
 
 /// COM5、COM8 是有序號的 USB 埠，COM6 是藍牙埠，COM22／COM23 是虛擬 console 對。
+#[derive(Default)]
 struct Ports {
     broken: bool,
+    /// 序列埠清單讀得到，但藍牙裝置的登錄資料讀不到。
+    hidden: bool,
+    /// 列舉不了的 USB 機碼（結尾相符）。
+    unread: Option<&'static str>,
 }
 const ENUM: &str = "HKLM\\SYSTEM\\CurrentControlSet\\Enum";
 impl RegistryView for Ports {
@@ -31,6 +36,12 @@ impl RegistryView for Ports {
         Ok(if key == SERIALCOMM_KEY { rows.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() } else { vec![] })
     }
     fn enum_subkeys(&self, key: &str) -> PalResult<Vec<String>> {
+        if self.hidden && key.contains("BTHENUM") {
+            return Err(PalError::plain(PalErrorKind::PermissionDenied, r"拒絕存取 C:\Users\someone"));
+        }
+        if self.unread.is_some_and(|end| key.ends_with(end)) {
+            return Err(PalError::plain(PalErrorKind::PermissionDenied, "拒絕存取"));
+        }
         Ok(if key == format!("{ENUM}\\USB") {
             vec!["VID_10C4&PID_EA60".into(), "VID_0403&PID_6001".into()]
         } else if key == format!("{ENUM}\\USB\\VID_10C4&PID_EA60") {
@@ -53,37 +64,85 @@ impl RegistryView for Ports {
     }
 }
 fn ports() -> Arc<dyn RegistryView + Sync> {
-    Arc::new(Ports { broken: false })
+    Arc::new(Ports::default())
 }
 const CONFIG: &str = "windows:\n  exclude_coms: [COM8]\n  serial_console:\n    DUT:\n      console_port: COM22\n      peer_port: COM23\n";
 
 #[test]
 fn pick_com_cancel_opens_nothing_and_lists_only_shareable_ports() {
     let rules = target::exclusions(Some(CONFIG)).unwrap();
-    assert_eq!(target::candidates(&ports(), &rules).unwrap(), ["COM5"]);
+    assert_eq!(target::names(&target::candidates(&ports(), &rules).unwrap()), "COM5");
     let open = target::candidates(&ports(), &Exclusions::default()).unwrap();
-    assert_eq!(open, ["COM5", "COM8", "COM22", "COM23"], "依編號排序，藍牙埠不列入");
-    assert_eq!(target::pick("com8\r\n", &open).as_deref(), Some("COM8"));
-    assert_eq!(target::pick(" 1 \n", &open).as_deref(), Some("COM5"));
+    assert_eq!(target::names(&open), "COM5、COM8、COM22、COM23", "依編號排序，藍牙埠不列入");
+    assert_eq!(target::pick("com8\r\n", &open).as_ref(), Some(&open[1]));
+    assert_eq!(target::pick(" 1 \n", &open).as_ref(), Some(&open[0]));
     for cancelled in ["", "\n", "q\n", "0\n", "5\n", "COM6\n", "COM9\n", "COM05\n", "\\\\.\\COM5\n"] {
         assert_eq!(target::pick(cancelled, &open), None, "{cancelled:?}");
     }
+    // 每一列都帶著列出當時看到的裝置；沒有 USB 身分的埠為空。
+    let boards: Vec<_> = open.iter().map(|port| port.board.as_ref().and_then(|b| b.serial.as_deref())).collect();
+    assert_eq!(boards, [Some("BOARD-A17"), Some("FT9XYZ"), None, None]);
+    assert_eq!(target::check("COM5", &ports(), &rules).unwrap(), open[0]);
 }
 #[test]
 fn excluded_target_fails_before_open_with_reason() {
     let rules = target::exclusions(Some(CONFIG)).unwrap();
-    assert_eq!(target::check("com5", &ports(), &rules).unwrap(), "COM5");
+    assert_eq!(target::check("com5", &ports(), &rules).unwrap().com, "COM5");
     for excluded in ["COM8", "COM22", "COM23", "COM6"] {
         assert_eq!(target::check(excluded, &ports(), &rules).unwrap_err().code, "SHARE_DEVICE_EXCLUDED", "{excluded}");
     }
     let usb = target::exclusions(Some("windows:\n  exclude_usb: [{vid_pid: '10c4:ea60'}]\n")).unwrap();
     assert_eq!(target::check("COM5", &ports(), &usb).unwrap_err().code, "SHARE_DEVICE_EXCLUDED");
-    assert_eq!(target::check("COM8", &ports(), &usb).unwrap(), "COM8");
+    assert_eq!(target::check("COM8", &ports(), &usb).unwrap().com, "COM8");
     let absent = target::check("COM9", &ports(), &rules).unwrap_err();
     assert_eq!(absent.code, "DEVICE_NOT_FOUND");
     assert!(absent.message.contains("COM5"), "{}", absent.message);
-    let broken: Arc<dyn RegistryView + Sync> = Arc::new(Ports { broken: true });
+    let broken: Arc<dyn RegistryView + Sync> = Arc::new(Ports { broken: true, ..Ports::default() });
     assert_eq!(target::check("COM5", &broken, &rules).unwrap_err().code, "SHARE_DEVICE_EXCLUDED");
+}
+/// 使用者要看得出是哪一種拒絕，才知道該改設定、換埠還是檢查權限。
+#[test]
+fn each_refusal_before_the_share_says_why() {
+    let usb = "windows:\n  exclude_usb: [{vid_pid: '10c4:ea60'}]\n";
+    for (com, config, says) in [
+        ("COM8", CONFIG, "排除規則"), ("COM22", CONFIG, "排除規則"), ("COM5", usb, "排除規則"),
+        ("COM6", CONFIG, "藍牙"), ("COM22", usb, "沒有 USB 身分"),
+    ] {
+        let refused = target::check(com, &ports(), &target::exclusions(Some(config)).unwrap()).unwrap_err();
+        assert_eq!(refused.code, "SHARE_DEVICE_EXCLUDED");
+        assert!(refused.message.contains(com) && refused.message.contains(says), "{com} 應說明「{says}」：{}", refused.message);
+    }
+}
+/// 讀不到登錄不是「在排除清單中」，也不是「沒有可分享的 COM」。
+#[test]
+fn an_unreadable_registry_is_reported_as_such_instead_of_as_an_exclusion() {
+    let hidden: Arc<dyn RegistryView + Sync> = Arc::new(Ports { hidden: true, ..Ports::default() });
+    let rules = Exclusions::default();
+    for refused in [target::check("COM5", &hidden, &rules).unwrap_err(), target::candidates(&hidden, &rules).unwrap_err()] {
+        assert_eq!(refused.code, "SHARE_DEVICE_EXCLUDED");
+        assert!(refused.message.contains("登錄"), "{}", refused.message);
+        assert!(!refused.message.contains("someone") && !refused.message.contains("排除清單"), "{}", refused.message);
+    }
+    let absent = target::check("COM9", &hidden, &rules).unwrap_err();
+    assert_eq!(absent.code, "DEVICE_NOT_FOUND", "埠不存在仍以不存在回報：{}", absent.message);
+}
+/// 設了 `exclude_usb` 時，身分讀不到與沒有身分要分開說；只有一個裝置讀不到時，認得出身分的 COM 照樣列得出來。
+#[test]
+fn unreadable_usb_devices_are_reported_without_hiding_the_ports_that_can_be_proven() {
+    let rules = target::exclusions(Some("windows:\n  exclude_usb: [{vid_pid: 'ffff:0001'}]\n")).unwrap();
+    let ports = |unread| -> Arc<dyn RegistryView + Sync> { Arc::new(Ports { unread: Some(unread), ..Ports::default() }) };
+    let one = ports("VID_0403&PID_6001");
+    assert_eq!(target::names(&target::candidates(&one, &rules).unwrap()), "COM5");
+    assert_eq!(target::check("COM5", &one, &rules).unwrap().com, "COM5");
+    let all = ports("Enum\\USB");
+    let mut refused = vec![target::candidates(&all, &rules).unwrap_err()];
+    for (com, registry) in [("COM8", &one), ("COM22", &one), ("COM5", &all)] {
+        refused.push(target::check(com, registry, &rules).unwrap_err());
+    }
+    for refused in refused {
+        assert_eq!(refused.code, "SHARE_DEVICE_EXCLUDED");
+        assert!(refused.message.contains("登錄") && !refused.message.contains("沒有 USB 身分"), "{}", refused.message);
+    }
 }
 #[test]
 fn excluded_target_fails_before_open_when_rules_are_unreadable() {
@@ -113,6 +172,27 @@ fn same_board_requires_a_distinguishing_serial() {
         let a = id(weak, "Port_#0002");
         assert!(!target::same_board(Some(&a), Some(&a)), "{weak:?}");
     }
+}
+/// 多通道 FTDI 的每個通道各接一條 UART；序號與型號相同，只有裝置 ID 結尾的 A～D 分得出來。
+#[test]
+fn same_board_requires_the_same_ftdi_channel() {
+    let port = |id: &str, node: &str, location: &str| UsbIdentity {
+        vid_pid: "0403:6010".into(), instance: format!(r"FTDIBUS\VID_0403+PID_6010+{id}\{node}"),
+        serial: Some("FT9XYZ".into()), location: Some(location.into()),
+    };
+    let first = port("FT9XYZA", "0000", "Port_#0002");
+    for (id, node, location, same) in [
+        ("FT9XYZA", "0000", "Port_#0002", true), ("ft9xyza", "0001", "Port_#0004", true),
+        ("FT9XYZB", "0000", "Port_#0002", false), ("FT9XYZC", "0001", "Port_#0002", false),
+        // 裝置 ID 沒有通道，無法證明是原本那一條。
+        ("FT9XYZ", "0000", "Port_#0002", false),
+    ] {
+        assert_eq!(target::same_board(Some(&first), Some(&port(id, node, location))), same, "{id} {node} {location}");
+    }
+    // 前後都沒有通道可以比：只有完全相同的節點才算。
+    let unnamed = port("FT9XYZ", "0000", "Port_#0002");
+    assert!(target::same_board(Some(&unnamed), Some(&unnamed)));
+    assert!(!target::same_board(Some(&unnamed), Some(&port("FT9XYZ", "0001", "Port_#0002"))));
 }
 struct Disk;
 impl sw_proto::config_types::ProfileFs for Disk {
@@ -230,7 +310,7 @@ fn network_recovers_with_same_alias_and_console_url_fixed_console_follows_curren
     let seen = Arc::new(Mutex::new(Vec::new()));
     let current = Arc::new(Mutex::new(Some(server(b"one", seen.clone()))));
     let lookup = current.clone();
-    let mut relay = Relay::start(None, Arc::new(move || *lookup.lock().unwrap())).unwrap();
+    let relay = Relay::start(None, Arc::new(move || *lookup.lock().unwrap())).unwrap();
     let address = relay.address();
     assert!(address.ip().is_loopback() && address.is_ipv4() && address.port() != 0);
     let mut buf = [0; 3];
@@ -255,7 +335,7 @@ fn network_recovers_with_same_alias_and_console_url_fixed_console_follows_curren
     assert_eq!(&buf, b"two");
     assert_eq!(relay.address(), address);
     assert!(!String::from_utf8_lossy(&seen.lock().unwrap()).contains("typed"));
-    relay.stop();
+    stopped(relay);
     assert!(matches!(again.read(&mut buf), Ok(0) | Err(_)), "停止後既有連線也要關閉");
     buf = [0; 3];
     // 埠可能立刻被其他測試重用，因此確認的是不再轉到這個 daemon。
@@ -264,6 +344,153 @@ fn network_recovers_with_same_alias_and_console_url_fixed_console_follows_curren
         socket.read_exact(&mut buf)
     });
     assert!(reached.is_err() || &buf != b"two", "停止後不得再接受本機連線");
+}
+/// 停止必須在期限內返回。原生 Windows 曾永遠不返回；逾時要讓測試失敗，不是跟著掛住。
+fn stopped(mut relay: Relay) -> Duration {
+    let (done, finished) = mpsc::channel();
+    let begun = Instant::now();
+    std::thread::spawn(move || {
+        relay.stop();
+        let _ = done.send(());
+    });
+    finished.recv_timeout(Duration::from_secs(20)).expect("停止沒有在期限內完成");
+    begun.elapsed()
+}
+/// 只接一條連線的上游，扮演 daemon console。
+fn relay_to(board: impl FnOnce(TcpStream) + Send + 'static) -> Relay {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || board(listener.accept().unwrap().0));
+    Relay::start(None, Arc::new(move || Some(address))).unwrap()
+}
+/// 第 `from` 個位元組起的輸出；內容隨位置變動，遺失、重複或順序錯都看得出來。
+fn output(from: usize, len: usize) -> Vec<u8> {
+    (from..from + len).map(|i| (i % 251) as u8).collect()
+}
+fn same_output(seen: &[u8], len: usize) {
+    let differs = seen.iter().zip(output(0, len)).position(|(a, b)| *a != b);
+    assert_eq!((seen.len(), differs), (len, None), "輸出不得遺失、重複或改變順序");
+}
+/// 任一方先結束輸出，另一方向還在路上的內容仍要完整送到。
+#[test]
+fn the_last_output_arrives_when_either_side_finishes_first() {
+    const LEN: usize = 300_000;
+    // 終端先結束輸入：板子看到之後才輸出最後一段。
+    let (typed, received) = mpsc::channel();
+    let relay = relay_to(move |mut board| {
+        let mut keys = Vec::new();
+        let _ = board.read_to_end(&mut keys);
+        typed.send(keys).unwrap();
+        let _ = board.write_all(&output(0, LEN));
+    });
+    let mut console = connect(relay.address());
+    console.write_all(b"reboot\r").unwrap();
+    console.shutdown(Shutdown::Write).unwrap();
+    let mut seen = Vec::new();
+    let _ = console.read_to_end(&mut seen);
+    assert_eq!(received.recv_timeout(Duration::from_secs(10)).unwrap(), b"reboot\r");
+    same_output(&seen, LEN);
+    stopped(relay);
+
+    // 板子先結束：終端晚一點才開始讀，也要讀到全部，然後看到連線關閉。
+    let relay = relay_to(|mut board| {
+        let _ = board.write_all(&output(0, LEN));
+    });
+    let mut console = connect(relay.address());
+    std::thread::sleep(Duration::from_millis(300));
+    let mut seen = Vec::new();
+    console.read_to_end(&mut seen).unwrap();
+    same_output(&seen, LEN);
+    stopped(relay);
+}
+/// 停止之前已經到達的輸出要先送完，才關閉本機連線。
+#[test]
+fn stopping_first_delivers_the_output_that_has_already_arrived() {
+    let (full, filled) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let relay = relay_to(move |mut board| {
+        board.set_nonblocking(true).unwrap();
+        let (mut sent, mut idle) = (0, Instant::now());
+        // 終端還沒開始讀：寫到各段緩衝都滿、一段時間沒有進展為止。
+        while idle.elapsed() < Duration::from_millis(500) {
+            match board.write(&output(sent, 4096)) {
+                Ok(n) => (sent, idle) = (sent + n, Instant::now()),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        full.send(sent).unwrap();
+        let _ = held.recv();
+    });
+    let mut console = connect(relay.address());
+    let sent = filled.recv_timeout(Duration::from_secs(30)).unwrap();
+    let stopping = std::thread::spawn(move || stopped(relay));
+    let mut seen = Vec::new();
+    console.read_to_end(&mut seen).unwrap();
+    same_output(&seen, sent);
+    assert!(stopping.join().unwrap() < Duration::from_secs(10));
+    drop(release);
+}
+/// 停止一開始就不再把按鍵送到板子：這時按下 Enter 不得提交命令；已經到達的輸出照樣送完。
+#[test]
+fn keys_typed_after_stopping_never_reach_the_board_while_its_output_still_arrives() {
+    let (full, filled) = mpsc::channel();
+    let (keys, typed) = mpsc::channel();
+    let relay = relay_to(move |mut board| {
+        // 停止之前輸入的有送到。
+        let mut before = [0; 3];
+        board.read_exact(&mut before).unwrap();
+        board.set_nonblocking(true).unwrap();
+        let (mut sent, mut idle) = (0, Instant::now());
+        while idle.elapsed() < Duration::from_millis(500) {
+            match board.write(&output(sent, 4096)) {
+                Ok(n) => (sent, idle) = (sent + n, Instant::now()),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        full.send(sent).unwrap();
+        board.set_nonblocking(false).unwrap();
+        let mut seen = before.to_vec();
+        let _ = board.read_to_end(&mut seen);
+        keys.send(seen).unwrap();
+    });
+    let address = relay.address();
+    let mut console = connect(address);
+    console.write_all(b"ls\r").unwrap();
+    let sent = filled.recv_timeout(Duration::from_secs(30)).unwrap();
+    let stopping = std::thread::spawn(move || stopped(relay));
+    // 入口關閉之後，停止必定已經開始；輸出還塞著，所以這條連線仍在收尾。
+    // Windows 對已關閉的埠會重試約兩秒才回報拒絕，等它就超過收尾期限；還開著的本機入口立即接受，短期限足以分辨。
+    std::thread::sleep(Duration::from_millis(100));
+    let end = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
+        assert!(Instant::now() < end, "停止後入口沒有關閉");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!stopping.is_finished(), "前提：停止還在等輸出送完");
+    console.write_all(b"AFTER_STOP\r").unwrap();
+    let mut seen = Vec::new();
+    console.read_to_end(&mut seen).unwrap();
+    same_output(&seen, sent);
+    let typed = typed.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(String::from_utf8_lossy(&typed), "ls\r", "停止後輸入的按鍵不得送到板子");
+    assert!(stopping.join().unwrap() < Duration::from_secs(10));
+}
+/// 板子持續輸出時，不論終端還在讀或已經不讀，停止都有上限。
+#[test]
+fn stopping_is_bounded_while_the_board_keeps_printing() {
+    for reading in [true, false] {
+        let relay = relay_to(|mut board| while board.write_all(&[b'x'; 4096]).is_ok() {});
+        let mut console = connect(relay.address());
+        let mut other = console.try_clone().unwrap();
+        let terminal = reading.then(|| std::thread::spawn(move || io::copy(&mut other, &mut io::sink())));
+        std::thread::sleep(Duration::from_millis(300));
+        let took = stopped(relay);
+        assert!(took < Duration::from_secs(10), "reading={reading}：{took:?}");
+        match terminal {
+            Some(terminal) => assert!(terminal.join().unwrap().is_ok(), "正常關閉，不是重置"),
+            None => assert!(console.read(&mut [0]).is_ok()),
+        }
+    }
 }
 #[test]
 fn fixed_console_prefers_com_port_and_falls_back_when_taken() {
@@ -502,6 +729,27 @@ fn journal_rejects_foreign_or_malformed_records() {
     }
     fs::write(base.join("journal.json"), "{").unwrap();
     assert_eq!(home.journal().unwrap_err().code, "SHARE_CLEANUP_PENDING");
+}
+/// 還在等候選擇就中斷的分享：沒有 RX，任何選項都直接清掉，也不匯出空檔；有 WAL 卻沒有 COM 的記錄則不可信。
+#[test]
+fn a_record_without_a_chosen_port_is_cleaned_unless_it_has_a_log() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("work");
+    let out = temp.path().join("rx.log");
+    for choice in [LogChoice::Ask, LogChoice::Discard, LogChoice::Keep(out.clone())] {
+        let home = Home::open(&base).unwrap();
+        let journal = Journal { generation: "a".repeat(32), ..Journal::default() };
+        home.save(&journal).unwrap();
+        let root = home.create(&journal).unwrap();
+        assert_eq!(home.journal().unwrap(), Some(journal));
+        assert_eq!(home.finish(&choice).unwrap(), serde_json::json!({"ok":true}));
+        assert!(!root.exists() && !out.exists() && home.journal().unwrap().is_none());
+    }
+    let (home, root) = ended(&base);
+    let text = fs::read_to_string(base.join("journal.json")).unwrap();
+    fs::write(base.join("journal.json"), text.replace("COM5", "")).unwrap();
+    assert_eq!(home.finish(&LogChoice::Discard).unwrap_err().code, "SHARE_CLEANUP_PENDING");
+    assert!(root.join("wal").exists());
 }
 #[test]
 fn stop_request_wakes_waiters_immediately() {

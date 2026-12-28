@@ -11,6 +11,8 @@ pub fn share_from_start_to_released_port(site: &Site, program: PathBuf, com: &st
     assert_eq!((&invitation["com"], &invitation["capabilities"]["command"]), (&json!(com), &json!(true)), "{invitation}");
     during();
     let mut console = Console::open(&invitation["console_url"]);
+    // TCP 連上不等於已接到 daemon；收到它的 telnet 協商才算，之後的輸出才保證看得到。
+    console.sees("\u{1}");
     let (_, code) = code_of(&invitation);
     let (mut guest, reply) = claim(site, &code, &"a".repeat(64));
     assert_eq!(reply["ok"], true, "{reply}");

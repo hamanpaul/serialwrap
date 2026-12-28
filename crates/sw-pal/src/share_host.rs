@@ -1,11 +1,13 @@
 //! issue 414 W5：分享 supervisor 的平台邊界——私有目錄、子程序壽命、回報 pipe、控制通道與固定 console listener。
 //!
 //! 正式分享端只在 Windows 執行；POSIX 實作供 Linux 以假後端跑完整流程，不是產品支援的平台。
+use crate::traits::IoWaker;
 use std::{
     io::{self, Read, Write},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     time::Duration,
 };
 
@@ -18,9 +20,12 @@ mod windows;
 #[cfg(windows)]
 use windows as native;
 #[cfg(any(windows, test))]
+mod holders;
+#[cfg(any(windows, test))]
 mod listed;
 
 /// 本使用者專用的分享工作目錄位置；只回路徑，不建立。非 Windows 沒有正式位置。
+/// 由作業系統依使用者帳戶決定，不看環境變數：同一個使用者的每個視窗（含提權的）都得到同一個位置。
 pub fn base_dir() -> io::Result<PathBuf> {
     native::base_dir()
 }
@@ -44,6 +49,30 @@ pub fn isolate(command: &mut Command) {
 /// 只綁 `127.0.0.1`；Windows 使用獨占旗標，不讓其他程序共用同一個埠。
 pub fn bind_loopback(port: u16) -> io::Result<TcpListener> {
     crate::console_tcp::bind_loopback_listener(port)
+}
+
+/// [`SocketWaiter::wait`] 的對象，以及目前想對它做的動作；兩者皆否就不等它。
+pub struct Interest<'a> {
+    pub socket: &'a TcpStream,
+    pub read: bool,
+    pub write: bool,
+}
+/// 一條執行緒同時等多個非阻塞 socket，並可由別的執行緒喚醒。
+///
+/// Windows 上 `shutdown` 不會喚醒另一個執行緒中正在等待的讀取；讀取逾時之後連線狀態不確定，依官方文件應該關閉，
+/// 不能當作輪詢繼續讀。要能隨時停止又不遺失資料，就等到可讀、可寫或被喚醒才動作。
+pub struct SocketWaiter(Arc<native::Wake>);
+impl SocketWaiter {
+    pub fn new() -> io::Result<Self> {
+        native::wake().map(Self)
+    }
+    pub fn waker(&self) -> Arc<dyn IoWaker> {
+        self.0.clone()
+    }
+    /// 有 socket 就緒回 `true`，包括對方關閉與出錯；逾時或被喚醒回 `false`。`limit` 為 `None` 時不設期限，期間不會醒來。
+    pub fn wait(&self, sockets: &[Interest<'_>], limit: Option<Duration>) -> io::Result<bool> {
+        native::wait(&self.0, sockets.iter().filter(|s| s.read || s.write), limit)
+    }
 }
 
 /// 開啟即將執行的檔案並在持有期間阻止改寫或替換（Windows 共用模式）；POSIX 只是一般讀取。
@@ -78,6 +107,21 @@ impl ProcessMark {
     pub fn end(&self, limit: Duration) -> Ending {
         native::end(self, limit)
     }
+}
+/// 開著所選 COM 的行程。只有作業系統證明得了的才會列出：從它複製出來的 handle 與這個 COM 是同一個裝置物件，
+/// 而且它與本行程屬於同一個使用者、以同一種方式登入；系統服務一律不列出。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortHolder {
+    pub pid: u32,
+    /// 執行檔名稱，不含路徑。
+    pub name: String,
+}
+/// 查出誰開著 `com`；`ours` 是分享自己的行程，不算占用者。空清單表示無法證明，不代表沒有人占用。
+///
+/// 只用目前使用者的權限，不終止也不注入任何行程。詢問 handle 名稱可能永遠不返回，卡住的執行緒與它手上的
+/// handle 複本要到行程結束才收回，因此只能在用完就結束、呼叫端隨時可以終止的行程裡呼叫。
+pub fn port_holders(com: &str, ours: &[u32]) -> io::Result<Vec<PortHolder>> {
+    native::port_holders(com, ours)
 }
 /// 收到 Ctrl+C（Windows 另含 Ctrl+Break 與關閉視窗）時呼叫；Windows 每次都通知，POSIX 只通知第一次。
 pub fn on_stop_signal(notify: impl Fn() + Send + 'static) -> io::Result<()> {
@@ -152,6 +196,44 @@ mod tests {
         assert!(bind_loopback(address.port()).is_err());
         drop(first);
         assert_eq!(bind_loopback(address.port()).unwrap().local_addr().unwrap(), address);
+    }
+    #[test]
+    fn a_waiter_reports_readiness_wakes_on_demand_and_otherwise_stays_asleep() {
+        let listener = bind_loopback(0).unwrap();
+        let mut far = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        listener.set_nonblocking(false).unwrap();
+        let near = listener.accept().unwrap().0;
+        near.set_nonblocking(true).unwrap();
+        let waiter = SocketWaiter::new().unwrap();
+        let (short, long) = (Duration::from_millis(50), Duration::from_secs(20));
+        let wait = |read, write, limit| waiter.wait(&[Interest { socket: &near, read, write }], limit).unwrap();
+
+        let begun = std::time::Instant::now();
+        assert!(!wait(true, false, Some(short)), "沒有資料");
+        assert!(!wait(false, false, Some(short)), "不想動作的 socket 不列入");
+        assert!(begun.elapsed() >= short * 2);
+        assert!(wait(false, true, Some(long)), "緩衝有空間就可寫");
+        far.write_all(b"x").unwrap();
+        assert!(wait(true, false, Some(long)), "有資料");
+        (&near).read_exact(&mut [0]).unwrap();
+
+        // 沒有期限的等待只能由喚醒結束；同一次喚醒不會殘留到下一次等待。
+        let waker = waiter.waker();
+        let helper = std::thread::spawn(move || {
+            std::thread::sleep(short);
+            waker.wake();
+            waker.wake();
+        });
+        assert!(!wait(true, false, None));
+        helper.join().unwrap();
+        wait(true, false, Some(Duration::ZERO));
+        let begun = std::time::Instant::now();
+        assert!(!wait(true, false, Some(short)));
+        assert!(begun.elapsed() >= short);
+
+        drop(far);
+        assert!(wait(true, false, Some(long)), "對方關閉也要通知");
+        assert_eq!((&near).read(&mut [0]).unwrap(), 0);
     }
     #[test]
     fn control_channel_round_trip_and_private_directory() {

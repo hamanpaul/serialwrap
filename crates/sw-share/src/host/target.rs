@@ -3,7 +3,7 @@ use super::{Failure, EXCLUDED};
 use std::{path::Path, sync::Arc};
 use sw_pal::{
     device_source::windows_usb::{UsbExclusion, UsbIdentity},
-    share_device::{canonical_com, ShareDevice},
+    share_device::{canonical_com, refused, ShareDevice},
     traits::SERIALCOMM_KEY,
     RegistryView,
 };
@@ -57,38 +57,88 @@ fn present(registry: &Arc<dyn RegistryView + Sync>) -> Result<Vec<String>, Failu
     coms.dedup();
     Ok(coms)
 }
-/// 與隔離 daemon 啟動時使用同一套檢查，避免兩邊判斷不同。
-fn allowed(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> bool {
-    ShareDevice::new(com, registry.clone(), rules.coms.clone(), rules.usb.clone()).is_ok()
+/// 說明所選 COM 為什麼被拒。只認得固定的分類；其他內容可能含路徑或系統訊息，一律以概括的說明代替。
+pub fn refusal(com: &str, reason: &str) -> Failure {
+    let why = match reason {
+        refused::RULE => "在既有 config.yaml 的排除規則內，或是虛擬 console 使用的埠；請改選其他 COM，或檢查 windows 區段",
+        refused::BLUETOOTH => "是藍牙埠，不能分享；請改選其他 COM",
+        refused::REGISTRY => "無法確認可以分享：讀不到 Windows 登錄中的裝置資料；請稍後再試，持續發生時請確認目前帳戶讀得到裝置登錄",
+        refused::IDENTITY => "沒有 USB 身分，無法證明不在 config.yaml 的 exclude_usb 規則內；請改選其他 COM，或調整該規則",
+        refused::CHANGED => "上的裝置與選定時不同、已拔除，或無法核對身分；請確認接線後重新分享",
+        refused::SETTINGS => "無法確認可以分享：隔離 daemon 讀不懂 COM 排除設定；請檢查 config.yaml 的 windows 區段",
+        refused::PROFILE => "無法分享：隔離 daemon 的 profile 不符合分享限制（只能指向這個 COM，紀錄與帳密檔不得在本次分享的目錄之外）",
+        _ => "被隔離 daemon 拒絕；請確認接線與 config.yaml 的 windows 區段後重新分享",
+    };
+    Failure::new(EXCLUDED, format!("{com} {why}"))
 }
-pub fn candidates(registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<Vec<String>, Failure> {
-    Ok(present(registry)?.into_iter().filter(|com| allowed(com, registry, rules)).collect())
+/// 通過檢查的 COM，連同那一次檢查看到的裝置。使用者選定的就是這一塊，之後的核對都以它為準。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Port {
+    pub com: String,
+    /// 認不出身分的埠為 `None`。
+    pub board: Option<UsbIdentity>,
 }
-pub fn check(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<String, Failure> {
+/// 與隔離 daemon 啟動時使用同一套檢查，避免兩邊判斷不同；被拒時回分類。
+fn allowed(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<Port, String> {
+    let seen = ShareDevice::new(com, registry.clone(), rules.coms.clone(), rules.usb.clone()).map_err(|e| e.py_message)?;
+    // 檢查的當下剛好拔除就沒有裝置可以核准。
+    let board = seen.board().ok_or(refused::CHANGED)?;
+    Ok(Port { com: com.into(), board })
+}
+/// 只要有能分享的埠就列出來。一個都沒有而且是登錄讀不到時，那不是「沒有可分享的 COM」，要回報原因。
+pub fn candidates(registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<Vec<Port>, Failure> {
+    let (mut ports, mut unread) = (Vec::new(), None);
+    for com in present(registry)? {
+        match allowed(&com, registry, rules) {
+            Ok(port) => ports.push(port),
+            Err(reason) if reason == refused::REGISTRY => unread = Some(refusal(&com, &reason)),
+            Err(_) => {}
+        }
+    }
+    match unread {
+        Some(failure) if ports.is_empty() => Err(failure),
+        _ => Ok(ports),
+    }
+}
+/// 給使用者看的清單。
+pub fn names(ports: &[Port]) -> String {
+    ports.iter().map(|port| port.com.as_str()).collect::<Vec<_>>().join("、")
+}
+pub fn check(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<Port, Failure> {
     let com = canonical_com(com).ok_or_else(|| Failure::new("INVALID_ARGS", "COM 必須是 COM1 這類名稱"))?;
     if !present(registry)?.contains(&com) {
-        let list = candidates(registry, rules)?;
-        let list = if list.is_empty() { "目前沒有可分享的 COM".into() } else { format!("可分享：{}", list.join("、")) };
+        let list = match candidates(registry, rules) {
+            Ok(list) if list.is_empty() => "目前沒有可分享的 COM".into(),
+            Ok(list) => format!("可分享：{}", names(&list)),
+            Err(failure) => failure.message,
+        };
         return Err(Failure::new(NO_TARGET, format!("找不到 {com}；{list}")));
     }
-    if !allowed(&com, registry, rules) {
-        return Err(Failure::new(EXCLUDED, format!("{com} 在排除清單中或是藍牙埠，未開啟；請改選其他 COM，或檢查 config.yaml 的 windows 區段")));
-    }
-    Ok(com)
+    allowed(&com, registry, rules).map_err(|reason| refusal(&com, &reason))
 }
-/// 由候選清單挑選；空白、EOF 與不在清單內的輸入都是取消。
-pub fn pick(input: &str, candidates: &[String]) -> Option<String> {
+/// 由候選清單挑選，整列沿用；空白、EOF 與不在清單內的輸入都是取消。
+pub fn pick(input: &str, candidates: &[Port]) -> Option<Port> {
     let input = input.trim();
     if !input.is_empty() && input.bytes().all(|b| b.is_ascii_digit()) {
         return candidates.get(input.parse::<usize>().ok()?.checked_sub(1)?).cloned();
     }
-    canonical_com(input).filter(|com| candidates.contains(com))
+    let com = canonical_com(input)?;
+    candidates.iter().find(|port| port.com == com).cloned()
 }
-/// 兩次觀察是否可證明為同一個裝置；沒有序號或序號沒有辨識力時為否。
+/// 兩次觀察是否可證明為同一個裝置的同一條 UART；沒有序號或序號沒有辨識力時為否。
 pub fn same_board(first: Option<&UsbIdentity>, now: Option<&UsbIdentity>) -> bool {
     let (Some(first), Some(now)) = (first, now) else { return false };
     let Some(serial) = first.serial.as_deref().filter(|s| distinguishing(s)) else { return false };
-    first.vid_pid.eq_ignore_ascii_case(&now.vid_pid) && now.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(serial))
+    first.vid_pid.eq_ignore_ascii_case(&now.vid_pid)
+        && now.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(serial))
+        && port_of(first, serial).eq_ignore_ascii_case(port_of(now, serial))
+}
+/// 裝置上的哪一條 UART。同一條重新列舉後只有最後一段 PnP 節點會變；FTDI 各通道的序號相同，通道寫在裝置 ID 的結尾。
+/// FTDI 的裝置 ID 就是序號時看不出通道，只有節點也相同才算同一條。
+fn port_of<'a>(id: &'a UsbIdentity, serial: &str) -> &'a str {
+    let device = id.instance.rsplit_once('\\').map_or("", |(device, _)| device);
+    let unnamed = device.rsplit('+').next().is_some_and(|token| token.eq_ignore_ascii_case(serial));
+    if unnamed { &id.instance } else { device }
 }
 /// 晶片常見的出廠共用序號（全零、重複字元、連續數字）不能證明是同一塊板。
 fn distinguishing(serial: &str) -> bool {

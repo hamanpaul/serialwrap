@@ -1095,7 +1095,8 @@ impl ProfileDirectory {
             self.fs.modified_ns(Path::new(p)).map_err(|e| sw_core::profile_catalog::ReloadError::invalid(p, e.py_message))
         })?;
         if self.windows { inject_windows_passthrough(&mut candidate.load.templates); }
-        if let Some((com, root)) = &self.share {
+        // 啟動時由呼叫端核對採用後的內容並回報錯誤碼；這裡的錯誤會帶私有根的路徑。
+        if let Some((com, root)) = self.share.as_ref().filter(|_| !initial) {
             crate::share_startup::validate_profiles(&candidate.load, com, root)
                 .map_err(|e| sw_core::profile_catalog::ReloadError::invalid(&self.dir, e))?;
         }
@@ -1534,11 +1535,14 @@ fn run_inner(argv: Vec<String>, mut p: Platform, hooks: &Hooks) -> i32 {
         let warn = std::cell::RefCell::new(warnings);
         let excluded = cfg.windows_device_excludes(true, &|m| warn.borrow_mut().push(m));
         if cfg_error.is_some() || !crate::share_startup::validate_exclusion_types(&cfg) || !warn.borrow().is_empty() {
-            eprintln!("{PROG}: SHARE_DEVICE_EXCLUDED: 排除設定無法完整驗證"); return 2;
+            eprintln!("{PROG}: {}", sw_pal::share_device::refused::SETTINGS); return 2;
         }
         let usb = usb.into_iter().map(|r| sw_pal::device_source::windows_usb::UsbExclusion { vid_pid: r.vid_pid, serial: r.serial, location: r.location }).collect();
-        let guard = match sw_pal::share_device::ShareDevice::new(com, p.registry.clone(), excluded, usb) {
-            Ok(v) => v, Err(_) => { eprintln!("{PROG}: SHARE_DEVICE_EXCLUDED"); return 2; }
+        // supervisor 核准的裝置；讀不到內容等同無法核對。
+        let guard = sw_pal::share_device::chosen_in(args.share_root.as_deref().unwrap_or(Path::new("")))
+            .and_then(|chosen| sw_pal::share_device::ShareDevice::expecting(com, p.registry.clone(), excluded, usb, chosen));
+        let guard = match guard {
+            Ok(v) => v, Err(e) => { eprintln!("{PROG}: {}", e.py_message); return 2; }
         };
         p.serial = Arc::new(sw_pal::share_device::ShareSerial::new(p.serial.clone(), guard.clone(), p.clock.clone(), share_stopped));
         Some(guard)
@@ -1620,8 +1624,8 @@ fn run_inner(argv: Vec<String>, mut p: Platform, hooks: &Hooks) -> i32 {
         daemon_log::line(Level::Warning, &format!("{PROG}: no profiles loaded"));
     }
     if let Some((com, root)) = &profile_source.share {
-        if let Err(reason) = crate::share_startup::validate_profiles(&load, com, root) {
-            eprintln!("{PROG}: SHARE_DEVICE_EXCLUDED: {reason}"); return 2;
+        if crate::share_startup::validate_profiles(&load, com, root).is_err() {
+            eprintln!("{PROG}: {}", sw_pal::share_device::refused::PROFILE); return 2;
         }
     }
     if let Err(e) = check_backend_env(&*p.env, &p.caps, "SERIALWRAP_DEVICE_BACKEND") {

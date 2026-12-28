@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use sw_pal::share_host::ProcessMark;
-use sw_share::host::record::Home;
+use sw_share::host::{options::LogChoice, record::Home};
 
 #[cfg(all(test, windows))]
 #[path = "support/board.rs"]
@@ -113,6 +113,37 @@ fn board_swapped_before_the_daemon_is_ready_is_never_published() {
         site.everything_ended();
     }
 }
+/// 隔離 daemon 拒絕啟動時，使用者要看到是哪一種原因；只說明固定的分類，不轉出其他內容。
+#[test]
+fn the_reason_the_daemon_refused_the_port_reaches_the_user() {
+    let refused = "serialwrapd: SHARE_DEVICE_EXCLUDED";
+    let private = format!(r"{refused}: C:\Users\someone\root token=abc123");
+    let waiting = sw_pal::share_device::WAITING_LINE;
+    for (stderr, code, says) in [
+        (format!("{refused}: registry"), "SHARE_DEVICE_EXCLUDED", "登錄"),
+        (format!("{refused}: rule"), "SHARE_DEVICE_EXCLUDED", "排除規則"),
+        (format!("{refused}: bluetooth"), "SHARE_DEVICE_EXCLUDED", "藍牙"),
+        (format!("{refused}: identity"), "SHARE_DEVICE_EXCLUDED", "沒有 USB 身分"),
+        (format!("{refused}: changed"), "SHARE_DEVICE_EXCLUDED", "與選定時不同"),
+        (format!("{refused}: settings"), "SHARE_DEVICE_EXCLUDED", "排除設定"),
+        (format!("{refused}: profile"), "SHARE_DEVICE_EXCLUDED", "profile"),
+        (private, "SHARE_DEVICE_EXCLUDED", "拒絕"),
+        (refused.into(), "SHARE_DEVICE_EXCLUDED", "拒絕"),
+        // 只有啟動時的拒絕算數：等候被占用的埠時，其他診斷提到同一個錯誤碼不得蓋掉真正的原因。
+        (format!("{waiting}\nserialwrapd: WARNING: COM5 SHARE_DEVICE_EXCLUDED: changed"), "SHARE_DAEMON_DOWN", "關閉占用的程式"),
+    ] {
+        let site = Site::new();
+        fs::write(site.at("bin/refuse"), format!("{stderr}\n")).unwrap();
+        let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+        let answer = share.invitation();
+        let message = answer["message"].as_str().unwrap();
+        assert_eq!(answer["error_code"], code, "{stderr}：{answer}");
+        assert!(message.contains(says), "{stderr} 應說明「{says}」：{message}");
+        assert!(!message.contains("someone") && !message.contains("abc123"), "{message}");
+        assert_eq!(share.finish().0, Some(1));
+        assert!(site.public().is_none());
+    }
+}
 #[test]
 fn stop_log_disposition_is_retryable_latest_explicit_choice_wins() {
     let site = Site::new();
@@ -162,10 +193,27 @@ const RX: &[u8] = b"boot\nlogin: \xff\nready\n";
 const DIED: i32 = 86;
 impl Ended {
     fn new() -> Self {
-        use base64::{engine::general_purpose::STANDARD, Engine};
         let ended = Self(tempfile::tempdir().unwrap());
-        let home = Home::open(&ended.base()).unwrap();
-        fs::write(ended.base().join("journal.json"), json!({"generation":"a".repeat(32),"com":"COM5","exported":null}).to_string()).unwrap();
+        Self::record(&ended.base(), "a");
+        ended
+    }
+    /// 與 [`Self::new`] 相同，但世代只屬於這一份；回傳（分享、世代）。
+    /// Windows 的控制通道以世代命名而且整台電腦共用，會查詢通道的案例並行時不能用同一個世代。
+    fn distinct() -> (Self, String) {
+        let ended = Self(tempfile::tempdir().unwrap());
+        let digest = Sha256::digest(ended.0.path().to_str().unwrap());
+        let generation: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        Self::leave(&ended.base(), &generation);
+        (ended, generation)
+    }
+    /// 在 `base` 留下一場已結束、有 RX 的分享；世代為重複的 `digit`。
+    fn record(base: &Path, digit: &str) {
+        Self::leave(base, &digit.repeat(32));
+    }
+    fn leave(base: &Path, generation: &str) {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let home = Home::open(base).unwrap();
+        fs::write(base.join("journal.json"), json!({"generation":generation,"com":"COM5","exported":null}).to_string()).unwrap();
         let root = home.create(&home.journal().unwrap().unwrap()).unwrap();
         for dir in ["wal", "config", "profiles"] {
             fs::create_dir(root.join(dir)).unwrap();
@@ -175,7 +223,6 @@ impl Ended {
         let line = |payload: &[u8]| format!("{}\n", json!({"seq":1,"com":"COM5","dir":"RX","payload_b64":STANDARD.encode(payload)}));
         fs::write(root.join("wal/raw.wal.ndjson.20270101T000000Z"), line(&RX[..5])).unwrap();
         fs::write(root.join("wal/raw.wal.ndjson"), line(&RX[5..])).unwrap();
-        ended
     }
     fn at(&self, name: &str) -> PathBuf {
         self.0.path().join(name)
@@ -189,16 +236,23 @@ impl Ended {
         (done.status.code().unwrap_or(-1), serde_json::from_slice(&done.stdout).unwrap_or_default())
     }
     fn stop_output(&self, die: u32, args: &[&str]) -> std::process::Output {
+        self.command(die, "stop").args(args).output().unwrap()
+    }
+    fn command(&self, die: u32, action: &str) -> Command {
         let site = json!({"base":self.base(),"bin":self.at("bin"),"config":self.at("config.yaml"),"ports":self.at("ports.json"),
             "digest":"","public":self.at("public"),"die_after":die});
         fs::write(self.at("site.json"), site.to_string()).unwrap();
-        Command::new(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share"))).args(["share", "stop"]).args(args)
-            .env("SERIALWRAP_TEST_SHARE_SITE", self.at("site.json")).stdin(Stdio::null()).output().unwrap()
+        let mut command = Command::new(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")));
+        command.args(["share", action]).env("SERIALWRAP_TEST_SHARE_SITE", self.at("site.json")).stdin(Stdio::null());
+        command
     }
     /// 來源仍完整：兩個 WAL 檔都在。刪除只會整檔移除，不會改寫內容。
     fn source(&self) -> bool {
+        Self::source_of(&self.base(), "a")
+    }
+    fn source_of(base: &Path, digit: &str) -> bool {
         ["raw.wal.ndjson.20270101T000000Z", "raw.wal.ndjson"].iter()
-            .all(|name| self.base().join("a".repeat(32)).join("daemon/wal").join(name).is_file())
+            .all(|name| base.join(digit.repeat(32)).join("daemon/wal").join(name).is_file())
     }
     fn saved(&self, name: &str) -> bool {
         fs::read(self.at(name)).is_ok_and(|raw| raw == RX)
@@ -478,6 +532,208 @@ fn stop_after_a_crash_resumes_once_an_occupied_file_is_released() {
         assert!(ended.clean() && ended.saved("rx.log") == keep);
     }
 }
+/// 停止命令等鎖時，要停的那一場可能已經結束，之後又開始並結束了另一場。
+/// 拿到鎖的停止命令只能處置它當初要停的那一場；下一場的記錄與 RX 都不能動。
+#[cfg(all(test, unix))]
+#[test]
+fn stop_that_gets_the_lock_late_never_touches_the_next_share() {
+    use std::io::Write;
+    let signal = |child: &Child, name: &str| assert!(Command::new("kill").args([name, &child.id().to_string()]).status().unwrap().success());
+    for answered in [true, false] {
+        for choice in ["--discard-log", "--keep-log", ""] {
+            let place = format!("要停的那一場{}回覆，選項 {choice:?}", if answered { "有" } else { "沒有" });
+            // 測試扮演 A：持有鎖，並在控制通道上收到停止要求。
+            let ended = Ended::new();
+            let held = sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap();
+            let own = ended.base().join("a".repeat(32));
+            let mut control = sw_pal::share_host::ControlListener::bind(&own, &"a".repeat(32)).unwrap();
+            let out = ended.at("rx.log");
+            let args = match choice { "" => vec![], "--keep-log" => vec![choice, out.to_str().unwrap()], _ => vec![choice] };
+            let stop = ended.command(0, "stop").args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            let mut asked = std::io::BufReader::new(control.accept().unwrap());
+            let mut line = String::new();
+            asked.read_line(&mut line).unwrap();
+            assert!(line.contains("\"op\":\"stop\""), "{line}");
+            // 停止命令正在等回覆；趁它停住時換場，再讓它拿到鎖。
+            signal(&stop, "-STOP");
+            if answered {
+                writeln!(asked.get_mut(), "{}", json!({"ok":true})).unwrap();
+            }
+            drop((asked, control));
+            fs::remove_dir_all(&own).unwrap();
+            Ended::record(&ended.base(), "b");
+            drop(held);
+            signal(&stop, "-CONT");
+
+            let done = stop.wait_with_output().unwrap();
+            let (answer, text) = (String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap());
+            assert!(Ended::source_of(&ended.base(), "b"), "{place}：刪掉了下一場的 RX：{answer}{text}");
+            let journal: Value = serde_json::from_slice(&fs::read(ended.base().join("journal.json")).unwrap()).unwrap();
+            assert_eq!((&journal["generation"], &journal["exported"]), (&json!("b".repeat(32)), &Value::Null), "{place}：{answer}{text}");
+            assert!(!out.exists(), "{place}：不得把下一場的 RX 當成這一場匯出");
+            assert_eq!((done.status.code(), serde_json::from_str::<Value>(&answer).unwrap()), (Some(0), json!({"ok":true})), "{place}：{text}");
+            assert!(text.contains("另一場"), "{place}：要說明沒有處置的是另一場：{text}");
+            // 舊版的回覆沒有 `com`；那一場的記錄寫著 COM5，不得說成還沒開啟任何 COM。
+            assert!(!text.contains("沒有開啟任何 COM"), "{place}：{text}");
+            assert_eq!(text.contains("正在撤銷授權並釋放 COM"), answered, "{place}：{text}");
+            // 下一場的 RX 由之後的停止命令處置。
+            assert_eq!(ended.stop(0, &["--discard-log"]).0, 0);
+            assert!(ended.clean());
+        }
+    }
+}
+/// 等待期間已經換成另一場而且它正在執行：不停止它、不動它的紀錄，也不能回報成功。
+#[cfg(all(test, unix))]
+#[test]
+fn stop_never_reports_success_while_another_share_is_running() {
+    let ended = Ended::new();
+    let held = sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap();
+    let mut control = sw_pal::share_host::ControlListener::bind(&ended.base().join("a".repeat(32)), &"a".repeat(32)).unwrap();
+    let stop = ended.command(0, "stop").arg("--discard-log").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut asked = std::io::BufReader::new(control.accept().unwrap());
+    asked.read_line(&mut String::new()).unwrap();
+    // 已收到對第一場的停止要求；鎖一直有人持有，記錄換成下一場。
+    Ended::record(&ended.base(), "b");
+    drop((asked, control));
+    let done = stop.wait_with_output().unwrap();
+    let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!((done.status.code(), &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{answer}");
+    assert!(answer["message"].as_str().unwrap().contains("另一場"), "{answer}");
+    assert!(Ended::source_of(&ended.base(), "b"));
+    drop(held);
+}
+/// 有人持有鎖時，狀態只說證明得了的事；放開之後，記錄就是全部的事實。
+#[test]
+fn status_never_guesses_who_is_holding_the_share() {
+    let idle = json!({"ok":true,"active":false,"log_pending":false});
+    let pending = json!({"ok":true,"active":false,"log_pending":true,"com":"COM5"});
+    // 記錄裡的 COM、隔離 daemon 是否啟動過（留有 WAL）、控制通道是否還有人；持有期間說得準的結果、放開之後的結果。
+    let cases = [
+        ("還沒寫下記錄", None, false, false, None, &idle),
+        ("還沒選定 COM", Some(""), false, false, None, &idle),
+        ("剛寫下記錄，通道還沒建立", Some("COM5"), false, false, None, &pending),
+        ("通道還在，但沒有回答", Some("COM5"), true, true, None, &pending),
+        ("分享已經不在，由別的命令持有鎖", Some("COM5"), true, false, Some(&pending), &pending),
+    ];
+    std::thread::scope(|scope| {
+        for (case, com, daemon, channel, held, free) in cases {
+            scope.spawn(move || {
+                let (ended, generation) = Ended::distinct();
+                let own = ended.base().join(&generation);
+                match com {
+                    None => fs::remove_file(ended.base().join("journal.json")).unwrap(),
+                    Some(com) => fs::write(ended.base().join("journal.json"), json!({"generation":generation,"com":com}).to_string()).unwrap(),
+                }
+                if !daemon {
+                    fs::remove_dir_all(own.join("daemon/wal")).unwrap();
+                }
+                let control = channel.then(|| sw_pal::share_host::ControlListener::bind(&own, &generation).unwrap());
+                let lock = sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap();
+                let ask = || {
+                    let done = ended.command(0, "status").output().unwrap();
+                    (done.status.code(), serde_json::from_slice::<Value>(&done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap())
+                };
+                let (code, answer, log) = ask();
+                match held {
+                    Some(sure) => assert_eq!((code, &answer), (Some(0), sure), "{case}"),
+                    None => assert_eq!((code, &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{case}：{answer}"),
+                }
+                assert!(log.contains("另一個命令"), "{case}：{log}");
+                drop((lock, control));
+                let (code, answer, _) = ask();
+                assert_eq!((code, &answer), (Some(0), free), "{case}，放開之後");
+            });
+        }
+    });
+}
+/// 有人短暫持有鎖，在狀態查詢讀過記錄之後才放開：放開之後的記錄就是答案，不能說還有別的命令在處理。
+#[test]
+fn status_answers_from_the_record_once_a_brief_holder_lets_go() {
+    let idle = json!({"ok":true,"active":false,"log_pending":false});
+    let pending = json!({"ok":true,"active":false,"log_pending":true,"com":"COM5"});
+    // 是否留有 WAL、持有者放開之前是否已經處置完、放開之後的結果。
+    let cases = [("建立 WAL 之前就中止", false, false, &pending), ("留有 WAL", true, false, &pending), ("持有者處置完才放開", true, true, &idle)];
+    std::thread::scope(|scope| {
+        for (case, daemon, settled, want) in cases {
+            scope.spawn(move || {
+                let (ended, generation) = Ended::distinct();
+                if !daemon {
+                    fs::remove_dir_all(ended.base().join(generation).join("daemon/wal")).unwrap();
+                }
+                let brief = sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap();
+                let mut command = ended.command(0, "status");
+                let pause = Pause::new(ended.0.path());
+                let mut status = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+                pause.reached(&mut status);
+                if settled {
+                    Home::open(&ended.base()).unwrap().finish(&LogChoice::Discard).unwrap();
+                }
+                drop(brief);
+                pause.resume();
+                let done = status.wait_with_output().unwrap();
+                let (answer, log) = (serde_json::from_slice::<Value>(&done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap());
+                assert_eq!((done.status.code(), &answer, log.as_str()), (Some(0), want, ""), "{case}");
+            });
+        }
+    });
+}
+/// 記錄讀不懂時不能說沒有分享，也不能動它的紀錄；不論當時有沒有人持有鎖。
+#[test]
+fn an_unreadable_record_is_never_reported_as_no_share() {
+    for held in [false, true] {
+        let ended = Ended::new();
+        fs::write(ended.base().join("journal.json"), "{").unwrap();
+        let _lock = held.then(|| sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap());
+        for args in [&["status"][..], &["stop"], &["stop", "--discard-log"]] {
+            let done = ended.command(0, args[0]).args(&args[1..]).output().unwrap();
+            let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
+            assert_eq!((done.status.code(), &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{args:?}：{answer}");
+            assert!(answer["message"].as_str().unwrap().contains(ended.base().join("journal.json").to_str().unwrap()), "{args:?}：{answer}");
+            assert!(ended.source(), "{args:?}：{answer}");
+        }
+    }
+}
+/// 連有沒有分享都看不到時，不得說已停止或沒有分享，也不得動裡面的紀錄。
+#[cfg(all(test, unix))]
+#[test]
+fn a_place_that_cannot_be_checked_is_never_reported_as_no_share() {
+    // 路徑被一般檔案占住時，任何使用者都查不到；沒有權限的情況 root 不受限制，只有一般使用者能模擬。
+    for no_permission in [false, true] {
+        let ended = Ended::new();
+        let shut = ended.at("shut");
+        let mode = |mode: &str| assert!(Command::new("chmod").arg(mode).arg(&shut).status().unwrap().success());
+        let kept = if no_permission {
+            fs::create_dir(&shut).unwrap();
+            fs::rename(ended.base(), shut.join("work")).unwrap();
+            shut.join("work")
+        } else {
+            fs::write(&shut, "").unwrap();
+            ended.base()
+        };
+        for (action, args) in [("status", &[][..]), ("stop", &["--discard-log"]), ("stop", &[])] {
+            let mut command = ended.command(0, action);
+            let mut site: Value = serde_json::from_slice(&fs::read(ended.at("site.json")).unwrap()).unwrap();
+            site["base"] = json!(shut.join("work"));
+            fs::write(ended.at("site.json"), site.to_string()).unwrap();
+            if no_permission {
+                mode("000");
+            }
+            let seen = fs::symlink_metadata(shut.join("work")).is_ok();
+            let done = command.args(args).output().unwrap();
+            if no_permission {
+                mode("700");
+            }
+            if seen {
+                assert!(no_permission, "這個障礙對任何使用者都要成立");
+                return;
+            }
+            let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
+            assert_eq!((done.status.code(), &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{action} {args:?}：{answer}");
+            assert!(answer["message"].as_str().unwrap().contains(shut.to_str().unwrap()), "要指出是哪個位置：{answer}");
+            assert!(Ended::source_of(&kept, "a"), "{action} {args:?}：{answer}");
+        }
+    }
+}
 /// 上一場沒有清完，直接再開一場：留下的行程要先結束，才會碰 COM。
 #[test]
 fn share_after_a_crash_first_ends_leftovers_of_the_previous_share() {
@@ -626,6 +882,182 @@ fn busy_com_waits_then_shares_and_same_board_keeps_console_url() {
     assert_eq!(exit, Some(1), "{log}");
     site.everything_ended();
 }
+/// 登錄讀不到不等於換了板子：一樣不沿用授權，但要說出真正的原因，使用者才知道該重試而不是檢查接線。
+/// 身分讀不到：不能證明是同一塊，立即停止重建。
+#[test]
+fn an_unreadable_registry_is_never_described_as_another_board_while_sharing() {
+    let site = Site::new();
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    assert_eq!(share.invitation()["ok"], true);
+    let log = share.log.clone();
+    let phase = || site.json(&["status"])["phase"].clone();
+    site.unreadable("devices");
+    fs::write(site.at("bin/daemon-exit"), "").unwrap();
+    eventually("停止重建", || phase() == "daemon_down");
+    assert_eq!(site.daemons().len(), 1, "核對不了身分就不得重新開埠");
+    assert!(log.lock().unwrap().contains("讀不到裝置的登錄資料") && !log.lock().unwrap().contains("同一個裝置"), "{}", log.lock().unwrap());
+    assert_eq!(site.json(&["stop"])["ok"], true);
+    assert_eq!(share.finish().0, Some(1));
+}
+/// 清單讀不到：裝置可能還在，繼續等；恢復後照常接回，一直讀不到才以這個原因結束。
+#[test]
+fn an_unreadable_port_list_is_waited_for_and_then_named_as_the_reason() {
+    let site = Site::new();
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    assert_eq!(share.invitation()["ok"], true);
+    let log = share.log.clone();
+    let phase = || site.json(&["status"])["phase"].clone();
+    site.unreadable("list");
+    fs::write(site.at("bin/daemon-exit"), "").unwrap();
+    eventually("正在確認裝置", || phase() == "reconnecting");
+    site.unreadable("");
+    eventually("接回同一塊板", || phase() == "sharing" && site.daemons().len() == 2);
+    site.unreadable("list");
+    fs::write(site.at("bin/daemon-exit"), "").unwrap();
+    eventually("正在確認裝置", || phase() == "reconnecting");
+    fs::write(site.at("bin/clock"), "3600").unwrap();
+    eventually("停止等待", || phase() == "daemon_down");
+    assert!(log.lock().unwrap().contains("讀不到序列埠清單") && !log.lock().unwrap().contains("沒有在期限內回來"), "{}", log.lock().unwrap());
+    assert_eq!(site.json(&["stop"])["ok"], true);
+    assert_eq!(share.finish().0, Some(1));
+}
+#[test]
+fn an_unreadable_registry_is_never_described_as_another_board_before_publishing() {
+    let site = Site::new();
+    fs::write(site.at("bin/hold"), "").unwrap();
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    eventually("隔離 daemon 已啟動", || site.daemons().len() == 1);
+    site.unreadable("devices");
+    fs::remove_file(site.at("bin/hold")).unwrap();
+    let answer = share.invitation();
+    let message = answer["message"].as_str().unwrap();
+    assert_eq!(answer["error_code"], "SHARE_DEVICE_EXCLUDED", "{answer}");
+    assert!(message.contains("讀不到裝置的登錄資料") && !message.contains("不同"), "{message}");
+    assert_eq!(share.finish().0, Some(1));
+    assert!(site.public().is_none());
+}
+/// 選定的 COM 正被占用的一場分享；`answer` 是占用者查詢的回答。
+fn occupied(answer: &str) -> (Site, Share) {
+    let site = Site::new();
+    fs::write(site.at("bin/hold"), "").unwrap();
+    fs::write(site.at("bin/holders"), answer).unwrap();
+    let share = site.share(&["COM5", "--profile", "op3-template", "--json", "--discard-log"]);
+    (site, share)
+}
+fn told(share: &Share) -> Vec<String> {
+    share.log.lock().unwrap().lines().filter(|l| l.contains("尚無法獨占")).map(str::to_string).collect()
+}
+#[test]
+fn a_busy_com_names_its_proven_holder_and_is_taken_over_after_release() {
+    let (site, mut share) = occupied("[{\"pid\":4242,\"name\":\"ttermpro.exe\"}]\n");
+    eventually("說明占用者", || !told(&share).is_empty());
+    assert!(told(&share)[0].contains("COM5 尚無法獨占，持有者是 ttermpro.exe（pid 4242）。"), "{:?}", told(&share));
+    // 查詢只針對所選的 COM；本次分享自己的行程不算占用者。
+    let lookups = site.lookups();
+    assert_eq!(lookups.len(), 1);
+    let daemon = files(&site.at("bin")).iter().find_map(|p| p.file_name()?.to_str()?.strip_prefix("serialwrapd.")?.strip_suffix(".json")?.parse::<u32>().ok()).unwrap();
+    assert_eq!(lookups[0].2, json!({"com":"COM5","ours":[share.child.id(), daemon]}));
+    fs::remove_file(site.at("bin/hold")).unwrap();
+    assert_eq!(share.invitation()["ok"], true, "放開後自動接手，不必重新執行");
+    assert_eq!(site.daemons().len(), 1);
+    assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+    let (exit, _, log) = share.finish();
+    assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(0), 1), "{log}");
+    site.everything_ended();
+}
+/// 真的行程與真的輸出 pipe：daemon 說完占用就結束，supervisor 來不及看到它還活著的樣子。
+#[test]
+fn a_daemon_that_exits_right_after_reporting_a_busy_com_still_gets_its_holder_named() {
+    let site = Site::new();
+    fs::write(site.at("bin/busy-exit"), "").unwrap();
+    fs::write(site.at("bin/holders"), "[{\"pid\":4242,\"name\":\"ttermpro.exe\"}]\n").unwrap();
+    let mut share = site.share(&["COM5", "--profile", "op3-template", "--json", "--discard-log"]);
+    let answer = share.invitation();
+    assert_eq!(answer["error_code"], "SHARE_DAEMON_DOWN", "{answer}");
+    assert!(answer.to_string().contains("請先關閉占用的程式再重新分享"), "{answer}");
+    let (exit, _, log) = share.finish();
+    assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(1), 1), "{log}");
+    assert!(log.contains("COM5 尚無法獨占，持有者是 ttermpro.exe（pid 4242）。"), "{log}");
+    assert_eq!((site.daemons().len(), site.lookups().len()), (1, 1));
+    assert!(site.public().is_none(), "沒有取得 COM，不得建立公開入口");
+    site.everything_ended();
+}
+/// 查詢程式壞掉或不在時，分享照常等候；看不懂的回答不得變成某個程式的名稱。
+#[test]
+fn an_unusable_holder_answer_is_reported_as_unknown() {
+    let endless = "x".repeat(300_000);
+    for answer in ["", "不是 JSON\n", "{}\n", "[{\"pid\":\"4242\",\"name\":\"a.exe\"}]\n", "[{\"pid\":4242,\"name\":\"\"}]\n", "[]\n", &endless] {
+        let (site, share) = occupied(answer);
+        eventually("說明占用者", || !told(&share).is_empty());
+        assert!(told(&share)[0].contains("持有者未知"), "{:?}", told(&share));
+        assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+        assert_eq!(share.finish().0, Some(130));
+        site.everything_ended();
+    }
+    let site = Site::new();
+    fs::write(site.at("bin/hold"), "").unwrap();
+    fs::remove_file(site.at("bin").join(format!("serialwrap-share{}", suffix()))).unwrap();
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    eventually("說明占用者", || told(&share).iter().any(|l| l.contains("持有者未知")));
+    fs::remove_file(site.at("bin/hold")).unwrap();
+    assert_eq!(share.invitation()["ok"], true);
+    assert_eq!(site.json(&["stop"])["ok"], true);
+    assert_eq!(share.finish().0, Some(0));
+}
+/// 查詢永遠沒有回答：逾時就放棄並結束查詢行程；分享的停止與被終止也都不會留下它。
+#[test]
+fn a_stuck_holder_lookup_is_ended_and_never_holds_up_the_share() {
+    for end in ["timeout", "stop", "kill"] {
+        let site = Site::new();
+        for flag in ["hold", "holders-stuck"] {
+            fs::write(site.at("bin").join(flag), "").unwrap();
+        }
+        let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+        eventually("查詢已開始", || site.lookups().len() == 1);
+        assert_eq!(site.json(&["status"])["phase"], "waiting", "還在查的時候就看得出正在等候");
+        let (port, ..) = site.lookups()[0];
+        let ended = || std::net::TcpStream::connect(port).is_err();
+        assert!(!ended() && told(&share).is_empty());
+        match end {
+            "timeout" => {
+                fs::write(site.at("bin/clock"), "6").unwrap();
+                eventually("放棄查詢", || told(&share).iter().any(|l| l.contains("持有者未知")));
+                eventually("查詢行程已結束", ended);
+                fs::remove_file(site.at("bin/hold")).unwrap();
+                assert_eq!(share.invitation()["ok"], true, "放棄查詢不影響接手");
+                assert_eq!(site.json(&["stop"])["ok"], true);
+                assert_eq!(share.finish().0, Some(0));
+            }
+            "stop" => {
+                assert_eq!(site.json(&["stop"])["ok"], true);
+                assert_eq!(share.finish().0, Some(130));
+            }
+            _ => {
+                share.child.kill().unwrap();
+                share.child.wait().unwrap();
+                site.everything_ended();
+                assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+            }
+        }
+        site.everything_ended();
+    }
+}
+/// 查詢入口本身：不是給使用者的命令，只回一行清單；證明不了任何占用者時是空清單。
+#[test]
+fn the_holder_lookup_entry_answers_with_a_list_only() {
+    let run = |input: &str| {
+        let program = built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share"));
+        let mut child = Command::new(program).arg("port-holders").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), input.as_bytes()).unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(run("{\"com\":\"COM250\",\"ours\":[]}\n"), "[]\n");
+    for bad in ["", "{\n", "{\"com\":\"../x\",\"ours\":[]}\n"] {
+        assert_eq!(run(bad), "[]\n", "{bad:?}");
+    }
+    let (_, help, _) = Site::new().run(&["--help"]);
+    assert!(!help.contains("port-holders"));
+}
 #[test]
 fn stop_never_sends_anything_to_whoever_took_over_the_old_daemon_port() {
     let site = Site::new();
@@ -694,6 +1126,7 @@ mod signals {
 /// ```text
 /// $env:SW_TEST_SHARE_HOST_DIR = '<放三個 exe 的目錄>'
 /// $env:SW_TEST_SERIALWRAPD = '<serialwrapd.exe>'; $env:SW_TEST_SERIALWRAP = '<serialwrap.exe>'
+/// $env:SW_TEST_SHARE_E2E_DAEMON = '<share_e2e_daemon.exe>'
 /// $env:SW_TEST_COM_PAIR = 'COM20:COM21'; $env:SW_TEST_CONSOLE_PAIR = 'COM22:COM23'
 /// .\host_process.exe --ignored --test-threads=1 --nocapture cap_
 /// ```
@@ -762,6 +1195,117 @@ mod native {
         assert_eq!(share.finish().0, Some(0));
         drop(port("COM20"));
     }
+    /// 只由下方測試以子程序執行，扮演占用 COM 的程式；直接跑整套時立即返回。stdin 關閉時放開並結束。
+    #[test]
+    fn port_holding_process() {
+        if let Ok(com) = std::env::var("SW_TEST_SHARE_HOLD") {
+            let _held = port(&com);
+            println!("\nHOLDING");
+            std::io::stdout().flush().unwrap();
+            let _ = std::io::stdin().read(&mut [0]);
+        }
+    }
+    /// 由另一個程式持有 COM20，確認已開啟才返回；附上它的檔名。
+    /// 它結束前還要印測試結果，輸出的讀端要留到那時候，否則會因寫入失敗以 101 結束。
+    fn hold_com20() -> (Child, impl BufRead, String) {
+        let program = std::env::current_exe().unwrap();
+        let mut holder = Command::new(&program).args(["--exact", "native::port_holding_process", "--nocapture"])
+            .env("SW_TEST_SHARE_HOLD", "COM20").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+        let mut out = std::io::BufReader::new(holder.stdout.take().unwrap());
+        assert!(out.by_ref().lines().map_while(Result::ok).any(|l| l == "HOLDING"));
+        (holder, out, program.file_name().unwrap().to_string_lossy().into_owned())
+    }
+    /// 占用 COM20 的 `holder` 應該怎麼顯示。它沿用本測試的權杖：以 Windows 服務執行時（群組含 `S-1-5-6`）一律不指名。
+    /// 由系統的 `whoami` 判斷，不沿用產品自己的判定。
+    fn occupied_by(holder: &Child, name: &str) -> String {
+        let whoami = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\whoami.exe");
+        let told = Command::new(whoami).args(["/groups", "/fo", "csv", "/nh"]).output().unwrap();
+        let groups = String::from_utf8_lossy(&told.stdout);
+        assert!(told.status.success() && groups.contains("\"S-1-1-0\""), "每個權杖都有 Everyone；沒有就是讀不懂：{groups}");
+        if groups.contains("\"S-1-5-6\"") {
+            return "COM20 尚無法獨占，持有者未知。".into();
+        }
+        format!("COM20 尚無法獨占，持有者是 {name}（pid {}）。", holder.id())
+    }
+    /// 正式 `serialwrapd` 遇到沒有 USB 身分的埠（com0com）被占用：說出占用者後結束，放開之後重新分享就可以用。
+    /// 占用查詢、開埠與 daemon 都是真的；supervisor 看到的 COM 登錄來自 `ports.json`。
+    #[test]
+    #[ignore = "cap:windows_com"]
+    #[allow(non_snake_case)]
+    fn cap_windows_com__busy_port_without_usb_identity_names_its_holder_and_needs_a_new_share() {
+        only_the_assigned_pairs();
+        let site = Site::new();
+        fs::copy(std::env::var_os("SW_TEST_SERIALWRAPD").unwrap(), site.at("bin/serialwrapd.exe")).unwrap();
+        fs::copy(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")), site.at("bin/serialwrap-share.exe")).unwrap();
+        fs::write(site.at("ports.json"), json!({"COM20":""}).to_string()).unwrap();
+        let _board = board::Board::on_com("COM21");
+        let (mut holder, _out, name) = hold_com20();
+        let mut share = site.share(&["COM20", "--json", "--discard-log"]);
+        let answer = share.invitation();
+        assert_eq!(answer["error_code"], "SHARE_DAEMON_DOWN", "{answer}");
+        let (exit, _, log) = share.finish();
+        assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(1), 1), "{log}");
+        let wanted = occupied_by(&holder, &name);
+        assert!(log.contains(&wanted), "應為 {wanted}：{log}");
+        assert!(holder.try_wait().unwrap().is_none(), "不得影響占用的程式");
+        drop(holder.stdin.take());
+        assert!(holder.wait().unwrap().success());
+        let mut again = site.share(&["COM20", "--json", "--discard-log"]);
+        assert_eq!(again.invitation()["ok"], true);
+        assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+        assert_eq!(again.finish().0, Some(0));
+        drop(port("COM20"));
+    }
+    /// A5：COM20 先由另一個程式持有；顯示的名稱與 pid 必須就是它，放開後同一場分享自動接手。
+    /// 占用查詢與開埠都是真的 Windows 行為；選埠與認板用的 COM 登錄來自 `ports.json`，因為 com0com 沒有 USB 序號，
+    /// 正式 daemon 遇到占用就會要求重新分享。因此 daemon 用 `share_e2e_daemon.exe`（`SW_TEST_SHARE_E2E_DAEMON`）。
+    #[test]
+    #[ignore = "cap:windows_com"]
+    #[allow(non_snake_case)]
+    fn cap_windows_com__busy_port_names_its_holder_and_is_taken_over_after_release() {
+        only_the_assigned_pairs();
+        let site = Site::with_daemon(Path::new(&std::env::var_os("SW_TEST_SHARE_E2E_DAEMON").unwrap()));
+        fs::copy(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")), site.at("bin/serialwrap-share.exe")).unwrap();
+        fs::write(site.at("ports.json"), json!({"COM20":"BOARD-A17"}).to_string()).unwrap();
+        fs::write(site.at("bin/ttys.json"), json!({"COM20":"COM20"}).to_string()).unwrap();
+        let _board = board::Board::on_com("COM21");
+        let (mut holder, _out, name) = hold_com20();
+
+        let mut share = site.share(&["COM20", "--profile", "op3-template", "--json", "--discard-log"]);
+        eventually("說明占用者", || !told(&share).is_empty());
+        let wanted = occupied_by(&holder, &name);
+        assert!(told(&share)[0].starts_with(&wanted), "{:?}", told(&share));
+        assert!(holder.try_wait().unwrap().is_none(), "查詢不得影響占用的程式");
+        drop(holder.stdin.take());
+        assert!(holder.wait().unwrap().success());
+        let invitation = share.invitation();
+        assert_eq!((&invitation["ok"], &invitation["com"]), (&json!(true), &json!("COM20")), "放開後自動接手：{invitation}");
+        assert_eq!(site.json(&["stop", "--discard-log"])["ok"], true);
+        let (exit, _, log) = share.finish();
+        assert_eq!((exit, log.matches("尚無法獨占").count()), (Some(0), 1), "{log}");
+        drop(port("COM20"));
+    }
+    /// 還在主控台等使用者選 COM 時，另一個視窗的停止要能取消它；正在等待輸入的讀取不得拖住結束。
+    /// 須由主控台視窗執行（清單讀 `CONIN$`），執行期間不要按鍵；不開 COM。
+    #[test]
+    #[ignore = "cap:interactive_desktop"]
+    #[allow(non_snake_case)]
+    fn cap_interactive_desktop__another_window_can_stop_a_share_that_is_still_choosing_a_port() {
+        let site = Site::new();
+        let mut command = site.command(&["--json", "--discard-log"]);
+        command.stdin(fs::OpenOptions::new().read(true).write(true).open("CONIN$").unwrap());
+        let share = site.start(command);
+        eventually("列出可分享的 COM", || share.log.lock().unwrap().contains("輸入編號"));
+        let status = site.json(&["status"]);
+        assert_eq!((&status["active"], &status["phase"], &status["com"]), (&json!(true), &json!("choosing"), &Value::Null), "{status}");
+        let begun = std::time::Instant::now();
+        assert_eq!(site.json(&["stop"]), json!({"ok":true}));
+        let (code, out, log) = share.finish();
+        assert!(begun.elapsed() < Duration::from_secs(20), "不得空等到期限：{log}");
+        assert_eq!((code, out.as_str()), (Some(130), ""), "{log}");
+        assert!(log.contains("未開啟任何 COM") && site.daemons().is_empty(), "{log}");
+        assert_eq!(site.json(&["status"]), json!({"ok":true,"active":false,"log_pending":false}));
+    }
     /// 使用者執行的是 `serialwrap.exe`：它要原樣轉回結果與結束碼，被強制結束時整場分享也必須結束。
     /// 使用假 daemon 與假隧道，不開 COM；另需 `SW_TEST_SERIALWRAP`（`serialwrap.exe`）。
     #[test]
@@ -783,5 +1327,195 @@ mod native {
         assert!(dial(&site, &code).is_err());
         assert_eq!(site.json(&["status"])["active"], false, "supervisor 不得在主 CLI 結束後繼續分享");
         assert!(site.command_of(cli, &["stop", "--discard-log"]).status().unwrap().success());
+    }
+}
+/// 板子在列出或核對 COM 的前一刻才插上，之後一直在場：看到的就是它，照常分享。
+#[test]
+fn a_board_plugged_in_just_before_the_port_is_checked_is_shared() {
+    let site = Site::new();
+    site.board_arrives_with_the_next_port_list("BOARD-A17");
+    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+    let answer = share.invitation();
+    assert_eq!((&answer["ok"], &answer["com"]), (&json!(true), &json!("COM5")), "{answer}");
+    assert_eq!(site.json(&["stop"])["ok"], true);
+    assert_eq!(share.finish().0, Some(0));
+}
+/// 需要終端的操作；PTY 只在這個平台有。
+#[cfg(all(test, unix))]
+mod terminal {
+    use super::*;
+    use sw_pal::{console_pty::{ConsoleTransportFactory, NativeConsoleFactory, PtyPair}, ConsoleKind};
+    /// 在終端執行一個命令，等到它問 `question` 為止。
+    fn asking(site: &Site, args: &[&str], question: &str) -> (PtyPair, Share) {
+        let pair = NativeConsoleFactory::new(ConsoleKind::Pty).create_pty().unwrap();
+        let keyboard = fs::OpenOptions::new().read(true).write(true).open(&pair.slave_path).unwrap();
+        let mut command = site.command(args);
+        command.stdin(keyboard);
+        let share = site.start(command);
+        eventually(question, || share.log.lock().unwrap().contains(question));
+        (pair, share)
+    }
+    /// 不指定 COM 啟動分享，等到清單列出為止。
+    fn menu(site: &Site) -> (PtyPair, Share) {
+        asking(site, &["--json", "--discard-log"], "輸入編號")
+    }
+    /// 分享已被強制結束，另一個視窗的停止命令正在問 RX 去留並持有鎖：這不是正在啟動的分享。
+    /// 其他命令看得出它待處置，也不能搶先處置；那個視窗決定「稍後再說」之後，後來的停止命令才接手。
+    #[test]
+    fn a_stop_that_is_asking_about_the_log_is_not_a_share_starting() {
+        // 被強制結束的分享可能留下控制通道的檔案，也可能沒有。
+        for channel_file in [true, false] {
+            let site = Site::new();
+            let mut share = site.share(&["COM5", "--json"]);
+            assert_eq!(share.invitation()["ok"], true);
+            share.child.kill().unwrap();
+            share.child.wait().unwrap();
+            site.everything_ended();
+            let journal: Value = serde_json::from_slice(&fs::read(site.at("work/journal.json")).unwrap()).unwrap();
+            let own = site.at("work").join(journal["generation"].as_str().unwrap());
+            if !channel_file {
+                fs::remove_file(own.join("control.sock")).unwrap();
+            }
+            let (mut pair, first) = asking(&site, &["stop"], "要保留這次的 RX 紀錄嗎");
+
+            let (code, out, log) = site.run(&["status"]);
+            let status: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!((code, &status), (0, &json!({"ok":true,"active":false,"log_pending":true,"com":"COM5"})));
+            assert!(log.contains("另一個命令"), "{log}");
+            let (code, out, _) = site.run(&["COM8", "--json"]);
+            assert!(code == 1 && out.contains("SHARE_CLEANUP_PENDING") && out.contains("另一個命令"), "{out}");
+            assert_eq!(site.daemons().len(), 1, "還沒處置完，不得再開一個 COM");
+            assert!(own.join("daemon/wal/raw.wal.ndjson").exists());
+
+            // 後來的停止命令確實遇到有人持有鎖之後，那個視窗才作答。
+            let pause = Pause::new(site.0.path());
+            let mut second = site.share(&["stop", "--discard-log"]);
+            pause.reached(&mut second.child);
+            pair.master.try_write(b"\n").unwrap();
+            let (code, out, log) = first.finish();
+            assert!(code == Some(1) && out.contains("SHARE_CLEANUP_PENDING"), "{out} {log}");
+            assert!(own.join("daemon/wal/raw.wal.ndjson").exists(), "接手之前，任何命令都不得動這份紀錄");
+            pause.resume();
+            let (code, out, log) = second.finish();
+            assert_eq!((code, serde_json::from_str::<Value>(&out).unwrap()), (Some(0), json!({"ok":true,"com":"COM5"})), "{log}");
+            nothing_left_but_the_lock(&site);
+        }
+    }
+    /// 清單列得出來的每一列，記下的都是列出時看到的那一塊；剛插上的板子也一樣。
+    #[test]
+    fn a_board_that_appears_with_the_list_can_be_chosen_from_it() {
+        let site = Site::new();
+        site.board_arrives_with_the_next_port_list("BOARD-A17");
+        let (mut pair, mut share) = menu(&site);
+        assert!(share.log.lock().unwrap().contains("1. COM5"));
+        pair.master.try_write(b"1\n").unwrap();
+        let answer = share.invitation();
+        assert_eq!((&answer["ok"], &answer["com"]), (&json!(true), &json!("COM5")), "{answer}");
+        assert_eq!(site.json(&["stop"])["ok"], true);
+        assert_eq!(share.finish().0, Some(0));
+    }
+    /// 選單列出 COM 之後、選定之前換板：以列出當時的裝置為準，不得把新板當成使用者選定的那一塊。
+    #[test]
+    fn a_board_swapped_while_choosing_from_the_list_is_never_shared() {
+        for (now, shared) in [("BOARD-A17", true), ("BOARD-B22", false), ("", false)] {
+            let site = Site::new();
+            let (mut pair, mut share) = menu(&site);
+            site.board(now);
+            pair.master.try_write(b"COM5\n").unwrap();
+            let answer = share.invitation();
+            assert_eq!(answer["ok"], shared, "BOARD-A17→{now:?}：{answer}");
+            if shared {
+                assert_eq!(site.json(&["stop"])["ok"], true);
+                assert_eq!(share.finish().0, Some(0));
+            } else {
+                assert_eq!(answer["error_code"], "SHARE_DEVICE_EXCLUDED", "{answer}");
+                assert_eq!(share.finish().0, Some(1));
+                assert!(site.daemons().is_empty(), "核對不過就不得啟動 daemon，也就不會開 COM");
+            }
+        }
+    }
+    /// 還沒選定 COM 就結束：沒有啟動任何子程序，也不留下需要處置的記錄。
+    fn ended_before_choosing(site: &Site, share: Share) {
+        let (code, out, log) = share.finish();
+        assert_eq!((code, out.as_str()), (Some(130), ""), "{log}");
+        assert!(log.contains("未開啟任何 COM") && !log.contains("釋放"), "{log}");
+        nothing_left(site);
+    }
+    fn nothing_left(site: &Site) {
+        assert!(site.daemons().is_empty() && site.public().is_none());
+        nothing_left_but_the_lock(site);
+    }
+    fn nothing_left_but_the_lock(site: &Site) {
+        let left: Vec<_> = files(&site.at("work")).into_iter().filter(|p| p.file_name().unwrap() != "lock").collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(site.json(&["status"]), json!({"ok":true,"active":false,"log_pending":false}));
+    }
+    #[test]
+    fn another_window_can_see_and_stop_a_share_that_is_still_choosing_a_port() {
+        for args in [&["stop"][..], &["stop", "--discard-log"], &["stop", "--keep-log", "none.log"]] {
+            let site = Site::new();
+            let (_pair, share) = menu(&site);
+            let status = site.json(&["status"]);
+            assert_eq!((&status["active"], &status["phase"], &status["com"]), (&json!(true), &json!("choosing"), &Value::Null), "{status}");
+            let begun = std::time::Instant::now();
+            let done = site.command(args).current_dir(site.0.path()).output().unwrap();
+            let text = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
+            assert!(begun.elapsed() < Duration::from_secs(20), "{args:?} 不得空等到期限：{text}");
+            assert_eq!(done.status.code(), Some(0), "{args:?}：{text}");
+            assert!(text.contains("還在等候選擇 COM") && !text.contains("正在撤銷授權"), "{args:?}：{text}");
+            ended_before_choosing(&site, share);
+            assert!(!site.at("none.log").exists());
+        }
+    }
+    #[test]
+    fn ctrl_c_while_choosing_a_port_cancels() {
+        let site = Site::new();
+        let (_pair, share) = menu(&site);
+        assert!(Command::new("kill").args(["-INT", &share.child.id().to_string()]).status().unwrap().success());
+        ended_before_choosing(&site, share);
+    }
+    #[test]
+    fn enter_at_the_port_list_cancels_and_leaves_no_record() {
+        let site = Site::new();
+        let (mut pair, share) = menu(&site);
+        pair.master.try_write(b"\n").unwrap();
+        ended_before_choosing(&site, share);
+    }
+    /// 選 COM 期間或之前的任何一步被強制結束，都不會擋住下一場，也不需要處置紀錄。
+    #[test]
+    fn a_share_killed_before_a_port_is_chosen_never_blocks_the_next_one() {
+        for next in ["stop", "share"] {
+            let mut steps = 0;
+            for step in 1.. {
+                let site = Site::new();
+                site.die_after(step);
+                let pair = NativeConsoleFactory::new(ConsoleKind::Pty).create_pty().unwrap();
+                let mut command = site.command(&["--json", "--discard-log"]);
+                command.stdin(fs::OpenOptions::new().read(true).write(true).open(&pair.slave_path).unwrap());
+                let mut share = site.start(command);
+                let mut listed = false;
+                eventually("列出 COM 或中止", || {
+                    listed = share.log.lock().unwrap().contains("輸入編號");
+                    listed || share.child.try_wait().unwrap().is_some()
+                });
+                share.child.kill().unwrap();
+                share.child.wait().unwrap();
+                site.die_after(0);
+                if next == "stop" {
+                    assert_eq!(site.json(&["stop"]), json!({"ok":true}), "第 {step} 步");
+                    nothing_left(&site);
+                } else {
+                    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+                    assert_eq!(share.invitation()["ok"], true, "第 {step} 步");
+                    assert_eq!(site.json(&["stop"])["ok"], true);
+                    assert_eq!(share.finish().0, Some(0));
+                }
+                if listed {
+                    break;
+                }
+                steps += 1;
+            }
+            assert!(steps >= 2, "選 COM 之前就要留下可供另一個視窗停止的記錄；目前只有 {steps} 步");
+        }
     }
 }

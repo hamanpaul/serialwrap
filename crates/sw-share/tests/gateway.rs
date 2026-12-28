@@ -24,7 +24,7 @@ struct FakeDaemon {
 impl Daemon for FakeDaemon {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, DaemonError> {
         self.calls.lock().unwrap().push((method.into(), params));
-        if method == "session.list" {
+        if matches!(method, "session.list" | "command.get") {
             self.clock.0.fetch_add(self.advance.load(Ordering::SeqCst), Ordering::SeqCst);
         }
         if let Some(reply) = self.overrides.lock().unwrap().get(method) {
@@ -610,20 +610,127 @@ fn disconnect_diagnosis_requires_authenticated_evidence_live_or_unconfirmed_daem
         Ok(json!({"ok":true,"sessions":[]})),
         Ok(json!({"ok":true,"sessions":"malformed"})),
         Ok(json!({"ok":false,"error_code":"private-detail"})),
-        Err(DaemonError::Unavailable),
+        // 太長的回覆重試也一樣長，不是暫時狀況。
+        Err(DaemonError::ReplyTooLarge),
     ] {
         r.overrides.lock().unwrap().insert("session.list".into(), reply);
         assert_eq!(r.send(1, json!({"method":"session.list","params":{}})), json!({"ok":false,"error_code":"SHARE_FORBIDDEN"}));
     }
     r.overrides.lock().unwrap().remove("session.list");
     assert_eq!(r.submit(1)["ok"], true);
-    r.overrides.lock().unwrap().insert("command.get".into(), Err(DaemonError::Unavailable));
-    assert_eq!(r.send(1, json!({"method":"command.get","params":{"cmd_id":"own-ticket"}}))["error_code"], "SHARE_FORBIDDEN");
     r.overrides.lock().unwrap().insert("session.list".into(), Err(DaemonError::ConfirmedExit));
     assert_eq!(r.send(1, json!({"method":"session.list","params":{}}))["error_code"], "SHARE_DAEMON_DOWN");
     r.overrides.lock().unwrap().insert("command.get".into(), Err(DaemonError::ConfirmedExit));
     assert_eq!(r.send(1, json!({"method":"command.get","params":{"cmd_id":"own-ticket"}}))["error_code"], "SHARE_DAEMON_DOWN");
 
+}
+
+fn list() -> Value {
+    json!({"method":"session.list","params":{}})
+}
+fn get() -> Value {
+    json!({"method":"command.get","params":{"cmd_id":"own-ticket"}})
+}
+/// 情況表〈授權仍有效，daemon 沒有回應〉：還沒有退出證據時回既有的「暫時不可用，可重試」，而且沒有派送。
+#[test]
+fn an_authorized_guest_is_told_to_retry_while_the_daemon_is_silent() {
+    let r = Rig::new(true);
+    r.publish();
+    assert_eq!(r.claim(1)["ok"], true);
+    assert_eq!(r.submit(1)["ok"], true);
+    let daemon = |method: &str, reply: Option<DaemonError>| {
+        let mut overrides = r.overrides.lock().unwrap();
+        match reply {
+            Some(e) => overrides.insert(method.into(), Err(e)),
+            None => overrides.remove(method),
+        };
+    };
+    let busy = json!({"ok":false,"error_code":"SESSION_RECOVERING"});
+    daemon("session.list", Some(DaemonError::Unavailable));
+    daemon("command.get", Some(DaemonError::Unavailable));
+    let n = r.count();
+    assert_eq!(r.send(1, list()), busy);
+    assert_eq!(r.send(1, get()), busy);
+    assert_eq!(r.submit(1), busy);
+    let asked: Vec<_> = r.calls.lock().unwrap()[n..].iter().map(|c| c.0.clone()).collect();
+    assert_eq!(asked, ["session.list", "command.get", "session.list"], "提交前就問不到，不得送出命令，也不自動重試");
+    // 恢復後同一條連線與同一張票直接可用。
+    daemon("session.list", None);
+    daemon("command.get", None);
+    assert_eq!(r.send(1, list())["ok"], true);
+    assert_eq!(r.send(1, get())["ok"], true);
+    // 查得到但還不能下命令，不是「沒有回應」。
+    *r.ready.lock().unwrap() = false;
+    assert_eq!(r.submit(1)["error_code"], "SHARE_FORBIDDEN");
+    *r.ready.lock().unwrap() = true;
+    // 命令可能已送達時，仍是結果未知。
+    daemon("command.submit", Some(DaemonError::Unavailable));
+    assert_eq!(r.submit(1)["error_code"], "SHARE_OUTCOME_UNKNOWN");
+    // 已確認退出就不是暫時；提交前查到的也一樣，且沒有派送。
+    daemon("session.list", Some(DaemonError::ConfirmedExit));
+    let n = r.count();
+    assert_eq!(r.submit(1)["error_code"], "SHARE_DAEMON_DOWN");
+    assert_eq!(r.count(), n + 1);
+}
+/// 只回報 daemon 狀態給已授權的請求：未授權、已撤銷、逾期或本來就不允許的請求，不論 daemon 如何，答覆都相同。
+#[test]
+fn nobody_else_can_tell_whether_the_daemon_answers() {
+    let states = [None, Some(DaemonError::Unavailable), Some(DaemonError::ConfirmedExit), Some(DaemonError::ReplyTooLarge)];
+    let rig = |profile: bool, state: Option<DaemonError>| {
+        let r = Rig::new(profile);
+        r.publish();
+        assert_eq!(r.claim(1)["ok"], true);
+        if profile {
+            assert_eq!(r.submit(1)["ok"], true);
+        }
+        if let Some(e) = state {
+            for method in ["session.list", "command.submit", "command.get"] {
+                r.overrides.lock().unwrap().insert(method.into(), Err(e));
+            }
+        }
+        r
+    };
+    let invalid = json!({"ok":false,"error_code":"SHARE_INVITE_INVALID"});
+    let forbidden = json!({"ok":false,"error_code":"SHARE_FORBIDDEN"});
+    for state in states {
+        let r = rig(true, state);
+        let n = r.count();
+        let outsider = |r: &Rig, peer: u64| {
+            assert_eq!(r.send(peer, list()), invalid, "{state:?}");
+            assert_eq!(r.send(peer, get()), invalid, "{state:?}");
+            assert_eq!(r.submit(peer), invalid, "{state:?}");
+        };
+        outsider(&r, 7);
+        assert_eq!(r.claim(7), invalid, "{state:?}");
+        assert_eq!(r.probe(), invalid, "{state:?}");
+        // 被同一位受邀者的新連線取代之後，舊連線也算外人。
+        assert_eq!(r.resume(2)["ok"], true);
+        outsider(&r, 1);
+        assert_eq!(r.send(2, json!({"method":"command.get","params":{"cmd_id":"foreign-ticket"}})), forbidden, "{state:?}");
+        r.g.revoke();
+        outsider(&r, 2);
+        assert_eq!(r.resume(3), invalid, "{state:?}");
+        assert_eq!(r.count(), n, "沒有授權的請求不得問 daemon：{state:?}");
+        // 只能觀看的分享，在問 daemon 之前就拒絕命令。
+        let r = rig(false, state);
+        let n = r.count();
+        assert_eq!(r.submit(1), forbidden, "{state:?}");
+        assert_eq!(r.count(), n, "{state:?}");
+    }
+    // 自測秘密正確，但 daemon 沒有回應：答覆仍與秘密錯誤相同。
+    let r = Rig::new(true);
+    r.overrides.lock().unwrap().insert("session.list".into(), Err(DaemonError::Unavailable));
+    assert_eq!(r.probe(), invalid);
+    // 查詢途中跨過整場期限：授權已不存在，不得再回報 daemon 狀態。
+    for state in [DaemonError::Unavailable, DaemonError::ConfirmedExit] {
+        for ask in [list(), get(), json!({"method":"command.submit","params":{"selector":"COM20","cmd":"echo marker","source":"agent"}})] {
+            let r = rig(true, Some(state));
+            r.clock.0.store(28799, Ordering::SeqCst);
+            r.advance.store(1, Ordering::SeqCst);
+            assert_eq!(r.send(1, ask.clone()), invalid, "{state:?} {ask}");
+            assert_eq!(r.resume(2), invalid, "逾期後不得續用");
+        }
+    }
 }
 
 #[test]

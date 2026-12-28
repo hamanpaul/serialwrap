@@ -1,6 +1,6 @@
 ﻿# serialwrap @@VERSION@@ 免安裝分享（issue 414）。由 scripts/rust/share_bootstrap.py 依發行檔產生，請勿手改。
 #
-# 執行檔只放在目前使用者專屬的暫存目錄：不需要管理員權限、不安裝、不建立服務、不改系統設定。
+# 執行檔只放在目前使用者專屬的工作目錄：不需要管理員權限、不安裝、不建立服務、不改系統設定。
 # 下載物全部在記憶體核對 SHA-256，都相符才寫入磁碟；寫入後再由同一個 handle 核對並持有到程式結束，
 # 核對與執行之間沒有可被替換的空檔。分享紀錄的處置與補清由 serialwrap share stop 負責，這裡只清自己放的執行檔。
 $ErrorActionPreference = 'Stop'
@@ -22,8 +22,17 @@ $AclExtensions = 'System.IO.FileSystemAclExtensions' -as [type]
 function Assert-Platform {
     if ($env:OS -ne 'Windows_NT' -or -not [Environment]::Is64BitOperatingSystem) { throw '只支援 64 位元 Windows；沒有下載或執行任何東西' }
 }
-# 與 serialwrap share 使用同一個工作目錄。
-function Get-WorkRoot { return [IO.Path]::Combine([IO.Path]::GetTempPath(), "serialwrap-share-$Me") }
+# 與 serialwrap share 使用同一個工作目錄：系統依 SID 記錄的設定檔目錄。環境變數（例如 TEMP）每個視窗可能不同，因此不使用。
+function Get-WorkRoot {
+    $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+    try {
+        $key = $machine.OpenSubKey("SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$Me")
+        if ($key) { try { $place = [string]$key.GetValue('ProfileImagePath') } finally { $key.Dispose() } }
+    }
+    finally { $machine.Dispose() }
+    if (-not $place) { throw '找不到目前使用者的設定檔目錄；沒有下載或執行任何東西' }
+    return [IO.Path]::Combine($place, 'AppData\Local', "serialwrap-share-$Me")
+}
 function Assert-PrivateDirectory([string]$Path) {
     $item = New-Object IO.DirectoryInfo $Path
     if ($item.Exists -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -123,8 +132,12 @@ function Remove-Programs([string]$Directory) {
     }
     catch { return $false }
 }
-# 還有分享記錄：分享仍在執行，或 RX 紀錄尚未處置。
-function Test-Unsettled([string]$Root) { return [IO.File]::Exists([IO.Path]::Combine($Root, 'journal.json')) }
+# 還有分享記錄：分享仍在執行，或 RX 紀錄尚未處置。只有確定沒有這個檔案才算沒有；看不到時失敗，不得當成已停止。
+function Test-Unsettled([string]$Root) {
+    try { [void][IO.File]::GetAttributes([IO.Path]::Combine($Root, 'journal.json')); return $true }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $false }
+    catch { throw "無法確認 $Root 是否還有分享；沒有停止或刪除任何東西：$($_.Exception.Message)" }
+}
 # 依 Windows 的命令列規則加引號，參數原樣送達。
 function ConvertTo-Argument([string]$Text) {
     if ($Text -ne '' -and $Text -notmatch '[\s"]') { return $Text }

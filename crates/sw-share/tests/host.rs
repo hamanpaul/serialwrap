@@ -9,7 +9,7 @@ use std::{
 };
 use sw_share::{
     host::{
-        self, DaemonChild, DaemonState, Daemons, Device, End, Failure, Invitation, Parts, Plan, ProbeState,
+        self, DaemonChild, DaemonState, Daemons, Device, End, Failure, Holder, Holders, Invitation, Parts, Plan, ProbeState,
         ProviderChild, ProviderState, Providers, Public, Screen, Status, Stop, Timer,
     },
     wire::{Client, ConnectionCode},
@@ -36,13 +36,20 @@ struct Inner {
     alive: Vec<bool>,
     up: bool,
     busy: bool,
+    /// daemon 的輸出是否已全部讀完。
+    settled: bool,
+    /// 占用者查詢的答案；`None` 為還沒有答案。
+    holders: Option<Vec<Holder>>,
+    /// 每次查詢一列：當時的 daemon pid。
+    lookups: Vec<u32>,
+    looking: bool,
     session: String,
     state: String,
     reason: Option<Failure>,
     console: Option<SocketAddr>,
     calls: Vec<String>,
     device: Device,
-    chosen: bool,
+    chosen: Device,
     verify: Result<(), Failure>,
     start_provider: Result<(), Failure>,
     provider: ProviderState,
@@ -74,13 +81,17 @@ impl World {
                 alive: Vec::new(),
                 up: true,
                 busy: false,
+                settled: true,
+                holders: Some(Vec::new()),
+                lookups: Vec::new(),
+                looking: false,
                 session: "p:COM20".into(),
                 state: "READY".into(),
                 reason: None,
                 console: Some(echo_console(b"")),
                 calls: Vec::new(),
                 device: Device::Same,
-                chosen: true,
+                chosen: Device::Same,
                 verify: Ok(()),
                 start_provider: Ok(()),
                 provider: ProviderState::Ready("demo.trycloudflare.com".into()),
@@ -131,6 +142,7 @@ impl World {
         let plan = Plan { com: "COM20".into(), commands, profile: "op3-template".into() };
         host::run(&plan, Parts {
             daemons: Box::new(self.clone()),
+            holders: Box::new(self.clone()),
             providers: Box::new(self.clone()),
             public: Box::new(Dialer(self.clone(), None)),
             timer: Arc::new(self.clone()),
@@ -175,6 +187,7 @@ impl World {
     fn assert_reclaimed(&self) {
         let inner = self.lock();
         assert!(inner.alive.iter().all(|a| !a), "仍有 daemon 存活：{:?}", inner.log);
+        assert!(!inner.looking, "占用者查詢沒有停止：{:?}", inner.log);
         let count = |name: &str| inner.log.iter().filter(|l| *l == name).count();
         assert_eq!(count("provider.start"), count("provider.stop"), "{:?}", inner.log);
         if let Some(origin) = inner.origin {
@@ -214,6 +227,9 @@ impl Timer for World {
 }
 struct Child(World, usize);
 impl DaemonChild for Child {
+    fn pid(&self) -> u32 {
+        900 + self.1 as u32
+    }
     fn state(&self) -> DaemonState {
         let inner = self.0.lock();
         match (inner.alive[self.1], inner.up) {
@@ -230,6 +246,9 @@ impl DaemonChild for Child {
     }
     fn busy(&self) -> bool {
         self.0.lock().busy
+    }
+    fn settled(&self) -> bool {
+        self.0.lock().settled
     }
     fn reason(&self) -> Option<Failure> {
         self.0.lock().reason.clone()
@@ -282,11 +301,27 @@ impl Daemons for World {
         }
         Ok(Arc::new(Child(self.clone(), index)))
     }
-    fn chosen(&mut self) -> bool {
+    fn chosen(&mut self) -> Device {
         self.lock().chosen
     }
     fn device(&mut self) -> Device {
         self.lock().device
+    }
+}
+impl Holders for World {
+    fn start(&mut self, daemon: u32) {
+        let mut inner = self.lock();
+        assert!(!inner.looking, "同時進行兩個查詢");
+        inner.lookups.push(daemon);
+        inner.looking = true;
+    }
+    fn poll(&mut self) -> Option<Vec<Holder>> {
+        let inner = self.lock();
+        assert!(inner.looking, "沒有進行中的查詢");
+        inner.holders.clone()
+    }
+    fn stop(&mut self) {
+        self.lock().looking = false;
     }
 }
 struct Tunnel(World);
@@ -502,17 +537,178 @@ fn busy_then_free_attaches_selected_only_waits_until_released() {
     assert!(progress.iter().all(|l| !l.contains("COM21")), "{progress:?}");
     assert_eq!(w.steps().iter().filter(|l| *l == "daemon.start").count(), 1);
 }
+/// 選定的 COM 一開始被占用，指定秒數後釋放。
+fn occupied(holders: Option<Vec<Holder>>, free_at: u64) -> World {
+    let w = World::new();
+    {
+        let mut inner = w.lock();
+        inner.busy = true;
+        inner.state = "ATTACHING".into();
+        inner.holders = holders;
+    }
+    w.at(free_at, |w| {
+        let mut inner = w.lock();
+        inner.busy = false;
+        inner.state = "READY".into();
+    });
+    w.after_invite(0, |w| w.stop.request());
+    w
+}
+fn holder(name: &str, pid: u32) -> Holder {
+    Holder { pid, name: name.into() }
+}
+fn told(w: &World) -> Vec<String> {
+    w.progress().into_iter().filter(|l| l.contains("尚無法獨占")).collect()
+}
+/// 情況表〈占用者〉：有證據才指名，一次占用只說一次；沒有證據、查不完或查不到都是「持有者未知」。
+#[test]
+fn an_occupied_port_names_only_a_proven_holder_and_is_taken_over() {
+    for (holders, wanted) in [
+        (vec![holder("ttermpro.exe", 4242)], "持有者是 ttermpro.exe（pid 4242）。"),
+        (vec![holder("ttermpro.exe", 4242), holder("putty.exe", 17)], "持有者是 ttermpro.exe（pid 4242）、putty.exe（pid 17）。"),
+        // 檔名由別人決定：控制字元不得送到使用者的終端。
+        (vec![holder("a\u{1b}[2J\r\nb.exe", 5)], "持有者是 a[2Jb.exe（pid 5）。"),
+        (vec![], "持有者未知。"),
+    ] {
+        let w = occupied(Some(holders.clone()), 600);
+        w.at(599, |w| assert_eq!(w.status.get().phase, "waiting"));
+        assert_eq!(w.run(true), Ok(End::Stopped));
+        let told = told(&w);
+        assert_eq!(told.len(), 1, "{:?}", w.progress());
+        assert!(told[0].starts_with("COM20 尚無法獨占，") && told[0].contains(wanted), "{told:?}");
+        assert_eq!(told[0].contains("持有者未知"), holders.is_empty(), "{told:?}");
+        assert_eq!(w.lock().lookups, [900], "只問一次，而且指明本次的 daemon 不算占用者");
+        assert_eq!(w.steps().iter().filter(|l| *l == "daemon.start").count(), 1, "放開後由同一個 daemon 接手");
+        w.assert_reclaimed();
+    }
+}
+#[test]
+fn a_holder_lookup_that_never_answers_does_not_hold_up_the_share() {
+    let w = occupied(None, 600);
+    w.at(4, |w| {
+        assert_eq!(w.status.get().phase, "waiting", "還在查的時候就看得出正在等候");
+        assert!(told(w).is_empty());
+    });
+    w.at(6, |w| {
+        assert!(told(w)[0].contains("持有者未知"));
+        assert!(!w.lock().looking, "逾時就放棄查詢");
+    });
+    assert_eq!(w.run(true), Ok(End::Stopped));
+    assert_eq!(told(&w).len(), 1, "{:?}", w.progress());
+    w.assert_reclaimed();
+}
+#[test]
+fn a_port_released_before_the_answer_is_not_reported_as_occupied() {
+    let w = occupied(None, 2);
+    assert_eq!(w.run(true), Ok(End::Stopped));
+    assert_eq!(w.lock().lookups.len(), 1, "對照：確實查過");
+    assert!(told(&w).is_empty(), "{:?}", w.progress());
+    w.assert_reclaimed();
+}
+#[test]
+fn stopping_during_a_holder_lookup_abandons_it() {
+    let w = occupied(None, 600);
+    w.at(2, |w| {
+        assert!(w.lock().looking);
+        w.stop.request();
+    });
+    assert_eq!(w.run(true), Ok(End::Cancelled));
+    w.assert_reclaimed();
+}
+/// 認不出身分的埠不能等候接手，daemon 很快就結束；仍要先說出占用者，再回報原因。
+#[test]
+fn a_daemon_that_gives_up_on_a_busy_port_still_gets_its_holder_named() {
+    for (answer_at, wanted) in [(3, "持有者是 ttermpro.exe（pid 4242）"), (60, "持有者未知")] {
+        let w = occupied(None, 600);
+        w.lock().reason = Some(Failure::new("SHARE_DAEMON_DOWN", "請先關閉占用的程式"));
+        w.at(1, World::kill_daemon);
+        w.at(answer_at, |w| w.lock().holders = Some(vec![holder("ttermpro.exe", 4242)]));
+        assert_eq!(w.run(true).unwrap_err().message, "請先關閉占用的程式");
+        let told = told(&w);
+        assert_eq!(told.len(), 1, "{:?}", w.progress());
+        assert!(told[0].contains(wanted), "{told:?}");
+        assert!(w.lock().now < Duration::from_secs(8), "查詢有期限");
+        w.assert_reclaimed();
+    }
+}
+/// daemon 在 supervisor 第一次看它之前就結束；`busy` 與 `settled` 是當時讀到的占用通知與輸出是否讀完。
+fn gone_at_once(busy: bool, settled: bool) -> World {
+    let w = World::new();
+    {
+        let mut inner = w.lock();
+        (inner.busy, inner.settled) = (busy, settled);
+        inner.holders = Some(vec![holder("ttermpro.exe", 4242)]);
+        inner.reason = Some(Failure::new("SHARE_DAEMON_DOWN", "請先關閉占用的程式"));
+        inner.on_daemon_start = Some(Box::new(World::kill_daemon));
+    }
+    w
+}
+/// 占用通知與結束都落在兩次輪詢之間；讀取輸出的執行緒也可能比行程結束晚一步。
+#[test]
+fn a_daemon_gone_before_the_next_poll_still_gets_its_holder_named() {
+    for late in [false, true] {
+        let w = gone_at_once(!late, !late);
+        w.at(1, |w| {
+            let mut inner = w.lock();
+            (inner.busy, inner.settled) = (true, true);
+        });
+        assert_eq!(w.run(true).unwrap_err().message, "請先關閉占用的程式");
+        assert_eq!(w.lock().lookups, [900], "通知晚到={late}：恰好查一次");
+        let told = told(&w);
+        assert_eq!(told.len(), 1, "{:?}", w.progress());
+        assert!(told[0].contains("持有者是 ttermpro.exe（pid 4242）"), "{told:?}");
+        w.assert_reclaimed();
+    }
+}
+/// 沒有占用通知就不查也不提；輸出一直讀不完時，等待有期限。
+#[test]
+fn a_daemon_gone_for_another_reason_is_reported_without_a_holder_lookup() {
+    for settled in [true, false] {
+        let w = gone_at_once(false, settled);
+        assert_eq!(w.run(true).unwrap_err().message, "請先關閉占用的程式");
+        assert!(w.lock().lookups.is_empty() && told(&w).is_empty(), "{:?}", w.progress());
+        assert!(w.lock().now < Duration::from_secs(5), "輸出讀完={settled}：{:?}", w.lock().now);
+        w.assert_reclaimed();
+    }
+}
+#[test]
+fn a_port_taken_while_rebuilding_is_looked_up_again() {
+    let w = World::new();
+    w.after_invite(1, |w| {
+        {
+            let mut inner = w.lock();
+            inner.busy = true;
+            inner.state = "ATTACHING".into();
+            inner.holders = Some(vec![holder("ttermpro.exe", 4242)]);
+        }
+        w.kill_daemon();
+        let now = w.lock().now;
+        w.lock().events.push((now + Duration::from_secs(10), Box::new(|w: &World| {
+            assert!(told(w)[0].contains("ttermpro.exe（pid 4242）"), "{:?}", w.progress());
+            assert_eq!(w.lock().lookups, [901], "以重建後的 daemon 為準");
+            let mut inner = w.lock();
+            inner.busy = false;
+            inner.state = "READY".into();
+        })));
+        w.lock().events.push((now + Duration::from_secs(20), Box::new(|w: &World| {
+            assert_eq!(w.status.get().phase, "sharing");
+            w.stop.request();
+        })));
+    });
+    assert_eq!(w.run(true), Ok(End::Stopped));
+    w.assert_reclaimed();
+}
 #[test]
 fn board_swapped_after_selection_is_never_opened_or_published() {
     // 啟動之前就已不同：連隔離 daemon 都不啟動，不會開埠。
     let w = World::new();
-    w.lock().chosen = false;
+    w.lock().chosen = Device::Unproven;
     assert_eq!(w.run(true).unwrap_err().code, "SHARE_DEVICE_EXCLUDED");
     assert!(w.lock().alive.is_empty(), "已知換板時不得啟動 daemon");
     w.assert_never_published();
     // 啟動途中才換：立即釋放，不啟動隧道。
     let w = World::new();
-    w.lock().on_daemon_start = Some(Box::new(|w: &World| w.lock().chosen = false));
+    w.lock().on_daemon_start = Some(Box::new(|w: &World| w.lock().chosen = Device::Unproven));
     assert_eq!(w.run(true).unwrap_err().code, "SHARE_DEVICE_EXCLUDED");
     assert!(!w.steps().contains(&"provider.start".to_string()));
     w.assert_never_published();
@@ -656,8 +852,8 @@ fn daemon_rebuild_keeps_console_url_and_remote_claim() {
         let now = w.lock().now;
         w.lock().events.push((now + Duration::from_secs(20), Box::new(|w: &World| {
             // 重建期間沒有退出結論：遠端不得收到終止證據，本機連線立即關閉、不緩存按鍵。
-            assert_ne!(w.list().unwrap()["error_code"], "SHARE_DAEMON_DOWN");
-            assert_eq!(w.submit().unwrap()["error_code"], "SHARE_FORBIDDEN");
+            assert_eq!(w.list().unwrap()["error_code"], "SESSION_RECOVERING");
+            assert_eq!(w.submit().unwrap()["error_code"], "SESSION_RECOVERING");
             let mut console = telnet(&w.console_url());
             let _ = console.write_all(b"typed while down");
             assert!(matches!(console.read(&mut [0; 8]), Ok(0) | Err(_)));

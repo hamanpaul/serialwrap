@@ -1,6 +1,6 @@
 //! 分享端狀態機；所有等待都經 `tick`，停止、期限與 provider 退出在任何階段都看得到。
 use super::{
-    relay::Relay, DaemonChild, DaemonState, Device, End, Failure, Invitation, Parts, Plan, ProbeState, ProviderChild,
+    relay::Relay, DaemonChild, DaemonState, Device, End, Failure, Holder, Invitation, Parts, Plan, ProbeState, ProviderChild,
     ProviderState, CLEANUP_PENDING, DAEMON_DOWN, EXCLUDED, PROBE_FAILED, PROVIDER_UNAVAILABLE,
 };
 use crate::{
@@ -20,6 +20,10 @@ const POLL: Duration = Duration::from_millis(200);
 const REPORT_LIMIT: Duration = Duration::from_secs(30);
 /// 已取得 COM 但登入／接線未完成的期限；自最後一次「被占用」起算，占用本身不設期限。
 const ATTACH_LIMIT: Duration = Duration::from_secs(300);
+/// 等候占用者查詢的期限；查不完就說未知。
+const HOLDER_LIMIT: Duration = Duration::from_secs(5);
+/// daemon 結束後，等它最後的輸出讀完的期限。
+const OUTPUT_LIMIT: Duration = Duration::from_secs(2);
 const PROVIDER_LIMIT: Duration = Duration::from_secs(60);
 const PROBE_LIMIT: Duration = Duration::from_secs(120);
 const CONSOLE_LIMIT: Duration = Duration::from_secs(10);
@@ -64,6 +68,15 @@ fn find(reply: &Value, com: &str) -> Option<Row> {
 }
 fn usable(state: &str) -> bool {
     matches!(state, "READY" | "ATTACHED")
+}
+/// 占用提示；只有查得到證據的程式才列出。檔名由對方決定，不得帶控制字元到使用者的終端。
+fn occupied(com: &str, holders: &[Holder]) -> String {
+    let names: Vec<String> = holders.iter()
+        .map(|h| format!("{}（pid {}）", h.name.chars().filter(|c| !c.is_control()).take(80).collect::<String>(), h.pid)).collect();
+    if names.is_empty() {
+        return format!("{com} 尚無法獨占，持有者未知。請在直接連 {com} 的終端中斷連線；正在等候……");
+    }
+    format!("{com} 尚無法獨占，持有者是 {}。請在該程式中斷與 {com} 的連線；正在等候……", names.join("、"))
 }
 /// 閘道、console 轉接與狀態機共同看到的 daemon；只有狀態機能改變階段。
 struct Link {
@@ -240,10 +253,12 @@ impl Host<'_> {
         Ok(())
     }
     fn chosen(&mut self) -> Result<(), Halt> {
-        if self.p.daemons.chosen() {
-            return Ok(());
-        }
-        Err(Failure::new(EXCLUDED, format!("{} 上的裝置與選定時不同，或已無法核對身分；沒有公布連線碼，請確認接線後重新分享", self.plan.com)).into())
+        let why = match self.p.daemons.chosen() {
+            Device::Same => return Ok(()),
+            Device::Unreadable => "現在讀不到裝置的登錄資料，無法核對是不是選定的那一個；沒有公布連線碼，請稍後重新分享",
+            _ => "上的裝置與選定時不同，或已無法核對身分；沒有公布連線碼，請確認接線後重新分享",
+        };
+        Err(Failure::new(EXCLUDED, format!("{} {why}", self.plan.com)).into())
     }
     /// 開始讓閘道與本機 console 使用目前的 daemon；重建時必須先完成所有核對。
     fn admit(&mut self) {
@@ -254,15 +269,38 @@ impl Host<'_> {
     }
     /// 啟動隔離 daemon 並等到所選 COM 可用，但還不開放使用；第一次啟動與重建共用。
     fn launch(&mut self) -> Result<Row, Halt> {
+        let row = self.attach();
+        // 任何離開的路徑都不留下查詢。
+        self.p.holders.stop();
+        row
+    }
+    fn attach(&mut self) -> Result<Row, Halt> {
         let child = self.p.daemons.start()?;
         self.daemon = Some(child.clone());
         let begun = self.p.timer.now();
         let mut idle = begun;
-        let mut told = false;
+        // 占用者查詢開始的時間，以及是否已說明過；一次啟動只查一次、說一次。
+        let (mut asked, mut told) = (None, false);
+        let mut exited = None;
         let mut rpc: Option<Box<dyn Daemon>> = None;
         let mut last = String::from("未知");
         loop {
-            match child.state() {
+            let state = child.state();
+            // 先看輸出是否讀完，再取占用通知；順序相反會漏掉兩者之間才讀到的那一筆。
+            let settled = child.settled();
+            // 占用後可能不到一次輪詢 daemon 就結束，所以不論它在哪個階段都要看。
+            if child.busy() {
+                idle = self.p.timer.now();
+                if asked.is_none() {
+                    asked = Some(idle);
+                    self.phase("waiting");
+                    self.p.holders.start(child.pid());
+                }
+            }
+            match state {
+                DaemonState::Exited if !settled && self.elapsed(*exited.get_or_insert(self.p.timer.now())) < OUTPUT_LIMIT => {}
+                // 認不出身分的埠一被占用，daemon 就會結束；先說出是誰占用，再回報原因。
+                DaemonState::Exited if asked.is_some() && !told => {}
                 DaemonState::Exited => {
                     return Err(child.reason().unwrap_or_else(|| Failure::new(DAEMON_DOWN, "隔離 daemon 在接上 COM 之前結束")).into());
                 }
@@ -271,15 +309,6 @@ impl Host<'_> {
                 }
                 DaemonState::Starting => {}
                 DaemonState::Up => {
-                    if child.busy() {
-                        idle = self.p.timer.now();
-                        if !told {
-                            told = true;
-                            self.phase("waiting");
-                            let com = &self.plan.com;
-                            self.p.screen.progress(&format!("{com} 尚無法獨占，持有者未知。請在直接連 {com} 的終端中斷連線；正在等候……"));
-                        }
-                    }
                     if rpc.is_none() {
                         rpc = child.connect().ok();
                     }
@@ -298,6 +327,14 @@ impl Host<'_> {
                     if self.elapsed(idle) >= ATTACH_LIMIT {
                         return Err(Failure::new(DAEMON_DOWN, format!("{} 沒有在期限內就緒（狀態 {last}）", self.plan.com)).into());
                     }
+                }
+            }
+            if let Some(since) = asked.filter(|_| !told) {
+                let found = self.p.holders.poll();
+                if found.is_some() || self.elapsed(since) >= HOLDER_LIMIT {
+                    told = true;
+                    self.p.holders.stop();
+                    self.p.screen.progress(&occupied(&self.plan.com, &found.unwrap_or_default()));
                 }
             }
             self.tick(POLL)?;
@@ -413,10 +450,17 @@ impl Host<'_> {
                 Device::Unproven => {
                     return Err(self.down("無法證明目前插著的是同一個裝置，不沿用原有授權"));
                 }
+                Device::Unreadable => {
+                    return Err(self.down("讀不到裝置的登錄資料，無法確認是不是原本的裝置，不沿用原有授權"));
+                }
+                // 暫時不在與暫時列不出來都可能恢復，等到期限為止。
                 Device::Missing if self.elapsed(begun) >= RETURN_LIMIT => {
                     return Err(self.down("裝置沒有在期限內回來"));
                 }
-                Device::Missing => {}
+                Device::Unlisted if self.elapsed(begun) >= RETURN_LIMIT => {
+                    return Err(self.down("一直讀不到序列埠清單，無法確認裝置是否還在"));
+                }
+                Device::Missing | Device::Unlisted => {}
                 Device::Same => {
                     let started = match self.launch() {
                         Ok(row) => Some(row),

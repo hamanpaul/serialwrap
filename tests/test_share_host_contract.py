@@ -23,7 +23,12 @@ def test_host_contract_is_a_private_rust_surface():
     host = cli["x-rust-share-host"]
     assert host["binary"] == "serialwrap-share"
     assert set(host["errors"]) == host_errors
-    assert host["success"]["required"] == ["ok", "com", "state", "capabilities", "console_url", "connect_command", "expires_at", "stop_command"]
+    assert host["success"]["required"] == ["ok", "com", "state", "capabilities", "console_url", "connect_command",
+                                           "connect_stdin_command", "connection_code", "expires_at", "stop_command"]
+    # 占用者查詢是 supervisor 對自己執行檔的私有呼叫，不列入使用者的命令。
+    assert host["holder_lookup"]["argv"] == ["port-holders"]
+    assert all("port-holders" not in usage for usage in host["argv"])
+    assert "系統服務一律不列出" in host["holder_lookup"]["proof"]
     # helper 既有的私有 pipe 介面（無 argv）維持原樣。
     assert cli["x-rust-share-helper"]["argv"] == []
     rpc = json.loads(_read("contracts/rpc_schema.json"))
@@ -35,6 +40,20 @@ def test_host_contract_is_a_private_rust_surface():
         assert codes[name]["reachable"] is True
         assert codes[name]["contract_tests"], name
         assert all(name not in method.get("errors", []) for method in rpc["x-methods"].values())
+
+
+def test_work_directory_is_described_as_the_fixed_place():
+    """工作目錄只有固定的一處，不得寫成隨視窗改變的 TEMP。"""
+    host = json.loads(_read("contracts/cli_schema.json"))["x-rust-share-host"]
+    assert "TEMP" not in host["state"] and "AppData\\Local\\serialwrap-share-" in host["state"]
+    assert "old_state" not in host and "SHARE_CLEANUP_PENDING" in host["no_share"]
+    assert host["status"]["phase"][0] == "choosing"
+    # 有人持有鎖而沒有分享回答時，不得說成正在啟動。
+    assert "log_pending=true" in host["status"]["unanswered"] and "SHARE_CLEANUP_PENDING" in host["status"]["unanswered"]
+    assert "phase=starting" not in host["status"]["unanswered"]
+    assert "TEMP" not in _read("docs/share.md")
+    guide = _read("docs/share-uart.md")
+    assert "%TEMP%" not in guide and "AppData\\Local\\serialwrap-share-" in guide
 
 
 def test_python_help_does_not_gain_share():
@@ -49,6 +68,14 @@ def test_operator_guides_describe_the_same_commands():
     for text in (guide, _read("README.md")):
         for command in ("serialwrap share COM5", "serialwrap share stop", "serialwrap share status", "--keep-log", "--discard-log"):
             assert command in text, command
+
+
+def test_shared_hosts_are_told_to_keep_the_code_out_of_argv():
+    """一行指令會讓連線碼出現在受邀端主機的行程參數；三處都要指出替代用法。"""
+    source = _read("crates/sw-share/src/host/native.rs")
+    assert 'let stdin = "serialwrap connect --code-stdin";' in source
+    for path in ("docs/share.md", "docs/share-uart.md"):
+        assert any("--code-stdin" in line and "其他使用者" in line for line in _read(path).splitlines()), path
 
 
 def test_provider_pin_matches_documented_release():

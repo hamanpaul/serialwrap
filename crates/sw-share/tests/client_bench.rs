@@ -23,6 +23,7 @@ struct FakeDaemon {
     calls: Arc<Mutex<Vec<String>>>,
     fail_submit: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    silent: Arc<AtomicBool>,
     console: TcpStream,
 }
 impl Daemon for FakeDaemon {
@@ -30,6 +31,9 @@ impl Daemon for FakeDaemon {
         self.calls.lock().unwrap().push(method.into());
         if self.exited.load(Ordering::SeqCst) {
             return Err(DaemonError::ConfirmedExit);
+        }
+        if self.silent.load(Ordering::SeqCst) {
+            return Err(DaemonError::Unavailable);
         }
         if method == "command.submit" && self.fail_submit.load(Ordering::SeqCst) {
             return Err(DaemonError::Unavailable);
@@ -76,6 +80,7 @@ struct Fixture {
     links: Arc<Mutex<Vec<TcpStream>>>,
     fail_submit: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    silent: Arc<AtomicBool>,
     console: TcpStream,
 }
 impl Fixture {
@@ -90,6 +95,7 @@ impl Fixture {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let fail_submit = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
+        let silent = Arc::new(AtomicBool::new(false));
         let console_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let console_tx = TcpStream::connect(console_listener.local_addr().unwrap()).unwrap();
         let (console, _) = console_listener.accept().unwrap();
@@ -101,6 +107,7 @@ impl Fixture {
                 calls: calls.clone(),
                 fail_submit: fail_submit.clone(),
                 exited: exited.clone(),
+                silent: silent.clone(),
                 console: console_tx,
             }),
             Arc::new(MonotonicClock::default()),
@@ -176,6 +183,7 @@ impl Fixture {
             links,
             fail_submit,
             exited,
+            silent,
             console,
         }
     }
@@ -359,6 +367,25 @@ fn disconnect_diagnosis_requires_authenticated_evidence_confirmed_daemon_exit() 
     assert_eq!(f.calls.lock().unwrap().len(), before);
 }
 
+/// 情況表〈daemon 沒有回應時的答覆〉：受邀者經 CLI 與代理看到可重試的錯誤，命令沒有送出，同一個代號稍後照常可用。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn a_silent_daemon_is_retryable_through_the_proxy_and_the_command_is_not_sent() {
+    let mut f = Fixture::new();
+    let alias = f.connect();
+    let submit = ["--bench", &alias, "cmd", "submit", "--selector", "COM20", "--source", "agent:diag", "--cmd", "w4-marker"];
+    let sent = |f: &Fixture| f.calls.lock().unwrap().iter().filter(|m| *m == "command.submit").count();
+    f.silent.store(true, Ordering::SeqCst);
+    for args in [&["--bench", &alias, "session", "list"][..], &submit] {
+        let reply = f.value(args);
+        assert_eq!((&reply["ok"], &reply["error_code"]), (&json!(false), &json!("SESSION_RECOVERING")), "{reply}");
+    }
+    assert_eq!(sent(&f), 0);
+    assert_eq!(f.value(&["benches"])["benches"][0]["state"], "connected", "daemon 沒有回應不是斷線，也不是撤權");
+    f.silent.store(false, Ordering::SeqCst);
+    let reply = f.value(&submit);
+    assert_eq!((&reply["cmd_id"], sent(&f)), (&json!("ticket"), 1), "{reply}");
+}
 #[test]
 #[cfg(feature = "test-fakes")]
 fn disconnect_diagnosis_requires_authenticated_evidence_provider_unreachable() {
@@ -488,6 +515,170 @@ fn stale_share_alias_cannot_fall_back_to_local_com_remember_failure_rolls_back()
         .filter(|n| n.to_string_lossy().starts_with("share-"))
         .collect();
     assert!(remaining.is_empty(), "{remaining:?}");
+}
+
+/// bench 記憶更新不了時，辨識這個代號所需的目錄與記錄都要留著；排除障礙後，同一個命令就能補清。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn a_close_that_cannot_update_the_bench_memory_can_be_retried() {
+    // 鎖檔的位置是目錄時，任何使用者都更新不了；目錄不可寫的情況 root 不受限制，只有一般使用者能模擬。
+    for read_only in [false, true] {
+        let mut f = Fixture::new();
+        let alias = f.connect();
+        let (work, state) = (f.root.path().join("run/shares").join(&alias), f.root.path().join("state"));
+        let (memory, lock) = (f.state_path(), state.join("benches.state.json.lock"));
+        let block = |on: bool| {
+            if read_only {
+                assert!(Command::new("chmod").arg(if on { "500" } else { "700" }).arg(&state).status().unwrap().success());
+            } else if on {
+                std::fs::remove_file(&lock).unwrap();
+                std::fs::create_dir(&lock).unwrap();
+            } else {
+                std::fs::remove_dir(&lock).unwrap();
+            }
+        };
+        let remembered = || {
+            let state: Value = serde_json::from_slice(&std::fs::read(&memory).unwrap()).unwrap();
+            state.get("benches").unwrap_or(&state).get(&alias).is_some()
+        };
+        block(true);
+        if read_only && std::fs::File::create(state.join("probe")).is_ok() {
+            block(false);
+            return;
+        }
+        f.alias = None;
+        // 第二次時代理早已結束，由命令自己補清；結果必須相同。
+        for _ in 0..2 {
+            let begun = std::time::Instant::now();
+            let reply = f.value(&["connect", &alias, "--close"]);
+            let kept = work.join("record.json").exists();
+            let listed = f.value(&["benches"]);
+            if reply["ok"] == true || !kept {
+                block(false);
+            }
+            assert!(kept, "補清所需的記錄已經不在：{reply}");
+            assert_eq!((&reply["ok"], &reply["error_code"]), (&json!(false), &json!("SHARE_CLEANUP_PENDING")), "{reply}");
+            let message = reply["message"].as_str().unwrap();
+            assert!(message.contains(&format!("connect {alias} --close")) && message.contains("benches.state.json"), "{message}");
+            assert!(begun.elapsed() < std::time::Duration::from_secs(20), "已知失敗就不必等到期限");
+            assert_eq!((&listed["benches"][0]["code"], &listed["benches"][0]["alive"]), (&json!(alias), &json!(false)), "{listed}");
+            assert!(remembered());
+        }
+        block(false);
+        assert_eq!(f.value(&["connect", &alias, "--close"])["ok"], true);
+        assert!(!work.exists() && !remembered());
+    }
+}
+/// 清到一半就中斷的代號：沒有記錄檔、也沒有代理，仍要能用同一個命令清掉。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn a_half_removed_share_alias_can_still_be_closed() {
+    let f = Fixture::new();
+    let alias = "share-0123456789abcdef";
+    let shares = f.root.path().join("run/shares");
+    std::fs::create_dir_all(shares.parent().unwrap()).unwrap();
+    for dir in [&shares, &shares.join(alias)] {
+        sw_pal::share_client::private_dir(dir).unwrap();
+    }
+    let endpoint = shares.join(alias).join("rpc.sock");
+    std::fs::write(&endpoint, "").unwrap();
+    std::fs::create_dir_all(f.state_path().parent().unwrap()).unwrap();
+    std::fs::write(f.state_path(), json!({"benches":{alias:endpoint,"B1":"tcp://127.0.0.1:49001"}}).to_string()).unwrap();
+    let reply = f.value(&["connect", alias, "--close"]);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(!shares.join(alias).exists());
+    let state: Value = serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap();
+    assert_eq!(state, json!({"benches":{"B1":"tcp://127.0.0.1:49001"}}), "只清自己的列");
+}
+/// 目錄裡的記錄讀不到，或寫的是別的代號：不能證明是這個代號的資源，就不要求停止、不改 bench 記憶、不刪任何檔案。
+/// 記錄修正後，同一個命令就能清完。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn closing_an_alias_never_removes_a_record_it_cannot_prove() {
+    let f = Fixture::new();
+    let shares = f.root.path().join("run/shares");
+    std::fs::create_dir_all(shares.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(f.state_path().parent().unwrap()).unwrap();
+    sw_pal::share_client::private_dir(&shares).unwrap();
+    let (other, elsewhere) = ("share-fedcba9876543210", shares.join("share-fedcba9876543210/rpc.sock"));
+    let mut wrong = Vec::new();
+    for (row, place) in ["代號與 endpoint 都是別人的", "只有代號不同", "只有 endpoint 不同", "內容不完整", "連結指向不存在的位置"].iter().enumerate() {
+        let alias = format!("share-{row:016x}");
+        let work = shares.join(&alias);
+        sw_pal::share_client::private_dir(&work).unwrap();
+        let (endpoint, path) = (work.join("rpc.sock"), work.join("record.json"));
+        let record = |alias: &str, endpoint: &Path| json!({"alias":alias,"endpoint":endpoint,"share_id":"s","host":"h","pin":"p"}).to_string();
+        let own = record(&alias, &endpoint);
+        let text = match row {
+            0 => record(other, &elsewhere),
+            1 => record(other, &endpoint),
+            2 => record(&alias, &elsewhere),
+            _ => own[..own.len() / 2].to_string(),
+        };
+        if row == 4 {
+            assert!(Command::new("ln").arg("-s").arg(shares.join("missing")).arg(&path).status().unwrap().success());
+        } else {
+            std::fs::write(&path, &text).unwrap();
+        }
+        let state = json!({"benches":{&alias:endpoint,"B1":"tcp://127.0.0.1:49001"}}).to_string();
+        std::fs::write(f.state_path(), &state).unwrap();
+        let listener = sw_pal::share_client::LocalListener::bind(&endpoint).unwrap();
+
+        let reply = f.value(&["connect", &alias, "--close"]);
+        let asked = !matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+        let kept = path.is_symlink() || std::fs::read_to_string(&path).is_ok_and(|now| now == text);
+        let remembered = std::fs::read_to_string(f.state_path()).unwrap() == state;
+        let told = reply["error_code"] == "SHARE_CLEANUP_PENDING" && reply["message"].as_str().is_some_and(|m| m.contains(path.to_str().unwrap()));
+        if reply["ok"] != false || !told || asked || !kept || !remembered {
+            wrong.push(format!("{place}：要求了停止 {asked}、記錄還在 {kept}、記憶不變 {remembered}：{reply}"));
+            continue;
+        }
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, &own).unwrap();
+        assert_eq!(f.value(&["connect", &alias, "--close"])["ok"], true, "{place}：修正後要能清完");
+        assert!(!work.exists());
+        let state: Value = serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap();
+        assert_eq!(state, json!({"benches":{"B1":"tcp://127.0.0.1:49001"}}));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// 重貼同一個連線碼時，原本的代理剛好結束：不得回報一個已經不能用的代號，也不得留下指向它的記憶。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn an_agent_that_ends_while_being_reused_is_not_reported_as_running() {
+    let mut f = Fixture::new();
+    let old = "share-0123456789abcdef";
+    let shares = f.root.path().join("run/shares");
+    std::fs::create_dir_all(shares.parent().unwrap()).unwrap();
+    for dir in [&shares, &shares.join(old)] {
+        sw_pal::share_client::private_dir(dir).unwrap();
+    }
+    let endpoint = shares.join(old).join("rpc.sock");
+    let code = sw_share::wire::ConnectionCode::decode(&f.code).unwrap();
+    let record = json!({"alias":old,"endpoint":endpoint,"share_id":code.share_id,"host":code.host,"pin":code.server_cert_sha256});
+    std::fs::write(shares.join(old).join("record.json"), record.to_string()).unwrap();
+    let listener = sw_pal::share_client::LocalListener::bind(&endpoint).unwrap();
+    let agent = std::thread::spawn(move || {
+        let mut stream = loop {
+            match listener.accept() {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                stream => break stream.unwrap(),
+            }
+        };
+        stream.timeout(Duration::from_secs(10)).unwrap();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(&mut stream), &mut String::new()).unwrap();
+        // 回答之後就不再受理：下一次連線會失敗。
+        drop(listener);
+        writeln!(stream, "{}", json!({"ok":true,"state":"connected","com":"COM20"})).unwrap();
+    });
+    let alias = f.connect();
+    agent.join().unwrap();
+    assert_ne!(alias, old, "已結束的代理不能重用");
+    let state: Value = serde_json::from_slice(&std::fs::read(f.state_path()).unwrap()).unwrap();
+    let rows: Vec<_> = state.get("benches").unwrap_or(&state).as_object().unwrap().keys().cloned().collect();
+    assert_eq!(rows, [alias.clone()]);
+    assert_eq!(f.value(&["connect", old, "--close"])["ok"], true);
 }
 
 #[test]

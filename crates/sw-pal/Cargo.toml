@@ -36,6 +36,8 @@ windows-sys = { workspace = true, features = [
     "Wdk_System_Threading",
     # issue 414：開不了的行程改由系統行程清單取得建立時間。
     "Wdk_System_SystemInformation",
+    # issue 414：以裝置物件名稱證明誰持有所選 COM。
+    "Wdk_Foundation",
     "Win32_System_WindowsProgramming",
     # P4-T1（arch §1.2 修訂）：MultiByteToWideChar／FormatMessageW，皆在 KERNEL32。
     "Win32_Globalization",

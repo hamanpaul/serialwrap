@@ -1,7 +1,10 @@
-//! 分享端行程層測試的替身：依檔名扮演 `serialwrapd` 或 `cloudflared`，只使用 loopback，不碰序列埠與外網。
+//! 分享端行程層測試的替身：依檔名扮演 `serialwrapd`、`cloudflared` 或查詢占用者的 `serialwrap-share`，只使用 loopback，不碰序列埠與外網。
 //!
 //! 同目錄 `plan.json` 給 COM；假公開位址由隧道寫入 `public`；同目錄出現 `hold`、`daemon-exit`、`no-tunnel` 時改變行為。
 //! `cut` 存在期間切斷並拒絕所有公開連線，移除後恢復；`tunnel-exit` 讓隧道行程結束。
+//! `holders` 的內容原樣當作占用者查詢的回答，沒有這個檔案時回空清單；`holders-stuck` 讓查詢永遠沒有回答。
+//! `busy-exit` 讓 daemon 回報 endpoint 後說一次 COM 被占用就立即結束。
+//! `refuse` 讓 daemon 把檔案內容原樣寫到 stderr 就結束，不回報 endpoint。
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -37,7 +40,22 @@ fn main() {
     let stage = Stage { dir, plan };
     let record = json!({"argv":args,"env":env});
     fs::write(stage.dir.join(format!("{role}.{}.json", std::process::id())), record.to_string()).unwrap();
-    if role == "serialwrapd" { daemon(&stage, &args) } else { tunnel(&stage, &args) }
+    match role.as_str() {
+        "serialwrapd" => daemon(&stage, &args),
+        "serialwrap-share" => holders(&stage),
+        _ => tunnel(&stage, &args),
+    }
+}
+/// 查詢行程的 listener 是外部看得到它是否還在的證據。
+fn holders(stage: &Stage) {
+    let alive = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut request = String::new();
+    io::stdin().lock().read_line(&mut request).unwrap();
+    stage.event(&format!("lookup {} {} {}", alive.local_addr().unwrap(), std::process::id(), request.trim_end()));
+    while stage.flag("holders-stuck") {
+        thread::sleep(Duration::from_millis(20));
+    }
+    print!("{}", fs::read_to_string(stage.dir.join("holders")).unwrap_or_else(|_| "[]\n".into()));
 }
 fn value(args: &[String], name: &str) -> String {
     args[args.iter().position(|a| a == name).unwrap() + 1].clone()
@@ -51,6 +69,10 @@ fn daemon(stage: &Stage, args: &[String]) {
     for _ in 0..2000 {
         eprintln!("診斷輸出 {}", "x".repeat(80));
     }
+    if let Ok(lines) = fs::read_to_string(stage.dir.join("refuse")) {
+        eprint!("{lines}");
+        std::process::exit(2);
+    }
     let rpc = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let console = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let endpoint = rpc.local_addr().unwrap();
@@ -58,6 +80,10 @@ fn daemon(stage: &Stage, args: &[String]) {
     let mut pipe = sw_pal::share_pipe::SharePipe::inherited(value(args, "--share-report-pipe").parse().unwrap()).unwrap();
     pipe.report(&format!("tcp://{endpoint}"), &value(args, "--share-generation")).unwrap();
     record_rx(&root, &com);
+    if stage.flag("busy-exit") {
+        eprintln!("{}", sw_pal::share_device::WAITING_LINE);
+        std::process::exit(3);
+    }
     let console_endpoint = console.local_addr().unwrap().to_string();
     thread::spawn(move || {
         while let Ok((mut socket, _)) = console.accept() {

@@ -24,6 +24,17 @@ def test_private_client_contract():
         assert all(name not in method.get("errors", []) for method in rpc["x-methods"].values())
 
 
+def test_unfinished_cleanup_is_reported_by_both_ends():
+    """兩端都可能沒清完；同一個碼要列出兩支程式，且先確認記憶才刪代號。"""
+    cli = json.loads((ROOT / "contracts/cli_schema.json").read_text(encoding="utf-8"))
+    codes = yaml.safe_load((ROOT / "contracts/error_codes.yaml").read_text(encoding="utf-8"))["codes"]
+    entry = next(row for row in codes if row["code"] == "SHARE_CLEANUP_PENDING")
+    assert entry["scope"] == {"interfaces": ["proc"], "methods": ["serialwrap-share", "serialwrap-share-client"], "platforms": ["posix", "windows"]}
+    for side in ("x-rust-share-host", "x-rust-share-client"):
+        assert "SHARE_CLEANUP_PENDING" in cli[side]["errors"], side
+    assert "先確認記憶已清除，才刪除" in cli["x-rust-share-client"]["rollback"]
+
+
 def test_stop_evidence_is_authenticated_and_bounded():
     """正式停止已有發送端；故障仍不得推論結束。"""
     rpc = json.loads((ROOT / "contracts/rpc_schema.json").read_text(encoding="utf-8"))

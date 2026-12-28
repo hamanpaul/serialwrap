@@ -1,29 +1,38 @@
 //! Windows 正式實作：限使用者 DACL、kill-on-close Job Object、named pipe 控制通道。
-use super::{listed, Ending, ProcessMark};
+use super::{
+    holders::{self, Account, Evidence, Limits},
+    listed, Ending, Interest, PortHolder, ProcessMark,
+};
+use crate::console_mux::windows::{poll_sockets, WinWakePair};
 use crate::fs_ops::windows as acl;
 use std::{
     fs::File,
     io,
     os::windows::{
         fs::OpenOptionsExt,
-        io::{AsRawHandle, FromRawHandle},
+        io::{AsRawHandle, AsRawSocket, FromRawHandle},
         process::CommandExt,
     },
     path::{Path, PathBuf},
     process::Command,
     ptr,
+    sync::Arc,
     time::{Duration, Instant},
 };
-use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+use windows_sys::Wdk::{
+    Foundation::{NtQueryObject, OBJECT_NAME_INFORMATION},
+    System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation, SYSTEM_INFORMATION_CLASS},
+};
 use windows_sys::Win32::{
+    Networking::WinSock::{POLLRDNORM, POLLWRNORM, SOCKET, WSAPOLLFD},
     Foundation::{
-        CloseHandle, SetHandleInformation, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY,
+        CloseHandle, DuplicateHandle, SetHandleInformation, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PIPE_BUSY,
         ERROR_PIPE_CONNECTED, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH,
         WAIT_OBJECT_0,
     },
-    Security::SECURITY_ATTRIBUTES,
+    Security::{IsWellKnownSid, TokenGroups, WinServiceSid, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, TOKEN_GROUPS},
     Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
+        GetFileInformationByHandle, QueryDosDeviceW, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_FIRST_PIPE_INSTANCE,
         FILE_READ_ATTRIBUTES, FILE_SHARE_READ, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
     },
     System::{
@@ -37,7 +46,7 @@ use windows_sys::Win32::{
         },
         Threading::{
             GetCurrentProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, PROCESS_DUP_HANDLE, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         },
         WindowsProgramming::SYSTEM_PROCESS_INFORMATION,
@@ -49,9 +58,26 @@ pub type Stream = File;
 fn plain(error: crate::PalError) -> io::Error {
     error.winerror.map_or_else(|| io::Error::other(error.py_message), io::Error::from_raw_os_error)
 }
+pub type Wake = WinWakePair;
+pub fn wake() -> io::Result<Arc<Wake>> {
+    WinWakePair::new().map_err(plain)
+}
+pub fn wait<'a>(wake: &Wake, sockets: impl Iterator<Item = &'a Interest<'a>>, limit: Option<Duration>) -> io::Result<bool> {
+    let mut fds = vec![WSAPOLLFD { fd: wake.read_socket(), events: POLLRDNORM, revents: 0 }];
+    fds.extend(sockets.map(|s| {
+        let events = if s.read { POLLRDNORM } else { 0 } | if s.write { POLLWRNORM } else { 0 };
+        WSAPOLLFD { fd: s.socket.as_raw_socket() as SOCKET, events, revents: 0 }
+    }));
+    poll_sockets(&mut fds, limit).map_err(plain)?;
+    if fds[0].revents != 0 {
+        wake.drain();
+    }
+    Ok(fds[1..].iter().any(|fd| fd.revents != 0))
+}
 pub fn base_dir() -> io::Result<PathBuf> {
     let sid = acl::current_user_sid_text().map_err(plain)?;
-    Ok(std::env::temp_dir().join(format!("serialwrap-share-{sid}")))
+    // `bootstrap.ps1` 的 `Get-WorkRoot` 由同一份登錄資料（ProfileList）算出，兩者必須相同。
+    Ok(acl::profile_dir().map_err(plain)?.join(r"AppData\Local").join(format!("serialwrap-share-{sid}")))
 }
 pub fn owner_dir(path: &Path) -> io::Result<()> {
     acl::owner_dir(path).map_err(plain)
@@ -130,27 +156,30 @@ const _: () = assert!(
     listed::CREATED == std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, Reserved1) + 24
         && listed::PID == std::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessId)
 );
-/// 不開啟行程就取得它的建立時間；意義見 [`listed::created`]。
-fn created_unopened(pid: u32) -> Option<Option<u64>> {
+/// 系統目前的行程或 handle 清單。
+fn system_list(class: SYSTEM_INFORMATION_CLASS) -> Option<Vec<u64>> {
     // 從 512 KB 開始，每次加倍，最多 64 MB。
     for shift in 0..8 {
         let mut list = vec![0u64; (64 << 10) << shift];
         let size = u32::try_from(list.len() * 8).ok()?;
         // SAFETY: list 對齊 8 位元組，可寫入 size 個位元組；不需要實際長度時最後一個參數可為 null。
-        let status = unsafe { NtQuerySystemInformation(SystemProcessInformation, list.as_mut_ptr().cast(), size, ptr::null_mut()) };
-        if status == STATUS_INFO_LENGTH_MISMATCH {
-            continue;
+        let status = unsafe { NtQuerySystemInformation(class, list.as_mut_ptr().cast(), size, ptr::null_mut()) };
+        if status != STATUS_INFO_LENGTH_MISMATCH {
+            return (status >= 0).then_some(list);
         }
-        // 先以本行程對照兩種來源的建立時間；對不上就不採用，不得把仍在執行的行程當成已結束。
-        // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
-        let own = created(unsafe { GetCurrentProcess() });
-        return if status >= 0 && own.is_some() && listed::created(&list, std::process::id()) == Some(own) {
-            listed::created(&list, pid)
-        } else {
-            None
-        };
     }
     None
+}
+/// 不開啟行程就取得它的建立時間；意義見 [`listed::created`]。
+fn created_unopened(pid: u32) -> Option<Option<u64>> {
+    let list = system_list(SystemProcessInformation)?;
+    // 先以本行程對照兩種來源的建立時間；對不上就不採用，不得把仍在執行的行程當成已結束。
+    // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
+    let own = created(unsafe { GetCurrentProcess() });
+    if own.is_none() || listed::created(&list, std::process::id()) != Some(own) {
+        return None;
+    }
+    listed::created(&list, pid)
 }
 pub fn end(mark: &ProcessMark, limit: Duration) -> Ending {
     let query = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
@@ -182,6 +211,100 @@ pub fn end(mark: &ProcessMark, limit: Duration) -> Ending {
 }
 pub fn open_pinned(path: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path)
+}
+/// SystemExtendedHandleInformation；windows-sys 沒有收錄。一般使用者即可查詢。
+const HANDLE_LIST: SYSTEM_INFORMATION_CLASS = 64;
+/// ObjectNameInformation；windows-sys 沒有收錄。
+const OBJECT_NAME: i32 = 1;
+/// 很多行程都有正在等候讀取的 pipe，每一個都可能卡住一條執行緒；上限要夠大才問得到後面的占用者。
+const LIMITS: Limits =
+    Limits { stuck: Duration::from_millis(50), last: Duration::from_millis(300), total: Duration::from_secs(3), threads: 256 };
+/// COM 名稱目前對應的裝置物件，例如 `\Device\VCP0`。
+fn device_of(name: &str) -> io::Result<String> {
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut target = vec![0u16; 4096];
+    // SAFETY: name 以 NUL 結尾；target 可寫入所給的長度。
+    if unsafe { QueryDosDeviceW(name.as_ptr(), target.as_mut_ptr(), target.len() as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // 可能有多個對應，第一個是目前生效的。
+    let first = target.split(|c| *c == 0).next().unwrap_or_default();
+    String::from_utf16(first).map_err(|_| io::ErrorKind::InvalidData.into())
+}
+/// 對方以同步方式開啟而且正在等候 I/O 時，這個呼叫會等到那次 I/O 結束，可能永遠不返回。
+fn object_name(object: HANDLE) -> Option<String> {
+    // 名稱最多 65,535 位元組，前面是描述它的結構。
+    let mut data = vec![0u64; (64 << 10) / 8 + 2];
+    let size = (data.len() * 8) as u32;
+    // SAFETY: data 對齊 8 位元組，可寫入 size 個位元組。
+    if unsafe { NtQueryObject(object, OBJECT_NAME, data.as_mut_ptr().cast(), size, ptr::null_mut()) } < 0 {
+        return None;
+    }
+    // SAFETY: 成功時 data 開頭就是這個結構，Buffer 指向 data 內長 Length 位元組的 UTF-16 文字；沒有名稱時為 null。
+    let wide = unsafe {
+        let name = &(*data.as_ptr().cast::<OBJECT_NAME_INFORMATION>()).Name;
+        if name.Buffer.is_null() {
+            return None;
+        }
+        std::slice::from_raw_parts(name.Buffer, usize::from(name.Length) / 2)
+    };
+    String::from_utf16(wide).ok()
+}
+/// 行程的帳戶；`process` 須含 `PROCESS_QUERY_LIMITED_INFORMATION`。
+fn account(process: HANDLE) -> Option<Account> {
+    let user = acl::user_sid_text(process).ok()?;
+    let groups = acl::process_token(process, TokenGroups).ok()?;
+    // SAFETY: 成功時 groups 開頭是 TOKEN_GROUPS，Groups 起連續 GroupCount 筆；各 SID 都在同一個仍存活的緩衝內。
+    let service = unsafe {
+        let list = groups.as_ptr().cast::<TOKEN_GROUPS>();
+        let rows = ptr::addr_of!((*list).Groups).cast::<SID_AND_ATTRIBUTES>();
+        std::slice::from_raw_parts(rows, (*list).GroupCount as usize).iter().any(|g| IsWellKnownSid(g.Sid, WinServiceSid) != 0)
+    };
+    Some(Account { user, service })
+}
+/// 開啟的行程，以及從它複製出來的一個 handle；帳戶、名稱與 handle 取自同一個行程物件，pid 換人也不會張冠李戴。
+struct Held {
+    process: File,
+    copy: File,
+}
+impl Evidence for Held {
+    fn object(&self) -> Option<String> {
+        object_name(self.copy.as_raw_handle())
+    }
+    fn account(&self) -> Option<Account> {
+        account(self.process.as_raw_handle())
+    }
+    fn program(&self) -> Option<String> {
+        Some(Path::new(&image(self.process.as_raw_handle())?).file_name()?.to_str()?.into())
+    }
+}
+fn holder(device: &str, me: &Account, pid: u32, handle: u64) -> Option<PortHolder> {
+    let process = open_process(pid, PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION).ok()??;
+    let mut copy: HANDLE = ptr::null_mut();
+    // SAFETY: 不要求任何權限也不繼承的複本；來源行程由 process 持有，輸出欄位可寫。
+    if unsafe { DuplicateHandle(process.as_raw_handle(), handle as usize as HANDLE, GetCurrentProcess(), &mut copy, 0, 0, 0) } == 0 {
+        return None;
+    }
+    // SAFETY: 剛取得的複本由此唯一持有；只借用它的關閉行為。
+    let copy = unsafe { File::from_raw_handle(copy) };
+    let name = holders::proven(device, me, &Held { process, copy })?;
+    Some(PortHolder { pid, name })
+}
+pub fn port_holders(com: &str, ours: &[u32]) -> io::Result<Vec<PortHolder>> {
+    // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
+    let me = account(unsafe { GetCurrentProcess() }).ok_or(io::ErrorKind::InvalidData)?;
+    holders_for(me, com, ours)
+}
+fn holders_for(me: Account, com: &str, ours: &[u32]) -> io::Result<Vec<PortHolder>> {
+    let unreadable = || io::Error::from(io::ErrorKind::InvalidData);
+    let device = device_of(com)?;
+    let own = File::open(std::env::current_exe()?)?;
+    let list = system_list(HANDLE_LIST).ok_or_else(unreadable)?;
+    let asked = holders::candidates(&list, (std::process::id(), raw(&own)), ours).ok_or_else(unreadable)?;
+    let mut found = holders::sweep(asked.len(), &LIMITS, move |i| holder(&device, &me, asked[i].0, asked[i].1));
+    found.sort_by_key(|h| h.pid);
+    found.dedup_by_key(|h| h.pid);
+    Ok(found)
 }
 pub fn report_pipe() -> io::Result<(File, File)> {
     let attributes = SECURITY_ATTRIBUTES {
@@ -325,8 +448,37 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(120));
             }
             Ok("worker") => std::thread::sleep(Duration::from_secs(120)),
+            Ok("place") => println!("\nPLACE={}", base_dir().unwrap().display()),
+            Ok("holder") => {
+                let _held = std::fs::OpenOptions::new().read(true).write(true).open("NUL").unwrap();
+                println!("\nHOLDING");
+                io::stdout().flush().unwrap();
+                // 同步讀取 pipe 會擋住對這個 handle 的名稱查詢；查詢端必須能跳過它。
+                let _ = io::stdin().read(&mut [0]);
+            }
             _ => {}
         }
+    }
+    /// 兩個視窗的環境變數不同（例如 TEMP）時，仍要找到同一場分享。
+    #[test]
+    fn the_work_directory_is_the_same_whatever_the_environment_says() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let place = |moved: bool| {
+            let mut command = role("place");
+            if moved {
+                for name in ["TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOMEPATH"] {
+                    command.env(name, elsewhere.path());
+                }
+            }
+            let done = command.stdout(Stdio::piped()).output().unwrap();
+            let text = String::from_utf8(done.stdout).unwrap();
+            PathBuf::from(text.lines().find_map(|l| l.strip_prefix("PLACE=")).unwrap_or_else(|| panic!("{text}")))
+        };
+        let usual = place(false);
+        assert_eq!(usual, base_dir().unwrap());
+        assert_eq!(place(true), usual);
+        assert!(usual.is_absolute() && usual.parent().unwrap().ends_with(r"AppData\Local"), "{usual:?}");
+        assert_eq!(usual.file_name().unwrap().to_str().unwrap(), format!("serialwrap-share-{}", acl::current_user_sid_text().unwrap()));
     }
     #[test]
     fn killed_supervisor_takes_its_children_down() {
@@ -405,6 +557,48 @@ mod tests {
         assert_eq!(reused, Ending::Gone, "建立時間不同：原本的行程已經結束");
         assert_eq!(same, Ending::Unproven, "同一個行程仍在執行而無法終止：不得當成已結束");
         assert!(alive, "開不了的行程一律不終止");
+    }
+    /// 不需要 COM 的原生核對：以 NUL 代替所選裝置，占用者是自己的子行程。
+    #[test]
+    fn a_holder_is_proven_by_the_device_object_it_has_open() {
+        let start = || {
+            let mut child = role("holder").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
+            assert!(lines.any(|l| l == "HOLDING"));
+            child
+        };
+        let end = |mut child: std::process::Child| {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        };
+        let (held, hidden) = (start(), start());
+        lock_out(&hidden);
+        let pids = |ours: &[u32]| port_holders("NUL", ours).unwrap();
+        let found = pids(&[]);
+        let name = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        // SAFETY: GetCurrentProcess 為虛擬 handle，永遠有效。
+        let me = account(unsafe { GetCurrentProcess() }).unwrap();
+        // 測試若由服務執行，子行程也是服務；同一個帳戶的服務一樣不指名。
+        let named = usize::from(!me.service);
+        assert_eq!(found.iter().filter(|h| **h == PortHolder { pid: held.id(), name: name.clone() }).count(), named, "{me:?}：{found:?}");
+        assert!(found.iter().all(|h| h.pid != hidden.id()), "開不了的行程無從證明，不得列出：{found:?}");
+        assert!(found.iter().all(|h| h.pid != std::process::id()), "{found:?}");
+        assert!(pids(&[held.id()]).iter().all(|h| h.pid != held.id()), "本次分享自己的行程不算占用者");
+        assert!(port_holders("COM250", &[]).unwrap_or_default().is_empty(), "沒有這個 COM");
+        // 同一個開得了、裝置與名稱都相符的子行程，只因帳戶或登入方式與執行分享的不同就不得列出。
+        assert_eq!(me.user, acl::current_user_sid_text().unwrap());
+        assert_eq!(account(held.as_raw_handle()).as_ref(), Some(&me), "子行程沿用同一個帳戶");
+        // 由目前帳戶選出確定不同的 SID：以 LocalSystem 執行時不能再拿 LocalSystem 當作別人。
+        let stranger = if me.user == "S-1-5-18" { "S-1-5-19" } else { "S-1-5-18" };
+        for other in [Account { user: stranger.into(), ..me.clone() }, Account { service: !me.service, ..me.clone() }] {
+            assert_ne!(other, me, "對照組必須真的是另一個帳戶或登入方式");
+            let found = holders_for(other.clone(), "NUL", &[]).unwrap();
+            assert!(found.iter().all(|h| h.pid != held.id()), "{other:?}：{found:?}");
+        }
+        let gone = held.id();
+        end(held);
+        end(hidden);
+        assert!(pids(&[]).iter().all(|h| h.pid != gone), "放開之後就不再列出");
     }
     #[test]
     fn owner_directory_is_inherited_by_new_files() {

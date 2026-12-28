@@ -37,6 +37,7 @@ pub(super) fn step() {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Journal {
     pub generation: String,
+    /// 還在等使用者選擇時是空字串；這時沒有啟動過任何子程序，也沒有 RX。
     pub com: String,
     /// 匯出過的位置；是否真的保留住，每次都以 `sha256` 重新確認。
     pub exported: Option<PathBuf>,
@@ -142,7 +143,9 @@ impl Home {
         let hex = |key: &str, len: usize| value[key].as_str().map(str::to_string)
             .filter(|g| g.len() == len && g.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         let generation = hex("generation", 32).ok_or_else(bad)?;
-        let com = value["com"].as_str().map(str::to_string).filter(|c| canonical_com(c).as_deref() == Some(c.as_str())).ok_or_else(bad)?;
+        // 選定之前不會有 WAL；兩者同時出現的記錄不可信，不得據以刪除。
+        let unchosen = |c: &str| c.is_empty() && matches!(fs::symlink_metadata(self.0.join(&generation).join("daemon").join("wal")), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        let com = value["com"].as_str().map(str::to_string).filter(|c| canonical_com(c).as_deref() == Some(c.as_str()) || unchosen(c)).ok_or_else(bad)?;
         let exported = match &value["exported"] {
             Value::Null => None,
             Value::String(path) if Path::new(path).is_absolute() => Some(PathBuf::from(path)),
@@ -201,6 +204,8 @@ impl Home {
                 _ => Ok(json!({"ok":true})),
             };
         };
+        // 沒選定 COM 的分享沒有紀錄可以保留；不要匯出一份空的。
+        let choice = if journal.com.is_empty() { &LogChoice::Ask } else { choice };
         // 子程序確定結束之後，紀錄才不會再變動，也才能刪除它們用過的檔案。
         self.children(&journal).settle()?;
         let work = self.work(&journal);
@@ -232,7 +237,10 @@ impl Home {
             Some(path) => format!("RX 紀錄已匯出到 {}，但{}；請再執行一次 serialwrap share stop", path.display(), f.message),
             None => format!("{}；請再執行一次 serialwrap share stop --discard-log", f.message),
         }))?;
-        let mut done = json!({"ok":true,"com":journal.com});
+        let mut done = json!({"ok":true});
+        if !journal.com.is_empty() {
+            done["com"] = json!(journal.com);
+        }
         if let Some(path) = &journal.exported {
             done["log"] = json!(path.to_string_lossy());
             done["skipped_records"] = json!(skipped);

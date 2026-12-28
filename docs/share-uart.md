@@ -10,7 +10,7 @@ S1～S17 與第 9 節七項建議均已核可。本文保留完整設計，**連
 | W3：S7～S9、S12、S14 | 獨立 `serialwrap-share` helper 已實作內層 TLS 1.3、一次性 probe／invite、續連替換、撤權與嚴格方法投影；本機假 provider／daemon 可驗證。 |
 | W1 | 原生可行性尚未完成。 |
 | W4 | WSL／Linux 臨時 bench 已接入獨立 helper：私有 pipe、owner-only Unix socket、benches、close、resume 與 submit 不重送。分享端正式停止時，閘道對已認證的連線送出 `ended`；沒有收到通知的斷線不能推論已結束。 |
-| W5 | Windows 分享端 `serialwrap share`／`share stop`／`share status` 已接入：supervisor 狀態機、限目前使用者的工作目錄與停止通道、Job Object、固定 Telnet URL、公開入口自測後才公布連線碼、RX 紀錄處置。Linux 以假 daemon／假隧道跑完整流程；Windows 專屬行為只做到交叉編譯，原生實跑待補（見〈W5 驗證界線〉）。 |
+| W5 | Windows 分享端 `serialwrap share`／`share stop`／`share status` 已接入：supervisor 狀態機、限目前使用者的工作目錄與停止通道、Job Object、固定 Telnet URL、COM 被占用時指出能證明的占用者、公開入口自測後才公布連線碼、RX 紀錄處置。Linux 以假 daemon／假隧道跑完整流程；Windows 專屬行為只做到交叉編譯，原生實跑待補（見〈W5 驗證界線〉）。 |
 | W6 | 免安裝 bootstrap、發行 bundle 納入分享用執行檔、行程身分核對與可續做的補清已實作。bootstrap 以本機假 mirror 與 Linux 的 PowerShell 7 執行；平台區段（ACL、Windows PowerShell 5.1）只有原生測試，尚未實跑（見〈W6 首次使用與打包〉）。 |
 | W7：端到端與發布門檻 | 發布門檻三項（其他 COM 零開埠、未授權或已撤銷零派送、合法命令與本機 console 同步可見）已在 Linux 以替身環境執行，證據取自 daemon 與板子端的紀錄；哪些是替身見〈W7 驗收對照〉。原生 Windows、真公網、實體 UART 與桌面操作**尚未執行**，逐條見〈W7 驗收對照〉；補齊之前不宣告 issue 414 完成。 |
 
@@ -18,13 +18,13 @@ W2 的私有啟動介面為 `serialwrapd --share-device COM5 --share-root <既�
 
 私有根須包含 `profiles/`，恰有一個顯示 COM 與 `device_by_id` 都等於所選實體 COM 的 target。可提供 `config/config.yaml` 的 Windows 排除設定；虛擬 console 配對中的兩埠仍屬排除範圍，分享 daemon 不開這些配對埠。`log_dir`、`env_file` 若有指定，必須在私有根內。繼承的 `SERIALWRAP_*`、`XDG_*` 與一般使用者根全部重新解析為私有根內的路徑，不讀寫一般 daemon 的 endpoint 或設定。沒有 `--share-device` 時沿用既有啟動流程。
 
-daemon 自己持有 `127.0.0.1:0` 的 listener，綁定成功後僅透過私有 pipe 寫一行 `{"endpoint":"tcp://127.0.0.1:<實際非零埠>","generation":"<世代>"}`，再關閉該 pipe；不先探測空埠。每次開埠前重新比對同一個不可變 COM 與排除規則。已觀察到的裝置消失、USB 身分改變或排除查核失敗時撤銷這個 daemon 並停止，不把相同 COM 名稱的新裝置當成舊分享。忙碌退避從 100 ms 倍增到上限 2 秒，取消即停止；持有者未有可證關係時顯示「持有者未知」。
+daemon 自己持有 `127.0.0.1:0` 的 listener，綁定成功後僅透過私有 pipe 寫一行 `{"endpoint":"tcp://127.0.0.1:<實際非零埠>","generation":"<世代>"}`，再關閉該 pipe；不先探測空埠。每次開埠前重新比對同一個不可變 COM 與排除規則。已觀察到的裝置消失、USB 身分改變或排除查核失敗時撤銷這個 daemon 並停止，不把相同 COM 名稱的新裝置當成舊分享。忙碌退避從 100 ms 倍增到上限 2 秒，取消即停止。daemon 不查占用者；由分享端查詢，證明不了就顯示「持有者未知」（見〈占用者情況表〉）。
 
-Z3 要求 TLS／WebSocket 僅連入獨立 helper，兩支主執行檔體積增加合計不得超過 60 KB；TLS／WebSocket 相依只在 `sw-share` crate；主 CLI 與 daemon 不依賴 helper。Z4 要求測試只用本機假 provider，不出網、不啟動真正 cloudflared。契約的行為變更／覆蓋矩陣與 acceptance 凍結鎖留待整合階段統一登記，本輪不改動。
+Z3 要求 TLS／WebSocket 僅連入獨立 helper，兩支主執行檔體積增加合計不得超過 65,536 bytes（整個 issue 累計）；TLS／WebSocket 相依只在 `sw-share` crate；主 CLI 與 daemon 不依賴 helper。Z4 要求測試只用本機假 provider，不出網、不啟動真正 cloudflared。契約的行為變更／覆蓋矩陣與 acceptance 凍結鎖留待整合階段統一登記，本輪不改動。
 
 ## Windows 分享端（W5）
 
-`serialwrap.exe` 先找同目錄的 `serialwrap-share.exe`，沒有時改用同一安裝根、同版本的 `versions\<版本>\bin\`；`serialwrapd.exe` 與 `serialwrap-share.exe` 同目錄。`cloudflared.exe` 可放在程式同目錄，或分享工作目錄 `%TEMP%\serialwrap-share-<使用者 SID>\`（安裝版的程式目錄有完整性清單，不能放額外檔案）。隧道程式固定為 cloudflared 2026.12.2 Windows amd64，SHA-256 必須是 `6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264`；不符就不執行，也不開啟任何 COM。
+`serialwrap.exe` 先找同目錄的 `serialwrap-share.exe`，沒有時改用同一安裝根、同版本的 `versions\<版本>\bin\`；`serialwrapd.exe` 與 `serialwrap-share.exe` 同目錄。`cloudflared.exe` 可放在程式同目錄，或分享工作目錄（見本節最後的〈工作目錄〉；安裝版的程式目錄有完整性清單，不能放額外檔案）。隧道程式固定為 cloudflared 2026.12.2 Windows amd64，SHA-256 必須是 `6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264`；不符就不執行，也不開啟任何 COM。
 
 ```console
 PS> serialwrap share COM5 --profile prpl-template --baud 115200
@@ -35,19 +35,19 @@ PS> serialwrap share stop --discard-log
 
 | 參數 | 行為 |
 |---|---|
-| `COMx` | 省略時列出可分享的 COM 供選擇；沒有終端時回 `INVALID_ARGS` 並列出候選，不猜測。排除規則沿用既有 `config.yaml`，只讀不寫；命中回 `SHARE_DEVICE_EXCLUDED`。 |
+| `COMx` | 省略時列出可分享的 COM 供選擇；沒有終端時回 `INVALID_ARGS` 並列出候選，不猜測。等待選擇時就可以從另一個視窗 `share stop`；Ctrl+C 與直接按 Enter 都會取消，不開啟任何 COM。排除規則沿用既有 `config.yaml`，只讀不寫；命中回 `SHARE_DEVICE_EXCLUDED`。 |
 | `--profile 名稱` | 內建 template 名稱（例如 `prpl-template`）。沒有指定就用 `others-template`，不登入、不探測，**遠端只能觀看**；指定後要等狀態為 `READY` 才接受遠端命令。 |
 | `--baud 數值` | 優先於 template 的 baud。 |
-| `--json` | stdout 只有一份成功或失敗物件；成功欄位為 `ok`、`com`、`state`、`capabilities`、`console_url`、`connect_command`、`expires_at`、`stop_command`。`connect_command` 本身就是秘密。進度一律在 stderr。 |
+| `--json` | stdout 只有一份成功或失敗物件；成功欄位為 `ok`、`com`、`state`、`capabilities`、`console_url`、`connect_command`、`connect_stdin_command`、`connection_code`、`expires_at`、`stop_command`。`connect_command` 是可直接貼上的一行，`connect_stdin_command` 與 `connection_code` 把指令與連線碼分開；`connect_command` 與 `connection_code` 都是秘密。進度一律在 stderr。 |
 | `--keep-log 檔案`／`--discard-log` | 結束時匯出或丟棄這次所選 COM 的 RX 文字。目的檔不可已存在，不能放在分享的工作目錄內（那裡會隨清理移除），也不能是 `COM7`、`NUL` 等裝置名稱。被拒絕時來源仍保留，換一個位置再執行 `share stop` 即可。`share stop` 明確給了選項時，以它取代啟動時的選項。都沒給時，有終端就詢問，沒有終端就保留待選，之後用 `serialwrap share stop` 加其中一個選項處置。 |
 
-**順序。** 核對隧道程式 → 啟動只開所選 COM 的隔離 daemon，等到 `READY` 或 `ATTACHED` → 本機 console 入口與閘道就緒 → 隧道就緒 → 從公開入口連回並查到同一個 COM → 確認 daemon、隧道與 console 仍可用 → 才印連線碼。COM 被占用時持續等候。任何一步失敗或取消都會撤權並停止子程序，不印連線碼。
+**順序。** 核對隧道程式 → 啟動只開所選 COM 的隔離 daemon，等到 `READY` 或 `ATTACHED` → 本機 console 入口與閘道就緒 → 隧道就緒 → 從公開入口連回並查到同一個 COM → 確認 daemon、隧道與 console 仍可用 → 才印連線碼。COM 被占用時指出能證明的占用者並持續等候，放開後自動接手。任何一步失敗或取消都會撤權並停止子程序，不印連線碼。
 
-**本機 console。** 分享期間固定為 `telnet://127.0.0.1:<port>`，優先用 `47000 + COM 編號`，被占用就由系統配埠；公布後不再改變。Tera Term 可執行 `ttermpro.exe 127.0.0.1:<port> /nossh /T=1`。daemon 重建時現有連線會關閉，用同一個 URL 再連即可；未連上期間的按鍵不保留也不補送。
+**本機 console。** 分享期間固定為 `telnet://127.0.0.1:<port>`，優先用 `47000 + COM 編號`，被占用就由系統配埠；公布後不再改變。Tera Term 可執行 `ttermpro.exe 127.0.0.1:<port> /nossh /T=1`。daemon 重建時現有連線會關閉，用同一個 URL 再連即可；未連上期間的按鍵不保留也不補送。終端或 daemon 任一邊先結束時，另一邊還在路上的內容照送，最多五秒。停止分享時不必先關終端：停止一開始就不再把按鍵送到板子，已經到達的輸出送完就關閉；終端不收或板子一直輸出時，兩秒後不再轉送，再等終端半秒就結束。
 
-**停止。** Ctrl+C、`serialwrap share stop`、八小時到期都走同一個順序：先撤銷邀請、續連權與現有連線，再停隧道、本機 console 與 daemon，最後才詢問 RX 紀錄。supervisor 被強制結束時，閘道隨行程消失，其餘子程序由 Job Object 結束；留下的 RX 紀錄用 `serialwrap share stop` 處置。不能確認子程序已結束時回 `SHARE_CLEANUP_PENDING`，不宣稱 COM 已釋放。
+**停止。** Ctrl+C、`serialwrap share stop`、八小時到期都走同一個順序：先撤銷邀請、續連權與現有連線，再停隧道、本機 console 與 daemon，最後才詢問 RX 紀錄。supervisor 被強制結束時，閘道隨行程消失，其餘子程序由 Job Object 結束；留下的 RX 紀錄用 `serialwrap share stop` 處置。不能確認子程序已結束時回 `SHARE_CLEANUP_PENDING`，不宣稱 COM 已釋放。一個停止命令只處置它一開始看到的那一場：輪到它處置時若已換成下一場，就保留並說明，不刪除也不匯出下一場的紀錄。
 
-**執行中異常。** 隧道程式結束時撤銷遠端授權並保留本機 console，要恢復遠端須重新分享（新隧道的 hostname 不同）。隔離 daemon 結束時，只有 USB 序號足以辨識而且相同，才用原 URL 與原授權重新接上；接上之後會再核對一次，通過前不派送任何遠端命令；沒有可辨識序號（例如 com0com 虛擬埠）、換了板子、五分鐘內沒回來或反覆結束時不沿用授權，受邀者會看到 `SHARE_DAEMON_DOWN`，五分鐘後自動停止。
+**執行中異常。** 隧道程式結束時撤銷遠端授權並保留本機 console，要恢復遠端須重新分享（新隧道的 hostname 不同）。隔離 daemon 結束時，只有 USB 序號足以辨識而且相同（多通道 FTDI 還要是同一個通道），才用原 URL 與原授權重新接上；接上之後會再核對一次，通過前不派送任何遠端命令；沒有可辨識序號（例如 com0com 虛擬埠）、換了板子、五分鐘內沒回來或反覆結束時不沿用授權；登錄讀不到時同樣不沿用，但會說明是讀不到，不說成換了板子；受邀者會看到 `SHARE_DAEMON_DOWN`，五分鐘後自動停止。
 
 | 結束碼 | 意義 |
 |---|---|
@@ -59,23 +59,97 @@ PS> serialwrap share stop --discard-log
 | 錯誤碼 | 意義 |
 |---|---|
 | `SHARE_UNSUPPORTED` | 不是 Windows，或找不到隨附的 `serialwrap-share.exe` |
-| `SHARE_DEVICE_EXCLUDED` | COM 被排除，或裝置已不是開始時的那一個 |
+| `SHARE_DEVICE_EXCLUDED` | COM 被排除、無法確認可以分享，或裝置已不是開始時的那一個；訊息會說明是哪一種，見〈拒絕原因〉 |
 | `DEVICE_NOT_FOUND` | 找不到指定的 COM，或沒有可分享的 COM |
 | `SHARE_PROVIDER_UNAVAILABLE` | 缺少隧道程式、無法啟動，或沒有取得公開入口 |
 | `SHARE_INTEGRITY_FAILED` | 隧道程式的 SHA-256 不符 |
 | `SHARE_PROBE_FAILED` | 公開入口、閘道或本機 console 驗證失敗 |
 | `SHARE_DAEMON_DOWN` | 隔離 daemon 無法啟動、未就緒或已結束 |
-| `SHARE_CLEANUP_PENDING` | 已有一場分享、RX 紀錄待處置，或無法確認清理完成 |
+| `SHARE_CLEANUP_PENDING` | 已有一場分享、RX 紀錄待處置，或無法確認清理完成、無法確認是否還有分享 |
 
-工作目錄為 `%TEMP%\serialwrap-share-<使用者 SID>`，只允許目前使用者存取；其中的記錄檔不含連線碼或任何秘密。
+**工作目錄。** `<使用者設定檔目錄>\AppData\Local\serialwrap-share-<使用者 SID>`，只允許目前使用者存取；其中的記錄檔不含連線碼或任何秘密。設定檔目錄由系統依 SID 提供，不使用環境變數，所以同一個使用者的每個視窗（含提權的）都看到同一場分享；改用另一個帳號提權時是另一個使用者，看不到。
+
+同一時間只有一個命令能處理這個目錄：分享中的 supervisor 與處置紀錄的停止命令都持有同一把鎖，直到結束。`share stop` 只處置它一開始看到的那一場；`share status` 只說證明得了的事。測試除另外註明外都在 `crates/sw-share/tests/host_process.rs`。
+
+| 狀況 | `share status` | `share stop` | 測試 |
+|---|---|---|---|
+| 工作目錄不存在，或沒有記錄也沒有人持有鎖 | 沒有分享 | 成功，不動作 | `enter_at_the_port_list_cancels_and_leaves_no_record` |
+| 分享正在執行，包含還在選 COM | 由分享自己回答 | 要求它停止，等它放開鎖後處置紀錄 | `secret_never_in_argv_env_logs_state_or_diagnostics_and_stop_leaves_nothing`、`another_window_can_see_and_stop_a_share_that_is_still_choosing_a_port` |
+| 分享已結束，留下待處置的紀錄，沒有人持有鎖 | `active: false`、`log_pending: true` 與 COM | 依選項處置 | `killed_supervisor_leaves_no_process_and_log_can_be_settled_later` |
+| 分享已結束，另一個停止命令正停在 RX 去留的詢問 | 同上，並在 stderr 說明另一個命令正在處置 | 最多等 60 秒；那個命令放開後接手，否則回 `SHARE_CLEANUP_PENDING` | `a_stop_that_is_asking_about_the_log_is_not_a_share_starting` |
+| 有人持有鎖，但沒有記錄、還沒開過 COM，或分享的通道沒有回答 | 最多等數秒，仍不確定就回 `SHARE_CLEANUP_PENDING`，說明有另一個命令正在處理 | 有記錄時同上；沒有記錄時見「認不出是哪一場」 | `status_never_guesses_who_is_holding_the_share` |
+| 位置無法確認（權限不足、被別的檔案占住），或記錄讀不懂 | `SHARE_CLEANUP_PENDING`，指出是哪個位置或檔案 | 同左，不停止也不刪除 | `a_place_that_cannot_be_checked_is_never_reported_as_no_share`、`an_unreadable_record_is_never_reported_as_no_share` |
+| 認不出是哪一場：有人持有鎖，但還沒寫下記錄或剛換場 | 見上兩列 | 最多等兩秒；不停止也不處置，回 `SHARE_CLEANUP_PENDING`，再執行一次即可 | `src/host/native.rs` 的 `a_stop_during_start_up_never_*`、`a_stop_that_first_read_a_broken_record_never_adopts_a_later_one` |
+| 另一個命令只短暫持有鎖，不論有沒有記錄 | 放開後依當下的記錄回答，不說還有別的命令在處理 | 等它放開；沒有記錄就成功、不動作，有記錄則依選項處置 | `status_answers_from_the_record_once_a_brief_holder_lets_go`；沒有記錄時是 `src/host/native.rs` 的 `a_stop_waits_out_a_brief_holder_before_deciding` |
+| 等待期間換成另一場，而且仍有人持有鎖 | 不適用 | 不停止也不處置，回 `SHARE_CLEANUP_PENDING` | `stop_never_reports_success_while_another_share_is_running` |
+| 取得鎖時已是下一場分享（沒有在執行） | 不適用 | 保留下一場並說明 | `stop_that_gets_the_lock_late_never_touches_the_next_share` |
+
+另一個命令持有鎖時，`serialwrap share` 不開啟任何 COM，回 `SHARE_CLEANUP_PENDING`：分享執行中的測試是 `secret_never_in_argv_env_logs_state_or_diagnostics_and_stop_leaves_nothing`，另一個停止命令正在詢問的是 `a_stop_that_is_asking_about_the_log_is_not_a_share_starting`。
+
+「分享已結束」的證據是：隔離 daemon 啟動過（留有 WAL），而控制通道已沒有人；控制通道先於 daemon 建立，分享結束前一直有人。查詢控制通道可能等上數秒，所以查完之後會再確認一次鎖，仍有人持有才說另一個命令正在處理。
+
+### 拒絕原因
+
+supervisor 與隔離 daemon 用同一套檢查。daemon 拒絕啟動時只在 stderr 印一行 `serialwrapd: SHARE_DEVICE_EXCLUDED: <分類>`；supervisor 依分類說明，不認得的內容一律換成概括的說明，不轉述原文。說明不含路徑、帳密或系統訊息。
+
+| 分類 | 狀況 | 使用者可以怎麼做 |
+|---|---|---|
+| `rule` | 命中 `exclude_coms`、`exclude_usb`，或是虛擬 console 使用的埠 | 改選其他 COM，或檢查 `config.yaml` 的 `windows` 區段 |
+| `bluetooth` | 藍牙埠 | 改選其他 COM |
+| `registry` | 讀不到登錄中的裝置資料，無法排除它是藍牙埠、比對 `exclude_usb` 或核對是哪一塊板 | 稍後再試；持續發生時確認目前帳戶讀得到裝置登錄 |
+| `identity` | 設定了 `exclude_usb`，登錄讀得到，但這個 COM 沒有 USB 身分可以比對 | 改選其他 COM，或調整該規則 |
+| `changed` | 裝置已拔除、不是選定的那一塊，或無法核對 | 確認接線後重新分享 |
+| `settings` | 排除設定無法完整驗證 | 檢查 `config.yaml` 的 `windows` 區段 |
+| `profile` | 私有的 profile 不符合分享限制 | 回報問題；正常使用不會發生 |
+
+藍牙埠的名稱只在登錄 `Enum\BTHENUM` 的「裝置＼實例＼Device Parameters」，所以只讀到這一層；實例下的 `Properties` 只有系統帳戶可讀，不需要也不去讀。這幾層（藍牙裝置總表、裝置、實例、`Device Parameters`）各自核對，有任何一處讀不到就拒絕所有 COM，因為無法證明選定的不是藍牙埠；Windows 允許以完整路徑直接開啟下層，下層讀得到不代表上層讀得到。沒有藍牙的電腦整個機碼不存在，視為沒有藍牙埠。測試：`a_bluetooth_adapter_with_system_only_properties_does_not_block_other_ports`、`excluded_target_fails_before_open_when_any_level_naming_bluetooth_ports_is_unreadable`、`a_computer_without_bluetooth_has_no_bluetooth_ports`、`the_reason_the_daemon_refused_the_port_reaches_the_user`、`a_refused_start_reports_one_fixed_reason_without_private_paths`。
+
+**USB 登錄讀不到。** 讀得到但沒有 USB 身分，與根本讀不到，是兩回事。只有判斷需要身分時才會因此拒絕；一般 daemon 的掃描不受影響，讀不到仍視為身分未知。測試除另外註明外都在 `crates/sw-pal/tests/share_device.rs`。
+
+| 狀況 | 結果 | 測試 |
+|---|---|---|
+| 設了 `exclude_usb`，都讀得到，這個 COM 沒有 USB 身分 | 拒絕，`identity` | `an_unreadable_usb_registry_is_not_mistaken_for_a_port_without_identity` |
+| 設了 `exclude_usb`，在場裝置清單或 USB 登錄任一層讀不到，因此認不出這個 COM | 拒絕，`registry` | 同上 |
+| 認得出是哪一塊；規則要比對的位置或 FTDI 序號，在這個 COM 自己的節點（或它的 USB 父節點）讀取失敗，其他欄位都符合 | 拒絕，`registry`；不當成沒有命中 | 同上 |
+| 這個 COM 的欄位已查明（有值，或確定沒有值，例如 CH340 沒有序號），讀不到的是別的裝置；或其他欄位已經不符 | 照規則判斷；別的裝置讀不到不影響它 | 同上 |
+| 沒有設 `exclude_usb` | 不需要身分，照常分享；認不出身分的埠只開一次 | 同上 |
+| 選定的是認得出的板，daemon 啟動時讀不到身分 | 拒絕，`registry`；不說成換了板子 | `an_unreadable_usb_registry_is_not_mistaken_for_another_board` |
+| 列出清單時有些 COM 因讀不到登錄而被拒 | 其餘可分享的照列；一個都不剩時才回報讀不到登錄 | `unreadable_usb_devices_are_reported_without_hiding_the_ports_that_can_be_proven`、`an_unreadable_registry_is_reported_as_such_instead_of_as_an_exclusion`（`crates/sw-share/tests/host_parts.rs`） |
+
+### 占用者情況表
+
+所選 COM 被占用時，supervisor 以私有參數 `port-holders` 重新執行同目錄的 `serialwrap-share`，由這個用完即丟的行程查詢占用者。它先取得這個 COM 的裝置物件名稱，再從系統的 handle 清單挑出「檔案類型、具有讀或寫資料權限、不屬於本次分享」的 handle，逐一以目前使用者的權限複製成不帶任何權限的複本並查詢物件名稱；只有名稱與該裝置物件完全相同，才算持有。指名前還要從同一個行程的權杖核對帳戶：使用者 SID 與登入方式（是否為 Windows 服務）都要和執行分享的相同，即使開得了別人的行程也不指名；系統服務一律不指名，即使分享端自己也是同一個帳戶的服務。不提權、不注入，也不影響對方。
+
+| 狀況 | 顯示與行為 | 測試 |
+|---|---|---|
+| 有行程持有這個 COM 的裝置物件 | 程式名稱與 pid，一次占用只說一次；放開後由同一個 daemon 自動接手 | `an_occupied_port_names_only_a_proven_holder_and_is_taken_over`、`a_busy_com_names_its_proven_holder_and_is_taken_over_after_release` |
+| 只有名稱相近的裝置、其他類型或沒有資料權限的 handle | 不算持有 | `only_the_very_same_device_object_counts_as_the_port`、`only_file_handles_with_data_access_from_other_processes_are_asked` |
+| 裝置相符、對方也開得了，但屬於別的使用者、是系統服務（包括與分享端同一個帳戶的服務），或讀不到它的帳戶 | 持有者未知 | `only_a_program_of_the_sharing_account_is_named`、`a_holder_is_proven_by_the_device_object_it_has_open`（原生） |
+| 權限不足，開不了對方；清單無法解讀 | 持有者未知 | `a_holder_is_proven_by_the_device_object_it_has_open`（原生）、`a_list_that_cannot_be_trusted_names_nobody` |
+| 某些 handle 的名稱查詢永遠不返回 | 跳過它們，其餘照問；執行緒數與總時間都有上限，行程結束時全部消失 | `handles_that_never_answer_do_not_hide_the_others`、`threads_and_time_stay_bounded_when_nothing_answers` |
+| 查詢行程五秒內沒有回答 | 結束該行程，顯示持有者未知；分享流程不受影響 | `a_holder_lookup_that_never_answers_does_not_hold_up_the_share`、`a_stuck_holder_lookup_is_ended_and_never_holds_up_the_share` |
+| 查詢程式不在，或回答看不懂 | 持有者未知 | `an_unusable_holder_answer_is_reported_as_unknown` |
+| 有答案之前 COM 已放開 | 直接接手，不提占用 | `a_port_released_before_the_answer_is_not_reported_as_occupied` |
+| 查詢途中停止分享，或 supervisor 被終止 | 查詢行程一併結束 | `stopping_during_a_holder_lookup_abandons_it`、`a_stuck_holder_lookup_is_ended_and_never_holds_up_the_share` |
+| daemon 因占用而結束（認不出身分的埠不能等候接手） | 先說出占用者，再回報原因；放開後重新分享就可以用 | `a_daemon_that_gives_up_on_a_busy_port_still_gets_its_holder_named`、`cap_windows_com__busy_port_without_usb_identity_names_its_holder_and_needs_a_new_share`（原生） |
+| 占用通知與 daemon 結束都落在兩次輪詢之間，或結束之後才讀到通知 | 同上：先讀完 daemon 的輸出（最多等兩秒）再決定要不要查，恰好查一次 | `a_daemon_gone_before_the_next_poll_still_gets_its_holder_named`、`a_daemon_that_exits_right_after_reporting_a_busy_com_still_gets_its_holder_named`、`an_unidentified_busy_port_names_its_holder_before_the_share_ends`（真 daemon） |
+| daemon 因其他原因結束 | 不查占用者，直接回報原因 | `a_daemon_gone_for_another_reason_is_reported_without_a_holder_lookup` |
+| 重建時才被占用 | 重新查詢一次 | `a_port_taken_while_rebuilding_is_looked_up_again` |
+
+已知限制：
+
+- 占用的程式以同步方式開啟 COM，而且查詢當下正停在讀寫等待時，Windows 不回答那個 handle 的名稱，顯示持有者未知。
+- 查詢用的複本不帶任何權限，但在查詢行程結束前（時限五秒）會讓對方開啟的裝置物件多留一會；對方剛好在這段時間放開時，接手會晚一點。
+- 認不出身分的埠（例如 com0com）仍會指出占用者，但放開後不會自動接手：無法證明接回的是同一個裝置，daemon 會結束，請在放開後重新分享。
 
 ### W5 驗證界線
 
-`crates/sw-share/tests/host.rs` 以假 daemon、假隧道、假時鐘固定狀態機順序；`host_process.rs` 以真的 `serialwrap-share` 行程配假 daemon 與假隧道，檢查停止、被殺、秘密外流與殘留行程。兩者都不連公網、不啟動 cloudflared。以下三項須在原生 Windows 執行，尚無證據：
+`crates/sw-share/tests/host.rs` 以假 daemon、假隧道、假時鐘固定狀態機順序；`host_process.rs` 以真的 `serialwrap-share` 行程配假 daemon 與假隧道，檢查停止、被殺、秘密外流與殘留行程。兩者都不連公網、不啟動 cloudflared。以下四項須在原生 Windows 執行，尚無證據：
 
+- `host_parts.exe` 與 `sw_pal-<hash>.exe share_host::`（建置與執行方式見〈W7 驗收對照〉）：本機 console 在終端還連著時停止、停止後輸入的按鍵不會送到板子、任一邊先結束時最後的輸出都到齊。Windows 的 `shutdown` 不會喚醒另一個執行緒中正在等待的讀取，Linux 會，所以「不會卡住」只有在原生 Windows 通過才算證明。使用 loopback，不開 COM。
 - `sw_pal-<hash>.exe --ignored --test-threads=1 cap_interactive_desktop__`：Ctrl+C／Ctrl+Break 只由 supervisor 處理，子程序不受影響。
-- `host_process.exe --ignored --test-threads=1 --nocapture cap_interactive_desktop__`：經由 `serialwrap.exe` 啟動，核對結束碼原樣轉回，而且主 CLI 被強制結束時整場分享一併結束。使用假 daemon 與假隧道，不開 COM；需設 `SW_TEST_SHARE_HOST_DIR` 與 `SW_TEST_SERIALWRAP`。
-- `host_process.exe --ignored --test-threads=1 --nocapture cap_windows_com__`：以 com0com 接真的 `serialwrapd`，共兩支。一支核對只開所選 COM、停止後可重新開啟；另一支由 `serialwrap.exe share` 起，經受邀端命令、本機 console 同步與 `share stop`，到 COM20 可重新獨占為止。環境變數見〈W7 驗收對照〉的原生執行方式。
+- `host_process.exe --ignored --test-threads=1 --nocapture cap_interactive_desktop__`：共兩支。一支經由 `serialwrap.exe` 啟動，核對結束碼原樣轉回，而且主 CLI 被強制結束時整場分享一併結束；另一支停在選擇 COM 的清單，核對另一個視窗的 `share stop` 立即取消它（須由主控台視窗執行，期間不要按鍵）。使用假 daemon 與假隧道，不開 COM；需設 `SW_TEST_SHARE_HOST_DIR` 與 `SW_TEST_SERIALWRAP`。清單階段的 Ctrl+C 由上一項的主控台訊號測試與 Linux 的 `ctrl_c_while_choosing_a_port_cancels` 分段涵蓋，合起來的行為須手動確認。
+- `host_process.exe --ignored --test-threads=1 --nocapture cap_windows_com__`：在 com0com 上執行，共四支。三支接真的 `serialwrapd`：一支核對只開所選 COM、停止後可重新開啟；一支由 `serialwrap.exe share` 起，經受邀端命令、本機 console 同步與 `share stop`，到 COM20 可重新獨占為止；一支 `cap_windows_com__busy_port_without_usb_identity_names_its_holder_and_needs_a_new_share` 由子行程先開啟 COM20，核對顯示的名稱與 pid 就是它、分享隨即結束，放開後重新分享可用（以服務身分執行時應改為顯示持有者未知，測試依 `whoami /groups` 判斷）。第四支 `cap_windows_com__busy_port_names_its_holder_and_is_taken_over_after_release` 同樣先占用 COM20，核對放開後自動接手；com0com 沒有 USB 身分，正式 daemon 不會等候接手，所以這一支改用 `share_e2e_daemon.exe`，並以測試檔提供裝置身分。環境變數見〈W7 驗收對照〉的原生執行方式。
 
 真公網、真 cloudflared、實體 UART 與 Tera Term 同步觀看見〈W7 驗收對照〉，維持 **BLOCKED-OWNER**。
 
@@ -83,7 +157,7 @@ PS> serialwrap share stop --discard-log
 
 **信任鏈。** Release 頁面的一行命令釘住 `serialwrap-share-<版本>.ps1` 的 SHA-256，下載到記憶體、核對後執行同一份 bytes。腳本由 `scripts/rust/share_bootstrap.py` 依實際發布的 Windows zip 與 tag 產生，釘住 zip、三支執行檔與 cloudflared 的固定版本位址和 SHA-256；`release_assets.py validate-assets` 會重新產生並逐位元組比對。沒有可改變下載來源的參數或環境變數。
 
-**執行。** 下載物全部在記憶體核對通過，才在分享工作目錄下建立只限目前使用者的 `bundle-<32 位十六進位>` 並寫入。寫入後以禁止改寫與刪除的 handle 重新核對，持有到 `serialwrap.exe share` 結束，核對與執行之間沒有可替換的空檔。核對失敗、下載中斷或寫入失敗都不執行，也不留半成品。
+**執行。** 下載物全部在記憶體核對通過，才在分享工作目錄（與 `serialwrap share` 相同的固定位置）下建立只限目前使用者的 `bundle-<32 位十六進位>` 並寫入。寫入後以禁止改寫與刪除的 handle 重新核對，持有到 `serialwrap.exe share` 結束，核對與執行之間沒有可替換的空檔。核對失敗、下載中斷或寫入失敗都不執行，也不留半成品。
 
 **清理。** 分享結束且沒有 `journal.json` 時刪除自己的 `bundle-*`；還有紀錄待處置時保留，`-Stop` 核對後重用同一份，不必重新下載。清理前先獨占開啟清單內的每個檔案，任一個使用中就整包不動；清單以外的檔案、不符命名的目錄與連結一律保留。
 
@@ -94,7 +168,7 @@ PS> serialwrap share stop --discard-log
 **驗證界線。** `tests/test_share_bootstrap.py` 在 Linux 以 PowerShell 7 執行正式腳本，只替換「平台」區段。以下須在原生 Windows 執行，尚無證據：
 
 - `scripts/stage0/win-pytest.sh -m windows_native tests/test_share_bootstrap.py`：Windows PowerShell 5.1 與 pwsh 執行未替換的腳本，核對路徑含空白與非 ASCII、目錄 ACL、摘要不符、執行中的檔案不被刪除。使用假執行檔與本機 mirror，不開 COM。
-- `sw_pal-<hash>.exe share_host::`：含把自己的子行程設為無權限開啟後，依建立時間判定已結束或保留，以及行程清單的建立時間與正常查詢完全相同。不開 COM。
+- `sw_pal-<hash>.exe share_host::`：含工作目錄不隨 `TEMP`、`LOCALAPPDATA`、`USERPROFILE` 改變；把自己的子行程設為無權限開啟後，依建立時間判定已結束或保留，以及行程清單的建立時間與正常查詢完全相同；另以 `NUL` 代替 COM，核對只有開著同一個裝置物件、帳戶與登入方式也相同而且不是服務的行程才算占用者；帳戶不同的情況由測試改寫「執行分享的帳戶」造成，不需要第二個使用者。不開 COM。
 - 乾淨 Windows 11 標準使用者、Ctrl+C 在 Windows 主控台的行為、防毒對一行命令的反應，屬 W7。
 
 ## W7 驗收對照（A1～A9）
@@ -107,7 +181,7 @@ PS> serialwrap share stop --discard-log
 | A2 雙 NAT、兩端同畫面 | 同一段流程，沒有 NAT：`guest_command_and_local_console_share_the_same_rx_and_survive_a_transport_cut`、`share_runs_from_start_to_the_released_port`、`bench_submit_and_local_telnet_observe_same_marker_cli_helper_provider` | com0com 上的 Windows 分享端：只交叉編譯。雙 NAT、真公網與實體 UART：**BLOCKED-OWNER**，`f10-share-two-nat-same-screen` |
 | A3 Tera Term 5 開 `telnet://` | 無。以 TCP client 連固定 console 的測試不算這一項 | **BLOCKED-OWNER**，`f10-share-tera-term-opens-url` |
 | A4 其他 COM 從未開啟 | 每一次開埠嘗試都由 daemon 端記錄，含失敗、占用重試、熱插與惡意方法：`other_ports_get_no_open_attempt_through_retry_hotplug_and_hostile_methods`、`a_board_swapped_during_the_share_is_never_opened`；元件層：`all_open_attempts_stay_on_physical_com5_*`、換板守衛情況表 | com0com：只交叉編譯，而且只能證明 daemon 沒有持有其他埠，不能證明沒有嘗試。作業系統開檔追蹤：**BLOCKED-OWNER**，`f10-share-never-opens-other-com` |
-| A5 占用者名稱與自動接手 | 自動接手：`busy_com_waits_then_shares_and_same_board_keeps_console_url`、`busy_then_free_attaches_selected_only_waits_until_released`、A4 的占用重試段。前兩支的占用由假 daemon 回報，第三支由 PTY 的獨占鎖造成，都不是 Windows 的 COM 占用 | **占用者名稱尚未實作**：目前一律顯示「持有者未知」，A5 不能勾選完整達成，是否延期由擁有者決定。真 Tera Term 占用：**BLOCKED-OWNER**，`f10-share-busy-holder-and-takeover`（以目前版本執行會是 FAIL `share_holder_unnamed`） |
+| A5 占用者名稱與自動接手 | 自動接手：`busy_com_waits_then_shares_and_same_board_keeps_console_url`、`busy_then_free_attaches_selected_only_waits_until_released`、A4 的占用重試段。前兩支的占用由假 daemon 回報，第三支由 PTY 的獨占鎖造成，都不是 Windows 的 COM 占用。占用者名稱：判定、時限與輸出格式以假後端執行，見〈占用者情況表〉 | **占用者名稱已實作，但沒有原生證據，A5 仍未驗**：以 Windows handle 資訊證明占用者只交叉編譯（`cap_windows_com__busy_port_names_its_holder_and_is_taken_over_after_release`、`cap_windows_com__busy_port_without_usb_identity_names_its_holder_and_needs_a_new_share` 與 `sw_pal` 的 `a_holder_is_proven_by_the_device_object_it_has_open`）。從 WSL 啟動的 Windows 程式帶有系統管理員權限，要證明標準使用者也查得到，須由標準使用者的桌面執行。真 Tera Term 與另一個使用者占用：**BLOCKED-OWNER**，`f10-share-busy-holder-and-takeover` |
 | A6 網路恢復、URL 與代號不變 | 傳輸中斷後恢復並執行第二筆命令：`guest_command_and_local_console_share_the_same_rx_and_survive_a_transport_cut`、`network_recovers_with_same_alias_and_console_url_proxy_resume`。隧道行程結束後要求重新分享、本機 console 仍可用、舊代號不會接到新分享：`losing_the_tunnel_process_asks_for_a_new_share_and_keeps_the_local_console` | 真 cloudflared 的斷線與重連：未執行 |
 | A7 用過、逾期、停止均失效 | 以 daemon 收到的請求數判定為零：`rejected_connections_are_never_dispatched_to_the_daemon`（未授權、用過、八小時到期、舊連線）、`an_invite_left_unused_for_five_minutes_is_never_dispatched`、`a_busy_stream_is_cut_off_before_the_daemon_is_told_to_stop`。期限邊界與並發領取：`invite_deadline_is_exclusive`、`self_probe_preserves_single_atomic_claim`、`stop_revokes_live_and_resuming_peers*` | com0com 上停止後舊碼與舊連線失效：只交叉編譯 |
 | A8 還原與補清 | 每個步驟被強制結束後再停止：`share_killed_at_any_step_leaves_no_process_and_is_cleaned_by_the_next_stop`、`stop_after_a_crash_ends_only_processes_proven_to_belong_to_the_share`、`stop_log_disposition_is_retryable_*`。停止後埠可重新獨占：`share_runs_from_start_to_the_released_port` | Job Object 與主 CLI 被結束：只交叉編譯。關窗、重開 VM、PATH 與使用者設定比對：**BLOCKED-OWNER**，`f10-share-restores-after-any-ending` |
@@ -123,27 +197,35 @@ PS> serialwrap share stop --discard-log
 | 隧道 | 本機替身 | 全部；不連公網、不啟動 cloudflared |
 | 板子 | PTY 上的假 shell | 全部 |
 
-原生 Windows 的 `cap_windows_com__` 才使用正式建置的 `serialwrap.exe` 與 `serialwrapd.exe`。其中的 supervisor 仍是測試建置，隧道是替身，supervisor 看到的 COM 登錄來自測試檔；因此即使通過，也不證明 supervisor 能從真實登錄選埠與認板；這兩支也沒有測 COM 被別的程式占用。
+原生 Windows 的 `cap_windows_com__` 有三支使用正式建置的 `serialwrapd.exe`（其中一支也使用 `serialwrap.exe`）；測占用後自動接手的那一支用 `share_e2e_daemon.exe`，開埠與占用是真的，COM 列舉與 USB 身分來自測試檔。四支的 supervisor 仍是測試建置，隧道是替身，supervisor 看到的 COM 登錄來自測試檔；因此即使通過，也不證明 supervisor 能從真實登錄選埠與認板。
 
 daemon 端的紀錄由 `share_e2e_daemon` 寫出：`opens.txt` 是每一次底層開埠嘗試，`rpc.txt` 是收到的每一筆請求。其他 COM 有兩層守衛（列舉過濾與開埠核對），只拿掉一層時測試仍會通過，兩層都拿掉才會轉紅。停止測試讓 daemon 在收到停止要求後多服務一秒，所以先停 daemon、後關閘道的錯誤會在 `rpc.txt` 看到。閘道關閉時，撤權、結束標記與切斷連線三者同時生效，端到端測試分不出少了哪一項；少了撤權由閘道的 `stop_revokes_live_and_resuming_peers_*` 單元測試抓到。`connect` 只在 WSL／Linux 執行，所以 Windows 原生測試的受邀端直接使用線上協定的 client。
 
-**原生執行方式（由編排者或擁有者執行）。** 以下檔案放在同一個 Windows 本機目錄（下例的 `$D`）：`cargo test -p sw-share --features test-fakes --test host_process --no-run --target x86_64-pc-windows-gnu` 產生的測試檔，以及 `cargo build -p sw-share --features test-fakes --bins --target x86_64-pc-windows-gnu` 產生的 `serialwrap-share.exe`、`share_host_fakes.exe`。`serialwrap.exe` 與 `serialwrapd.exe` 用正式建置。
+**原生執行方式（由編排者或擁有者執行）。** 以下檔案放在同一個 Windows 本機目錄（下例的 `$D`）：`cargo test -p sw-share --features test-fakes --test host_process --no-run --target x86_64-pc-windows-gnu` 產生的測試檔，以及 `cargo build -p sw-share --features test-fakes --bins --target x86_64-pc-windows-gnu` 產生的 `serialwrap-share.exe`、`share_host_fakes.exe`，再加上 `cargo build -p sw-daemon --features test-fakes --bin share_e2e_daemon --target x86_64-pc-windows-gnu` 產生的 `share_e2e_daemon.exe`。`serialwrap.exe` 與 `serialwrapd.exe` 用正式建置。
 
 ```powershell
 $D = 'C:\sw-share-test'
 $env:SW_TEST_SHARE_HOST_DIR = $D
 $env:SW_TEST_SERIALWRAP = "$D\serialwrap.exe"
 $env:SW_TEST_SERIALWRAPD = "$D\serialwrapd.exe"
+$env:SW_TEST_SHARE_E2E_DAEMON = "$D\share_e2e_daemon.exe"
 $env:SW_TEST_COM_PAIR = 'COM20:COM21'
 $env:SW_TEST_CONSOLE_PAIR = 'COM22:COM23'
 & "$D\host_process.exe" --ignored --test-threads=1 --nocapture cap_windows_com__
 ```
 
-COM20 是所選的 DUT 埠，COM21 由測試扮演板子，COM22／COM23 必須沒有人使用（測試以能重新開啟證明分享沒有持有它們）。
+不開 COM 的兩支另外建置：`cargo test -p sw-share --features test-fakes --test host_parts --no-run --target x86_64-pc-windows-gnu` 與 `cargo test -p sw-pal --features test-fakes --lib --no-run --target x86_64-pc-windows-gnu`，放在同一個目錄後執行：
+
+```powershell
+& "$D\host_parts.exe" --test-threads=1 --nocapture
+& "$D\sw_pal-<hash>.exe" --test-threads=1 --nocapture share_host::
+```
+
+COM20 是所選的 DUT 埠，COM21 由測試扮演板子（測占用者時，COM20 先由測試自己的子行程持有），COM22／COM23 必須沒有人使用（測試以能重新開啟證明分享沒有持有它們）。
 
 ## WSL／Linux 連線端（W4）
 
-同 bundle 的 `serialwrap-share-client` 必須與 `serialwrap` 放在同一目錄（發行 bundle 已在 `versions/<版本>/bin/`）。以 `serialwrap connect 'sw1:…'` 領取；避免 shell history 與 argv 留碼時，執行 `serialwrap connect --code-stdin`，輸入一行碼（TTY 關閉回顯）。成功 JSON 含 `code`（`share-` 臨時代號）及 `com`。
+同 bundle 的 `serialwrap-share-client` 必須與 `serialwrap` 放在同一目錄（發行 bundle 已在 `versions/<版本>/bin/`）。以 `serialwrap connect 'sw1:…'` 領取；這一行會讓連線碼出現在行程參數與 shell history。主機有其他使用者時，改執行 `serialwrap connect --code-stdin`，再輸入一行碼（TTY 關閉回顯）。成功 JSON 含 `code`（`share-` 臨時代號）及 `com`。
 
 ```bash
 serialwrap --bench share-<代號> session list
@@ -155,7 +237,7 @@ serialwrap connect share-<代號> --close
 
 `benches` 的臨時列有 `temporary:true`、`alive` 與 `state`。`connected` 表示最近一次認證／健康查詢成功；`unreachable` 是傳輸失敗，`revoked` 是經認證收到續連拒絕，`daemon_down` 須由閘道提供子 daemon 退出證據，`ended` 須有已認證結束通知，由閘道在正式停止時送出。單獨撤權、停止當下尚未完成認證或續連，或通知未送達時，只會看到 `revoked` 或 `unreachable`；失聯不能當成已停止。`authorization_expired` 是本機代理已達八小時上限。
 
-重複 connect 同一分享回同代號；續連秘密只留在原 helper 記憶體，程序崩潰後不能恢復該秘密。短暫斷線只重建傳輸及認證，1、2、4 秒倍增至 30 秒並加抖動；可能已送達的 submit 回 `SHARE_OUTCOME_UNKNOWN`，請勿自動重送。代號失效時不會連到本機 daemon。`--close` 拆除本機代理及仍屬於它的 endpoint 記憶；分享端授權仍由 owner 停止。崩潰補清須取得本次 lifetime lease，不能靠 PID 猜測。
+重複 connect 同一分享回同代號；續連秘密只留在原 helper 記憶體，程序崩潰後不能恢復該秘密。短暫斷線只重建傳輸及認證，1、2、4 秒倍增至 30 秒並加抖動；可能已送達的 submit 回 `SHARE_OUTCOME_UNKNOWN`，請勿自動重送。代號失效時不會連到本機 daemon。`--close` 拆除本機代理及仍屬於它的 endpoint 記憶；先確認記憶已清除，才刪除代號的目錄，做不到時回 `SHARE_CLEANUP_PENDING`，排除原因後再執行一次即可；目錄內的記錄讀不到或寫的是別的代號時，不停止也不刪除任何東西，同樣回 `SHARE_CLEANUP_PENDING` 並指出是哪個檔案；分享端授權仍由 owner 停止。崩潰補清須取得本次 lifetime lease，不能靠 PID 猜測。
 
 固定 bench 仍使用原本的 SSH 流程與輸出。Python 0.4.x 與 `contracts/cli_help/` golden 不新增這些 Rust 擴充。
 
@@ -181,10 +263,10 @@ serialwrap connect share-<代號> --close
 **Windows 分享端。** `--profile` 指定 bundle 內的具名 template；`--baud` 優先於 template。未給 COM 時用登錄列舉候選，選定前不啟動 daemon 或探測 UART。非互動環境缺 COM 時，回傳候選清單並退出。未給 profile 時，使用明確綁定該 COM 的 passthrough target，預設 115200，本版分享閘道只開放觀看狀態與本機 console。即使底層 passthrough 經靜默後變成 READY，也不因此開放遠端命令。既有 baud 預設與 passthrough 的靜默判定可分別核對 `crates/sw-proto/src/config_types.rs:29`、`crates/sw-core/src/session_core.rs:8466`。
 
 ```console
-PS> serialwrap share COM5 --profile shell --baud 115200
+PS> serialwrap share COM5 --profile prpl-template --baud 115200
 只分享實體 COM5。分享期間，受邀者可用板上登入身分執行命令。
-COM5 尚無法獨占，持有者未知。請在直接連 COM5 的終端中斷連線；正在等候……
-已取得 COM5，profile=shell，狀態=READY。
+COM5 尚無法獨占，持有者是 ttermpro.exe（pid 4242）。請在該程式中斷與 COM5 的連線；正在等候……
+已取得 COM5，profile=prpl-template，狀態=READY。
 已從公開入口驗證分享閘道及 COM5。
 
 本機 Tera Term：telnet://127.0.0.1:47005
@@ -349,7 +431,7 @@ $ serialwrap --bench share-7k2m9h cmd status --cmd-id <上一步的命令ID>
 2. **如何解釋「分享已結束」？** 建議 UI 顯示實際證據：經內層 TLS 收到 `ended` 才是 `SHARE_ENDED`；閘道活著且觀察到子 daemon 退出是 `SHARE_DAEMON_DOWN`；DNS、502、逾時或整台 Windows 斷電只足以判定 `SHARE_TUNNEL_UNREACHABLE`。已知的本地授權最晚期限到達可另顯示「授權已到期」。這可避免網路波動時錯誤刪除仍在使用的代號。
 3. **標準權限能否可靠指出持有者？** 建議第一天用真 Win11＋Tera Term 做限時驗證。以實體 COM 對應的裝置身分與 OS 可取得的 holder 證據相符才顯示程序名；單憑 `ttermpro.exe` 正在執行不能推定它開的是 COM5。既有 Rust backend 在 access denied 明確給空 PID、`Unsupported`。`crates/sw-pal/src/serial/windows.rs:143`。若拿不到可靠對應，0.5.3 保留自動等候，請 owner 明確接受 A5 部分延期。
 4. **第一行如何兼顧短與可信？** 建議 release 頁產生可複製的 PowerShell 一行，包含**固定版本 bootstrap URL 與實際 64 位 SHA-256**；先下載腳本文字為原始 bytes、核對固定摘要，再執行。腳本內釘住 Windows zip 與 cloudflared 的摘要。避免 `irm … | iex` 或從同一可變 URL 即時取腳本及「期望摘要」。0.5.3 資產尚無本次驗證過的摘要，故此稿不提供一條貌似可執行的假下載命令。現有 Windows zip 的命名與 Rust launcher 位置見 `scripts/rust/release_assets.py:298`、`scripts/rust/mkbundle_windows.py:287`、`:299`。建議接受「短到可貼一行」，不要求能手抄完整雜湊。
-5. **崩潰後如何還原？** 建議每個 Windows 使用者同時一場分享：固定的私有 `%TEMP%\serialwrap-share-<SID>\` 容納 lock、隨機世代子目錄、bundle 與不含秘密的 journal。先寫 journal 再建資源；以 kill-on-close Job Object 持有 daemon、provider 與 helper，子程序先暫停建立、加入 job 再執行。常態 stop 經當前使用者 ACL 的控制 pipe；離線補清比對 owner、世代、程序建立時間及映像路徑，禁止跟隨 reparse point。免安裝 bundle 的 EXE 在 Windows 執行中可能不能刪；由啟動它的外層 PowerShell 等 EXE 離開再刪根，遇鎖保留 journal。匯出檔驗證成功才刪來源，`cleanup_pending` 不算還原成功。
+5. **崩潰後如何還原？** 建議每個 Windows 使用者同時一場分享：固定的私有 `<使用者設定檔目錄>\AppData\Local\serialwrap-share-<SID>\` 容納 lock、隨機世代子目錄、bundle 與不含秘密的 journal。先寫 journal 再建資源；以 kill-on-close Job Object 持有 daemon、provider 與 helper，子程序先暫停建立、加入 job 再執行。常態 stop 經當前使用者 ACL 的控制 pipe；離線補清比對 owner、世代、程序建立時間及映像路徑，禁止跟隨 reparse point。免安裝 bundle 的 EXE 在 Windows 執行中可能不能刪；由啟動它的外層 PowerShell 等 EXE 離開再刪根，遇鎖保留 journal。匯出檔驗證成功才刪來源，`cleanup_pending` 不算還原成功。
 6. **如何防止開到既有 daemon？** 分享 supervisor 直接啟動已驗證 bundle 的 `serialwrapd.exe`，使用私有設定，讓 daemon 自行 bind loopback port 0，透過繼承的私有 pipe 回報已綁的 endpoint 和世代；supervisor 監看該子程序 handle，退出即停止對該 endpoint 派送。不要探測空 port、關閉後再交給子程序搶綁，也不要呼叫一般 setup／service start。既有 Windows daemon 的預設 `48700` 與本案可能同機，依據 `README.md:408`。
 7. **一週內是否加入遠端 console 或檔案？** 建議延期。題目的主要工作是 WSL `cmd submit` 與 Windows 本機 Tera Term 同步觀察；遠端 raw console 會另開一條可輸入密碼、需仲裁且不能重播按鍵的通道，擴大驗收面。
 
@@ -397,9 +479,26 @@ $ serialwrap --bench share-7k2m9h cmd status --cmd-id <上一步的命令ID>
 | 核對過 A，開埠途中變 B | 關閉 handle 並撤銷 | `replacement_while_opening_returns_no_handle` |
 | 兩邊都沒看過就先開埠 → 之後出現 B | 撤銷 | `replacement_after_an_open_without_any_sighting_is_never_opened` |
 
-隔離 daemon 只認得它自己先看到的板；使用者選定的是哪一塊，由 supervisor 在啟動 daemon 之前與接上 COM 之後各核對一次（`board_swapped_after_selection_is_never_opened_or_published`、`board_swapped_before_the_daemon_is_ready_is_never_published`）。
+**選定之後、開埠之前。** 使用者選定的是哪一塊，就是列出或核對這個 COM 的那一次檢查所看到的那一塊：清單的每一列都帶著當時的身分，選定時整列沿用，不另外讀取。看著清單考慮時換板，之後的核對就不會通過。之後每次啟動 daemon 都把剛核准的 USB instance 寫進私有根的 `chosen-device`（認不出身分的埠寫空內容）。daemon 建立守衛時就以它為身分，不再由自己第一次看到的板決定；當下不在場或不相同就回 `SHARE_DEVICE_EXCLUDED` 並結束，此時還沒有任何開埠嘗試。supervisor 另外在啟動 daemon 之前與接上 COM 之後各核對一次。
 
-仍無法區分的只有一種：同一個 USB 孔換上同型號、沒有序號的板子，且沒有任何一次列舉看到空檔。Windows 給兩塊板的 PnP instance 相同，沒有其他證據可用。
+| 選定時 → 守衛建立時 | 結果 | 測試 |
+|---|---|---|
+| 列出或核對的前一刻才插上 A，之後一直是 A | 分享 | `a_board_plugged_in_just_before_the_port_is_checked_is_shared`、`a_board_that_appears_with_the_list_can_be_chosen_from_it` |
+| 清單列出 A，選定之前換成 B 或拔除 | 拒絕，零開埠 | `a_board_swapped_while_choosing_from_the_list_is_never_shared` |
+| A → A | 分享；daemon 重建後仍是 A 也照常接上 | `only_the_chosen_board_may_start_the_share`、`the_chosen_board_is_shared_and_rebuilt_normally` |
+| A → 沒有這個 COM（之後插上 B 也一樣） | 拒絕，零開埠 | 同上第一支、`a_board_swapped_between_the_choice_and_the_daemon_start_is_never_opened` |
+| A → B，或 A → 認不出身分 | 拒絕，零開埠 | 同上 |
+| 認不出身分 → 認不出身分（com0com） | 分享，只開一次 | `only_the_chosen_board_may_start_the_share` |
+| 認不出身分 → 沒有這個 COM，或變成 B | 拒絕，零開埠 | 同上、`a_board_swapped_between_the_choice_and_the_daemon_start_is_never_opened` |
+| 守衛建立時相同，之後才換 | 撤銷，零開埠 | `a_board_that_replaces_the_chosen_one_later_is_never_opened` |
+| 同一塊有序號的板以新的 PnP 節點回來 | supervisor 依序號重新核准，並寫入新的節點 | `the_daemon_is_told_exactly_which_board_was_approved` |
+| 同一顆多通道 FTDI：這個 COM 名稱改配給另一個通道，或其中一次認不出通道 | 不沿用授權，要求重新分享；序號與型號相同不算證明 | `same_board_requires_the_same_ftdi_channel`（`crates/sw-share/tests/host_parts.rs`） |
+| `chosen-device` 寫不進去，或 daemon 讀不到內容 | 不啟動／拒絕；不得當成沒有限制 | 同上、`an_unreadable_choice_is_refused_instead_of_ignored` |
+
+**仍無法區分。** 以下兩種都要求換板的空檔沒有被任何一次列舉看到；看到空檔就會撤銷或拒絕。
+
+- 同一個 USB 孔換上同型號、沒有序號的板子：Windows 給兩塊板的 PnP instance 相同，沒有其他證據可用。
+- 換板前後都讀不出 USB 身分的埠：com0com 這類虛擬埠，或登錄一直沒有 USB 資料的裝置。程式只知道「認不出身分」，兩塊看起來一樣。這種埠只開一次，之後不重開也不接回，所以只剩選定到第一次開埠之間的空檔。
 
 ## W3 helper 介面與驗證界線
 
@@ -411,7 +510,18 @@ helper 綁定自己的 loopback port 0，透過私有 stdout pipe 回報 `endpoi
 
 wire 定義在 `contracts/share_wire.schema.json`；request／reply 使用 TLS 內四位元組 big-endian 長度加 UTF-8 JSON，分別上限 8192／65536 bytes。外層與 params 僅接受具名物件；型別解碼拒絕重複鍵、未知欄位、大小寫變體與非白名單方法。submit 僅接受所選 COM、單行命令（UTF-8 最多 4096 bytes）、精確的預設 `agent` 或合法 `agent:` source、`mode=line`、priority 10、timeout 1～60 秒；沒有 profile 或非 READY 不派送 submit。正常 CLI 的預設 line payload 可直接映射；completion regex、背景執行與其他擴充欄位不在 W3 白名單。閘道以已綁定 session id 重建新 daemon request；外部不能指定另一個 session 或 cmd_id。
 
-`session.list` 對外以所選 COM 作為 session_id，只回狀態、平台與 capabilities。`command.get` 只接受同代成功 submit 的 ticket；回傳正常 CLI 使用的狀態、錯誤與文字純量欄位，移除本機路徑和任意巢狀資料。output／stdout／stderr 各最多 16000 UTF-8 bytes，另依最終 JSON 編碼大小分配文字預算，在字元邊界縮短並以 `truncated:true` 明示。私有 daemon 回覆另設 1 MiB 上限，容許超過公開 frame 的輸出先投影；超過私有上限則關閉該連線，回 `ok:false`、`SHARE_FORBIDDEN` 與 `truncated:true`，不捏造成功或命令結果。最多保留 4096 個 ticket，滿額後拒絕新 submit。submit 送達後若無法取得 ticket，回 `SHARE_OUTCOME_UNKNOWN`，不重送。已收到 `SESSION_RECOVERING`、`SESSION_NOT_READY`、`FLASHING_BUSY`、`PROFILE_NOT_COMMAND_CAPABLE` 等可證明未入列的拒絕時回 `SHARE_FORBIDDEN`。W3 尚無 daemon 程序退出證據，目標缺席、回覆格式錯誤或傳輸失敗均回 `SHARE_FORBIDDEN`，不發出 `SHARE_DAEMON_DOWN`。錯誤細節不透出 daemon 回覆；未認證者統一收到 `SHARE_INVITE_INVALID`。
+`session.list` 對外以所選 COM 作為 session_id，只回狀態、平台與 capabilities。`command.get` 只接受同代成功 submit 的 ticket；回傳正常 CLI 使用的狀態、錯誤與文字純量欄位，移除本機路徑和任意巢狀資料。output／stdout／stderr 各最多 16000 UTF-8 bytes，另依最終 JSON 編碼大小分配文字預算，在字元邊界縮短並以 `truncated:true` 明示。私有 daemon 回覆另設 1 MiB 上限，容許超過公開 frame 的輸出先投影；超過私有上限則關閉該連線，回 `ok:false`、`SHARE_FORBIDDEN` 與 `truncated:true`，不捏造成功或命令結果。最多保留 4096 個 ticket，滿額後拒絕新 submit。submit 送達後若無法取得 ticket，回 `SHARE_OUTCOME_UNKNOWN`，不重送。已收到 `SESSION_RECOVERING`、`SESSION_NOT_READY`、`FLASHING_BUSY`、`PROFILE_NOT_COMMAND_CAPABLE` 等可證明未入列的拒絕時回 `SHARE_FORBIDDEN`。W3 的私有 pipe 模式沒有 daemon 程序退出證據，不發出 `SHARE_DAEMON_DOWN`。錯誤細節不透出 daemon 回覆；未認證者統一收到 `SHARE_INVITE_INVALID`。
+
+**daemon 沒有回應時的答覆。** 只有授權仍有效的請求才看得出 daemon 狀態；其他人的答覆與 daemon 正常時完全相同，而且不會去問 daemon。測試為 `an_authorized_guest_is_told_to_retry_while_the_daemon_is_silent` 與 `nobody_else_can_tell_whether_the_daemon_answers`；經過 CLI 與代理的是 `a_silent_daemon_is_retryable_through_the_proxy_and_the_command_is_not_sent`。
+
+| 請求 | daemon 的狀況 | 答覆 |
+|---|---|---|
+| 已授權的查詢，或 submit 送出前的 READY 查詢 | 連不上或沒有回覆 | `SESSION_RECOVERING`（可重試；submit 沒有送出） |
+| 同上 | 已由 supervisor 確認退出 | `SHARE_DAEMON_DOWN` |
+| 同上 | 有回覆，但目標不在、尚未 READY、格式錯誤或過長 | `SHARE_FORBIDDEN` |
+| 已授權的 submit | 送出後才失聯 | `SHARE_OUTCOME_UNKNOWN` |
+| 只能觀看的分享送 submit，或查詢別人的 ticket | 任何狀況 | `SHARE_FORBIDDEN`，不問 daemon |
+| 未授權、已撤銷、被取代、逾期，或查詢途中跨過八小時 | 任何狀況 | `SHARE_INVITE_INVALID` |
 
 控制 pipe 的 `{"op":"revoke"}`、EOF、解碼或傳輸錯誤都會先撤權並關閉通道；revoke 成功回覆只表示 helper 已撤權，不代表 W2 daemon 已退出。撤權與每次派送共用同一鎖；READY 查詢回覆後、submit 派送前重驗八小時期限。成功認證後以短讀取逾時檢查停止，保留分批抵達的 frame，不以閒置時間撤銷認證；舊通道仍由撤權、resume 或期限到達時中止；已派送的板端副作用不能撤回。helper 不寫日誌、WAL、狀態檔或子程序 argv；秘密只在記憶體、主動交付碼與私有控制 pipe 出現；閘道同時攔截原始秘密與本代實際交付的完整 `sw1:` 碼，避免誤貼進命令後寫入 WAL。本機假 provider 同時終止外層 WSS 與 WebSocket，檢查 HTTP upgrade URI、headers 與解除 masking 後的 binary payload 均不含秘密；另以故意攜帶 sentinel 的握手驗證觀測範圍。假 daemon 的 marker 同時出現在 command.get 與本機假 console RX，僅證明 W3 轉送邊界；真實 daemon／Telnet 留待 W5。內層 TLS 由本機假 provider 轉送的測試驗證，不啟動 cloudflared、不連公網。
 

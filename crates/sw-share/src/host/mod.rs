@@ -32,7 +32,7 @@ impl Failure {
     }
 }
 pub const DAEMON_DOWN: &str = "SHARE_DAEMON_DOWN";
-pub const EXCLUDED: &str = "SHARE_DEVICE_EXCLUDED";
+pub use sw_pal::share_device::EXCLUDED;
 pub const PROVIDER_UNAVAILABLE: &str = "SHARE_PROVIDER_UNAVAILABLE";
 pub const INTEGRITY_FAILED: &str = "SHARE_INTEGRITY_FAILED";
 pub const PROBE_FAILED: &str = "SHARE_PROBE_FAILED";
@@ -47,11 +47,14 @@ pub enum DaemonState {
     Exited,
 }
 pub trait DaemonChild: Send + Sync {
+    fn pid(&self) -> u32;
     fn state(&self) -> DaemonState;
     /// 只連這個子程序自己回報的 endpoint，不接受其他位址。
     fn connect(&self) -> Result<Box<dyn Daemon>, DaemonError>;
     /// 自上次詢問後，daemon 是否又回報 COM 被占用。
     fn busy(&self) -> bool;
+    /// daemon 的輸出是否已全部讀完；讀取的執行緒可能比行程結束晚一步，之前的 `busy` 與 `reason` 還不是最後答案。
+    fn settled(&self) -> bool;
     /// 退出原因；沒有可辨識的原因時由狀態機給一般說明。
     fn reason(&self) -> Option<Failure>;
     /// 有序停止，逾時才強制終止；`true` 表示已確認退出。
@@ -64,13 +67,28 @@ pub enum Device {
     Missing,
     /// 不同裝置，或沒有可證明身分的序號；一律不沿用原有授權。
     Unproven,
+    /// 裝置的身分讀不到，無從判斷；同樣不沿用授權，但這不是換了裝置。
+    Unreadable,
+    /// 序列埠清單讀不到，不知道裝置在不在。
+    Unlisted,
 }
 pub trait Daemons {
     fn start(&mut self) -> Result<Arc<dyn DaemonChild>, Failure>;
     /// 首次啟動時，目前的裝置是否仍是使用者選定的那一個。與重建不同，這裡不要求有序號：
-    /// 選定時就認不出身分的埠，仍認不出才算相同。
-    fn chosen(&mut self) -> bool;
+    /// 選定時就認不出身分的埠，仍認不出才算相同。只回 `Same`、`Unproven` 或 `Unreadable`。
+    fn chosen(&mut self) -> Device;
     fn device(&mut self) -> Device;
+}
+/// 正在使用所選 COM 的程式；只有作業系統能證明它持有這個裝置時才會有。
+pub use sw_pal::share_host::PortHolder as Holder;
+/// 查詢誰占用了所選 COM。查詢可能永遠沒有答案，因此在別處進行，這裡的每個動作都立即返回。
+pub trait Holders {
+    /// `daemon` 是本次的隔離 daemon，它與 supervisor 自己都不算占用者。
+    fn start(&mut self, daemon: u32);
+    /// `None` 表示還沒有答案；空清單表示無法證明是誰。
+    fn poll(&mut self) -> Option<Vec<Holder>>;
+    /// 放棄查詢；沒有進行中的查詢時不做任何事。
+    fn stop(&mut self);
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProviderState {
@@ -151,6 +169,8 @@ impl Stop {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub phase: &'static str,
+    /// 還在等使用者選擇時沒有。
+    pub com: Option<String>,
     pub remote: bool,
     pub console_url: Option<String>,
     pub expires_at: Option<u64>,
@@ -174,6 +194,7 @@ pub struct Plan {
 }
 pub struct Parts {
     pub daemons: Box<dyn Daemons>,
+    pub holders: Box<dyn Holders>,
     pub providers: Box<dyn Providers>,
     pub public: Box<dyn Public>,
     pub timer: Arc<dyn Timer>,

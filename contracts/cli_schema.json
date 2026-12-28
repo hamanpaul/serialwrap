@@ -3460,7 +3460,7 @@
     "binary": "serialwrap-share",
     "argv": [],
     "control": "supervisor 私有 stdin/stdout NDJSON；EOF／錯誤先撤銷並關閉通道；不讀全域設定、不寫 state/WAL/log；完整主動交付碼不得進入 daemon request",
-    "failure_evidence": "未認證者一律 SHARE_INVITE_INVALID；W3 不宣告 daemon 退出；可證明未入列的拒絕回 SHARE_FORBIDDEN，結果不明才回 SHARE_OUTCOME_UNKNOWN",
+    "failure_evidence": "未認證者一律 SHARE_INVITE_INVALID；W3 不宣告 daemon 退出；已授權的請求遇到 daemon 沒有回應時回 SESSION_RECOVERING（可重試，submit 尚未送出）；可證明未入列的拒絕回 SHARE_FORBIDDEN，結果不明才回 SHARE_OUTCOME_UNKNOWN",
     "setup": {
       "required": [
         "endpoint",
@@ -3505,7 +3505,8 @@
       "SHARE_FORBIDDEN",
       "SHARE_DAEMON_DOWN",
       "SHARE_OUTCOME_UNKNOWN",
-      "SHARE_ENDED"
+      "SHARE_ENDED",
+      "SESSION_RECOVERING"
     ]
   },
   "x-rust-share-host": {
@@ -3516,6 +3517,16 @@
       "share status"
     ],
     "dispatch": "主 CLI 只看第一個參數是否為 share；Windows 上把含 share 的完整參數原樣轉交同目錄的 serialwrap-share.exe（安裝根 bin 沒有時，用同一安裝根同版本的 versions/<版本>/bin）並回傳其結束碼，不解析內容。其他平台或缺檔回 SHARE_UNSUPPORTED。serialwrap-share 無參數時仍是 x-rust-share-helper。",
+    "holder_lookup": {
+      "argv": [
+        "port-holders"
+      ],
+      "visibility": "supervisor 重新執行自己的執行檔時使用的私有參數，不是使用者命令",
+      "stdin": "一行 {\"com\":\"COM<n>\",\"ours\":[本次分享自己的 pid]}",
+      "stdout": "一行 [{\"pid\":<n>,\"name\":\"<執行檔名稱>\"}]；證明不了、無法查詢或要求不合法時為 []",
+      "proof": "以目前使用者的權限讀取 handle 資訊，只有持有的物件名稱與該 COM 的裝置物件完全相同，而且使用者 SID 與登入方式（是否為 Windows 服務）和執行分享的相同才列出；系統服務一律不列出，即使執行分享的也是同一個帳戶的服務；不提權、不注入、不終止對方",
+      "limits": "五秒內沒有回答就結束查詢行程並顯示持有者未知"
+    },
     "order": [
       "verify provider digest",
       "isolated daemon READY or ATTACHED",
@@ -3540,6 +3551,8 @@
         "capabilities",
         "console_url",
         "connect_command",
+        "connect_stdin_command",
+        "connection_code",
         "expires_at",
         "stop_command"
       ],
@@ -3547,7 +3560,9 @@
         "command": "true 只在明確給 --profile 且狀態為 READY"
       },
       "console_url": "telnet://127.0.0.1:<port>；同一場分享內不變",
-      "connect_command": "含一次性連線碼，只寫 stdout；不得進入 argv、環境變數、日誌、state、status 或錯誤訊息",
+      "connect_command": "可直接貼上的一行，含一次性連線碼；貼上執行後，連線碼在受邀端主機的行程參數與 shell history 看得到",
+      "connect_stdin_command": "不含連線碼的替代用法；執行後再輸入 connection_code，多人共用的主機應使用它",
+      "connection_code": "一次性連線碼，與 connect_command 內的相同；兩者只寫 stdout，分享端不把它放進子行程參數、環境變數、日誌、state、status 或錯誤訊息",
       "expires_at": "UTC 秒，只供顯示；授權以單調時鐘計五分鐘"
     },
     "status": {
@@ -3569,6 +3584,7 @@
         "com"
       ],
       "phase": [
+        "choosing",
         "starting",
         "waiting",
         "connecting",
@@ -3577,7 +3593,8 @@
         "daemon_down",
         "stopping"
       ],
-      "unanswered": "分享仍持有鎖但沒有回答時只回 ok、active、com、phase=starting"
+      "choosing": "還在等使用者從清單選擇 COM；com 為 null，stop 會立即取消它",
+      "unanswered": "有人持有鎖但沒有分享回答時：能證明那一場已經結束（隔離 daemon 啟動過、控制通道沒有人）就回 log_pending=true 與 com，stderr 說明另一個命令正在處置；證明不了就回 SHARE_CLEANUP_PENDING，說明有另一個命令正在處理"
     },
     "stop": {
       "required": [
@@ -3587,7 +3604,8 @@
         "com",
         "log",
         "skipped_records"
-      ]
+      ],
+      "target": "只處置命令開始時就讀到記錄的那一場。還讀不到記錄（正在啟動或剛換場），或等待期間換成另一場而且仍有人持有鎖時，不停止也不處置，回 SHARE_CLEANUP_PENDING"
     },
     "exit_codes": {
       "0": "公布後停止或到期；stop／status 成功",
@@ -3596,7 +3614,8 @@
       "130": "公布前取消"
     },
     "streams": "stdout 只有一份成功或失敗內容；進度與公布後的錯誤走 stderr",
-    "state": "%TEMP%\\serialwrap-share-<使用者 SID>，限目前使用者；journal 只含世代、COM 與匯出位置，不含秘密",
+    "state": "<系統記錄的使用者設定檔目錄>\\AppData\\Local\\serialwrap-share-<使用者 SID>，限目前使用者；不使用環境變數，每個視窗都相同。journal 只含世代、COM 與匯出位置，不含秘密",
+    "no_share": "只有確定沒有分享時，stop 與 status 才回沒有；無法確認時回 SHARE_CLEANUP_PENDING",
     "errors": [
       "SHARE_CLEANUP_PENDING",
       "SHARE_DAEMON_DOWN",
@@ -3630,13 +3649,14 @@
       "authorization_expired"
     ],
     "reconnect": "只重建傳輸／resume；1、2、4…30 秒加 0..250ms 抖動；submit 永不自動重送。",
-    "rollback": "記憶失敗停止本次代理並移除本次 socket；close 只清除仍指向本次 endpoint 的記憶，lease 證明已退出才補清。",
+    "rollback": "記憶失敗停止本次代理並移除本次 socket；close 只清除仍指向本次 endpoint 的記憶，lease 證明已退出才補清。先確認記憶已清除，才刪除代號的目錄；做不到時保留目錄並回 SHARE_CLEANUP_PENDING，同一個 close 可以重試。目錄內的記錄讀不到，或代號、endpoint 不是這一個時，不要求停止也不刪除任何東西，同樣回 SHARE_CLEANUP_PENDING；只有確定沒有記錄才當成清到一半的代號繼續清完。",
     "errors": [
       "SHARE_INVITE_INVALID",
       "SHARE_TUNNEL_UNREACHABLE",
       "SHARE_OUTCOME_UNKNOWN",
       "SHARE_DAEMON_DOWN",
-      "SHARE_ENDED"
+      "SHARE_ENDED",
+      "SHARE_CLEANUP_PENDING"
     ],
     "stop_evidence": "正式停止先撤權，再在已認證的內層 TLS 傳送 SHARE_ENDED，最多等待 300 ms 後關閉通道；網路中斷或行程被殺不推論 ended。"
   }
