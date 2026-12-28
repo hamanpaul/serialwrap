@@ -41,11 +41,32 @@ pub fn stable_sort_by<T>(values: &mut [T], mut compare: impl FnMut(&T, &T) -> Or
     }
 }
 
-// 擦除比較閉包型別：所有呼叫端共用 usize 排序。以原索引打破同鍵平手，
-// 即使底層使用不穩定排序，結果仍與穩定排序相同；不使用平方時間插入排序。
+// 擦除比較閉包型別，所有呼叫端共用一份由下而上的合併排序：同鍵取左段，本身即穩定；比較 O(n log n)，
+// 已有序的輸入只比較 n-1 次。標準庫的排序即使元素同為 usize 也要約 4 KB，這裡約 1 KB。
 #[inline(never)]
 fn sorted_indices(len: usize, compare: &mut dyn FnMut(usize, usize) -> Ordering) -> Vec<usize> {
-    let mut order: Vec<_> = (0..len).collect();
-    order.sort_unstable_by(|&a, &b| compare(a, b).then_with(|| a.cmp(&b)));
-    order
+    let mut from: Vec<usize> = (0..len).collect();
+    if (1..len).all(|i| compare(i - 1, i) != Ordering::Greater) {
+        return from;
+    }
+    let mut to = from.clone();
+    let mut width = 1;
+    while width < len {
+        for start in (0..len).step_by(width * 2) {
+            let (mid, end) = ((start + width).min(len), (start + width * 2).min(len));
+            // 兩段首尾已有序時只複製，近乎有序的輸入不逐一比較。
+            let ordered = mid == end || compare(from[mid - 1], from[mid]) != Ordering::Greater;
+            let (mut left, mut right) = (start, mid);
+            for slot in &mut to[start..end] {
+                let take_left = left < mid
+                    && (ordered || right == end || compare(from[left], from[right]) != Ordering::Greater);
+                let next = if take_left { &mut left } else { &mut right };
+                *slot = from[*next];
+                *next += 1;
+            }
+        }
+        std::mem::swap(&mut from, &mut to);
+        width *= 2;
+    }
+    from
 }

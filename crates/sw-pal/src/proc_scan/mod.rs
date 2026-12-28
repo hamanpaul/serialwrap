@@ -173,7 +173,7 @@ impl UninspectableSet {
         if procs.is_empty() {
             return None;
         }
-        procs.sort_by_key(|item| item.pid);
+        sort_uninspectable(&mut procs);
         Some(Self(procs))
     }
 
@@ -383,12 +383,21 @@ pub fn dedup_launcher_children(procs: &[WinProcInfo]) -> Vec<DaemonProc> {
             if removed[index] {
                 return None;
             }
-            daemon.tree.sort_by_key(|identity| identity.pid);
+            crate::ordered::stable_sort_by_key(&mut daemon.tree, |identity| identity.pid);
             Some(daemon)
         })
         .collect::<Vec<_>>();
-    result.sort_by_key(|daemon| daemon.pid);
+    sort_daemons(&mut result);
     result
+}
+
+// 兩處掃描共用同一份排序實例。
+fn sort_daemons(daemons: &mut [DaemonProc]) {
+    crate::ordered::stable_sort_by_key(daemons, |daemon| daemon.pid);
+}
+
+fn sort_uninspectable(procs: &mut [UninspectableProc]) {
+    crate::ordered::stable_sort_by_key(procs, |item| item.pid);
 }
 
 fn launcher_root(index: usize, parents: &[Option<usize>]) -> Option<usize> {

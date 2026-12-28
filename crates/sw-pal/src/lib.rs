@@ -21,6 +21,7 @@ pub mod diag;
 pub mod fakes;
 pub mod fs_ops;
 pub mod lock;
+pub mod ordered;
 pub mod osstr;
 pub mod path_norm;
 pub mod proc_scan;

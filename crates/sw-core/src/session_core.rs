@@ -7086,7 +7086,7 @@ impl SessionCore {
             .into_iter()
             .collect();
         tokens.extend(self.pending_custody_tokens());
-        tokens.sort_unstable();
+        sw_proto::sort::stable_sort(&mut tokens);
         tokens.dedup();
         if tokens.is_empty() {
             return Vec::new();

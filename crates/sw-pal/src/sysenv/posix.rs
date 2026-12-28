@@ -57,7 +57,7 @@ impl SysEnv for NativeSysEnv {
                 )
             })
             .collect();
-        vars.sort_by(|left, right| left.0.cmp(&right.0));
+        crate::ordered::stable_sort_by(&mut vars, |left, right| left.0.cmp(&right.0));
         vars
     }
 

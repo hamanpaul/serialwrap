@@ -189,6 +189,23 @@ fn posix_scan_reads_fake_proc_root_sorted_by_pid() {
     );
 }
 
+/// 無法檢查的行程依 pid 回報；同 pid 的兩筆保持發現順序。
+#[test]
+fn uninspectable_set_is_sorted_by_pid_and_keeps_order_of_equal_pids() {
+    let row = |pid: u32, comm: &str| UninspectableProc {
+        pid,
+        start_ticks: None,
+        comm: Some(comm.to_string()),
+        reason: UninspectableReason::FdDirDenied,
+        uid_match: UidMatch::Unknown,
+        uids: None,
+    };
+    let set = UninspectableSet::new(vec![row(30, "a"), row(4, "b"), row(30, "c"), row(4, "d"), row(9, "e")]).unwrap();
+    let got: Vec<(u32, &str)> =
+        set.procs().iter().map(|p| (p.pid, p.comm.as_deref().unwrap())).collect();
+    assert_eq!(got, [(4, "b"), (4, "d"), (9, "e"), (30, "a"), (30, "c")]);
+}
+
 #[test]
 fn is_serialwrapd_rule1_basename() {
     assert!(is_serialwrapd_argv(
