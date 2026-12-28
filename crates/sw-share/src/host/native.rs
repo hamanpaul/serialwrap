@@ -1331,8 +1331,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = Home::open(&temp.path().join("work")).unwrap();
         let brief = lock(&home, Duration::ZERO).unwrap();
+        let (begin, begun) = mpsc::channel();
         thread::scope(|scope| {
-            let stop = scope.spawn(|| target(&home).map(|seen| seen.is_none()));
+            let stop = scope.spawn(|| {
+                begin.send(()).unwrap();
+                target(&home).map(|seen| seen.is_none())
+            });
+            // 開始之後仍持有一段時間，停止命令一定先遇到有人持有鎖；遠短於它願意等的期限。
+            begun.recv().unwrap();
+            thread::sleep(Duration::from_millis(500));
             drop(brief);
             assert_eq!(stop.join().unwrap(), Ok(true));
         });
