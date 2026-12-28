@@ -20,6 +20,7 @@ import base64
 import binascii
 import hashlib
 import json
+import math
 import re
 import zlib
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -35,6 +36,7 @@ from tools.stage3 import functest_evidence as _functest_evidence
 from tools.stage3.ab_verdict import CaseChanges, FieldScope
 from tools.stage3.jsonio import sha256_file
 from tools.stage3.reason_codes import HarnessError
+from tools.stage3.session_snapshot import valid_date_time, valid_session_snapshot
 
 
 DIFF_SCHEMA = "stage3-ab-diff.v1"
@@ -125,7 +127,57 @@ _ALLOWED_RULE_KEYS = frozenset({
     "argv_value_options",
     "value_transforms",
     "identity_values",
+    "expected_differences",
 })
+
+# 0.5.3 提案：種類、命令、欄位與來源均封閉；不得在 YAML 寫任意遮罩。
+_BC43_ACTIVITY_CASES = frozenset({
+    "brcm-01-login-flow", "co-01-line-buffering", "cowork-01-agent-bad-cmd", "ev-01-spawn-handler",
+    "ha-01-human-then-agent", "ha-05-concurrent-submit", "hk-01-special-keys-raw", "hk-02-agent-preempt-human",
+    "hk-03-deferred-input-flush", "hk-04-minicom-exit-cleanup", "l15-context-switch-deferred-input",
+    "l15-delayed-reply", "l15-dut-reboot-port-alive", "l15-dut-silent", "l15-exclusive-open",
+    "l15-half-prompt", "l15-multi-source-contention-cli", "l15-multi-source-contention-console",
+    "l15-reboot-min-guard", "l15-reject-zero-tx", "l15-release-inflight", "l15-slow-reader-backpressure",
+    "l15-stale-event-delay", "l15-transport-disconnect", "rc-01-interactive-mode-switch",
+    "sm-01-attach-to-ready", "sm-04-device-unplug",
+})
+_BC43_ATTACH_CASES = frozenset({"l15-context-switch-deferred-input", "l15-exclusive-open", "l15-release-inflight"})
+_BC43_CONSOLE_CASES = frozenset({
+    "co-01-line-buffering", "cowork-01-agent-bad-cmd", "ha-01-human-then-agent", "hk-01-special-keys-raw",
+    "hk-02-agent-preempt-human", "hk-03-deferred-input-flush", "hk-04-minicom-exit-cleanup",
+    "l15-context-switch-deferred-input", "l15-dut-reboot-port-alive", "l15-multi-source-contention-console",
+    "rc-01-interactive-mode-switch",
+})
+# 逐命令的案例集合取自 N-01 已收集的活動快照；不取 commands × 全部案例的笛卡兒積。
+_BC43_ACTIVITY_COMMAND_CASES = {
+    ("session", "list"): _BC43_ACTIVITY_CASES,
+    ("session", "console-attach"): _BC43_CONSOLE_CASES,
+    ("session", "console-detach"): _BC43_CONSOLE_CASES - {"l15-dut-reboot-port-alive", "l15-multi-source-contention-console"},
+    ("session", "console-list"): frozenset({"hk-01-special-keys-raw", "hk-04-minicom-exit-cleanup"}),
+    ("session", "interactive-open"): frozenset({"l15-context-switch-deferred-input"}),
+    ("session", "recover"): frozenset({"l15-context-switch-deferred-input", "l15-stale-event-delay", "l15-dut-silent"}),
+    ("session", "activity"): frozenset({"l15-dut-silent"}),
+    ("device", "attach"): _BC43_ATTACH_CASES,
+    ("device", "release"): _BC43_ATTACH_CASES,
+    ("cmd", "submit"): frozenset({"l15-reboot-min-guard"}),
+}
+_EXPECTED_DIFF_SPECS = {
+    "bc43_activity_null_to_value": (
+        "BC-43", tuple(_BC43_ACTIVITY_COMMAND_CASES),
+        ("last_tx_age_s", "last_tx_at", "last_probe_at"), _BC43_ACTIVITY_CASES,
+    ),
+    "bc43_attaching_null_to_value": (
+        "BC-43", (("device", "attach"),),
+        ("attached_real_path", "vtty", "rx_bytes_last_10s", "rx_rate_bps"), _BC43_ATTACH_CASES,
+    ),
+    "bc43_console_zero_to_one": (
+        "BC-43", (("device", "attach"),), ("console_count",), _BC43_ATTACH_CASES,
+    ),
+    "bc44_rejected_session_added": (
+        "BC-44", (("cmd", "submit"),), ("session",),
+        frozenset({"l15-reject-zero-tx", "l15-multi-source-contention-cli"}),
+    ),
+}
 
 # ---------------------------------------------------------------------------
 # Stage 3 N1b-1a：規則套用（design-newwork §3.3 R-M1～R-M8 (a)、§3.2 F-14）
@@ -2301,6 +2353,41 @@ def _validate_rules(rules: Mapping[str, Any]) -> None:
     _argv_option_rules(rules)
     _transform_rules(rules)
     _identity_rules(rules)
+    _validate_expected_differences(rules.get("expected_differences", []))
+
+
+def _validate_expected_differences(entries: Any) -> None:
+    """與 ab_expected_differences.schema.json 一致，執行期不增加 schema 依賴。"""
+    if not isinstance(entries, list):
+        raise ValueError("expected_differences 必須為清單")
+    seen: set[tuple[str, tuple[str, ...], str]] = set()
+    keys = {"kind", "change_id", "commands", "fields", "cases", "reason"}
+    for entry in entries:
+        if not isinstance(entry, Mapping) or set(entry) != keys:
+            raise ValueError("expected_differences 含未知鍵或缺必要鍵")
+        kind = entry["kind"]
+        if not isinstance(kind, str) or kind not in _EXPECTED_DIFF_SPECS:
+            raise ValueError("expected_differences.kind 未知")
+        change, commands, fields, allowed_cases = _EXPECTED_DIFF_SPECS[kind]
+        if kind == "bc43_activity_null_to_value":
+            if entry["commands"] not in [[list(command)] for command in commands]:
+                raise ValueError("活動規則每列必須恰好綁一個已觀測命令")
+            commands = (tuple(entry["commands"][0]),)
+            allowed_cases = _BC43_ACTIVITY_COMMAND_CASES[commands[0]]
+        cases = entry["cases"]
+        if (entry["change_id"] != change or entry["commands"] != [list(c) for c in commands]
+                or entry["fields"] != list(fields)
+                or not isinstance(cases, list) or not cases
+                or any(not isinstance(c, str) or c not in allowed_cases for c in cases)
+                or len(cases) != len(set(cases))
+                or not isinstance(entry["reason"], str) or not entry["reason"].strip()):
+            raise ValueError("expected_differences 的來源、命令、欄位或案例超出封閉範圍")
+        for command in commands:
+            for case in cases:
+                key = (kind, command, case)
+                if key in seen:
+                    raise ValueError("expected_differences 的命令與案例範圍重複")
+                seen.add(key)
 
 
 @dataclass(frozen=True)
@@ -2719,6 +2806,9 @@ class _SideNormalizer:
         track: bool = False,
     ) -> None:
         self._volatile = frozenset(_str_list(rules.get("volatile_keys"), "volatile_keys"))
+        if rules.get("expected_differences"):
+            # BC-43：時間字串仍由既有 *_at 映射處理，但 null／缺鍵不得被整鍵刪除遮住。
+            self._volatile -= {"last_tx_at", "last_probe_at"}
         self._g1 = bool(rules.get("g1_exception_message", False))
         self._foreign_key = rules[_B11_RULE_KEY]["key"]
         self._mappings = _mapping_rules(rules)
@@ -3074,24 +3164,28 @@ def _b11_foreign_holders_is_safe(response: Mapping[str, Any], rules: Mapping[str
     pid = response.get("pid")
     if not isinstance(pid, int) or isinstance(pid, bool):
         return False
-    return all(
-        isinstance(name, str)
-        and name.startswith(rule["device_prefix"])
-        and isinstance(holder_pid, int)
-        and not isinstance(holder_pid, bool)
-        and holder_pid == pid
-        for name, holder_pid in holders.items()
-    )
+    def self_pid(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and value == pid
+
+    for name, holder in holders.items():
+        if not isinstance(name, str) or not name.startswith(rule["device_prefix"]):
+            return False
+        if self_pid(holder):
+            continue
+        # Python unknown_holder_devices 的實際輸出；未知 PID 或額外欄位一律保留。
+        if (not isinstance(holder, Mapping) or set(holder) != {"device", "holder_unknown", "pids"}
+                or holder["device"] != name or holder["holder_unknown"] is not True
+                or not isinstance(holder["pids"], list) or not holder["pids"]
+                or not all(self_pid(value) for value in holder["pids"])):
+            return False
+    return True
 
 
 def _call_response(call: _Call, rules: Mapping[str, Any]) -> Any:
     if not call.response_valid:
         return None
-    response = call.response
-    rule = rules[_B11_RULE_KEY]
-    if _b11_rule_applies(call, rules) and isinstance(response, Mapping) and _b11_foreign_holders_is_safe(response, rules):
-        response = {key: value for key, value in response.items() if key != rule["key"]}
-    return response
+    # B11 必須等兩側一起判斷；不能先刪掉一側安全快照。
+    return call.response
 
 
 def _first_difference(left: Any, right: Any, path: str) -> str | None:
@@ -3789,11 +3883,132 @@ def _normalized_calls(
     return normalized
 
 
+def _expected_value_is_valid(field: str, value: Any) -> bool:
+    if field in {"last_tx_at", "last_probe_at"}:
+        return valid_date_time(value)
+    if field in {"attached_real_path", "vtty"}:
+        return isinstance(value, str) and bool(value.strip())
+    if field == "rx_bytes_last_10s":
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return ((isinstance(value, int) and not isinstance(value, bool) and value >= 0)
+            or (isinstance(value, float) and math.isfinite(value) and value >= 0))
+
+
+def _same_session(left: Any, right: Any) -> bool:
+    return (isinstance(left, Mapping) and isinstance(right, Mapping)
+            and all(isinstance(left.get(key), str) and bool(left[key]) and left[key] == right.get(key)
+                    for key in ("session_id", "com", "state")))
+
+
+def _expected_argv_matches(call_a: _Call, call_b: _Call, *, bridge_template_matched: bool) -> bool:
+    """BC-43：沿用已核對的 bridge 模板，只允許 detach 的動態 client ID 不同。"""
+    a, b = _logical_tokens(call_a.argv), _logical_tokens(call_b.argv)
+    if a == b:
+        return True
+    if not (bridge_template_matched and call_a.op is not None and call_b.op is not None
+            and call_a.op.op_id == call_b.op.op_id and a[:2] == b[:2] == ["session", "console-detach"]
+            and len(a) == len(b)):
+        return False
+    ta, tb = list(call_a.op.template), list(call_b.op.template)
+    if len(ta) != len(a) or len(tb) != len(b):
+        return False
+    positions = [i + 1 for i, token in enumerate(a[:-1]) if token == "--client-id"]
+    if len(positions) != 1:
+        return False
+    i = positions[0]
+    if not (isinstance(ta[i], str) and ta[i] == tb[i]
+            and re.fullmatch(r"\{[^{}]+\.client_id\}", ta[i]) and a[i] and b[i]):
+        return False
+    # 固定參數、selector 與其他動態參數仍須逐字相同，不能只憑模板放過。
+    return a[:i] == b[:i] and a[i + 1:] == b[i + 1:]
+
+
+def _paired_expected_differences(
+    left: Any, right: Any, call_a: _Call, call_b: _Call, rules: Mapping[str, Any], case_id: str,
+    *, bridge_template_matched: bool = False,
+) -> tuple[Any, Any]:
+    """先核對原始雙側形狀，再只刪除符合具名方向的葉；不改原始觀測證據。"""
+    a, b = call_a.response, call_b.response
+    if not (isinstance(a, Mapping) and isinstance(b, Mapping)
+            and isinstance(left, Mapping) and isinstance(right, Mapping)):
+        return left, right
+    left, right = _copy_json(left), _copy_json(right)
+    if (_logical_argv(call_a.argv) == _logical_argv(call_b.argv)
+            and _b11_rule_applies(call_a, rules) and _b11_rule_applies(call_b, rules)
+            and _b11_foreign_holders_is_safe(a, rules) and _b11_foreign_holders_is_safe(b, rules)):
+        key = rules[_B11_RULE_KEY]["key"]
+        left.pop(key, None)
+        right.pop(key, None)
+    if rules.get("_comparison_mode") == "bb" or not _expected_argv_matches(
+        call_a, call_b, bridge_template_matched=bridge_template_matched,
+    ):
+        return left, right
+    for entry in rules.get("expected_differences", []):
+        if (case_id not in entry["cases"] or _logical_tokens(call_a.argv)[:2] not in entry["commands"]
+                or not call_a.response_valid or not call_b.response_valid
+                or isinstance(call_a.rc, bool) or isinstance(call_b.rc, bool)):
+            continue
+        kind = entry["kind"]
+        if kind == "bc44_rejected_session_added":
+            # BC-44：只接受原本就被拒的同一錯誤；session 必須指向原命令的 selector。
+            tokens = _logical_tokens(call_b.argv)
+            selectors = [token.split("=", 1)[1] for token in tokens if token.startswith("--selector=")]
+            selectors += [tokens[i + 1] for i, token in enumerate(tokens[:-1]) if token == "--selector"]
+            session = b.get("session")
+            if (call_a.rc == call_b.rc == 2 and a.get("ok") is False and b.get("ok") is False
+                    and a.get("error_code") == b.get("error_code")
+                    and a.get("error_code") in {"CMD_TOO_LONG", "CMD_CONTAINS_NEWLINE"}
+                    and "session" not in a and valid_session_snapshot(session)
+                    and all(isinstance(session.get(key), str) and session[key] for key in ("session_id", "com", "state"))
+                    and len(selectors) == 1 and selectors[0] in {session["session_id"], session["com"]}):
+                right.pop("session", None)
+            continue
+        submit_activity = kind == "bc43_activity_null_to_value" and entry["commands"] == [["cmd", "submit"]]
+        successful = (not submit_activity and call_a.rc == call_b.rc == 0
+                      and a.get("ok") is True and b.get("ok") is True)
+        quiet_reject = (submit_activity
+                        and call_a.rc == call_b.rc == 2 and a.get("ok") is False and b.get("ok") is False
+                        and a.get("error_code") == b.get("error_code") == "AUTOBOOT_QUIET")
+        if not (successful or quiet_reject):
+            continue
+        if _logical_tokens(call_a.argv)[:2] == ["session", "list"]:
+            if not (isinstance(a.get("sessions"), list) and isinstance(b.get("sessions"), list)
+                    and len(a["sessions"]) == len(b["sessions"])):
+                continue
+            sessions = zip(a["sessions"], b["sessions"], left["sessions"], right["sessions"], strict=True)
+        elif "session" in a and "session" in b:
+            sessions = [(a["session"], b["session"], left["session"], right["session"])]
+        else:
+            continue
+        for sa, sb, na, nb in sessions:
+            if not _same_session(sa, sb):
+                continue
+            if kind != "bc43_activity_null_to_value" and sa["state"] != "ATTACHING":
+                continue
+            for field in entry["fields"]:
+                if field not in sa or field not in sb:
+                    continue
+                if kind == "bc43_console_zero_to_one":
+                    allowed = type(sa[field]) is int and type(sb[field]) is int and sa[field] == 0 and sb[field] == 1
+                else:
+                    allowed = sa[field] is None and _expected_value_is_valid(field, sb[field])
+                if allowed:
+                    na.pop(field, None)
+                    nb.pop(field, None)
+    return left, right
+
+
 def _masked_pair(
     left: Any, right: Any, call_a: _Call, call_b: _Call,
     scopes: Sequence[_ScopePlan], ledger: _ScopeLedger | None, case_id: str,
+    rules: Mapping[str, Any] | None = None,
+    *, bridge_template_matched: bool = False,
 ) -> tuple[Any, Any]:
     """F-3 第 3 步：對一對呼叫套用適用的欄位範圍；沒有適用的範圍時原樣回傳。"""
+    if rules is not None:
+        left, right = _paired_expected_differences(
+            left, right, call_a, call_b, rules, case_id, bridge_template_matched=bridge_template_matched,
+        )
     if not scopes or ledger is None:
         return left, right
     tokens_a, tokens_b = _logical_tokens(call_a.argv), _logical_tokens(call_b.argv)
@@ -3899,7 +4114,7 @@ def _compare_bridge_calls(
         left, right = _masked_pair(
             _apply_g2(side_a.trees[call_a.source_ref], call_rules),
             _apply_g2(side_b.trees[call_b.source_ref], call_rules),
-            call_a, call_b, scopes, ledger, case_id,
+            call_a, call_b, scopes, ledger, case_id, rules, bridge_template_matched=same_template,
         )
         side_a.trees[call_a.source_ref], side_b.trees[call_b.source_ref] = left, right
         untrusted = _untrusted_record_paths(call_a, call_b, prefix)
@@ -4062,7 +4277,7 @@ def _compare_run_pair(
             )
             left = _apply_g2(normalized_a[index][1], call_rules)
             right = _apply_g2(normalized_b[index][1], call_rules)
-            left, right = _masked_pair(left, right, call_a, call_b, scopes, ledger, case_id)
+            left, right = _masked_pair(left, right, call_a, call_b, scopes, ledger, case_id, rules)
             untrusted_paths = _untrusted_record_paths(call_a, call_b, f"call[{index}]")
 
             def dependent(path: str, pair: Any, untrusted_paths: frozenset[str] = untrusted_paths) -> bool:
@@ -4385,6 +4600,7 @@ def diff_l15(
     if disposition is None and location != _disposition.DEFAULT_LOCATION:
         raise _harness("分段執行（execution_location）需要處置表")
     rules, rules_raw = _load_rules_bytes(rules_file)
+    rules = {**rules, "_comparison_mode": mode}
 
     # DP-7、DP-10、EL-6：每側每個 required 案在本段的處置（交給引擎、寫 NA 紀錄、或屬其他地點）。
     kinds: dict[str, dict[str, str]] = {"a": {}, "b": {}}
