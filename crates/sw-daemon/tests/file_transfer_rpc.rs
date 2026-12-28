@@ -71,8 +71,8 @@ fn mini_shell(fs: &Fs, cmd: &str) -> String {
             let at = w.iter().position(|word| word == "<").expect("md5sum < <path>");
             let data = fs.get(&w[at + 1]).cloned().unwrap_or_default();
             let mark = w.iter().find_map(|word| word.strip_prefix("SW_")).expect("checksum 的標記");
-            let mark = t::checksum_mark(mark.split('=').next().unwrap_or_default());
-            format!("{mark}{}  -\r\n{}\r\n", t::md5_hex(&data), t::MD5_SENTINEL)
+            let [mark, end] = t::checksum_marks(mark.split('=').next().unwrap_or_default());
+            format!("{mark}{}  -\r\n{end}42\r\n", t::md5_hex(&data))
         }
         Some("mv") => {
             let data = fs.remove(&w[1]).unwrap_or_default();
@@ -87,12 +87,12 @@ fn mini_shell(fs: &Fs, cmd: &str) -> String {
     }
 }
 
-/// 對含 `SW_XFER_` 的每個已確認 TX 行回應輸出與 prompt。
+/// 對含 `SW_` 的每個已確認 TX 行回應輸出與 prompt。
 fn install_xfer_shell(dev: &FakeDevice) -> Fs {
     let fs: Fs = Arc::new(Mutex::new(BTreeMap::new()));
     let f = Arc::clone(&fs);
     dev.on_tx_match(
-        "SW_XFER_",
+        "SW_",
         Box::new(move |line: &[u8]| {
             let cmd = String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']).to_string();
             format!("{}root@t:/# ", mini_shell(&f, &cmd)).into_bytes()
@@ -433,7 +433,7 @@ fn file_pull_over_rx_window_succeeds_od80_df26() {
     let feeder_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
     let feeder_slot = Arc::clone(&feeder_handle);
     dev.on_tx_match(
-        "SW_XFER_",
+        "SW_",
         Box::new(move |line: &[u8]| {
             let cmd = String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']).to_string();
             let w = words(&cmd);

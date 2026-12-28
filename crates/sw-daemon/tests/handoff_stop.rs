@@ -199,8 +199,8 @@ fn mini_shell(fs: &Fs, cmd: &str) -> String {
             let at = w.iter().position(|word| word == "<").expect("md5sum < <path>");
             let data = fs.get(&w[at + 1]).cloned().unwrap_or_default();
             let mark = w.iter().find_map(|word| word.strip_prefix("SW_")).expect("checksum 的標記");
-            let mark = t::checksum_mark(mark.split('=').next().unwrap_or_default());
-            format!("{mark}{}  -\r\n{}\r\n", t::md5_hex(&data), t::MD5_SENTINEL)
+            let [mark, end] = t::checksum_marks(mark.split('=').next().unwrap_or_default());
+            format!("{mark}{}  -\r\n{end}42\r\n", t::md5_hex(&data))
         }
         Some("mv") => {
             let data = fs.remove(&w[1]).unwrap_or_default();
@@ -241,7 +241,7 @@ impl XferShell {
             held_finalize.clone(),
         );
         dev.on_tx_match(
-            "SW_XFER_",
+            "SW_",
             Box::new(move |line: &[u8]| {
                 let cmd = String::from_utf8_lossy(line).trim_end_matches(['\r', '\n']).to_string();
                 c.lock().unwrap().push(cmd.clone());

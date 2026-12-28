@@ -97,8 +97,8 @@ fn md5_from_line(line: &str) -> Option<String> {
 /// 只看這次傳輸的標記之後、結果標記之前（[`checksum_output`]，與「命令做完了沒有」用的是同一個標記），逐行套用 Python 的規則
 /// （`md5_from_line`）。與 Python 只有一處不同：這一段有兩個以上不同的 digest 時（log 剛好插進來），不知道是哪一個，回 `None`。
 pub fn checksum_in(text: &str, id: &str) -> Option<String> {
-    let (from, end) = checksum_output(text, id)?;
-    let own = &text[from..end?.start];
+    let (from, end) = checksum_output(text, id);
+    let own = &text[from?..end?.start];
     let mut digests = sw_proto::pycompat::splitlines(own).into_iter().filter_map(md5_from_line);
     let digest = digests.next()?;
     digests.all(|other| other == digest).then_some(digest)
@@ -233,7 +233,7 @@ mod tests {
     fn checksum_is_only_read_between_the_marks() {
         let (id, digest) = ("ft-0123abcd", "0123456789abcdef0123456789ABCDEF");
         let other = "00000000000000000000000000000000";
-        let (mark, end) = (t::checksum_mark(id), "\r\nSW_XFER_MD5_42\r\n");
+        let (mark, end) = (&t::checksum_marks(id)[0], "\r\nSW_0123abcd_42\r\n");
         let found = Some(digest.to_ascii_lowercase());
         // 標記之間：一行合法的 digest，前後可以有不是 digest 的行。
         for own in [
@@ -246,27 +246,28 @@ mod tests {
             format!("\r\n{digest}  -"),
             format!("[ 1.2] usb\r\n{digest}  -"),
             format!("build {other}\r\n{digest}  -"),
-            // 不是完整的結果標記。
+            // 固定的文字，或不完整的結果標記。
             format!("tool: SW_XFER_MD5_MODE=stdin\r\n{digest}  -"),
-            format!("SW_XFER_MD5_\r\nSW_XFER_MD5_4\r\nSW_XFER_MD5_16\r\n{digest}  -"),
+            format!("SW_XFER_MD5_42\r\n{digest}  -\r\ntool: SW_XFER_MD5_64BIT=1"),
+            format!("SW_0123abcd_\r\nSW_0123abcd_4\r\nSW_0123abcd_16\r\n{digest}  -"),
             format!("{digest}  -\r\n[ 1.2] {other}"),
             format!("{digest}  -\r\n{digest}  -"),
             format!("{digest}  -\r\n{}  -", digest.to_ascii_lowercase()),
         ] {
             // 標記之外：什麼都不影響。
-            for before in ["", "[ 1.2] usb:", "ffff", "\\", "00000000000000000000000000000000  -\r\n", "SW_XFER_MD5_42\r\n"] {
+            for before in ["", "[ 1.2] usb:", "ffff", "\\", "00000000000000000000000000000000  -\r\n", "SW_0123abcd_42\r\n"] {
                 for after in ["", "00000000000000000000000000000000  -\r\n"] {
                     let text = format!("{before}{mark}{own}{end}{after}");
                     assert_eq!(checksum_in(&text, id), found, "{text:?}");
                 }
             }
         }
-        assert_eq!(checksum_in(&format!("{mark}{digest}SW_XFER_MD5_42"), id), found, "沒有換行");
+        assert_eq!(checksum_in(&format!("{mark}{digest}SW_0123abcd_42"), id), found, "沒有換行");
         let short = &digest[1..];
-        let wrong_mark = t::checksum_mark("ft-0123abce");
+        let wrong_mark = &t::checksum_marks("ft-0123abce")[0];
         for text in [
             // 沒有合法的行。
-            format!("{mark}SW_XFER_MD5_43\r\n"),
+            format!("{mark}SW_0123abcd_43\r\n"),
             format!("{mark}{end}"),
             format!("{mark}{short}  -{end}"),
             format!("{mark}0{digest}  -{end}"),
@@ -282,8 +283,9 @@ mod tests {
             format!("{mark}{digest}  -\r\ntool: SW_XFER_MD5_MODE=stdin\r\n{other}  -{end}"),
             // 少了標記。
             format!("{mark}{digest}  -\r\n"),
-            format!("{mark}{digest}  -\r\nSW_XFER_MD5_"),
-            format!("SW_XFER_MD5_42\r\n{mark}{digest}  -\r\nSW_XFER_MD5_4"),
+            format!("{mark}{digest}  -\r\nSW_0123abcd_"),
+            format!("SW_0123abcd_42\r\n{mark}{digest}  -\r\nSW_0123abcd_4"),
+            format!("{mark}{digest}  -\r\nSW_XFER_MD5_42\r\n"),
             format!("{wrong_mark}{digest}  -{end}"),
             format!("{digest}  -{end}"),
             format!("{digest}  -{end}{mark}"),
@@ -300,7 +302,7 @@ mod tests {
         for at in (0..=cmd.len()).filter(|at| cmd.is_char_boundary(*at)) {
             for log in ["", "0123456789abcdef0123456789abcdef  -\r\n", "=0123456789abcdef0123456789abcdef  -\r\n"] {
                 let text = format!("{}{log}{}", &cmd[..at], &cmd[at..]);
-                assert!(!text.contains(&t::checksum_mark(id)), "{text}");
+                assert!(!text.contains(&t::checksum_marks(id)[0]), "{text}");
             }
         }
     }

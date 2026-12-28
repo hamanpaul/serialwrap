@@ -6,16 +6,17 @@
 
 use std::sync::LazyLock;
 
-use super::templates::{checksum_mark, ENCODER_FAILURE_SENTINEL, SENTINEL_BEGIN, SENTINEL_END};
+use super::templates::{checksum_marks, ENCODER_FAILURE_SENTINEL, SENTINEL_BEGIN, SENTINEL_END};
+use sw_proto::pycompat::strip_ansi;
 use sw_proto::pyre::{compile, PyFlags, PyRegex};
 
 /// 命令執行之後才會完整出現的標記。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mark {
+pub enum Mark<'a> {
     /// 固定文字與它代表的結果（pull 本體：成功與失敗各有一個標記）。
     Fixed(&'static str, bool),
     /// 前綴後面接「42 + 結束碼」（[`super::templates::with_status`]）：42 是成功，43～297 是失敗。
-    Status(&'static str),
+    Status(&'a str),
 }
 
 /// pull 本體的標記：結束標記，或 encoder 失敗。
@@ -30,11 +31,11 @@ pub const PULL_MARK_MAX: usize = {
 
 /// 等第一個 [`Mark::Status`] 出現用的固定樣式（行程內編譯一次）；是不是這筆命令的結果由 [`ResultMarks::find`] 判定。
 pub static ANY_STATUS: LazyLock<PyRegex> = LazyLock::new(|| {
-    compile(r"SW_XFER_[A-Z0-9_]+_(?:4[2-9]|[5-9][0-9]|[12][0-9][0-9])", PyFlags(0)).expect("固定 pattern 必可編譯")
+    compile(r"SW_[A-Za-z0-9_]+_(?:4[2-9]|[5-9][0-9]|[12][0-9][0-9])", PyFlags(0)).expect("固定 pattern 必可編譯")
 });
 
-impl Mark {
-    fn needle(self) -> &'static str {
+impl<'a> Mark<'a> {
+    fn needle(self) -> &'a str {
         match self {
             Mark::Fixed(text, _) | Mark::Status(text) => text,
         }
@@ -58,7 +59,7 @@ impl Mark {
     }
 
     /// `text` 裡完整的標記，依序為 `(開始, 結束, 是否成功)`。
-    fn complete(self, text: &str) -> impl Iterator<Item = (usize, usize, bool)> + '_ {
+    fn complete(self, text: &'a str) -> impl Iterator<Item = (usize, usize, bool)> + 'a {
         text.match_indices(self.needle()).filter_map(move |(start, _)| {
             let (len, ok) = self.parse(&text[start..])?;
             Some((start, start + len, ok))
@@ -81,46 +82,40 @@ pub struct Found {
 pub struct ResultMarks {
     /// `(標記, 命令文字本身是否含有完整的標記)`。後者（例如檔名就叫 `SW_XFER_MV_42`）會出現在回顯與錯誤訊息裡，標記要
     /// 獨立成行才算。
-    marks: Vec<(Mark, bool)>,
-    /// 讀 checksum 的命令：這次傳輸的 id。看得到它的標記時只看 [`checksum_output`]，不看 `marks`。
+    marks: Vec<(Mark<'static>, bool)>,
+    /// 讀 checksum 的命令：這次傳輸的 id。只看 [`checksum_output`]，沒有 `marks`。
     checksum_id: Option<String>,
 }
 
-const CHECKSUM: Mark = Mark::Status("SW_XFER_MD5_");
-
-/// 讀 checksum 的命令（[`super::templates::checksum_command`]）自己的輸出 → `(它在 text 裡的開始, 結果標記)`；看不到這次傳輸
-/// 的標記時為 `None`。
+/// 讀 checksum 的命令（[`super::templates::checksum_command`]）自己的輸出 → `(它在 text 裡的開始, 結果標記)`。兩個標記都帶這次
+/// 傳輸的隨機值，所以第一個完整的結果標記就是結果，前後直接接任何文字都算。
 ///
-/// 輸出從這次傳輸的標記之後開始，只有 `md5sum` 讀 stdin 的內容與結果標記，不會有檔名。所以第一個完整的結果標記就是結果，前後
-/// 直接接任何文字都算；`md5sum` 沒有輸出，或輸出的結尾沒有換行時，它本來就不在行首。
-pub fn checksum_output(text: &str, id: &str) -> Option<(usize, Option<Found>)> {
-    let mark = checksum_mark(id);
-    let from = text.find(&mark)? + mark.len();
-    let found = CHECKSUM.complete(&text[from..]).next();
-    Some((from, found.map(|(start, end, ok)| Found { mark: 0, ok, start: from + start, end: from + end })))
+/// 看得到結果標記，卻看不到開始的標記（`None`），表示後者被 log 切斷了：命令已經做完，不必再等。這時還要排除回顯，標記在命令
+/// 文字裡緊接在 `"` 後面：數字開頭的 log 剛好插在它後面時，看起來也是完整的標記。
+pub fn checksum_output(text: &str, id: &str) -> (Option<usize>, Option<Found>) {
+    let [begin, result] = checksum_marks(id);
+    let from = text.find(&begin).map(|at| at + begin.len());
+    let is_echo = |at: usize| strip_ansi(&text[..at]).trim_end().ends_with('"');
+    let is_own = |at: usize| from.map_or_else(|| !is_echo(at), |from| at >= from);
+    let found = Mark::Status(&result).complete(text).find(|(start, ..)| is_own(*start));
+    (from, found.map(|(start, end, ok)| Found { mark: 0, ok, start, end }))
 }
 
 impl ResultMarks {
-    pub fn new(cmd: &str, marks: &[Mark]) -> Self {
+    pub fn new(cmd: &str, marks: &[Mark<'static>]) -> Self {
         let in_cmd = |mark: Mark| mark.complete(cmd).next().is_some();
         ResultMarks { marks: marks.iter().map(|mark| (*mark, in_cmd(*mark))).collect(), checksum_id: None }
     }
 
     /// 讀 checksum 的命令（[`super::templates::checksum_command`]）的結果標記。
-    ///
-    /// 看得到完整的結果標記，卻看不到這次傳輸的標記，表示後者被 log 切斷了：命令已經做完，不必再等。檔名就含有完整的結果
-    /// 標記時不能這樣推論，看到的可能只是回顯或錯誤訊息裡的檔名，所以只認 [`checksum_output`]。
-    pub fn checksum(cmd: &str, id: &str) -> Self {
-        let mut marks = Self::new(cmd, &[CHECKSUM]);
-        marks.marks.retain(|(_, in_cmd)| !in_cmd);
-        marks.checksum_id = Some(id.to_string());
-        marks
+    pub fn checksum(id: &str) -> Self {
+        ResultMarks { marks: Vec::new(), checksum_id: Some(id.to_string()) }
     }
 
     /// `text`（這筆命令送出之後的 RX）中最先出現的結果標記；可以接在沒有換行的 log 後面，後面也可以直接接 log。
     pub fn find(&self, text: &str) -> Option<Found> {
-        if let Some((_, found)) = self.checksum_id.as_ref().and_then(|id| checksum_output(text, id)) {
-            return found;
+        if let Some(id) = &self.checksum_id {
+            return checksum_output(text, id).1;
         }
         let first = |(index, (mark, own_line)): (usize, &(Mark, bool))| {
             mark.complete(text).find_map(|(start, end, ok)| {
@@ -184,43 +179,47 @@ mod tests {
         assert_eq!(find("log===SW_XFER_END===", cmd), Some((true, "===SW_XFER_END===")));
     }
 
-    /// 讀 checksum：這次傳輸的標記之後，第一個完整的標記就是結果。檔名含有完整的標記時，在那之前看到的都可能是檔名。
+    /// 讀 checksum：這次傳輸的標記之後，第一個完整的結果標記就是結果；看不到前者時，除了回顯裡的都算。
     #[test]
     fn checksum_result_is_the_first_mark_after_the_transfer_mark() {
         let id = "ft-0123abcd";
         let own = [
-            ("SW_ft-0123abcd=SW_XFER_MD5_43\r\n", Some(false)),
-            ("SW_ft-0123abcd=SW_XFER_MD5_43", Some(false)),
-            ("log SW_ft-0123abcd=SW_XFER_MD5_169[ 1.2] usb\n", Some(false)),
-            ("SW_ft-0123abcd=0123  -\r\nSW_XFER_MD5_42\r\n", Some(true)),
-            ("SW_ft-0123abcd=0123SW_XFER_MD5_42", Some(true)),
-            ("SW_ft-0123abcd=0123  -\r\n[ 1.2] SW_XFER_MD5_42[ 1.3] usb", Some(true)),
-            ("SW_ft-0123abcd=x: SW_XFER_MD5_MODE=1\r\n0123  -\r\nSW_XFER_MD5_42\r\n", Some(true)),
-            ("a\r\nSW_XFER_MD5_43\r\nSW_ft-0123abcd=0123  -\r\nSW_XFER_MD5_42\r\n", Some(true)),
+            ("SW_ft-0123abcd=SW_0123abcd_43\r\n", Some(false)),
+            ("SW_ft-0123abcd=SW_0123abcd_43", Some(false)),
+            ("log SW_ft-0123abcd=SW_0123abcd_169[ 1.2] usb\n", Some(false)),
+            ("SW_ft-0123abcd=0123  -\r\nSW_0123abcd_42\r\n", Some(true)),
+            ("SW_ft-0123abcd=0123SW_0123abcd_42", Some(true)),
+            ("SW_ft-0123abcd=0123  -\r\n[ 1.2] SW_0123abcd_42[ 1.3] usb", Some(true)),
+            ("SW_ft-0123abcd=x: SW_XFER_MD5_MODE=1\r\n0123  -\r\nSW_0123abcd_42\r\n", Some(true)),
+            ("a\r\nSW_0123abcd_43\r\nSW_ft-0123abcd=0123  -\r\nSW_0123abcd_42\r\n", Some(true)),
+            // 固定的文字不是標記。
+            ("SW_ft-0123abcd=0123  -\r\nSW_XFER_MD5_64BIT=1\r\nSW_XFER_MD5_43\r\nSW_0123abcd_42\r\n", Some(true)),
+            ("SW_ft-0123abcd=0123  -\r\nSW_XFER_MD5_42\r\n", None),
             // 結果標記還沒到：之前的不算。
             ("SW_ft-0123abcd=0123  -\r\n", None),
-            ("SW_XFER_MD5_42\r\nSW_ft-0123abcd=0123  -\r\nSW_XFER_MD5_4", None),
+            ("SW_0123abcd_42\r\nSW_ft-0123abcd=0123  -\r\nSW_0123abcd_4", None),
         ];
-        // `(看不到這次傳輸的標記, 命令文字沒有完整的標記時)`；命令文字有的話一律不算。
+        // 看不到這次傳輸的標記。
         let broken = [
-            ("SW_ft-0123abce=SW_XFER_MD5_42\r\n", Some(true)),
-            ("SW_ft-01[ 1.2] usb\r\n23abcd=0123  -\r\nSW_XFER_MD5_42\r\n", Some(true)),
-            ("sh: can't open /tmp/SW_XFER_MD5_42\r\n", Some(true)),
-            ("a\r\nSW_XFER_MD5_42\r\nb", Some(true)),
-            ("SW_XFER_MD5_4", None),
+            ("SW_ft-0123abce=SW_0123abcd_42\r\n", Some(true)),
+            ("SW_ft-01[ 1.2] usb\r\n23abcd=0123  -\r\nSW_0123abcd_42\r\n", Some(true)),
+            ("a\r\nSW_0123abcd_42\r\nb", Some(true)),
+            ("SW_0123abcd_4", None),
+            // 檔名與別次傳輸的標記。
+            ("sh: can't open /tmp/SW_XFER_MD5_42\r\n", None),
+            ("a\r\nSW_XFER_MD5_42\r\nb", None),
+            ("SW_0123abce_42\r\n", None),
             ("", None),
         ];
-        for (path, named) in [("/tmp/a", false), ("/tmp/SW_XFER_MD5_42", true), ("/tmp/a\nSW_XFER_MD5_42\nb", true)] {
+        let marks = ResultMarks::checksum(id);
+        let ok = |text: &str| marks.find(text).map(|found| found.ok);
+        for path in ["/tmp/a", "/tmp/SW_XFER_MD5_42", "/tmp/a\nSW_XFER_MD5_42\nb"] {
             let cmd = super::super::templates::checksum_command(path, id);
-            let marks = ResultMarks::checksum(&cmd, id);
-            let ok = |text: &str| marks.find(text).map(|found| found.ok);
             assert_eq!(ok(&cmd), None, "回顯");
-            for (text, expect) in own {
+            for (text, expect) in own.into_iter().chain(broken) {
+                assert!(expect.is_none() || ANY_STATUS.search(text).is_some(), "{text:?}：等待用的樣式也要命中");
                 assert_eq!(ok(text), expect, "{path:?}：{text:?}");
                 assert_eq!(ok(&format!("{cmd}\r\n{text}")), expect, "{path:?}，有回顯：{text:?}");
-            }
-            for (text, expect) in broken {
-                assert_eq!(ok(text), expect.filter(|_| !named), "{path:?}：{text:?}");
             }
         }
     }

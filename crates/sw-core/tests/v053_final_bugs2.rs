@@ -58,13 +58,13 @@
 //! J5「結果標記以外還要讀回來的東西」。標記說明命令成功之後，md5 還要讀 checksum；探測沒有標記時，還要分辨 shell 錯誤是不是
 //! 這次的。
 //!
-//! 板子照原樣印出 md5sum 的輸出，前面是這次傳輸專屬的標記（帶隨機值，在命令文字裡是拆開寫的），後面是結果標記；md5sum 讀
-//! stdin，輸出與遠端路徑無關。取值只有一條規則：**只看兩個標記之間，逐行套用 Python 的規則**——行首（可有空白與一個 `\\`）、
+//! 板子照原樣印出 md5sum 的輸出，前面是這次傳輸的標記，後面是結果標記，兩者都帶這次傳輸的隨機值；md5sum 讀 stdin，輸出與
+//! 遠端路徑無關。取值只有一條規則：**只看兩個標記之間，逐行套用 Python 的規則**——行首（可有空白與一個 `\\`）、
 //! 剛好 32 個十六進位字元、之後是空白或行尾。
 //!
 //! | 兩個標記之間 | checksum |
 //! |---|---|
-//! | 一行合法的 digest；用空格或 Tab 分隔、有沒有檔名或換行、前面有沒有 md5sum 自己印的別行（即使含有 `SW_XFER_MD5_`）都一樣 | 這個 digest |
+//! | 一行合法的 digest；用空格或 Tab 分隔、有沒有檔名或換行、前後有沒有 md5sum 自己印的別行（即使是 `SW_XFER_MD5_64BIT=1` 這種像標記的文字）都一樣 | 這個 digest |
 //! | 同上，另有插進來的 log（不是合法的 digest 行） | 同上 |
 //! | 同一個 digest 出現兩次 | 同上 |
 //! | 兩個以上不同的合法 digest（與 Python 取第一個不同） | 讀不到，不猜 |
@@ -75,7 +75,8 @@
 //! |---|---|
 //! | 兩個標記之外有別的 digest：回顯之前或之後、行首、`<digest>  <同一個路徑>`、檔名本身 | 不看 |
 //! | 標記黏在任何字元後面（空格、冒號、十六進位字元、prompt） | 不影響 |
-//! | 檔名含有完整的結果標記，甚至在回顯裡獨立成行 | 不影響：這次傳輸的標記之後的第一個完整結果標記才是結果 |
+//! | 檔名是固定的標記文字（例如 `SW_XFER_MD5_42`），甚至在回顯裡獨立成行 | 不影響：標記帶有這次傳輸的隨機值 |
+//! | 回顯折行，或被 log 打斷（包括數字開頭的 log 剛好接在結果標記的前綴後面） | 不影響：回顯不是結果 |
 //! | 路徑含單引號、空白、`\\`、換行、`!`、`#`，或就是 32 個十六進位字元 | 不影響 |
 //! | shell 開了 `set -e`、`-f`、`-u`、`-v`、`-x`，有唯讀變數，或改過 `IFS`（包括唯讀） | 不影響；結果標記不會比 digest 先到 |
 //! | 這次傳輸的標記被 log 插斷，或沒有出現 | 讀不到 |
@@ -551,7 +552,8 @@ impl Stage {
         match self {
             Stage::PushProbe => "SW_XFER_DECODER_OPENSSL_43",
             Stage::Chunk => "SW_XFER_CHUNK_43",
-            Stage::PushMd5 | Stage::PullMd5 => "SW_XFER_MD5_43",
+            Stage::PushMd5 => "SW_bbbbbbbb_43",
+            Stage::PullMd5 => "SW_eeeeeeee_43",
             Stage::Mv => "SW_XFER_MV_43",
             Stage::Cleanup => "SW_XFER_CLEANUP_43",
             Stage::PullProbe => "SW_XFER_ENCODER_OPENSSL_43",
@@ -725,7 +727,7 @@ fn j2_mark_glued_to_a_log_line_counts() {
 #[test]
 fn j2_any_failure_status_is_a_failure() {
     for status in [1, 2, 57, 58, 127, 130, 137, 255] {
-        for (stage, prefix) in [(Stage::Chunk, "SW_XFER_CHUNK_"), (Stage::Mv, "SW_XFER_MV_"), (Stage::PullMd5, "SW_XFER_MD5_")] {
+        for (stage, prefix) in [(Stage::Chunk, "SW_XFER_CHUNK_"), (Stage::Mv, "SW_XFER_MV_"), (Stage::PullMd5, "SW_eeeeeeee_")] {
             let run = stage.run(BRCM, move |cmd, _| {
                 at_once(&[&format!("{cmd}\r\nsh: failed\r\n{prefix}{}\r\n# ", 42 + status)])
             });
@@ -1016,7 +1018,10 @@ fn j5_checksum_is_the_one_between_the_marks() {
             ("黏在反斜線後面", |m, d, n, _| format!("\\{m}{d}{n}\r\n")),
             ("接在遲到的 prompt 後面", |m, d, n, _| format!("# {m}{d}{n}\r\n")),
             ("後面直接接 log", |m, d, n, _| format!("{m}{d}{n}{LOG}")),
-            ("set -x 的追蹤", |m, d, n, _| format!("+ printf %s {OTHER} {d} SW_XFER_MD5_42\r\n{m}{d}{n}\r\n")),
+            ("set -x 的追蹤", |m, d, n, _| {
+                let result = m.replace("ft-", "").replace('=', "_42");
+                format!("+ printf %s {OTHER} {d} {result}\r\n{m}{d}{n}\r\n")
+            }),
             ("標記之後插進別的 log", |m, d, n, _| format!("{m}{LOG}{d}{n}\r\n")),
             ("標記之後只有換行", |m, d, n, _| format!("{m}\r\n{d}{n}\r\n")),
             ("標記之後的 log 在行中有別的 digest", |m, d, n, _| format!("{m}[worker] {OTHER}\r\n{d}{n}\r\n")),
@@ -1068,27 +1073,28 @@ fn j5_interrupted_checksum_is_not_replaced_by_another_one() {
     );
 }
 
-/// 檔名就含有完整的結果標記：這次傳輸的標記之後不會再有檔名，結果標記不必獨立成行；之前的都不是結果，包括回顯裡剛好獨立成行
-/// 的檔名。回顯 3 秒之後才有輸出，看到結果標記就要立即回覆。
+/// 檔名是固定的標記文字，包括在回顯裡剛好獨立成行：不是結果。結果標記不必獨立成行。回顯 3 秒之後才有輸出，看到結果標記就要
+/// 立即回覆。
 #[test]
 fn j5_checksum_of_a_file_named_like_the_result_mark() {
     const LATER: Duration = Duration::from_secs(3);
-    type Output = fn(&str, &str) -> String;
+    type Output = fn(&str, &str, &str) -> String;
     let rows: [(&str, Output, Option<&str>); 7] = [
-        ("照常", |m, d| format!("{m}{d}  -\r\nSW_XFER_MD5_42\r\n"), None),
-        ("md5sum 的輸出沒有換行", |m, d| format!("{m}{d}SW_XFER_MD5_42\r\n"), None),
-        ("同上，有檔名", |m, d| format!("{m}{d}  -SW_XFER_MD5_42\r\n"), None),
-        ("結果標記接在 log 後面", |m, d| format!("{m}{d}  -\r\n[worker] SW_XFER_MD5_42\r\n"), None),
-        ("結果標記後面直接接 log", |m, d| format!("{m}{d}  -\r\nSW_XFER_MD5_42{LOG}"), None),
-        ("失敗，沒有輸出", |m, _| format!("{m}SW_XFER_MD5_43\r\n"), Some("CHECKSUM_VERIFY_FAILED")),
-        ("同上，後面直接接 log", |m, _| format!("{m}SW_XFER_MD5_43{LOG}"), Some("CHECKSUM_VERIFY_FAILED")),
+        ("照常", |m, d, r| format!("{m}{d}  -\r\n{r}42\r\n"), None),
+        ("md5sum 的輸出沒有換行", |m, d, r| format!("{m}{d}{r}42\r\n"), None),
+        ("同上，有檔名", |m, d, r| format!("{m}{d}  -{r}42\r\n"), None),
+        ("結果標記接在 log 後面", |m, d, r| format!("{m}{d}  -\r\n[worker] {r}42\r\n"), None),
+        ("結果標記後面直接接 log", |m, d, r| format!("{m}{d}  -\r\n{r}42{LOG}"), None),
+        ("失敗，沒有輸出", |m, _, r| format!("{m}{r}43\r\n"), Some("CHECKSUM_VERIFY_FAILED")),
+        ("同上，後面直接接 log", |m, _, r| format!("{m}{r}43{LOG}"), Some("CHECKSUM_VERIFY_FAILED")),
     ];
     let mut wrong = Vec::new();
     for remote in ["/etc/SW_XFER_MD5_42", "/etc/SW_XFER_MD5_43", "/etc/a\nSW_XFER_MD5_42\nb", "/etc/a\nSW_XFER_MD5_43\nb"] {
         for (what, output, expect) in rows {
             let (reply, sh) = transfer_named(true, remote, "-md5", move |cmd, out| {
-                let (mark, digest, ..) = checksum_parts(out);
-                let own = format!("{}# ", output(mark, digest));
+                let (mark, digest, _, rest) = checksum_parts(out);
+                let result = rest.strip_suffix("42\n# ").expect("結果標記與 prompt");
+                let own = format!("{}# ", output(mark, digest, result));
                 script(&[(Duration::ZERO, format!("{}\r\n", cmd.replace('\n', "\r\n"))), (LATER, own)])
             });
             if is_ok(&reply) != expect.is_none() || code(&reply).as_deref() != expect || sh.now_ns != ns(LATER) {
@@ -1165,9 +1171,10 @@ fn j5_echo_is_never_the_checksum_result() {
 #[test]
 fn j5_checksum_without_its_result_mark_is_not_used() {
     for stage in [Stage::PushMd5, Stage::PullMd5] {
-        for cut in 1..templates::MD5_SENTINEL.len() {
+        for cut in 1.."SW_eeeeeeee_42".len() {
             let run = stage.run(BRCM, move |cmd, out| {
-                let at = out.find(templates::MD5_SENTINEL).expect("結果標記") + cut;
+                let (.., rest) = checksum_parts(out);
+                let at = out.len() - rest.len() + cut;
                 at_once(&[&format!("{cmd}\r\n{}{LOG}{}", &out[..at], &out[at..])])
             });
             run.assert(&format!("結果標記斷在第 {cut} 字"), Err("CHECKSUM_VERIFY_FAILED"), TIMEOUT);
@@ -1404,7 +1411,7 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
     let encoder = || marked(templates::encoder_probe_command(), &["SW_XFER_ENCODER_B64_", "SW_XFER_ENCODER_OPENSSL_"]);
     let chunk = |op, path| marked(templates::chunk_command("QUJD", "base64", op, path).unwrap(), &["SW_XFER_CHUNK_"]);
     const ID: &str = "ft-0123abcd";
-    let md5 = |path| (templates::checksum_command(path, ID), vec![Mark::Status("SW_XFER_MD5_")]);
+    let md5 = |path| (templates::checksum_command(path, ID), vec![]);
     let mv = |from, to| marked(templates::mv_command(from, to), &["SW_XFER_MV_"]);
     let cleanup = |path| marked(templates::cleanup_command(path), &["SW_XFER_CLEANUP_"]);
     let pull = |path| (templates::pull_command(path, "base64").unwrap(), PULL_MARKS.to_vec());
@@ -1425,7 +1432,7 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
         ("", mv("missing", "b"), false),
         ("", cleanup("dir"), false),
     ];
-    // 最後兩個檔名：像 checksum，以及與結果標記相同（標記要獨立成行才算）。
+    // 最後兩個檔名：像 checksum，以及像固定寫法的結果標記。
     let names = ["it's", "a b", "a\\b", "a\nb", "a!b", "a\"b", "a  -", "$(x)", "*"];
     for path in names.into_iter().chain(["ffffffffffffffffffffffffffffffff", "SW_XFER_MD5_42"]) {
         let written = [chunk(">", path), chunk(">>", path), md5(path), pull(path), mv(path, "moved")];
@@ -1453,7 +1460,7 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
                 panic!("{shell:?}：執行 `{cmd}` 之後 shell 已退出：{rest}")
             };
             let is_md5 = cmd.contains("md5sum");
-            let marks = if is_md5 { ResultMarks::checksum(cmd, ID) } else { ResultMarks::new(cmd, marks) };
+            let marks = if is_md5 { ResultMarks::checksum(ID) } else { ResultMarks::new(cmd, marks) };
             assert_eq!(marks.find(own).map(|found| found.ok), Some(*ok), "{shell:?}：{cmd}：{own}");
             if is_md5 {
                 assert_eq!(checksum_in(own, ID), ok.then(|| digest.clone()), "{shell:?}：{cmd}：{own}");
@@ -1464,13 +1471,13 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
 }
 
 /// 操作者的 shell 可能已有的狀態（選項、唯讀變數、`IFS`）與 md5sum 可能的輸出格式，都不影響 checksum：真的 shell 印出的
-/// 內容交給正式入口 `pull_file`，而且結果標記一到就要讀得到（後面的輸出晚 2 秒才來）；shell 也要能繼續執行下一行。檔名與結果
-/// 標記相同時也一樣。
+/// 內容交給正式入口 `pull_file`，而且結果標記一到就要讀得到（後面的輸出晚 2 秒才來）；shell 也要能繼續執行下一行。檔名像固定
+/// 寫法的結果標記時也一樣。
 #[cfg(all(test, unix))]
 #[test]
 fn j5_checksum_does_not_depend_on_the_state_of_the_shell() {
     let dir = tempfile::tempdir().expect("暫存目錄");
-    let remotes = ["a b", templates::MD5_SENTINEL].map(|name| {
+    let remotes = ["a b", templates::MD5_SENTINEL, "SW_XFER_MD5_64BIT"].map(|name| {
         std::fs::write(dir.path().join(name), DATA).unwrap();
         dir.path().join(name).to_str().expect("UTF-8").to_string()
     });
@@ -1502,6 +1509,8 @@ fn j5_checksum_does_not_depend_on_the_state_of_the_shell() {
         &prints("md5sum 1.0\\n{d}  -\\n"),
         &prints("build {other}\\n{d}  -\\n"),
         &prints("tool: SW_XFER_MD5_MODE=stdin\\n{d}  -\\n"),
+        &prints("{d}  -\\ntool: SW_XFER_MD5_64BIT=1\\n"),
+        &prints("SW_XFER_MD5_43\\n{d}  -\\nSW_XFER_MD5_42\\n"),
         &prints("\\\\{d}  a\\n"),
         &prints("{d}  -\\n{d}  -\\n"),
     ];
@@ -1521,9 +1530,7 @@ fn j5_checksum_does_not_depend_on_the_state_of_the_shell() {
             let (seen, script, dir) = (Arc::clone(&output), setup.to_string(), dir.path().to_path_buf());
             let (reply, _) = transfer_named(true, remote, "-md5", move |cmd, _| {
                 let out = interactive(shell, &dir, &format!("{script}\n{cmd}\necho ALIVE\n"), true);
-                // 這次傳輸的標記之後的結果標記；之前的是檔名。
-                let own = out.find(&templates::checksum_mark("ft-eeeeeeee")).unwrap_or(out.len());
-                let mark = out[own..].find(templates::MD5_SENTINEL).map_or(out.len(), |at| own + at);
+                let mark = out.find("SW_eeeeeeee_42").unwrap_or(out.len());
                 let cut = out[mark..].find('\n').map_or(out.len(), |at| mark + at + 1);
                 seen.lock().unwrap().push_str(&out);
                 RxScript {

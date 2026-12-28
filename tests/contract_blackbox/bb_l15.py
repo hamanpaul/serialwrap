@@ -1481,10 +1481,10 @@ def _command_body(command: str) -> str:
     return _RESULT_MARK_RE.sub("", command)
 
 
-#: 讀 checksum 的命令：Rust 0.5.3 起從 stdin 讀，md5sum 的輸出印在這次傳輸專屬的標記後面，之後是結果標記。
+#: 讀 checksum 的命令：Rust 0.5.3 起從 stdin 讀，md5sum 的輸出印在兩個標記之間，標記都帶這次傳輸的隨機值。
 _MARKED_MD5_RE = re.compile(
-    r"\(set \+ex; printf SW'_(?P<id>[^=]+)=%s\\n' "
-    r"\"\$\(md5sum < (?P<path>.+); echo \"SW_XFER_MD5_\$\(\(42\+\$\?\)\)\"\)\"\)",
+    r"\(set \+ex; printf SW'_ft-(?P<id>[^=]+)=%s\\n' "
+    r"\"\$\(md5sum < (?P<path>.+); echo \"SW_(?P=id)_\$\(\(42\+\$\?\)\)\"\)\"\)",
     re.DOTALL,
 )
 
@@ -1520,7 +1520,7 @@ def _target_command(command: str, files: dict[str, bytes], root: Path) -> tuple[
     marked = _MARKED_MD5_RE.fullmatch(command)
     if marked:
         digest = hashlib.md5(files.get(_parse_shell_arg(marked["path"]), b"")).hexdigest()
-        return f"SW_{marked['id']}={digest}  -\r\nSW_XFER_MD5_42\r\n".encode("ascii"), False
+        return f"SW_ft-{marked['id']}={digest}  -\r\nSW_{marked['id']}_42\r\n".encode("ascii"), False
     if command.startswith("md5sum "):
         path = _parse_shell_arg(_command_body(command)[len("md5sum "):])
         data = files.get(path, b"")
