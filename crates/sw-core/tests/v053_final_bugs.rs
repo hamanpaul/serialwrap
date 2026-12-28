@@ -44,6 +44,29 @@
 //! | 補回這筆紀錄的存檔也失敗（G6） | 發一筆 WARNING；記憶體已補回，下一次成功的存檔寫入 |
 //! | 補回成功 | 不發 WARNING |
 //!
+//! J1「補寫改掉釋出紀錄的 `by_id`」。啟動時由 `state.json` 還原的紀錄可能記著宣告裝置的另一個路徑，保護以紀錄的 `by_id` 為準；
+//! 補寫若改記目前綁定的路徑，拔插後板子以原本的路徑出現就不再受保護：
+//!
+//! | 還原的 `RELEASED` 紀錄（`by_id` 是別名） | 預期 |
+//! |---|---|
+//! | `device.attach` 落盤失敗，補寫成功 | 整列與原本相同；拔除後以原路徑插回，不開埠 |
+//! | 同上，補寫失敗，之後 `device.release` 重試存檔成功 | 同上 |
+//! | `device.attach` 開埠或落盤途中收到 `device.release`（停止收尾時存檔） | 同上 |
+//! | 同上，bind 逾時停在 RECOVERING，之後 `device.release` | 釋出者照這次 release；`by_id` 仍是原值 |
+//! | 欄位不是字串（手動編輯過的 `state.json`） | 補寫原樣寫回 |
+//! | `device.attach` 成功解除釋出，之後再 `device.release` | 新紀錄，記目前綁定的 `by_id` |
+//!
+//! J5「補寫失敗後重試 `device.release` 直接回成功」：
+//!
+//! | 補寫的結果 | 之後 | 預期 |
+//! |---|---|---|
+//! | 失敗 | `device.release`，存檔仍失敗 | 回存檔的錯誤；每次重試都真的存檔 |
+//! | 失敗 | `device.release`，存檔成功 | `already_released:true`，`state.json` 有這筆紀錄 |
+//! | 失敗，舊 handle 還在關閉 | `device.release` | 等關閉完成後存檔，回報存檔結果 |
+//! | 還沒有結果 | `device.release` | 同上，不得先回成功 |
+//! | 成功 | `device.release` | 照舊直接回 `already_released:true`，不再存檔 |
+//! | 失敗 | `device.attach` | 照舊接得上，不因為補寫失敗而被拒 |
+//!
 //! F5「`file.push`／`file.pull` 的工具探測還沒有結果就回工具缺少」。純逾時（始終沒有命中 prompt）本來就回
 //! `TRANSFER_TIMEOUT`；混在一起的是另一種情形：出貨的 brcm prompt 樣式會命中探測命令回顯中的 `2>`，RX 剛好停在那裡時
 //! 引擎以為命令已經做完，讀不到 sentinel 就回 `TARGET_DECODER_MISSING`（Python `_probe_decoder` 同樣）。
@@ -871,6 +894,272 @@ fn g6_failed_release_row_restore_warns() {
         assert!(is_ok(&m.mgr.alias_set(&sid, "renamed").expect("alias")));
         assert_release_persisted(&m, &sid, &before, "之後的存檔");
     }
+}
+
+// ───────────────────────────── J1、J5 ─────────────────────────────
+
+/// 啟動時由 `state.json` 還原的釋出紀錄：`by_id` 記的是宣告裝置的另一個路徑。
+fn alias_row(reason: PyValue) -> ReleasedRow {
+    ReleasedRow {
+        by_id: PyValue::from(A_ALIAS),
+        released_by: PyValue::from("operator"),
+        released_at: PyValue::from("2026-12-01T06:30:00"),
+        reason,
+    }
+}
+
+/// COM0 以 `row` 還原為 RELEASED，板子在線（宣告路徑與別名都在）。
+fn restored_release(row: &ReleasedRow) -> (ManagerRig, String) {
+    let mut loaded = LoadedState::default();
+    loaded.released.insert("t:COM0".into(), row.clone());
+    let m = ManagerRig::with(&manager_yaml(&[SHELL]), loaded, None);
+    persistent_shell(&m.add_device_at(A, A_REAL));
+    m.mgr.update_devices(&board_paths(&m, A, &[A_ALIAS]));
+    m.mgr.bootstrap_attach();
+    m.settle("啟動");
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    assert_eq!(m.state_of(COM).as_deref(), Some("RELEASED"), "前置");
+    assert_eq!(m.load_state_now().released[&sid], *row, "前置：紀錄原樣載入");
+    (m, sid)
+}
+
+/// 同一塊板以 `by_id` 為主要路徑、`aliases` 為其他路徑的掃描結果。
+fn board_paths(m: &ManagerRig, by_id: &str, aliases: &[&str]) -> Vec<(String, DeviceInfo)> {
+    let mut snap = m.snapshot();
+    snap[0].0 = by_id.to_string();
+    snap[0].1.by_id = by_id.to_string();
+    snap[0].1.aliases = aliases.iter().map(ToString::to_string).collect();
+    snap
+}
+
+/// 拔除後只以紀錄裡的路徑插回：釋出仍有效，任何 session 都不得開埠。
+fn assert_replug_stays_closed(m: &ManagerRig, what: &str) {
+    let opens = m.serial.open_attempts(A_REAL);
+    m.mgr.update_devices(&[]);
+    m.settle("拔除");
+    let back = board_paths(m, A_ALIAS, &[]);
+    // 有離線的宣告 target 時，未知名稱要連續幾次掃描都相同才會動態偵測。
+    for _ in 0..3 {
+        m.mgr.update_devices(&back);
+        m.advance(Duration::from_secs(4));
+    }
+    m.settle("以原路徑插回");
+    assert_eq!(m.serial.open_attempts(A_REAL), opens, "{what}：受保護的板子不得開埠");
+}
+
+fn failed_attach(m: &ManagerRig, sid: &str, failures: usize) {
+    m.fs.fail_next_atomic_writes(no_space(), failures);
+    let attach = SessionRequest::DeviceAttach { force: true };
+    assert!(m.mgr.route(sid, attach, RPC).is_err(), "前置：落盤失敗");
+    m.settle("補寫之後");
+}
+
+#[test]
+fn j1_restored_row_keeps_original_by_id_after_rewrite() {
+    let row = alias_row(PyValue::from("manual"));
+    for release_retry in [false, true] {
+        let what = format!("release 重試存檔 {release_retry}");
+        let (m, sid) = restored_release(&row);
+        failed_attach(&m, &sid, if release_retry { 2 } else { 1 });
+        if release_retry {
+            assert!(is_ok(&release(&m.mgr, &sid)), "{what}");
+        } else {
+            assert!(is_ok(&m.mgr.alias_set(&sid, "renamed").expect("alias")));
+        }
+        assert_eq!(m.load_state_now().released[&sid], row, "{what}");
+        assert_replug_stays_closed(&m, &what);
+        assert_eq!(m.load_state_now().released[&sid], row, "{what}：拔插之後");
+    }
+}
+
+/// `device.attach` 開埠途中收到 `device.release`：停止收尾會再存一次釋出紀錄。
+#[test]
+fn j1_release_during_attach_open_keeps_original_by_id() {
+    let row = alias_row(PyValue::from("manual"));
+    let (m, sid) = restored_release(&row);
+    let writes = m.state_writes();
+    m.serial.block_open(A_REAL);
+    std::thread::scope(|scope| {
+        let attach = SessionRequest::DeviceAttach { force: true };
+        let attached = scope.spawn(|| m.mgr.route(&sid, attach, RPC));
+        m.serial.wait_open_attempts(A_REAL, 1, RPC);
+        let released = scope.spawn(|| release(&m.mgr, &sid));
+        wait_until("release 在開埠途中被受理", || {
+            m.mgr.custody_for_test(A).is_some_and(|custody| custody.cancel.is_some())
+        });
+        m.serial.release_open(A_REAL);
+        let reply = attached.join().unwrap().expect("attach 應回覆");
+        assert_eq!(code(&reply).as_deref(), Some("SESSION_RECOVERING"), "前置：{reply:?}");
+        assert!(is_ok(&released.join().unwrap()));
+    });
+    m.settle("release 之後");
+    assert!(m.state_writes() > writes, "前置：收尾有存檔");
+    assert_eq!(m.load_state_now().released[&sid], row);
+    assert_replug_stays_closed(&m, "開埠途中的 release");
+}
+
+#[test]
+fn j1_release_after_bind_timeout_keeps_original_by_id() {
+    let (m, sid) = restored_release(&alias_row(PyValue::from("manual")));
+    let dev = m.serial.device(A_REAL);
+    dev.pause_next_close();
+    m.fs.fail_next_atomic_write(no_space());
+    let attach = SessionRequest::DeviceAttach { force: true };
+    assert!(m.mgr.route(&sid, attach, RPC).is_err(), "前置：落盤失敗");
+    assert!(dev.wait_paused(RPC), "前置：舊 handle 停在關閉途中");
+    let bind = m.mgr.bind(&sid, "/s/by-id/j1-target").expect("bind 應回覆");
+    assert_eq!(code(&bind).as_deref(), Some("SESSION_RECOVERING"), "前置：{bind:?}");
+    assert_eq!(m.state_of(COM).as_deref(), Some("RECOVERING"), "前置");
+    dev.release_pause();
+    m.settle("舊 handle 關閉");
+    assert!(is_ok(&release(&m.mgr, &sid)));
+    m.settle("release 之後");
+    assert_eq!(m.state_of(COM).as_deref(), Some("RELEASED"));
+    assert_eq!(m.load_state_now().released[&sid].by_id, PyValue::from(A_ALIAS));
+    assert_replug_stays_closed(&m, "bind 逾時之後的 release");
+}
+
+/// 手動編輯過的 `state.json`：欄位不是字串時公開欄位是文字，補寫的仍是原值。
+#[test]
+fn j1_rewrite_keeps_non_string_fields() {
+    let row = ReleasedRow {
+        by_id: PyValue::from(A_ALIAS),
+        released_by: PyValue::from(7),
+        released_at: PyValue::from(1_796_000_000_i64),
+        reason: PyValue::from(3),
+    };
+    let (m, sid) = restored_release(&row);
+    failed_attach(&m, &sid, 1);
+    assert!(is_ok(&m.mgr.alias_set(&sid, "renamed").expect("alias")));
+    assert_eq!(m.load_state_now().released[&sid], row);
+}
+
+/// 對照：`device.attach` 解除釋出之後，再次 release 是新紀錄，記目前綁定的裝置。
+#[test]
+fn j1_new_release_after_attach_records_current_binding() {
+    let (m, sid) = restored_release(&alias_row(PyValue::from("manual")));
+    let attach = SessionRequest::DeviceAttach { force: true };
+    assert!(is_ok(&m.mgr.route(&sid, attach, RPC).expect("attach")));
+    m.wait_state(COM, "READY");
+    assert!(is_ok(&release(&m.mgr, &sid)));
+    let saved = m.load_state_now().released[&sid].clone();
+    assert_eq!(saved.by_id, PyValue::from(A));
+    assert_eq!(saved.released_by, PyValue::from("agent:f2"));
+    assert_eq!(saved.reason, PyValue::from("handoff"));
+}
+
+#[test]
+fn j5_release_after_failed_rewrite_really_saves() {
+    let m = ready_rig();
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    assert!(is_ok(&release(&m.mgr, &sid)));
+    let before = released_fields(&m.session(COM));
+    let row = m.load_state_now().released[&sid].clone();
+    failed_attach(&m, &sid, 2);
+    assert!(
+        m.warnings().iter().any(|line| line.contains("釋出紀錄補寫失敗")),
+        "前置：補寫失敗"
+    );
+    let retry = || {
+        let request = SessionRequest::Release {
+            source: "agent:j5".to_string(),
+            reason: PyValue::Null,
+        };
+        m.mgr.route(&sid, request, RPC)
+    };
+    for attempt in 1..=2 {
+        m.fs.fail_next_atomic_write(no_space());
+        let reply = retry();
+        assert!(reply.is_err(), "第 {attempt} 次：沒有存檔就不得回成功 {reply:?}");
+        assert_eq!(released_fields(&m.session(COM)), before, "第 {attempt} 次");
+    }
+    let writes = m.state_writes();
+    let reply = retry().expect("存檔成功");
+    assert_eq!(reply.get("already_released"), Some(&PyValue::Bool(true)), "{reply:?}");
+    assert_eq!(m.state_writes(), writes + 1, "重試真的存檔");
+    assert_eq!(m.load_state_now().released[&sid], row);
+    assert_eq!(released_fields(&m.session(COM)), before);
+}
+
+/// 補寫還沒有結果，或舊 handle 還在關閉時的 release：回報的是自己這次存檔的結果。
+#[test]
+fn j5_release_reports_its_own_save_result() {
+    for (what, rewrite_done, handle_closed) in [
+        ("補寫還沒有結果", false, true),
+        ("補寫失敗、舊 handle 還在關閉", true, false),
+        ("兩者都還沒有結果", false, false),
+    ] {
+        for saved in [true, false] {
+            let what = format!("{what}，存檔成功 {saved}");
+            let mut h = CoreHarness::new(SHELL_PROFILE);
+            h.to_ready();
+            let (first, _) = h.rpc_deferred(SessionRequest::Release {
+                source: "agent:first".into(),
+                reason: PyValue::Null,
+            });
+            let (epoch, stop) = h.pending_stop();
+            h.receipt(epoch, stop).feed();
+            assert!(is_ok(&first.try_recv().expect("release 收尾").unwrap()));
+            h.defer_state_commits();
+            let (_attach, _) = h.rpc_deferred(SessionRequest::DeviceAttach { force: true });
+            let opened = h.opened_bridge(REAL_PATH);
+            h.feed(ControlEvent::BridgeOpened { epoch_hint: 0, result: Ok(opened) });
+            let unrelease = h.pending_state_commit_ids()[0];
+            h.fail_state_commit(unrelease, no_space());
+            let rewrite = h.pending_state_commit_ids();
+            assert_eq!(rewrite.len(), 1, "{what}：前置");
+            let (epoch, stop) = h.pending_stop();
+            if rewrite_done {
+                h.fail_state_commit(rewrite[0], no_space());
+            }
+            if handle_closed {
+                h.receipt(epoch, stop).handle_closed(true).feed();
+            }
+            let (released, _) = h.rpc_deferred(SessionRequest::Release {
+                source: "agent:j5".into(),
+                reason: PyValue::Null,
+            });
+            assert!(released.try_recv().is_err(), "{what}：還沒有存檔結果，不得先回覆");
+            if !handle_closed {
+                h.receipt(epoch, stop).handle_closed(true).feed();
+                assert!(released.try_recv().is_err(), "{what}：還沒有存檔結果");
+            }
+            if !rewrite_done {
+                h.fail_state_commit(rewrite[0], no_space());
+            }
+            let own = h.pending_state_commit_ids();
+            assert_eq!(own.len(), 1, "{what}：release 自己的存檔");
+            if saved {
+                h.complete_state_commit(own[0]);
+            } else {
+                h.fail_state_commit(own[0], no_space());
+            }
+            let reply = released.try_recv().unwrap_or_else(|_| panic!("{what}：應回覆"));
+            assert_eq!(reply.is_ok(), saved, "{what}：{reply:?}");
+        }
+    }
+}
+
+/// 對照：補寫成功後照舊直接回 `already_released`；補寫失敗不擋 `device.attach`。
+#[test]
+fn j5_successful_rewrite_and_later_attach_keep_existing_behavior() {
+    let m = ready_rig();
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    assert!(is_ok(&release(&m.mgr, &sid)));
+    failed_attach(&m, &sid, 1);
+    let writes = m.state_writes();
+    let reply = release(&m.mgr, &sid);
+    assert_eq!(reply.get("already_released"), Some(&PyValue::Bool(true)), "{reply:?}");
+    assert_eq!(m.state_writes(), writes, "補寫已成功，不再存檔");
+
+    let m = ready_rig();
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    assert!(is_ok(&release(&m.mgr, &sid)));
+    failed_attach(&m, &sid, 2);
+    let attach = SessionRequest::DeviceAttach { force: true };
+    let reply = m.mgr.route(&sid, attach, RPC).expect("attach 應回覆");
+    assert!(is_ok(&reply), "{reply:?}");
+    m.wait_state(COM, "READY");
 }
 
 // ───────────────────────────── F5 ─────────────────────────────
