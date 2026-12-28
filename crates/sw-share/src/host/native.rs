@@ -707,19 +707,20 @@ fn serve_control(mut listener: ControlListener, status: Status, stop: Stop, aske
     });
 }
 /// 在獨立執行緒詢問：named pipe 的同步讀取沒有逾時，對方卡住時呼叫端仍要能回報。
-fn ask_running(home: &Home, journal: &Journal, request: Value) -> Option<Value> {
+/// `NotFound` 與 `ConnectionRefused` 表示控制通道沒有人；其他錯誤是有人但沒有給出看得懂的回答。
+fn ask_running(home: &Home, journal: &Journal, request: Value) -> io::Result<Value> {
     let (dir, generation) = (home.work(journal), journal.generation.clone());
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {
-        let ask = || -> Option<Value> {
-            let stream = ControlStream::connect(&dir, &generation, Duration::from_secs(3)).ok()?;
-            let mut stream = BufReader::new(stream);
-            writeln!(stream.get_mut(), "{request}").ok()?;
-            serde_json::from_slice(&read_line(&mut stream, 8192).ok()??).ok()
+        let ask = || -> io::Result<Value> {
+            let mut stream = BufReader::new(ControlStream::connect(&dir, &generation, Duration::from_secs(3))?);
+            writeln!(stream.get_mut(), "{request}")?;
+            let raw = read_line(&mut stream, 8192).ok().flatten().ok_or(io::ErrorKind::InvalidData)?;
+            Ok(serde_json::from_slice(&raw)?)
         };
         let _ = send.send(ask());
     });
-    receive.recv_timeout(Duration::from_secs(5)).ok()?
+    receive.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
 }
 #[cfg(test)]
 thread_local! {
@@ -854,7 +855,7 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
         }
     }
     let Some(_lock) = lock(&home, Duration::from_secs(2))? else {
-        return Err(Failure::new(CLEANUP_PENDING, "已有一場分享正在執行，未開啟任何 COM；請先執行 serialwrap share stop"));
+        return Err(Failure::new(CLEANUP_PENDING, "已有一場分享正在執行，或有另一個命令正在處置上一場；未開啟任何 COM，請先執行 serialwrap share stop"));
     };
     // 前一場沒有留下 RX 時直接清掉；有內容就必須先由使用者決定。
     home.finish(&LogChoice::Ask).map_err(|f| Failure::new(f.code, format!("前一場分享尚未處置，未開啟任何 COM。{}", f.message)))?;
@@ -983,10 +984,10 @@ fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
         }
         if let Ok(Some(journal)) = home.journal() {
             if journal.generation != target {
-                return Err(Failure::new(CLEANUP_PENDING, "要停止的那一場分享已經結束，但現在有另一場正在執行；沒有停止它，也沒有處置它的 RX 紀錄。要停止它請再執行一次 serialwrap share stop"));
+                return Err(Failure::new(CLEANUP_PENDING, "要停止的那一場分享已經結束，但現在有另一場正在執行或處置；沒有停止它，也沒有處置它的 RX 紀錄。要停止它請再執行一次 serialwrap share stop"));
             }
             if !asked {
-                if let Some(answer) = ask_running(home, &journal, json!({"op":"stop","log":*choice != LogChoice::Ask})) {
+                if let Ok(answer) = ask_running(home, &journal, json!({"op":"stop","log":*choice != LogChoice::Ask})) {
                     // 舊版的回覆沒有 `com`；只有明確說還沒選定才算。
                     let choosing = answer.get("com").is_some_and(Value::is_null);
                     say(if choosing { "已要求停止；那個視窗還在等候選擇 COM，沒有開啟任何 COM。" } else { "已要求停止，正在撤銷授權並釋放 COM……" });
@@ -995,7 +996,7 @@ fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
             }
         }
         if Instant::now() >= end {
-            return Err(Failure::new(CLEANUP_PENDING, "分享尚未在期限內停止；請回到分享的視窗按 Ctrl+C，或關閉該視窗後再執行一次 share stop"));
+            return Err(Failure::new(CLEANUP_PENDING, "沒有在期限內等到分享停止，或有另一個命令正在處置它的 RX 紀錄；請回到那個視窗完成或按 Ctrl+C，或關閉該視窗後再執行一次 share stop"));
         }
     };
     // 等鎖的時候可能已經換了一場。從這裡到處置完成都持有鎖，記錄不會再換。
@@ -1015,16 +1016,35 @@ fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
     }
     done.map_err(|f| if f.message.contains(HOW) { Failure::new(f.code, format!("分享已停止，但{}", f.message)) } else { f })
 }
+/// 正在分享的由它自己回答；沒有人持有鎖時，記錄就是全部的事實。其餘只說證明得了的事，不猜測持有鎖的是誰。
 fn status(site: &Site) -> Result<Value, Failure> {
     let idle = json!({"ok":true,"active":false,"log_pending":false});
+    let pending = |journal: Journal| json!({"ok":true,"active":false,"log_pending":true,"com":journal.com});
     let Some(home) = site.home()? else { return Ok(idle) };
-    let journal = home.journal()?;
-    if lock(&home, Duration::ZERO)?.is_some() {
-        // 沒選定 COM 就中斷的那一場沒有紀錄要處置，下一次分享或停止時會自動清掉。
-        return Ok(journal.filter(|j| !j.com.is_empty()).map_or(idle, |j| json!({"ok":true,"active":false,"log_pending":true,"com":j.com})));
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(_held) = lock(&home, Duration::ZERO)? {
+            // 沒選定 COM 就中斷的那一場沒有紀錄要處置，下一次分享或停止時會自動清掉。
+            return Ok(home.journal()?.filter(|j| !j.com.is_empty()).map_or(idle, pending));
+        }
+        if let Some(journal) = home.journal()? {
+            match ask_running(&home, &journal, json!({"op":"status"})) {
+                Ok(answer) => return Ok(answer),
+                // 控制通道先於隔離 daemon 建立，而且分享結束前一直有人；已有 WAL 而通道沒有人，那一場就已經結束。
+                Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
+                    && home.work(&journal).join("daemon").join("wal").is_dir() => {
+                    say(&format!("{} 的分享已經結束，另一個命令正在處置它的 RX 紀錄；請回到那個視窗完成。", journal.com));
+                    return Ok(pending(journal));
+                }
+                Err(_) => {}
+            }
+        }
+        // 查詢、停止與剛啟動的分享只會短暫持有鎖而沒有回答；等一下就能確定。
+        if Instant::now() >= end {
+            return Err(Failure::new(CLEANUP_PENDING, "有另一個命令正在處理分享（可能正在啟動、停止或處置 RX 紀錄），無法確認狀態；請稍後再執行一次 serialwrap share status"));
+        }
+        thread::sleep(Duration::from_millis(100));
     }
-    let answer = journal.as_ref().and_then(|j| ask_running(&home, j, json!({"op":"status"})));
-    Ok(answer.unwrap_or_else(|| json!({"ok":true,"active":true,"phase":"starting","com":journal.map(|j| j.com).filter(|com| !com.is_empty())})))
 }
 
 #[cfg(test)]
