@@ -1470,9 +1470,15 @@ def _parse_shell_arg(value: str) -> str:
     return shlex.split(value)[0]
 
 
+#: 傳檔命令結尾印結果標記的部分：Python 與 0.5.2 以前只在成功時印，Rust 0.5.3 起成敗都印。
+_RESULT_MARK_RE = re.compile(
+    r" && (?:printf '%s\\n' 'SW_XFER_[A-Z0-9_]+_'\$\(\(6\*7\)\)|: end; echo 'SW_XFER_[A-Z0-9_]+_'\$\(\(42\+\$\?\)\))\Z"
+)
+
+
 def _command_body(command: str) -> str:
-    """去掉結尾印結果標記的部分：Python 以 ` && printf` 接標記，Rust 0.5.3 起以 `; printf` 接（成敗都印）。"""
-    return re.split(r" &&|; printf ", command, maxsplit=1)[0]
+    """去掉結尾印結果標記的部分；檔名裡相同的文字不受影響。"""
+    return _RESULT_MARK_RE.sub("", command)
 
 
 def _target_command(command: str, files: dict[str, bytes], root: Path) -> tuple[bytes | None, bool]:
