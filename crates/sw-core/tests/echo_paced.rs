@@ -94,7 +94,7 @@ fn echo_stall_sends_one_cancel_line_only() {
     // 21 bytes → base64 28 字元 → chunk 命令 125 字元：恰兩段（64＋61），停在第二段時全部 slice 已送出。
     let data = b"hello world, echo pac".to_vec();
     let tmp = "/tmp/.sw_upload_aaaaaaaaaaaa";
-    let chunk = t::chunk_command(&t::b64encode(&data), "base64", ">", tmp).unwrap();
+    let chunk = t::with_status(&t::chunk_command(&t::b64encode(&data), "base64", ">", tmp).unwrap());
     assert!(chunk.chars().count() > 64, "chunk 命令須超過一段");
     assert!(chunk.chars().count() <= 128, "chunk 命令須恰兩段");
     let task = rig.spawn(move |port| {

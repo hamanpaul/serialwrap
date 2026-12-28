@@ -62,7 +62,7 @@ fn human_wal_rows(r: &ServiceRig, payload_b64: &str) -> usize {
 }
 
 fn words(command: &str) -> Vec<String> {
-    command.split(' ').map(|word| word.replace('\'', "")).collect()
+    command.split(' ').map(|word| word.replace('\'', "").trim_end_matches(';').to_string()).collect()
 }
 
 fn run_remote_shell(fs: &RemoteFs, command: &str) -> String {

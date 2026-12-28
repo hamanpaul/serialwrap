@@ -70,17 +70,17 @@
 //! F5「`file.push`／`file.pull` 的工具探測還沒有結果就回工具缺少」。純逾時（始終沒有命中 prompt）本來就回
 //! `TRANSFER_TIMEOUT`；混在一起的是另一種情形：出貨的 brcm prompt 樣式會命中探測命令回顯中的 `2>`，RX 剛好停在那裡時
 //! 引擎以為命令已經做完，讀不到 sentinel 就回 `TARGET_DECODER_MISSING`（Python `_probe_decoder` 同樣）。
-//! 只有回顯之後的 prompt 才能證明目標確實沒有工具（`docs/refine/198-transfer-delivery.md`「工具探測與 fallback」）：
+//! 只有這筆命令自己印出的失敗標記才能證明目標確實沒有工具（規則見 `v053_final_bugs2.rs` J2～J4）：
 //!
 //! | 第一次命中 prompt 時的 RX | 之後 | 預期 |
 //! |---|---|---|
 //! | 回顯停在 `2>`（含板子在 `2>` 後以 `\n` 折行，之後每次比對都命中） | sentinel 與 prompt 到齊 | 照常傳輸 |
-//! | 同上 | 回顯走完、只有 prompt | `TARGET_DECODER_MISSING`／`TARGET_ENCODER_MISSING` |
-//! | 同上 | shell 錯誤與 prompt | `TRANSFER_PROBE_FAILED` |
-//! | 同上 | 不再有輸出，或輸出不完整 | 探測的總期限到期回 `TRANSFER_TIMEOUT`；每段回顯不重新起算 |
-//! | 同上，命中之後、讀 RX 之前又來了一部分結果 | 其餘結果與 prompt 到齊 | 照常傳輸 |
-//! | 回顯之後的 prompt，沒有 sentinel（含回顯被截短的目標） | — | 照舊立即回工具缺少 |
-//! | 只有 prompt、看不到回顯，沒有 sentinel（不回顯的目標） | 1 秒內沒有回顯 | 回工具缺少（等待的原因見 `v053_final_bugs2.rs` G2） |
+//! | 同上 | 回顯走完、失敗標記與 prompt | 立即回 `TARGET_DECODER_MISSING`／`TARGET_ENCODER_MISSING` |
+//! | 同上 | shell 錯誤與 prompt，沒有標記 | 探測的總期限到期回 `TRANSFER_PROBE_FAILED` |
+//! | 同上 | 不再有輸出、只有 prompt，或輸出不完整 | 探測的總期限到期回 `TRANSFER_TIMEOUT`；每段回顯不重新起算 |
+//! | 等待因別筆命令遲到的標記而返回，讀 RX 之前又來了一部分結果 | 其餘結果與 prompt 到齊 | 照常傳輸 |
+//! | 失敗標記與 prompt（含回顯被截短、不回顯的目標） | — | 立即回工具缺少 |
+//! | 有沒有回顯都一樣：只有 prompt，沒有任何標記 | — | 不能證明缺少工具；探測的總期限到期回 `TRANSFER_TIMEOUT` |
 //! | 回顯之後的 prompt 與 sentinel，讀 RX 之前又來了 log 蓋住 prompt | — | 照舊採用 sentinel |
 //!
 //! F3「ConsoleHub 不存在或已結束時 `session.console-attach`」。ConsoleHub 是轉送 console 與 UART 的執行緒；沒有它，交出去的
@@ -1183,10 +1183,10 @@ impl Xfer {
 
     /// 探測命令的回顯，在每個 `2>` 之後切開：`(第一段, 第二段, 其餘)`。
     fn echo(self) -> (String, String, String) {
-        let cmd = match self {
+        let cmd = templates::with_status(&match self {
             Xfer::Push => templates::decoder_probe_command(),
             Xfer::Pull => templates::encoder_probe_command(),
-        };
+        });
         let mut cuts = cmd.match_indices("2>").map(|(at, hit)| at + hit.len());
         let (first, second) = (cuts.next().expect("2>"), cuts.next().expect("2>"));
         (
@@ -1200,6 +1200,14 @@ impl Xfer {
         match self {
             Xfer::Push => templates::DECODER_B64_SENTINEL,
             Xfer::Pull => templates::ENCODER_B64_SENTINEL,
+        }
+    }
+
+    /// 兩種工具都沒有時印出的標記。
+    fn failure_mark(self) -> &'static str {
+        match self {
+            Xfer::Push => "SW_XFER_DECODER_OPENSSL_43",
+            Xfer::Pull => "SW_XFER_ENCODER_OPENSSL_43",
         }
     }
 
@@ -1300,13 +1308,15 @@ fn f5_echo_paused_at_redirect_still_finds_the_tool() {
     }
 }
 
+/// 等待返回之後、讀 RX 之前才抵達的半個標記：不是結論，也不能漏看。讓等待返回的是上一次傳輸的清理遲到的標記。
 #[test]
 fn f5_result_arriving_right_after_the_hit_is_not_a_verdict() {
     for way in Xfer::BOTH {
         let (first, second, rest) = way.echo();
         let (head, tail) = way.sentinel().split_at(9);
-        let mut script = RxScript::of(&[&first, &format!("{tail}\r\n# ")]);
-        script.after_first_hit = Some(format!("{second}{rest}\r\n{head}"));
+        let late = format!("SW_XFER_CLEANUP_42\r\n# {first}{second}{rest}\r\n");
+        let mut script = RxScript::of(&[&late, &format!("{tail}\r\n# ")]);
+        script.after_first_hit = Some(head.into());
         assert_probe(way, "命中之後又來了一部分結果", script, Ok(()));
     }
 }
@@ -1354,40 +1364,37 @@ fn f5_echo_paused_at_redirect_without_result_times_out() {
     }
 }
 
-/// 對照：回顯之後的 prompt 仍然證明目標沒有工具，而且立即回覆。看不到回顯時，那個 prompt 可能是前一筆命令遲到的
-/// （`v053_final_bugs2.rs` G2），所以先等 1 秒看有沒有回顯。
+/// 對照：探測做完、兩種工具都沒有時立即回覆，不論回顯與 prompt 的樣子；證據是失敗標記。同樣的輸出少了標記，就只剩 prompt，
+/// 那可能是前一筆命令遲到的（`v053_final_bugs2.rs` G2），不得回工具缺少。
 #[test]
 fn f5_prompt_after_the_echo_still_means_tool_missing() {
     for way in Xfer::BOTH {
         let (first, second, rest) = way.echo();
         let echo = format!("{first}{second}{rest}");
         let cut = &echo[..100];
-        let missing = Err(way.missing());
-        let echo_wait = Duration::from_secs(1).as_nanos() as u64;
-        for (what, segments, elapsed) in [
-            ("完整回顯", vec![format!("{echo}\r\n# ")], 0),
-            (
-                "回顯停在 `2>` 再走完",
-                vec![first.clone(), second.clone(), format!("{rest}\r\n# ")],
-                0,
-            ),
-            (
-                "`2>` 後折行",
-                vec![format!("{first}\n{second}{rest}\r\n"), "> ".into()],
-                0,
-            ),
-            ("不回顯，prompt 是 `>`", vec!["> ".into()], echo_wait),
-            ("不回顯，prompt 有前綴", vec!["root@host:/# ".into()], echo_wait),
-            ("回顯被截短", vec![format!("{cut}\r\n# ")], 0),
+        for (what, segments) in [
+            ("完整回顯", vec![format!("{echo}\r\n"), "# ".into()]),
+            ("回顯停在 `2>` 再走完", vec![first.clone(), second.clone(), format!("{rest}\r\n"), "# ".into()]),
+            ("`2>` 後折行", vec![format!("{first}\n{second}{rest}\r\n"), "> ".into()]),
+            ("不回顯，prompt 是 `>`", vec![String::new(), "> ".into()]),
+            ("不回顯，prompt 有前綴", vec![String::new(), "root@host:/# ".into()]),
+            ("回顯被截短", vec![format!("{cut}\r\n"), "# ".into()]),
             (
                 "回顯帶 ANSI 與折行",
-                vec![format!("{first}\x1b[K \r{second}\r\n{rest}\r\n\x1b[0m> ")],
-                0,
+                vec![format!("{first}\x1b[K \r{second}\r\n{rest}\r\n\x1b[0m"), "> ".into()],
             ),
         ] {
-            let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-            let sh = assert_probe(way, what, RxScript::of(&segments), missing);
-            assert_eq!(sh.now_ns, elapsed, "{way:?}：{what}：不必等到期限");
+            let (prompt, output) = segments.split_last().expect("prompt");
+            for (what, mark, expect, elapsed) in [
+                (what.to_string(), format!("{}\r\n", way.failure_mark()), way.missing(), Duration::ZERO),
+                (format!("{what}，沒有標記"), String::new(), "TRANSFER_TIMEOUT", PROBE_TIMEOUT),
+            ] {
+                let last = format!("{mark}{prompt}");
+                let mut all: Vec<&str> = output.iter().map(String::as_str).collect();
+                all.push(&last);
+                let sh = assert_probe(way, &what, RxScript::of(&all), Err(expect));
+                assert_eq!(sh.now_ns, elapsed.as_nanos() as u64, "{way:?}：{what}：花費的時間");
+            }
         }
     }
 }
@@ -1439,7 +1446,7 @@ fn f5_push_over_uart_survives_echo_paused_at_redirect() {
     assert!(reply.try_recv().is_err(), "還沒有探測結果，不得先回覆");
     assert_eq!(
         x.peer.tx_len(),
-        templates::decoder_probe_command().len() + 1,
+        templates::with_status(&templates::decoder_probe_command()).len() + 1,
         "只送出探測命令"
     );
 

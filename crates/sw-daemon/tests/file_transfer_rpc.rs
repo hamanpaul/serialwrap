@@ -27,24 +27,24 @@ fn wire(d: &PyDict) -> String {
     pyjson::dumps(&PyValue::Dict(d.clone()), &pyjson::RPC_WIRE)
 }
 
-/// 去掉 shell 單引號的詞（測試路徑與 base64 皆不含空白）。
+/// 去掉 shell 單引號與結尾 `;` 的詞（測試路徑與 base64 皆不含空白）。
 fn words(cmd: &str) -> Vec<String> {
-    cmd.split(' ').map(|w| w.replace('\'', "")).collect()
+    cmd.split(' ').map(|w| w.replace('\'', "").trim_end_matches(';').to_string()).collect()
 }
 
 /// busybox shell 的最小解譯（只認 T3 樣板）；回傳 prompt 之前的輸出。
 fn mini_shell(fs: &Fs, cmd: &str) -> String {
-    if cmd == t::decoder_probe_command() {
+    if cmd == t::with_status(&t::decoder_probe_command()) {
         return format!("{}\r\n", t::DECODER_B64_SENTINEL);
     }
-    if cmd == t::encoder_probe_command() {
+    if cmd == t::with_status(&t::encoder_probe_command()) {
         return format!("{}\r\n", t::ENCODER_B64_SENTINEL);
     }
     let w = words(cmd);
     let mut fs = fs.lock().unwrap();
     match w.first().map(String::as_str) {
         Some("printf") if w.get(1).map(String::as_str) == Some("%s") => {
-            // printf '%s' <b64> | base64 -d <op> <path> && ...
+            // printf '%s' <b64> | base64 -d <op> <path>; ...
             let data = a2b_base64_lenient(w[2].as_bytes()).expect("chunk base64");
             let (op, path) = (w[6].as_str(), w[7].clone());
             if op == ">" {

@@ -170,15 +170,15 @@ fn mutating_methods() -> Vec<String> {
 type Fs = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
 
 fn words(cmd: &str) -> Vec<String> {
-    cmd.split(' ').map(|w| w.replace('\'', "")).collect()
+    cmd.split(' ').map(|w| w.replace('\'', "").trim_end_matches(';').to_string()).collect()
 }
 
 /// busybox shell 的最小解譯（只認 T3 樣板；同 `file_transfer_rpc.rs`）；回傳 prompt 之前的輸出。
 fn mini_shell(fs: &Fs, cmd: &str) -> String {
-    if cmd == t::decoder_probe_command() {
+    if cmd == t::with_status(&t::decoder_probe_command()) {
         return format!("{}\r\n", t::DECODER_B64_SENTINEL);
     }
-    if cmd == t::encoder_probe_command() {
+    if cmd == t::with_status(&t::encoder_probe_command()) {
         return format!("{}\r\n", t::ENCODER_B64_SENTINEL);
     }
     let w = words(cmd);

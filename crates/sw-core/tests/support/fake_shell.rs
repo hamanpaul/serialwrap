@@ -25,8 +25,8 @@ pub struct ShellCaps {
     pub echo_stall_after_chars: Option<usize>,
     pub corrupt_md5: bool,
     pub mv_fails: bool,
-    /// 某 cmd_id 後綴不回 prompt。
-    pub drop_prompt_on: Option<&'static str>,
+    /// cmd_id 以此結尾的命令停在執行中：只有回顯，沒有輸出（也就沒有結果標記）、沒有 prompt。
+    pub stall_on: Option<&'static str>,
     pub inject_noise: Option<String>,
     /// 第 n 次（1 起算，含被拒的嘗試）送出回 `TxRejected`。
     pub reject_on_send_n: Option<(usize, TxRejection)>,
@@ -99,7 +99,7 @@ impl ShellCaps {
             echo_stall_after_chars: None,
             corrupt_md5: false,
             mv_fails: false,
-            drop_prompt_on: None,
+            stall_on: None,
             inject_noise: None,
             reject_on_send_n: None,
             probe_shell_error: false,
@@ -388,24 +388,34 @@ impl FakeShell {
         if let Some(noise) = &self.caps.inject_noise {
             out.push_str(noise);
         }
+        if self.caps.stall_on.is_some_and(|suffix| cmd_id.is_some_and(|id| id.ends_with(suffix))) {
+            return out;
+        }
         out.push_str(&self.run(cmd));
-        let suppressed = std::mem::take(&mut self.suppress_prompt);
-        let dropped = suppressed
-            || match (self.caps.drop_prompt_on, cmd_id) {
-                (Some(suffix), Some(id)) => id.ends_with(suffix),
-                _ => false,
-            };
-        if !dropped {
+        if !std::mem::take(&mut self.suppress_prompt) {
             out.push_str("# ");
         }
         out
     }
 
+    /// 命令的輸出。結尾是 `printf '%s\n' '<前綴>'$((42+$?))` 的命令（[`t::with_status`]）不論成敗都印標記；命令本身有語法
+    /// 錯誤時整行都不執行，沒有標記。
     fn run(&mut self, cmd: &str) -> String {
-        if cmd == t::decoder_probe_command() {
+        let mut out = self.run_body(cmd);
+        if let Some(prefix) = status_mark(cmd) {
+            if !out.contains("syntax error") && !out.ends_with("_42\n") {
+                out.push_str(&format!("{prefix}43\n"));
+            }
+        }
+        out
+    }
+
+    fn run_body(&mut self, cmd: &str) -> String {
+        let is = |template: &str| cmd == template || cmd == t::with_status(template);
+        if is(&t::decoder_probe_command()) {
             return self.probe(cmd, "SW_XFER_DECODER_B64_42", "SW_XFER_DECODER_OPENSSL_42");
         }
-        if cmd == t::encoder_probe_command() {
+        if is(&t::encoder_probe_command()) {
             return self.probe(cmd, "SW_XFER_ENCODER_B64_42", "SW_XFER_ENCODER_OPENSSL_42");
         }
         if let Some(rest) = cmd.strip_prefix("printf '%s' ") {
@@ -561,7 +571,13 @@ impl FakeShell {
     }
 }
 
-/// 解析一個 shell 詞（支援 `'…'`、`"…"`、裸字元拼接），回傳 (值, 剩餘)。
+/// 不論成敗都印標記的命令（[`t::with_status`]）所用的標記前綴；其他命令為 `None`。
+pub fn status_mark(cmd: &str) -> Option<&str> {
+    let (head, _) = cmd.rsplit_once("'$((42+$?))")?;
+    head.rsplit_once('\'').map(|(_, prefix)| prefix)
+}
+
+/// 解析一個 shell 詞（支援 `'…'`、`"…"`、裸字元拼接；遇到空白或 `;` 結束），回傳 (值, 剩餘)。
 fn unquote_first(s: &str) -> (String, &str) {
     let mut out = String::new();
     let mut i = 0;
@@ -578,7 +594,7 @@ fn unquote_first(s: &str) -> (String, &str) {
                 out.push_str(&s[i + 1..j]);
                 i = j + 1;
             }
-            ' ' => break,
+            ' ' | ';' => break,
             _ => {
                 out.push(c);
                 i += c.len_utf8();

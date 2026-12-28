@@ -29,7 +29,8 @@ _META_KEYS = ("id", "version", "code_fingerprint")
 QUIET_HINT = "boot quiet window 進行中（疑似板卡自發重開機）；等 session 重新確認 READY 後重送"
 PASSTHROUGH_HINT = "passthrough profile 不支援 file.push／file.pull；請使用互動 console。"
 # 背景 job 於命令完成後才印出 boot banner（`\125` 為 `U`，使命令回顯本身不含 banner 字樣）；之後無 prompt，quiet 持續。
-# decoder probe 命令（`_decoder_probe_command()`，282 字元）＋換行：echo-ACK 只作用於其後的 chunk 命令。
+# decoder probe 命令（`_decoder_probe_command()`，282 字元）＋換行：echo-ACK 只作用於其後的 chunk 命令。Rust 0.5.3 起的
+# probe 短 3 個字元，停止回顯的位置因此在 chunk 的第 103 個字元，仍在同一個 echo slice（64～128）內。
 PROBE_LINE_BYTES = 283
 BANNER_JOB = "(sleep 0.5; printf '\\125-Boot 2024.04 (Jan 01 2024 - 00:00:00 +0000)\\r\\n') &"
 

@@ -5,8 +5,7 @@
 //! 等待一律以事件或虛擬時鐘為準，不以實際經過的時間判定。
 //!
 //! G1「檔案傳輸各階段把命令回顯裡的字元當成 prompt」、G2「前一筆命令的 prompt 遲到」。每個階段（工具探測、chunk、md5、
-//! mv、清理、pull 本體）都是「送出一筆命令，等它做完」，共用同一套判定。每筆命令成功時最後都會印出結果標記
-//! （`…_42` 或 pull 的結束標記），標記只有命令執行之後才會出現；失敗時沒有標記，只能靠 prompt 判斷命令已經做完：
+//! mv、清理、pull 本體）都是「送出一筆命令，等它做完」，共用同一套判定（規則見下方 J2～J4）：
 //!
 //! | 命中 prompt 時的 RX | 之後 | 預期 |
 //! |---|---|---|
@@ -14,19 +13,17 @@
 //! | 結果標記，prompt 剛好被 log 蓋住 | — | 照舊立即採用結果 |
 //! | 結果標記，但命中的 prompt 都在標記之前 | prompt 到齊 | 等到 prompt 才完成，不提早送下一筆 |
 //! | 同上 | prompt 一直沒有出現（例如和 log 黏在一起） | 至多再等 1 秒就採用結果，不等到期限 |
-//! | 命令失敗的 prompt 之後來了 log，頭幾個字剛好和命令開頭相同 | log 的其餘部分 | 不當成回顯重新開始；照失敗回覆 |
+//! | 失敗標記與 prompt 之後來了 log，頭幾個字剛好和命令開頭相同 | log 的其餘部分 | 不當成回顯重新開始；照失敗回覆 |
 //! | 停在回顯中的 prompt 字元（`>`、`#`、`'…'$`），含該處折行而之後每次都命中 | 回顯走完、結果到齊 | 照常傳輸，不提早送下一筆 |
-//! | 同上 | 命令失敗，只有 prompt | 該階段原有的失敗碼，立即回覆 |
+//! | 同上 | 命令失敗：失敗標記與 prompt | 該階段原有的失敗碼，立即回覆 |
 //! | 同上 | 不再有輸出 | 該階段原有的逾時碼，期限不重新起算 |
 //! | 只有遲到的 prompt（可能連著前一筆命令的輸出），還沒有回顯 | 回顯開始 | 不算數；等這筆命令自己的結果 |
 //! | 遲到的 prompt 與回顯的開頭一起到 | 其餘回顯與結果 | 同上 |
-//! | 只有 prompt、沒有回顯，也沒有結果 | 1 秒內沒有回顯（板子不回顯） | 滿 1 秒就當作命令做完；期間的 log 不延長、也不會讓它一直等 |
+//! | 失敗標記與 prompt、沒有回顯（板子不回顯） | — | 該階段原有的失敗碼，立即回覆 |
+//! | 只有 prompt、沒有回顯，也沒有結果 | 任何 log | 等到期限；log 不延長 |
 //!
-//! 最後一列是 G2 的必要代價：只收到一個 prompt 時，「遲到的 prompt」和「不回顯的板子已經做完」看起來完全相同，只能看
-//! 接下來有沒有回顯。只影響不回顯的板子而且命令失敗的時候。
-//!
-//! J2～J4「這一筆命令何時算做完」。G1、G2 仍靠回顯與 prompt 推論失敗，板子不回顯、回答較慢，或 log 蓋住 prompt 時還是會
-//! 判錯。改成一條規則，每個階段共用：**看到這筆命令自己印出的結果標記才算做完**。標記在回顯裡是拆開寫的，只有命令執行
+//! J2～J4「這一筆命令何時算做完」。G1、G2 原本靠回顯與 prompt 推論失敗，板子不回顯、回答較慢，或 log 蓋住 prompt 時還是
+//! 會判錯。改成一條規則，每個階段共用：**看到這筆命令自己印出的結果標記才算做完**。標記在回顯裡是拆開寫的，只有命令執行
 //! 之後才會完整出現；成功與失敗都會印（失敗時數字不是 42）。prompt 只決定什麼時候送下一筆：標記之後至多再等 1 秒。每次
 //! 醒來（條件命中、任何新 RX、期限到）都先判定，再決定繼續等或推進讀取位置。
 //!
@@ -82,7 +79,7 @@ fn code(reply: &PyDict) -> Option<String> {
 
 /// 出貨 `brcm-template` 的 prompt 樣式（`sw_core/assets/profiles/default.yaml`）。
 const BRCM: &str = r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$";
-/// 只看結尾字元的常見寫法；命令裡的 `'…_'$((6*7))` 停在 `$` 時會命中。
+/// 只看結尾字元的常見寫法；命令裡的 `'…_'$((42+$?))` 停在 `$` 時會命中。
 const TAIL: &str = r"[$#>]\s*$";
 /// 不看行尾的樣式：遲到的 prompt 會一直命中。
 const OPEN: &str = r"(?m)^(?:root@t:[^\r\n#]*)?# ";
@@ -145,7 +142,7 @@ impl Stage {
         }
     }
 
-    /// 這個階段的命令失敗（沒有結果標記）時的錯誤碼。
+    /// 這個階段的命令失敗時的錯誤碼。
     fn failed(self) -> &'static str {
         match self {
             Stage::PushProbe => "TARGET_DECODER_MISSING",
@@ -153,8 +150,13 @@ impl Stage {
             Stage::PushMd5 | Stage::PullMd5 => "CHECKSUM_VERIFY_FAILED",
             Stage::Mv => "MOVE_FAILED",
             Stage::PullProbe => "TARGET_ENCODER_MISSING",
-            Stage::PullBody => "PULL_PARSE_FAILED",
+            Stage::PullBody => "TARGET_ENCODER_FAILED",
         }
+    }
+
+    /// 命令執行失敗時的輸出與 prompt：錯誤訊息、失敗標記。
+    fn failure(self) -> String {
+        format!("sh: failed\r\n{}\r\n# ", self.failure_mark())
     }
 
     /// 這個階段等不到命令做完時的錯誤碼。
@@ -246,7 +248,7 @@ impl Run {
 
 /// 回顯中會命中 `prompt` 的位置：`(樣式, 命令在該處之前的長度)`。
 fn pauses(cmd: &str) -> Vec<(&'static str, usize)> {
-    // 每筆命令都以 `'SW_XFER_…_'$((6*7))` 這類標記結尾。
+    // 每筆命令都以 `'SW_XFER_…_'$((42+$?))` 這類標記結尾。
     let mut found = vec![(TAIL, cmd.rfind("'$((").expect("結果標記") + 2)];
     if let Some(at) = cmd.find("#1.bin") {
         found.push((BRCM, at + 1));
@@ -265,11 +267,11 @@ fn at_once(segments: &[&str]) -> RxScript {
     RxScript::of(segments)
 }
 
-/// 對每個階段、回顯中每個會命中的位置跑一次。`timeline` 收到 `(停住前的回顯, 其餘回顯, 輸出與 prompt)`。
+/// 對每個階段、回顯中每個會命中的位置跑一次。`timeline` 收到 `(階段, 停住前的回顯, 其餘回顯, 輸出與 prompt)`。
 fn each_pause(
     what: &str,
     stages: &[Stage],
-    timeline: fn(&str, &str, &str) -> RxScript,
+    timeline: fn(Stage, &str, &str, &str) -> RxScript,
     expect: fn(Stage) -> (Result<(), &'static str>, Duration),
 ) {
     for &stage in stages {
@@ -283,7 +285,7 @@ fn each_pause(
                         let re = sw_proto::pyre::compile(prompt, sw_proto::pyre::PyFlags(0)).unwrap();
                         assert!(re.search(&cmd[..cut]).is_some(), "前提：停住的回顯會命中 {prompt}：{}", &cmd[..cut]);
                         seen.store(true, std::sync::atomic::Ordering::SeqCst);
-                        timeline(&cmd[..cut], &cmd[cut..], out)
+                        timeline(stage, &cmd[..cut], &cmd[cut..], out)
                     }
                     None => at_once(&[&format!("{cmd}\r\n{out}")]),
                 }
@@ -307,13 +309,13 @@ fn g1_echo_paused_at_prompt_char_waits_for_the_result() {
     each_pause(
         "停在 prompt 字元",
         &Stage::ALL,
-        |head, rest, out| at_once(&[head, &format!("{rest}\r\n{out}")]),
+        |_, head, rest, out| at_once(&[head, &format!("{rest}\r\n{out}")]),
         normal,
     );
     each_pause(
         "停住之後逐段抵達",
         &Stage::ALL,
-        |head, rest, out| {
+        |_, head, rest, out| {
             let (a, b) = out.split_at(out.len() / 2);
             at_once(&[head, &format!("{rest}\r\n"), a, b])
         },
@@ -323,7 +325,7 @@ fn g1_echo_paused_at_prompt_char_waits_for_the_result() {
     each_pause(
         "停住處折行",
         &Stage::ALL,
-        |head, rest, out| {
+        |_, head, rest, out| {
             let (a, b) = out.split_at(out.len() / 2);
             at_once(&[&format!("{head}\n"), &format!("{rest}\r\n{a}"), b])
         },
@@ -347,7 +349,7 @@ fn g1_result_without_prompt_waits_for_the_prompt() {
     each_pause(
         "prompt 比結果晚到",
         &Stage::ALL,
-        |head, rest, out| {
+        |_, head, rest, out| {
             let body = out.strip_suffix("# ").expect("prompt");
             at_once(&[&format!("{head}\n{rest}\r\n{body}"), "# "])
         },
@@ -376,7 +378,7 @@ fn g1_failure_after_paused_echo_is_reported_at_once() {
     each_pause(
         "停住之後命令失敗",
         &Stage::ALL,
-        |head, rest, _| at_once(&[head, &format!("{rest}\r\nsh: failed\r\n# ")]),
+        |stage, head, rest, _| at_once(&[head, &format!("{rest}\r\n{}", stage.failure())]),
         |stage| (Err(stage.failed()), Duration::ZERO),
     );
 }
@@ -387,7 +389,7 @@ fn g1_echo_paused_forever_times_out_with_the_stage_code() {
     each_pause(
         "停住之後不再有結果",
         &Stage::ALL,
-        |head, rest, _| script(&[(Duration::ZERO, head.into()), (Duration::from_secs(6), rest[..3].into())]),
+        |_, head, rest, _| script(&[(Duration::ZERO, head.into()), (Duration::from_secs(6), rest[..3].into())]),
         |stage| (Err(stage.timed_out()), TIMEOUT),
     );
 }
@@ -421,13 +423,15 @@ fn g2_late_prompt_before_the_echo_is_not_the_result() {
     }
 }
 
-/// 遲到的 prompt 之後命令真的失敗：以自己的 prompt 為準，立即回覆。
+/// 遲到的 prompt 之後命令真的失敗：以自己的失敗標記為準，立即回覆。
 #[test]
 fn g2_failure_after_late_prompt_is_reported_at_once() {
     for stage in Stage::ALL {
         for prompt in [BRCM, OPEN] {
-            let run = stage.run(prompt, |cmd, _| {
-                at_once(&["permission denied\r\n# ", cmd, "\r\nsh: failed\r\n", "# "])
+            let run = stage.run(prompt, move |cmd, _| {
+                let failure = stage.failure();
+                let body = failure.strip_suffix("# ").expect("prompt");
+                at_once(&["permission denied\r\n# ", cmd, &format!("\r\n{body}"), "# "])
             });
             run.assert("遲到的 prompt 之後命令失敗", Err(stage.failed()), Duration::ZERO);
         }
@@ -456,37 +460,36 @@ fn g2_board_without_echo_succeeds_at_once() {
     }
 }
 
-/// 不回顯的板子：命令失敗時滿 1 秒回覆原有的失敗碼；期間的 log 不延長，也不會讓它一直等。
+/// 不回顯的板子：命令失敗時立即回覆原有的失敗碼（失敗標記就是證據，不必等回顯）。沒有標記、只有 prompt 就不是這筆命令的
+/// 結果：等到期限，期間的 log 不延長。
 #[test]
 fn g2_board_without_echo_reports_failure_after_the_echo_wait() {
     for stage in Stage::ALL {
         for prompt in [BRCM, OPEN] {
-            let run = stage.run(prompt, |_, _| at_once(&["sh: failed\r\n# "]));
-            run.assert("不回顯而且失敗", Err(stage.failed()), ECHO_WAIT);
+            let run = stage.run(prompt, move |_, _| at_once(&[&stage.failure()]));
+            run.assert("不回顯而且失敗", Err(stage.failed()), Duration::ZERO);
             let run = stage.run(prompt, |_, _| {
                 let step = Duration::from_millis(400);
-                script(&[
-                    (Duration::ZERO, "sh: failed\r\n# ".into()),
-                    (step, LOG.into()),
-                    (step, LOG.into()),
-                ])
+                script(&[(Duration::ZERO, "# ".into()), (step, LOG.into()), (step, LOG.into())])
             });
-            run.assert("不回顯而且失敗，之後有 log", Err(stage.failed()), ECHO_WAIT);
+            run.assert("不回顯，只有 prompt 與 log", Err(stage.timed_out()), TIMEOUT);
         }
     }
 }
 
-/// 命令失敗的 prompt 之後，log 的頭幾個字剛好和命令開頭相同：不得當成回顯重新開始而等到期限。只有不看行尾的樣式
+/// 失敗標記與 prompt 之後，log 的頭幾個字剛好和命令開頭相同：不得當成回顯重新開始而等到期限。只有不看行尾的樣式
 /// 在 log 接上來之後仍命中那個 prompt。
 #[test]
 fn g2_log_resembling_the_echo_start_does_not_block() {
     for stage in Stage::ALL {
-        let run = stage.run(OPEN, |cmd, _| {
-            let mut script = at_once(&[&format!("{cmd}\r\nsh: failed\r\n# "), "x: ready\r\n"]);
-            script.after_first_hit = Some(cmd[..2].into());
-            script
-        });
-        run.assert("失敗之後的 log 像回顯的開頭", Err(stage.failed()), Duration::ZERO);
+        for rest in ["", "x: ready\r\n"] {
+            let run = stage.run(OPEN, move |cmd, _| {
+                let mut script = at_once(&[&format!("{cmd}\r\n{}", stage.failure())]);
+                script.after_first_hit = Some(format!("{}{rest}", &cmd[..2]));
+                script
+            });
+            run.assert("失敗之後的 log 像回顯的開頭", Err(stage.failed()), Duration::ZERO);
+        }
     }
 }
 
@@ -510,14 +513,6 @@ impl Stage {
             Stage::Cleanup => "SW_XFER_CLEANUP_43",
             Stage::PullProbe => "SW_XFER_ENCODER_OPENSSL_43",
             Stage::PullBody => templates::ENCODER_FAILURE_SENTINEL,
-        }
-    }
-
-    /// 看到失敗標記時的錯誤碼。
-    fn rejected(self) -> &'static str {
-        match self {
-            Stage::PullBody => "TARGET_ENCODER_FAILED",
-            _ => self.failed(),
         }
     }
 }
@@ -612,7 +607,7 @@ fn expected(stage: Stage, prompt: &str, case: Case) -> (Result<(), &'static str>
     let (_, _, mark, after, arrival) = case;
     let outcome = match mark {
         Mark::Success => stage.normal(),
-        Mark::Failure => Err(stage.rejected()),
+        Mark::Failure => Err(stage.failed()),
         Mark::Missing => return (Err(stage.timed_out()), TIMEOUT, TIMEOUT),
     };
     let arrived = if arrival == Arrival::Cut { Duration::from_millis(300) } else { Duration::ZERO };
@@ -679,7 +674,7 @@ fn j2_mark_glued_to_a_log_line_counts() {
         let run = stage.run(BRCM, move |cmd, _| {
             at_once(&[&format!("{cmd}\r\n{PARTIAL_LOG}{}{LOG}# ", stage.failure_mark())])
         });
-        run.assert("失敗標記前後都是 log", Err(stage.rejected()), Duration::ZERO);
+        run.assert("失敗標記前後都是 log", Err(stage.failed()), Duration::ZERO);
     }
 }
 
@@ -932,7 +927,7 @@ fn g2_push_over_uart_ignores_late_prompt() {
     x.peer.emit(b"root@t:/# ");
     x.rig.clock.settle("引擎處理完遲到的 prompt");
     assert!(reply.try_recv().is_err(), "還沒有探測結果，不得先回覆");
-    assert_eq!(x.peer.tx_len(), templates::decoder_probe_command().len() + 1, "只送出探測命令");
+    assert_eq!(x.peer.tx_len(), templates::with_status(&templates::decoder_probe_command()).len() + 1, "只送出探測命令");
 
     x.peer.release_hold();
     let reply = reply.recv_timeout(XFER_WAIT).expect("傳輸應回覆").expect("傳輸不應中止");
@@ -954,7 +949,7 @@ fn g1_transfer_over_uart_survives_echo_paused_at_prompt_char() {
             x.peer.put_file(remote, DATA);
             (1, templates::pull_command(remote, "base64").expect("固定 encoder"))
         } else {
-            (3, templates::mv_command("/tmp/.sw_upload_0123456789ab", remote))
+            (3, templates::with_status(&templates::mv_command("/tmp/.sw_upload_0123456789ab", remote)))
         };
         x.peer.hold_at_line(lines, cmd.find("#1.bin").expect("路徑") + 1);
         let out = x.tmp.join("out.bin");

@@ -209,7 +209,7 @@ fn push_budget_raw_capacity_zero() {
     let tmp = "/tmp/.sw_upload_0123456789ab";
     let overhead = [("base64", ">"), ("base64", ">>"), ("openssl", ">"), ("openssl", ">>")]
         .iter()
-        .map(|(d, op)| t::chunk_command("", d, op, tmp).unwrap().len())
+        .map(|(d, op)| t::with_status(&t::chunk_command("", d, op, tmp).unwrap()).len())
         .max()
         .unwrap();
     let budget = (overhead + 3) as i128;
@@ -233,7 +233,7 @@ fn push_budget_limits_effective_chunk_size() {
 #[test]
 fn push_probe_timeout() {
     let mut caps = ShellCaps::busybox_base64();
-    caps.drop_prompt_on = Some("-probe");
+    caps.stall_on = Some("-probe");
     let (r, sh) = run_push(caps, b"x", |_| {});
     assert_eq!(j(r.unwrap()), r#"{"ok":false,"error_code":"TRANSFER_TIMEOUT"}"#);
     assert_eq!(sh.send_attempts(), 1);
@@ -258,7 +258,7 @@ fn push_decoder_missing() {
 #[test]
 fn push_chunk_timeout() {
     let mut caps = ShellCaps::busybox_base64();
-    caps.drop_prompt_on = Some("-1");
+    caps.stall_on = Some("-1");
     let (r, sh) = run_push(caps, &data_n(1300), |_| {});
     assert_eq!(j(r.unwrap()), r#"{"ok":false,"error_code":"TRANSFER_TIMEOUT","chunks_sent":1,"chunks_total":3}"#);
     assert_eq!(sh.send_attempts(), 4, "probe＋2 chunk＋cleanup");
@@ -269,7 +269,7 @@ fn push_chunk_timeout() {
 fn push_prompt_timeout_and_cleanup_rejection_match_python_response_keys() {
     // Python push_file 在 chunk 已送出但 prompt 逾時時回傳進度（origin/main:sw_core/file_transfer.py:260-267）。
     let mut timeout_caps = ShellCaps::busybox_base64();
-    timeout_caps.drop_prompt_on = Some("-0");
+    timeout_caps.stall_on = Some("-0");
     let (timeout, _) = run_push(timeout_caps, &data_n(100), |_| {});
     assert_eq!(
         j(timeout.unwrap()),
@@ -280,7 +280,7 @@ fn push_prompt_timeout_and_cleanup_rejection_match_python_response_keys() {
     // cleanup 呼叫位於 chunk send 的 TxIncompleteError handler 之外（file_transfer.py:252-267、
     // session_manager.py:8216-8238）。Rust cleanup 被拒不得沿用被清理 chunk 的進度。
     let mut cleanup_caps = ShellCaps::busybox_base64();
-    cleanup_caps.drop_prompt_on = Some("-0");
+    cleanup_caps.stall_on = Some("-0");
     cleanup_caps.reject_on_send_n = Some((3, rej(RejectReason::Other, 0)));
     let (cleanup, sh) = run_push(cleanup_caps, &data_n(100), |_| {});
     let Err(TransferAbort::TxRejected { rej: got, chunks, .. }) = cleanup else {
@@ -330,7 +330,7 @@ fn push_md5_mismatch() {
 #[test]
 fn push_move_timeout_no_cleanup() {
     let mut caps = ShellCaps::busybox_base64();
-    caps.drop_prompt_on = Some("-mv");
+    caps.stall_on = Some("-mv");
     let (r, sh) = run_push(caps, &data_n(100), |_| {});
     assert_eq!(j(r.unwrap()), r#"{"ok":false,"error_code":"MOVE_TIMEOUT"}"#);
     assert_eq!(sh.cmd_ids().last().unwrap(), "ft-bbbbbbbb-mv");
@@ -375,7 +375,7 @@ fn push_bad_prompt_regex() {
 #[test]
 fn pull_probe_timeout() {
     let mut caps = ShellCaps::busybox_base64();
-    caps.drop_prompt_on = Some("-probe");
+    caps.stall_on = Some("-probe");
     let (r, sh, _) = run_pull(caps, Some(b"x"), |_| {});
     assert_eq!(j(r.unwrap()), r#"{"ok":false,"error_code":"TRANSFER_TIMEOUT"}"#);
     assert_eq!(sh.send_attempts(), 1);
@@ -400,7 +400,7 @@ fn pull_encoder_missing() {
 #[test]
 fn pull_timeout() {
     let mut caps = ShellCaps::busybox_base64();
-    caps.drop_prompt_on = Some("-b64");
+    caps.stall_on = Some("-b64");
     let (r, sh, _) = run_pull(caps, Some(b"x"), |p| p.timeout = Duration::from_secs(1));
     assert_eq!(j(r.unwrap()), r#"{"ok":false,"error_code":"TRANSFER_TIMEOUT"}"#);
     assert_eq!(sh.send_attempts(), 2);
@@ -500,7 +500,7 @@ fn pull_local_write_error() {
 #[test]
 fn pull_budget_pull_cmd() {
     let remote = format!("/etc/{}", "a".repeat(300));
-    let probe = t::encoder_probe_command().len();
+    let probe = t::with_status(&t::encoder_probe_command()).len();
     let md5 = t::md5_command(&remote).len();
     let pulls = t::ENCODERS.iter().map(|e| t::pull_command(&remote, e).unwrap().len()).min().unwrap();
     let budget = probe.max(md5);
@@ -812,7 +812,7 @@ fn bc46_p4_probe_and_md5_keep_total_timeout() {
     let data = data_n(4096);
     // probe 停住、期間持續有 log。
     let mut caps = ShellCaps::busybox_base64();
-    caps.drop_prompt_on = Some("-probe");
+    caps.stall_on = Some("-probe");
     caps.log_per_wait = Some(("-probe", KLOG.to_string()));
     let (r, sh, _) = run_pull(caps, Some(&data), |p| p.timeout = IDLE_N);
     assert_eq!(j(r.unwrap()), TIMEOUT_JSON);
@@ -838,7 +838,7 @@ fn bc46_p4_md5_after_long_receive_keeps_total_timeout() {
     assert!(base.now_ns > ns_of(IDLE_N), "前提：接收時間超過 N（虛擬 {} ns）", base.now_ns);
     // md5 停住且期間持續有 log：N 秒到即放棄。
     let mut caps = uart_caps();
-    caps.drop_prompt_on = Some("-md5");
+    caps.stall_on = Some("-md5");
     caps.log_per_wait = Some(("-md5", KLOG.to_string()));
     let (r, sh, files) = run_pull(caps, Some(&data), |p| p.timeout = IDLE_N);
     assert_eq!(j(r.unwrap()), r#"{"ok":false,"error_code":"CHECKSUM_VERIFY_FAILED"}"#);
