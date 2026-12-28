@@ -71,42 +71,59 @@ pub fn refusal(com: &str, reason: &str) -> Failure {
     };
     Failure::new(EXCLUDED, format!("{com} {why}"))
 }
-/// 與隔離 daemon 啟動時使用同一套檢查，避免兩邊判斷不同；被拒時回分類。
-fn allowed(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<(), String> {
-    ShareDevice::new(com, registry.clone(), rules.coms.clone(), rules.usb.clone()).map(|_| ()).map_err(|e| e.py_message)
+/// 通過檢查的 COM，連同那一次檢查看到的裝置。使用者選定的就是這一塊，之後的核對都以它為準。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Port {
+    pub com: String,
+    /// 認不出身分的埠為 `None`。
+    pub board: Option<UsbIdentity>,
 }
-/// 登錄讀不到時每個埠都會被拒；那不是「沒有可分享的 COM」，要回報原因。
-pub fn candidates(registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<Vec<String>, Failure> {
-    let mut coms = Vec::new();
+/// 與隔離 daemon 啟動時使用同一套檢查，避免兩邊判斷不同；被拒時回分類。
+fn allowed(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<Port, String> {
+    let seen = ShareDevice::new(com, registry.clone(), rules.coms.clone(), rules.usb.clone()).map_err(|e| e.py_message)?;
+    // 檢查的當下剛好拔除就沒有裝置可以核准。
+    let board = seen.board().ok_or(refused::CHANGED)?;
+    Ok(Port { com: com.into(), board })
+}
+/// 只要有能分享的埠就列出來。一個都沒有而且是登錄讀不到時，那不是「沒有可分享的 COM」，要回報原因。
+pub fn candidates(registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<Vec<Port>, Failure> {
+    let (mut ports, mut unread) = (Vec::new(), None);
     for com in present(registry)? {
         match allowed(&com, registry, rules) {
-            Ok(()) => coms.push(com),
-            Err(reason) if reason == refused::REGISTRY => return Err(refusal(&com, &reason)),
+            Ok(port) => ports.push(port),
+            Err(reason) if reason == refused::REGISTRY => unread = Some(refusal(&com, &reason)),
             Err(_) => {}
         }
     }
-    Ok(coms)
+    match unread {
+        Some(failure) if ports.is_empty() => Err(failure),
+        _ => Ok(ports),
+    }
 }
-pub fn check(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<String, Failure> {
+/// 給使用者看的清單。
+pub fn names(ports: &[Port]) -> String {
+    ports.iter().map(|port| port.com.as_str()).collect::<Vec<_>>().join("、")
+}
+pub fn check(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<Port, Failure> {
     let com = canonical_com(com).ok_or_else(|| Failure::new("INVALID_ARGS", "COM 必須是 COM1 這類名稱"))?;
     if !present(registry)?.contains(&com) {
         let list = match candidates(registry, rules) {
             Ok(list) if list.is_empty() => "目前沒有可分享的 COM".into(),
-            Ok(list) => format!("可分享：{}", list.join("、")),
+            Ok(list) => format!("可分享：{}", names(&list)),
             Err(failure) => failure.message,
         };
         return Err(Failure::new(NO_TARGET, format!("找不到 {com}；{list}")));
     }
-    allowed(&com, registry, rules).map_err(|reason| refusal(&com, &reason))?;
-    Ok(com)
+    allowed(&com, registry, rules).map_err(|reason| refusal(&com, &reason))
 }
-/// 由候選清單挑選；空白、EOF 與不在清單內的輸入都是取消。
-pub fn pick(input: &str, candidates: &[String]) -> Option<String> {
+/// 由候選清單挑選，整列沿用；空白、EOF 與不在清單內的輸入都是取消。
+pub fn pick(input: &str, candidates: &[Port]) -> Option<Port> {
     let input = input.trim();
     if !input.is_empty() && input.bytes().all(|b| b.is_ascii_digit()) {
         return candidates.get(input.parse::<usize>().ok()?.checked_sub(1)?).cloned();
     }
-    canonical_com(input).filter(|com| candidates.contains(com))
+    let com = canonical_com(input)?;
+    candidates.iter().find(|port| port.com == com).cloned()
 }
 /// 兩次觀察是否可證明為同一個裝置；沒有序號或序號沒有辨識力時為否。
 pub fn same_board(first: Option<&UsbIdentity>, now: Option<&UsbIdentity>) -> bool {

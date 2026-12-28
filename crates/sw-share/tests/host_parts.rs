@@ -71,25 +71,29 @@ const CONFIG: &str = "windows:\n  exclude_coms: [COM8]\n  serial_console:\n    D
 #[test]
 fn pick_com_cancel_opens_nothing_and_lists_only_shareable_ports() {
     let rules = target::exclusions(Some(CONFIG)).unwrap();
-    assert_eq!(target::candidates(&ports(), &rules).unwrap(), ["COM5"]);
+    assert_eq!(target::names(&target::candidates(&ports(), &rules).unwrap()), "COM5");
     let open = target::candidates(&ports(), &Exclusions::default()).unwrap();
-    assert_eq!(open, ["COM5", "COM8", "COM22", "COM23"], "依編號排序，藍牙埠不列入");
-    assert_eq!(target::pick("com8\r\n", &open).as_deref(), Some("COM8"));
-    assert_eq!(target::pick(" 1 \n", &open).as_deref(), Some("COM5"));
+    assert_eq!(target::names(&open), "COM5、COM8、COM22、COM23", "依編號排序，藍牙埠不列入");
+    assert_eq!(target::pick("com8\r\n", &open).as_ref(), Some(&open[1]));
+    assert_eq!(target::pick(" 1 \n", &open).as_ref(), Some(&open[0]));
     for cancelled in ["", "\n", "q\n", "0\n", "5\n", "COM6\n", "COM9\n", "COM05\n", "\\\\.\\COM5\n"] {
         assert_eq!(target::pick(cancelled, &open), None, "{cancelled:?}");
     }
+    // 每一列都帶著列出當時看到的裝置；沒有 USB 身分的埠為空。
+    let boards: Vec<_> = open.iter().map(|port| port.board.as_ref().and_then(|b| b.serial.as_deref())).collect();
+    assert_eq!(boards, [Some("BOARD-A17"), Some("FT9XYZ"), None, None]);
+    assert_eq!(target::check("COM5", &ports(), &rules).unwrap(), open[0]);
 }
 #[test]
 fn excluded_target_fails_before_open_with_reason() {
     let rules = target::exclusions(Some(CONFIG)).unwrap();
-    assert_eq!(target::check("com5", &ports(), &rules).unwrap(), "COM5");
+    assert_eq!(target::check("com5", &ports(), &rules).unwrap().com, "COM5");
     for excluded in ["COM8", "COM22", "COM23", "COM6"] {
         assert_eq!(target::check(excluded, &ports(), &rules).unwrap_err().code, "SHARE_DEVICE_EXCLUDED", "{excluded}");
     }
     let usb = target::exclusions(Some("windows:\n  exclude_usb: [{vid_pid: '10c4:ea60'}]\n")).unwrap();
     assert_eq!(target::check("COM5", &ports(), &usb).unwrap_err().code, "SHARE_DEVICE_EXCLUDED");
-    assert_eq!(target::check("COM8", &ports(), &usb).unwrap(), "COM8");
+    assert_eq!(target::check("COM8", &ports(), &usb).unwrap().com, "COM8");
     let absent = target::check("COM9", &ports(), &rules).unwrap_err();
     assert_eq!(absent.code, "DEVICE_NOT_FOUND");
     assert!(absent.message.contains("COM5"), "{}", absent.message);
@@ -128,8 +132,8 @@ fn unreadable_usb_devices_are_reported_without_hiding_the_ports_that_can_be_prov
     let rules = target::exclusions(Some("windows:\n  exclude_usb: [{vid_pid: 'ffff:0001'}]\n")).unwrap();
     let ports = |unread| -> Arc<dyn RegistryView + Sync> { Arc::new(Ports { unread: Some(unread), ..Ports::default() }) };
     let one = ports("VID_0403&PID_6001");
-    assert_eq!(target::candidates(&one, &rules).unwrap(), ["COM5"]);
-    assert_eq!(target::check("COM5", &one, &rules).unwrap(), "COM5");
+    assert_eq!(target::names(&target::candidates(&one, &rules).unwrap()), "COM5");
+    assert_eq!(target::check("COM5", &one, &rules).unwrap().com, "COM5");
     let all = ports("Enum\\USB");
     let mut refused = vec![target::candidates(&all, &rules).unwrap_err()];
     for (com, registry) in [("COM8", &one), ("COM22", &one), ("COM5", &all)] {

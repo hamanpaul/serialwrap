@@ -5,7 +5,7 @@ use super::{
     options::{parse, Command, LogChoice, Start, USAGE},
     record::{step, Children, Home, Journal, HOW},
     run,
-    target::{self, Exclusions},
+    target::{self, Exclusions, Port},
     DaemonChild, DaemonState, Daemons, Device, End, Failure, Holder, Holders, Invitation, Parts, Plan, ProbeState, ProviderChild,
     ProviderState, Providers, Public, Screen, Snapshot, Status, Stop, Timer, CLEANUP_PENDING, DAEMON_DOWN, EXCLUDED,
     INTEGRITY_FAILED, PROVIDER_UNAVAILABLE,
@@ -737,17 +737,17 @@ fn print(value: &Value) -> i32 {
 }
 
 /// 由候選清單選擇；沒有終端時不猜測。
-fn choose(site: &Site, rules: &Exclusions) -> Result<Option<String>, Failure> {
+fn choose(site: &Site, rules: &Exclusions) -> Result<Option<Port>, Failure> {
     let ports = target::candidates(&site.registry, rules)?;
     if ports.is_empty() {
         return Err(Failure::new(target::NO_TARGET, "目前沒有可分享的 COM"));
     }
     if !io::stdin().is_terminal() {
-        return Err(Failure::new("INVALID_ARGS", format!("請指定要分享的 COM；可分享：{}", ports.join("、"))));
+        return Err(Failure::new("INVALID_ARGS", format!("請指定要分享的 COM；可分享：{}", target::names(&ports))));
     }
     say("可分享的 COM：");
-    for (i, com) in ports.iter().enumerate() {
-        say(&format!("  {}. {com}", i + 1));
+    for (i, port) in ports.iter().enumerate() {
+        say(&format!("  {}. {}", i + 1, port.com));
     }
     say("輸入編號或 COM 名稱（直接按 Enter 取消）：");
     let mut line = String::new();
@@ -808,20 +808,17 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
     home.finish(&LogChoice::Ask).map_err(|f| Failure::new(f.code, format!("前一場分享尚未處置，未開啟任何 COM。{}", f.message)))?;
     share_host::bind_lifetime().map_err(|_| Failure::new(DAEMON_DOWN, "無法綁定子程序壽命，未開啟任何 COM"))?;
     let rules = site.exclusions()?;
-    // 在列出或核對 COM 之前就記下各埠是哪一塊板；使用者考慮期間換板，之後的核對會發現不同。
-    let mut seen = read_usb_identities(&*site.registry);
-    let com = match &options.com {
+    // 選定的裝置就是列出或核對這個 COM 時看到的那一塊；之後的每一步都以它為準，考慮期間換板會被發現。
+    let Port { com, board: approved } = match &options.com {
         Some(com) => target::check(com, &site.registry, &rules)?,
         None => match choose(site, &rules)? {
-            Some(com) => com,
+            Some(port) => port,
             None => {
                 say("已取消，未開啟任何 COM。");
                 return Ok(130);
             }
         },
     };
-    // 之後的每一步都以這一塊為準。
-    let approved = seen.remove(&com);
     let stop = Stop::default();
     let signalled = stop.clone();
     share_host::on_stop_signal(move || signalled.request()).map_err(|_| Failure::new(DAEMON_DOWN, "無法接管 Ctrl+C，未開啟任何 COM"))?;
