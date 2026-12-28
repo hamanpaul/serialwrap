@@ -160,6 +160,9 @@ impl RegistryView for FakeRegistry {
             Ok((0..self.bt_ports.len())
                 .map(|i| format!("DEV{i}"))
                 .collect())
+        } else if key.strip_prefix(BTHENUM_ROOT).is_some_and(|rest| rest.starts_with("\\DEV") && !rest[1..].contains('\\')) {
+            // 與真實登錄相同，埠名在「裝置＼實例＼Device Parameters」；其他 HKLM 路徑沒有子機碼。
+            Ok(vec!["NODE".into()])
         } else if key == "HKLM\\SYSTEM\\CurrentControlSet\\Services\\com0com\\Parameters" {
             Ok(self
                 .com0com_ports

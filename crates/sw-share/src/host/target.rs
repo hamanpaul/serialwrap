@@ -3,7 +3,7 @@ use super::{Failure, EXCLUDED};
 use std::{path::Path, sync::Arc};
 use sw_pal::{
     device_source::windows_usb::{UsbExclusion, UsbIdentity},
-    share_device::{canonical_com, ShareDevice},
+    share_device::{canonical_com, refused, ShareDevice},
     traits::SERIALCOMM_KEY,
     RegistryView,
 };
@@ -57,23 +57,47 @@ fn present(registry: &Arc<dyn RegistryView + Sync>) -> Result<Vec<String>, Failu
     coms.dedup();
     Ok(coms)
 }
-/// 與隔離 daemon 啟動時使用同一套檢查，避免兩邊判斷不同。
-fn allowed(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> bool {
-    ShareDevice::new(com, registry.clone(), rules.coms.clone(), rules.usb.clone()).is_ok()
+/// 說明所選 COM 為什麼被拒。只認得固定的分類；其他內容可能含路徑或系統訊息，一律以概括的說明代替。
+pub fn refusal(com: &str, reason: &str) -> Failure {
+    let why = match reason {
+        refused::RULE => "在既有 config.yaml 的排除規則內，或是虛擬 console 使用的埠；請改選其他 COM，或檢查 windows 區段",
+        refused::BLUETOOTH => "是藍牙埠，不能分享；請改選其他 COM",
+        refused::REGISTRY => "無法確認可以分享：讀不到 Windows 登錄中的裝置資料；請稍後再試，持續發生時請確認目前帳戶讀得到裝置登錄",
+        refused::IDENTITY => "沒有 USB 身分，無法證明不在 config.yaml 的 exclude_usb 規則內；請改選其他 COM，或調整該規則",
+        refused::CHANGED => "上的裝置與選定時不同、已拔除，或無法核對身分；請確認接線後重新分享",
+        refused::SETTINGS => "無法確認可以分享：隔離 daemon 讀不懂 COM 排除設定；請檢查 config.yaml 的 windows 區段",
+        refused::PROFILE => "無法分享：隔離 daemon 的 profile 不符合分享限制（只能指向這個 COM，紀錄與帳密檔不得在本次分享的目錄之外）",
+        _ => "被隔離 daemon 拒絕；請確認接線與 config.yaml 的 windows 區段後重新分享",
+    };
+    Failure::new(EXCLUDED, format!("{com} {why}"))
 }
+/// 與隔離 daemon 啟動時使用同一套檢查，避免兩邊判斷不同；被拒時回分類。
+fn allowed(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<(), String> {
+    ShareDevice::new(com, registry.clone(), rules.coms.clone(), rules.usb.clone()).map(|_| ()).map_err(|e| e.py_message)
+}
+/// 登錄讀不到時每個埠都會被拒；那不是「沒有可分享的 COM」，要回報原因。
 pub fn candidates(registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<Vec<String>, Failure> {
-    Ok(present(registry)?.into_iter().filter(|com| allowed(com, registry, rules)).collect())
+    let mut coms = Vec::new();
+    for com in present(registry)? {
+        match allowed(&com, registry, rules) {
+            Ok(()) => coms.push(com),
+            Err(reason) if reason == refused::REGISTRY => return Err(refusal(&com, &reason)),
+            Err(_) => {}
+        }
+    }
+    Ok(coms)
 }
 pub fn check(com: &str, registry: &Arc<dyn RegistryView + Sync>, rules: &Exclusions) -> Result<String, Failure> {
     let com = canonical_com(com).ok_or_else(|| Failure::new("INVALID_ARGS", "COM 必須是 COM1 這類名稱"))?;
     if !present(registry)?.contains(&com) {
-        let list = candidates(registry, rules)?;
-        let list = if list.is_empty() { "目前沒有可分享的 COM".into() } else { format!("可分享：{}", list.join("、")) };
+        let list = match candidates(registry, rules) {
+            Ok(list) if list.is_empty() => "目前沒有可分享的 COM".into(),
+            Ok(list) => format!("可分享：{}", list.join("、")),
+            Err(failure) => failure.message,
+        };
         return Err(Failure::new(NO_TARGET, format!("找不到 {com}；{list}")));
     }
-    if !allowed(&com, registry, rules) {
-        return Err(Failure::new(EXCLUDED, format!("{com} 在排除清單中或是藍牙埠，未開啟；請改選其他 COM，或檢查 config.yaml 的 windows 區段")));
-    }
+    allowed(&com, registry, rules).map_err(|reason| refusal(&com, &reason))?;
     Ok(com)
 }
 /// 由候選清單挑選；空白、EOF 與不在清單內的輸入都是取消。

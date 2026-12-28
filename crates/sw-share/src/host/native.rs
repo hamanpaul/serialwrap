@@ -212,12 +212,14 @@ type Stuck = Arc<AtomicBool>;
 struct Notes {
     busy: bool,
     waited: bool,
-    excluded: bool,
+    /// daemon 拒絕啟動時給的分類。
+    refused: Option<String>,
     last: String,
     /// stderr 已讀到結尾，之後不會再有新內容。
     ended: bool,
 }
 struct NativeDaemon {
+    com: String,
     child: Mutex<Child>,
     endpoint: Arc<Mutex<Option<SocketAddr>>>,
     notes: Arc<Mutex<Notes>>,
@@ -254,8 +256,8 @@ impl DaemonChild for NativeDaemon {
     }
     fn reason(&self) -> Option<Failure> {
         let notes = held(&self.notes);
-        if notes.excluded {
-            return Some(Failure::new(EXCLUDED, "所選 COM 被排除規則拒絕，或裝置已不是分享開始時的那一個"));
+        if let Some(reason) = &notes.refused {
+            return Some(target::refusal(&self.com, reason));
         }
         let last = if notes.last.is_empty() { String::new() } else { format!("：{}", notes.last) };
         if notes.waited {
@@ -317,7 +319,7 @@ impl Daemons for NativeDaemons {
             }
             held(&seen).ended = true;
         });
-        Ok(Arc::new(NativeDaemon { child: Mutex::new(child), endpoint, notes, stuck: self.stuck.clone() }))
+        Ok(Arc::new(NativeDaemon { com: self.com.clone(), child: Mutex::new(child), endpoint, notes, stuck: self.stuck.clone() }))
     }
     fn chosen(&mut self) -> bool {
         let now = read_usb_identities(&*self.registry).remove(&self.com);
@@ -351,8 +353,9 @@ fn note(notes: &mut Notes, line: &str) {
     if line.contains(WAITING_LINE) {
         notes.busy = true;
         notes.waited = true;
-    } else if line.contains(EXCLUDED) {
-        notes.excluded = true;
+    } else if let Some(reason) = line.strip_prefix("serialwrapd: ").filter(|reason| reason.starts_with(EXCLUDED)) {
+        // 只認啟動被拒的那一種格式；執行中的診斷也可能提到同一個錯誤碼，不得蓋掉真正結束的原因。
+        notes.refused = Some(reason.into());
     } else if !line.trim().is_empty() {
         notes.last = line.chars().filter(|c| !c.is_control()).take(200).collect();
     }

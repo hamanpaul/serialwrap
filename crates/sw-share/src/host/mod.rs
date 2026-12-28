@@ -32,7 +32,7 @@ impl Failure {
     }
 }
 pub const DAEMON_DOWN: &str = "SHARE_DAEMON_DOWN";
-pub const EXCLUDED: &str = "SHARE_DEVICE_EXCLUDED";
+pub use sw_pal::share_device::EXCLUDED;
 pub const PROVIDER_UNAVAILABLE: &str = "SHARE_PROVIDER_UNAVAILABLE";
 pub const INTEGRITY_FAILED: &str = "SHARE_INTEGRITY_FAILED";
 pub const PROBE_FAILED: &str = "SHARE_PROBE_FAILED";
