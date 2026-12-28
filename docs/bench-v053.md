@@ -447,7 +447,7 @@ X2 的查詢預算由獨立 `x2_append_file_status_query_budget` 斷言驗證；
 
 **1 session 比 0.5.2 慢約 0.3～0.4 ms**：修正版看見 READY 在主機為 20.7 對 20.3 ms、空 PID namespace 為 15.9 對 15.4 ms，比候選的主機 24.1 ms 快。主要差在第一次 `session.list` 較久（主機 3.6 對 3.3 ms、空 PID namespace 1.0 對 0.6 ms），量測端因此晚一點才查第二次；候選在空 PID namespace 也是 1.0 ms，不是這次修正引入的。
 
-**8 session 的停頓是核心擴充 fd 表**：8 session 時 daemon 開到 66 個以上的 fd（5 session 以下都不到 64）。行程的 fd 表初始 64 格，多執行緒行程超過時核心要先等一段 RCU 寬限期才換表，期間要取得新 fd 的執行緒全部停住，約 30 ms。0.5.2 也有；停頓落在開埠掃描、建立連線或 `session.list` 裡都有可能，所以 8 session 每次的數字相差很大。對照：讓 daemon 繼承一個編號 200 的 fd，表一開始就夠大，停頓消失：連上 socket 最慢 19 ms，最後一個 READY 提交的最大與最小值差距由約 18～32 ms 縮為約 5～11 ms。8 session、主機、逐次交錯各 12 次，負載 2.7～3.7：
+**8 session 的停頓是核心擴充 fd 表**：8 session 時 daemon 開到 66 個以上的 fd（5 session 以下都不到 64）。行程的 fd 表初始 64 格，多執行緒行程超過時核心要先等一段 RCU 寬限期才換表，期間需要新格的執行緒都得等，這次 8 session 量到約 30 ms。0.5.2 也有；停頓落在開埠掃描、建立連線或 `session.list` 裡都有可能，所以 8 session 每次的數字相差很大。對照：讓 daemon 繼承一個編號 200 的 fd，表一開始就夠大，停頓消失：連上 socket 最慢 19 ms，最後一個 READY 提交的最大與最小值差距由約 18～32 ms 縮為約 5～11 ms。8 session、主機、逐次交錯各 12 次，負載 2.7～3.7：
 
 | 最後一個 READY 提交 | 0.5.2 | 候選 | 修正版 |
 |---|---|---|---|

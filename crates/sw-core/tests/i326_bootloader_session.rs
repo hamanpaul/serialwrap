@@ -363,7 +363,6 @@ fn i326_recover_with_credentials_after_initial_login_tick() {
 #[test]
 fn i326_recover_joins_auto_probe_with_old_login_reply() {
     use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
-    use sw_core::mailbox::ControlEvent;
     use sw_core::uart_bridge::CancellableWaitEvent;
     use sw_pal::fakes::{clock::ThreadedWaitEvent, settle::stall_recv};
 
@@ -434,8 +433,10 @@ fn i326_recover_joins_auto_probe_with_old_login_reply() {
             stall_recv("auto probe 已開始等候，先合併 raw 與文字通知", &wake_rx).unwrap();
         }
     })));
-    // 首次失敗後的一秒重試期限到達才啟動；無須用 Tick 假冒期限。
-    h.advance(Duration::from_secs(1));
+    // 首次失敗後的一秒重試期限到達才啟動；只推進時鐘，讓 actor 自己檢查期限。
+    // 另送 Tick 會與它競爭：actor 先醒就多算一次。
+    h.settle("首次重探期限之前");
+    h.clock.advance(Duration::from_secs(1));
     sleep_rx.recv_timeout(Duration::from_secs(10)).expect("首次重探期限啟動 auto probe");
     h.dev.release_rx_reads();
     h.settle("舊 login 回覆的 raw、文字與 actor RX 都已發布");
@@ -452,7 +453,7 @@ fn i326_recover_joins_auto_probe_with_old_login_reply() {
     assert_eq!(h.actor_probe().op_finished_count(), 0);
     assert_eq!(h.actor_probe().last_rx_dispatched(), Some((1, 2)));
     assert_eq!(h.actor_probe().entries("Control").len(), 6);
-    // 六次初始 advance 與一次重試 advance 明送 Tick；Clock 通知不另附週期 Tick。
+    // 初次登入的明送 Tick 與到期檢查共六次，重試期限到達時 actor 自行檢查一次。
     assert_eq!(h.actor_probe().entries("Tick").len(), 7);
     assert_eq!(h.rx.tail(512), "\r\nlogin: ", "第二筆 RX 不是 bootloader 提示");
     eprintln!("固定原始卡住：{}；rx_tail={:?}", h.progress_diag("Recover"), h.rx.tail(512));
