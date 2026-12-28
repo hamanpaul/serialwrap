@@ -927,12 +927,14 @@ mod native {
         }
     }
     /// 由另一個程式持有 COM20，確認已開啟才返回；附上它的檔名。
-    fn hold_com20() -> (Child, String) {
+    /// 它結束前還要印測試結果，輸出的讀端要留到那時候，否則會因寫入失敗以 101 結束。
+    fn hold_com20() -> (Child, impl BufRead, String) {
         let program = std::env::current_exe().unwrap();
         let mut holder = Command::new(&program).args(["--exact", "native::port_holding_process", "--nocapture"])
             .env("SW_TEST_SHARE_HOLD", "COM20").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
-        assert!(std::io::BufReader::new(holder.stdout.take().unwrap()).lines().map_while(Result::ok).any(|l| l == "HOLDING"));
-        (holder, program.file_name().unwrap().to_string_lossy().into_owned())
+        let mut out = std::io::BufReader::new(holder.stdout.take().unwrap());
+        assert!(out.by_ref().lines().map_while(Result::ok).any(|l| l == "HOLDING"));
+        (holder, out, program.file_name().unwrap().to_string_lossy().into_owned())
     }
     /// 正式 `serialwrapd` 遇到沒有 USB 身分的埠（com0com）被占用：說出占用者後結束，放開之後重新分享就可以用。
     /// 占用查詢、開埠與 daemon 都是真的；supervisor 看到的 COM 登錄來自 `ports.json`。
@@ -946,7 +948,7 @@ mod native {
         fs::copy(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")), site.at("bin/serialwrap-share.exe")).unwrap();
         fs::write(site.at("ports.json"), json!({"COM20":""}).to_string()).unwrap();
         let _board = board::Board::on_com("COM21");
-        let (mut holder, name) = hold_com20();
+        let (mut holder, _out, name) = hold_com20();
         let mut share = site.share(&["COM20", "--json", "--discard-log"]);
         let answer = share.invitation();
         assert_eq!(answer["error_code"], "SHARE_DAEMON_DOWN", "{answer}");
@@ -975,7 +977,7 @@ mod native {
         fs::write(site.at("ports.json"), json!({"COM20":"BOARD-A17"}).to_string()).unwrap();
         fs::write(site.at("bin/ttys.json"), json!({"COM20":"COM20"}).to_string()).unwrap();
         let _board = board::Board::on_com("COM21");
-        let (mut holder, name) = hold_com20();
+        let (mut holder, _out, name) = hold_com20();
 
         let mut share = site.share(&["COM20", "--profile", "op3-template", "--json", "--discard-log"]);
         eventually("說明占用者", || !told(&share).is_empty());

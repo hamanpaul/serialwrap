@@ -115,7 +115,7 @@ supervisor 與隔離 daemon 用同一套檢查。daemon 拒絕啟動時只在 st
 
 `crates/sw-share/tests/host.rs` 以假 daemon、假隧道、假時鐘固定狀態機順序；`host_process.rs` 以真的 `serialwrap-share` 行程配假 daemon 與假隧道，檢查停止、被殺、秘密外流與殘留行程。兩者都不連公網、不啟動 cloudflared。以下四項須在原生 Windows 執行，尚無證據：
 
-- `host_parts.exe` 與 `sw_pal-<hash>.exe share_host::`：本機 console 在終端還連著時停止、任一邊先結束時最後的輸出都到齊。Windows 的 `shutdown` 不會喚醒另一個執行緒中正在等待的讀取，Linux 會，所以「不會卡住」只有在原生 Windows 通過才算證明。使用 loopback，不開 COM。
+- `host_parts.exe` 與 `sw_pal-<hash>.exe share_host::`（建置與執行方式見〈W7 驗收對照〉）：本機 console 在終端還連著時停止、任一邊先結束時最後的輸出都到齊。Windows 的 `shutdown` 不會喚醒另一個執行緒中正在等待的讀取，Linux 會，所以「不會卡住」只有在原生 Windows 通過才算證明。使用 loopback，不開 COM。
 - `sw_pal-<hash>.exe --ignored --test-threads=1 cap_interactive_desktop__`：Ctrl+C／Ctrl+Break 只由 supervisor 處理，子程序不受影響。
 - `host_process.exe --ignored --test-threads=1 --nocapture cap_interactive_desktop__`：經由 `serialwrap.exe` 啟動，核對結束碼原樣轉回，而且主 CLI 被強制結束時整場分享一併結束。使用假 daemon 與假隧道，不開 COM；需設 `SW_TEST_SHARE_HOST_DIR` 與 `SW_TEST_SERIALWRAP`。
 - `host_process.exe --ignored --test-threads=1 --nocapture cap_windows_com__`：在 com0com 上執行，共四支。三支接真的 `serialwrapd`：一支核對只開所選 COM、停止後可重新開啟；一支由 `serialwrap.exe share` 起，經受邀端命令、本機 console 同步與 `share stop`，到 COM20 可重新獨占為止；一支 `cap_windows_com__busy_port_without_usb_identity_names_its_holder_and_needs_a_new_share` 由子行程先開啟 COM20，核對顯示的名稱與 pid 就是它、分享隨即結束，放開後重新分享可用。第四支 `cap_windows_com__busy_port_names_its_holder_and_is_taken_over_after_release` 同樣先占用 COM20，核對放開後自動接手；com0com 沒有 USB 身分，正式 daemon 不會等候接手，所以這一支改用 `share_e2e_daemon.exe`，並以測試檔提供裝置身分。環境變數見〈W7 驗收對照〉的原生執行方式。
@@ -181,6 +181,13 @@ $env:SW_TEST_SHARE_E2E_DAEMON = "$D\share_e2e_daemon.exe"
 $env:SW_TEST_COM_PAIR = 'COM20:COM21'
 $env:SW_TEST_CONSOLE_PAIR = 'COM22:COM23'
 & "$D\host_process.exe" --ignored --test-threads=1 --nocapture cap_windows_com__
+```
+
+不開 COM 的兩支另外建置：`cargo test -p sw-share --features test-fakes --test host_parts --no-run --target x86_64-pc-windows-gnu` 與 `cargo test -p sw-pal --features test-fakes --lib --no-run --target x86_64-pc-windows-gnu`，放在同一個目錄後執行：
+
+```powershell
+& "$D\host_parts.exe" --test-threads=1 --nocapture
+& "$D\sw_pal-<hash>.exe" --test-threads=1 --nocapture share_host::
 ```
 
 COM20 是所選的 DUT 埠，COM21 由測試扮演板子（測占用者時，COM20 先由測試自己的子行程持有），COM22／COM23 必須沒有人使用（測試以能重新開啟證明分享沒有持有它們）。
