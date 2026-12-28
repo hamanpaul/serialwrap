@@ -509,7 +509,7 @@ pub enum Effect {
         keep: Vec<String>,
     },
     /// issue 329（BC-39 L3）：收回 release 保留的 console 時，請 hub 讀完各 console 當下可讀的輸入後在 data lane 送
-    /// `DataEvent::ConsoleInputBarrier{token}`（hub critical 旁路，永不阻塞）；沒有 hub 時 executor 直接送該事件。
+    /// `DataEvent::ConsoleInputBarrier{token}`（hub critical 旁路，永不阻塞）；沒有 hub 或 hub 已結束時 executor 直接送該事件。
     ConsoleInputBarrier {
         token: u64,
     },
@@ -851,6 +851,8 @@ pub struct SessionCore {
     attach_failed_commit: Vec<PendingAttachFailed>,
     /// Bind 存檔可與 release 的快照提交並行；各自依 commit_id 結算，避免互相覆寫等待者。
     pending_bind_commit: Option<PendingBindCommit>,
+    /// [`Self::restore_released_row`] 送出、還沒有結果的存檔；存檔依序處理，同時至多一筆。
+    restoring_release_commit: Option<u64>,
     release_persist_pending: bool,
     retired_stops: VecDeque<RetiredStop>,
     /// S2-PAR-wp510r R3（設計 §3.1.3）：退休 bridge 的排空項目（由 `retired_open_closes` 改寫而來），承接所有
@@ -1469,6 +1471,7 @@ impl SessionCore {
             pending_commit: None,
             attach_failed_commit: Vec::new(),
             pending_bind_commit: None,
+            restoring_release_commit: None,
             release_persist_pending: false,
             retired_stops: VecDeque::new(),
             retired_drains: Vec::new(),
@@ -3597,6 +3600,16 @@ impl SessionCore {
             let pending = self.attach_failed_commit.remove(index);
             return self.attach_failed_committed(pending.reply, result, now);
         }
+        if self.restoring_release_commit == Some(commit_id) {
+            self.restoring_release_commit = None;
+            // 沒有等待者可以收到這個錯誤：只能告警。
+            return result.err().map_or_else(Vec::new, |error| {
+                vec![Effect::Warn(format!(
+                    "釋出紀錄補寫失敗（session={}）：{}；下次存檔成功之前重啟 daemon，可能不會維持 RELEASED",
+                    self.sid, error.py_message
+                ))]
+            });
+        }
         let Some(pending) = self.pending_commit.take() else {
             return Vec::new();
         };
@@ -3999,11 +4012,14 @@ impl SessionCore {
     }
 
     /// `device.attach` 的落盤失敗而狀態還原為 `RELEASED`：manager 送出落盤時已把釋出紀錄從記憶體 model 拿掉（存檔寫的是整份
-    /// model），再送一次讓 model 與 `state.json` 補回這筆紀錄。沒有等待者；若又失敗，磁碟上仍是原本的內容，model 也已補回，由
-    /// 下一次存檔寫入。
+    /// model），再送一次讓 model 與 `state.json` 補回這筆紀錄。model 在送出當下就補回。沒有等待者；存檔又失敗時由
+    /// `state_committed` 告警，並由下一次成功的存檔寫入。在那之前磁碟上通常仍是原本的內容；但紀錄拿掉到補回之間若有別的
+    /// 存檔成功（例如另一個 session 改 alias），磁碟上就暫時少了這筆。
     fn restore_released_row(&mut self) -> Effect {
+        let commit_id = self.next_commit();
+        self.restoring_release_commit = Some(commit_id);
         Effect::Persist {
-            commit_id: self.next_commit(),
+            commit_id,
             delta: StateDelta::Released {
                 sid: self.sid.clone(),
                 row: self.released_row(),

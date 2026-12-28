@@ -41,6 +41,8 @@
 //! |---|---|
 //! | 任何一次成功的存檔（例如 `alias.set`） | `state.json` 仍有這筆釋出紀錄，重啟後仍是 RELEASED |
 //! | 落盤途中收到 `device.release` 或 shutdown | 同上 |
+//! | 補回這筆紀錄的存檔也失敗（G6） | 發一筆 WARNING；記憶體已補回，下一次成功的存檔寫入 |
+//! | 補回成功 | 不發 WARNING |
 //!
 //! F5「`file.push`／`file.pull` 的工具探測還沒有結果就回工具缺少」。純逾時（始終沒有命中 prompt）本來就回
 //! `TRANSFER_TIMEOUT`；混在一起的是另一種情形：出貨的 brcm prompt 樣式會命中探測命令回顯中的 `2>`，RX 剛好停在那裡時
@@ -54,7 +56,8 @@
 //! | 同上 | shell 錯誤與 prompt | `TRANSFER_PROBE_FAILED` |
 //! | 同上 | 不再有輸出，或輸出不完整 | 探測的總期限到期回 `TRANSFER_TIMEOUT`；每段回顯不重新起算 |
 //! | 同上，命中之後、讀 RX 之前又來了一部分結果 | 其餘結果與 prompt 到齊 | 照常傳輸 |
-//! | 回顯之後的 prompt，沒有 sentinel（含不回顯、回顯被截短的目標） | — | 照舊立即回工具缺少 |
+//! | 回顯之後的 prompt，沒有 sentinel（含回顯被截短的目標） | — | 照舊立即回工具缺少 |
+//! | 只有 prompt、看不到回顯，沒有 sentinel（不回顯的目標） | 1 秒內沒有回顯 | 回工具缺少（等待的原因見 `v053_final_bugs2.rs` G2） |
 //! | 回顯之後的 prompt 與 sentinel，讀 RX 之前又來了 log 蓋住 prompt | — | 照舊採用 sentinel |
 //!
 //! F3「ConsoleHub 不存在或已結束時 `session.console-attach`」。ConsoleHub 是轉送 console 與 UART 的執行緒；沒有它，交出去的
@@ -70,6 +73,23 @@
 //! | 重建之前綁到另一塊板 | 舊板的 reader 還有 RX | 不送進新板的 ConsoleHub |
 //! | TCP console，建立失敗或執行緒已結束 | `console-attach` | `SESSION_NOT_READY`；下次開埠時重建並換新端點 |
 //! | 沒有 ConsoleHub 期間 release，之後 attach | TCP client 連入 | 照常登記，不被當成 release 之前的連線 |
+//!
+//! G4「ConsoleHub 正常，但 TCP listener 沒有綁成（埠用盡、權限不足）」。沒有地址可以連，`ok:true` 加空的端點沒有用：
+//!
+//! | listener | 事件 | 預期 |
+//! |---|---|---|
+//! | 綁定失敗（指定的埠與隨機埠都失敗） | `console-attach` | `SESSION_NOT_READY`＋`selector`；session 不受影響，`vtty` 照舊為空 |
+//! | 同上，之後重新開埠且綁成 | `console-attach` | 照常回新端點，連得進去 |
+//!
+//! G5「release 保留 console，接回之後 ConsoleHub 沒有回答輸入屏障」。接回時 session 請 hub 讀掉釋出期間打的字，收到回答（屏障）
+//! 之前丟棄所有輸入（issue 329）；hub 沒有回答就結束時，之後連重建的 console 打的字也永遠被丟棄：
+//!
+//! | ConsoleHub | 預期 |
+//! |---|---|
+//! | 收到要求之後因 panic 結束 | session 收到屏障；重新 `console-attach` 的 console 打得進 UART |
+//! | 收到要求之後正常結束 | 同上 |
+//! | 要求送出之前就已結束（開埠途中） | 同上 |
+//! | 還沒回答就改綁到另一塊板，換成新的 hub | 不再等舊 hub；新板的 console 打得進 UART |
 
 #![cfg(feature = "test-fakes")]
 
@@ -831,6 +851,28 @@ fn f1_recover_force_after_bind_timeout_keeps_release_everywhere() {
     assert_eq!(m.serial.open_attempts(A_REAL), opens, "不得開埠");
 }
 
+/// G6：補回釋出紀錄沒有等待者，失敗時只有告警看得到；成功時不告警。
+#[test]
+fn g6_failed_release_row_restore_warns() {
+    for failures in [1, 2] {
+        let m = ready_rig();
+        let sid = m.mgr.resolve(COM).expect("COM0");
+        assert!(is_ok(&release(&m.mgr, &sid)));
+        let before = released_fields(&m.session(COM));
+        m.fs.fail_next_atomic_writes(no_space(), failures);
+        let attach = SessionRequest::DeviceAttach { force: true };
+        assert!(m.mgr.route(&sid, attach, RPC).is_err(), "前置：落盤失敗");
+        m.settle("補回紀錄之後");
+        let warned = m.warnings().into_iter().filter(|line| line.contains("釋出紀錄")).collect::<Vec<_>>();
+        assert_eq!(warned.len(), failures - 1, "失敗 {failures} 次：{warned:?}");
+        for line in &warned {
+            assert!(line.contains(&sid) && line.contains("No space left"), "{line}");
+        }
+        assert!(is_ok(&m.mgr.alias_set(&sid, "renamed").expect("alias")));
+        assert_release_persisted(&m, &sid, &before, "之後的存檔");
+    }
+}
+
 // ───────────────────────────── F5 ─────────────────────────────
 
 /// 出貨 `brcm-template` 的 prompt 樣式（`sw_core/assets/profiles/default.yaml`）。
@@ -1020,7 +1062,8 @@ fn f5_echo_paused_at_redirect_without_result_times_out() {
     }
 }
 
-/// 對照：回顯之後的 prompt 仍然證明目標沒有工具，而且立即回覆。
+/// 對照：回顯之後的 prompt 仍然證明目標沒有工具，而且立即回覆。看不到回顯時，那個 prompt 可能是前一筆命令遲到的
+/// （`v053_final_bugs2.rs` G2），所以先等 1 秒看有沒有回顯。
 #[test]
 fn f5_prompt_after_the_echo_still_means_tool_missing() {
     for way in Xfer::BOTH {
@@ -1028,27 +1071,31 @@ fn f5_prompt_after_the_echo_still_means_tool_missing() {
         let echo = format!("{first}{second}{rest}");
         let cut = &echo[..100];
         let missing = Err(way.missing());
-        for (what, segments) in [
-            ("完整回顯", vec![format!("{echo}\r\n# ")]),
+        let echo_wait = Duration::from_secs(1).as_nanos() as u64;
+        for (what, segments, elapsed) in [
+            ("完整回顯", vec![format!("{echo}\r\n# ")], 0),
             (
                 "回顯停在 `2>` 再走完",
                 vec![first.clone(), second.clone(), format!("{rest}\r\n# ")],
+                0,
             ),
             (
                 "`2>` 後折行",
                 vec![format!("{first}\n{second}{rest}\r\n"), "> ".into()],
+                0,
             ),
-            ("不回顯，prompt 是 `>`", vec!["> ".into()]),
-            ("不回顯，prompt 有前綴", vec!["root@host:/# ".into()]),
-            ("回顯被截短", vec![format!("{cut}\r\n# ")]),
+            ("不回顯，prompt 是 `>`", vec!["> ".into()], echo_wait),
+            ("不回顯，prompt 有前綴", vec!["root@host:/# ".into()], echo_wait),
+            ("回顯被截短", vec![format!("{cut}\r\n# ")], 0),
             (
                 "回顯帶 ANSI 與折行",
                 vec![format!("{first}\x1b[K \r{second}\r\n{rest}\r\n\x1b[0m> ")],
+                0,
             ),
         ] {
             let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
             let sh = assert_probe(way, what, RxScript::of(&segments), missing);
-            assert_eq!(sh.now_ns, 0, "{way:?}：{what}：不必等到期限");
+            assert_eq!(sh.now_ns, elapsed, "{way:?}：{what}：不必等到期限");
         }
     }
 }
@@ -1155,6 +1202,7 @@ impl ConsoleTransportFactory for HubConsole {
         Ok(self.inner.pty_pair_from(io))
     }
     fn bind_tcp_console(&self) -> PalResult<Box<dyn ConsoleListener>> {
+        self.inner.check_tcp_bind_failure()?;
         self.inner.bind_tcp_console()
     }
     fn held_slave_paths(&self) -> Option<HashSet<String>> {
@@ -1461,5 +1509,171 @@ fn assert_tcp_client_registers(m: &ManagerRig, console: &HubConsole) {
     m.dev.push_rx(b"tcp-rx\r\n");
     wait_until("RX 送到 TCP client", || {
         user.written().windows(6).any(|w| w == b"tcp-rx")
+    });
+}
+
+// ───────────────────────────── G4 ─────────────────────────────
+
+/// ConsoleHub 正常但 listener 綁不成：沒有地址可以連，不得回成功加上空的端點；下次開埠重新綁定。
+#[test]
+fn g4_tcp_attach_without_listener_is_refused_until_reopened() {
+    let console = HubConsole::new(ConsoleKind::TcpTelnet, false);
+    console.inner.fail_next_tcp_binds(1);
+    let m = hub_rig(&console);
+    assert!(m.mgr.console_hub_for_test(COM).is_some(), "前置：有 ConsoleHub");
+    for _ in 0..2 {
+        let reply = attach(&m);
+        assert_eq!(code(&reply).as_deref(), Some("SESSION_NOT_READY"), "{reply:?}");
+        assert_eq!(s_of(&reply, "selector").as_deref(), Some(COM), "{reply:?}");
+        assert_eq!(m.state_of(COM).as_deref(), Some("READY"), "session 不受影響");
+        assert_eq!(row(&m).get("vtty"), Some(&PyValue::Null));
+    }
+
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    let clear = m.mgr.route(&sid, SessionRequest::Clear, RPC).expect("clear");
+    assert!(is_ok(&clear), "{clear:?}");
+    m.wait_state(COM, "READY");
+    m.settle("重新開埠");
+    let reply = attach(&m);
+    assert!(is_ok(&reply), "{reply:?}");
+    assert!(s_of(&reply, "endpoint").is_some(), "{reply:?}");
+    assert_tcp_client_registers(&m, &console);
+}
+
+// ───────────────────────────── G5 ─────────────────────────────
+
+/// 讓 ConsoleHub 停在一個命令裡，放行後執行 `then`；回傳放行用的送端。
+fn block_hub(m: &ManagerRig, then: impl FnOnce() + Send + 'static) -> crossbeam_channel::Sender<()> {
+    let hub = m.mgr.console_hub_for_test(COM).expect("前置：有 ConsoleHub");
+    let (entered, wait_entered) = crossbeam_channel::bounded(1);
+    let (release, released) = crossbeam_channel::bounded(1);
+    let run = move || {
+        entered.send(()).expect("測試在等");
+        sw_pal::fakes::settle::stall_recv("G5 停住 ConsoleHub", &released).expect("放行");
+        then();
+    };
+    assert!(hub.cmd.try_send(HubCmd::TestRun(Box::new(run))).is_ok());
+    hub.waker.wake();
+    wait_entered.recv_timeout(RPC).expect("ConsoleHub 已停住");
+    release
+}
+
+/// COM0 有一個開著的 console 並已釋出：console 保留到接回。一併回傳它的 client id。
+fn released_with_console(console: &Arc<HubConsole>) -> (ManagerRig, String) {
+    let m = hub_rig(console);
+    let reply = attach(&m);
+    assert!(is_ok(&reply), "{reply:?}");
+    let client_id = s_of(&reply, "client_id").expect("client_id");
+    m.settle("console 交給 ConsoleHub");
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    assert!(is_ok(&release(&m.mgr, &sid)));
+    m.wait_state(COM, "RELEASED");
+    m.settle("釋出之後");
+    assert!(!console.last_pty().closed(), "前置：console 保留");
+    (m, client_id)
+}
+
+fn device_attach(m: &ManagerRig) {
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    let reply = m.mgr.route(&sid, SessionRequest::DeviceAttach { force: false }, RPC);
+    assert!(is_ok(&reply.expect("device_attach")));
+}
+
+/// 讓釋出前的 console 放掉操作權，新的 console 才拿得到。已斷線者要等寬限期滿；檢查在 console-detach 開頭進行。
+fn retire_old_console(m: &ManagerRig, client_id: &str) {
+    let detach = || {
+        let client_id = client_id.to_string();
+        let req = SessionRequest::ConsoleDetach { client_id };
+        m.mgr.console_request(COM, req, RPC).expect("console_detach");
+    };
+    detach();
+    m.advance(Duration::from_secs_f64(HUMAN_PEER_GRACE_S + 1.0));
+    detach();
+    assert_eq!(
+        row(m).get("interactive_session_id"),
+        Some(&PyValue::Null),
+        "前置：操作權已放掉"
+    );
+}
+
+fn wait_hub_closed(closed: &crossbeam_channel::Receiver<()>) {
+    assert_eq!(
+        closed.recv_timeout(RPC),
+        Err(crossbeam_channel::RecvTimeoutError::Disconnected),
+        "前置：ConsoleHub 執行緒結束"
+    );
+}
+
+#[test]
+fn g5_hub_ending_after_the_barrier_request_does_not_block_input() {
+    for panic in [true, false] {
+        let console = HubConsole::new(ConsoleKind::Pty, false);
+        let (m, old) = released_with_console(&console);
+        let hub = m.mgr.console_hub_for_test(COM).expect("前置：有 ConsoleHub");
+        let release = block_hub(&m, move || assert!(!panic, "測試注入：ConsoleHub 未攔截的 panic"));
+        device_attach(&m);
+        m.wait_state(COM, "READY");
+        m.settle("接回之後，屏障還沒有回答");
+        if !panic {
+            hub.shutdown();
+        }
+        release.send(()).expect("ConsoleHub 在等");
+        wait_hub_closed(&hub.closed);
+        m.settle("ConsoleHub 結束");
+        retire_old_console(&m, &old);
+        assert_attach_usable(&m, &console, "ConsoleHub 沒有回答就結束");
+    }
+}
+
+#[test]
+fn g5_hub_ended_before_the_barrier_request_does_not_block_input() {
+    let console = HubConsole::new(ConsoleKind::Pty, false);
+    let (m, old) = released_with_console(&console);
+    let opens = m.serial.open_attempts(A_REAL);
+    m.serial.block_open(A_REAL);
+    let sid = m.mgr.resolve(COM).expect("COM0");
+    std::thread::scope(|scope| {
+        let attach = SessionRequest::DeviceAttach { force: false };
+        let reply = scope.spawn(|| m.mgr.route(&sid, attach, RPC));
+        m.serial.wait_open_attempts(A_REAL, opens + 1, RPC);
+        end_hub(&m, false);
+        m.serial.release_open(A_REAL);
+        assert!(is_ok(&reply.join().unwrap().expect("device_attach")));
+    });
+    m.wait_state(COM, "READY");
+    m.settle("接回之後");
+    retire_old_console(&m, &old);
+    assert_attach_usable(&m, &console, "ConsoleHub 在開埠途中結束");
+}
+
+#[test]
+fn g5_rebind_before_the_barrier_answer_does_not_block_input() {
+    let console = HubConsole::new(ConsoleKind::Pty, false);
+    let (m, _) = released_with_console(&console);
+    let hub = m.mgr.console_hub_for_test(COM).expect("前置：有 ConsoleHub");
+    let release = block_hub(&m, || ());
+    device_attach(&m);
+    m.wait_state(COM, "READY");
+    m.settle("接回之後，屏障還沒有回答");
+
+    // 另一塊板在線但沒有 session（動態 session 已移走），COM0 改綁過去。
+    let other = m.add_device_at(B, B_REAL);
+    persistent_shell(&other);
+    m.mgr.update_devices(&m.snapshot());
+    m.wait_state("COM1", "READY");
+    assert!(is_ok(&m.mgr.bind("COM1", "/s/by-id/usb-gone").expect("COM1 改綁")));
+    wait_until("B 的舊 handle 關閉", || !other.is_open());
+    assert!(is_ok(&m.mgr.bind(COM, B).expect("COM0 改綁")));
+    release.send(()).expect("舊 ConsoleHub 在等");
+    wait_hub_closed(&hub.closed);
+    m.wait_state(COM, "READY");
+    m.settle("改綁之後");
+    let reply = attach(&m);
+    assert!(is_ok(&reply), "{reply:?}");
+    m.settle("console 交給新的 ConsoleHub");
+    let sent = other.tx_len();
+    console.last_pty().push_input(b"typed-by-human\r");
+    wait_until("輸入送到新板的 UART", || {
+        other.tx_since(sent).windows(14).any(|w| w == b"typed-by-human")
     });
 }

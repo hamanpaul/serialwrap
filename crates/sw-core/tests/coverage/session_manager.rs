@@ -302,6 +302,21 @@ fn executor_binding_reply_persistence_and_console_barrier_keep_their_payloads() 
     assert!(m.warnings().iter().any(|line| line == "可觀察警告"));
 }
 
+/// G5：data lane 滿的當下也不得遺失屏障，否則 console 的輸入會一直被丟棄。
+#[test]
+fn input_barrier_without_hub_survives_a_full_data_lane() {
+    let m = rig();
+    let (mut exec, mailbox) = executor(&m);
+    let (tx, _events) = crate::mailbox::control_channel(8);
+    while exec.data.try_send(DataEvent::ConsoleInputBarrier { token: 0, dropped: Vec::new() }).is_ok() {}
+    exec.execute(Effect::ConsoleInputBarrier { token: 81 }, &tx, &tx);
+    let data = mailbox.data_receiver_for_test();
+    while !matches!(
+        data.recv_timeout(WAIT).expect("data lane 騰出空位後收到屏障"),
+        DataEvent::ConsoleInputBarrier { token: 81, .. }
+    ) {}
+}
+
 #[test]
 fn bind_validation_and_placeholder_return_before_side_effects() {
     let m = rig();

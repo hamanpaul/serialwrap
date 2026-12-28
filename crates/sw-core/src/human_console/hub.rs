@@ -146,6 +146,8 @@ pub struct HubCritical {
     pub shutdown: bool,
     /// issue 329（BC-39 L3）：待處理的輸入屏障（token 單調遞增，只需最新者）。
     pub input_barrier: Option<u64>,
+    /// hub 不再讀取這裡的要求；與取走最後一個輸入屏障在同一次持鎖內設定。
+    pub finished: bool,
 }
 
 impl HubCritical {
@@ -287,6 +289,9 @@ impl HubStatus {
 
     /// 標記 critical 內有待處理的交付，回傳當下的 RX 界線。旗標與界線在同一次排序鎖內決定：hub 取到界線之後的 RX 時必定
     /// 看得到旗標。呼叫端持有 critical 鎖（鎖序固定為 critical → rx_order）。
+    ///
+    /// 這裡不用像 `rx_boundary` 那樣先發布保留的 RX（C9）：呼叫端是執行 effect 的 session actor，收養與開埠都來自非 RX
+    /// 事件；actor 處理這類事件之前已由 `settle_held_rx` 收回合併許可並取回保留的 RX，到下次等待事件才再給許可。
     #[cold]
     #[inline(never)]
     fn mark_handoff(&self) -> u64 {
@@ -574,9 +579,18 @@ impl HubHandle {
     }
 
     /// issue 329（BC-39 L3）：請 hub 讀完各 console 當下可讀的輸入後，在 data lane 送 `ConsoleInputBarrier{token}`。
-    /// 寫 critical＋wake，永不阻塞。
-    pub fn input_barrier(&self, token: u64) {
-        self.critical(|c| c.input_barrier = Some(c.input_barrier.map_or(token, |t| t.max(token))));
+    /// 寫 critical＋wake，永不阻塞。回 true＝hub 一定會送出屏障；false＝hub 已離開，它送出的事件都已在 data lane，
+    /// 由呼叫端自己送回。
+    #[must_use]
+    pub fn input_barrier(&self, token: u64) -> bool {
+        let mut accepted = false;
+        self.critical(|c| {
+            accepted = !c.finished;
+            if accepted {
+                c.input_barrier = Some(c.input_barrier.map_or(token, |t| t.max(token)));
+            }
+        });
+        accepted
     }
 
     /// reader 用的 tap（clone `rx`／`waker`／`status`）。
@@ -775,6 +789,7 @@ pub(crate) fn spawn_hub_with_generation(
             if catch_unwind(AssertUnwindSafe(|| hub.run())).is_err() {
                 let _ = catch_unwind(AssertUnwindSafe(|| hub.abandon()));
             }
+            let _ = catch_unwind(AssertUnwindSafe(|| hub.finish()));
             drop(hub);
             drop(closed_tx);
         })
@@ -959,7 +974,29 @@ impl Hub {
             let _ = self.mux.remove(id);
         }
         self.status.listener_up.store(false, Ordering::Release);
+        self.pending.clear();
         self.status.exited.store(true, Ordering::Release);
+    }
+
+    /// 執行緒離開前的最後一步：送完還沒送出的事件，並回答還沒回答的輸入屏障（hub 在收到要求之後、回答之前結束）。
+    /// actor 沒收到屏障會一直丟棄 console 的輸入。shutdown 時只試送一次，不等空位：actor 可能正在等本執行緒結束。
+    fn finish(&mut self) {
+        loop {
+            {
+                let mut critical = self.critical.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(token) = critical.input_barrier.take() {
+                    // console 都已關閉，沒有未讀的輸入。
+                    self.pending.push_back(Pending::Data(DataEvent::ConsoleInputBarrier { token, dropped: Vec::new() }));
+                } else if self.pending.is_empty() || critical.shutdown {
+                    critical.finished = true;
+                    return;
+                }
+            }
+            self.flush_pending();
+            if !self.pending.is_empty() {
+                std::thread::sleep(MUX_ERROR_BACKOFF);
+            }
+        }
     }
 
     /// `run` 因未攔截的 panic 結束：console 隨之全部關閉。逐一通知 session（與對端斷線相同），操作權與 lease 才不會留在
@@ -988,12 +1025,6 @@ impl Hub {
             .collect();
         for (client_id, client_lifetime) in unadopted {
             self.pending.push_back(Pending::Data(DataEvent::ConsoleDisconnected { client_id, client_lifetime }));
-        }
-        while !self.pending.is_empty() && !self.take_critical_shutdown() {
-            self.flush_pending();
-            if !self.pending.is_empty() {
-                std::thread::sleep(MUX_ERROR_BACKOFF);
-            }
         }
     }
 
@@ -1193,7 +1224,9 @@ impl Hub {
                 close_all_requests: std::mem::replace(&mut critical.close_all_requests, 0),
                 close_generation: critical.close_generation,
                 shutdown: critical.shutdown,
-                input_barrier: critical.input_barrier.take(),
+                // 留在原處，送出後才清除：途中結束（shutdown 或 panic）時由 `finish` 回答。
+                input_barrier: critical.input_barrier,
+                finished: false,
             }
         };
         if taken.shutdown {
@@ -1241,6 +1274,11 @@ impl Hub {
             // 屏障不受 pending 上限限制（每次收回一筆）：遺失會讓 core 一直丟棄輸入。
             self.pending
                 .push_back(Pending::Data(DataEvent::ConsoleInputBarrier { token, dropped }));
+            let mut critical = self.critical.lock().unwrap_or_else(|e| e.into_inner());
+            // 期間換成更新的要求時留給下一輪。
+            if critical.input_barrier == Some(token) {
+                critical.input_barrier = None;
+            }
         }
         false
     }

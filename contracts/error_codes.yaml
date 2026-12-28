@@ -1063,7 +1063,7 @@ codes:
     status: IMPLEMENTED
     reachable: true
     scope: {interfaces: [rpc, rec], methods: ["command.submit", "file.pull", "file.push", "session.attach", "session.console_attach", "session.console_detach", "session.console_list", "session.interactive_open", "session.interactive_send", "session.interactive_status", "session.recover", "command.get"], platforms: [posix, windows]}
-    meaning: "session 狀態不符（非 READY，或 bridge 不存在）；session.attach／session.recover 失敗時另附 last_error、last_error_detail；passthrough ATTACHED 時附 passthrough_ready_in_s"
+    meaning: "session 狀態不符（非 READY，或 bridge 不存在）；session.console_attach 於 console 轉送執行緒不可用，或 TCP console 沒有可連的端點時亦回此碼（Rust 0.5.3 起）；session.attach／session.recover 失敗時另附 last_error、last_error_detail；passthrough ATTACHED 時附 passthrough_ready_in_s"
     side_effect: "無（gate 拒絕）；例外：session.attach／session.recover 於 probe 之後回此碼時，probe 位元組可能已送出"
     retryable: "conditional"
     uart_tx: none

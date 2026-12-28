@@ -4,7 +4,7 @@
 //! 再依 `ShellCaps` 加入輸出與 prompt `# `。
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sw_core::file_transfer::templates as t;
@@ -61,7 +61,12 @@ pub struct ShellCaps {
     pub reject_wait_on_n: Option<(usize, TxRejection)>,
     /// final-bugs F5：cmd_id 以該後綴結尾的命令不解譯，改依腳本分段進 RX（見 [`RxScript`]）。
     pub rx_script: Option<(&'static str, RxScript)>,
+    /// final-bugs2 G1／G2：cmd_id 以該後綴結尾的命令照常執行，但 RX 依函式回傳的腳本抵達（見 [`RxTimeline`]）。
+    pub rx_timeline: Option<(&'static str, RxTimeline)>,
 }
+
+/// final-bugs2 G1／G2：由 `(命令, 命令的輸出與 prompt)` 決定這筆命令的 RX（含回顯）如何抵達。
+pub type RxTimeline = Arc<dyn Fn(&str, &str) -> RxScript + Send + Sync>;
 
 /// final-bugs F5：一筆命令送出後的 RX（含回顯與 prompt）逐段抵達的情形。等待先看目前的 RX，沒命中才收下一段，
 /// 所以停在回顯中途的那個時點看得到。
@@ -113,6 +118,7 @@ impl ShellCaps {
             log_period_waits: None,
             reject_wait_on_n: None,
             rx_script: None,
+            rx_timeline: None,
         }
     }
     pub fn openssl_only() -> Self {
@@ -221,6 +227,11 @@ impl FakeShell {
         self.prerendered = Some((cmd.to_string(), cmd_id.to_string(), out));
     }
 
+    /// 腳本 RX 是否還有沒抵達的部分（引擎在命令做完之前就離開）。
+    pub fn script_pending(&self) -> bool {
+        !self.script.is_empty() || self.script_after_hit.is_some()
+    }
+
     /// 預先產生的輸出是否仍未被送出的命令取用。
     pub fn prerendered_unused(&self) -> bool {
         self.prerendered.is_some()
@@ -318,19 +329,26 @@ impl FakeShell {
         if let Some(id) = cmd_id {
             self.cmd_ids.push(id.to_string());
         }
-        assert!(
-            self.script.is_empty() && self.script_after_hit.is_none(),
-            "上一筆命令的 RX 還沒到齊就送出 {cmd_id:?}"
-        );
-        if let Some((suffix, script)) = &self.caps.rx_script {
+        assert!(!self.script_pending(), "上一筆命令的 RX 還沒到齊就送出 {cmd_id:?}");
+        let mut script = None;
+        if let Some((suffix, fixed)) = &self.caps.rx_script {
             if cmd_id.is_some_and(|id| id.ends_with(suffix)) {
-                self.script = script.segments.clone().into();
-                self.script_after_hit = script.after_first_hit.clone();
-                if let Some((_, first)) = self.script.pop_front() {
-                    self.append_rx(&first);
-                }
-                return;
+                script = Some(fixed.clone());
             }
+        }
+        if let Some((suffix, timeline)) = self.caps.rx_timeline.clone() {
+            if cmd_id.is_some_and(|id| id.ends_with(suffix)) {
+                let out = self.render(cmd, cmd_id);
+                script = Some(timeline(cmd, &out));
+            }
+        }
+        if let Some(script) = script {
+            self.script = script.segments.into();
+            self.script_after_hit = script.after_first_hit;
+            if let Some((_, first)) = self.script.pop_front() {
+                self.append_rx(&first);
+            }
+            return;
         }
         if let Some(limit) = self.caps.line_limit {
             if cmd.chars().count() > limit {
@@ -673,7 +691,7 @@ impl TransferPort for FakeShell {
         if timeout.is_zero() {
             return Ok(false);
         }
-        if !self.script.is_empty() || self.script_after_hit.is_some() {
+        if self.script_pending() {
             return Ok(self.wait_script(re, from_offset, timeout));
         }
         let released = self.release(timeout);

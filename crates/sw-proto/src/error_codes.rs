@@ -161,7 +161,7 @@ pub enum ErrorCode {
     SessionInteractiveBusy,
     /// selector 未對應任何 session
     SessionNotFound,
-    /// session 狀態不符（非 READY，或 bridge 不存在）；session.attach／session.recover 失敗時另附 last_error、last_error_detail；passthrough ATTACHED 時附 passthrough_ready_in_s
+    /// session 狀態不符（非 READY，或 bridge 不存在）；session.console_attach 於 console 轉送執行緒不可用，或 TCP console 沒有可連的端點時亦回此碼（Rust 0.5.3 起）；session.attach／session.recover 失敗時另附 last_error、last_error_detail；passthrough ATTACHED 時附 passthrough_ready_in_s
     SessionNotReady,
     /// session 已接受或執行中的命令（含已 cancel 但 worker 仍執行）達 256 筆上限
     SessionQueueFull,
