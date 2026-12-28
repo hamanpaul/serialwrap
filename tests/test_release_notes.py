@@ -297,6 +297,8 @@ def test_f14_formal_section_equals_policy_engine_extract(tmp_path: Path) -> None
     (repo / "CHANGELOG.md").write_text(text, encoding="utf-8", newline="\n")
     for version in versions:
         expected = changelog_mod.extract_section(text, version)
+        if f"\n{PAGE_END}\n" in expected:  # 有標記的版本，頁面只放標記之前的摘要
+            expected = expected.split(f"\n{PAGE_END}\n", 1)[0].strip()
         result, out = _notes(repo, f"v{version}", tmp_path)
         if len(expected) + 2000 > GITHUB_BODY_LIMIT:
             assert result.returncode != 0, f"{version} 超過上限時必須失敗"
