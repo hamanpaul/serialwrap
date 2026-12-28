@@ -82,7 +82,7 @@ impl ProcessMark {
     }
 }
 /// 開著所選 COM 的行程。只有作業系統證明得了的才會列出：從它複製出來的 handle 與這個 COM 是同一個裝置物件，
-/// 而且它與本行程屬於同一個使用者、以同一種方式登入。
+/// 而且它與本行程屬於同一個使用者、以同一種方式登入；系統服務一律不列出。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortHolder {
     pub pid: u32,

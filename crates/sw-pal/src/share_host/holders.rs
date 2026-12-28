@@ -92,10 +92,10 @@ pub trait Evidence {
 /// 持有 `device` 的程式名稱；`me` 是執行分享的帳戶。
 ///
 /// 開得了對方不代表可以指名：權限由對方的 ACL 決定，別的使用者或系統服務也可能允許查看。
-/// 帳戶與登入方式都相同才算，讀不到就當作不同。
+/// 帳戶與登入方式都相同才算，讀不到就當作不同。系統服務一律不指名，即使分享端自己也是同一個帳戶的服務。
 pub fn proven(device: &str, me: &Account, of: &impl Evidence) -> Option<String> {
     of.object().filter(|object| same_device(device, object))?;
-    of.account().filter(|account| account == me)?;
+    of.account().filter(|account| account == me && !account.service)?;
     of.program()
 }
 /// `object` 是否就是 `device` 這個裝置物件；兩者都是物件管理員給的完整名稱。
