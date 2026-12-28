@@ -125,11 +125,20 @@ pub fn pick(input: &str, candidates: &[Port]) -> Option<Port> {
     let com = canonical_com(input)?;
     candidates.iter().find(|port| port.com == com).cloned()
 }
-/// 兩次觀察是否可證明為同一個裝置；沒有序號或序號沒有辨識力時為否。
+/// 兩次觀察是否可證明為同一個裝置的同一條 UART；沒有序號或序號沒有辨識力時為否。
 pub fn same_board(first: Option<&UsbIdentity>, now: Option<&UsbIdentity>) -> bool {
     let (Some(first), Some(now)) = (first, now) else { return false };
     let Some(serial) = first.serial.as_deref().filter(|s| distinguishing(s)) else { return false };
-    first.vid_pid.eq_ignore_ascii_case(&now.vid_pid) && now.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(serial))
+    first.vid_pid.eq_ignore_ascii_case(&now.vid_pid)
+        && now.serial.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(serial))
+        && port_of(first, serial).eq_ignore_ascii_case(port_of(now, serial))
+}
+/// 裝置上的哪一條 UART。同一條重新列舉後只有最後一段 PnP 節點會變；FTDI 各通道的序號相同，通道寫在裝置 ID 的結尾。
+/// FTDI 的裝置 ID 就是序號時看不出通道，只有節點也相同才算同一條。
+fn port_of<'a>(id: &'a UsbIdentity, serial: &str) -> &'a str {
+    let device = id.instance.rsplit_once('\\').map_or("", |(device, _)| device);
+    let unnamed = device.rsplit('+').next().is_some_and(|token| token.eq_ignore_ascii_case(serial));
+    if unnamed { &id.instance } else { device }
 }
 /// 晶片常見的出廠共用序號（全零、重複字元、連續數字）不能證明是同一塊板。
 fn distinguishing(serial: &str) -> bool {
