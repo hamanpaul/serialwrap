@@ -63,9 +63,7 @@ class Ctx:
         rig.write_profile(root, [boards.path(i) for i in range(n)])
         d = rig.DaemonProc(self.bin_dir, root, env, n)
         self.cleanup.add(d.stop)
-        if flush:
-            os.sync()
-        d.start()
+        d.start(flush=flush)
         if ready:
             d.wait_ready()
         return d
