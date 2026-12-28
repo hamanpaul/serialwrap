@@ -326,29 +326,31 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// 送出 `template`（轉成不論成敗都印標記的命令）並等它做完；`prefix` 是標記的前綴。
+    /// 送出 `cmd`（[`t::with_status`] 的命令）並等它做完；`prefix` 是標記的前綴。
     fn run(
         &mut self,
-        template: &str,
+        cmd: &str,
         cmd_id: &str,
         prefix: &'static str,
         chunks: Option<(usize, usize)>,
     ) -> Res<Finished> {
-        let cmd = t::with_status(template);
         let pre = self.port.rx_snapshot_len();
-        self.send(&cmd, cmd_id, chunks)?;
-        self.finish(pre, &ResultMarks::new(&cmd, &[Mark::Status(prefix)]), chunks)
+        self.send(cmd, cmd_id, chunks)?;
+        self.finish(pre, &ResultMarks::new(cmd, &[Mark::Status(prefix)]), chunks)
     }
 
     /// `_cleanup_remote`：盡力清暫存檔，結果忽略；但被拒仍要上拋。
     fn cleanup(&mut self, path: &str, prefix: &str, chunks: Option<(usize, usize)>) -> Res<()> {
-        self.run(&t::cleanup_command(path), &format!("{prefix}-cleanup"), "SW_XFER_CLEANUP_", chunks).map(|_| ())
+        let cmd = t::with_status(&t::cleanup_command(path));
+        self.run(&cmd, &format!("{prefix}-cleanup"), "SW_XFER_CLEANUP_", chunks).map(|_| ())
     }
 
     /// `_remote_md5`。
     fn remote_md5(&mut self, path: &str, prefix: &str) -> Res<Option<String>> {
-        let done = self.run(&t::md5_command(path), &format!("{prefix}-md5"), "SW_XFER_MD5_", None)?;
-        Ok(done.found.filter(|found| found.ok).and_then(|found| result_mark::digest_before(&done.text[..found.start])))
+        let cmd = t::with_status(&t::md5_command(path));
+        let done = self.run(&cmd, &format!("{prefix}-md5"), "SW_XFER_MD5_", None)?;
+        let found = done.found.filter(|found| found.ok);
+        Ok(found.and_then(|found| m::md5_in_output(&done.text[..found.start], &cmd, path)))
     }
 
     /// `_probe_decoder`／`_probe_encoder`：回 `(工具, 錯誤碼)`。
@@ -371,9 +373,8 @@ impl<'a> Session<'a> {
         self.send(&cmd, &format!("{prefix}-probe"), None)?;
         let done = self.finish(pre, &ResultMarks::new(&cmd, &marks), None)?;
         let Some(found) = done.found else {
-            // 回顯之前的錯誤是前一筆命令的；看不到完整的回顯就無從分辨，看全部。
-            let own = done.text.rfind(&cmd).map_or(done.text.as_str(), |at| &done.text[at..]);
-            let shell_error = m::probe_shell_error(own, &cmd);
+            // 回顯之前的錯誤是前一筆命令的。
+            let shell_error = m::probe_shell_error(m::own_output(&done.text, &cmd), &cmd);
             return Ok(Err(if shell_error { "TRANSFER_PROBE_FAILED" } else { "TRANSFER_TIMEOUT" }));
         };
         let line = result_mark::last_line(&done.text[found.end..]);
@@ -533,8 +534,8 @@ pub fn push_file(
         Some(_) => {}
     }
 
-    let mv = t::mv_command(&tmp, &p.remote_path);
-    if t::line_budget_exceeded(&[t::with_status(&mv).as_str()], budget) {
+    let mv = t::with_status(&t::mv_command(&tmp, &p.remote_path));
+    if t::line_budget_exceeded(&[mv.as_str()], budget) {
         sess.cleanup(&tmp, &prefix, None)?;
         return Ok(line_limit_error(budget));
     }

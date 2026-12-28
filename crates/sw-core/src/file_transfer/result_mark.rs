@@ -101,19 +101,6 @@ pub fn last_line(text: &str) -> &str {
     text.rsplit('\n').next().unwrap_or(text)
 }
 
-/// `md5sum` 的輸出（結果標記之前的 RX）裡的 digest，小寫。取最後一個含有 digest 的行，之前可能是回顯或 log；同一行取第一個，
-/// 之後是檔名（檔名本身也可能是一串 digest）。
-pub fn digest_before(text: &str) -> Option<String> {
-    let digest = |line: &str| {
-        line.split_inclusive(|c: char| !c.is_ascii_hexdigit()).find_map(|run| {
-            let hex = run.trim_end_matches(|c: char| !c.is_ascii_hexdigit());
-            let ends_field = run[hex.len()..].starts_with([' ', '\t']);
-            (hex.len() >= 32 && ends_field).then(|| hex[hex.len() - 32..].to_ascii_lowercase())
-        })
-    };
-    text.lines().rev().find_map(digest)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,20 +145,5 @@ mod tests {
         assert_eq!(find(&format!("{cmd}\r\nSW_XFER_MV_43\n# "), cmd), Some((false, "SW_XFER_MV_43")));
         // 只有同一種標記受限。
         assert_eq!(find("log===SW_XFER_END===", cmd), Some((true, "===SW_XFER_END===")));
-    }
-
-    #[test]
-    fn digest_is_the_first_field_of_the_last_md5_line() {
-        let (a, b) = ("0123456789abcdef0123456789ABCDEF", "ffffffffffffffffffffffffffffffff");
-        let lower = Some(a.to_ascii_lowercase());
-        assert_eq!(digest_before(&format!("{a}  /etc/x\n")), lower);
-        assert_eq!(digest_before(&format!("\\{a}  /etc/x\\ny\r\n")), lower);
-        // 回顯與檔名裡的 digest。
-        assert_eq!(digest_before(&format!("md5sum /tmp/{b}; printf\r\n{a}  /tmp/{b}\r\n")), lower);
-        // 接在沒換行的 log 後面，或之前、之後有整行 log。
-        assert_eq!(digest_before(&format!("[ 1.2] usb: {a}  /etc/x\r\n")), lower);
-        assert_eq!(digest_before(&format!("{b} old\r\n{a}  /etc/x\r\n[ 1.2] usb\r\n")), lower);
-        assert_eq!(digest_before("md5sum: /etc/x: No such file\n"), None);
-        assert_eq!(digest_before(&format!("{}  /etc/x\n", &a[1..])), None);
     }
 }

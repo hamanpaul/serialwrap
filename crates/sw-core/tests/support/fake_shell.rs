@@ -398,8 +398,8 @@ impl FakeShell {
         out
     }
 
-    /// 命令的輸出。結尾是 `printf '%s\n' '<前綴>'$((42+$?))` 的命令（[`t::with_status`]）不論成敗都印標記；命令本身有語法
-    /// 錯誤時整行都不執行，沒有標記。
+    /// 命令的輸出。結尾是 `'<前綴>'$((42+$?))` 的命令（[`t::with_status`]）不論成敗都印標記；命令本身有語法錯誤時整行都不
+    /// 執行，沒有標記。
     fn run(&mut self, cmd: &str) -> String {
         let mut out = self.run_body(cmd);
         if let Some(prefix) = status_mark(cmd) {

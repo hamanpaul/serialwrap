@@ -33,20 +33,25 @@ pub fn runtime_sentinel(prefix: &str) -> String {
     format!("printf '%s\\n' '{prefix}'$((6*7))")
 }
 
-/// 把上面的樣板（與 Python 同形，成功才印標記）改成 Rust 實際送出的命令：不論成敗都印標記，數字是「42 + 結束碼」，所以
-/// 失敗也有這筆命令自己的證據，不必從 prompt 推論。長度與樣板相同，工具探測短 3 個字元。
+/// 把樣板（與 Python 同形，成功才印標記）改成 Rust 實際送出的命令：不論成敗都印標記，數字是「42 + 結束碼」，所以失敗也有
+/// 這筆命令自己的證據，不必從 prompt 推論。pull 本體本來就有失敗標記，不需要轉換。
 ///
-/// pull 本體本來就有失敗標記，不需要轉換。
+/// - 命令後面的 `&& :` 讓失敗的命令不是最後一個：操作者的 shell 開了 `set -e` 時不會因此退出，`$?` 仍是命令的結束碼。
+/// - `:` 的參數沒有作用，只是讓長度與樣板相同（工具探測短 3 個字元）：`max_console_line_chars` 的門檻與由它算出的 chunk
+///   大小都不變。
 pub fn with_status(template: &str) -> String {
-    let status = |mark: &str| mark.replace("$((6*7))", "$((42+$?))");
+    let status = |run: &str, mark: &str| {
+        let mark = mark.replace("printf '%s\\n' ", "echo ").replace("$((6*7))", "$((42+$?))");
+        format!("{run} && : end; {mark}")
+    };
     // 工具探測：最後一個工具的測試結果就是整筆命令的結果。
     if template.starts_with("if test ") {
         let (head, last) = template.split_once("; elif test ").expect("探測樣板的形狀固定");
         let (test, mark) = last.split_once("; then ").expect("探測樣板的形狀固定");
-        return format!("{head}; else test {test}; {}", status(mark));
+        return format!("{head}; else {}", status(&format!("test {test}"), mark));
     }
     let (run, mark) = template.rsplit_once(" && ").expect("樣板以 && 接標記");
-    format!("{run}; {}", status(mark))
+    status(run, mark)
 }
 
 /// 以 quote-split 生成 marker，避免完整 marker 出現在 command echo。
@@ -183,7 +188,7 @@ mod tests {
         let quoted = shlex_quote(path);
         assert_eq!(
             with_status(&mv_command("/tmp/x", path)),
-            format!("mv /tmp/x {quoted}; printf '%s\\n' 'SW_XFER_MV_'$((42+$?))")
+            format!("mv /tmp/x {quoted} && : end; echo 'SW_XFER_MV_'$((42+$?))")
         );
         for template in [
             md5_command(path),
@@ -198,7 +203,7 @@ mod tests {
             let cmd = with_status(&template);
             assert_eq!(cmd.len(), template.len() - 3, "{cmd}");
             assert!(cmd.contains(&format!("; then printf '%s\\n' 'SW_XFER_{tool}_B64_'$((6*7)); else test ")), "{cmd}");
-            assert!(cmd.ends_with(&format!("; printf '%s\\n' 'SW_XFER_{tool}_OPENSSL_'$((42+$?)); fi")), "{cmd}");
+            assert!(cmd.ends_with(&format!(" && : end; echo 'SW_XFER_{tool}_OPENSSL_'$((42+$?)); fi")), "{cmd}");
         }
     }
 }
