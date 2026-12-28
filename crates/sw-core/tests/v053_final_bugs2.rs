@@ -1156,7 +1156,7 @@ fn j5_shell_error_is_told_apart_by_a_broken_echo() {
 /// 診斷訊息引用這次命令的開頭、結尾或整筆：那一行是錯誤，不是回顯。
 #[test]
 fn j5_shell_error_quoting_the_command_is_still_reported() {
-    let quotes: [(&str, fn(&str) -> String); 7] = [
+    let quotes: [(&str, fn(&str) -> String); 13] = [
         ("開頭 32 字元", |cmd| format!("sh: syntax error near '{}'", &cmd[..32])),
         ("開頭 32 字元，錯誤在後面", |cmd| format!("sh: {}: bad substitution", &cmd[..32])),
         ("結尾 60 字元", |cmd| format!("sh: syntax error near '{}'", &cmd[cmd.len() - 60..])),
@@ -1164,6 +1164,13 @@ fn j5_shell_error_quoting_the_command_is_still_reported() {
         ("整筆，沒有引號", |cmd| format!("sh: syntax error: {cmd}")),
         ("整筆，後面還有別的字", |cmd| format!("sh: syntax error: {cmd} (line 1)")),
         ("錯誤的下一行才是整筆", |cmd| format!("bash: syntax error near unexpected token `fi'\r\nbash: `{cmd}'")),
+        ("錯誤的下一行才是整筆，沒有引號", |cmd| format!("bash: syntax error near unexpected token `fi'\r\nbash: {cmd}")),
+        // 引用之前剛好以 prompt 字元結尾：行首是 shell 的名稱，整行都是診斷。
+        ("以 > 接開頭", |cmd| format!("sh: syntax error in command> {}", &cmd[..32])),
+        ("以 # 接開頭", |cmd| format!("-sh: syntax error # {}", &cmd[..32])),
+        ("以 $ 接開頭", |cmd| format!("/bin/sh: line 1: syntax error$ {}", &cmd[..32])),
+        ("以 > 接開頭，還沒走完", |cmd| format!("-bash: bad substitution > {}", &cmd[..20])),
+        ("以 > 接整筆", |cmd| format!("ash: syntax error in command> {cmd}")),
     ];
     let mut wrong = Vec::new();
     for stage in [Stage::PushProbe, Stage::PullProbe] {
@@ -1188,7 +1195,7 @@ fn j5_shell_error_quoting_the_command_is_still_reported() {
 #[test]
 fn j5_prompt_naming_an_error_is_not_a_shell_error() {
     const OWN: &str = "sh: syntax error: unexpected \"then\"\r\n";
-    let rows: [(&str, fn(&str) -> String, &str); 7] = [
+    let rows: [(&str, fn(&str) -> String, &str); 9] = [
         ("完整回顯", |cmd| format!("{cmd}\r\n"), "TRANSFER_TIMEOUT"),
         ("折行", |cmd| folded(cmd, 80, "\r\n") + "\r\n", "TRANSFER_TIMEOUT"),
         ("被截短", |cmd| format!("{}\r\n", &cmd[..150]), "TRANSFER_TIMEOUT"),
@@ -1196,6 +1203,8 @@ fn j5_prompt_naming_an_error_is_not_a_shell_error() {
         ("回顯之後的錯誤引用命令", |cmd| format!("{cmd}\r\nsh: syntax error: {cmd}\r\n"), "TRANSFER_PROBE_FAILED"),
         ("同一行是引用命令開頭的錯誤", |cmd| format!("sh: syntax error near '{}'\r\n", &cmd[..32]), "TRANSFER_PROBE_FAILED"),
         ("同一行是引用整筆命令的錯誤", |cmd| format!("sh: syntax error: {cmd}\r\n"), "TRANSFER_PROBE_FAILED"),
+        ("同一行的錯誤以 > 接命令開頭", |cmd| format!("sh: syntax error in command> {}\r\n", &cmd[..32]), "TRANSFER_PROBE_FAILED"),
+        ("下一行的錯誤以 > 接命令開頭", |cmd| format!("{cmd}\r\nsh: syntax error in command> {}\r\n", &cmd[..32]), "TRANSFER_PROBE_FAILED"),
     ];
     let mut wrong = Vec::new();
     for stage in [Stage::PushProbe, Stage::PullProbe] {
@@ -1326,15 +1335,21 @@ fn j5_checksum_does_not_depend_on_the_state_of_the_shell() {
     let dir = tempfile::tempdir().expect("暫存目錄");
     std::fs::write(dir.path().join("a b"), DATA).unwrap();
     let remote = dir.path().join("a b").to_str().expect("UTF-8").to_string();
-    let prints = |text: &str| format!("md5sum() {{ printf '{}'; }}", text.replace("{d}", &templates::md5_hex(DATA)));
-    let setups = [
+    let prints = |text: &str| {
+        let text = text.replace("{d}", &templates::md5_hex(DATA)).replace("{other}", OTHER);
+        format!("md5sum() {{ printf '{text}'; }}")
+    };
+    let readable = [
         "",
         "set -e",
         "set -ex",
         "set -eu",
         "set -ev",
         "set -e; readonly s=keep",
+        "set -f",
         "set -e; readonly IFS",
+        "set -e; readonly IFS=:",
+        "readonly IFS=0123456789abcdef",
         "IFS=:",
         "IFS=_",
         "IFS=",
@@ -1346,10 +1361,22 @@ fn j5_checksum_does_not_depend_on_the_state_of_the_shell() {
         &prints("{d}"),
         &prints("  {d}  -\\n"),
         &prints("md5sum 1.0\\n{d}  -\\n"),
+        &prints("build {other}\\n{d}  -\\n"),
+        &prints("\\\\{d}  a\\n"),
+        &prints("{d}  -\\n{d}  -\\n"),
+    ];
+    // 沒有 checksum 的那一行（別的欄位剛好是同一個 digest 也不算），或不知道是哪一個。
+    let unreadable = [
+        &prints("tool build {d}\\n"),
+        &prints("{d}: build\\n"),
+        &prints("{d}  -\\n{other}  -\\n"),
+        &prints("{other}  -\\n{d}  -\\n"),
+        &prints(""),
     ];
     let mut wrong = Vec::new();
     for shell in SHELLS {
-        for setup in setups {
+        let unreadable = unreadable.map(|setup| (setup.as_str(), Some("CHECKSUM_VERIFY_FAILED")));
+        for (setup, expect) in readable.map(|setup| (setup, None)).into_iter().chain(unreadable) {
             let output = Arc::new(std::sync::Mutex::new(String::new()));
             let (seen, script, dir) = (Arc::clone(&output), setup.to_string(), dir.path().to_path_buf());
             let (reply, _) = transfer_named(true, &remote, "-md5", move |cmd, _| {
@@ -1367,8 +1394,8 @@ fn j5_checksum_does_not_depend_on_the_state_of_the_shell() {
             });
             let output = output.lock().unwrap();
             let alive = output.lines().any(|line| line.trim_start_matches("# ") == "ALIVE");
-            if !is_ok(&reply) || !alive {
-                wrong.push(format!("{shell:?} {setup:?}：{reply:?}，下一行照常執行：{alive}\n{output}"));
+            if is_ok(&reply) != expect.is_none() || code(&reply).as_deref() != expect || !alive {
+                wrong.push(format!("{shell:?} {setup:?}：{reply:?}，應為 {expect:?}，下一行照常執行：{alive}\n{output}"));
             }
         }
     }
