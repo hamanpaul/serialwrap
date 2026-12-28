@@ -1101,12 +1101,14 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
         ("PATH=/nonexistent", encoder(), false),
     ];
     for shell in [vec!["sh", "-i"], vec!["bash", "--norc", "-i"]] {
-        // setsid：從終端執行測試時，互動 shell 不得接管那個終端。
+        // setsid：從終端執行測試時，互動 shell 不得接管那個終端。HOME：沒有設定時 bash 會自己查出使用者的家目錄，結束時
+        // 把這些命令寫進 `~/.bash_history` 並截短它。
         let mut child = Command::new("setsid")
             .args(&shell)
             .current_dir(dir.path())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
+            .env("HOME", dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
