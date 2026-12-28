@@ -109,7 +109,7 @@ def run_cmd(c: rig.RpcConn, cmdline: str, *, selector: str = "COM0", timeout_s: 
 
 
 def wall_ms(argv: list[str], env: dict[str, str], cwd: Path, validator=None, *, timeout=60,
-            evidence=None, rejected=None) -> float:
+            evidence=None, rejected=None, require_ok=True) -> float:
     """fork＋exec→結束計時；計時結束後才解析 JSON、核對成果。失敗沒有毫秒數。"""
     t = time.perf_counter_ns()
     try:
@@ -122,7 +122,8 @@ def wall_ms(argv: list[str], env: dict[str, str], cwd: Path, validator=None, *, 
     try:
         verify.require(p.returncode == 0, "命令結束碼非零")
         result = json.loads(p.stdout)
-        _check(result, "CLI")
+        if require_ok:
+            _check(result, "CLI")
         if validator:
             validator(result)
     except (ValueError, RuntimeError, KeyError, TypeError, OSError) as e:
@@ -652,8 +653,8 @@ def mgmt(ctx: Ctx) -> dict[str, float | None]:
     boards = ctx.boards(1)
     ctx.note_procs()
 
-    def measured(argv, env, sub, validator):
-        return wall_ms(argv, env, sub, validator, evidence=evidence, rejected=rejected)
+    def measured(argv, env, sub, validator, **options):
+        return wall_ms(argv, env, sub, validator, evidence=evidence, rejected=rejected, **options)
 
     rerun, configured = [], []
     for i in range(reps):
@@ -720,7 +721,9 @@ def mgmt(ctx: Ctx) -> dict[str, float | None]:
     out[mid("mgmt.daemon_start_ms")] = median(starts[1:])
     measured([cli, '--socket', sock, 'daemon', 'start'], env, sub, started)
     try:
-        docs = [measured([cli, 'doctor'], env, sub, verify.doctor) for _ in range(max(3, reps * 5))]
+        # `ok` 由 verify.doctor 連同各項檢查一起核對。
+        in_namespace = bool(ctx.params.get('in_namespace'))
+        docs = [measured([cli, 'doctor'], env, sub, lambda r: verify.doctor(r, in_namespace), require_ok=False) for _ in range(max(3, reps * 5))]
         out[mid("mgmt.doctor_ms")] = median(docs)
     except RuntimeError as e:
         # 此指標沒有數字，其他已驗證成果可留存；錯誤會由 schedule 寫入該筆樣本。
