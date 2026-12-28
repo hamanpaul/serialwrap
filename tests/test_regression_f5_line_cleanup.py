@@ -35,8 +35,13 @@ class _Human:
             raise RuntimeError("擷取失敗")
         return self.pane
 
+    def alive(self) -> bool:
+        return self.broken != "dead"
+
     def close(self) -> None:
         self.calls.append(("close", ""))
+        if self.broken == "close":
+            raise RuntimeError("關閉失敗")
 
 
 def _ctx(human: _Human) -> SimpleNamespace:
@@ -75,10 +80,33 @@ def test_typed_line_is_cleared_when_capture_raises(case):
 
 
 @pytest.mark.parametrize("case", CASES)
-def test_cleanup_failure_still_closes_console(case):
-    human = _Human("# ec", broken="C-u")
-    assert case(_ctx(human)).verdict == "FAIL"
+@pytest.mark.parametrize("broken", ["C-u", "dead", "close"])
+def test_cleanup_failure_turns_pass_into_fail(case, broken):
+    human = _Human("# echo", broken=broken)
+    result = case(_ctx(human))
+    assert (result.verdict, result.reason_code) == ("FAIL", "console_cleanup_failed")
     assert human.calls[-1] == ("close", "")
+
+
+@pytest.mark.parametrize("case,reason_code", list(zip(CASES, ["raw_fallback_linebuffer", "deferred_bytes_lost"])))
+@pytest.mark.parametrize("broken", ["C-u", "dead", "close"])
+def test_cleanup_failure_keeps_original_failure(case, reason_code, broken):
+    human = _Human("# ec", broken=broken)
+    result = case(_ctx(human))
+    assert (result.verdict, result.reason_code) == ("FAIL", reason_code)
+    assert human.calls[-1] == ("close", "")
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_close_failure_does_not_replace_original_exception(case, monkeypatch):
+    human = _Human("", broken="close")
+
+    def capture():
+        raise ValueError("擷取失敗")
+
+    monkeypatch.setattr(human, "capture", capture)
+    with pytest.raises(ValueError, match="擷取失敗"):
+        case(_ctx(human))
 
 
 @pytest.mark.parametrize("case", CASES)
