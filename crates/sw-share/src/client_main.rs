@@ -71,6 +71,20 @@ fn root(i: &Input) -> PathBuf {
 fn endpoint(i: &Input, alias: &str) -> PathBuf {
     root(i).join(alias).join("rpc.sock")
 }
+/// 一個代號的記錄；只有確定不存在才是 `None`。讀不到，或寫的不是這個代號與它固定的 endpoint，都是錯誤。
+fn record(i: &Input, alias: &str) -> Result<Option<Record>, ()> {
+    let path = root(i).join(alias).join("record.json");
+    let raw = match fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let rec: Record = serde_json::from_slice(&raw).map_err(|_| ())?;
+    if rec.alias != alias || rec.endpoint != endpoint(i, alias) {
+        return Err(());
+    }
+    Ok(Some(rec))
+}
 fn records(i: &Input) -> Result<Vec<Record>, ()> {
     let mut rows = Vec::new();
     let dir = root(i);
@@ -85,16 +99,7 @@ fn records(i: &Input) -> Result<Vec<Record>, ()> {
             continue;
         }
         local::private_dir(&entry.path()).map_err(|_| ())?;
-        let raw = match fs::read(entry.path().join("record.json")) {
-            Ok(raw) => raw,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => return Err(()),
-        };
-        let rec: Record = serde_json::from_slice(&raw).map_err(|_| ())?;
-        if rec.alias != name || rec.endpoint != entry.path().join("rpc.sock") {
-            return Err(());
-        }
-        rows.push(rec);
+        rows.extend(record(i, &name)?);
     }
     rows.sort_by(|a, b| a.alias.cmp(&b.alias));
     Ok(rows)
@@ -177,7 +182,9 @@ fn configured(
     }
 }
 /// 清掉一個代號；呼叫端必須持有它的 lease。失敗時可以再呼叫一次。
+/// 沒有記錄是清到一半的代號，照常清完；有記錄就必須是這個代號的，否則什麼都不動。
 fn clean(i: &Input, alias: &str) -> Result<(), ()> {
+    record(i, alias)?;
     // 先確認 bench 記憶裡沒有指向這裡的列，才刪除目錄：代號只能由目錄辨認，順序相反就無從重試。
     if remember(i, alias, false).is_err() {
         // 更新不了時，讀得到而且本來就沒有這一列，也算確認。
@@ -199,7 +206,7 @@ fn clean(i: &Input, alias: &str) -> Result<(), ()> {
     }
     fs::remove_dir(dir).map_err(|_| ())
 }
-/// 停止代理並清掉代號。不需要記錄檔：清到一半中斷的代號也能用同一個命令做完。
+/// 停止代理並清掉代號。沒有記錄檔也可以：清到一半中斷的代號能用同一個命令做完。
 fn close(i: &Input) -> Result<(), ()> {
     let alias = i.code.as_str();
     if !valid_alias(alias) {
@@ -208,14 +215,20 @@ fn close(i: &Input) -> Result<(), ()> {
     let dir = root(i).join(alias);
     let pending = || {
         let mut reply = denied(CLEANUP_PENDING);
-        reply["message"] = json!(format!(
-            "連線已中斷，但 {alias} 還沒有清完；請確認可以寫入 {} 與 {}，再執行一次 serialwrap connect {alias} --close",
-            i.state_path.display(), dir.display(),
-        ));
+        let why = if record(i, alias).is_err() {
+            format!("{} 讀不到，或寫的不是 {alias}；沒有刪除任何東西，連線可能仍在。請檢查這個檔案", dir.join("record.json").display())
+        } else {
+            format!("連線已中斷，但 {alias} 還沒有清完；請確認可以寫入 {} 與 {}", i.state_path.display(), dir.display())
+        };
+        reply["message"] = json!(format!("{why}，再執行一次 serialwrap connect {alias} --close"));
         report(&reply)
     };
     if dir.exists() {
         local::private_dir(&dir).map_err(|_| ())?;
+        // 停止代理之前就要證明這是它的目錄。
+        if record(i, alias).is_err() {
+            return pending();
+        }
         let _ = request_local(&endpoint(i, alias), "_share.close");
     }
     let p = fsops();
