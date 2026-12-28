@@ -616,7 +616,7 @@ fn closing_an_alias_never_removes_a_record_it_cannot_prove() {
             _ => own[..own.len() / 2].to_string(),
         };
         if row == 4 {
-            std::os::unix::fs::symlink(shares.join("missing"), &path).unwrap();
+            assert!(Command::new("ln").arg("-s").arg(shares.join("missing")).arg(&path).status().unwrap().success());
         } else {
             std::fs::write(&path, &text).unwrap();
         }
