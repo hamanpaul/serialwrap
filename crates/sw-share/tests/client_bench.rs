@@ -23,6 +23,7 @@ struct FakeDaemon {
     calls: Arc<Mutex<Vec<String>>>,
     fail_submit: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    silent: Arc<AtomicBool>,
     console: TcpStream,
 }
 impl Daemon for FakeDaemon {
@@ -30,6 +31,9 @@ impl Daemon for FakeDaemon {
         self.calls.lock().unwrap().push(method.into());
         if self.exited.load(Ordering::SeqCst) {
             return Err(DaemonError::ConfirmedExit);
+        }
+        if self.silent.load(Ordering::SeqCst) {
+            return Err(DaemonError::Unavailable);
         }
         if method == "command.submit" && self.fail_submit.load(Ordering::SeqCst) {
             return Err(DaemonError::Unavailable);
@@ -76,6 +80,7 @@ struct Fixture {
     links: Arc<Mutex<Vec<TcpStream>>>,
     fail_submit: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
+    silent: Arc<AtomicBool>,
     console: TcpStream,
 }
 impl Fixture {
@@ -90,6 +95,7 @@ impl Fixture {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let fail_submit = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
+        let silent = Arc::new(AtomicBool::new(false));
         let console_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let console_tx = TcpStream::connect(console_listener.local_addr().unwrap()).unwrap();
         let (console, _) = console_listener.accept().unwrap();
@@ -101,6 +107,7 @@ impl Fixture {
                 calls: calls.clone(),
                 fail_submit: fail_submit.clone(),
                 exited: exited.clone(),
+                silent: silent.clone(),
                 console: console_tx,
             }),
             Arc::new(MonotonicClock::default()),
@@ -176,6 +183,7 @@ impl Fixture {
             links,
             fail_submit,
             exited,
+            silent,
             console,
         }
     }
@@ -359,6 +367,25 @@ fn disconnect_diagnosis_requires_authenticated_evidence_confirmed_daemon_exit() 
     assert_eq!(f.calls.lock().unwrap().len(), before);
 }
 
+/// 情況表〈daemon 沒有回應時的答覆〉：受邀者經 CLI 與代理看到可重試的錯誤，命令沒有送出，同一個代號稍後照常可用。
+#[test]
+#[cfg(feature = "test-fakes")]
+fn a_silent_daemon_is_retryable_through_the_proxy_and_the_command_is_not_sent() {
+    let mut f = Fixture::new();
+    let alias = f.connect();
+    let submit = ["--bench", &alias, "cmd", "submit", "--selector", "COM20", "--source", "agent:diag", "--cmd", "w4-marker"];
+    let sent = |f: &Fixture| f.calls.lock().unwrap().iter().filter(|m| *m == "command.submit").count();
+    f.silent.store(true, Ordering::SeqCst);
+    for args in [&["--bench", &alias, "session", "list"][..], &submit] {
+        let reply = f.value(args);
+        assert_eq!((&reply["ok"], &reply["error_code"]), (&json!(false), &json!("SESSION_RECOVERING")), "{reply}");
+    }
+    assert_eq!(sent(&f), 0);
+    assert_eq!(f.value(&["benches"])["benches"][0]["state"], "connected", "daemon 沒有回應不是斷線，也不是撤權");
+    f.silent.store(false, Ordering::SeqCst);
+    let reply = f.value(&submit);
+    assert_eq!((&reply["cmd_id"], sent(&f)), (&json!("ticket"), 1), "{reply}");
+}
 #[test]
 #[cfg(feature = "test-fakes")]
 fn disconnect_diagnosis_requires_authenticated_evidence_provider_unreachable() {

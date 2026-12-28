@@ -451,7 +451,7 @@ wire 定義在 `contracts/share_wire.schema.json`；request／reply 使用 TLS �
 
 `session.list` 對外以所選 COM 作為 session_id，只回狀態、平台與 capabilities。`command.get` 只接受同代成功 submit 的 ticket；回傳正常 CLI 使用的狀態、錯誤與文字純量欄位，移除本機路徑和任意巢狀資料。output／stdout／stderr 各最多 16000 UTF-8 bytes，另依最終 JSON 編碼大小分配文字預算，在字元邊界縮短並以 `truncated:true` 明示。私有 daemon 回覆另設 1 MiB 上限，容許超過公開 frame 的輸出先投影；超過私有上限則關閉該連線，回 `ok:false`、`SHARE_FORBIDDEN` 與 `truncated:true`，不捏造成功或命令結果。最多保留 4096 個 ticket，滿額後拒絕新 submit。submit 送達後若無法取得 ticket，回 `SHARE_OUTCOME_UNKNOWN`，不重送。已收到 `SESSION_RECOVERING`、`SESSION_NOT_READY`、`FLASHING_BUSY`、`PROFILE_NOT_COMMAND_CAPABLE` 等可證明未入列的拒絕時回 `SHARE_FORBIDDEN`。W3 的私有 pipe 模式沒有 daemon 程序退出證據，不發出 `SHARE_DAEMON_DOWN`。錯誤細節不透出 daemon 回覆；未認證者統一收到 `SHARE_INVITE_INVALID`。
 
-**daemon 沒有回應時的答覆。** 只有授權仍有效的請求才看得出 daemon 狀態；其他人的答覆與 daemon 正常時完全相同，而且不會去問 daemon。測試為 `an_authorized_guest_is_told_to_retry_while_the_daemon_is_silent` 與 `nobody_else_can_tell_whether_the_daemon_answers`。
+**daemon 沒有回應時的答覆。** 只有授權仍有效的請求才看得出 daemon 狀態；其他人的答覆與 daemon 正常時完全相同，而且不會去問 daemon。測試為 `an_authorized_guest_is_told_to_retry_while_the_daemon_is_silent` 與 `nobody_else_can_tell_whether_the_daemon_answers`；經過 CLI 與代理的是 `a_silent_daemon_is_retryable_through_the_proxy_and_the_command_is_not_sent`。
 
 | 請求 | daemon 的狀況 | 答覆 |
 |---|---|---|
