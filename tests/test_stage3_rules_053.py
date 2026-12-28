@@ -18,6 +18,7 @@ from tools.stage3.ab_diff import diff_l15, load_rules
 from tools.stage3.reason_codes import HarnessError
 from tools.stage3 import required_cases
 from acceptance import regen_lock
+from scripts.rust import check_p4_cases
 
 pytestmark = [pytest.mark.core_portable]
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,11 +110,13 @@ def _replay_baseline(tmp_path, monkeypatch, *, snapshots=None, missing_history=F
     snapshots = snapshots or {rev: copy.deepcopy(saved) for rev in saved["revisions"]}
 
     def git(argv, **kwargs):
-        if missing_history:
-            raise subprocess.CalledProcessError(128, argv)
         if argv[1] == "ls-tree":
             return ("\n".join(sorted(snapshots[argv[4]]["locks"])) + "\n").encode()
         if argv[1] == "rev-parse":
+            if "--is-shallow-repository" in argv:
+                return b"true\n" if missing_history else b"false\n"
+            if missing_history:
+                raise subprocess.CalledProcessError(1, argv)
             return b"fixture-commit\n"
         assert argv[1] == "show", argv
         rev, relative = argv[-1].split(":", 1)
@@ -405,6 +408,70 @@ def test_current_guard_protects_every_lock(tmp_path, monkeypatch, lock_name, mut
     else:
         with pytest.raises(AssertionError):
             test_existing_disposition_rows_and_lock_bytes_are_unchanged()
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("missing_history", [False, True])
+@pytest.mark.parametrize("mutation", ["missing", "stale-after-add", "valid-after-add"])
+def test_p4_guard_requires_current_case_set_digest(tmp_path, monkeypatch, missing_history, mutation):
+    _replay_baseline(tmp_path, monkeypatch, missing_history=missing_history)
+    path = tmp_path / "tests/acceptance/p4_required.lock.json"
+    lock = json.loads(path.read_text())
+    if mutation == "missing":
+        lock.pop("case_set_sha256")
+    else:
+        lock["cases"].append({"case_id": "fixture-new-case", "sha256": "fixture", "tests": ["new"]})
+        if mutation == "valid-after-add":
+            lock["case_set_sha256"] = check_p4_cases._set_digest(lock["cases"])
+    path.write_text(json.dumps(lock))
+    if mutation == "valid-after-add":
+        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
+    else:
+        with pytest.raises(AssertionError):
+            test_existing_disposition_rows_and_lock_bytes_are_unchanged()
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("missing_history", [False, True])
+@pytest.mark.parametrize("replacement", [0, 0.0])
+def test_case_attrs_guard_rejects_boolean_replaced_by_number(tmp_path, monkeypatch, missing_history, replacement):
+    _replay_baseline(tmp_path, monkeypatch, missing_history=missing_history)
+    path = tmp_path / "tests/acceptance/cases.lock.json"
+    lock = json.loads(path.read_text())
+    attrs = lock["case_attrs"]["bb-alias-assign-persists-device-binding"]
+    assert attrs["stage0_required"] is False
+    attrs["stage0_required"] = replacement
+    path.write_text(json.dumps(lock))
+    with pytest.raises(AssertionError):
+        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("guard", [
+    "test_existing_disposition_rows_and_lock_bytes_are_unchanged",
+    "test_first_round_preserved_fixed_baseline_rows_and_lock_bytes",
+    "test_saved_baseline_matches_each_available_commit",
+])
+def test_invalid_git_repository_cannot_use_saved_baseline(tmp_path, monkeypatch, guard):
+    invalid_git_dir = tmp_path / "invalid-git-dir"
+    invalid_git_dir.write_text("不是 Git repository")
+    monkeypatch.setenv("GIT_DIR", str(invalid_git_dir))
+    with pytest.raises(subprocess.CalledProcessError):
+        globals()[guard]()
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("shallow,returncode", [(False, 1), (False, 128), (True, 128)])
+def test_git_query_error_cannot_use_saved_baseline(monkeypatch, shallow, returncode):
+    def git(argv, **kwargs):
+        assert argv[1] == "rev-parse", argv
+        if "--is-shallow-repository" in argv:
+            return b"true\n" if shallow else b"false\n"
+        raise subprocess.CalledProcessError(returncode, argv)
+
+    monkeypatch.setattr(subprocess, "check_output", git)
+    with pytest.raises(subprocess.CalledProcessError):
+        _historical_paths("9ef1a8c47")
 
 
 @pytest.mark.memory_only
