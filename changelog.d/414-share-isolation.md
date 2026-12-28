@@ -3,4 +3,4 @@ type: feat
 scope: daemon
 ---
 
-新增 issue 414 的單 COM 隔離啟動限制與回歸測試；分享閘道及 supervisor 尚待後續工作線整合。
+分享用的 daemon 只能看到並開啟所選的那一個 COM，其他 COM 一律不碰（issue 414）。
