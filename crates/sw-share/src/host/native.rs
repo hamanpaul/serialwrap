@@ -890,35 +890,54 @@ fn start(site: &Site, options: Start, invited: &Arc<AtomicBool>) -> Result<i32, 
 fn exists(site: &Site) -> bool {
     fs::symlink_metadata(&site.base).is_ok()
 }
+/// 停止命令開始時看到的分享，之後只處置這一場。`None` 表示確定沒有分享，也沒有待處置的記錄；
+/// 內層的 `None` 表示有分享在執行，但它的記錄還沒寫好。
+fn target(home: &Home) -> Result<Option<Option<String>>, Failure> {
+    let before = home.journal();
+    if let Ok(Some(journal)) = &before {
+        return Ok(Some(Some(journal.generation.clone())));
+    }
+    let Some(_lock) = lock(home, Duration::ZERO)? else { return Ok(Some(None)) };
+    match home.journal()? {
+        // 只有寫到一半的草稿時順便清掉。
+        None => home.finish(&LogChoice::Ask).map(|_| None),
+        // 上一次讀取失敗而現在讀得到，就是同一份；原本沒有的則是剛剛才出現的另一場。
+        Some(journal) => Ok(Some(before.is_err().then_some(journal.generation))),
+    }
+}
 fn stop(site: &Site, choice: &LogChoice) -> Result<Value, Failure> {
     if !exists(site) {
         return Ok(json!({"ok":true}));
     }
     let home = Home::open(&site.base)?;
+    let Some(mut target) = target(&home)? else { return Ok(json!({"ok":true})) };
     let end = Instant::now() + Duration::from_secs(60);
-    let mut asked: Option<String> = None;
+    let mut asked = false;
+    let other = || {
+        say("要停止的那一場分享已經結束；之後的另一場沒有停止，它的 RX 紀錄也沒有處置。需要時請再執行一次 share stop。");
+        Ok(json!({"ok":true}))
+    };
     let _lock = loop {
         if let Some(lock) = lock(&home, Duration::from_millis(300))? {
             break lock;
         }
         if let Ok(Some(journal)) = home.journal() {
-            match &asked {
-                Some(generation) if *generation == journal.generation => {}
-                // 要停的那一場已經結束並處置完畢，現在持有鎖的是之後才開始的另一場。
-                Some(_) => return Ok(json!({"ok":true})),
-                None => {
-                    let request = json!({"op":"stop","log":*choice != LogChoice::Ask});
-                    if ask_running(&home, &journal, request).is_some() {
-                        say("已要求停止，正在撤銷授權並釋放 COM……");
-                        asked = Some(journal.generation);
-                    }
-                }
+            if *target.get_or_insert_with(|| journal.generation.clone()) != journal.generation {
+                return other();
+            }
+            if !asked && ask_running(&home, &journal, json!({"op":"stop","log":*choice != LogChoice::Ask})).is_some() {
+                say("已要求停止，正在撤銷授權並釋放 COM……");
+                asked = true;
             }
         }
         if Instant::now() >= end {
             return Err(Failure::new(CLEANUP_PENDING, "分享尚未在期限內停止；請回到分享的視窗按 Ctrl+C，或關閉該視窗後再執行一次 share stop"));
         }
     };
+    // 等鎖的時候可能已經換了一場。從這裡到處置完成都持有鎖，記錄不會再換。
+    if home.journal()?.is_some_and(|now| Some(now.generation) != target) {
+        return other();
+    }
     let done = dispose(&home, choice, &Stop::default());
     if let (LogChoice::Keep(wanted), Ok(done)) = (choice, &done) {
         // 之前已匯出並確認過的那一份仍在時，不會再依這次的位置另存。
@@ -1052,6 +1071,24 @@ mod tests {
         assert!(!daemons.chosen());
         *held(&adapter.0) = [("A", "COM5"), ("B", "COM6")];
         assert_eq!(daemons.device(), Device::Same, "拒絕之後，核准的仍是原本那一條");
+    }
+    /// 停止命令只認它一開始看到的那一場；確定沒有分享時不等待，也清掉只寫了草稿的殘留。
+    #[test]
+    fn a_stop_settles_only_the_share_it_first_saw() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = Home::open(&temp.path().join("work")).unwrap();
+        let journal = |digit: &str| Journal { generation: digit.repeat(32), com: "COM5".into(), ..Journal::default() };
+        fs::write(home.path().join("journal.new"), "{").unwrap();
+        assert_eq!(target(&home).unwrap(), None);
+        assert!(!home.path().join("journal.new").exists());
+        let running = lock(&home, Duration::ZERO).unwrap().unwrap();
+        assert_eq!(target(&home).unwrap(), Some(None), "正在啟動，記錄還沒寫好");
+        home.save(&journal("a")).unwrap();
+        assert_eq!(target(&home).unwrap(), Some(Some("a".repeat(32))));
+        drop(running);
+        assert_eq!(target(&home).unwrap(), Some(Some("a".repeat(32))), "上一場異常結束，等待處置");
+        fs::write(home.path().join("journal.json"), "{").unwrap();
+        assert_eq!(target(&home).unwrap_err().code, CLEANUP_PENDING, "讀不懂的記錄不能當成沒有分享");
     }
     #[test]
     fn public_host_accepts_only_this_quick_tunnel() {
