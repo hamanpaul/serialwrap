@@ -61,6 +61,51 @@ def _await_terminal(ctx, cmd_id, *, timeout_s: float, poll_s: float = 0.5) -> di
     return last
 
 
+def _run_with_line_cleanup(ctx, label: str, body: Any) -> CaseResult:
+    """開 console 執行 ``body``，無論結果都清掉它打在板端的半行再關 console。
+
+    沒按 Enter 的半行會被 daemon 視為 human 仍在使用而擋下後續 agent 命令，留著會讓同一塊板的後續案例
+    跟著失敗。``body`` 打字前須把 ``typed["line"]`` 設為真。收尾失敗不蓋掉原本的失敗或例外；
+    原判定為 PASS 時改回 FAIL，因為板端狀態已不能保證乾淨。
+    """
+    com = ctx.cfg["boards"][0]["com"]
+    human = ctx.human(label, "minicom")
+    typed = {"line": False}
+    human.open(com)
+    try:
+        result = body(ctx, com, human, typed)
+    except BaseException:
+        _clear_line_and_close(human, typed["line"])
+        raise
+    problems = _clear_line_and_close(human, typed["line"])
+    if problems:
+        ctx.note("console-cleanup.txt", "\n".join(problems))
+        if result.verdict == "PASS":
+            return CaseResult("FAIL", reason="本案判定通過，但 console 收尾失敗：" + "；".join(problems),
+                              category="environment", reason_code="console_cleanup_failed")
+    return result
+
+
+def _clear_line_and_close(human: Any, typed: bool) -> list[str]:
+    """清半行並關 console；兩步各自執行，回傳失敗說明。"""
+    problems = []
+    if typed:
+        try:
+            # tmux 送鍵失敗不會拋例外，先確認 frontend 還在。
+            if human.alive():
+                human.send_key("C-u")
+            else:
+                problems.append("human frontend 已不在，無法清半行")
+        except Exception as exc:  # noqa: BLE001 - 收尾失敗要回報，不得中斷後續關閉
+            problems.append(f"清半行失敗：{exc}")
+    try:
+        human.close()
+    except Exception as exc:  # noqa: BLE001 - 同上
+        problems.append(f"關閉 console 失敗：{exc}")
+    time.sleep(3)  # 等 router 清理 detach
+    return problems
+
+
 def _tab_complete_check(ctx, human: Any) -> bool:
     """照 ``p0-console-raw`` 手法：送 "ec"（不含 Enter）＋Tab，capture 應含 "echo"。
 
@@ -87,57 +132,54 @@ def _tab_complete_check(ctx, human: Any) -> bool:
 )
 def f5_raw_ownership_survives_agent_rounds(ctx):
     """開 console 拿 ownership → 連續 5 輪 agent 命令 → ownership 與 Tab 補完須仍在（#78 回歸）。"""
-    com = ctx.cfg["boards"][0]["com"]
-    human = ctx.human("f5rnd", "minicom")
-    human.open(com)
-    try:
-        time.sleep(6)  # 等 console frontend attach
-        consoles = _console_list(ctx, com)
-        if not _has_owner(consoles):
+    return _run_with_line_cleanup(ctx, "f5rnd", _f5_raw_ownership_survives_agent_rounds_body)
+
+
+def _f5_raw_ownership_survives_agent_rounds_body(ctx, com, human, typed):
+    time.sleep(6)  # 等 console frontend attach
+    consoles = _console_list(ctx, com)
+    if not _has_owner(consoles):
+        return CaseResult(
+            "FAIL",
+            reason="第一個 console 一開始就未拿到 raw interactive ownership，無法驗證存活",
+            category="test",
+            reason_code="raw_ownership_not_granted",
+        )
+
+    rounds_evidence = []
+    for i in range(5):
+        res = ctx.sw.submit_and_wait(com, f"echo r{i}", cmd_timeout=8.0)
+        rounds_evidence.append(res)
+        if (res.get("status") or "") != "done" or f"r{i}" not in (res.get("stdout") or ""):
+            ctx.note("rounds.json", str(rounds_evidence))
             return CaseResult(
                 "FAIL",
-                reason="第一個 console 一開始就未拿到 raw interactive ownership，無法驗證存活",
-                category="test",
-                reason_code="raw_ownership_not_granted",
+                reason=f"第 {i} 輪 agent 命令未正常完成（status={res.get('status')}），"
+                "無法驗證 ownership 是否存活",
+                category="environment",
+                reason_code="agent_round_precondition_failed",
+                evidence={"rounds": ctx.note("rounds.json", str(rounds_evidence))},
             )
+    ctx.note("rounds.json", str(rounds_evidence))
 
-        rounds_evidence = []
-        for i in range(5):
-            res = ctx.sw.submit_and_wait(com, f"echo r{i}", cmd_timeout=8.0)
-            rounds_evidence.append(res)
-            if (res.get("status") or "") != "done" or f"r{i}" not in (res.get("stdout") or ""):
-                ctx.note("rounds.json", str(rounds_evidence))
-                return CaseResult(
-                    "FAIL",
-                    reason=f"第 {i} 輪 agent 命令未正常完成（status={res.get('status')}），"
-                    "無法驗證 ownership 是否存活",
-                    category="environment",
-                    reason_code="agent_round_precondition_failed",
-                    evidence={"rounds": ctx.note("rounds.json", str(rounds_evidence))},
-                )
-        ctx.note("rounds.json", str(rounds_evidence))
+    consoles_after = _console_list(ctx, com)
+    if not _has_owner(consoles_after):
+        return CaseResult(
+            "FAIL",
+            reason="連續 5 輪 agent 命令後，raw interactive ownership 已消失（#78 回歸）",
+            category="test",
+            reason_code="raw_ownership_lost_after_rounds",
+        )
 
-        consoles_after = _console_list(ctx, com)
-        if not _has_owner(consoles_after):
-            return CaseResult(
-                "FAIL",
-                reason="連續 5 輪 agent 命令後，raw interactive ownership 已消失（#78 回歸）",
-                category="test",
-                reason_code="raw_ownership_lost_after_rounds",
-            )
-
-        if not _tab_complete_check(ctx, human):
-            return CaseResult(
-                "FAIL",
-                reason="5 輪 agent 命令後 Tab 補完未出現（疑似 raw 路徑掉回 line-buffer，#78 回歸）",
-                category="test",
-                reason_code="raw_fallback_linebuffer",
-            )
-        human.send_key("C-u")  # 清掉半行 "ec"，還原乾淨 prompt
-        return CaseResult("PASS")
-    finally:
-        human.close()
-        time.sleep(3)  # 等 router 清理 detach
+    typed["line"] = True
+    if not _tab_complete_check(ctx, human):
+        return CaseResult(
+            "FAIL",
+            reason="5 輪 agent 命令後 Tab 補完未出現（疑似 raw 路徑掉回 line-buffer，#78 回歸）",
+            category="test",
+            reason_code="raw_fallback_linebuffer",
+        )
+    return CaseResult("PASS")
 
 
 @_case(
@@ -153,55 +195,52 @@ def f5_raw_ownership_survives_agent_rounds(ctx):
 )
 def f5_deferred_bytes_flushed(ctx):
     """命令執行中送 "ec"（不含 Enter）→ 命令結束後補 Tab → 應出現 "echo"（#78 回歸）。"""
-    com = ctx.cfg["boards"][0]["com"]
-    human = ctx.human("f5def", "minicom")
-    human.open(com)
-    try:
-        time.sleep(6)  # 等 console frontend attach
-        consoles = _console_list(ctx, com)
-        if not _has_owner(consoles):
-            return CaseResult(
-                "FAIL",
-                reason="console 未拿到 raw interactive ownership，無法驗證 deferred buffer 行為",
-                category="environment",
-                reason_code="raw_ownership_not_granted",
-            )
+    return _run_with_line_cleanup(ctx, "f5def", _f5_deferred_bytes_flushed_body)
 
-        sub = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", "sleep 3", "--cmd-timeout", "8")
-        ctx.note("submit.json", str(sub))
-        cmd_id = sub.get("cmd_id")
-        if not cmd_id:
-            return CaseResult(
-                "FAIL",
-                reason=f"submit 未回 cmd_id（無法測試 deferred flush，回應={sub}）",
-                category="environment",
-                reason_code="submit_no_cmd_id",
-            )
 
-        time.sleep(0.5)  # 讓 daemon 進入該命令、suspend_interactive() 已生效
-        human.send_text("ec")  # 命令執行中送鍵，應進 deferred buffer
+def _f5_deferred_bytes_flushed_body(ctx, com, human, typed):
+    time.sleep(6)  # 等 console frontend attach
+    consoles = _console_list(ctx, com)
+    if not _has_owner(consoles):
+        return CaseResult(
+            "FAIL",
+            reason="console 未拿到 raw interactive ownership，無法驗證 deferred buffer 行為",
+            category="environment",
+            reason_code="raw_ownership_not_granted",
+        )
 
-        terminal = _await_terminal(ctx, cmd_id, timeout_s=10.0)
-        ctx.note("terminal.json", str(terminal))
-        time.sleep(2)  # 等 resume_interactive() flush 完成（如 plan 所述）
+    sub = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", "sleep 3", "--cmd-timeout", "8")
+    ctx.note("submit.json", str(sub))
+    cmd_id = sub.get("cmd_id")
+    if not cmd_id:
+        return CaseResult(
+            "FAIL",
+            reason=f"submit 未回 cmd_id（無法測試 deferred flush，回應={sub}）",
+            category="environment",
+            reason_code="submit_no_cmd_id",
+        )
 
-        human.send_key("Tab")
-        time.sleep(2)
-        pane = human.capture()
-        ctx.note("pane-tab.txt", pane)
-        if "echo" not in strip_ansi(pane):
-            return CaseResult(
-                "FAIL",
-                reason="命令執行期間送出的 'ec' 未在命令結束後被 flush 回 UART"
-                "（Tab 補完未見 'echo'，deferred bytes 疑似遺失，#78 回歸）",
-                category="test",
-                reason_code="deferred_bytes_lost",
-            )
-        human.send_key("C-u")  # 清掉半行，還原乾淨 prompt
-        return CaseResult("PASS")
-    finally:
-        human.close()
-        time.sleep(3)  # 等 router 清理 detach
+    time.sleep(0.5)  # 讓 daemon 進入該命令、suspend_interactive() 已生效
+    typed["line"] = True
+    human.send_text("ec")  # 命令執行中送鍵，應進 deferred buffer
+
+    terminal = _await_terminal(ctx, cmd_id, timeout_s=10.0)
+    ctx.note("terminal.json", str(terminal))
+    time.sleep(2)  # 等 resume_interactive() flush 完成（如 plan 所述）
+
+    human.send_key("Tab")
+    time.sleep(2)
+    pane = human.capture()
+    ctx.note("pane-tab.txt", pane)
+    if "echo" not in strip_ansi(pane):
+        return CaseResult(
+            "FAIL",
+            reason="命令執行期間送出的 'ec' 未在命令結束後被 flush 回 UART"
+            "（Tab 補完未見 'echo'，deferred bytes 疑似遺失，#78 回歸）",
+            category="test",
+            reason_code="deferred_bytes_lost",
+        )
+    return CaseResult("PASS")
 
 
 @_case(
