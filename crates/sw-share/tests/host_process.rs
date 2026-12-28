@@ -193,10 +193,15 @@ const RX: &[u8] = b"boot\nlogin: \xff\nready\n";
 const DIED: i32 = 86;
 impl Ended {
     fn new() -> Self {
-        use base64::{engine::general_purpose::STANDARD, Engine};
         let ended = Self(tempfile::tempdir().unwrap());
-        let home = Home::open(&ended.base()).unwrap();
-        fs::write(ended.base().join("journal.json"), json!({"generation":"a".repeat(32),"com":"COM5","exported":null}).to_string()).unwrap();
+        Self::record(&ended.base(), "a");
+        ended
+    }
+    /// 在 `base` 留下一場已結束、有 RX 的分享；世代為重複的 `digit`。
+    fn record(base: &Path, digit: &str) {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let home = Home::open(base).unwrap();
+        fs::write(base.join("journal.json"), json!({"generation":digit.repeat(32),"com":"COM5","exported":null}).to_string()).unwrap();
         let root = home.create(&home.journal().unwrap().unwrap()).unwrap();
         for dir in ["wal", "config", "profiles"] {
             fs::create_dir(root.join(dir)).unwrap();
@@ -206,7 +211,6 @@ impl Ended {
         let line = |payload: &[u8]| format!("{}\n", json!({"seq":1,"com":"COM5","dir":"RX","payload_b64":STANDARD.encode(payload)}));
         fs::write(root.join("wal/raw.wal.ndjson.20270101T000000Z"), line(&RX[..5])).unwrap();
         fs::write(root.join("wal/raw.wal.ndjson"), line(&RX[5..])).unwrap();
-        ended
     }
     fn at(&self, name: &str) -> PathBuf {
         self.0.path().join(name)
@@ -220,16 +224,24 @@ impl Ended {
         (done.status.code().unwrap_or(-1), serde_json::from_slice(&done.stdout).unwrap_or_default())
     }
     fn stop_output(&self, die: u32, args: &[&str]) -> std::process::Output {
-        let site = json!({"base":self.base(),"bin":self.at("bin"),"config":self.at("config.yaml"),"ports":self.at("ports.json"),
+        self.command(die, "stop").args(args).output().unwrap()
+    }
+    /// 固定位置是 `base()`，舊版的位置是 `old`（多數測試沒有這個目錄）。
+    fn command(&self, die: u32, action: &str) -> Command {
+        let site = json!({"base":self.base(),"old":self.at("old"),"bin":self.at("bin"),"config":self.at("config.yaml"),"ports":self.at("ports.json"),
             "digest":"","public":self.at("public"),"die_after":die});
         fs::write(self.at("site.json"), site.to_string()).unwrap();
-        Command::new(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share"))).args(["share", "stop"]).args(args)
-            .env("SERIALWRAP_TEST_SHARE_SITE", self.at("site.json")).stdin(Stdio::null()).output().unwrap()
+        let mut command = Command::new(built("serialwrap-share", env!("CARGO_BIN_EXE_serialwrap-share")));
+        command.args(["share", action]).env("SERIALWRAP_TEST_SHARE_SITE", self.at("site.json")).stdin(Stdio::null());
+        command
     }
     /// 來源仍完整：兩個 WAL 檔都在。刪除只會整檔移除，不會改寫內容。
     fn source(&self) -> bool {
+        Self::source_of(&self.base(), "a")
+    }
+    fn source_of(base: &Path, digit: &str) -> bool {
         ["raw.wal.ndjson.20270101T000000Z", "raw.wal.ndjson"].iter()
-            .all(|name| self.base().join("a".repeat(32)).join("daemon/wal").join(name).is_file())
+            .all(|name| base.join(digit.repeat(32)).join("daemon/wal").join(name).is_file())
     }
     fn saved(&self, name: &str) -> bool {
         fs::read(self.at(name)).is_ok_and(|raw| raw == RX)
@@ -508,6 +520,127 @@ fn stop_after_a_crash_resumes_once_an_occupied_file_is_released() {
         assert_eq!((code, answer["log"].is_null()), (0, !keep), "{answer}");
         assert!(ended.clean() && ended.saved("rx.log") == keep);
     }
+}
+/// 停止命令等鎖時，要停的那一場可能已經結束，之後又開始並結束了另一場。
+/// 拿到鎖的停止命令只能處置它當初要停的那一場；下一場的記錄與 RX 都不能動。
+#[cfg(all(test, unix))]
+#[test]
+fn stop_that_gets_the_lock_late_never_touches_the_next_share() {
+    use std::io::Write;
+    let signal = |child: &Child, name: &str| assert!(Command::new("kill").args([name, &child.id().to_string()]).status().unwrap().success());
+    for answered in [true, false] {
+        for choice in ["--discard-log", "--keep-log", ""] {
+            let place = format!("要停的那一場{}回覆，選項 {choice:?}", if answered { "有" } else { "沒有" });
+            // 測試扮演 A：持有鎖，並在控制通道上收到停止要求。
+            let ended = Ended::new();
+            let held = sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap();
+            let own = ended.base().join("a".repeat(32));
+            let mut control = sw_pal::share_host::ControlListener::bind(&own, &"a".repeat(32)).unwrap();
+            let out = ended.at("rx.log");
+            let args = match choice { "" => vec![], "--keep-log" => vec![choice, out.to_str().unwrap()], _ => vec![choice] };
+            let stop = ended.command(0, "stop").args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            let mut asked = std::io::BufReader::new(control.accept().unwrap());
+            let mut line = String::new();
+            asked.read_line(&mut line).unwrap();
+            assert!(line.contains("\"op\":\"stop\""), "{line}");
+            // 停止命令正在等回覆；趁它停住時換場，再讓它拿到鎖。
+            signal(&stop, "-STOP");
+            if answered {
+                writeln!(asked.get_mut(), "{}", json!({"ok":true})).unwrap();
+            }
+            drop((asked, control));
+            fs::remove_dir_all(&own).unwrap();
+            Ended::record(&ended.base(), "b");
+            drop(held);
+            signal(&stop, "-CONT");
+
+            let done = stop.wait_with_output().unwrap();
+            let (answer, text) = (String::from_utf8(done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap());
+            assert!(Ended::source_of(&ended.base(), "b"), "{place}：刪掉了下一場的 RX：{answer}{text}");
+            let journal: Value = serde_json::from_slice(&fs::read(ended.base().join("journal.json")).unwrap()).unwrap();
+            assert_eq!((&journal["generation"], &journal["exported"]), (&json!("b".repeat(32)), &Value::Null), "{place}：{answer}{text}");
+            assert!(!out.exists(), "{place}：不得把下一場的 RX 當成這一場匯出");
+            assert_eq!((done.status.code(), serde_json::from_str::<Value>(&answer).unwrap()), (Some(0), json!({"ok":true})), "{place}：{text}");
+            assert!(text.contains("另一場"), "{place}：要說明沒有處置的是另一場：{text}");
+            // 下一場的 RX 由之後的停止命令處置。
+            assert_eq!(ended.stop(0, &["--discard-log"]).0, 0);
+            assert!(ended.clean());
+        }
+    }
+}
+/// 舊版把工作目錄放在暫存目錄；換成固定位置後，仍要看得到、停得掉當時留下的分享，也不能同時再開一場。
+#[test]
+fn a_share_in_the_old_place_is_reported_refuses_another_one_and_can_be_stopped() {
+    let site = Site::new();
+    let mut share = site.share(&["COM5", "--json"]);
+    assert_eq!(share.invitation()["ok"], true);
+    // 另一個視窗：固定位置是 fixed，剛才那一場留在舊位置。
+    site.set("base", json!(site.at("fixed")));
+    site.set("old", json!(site.at("work")));
+    let status = site.json(&["status"]);
+    assert_eq!((&status["active"], &status["com"]), (&json!(true), &json!("COM5")), "{status}");
+    let (code, out, _) = site.run(&["COM8", "--json"]);
+    assert_eq!((code, out.contains("SHARE_CLEANUP_PENDING")), (1, true), "{out}");
+    assert_eq!(site.daemons().len(), 1, "仍有分享時不得再開一個 COM");
+    let kept = site.at("rx.log");
+    let done = site.json(&["stop", "--keep-log", kept.to_str().unwrap()]);
+    assert_eq!(done["log"], kept.to_str().unwrap(), "{done}");
+    assert_eq!(fs::read(&kept).unwrap(), b"boot log\n");
+    assert_eq!(share.finish().0, Some(0));
+    site.everything_ended();
+    assert_eq!(site.json(&["status"])["active"], false);
+    let mut again = site.share(&["COM5", "--json", "--discard-log"]);
+    assert_eq!(again.invitation()["ok"], true);
+    assert!(site.at("fixed/journal.json").exists() && !site.at("work/journal.json").exists(), "新的分享只用固定位置");
+    assert_eq!(site.json(&["stop"])["ok"], true);
+    assert_eq!(again.finish().0, Some(0));
+}
+/// 兩個位置都有分享時一次只處置一場，另一場要說出來；不得回報全部停止。
+#[test]
+fn shares_in_both_places_are_settled_one_command_at_a_time() {
+    let ended = Ended::new();
+    Ended::record(&ended.at("old"), "b");
+    let (a, b) = (ended.at("a.log"), ended.at("b.log"));
+    let (code, answer) = ended.stop(0, &["--keep-log", a.to_str().unwrap()]);
+    assert_eq!((code, &answer["error_code"]), (1, &json!("SHARE_CLEANUP_PENDING")), "{answer}");
+    assert!(answer["message"].as_str().unwrap().contains(ended.at("old").to_str().unwrap()), "{answer}");
+    assert!(ended.saved("a.log") && ended.clean() && Ended::source_of(&ended.at("old"), "b"));
+    let (code, answer) = ended.stop(0, &["--keep-log", b.to_str().unwrap()]);
+    assert_eq!((code, &answer["log"]), (0, &json!(b)), "{answer}");
+    assert!(ended.saved("b.log") && !ended.at("old/journal.json").exists());
+    assert_eq!(ended.stop(0, &[]).0, 0);
+}
+/// 連有沒有分享都看不到時，不得說已停止或沒有分享。
+#[cfg(all(test, unix))]
+#[test]
+fn a_place_that_cannot_be_checked_is_never_reported_as_no_share() {
+    use std::os::unix::fs::PermissionsExt;
+    let ended = Ended::new();
+    let shut = ended.at("shut");
+    let mode = |mode| fs::set_permissions(&shut, fs::Permissions::from_mode(mode)).unwrap();
+    fs::create_dir(&shut).unwrap();
+    fs::rename(ended.base(), shut.join("work")).unwrap();
+    for (name, other) in [("base", "old"), ("old", "base")] {
+        for (action, args) in [("status", &[][..]), ("stop", &["--discard-log"]), ("stop", &[])] {
+            let mut command = ended.command(0, action);
+            let mut site: Value = serde_json::from_slice(&fs::read(ended.at("site.json")).unwrap()).unwrap();
+            site[name] = json!(shut.join("work"));
+            site[other] = json!(ended.at("none"));
+            fs::write(ended.at("site.json"), site.to_string()).unwrap();
+            mode(0o000);
+            // root 不受目錄權限限制，無法模擬。
+            let seen = fs::symlink_metadata(shut.join("work")).is_ok();
+            let done = command.args(args).output().unwrap();
+            mode(0o700);
+            if seen {
+                return;
+            }
+            let answer: Value = serde_json::from_slice(&done.stdout).unwrap();
+            assert_eq!((done.status.code(), &answer["error_code"]), (Some(1), &json!("SHARE_CLEANUP_PENDING")), "{name} {action} {args:?}：{answer}");
+            assert!(answer["message"].as_str().unwrap().contains(shut.to_str().unwrap()), "要指出是哪個位置：{answer}");
+        }
+    }
+    assert!(Ended::source_of(&shut.join("work"), "a"));
 }
 /// 上一場沒有清完，直接再開一場：留下的行程要先結束，才會碰 COM。
 #[test]
@@ -1086,6 +1219,86 @@ mod terminal {
                 assert_eq!(share.finish().0, Some(1));
                 assert!(site.daemons().is_empty(), "核對不過就不得啟動 daemon，也就不會開 COM");
             }
+        }
+    }
+    /// 還沒選定 COM 就結束：沒有啟動任何子程序，也不留下需要處置的記錄。
+    fn ended_before_choosing(site: &Site, share: Share) {
+        let (code, out, log) = share.finish();
+        assert_eq!((code, out.as_str()), (Some(130), ""), "{log}");
+        assert!(log.contains("未開啟任何 COM") && !log.contains("釋放"), "{log}");
+        nothing_left(site);
+    }
+    fn nothing_left(site: &Site) {
+        assert!(site.daemons().is_empty() && site.public().is_none());
+        let left: Vec<_> = files(&site.at("work")).into_iter().filter(|p| p.file_name().unwrap() != "lock").collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(site.json(&["status"]), json!({"ok":true,"active":false,"log_pending":false}));
+    }
+    #[test]
+    fn another_window_can_see_and_stop_a_share_that_is_still_choosing_a_port() {
+        for args in [&["stop"][..], &["stop", "--discard-log"], &["stop", "--keep-log", "none.log"]] {
+            let site = Site::new();
+            let (_pair, share) = menu(&site);
+            let status = site.json(&["status"]);
+            assert_eq!((&status["active"], &status["phase"], &status["com"]), (&json!(true), &json!("choosing"), &Value::Null), "{status}");
+            let begun = std::time::Instant::now();
+            let done = site.command(args).current_dir(site.0.path()).output().unwrap();
+            let text = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
+            assert!(begun.elapsed() < Duration::from_secs(20), "{args:?} 不得空等到期限：{text}");
+            assert_eq!(done.status.code(), Some(0), "{args:?}：{text}");
+            ended_before_choosing(&site, share);
+            assert!(!site.at("none.log").exists());
+        }
+    }
+    #[test]
+    fn ctrl_c_while_choosing_a_port_cancels() {
+        let site = Site::new();
+        let (_pair, share) = menu(&site);
+        assert!(Command::new("kill").args(["-INT", &share.child.id().to_string()]).status().unwrap().success());
+        ended_before_choosing(&site, share);
+    }
+    #[test]
+    fn enter_at_the_port_list_cancels_and_leaves_no_record() {
+        let site = Site::new();
+        let (mut pair, share) = menu(&site);
+        pair.master.try_write(b"\n").unwrap();
+        ended_before_choosing(&site, share);
+    }
+    /// 選 COM 期間或之前的任何一步被強制結束，都不會擋住下一場，也不需要處置紀錄。
+    #[test]
+    fn a_share_killed_before_a_port_is_chosen_never_blocks_the_next_one() {
+        for next in ["stop", "share"] {
+            let mut steps = 0;
+            for step in 1.. {
+                let site = Site::new();
+                site.die_after(step);
+                let pair = NativeConsoleFactory::new(ConsoleKind::Pty).create_pty().unwrap();
+                let mut command = site.command(&["--json", "--discard-log"]);
+                command.stdin(fs::OpenOptions::new().read(true).write(true).open(&pair.slave_path).unwrap());
+                let mut share = site.start(command);
+                let mut listed = false;
+                eventually("列出 COM 或中止", || {
+                    listed = share.log.lock().unwrap().contains("輸入編號");
+                    listed || share.child.try_wait().unwrap().is_some()
+                });
+                share.child.kill().unwrap();
+                share.child.wait().unwrap();
+                site.die_after(0);
+                if next == "stop" {
+                    assert_eq!(site.json(&["stop"]), json!({"ok":true}), "第 {step} 步");
+                    nothing_left(&site);
+                } else {
+                    let mut share = site.share(&["COM5", "--json", "--discard-log"]);
+                    assert_eq!(share.invitation()["ok"], true, "第 {step} 步");
+                    assert_eq!(site.json(&["stop"])["ok"], true);
+                    assert_eq!(share.finish().0, Some(0));
+                }
+                if listed {
+                    break;
+                }
+                steps += 1;
+            }
+            assert!(steps >= 2, "選 COM 之前就要留下可供另一個視窗停止的記錄；目前只有 {steps} 步");
         }
     }
 }

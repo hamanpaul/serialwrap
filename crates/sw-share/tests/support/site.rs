@@ -61,8 +61,12 @@ impl Site {
     }
     /// 之後啟動的行程在第幾個步驟之後立即結束；0 為不中斷。
     pub fn die_after(&self, step: u32) {
+        self.set("die_after", step.into());
+    }
+    /// 改變之後啟動的行程看到的位置；已在執行的不受影響。
+    pub fn set(&self, key: &str, value: Value) {
         let mut site: Value = serde_json::from_slice(&fs::read(self.at("site.json")).unwrap()).unwrap();
-        site["die_after"] = step.into();
+        site[key] = value;
         fs::write(self.at("site.json"), site.to_string()).unwrap();
     }
     pub fn board(&self, serial: &str) {
