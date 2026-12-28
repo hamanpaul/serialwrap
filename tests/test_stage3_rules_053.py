@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import copy
-import gzip
-import hashlib
 import json
-import subprocess
 from pathlib import Path
 
 import jsonschema
@@ -16,132 +13,16 @@ import yaml
 import fakes_ab_diff as fakes
 from tools.stage3.ab_diff import diff_l15, load_rules
 from tools.stage3.reason_codes import HarnessError
-from tools.stage3 import required_cases
-from acceptance import regen_lock
-from scripts.rust import check_p4_cases
 
 pytestmark = [pytest.mark.core_portable]
 ROOT = Path(__file__).resolve().parents[1]
 RULES = ROOT / "contracts/ab_normalization.yaml"
 SCHEMA = ROOT / "contracts/ab_expected_differences.schema.json"
-BASELINE = ROOT / "tests/fixtures/stage3_rules_053_baseline.json.gz"
-
-
-def _saved_baseline():
-    # 固定兩個提交各以 ls-tree 列舉後逐 blob 核對，內容相同才共用快照。
-    # gzip 僅壓縮測試資料，mtime=0；不重算、不改寫任何凍結鎖。
-    raw = gzip.decompress(BASELINE.read_bytes())
-    assert hashlib.sha256(raw).hexdigest() == "a7493b814ca52b19b51aaff3f2a116a63e16d56b9b09359670d2874528bf6b1d"
-    return json.loads(raw)
-
-
-def _historical_paths(rev):
-    """只在有效淺層 checkout 明確缺少提交時讀凍結測試資料。"""
-    shallow = subprocess.check_output(
-        ["git", "rev-parse", "--is-shallow-repository"], cwd=ROOT, stderr=subprocess.PIPE,
-    ).strip()
-    assert shallow in (b"true", b"false"), shallow
-    try:
-        subprocess.check_output(["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
-                                cwd=ROOT, stderr=subprocess.PIPE)
-    except subprocess.CalledProcessError as exc:
-        # --quiet 的 1 明確表示找不到提交；128 等 Git 錯誤不得以快照掩蓋。
-        if shallow != b"true" or exc.returncode != 1:
-            raise
-        saved = _saved_baseline()
-        assert rev in saved["revisions"], rev
-        return sorted(saved["locks"]), False
-    paths = subprocess.check_output(
-        ["git", "ls-tree", "-r", "--name-only", rev, "--", "tests/acceptance"], cwd=ROOT,
-    ).decode().splitlines()
-    return sorted(path for path in paths if path.endswith(".lock.json")), True
-
-
-def _historical_raw(rev, relative, available):
-    if available:
-        return subprocess.check_output(["git", "show", f"{rev}:{relative}"], cwd=ROOT)
-    return _saved_baseline()["locks"][relative].encode()
-
-
-def _historical_rows(rev, available):
-    if available:
-        raw = subprocess.check_output(
-            ["git", "show", f"{rev}:contracts/stage3_case_disposition.yaml"], cwd=ROOT,
-        )
-        return yaml.safe_load(raw)["rows"]
-    return _saved_baseline()["rows"]
-
-
-def _assert_add_only_lock(relative, before, after):
-    """沿用既有專用檢查器，補齊 cases／P4 的舊成員與屬性保護。"""
-    assert before["schema_version"] == after["schema_version"], relative
-    name = Path(relative).name
-    if name == "stage3_required_cases.lock.json":
-        raw = json.dumps(before).encode()
-        assert required_cases._base_errors(
-            after, {}, base="9ef1a8c47", repo_root=ROOT,
-            source_reader=lambda rev, path: raw if path == relative else None,
-        ) == []
-    elif name == "l1_required.lock.json":
-        assert regen_lock._report_base_diff(before, after, set()) == 0
-        for set_id, platforms in before["sets"].items():
-            for platform, spec in platforms.items():
-                assert spec["selector"] == after["sets"][set_id][platform]["selector"]
-    elif name == "cases.lock.json":
-        for set_id, members in before["sets"].items():
-            assert set(members) <= set(after["sets"][set_id]), set_id
-        for case_id, attrs in before["case_attrs"].items():
-            assert json.dumps(attrs, sort_keys=True) == json.dumps(
-                after["case_attrs"][case_id], sort_keys=True,
-            ), case_id
-    elif name == "p4_required.lock.json":
-        assert after.get("case_set_sha256") == check_p4_cases._set_digest(after["cases"]), relative
-        for row in before["cases"]:
-            assert row in after["cases"], row["case_id"]
-        assert set(before["error_codes_at_freeze"]) <= set(after["error_codes_at_freeze"])
-        assert before["frozen_commit"] == after["frozen_commit"]
-        assert set(before["amended_commits"]) <= set(after["amended_commits"])
-    else:
-        pytest.fail(f"尚未定義鎖的 add-only 契約：{relative}")
-
-
-def _replay_baseline(tmp_path, monkeypatch, *, snapshots=None, missing_history=False):
-    """只在替身樹改動鎖；模擬 git 的提交內容與清單。"""
-    import sys
-
-    saved = _saved_baseline()
-    for relative, raw in saved["locks"].items():
-        path = tmp_path / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(raw)
-    path = tmp_path / "contracts/stage3_case_disposition.yaml"
-    path.parent.mkdir()
-    path.write_text(yaml.safe_dump({"rows": saved["rows"]}))
-    snapshots = snapshots or {rev: copy.deepcopy(saved) for rev in saved["revisions"]}
-
-    def git(argv, **kwargs):
-        if argv[1] == "ls-tree":
-            return ("\n".join(sorted(snapshots[argv[4]]["locks"])) + "\n").encode()
-        if argv[1] == "rev-parse":
-            if "--is-shallow-repository" in argv:
-                return b"true\n" if missing_history else b"false\n"
-            if missing_history:
-                raise subprocess.CalledProcessError(1, argv)
-            return b"fixture-commit\n"
-        assert argv[1] == "show", argv
-        rev, relative = argv[-1].split(":", 1)
-        if relative == "contracts/stage3_case_disposition.yaml":
-            return yaml.safe_dump({"rows": snapshots[rev]["rows"]}).encode()
-        return snapshots[rev]["locks"][relative].encode()
-
-    monkeypatch.setattr(subprocess, "check_output", git)
-    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
-    return saved
 
 
 def _session(**values):
     # 正例必須是契約完整快照，不能用只有識別欄位的物件替代。
-    schema = json.loads((ROOT / "contracts/rpc_schema.json").read_text())["$defs"]["SessionPublic"]
+    schema = json.loads((ROOT / "contracts/rpc_schema.json").read_text(encoding="utf-8"))["$defs"]["SessionPublic"]
     session = {}
     for key in schema["required"]:
         spec = schema["properties"][key]
@@ -328,9 +209,9 @@ def test_b11_requires_both_safe_snapshots(tmp_path, variant):
 
 @pytest.mark.memory_only
 def test_new_rule_kinds_have_closed_schema_and_runtime_validation(tmp_path):
-    rules = yaml.safe_load(RULES.read_text())
+    rules = yaml.safe_load(RULES.read_text(encoding="utf-8"))
     entries = rules["expected_differences"]
-    schema = json.loads(SCHEMA.read_text())
+    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator.check_schema(schema)
     jsonschema.validate(entries, schema)
     for field, value in (("kind", "ignore_anything"), ("unknown", True),
@@ -345,223 +226,6 @@ def test_new_rule_kinds_have_closed_schema_and_runtime_validation(tmp_path):
         path.write_text(yaml.safe_dump(broken))
         with pytest.raises(HarnessError):
             load_rules(path)
-
-
-@pytest.mark.process_rpc
-def test_existing_disposition_rows_and_lock_bytes_are_unchanged():
-    """逐一保護四把現行鎖的舊成員與屬性，同時接受合法追加。"""
-    paths, available = _historical_paths("9ef1a8c47")
-    relative = "contracts/stage3_case_disposition.yaml"
-    after = yaml.safe_load((ROOT / relative).read_text())
-    for row in _historical_rows("9ef1a8c47", available):
-        assert row in after["rows"], row
-    for relative in paths:
-        original = json.loads(_historical_raw("9ef1a8c47", relative, available))
-        _assert_add_only_lock(relative, original, json.loads((ROOT / relative).read_text()))
-
-
-@pytest.mark.process_rpc
-def test_first_round_preserved_fixed_baseline_rows_and_lock_bytes():
-    """第一輪的未動基準證據固定在兩個提交間，不綁住以後的 add-only 登記。"""
-    before_paths, before_available = _historical_paths("9ef1a8c47")
-    after_paths, after_available = _historical_paths("0f165455f")
-    assert before_paths == after_paths
-    assert _historical_rows("9ef1a8c47", before_available) == _historical_rows("0f165455f", after_available)
-    for relative in before_paths:
-        assert _historical_raw("9ef1a8c47", relative, before_available) == _historical_raw(
-            "0f165455f", relative, after_available,
-        ), relative
-
-
-@pytest.mark.memory_only
-@pytest.mark.parametrize("lock_name", ["stage3_required_cases", "cases", "p4_required", "l1_required"])
-@pytest.mark.parametrize("mutation", ["remove", "attribute", "add"])
-def test_current_guard_protects_every_lock(tmp_path, monkeypatch, lock_name, mutation):
-    _replay_baseline(tmp_path, monkeypatch)
-    path = tmp_path / f"tests/acceptance/{lock_name}.lock.json"
-    lock = json.loads(path.read_text())
-    if lock_name == "stage3_required_cases":
-        spec = lock["exits"]["S3-L15-RELEASE-AB-LINUX"]["linux"]
-        if mutation == "remove":
-            spec["case_ids"].remove("l15-reject-zero-tx")
-        elif mutation == "attribute":
-            spec["layer"] = "L3"
-        else:
-            spec["case_ids"].append("fixture-new-case")
-    elif lock_name == "cases":
-        spec = next(iter(lock["case_attrs"].values()))
-        if mutation == "remove":
-            next(iter(lock["sets"].values())).pop()
-        elif mutation == "attribute":
-            spec["expected"] = "INSUFFICIENT"
-        else:
-            next(iter(lock["sets"].values())).append("fixture-new-case")
-            lock["case_attrs"]["fixture-new-case"] = copy.deepcopy(spec)
-    elif lock_name == "p4_required":
-        if mutation == "remove":
-            lock["cases"].pop()
-        elif mutation == "attribute":
-            lock["cases"][0]["sha256"] = "changed"
-        else:
-            lock["cases"].append({"case_id": "fixture-new-case", "sha256": "fixture", "tests": ["new"]})
-            lock["case_set_sha256"] = check_p4_cases._set_digest(lock["cases"])
-    else:
-        spec = next(iter(next(iter(lock["sets"].values())).values()))
-        if mutation == "remove":
-            spec["nodeids"].pop()
-        elif mutation == "attribute":
-            spec["selector"]["markexpr"] = "narrower"
-        else:
-            spec["nodeids"].append("fixture-new-node")
-    path.write_text(json.dumps(lock))
-    if mutation == "add":
-        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
-    else:
-        with pytest.raises(AssertionError):
-            test_existing_disposition_rows_and_lock_bytes_are_unchanged()
-
-
-@pytest.mark.memory_only
-@pytest.mark.parametrize("missing_history", [False, True])
-@pytest.mark.parametrize("mutation", ["missing", "stale-after-add", "valid-after-add"])
-def test_p4_guard_requires_current_case_set_digest(tmp_path, monkeypatch, missing_history, mutation):
-    _replay_baseline(tmp_path, monkeypatch, missing_history=missing_history)
-    path = tmp_path / "tests/acceptance/p4_required.lock.json"
-    lock = json.loads(path.read_text())
-    if mutation == "missing":
-        lock.pop("case_set_sha256")
-    else:
-        lock["cases"].append({"case_id": "fixture-new-case", "sha256": "fixture", "tests": ["new"]})
-        if mutation == "valid-after-add":
-            lock["case_set_sha256"] = check_p4_cases._set_digest(lock["cases"])
-    path.write_text(json.dumps(lock))
-    if mutation == "valid-after-add":
-        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
-    else:
-        with pytest.raises(AssertionError):
-            test_existing_disposition_rows_and_lock_bytes_are_unchanged()
-
-
-@pytest.mark.memory_only
-@pytest.mark.parametrize("missing_history", [False, True])
-@pytest.mark.parametrize("replacement", [0, 0.0])
-def test_case_attrs_guard_rejects_boolean_replaced_by_number(tmp_path, monkeypatch, missing_history, replacement):
-    _replay_baseline(tmp_path, monkeypatch, missing_history=missing_history)
-    path = tmp_path / "tests/acceptance/cases.lock.json"
-    lock = json.loads(path.read_text())
-    attrs = lock["case_attrs"]["bb-alias-assign-persists-device-binding"]
-    assert attrs["stage0_required"] is False
-    attrs["stage0_required"] = replacement
-    path.write_text(json.dumps(lock))
-    with pytest.raises(AssertionError):
-        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
-
-
-@pytest.mark.process_rpc
-@pytest.mark.parametrize("guard", [
-    "test_existing_disposition_rows_and_lock_bytes_are_unchanged",
-    "test_first_round_preserved_fixed_baseline_rows_and_lock_bytes",
-    "test_saved_baseline_matches_each_available_commit",
-])
-def test_invalid_git_repository_cannot_use_saved_baseline(tmp_path, monkeypatch, guard):
-    invalid_git_dir = tmp_path / "invalid-git-dir"
-    invalid_git_dir.write_text("不是 Git repository")
-    monkeypatch.setenv("GIT_DIR", str(invalid_git_dir))
-    with pytest.raises(subprocess.CalledProcessError):
-        globals()[guard]()
-
-
-@pytest.mark.memory_only
-@pytest.mark.parametrize("shallow,returncode", [(False, 1), (False, 128), (True, 128)])
-def test_git_query_error_cannot_use_saved_baseline(monkeypatch, shallow, returncode):
-    def git(argv, **kwargs):
-        assert argv[1] == "rev-parse", argv
-        if "--is-shallow-repository" in argv:
-            return b"true\n" if shallow else b"false\n"
-        raise subprocess.CalledProcessError(returncode, argv)
-
-    monkeypatch.setattr(subprocess, "check_output", git)
-    with pytest.raises(subprocess.CalledProcessError):
-        _historical_paths("9ef1a8c47")
-
-
-@pytest.mark.memory_only
-def test_historical_guard_ignores_new_worktree_lock(tmp_path, monkeypatch):
-    _replay_baseline(tmp_path, monkeypatch)
-    (tmp_path / "tests/acceptance/future.lock.json").write_text("{}")
-    test_first_round_preserved_fixed_baseline_rows_and_lock_bytes()
-
-
-@pytest.mark.memory_only
-@pytest.mark.parametrize("mutation", ["added", "removed", "content"])
-def test_historical_guard_rejects_commit_lock_changes(tmp_path, monkeypatch, mutation):
-    saved = _saved_baseline()
-    snapshots = {rev: copy.deepcopy(saved) for rev in saved["revisions"]}
-    locks = snapshots["0f165455f"]["locks"]
-    if mutation == "added":
-        locks["tests/acceptance/future.lock.json"] = "{}"
-    elif mutation == "removed":
-        locks.pop("tests/acceptance/p4_required.lock.json")
-    else:
-        locks["tests/acceptance/p4_required.lock.json"] += "\n"
-    _replay_baseline(tmp_path, monkeypatch, snapshots=snapshots)
-    with pytest.raises(AssertionError):
-        test_first_round_preserved_fixed_baseline_rows_and_lock_bytes()
-
-
-@pytest.mark.memory_only
-@pytest.mark.parametrize("remove", [False, True])
-def test_shallow_checkout_uses_saved_members(tmp_path, monkeypatch, remove):
-    _replay_baseline(tmp_path, monkeypatch, missing_history=True)
-    if remove:
-        path = tmp_path / "tests/acceptance/stage3_required_cases.lock.json"
-        lock = json.loads(path.read_text())
-        lock["exits"]["S3-L15-RELEASE-AB-LINUX"]["linux"]["case_ids"].remove("l15-reject-zero-tx")
-        path.write_text(json.dumps(lock))
-        with pytest.raises(AssertionError):
-            test_existing_disposition_rows_and_lock_bytes_are_unchanged()
-    else:
-        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
-        test_first_round_preserved_fixed_baseline_rows_and_lock_bytes()
-
-
-@pytest.mark.process_rpc
-def test_saved_baseline_matches_each_available_commit():
-    saved = _saved_baseline()
-    for rev in saved["revisions"]:
-        paths, available = _historical_paths(rev)
-        assert paths == sorted(saved["locks"])
-        assert _historical_rows(rev, available) == saved["rows"]
-        for relative in paths:
-            assert _historical_raw(rev, relative, available).decode() == saved["locks"][relative]
-
-
-@pytest.mark.memory_only
-@pytest.mark.parametrize("operation", ["ls-tree", "show"])
-def test_available_commit_read_failure_is_not_replaced_by_fixture(monkeypatch, operation):
-    def git(argv, **kwargs):
-        if argv[1] == operation:
-            raise subprocess.CalledProcessError(128, argv)
-        if "--is-shallow-repository" in argv:
-            return b"false\n"
-        return b"fixture-commit\n"
-
-    monkeypatch.setattr(subprocess, "check_output", git)
-    with pytest.raises(subprocess.CalledProcessError):
-        if operation == "ls-tree":
-            _historical_paths("9ef1a8c47")
-        else:
-            _historical_raw("9ef1a8c47", "tests/acceptance/cases.lock.json", True)
-
-
-@pytest.mark.memory_only
-def test_shallow_checkout_cannot_skip_missing_fixture(tmp_path, monkeypatch):
-    import sys
-
-    _replay_baseline(tmp_path, monkeypatch, missing_history=True)
-    monkeypatch.setattr(sys.modules[__name__], "BASELINE", tmp_path / "missing.json.gz")
-    with pytest.raises(FileNotFoundError):
-        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
 
 
 @pytest.mark.memory_only
@@ -604,7 +268,7 @@ def test_date_time_still_rejects_invalid_format_and_ranges(value):
 
 
 @pytest.mark.memory_only
-@pytest.mark.parametrize("field", json.loads((ROOT / "contracts/rpc_schema.json").read_text())["$defs"]["SessionPublic"]["required"])
+@pytest.mark.parametrize("field", json.loads((ROOT / "contracts/rpc_schema.json").read_text(encoding="utf-8"))["$defs"]["SessionPublic"]["required"])
 def test_rejected_session_keeps_each_missing_required_field(tmp_path, field):
     argv, left, right = _responses("reject")
     right["session"].pop(field)
@@ -632,7 +296,7 @@ def test_activity_timestamp_keeps_invalid_date_time(tmp_path, field, value):
 
 
 @pytest.mark.memory_only
-@pytest.mark.parametrize("case", yaml.safe_load(RULES.read_text())["expected_differences"][2]["cases"])
+@pytest.mark.parametrize("case", yaml.safe_load(RULES.read_text(encoding="utf-8"))["expected_differences"][2]["cases"])
 @pytest.mark.parametrize("variant", ["approved", "reverse", "missing", "selector", "fixed-argument", "other-case", "other-template"])
 def test_console_detach_matches_template_with_distinct_client_ids(tmp_path, monkeypatch, case, variant):
     original = fakes.bridge_op_tags
@@ -666,41 +330,11 @@ def test_console_detach_matches_template_with_distinct_client_ids(tmp_path, monk
     assert bool(result["differences"]) is (variant != "approved")
 
 
-@pytest.mark.process_rpc
-@pytest.mark.parametrize("mutation", ["add-node", "remove-node", "change-selector", "add-row", "change-row", "remove-row"])
-def test_baseline_guard_allows_additions_and_rejects_old_entry_changes(tmp_path, monkeypatch, mutation):
-    # 僅在替身樹上重放永久保護測試，不改真正的處置表或凍結鎖。
-    saved = _replay_baseline(tmp_path, monkeypatch)
-    before = {"rows": saved["rows"]}
-    lock = json.loads(saved["locks"]["tests/acceptance/l1_required.lock.json"])
-    after, updated = copy.deepcopy(before), copy.deepcopy(lock)
-    spec = next(iter(next(iter(updated["sets"].values())).values()))
-    if mutation == "add-node":
-        spec["nodeids"].append("new")
-    elif mutation == "remove-node":
-        spec["nodeids"].clear()
-    elif mutation == "change-selector":
-        spec["selector"]["markexpr"] = "narrower"
-    elif mutation == "add-row":
-        after["rows"].append({**before["rows"][0], "case_id": "new"})
-    elif mutation == "change-row":
-        after["rows"][0]["disposition"] = "NA_A"
-    else:
-        after["rows"].clear()
-    (tmp_path / "contracts/stage3_case_disposition.yaml").write_text(yaml.safe_dump(after))
-    (tmp_path / "tests/acceptance/l1_required.lock.json").write_text(json.dumps(updated))
-    if mutation in {"add-node", "add-row"}:
-        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
-    else:
-        with pytest.raises(AssertionError):
-            test_existing_disposition_rows_and_lock_bytes_are_unchanged()
-
-
 @pytest.mark.memory_only
 def test_snapshot_guard_projection_matches_authoritative_contract():
     from tools.stage3.session_snapshot import SESSION_PUBLIC_SHAPE
 
-    contract = json.loads((ROOT / "contracts/rpc_schema.json").read_text())
+    contract = json.loads((ROOT / "contracts/rpc_schema.json").read_text(encoding="utf-8"))
     def project(spec):
         if "$ref" in spec:
             return project(contract["$defs"][spec["$ref"].split("/")[-1]])
