@@ -615,7 +615,9 @@ fn a_running_share_comes_before_a_leftover_in_the_other_place() {
 
         let (code, out, _) = site.run(&["stop", "--discard-log"]);
         assert!(Ended::source_of(&left, "b"), "{place}：先丟棄了另一處的紀錄：{out}");
-        assert!(code == 1 && out.contains("SHARE_CLEANUP_PENDING") && out.contains(left.to_str().unwrap()), "{place}：{out}");
+        let answer: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((code, &answer["error_code"]), (1, &json!("SHARE_CLEANUP_PENDING")), "{place}：{answer}");
+        assert!(answer["message"].as_str().unwrap().contains(left.to_str().unwrap()), "{place}：{answer}");
         assert_eq!(share.finish().0, Some(0), "{place}");
         site.everything_ended();
         let status = site.json(&["status"]);
@@ -642,8 +644,9 @@ fn an_unreadable_record_in_one_place_does_not_hide_the_share_in_the_other() {
         let kept = site.at("rx.log");
         let (code, out, _) = site.run(&["stop", "--keep-log", kept.to_str().unwrap()]);
         assert_eq!((code, fs::read(&kept).unwrap_or_default()), (1, b"boot log\n".to_vec()), "{running}：{out}");
+        let answer: Value = serde_json::from_str(&out).unwrap();
         for path in [&kept, &bad] {
-            assert!(out.contains(path.to_str().unwrap()), "{running}：{out}");
+            assert!(answer["message"].as_str().unwrap().contains(path.to_str().unwrap()), "{running}：{answer}");
         }
         assert_eq!(share.finish().0, Some(0));
         site.everything_ended();
