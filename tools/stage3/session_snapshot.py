@@ -195,7 +195,9 @@ def valid_date_time(value: Any) -> bool:
     ) is None:
         return False
     try:
-        datetime.fromisoformat(value.upper().replace("Z", "+00:00"))
+        # 格式已驗證任意精度的小數秒；只驗年月日時分秒與偏移，避免 3.10／3.12 解析差異。
+        whole_seconds = re.sub(r"\.[0-9]+", "", value)
+        datetime.fromisoformat(whole_seconds.upper().replace("Z", "+00:00"))
     except ValueError:
         return False
     return True

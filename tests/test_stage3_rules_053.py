@@ -16,6 +16,7 @@ import yaml
 import fakes_ab_diff as fakes
 from tools.stage3.ab_diff import diff_l15, load_rules
 from tools.stage3.reason_codes import HarnessError
+from tools.stage3 import required_cases
 from acceptance import regen_lock
 
 pytestmark = [pytest.mark.core_portable]
@@ -31,6 +32,66 @@ def _saved_baseline():
     raw = gzip.decompress(BASELINE.read_bytes())
     assert hashlib.sha256(raw).hexdigest() == "a7493b814ca52b19b51aaff3f2a116a63e16d56b9b09359670d2874528bf6b1d"
     return json.loads(raw)
+
+
+def _historical_paths(rev):
+    """只在缺少提交時讀凍結測試資料；已有提交的讀取失敗仍須報錯。"""
+    try:
+        subprocess.check_output(["git", "rev-parse", "--verify", f"{rev}^{{commit}}"],
+                                cwd=ROOT, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        saved = _saved_baseline()
+        assert rev in saved["revisions"], rev
+        return sorted(saved["locks"]), False
+    paths = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", rev, "--", "tests/acceptance"], cwd=ROOT,
+    ).decode().splitlines()
+    return sorted(path for path in paths if path.endswith(".lock.json")), True
+
+
+def _historical_raw(rev, relative, available):
+    if available:
+        return subprocess.check_output(["git", "show", f"{rev}:{relative}"], cwd=ROOT)
+    return _saved_baseline()["locks"][relative].encode()
+
+
+def _historical_rows(rev, available):
+    if available:
+        raw = subprocess.check_output(
+            ["git", "show", f"{rev}:contracts/stage3_case_disposition.yaml"], cwd=ROOT,
+        )
+        return yaml.safe_load(raw)["rows"]
+    return _saved_baseline()["rows"]
+
+
+def _assert_add_only_lock(relative, before, after):
+    """沿用既有專用檢查器，補齊 cases／P4 的舊成員與屬性保護。"""
+    assert before["schema_version"] == after["schema_version"], relative
+    name = Path(relative).name
+    if name == "stage3_required_cases.lock.json":
+        raw = json.dumps(before).encode()
+        assert required_cases._base_errors(
+            after, {}, base="9ef1a8c47", repo_root=ROOT,
+            source_reader=lambda rev, path: raw if path == relative else None,
+        ) == []
+    elif name == "l1_required.lock.json":
+        assert regen_lock._report_base_diff(before, after, set()) == 0
+        for set_id, platforms in before["sets"].items():
+            for platform, spec in platforms.items():
+                assert spec["selector"] == after["sets"][set_id][platform]["selector"]
+    elif name == "cases.lock.json":
+        for set_id, members in before["sets"].items():
+            assert set(members) <= set(after["sets"][set_id]), set_id
+        for case_id, attrs in before["case_attrs"].items():
+            assert attrs == after["case_attrs"][case_id], case_id
+    elif name == "p4_required.lock.json":
+        for row in before["cases"]:
+            assert row in after["cases"], row["case_id"]
+        assert set(before["error_codes_at_freeze"]) <= set(after["error_codes_at_freeze"])
+        assert before["frozen_commit"] == after["frozen_commit"]
+        assert set(before["amended_commits"]) <= set(after["amended_commits"])
+    else:
+        pytest.fail(f"尚未定義鎖的 add-only 契約：{relative}")
 
 
 def _replay_baseline(tmp_path, monkeypatch, *, snapshots=None, missing_history=False):
@@ -275,32 +336,28 @@ def test_new_rule_kinds_have_closed_schema_and_runtime_validation(tmp_path):
 
 @pytest.mark.process_rpc
 def test_existing_disposition_rows_and_lock_bytes_are_unchanged():
-    """保護既有處置列與 L1 必要節點，同時接受後續合法新增。"""
-    import subprocess
-
+    """逐一保護四把現行鎖的舊成員與屬性，同時接受合法追加。"""
+    paths, available = _historical_paths("9ef1a8c47")
     relative = "contracts/stage3_case_disposition.yaml"
-    before = yaml.safe_load(subprocess.check_output(["git", "show", f"9ef1a8c47:{relative}"], cwd=ROOT))
     after = yaml.safe_load((ROOT / relative).read_text())
-    for row in before["rows"]:
+    for row in _historical_rows("9ef1a8c47", available):
         assert row in after["rows"], row
-    path = ROOT / "tests/acceptance/l1_required.lock.json"
-    original = json.loads(subprocess.check_output(["git", "show", f"9ef1a8c47:{path.relative_to(ROOT)}"], cwd=ROOT))
-    assert regen_lock._report_base_diff(original, json.loads(path.read_text()), set()) == 0
+    for relative in paths:
+        original = json.loads(_historical_raw("9ef1a8c47", relative, available))
+        _assert_add_only_lock(relative, original, json.loads((ROOT / relative).read_text()))
 
 
 @pytest.mark.process_rpc
 def test_first_round_preserved_fixed_baseline_rows_and_lock_bytes():
     """第一輪的未動基準證據固定在兩個提交間，不綁住以後的 add-only 登記。"""
-    import subprocess
-
-    def show(rev, relative):
-        return subprocess.check_output(["git", "show", f"{rev}:{relative}"], cwd=ROOT)
-
-    relative = "contracts/stage3_case_disposition.yaml"
-    assert yaml.safe_load(show("9ef1a8c47", relative))["rows"] == yaml.safe_load(show("0f165455f", relative))["rows"]
-    for path in (ROOT / "tests/acceptance").glob("*.lock.json"):
-        relative = path.relative_to(ROOT)
-        assert show("9ef1a8c47", relative) == show("0f165455f", relative), path.name
+    before_paths, before_available = _historical_paths("9ef1a8c47")
+    after_paths, after_available = _historical_paths("0f165455f")
+    assert before_paths == after_paths
+    assert _historical_rows("9ef1a8c47", before_available) == _historical_rows("0f165455f", after_available)
+    for relative in before_paths:
+        assert _historical_raw("9ef1a8c47", relative, before_available) == _historical_raw(
+            "0f165455f", relative, after_available,
+        ), relative
 
 
 @pytest.mark.memory_only
@@ -388,6 +445,43 @@ def test_shallow_checkout_uses_saved_members(tmp_path, monkeypatch, remove):
     else:
         test_existing_disposition_rows_and_lock_bytes_are_unchanged()
         test_first_round_preserved_fixed_baseline_rows_and_lock_bytes()
+
+
+@pytest.mark.process_rpc
+def test_saved_baseline_matches_each_available_commit():
+    saved = _saved_baseline()
+    for rev in saved["revisions"]:
+        paths, available = _historical_paths(rev)
+        assert paths == sorted(saved["locks"])
+        assert _historical_rows(rev, available) == saved["rows"]
+        for relative in paths:
+            assert _historical_raw(rev, relative, available).decode() == saved["locks"][relative]
+
+
+@pytest.mark.memory_only
+@pytest.mark.parametrize("operation", ["ls-tree", "show"])
+def test_available_commit_read_failure_is_not_replaced_by_fixture(monkeypatch, operation):
+    def git(argv, **kwargs):
+        if argv[1] == operation:
+            raise subprocess.CalledProcessError(128, argv)
+        return b"fixture-commit\n"
+
+    monkeypatch.setattr(subprocess, "check_output", git)
+    with pytest.raises(subprocess.CalledProcessError):
+        if operation == "ls-tree":
+            _historical_paths("9ef1a8c47")
+        else:
+            _historical_raw("9ef1a8c47", "tests/acceptance/cases.lock.json", True)
+
+
+@pytest.mark.memory_only
+def test_shallow_checkout_cannot_skip_missing_fixture(tmp_path, monkeypatch):
+    import sys
+
+    _replay_baseline(tmp_path, monkeypatch, missing_history=True)
+    monkeypatch.setattr(sys.modules[__name__], "BASELINE", tmp_path / "missing.json.gz")
+    with pytest.raises(FileNotFoundError):
+        test_existing_disposition_rows_and_lock_bytes_are_unchanged()
 
 
 @pytest.mark.memory_only
@@ -496,13 +590,11 @@ def test_console_detach_matches_template_with_distinct_client_ids(tmp_path, monk
 @pytest.mark.parametrize("mutation", ["add-node", "remove-node", "change-selector", "add-row", "change-row", "remove-row"])
 def test_baseline_guard_allows_additions_and_rejects_old_entry_changes(tmp_path, monkeypatch, mutation):
     # 僅在替身樹上重放永久保護測試，不改真正的處置表或凍結鎖。
-    import subprocess
-    import sys
-    before = {"rows": [{"exit": "fixture-exit", "platform": "linux", "case_id": "old", "disposition": "FULL"}]}
-    selector = {"argv": ["-q", "tests/fixture.py"], "paths": ["tests/fixture.py"], "markexpr": ""}
-    lock = {"schema_version": 1, "sets": {"fixture": {"linux": {"selector": selector, "nodeids": ["old"]}}}}
+    saved = _replay_baseline(tmp_path, monkeypatch)
+    before = {"rows": saved["rows"]}
+    lock = json.loads(saved["locks"]["tests/acceptance/l1_required.lock.json"])
     after, updated = copy.deepcopy(before), copy.deepcopy(lock)
-    spec = updated["sets"]["fixture"]["linux"]
+    spec = next(iter(next(iter(updated["sets"].values())).values()))
     if mutation == "add-node":
         spec["nodeids"].append("new")
     elif mutation == "remove-node":
@@ -515,14 +607,8 @@ def test_baseline_guard_allows_additions_and_rejects_old_entry_changes(tmp_path,
         after["rows"][0]["disposition"] = "NA_A"
     else:
         after["rows"].clear()
-    (tmp_path / "contracts").mkdir()
-    (tmp_path / "tests/acceptance").mkdir(parents=True)
     (tmp_path / "contracts/stage3_case_disposition.yaml").write_text(yaml.safe_dump(after))
     (tmp_path / "tests/acceptance/l1_required.lock.json").write_text(json.dumps(updated))
-    def show(argv, **kwargs):
-        return json.dumps(lock if argv[-1].endswith(".lock.json") else before).encode()
-    monkeypatch.setattr(subprocess, "check_output", show)
-    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
     if mutation in {"add-node", "add-row"}:
         test_existing_disposition_rows_and_lock_bytes_are_unchanged()
     else:
