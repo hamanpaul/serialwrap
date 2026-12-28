@@ -1035,22 +1035,30 @@ fn status(site: &Site) -> Result<Value, Failure> {
     let idle = json!({"ok":true,"active":false,"log_pending":false});
     let pending = |journal: Journal| json!({"ok":true,"active":false,"log_pending":true,"com":journal.com});
     let Some(home) = site.home()? else { return Ok(idle) };
+    // 沒有人持有鎖時由記錄回答；`None` 表示現在有人持有。
+    let settled = || -> Result<Option<Value>, Failure> {
+        let Some(_held) = lock(&home, Duration::ZERO)? else { return Ok(None) };
+        // 沒選定 COM 就中斷的那一場沒有紀錄要處置，下一次分享或停止時會自動清掉。
+        Ok(Some(home.journal()?.filter(|j| !j.com.is_empty()).map_or_else(|| idle.clone(), pending)))
+    };
     let end = Instant::now() + Duration::from_secs(2);
     loop {
-        if let Some(_held) = lock(&home, Duration::ZERO)? {
-            // 沒選定 COM 就中斷的那一場沒有紀錄要處置，下一次分享或停止時會自動清掉。
-            return Ok(home.journal()?.filter(|j| !j.com.is_empty()).map_or(idle, pending));
+        if let Some(answer) = settled()? {
+            return Ok(answer);
         }
         if let Some(journal) = home.journal()? {
-            match ask_running(&home, &journal, json!({"op":"status"})) {
+            let gone = match ask_running(&home, &journal, json!({"op":"status"})) {
                 Ok(answer) => return Ok(answer),
-                // 控制通道先於隔離 daemon 建立，而且分享結束前一直有人；已有 WAL 而通道沒有人，那一場就已經結束。
-                Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
-                    && home.work(&journal).join("daemon").join("wal").is_dir() => {
-                    say(&format!("{} 的分享已經結束，另一個命令正在處置它的 RX 紀錄；請回到那個視窗完成。", journal.com));
-                    return Ok(pending(journal));
-                }
-                Err(_) => {}
+                Err(e) => matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused),
+            };
+            // 詢問可能等了數秒；持有者已經放開時，以現在的記錄為準。
+            if let Some(answer) = settled()? {
+                return Ok(answer);
+            }
+            // 控制通道先於隔離 daemon 建立，而且分享結束前一直有人；已有 WAL 而通道沒有人，那一場就已經結束。
+            if gone && home.work(&journal).join("daemon").join("wal").is_dir() {
+                say(&format!("{} 的分享已經結束，另一個命令正在處置它的 RX 紀錄；請回到那個視窗完成。", journal.com));
+                return Ok(pending(journal));
             }
         }
         // 查詢、停止與剛啟動的分享只會短暫持有鎖而沒有回答；等一下就能確定。
