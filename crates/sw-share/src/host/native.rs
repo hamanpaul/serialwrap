@@ -127,6 +127,7 @@ impl Site {
         let site: Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
         let at = |key: &str| site[key].as_str().map(PathBuf::from);
         super::record::DIE_AFTER.store(site["die_after"].as_u64().unwrap_or(0) as u32, Ordering::SeqCst);
+        *held(&PAUSE) = at("pause");
         Some(Self {
             base: at("base")?, bin: at("bin")?, config: at("config"), registry: Arc::new(TestPorts(at("ports")?)),
             digest: site["digest"].as_str()?.into(), fake: Some(at("public")?),
@@ -706,9 +707,22 @@ fn serve_control(mut listener: ControlListener, status: Status, stop: Stop, aske
         });
     });
 }
+/// 測試用：命令遇到有人持有鎖、也讀過記錄之後，第一次詢問控制通道之前寫下這個檔案，等它被移走才繼續；正式建置沒有這段程式。
+#[cfg(feature = "test-fakes")]
+static PAUSE: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// 在獨立執行緒詢問：named pipe 的同步讀取沒有逾時，對方卡住時呼叫端仍要能回報。
 /// `NotFound` 與 `ConnectionRefused` 表示控制通道沒有人；其他錯誤是有人但沒有給出看得懂的回答。
 fn ask_running(home: &Home, journal: &Journal, request: Value) -> io::Result<Value> {
+    #[cfg(feature = "test-fakes")]
+    {
+        let mark = held(&PAUSE).take();
+        if let Some(mark) = mark.filter(|m| fs::write(m, "").is_ok()) {
+            let end = Instant::now() + Duration::from_secs(60);
+            while mark.exists() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
     let (dir, generation) = (home.work(journal), journal.generation.clone());
     let (send, receive) = mpsc::channel();
     thread::spawn(move || {

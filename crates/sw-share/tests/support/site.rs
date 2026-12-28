@@ -177,6 +177,27 @@ impl Drop for Share {
         let _ = self.child.wait();
     }
 }
+/// 讓 `dir/site.json` 之後啟動的命令在遇到有人持有鎖、也讀過記錄之後停住一次，直到測試放行。
+pub struct Pause(PathBuf);
+impl Pause {
+    pub fn new(dir: &Path) -> Self {
+        let (file, mark) = (dir.join("site.json"), dir.join("paused"));
+        let mut site: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        site["pause"] = json!(mark);
+        fs::write(file, site.to_string()).unwrap();
+        Self(mark)
+    }
+    /// 等到命令停住；沒有等持鎖者就結束的命令不會停在這裡。
+    pub fn reached(&self, command: &mut Child) {
+        eventually("命令遇到有人持有鎖", || {
+            assert!(command.try_wait().unwrap().is_none(), "命令沒有等持鎖者就結束了");
+            self.0.exists()
+        });
+    }
+    pub fn resume(self) {
+        fs::remove_file(self.0).unwrap();
+    }
+}
 pub fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(30);
     while !ready() {

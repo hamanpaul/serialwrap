@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use sw_pal::share_host::ProcessMark;
-use sw_share::host::record::Home;
+use sw_share::host::{options::LogChoice, record::Home};
 
 #[cfg(all(test, windows))]
 #[path = "support/board.rs"]
@@ -197,11 +197,23 @@ impl Ended {
         Self::record(&ended.base(), "a");
         ended
     }
+    /// 與 [`Self::new`] 相同，但世代只屬於這一份；回傳（分享、世代）。
+    /// Windows 的控制通道以世代命名而且整台電腦共用，會查詢通道的案例並行時不能用同一個世代。
+    fn distinct() -> (Self, String) {
+        let ended = Self(tempfile::tempdir().unwrap());
+        let digest = Sha256::digest(ended.0.path().to_str().unwrap());
+        let generation: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        Self::leave(&ended.base(), &generation);
+        (ended, generation)
+    }
     /// 在 `base` 留下一場已結束、有 RX 的分享；世代為重複的 `digit`。
     fn record(base: &Path, digit: &str) {
+        Self::leave(base, &digit.repeat(32));
+    }
+    fn leave(base: &Path, generation: &str) {
         use base64::{engine::general_purpose::STANDARD, Engine};
         let home = Home::open(base).unwrap();
-        fs::write(base.join("journal.json"), json!({"generation":digit.repeat(32),"com":"COM5","exported":null}).to_string()).unwrap();
+        fs::write(base.join("journal.json"), json!({"generation":generation,"com":"COM5","exported":null}).to_string()).unwrap();
         let root = home.create(&home.journal().unwrap().unwrap()).unwrap();
         for dir in ["wal", "config", "profiles"] {
             fs::create_dir(root.join(dir)).unwrap();
@@ -630,6 +642,37 @@ fn status_never_guesses_who_is_holding_the_share() {
                 drop((lock, control));
                 let (code, answer, _) = ask();
                 assert_eq!((code, &answer), (Some(0), free), "{case}，放開之後");
+            });
+        }
+    });
+}
+/// 有人短暫持有鎖，在狀態查詢讀過記錄之後才放開：放開之後的記錄就是答案，不能說還有別的命令在處理。
+#[test]
+fn status_answers_from_the_record_once_a_brief_holder_lets_go() {
+    let idle = json!({"ok":true,"active":false,"log_pending":false});
+    let pending = json!({"ok":true,"active":false,"log_pending":true,"com":"COM5"});
+    // 是否留有 WAL、持有者放開之前是否已經處置完、放開之後的結果。
+    let cases = [("建立 WAL 之前就中止", false, false, &pending), ("留有 WAL", true, false, &pending), ("持有者處置完才放開", true, true, &idle)];
+    std::thread::scope(|scope| {
+        for (case, daemon, settled, want) in cases {
+            scope.spawn(move || {
+                let (ended, generation) = Ended::distinct();
+                if !daemon {
+                    fs::remove_dir_all(ended.base().join(generation).join("daemon/wal")).unwrap();
+                }
+                let brief = sw_pal::native_client().fs.file_lock_exclusive(&ended.base().join("lock"), false).unwrap();
+                let mut command = ended.command(0, "status");
+                let pause = Pause::new(ended.0.path());
+                let mut status = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+                pause.reached(&mut status);
+                if settled {
+                    Home::open(&ended.base()).unwrap().finish(&LogChoice::Discard).unwrap();
+                }
+                drop(brief);
+                pause.resume();
+                let done = status.wait_with_output().unwrap();
+                let (answer, log) = (serde_json::from_slice::<Value>(&done.stdout).unwrap(), String::from_utf8(done.stderr).unwrap());
+                assert_eq!((done.status.code(), &answer, log.as_str()), (Some(0), want, ""), "{case}");
             });
         }
     });
