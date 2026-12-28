@@ -398,8 +398,7 @@ impl FakeShell {
         out
     }
 
-    /// 命令的輸出。結尾是 `'<前綴>'$((42+$?))` 的命令（[`t::with_status`]）不論成敗都印標記；命令本身有語法錯誤時整行都不
-    /// 執行，沒有標記。
+    /// 命令的輸出。會印結束碼的命令（[`status_mark`]）不論成敗都印標記；命令本身有語法錯誤時整行都不執行，沒有標記。
     fn run(&mut self, cmd: &str) -> String {
         let mut out = self.run_body(cmd);
         if let Some(prefix) = status_mark(cmd) {
@@ -573,22 +572,25 @@ impl FakeShell {
 
 /// 讀 checksum 的命令 → `(檔案, digest 之前, digest 之後)`；其他命令為 `None`。
 ///
-/// 兩種寫法：`md5sum <檔案>`（Python 的樣板，digest 之後是分隔與檔名），以及把 digest 印在兩個標記中間的寫法。
+/// 兩種寫法：`md5sum <檔案>`（Python 的樣板，digest 之後是分隔與檔名），以及把 digest 印在兩個標記中間的寫法。後者在真的
+/// shell 上還會印出 md5sum 的其他欄位，見 `v053_final_bugs2.rs` 的 `j5_checksum_does_not_depend_on_the_state_of_the_shell`。
 fn md5_target(cmd: &str) -> Option<(String, String, String)> {
     if let Some(rest) = cmd.strip_prefix("md5sum ") {
         let (path, _) = unquote_first(rest);
         return Some((path.clone(), String::new(), format!("  {path}")));
     }
-    let (path, _) = unquote_first(cmd.strip_prefix("(s=$(md5sum < ")?);
-    let (_, args) = cmd.rsplit_once(" printf 'SW_%s=%s=%s\\n%s\\n' ")?;
-    let (id, _) = unquote_first(args);
-    Some((path.strip_suffix(')')?.to_string(), format!("SW_{id}="), format!("={id}")))
+    let (id, rest) = cmd.split_once(" printf SW'_")?.1.split_once("=%b=")?;
+    let (path, _) = unquote_first(rest.split_once(" $(md5sum < ")?.1);
+    let [open, close] = t::checksum_marks(id);
+    Some((path, open, close))
 }
 
-/// 不論成敗都印標記的命令（[`t::with_status`]）所用的標記前綴；其他命令為 `None`。
+/// 不論成敗都印標記的命令（[`t::with_status`]、[`t::checksum_command`]）所用的標記前綴；其他命令為 `None`。
 pub fn status_mark(cmd: &str) -> Option<&str> {
-    let (head, _) = cmd.rsplit_once("'$((42+$?))")?;
-    head.rsplit_once('\'').map(|(_, prefix)| prefix)
+    let (head, _) = cmd.rsplit_once("$((42+$?))")?;
+    let mark = &head[head.rfind("SW_XFER_")?..];
+    let len = mark.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(mark.len());
+    Some(&mark[..len])
 }
 
 /// 解析一個 shell 詞（支援 `'…'`、`"…"`、裸字元拼接；遇到空白或 `;` 結束），回傳 (值, 剩餘)。

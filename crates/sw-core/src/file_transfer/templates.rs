@@ -122,15 +122,21 @@ pub fn md5_command(path: &str) -> String {
     format!("md5sum {} && {}", shlex_quote(path), runtime_sentinel("SW_XFER_MD5_"))
 }
 
-/// 引擎讀 checksum 的命令：digest 印在 [`checksum_marks`] 兩個標記中間，下一行是結果標記（同 [`with_status`]，42 加上
+/// 引擎讀 checksum 的命令：digest 印在 [`checksum_marks`] 兩個標記中間，之後才是結果標記（同 [`with_status`]，42 加上
 /// 結束碼）。`id` 為本次傳輸的 cmd_id 前綴，帶隨機值。
 ///
 /// - 標記與 digest 由同一個 `printf` 印出：先印標記再執行 `md5sum`，計算大檔期間的 log 就會插在兩者中間。
-/// - `md5sum` 讀 stdin：帶路徑時 GNU 會跳脫 `\` 與換行，busybox 不會。它的分隔與檔名（`  -`、` *-`，有的不印）由板子去掉。
-/// - 路徑不放在 `"$(…)"` 裡：互動 bash 會展開雙引號裡的 `!`。變數在子 shell 裡，不影響操作者的 shell。
+/// - `md5sum` 讀 stdin：帶路徑時 GNU 會跳脫 `\` 與換行，busybox 不會。
+/// - `$(…)` 不加引號，由 shell 依空白切開 `md5sum` 的輸出，每一欄各印在兩個標記中間；分隔是空格或 Tab、有沒有檔名都一樣。
+///   結果標記是最後一欄，自己帶換行（`%b`）而獨立成行。
+/// - 整筆在子 shell 裡，先換掉操作者的設定：`-x` 的追蹤會先印出結果標記，`-e` 會讓失敗的 `md5sum` 直接結束子 shell，`IFS`
+///   決定怎麼切開。不使用變數，操作者可能已把同名的宣告成唯讀；`IFS` 本身唯讀時，`command` 讓 `unset` 失敗也不結束子 shell。
 pub fn checksum_command(path: &str, id: &str) -> String {
     let path = shlex_quote(path);
-    format!("(s=$(md5sum < {path}) && :; printf 'SW_%s=%s=%s\\n%s\\n' {id} \"${{s%% *}}\" {id} 'SW_XFER_MD5_'$((42+$?)))")
+    format!(
+        "(set -f +ex; command unset IFS; printf SW'_{id}=%b={id}\\n' \
+         $(md5sum < {path}; printf ' \\\\nSW_XFER_MD5_%s\\\\n' $((42+$?))))"
+    )
 }
 
 /// [`checksum_command`] 的輸出中緊接在 digest 前、後的文字。命令文字裡是拆開寫的，回顯裡不會有。

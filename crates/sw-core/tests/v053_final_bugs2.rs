@@ -59,15 +59,15 @@
 //! 這次的。
 //!
 //! checksum 由板子印在這次傳輸專屬的兩個標記中間（帶隨機值，在命令文字裡是拆開寫的），只有一條取值規則：**前標記、32 個十六
-//! 進位字元、後標記緊緊相接**。命令讓 md5sum 讀 stdin，與遠端路徑無關；md5sum 自己的分隔與檔名由板子去掉。
+//! 進位字元、後標記緊緊相接**。命令讓 md5sum 讀 stdin，與遠端路徑無關；它的輸出由板子依空白切開，每一欄各印在兩個標記中間。
 //!
 //! | RX | checksum |
 //! |---|---|
-//! | 前標記、digest、後標記相接；md5sum 印的是 `<digest>`、`<digest>  -` 或 `<digest> *-` | 這個 digest |
+//! | 前標記、digest、後標記相接；md5sum 用空格或 Tab 分隔、有沒有檔名、前面有沒有別的字都一樣 | 這個 digest |
 //! | 同上，另有別的 digest：回顯之前或之後、行首、`<digest>  <同一個路徑>`、檔名本身 | 同上，別的都不看 |
 //! | 同上，前標記黏在任何字元後面（空格、冒號、十六進位字元、prompt），或後面直接接 log | 同上 |
 //! | 路徑含單引號、空白、`\\`、換行、`!`、`#`，或就是 32 個十六進位字元 | 同上 |
-//! | shell 開了 `set -x`，命令的追蹤先印出結果標記 | 同上 |
+//! | shell 開了 `set -e`、`-u`、`-v`、`-x`，有同名的唯讀變數，或改過 `IFS` | 同上；結果標記不會比 digest 先到 |
 //! | 標記中間、標記與 digest 之間、digest 中間被 log 插斷，log 本身可能是單獨一個 digest 或格式正確的一行 | 讀不到 |
 //! | 不是剛好 32 個十六進位字元 | 讀不到 |
 //! | 只有別的 digest，沒有標記 | 讀不到 |
@@ -80,6 +80,7 @@
 //! |---|---|
 //! | 結尾出現在行尾：完整、折行（換行、空白加 `\r`、游標控制碼）、水平捲動、重印一次 | 算 |
 //! | 開頭出現在行首或 prompt 之後：命令被截短、還沒走完、結尾被 log 打斷 | 算 |
+//! | 開頭之前是 prompt，而目錄名稱含有錯誤關鍵字（`/tmp/permission denied# `） | 算，prompt 不是診斷 |
 //! | 診斷訊息引用的開頭、結尾或整筆命令 | 不算，整行留給錯誤分類 |
 //! | 沒有（板子不回顯） | 命令送出之後的全部 RX 都是它的輸出 |
 //!
@@ -281,7 +282,7 @@ impl Run {
 /// 回顯中會命中 `prompt` 的位置：`(樣式, 命令在該處之前的長度)`。
 fn pauses(cmd: &str) -> Vec<(&'static str, usize)> {
     // 每筆命令都以 `'SW_XFER_…_'$((42+$?))` 這類標記結尾。
-    let mut found = vec![(TAIL, cmd.rfind("'$((").expect("結果標記") + 2)];
+    let mut found = vec![(TAIL, cmd.rfind("$((").expect("結果標記") + 1)];
     if let Some(at) = cmd.find("#1.bin") {
         found.push((BRCM, at + 1));
     }
@@ -1280,7 +1281,9 @@ fn j5_failed_command_does_not_end_an_errexit_shell() {
         ("", mv("missing", "b"), false),
         ("", cleanup("dir"), false),
     ];
-    for path in ["it's", "a b", "a\\b", "a\nb", "a!b", "a\"b", "a  -", "$(x)", "ffffffffffffffffffffffffffffffff"] {
+    // 最後兩個檔名：像 checksum，以及與結果標記相同（標記要獨立成行才算）。
+    let names = ["it's", "a b", "a\\b", "a\nb", "a!b", "a\"b", "a  -", "$(x)", "*"];
+    for path in names.into_iter().chain(["ffffffffffffffffffffffffffffffff", "SW_XFER_MD5_42"]) {
         let written = [chunk(">", path), chunk(">>", path), md5(path), pull(path), mv(path, "moved")];
         steps.extend(written.map(|step| ("", step, true)));
         steps.push(("", md5(path), false));

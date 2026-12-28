@@ -58,10 +58,11 @@ def test_file_name_is_not_cut_at_the_result_mark(tmp_path: Path, trailer: str, n
     digest = hashlib.md5(DATA * 2).hexdigest()
     assert run(f"md5sum {quoted}", "MD5") == f"{digest}  {name}\r\nSW_XFER_MD5_42\r\n".encode()
     marked = (
-        f"(s=$(md5sum < {quoted}) && :; "
-        "printf 'SW_%s=%s=%s\\n%s\\n' ft-0123abcd \"${s%% *}\" ft-0123abcd 'SW_XFER_MD5_'$((42+$?)))"
+        "(set -f +ex; command unset IFS; printf SW'_ft-0123abcd=%b=ft-0123abcd\\n' "
+        f"$(md5sum < {quoted}; printf ' \\\\nSW_XFER_MD5_%s\\\\n' $((42+$?))))"
     )
-    expected = f"SW_ft-0123abcd={digest}=ft-0123abcd\r\nSW_XFER_MD5_42\r\n".encode()
+    fields = (digest, "-", "\r\nSW_XFER_MD5_42\r\n")
+    expected = "".join(f"SW_ft-0123abcd={field}=ft-0123abcd\r\n" for field in fields).encode()
     assert bb._target_command(marked, files, tmp_path) == (expected, False)
     assert run(f"mv {quoted} /tmp/moved", "MV") == b"SW_XFER_MV_42\r\n"
     assert files == {"/tmp/moved": DATA * 2}

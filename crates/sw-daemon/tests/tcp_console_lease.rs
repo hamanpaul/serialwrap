@@ -95,10 +95,12 @@ fn run_remote_shell(fs: &RemoteFs, command: &str) -> String {
                 .collect();
             format!("{}\r\n{body}{}\r\n", xfer::SENTINEL_BEGIN, xfer::SENTINEL_END)
         }
-        Some("(s=$(md5sum") => {
-            // (s=$(md5sum < <path>) && :; printf '…' <id> "$s" …)
-            let data = fs.get(words[2].trim_end_matches(')')).cloned().unwrap_or_default();
-            let [open, close] = xfer::checksum_marks(&words[7]);
+        Some("(set") => {
+            // (set …; printf SW'_<id>=%b=<id>\n' $(md5sum < <path>; …))
+            let at = words.iter().position(|word| word == "<").expect("md5sum < <path>");
+            let data = fs.get(&words[at + 1]).cloned().unwrap_or_default();
+            let mark = words.iter().find_map(|word| word.strip_prefix("SW_")).expect("checksum 的標記");
+            let [open, close] = xfer::checksum_marks(mark.split('=').next().unwrap_or_default());
             format!("{open}{}{close}\r\n{}\r\n", xfer::md5_hex(&data), xfer::MD5_SENTINEL)
         }
         Some("mv") => {

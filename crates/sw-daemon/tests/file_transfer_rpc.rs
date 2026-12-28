@@ -66,10 +66,12 @@ fn mini_shell(fs: &Fs, cmd: &str) -> String {
                 .collect();
             format!("{}\r\n{body}{}\r\n", t::SENTINEL_BEGIN, t::SENTINEL_END)
         }
-        Some("(s=$(md5sum") => {
-            // (s=$(md5sum < <path>) && :; printf '…' <id> "$s" …)
-            let data = fs.get(w[2].trim_end_matches(')')).cloned().unwrap_or_default();
-            let [open, close] = t::checksum_marks(&w[7]);
+        Some("(set") => {
+            // (set …; printf SW'_<id>=%b=<id>\n' $(md5sum < <path>; …))
+            let at = w.iter().position(|word| word == "<").expect("md5sum < <path>");
+            let data = fs.get(&w[at + 1]).cloned().unwrap_or_default();
+            let mark = w.iter().find_map(|word| word.strip_prefix("SW_")).expect("checksum 的標記");
+            let [open, close] = t::checksum_marks(mark.split('=').next().unwrap_or_default());
             format!("{open}{}{close}\r\n{}\r\n", t::md5_hex(&data), t::MD5_SENTINEL)
         }
         Some("mv") => {
