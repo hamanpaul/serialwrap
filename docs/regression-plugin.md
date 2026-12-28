@@ -257,7 +257,7 @@ Stage 0 行為變更（BC-02、BC-03、BC-04／SC-04、SC-35）的實機 case �
 | `f10-share-two-nat-same-screen` | A2 | `guest_argv`、`nat` | 兩端都不能直接連到對方；受邀端命令的答案同時出現在 `cmd status` 與本機固定 console |
 | `f10-share-tera-term-opens-url` | A3 | `tera-term` | 桌面以使用者選配的 Tera Term 5 開啟輸出的 URL，鍵入的命令由板子執行，答案出現在畫面 |
 | `f10-share-never-opens-other-com` | A4 | `other_com`、`io-trace` | 追蹤看得到兩個 COM，而分享的行程對另一個 COM 沒有任何開啟嘗試，含失敗的 |
-| `f10-share-busy-holder-and-takeover` | A5 | `tera-term`、`other-user` | 占用時不公布連線碼，指出 Tera Term 或說明持有者未知，放開後自動接手。目前產品只會顯示「持有者未知」，執行結果會是 FAIL `share_holder_unnamed` |
+| `f10-share-busy-holder-and-takeover` | A5 | `tera-term`、`other-user` | 占用時不公布連線碼，指出 Tera Term 或說明持有者未知，放開後自動接手。Tera Term 必須被指名，只顯示「持有者未知」是 FAIL `share_holder_unnamed`。請以標準使用者執行 |
 | `f10-share-restores-after-any-ending` | A8 | `vm` | 四個啟動階段各以關窗、強制終止、重開 VM 結束，`share stop` 之後 PATH、設定、行程、工作目錄與 COM 都還原 |
 
 執行前：`share_bench.com` 不可由受測 daemon 持有（先 `serialwrap device release`），也不可在 `config.yaml` 的排除清單；`cloudflared.exe` 依[分享說明](share.md)放好。這些案例會使用真公網。
