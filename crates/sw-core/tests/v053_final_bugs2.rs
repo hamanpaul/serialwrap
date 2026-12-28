@@ -56,20 +56,33 @@
 //! | 標記本身被 log 從中間切斷 | 看不到標記，等到期限（已知限制） |
 //!
 //! J5「結果標記以外還要讀回來的東西」。標記說明命令成功之後，md5 還要讀 checksum；探測沒有標記時，還要分辨 shell 錯誤是不是
-//! 這次的。兩者都只看這筆命令自己的輸出，也就是回顯結束之後的部分：
+//! 這次的。
 //!
-//! | 回顯 | 自己的輸出從哪裡開始 |
-//! |---|---|
-//! | 看得到結尾：完整、折行（換行、空白加 `\r`、游標控制碼）、水平捲動、重印一次 | 最後一次出現的結尾 |
-//! | 只看得到開頭：命令被截短、還沒走完、結尾被 log 打斷 | 最後一次出現的開頭 |
-//! | 沒有（板子不回顯） | 命令送出之後的全部 RX |
+//! checksum 由板子印在這次傳輸專屬的標記後面（帶隨機值，在命令文字裡是拆開寫的），只有一條取值規則：**標記緊接 32 個十六進位
+//! 字元，再接 md5sum 自己的分隔與檔名**。命令讓 md5sum 讀 stdin，檔名固定是 `-`，與遠端路徑無關；只印 digest 的 md5sum 後面
+//! 直接是換行。
 //!
-//! | md5 命令自己的輸出 | checksum |
+//! | RX | checksum |
 //! |---|---|
-//! | `<digest>  <這個檔案的路徑>`，前面可以有沒換行的 log 或遲到的 prompt | 這一行的 digest |
-//! | 沒有這樣的行（只印 digest、GNU 跳脫格式、後面直接接 log） | 第一個以 digest 開頭的行，與 Python 相同 |
-//! | log 裡別的 32 個十六進位字元、回顯折行後落在行首的檔名 | 不算 |
-//! | 都沒有 | `CHECKSUM_VERIFY_FAILED` |
+//! | 標記緊接 digest 與 `  -`（或換行） | 這個 digest |
+//! | 同上，另有別的 digest：回顯之前或之後、行首、`<digest>  <同一個路徑>`、檔名本身 | 同上，別的都不看 |
+//! | 同上，標記黏在任何字元後面（空格、冒號、十六進位字元、prompt），或後面直接接 log | 同上 |
+//! | 路徑含單引號、空白、`\\`、換行、`!`、`#`，或就是 32 個十六進位字元 | 同上 |
+//! | shell 開了 `set -x`，命令的追蹤先印出結果標記 | 同上 |
+//! | 標記與 digest 之間、digest 中間、digest 與檔名之間被 log 插斷，log 本身可能是格式正確的一行 | 讀不到 |
+//! | 不是剛好 32 個十六進位字元 | 讀不到 |
+//! | 只有別的 digest，沒有標記 | 讀不到 |
+//!
+//! 讀不到一律回 `CHECKSUM_VERIFY_FAILED`，不採用別的 digest（那會變成 `CHECKSUM_MISMATCH`）。
+//!
+//! 探測的 shell 錯誤只看這筆命令自己的輸出，也就是最後一次回顯之後的部分：
+//!
+//! | RX 裡的命令文字 | 算不算回顯 |
+//! |---|---|
+//! | 結尾出現在行尾：完整、折行（換行、空白加 `\r`、游標控制碼）、水平捲動、重印一次 | 算 |
+//! | 開頭出現在行首或 prompt 之後：命令被截短、還沒走完、結尾被 log 打斷 | 算 |
+//! | 診斷訊息引用的開頭、結尾或整筆命令 | 不算，整行留給錯誤分類 |
+//! | 沒有（板子不回顯） | 命令送出之後的全部 RX 都是它的輸出 |
 //!
 //! 命令失敗也不能改變操作者的 shell：開了 `set -e` 時，失敗標記照樣印出，shell 不退出，下一行照常執行。
 
@@ -83,7 +96,7 @@ use std::time::Duration;
 use support::fake_shell::{FakeShell, FixedIds, MemFiles, RxScript, RxTimeline, ShellCaps};
 use support::file_transfer_session::{pull_req, push_req, XferRig, XFER_WAIT};
 use support::*;
-use sw_core::file_transfer::{pull_file, push_file, rx_match, templates, PullParams, PushParams};
+use sw_core::file_transfer::{pull_file, push_file, templates, PullParams, PushParams};
 use sw_proto::pyjson::{PyDict, PyValue};
 use sw_proto::pypath::PathFlavor;
 
@@ -941,59 +954,146 @@ fn j3_prompt_seen_only_in_part_still_ends_a_started_pull() {
 
 // ─────────────────────────── J5 ───────────────────────────
 
-/// md5sum 的那一行前後夾著別的輸出：讀到的仍是這個檔案的 checksum。
-#[test]
-fn j5_checksum_is_read_from_the_line_of_this_file() {
-    const OTHER: &str = "00000000000000000000000000000000";
-    // `(情形, (md5sum 的那一行) -> 標記之前的輸出)`
-    let outputs: [(&str, fn(&str) -> String); 9] = [
-        ("之後的 log 含有 32 個十六進位字元", |line| format!("{line}\r\n[worker] {OTHER} verified\r\n")),
-        ("之前的 log 含有 32 個十六進位字元", |line| format!("[worker] {OTHER} verified\r\n{line}\r\n")),
-        ("之前的 log 以 32 個十六進位字元開頭", |line| format!("{OTHER} old\r\n{line}\r\n")),
-        ("只印 digest", |line| format!("{}\r\n", &line[..32])),
-        ("只印 digest，之後是 log", |line| format!("{}\r\n[worker] {OTHER} verified\r\n", &line[..32])),
-        ("GNU 跳脫格式", |line| format!("\\{line}\r\n{LOG}")),
-        ("接在沒有換行的 log 後面", |line| format!("{PARTIAL_LOG}{line}\r\n")),
-        ("接在遲到的 prompt 後面", |line| format!("# {line}\r\n")),
-        ("後面直接接 log", |line| format!("{line}{LOG}")),
-    ];
-    for stage in [Stage::PushMd5, Stage::PullMd5] {
-        for (what, output) in outputs {
+/// 別的檔案（或舊內容）的 digest。
+const OTHER: &str = "00000000000000000000000000000000";
+
+/// 假 shell 對讀 checksum 命令的輸出 → `(digest 之前, digest, digest 之後, 結果標記與 prompt)`。
+fn checksum_parts(out: &str) -> (&str, &str, &str, &str) {
+    let (line, rest) = out.split_once('\n').expect("md5sum 的輸出");
+    let at = line.find(&templates::md5_hex(DATA)).expect("檔案內容的 digest");
+    (&line[..at], &line[at..at + 32], &line[at + 32..], rest)
+}
+
+/// `(標記, digest, 分隔與檔名, 遠端路徑) -> 結果標記之前的輸出`。
+type ChecksumOutput = fn(&str, &str, &str, &str) -> String;
+
+/// 每一列各跑 push 與 pull、有回顯與沒有回顯。
+fn each_checksum(rows: &[(&str, ChecksumOutput)], expect: Result<(), &'static str>) {
+    let mut wrong = Vec::new();
+    for (stage, path) in [(Stage::PushMd5, "/tmp/.sw_upload_0123456789ab"), (Stage::PullMd5, "/etc/cfg#1.bin")] {
+        for &(what, output) in rows {
             for echo in [true, false] {
                 let run = stage.run(BRCM, move |cmd, out| {
-                    let (line, rest) = out.split_once('\n').expect("md5sum 的輸出");
+                    let (mark, digest, name, rest) = checksum_parts(out);
                     let echo = if echo { format!("{cmd}\r\n") } else { String::new() };
-                    at_once(&[&format!("{echo}{}{rest}", output(line))])
+                    at_once(&[&format!("{echo}{}{rest}", output(mark, digest, name, path))])
                 });
-                run.assert(&format!("{what}（回顯：{echo}）"), Ok(()), Duration::ZERO);
+                if run.outcome != expect.map_err(str::to_string) || run.sh.now_ns != 0 {
+                    wrong.push(format!("{stage:?} {what}（回顯：{echo}）：{:?}", run.outcome));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "應為 {expect:?}：\n{}", wrong.join("\n"));
+}
+
+/// 標記緊接的 digest 就是答案，前後有什麼別的輸出都不影響。
+#[test]
+fn j5_checksum_is_the_one_behind_the_mark() {
+    each_checksum(
+        &[
+            ("之後的 log 含有別的 digest", |m, d, n, _| format!("{m}{d}{n}\r\n[worker] {OTHER} verified\r\n")),
+            ("之後的 log 是同一個路徑", |m, d, n, p| format!("{m}{d}{n}\r\n[worker] {OTHER}  {p}\r\n")),
+            ("之前的 log 含有別的 digest", |m, d, n, _| format!("[worker] {OTHER} verified\r\n{m}{d}{n}\r\n")),
+            ("之前的 log 是同一個路徑", |m, d, n, p| format!("[worker] {OTHER}  {p}\r\n{m}{d}{n}\r\n")),
+            ("之前的 log 以 digest 開頭", |m, d, n, _| format!("{OTHER} old\r\n{m}{d}{n}\r\n")),
+            ("之前的 log 在行首、同一個路徑", |m, d, n, p| format!("{OTHER}  {p}\r\n{m}{d}{n}\r\n")),
+            ("之前的 log 也是從 stdin 讀的", |m, d, n, _| format!("{OTHER}  -\r\n{m}{d}{n}\r\n")),
+            ("只印 digest", |m, d, _, _| format!("{m}{d}\r\n")),
+            ("只印 digest，之後的 log 是同一個路徑", |m, d, _, p| format!("{m}{d}\r\n[worker] {OTHER}  {p}\r\n")),
+            ("二進位模式的分隔", |m, d, n, _| format!("{m}{d} *{}\r\n", &n[2..])),
+            ("黏在以空格結尾的 log 後面", |m, d, n, _| format!("{PARTIAL_LOG}{m}{d}{n}\r\n")),
+            ("黏在以冒號結尾的 log 後面", |m, d, n, _| format!("[worker] online:{m}{d}{n}\r\n")),
+            ("黏在十六進位字元後面", |m, d, n, _| format!("[worker] id={OTHER}{m}{d}{n}\r\n")),
+            ("黏在反斜線後面", |m, d, n, _| format!("\\{m}{d}{n}\r\n")),
+            ("接在遲到的 prompt 後面", |m, d, n, _| format!("# {m}{d}{n}\r\n")),
+            ("後面直接接 log", |m, d, n, _| format!("{m}{d}{n}{LOG}")),
+            ("set -x 的追蹤", |m, d, n, _| format!("+ printf %s '{d}{n}' SW_XFER_MD5_42\r\n{m}{d}{n}\r\n")),
+        ],
+        Ok(()),
+    );
+}
+
+/// 標記之後讀不出完整的 digest：回讀不到，不得改用別的 digest。
+#[test]
+fn j5_interrupted_checksum_is_not_replaced_by_another_one() {
+    each_checksum(
+        &[
+            ("標記之後插進同一個路徑的 log", |m, d, n, p| format!("{m}{OTHER}  {p}\r\n{d}{n}\r\n")),
+            ("標記之後插進別的 log", |m, d, n, _| format!("{m}{LOG}{d}{n}\r\n")),
+            ("標記之後只有換行", |m, d, n, _| format!("{m}\r\n{d}{n}\r\n")),
+            ("標記從中間斷開", |m, d, n, p| {
+                format!("{}[worker] {OTHER}  {p}\r\n{}{d}{n}\r\n", &m[..m.len() / 2], &m[m.len() / 2..])
+            }),
+            ("digest 從中間斷開", |m, d, n, p| {
+                format!("{m}{}[worker] {OTHER}  {p}\r\n{}{n}\r\n", &d[..16], &d[16..])
+            }),
+            ("digest 之後立即插進 log", |m, d, n, p| format!("{m}{d}[worker] {OTHER}  {p}\r\n{n}\r\n")),
+            ("少一個字元", |m, d, n, p| format!("{m}{}{n}\r\n{OTHER}  {p}\r\n", &d[1..])),
+            ("多一個字元", |m, d, n, p| format!("{m}{d}0{n}\r\n{OTHER}  {p}\r\n")),
+            ("連續 64 個字元", |m, d, n, p| format!("{m}{d}{OTHER}{n}\r\n{OTHER}  {p}\r\n")),
+            ("沒有 digest", |m, _, _, p| format!("{m}\r\n{OTHER}  {p}\r\n")),
+            ("沒有標記", |_, d, n, p| format!("{d}{n}\r\n{d}  {p}\r\n")),
+        ],
+        Err("CHECKSUM_VERIFY_FAILED"),
+    );
+}
+
+/// 回顯完整之前、之中的 log 印出同一個路徑、格式正確的 digest：都不是這筆命令的輸出。
+#[test]
+fn j5_checksum_ignores_a_log_before_or_inside_the_echo() {
+    for (stage, path) in [(Stage::PushMd5, "/tmp/.sw_upload_0123456789ab"), (Stage::PullMd5, "/etc/cfg#1.bin")] {
+        for log in [format!("[worker] {OTHER}  {path}\r\n"), format!("{OTHER}  {path}\r\n"), format!("{OTHER}  -\r\n")] {
+            let before = log.clone();
+            let run = stage.run(BRCM, move |cmd, out| at_once(&[&format!("{before}# {cmd}\r\n{out}")]));
+            run.assert(&format!("回顯之前的 {log:?}"), Ok(()), Duration::ZERO);
+            // 在回顯的每個位置打斷，包含標記的各個部分之後。
+            let cuts = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+            let mut at = 0;
+            while at < cuts.load(std::sync::atomic::Ordering::SeqCst) {
+                let (inside, len) = (log.clone(), Arc::clone(&cuts));
+                let run = stage.run(BRCM, move |cmd, out| {
+                    len.store(cmd.len(), std::sync::atomic::Ordering::SeqCst);
+                    at_once(&[&format!("{}{inside}{}\r\n{out}", &cmd[..at], &cmd[at..])])
+                });
+                run.assert(&format!("在回顯第 {at} 字插進 {log:?}"), Ok(()), Duration::ZERO);
+                at += 1;
             }
         }
     }
 }
 
-/// 回顯剛好在檔名之前折行，檔名本身是 32 個十六進位字元：那一行不是 checksum。
+/// 遠端路徑不影響判讀：引號、空白、跳脫字元、換行，或檔名本身就是 32 個十六進位字元（回顯剛好在它前面折行）。
 #[test]
-fn j5_folded_file_name_is_not_the_checksum() {
+fn j5_checksum_does_not_depend_on_the_remote_path() {
     const NAME: &str = "ffffffffffffffffffffffffffffffff";
-    for remote in [format!("/etc/{NAME}"), format!("/etc/a {NAME} b")] {
+    let plain = ["/etc/it's", "/etc/a b", "/etc/a\\b", "/etc/a\nb", "/etc/a!b", "/etc/a\"b", "/etc/a  -", "-rf"];
+    let named = [format!("/etc/{NAME}"), format!("/etc/a {NAME} b"), format!("/etc/a={NAME}  -")];
+    for remote in plain.map(str::to_string).iter().chain(&named) {
+        let (reply, _) = transfer_named(true, remote, "-md5", |cmd, out| at_once(&[&format!("{cmd}\r\n{out}")]));
+        assert!(is_ok(&reply), "{remote:?}：{reply:?}");
+    }
+    for remote in named {
         for fold in FOLDS {
-            // 只印 digest 的 md5sum：沒有路徑可以對照。
-            let (reply, _) = transfer_named(true, &remote, "-md5", move |cmd, out| {
-                let (before, rest) = cmd.split_at(cmd.find(NAME).expect("命令裡的檔名"));
-                let (line, mark) = out.split_once('\n').expect("md5sum 的輸出");
-                at_once(&[&format!("{before}{fold}{rest}\r\n{}\r\n{mark}", &line[..32])])
-            });
-            assert!(is_ok(&reply), "{remote}，折行 {fold:?}：{reply:?}");
+            for digest_only in [false, true] {
+                let (reply, _) = transfer_named(true, &remote, "-md5", move |cmd, out| {
+                    let (before, rest) = cmd.split_at(cmd.find(NAME).expect("命令裡的檔名"));
+                    let (mark, digest, name, result) = checksum_parts(out);
+                    let name = if digest_only { "" } else { name };
+                    at_once(&[&format!("{before}{fold}{rest}\r\n{mark}{digest}{name}\r\n{result}")])
+                });
+                assert!(is_ok(&reply), "{remote}，折行 {fold:?}，只印 digest：{digest_only}：{reply:?}");
+            }
         }
     }
 }
 
-/// 凍結的 Python golden 逐列從正式入口 `pull_file` 重放：成功標記之前的輸出，讀到的 checksum 必須相同。
+/// 凍結的 Python golden 中，各種 md5sum 輸出（沒有標記）逐列從正式入口 `pull_file` 重放：一律不採用；同一段之後才有這筆命令
+/// 自己的輸出時，讀到的是自己的。
 #[test]
-fn j5_pull_reads_the_same_checksum_as_the_golden() {
+fn j5_golden_checksum_lines_without_the_mark_are_never_used() {
     let golden = include_str!("../../../contracts/golden/file_transfer.ndjson");
-    let remotes = ["/tmp/a", "/tmp/fedcba9876543210fedcba9876543210", "/tmp/with space", "/tmp/a\\b"];
-    let mut replayed = std::collections::BTreeSet::new();
+    let mut replayed = 0;
     for line in golden.lines() {
         let Ok(PyValue::Dict(row)) = sw_proto::pyjson::loads(line) else { panic!("{line}") };
         if row.get("fn").and_then(PyValue::as_str) != Some("remote_md5_from_output") {
@@ -1001,26 +1101,18 @@ fn j5_pull_reads_the_same_checksum_as_the_golden() {
         }
         let Some(PyValue::List(args)) = row.get("args") else { panic!("{line}") };
         let [raw, python_cmd] = [0, 1].map(|at| args[at].as_str().expect("字串").to_string());
-        let Some(remote) = remotes.into_iter().find(|remote| templates::md5_command(remote) == python_cmd) else {
-            continue;
-        };
-        // 沒有成功標記的列不是在判讀 checksum。
-        if !rx_match::runtime_sentinel_seen(&raw, templates::MD5_SENTINEL, Some(&python_cmd)) {
-            continue;
-        }
+        let (alone, cmd) = (raw.clone(), python_cmd.clone());
         let (reply, _) =
-            transfer_named(true, remote, "-md5", move |cmd, _| at_once(&[&raw.replacen(&python_cmd, cmd, 1)]));
-        let expected = row.get("out").and_then(PyValue::as_str);
-        match expected {
-            Some(digest) => {
-                assert_eq!(code(&reply).as_deref(), Some("CHECKSUM_MISMATCH"), "{line}：{reply:?}");
-                assert_eq!(reply.get("expected").and_then(PyValue::as_str), Some(digest), "{line}");
-            }
-            None => assert_eq!(code(&reply).as_deref(), Some("CHECKSUM_VERIFY_FAILED"), "{line}：{reply:?}"),
-        }
-        replayed.insert((remote, expected.is_some()));
+            transfer_named(true, "/tmp/a", "-md5", move |sent, _| at_once(&[&alone.replacen(&cmd, sent, 1)]));
+        assert_eq!(code(&reply).as_deref(), Some("CHECKSUM_VERIFY_FAILED"), "{line}：{reply:?}");
+        let (reply, _) = transfer_named(true, "/tmp/a", "-md5", move |sent, out| {
+            let before = raw.replacen(&python_cmd, sent, 1).replace(templates::MD5_SENTINEL, "");
+            at_once(&[&format!("{before}{out}")])
+        });
+        assert!(is_ok(&reply), "{line}：{reply:?}");
+        replayed += 1;
     }
-    assert_eq!(replayed.len(), remotes.len() * 2, "每個檔名都要有讀得到與讀不到的列：{replayed:?}");
+    assert!(replayed >= 100, "golden 只有 {replayed} 列");
 }
 
 /// 終端折行時夾進回顯的文字。
@@ -1048,7 +1140,9 @@ fn j5_shell_error_is_told_apart_by_a_broken_echo() {
         }),
         ("被截短", |cmd| vec![format!("{}\r\n", &cmd[..150])]),
         ("水平捲動，只剩結尾", |cmd| vec![format!("<{}\r\n", &cmd[200..])]),
-        ("前一筆命令還在執行時先回顯一次", |cmd| vec![format!("{cmd}\r\n{LATE}{cmd}\r\n")]),
+        ("前一筆命令還在執行時先回顯一次", |cmd| {
+            vec![format!("{cmd}\r\n{LATE}{cmd}\r\n"), format!("{cmd}\r\n{LATE}{}\r\n", &cmd[..150])]
+        }),
     ];
     for stage in [Stage::PushProbe, Stage::PullProbe] {
         for (what, echo) in echoes {
@@ -1060,6 +1154,37 @@ fn j5_shell_error_is_told_apart_by_a_broken_echo() {
             }
         }
     }
+}
+
+/// 診斷訊息引用這次命令的開頭、結尾或整筆：那一行是錯誤，不是回顯。
+#[test]
+fn j5_shell_error_quoting_the_command_is_still_reported() {
+    let quotes: [(&str, fn(&str) -> String); 7] = [
+        ("開頭 32 字元", |cmd| format!("sh: syntax error near '{}'", &cmd[..32])),
+        ("開頭 32 字元，錯誤在後面", |cmd| format!("sh: {}: bad substitution", &cmd[..32])),
+        ("結尾 60 字元", |cmd| format!("sh: syntax error near '{}'", &cmd[cmd.len() - 60..])),
+        ("整筆，有引號", |cmd| format!("sh: syntax error near '{cmd}'")),
+        ("整筆，沒有引號", |cmd| format!("sh: syntax error: {cmd}")),
+        ("整筆，後面還有別的字", |cmd| format!("sh: syntax error: {cmd} (line 1)")),
+        ("錯誤的下一行才是整筆", |cmd| format!("bash: syntax error near unexpected token `fi'\r\nbash: `{cmd}'")),
+    ];
+    let mut wrong = Vec::new();
+    for stage in [Stage::PushProbe, Stage::PullProbe] {
+        for prompt in [BRCM, TAIL, OPEN] {
+            for (what, quote) in quotes {
+                for (before, echo) in [("", false), ("# ", false), ("", true), ("# ", true)] {
+                    let run = stage.run(prompt, move |cmd, _| {
+                        let echo = if echo { format!("{cmd}\r\n") } else { String::new() };
+                        at_once(&[&format!("{before}{echo}{}\r\n# ", quote(cmd))])
+                    });
+                    if run.outcome != Err("TRANSFER_PROBE_FAILED".into()) || run.sh.now_ns != ns(TIMEOUT) {
+                        wrong.push(format!("{stage:?} {prompt} {what}，{before:?}，回顯 {echo}：{:?}", run.outcome));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} 種不符：\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// 真的互動 shell 開了 `set -e`：命令失敗時照樣印出失敗標記，shell 不退出，下一行照常執行。
