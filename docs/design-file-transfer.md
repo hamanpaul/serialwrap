@@ -84,7 +84,7 @@ serialwrap file pull --selector COM0 --remote /etc/config --local ./config
   - md5sum 讀 stdin，與遠端路徑裡的引號、空白、`\`、換行無關。md5sum 失敗、不存在或檔案打不開時沒有 digest，結果標記照樣印出它的結束碼。
   - 命令在子 shell 裡執行，不使用變數，先關掉 `-e` 與 `-x`，所有展開都在雙引號內，所以與操作者 shell 的選項、唯讀變數和 `IFS`（包括唯讀的自訂值）無關，也不影響它。
   - 這筆命令比 Python 的樣板長，但一定短於同一次傳輸的工具探測（push）或 pull 本體（pull），所以 `max_console_line_chars` 的門檻不變。
-- 工具探測的 shell 錯誤只看這筆命令自己的輸出，也就是最後一次回顯之後的部分（`rx_match::own_output`）；不回顯的板子看全部。看得到回顯的結尾時從那裡算起，折行、重印或只剩結尾都認得；只看得到開頭（命令被截短，或結尾被 log 打斷）時從開頭算起。shell 的錯誤訊息也會引用命令，所以開頭要在行首或 prompt 之後、結尾要在行尾，同一行的前面也不能有 shell 錯誤，才算回顯。例外是 prompt 裡的目錄名稱含有錯誤關鍵字（例如 `/tmp/permission denied# `）：符合 prompt 樣式並以 `#`、`$`、`>` 或 `%` 結尾時仍是 prompt。
+- 工具探測的 shell 錯誤只看這筆命令自己的輸出，也就是最後一次回顯之後的部分（`rx_match::own_output`）；不回顯的板子看全部。看得到回顯的結尾時從那裡算起，折行、重印或只剩結尾都認得；只看得到開頭（命令被截短，或結尾被 log 打斷）時從開頭算起。shell 的錯誤訊息也會引用命令：以 shell 的名稱開頭（行首或 prompt 之後的 `sh: `、`-sh: `、`ash: `、`bash: `、`-bash: `、`/bin/sh: ` 等）的行整行都是錯誤，裡面的命令片段或像 prompt 的文字都不算回顯。其他的行，開頭要在行首或 prompt 之後、結尾要在行尾，同一行的前面也不能有 shell 錯誤，才算回顯。例外是 prompt 裡的目錄名稱含有錯誤關鍵字（例如 `/tmp/permission denied# `）：符合 prompt 樣式並以 `#`、`$`、`>` 或 `%` 結尾時仍是 prompt。
 - `file_transfer/templates.rs` 的樣板與 `rx_match.rs` 的判讀函式與 Python 同形，由 `contracts/golden/file_transfer.ndjson` 對照；Rust 送出前以 `templates::with_status` 轉成上述形式，讀 checksum 則改用 `checksum_command`。Python 0.4.x 不變（成功才印標記，以 prompt 判斷命令結束）。
 
 ### Pull 的時限（Rust 0.5.3 起，BC-46，issue 441）

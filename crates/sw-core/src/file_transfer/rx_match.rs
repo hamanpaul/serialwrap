@@ -20,6 +20,11 @@ static SHELL_ERROR: LazyLock<PyRegex> = LazyLock::new(|| {
     .expect("固定 pattern 必可編譯")
 });
 
+/// shell 自己印的診斷，在行首或 prompt 之後以它的名稱開頭：`sh: `、`-sh: `、`bash: `、`/bin/sh: `。
+static SHELL_DIAGNOSTIC: LazyLock<PyRegex> = LazyLock::new(|| {
+    compile(r"(?:^|[#$>%])[ \t]*-?(?:/[^\s:]*/)?(?:ba|da|a|hu|k|mk|z)?sh: ", PyFlags(0)).expect("固定 pattern 必可編譯")
+});
+
 /// 移除目前命令的本地 echo：`text` 以非空 `command` 開頭 → 去掉，再去一個 `\r\n` 或 `\n`。
 pub fn strip_command_echo<'a>(text: &'a str, command: Option<&str>) -> &'a str {
     match command {
@@ -104,13 +109,18 @@ const ECHO_HEAD: usize = 16;
 /// `text`（送出 `cmd` 之後的 RX）裡這筆命令自己的輸出，也就是最後一次回顯之後的部分；看不到回顯（板子不回顯）就是全部。
 ///
 /// 回顯走完命令才會執行，所以看得到回顯的結尾時從那裡算起，只看得到開頭（命令被截短，或結尾被 log 打斷）時從開頭算起。診斷訊息
-/// 也會引用命令，不是回顯：回顯的開頭在行首或 `prompt` 之後，結尾在行尾，同一行的前面也不會有 shell 錯誤。prompt 裡的目錄
-/// 名稱可能剛好像 shell 錯誤，所以開頭之前以 prompt 字元結尾時仍是 prompt；診斷引用命令之前是引號或冒號。
+/// 也會引用命令，不是回顯：
+///
+/// - 以 shell 的名稱開頭的行（[`SHELL_DIAGNOSTIC`]）整行都是診斷，不論裡面有什麼。
+/// - 回顯的開頭在行首或 `prompt` 之後，結尾在行尾，同一行的前面也不會有 shell 錯誤。prompt 裡的目錄名稱可能剛好像 shell
+///   錯誤，所以開頭之前以 prompt 字元結尾時仍是 prompt。
 pub fn own_output<'a>(text: &'a str, cmd: &str, prompt: &PyRegex) -> &'a str {
     let line_before = |at: usize| strip_ansi(text[..at].rsplit(['\r', '\n']).next().unwrap_or_default());
     let has_error = |line: &str| SHELL_ERROR.search(line).is_some();
+    let is_diagnostic = |line: &str| SHELL_DIAGNOSTIC.search(line).is_some();
     let is_prompt = |line: &str| {
-        prompt.search(line).is_some() && (!has_error(line) || line.trim_end().ends_with(['#', '$', '>', '%']))
+        let ends_as_prompt = || line.trim_end().ends_with(['#', '$', '>', '%']);
+        prompt.search(line).is_some() && !is_diagnostic(line) && (!has_error(line) || ends_as_prompt())
     };
     let head = cmd.char_indices().nth(ECHO_HEAD).and_then(|(end, _)| {
         after_echo(text, &cmd[..end], |at, _| {
@@ -122,7 +132,8 @@ pub fn own_output<'a>(text: &'a str, cmd: &str, prompt: &PyRegex) -> &'a str {
         after_echo(text, &cmd[start..], |at, rest| {
             let next = skip_fold(rest);
             let ends = next.is_empty() || rest[..rest.len() - next.len()].contains(['\r', '\n']);
-            ends && !has_error(&line_before(at))
+            let line = line_before(at);
+            ends && !is_diagnostic(&line) && !has_error(&line)
         })
     });
     head.into_iter().chain(tail).min_by_key(|rest| rest.len()).unwrap_or(text)
@@ -199,6 +210,14 @@ mod tests {
                 &format!("root@t:/tmp/permission denied# sh: syntax error near '{piece}'\r\n"),
                 &format!("sh: syntax error: {cmd}\r\n"),
                 &format!("sh: syntax error\r\nsh: '{cmd}'\r\n"),
+                &format!("sh: syntax error\r\nsh: {cmd}\r\n"),
+                &format!("sh: syntax error in command> {piece}\r\n"),
+                &format!("# sh: syntax error in command> {piece}\r\n"),
+                &format!("root@t:/tmp/permission denied# sh: syntax error in command> {piece}\r\n"),
+                &format!("-sh: 1: > {piece}\r\n"),
+                &format!("  /bin/sh: line 1: # {piece}\r\n"),
+                &format!("\x1b[31m-bash: # {cmd}\r\n"),
+                &format!("ash: > {cmd}\r\n"),
                 "old\r\nnew",
                 "old if test",
                 "\x1b[",
