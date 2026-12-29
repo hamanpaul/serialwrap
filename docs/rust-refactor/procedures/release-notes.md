@@ -39,7 +39,7 @@ collate 會把 `changelog.d/*.md` 依型別寫入 `## [X.Y.Z] - YYYY-MM-DD` 段�
 
 ## workflow 步驟順序
 
-- 無 RC 直接發布（`publish`）：checkout → setup-python → 驗證 tag 與 `VERSION` → **產生 Release 內容**（`release_notes.py --tag "$TAG_NAME" --out "$RUNNER_TEMP/release-notes.md"`）→ 安裝 build 相依 → build wheel → 建立 Release（`--notes-file "$RUNNER_TEMP/release-notes.md"`）→ 上傳 wheel。
+- 無 RC 直接發布（`publish`）：checkout → setup-python → 驗證 tag 與 `VERSION` → **產生 Release 內容**（`release_notes.py --tag "$TAG_NAME" --out "$RUNNER_TEMP/release-notes.md"`）→ 安裝 build 相依 → build wheel → 建立 **draft** Release（`--notes-file "$RUNNER_TEMP/release-notes.md"`）→ 上傳 wheel。之後各平台 job 把安裝包上傳到同一份草稿；全部成功後由 `finalize-release` 驗證整組資產、補上 `RELEASE-INSTALL.md` 與免安裝分享命令、重新下載再驗一次，才公開。任一 job 失敗時 Release 停在草稿，修正後在 GitHub 重跑失敗的 job 即可。0.5.3 起沒有 RC 的版本預設不能走這條路，只有 `release_assets.py` 的 `NO_RC_WAIVERS` 逐版明列者例外（目前只有 0.5.3）。
 - 從 RC 轉正（`promote-rc-assets`）：checkout → setup-python → **產生 Release 內容**（同一步驟）→ 下載並重驗 RC 資產 → 建立 draft Release（`--notes-file "$RUNNER_TEMP/release-notes.md"`）並上傳資產 → 下載驗證 draft → 發布。
 - RC（`publish_rc_assets.sh`）：確認 tag → **產生 Release 內容**（暫存檔，不屬資產；`--append-file` 接試裝說明）→ gate 證據驗證與封裝 → `gh release create --prerelease --notes-file`。`RC-INSTALL.md` 仍是資產，內容不變。
 
