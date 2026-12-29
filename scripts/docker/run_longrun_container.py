@@ -16,6 +16,9 @@ from scripts.docker import runtime
 REPO = pathlib.Path("/opt/serialwrap")
 ROOT = pathlib.Path("/tmp/sw-t17")
 OUT = pathlib.Path("/evidence")
+# 假板預設每 50 ms 印一行 log，console 永遠不靜默；命令一旦逾時，session 便停在 ATTACHED，長跑失去負載。
+# 5 秒的間隔保留 log 與命令交錯，也留下自動重探需要的 3 秒靜默。
+DUT_NOISE_INTERVAL_MS = 5000
 
 
 def _config(env: dict[str, str], report_dir: pathlib.Path) -> pathlib.Path:
@@ -40,6 +43,12 @@ def _config(env: dict[str, str], report_dir: pathlib.Path) -> pathlib.Path:
         "report_dir": str(report_dir),
     }
     path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def _dut_target() -> pathlib.Path:
+    path = ROOT / "dut-target.json"
+    path.write_text(json.dumps({"noise_interval_ms": DUT_NOISE_INTERVAL_MS}) + "\n", encoding="utf-8")
     return path
 
 
@@ -159,6 +168,7 @@ def main() -> int:
         bridge_procs = runtime.start_bridges(
             env, dut_image=os.environ["SW_DUT_IMAGE"], run_id=run_id,
             evidence_root=runtime.host_evidence_root(OUT) / "bridge",
+            dut_target_json=_dut_target(),
         )
         runtime.start_daemon_and_wait(env, timeout_s=120)
         capture_doctor(env, OUT / "doctor.json")

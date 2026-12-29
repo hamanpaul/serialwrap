@@ -81,7 +81,7 @@ def host_evidence_root(default: pathlib.Path = pathlib.Path("/evidence")) -> pat
 
 
 def start_bridges(env: dict[str, str], *, dut_image: str, run_id: str,
-                  evidence_root: pathlib.Path) -> list[subprocess.Popen]:
+                  evidence_root: pathlib.Path, dut_target_json: pathlib.Path | None = None) -> list[subprocess.Popen]:
     """於 serialwrap 容器內啟動兩個 bridge，各自以 Docker 啟動一個 DUT。"""
     procs: list[subprocess.Popen] = []
     link_dir = pathlib.Path(env["SERIALWRAP_BY_ID_DIR"])
@@ -97,6 +97,8 @@ def start_bridges(env: dict[str, str], *, dut_image: str, run_id: str,
             "--endpoint", "posix-pty", "--by-id-link", str(link_dir / f"usb-fake-{index}"),
             "--dut-mode", "docker", "--dut-image", dut_image,
         ]
+        if dut_target_json is not None:
+            command += ["--dut-target-json", str(dut_target_json)]
         proc = subprocess.Popen(command, cwd=REPO, env=env, stdin=subprocess.DEVNULL,
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
         # 保留 log handle 供 cleanup 明確關閉。
