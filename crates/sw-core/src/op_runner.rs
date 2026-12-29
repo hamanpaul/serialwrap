@@ -1453,6 +1453,11 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                         .then(|| surviving_candidate(&snapshot))
                         .flatten()
                         .filter(|_| !human_tx_seen && !stale_identity);
+                    // issue 458：靜默 cutoff 與期限採同一分流。
+                    let background_prompt_seen = mode == "background" && !stale_identity && !human_tx_seen
+                        && background_prompt_seen_in(
+                            evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
+                        );
                     if human_tx_seen
                         || matches!(
                             timeout_evaluation,
@@ -1460,6 +1465,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                         )
                         || stale_proven_candidate_stdout.is_some()
                         || surviving.is_some()
+                        || background_prompt_seen
                     {
                         let stdout = stale_proven_candidate_stdout
                             .or(surviving.map(|surviving| surviving.stdout))
@@ -1635,6 +1641,11 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             let intermediate_stdout = intermediate_candidate
                 .as_ref()
                 .map(|candidate| candidate.stdout.clone());
+            let background_prompt_seen = mode == "background" && !stale_identity && !human_tx_seen
+                && !matches!(timeout_evaluation, CompletionEvaluation::Uncertain { .. })
+                && background_prompt_seen_in(
+                    evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
+                );
             // C-1a：期限快照自己認不出候選、但先前的候選還在時，在此結算而不送救援鍵。
             let surviving = completion_surviving_candidate.filter(|_| {
                 !stale_identity
@@ -1660,6 +1671,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 ))
                 || stale_proven_candidate_stdout.is_some()
                 || surviving.is_some()
+                || background_prompt_seen
                 || scan_unfinished
             {
                 let has_stale_proven_candidate = stale_proven_candidate_stdout.is_some();
@@ -1786,6 +1798,29 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
         result.insert("background_capture_id", PyValue::from(cmd_id));
     }
     OpOutcome::CommandResult(result)
+}
+
+/// issue 458：background 命令在期限或靜默 cutoff 時，停在完整行的快照內是否有命令之後的中間候選（prompt 後面黏著
+/// log）。有就表示 shell 已空閒，不送救援鍵也不降級；執行期間不看，以免提早結束擷取。與 line 命令的完整行規則相同；
+/// 停在半行（可能是等待輸入的詢問）一律不算。
+fn background_prompt_seen_in(
+    evaluator: &CompletionEvaluator<'_>,
+    snapshot: &RxSnapshot,
+    human: CompletionHumanContext,
+    raw_half_line: bool,
+    tx_boundary_echo_eligible: bool,
+) -> bool {
+    snapshot.text.ends_with('\n')
+        && evaluator
+            .intermediate_candidate(
+                &snapshot.text,
+                human,
+                raw_half_line,
+                snapshot.prompt_evidence.as_ref().map(|evidence| evidence.literal.as_str()),
+                snapshot.line_prefix_before_from.as_deref(),
+                tx_boundary_echo_eligible,
+            )
+            .is_some()
 }
 
 /// `_handle_reboot_command`（agent 分支）：送出後 quiet 由 actor 於 TX 結算時 arm（#55）；
