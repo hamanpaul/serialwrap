@@ -338,6 +338,7 @@ fn i361_service_getty_login_prompt_busy_reprobe_reaches_ready() {
 // | A2 | 同 A1 | 停在 log 的半行，該行隨後收完 | 同 A1 |
 // | A3 | 同 A1，但 echo 帶 `EXEC:` 前綴而認不出 | 停在完整行 | 同 A1 |
 // | A4 | prompt＋log 同一行，之後完全靜默 | 靜默 cutoff 早於期限 | 同 A1 |
+// | B5 | 同 A2，但該行過了期限＋200 ms 仍未收完 | 停在半行 | 照舊送 Ctrl-C |
 // | B4 | prompt＋log 同一行，接著未換行的內容，之後靜默 | 停在半行，等不到換行 | 照舊送 Ctrl-C |
 // | B3 | 先有一行舊 prompt＋log，echo、prompt 樣式的行與未換行的詢問同一批到達 | 停在詢問的半行 | 照舊送 Ctrl-C |
 // | B2 | 命令參數含 prompt 字面，echo 與未換行的詢問同一批到達 | 停在詢問的半行 | 照舊送 Ctrl-C |
@@ -430,24 +431,33 @@ fn i458_a1_background_prompt_glued_to_log_keeps_session_ready() {
     assert!(next["stdout"].as_str().is_some_and(|out| out.starts_with("next")), "{next:?}");
 }
 
+/// 送出 `echo glued`，並在期限前停在 log 的半行；回傳（命令 id、期限）。
+fn i458_half_line_at_deadline(rig: &ServiceRig, dev: &FakeDevice) -> (String, u64) {
+    let tx = dev.tx_len();
+    let cmd_id = i458_submit(rig, "echo glued", "background");
+    wait_until_within("命令已送出", Duration::from_secs(10), || dev.tx_since(tx) == b"echo glued\n");
+    let deadline = rig.clock.mono_ns() + 5_000_000_000;
+    while rig.clock.mono_ns() < deadline - 500_000_000 {
+        push_log(rig, dev);
+    }
+    i458_push(rig, dev, b"[    9.9] half");
+    (cmd_id, deadline)
+}
+
+fn i458_advance_to(rig: &ServiceRig, at: u64) {
+    while rig.clock.mono_ns() < at {
+        rig.clock.advance(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn i458_a2_deadline_inside_a_half_log_line_keeps_session_ready() {
     let (rig, dev) = i458_ready_rig();
     let tx = dev.tx_len();
-    let submitted = rig.clock.mono_ns();
-    let cmd_id = i458_submit(&rig, "echo glued", "background");
-    while rig.clock.mono_ns() < submitted + 4_500_000_000 {
-        push_log(&rig, &dev);
-    }
+    let (cmd_id, deadline) = i458_half_line_at_deadline(&rig, &dev);
+    i458_advance_to(&rig, deadline + 100_000_000);
+    // 寬限內收完這一行。
     let rx = rig.mgr.actor_snapshot_for_test(&rig.mgr.session_ids()[0]).expect("COM0 actor").0;
-    let base = rx_baseline(&rx);
-    dev.push_rx(b"[    9.9] half");
-    wait_reply_published(&rx, &base, b"[    9.9] half", "半行 log 進入 RX 視窗");
-    // 剛好越過期限（寬限 200 ms 之內），再收完這一行。
-    while rig.clock.mono_ns() < submitted + 5_050_000_000 {
-        rig.clock.advance(Duration::from_millis(10));
-    }
-    assert_eq!(i458_command(&rig, &cmd_id)["done_at"], PyValue::Null, "寬限內不得先救援");
     let base = rx_baseline(&rx);
     dev.push_rx(b" done\r\n");
     wait_reply_published(&rx, &base, b" done\r\n", "半行收完");
@@ -456,7 +466,18 @@ fn i458_a2_deadline_inside_a_half_log_line_keeps_session_ready() {
     });
     let command = i458_command(&rig, &cmd_id);
     i458_assert_settled_ready(&rig, &dev, &command, tx);
-    assert!(command["stdout"].as_str().is_some_and(|out| out.ends_with("half done")), "半行保留：{command:?}");
+    assert!(command["stdout"].as_str().is_some_and(|out| out.ends_with("half")), "stdout 仍取期限當下：{command:?}");
+}
+
+#[test]
+fn i458_b5_line_end_grace_is_bounded() {
+    let (rig, dev) = i458_ready_rig();
+    let tx = dev.tx_len();
+    let (_, deadline) = i458_half_line_at_deadline(&rig, &dev);
+    i458_advance_to(&rig, deadline + 100_000_000);
+    assert_eq!(dev.tx_since(tx), b"echo glued\n", "寬限內不得先救援");
+    i458_advance_to(&rig, deadline + 300_000_000);
+    wait_until_within("寬限到期後照舊送 Ctrl-C", Duration::from_secs(10), || dev.tx_since(tx).contains(&0x03));
 }
 
 #[test]

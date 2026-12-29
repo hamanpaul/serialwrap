@@ -5639,7 +5639,34 @@ impl RxShared {
         )
     }
 
-    pub(crate) fn current_snapshot(&self, from: u64) -> RxSnapshot {
+    /// 等到 `from` 之後的 RX 停在完整行，回傳同一次讀取的快照；到了 `until`、開始停機或連線世代已不是 `epoch` 就回
+    /// `None`。
+    pub(crate) fn wait_for_line_end_until(
+        &self, from: u64, epoch: u64, until: Mono, clock: &dyn Clock,
+    ) -> Option<RxSnapshot> {
+        let events = self.subscribe_rx_events(clock);
+        loop {
+            let human = self.actor_dispatch_gate.state.lock().unwrap_or_else(|error| error.into_inner());
+            let active_prompt_regex = self.actor_dispatch_gate.prompt_regex();
+            let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+            let now = clock.mono_ns();
+            if now >= until
+                || window.watermark.0 != epoch
+                || self.shutdown_waits_cancelled.load(Ordering::Acquire)
+            {
+                return None;
+            }
+            if window.text_from(from.max(window.trimmed)).ends_with('\n') {
+                return Some(snapshot_from_window(&window, from, &human, active_prompt_regex));
+            }
+            drop(human);
+            #[cfg(feature = "test-fakes")]
+            let _settle = self.settle_park("RxShared 行尾等待", now);
+            drop(self.wait_rx_event(window, until, clock, &events));
+        }
+    }
+
+    fn current_snapshot(&self, from: u64) -> RxSnapshot {
         let human = self
             .actor_dispatch_gate
             .state
