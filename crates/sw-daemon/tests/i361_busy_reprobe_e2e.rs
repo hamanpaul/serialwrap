@@ -478,6 +478,12 @@ fn i458_a4_silence_cutoff_after_glued_prompt_keeps_session_ready() {
         r#"{"selector":"COM0","cmd":"echo glued","mode":"background","timeout_s":5,"expected_duration_s":50}"#,
     );
     let cmd_id = accepted["cmd_id"].as_str().expect("cmd_id").to_string();
+    wait_until_within("命令已送出", Duration::from_secs(10), || dev.tx_since(tx) == b"echo glued\n");
+    i458_push(&rig, &dev, b"[    9.9] last line\r\n");
+    for _ in 0..30 {
+        rig.clock.advance(Duration::from_millis(100));
+        assert_eq!(i458_command(&rig, &cmd_id)["done_at"], PyValue::Null, "未到靜默 cutoff 不得結案");
+    }
     let command = i458_finish_in_silence(&rig, &cmd_id);
     assert!(rig.clock.mono_ns() < submitted + 40_000_000_000, "應由靜默 cutoff 結案，早於 50 秒的期限");
     i458_assert_settled_ready(&rig, &dev, &command, tx);
