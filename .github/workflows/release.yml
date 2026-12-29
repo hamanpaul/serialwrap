@@ -555,7 +555,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
-        run: gh release upload "$env:TAG_NAME" dist/serialwrap.exe dist/serialwrapd.exe --clobber
+        run: |
+          $isDraft = gh release view "$env:TAG_NAME" --json isDraft --jq .isDraft
+          if ($LASTEXITCODE -ne 0 -or $isDraft -ne 'true') { Write-Error "release 已公開或狀態不明，建置 job 不得改寫附件：$env:TAG_NAME"; exit 1 }
+          gh release upload "$env:TAG_NAME" dist/serialwrap.exe dist/serialwrapd.exe --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Record exe digests for finalize-release
         id: exe-sums
@@ -822,6 +826,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
+          if [ "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)" != true ]; then
+            echo "::error::release 已公開或狀態不明，建置 job 不得改寫附件：$TAG_NAME"
+            exit 1
+          fi
           gh release upload "$TAG_NAME" "dist/serialwrap-${VERSION}-linux-x86_64.tar.gz" \
             "dist/serialwrap-${VERSION}-linux-x86_64.tar.xz" \
             "dist/serialwrap-${VERSION}-linux-x86_64-debug.tar.gz" dist/SHA256SUMS --clobber
@@ -903,11 +911,12 @@ jobs:
           zip_name="serialwrap-${VERSION}-windows-x86_64.zip"
           symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"
           share_name="serialwrap-share-${VERSION}.ps1"
-          if ! asset_names="$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')"; then
+          # 狀態與附件一次查完，兩者才屬於同一時刻。
+          if ! asset_names="$(gh release view "$TAG_NAME" --json isDraft,assets --jq '"draft:\(.isDraft)", .assets[].name')"; then
             echo "::error::無法確認 release $TAG_NAME 現有資產；拒絕 workflow_dispatch"
             exit 1
           fi
-          if [ "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)" != false ]; then
+          if ! printf '%s\n' "$asset_names" | grep -Fqx 'draft:false'; then
             echo "::error::release $TAG_NAME 仍是草稿（正式流程未完成）；請重跑該流程失敗的 job，不得用補傳改寫草稿"
             exit 1
           fi
@@ -1078,6 +1087,10 @@ jobs:
             exit 1
           fi
           if [ -n "${LINUX_SUMS:-}" ]; then
+            if [ "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)" != true ]; then
+              echo "::error::release 已公開或狀態不明，建置 job 不得改寫附件：$TAG_NAME"
+              exit 1
+            fi
             # tag 流程：以 Linux job 記下的摘要重建，前次上傳中斷而少了 SHA256SUMS 時仍可重跑。
             printf '%s\n' "$LINUX_SUMS" > merge/SHA256SUMS
             grep -Fqx SHA256SUMS merge/release-assets.txt || echo SHA256SUMS >> merge/release-assets.txt

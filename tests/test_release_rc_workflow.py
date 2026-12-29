@@ -1560,6 +1560,13 @@ def test_backfill_refuses_draft_and_new_steps_use_pipefail() -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
     guard = next(s["run"] for s in jobs["publish-windows-bundle"]["steps"] if s.get("id") == "refuse-dispatch-overwrite")
     assert "--json isDraft" in guard and guard.index("isDraft") < guard.index("check_names=")
+    # 公開後單獨重跑建置 job 時，必須在上傳前就停止（否則會覆寫已公開的 SHA256SUMS）。
+    for job, first_upload in (
+        ("publish-windows-exe", 'gh release upload "$env:TAG_NAME"'), ("publish-linux-bundle", 'gh release upload "$TAG_NAME"'),
+        ("publish-windows-bundle", 'gh release upload "$TAG_NAME"'),
+    ):
+        run = next(str(s["run"]) for s in jobs[job]["steps"] if first_upload in str(s.get("run", "")))
+        assert "建置 job 不得改寫附件" in run and run.index("isDraft") < run.index(first_upload), job
     steps = {s.get("id"): s for name in ("publish", "finalize-release") for s in jobs[name]["steps"]}
     assert all(steps[key]["shell"] == "bash" for key in ("recheck-rc", *FINALIZE_STEPS))
 

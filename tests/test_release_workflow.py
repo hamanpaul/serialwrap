@@ -487,7 +487,7 @@ def test_windows_bundle_job_step_order_and_build_commands(tmp_path: Path):
         "#!/bin/sh\n"
         "[ \"$1 $2\" = 'release view' ] || exit 9\n"
         "[ \"${GH_FAIL:-0}\" = 0 ] || exit 8\n"
-        "case \"$*\" in *isDraft*) echo \"${IS_DRAFT:-false}\"; exit 0 ;; esac\n"
+        "echo \"draft:${IS_DRAFT:-false}\"\n"
         "printf '%s\\n' \"${ASSET_NAMES:-}\"\n",
         encoding="utf-8",
     )
@@ -626,6 +626,7 @@ def _fake_gh(bin_dir: Path, release_dir: Path, log: Path) -> None:
         'sub="$1 $2"; shift 2; tag="$1"; shift\n'
         f'rel="{release_dir}"\n'
         'if [ "$sub" = "release view" ]; then\n'
+        '  case "$*" in *".isDraft") echo "${IS_DRAFT:-true}"; exit 0 ;; esac\n'
         '  for f in "$rel"/*; do [ -f "$f" ] && basename "$f"; done | sort\n'
         '  exit 0\n'
         'fi\n'
@@ -647,7 +648,7 @@ def _fake_gh(bin_dir: Path, release_dir: Path, log: Path) -> None:
     script.chmod(0o755)
 
 
-def _run_upload_step(tmp_path: Path, *, linux_row: bool, stale_windows_row: bool, lost_sums: bool = False) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
+def _run_upload_step(tmp_path: Path, *, linux_row: bool, stale_windows_row: bool, lost_sums: bool = False, public: bool = False) -> tuple[subprocess.CompletedProcess[str], Path, Path]:
     version = FAKE_VERSION
     tag = f"v{version}"
     release = tmp_path / "release"
@@ -689,7 +690,7 @@ def _run_upload_step(tmp_path: Path, *, linux_row: bool, stale_windows_row: bool
     if lost_sums:
         # tag 流程重跑：前次上傳中斷，Release 上已沒有 SHA256SUMS，只剩 Linux job 記下的摘要。
         (release / "SHA256SUMS").unlink()
-        extra_env = {"LINUX_SUMS": "".join(rows[:3]).rstrip("\n"), "GITHUB_OUTPUT": str(tmp_path / "out")}
+        extra_env = {"LINUX_SUMS": "".join(rows[:3]).rstrip("\n"), "GITHUB_OUTPUT": str(tmp_path / "out"), "IS_DRAFT": str(not public).lower()}
     log = tmp_path / "gh.log"
     _fake_gh(tmp_path / "fakebin", release, log)
     script = _win_step("upload")["run"]
@@ -742,6 +743,9 @@ def test_windows_upload_step_rebuilds_lost_sums_from_linux_job_output(tmp_path):
     assert len((release / "SHA256SUMS").read_text(encoding="utf-8").splitlines()) == 6
     out = (tmp_path / "out").read_text(encoding="utf-8").splitlines()
     assert out[0] == "sums<<EOF" and out[-1] == "EOF" and len(out) == 5 and all("windows" in n or "share" in n for n in out[1:-1])
+    # 公開後單獨重跑本 job：上傳前就停止。
+    res, _release, log = _run_upload_step(tmp_path / "public", linux_row=True, stale_windows_row=False, lost_sums=True, public=True)
+    assert res.returncode != 0 and "release upload" not in log.read_text(encoding="utf-8")
 
 
 @pytest.mark.process_rpc
