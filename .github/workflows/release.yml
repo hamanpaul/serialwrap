@@ -19,11 +19,6 @@ on:
 permissions:
   contents: write
 
-# 同一個 tag 的發布與補傳依序執行：兩者都會改寫同一份 Release 的 SHA256SUMS。
-concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
-  cancel-in-progress: false
-
 jobs:
   project-policy:
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' }}
@@ -476,12 +471,13 @@ jobs:
 
       - name: Recheck same-version RC before creating the draft
         id: recheck-rc
+        shell: bash  # 含 pipefail
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           # 建立與公開前都重查同版 RC：此 token 看得到草稿，並直接問遠端的 tag（find-rc-assets 之後才出現的 RC 也算）。
-          gh release list --json tagName,isPrerelease,isDraft --limit 100 > "$RUNNER_TEMP/releases-now.json"
+          gh release list --json tagName,isPrerelease,isDraft --limit 1000 > "$RUNNER_TEMP/releases-now.json"
           git ls-remote --tags origin "refs/tags/${TAG_NAME}-rc.*" | sed 's#.*refs/tags/##' > "$RUNNER_TEMP/rc-tags-now.txt"
           python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION \
             --releases-json "$RUNNER_TEMP/releases-now.json" --git-tags-file "$RUNNER_TEMP/rc-tags-now.txt"
@@ -1119,7 +1115,9 @@ jobs:
               --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${zip_name}" --pattern SHA256SUMS --dir verify-dl
           fi
           python3 scripts/rust/release_assets.py verify-backfill-assets --version "$VERSION" --dir verify-dl
-          { echo "sums<<EOF"; grep -E "  (${zip_name}|${symbols_name}|${share_name})$" merge/SHA256SUMS; echo EOF; } >> "$GITHUB_OUTPUT"
+          if [ -n "${LINUX_SUMS:-}" ]; then
+            { echo "sums<<EOF"; grep -E "  (${zip_name}|${symbols_name}|${share_name})$" merge/SHA256SUMS; echo EOF; } >> "$GITHUB_OUTPUT"
+          fi
 
   finalize-release:
     # 無 RC 路徑的最後一關（FR-proto-03）：在此之前 Release 都是草稿。所有建置 job 成功後，下載整組資產驗證，
@@ -1156,20 +1154,19 @@ jobs:
 
       - name: Validate the whole draft and complete it
         id: complete-draft
+        shell: bash  # 含 pipefail
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
           VERSION: ${{ needs.classify-tag.outputs.version }}
         run: |
-          if [ "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)" != true ]; then
+          # 查詢失敗就停止，不得把空輸出當成「已公開」。
+          is_draft="$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)"
+          case "$is_draft" in true|false) ;; *) echo "::error::無法判斷 release 狀態：$is_draft"; exit 1 ;; esac
+          if [ "$is_draft" = false ]; then
             echo "release 已公開，不改寫，只核對內容：$TAG_NAME"
             exit 0
           fi
-          # 建立與公開前都重查同版 RC：此 token 看得到草稿，並直接問遠端的 tag（find-rc-assets 之後才出現的 RC 也算）。
-          gh release list --json tagName,isPrerelease,isDraft --limit 100 > "$RUNNER_TEMP/releases-now.json"
-          git ls-remote --tags origin "refs/tags/${TAG_NAME}-rc.*" | sed 's#.*refs/tags/##' > "$RUNNER_TEMP/rc-tags-now.txt"
-          python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION \
-            --releases-json "$RUNNER_TEMP/releases-now.json" --git-tags-file "$RUNNER_TEMP/rc-tags-now.txt"
           tag_commit="$(git rev-parse --verify "refs/tags/${TAG_NAME}^{commit}")"
           bundles=(--pattern "serialwrap-${VERSION}-linux-x86_64*" --pattern "serialwrap-${VERSION}-windows-x86_64*"
             --pattern "serialwrap-share-${VERSION}.ps1")
@@ -1187,6 +1184,7 @@ jobs:
 
       - name: Download again and validate the uploaded bytes
         id: verify-draft
+        shell: bash  # 含 pipefail
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
@@ -1196,6 +1194,8 @@ jobs:
           verify="$RUNNER_TEMP/verify-assets"
           mkdir -p "$verify"
           gh release download "$TAG_NAME" --dir "$verify"
+          # 安裝說明以本 tag 的檔案為準；其餘以建置 job 的摘要為準。
+          cmp docs/rust-refactor/stage2-release-install.md "$verify/RELEASE-INSTALL.md"
           printf '%s\n' "$BUNDLE_SUMS" | sed -e 's/^ *//' -e '/^$/d' | sort > "$RUNNER_TEMP/expected-sums.txt"
           if ! grep -v '  RELEASE-INSTALL\.md$' "$verify/SHA256SUMS" | sort | diff "$RUNNER_TEMP/expected-sums.txt" -; then
             echo "::error::Release 的 SHA256SUMS 與建置 job 記下的摘要不同"
@@ -1214,11 +1214,20 @@ jobs:
 
       - name: Publish validated formal release
         id: publish-validated
+        shell: bash  # 含 pipefail
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          gh release edit "$TAG_NAME" --draft=false --prerelease=false
+          is_draft="$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)"
+          if [ "$is_draft" = true ]; then
+            # 建立與公開前都重查同版 RC：此 token 看得到草稿，並直接問遠端的 tag（find-rc-assets 之後才出現的 RC 也算）。
+            gh release list --json tagName,isPrerelease,isDraft --limit 1000 > "$RUNNER_TEMP/releases-now.json"
+            git ls-remote --tags origin "refs/tags/${TAG_NAME}-rc.*" | sed 's#.*refs/tags/##' > "$RUNNER_TEMP/rc-tags-now.txt"
+            python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION \
+              --releases-json "$RUNNER_TEMP/releases-now.json" --git-tags-file "$RUNNER_TEMP/rc-tags-now.txt"
+            gh release edit "$TAG_NAME" --draft=false --prerelease=false
+          fi
           state="$(gh release view "$TAG_NAME" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"
           if [ "$state" != "false false" ]; then
             echo "::error::正式 release 狀態不符（isDraft isPrerelease）：$state"

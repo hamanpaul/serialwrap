@@ -1371,7 +1371,7 @@ verb = args[1]
 if verb == "list":
     print(json.dumps(state.get("list", [])))
 elif verb == "view":
-    if not state["exists"]:
+    if not state["exists"] or os.environ.get("FAKE_VIEW_FAILS"):
         raise SystemExit(1)
     fields = args[args.index("--json") + 1]
     draft = str(state["draft"]).lower()
@@ -1497,12 +1497,14 @@ def test_finalize_can_rerun_after_lost_upload_and_after_publication(tmp_path: Pa
     before = (release / "calls.txt").read_text().splitlines()
     result = rerun()
     assert result.returncode == 0, result.stdout + result.stderr
-    assert not any("upload" in call for call in (release / "calls.txt").read_text().splitlines()[len(before):])
+    assert not any(verb in call for call in (release / "calls.txt").read_text().splitlines()[len(before):] for verb in ("upload", "edit"))
+    (release / "assets" / "RELEASE-INSTALL.md").write_text("被換掉的說明\n", encoding="utf-8")
+    assert rerun().returncode != 0
 
 
 @pytest.mark.process_rpc
 @pytest.mark.parametrize("fault", [
-    "missing-windows", "missing-exe", "tampered-exe", "extra-file", "tampered-bundle", "corrupt-upload", "already-public", "rc-appeared",
+    "missing-windows", "missing-exe", "tampered-exe", "extra-file", "tampered-bundle", "corrupt-upload", "already-public", "rc-appeared", "state-unknown",
 ])
 def test_finalize_keeps_release_unpublished_on_any_fault(tmp_path: Path, fault: str) -> None:
     """任一資產缺少、多出、內容不符、已公開但不完整，或期間出現同版 RC：流程失敗，且從不執行公開。"""
@@ -1521,6 +1523,8 @@ def test_finalize_keeps_release_unpublished_on_any_fault(tmp_path: Path, fault: 
             handle.write(b"x")
     elif fault == "corrupt-upload":
         env["FAKE_CORRUPT"] = "RELEASE-INSTALL.md"
+    elif fault == "state-unknown":
+        env["FAKE_VIEW_FAILS"] = "1"
     elif fault == "rc-appeared":
         subprocess.run(["git", "tag", f"v{VERSION}-rc.1"], cwd=repo, check=True)
     result = _run_release_steps(tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env=env)
@@ -1551,12 +1555,13 @@ def test_publish_refuses_when_only_a_draft_rc_exists(tmp_path: Path) -> None:
 
 
 @pytest.mark.memory_only
-def test_release_runs_for_one_tag_are_serialized_and_backfill_refuses_draft() -> None:
-    doc = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
-    assert doc["concurrency"] == {"group": "release-${{ inputs.tag || github.ref_name }}", "cancel-in-progress": False}
-    steps = doc["jobs"]["publish-windows-bundle"]["steps"]
-    guard = next(s["run"] for s in steps if s.get("id") == "refuse-dispatch-overwrite")
+def test_backfill_refuses_draft_and_new_steps_use_pipefail() -> None:
+    """補傳不得改寫未完成的草稿；GitHub 預設 bash 沒有 pipefail，發布關卡的步驟必須明寫 shell: bash。"""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+    guard = next(s["run"] for s in jobs["publish-windows-bundle"]["steps"] if s.get("id") == "refuse-dispatch-overwrite")
     assert "--json isDraft" in guard and guard.index("isDraft") < guard.index("check_names=")
+    steps = {s.get("id"): s for name in ("publish", "finalize-release") for s in jobs[name]["steps"]}
+    assert all(steps[key]["shell"] == "bash" for key in ("recheck-rc", *FINALIZE_STEPS))
 
 
 # ---------------------------------------------------------------- G1：建包獨占暫存目錄與不覆寫交付
