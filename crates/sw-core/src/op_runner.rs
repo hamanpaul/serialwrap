@@ -1456,7 +1456,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     // issue 458：靜默 cutoff 與期限採同一分流。
                     let background_prompt_seen = mode == "background" && !stale_identity && !human_tx_seen
                         && background_prompt_seen_in(
-                            &ctx.rx, evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
+                    evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
                         );
                     if human_tx_seen
                         || matches!(
@@ -1539,6 +1539,11 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             }
             let snapshot = completion_timeout_snapshot
                 .expect("absolute deadline wait returns its filtered timeout snapshot");
+            let snapshot = if mode == "background" {
+                background_snapshot_at_line_end(ctx, pre_offset, snapshot)
+            } else {
+                snapshot
+            };
             let (rescue_guard, submit_window_has_human_tx) = ctx.rx.begin_timeout_decision(
                 human_submit_start_before,
                 human_tx_before,
@@ -1644,7 +1649,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             let background_prompt_seen = mode == "background" && !stale_identity && !human_tx_seen
                 && !matches!(timeout_evaluation, CompletionEvaluation::Uncertain { .. })
                 && background_prompt_seen_in(
-                    &ctx.rx, evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
+                    evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
                 );
             // C-1a：期限快照自己認不出候選、但先前的候選還在時，在此結算而不送救援鍵。
             let surviving = completion_surviving_candidate.filter(|_| {
@@ -1800,42 +1805,60 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
     OpOutcome::CommandResult(result)
 }
 
-/// issue 458：background 命令在期限或靜默 cutoff 時，快照內是否有命令之後的中間候選（prompt 後面黏著 log）。有就表示
-/// shell 已空閒，不送救援鍵也不降級；執行期間不看，以免提早結束擷取。
-///
-/// 停在半行時看到最後一個完整行為止，而且候選須落在「某次發布剛好停在完整行」的範圍內：和未換行的詢問同一批才到的
-/// prompt 樣式內容不算，照舊救援。
+/// issue 458：background 的期限快照停在半行時，最多再等這麼久讓該行收完。
+const BACKGROUND_LINE_END_GRACE: Duration = Duration::from_millis(200);
+
+/// 期限快照停在 log 的半行時，等到 RX 停在完整行並改用當下的快照；等不到（例如未換行的詢問）就沿用原快照。
+/// 只用來決定要不要送救援鍵，命令仍以逾時結案。
+fn background_snapshot_at_line_end(ctx: &OpCtx, from: u64, snapshot: RxSnapshot) -> RxSnapshot {
+    if snapshot.text.is_empty() || snapshot.text.ends_with('\n') {
+        return snapshot;
+    }
+    let end = snapshot.base.saturating_add(snapshot.text.chars().count() as u64);
+    let grace_until = ctx
+        .clock
+        .mono_ns()
+        .saturating_add(BACKGROUND_LINE_END_GRACE.as_nanos() as u64);
+    loop {
+        let remaining = Duration::from_nanos(grace_until.saturating_sub(ctx.clock.mono_ns()));
+        let line_ended = ctx
+            .rx
+            .wait_for_regex_from_with(end, remaining, &*ctx.clock, |text| text.ends_with('\n'))
+            .is_some();
+        if !line_ended {
+            return snapshot;
+        }
+        let latest = ctx.rx.current_snapshot(from);
+        if latest.active_epoch != snapshot.active_epoch {
+            return snapshot;
+        }
+        if latest.text.ends_with('\n') {
+            return latest;
+        }
+    }
+}
+
+/// issue 458：background 命令在期限或靜默 cutoff 時，停在完整行的快照內是否有命令之後的中間候選（prompt 後面黏著
+/// log）。有就表示 shell 已空閒，不送救援鍵也不降級；執行期間不看，以免提早結束擷取。與 line 命令的完整行規則相同；
+/// 停在半行（可能是等待輸入的詢問）一律不算。
 fn background_prompt_seen_in(
-    rx: &RxShared,
     evaluator: &CompletionEvaluator<'_>,
     snapshot: &RxSnapshot,
     human: CompletionHumanContext,
     raw_half_line: bool,
     tx_boundary_echo_eligible: bool,
 ) -> bool {
-    let Some(end) = snapshot.text.rfind('\n') else {
-        return false;
-    };
-    let complete_lines = &snapshot.text[..=end];
-    let Some(found) = evaluator.intermediate_candidate(
-        complete_lines,
-        human,
-        raw_half_line,
-        snapshot.prompt_evidence.as_ref().map(|evidence| evidence.literal.as_str()),
-        snapshot.line_prefix_before_from.as_deref(),
-        tx_boundary_echo_eligible,
-    ) else {
-        return false;
-    };
-    if complete_lines.len() == snapshot.text.len() {
-        return true;
-    }
-    let snapshot_end = snapshot.base.saturating_add(snapshot.text.chars().count() as u64);
-    rx.last_publication_ending_at_line(snapshot_end)
-        .and_then(|offset| usize::try_from(offset.checked_sub(snapshot.base)?).ok())
-        .is_some_and(|chars| {
-            found.candidate.end <= clean_text(&char_prefix(&snapshot.text, chars)).chars().count()
-        })
+    snapshot.text.ends_with('\n')
+        && evaluator
+            .intermediate_candidate(
+                &snapshot.text,
+                human,
+                raw_half_line,
+                snapshot.prompt_evidence.as_ref().map(|evidence| evidence.literal.as_str()),
+                snapshot.line_prefix_before_from.as_deref(),
+                tx_boundary_echo_eligible,
+            )
+            .is_some()
 }
 
 /// `_handle_reboot_command`（agent 分支）：送出後 quiet 由 actor 於 TX 結算時 arm（#55）；

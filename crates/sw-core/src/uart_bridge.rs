@@ -5639,7 +5639,7 @@ impl RxShared {
         )
     }
 
-    fn current_snapshot(&self, from: u64) -> RxSnapshot {
+    pub(crate) fn current_snapshot(&self, from: u64) -> RxSnapshot {
         let human = self
             .actor_dispatch_gate
             .state
@@ -5648,18 +5648,6 @@ impl RxShared {
         let active_prompt_regex = self.actor_dispatch_gate.prompt_regex();
         let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         snapshot_from_window(&window, from, &human, active_prompt_regex)
-    }
-
-    /// `end`（絕對位移）以前，最後一次剛好停在完整行的發布的結尾；命令期間的發布紀錄才有。
-    pub(crate) fn last_publication_ending_at_line(&self, end: u64) -> Option<u64> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .rx_events
-            .iter()
-            .rev()
-            .find(|event| event.end_offset <= end && event.text.ends_with('\n'))
-            .map(|event| event.end_offset)
     }
 
     /// agent 命令完成等待：`quiet` 為一般 line 命令的靜置邊界（以完整 TX 後的時間及後續 RX／發布時間
