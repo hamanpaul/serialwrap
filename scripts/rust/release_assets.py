@@ -41,6 +41,7 @@ RC_REQUIRED_MIN_VERSION = (0, 5, 3)
 # 不得改成範圍或萬用條件；只要該版出現過任何 RC（含草稿），例外就失效，必須走 RC 路徑。
 NO_RC_WAIVERS = {
     "0.5.3": "2026-12-28 決定不做 RC：以同一份原始碼的本機正式包完成升級回滾、TestPilot、Windows 原生與實板檢查",
+    "0.5.4": "2026-12-29 擁有者決定不做 RC：只含兩項小修正與容器長跑工具，各自的 PR 已通過完整 CI；0.5.3 長跑無新問題才發布",
 }
 # G4／G5：Windows Stage 2 補傳最舊支援 v0.5.0；0.5.1 起含 com0com；0.5.3 起納入 Linux tar.xz 與雙平台 debug 符號資產。
 MIN_BACKFILL_VERSION = (0, 5, 0)
