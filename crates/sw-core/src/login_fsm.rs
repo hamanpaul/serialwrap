@@ -229,7 +229,7 @@ pub fn run_login_plan(
 }
 
 /// issue 361（R361-4）：log 不停時的重探專用入口。第一個 TX 之前再查一次 human 行與半行（與人機仲裁閘門同一個判斷），
-/// 在途就取消且零 TX——登入先送的空行會替人按下 Enter。
+/// 在途就取消且零 TX——登入先送的空行會替人按下 Enter。之後再查一次 bootloader 尾行，同樣零 TX。
 ///
 /// 檢查之後到第一個 TX 之間不會再出現 human 行：呼叫端在這個 run 起跑前已設 `login_probe_guard`，human TX 被 fence 擋下。
 pub fn run_login_plan_unless_human_line(
@@ -242,6 +242,10 @@ pub fn run_login_plan_unless_human_line(
     io.rx.run_before_busy_login_hook_for_test();
     if io.rx.human_line_snapshot(io.clock.mono_ns()).in_flight() {
         return Some(LoginOutcome::Aborted(LoginAbort::HumanLine));
+    }
+    // BC-37：規劃時已看過尾行；規劃之後才出現的 bootloader 提示同樣不得收到空行。
+    if at_bootloader(io, p) {
+        return Some(LoginOutcome::NotReady(BOOTLOADER_STUCK.to_string()));
     }
     run_login_plan(io, p, plan, env)
 }

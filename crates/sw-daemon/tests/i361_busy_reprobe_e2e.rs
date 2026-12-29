@@ -533,3 +533,35 @@ fn i458_b3_earlier_prompt_does_not_vouch_for_text_batched_with_a_question() {
     assert_eq!(command["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{command:?}");
     assert!(dev.tx_since(tx).contains(&0x03), "程式仍在等輸入，須照舊送 Ctrl-C：{command:?}");
 }
+
+/// BC-37：重探規劃完成、第一個 TX 之前，板子才印出 bootloader 提示 → 不送空行，收斂為 `BOOTLOADER_STUCK`。
+#[test]
+fn bc37_busy_reprobe_sends_nothing_when_bootloader_prompt_appears_after_planning() {
+    const PROMPT: &[u8] = b"\r\n=> ";
+    let (rig, dev) = rig(FakeEnv::default(), install_replies);
+    rig.wait_state("COM0", "ATTACHED");
+    let rx = rig.mgr.actor_snapshot_for_test(&rig.mgr.session_ids()[0]).expect("COM0 actor").0;
+    let reached = Arc::new(AtomicUsize::new(0));
+    rx.set_before_busy_login_hook_for_test(Some(Arc::new({
+        let (rx, dev, reached) = (rx.clone(), dev.clone(), reached.clone());
+        move || {
+            let base = rx_baseline(&rx);
+            dev.push_rx(PROMPT);
+            wait_reply_published(&rx, &base, PROMPT, "規劃後的 bootloader 提示");
+            reached.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    let before = dev.tx_len();
+    let observed = rig.clock.mono_ns();
+    // 一規劃就停止餵 log，讓 bootloader 提示維持在尾行。
+    while !reprobe_planned(&rig) && reached.load(Ordering::SeqCst) == 0 {
+        assert!(rig.clock.mono_ns() <= observed + T_BUSY_NS + 2_000_000_000, "log 不停時未自動重探");
+        push_log(&rig, &dev);
+    }
+    wait_until("收斂為 BOOTLOADER_STUCK", || {
+        rig.session("COM0").is_some_and(|s| s["last_error"] == PyValue::from("BOOTLOADER_STUCK"))
+    });
+    assert_eq!(reached.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.session("COM0").expect("COM0")["state"], PyValue::from("ATTACHED"));
+    assert_eq!(dev.tx_len(), before, "bootloader 提示已出現，不得送空行");
+}
