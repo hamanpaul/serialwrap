@@ -5639,35 +5639,6 @@ impl RxShared {
         )
     }
 
-    /// 等到 `from` 之後的 RX 停在完整行，回傳同一次讀取的快照；到了 `until`、開始停機或連線世代已不是 `epoch` 就回
-    /// `None`。以 RX 的到達時刻為準：`until` 之前已收完的行，等待者晚醒仍算；之後才到的不算。
-    pub(crate) fn wait_for_line_end_until(
-        &self, from: u64, epoch: u64, until: Mono, clock: &dyn Clock,
-    ) -> Option<RxSnapshot> {
-        let events = self.subscribe_rx_events(clock);
-        loop {
-            let human = self.actor_dispatch_gate.state.lock().unwrap_or_else(|error| error.into_inner());
-            let active_prompt_regex = self.actor_dispatch_gate.prompt_regex();
-            let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            let now = clock.mono_ns();
-            if window.watermark.0 != epoch || self.shutdown_waits_cancelled.load(Ordering::Acquire) {
-                return None;
-            }
-            if window.line_activity_mono < until
-                && window.text_from(from.max(window.trimmed)).ends_with('\n')
-            {
-                return Some(snapshot_from_window(&window, from, &human, active_prompt_regex));
-            }
-            if now >= until {
-                return None;
-            }
-            drop(human);
-            #[cfg(feature = "test-fakes")]
-            let _settle = self.settle_park("RxShared 行尾等待", now);
-            drop(self.wait_rx_event(window, until, clock, &events));
-        }
-    }
-
     fn current_snapshot(&self, from: u64) -> RxSnapshot {
         let human = self
             .actor_dispatch_gate
@@ -10605,41 +10576,6 @@ mod issue364_resume_scan_tests {
             1,
         );
         assert_eq!(scan.adopted, vec![11]);
-    }
-}
-
-#[cfg(test)]
-mod line_end_wait_tests {
-    use super::RxShared;
-    use std::time::Duration;
-    use sw_pal::fakes::clock::FakeClock;
-
-    /// issue 458：以 RX 到達時刻判斷是否在寬限內收完，與等待者何時醒來無關。
-    #[test]
-    fn i458_line_end_wait_uses_arrival_time_not_wake_time() {
-        const UNTIL: u64 = 200;
-        for (arrived_at, accepted) in [(199, true), (200, false), (201, false)] {
-            let rx = RxShared::new(1024, 0);
-            rx.activate_epoch(1);
-            rx.append(b"root@t:~# log\nhalf", 10, 1, 1);
-            rx.append(b" done\n", arrived_at, 1, 2);
-            let clock = FakeClock::new();
-            clock.advance(Duration::from_nanos(UNTIL + 50));
-            let found = rx.wait_for_line_end_until(0, 1, UNTIL, &*clock);
-            assert_eq!(found.is_some(), accepted, "arrived_at={arrived_at}");
-        }
-    }
-
-    #[test]
-    fn i458_line_end_wait_rejects_half_line_and_other_epoch() {
-        let rx = RxShared::new(1024, 0);
-        rx.activate_epoch(1);
-        rx.append(b"log\nContinue? ", 10, 1, 1);
-        let clock = FakeClock::new();
-        clock.advance(Duration::from_nanos(300));
-        assert!(rx.wait_for_line_end_until(0, 1, 200, &*clock).is_none(), "仍是半行");
-        rx.append(b"\n", 20, 1, 2);
-        assert!(rx.wait_for_line_end_until(0, 2, 200, &*clock).is_none(), "連線世代不同");
     }
 }
 

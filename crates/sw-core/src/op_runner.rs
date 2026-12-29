@@ -1456,7 +1456,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                     // issue 458：靜默 cutoff 與期限採同一分流。
                     let background_prompt_seen = mode == "background" && !stale_identity && !human_tx_seen
                         && background_prompt_seen_in(
-                    evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
+                            evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
                         );
                     if human_tx_seen
                         || matches!(
@@ -1539,10 +1539,6 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             }
             let snapshot = completion_timeout_snapshot
                 .expect("absolute deadline wait returns its filtered timeout snapshot");
-            // issue 458：在凍結救援判定之前等，期間的 human 輸入仍由 `begin_timeout_decision` 攔下；原快照的分類與 stdout 不變。
-            let line_end_snapshot = (mode == "background")
-                .then(|| background_line_end_snapshot(ctx, evaluator, &snapshot, pre_offset, deadline))
-                .flatten();
             let (rescue_guard, submit_window_has_human_tx) = ctx.rx.begin_timeout_decision(
                 human_submit_start_before,
                 human_tx_before,
@@ -1648,7 +1644,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             let background_prompt_seen = mode == "background" && !stale_identity && !human_tx_seen
                 && !matches!(timeout_evaluation, CompletionEvaluation::Uncertain { .. })
                 && background_prompt_seen_in(
-                    evaluator, line_end_snapshot.as_ref().unwrap_or(&snapshot), human, raw_half_line, tx_boundary_echo_eligible,
+                    evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
                 );
             // C-1a：期限快照自己認不出候選、但先前的候選還在時，在此結算而不送救援鍵。
             let surviving = completion_surviving_candidate.filter(|_| {
@@ -1802,43 +1798,6 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
         result.insert("background_capture_id", PyValue::from(cmd_id));
     }
     OpOutcome::CommandResult(result)
-}
-
-/// issue 458：background 的期限快照停在半行時，到「期限＋此值」為止等該行收完；只用來決定要不要送救援鍵。
-const BACKGROUND_LINE_END_GRACE_NS: u64 = 200_000_000;
-
-/// 期限快照停在半行、但之前的完整行已有中間候選時，等該半行收完；回傳只補到該行行尾的快照。之後新起的行不列入，
-/// 以免期限後才印出的 prompt 樣式內容單獨成為免救援的證據。沒有候選或等不到時回 `None`，沿用原快照。
-fn background_line_end_snapshot(
-    ctx: &OpCtx,
-    evaluator: &CompletionEvaluator<'_>,
-    snapshot: &RxSnapshot,
-    from: u64,
-    deadline: u64,
-) -> Option<RxSnapshot> {
-    let complete = snapshot.text.rfind('\n')? + 1;
-    if complete == snapshot.text.len() {
-        return None;
-    }
-    evaluator.intermediate_candidate(
-        &snapshot.text[..complete],
-        CompletionHumanContext::new(false, 0, false),
-        false,
-        snapshot.prompt_evidence.as_ref().map(|evidence| evidence.literal.as_str()),
-        snapshot.line_prefix_before_from.as_deref(),
-        false,
-    )?;
-    let mut later = ctx.rx.wait_for_line_end_until(
-        from,
-        snapshot.active_epoch,
-        deadline.saturating_add(BACKGROUND_LINE_END_GRACE_NS),
-        &*ctx.clock,
-    )?;
-    // 視窗在寬限內被裁過時，兩份文字的起點不同，不採用。
-    let rest = later.text.strip_prefix(snapshot.text.as_str()).filter(|_| later.base == snapshot.base)?;
-    let end = snapshot.text.len() + rest.find('\n')? + 1;
-    later.text.truncate(end);
-    Some(later)
 }
 
 /// issue 458：background 命令在期限或靜默 cutoff 時，停在完整行的快照內是否有命令之後的中間候選（prompt 後面黏著
