@@ -109,8 +109,10 @@ jobs:
             echo "rc_commit=$rc_commit" >> "$GITHUB_OUTPUT"
             exit 0
           done < "$RUNNER_TEMP/rc-tags.txt"
-          if ! python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION; then
-            echo "::error::${TAG_NAME} 找不到可驗證的同版 RC，0.5.3 起禁止退回舊流程"
+          git tag -l "${TAG_NAME}-rc.*" > "$RUNNER_TEMP/git-rc-tags.txt"
+          if ! python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION \
+            --releases-json "$RUNNER_TEMP/releases.json" --git-tags-file "$RUNNER_TEMP/git-rc-tags.txt"; then
+            echo "::error::${TAG_NAME} 找不到可驗證的同版 RC，0.5.3 起禁止退回舊流程（逐版明列的例外見 release_assets.py 的 NO_RC_WAIVERS）"
             exit 1
           fi
           echo "has_rc=false" >> "$GITHUB_OUTPUT"
@@ -470,11 +472,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            echo "Release already exists for $TAG_NAME"
+          # 先建草稿：Linux／Windows 安裝包都建好、整組驗過，才由 finalize-release 公開（FR-proto-03）。
+          if is_draft="$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$is_draft" != true ]; then
+              echo "::error::正式 release 已公開，拒絕覆寫：$TAG_NAME"
+              exit 1
+            fi
+            echo "沿用既有草稿：$TAG_NAME"
             exit 0
           fi
-          gh release create "$TAG_NAME" --verify-tag --title "$TAG_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
+          gh release create "$TAG_NAME" --verify-tag --draft --title "$TAG_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
 
       - name: Upload wheel to release
         env:
@@ -1064,3 +1071,88 @@ jobs:
               --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${zip_name}" --pattern SHA256SUMS --dir verify-dl
           fi
           python3 scripts/rust/release_assets.py verify-backfill-assets --version "$VERSION" --dir verify-dl
+
+  finalize-release:
+    # 無 RC 路徑的最後一關（FR-proto-03）：在此之前 Release 都是草稿。所有建置 job 成功後，下載整組資產驗證，
+    # 補上安裝說明與分享命令，重新下載再驗一次，才公開。`if` 不得加狀態函式：任一前置 job 失敗，Release 就停在草稿。
+    if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
+    runs-on: ubuntu-24.04
+    needs: [publish, publish-windows-exe, publish-linux-bundle, publish-windows-bundle, classify-tag, find-rc-assets]
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+
+      - name: Generate release notes from CHANGELOG (fails before any Release is created)
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: python3 scripts/rust/release_notes.py --repo . --tag "$TAG_NAME" --out "$RUNNER_TEMP/release-notes.md"
+
+      - name: Validate the whole draft and complete it
+        id: complete-draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.classify-tag.outputs.version }}
+        run: |
+          if [ "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)" != true ]; then
+            echo "::error::release 已不是草稿，拒絕覆寫：$TAG_NAME"
+            exit 1
+          fi
+          tag_commit="$(git rev-parse --verify "refs/tags/${TAG_NAME}^{commit}")"
+          bundles=(--pattern "serialwrap-${VERSION}-linux-x86_64*" --pattern "serialwrap-${VERSION}-windows-x86_64*"
+            --pattern "serialwrap-share-${VERSION}.ps1" --pattern SHA256SUMS)
+          assets="$RUNNER_TEMP/draft-assets"
+          mkdir -p "$assets"
+          gh release download "$TAG_NAME" --dir "$assets" "${bundles[@]}"
+          cp docs/rust-refactor/stage2-release-install.md "$assets/RELEASE-INSTALL.md"
+          sed -i '/  RELEASE-INSTALL\.md$/d' "$assets/SHA256SUMS"
+          (cd "$assets" && sha256sum RELEASE-INSTALL.md >> SHA256SUMS)
+          python3 scripts/rust/release_assets.py validate-assets \
+            --tag "$TAG_NAME" --version-file VERSION --tag-commit "$tag_commit" --assets-dir "$assets"
+          python3 scripts/rust/release_assets.py share-notes --tag "$TAG_NAME" --assets-dir "$assets" >> "$RUNNER_TEMP/release-notes.md"
+          gh release upload "$TAG_NAME" "$assets/RELEASE-INSTALL.md" "$assets/SHA256SUMS" --clobber
+          gh release edit "$TAG_NAME" --draft --notes-file "$RUNNER_TEMP/release-notes.md"
+
+      - name: Download again and validate the uploaded bytes
+        id: verify-draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.classify-tag.outputs.version }}
+        run: |
+          tag_commit="$(git rev-parse --verify "refs/tags/${TAG_NAME}^{commit}")"
+          verify="$RUNNER_TEMP/verify-assets"
+          mkdir -p "$verify"
+          gh release download "$TAG_NAME" --dir "$verify"
+          # wheel 與 PyInstaller exe 不在 SHA256SUMS 內：逐名核對存在後移開，其餘必須恰為正式版資產集合。
+          extra="$RUNNER_TEMP/extra-assets"
+          mkdir -p "$extra"
+          for name in "serialwrap-${VERSION}-py3-none-any.whl" serialwrap.exe serialwrapd.exe; do
+            test -s "$verify/$name" || { echo "::error::草稿缺少 $name"; exit 1; }
+            mv "$verify/$name" "$extra/"
+          done
+          python3 scripts/rust/release_assets.py validate-assets \
+            --tag "$TAG_NAME" --version-file VERSION --tag-commit "$tag_commit" --assets-dir "$verify"
+
+      - name: Publish validated formal release
+        id: publish-validated
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release edit "$TAG_NAME" --draft=false
+          state="$(gh release view "$TAG_NAME" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"
+          if [ "$state" != "false false" ]; then
+            echo "::error::正式 release 狀態不符（isDraft isPrerelease）：$state"
+            exit 1
+          fi

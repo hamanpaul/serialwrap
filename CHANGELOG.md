@@ -642,7 +642,7 @@
   
   - **G1（FR-proto-01）**：`scripts/rust/release_assets.py` 的 `package_linux_bundle`、`prepare_rc_assets` 與 `prepare_formal_assets` 改為每次呼叫建立獨占暫存目錄，僅清理自己建立的檔案，並以不覆寫既有檔的方式（`os.link`／`O_CREAT | O_EXCL`）交付成品，避免並發或失敗時誤刪既有檔案與別人的 `.partial` 檔。
   - **G2（FR-proto-02、FR-proto-08）**：`scripts/rust/mkbundle_windows.py` 新增 `check-paths` 子命令，`scripts/rust/mkbundle-windows.ps1` 在任何刪除或寫入之前完成全部路徑關係（`Out`／`SymbolsOut` 相等或包含、`ZipPath`／`SymbolsZipPath` 依 Windows 規則互異含大小寫與 `.`/`..`、任何輸出不在輸入樹內）與兩邊目錄所有權檢查；`cmd_zip` 同步改用獨占暫存與不覆寫交付，被拒絕時既有檔案內容不變。
-  - **G3（FR-proto-03）**：`.github/workflows/release.yml` 與 `scripts/rust/release_assets.py` 新增 `check-legacy-fallback`，0.5.3 起的正式 tag 找不到可驗證且提交相容的同版 RC 時，在建立或公開任何 Release 之前即失敗並阻止進入舊流程；0.5.2 以前的舊 tag 維持既有行為。
+  - **G3（FR-proto-03）**：`.github/workflows/release.yml` 與 `scripts/rust/release_assets.py` 新增 `check-legacy-fallback`，0.5.3 起的正式 tag 找不到可驗證且提交相容的同版 RC 時，在建立或公開任何 Release 之前即失敗並阻止進入舊流程；0.5.2 以前的舊 tag 維持既有行為。0.5.3 本身沒有做 RC，逐版明列為例外；無 RC 的流程同時改為先建草稿，整組資產驗證通過才公開。
   - **G4（FR-proto-04）**：Windows 補傳改以 `release_assets.py` 的 `check-backfill-prereqs` 與 `verify-backfill-assets` 依版本列舉必要資產，上傳前即核對既有 Linux 資產與 `SHA256SUMS` 齊全，上傳後下載全部必要資產逐一核對存在與雜湊，不再使用 `sha256sum -c --ignore-missing`。
   - **G5（FR-proto-05）**：新增 `release_assets.py backfill-plan`，舊 tag 補傳依該版規則分流（v0.5.0 使用該版無 com0com／無符號建包器、v0.5.1～v0.5.2 使用該版含 com0com 無符號建包器、v0.5.3 起套用 0.5.3 授權／符號／xz 規則），低於 v0.5.0 或缺必要檔的版本在開頭即拒絕並寫明最舊可補傳版本為 v0.5.0。
   - **G6（FR-proto-06）**：`scripts/ci/pytest_shard.py` 與 `scripts/ci/shard_tests.py` 的 `--forbid-skips` 納入收集階段整檔跳過（同時檢查 `shard.json` 的 `collect_skips` 與 `junit.xml`），輸出跳過模組與原因，僅放行於排除清單明確以模組路徑列出的項目並做精確集合核對；一般 pytest 批次政策不變。

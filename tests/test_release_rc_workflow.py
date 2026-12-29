@@ -1150,26 +1150,26 @@ def _run_find_rc_in_repo(
 
 @pytest.mark.process_rpc
 def test_g3_v053_formal_tag_without_rc_fails_and_blocks_all_release_jobs(tmp_path: Path) -> None:
-    """G3(a)：0.5.3 正式 tag 沒有 RC 時，find-rc-assets 必須失敗，不得走舊流程、不得建立或公開任何 Release。"""
-    repo = _stage_repo_for_find_rc(tmp_path, version="0.5.3")
-    subprocess.run(["git", "tag", "v0.5.3"], cwd=repo, check=True)
+    """G3(a)：0.5.3 起未列入 NO_RC_WAIVERS 的正式 tag（以 0.5.4 為例） 沒有 RC 時，find-rc-assets 必須失敗，不得走舊流程、不得建立或公開任何 Release。"""
+    repo = _stage_repo_for_find_rc(tmp_path, version="0.5.4")
+    subprocess.run(["git", "tag", "v0.5.4"], cwd=repo, check=True)
 
     result, outputs = _run_find_rc_in_repo(
-        tmp_path, repo=repo, tag_name="v0.5.3", releases=[], asset_dirs={},
+        tmp_path, repo=repo, tag_name="v0.5.4", releases=[], asset_dirs={},
     )
-    assert result.returncode != 0, f"0.5.3 無 RC 時 find-rc-assets 必須失敗：\n{result.stdout}\n{result.stderr}"
-    assert outputs.get("has_rc") != "false", f"0.5.3 無 RC 時不得輸出 has_rc=false：{outputs}"
+    assert result.returncode != 0, f"0.5.4 無 RC 時 find-rc-assets 必須失敗：\n{result.stdout}\n{result.stderr}"
+    assert outputs.get("has_rc") != "false", f"0.5.4 無 RC 時不得輸出 has_rc=false：{outputs}"
 
     state = _simulate_release_workflow(
         event_name="push",
-        classify_outputs={"kind": "release", "version": "0.5.3", "rc_number": ""},
+        classify_outputs={"kind": "release", "version": "0.5.4", "rc_number": ""},
         find_rc_result="failure" if result.returncode != 0 else "success",
         find_rc_outputs=outputs,
     )
     mutating = _release_mutating_jobs()
-    assert mutating == {"promote-rc-assets", "publish", "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle"}
+    assert mutating == {"promote-rc-assets", "publish", "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle", "finalize-release"}
     executed_mutating = [name for name in sorted(mutating) if state[name]["result"] != "skipped"]
-    assert executed_mutating == [], f"0.5.3 無 RC 時不得執行任何發布 job：{executed_mutating}"
+    assert executed_mutating == [], f"0.5.4 無 RC 時不得執行任何發布 job：{executed_mutating}"
     for legacy_test in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2-shard", "publish-pytest-re2"):
         assert state[legacy_test]["result"] == "skipped"
 
@@ -1260,13 +1260,13 @@ def test_g3_v053_valid_rc_promotion_path_still_runs_and_skips_legacy_jobs(tmp_pa
     )
     assert state["promote-rc-assets"]["result"] == "success"
     for legacy in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2-shard", "publish-pytest-re2", "publish",
-                   "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle"):
+                   "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle", "finalize-release"):
         assert state[legacy]["result"] == "skipped"
 
 
 @pytest.mark.process_rpc
 def test_g3_v052_without_rc_preserves_legacy_fallback_and_publish_guard_blocks_v053(tmp_path: Path) -> None:
-    """G3(d)：0.5.2 以前的舊 tag 無 RC 時行為不變（回 has_rc=false 走舊流程）；publish 本身也拒絕 0.5.3。"""
+    """G3(d)：0.5.2 以前的舊 tag 無 RC 時行為不變（回 has_rc=false 走舊流程）；publish 本身也拒絕未列例外的版本。"""
     repo = _stage_repo_for_find_rc(tmp_path, version="0.5.2")
     subprocess.run(["git", "tag", "v0.5.2"], cwd=repo, check=True)
 
@@ -1284,15 +1284,15 @@ def test_g3_v052_without_rc_preserves_legacy_fallback_and_publish_guard_blocks_v
     )
     assert state["promote-rc-assets"]["result"] == "skipped"
     for legacy in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2-shard", "publish-pytest-re2", "publish",
-                   "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle"):
+                   "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle", "finalize-release"):
         assert state[legacy]["result"] == "success"
 
-    # 縱深防線：publish 的 Verify tag matches VERSION 步驟對 0.5.2 放行、對 0.5.3 拒絕。
+    # 縱深防線：publish 的 Verify tag matches VERSION 步驟對 0.5.2 放行、對未列例外的 0.5.4 拒絕。
     workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
     verify_step = next(
         step["run"] for step in workflow["jobs"]["publish"]["steps"] if step.get("name") == "Verify tag matches VERSION"
     )
-    for version, should_pass in (("0.5.2", True), ("0.5.3", False)):
+    for version, should_pass in (("0.5.2", True), ("0.5.4", False)):
         sub = _stage_repo_for_find_rc(tmp_path / f"pub-{version}", version=version)
         res = subprocess.run(
             ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", verify_step],
@@ -1306,6 +1306,199 @@ def test_g3_v052_without_rc_preserves_legacy_fallback_and_publish_guard_blocks_v
             assert res.returncode == 0, res.stdout + res.stderr
         else:
             assert res.returncode != 0, f"publish 不得放行 v{version}：\n{res.stdout}\n{res.stderr}"
+
+
+# ---------------------------------------------------------------- 無 RC 例外與「驗證完才公開」（FR-proto-03）
+
+
+@pytest.mark.memory_only
+def test_no_rc_waiver_is_listed_per_version_and_void_when_any_rc_exists(tmp_path: Path) -> None:
+    """例外只對明列的版本有效；同版 RC 不論出現在 release list 或 git tag，例外都失效。"""
+    assert set(release_assets.NO_RC_WAIVERS) == {"0.5.3"}
+    version_file = tmp_path / "VERSION"
+    version_file.write_text("0.5.3\n", encoding="utf-8")
+    assert release_assets.check_legacy_fallback("v0.5.3", version_file, [{"tagName": "v0.5.2"}], ["v0.5.30-rc.1"]).version == "0.5.3"
+    for releases, tags in (([{"tagName": "v0.5.3-rc.1", "isDraft": True}], []), ([], ["v0.5.3-rc.2"])):
+        with pytest.raises(release_assets.ReleaseValidationError, match="已有同版 RC"):
+            release_assets.check_legacy_fallback("v0.5.3", version_file, releases, tags)
+    for version in ("0.5.4", "0.6.0", "1.0.0"):
+        version_file.write_text(f"{version}\n", encoding="utf-8")
+        with pytest.raises(release_assets.ReleaseValidationError, match="禁止退回舊流程"):
+            release_assets.check_legacy_fallback(f"v{version}", version_file)
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("rc_tag", [False, True])
+def test_no_rc_waiver_find_step_runs_build_path_only_without_rc_tag(tmp_path: Path, rc_tag: bool) -> None:
+    """實跑 find-rc-assets：0.5.3 沒有任何 RC 時走建置流程；只有 git tag（草稿看不到）時仍拒絕。"""
+    repo = _stage_repo_for_find_rc(tmp_path, version="0.5.3")
+    subprocess.run(["git", "tag", "v0.5.3"], cwd=repo, check=True)
+    if rc_tag:
+        subprocess.run(["git", "tag", "v0.5.3-rc.1"], cwd=repo, check=True)
+    result, outputs = _run_find_rc_in_repo(tmp_path, repo=repo, tag_name="v0.5.3", releases=[], asset_dirs={})
+    if rc_tag:
+        assert result.returncode != 0 and "has_rc" not in outputs, result.stdout + result.stderr
+    else:
+        assert result.returncode == 0 and outputs["has_rc"] == "false", result.stdout + result.stderr
+
+
+@pytest.mark.memory_only
+def test_only_finalize_or_promote_can_publish_and_finalize_waits_for_every_build() -> None:
+    """無 RC 路徑先建草稿；只有 finalize-release（等全部建置 job）與 promote-rc-assets 會公開。"""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+    runs = {name: "\n".join(str(s.get("run", "")) for s in job.get("steps", [])) for name, job in jobs.items()}
+    assert {name for name, text in runs.items() if "--draft=false" in text} == {"finalize-release", "promote-rc-assets"}
+    creates = [line for text in runs.values() for line in text.splitlines() if "gh release create" in line]
+    assert len(creates) == 2 and all(" --draft " in line for line in creates), creates
+    job = jobs["finalize-release"]
+    assert set(job["needs"]) == {
+        "publish", "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle", "classify-tag", "find-rc-assets",
+    }
+    assert job["if"] == jobs["publish"]["if"], "不得加入 always()／!cancelled()：前置 job 失敗時必須停在草稿"
+    assert "continue-on-error" not in job and not any("continue-on-error" in s or "if" in s for s in job["steps"])
+
+
+FAKE_DRAFT_GH = """
+import fnmatch, json, os, shutil, sys
+from pathlib import Path
+args = sys.argv[1:]
+root = Path(os.environ["FAKE_RELEASE"])
+state = json.loads((root / "state.json").read_text())
+assets = root / "assets"
+with (root / "calls.txt").open("a") as log:
+    log.write(" ".join(args[:2] + [a for a in args if a.startswith("--draft")]) + "\\n")
+verb = args[1]
+if verb == "view":
+    if not state["exists"]:
+        raise SystemExit(1)
+    fields = args[args.index("--json") + 1]
+    draft = str(state["draft"]).lower()
+    print(draft if fields == "isDraft" else draft + " false")
+elif verb == "create":
+    state.update(exists=True, draft="--draft" in args)
+elif verb == "download":
+    dest = Path(args[args.index("--dir") + 1])
+    patterns = [args[i + 1] for i, a in enumerate(args) if a == "--pattern"] or ["*"]
+    for path in assets.iterdir():
+        if any(fnmatch.fnmatch(path.name, p) for p in patterns):
+            shutil.copyfile(path, dest / path.name)
+elif verb == "upload":
+    for name in args[3:]:
+        if not name.startswith("--"):
+            shutil.copyfile(name, assets / Path(name).name)
+            if os.environ.get("FAKE_CORRUPT") == Path(name).name:
+                (assets / Path(name).name).write_bytes(b"corrupt")
+elif verb == "edit":
+    if "--notes-file" in args:
+        shutil.copyfile(args[args.index("--notes-file") + 1], root / "notes.md")
+    state["draft"] = "--draft=false" not in args
+else:
+    raise SystemExit(9)
+(root / "state.json").write_text(json.dumps(state))
+"""
+
+
+def _run_release_steps(tmp_path: Path, job: str, step_ids: list[str], *, repo: Path, extra_env: dict[str, str]):
+    """依序實跑 job 內指定步驟（前一步失敗即停），回傳最後一步的結果。"""
+    steps = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"][job]["steps"]
+    fakebin = tmp_path / "gh-bin"
+    fakebin.mkdir(exist_ok=True)
+    (fakebin / "gh").write_text(f"#!{sys.executable}\n{FAKE_DRAFT_GH}", encoding="utf-8")
+    (fakebin / "gh").chmod(0o755)
+    result = None
+    for key in step_ids:
+        script = next(s["run"] for s in steps if key in (s.get("id"), s.get("name")))
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], cwd=repo, capture_output=True, text=True, timeout=60,
+            env={**os.environ, "PATH": f"{fakebin}:{os.environ['PATH']}", "TAG_NAME": f"v{VERSION}", "VERSION": VERSION, **extra_env},
+        )
+        if result.returncode != 0:
+            break
+    return result
+
+
+def _draft_release(tmp_path: Path, *, exists: bool = True, draft: bool = True) -> tuple[Path, Path, Path]:
+    """建出 Linux／Windows job 上傳後的草稿：兩平台資產、不含安裝說明的 SHA256SUMS、wheel 與 PyInstaller exe。"""
+    repo = _stage_repo_for_find_rc(tmp_path, version=VERSION)
+    guide = repo / "docs" / "rust-refactor" / "stage2-release-install.md"
+    guide.parent.mkdir(parents=True)
+    guide.write_text("安裝說明\n", encoding="utf-8")
+    _commit(repo, "安裝說明")
+    subprocess.run(["git", "tag", f"v{VERSION}"], cwd=repo, check=True)
+    head = _git(repo, "rev-parse", "HEAD")
+    release = tmp_path / "release"
+    assets = release / "assets"
+    source = _assets(tmp_path / "build", revision=head, tag_commit=head)
+    shutil.copytree(source, assets)
+    (assets / "RC-INSTALL.md").unlink()
+    share = f"serialwrap-share-{VERSION}.ps1"
+    (assets / share).write_bytes(
+        release_assets.share_script(assets / f"serialwrap-{VERSION}-windows-x86_64.zip", f"v{VERSION}")
+    )
+    names = sorted(path.name for path in assets.iterdir() if path.name != "SHA256SUMS")
+    (assets / "SHA256SUMS").write_text(
+        "".join(f"{release_assets.sha256_file(assets / name)}  {name}\n" for name in names), encoding="ascii"
+    )
+    for name in (f"serialwrap-{VERSION}-py3-none-any.whl", "serialwrap.exe", "serialwrapd.exe"):
+        (assets / name).write_bytes(b"payload")
+    (release / "state.json").write_text(json.dumps({"exists": exists, "draft": draft}), encoding="utf-8")
+    runner = tmp_path / "runner-temp"
+    runner.mkdir()
+    (runner / "release-notes.md").write_text("發布內容\n", encoding="utf-8")
+    return repo, release, runner
+
+
+FINALIZE_STEPS = ["complete-draft", "verify-draft", "publish-validated"]
+
+
+@pytest.mark.process_rpc
+def test_finalize_publishes_only_after_whole_asset_set_validates(tmp_path: Path) -> None:
+    repo, release, runner = _draft_release(tmp_path)
+    result = _run_release_steps(
+        tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env={"FAKE_RELEASE": str(release), "RUNNER_TEMP": str(runner)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads((release / "state.json").read_text())["draft"] is False
+    assert "  RELEASE-INSTALL.md\n" in (release / "assets" / "SHA256SUMS").read_text(encoding="ascii")
+    notes = (release / "notes.md").read_text(encoding="utf-8")
+    assert notes.startswith("發布內容") and f"serialwrap-share-{VERSION}.ps1" in notes
+    calls = (release / "calls.txt").read_text().splitlines()
+    assert calls.index("release edit --draft=false") > max(i for i, c in enumerate(calls) if c.startswith("release download"))
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("fault", ["missing-windows", "missing-exe", "extra-file", "tampered-bundle", "corrupt-upload", "already-public"])
+def test_finalize_keeps_release_unpublished_on_any_fault(tmp_path: Path, fault: str) -> None:
+    """任一資產缺少、多出、內容不符，或 Release 已公開：流程失敗，且從不執行公開。"""
+    repo, release, runner = _draft_release(tmp_path, draft=fault != "already-public")
+    assets = release / "assets"
+    env = {"FAKE_RELEASE": str(release), "RUNNER_TEMP": str(runner)}
+    if fault == "missing-windows":
+        (assets / f"serialwrap-{VERSION}-windows-x86_64.zip").unlink()
+    elif fault == "missing-exe":
+        (assets / "serialwrapd.exe").unlink()
+    elif fault == "extra-file":
+        (assets / "unexpected.bin").write_bytes(b"x")
+    elif fault == "tampered-bundle":
+        with (assets / f"serialwrap-{VERSION}-linux-x86_64.tar.gz").open("ab") as handle:
+            handle.write(b"x")
+    elif fault == "corrupt-upload":
+        env["FAKE_CORRUPT"] = "RELEASE-INSTALL.md"
+    result = _run_release_steps(tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env=env)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "--draft=false" not in (release / "calls.txt").read_text()
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize(("exists", "draft", "ok"), [(False, False, True), (True, True, True), (True, False, False)])
+def test_publish_creates_or_reuses_draft_and_refuses_public_release(tmp_path: Path, exists: bool, draft: bool, ok: bool) -> None:
+    repo, release, runner = _draft_release(tmp_path, exists=exists, draft=draft)
+    result = _run_release_steps(
+        tmp_path, "publish", ["Create GitHub Release"], repo=repo, extra_env={"FAKE_RELEASE": str(release), "RUNNER_TEMP": str(runner)},
+    )
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
+    if ok:
+        assert json.loads((release / "state.json").read_text()) == {"exists": True, "draft": True}
 
 
 # ---------------------------------------------------------------- G1：建包獨占暫存目錄與不覆寫交付

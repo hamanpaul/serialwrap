@@ -37,6 +37,11 @@ SHA256_ROW_RE = re.compile(r"^(?P<sha>[0-9a-f]{64})  (?P<name>[A-Za-z0-9][A-Za-z
 BUNDLE_PLATFORMS = ("linux", "windows")
 # v053 定案第 5 點（G3）：0.5.3 起正式版一律經由可驗證同版 RC 升級，找不到 RC 時不得走舊流程。
 RC_REQUIRED_MIN_VERSION = (0, 5, 3)
+# 逐版明列的例外：該版沒有 RC、由 tag 觸發的流程自行建置與測試。前提是整組資產驗證完才公開（finalize-release）。
+# 不得改成範圍或萬用條件；只要該版出現過任何 RC（含草稿），例外就失效，必須走 RC 路徑。
+NO_RC_WAIVERS = {
+    "0.5.3": "2026-12-28 決定不做 RC：以同一份原始碼的本機正式包完成升級回滾、TestPilot、Windows 原生與實板檢查",
+}
 # G4／G5：Windows Stage 2 補傳最舊支援 v0.5.0；0.5.1 起含 com0com；0.5.3 起納入 Linux tar.xz 與雙平台 debug 符號資產。
 MIN_BACKFILL_VERSION = (0, 5, 0)
 COM0COM_BACKFILL_MIN_VERSION = (0, 5, 1)
@@ -79,12 +84,14 @@ def parse_version_tuple(version: str) -> tuple[int, int, int]:
 
 
 def allows_legacy_no_rc_fallback(version: str) -> bool:
-    """0.5.2 以前允許無 RC 時退回舊流程；0.5.3 起一律要求可驗證的同版 RC。"""
-    return parse_version_tuple(version) < RC_REQUIRED_MIN_VERSION
+    """0.5.2 以前允許無 RC 時退回舊流程；0.5.3 起要求可驗證的同版 RC，除非該版明列於 `NO_RC_WAIVERS`。"""
+    return parse_version_tuple(version) < RC_REQUIRED_MIN_VERSION or version in NO_RC_WAIVERS
 
 
-def check_legacy_fallback(tag: str, version_file: Path) -> ReleaseTag:
-    """核對正式 tag 是否允許在沒有 RC 時進入舊流程；0.5.3 起拒絕。"""
+def check_legacy_fallback(
+    tag: str, version_file: Path, releases: Sequence[Mapping[str, Any]] = (), git_tags: Sequence[str] = (),
+) -> ReleaseTag:
+    """核對正式 tag 是否允許在沒有 RC 時進入舊流程；0.5.3 起拒絕，明列例外的版本也不得有任何同版 RC。"""
     parsed = check_tag_version(tag, version_file)
     if parsed.kind != "release":
         raise ReleaseValidationError(f"只有正式版 tag 才能檢查舊流程回退：{tag}")
@@ -92,6 +99,12 @@ def check_legacy_fallback(tag: str, version_file: Path) -> ReleaseTag:
         raise ReleaseValidationError(
             f"{parsed.tag} 為 0.5.3 起正式版，找不到可驗證的同版 RC 時禁止退回舊流程"
         )
+    if parsed.version in NO_RC_WAIVERS:
+        # 唯讀 token 的 gh release list 看不到草稿，因此同時核對 git tag。
+        names = {str(item.get("tagName")) for item in releases} | {name.strip() for name in git_tags}
+        existing = sorted(name for name in names if name.startswith(f"{parsed.tag}-rc."))
+        if existing:
+            raise ReleaseValidationError(f"{parsed.tag} 已有同版 RC（含草稿），不適用無 RC 例外：{existing}")
     return parsed
 
 
@@ -1235,7 +1248,11 @@ def _cmd_check_tag(args: argparse.Namespace) -> int:
 
 
 def _cmd_check_legacy_fallback(args: argparse.Namespace) -> int:
-    parsed = check_legacy_fallback(args.tag, args.version_file)
+    releases: list[Any] = []
+    if args.releases_json is not None:
+        releases = json.loads(args.releases_json.read_text(encoding="utf-8"))
+    git_tags = args.git_tags_file.read_text(encoding="utf-8").splitlines() if args.git_tags_file is not None else []
+    parsed = check_legacy_fallback(args.tag, args.version_file, releases, git_tags)
     print(json.dumps({"allowed": True, "tag": parsed.tag, "version": parsed.version}, sort_keys=True))
     return 0
 
@@ -1487,9 +1504,11 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("--github-output", type=Path)
     check.set_defaults(handler=_cmd_check_tag)
 
-    legacy = commands.add_parser("check-legacy-fallback", help="檢查正式 tag 在無 RC 時是否允許退回舊流程（0.5.3 起拒絕）")
+    legacy = commands.add_parser("check-legacy-fallback", help="檢查正式 tag 在無 RC 時是否允許退回舊流程（0.5.3 起拒絕，明列例外除外）")
     legacy.add_argument("--tag", required=True)
     legacy.add_argument("--version-file", type=Path, required=True)
+    legacy.add_argument("--releases-json", type=Path, help="gh release list 的輸出；含同版 RC 時不適用例外")
+    legacy.add_argument("--git-tags-file", type=Path, help="git tag -l 的輸出；含同版 RC tag 時不適用例外")
     legacy.set_defaults(handler=_cmd_check_legacy_fallback)
 
     backfill_pre = commands.add_parser("check-backfill-prereqs", help="Windows 補傳上傳前檢查既有 Linux 資產與 SHA256SUMS 齊全")
