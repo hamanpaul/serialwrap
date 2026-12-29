@@ -76,9 +76,7 @@ pub struct BusyReprobe {
 
 impl BusyReprobe {
     pub(crate) fn next_deadline(&self, profile: &SessionProfile, state: &str, error: Option<&str>) -> Option<Mono> {
-        (state == "ATTACHED" && matches!(error, Some("READY_PROMPT_TIMEOUT" | "POST_LOGIN_CMD_TIMEOUT"
-            | "BCM_PROMPT_TIMEOUT" | "SHELL_PROMPT_TIMEOUT" | "PRPL_PROMPT_TIMEOUT"
-            | "LOGIN_PROMPT_TIMEOUT" | "PROMPT_UNAVAILABLE"))
+        (busy_candidate(state, error)
             && profile.template.console_unlock_env.as_deref().is_none_or(str::is_empty)
             && self.used < REPROBE_BUSY_MAX_ATTEMPTS)
             .then(|| self.since.map(|at| at.saturating_add(secs_ns(
@@ -119,7 +117,7 @@ impl BusyReprobe {
     fn eligible(&self, inp: &ReprobeInput, now: Mono) -> bool {
         let template = &inp.profile.template;
         let t_busy = secs_ns(template.timeout_s.max(REPROBE_BUSY_MIN_S));
-        busy_candidate(inp)
+        busy_candidate(inp.state, inp.last_error)
             && template.console_unlock_env.as_deref().is_none_or(str::is_empty)
             && self.used < REPROBE_BUSY_MAX_ATTEMPTS
             && self.since.is_some_and(|since| now.saturating_sub(since) >= t_busy)
@@ -127,10 +125,13 @@ impl BusyReprobe {
 }
 
 /// R361-4 的適用狀態與失敗碼（OD-121 D2 b）。`RX_FLOOD` 保留靜默閘；`READY_NONCE_TIMEOUT` 本來就不可重探。
-fn busy_candidate(inp: &ReprobeInput) -> bool {
-    inp.state == "ATTACHED"
+///
+/// issue 458：另含 agent 命令逾時、救援沒有取得 prompt 的 `PROMPT_TIMEOUT`。它本來就可在 RX 靜默後重探；log 不停時
+/// 缺了這條路徑，session 會一直停在 ATTACHED。
+fn busy_candidate(state: &str, last_error: Option<&str>) -> bool {
+    state == "ATTACHED"
         && matches!(
-            inp.last_error,
+            last_error,
             Some(
                 "READY_PROMPT_TIMEOUT"
                     | "POST_LOGIN_CMD_TIMEOUT"
@@ -139,6 +140,7 @@ fn busy_candidate(inp: &ReprobeInput) -> bool {
                     | "PRPL_PROMPT_TIMEOUT"
                     | "LOGIN_PROMPT_TIMEOUT"
                     | "PROMPT_UNAVAILABLE"
+                    | "PROMPT_TIMEOUT"
             )
         )
 }

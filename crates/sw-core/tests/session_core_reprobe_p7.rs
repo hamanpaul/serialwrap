@@ -911,6 +911,19 @@ fn i361_core_busy_rx_auto_reprobe_reaches_ready() {
     assert_eq!(p["next_reprobe_at"], PyValue::Null);
 }
 
+/// issue 458：命令逾時後救援沒有取得 prompt（`PROMPT_TIMEOUT`），log 不停時也要能自動恢復。
+#[test]
+fn i458_core_busy_rx_after_command_timeout_reaches_ready() {
+    let mut h = CoreHarness::new(PRPL_PROFILE);
+    h.to_attached(Some("PROMPT_TIMEOUT"));
+    h.rx(I361_LOG);
+    let run = i361_next_busy_probe(&mut h, "命令逾時");
+    i361_finish(&mut h, run, LoginOutcome::Ready);
+    let p = h.public();
+    assert_eq!(p["state"], PyValue::from("READY"));
+    assert_eq!(p["last_error"], PyValue::Null);
+}
+
 #[test]
 fn i361_core_busy_rx_reprobe_failure_backs_off() {
     let mut h = CoreHarness::new(PRPL_PROFILE);

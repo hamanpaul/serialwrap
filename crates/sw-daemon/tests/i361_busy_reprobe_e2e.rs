@@ -329,3 +329,54 @@ fn i361_service_getty_login_prompt_busy_reprobe_reaches_ready() {
         "兩輪登入：{sent:?}"
     );
 }
+
+/// issue 458：background 命令的 prompt 與下一行 log 同一次收到，命令逾時；Ctrl-C 救援也沒有新 prompt，session 停在 ATTACHED。
+/// 之後 log 不停，仍須在 `T_busy` 後自動重探回到 READY，並能再執行命令。
+#[test]
+fn i458_service_command_timeout_under_log_recovers_to_ready() {
+    let (rig, dev) = rig(FakeEnv::default(), |dev| {
+        // 假裝置以換行切行：救援送出的 Ctrl-C 沒有換行，會留在重探那個空行的行首。
+        for blank in ["^$", "^\x03$"] {
+            dev.on_tx_match(blank, Box::new(|_| b"\r\nroot@t:~# ".to_vec()));
+        }
+        dev.on_tx_match(
+            r"__READY__[0-9a-f]+",
+            Box::new(|line: &[u8]| {
+                let line = String::from_utf8_lossy(line).trim_end().to_string();
+                let marker = &line[line.find("__READY__").expect("READY probe")..];
+                format!("{line}\r\n{marker}\r\nroot@t:~# ").into_bytes()
+            }),
+        );
+        dev.on_tx_match(
+            "^echo stuck$",
+            Box::new(|_| format!("echo stuck\r\nstuck\r\nroot@t:~# {LOG}").into_bytes()),
+        );
+    });
+    rig.wait_state("COM0", "READY");
+    let accepted = rig.call("command.submit", r#"{"selector":"COM0","cmd":"echo stuck","mode":"background","timeout_s":5}"#);
+    assert_eq!(accepted.get("ok"), Some(&PyValue::Bool(true)), "{accepted:?}");
+
+    let started = rig.clock.mono_ns();
+    while rig.session("COM0").expect("COM0")["state"] != PyValue::from("ATTACHED") {
+        assert!(rig.clock.mono_ns() < started + 20_000_000_000, "命令逾時後應停在 ATTACHED");
+        push_log(&rig, &dev);
+    }
+    assert_eq!(rig.session("COM0").expect("COM0")["last_error"], PyValue::from("PROMPT_TIMEOUT"));
+
+    let observed = rig.clock.mono_ns();
+    let tx = dev.tx_len();
+    while rig.clock.mono_ns() < observed + T_BUSY_NS - 2_000_000_000 {
+        push_log(&rig, &dev);
+    }
+    assert_eq!(dev.tx_len(), tx, "T_busy 之前不得送出任何 TX");
+    while !reprobe_planned(&rig) {
+        assert!(
+            rig.clock.mono_ns() <= observed + T_BUSY_NS + 2_000_000_000,
+            "log 不停時未自動重探：{:?}",
+            rig.session("COM0")
+        );
+        push_log(&rig, &dev);
+    }
+    rig.wait_state("COM0", "READY");
+    assert_eq!(rig.session("COM0").expect("COM0")["last_error"], PyValue::Null);
+}
