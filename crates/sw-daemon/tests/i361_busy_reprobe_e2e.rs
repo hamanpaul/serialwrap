@@ -552,6 +552,7 @@ fn bc37_busy_reprobe_sends_nothing_when_bootloader_prompt_appears_after_planning
         }
     })));
     let before = dev.tx_len();
+    assert_eq!(rig.session("COM0").expect("COM0")["reprobe_attempts"], PyValue::from(0));
     let observed = rig.clock.mono_ns();
     // 一規劃就停止餵 log，讓 bootloader 提示維持在尾行。
     while !reprobe_planned(&rig) && reached.load(Ordering::SeqCst) == 0 {
@@ -562,6 +563,8 @@ fn bc37_busy_reprobe_sends_nothing_when_bootloader_prompt_appears_after_planning
         rig.session("COM0").is_some_and(|s| s["last_error"] == PyValue::from("BOOTLOADER_STUCK"))
     });
     assert_eq!(reached.load(Ordering::SeqCst), 1);
-    assert_eq!(rig.session("COM0").expect("COM0")["state"], PyValue::from("ATTACHED"));
+    let stuck = rig.session("COM0").expect("COM0");
+    assert_eq!(stuck["state"], PyValue::from("ATTACHED"));
+    assert_eq!(stuck["reprobe_attempts"], PyValue::from(1), "只計一次");
     assert_eq!(dev.tx_len(), before, "bootloader 提示已出現，不得送空行");
 }
