@@ -131,3 +131,31 @@ def test_observer_sampling_interval_includes_sample_work(tmp_path, monkeypatch):
         stop=FakeStop(), duration_s=None,
     ) == 0
     assert waits == [8.0, 8.0]
+
+
+def test_serialwrap_image_can_run_release_bundle_as_host_uid():
+    """安裝包長跑需要 image 內建執行帳號、/usr/bin/python3.12 與 serialwrap-minicom。"""
+    import yaml
+
+    docker = pathlib.Path(__file__).resolve().parents[1] / "tools" / "docker"
+    build = yaml.safe_load((docker / "compose.l15.yaml").read_text(encoding="utf-8"))["services"]["serialwrap"]["build"]
+    assert build["args"]["SW_CONTAINER_UID"] == "${SW_CONTAINER_UID:-1000}"
+    dockerfile = (docker / "serialwrap.Dockerfile").read_text(encoding="utf-8")
+    for needle in ("ARG SW_CONTAINER_UID", "useradd", "/usr/bin/python3.12", "/usr/lib/python3.12",
+                   "/usr/local/bin/serialwrap-minicom"):
+        assert needle in dockerfile, needle
+
+
+def test_longrun_dut_leaves_reprobe_silence(tmp_path, monkeypatch):
+    """假板的 log 間隔須大於自動重探要求的 3 秒靜默，否則一次命令逾時就會讓長跑失去負載。"""
+    mod = _load()
+    monkeypatch.setattr(mod, "ROOT", tmp_path)
+    assert json.loads(mod._dut_target().read_text(encoding="utf-8"))["noise_interval_ms"] > 3000
+
+
+def test_longrun_rejects_incomplete_bundle():
+    """--bundle 缺 CLI 或 daemon 時要在建 image 之前就退出。"""
+    script = (pathlib.Path(__file__).resolve().parents[1] / "scripts" / "docker" / "run-longrun.sh").read_text(encoding="utf-8")
+    check = script.index('[[ -x "$BUNDLE/bin/serialwrap" && -x "$BUNDLE/bin/serialwrapd" ]] ||')
+    assert "exit 2" in script[check:script.index("\n", check)]
+    assert check < script.index("docker compose")

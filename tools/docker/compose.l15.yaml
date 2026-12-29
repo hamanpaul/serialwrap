@@ -4,6 +4,8 @@ services:
     build:
       context: ../..
       dockerfile: tools/docker/serialwrap.Dockerfile
+      args:
+        SW_CONTAINER_UID: "${SW_CONTAINER_UID:-1000}"
     working_dir: /opt/serialwrap
     network_mode: none
     user: "${SW_CONTAINER_UID:-0}:${SW_CONTAINER_GID:-0}"
