@@ -1635,6 +1635,16 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             let intermediate_stdout = intermediate_candidate
                 .as_ref()
                 .map(|candidate| candidate.stdout.clone());
+            // issue 458：background 只在期限到時補看中間候選。命令之後已出現過 prompt（後面黏著 log），shell 已空閒，
+            // 不送救援鍵也不降級；期限停在 log 半行時看到最後一個完整行為止。執行期間不提早完成，擷取內容不受影響。
+            let background_prompt_seen = mode == "background" && !stale_identity && !human_tx_seen
+                && !matches!(timeout_evaluation, CompletionEvaluation::Uncertain { .. })
+                && snapshot.text.rfind('\n').is_some_and(|end| {
+                    evaluator.intermediate_candidate(
+                        &snapshot.text[..=end], human, raw_half_line, prompt_evidence,
+                        snapshot.line_prefix_before_from.as_deref(), tx_boundary_echo_eligible,
+                    ).is_some()
+                });
             // C-1a：期限快照自己認不出候選、但先前的候選還在時，在此結算而不送救援鍵。
             let surviving = completion_surviving_candidate.filter(|_| {
                 !stale_identity
@@ -1660,6 +1670,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 ))
                 || stale_proven_candidate_stdout.is_some()
                 || surviving.is_some()
+                || background_prompt_seen
                 || scan_unfinished
             {
                 let has_stale_proven_candidate = stale_proven_candidate_stdout.is_some();

@@ -1082,7 +1082,7 @@ fn i361_reprobe_busy_rx_error_set() {
         ("READY_NONCE_TIMEOUT", false),
         ("RX_FLOOD", false),
         ("TRANSPORT_STALL", false),
-        ("PROMPT_TIMEOUT", true), // issue 458
+        ("PROMPT_TIMEOUT", false),
         ("CONSOLE_UNLOCK_PROMPT_TIMEOUT", false),
         ("LOGIN_REQUIRED", false),
         ("BOOTLOADER_STUCK", false),
