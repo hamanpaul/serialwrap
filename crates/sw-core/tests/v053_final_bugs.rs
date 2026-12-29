@@ -202,7 +202,10 @@ fn rebind_commit_fails(kind: Rebind) -> (ManagerRig, &'static str) {
         );
     }
     m.mgr.update_devices(&online);
-    m.mgr.bootstrap_attach();
+    if kind != Rebind::Same {
+        // `Same` 只要一次失敗的開埠，由 `update_devices` 觸發；若它先失敗完才呼叫 `bootstrap_attach`，會再開一次並成功。
+        m.mgr.bootstrap_attach();
+    }
     let (target, real) = match kind {
         Rebind::Same => {
             wait_until("開埠失敗停在 DETACHED", || {
