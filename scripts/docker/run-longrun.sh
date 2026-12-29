@@ -8,16 +8,24 @@ source "$SCRIPT_DIR/common.sh"
 HOURS=""
 DRY_RUN=0
 OUT=""
+BUNDLE=""
 while (($#)); do
     case "$1" in
         --hours) (($# >= 2)) || { echo "--hours 需要正整數" >&2; exit 2; }; HOURS="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         --out) (($# >= 2)) || { echo "--out 需要目錄" >&2; exit 2; }; OUT="$2"; shift 2 ;;
-        -h|--help) echo "用法：$0 --hours N [--dry-run] [--out DIR]"; exit 0 ;;
+        --bundle) (($# >= 2)) || { echo "--bundle 需要安裝包目錄" >&2; exit 2; }; BUNDLE="$2"; shift 2 ;;
+        -h|--help) echo "用法：$0 --hours N [--bundle DIR] [--dry-run] [--out DIR]"; exit 0 ;;
         *) echo "不支援的參數：$1" >&2; exit 2 ;;
     esac
 done
 if [[ ! "$HOURS" =~ ^[1-9][0-9]*$ ]]; then echo "--hours 必須為正整數" >&2; exit 2; fi
+BUNDLE_ARGS=()
+if [[ -n "$BUNDLE" ]]; then
+    [[ -x "$BUNDLE/bin/serialwrap" && -x "$BUNDLE/bin/serialwrapd" ]] || { echo "--bundle 不是完整的安裝包：$BUNDLE" >&2; exit 2; }
+    BUNDLE="$(cd "$BUNDLE" && pwd)"
+    BUNDLE_ARGS=(-v "$BUNDLE:/opt/sw-bundle:ro" -e SW_BUNDLE=/opt/sw-bundle)
+fi
 sw_require_p1_oc "$REPO_ROOT"
 
 RUN_ID="$(printenv SW_DOCKER_RUN_ID 2>/dev/null || true)"
@@ -42,6 +50,7 @@ if ((DRY_RUN)); then
     print_command docker compose -f "$COMPOSE_FILE" -p "$PROJECT" run --rm --no-deps -T \
         -v "$VOLUME_ROOT:/tmp/sw-t17" -v "$OUT:/evidence" -v "$OUT:$OUT" -e "SW_HOST_EVIDENCE_DIR=$OUT" \
         -e "SW_DOCKER_RUN_ID=od15-$RUN_ID" -e "SW_HOURS=$HOURS" -e "SW_DUT_IMAGE=$DUT_IMAGE" \
+        "${BUNDLE_ARGS[@]}" \
         serialwrap python3 scripts/docker/run_longrun_container.py
     echo "+ gate=BC-01..05,SC-34,SC-35,DRAIN_STALLED；不足時在 dry-run 前 exit 3"
     echo "+ evidence_layer=L1.5-docker producer=run-longrun.sh topology=docker-2c uart_kind=pty-fake"
@@ -75,4 +84,5 @@ docker compose -f "$COMPOSE_FILE" -p "$PROJECT" run --rm --no-deps -T \
     -v "$VOLUME_ROOT:/tmp/sw-t17" -v "$OUT:/evidence" -v "$OUT:$OUT" -e SW_HOST_EVIDENCE_DIR="$OUT" \
     -e SW_DOCKER_RUN_ID -e SW_HOURS -e SW_DUT_IMAGE \
     -e SW_SERIALWRAP_IMAGE -e SW_SYSTEMD_IMAGE \
+    "${BUNDLE_ARGS[@]}" \
     serialwrap python3 scripts/docker/run_longrun_container.py
