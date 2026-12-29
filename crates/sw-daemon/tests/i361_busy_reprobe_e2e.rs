@@ -336,6 +336,9 @@ fn i361_service_getty_login_prompt_busy_reprobe_reaches_ready() {
 // |---|---|---|---|
 // | A1 | echo、輸出、prompt＋log 同一行，之後 log 不停 | 停在完整行 | 逾時、partial、READY、零額外 TX |
 // | A2 | 同 A1 | 停在 log 的半行 | 同 A1 |
+// | A3 | 同 A1，但 echo 帶 `EXEC:` 前綴而認不出 | 停在完整行 | 同 A1 |
+// | A4 | prompt＋log 同一行，之後完全靜默 | 靜默 cutoff 早於期限 | 同 A1 |
+// | B2 | 命令參數含 prompt 字面，echo 與未換行的詢問同一批到達 | 停在詢問的半行 | 照舊送 Ctrl-C |
 // | B1 | 命令沒有結束（沒有 prompt），一直輸出 | 停在完整行 | 照舊送 Ctrl-C、轉 ATTACHED；之後不自動送任何 TX |
 
 /// READY 之後送一筆 background 命令 `cmd`，假裝置回 `reply`；其餘命令正常回 prompt。
@@ -353,6 +356,14 @@ fn i458_ready_rig() -> (ServiceRig, FakeDevice) {
         dev.on_tx_match(
             "^echo glued$",
             Box::new(|_| format!("echo glued\r\nglued\r\nroot@t:~# {LOG}").into_bytes()),
+        );
+        dev.on_tx_match(
+            "^echo fake$",
+            Box::new(|_| format!("EXEC:echo fake\r\nglued\r\nroot@t:~# {LOG}").into_bytes()),
+        );
+        dev.on_tx_match(
+            "^ask ",
+            Box::new(|_| b"EXEC:ask root@t:~# \r\nContinue [y/N]? ".to_vec()),
         );
         dev.on_tx_match("^upgrade$", Box::new(|_| b"upgrade\r\nwriting 1%\r\n".to_vec()));
         dev.on_tx_match("^echo next$", Box::new(|_| b"echo next\r\nnext\r\nroot@t:~# ".to_vec()));
@@ -392,11 +403,12 @@ fn i458_finish(rig: &ServiceRig, dev: &FakeDevice, cmd_id: &str) -> sw_proto::py
 
 /// 命令已回到 prompt 的逾時：不救援、不降級，session 可以繼續用。
 fn i458_assert_settled_ready(rig: &ServiceRig, dev: &FakeDevice, command: &sw_proto::pyjson::PyDict, tx: usize) {
+    let sent = format!("{}\n", command["command"].as_str().expect("command"));
     assert_eq!(command["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{command:?}");
     assert_eq!(command["partial"], PyValue::Bool(true), "{command:?}");
     assert_eq!(command["recovery_action"], PyValue::from("NONE"), "{command:?}");
     assert!(command["stdout"].as_str().is_some_and(|out| out.contains("glued")), "{command:?}");
-    assert_eq!(dev.tx_since(tx), b"echo glued\n", "shell 已回到 prompt，不得再送救援鍵");
+    assert_eq!(dev.tx_since(tx), sent.as_bytes(), "shell 已回到 prompt，不得再送救援鍵");
     let row = rig.session("COM0").expect("COM0");
     assert_eq!((&row["state"], &row["last_error"]), (&PyValue::from("READY"), &PyValue::Null));
 }
@@ -455,4 +467,49 @@ fn i458_b1_running_program_is_rescued_once_and_never_gets_an_automatic_enter() {
         push_log(&rig, &dev);
     }
     assert_eq!(dev.tx_since(tx), b"upgrade\n\x03", "不得自動送出任何 TX");
+}
+
+#[test]
+fn i458_a3_unrecognised_echo_with_glued_prompt_keeps_session_ready() {
+    let (rig, dev) = i458_ready_rig();
+    let tx = dev.tx_len();
+    let cmd_id = i458_submit(&rig, "echo fake", "background");
+    let command = i458_finish(&rig, &dev, &cmd_id);
+    i458_assert_settled_ready(&rig, &dev, &command, tx);
+}
+
+/// 不再有 RX，只推進時鐘直到命令結束。
+fn i458_finish_in_silence(rig: &ServiceRig, cmd_id: &str) -> sw_proto::pyjson::PyDict {
+    let started = rig.clock.mono_ns();
+    wait_until_within("命令結束", Duration::from_secs(20), || {
+        assert!(rig.clock.mono_ns() < started + 60_000_000_000, "命令未在 60 秒內結束");
+        rig.clock.advance(Duration::from_millis(100));
+        i458_command(rig, cmd_id)["done_at"] != PyValue::Null
+    });
+    i458_command(rig, cmd_id)
+}
+
+#[test]
+fn i458_a4_silence_cutoff_after_glued_prompt_keeps_session_ready() {
+    let (rig, dev) = i458_ready_rig();
+    let tx = dev.tx_len();
+    let submitted = rig.clock.mono_ns();
+    let accepted = rig.call(
+        "command.submit",
+        r#"{"selector":"COM0","cmd":"echo glued","mode":"background","timeout_s":5,"expected_duration_s":50}"#,
+    );
+    let cmd_id = accepted["cmd_id"].as_str().expect("cmd_id").to_string();
+    let command = i458_finish_in_silence(&rig, &cmd_id);
+    assert!(rig.clock.mono_ns() < submitted + 40_000_000_000, "應由靜默 cutoff 結案，早於 50 秒的期限");
+    i458_assert_settled_ready(&rig, &dev, &command, tx);
+}
+
+#[test]
+fn i458_b2_prompt_text_in_the_same_batch_as_a_question_is_still_rescued() {
+    let (rig, dev) = i458_ready_rig();
+    let tx = dev.tx_len();
+    let cmd_id = i458_submit(&rig, "ask root@t:~# ", "background");
+    let command = i458_finish_in_silence(&rig, &cmd_id);
+    assert_eq!(command["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{command:?}");
+    assert!(dev.tx_since(tx).contains(&0x03), "程式仍在等輸入，須照舊送 Ctrl-C：{command:?}");
 }
