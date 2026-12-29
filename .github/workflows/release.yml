@@ -19,6 +19,11 @@ on:
 permissions:
   contents: write
 
+# 同一個 tag 的發布與補傳依序執行：兩者都會改寫同一份 Release 的 SHA256SUMS。
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   project-policy:
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' }}
@@ -432,6 +437,8 @@ jobs:
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
     runs-on: ubuntu-24.04  # 與 tests.yml 的 pytest job 相同；ubuntu-latest 沒有釘死的 3.12.3
     needs: [project-policy, classify-tag, find-rc-assets, publish-pytest, publish-pytest-re2]
+    outputs:
+      sums: ${{ steps.wheel-sums.outputs.sums }}
 
     steps:
       - name: Check out repository
@@ -467,6 +474,18 @@ jobs:
       - name: Build wheel
         run: python3 -m build --wheel
 
+      - name: Recheck same-version RC before creating the draft
+        id: recheck-rc
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          # 建立與公開前都重查同版 RC：此 token 看得到草稿，並直接問遠端的 tag（find-rc-assets 之後才出現的 RC 也算）。
+          gh release list --json tagName,isPrerelease,isDraft --limit 100 > "$RUNNER_TEMP/releases-now.json"
+          git ls-remote --tags origin "refs/tags/${TAG_NAME}-rc.*" | sed 's#.*refs/tags/##' > "$RUNNER_TEMP/rc-tags-now.txt"
+          python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION \
+            --releases-json "$RUNNER_TEMP/releases-now.json" --git-tags-file "$RUNNER_TEMP/rc-tags-now.txt"
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -489,6 +508,11 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: gh release upload "$TAG_NAME" dist/*.whl --clobber
 
+      - name: Record wheel digest for finalize-release
+        id: wheel-sums
+        run: |
+          { echo "sums<<EOF"; (cd dist && sha256sum -- *.whl); echo EOF; } >> "$GITHUB_OUTPUT"
+
   publish-windows-exe:
     # OD-104：PyInstaller exe 只保留無有效 RC 的 legacy fallback；0.4.0 release plan §2 明列 0.4.0 續發，未裁定 0.5.0 是否移除。
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
@@ -496,6 +520,8 @@ jobs:
     # 僅無可驗證 RC、走正式版回退建置流程時保留既有 Stage 1 專用 exe 附件。
     runs-on: windows-latest
     needs: [publish, classify-tag, find-rc-assets]
+    outputs:
+      sums: ${{ steps.exe-sums.outputs.sums }}
 
     steps:
       - name: Check out repository
@@ -535,6 +561,12 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: gh release upload "$env:TAG_NAME" dist/serialwrap.exe dist/serialwrapd.exe --clobber
 
+      - name: Record exe digests for finalize-release
+        id: exe-sums
+        shell: bash
+        run: |
+          { echo "sums<<EOF"; (cd dist && sha256sum serialwrap.exe serialwrapd.exe) | sed -E 's/^([0-9a-f]{64}) [ *]/\1  /'; echo EOF; } >> "$GITHUB_OUTPUT"
+
   publish-linux-bundle:
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
     # Linux x86_64 Rust bundle（RELEASE-TODO-01；docs/rust-refactor/release-0.4.0-plan.md §2）：
@@ -547,6 +579,8 @@ jobs:
     runs-on: ubuntu-24.04
     needs: [publish, classify-tag, find-rc-assets]
     timeout-minutes: 60
+    outputs:
+      sums: ${{ steps.upload.outputs.sums }}
 
     steps:
       - name: Check out repository
@@ -795,6 +829,7 @@ jobs:
           gh release upload "$TAG_NAME" "dist/serialwrap-${VERSION}-linux-x86_64.tar.gz" \
             "dist/serialwrap-${VERSION}-linux-x86_64.tar.xz" \
             "dist/serialwrap-${VERSION}-linux-x86_64-debug.tar.gz" dist/SHA256SUMS --clobber
+          { echo "sums<<EOF"; cat dist/SHA256SUMS; echo EOF; } >> "$GITHUB_OUTPUT"
 
   publish-windows-bundle:
     # Windows x86_64 Rust bundle（OD-78）：hosted windows-latest 以 gnu host toolchain 建置，不需擁有者 runner；
@@ -806,6 +841,8 @@ jobs:
     runs-on: windows-latest
     needs: [publish-linux-bundle, classify-tag, find-rc-assets]
     timeout-minutes: 60
+    outputs:
+      sums: ${{ steps.upload.outputs.sums }}
     env:
       # rust-toolchain.toml 只釘 channel；windows-latest 的 rustup 預設 host 為 MSVC，強制 GNU host（與 rust.yml 相同）。
       RUSTUP_TOOLCHAIN: 1.96.1-x86_64-pc-windows-gnu
@@ -872,6 +909,10 @@ jobs:
           share_name="serialwrap-share-${VERSION}.ps1"
           if ! asset_names="$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')"; then
             echo "::error::無法確認 release $TAG_NAME 現有資產；拒絕 workflow_dispatch"
+            exit 1
+          fi
+          if [ "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)" != false ]; then
+            echo "::error::release $TAG_NAME 仍是草稿（正式流程未完成）；請重跑該流程失敗的 job，不得用補傳改寫草稿"
             exit 1
           fi
           check_names=("$zip_name")
@@ -1019,6 +1060,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LINUX_SUMS: ${{ needs.publish-linux-bundle.outputs.sums }}
         run: |
           zip_name="serialwrap-${VERSION}-windows-x86_64.zip"
           symbols_name="serialwrap-${VERSION}-windows-x86_64-debug.zip"
@@ -1039,7 +1081,13 @@ jobs:
             echo "::error::無法取得 release ${TAG_NAME} 現有資產清單；拒絕上傳 Windows 資產"
             exit 1
           fi
-          gh release download "$TAG_NAME" --pattern SHA256SUMS --dir merge --clobber
+          if [ -n "${LINUX_SUMS:-}" ]; then
+            # tag 流程：以 Linux job 記下的摘要重建，前次上傳中斷而少了 SHA256SUMS 時仍可重跑。
+            printf '%s\n' "$LINUX_SUMS" > merge/SHA256SUMS
+            grep -Fqx SHA256SUMS merge/release-assets.txt || echo SHA256SUMS >> merge/release-assets.txt
+          else
+            gh release download "$TAG_NAME" --pattern SHA256SUMS --dir merge --clobber
+          fi
           if ! python3 scripts/rust/release_assets.py check-backfill-prereqs \
             --version "$VERSION" --sums merge/SHA256SUMS --release-assets-file merge/release-assets.txt; then
             echo "::error::release ${TAG_NAME} 的既有 Linux 資產或 SHA256SUMS 不齊全；請先完成 Linux bundle"
@@ -1071,15 +1119,24 @@ jobs:
               --pattern "${linux_name}" --pattern "${linux_xz}" --pattern "${zip_name}" --pattern SHA256SUMS --dir verify-dl
           fi
           python3 scripts/rust/release_assets.py verify-backfill-assets --version "$VERSION" --dir verify-dl
+          { echo "sums<<EOF"; grep -E "  (${zip_name}|${symbols_name}|${share_name})$" merge/SHA256SUMS; echo EOF; } >> "$GITHUB_OUTPUT"
 
   finalize-release:
     # 無 RC 路徑的最後一關（FR-proto-03）：在此之前 Release 都是草稿。所有建置 job 成功後，下載整組資產驗證，
     # 補上安裝說明與分享命令，重新下載再驗一次，才公開。`if` 不得加狀態函式：任一前置 job 失敗，Release 就停在草稿。
+    # 摘要取自各建置 job 上傳前記下的 outputs，不信任草稿上的 SHA256SUMS；重跑時由此重建，已公開時只核對、不改寫。
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
     runs-on: ubuntu-24.04
     needs: [publish, publish-windows-exe, publish-linux-bundle, publish-windows-bundle, classify-tag, find-rc-assets]
     permissions:
       contents: write
+    env:
+      BUNDLE_SUMS: |
+        ${{ needs.publish-linux-bundle.outputs.sums }}
+        ${{ needs.publish-windows-bundle.outputs.sums }}
+      EXTRA_SUMS: |
+        ${{ needs.publish.outputs.sums }}
+        ${{ needs.publish-windows-exe.outputs.sums }}
 
     steps:
       - name: Check out repository
@@ -1105,17 +1162,22 @@ jobs:
           VERSION: ${{ needs.classify-tag.outputs.version }}
         run: |
           if [ "$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft)" != true ]; then
-            echo "::error::release 已不是草稿，拒絕覆寫：$TAG_NAME"
-            exit 1
+            echo "release 已公開，不改寫，只核對內容：$TAG_NAME"
+            exit 0
           fi
+          # 建立與公開前都重查同版 RC：此 token 看得到草稿，並直接問遠端的 tag（find-rc-assets 之後才出現的 RC 也算）。
+          gh release list --json tagName,isPrerelease,isDraft --limit 100 > "$RUNNER_TEMP/releases-now.json"
+          git ls-remote --tags origin "refs/tags/${TAG_NAME}-rc.*" | sed 's#.*refs/tags/##' > "$RUNNER_TEMP/rc-tags-now.txt"
+          python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION \
+            --releases-json "$RUNNER_TEMP/releases-now.json" --git-tags-file "$RUNNER_TEMP/rc-tags-now.txt"
           tag_commit="$(git rev-parse --verify "refs/tags/${TAG_NAME}^{commit}")"
           bundles=(--pattern "serialwrap-${VERSION}-linux-x86_64*" --pattern "serialwrap-${VERSION}-windows-x86_64*"
-            --pattern "serialwrap-share-${VERSION}.ps1" --pattern SHA256SUMS)
+            --pattern "serialwrap-share-${VERSION}.ps1")
           assets="$RUNNER_TEMP/draft-assets"
           mkdir -p "$assets"
           gh release download "$TAG_NAME" --dir "$assets" "${bundles[@]}"
           cp docs/rust-refactor/stage2-release-install.md "$assets/RELEASE-INSTALL.md"
-          sed -i '/  RELEASE-INSTALL\.md$/d' "$assets/SHA256SUMS"
+          printf '%s\n' "$BUNDLE_SUMS" | sed -e 's/^ *//' -e '/^$/d' > "$assets/SHA256SUMS"
           (cd "$assets" && sha256sum RELEASE-INSTALL.md >> SHA256SUMS)
           python3 scripts/rust/release_assets.py validate-assets \
             --tag "$TAG_NAME" --version-file VERSION --tag-commit "$tag_commit" --assets-dir "$assets"
@@ -1134,13 +1196,19 @@ jobs:
           verify="$RUNNER_TEMP/verify-assets"
           mkdir -p "$verify"
           gh release download "$TAG_NAME" --dir "$verify"
-          # wheel 與 PyInstaller exe 不在 SHA256SUMS 內：逐名核對存在後移開，其餘必須恰為正式版資產集合。
-          extra="$RUNNER_TEMP/extra-assets"
-          mkdir -p "$extra"
-          for name in "serialwrap-${VERSION}-py3-none-any.whl" serialwrap.exe serialwrapd.exe; do
-            test -s "$verify/$name" || { echo "::error::草稿缺少 $name"; exit 1; }
-            mv "$verify/$name" "$extra/"
-          done
+          printf '%s\n' "$BUNDLE_SUMS" | sed -e 's/^ *//' -e '/^$/d' | sort > "$RUNNER_TEMP/expected-sums.txt"
+          if ! grep -v '  RELEASE-INSTALL\.md$' "$verify/SHA256SUMS" | sort | diff "$RUNNER_TEMP/expected-sums.txt" -; then
+            echo "::error::Release 的 SHA256SUMS 與建置 job 記下的摘要不同"
+            exit 1
+          fi
+          # wheel 與 PyInstaller exe 不在 SHA256SUMS 內：以建置 job 的摘要核對後移開，其餘必須恰為正式版資產集合。
+          printf '%s\n' "$EXTRA_SUMS" | sed -e 's/^ *//' -e '/^$/d' > "$RUNNER_TEMP/extra-sums.txt"
+          extra=("serialwrap-${VERSION}-py3-none-any.whl" serialwrap.exe serialwrapd.exe)
+          if ! diff <(printf '%s\n' "${extra[@]}" | sort) <(cut -c67- "$RUNNER_TEMP/extra-sums.txt" | sort); then
+            echo "::error::建置 job 記下的附加檔清單不符"
+            exit 1
+          fi
+          (cd "$verify" && sha256sum -c --strict "$RUNNER_TEMP/extra-sums.txt" && rm -- "${extra[@]}")
           python3 scripts/rust/release_assets.py validate-assets \
             --tag "$TAG_NAME" --version-file VERSION --tag-commit "$tag_commit" --assets-dir "$verify"
 
@@ -1150,7 +1218,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          gh release edit "$TAG_NAME" --draft=false
+          gh release edit "$TAG_NAME" --draft=false --prerelease=false
           state="$(gh release view "$TAG_NAME" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"
           if [ "$state" != "false false" ]; then
             echo "::error::正式 release 狀態不符（isDraft isPrerelease）：$state"

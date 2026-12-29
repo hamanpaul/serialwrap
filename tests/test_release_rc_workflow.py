@@ -1368,7 +1368,9 @@ assets = root / "assets"
 with (root / "calls.txt").open("a") as log:
     log.write(" ".join(args[:2] + [a for a in args if a.startswith("--draft")]) + "\\n")
 verb = args[1]
-if verb == "view":
+if verb == "list":
+    print(json.dumps(state.get("list", [])))
+elif verb == "view":
     if not state["exists"]:
         raise SystemExit(1)
     fields = args[args.index("--json") + 1]
@@ -1383,11 +1385,14 @@ elif verb == "download":
         if any(fnmatch.fnmatch(path.name, p) for p in patterns):
             shutil.copyfile(path, dest / path.name)
 elif verb == "upload":
-    for name in args[3:]:
-        if not name.startswith("--"):
-            shutil.copyfile(name, assets / Path(name).name)
-            if os.environ.get("FAKE_CORRUPT") == Path(name).name:
-                (assets / Path(name).name).write_bytes(b"corrupt")
+    names = [name for name in args[3:] if not name.startswith("--")]
+    if os.environ.get("FAKE_UPLOAD_LOST") in [Path(n).name for n in names]:
+        (assets / os.environ["FAKE_UPLOAD_LOST"]).unlink(missing_ok=True)
+        raise SystemExit(1)
+    for name in names:
+        shutil.copyfile(name, assets / Path(name).name)
+        if os.environ.get("FAKE_CORRUPT") == Path(name).name:
+            (assets / Path(name).name).write_bytes(b"corrupt")
 elif verb == "edit":
     if "--notes-file" in args:
         shutil.copyfile(args[args.index("--notes-file") + 1], root / "notes.md")
@@ -1417,7 +1422,7 @@ def _run_release_steps(tmp_path: Path, job: str, step_ids: list[str], *, repo: P
     return result
 
 
-def _draft_release(tmp_path: Path, *, exists: bool = True, draft: bool = True) -> tuple[Path, Path, Path]:
+def _draft_release(tmp_path: Path, *, exists: bool = True, draft: bool = True) -> tuple[Path, dict[str, str], Path]:
     """建出 Linux／Windows job 上傳後的草稿：兩平台資產、不含安裝說明的 SHA256SUMS、wheel 與 PyInstaller exe。"""
     repo = _stage_repo_for_find_rc(tmp_path, version=VERSION)
     guide = repo / "docs" / "rust-refactor" / "stage2-release-install.md"
@@ -1439,13 +1444,21 @@ def _draft_release(tmp_path: Path, *, exists: bool = True, draft: bool = True) -
     (assets / "SHA256SUMS").write_text(
         "".join(f"{release_assets.sha256_file(assets / name)}  {name}\n" for name in names), encoding="ascii"
     )
-    for name in (f"serialwrap-{VERSION}-py3-none-any.whl", "serialwrap.exe", "serialwrapd.exe"):
-        (assets / name).write_bytes(b"payload")
+    subprocess.run(["git", "remote", "add", "origin", str(repo)], cwd=repo, check=True)
+    extra = (f"serialwrap-{VERSION}-py3-none-any.whl", "serialwrap.exe", "serialwrapd.exe")
+    for name in extra:
+        (assets / name).write_bytes(f"payload:{name}".encode())
     (release / "state.json").write_text(json.dumps({"exists": exists, "draft": draft}), encoding="utf-8")
     runner = tmp_path / "runner-temp"
     runner.mkdir()
     (runner / "release-notes.md").write_text("發布內容\n", encoding="utf-8")
-    return repo, release, runner
+    # 各建置 job 上傳前記下的摘要（job outputs）。
+    env = {
+        "FAKE_RELEASE": str(release), "RUNNER_TEMP": str(runner), "GITHUB_OUTPUT": str(tmp_path / "out"),
+        "BUNDLE_SUMS": (assets / "SHA256SUMS").read_text(encoding="ascii") + "\n",
+        "EXTRA_SUMS": "".join(f"{release_assets.sha256_file(assets / name)}  {name}\n" for name in extra),
+    }
+    return repo, env, release
 
 
 FINALIZE_STEPS = ["complete-draft", "verify-draft", "publish-validated"]
@@ -1453,10 +1466,8 @@ FINALIZE_STEPS = ["complete-draft", "verify-draft", "publish-validated"]
 
 @pytest.mark.process_rpc
 def test_finalize_publishes_only_after_whole_asset_set_validates(tmp_path: Path) -> None:
-    repo, release, runner = _draft_release(tmp_path)
-    result = _run_release_steps(
-        tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env={"FAKE_RELEASE": str(release), "RUNNER_TEMP": str(runner)},
-    )
+    repo, env, release = _draft_release(tmp_path)
+    result = _run_release_steps(tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env=env)
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads((release / "state.json").read_text())["draft"] is False
     assert "  RELEASE-INSTALL.md\n" in (release / "assets" / "SHA256SUMS").read_text(encoding="ascii")
@@ -1467,16 +1478,42 @@ def test_finalize_publishes_only_after_whole_asset_set_validates(tmp_path: Path)
 
 
 @pytest.mark.process_rpc
-@pytest.mark.parametrize("fault", ["missing-windows", "missing-exe", "extra-file", "tampered-bundle", "corrupt-upload", "already-public"])
+def test_finalize_can_rerun_after_lost_upload_and_after_publication(tmp_path: Path) -> None:
+    """上傳中斷（舊 SHA256SUMS 已刪、新檔未到）後可重跑；公開後重跑只核對，不改寫。"""
+    repo, env, release = _draft_release(tmp_path)
+    notes = Path(env["RUNNER_TEMP"]) / "release-notes.md"
+
+    def rerun(**more: str):
+        # 重跑是新的 runner：RUNNER_TEMP 為空，發布內容由前一步重新產生。
+        shutil.rmtree(env["RUNNER_TEMP"])
+        notes.parent.mkdir()
+        notes.write_text("發布內容\n", encoding="utf-8")
+        return _run_release_steps(tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env={**env, **more})
+
+    assert rerun(FAKE_UPLOAD_LOST="SHA256SUMS").returncode != 0
+    assert not (release / "assets" / "SHA256SUMS").exists() and json.loads((release / "state.json").read_text())["draft"] is True
+    result = rerun()
+    assert result.returncode == 0, result.stdout + result.stderr
+    before = (release / "calls.txt").read_text().splitlines()
+    result = rerun()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not any("upload" in call for call in (release / "calls.txt").read_text().splitlines()[len(before):])
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("fault", [
+    "missing-windows", "missing-exe", "tampered-exe", "extra-file", "tampered-bundle", "corrupt-upload", "already-public", "rc-appeared",
+])
 def test_finalize_keeps_release_unpublished_on_any_fault(tmp_path: Path, fault: str) -> None:
-    """任一資產缺少、多出、內容不符，或 Release 已公開：流程失敗，且從不執行公開。"""
-    repo, release, runner = _draft_release(tmp_path, draft=fault != "already-public")
+    """任一資產缺少、多出、內容不符、已公開但不完整，或期間出現同版 RC：流程失敗，且從不執行公開。"""
+    repo, env, release = _draft_release(tmp_path, draft=fault != "already-public")
     assets = release / "assets"
-    env = {"FAKE_RELEASE": str(release), "RUNNER_TEMP": str(runner)}
     if fault == "missing-windows":
         (assets / f"serialwrap-{VERSION}-windows-x86_64.zip").unlink()
     elif fault == "missing-exe":
         (assets / "serialwrapd.exe").unlink()
+    elif fault == "tampered-exe":
+        (assets / "serialwrap.exe").write_bytes(b"x")
     elif fault == "extra-file":
         (assets / "unexpected.bin").write_bytes(b"x")
     elif fault == "tampered-bundle":
@@ -1484,6 +1521,8 @@ def test_finalize_keeps_release_unpublished_on_any_fault(tmp_path: Path, fault: 
             handle.write(b"x")
     elif fault == "corrupt-upload":
         env["FAKE_CORRUPT"] = "RELEASE-INSTALL.md"
+    elif fault == "rc-appeared":
+        subprocess.run(["git", "tag", f"v{VERSION}-rc.1"], cwd=repo, check=True)
     result = _run_release_steps(tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env=env)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "--draft=false" not in (release / "calls.txt").read_text()
@@ -1492,13 +1531,32 @@ def test_finalize_keeps_release_unpublished_on_any_fault(tmp_path: Path, fault: 
 @pytest.mark.process_rpc
 @pytest.mark.parametrize(("exists", "draft", "ok"), [(False, False, True), (True, True, True), (True, False, False)])
 def test_publish_creates_or_reuses_draft_and_refuses_public_release(tmp_path: Path, exists: bool, draft: bool, ok: bool) -> None:
-    repo, release, runner = _draft_release(tmp_path, exists=exists, draft=draft)
-    result = _run_release_steps(
-        tmp_path, "publish", ["Create GitHub Release"], repo=repo, extra_env={"FAKE_RELEASE": str(release), "RUNNER_TEMP": str(runner)},
-    )
+    repo, env, release = _draft_release(tmp_path, exists=exists, draft=draft)
+    result = _run_release_steps(tmp_path, "publish", ["recheck-rc", "Create GitHub Release"], repo=repo, extra_env=env)
     assert (result.returncode == 0) is ok, result.stdout + result.stderr
     if ok:
         assert json.loads((release / "state.json").read_text()) == {"exists": True, "draft": True}
+
+
+@pytest.mark.process_rpc
+def test_publish_refuses_when_only_a_draft_rc_exists(tmp_path: Path) -> None:
+    """草稿 RC 沒有 git tag、唯讀 token 也看不到；publish 建立 Release 前必須自己查到並拒絕。"""
+    repo, env, release = _draft_release(tmp_path, exists=False)
+    (release / "state.json").write_text(json.dumps(
+        {"exists": False, "draft": False, "list": [{"tagName": f"v{VERSION}-rc.1", "isPrerelease": True, "isDraft": True}]}
+    ), encoding="utf-8")
+    result = _run_release_steps(tmp_path, "publish", ["recheck-rc", "Create GitHub Release"], repo=repo, extra_env=env)
+    assert result.returncode != 0 and "已有同版 RC" in result.stdout + result.stderr
+    assert "release create" not in (release / "calls.txt").read_text()
+
+
+@pytest.mark.memory_only
+def test_release_runs_for_one_tag_are_serialized_and_backfill_refuses_draft() -> None:
+    doc = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    assert doc["concurrency"] == {"group": "release-${{ inputs.tag || github.ref_name }}", "cancel-in-progress": False}
+    steps = doc["jobs"]["publish-windows-bundle"]["steps"]
+    guard = next(s["run"] for s in steps if s.get("id") == "refuse-dispatch-overwrite")
+    assert "--json isDraft" in guard and guard.index("isDraft") < guard.index("check_names=")
 
 
 # ---------------------------------------------------------------- G1：建包獨占暫存目錄與不覆寫交付
