@@ -1197,7 +1197,6 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
     let mut completion_silence_expired = false;
     let mut completion_surviving_candidate: Option<SurvivingCandidate> = None;
     let mut timeout_rescue_guard = None;
-    let background_prompt = BackgroundPromptWatch::default();
     #[cfg(feature = "test-fakes")]
     let line_quiet_ns = ctx.rx.line_quiet_override_for_test().unwrap_or(line_quiet_ns);
     // t_c 屬於整筆命令，故等待條件建立在 silence chunk 迴圈之外。
@@ -1293,13 +1292,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                                     // 中間候選不學 evidence（設計 r2f2d6 不變式 15）。
                                     (candidate.stdout, true, decision, None)
                                 })
-                            } else {
-                                background_prompt.observe(
-                                    evaluator, snapshot, human, raw_half_line, tx_boundary_echo_eligible,
-                                    ctx.clock.mono_ns(),
-                                );
-                                None
-                            }
+                            } else { None }
                         }
                     }
                 };
@@ -1462,8 +1455,8 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                         .filter(|_| !human_tx_seen && !stale_identity);
                     // issue 458：靜默 cutoff 與期限採同一分流。
                     let background_prompt_seen = mode == "background" && !stale_identity && !human_tx_seen
-                        && background_prompt.still_there(
-                            evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
+                        && background_prompt_seen_in(
+                            &ctx.rx, evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
                         );
                     if human_tx_seen
                         || matches!(
@@ -1650,8 +1643,8 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 .map(|candidate| candidate.stdout.clone());
             let background_prompt_seen = mode == "background" && !stale_identity && !human_tx_seen
                 && !matches!(timeout_evaluation, CompletionEvaluation::Uncertain { .. })
-                && background_prompt.still_there(
-                    evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
+                && background_prompt_seen_in(
+                    &ctx.rx, evaluator, &snapshot, human, raw_half_line, tx_boundary_echo_eligible,
                 );
             // C-1a：期限快照自己認不出候選、但先前的候選還在時，在此結算而不送救援鍵。
             let surviving = completion_surviving_candidate.filter(|_| {
@@ -1807,80 +1800,42 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
     OpOutcome::CommandResult(result)
 }
 
-/// issue 458：background 命令的中間候選（prompt 後面黏著 log）。執行期間只記錄是否看過，不提早完成；期限或靜默
-/// cutoff 時用來判定 shell 已空閒，不送救援鍵也不降級。
-#[derive(Default)]
-struct BackgroundPromptWatch {
-    /// 曾有一次已發布、停在完整行的快照含有中間候選。
-    seen: std::cell::Cell<bool>,
-    next_check: std::cell::Cell<crate::Mono>,
-}
-
-impl BackgroundPromptWatch {
-    /// 視窗文字超過此長度後改為每 `CHECK_INTERVAL_NS` 才檢查一次，大量輸出時不逐批重掃。
-    const ALWAYS_CHECK_BYTES: usize = 4096;
-    const CHECK_INTERVAL_NS: crate::Mono = 500_000_000;
-
-    fn observe(
-        &self,
-        evaluator: &CompletionEvaluator<'_>,
-        snapshot: &RxSnapshot,
-        human: CompletionHumanContext,
-        raw_half_line: bool,
-        tx_boundary_echo_eligible: bool,
-        now: crate::Mono,
-    ) {
-        if self.seen.get()
-            || !snapshot.text.ends_with('\n')
-            || (snapshot.text.len() > Self::ALWAYS_CHECK_BYTES && now < self.next_check.get())
-        {
-            return;
-        }
-        self.next_check.set(now.saturating_add(Self::CHECK_INTERVAL_NS));
-        self.seen.set(Self::candidate_in(
-            evaluator, &snapshot.text, snapshot, human, raw_half_line, tx_boundary_echo_eligible,
-        ));
+/// issue 458：background 命令在期限或靜默 cutoff 時，快照內是否有命令之後的中間候選（prompt 後面黏著 log）。有就表示
+/// shell 已空閒，不送救援鍵也不降級；執行期間不看，以免提早結束擷取。
+///
+/// 停在半行時看到最後一個完整行為止，而且候選須落在「某次發布剛好停在完整行」的範圍內：和未換行的詢問同一批才到的
+/// prompt 樣式內容不算，照舊救援。
+fn background_prompt_seen_in(
+    rx: &RxShared,
+    evaluator: &CompletionEvaluator<'_>,
+    snapshot: &RxSnapshot,
+    human: CompletionHumanContext,
+    raw_half_line: bool,
+    tx_boundary_echo_eligible: bool,
+) -> bool {
+    let Some(end) = snapshot.text.rfind('\n') else {
+        return false;
+    };
+    let complete_lines = &snapshot.text[..=end];
+    let Some(found) = evaluator.intermediate_candidate(
+        complete_lines,
+        human,
+        raw_half_line,
+        snapshot.prompt_evidence.as_ref().map(|evidence| evidence.literal.as_str()),
+        snapshot.line_prefix_before_from.as_deref(),
+        tx_boundary_echo_eligible,
+    ) else {
+        return false;
+    };
+    if complete_lines.len() == snapshot.text.len() {
+        return true;
     }
-
-    /// 候選仍在快照內。停在半行時只看到最後一個完整行，而且須曾在實際發布點成立：同一批才到的「像 prompt 的行＋
-    /// 還在等輸入的詢問」不算，照舊救援（與 line 命令的 t_c 相同）。
-    fn still_there(
-        &self,
-        evaluator: &CompletionEvaluator<'_>,
-        snapshot: &RxSnapshot,
-        human: CompletionHumanContext,
-        raw_half_line: bool,
-        tx_boundary_echo_eligible: bool,
-    ) -> bool {
-        let Some(end) = snapshot.text.rfind('\n') else {
-            return false;
-        };
-        let complete_lines = &snapshot.text[..=end];
-        (complete_lines.len() == snapshot.text.len() || self.seen.get())
-            && Self::candidate_in(
-                evaluator, complete_lines, snapshot, human, raw_half_line, tx_boundary_echo_eligible,
-            )
-    }
-
-    fn candidate_in(
-        evaluator: &CompletionEvaluator<'_>,
-        text: &str,
-        snapshot: &RxSnapshot,
-        human: CompletionHumanContext,
-        raw_half_line: bool,
-        tx_boundary_echo_eligible: bool,
-    ) -> bool {
-        evaluator
-            .intermediate_candidate(
-                text,
-                human,
-                raw_half_line,
-                snapshot.prompt_evidence.as_ref().map(|evidence| evidence.literal.as_str()),
-                snapshot.line_prefix_before_from.as_deref(),
-                tx_boundary_echo_eligible,
-            )
-            .is_some()
-    }
+    let snapshot_end = snapshot.base.saturating_add(snapshot.text.chars().count() as u64);
+    rx.last_publication_ending_at_line(snapshot_end)
+        .and_then(|offset| usize::try_from(offset.checked_sub(snapshot.base)?).ok())
+        .is_some_and(|chars| {
+            found.candidate.end <= clean_text(&char_prefix(&snapshot.text, chars)).chars().count()
+        })
 }
 
 /// `_handle_reboot_command`（agent 分支）：送出後 quiet 由 actor 於 TX 結算時 arm（#55）；

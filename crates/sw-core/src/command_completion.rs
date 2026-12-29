@@ -3129,6 +3129,16 @@ mod tests {
             Some("first\nroot@prplOS:~# \nmore".into()),
             "後續資料成為完整行時，line 靜置後可保留中間候選及續印"
         );
+        // issue 458 的真實記錄：認不出 echo、沒有已學字面，prompt 與下一行 log 黏在同一行。
+        for evidence in [None, Some("root@prplOS:/# ")] {
+            assert!(
+                evaluator("echo BG", r"(?m)^root@prplOS:.*# ").intermediate_candidate(
+                    "EXEC:echo BG\r\nRESULT:echo BG:OK\r\nroot@prplOS:/# KDBG:tick:814\r\nKDBG:tick:815\r\n",
+                    CompletionHumanContext::new(false, 0, false), false, evidence, Some(""), true,
+                ).is_some_and(|found| found.exact_literal == evidence.is_some()),
+                "evidence={evidence:?}"
+            );
+        }
         let raw = "echo x\r\nfirst\r\nroot@prplOS:~# \r\nmore\r\n";
         let human = CompletionHumanContext::new(false, 0, false);
         let exact = prpl.intermediate_candidate(
