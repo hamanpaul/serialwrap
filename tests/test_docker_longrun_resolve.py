@@ -153,6 +153,7 @@ def test_longrun_dut_leaves_reprobe_silence(tmp_path, monkeypatch):
     assert json.loads(mod._dut_target().read_text(encoding="utf-8"))["noise_interval_ms"] > 3000
 
 
+@pytest.mark.process_rpc
 def test_longrun_rejects_incomplete_bundle(tmp_path):
     script = pathlib.Path(__file__).resolve().parents[1] / "scripts" / "docker" / "run-longrun.sh"
     result = subprocess.run(["bash", str(script), "--hours", "1", "--dry-run", "--bundle", str(tmp_path)],
