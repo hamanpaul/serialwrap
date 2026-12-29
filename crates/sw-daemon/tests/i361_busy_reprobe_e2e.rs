@@ -338,6 +338,7 @@ fn i361_service_getty_login_prompt_busy_reprobe_reaches_ready() {
 // | A2 | 同 A1 | 停在 log 的半行，該行隨後收完 | 同 A1 |
 // | A3 | 同 A1，但 echo 帶 `EXEC:` 前綴而認不出 | 停在完整行 | 同 A1 |
 // | A4 | prompt＋log 同一行，之後完全靜默 | 靜默 cutoff 早於期限 | 同 A1 |
+// | B6 | 沒看過 prompt；期限停在半行，寬限內才收完該行並印出 prompt 樣式的行 | 停在半行 | 照舊送 Ctrl-C |
 // | B5 | 同 A2，但該行過了期限＋200 ms 仍未收完 | 停在半行 | 照舊送 Ctrl-C |
 // | B4 | prompt＋log 同一行，接著未換行的內容，之後靜默 | 停在半行，等不到換行 | 照舊送 Ctrl-C |
 // | B3 | 先有一行舊 prompt＋log，echo、prompt 樣式的行與未換行的詢問同一批到達 | 停在詢問的半行 | 照舊送 Ctrl-C |
@@ -478,6 +479,30 @@ fn i458_b5_line_end_grace_is_bounded() {
     assert_eq!(dev.tx_since(tx), b"echo glued\n", "寬限內不得先救援");
     i458_advance_to(&rig, deadline + 300_000_000);
     wait_until_within("寬限到期後照舊送 Ctrl-C", Duration::from_secs(10), || dev.tx_since(tx).contains(&0x03));
+}
+
+#[test]
+fn i458_b6_prompt_text_first_seen_after_the_deadline_is_still_rescued() {
+    let (rig, dev) = i458_ready_rig();
+    let tx = dev.tx_len();
+    let cmd_id = i458_submit(&rig, "bulk", "background");
+    wait_until_within("命令已送出", Duration::from_secs(10), || dev.tx_since(tx) == b"bulk\n");
+    let deadline = rig.clock.mono_ns() + 5_000_000_000;
+    i458_push(&rig, &dev, b"bulk\r\nwriting 1%");
+    i458_push(&rig, &dev, b" 2%");
+    // 每 1 秒有輸出，讓命令走到絕對期限而不是靜默 cutoff。
+    while rig.clock.mono_ns() < deadline - 500_000_000 {
+        rig.clock.advance(Duration::from_millis(900));
+        i458_push(&rig, &dev, b".");
+    }
+    i458_advance_to(&rig, deadline);
+    dev.push_rx(b" done\r\nroot@t:~# transcript\r\n");
+    wait_until_within("照舊送 Ctrl-C", Duration::from_secs(10), || {
+        rig.clock.advance(Duration::from_millis(10));
+        dev.tx_since(tx).contains(&0x03)
+    });
+    let command = i458_finish_in_silence(&rig, &cmd_id);
+    assert_eq!(command["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{command:?}");
 }
 
 #[test]
