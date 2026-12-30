@@ -907,21 +907,8 @@ def load_manifest(
     return manifest
 
 
-def _validate_linux_hardware(
-    *,
-    layer: str,
-    endpoint: Any,
-    sides: Sequence[AbSide],
-    dut: DutSpec,
-    release: ReleaseSpec,
-    profile_files: Sequence[FrozenFile | FrozenTree],
-    tools: Sequence[FrozenFile | FrozenTree],
-) -> None:
-    """Linux L2／L3 的跨欄位規則（T6-2 L2／L3 接線設計 §2.5 IN-1～IN-5）；Windows 規則不變。
-
-    路徑一律以 POSIX 字串判斷，不受執行載入的主機影響。
-    """
-    # IN-1：endpoint 是本側 daemon 的 Unix socket。
+def validate_linux_endpoint(endpoint: Any) -> None:
+    """IN-1：endpoint 必須是本側 daemon 的 Unix socket，不得落在正式 daemon 使用的目錄；不合就拋 ``HarnessError``。"""
     if not isinstance(endpoint, str) or not endpoint.startswith("/") or "://" in endpoint:
         raise _invalid("Linux L2/L3 endpoint must be an absolute socket path")
     if _has_ascii_control(endpoint):
@@ -938,6 +925,23 @@ def _validate_linux_hardware(
         raise _invalid("Linux L2/L3 endpoint must be a normalized path")
     if _OFFICIAL_SOCKET_DIR_NAME in endpoint.split("/")[:-1]:
         raise _invalid("Linux L2/L3 endpoint must not use an official serialwrap directory")
+
+
+def _validate_linux_hardware(
+    *,
+    layer: str,
+    endpoint: Any,
+    sides: Sequence[AbSide],
+    dut: DutSpec,
+    release: ReleaseSpec,
+    profile_files: Sequence[FrozenFile | FrozenTree],
+    tools: Sequence[FrozenFile | FrozenTree],
+) -> None:
+    """Linux L2／L3 的跨欄位規則（T6-2 L2／L3 接線設計 §2.5 IN-1～IN-5）；Windows 規則不變。
+
+    路徑一律以 POSIX 字串判斷，不受執行載入的主機影響。
+    """
+    validate_linux_endpoint(endpoint)
 
     # IN-2：argv 寫死，不接受 setup、service、--force-spawn 或任何額外參數。
     for side in sides:
