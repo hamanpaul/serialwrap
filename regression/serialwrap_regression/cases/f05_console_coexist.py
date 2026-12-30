@@ -381,7 +381,8 @@ def f5_second_console_linebuffer(ctx):
 # ---- Stage 0 BC-02：reboot 後不回放舊按鍵（pending_issue，見 docs/regression-plugin.md）----
 _STALE_MARK = "STALE"
 # 有些板子的 reboot 立刻返回並印提示符，數秒後才真的重開。命令若在那之前結束，按鍵會正常回放給還活著的舊 shell，
-# 驗不到「重開時丟棄」；所以命令要撐過重開。板子重開後這個 sleep 就不存在了，不會多等。
+# 驗不到「重開時丟棄」；所以命令要撐過重開。關機時會先對所有程序送 SIGTERM，互動 shell 不理會、sleep 卻會結束，
+# 因此放在忽略信號的子 shell 裡。板子重開後它就不存在了，不會多等。
 _REBOOT_HOLD_S = 120
 # 逾時要長過整段開機：太短時逾時救援也會清掉暫存按鍵，重開處理壞掉就看不出來。
 _REBOOT_CMD_TIMEOUT_S = 200
@@ -463,7 +464,8 @@ def _wal_stale_tx(cursor: Any) -> tuple[int, bool]:
 
 
 def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[str, Any] | CaseResult:
-    """單臂：agent 命令在途時 human 鍵入 ``echo STALE``；reboot 臂的在途命令為 ``sleep 5; sync; (reboot); sleep 120``。
+    """單臂：agent 命令在途時 human 鍵入 ``echo STALE``；reboot 臂的在途命令為
+    ``sleep 5; sync; (reboot); (trap '' TERM HUP INT; sleep 120)``。
 
     回傳證據 dict（成功）或 CaseResult（前置條件不滿足）。證據含含 scrollback 的畫面、WAL 中 STALE TX 筆數、
     在途確認、擷取是否截斷、reboot 是否被 boot ID 證明。
@@ -490,7 +492,9 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
         if cursor is None:
             return CaseResult("SKIP", reason="無法取得 daemon wal_path 游標，WAL 證據不可用",
                               category="environment", reason_code="wal_unavailable")
-        cmd = f"sleep 5; sync; ({reboot_proof.reboot_cmd(ctx.cfg)}); sleep {_REBOOT_HOLD_S}" if reboot else "sleep 5"
+        cmd = "sleep 5"
+        if reboot:
+            cmd += f"; sync; ({reboot_proof.reboot_cmd(ctx.cfg)}); (trap '' TERM HUP INT; sleep {_REBOOT_HOLD_S})"
         sub = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", cmd,
                          "--cmd-timeout", str(_REBOOT_CMD_TIMEOUT_S if reboot else 8))
         ctx.note(f"stale-{tag}-submit.json", str(sub))
@@ -549,7 +553,7 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
     destructive=True,
     hints=(
         "對照組先跑：`sleep 5` 在途期間鍵入 echo STALE，命令結束 resume 時應回放（scrollback 與 WAL TX 見 STALE）。",
-        "測試臂：`sleep 5; sync; (reboot); sleep 120` 在途期間鍵入 echo STALE；以 boot ID 證明 reboot 後 boot quiet 清空，deferred 須丟棄。",
+        "測試臂：`sleep 5; sync; (reboot); (trap '' TERM HUP INT; sleep 120)` 在途期間鍵入 echo STALE；以 boot ID 證明 reboot 後 boot quiet 清空，deferred 須丟棄。",
         "擷取以 scrollback 為準（`tmux capture-pane -S -`）；history 已滿或 WAL 掃描有問題一律 SKIP，不判 PASS。",
         "reboot 為板端動作，case 以 destructive=True 執行（同 F9 reboot 類）；結束前由 boot quiet 清空與 READY 確認。",
         "issues 欄待擁有者為 Stage 0 開立 issue 號後補上（不得填假號）。",
