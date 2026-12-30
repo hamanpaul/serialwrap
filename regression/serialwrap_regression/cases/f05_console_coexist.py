@@ -539,6 +539,11 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
             end = _await_terminal(ctx, cmd_id, timeout_s=_REBOOT_CMD_TIMEOUT_S + 10.0)
             ctx.note(f"stale-{tag}-command-end.json", str(end))
             command_ended = end.get("status") in ("done", "error", "timeout")
+            # 暫存按鍵也可能在命令結束時才送出；第一份證據保留，這裡從同一游標重掃到現在。
+            time.sleep(2)
+            late_hits, late_problems = _wal_stale_tx(cursor)
+            ctx.note(f"stale-{tag}-wal-after-command.json", str({"stale_tx": late_hits, "problems": late_problems}))
+            wal_hits, wal_problems = max(wal_hits, late_hits), wal_problems or late_problems
         return {
             "pane": pane,
             "capture_truncated": truncated,

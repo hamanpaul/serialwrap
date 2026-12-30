@@ -296,6 +296,33 @@ def test_f5_reboot_command_outlives_the_restart(monkeypatch, reboot_cmd):
     assert control == ("sleep 5", 8.0)
 
 
+@pytest.mark.parametrize("status", ["error", "running"])
+def test_f5_reboot_arm_rescans_wal_after_the_command_ends(monkeypatch, status):
+    """命令結束時才送出的舊按鍵也要算；命令一直沒結束時標記為未取得終態。"""
+    from serialwrap_regression.cases import f05_console_coexist as f5
+
+    now, scans = [0.0], iter([(0, False), (1, False)])
+
+    def run(*args, **_kw):
+        return {"cmd_id": "c1"} if args[1] == "submit" else {"command": {"status": status if now[0] > 20 else "running"}}
+
+    ctx = SimpleNamespace(cfg={}, sw=SimpleNamespace(run=run), note=lambda *a: None, tmux=SimpleNamespace(
+        name=lambda n: n, new=lambda *a: None, kill=lambda *a: None, send=lambda *a, **k: None,
+        capture_history=lambda _s: ("", False)))
+    monkeypatch.setattr(f5, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)))
+    monkeypatch.setattr(f5, "minicom_command", lambda *a: "minicom")
+    monkeypatch.setattr(f5, "_console_list", lambda *a: [])
+    monkeypatch.setattr(f5, "_has_owner", lambda *a: True)
+    monkeypatch.setattr(f5, "_open_wal_cursor", lambda *a: object())
+    monkeypatch.setattr(f5, "_wait_quiet_cleared", lambda *a, **k: (True, {}))
+    monkeypatch.setattr(f5, "_wal_stale_tx", lambda _c: next(scans))
+    monkeypatch.setattr(f5.reboot_proof.RebootProof, "take",
+                        staticmethod(lambda *a: SimpleNamespace(check=lambda: True)))
+    arm = f5._stale_arm(ctx, "COM0", reboot=True, boot_wait_s=60.0)
+    assert (arm["wal_stale_tx"], arm["command_ended"]) == (1, status == "error")
+
+
 def test_runbooks_have_frozen_header_fields():
     """三份 realhw/procedures/*.md 與三支腳本 docstring 皆含 entry、revision、expected、owner、evidence_dir、rollback。"""
     required_fields = ("entry", "revision", "expected", "owner", "evidence_dir", "rollback")

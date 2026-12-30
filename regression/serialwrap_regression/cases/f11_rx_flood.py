@@ -48,7 +48,11 @@ _FLOOD_CMD = (
 # 分類與回應裡的指標不是同一瞬間取樣；探測前後都超出閾值一成以上才拿來認定誤分類。
 _CLEARLY_FLOODED = _FLOOD_THRESHOLD * 1.1
 _TERMINAL = ("done", "error", "timeout", "canceled")
-_MISLEADING_ATTACH = ("PROMPT_UNAVAILABLE",)
+
+
+def _misleading_attach(code: str) -> bool:
+    """洪水該歸 RX_FLOOD 的分類；單獨的 PROMPT_TIMEOUT 是洪水命令自己留下的，不算。"""
+    return code == "PROMPT_UNAVAILABLE" or code.endswith("_PROMPT_TIMEOUT")
 
 
 def _rx_metric(session: dict) -> object:
@@ -146,6 +150,8 @@ def f11_flood_probe_classified(ctx):
         # 提交也在保護範圍內：回應遺失時命令可能已經送出。
         flood = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", _FLOOD_CMD, "--cmd-timeout", "8", timeout=30.0)
         ctx.note("flood-submit.json", str(flood))
+        if not flood.get("ok") and not flood.get("error_code"):
+            raise RuntimeError(f"submit 回應不完整，無法確認洪水是否已送出：{str(flood)[:200]}")
         if not flood.get("ok"):
             return CaseResult("FAIL", reason=f"洪水命令未被受理：{flood.get('error_code')!r}",
                               category="environment", reason_code="submit_precondition_failed")
@@ -220,7 +226,7 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
     if ended:
         return CaseResult("SKIP", reason=f"attach 返回時洪水已超過 {_FLOOD_S} 秒，本輪不可判定",
                           category="environment", reason_code="flood_ended_early")
-    misleading = any(code in _MISLEADING_ATTACH for code in codes)
+    misleading = any(_misleading_attach(code) for code in codes)
     if misleading and _clearly_flooded(before, metric):
         return CaseResult(
             "FAIL", reason=f"洪水中（rx_bytes_last_10s={metric!r}）attach 仍回 {codes!r}（#153 回歸）",

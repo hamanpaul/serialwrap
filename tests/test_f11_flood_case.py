@@ -32,7 +32,7 @@ class _Cli:
         action = argv[1]
         if action == "submit":
             self.flowing = self.submit_ok
-            return {"ok": self.submit_ok, "cmd_id": "c1"}
+            return {"ok": True, "cmd_id": "c1"} if self.submit_ok else {"ok": False, "error_code": "SESSION_BUSY"}
         if action == "status":
             return {"ok": True, "command": {"status": self.status}}
         if action == "attach":
@@ -100,9 +100,11 @@ def _barely_live(cli):
     (_Cli(_FLOOD_TEST, _attach(), healed=False), "FAIL", "not_ready_after_drain"),
     (_Cli(_FLOOD_TEST, _attach(), stdout=""), "FAIL", "console_unusable_after_drain"),
     (_Cli(_FLOOD_TEST, _attach(), submit_ok=False), "FAIL", "submit_precondition_failed"),
+    (_Cli(_FLOOD_TEST, _attach("LOGIN_PROMPT_TIMEOUT")), "FAIL", "flood_misclassified"),
+    (_Cli(_FLOOD_TEST, _attach("PROMPT_TIMEOUT")), "PASS", ""),
 ], ids=["self_test_flood", "attach_flood", "only_busy", "probe_survived", "self_test_misleading",
         "barely_over_threshold", "command_running", "status_unknown", "only_echo",
-        "attach_misleading", "attach_ambiguous", "attach_after_flood", "metric_zero", "attach_no_response", "never_drains", "needs_recover", "no_roundtrip", "submit_refused"])
+        "attach_misleading", "attach_ambiguous", "attach_after_flood", "metric_zero", "attach_no_response", "never_drains", "needs_recover", "no_roundtrip", "submit_refused", "attach_login_timeout", "attach_leftover_timeout"])
 def test_verdict(monkeypatch, cli, verdict, code):
     result = _run(monkeypatch, cli)
     assert (result.verdict, result.reason_code or "") == (verdict, code)
@@ -127,5 +129,14 @@ def test_lost_reply_still_waits_for_drain(monkeypatch, failing, session_fails):
         return original(*argv, **kwargs)
     cli.run = run
     with pytest.raises(TimeoutError, match=failing):
+        _run(monkeypatch, cli)
+    assert cli.now[0] >= 100
+
+
+def test_truncated_submit_reply_still_waits_for_drain(monkeypatch):
+    cli = _Cli(_FLOOD_TEST, _attach())
+    original = cli.run
+    cli.run = lambda *argv, **kw: original(*argv, **kw) and {"_rc": 1} if argv[1] == "submit" else original(*argv, **kw)
+    with pytest.raises(RuntimeError, match="submit"):
         _run(monkeypatch, cli)
     assert cli.now[0] >= 100
