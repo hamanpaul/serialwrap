@@ -262,6 +262,40 @@ def test_f5_stale_replay_oracle():
         assert res_insuf.reason_code in ("insufficient_evidence", "control_keystroke_missing")
 
 
+@pytest.mark.parametrize("reboot_cmd", ["", "reboot &", "sync; reboot -f;"], ids=["default", "background", "trailing_semicolon"])
+def test_f5_reboot_command_outlives_the_restart(monkeypatch, reboot_cmd):
+    """重開臂的命令要撐過「reboot 立刻返回、數秒後才重開」，逾時也要比它長；對照組不變。"""
+    from serialwrap_regression.cases import f05_console_coexist as f5
+
+    sent = []
+
+    class _Stop(Exception):
+        pass
+
+    def run(*args, **_kw):
+        if args[:2] == ("cmd", "submit"):
+            sent.append((args[args.index("--cmd") + 1], float(args[args.index("--cmd-timeout") + 1])))
+            raise _Stop
+        return {}
+
+    ctx = SimpleNamespace(cfg={"reboot_cmd": reboot_cmd}, sw=SimpleNamespace(run=run), note=lambda *a: None,
+                          tmux=SimpleNamespace(name=lambda n: n, new=lambda *a: None, kill=lambda *a: None))
+    monkeypatch.setattr(f5.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(f5, "minicom_command", lambda *a: "minicom")
+    monkeypatch.setattr(f5, "_console_list", lambda *a: [])
+    monkeypatch.setattr(f5, "_has_owner", lambda *a: True)
+    monkeypatch.setattr(f5, "_open_wal_cursor", lambda *a: object())
+    monkeypatch.setattr(f5.reboot_proof.RebootProof, "take", staticmethod(lambda *a: object()))
+    for reboot in (True, False):
+        with pytest.raises(_Stop):
+            f5._stale_arm(ctx, "COM0", reboot=reboot, boot_wait_s=1.0)
+    (rb_cmd, rb_timeout), control = sent
+    head, hold = rb_cmd.removesuffix(")").rsplit("; (trap '' TERM HUP; sleep ", 1)
+    assert head == f"sleep 5; sync; ({reboot_cmd or 'reboot'})" and int(hold) >= 60
+    assert rb_timeout > 5 + int(hold)
+    assert control == ("sleep 5", 8.0)
+
+
 def test_runbooks_have_frozen_header_fields():
     """三份 realhw/procedures/*.md 與三支腳本 docstring 皆含 entry、revision、expected、owner、evidence_dir、rollback。"""
     required_fields = ("entry", "revision", "expected", "owner", "evidence_dir", "rollback")
