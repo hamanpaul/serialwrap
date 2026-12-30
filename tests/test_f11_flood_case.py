@@ -161,4 +161,4 @@ def test_unfinished_command_is_canceled(monkeypatch):
 
 def test_self_test_error_code_is_not_a_classification(monkeypatch):
     result = _run(monkeypatch, _Cli({"error_code": "RX_FLOOD", "classification": None}, _attach()))
-    assert (result.verdict, result.reason_code) == ("SKIP", "flood_classification_not_observed")
+    assert (result.verdict, result.reason_code) == ("FAIL", "selftest_response_incomplete")

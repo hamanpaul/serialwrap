@@ -539,12 +539,15 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
             end = _await_terminal(ctx, cmd_id, timeout_s=_REBOOT_CMD_TIMEOUT_S + 10.0)
             ctx.note(f"stale-{tag}-command-end.json", str(end))
             command_ended = end.get("status") in ("done", "error", "timeout")
+            if not command_ended:
+                ctx.note(f"stale-{tag}-cancel.json", str(ctx.sw.run("cmd", "cancel", "--cmd-id", str(cmd_id))))
             # 暫存按鍵也可能在命令結束時才送出；第一份證據保留，這裡從同一游標重掃到現在。
             time.sleep(2)
             late_hits, late_problems = _wal_stale_tx(cursor)
             ctx.note(f"stale-{tag}-wal-after-command.json", str({"stale_tx": late_hits, "problems": late_problems}))
             wal_hits, wal_problems = max(wal_hits, late_hits), wal_problems or late_problems
-            if not cleared:
+            # 已經看到回放就交給 oracle 判 FAIL，不用 SKIP 蓋掉。
+            if not cleared and not wal_hits and _STALE_MARK not in strip_ansi(pane):
                 return CaseResult("SKIP", reason="reboot 後 boot quiet 未在 boot_wait_s 內清空，無法判定回放",
                                   category="environment", reason_code="boot_not_ready")
         return {

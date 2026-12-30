@@ -205,7 +205,10 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
         st = ctx.sw.run("session", "self-test", "--selector", com, timeout=60.0)
         ctx.note(f"selftest-during-flood-{attempt}.json", str(st))
         cls = st.get("classification")
-        seen.append(str(cls or f"error:{st.get('error_code')}"))
+        if not cls:
+            return CaseResult("FAIL", reason=f"洪水中 self-test 沒有回傳 classification（{str(st)[:200]}）",
+                              category="test", reason_code="selftest_response_incomplete")
+        seen.append(str(cls))
         # 用同一次回應的指標；另外查詢的數值晚了一點，可能剛好越過閾值。
         metric = _rx_metric(st) if "rx_bytes_last_10s" in st else _rx_metric(st.get("session") or {})
         over = _clearly_flooded(before, metric)

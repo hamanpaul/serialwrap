@@ -297,15 +297,18 @@ def test_f5_reboot_command_outlives_the_restart(monkeypatch, reboot_cmd):
 
 
 @pytest.mark.parametrize(("status", "cleared"), [("error", True), ("running", True), ("error", False)])
-def test_f5_reboot_arm_rescans_wal_after_the_command_ends(monkeypatch, status, cleared):
+@pytest.mark.parametrize("late", [0, 1])
+def test_f5_reboot_arm_rescans_wal_after_the_command_ends(monkeypatch, status, cleared, late):
     """命令結束時才送出的舊按鍵也要算；命令一直沒結束時標記為未取得終態。"""
     from serialwrap_regression.cases import f05_console_coexist as f5
 
     from serialwrap_regression.cases import f09_boot_uboot
 
-    now, scans, notes = [0.0], iter([(0, False), (1, False)]), []
+    canceled: list[int] = []
+    now, scans, notes = [0.0], iter([(0, False), (late, False)]), []
 
     def run(*args, **_kw):
+        canceled.extend([1] if args[1] == "cancel" else [])
         return {"cmd_id": "c1"} if args[1] == "submit" else {"command": {"status": status if now[0] > 20 else "running"}}
 
     ctx = SimpleNamespace(cfg={}, sw=SimpleNamespace(run=run), note=lambda name, _t: notes.append(name),
@@ -323,13 +326,14 @@ def test_f5_reboot_arm_rescans_wal_after_the_command_ends(monkeypatch, status, c
     monkeypatch.setattr(f5.reboot_proof.RebootProof, "take",
                         staticmethod(lambda *a: SimpleNamespace(check=lambda: True)))
     arm = f5._stale_arm(ctx, "COM0", reboot=True, boot_wait_s=60.0)
-    assert [n.removeprefix("stale-") for n in notes if "submit" not in n][-4:] == [
+    assert [n.removeprefix("stale-") for n in notes if "submit" not in n and "cancel" not in n][-4:] == [
         n.format(tag=notes[-1].split("-")[1]) for n in
         ("{tag}-pane.txt", "{tag}-wal.json", "{tag}-command-end.json", "{tag}-wal-after-command.json")]
-    if not cleared:
+    assert bool(canceled) is (status == "running")
+    if not cleared and not late:
         assert arm.reason_code == "boot_not_ready"
         return
-    assert (arm["wal_stale_tx"], arm["command_ended"]) == (1, status == "error")
+    assert (arm["wal_stale_tx"], arm["command_ended"]) == (late, status == "error")
 
 
 def test_runbooks_have_frozen_header_fields():
