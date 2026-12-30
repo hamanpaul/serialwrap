@@ -2122,13 +2122,13 @@ def test_dut_clean_shares_one_budget(tmp_path, instances, device_links, case):
 
 @pytest.mark.posix_only
 @pytest.mark.process_rpc
-@pytest.mark.parametrize("boot_s", [250, 403, 1000])
+@pytest.mark.parametrize("boot_s", [250, 397, 1000])
 def test_slow_board_through_verify_clean(tmp_path, instances, device_links, boot_s):
     """F-4（DT-2、DT-3）：從 ``verify_clean`` 一路走到真正的 ``bench-dut reset``；250 秒才開好機也通過，不會提早被停。
 
-    指紋也執行真正的工具；403 秒那列只剩約 10 秒，工具的每個子程序仍須在外層逾時之前結束。
+    指紋也執行真正的工具；397 秒那列只剩約 10 秒，工具的每個子程序仍須在外層逾時之前結束。
     """
-    from fakes_bench_dut import Boards
+    from fakes_bench_dut import IDS, Boards
     from tools.stage3 import bench_dut
 
     m = _linux_hw(tmp_path / "repo")
@@ -2149,7 +2149,7 @@ def test_slow_board_through_verify_clean(tmp_path, instances, device_links, boot
             return rig(command, timeout=timeout, **options)
 
         outer = timeout
-        rc = bench_dut.main(action, cli=rig.cli, endpoint=m.endpoint, boards=["COM0", "COM1"], run=inner,
+        rc = bench_dut.main(action, cli=rig.cli, endpoint=m.endpoint, boards=[f"{com}={IDS[com]}" for com in ("COM0", "COM1")], run=inner,
                             clock=bench.clock.now, sleep=bench.clock.sleep, env=env)
         elapsed = bench.clock.now() - started
         assert elapsed <= timeout
@@ -2161,7 +2161,7 @@ def test_slow_board_through_verify_clean(tmp_path, instances, device_links, boot
     fingerprints: list[float] = []
     result = _dut().verify_clean(m, inst, m.sides[0], run=run, clock=bench.clock.now, sleep=bench.clock.sleep)
     assert result == (["dut reset failed rc=1"] if boot_s == 1000 else [])
-    assert [timeout < 12 for timeout in fingerprints] == {250: [False], 403: [True], 1000: []}[boot_s]
+    assert [timeout < 12 for timeout in fingerprints] == {250: [False], 397: [True], 1000: []}[boot_s]
     assert (bench.elapsed() >= 250) and bench.elapsed() <= 420
     assert [com for com, _ in rig.reboots] == ["COM0", "COM1"]
 

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 import pytest
 
-from fakes_bench_dut import Boards
+from fakes_bench_dut import IDS, Boards
 from tools.stage3 import __main__ as cli
 from tools.stage3 import bench_dut
 
@@ -15,7 +16,7 @@ pytestmark = [pytest.mark.posix_only, pytest.mark.process_rpc]
 
 
 def _main(rig: Boards, action: str = "reset", *, budget: str = "400", **extra: str) -> int:
-    return bench_dut.main(action, cli=rig.cli, endpoint=rig.endpoint, boards=list(rig.behavior), run=rig,
+    return bench_dut.main(action, cli=rig.cli, endpoint=rig.endpoint, boards=[f"{com}={IDS[com]}" for com in rig.behavior], run=rig,
                           clock=rig.clock.now, sleep=rig.clock.sleep, env={"SW_STAGE3_DUT_BUDGET_S": budget} | extra)
 
 
@@ -29,8 +30,9 @@ def test_reset_reboots_each_board_once_and_proves_it(tmp_path, kind, capsys):
 
 
 @pytest.mark.parametrize(("kind", "reboots", "reason"), [
-    ("not_ready", [], "COM1: no baseline before reboot"),
-    ("mute", [], "COM1: no baseline before reboot"),
+    ("not_ready", [], "COM1: board identity unknown"),
+    ("mute", [], "COM1: board identity unknown"),
+    ("no_baseline", [], "COM1: no baseline before reboot"),
     ("reject", ["COM0"], "COM1: reboot submission failed (SESSION_NOT_READY); it may still have been delivered"),
     ("lost_reply", ["COM0", "COM1"], "COM1: reboot submission failed (no reply); it may still have been delivered"),
     ("same", ["COM0", "COM1"], "COM1: boot_id does not prove a reboot"),
@@ -110,14 +112,99 @@ def test_alias_that_looks_like_another_com_does_not_redirect(tmp_path, action, c
         assert "COM0.release" in document and "COM1.release" not in document
 
 
+@pytest.mark.parametrize("com", ["COM0", "COM1"])
+@pytest.mark.parametrize(("kind", "reason"), [("wrong_board", "NOT the expected board"),
+                                              ("swapped", "NOT the expected board"),
+                                              ("no_boardid", "NOT the expected board")])
+def test_unconfirmed_board_reboots_nothing(tmp_path, com, kind, reason, capsys):
+    """線的序號沒變、接的板子不同（或中途被換掉、讀不到板號）：兩塊板都不重開。"""
+    rig = Boards(tmp_path, {"COM0": "ok", "COM1": "ok"} | {com: kind}, ENDPOINT)
+    assert _main(rig) == 1
+    assert rig.reboots == [] and rig.submitted == []
+    captured = capsys.readouterr()
+    assert f"{com}: " in captured.err and reason in captured.err and captured.out == ""
+
+
+@pytest.mark.parametrize("com", ["COM0", "COM1"])
+def test_board_swapped_after_the_last_check_does_not_reboot(tmp_path, com, capsys):
+    """最後一次核對之後才換線：命令已送出，但板子自己比對不符，不執行重開。"""
+    other = {"COM0": "COM1", "COM1": "COM0"}[com]
+    rig = Boards(tmp_path, {"COM0": "ok", "COM1": "ok"} | {com: "swapped_late"}, ENDPOINT)
+    assert _main(rig) == 1
+    assert rig.submitted == ["COM0", "COM1"]
+    assert [name for name, _ in rig.reboots] == [other]
+    assert f"{com}: NOT the expected board after reboot" in capsys.readouterr().err
+
+
+def _hits(shell: str, folder, lines: list[str]) -> list[str]:
+    """在 ``folder`` 逐行執行（板號檔叫 ``b``），回傳真的執行了重開替身的那幾行。"""
+    script = "reboot() { echo HIT; }\n" + "".join(f"echo \"L{n}:$( (eval '{line}') 2>/dev/null </dev/null)\"\n"
+                                                 for n, line in enumerate(lines))
+    done = subprocess.run([shell, "-s"], input=script, cwd=folder, capture_output=True, text=True, timeout=90, check=False)
+    assert f"L{len(lines) - 1}:" in done.stdout                                      # 每一行都跑到了
+    hits, current = [], ""
+    for row in done.stdout.splitlines():
+        if row.startswith("L"):
+            current = row.partition(":")[0][1:]
+        if row.endswith("HIT"):
+            hits.append(lines[int(current)])
+    return hits
+
+
+@pytest.mark.parametrize("found", ["BOARD-A_v21", "BOARD-A_v1", "BOARD-A_v122", None])
+@pytest.mark.parametrize("shell", ["sh", "bash"])
+def test_no_fragments_of_the_reboot_command_reboot_a_wrong_board(tmp_path, shell, found):
+    """傳送途中換線：別的板子收到任何一段前段接任何一段尾段（含只有尾段、整行）都不重開；正確的板子收到整行才重開。"""
+    command = bench_dut._on_board("BOARD-A_v12", "reboot").replace("/proc/nvram/boardid", "b")
+    cuts = range(len(command) + 1)
+    lines = sorted({command[:head] + command[tail:] for head in cuts for tail in cuts} - {""})
+    if found:
+        (tmp_path / "b").write_text(found, encoding="utf-8")
+    assert _hits(shell, tmp_path, lines) == []
+    (tmp_path / "b").write_text("BOARD-A_v12", encoding="utf-8")
+    assert _hits(shell, tmp_path, [command]) == [command]
+
+
+def test_no_fragments_of_the_probe_read_a_wrong_board(tmp_path):
+    """別的板子只收到取樣命令的片段時不回報 boot ID；否則會被當成已重開。"""
+    command = bench_dut._on_board("BOARD-A_v12", "echo HIT;echo HIT").replace("/proc/nvram/boardid", "b")
+    (tmp_path / "b").write_text("BOARD-A_v1", encoding="utf-8")
+    cuts = range(len(command) + 1)
+    assert _hits("sh", tmp_path, sorted({command[:head] + command[tail:] for head in cuts for tail in cuts} - {""})) == []
+
+
+def test_unreadable_board_id_never_matches():
+    assert bench_dut._BOARD.fullmatch("COM0=/") is None and "||echo /)" in bench_dut._on_board("x", "reboot")
+
+
+def test_failed_read_with_matching_output_is_not_a_match(tmp_path):
+    script = "cat() { printf BOARD-A_v12; return 1; }\n" + bench_dut._on_board("BOARD-A_v12", "echo same")
+    done = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, timeout=10, check=False)
+    assert done.stdout == ""
+
+
+@pytest.mark.parametrize("suffix", [" ", "\t", "x", "\n[   12.3] extra"])
+def test_board_id_must_match_exactly(tmp_path, suffix):
+    rig = Boards(tmp_path, {"COM0": "ok"}, ENDPOINT)
+    rig.id_suffix = suffix
+    assert _main(rig) == 1
+    assert rig.submitted == []
+
+
+def test_wrong_board_gets_no_further_commands(tmp_path):
+    rig = Boards(tmp_path, {"COM0": "wrong_board", "COM1": "ok"}, ENDPOINT)
+    assert _main(rig, "fingerprint") == 1
+    assert rig.reads == {"COM0": 1, "COM1": 0}
+
+
 def test_unknown_board_reboots_nothing(tmp_path, capsys):
     rig = Boards(tmp_path, {"COM0": "ok"}, ENDPOINT)
-    assert bench_dut.main("reset", cli=rig.cli, endpoint=ENDPOINT, boards=["COM0", "COM9"], run=rig,
+    assert bench_dut.main("reset", cli=rig.cli, endpoint=ENDPOINT, boards=[f"COM0={IDS['COM0']}", "COM9=X9"], run=rig,
                           clock=rig.clock.now, sleep=rig.clock.sleep, env={"SW_STAGE3_DUT_BUDGET_S": "400"}) == 1
     assert rig.reboots == [] and "distinct sessions" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("boards", [[], ["COM0", "COM0"]])
+@pytest.mark.parametrize("boards", [[], ["COM0=a", "COM0=a"], ["COM0"], ["COM0="], ["COM0=a;reboot"], ["COM0=a", "COM1"], ["COM0=a", "COM1=a"]])
 def test_invalid_boards_run_nothing(tmp_path, boards):
     rig = Boards(tmp_path, {"COM0": "ok"}, ENDPOINT)
     assert bench_dut.main("reset", cli=rig.cli, endpoint=ENDPOINT, boards=boards, run=rig,
@@ -153,13 +240,13 @@ def test_release_file_without_final_newline_is_read(tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["COM0.release"] == "4.0"
 
 
-@pytest.mark.parametrize("kind", ["mute", "bad_release"])
-def test_fingerprint_failure_prints_no_document(tmp_path, kind, capsys):
+@pytest.mark.parametrize(("kind", "reason"), [("mute", "board identity unknown"), ("bad_release", "fingerprint unreadable")])
+def test_fingerprint_failure_prints_no_document(tmp_path, kind, reason, capsys):
     """讀不到，或發行檔存在但讀取失敗，都不輸出物件。"""
     rig = Boards(tmp_path, {"COM0": "ok", "COM1": kind}, ENDPOINT)
     assert _main(rig, "fingerprint", budget="60") == 1
     captured = capsys.readouterr()
-    assert captured.out == "" and "COM1: fingerprint unreadable" in captured.err
+    assert captured.out == "" and f"COM1: {reason}" in captured.err
     assert rig.elapsed() <= 60
 
 
@@ -175,6 +262,6 @@ def test_command_line_reaches_the_tool(monkeypatch):
     seen: list[tuple] = []
     monkeypatch.setattr(bench_dut, "main", lambda action, **kw: seen.append((action, kw)) or 1)
     assert cli.main(["bench-dut", "reset", "--cli", "/x/sw", "--endpoint", ENDPOINT,
-                     "--board", "COM0", "--board", "COM1"]) == 1
-    assert seen == [("reset", {"cli": "/x/sw", "endpoint": ENDPOINT, "boards": ["COM0", "COM1"]})]
+                     "--board", "COM0=a", "--board", "COM1=b"]) == 1
+    assert seen == [("reset", {"cli": "/x/sw", "endpoint": ENDPOINT, "boards": ["COM0=a", "COM1=b"]})]
     assert cli.main(["bench-dut", "reset", "--cli", "/x/sw", "--endpoint", ENDPOINT]) == 2

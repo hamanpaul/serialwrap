@@ -6,7 +6,7 @@
     python3 -m tools.stage3 retirement pre-rc-context --bundle <B 版本根> --platform linux|windows \\
         --run-id <id> --rc-tag <v1.0.0-rc.N> --out <檔>
     python3 -m tools.stage3 ab-run --manifest <檔> --out-dir <目錄> --repo-root <目錄>
-    python3 -m tools.stage3 bench-dut reset|fingerprint --cli <檔> --endpoint <端點> --board <COM> [--board <COM> ...]
+    python3 -m tools.stage3 bench-dut reset|fingerprint --cli <檔> --endpoint <端點> --board <COM>=<板號> [--board ...]
 
 - ``bundle-plan``：依 plan 的 bundle_plan 規則表，向 stdout 輸出緊湊 JSON（``ensure_ascii=False``、``sort_keys=True``）；
 - ``pre-rc-context``：依 Stage 3 B 寫出預發佈 run-context 檔。這份檔不寫入證據索引，**不得作為出口證據**。
@@ -99,7 +99,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bench_dut.add_argument("action", choices=("reset", "fingerprint"))
     bench_dut.add_argument("--cli", required=True, help="本側 serialwrap 執行檔")
     bench_dut.add_argument("--endpoint", required=True, help="本側隔離 daemon 的端點")
-    bench_dut.add_argument("--board", required=True, action="append", dest="boards", help="COM 名稱，可重複")
+    bench_dut.add_argument("--board", required=True, action="append", dest="boards", help="COM 名稱與預期板號，例如 COM0=<板號>；可重複")
     return parser
 
 
