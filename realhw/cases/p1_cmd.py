@@ -205,14 +205,11 @@ def p1_cmd_serial(ctx):
 
 
 _FILE_BYTES = 64 * 1024
-# 解碼、編碼與 md5sum 都實際成功才算可用；標記由板端算出，指令回顯不會誤認。
+# 實際解碼成功且有 md5sum 才算可用；標記由板端算出，指令回顯不會誤認。保持短指令，避免超過 console 行長上限。
 _TOOLS_PROBE = (
-    "c=c3ctcHJvYmU=; if which md5sum >/dev/null 2>&1; then "
-    "if [ \"$(echo $c | base64 -d 2>/dev/null)\" = sw-probe ] && [ \"$(printf sw-probe | base64 2>/dev/null)\" = $c ]; "
-    "then echo TOOLS_OK_$((6*7)); "
-    "elif [ \"$(printf %s $c | openssl enc -base64 -d -A 2>/dev/null)\" = sw-probe ] && "
-    "[ \"$(printf sw-probe | openssl enc -base64 2>/dev/null)\" = $c ]; then echo TOOLS_OK_$((6*7)); fi; fi; "
-    "echo TOOLS_CHECKED_$((6*7))"
+    "c=c3ctcHJvYmU=; which md5sum >/dev/null 2>&1 && "
+    "case \"$(echo $c|base64 -d 2>/dev/null)$(printf %s $c|openssl enc -base64 -d -A 2>/dev/null)\" in "
+    "sw-probe*) echo TOOLS_OK_$((6*7));; esac; echo TOOLS_CHECKED_$((6*7))"
 )
 
 
@@ -245,11 +242,16 @@ def p1_cmd_file(ctx):
     try:
         stop = threading.Event()
         max_lat = {"v": 0.0}
+        answered: list[bool] = []
 
         def probe():
             while not stop.is_set():
                 t0 = time.monotonic()
-                ctx.sw.run("daemon", "status")  # 輕量 RPC；無獨立 health ping 子命令
+                try:
+                    # 輕量 RPC；無獨立 health ping 子命令
+                    answered.append(ctx.sw.run("daemon", "status").get("ok") is True)
+                except Exception:  # 逾時或無法執行同樣是沒有回答，不讓執行緒默默結束
+                    answered.append(False)
                 max_lat["v"] = max(max_lat["v"], time.monotonic() - t0)
                 time.sleep(0.5)
 
@@ -271,7 +273,11 @@ def p1_cmd_file(ctx):
         pull = ctx.sw.run("--timeout", "180", "file", "pull", "--selector", "COM0",
                           "--remote", remote, "--local", pulled, timeout=200)
         ctx.note("pull.json", str(pull))
+        ctx.note("rpc-probe.txt", f"answered={answered} max_latency_s={max_lat['v']:.2f}")
         ctx.sw.submit_and_wait("COM0", f"rm -f {remote}")  # 清理板上暫存
+        if not pull.get("ok"):
+            return CaseResult("FAIL", reason=f"file pull 失敗（{pull.get('error_code')}）",
+                              category="test", reason_code="file_pull_failed")
         try:
             with open(pulled, "rb") as fh:
                 dst_md5 = hashlib.md5(fh.read()).hexdigest()
@@ -281,6 +287,9 @@ def p1_cmd_file(ctx):
         if dst_md5 != src_md5:
             return CaseResult("FAIL", reason=f"round-trip md5 不符（src={src_md5} dst={dst_md5}）",
                               category="test", reason_code="file_md5_mismatch")
+        if not answered or not all(answered):
+            return CaseResult("FAIL", reason=f"push 期間狀態查詢 {len(answered)} 次，其中 {answered.count(False)} 次沒有回答",
+                              category="test", reason_code="rpc_unanswered")
         if max_lat["v"] >= 3.0:
             return CaseResult("FAIL",
                               reason=f"push 期間 RPC 探針最大延遲 {max_lat['v']:.1f}s（≥3s，疑 event loop 凍結）",
