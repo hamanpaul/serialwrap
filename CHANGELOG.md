@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-30
+
+### Fixed
+- console 一直印 log 時，`background` 命令的 prompt 若和下一行 log 黏在同一行，命令逾時且輸出停在完整行時不再送 Ctrl-C，session 維持 `READY`，可以繼續送命令。先前 session 會停在 `ATTACHED`，直到 console 安靜 3 秒或手動執行 `session recover`。
+- 容器長跑可直接測正式安裝包：`scripts/docker/run-longrun.sh` 新增 `--bundle DIR`；測試 image 內建與主機 UID 相同的帳號、`/usr/bin/python3.12` 與 `serialwrap-minicom`，minicom 不再因缺帳號或缺包裝程式而反覆退出。長跑用假板的 log 間隔改為 5 秒，避免一次命令逾時就讓長跑失去負載。
+- console 一直印 log 時的自動重探，若在送出前一刻才出現 bootloader 提示（例如 `=> `），不再送出 Enter，session 直接回報 `BOOTLOADER_STUCK`。先前這個 Enter 可能讓 bootloader 重複執行上一個命令。
+
 ## [0.5.3] - 2026-12-29
 
 ### 重點

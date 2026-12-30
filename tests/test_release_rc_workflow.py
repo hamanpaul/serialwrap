@@ -1150,26 +1150,26 @@ def _run_find_rc_in_repo(
 
 @pytest.mark.process_rpc
 def test_g3_v053_formal_tag_without_rc_fails_and_blocks_all_release_jobs(tmp_path: Path) -> None:
-    """G3(a)：0.5.3 起未列入 NO_RC_WAIVERS 的正式 tag（以 0.5.4 為例） 沒有 RC 時，find-rc-assets 必須失敗，不得走舊流程、不得建立或公開任何 Release。"""
-    repo = _stage_repo_for_find_rc(tmp_path, version="0.5.4")
-    subprocess.run(["git", "tag", "v0.5.4"], cwd=repo, check=True)
+    """G3(a)：0.5.3 起未列入 NO_RC_WAIVERS 的正式 tag（以 0.5.5 為例） 沒有 RC 時，find-rc-assets 必須失敗，不得走舊流程、不得建立或公開任何 Release。"""
+    repo = _stage_repo_for_find_rc(tmp_path, version="0.5.5")
+    subprocess.run(["git", "tag", "v0.5.5"], cwd=repo, check=True)
 
     result, outputs = _run_find_rc_in_repo(
-        tmp_path, repo=repo, tag_name="v0.5.4", releases=[], asset_dirs={},
+        tmp_path, repo=repo, tag_name="v0.5.5", releases=[], asset_dirs={},
     )
-    assert result.returncode != 0, f"0.5.4 無 RC 時 find-rc-assets 必須失敗：\n{result.stdout}\n{result.stderr}"
-    assert outputs.get("has_rc") != "false", f"0.5.4 無 RC 時不得輸出 has_rc=false：{outputs}"
+    assert result.returncode != 0, f"0.5.5 無 RC 時 find-rc-assets 必須失敗：\n{result.stdout}\n{result.stderr}"
+    assert outputs.get("has_rc") != "false", f"0.5.5 無 RC 時不得輸出 has_rc=false：{outputs}"
 
     state = _simulate_release_workflow(
         event_name="push",
-        classify_outputs={"kind": "release", "version": "0.5.4", "rc_number": ""},
+        classify_outputs={"kind": "release", "version": "0.5.5", "rc_number": ""},
         find_rc_result="failure" if result.returncode != 0 else "success",
         find_rc_outputs=outputs,
     )
     mutating = _release_mutating_jobs()
     assert mutating == {"promote-rc-assets", "publish", "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle", "finalize-release"}
     executed_mutating = [name for name in sorted(mutating) if state[name]["result"] != "skipped"]
-    assert executed_mutating == [], f"0.5.4 無 RC 時不得執行任何發布 job：{executed_mutating}"
+    assert executed_mutating == [], f"0.5.5 無 RC 時不得執行任何發布 job：{executed_mutating}"
     for legacy_test in ("publish-pytest-shard", "publish-pytest", "publish-pytest-re2-shard", "publish-pytest-re2"):
         assert state[legacy_test]["result"] == "skipped"
 
@@ -1287,12 +1287,12 @@ def test_g3_v052_without_rc_preserves_legacy_fallback_and_publish_guard_blocks_v
                    "publish-windows-exe", "publish-linux-bundle", "publish-windows-bundle", "finalize-release"):
         assert state[legacy]["result"] == "success"
 
-    # 縱深防線：publish 的 Verify tag matches VERSION 步驟對 0.5.2 放行、對未列例外的 0.5.4 拒絕。
+    # 縱深防線：publish 的 Verify tag matches VERSION 步驟對 0.5.2 放行、對未列例外的 0.5.5 拒絕。
     workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
     verify_step = next(
         step["run"] for step in workflow["jobs"]["publish"]["steps"] if step.get("name") == "Verify tag matches VERSION"
     )
-    for version, should_pass in (("0.5.2", True), ("0.5.4", False)):
+    for version, should_pass in (("0.5.2", True), ("0.5.5", False)):
         sub = _stage_repo_for_find_rc(tmp_path / f"pub-{version}", version=version)
         res = subprocess.run(
             ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", verify_step],
@@ -1314,14 +1314,14 @@ def test_g3_v052_without_rc_preserves_legacy_fallback_and_publish_guard_blocks_v
 @pytest.mark.memory_only
 def test_no_rc_waiver_is_listed_per_version_and_void_when_any_rc_exists(tmp_path: Path) -> None:
     """例外只對明列的版本有效；同版 RC 不論出現在 release list 或 git tag，例外都失效。"""
-    assert set(release_assets.NO_RC_WAIVERS) == {"0.5.3"}
+    assert set(release_assets.NO_RC_WAIVERS) == {"0.5.3", "0.5.4"}
     version_file = tmp_path / "VERSION"
     version_file.write_text("0.5.3\n", encoding="utf-8")
     assert release_assets.check_legacy_fallback("v0.5.3", version_file, [{"tagName": "v0.5.2"}], ["v0.5.30-rc.1"]).version == "0.5.3"
     for releases, tags in (([{"tagName": "v0.5.3-rc.1", "isDraft": True}], []), ([], ["v0.5.3-rc.2"])):
         with pytest.raises(release_assets.ReleaseValidationError, match="已有同版 RC"):
             release_assets.check_legacy_fallback("v0.5.3", version_file, releases, tags)
-    for version in ("0.5.4", "0.6.0", "1.0.0"):
+    for version in ("0.5.5", "0.6.0", "1.0.0"):
         version_file.write_text(f"{version}\n", encoding="utf-8")
         with pytest.raises(release_assets.ReleaseValidationError, match="禁止退回舊流程"):
             release_assets.check_legacy_fallback(f"v{version}", version_file)
