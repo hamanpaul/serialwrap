@@ -146,23 +146,25 @@ def f11_flood_probe_classified(ctx):
     if not flood.get("ok"):
         return CaseResult("FAIL", reason=f"洪水命令未被受理：{flood.get('error_code')!r}",
                           category="environment", reason_code="submit_precondition_failed")
-    # 等命令逾時與救援結束：之前的探測只會得到 SESSION_BUSY，測不到分類。
-    status = ""
-    while status not in _TERMINAL and time.monotonic() < started + 30.0:
-        time.sleep(1.0)
-        reply = ctx.sw.run("cmd", "status", "--cmd-id", str(flood.get("cmd_id")))
-        status = str((reply.get("command") or {}).get("status") or "")
-    ctx.note("flood-command-end.json", status)
-    # 命令可能排隊後才送出，所以洪水的結束時間從這裡起算，寧可多等。
-    flood_over = time.monotonic() + _FLOOD_S
     try:
+        # 等命令逾時與救援結束：之前的探測只會得到 SESSION_BUSY，測不到分類。
+        status = ""
+        while status not in _TERMINAL and time.monotonic() < started + 30.0:
+            time.sleep(1.0)
+            reply = ctx.sw.run("cmd", "status", "--cmd-id", str(flood.get("cmd_id")))
+            status = str((reply.get("command") or {}).get("status") or "")
+        ctx.note("flood-command-end.json", status)
+        # 命令可能排隊後才送出，所以洪水的結束時間從這裡起算，寧可多等。
+        ended_at = time.monotonic()
         if status in _TERMINAL:
             result = _during_flood(ctx, com, started)
         else:
             result = CaseResult("SKIP", reason=f"命令 30 秒內沒有結束（status={status!r}）",
                                 category="environment", reason_code="flood_command_not_finished")
-    finally:
-        problem = _settle(ctx, com, flood_over + 10.0)
+    except BaseException:
+        _settle(ctx, com, time.monotonic() + _FLOOD_S + 10.0)
+        raise
+    problem = _settle(ctx, com, ended_at + _FLOOD_S + 10.0)
     # 既有的 FAIL 保留較具體的原因；SKIP 時板子沒恢復同樣要報。
     return problem if problem is not None and result.verdict != "FAIL" else result
 
@@ -203,8 +205,11 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
     ended = time.monotonic() - started >= _FLOOD_S
     ctx.note("attach-during-flood.json", str(att))
     att_session = att.get("session") or {}
+    if "rx_bytes_last_10s" not in att_session:
+        return CaseResult("FAIL", reason=f"洪水中 attach 沒有回傳含 RX 指標的 session（{str(att)[:200]}）",
+                          category="test", reason_code="attach_response_incomplete")
     codes = [str(att.get("error_code") or ""), str(att_session.get("last_error") or "")]
-    metric = _rx_metric(att_session if "rx_bytes_last_10s" in att_session else ctx.sw.session(com))
+    metric = _rx_metric(att_session)
     flowing = isinstance(metric, (int, float)) and metric > 0
     if ended:
         return CaseResult("SKIP", reason=f"attach 返回時洪水已超過 {_FLOOD_S} 秒，本輪不可判定",

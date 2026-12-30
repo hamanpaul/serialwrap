@@ -65,6 +65,15 @@ def _low(cli):
     return cli
 
 
+def _run(monkeypatch, cli):
+    now = cli.now = [0.0]
+    monkeypatch.setattr(f11, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)))
+    ctx = SimpleNamespace(cfg={"boards": [{"com": "COM0"}], "timeouts": {"ready_wait_s": 1}},
+                          sw=cli, note=lambda *_a: None)
+    return f11.f11_flood_probe_classified(ctx)
+
+
 @pytest.mark.parametrize(("cli", "verdict", "code"), [
     (_Cli(_FLOOD_TEST, _attach()), "PASS", ""),
     (_Cli(_BUSY, _attach("RX_FLOOD")), "PASS", ""),
@@ -76,18 +85,28 @@ def _low(cli):
     (_Cli(_FLOOD_TEST, _attach(), status=None), "SKIP", "flood_command_not_finished"),
     (_Cli(_FLOOD_TEST, _attach(), stdout="echo f11-$((6*7))-usable"), "FAIL", "console_unusable_after_drain"),
     (_Cli(_FLOOD_TEST, _attach("PROMPT_UNAVAILABLE")), "FAIL", "flood_misclassified"),
+    (_Cli(_FLOOD_TEST, {"_rc": 1, "_stderr": "x"}), "FAIL", "attach_response_incomplete"),
     (_Cli(_FLOOD_TEST, _attach(), stuck=True), "FAIL", "flood_not_drained"),
     (_Cli(_FLOOD_TEST, _attach(), healed=False), "FAIL", "not_ready_after_drain"),
     (_Cli(_FLOOD_TEST, _attach(), stdout=""), "FAIL", "console_unusable_after_drain"),
     (_Cli(_FLOOD_TEST, _attach(), submit_ok=False), "FAIL", "submit_precondition_failed"),
 ], ids=["self_test_flood", "attach_flood", "only_busy", "probe_survived", "self_test_misleading",
         "barely_over_threshold", "command_running", "status_unknown", "only_echo",
-        "attach_misleading", "never_drains", "needs_recover", "no_roundtrip", "submit_refused"])
+        "attach_misleading", "attach_no_response", "never_drains", "needs_recover", "no_roundtrip", "submit_refused"])
 def test_verdict(monkeypatch, cli, verdict, code):
-    now = cli.now = [0.0]
-    monkeypatch.setattr(f11, "time", SimpleNamespace(
-        monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)))
-    ctx = SimpleNamespace(cfg={"boards": [{"com": "COM0"}], "timeouts": {"ready_wait_s": 1}},
-                          sw=cli, note=lambda *_a: None)
-    result = f11.f11_flood_probe_classified(ctx)
+    result = _run(monkeypatch, cli)
     assert (result.verdict, result.reason_code or "") == (verdict, code)
+
+
+def test_status_query_failure_still_waits_for_drain(monkeypatch):
+    cli = _Cli(_FLOOD_TEST, _attach())
+    original = cli.run
+
+    def run(*argv, **kwargs):
+        if argv[1] == "status":
+            raise TimeoutError("status")
+        return original(*argv, **kwargs)
+    cli.run = run
+    with pytest.raises(TimeoutError):
+        _run(monkeypatch, cli)
+    assert cli.now[0] >= 100
