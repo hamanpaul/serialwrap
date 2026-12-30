@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from realhw.cases import p1_cmd
+from sw_core.file_transfer import _chunk_command
 
 
 class _Cli:
@@ -59,6 +60,17 @@ def test_verdict(tmp_path, cli, expected):
 @pytest.mark.memory_only
 def test_encoded_file_fits_the_python_rx_window():
     assert p1_cmd._FILE_BYTES * 4 / 3 * 66 / 64 < 131072 * 0.9
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+def test_push_lines_fit_the_prpl_console(tmp_path):
+    cli = _Cli()
+    assert _run(tmp_path, cli) == ("PASS", "")
+    push = next(argv for argv in cli.argv if "push" in argv)
+    chunk = int(push[push.index("--chunk-size") + 1])
+    encoded = "A" * (-(-chunk // 3) * 4)
+    assert max(len(_chunk_command(encoded, "openssl", op, "/tmp/rhw.bin." + "x" * 40)) for op in (">", ">>")) < 480
 
 
 @pytest.mark.posix_only

@@ -205,6 +205,7 @@ def p1_cmd_serial(ctx):
 
 
 _FILE_BYTES = 64 * 1024
+_CHUNK_BYTES = 192  # prplOS console 單行約 505 字元就截斷；預設 512 bytes 的分段放不下
 # 實際解碼成功且有 md5sum 才算可用；標記由板端算出，指令回顯不會誤認。保持短指令，避免超過 console 行長上限。
 _TOOLS_PROBE = (
     "c=c3ctcHJvYmU=; which md5sum >/dev/null 2>&1 && "
@@ -259,13 +260,14 @@ def p1_cmd_file(ctx):
         th.start()
         try:
             # 全域 --timeout 必須在子命令之前（file.* 不在 CLI LONG_RPC floor，#123 defer）；echo-ACK 節流下
-            # 64 KiB 估 39～65 秒，留到 180 秒，subprocess 再多 20 秒，避免 client 端假逾時。
-            push = ctx.sw.run("--timeout", "180", "file", "push", "--selector", "COM0",
-                              "--local", local, "--remote", remote, timeout=200)
+            # 64 KiB 小分段估 1～2 分鐘，留到 300 秒，subprocess 再多 20 秒，避免 client 端假逾時。
+            push = ctx.sw.run("--timeout", "300", "file", "push", "--selector", "COM0",
+                              "--local", local, "--remote", remote,
+                              "--chunk-size", str(_CHUNK_BYTES), timeout=320)
             ctx.note("push.json", str(push))
         finally:
             stop.set()
-            th.join(timeout=5)
+            th.join(timeout=10)
         if not push.get("ok"):
             return CaseResult("FAIL", reason=f"file push 失敗（{push.get('error_code')}）",
                               category="test", reason_code="file_push_failed")
@@ -287,6 +289,8 @@ def p1_cmd_file(ctx):
         if dst_md5 != src_md5:
             return CaseResult("FAIL", reason=f"round-trip md5 不符（src={src_md5} dst={dst_md5}）",
                               category="test", reason_code="file_md5_mismatch")
+        if th.is_alive():
+            answered.append(False)  # 最後一次查詢卡住，還沒有回答
         if not answered or not all(answered):
             return CaseResult("FAIL", reason=f"push 期間狀態查詢 {len(answered)} 次，其中 {answered.count(False)} 次沒有回答",
                               category="test", reason_code="rpc_unanswered")
