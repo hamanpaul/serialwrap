@@ -510,6 +510,7 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
         cmd_status = (ctx.sw.run("cmd", "status", "--cmd-id", str(cmd_id)).get("command") or {}).get("status")
         in_flight = cmd_status is not None and cmd_status not in ("done", "error", "timeout")
         boot_changed: bool | None = None
+        command_ended = True
         if reboot:
             deadline = time.monotonic() + boot_wait_s
             boot_changed = False
@@ -521,6 +522,7 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
             if boot_changed:
                 cleared, _last = _wait_quiet_cleared(ctx, com, timeout_s=boot_wait_s)
                 if not cleared:
+                    _await_terminal(ctx, cmd_id, timeout_s=_REBOOT_CMD_TIMEOUT_S + 10.0)
                     return CaseResult("SKIP", reason="reboot 後 boot quiet 未在 boot_wait_s 內清空，無法判定回放",
                                       category="environment", reason_code="boot_not_ready")
             time.sleep(3)
@@ -536,6 +538,7 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
             # 免得收尾混進觀察；也不讓在途命令拖到下一個案例。
             end = _await_terminal(ctx, cmd_id, timeout_s=_REBOOT_CMD_TIMEOUT_S + 10.0)
             ctx.note(f"stale-{tag}-command-end.json", str(end))
+            command_ended = end.get("status") in ("done", "error", "timeout")
         return {
             "pane": pane,
             "capture_truncated": truncated,
@@ -543,6 +546,7 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
             "wal_incomplete": wal_problems,
             "in_flight": in_flight,
             "boot_changed": boot_changed,
+            "command_ended": command_ended,
         }
     finally:
         ctx.tmux.kill(ses)
@@ -577,7 +581,7 @@ def f5_deferred_dropped_after_reboot(ctx: Any) -> CaseResult:
     test = _stale_arm(ctx, com, reboot=True, boot_wait_s=boot_wait_s)
     if isinstance(test, CaseResult):
         return test
-    return evaluate_stale_replay(SimpleNamespace(
+    result = evaluate_stale_replay(SimpleNamespace(
         test_capture=test["pane"], control_capture=control["pane"],
         test_wal_stale=test["wal_stale_tx"], control_wal_stale=control["wal_stale_tx"],
         test_in_flight=test["in_flight"], control_in_flight=control["in_flight"],
@@ -585,3 +589,7 @@ def f5_deferred_dropped_after_reboot(ctx: Any) -> CaseResult:
         control_incomplete=bool(control["capture_truncated"] or control["wal_incomplete"]),
         reboot_proven=test["boot_changed"] is True,
     ))
+    if result.verdict == "PASS" and not test["command_ended"]:
+        return CaseResult("SKIP", reason="重開臂的在途命令沒有取得終態，不判 PASS", category="environment",
+                          reason_code="reboot_command_not_finished")
+    return result

@@ -55,9 +55,9 @@ _FLOOD_TEST = {"classification": "RX_FLOOD"}
 _BUSY = {"classification": "SESSION_BUSY"}
 
 
-def _attach(last_error=None):
+def _attach(last_error=None, rx=30_000):
     return {"ok": last_error is None, "error_code": last_error and "SESSION_NOT_READY",
-            "session": {"last_error": last_error, "rx_bytes_last_10s": 30_000}}
+            "session": {"last_error": last_error, "rx_bytes_last_10s": rx}}
 
 
 def _low(cli):
@@ -93,6 +93,8 @@ def _barely_live(cli):
     (_Cli(_FLOOD_TEST, _attach(), stdout="echo f11-$((6*7))-usable"), "FAIL", "console_unusable_after_drain"),
     (_Cli(_FLOOD_TEST, _attach("PROMPT_UNAVAILABLE")), "FAIL", "flood_misclassified"),
     (_barely_live(_Cli(_FLOOD_TEST, _attach("PROMPT_UNAVAILABLE"))), "SKIP", "flood_classification_ambiguous"),
+    (_Cli(_FLOOD_TEST, _attach("PROMPT_UNAVAILABLE", 0)), "SKIP", "flood_classification_ambiguous"),
+    (_Cli(_FLOOD_TEST, _attach(rx=0)), "FAIL", "rx_metric_zero_during_flood"),
     (_Cli(_FLOOD_TEST, {"_rc": 1, "_stderr": "x"}), "FAIL", "attach_response_incomplete"),
     (_Cli(_FLOOD_TEST, _attach(), stuck=True), "FAIL", "flood_not_drained"),
     (_Cli(_FLOOD_TEST, _attach(), healed=False), "FAIL", "not_ready_after_drain"),
@@ -100,14 +102,15 @@ def _barely_live(cli):
     (_Cli(_FLOOD_TEST, _attach(), submit_ok=False), "FAIL", "submit_precondition_failed"),
 ], ids=["self_test_flood", "attach_flood", "only_busy", "probe_survived", "self_test_misleading",
         "barely_over_threshold", "command_running", "status_unknown", "only_echo",
-        "attach_misleading", "attach_ambiguous", "attach_no_response", "never_drains", "needs_recover", "no_roundtrip", "submit_refused"])
+        "attach_misleading", "attach_ambiguous", "attach_after_flood", "metric_zero", "attach_no_response", "never_drains", "needs_recover", "no_roundtrip", "submit_refused"])
 def test_verdict(monkeypatch, cli, verdict, code):
     result = _run(monkeypatch, cli)
     assert (result.verdict, result.reason_code or "") == (verdict, code)
 
 
 @pytest.mark.parametrize("session_fails", [False, True])
-def test_status_query_failure_still_waits_for_drain(monkeypatch, session_fails):
+@pytest.mark.parametrize("failing", ["submit", "status"])
+def test_lost_reply_still_waits_for_drain(monkeypatch, failing, session_fails):
     cli = _Cli(_FLOOD_TEST, _attach())
     original = cli.run
 
@@ -115,12 +118,14 @@ def test_status_query_failure_still_waits_for_drain(monkeypatch, session_fails):
         raise TimeoutError("session")
 
     def run(*argv, **kwargs):
-        if argv[1] == "status":
+        if argv[1] == failing:
+            if failing == "submit":
+                cli.flowing = True  # daemon 已受理，只是回應遺失
             if session_fails:
                 cli.session = broken
-            raise TimeoutError("status")
+            raise TimeoutError(failing)
         return original(*argv, **kwargs)
     cli.run = run
-    with pytest.raises(TimeoutError, match="status"):
+    with pytest.raises(TimeoutError, match=failing):
         _run(monkeypatch, cli)
     assert cli.now[0] >= 100

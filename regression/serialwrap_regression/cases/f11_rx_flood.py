@@ -142,12 +142,13 @@ def f11_flood_probe_classified(ctx):
 
     # 命令必定先逾時（救援的 Ctrl-C 被忽略），洪水繼續到 _FLOOD_S 為止。
     started = time.monotonic()
-    flood = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", _FLOOD_CMD, "--cmd-timeout", "8", timeout=30.0)
-    ctx.note("flood-submit.json", str(flood))
-    if not flood.get("ok"):
-        return CaseResult("FAIL", reason=f"洪水命令未被受理：{flood.get('error_code')!r}",
-                          category="environment", reason_code="submit_precondition_failed")
     try:
+        # 提交也在保護範圍內：回應遺失時命令可能已經送出。
+        flood = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", _FLOOD_CMD, "--cmd-timeout", "8", timeout=30.0)
+        ctx.note("flood-submit.json", str(flood))
+        if not flood.get("ok"):
+            return CaseResult("FAIL", reason=f"洪水命令未被受理：{flood.get('error_code')!r}",
+                              category="environment", reason_code="submit_precondition_failed")
         # 等命令逾時與救援結束：之前的探測只會得到 SESSION_BUSY，測不到分類。
         status = ""
         while status not in _TERMINAL and time.monotonic() < started + 30.0:
@@ -224,13 +225,13 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
         return CaseResult(
             "FAIL", reason=f"洪水中（rx_bytes_last_10s={metric!r}）attach 仍回 {codes!r}（#153 回歸）",
             category="test", reason_code="flood_misclassified")
+    if misleading:
+        return CaseResult("SKIP", reason=f"attach 回 {codes!r}，但前後 RX 指標（{before!r}、{metric!r}）不足以認定當時已超閾",
+                          category="environment", reason_code="flood_classification_ambiguous")
     if not flowing:
         return CaseResult(
             "FAIL", reason=f"洪水進行中 rx_bytes_last_10s={metric!r}（期望非零，#153 回歸：RX 指標不誠實）",
             category="test", reason_code="rx_metric_zero_during_flood")
-    if misleading:
-        return CaseResult("SKIP", reason=f"attach 回 {codes!r}，但前後 RX 指標（{before!r}、{metric!r}）不足以認定當時已超閾",
-                          category="environment", reason_code="flood_classification_ambiguous")
     if "RX_FLOOD" not in seen + codes:
         # 只回 SESSION_BUSY 之類的結果沒有測到分類，不能當作通過。
         return CaseResult("SKIP", reason=f"洪水中沒有觀察到 RX_FLOOD 分類（{seen + codes!r}），本輪不可判定",
