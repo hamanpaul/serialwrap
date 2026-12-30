@@ -296,6 +296,49 @@ def test_f5_reboot_command_outlives_the_restart(monkeypatch, reboot_cmd):
     assert control == ("sleep 5", 8.0)
 
 
+@pytest.mark.parametrize(("status", "cleared"), [("error", True), ("running", True), ("error", False)])
+@pytest.mark.parametrize(("late", "late_pane"), [(0, ""), (1, ""), (0, "STALE")])
+def test_f5_reboot_arm_rescans_wal_after_the_command_ends(monkeypatch, status, cleared, late, late_pane):
+    """命令結束時才送出的舊按鍵也要算；命令一直沒結束時標記為未取得終態。"""
+    from serialwrap_regression.cases import f05_console_coexist as f5
+
+    from serialwrap_regression.cases import f09_boot_uboot
+
+    canceled: list[int] = []
+    panes = iter(["", late_pane])
+    now, scans, notes = [0.0], iter([(0, False), (late, False)]), []
+
+    def run(*args, **_kw):
+        canceled.extend([1] if args[1] == "cancel" else [])
+        return {"cmd_id": "c1"} if args[1] == "submit" else {"command": {"status": status if now[0] > 20 else "running"}}
+
+    ctx = SimpleNamespace(cfg={}, sw=SimpleNamespace(run=run), note=lambda name, _t: notes.append(name),
+                          tmux=SimpleNamespace(
+        name=lambda n: n, new=lambda *a: None, kill=lambda *a: None, send=lambda *a, **k: None,
+        capture_history=lambda _s: (next(panes), False)))
+    monkeypatch.setattr(f5, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)))
+    monkeypatch.setattr(f5, "minicom_command", lambda *a: "minicom")
+    monkeypatch.setattr(f5, "_console_list", lambda *a: [])
+    monkeypatch.setattr(f5, "_has_owner", lambda *a: True)
+    monkeypatch.setattr(f5, "_open_wal_cursor", lambda *a: object())
+    monkeypatch.setattr(f09_boot_uboot, "_wait_quiet_cleared", lambda *a, **k: (cleared, {}))
+    monkeypatch.setattr(f5, "_wal_stale_tx", lambda _c: next(scans))
+    monkeypatch.setattr(f5.reboot_proof.RebootProof, "take",
+                        staticmethod(lambda *a: SimpleNamespace(check=lambda: True)))
+    arm = f5._stale_arm(ctx, "COM0", reboot=True, boot_wait_s=60.0)
+    assert [n.removeprefix("stale-") for n in notes if "submit" not in n and "cancel" not in n][-5:] == [
+        n.format(tag=notes[-1].split("-")[1]) for n in
+        ("{tag}-pane.txt", "{tag}-wal.json", "{tag}-command-end.json", "{tag}-wal-after-command.json",
+         "{tag}-pane-after-command.txt")]
+    assert bool(canceled) is (status == "running")
+    if not cleared and not late and not late_pane:
+        assert arm.reason_code == "boot_not_ready"
+        return
+    assert late_pane in arm["pane"]
+    assert (arm["wal_stale_tx"], arm["command_ended"]) == (late, status == "error")
+
+
 def test_runbooks_have_frozen_header_fields():
     """三份 realhw/procedures/*.md 與三支腳本 docstring 皆含 entry、revision、expected、owner、evidence_dir、rollback。"""
     required_fields = ("entry", "revision", "expected", "owner", "evidence_dir", "rollback")
