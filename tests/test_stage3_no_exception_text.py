@@ -984,6 +984,7 @@ GUARDED_PRODUCTS = (
     "tools/stage3/suites/l2_regression.py",
     "tools/stage3/suites/l3_realhw.py",
     "tools/stage3/ab_manifest.py",
+    "tools/stage3/bench_dut.py",
     "tools/stage3/bench_guard.py",
     "tools/stage3/side_daemon.py",
 )

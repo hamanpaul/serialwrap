@@ -2109,6 +2109,8 @@ def test_dut_clean_shares_one_budget(tmp_path, instances, device_links, case):
             if call["timeout"] > 420 - call["at"] + 1e-6] == []
     resets = [call for call in bench.calls if call["kind"] == "reset"]
     assert len(resets) == 1
+    for call in (call for call in bench.calls if call["kind"] == "fingerprint"):
+        assert 0 <= call["timeout"] - float(call["env"]["SW_STAGE3_DUT_BUDGET_S"]) < 1   # 命令自己的期限不晚於逾時
     remaining = 420 - resets[0]["at"]
     assert resets[0]["timeout"] == pytest.approx(remaining, abs=1.0)
     assert float(resets[0]["env"].get("SW_STAGE3_DUT_BUDGET_S", "nan")) == pytest.approx(remaining, abs=1.0)
@@ -2116,6 +2118,52 @@ def test_dut_clean_shares_one_budget(tmp_path, instances, device_links, case):
         assert resets[0]["at"] >= 350
     if case == "reset_eats_budget":
         assert "session" not in kinds[kinds.index("reset") + 1:]
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("boot_s", [250, 403, 1000])
+def test_slow_board_through_verify_clean(tmp_path, instances, device_links, boot_s):
+    """F-4（DT-2、DT-3）：從 ``verify_clean`` 一路走到真正的 ``bench-dut reset``；250 秒才開好機也通過，不會提早被停。
+
+    指紋也執行真正的工具；403 秒那列只剩約 10 秒，工具的每個子程序仍須在外層逾時之前結束。
+    """
+    from fakes_bench_dut import Boards
+    from tools.stage3 import bench_dut
+
+    m = _linux_hw(tmp_path / "repo")
+    inst = _hw_instance(m, tmp_path, instances)
+    bench = _FakeBench()
+    rig = Boards(tmp_path / "boards", {"COM0": "ok", "COM1": "ok"}, m.endpoint, boot_s=boot_s, call_s=0.5, clock=bench.clock)
+
+    def run(argv: Any, *, env: Any = None, timeout: Any = None, **kwargs: Any) -> CmdResult:
+        action = argv[-1]
+        if tuple(argv[-2:]) not in (("rig", "reset"), ("rig", "fingerprint")):
+            return bench(argv, env=env, timeout=timeout, **kwargs)
+        assert env["SW_STAGE3_DUT_ENDPOINT"] == m.endpoint
+        assert env["SW_STAGE3_DUT_BUDGET_S"] == str(int(timeout))
+        started = bench.clock.now()
+
+        def inner(command: Any, *, timeout: Any = None, **options: Any) -> CmdResult:
+            assert bench.clock.now() + timeout <= started + outer
+            return rig(command, timeout=timeout, **options)
+
+        outer = timeout
+        rc = bench_dut.main(action, cli=rig.cli, endpoint=m.endpoint, boards=["COM0", "COM1"], run=inner,
+                            clock=bench.clock.now, sleep=bench.clock.sleep, env=env)
+        elapsed = bench.clock.now() - started
+        assert elapsed <= timeout
+        if action == "fingerprint" and rc == 0:
+            fingerprints.append(timeout)
+            return bench(argv, env=env, timeout=timeout, **kwargs)
+        return CmdResult(rc=rc, stdout="", stderr="", elapsed_s=elapsed, timed_out=False)
+
+    fingerprints: list[float] = []
+    result = _dut().verify_clean(m, inst, m.sides[0], run=run, clock=bench.clock.now, sleep=bench.clock.sleep)
+    assert result == (["dut reset failed rc=1"] if boot_s == 1000 else [])
+    assert [timeout < 12 for timeout in fingerprints] == {250: [False], 403: [True], 1000: []}[boot_s]
+    assert (bench.elapsed() >= 250) and bench.elapsed() <= 420
+    assert [com for com, _ in rig.reboots] == ["COM0", "COM1"]
 
 
 @pytest.mark.posix_only

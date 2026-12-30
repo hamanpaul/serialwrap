@@ -66,6 +66,8 @@ HARDWARE_ROOT_DIRS: Mapping[str, str] = MappingProxyType({
 })
 RESOURCE_TAG_KEY = "SW_STAGE3_RESOURCE_TAG"
 DUT_BUDGET_KEY = "SW_STAGE3_DUT_BUDGET_S"
+# 本側 daemon 的端點。reset／fingerprint 的 argv 由設定檔展開，工具以此核對自己連的是同一個 daemon。
+DUT_ENDPOINT_KEY = "SW_STAGE3_DUT_ENDPOINT"
 
 # Windows 硬體層（屬 5B-4）沿用的 READY 期限；Linux 硬體層改用 DUT_CLEAN_BUDGET_S。
 READY_TIMEOUT_S = 120
@@ -952,13 +954,15 @@ def _verify_linux_hardware(
         return commands.missing
     boards = _declared_boards(m)
     env = dict(inst.env)
+    dut_env = dict(env)
+    _set_env(dut_env, {DUT_ENDPOINT_KEY: m.endpoint})
 
     with _stage(record, "binding", clock):
         violations = _confirm_binding(run, commands.session_argv, env=env, boards=boards, budget=budget, sleep=sleep)
         if violations:
             return violations
     with _stage(record, "reset", clock):
-        violations = _reset_dut(run, commands.reset_argv, env=env, budget=budget, report_dir=inst.report_dir,
+        violations = _reset_dut(run, commands.reset_argv, env=dut_env, budget=budget, report_dir=inst.report_dir,
                                 record=record)
         if violations:
             return violations
@@ -970,8 +974,11 @@ def _verify_linux_hardware(
         remaining = budget.remaining()
         if remaining <= 0:
             return [_exhausted("fingerprint")]
-        result, document = _query_json(run, commands.fingerprint_argv, env=env,
-                                       timeout=min(_QUERY_TIMEOUT_S, remaining))
+        timeout = min(_QUERY_TIMEOUT_S, remaining)
+        fingerprint_env = dict(dut_env)
+        # 命令自己的期限不得晚於這裡的逾時，否則被強制結束時會留下它啟動的子程序。
+        _set_env(fingerprint_env, {DUT_BUDGET_KEY: str(math.floor(timeout))})
+        result, document = _query_json(run, commands.fingerprint_argv, env=fingerprint_env, timeout=timeout)
         remaining = budget.remaining()
         if remaining < 0 or (remaining == 0 and result is not None and result.timed_out):
             return [_exhausted("fingerprint")]

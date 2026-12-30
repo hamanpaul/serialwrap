@@ -1,4 +1,4 @@
-"""`python3 -m tools.stage3` 命令列入口：`retirement` 的兩個子命令與 `ab-run`。
+"""`python3 -m tools.stage3` 命令列入口：`retirement` 的兩個子命令、`ab-run` 與 `bench-dut`。
 
 用法::
 
@@ -6,11 +6,14 @@
     python3 -m tools.stage3 retirement pre-rc-context --bundle <B 版本根> --platform linux|windows \\
         --run-id <id> --rc-tag <v1.0.0-rc.N> --out <檔>
     python3 -m tools.stage3 ab-run --manifest <檔> --out-dir <目錄> --repo-root <目錄>
+    python3 -m tools.stage3 bench-dut reset|fingerprint --cli <檔> --endpoint <端點> --board <COM> [--board <COM> ...]
 
 - ``bundle-plan``：依 plan 的 bundle_plan 規則表，向 stdout 輸出緊湊 JSON（``ensure_ascii=False``、``sort_keys=True``）；
 - ``pre-rc-context``：依 Stage 3 B 寫出預發佈 run-context 檔。這份檔不寫入證據索引，**不得作為出口證據**。
 - ``ab-run``：執行 A/B（各層共用，T6-2 L2／L3 接線設計 §2.13）。stdout 只有一行 JSON（``verdict``、``reason_code``、
   ``report``、``manifest_sha256``）；stderr 只有原因碼與受控文字。
+
+- ``bench-dut``：重開實機測試板並證明已重開，或讀取板子指紋；用法、時間上限與結束碼見 ``tools/stage3/bench_dut.py``。
 
 ``retirement`` 的結束碼：0 成功；2 輸入不合法或前置條件不成立（metadata 不可用、規則表拒絕、B 不是退役形狀、``SHA256SUMS`` 與實際檔案
 不符、``run_id`` 等欄位格式不合）；1 其他失敗（寫檔失敗、內部錯誤）。stderr 只含受控文字，不含例外字串或絕對路徑。
@@ -91,6 +94,12 @@ def _build_parser() -> argparse.ArgumentParser:
     ab_run.add_argument("--manifest", required=True, type=Path, help="A/B manifest 檔")
     ab_run.add_argument("--out-dir", required=True, type=Path, help="輸出目錄（報告與證據）")
     ab_run.add_argument("--repo-root", required=True, type=Path, help="凍結的 repo 根目錄")
+
+    bench_dut = groups.add_parser("bench-dut", help="實機測試板的重開與指紋（供 A/B manifest 使用）")
+    bench_dut.add_argument("action", choices=("reset", "fingerprint"))
+    bench_dut.add_argument("--cli", required=True, help="本側 serialwrap 執行檔")
+    bench_dut.add_argument("--endpoint", required=True, help="本側隔離 daemon 的端點")
+    bench_dut.add_argument("--board", required=True, action="append", dest="boards", help="COM 名稱，可重複")
     return parser
 
 
@@ -213,6 +222,10 @@ def _ab_run(args: argparse.Namespace) -> int:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.group == "bench-dut":
+        from tools.stage3 import bench_dut     # 延遲載入：只有實機層需要 realhw
+
+        return bench_dut.main(args.action, cli=args.cli, endpoint=args.endpoint, boards=args.boards)
     if args.action == "bundle-plan":
         plan = retirement.bundle_plan(args.stage, retirement.load_retirement(args.metadata), dev=args.dev)
         print(_compact(plan))
