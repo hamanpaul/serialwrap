@@ -204,27 +204,36 @@ def p1_cmd_serial(ctx):
     return CaseResult("PASS")
 
 
+_FILE_BYTES = 64 * 1024
+_CHUNK_BYTES = 192  # prplOS console 單行約 505 字元就截斷；預設 512 bytes 的分段放不下
+# 實際解碼成功且有 md5sum 才算可用；標記由板端算出，指令回顯不會誤認。保持短指令，避免超過 console 行長上限。
+_TOOLS_PROBE = (
+    "c=c3ctcHJvYmU=; md5sum </dev/null >/dev/null 2>&1 && "
+    "case \"$(echo $c|base64 -d 2>/dev/null)$(printf %s $c|openssl enc -base64 -d -A 2>/dev/null)\" in "
+    "sw-probe*) echo TOOLS_OK_$((6*7));; esac; echo TOOLS_CHECKED_$((6*7))"
+)
+
+
 @_case("p1-cmd-file", "UART 檔案 push/pull round-trip＋RPC 不凍結",
        hints=("無 health 子命令：以 daemon status 當輕量 RPC 探針量延遲（#52 歷史病灶 19.8s）",
-              "file.push/pull 走 target 端 `printf|base64 -d`；busybox DUT 常缺 base64，缺則協定不可用",
+              "file.push/pull 在 target 端用 base64，沒有時改用 openssl（#161）；兩者都缺或缺 md5sum 才 SKIP",
+              "檔案 64 KiB：Python daemon 的 pull 受 131072 字元 RX 視窗限制，編碼後放不下 256 KiB",
               "file.* 未在 CLI _LONG_RPC_METHODS（#123 defer）→ 必須顯式全域 --timeout，否則 5s 假逾時",
               "md5 不符先查 UART 傳輸掉字／chunk-size"),
        requires=("two_boards",))
 def p1_cmd_file(ctx):
     ctx.case_dir.mkdir(parents=True, exist_ok=True)
-    # 前置探測：file push/pull 協定依賴 target 端 `base64 -d` 還原分段。busybox
-    # DUT（prplOS/BDK）常無 base64 → 協定寫出空檔（md5 = 空檔），屬環境/部署限制
-    # 而非 serialwrap 缺陷，此類板卡無法驗此案 → SKIP 並註明（#122 實機）。
-    probe = ctx.sw.submit_and_wait("COM0", "printf %s QjY0X09L | base64 -d")  # QjY0X09L=b64("B64_OK")
-    ctx.note("base64-probe.json", str(probe))
-    if "B64_OK" not in (probe.get("stdout") or ""):
-        return CaseResult("SKIP",
-                          reason="target 缺 base64（busybox DUT），file push/pull UART 協定不可用"
-                                 "——known deployed/env limitation（#122）",
-                          category="environment", reason_code="base64_missing")
+    probe = ctx.sw.submit_and_wait("COM0", _TOOLS_PROBE)
+    ctx.note("tools-probe.json", str(probe))
+    if probe.get("status") != "done" or "TOOLS_CHECKED_42" not in (probe.get("stdout") or ""):
+        return CaseResult("FAIL", reason=f"傳檔工具探測沒有完成（status={probe.get('status')!r}）",
+                          category="environment", reason_code="tools_probe_failed")
+    if "TOOLS_OK_42" not in probe["stdout"]:
+        return CaseResult("SKIP", reason="target 沒有可用的 base64／openssl 或缺 md5sum，file push/pull 協定不可用（#122）",
+                          category="environment", reason_code="target_tool_missing")
     fd, local = tempfile.mkstemp(prefix="rhw-", suffix=".bin")
     os.close(fd)
-    data = random.randbytes(256 * 1024)
+    data = random.randbytes(_FILE_BYTES)
     with open(local, "wb") as fh:
         fh.write(data)
     src_md5 = hashlib.md5(data).hexdigest()
@@ -234,33 +243,43 @@ def p1_cmd_file(ctx):
     try:
         stop = threading.Event()
         max_lat = {"v": 0.0}
+        answered: list[bool] = []
 
         def probe():
             while not stop.is_set():
                 t0 = time.monotonic()
-                ctx.sw.run("daemon", "status")  # 輕量 RPC；無獨立 health ping 子命令
+                try:
+                    # 輕量 RPC；無獨立 health ping 子命令
+                    answered.append(ctx.sw.run("daemon", "status").get("ok") is True)
+                except Exception:  # 逾時或無法執行同樣是沒有回答，不讓執行緒默默結束
+                    answered.append(False)
                 max_lat["v"] = max(max_lat["v"], time.monotonic() - t0)
                 time.sleep(0.5)
 
         th = threading.Thread(target=probe, daemon=True)
         th.start()
         try:
-            # 全域 --timeout 120 必須在子命令之前（file.* 不在 CLI LONG_RPC floor，#123 defer）；
-            # subprocess timeout 對齊放大到 180s，避免 client 端 5s 假逾時。
-            push = ctx.sw.run("--timeout", "120", "file", "push", "--selector", "COM0",
-                              "--local", local, "--remote", remote, timeout=180)
+            # 全域 --timeout 必須在子命令之前（file.* 不在 CLI LONG_RPC floor，#123 defer）；echo-ACK 節流下
+            # 64 KiB 小分段估 1～2 分鐘，留到 300 秒，subprocess 再多 20 秒，避免 client 端假逾時。
+            push = ctx.sw.run("--timeout", "300", "file", "push", "--selector", "COM0",
+                              "--local", local, "--remote", remote,
+                              "--chunk-size", str(_CHUNK_BYTES), timeout=320)
             ctx.note("push.json", str(push))
         finally:
             stop.set()
-            th.join(timeout=5)
+            th.join(timeout=10)
         if not push.get("ok"):
             return CaseResult("FAIL", reason=f"file push 失敗（{push.get('error_code')}）",
                               category="test", reason_code="file_push_failed")
 
-        pull = ctx.sw.run("--timeout", "120", "file", "pull", "--selector", "COM0",
-                          "--remote", remote, "--local", pulled, timeout=180)
+        pull = ctx.sw.run("--timeout", "180", "file", "pull", "--selector", "COM0",
+                          "--remote", remote, "--local", pulled, timeout=200)
         ctx.note("pull.json", str(pull))
+        ctx.note("rpc-probe.txt", f"answered={answered} max_latency_s={max_lat['v']:.2f}")
         ctx.sw.submit_and_wait("COM0", f"rm -f {remote}")  # 清理板上暫存
+        if not pull.get("ok"):
+            return CaseResult("FAIL", reason=f"file pull 失敗（{pull.get('error_code')}）",
+                              category="test", reason_code="file_pull_failed")
         try:
             with open(pulled, "rb") as fh:
                 dst_md5 = hashlib.md5(fh.read()).hexdigest()
@@ -270,6 +289,11 @@ def p1_cmd_file(ctx):
         if dst_md5 != src_md5:
             return CaseResult("FAIL", reason=f"round-trip md5 不符（src={src_md5} dst={dst_md5}）",
                               category="test", reason_code="file_md5_mismatch")
+        if th.is_alive():
+            answered.append(False)  # 最後一次查詢卡住，還沒有回答
+        if not answered or not all(answered):
+            return CaseResult("FAIL", reason=f"push 期間狀態查詢 {len(answered)} 次，其中 {answered.count(False)} 次沒有回答",
+                              category="test", reason_code="rpc_unanswered")
         if max_lat["v"] >= 3.0:
             return CaseResult("FAIL",
                               reason=f"push 期間 RPC 探針最大延遲 {max_lat['v']:.1f}s（≥3s，疑 event loop 凍結）",
