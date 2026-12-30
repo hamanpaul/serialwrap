@@ -510,7 +510,7 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
         cmd_status = (ctx.sw.run("cmd", "status", "--cmd-id", str(cmd_id)).get("command") or {}).get("status")
         in_flight = cmd_status is not None and cmd_status not in ("done", "error", "timeout")
         boot_changed: bool | None = None
-        command_ended = True
+        command_ended = cleared = True
         if reboot:
             deadline = time.monotonic() + boot_wait_s
             boot_changed = False
@@ -521,10 +521,6 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
                     break
             if boot_changed:
                 cleared, _last = _wait_quiet_cleared(ctx, com, timeout_s=boot_wait_s)
-                if not cleared:
-                    _await_terminal(ctx, cmd_id, timeout_s=_REBOOT_CMD_TIMEOUT_S + 10.0)
-                    return CaseResult("SKIP", reason="reboot 後 boot quiet 未在 boot_wait_s 內清空，無法判定回放",
-                                      category="environment", reason_code="boot_not_ready")
             time.sleep(3)
         else:
             _await_terminal(ctx, cmd_id, timeout_s=15.0)
@@ -544,6 +540,9 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
             late_hits, late_problems = _wal_stale_tx(cursor)
             ctx.note(f"stale-{tag}-wal-after-command.json", str({"stale_tx": late_hits, "problems": late_problems}))
             wal_hits, wal_problems = max(wal_hits, late_hits), wal_problems or late_problems
+            if not cleared:
+                return CaseResult("SKIP", reason="reboot 後 boot quiet 未在 boot_wait_s 內清空，無法判定回放",
+                                  category="environment", reason_code="boot_not_ready")
         return {
             "pane": pane,
             "capture_truncated": truncated,

@@ -150,10 +150,10 @@ def f11_flood_probe_classified(ctx):
         # 提交也在保護範圍內：回應遺失時命令可能已經送出。
         flood = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", _FLOOD_CMD, "--cmd-timeout", "8", timeout=30.0)
         ctx.note("flood-submit.json", str(flood))
-        if not flood.get("ok") and not flood.get("error_code"):
-            raise RuntimeError(f"submit 回應不完整，無法確認洪水是否已送出：{str(flood)[:200]}")
         if not flood.get("ok"):
-            return CaseResult("FAIL", reason=f"洪水命令未被受理：{flood.get('error_code')!r}",
+            # 逾時或不完整的回應分不出命令是否已送出，一律先等可能的洪水結束。
+            _settle(ctx, com, time.monotonic() + _FLOOD_S + 10.0)
+            return CaseResult("FAIL", reason=f"洪水命令沒有確認受理：{str(flood)[:200]}",
                               category="environment", reason_code="submit_precondition_failed")
         # 等命令逾時與救援結束：之前的探測只會得到 SESSION_BUSY，測不到分類。
         status = ""
@@ -195,7 +195,7 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
         st = ctx.sw.run("session", "self-test", "--selector", com, timeout=60.0)
         ctx.note(f"selftest-during-flood-{attempt}.json", str(st))
         cls = st.get("classification")
-        seen.append(str(cls or st.get("error_code")))
+        seen.append(str(cls or f"error:{st.get('error_code')}"))
         # 用同一次回應的指標；另外查詢的數值晚了一點，可能剛好越過閾值。
         metric = _rx_metric(st) if "rx_bytes_last_10s" in st else _rx_metric(st.get("session") or {})
         over = _clearly_flooded(before, metric)

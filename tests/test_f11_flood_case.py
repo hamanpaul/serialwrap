@@ -133,10 +133,16 @@ def test_lost_reply_still_waits_for_drain(monkeypatch, failing, session_fails):
     assert cli.now[0] >= 100
 
 
-def test_truncated_submit_reply_still_waits_for_drain(monkeypatch):
+@pytest.mark.parametrize("reply", [{"_rc": 1}, {"ok": False, "error_code": "TIMEOUT", "maybe_sent": True}])
+def test_unconfirmed_submit_waits_for_a_possible_flood(monkeypatch, reply):
     cli = _Cli(_FLOOD_TEST, _attach())
     original = cli.run
-    cli.run = lambda *argv, **kw: original(*argv, **kw) and {"_rc": 1} if argv[1] == "submit" else original(*argv, **kw)
-    with pytest.raises(RuntimeError, match="submit"):
-        _run(monkeypatch, cli)
+    cli.run = lambda *argv, **kw: reply if argv[1] == "submit" else original(*argv, **kw)
+    result = _run(monkeypatch, cli)
+    assert (result.verdict, result.reason_code) == ("FAIL", "submit_precondition_failed")
     assert cli.now[0] >= 100
+
+
+def test_self_test_error_code_is_not_a_classification(monkeypatch):
+    result = _run(monkeypatch, _Cli({"error_code": "RX_FLOOD", "classification": None}, _attach()))
+    assert (result.verdict, result.reason_code) == ("SKIP", "flood_classification_not_observed")
