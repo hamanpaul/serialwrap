@@ -90,7 +90,7 @@ def _barely_live(cli):
     (_Cli(_BUSY, _attach()), "SKIP", "flood_classification_not_observed"),
     (_Cli({"classification": "OK"}, _attach()), "SKIP", "flood_probe_survived"),
     (_Cli({"classification": "TARGET_UNRESPONSIVE"}, _attach(), stuck=True), "FAIL", "flood_misclassified"),
-    (_low(_Cli({"classification": "TARGET_UNRESPONSIVE"}, _attach())), "SKIP", "flood_classification_not_observed"),
+    (_low(_Cli({"classification": "TARGET_UNRESPONSIVE"}, _attach())), "SKIP", "flood_classification_ambiguous"),
     (_Cli(_FLOOD_TEST, _attach(), status="running"), "SKIP", "flood_command_not_finished"),
     (_Cli(_FLOOD_TEST, _attach(), status=None), "SKIP", "flood_command_not_finished"),
     (_Cli(_FLOOD_TEST, _attach(), stdout="echo f11-$((6*7))-usable"), "FAIL", "console_unusable_after_drain"),
@@ -134,6 +134,7 @@ def test_lost_reply_still_waits_for_drain(monkeypatch, failing, session_fails):
     with pytest.raises(TimeoutError, match=failing):
         _run(monkeypatch, cli)
     assert cli.now[0] >= 100
+    assert getattr(cli, "canceled", False) is (failing == "status")
 
 
 @pytest.mark.parametrize("reply", [{"_rc": 1}, {"ok": False, "error_code": "TIMEOUT", "maybe_sent": True}])

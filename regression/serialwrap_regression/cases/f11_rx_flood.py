@@ -146,6 +146,7 @@ def f11_flood_probe_classified(ctx):
 
     # 命令必定先逾時（救援的 Ctrl-C 被忽略），洪水繼續到 _FLOOD_S 為止。
     started = time.monotonic()
+    flood: dict = {}
     try:
         # 提交也在保護範圍內：回應遺失時命令可能已經送出。
         flood = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", _FLOOD_CMD, "--cmd-timeout", "8", timeout=30.0)
@@ -177,6 +178,9 @@ def f11_flood_probe_classified(ctx):
                                 category="environment", reason_code="flood_command_not_finished")
     except BaseException:
         # 收尾再失敗也不蓋掉原本的例外；_settle 會先等洪水時間過完才查詢。
+        with contextlib.suppress(Exception):
+            if flood.get("cmd_id"):
+                ctx.sw.run("cmd", "cancel", "--cmd-id", str(flood["cmd_id"]))
         with contextlib.suppress(Exception):
             _settle(ctx, com, time.monotonic() + _FLOOD_S + 10.0)
         raise
@@ -210,6 +214,11 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
                 "FAIL",
                 reason=f"洪水中（rx_bytes_last_10s={metric!r}）self-test 仍判 {cls}（#153 回歸：洪水與死線擠同一碼）",
                 category="test", reason_code="flood_misclassified")
+        if cls in ("TARGET_UNRESPONSIVE", "ATTACHED_NOT_READY") and any(
+                isinstance(m, (int, float)) and m >= _FLOOD_THRESHOLD for m in (before, metric)):
+            # 前後只有一邊、或只略超過閾值：可疑但不能定論，不讓後面的 attach 蓋過去。
+            return CaseResult("SKIP", reason=f"self-test 判 {cls}，RX 指標（{before!r}、{metric!r}）不足以認定當時已超閾",
+                              category="environment", reason_code="flood_classification_ambiguous")
         if cls == "RX_FLOOD":
             break
         time.sleep(2.0)
