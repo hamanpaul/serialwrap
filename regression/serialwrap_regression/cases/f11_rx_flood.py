@@ -33,6 +33,15 @@ def _case(id, title, issues, hints=(), requires=(), destructive=False):
 # 避免 import 受測物造成 pinned CLI 與 repo 版本混淆）。
 _FLOOD_THRESHOLD = 20_000
 
+# 洪水的秒數：要涵蓋命令逾時、三次 self-test 與 attach，之後自己結束。
+_FLOOD_S = 90
+# 洪水佔住前景 shell 並忽略 Ctrl-C，期間探測一定得不到提示符。放在背景時 shell 仍會回應，輸出慢的板子每次探測都擠得過去。
+_FLOOD_CMD = (
+    "(trap '' INT; P=FFFFFFFFFF; P=$P$P$P$P$P; P=$P$P$P$P; "
+    f"e=$(($(date +%s)+{_FLOOD_S})); while [ $(date +%s) -lt $e ]; do "
+    "for i in 1 2 3 4 5 6 7 8 9; do echo $i $P; done; done)"
+)
+
 
 def _rx_metric(session: dict) -> object:
     return session.get("rx_bytes_last_10s")
@@ -132,15 +141,9 @@ def f11_flood_probe_classified(ctx):
                 category="test", reason_code="rx_metric_missing")
             return result
 
-        # 3. 造有界洪水（首輪驗收調校）：短行 echo 受板端 shell 逐次開銷限制、吞吐變異大
-        #    （首驗兩次 SKIP：一次沒建立、一次 probe 從縫隙擠過）——改長行密集洪水：
-        #    200 字元 payload 純 shell 字串自乘（busybox 相容、無 printf %0.s 依賴），
-        #    8000 行×~206B≈1.6MB，115200 線速下飽和 ~140s，probe 縫隙大幅縮小。
-        flood = ctx.sw.run(
-            "cmd", "submit", "--selector", com,
-            "--cmd", "P=FFFFFFFFFF; P=$P$P$P$P$P; P=$P$P$P$P; "
-                     "for i in $(seq 1 8000); do echo $i $P; done &",
-            "--cmd-timeout", "8", timeout=30.0)
+        # 3. 造有界洪水。命令必定先逾時（救援的 Ctrl-C 被忽略），洪水繼續到 _FLOOD_S 為止。
+        flood = ctx.sw.run("cmd", "submit", "--selector", com, "--cmd", _FLOOD_CMD,
+                           "--cmd-timeout", "8", timeout=30.0)
         ctx.note("flood-submit.json", str(flood))
 
         # 4. 確認洪水建立：<=20s 內 rx_bytes_last_10s 達閾值（長行洪水爬升較快，
@@ -163,10 +166,12 @@ def f11_flood_probe_classified(ctx):
 
         # 5. 洪水中 self-test（<=3 次、間隔 2s）。oracle O1：誤導碼不得再現。
         ok_count = 0
+        seen: list[str] = []
         for attempt in range(3):
             st = ctx.sw.run("session", "self-test", "--selector", com, timeout=60.0)
             ctx.note(f"selftest-during-flood-{attempt}.json", str(st))
             cls = st.get("classification")
+            seen.append(str(cls or st.get("error_code")))
             metric = _rx_metric(ctx.sw.session(com))
             over = isinstance(metric, (int, float)) and metric >= _FLOOD_THRESHOLD
             if cls in ("TARGET_UNRESPONSIVE", "ATTACHED_NOT_READY") and over:
@@ -197,6 +202,7 @@ def f11_flood_probe_classified(ctx):
             metric = _rx_metric(ctx.sw.session(com))
         over = isinstance(metric, (int, float)) and metric >= _FLOOD_THRESHOLD
         code = str(att.get("error_code") or "")
+        seen += [code, str(att_session.get("last_error") or "")]
         if code == "PROMPT_UNAVAILABLE" and over:
             result = CaseResult(
                 "FAIL",
@@ -210,7 +216,7 @@ def f11_flood_probe_classified(ctx):
                 category="test", reason_code="rx_metric_zero_during_flood")
             return result
 
-        # 7. 排空：輪詢指標退回閾值下（長行洪水 ~1.6MB、飽和 ~140s，deadline 240s）。
+        # 7. 排空：輪詢指標退回閾值下。
         drain_deadline = time.monotonic() + 240.0
         while time.monotonic() < drain_deadline:
             metric = _rx_metric(ctx.sw.session(com))
@@ -218,6 +224,12 @@ def f11_flood_probe_classified(ctx):
                 break
             time.sleep(2.0)
         ctx.note("post-drain-session.json", str(ctx.sw.session(com)))
+        if "RX_FLOOD" not in seen:
+            # 只回 SESSION_BUSY 之類的結果沒有測到分類，不能當作通過。
+            result = CaseResult(
+                "SKIP", reason=f"洪水中沒有觀察到 RX_FLOOD 分類（{seen!r}），本輪不可判定",
+                category="environment", reason_code="flood_classification_not_observed")
+            return result
         result = CaseResult("PASS")
         return result
     finally:
