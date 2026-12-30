@@ -208,7 +208,7 @@ _FILE_BYTES = 64 * 1024
 _CHUNK_BYTES = 192  # prplOS console 單行約 505 字元就截斷；預設 512 bytes 的分段放不下
 # 實際解碼成功且有 md5sum 才算可用；標記由板端算出，指令回顯不會誤認。保持短指令，避免超過 console 行長上限。
 _TOOLS_PROBE = (
-    "c=c3ctcHJvYmU=; which md5sum >/dev/null 2>&1 && "
+    "c=c3ctcHJvYmU=; md5sum </dev/null >/dev/null 2>&1 && "
     "case \"$(echo $c|base64 -d 2>/dev/null)$(printf %s $c|openssl enc -base64 -d -A 2>/dev/null)\" in "
     "sw-probe*) echo TOOLS_OK_$((6*7));; esac; echo TOOLS_CHECKED_$((6*7))"
 )

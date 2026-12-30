@@ -79,7 +79,7 @@ def test_push_lines_fit_the_prpl_console(tmp_path):
     (("base64", "md5sum"), True), (("openssl", "md5sum"), True), (("md5sum",), False), (("base64",), False),
 ], ids=["base64", "openssl_only", "no_codec", "no_md5sum"])
 def test_probe_runs_in_a_real_shell(tmp_path, tools, usable):
-    for name in ("which", *tools):
+    for name in tools:
         found = shutil.which(name)
         if found is None:
             pytest.skip(f"主機沒有 {name}")
