@@ -11,6 +11,7 @@ console 正確回收不留假性佔用（#53 #11）、第二 console 不搶 owne
 """
 from __future__ import annotations
 
+import subprocess
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -53,7 +54,10 @@ def _await_terminal(ctx, cmd_id, *, timeout_s: float, poll_s: float = 0.5) -> di
     deadline = time.monotonic() + timeout_s
     last: dict = {}
     while time.monotonic() < deadline:
-        st = ctx.sw.run("cmd", "status", "--cmd-id", str(cmd_id))
+        try:
+            st = ctx.sw.run("cmd", "status", "--cmd-id", str(cmd_id))
+        except subprocess.TimeoutExpired:
+            continue
         last = st.get("command") or {}
         if last.get("status") in ("done", "error", "timeout"):
             return last

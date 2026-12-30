@@ -155,6 +155,9 @@ def f11_flood_probe_classified(ctx):
             _settle(ctx, com, time.monotonic() + _FLOOD_S + 10.0)
             return CaseResult("FAIL", reason=f"洪水命令沒有確認受理：{str(flood)[:200]}",
                               category="environment", reason_code="submit_precondition_failed")
+        if flood.get("status") == "pending_human":
+            return CaseResult("SKIP", reason="human 行尚未送出，洪水命令沒有執行", category="environment",
+                              reason_code="flood_blocked_by_human_line")
         # 等命令逾時與救援結束：之前的探測只會得到 SESSION_BUSY，測不到分類。
         status = ""
         while status not in _TERMINAL and time.monotonic() < started + 30.0:
@@ -162,6 +165,9 @@ def f11_flood_probe_classified(ctx):
             reply = ctx.sw.run("cmd", "status", "--cmd-id", str(flood.get("cmd_id")))
             status = str((reply.get("command") or {}).get("status") or "")
         ctx.note("flood-command-end.json", status)
+        if status not in _TERMINAL:
+            # 還在排隊就取消，免得案例結束後才開始輸出。
+            ctx.note("flood-cancel.json", str(ctx.sw.run("cmd", "cancel", "--cmd-id", str(flood.get("cmd_id")))))
         # 命令可能排隊後才送出，所以洪水的結束時間從這裡起算，寧可多等。
         ended_at = time.monotonic()
         if status in _TERMINAL:

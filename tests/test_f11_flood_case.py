@@ -33,6 +33,9 @@ class _Cli:
         if action == "submit":
             self.flowing = self.submit_ok
             return {"ok": True, "cmd_id": "c1"} if self.submit_ok else {"ok": False, "error_code": "SESSION_BUSY"}
+        if action == "cancel":
+            self.canceled = True
+            return {"ok": True}
         if action == "status":
             return {"ok": True, "command": {"status": self.status}}
         if action == "attach":
@@ -141,6 +144,18 @@ def test_unconfirmed_submit_waits_for_a_possible_flood(monkeypatch, reply):
     result = _run(monkeypatch, cli)
     assert (result.verdict, result.reason_code) == ("FAIL", "submit_precondition_failed")
     assert cli.now[0] >= 100
+
+
+def test_pending_human_never_floods(monkeypatch):
+    cli = _Cli(_FLOOD_TEST, _attach())
+    cli.run = lambda *_a, **_k: {"ok": True, "cmd_id": "c1", "status": "pending_human"}
+    result = _run(monkeypatch, cli)
+    assert (result.verdict, result.reason_code, cli.now[0]) == ("SKIP", "flood_blocked_by_human_line", 0)
+
+
+def test_unfinished_command_is_canceled(monkeypatch):
+    cli = _Cli(_FLOOD_TEST, _attach(), status="accepted")
+    assert _run(monkeypatch, cli).reason_code == "flood_command_not_finished" and cli.canceled
 
 
 def test_self_test_error_code_is_not_a_classification(monkeypatch):
