@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import time
 
 from realhw.harness import CaseResult
@@ -44,7 +45,7 @@ _FLOOD_CMD = (
     f"e=$((${{u%%.*}}+{_FLOOD_S})); while [ ${{u%%.*}} -lt $e ] && [ $n -lt {_FLOOD_MAX_BATCHES} ]; do "
     "for i in 1 2 3 4 5 6 7 8 9; do echo $i $P; done; n=$((n+1)); read u r </proc/uptime; done)"
 )
-# 分類與回應裡的指標不是同一瞬間取樣；超出閾值一成以上才拿來認定誤分類。
+# 分類與回應裡的指標不是同一瞬間取樣；探測前後都超出閾值一成以上才拿來認定誤分類。
 _CLEARLY_FLOODED = _FLOOD_THRESHOLD * 1.1
 _TERMINAL = ("done", "error", "timeout", "canceled")
 _MISLEADING_ATTACH = ("PROMPT_UNAVAILABLE",)
@@ -162,7 +163,9 @@ def f11_flood_probe_classified(ctx):
             result = CaseResult("SKIP", reason=f"命令 30 秒內沒有結束（status={status!r}）",
                                 category="environment", reason_code="flood_command_not_finished")
     except BaseException:
-        _settle(ctx, com, time.monotonic() + _FLOOD_S + 10.0)
+        # 收尾再失敗也不蓋掉原本的例外；_settle 會先等洪水時間過完才查詢。
+        with contextlib.suppress(Exception):
+            _settle(ctx, com, time.monotonic() + _FLOOD_S + 10.0)
         raise
     problem = _settle(ctx, com, ended_at + _FLOOD_S + 10.0)
     # 既有的 FAIL 保留較具體的原因；SKIP 時板子沒恢復同樣要報。
@@ -181,13 +184,14 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
     # 2. 洪水中 self-test（<=3 次、間隔 2s）。oracle O1：誤導碼不得再現。
     seen: list[str] = []
     for attempt in range(3):
+        before = _rx_metric(ctx.sw.session(com))
         st = ctx.sw.run("session", "self-test", "--selector", com, timeout=60.0)
         ctx.note(f"selftest-during-flood-{attempt}.json", str(st))
         cls = st.get("classification")
         seen.append(str(cls or st.get("error_code")))
         # 用同一次回應的指標；另外查詢的數值晚了一點，可能剛好越過閾值。
         metric = _rx_metric(st) if "rx_bytes_last_10s" in st else _rx_metric(st.get("session") or {})
-        over = isinstance(metric, (int, float)) and metric >= _CLEARLY_FLOODED
+        over = _clearly_flooded(before, metric)
         if cls in ("TARGET_UNRESPONSIVE", "ATTACHED_NOT_READY") and over:
             return CaseResult(
                 "FAIL",
@@ -201,6 +205,7 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
                           category="environment", reason_code="flood_probe_survived")
 
     # 3. 洪水中 attach。oracle O1'：PROMPT_UNAVAILABLE＋超閾＝誤分類；O3：指標非零。
+    before = _rx_metric(ctx.sw.session(com))
     att = ctx.sw.run("session", "attach", "--selector", com, timeout=60.0)
     ended = time.monotonic() - started >= _FLOOD_S
     ctx.note("attach-during-flood.json", str(att))
@@ -214,7 +219,8 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
     if ended:
         return CaseResult("SKIP", reason=f"attach 返回時洪水已超過 {_FLOOD_S} 秒，本輪不可判定",
                           category="environment", reason_code="flood_ended_early")
-    if any(code in _MISLEADING_ATTACH for code in codes) and flowing and metric >= _CLEARLY_FLOODED:
+    misleading = any(code in _MISLEADING_ATTACH for code in codes)
+    if misleading and _clearly_flooded(before, metric):
         return CaseResult(
             "FAIL", reason=f"洪水中（rx_bytes_last_10s={metric!r}）attach 仍回 {codes!r}（#153 回歸）",
             category="test", reason_code="flood_misclassified")
@@ -222,6 +228,9 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
         return CaseResult(
             "FAIL", reason=f"洪水進行中 rx_bytes_last_10s={metric!r}（期望非零，#153 回歸：RX 指標不誠實）",
             category="test", reason_code="rx_metric_zero_during_flood")
+    if misleading:
+        return CaseResult("SKIP", reason=f"attach 回 {codes!r}，但前後 RX 指標（{before!r}、{metric!r}）不足以認定當時已超閾",
+                          category="environment", reason_code="flood_classification_ambiguous")
     if "RX_FLOOD" not in seen + codes:
         # 只回 SESSION_BUSY 之類的結果沒有測到分類，不能當作通過。
         return CaseResult("SKIP", reason=f"洪水中沒有觀察到 RX_FLOOD 分類（{seen + codes!r}），本輪不可判定",
@@ -229,15 +238,19 @@ def _during_flood(ctx, com: str, started: float) -> CaseResult:
     return CaseResult("PASS")
 
 
+def _clearly_flooded(*metrics) -> bool:
+    return all(isinstance(m, (int, float)) and m >= _CLEARLY_FLOODED for m in metrics)
+
+
 def _settle(ctx, com: str, not_before: float) -> CaseResult | None:
     """等洪水時間過去且排空、session 自癒回 READY（oracle O4）並完成一次命令往返；任一不成立回 FAIL。"""
-    # 洪水中的短暫停頓也會讓指標低於閾值，所以還要等到 not_before（洪水時間過完、指標的 10 秒視窗清空）。
-    deadline = time.monotonic() + 240.0
+    # 洪水中的短暫停頓也會讓指標低於閾值，查詢也可能失敗；先等到 not_before（洪水時間過完、10 秒視窗清空）。
+    time.sleep(max(0.0, not_before - time.monotonic()))
+    deadline = time.monotonic() + 140.0
     drained = False
     while not drained and time.monotonic() < deadline:
         metric = _rx_metric(ctx.sw.session(com))
-        drained = (time.monotonic() >= not_before and isinstance(metric, (int, float))
-                   and metric < _FLOOD_THRESHOLD)
+        drained = isinstance(metric, (int, float)) and metric < _FLOOD_THRESHOLD
         if not drained:
             time.sleep(2.0)
     ctx.note("post-drain-session.json", str(ctx.sw.session(com)))
@@ -251,7 +264,7 @@ def _settle(ctx, com: str, not_before: float) -> CaseResult | None:
     ctx.note("final-roundtrip.json", str(echo))
     ctx.note("final-session.json", str(ctx.sw.session(com)))
     if not drained:
-        code, reason = "flood_not_drained", "240 秒內 RX 指標沒有退回閾值下"
+        code, reason = "flood_not_drained", "洪水時間過後 140 秒內 RX 指標沒有退回閾值下"
     elif not healed:
         code, reason = "not_ready_after_drain", f"排空後未自癒回 READY（recover 後{'恢復' if ready else '仍未恢復'}，#153 回歸）"
     elif echo.get("status") != "done" or "f11-42-usable" not in str(echo.get("stdout") or ""):

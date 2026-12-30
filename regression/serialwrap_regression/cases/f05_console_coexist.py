@@ -524,8 +524,6 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
                     return CaseResult("SKIP", reason="reboot 後 boot quiet 未在 boot_wait_s 內清空，無法判定回放",
                                       category="environment", reason_code="boot_not_ready")
             time.sleep(3)
-            # 在途命令怎麼結束：逾時救援也會清掉暫存按鍵，人工判讀時要分得出來。
-            ctx.note(f"stale-{tag}-command-end.json", str(ctx.sw.run("cmd", "status", "--cmd-id", str(cmd_id))))
         else:
             _await_terminal(ctx, cmd_id, timeout_s=15.0)
             time.sleep(2)  # 等 resume_interactive() flush 完成
@@ -533,6 +531,11 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
         ctx.note(f"stale-{tag}-pane.txt", pane)
         wal_hits, wal_problems = _wal_stale_tx(cursor)
         ctx.note(f"stale-{tag}-wal.json", str({"stale_tx": wal_hits, "problems": wal_problems}))
+        if reboot:
+            # 在途命令怎麼結束：逾時救援也會清掉暫存按鍵，人工判讀時要分得出來。先留畫面與 WAL 再等終態，
+            # 免得收尾混進觀察；也不讓在途命令拖到下一個案例。
+            end = _await_terminal(ctx, cmd_id, timeout_s=_REBOOT_CMD_TIMEOUT_S + 10.0)
+            ctx.note(f"stale-{tag}-command-end.json", str(end))
         return {
             "pane": pane,
             "capture_truncated": truncated,
