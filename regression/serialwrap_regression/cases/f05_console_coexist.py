@@ -546,6 +546,9 @@ def _stale_arm(ctx: Any, com: str, *, reboot: bool, boot_wait_s: float) -> dict[
             late_hits, late_problems = _wal_stale_tx(cursor)
             ctx.note(f"stale-{tag}-wal-after-command.json", str({"stale_tx": late_hits, "problems": late_problems}))
             wal_hits, wal_problems = max(wal_hits, late_hits), wal_problems or late_problems
+            late_pane, late_truncated = ctx.tmux.capture_history(ses)
+            ctx.note(f"stale-{tag}-pane-after-command.txt", late_pane)
+            pane, truncated = pane + "\n" + late_pane, truncated or late_truncated
             # 已經看到回放就交給 oracle 判 FAIL，不用 SKIP 蓋掉。
             if not cleared and not wal_hits and _STALE_MARK not in strip_ansi(pane):
                 return CaseResult("SKIP", reason="reboot 後 boot quiet 未在 boot_wait_s 內清空，無法判定回放",
