@@ -15,14 +15,17 @@ pytestmark = [pytest.mark.core_portable, pytest.mark.memory_only]
 
 
 class _Cli:
-    """洪水在 attach 之後排空；stuck 時不排空，healed 為假時只有 recover 之後才 READY。"""
+    rx = 30_000
+    """洪水在 attach 之後或第 90 秒排空；stuck 時不排空，healed 為假時只有 recover 之後才 READY。"""
 
-    def __init__(self, self_test, attach, *, stuck=False, healed=True, stdout="f11-console-usable", submit_ok=True):
+    def __init__(self, self_test, attach, *, stuck=False, healed=True, stdout="f11-42-usable", submit_ok=True,
+                 status="error"):
         self.self_test, self.attach, self.stuck, self.healed = self_test, attach, stuck, healed
-        self.stdout, self.submit_ok, self.flowing = stdout, submit_ok, False
+        self.stdout, self.submit_ok, self.flowing, self.status = stdout, submit_ok, False, status
 
     def session(self, _com):
-        return {"state": "READY", "rx_bytes_last_10s": 30_000 if self.flowing else 0}
+        flowing = self.flowing and (self.stuck or self.now[0] < 90)
+        return {"state": "READY", "rx_bytes_last_10s": 30_000 if flowing else 0}
 
     def run(self, *argv, **_kwargs):
         action = argv[1]
@@ -30,7 +33,7 @@ class _Cli:
             self.flowing = self.submit_ok
             return {"ok": self.submit_ok, "cmd_id": "c1"}
         if action == "status":
-            return {"ok": True, "command": {"status": "error"}}
+            return {"ok": True, "command": {"status": self.status}}
         if action == "attach":
             self.flowing = self.stuck
             return self.attach
@@ -38,7 +41,7 @@ class _Cli:
             self.healed = True
             return {"ok": True}
         self.flowing = self.flowing and self.self_test["classification"] != "OK"
-        return self.self_test
+        return {**self.self_test, "session": {"rx_bytes_last_10s": self.rx}}
 
     def wait_state(self, *_args, **_kwargs):
         return self.healed
@@ -56,21 +59,32 @@ def _attach(last_error=None):
             "session": {"last_error": last_error, "rx_bytes_last_10s": 30_000}}
 
 
+def _low(cli):
+    """判定當下的指標低於閾值，之後查 session 才越過。"""
+    cli.rx = 19_800
+    return cli
+
+
 @pytest.mark.parametrize(("cli", "verdict", "code"), [
     (_Cli(_FLOOD_TEST, _attach()), "PASS", ""),
     (_Cli(_BUSY, _attach("RX_FLOOD")), "PASS", ""),
     (_Cli(_BUSY, _attach()), "SKIP", "flood_classification_not_observed"),
     (_Cli({"classification": "OK"}, _attach()), "SKIP", "flood_probe_survived"),
     (_Cli({"classification": "TARGET_UNRESPONSIVE"}, _attach(), stuck=True), "FAIL", "flood_misclassified"),
+    (_low(_Cli({"classification": "TARGET_UNRESPONSIVE"}, _attach())), "SKIP", "flood_classification_not_observed"),
+    (_Cli(_FLOOD_TEST, _attach(), status="running"), "SKIP", "flood_command_not_finished"),
+    (_Cli(_FLOOD_TEST, _attach(), status=None), "SKIP", "flood_command_not_finished"),
+    (_Cli(_FLOOD_TEST, _attach(), stdout="echo f11-$((6*7))-usable"), "FAIL", "console_unusable_after_drain"),
     (_Cli(_FLOOD_TEST, _attach("PROMPT_UNAVAILABLE")), "FAIL", "flood_misclassified"),
     (_Cli(_FLOOD_TEST, _attach(), stuck=True), "FAIL", "flood_not_drained"),
     (_Cli(_FLOOD_TEST, _attach(), healed=False), "FAIL", "not_ready_after_drain"),
     (_Cli(_FLOOD_TEST, _attach(), stdout=""), "FAIL", "console_unusable_after_drain"),
     (_Cli(_FLOOD_TEST, _attach(), submit_ok=False), "FAIL", "submit_precondition_failed"),
 ], ids=["self_test_flood", "attach_flood", "only_busy", "probe_survived", "self_test_misleading",
+        "below_threshold_at_decision", "command_running", "status_unknown", "only_echo",
         "attach_misleading", "never_drains", "needs_recover", "no_roundtrip", "submit_refused"])
 def test_verdict(monkeypatch, cli, verdict, code):
-    now = [0.0]
+    now = cli.now = [0.0]
     monkeypatch.setattr(f11, "time", SimpleNamespace(
         monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s)))
     ctx = SimpleNamespace(cfg={"boards": [{"com": "COM0"}], "timeouts": {"ready_wait_s": 1}},
