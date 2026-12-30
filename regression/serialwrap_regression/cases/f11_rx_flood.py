@@ -44,6 +44,8 @@ _FLOOD_CMD = (
     f"e=$((${{u%%.*}}+{_FLOOD_S})); while [ ${{u%%.*}} -lt $e ] && [ $n -lt {_FLOOD_MAX_BATCHES} ]; do "
     "for i in 1 2 3 4 5 6 7 8 9; do echo $i $P; done; n=$((n+1)); read u r </proc/uptime; done)"
 )
+# 分類與回應裡的指標不是同一瞬間取樣；超出閾值一成以上才拿來認定誤分類。
+_CLEARLY_FLOODED = _FLOOD_THRESHOLD * 1.1
 _TERMINAL = ("done", "error", "timeout", "canceled")
 _MISLEADING_ATTACH = ("PROMPT_UNAVAILABLE",)
 
@@ -144,27 +146,31 @@ def f11_flood_probe_classified(ctx):
     if not flood.get("ok"):
         return CaseResult("FAIL", reason=f"洪水命令未被受理：{flood.get('error_code')!r}",
                           category="environment", reason_code="submit_precondition_failed")
+    # 等命令逾時與救援結束：之前的探測只會得到 SESSION_BUSY，測不到分類。
+    status = ""
+    while status not in _TERMINAL and time.monotonic() < started + 30.0:
+        time.sleep(1.0)
+        reply = ctx.sw.run("cmd", "status", "--cmd-id", str(flood.get("cmd_id")))
+        status = str((reply.get("command") or {}).get("status") or "")
+    ctx.note("flood-command-end.json", status)
+    # 命令可能排隊後才送出，所以洪水的結束時間從這裡起算，寧可多等。
+    flood_over = time.monotonic() + _FLOOD_S
     try:
-        result = _during_flood(ctx, com, str(flood.get("cmd_id")), started)
+        if status in _TERMINAL:
+            result = _during_flood(ctx, com, started)
+        else:
+            result = CaseResult("SKIP", reason=f"命令 30 秒內沒有結束（status={status!r}）",
+                                category="environment", reason_code="flood_command_not_finished")
     finally:
-        problem = _settle(ctx, com, started)
+        problem = _settle(ctx, com, flood_over + 10.0)
     # 既有的 FAIL 保留較具體的原因；SKIP 時板子沒恢復同樣要報。
     return problem if problem is not None and result.verdict != "FAIL" else result
 
 
-def _during_flood(ctx, com: str, cmd_id: str, started: float) -> CaseResult:
-    # 1. 等命令逾時與救援結束：之前的探測只會得到 SESSION_BUSY，測不到分類。
-    deadline = started + 30.0
-    while True:
-        status = str((ctx.sw.run("cmd", "status", "--cmd-id", cmd_id).get("command") or {}).get("status") or "")
-        if status in _TERMINAL or time.monotonic() >= deadline:
-            break
-        time.sleep(1.0)
-    if status not in _TERMINAL:
-        return CaseResult("SKIP", reason=f"命令 30 秒內沒有結束（status={status!r}）", category="environment",
-                          reason_code="flood_command_not_finished")
+def _during_flood(ctx, com: str, started: float) -> CaseResult:
+    # 1. 命令已結束，洪水必須仍在進行。
     metric = _rx_metric(ctx.sw.session(com))
-    ctx.note("flood-established-session.json", f"command={status!r} session={ctx.sw.session(com)}")
+    ctx.note("flood-established-session.json", str(ctx.sw.session(com)))
     if not (isinstance(metric, (int, float)) and metric >= _FLOOD_THRESHOLD):
         return CaseResult(
             "SKIP", reason=f"{com} 命令結束後 rx_bytes_last_10s={metric!r} 未達 {_FLOOD_THRESHOLD}",
@@ -178,8 +184,8 @@ def _during_flood(ctx, com: str, cmd_id: str, started: float) -> CaseResult:
         cls = st.get("classification")
         seen.append(str(cls or st.get("error_code")))
         # 用同一次回應的指標；另外查詢的數值晚了一點，可能剛好越過閾值。
-        metric = _rx_metric(st) or _rx_metric(st.get("session") or {})
-        over = isinstance(metric, (int, float)) and metric >= _FLOOD_THRESHOLD
+        metric = _rx_metric(st) if "rx_bytes_last_10s" in st else _rx_metric(st.get("session") or {})
+        over = isinstance(metric, (int, float)) and metric >= _CLEARLY_FLOODED
         if cls in ("TARGET_UNRESPONSIVE", "ATTACHED_NOT_READY") and over:
             return CaseResult(
                 "FAIL",
@@ -198,15 +204,15 @@ def _during_flood(ctx, com: str, cmd_id: str, started: float) -> CaseResult:
     ctx.note("attach-during-flood.json", str(att))
     att_session = att.get("session") or {}
     codes = [str(att.get("error_code") or ""), str(att_session.get("last_error") or "")]
-    metric = _rx_metric(att_session) or _rx_metric(ctx.sw.session(com))
+    metric = _rx_metric(att_session if "rx_bytes_last_10s" in att_session else ctx.sw.session(com))
     flowing = isinstance(metric, (int, float)) and metric > 0
-    if any(code in _MISLEADING_ATTACH for code in codes) and flowing and metric >= _FLOOD_THRESHOLD:
-        return CaseResult(
-            "FAIL", reason=f"洪水中（rx_bytes_last_10s={metric!r}）attach 仍回 {codes!r}（#153 回歸）",
-            category="test", reason_code="flood_misclassified")
     if ended:
         return CaseResult("SKIP", reason=f"attach 返回時洪水已超過 {_FLOOD_S} 秒，本輪不可判定",
                           category="environment", reason_code="flood_ended_early")
+    if any(code in _MISLEADING_ATTACH for code in codes) and flowing and metric >= _CLEARLY_FLOODED:
+        return CaseResult(
+            "FAIL", reason=f"洪水中（rx_bytes_last_10s={metric!r}）attach 仍回 {codes!r}（#153 回歸）",
+            category="test", reason_code="flood_misclassified")
     if not flowing:
         return CaseResult(
             "FAIL", reason=f"洪水進行中 rx_bytes_last_10s={metric!r}（期望非零，#153 回歸：RX 指標不誠實）",
@@ -218,10 +224,9 @@ def _during_flood(ctx, com: str, cmd_id: str, started: float) -> CaseResult:
     return CaseResult("PASS")
 
 
-def _settle(ctx, com: str, started: float) -> CaseResult | None:
+def _settle(ctx, com: str, not_before: float) -> CaseResult | None:
     """等洪水時間過去且排空、session 自癒回 READY（oracle O4）並完成一次命令往返；任一不成立回 FAIL。"""
-    # 洪水中的短暫停頓也會讓指標低於閾值，所以還要等洪水的時間過完、指標的 10 秒視窗清空。
-    not_before = started + _FLOOD_S + 10.0
+    # 洪水中的短暫停頓也會讓指標低於閾值，所以還要等到 not_before（洪水時間過完、指標的 10 秒視窗清空）。
     deadline = time.monotonic() + 240.0
     drained = False
     while not drained and time.monotonic() < deadline:

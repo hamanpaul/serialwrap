@@ -60,8 +60,8 @@ def _attach(last_error=None):
 
 
 def _low(cli):
-    """判定當下的指標低於閾值，之後查 session 才越過。"""
-    cli.rx = 19_800
+    """指標只比閾值多一點：判定當下可能還沒越過。"""
+    cli.rx = 20_100
     return cli
 
 
@@ -81,7 +81,7 @@ def _low(cli):
     (_Cli(_FLOOD_TEST, _attach(), stdout=""), "FAIL", "console_unusable_after_drain"),
     (_Cli(_FLOOD_TEST, _attach(), submit_ok=False), "FAIL", "submit_precondition_failed"),
 ], ids=["self_test_flood", "attach_flood", "only_busy", "probe_survived", "self_test_misleading",
-        "below_threshold_at_decision", "command_running", "status_unknown", "only_echo",
+        "barely_over_threshold", "command_running", "status_unknown", "only_echo",
         "attach_misleading", "never_drains", "needs_recover", "no_roundtrip", "submit_refused"])
 def test_verdict(monkeypatch, cli, verdict, code):
     now = cli.now = [0.0]
