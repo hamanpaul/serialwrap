@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -14,6 +15,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "regression"))
 from serialwrap_regression.cases import f05_console_coexist as f5
 
 pytestmark = [pytest.mark.posix_only, pytest.mark.process_rpc]
+
+
+def _line(shell):
+    """讀一行，10 秒沒有就失敗：行為退化時要報錯，不能卡住整套測試。"""
+    assert select.select([shell.stdout], [], [], 10)[0], "10 秒內沒有輸出"
+    return shell.stdout.readline()
 
 
 @pytest.mark.parametrize("reboot_cmd", ["reboot", "reboot &", "sync; reboot -f;"])
@@ -30,19 +37,17 @@ def test_command_is_valid_shell(reboot_cmd):
 def test_hold_against_signals(trap, sig, survives):
     """外層 shell 代表互動 shell（收到信號仍存活）；子 shell 用 cat 代替 sleep，就緒與存活都由管線往返確認。"""
     shell = subprocess.Popen(["sh", "-c", f"trap : TERM INT; ({trap}; echo up; exec cat); echo prompt"],
-                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
     try:
-        assert shell.stdout.readline() == b"up\n"
+        assert _line(shell) == b"up\n"
         shell.stdin.write(b"ready\n")
-        shell.stdin.flush()
-        assert shell.stdout.readline() == b"ready\n"   # cat 已在執行
+        assert _line(shell) == b"ready\n"   # cat 已在執行
         os.killpg(shell.pid, sig)
         if survives:
             shell.stdin.write(b"alive\n")
-            shell.stdin.flush()
-            assert shell.stdout.readline() == b"alive\n"
+            assert _line(shell) == b"alive\n"
         else:
-            assert shell.stdout.readline() == b"prompt\n"
+            assert _line(shell) == b"prompt\n"
     finally:
         shell.communicate(timeout=10)
     assert shell.returncode == 0
