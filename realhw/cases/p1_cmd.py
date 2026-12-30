@@ -204,27 +204,38 @@ def p1_cmd_serial(ctx):
     return CaseResult("PASS")
 
 
+_FILE_BYTES = 64 * 1024
+# 解碼、編碼與 md5sum 都實際成功才算可用；標記由板端算出，指令回顯不會誤認。
+_TOOLS_PROBE = (
+    "c=c3ctcHJvYmU=; if which md5sum >/dev/null 2>&1; then "
+    "if [ \"$(echo $c | base64 -d 2>/dev/null)\" = sw-probe ] && [ \"$(printf sw-probe | base64 2>/dev/null)\" = $c ]; "
+    "then echo TOOLS_OK_$((6*7)); "
+    "elif [ \"$(printf %s $c | openssl enc -base64 -d -A 2>/dev/null)\" = sw-probe ] && "
+    "[ \"$(printf sw-probe | openssl enc -base64 2>/dev/null)\" = $c ]; then echo TOOLS_OK_$((6*7)); fi; fi; "
+    "echo TOOLS_CHECKED_$((6*7))"
+)
+
+
 @_case("p1-cmd-file", "UART 檔案 push/pull round-trip＋RPC 不凍結",
        hints=("無 health 子命令：以 daemon status 當輕量 RPC 探針量延遲（#52 歷史病灶 19.8s）",
-              "file.push/pull 走 target 端 `printf|base64 -d`；busybox DUT 常缺 base64，缺則協定不可用",
+              "file.push/pull 在 target 端用 base64，沒有時改用 openssl（#161）；兩者都缺或缺 md5sum 才 SKIP",
+              "檔案 64 KiB：Python daemon 的 pull 受 131072 字元 RX 視窗限制，編碼後放不下 256 KiB",
               "file.* 未在 CLI _LONG_RPC_METHODS（#123 defer）→ 必須顯式全域 --timeout，否則 5s 假逾時",
               "md5 不符先查 UART 傳輸掉字／chunk-size"),
        requires=("two_boards",))
 def p1_cmd_file(ctx):
     ctx.case_dir.mkdir(parents=True, exist_ok=True)
-    # 前置探測：file push/pull 協定依賴 target 端 `base64 -d` 還原分段。busybox
-    # DUT（prplOS/BDK）常無 base64 → 協定寫出空檔（md5 = 空檔），屬環境/部署限制
-    # 而非 serialwrap 缺陷，此類板卡無法驗此案 → SKIP 並註明（#122 實機）。
-    probe = ctx.sw.submit_and_wait("COM0", "printf %s QjY0X09L | base64 -d")  # QjY0X09L=b64("B64_OK")
-    ctx.note("base64-probe.json", str(probe))
-    if "B64_OK" not in (probe.get("stdout") or ""):
-        return CaseResult("SKIP",
-                          reason="target 缺 base64（busybox DUT），file push/pull UART 協定不可用"
-                                 "——known deployed/env limitation（#122）",
-                          category="environment", reason_code="base64_missing")
+    probe = ctx.sw.submit_and_wait("COM0", _TOOLS_PROBE)
+    ctx.note("tools-probe.json", str(probe))
+    if probe.get("status") != "done" or "TOOLS_CHECKED_42" not in (probe.get("stdout") or ""):
+        return CaseResult("FAIL", reason=f"傳檔工具探測沒有完成（status={probe.get('status')!r}）",
+                          category="environment", reason_code="tools_probe_failed")
+    if "TOOLS_OK_42" not in probe["stdout"]:
+        return CaseResult("SKIP", reason="target 沒有可用的 base64／openssl 或缺 md5sum，file push/pull 協定不可用（#122）",
+                          category="environment", reason_code="target_tool_missing")
     fd, local = tempfile.mkstemp(prefix="rhw-", suffix=".bin")
     os.close(fd)
-    data = random.randbytes(256 * 1024)
+    data = random.randbytes(_FILE_BYTES)
     with open(local, "wb") as fh:
         fh.write(data)
     src_md5 = hashlib.md5(data).hexdigest()
@@ -245,10 +256,10 @@ def p1_cmd_file(ctx):
         th = threading.Thread(target=probe, daemon=True)
         th.start()
         try:
-            # 全域 --timeout 120 必須在子命令之前（file.* 不在 CLI LONG_RPC floor，#123 defer）；
-            # subprocess timeout 對齊放大到 180s，避免 client 端 5s 假逾時。
-            push = ctx.sw.run("--timeout", "120", "file", "push", "--selector", "COM0",
-                              "--local", local, "--remote", remote, timeout=180)
+            # 全域 --timeout 必須在子命令之前（file.* 不在 CLI LONG_RPC floor，#123 defer）；echo-ACK 節流下
+            # 64 KiB 估 39～65 秒，留到 180 秒，subprocess 再多 20 秒，避免 client 端假逾時。
+            push = ctx.sw.run("--timeout", "180", "file", "push", "--selector", "COM0",
+                              "--local", local, "--remote", remote, timeout=200)
             ctx.note("push.json", str(push))
         finally:
             stop.set()
@@ -257,8 +268,8 @@ def p1_cmd_file(ctx):
             return CaseResult("FAIL", reason=f"file push 失敗（{push.get('error_code')}）",
                               category="test", reason_code="file_push_failed")
 
-        pull = ctx.sw.run("--timeout", "120", "file", "pull", "--selector", "COM0",
-                          "--remote", remote, "--local", pulled, timeout=180)
+        pull = ctx.sw.run("--timeout", "180", "file", "pull", "--selector", "COM0",
+                          "--remote", remote, "--local", pulled, timeout=200)
         ctx.note("pull.json", str(pull))
         ctx.sw.submit_and_wait("COM0", f"rm -f {remote}")  # 清理板上暫存
         try:
