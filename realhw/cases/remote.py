@@ -214,13 +214,27 @@ _LIVE_HINTS = (
 )
 
 
+_BUNDLE_TARGET = "/opt/sw-bundle"
+
+
+def _peer_bundle() -> tuple[list[str], str]:
+    """容器端 CLI：有 ``SERIALWRAP_CLI_BUNDLE_DIR`` 就掛入並使用受測安裝包（同拓樸腳本），否則用映像內建的指令。"""
+    source = os.environ.get("SERIALWRAP_CLI_BUNDLE_DIR")
+    if not source:
+        return [], "serialwrap"
+    return (["--mount", f"type=bind,source={Path(source).resolve()},target={_BUNDLE_TARGET},readonly"],
+            f"{_BUNDLE_TARGET}/bin/serialwrap")
+
+
 def _ensure_image(ctx) -> str | None:
     chk = subprocess.run(["docker", "image", "inspect", _IMAGE_TAG],
                          capture_output=True, text=True)
     if chk.returncode == 0:
         return None
     root = Path(__file__).resolve().parents[2]
-    bld = subprocess.run(["docker", "build", "-t", _IMAGE_TAG, str(root)],
+    dockerfile = os.environ.get("DOCKERFILE")  # 與拓樸腳本同一個變數
+    bld = subprocess.run(["docker", "build", "-t", _IMAGE_TAG,
+                          *(["-f", dockerfile] if dockerfile else []), str(root)],
                          capture_output=True, text=True, timeout=1800)
     ctx.note("image-build.log", (bld.stdout or "") + "\n" + (bld.stderr or ""))
     if bld.returncode != 0:
@@ -232,7 +246,7 @@ def _start_ssh_peer(ctx, tag: str) -> tuple[str, str, Path | None]:
     resource_tag = _resource_tag()
     name = f"{_LIVE_PREFIX}-{tag}-{os.getpid()}" + ("" if resource_tag is None else f"-{resource_tag}")
     subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True)
-    run = subprocess.run(["docker", "run", "-d", "--init", "--name", name, _IMAGE_TAG,
+    run = subprocess.run(["docker", "run", "-d", "--init", "--name", name, *_peer_bundle()[0], _IMAGE_TAG,
                           "sleep", "infinity"], capture_output=True, text=True)
     if run.returncode != 0:
         return name, "", None
@@ -276,7 +290,7 @@ def _remote_open(ctx, ip: str, key: Path) -> dict:
 
 
 def _agent_exec(name: str, *sub: str, timeout: float = 60.0) -> dict:
-    cp = subprocess.run(["docker", "exec", "-u", "tester", name, "serialwrap",
+    cp = subprocess.run(["docker", "exec", "-u", "tester", name, _peer_bundle()[1],
                          "--endpoint", f"tcp://127.0.0.1:{_LIVE_PORT}", *sub],
                         capture_output=True, text=True, timeout=timeout)
     out = cp.stdout.strip()
