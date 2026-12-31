@@ -161,6 +161,7 @@ bundle_is_retired() {
   local version_dir="${manifests[0]%/*}"
   [[ ! -e "$version_dir/py" && ! -L "$version_dir/py" ]] || return 1
   text="$(tr -d '[:space:]' < "${manifests[0]}")" || return 1
+  [[ "$text" != *'"stage":"rust-'* && "$text" == *'"state_schema":"'* ]] || return 1
   [[ "$text" != *'"dev_build":'* ]] || return 1  # 開發用候選包不觸發免 Python 與清理
   [[ "$text" == *'"retirement":{"python_daemon":"removed"}'* && "$text" == *'"stage":"3"'* ]]
 }
@@ -207,7 +208,12 @@ resolve_latest() {
 
 # ---------- 暫存目錄 ----------
 WORK=""
+RENAMED_FROM=""
+RENAMED_TO=""
 cleanup() {
+  if [[ -n "$RENAMED_TO" && -d "$RENAMED_TO" && ! -e "$RENAMED_FROM" ]]; then
+    mv -T -- "$RENAMED_TO" "$RENAMED_FROM" || true
+  fi
   if [[ -n "$WORK" && -d "$WORK" ]]; then
     rm -rf -- "$WORK"
   fi
@@ -396,6 +402,11 @@ relative_argv_users() {
     { mapfile -t -d '' -n 2 argv < "$proc/cmdline"; } 2>/dev/null || continue
     for arg in "${argv[@]}"; do
       [[ "$arg" == */* && "$arg" != /* ]] || continue
+      # 行程啟動後可能換過工作目錄，還原不了：相對路徑看起來就是舊 venv 時一律當成使用中。
+      if [[ "/$arg" == */venvs/serialwrap/* || "$arg" == serialwrap/bin/* ]]; then
+        printf '%s/argv\n' "$proc"
+        continue
+      fi
       cwd="$(readlink -- "$proc/cwd" 2>/dev/null)" || continue
       path="$(realpath -ms -- "$cwd/$arg" 2>/dev/null)" || continue
       for dir in "$@"; do
@@ -410,7 +421,10 @@ relative_argv_users() {
 venv_is_serialwrap() {
   local text package
   text="$(tr -d '[:space:]' < "$1/pipx_metadata.json" 2>/dev/null)" || return 1
-  [[ "$text" == *'"package":"serialwrap"'* ]] || return 1
+  # 只看 main_package 自己的 package：別的套件可能以 `pipx inject` 加入 serialwrap。
+  [[ "$text" == *'"main_package":{'* ]] || return 1
+  text="${text#*'"main_package":{'}"
+  [[ "$text" == *'"package":"'* && "${text#*'"package":"'}" == 'serialwrap"'* ]] || return 1
   for package in "$1"/lib/python*/site-packages/sw_core; do
     [[ -d "$package" ]] && return 0
   done
@@ -438,6 +452,7 @@ remove_legacy_venv() {
   users="$(venv_users "$venv" "$real" | paste -sd, -)"
   if [[ -z "$users" ]]; then
     aside="$parent/.serialwrap-removing.$$"
+    RENAMED_FROM="$real" RENAMED_TO="$aside"  # 複查期間被中斷時由 cleanup 改回原名
     if [[ -e "$aside" || -L "$aside" ]] || ! mv -T -- "$real" "$aside" 2>/dev/null; then
       keep_legacy "$venv" "無法改名，請自行執行 \`pipx uninstall serialwrap\`"
       return 0
@@ -447,6 +462,7 @@ remove_legacy_venv() {
       keep_legacy "$aside" "仍有行程使用中（PID ${users}），且無法改回原名 $real"
       return 0
     fi
+    RENAMED_TO=""
   fi
   if [[ -n "$users" ]]; then
     keep_legacy "$venv" "仍有行程使用中（PID ${users}）；結束後可執行 \`pipx uninstall serialwrap\`"
@@ -461,7 +477,9 @@ remove_legacy_venv() {
   if [[ -n "${PIPX_BIN_DIR:-}" ]]; then
     for name in "${ENTRY_NAMES[@]}"; do
       link="$(readlink -- "$PIPX_BIN_DIR/$name" 2>/dev/null)" || continue
-      if [[ "$link" == "$venv/"* || "$link" == "$real/"* ]]; then rm -f -- "$PIPX_BIN_DIR/$name"; fi
+      if [[ "$link" == "$venv/"* || "$link" == "$real/"* ]]; then
+        rm -f -- "$PIPX_BIN_DIR/$name" 2>/dev/null || log "舊入口已失效但無法移除，請自行刪除：$PIPX_BIN_DIR/$name"
+      fi
     done
   fi
   log "已移除舊版 pipx 安裝（legacy pipx install removed）：$venv"
