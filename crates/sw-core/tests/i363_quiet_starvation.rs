@@ -1205,36 +1205,22 @@ fn i363_deadline_after_candidate_midline_log_no_rescue_default() {
     deadline_after_candidate_row(PRPL, PRPL_PROMPT);
 }
 
-/// log 以換行開頭、行尾不換行：每個快照都停在半行，C 到期後也沒有可採用的快照，期限以 U 結算。
+/// log 以換行開頭、行尾不換行：每個快照都停在半行，期限以 U 結算。
+/// `continuous=true` 時 log 持續到期限，但 prompt 出現後未滿 C（滿 C 者見 `i474_h11`）；
 /// `continuous=false` 時只有一筆、之後完全安靜；停在半行不清除 t_c，結果相同。
 fn newline_led_log_row(continuous: bool) {
     let h = product_rig(&profile_with_regex(LOOSE_SHELL), READY_PROMPT);
     answer_rescue(&h);
     let mut r = Rig::start(h, Q_115200, "printf X", |_| {});
-    let (tp, deadline) = (r.t0 + MS, r.t0 + 2_000 * MS);
+    let deadline = r.t0 + 2_000 * MS;
+    let tp = if continuous { deadline - 450 * MS } else { r.t0 + MS };
     assert!(r.publish(tp, RESPONSE));
-    let last = if continuous { 43 } else { 0 };
+    let last = if continuous { 8 } else { 0 };
     for k in 0..=last {
-        let log = format!("\r\nKDBG:tick:{k}");
         let at = tp + 45 * MS * (k as u64 + 1);
-        if at < tp + CAP {
-            assert!(!r.publish(at, log.as_bytes()), "停在半行（k={k}）");
-            continue;
-        }
-        // 上限已到：不再逐批停住，改由採用路徑判定「沒有可採用的快照」。
-        advance_to(&r.h, at);
-        r.h.inject_rx_reader_processed(log.as_bytes());
-        r.release();
-        r.wait_event(LineQuietEvent::NoCandidate { at_ns: at });
-        r.assert_running("停在半行，上限到期也不採用");
+        assert!(!r.publish(at, format!("\r\nKDBG:tick:{k}").as_bytes()), "停在半行（k={k}）");
     }
-    let record = if r.held {
-        r.times_out_at(deadline)
-    } else {
-        advance_to(&r.h, deadline);
-        r.wait_event(LineQuietEvent::DeadlineClassified { at_ns: deadline });
-        r.h.wait_done(&r.id)
-    };
+    let record = r.times_out_at(deadline);
     r.assert_uncertain(&record, &format!("X\n\n{}", noise_lines(0..=last)));
     let anchor = tp + 45 * MS * (last as u64 + 1);
     r.assert_meta("deadline", "middle", MIDDLE_DEADLINE, Q_115200, anchor, deadline);
@@ -1757,4 +1743,225 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
     let record = r.h.wait_done(&r.id);
     r.assert_uncertain(&record, &format!("X\n{}", "ab#".repeat(20_000 + rounds)));
     r.assert_tx_only(b"printf X\n");
+}
+
+// ---------------------------------------------------------------------------
+// H 組：輸出不停、每批都停在半行（issue 474，BC-54）
+//
+// 視窗幾乎不會剛好停在換行，既有判定只好等到期限。改為：行首是已學到的完整 prompt 字面的那一行換行時起算 C，
+// 之後第一個帶換行的批次就以「截到該換行」的內容採用，不看其後的半行，也不受判定期間新到的 RX 影響。
+// 期間 RX 靜置滿 Q 就重新起算，所以停在未換行的詢問時不會採用。
+//
+// | 列 | RX | 預期 |
+// |---|---|---|
+// | H01 | prompt 與 log 同批，之後每批都是「半行尾＋換行＋半行頭」 | 換行起算 C 後採用，partial |
+// | H02 | 同 H01，prompt 自成一批 | 同上 |
+// | H03 | 同 H01，每次判定期間都有新 RX | 照樣採用 |
+// | H04 | prompt 行與未換行的詢問同批，之後靜默 | 不採用；期限照舊送救援鍵 |
+// | H05 | log 不停，中途停在詢問超過 Q，之後又有 log | 重新起算 C |
+// | H06 | 字面不在行首 | 不採用 |
+// | H07 | 沒有字面、只有寬鬆 regex 命中 | 不採用 |
+// | H08 | 字面後面是本命令的回顯（重畫） | 不採用 |
+// | H09 | 命令期間有 human 輸入 | 不採用 |
+// | H11 | prompt 自成一批，之後每批都是「換行＋半行」 | 同 H01 |
+// | H10 | 輸出內容行首就有完整 prompt、之後輸出超過 C | 提早完成（已知限制） |
+// ---------------------------------------------------------------------------
+
+/// 第 k 批：補完第 k 行，再停在第 k＋1 行中間。
+fn split_noise(k: usize) -> String {
+    format!("ck:{k}\r\nKDBG:ti")
+}
+
+const H_STEP: u64 = 45 * MS;
+
+/// 自 `first_at` 起每 45 ms 一批 [`split_noise`]，直到（不含）`until`；回傳下一批編號與時刻。
+fn split_noise_until(r: &mut Rig, mut k: usize, first_at: u64, until: u64) -> (usize, u64) {
+    let mut at = first_at;
+    while at < until {
+        assert!(!r.publish(at, split_noise(k).as_bytes()), "停在半行的快照沒有合格候選");
+        k += 1;
+        at += H_STEP;
+    }
+    (k, at)
+}
+
+/// 在 `at` 發布帶換行、停在半行的一批，命令以截到該換行的內容採用。
+fn adopts_split_batch(r: &mut Rig, at: u64, k: usize) -> PyDict {
+    advance_to(&r.h, at);
+    r.h.inject_rx_reader_processed(split_noise(k).as_bytes());
+    r.release();
+    r.wait_event(LineQuietEvent::Committed { at_ns: at });
+    r.h.wait_done(&r.id)
+}
+
+/// 不採用的列：每批停在半行直到期限，照原來的規則送救援鍵。
+fn split_noise_until_rescued(r: &mut Rig, first_at: u64, command: &[u8]) {
+    let deadline = r.t0 + 2_000 * MS;
+    split_noise_until(r, 0, first_at, deadline);
+    answer_rescue(&r.h);
+    let record = r.times_out_at(deadline);
+    assert_rescued(r, &record, &[command, b"\n\x03"].concat());
+}
+
+#[test]
+fn i474_h01_glued_prompt_with_split_batches_completes_after_cap() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+    let tc = tp + H_STEP;
+    let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
+    let record = adopts_split_batch(&mut r, at, k);
+    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
+    r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, at, at);
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i474_h02_prompt_in_its_own_batch_with_split_batches_completes_after_cap() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(r.publish(tp, RESPONSE));
+    assert!(!r.publish(tp + 10 * MS, b"KDBG:ti"));
+    // prompt 自成一批時既有的 t_c 是 tp；它的上限到了，但視窗停在半行，還不能採用。
+    let (k, at) = split_noise_until(&mut r, 0, tp + H_STEP, tp + CAP);
+    assert_eq!((k, at), (11, tp + 540 * MS));
+    not_adopted_at(&mut r, at, &split_noise(k));
+    let record = adopts_split_batch(&mut r, at + H_STEP, k + 1);
+    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k + 1)), true);
+    r.assert_tx_only(b"printf X\n");
+}
+
+/// 既有上限已到、判定過一次但沒有可採用的內容。
+fn not_adopted_at(r: &mut Rig, at: u64, bytes: &str) {
+    advance_to(&r.h, at);
+    r.h.inject_rx_reader_processed(bytes.as_bytes());
+    r.release();
+    r.wait_event(LineQuietEvent::NoCandidate { at_ns: at });
+    r.assert_running("prompt 行換行後未滿 C");
+}
+
+#[test]
+fn i474_h11_newline_led_half_lines_complete_after_cap() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(r.publish(tp, RESPONSE));
+    let batch = |k: usize| format!("\r\nKDBG:tick:{k}");
+    for k in 0..=10 {
+        assert!(!r.publish(tp + H_STEP * (k as u64 + 1), batch(k).as_bytes()), "停在半行（k={k}）");
+    }
+    not_adopted_at(&mut r, tp + 12 * H_STEP, &batch(11));
+    let at = tp + 13 * H_STEP;
+    advance_to(&r.h, at);
+    r.h.inject_rx_reader_processed(batch(12).as_bytes());
+    r.wait_event(LineQuietEvent::Committed { at_ns: at });
+    let record = r.h.wait_done(&r.id);
+    r.assert_done(&record, &format!("X\n\n{}", noise_lines(0..=11)), true);
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i474_h03_rx_arriving_during_every_decision_does_not_block_adoption() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+    let tc = tp + H_STEP;
+    let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
+    // 判定已算出、尚未重驗：此時又到一批半行，視窗與水位都已改變。
+    let (dev, rx) = (r.h.dev.clone(), Arc::clone(&r.h.rx));
+    let raced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    r.h.rx.set_snapshot_wait_decision_hook_for_test(Some(Arc::new({
+        let raced = Arc::clone(&raced);
+        move |matched, _: &RxSnapshot| {
+            if matched {
+                let before = rx.total_bytes();
+                dev.push_rx(b"XX");
+                let hard = Instant::now() + SAFETY;
+                while rx.total_bytes() == before {
+                    assert!(Instant::now() < hard, "判定期間的 RX 未發布");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                raced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    })));
+    let record = adopts_split_batch(&mut r, at, k);
+    assert_eq!(raced.load(std::sync::atomic::Ordering::SeqCst), 1, "判定期間確實有新 RX");
+    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i474_h04_unfinished_question_after_prompt_like_line_is_still_rescued() {
+    let mut r = start_cat();
+    answer_rescue(&r.h);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"cat log.txt\r\nroot@t:/# transcript\r\nContinue [y/N]? "));
+    let record = r.times_out_at(r.t0 + 2_000 * MS);
+    assert_rescued(&r, &record, b"cat log.txt\n\x03");
+}
+
+#[test]
+fn i474_h05_quiet_half_line_restarts_the_cap() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+    let (k, last) = split_noise_until(&mut r, 0, tp + H_STEP, tp + 400 * MS);
+    // 停在半行超過 Q：不採用；之後的 log 重新起算。
+    let resumed = last - H_STEP + 200 * MS;
+    let (k, at) = split_noise_until(&mut r, k, resumed, resumed + CAP);
+    let record = adopts_split_batch(&mut r, at, k);
+    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i474_h06_literal_not_at_line_start_never_completes() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nsee root@t:/# ls\r\nKDBG:ti"));
+    split_noise_until_rescued(&mut r, tp + H_STEP, b"printf X");
+}
+
+#[test]
+fn i474_h07_loose_regex_without_literal_never_completes() {
+    let profile = SHELL_PROFILE.replace("(?m)^root@t:.*# ", r"(?m)[>#]\s*$");
+    let h = product_rig(&profile, READY_PROMPT);
+    h.rx.clear();
+    assert_eq!(h.rx.prompt_evidence_literal_for_test(), None, "clear 後沒有字面");
+    let mut r = Rig::start(h, Q_115200, "cat a.sh", |_| {});
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"cat a.sh\r\n# comment\r\nroot@t:/# ls\r\nKDBG:ti"));
+    split_noise_until_rescued(&mut r, tp + H_STEP, b"cat a.sh");
+}
+
+#[test]
+fn i474_h08_redrawn_echo_is_not_a_prompt() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"~\r\nroot@t:/# printf X\r\nKDBG:ti"));
+    split_noise_until_rescued(&mut r, tp + H_STEP, b"printf X");
+}
+
+#[test]
+fn i474_h09_human_signal_vetoes_split_batches() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    r.h.rx.record_human_tx_for_test(b"echo HUMAN\n", &*r.h.clock);
+    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+    let deadline = r.t0 + 2_000 * MS;
+    split_noise_until(&mut r, 0, tp + H_STEP, deadline);
+    let record = r.times_out_at(deadline);
+    assert_eq!(record["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{record:?}");
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i474_h10_transcript_output_longer_than_cap_known_limit() {
+    let mut r = start_cat();
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"cat log.txt\r\nline1\r\nroot@t:/# ls\r\nKDBG:ti"));
+    let (k, at) = split_noise_until(&mut r, 0, tp + H_STEP, tp + CAP);
+    let record = adopts_split_batch(&mut r, at, k);
+    r.assert_done(&record, &format!("line1\nls\n{}", noise_lines(0..=k)), true);
+    r.assert_tx_only(b"cat log.txt\n");
 }

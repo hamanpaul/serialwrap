@@ -436,6 +436,54 @@ impl<'a> CompletionEvaluator<'a> {
         })
     }
 
+    /// issue 474（BC-54）：`raw` 截到換行為止時，取最新一個「行首就是已學到的完整 prompt 字面」的完整行。
+    /// 字面後面是本命令的回顯（重畫或折行）者不算；不看 regex。
+    pub(crate) fn literal_line_candidate(
+        &self,
+        raw: &str,
+        human: CompletionHumanContext,
+        raw_half_line: bool,
+        prompt_evidence: Option<&str>,
+        line_prefix_before_from: Option<&str>,
+        tx_boundary_echo_eligible: bool,
+    ) -> Option<IntermediateCandidate> {
+        let literal = prompt_evidence.filter(|literal| !literal.is_empty())?;
+        if !middle_candidates_admissible(human, raw_half_line) {
+            return None;
+        }
+        let (cleaned, wraps) = WrapEvidence::clean(raw);
+        if !cleaned.ends_with('\n') {
+            return None;
+        }
+        let output_start = self.proven_output_start(raw, &cleaned, &wraps, line_prefix_before_from);
+        let from = output_start.unwrap_or(0);
+        let mut start = 0;
+        let mut candidate = None;
+        for line in cleaned.split_inclusive('\n') {
+            if start >= from && line.strip_prefix(literal).is_some_and(|rest| !self.is_echo_fragment(rest)) {
+                candidate = Some(start..start + literal.chars().count());
+            }
+            start += line.chars().count();
+        }
+        let candidate = candidate?;
+        let (stdout, cut, assumed_echo) = self.stdout_without_range(
+            raw, &cleaned, output_start, Some(candidate.clone()), tx_boundary_echo_eligible,
+        );
+        Some(IntermediateCandidate {
+            stdout,
+            candidate,
+            cut,
+            exact_literal: true,
+            tx_boundary_echo_assumed: assumed_echo,
+        })
+    }
+
+    /// `rest` 是否為本命令回顯的整段，或折行後的前段。
+    fn is_echo_fragment(&self, rest: &str) -> bool {
+        let (rest, command) = (rest.trim(), self.command.trim());
+        !rest.is_empty() && (rest.starts_with(command) || command.starts_with(rest))
+    }
+
     /// 可證明行首的命令 echo 之後第一個字元；echo 不存在或行首不可證明時為 `None`。
     fn proven_output_start(
         &self,
@@ -2089,6 +2137,8 @@ pub(crate) struct CandidateScreen<'a> {
     /// 在此之前的完整行已確認不是中間候選、已看過是否為命令 echo。
     checked: usize,
     learned: usize,
+    /// 在此之前的完整行已看過行首是否為已學到的 prompt 字面（issue 474）。
+    literal_checked: usize,
     /// 逐行看來是候選、卻被整個視窗否決的最早一行（例如在命令 echo 之前）；echo 行若之後被退格改掉，要重新判定。
     denied: Option<usize>,
     /// 尾行最後一個英數字元之後的位置。
@@ -2131,6 +2181,7 @@ impl<'a> CandidateScreen<'a> {
             ink_end: 0,
             checked: 0,
             learned: 0,
+            literal_checked: 0,
             denied: None,
             alnum_end: 0,
             wrapped: false,
@@ -2155,6 +2206,7 @@ impl<'a> CandidateScreen<'a> {
     pub(crate) fn restart(&mut self) {
         self.cleaner = IncrementalCleaner::new();
         (self.tail_start, self.ink_end, self.checked, self.learned) = (0, 0, 0, 0);
+        self.literal_checked = 0;
         self.alnum_end = 0;
         self.denied = None;
         self.first_line = None;
@@ -2173,6 +2225,20 @@ impl<'a> CandidateScreen<'a> {
         if let Some(denied) = self.denied.take() {
             self.checked = self.checked.min(denied);
         }
+    }
+
+    /// 尚未看過的完整行中，是否有行首就是已學到的 prompt 字面者（issue 474）；看過的行不再重看。
+    pub(crate) fn literal_line_completed(&mut self, evidence: Option<&str>) -> bool {
+        let Some(literal) = evidence.filter(|literal| !literal.is_empty()) else { return false };
+        let lines = &self.cleaner.text[self.literal_checked.min(self.tail_start)..self.tail_start];
+        self.work += lines.len() as u64;
+        self.literal_checked = self.tail_start;
+        lines.split_inclusive('\n').any(|line| line.starts_with(literal))
+    }
+
+    /// 靜置過或 human 狀態改變：視窗內的字面行下次重新看過。
+    pub(crate) fn recheck_literal_lines(&mut self) {
+        self.literal_checked = 0;
     }
 
     fn restart_matcher(&mut self) {
@@ -2235,6 +2301,7 @@ impl<'a> CandidateScreen<'a> {
             let intact = text[..shortest].rfind('\n').map_or(0, |at| at + 1);
             self.checked = self.checked.min(intact).min(self.denied.take().unwrap_or(usize::MAX));
             self.learned = self.learned.min(intact);
+            self.literal_checked = self.literal_checked.min(intact);
             self.rewritten = true;
         }
         if shortest < self.ink_end {
@@ -2281,7 +2348,8 @@ impl<'a> CandidateScreen<'a> {
             self.restart_matcher();
         }
         for position in
-            [&mut self.tail_start, &mut self.ink_end, &mut self.alnum_end, &mut self.checked, &mut self.learned]
+            [&mut self.tail_start, &mut self.ink_end, &mut self.alnum_end, &mut self.checked, &mut self.learned,
+                &mut self.literal_checked]
         {
             *position = position.saturating_sub(cut);
         }
