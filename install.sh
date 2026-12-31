@@ -394,23 +394,24 @@ venv_users() {
   } | awk -F/ '$3 ~ /^[0-9]+$/ { print $3 }' | sort -un
 }
 
-# relative_argv_users：以相對路徑啟動的行程，命令列看不到完整路徑，要用它的工作目錄還原。
+# relative_argv_users：以相對路徑啟動的行程，命令列看不到完整路徑；
+# 用目前的工作目錄與啟動時環境記下的 PWD（之後 chdir 也不會變）各還原一次。
 relative_argv_users() {
-  local proc cwd arg path dir argv
+  local proc base arg path dir argv bases
   for proc in /proc/[0-9]*; do
     argv=()
     { mapfile -t -d '' -n 2 argv < "$proc/cmdline"; } 2>/dev/null || continue
     for arg in "${argv[@]}"; do
       [[ "$arg" == */* && "$arg" != /* ]] || continue
-      # 行程啟動後可能換過工作目錄，還原不了：相對路徑看起來就是舊 venv 時一律當成使用中。
-      if [[ "/$arg" == */venvs/serialwrap/* || "$arg" == serialwrap/bin/* ]]; then
-        printf '%s/argv\n' "$proc"
-        continue
-      fi
-      cwd="$(readlink -- "$proc/cwd" 2>/dev/null)" || continue
-      path="$(realpath -ms -- "$cwd/$arg" 2>/dev/null)" || continue
-      for dir in "$@"; do
-        [[ "$path" != "$dir/"* ]] || printf '%s/argv\n' "$proc"
+      bases=()
+      base="$(readlink -- "$proc/cwd" 2>/dev/null)" && bases+=("$base")
+      base="$({ tr '\0' '\n' < "$proc/environ" | sed -n 's/^PWD=//p' | head -n 1; } 2>/dev/null)" || true
+      [[ "$base" != /* ]] || bases+=("$base")
+      for base in ${bases[@]+"${bases[@]}"}; do
+        path="$(realpath -ms -- "$base/$arg" 2>/dev/null)" || continue
+        for dir in "$@"; do
+          [[ "$path" != "$dir/"* ]] || printf '%s/argv\n' "$proc"
+        done
       done
     done
   done
@@ -485,9 +486,22 @@ remove_legacy_venv() {
   log "已移除舊版 pipx 安裝（legacy pipx install removed）：$venv"
 }
 
+# remove_leftovers：上次改名後被中斷、沒刪完的目錄（改名前已確認過身分）。
+remove_leftovers() {
+  local home real dir
+  for home in "${PIPX_HOME:-}" "$HOME/.local/pipx" "$HOME/.local/share/pipx"; do
+    [[ -n "$home" ]] && real="$(readlink -f -- "$home/venvs")" || continue
+    for dir in "$real"/.serialwrap-removing.[0-9]*; do
+      [[ -d "$dir" && ! -L "$dir" && -z "$(venv_users "$dir")" ]] || continue
+      rm -rf --one-file-system -- "$dir" || log "未能完整刪除，請自行檢查：$dir"
+    done
+  done
+}
+
 # remove_legacy_pipx：清理結果不影響安裝結果。
 remove_legacy_pipx() {
   local venvs=() venv
+  remove_leftovers
   mapfile -t venvs < <(legacy_venvs)
   if ((${#venvs[@]} == 0)); then
     if detect_legacy_pipx; then

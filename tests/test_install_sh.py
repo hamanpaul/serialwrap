@@ -679,22 +679,26 @@ def test_legacy_install_kept_when_entry_is_another_bundle_version(env):
 
 
 @pytest.mark.parametrize("pipx", [True, False], ids=["pipx", "no_pipx"])
-@pytest.mark.parametrize("use", ["argv", "cwd", "relative_argv", "relative_argv_chdir", "open_file"])
+@pytest.mark.parametrize("use", ["argv", "cwd", "relative_argv", "relative_argv_chdir", "relative_from_venv_chdir", "open_file"])
 def test_legacy_install_kept_while_a_process_uses_it(env, use, pipx):
     legacy = _Legacy(env, pipx=pipx)
     python = legacy.venv / "bin" / "python"
     python.symlink_to("/usr/bin/sleep")  # venv 的 python 也是指向系統直譯器的 symlink：exe 看不出 venv
     argv = {"argv": [str(python), "60"], "relative_argv": ["venvs/serialwrap/bin/python", "60"],
-            "relative_argv_chdir": ["venvs/serialwrap/bin/python", "60"]}.get(use, ["/usr/bin/sleep", "60"])
-    cwd = {"cwd": legacy.venv, "relative_argv": legacy.venv.parent.parent}.get(use, env.tmp)
+            "relative_argv_chdir": ["venvs/serialwrap/bin/python"], "relative_from_venv_chdir": ["bin/python"]}.get(use, ["/usr/bin/sleep", "60"])
+    cwd = {"cwd": legacy.venv, "relative_argv": legacy.venv.parent.parent, "relative_argv_chdir": legacy.venv.parent.parent,
+           "relative_from_venv_chdir": legacy.venv}.get(use, env.tmp)
     with (legacy.venv / "pipx_metadata.json").open(encoding="utf-8") as held:
-        if use == "relative_argv_chdir":  # 啟動後換到別的目錄，命令列仍是原本的相對路徑
-            argv = ["/usr/bin/bash", "-c", 'cd / && exec -a "$0" /usr/bin/sleep 60', argv[0]]
-        proc = subprocess.Popen(argv, cwd=str(cwd), stdin=held if use == "open_file" else subprocess.DEVNULL)
+        if use.endswith("_chdir"):  # 啟動後自己換到別的目錄，命令列仍是原本的相對路徑
+            python.unlink()
+            python.symlink_to("/usr/bin/python3")
+            argv = [argv[0], "-S", "-c", "import os, time; os.chdir('/'); time.sleep(60)"]
+        proc = subprocess.Popen(
+            argv, cwd=str(cwd), env={**os.environ, "PWD": str(cwd)}, stdin=held if use == "open_file" else subprocess.DEVNULL)
     try:
-        if use == "relative_argv_chdir":
+        if use.endswith("_chdir"):
             deadline = time.monotonic() + 10
-            while not Path(f"/proc/{proc.pid}/cmdline").read_bytes().startswith(b"venvs/"):
+            while os.readlink(f"/proc/{proc.pid}/cwd") != "/":
                 assert time.monotonic() < deadline
                 time.sleep(0.01)
         r = legacy.run()
@@ -765,6 +769,30 @@ def test_legacy_install_kept_when_it_cannot_be_renamed(env):
     finally:
         legacy.venv.parent.chmod(0o700)
     legacy.assert_kept(r, "無法改名")
+
+
+def test_process_of_another_pipx_home_does_not_block_removal(env):
+    legacy = _Legacy(env)
+    other = env.home / "other-pipx"
+    python = other / "venvs" / "serialwrap" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to("/usr/bin/sleep")
+    proc = subprocess.Popen(["venvs/serialwrap/bin/python", "60"], cwd=str(other), env={**os.environ, "PWD": str(other)})
+    try:
+        r = legacy.run()
+    finally:
+        proc.kill()
+        proc.wait()
+    assert r.returncode == 0 and not legacy.venv.exists(), _out(r)
+
+
+def test_leftover_of_an_interrupted_removal_is_cleaned_next_time(env):
+    legacy = _Legacy(env)
+    leftover = legacy.venv.parent / ".serialwrap-removing.123"
+    legacy.venv.rename(leftover)
+    r = legacy.run()
+    assert r.returncode == 0 and not leftover.exists(), _out(r)
+    legacy.assert_unrelated_kept()
 
 
 def test_interrupted_removal_puts_the_legacy_venv_back(env):
