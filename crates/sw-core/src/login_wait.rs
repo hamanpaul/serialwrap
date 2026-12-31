@@ -9,7 +9,7 @@
 //! 新路徑共同遵守 R361-5：只看本步邊界之後的內容；本步 TX 的回顯行、bootloader prompt、human TX 那一行的剩餘文字
 //! 都不得當成 prompt。所有 regex 都在 [`LoginWindow`] 的副本上執行，不持有 RX 視窗鎖。
 
-use sw_proto::pycompat::{clean_text, clean_text_with_source_ranges};
+use sw_proto::pycompat::{clean_text, clean_text_with_source_ranges, strip_ansi};
 use sw_proto::pyre::{PyMatch, PyRegex, SharedRegex};
 
 use crate::template_patterns::uboot_fallback;
@@ -642,7 +642,7 @@ fn is_login_record(line: &str) -> bool {
 }
 
 /// 預設 READY probe（`echo __READY__<nonce>`）的 nonce 在視窗內出現的方式（issue 467，BC-53）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum ReadyNonceSeen {
     #[default]
     Absent,
@@ -652,26 +652,46 @@ pub(crate) enum ReadyNonceSeen {
     Output,
 }
 
-/// 逐一看 nonce 出現的位置：前面緊接 `__READY__`，而且再往前略過空白與換行後不是 `echo`，才是命令的輸出。
+/// 視窗內是否有 probe 的輸出；`from` 為 probe 送出前的位置。
 ///
-/// 略過空白與換行是因為終端可能在 `echo ` 的任一處折行。輸出不必自成一行，前後黏著 log 仍算。
-/// 已知限制：回顯恰好在 `echo ` 與 `__READY__` 之間被一整行核心訊息插入時，會被當成輸出。
-pub(crate) fn ready_nonce_seen(text: &str, nonce: &str) -> ReadyNonceSeen {
-    let cleaned = clean_text(text);
-    let mut seen = ReadyNonceSeen::Absent;
-    for (at, _) in cleaned.match_indices(nonce) {
-        let executed = cleaned[..at]
-            .strip_suffix("__READY__")
-            .is_some_and(|before| {
-                let mut before = before.chars().rev().filter(|ch| !ch.is_whitespace());
-                !"echo".chars().rev().all(|ch| before.next() == Some(ch))
-            });
-        if executed {
+/// `clean_text` 會把 OSC 控制字串連同其後的文字刪到最後一個結束符號為止，可能刪掉輸出；有 OSC 時另以只去掉控制碼、
+/// 保留內容的文字再看一次。
+pub(crate) fn ready_nonce_seen(w: &LoginWindow, from: u64, nonce: &str) -> ReadyNonceSeen {
+    let trimmed = w.base > from;
+    let seen = nonce_seen_in(&clean_text(&w.text), nonce, trimmed);
+    if seen == ReadyNonceSeen::Output || !w.text.contains("\x1b]") {
+        return seen;
+    }
+    seen.max(nonce_seen_in(&clean_text(&strip_ansi(&w.text)), nonce, trimmed))
+}
+
+/// 逐一看 `__READY__<nonce>` 出現的位置，符合下列兩點才是輸出：
+///
+/// 1. 不是回顯：往前略過空白與換行（終端會在任一處折行）不是 `echo`，同一行的前面也不是 `echo ` 的後半段（回顯被核心
+///    訊息從中間切開）。
+/// 2. 回顯已經出現過（前面有 nonce），所以這是第二次；或者自成一行的開頭，而且前面沒有等著接上 `__READY__` 的 `echo`
+///    （沒有回顯的主控台）。視窗開頭被修剪過時，視窗的起點不算行首。
+fn nonce_seen_in(text: &str, nonce: &str, trimmed: bool) -> ReadyNonceSeen {
+    let compact = |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
+    for (at, _) in text.match_indices(&format!("__READY__{nonce}")) {
+        let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+        let before = compact(&text[..at]);
+        if before.ends_with("echo") || [" ", "o ", "ho ", "cho "].contains(&line) {
+            continue;
+        }
+        let line_start = line.is_empty() && (at > 0 || !trimmed);
+        let echo_pending = before
+            .rfind("echo")
+            .is_some_and(|echo| !before[echo..].starts_with("echo__READY__"));
+        if before.contains(nonce) || (line_start && !echo_pending) {
             return ReadyNonceSeen::Output;
         }
-        seen = ReadyNonceSeen::EchoOnly;
     }
-    seen
+    if text.contains(nonce) || compact(text).contains("echo__READY__") {
+        ReadyNonceSeen::EchoOnly
+    } else {
+        ReadyNonceSeen::Absent
+    }
 }
 
 /// 行內是否有本步 TX 的回顯。payload 前後都要是詞的邊界：帳號 `root` 不得排除 `root@host:~# `，`sh` 不得排除
@@ -702,6 +722,22 @@ mod tests {
             publications_lost: false,
             human: HumanTxState::default(),
         }
+    }
+
+    /// issue 467：視窗開頭（probe 送出處）被修剪掉時，視窗起點不算行首，也不能當成沒有回顯。
+    #[test]
+    fn i467_trimmed_window_start_is_not_a_line_start() {
+        let probe = "echo __READY__deadbeef";
+        for cut in 1..=5 {
+            let mut w = window(&format!("{}\r\n[ 9.0] log\r\n", &probe[cut..]), &[]);
+            w.base = 100 + cut as u64;
+            assert_eq!(ready_nonce_seen(&w, 100, "deadbeef"), ReadyNonceSeen::EchoOnly, "修剪 {cut}");
+            w.text.push_str("__READY__deadbeef\r\n");
+            assert_eq!(ready_nonce_seen(&w, 100, "deadbeef"), ReadyNonceSeen::Output, "修剪 {cut}");
+        }
+        let mut late = window("[ 9.0] log\r\n__READY__deadbeef\r\n", &[]);
+        late.base = 200;
+        assert_eq!(ready_nonce_seen(&late, 100, "deadbeef"), ReadyNonceSeen::Output, "回顯已被修剪");
     }
 
     fn step(boundary: u64, payload: &str) -> LoginStep<'_> {

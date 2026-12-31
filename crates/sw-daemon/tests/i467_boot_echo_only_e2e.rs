@@ -49,15 +49,15 @@ fn install_board(dev: &FakeDevice, booted: &Arc<AtomicBool>) {
     reply("^pw-i467$", |_| "\r\n".into(), |_| "\r\n\r\n > ".into());
 }
 
-#[test]
-fn i467_boot_log_and_echoed_probe_never_ready_then_login_recovers() {
+/// 建好 COM0 與板子；`booted` 為初始狀態。
+fn build(booted: bool) -> (ServiceRig, FakeDevice, Arc<AtomicBool>) {
     let env = FakeEnv::default();
     {
         let mut vars = env.vars.lock().unwrap_or_else(|e| e.into_inner());
         vars.insert("SW_I467_USER".into(), "root".into());
         vars.insert("SW_I467_PASS".into(), "pw-i467".into());
     }
-    let booted = Arc::new(AtomicBool::new(false));
+    let booted = Arc::new(AtomicBool::new(booted));
     let serial = FakeSerialBackend::new();
     let dev = serial.add_device(REAL_A);
     install_board(&dev, &booted);
@@ -81,40 +81,89 @@ fn i467_boot_log_and_echoed_probe_never_ready_then_login_recovers() {
         Vec::new(),
         clock,
     );
+    (rig, dev, booted)
+}
 
+/// 送出一段開機輸出並等它進入視窗，再推進時鐘。
+fn push(rig: &ServiceRig, dev: &FakeDevice, text: &str, after: Duration) {
+    let rx = rig.mgr.actor_snapshot_for_test(&rig.mgr.session_ids()[0]).expect("COM0 actor").0;
+    let base = rx_baseline(&rx);
+    dev.push_rx(text.as_bytes());
+    wait_reply_published(&rx, &base, text.as_bytes(), "RX 進入視窗");
+    rig.clock.advance(after);
+}
+
+/// 逐秒推進；每秒讀一次狀態，讓 actor 處理完這一秒。
+fn seconds(rig: &ServiceRig, count: usize, mut check: impl FnMut()) {
+    for _ in 0..count {
+        rig.clock.advance(Duration::from_secs(1));
+        rig.session("COM0").expect("COM0");
+        check();
+    }
+}
+
+fn sent_since(dev: &FakeDevice, at: usize) -> String {
+    String::from_utf8(dev.tx_since(at)).expect("UTF-8")
+}
+
+/// 登入與 READY 確認完整走過一次。
+const LOGIN_TX: &str = "\nroot\npw-i467\nsh\necho __READY__";
+
+#[test]
+fn i467_boot_log_and_echoed_probe_never_ready_then_login_recovers() {
+    let (rig, dev, booted) = build(false);
     rig.wait_state("COM0", "ATTACHED");
     let booting = rig.session("COM0").expect("COM0");
     assert_eq!(booting["last_error"], PyValue::from("READY_PROMPT_TIMEOUT"), "可自動重探的失敗碼");
     assert_eq!(booting["last_ready_at"], PyValue::Null, "開機途中不得曾判 READY");
-    let first = String::from_utf8(dev.tx_since(0)).expect("UTF-8");
+    let first = sent_since(&dev, 0);
     assert!(first.starts_with("\nsh\necho __READY__") && first.matches('\n').count() == 3, "{first:?}");
 
-    // 開機訊息繼續 2 s：不得再送任何 TX。
-    let rx = rig.mgr.actor_snapshot_for_test(&rig.mgr.session_ids()[0]).expect("COM0 actor").0;
-    let push = |text: &str| {
-        let base = rx_baseline(&rx);
-        dev.push_rx(text.as_bytes());
-        wait_reply_published(&rx, &base, text.as_bytes(), "RX 進入視窗");
-        rig.clock.advance(STEP);
-    };
+    // 開機訊息不停：滿 30 s 後自動重探（BC-33）一次，仍只有回顯，仍不得 READY。
     let sent = dev.tx_len();
-    for _ in 0..40 {
-        push(LOG);
+    for _ in 0..35 {
+        push(&rig, &dev, LOG, Duration::from_secs(1));
     }
-    assert_eq!(dev.tx_len(), sent, "開機訊息不停時不得再送 TX");
+    rig.wait_state("COM0", "ATTACHED");
+    let again = sent_since(&dev, sent);
+    assert!(again.starts_with("\nsh\necho __READY__") && again.matches('\n').count() == 3, "{again:?}");
+    assert_eq!(rig.session("COM0").expect("COM0")["last_ready_at"], PyValue::Null, "重探後仍不得判 READY");
 
     // 開完機：getty 印出登入提示後靜默，自動重探接手登入。
+    let sent = dev.tx_len();
     booted.store(true, Ordering::SeqCst);
-    push(LOGIN);
-    for _ in 0..8 {
-        rig.clock.advance(Duration::from_secs(1));
-        rig.session("COM0").expect("COM0");
-    }
+    push(&rig, &dev, LOGIN, STEP);
+    seconds(&rig, 8, || {});
     rig.wait_state("COM0", "READY");
     assert_eq!(rig.session("COM0").expect("COM0")["last_error"], PyValue::Null);
-    let second = String::from_utf8(dev.tx_since(sent)).expect("UTF-8");
-    assert!(
-        second.starts_with("\nroot\npw-i467\nsh\necho __READY__") && second.matches('\n').count() == 5,
-        "登入後才送 sh 與 probe：{second:?}"
-    );
+    let login = sent_since(&dev, sent);
+    assert!(login.starts_with(LOGIN_TX) && login.matches('\n').count() == 5, "登入後才送 sh 與 probe：{login:?}");
+}
+
+/// 問題單的實際路徑：已是 READY 的板子重開，開機途中停頓 3 秒觸發再確認，只有回顯時不得解除「待確認」。
+#[test]
+fn i467_reboot_of_ready_board_is_not_reconfirmed_by_echo() {
+    let (rig, dev, booted) = build(true);
+    rig.wait_state("COM0", "READY");
+    booted.store(false, Ordering::SeqCst);
+    let sent = dev.tx_len();
+    push(&rig, &dev, "\r\nU-Boot 2019.07 (Jan 01 2027)\r\nStarting kernel ...\r\n", STEP);
+    push(&rig, &dev, KERNEL, STEP);
+    seconds(&rig, 30, || {
+        let session = rig.session("COM0").expect("COM0");
+        assert_eq!(session["ready_reconfirm_pending"], PyValue::Bool(true), "開機途中：{session:?}");
+    });
+    let booting = sent_since(&dev, sent);
+    assert!(booting.contains("\nsh\necho __READY__"), "開機途中確實再確認過：{booting:?}");
+    assert!(!booting.contains('\x03'), "開機途中不得送 Ctrl-C：{booting:?}");
+    assert_eq!(rig.session("COM0").expect("COM0")["last_error"], PyValue::from("READY_PROMPT_TIMEOUT"));
+
+    let sent = dev.tx_len();
+    booted.store(true, Ordering::SeqCst);
+    push(&rig, &dev, LOGIN, STEP);
+    seconds(&rig, 40, || {});
+    rig.wait_state("COM0", "READY");
+    assert_eq!(rig.session("COM0").expect("COM0")["ready_reconfirm_pending"], PyValue::Bool(false));
+    let login = sent_since(&dev, sent);
+    assert!(login.contains(LOGIN_TX), "登入後才確認：{login:?}");
 }

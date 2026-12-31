@@ -1,5 +1,6 @@
 //! issue 467：開機途中，核心訊息清理後以 `>` 結尾會符合 bcm 的 prompt_regex（BC-26），主控台又會回顯 READY probe。
-//! 規則：預設 READY probe 的 nonce 必須出現在命令回顯以外（shell 真的執行過）才算數；只有回顯時以 `READY_PROMPT_TIMEOUT`
+//! 規則：預設 READY probe 的 nonce 必須出現在命令回顯以外（shell 真的執行過）才算數；只有回顯（包括被核心訊息切開的回顯）時以
+//! `READY_PROMPT_TIMEOUT`
 //! 結束（可自動重探），不判 READY。自訂 ready_probe、console unlock 與 prompt 步的比對不變。
 #![cfg(feature = "test-fakes")]
 
@@ -111,12 +112,7 @@ fn i467_wrapped_echo_is_still_an_echo() {
                 .on_prefix("echo __READY__", &wrapped)
                 .nonces(&["deadbeef"])
                 .build();
-            let got = probe_ready(&only.io(), &shell());
-            assert!(
-                matches!(&got, LoginOutcome::NotReady(code)
-                    if code == "READY_PROMPT_TIMEOUT" || code == "READY_NONCE_TIMEOUT"),
-                "折行 {wrap:?} 位置 {at}：{got:?}"
-            );
+            assert_eq!(probe_ready(&only.io(), &shell()), echo_only(), "折行 {wrap:?} 位置 {at}");
             let executed = LoginRig::new()
                 .on_eq("", "\r\nroot@t:~# ")
                 .on_prefix("echo __READY__", &format!("{wrapped}__READY__deadbeef\r\nroot@t:~# "))
@@ -128,6 +124,63 @@ fn i467_wrapped_echo_is_still_an_echo() {
                 "折行 {wrap:?} 位置 {at}：有輸出"
             );
         }
+    }
+}
+
+/// E4：回顯在任一位置被核心訊息切開（訊息自成一行或沒有換行）仍是回顯；之後真的有輸出才 READY。
+#[test]
+fn i467_echo_split_by_kernel_message_is_still_an_echo() {
+    let echo = "echo __READY__deadbeef";
+    for log in ["[    3.5] random: crng init done\r\n", "\r\n[    3.5] crng <342>\r\n", "[    3.5] crng"] {
+        for at in 1..echo.len() {
+            let split = format!("{}{log}{}\r\n", &echo[..at], &echo[at..]);
+            let only = LoginRig::new()
+                .on_eq_chunks("", &[KERNEL.concat().as_str()])
+                .on_eq("sh", "sh\r\n")
+                .on_prefix("echo __READY__", &format!("{split}{MORE_LOG}"))
+                .nonces(&["deadbeef"])
+                .build();
+            assert_eq!(probe_ready(&only.io(), &bcm()), echo_only(), "{log:?} 切在 {at}");
+            let executed = LoginRig::new()
+                .on_eq("", "\r\nroot@t:~# ")
+                .on_prefix("echo __READY__", &format!("{split}__READY__deadbeef\r\nroot@t:~# "))
+                .nonces(&["deadbeef"])
+                .build();
+            assert_eq!(
+                probe_ready(&executed.io(), &shell()),
+                LoginOutcome::Ready,
+                "{log:?} 切在 {at}：有輸出"
+            );
+        }
+    }
+}
+
+/// E5：主控台沒有 `echo` 命令，只回顯與印錯誤訊息 → 不判 READY（要改用自訂 ready_probe）。
+#[test]
+fn i467_console_without_echo_command_is_not_ready() {
+    let rig = LoginRig::new()
+        .on_eq("", "\r\nroot@t:~# ")
+        .on_prefix("echo __READY__", &format!("{ECHO}Unknown command: echo\r\nroot@t:~# "))
+        .build();
+    assert_eq!(probe_ready(&rig.io(), &shell()), echo_only());
+}
+
+/// O6：輸出前後有以 `ESC \` 結尾的 OSC 控制字串（systemd 的 shell 整合）→ READY；視窗標題帶著命令、但沒有輸出 → 不判
+/// READY。
+#[test]
+fn i467_osc_sequences_do_not_hide_the_output() {
+    let osc = "\x1b]3008;start=1;type=command\x1b\\";
+    for (reply, want) in [
+        (format!("{ECHO}{osc}__READY__{{nonce}}\r\n{osc}root@t:~# "), LoginOutcome::Ready),
+        (format!("{osc}{ECHO}{osc}__READY__{{nonce}}\r\n{osc}root@t:~# "), LoginOutcome::Ready),
+        (format!("{ECHO}\x1b]0;echo __READY__{{nonce}}\x07{osc}"), echo_only()),
+        (format!("{ECHO}\x1b]0;echo __READY__{{nonce}}\x1b\\{osc}"), echo_only()),
+    ] {
+        let rig = LoginRig::new()
+            .on_eq("", "\r\nroot@t:~# ")
+            .on_prefix("echo __READY__", &reply)
+            .build();
+        assert_eq!(probe_ready(&rig.io(), &shell()), want, "{reply:?}");
     }
 }
 

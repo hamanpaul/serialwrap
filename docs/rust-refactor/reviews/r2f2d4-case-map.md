@@ -6,7 +6,7 @@
 
 RX/WAL 欄保留情境專屬的 capture、TX、WAL 查證及 mirror 期望；通用性質見下節。
 
-> **BC-53（issue 467）之後**：列 037.01、037.02 的來源只有 probe 回顯，READY 本身不再成立，沒有後續命令；同名測試改為斷言停在 `ATTACHED`、`READY_PROMPT_TIMEOUT` 且 E=∅。037.03 不變，037.04 的保護改由 037.03 驗證。
+> **BC-53（issue 467）之後**：預設 `ready_probe` 只有回顯時不成立 READY，所以列 037.01、037.02 與 037.04 的同兩種來源改用自訂 `ready_probe`（`show __READY__${nonce}`），RX 的 `echo` 也隨之改為 `show`；其餘刺激與期望不變。
 
 ## 通用性質
 

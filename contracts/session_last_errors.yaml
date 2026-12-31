@@ -412,8 +412,8 @@ values:
     kind: named
     reason_forms: []
     reachable: true
-    meaning: "ready_probe 之後等不到 prompt（逾時）"
-    agent_action: "此值具自動重探資格；逾期未恢復時檢查 profile 的 ready_probe 與 prompt_regex，並以 session attach 重試"
+    meaning: "ready_probe 之後等不到 prompt，或預設 ready_probe 只有回顯、沒有執行輸出（逾時）"
+    agent_action: "此值具自動重探資格；逾期未恢復時檢查 profile 的 ready_probe 與 prompt_regex（主控台沒有 echo 命令時要自訂 ready_probe），並以 session attach 重試"
     manual_recovery: "通常由 daemon 自動重探；逾期未恢復時以 session attach 手動重試"
     logging: "無"
     detail: "clean_text(rx_tail())[-300:]，空則 null"

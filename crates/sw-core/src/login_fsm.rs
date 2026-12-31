@@ -743,7 +743,7 @@ fn classify_login_secret_tx_failure(report: &TxReport) -> TxFail {
 
 /// `bridge.wait_for_regex(pattern, timeout_s)`：regex 先編譯（失敗 → `Raised`），再以整個 RX 視窗等待；只比目前視窗。
 ///
-/// READY 的 nonce 與 console unlock 流程（OD-121 D6 a）用這個等待。nonce 不需要補評估發布邊界：它沒有錨點，任一中間
+/// 自訂 READY probe 的 nonce 與 console unlock 流程（OD-121 D6 a）用這個等待；預設 probe 走 [`wait_ready_nonce`]。nonce 不需要補評估發布邊界：它沒有錨點，任一中間
 /// 狀態命中時，目前視窗必然也命中。
 ///
 /// `pattern` 為本次才產生的樣式（nonce），每次編譯；template 的樣式改用 [`wait_regex_from`] 傳入已編好的 regex。
@@ -767,7 +767,7 @@ fn wait_ready_nonce(
         io.clock,
         io.cancel,
         &mut |window| {
-            seen = ready_nonce_seen(&window.text, nonce);
+            seen = ready_nonce_seen(window, from, nonce);
             seen == ReadyNonceSeen::Output
         },
     );

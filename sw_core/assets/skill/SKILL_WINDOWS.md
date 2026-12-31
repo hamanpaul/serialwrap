@@ -582,7 +582,7 @@ systemd 停止診斷依 proc cgroup 的實際 unit 與 system／目前使用者 
 | `PROMPT_UNAVAILABLE` | 非終態 | 僅 ATTACHED 自動重探 | attach 後 prompt 不可用（開機窗或 probe 未見 prompt） | attach 撞上 DUT 開機窗時屬暫態，daemon 會等 RX 閒置後自動重探（Rust 0.5.2 起，BC-33：log 不停時，滿 max(30 秒, timeout_s) 就不等閒置重探，同一段連續失敗最多 3 次）；逾期未恢復時以 console attach 觀察；Rust 0.5.1 若真正 probe 失敗且自 attach 起零 RX、raw RX 計數前後皆為零，last_error_detail 會提供分收發方向提示；Python 0.4.x 維持 null |
 | `PRPL_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | platform 為 prpl（其餘未指定者一律歸此）時等待 prompt 逾時 | 此值具自動重探資格；逾期未恢復時檢查 profile 的 prompt_regex 與 timeout_s，並以 session attach 重試 |
 | `READY_NONCE_TIMEOUT` | 終態 | 不自動重探 | READY 確認 nonce 逾時（ready_probe 的回聲未出現） | 檢查 profile 的 ready_probe 設定與 target 是否可執行命令，修正後以 session attach 重試 |
-| `READY_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | ready_probe 之後等不到 prompt（逾時） | 此值具自動重探資格；逾期未恢復時檢查 profile 的 ready_probe 與 prompt_regex，並以 session attach 重試 |
+| `READY_PROMPT_TIMEOUT` | 非終態 | ATTACHED／DETACHED 自動重探 | ready_probe 之後等不到 prompt，或預設 ready_probe 只有回顯、沒有執行輸出（逾時） | 此值具自動重探資格；逾期未恢復時檢查 profile 的 ready_probe 與 prompt_regex（主控台沒有 echo 命令時要自訂 ready_probe），並以 session attach 重試 |
 | `REBOOTING` | 終態 | 不自動重探 | human 來源的 reboot 命令已送出，session 停留於 ATTACHED，等待 target 重新開機 | 等待開機完成後以 session self-test 確認狀態；需要立即操作時以 console attach 觀察開機輸出 |
 | `REBOUND` | 非終態 | 不自動重探 | session.bind 將 session 改綁到不同 device_by_id，session 轉為 DETACHED | 裝置在線時會立即清除；否則以 session attach 重新附掛 |
 | `RECOVERY_ERROR` | 終態 | 不自動重探 | reboot 恢復迴圈中 ensure_ready 拋出例外；worker 不結束，記錄此值並續迴圈 | 等待恢復逾時收尾後，以 session self-test 取得分類；若仍異常，以 console attach 觀察並以 session recover 重試 |
