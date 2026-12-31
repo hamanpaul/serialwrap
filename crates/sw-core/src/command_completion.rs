@@ -440,7 +440,7 @@ impl<'a> CompletionEvaluator<'a> {
     /// 完整行；不看 regex。
     ///
     /// 「shell 收到本命令」＝同一行上先有這個 prompt、後面接著完整的命令回顯：送出時主控台就停在 prompt，或 shell 之後
-    /// 重畫。在那之前的 prompt 可能是上一筆命令晚到的，不算。
+    /// 重畫。在那之前的 prompt 可能是上一筆命令晚到的，不算。重畫的回顯後面還有別的字時，可能是另一筆開頭相同的命令，也不算。
     pub(crate) fn literal_line_candidate(
         &self,
         raw: &str,
@@ -459,15 +459,17 @@ impl<'a> CompletionEvaluator<'a> {
             return None;
         }
         let mut received = line_prefix_before_from.is_some_and(|prefix| clean_text(prefix).ends_with(literal))
-            && starts_with_command_echo(self.command, &cleaned) == Some(true);
+            && matches!(command_echo(self.command, &cleaned), CommandEcho::Complete(_));
         let (mut start, mut at) = (0, 0);
         let mut candidate = None;
         for line in cleaned.split_inclusive('\n') {
             if line.starts_with(literal) {
-                match starts_with_command_echo(self.command, &cleaned[at + literal.len()..]) {
-                    Some(true) => received = true,
-                    Some(false) if received => candidate = Some(start..start + literal.chars().count()),
-                    _ => {}
+                match command_echo(self.command, &cleaned[at + literal.len()..]) {
+                    CommandEcho::Complete(rest) => {
+                        received |= rest.lines().next().is_none_or(|line| line.trim().is_empty());
+                    }
+                    CommandEcho::No if received => candidate = Some(start..start + literal.chars().count()),
+                    CommandEcho::No | CommandEcho::Partial => {}
                 }
             }
             start += line.chars().count();
@@ -2161,19 +2163,34 @@ pub(crate) struct CandidateScreen<'a> {
     work: u64,
 }
 
-/// `text` 是否由命令的完整回顯開始；終端可能在任一處折行，所以略過空白與換行。內容比命令短、還看不出來時為 `None`；
-/// 直接換行者不是回顯。
-fn starts_with_command_echo(command: &str, text: &str) -> Option<bool> {
+/// 接在 prompt 之後的內容與命令回顯的關係；略過空白與換行（終端機會在折行處換行）。
+#[derive(Debug, PartialEq, Eq)]
+enum CommandEcho<'t> {
+    /// 不是回顯；直接換行、或空白多到不可能是折行者也算。
+    No,
+    /// 內容比命令短，還看不出來。
+    Partial,
+    /// 以完整回顯開始；附上回顯之後的內容。
+    Complete(&'t str),
+}
+
+fn command_echo<'t>(command: &str, text: &'t str) -> CommandEcho<'t> {
     if text.lines().next().is_none_or(|line| line.trim().is_empty()) {
-        return Some(false);
+        return CommandEcho::No;
     }
-    let mut shown = text.chars().filter(|ch| !ch.is_whitespace());
-    for ch in command.chars().filter(|ch| !ch.is_whitespace()) {
-        if shown.next()? != ch {
-            return Some(false);
+    // 命令本身加上折行處的空白與換行，不會超過這個長度；沒有上限時，之後的空白行會讓每一批都從這裡重看。
+    let limit = 4 * command.len() + 64;
+    let mut wanted = command.chars().filter(|ch| !ch.is_whitespace()).peekable();
+    for (at, ch) in text.char_indices() {
+        let Some(&next) = wanted.peek() else { return CommandEcho::Complete(&text[at..]) };
+        if at > limit || (!ch.is_whitespace() && ch != next) {
+            return CommandEcho::No;
+        }
+        if !ch.is_whitespace() {
+            wanted.next();
         }
     }
-    Some(true)
+    if wanted.peek().is_none() { CommandEcho::Complete("") } else { CommandEcho::Partial }
 }
 
 /// 尾行超過這個長度才改用可延續比對；較短時直接搜尋的成本本來就有界。
@@ -2255,9 +2272,10 @@ impl<'a> CandidateScreen<'a> {
         let mut found = false;
         for line in text[at..].split_inclusive('\n') {
             if line.starts_with(literal) {
-                match starts_with_command_echo(self.command, &text[at + literal.len()..]) {
-                    Some(echo) => found |= !echo,
-                    None => break,
+                match command_echo(self.command, &text[at + literal.len()..]) {
+                    CommandEcho::No => found = true,
+                    CommandEcho::Complete(_) => {}
+                    CommandEcho::Partial => break,
                 }
             }
             at += line.len();
@@ -4337,6 +4355,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// prompt 後面只有命令的前幾個字、之後都是空白行：不會每一批都從那一行重看（issue 474）。
+    #[test]
+    fn i474_literal_line_work_is_linear_when_the_echo_stays_partial() {
+        let regex = compile(r"(?m)^root@t:.*# ", PyFlags(0)).expect("測試 regex");
+        for size in [4 * 1024_u64, 16 * 1024] {
+            let mut screen = CandidateScreen::new("cat log", &regex, None);
+            screen.absorb("root@t:/# ca\r\n");
+            let mut work = 0;
+            for _ in 0..size {
+                screen.absorb("\r\n");
+                let before = screen.work();
+                screen.literal_line_completed(Some("root@t:/# "));
+                work += screen.work() - before;
+            }
+            assert!(work <= size * 4, "{size} 行空白用了 {work}");
+        }
+    }
+
+    /// 命令回顯的三種結果：折行與命令自己的空白不影響比對；空白多到不可能是折行就不是回顯。
+    #[test]
+    fn i474_command_echo_rows() {
+        for (command, text, expected) in [
+            ("cat log", "cat log\n", CommandEcho::Complete("\n")),
+            ("cat log", "ca\nt \nlog", CommandEcho::Complete("")),
+            ("cat log", "cat log2\n", CommandEcho::Complete("2\n")),
+            ("cat log", "cat\n", CommandEcho::Partial),
+            ("cat log", "\ncat log\n", CommandEcho::No),
+            ("cat log", "cat KDBG\n", CommandEcho::No),
+        ] {
+            assert_eq!(command_echo(command, text), expected, "{command:?} {text:?}");
+        }
+        assert_eq!(command_echo("cat log", &format!("cat{}log\n", "\n".repeat(200))), CommandEcho::No);
     }
 
     /// 守門：短行、已知字面、互證字面（含英數或冒號結尾的自訂 prompt）、長尾上的真 prompt 都認得。

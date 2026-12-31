@@ -1756,7 +1756,7 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
 // |---|---|---|
 // | H01 | prompt 與 log 同批，之後每批都是「半行尾＋換行＋半行頭」 | 換行起算 C 後採用，partial |
 // | H02 | 同 H01，prompt 自成一批 | 同上 |
-// | H03 | 同 H01，每次判定期間都有新 RX（已發布，或已讀到還沒發布） | 照樣採用 |
+// | H03 | 每次判定期間都有新 RX（已發布，或已讀到還沒發布）；批次停在半行（H01）或剛好停在換行 | 照樣採用 |
 // | H04 | prompt 行之後停在未換行的詢問：靜默，或只有不換行的進度點 | 不採用；期限照舊送救援鍵 |
 // | H05 | log 不停，中途停在半行超過 Q，之後又有 log | 重新起算 C |
 // | H06 | 字面不在行首 | 不採用 |
@@ -1770,6 +1770,11 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
 // | H14 | 送出時主控台不在 prompt，回顯之後才出現 prompt（重畫被打斷，或沒有重畫） | 不採用 |
 // | H15 | 同 H14，但 shell 完整重畫了命令，之後才出現 prompt | 同 H01 |
 // | H16 | 等待者晚了超過 Q 才處理 | 結果與準時處理相同 |
+// | H17 | 同 H14，之後 shell 才完整重畫並出現 prompt | C 從後來那個 prompt 起算 |
+// | H18 | 同 H14，但重畫的是另一筆開頭相同的命令 | 不採用 |
+// | H19 | prompt 出現時有 human 輸入在途，之後取消 | 取消後重新起算，同 H01 |
+// | H20 | prompt 行有好幾行 | 移除最新的一個，其餘留在 stdout |
+// | H21 | 滿 C 的內容已記下、採用前連線世代改變 | 放掉那份內容，不採用也不空轉 |
 // ---------------------------------------------------------------------------
 
 /// 第 k 批：補完第 k 行，再停在第 k＋1 行中間。
@@ -1864,12 +1869,15 @@ fn i474_h11_newline_led_half_lines_complete_after_cap() {
     r.assert_tx_only(b"printf X\n");
 }
 
-/// 每次判定算出結果、重驗之前都再到一批半行，視窗與水位因此每次都不同。
-fn push_rx_during_every_decision(r: &Rig, raced: &Arc<std::sync::atomic::AtomicUsize>) {
+/// 每次判定算出結果、重驗之前都再過 1 ms、再到一批 `bytes`，視窗與水位因此每次都不同。
+fn push_rx_during_every_decision(r: &Rig, raced: &Arc<std::sync::atomic::AtomicUsize>, bytes: &'static [u8]) {
     let (dev, rx, again) = (r.h.dev.clone(), Arc::clone(&r.h.rx), Arc::clone(raced));
+    let clock = Arc::clone(&r.h.clock);
     let hook = move |_: bool, _: &RxSnapshot| {
         let before = rx.total_bytes();
-        dev.push_rx(b"XX");
+        // 時鐘在判定點往前走 1 ms：產品執行緒正停在這個 hook，沒有別的期限會先到。
+        clock.advance_now(Duration::from_nanos(MS));
+        dev.push_rx(bytes);
         let hard = Instant::now() + SAFETY;
         while rx.total_bytes() == before {
             assert!(Instant::now() < hard, "判定期間的 RX 未發布");
@@ -1899,8 +1907,13 @@ fn i474_h03_rx_arriving_during_every_decision_does_not_block_adoption() {
     let tc = tp + H_STEP;
     let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
     let raced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    push_rx_during_every_decision(&r, &raced);
-    let record = adopts_split_batch(&mut r, at, k);
+    push_rx_during_every_decision(&r, &raced, b"XX");
+    advance_to(&r.h, at);
+    r.h.inject_rx_reader_processed(split_noise(k).as_bytes());
+    r.release();
+    let at = at + MS;
+    r.wait_event(LineQuietEvent::Committed { at_ns: at });
+    let record = r.h.wait_done(&r.id);
     r.h.rx.set_snapshot_wait_decision_hook_for_test(None);
     assert_eq!(raced.load(std::sync::atomic::Ordering::SeqCst), 1, "第一次判定就採用");
     assert_eq!(
@@ -1908,6 +1921,27 @@ fn i474_h03_rx_arriving_during_every_decision_does_not_block_adoption() {
         Some(&PyValue::from(r.h.rx.line_activity_generation_for_test() as i64)),
         "靜置觀測取採用當下的活動"
     );
+    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
+    r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, at, at);
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i474_h03_rx_arriving_during_every_decision_does_not_block_whole_line_batches() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    r.publish(tp, format!("printf X\r\nX\r\nroot@t:/# {}", noise(0)).as_bytes());
+    let k = r.noise_until(1, tp + H_STEP, H_STEP, tp + CAP);
+    let at = tp + H_STEP * k as u64;
+    let raced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    push_rx_during_every_decision(&r, &raced, b"KDBG:raced\r\n");
+    advance_to(&r.h, at);
+    r.h.inject_rx_reader_processed(noise(k).as_bytes());
+    r.release();
+    r.wait_event(LineQuietEvent::Committed { at_ns: at + MS });
+    let record = r.h.wait_done(&r.id);
+    r.h.rx.set_snapshot_wait_decision_hook_for_test(None);
+    assert_eq!(raced.load(std::sync::atomic::Ordering::SeqCst), 1, "第一次判定就採用");
     r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
     r.assert_tx_only(b"printf X\n");
 }
@@ -2143,4 +2177,79 @@ fn i474_h16_late_waiter_adopts_the_same_content() {
         r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, late, late);
         r.assert_tx_only(b"printf X\n");
     }
+}
+
+/// 舊 prompt 不起算 C；shell 重畫之後的 prompt 才起算。
+#[test]
+fn i474_h17_late_prompt_does_not_start_the_cap() {
+    let mut r = start_printf_away_from_prompt();
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nroot@t:/# KDBG:ti"));
+    let (k, shown) = split_noise_until(&mut r, 0, tp + H_STEP, tp + CAP - 2 * H_STEP);
+    let redrawn = format!("ck:{k}\r\nroot@t:/# printf X\r\nX\r\nroot@t:/# KDBG:ti");
+    assert!(!r.publish(shown, redrawn.as_bytes()));
+    let tc = shown + H_STEP;
+    let (k, at) = split_noise_until(&mut r, k + 1, tc, tc + CAP);
+    let record = adopts_split_batch(&mut r, at, k);
+    assert_eq!(record["status"], PyValue::from("done"), "{record:?}");
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i474_h18_redraw_of_a_longer_command_is_not_this_command() {
+    let mut r = start_printf_away_from_prompt();
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nroot@t:/# printf XY\r\nXY\r\nroot@t:/# KDBG:ti"));
+    split_noise_until_rescued(&mut r, tp + H_STEP, b"printf X");
+}
+
+#[test]
+fn i474_h19_cancelled_human_input_restarts_the_cap() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    let typing = r.h.rx.begin_human_submit();
+    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+    let (k, cancelled) = split_noise_until(&mut r, 0, tp + H_STEP, tp + 200 * MS);
+    drop(typing);
+    // 讓等待者在下一批到達之前先看到取消。
+    r.release();
+    advance_to(&r.h, cancelled - 10 * MS);
+    let (k, at) = split_noise_until(&mut r, k, cancelled, cancelled + CAP);
+    let record = adopts_split_batch(&mut r, at, k);
+    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i474_h20_latest_prompt_line_is_the_one_removed() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# A\r\nroot@t:/# KDBG:ti"));
+    let (k, at) = split_noise_until(&mut r, 0, tp + H_STEP, tp + CAP);
+    let record = adopts_split_batch(&mut r, at, k);
+    r.assert_done(&record, &format!("X\nroot@t:/# A\n{}", noise_lines(0..=k)), true);
+    r.assert_tx_only(b"printf X\n");
+}
+
+/// 只改視窗的連線世代（產品換世代時會換掉整個 `RxShared`）；空轉時靜止等待會逾時而失敗。
+#[test]
+fn i474_h21_epoch_change_before_adoption_drops_the_cut() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+    let tc = tp + H_STEP;
+    let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
+    let (judged_tx, judged) = bounded(1);
+    let rx = Arc::clone(&r.h.rx);
+    r.h.rx.set_snapshot_wait_decision_hook_for_test(Some(Arc::new(move |matched, _: &RxSnapshot| {
+        rx.set_watermark_epoch_only_for_test(9_999);
+        let _ = judged_tx.send(matched);
+    })));
+    advance_to(&r.h, at);
+    r.h.inject_rx_reader_processed(split_noise(k).as_bytes());
+    r.release();
+    assert!(judged.recv_timeout(SAFETY).expect("滿 C 時已判定"), "世代改變前已有可採用的內容");
+    advance_to(&r.h, at + 10 * MS);
+    r.assert_running("世代改變之後");
+    r.assert_tx_only(b"printf X\n");
 }

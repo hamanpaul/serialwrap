@@ -140,7 +140,7 @@ struct CompletionGateKey {
 /// 批次一律依發布順序逐一檢查，t_c 與等待者被排程的早晚無關；是否滿過 Q 也由各批的到達時刻判定。
 ///
 /// 輸出不停時視窗幾乎都停在半行，上述快照可能一直不可採用（issue 474，BC-54）。因此另記「shell 收到本命令之後，
-/// 行首為已學到的完整 prompt 字面」的那一行換行的時刻；再過 C 之後第一個帶換行、停在半行的批次，以截到該換行的內容採用。
+/// 行首為已學到的完整 prompt 字面」的那一行換行的時刻；再過 C 之後第一個帶換行的批次，以截到該換行的內容採用。
 /// 期間 RX 靜置滿 Q 就重新起算，所以停在未換行的詢問時不會採用。這些同樣只由各批的內容與時刻決定。
 pub(crate) struct LineQuietWait<'a> {
     quiet_ns: u64,
@@ -154,7 +154,7 @@ pub(crate) struct LineQuietWait<'a> {
     candidate: Cell<Option<PublishedBatch>>,
     /// 行首為 prompt 字面的完整行：最近一次滿 Q 之後，第一個看得到它的換行（issue 474）。
     literal_line: Cell<Option<PublishedBatch>>,
-    /// 該行滿 C 之後，第一個帶換行、停在半行的批次；以截到它最後一個換行的內容採用。
+    /// 該行滿 C 之後，第一個帶換行的批次；以截到它最後一個換行的內容採用。
     literal_cut: Cell<Option<PublishedBatch>>,
     /// 已檢查到的 RX 絕對字元位置，與最後檢查的批次。
     cursor: Cell<u64>,
@@ -299,7 +299,7 @@ impl<'a> LineQuietWait<'a> {
             };
             if let Some(line) = self.literal_line.get() {
                 let due = line.published_at.saturating_add(self.starvation_cap_ns);
-                if line_end.published_at >= due && !pending.text.ends_with('\n') {
+                if line_end.published_at >= due {
                     self.literal_cut.set(Some(line_end));
                 }
             } else if screen.literal_line_completed(evidence) {
@@ -5805,7 +5805,14 @@ impl RxShared {
             }
             let cut = quiet
                 .filter(|_| !window.tx_submit_pending)
-                .and_then(|wait| Some((wait, wait.literal_cut.get()?)));
+                .and_then(|wait| Some((wait, wait.literal_cut.get()?)))
+                .filter(|(wait, cut)| {
+                    let same_epoch = cut.watermark.0 == window.watermark.0;
+                    if !same_epoch {
+                        wait.reject_literal_line();
+                    }
+                    same_epoch
+                });
             if let Some(wait) = quiet.filter(|_| cut.is_none()) {
                 let quiet_ns = wait.quiet_ns;
                 let activity = wait.tx_at.max(window.line_activity_mono);
