@@ -141,16 +141,16 @@
     },
     "09-daemon-mgmt": {
       "diagram_type": "sequence",
-      "source_revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347",
+      "source_revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63",
       "facts": "features/09-daemon-mgmt.facts.json",
       "ir": "features/09-daemon-mgmt.json",
       "html": "features/09-daemon-mgmt.html",
       "overlay_version": 2,
       "sha256": {
-        "facts": "5899d16043c68c422e99716e875933e5e4d553d4bf6678cbe1a508656eadd077",
-        "ir": "c5d05ff5d863f7a4a39b1b6bc82ebef8fd9c5c0ec4842e0bf20b40466f5d486d",
-        "delivery": "e35b2310e1d2772d72a782cc7b0bbcf1424d0c115fda3dfb8c8d4269d751bce9",
-        "html": "6b79708e7ae6e615b0396c05399fb4d0fa231f9f33441ca696b26f4d32ab07f5"
+        "facts": "9b04bd7d5a5515f51486b82abc60cdb2313fd0acf9125e97bc5581207cbc0381",
+        "ir": "be1b8e50fb969b6fa3ccb9b45407f1a04ff7e8471ca7252fbe5dbcee26090b71",
+        "delivery": "f0a3b8b6595d25e6018924825fa6195444b6fe0ccf7f0168127d257a2cd62577",
+        "html": "9592fd1f8bfd88ea202ec55cd1de1f69597e49005f55e85a4c0dcd6ed6e97e24"
       }
     },
     "10-install-supervision": {
