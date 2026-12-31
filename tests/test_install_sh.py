@@ -21,6 +21,7 @@ import lzma
 import os
 import shutil
 import subprocess
+import time
 import tarfile
 import threading
 from pathlib import Path
@@ -393,7 +394,9 @@ def test_requirement_unmet_rc2_without_setup(env, tmp_path, override, needle):
 
 
 # 退役包（不含 Python daemon）的 manifest：正式建包以 indent=2、sort_keys=True 寫出。
-RETIRED_MANIFEST = json.dumps({"retirement": {"python_daemon": "removed"}, "stage": "3"}, indent=2, sort_keys=True)
+RETIRED_MANIFEST = json.dumps(
+    {"components": {"daemon": {"state_schema": "python-state-v0"}}, "retirement": {"python_daemon": "removed"}, "stage": "3"},
+    indent=2, sort_keys=True)
 NO_PYTHON = {"SERIALWRAP_INSTALL_PYTHON312": "/nonexistent/python3.12"}
 FUTURE = "1.0.0"  # 0.6 以後的版本要看實際的包才知道需不需要 python3.12
 
@@ -561,7 +564,9 @@ class _Legacy:
         _write_exec(self.venv / "bin" / "serialwrapd", "#!/bin/sh\n")
         (self.venv / "lib" / "python3.12" / "site-packages" / "sw_core").mkdir(parents=True)
         (self.venv / "pipx_metadata.json").write_text(
-            json.dumps({"main_package": {"package": "serialwrap"}}, indent=4), encoding="utf-8")
+            json.dumps(
+                {"injected_packages": {"x": {"package": "x"}}, "main_package": {"apps": ["serialwrap"], "package": "serialwrap"}},
+                indent=4), encoding="utf-8")
         self.bin = env.home / ".local" / "bin"
         self.bin.mkdir(parents=True)
         for name in ("serialwrap", "serialwrapd"):
@@ -674,16 +679,24 @@ def test_legacy_install_kept_when_entry_is_another_bundle_version(env):
 
 
 @pytest.mark.parametrize("pipx", [True, False], ids=["pipx", "no_pipx"])
-@pytest.mark.parametrize("use", ["argv", "cwd", "relative_argv", "open_file"])
+@pytest.mark.parametrize("use", ["argv", "cwd", "relative_argv", "relative_argv_chdir", "open_file"])
 def test_legacy_install_kept_while_a_process_uses_it(env, use, pipx):
     legacy = _Legacy(env, pipx=pipx)
     python = legacy.venv / "bin" / "python"
     python.symlink_to("/usr/bin/sleep")  # venv 的 python 也是指向系統直譯器的 symlink：exe 看不出 venv
-    argv = {"argv": [str(python), "60"], "relative_argv": ["venvs/serialwrap/bin/python", "60"]}.get(use, ["/usr/bin/sleep", "60"])
+    argv = {"argv": [str(python), "60"], "relative_argv": ["venvs/serialwrap/bin/python", "60"],
+            "relative_argv_chdir": ["venvs/serialwrap/bin/python", "60"]}.get(use, ["/usr/bin/sleep", "60"])
     cwd = {"cwd": legacy.venv, "relative_argv": legacy.venv.parent.parent}.get(use, env.tmp)
     with (legacy.venv / "pipx_metadata.json").open(encoding="utf-8") as held:
+        if use == "relative_argv_chdir":  # 啟動後換到別的目錄，命令列仍是原本的相對路徑
+            argv = ["/usr/bin/bash", "-c", 'cd / && exec -a "$0" /usr/bin/sleep 60', argv[0]]
         proc = subprocess.Popen(argv, cwd=str(cwd), stdin=held if use == "open_file" else subprocess.DEVNULL)
     try:
+        if use == "relative_argv_chdir":
+            deadline = time.monotonic() + 10
+            while not Path(f"/proc/{proc.pid}/cmdline").read_bytes().startswith(b"venvs/"):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
         r = legacy.run()
     finally:
         proc.kill()
@@ -706,7 +719,7 @@ def test_symlinked_legacy_venv_is_never_removed(env, level, pipx):
 
 
 @pytest.mark.parametrize("pipx", [True, False], ids=["pipx", "no_pipx"])
-@pytest.mark.parametrize("defect", ["no_sw_core", "no_metadata", "other_package"])
+@pytest.mark.parametrize("defect", ["no_sw_core", "no_metadata", "other_package", "injected"])
 def test_unidentified_venv_is_never_deleted(env, defect, pipx):
     """同名目錄不代表是 serialwrap；有沒有 pipx 都要先確認身分。"""
     legacy = _Legacy(env, pipx=pipx)
@@ -716,7 +729,10 @@ def test_unidentified_venv_is_never_deleted(env, defect, pipx):
     elif defect == "no_metadata":
         metadata.unlink()
     else:
-        metadata.write_text('{"main_package": {"package": "other"}}', encoding="utf-8")
+        # injected：主套件是別的，serialwrap 只是用 pipx inject 加進去的。
+        injected = {"serialwrap": {"package": "serialwrap"}} if defect == "injected" else {}
+        metadata.write_text(
+            json.dumps({"injected_packages": injected, "main_package": {"package": "other"}}), encoding="utf-8")
     legacy.assert_kept(legacy.run(), "無法確認")
     assert legacy.uninstalls() == []
 
@@ -749,6 +765,35 @@ def test_legacy_install_kept_when_it_cannot_be_renamed(env):
     finally:
         legacy.venv.parent.chmod(0o700)
     legacy.assert_kept(r, "無法改名")
+
+
+def test_interrupted_removal_puts_the_legacy_venv_back(env):
+    """改名後、刪除前被中止：舊安裝回到原位，重跑可以正常清掉。"""
+    legacy = _Legacy(env)
+    stub = env.stub_bin / "mv"
+    _write_exec(stub, '#!/bin/sh\n/usr/bin/mv "$@" || exit 1\n'
+                      'case "$4" in *.serialwrap-removing.*) kill -TERM "$PPID" ;; esac\n')
+    r = legacy.run()
+    assert r.returncode == 143, _out(r)
+    assert (legacy.venv / "bin" / "serialwrapd").is_file()
+    assert not list(legacy.venv.parent.glob(".serialwrap-removing*"))
+    stub.unlink()
+    assert legacy.run().returncode == 0 and not legacy.venv.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 不受目錄權限限制")
+def test_unremovable_custom_shim_does_not_fail_the_install(env):
+    legacy = _Legacy(env)
+    shims = env.home / "shims"
+    shims.mkdir()
+    (shims / "serialwrap").symlink_to(legacy.venv / "bin" / "serialwrap")
+    shims.chmod(0o500)
+    try:
+        r = legacy.run(PIPX_BIN_DIR=str(shims))
+    finally:
+        shims.chmod(0o700)
+    assert r.returncode == 0, _out(r)
+    assert not legacy.venv.exists() and str(shims / "serialwrap") in _out(r)
 
 
 def test_custom_pipx_bin_dir_drops_only_links_into_the_removed_venv(env):
