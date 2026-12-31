@@ -795,6 +795,21 @@ def test_leftover_of_an_interrupted_removal_is_cleaned_next_time(env):
     legacy.assert_unrelated_kept()
 
 
+def test_leftover_cleanup_only_touches_names_it_created(env):
+    """只清自己命名的 `.serialwrap-removing.<數字>`；使用者改過名的備份不得刪。"""
+    legacy = _Legacy(env)
+    venvs = legacy.venv.parent
+    leftover = venvs / ".serialwrap-removing.123"
+    legacy.venv.rename(leftover)
+    kept = [venvs / f".serialwrap-removing.{suffix}" for suffix in ("123.bak", "123 old", "12a", "bak")]
+    for path in kept:
+        path.mkdir()
+        (path / "data").write_text("使用者備份", encoding="utf-8")
+    r = legacy.run()
+    assert r.returncode == 0 and not leftover.exists(), _out(r)
+    assert all((path / "data").is_file() for path in kept), _out(r)
+
+
 def test_interrupted_removal_puts_the_legacy_venv_back(env):
     """改名後、刪除前被中止：舊安裝回到原位，重跑可以正常清掉。"""
     legacy = _Legacy(env)

@@ -492,6 +492,8 @@ remove_leftovers() {
   for home in "${PIPX_HOME:-}" "$HOME/.local/pipx" "$HOME/.local/share/pipx"; do
     [[ -n "$home" ]] && real="$(readlink -f -- "$home/venvs")" || continue
     for dir in "$real"/.serialwrap-removing.[0-9]*; do
+      # 只處理本腳本命名的目錄；使用者改過名的備份（例如 .123.bak）不動。
+      [[ "${dir##*/}" =~ ^\.serialwrap-removing\.[0-9]+$ ]] || continue
       [[ -d "$dir" && ! -L "$dir" && -z "$(venv_users "$dir")" ]] || continue
       rm -rf --one-file-system -- "$dir" || log "未能完整刪除，請自行檢查：$dir"
     done
