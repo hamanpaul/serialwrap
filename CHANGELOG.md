@@ -86,6 +86,11 @@
   `install.sh` 安裝不含 Python daemon 的版本成功後，會自動移除舊的 pipx `serialwrap` 安裝：先確認那個目錄是 pipx 安裝的 serialwrap 且沒有行程使用，改名後再查一次才刪除，只刪這一個目錄。入口未指向新版本、仍在使用中或無法確認時保留並說明原因。安裝 0.5.x 以前的版本維持只提示。
   `retired: true` 時正式版發布流程不再建置 Python wheel 與 `serialwrap.exe`／`serialwrapd.exe` 兩個 PyInstaller 執行檔，且驗證通過後停在草稿，由擁有者核准後手動公開；`false` 時照舊。
 
+### Changed
+- README 重寫為中英對照的入門說明，由 870 行縮為 235 行；細節移到 `docs/install.md`、`docs/usage.md`、`docs/remote-support.md` 與 `docs/cli-help.md`（CLI help 的 R-16 同步區塊一併移入）。總覽圖與三張說明圖重畫，並附 SVG 原始檔（`docs/images/src/`）。
+- 架構文件改為 1.0.0 現況：`CLAUDE.md`、`docs/serialwrap-spec.md`、架構總覽與 13 個功能頁都依 Rust 原始碼重新核對。
+  規格書依程式更正：掃描來源包含 by-path、動態 session 不套用 `defaults.log_dir`、WAL 不記錄哪些密碼與仍會記錄哪些輸入、檔案傳輸的預設 chunk（512 bytes）與所需工具、自動偵測沿用同一個 handle；「程式碼指紋」一節改為 8.8。
+
 ### Removed
 - 安裝包不再包含 Python daemon、Python CLI 與 Python runtime，主機也不需要安裝 Python（安裝或退回 0.5.x 以前的 Linux 版本除外）。`packaging/python_daemon_retirement.json` 改為 `retired: true`，自 1.0.0 起生效。
   不再發布 Python wheel，也不再發布獨立的 `serialwrap.exe` 與 `serialwrapd.exe`。
