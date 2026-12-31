@@ -885,7 +885,8 @@ if stage == "2":
     manifest["stage"] = "rust-2-dev" if dev == "1" else "rust-2"
 if stage == "3":
     # Stage 3（退役形狀）：stage 為字串 "3"、帶靜態退役標記；沒有 python_cli_delegate，daemon 只有 Rust launcher
-    # 與 code_fingerprint（沒有 entry／runtime／package／state_schema）。dev 建置另帶 dev_build: true，
+    # code_fingerprint 與 state_schema（沒有 entry／runtime／package）。退役不改變 state 格式；缺 state_schema 時，
+    # 由既有安裝升級的 setup 會以 state_schema_incompatible 拒絕。dev 建置另帶 dev_build: true，
     # release 建置不帶這個鍵（T3 拒收 dev 建置當候選 B；D11 (b)）。
     daemon = manifest["components"]["daemon"]
     manifest["stage"] = "3"
@@ -897,6 +898,7 @@ if stage == "3":
         "git_revision": daemon["git_revision"],
         "launcher": daemon["launcher"],
         "code_fingerprint": daemon["code_fingerprint"],
+        "state_schema": daemon["state_schema"],
     }
     if dev == "1":
         manifest["dev_build"] = True
