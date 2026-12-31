@@ -2625,7 +2625,7 @@ def test_run_upgrade_dry_run_lists_both_modes_and_isolation(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     out = r.stdout
     assert "git archive v0.3.2" in out
-    assert f"--release-bundle --stage 2 --profile release --version-override {NEW_VERSION}" in out
+    assert f"--release-bundle --stage 3 --profile release --version-override {NEW_VERSION}" in out
     assert "pip download --only-binary=:all:" in out
     assert "--network none" in out
     assert f"SW_UPGRADE_NEW_VERSION={NEW_VERSION}" in out
@@ -2810,9 +2810,9 @@ def test_run_upgrade_dry_run_builds_bundle_with_system_python312_venv(tmp_path):
     assert "pyyaml==6.0.3" in pip and "jsonschema==4.10.3" in pip, pip
     mk = next(line for line in lines if "mkbundle.sh" in line)
     assert mk.startswith(f"+ env PATH={work}/build-venv/bin:"), mk
-    assert f"--release-bundle --stage 2 --profile release --version-override {NEW_VERSION}" in mk
-    check = next(line for line in lines if "pyvenv.cfg" in line)
-    assert "home = /usr/bin" in check and "include-system-site-packages = false" in check, check
+    assert f"--release-bundle --stage 3 --profile release --version-override {NEW_VERSION}" in mk
+    check = next(line for line in lines if line.startswith("+ require"))
+    assert check == f"+ require no {work}/bundle-{NEW_VERSION}/versions/{NEW_VERSION}/py", check
     assert lines.index(check) > lines.index(mk)
 
 
@@ -2872,6 +2872,31 @@ def test_run_upgrade_rejects_bundle_runtime_not_bound_to_usr_bin(tmp_path, cfg):
     assert "pyvenv.cfg" in r.stderr, r.stderr
     calls = _docker_calls(log)
     assert not [c for c in calls if c.split()[:1] in (["build"], ["run"], ["exec"])], calls
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("marker,has_py,message", [
+    ({"stage": "3", "retirement": {"python_daemon": "removed"}}, True, "標記不含 Python daemon，卻有"),
+    ({"stage": "3"}, False, "pyvenv.cfg"),
+    ({"stage": "rust-2", "retirement": {"python_daemon": "removed"}}, False, "pyvenv.cfg"),
+], ids=["marked_but_has_py", "no_marker", "stage2_label"])
+def test_run_upgrade_rejects_bundle_with_inconsistent_retirement(tmp_path, marker, has_py, message):
+    """只有標記完整且沒有 py/ 的 bundle 免查 runtime；其餘在建映像之前 rc=3。"""
+    bindir, log = _fake_docker(tmp_path)
+    vdir = tmp_path / "bundle" / "versions" / NEW_VERSION
+    vdir.mkdir(parents=True)
+    if has_py:
+        (vdir / "py").mkdir()
+    (vdir / "release-manifest.json").write_text(json.dumps({"bundle_version": NEW_VERSION, **marker}), encoding="utf-8")
+    wheel = tmp_path / "serialwrap-0.3.2-py3-none-any.whl"
+    wheel.write_bytes(b"")
+    env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
+    r = subprocess.run(["bash", str(RUN_UPGRADE), "--out", str(tmp_path / "ev"), "--wheel", str(wheel),
+                        "--bundle", str(tmp_path / "bundle")],
+                       cwd=REPO, capture_output=True, text=True, timeout=120, env=env)
+    assert r.returncode == 3 and message in r.stderr, r.stdout + r.stderr
+    assert not [c for c in _docker_calls(log) if c.split()[:1] in (["build"], ["run"], ["exec"])]
 
 
 @pytest.mark.core_portable
@@ -3075,6 +3100,22 @@ def _install_body(**install):
 def test_judge_install_sh(kwargs, verdict):
     args = {"rc": 0, "body": _install_body(), "output": "可執行 `pipx uninstall serialwrap` 移除舊版",
             "pipx_venv_left": True, "leftover_tmp": []}
+    args.update(kwargs)
+    r = uc.judge_install_sh("install_sh_upgrade", **args)
+    assert r["verdict"] == verdict, r
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("kwargs,verdict", [
+    ({}, "PASS"),
+    ({"pipx_venv_left": True}, "FAIL"),
+    ({"output": "可執行 `pipx uninstall serialwrap` 移除舊版"}, "FAIL"),
+    ({"rc": 1}, "FAIL"),
+], ids=["removed", "still_there", "hint_only", "rc"])
+def test_judge_install_sh_of_retired_bundle_requires_pipx_removed(kwargs, verdict):
+    args = {"rc": 0, "body": _install_body(), "output": "已移除舊版 pipx 安裝（legacy pipx install removed）：/x",
+            "pipx_venv_left": False, "leftover_tmp": [], "retired": True}
     args.update(kwargs)
     r = uc.judge_install_sh("install_sh_upgrade", **args)
     assert r["verdict"] == verdict, r

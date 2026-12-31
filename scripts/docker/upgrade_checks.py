@@ -75,7 +75,6 @@ REQUIRED_INSTALL_SH_CHECKS: tuple[str, ...] = (
     "no_two_reader",
 )
 
-# install.sh 偵測到舊 pipx 安裝時必須印出的提示（不得自動移除）
 # attached-legacy 情境：0.3.x daemon 執行中且 attach 一個裝置（plan.attached_paths 非空）、同 uid 另有
 # `systemd --user` 與 `(sd-pam)`（fd 目錄不可讀）時，0.4.x 的 `setup` 仍須成功切換，不得等滿逾時。
 REQUIRED_ATTACHED_LEGACY_CHECKS: tuple[str, ...] = (
@@ -88,7 +87,10 @@ REQUIRED_ATTACHED_LEGACY_CHECKS: tuple[str, ...] = (
 # 修正後的 setup 應在數十秒內完成；現行 bug 會等滿 330 秒才回 TIMEOUT。
 ATTACHED_LEGACY_MAX_SETUP_S = 120.0
 
+# 含 Python daemon 的 bundle：install.sh 只提示、不得自動移除舊 pipx 安裝。
 PIPX_UNINSTALL_HINT = "pipx uninstall serialwrap"
+# 不含 Python daemon 的 bundle：install.sh 自動移除舊 pipx 安裝並印出這一行。
+PIPX_REMOVED_NOTE = "legacy pipx install removed"
 
 # 容器內沒有序列硬體（OD-15／OD-16 禁止把真實裝置帶進容器），doctor 的 devices advisory 必然為 0。
 # `profile_template_fields` 只在明確的 profile policy（固定情境資料）驗證，不能整類豁免；一般 advisory
@@ -1126,8 +1128,9 @@ def judge_rollback_success(check_id: str, *, cli_version: str | None, daemon_ver
 
 
 def judge_install_sh(check_id: str, *, rc: int, body: dict[str, Any] | None, output: str, pipx_venv_left: bool,
-                     leftover_tmp: list[str], new_version: str = "0.4.0") -> dict[str, Any]:
-    """install.sh 升級：rc 0、setup 回 install→new_version、印出 pipx 移除提示但未移除 pipx venv、暫存目錄已清除。"""
+                     leftover_tmp: list[str], new_version: str = "0.4.0", retired: bool = False) -> dict[str, Any]:
+    """install.sh 升級：rc 0、setup 回 install→new_version、暫存目錄已清除；舊 pipx venv 依 bundle 形狀判定——
+    含 Python daemon 者印出移除提示但保留，不含者（retired）已移除並說明。"""
     body = body if isinstance(body, dict) else {}
     install = body.get("install") or {}
     problems = []
@@ -1135,14 +1138,20 @@ def judge_install_sh(check_id: str, *, rc: int, body: dict[str, Any] | None, out
         problems.append("rc")
     if body.get("ok") is not True or install.get("op") != "install" or install.get("to_version") != new_version:
         problems.append("setup")
-    if PIPX_UNINSTALL_HINT not in output:
-        problems.append("pipx_hint")
-    if not pipx_venv_left:
-        problems.append("pipx_removed")
+    if retired:
+        if PIPX_REMOVED_NOTE not in output:
+            problems.append("pipx_removed_note")
+        if pipx_venv_left:
+            problems.append("pipx_left")
+    else:
+        if PIPX_UNINSTALL_HINT not in output:
+            problems.append("pipx_hint")
+        if not pipx_venv_left:
+            problems.append("pipx_removed")
     if leftover_tmp:
         problems.append("tmp_left")
     detail = {"rc": rc, "op": install.get("op"), "to_version": install.get("to_version"),
-              "error_code": body.get("error_code"), "pipx_venv_left": pipx_venv_left, "leftover_tmp": leftover_tmp,
+              "error_code": body.get("error_code"), "pipx_venv_left": pipx_venv_left, "retired": retired, "leftover_tmp": leftover_tmp,
               "problems": problems}
     if problems:
         return row(check_id, "FAIL", "install.sh 升級未符合 OD-50：" + "、".join(problems), **detail)

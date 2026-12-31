@@ -229,6 +229,19 @@ targets:
 ATTACHED_BY_ID = pathlib.Path("/dev/serial/by-id/usb-UPGRADE_ATTACHED-if00-port0")
 
 
+JUDGE_VENV = pathlib.Path("/opt/sw-judge-venv")
+
+
+def _bundle_is_retired(manifest_path: pathlib.Path) -> bool:
+    """manifest 是否標記不含 Python daemon；缺檔或標記不完整一律視為含 runtime 的 bundle。"""
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(manifest, dict) and manifest.get("stage") == "3" \
+        and manifest.get("retirement") == {"python_daemon": "removed"}
+
+
 class Driver:
     def __init__(self, mode: str, wheel: pathlib.Path, bundle: pathlib.Path, out: pathlib.Path, *,
                  scenario: str = "upgrade", installer: pathlib.Path | None = None,
@@ -251,6 +264,12 @@ class Driver:
         self.wheel = wheel
         self.bundle = bundle
         self.new_cli = bundle / "bin" / "serialwrap"
+        version_root = bundle / "versions" / NEW_VERSION
+        # 不含 Python daemon 的 bundle（stage 3）沒有 py/：資產在 assets/，解析 YAML 改用 driver 自建的 venv（只供判定）。
+        self.retired = _bundle_is_retired(version_root / "release-manifest.json")
+        self.profile_assets = version_root / "assets" / "profiles" if self.retired \
+            else version_root / "py" / "sw_core" / "assets" / "profiles"
+        self.candidate_python = JUDGE_VENV / "bin" / "python3" if self.retired else version_root / "py" / "bin" / "python3"
         self.out = out
         self.rows: list[dict[str, Any]] = []
         self.observations: list[dict[str, Any]] = []
@@ -545,7 +564,7 @@ class Driver:
                 migration = uc.row("p290_profile_migration", "FAIL", "p290 target asset 路徑不符受控資產",
                                    target_asset_path=str(configured_asset), expected_asset_path=str(expected_asset))
             else:
-                asset_path = self.bundle / "versions" / NEW_VERSION / "py" / pathlib.Path(*expected_asset.parts)
+                asset_path = self.profile_assets / expected_asset.name
                 live_path = self.doctor_profile_dir / expected_asset.name
                 candidate_asset = self.verify_candidate_p290_asset(asset_path)
                 result.setdefault("detail", {})["candidate_cli_p290_asset"] = candidate_asset
@@ -555,7 +574,7 @@ class Driver:
                     prior_reason = result.get("reason")
                     result["reason"] = "; ".join(part for part in
                                                  (prior_reason, candidate_asset.get("reason")) if part)
-                candidate_python = self.bundle / "versions" / NEW_VERSION / "py" / "bin" / "python3"
+                candidate_python = self.candidate_python
                 fallback_python = pathlib.Path(self.env.get("HOME", str(HOME))) / ".local" / "share" / "pipx" \
                     / "venvs" / "serialwrap" / "bin" / "python"
                 migration = uc.judge_p290_profile_migration(
@@ -637,10 +656,10 @@ class Driver:
 
     def expected_overwrites(self) -> dict[str, str]:
         """S1-f3c66b4-1：system setup 每次以套件內 profiles 覆寫 /etc/serialwrap/profiles 同名檔（0.3.2 `sudo cp -r`
-        同語意）。只允許這些檔案變成新 bundle 的權威內容（bundle 內 sw_core/assets/profiles）；其餘逐位元組比較。"""
+        同語意）。只允許這些檔案變成新 bundle 的權威內容（profile_assets）；其餘逐位元組比較。"""
         if self.mode != "systemd-system":
             return {}
-        assets = self.bundle / "versions" / NEW_VERSION / "py" / "sw_core" / "assets" / "profiles"
+        assets = self.profile_assets
         managed = getattr(self, "system_managed_profiles", set())
         return {f"/etc/serialwrap/profiles/{name}": digest for name, digest in uc.snapshot_files(assets).items()
                 if name in managed}
@@ -724,7 +743,7 @@ class Driver:
                 cfg_before=self.cfg_before, cfg_after=self.cfg_files(), overlaps=overlaps,
                 new_version=NEW_VERSION, old_version=OLD_VERSION, expected_overwrites=self.expected_overwrites(),
                 cfg_before_bytes=self.cfg_before_bytes, cfg_after_bytes=self.cfg_file_bytes(),
-                candidate_python=self.bundle / "versions" / NEW_VERSION / "py" / "bin" / "python3",
+                candidate_python=self.candidate_python,
                 fallback_python=HOME / ".local/share/pipx/venvs/serialwrap/bin/python"))
             return True
         self.observations.append({"id": "OBS-UPGRADE-LEGACY-HANDOFF", "phase": "upgrade_with_old_daemon_running",
@@ -740,7 +759,7 @@ class Driver:
             cfg_before=self.cfg_before, cfg_after=self.cfg_files(), overlaps=[],
             new_version=NEW_VERSION, old_version=OLD_VERSION, expected_overwrites=self.expected_overwrites(),
             cfg_before_bytes=self.cfg_before_bytes, cfg_after_bytes=self.cfg_file_bytes(),
-            candidate_python=self.bundle / "versions" / NEW_VERSION / "py" / "bin" / "python3",
+            candidate_python=self.candidate_python,
             fallback_python=HOME / ".local/share/pipx/venvs/serialwrap/bin/python"))
         return False
 
@@ -789,7 +808,7 @@ class Driver:
             "config_preserved_upgrade", self.cfg_before, self.cfg_files(),
             before_bytes=self.cfg_before_bytes, after_bytes=self.cfg_file_bytes(),
             expected_overwrites=self.expected_overwrites(),
-            candidate_python=self.bundle / "versions" / NEW_VERSION / "py" / "bin" / "python3",
+            candidate_python=self.candidate_python,
             fallback_python=HOME / ".local/share/pipx/venvs/serialwrap/bin/python",
         )
         self.add(cfg)
@@ -818,7 +837,7 @@ class Driver:
         pipx_left = any((HOME / rel / "venvs" / "serialwrap").is_dir() for rel in (".local/share/pipx", ".local/pipx"))
         leftover = sorted(str(p) for p in tmpdir.glob("serialwrap-install.*"))
         self.add(uc.judge_install_sh("install_sh_upgrade", rc=proc.returncode, body=body,
-                                     output=proc.stdout + proc.stderr, pipx_venv_left=pipx_left,
+                                     output=proc.stdout + proc.stderr, pipx_venv_left=pipx_left, retired=self.retired,
                                      leftover_tmp=leftover, new_version=NEW_VERSION))
         install = body.get("install") or {}
         start_step = next((s for s in install.get("steps") or [] if s.get("step") == "start_and_verify"), {})
@@ -1059,6 +1078,11 @@ class Driver:
 
     def execute(self) -> None:
         self.prepare_user_manager()
+        if self.retired:
+            # 判定用的 PyYAML 取自 0.3.2 的 wheelhouse；放在 /opt，不進入受測使用者的環境。
+            subprocess.run([sys.executable, "-m", "venv", str(JUDGE_VENV)], check=True)
+            subprocess.run([str(JUDGE_VENV / "bin" / "python3"), "-m", "pip", "install", "--quiet", "--no-index",
+                            f"--find-links={self.wheel.parent}", "PyYAML"], check=True)
         subprocess.run(["chown", "-R", f"{USER}:{USER}", str(HOME)], check=True)
         monitor = threading.Thread(target=self._monitor, daemon=True)
         monitor.start()
