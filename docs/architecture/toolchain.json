@@ -21,7 +21,7 @@
       "html": "architecture.html",
       "overlay_version": 2,
       "sha256": {
-        "facts": "c700061afe3fd95078dc4375ab0ab268c80a21141d1d2cdb5693d9548c371463",
+        "facts": "9a9cf380d26c88019558204d4a31942487b941320f097a5248c84409d9753dd0",
         "ir": "97f95f73d2b65e22cadbc4a9a117c7815911d6465205006b04a6bbb3a379f34d",
         "delivery": "9857a70dd6f8edbd2e181f8a7b1cadb49d79fdb48a42201ac85773111f91dd4f",
         "html": "44053fc91df4b86dc47d56cc9fd9d6a2373d738545014769b252c5f680febdbd"
@@ -161,7 +161,7 @@
       "html": "features/10-install-supervision.html",
       "overlay_version": 2,
       "sha256": {
-        "facts": "7d39eac1effb44b291c396324f2d99456505a45774c1af8fd14626174fb22be4",
+        "facts": "79b6bfbfd651b9cd98291936896982410fccac424abbc3455962ad002bc44dc0",
         "ir": "1783723d73ee19ca512177502f4411f398654ea6b174a22a78b56abb6f3dd650",
         "delivery": "8c8256517d10d692d9c65c4364daf0d9c7d826b97de89bc671522f60b72da805",
         "html": "aea67272b844c6587f3fdf2da7a4ffec576601ffd54036c8dace79185507e9e7"

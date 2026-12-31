@@ -611,7 +611,7 @@
           "line": 84,
           "end_line": 142,
           "excerpt_sha256": "7d1cea6679102c09f32423f7ba36fe18d36ad0e2eed240cfaa762bd0d566b716",
-          "claim": "傳輸佔用前景槽時，出列的命令以 SESSION_BUSY 結束、不延後。"
+          "claim": "傳輸佔用前景槽時，出列的命令先過執行期檢查，通過者以 SESSION_BUSY 結束；一律不送出、不延後。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
@@ -876,7 +876,7 @@
       "label": "檔案層／行程掃描",
       "type": "backend",
       "sublabel": "/proc｜Toolhelp32",
-      "responsibility": "FsOps 與 WalFs：state.json 的 atomic_write（暫存檔、fsync 後取代；Linux rename＋目錄 fsync｜Windows 取代並重試）與 WAL 檔案的建立、附加與輪替。ProcScan：列舉本機 serialwrapd 行程，Linux 掃 /proc｜Windows 用 Toolhelp32 快照；CLI 的 daemon start／status 與 doctor 以它偵測同機多開。",
+      "responsibility": "FsOps 與 WalFs：state.json 的 atomic_write（暫存檔、fsync 後取代；Linux rename＋目錄 fsync｜Windows 取代並重試）與 WAL 檔案的建立、附加與輪替。落地檔：background capture 與大量命令輸出寫在專用目錄，由目錄鎖保護、daemon 啟動時清空；寫檔來自 BackgroundCapture 與 Command records，圖上不另畫線。ProcScan：列舉本機 serialwrapd 行程，Linux 掃 /proc｜Windows 用 Toolhelp32 快照；CLI 的 daemon start／status 與 doctor 以它偵測同機多開。",
       "basis": "observed",
       "evidence": [
         {
@@ -920,6 +920,20 @@
           "end_line": 19,
           "excerpt_sha256": "aaa76deccf4ac0313ec1d94241baef9df6ddbffc126970a4fd0453b9e4b111fe",
           "claim": "WAL 檔案層：POSIX 與 Windows 各一個 NativeWalFs。"
+        },
+        {
+          "path": "crates/sw-pal/src/spool_fs.rs",
+          "line": 1,
+          "end_line": 15,
+          "excerpt_sha256": "79b8215bdc629d98d926e3355951e29d50878b5cd8f9081eab5a2e3fcb49f86e",
+          "claim": "落地檔目錄的平台檔案操作：權限、目錄鎖、不跟隨符號連結。"
+        },
+        {
+          "path": "crates/sw-daemon/src/daemon_main.rs",
+          "line": 1794,
+          "end_line": 1805,
+          "excerpt_sha256": "59a80525ddf46ddbc0dfefaf03a641e0d7e2d7bda64bc1e6f9bea02b7ac34725",
+          "claim": "daemon 開啟落地檔目錄，掛給 CommandRegistry 與 SessionManager。"
         }
       ]
     },
@@ -1005,7 +1019,7 @@
           "line": 7310,
           "end_line": 7320,
           "excerpt_sha256": "57c0deca3eb6962e1f969bcbe6e8ef124189ff0cf168c455812c1889fcf04cfa",
-          "claim": "SessionManager 執行器先做 holder 診斷，再以 serial.open_exclusive 開埠並拆分 handle。"
+          "claim": "SessionManager 執行器在需要時先做 holder 診斷，再以 open_exclusive_cancellable 獨占開埠。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
@@ -1156,7 +1170,7 @@
       "label": "Session actor",
       "type": "backend",
       "sublabel": "SessionCore＋雙 lane",
-      "responsibility": "每個 session 一條執行緒。sans-IO 的 SessionCore 擁有 Session 狀態（DETACHED／ATTACHING／ATTACHED／READY／RECOVERING／RELEASED／FLASHING）與 conn_epoch／fsm_gen／owner_gen 世代，只輸出 Effect；開埠、IoWorker、登入、兩階段 drain、持久化由 ManagerExec 執行。Mailbox 分 control 與 data 兩條有界 lane。lease 到期、reboot recovery、readiness reprobe 與 capture 完成由各自的期限喚醒，沒有固定週期的 tick。",
+      "responsibility": "每個 session 一條執行緒。sans-IO 的 SessionCore 擁有 Session 狀態（DETACHED／ATTACHING／ATTACHED／READY／RECOVERING／RELEASED／FLASHING）與 conn_epoch／fsm_gen／owner_gen 世代，只輸出 Effect；開埠、IoWorker、登入、兩階段 drain、持久化由 ManagerExec 執行。Mailbox 分 control 與 data 兩條有界 lane。lease 到期、reboot recovery、readiness reprobe 與 capture 完成由各自的期限喚醒，沒有固定週期的 tick，只在閒置時每 30 秒保底重查一次。",
       "basis": "observed",
       "evidence": [
         {
@@ -1207,6 +1221,13 @@
           "end_line": 8658,
           "excerpt_sha256": "e200022ebfa30c1d3d4b1512d08f38e69e14242c49261296d879c0d9ee78c91c",
           "claim": "next_tick_deadline 收集下一個真正的期限。"
+        },
+        {
+          "path": "crates/sw-pal/src/clock.rs",
+          "line": 7,
+          "end_line": 12,
+          "excerpt_sha256": "cb4e27fad4e661ea17a865e2f39f6c33e1e881964e689e38ee1a66ea312f5e05",
+          "claim": "閒置保底重查間隔 30 秒。"
         }
       ]
     },
@@ -1717,7 +1738,7 @@
           "line": 7316,
           "end_line": 7320,
           "excerpt_sha256": "87c153ca582029eb1e14e36ef4b50f69e732ce695a76c898f923fc75fc813e14",
-          "claim": "執行器以 open_exclusive 取得 handle 後拆分交給 IoWorker。"
+          "claim": "執行器獨占開埠取得 handle，再拆分交給 IoWorker。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
@@ -1813,7 +1834,7 @@
           "line": 829,
           "end_line": 866,
           "excerpt_sha256": "645d97958b60bf1f5eb443f4e4f60c46c6d4e3b4f6fb7550d357d87ff8e482d3",
-          "claim": "result_tail：先問各 session 的 capture，全部查無才回退命令紀錄。"
+          "claim": "result_tail：先問命令所屬 session，再問其餘；落地檔讀不到就回錯誤，全部查無才回退命令紀錄。"
         }
       ]
     },

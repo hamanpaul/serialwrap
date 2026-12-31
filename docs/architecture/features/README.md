@@ -66,6 +66,7 @@
 - **步驟依實際發生順序排列**；`phase` 是分段標籤（sequence 會畫成橫帶）；條件分支用 `condition` 寫明。每頁以一條主路徑加最重要的 2～4 條分支為原則，不逐一畫出每個 RPC。**每個 phase 至少兩則訊息**（只有一則時 segment 標籤會和相鄰段重疊，validate 報 `layout/constraint`）。條件式前提若必須排在主路徑之前才符合原始碼時序，可以獨立成第一個 phase，phase 名稱與 `condition` 都要標明是條件式。
 - **不畫自畫箭頭**（`from == to`）：改用真實的回覆箭頭，或併進相鄰步驟的 `note`。
 - **跨平台差異**：Linux 與 Windows 行為不同的步驟，在 `label` 或 `note` 以「Linux｜Windows」標出，順序固定 Linux 在前。行為依平台而不同、且讀者需要知道的，IR 的 `note` 以「Linux｜Windows：A｜B」精簡呈現，讓差異在畫面上看得到；只是實作細節不同的留在 facts。「｜」只用於 Linux｜Windows，其他並列用「／」或「或」。
+- **Python 基線**：描述的是 Rust 實作。若某步驟與 Python 0.4.x 行為不同，寫在該步驟的 `note`。
 - **圖型**：預設 `sequence`；只有結構性大於流程性、沒有明確呼叫順序時才用 `architecture` 或 `workflow`，並在 `scope.includes` 第一項說明理由。`12-config-tools`、`13-cross-platform` 經作者評估都有明確的呼叫者，採 `sequence`（理由寫在各自 `scope.includes` 第一項）。
 - **語言**：所有標籤、說明用繁體中文；識別字、RPC 方法名、檔名保留原文。
 

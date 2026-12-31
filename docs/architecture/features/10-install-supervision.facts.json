@@ -249,7 +249,7 @@
           "line": 679,
           "end_line": 733,
           "excerpt_sha256": "4d4d9b6cbd2ef4efebe35d1086792550df121ba642c2585b41e5c88d4964e4ea",
-          "claim": "safety_check：健康、不存在或健康不明；不明即拒絕。"
+          "claim": "safety_check：健康、不存在或健康不明；除 loopback 逾時且 singleton lock 空閒外，不明即拒絕。"
         },
         {
           "path": "crates/sw-cli/src/graceful_stop.rs",
@@ -453,7 +453,7 @@
           "line": 679,
           "end_line": 741,
           "excerpt_sha256": "b286ab90124f9d43755f377009f4087c09e1a1d0961fa5da8c907a073fabe0f2",
-          "claim": "健康不明一律拒絕；flash 進行中拒絕（--force 不適用）。"
+          "claim": "健康不明就拒絕，只有 loopback 連線逾時且 singleton lock 沒人持有時視為未執行；flash 進行中拒絕（--force 不適用）。"
         }
       ],
       "note": "連線被拒或端點不存在時，還要行程掃描確認沒有同使用者的 serialwrapd 才算「沒有 daemon」。loopback TCP 連線逾時時改看 singleton lock：沒人持有視為未執行，有人持有就拒絕。其他逾時或壞回應一律中止。"
