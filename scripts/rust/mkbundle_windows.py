@@ -529,15 +529,17 @@ def parse_sha256sums(text: str) -> tuple[dict[str, str], list[str]]:
     return listed, errors
 
 
-def _validate_retired_layout(vdir: pathlib.Path, manifest: dict, source: pathlib.Path, errors: list[str]) -> None:
+def _validate_retired_layout(root: pathlib.Path, vdir: pathlib.Path, manifest: dict, source: pathlib.Path, errors: list[str]) -> None:
     """退役包：帶標記、非 dev 建置、沒有 py/，assets/ 與來源 sw_core/assets 逐檔相同且摘要與 manifest 相符。"""
     if manifest.get("stage") != "3" or manifest.get("retirement") != RETIREMENT_MARKER:
         errors.append(f"退役標記不符：stage={manifest.get('stage')!r} retirement={manifest.get('retirement')!r}")
     if "dev_build" in manifest:
         errors.append("manifest 帶有 dev_build，不是正式退役包")
-    for path in vdir.rglob("*"):
+    if not manifest["components"].get("daemon", {}).get("state_schema"):
+        errors.append("manifest 缺少 components.daemon.state_schema，既有安裝將無法升級")
+    for path in root.rglob("*"):
         if path.name.casefold() == "py":
-            errors.append(f"退役包不得含 Python runtime：{path.relative_to(vdir).as_posix()}/（py）")
+            errors.append(f"退役包不得含 Python runtime：{path.relative_to(root).as_posix()}/（py）")
     declared = manifest["components"].get("assets", {})
     origin, shipped = source / "sw_core" / "assets", vdir / "assets"
     for rel, key in zip(RETIRED_SKILLS, ("skill_sha256", "skill_windows_sha256"), strict=True):
@@ -682,7 +684,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
     else:
         errors.append("缺少 bin/current-release.json")
     if retired:
-        _validate_retired_layout(vdir, manifest, source, errors)
+        _validate_retired_layout(root, vdir, manifest, source, errors)
     elif (vdir / "py" / "python312._pth").is_file():
         pth = (vdir / "py" / "python312._pth").read_text(encoding="utf-8")
         if re.search(r"[A-Za-z]:[\\/]|^/", pth, re.M):

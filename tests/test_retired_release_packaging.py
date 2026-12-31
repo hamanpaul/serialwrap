@@ -232,6 +232,25 @@ def test_release_assets_accept_only_the_shape_matching_retirement(tmp_path: Path
         _prepare(tmp_path / "wrong", retired=retired, stage=wrong)
 
 
+@pytest.mark.process_rpc
+def test_stage2_assets_reject_a_retired_marker(tmp_path: Path) -> None:
+    """標籤是 Stage 2、內容卻帶退役標記的混合形狀。"""
+    manifest = {
+        "bundle_version": VERSION, "stage": "rust-2", "git_revision": "a" * 40, "retirement": MARKER,
+        "components": {name: {"implementation": "rust", "version": VERSION} for name in ("cli", "daemon")},
+    }
+    plan = {"stage": "2", "retirement_applies": False}
+
+    def check() -> None:
+        release_assets._validate_manifest(
+            json.dumps(manifest).encode(), version=VERSION, tag_commit="a" * 40, source="linux", plan=plan)
+
+    with pytest.raises(release_assets.ReleaseValidationError, match="退役標記"):
+        check()
+    del manifest["retirement"]
+    check()
+
+
 def _add_python_tree(vdir: Path) -> None:
     (vdir / "py").mkdir()
     (vdir / "py" / "serialwrapd.py").write_text("# daemon\n", encoding="utf-8")
@@ -346,6 +365,8 @@ def _resum(vdir: Path) -> None:
 
 BAD_WINDOWS: dict[str, tuple[Callable[[Path], Any], str]] = {
     "py_tree": (_add_python_tree, "py"),
+    "py_tree_at_root": (lambda v: _add_python_tree(v.parents[1]), "py"),
+    "state_schema": (lambda v: _edit_manifest(v, lambda m: m["components"]["daemon"].pop("state_schema")), "state_schema"),
     "skill_missing": (lambda v: (v / "assets/skill/SKILL_WINDOWS.md").unlink(), "assets/skill/SKILL_WINDOWS.md"),
     "skill_changed": (lambda v: (v / "assets/skill/SKILL.md").write_text("x", encoding="utf-8"), "assets/skill/SKILL.md"),
     "profile_added": (lambda v: (v / "assets/profiles/extra.yaml").write_text("x", encoding="utf-8"), "assets/profiles"),
