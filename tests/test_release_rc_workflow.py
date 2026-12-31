@@ -81,6 +81,18 @@ def _write_retirement(source_root: Path, *, retired: bool) -> None:
     (source_root / "packaging" / "python_daemon_retirement.json").write_text(json.dumps({"retired": retired}), encoding="utf-8")
 
 
+def _stage2_source(tmp_path: Path) -> Path:
+    """退役前（Stage 2）的來源樹：版本沿用 repo，退役 metadata 自帶 ``retired: false``；回傳其 VERSION。
+
+    以 Stage 2 假安裝包驗證規則的測試用它，結果不隨 repo 目前的退役開關改變。
+    """
+    root = tmp_path / "stage2-source"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "VERSION").write_text(f"{VERSION}\n", encoding="utf-8")
+    _write_retirement(root, retired=False)
+    return root / "VERSION"
+
+
 def _assets(
     tmp_path: Path, *, stage: str = "rust-2", revision: str = COMMIT, version: str = VERSION, tag_commit: str | None = None
 ) -> Path:
@@ -156,7 +168,7 @@ def test_rc_tag_must_match_repository_version(tmp_path: Path) -> None:
 def test_prepared_rc_assets_include_stage2_bundles_guide_and_matching_sums(tmp_path: Path) -> None:
     assets = _assets(tmp_path)
     report = release_assets.validate_assets(
-        tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+        tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), tag_commit=COMMIT, assets_dir=assets
     )
     assert report["kind"] == "rc"
     assert report["version"] == VERSION
@@ -203,7 +215,7 @@ def test_rc_windows_bundle_requires_com0com_and_rechecks_component_hashes(tmp_pa
         sums_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
         with pytest.raises(release_assets.ReleaseValidationError, match="com0com"):
             release_assets.validate_assets(
-                tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+                tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), tag_commit=COMMIT, assets_dir=assets
             )
 
     for missing_payload in extract_com0com.REQUIRED_FILES:
@@ -251,7 +263,7 @@ def test_rc_windows_bundle_requires_com0com_and_rechecks_component_hashes(tmp_pa
         sums_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
         with pytest.raises(release_assets.ReleaseValidationError) as error:
             release_assets.validate_assets(
-                tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+                tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), tag_commit=COMMIT, assets_dir=assets
             )
         assert "com0com" in str(error.value)
         assert missing_payload in str(error.value)
@@ -264,7 +276,7 @@ def test_rc_asset_sha_mismatch_is_rejected(tmp_path: Path) -> None:
     windows.write_bytes(windows.read_bytes() + b"tamper")
     with pytest.raises(release_assets.ReleaseValidationError, match="SHA256"):
         release_assets.validate_assets(
-            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+            tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), tag_commit=COMMIT, assets_dir=assets
         )
 
 
@@ -277,7 +289,7 @@ def test_rc_asset_with_non_stage2_manifest_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(release_assets.ReleaseValidationError, match="Stage 2"):
         release_assets.prepare_rc_assets(
             tag=f"v{VERSION}-rc.1",
-            version_file=ROOT / "VERSION",
+            version_file=_stage2_source(tmp_path),
             tag_commit=COMMIT,
             linux_bundle=linux,
             windows_bundle=windows,
@@ -297,7 +309,7 @@ def test_rc_bundle_manifest_must_match_tag_commit(tmp_path: Path) -> None:
     with pytest.raises(release_assets.ReleaseValidationError, match="git_revision"):
         release_assets.prepare_rc_assets(
             tag=f"v{VERSION}-rc.1",
-            version_file=ROOT / "VERSION",
+            version_file=_stage2_source(tmp_path),
             tag_commit=COMMIT,
             linux_bundle=linux,
             windows_bundle=windows,
@@ -315,14 +327,14 @@ def test_promoted_assets_must_keep_the_validated_rc_sha256(tmp_path: Path) -> No
     guide.write_text("正式版安裝說明\n", encoding="utf-8")
     assets = tmp_path / "formal-assets"
     release_assets.prepare_formal_assets(
-        rc_tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", rc_commit=COMMIT,
+        rc_tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), rc_commit=COMMIT,
         release_tag=f"v{VERSION}", assets_dir=rc_assets, guide=guide, out_dir=assets,
     )
     linux = assets / f"serialwrap-{VERSION}-linux-x86_64.tar.gz"
     linux.write_bytes(linux.read_bytes() + b"changed after rc verification")
     with pytest.raises(release_assets.ReleaseValidationError, match="SHA256"):
         release_assets.validate_assets(
-            tag=f"v{VERSION}", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+            tag=f"v{VERSION}", version_file=_stage2_source(tmp_path), tag_commit=COMMIT, assets_dir=assets
         )
 
 
@@ -343,7 +355,7 @@ def test_formal_release_can_promote_the_same_verified_rc_assets(tmp_path: Path) 
 
     report = release_assets.prepare_formal_assets(
         rc_tag=f"v{VERSION}-rc.1",
-        version_file=ROOT / "VERSION",
+        version_file=_stage2_source(tmp_path),
         rc_commit=COMMIT,
         release_tag=f"v{VERSION}",
         assets_dir=assets,
@@ -358,7 +370,7 @@ def test_formal_release_can_promote_the_same_verified_rc_assets(tmp_path: Path) 
     assert (formal_assets / "RELEASE-INSTALL.md").read_text(encoding="utf-8").startswith("正式版安裝說明")
     assert {name: (formal_assets / name).read_bytes() for name in bundle_names} == bundle_bytes
     assert release_assets.validate_assets(
-        tag=f"v{VERSION}", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=formal_assets
+        tag=f"v{VERSION}", version_file=_stage2_source(tmp_path), tag_commit=COMMIT, assets_dir=formal_assets
     )["kind"] == "release"
 
 
@@ -374,7 +386,7 @@ def _formal(tmp_path: Path, rc_assets: Path) -> Path:
     guide.write_text("正式版安裝說明\n", encoding="utf-8")
     out = tmp_path / "formal-assets"
     release_assets.prepare_formal_assets(
-        rc_tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", rc_commit=COMMIT,
+        rc_tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), rc_commit=COMMIT,
         release_tag=f"v{VERSION}", assets_dir=rc_assets, guide=guide, out_dir=out,
     )
     return out
@@ -410,7 +422,7 @@ def test_share_script_is_bound_to_the_bundle_and_the_tag_it_is_published_with(tm
         _rewrite_sums(formal)
         with pytest.raises(release_assets.ReleaseValidationError, match="分享"):
             release_assets.validate_assets(
-                tag=f"v{VERSION}", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=formal
+                tag=f"v{VERSION}", version_file=_stage2_source(tmp_path), tag_commit=COMMIT, assets_dir=formal
             )
 
 
@@ -430,7 +442,7 @@ def test_bundle_without_its_share_program_is_not_publishable(tmp_path: Path, pla
     guide.write_text("試裝說明\n", encoding="utf-8")
     with pytest.raises(release_assets.ReleaseValidationError, match="share"):
         release_assets.prepare_rc_assets(
-            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT,
+            tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), tag_commit=COMMIT,
             linux_bundle=bundles["linux"], windows_bundle=bundles["windows"],
             linux_symbols=_symbols_dir(bundles["linux"]), windows_symbols=_symbols_dir(bundles["windows"]),
             guide=guide, out_dir=tmp_path / "assets",
@@ -869,7 +881,7 @@ def test_v053_validate_rejects_xz_whose_content_differs_from_gzip(tmp_path: Path
     _rewrite_sums(assets)
     with pytest.raises(release_assets.ReleaseValidationError, match=r"tar\.xz 與 \S+\.tar\.gz 的內容不同"):
         release_assets.validate_assets(
-            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+            tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), tag_commit=COMMIT, assets_dir=assets
         )
 
 
@@ -881,7 +893,7 @@ def test_v053_validate_rejects_missing_linux_xz(tmp_path: Path) -> None:
     _rewrite_sums(assets)
     with pytest.raises(release_assets.ReleaseValidationError, match="tar.xz"):
         release_assets.validate_assets(
-            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT, assets_dir=assets
+            tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), tag_commit=COMMIT, assets_dir=assets
         )
 
 
@@ -1786,7 +1798,7 @@ def _rc_prepare_kwargs(tmp_path: Path, out: Path) -> dict:
     guide = tmp_path / "guide.md"
     guide.write_text("試裝說明\n", encoding="utf-8")
     return dict(
-        tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit=COMMIT,
+        tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), tag_commit=COMMIT,
         linux_bundle=linux, windows_bundle=windows,
         linux_symbols=_symbols_dir(linux), windows_symbols=_symbols_dir(windows),
         guide=guide, out_dir=out,

@@ -612,6 +612,11 @@ def _rc_assets(tmp_path: Path) -> Path:
     return rc._assets(tmp_path)
 
 
+def _stage2_source(tmp_path: Path) -> Path:
+    """Stage 2 假安裝包對應的來源樹（自帶 ``retired: false``），不隨 repo 目前的退役開關改變。"""
+    return importlib.import_module("test_release_rc_workflow")._stage2_source(tmp_path)
+
+
 def _rewrite_sums(assets: Path) -> None:
     names = sorted(path.name for path in assets.iterdir() if path.name != "SHA256SUMS")
     (assets / "SHA256SUMS").write_text(
@@ -628,7 +633,7 @@ def test_rc_assets_require_the_symbol_asset(tmp_path: Path, platform: str) -> No
     _rewrite_sums(assets)
     with pytest.raises(_assets().ReleaseValidationError, match="debug"):
         _assets().validate_assets(
-            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit="a" * 40, assets_dir=assets
+            tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), tag_commit="a" * 40, assets_dir=assets
         )
 
 
@@ -655,7 +660,7 @@ def test_rc_assets_reject_symbols_from_another_build(tmp_path: Path, platform: s
     assert (other / name).is_file()
     with pytest.raises(_assets().ReleaseValidationError):
         _assets().validate_assets(
-            tag=f"v{VERSION}-rc.1", version_file=ROOT / "VERSION", tag_commit="a" * 40, assets_dir=assets
+            tag=f"v{VERSION}-rc.1", version_file=_stage2_source(tmp_path), tag_commit="a" * 40, assets_dir=assets
         )
 
 
@@ -858,7 +863,7 @@ def test_g7_symbol_and_bundle_archives_reproducible_across_mtime_and_umask(tmp_p
         out = tag_dir / "out"
         assets_mod.prepare_rc_assets(
             tag=f"v{VERSION}-rc.1",
-            version_file=ROOT / "VERSION",
+            version_file=_stage2_source(tmp_path),
             tag_commit=rc.COMMIT,
             linux_bundle=linux,
             windows_bundle=windows,
@@ -925,7 +930,7 @@ def test_g7_tag_path_and_mkbundle_windows_share_reproducible_archiver(tmp_path: 
     rc_out = tmp_path / "rc-out"
     assets_mod.prepare_rc_assets(
         tag=f"v{VERSION}-rc.1",
-        version_file=ROOT / "VERSION",
+        version_file=_stage2_source(tmp_path),
         tag_commit=rc.COMMIT,
         linux_bundle=linux,
         windows_bundle=windows,

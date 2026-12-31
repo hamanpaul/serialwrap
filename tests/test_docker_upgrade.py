@@ -2753,7 +2753,8 @@ def test_evidence_entry_refuses_dirty_source_before_side_effects(tmp_path, scrip
     out = repo / "target" / "evidence"
     args = ["--out", str(out)]
     if script.name == "mkbundle.sh":
-        args += ["--release-bundle", "--profile", "release"]
+        # Stage 3 在退役前後都是規則表允許的正式候選；舊形狀退役後會先被規則表擋下，走不到工作樹檢查。
+        args += ["--release-bundle", "--stage", "3", "--profile", "release"]
     result = subprocess.run(["bash", str(entry), *args], cwd=repo, capture_output=True, text=True,
                             timeout=30, env=dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}"))
     assert result.returncode == 3, result.stdout + result.stderr
