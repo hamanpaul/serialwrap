@@ -2,7 +2,7 @@
 
 架構總覽（[`../architecture.html`](../architecture.html)）畫的是元件與它們之間的關係；這個目錄的每一頁從**一個功能**的角度，畫出該功能實際走過哪些元件、依什麼順序、在什麼條件下分支。總覽與每一頁上方都有同一條功能導覽列，可以互相切換。
 
-所有頁面描述原始碼 revision `fc3363605dab21a6c21e31fb4c7294d6caabeb63`（1.0.0 的程式碼）。
+所有頁面描述原始碼 revision `48b5548ec163c527bb46b14c36059c448bb4c9bd`（1.0.0 的程式碼）。
 
 ## 功能清單
 
@@ -40,7 +40,7 @@
   "schema_version": 1,
   "document_type": "feature-facts",
   "feature": {"id": "01-command-exec", "order": 1, "title": "命令執行", "summary": "選填，一句話"},
-  "repository": {"url": "https://github.com/hamanpaul/serialwrap", "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"},
+  "repository": {"url": "https://github.com/hamanpaul/serialwrap", "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"},
   "diagram_type": "sequence",
   "scope": {"includes": ["…"], "excludes": ["…"]},
   "participants": [

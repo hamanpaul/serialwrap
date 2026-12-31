@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"
+    "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -256,13 +256,6 @@
           "end_line": 1060,
           "excerpt_sha256": "36fede0e3b78b907fedfc048cf9275b1410101e084656eb245b70d8a87a27b81",
           "claim": "新建檔即為 POSIX 0600／Windows 受保護的 DACL；既有檔開啟時收緊。"
-        },
-        {
-          "path": "docs/serialwrap-spec.md",
-          "line": 809,
-          "end_line": 809,
-          "excerpt_sha256": "afecb8102390531047fbcf19ff5c54a2ecf6520d4d7ab480496c5212ddbd5a51",
-          "claim": "檔案只有擁有者可讀寫；其他帳號用 serialwrap wal export。"
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
@@ -926,16 +919,6 @@
         "crates/sw-core/src/wal.rs:1878-1898 的 refresh_health_locked 以 inner.rotate_deferred 與 rotate_pending 中 deferred 的筆數填入這兩個欄位；同檔 1564-1585 的 tick 會服務到期的延後輪替。"
       ],
       "resolution": "以程式碼為準：延後佇列已實作，欄位註解是過期的說明。本頁 rotate 步驟照程式碼描述。"
-    },
-    {
-      "id": "password-in-wal-doc-vs-code",
-      "subject": "人在登入提示輸入的密碼是否會寫進 WAL",
-      "claims": [
-        "docs/serialwrap-spec.md:809 說 WAL 會記錄 console 上送出的所有位元組，包含人在登入提示輸入的密碼。",
-        "crates/sw-core/src/tx_writer.rs:2022-2081 對已辨識為密碼的部分不寫內容，只另寫一筆記長度的 META。",
-        "CHANGELOG.md:1369 同樣記載 TX 紀錄省略手動登入的密碼並記錄長度。"
-      ],
-      "resolution": "以程式碼為準：辨識得到的密碼不寫內容。辨識不到時仍可能被記錄，所以檔案權限限制仍然必要。"
     }
   ]
 }

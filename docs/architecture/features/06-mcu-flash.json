@@ -9,7 +9,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
       "provider": "github",
-      "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"
+      "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
     },
     "subtitle": "Linux raw PTY 以 flasher sync 自動認線，唯一命中後沿用 UART bridge 進入 FLASHING；holder watch 偵測斷線並釋放仲裁。Windows 停用此端點，com0com 屬人類 console。"
   },

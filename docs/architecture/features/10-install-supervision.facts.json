@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"
+    "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -35,28 +35,28 @@
       "label": "install.sh",
       "type": "frontend",
       "overview_component": null,
-      "responsibility": "Linux 的安裝程式：取得並驗證發行 bundle，檢查系統需求，再執行 bundle 內的 `serialwrap setup`。安裝邏輯全在 CLI，這支腳本不自行放檔案。",
+      "responsibility": "Linux 的安裝程式：檢查系統需求、取得並驗證發行 bundle，再執行 bundle 內的 `serialwrap setup`；裝好不含 Python 的版本後移除舊 pipx 版。安裝邏輯全在 CLI，這支腳本不自行放檔案。",
       "basis": "observed",
       "evidence": [
         {
           "path": "install.sh",
-          "line": 233,
-          "end_line": 257,
-          "excerpt_sha256": "9711f5e67749967ca8b7c904f6aa16f162bd86b58cf1e489fd9009b2cb61279c",
+          "line": 281,
+          "end_line": 308,
+          "excerpt_sha256": "d352148f1203fa983e827172ef6443092ac6d7cce55eb8194712436389fcbd0a",
           "claim": "先下載 SHA256SUMS，再下載 .tar.xz 或 .tar.gz，驗證後解開。"
         },
         {
           "path": "install.sh",
-          "line": 100,
-          "end_line": 125,
-          "excerpt_sha256": "e8c51b50fbf34a3704d77d531470cb5856b5debb7c1dfe33b7e1962547b3c81a",
-          "claim": "執行 setup 前的系統需求檢查。"
+          "line": 125,
+          "end_line": 143,
+          "excerpt_sha256": "e524ff73019311f480e43efe1c06971e79cb9a4f1395aa5e453aecd4f1f7ddff",
+          "claim": "執行 setup 前檢查架構與 glibc；指定 0.5.x 以前的版本時另檢查 python3.12。"
         },
         {
           "path": "install.sh",
-          "line": 282,
-          "end_line": 289,
-          "excerpt_sha256": "4d9170f06d3e44aa87a9e1402539d6e5dbac73bccb7b0a5f7ddeb5561bb0c59c",
+          "line": 523,
+          "end_line": 532,
+          "excerpt_sha256": "3ef9ed1eea40fe67ff35d7d606874bdb178151e4d144abd234f341aa8be0af5e",
           "claim": "執行 bundle 的 serialwrap setup，並以它的 exit code 結束。"
         }
       ],
@@ -280,27 +280,41 @@
       "evidence": [
         {
           "path": "install.sh",
-          "line": 233,
-          "end_line": 257,
-          "excerpt_sha256": "9711f5e67749967ca8b7c904f6aa16f162bd86b58cf1e489fd9009b2cb61279c",
+          "line": 281,
+          "end_line": 308,
+          "excerpt_sha256": "d352148f1203fa983e827172ef6443092ac6d7cce55eb8194712436389fcbd0a",
           "claim": "下載 bundle；主機有 xz 且 SHA256SUMS 列了 .tar.xz 才取 xz。"
         },
         {
           "path": "install.sh",
-          "line": 220,
-          "end_line": 231,
+          "line": 268,
+          "end_line": 279,
           "excerpt_sha256": "6495bb13d29782ecc63b6a8b4a1ec11c99da1da2c06b80d2e0d3fa7fe8f15d2f",
           "claim": "雜湊不符即停止，不執行 setup。"
         },
         {
           "path": "install.sh",
-          "line": 259,
-          "end_line": 271,
+          "line": 310,
+          "end_line": 322,
           "excerpt_sha256": "993326a912c07c9dba3fd21f4940de8308721cba1f1ac34ea9afff5d16d7135e",
           "claim": "--bundle 可改用本機的目錄或壓縮檔，不下載。"
+        },
+        {
+          "path": "install.sh",
+          "line": 324,
+          "end_line": 330,
+          "excerpt_sha256": "404bcdcdb1c8e66324259af3ea9c526655dba3b4fd5395b47d60cae8f0caa2b3",
+          "claim": "取得 bundle 後判斷它是否不含 Python；不是就要求 python3.12。"
+        },
+        {
+          "path": "install.sh",
+          "line": 154,
+          "end_line": 167,
+          "excerpt_sha256": "905e939774634f18854f799d487872d2da0c1afb92a4b19c33a8f8a27da7ecfe",
+          "claim": "manifest 為 Stage 3、標記 Python daemon 已移除、沒有 py/ 且不是開發包，才視為不含 Python。"
         }
       ],
-      "note": "1.0.0 的 bundle 只有 Rust 執行檔與資產，不含 Python。"
+      "note": "不含 Python 的 bundle（1.0.0 起）只有 Rust 執行檔與資產，不需要 python3.12；其他 bundle 缺 python3.12 時，在執行 setup 前停止，不改動任何東西。"
     },
     {
       "id": "run-setup",
@@ -312,20 +326,41 @@
       "evidence": [
         {
           "path": "install.sh",
-          "line": 282,
-          "end_line": 284,
+          "line": 523,
+          "end_line": 525,
           "excerpt_sha256": "d0be41b94c7576def76dfafd1b94e3fe9443a249b211d6cdca501b4ccf45bee8",
           "claim": "把其餘參數原樣交給 setup。"
         },
         {
           "path": "install.sh",
-          "line": 285,
-          "end_line": 289,
-          "excerpt_sha256": "dfbddecde2b4be21d8c0d1334f847cda3b3b9c1b470a4ab5c1ed2b89b00b4e63",
-          "claim": "本 revision 對舊 pipx 安裝只提示、不移除。"
+          "line": 526,
+          "end_line": 532,
+          "excerpt_sha256": "33a6f1d6111280ad3e532a5d46796e1d03e0728a61f09fd2054099d9e81fd9b7",
+          "claim": "setup 成功且 bundle 不含 Python 才移除舊 pipx 版；其他版本只提示。"
+        },
+        {
+          "path": "install.sh",
+          "line": 502,
+          "end_line": 521,
+          "excerpt_sha256": "9c5784805bacde3b267565fbcd6a1f67fb9f4b3ab7c43a18531b3362a9c57545",
+          "claim": "清理主流程：入口尚未指向本次安裝的版本就全部保留；清理結果不影響安裝結果。"
+        },
+        {
+          "path": "install.sh",
+          "line": 369,
+          "end_line": 382,
+          "excerpt_sha256": "19e29c6d58e29318cdca31715998b5f7c37cabd24c29da5d67957e3e035dc487",
+          "claim": "兩個入口都要是 symlink、指到同一個版本目錄，manifest 與本次的包相同，且版本查得出來。"
+        },
+        {
+          "path": "install.sh",
+          "line": 437,
+          "end_line": 487,
+          "excerpt_sha256": "53330196f1b8b80ba52dd3a4d205992655b252edb5d77a7d1eb015dd3a378530",
+          "claim": "只移除 pipx 的 serialwrap venv：確認身分、確認沒有行程使用，先改名再複查，才刪除。"
         }
       ],
-      "note": "1.0.0 起，setup 成功後 install.sh 會自動移除舊的 pipx 版 serialwrap；入口未指向新版、仍有行程使用舊安裝或無法確認內容時保留並說明原因，設定、狀態與 WAL 不受影響。這段實作尚未併入本頁的 revision，見「尚未確認」。"
+      "note": "裝好不含 Python 的版本後，install.sh 自動移除舊的 pipx 版 serialwrap（只有這一個套件）。入口未指向新版、仍有行程使用舊安裝或無法確認內容時保留並說明原因；設定、狀態與 WAL 不受影響。裝 0.5.x 以前的版本只提示。"
     },
     {
       "id": "lock",
@@ -1049,11 +1084,6 @@
       "id": "python-baseline-not-compared",
       "question": "各步驟與 Python 基線的行為差異是否都已標出？",
       "impact": "本頁描述的是 Rust 實作，只在撰寫時實際對照過 sw_core 的地方於步驟 note 標註差異或相同；沒有逐步比對 Python 實作，所以沒有標註不代表沒有差異。"
-    },
-    {
-      "id": "retired-packaging-unmerged",
-      "question": "1.0.0 的發布形狀與 pipx 自動移除是否已在本 revision 內？",
-      "impact": "本頁的 revision 已能建出不含 Python 的 Stage 3 bundle，但發布流程改用 Stage 3、install.sh 不再需要 python3.12、以及自動移除舊 pipx 版，都在尚未合併的變更中；相關描述依該變更的原始碼寫成，沒有可釘住的出處，合併後要補引用。"
     }
   ],
   "conflicts": [

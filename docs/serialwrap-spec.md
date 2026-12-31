@@ -608,8 +608,10 @@ flowchart TD
 
 ### 8.1 掃描來源
 
-- 來源：`/dev/serial/by-id`
-- key：`device_by_id`
+- 來源（Linux）：先掃 `/dev/serial/by-id`，再掃 `/dev/serial/by-path`（可用 `SERIALWRAP_BY_ID_DIR`、`SERIALWRAP_BY_PATH_DIR` 覆寫）
+- 同一個 `real_path` 只保留先掃到的連結，其餘記為別名；因此有 by-id 的裝置以 by-id 為準，沒有 by-id 或 by-id 撞名而少掉的裝置仍能從 by-path 找到
+- 來源（Windows）：registry 的 `SERIALCOMM`，排除藍牙與設定指定的裝置
+- key：`device_by_id`（保留下來的連結路徑；Windows 為 COM 名稱）
 - 值：`real_path`
 
 ### 8.2 重新 attach 條件
@@ -703,6 +705,8 @@ on-demand 模式 CLI 一定算得出同一個 `SOCKET_PATH` 預設值」）。�
 搶 tty，two-reader）。
 
 ### 8.7 STALL 通知與明確 USB 重置（SC-43，issue 233）
+
+> 程式碼指紋原本也編為 8.7，現為 [§8.8](#88-程式碼指紋與升級後-daemon-換新碼build-fingerprint)。
 
 Rust 0.5.3 新增 `session_event` 規則種類，第一版只支援精確名稱 `transport_stall` 與 `transport_recovered`。前者沿用既有 `TRANSPORT_STALL` 判定、WARNING 與 WAL META；後者在再次收到非空 RX 時發出，代表傳輸恢復，並不保證登入已達 READY。RX 文字即使恰好包含事件名稱也不觸發這類規則。
 
@@ -840,7 +844,11 @@ DUT 重開機時，U-Boot autoboot 倒數窗（`Hit any key to stop autoboot`）
 - **外部改動（issue 272）**：WAL 是 daemon 專有、只往後加的檔案。範圍查詢採用索引時，由讀取端驗證檔案身分、長度、第一列、索引指到的那一列（列首、能解析、seq 相同）與記錄長度之前 64 bytes 的尾端；任何一項不符就放棄索引、從檔頭掃描，直到下一個新檔。寫入端另以每次寫入前既有的路徑 `stat` 比對長度，不符即放棄索引。因此外部刪除、改名、整檔替換、截斷，以及截斷後又長回（下列限制的情形除外），結果都與 0.5.2 相同。
   - **限制**：外部以同一個 inode 原地改寫中間的列，而長度、第一列、索引指到的列與尾端都不變時，不保證察覺，範圍查詢可能漏掉被改寫的列。外部截斷後長回到**恰好原長度**、第一列與索引指到的列也相同，且寫入端在下一次採用索引的範圍查詢之前又追加了記錄，同樣不保證察覺：記住的尾端已換成新追加的內容。寫入路徑不為此增加任何系統呼叫；需要確認時，直接讀 WAL 檔或重啟 daemon（啟動會重新掃描整檔）。
 
-- **檔案權限（Rust 0.5.3 起，BC-49，issue 444）**：WAL 會記錄 console 上送出的所有位元組（含人在登入提示輸入的密碼），所以 `raw.wal.ndjson`、`raw.mirror.log` 與輪替後的新檔只有擁有者可讀寫：POSIX 為 `0600`（建檔時直接以 `0600` 建立，不受 umask 與目錄預設 ACL 影響，建檔與收緊之間沒有空窗）；Windows 為受保護的 DACL（建檔當下套用），只含目前使用者、`SYSTEM`、`Administrators`。**其他帳號不能再直接讀 WAL**，需要時請用 `serialwrap wal export`（由 daemon 代為讀取）。
+- **檔案權限（Rust 0.5.3 起，BC-49，issue 444）**：WAL 記錄收到與送出的位元組，可能含敏感內容（已辨識的密碼除外，見下），所以 `raw.wal.ndjson`、`raw.mirror.log` 與輪替後的新檔只有擁有者可讀寫：POSIX 為 `0600`（建檔時直接以 `0600` 建立，不受 umask 與目錄預設 ACL 影響，建檔與收緊之間沒有空窗）；Windows 為受保護的 DACL（建檔當下套用），只含目前使用者、`SYSTEM`、`Administrators`。**其他帳號不能再直接讀 WAL**，需要時請用 `serialwrap wal export`（由 daemon 代為讀取）。
+  - **密碼怎麼記**：已辨識的密碼不寫內容，只寫一筆 `secret_tx` META 記長度；DUT 的回顯以等長 `*` 記錄。「已辨識」只有兩種：
+    1. daemon 自動登入時送出的密碼。
+    2. 人在 console 上輸入、且收到輸入當下目前這一行符合該 profile 的 `password_regex`（設了 `console_unlock_env` 時，另含以 `:`、`?`、`>` 結尾且帶有 password／passphrase／unlock 的提示）。從提示出現算到該行換行為止。
+  - **密碼仍會被記錄的情況**：提示不符合 `password_regex`（例如板子上另一個程式的提示）、提示出現前先打的字，以及 agent 以 `command.submit` 或 `interactive.send` 送出的內容（包括寫在命令列裡的密碼、token）。請把 WAL 當成敏感檔案處理。
   - **既有檔案**：daemon 開檔時就地收緊（同一個 fd／handle，內容與 inode 不變）；此前輪替出去的歸檔檔不會被追溯修改。
   - **收緊失敗**（例如檔案擁有者不是目前使用者、檔案系統不支援）：照常寫入，整個 daemon 生命週期只記一筆 WARNING，WAL 不因此停止記錄。
   - **非一般檔案（POSIX）**：路徑本身是符號連結、FIFO、目錄時拒絕，走既有的 WAL 開檔失敗處理；WAL 目錄本身是符號連結則照常可用。
@@ -907,7 +915,9 @@ ConsoleHub 依既有 holder 判定，未知或仍在 grace 內視同有人。有
 Agent 可透過 `session.log_start` / `session.log_stop` 對特定 session 啟停純文字 RX capture：
 
 - 日誌寫入 `{log_dir}/{COM}_{YYMMDD}-{HHMMSS}.log`
-- `log_dir` 優先序：per-target `log_dir` > per-profile `log_dir` > YAML `defaults.log_dir` > `SERIALWRAP_LOG_DIR` env > `~/b-log`
+- `log_dir` 優先序：
+  - YAML `targets` 定義的 session：per-target `log_dir` > per-profile `log_dir` > `defaults.log_dir` > `SERIALWRAP_LOG_DIR` env > `~/b-log`
+  - 動態偵測的 session：per-profile `log_dir` > `SERIALWRAP_LOG_DIR` env > `~/b-log`（不套用 `defaults.log_dir`）
 - 同一 session 同時最多一個 active capture
 - session detach 時自動停止 capture
 - WAL 是 always-on 審計記錄，agent log 是 on-demand focused capture，兩者互補
@@ -975,21 +985,22 @@ quiet 與開機證據等待自然到期時，由到期後第一個事件記錄 `
 
 ## 10.5 檔案傳輸（file.push / file.pull）
 
-內建的 UART 檔案傳輸 primitive，透過 base64 分段傳輸與 md5 校驗，取代不可靠的 inline base64 / heredoc workaround。
+內建的 UART 檔案傳輸 primitive，透過 base64 分段傳輸與 MD5 校驗，取代不可靠的 inline base64 / heredoc workaround。
 
 ### file.push（host → target）
 
-1. 讀取本地檔案，分割為 chunk（預設 2KB）
-2. 每個 chunk：base64 編碼後送出 `echo '<b64>' | base64 -d >> /tmp/.sw_upload_<id>`
-3. 所有 chunk 送完後：校驗 checksum（`md5sum`）
-4. 將暫存檔 rename 到最終路徑
+1. 讀取本地檔案，分割為 chunk（預設 512 bytes，`--chunk-size` 可改；profile 設了 `max_console_line_chars` 時會再縮小）
+2. 探測 target 的解碼工具：先試 `base64 -d`，不可用時改用 `openssl enc -base64 -d -A`
+3. 每個 chunk：編碼後以 `printf '%s' '<b64>' | <解碼工具>` 寫入 `/tmp/.sw_upload_<id>`（第一個覆寫，其後追加）；每筆命令都要看到自己的結果標記才送下一個
+4. 所有 chunk 送完後以 `md5sum` 校驗
+5. 相符才把暫存檔 `mv` 到最終路徑
 
 ### file.pull（target → host）
 
-1. 在 target 執行 `base64 < /path/to/file`
-2. 透過 UART 分段擷取輸出
-3. 解碼並寫入本地
-4. 校驗 checksum
+1. 探測 target 的編碼工具：先試 `base64`，不可用時改用 `openssl enc -base64`
+2. 執行 `<編碼工具> < /path/to/file`，輸出前後加標記，透過 UART 分段擷取
+3. 解碼後與 target 的 `md5sum` 比對
+4. 相符才寫入本地
 
 ### Remote endpoint 模式下的語意
 
@@ -1000,11 +1011,13 @@ quiet 與開機證據等待自然到期時，由到期後第一個事件記錄 `
 ### 前置條件
 
 - Session 必須處於 `READY` 狀態
-- Target 必須有 `base64`、`md5sum` 或 `sha256sum`
+- Target 必須有 `md5sum`，以及 `base64` 或 `openssl` 其中之一（校驗只用 MD5，不用 `sha256sum`）
 
 詳見設計文件：[`docs/design-file-transfer.md`](./design-file-transfer.md)。
 
-### 8.7 程式碼指紋與升級後 daemon 換新碼（build fingerprint）
+<a id="87-程式碼指紋與升級後-daemon-換新碼build-fingerprint"></a>
+
+### 8.8 程式碼指紋與升級後 daemon 換新碼（build fingerprint）
 
 **根因**：版本字串只來自 `VERSION`，release、分支 build、main 全印同一個版本；而
 重新安裝之後 `serialwrap setup` 的同模式刷新只重寫 unit／`daemon-reload`／
@@ -1331,28 +1344,28 @@ targets:
 - `templates` 列表非空（由 `load_profiles()` 從 YAML `profiles` 區段載入）
 - 現有 session 總數未達 `max_sessions`
 
-**偵測流程**（`login_fsm::detect_template`）：
+**偵測流程**（`SessionManager::detect_template`；已 pin 或已有 sticky 記錄的裝置直接用該 profile，不偵測）：
 
-1. 用預設 UART 參數（115200/8N1）開啟臨時 probe bridge
-2. 清空 RX 視窗並送 `\n`
-3. 等待 `probe_timeout_s`（預設 3 秒）收集 UART 輸出
-4. 取得 RX 視窗快照
-5. 依序嘗試各 template（passthrough 排最後）：
+1. 用預設 UART 參數（115200/8N1）開啟序列埠
+2. 丟棄已收到的舊資料並送 `\n`
+3. 等待 3 秒收集 UART 輸出
+4. 停在 bootloader prompt → 不選 template，改走 fallback
+5. 依序嘗試各 template（略過 passthrough 與設了 `console_unlock_env` 的）：
    - **prompt_regex 匹配** → 立即選定此 template
    - **login_regex 匹配** → 記錄為候選
 6. 若有 login_regex 候選 → 選定第一個匹配的 template
-7. 全不匹配 → 回傳 `None`（caller 使用 passthrough fallback）
+7. 全不匹配 → 使用 passthrough fallback
 
 **動態 session 建立**（`SessionManager` 的 `attach_dynamic`）：
 
 1. 偵測成功或 fallback 後，呼叫 `session_from_template_locked` 建立新 session
 2. `next_dynamic_com` 分配 COM 編號（COM0, COM1, ...，跳過已用的）
 3. session_id 格式為 `{profile_name}:{COM}`
-4. 關閉 probe bridge，用偵測到的 template 的 UART 參數重新開啟正式 bridge
+4. 正式 bridge 沿用偵測時開啟的同一個 handle，不關閉重開，只重新套用選定 template 的 UART 參數
 5. 繼續 login/ready 流程
 
 **設計決策**：
-- 偵測結果不持久化：每次裝置出現都重新偵測
+- 偵測選定的 profile 到達 READY 後記住（sticky），下次直接使用；停在 fallback 的不記，下次重新偵測
 - passthrough 永遠是最後 fallback，不會被 `prompt_regex: ".*"` 搶先匹配
 - profiles 定義順序決定偵測優先級 → 把 specific（prpl/bcm）排在 generic（shell）前面
 - `max_sessions` 預設 16，超過則 log warning 並忽略新裝置

@@ -8,7 +8,7 @@
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
-      "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63",
+      "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd",
       "provider": "github"
     }
   },
@@ -21,18 +21,18 @@
       "sources": [
         {
           "path": "install.sh",
-          "line": 233,
-          "end_line": 257
+          "line": 281,
+          "end_line": 308
         },
         {
           "path": "install.sh",
-          "line": 100,
-          "end_line": 125
+          "line": 125,
+          "end_line": 143
         },
         {
           "path": "install.sh",
-          "line": 282,
-          "end_line": 289
+          "line": 523,
+          "end_line": 532
         }
       ]
     },
@@ -216,7 +216,7 @@
       "to": "cli",
       "y": 228,
       "label": "執行 bundle 內的 setup",
-      "note": "1.0.0： 成功後移除舊 pipx 版"
+      "note": "成功後移除舊 pipx 版（限不含 Python 的包）"
     },
     {
       "id": "lock",

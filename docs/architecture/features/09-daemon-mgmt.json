@@ -9,7 +9,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
       "provider": "github",
-      "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"
+      "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
     },
     "subtitle": "啟動、健康與同機偵測，以及先回覆在途操作再關閉 UART、WAL 與實例鎖的有序停機。"
   },

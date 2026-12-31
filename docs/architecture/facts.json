@@ -3,7 +3,7 @@
   "document_type": "architecture-facts",
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"
+    "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
   },
   "scope": {
     "name": "serialwrap 架構總覽（1.0.0 原始碼）：命令主線、Session 控制、human 共用、I/O 支線與平台層",
@@ -2755,14 +2755,28 @@
       ],
       "resolution": {
         "state": "resolved",
-        "decision": "執行期只有 Rust CLI 與 Rust daemon。Stage 2 的 Python 欄位只是 manifest schema 的相容欄位；1.0.0 採用的 Stage 3 形狀已沒有這些欄位，也沒有 py/。發布流程改用 Stage 3 的變更尚未併入本 revision。",
+        "decision": "執行期只有 Rust CLI 與 Rust daemon。Stage 2 的 Python 欄位只是 manifest schema 的相容欄位；1.0.0 的 Stage 3 包沒有這些欄位，也沒有 py/。發布流程依退役開關（packaging/python_daemon_retirement.json 的 retired）選 Stage 2 或 Stage 3；本 revision 的開關仍是 false。",
         "evidence": [
           {
             "path": ".github/workflows/release.yml",
-            "line": 649,
-            "end_line": 649,
-            "excerpt_sha256": "f9de19e37ffc48d583c9bd3e298b9e2c9345af21635df0cbd325cbdac25aea3b",
-            "claim": "本 revision 的 Linux release bundle 仍以 --release-bundle --stage 2 建置。"
+            "line": 55,
+            "end_line": 57,
+            "excerpt_sha256": "9644519474adf8b142755ca3174eb3170fc69451af13ad57f10acd8ede974511",
+            "claim": "發布流程依退役 metadata 決定安裝包形狀。"
+          },
+          {
+            "path": ".github/workflows/release.yml",
+            "line": 681,
+            "end_line": 683,
+            "excerpt_sha256": "82df2a1632744348f1ef055f537bb43613bec4404117a901128bdfaf7a6104ff",
+            "claim": "Linux release bundle 以選出的 stage 建置。"
+          },
+          {
+            "path": "packaging/python_daemon_retirement.json",
+            "line": 1,
+            "end_line": 14,
+            "excerpt_sha256": "3b355e68b4396752343d63750d905ab893a1d27a92e5b01608c06fd1afe412b5",
+            "claim": "本 revision 的 retired 為 false。"
           },
           {
             "path": "scripts/rust/mkbundle.sh",
@@ -2774,8 +2788,8 @@
           {
             "path": "scripts/rust/mkbundle.sh",
             "line": 886,
-            "end_line": 902,
-            "excerpt_sha256": "abafda9d6eeeda63636141137af4442abe5edd48f3995177c12f3d59ebe93a1c",
+            "end_line": 904,
+            "excerpt_sha256": "cacc2e70aca084adfd54191290c361d0dc18c9651b3cf038cf55637e6f79bec0",
             "claim": "Stage 3：移除 python_cli_delegate，daemon 只有 Rust launcher。"
           }
         ]

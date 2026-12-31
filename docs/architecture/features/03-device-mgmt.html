@@ -5085,6 +5085,196 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
+<!-- SW-OVERLAY:START viewer-overlay/2 page=03-device-mgmt original-sha256=0d1d05857d079b31c5ee927d11ecc61a5ceac383d5caf7feb08970d8b5285e98 -->
+<style id="sw-overlay-style">
+#sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
+#sw-overlay-nav.is-docked{position:absolute;margin:0}
+#sw-overlay-nav .sw-ov-hint{flex:none;padding:2px 6px;border:1px dashed var(--toolbar-border,#334155);border-radius:999px;color:var(--text-muted,#94a3b8);white-space:nowrap}
+#sw-overlay-nav .sw-ov-list{display:flex;flex-wrap:wrap;align-content:center;gap:3px;margin:0;padding:0;list-style:none;min-width:0}
+#sw-overlay-nav .sw-ov-list>li{display:flex;align-items:center;gap:2px}
+#sw-overlay-nav .sw-ov-item,#sw-overlay-nav .sw-ov-part{display:inline-block;padding:2px 5px;border:1px solid var(--toolbar-border,#334155);border-radius:999px;background:var(--toolbar-bg,rgba(15,23,42,.8));color:inherit;text-decoration:none;white-space:nowrap}
+#sw-overlay-nav .sw-ov-part{padding:2px 4px}
+#sw-overlay-nav a.sw-ov-item:hover,#sw-overlay-nav a.sw-ov-part:hover{background:var(--toolbar-hover,rgba(15,23,42,.95));border-color:var(--arrow-emphasis,#34d399)}
+#sw-overlay-nav a:focus-visible{outline:2px solid var(--arrow-emphasis,#34d399);outline-offset:1px}
+#sw-overlay-nav .is-current{border-color:var(--arrow-emphasis,#34d399);color:var(--arrow-emphasis,#34d399);font-weight:700}
+#sw-overlay-nav .is-missing{opacity:.45;border-style:dashed;cursor:not-allowed}
+html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-nav{display:none}
+@media print{#sw-overlay-nav{display:none}}
+</style>
+<nav id="sw-overlay-nav" aria-label="功能導覽" data-sw-overlay="2"><span class="sw-ov-hint" id="sw-overlay-hint" data-wheel-text="滾輪縮放" data-alt-text="Alt＋滾輪縮放" data-wheel-mode="wheel">滾輪縮放</span><ol class="sw-ov-list"><li><a class="sw-ov-item" href="../architecture.html" title="架構總覽">總覽</a></li><li><a class="sw-ov-item" href="01-command-exec.html" title="01 命令執行">01 命令</a></li><li><a class="sw-ov-item" href="02-session-lifecycle.html" title="02 Session 生命週期">02 Session</a></li><li><span class="sw-ov-item is-current" aria-current="page" title="03 裝置管理">03 裝置</span></li><li><a class="sw-ov-item" href="04-human-console.html" title="04 人類 console 共用">04 console</a></li><li><a class="sw-ov-item" href="05-file-transfer.html" title="05 檔案傳輸">05 傳輸</a></li><li><a class="sw-ov-item" href="06-mcu-flash.html" title="06 MCU 燒錄">06 燒錄</a></li><li><a class="sw-ov-item" href="07-event-engine.html" title="07 事件引擎">07 事件</a></li><li><a class="sw-ov-item" href="08-logs-evidence.html" title="08 紀錄與證據">08 紀錄</a></li><li><a class="sw-ov-item" href="09-daemon-mgmt.html" title="09 daemon 管理">09 daemon</a></li><li><a class="sw-ov-item" href="10-install-supervision.html" title="10 安裝與監管">10 安裝</a></li><li><a class="sw-ov-item" href="11-remote-bench.html" title="11 遠端與測試台">11 遠端</a></li><li><a class="sw-ov-item" href="12-config-tools.html" title="12 設定與工具">12 設定</a></li><li><a class="sw-ov-item" href="13-cross-platform.html" title="13 跨平台">13 跨平台</a></li></ol></nav>
+<script id="sw-overlay-script">
+(function () {
+  'use strict';
+  var nav = document.getElementById('sw-overlay-nav');
+  var hint = document.getElementById('sw-overlay-hint');
+  var STEP = 40, COOLDOWN = 110, IDLE = 220;
+  var PANELS = '.diagram-nav, .focus-chip, .node-finder, .diagram-guide, .overview-map, .route-probe, .semantic-lens';
+  var acc = 0, lastAt = 0, coolUntil = 0;
+  function view() { return window.Archify && window.Archify.view; }
+  function diagram() { return document.querySelector('.diagram-container > svg'); }
+  // 判斷依據：主 SVG 的版面高度（不含 CSS 縮放）是否超過視窗高度。
+  function tall() { var svg = diagram(); return !!svg && svg.clientHeight > window.innerHeight; }
+  function syncHint() {
+    if (!hint) return;
+    var t = tall();
+    hint.textContent = t ? hint.getAttribute('data-alt-text') : hint.getAttribute('data-wheel-text');
+    hint.setAttribute('data-wheel-mode', t ? 'alt' : 'wheel');
+  }
+  function overDiagram(target) {
+    var box = document.querySelector('.diagram-container');
+    if (!box || !target || !box.contains(target)) return false;
+    return !(target.closest && target.closest(PANELS));
+  }
+  // 以游標為錨點：算出縮放後應置中的邏輯座標，交給公開的 centerAt。centerAt 把該點放到 SVG 中心
+  // （圖比視窗高時改為捲到視窗垂直中心），故反推中心點，使游標下的內容在縮放後仍留在游標下。
+  function anchored(v, svg, next, e) {
+    var vb = svg.viewBox && svg.viewBox.baseVal;
+    var w = svg.clientWidth || 1, h = svg.clientHeight || 1;
+    if (!vb || vb.width <= 0 || vb.height <= 0) return false;
+    var rect = svg.getBoundingClientRect();
+    var shown = rect.width / w;
+    if (!(shown > 0)) return false;
+    var t = readTranslate(svg);
+    var baseLeft = rect.left - t[0], baseTop = rect.top - t[1];
+    var ux = (e.clientX - rect.left) / shown, uy = (e.clientY - rect.top) / shown;
+    var cx = ux + (w / 2 - (e.clientX - baseLeft)) / next;
+    var cy = h > window.innerHeight ? uy - (e.clientY - window.innerHeight / 2) / next
+                                    : uy + (h / 2 - (e.clientY - baseTop)) / next;
+    var k = Math.min(w / vb.width, h / vb.height);
+    var offX = (w - vb.width * k) / 2, offY = (h - vb.height * k) / 2;
+    return v.centerAt(vb.x + (cx - offX) / k, vb.y + (cy - offY) / k, { scale: next, instant: true }) !== false;
+  }
+  function readTranslate(svg) {
+    var m = (getComputedStyle(svg).transform || '').match(/^matrix\(([^)]+)\)$/);
+    if (!m) return [0, 0];
+    var p = m[1].split(',').map(Number);
+    return p.length === 6 && p.every(isFinite) ? [p[4], p[5]] : [0, 0];
+  }
+  function step(dir, e) {
+    var v = view();
+    if (!v) return;
+    var svg = diagram();
+    var st = typeof v.state === 'function' ? v.state() : null;
+    if (st && svg && typeof v.centerAt === 'function' && window.innerWidth > 720) {
+      var cur = Math.round(st.scale * 4) / 4;
+      var next = Math.max(0.25, Math.min(3, cur + 0.25 * dir));
+      if (next === cur) return;
+      if (cur >= 1 && next >= 1 && anchored(v, svg, next, e)) return;
+    }
+    if (dir > 0) v.zoomIn(); else v.zoomOut();
+  }
+  function onWheel(e) {
+    if (e.ctrlKey || e.metaKey) return;
+    if (!overDiagram(e.target)) return;
+    var v = view();
+    if (!v || typeof v.zoomIn !== 'function' || typeof v.zoomOut !== 'function') return;
+    if (tall() && !e.altKey) return;
+    e.preventDefault();
+    var dy = e.deltaY;
+    if (e.deltaMode === 1) dy *= 20; else if (e.deltaMode === 2) dy *= window.innerHeight;
+    if (!dy) return;
+    var now = Date.now();
+    if (now - lastAt > IDLE || (acc !== 0 && (acc > 0) !== (dy > 0))) acc = 0;
+    lastAt = now;
+    if (now < coolUntil) return;
+    acc += dy;
+    if (Math.abs(acc) < STEP) return;
+    var dir = acc < 0 ? 1 : -1;
+    acc = 0;
+    coolUntil = now + COOLDOWN;
+    step(dir, e);
+  }
+  function textRight(el) {
+    var range = document.createRange();
+    range.selectNodeContents(el);
+    return range.getBoundingClientRect().right;
+  }
+  // 定位規則（可測）：
+  // 1. 視窗寬 >= 1200 且標題文字右緣到工具列左緣（各留 20px）至少 160px 時嘗試嵌入，寬度就是這段空間。
+  // 2. 先試工具列帶（與工具列同高同位置）；導覽列換行後的高度放得下就嵌入（與先前版本相同的位置）。
+  // 3. 放不下時改試空白帶：以工具列垂直中心為中心，向上可到頁頂 2px、向下可到圖容器上緣 6px（取兩側較小者）；
+  //    放得下（例如窄容器版面的三列）就嵌入。
+  // 4. 仍放不下才退回圖上方的一般區塊，並下移到工具列下方，不蓋標題、工具列或圖。
+  // 結果寫在 data-placement（docked｜block）、data-band（最後嘗試的嵌入帶高度）、data-need（嵌入時內容高度）、
+  // data-overflow（嵌入時水平溢出的 px）。退回一般區塊的原因因此可判定：沒有嵌入帶（data-band 缺）、高度放不下或水平溢出。
+  function place() {
+    if (!nav) return;
+    nav.style.left = nav.style.top = nav.style.width = nav.style.height = nav.style.marginTop = '';
+    nav.setAttribute('data-placement', 'block');
+    nav.removeAttribute('data-band');
+    nav.removeAttribute('data-need');
+    nav.removeAttribute('data-overflow');
+    // 先讓導覽列脫離文件流（絕對定位）再量標題、工具列與圖容器，量到的是未加工時的原始版面。
+    nav.classList.add('is-docked');
+    var title = document.querySelector('.container h1') || document.querySelector('h1');
+    var bar = document.querySelector('.toolbar');
+    var barBox = bar ? bar.getBoundingClientRect() : null;
+    var bands = [];
+    var left = 0, right = 0;
+    if (title && barBox && window.innerWidth >= 1200) {
+      left = textRight(title) + 20;
+      right = barBox.left - 20;
+      bands.push([barBox.top, barBox.height]);
+      var center = (barBox.top + barBox.bottom) / 2;
+      var box = document.querySelector('.diagram-container');
+      var below = box ? box.getBoundingClientRect().top - 6 - center : 0;
+      var half = Math.min(center - 2, below);
+      if (2 * half > barBox.height) bands.push([center - half, 2 * half]);
+    }
+    if (right - left >= 160) {
+      var list = nav.querySelector('.sw-ov-list');
+      for (var i = 0; i < bands.length; i++) {
+        nav.style.left = (left + window.scrollX) + 'px';
+        nav.style.top = (bands[i][0] + window.scrollY) + 'px';
+        nav.style.width = (right - left) + 'px';
+        nav.style.height = bands[i][1] + 'px';
+        var need = list ? list.scrollHeight : 0;
+        nav.setAttribute('data-band', String(Math.round(bands[i][1])));
+        var overflow = Math.max(0, Math.ceil(nav.scrollWidth - (right - left)));
+        nav.setAttribute('data-need', String(need));
+        nav.setAttribute('data-overflow', String(overflow));
+        if (overflow <= 1 && need <= bands[i][1] + 1) {
+          nav.setAttribute('data-placement', 'docked');
+          return;
+        }
+      }
+    }
+    nav.classList.remove('is-docked');
+    nav.style.left = nav.style.top = nav.style.width = nav.style.height = '';
+    if (barBox) {
+      var gap = barBox.bottom + window.scrollY + 6 - (nav.getBoundingClientRect().top + window.scrollY);
+      if (gap > 0) nav.style.marginTop = (8 + gap) + 'px';
+    }
+  }
+  function sync() { place(); syncHint(); }
+  // Archify 的 Reader 在 resize 後的下一個畫格才重排標題與工具列，故延到其後再量。
+  var pending = 0;
+  function schedule() {
+    if (pending) cancelAnimationFrame(pending);
+    pending = requestAnimationFrame(function () { pending = requestAnimationFrame(function () { pending = 0; sync(); }); });
+    setTimeout(sync, 160);
+    setTimeout(sync, 700);
+  }
+  document.addEventListener('wheel', onWheel, { passive: false });
+  window.addEventListener('resize', schedule);
+  window.addEventListener('load', schedule);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(schedule);
+  if (typeof ResizeObserver === 'function') {
+    var watch = new ResizeObserver(schedule);
+    document.addEventListener('DOMContentLoaded', function () {
+      var bar = document.querySelector('.toolbar');
+      if (bar) { watch.observe(bar); bar.addEventListener('transitionend', schedule); }
+      // Reader 會在 resize 後重算容器寬度（標題跟著移動），觀察容器尺寸以便重新定位。
+      ['h1', '.container', '.diagram-container'].forEach(function (sel) {
+        var el = document.querySelector(sel);
+        if (el) watch.observe(el);
+      });
+    });
+  }
+  document.addEventListener('DOMContentLoaded', sync);
+})();
+</script>
+<!-- SW-OVERLAY:END -->
   <!-- Toolbar: theme, live visual style, trace motion, presentation stage, and export.
        Motion appears only for trace-enabled artifacts and has no shortcut;
        Keyboard: T toggles theme, S cycles style, F toggles the stage, E opens export. -->
@@ -5198,7 +5388,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
       <p class="subtitle">依平台列舉 UART、以啟動快照確定 COM 預配，將熱插與設定交給 session actor，並以關閉回條及狀態落盤完成 release／attach 交接。</p>
     </div>
 
-    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/serialwrap","revision":"fc3363605dab21a6c21e31fb4c7294d6caabeb63","shortRevision":"fc33636","label":"hamanpaul/serialwrap","href":"https://github.com/hamanpaul/serialwrap/tree/fc3363605dab21a6c21e31fb4c7294d6caabeb63"},"referenceCount":24,"nodes":{"cli":[{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":32,"endLine":47,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-cli/src/commands/rpc_cmds.rs#L32-L47"},{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":50,"endLine":64,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-cli/src/commands/rpc_cmds.rs#L50-L64"},{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":130,"endLine":145,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-cli/src/commands/rpc_cmds.rs#L130-L145"}],"daemon":[{"path":"crates/sw-daemon/src/daemon_main.rs","line":1867,"endLine":1875,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-daemon/src/daemon_main.rs#L1867-L1875"},{"path":"crates/sw-daemon/src/service.rs","line":896,"endLine":924,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-daemon/src/service.rs#L896-L924"},{"path":"crates/sw-daemon/src/service.rs","line":988,"endLine":1010,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-daemon/src/service.rs#L988-L1010"}],"watcher":[{"path":"crates/sw-pal/src/device_watcher.rs","line":61,"endLine":85,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-pal/src/device_watcher.rs#L61-L85"},{"path":"crates/sw-pal/src/device_watcher.rs","line":260,"endLine":272,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-pal/src/device_watcher.rs#L260-L272"},{"path":"crates/sw-pal/src/device_watcher.rs","line":276,"endLine":297,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-pal/src/device_watcher.rs#L276-L297"}],"devices":[{"path":"crates/sw-pal/src/lib.rs","line":160,"endLine":186,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-pal/src/lib.rs#L160-L186"},{"path":"crates/sw-pal/src/device_source/posix.rs","line":18,"endLine":49,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-pal/src/device_source/posix.rs#L18-L49"},{"path":"crates/sw-pal/src/device_source/windows.rs","line":48,"endLine":70,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-pal/src/device_source/windows.rs#L48-L70"}],"manager":[{"path":"crates/sw-core/src/session_manager.rs","line":9702,"endLine":9743,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/session_manager.rs#L9702-L9743"},{"path":"crates/sw-core/src/session_manager.rs","line":9745,"endLine":9758,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/session_manager.rs#L9745-L9758"},{"path":"crates/sw-core/src/session_manager.rs","line":4662,"endLine":4684,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/session_manager.rs#L4662-L4684"}],"session":[{"path":"crates/sw-core/src/session_core.rs","line":5713,"endLine":5756,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/session_core.rs#L5713-L5756"},{"path":"crates/sw-core/src/session_core.rs","line":5804,"endLine":5821,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/session_core.rs#L5804-L5821"},{"path":"crates/sw-core/src/session_core.rs","line":3216,"endLine":3249,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/session_core.rs#L3216-L3249"}],"state":[{"path":"crates/sw-core/src/state_store.rs","line":79,"endLine":84,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/state_store.rs#L79-L84"},{"path":"crates/sw-core/src/state_store.rs","line":633,"endLine":655,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/state_store.rs#L633-L655"},{"path":"crates/sw-core/src/state_store.rs","line":656,"endLine":665,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/state_store.rs#L656-L665"}],"bridge":[{"path":"crates/sw-core/src/session_manager.rs","line":7582,"endLine":7612,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/session_manager.rs#L7582-L7612"},{"path":"crates/sw-core/src/uart_bridge.rs","line":9382,"endLine":9411,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/uart_bridge.rs#L9382-L9411"},{"path":"crates/sw-core/src/uart_bridge.rs","line":9414,"endLine":9425,"href":"https://github.com/hamanpaul/serialwrap/blob/fc3363605dab21a6c21e31fb4c7294d6caabeb63/crates/sw-core/src/uart_bridge.rs#L9414-L9425"}]}}</script>
+    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/serialwrap","revision":"48b5548ec163c527bb46b14c36059c448bb4c9bd","shortRevision":"48b5548","label":"hamanpaul/serialwrap","href":"https://github.com/hamanpaul/serialwrap/tree/48b5548ec163c527bb46b14c36059c448bb4c9bd"},"referenceCount":24,"nodes":{"cli":[{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":32,"endLine":47,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-cli/src/commands/rpc_cmds.rs#L32-L47"},{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":50,"endLine":64,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-cli/src/commands/rpc_cmds.rs#L50-L64"},{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":130,"endLine":145,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-cli/src/commands/rpc_cmds.rs#L130-L145"}],"daemon":[{"path":"crates/sw-daemon/src/daemon_main.rs","line":1867,"endLine":1875,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-daemon/src/daemon_main.rs#L1867-L1875"},{"path":"crates/sw-daemon/src/service.rs","line":896,"endLine":924,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-daemon/src/service.rs#L896-L924"},{"path":"crates/sw-daemon/src/service.rs","line":988,"endLine":1010,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-daemon/src/service.rs#L988-L1010"}],"watcher":[{"path":"crates/sw-pal/src/device_watcher.rs","line":61,"endLine":85,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-pal/src/device_watcher.rs#L61-L85"},{"path":"crates/sw-pal/src/device_watcher.rs","line":260,"endLine":272,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-pal/src/device_watcher.rs#L260-L272"},{"path":"crates/sw-pal/src/device_watcher.rs","line":276,"endLine":297,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-pal/src/device_watcher.rs#L276-L297"}],"devices":[{"path":"crates/sw-pal/src/lib.rs","line":160,"endLine":186,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-pal/src/lib.rs#L160-L186"},{"path":"crates/sw-pal/src/device_source/posix.rs","line":18,"endLine":49,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-pal/src/device_source/posix.rs#L18-L49"},{"path":"crates/sw-pal/src/device_source/windows.rs","line":48,"endLine":70,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-pal/src/device_source/windows.rs#L48-L70"}],"manager":[{"path":"crates/sw-core/src/session_manager.rs","line":9702,"endLine":9743,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_manager.rs#L9702-L9743"},{"path":"crates/sw-core/src/session_manager.rs","line":9745,"endLine":9758,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_manager.rs#L9745-L9758"},{"path":"crates/sw-core/src/session_manager.rs","line":4662,"endLine":4684,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_manager.rs#L4662-L4684"}],"session":[{"path":"crates/sw-core/src/session_core.rs","line":5713,"endLine":5756,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_core.rs#L5713-L5756"},{"path":"crates/sw-core/src/session_core.rs","line":5804,"endLine":5821,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_core.rs#L5804-L5821"},{"path":"crates/sw-core/src/session_core.rs","line":3216,"endLine":3249,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_core.rs#L3216-L3249"}],"state":[{"path":"crates/sw-core/src/state_store.rs","line":79,"endLine":84,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/state_store.rs#L79-L84"},{"path":"crates/sw-core/src/state_store.rs","line":633,"endLine":655,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/state_store.rs#L633-L655"},{"path":"crates/sw-core/src/state_store.rs","line":656,"endLine":665,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/state_store.rs#L656-L665"}],"bridge":[{"path":"crates/sw-core/src/session_manager.rs","line":7582,"endLine":7612,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_manager.rs#L7582-L7612"},{"path":"crates/sw-core/src/uart_bridge.rs","line":9382,"endLine":9411,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/uart_bridge.rs#L9382-L9411"},{"path":"crates/sw-core/src/uart_bridge.rs","line":9414,"endLine":9425,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/uart_bridge.rs#L9414-L9425"}]}}</script>
     <script id="archify-i18n-data" type="application/json">{"locale":"zh-TW","messages":{"viewer.kind.frontend":"前端","viewer.kind.backend":"後端","viewer.kind.database":"資料庫","viewer.kind.cloud":"雲端服務","viewer.kind.security":"安全","viewer.kind.messagebus":"訊息匯流排","viewer.kind.external":"外部系統","viewer.kind.neutral":"中性","viewer.kind.node":"節點","viewer.kind.start":"開始","viewer.kind.active":"進行中","viewer.kind.waiting":"等待","viewer.kind.decision":"決策","viewer.kind.success":"成功","viewer.kind.failure":"失敗","viewer.toolbar.actions":"圖表操作","viewer.theme.toggle.title":"切換主題（T）","viewer.theme.toggle":"切換顏色主題","viewer.theme.dark":"深色","viewer.theme.light":"淺色","viewer.preset.choose.title":"選擇視覺風格（S 輪流切換）","viewer.preset.choose":"選擇視覺風格","viewer.preset.style":"風格","viewer.preset.menu":"視覺風格","viewer.preset.identity":"視覺識別","viewer.preset.cycles":"輪流切換","viewer.preset.classic":"經典","viewer.preset.classic.short":"經典","viewer.preset.classic.hint":"穩定的技術預設風格","viewer.preset.flow":"訊號流","viewer.preset.flow.short":"流動","viewer.preset.flow.hint":"突出動態流向","viewer.preset.blueprint":"藍圖","viewer.preset.blueprint.hint":"工程評審","viewer.preset.editorial":"編輯風格","viewer.preset.editorial.hint":"適合發布與上線說明","viewer.preset.badge.signalFlow":"訊號流","viewer.preset.badge.blueprint":"藍圖 / 修訂 01","viewer.preset.badge.editorial":"編輯風格 / 現場筆記","viewer.preset.badge.editorialPlate":"ARCHIFY / 圖版 04","viewer.preset.current":"目前視覺風格：{style}。選擇視覺風格","viewer.motion.live":"動態","viewer.motion.still":"靜態","viewer.motion.pause":"暫停動畫","viewer.motion.resume":"恢復動畫","viewer.motion.reduced":"已依「減少動態效果」設定暫停動畫","viewer.motion.hidden":"頁面隱藏時已暫停動畫","viewer.motion.yielding":"暫停動畫；目前讓給{owner}","viewer.motion.yielding.title":"動態預覽已開啟 · 目前讓給{owner}","viewer.owner.route":"路徑探測","viewer.owner.lens":"語意透鏡","viewer.owner.relationship":"關係預覽","viewer.owner.intent":"意圖追蹤","viewer.owner.focus":"語意聚焦","viewer.owner.legend":"圖例預覽","viewer.owner.reader":"讀者互動","viewer.present.enter":"進入簡報模式","viewer.present.enter.title":"簡報模式（F）","viewer.present.exit":"離開簡報模式","viewer.present.exit.title":"離開簡報模式（F 或 Escape）","viewer.present.present":"簡報","viewer.present.exit.label":"離開","viewer.export.button":"匯出","viewer.export.button.title":"匯出圖表（E）","viewer.export.diagram":"匯出圖表","viewer.export.menu":"匯出","viewer.export.subtitle":"方便攜帶、乾淨的輸出","viewer.export.share":"分享","viewer.export.shareCard":"分享卡片","viewer.export.routeShareCard":"路徑分享卡片","viewer.export.reachShareCard":"可達範圍分享卡片","viewer.export.copyDiagram":"複製圖表","viewer.export.clipboardPng":"複製 PNG 到剪貼簿","viewer.export.raster":"點陣圖","viewer.export.image":"圖片","viewer.export.lossless":"無損圖片","viewer.export.compact":"壓縮圖片","viewer.export.modern":"新式圖片格式","viewer.export.vectorMotion":"向量與動畫","viewer.export.vectorMotion.heading":"向量與動畫","viewer.export.editable":"可編輯向量圖","viewer.export.svg.auto":"SVG · 自動","viewer.export.svg.auto.hint":"跟隨頁面主題","viewer.export.svg.light":"SVG · 淺色","viewer.export.svg.light.hint":"一律淺色","viewer.export.svg.dark":"SVG · 深色","viewer.export.svg.dark.hint":"一律深色","viewer.export.motion6s":"6 秒動畫","viewer.export.unsupported":"目前瀏覽器不支援","viewer.export.clipboardUnsupported":"目前瀏覽器不支援寫入圖片剪貼簿","viewer.export.clipboardUnsupported.short":"此瀏覽器不支援寫入圖片剪貼簿。","viewer.export.motionUnavailable":"目前瀏覽器無法錄製動畫","viewer.export.webmUnavailable":"目前瀏覽器不支援 WebM","viewer.export.failed":"匯出失敗：{message}","viewer.export.unknownVariant":"未知的分享卡片類型：{variant}","viewer.export.routeRequired":"請先追蹤路徑，再匯出路徑分享卡片","viewer.export.reachRequired":"請先追蹤圖中的可達範圍，再匯出可達範圍分享卡片","viewer.export.unknown":"未知錯誤","viewer.export.routeFailed":"路徑分享卡片匯出失敗：{message}","viewer.export.reachFailed":"可達範圍分享卡片匯出失敗：{message}","viewer.export.copyFailed":"複製失敗：{message}","viewer.export.copiedPng":"已將 PNG 複製到剪貼簿","viewer.export.downloadedRoute":"已下載路徑分享卡片","viewer.export.downloadedReach":"已下載可達範圍分享卡片","viewer.export.downloadedWebm":"已下載 WebM","viewer.export.recording":"正在錄製 6 秒動畫…","viewer.export.card.routeSummary.one":"路徑：{source} → {target} · {count} 步","viewer.export.card.routeSummary.other":"路徑：{source} → {target} · {count} 步","viewer.export.card.reachSummary":"從{origin}開始的{direction} · {nodes} · {links} · 最多 {hops}","viewer.export.card.node.one":"{count} 個節點","viewer.export.card.node.other":"{count} 個節點","viewer.export.card.link.one":"{count} 條連線","viewer.export.card.link.other":"{count} 條連線","viewer.export.card.hop.one":"{count} 跳","viewer.export.card.hop.other":"{count} 跳","viewer.export.card.routeBadge":"ARCHIFY · 路徑 · {hops}","viewer.export.card.reachBadge":"ARCHIFY · {direction}可達範圍","viewer.export.direction.upstream":"上游","viewer.export.direction.downstream":"下游","viewer.export.error.canvasUnavailable":"無法為{label}使用畫布","viewer.export.error.contextUnavailable":"無法為{label}建立 2D 繪圖環境","viewer.export.error.toBlobUnavailable":"{label}無法使用 canvas.toBlob","viewer.export.error.toBlobNull":"{label}的 canvas.toBlob 未回傳資料","viewer.export.error.variantsCombined":"無法同時組合多種分享卡片類型","viewer.export.error.viewerState":"分享卡片匯出後無法移除暫時的檢視器狀態","viewer.export.error.routeState":"路徑卡片匯出無法安全保留已解析路徑","viewer.export.error.reachState":"可達範圍卡片匯出時無法安全保留圖中的可達範圍","viewer.export.error.webmRequirements":"WebM 動畫匯出需要追蹤動畫及瀏覽器 MediaRecorder 支援","viewer.export.error.mediaRecorder":"MediaRecorder 錄製失敗","viewer.export.error.emptyWebm":"MediaRecorder 產生了空的 WebM","viewer.export.error.webmBackground":"無法為 WebM 匯出載入 SVG 背景","viewer.guide.title":"探索這個系統","viewer.focus.selectedNodes":"已選擇 {count} 個節點","viewer.guide.eyebrow":"圖表指南","viewer.guide.close":"關閉圖表指南","viewer.guide.inspecting":"正在檢查編譯後的語意","viewer.guide.actions":"圖表探索操作","viewer.guide.find":"尋找任意節點","viewer.guide.find.hint":"搜尋標籤、職責、類型和穩定 ID。","viewer.guide.route":"追蹤路徑","viewer.guide.route.aria":"追蹤有向路徑","viewer.guide.route.hint":"查看兩個語意節點如何依圖中方向相連。","viewer.guide.map":"檢視完整系統","viewer.guide.map.hint":"開啟語意雷達，顯示即時可視範圍與穩定的節點位置。","viewer.guide.lens":"比較語意類型","viewer.guide.lens.hint":"統計各角色、顯示其流量，並比較圖中的直接連線。","viewer.guide.present":"進入簡報模式","viewer.guide.present.hint":"讓即時圖占滿畫面，不影響匯出結果。","viewer.guide.shortcuts":"其他鍵盤快速鍵","viewer.guide.shortcut.export":"匯出","viewer.guide.shortcut.theme":"主題","viewer.guide.shortcut.style":"風格","viewer.guide.shortcut.reset":"重設","viewer.guide.shortcut.zoomIn":"放大","viewer.guide.shortcut.zoomOut":"縮小","viewer.guide.shortcut.close":"關閉","viewer.guide.credit":"覺得好用？在 GitHub 給 Archify 點個 Star","viewer.guide.star":"Star","viewer.guide.facts":"{nodes} · {relationships}","viewer.guide.fact.node.one":"{count} 個語意節點","viewer.guide.fact.node.other":"{count} 個語意節點","viewer.guide.fact.relationship.one":"{count} 條關係","viewer.guide.fact.relationship.other":"{count} 條關係","viewer.guide.open":"開啟圖表指南","viewer.finder.title":"尋找節點","viewer.finder.close":"關閉節點尋找器","viewer.finder.placeholder":"搜尋標籤或 ID","viewer.finder.search":"搜尋圖表節點","viewer.finder.results":"圖表節點","viewer.finder.empty":"沒有符合的節點","viewer.finder.result.focus":"聚焦{label}","viewer.finder.result.routeStart":"選擇{label}作為路徑起點","viewer.finder.result.routeTarget":"選擇{label}作為路徑終點，{links}","viewer.finder.status.empty":"沒有符合的節點","viewer.finder.status.count.one":"{count} 個符合的節點","viewer.finder.status.count.other":"{count} 個符合的節點","viewer.finder.noun.nodes":"個節點","viewer.finder.link.one":"{count} 條連線","viewer.finder.link.other":"{count} 條連線","viewer.finder.result.focus.one":"聚焦{label}，{count} 條相關連線","viewer.finder.result.focus.other":"聚焦{label}，{count} 條相關連線","viewer.finder.status.filtered":"{visible}/{available} {noun}","viewer.finder.status.all":"{available} {noun}","viewer.passport.eyebrow":"語意護照","viewer.passport.metadata":"節點後設資料","viewer.passport.evidence":"已驗證的原始碼證據","viewer.passport.verified":"已驗證來源","viewer.passport.verificationScope":"已依固定版本驗證本機 Git，未檢查遠端存取權限。","viewer.passport.reach":"圖中可達範圍","viewer.passport.reach.trace":"追蹤圖中可達範圍","viewer.passport.upstream":"上游","viewer.passport.downstream":"下游","viewer.passport.upstream.trace":"追蹤上游可達範圍","viewer.passport.downstream.trace":"追蹤下游可達範圍","viewer.passport.close":"關閉語意護照","viewer.passport.move":"移動語意護照。可拖曳、用方向鍵移動，或按 Home 回到自動位置。","viewer.passport.copy":"複製連結","viewer.passport.copy.focus":"複製聚焦節點的連結","viewer.passport.relations":"關係","viewer.passport.relations.show":"顯示相連的關係","viewer.passport.relations.hide":"隱藏相連的關係","viewer.passport.relations.list":"相連的關係","viewer.passport.copyRelation":"複製關係","viewer.passport.copyNode":"複製節點","viewer.passport.copyPinned":"複製固定關係的連結","viewer.passport.copySource":"複製來源節點的連結","viewer.passport.copy.focused.success":"已複製聚焦節點連結","viewer.passport.copy.pinned.success":"已複製固定關係連結","viewer.passport.copy.focused.failed":"無法複製聚焦節點連結","viewer.passport.copy.pinned.failed":"無法複製固定關係連結","viewer.passport.relationship.none":"沒有相連的關係","viewer.passport.relationship.count.one":"{count} 條關係","viewer.passport.relationship.count.other":"{count} 條關係","viewer.passport.relationship.show.one":"顯示 {count} 條相連的關係","viewer.passport.relationship.show.other":"顯示 {count} 條相連的關係","viewer.passport.relationship.summary":"{out} 條出向 · {in} 條入向{loops}","viewer.passport.relationship.loops":" · {count} 條自環","viewer.passport.relationship.explorer":"直接關係瀏覽","viewer.passport.relationship.help":"使用方向鍵瀏覽關係。按 Enter 或空格鍵固定詳細資訊；按 Escape 清除。","viewer.passport.relationship.loopsBack":"回到自身","viewer.passport.relationship.connectsTo":"連到","viewer.passport.relationship.connectsFrom":"來自","viewer.passport.relationship.pinned":"已固定關係 · {from} → {to} · {label}","viewer.passport.relationship.inspect":"檢查第 {index}/{total} 條關係：{from} 到 {to}，{label}。按 Enter 檢視詳細資訊。","viewer.passport.relationship.group.out":"出向","viewer.passport.relationship.group.in":"入向","viewer.passport.relationship.group.loop":"自環","viewer.passport.relationship.row":"{group}：{relationship}，{neighbor}","viewer.passport.relationship.direction.out":"出 →","viewer.passport.relationship.direction.in":"← 入","viewer.passport.relationship.direction.loop":"自環","viewer.passport.sourceCount.one":"{count} 個已驗證來源引用","viewer.passport.sourceCount.other":"{count} 個已驗證來源引用","viewer.passport.repository.open":"開啟已驗證的儲存庫版本 {revision}","viewer.passport.source.open":"開啟版本 {revision} 中已驗證的來源 {path}","viewer.passport.source.openLink":"開啟 ↗","viewer.passport.reach.upstream.one":"追蹤 {count} 個上游節點","viewer.passport.reach.upstream.other":"追蹤 {count} 個上游節點","viewer.passport.reach.downstream.one":"追蹤 {count} 個下游節點","viewer.passport.reach.downstream.other":"追蹤 {count} 個下游節點","viewer.passport.reach.noUpstream":"沒有上游節點","viewer.passport.reach.noDownstream":"沒有下游節點","viewer.passport.reach.status":"{direction} · {nodes} 個節點 · {links} 條連線 · 最多 {hops} 跳","viewer.route.eyebrow":"路徑","viewer.route.start":"點選路徑的起點","viewer.route.start.find":"尋找起點","viewer.route.start.find.aria":"尋找路徑起點","viewer.route.copy":"複製連結","viewer.route.copy.aria":"複製已追蹤路徑的連結","viewer.route.clear":"清除","viewer.route.clear.aria":"清除路徑探測","viewer.route.traced":"路徑","viewer.route.pickTwo":"在圖上點兩個節點","viewer.route.pickOne":"在圖上點一個節點","viewer.route.controls":"路徑旅程控制","viewer.route.previous":"上一個路徑位置","viewer.route.play":"播放路徑旅程","viewer.route.pause":"暫停路徑旅程","viewer.route.replay":"重播路徑旅程","viewer.route.next":"下一個路徑位置","viewer.route.journey":"旅程","viewer.route.pause.label":"暫停","viewer.route.replay.label":"重播","viewer.route.overview":"總覽","viewer.route.overview.aria":"顯示完整路徑總覽","viewer.route.instructions":"先點起點，再點終點，沿箭頭方向找路。","viewer.route.destination":"從{label}出發，走到哪裡？","viewer.route.destination.find":"尋找目標","viewer.route.destination.find.aria":"尋找可達的路徑目標","viewer.route.differentDestination":"選擇其他目標","viewer.route.distinct":"請選兩個不同的節點。","viewer.route.unreachable":"走不到{label}","viewer.route.unreachable.detail":"沿箭頭方向，從{source}走不到{target}。請選一個標示出來的節點。","viewer.route.start.instructions":"接著選終點，能走到的節點會亮起。","viewer.route.copy.success":"已複製路徑連結","viewer.route.copy.failed":"無法複製路徑連結","viewer.route.position":"路徑位置 {index}/{total}：{label}","viewer.route.step":"第 {index}/{total} 步 · {phase} · {label}","viewer.route.motionRequired":"自動旅程需要動態模式","viewer.route.trigger.clear":"清除已追蹤路徑","viewer.route.overview.status":"{nodes} · {hops} · 最短路徑","viewer.route.overview.node.one":"{count} 個節點","viewer.route.overview.node.other":"{count} 個節點","viewer.route.overview.hop.one":"{count} 步","viewer.route.overview.hop.other":"{count} 步","viewer.route.phase.playing":"播放中","viewer.route.phase.complete":"已完成","viewer.route.phase.inspecting":"檢查中","viewer.route.destination.count.one":"已標示出 {count} 個能走到的節點，點一下。","viewer.route.destination.count.other":"已標示出 {count} 個能走到的節點，點其中一個。","viewer.route.noOutgoing":"這個節點沒有向外的箭頭。清除後換一個起點。","viewer.route.result.title":"{source} 到 {target}","viewer.route.finder.source.title":"選擇路徑起點","viewer.route.finder.source.placeholder":"搜尋路徑來源","viewer.route.finder.source.empty":"沒有符合的路徑來源","viewer.route.finder.source.results":"可作為路徑起點的節點","viewer.route.finder.source.noun":"個路徑來源","viewer.route.finder.source.badge":"起點","viewer.route.finder.target.title":"從{label}出發的目標","viewer.route.finder.target.placeholder":"搜尋可達目標","viewer.route.finder.target.empty":"沒有符合的可達目標","viewer.route.finder.target.results":"可達路徑目標","viewer.route.finder.target.noun":"個可達目標","viewer.route.hop.one":"{count} 跳","viewer.route.hop.other":"{count} 跳","viewer.lens.eyebrow":"語意透鏡","viewer.lens.title":"比較系統角色","viewer.lens.close":"關閉語意透鏡","viewer.lens.instruction":"最多選兩種語意類型。選一種會顯示它實際的流量；選兩種只比較兩者之間的直接關係。","viewer.lens.kinds":"語意類型","viewer.lens.choose":"選擇一種類型，檢查它的節點和相連的關係。","viewer.lens.copy":"複製語意透鏡連結","viewer.lens.clear":"清除語意透鏡","viewer.lens.open":"開啟語意透鏡","viewer.lens.openActive":"開啟目前語意透鏡","viewer.lens.legend":"語意圖例","viewer.lens.legend.inspect.one":"檢查{label}，{count} 個節點","viewer.lens.legend.inspect.other":"檢查{label}，{count} 個節點","viewer.lens.kind.count.one":"{label}，{count} 個節點","viewer.lens.kind.count.other":"{label}，{count} 個節點","viewer.lens.compare.one":"{first} → {second}：{forward} · {second} → {first}：{reverse} · 共 {count} 條直接關係","viewer.lens.compare.other":"{first} → {second}：{forward} · {second} → {first}：{reverse} · 共 {count} 條直接關係","viewer.lens.single":"{nodes} · {relationships} · 已連線節點保持可見","viewer.lens.node.one":"{count} 個{label}節點","viewer.lens.node.other":"{count} 個{label}節點","viewer.lens.relationship.one":"{count} 條相連關係","viewer.lens.relationship.other":"{count} 條相連關係","viewer.radar.title":"語意雷達","viewer.radar.building":"正在建立總覽","viewer.radar.openFull":"開啟完整語意雷達","viewer.radar.open":"開啟雷達","viewer.radar.close":"關閉語意雷達","viewer.radar.surface":"圖的總覽。點選節點以聚焦，或用方向鍵平移。","viewer.radar.click":"點選節點","viewer.radar.drag":"拖曳平移","viewer.radar.space":"語意雷達需要更多空間。","viewer.radar.nodes":"語意圖表雷達節點","viewer.radar.focus":"從語意雷達聚焦{label}","viewer.radar.status":"{count} 個節點 · {viewport}","viewer.radar.fullMap":"{count} 個節點 · 完整地圖","viewer.radar.compacted":"已縮小雷達，避免擋住語意護照或地圖控制項。","viewer.radar.cancelWaiting":"取消等待空間的語意雷達","viewer.radar.needsSpace":"語意雷達需要更多可見空間","viewer.radar.viewport.full":"完整地圖","viewer.radar.viewport.width":"寬度 {percent}%","viewer.radar.viewport.scale":"可視範圍 {percent}%","viewer.nav.controls":"圖表檢視控制","viewer.nav.route":"追蹤有向路徑","viewer.nav.route.title":"追蹤路徑（R）","viewer.nav.route.short":"路徑","viewer.nav.radar":"開啟語意雷達","viewer.nav.radar.title":"語意雷達（M）","viewer.nav.radar.short":"地圖","viewer.nav.lens":"開啟語意透鏡","viewer.nav.lens.title":"語意透鏡（L）","viewer.nav.lens.short":"透鏡","viewer.nav.find":"尋找節點","viewer.nav.find.title":"尋找節點（/）","viewer.outline.title":"節點索引","viewer.rail.show":"要點與索引","viewer.rail.controls":"側欄","viewer.rail.collapse":"收起側欄","viewer.rail.bottom":"移到圖下方","viewer.rail.right":"移到圖右側","viewer.nav.guide":"開啟圖表指南","viewer.nav.guide.title":"圖表指南（?）","viewer.nav.zoomOut":"縮小","viewer.nav.zoomOut.title":"縮小（-）","viewer.nav.reset":"重設圖表檢視","viewer.nav.reset.title":"重設檢視（0）","viewer.nav.read":"閱讀","viewer.nav.zoomIn":"放大","viewer.nav.zoomIn.title":"放大（+）","viewer.nav.camera":"{hint}。重設圖表檢視","viewer.nav.camera.title":"{semantic}{hint} · 重設檢視（0）","viewer.nav.camera.semantic":"語意鏡頭已開啟 · ","viewer.nav.level.map":"概覽","viewer.nav.level.read":"閱讀","viewer.nav.level.full":"完整","viewer.nav.level.auto":"自動","viewer.nav.detail.map":"放大以顯示關係標籤和節點脈絡","viewer.nav.detail.read":"再放大以顯示標記和註解","viewer.nav.detail.full":"完整細節","viewer.intent.summary":"{label}。{out} 條出向，{in} 條入向{loops}。共 {total} 條連線。按 Enter 檢視詳細資訊。","viewer.intent.loops":"，{count} 條自環","viewer.common.copied":"已複製","viewer.common.copyFailed":"複製失敗","viewer.common.copyLink":"複製連結","viewer.common.clear":"清除","viewer.common.close":"關閉"}}</script>
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
