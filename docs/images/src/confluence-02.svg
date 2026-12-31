@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1448" height="1086" viewBox="0 0 1448 1086" xml:lang="zh-Hant">
+  <style>
+    text { font-family: "Noto Sans CJK TC", "Noto Sans TC", "Microsoft JhengHei", "PingFang TC", sans-serif; fill: #0f172a; }
+    .mono { font-family: "Noto Sans Mono CJK TC", Consolas, monospace; }
+    .line { fill: none; stroke-width: 3; }
+  </style>
+  <defs>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#1d4ed8"/></marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#15803d"/></marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#b91c1c"/></marker>
+    <marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#b45309"/></marker>
+    <marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#6d28d9"/></marker>
+    <marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#475569"/></marker>
+  </defs>
+  <rect width="1448" height="1086" fill="#ffffff"/>
+  <rect x="40" y="34" width="118" height="54" rx="12" fill="#1d4ed8" stroke="#1d4ed8" stroke-width="2"/>
+  <text x="99" y="71" font-size="23" font-weight="700" text-anchor="middle" style="fill:#ffffff">02 / 03</text>
+  <text x="182" y="73" font-size="36" font-weight="700" text-anchor="start" style="fill:#0f172a">人和 agent 怎麼一起用</text>
+  <text x="42" y="130" font-size="22" font-weight="400" text-anchor="start" style="fill:#475569">工程師一直留在 console 裡，隨時看得到輸出</text>
+  <rect x="36" y="165" width="676" height="730" rx="18" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+  <text x="374" y="215" font-size="28" font-weight="700" text-anchor="middle" style="fill:#1d4ed8">一般命令（line／background）</text>
+  <rect x="120" y="245" width="560" height="92" rx="14" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2"/>
+  <circle cx="78" cy="291" r="24" fill="#1d4ed8"/>
+  <text x="78" y="300" font-size="24" font-weight="700" text-anchor="middle" style="fill:#ffffff">1</text>
+  <text x="145" y="286" font-size="24" font-weight="700" text-anchor="start" style="fill:#0f172a">真人 console 保持連線</text>
+  <text x="145" y="318" font-size="19" font-weight="400" text-anchor="start" style="fill:#475569">一直看得到 UART 輸出</text>
+  <path class="line" d="M400 339 V367" stroke="#1d4ed8" marker-end="url(#b)"/>
+  <rect x="120" y="371" width="560" height="92" rx="14" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2"/>
+  <circle cx="78" cy="417" r="24" fill="#1d4ed8"/>
+  <text x="78" y="426" font-size="24" font-weight="700" text-anchor="middle" style="fill:#ffffff">2</text>
+  <text x="145" y="412" font-size="24" font-weight="700" text-anchor="start" style="fill:#0f172a">agent 送出命令</text>
+  <text x="145" y="444" font-size="19" font-weight="400" text-anchor="start" style="fill:#475569">真人的命令還沒結束時，先排隊等候</text>
+  <path class="line" d="M400 465 V493" stroke="#1d4ed8" marker-end="url(#b)"/>
+  <rect x="120" y="497" width="560" height="92" rx="14" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2"/>
+  <circle cx="78" cy="543" r="24" fill="#1d4ed8"/>
+  <text x="78" y="552" font-size="24" font-weight="700" text-anchor="middle" style="fill:#ffffff">3</text>
+  <text x="145" y="538" font-size="24" font-weight="700" text-anchor="start" style="fill:#0f172a">daemon 暫存真人的按鍵</text>
+  <text x="145" y="570" font-size="19" font-weight="400" text-anchor="start" style="fill:#475569">不會和 agent 的命令混在一起</text>
+  <path class="line" d="M400 591 V619" stroke="#1d4ed8" marker-end="url(#b)"/>
+  <rect x="120" y="623" width="560" height="92" rx="14" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2"/>
+  <circle cx="78" cy="669" r="24" fill="#1d4ed8"/>
+  <text x="78" y="678" font-size="24" font-weight="700" text-anchor="middle" style="fill:#ffffff">4</text>
+  <text x="145" y="664" font-size="24" font-weight="700" text-anchor="start" style="fill:#0f172a">執行命令並擷取結果</text>
+  <text x="145" y="696" font-size="19" font-weight="400" text-anchor="start" style="fill:#475569">console 同步看到輸出</text>
+  <path class="line" d="M400 717 V745" stroke="#1d4ed8" marker-end="url(#b)"/>
+  <rect x="120" y="749" width="560" height="92" rx="14" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2"/>
+  <circle cx="78" cy="795" r="24" fill="#1d4ed8"/>
+  <text x="78" y="804" font-size="24" font-weight="700" text-anchor="middle" style="fill:#ffffff">5</text>
+  <text x="145" y="790" font-size="24" font-weight="700" text-anchor="start" style="fill:#0f172a">補送暫存的按鍵</text>
+  <text x="145" y="822" font-size="19" font-weight="400" text-anchor="start" style="fill:#475569">真人恢復即時操作</text>
+  <rect x="736" y="165" width="676" height="730" rx="18" fill="#ffffff" stroke="#15803d" stroke-width="2"/>
+  <text x="1074" y="215" font-size="28" font-weight="700" text-anchor="middle" style="fill:#15803d">互動操作（interactive）</text>
+  <text x="1074" y="252" font-size="19" font-weight="400" text-anchor="middle" style="fill:#475569">menuconfig、vi、top 等全螢幕或按鍵操作</text>
+  <rect x="860" y="280" width="428" height="70" rx="14" fill="#f8fafc" stroke="#475569" stroke-width="2"/>
+  <text x="1074" y="323" font-size="23" font-weight="700" text-anchor="middle" style="fill:#0f172a">agent 要求操作權</text>
+  <path class="line" d="M916 354 V426" stroke="#b91c1c" marker-end="url(#r)"/>
+  <path class="line" d="M1232 354 V426" stroke="#15803d" marker-end="url(#g)"/>
+  <rect x="766" y="436" width="300" height="170" rx="14" fill="#fef2f2" stroke="#b91c1c" stroke-width="2"/>
+  <text x="916" y="483" font-size="22" font-weight="700" text-anchor="middle" style="fill:#b91c1c">真人最近 60 秒打過字</text>
+  <text x="916" y="524" font-size="22" font-weight="700" text-anchor="middle" style="fill:#0f172a">拒絕 agent</text>
+  <text x="916" y="566" font-size="17" font-weight="400" text-anchor="middle" style="fill:#475569" class="mono">SESSION_INTERACTIVE_BUSY</text>
+  <rect x="1082" y="436" width="300" height="170" rx="14" fill="#f0fdf4" stroke="#15803d" stroke-width="2"/>
+  <text x="1232" y="483" font-size="22" font-weight="700" text-anchor="middle" style="fill:#15803d">真人閒置</text>
+  <text x="1232" y="524" font-size="22" font-weight="700" text-anchor="middle" style="fill:#0f172a">agent 暫時接手</text>
+  <text x="1232" y="566" font-size="18" font-weight="400" text-anchor="middle" style="fill:#475569">真人的按鍵先暫存</text>
+  <path class="line" d="M1232 610 V676" stroke="#15803d" marker-end="url(#g)"/>
+  <rect x="1002" y="686" width="380" height="100" rx="14" fill="#f0fdf4" stroke="#15803d" stroke-width="2"/>
+  <text x="1192" y="728" font-size="23" font-weight="700" text-anchor="middle" style="fill:#15803d">agent 結束操作</text>
+  <text x="1192" y="762" font-size="18" font-weight="400" text-anchor="middle" style="fill:#475569">操作權交還真人，補送暫存的按鍵</text>
+  <text x="1074" y="846" font-size="24" font-weight="700" text-anchor="middle" style="fill:#0f172a">真人的操作優先</text>
+  <rect x="36" y="925" width="1376" height="115" rx="14" fill="#eff6ff" stroke="#1d4ed8" stroke-width="2"/>
+  <text x="724" y="975" font-size="30" font-weight="700" text-anchor="middle" style="fill:#1d4ed8">agent 持續執行，工程師始終留在 console 裡</text>
+  <text x="724" y="1014" font-size="21" font-weight="400" text-anchor="middle" style="fill:#475569">即時監看，隨時可以介入</text>
+</svg>
