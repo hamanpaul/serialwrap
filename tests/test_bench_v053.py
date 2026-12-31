@@ -1107,7 +1107,7 @@ def test_cli_size_gate_subcommand_wires_to_gate(tmp_path):
 
 def test_ci_workflow_runs_size_gate_after_release_bundle_build():
     text = (ROOT / ".github" / "workflows" / "rust.yml").read_text(encoding="utf-8")
-    build = text.index("建置 Stage 2 正式候選 bundle")
+    build = text.index("建置正式候選 bundle")
     gate = text.index("scripts.rust.bench_v053 size-gate")
     assert gate > build
     step = text[text.rfind("- name:", 0, gate):]
