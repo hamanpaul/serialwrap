@@ -52,7 +52,7 @@ pub enum SessionLastError {
     PrplPromptTimeout,
     /// READY 確認 nonce 逾時（ready_probe 的回聲未出現）
     ReadyNonceTimeout,
-    /// ready_probe 之後等不到 prompt（逾時）
+    /// ready_probe 之後等不到 prompt，或預設 ready_probe 只有回顯、沒有執行輸出（逾時）
     ReadyPromptTimeout,
     /// human 來源的 reboot 命令已送出，session 停留於 ATTACHED，等待 target 重新開機
     Rebooting,
