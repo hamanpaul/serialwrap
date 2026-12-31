@@ -1748,9 +1748,9 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
 // ---------------------------------------------------------------------------
 // H 組：輸出不停、每批都停在半行（issue 474，BC-54）
 //
-// 視窗幾乎不會剛好停在換行，既有判定只好等到期限。改為：本命令的完整回顯之後，行首是已學到的完整 prompt 字面的那一行
-// 換行時起算 C，之後第一個帶換行的批次就以「截到該換行」的內容採用，不看其後的半行，也不受判定期間新到的 RX 影響。
-// 期間 RX 靜置滿 Q 就重新起算，所以停在未換行的詢問時不會採用。
+// 視窗幾乎不會剛好停在換行，既有判定只好等到期限。改為：shell 收到本命令（同一行先有 prompt、後面接著完整回顯）之後，
+// 行首是已學到的完整 prompt 字面的那一行換行時起算 C，之後第一個帶換行的批次就以「截到該換行」的內容採用，不看其後的半行，
+// 也不受判定期間新到的 RX 影響。期間 RX 靜置滿 Q 就重新起算，所以停在未換行的詢問時不會採用。
 //
 // | 列 | RX | 預期 |
 // |---|---|---|
@@ -1758,7 +1758,7 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
 // | H02 | 同 H01，prompt 自成一批 | 同上 |
 // | H03 | 同 H01，每次判定期間都有新 RX（已發布，或已讀到還沒發布） | 照樣採用 |
 // | H04 | prompt 行之後停在未換行的詢問：靜默，或只有不換行的進度點 | 不採用；期限照舊送救援鍵 |
-// | H05 | log 不停，中途停在半行超過 Q（或判定途中就滿 Q），之後又有 log | 重新起算 C |
+// | H05 | log 不停，中途停在半行超過 Q，之後又有 log | 重新起算 C |
 // | H06 | 字面不在行首 | 不採用 |
 // | H07 | 沒有字面、只有寬鬆 regex 命中 | 不採用 |
 // | H08 | 字面後面是本命令的回顯（重畫，含折行） | 不採用 |
@@ -1766,7 +1766,10 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
 // | H11 | prompt 自成一批，之後每批都是「換行＋半行」 | 同 H01 |
 // | H10 | 輸出內容行首就有完整 prompt、之後輸出超過 C | 提早完成（已知限制） |
 // | H12 | 上一筆命令晚到的 prompt：在本命令回顯之前，或本命令的回顯被 log 打斷 | 不採用 |
-// | H13 | prompt 後第一行剛好是命令的開頭（`yes &` 之後的 `y`） | 同 H01 |
+// | H13 | prompt 後第一行剛好是命令的開頭（`yes &` 之後的 `y`） | 看得出不是回顯後起算，同 H01 |
+// | H14 | 送出時主控台不在 prompt，回顯之後才出現 prompt（重畫被打斷，或沒有重畫） | 不採用 |
+// | H15 | 同 H14，但 shell 完整重畫了命令，之後才出現 prompt | 同 H01 |
+// | H16 | 等待者晚了超過 Q 才處理 | 結果與準時處理相同 |
 // ---------------------------------------------------------------------------
 
 /// 第 k 批：補完第 k 行，再停在第 k＋1 行中間。
@@ -1900,6 +1903,11 @@ fn i474_h03_rx_arriving_during_every_decision_does_not_block_adoption() {
     let record = adopts_split_batch(&mut r, at, k);
     r.h.rx.set_snapshot_wait_decision_hook_for_test(None);
     assert_eq!(raced.load(std::sync::atomic::Ordering::SeqCst), 1, "第一次判定就採用");
+    assert_eq!(
+        decision_metas(&r.h, &r.id)[0].get("rx_activity_generation"),
+        Some(&PyValue::from(r.h.rx.line_activity_generation_for_test() as i64)),
+        "靜置觀測取採用當下的活動"
+    );
     r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
     r.assert_tx_only(b"printf X\n");
 }
@@ -1974,48 +1982,6 @@ fn i474_h05_quiet_half_line_restarts_the_cap() {
     r.assert_tx_only(b"printf X\n");
 }
 
-/// 判定算出結果時 RX 已靜置滿 Q：不採用，也不反覆判定同一段內容；之後的 log 重新起算。
-#[test]
-fn i474_h05_quiet_reached_during_decision_restarts_the_cap() {
-    let mut r = start_printf(SHELL_PROFILE, Q_115200);
-    let tp = r.t0 + MS;
-    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
-    let tc = tp + H_STEP;
-    let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
-    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    on_every_decision(&r.h.rx, Arc::new({
-        let (clock, accepted) = (r.h.clock.clone(), Arc::clone(&accepted));
-        move |matched, _: &RxSnapshot| {
-            if matched && accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                clock.advance(Duration::from_nanos(Q_115200));
-            }
-        }
-    }));
-    advance_to(&r.h, at);
-    r.h.inject_rx_reader_processed(split_noise(k).as_bytes());
-    r.release();
-    r.wait_event(LineQuietEvent::NoCandidate { at_ns: at + Q_115200 });
-    r.h.rx.set_snapshot_wait_decision_hook_for_test(None);
-    r.assert_running("判定途中已滿 Q");
-    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1, "同一段內容只判定一次");
-    // 下一批已讀到、停在發布之前：RX 看似又有活動，但先前已滿過 Q，仍不採用。
-    let resumed = at + 2 * Q_115200;
-    advance_to(&r.h, resumed);
-    let (go_tx, go) = bounded::<()>(1);
-    r.h.rx.set_before_watermark_hook_for_test(Some(Arc::new(move |_| {
-        let _ = sw_pal::fakes::settle::stall_recv("i474 停在發布之前", &go);
-    })));
-    let next = split_noise(k + 1);
-    r.h.dev.push_rx(next.as_bytes());
-    r.wait_event(LineQuietEvent::Armed { at_ns: resumed, due_ns: resumed + Q_115200 });
-    go_tx.send(()).expect("放行發布");
-    assert!(!r.wait_batch(next.as_bytes()), "停在半行");
-    let (k, at) = split_noise_until(&mut r, k + 2, resumed + H_STEP, resumed + CAP);
-    let record = adopts_split_batch(&mut r, at, k);
-    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
-    r.assert_tx_only(b"printf X\n");
-}
-
 #[test]
 fn i474_h06_literal_not_at_line_start_never_completes() {
     let mut r = start_printf(SHELL_PROFILE, Q_115200);
@@ -2046,35 +2012,41 @@ fn i474_h08_redrawn_echo_is_not_a_prompt() {
     }
 }
 
-/// 折行的重畫一次只到一行：第一行還看不出是回顯，滿 C 時已看得出，不採用；之後真正的 prompt 重新起算 C。
+/// 折行的重畫一次只到一行：第一行還看不出是回顯，不起算 C；C 從之後真正的 prompt 起算。
 #[test]
-fn i474_h08_redraw_recognized_later_restarts_the_cap() {
+fn i474_h08_partly_shown_redraw_does_not_start_the_cap() {
     let mut r = start_printf(SHELL_PROFILE, Q_115200);
     let tp = r.t0 + MS;
     assert!(!r.publish(tp, b"printf X\r\nroot@t:/# prin\r\ntf"));
     assert!(!r.publish(tp + H_STEP, b" X\r\nKDBG:ti"));
-    let (k, at) = split_noise_until(&mut r, 0, tp + 2 * H_STEP, tp + CAP);
-    assert!(!r.publish(at, split_noise(k).as_bytes()), "滿 C：那一行是回顯");
-    let shown = at + H_STEP;
-    assert!(!r.publish(shown, b"ck:end\r\nX\r\nroot@t:/# KDBG:ti"));
+    let (k, shown) = split_noise_until(&mut r, 0, tp + 2 * H_STEP, tp + CAP - 2 * H_STEP);
+    assert!(!r.publish(shown, format!("ck:{k}\r\nX\r\nroot@t:/# KDBG:ti").as_bytes()));
     let tc = shown + H_STEP;
-    let (k2, at) = split_noise_until(&mut r, k + 1, tc, tc + CAP);
-    let record = adopts_split_batch(&mut r, at, k2);
+    let (k, at) = split_noise_until(&mut r, k + 1, tc, tc + CAP);
+    let record = adopts_split_batch(&mut r, at, k);
     assert_eq!(record["status"], PyValue::from("done"), "{record:?}");
     r.assert_tx_only(b"printf X\n");
 }
 
 #[test]
 fn i474_h09_human_signal_vetoes_split_batches() {
-    let mut r = start_printf(SHELL_PROFILE, Q_115200);
-    let tp = r.t0 + MS;
-    r.h.rx.record_human_tx_for_test(b"echo HUMAN\n", &*r.h.clock);
-    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
-    let deadline = r.t0 + 2_000 * MS;
-    split_noise_until(&mut r, 0, tp + H_STEP, deadline);
-    let record = r.times_out_at(deadline);
-    assert_eq!(record["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{record:?}");
-    r.assert_tx_only(b"printf X\n");
+    for after_prompt in [false, true] {
+        let mut r = start_printf(SHELL_PROFILE, Q_115200);
+        let (tp, deadline) = (r.t0 + MS, r.t0 + 2_000 * MS);
+        let human = |r: &Rig| r.h.rx.record_human_tx_for_test(b"echo HUMAN\n", &*r.h.clock);
+        if !after_prompt {
+            human(&r);
+        }
+        assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+        let (k, at) = split_noise_until(&mut r, 0, tp + H_STEP, tp + 400 * MS);
+        if after_prompt {
+            human(&r);
+        }
+        split_noise_until(&mut r, k, at, deadline);
+        let record = r.times_out_at(deadline);
+        assert_eq!(record["error_code"], PyValue::from("PROMPT_TIMEOUT"), "{after_prompt}：{record:?}");
+        r.assert_tx_only(b"printf X\n");
+    }
 }
 
 #[test]
@@ -2107,15 +2079,66 @@ fn i474_h13_output_equal_to_command_prefix_still_completes() {
     let mut r = Rig::start(product_rig(SHELL_PROFILE, READY_PROMPT), Q_115200, "yes &", |_| {});
     let tp = r.t0 + MS;
     assert!(!r.publish(tp, b"yes &\r\nroot@t:/# y\r\ny"));
-    for k in 1..=11 {
+    for k in 1..=12 {
         assert!(!r.publish(tp + H_STEP * k, b"\r\ny\r\ny"), "停在半行（k={k}）");
     }
-    let at = tp + H_STEP * 12;
+    let at = tp + H_STEP * 13;
     advance_to(&r.h, at);
     r.h.inject_rx_reader_processed(b"\r\ny\r\ny");
     r.release();
     r.wait_event(LineQuietEvent::Committed { at_ns: at });
     let record = r.h.wait_done(&r.id);
-    r.assert_done(&record, &vec!["y"; 25].join("\n"), true);
+    r.assert_done(&record, &vec!["y"; 27].join("\n"), true);
     r.assert_tx_only(b"yes &\n");
+}
+
+/// 上一支程式還沒交回主控台：送出時主控台停在 log 之後的空行，tty 已先回顯過命令。
+fn start_printf_away_from_prompt() -> Rig {
+    let h = product_rig(SHELL_PROFILE, READY_PROMPT);
+    h.inject_rx_reader_processed(b"KDBG:bg\r\n");
+    Rig::start(h, Q_115200, "printf X", |_| {})
+}
+
+#[test]
+fn i474_h14_prompt_after_echo_may_belong_to_previous_command() {
+    for late in ["root@t:/# KDBG:ti", "root@t:/# prKDBG\r\nintf XKDBG:ti"] {
+        let mut r = start_printf_away_from_prompt();
+        let tp = r.t0 + MS;
+        assert!(!r.publish(tp, format!("printf X\r\n{late}").as_bytes()));
+        split_noise_until_rescued(&mut r, tp + H_STEP, b"printf X");
+    }
+}
+
+#[test]
+fn i474_h15_prompt_after_full_redraw_completes_after_cap() {
+    let mut r = start_printf_away_from_prompt();
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nroot@t:/# printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+    let tc = tp + H_STEP;
+    let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
+    let record = adopts_split_batch(&mut r, at, k);
+    assert_eq!(record["status"], PyValue::from("done"), "{record:?}");
+    r.assert_tx_only(b"printf X\n");
+}
+
+/// 滿 C 的那一批到了，等待者卻晚兩個 Q 才處理，期間輸出停過 Q 又繼續：照樣採用那一批的內容。
+#[test]
+fn i474_h16_late_waiter_adopts_the_same_content() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+    let tc = tp + H_STEP;
+    let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
+    // 等待者停在前一批的判定點；放行之前又到了兩批。
+    advance_to(&r.h, at);
+    r.h.inject_rx_reader_processed(split_noise(k).as_bytes());
+    let late = at + 2 * Q_115200;
+    advance_to(&r.h, late);
+    r.h.inject_rx_reader_processed(split_noise(k + 1).as_bytes());
+    r.release();
+    r.wait_event(LineQuietEvent::Committed { at_ns: late });
+    let record = r.h.wait_done(&r.id);
+    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
+    r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, late, late);
+    r.assert_tx_only(b"printf X\n");
 }

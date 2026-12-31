@@ -436,11 +436,11 @@ impl<'a> CompletionEvaluator<'a> {
         })
     }
 
-    /// issue 474（BC-54）：`raw` 截到換行為止時，取本命令的完整回顯之後，最新一個「行首就是已學到的完整 prompt 字面」的
-    /// 完整行；不看 regex。沒有看到完整回顯時不接受，因為那可能是上一筆命令晚到的 prompt。
+    /// issue 474（BC-54）：`raw` 截到換行為止時，取 shell 收到本命令之後，最新一個「行首就是已學到的完整 prompt 字面」的
+    /// 完整行；不看 regex。
     ///
-    /// 字面後面是本命令的回顯（重畫，含折行）者不算；內容還不夠判斷時依 `undecided_counts`。
-    #[allow(clippy::too_many_arguments)]
+    /// 「shell 收到本命令」＝同一行上先有這個 prompt、後面接著完整的命令回顯：送出時主控台就停在 prompt，或 shell 之後
+    /// 重畫。在那之前的 prompt 可能是上一筆命令晚到的，不算。
     pub(crate) fn literal_line_candidate(
         &self,
         raw: &str,
@@ -449,7 +449,6 @@ impl<'a> CompletionEvaluator<'a> {
         prompt_evidence: Option<&str>,
         line_prefix_before_from: Option<&str>,
         tx_boundary_echo_eligible: bool,
-        undecided_counts: bool,
     ) -> Option<IntermediateCandidate> {
         let literal = prompt_evidence.filter(|literal| !literal.is_empty())?;
         if !middle_candidates_admissible(human, raw_half_line) {
@@ -459,21 +458,23 @@ impl<'a> CompletionEvaluator<'a> {
         if !cleaned.ends_with('\n') {
             return None;
         }
-        let output_start = self.proven_output_start(raw, &cleaned, &wraps, line_prefix_before_from);
-        // 行首不可證明、但窗口由完整的命令回顯開始時，第一行就是回顯。
-        let from = output_start.or_else(|| raw_command_starts_complete_line(raw, self.command).then_some(0))?;
+        let mut received = line_prefix_before_from.is_some_and(|prefix| clean_text(prefix).ends_with(literal))
+            && starts_with_command_echo(self.command, &cleaned) == Some(true);
         let (mut start, mut at) = (0, 0);
         let mut candidate = None;
         for line in cleaned.split_inclusive('\n') {
-            if start >= from && line.starts_with(literal)
-                && !self.redraws_command(&cleaned[at + literal.len()..]).unwrap_or(!undecided_counts)
-            {
-                candidate = Some(start..start + literal.chars().count());
+            if line.starts_with(literal) {
+                match starts_with_command_echo(self.command, &cleaned[at + literal.len()..]) {
+                    Some(true) => received = true,
+                    Some(false) if received => candidate = Some(start..start + literal.chars().count()),
+                    _ => {}
+                }
             }
             start += line.chars().count();
             at += line.len();
         }
         let candidate = candidate?;
+        let output_start = self.proven_output_start(raw, &cleaned, &wraps, line_prefix_before_from);
         let (stdout, cut, assumed_echo) = self.stdout_without_range(
             raw, &cleaned, output_start, Some(candidate.clone()), tx_boundary_echo_eligible,
         );
@@ -484,21 +485,6 @@ impl<'a> CompletionEvaluator<'a> {
             exact_literal: true,
             tx_boundary_echo_assumed: assumed_echo,
         })
-    }
-
-    /// prompt 字面之後的內容 `after` 是否由本命令的回顯開始；終端可能在任一處折行，所以略過空白與換行。
-    /// 內容比命令短、還看不出來時為 `None`。prompt 後面直接換行者不是回顯。
-    fn redraws_command(&self, after: &str) -> Option<bool> {
-        if after.lines().next().is_none_or(|line| line.trim().is_empty()) {
-            return Some(false);
-        }
-        let mut shown = after.chars().filter(|ch| !ch.is_whitespace());
-        for ch in self.command.chars().filter(|ch| !ch.is_whitespace()) {
-            if shown.next()? != ch {
-                return Some(false);
-            }
-        }
-        Some(true)
     }
 
     /// 可證明行首的命令 echo 之後第一個字元；echo 不存在或行首不可證明時為 `None`。
@@ -2175,6 +2161,21 @@ pub(crate) struct CandidateScreen<'a> {
     work: u64,
 }
 
+/// `text` 是否由命令的完整回顯開始；終端可能在任一處折行，所以略過空白與換行。內容比命令短、還看不出來時為 `None`；
+/// 直接換行者不是回顯。
+fn starts_with_command_echo(command: &str, text: &str) -> Option<bool> {
+    if text.lines().next().is_none_or(|line| line.trim().is_empty()) {
+        return Some(false);
+    }
+    let mut shown = text.chars().filter(|ch| !ch.is_whitespace());
+    for ch in command.chars().filter(|ch| !ch.is_whitespace()) {
+        if shown.next()? != ch {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 /// 尾行超過這個長度才改用可延續比對；較短時直接搜尋的成本本來就有界。
 const LONG_TAIL_BYTES: usize = if cfg!(test) { 32 } else { 256 };
 
@@ -2244,13 +2245,25 @@ impl<'a> CandidateScreen<'a> {
         }
     }
 
-    /// 尚未看過的完整行中，是否有行首就是已學到的 prompt 字面者（issue 474）；看過的行不再重看。
+    /// 尚未看過的完整行中，是否有行首就是已學到的 prompt 字面、後面又不是命令回顯者（issue 474）。
+    /// 看過的行不再重看；還看不出是不是回顯的那一行留到下次。
     pub(crate) fn literal_line_completed(&mut self, evidence: Option<&str>) -> bool {
         let Some(literal) = evidence.filter(|literal| !literal.is_empty()) else { return false };
-        let lines = &self.cleaner.text[self.literal_checked.min(self.tail_start)..self.tail_start];
-        self.work += lines.len() as u64;
-        self.literal_checked = self.tail_start;
-        lines.split_inclusive('\n').any(|line| line.starts_with(literal))
+        let text = &self.cleaner.text[..self.tail_start];
+        let mut at = self.literal_checked.min(self.tail_start);
+        self.work += (self.tail_start - at) as u64;
+        let mut found = false;
+        for line in text[at..].split_inclusive('\n') {
+            if line.starts_with(literal) {
+                match starts_with_command_echo(self.command, &text[at + literal.len()..]) {
+                    Some(echo) => found |= !echo,
+                    None => break,
+                }
+            }
+            at += line.len();
+        }
+        self.literal_checked = at;
+        found
     }
 
     /// 靜置過或 human 狀態改變：視窗內的字面行下次重新看過。
