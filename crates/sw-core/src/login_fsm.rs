@@ -21,7 +21,7 @@ use sw_proto::pycompat::clean_text;
 use sw_proto::pyre::{PyFlags, PyRegex, SharedRegex, compile, escape};
 
 use crate::login_wait::{
-    LoginMatch, LoginMatchRule, LoginStep, PromptJudge, ReadyStep, StepKind,
+    LoginMatch, LoginMatchRule, LoginStep, PromptJudge, ReadyNonceSeen, ReadyStep, StepKind, ready_nonce_seen,
 };
 use crate::session_auth::{AuthResolution, SessionAuth, credentials_declared_but_unresolved};
 use crate::template_patterns::TemplatePatterns;
@@ -752,6 +752,30 @@ fn wait_regex(io: &LoginIo, name: &'static str, pattern: &str, timeout: Duration
     wait_regex_from(io, name, &re, None, timeout)
 }
 
+/// 等預設 READY probe 執行後印出的 nonce；逾時時回報是否只看到回顯（issue 467，BC-53）。`from` 為 probe 送出前的位置。
+fn wait_ready_nonce(
+    io: &LoginIo,
+    nonce: &str,
+    from: u64,
+    timeout: Duration,
+) -> Step<ReadyNonceSeen> {
+    let mut seen = ReadyNonceSeen::Absent;
+    let outcome = io.rx.wait_login_window_cancellable(
+        Some(from),
+        u64::MAX,
+        timeout,
+        io.clock,
+        io.cancel,
+        &mut |window| {
+            seen = ready_nonce_seen(&window.text, nonce);
+            seen == ReadyNonceSeen::Output
+        },
+    );
+    let rule = (outcome == WaitOutcome::Matched).then_some(LoginMatchRule::Window);
+    finish_wait(io, "ready_nonce", outcome, rule, false)?;
+    Ok(seen)
+}
+
 fn wait_regex_from(
     io: &LoginIo,
     name: &'static str,
@@ -934,12 +958,29 @@ fn finalize_ready(
     let ready_step = LoginStep::begin(io.rx, &probe);
     let before_probe_offset = ready_step.boundary;
     send_step(io, p, &probe)?;
-    let nonce_pattern = if unlock && t.ready_probe == DEFAULT_READY_PROBE {
-        format!("(?m)^__READY__{}\\r?$", escape(&nonce))
+    let default_probe = t.ready_probe == DEFAULT_READY_PROBE;
+    let nonce_seen = if default_probe && !unlock {
+        wait_ready_nonce(io, &nonce, before_probe_offset, timeout)?
     } else {
-        nonce.clone()
+        let nonce_pattern = if unlock && default_probe {
+            format!("(?m)^__READY__{}\\r?$", escape(&nonce))
+        } else {
+            // 自訂 probe 的輸出格式未知，nonce 出現即可（只有回顯也算）。
+            nonce.clone()
+        };
+        if wait_regex(io, "ready_nonce", &nonce_pattern, timeout)? {
+            ReadyNonceSeen::Output
+        } else {
+            ReadyNonceSeen::Absent
+        }
     };
-    if !wait_regex(io, "ready_nonce", &nonce_pattern, timeout)? {
+    if nonce_seen == ReadyNonceSeen::EchoOnly {
+        // issue 467（BC-53）：主控台有回顯，但沒有 shell 執行 probe（例如開機途中）。沿用可自動重探的碼；即使此時尾行已是
+        // 登入提示也不改回 LOGIN_REQUIRED，那個碼不會自動重探。
+        reject_bootloader_tail(io, p)?;
+        return Ok(Some("READY_PROMPT_TIMEOUT".into()));
+    }
+    if nonce_seen == ReadyNonceSeen::Absent {
         if tail_requires_login(io, p) {
             return Ok(Some("LOGIN_REQUIRED".into()));
         }
@@ -954,7 +995,7 @@ fn finalize_ready(
         step: (!unlock).then_some(ready_step),
         kind: StepKind::Ready(ReadyStep {
             nonce: &nonce,
-            default_probe: t.ready_probe == DEFAULT_READY_PROBE,
+            default_probe,
         }),
     };
     if !wait_step(io, p, wait)? {

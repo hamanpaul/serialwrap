@@ -641,6 +641,39 @@ fn is_login_record(line: &str) -> bool {
         .any(|word| word == "last" || word == "failed")
 }
 
+/// 預設 READY probe（`echo __READY__<nonce>`）的 nonce 在視窗內出現的方式（issue 467，BC-53）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReadyNonceSeen {
+    #[default]
+    Absent,
+    /// 只出現在命令回顯：tty 會回顯任何輸入，不能證明 shell 執行過。
+    EchoOnly,
+    /// 出現在回顯以外：shell 執行過 probe。
+    Output,
+}
+
+/// 逐一看 nonce 出現的位置：前面緊接 `__READY__`，而且再往前略過空白與換行後不是 `echo`，才是命令的輸出。
+///
+/// 略過空白與換行是因為終端可能在 `echo ` 的任一處折行。輸出不必自成一行，前後黏著 log 仍算。
+/// 已知限制：回顯恰好在 `echo ` 與 `__READY__` 之間被一整行核心訊息插入時，會被當成輸出。
+pub(crate) fn ready_nonce_seen(text: &str, nonce: &str) -> ReadyNonceSeen {
+    let cleaned = clean_text(text);
+    let mut seen = ReadyNonceSeen::Absent;
+    for (at, _) in cleaned.match_indices(nonce) {
+        let executed = cleaned[..at]
+            .strip_suffix("__READY__")
+            .is_some_and(|before| {
+                let mut before = before.chars().rev().filter(|ch| !ch.is_whitespace());
+                !"echo".chars().rev().all(|ch| before.next() == Some(ch))
+            });
+        if executed {
+            return ReadyNonceSeen::Output;
+        }
+        seen = ReadyNonceSeen::EchoOnly;
+    }
+    seen
+}
+
 /// 行內是否有本步 TX 的回顯。payload 前後都要是詞的邊界：帳號 `root` 不得排除 `root@host:~# `，`sh` 不得排除
 /// `sh-5.1# `；回顯之後緊接的 log（`sh[ 5.0] …`）仍算回顯行。
 fn has_tx_echo(line: &str, payload: &str) -> bool {
