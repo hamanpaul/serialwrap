@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import base64
 import heapq
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from uart_stdio_bridge.dut.plan import ScenarioPlan, Trigger
+
+
+# serialwrap 的 ready probe；daemon 要看到執行結果（不只是回顯）才會判定 READY。
+_READY_PROBE = re.compile(r"echo (__READY__[0-9A-Za-z]+)")
 
 
 @dataclass(frozen=True)
@@ -340,6 +345,11 @@ class DutModel:
             resp = override.response
         else:
             resp = self.config.default_response.replace("{cmd}", cmd)
+            probe = _READY_PROBE.fullmatch(cmd)
+            if probe is not None:
+                # 真 shell 會執行 echo：nonce 除了出現在回顯裡，還會在 prompt 之前自成一行。
+                body, sep, prompt = resp.rpartition("\r\n")
+                resp = f"{body}{sep}{probe[1]}\r\n{prompt}"
 
         lines = resp.split("\r\n")
         last_line = lines[-1] if lines else ""

@@ -641,6 +641,69 @@ fn is_login_record(line: &str) -> bool {
         .any(|word| word == "last" || word == "failed")
 }
 
+/// 預設 READY probe（`echo __READY__<nonce>`）的 nonce 在視窗內出現的方式（issue 467，BC-53）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ReadyNonceSeen {
+    #[default]
+    Absent,
+    /// 只出現在命令回顯：tty 會回顯任何輸入，不能證明 shell 執行過。
+    EchoOnly,
+    /// 出現在回顯以外：shell 執行過 probe。
+    Output,
+}
+
+/// 視窗內是否有 probe 的輸出；`from` 為 probe 送出前的位置。
+pub(crate) fn ready_nonce_seen(w: &LoginWindow, from: u64, nonce: &str) -> ReadyNonceSeen {
+    nonce_seen_in(&clean_text(&strip_osc(&w.text)), nonce, w.base > from)
+}
+
+/// 去掉 OSC 控制字串，每段到同一行最近的 BEL 或 `ESC \` 為止。還沒結束時，該行還沒換行就先不看後面的內容（可能還沒
+/// 收完），已換行則只去掉開頭兩個字元。`clean_text` 則是刪到較後面的 BEL，會把中間的輸出一起刪掉。
+fn strip_osc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("\x1b]") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 2..];
+        let newline = rest.find('\n');
+        let line = &rest[..newline.unwrap_or(rest.len())];
+        let end = [line.find('\x07').map(|at| at + 1), line.find("\x1b\\").map(|at| at + 2)];
+        let unfinished = if newline.is_none() { rest.len() } else { 0 };
+        rest = &rest[end.into_iter().flatten().min().unwrap_or(unfinished)..];
+    }
+    out + rest
+}
+
+/// 逐一看 `__READY__<nonce>` 出現的位置，排除看得出是回顯的：
+///
+/// 1. 往前略過空白與換行（終端會在任一處折行）是 `echo`，或同一行的前面只有一個空白、或以 `o ` 結尾
+///    （回顯被核心訊息從 `echo` 中間切開）。
+/// 2. 回顯還沒出現過，而且前面有等著接上 `__READY__` 的 `echo`，或位於被修剪過的第一行（看不到前面是什麼）。
+///
+/// 其餘都是輸出。主控台沒有回顯時，輸出可能接在同一行的 prompt 或訊息後面，所以不要求在行首。
+fn nonce_seen_in(text: &str, nonce: &str, trimmed: bool) -> ReadyNonceSeen {
+    let compact = |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
+    for (at, _) in text.match_indices(&format!("__READY__{nonce}")) {
+        let line_start = text[..at].rfind('\n').map(|n| n + 1);
+        let line = &text[line_start.unwrap_or(0)..at];
+        let before = compact(&text[..at]);
+        if before.ends_with("echo") || line == " " || line.ends_with("o ") {
+            continue;
+        }
+        let echo_pending = before
+            .rfind("echo")
+            .is_some_and(|echo| !before[echo..].starts_with("echo__READY__"));
+        if before.contains(nonce) || !(echo_pending || (trimmed && line_start.is_none())) {
+            return ReadyNonceSeen::Output;
+        }
+    }
+    if text.contains(nonce) || compact(text).contains("echo__READY__") {
+        ReadyNonceSeen::EchoOnly
+    } else {
+        ReadyNonceSeen::Absent
+    }
+}
+
 /// 行內是否有本步 TX 的回顯。payload 前後都要是詞的邊界：帳號 `root` 不得排除 `root@host:~# `，`sh` 不得排除
 /// `sh-5.1# `；回顯之後緊接的 log（`sh[ 5.0] …`）仍算回顯行。
 fn has_tx_echo(line: &str, payload: &str) -> bool {
@@ -668,6 +731,38 @@ mod tests {
             publications: publications.to_vec(),
             publications_lost: false,
             human: HumanTxState::default(),
+        }
+    }
+
+    /// issue 467：視窗開頭（probe 送出處）被修剪掉時，第一行看不到前面是什麼，不能當成沒有回顯的輸出。
+    #[test]
+    fn i467_trimmed_window_first_line_is_not_output() {
+        let probe = "echo __READY__deadbeef";
+        for cut in 1..=5 {
+            let mut w = window(&format!("{}\r\n[ 9.0] log\r\n", &probe[cut..]), &[]);
+            w.base = 100 + cut as u64;
+            assert_eq!(ready_nonce_seen(&w, 100, "deadbeef"), ReadyNonceSeen::EchoOnly, "修剪 {cut}");
+            w.text.push_str("__READY__deadbeef\r\n");
+            assert_eq!(ready_nonce_seen(&w, 100, "deadbeef"), ReadyNonceSeen::Output, "修剪 {cut}");
+        }
+        let mut late = window("[ 9.0] log\r\n__READY__deadbeef\r\n", &[]);
+        late.base = 200;
+        assert_eq!(ready_nonce_seen(&late, 100, "deadbeef"), ReadyNonceSeen::Output, "回顯已被修剪");
+    }
+
+    /// issue 467：OSC 控制字串還沒收完時，裡面的 nonce 不是輸出；那一行結束仍沒有結尾，就不是控制字串。
+    #[test]
+    fn i467_nonce_inside_unfinished_osc_is_not_output() {
+        let echo = "echo __READY__deadbeef\r\n";
+        for (tail, expected) in [
+            ("\x1b]0;__READY__deadbeef", ReadyNonceSeen::EchoOnly),
+            ("\x1b]0;__READY__deadbeef\x1b", ReadyNonceSeen::EchoOnly),
+            ("\x1b]0;__READY__deadbeef\x07", ReadyNonceSeen::EchoOnly),
+            ("\x1b]0;__READY__deadbeef\x07__READY__deadbeef", ReadyNonceSeen::Output),
+            ("\x1b]noise__READY__deadbeef\r\n", ReadyNonceSeen::Output),
+        ] {
+            let w = window(&format!("{echo}{tail}"), &[]);
+            assert_eq!(ready_nonce_seen(&w, 0, "deadbeef"), expected, "{tail:?}");
         }
     }
 

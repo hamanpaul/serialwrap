@@ -1904,6 +1904,24 @@ entries:
     - cargo:sw-pal::sw_pal::proc_scan::stop_probe::tests::w3_identity_missing_or_unreadable_never_reports_new_process
     - cargo:sw-pal::sw_pal::proc_scan::stop_probe::tests::w3_permission_denied_is_not_stopped
     owner_phase: P7
+  bc:BC-53:
+    nodeids:
+    - cargo:sw-core::i467_ready_nonce_output::i467_custom_ready_probe_is_unchanged
+    - cargo:sw-core::i467_ready_nonce_output::i467_echo_only_with_login_prompt_at_tail_keeps_reprobe_eligible_code
+    - cargo:sw-core::i467_ready_nonce_output::i467_executed_probe_is_ready_with_or_without_echo_and_under_log
+    - cargo:sw-core::i467_ready_nonce_output::i467_kernel_line_and_echoed_probe_is_not_ready_at_any_publication_cut
+    - cargo:sw-core::i467_ready_nonce_output::i467_no_nonce_at_all_keeps_nonce_timeout
+    - cargo:sw-core::i467_ready_nonce_output::i467_output_after_echo_within_timeout_is_ready
+    - cargo:sw-core::i467_ready_nonce_output::i467_probe_echoed_twice_without_output_is_not_ready
+    - cargo:sw-core::i467_ready_nonce_output::i467_real_prompt_but_probe_only_echoed_is_not_ready
+    - cargo:sw-core::i467_ready_nonce_output::i467_wrapped_echo_is_still_an_echo
+    - cargo:sw-daemon::i467_boot_echo_only_e2e::i467_boot_log_and_echoed_probe_never_ready_then_login_recovers
+    - cargo:sw-core::i467_ready_nonce_output::i467_console_without_echo_command_is_not_ready
+    - cargo:sw-core::i467_ready_nonce_output::i467_echo_split_by_kernel_message_is_still_an_echo
+    - cargo:sw-core::i467_ready_nonce_output::i467_osc_sequences_do_not_hide_the_output
+    - cargo:sw-core::i467_ready_nonce_output::i467_unechoed_output_after_text_on_the_same_line_is_ready
+    - cargo:sw-daemon::i467_boot_echo_only_e2e::i467_reboot_of_ready_board_is_not_reconfirmed_by_echo
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -4875,6 +4893,7 @@ l1_only_approvals:
   "bc:BC-50": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-50 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-51": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-51 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-52": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-52 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-53": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-53 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

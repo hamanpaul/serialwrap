@@ -705,6 +705,11 @@
       "source": "w4/run.tsv",
       "status": "0"
     },
+    "sw-core::test::i467_ready_nonce_output": {
+      "seconds": 10.0,
+      "source": "issue 467 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::io_worker": {
       "seconds": 5.0,
       "source": "linux/run.tsv",
@@ -1205,6 +1210,11 @@
       "seconds": 5.0,
       "source": "linux/run.tsv",
       "status": "Windows 取消前未執行；暫採 Linux 實測，不作 Windows 成功證據"
+    },
+    "sw-daemon::test::i467_boot_echo_only_e2e": {
+      "seconds": 10.0,
+      "source": "issue 467 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
     },
     "sw-daemon::test::issue311_secret_echo": {
       "seconds": 9.5,
