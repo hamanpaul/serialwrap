@@ -449,3 +449,17 @@ fn y3_retired_manifest_never_runs_python_and_keeps_runtime_check_order() {
     }
     assert!(!t.calls().iter().any(|args| args.iter().any(|arg| arg == "-I" || arg.contains("python"))), "Y3：不得啟動 Python runtime 檢查");
 }
+
+#[test]
+fn windows_retired_bundle_does_not_check_pyserial() {
+    // 不含 Python daemon 的安裝包沒有 daemon runtime；Windows 不得再檢查 pyserial（它不是 advisory，會讓 doctor 失敗）。
+    let t = TestEnv::windows().with_fake_registry(sw_pal::fakes::FakeRegistry::new(vec![], &[])).with_doctor_bundle("3.12.7");
+    t.write_file(&t.bundle_dir().join("release-manifest.json"), retired_manifest_json().as_bytes());
+    let (_, out, _) = t.run(&["doctor"]);
+    let doc = json(&out);
+    let checks = doc["checks"].as_array().unwrap();
+    assert!(checks.iter().all(|c| c["check"] != "pyserial"), "{checks:?}");
+    for name in ["python", "pyyaml"] {
+        assert_eq!(s(find_check(checks, name), "detail"), "python daemon retired");
+    }
+}

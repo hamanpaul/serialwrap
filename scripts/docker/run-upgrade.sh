@@ -21,6 +21,8 @@ NEW_VERSION="$(tr -d '[:space:]' < "$REPO_ROOT/VERSION")"
 [[ "$NEW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION 格式不符：$NEW_VERSION" >&2; exit 2; }
 # SW_UPGRADE_SYSTEM_PYTHON 只供測試模擬主機缺件；實體不在 /usr/bin 或版本不符 contracts/cli_help/_meta.json 一律拒絕。
 SYSTEM_PYTHON="${SW_UPGRADE_SYSTEM_PYTHON:-/usr/bin/python3.12}"
+# 自建的正式 bundle 用哪一種形狀，與 release workflow 同一來源（packaging/python_daemon_retirement.json）。
+bundle_stage() { python3 "$REPO_ROOT/scripts/rust/release_assets.py" bundle-stage --source-root "$REPO_ROOT"; }
 # 與 release workflow 的 build venv 同一釘版
 BUILD_PIP_PINS=(pyyaml==6.0.3 jsonschema==4.10.3)
 # wheelhouse 與固定的 linux/amd64 Ubuntu 24.04 映像對齊，不繼承主機 pip 的 Python／ABI／平台。
@@ -142,7 +144,8 @@ require_system_python() {
 # 後執行 mkbundle：mkbundle 以 PATH 上的 python3 組 py/（v053 E3：py/bin/python3 為執行 /usr/bin/python3.12 的啟動檔，
 # PyYAML 取自 build venv），pyvenv.cfg 固定為 home = /usr/bin。
 build_bundle_with_system_python() {
-    local venv="$WORK/build-venv" base
+    local venv="$WORK/build-venv" base stage
+    stage="$(bundle_stage)"
     rm -rf "$venv"
     "$SYSTEM_PYTHON" -m venv "$venv"
     "$venv/bin/python3" -m pip install --quiet --disable-pip-version-check "${BUILD_PIP_PINS[@]}"
@@ -151,12 +154,34 @@ build_bundle_with_system_python() {
         echo "build venv 的基底直譯器位於 $base，應為 /usr/bin：不回退使用其他 python" >&2
         exit 3
     fi
-    BUNDLE="$(env "PATH=$venv/bin:$PATH" "$REPO_ROOT/scripts/rust/mkbundle.sh" --release-bundle --stage 2 --profile release \
+    BUNDLE="$(env "PATH=$venv/bin:$PATH" "$REPO_ROOT/scripts/rust/mkbundle.sh" --release-bundle --stage "$stage" --profile release \
         --version-override "$NEW_VERSION" --out "$WORK/bundle-$NEW_VERSION" --print-dir | tail -1)"
 }
 
-# 自建或 --bundle 提供的 bundle 一律檢查 runtime 綁定使用者主機的 /usr/bin/python3.12（OD-50；release workflow smoke 同一判準）。
+# bundle 是否不含 Python daemon（判準見 upgrade_checks.py）；其他情況一律當成含 runtime 的 bundle 檢查。
+bundle_is_retired() {
+    PYTHONDONTWRITEBYTECODE=1 python3 - "$SCRIPT_DIR" "$BUNDLE/versions/$NEW_VERSION/release-manifest.json" <<'PY'
+import json
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import upgrade_checks
+
+sys.exit(0 if upgrade_checks.bundle_is_retired(json.load(open(sys.argv[2], encoding="utf-8"))) else 1)
+PY
+}
+
+# 含 runtime 的 bundle（自建或 --bundle）一律檢查綁定使用者主機的 /usr/bin/python3.12（OD-50；release workflow smoke 同一判準）；
+# 不含 Python daemon 的 bundle 改查沒有 py/。
 check_bundle_runtime() {
+    if bundle_is_retired; then
+        if [[ -e "$BUNDLE/versions/$NEW_VERSION/py" ]]; then
+            echo "bundle 標記不含 Python daemon，卻有 versions/$NEW_VERSION/py" >&2
+            exit 3
+        fi
+        echo "[run-upgrade] bundle 不含 Python runtime（stage 3）"
+        return
+    fi
     local cfg="$BUNDLE/versions/$NEW_VERSION/py/pyvenv.cfg" line
     if [[ ! -f "$cfg" ]]; then
         echo "bundle 缺 versions/$NEW_VERSION/py/pyvenv.cfg：無法確認 runtime 綁定 /usr/bin/python3.12（OD-50）" >&2
@@ -181,13 +206,19 @@ check_bundle_runtime() {
 }
 
 if ((DRY_RUN)); then
+    stage="$(bundle_stage)"
     echo "+ git archive $OLD_TAG | tar -x -C $WORK/src-$OLD_VERSION"
     print_command python3 -m pip wheel --no-deps --no-build-isolation -w "$WORK/wheels" "$WORK/src-$OLD_VERSION"
     print_command "$SYSTEM_PYTHON" -m venv "$WORK/build-venv"
     print_command "$WORK/build-venv/bin/python3" -m pip install --quiet --disable-pip-version-check "${BUILD_PIP_PINS[@]}"
-    print_command env "PATH=$WORK/build-venv/bin:$PATH" "$REPO_ROOT/scripts/rust/mkbundle.sh" --release-bundle --stage 2 --profile release \
+    print_command env "PATH=$WORK/build-venv/bin:$PATH" "$REPO_ROOT/scripts/rust/mkbundle.sh" --release-bundle --stage "$stage" --profile release \
         --version-override "$NEW_VERSION" --out "$WORK/bundle-$NEW_VERSION"
-    echo "+ require ${BUNDLE:-$WORK/bundle-$NEW_VERSION}/versions/$NEW_VERSION/py/pyvenv.cfg: home = /usr/bin, include-system-site-packages = false"
+    # 指定 --bundle 時依那一包的 manifest 判定（與 check_bundle_runtime 相同），自建才看來源的退役設定。
+    if [[ -n "$BUNDLE" ]] && bundle_is_retired 2>/dev/null || [[ -z "$BUNDLE" && "$stage" == 3 ]]; then
+        echo "+ require no ${BUNDLE:-$WORK/bundle-$NEW_VERSION}/versions/$NEW_VERSION/py"
+    else
+        echo "+ require ${BUNDLE:-$WORK/bundle-$NEW_VERSION}/versions/$NEW_VERSION/py/pyvenv.cfg: home = /usr/bin, include-system-site-packages = false"
+    fi
     print_command python3 -m pip download --only-binary=:all: "${OLD_WHEEL_TARGET[@]}" --dest "$WORK/wheels" 'PyYAML>=6'
     if [[ "$SCENARIO" == install-sh ]]; then
         print_command python3 "$REPO_ROOT/scripts/rust/release_assets.py" package-linux-bundle \

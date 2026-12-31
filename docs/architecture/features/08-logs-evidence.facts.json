@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+    "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -21,7 +21,7 @@
       "activity：session.activity 的分類依據"
     ],
     "excludes": [
-      "背景命令的 BackgroundCapture 與 command.result_tail（屬於 01-command-exec）",
+      "背景命令的 BackgroundCapture、command.result_tail，以及輸出過大時暫存的落地檔（屬於 01-command-exec）",
       "事件引擎的 events.ndjson（屬於 07-event-engine）",
       "WAL 紀錄的逐欄序列化格式與 CRC 計算細節",
       "daemon 停止序中的 WAL shutdown（屬於 09-daemon-mgmt）；`wal.current_seq` 只回目前序號，未另畫步驟",
@@ -39,22 +39,22 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 181,
-          "end_line": 182,
+          "line": 186,
+          "end_line": 187,
           "excerpt_sha256": "4d391ea2d81b40a968122fd7b2120a8963b8ad6b9eaa4edb563d791b8dfedf06",
           "claim": "log tail-raw／tail-text 對應 log.tail_raw／log.tail_text。"
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 212,
-          "end_line": 221,
+          "line": 217,
+          "end_line": 226,
           "excerpt_sha256": "8ed74e3cf217c48146b801f44bc9ed793916b3168ba584f4c07fa596f11fadc7",
           "claim": "wal export／reset／current-seq 對應 wal.range／wal.reset／wal.current_seq。"
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 122,
-          "end_line": 124,
+          "line": 127,
+          "end_line": 129,
           "excerpt_sha256": "351121c5692fa8fbc808503a2d07c1309c3bb24ea05d10f710ddf49e8b1f7f00",
           "claim": "session log-start／log-stop／log-status 對應 session.log_*。"
         }
@@ -66,27 +66,27 @@
       "label": "RPC／Service",
       "type": "backend",
       "overview_component": "service",
-      "responsibility": "`log.tail_*`、`wal.range`、`wal.reset`、`wal.current_seq` 直接呼叫 WalWriter；`session.log_*` 與 `session.activity` 轉成 SessionRequest 送給該 session 的 actor。回應一律附上 WAL 路徑與檔案是否存在。",
+      "responsibility": "`log.tail_*`、`wal.range`、`wal.reset`、`wal.current_seq` 直接呼叫 WalWriter，不經 actor；`session.log_*` 與 `session.activity` 轉成 SessionRequest 送給該 session 的 actor。回應一律附上 WAL 路徑與檔案是否存在。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1284,
-          "end_line": 1330,
-          "excerpt_sha256": "cef32ee23cc1907c3004fb5be8357111def748089d029e585e0930882e5a7b9f",
-          "claim": "log.tail_raw／log.tail_text：解析 from_seq 與 limit、查 WAL 健康、呼叫 tail_raw_with_meta、組回應。"
+          "line": 1311,
+          "end_line": 1380,
+          "excerpt_sha256": "fccc566f824d821909739fc9d789331ff399ed11570163fdc0e1b163d2904398",
+          "claim": "log.tail_raw／log.tail_text：解析 from_seq 與 limit、查 WAL 健康、讀取並組回應。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1331,
-          "end_line": 1370,
-          "excerpt_sha256": "90259427691116837cc1f8406c4c231017465ab74229af950f0cdae9325a396a",
+          "line": 1381,
+          "end_line": 1423,
+          "excerpt_sha256": "530435b5315663883d3c2a64ff91568353e94e1de576710b55f1a9ceb50294d5",
           "claim": "wal.range／wal.reset／wal.current_seq 的處理。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1372,
-          "end_line": 1383,
+          "line": 1425,
+          "end_line": 1436,
           "excerpt_sha256": "a4746b4aeb488d404e1854ffb131779ab37b0d2238d8e974b83005823748bae9",
           "claim": "session.log_start／log_stop／log_status 轉成 SessionRequest 後 route 到 session。"
         }
@@ -103,22 +103,22 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3375,
-          "end_line": 3377,
+          "line": 4951,
+          "end_line": 4953,
           "excerpt_sha256": "309ae93da8d745c0e17d91be3d3028995ee2543519fba7c3b069ade08869f83f",
           "claim": "SessionRequest::LogStart／LogStop／LogStatus 的處理入口。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7737,
-          "end_line": 7783,
-          "excerpt_sha256": "43c7196089d09ace1e7b6833c7876e1d86e1f401b7ddb3783bc85b292dddf3da",
+          "line": 11005,
+          "end_line": 11058,
+          "excerpt_sha256": "dbd5487e96daaa37560e8b41d9027f3c05e99626f61bcb003426d90263624e7e",
           "claim": "log_start：已有 active capture 直接回覆；否則建目錄、開檔、install CaptureObserver、set_capture。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 9005,
-          "end_line": 9019,
+          "line": 12988,
+          "end_line": 13002,
           "excerpt_sha256": "7a7a99123b21f349be974f09f67e569961a37e3661818599bfc7fa9f74d970fe",
           "claim": "activity_classification：offline／newly-attached／active／idle-healthy／quiet-suspicious。"
         }
@@ -130,29 +130,29 @@
       "label": "UART bridge",
       "type": "backend",
       "overview_component": "bridge",
-      "responsibility": "IoWorker 的 reader 與 TxWriter 兩條執行緒是 WAL 的主要寫入者：reader 每讀到一段 RX 就 append 一筆；TxWriter 在位元組確認送出後 append TX。reader 同時把 RX 交給 session 的 RX 視窗，掛著 capture 時順手寫進 session log 檔。",
+      "responsibility": "IoWorker 的 reader 與 TxWriter 兩條執行緒是 WAL 的主要寫入者：reader 把收到的 RX 寫成紀錄；TxWriter 在位元組確認送出後 append TX。reader 同時把 RX 交給 session 的 RX 視窗，掛著 capture 時順手寫進 session log 檔。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 491,
-          "end_line": 502,
-          "excerpt_sha256": "922a819c27ececf351386ff6ee34a75740cdc2ad15a808577fc4e97ddd8a3b43",
-          "claim": "reader：讀到資料即以 dir=RX、source=device append 到 WAL。"
+          "line": 8776,
+          "end_line": 8784,
+          "excerpt_sha256": "c376b43d00cad8a0f7331eab876bb80da2dae2f18ef1325e8c9bcc0c6688d5e2",
+          "claim": "reader：把這段 RX append 到 WAL，再進入發布。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1113,
-          "end_line": 1134,
-          "excerpt_sha256": "ef4ccb19a404bc6dce0ee39b42456207be5541825a8df23d87ddc9cfbd049c46",
+          "line": 2048,
+          "end_line": 2084,
+          "excerpt_sha256": "87989c3eaade67f491163e969a788d54f6b3cd6270a04374e793958fdbaae2c3",
           "claim": "TxWriter：只把已確認送出的 bytes 寫成 TX 紀錄；檔案傳輸的 Append 先進聚合緩衝。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 170,
-          "end_line": 195,
-          "excerpt_sha256": "5778ed8ca9f7a950a7c3f20e6eb88ab7065093b285bbd741259884827f7fa2ac",
-          "claim": "RxShared::append：更新 RX 視窗後，若掛著 capture 就呼叫 capture.write_rx。"
+          "line": 4690,
+          "end_line": 4699,
+          "excerpt_sha256": "0ffaf639eb18d813b9e696ed8a428b0495aaf740ff48b3940eb04852ca186ebb",
+          "claim": "RX 視窗更新後，若掛著 capture 就呼叫 capture.write_rx。"
         }
       ],
       "sublabel": "reader＋TxWriter"
@@ -162,22 +162,29 @@
       "label": "TX Fence",
       "type": "security",
       "overview_component": "fence",
-      "responsibility": "每個 session 一個的 TX 閘門，也是 WAL 健康狀態的接收端：WAL 不健康時，拒絕自動登入探測、ready 再確認、救援鍵與 self-test 探測這幾類 TX（原因 wal_unhealthy）。",
+      "responsibility": "每個 session 一個的 TX 閘門，也是 WAL 健康狀態的接收端：WAL 不健康時，拒絕自動登入探測、ready 再確認、救援鍵與 self-test 探測這幾類 TX（原因 wal_unhealthy）。一般命令、檔案傳輸與人工輸入不因 WAL 不健康而被擋。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 582,
-          "end_line": 586,
+          "line": 991,
+          "end_line": 995,
           "excerpt_sha256": "7159d2a062c314c959d14650d7086d36611ff281811d07c7de373f400b1b3084",
           "claim": "Fence 實作 WalHealthSink：set_wal_unhealthy 寫入閘門狀態。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 514,
-          "end_line": 531,
-          "excerpt_sha256": "2d3c1ce9459887a770aa44a10635c45d86b8097e7ddf8178ce1c72d1bec9f2ea",
+          "line": 905,
+          "end_line": 929,
+          "excerpt_sha256": "8d39953673859a69a08bcff36ea290ee2844dee7f3ef203e2900167e8e1d5847",
           "claim": "LoginProbe／ReadyReconfirm／SystemRecoverKey／SelfTestProbe 在 wal_unhealthy 時被拒。"
+        },
+        {
+          "path": "crates/sw-core/src/tx_writer.rs",
+          "line": 1049,
+          "end_line": 1053,
+          "excerpt_sha256": "f72f8bcc0512912e27e432f0df3c81657ad0ca44f13290f04c4b063430a6b9af",
+          "claim": "只有這四類 TX 受 WAL 健康狀態保護。"
         }
       ],
       "sublabel": "WalHealthSink"
@@ -192,24 +199,24 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 329,
-          "end_line": 343,
-          "excerpt_sha256": "a7d4a0fd6e9ca9c83192dd9a2301d1e8f04235915cec19e40ad71a36c83941ba",
+          "line": 389,
+          "end_line": 412,
+          "excerpt_sha256": "06c87fc2b25764117a1248c7129a1fb195fd7a8e0c38a0c9cd2f9b7cb198aa4a",
           "claim": "WalWriter：權威 WAL 與 best-effort mirror，各有常駐檔案 handle。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 466,
-          "end_line": 467,
+          "line": 599,
+          "end_line": 600,
           "excerpt_sha256": "0ff06dfe42360f416638b372124dc6515b8e892e93cefa4622c7c9969ab6bb18",
           "claim": "append：失敗時仍消耗序號，但不保留待寫資料。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 1530,
-          "end_line": 1576,
-          "excerpt_sha256": "c5cca34747d781c5ed2939d1a0495af1d1498fe68b148d957bf03d85cd19aca6",
-          "claim": "refresh_health_locked：算出 healthy 並經 notify_health 通知 sink。"
+          "line": 1840,
+          "end_line": 1904,
+          "excerpt_sha256": "ec0b612a6c4c1af9c0f7171c0dfd38b49815d869ad459d614681c5724f02eacf",
+          "claim": "refresh_health_locked：算出 healthy，內容有變才更新快照並經 notify_health 通知 sink。"
         }
       ],
       "sublabel": "append／rotate"
@@ -219,29 +226,43 @@
       "label": "WAL 檔案",
       "type": "database",
       "overview_component": null,
-      "responsibility": "WAL 目錄下的兩個現行檔與其歸檔：`raw.wal.ndjson`（每筆一行 JSON，含 seq、時間、COM、方向、來源、cmd_id、長度、CRC32、base64 payload、loss_flag）與 `raw.mirror.log`（payload 的可讀文字）。輪替或 reset 時改名為帶 UTC 時戳的歸檔。",
+      "responsibility": "WAL 目錄下的兩個現行檔與其歸檔：`raw.wal.ndjson`（每筆一行 JSON，含 seq、時間、COM、方向、來源、cmd_id、長度、CRC32、base64 payload、loss_flag）與 `raw.mirror.log`（payload 的可讀文字）。輪替或 reset 時改名為帶 UTC 時戳的歸檔。兩檔都只有擁有者可讀寫，其他帳號要看紀錄需經 daemon 的 `wal export`。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 350,
-          "end_line": 351,
+          "line": 428,
+          "end_line": 429,
           "excerpt_sha256": "fc73dbc606ca9b889b0bb602add407b19d37549435d11c172462311f58a8b4e5",
           "claim": "現行檔名：raw.wal.ndjson 與 raw.mirror.log。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 553,
-          "end_line": 567,
+          "line": 722,
+          "end_line": 736,
           "excerpt_sha256": "88c4775b128e69cd8e8e81c3fd9d95770cdf08e5dc118b63c5c41f9e8a61f120",
           "claim": "一筆 WAL 紀錄的欄位。"
         },
         {
           "path": "crates/sw-proto/src/constants.rs",
-          "line": 100,
-          "end_line": 101,
+          "line": 110,
+          "end_line": 111,
           "excerpt_sha256": "8fd741a13049a60d2adf4dc6fdf9bbebbca4e37d3ad16ffe61ba08629baefcf9",
           "claim": "輪替門檻 64 MiB（條件 size >= R）。"
+        },
+        {
+          "path": "crates/sw-pal/src/traits.rs",
+          "line": 1057,
+          "end_line": 1060,
+          "excerpt_sha256": "36fede0e3b78b907fedfc048cf9275b1410101e084656eb245b70d8a87a27b81",
+          "claim": "新建檔即為 POSIX 0600／Windows 受保護的 DACL；既有檔開啟時收緊。"
+        },
+        {
+          "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
+          "line": 217,
+          "end_line": 224,
+          "excerpt_sha256": "979828d1b8ad9c1f4b579d4bf06c309325d0b45936f79444ac34afde358ae7c4",
+          "claim": "wal export 由 wal.range RPC 讀取。"
         }
       ],
       "sublabel": "ndjson＋mirror"
@@ -256,23 +277,23 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7741,
-          "end_line": 7756,
-          "excerpt_sha256": "20b01827689e998432470993c8a04341b88ad17949fd950de3e77bcf1852b86d",
+          "line": 11013,
+          "end_line": 11025,
+          "excerpt_sha256": "b8a28bfe38d61df33f5ae422f54d2219e8b5159de9f5a92c8e954b54c3636fa7",
           "claim": "log 目錄與檔名的決定。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7701,
-          "end_line": 7710,
-          "excerpt_sha256": "d400b1c0e96c9feb4fbf7cd3af3c17d91e94c3ba45c7402f0892efd1787d61d2",
+          "line": 10958,
+          "end_line": 10989,
+          "excerpt_sha256": "ebda0af8ac2fe38d07079ca5da0477151b06b6fe46dd8a9c589b059ec4eb7f43",
           "claim": "resolve_log_dir 的來源順序。"
         },
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 350,
-          "end_line": 375,
-          "excerpt_sha256": "986d3c1cb877205a84d7f8113c2ce2a9d50846dda697280abdd3e47eb5402ed9",
+          "line": 529,
+          "end_line": 555,
+          "excerpt_sha256": "a3390004c9bab33efb43172a767bb1f4dd53a48ac34efc163b4b9f1bb24191a0",
           "claim": "write_rx：前景命令期間不寫；clean_text 後非空才 append＋flush，並累計位元組與行數。"
         }
       ],
@@ -290,13 +311,41 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 491,
-          "end_line": 502,
-          "excerpt_sha256": "922a819c27ececf351386ff6ee34a75740cdc2ad15a808577fc4e97ddd8a3b43",
-          "claim": "reader 每次讀到資料就 append 一筆 RX。"
+          "line": 8776,
+          "end_line": 8784,
+          "excerpt_sha256": "c376b43d00cad8a0f7331eab876bb80da2dae2f18ef1325e8c9bcc0c6688d5e2",
+          "claim": "一般路徑：每段 RX 各寫一筆。"
+        },
+        {
+          "path": "crates/sw-core/src/rx_hold.rs",
+          "line": 1,
+          "end_line": 11,
+          "excerpt_sha256": "0e08db6a2472e4470b3d8bb783ab1169f5bc5f7d5b4f8685dd0aef052d2ccc5c",
+          "claim": "低速接收合併：最多 16 ms 才一次寫入 WAL 並發布。"
+        },
+        {
+          "path": "crates/sw-pal/src/traits.rs",
+          "line": 1002,
+          "end_line": 1006,
+          "excerpt_sha256": "c5c9ce5b9e03f1c76bedc9cde1ba58743a1f04be8fc202f6a105c863ad0fd1ef",
+          "claim": "平台能便宜地短暫等待才合併；Windows 維持逐段。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 11294,
+          "end_line": 11342,
+          "excerpt_sha256": "48fe777b560f9e50b859a55d5c2be6fe24f2202b66b3fe2697a755cdafad70d2",
+          "claim": "READY 且沒有任何工作或人在等 RX 時才允許合併。"
+        },
+        {
+          "path": "crates/sw-core/src/wal/staged.rs",
+          "line": 3,
+          "end_line": 5,
+          "excerpt_sha256": "90e3b5904c9d808e07ca077c26bde29c7c11048ff2d878d105d6c3ccd44d85dd",
+          "claim": "尚未寫出的 RX 已排好先後，別的寫入者會先替它寫出。"
         }
       ],
-      "note": "RX 以 reader 每次 read 取得的一段為一筆，不依行切分。寫入失敗（loss_flag）時 reader 把這段記成 evidence gap。"
+      "note": "Linux｜Windows：低速且沒有人在等輸出時，16 ms 內的連續小段合併成一筆｜每次讀到的一段為一筆。有 console、命令執行、log 擷取或已啟用的事件規則時一律逐段寫入。內容與先後不變，都不依行切分。寫入失敗（loss_flag）時記成 evidence gap。"
     },
     {
       "id": "tx-append",
@@ -308,20 +357,27 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1113,
-          "end_line": 1134,
-          "excerpt_sha256": "ef4ccb19a404bc6dce0ee39b42456207be5541825a8df23d87ddc9cfbd049c46",
+          "line": 2048,
+          "end_line": 2084,
+          "excerpt_sha256": "87989c3eaade67f491163e969a788d54f6b3cd6270a04374e793958fdbaae2c3",
           "claim": "一般 TX：確認送出的部分立即寫一筆 TX（permit.log 為真時）。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 930,
-          "end_line": 945,
+          "line": 1700,
+          "end_line": 1715,
           "excerpt_sha256": "341f4062e6b04d640cfd6d5bbc79d88aefa0cdda99eb34419d6773ef2eefe7b1",
           "claim": "聚合 TX：檔案傳輸各段先進緩衝，收尾時整段寫成一筆 TX。"
+        },
+        {
+          "path": "crates/sw-core/src/tx_writer.rs",
+          "line": 2032,
+          "end_line": 2047,
+          "excerpt_sha256": "a7b2df98b4d161db754b1d2b158dba2554e5b65fd2ae851c95c1b381909069e8",
+          "claim": "密碼只寫 META secret_tx 與長度。"
         }
       ],
-      "note": "只記錄已確認寫到 UART 的 bytes；被 Fence 拒絕的 TX 沒有送出，也就沒有 TX 紀錄。"
+      "note": "只記錄已確認寫到 UART 的 bytes；被 Fence 拒絕的 TX 沒有送出，也就沒有 TX 紀錄。已辨識為密碼的部分不寫內容，只另寫一筆記長度的 META（secret_tx）。"
     },
     {
       "id": "wal-line",
@@ -333,12 +389,20 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 552,
-          "end_line": 586,
-          "excerpt_sha256": "eda5a37d75ff7a4996bfbe4ccc9d3982d404a2e2ba744874af306d3318e7a0b7",
+          "line": 721,
+          "end_line": 756,
+          "excerpt_sha256": "9f3d890a0e4dfd24b1cd5b637247a9377bf335edbd8737b6c15fe07af424c85e",
           "claim": "配序號、組 WalRecord、寫入 WAL 現行檔；失敗時記 write_failed 並告警。"
+        },
+        {
+          "path": "crates/sw-core/src/wal.rs",
+          "line": 1626,
+          "end_line": 1641,
+          "excerpt_sha256": "fff060074b59b8e860566e41ec343e6c1ccbfa4e49c618a75cf11fa6c1d3f431",
+          "claim": "以私有權限開檔；收緊失敗不阻擋記錄。"
         }
-      ]
+      ],
+      "note": "檔案建立當下就只有擁有者可讀寫；收緊既有檔失敗時仍照常寫入，只告警一次。"
     },
     {
       "id": "mirror-line",
@@ -350,15 +414,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 588,
-          "end_line": 603,
-          "excerpt_sha256": "f8c77e1f755311b3550d65781854ee033329cda31977d05736ee3c4bfbd83696",
+          "line": 758,
+          "end_line": 773,
+          "excerpt_sha256": "5c74d65a1f0ed9ec2f48517a9897806e16fca214e7f06ba8f0f04ff5b2ae41e4",
           "claim": "payload 非空時把 to_printable 的結果寫入 mirror；失敗只計數與告警。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 329,
-          "end_line": 329,
+          "line": 389,
+          "end_line": 389,
           "excerpt_sha256": "216097ae35c3eb3a32dfe5f371c95a2070862cec43098710118be5ea62001274",
           "claim": "mirror 是 best-effort。"
         }
@@ -375,16 +439,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 605,
-          "end_line": 614,
-          "excerpt_sha256": "a3819d1e109accd2e5ca9751cd44c9594d89a3fbd739a042b51b799d634cc59f",
+          "line": 782,
+          "end_line": 787,
+          "excerpt_sha256": "4828c65da367f97775a8cb16dbbb1111c58b406bff552c5426a5aaa43fcb3aae",
           "claim": "回傳 seq、ok（WAL 與 mirror 都成功）、loss_flag（原值或 WAL 寫入失敗）。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 503,
-          "end_line": 518,
-          "excerpt_sha256": "5a5f9576b88fffa445690e60922ef5450216e201a0e380f3ebccc15f3b5e599c",
+          "line": 8893,
+          "end_line": 8910,
+          "excerpt_sha256": "102f17876c1f6f1323eadcbb90319d0029db3c6bb50619cc241cd34c1eb2a66f",
           "claim": "reader 對 loss_flag 的處理：記一筆 RX evidence gap。"
         }
       ]
@@ -399,30 +463,30 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 516,
-          "end_line": 529,
-          "excerpt_sha256": "082e796957f7c2862cbdb8c26650cbd657e02da2b93c3f2e07114dc9cd7dff0c",
+          "line": 678,
+          "end_line": 698,
+          "excerpt_sha256": "c0fae7524cc0a879399649dc8d4b5a4208b7cc7e6b54d27ec6585d728759d2dd",
           "claim": "append 前先量兩檔大小，任一達門檻即進輪替流程。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 1190,
-          "end_line": 1261,
-          "excerpt_sha256": "c9b92521a80f174c10505d2baaee68ed0d55adce5bef81dfeb32fee938f4558f",
+          "line": 1447,
+          "end_line": 1514,
+          "excerpt_sha256": "d44c8598bcd1642d39c49cad0d757b7e5a3b8e1647b5468423dec69af6022f60",
           "claim": "rotate_if_needed_locked：關檔（sync）→ no-replace 改名 → sync 目錄；失敗則續用既有檔並排程重試。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 1311,
-          "end_line": 1330,
-          "excerpt_sha256": "4cfe538b193afb610cc8c66891fe30a5690100ed7ca12496a49c5f211910db19",
+          "line": 1564,
+          "end_line": 1585,
+          "excerpt_sha256": "102e4056b976d03493c63f461226a7f671871dfa1277d4593ab426388920796e",
           "claim": "tick：非阻塞地服務到期的延後輪替，完成後補寫連續性 META。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 2398,
-          "end_line": 2402,
-          "excerpt_sha256": "db74f7a3c0950d589e049e18ee94a38f8cf550f28f6985370616f43b4329520d",
+          "line": 3338,
+          "end_line": 3343,
+          "excerpt_sha256": "3d62a699ed32776e5331df08d0beeb1996d737cf8d4ca0cef5a5bdcfba6c6e8b",
           "claim": "SessionManager 在 watcher 的每個 Tick 呼叫 wal.tick()。"
         }
       ],
@@ -439,23 +503,23 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 914,
-          "end_line": 931,
+          "line": 1162,
+          "end_line": 1179,
           "excerpt_sha256": "fc874db7253b1bf228278e26202003f382501d9ec37b32acdaec8c273de84c65",
           "claim": "check_identity_locked：目錄不見記 dir_missing、檔案不見記 external_unlink。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 1036,
-          "end_line": 1060,
-          "excerpt_sha256": "c9ac7b8140762c302ba6920c2c5fbbefcd4cede601a0126fc591a94194cfac30",
+          "line": 1284,
+          "end_line": 1310,
+          "excerpt_sha256": "870891ab54b453d47446c48dd0dc9f2a6c070aeb4a5ca3665ee213427ad75637",
           "claim": "begin_recreate_locked：關閉舊 handle、記下原因與先前身分。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 1116,
-          "end_line": 1128,
-          "excerpt_sha256": "27d5f67457f6968b00247f70d7f565b0d3a0139c3baedda7a544cc34b7b5c772",
+          "line": 1366,
+          "end_line": 1380,
+          "excerpt_sha256": "734731d8dafc44d73c03585d6442d7a5a3225f47e15a0a9bd9dfdabb5e6dbd6b",
           "claim": "重建成功後寫一筆 META 紀錄（原因、先前身分、舊檔的 seq 範圍）。"
         }
       ],
@@ -472,28 +536,49 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 1572,
-          "end_line": 1576,
+          "line": 1906,
+          "end_line": 1910,
           "excerpt_sha256": "773087d2f60298fb15ae655b0163cdcf188041a897655dfd8b48879ece0ca5d6",
           "claim": "notify_health：把健康狀態送給 health sink。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 95,
-          "end_line": 115,
+          "line": 132,
+          "end_line": 152,
           "excerpt_sha256": "4e9f4bc5f8a579fccb443f06a5cb236d09a98143795760333aa02e96961341ac",
           "claim": "WalHealthFanout：轉發給所有已註冊的 session sink。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 582,
-          "end_line": 586,
+          "line": 991,
+          "end_line": 995,
           "excerpt_sha256": "7159d2a062c314c959d14650d7086d36611ff281811d07c7de373f400b1b3084",
           "claim": "各 session 的 Fence 是接收端。"
+        },
+        {
+          "path": "crates/sw-core/src/wal.rs",
+          "line": 669,
+          "end_line": 689,
+          "excerpt_sha256": "4abe796c80b8a1ad0406c0bd15a9bd78d6ad9f71296b7fa7aa2cc4aeb3c4a9ac",
+          "claim": "只有健康的板端 RX 走快查；到期或有異常即做完整檢查。"
+        },
+        {
+          "path": "crates/sw-core/src/wal.rs",
+          "line": 775,
+          "end_line": 781,
+          "excerpt_sha256": "b8ec8f1bb1c1b961a448db1e39df62a8fb18a27221449385d4ca68a740e8d455",
+          "claim": "完整檢查或寫入失敗時才重算健康狀態。"
+        },
+        {
+          "path": "crates/sw-core/src/wal.rs",
+          "line": 790,
+          "end_line": 795,
+          "excerpt_sha256": "857d60ff9787588d229b6a1cb676e4c5f70559131d21eeb9eb2e2df7a211ada9",
+          "claim": "受保護的 TX 送出前同步刷新健康狀態。"
         }
       ],
       "condition": "WAL 寫入失敗、重建失敗或目錄不可寫",
-      "note": "每次 append 後都會重算健康狀態並通知；恢復正常時同一條路徑把 wal_unhealthy 設回 false。"
+      "note": "健康內容有變才通知；恢復正常時同一條路徑把 wal_unhealthy 設回 false。一般 append 每次都檢查；板端 RX 平時只做快速檢查，最多每 50 ms 做一次完整檢查，寫入失敗則立即重算。需要 WAL 健康的 TX 送出前會再同步檢查一次。"
     },
     {
       "id": "tail-rpc",
@@ -505,15 +590,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 181,
-          "end_line": 182,
+          "line": 186,
+          "end_line": 187,
           "excerpt_sha256": "4d391ea2d81b40a968122fd7b2120a8963b8ad6b9eaa4edb563d791b8dfedf06",
           "claim": "log tail-raw／tail-text。"
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 212,
-          "end_line": 219,
+          "line": 217,
+          "end_line": 224,
           "excerpt_sha256": "979828d1b8ad9c1f4b579d4bf06c309325d0b45936f79444ac34afde358ae7c4",
           "claim": "wal export 對應 wal.range（from_seq、to_seq、limit）。"
         }
@@ -523,25 +608,26 @@
       "id": "tail-call",
       "from": "service",
       "to": "wal",
-      "label": "tail_raw_with_meta（from_seq、COM、limit）",
+      "label": "讀範圍或最後幾筆（COM、limit）",
       "phase": "讀取與重置",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1299,
-          "end_line": 1306,
-          "excerpt_sha256": "914f02a4dc49923495c2f62bff20ed87fa8f5316c7f63600f6c9a884e71a6da3",
-          "claim": "先取 WAL 健康快照，WAL 檔不存在時直接回覆，否則呼叫 tail_raw_with_meta。"
+          "line": 1326,
+          "end_line": 1346,
+          "excerpt_sha256": "c38fe75506a4f5c58e5e19651c724034eba3de981d888057edb9efe54cac55d2",
+          "claim": "WAL 檔不存在時直接回覆；帶 from_seq 走 tail_range_report，否則走 tail_raw_with_meta。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 736,
-          "end_line": 773,
-          "excerpt_sha256": "682ccf188959ca0a0d7d778b92fefab9e72e130e6cd3e7b5c26488460a11b96c",
-          "claim": "tail_raw_with_meta：未帶 from_seq 取最後 limit 筆；帶 from_seq 取其後最多 limit 筆。"
+          "line": 928,
+          "end_line": 957,
+          "excerpt_sha256": "b4c7fb5ea41436859970e836d7c80193b5ee66613d81fc8391e90a453f114630",
+          "claim": "兩種讀法：由檔尾往前取最後 limit 筆，或以稀疏索引定位 from_seq 之後的 limit 筆。"
         }
-      ]
+      ],
+      "note": "帶 from_seq 是範圍模式（tail_range_report），否則取最後 limit 筆（tail_raw_with_meta）。以位移索引或由檔尾往前讀，不必整檔掃描；索引對不上時才退回整檔掃描。"
     },
     {
       "id": "tail-read",
@@ -553,20 +639,20 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 742,
-          "end_line": 744,
-          "excerpt_sha256": "e8083ba5d23da3629e01246d71de91215fa4fc8a054a0d8a3c85e602265e6dbc",
-          "claim": "只讀現行檔；檔案不存在回空結果。"
+          "line": 965,
+          "end_line": 976,
+          "excerpt_sha256": "1fa0d03bb30180acf81ded9918127e800e782f10a3b0f6bb3af72f94e66ea932",
+          "claim": "只讀現行檔，且只讀到查詢開始時的長度；檔案不存在回空結果。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1351,
-          "end_line": 1359,
-          "excerpt_sha256": "b7538b8270844ea7330a8f73f115264be303b235544d0918e235995012df8f90",
+          "line": 1402,
+          "end_line": 1412,
+          "excerpt_sha256": "8f77aaa4043c1cdfd67442bab9107fa43cfc41120f6c31593fa4806513b81248",
           "claim": "wal.range 以 available_from_seq 判定要求的範圍是否已被輪替出去（rotated_out）。"
         }
       ],
-      "note": "歸檔不會被讀取；要求的 seq 早於現行檔第一筆時，wal.range 以 rotated_out 告知。"
+      "note": "歸檔不會被讀取；要求的 seq 早於現行檔第一筆時，範圍模式以 rotated_out 告知（log.tail_* 與 wal.range 相同）。"
     },
     {
       "id": "tail-reply",
@@ -578,10 +664,10 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1311,
-          "end_line": 1329,
-          "excerpt_sha256": "0a7ca87df1058b370e3e416890a68c623695fce9c0e7f89baa2221e68077ff46",
-          "claim": "tail_raw 回 records，tail_text 回 lines；另附 from_seq、last_seq、current_seq、truncated、wal_path。"
+          "line": 1351,
+          "end_line": 1379,
+          "excerpt_sha256": "dbb4ae06f9cc278990c376d8bc76e7af37b714bf1928a83cf7cbe4e84b4860bd",
+          "claim": "tail_raw 回 records，tail_text 回 lines；範圍模式另附 available_from_seq 與 rotated_out。"
         }
       ]
     },
@@ -595,15 +681,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 220,
-          "end_line": 220,
+          "line": 225,
+          "end_line": 225,
           "excerpt_sha256": "0941afca0a985674512cd0c4873ada02cccb216d8ab385234642d39ac256d6d1",
           "claim": "wal reset 對應 wal.reset。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 84,
-          "end_line": 84,
+          "line": 85,
+          "end_line": 85,
           "excerpt_sha256": "ec7a318c486b817d501b6eca6c81fa88d0b163dc7cfc24aa8288c9a67244aaeb",
           "claim": "wal.reset 在 ADMISSION_METHODS 內，分派前先取 admission ticket。"
         }
@@ -620,8 +706,8 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1362,
-          "end_line": 1369,
+          "line": 1415,
+          "end_line": 1422,
           "excerpt_sha256": "2f7fa6856feb1a73bd915361a59ddcdaa94133c24c1f18721357d0e8dfa3a07f",
           "claim": "wal.reset：呼叫 WalWriter::reset，回 previous_seq 與 rotated_suffix。"
         }
@@ -637,25 +723,33 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 646,
-          "end_line": 734,
-          "excerpt_sha256": "d897c5e1712f199d9df9601a8970e508ca86da03609c40007865cc2829ecf318",
+          "line": 835,
+          "end_line": 926,
+          "excerpt_sha256": "af818c229275b073267e512811fb6a5f4162fa47b0b37c639ad32b2b66de5803",
           "claim": "reset：sync 並關閉兩個 handle → 非空的現行檔各自改名歸檔 → sync 目錄 → seq 歸零。"
+        },
+        {
+          "path": "crates/sw-core/src/wal.rs",
+          "line": 844,
+          "end_line": 845,
+          "excerpt_sha256": "f5aa594334fe449e9a763aefab35727cb4cc6dacc405338b6fddd16188156547",
+          "claim": "重設前到達的 RX 屬於歸檔檔。"
         }
-      ]
+      ],
+      "note": "先寫出尚未落檔的 RX，再歸檔。"
     },
     {
       "id": "log-rpc",
       "from": "cli",
       "to": "service",
-      "label": "session.log_start／log_stop／log_status",
+      "label": "log_start／log_stop／log_status",
       "phase": "Session log",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 122,
-          "end_line": 124,
+          "line": 127,
+          "end_line": 129,
           "excerpt_sha256": "351121c5692fa8fbc808503a2d07c1309c3bb24ea05d10f710ddf49e8b1f7f00",
           "claim": "三個子指令與其 RPC。"
         }
@@ -671,15 +765,15 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1372,
-          "end_line": 1383,
+          "line": 1425,
+          "end_line": 1436,
           "excerpt_sha256": "a4746b4aeb488d404e1854ffb131779ab37b0d2238d8e974b83005823748bae9",
           "claim": "依 method 選 SessionRequest 後 route 到 selector 指定的 session。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3375,
-          "end_line": 3377,
+          "line": 4951,
+          "end_line": 4953,
           "excerpt_sha256": "309ae93da8d745c0e17d91be3d3028995ee2543519fba7c3b069ade08869f83f",
           "claim": "actor 端的處理入口。"
         }
@@ -695,15 +789,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7737,
-          "end_line": 7783,
-          "excerpt_sha256": "43c7196089d09ace1e7b6833c7876e1d86e1f401b7ddb3783bc85b292dddf3da",
+          "line": 11005,
+          "end_line": 11058,
+          "excerpt_sha256": "dbd5487e96daaa37560e8b41d9027f3c05e99626f61bcb003426d90263624e7e",
           "claim": "log_start：建目錄、開檔、install CaptureObserver、set_capture。"
         },
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 312,
-          "end_line": 321,
+          "line": 491,
+          "end_line": 500,
           "excerpt_sha256": "0529ae00c51d092c1de9e95ea54c2ac9cf5bbe2a84c1bb8e5578151c41d7321d",
           "claim": "CaptureObserver::install：開始寫入該檔並回傳計數器。"
         }
@@ -721,16 +815,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 184,
-          "end_line": 193,
+          "line": 4690,
+          "end_line": 4699,
           "excerpt_sha256": "0ffaf639eb18d813b9e696ed8a428b0495aaf740ff48b3940eb04852ca186ebb",
           "claim": "reader 把 RX 交給 RX 視窗時，若掛著 capture 就呼叫 write_rx。"
         },
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 350,
-          "end_line": 375,
-          "excerpt_sha256": "986d3c1cb877205a84d7f8113c2ce2a9d50846dda697280abdd3e47eb5402ed9",
+          "line": 529,
+          "end_line": 555,
+          "excerpt_sha256": "a3390004c9bab33efb43172a767bb1f4dd53a48ac34efc163b4b9f1bb24191a0",
           "claim": "write_rx：前景命令期間略過；clean_text 後非空才寫入並 flush。"
         }
       ],
@@ -747,8 +841,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 69,
-          "end_line": 69,
+          "line": 74,
+          "end_line": 74,
           "excerpt_sha256": "859445c9346059a3a23d955ad9824352adb6d9c8473a74bcb60175ef7dcff696",
           "claim": "session activity 對應 session.activity。"
         }
@@ -764,15 +858,15 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 915,
-          "end_line": 922,
+          "line": 931,
+          "end_line": 938,
           "excerpt_sha256": "4b00a14fd968ea7e1a5ca5f07beadfd0c77119717c397257e8b13a76b0b72f21",
           "claim": "session.activity 與 session.get_state 走同一條路：get_state。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 793,
-          "end_line": 795,
+          "line": 802,
+          "end_line": 804,
           "excerpt_sha256": "d7990de7c1baa423062a72b963b643451771d879148f865955570bafdf9a9758",
           "claim": "get_state：route(SessionRequest::GetState)。"
         }
@@ -788,15 +882,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 1840,
-          "end_line": 1843,
+          "line": 2548,
+          "end_line": 2551,
           "excerpt_sha256": "6003cbf5976090f2c3091fb39b2b87ecc7182cef65c48e86e5a6e2647e16d899",
           "claim": "session 公開欄位含 activity_classification。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 9000,
-          "end_line": 9019,
+          "line": 12983,
+          "end_line": 13002,
           "excerpt_sha256": "ed62e95b90afe03dd27b5ed9a39c177dd7e21c8b1f0f00c8dc51d4e4b9f34f26",
           "claim": "分類依據：session 狀態與距離最後一次 RX／TX 的毫秒數（5 秒、60 秒兩個門檻）。"
         }
@@ -811,14 +905,9 @@
       "impact": "本頁 Windows 一側只依錯誤碼判定式與註解判讀，沒有在 Windows 上觸發輪替；rotate 步驟的 Windows 描述未經實機驗證。"
     },
     {
-      "id": "command-tx-when-unhealthy",
-      "question": "WAL 不健康時，agent 的一般命令 TX 是否在 Fence 以外的地方被擋？",
-      "impact": "Fence 內只看到四類探測／救援 TX 檢查 wal_unhealthy（tx_writer.rs:514-531），Command 與 FileTransfer 的分支沒有這項檢查；本頁沒有逐一追查命令受理路徑是否另有 WAL 健康條件，所以 health-fanout 的影響範圍只寫到這四類。"
-    },
-    {
       "id": "python-baseline-not-compared",
-      "question": "各步驟與 Python 0.4.x 基線的行為差異是否都已標出？",
-      "impact": "本頁描述的是 Rust 實作，只在撰寫時實際對照過 sw_core 的地方於步驟 note 標註差異或相同；沒有逐步比對 Python 實作，所以沒有標註不代表沒有差異。"
+      "question": "各步驟與 Python 基線的行為差異是否都已標出？",
+      "impact": "`sw_core/` 是 repo 內凍結的行為基線，不隨 1.0.0 安裝包發布。本頁只在實際對照過的步驟標註差異或相同，沒有標註不代表沒有差異。"
     }
   ],
   "conflicts": [
@@ -826,8 +915,8 @@
       "id": "rotate-deferred-doc-vs-code",
       "subject": "WalHealth 的 rotate_deferred 與 deferred_delete_pending 是否恆為 0",
       "claims": [
-        "crates/sw-core/src/wal.rs:148-150 的欄位註解寫「Rust 尚無延遲佇列，恆 0」。",
-        "crates/sw-core/src/wal.rs:1554-1561 的 refresh_health_locked 以 inner.rotate_deferred 與 rotate_pending 中 deferred 的筆數填入這兩個欄位，同檔 1291-1310 的 schedule_rotate_retry_locked 實作了轉入延後佇列。"
+        "crates/sw-core/src/wal.rs:205-208 的欄位註解寫「Rust 尚無延遲佇列，恆 0」。",
+        "crates/sw-core/src/wal.rs:1878-1898 的 refresh_health_locked 以 inner.rotate_deferred 與 rotate_pending 中 deferred 的筆數填入這兩個欄位；同檔 1564-1585 的 tick 會服務到期的延後輪替。"
       ],
       "resolution": "以程式碼為準：延後佇列已實作，欄位註解是過期的說明。本頁 rotate 步驟照程式碼描述。"
     }

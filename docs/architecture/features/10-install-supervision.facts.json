@@ -9,11 +9,12 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+    "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635"
   },
   "diagram_type": "sequence",
   "scope": {
     "includes": [
+      "Linux 的 install.sh：下載、驗證與執行 setup",
       "安裝／更新／回滾：setup 帶 journal 的固定步驟與失敗時的還原",
       "一般 setup：資產物化與監管狀態 reconcile",
       "監管模式：on-demand、systemd-user、systemd-system、windows-task、windows-service 的切換（supervision-mode set）",
@@ -21,7 +22,7 @@
       "doctor 的檢查清單"
     ],
     "excludes": [
-      "install.sh 與 Windows 安裝腳本取得、解壓 bundle 的過程（本頁從 CLI 的 setup 開始）",
+      "Windows 的安裝方式（解開 bundle 後直接執行 setup）",
       "com0com 選用元件的安裝與移除（setup --with-com0com／--remove-com0com）",
       "從 0.3.x 舊安裝交接的細節（legacy handoff）",
       "daemon 自己的啟動序與停止序（屬於 09-daemon-mgmt）；本頁只畫 CLI 對它發出的探測與停止要求",
@@ -29,6 +30,38 @@
     ]
   },
   "participants": [
+    {
+      "id": "installer",
+      "label": "install.sh",
+      "type": "frontend",
+      "overview_component": null,
+      "responsibility": "Linux 的安裝程式：檢查系統需求、取得並驗證發行 bundle，再執行 bundle 內的 `serialwrap setup`；裝好不含 Python 的版本後移除舊 pipx 版。安裝邏輯全在 CLI，這支腳本不自行放檔案。",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "install.sh",
+          "line": 281,
+          "end_line": 308,
+          "excerpt_sha256": "d352148f1203fa983e827172ef6443092ac6d7cce55eb8194712436389fcbd0a",
+          "claim": "先下載 SHA256SUMS，再下載 .tar.xz 或 .tar.gz，驗證後解開。"
+        },
+        {
+          "path": "install.sh",
+          "line": 125,
+          "end_line": 143,
+          "excerpt_sha256": "e524ff73019311f480e43efe1c06971e79cb9a4f1395aa5e453aecd4f1f7ddff",
+          "claim": "執行 setup 前檢查架構與 glibc；指定 0.5.x 以前的版本時另檢查 python3.12。"
+        },
+        {
+          "path": "install.sh",
+          "line": 525,
+          "end_line": 534,
+          "excerpt_sha256": "3ef9ed1eea40fe67ff35d7d606874bdb178151e4d144abd234f341aa8be0af5e",
+          "claim": "執行 bundle 的 serialwrap setup，並以它的 exit code 結束。"
+        }
+      ],
+      "sublabel": "Linux 安裝程式"
+    },
     {
       "id": "cli",
       "label": "CLI",
@@ -39,30 +72,30 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1738,
-          "end_line": 1745,
+          "line": 2104,
+          "end_line": 2111,
           "excerpt_sha256": "fee935d26b5384e8de502b145fcf551355d5c3d0a1ce671df0b64883014f0fd8",
           "claim": "run_setup 的入口。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 410,
-          "end_line": 435,
+          "line": 494,
+          "end_line": 519,
           "excerpt_sha256": "36e20ea418f67c385bd1586d33cba416150fb9c76dcc39d8bf3b463ba8e98efa",
           "claim": "更新／回滾報告的八個步驟名稱。"
         },
         {
           "path": "crates/sw-cli/src/commands/service_cmd.rs",
-          "line": 16,
-          "end_line": 19,
+          "line": 36,
+          "end_line": 39,
           "excerpt_sha256": "147931947138aab4ffa4efc47c0873115e887a56a4add1fd338c39c8a8324213",
           "claim": "run_service 的入口。"
         },
         {
           "path": "crates/sw-cli/src/doctor_cmd.rs",
-          "line": 1628,
-          "end_line": 1629,
-          "excerpt_sha256": "fa10289dc3dc55189143dd42eef54cb79d1726c3ac2667da6e64dd0284d11d83",
+          "line": 2162,
+          "end_line": 2166,
+          "excerpt_sha256": "7dff32abb82b592a7fde3e2a9748a534cb444f55c1bf1bd785698f5741d57e1a",
           "claim": "serialwrap doctor：印出 checks 與整體 ok，exit 恆為 0。"
         }
       ],
@@ -73,29 +106,50 @@
       "label": "發行 bundle",
       "type": "external",
       "overview_component": null,
-      "responsibility": "要安裝的版本來源：release manifest 加上內容雜湊清單。CLI 先確認 state schema 與現行版本相容，再逐檔驗證，任何差異都以 CHECKSUM_VERIFY_FAILED 拒絕。",
+      "responsibility": "要安裝的版本來源：release manifest 加上內容雜湊清單。CLI 先確認 state schema 與現行版本相容，再逐檔驗證，任何差異都以 CHECKSUM_VERIFY_FAILED 拒絕。1.0.0 起發布的 bundle 為 Stage 3 形狀，不含 Python daemon 與 Python runtime。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 1521,
-          "end_line": 1544,
-          "excerpt_sha256": "b668609aa3ea18cab6b97a67ee4016a9bc02e32f6180fb21d2c5f56648e70942",
+          "line": 1821,
+          "end_line": 1847,
+          "excerpt_sha256": "630b8f3eedce4cb7fe898b16af86dc8c86a05d6f44b9ea8a850ebd9cadd445a2",
           "claim": "載入 bundle manifest、檢查 state schema 相容、呼叫 verify_bundle；差異回 ChecksumVerifyFailed。"
         },
         {
           "path": "crates/sw-cli/src/install_layout.rs",
-          "line": 863,
-          "end_line": 866,
+          "line": 1119,
+          "end_line": 1122,
           "excerpt_sha256": "44113e7ad4fe7f37613915804ab3d0b38fd6f6c5ec4254e2a4624ff20a874007",
           "claim": "verify_bundle 的入口。"
         },
         {
           "path": "crates/sw-cli/src/install_layout.rs",
-          "line": 703,
-          "end_line": 703,
-          "excerpt_sha256": "ca8779af622865f6a51a24b225064c2579a8c7d8af119c770ede4044dfe4d35b",
+          "line": 696,
+          "end_line": 712,
+          "excerpt_sha256": "aff13971767149b69b2a8fa25bfbf1897c2ea3656a69a1e42d532084ee9f9770",
           "claim": "SHA256SUMS 驗證。"
+        },
+        {
+          "path": "scripts/rust/mkbundle.sh",
+          "line": 2,
+          "end_line": 3,
+          "excerpt_sha256": "fba9073cbc11deaf79be6fc7700b5d4159c4f23ececce8c6bdb3f2febd1cbae7",
+          "claim": "Stage 3 是 Python daemon 已退役的形狀：沒有 py/、不建 venv。"
+        },
+        {
+          "path": "packaging/python_daemon_retirement.json",
+          "line": 1,
+          "end_line": 14,
+          "excerpt_sha256": "0b79e7d72999b4963e9752d22f1d503f133723aa11ef75f5b6bf7c69a5768a56",
+          "claim": "退役 metadata：retired 為 true，自 1.0.0 起生效。"
+        },
+        {
+          "path": ".github/workflows/release.yml",
+          "line": 55,
+          "end_line": 57,
+          "excerpt_sha256": "9644519474adf8b142755ca3174eb3170fc69451af13ad57f10acd8ede974511",
+          "claim": "發布流程依退役 metadata 選安裝包形狀。"
         }
       ],
       "sublabel": "manifest＋SHA256SUMS"
@@ -117,15 +171,15 @@
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1786,
-          "end_line": 1788,
-          "excerpt_sha256": "61a197e4ce7083c4cc4a625d1afeb0756f70ff00754ddd0ac849d8e3ccb00880",
+          "line": 2140,
+          "end_line": 2158,
+          "excerpt_sha256": "8824c3c79b57a2e935f2e490bd54dbc3b9ac34956f965be4b96603aa647f43d8",
           "claim": "安裝根的 .install.lock 與 install-journal.json。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 696,
-          "end_line": 709,
+          "line": 800,
+          "end_line": 813,
           "excerpt_sha256": "798a214db4a8d43e76a179b1001082f7c673f7649754424fbe4ad526eeec6db6",
           "claim": "journal 記錄的步驟。"
         }
@@ -137,7 +191,7 @@
       "label": "使用者目錄",
       "type": "database",
       "overview_component": null,
-      "responsibility": "使用者層的設定與資產：`config.yaml`（`supervision_mode` 是監管模式的單一事實來源，另記 socket）、profiles、skill 檔與工具腳本。setup 把內嵌資產物化到這裡，已存在的檔案除非 `--force` 否則不覆寫。",
+      "responsibility": "使用者層的設定與資產：`config.yaml`（`supervision_mode` 是監管模式的單一事實來源，另記 socket）、profiles、skill 檔與工具腳本。setup 把內嵌資產物化到這裡，已存在的 profile 預設不覆寫。",
       "basis": "observed",
       "evidence": [
         {
@@ -149,16 +203,16 @@
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 103,
-          "end_line": 125,
-          "excerpt_sha256": "4720ae534e641c9bd2a7afe342226351a82600529ea6db04b5faec8a39d172f0",
-          "claim": "materialize_assets：profiles 目錄與已存在即略過（除非 force）。"
+          "line": 340,
+          "end_line": 401,
+          "excerpt_sha256": "208658f1fe5e10f7c2e5d8a2e35cc029cf5d3f93a8bf49e1e3e25a8715e0aa79",
+          "claim": "materialize_assets：profile 已存在且未 force 則略過；force 時已有或可補入 timeout_recovery_keys 的檔案仍保留使用者內容。"
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1611,
-          "end_line": 1615,
-          "excerpt_sha256": "bb24c1087bcf1b2d5b9be5c85363e11eaced863de12f981f4f206cce6ab5b780",
+          "line": 1967,
+          "end_line": 1981,
+          "excerpt_sha256": "befbe41b239c8003adc5555febfa7f7332affbe71c01e23a19ebff2de9245170",
           "claim": "reconcile 最後把目標模式與 socket 寫回 config.yaml。"
         }
       ],
@@ -169,20 +223,20 @@
       "label": "監管者",
       "type": "external",
       "overview_component": null,
-      "responsibility": "負責讓 daemon 常駐的系統服務管理員。CLI 經 sw-pal 的 ServiceCtl 介面操作它：安裝／移除定義、啟用、start／stop／restart／status、交接前的 autostart hold。Linux 支援 on-demand、systemd-user、systemd-system；Windows 支援 on-demand、windows-task、windows-service。on-demand 沒有監管項。",
+      "responsibility": "負責讓 daemon 常駐的系統服務管理員。CLI 經 sw-pal 的 ServiceCtl 介面操作它：安裝／移除定義、啟用、start／stop／restart／status、交接前的 autostart hold。Linux 支援 on-demand、systemd-user、systemd-system；Windows 支援 on-demand、windows-task；windows-service 只列出待執行的命令，不自動安裝。on-demand 沒有監管項。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-pal/src/service_ctl.rs",
-          "line": 562,
-          "end_line": 564,
+          "line": 576,
+          "end_line": 578,
           "excerpt_sha256": "5baa0d28f889b7346fd1631273c6a22ba84cf8667e1a9ccfa948f421f447a731",
           "claim": "ServiceCtl：監管控制介面。"
         },
         {
           "path": "crates/sw-pal/src/service_ctl.rs",
-          "line": 655,
-          "end_line": 657,
+          "line": 669,
+          "end_line": 671,
           "excerpt_sha256": "8e63567019e35c9714bee325e19c28d20eb1f0e5e269136ce6183913e20647d8",
           "claim": "各平台支援的模式清單。"
         },
@@ -206,23 +260,23 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 595,
-          "end_line": 634,
-          "excerpt_sha256": "e9e3dff6b8f5c41a304d7db5e6accf9111dfc456a186b6754d0621ba8540d386",
-          "claim": "safety_check：health 三態，只有確認不存在或健康才繼續。"
+          "line": 679,
+          "end_line": 733,
+          "excerpt_sha256": "4d4d9b6cbd2ef4efebe35d1086792550df121ba642c2585b41e5c88d4964e4ea",
+          "claim": "safety_check：健康、不存在或健康不明；除 loopback 逾時且 singleton lock 空閒外，不明即拒絕。"
         },
         {
           "path": "crates/sw-cli/src/graceful_stop.rs",
-          "line": 798,
-          "end_line": 810,
+          "line": 800,
+          "end_line": 812,
           "excerpt_sha256": "5cf9db0f230c4ccecb640ad8c811099c36dd31ad4dd54178878d988c36d2ede7",
           "claim": "交接停止的 RPC 是 daemon.handoff_stop。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 2371,
-          "end_line": 2388,
-          "excerpt_sha256": "13e89cfe641a174ff64e5eadf4a8cffe001115029dd8fe8257809464a6b958c6",
+          "line": 2926,
+          "end_line": 2944,
+          "excerpt_sha256": "b897eb74dc96d518535bfbb249e0ff45e1fac8a7762774f4864d7cd263564b7b",
           "claim": "新版啟動後輪詢 health.ping。"
         }
       ],
@@ -230,6 +284,98 @@
     }
   ],
   "steps": [
+    {
+      "id": "fetch",
+      "from": "installer",
+      "to": "bundle",
+      "label": "下載並驗證 SHA256SUMS",
+      "phase": "取得安裝包（Linux）",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "install.sh",
+          "line": 281,
+          "end_line": 308,
+          "excerpt_sha256": "d352148f1203fa983e827172ef6443092ac6d7cce55eb8194712436389fcbd0a",
+          "claim": "下載 bundle；主機有 xz 且 SHA256SUMS 列了 .tar.xz 才取 xz。"
+        },
+        {
+          "path": "install.sh",
+          "line": 268,
+          "end_line": 279,
+          "excerpt_sha256": "6495bb13d29782ecc63b6a8b4a1ec11c99da1da2c06b80d2e0d3fa7fe8f15d2f",
+          "claim": "雜湊不符即停止，不執行 setup。"
+        },
+        {
+          "path": "install.sh",
+          "line": 310,
+          "end_line": 322,
+          "excerpt_sha256": "993326a912c07c9dba3fd21f4940de8308721cba1f1ac34ea9afff5d16d7135e",
+          "claim": "--bundle 可改用本機的目錄或壓縮檔，不下載。"
+        },
+        {
+          "path": "install.sh",
+          "line": 324,
+          "end_line": 330,
+          "excerpt_sha256": "404bcdcdb1c8e66324259af3ea9c526655dba3b4fd5395b47d60cae8f0caa2b3",
+          "claim": "取得 bundle 後判斷它是否不含 Python；不是就要求 python3.12。"
+        },
+        {
+          "path": "install.sh",
+          "line": 154,
+          "end_line": 167,
+          "excerpt_sha256": "905e939774634f18854f799d487872d2da0c1afb92a4b19c33a8f8a27da7ecfe",
+          "claim": "manifest 為 Stage 3、標記 Python daemon 已移除、沒有 py/ 且不是開發包，才視為不含 Python。"
+        }
+      ],
+      "note": "不含 Python 的 bundle（1.0.0 起）只有 Rust 執行檔與資產，不需要 python3.12；其他 bundle 缺 python3.12 時，在執行 setup 前停止，不改動任何東西。"
+    },
+    {
+      "id": "run-setup",
+      "from": "installer",
+      "to": "cli",
+      "label": "執行 bundle 內的 setup",
+      "phase": "取得安裝包（Linux）",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "install.sh",
+          "line": 525,
+          "end_line": 527,
+          "excerpt_sha256": "d0be41b94c7576def76dfafd1b94e3fe9443a249b211d6cdca501b4ccf45bee8",
+          "claim": "把其餘參數原樣交給 setup。"
+        },
+        {
+          "path": "install.sh",
+          "line": 528,
+          "end_line": 534,
+          "excerpt_sha256": "33a6f1d6111280ad3e532a5d46796e1d03e0728a61f09fd2054099d9e81fd9b7",
+          "claim": "setup 成功且 bundle 不含 Python 才移除舊 pipx 版；其他版本只提示。"
+        },
+        {
+          "path": "install.sh",
+          "line": 504,
+          "end_line": 523,
+          "excerpt_sha256": "9c5784805bacde3b267565fbcd6a1f67fb9f4b3ab7c43a18531b3362a9c57545",
+          "claim": "清理主流程：入口尚未指向本次安裝的版本就全部保留；清理結果不影響安裝結果。"
+        },
+        {
+          "path": "install.sh",
+          "line": 369,
+          "end_line": 382,
+          "excerpt_sha256": "19e29c6d58e29318cdca31715998b5f7c37cabd24c29da5d67957e3e035dc487",
+          "claim": "兩個入口都要是 symlink、指到同一個版本目錄，manifest 與本次的包相同，且版本查得出來。"
+        },
+        {
+          "path": "install.sh",
+          "line": 437,
+          "end_line": 487,
+          "excerpt_sha256": "53330196f1b8b80ba52dd3a4d205992655b252edb5d77a7d1eb015dd3a378530",
+          "claim": "只移除 pipx 的 serialwrap venv：確認身分、確認沒有行程使用，先改名再複查，才刪除。"
+        }
+      ],
+      "note": "裝好不含 Python 的版本後，install.sh 自動移除舊的 pipx 版 serialwrap（只有這一個套件）。入口未指向新版、仍有行程使用舊安裝或無法確認內容時保留並說明原因；設定、狀態與 WAL 不受影響。裝 0.5.x 以前的版本只提示。"
+    },
     {
       "id": "lock",
       "from": "cli",
@@ -240,22 +386,22 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1786,
-          "end_line": 1796,
-          "excerpt_sha256": "22047307ad529401b89e59903e3ecbaeab887cace797f13e64a86f010ff0a5bf",
+          "line": 2144,
+          "end_line": 2166,
+          "excerpt_sha256": "0837e4f6481baeabb715755eca0d999399c73f94d943a4948c59b3887834959e",
           "claim": "安裝類請求，或安裝根已有鎖檔／殘留 journal 時，先取安裝鎖。"
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1803,
-          "end_line": 1803,
+          "line": 2173,
+          "end_line": 2173,
           "excerpt_sha256": "e147dbf8d20fac08bb09fa83ecfd645ba5ef6376b2839b93da20e30017f2a8b5",
           "claim": "鎖內先處理上次中斷留下的 journal。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 1546,
-          "end_line": 1558,
+          "line": 1849,
+          "end_line": 1861,
           "excerpt_sha256": "1b61dc5c0e0e81b009e71a1266641ea7c58b65a338861224e2781bed04fe1eb6",
           "claim": "建立本次 journal 並記下 lock 步驟。"
         }
@@ -272,15 +418,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1830,
-          "end_line": 1846,
+          "line": 2200,
+          "end_line": 2216,
           "excerpt_sha256": "0e56f27f65e7c21f51ab8491637138fdb3ab205e5a3f033bb83bb40ea0995ae5",
           "claim": "setup --rollback 走 run_rollback_locked。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 1405,
-          "end_line": 1412,
+          "line": 1703,
+          "end_line": 1710,
           "excerpt_sha256": "8c95a3b92690cac278367ab3d676ef75637ec1749386bce503c66c23af250aa5",
           "claim": "execute_rollback：從 current 讀出 previous；沒有就回 rollback_unavailable。"
         }
@@ -298,15 +444,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 1521,
-          "end_line": 1544,
-          "excerpt_sha256": "b668609aa3ea18cab6b97a67ee4016a9bc02e32f6180fb21d2c5f56648e70942",
+          "line": 1821,
+          "end_line": 1847,
+          "excerpt_sha256": "630b8f3eedce4cb7fe898b16af86dc8c86a05d6f44b9ea8a850ebd9cadd445a2",
           "claim": "state schema 相容檢查與 verify_bundle。"
         },
         {
           "path": "crates/sw-cli/src/install_layout.rs",
-          "line": 863,
-          "end_line": 866,
+          "line": 1119,
+          "end_line": 1122,
           "excerpt_sha256": "44113e7ad4fe7f37613915804ab3d0b38fd6f6c5ec4254e2a4624ff20a874007",
           "claim": "verify_bundle。"
         }
@@ -322,15 +468,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 1564,
-          "end_line": 1564,
+          "line": 1867,
+          "end_line": 1867,
           "excerpt_sha256": "bbea0d4cb634b164aa7c4be1946191353d8d9ce417b270eec84f41f4f7cd95a6",
           "claim": "把 bundle 放進安裝根的 versions。"
         },
         {
           "path": "crates/sw-cli/src/install_layout.rs",
-          "line": 1008,
-          "end_line": 1012,
+          "line": 1134,
+          "end_line": 1138,
           "excerpt_sha256": "29393410b6cc150d9662a78499e4f0ac472430170fbb3105a433f51990a1a575",
           "claim": "stage_version：先複製到 .staging、驗證後改名；已存在且驗證通過則冪等。"
         }
@@ -346,20 +492,20 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 1593,
-          "end_line": 1593,
+          "line": 1939,
+          "end_line": 1939,
           "excerpt_sha256": "2b11f658228516f86271e74ae34940322d720377ffbd1b13ab26ca160231bfea",
           "claim": "以舊模式的 endpoint 做 safety_check。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 595,
-          "end_line": 640,
-          "excerpt_sha256": "0c1cc0851a31ff1ad646fff6b0eaf7a1db7a7c087b6dc173911714d84210db8c",
-          "claim": "健康不明一律拒絕；flash 進行中拒絕（--force 不適用）。"
+          "line": 679,
+          "end_line": 741,
+          "excerpt_sha256": "b286ab90124f9d43755f377009f4087c09e1a1d0961fa5da8c907a073fabe0f2",
+          "claim": "健康不明就拒絕，只有 loopback 連線逾時且 singleton lock 沒人持有時視為未執行；flash 進行中拒絕（--force 不適用）。"
         }
       ],
-      "note": "連線被拒或端點不存在時，還要行程掃描確認沒有同 uid 的 serialwrapd 才算「沒有 daemon」；逾時或壞回應視為健康不明而中止。"
+      "note": "連線被拒或端點不存在時，還要行程掃描確認沒有同使用者的 serialwrapd 才算「沒有 daemon」。loopback TCP 連線逾時時改看 singleton lock：沒人持有視為未執行，有人持有就拒絕。其他逾時或壞回應一律中止。"
     },
     {
       "id": "hold",
@@ -371,15 +517,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 2068,
-          "end_line": 2093,
+          "line": 2573,
+          "end_line": 2598,
           "excerpt_sha256": "3e3dbe3966876a0e14f9b83692aea9f1dc4ca57048b29a9a509a086d9830a91b",
           "claim": "監管模式呼叫 ServiceCtl::hold_autostart；on-demand 改取 autostart.lock。"
         },
         {
           "path": "crates/sw-pal/src/service_ctl.rs",
-          "line": 598,
-          "end_line": 603,
+          "line": 612,
+          "end_line": 617,
           "excerpt_sha256": "30544fab9e88ff61570d26dfc223676c9e88e7ca8c3faac3d6fb9ee077e1e4ee",
           "claim": "hold_autostart：交接前抑制監管拉起，持久、跨 CLI 中斷有效。"
         },
@@ -410,8 +556,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 2105,
-          "end_line": 2121,
+          "line": 2610,
+          "end_line": 2626,
           "excerpt_sha256": "3a95809a4d76967e80dc84a2263f60a699f185364bbf963bf8902250f36cade7",
           "claim": "舊 daemon 在執行時，以既有的 hold 做 graceful stop（原因為 update 或 rollback）。"
         },
@@ -424,8 +570,8 @@
         },
         {
           "path": "crates/sw-cli/src/graceful_stop.rs",
-          "line": 802,
-          "end_line": 812,
+          "line": 804,
+          "end_line": 814,
           "excerpt_sha256": "62c2f59b69e9a7dc68045544be85aa52113f25edd162e440cff96bb96d20c5f0",
           "claim": "request_handoff 送出的 RPC 是 daemon.handoff_stop，逾時 2 秒。"
         }
@@ -443,15 +589,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 1686,
-          "end_line": 1686,
+          "line": 2090,
+          "end_line": 2090,
           "excerpt_sha256": "412f16c84c347f77f8804108868d8886a43ce5c07e3fb853189ccc6b61d8db80",
           "claim": "confirm_released 步驟。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 2987,
-          "end_line": 3008,
+          "line": 3569,
+          "end_line": 3590,
           "excerpt_sha256": "0f20481513fc17840064c83aaa4f8e4a95060b665ff9e90578b16da63ba4cca3",
           "claim": "endpoint 仍可連線或無法確認即失敗；再掃描先前掛載的 tty 是否仍被 serialwrapd 持有。"
         }
@@ -467,22 +613,22 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 1710,
-          "end_line": 1710,
+          "line": 2114,
+          "end_line": 2114,
           "excerpt_sha256": "f97991f2e6775964dd11fae9b11f347c4abf616a48f3ac8aa3f008fcc5008d8c",
           "claim": "先把現況備份到本次的備份目錄。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 2340,
-          "end_line": 2340,
+          "line": 2895,
+          "end_line": 2895,
           "excerpt_sha256": "f33e5a78c266b648f1431f9f51b823848a2f37cffe6867fd5ce3961e5457b4c3",
           "claim": "切換穩定入口。"
         },
         {
           "path": "crates/sw-cli/src/install_layout.rs",
-          "line": 1193,
-          "end_line": 1198,
+          "line": 1319,
+          "end_line": 1324,
           "excerpt_sha256": "a92f798353d2b3dda854265e50f5f07a466c3351f505f5709a89f1927b35e69c",
           "claim": "switch_entries：Windows 複製＋改名保存；POSIX symlink 原子覆蓋。"
         }
@@ -499,8 +645,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 2360,
-          "end_line": 2369,
+          "line": 2915,
+          "end_line": 2924,
           "excerpt_sha256": "8dbc0a83c323854f44dcb433a9da02065878d2794d4e23652c4cb10049a0fc99",
           "claim": "監管模式經 ServiceCtl 的 Start；on-demand 取 autostart.lock 後直接 spawn daemon。"
         }
@@ -517,15 +663,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 2371,
-          "end_line": 2388,
-          "excerpt_sha256": "13e89cfe641a174ff64e5eadf4a8cffe001115029dd8fe8257809464a6b958c6",
-          "claim": "輪詢 health.ping（Windows 50 次、其餘 15 次，每次間隔 200 ms）。"
+          "line": 2926,
+          "end_line": 2944,
+          "excerpt_sha256": "b897eb74dc96d518535bfbb249e0ff45e1fac8a7762774f4864d7cd263564b7b",
+          "claim": "輪詢 health.ping：先問一次，之後逐步拉長間隔；期限 Windows 10 秒、其餘 3 秒。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 2414,
-          "end_line": 2438,
+          "line": 2964,
+          "end_line": 2988,
           "excerpt_sha256": "af6b29a86c653d9cdb7a4cfbff328debc113c68592c41bf8318da13843ede57e",
           "claim": "已切換的 CLI 與新版 daemon 回報的版本都必須等於目標 bundle 版本，再做 pairing 檢查。"
         }
@@ -541,36 +687,36 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 2499,
-          "end_line": 2520,
+          "line": 3067,
+          "end_line": 3088,
           "excerpt_sha256": "3b68fa454cf0ebfe027ac19474e9956cd4892b804b3993ed4d1edbca98d68177",
           "claim": "revert_after_failure：記下失敗原因後還原。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 1947,
-          "end_line": 1947,
+          "line": 2389,
+          "end_line": 2389,
           "excerpt_sha256": "eb525bdc190b70d59f136f3260a0877ec5055eb19bcb5366817125ae4238097a",
           "claim": "start_and_verify 失敗時走 revert_after_failure。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 411,
-          "end_line": 420,
+          "line": 495,
+          "end_line": 504,
           "excerpt_sha256": "2bd5e50e5d7a8bba0304dcbe59aa7c0a15d4350f63d94da6ed2fecd2fdff3cd6",
           "claim": "步驟清單含 RevertToPrevious。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 3504,
-          "end_line": 3504,
-          "excerpt_sha256": "a6de3b16546a92278ce7bb7fea023b8ef01024184f70a48870e25d70eca8a8dc",
+          "line": 4113,
+          "end_line": 4113,
+          "excerpt_sha256": "3898f6d9ba4c07d9d6f9b2a80817fb4074ea7d666ea08cb81ad2e8d4a237d88b",
           "claim": "還原入口與備份的函式。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 3560,
-          "end_line": 3560,
+          "line": 4211,
+          "end_line": 4211,
           "excerpt_sha256": "e845527fada17a036ab0a9633c856aa4401941e7a211d4c454ea314e72f0e727",
           "claim": "還原監管登錄與 daemon 的函式。"
         }
@@ -588,10 +734,10 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1939,
-          "end_line": 1958,
-          "excerpt_sha256": "80ae8ebff17c1fe7dba538516e96192aeaf342ff6c8de1490cdf527a23f4b967",
-          "claim": "取 daemon 是否在執行、程式碼指紋、是否 flash 中；flash 中且未 --force 即拒絕。"
+          "line": 2309,
+          "end_line": 2380,
+          "excerpt_sha256": "d3966ebe6c4c0bac65d2ed7b171b58e10af73244a4ff974bc002c4fef2c44afe",
+          "claim": "取 daemon 是否在執行、程式碼指紋、是否 flash 中；ping 逾時再看 singleton lock，仍無法確認即拒絕；flash 中且未 --force 也拒絕。"
         }
       ],
       "note": "這是已安裝的 CLI 執行 setup（不帶 bundle）的路徑：不換版本，只把資產與監管狀態調整到位。"
@@ -606,29 +752,29 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1966,
-          "end_line": 1969,
+          "line": 2388,
+          "end_line": 2391,
           "excerpt_sha256": "c802bc01a47f80f86ae2a315b4224035451814ae0559f1e65788360f27885395",
           "claim": "setup 呼叫 materialize_assets。"
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 116,
-          "end_line": 125,
-          "excerpt_sha256": "d810fcc275ce402e7b72b65472dea3a91f6c8e10aeeb3caa155a31b2d0c361b9",
-          "claim": "profiles：已存在且未 force 則略過。"
+          "line": 353,
+          "end_line": 401,
+          "excerpt_sha256": "cf3b850f31803e9c2f86c04fb73e0038f5d50b2fb110fa72fc8077b874611499",
+          "claim": "profiles：已存在且未 force 則略過；force 時補欄位或保留，其餘才覆寫。"
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 135,
-          "end_line": 136,
+          "line": 412,
+          "end_line": 413,
           "excerpt_sha256": "0de02e21918f2d04e0cd183032cb6cadc5841e21c29a002cca1acc08e9461053",
           "claim": "skill 資產。"
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 219,
-          "end_line": 220,
+          "line": 496,
+          "end_line": 497,
           "excerpt_sha256": "8a57e698fddb348fa9be002e312bd068594a868b601adb6e895763ae4e8a9b93",
           "claim": "tools 資產。"
         }
@@ -644,35 +790,42 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1581,
-          "end_line": 1581,
+          "line": 1937,
+          "end_line": 1937,
           "excerpt_sha256": "a6a2c8ae4c1926203bd0fe253a0ca58ccf912f18f804f244dda38ff45fdea4b8",
           "claim": "reconcile 呼叫 start_new。"
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1379,
-          "end_line": 1400,
+          "line": 1723,
+          "end_line": 1744,
           "excerpt_sha256": "c1314a3014187e65307bc491bed56c1ecbd0961b8d5ee1d5cb4498c74fea5f5a",
           "claim": "systemd-user：寫 unit 檔後經 ServiceCtl::install 安裝。"
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1444,
-          "end_line": 1462,
+          "line": 1800,
+          "end_line": 1818,
           "excerpt_sha256": "a325b0c54742c6343dc97ba6d731be41ec74147b727645943cfd784e3250be58",
           "claim": "windows-task：安裝工作定義，模式變更時再 Start。"
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1971,
-          "end_line": 1972,
+          "line": 2393,
+          "end_line": 2394,
           "excerpt_sha256": "46ead1599de37db9256ce234a9febc429a3b0a6b370dd38e6b6d194773e7f2f0",
           "claim": "WSL 上先確認 systemd 已啟用，需要重啟 WSL 時提前結束並提示。"
+        },
+        {
+          "path": "crates/sw-cli/src/setup_cmd.rs",
+          "line": 1557,
+          "end_line": 1575,
+          "excerpt_sha256": "03c02c23c2f2323e6eb67ee20e46a4d4500fd0c3cd8efc6fb240f324bef7e031",
+          "claim": "windows-service 只列出命令並警告，不自動安裝。"
         }
       ],
       "condition": "目標模式不是 on-demand",
-      "note": "Linux｜Windows：寫 systemd unit、install、enable｜以 XML 建立工作排程後 Start。在 WSL 上若 systemd 尚未啟用，setup 先改設定並要求重啟 WSL，這一步留到下次執行。"
+      "note": "Linux｜Windows：寫 systemd unit、install、enable｜以 XML 建立工作排程後 Start。在 WSL 上若 systemd 尚未啟用，setup 先改設定並要求重啟 WSL，這一步留到下次執行。windows-service 與未帶 --with-sudo 的 systemd-system 只列出待執行的命令。"
     },
     {
       "id": "write-mode",
@@ -684,9 +837,9 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1611,
-          "end_line": 1615,
-          "excerpt_sha256": "bb24c1087bcf1b2d5b9be5c85363e11eaced863de12f981f4f206cce6ab5b780",
+          "line": 1967,
+          "end_line": 1981,
+          "excerpt_sha256": "befbe41b239c8003adc5555febfa7f7332affbe71c01e23a19ebff2de9245170",
           "claim": "載入 config、set_mode、存檔。"
         }
       ]
@@ -708,8 +861,8 @@
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 4300,
-          "end_line": 4315,
+          "line": 5052,
+          "end_line": 5067,
           "excerpt_sha256": "fc6e5759ca2898f43ea727bee1d78a1e7d86eb2c3d7fae831e465ede8b11466e",
           "claim": "對舊模式 hold_autostart，並確認 hold 狀態為 Held。"
         }
@@ -726,8 +879,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 4332,
-          "end_line": 4340,
+          "line": 5084,
+          "end_line": 5092,
           "excerpt_sha256": "66dbe8e4eb09725eced331c582ccb73bebf3443e41534ea36200a74c3d612515",
           "claim": "以既有 hold 做交接式 graceful stop（StopRpc::Handoff，原因 supervision_set）。"
         },
@@ -750,22 +903,22 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 4391,
-          "end_line": 4392,
+          "line": 5143,
+          "end_line": 5144,
           "excerpt_sha256": "9833a5007267dc9ed32267dc3134f5d047bb63e701e7086c80733e804d6338c8",
           "claim": "把交接結果帶進 reconcile。"
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1539,
-          "end_line": 1581,
+          "line": 1895,
+          "end_line": 1937,
           "excerpt_sha256": "9311403ec3a27d106344e958e044ec29c37c79f73e8b90b04215f472bc3d52ce",
           "claim": "reconcile：停舊、等舊 daemon 消失（10 秒）、搬移 state、start_new。"
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1578,
-          "end_line": 1581,
+          "line": 1934,
+          "end_line": 1937,
           "excerpt_sha256": "8ef3cab3a9c1ade3bebd01f915e84022d071751358ecdf0a4badf411820ac3d6",
           "claim": "模式不同時先搬移 state，再安裝並啟動新模式。"
         }
@@ -782,9 +935,9 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1611,
-          "end_line": 1615,
-          "excerpt_sha256": "bb24c1087bcf1b2d5b9be5c85363e11eaced863de12f981f4f206cce6ab5b780",
+          "line": 1967,
+          "end_line": 1981,
+          "excerpt_sha256": "befbe41b239c8003adc5555febfa7f7332affbe71c01e23a19ebff2de9245170",
           "claim": "新模式啟動後才把 supervision_mode 與 socket 寫回 config.yaml。"
         }
       ]
@@ -799,15 +952,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 4403,
-          "end_line": 4409,
+          "line": 5155,
+          "end_line": 5161,
           "excerpt_sha256": "d12f796a2894fcfe6508ae9775ce76f91bbe53d309d032de58a1be2d52f9bfaf",
           "claim": "依 reconcile 結果決定是否還原 enabled，然後釋放 hold。"
         },
         {
           "path": "crates/sw-pal/src/service_ctl.rs",
-          "line": 604,
-          "end_line": 610,
+          "line": 618,
+          "end_line": 624,
           "excerpt_sha256": "6bf8bc9b48f45f9fccbe53269cdd3d26ea7404a1f17c60335c1e95a8ec808e5c",
           "claim": "release_autostart：冪等，hold 不存在也成功。"
         }
@@ -823,27 +976,27 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/service_cmd.rs",
-          "line": 63,
-          "end_line": 68,
-          "excerpt_sha256": "77a4efc5656e83c15b7127d48bc792b00bfcd934d7446a03a0414db17a76677d",
+          "line": 113,
+          "end_line": 119,
+          "excerpt_sha256": "7bbbc683fc5630d047920d73f6d3ac444b30fdaed2028eb974bfc42d9f630109",
           "claim": "監管模式才呼叫 ServiceCtl::action；on-demand 或未知模式不呼叫任何監管後端。"
         },
         {
           "path": "crates/sw-cli/src/commands/service_cmd.rs",
-          "line": 50,
-          "end_line": 62,
-          "excerpt_sha256": "43546d105da174cb7fa570d6ac39a7e0ff302a74adc6f6eeaed2b35bbd8e315e",
-          "claim": "windows-task／windows-service 的 stop 與 restart 另走 service_action_response。"
+          "line": 87,
+          "end_line": 112,
+          "excerpt_sha256": "eda7bf224a038df48f9550d3c55bf2a60c1b23554c45bd6d40c6102643630758",
+          "claim": "windows-task／windows-service 的 stop、restart，以及 windows-task 的 start，另走 service_action_response。"
         },
         {
           "path": "crates/sw-cli/src/commands/service_cmd.rs",
-          "line": 120,
-          "end_line": 135,
-          "excerpt_sha256": "1739d03d0a57d519d9c266008097ae0f90a1df28db56b5fcb5b7c5f22db7c636",
+          "line": 477,
+          "end_line": 496,
+          "excerpt_sha256": "155763709fe366d1c79cec8dbc50b9c52644d32c74990512f80fd3f2b7fefcc5",
           "claim": "該路徑先做 graceful stop 再處理監管項。"
         }
       ],
-      "note": "Linux｜Windows：直接下 systemctl 對應動作｜stop／restart 先對 daemon 做 graceful stop。模式為 on-demand 時回 NO_SYSTEMD 形狀的結果。"
+      "note": "Linux｜Windows：直接下 systemctl 對應動作｜stop／restart 先對 daemon 做 graceful stop，start 先恢復工作的啟用狀態。模式為 on-demand 時回 NO_SYSTEMD 形狀的結果。"
     },
     {
       "id": "autostart",
@@ -855,29 +1008,29 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/daemon_cmd.rs",
-          "line": 709,
-          "end_line": 747,
+          "line": 800,
+          "end_line": 838,
           "excerpt_sha256": "8f4072bee9c6fe2fbbc9143cd2f1004b195bb28a63f679cb81b2b6c434aee541",
           "claim": "只在具 on_demand_autostart 能力、預設本機 endpoint、連線被拒或不存在、且模式為 on-demand 時成立。"
         },
         {
           "path": "crates/sw-cli/src/commands/daemon_cmd.rs",
-          "line": 748,
-          "end_line": 792,
-          "excerpt_sha256": "231337ad2b62d2b56396ba57425c9327ed56dd131dc0e10fe715c9ff6ed4d6df",
+          "line": 839,
+          "end_line": 882,
+          "excerpt_sha256": "adf50391408d8a3b01084199ae2040809e08c0d6bbb344bbea0dd3e8bfe36483",
           "claim": "取 autostart.lock（最多等 15 秒）→ 再 ping 一次 → install-journal 存在則暫停 → 啟動 daemon。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 230,
-          "end_line": 230,
+          "line": 241,
+          "end_line": 241,
           "excerpt_sha256": "fe029113d936144e9ed192103fd5fb6115af7f2e007dc8293270370eb19adcde",
           "claim": "POSIX 的能力旗標為 false。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 285,
-          "end_line": 285,
+          "line": 296,
+          "end_line": 296,
           "excerpt_sha256": "9dd0bb7fcff8b2841269c311f7deb1e678fd05da85ad6000865156e51e0488f7",
           "claim": "Windows native 的能力旗標為 true。"
         }
@@ -895,16 +1048,16 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/doctor_cmd.rs",
-          "line": 1556,
-          "end_line": 1626,
-          "excerpt_sha256": "ff7a38b7cd949a2bcf6479c1b2971f90499bc8381ac5e13fcff2d4c877ef64e9",
-          "claim": "run_doctor：依平台組檢查清單，最後加上 version_pairing 並標記 advisory。"
+          "line": 2087,
+          "end_line": 2124,
+          "excerpt_sha256": "7e9f553d93f28980c38ab04b80b48ac046cb2fe7ffa7ef520c5612870517d63f",
+          "claim": "run_doctor：依平台跑檢查表，另加選配的 console_ports 與 version_pairing；bundle 不含 Python 時 python／pyyaml 固定為 ok。"
         },
         {
           "path": "crates/sw-cli/src/doctor_cmd.rs",
-          "line": 1628,
-          "end_line": 1629,
-          "excerpt_sha256": "fa10289dc3dc55189143dd42eef54cb79d1726c3ac2667da6e64dd0284d11d83",
+          "line": 2162,
+          "end_line": 2166,
+          "excerpt_sha256": "7dff32abb82b592a7fde3e2a9748a534cb444f55c1bf1bd785698f5741d57e1a",
           "claim": "輸出 checks 與整體 ok，exit 恆為 0。"
         }
       ]
@@ -919,17 +1072,17 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/doctor_cmd.rs",
-          "line": 1602,
-          "end_line": 1611,
-          "excerpt_sha256": "2ebc0dba6b5c8a2a79bca4ff29ae8afcb415ba20f9d2735458f28f364b0b04e4",
-          "claim": "Linux 清單：systemd、supervision_mode、單一 daemon、endpoint、WAL 目錄與可寫、profile、裝置、WSL systemd。"
+          "line": 2132,
+          "end_line": 2148,
+          "excerpt_sha256": "a4375a0ab0a26c86923153f3f8985d38f0080aff7701e3b36eac4f2c1c534475",
+          "claim": "Linux 才有的項目：dialout、minicom／jq、systemd、單一 daemon、WSL systemd 等（平台位元 1）。"
         },
         {
           "path": "crates/sw-cli/src/doctor_cmd.rs",
-          "line": 1573,
-          "end_line": 1584,
-          "excerpt_sha256": "8a49c9272b53d0dc45890bb6d0637574ae9fbcba5145c5f15b81c7fff1ea6cf4",
-          "claim": "Windows 清單：PATH、其他安裝、supervision_mode、daemon endpoint、WAL、profile、裝置。"
+          "line": 2126,
+          "end_line": 2149,
+          "excerpt_sha256": "74398ce7e7031f6592d99b0afd73aa9e8012c12450d5ddce5a25ee55d8563dad",
+          "claim": "完整檢查表；平台位元 2 為 Windows。"
         }
       ],
       "note": "Linux｜Windows：多檢查 dialout 群組、minicom／jq、systemd 與 WSL systemd｜改查 Windows 的裝置清單，且不查這幾項。"
@@ -942,18 +1095,8 @@
       "impact": "本頁 Windows 一側只依原始碼判讀，沒有在 Windows 上執行 setup、supervision-mode 或 service；hold、install-def、service 三步的 Windows 描述未經實機驗證。"
     },
     {
-      "id": "windows-service-definition",
-      "question": "windows-service 模式的監管定義由哪一段程式安裝？",
-      "impact": "setup 的 start_new 對 WindowsService 沒有任何動作（setup_cmd.rs:1464），但 supervision-mode set 在 Windows 上允許這個模式（supervision_cmd.rs:107-111）。本頁沒有找到安裝 windows-service 定義的呼叫點，install-def 與 sw-install 的 Windows 描述只涵蓋 windows-task。"
-    },
-    {
-      "id": "installer-scripts",
-      "question": "install.sh 與 Windows 安裝腳本在呼叫 setup 之前做了哪些事？",
-      "impact": "本頁沒有讀安裝腳本，lock 步驟的 note 只描述 CLI 如何判定「安裝類請求」；腳本若另有前置檢查或權限處理，本頁沒有涵蓋。"
-    },
-    {
       "id": "python-baseline-not-compared",
-      "question": "各步驟與 Python 0.4.x 基線的行為差異是否都已標出？",
+      "question": "各步驟與 Python 基線的行為差異是否都已標出？",
       "impact": "本頁描述的是 Rust 實作，只在撰寫時實際對照過 sw_core 的地方於步驟 note 標註差異或相同；沒有逐步比對 Python 實作，所以沒有標註不代表沒有差異。"
     }
   ],
@@ -963,7 +1106,7 @@
       "subject": "systemd unit 文字由哪個函式產生",
       "claims": [
         "crates/sw-cli/src/supervisor_defs.rs:1-3 的模組註解說本檔目前只承接 mode_str 輔助函式、監管定義的產生由其他工作項承接。",
-        "同檔 7-19 行實際定義了 render_user_unit 與 render_system_unit；crates/sw-cli/src/setup_cmd.rs:367-373 的同名函式只是轉呼這兩個函式，setup 的 start_new 經由它們取得 unit 文字（setup_cmd.rs:1386）。"
+        "同檔第 8、15 行起實際定義了 render_user_unit 與 render_system_unit；crates/sw-cli/src/setup_cmd.rs:644-650 的同名函式只是轉呼，setup 經由它們取得 unit 文字（setup_cmd.rs:1086、1730）。"
       ],
       "resolution": "以程式碼為準：unit 文字由 supervisor_defs.rs 產生，setup_cmd.rs 的同名函式是轉呼的包裝；supervisor_defs.rs 的模組註解是過期的說明。"
     }

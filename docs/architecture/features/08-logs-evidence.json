@@ -8,7 +8,7 @@
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
-      "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347",
+      "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635",
       "provider": "github"
     }
   },
@@ -21,18 +21,18 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 181,
-          "end_line": 182
+          "line": 186,
+          "end_line": 187
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 212,
-          "end_line": 221
+          "line": 217,
+          "end_line": 226
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 122,
-          "end_line": 124
+          "line": 127,
+          "end_line": 129
         }
       ]
     },
@@ -44,18 +44,18 @@
       "sources": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1284,
-          "end_line": 1330
+          "line": 1311,
+          "end_line": 1380
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1331,
-          "end_line": 1370
+          "line": 1381,
+          "end_line": 1423
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1372,
-          "end_line": 1383
+          "line": 1425,
+          "end_line": 1436
         }
       ]
     },
@@ -67,18 +67,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3375,
-          "end_line": 3377
+          "line": 4951,
+          "end_line": 4953
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7737,
-          "end_line": 7783
+          "line": 11005,
+          "end_line": 11058
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 9005,
-          "end_line": 9019
+          "line": 12988,
+          "end_line": 13002
         }
       ]
     },
@@ -90,18 +90,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 491,
-          "end_line": 502
+          "line": 8776,
+          "end_line": 8784
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1113,
-          "end_line": 1134
+          "line": 2048,
+          "end_line": 2084
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 170,
-          "end_line": 195
+          "line": 4690,
+          "end_line": 4699
         }
       ]
     },
@@ -113,13 +113,13 @@
       "sources": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 582,
-          "end_line": 586
+          "line": 991,
+          "end_line": 995
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 514,
-          "end_line": 531
+          "line": 905,
+          "end_line": 929
         }
       ]
     },
@@ -131,18 +131,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 329,
-          "end_line": 343
+          "line": 389,
+          "end_line": 412
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 466,
-          "end_line": 467
+          "line": 599,
+          "end_line": 600
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 1530,
-          "end_line": 1576
+          "line": 1840,
+          "end_line": 1904
         }
       ]
     },
@@ -154,18 +154,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 350,
-          "end_line": 351
+          "line": 428,
+          "end_line": 429
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 553,
-          "end_line": 567
+          "line": 722,
+          "end_line": 736
         },
         {
           "path": "crates/sw-proto/src/constants.rs",
-          "line": 100,
-          "end_line": 101
+          "line": 110,
+          "end_line": 111
         }
       ]
     },
@@ -177,18 +177,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7741,
-          "end_line": 7756
+          "line": 11013,
+          "end_line": 11025
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7701,
-          "end_line": 7710
+          "line": 10958,
+          "end_line": 10989
         },
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 350,
-          "end_line": 375
+          "line": 529,
+          "end_line": 555
         }
       ]
     }
@@ -196,27 +196,27 @@
   "segments": [
     {
       "from": 160,
-      "to": 330,
+      "to": 368,
       "label": "雙軌寫入"
     },
     {
-      "from": 338,
-      "to": 571,
+      "from": 388,
+      "to": 576,
       "label": "輪替與自癒"
     },
     {
-      "from": 579,
-      "to": 835,
+      "from": 596,
+      "to": 852,
       "label": "讀取與重置"
     },
     {
-      "from": 843,
-      "to": 1035,
+      "from": 872,
+      "to": 1064,
       "label": "Session log"
     },
     {
-      "from": 1043,
-      "to": 1153,
+      "from": 1084,
+      "to": 1194,
       "label": "Activity"
     }
   ],
@@ -226,49 +226,50 @@
       "from": "bridge",
       "to": "wal",
       "y": 198,
-      "label": "append（RX，source=device）"
+      "label": "append（RX，source=device）",
+      "note": "Linux｜Windows： 低速可合併 ｜ 逐段"
     },
     {
       "id": "tx-append",
       "from": "bridge",
       "to": "wal",
-      "y": 228,
+      "y": 266,
       "label": "append（TX，已確認送出的 bytes）"
     },
     {
       "id": "wal-line",
       "from": "wal",
       "to": "walfiles",
-      "y": 258,
+      "y": 296,
       "label": "寫 raw.wal.ndjson（權威，一行 JSON）"
     },
     {
       "id": "mirror-line",
       "from": "wal",
       "to": "walfiles",
-      "y": 288,
+      "y": 326,
       "label": "寫 raw.mirror.log（可讀文字）"
     },
     {
       "id": "append-result",
       "from": "wal",
       "to": "bridge",
-      "y": 318,
+      "y": 356,
       "label": "回 seq／ok／loss_flag"
     },
     {
       "id": "rotate",
       "from": "wal",
       "to": "walfiles",
-      "y": 376,
+      "y": 426,
       "label": "輪替：改名為帶時戳的歸檔",
-      "note": "條件：現行檔達 64 MiB。 Linux｜Windows： EACCES／EBUSY ｜ winerror 5／32 時延後重試"
+      "note": "條件：現行檔達 64 MiB"
     },
     {
       "id": "recreate",
       "from": "wal",
       "to": "walfiles",
-      "y": 477,
+      "y": 482,
       "label": "重建現行檔並寫 META 紀錄",
       "note": "條件：檔案或目錄被外部刪除"
     },
@@ -276,7 +277,7 @@
       "id": "health-fanout",
       "from": "wal",
       "to": "fence",
-      "y": 533,
+      "y": 538,
       "label": "set_wal_unhealthy（health fanout）",
       "note": "條件：寫入或重建失敗"
     },
@@ -284,35 +285,35 @@
       "id": "tail-rpc",
       "from": "cli",
       "to": "service",
-      "y": 617,
+      "y": 634,
       "label": "log.tail_raw／tail_text／wal.range"
     },
     {
       "id": "tail-call",
       "from": "service",
       "to": "wal",
-      "y": 647,
-      "label": "tail_raw_with_meta（from_seq、COM、limit）"
+      "y": 664,
+      "label": "讀範圍或最後幾筆（COM、limit）"
     },
     {
       "id": "tail-read",
       "from": "wal",
       "to": "walfiles",
-      "y": 677,
+      "y": 694,
       "label": "讀現行 raw.wal.ndjson"
     },
     {
       "id": "tail-reply",
       "from": "service",
       "to": "cli",
-      "y": 707,
+      "y": 724,
       "label": "records 或 lines＋current_seq"
     },
     {
       "id": "reset-rpc",
       "from": "cli",
       "to": "service",
-      "y": 737,
+      "y": 754,
       "label": "wal.reset",
       "note": "條件：操作者要求重置"
     },
@@ -320,35 +321,35 @@
       "id": "reset-call",
       "from": "service",
       "to": "wal",
-      "y": 793,
+      "y": 810,
       "label": "reset"
     },
     {
       "id": "reset-archive",
       "from": "wal",
       "to": "walfiles",
-      "y": 823,
+      "y": 840,
       "label": "歸檔兩個現行檔，seq 歸零"
     },
     {
       "id": "log-rpc",
       "from": "cli",
       "to": "service",
-      "y": 881,
-      "label": "session.log_start／log_stop／log_status"
+      "y": 910,
+      "label": "log_start／log_stop／log_status"
     },
     {
       "id": "log-route",
       "from": "service",
       "to": "actor",
-      "y": 911,
+      "y": 940,
       "label": "LogStart／LogStop／LogStatus"
     },
     {
       "id": "log-open",
       "from": "actor",
       "to": "logfile",
-      "y": 941,
+      "y": 970,
       "label": "開檔（append）並掛上 capture",
       "note": "條件：log_start 且無 active capture"
     },
@@ -356,7 +357,7 @@
       "id": "log-write",
       "from": "bridge",
       "to": "logfile",
-      "y": 997,
+      "y": 1026,
       "label": "寫入清理後的 RX 文字",
       "note": "條件：capture 啟用且非前景命令期間"
     },
@@ -364,21 +365,21 @@
       "id": "activity-rpc",
       "from": "cli",
       "to": "service",
-      "y": 1081,
+      "y": 1122,
       "label": "session.activity"
     },
     {
       "id": "activity-route",
       "from": "service",
       "to": "actor",
-      "y": 1111,
+      "y": 1152,
       "label": "GetState"
     },
     {
       "id": "activity-reply",
       "from": "actor",
       "to": "service",
-      "y": 1141,
+      "y": 1182,
       "label": "session 狀態＋activity_classification"
     }
   ]

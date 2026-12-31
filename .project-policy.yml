@@ -47,24 +47,24 @@ code_paths:
 cli:
   - command: "./serialwrap"
     help_args: ["--help"]
-    reflected_in: "README.md"
+    reflected_in: "docs/cli-help.md"
     marker: "serialwrap-help"
-  # 群組 help（列出各群組子命令）——新增子命令但未同步 README 時 R-16 FAIL，補掉子命令層的漏記
+  # 群組 help（列出各群組子命令）——新增子命令但未同步 docs/cli-help.md 時 R-16 FAIL，補掉子命令層的漏記
   - command: "./serialwrap daemon"
     help_args: ["--help"]
-    reflected_in: "README.md"
+    reflected_in: "docs/cli-help.md"
     marker: "serialwrap-daemon-help"
   - command: "./serialwrap session"
     help_args: ["--help"]
-    reflected_in: "README.md"
+    reflected_in: "docs/cli-help.md"
     marker: "serialwrap-session-help"
   - command: "./serialwrap device"
     help_args: ["--help"]
-    reflected_in: "README.md"
+    reflected_in: "docs/cli-help.md"
     marker: "serialwrap-device-help"
   - command: "./serialwrap remote"
     help_args: ["--help"]
-    reflected_in: "README.md"
+    reflected_in: "docs/cli-help.md"
     marker: "serialwrap-remote-help"
 # OD-06：凡程式會輸出的 error_code 與 session last_error，都必須在 SKILL 有意義與處置。
 # 規則本體為 paulsha-conventions R-27（通用、不內建碼表）；引擎 pin 升級前由

@@ -42,6 +42,7 @@ RC_REQUIRED_MIN_VERSION = (0, 5, 3)
 NO_RC_WAIVERS = {
     "0.5.3": "2026-12-28 決定不做 RC：以同一份原始碼的本機正式包完成升級回滾、TestPilot、Windows 原生與實板檢查",
     "0.5.4": "2026-12-29 擁有者決定不做 RC：只含兩項小修正與容器長跑工具，各自的 PR 已通過完整 CI；0.5.3 長跑無新問題才發布",
+    "1.0.0": "2026-12-31 擁有者決定不做 RC：除一行 Windows doctor 修正外，產品程式碼與 Linux 兩塊實板 A/B 測過的相同；建好停在草稿，以同一份檔案完成檢查後才公開",
 }
 # G4／G5：Windows bundle 補傳最舊支援 v0.5.0；0.5.1 起含 com0com；0.5.3 起納入 Linux tar.xz 與雙平台 debug 符號資產。
 MIN_BACKFILL_VERSION = (0, 5, 0)

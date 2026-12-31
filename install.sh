@@ -25,7 +25,7 @@ usage() {
   --version X.Y.Z   安裝指定 release 版本；未指定時取最新 release（解析 releases/latest 的 redirect）。
   --bundle <路徑>   離線／開發安裝：<路徑> 為已解開的 bundle 目錄、bundle .tar.xz 或 .tar.gz，不下載。
                     開發者可先建 bundle：
-                      scripts/rust/mkbundle.sh --release-bundle --profile release --out <dir>
+                      scripts/rust/mkbundle.sh --release-bundle --profile release --stage 3 --out <dir>
   --                之後的參數原樣轉交給 `serialwrap setup`（未知參數亦會轉交，例如 --user、--on-demand）。
   -h, --help        顯示本說明。
 
@@ -492,7 +492,14 @@ remove_leftovers() {
   for home in "${PIPX_HOME:-}" "$HOME/.local/pipx" "$HOME/.local/share/pipx"; do
     [[ -n "$home" ]] && real="$(readlink -f -- "$home/venvs")" || continue
     for dir in "$real"/.serialwrap-removing.[0-9]*; do
+      # 只處理本腳本命名的目錄；使用者改過名的備份（例如 .123.bak）不動。
+      [[ "${dir##*/}" =~ ^\.serialwrap-removing\.[0-9]+$ ]] || continue
       [[ -d "$dir" && ! -L "$dir" && -z "$(venv_users "$dir")" ]] || continue
+      # 名稱相同也可能是使用者自己的目錄；認不出身分（含上次刪到一半的）就保留。
+      if ! venv_is_serialwrap "$dir"; then
+        log "無法確認是 pipx 安裝的 serialwrap，保留：$dir（不需要時請自行刪除）"
+        continue
+      fi
       rm -rf --one-file-system -- "$dir" || log "未能完整刪除，請自行檢查：$dir"
     done
   done

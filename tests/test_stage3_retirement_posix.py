@@ -497,6 +497,7 @@ class _ReleaseWorld:
         shutil.rmtree(self.src, ignore_errors=True)
         _git("clone", "--quiet", "--local", str(REPO), str(self.src), cwd=self.root)
         assert _git("rev-parse", "HEAD", cwd=self.src) == _git("rev-parse", "HEAD"), "複本 HEAD 必須等於目前 HEAD"
+        self._commit_pre_retirement_metadata()
         assert _git("status", "--porcelain", "--untracked-files=all", cwd=self.src) == "", "複本必須是乾淨工作樹"
 
         started = time.monotonic()
@@ -520,6 +521,24 @@ class _ReleaseWorld:
         assert pair.returncode == 0, (
             f"mk_ab_pair 失敗（rc={pair.returncode}）：{pair.stdout.strip()[-800:]} {pair.stderr.strip()[-1200:]}"
         )
+
+    def _commit_pre_retirement_metadata(self) -> None:
+        """repo 已退役時，在複本多做一個只把 ``retired`` 改回 false 的 commit。
+
+        同版 Python 包（A 側）只能由退役前的來源樹建出：退役後規則表不放行 Stage 1 的正式建包，那是正確行為
+        （由 `test_mkbundle_ordinary_build_applies_bundle_plan` 驗）。B 也由同一個 commit 建，配對工具才會接受兩側。
+        """
+        rel = RETIREMENT_METADATA.relative_to(REPO).as_posix()
+        path = self.src / rel
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+        if metadata["retired"] is False:
+            return
+        head = _git("rev-parse", "HEAD", cwd=self.src).strip()
+        path.write_text(json.dumps({**metadata, "retired": False}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        _git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+             "commit", "--quiet", "-m", "test: 退役前的來源樹", "--", rel, cwd=self.src)
+        assert _git("rev-parse", "HEAD^", cwd=self.src).strip() == head
+        assert _git("diff", "--name-only", "HEAD^", "HEAD", cwd=self.src).split() == [rel], "只能改退役 metadata"
 
     def selftest_report(self) -> Path:
         """以真實 bridge 自測（posix-pty 端點）產生合格報告；adapter 與 runner 要求它對本 repo 的工具樹合格。"""

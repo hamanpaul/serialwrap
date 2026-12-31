@@ -2625,7 +2625,7 @@ def test_run_upgrade_dry_run_lists_both_modes_and_isolation(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     out = r.stdout
     assert "git archive v0.3.2" in out
-    assert f"--release-bundle --stage 2 --profile release --version-override {NEW_VERSION}" in out
+    assert f"--release-bundle --stage 3 --profile release --version-override {NEW_VERSION}" in out
     assert "pip download --only-binary=:all:" in out
     assert "--network none" in out
     assert f"SW_UPGRADE_NEW_VERSION={NEW_VERSION}" in out
@@ -2753,7 +2753,8 @@ def test_evidence_entry_refuses_dirty_source_before_side_effects(tmp_path, scrip
     out = repo / "target" / "evidence"
     args = ["--out", str(out)]
     if script.name == "mkbundle.sh":
-        args += ["--release-bundle", "--profile", "release"]
+        # Stage 3 在退役前後都是規則表允許的正式候選；舊形狀退役後會先被規則表擋下，走不到工作樹檢查。
+        args += ["--release-bundle", "--stage", "3", "--profile", "release"]
     result = subprocess.run(["bash", str(entry), *args], cwd=repo, capture_output=True, text=True,
                             timeout=30, env=dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}"))
     assert result.returncode == 3, result.stdout + result.stderr
@@ -2809,9 +2810,9 @@ def test_run_upgrade_dry_run_builds_bundle_with_system_python312_venv(tmp_path):
     assert "pyyaml==6.0.3" in pip and "jsonschema==4.10.3" in pip, pip
     mk = next(line for line in lines if "mkbundle.sh" in line)
     assert mk.startswith(f"+ env PATH={work}/build-venv/bin:"), mk
-    assert f"--release-bundle --stage 2 --profile release --version-override {NEW_VERSION}" in mk
-    check = next(line for line in lines if "pyvenv.cfg" in line)
-    assert "home = /usr/bin" in check and "include-system-site-packages = false" in check, check
+    assert f"--release-bundle --stage 3 --profile release --version-override {NEW_VERSION}" in mk
+    check = next(line for line in lines if line.startswith("+ require"))
+    assert check == f"+ require no {work}/bundle-{NEW_VERSION}/versions/{NEW_VERSION}/py", check
     assert lines.index(check) > lines.index(mk)
 
 
@@ -2871,6 +2872,72 @@ def test_run_upgrade_rejects_bundle_runtime_not_bound_to_usr_bin(tmp_path, cfg):
     assert "pyvenv.cfg" in r.stderr, r.stderr
     calls = _docker_calls(log)
     assert not [c for c in calls if c.split()[:1] in (["build"], ["run"], ["exec"])], calls
+
+
+_RETIRED_MARK = {"stage": "3", "retirement": {"python_daemon": "removed"},
+                 "components": {"daemon": {"state_schema": "python-state-v0"}}}
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("retired,stage,check", [
+    (False, 2, "py/pyvenv.cfg: home = /usr/bin, include-system-site-packages = false"),
+    (True, 3, "require no "),
+], ids=["with_python", "retired"])
+def test_run_upgrade_builds_the_shape_the_retirement_switch_selects(tmp_path, retired, stage, check):
+    """自備 metadata 的來源樹：建包 stage 與隨後的 runtime 檢查都跟著 `retired`。"""
+    repo = tmp_path / "repo"
+    for rel in ("scripts/docker", "scripts/rust", "tools/stage3"):
+        shutil.copytree(REPO / rel, repo / rel, ignore=shutil.ignore_patterns("__pycache__"))
+    for rel in ("VERSION", "tools/__init__.py"):
+        shutil.copy2(REPO / rel, repo / rel)
+    metadata = json.loads((REPO / "packaging" / "python_daemon_retirement.json").read_text(encoding="utf-8"))
+    (repo / "packaging").mkdir()
+    (repo / "packaging" / "python_daemon_retirement.json").write_text(
+        json.dumps({**metadata, "retired": retired}), encoding="utf-8")
+    r = subprocess.run(["bash", str(repo / "scripts/docker/run-upgrade.sh"), "--dry-run", "--out", str(tmp_path / "ev")],
+                       cwd=repo, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = r.stdout.splitlines()
+    build = next(i for i, line in enumerate(lines) if "mkbundle.sh" in line)
+    require = next(i for i, line in enumerate(lines) if line.startswith("+ require"))
+    assert f"--release-bundle --stage {stage} " in lines[build] and check in lines[require], r.stdout
+    assert build < require
+    # 指定 --bundle 時看那一包的形狀，不看來源的退役設定。
+    vdir = tmp_path / "given" / "versions" / NEW_VERSION
+    vdir.mkdir(parents=True)
+    for marker, wanted in ((_RETIRED_MARK, f"require no {vdir}/py"), ({}, f"require {vdir}/py/pyvenv.cfg")):
+        (vdir / "release-manifest.json").write_text(json.dumps(marker), encoding="utf-8")
+        r = subprocess.run(["bash", str(repo / "scripts/docker/run-upgrade.sh"), "--dry-run", "--out", str(tmp_path / "ev"),
+                            "--bundle", str(tmp_path / "given")], cwd=repo, capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0 and wanted in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("marker,has_py,message", [
+    (_RETIRED_MARK, True, "標記不含 Python daemon，卻有"),
+    ({**_RETIRED_MARK, "retirement": None}, False, "pyvenv.cfg"),
+    ({**_RETIRED_MARK, "stage": "rust-2"}, False, "pyvenv.cfg"),
+    ({**_RETIRED_MARK, "components": {"daemon": {}}}, False, "pyvenv.cfg"),
+    ({**_RETIRED_MARK, "dev_build": True}, False, "pyvenv.cfg"),
+], ids=["marked_but_has_py", "no_marker", "stage2_label", "no_state_schema", "dev_build"])
+def test_run_upgrade_rejects_bundle_with_inconsistent_retirement(tmp_path, marker, has_py, message):
+    """只有標記完整且沒有 py/ 的 bundle 免查 runtime；其餘在建映像之前 rc=3。"""
+    bindir, log = _fake_docker(tmp_path)
+    vdir = tmp_path / "bundle" / "versions" / NEW_VERSION
+    vdir.mkdir(parents=True)
+    if has_py:
+        (vdir / "py").mkdir()
+    (vdir / "release-manifest.json").write_text(json.dumps({"bundle_version": NEW_VERSION, **marker}), encoding="utf-8")
+    wheel = tmp_path / "serialwrap-0.3.2-py3-none-any.whl"
+    wheel.write_bytes(b"")
+    env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
+    r = subprocess.run(["bash", str(RUN_UPGRADE), "--out", str(tmp_path / "ev"), "--wheel", str(wheel),
+                        "--bundle", str(tmp_path / "bundle")],
+                       cwd=REPO, capture_output=True, text=True, timeout=120, env=env)
+    assert r.returncode == 3 and message in r.stderr, r.stdout + r.stderr
+    assert not [c for c in _docker_calls(log) if c.split()[:1] in (["build"], ["run"], ["exec"])]
 
 
 @pytest.mark.core_portable
@@ -3074,6 +3141,22 @@ def _install_body(**install):
 def test_judge_install_sh(kwargs, verdict):
     args = {"rc": 0, "body": _install_body(), "output": "可執行 `pipx uninstall serialwrap` 移除舊版",
             "pipx_venv_left": True, "leftover_tmp": []}
+    args.update(kwargs)
+    r = uc.judge_install_sh("install_sh_upgrade", **args)
+    assert r["verdict"] == verdict, r
+
+
+@pytest.mark.core_portable
+@pytest.mark.memory_only
+@pytest.mark.parametrize("kwargs,verdict", [
+    ({}, "PASS"),
+    ({"pipx_venv_left": True}, "FAIL"),
+    ({"output": "可執行 `pipx uninstall serialwrap` 移除舊版"}, "FAIL"),
+    ({"rc": 1}, "FAIL"),
+], ids=["removed", "still_there", "hint_only", "rc"])
+def test_judge_install_sh_of_retired_bundle_requires_pipx_removed(kwargs, verdict):
+    args = {"rc": 0, "body": _install_body(), "output": "已移除舊版 pipx 安裝（legacy pipx install removed）：/x",
+            "pipx_venv_left": False, "leftover_tmp": [], "retired": True}
     args.update(kwargs)
     r = uc.judge_install_sh("install_sh_upgrade", **args)
     assert r["verdict"] == verdict, r

@@ -65,9 +65,13 @@ def test_operator_guides_describe_the_same_commands():
     guide = _read("docs/share-uart.md")
     row = next(line for line in guide.splitlines() if line.startswith("| W5 |"))
     assert "尚未實作" not in row
-    for text in (guide, _read("README.md")):
+    # 操作細節在 docs/share.md；README 只留入口與連結。
+    for text in (guide, _read("docs/share.md")):
         for command in ("serialwrap share COM5", "serialwrap share stop", "serialwrap share status", "--keep-log", "--discard-log"):
             assert command in text, command
+    readme = _read("README.md")
+    for section in (readme[:readme.index("\n## 繁體中文\n")], readme[readme.index("\n## 繁體中文\n"):]):
+        assert "serialwrap share COM5" in section and "](docs/share.md)" in section
 
 
 def test_shared_hosts_are_told_to_keep_the_code_out_of_argv():

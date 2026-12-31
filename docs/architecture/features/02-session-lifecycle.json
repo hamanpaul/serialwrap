@@ -9,7 +9,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
       "provider": "github",
-      "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+      "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635"
     },
     "subtitle": "Rust session 由開埠、登入與 nonce 驗證進入 READY；以 quiet、重探、自測與救援管理開機及失去 prompt 後的恢復。"
   },
@@ -21,8 +21,8 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 60,
-          "end_line": 77
+          "line": 65,
+          "end_line": 82
         }
       ]
     },
@@ -33,18 +33,18 @@
       "sources": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 777,
-          "end_line": 789
+          "line": 786,
+          "end_line": 798
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 923,
-          "end_line": 938
+          "line": 939,
+          "end_line": 954
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 952,
-          "end_line": 963
+          "line": 968,
+          "end_line": 979
         }
       ]
     },
@@ -56,18 +56,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 2295,
-          "end_line": 2302
+          "line": 3211,
+          "end_line": 3218
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5434,
-          "end_line": 5458
+          "line": 8013,
+          "end_line": 8054
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5364,
-          "end_line": 5392
+          "line": 7818,
+          "end_line": 7857
         }
       ]
     },
@@ -79,18 +79,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/actor.rs",
-          "line": 478,
-          "end_line": 494
+          "line": 620,
+          "end_line": 646
         },
         {
           "path": "crates/sw-core/src/actor.rs",
-          "line": 543,
-          "end_line": 558
+          "line": 744,
+          "end_line": 782
         },
         {
           "path": "crates/sw-core/src/actor.rs",
-          "line": 777,
-          "end_line": 788
+          "line": 1251,
+          "end_line": 1257
         }
       ]
     },
@@ -102,13 +102,13 @@
       "sources": [
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 148,
-          "end_line": 158
+          "line": 209,
+          "end_line": 228
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5392,
-          "end_line": 5414
+          "line": 7882,
+          "end_line": 7914
         },
         {
           "path": "crates/sw-core/src/login_run.rs",
@@ -125,18 +125,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 124,
-          "end_line": 132
+          "line": 205,
+          "end_line": 211
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 383,
-          "end_line": 404
+          "line": 636,
+          "end_line": 656
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 413,
-          "end_line": 415
+          "line": 693,
+          "end_line": 695
         }
       ]
     },
@@ -148,18 +148,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 691,
-          "end_line": 715
+          "line": 9216,
+          "end_line": 9244
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1089
+          "line": 1912,
+          "end_line": 1934
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 526,
-          "end_line": 535
+          "line": 8919,
+          "end_line": 8938
         }
       ]
     },
@@ -170,13 +170,13 @@
       "sources": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1085
+          "line": 1926,
+          "end_line": 1930
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 486,
-          "end_line": 492
+          "line": 8438,
+          "end_line": 8475
         }
       ]
     }
@@ -184,32 +184,32 @@
   "segments": [
     {
       "from": 160,
-      "to": 466,
+      "to": 488,
       "label": "附掛與開埠"
     },
     {
-      "from": 480,
-      "to": 852,
+      "from": 502,
+      "to": 962,
       "label": "登入與就緒驗證"
     },
     {
-      "from": 866,
-      "to": 1095,
+      "from": 976,
+      "to": 1249,
       "label": "條件分支：靜默與自動重探"
     },
     {
-      "from": 1109,
-      "to": 1338,
+      "from": 1263,
+      "to": 1536,
       "label": "條件分支：顯式救援"
     },
     {
-      "from": 1352,
-      "to": 1570,
+      "from": 1550,
+      "to": 1779,
       "label": "條件分支：健康自測"
     },
     {
-      "from": 1584,
-      "to": 1898,
+      "from": 1793,
+      "to": 2184,
       "label": "條件分支：重開機後恢復"
     }
   ],
@@ -218,8 +218,8 @@
       "id": "attach",
       "from": "cli",
       "to": "service",
-      "y": 176,
       "label": "送出 session.attach",
+      "y": 176,
       "variant": "default",
       "note": "Linux｜Windows： Unix socket｜TCP"
     },
@@ -227,8 +227,8 @@
       "id": "resolve-attach",
       "from": "service",
       "to": "sessions",
-      "y": 220,
       "label": "解析並路由附掛",
+      "y": 231,
       "variant": "default",
       "note": "selector 查無時不建立 session"
     },
@@ -236,8 +236,8 @@
       "id": "dispatch-attach",
       "from": "sessions",
       "to": "session",
-      "y": 275,
       "label": "傳遞 SessionAttach",
+      "y": 286,
       "variant": "default",
       "note": "已附掛不重開； RELEASED 改用 device.attach"
     },
@@ -245,8 +245,8 @@
       "id": "open-bridge",
       "from": "session",
       "to": "sessions",
-      "y": 341,
       "label": "委派 OpenBridge",
+      "y": 352,
       "variant": "default",
       "note": "Linux｜Windows： flock 加 TIOCEXCL｜零分享 CreateFileW"
     },
@@ -254,8 +254,8 @@
       "id": "bridge-opened",
       "from": "sessions",
       "to": "session",
-      "y": 418,
       "label": "回報 BridgeOpened",
+      "y": 429,
       "variant": "default",
       "note": "開埠成功不等於 READY；回 ok 不表示已登入"
     },
@@ -263,8 +263,8 @@
       "id": "start-login",
       "from": "session",
       "to": "sessions",
-      "y": 496,
       "label": "委派 StartLogin",
+      "y": 518,
       "variant": "default",
       "note": "條件：非 passthrough 且 quiet 不擋"
     },
@@ -272,8 +272,8 @@
       "id": "launch-login",
       "from": "sessions",
       "to": "login",
-      "y": 562,
       "label": "啟動登入計畫",
+      "y": 584,
       "variant": "default",
       "note": "登入執行緒不經 OpRunner"
     },
@@ -281,8 +281,8 @@
       "id": "login-io",
       "from": "login",
       "to": "bridge",
-      "y": 606,
       "label": "探測、登入及驗證",
+      "y": 639,
       "variant": "default",
       "note": "依序：找 prompt、帳密、 post_login_cmd、 nonce"
     },
@@ -290,8 +290,8 @@
       "id": "write-login",
       "from": "bridge",
       "to": "target",
-      "y": 661,
       "label": "提交登入位元組",
+      "y": 716,
       "variant": "default",
       "note": "登入 TX 共用唯一 writer"
     },
@@ -299,8 +299,8 @@
       "id": "read-login",
       "from": "target",
       "to": "bridge",
-      "y": 716,
       "label": "接收回應並更新視窗",
+      "y": 771,
       "variant": "default",
       "note": "在共享 RX 視窗比對 nonce 與 prompt"
     },
@@ -308,17 +308,17 @@
       "id": "login-finished",
       "from": "login",
       "to": "session",
-      "y": 760,
       "label": "回報 LoginFinished",
+      "y": 837,
       "variant": "default",
-      "note": "Ready 轉 READY； NotReady 留 ATTACHED"
+      "note": "Ready 轉 READY；prompt／登入類失敗留 ATTACHED"
     },
     {
       "id": "ready-notify",
       "from": "session",
       "to": "sessions",
-      "y": 804,
       "label": "通報 SessionReady",
+      "y": 914,
       "variant": "default",
       "note": "之後的命令見 01-command-exec"
     },
@@ -326,17 +326,17 @@
       "id": "boot-rx",
       "from": "bridge",
       "to": "session",
-      "y": 882,
       "label": "轉送 RX 並更新靜默",
+      "y": 992,
       "variant": "default",
-      "note": "條件：偵測到 boot banner； quiet 180 秒"
+      "note": "條件：偵測到 boot banner；quiet 180 秒"
     },
     {
       "id": "passthrough-ready",
       "from": "session",
       "to": "sessions",
-      "y": 926,
       "label": "靜默後通報就緒",
+      "y": 1058,
       "variant": "default",
       "note": "條件： passthrough 連續 30 秒無 RX"
     },
@@ -344,26 +344,26 @@
       "id": "auto-reprobe",
       "from": "session",
       "to": "sessions",
-      "y": 992,
       "label": "委派重探或重新附掛",
+      "y": 1124,
       "variant": "default",
-      "note": "條件： RX 安靜 3 秒；退避 2 秒倍增至 15 秒、最多 10 次"
+      "note": "條件：RX 安靜 3 秒，或 log 不停滿 30 秒"
     },
     {
       "id": "reprobe-finished",
       "from": "login",
       "to": "session",
-      "y": 1047,
       "label": "回報重探驗證結果",
+      "y": 1190,
       "variant": "default",
-      "note": "成功清 quiet；失敗進退避"
+      "note": "成功清 quiet；停在 bootloader 就不再重探"
     },
     {
       "id": "recover-route",
       "from": "service",
       "to": "sessions",
-      "y": 1125,
       "label": "路由 session.recover",
+      "y": 1279,
       "variant": "default",
       "note": "條件：另行呼叫 session.recover"
     },
@@ -371,8 +371,8 @@
       "id": "recover-dispatch",
       "from": "sessions",
       "to": "session",
-      "y": 1180,
       "label": "傳遞 Recover 並選計畫",
+      "y": 1334,
       "variant": "default",
       "note": "依狀態選重新附掛、重探、 clear 或救援鍵"
     },
@@ -380,17 +380,17 @@
       "id": "recover-effects",
       "from": "session",
       "to": "sessions",
-      "y": 1246,
       "label": "委派救援計畫效果",
+      "y": 1400,
       "variant": "default",
-      "note": "READY 救援： Ctrl-C 再 Ctrl-D，各等至多 2 秒"
+      "note": "READY 救援鍵依 profile，預設只送 Ctrl-C"
     },
     {
       "id": "recover-finished",
       "from": "runner",
       "to": "session",
-      "y": 1290,
       "label": "回報救援鍵結果",
+      "y": 1466,
       "variant": "default",
       "note": "成功回 PROMPT_TIMEOUT_RECOVERED，不重送命令"
     },
@@ -398,8 +398,8 @@
       "id": "self-test-route",
       "from": "service",
       "to": "sessions",
-      "y": 1368,
       "label": "路由 session.self_test",
+      "y": 1566,
       "variant": "default",
       "note": "條件：另行呼叫 session.self_test"
     },
@@ -407,17 +407,17 @@
       "id": "self-test-classify",
       "from": "sessions",
       "to": "session",
-      "y": 1423,
       "label": "傳遞 SelfTest 並分類",
+      "y": 1621,
       "variant": "default",
-      "note": "多數狀態零 TX 直接回分類"
+      "note": "忙碌、停滯等狀態零 TX 直接回分類"
     },
     {
       "id": "self-test-probe",
       "from": "session",
       "to": "sessions",
-      "y": 1478,
       "label": "委派 SelfTestProbe",
+      "y": 1676,
       "variant": "default",
       "note": "條件：分類為 NeedProbe"
     },
@@ -425,17 +425,17 @@
       "id": "self-test-finished",
       "from": "runner",
       "to": "session",
-      "y": 1522,
       "label": "回報自測分類結果",
+      "y": 1731,
       "variant": "default",
-      "note": "失敗回 RX_FLOOD 或 TARGET_UNRESPONSIVE"
+      "note": "執行標記與 prompt 齊備才算 OK"
     },
     {
       "id": "reboot-tx",
       "from": "runner",
       "to": "bridge",
-      "y": 1600,
       "label": "提交重開機命令",
+      "y": 1809,
       "variant": "default",
       "note": "條件：命令走 run_reboot（見 01-command-exec）"
     },
@@ -443,8 +443,8 @@
       "id": "reboot-tx-settled",
       "from": "bridge",
       "to": "session",
-      "y": 1666,
       "label": "回報 UartTxCompleted",
+      "y": 1875,
       "variant": "default",
       "note": "actor 設 180 秒 quiet 與再確認"
     },
@@ -452,8 +452,8 @@
       "id": "reboot-expected",
       "from": "runner",
       "to": "session",
-      "y": 1721,
       "label": "回報重開機等待結果",
+      "y": 1930,
       "variant": "default",
       "note": "未回 prompt： status=recovering，清佇列"
     },
@@ -461,8 +461,8 @@
       "id": "reboot-relogin",
       "from": "session",
       "to": "sessions",
-      "y": 1765,
       "label": "委派重開機後登入",
+      "y": 2007,
       "variant": "default",
       "note": "條件： RECOVERING 且 quiet 不擋；重用登入執行緒"
     },
@@ -470,8 +470,8 @@
       "id": "reboot-login-finished",
       "from": "login",
       "to": "session",
-      "y": 1820,
       "label": "回報恢復登入結果",
+      "y": 2073,
       "variant": "default",
       "note": "成功回 READY；期限到留 ATTACHED 或 DETACHED"
     },
@@ -479,8 +479,8 @@
       "id": "reboot-ready",
       "from": "session",
       "to": "sessions",
-      "y": 1864,
       "label": "通報恢復完成",
+      "y": 2139,
       "variant": "default",
       "note": "已清掉的命令不會自動重送"
     }

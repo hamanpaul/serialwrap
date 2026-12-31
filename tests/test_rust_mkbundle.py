@@ -1093,48 +1093,21 @@ def test_release_feature_guard_rejects_test_fakes_feature_args(recorded: str):
 
 
 def test_release_bundle_build_does_not_enable_test_fakes(tmp_path):
-    """正式 bundle 的 cargo invocation 不得啟用 setup 故障注入 feature。"""
-    fake_bin = tmp_path / "fake-bin"
-    fake_bin.mkdir()
-    cargo_args = tmp_path / "cargo-args"
-    fake_rustc = fake_bin / "rustc"
-    fake_rustc.write_text("#!/bin/sh\nprintf 'host: x86_64-unknown-linux-gnu\\n'\n", encoding="utf-8")
-    fake_rustc.chmod(0o755)
-    fake_git = fake_bin / "git"
-    fake_git.write_text(
-        "#!/bin/sh\n"
-        "case \"$*\" in\n"
-        "  *'status --porcelain --untracked-files=all'*) exit 0 ;;\n"
-        "  *'rev-parse HEAD:contracts'*) printf '1111111111111111111111111111111111111111\\n' ;;\n"
-        "  *'rev-parse HEAD'*) printf '2222222222222222222222222222222222222222\\n' ;;\n"
-        "  *) exec /usr/bin/git \"$@\" ;;\n"
-        "esac\n",
-        encoding="utf-8",
-    )
-    fake_git.chmod(0o755)
-    fake_cargo = fake_bin / "cargo"
-    fake_cargo.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SW_CARGO_ARGS\"\nexit 0\n", encoding="utf-8")
-    fake_cargo.chmod(0o755)
-    env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}", SW_CARGO_ARGS=str(cargo_args),
-               CARGO_TARGET_DIR=str(tmp_path / "cargo-target"))
+    """正式 bundle 的每一次 cargo 呼叫（daemon、CLI、分享連線端）都不得啟用 setup 故障注入 feature。"""
+    result, trace = _run_release_bundle_with_fake_cargo(tmp_path, str(tmp_path / "cargo-target"))
 
-    result = subprocess.run(
-        [str(MKBUNDLE), "--release-bundle", "--profile", "release", "--out", str(tmp_path / "release")],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
-    )
-
-    assert cargo_args.is_file(), result.stderr
-    args = cargo_args.read_text(encoding="utf-8")
-    _assert_release_cargo_omits_test_fakes(args)
-    assert "--release" in args
-    assert result.returncode != 0, "fake cargo 未產生 binaries，後續 bundle 組裝應 fail-closed"
+    assert trace.is_file(), result.stderr
+    calls = trace.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 3, calls
+    for call in calls:
+        args = "\n".join(call.removeprefix("ARGV=").split())
+        _assert_release_cargo_omits_test_fakes(args)
+        assert "--release" in args
+    assert result.returncode != 0, "fake cargo 未產生 CLI 與分享連線端，後續 bundle 組裝應 fail-closed"
 
 
 def test_formal_stage2_build_passes_version_to_rust_daemon(tmp_path: Path) -> None:
-    """正式 Stage 2 的第一段 Rust daemon build 必須使用 bundle 版本覆寫。"""
+    """正式候選（Python daemon 退役後為 Stage 3；與 Stage 2 同一段）的第一段 Rust daemon build 必須使用 bundle 版本覆寫。"""
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     trace = tmp_path / "cargo-trace"
@@ -1176,11 +1149,11 @@ def test_formal_stage2_build_passes_version_to_rust_daemon(tmp_path: Path) -> No
             "--profile",
             "release",
             "--stage",
-            "2",
+            "3",
             "--version-override",
             "0.5.0",
             "--out",
-            str(tmp_path / "release-stage2"),
+            str(tmp_path / "release-stage3"),
         ],
         capture_output=True,
         text=True,
@@ -1195,8 +1168,11 @@ def test_formal_stage2_build_passes_version_to_rust_daemon(tmp_path: Path) -> No
     assert result.returncode != 0, "fake cargo 未產生 daemon，後續 bundle 組裝應 fail-closed"
 
 
-def _run_release_bundle_stage1_with_fake_cargo(tmp_path: Path, target_dir: str) -> tuple[subprocess.CompletedProcess, Path]:
-    """Stage 1 正式候選依序呼叫 daemon、CLI、分享連線端三次 cargo；假 cargo 不產生執行檔，只留下逐次的 argv 軌跡。"""
+def _run_release_bundle_with_fake_cargo(tmp_path: Path, target_dir: str) -> tuple[subprocess.CompletedProcess, Path]:
+    """正式候選（Stage 3）依序呼叫 daemon、CLI、分享連線端三次 cargo；假 cargo 留下逐次的 argv 軌跡。
+
+    只替 daemon 放一個真的 ELF（建包在下一次 cargo 之前就要剝除它並取指紋），CLI 與分享連線端都不產生，組裝必然中止。
+    """
     fake_bin = tmp_path / "fake-bin"
     fake_bin.mkdir()
     trace = tmp_path / "cargo-trace"
@@ -1211,12 +1187,18 @@ def _run_release_bundle_stage1_with_fake_cargo(tmp_path: Path, target_dir: str) 
         "esac\n",
         encoding="utf-8",
     )
-    (fake_bin / "cargo").write_text("#!/bin/sh\nprintf 'ARGV=%s\\n' \"$*\" >> \"$SW_CARGO_TRACE\"\nexit 0\n", encoding="utf-8")
+    (fake_bin / "cargo").write_text(
+        "#!/bin/sh\nprintf 'ARGV=%s\\n' \"$*\" >> \"$SW_CARGO_TRACE\"\n"
+        "case \"$*\" in\n"
+        "  'build -p sw-daemon '*) mkdir -p \"$CARGO_TARGET_DIR/release\" && cp /bin/true \"$CARGO_TARGET_DIR/release/serialwrapd\" ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
     for name in ("rustc", "git", "cargo"):
         (fake_bin / name).chmod(0o755)
     env = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ['PATH']}", SW_CARGO_TRACE=str(trace), CARGO_TARGET_DIR=target_dir)
     result = subprocess.run(
-        [str(MKBUNDLE), "--release-bundle", "--profile", "release", "--stage", "1", "--out", str(tmp_path / "release-stage1")],
+        [str(MKBUNDLE), "--release-bundle", "--profile", "release", "--stage", "3", "--out", str(tmp_path / "release-stage3")],
         capture_output=True,
         text=True,
         env=env,
@@ -1231,7 +1213,7 @@ def test_release_bundle_remaps_workspace_and_target_paths_in_every_cargo_call(tm
     設定用 `target.<host>.rustflags`（與 .cargo/config.toml 的 ICF／RELR 同一個鍵，陣列會合併；`build.rustflags` 會被前者蓋掉），
     且工作樹先於 target 目錄（target 在工作樹之內時，rustc 取最後符合的那條，較窄的 target 才不被工作樹吃掉）。"""
     target_dir = str(tmp_path / "cargo-target")
-    result, trace = _run_release_bundle_stage1_with_fake_cargo(tmp_path, target_dir)
+    result, trace = _run_release_bundle_with_fake_cargo(tmp_path, target_dir)
     assert trace.is_file(), result.stderr
     calls = trace.read_text(encoding="utf-8").splitlines()
     assert len(calls) == 3, calls
@@ -1246,7 +1228,7 @@ def test_release_bundle_remaps_workspace_and_target_paths_in_every_cargo_call(tm
 
 def test_release_bundle_rejects_paths_that_cannot_be_quoted_in_the_remap_config(tmp_path: Path) -> None:
     """路徑含雙引號或反斜線時無法安全放進 TOML 字串：在任何 cargo 呼叫之前就停止，不得默默略過 remap。"""
-    result, trace = _run_release_bundle_stage1_with_fake_cargo(tmp_path, str(tmp_path / 'cargo"target'))
+    result, trace = _run_release_bundle_with_fake_cargo(tmp_path, str(tmp_path / 'cargo"target'))
     assert result.returncode == 2, result.stderr
     assert not trace.exists(), "不得已呼叫 cargo"
     assert "remap" in result.stderr

@@ -64,7 +64,7 @@ RUST_LINUX_CARGO_COMMANDS = [
 RUST_LINUX_BLACKBOX_COMMANDS = [
     "/usr/bin/python3.12 -m venv target/ci-system-python",
     "mkdir -p /mnt/sw-tmp/pt",
-    "scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out target/s24-bundle",
+    "scripts/rust/mkbundle.sh --release-bundle --stage 3 --profile release --out target/s24-bundle",
     "set -euo pipefail",
     "source scripts/rust/gate_prereqs.sh --ci",
     (

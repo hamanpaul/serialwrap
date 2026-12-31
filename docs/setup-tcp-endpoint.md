@@ -34,7 +34,7 @@ serialwrap setup --on-demand
   同模式刷新不同：服務 active 且 daemon 載入的程式碼指紋與剛安裝的不同時
   （例如 `pipx install --force` 之後），setup 會 restart 服務讓 daemon 換新碼，
   `--no-restart` 可略過；on-demand 不受影響，詳見
-  [serialwrap-spec §8.7](serialwrap-spec.md)。
+  [serialwrap-spec §8.8](serialwrap-spec.md)。
 - **win backend**：不套用 POSIX 保存例外；測試只覆蓋此排除分支，並非
   Windows 原生端到端驗證。
 - **Unix、缺值或無法解析的 endpoint**：仍寫本機預設；本次不是保存所有

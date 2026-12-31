@@ -8,7 +8,7 @@
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
-      "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347",
+      "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635",
       "provider": "github"
     }
   },
@@ -21,18 +21,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 228,
-          "end_line": 322
+          "line": 482,
+          "end_line": 576
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 646,
-          "end_line": 680
+          "line": 1052,
+          "end_line": 1086
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3411,
-          "end_line": 3509
+          "line": 4983,
+          "end_line": 5081
         }
       ],
       "pos": [
@@ -52,18 +52,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1049,
-          "end_line": 1137
+          "line": 1866,
+          "end_line": 1888
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 482,
-          "end_line": 566
+          "line": 8393,
+          "end_line": 8479
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 651,
-          "end_line": 665
+          "line": 8911,
+          "end_line": 8965
         }
       ],
       "pos": [
@@ -79,22 +79,22 @@
       "id": "capture",
       "type": "database",
       "label": "BackgroundCapture",
-      "sublabel": "後續 RX／result-tail",
+      "sublabel": "後續 RX／落地檔",
       "sources": [
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 117,
-          "end_line": 136
+          "line": 143,
+          "end_line": 171
         },
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 181,
-          "end_line": 189
+          "line": 229,
+          "end_line": 260
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 812,
-          "end_line": 821
+          "line": 1791,
+          "end_line": 1800
         }
       ],
       "pos": [
@@ -114,18 +114,18 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/client.rs",
-          "line": 62,
-          "end_line": 74
+          "line": 64,
+          "end_line": 76
         },
         {
           "path": "crates/sw-cli/src/client.rs",
-          "line": 194,
-          "end_line": 239
+          "line": 196,
+          "end_line": 243
         },
         {
           "path": "crates/sw-cli/src/client.rs",
-          "line": 319,
-          "end_line": 343
+          "line": 324,
+          "end_line": 356
         }
       ],
       "pos": [
@@ -145,18 +145,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 81,
-          "end_line": 98
+          "line": 265,
+          "end_line": 288
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 269,
-          "end_line": 298
+          "line": 520,
+          "end_line": 552
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 324,
-          "end_line": 353
+          "line": 578,
+          "end_line": 598
         }
       ],
       "pos": [
@@ -181,13 +181,13 @@
         },
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 875,
-          "end_line": 900
+          "line": 1740,
+          "end_line": 1770
         },
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 964,
-          "end_line": 1000
+          "line": 1837,
+          "end_line": 1873
         }
       ],
       "pos": [
@@ -207,18 +207,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 8515,
-          "end_line": 8527
+          "line": 12569,
+          "end_line": 12581
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1219,
-          "end_line": 1233
+          "line": 1654,
+          "end_line": 1672
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1280,
-          "end_line": 1299
+          "line": 1748,
+          "end_line": 1771
         }
       ],
       "pos": [
@@ -243,13 +243,13 @@
         },
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 392,
-          "end_line": 414
+          "line": 532,
+          "end_line": 554
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 138,
-          "end_line": 139
+          "line": 149,
+          "end_line": 150
         }
       ],
       "pos": [
@@ -279,8 +279,8 @@
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 355,
-          "end_line": 379
+          "line": 391,
+          "end_line": 409
         }
       ],
       "pos": [
@@ -305,13 +305,13 @@
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 117,
-          "end_line": 157
+          "line": 172,
+          "end_line": 248
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 710,
-          "end_line": 771
+          "line": 1095,
+          "end_line": 1109
         }
       ],
       "pos": [
@@ -331,18 +331,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 87,
-          "end_line": 134
+          "line": 153,
+          "end_line": 207
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 322,
-          "end_line": 400
+          "line": 682,
+          "end_line": 760
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 474,
-          "end_line": 567
+          "line": 848,
+          "end_line": 976
         }
       ],
       "pos": [
@@ -362,18 +362,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/file_transfer/op_port.rs",
-          "line": 24,
-          "end_line": 27
+          "line": 29,
+          "end_line": 32
         },
         {
           "path": "crates/sw-core/src/file_transfer/op_port.rs",
-          "line": 303,
-          "end_line": 355
+          "line": 310,
+          "end_line": 362
         },
         {
           "path": "crates/sw-core/src/file_transfer/op_port.rs",
-          "line": 385,
-          "end_line": 393
+          "line": 396,
+          "end_line": 404
         }
       ],
       "pos": [
@@ -434,8 +434,8 @@
         },
         {
           "path": "crates/sw-core/src/flash_endpoint/coordinator.rs",
-          "line": 432,
-          "end_line": 466
+          "line": 443,
+          "end_line": 477
         }
       ],
       "pos": [
@@ -455,18 +455,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 602,
-          "end_line": 638
+          "line": 1717,
+          "end_line": 1780
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 833,
-          "end_line": 859
+          "line": 2103,
+          "end_line": 2131
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7702,
-          "end_line": 7748
+          "line": 11465,
+          "end_line": 11547
         }
       ],
       "pos": [
@@ -487,17 +487,17 @@
         {
           "path": "crates/sw-core/src/lease.rs",
           "line": 16,
-          "end_line": 30
+          "end_line": 40
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6086,
-          "end_line": 6093
+          "line": 8777,
+          "end_line": 8785
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7295,
-          "end_line": 7313
+          "line": 10344,
+          "end_line": 10362
         }
       ],
       "pos": [
@@ -517,8 +517,8 @@
       "sources": [
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 288,
-          "end_line": 305
+          "line": 686,
+          "end_line": 703
         },
         {
           "path": "crates/sw-pal/src/console_pty.rs",
@@ -549,17 +549,17 @@
         {
           "path": "crates/sw-pal/src/device_source/posix.rs",
           "line": 8,
-          "end_line": 12
+          "end_line": 13
         },
         {
           "path": "crates/sw-pal/src/device_source/windows.rs",
-          "line": 14,
-          "end_line": 14
+          "line": 13,
+          "end_line": 13
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 148,
-          "end_line": 177
+          "line": 159,
+          "end_line": 188
         }
       ],
       "pos": [
@@ -579,18 +579,18 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/commands/daemon_cmd.rs",
-          "line": 122,
-          "end_line": 128
+          "line": 145,
+          "end_line": 151
         },
         {
           "path": "crates/sw-cli/src/doctor_cmd.rs",
-          "line": 413,
-          "end_line": 418
+          "line": 425,
+          "end_line": 431
         },
         {
           "path": "crates/sw-pal/src/fs_ops/posix.rs",
-          "line": 42,
-          "end_line": 55
+          "line": 101,
+          "end_line": 118
         }
       ],
       "pos": [
@@ -610,8 +610,8 @@
       "sources": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1219,
-          "end_line": 1233
+          "line": 1654,
+          "end_line": 1672
         },
         {
           "path": "crates/sw-pal/src/lock/posix.rs",
@@ -641,18 +641,18 @@
       "sources": [
         {
           "path": "crates/sw-pal/src/rpc_transport/listener_posix.rs",
-          "line": 22,
-          "end_line": 27
+          "line": 23,
+          "end_line": 28
         },
         {
           "path": "crates/sw-pal/src/rpc_transport/listener_windows.rs",
-          "line": 19,
-          "end_line": 26
+          "line": 24,
+          "end_line": 31
         },
         {
           "path": "crates/sw-pal/src/rpc_transport/posix.rs",
-          "line": 52,
-          "end_line": 67
+          "line": 94,
+          "end_line": 109
         }
       ],
       "pos": [
@@ -672,13 +672,13 @@
       "sources": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 4942,
-          "end_line": 4952
+          "line": 7310,
+          "end_line": 7320
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 122,
-          "end_line": 125
+          "line": 133,
+          "end_line": 136
         },
         {
           "path": "crates/sw-pal/src/serial/posix.rs",
@@ -703,18 +703,18 @@
       "sources": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1185,
-          "end_line": 1200
+          "line": 1602,
+          "end_line": 1612
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1280,
-          "end_line": 1299
+          "line": 1748,
+          "end_line": 1771
         },
         {
           "path": "crates/sw-proto/src/config_types.rs",
           "line": 17,
-          "end_line": 71
+          "end_line": 111
         }
       ],
       "pos": [
@@ -730,22 +730,22 @@
       "id": "recovery",
       "type": "backend",
       "label": "Timeout／Recovery",
-      "sublabel": "Ctrl-C → Ctrl-D → 降階",
+      "sublabel": "救援鍵 → 清列或降階",
       "sources": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 109,
-          "end_line": 114
+          "line": 164,
+          "end_line": 169
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 772,
-          "end_line": 791
+          "line": 1523,
+          "end_line": 1539
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 887,
-          "end_line": 965
+          "line": 1890,
+          "end_line": 2036
         }
       ],
       "pos": [
@@ -765,8 +765,8 @@
       "sources": [
         {
           "path": "crates/sw-daemon/src/framing.rs",
-          "line": 409,
-          "end_line": 485
+          "line": 542,
+          "end_line": 644
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
@@ -775,8 +775,8 @@
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 731,
-          "end_line": 765
+          "line": 740,
+          "end_line": 774
         }
       ],
       "pos": [
@@ -806,8 +806,8 @@
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 142,
-          "end_line": 152
+          "line": 169,
+          "end_line": 179
         }
       ],
       "pos": [
@@ -832,13 +832,13 @@
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6751,
-          "end_line": 6790
+          "line": 9689,
+          "end_line": 9758
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6801,
-          "end_line": 6827
+          "line": 9769,
+          "end_line": 9797
         }
       ],
       "pos": [
@@ -863,13 +863,13 @@
         },
         {
           "path": "crates/sw-core/src/state_store.rs",
-          "line": 570,
-          "end_line": 601
+          "line": 580,
+          "end_line": 611
         },
         {
           "path": "crates/sw-core/src/state_store.rs",
-          "line": 704,
-          "end_line": 728
+          "line": 719,
+          "end_line": 743
         }
       ],
       "pos": [
@@ -889,18 +889,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 522,
-          "end_line": 528
+          "line": 819,
+          "end_line": 825
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 744,
-          "end_line": 771
+          "line": 1183,
+          "end_line": 1192
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 812,
-          "end_line": 821
+          "line": 1791,
+          "end_line": 1800
         }
       ],
       "pos": [
@@ -920,18 +920,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1124,
-          "end_line": 1137
+          "line": 2058,
+          "end_line": 2084
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 494,
-          "end_line": 502
+          "line": 8777,
+          "end_line": 8785
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 345,
-          "end_line": 350
+          "line": 414,
+          "end_line": 428
         }
       ],
       "pos": [
@@ -951,18 +951,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7809,
-          "end_line": 7812
+          "line": 11613,
+          "end_line": 11616
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1392,
-          "end_line": 1392
+          "line": 1875,
+          "end_line": 1875
         },
         {
           "path": "crates/sw-pal/src/device_watcher.rs",
-          "line": 37,
-          "end_line": 76
+          "line": 61,
+          "end_line": 83
         }
       ],
       "pos": [
@@ -1336,7 +1336,7 @@
       "id": "session-actor-to-arbiter",
       "from": "session-actor",
       "to": "arbiter",
-      "label": "READY 註冊；detach 清列",
+      "label": "READY 註冊；離開清列",
       "variant": "dashed"
     },
     {
@@ -1401,7 +1401,7 @@
       "id": "watcher-to-pal-devices",
       "from": "watcher",
       "to": "pal-devices",
-      "label": "輪詢",
+      "label": "掃描",
       "variant": "default"
     },
     {

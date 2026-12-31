@@ -3,25 +3,26 @@
   "document_type": "architecture-facts",
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+    "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635"
   },
   "scope": {
-    "name": "serialwrap 架構總覽（main 12eb9a0e，Rust CLI＋Rust daemon）：命令主線、Session 控制、human 共用、I/O 支線與平台層",
+    "name": "serialwrap 架構總覽（1.0.0 原始碼）：命令主線、Session 控制、human 共用、I/O 支線與平台層",
     "includes": [
       "以 line 命令呈現主要呼叫鏈；節點 1–6 是實際呼叫順序，不是 Cortex WorkflowRun",
-      "Rust daemon 的實際執行單位：RPC 連線執行緒、SessionManager、每 session 的 actor、OpRunner、IoWorker（reader＋TxWriter）、ConsoleHub",
+      "daemon 的實際執行單位：RPC 連線執行緒、SessionManager、每 session 的 actor、OpRunner、IoWorker（reader＋TxWriter）、ConsoleHub",
       "command、session、lease、background capture 分開建模；state.json 只列實際持久化的五個 key",
       "四個邊界都是實際的行程／函式庫／外部邊界：使用者端（CLI 行程與人工終端程式）、serialwrapd 行程、sw-pal 函式庫、serialwrap 以外的裝置與程式；Linux｜Windows 差異集中寫在平台層節點的 sublabel",
-      "human console、WAL、事件觸發、檔案傳輸、flash／裝置交接支線，以及 serialwrapd 的啟動與停止序（含 issue 282 停機時的傳輸行收尾）"
+      "human console、WAL、事件觸發、檔案傳輸、flash／裝置交接支線，以及 serialwrapd 的啟動與停止序"
     ],
     "excludes": [
-      "repo 內的 Python daemon（sw_core/）是凍結的行為基線；release bundle 的 daemon implementation 為 rust，不畫成執行期元件",
-      "bundle manifest 的 python_cli_delegate 與 Python runtime 欄位：委派集合為空，不畫成執行期元件（見 conflicts）",
-      "未合併的分支與計畫（含 Stage 3 與待修 issue 的修正分支）不提升為既有實作",
+      "repo 內的 Python 版（sw_core/）是凍結的行為基線，不隨 1.0.0 安裝包發布，不畫成執行期元件",
+      "Stage 1／2 bundle manifest 的 python_cli_delegate 與 Python runtime 欄位：委派集合為空，不畫成執行期元件（見 conflicts）",
+      "未合併的分支與計畫不提升為既有實作",
+      "選配的獨立程式：遠端分享閘道（crates/sw-share）與 com0com 安裝輔助程式（crates/sw-com0com-helper）",
       "installer／更新與回退、systemd／Windows 工作排程、SSH／遠端通道可達性細節",
       "測試基礎建設（gate、長跑工具、test-fakes 替身與測試掛鉤）",
       "不建立原始碼不存在的 Persona／Card／AgentInstance／WorkflowRun 模型",
-      "不主張本次有連接實體 DUT，或在 Windows 實機執行"
+      "沒有連接實體 DUT，也沒有在 Windows 實機執行"
     ]
   },
   "components": [
@@ -30,36 +31,43 @@
       "label": "3 命令排程",
       "type": "messagebus",
       "sublabel": "Registry＋SessionQueue",
-      "responsibility": "在 session actor 執行緒上執行：SessionCore::submit 先擋 RECOVERING／FLASHING／非 READY 與 quiet gate，CommandRegistry::admit 驗命令、取 admission ticket、建立 accepted 紀錄；SessionQueue 依 (priority, counter) 排序，pending 有上限。前景槽空閒且 READY 時 start_next 出列、mark_running、再驗一次才發 StartOp。沒有每佇列一條的 worker 執行緒。",
+      "responsibility": "在 session actor 執行緒上執行：SessionCore::submit 先擋 RECOVERING／FLASHING／非 READY 與 quiet gate，CommandRegistry::admit 驗命令、取 admission ticket、建立 accepted 紀錄；人工輸入停在半行時，命令改以 pending_human 結束、不送出。SessionQueue 依 (priority, counter) 排序，pending 有上限。前景槽空閒且 READY 時 start_next 出列、mark_running、再驗一次才發 StartOp。沒有每佇列一條的 worker 執行緒。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 228,
-          "end_line": 322,
-          "excerpt_sha256": "e03f23bf7b17bb5f375f682dc9ff5ef99f8ec42aceeddfc84a99a8f9e9d97d0b",
+          "line": 482,
+          "end_line": 576,
+          "excerpt_sha256": "1268cc25d1989ee3dd7b7ad4f8e3cd5ce88443654e80ec4a0dcbea541c4cc733",
           "claim": "入列檢查：佇列未註冊回 SESSION_NOT_READY、pending 上限、建立 accepted 紀錄與 (priority, counter) 佇列項。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 646,
-          "end_line": 680,
+          "line": 1052,
+          "end_line": 1086,
           "excerpt_sha256": "cf32ad2df406968497f40c096fba38fdcbe57ce985d8bd02bb2a8d3a500f2433",
           "claim": "SessionQueue：priority 小者優先、同 priority 依 admission FIFO。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3411,
-          "end_line": 3509,
-          "excerpt_sha256": "7d72916d053573dece31293a31676df9e8571eec06a8fd077c654744497d7ccc",
+          "line": 4983,
+          "end_line": 5081,
+          "excerpt_sha256": "c20a32d433e1b36a4f655e44f1575232297e5d64c80087388b2991f597737c4e",
           "claim": "SessionCore::submit：Session 狀態與 quiet gate 判定後才呼叫 registry.admit 並入列。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7315,
-          "end_line": 7368,
-          "excerpt_sha256": "ebbc218e981fba4b9b52d03aa4a584345777e7757095336fbe5f627aefaad732",
+          "line": 10370,
+          "end_line": 10471,
+          "excerpt_sha256": "824ce960c46999f0aa0b1124a8fc4f54089aeee3b06642d92fd5966218fcd3a5",
           "claim": "start_next：前景槽空閒且 READY 才出列，mark_running 後再做 execute-time 檢查。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 5072,
+          "end_line": 5077,
+          "excerpt_sha256": "6c4f3e512aa3e60f499c529b34796181cca286ed0c2f59121f8932feba054edb",
+          "claim": "人工半行卡住時命令以 pending_human 結束、不入列；否則入列。"
         }
       ]
     },
@@ -68,35 +76,49 @@
       "label": "5 UART bridge",
       "type": "backend",
       "sublabel": "IoWorker：reader＋TxWriter",
-      "responsibility": "IoWorker 把獨占開啟的 SerialHandle 拆成一條 reader 執行緒與唯一的 TxWriter 執行緒。reader：讀取 → WAL RX → RX observer → RX 視窗 → ConsoleHub tap → actor data lane。TxWriter：出列先查 Fence，OS 提交時在 Fence 鎖內重驗，確認寫出的 bytes 才記 WAL TX。開埠由 SessionManager 的執行器經平台層序列埠能力完成。",
+      "responsibility": "IoWorker 把獨占開啟的 SerialHandle 拆成一條 reader 執行緒與唯一的 TxWriter 執行緒。reader：讀取 → 遮罩密碼回顯 → WAL RX → RX observer → RX 視窗 → ConsoleHub tap → actor data lane。TxWriter：出列先查 Fence，OS 提交時在 Fence 鎖內重驗，確認寫出的 bytes 才記 WAL TX。開埠由 SessionManager 的執行器經平台層序列埠能力完成。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1049,
-          "end_line": 1137,
-          "excerpt_sha256": "4dfc84764f35487ff1ee670669a6a6c88889f53a63c196637e2d3b12adc31259",
-          "claim": "TxWriter：Fence 出列檢查、write_gated 提交、確認寫出的 bytes 才記 WAL TX。"
+          "line": 1866,
+          "end_line": 1888,
+          "excerpt_sha256": "cf018de4d419bfbe9527fe281519dd8390ae271cc84d5644cb7bb22014bb748b",
+          "claim": "TxWriter 出列時先刷新 WAL 健康狀態並查 Fence，每次 OS 提交再重驗。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 482,
-          "end_line": 566,
-          "excerpt_sha256": "e162cc461c43316f5cbe9e7cf991eb4dea4542ea752a8e195bab51800dd6a2f5",
-          "claim": "reader 迴圈：讀取 → WAL RX → observer → RX 視窗 → hub tap → data lane。"
+          "line": 8393,
+          "end_line": 8479,
+          "excerpt_sha256": "aaf5eeafa22299a309c188fb385e23b3b7af59bb3a1dacdcb6d4059f830729d5",
+          "claim": "reader 迴圈：讀取後交 publisher 記錄與分送。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 651,
-          "end_line": 665,
-          "excerpt_sha256": "2a2ca7491e822643b5e55f89eb79a6606efcafd68aca16499a2301859629b7b3",
+          "line": 8911,
+          "end_line": 8965,
+          "excerpt_sha256": "2bf6bd60e0b289a956170c8ea949b72ed878f238645480e63fb3f6b0a9848945",
+          "claim": "WAL 之後的順序：observer → RX 視窗 → hub tap → actor data lane。"
+        },
+        {
+          "path": "crates/sw-core/src/tx_writer.rs",
+          "line": 2058,
+          "end_line": 2084,
+          "excerpt_sha256": "e84147ef01eb9667af8a0083d01c76083613afbeff73318aeef2c289d1903d17",
+          "claim": "只把確認寫出的 bytes 記為 WAL TX，密碼部分略過。"
+        },
+        {
+          "path": "crates/sw-core/src/uart_bridge.rs",
+          "line": 9173,
+          "end_line": 9190,
+          "excerpt_sha256": "8f2a6bf001c3c1b7a415c2973368f5e0b9ea32661ab3cd9954e7911ed2b9b9cc",
           "claim": "IoWorker＝單一 bridge 的 reader thread＋TxWriter thread。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 684,
-          "end_line": 734,
-          "excerpt_sha256": "6cb899ecb6f729fc3fbd36e2a1f45e7325b27b766009e78f2a1ac79ae043d330",
+          "line": 9209,
+          "end_line": 9267,
+          "excerpt_sha256": "d93347bf2e994d64e6560b1050dddda4a332d224bbbd8b934b74b13c4ef7f1ea",
           "claim": "start_observed：split SerialHandle，啟動 reader 與 TxWriter。"
         }
       ]
@@ -105,44 +127,51 @@
       "id": "capture",
       "label": "BackgroundCapture",
       "type": "database",
-      "sublabel": "後續 RX／result-tail",
-      "responsibility": "background 命令出列時由 SessionCore 建立 capture；prompt 返回即結束該次 submission，之後的 RX 仍追加到 active capture，直到靜默窗到期或下一條非 background 命令開始。capture 與 command record 分開，command done 不代表背景工作已完成。",
+      "sublabel": "後續 RX／落地檔",
+      "responsibility": "background 命令出列時由 SessionCore 建立 capture；prompt 返回即結束該次 submission，之後的 RX 仍追加到 active capture，命令結束且之後靜默滿設定的秒數、或下一條非 background 命令開始才完成。內容寫到落地檔，記憶體只留索引與尚未寫出的段。capture 與 command record 分開，command done 不代表背景工作已完成。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 117,
-          "end_line": 136,
-          "excerpt_sha256": "e4c1c03434fb48f69fdf3e1a3f01fcfb1cca618e6335e462c55ae0a2c5654ffc",
-          "claim": "BackgroundCapture 欄位、狀態與 chunks。"
+          "line": 143,
+          "end_line": 171,
+          "excerpt_sha256": "3ed1d27c0a674237a8f42e29a68a234d3847ab9b8cf745e329d8cc603dca8129",
+          "claim": "BackgroundCapture 欄位；chunks 有落地檔目錄時搬到檔案。"
         },
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 181,
-          "end_line": 189,
-          "excerpt_sha256": "d8967277b02483acdf6b909bf7097fc05c11c0e2dc8c9a1882ab9a9cae524774",
-          "claim": "active 且靜默達 quiet_window_s 才轉 done。"
+          "line": 229,
+          "end_line": 260,
+          "excerpt_sha256": "f3587951adfc4aa26793b3532bee5bdfd1439d7d5bc2b99b3ff06b8182dceaab",
+          "claim": "命令終態後重新起算靜默；到期才轉 done。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 812,
-          "end_line": 821,
-          "excerpt_sha256": "5ba12d5880167a3708e4ef1e8a1490e3f66a5c63775a63c140273d23a7dee940",
+          "line": 1791,
+          "end_line": 1800,
+          "excerpt_sha256": "02ef002bcc3ab97a476e293b179e501071648c03dae675732cfc8e6e45337515",
           "claim": "prompt 返回即回命令結果，background 只附 background_capture_id。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7607,
-          "end_line": 7619,
-          "excerpt_sha256": "6c2e4de7f17d901cbafe66851f867b5d10969d77d838e897bbc1b03dd9e75546",
+          "line": 10844,
+          "end_line": 10857,
+          "excerpt_sha256": "90698f1547b269e5fdda767bdfcafa3c3f5ca33579969aff9ee94c024e88a733",
           "claim": "後續 RX 追加到仍為 active 的 capture。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7623,
-          "end_line": 7636,
-          "excerpt_sha256": "93b755becbf7b765dfa402264f9b9a303ad72ccb01ec235ff9c0146a91095cf0",
+          "line": 10861,
+          "end_line": 10870,
+          "excerpt_sha256": "12add88a78b7aceddfd6c00e92668d93951385820f5465e23de712a82e4f6506",
           "claim": "result_tail 由 capture 逐段讀取，查無才回退命令紀錄。"
+        },
+        {
+          "path": "crates/sw-daemon/src/daemon_main.rs",
+          "line": 1791,
+          "end_line": 1805,
+          "excerpt_sha256": "d8b03c2871998e854399a95df9f34e7a86a15308cf382c16a8e1b15fafe59ddd",
+          "claim": "落地檔目錄在取得實例鎖後開啟；不可用時留在記憶體。"
         }
       ]
     },
@@ -156,23 +185,23 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/client.rs",
-          "line": 62,
-          "end_line": 74,
+          "line": 64,
+          "end_line": 76,
           "excerpt_sha256": "8d0d4b9f58918b03589f3f8c253eb9f6e4bb04b546dd3718ebc248db36607c71",
           "claim": "請求為單行 JSON（id／method／params）加換行。"
         },
         {
           "path": "crates/sw-cli/src/client.rs",
-          "line": 194,
-          "end_line": 239,
-          "excerpt_sha256": "da44f4ff537c293f28ec7806cd036f198076f7e5622aa4e2784c33bd7d924e6b",
+          "line": 196,
+          "end_line": 243,
+          "excerpt_sha256": "8895c4a1c375e2b9834f287709524c29015848a91c7d3af4970d6a2e2b4ab915",
           "claim": "只有唯讀白名單方法才有多次嘗試；暫態錯誤才退避重試。"
         },
         {
           "path": "crates/sw-cli/src/client.rs",
-          "line": 319,
-          "end_line": 343,
-          "excerpt_sha256": "bb06728c4f26d7629d050e9ed632c72689ed9722c37020b85a47de22aecac47a",
+          "line": 324,
+          "end_line": 356,
+          "excerpt_sha256": "fc80d9fb3afbd0e232161cfd0772dbabff27d3b05a50513c0a00d2514261b76e",
           "claim": "endpoint 解析；本平台無 AF_UNIX 時 unix endpoint 回 SOCKET_ERROR 並提示改用 tcp loopback。"
         },
         {
@@ -184,16 +213,16 @@
         },
         {
           "path": "crates/sw-cli/src/lib.rs",
-          "line": 124,
-          "end_line": 127,
+          "line": 128,
+          "end_line": 131,
           "excerpt_sha256": "57f4662c1b7620526c439063cfdcea882c09c2ac7be6a06a39c3f38884f8eac1",
           "claim": "預設 endpoint：Windows 原生後端為 TCP，其餘為 unix socket。"
         },
         {
           "path": "crates/sw-cli/src/lib.rs",
-          "line": 149,
-          "end_line": 156,
-          "excerpt_sha256": "e8601d6b3fe89a2c2b4fcc0a60292b0e756bf96c83906ae2691325129b36f8ba",
+          "line": 163,
+          "end_line": 177,
+          "excerpt_sha256": "2e82f35d8de405758b409f01ddf4a5971e2317d72c2936344f1ab6cf15d49064",
           "claim": "只有分類為 Delegate 才走 run_delegate，其餘走原生解析與分派。"
         },
         {
@@ -210,43 +239,50 @@
       "label": "Command records",
       "type": "database",
       "sublabel": "accepted→running→終態",
-      "responsibility": "CommandRegistry 內的有界記憶體紀錄，由 admit／mark_running／complete／cancel／flush 寫入，command.get 讀回副本。狀態為 accepted／running／done／error／canceled／interactive；不是 durable job registry，daemon 重啟即消失。",
+      "responsibility": "CommandRegistry 內的有界記憶體紀錄，由 admit／mark_running／complete／cancel／flush 寫入，command.get 讀回副本。狀態為 accepted／running／done／error／canceled／interactive／pending_human；大量 stdout 寫到落地檔、紀錄只留位置；不是 durable job registry，daemon 重啟即消失。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 81,
-          "end_line": 98,
-          "excerpt_sha256": "f816cb9876ad99ae4a43a67168f91b23ebbc6a19cbe90a9f345039bee3ace79e",
+          "line": 265,
+          "end_line": 288,
+          "excerpt_sha256": "4f0704f4a96a693b83dd2d471c966396648de4f45e60dd8184cc64eede205c15",
           "claim": "records 為記憶體 IndexMap，由 CommandRegistry 的 Mutex 保護。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 269,
-          "end_line": 298,
-          "excerpt_sha256": "f30d85f41255a3c8ed2115d1545d04d9e3e222ba290570be3abad79bbd0c29a4",
+          "line": 520,
+          "end_line": 552,
+          "excerpt_sha256": "2da6b3b8c471a099318a5b1563f53c3b07304004e3112d4cb063b6ab52d102d9",
           "claim": "建立 accepted 紀錄並依上限淘汰歷史。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 324,
-          "end_line": 353,
-          "excerpt_sha256": "c2a9bcd9e31dcdd213b43bd120c55b5e7e86e8c627e48446c9460ee97dead8d7",
+          "line": 578,
+          "end_line": 598,
+          "excerpt_sha256": "407c192e3057a11d72e90564f81ee9b84da4d2b7e232308d5e6d50c3ab59d99f",
           "claim": "出列時把仍為 accepted 的紀錄轉 running。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 368,
-          "end_line": 426,
-          "excerpt_sha256": "2f4316fa11f76bf4189184d0019e7634d858e142163392ea0b3dc4dc787de427",
+          "line": 613,
+          "end_line": 680,
+          "excerpt_sha256": "5394e2e64211c7370e5569e0339d6a3dc3cd1be17b2999ab0720ecfcce173269",
           "claim": "complete 依結果寫入 done／error／interactive 終態。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1222,
-          "end_line": 1235,
-          "excerpt_sha256": "03b4bfa4e348cdd2153d581509ad0ffddfed1ef4bb19d500b7cea9ed9e112cb0",
+          "line": 1244,
+          "end_line": 1262,
+          "excerpt_sha256": "5ed4d6e441d145e8fc44883c2a3cd6ee5f605ecd5b51dd406b549af024dd01a6",
           "claim": "command.get 由 registry 讀回紀錄副本。"
+        },
+        {
+          "path": "crates/sw-daemon/src/daemon_main.rs",
+          "line": 1791,
+          "end_line": 1805,
+          "excerpt_sha256": "d8b03c2871998e854399a95df9f34e7a86a15308cf382c16a8e1b15fafe59ddd",
+          "claim": "背景擷取與大量命令輸出的落地檔目錄，掛給 CommandRegistry 與 SessionManager。"
         }
       ]
     },
@@ -267,23 +303,23 @@
         },
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 875,
-          "end_line": 900,
-          "excerpt_sha256": "e70874665e3236d4968249abdab0b1f4e695071618a07462b1bad6b0df16f023",
+          "line": 1740,
+          "end_line": 1770,
+          "excerpt_sha256": "2c0400f68b3f52fa8f062a0bb79156032c55518c93100100d7651e8459cdc6ff",
           "claim": "fanout：RX chunk 送往各 console 的出向佇列。"
         },
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 964,
-          "end_line": 1000,
+          "line": 1837,
+          "end_line": 1873,
           "excerpt_sha256": "d9a443bed3c862ecaa2321b778a727d816426d147faaa8d65a3ce6e437df4311",
           "claim": "read_client：console 輸入轉成 ConsoleInputBytes 送 data lane。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7702,
-          "end_line": 7748,
-          "excerpt_sha256": "f8016b26369950a0bae46d93fba07cade4b428443cca12af795f186d9412558c",
+          "line": 11465,
+          "end_line": 11547,
+          "excerpt_sha256": "83f5f7e289a044e5e34b60246894a766f6ae455ec07496db1a9e48d455e20cb6",
           "claim": "console_attach：PTY 後端先建 PTY 再交 hub；非 PTY 後端不建。"
         }
       ]
@@ -293,78 +329,78 @@
       "label": "serialwrapd 主流程",
       "type": "backend",
       "sublabel": "啟動序／停止序",
-      "responsibility": "serialwrapd 入口依 manifest 的 implementation 分派；rust（或開發 build）走 daemon_main。入口以 sw_pal::native_client() 建立 Platform，再把各平台能力注入 WAL、SessionManager、watcher 與 RPC listener。啟動序：allowlist → profiles → 實例鎖 → state.json／WAL → SessionManager → Event Engine → 初次掃描／rank／bootstrap → watcher → ttyMCU 端點 → RPC bind。停止序：停 accept、stopping gate（各 session 的 TX Fence 此時凍結；有檔案傳輸的命令列正在送時先等它收尾，最多 1250 ms）、停 watcher 與事件受理、停 ttyMCU、session Phase 1、join handler、Phase 2、event handler 收斂、WAL flush＋close、釋放實例鎖。行收尾耗時從 Phase 1～2 共用的 5 s 預算扣除；任一步逾時不跳過後續步驟。",
+      "responsibility": "serialwrapd 入口依 manifest 的 implementation 分派；rust（或開發 build）走 daemon_main。入口以 sw_pal::native_daemon() 建立 Platform，再把各平台能力注入 WAL、SessionManager、watcher 與 RPC listener。啟動序：allowlist → profiles → 實例鎖 → state.json／WAL → 初次掃描 → SessionManager → 落地檔目錄 → Event Engine → rank／bootstrap → watcher → ttyMCU 端點 → RPC bind。停止序：停 accept、stopping gate（各 session 的 TX Fence 此時凍結；有檔案傳輸的命令列正在送時先等它收尾，最多 1250 ms）、停 watcher 與事件受理、停 ttyMCU、session Phase 1（在途的 recover、self-test、interactive 立即回覆）、join handler、Phase 2、event handler 收斂、WAL flush＋close、釋放實例鎖。行收尾耗時從 Phase 1～2 共用的 5 s 預算扣除；任一步逾時不跳過後續步驟。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 8515,
-          "end_line": 8527,
+          "line": 12569,
+          "end_line": 12581,
           "excerpt_sha256": "dbe2a0dee14de3fcfe42a42790256603f01b94f7269c7ca4034ee30f9274890f",
           "claim": "begin_shutdown：各 Fence 停機凍結；有待收尾的傳輸行時共用一個期限等待，記下耗時。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1219,
-          "end_line": 1233,
-          "excerpt_sha256": "cfa431d65b9858b755a114d4add674242b3e1198c0edc6bab2e5bc467dfc3408",
+          "line": 1654,
+          "end_line": 1672,
+          "excerpt_sha256": "35a2a5673c116f62c9772b0bf335e383b0b32572d2a6d06b07d2d06b1393b417",
           "claim": "取得實例鎖；已有 daemon 回 DAEMON_ALREADY_RUNNING。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1280,
-          "end_line": 1299,
-          "excerpt_sha256": "87a3aec7cf2917aba015e13fc771832167e8b13eb7de2063817e9408d46f3564",
+          "line": 1748,
+          "end_line": 1771,
+          "excerpt_sha256": "459a6a1e62937fc50aa3068a62412030e41e38024784afac613da765bd6ada18",
           "claim": "SessionManager 以 Platform 的 serial／uart_excl／console／fs／clock 與 WAL、StateStore 組裝。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1384,
-          "end_line": 1392,
-          "excerpt_sha256": "b96436cfa7079d6df69ab8691f25f6499510496ad86b6a83c3175ab6f85e216b",
-          "claim": "初次掃描 → rank → update_devices → bootstrap attach → 才啟動 watcher。"
+          "line": 1867,
+          "end_line": 1875,
+          "excerpt_sha256": "698e89b941476e9d20edd0bf31c5f330b70b44154d68f91ab73bb8752f269fe6",
+          "claim": "以初次掃描結果排 rank → update_devices → bootstrap attach → 才啟動 watcher。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1428,
-          "end_line": 1463,
-          "excerpt_sha256": "15041e1a68b3e555058ac1329c9a038fcb0832469ce57fa5fae86c1a3ec3ef69",
+          "line": 1915,
+          "end_line": 1978,
+          "excerpt_sha256": "cb363b2e49ddabb87bbf75be13457b9540c17f9ce9f21d1351733f27b4c485d2",
           "claim": "RPC bind、啟動 RpcServer、寫 endpoint，之後只等停止要求。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1465,
-          "end_line": 1487,
-          "excerpt_sha256": "47d227b09f8908215b8071789718874823c445909bd5ca19590302688dc0c4bd",
+          "line": 1980,
+          "end_line": 2004,
+          "excerpt_sha256": "38abaee95be271e2cfcae9fbe12f06ec4e8b78d10bbad1ea33f4bcadc1c2f4d2",
           "claim": "停止序前段：凍結 admission、停 accept、stopping gate、flush、停 watcher、停事件受理。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1499,
-          "end_line": 1514,
-          "excerpt_sha256": "d4ec7241f749deb03cbf8b8302e08f2527937ee63c7c7a44dd074aa9244d7a56",
+          "line": 2016,
+          "end_line": 2034,
+          "excerpt_sha256": "2ca2cfdf977613a2b05ef5adfcd31f684bfff00095d8762c864a00d54c5fa043",
           "claim": "步驟 3～5：1a 行收尾耗時自 5 s drain 預算扣除後，session Phase 1 → join handler → Phase 2。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1547,
-          "end_line": 1565,
+          "line": 2070,
+          "end_line": 2088,
           "excerpt_sha256": "c72e3cce37c621f630328128f7bba0bdacaa3f82bca8677ee5f529cbb42492e7",
           "claim": "event handler 收斂 → WAL flush＋sync＋close → 釋放實例鎖。"
         },
         {
           "path": "crates/sw-daemon/src/launcher.rs",
-          "line": 252,
-          "end_line": 271,
+          "line": 335,
+          "end_line": 354,
           "excerpt_sha256": "f000dde71698a9a121367a2bed65828ec25e52943d4ddbf8939e105bfda55515",
           "claim": "dispatch_to_rust_daemon：implementation 為 rust 或無 manifest 的開發 build 才進 Rust daemon。"
         },
         {
           "path": "crates/sw-daemon/src/main.rs",
           "line": 11,
-          "end_line": 16,
-          "excerpt_sha256": "f55758a014730c0ec37c5c0ee688c901bbfaf5bbc668459ebb7a2506a5a3e5fc",
-          "claim": "入口以 sw_pal::native_client() 建立 Platform，再依 manifest 分派。"
+          "end_line": 19,
+          "excerpt_sha256": "6e8a71ddfe3f4a8f07712c7ffbbe39e61f1945ddcaccf35ddc2e283e08e70909",
+          "claim": "入口以 sw_pal::native_daemon() 建立 Platform，再依 manifest 分派。"
         }
       ]
     },
@@ -385,15 +421,15 @@
         },
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 392,
-          "end_line": 414,
+          "line": 532,
+          "end_line": 554,
           "excerpt_sha256": "19b5202bc3ea85064daaa3703bc58cd6cb3a8ac7fc48124a44a510504d7ce976",
           "claim": "dispatch：超過併發或上限即丟棄並記 event_dropped。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 138,
-          "end_line": 139,
+          "line": 149,
+          "end_line": 150,
           "excerpt_sha256": "b710d135c088c395e3ba022661f8a43e5a702c2a0dc726a695847215ad5148fe",
           "claim": "Platform.handlers：event handler 子行程產生器。"
         }
@@ -423,16 +459,16 @@
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 355,
-          "end_line": 379,
-          "excerpt_sha256": "d7db7b64005d8a856c5e9e99d51f694dd165577303366bbaf4bacab90a3e7c01",
+          "line": 391,
+          "end_line": 409,
+          "excerpt_sha256": "830afe2bf33a3efe3699c0edc9b5343fb1007338ee69c9e9de7cd49bb00053ae",
           "claim": "feed_rx：per-COM LineBuffer，COM 已啟用才 feed_line。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1337,
-          "end_line": 1366,
-          "excerpt_sha256": "44b986b8bc854f77233c3e11c2c4c06206c3f58325f3e4e0777d6ea0a4fe1e4f",
+          "line": 1831,
+          "end_line": 1861,
+          "excerpt_sha256": "0320c4f3b78d7d992a8271d0adc12564b2c40c24ed7d4264add95fb4e1d0fa7c",
           "claim": "組裝點：engine.start 後註冊為 manager 的 RX observer。"
         }
       ]
@@ -442,7 +478,7 @@
       "label": "4 命令執行",
       "type": "backend",
       "sublabel": "OpRunner 前景 lane",
-      "responsibility": "OpRunner 是 daemon 內隨 bridge epoch 建立的執行緒（前景 lane＋並行 lane），不是獨立服務。line／background：記 RX offset、經 TxWriter 送原始命令加換行、等 prompt_regex 或 completion_regex、擷取 stdout。它只做 I/O；狀態轉移、佇列 flush、capture 終態由 actor 在 OpFinished 時套用。",
+      "responsibility": "OpRunner 是 daemon 內隨 bridge epoch 建立的執行緒（前景 lane＋並行 lane），不是獨立服務。line／background：記 RX offset、經 TxWriter 送原始命令加換行、等 prompt_regex 或 completion_regex（以回顯與行靜默排除誤判的 prompt）、擷取 stdout。operation panic 會被攔下並照樣回報。它只做 I/O；狀態轉移、佇列 flush、capture 終態由 actor 在 OpFinished 時套用。",
       "basis": "observed",
       "evidence": [
         {
@@ -454,23 +490,23 @@
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 117,
-          "end_line": 157,
-          "excerpt_sha256": "566966d1b77dc92bcbe205290a2800c5d5c76a368fa699b3dd8f207ad5501fd5",
-          "claim": "前景 lane 與並行 lane 各一條 thread，結果以 OpFinished 回 actor。"
+          "line": 172,
+          "end_line": 248,
+          "excerpt_sha256": "9659f4f0cdacec3af8fe342b01300a081ef3548eb45fb4b33677ff9fd526cd64",
+          "claim": "前景 lane 與並行 lane 各一條 thread，結果或 panic 都以 OpFinished 回 actor。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 710,
-          "end_line": 771,
-          "excerpt_sha256": "8214b0a2edd30f96f1f1ac26e2a09cefff86fa91ba552d9010d43071b4d53ab5",
-          "claim": "記 RX offset、送命令、以 regex 等待返回（有 RX 就續等）。"
+          "line": 1095,
+          "end_line": 1109,
+          "excerpt_sha256": "343b7d09fd9ec3e7dd0e3fc8a9e0f884117c0bfc7cdc38c409499841a20a0e4a",
+          "claim": "記 RX offset、建立完成判定（completion 或 prompt regex 加回顯檢查）後送出命令。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 793,
-          "end_line": 822,
-          "excerpt_sha256": "b20f66dee1c0db780b30d5ec8e004b7ec57aa94bcfe70e4836d973c920989965",
+          "line": 1768,
+          "end_line": 1801,
+          "excerpt_sha256": "8d26881b128db0a811a7e451ea6b9a4fc2da1e7045d3868d471951f720919e52",
           "claim": "返回後由 RX 文字擷取 stdout 組成結果。"
         }
       ]
@@ -480,41 +516,41 @@
       "label": "TX Fence",
       "type": "security",
       "sublabel": "送出前授權",
-      "responsibility": "每個 session 一把 TX 閘。SessionCore 發布 active_epoch、owner_gen／fsm_gen、quiet／reconfirm、flash_mode、frozen 與 human admission；TxWriter 依 TxClass 判定，拒絕即零 TX。flash probe／FLASHING 期間只放行對應類別；交接或關機凍結後一律拒絕。停機時若有 file.push／pull 的 echo-paced 命令列持有 Fence，先進入待凍結，只放行該 op 的 FileTransfer TX 讓那一行收尾，收尾或逾時後才凍結（issue 282）。WAL 不健康也會反映在這裡。",
+      "responsibility": "每個 session 一把 TX 閘。SessionCore 發布 active_epoch、owner_gen／fsm_gen、quiet／reconfirm、flash_mode、frozen 與 human admission；TxWriter 依 TxClass 判定，拒絕即零 TX。flash probe／FLASHING 期間只放行對應類別；交接或關機凍結後一律拒絕。停機時若有 file.push／pull 的 echo-paced 命令列持有 Fence，先進入待凍結，只放行該 op 的 FileTransfer TX 讓那一行收尾，收尾或逾時後才凍結。登入 probe 與 self-test 另有自己的放行身分。WAL 不健康也會反映在這裡。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 87,
-          "end_line": 134,
-          "excerpt_sha256": "1bd5c778cd7a701fa9755e4b9e4475375f91205d685fa6cb8136f0289a261717",
-          "claim": "FenceState：epoch、世代、quiet／reconfirm、flash_mode、frozen、human admission，以及 issue 282 的 transfer_line 與 shutdown_freeze_pending。"
+          "line": 153,
+          "end_line": 207,
+          "excerpt_sha256": "b08a7c192283b8d142061b24c42ad42640f7a0d556c41a609562b4439d9110cd",
+          "claim": "FenceState：epoch、世代、quiet／reconfirm、flash_mode、frozen、human admission、傳輸行收尾，以及登入與 self-test 的放行身分。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 322,
-          "end_line": 400,
+          "line": 682,
+          "end_line": 760,
           "excerpt_sha256": "8c62cb227bc82377e57e597415a30e4292b10fcaff0e5bebf565d60a3b715c0d",
           "claim": "freeze_for_shutdown_settling／force_shutdown_freeze／open_transfer_line／close_transfer_line：待凍結、軟喚醒持有者、收尾後凍結。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 474,
-          "end_line": 567,
-          "excerpt_sha256": "3a480511e3ac780beb50b72d49b99ed4b491986dcbf392b43bc683840a277e01",
+          "line": 848,
+          "end_line": 976,
+          "excerpt_sha256": "afb8849673fae26e1fb6a06f21f30f7f6645721ffbb472a5c63f8fc7eaf7afe0",
           "claim": "Fence::admit：frozen 一律拒絕；待凍結時只放行持有傳輸行的 FileTransfer op；其餘依 TxClass 與 fence 狀態判定。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 582,
-          "end_line": 587,
+          "line": 991,
+          "end_line": 996,
           "excerpt_sha256": "91b346e7dd5f2969a41dc2acbccfaf72a2a7ed9bcb23885b597b3f547e851b19",
           "claim": "Fence 同時是 WAL 健康狀態的接收端。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 588,
-          "end_line": 632,
+          "line": 997,
+          "end_line": 1041,
           "excerpt_sha256": "92ef801c8d614778fa7a569e232013a5c51ba75a139e016a0769c7a2c8e1f9d5",
           "claim": "FenceSubmitGate：每次 OS 提交在 Fence 鎖內重驗；停機已發布時只放行待凍結中的傳輸行持有者。"
         }
@@ -525,35 +561,35 @@
       "label": "file.push／pull",
       "type": "backend",
       "sublabel": "分段 base64／echo-ACK",
-      "responsibility": "獨立的 RPC 操作：session 閘門在 actor 內一次判定，通過後佔用前景槽，以 OpSpec::FileTransfer 交 OpRunner 前景 lane，經 OpTransferPort 與同一個 TxWriter 分段傳輸。不進 command.submit 佇列；傳輸期間出列的命令以 SESSION_BUSY 結束。停機時（issue 282）：正在送的命令列若一個字元都還沒送就直接取消；已送出部分則在 750 ms 內續送並等 echo，完成才補換行，逾時或 echo 停滯就送 Ctrl-U＋換行清掉半行後取消。",
+      "responsibility": "獨立的 RPC 操作：session 閘門在 actor 內一次判定，通過後佔用前景槽，以 OpSpec::FileTransfer 交 OpRunner 前景 lane，經 OpTransferPort 與同一個 TxWriter 分段傳輸。人工輸入停在半行時直接回 SESSION_BUSY。不進 command.submit 佇列；傳輸期間出列的命令以 SESSION_BUSY 結束。停機時：正在送的命令列若一個字元都還沒送就直接取消；已送出部分則在 750 ms 內續送並等 echo，完成才補換行，逾時或 echo 停滯就送 Ctrl-U＋換行清掉半行後取消。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/file_transfer/op_port.rs",
-          "line": 24,
-          "end_line": 27,
+          "line": 29,
+          "end_line": 32,
           "excerpt_sha256": "f05948fb758116d3d1cf514331f389132c738980abc8f84a265b817275413ca7",
           "claim": "停機行收尾期限 750 ms；期限到時以 Ctrl-U＋換行清除半行。"
         },
         {
           "path": "crates/sw-core/src/file_transfer/op_port.rs",
-          "line": 303,
-          "end_line": 355,
+          "line": 310,
+          "end_line": 362,
           "excerpt_sha256": "b5b38747bbd6883e29cc70a8b69568bf4484110fcc9a0154028d0f9057a11fd6",
           "claim": "echo-paced 送一行：登記傳輸行；停機軟喚醒後未送任何字元即取消，逾時或 echo 停滯則清除半行，完成才補換行。"
         },
         {
           "path": "crates/sw-core/src/file_transfer/op_port.rs",
-          "line": 385,
-          "end_line": 393,
+          "line": 396,
+          "end_line": 404,
           "excerpt_sha256": "5baab2d3f4e0ab7a5de367102ae4ad7a53776e117d04c35dfcf01f4e137da859",
           "claim": "kill_line：送 Ctrl-U＋換行後解除行持有並以取消結束。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 434,
-          "end_line": 464,
-          "excerpt_sha256": "4819c5adc60829232fca911f8b16935cb65a58ae88031b4ac3302b9fcc870745",
+          "line": 717,
+          "end_line": 751,
+          "excerpt_sha256": "a8ed4699765f8466b2da1170bfcdfef71937ec15e57dcad5b0f4e10f65ee0593",
           "claim": "run_file_transfer：引擎經 OpTransferPort 以同一 grant 的 TX 送出。"
         },
         {
@@ -566,21 +602,21 @@
         {
           "path": "crates/sw-core/src/session_core/file_xfer.rs",
           "line": 39,
-          "end_line": 63,
-          "excerpt_sha256": "fa455c6842ea615fef9f2698a7dbadb445c582f905636b7d80c340986aa3127a",
-          "claim": "通過閘門後 command_fg_begin 並發出 StartOp(FileTransfer)。"
+          "end_line": 67,
+          "excerpt_sha256": "bfc8a006e7626ce45bcbe24baffddd20d9a654213fe8a0e812e1ca2eb373955c",
+          "claim": "先查人工半行，再 command_fg_begin 並發出 StartOp(FileTransfer)。"
         },
         {
           "path": "crates/sw-core/src/session_core/file_xfer.rs",
-          "line": 72,
-          "end_line": 100,
-          "excerpt_sha256": "8434098f0df3a1890dff70e2d65237e3b1f6811e140b61b092927070551630ed",
-          "claim": "傳輸佔用前景槽時，出列的命令以 SESSION_BUSY 結束、不延後。"
+          "line": 84,
+          "end_line": 142,
+          "excerpt_sha256": "7d1cea6679102c09f32423f7ba36fe18d36ad0e2eed240cfaa762bd0d566b716",
+          "claim": "傳輸佔用前景槽時，出列的命令先過執行期檢查，通過者以 SESSION_BUSY 結束；一律不送出、不延後。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 853,
-          "end_line": 868,
+          "line": 868,
+          "end_line": 883,
           "excerpt_sha256": "dbf1acf1eb9a10a9a4d280ff45e706f103f132fbed009e137274cc2de6bde3d0",
           "claim": "RPC 層只做轉型與來源檢查，再交 SessionManager::file_transfer_with_admission。"
         }
@@ -641,8 +677,8 @@
         },
         {
           "path": "crates/sw-core/src/flash_endpoint/coordinator.rs",
-          "line": 432,
-          "end_line": 466,
+          "line": 443,
+          "end_line": 477,
           "excerpt_sha256": "494d90e49d7f31f75d105683c3aadff43b6aed348a0d6ca4023109cb79cc4c25",
           "claim": "on_flash_open：原子收集候選並標記 flash-critical，結束時一律解除。"
         },
@@ -655,9 +691,9 @@
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6915,
-          "end_line": 6933,
-          "excerpt_sha256": "b99a08f41237d261dfe808307953ac1a5dd7e2c90740220c1b798c75198551ed",
+          "line": 9845,
+          "end_line": 9869,
+          "excerpt_sha256": "0a7404877b14b5ad33b29329078dbed82ba28ff5dac1146d4cdc8710c76e97be",
           "claim": "finish_release：記錄 released_by／at／reason 並轉入 RELEASED。"
         },
         {
@@ -669,15 +705,15 @@
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 880,
-          "end_line": 908,
+          "line": 896,
+          "end_line": 924,
           "excerpt_sha256": "1a00c2f311a3cd6880469acc2f718d4d569c836e0bc4d89864f0fbe44d18cb85",
           "claim": "device.release／device.attach 以 SessionRequest 路由到 session actor。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 104,
-          "end_line": 105,
+          "line": 115,
+          "end_line": 116,
           "excerpt_sha256": "b6ab4d0e7833876c5736a0e023edbb7a9c9d62628f186a5a26366eb95a879ed8",
           "claim": "caps.flash_endpoint：POSIX true、Windows false。"
         }
@@ -688,35 +724,35 @@
       "label": "Human console",
       "type": "frontend",
       "sublabel": "終端程式",
-      "responsibility": "人工終端程式經 broker 的 console 端點接入：Linux 開 PTY slave，Windows 以 Telnet 連 127.0.0.1。持有 raw ownership 的 console 按鍵直達 UART；agent 前景操作期間輸入進 DeferredBuffer 暫存後回放，不與 agent TX 交錯；行模式 console 的整行以 HumanConsole 來源入列。flash 期間輸入丟棄。human 不是 Session 狀態 writer。",
+      "responsibility": "人工終端程式經 broker 的 console 端點接入：Linux 開 PTY slave，Windows 以 Telnet 連 127.0.0.1 的固定或隨機埠。持有 raw ownership 的 console 按鍵直達 UART；agent 前景操作期間輸入進 DeferredBuffer 暫存後回放，不與 agent TX 交錯；行模式 console 的整行以 HumanConsole 來源入列。flash 期間輸入丟棄。human 不是 Session 狀態 writer。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 602,
-          "end_line": 638,
-          "excerpt_sha256": "edd193d2c8fe65351c9e670e5e401407e7ce52f6297a2626ca4e7a0746a5ed63",
+          "line": 1717,
+          "end_line": 1780,
+          "excerpt_sha256": "ebd6462e00289c9047b38dc5cbd041c5c860f5ea47712a01b73e5aee9dd72680",
           "claim": "console 輸入依 ownership 分流：flash 丟棄、raw 送 HumanRaw、暫存進 DeferredBuffer、行模式走 line editor。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 833,
-          "end_line": 859,
-          "excerpt_sha256": "3e404b048073a9404e199ff7eb78b4bdfee00fdba1c4e177c222096b3330c714",
+          "line": 2103,
+          "end_line": 2131,
+          "excerpt_sha256": "fcf5e9f22daf99d16f53f522971aa77009e532ac36b8f41d2fa9489b071b8e85",
           "claim": "TCP console 後端的 attach 回應（端點而非 PTY）。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7702,
-          "end_line": 7748,
-          "excerpt_sha256": "f8016b26369950a0bae46d93fba07cade4b428443cca12af795f186d9412558c",
+          "line": 11465,
+          "end_line": 11547,
+          "excerpt_sha256": "83f5f7e289a044e5e34b60246894a766f6ae455ec07496db1a9e48d455e20cb6",
           "claim": "PTY 後端的 attach：建立 PTY 並回 slave 路徑。"
         },
         {
           "path": "crates/sw-pal/src/console_tcp.rs",
           "line": 1,
           "end_line": 2,
-          "excerpt_sha256": "a1535cd6cc2971402540422ac0e5c00a6fb76576976bbc81b9aac8cbdac092ef",
+          "excerpt_sha256": "77a8a568ec17856b6ca8e81fb1eddb9fc60c44b7fb6656133892f3952084f167",
           "claim": "TCP＋Telnet console listener 只綁 127.0.0.1。"
         }
       ]
@@ -726,28 +762,28 @@
       "label": "互動租約",
       "type": "backend",
       "sublabel": "InteractiveLease",
-      "responsibility": "SessionCore 內的互動仲裁：agent lease 由 interactive_open 建立、1 s tick 到期回收；human 的 raw ownership、DeferredBuffer 與 human TX lane 也在這裡決定。非 interactive 命令出列時遇他人 lease 回 SESSION_INTERACTIVE_BUSY（agent 遇 human lease 則暫停 human 後照送）。此節點是仲裁邏輯，不是另一個 Agent process。",
+      "responsibility": "SessionCore 內的互動仲裁：agent lease 由 interactive_open 建立、到期由 actor 的期限回收；human 的 raw ownership、DeferredBuffer 與 human TX lane 也在這裡決定。非 interactive 命令出列時遇他人 lease 回 SESSION_INTERACTIVE_BUSY（agent 遇 human lease 則暫停 human 後照送）。此節點是仲裁邏輯，不是另一個 Agent process。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/lease.rs",
           "line": 16,
-          "end_line": 30,
-          "excerpt_sha256": "61b22c2e7ca29ff0140e48e65a8e1988c2b86650d8f60172ced311852328e533",
+          "end_line": 40,
+          "excerpt_sha256": "1b4b19576829230f0ed222a619c959cac125a49cc48ec7b006146cba578772d4",
           "claim": "InteractiveLease 欄位：owner、timeout、是否暫停 human、peer 消失時點。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6086,
-          "end_line": 6093,
-          "excerpt_sha256": "73cd93184f9c23212e602771d31836b7910935f2a9b75a23bcb215a7994f991f",
-          "claim": "1 s tick 主動收回到期的 agent lease。"
+          "line": 8777,
+          "end_line": 8785,
+          "excerpt_sha256": "9b94d509919735b923daaf54ac81e9000fc53aba974f0bf5f4afe20ce20fdffa",
+          "claim": "到期時主動收回 agent lease。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7295,
-          "end_line": 7313,
-          "excerpt_sha256": "5432c1765d094f78f4e20881aa1f424f19a24a3546613158fcd64d5a971035bf",
+          "line": 10344,
+          "end_line": 10362,
+          "excerpt_sha256": "56e41b21f128cee72282ff5b3e2b4660fa65240de1f2cf21ad9ffacafd8e8463",
           "claim": "出列時的 lease 判定：非 interactive 遇 lease 回 SESSION_INTERACTIVE_BUSY，agent 遇 human lease 放行。"
         },
         {
@@ -771,13 +807,13 @@
       "label": "console 端點",
       "type": "backend",
       "sublabel": "PTY｜127.0.0.1 Telnet",
-      "responsibility": "ConsoleTransportFactory：human console 的承接方式；SessionManager 的 console_attach 以它建 PTY，ConsoleHub 以它建立 console 多工。Linux 建 PTY（minicom 開 slave），沒有 PTY 的 Windows 改為只綁 127.0.0.1 的 TCP＋Telnet listener（另可選 com0com）；ConsoleKind 由平台決定，業務碼不比較 OS 名稱。",
+      "responsibility": "ConsoleTransportFactory：human console 的承接方式；SessionManager 以它建 PTY、綁 TCP listener，ConsoleHub 以它建立 console 多工。Linux 建 PTY（minicom 開 slave），沒有 PTY 的 Windows 改為只綁 127.0.0.1 的 TCP＋Telnet listener（可指定固定埠，另可選 com0com）；ConsoleKind 由平台決定，業務碼不比較 OS 名稱。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 288,
-          "end_line": 305,
+          "line": 686,
+          "end_line": 703,
           "excerpt_sha256": "ed0293c2171f004ba620cd5735b88c12a390f4a14abf768f847dce782dbc0644",
           "claim": "ConsoleHub 以 platform.console 建立 console 多工。"
         },
@@ -792,13 +828,13 @@
           "path": "crates/sw-pal/src/console_tcp.rs",
           "line": 1,
           "end_line": 2,
-          "excerpt_sha256": "a1535cd6cc2971402540422ac0e5c00a6fb76576976bbc81b9aac8cbdac092ef",
+          "excerpt_sha256": "77a8a568ec17856b6ca8e81fb1eddb9fc60c44b7fb6656133892f3952084f167",
           "claim": "TCP＋Telnet console listener 只綁 127.0.0.1。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 70,
-          "end_line": 75,
+          "line": 81,
+          "end_line": 86,
           "excerpt_sha256": "d6f7a115e1a71f6e2604242cbe03fe740470aa305e1db62b3ab0c4a070796601",
           "claim": "ConsoleKind：POSIX 為 PTY，無 PTY 平台為 127.0.0.1 TCP。"
         }
@@ -809,28 +845,28 @@
       "label": "裝置來源",
       "type": "backend",
       "sublabel": "by-id｜SERIALCOMM",
-      "responsibility": "DeviceSource：列舉序列埠裝置。Linux 依序掃 /dev/serial/by-id 與 by-path 目錄；Windows 讀 HKLM SERIALCOMM registry，排除藍牙與設定中指定的 COM。",
+      "responsibility": "DeviceSource：列舉序列埠裝置。Linux 依序掃 /dev/serial/by-id 與 by-path 目錄；Windows 讀 HKLM SERIALCOMM registry，排除藍牙與設定中指定的 COM 或 USB 裝置。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-pal/src/device_source/posix.rs",
           "line": 8,
-          "end_line": 12,
-          "excerpt_sha256": "e38b225f76019c8c4fadf00bb5a7238d11338a46a4beb2ac3a6aa31a279d8b30",
+          "end_line": 13,
+          "excerpt_sha256": "4248d854cd4fa6646fad4768ba37ce0276209bc6732c9be4dfddbc2461ca327c",
           "claim": "POSIX：依序掃描 by-id／by-path 目錄。"
         },
         {
           "path": "crates/sw-pal/src/device_source/windows.rs",
-          "line": 14,
-          "end_line": 14,
+          "line": 13,
+          "end_line": 13,
           "excerpt_sha256": "b5dd11c5ebc92dfd3aaada99b58e0291e5f74e4f7ca8024983f3c42071038293",
           "claim": "Windows 裝置來源：SERIALCOMM 加藍牙排除。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 148,
-          "end_line": 177,
-          "excerpt_sha256": "7dbb639869e30706562b7d3af59bac8f1fad0e3c8b74221189109e5c00d22142",
+          "line": 159,
+          "end_line": 188,
+          "excerpt_sha256": "6ee8b53344ab57640d03bae7eb6089c40add0ed9db58c7c32f3e769465ff2d45",
           "claim": "native_devices：unix 掃 by-id／by-path，windows 讀 registry 並套用排除清單。"
         }
       ]
@@ -840,50 +876,64 @@
       "label": "檔案層／行程掃描",
       "type": "backend",
       "sublabel": "/proc｜Toolhelp32",
-      "responsibility": "FsOps 與 WalFs：state.json 的 atomic_write（暫存檔、fsync 後取代；Linux rename＋目錄 fsync｜Windows 取代並重試）與 WAL 檔案的建立、附加與輪替。ProcScan：列舉本機 serialwrapd 行程，Linux 掃 /proc｜Windows 用 Toolhelp32 快照；CLI 的 daemon start／status 與 doctor 以它偵測同機多開。",
+      "responsibility": "FsOps 與 WalFs：state.json 的 atomic_write（暫存檔、fsync 後取代；Linux rename＋目錄 fsync｜Windows 取代並重試）與 WAL 檔案的建立、附加與輪替。落地檔：background capture 與大量命令輸出寫在專用目錄，由目錄鎖保護、daemon 啟動時清空；寫檔來自 BackgroundCapture 與 Command records，圖上不另畫線。ProcScan：列舉本機 serialwrapd 行程，Linux 掃 /proc｜Windows 用 Toolhelp32 快照；CLI 的 daemon start／status 與 doctor 以它偵測同機多開。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/daemon_cmd.rs",
-          "line": 122,
-          "end_line": 128,
+          "line": 145,
+          "end_line": 151,
           "excerpt_sha256": "1d2f271e80ca0196a9a6b73909952ce6a980f29b0f9363f7f90b6eb6393dd633",
           "claim": "daemon start 先以 procs 掃描既有 serialwrapd，避免衝突。"
         },
         {
           "path": "crates/sw-cli/src/doctor_cmd.rs",
-          "line": 413,
-          "end_line": 418,
-          "excerpt_sha256": "1267fa7cfdae9ef66aa91626a05b36123bd0fa269655e77bc6e219de88616645",
+          "line": 425,
+          "end_line": 431,
+          "excerpt_sha256": "8f868c5b83e2db2f19aa9c364ddc8f4cb6c02d00616c46f632be4f69dc8b097b",
           "claim": "doctor 掃描本機 serialwrapd 實例。"
         },
         {
           "path": "crates/sw-pal/src/fs_ops/posix.rs",
-          "line": 42,
-          "end_line": 55,
-          "excerpt_sha256": "ca379eac4b09ada03a4bc7ef693a641660d323ee96bd73b28b282dc866ce4b68",
+          "line": 101,
+          "end_line": 118,
+          "excerpt_sha256": "dd9fc810509c1fc5b77f942104d41d281989862473eb423336a908927cf99859",
           "claim": "POSIX atomic_write：暫存檔、fsync、rename、目錄 fsync。"
         },
         {
           "path": "crates/sw-pal/src/fs_ops/windows.rs",
-          "line": 81,
-          "end_line": 91,
-          "excerpt_sha256": "ac5de395b2b7ea22bb0f4b9fa37539760af72720e2f4f2053b8d598ebfd36696",
+          "line": 112,
+          "end_line": 126,
+          "excerpt_sha256": "ac9ed3b258eeba4f072ce4755b51d5cd9a71bdc837a0a5e4803c959e9f60809a",
           "claim": "Windows atomic_write：暫存檔、fsync 後取代，權限衝突重試。"
         },
         {
           "path": "crates/sw-pal/src/proc_scan/mod.rs",
           "line": 1,
-          "end_line": 16,
-          "excerpt_sha256": "5aae923f2bde9f01a7845aed454e2ac7c2150b6595b9bc12dacad9ca7c780f5c",
+          "end_line": 17,
+          "excerpt_sha256": "b43bcf453ca31291c23045c70920b935a5e6a4d4d5fd1c9d0aa6839a7df5c118",
           "claim": "ProcScan：Linux 為 /proc 掃描，Windows 為 Toolhelp32 快照。"
         },
         {
           "path": "crates/sw-pal/src/wal_fs.rs",
           "line": 1,
           "end_line": 19,
-          "excerpt_sha256": "f0cc524775258e9333483a128265ba0a2fb320560d27055055e69b376302d020",
+          "excerpt_sha256": "aaa76deccf4ac0313ec1d94241baef9df6ddbffc126970a4fd0453b9e4b111fe",
           "claim": "WAL 檔案層：POSIX 與 Windows 各一個 NativeWalFs。"
+        },
+        {
+          "path": "crates/sw-pal/src/spool_fs.rs",
+          "line": 1,
+          "end_line": 15,
+          "excerpt_sha256": "79b8215bdc629d98d926e3355951e29d50878b5cd8f9081eab5a2e3fcb49f86e",
+          "claim": "落地檔目錄的平台檔案操作：權限、目錄鎖、不跟隨符號連結。"
+        },
+        {
+          "path": "crates/sw-daemon/src/daemon_main.rs",
+          "line": 1794,
+          "end_line": 1805,
+          "excerpt_sha256": "59a80525ddf46ddbc0dfefaf03a641e0d7e2d7bda64bc1e6f9bea02b7ac34725",
+          "claim": "daemon 開啟落地檔目錄，掛給 CommandRegistry 與 SessionManager。"
         }
       ]
     },
@@ -897,9 +947,9 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1219,
-          "end_line": 1233,
-          "excerpt_sha256": "cfa431d65b9858b755a114d4add674242b3e1198c0edc6bab2e5bc467dfc3408",
+          "line": 1654,
+          "end_line": 1672,
+          "excerpt_sha256": "35a2a5673c116f62c9772b0bf335e383b0b32572d2a6d06b07d2d06b1393b417",
           "claim": "daemon 啟動時取得實例鎖；已有 daemon 回 DAEMON_ALREADY_RUNNING。"
         },
         {
@@ -928,29 +978,29 @@
       "evidence": [
         {
           "path": "crates/sw-pal/src/rpc_transport/listener_posix.rs",
-          "line": 22,
-          "end_line": 27,
+          "line": 23,
+          "end_line": 28,
           "excerpt_sha256": "649a8544796aa73d30edf5d100b3f9fc01cf6c166e8922350365164e6eed4d20",
           "claim": "POSIX bind：unix endpoint 走 bind_unix，tcp endpoint 走 bind_tcp。"
         },
         {
           "path": "crates/sw-pal/src/rpc_transport/listener_windows.rs",
-          "line": 19,
-          "end_line": 26,
+          "line": 24,
+          "end_line": 31,
           "excerpt_sha256": "7188fca1228f13b29ec5eebb4ce9e14807044bd80fd612fce875794c72307b10",
           "claim": "Windows bind：非 tcp endpoint 回 Unsupported，host 必須是 loopback。"
         },
         {
           "path": "crates/sw-pal/src/rpc_transport/posix.rs",
-          "line": 52,
-          "end_line": 67,
+          "line": 94,
+          "end_line": 109,
           "excerpt_sha256": "d6e6039beb4f24b41e0bcc709ccff603e6ec16b7b3d833a8f9d8c32570173e8f",
           "claim": "POSIX connect：unix 或 tcp。"
         },
         {
           "path": "crates/sw-pal/src/rpc_transport/windows.rs",
-          "line": 51,
-          "end_line": 66,
+          "line": 53,
+          "end_line": 68,
           "excerpt_sha256": "e955203fc1ba1707ddc8de1e5fbb870e125c1ee0088fb3b7a1a32eb1c5d2ff12",
           "claim": "Windows connect：沒有 AF_UNIX，只接受 tcp。"
         }
@@ -966,15 +1016,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 4942,
-          "end_line": 4952,
-          "excerpt_sha256": "dd3b157ab6b0b6ef2adb0f18fc00f6cbf8507c9f90df4d0c22f0ea6f5250d006",
-          "claim": "SessionManager 執行器先做 holder 診斷，再以 serial.open_exclusive 開埠並拆分 handle。"
+          "line": 7310,
+          "end_line": 7320,
+          "excerpt_sha256": "57c0deca3eb6962e1f969bcbe6e8ef124189ff0cf168c455812c1889fcf04cfa",
+          "claim": "SessionManager 執行器在需要時先做 holder 診斷，再以 open_exclusive_cancellable 獨占開埠。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 122,
-          "end_line": 125,
+          "line": 133,
+          "end_line": 136,
           "excerpt_sha256": "3d20219e619760282a0ea24ccb6c37dfef070fb87078d06852cadeae121e16d6",
           "claim": "Platform.serial 與 uart_excl：序列埠後端與 holder 診斷。"
         },
@@ -999,34 +1049,34 @@
       "label": "Profiles／契約",
       "type": "database",
       "sublabel": "prompt／probe／UART",
-      "responsibility": "sw-proto 的 UartProfile／ProfileTemplate／SessionProfile 定義登入、prompt、ready_probe、UART 與 timeout，daemon 啟動時由 profile 目錄載入。它是設定契約，不是 Persona，也不是派工進度。只有非空白 ready_probe 的 template 才 command_capable。節點代表 serialwrapd 啟動時以 load_profiles 載入、交給 SessionManager 的 profile 集合；CLI 的 profile test 會離線讀同一份 YAML 做 regex 檢查，但不參與執行期，因此節點歸在 daemon 行程邊界（見 conflicts 的 profiles-ownership）。",
+      "responsibility": "sw-proto 的 UartProfile／ProfileTemplate／SessionProfile 定義登入、prompt、ready_probe、UART 與 timeout，daemon 啟動時由 profile 目錄載入，daemon.reload 可重新載入。它是設定契約，不是 Persona，也不是派工進度。只有非空白 ready_probe 的 template 才 command_capable。節點代表 serialwrapd 啟動時以 load_profiles 載入、交給 SessionManager 的 profile 集合；CLI 的 profile test 會離線讀同一份 YAML 做 regex 檢查，但不參與執行期，因此節點歸在 daemon 行程邊界（見 conflicts 的 profiles-ownership）。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1185,
-          "end_line": 1200,
-          "excerpt_sha256": "cdaa288c421f32a36f29a73624784cf8284a9166bd0897b4b29e12a92a9fc09f",
+          "line": 1602,
+          "end_line": 1612,
+          "excerpt_sha256": "d953f1152198795552ae5488426a808cd8697b2a61fcfa717fd5c6cda8b3f9c0",
           "claim": "daemon 啟動時以 load_profiles 載入 profile 目錄。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1280,
-          "end_line": 1299,
-          "excerpt_sha256": "87a3aec7cf2917aba015e13fc771832167e8b13eb7de2063817e9408d46f3564",
+          "line": 1748,
+          "end_line": 1771,
+          "excerpt_sha256": "459a6a1e62937fc50aa3068a62412030e41e38024784afac613da765bd6ada18",
           "claim": "SessionManager 以載入的 profile（loaded、load）組裝。"
         },
         {
           "path": "crates/sw-proto/src/config_types.rs",
           "line": 17,
-          "end_line": 71,
-          "excerpt_sha256": "52621e3f900b34bca6281aaa1b1c6e998860376f0f2dcda5e0aefa0fa778b087",
+          "end_line": 111,
+          "excerpt_sha256": "17b4d670f51b7830434f1b3abcfa2f2f35a7bbca8c0ff3e95dfc8177e96ea972",
           "claim": "UartProfile／ProfileTemplate 欄位與 command_capable 判準。"
         },
         {
           "path": "crates/sw-proto/src/config_types.rs",
-          "line": 73,
-          "end_line": 82,
+          "line": 113,
+          "end_line": 122,
           "excerpt_sha256": "5121ff20164c66fea37bfb2b23ab9c5a5a2c392144d873423a33788fed8cebc8",
           "claim": "SessionProfile：COM、alias、device_by_id 加上套用覆寫後的 template。"
         }
@@ -1036,42 +1086,42 @@
       "id": "recovery",
       "label": "Timeout／Recovery",
       "type": "backend",
-      "sublabel": "Ctrl-C → Ctrl-D → 降階",
-      "responsibility": "agent 命令等不到 prompt 時，OpRunner 依序送 Ctrl-C、Ctrl-D（quiet 期間被 Fence 擋下即停）。恢復 prompt：回 partial 並清掉尚未開始的佇列（FLUSHED_BY_RECOVERY）；否則非 passthrough 降為 ATTACHED。不自動重送命令。可信 human 逾時改開 human lease。顯式 session.recover 另走 OpRunner 的並行 lane。",
+      "sublabel": "救援鍵 → 清列或降階",
+      "responsibility": "agent 命令等不到 prompt 時，OpRunner 依 profile 的 timeout_recovery_keys 依序送救援鍵，預設只有 Ctrl-C，可加 Ctrl-D（quiet 期間被 Fence 擋下即停）。恢復 prompt：回 partial 並清掉尚未開始的佇列（FLUSHED_BY_RECOVERY）；否則非 passthrough 降為 ATTACHED。不自動重送命令。可信 human 逾時改開 human lease。顯式 session.recover 另走 OpRunner 的並行 lane。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 109,
-          "end_line": 114,
-          "excerpt_sha256": "44500c680c50316287d605a2311556a5d5dadb4f70f8607974bc38047323702c",
-          "claim": "READY recover 與 self-test probe 走並行 lane，不看前景是否忙碌。"
+          "line": 164,
+          "end_line": 169,
+          "excerpt_sha256": "4a0c476d41a677b08edc4ae75fa7e1741b49beeeaa55651f79e90cf16a24ecdc",
+          "claim": "只有 READY recover 走並行 lane；self-test 用前景 lane。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 772,
-          "end_line": 791,
-          "excerpt_sha256": "250f2dc73976c7062244603361f2413df936bc7d0a206ff88d419d341a73dc1c",
-          "claim": "等不到 prompt：可信 human 不送救援鍵，其餘進 recover_after_failure。"
+          "line": 1523,
+          "end_line": 1539,
+          "excerpt_sha256": "c29d59874c691b58aac8a1e927f17404ae9a26932ae055e870f99d01b4f449ce",
+          "claim": "完成判定逾時後進入 recover_after_failure。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 887,
-          "end_line": 965,
-          "excerpt_sha256": "986583b625d8ee6bf86e90bdbefec3e6781f44e010d58caa8f935d3b45551300",
-          "claim": "依序送 CTRL_C、CTRL_D，恢復回 Recovered，否則 PromptTimeout。"
+          "line": 1890,
+          "end_line": 2036,
+          "excerpt_sha256": "54a7e6d79c064765f92e809bc7f72c3b100994ec6cc918753873ae1ffd4d9113",
+          "claim": "依 profile 清單送救援鍵並等 prompt，恢復回 Recovered，否則 PromptTimeout。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8082,
-          "end_line": 8110,
-          "excerpt_sha256": "5851ce39686e2f8c8dc2bb9b16a4cef12d7a577aace6344c513aebfd83bc5706",
+          "line": 11562,
+          "end_line": 11607,
+          "excerpt_sha256": "5c6f89ce5737c7ff5360bc383c000c3cefe01d3efba5269100b50cf24a700d2a",
           "claim": "Recovered：partial 並 flush 佇列；PromptTimeout：非 passthrough 降 ATTACHED；可信 human 改升 lease。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 952,
-          "end_line": 964,
+          "line": 968,
+          "end_line": 980,
           "excerpt_sha256": "f0b7ba5890699983f2e664e6bd063915eb066352a4548632e12e62c3dff729a8",
           "claim": "session.recover 以 SessionRequest::Recover 路由到 actor。"
         }
@@ -1087,9 +1137,9 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/framing.rs",
-          "line": 409,
-          "end_line": 485,
-          "excerpt_sha256": "6412a240e1fb336871b7534ab726fa349bb0ba267b5da63a23f069220efc7c40",
+          "line": 542,
+          "end_line": 644,
+          "excerpt_sha256": "1b9ec854e5411b9ce74a197e0cf85ec6073176b30c23d3c7a18fc65df3747f48",
           "claim": "RpcServer：acceptor thread 與每連線一條 rpc-conn thread。"
         },
         {
@@ -1101,16 +1151,16 @@
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 731,
-          "end_line": 765,
+          "line": 740,
+          "end_line": 774,
           "excerpt_sha256": "c99386b0ff02bae02b605e7e63e31d402b36b369514465d57cafb7230bd88cf4",
           "claim": "Service::rpc：有副作用的方法先取 admission ticket，已凍結回 handoff_frozen。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1137,
-          "end_line": 1193,
-          "excerpt_sha256": "fa728112aaee93ca1fac813ef26515c352c14484f6361770216a249e4ef5608f",
+          "line": 1153,
+          "end_line": 1215,
+          "excerpt_sha256": "f04c6c487c0ed1c77b819870a1e2c879534a1eba5fa389b3093fb780a63e9470",
           "claim": "command.submit：驗參數與來源、解析 selector，組 SubmitReq 交 manager.route。"
         }
       ]
@@ -1120,15 +1170,15 @@
       "label": "Session actor",
       "type": "backend",
       "sublabel": "SessionCore＋雙 lane",
-      "responsibility": "每個 session 一條執行緒。sans-IO 的 SessionCore 擁有 Session 狀態（DETACHED／ATTACHING／ATTACHED／READY／RECOVERING／RELEASED／FLASHING）與 conn_epoch／fsm_gen／owner_gen 世代，只輸出 Effect；開埠、IoWorker、登入、兩階段 drain、持久化由 ManagerExec 執行。Mailbox 分 control 與 data 兩條有界 lane。1 s Tick 驅動 lease 到期、reboot recovery 與 readiness reprobe。",
+      "responsibility": "每個 session 一條執行緒。sans-IO 的 SessionCore 擁有 Session 狀態（DETACHED／ATTACHING／ATTACHED／READY／RECOVERING／RELEASED／FLASHING）與 conn_epoch／fsm_gen／owner_gen 世代，只輸出 Effect；開埠、IoWorker、登入、兩階段 drain、持久化由 ManagerExec 執行。Mailbox 分 control 與 data 兩條有界 lane。lease 到期、reboot recovery、readiness reprobe 與 capture 完成由各自的期限喚醒，沒有固定週期的 tick，只在閒置時每 30 秒保底重查一次。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/actor.rs",
           "line": 1,
           "end_line": 5,
-          "excerpt_sha256": "adf33d3658923c8f10ab58b51a3ac4ca99ea1e87176eb4caa0b2eb97a75459ec",
-          "claim": "每個 session 一條 thread，以 Mailbox 取事件、隔離 panic，效果交 EffectExecutor；1 s Tick。"
+          "excerpt_sha256": "97bb7ea9f9d33c0fd7efbcfbd1a6197d8c235a42bc506be3aa4871571f1f5702",
+          "claim": "每個 session 一條 thread，以 Mailbox 取事件、隔離 panic，效果交 EffectExecutor；只在期限到時派送 Tick。"
         },
         {
           "path": "crates/sw-core/src/mailbox.rs",
@@ -1139,23 +1189,23 @@
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 142,
-          "end_line": 152,
+          "line": 169,
+          "end_line": 179,
           "excerpt_sha256": "f65f0bd378368232ae8923860eb873bb16469d9eed9ef2716ffd508896fc8011",
           "claim": "SessionState 七個狀態。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 345,
-          "end_line": 416,
-          "excerpt_sha256": "3d3a78761520b9feedd97dd50769f47aff03c7ee63e7ca6e71b9a8f64d0cc578",
+          "line": 397,
+          "end_line": 482,
+          "excerpt_sha256": "3d492af1cb07f6a804724bd0024e21b15184e90ffed272bd6daa5be48cbd71e9",
           "claim": "Effect：Reply、OpenBridge、BeginDrain、StartLogin、StartOp、Persist、Notify 等，由 executor 執行。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6078,
-          "end_line": 6095,
-          "excerpt_sha256": "95abce542efb148c148eff79f841bd958786810b5c0e5226301df271e88bf883",
+          "line": 8769,
+          "end_line": 8788,
+          "excerpt_sha256": "4e7f99de713d9b0d306f982810d19ea8668113be399717788de36da03cf5b995",
           "claim": "tick：lease 到期、reboot recovery 與 reprobe。"
         },
         {
@@ -1164,6 +1214,20 @@
           "end_line": 16,
           "excerpt_sha256": "bab3d06c0b39629d5a9af035b4e5fdc53ab042fa6afc4bd8fdbf647948e44a17",
           "claim": "架構：每 session 一條 SessionActor，效果由 ManagerExec 執行。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 8653,
+          "end_line": 8658,
+          "excerpt_sha256": "e200022ebfa30c1d3d4b1512d08f38e69e14242c49261296d879c0d9ee78c91c",
+          "claim": "next_tick_deadline 收集下一個真正的期限。"
+        },
+        {
+          "path": "crates/sw-pal/src/clock.rs",
+          "line": 7,
+          "end_line": 12,
+          "excerpt_sha256": "cb4e27fad4e661ea17a865e2f39f6c33e1e881964e689e38ee1a66ea312f5e05",
+          "claim": "閒置保底重查間隔 30 秒。"
         }
       ]
     },
@@ -1172,7 +1236,7 @@
       "label": "SessionManager",
       "type": "backend",
       "sublabel": "裝置／rank／selector",
-      "responsibility": "管理裝置快照、動態 session 與 COM rank（依 by-id 排序預配）、alias／binding，解析 selector 並把請求路由到對應 actor；也是各 actor Effect 的執行者（ManagerExec）。全域 manager 執行緒依序處理 watcher 的 Delta／Tick 與 actor 的通知。持 manager 鎖時不等待 actor 回覆。",
+      "responsibility": "管理裝置快照、動態 session 與 COM rank（依 by-id 排序預配）、alias／binding，解析 selector 並把請求路由到對應 actor；也是各 actor Effect 的執行者（ManagerExec）。全域 manager 執行緒依序處理 watcher 的 Delta／Tick 與 actor 的通知；daemon.reload 也由這裡重新載入 profile。持 manager 鎖時不等待 actor 回覆。",
       "basis": "observed",
       "evidence": [
         {
@@ -1184,31 +1248,38 @@
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6751,
-          "end_line": 6790,
-          "excerpt_sha256": "9f6fcd7634373ab7c30507cefaf0b51ea6111bfad781936256e794f990124afc",
+          "line": 9689,
+          "end_line": 9758,
+          "excerpt_sha256": "11a3507f96b3155142efbbe3c3f84fb2087249851fce78c852bffa6ed0a27d82",
           "claim": "prepare_dynamic_rank：依 device_sort_key 預先排定動態 COM。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6801,
-          "end_line": 6827,
-          "excerpt_sha256": "3ba429fa8c657a0d1eacb518691e0b2ee3de2531298bc479cdca7b6cd5e92e19",
+          "line": 9769,
+          "end_line": 9797,
+          "excerpt_sha256": "28c163194351d9ad1a2224fb7828063c16775b919d4fa9793743bbbbece0430f",
           "claim": "update_devices、bootstrap_attach 與 selector 解析。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6896,
-          "end_line": 6904,
+          "line": 9866,
+          "end_line": 9874,
           "excerpt_sha256": "f5bbd14cb64d4902149603f6534b33cd60dc22c73cf0a48b33aeb7c1b950d757",
           "claim": "route：把 session 請求路由到對應 actor 並等待回覆。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1280,
-          "end_line": 1299,
-          "excerpt_sha256": "87a3aec7cf2917aba015e13fc771832167e8b13eb7de2063817e9408d46f3564",
+          "line": 1748,
+          "end_line": 1771,
+          "excerpt_sha256": "459a6a1e62937fc50aa3068a62412030e41e38024784afac613da765bd6ada18",
           "claim": "SessionManager 以 PAL 的 serial／console／fs／clock、WAL、registry、StateStore 組裝。"
+        },
+        {
+          "path": "crates/sw-daemon/src/service.rs",
+          "line": 889,
+          "end_line": 889,
+          "excerpt_sha256": "3eece3265563a7e61274334062ae83d2ae536d1f2655029fdeb296316466a8d6",
+          "claim": "daemon.reload 交給 manager.reload_profiles。"
         }
       ]
     },
@@ -1229,15 +1300,15 @@
         },
         {
           "path": "crates/sw-core/src/state_store.rs",
-          "line": 570,
-          "end_line": 601,
+          "line": 580,
+          "end_line": 611,
           "excerpt_sha256": "677f6acd649b77524eb84dd3f9812969d7a09ba19b4c3d5d07ea760a48e7bd87",
           "claim": "serialize_state：aliases、bindings、released、profile_pins、profile_detected。"
         },
         {
           "path": "crates/sw-core/src/state_store.rs",
-          "line": 704,
-          "end_line": 728,
+          "line": 719,
+          "end_line": 743,
           "excerpt_sha256": "9d090c6070b67b8fb03b7d3a6c37a879676b7185e9f0adbcd035eb30a2586fe5",
           "claim": "StateStore thread 依序 atomic_write。"
         }
@@ -1253,23 +1324,23 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 522,
-          "end_line": 528,
+          "line": 819,
+          "end_line": 825,
           "excerpt_sha256": "cd71996b80c06dbfdc856c94e2b1639540600112a27c48324ceef64afb1ac75b",
           "claim": "送出的 payload 是原始命令加換行。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 744,
-          "end_line": 771,
-          "excerpt_sha256": "9b213b25ddfec5fb2e5c0505ab3cc4c45bc2f79271db44c94e91213b3622f34f",
+          "line": 1183,
+          "end_line": 1192,
+          "excerpt_sha256": "0f12ca18e965c0a47ca51e6a6a0c2d94b03f363696e496d179692a7147adf94c",
           "claim": "以 regex 與 RX 活動判斷返回，沒有 exit code 通道。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 812,
-          "end_line": 821,
-          "excerpt_sha256": "5ba12d5880167a3708e4ef1e8a1490e3f66a5c63775a63c140273d23a7dee940",
+          "line": 1791,
+          "end_line": 1800,
+          "excerpt_sha256": "02ef002bcc3ab97a476e293b179e501071648c03dae675732cfc8e6e45337515",
           "claim": "成功結果只有 stdout 與 partial，不含目標命令的 exit code。"
         }
       ]
@@ -1279,42 +1350,42 @@
       "label": "WAL／mirror",
       "type": "database",
       "sublabel": "bytes／seq／source",
-      "responsibility": "WalWriter 以 seq、COM、dir、source、cmd_id、crc32 記 RX／TX／META；raw WAL 是可追溯的 byte 記錄，mirror 是文字投影。寫入失敗仍消耗序號並標 loss。它不派工，也不能單憑有 log 宣告命令成功。WalWriter 在 daemon 行程內，raw.wal.ndjson 與 mirror 只由它寫入，因此節點畫在 daemon 邊界內；檔案 I/O 經平台層的 WAL 檔案層。",
+      "responsibility": "WalWriter 以 seq、COM、dir、source、cmd_id、crc32 記 RX／TX／META；raw WAL 是可追溯的 byte 記錄，mirror 是文字投影。自動登入的密碼，以及人在符合 password_regex 的提示輸入的密碼，只記長度；其他輸入照實記錄。寫入失敗仍消耗序號並標 loss。它不派工，也不能單憑有 log 宣告命令成功。WalWriter 在 daemon 行程內，raw.wal.ndjson 與 mirror 只由它寫入，因此節點畫在 daemon 邊界內；檔案 I/O 經平台層的 WAL 檔案層。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1124,
-          "end_line": 1137,
-          "excerpt_sha256": "23f79112d5520709229bcd735f08e181ef743894064c8d9f5635dd2fb3faa0d9",
+          "line": 2058,
+          "end_line": 2084,
+          "excerpt_sha256": "e84147ef01eb9667af8a0083d01c76083613afbeff73318aeef2c289d1903d17",
           "claim": "TxWriter 只把已確認寫出的 bytes 記為 TX。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 494,
-          "end_line": 502,
-          "excerpt_sha256": "9a6e0d9df9f9fbc5cb3dbf3c6860bc8f6f17166a55f8f4c99ebfb277d3a5e83c",
-          "claim": "reader 每個 chunk 先記 RX。"
+          "line": 8777,
+          "end_line": 8785,
+          "excerpt_sha256": "81c7af4c463ae6115527f2e3621ab1ec670fc5cbe18413214166b14aef8a476e",
+          "claim": "reader 每段 RX 先記 WAL 再發布。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 345,
-          "end_line": 350,
-          "excerpt_sha256": "f9aecca7133fb513fab6792495212afe52f98667d18c4b052f31abce1bd769a7",
+          "line": 414,
+          "end_line": 428,
+          "excerpt_sha256": "e0a21d0dae30b58d85ad32d434f29c119436eb41e56e39d901f61f5c3a4a79c0",
           "claim": "WalWriter::open 以注入的 WalFs 建目錄、載入現行檔序號。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 466,
-          "end_line": 472,
-          "excerpt_sha256": "0419e42309eb267ceccb695e5142e03b412309cce99245ad2135257c9102090d",
+          "line": 599,
+          "end_line": 615,
+          "excerpt_sha256": "f9c01dd9a26b803372c06f0463ad2c2f0321201a4cafbacd0f39eedaf8ed5ac7",
           "claim": "append：失敗時仍消耗序號。"
         },
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 552,
-          "end_line": 615,
-          "excerpt_sha256": "97550fc5b9d5c79574299e546ebb1731ec42b6b98839ac2c4d3e1aae02e9b96c",
+          "line": 721,
+          "end_line": 788,
+          "excerpt_sha256": "4fe4c25b61a8e714eaf71346084bb08b01c2d762454a08c6ce3c103aea1ce46a",
           "claim": "WalRecord 欄位、WAL 與 mirror 寫入、loss_flag。"
         }
       ]
@@ -1324,35 +1395,42 @@
       "label": "DeviceWatcher",
       "type": "backend",
       "sublabel": "Delta／Tick",
-      "responsibility": "DeviceWatcher 執行緒由 serialwrapd 啟動、只在 daemon 行程內執行；程式碼位於 sw-pal（device_watcher.rs），但本身沒有平台差異，平台相依的掃描在平台層的裝置來源，因此節點歸在 daemon 行程邊界。它輪詢裝置來源，把 Delta 與 Tick 送到 manager 執行緒。啟動時先做一次初次掃描供 rank 與 bootstrap。Watcher 不執行命令，也不擁有 Session 狀態；readiness 重探由各 actor 自己的 Tick 驅動。",
+      "responsibility": "DeviceWatcher 執行緒由 serialwrapd 啟動、只在 daemon 行程內執行；程式碼位於 sw-pal（device_watcher.rs），但本身沒有平台差異，平台相依的掃描在平台層的裝置來源，因此節點歸在 daemon 行程邊界。Linux 以 inotify 監看裝置目錄並把短時間內的變動合併成一次掃描，其他情況週期掃描；差異以 Delta、每輪以 Tick 送到 manager 執行緒。啟動時先做一次初次掃描供 rank 與 bootstrap。Watcher 不執行命令，也不擁有 Session 狀態；readiness 重探由各 actor 自己的期限驅動。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7809,
-          "end_line": 7812,
+          "line": 11613,
+          "end_line": 11616,
           "excerpt_sha256": "97edc7dfe83938f0acac41af9ff612734c4669d9674cae57ea9d7c0e9b2ee353",
           "claim": "manager 的 on_tick 只處理已排入的事件，不做 readiness 重探。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1392,
-          "end_line": 1392,
-          "excerpt_sha256": "daaf97fcb7febc02b224b44daaaaeaf50c35d1b3048dd54e1f0a4afe02b56373",
+          "line": 1875,
+          "end_line": 1875,
+          "excerpt_sha256": "b4cc2a28a13d809c8f8801ee6c4d8a8ffbf44abfaf16aba82d70cdd2e9c37a61",
           "claim": "daemon 以初次掃描結果為基準啟動 DeviceWatcher 執行緒。"
         },
         {
           "path": "crates/sw-pal/src/device_watcher.rs",
-          "line": 37,
-          "end_line": 76,
-          "excerpt_sha256": "d28a2cb364626c96a9893a787036ffc0ad9158dfecb8bfe0705fd6a401534ae9",
-          "claim": "watcher thread：輪詢裝置來源直到停止。"
+          "line": 61,
+          "end_line": 83,
+          "excerpt_sha256": "555216ca06659271343d5ea4a390bf8d299b9ac2c7334e0e57434bdbef0e5738",
+          "claim": "watcher thread：先掛目錄監看再掃描；沒有監看時以週期掃描。"
         },
         {
           "path": "crates/sw-pal/src/device_watcher.rs",
-          "line": 130,
-          "end_line": 173,
-          "excerpt_sha256": "819a0d01232e0572a354d3b68efcbb27f6f8ad9d1e59a037a9a3bd3c2af6724e",
+          "line": 86,
+          "end_line": 92,
+          "excerpt_sha256": "15b9ed65260b781f47d210f785dcaf0035dd75000cbb9d0d90b28fca2a80d197",
+          "claim": "通知後 50 ms 內的變動合併成一次掃描。"
+        },
+        {
+          "path": "crates/sw-pal/src/device_watcher.rs",
+          "line": 253,
+          "end_line": 300,
+          "excerpt_sha256": "f7f2a52e739f7a9be98e56da40a2c425790bfed62b027f7a541527d737f51adf",
           "claim": "poll_once：差異送 Delta，每輪送 Tick。"
         }
       ]
@@ -1389,23 +1467,23 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1280,
-          "end_line": 1299,
-          "excerpt_sha256": "87a3aec7cf2917aba015e13fc771832167e8b13eb7de2063817e9408d46f3564",
+          "line": 1748,
+          "end_line": 1771,
+          "excerpt_sha256": "459a6a1e62937fc50aa3068a62412030e41e38024784afac613da765bd6ada18",
           "claim": "daemon 主流程在同一行程內組裝 SessionManager、WAL、StateStore 與 registry。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1392,
-          "end_line": 1392,
-          "excerpt_sha256": "daaf97fcb7febc02b224b44daaaaeaf50c35d1b3048dd54e1f0a4afe02b56373",
+          "line": 1875,
+          "end_line": 1875,
+          "excerpt_sha256": "b4cc2a28a13d809c8f8801ee6c4d8a8ffbf44abfaf16aba82d70cdd2e9c37a61",
           "claim": "DeviceWatcher 執行緒由 daemon 主流程啟動。"
         },
         {
           "path": "crates/sw-daemon/src/main.rs",
           "line": 11,
-          "end_line": 16,
-          "excerpt_sha256": "f55758a014730c0ec37c5c0ee688c901bbfaf5bbc668459ebb7a2506a5a3e5fc",
+          "end_line": 19,
+          "excerpt_sha256": "6e8a71ddfe3f4a8f07712c7ffbbe39e61f1945ddcaccf35ddc2e283e08e70909",
           "claim": "serialwrapd 是獨立執行檔；rust 實作在本行程內執行 daemon_main。"
         }
       ]
@@ -1437,8 +1515,8 @@
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 522,
-          "end_line": 528,
+          "line": 819,
+          "end_line": 825,
           "excerpt_sha256": "cd71996b80c06dbfdc856c94e2b1639540600112a27c48324ceef64afb1ac75b",
           "claim": "命令以原始 bytes 送到 UART 對端，由裝置執行。"
         }
@@ -1461,16 +1539,16 @@
         {
           "path": "crates/sw-cli/src/main.rs",
           "line": 1,
-          "end_line": 9,
-          "excerpt_sha256": "573b6ce81fc9827a7caa56eb3f79f023c4fdb7a34bf9854253edf22ddfa3223d",
+          "end_line": 11,
+          "excerpt_sha256": "19c531ead01c53388c078dffb9841475a745dc6f17a43d79a15a9869d8a8710a",
           "claim": "serialwrap 執行檔在組裝點呼叫 sw_pal::native_client()。"
         },
         {
           "path": "crates/sw-daemon/src/main.rs",
           "line": 11,
-          "end_line": 16,
-          "excerpt_sha256": "f55758a014730c0ec37c5c0ee688c901bbfaf5bbc668459ebb7a2506a5a3e5fc",
-          "claim": "serialwrapd 入口同樣以 sw_pal::native_client() 建立 Platform。"
+          "end_line": 19,
+          "excerpt_sha256": "6e8a71ddfe3f4a8f07712c7ffbbe39e61f1945ddcaccf35ddc2e283e08e70909",
+          "claim": "serialwrapd 入口以 sw_pal::native_daemon() 建立 Platform。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
@@ -1495,22 +1573,22 @@
         {
           "path": "crates/sw-cli/src/main.rs",
           "line": 1,
-          "end_line": 9,
-          "excerpt_sha256": "573b6ce81fc9827a7caa56eb3f79f023c4fdb7a34bf9854253edf22ddfa3223d",
+          "end_line": 11,
+          "excerpt_sha256": "19c531ead01c53388c078dffb9841475a745dc6f17a43d79a15a9869d8a8710a",
           "claim": "serialwrap 是獨立的 CLI 執行檔。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 833,
-          "end_line": 859,
-          "excerpt_sha256": "3e404b048073a9404e199ff7eb78b4bdfee00fdba1c4e177c222096b3330c714",
+          "line": 2103,
+          "end_line": 2131,
+          "excerpt_sha256": "fcf5e9f22daf99d16f53f522971aa77009e532ac36b8f41d2fa9489b071b8e85",
           "claim": "TCP console 後端的 attach 回應端點，由外部終端連入。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7702,
-          "end_line": 7712,
-          "excerpt_sha256": "0b14b6e5de747f3545fb35e9322e9275a3fa154f650fed435298fce3211a5a2e",
+          "line": 11465,
+          "end_line": 11475,
+          "excerpt_sha256": "1c2a9e328498b46f4d247630bfb16837de07762a05a890390cf1a01a8b6650e5",
           "claim": "PTY 後端 attach：建立 PTY 並回 slave 路徑給終端程式開啟。"
         }
       ]
@@ -1527,16 +1605,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7447,
-          "end_line": 7452,
+          "line": 10591,
+          "end_line": 10596,
           "excerpt_sha256": "e79907077746a47d453223c19fad2820ccd8d06cbaa43759144ad6e9151fd121",
           "claim": "background 命令（非 reboot）出列時建立 capture。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7538,
-          "end_line": 7563,
-          "excerpt_sha256": "f2a452263a95fd1dead552139b8c780a7eaa40bb27e500fda4e809b09cb3b5d5",
+          "line": 10696,
+          "end_line": 10722,
+          "excerpt_sha256": "eca9fdc3c67c59111ab8e1c4d3dfdc00adffa17027114a801102cc08d2bada7b",
           "claim": "create_background_capture：建立 capture 並登錄全域索引。"
         }
       ]
@@ -1551,9 +1629,9 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 269,
-          "end_line": 298,
-          "excerpt_sha256": "f30d85f41255a3c8ed2115d1545d04d9e3e222ba290570be3abad79bbd0c29a4",
+          "line": 520,
+          "end_line": 552,
+          "excerpt_sha256": "2da6b3b8c471a099318a5b1563f53c3b07304004e3112d4cb063b6ab52d102d9",
           "claim": "admit 建立命令紀錄並回 cmd_id。"
         }
       ]
@@ -1568,16 +1646,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7463,
-          "end_line": 7482,
+          "line": 10607,
+          "end_line": 10626,
           "excerpt_sha256": "05c497ab18e6106ad465caf4d1d1e85ee3bdcab3f67c7856a86f1720237b5a06",
           "claim": "出列的命令取得 grant 後發出 Effect::StartOp。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5326,
-          "end_line": 5349,
-          "excerpt_sha256": "361afab15b3fe893d4ce9b78e35bd6078bb6cd5987e710a8063ff0f6734eca6b",
+          "line": 7778,
+          "end_line": 7803,
+          "excerpt_sha256": "e4ca17b4f1f6952bdb1660eac83bd5339c6f359eceb1bc6ef9c753075dd15480",
           "claim": "executor 把 StartOp 交給該 epoch 的 OpRunner。"
         }
       ]
@@ -1592,15 +1670,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7295,
-          "end_line": 7313,
-          "excerpt_sha256": "5432c1765d094f78f4e20881aa1f424f19a24a3546613158fcd64d5a971035bf",
+          "line": 10344,
+          "end_line": 10362,
+          "excerpt_sha256": "56e41b21f128cee72282ff5b3e2b4660fa65240de1f2cf21ad9ffacafd8e8463",
           "claim": "出列時刷新並檢查 lease。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 1022,
-          "end_line": 1051,
+          "line": 2519,
+          "end_line": 2548,
           "excerpt_sha256": "c52e5bff86f34951ca272bb3e3f4123f32982cfb6152d9c164a95007ac826c14",
           "claim": "前景命令開始／結束時關閉與恢復 human admission。"
         }
@@ -1616,9 +1694,9 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 533,
-          "end_line": 536,
-          "excerpt_sha256": "05ab41e5dfda3e8ddefb190de2460689b7c07bdf52f27e066e887e8013f723a8",
+          "line": 8934,
+          "end_line": 8938,
+          "excerpt_sha256": "1c987fd91ed15aeecd350024530705251a46ee03db1c7563167c1abb6d09f529",
           "claim": "reader 於 WAL 之後把 RX try_send 給 ConsoleHub。"
         }
       ]
@@ -1633,17 +1711,17 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 654,
-          "end_line": 659,
-          "excerpt_sha256": "204c08ad8e93358980c038ccb09555b10db1b0d785632c8a6bdba85d678fcbfc",
+          "line": 740,
+          "end_line": 762,
+          "excerpt_sha256": "5274526bd8b4afdbffa8a03084ada63eb99ea24780fd1d3157befff711d27373",
           "claim": "EventEngine 以 RxObserver 接收 RX。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 520,
-          "end_line": 525,
-          "excerpt_sha256": "d774abc9e0ad4c3b1f7573c9a86c5f5105f716d718162bd12c1412ead2bf4038",
-          "claim": "reader 於 WAL append 之後依序通知觀察者。"
+          "line": 8911,
+          "end_line": 8916,
+          "excerpt_sha256": "25541cbe527cea7fbefa02883c67072cf7dbde9a0eb7c72bf4e287a2b8ce3b64",
+          "claim": "WAL 之後依序通知觀察者。"
         }
       ]
     },
@@ -1657,16 +1735,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 4948,
-          "end_line": 4952,
-          "excerpt_sha256": "e6d5ab07c2c8728cf038f30572a6030fc24b795236a29d39da08a594340a4768",
-          "claim": "執行器以 open_exclusive 取得 handle 後拆分交給 IoWorker。"
+          "line": 7316,
+          "end_line": 7320,
+          "excerpt_sha256": "87c153ca582029eb1e14e36ef4b50f69e732ce695a76c898f923fc75fc813e14",
+          "claim": "執行器獨占開埠取得 handle，再拆分交給 IoWorker。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 482,
-          "end_line": 566,
-          "excerpt_sha256": "e162cc461c43316f5cbe9e7cf991eb4dea4542ea752a8e195bab51800dd6a2f5",
+          "line": 8393,
+          "end_line": 8479,
+          "excerpt_sha256": "aaf5eeafa22299a309c188fb385e23b3b7af59bb3a1dacdcb6d4059f830729d5",
           "claim": "reader 迴圈自 handle 讀取。"
         }
       ]
@@ -1681,16 +1759,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 546,
-          "end_line": 565,
-          "excerpt_sha256": "f4bfbea1fa27adb48abc177ff71bab810fbb62957a19ec3a377658ac26ddadff",
+          "line": 8954,
+          "end_line": 8965,
+          "excerpt_sha256": "66a9815952493cee9afab98808c24526c80326334a45ccad759007487c5164b5",
           "claim": "RX chunk 以 UartRxChunk 送進 actor 的 data lane。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 577,
-          "end_line": 595,
-          "excerpt_sha256": "759772b2c7c3de7da542954617e8025f9f56d346f07d664bb84eb46b85ca06c0",
+          "line": 8508,
+          "end_line": 8528,
+          "excerpt_sha256": "30940d02d6ebb022a6bec9b2aaf8d6c0c0582f185b445e4a006ec70d1fde9c39",
           "claim": "讀取錯誤以 UartIoError 送 control lane。"
         }
       ]
@@ -1705,15 +1783,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1085,
-          "excerpt_sha256": "205c2baddd95e399989ecd02e8fd4db8cf118269a23b96c61db6979081456eee",
+          "line": 1897,
+          "end_line": 1983,
+          "excerpt_sha256": "1e167d6e0f4b40e69e1490188e9c454b800a22a53ef5f345ff33911864efa89b",
           "claim": "TxWriter 經 SerialWriter::write_gated 寫出。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 183,
-          "end_line": 293,
+          "line": 194,
+          "end_line": 304,
           "excerpt_sha256": "5d31e3bf3998d2a38ea71ba7ea3a6cd906ceee2c0e18d9c23f944c339fbd8b01",
           "claim": "序列埠後端：unix 為 PosixSerialBackend，windows 為 WindowsSerialBackend。"
         }
@@ -1729,16 +1807,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1124,
-          "end_line": 1137,
-          "excerpt_sha256": "23f79112d5520709229bcd735f08e181ef743894064c8d9f5635dd2fb3faa0d9",
+          "line": 2058,
+          "end_line": 2084,
+          "excerpt_sha256": "e84147ef01eb9667af8a0083d01c76083613afbeff73318aeef2c289d1903d17",
           "claim": "TxWriter 記 TX。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 494,
-          "end_line": 502,
-          "excerpt_sha256": "9a6e0d9df9f9fbc5cb3dbf3c6860bc8f6f17166a55f8f4c99ebfb277d3a5e83c",
+          "line": 8777,
+          "end_line": 8785,
+          "excerpt_sha256": "81c7af4c463ae6115527f2e3621ab1ec670fc5cbe18413214166b14aef8a476e",
           "claim": "reader 記 RX 並取得 seq。"
         }
       ]
@@ -1753,10 +1831,10 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 820,
-          "end_line": 851,
-          "excerpt_sha256": "4e76d47ad970ae0d1cd5ea6117f0039f47c605963777fb339d0c858dbcc062ed",
-          "claim": "result_tail：先問各 session 的 capture，全部查無才回退命令紀錄。"
+          "line": 829,
+          "end_line": 866,
+          "excerpt_sha256": "645d97958b60bf1f5eb443f4e4f60c46c6d4e3b4f6fb7550d357d87ff8e482d3",
+          "claim": "result_tail：先問命令所屬 session，再問其餘；落地檔讀不到就回錯誤，全部查無才回退命令紀錄。"
         }
       ]
     },
@@ -1770,16 +1848,16 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/daemon_cmd.rs",
-          "line": 122,
-          "end_line": 128,
+          "line": 145,
+          "end_line": 151,
           "excerpt_sha256": "1d2f271e80ca0196a9a6b73909952ce6a980f29b0f9363f7f90b6eb6393dd633",
           "claim": "daemon start 以 procs 掃描既有 serialwrapd。"
         },
         {
           "path": "crates/sw-cli/src/doctor_cmd.rs",
-          "line": 413,
-          "end_line": 418,
-          "excerpt_sha256": "1267fa7cfdae9ef66aa91626a05b36123bd0fa269655e77bc6e219de88616645",
+          "line": 425,
+          "end_line": 431,
+          "excerpt_sha256": "8f868c5b83e2db2f19aa9c364ddc8f4cb6c02d00616c46f632be4f69dc8b097b",
           "claim": "doctor 掃描本機 serialwrapd 實例。"
         }
       ]
@@ -1794,8 +1872,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/client.rs",
-          "line": 358,
-          "end_line": 358,
+          "line": 376,
+          "end_line": 376,
           "excerpt_sha256": "226681dff6b226f6d7801e587cdebf0cfc9b2a9cb33e5600b5c91260e7ddd4fe",
           "claim": "CLI 經 p.rpc.connect 連線 daemon endpoint。"
         }
@@ -1811,8 +1889,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/client.rs",
-          "line": 62,
-          "end_line": 74,
+          "line": 64,
+          "end_line": 76,
           "excerpt_sha256": "8d0d4b9f58918b03589f3f8c253eb9f6e4bb04b546dd3718ebc248db36607c71",
           "claim": "client 送單行 JSON 請求。"
         },
@@ -1835,9 +1913,9 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1222,
-          "end_line": 1235,
-          "excerpt_sha256": "03b4bfa4e348cdd2153d581509ad0ffddfed1ef4bb19d500b7cea9ed9e112cb0",
+          "line": 1244,
+          "end_line": 1262,
+          "excerpt_sha256": "5ed4d6e441d145e8fc44883c2a3cd6ee5f605ecd5b51dd406b549af024dd01a6",
           "claim": "command.get 由 registry.get 取得紀錄。"
         }
       ]
@@ -1852,9 +1930,9 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 875,
-          "end_line": 900,
-          "excerpt_sha256": "e70874665e3236d4968249abdab0b1f4e695071618a07462b1bad6b0df16f023",
+          "line": 1740,
+          "end_line": 1770,
+          "excerpt_sha256": "2c0400f68b3f52fa8f062a0bb79156032c55518c93100100d7651e8459cdc6ff",
           "claim": "fanout 把 RX 送往每個 console。"
         }
       ]
@@ -1869,16 +1947,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 964,
-          "end_line": 1000,
+          "line": 1837,
+          "end_line": 1873,
           "excerpt_sha256": "d9a443bed3c862ecaa2321b778a727d816426d147faaa8d65a3ce6e437df4311",
           "claim": "hub 把 console 輸入送進 mailbox data lane。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 602,
-          "end_line": 638,
-          "excerpt_sha256": "edd193d2c8fe65351c9e670e5e401407e7ce52f6297a2626ca4e7a0746a5ed63",
+          "line": 1717,
+          "end_line": 1780,
+          "excerpt_sha256": "ebd6462e00289c9047b38dc5cbd041c5c860f5ea47712a01b73e5aee9dd72680",
           "claim": "SessionCore 依 ownership 決定 raw、暫存或行模式。"
         }
       ]
@@ -1893,15 +1971,15 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1219,
-          "end_line": 1233,
-          "excerpt_sha256": "cfa431d65b9858b755a114d4add674242b3e1198c0edc6bab2e5bc467dfc3408",
+          "line": 1654,
+          "end_line": 1672,
+          "excerpt_sha256": "35a2a5673c116f62c9772b0bf335e383b0b32572d2a6d06b07d2d06b1393b417",
           "claim": "啟動時取得實例鎖。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1564,
-          "end_line": 1564,
+          "line": 2087,
+          "end_line": 2087,
           "excerpt_sha256": "c56d87a5566cd904d1f363acd5edb6194113d350100cc5e3e23a2e7aeb0c8384",
           "claim": "停止序最後一步釋放實例鎖。"
         }
@@ -1917,16 +1995,16 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1428,
-          "end_line": 1432,
-          "excerpt_sha256": "36b29be40af0d0a8c1d2df6a8a63a51b1d5bd4a8d2fd7483e5588e5556c3b2dd",
+          "line": 1915,
+          "end_line": 1922,
+          "excerpt_sha256": "fa04785f158d72b8e63914db5626acd49328ff76b5687ad31ade4e9630649aac",
           "claim": "daemon 主流程以 p.rpc_listen.bind 建立 listener，之後交給 RpcServer accept。"
         },
         {
           "path": "crates/sw-daemon/src/framing.rs",
-          "line": 409,
-          "end_line": 485,
-          "excerpt_sha256": "6412a240e1fb336871b7534ab726fa349bb0ba267b5da63a23f069220efc7c40",
+          "line": 542,
+          "end_line": 644,
+          "excerpt_sha256": "1b9ec854e5411b9ce74a197e0cf85ec6073176b30c23d3c7a18fc65df3747f48",
           "claim": "RpcServer 的 acceptor thread 在該 listener 上 accept。"
         }
       ]
@@ -1941,23 +2019,23 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1428,
-          "end_line": 1463,
-          "excerpt_sha256": "15041e1a68b3e555058ac1329c9a038fcb0832469ce57fa5fae86c1a3ec3ef69",
+          "line": 1915,
+          "end_line": 1978,
+          "excerpt_sha256": "cb363b2e49ddabb87bbf75be13457b9540c17f9ce9f21d1351733f27b4c485d2",
           "claim": "bind listener 並啟動 RpcServer。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1465,
-          "end_line": 1476,
-          "excerpt_sha256": "ebd119e9d3a872b762548f95557fd4a59209ddb661ce30654da06307c51504c1",
+          "line": 1980,
+          "end_line": 1993,
+          "excerpt_sha256": "04370593b4da73140b490e9adc199f16057243c12a9b0cee76fed6b233bd4ad8",
           "claim": "停止序第一步只停 accept。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1504,
-          "end_line": 1512,
-          "excerpt_sha256": "b0c033c8c1b53c9191d3a07aabbc3b1efd8f1d80e36946891c63b983ccfaa9ab",
+          "line": 2021,
+          "end_line": 2032,
+          "excerpt_sha256": "48d5b848522a716814ceeb3a081d310498751337f5c221168d2abd49bd6206be",
           "claim": "Phase 1 之後才 join 進行中的 handler。"
         }
       ]
@@ -1972,16 +2050,16 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1384,
-          "end_line": 1392,
-          "excerpt_sha256": "b96436cfa7079d6df69ab8691f25f6499510496ad86b6a83c3175ab6f85e216b",
+          "line": 1867,
+          "end_line": 1875,
+          "excerpt_sha256": "698e89b941476e9d20edd0bf31c5f330b70b44154d68f91ab73bb8752f269fe6",
           "claim": "啟動：rank、update_devices、bootstrap_attach。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1499,
-          "end_line": 1514,
-          "excerpt_sha256": "d4ec7241f749deb03cbf8b8302e08f2527937ee63c7c7a44dd074aa9244d7a56",
+          "line": 2016,
+          "end_line": 2034,
+          "excerpt_sha256": "2ca2cfdf977613a2b05ef5adfcd31f684bfff00095d8762c864a00d54c5fa043",
           "claim": "停止：扣除 1a 行收尾耗時後 shutdown_phase1、join handler、shutdown_phase2。"
         }
       ]
@@ -1996,8 +2074,8 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 392,
-          "end_line": 414,
+          "line": 532,
+          "end_line": 554,
           "excerpt_sha256": "19b5202bc3ea85064daaa3703bc58cd6cb3a8ac7fc48124a44a510504d7ce976",
           "claim": "dispatch 受併發與上限限制。"
         },
@@ -2020,16 +2098,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 117,
-          "end_line": 137,
-          "excerpt_sha256": "667204c12c3ba6df9c18d5f1ae6a829dc4938570cd4476c64b8b4a10882b5114",
+          "line": 172,
+          "end_line": 216,
+          "excerpt_sha256": "c17f1f436d8182f0b785268e3303716ab5705dba183b7dad94a864ba0e0ccb9c",
           "claim": "lane thread 執行完以 OpFinished 回報。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8140,
-          "end_line": 8150,
-          "excerpt_sha256": "13d1e7131060a007c1fdb2f0b6abc66cda32e005b4ad3c2ce03f515548ab5d49",
+          "line": 11657,
+          "end_line": 11682,
+          "excerpt_sha256": "f4e96043d44331983df9f7871b758e0ed75ca7eb99788cd04c3d90de6630c317",
           "claim": "actor 把結果寫回命令紀錄。"
         }
       ]
@@ -2044,15 +2122,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 530,
-          "end_line": 575,
-          "excerpt_sha256": "4a5d29a5cfbfbb92f316b0cff882926d441c7e4d59cf3ae7fc39097f810e6f2d",
+          "line": 855,
+          "end_line": 918,
+          "excerpt_sha256": "a6dae028982ad469a7a54f13672ea06dde504b2791c56fe7051967029b8500c5",
           "claim": "經 TxWriter 送出一筆 TX 並等待 TxReport。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 587,
-          "end_line": 592,
+          "line": 962,
+          "end_line": 967,
           "excerpt_sha256": "7bb4322026b8cebc22d16510cae15d48377eaf2956a2c0aaf06d0bd117cc53b8",
           "claim": "在 RX 視窗上等待 regex。"
         }
@@ -2068,9 +2146,9 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 772,
-          "end_line": 791,
-          "excerpt_sha256": "250f2dc73976c7062244603361f2413df936bc7d0a206ff88d419d341a73dc1c",
+          "line": 1523,
+          "end_line": 1539,
+          "excerpt_sha256": "c29d59874c691b58aac8a1e927f17404ae9a26932ae055e870f99d01b4f449ce",
           "claim": "等不到 prompt 時進入救援路徑。"
         }
       ]
@@ -2085,15 +2163,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 588,
-          "end_line": 632,
+          "line": 997,
+          "end_line": 1041,
           "excerpt_sha256": "92ef801c8d614778fa7a569e232013a5c51ba75a139e016a0769c7a2c8e1f9d5",
           "claim": "OS 提交時在 Fence 鎖內重驗；停機待凍結時只放行持有傳輸行的 op。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1056,
-          "end_line": 1063,
+          "line": 1872,
+          "end_line": 1879,
           "excerpt_sha256": "046320819fce69c1742afe7a4d578a78f297269e56e17935475dab70a5dba948",
           "claim": "出列時先以 Fence::admit 快速拒絕。"
         }
@@ -2109,16 +2187,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 434,
-          "end_line": 464,
-          "excerpt_sha256": "4819c5adc60829232fca911f8b16935cb65a58ae88031b4ac3302b9fcc870745",
+          "line": 717,
+          "end_line": 751,
+          "excerpt_sha256": "a8ed4699765f8466b2da1170bfcdfef71937ec15e57dcad5b0f4e10f65ee0593",
           "claim": "OpRunner 前景 lane 執行檔案傳輸。"
         },
         {
           "path": "crates/sw-core/src/session_core/file_xfer.rs",
           "line": 39,
-          "end_line": 63,
-          "excerpt_sha256": "fa455c6842ea615fef9f2698a7dbadb445c582f905636b7d80c340986aa3127a",
+          "end_line": 67,
+          "excerpt_sha256": "bfc8a006e7626ce45bcbe24baffddd20d9a654213fe8a0e812e1ca2eb373955c",
           "claim": "取得前景槽後發出 StartOp(FileTransfer)。"
         }
       ]
@@ -2140,8 +2218,8 @@
         },
         {
           "path": "crates/sw-core/src/flash_endpoint/coordinator.rs",
-          "line": 432,
-          "end_line": 466,
+          "line": 443,
+          "end_line": 477,
           "excerpt_sha256": "494d90e49d7f31f75d105683c3aadff43b6aed348a0d6ca4023109cb79cc4c25",
           "claim": "on_flash_open 以首段 bytes 進行認線。"
         }
@@ -2157,15 +2235,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/flash_endpoint/coordinator.rs",
-          "line": 344,
-          "end_line": 353,
+          "line": 355,
+          "end_line": 364,
           "excerpt_sha256": "7db861ad1e27494ea9b50020951ce778bdeb62d9d2b09c8e50c02e1810e71242",
           "claim": "認線 probe 以 TxClass::FlashProbe 經既有 TX 路徑送出。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 490,
-          "end_line": 498,
+          "line": 881,
+          "end_line": 889,
           "excerpt_sha256": "088d330f240e7f6ce012d2d85f6e070758b76f04d75ccabbf52f9cc711dbb933",
           "claim": "Fence 只在對應 flash 模式放行 FlashProbe／Flash。"
         }
@@ -2181,22 +2259,22 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/mailbox.rs",
-          "line": 142,
-          "end_line": 149,
+          "line": 255,
+          "end_line": 262,
           "excerpt_sha256": "1588a39a8043f0ef385d4517c47302c1ae92721220005c72173084acd6c7438f",
           "claim": "flash 認線以 FlashSyncProbeStart／Matched／HolderGone 事件進 actor。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6915,
-          "end_line": 6933,
-          "excerpt_sha256": "b99a08f41237d261dfe808307953ac1a5dd7e2c90740220c1b798c75198551ed",
+          "line": 9845,
+          "end_line": 9869,
+          "excerpt_sha256": "0a7404877b14b5ad33b29329078dbed82ba28ff5dac1146d4cdc8710c76e97be",
           "claim": "release 收尾轉入 RELEASED。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 880,
-          "end_line": 908,
+          "line": 896,
+          "end_line": 924,
           "excerpt_sha256": "1a00c2f311a3cd6880469acc2f718d4d569c836e0bc4d89864f0fbe44d18cb85",
           "claim": "device.release／attach 路由到 actor。"
         }
@@ -2212,15 +2290,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 964,
-          "end_line": 1000,
+          "line": 1837,
+          "end_line": 1873,
           "excerpt_sha256": "d9a443bed3c862ecaa2321b778a727d816426d147faaa8d65a3ce6e437df4311",
           "claim": "hub 讀取 console 輸入。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 70,
-          "end_line": 75,
+          "line": 81,
+          "end_line": 86,
           "excerpt_sha256": "d6f7a115e1a71f6e2604242cbe03fe740470aa305e1db62b3ab0c4a070796601",
           "claim": "console 承接方式：PTY 或 127.0.0.1 TCP。"
         }
@@ -2236,16 +2314,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 405,
-          "end_line": 412,
-          "excerpt_sha256": "2ef0aaaa26a41a349e689ec903de065b0ac7ee5dc7450af198d3f72bf7e12616",
+          "line": 665,
+          "end_line": 692,
+          "excerpt_sha256": "307c31ee7c6a5b57a33b9ca8fa0fb5cf3aaae72a74f5d28b595c1671e2b682cf",
           "claim": "lease owner 的送出以 LeaseOwner 類別經 OpRunner。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 388,
-          "end_line": 410,
-          "excerpt_sha256": "9779a4358cffe85c15372f7fec9a235a636fa1ad9f76130272319c6f4eeeb239",
+          "line": 1311,
+          "end_line": 1334,
+          "excerpt_sha256": "d75ead1729316bc338c54edf93f49af995f04e599302f45612e9653428c1ddd2",
           "claim": "human 輸入以 Effect::HumanTx 交 human TX pump。"
         }
       ]
@@ -2260,16 +2338,16 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1185,
-          "end_line": 1200,
-          "excerpt_sha256": "cdaa288c421f32a36f29a73624784cf8284a9166bd0897b4b29e12a92a9fc09f",
+          "line": 1602,
+          "end_line": 1612,
+          "excerpt_sha256": "d953f1152198795552ae5488426a808cd8697b2a61fcfa717fd5c6cda8b3f9c0",
           "claim": "啟動時載入 profiles。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1280,
-          "end_line": 1299,
-          "excerpt_sha256": "87a3aec7cf2917aba015e13fc771832167e8b13eb7de2063817e9408d46f3564",
+          "line": 1748,
+          "end_line": 1771,
+          "excerpt_sha256": "459a6a1e62937fc50aa3068a62412030e41e38024784afac613da765bd6ada18",
           "claim": "載入結果交給 SessionManager。"
         }
       ]
@@ -2284,16 +2362,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8082,
-          "end_line": 8097,
-          "excerpt_sha256": "27e42a34b0cd38c2e3b2a1232daf3a694ef5de9ea17c8fe1ae48ff5d592efb71",
+          "line": 11562,
+          "end_line": 11584,
+          "excerpt_sha256": "a95a644b557db35459850e5f6063d2cc40bc2b587ab533028162aad362cead68",
           "claim": "Recovered：flush 佇列並回 partial。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8152,
-          "end_line": 8159,
-          "excerpt_sha256": "b6e64718527b6e4d4fa25273b365c98aa6ebef7cf0b2aafed5717bb9a3d0c615",
+          "line": 11684,
+          "end_line": 11695,
+          "excerpt_sha256": "ffe57600b601677f2944878e51e4ba5097dde5ce69e531da47c0cb38038a9163",
           "claim": "flush_queue：清空佇列並以 FLUSHED_BY_RECOVERY 終結。"
         }
       ]
@@ -2308,16 +2386,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3482,
-          "end_line": 3508,
-          "excerpt_sha256": "2aa155e0b61fc3c64bfbf0dc3940738b890af926bad4f9b0b4730d71c587c892",
+          "line": 5048,
+          "end_line": 5080,
+          "excerpt_sha256": "ab670dddd0c8e9f09b3fe11003a50a545d7cf109034056ba314fb482d3b99585",
           "claim": "actor 內 admit 並入列，回 accepted。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1174,
-          "end_line": 1193,
-          "excerpt_sha256": "e8cabf29515fb4bd4bd273ab176f3da6c9e8eb7aa858a7a5f5368d4a547d8554",
+          "line": 1195,
+          "end_line": 1215,
+          "excerpt_sha256": "c0f18aa188101c38186ec987dd1f552109def9061521179879d9adbb9002891a",
           "claim": "Service 把 SubmitReq 以 SessionRequest::Submit 路由到 actor。"
         }
       ]
@@ -2332,8 +2410,8 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 853,
-          "end_line": 868,
+          "line": 868,
+          "end_line": 883,
           "excerpt_sha256": "dbf1acf1eb9a10a9a4d280ff45e706f103f132fbed009e137274cc2de6bde3d0",
           "claim": "file.push／file.pull 交 SessionManager::file_transfer_with_admission。"
         }
@@ -2349,8 +2427,8 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 777,
-          "end_line": 790,
+          "line": 786,
+          "end_line": 799,
           "excerpt_sha256": "acfb425ddf1b576a41e372cb6b6b3aacd9fa10acc124999c8be6b5053ca4feab",
           "claim": "selector 解析後交 manager 路由；查無回 SESSION_NOT_FOUND。"
         }
@@ -2360,23 +2438,23 @@
       "id": "session-actor-to-arbiter",
       "from": "session-actor",
       "to": "arbiter",
-      "label": "READY 註冊；detach 清列",
+      "label": "READY 註冊；離開清列",
       "variant": "dashed",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5682,
-          "end_line": 5687,
-          "excerpt_sha256": "073240c8468c579ced4e3123532290fd0bc0d7ebafbbcca0a0f2885c0bdd4245",
-          "claim": "登入／probe 成功轉入 READY 時 queue_registered 設為 true。"
+          "line": 4010,
+          "end_line": 4011,
+          "excerpt_sha256": "83f70e42f511bcf746bd86d421c9c4fce0b719e85731d79b3c65df2dc195f78b",
+          "claim": "轉入 READY 即註冊佇列。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8161,
-          "end_line": 8165,
-          "excerpt_sha256": "b0cde8ee98772a699f63921fa719a172fc060ed7f8aa0cdb651cfc86d18c7634",
-          "claim": "detach：flush 佇列並解除註冊。"
+          "line": 4010,
+          "end_line": 4021,
+          "excerpt_sha256": "9b10294a3d94c15895c6d555b1f27405352f957e292fbbc5c7e5476ea75188dd",
+          "claim": "離開 READY 就依原因清空佇列並解除註冊。"
         }
       ]
     },
@@ -2390,23 +2468,23 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 345,
-          "end_line": 416,
-          "excerpt_sha256": "3d3a78761520b9feedd97dd50769f47aff03c7ee63e7ca6e71b9a8f64d0cc578",
+          "line": 397,
+          "end_line": 482,
+          "excerpt_sha256": "3d492af1cb07f6a804724bd0024e21b15184e90ffed272bd6daa5be48cbd71e9",
           "claim": "actor 以 OpenBridge／StartLogin／BeginDrain 效果控制 bridge 生命週期。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5183,
-          "end_line": 5204,
-          "excerpt_sha256": "1f27319ee160a853947a0c44e44028ff181d1b2ef74250f3cc4ab6fd3ba9a326",
+          "line": 7582,
+          "end_line": 7617,
+          "excerpt_sha256": "4be29656d227a34e98a4a1dbdd57733052fe59862989957195c6efc456e01c86",
           "claim": "開埠後 executor 以該 handle 啟動 IoWorker。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6173,
-          "end_line": 6186,
-          "excerpt_sha256": "3f9a4680a6cadf29a6cd3350c1568ee57d95df52ac726d1a84eb712ba8c4ba22",
+          "line": 8991,
+          "end_line": 9000,
+          "excerpt_sha256": "6e73c4096a44b438a9c8838e7fa5fb05de15a2a1e21ff176258c03df6f28c50a",
           "claim": "BeginDrain：停 OpRunner 並交 worker 非同步收尾。"
         }
       ]
@@ -2421,15 +2499,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7472,
-          "end_line": 7477,
+          "line": 10616,
+          "end_line": 10621,
           "excerpt_sha256": "f7ddde8a7683870461ff762fa3a6d54824ae33210b49ca2c1fd479caea98487f",
           "claim": "actor 在 Fence::with 內發布前景 reboot 命令的 arm 資訊。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8066,
-          "end_line": 8078,
+          "line": 11546,
+          "end_line": 11558,
           "excerpt_sha256": "d9f258bd4e81f7bdd58e829cc7c239a154f85ee4e0e7a6ae8fb1f0549adef2a3",
           "claim": "actor 依命令結果清除 fence 的 quiet 旗標。"
         },
@@ -2452,16 +2530,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7702,
-          "end_line": 7712,
-          "excerpt_sha256": "0b14b6e5de747f3545fb35e9322e9275a3fa154f650fed435298fce3211a5a2e",
+          "line": 11465,
+          "end_line": 11475,
+          "excerpt_sha256": "1c2a9e328498b46f4d247630bfb16837de07762a05a890390cf1a01a8b6650e5",
           "claim": "console_attach：PTY 後端在 RPC thread 先建 PTY，再交給 hub。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1280,
-          "end_line": 1299,
-          "excerpt_sha256": "87a3aec7cf2917aba015e13fc771832167e8b13eb7de2063817e9408d46f3564",
+          "line": 1748,
+          "end_line": 1771,
+          "excerpt_sha256": "459a6a1e62937fc50aa3068a62412030e41e38024784afac613da765bd6ada18",
           "claim": "SessionManager 由 daemon 注入 Platform 的 console 工廠。"
         }
       ]
@@ -2476,15 +2554,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 2295,
-          "end_line": 2302,
+          "line": 3211,
+          "end_line": 3218,
           "excerpt_sha256": "bb7f66cb3cddfd43240f9734e84af890530486ffc27e1ad75ebf7bb247e1fe86",
           "claim": "manager 為 session 建立 actor。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6896,
-          "end_line": 6904,
+          "line": 9866,
+          "end_line": 9874,
           "excerpt_sha256": "f5bbd14cb64d4902149603f6534b33cd60dc22c73cf0a48b33aeb7c1b950d757",
           "claim": "route 把請求送到 actor 並等待回覆。"
         }
@@ -2500,15 +2578,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6231,
-          "end_line": 6272,
-          "excerpt_sha256": "4f1ea133461006512b7e45542df67c2c265b01a9be60bd1a46df86e58af30aa4",
+          "line": 9031,
+          "end_line": 9095,
+          "excerpt_sha256": "a2afc08b1a9bfa98f046c5d0a0f41b8427180d0ed68644d6af1e9674e19e72dc",
           "claim": "Persist 效果：delta 套入 model 後提交目前快照。"
         },
         {
           "path": "crates/sw-core/src/state_store.rs",
-          "line": 704,
-          "end_line": 728,
+          "line": 719,
+          "end_line": 743,
           "excerpt_sha256": "9d090c6070b67b8fb03b7d3a6c37a879676b7185e9f0adbcd035eb30a2586fe5",
           "claim": "所有寫入經同一 thread 依序 atomic_write。"
         }
@@ -2524,8 +2602,8 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/state_store.rs",
-          "line": 704,
-          "end_line": 728,
+          "line": 719,
+          "end_line": 743,
           "excerpt_sha256": "9d090c6070b67b8fb03b7d3a6c37a879676b7185e9f0adbcd035eb30a2586fe5",
           "claim": "StateStore thread 依序 atomic_write。"
         }
@@ -2541,9 +2619,9 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 482,
-          "end_line": 492,
-          "excerpt_sha256": "dbfcac5ea643d6aba303b9a335ba7f2148c6147ae741341c13b450f86b41c50b",
+          "line": 8407,
+          "end_line": 8479,
+          "excerpt_sha256": "c49f89a6447ddb522c09bec83029e1d0845bf6f563c9f46d2e1e4284b9ca3275",
           "claim": "reader 自序列埠讀取 bytes。"
         }
       ]
@@ -2558,15 +2636,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/wal.rs",
-          "line": 345,
-          "end_line": 350,
-          "excerpt_sha256": "f9aecca7133fb513fab6792495212afe52f98667d18c4b052f31abce1bd769a7",
+          "line": 414,
+          "end_line": 428,
+          "excerpt_sha256": "e0a21d0dae30b58d85ad32d434f29c119436eb41e56e39d901f61f5c3a4a79c0",
           "claim": "WalWriter 以注入的 WalFs 建目錄並開檔。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1246,
-          "end_line": 1253,
+          "line": 1693,
+          "end_line": 1700,
           "excerpt_sha256": "5484b794b7744d48112c0a1e16c69cf13d2a466930743fe3e8eefac3416277c8",
           "claim": "daemon 以 p.wal_fs 開啟 WalWriter。"
         }
@@ -2576,22 +2654,22 @@
       "id": "watcher-to-pal-devices",
       "from": "watcher",
       "to": "pal-devices",
-      "label": "輪詢",
+      "label": "掃描",
       "variant": "default",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1368,
-          "end_line": 1368,
+          "line": 1731,
+          "end_line": 1731,
           "excerpt_sha256": "d9cc9d9854d97db39494dc43ee02f0072b58cbe953056af1cc53bc7dccffaf44",
           "claim": "daemon 以 p.devices 建立裝置來源。"
         },
         {
           "path": "crates/sw-pal/src/device_watcher.rs",
-          "line": 130,
-          "end_line": 173,
-          "excerpt_sha256": "819a0d01232e0572a354d3b68efcbb27f6f8ad9d1e59a037a9a3bd3c2af6724e",
+          "line": 253,
+          "end_line": 300,
+          "excerpt_sha256": "f7f2a52e739f7a9be98e56da40a2c425790bfed62b027f7a541527d737f51adf",
           "claim": "poll_once：掃描裝置來源，差異送 Delta。"
         }
       ]
@@ -2613,9 +2691,9 @@
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1384,
-          "end_line": 1392,
-          "excerpt_sha256": "b96436cfa7079d6df69ab8691f25f6499510496ad86b6a83c3175ab6f85e216b",
+          "line": 1867,
+          "end_line": 1875,
+          "excerpt_sha256": "698e89b941476e9d20edd0bf31c5f330b70b44154d68f91ab73bb8752f269fe6",
           "claim": "watcher 以 manager.watcher_sender() 為輸出。"
         }
       ]
@@ -2641,16 +2719,16 @@
   "conflicts": [
     {
       "id": "bundle-python-fields",
-      "subject": "release bundle manifest（Stage 2） 仍宣告 python_cli_delegate 與 Python daemon runtime 欄位，執行期是否委派 Python",
+      "subject": "Stage 2 安裝包（0.5.x）的 manifest 宣告 python_cli_delegate 與 Python daemon runtime 欄位，執行期是否委派 Python",
       "claims": [
         {
-          "claim": "mkbundle 產生的 manifest 帶有 python_cli_delegate.entry，以及 daemon 的 Python runtime／package 欄位。",
+          "claim": "mkbundle 為 Stage 2 產生的 manifest 帶有 python_cli_delegate.entry，以及 daemon 的 Python runtime／package 欄位。",
           "evidence": [
             {
               "path": "scripts/rust/mkbundle.sh",
-              "line": 592,
-              "end_line": 633,
-              "excerpt_sha256": "25cbc66d9befef36c18b838246a5749432e56c2e6b9844f1906530782d3ddde4",
+              "line": 820,
+              "end_line": 862,
+              "excerpt_sha256": "4bba62d989e33dcb093e013d32a9fd53fd9db75b57a5e9919586ccd326650210",
               "claim": "manifest 內容：python_cli_delegate 與 daemon runtime／package。"
             }
           ]
@@ -2667,8 +2745,8 @@
             },
             {
               "path": "crates/sw-daemon/src/launcher.rs",
-              "line": 252,
-              "end_line": 271,
+              "line": 335,
+              "end_line": 354,
               "excerpt_sha256": "f000dde71698a9a121367a2bed65828ec25e52943d4ddbf8939e105bfda55515",
               "claim": "implementation 為 rust 才進 Rust daemon，python 交 launcher。"
             }
@@ -2677,28 +2755,49 @@
       ],
       "resolution": {
         "state": "resolved",
-        "decision": "以 --stage 2 建置的 release bundle 由 Rust CLI 與 Rust daemon 處理執行期；Python 欄位是凍結 manifest schema 的相容欄位，python_cli_delegate 機制僅供緊急回退，因此不畫成執行期元件。",
+        "decision": "執行期只有 Rust CLI 與 Rust daemon。1.0.0 起發布 Stage 3 包：沒有這些欄位，也沒有 py/。退役 metadata（packaging/python_daemon_retirement.json）的 retired 為 true，發布流程據此選 Stage 3，mkbundle 也拒絕再建 Stage 2 的正式包。0.5.x 的 Stage 2 包仍帶這些欄位，只是 manifest schema 的相容欄位。",
         "evidence": [
           {
             "path": ".github/workflows/release.yml",
-            "line": 408,
-            "end_line": 408,
-            "excerpt_sha256": "e97fa27b207d581be558cf0aec2d639ee6f5da35e5c9fa912dcf159e39eeab2a",
-            "claim": "Linux release bundle 以 --release-bundle --stage 2 建置。"
+            "line": 55,
+            "end_line": 57,
+            "excerpt_sha256": "9644519474adf8b142755ca3174eb3170fc69451af13ad57f10acd8ede974511",
+            "claim": "發布流程依退役 metadata 決定安裝包形狀。"
           },
           {
             "path": ".github/workflows/release.yml",
-            "line": 716,
-            "end_line": 716,
-            "excerpt_sha256": "5842ff34696ecd575000f6bea70629107f23194555a9d144eb4c3637d89b5a03",
-            "claim": "Windows release bundle 以 -Stage 2 建置。"
+            "line": 681,
+            "end_line": 683,
+            "excerpt_sha256": "82df2a1632744348f1ef055f537bb43613bec4404117a901128bdfaf7a6104ff",
+            "claim": "Linux release bundle 以選出的 stage 建置。"
+          },
+          {
+            "path": "packaging/python_daemon_retirement.json",
+            "line": 1,
+            "end_line": 14,
+            "excerpt_sha256": "0b79e7d72999b4963e9752d22f1d503f133723aa11ef75f5b6bf7c69a5768a56",
+            "claim": "retired 為 true，自 1.0.0 起生效。"
           },
           {
             "path": "scripts/rust/mkbundle.sh",
-            "line": 651,
-            "end_line": 656,
+            "line": 880,
+            "end_line": 885,
             "excerpt_sha256": "f1b42cb4a30bda4dbc3e21bc0d487254979dca638666d64c9b94323df4e612ba",
             "claim": "stage 2：保留結構相容欄位，但 implementation=rust，不使用 Python daemon entry。"
+          },
+          {
+            "path": "scripts/rust/mkbundle.sh",
+            "line": 886,
+            "end_line": 904,
+            "excerpt_sha256": "cacc2e70aca084adfd54191290c361d0dc18c9651b3cf038cf55637e6f79bec0",
+            "claim": "Stage 3：移除 python_cli_delegate，daemon 只有 Rust launcher。"
+          },
+          {
+            "path": "tools/stage3/retirement.py",
+            "line": 92,
+            "end_line": 93,
+            "excerpt_sha256": "2ff265ad9287601b57b33be9bc327af850670cd7e1b1d8d842d6f049ee5ce4da",
+            "claim": "retired 為 true 時，拒絕建置非 Stage 3 的正式包。"
           }
         ]
       }
@@ -2712,9 +2811,9 @@
           "evidence": [
             {
               "path": "crates/sw-daemon/src/daemon_main.rs",
-              "line": 1191,
-              "end_line": 1197,
-              "excerpt_sha256": "64ec29429d91040365dd4aa829e69287270840ba4b7f3c73f0ac56edc5d2899a",
+              "line": 1602,
+              "end_line": 1612,
+              "excerpt_sha256": "d953f1152198795552ae5488426a808cd8697b2a61fcfa717fd5c6cda8b3f9c0",
               "claim": "daemon 以 load_profiles 載入 profile 目錄。"
             }
           ]
@@ -2738,9 +2837,9 @@
         "evidence": [
           {
             "path": "crates/sw-daemon/src/daemon_main.rs",
-            "line": 1280,
-            "end_line": 1299,
-            "excerpt_sha256": "87a3aec7cf2917aba015e13fc771832167e8b13eb7de2063817e9408d46f3564",
+            "line": 1748,
+            "end_line": 1771,
+            "excerpt_sha256": "459a6a1e62937fc50aa3068a62412030e41e38024784afac613da765bd6ada18",
             "claim": "SessionManager 以載入的 profile 組裝。"
           }
         ]

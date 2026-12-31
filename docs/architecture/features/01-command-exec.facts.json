@@ -5,18 +5,18 @@
     "id": "01-command-exec",
     "order": 1,
     "title": "命令執行",
-    "summary": "命令經 READY 閘門與優先佇列，由單一 TX writer 送往 DUT；依模式取得結果，並揭露 human prompt 誤判完成的 #294 風險。"
+    "summary": "命令經 READY 閘門、人機仲裁閘門與優先佇列，由單一 TX writer 送往 DUT；依模式判定完成並取得結果。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+    "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635"
   },
   "diagram_type": "sequence",
   "scope": {
     "includes": [
-      "Rust 的 line／background／interactive 命令提交、READY 與 quiet 閘門、優先佇列、單一寫入者。",
-      "完成樣式、輸出清理、background capture、狀態與分段結果查詢、取消。",
-      "human raw 行在途時，agent line／background 可能誤用 human prompt 完成（issue #294）。"
+      "Rust 的 line／background／interactive 命令提交、READY 與 quiet 閘門、人機仲裁閘門、優先佇列、單一寫入者。",
+      "完成樣式與靜置、輸出清理、background capture、狀態與分段結果查詢、取消。",
+      "human 行在途時 agent 命令的等待、到期（SESSION_BUSY）與卡住（pending_human）。"
     ],
     "excludes": [
       "登入、ready probe、重開機後重新登入的完整狀態機，另見 Session 生命週期。",
@@ -35,22 +35,22 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 141,
-          "end_line": 170,
+          "line": 146,
+          "end_line": 175,
           "excerpt_sha256": "9270adf1fd85eddc6403358c56d40d35cc466f64c54c1f9e1e051426589d3738",
           "claim": "CLI 將命令提交、狀態、結果與取消映射至對應 command.* RPC。"
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 400,
-          "end_line": 414,
+          "line": 509,
+          "end_line": 523,
           "excerpt_sha256": "f3fe29d7b96d7e9aac9371f540c6effb17d5b08d15a4cf94be7cea45659a780f",
           "claim": "CLI 的 completion_regex 無效時輸出錯誤並結束。"
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 417,
-          "end_line": 436,
+          "line": 526,
+          "end_line": 545,
           "excerpt_sha256": "a37e1bc52f200903fd7dc6cecb50c2db354d9129fb70fe97928987d9d13447ff",
           "claim": "CLI 拒絕 interactive 搭配 expect_reboot。"
         }
@@ -66,128 +66,136 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1137,
-          "end_line": 1160,
-          "excerpt_sha256": "19f19021e4ef9c660f074789627b2aec471c0188ec0633f2e914799efe1c64a5",
+          "line": 1153,
+          "end_line": 1181,
+          "excerpt_sha256": "47ee7274277232aa93b79f7d25b2eae6114ee3444e2c51e7f25ca73eaf704346",
           "claim": "Service 在解析 selector 前依序檢查 completion_regex、source 與 expect_reboot／mode 相容性。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1174,
-          "end_line": 1193,
-          "excerpt_sha256": "e8cabf29515fb4bd4bd273ab176f3da6c9e8eb7aa858a7a5f5368d4a547d8554",
+          "line": 1195,
+          "end_line": 1215,
+          "excerpt_sha256": "c0f18aa188101c38186ec987dd1f552109def9061521179879d9adbb9002891a",
           "claim": "Service 解析 selector，組成 SubmitReq，再由 manager.route 送往 session。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1222,
-          "end_line": 1247,
-          "excerpt_sha256": "127dd943b519047c06d3d80a730c49ca7690b1a11caa57aba9a148e143e4d0d7",
+          "line": 1244,
+          "end_line": 1276,
+          "excerpt_sha256": "9f132affe3cd658391dde59e1487c6351d9bca8e110428608aa7da34b572752c",
           "claim": "command.get 查 registry，result_tail 走結果查詢，cancel 先呼叫 registry.cancel。"
         }
       ]
     },
     {
       "id": "registry",
-      "label": "命令登錄",
+      "label": "Command records",
       "type": "database",
       "overview_component": "command-records",
-      "responsibility": "CommandRegistry 保存 accepted／running／done／error／interactive／canceled 紀錄、在途指標與 admission；SessionQueue 本體歸 session 管理。這是記憶體登錄，不是持久化資料庫。",
+      "responsibility": "CommandRegistry 保存 accepted／running／done／error／interactive／canceled／pending_human 紀錄、在途指標與 admission；SessionQueue 本體歸 session 管理。紀錄留在記憶體，完成命令的大量輸出另放暫存落地檔；不是持久化資料庫。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 269,
-          "end_line": 292,
-          "excerpt_sha256": "43030f9e1f4d67fa419ab39ac1bf4fad96f946edda7b0a914fd7604f9a76e71e",
+          "line": 520,
+          "end_line": 545,
+          "excerpt_sha256": "d483e7d30053ffb1085a9ca59d740fc17d48b8cfc1a61dd755a9a27ab5520c3c",
           "claim": "admit 建立包含模式、時間、狀態與輸出欄位的 accepted 紀錄。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 325,
-          "end_line": 352,
-          "excerpt_sha256": "a21f30ed7bea38b02412416f9f69433ed7d0312ef082fb67fa6192ab54279796",
+          "line": 579,
+          "end_line": 597,
+          "excerpt_sha256": "b51ed87618cdad4e58f9af4ff76b01d8b412212770245309c6802237024d9f65",
           "claim": "mark_running 只允許尚未終結的 accepted 紀錄轉 running，並登記在途命令。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 387,
-          "end_line": 402,
-          "excerpt_sha256": "4294af8769c45509fab16b13613d552b00aadce1f2cd8f58c81f6aafc90ffb53",
+          "line": 634,
+          "end_line": 649,
+          "excerpt_sha256": "00c6ff0a924c6b9b05b363f3d4d1db347918dbff7ba77e50b39f4ef524df700d",
           "claim": "complete 依失敗、互動或一般成功結果，分別記 error／interactive／done。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 418,
-          "end_line": 418,
-          "excerpt_sha256": "cd63b90038246608b12186e721c4106fac02b25a3dd6f1b707901e1ef7eb555f",
+          "line": 665,
+          "end_line": 665,
+          "excerpt_sha256": "44473b75ea8b6f63b9ba17f8ca6817f8699afffd14418d5d743e6d4cc49c2c50",
           "claim": "未取消紀錄結算時寫入 done_at。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 428,
-          "end_line": 455,
-          "excerpt_sha256": "13ea606855d2fe74afc30be7d105269d0786990dc5f2ae8118e0dba2289ea2fd",
-          "claim": "cancel 寫 canceled 與 done_at；done／error 不可取消。"
+          "line": 682,
+          "end_line": 712,
+          "excerpt_sha256": "1d068b84327192f8fa663bc1270d3ad0e76646480bb67591760b5336d4f43986",
+          "claim": "cancel 寫 canceled 與 done_at；done／error／pending_human 不可取消。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 82,
-          "end_line": 99,
-          "excerpt_sha256": "d5e0f2daaf7176a3000135536a60708eda429439c74308ce648c95c4f54f49c9",
-          "claim": "CommandRegistry 以 Mutex 保護記憶體內的命令紀錄與在途索引。"
+          "line": 266,
+          "end_line": 289,
+          "excerpt_sha256": "c74ae2ba9ccf8cdf462ecc93c688ace5d4430217a1d148d66c957bf889b74c33",
+          "claim": "CommandRegistry 以 Mutex 保護命令紀錄與在途索引；完成命令的大量輸出另掛落地檔目錄（spool）。"
         }
-      ]
+      ],
+      "sublabel": "命令登錄"
     },
     {
       "id": "session",
       "label": "Session actor",
       "type": "backend",
       "overview_component": "session-actor",
-      "responsibility": "每 session 一條 actor thread 管理 READY／quiet、SessionQueue、前景槽、lease 與 background capture；效果由注入的 executor 執行。本頁將其 StartOp 轉送與 HumanTxPump 輔助工作寫在此參與者內，實際送 TxWriter 的分別是 executor 啟動的 OpRunner 或 HumanTxPump。",
+      "responsibility": "每 session 一條 actor thread 管理 READY／quiet、人機仲裁閘門、SessionQueue、前景槽、lease 與 background capture；效果由注入的 executor 執行。本頁將其 StartOp 轉送與 HumanTxPump 輔助工作寫在此參與者內，實際送 TxWriter 的分別是 executor 啟動的 OpRunner 或 HumanTxPump。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/actor.rs",
-          "line": 478,
-          "end_line": 494,
-          "excerpt_sha256": "53d91c3f7e042e224b357fc9db14d34681fc9a414dc76cc639e5256075f30da7",
+          "line": 620,
+          "end_line": 646,
+          "excerpt_sha256": "b76164d765651f57f773df7c7ea7f453196d455cf672e9ede3990baa1f407a25",
           "claim": "每個 session 建立命名 actor thread，startup effects 交 executor。"
         },
         {
           "path": "crates/sw-core/src/actor.rs",
-          "line": 777,
-          "end_line": 788,
-          "excerpt_sha256": "fbea542809495e1a4007532de51670dbe7a5b10c318e64f5ce7bc00dc9b7f6a8",
+          "line": 1251,
+          "end_line": 1257,
+          "excerpt_sha256": "64d4bfd022d44e4f6f75fe3587f7babb844bf283f04f54989e75d2911f88be22",
           "claim": "actor 處理事件後，依序把非定時效果交 executor 執行。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3482,
-          "end_line": 3508,
-          "excerpt_sha256": "2aa155e0b61fc3c64bfbf0dc3940738b890af926bad4f9b0b4730d71c587c892",
-          "claim": "actor 呼叫 registry.admit、將命令入列並嘗試 start_next。"
+          "line": 5048,
+          "end_line": 5080,
+          "excerpt_sha256": "ab670dddd0c8e9f09b3fe11003a50a545d7cf109034056ba314fb482d3b99585",
+          "claim": "actor 呼叫 registry.admit_with_line_limit；human 行卡住時直接回 pending_human，否則入列並嘗試 start_next。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5326,
-          "end_line": 5347,
-          "excerpt_sha256": "7ab2ae92169a24d947067bf72db6864d0023fbd035008491efd1cd7e96c0efee",
+          "line": 7778,
+          "end_line": 7801,
+          "excerpt_sha256": "a0bc6b0c69d7737f4791836d4a31c222c42eea36e5d9de11bd1efd241e9fc1a5",
           "claim": "StartOp executor 建立或取得該 epoch 的 OpRunner 並呼叫 run。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5287,
-          "end_line": 5301,
-          "excerpt_sha256": "128b4c78004f2a271eeb8ae8ea8e596ff94757aa815c6af53e05f8cba4352c27",
+          "line": 7726,
+          "end_line": 7742,
+          "excerpt_sha256": "6164bd6a3d7375d60cada1e35bce007fc17b898f701e846b89c2aa9d83b169c1",
           "claim": "HumanTx executor 取得該 epoch 的 writer，建立 pump 並 try_submit。"
         },
         {
           "path": "crates/sw-core/src/human_console/human_tx.rs",
-          "line": 225,
-          "end_line": 246,
-          "excerpt_sha256": "48f057fc31dc38341376bca164a63f36bd443f0dc6b54d4c3b00b7b757e24929",
+          "line": 384,
+          "end_line": 416,
+          "excerpt_sha256": "0c476cf5216111c1a6b70178a3030e9df90fc6bd9ce149b1e570fd097e93950e",
           "claim": "HumanTxPump 接收工作後組成 TxJob，送往 TxWriter 並等待回條。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core/human_gate.rs",
+          "line": 165,
+          "end_line": 199,
+          "excerpt_sha256": "985e76341c6d26e786ca11577ee0484a0f08a4fd8fbe52388f48bebd7185d84d",
+          "claim": "人機仲裁閘門：human 行在途時把受管的 agent 命令登記為等待，不得出列；passthrough 不設閘門。"
         }
       ],
       "sublabel": "效果執行"
@@ -202,24 +210,31 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 117,
-          "end_line": 132,
-          "excerpt_sha256": "fd8bfcf900606e0c41513a0018a2b7e8509353b062c5693a7fed685d5fe72bfa",
+          "line": 188,
+          "end_line": 212,
+          "excerpt_sha256": "dfc663869ae3c7614742f868039a9b56dfc45018a655c6b347ca32c3880cbf35",
           "claim": "OpRunner 執行工作後送出帶 RX watermark 的 OpFinished。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 383,
-          "end_line": 408,
-          "excerpt_sha256": "eaae468d63f097561c3beb2b0910507dd2197de3a76c0145d8354ad3f97ffb0d",
-          "claim": "普通 Command 走 run_command；InteractiveOpenCmd 則補換行後走 lease_send。"
+          "line": 636,
+          "end_line": 681,
+          "excerpt_sha256": "d0951fae478757e0a2c3e3f3b7cf2d4e36e96827947aa580f7b8c11d824ba289",
+          "claim": "普通 Command 走 run_command；InteractiveOpenCmd 則補換行後走 lease_send，可信 human 另用 HumanInteractiveOpen 類別。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 754,
-          "end_line": 771,
-          "excerpt_sha256": "23802bf8263cf42288646c2629430e5d97825689e2e803e617d09ccb3e67f533",
-          "claim": "run_command 依完成 regex、期限與 RX 活動判定是否完成。"
+          "line": 1325,
+          "end_line": 1330,
+          "excerpt_sha256": "e390e91fd14a43918381c2f0dad6a5c0a4630936fc5cfdcf0217e17f545b69dd",
+          "claim": "一般 agent 命令由 run_command 以 RX 快照、期限與靜置條件等待完成判定。"
+        },
+        {
+          "path": "crates/sw-core/src/op_runner.rs",
+          "line": 1507,
+          "end_line": 1524,
+          "excerpt_sha256": "10878100a2c8fd9bf28bc762f64a9fca1ea9e5771820c147d7fa71f928a9374f",
+          "claim": "completion_regex 與 passthrough 路徑依 regex、期限與 RX 活動判定是否完成。"
         }
       ],
       "sublabel": "OpRunner"
@@ -234,45 +249,52 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 691,
-          "end_line": 715,
-          "excerpt_sha256": "22c17df2ec107df5c8b17d4006d7fc8bc2d4a72316facf390e366baa37735ee3",
+          "line": 9216,
+          "end_line": 9244,
+          "excerpt_sha256": "e1c03b4f1d56c93a5858c780146e53888ef1affe74c1254bd7ce255986815d90",
           "claim": "IoWorker 拆分序列埠讀寫 handle，並建立 reader 與 TX writer。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1372,
-          "end_line": 1388,
-          "excerpt_sha256": "dbf498ec47899a39de97d1b2aea0f74004938b20f160fd069487f365729e67f3",
+          "line": 2415,
+          "end_line": 2448,
+          "excerpt_sha256": "bd0952be2032f74ffc436552cfcfc69cbee1dc7caf1e8041820464c43392248a",
           "claim": "spawn_tx_writer 建立唯一呼叫 SerialWriter::write_gated 的 writer 與有界工作通道。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 600,
-          "end_line": 617,
+          "line": 1009,
+          "end_line": 1026,
           "excerpt_sha256": "0332cc6dc71f17cacdc8d29909bea55955fde0031741686ce6f1cdabd265346d",
           "claim": "FenceSubmitGate 在同一把鎖內重驗許可後才呼叫 OS 提交。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 491,
-          "end_line": 502,
-          "excerpt_sha256": "922a819c27ececf351386ff6ee34a75740cdc2ad15a808577fc4e97ddd8a3b43",
-          "claim": "reader 收到資料後以 device 來源、無 cmd_id 寫入 RX WAL。"
+          "line": 9128,
+          "end_line": 9130,
+          "excerpt_sha256": "fee000d63ff125ada71bc133df1ac0528ec2c22b1d9530f84f46e590e421f843",
+          "claim": "reader 經 append_rx_wal 以 device_rx 寫 RX WAL（來源為 device、不帶 cmd_id）。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 526,
-          "end_line": 535,
-          "excerpt_sha256": "d2fce80e8193eaa6eb168d75cb3b5330be3c3359a8cd97f07e434fbbcee6b8ae",
+          "line": 8918,
+          "end_line": 8938,
+          "excerpt_sha256": "4202426cabf388f2c6191d8879055f840730ce5eb8aad9f49ed740fb01983ca9",
           "claim": "reader 更新 RxShared，再把 RX 推往 console hub。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 546,
-          "end_line": 557,
-          "excerpt_sha256": "00af6379dae6dc13d8d1494cda1bbe8c7e46c14e264d6b6de7baf85e979b2632",
+          "line": 8958,
+          "end_line": 8964,
+          "excerpt_sha256": "6a2d001dbfb395912df87e676bc2b1db17fb19aed4a218676cf3383df4ccbd40",
           "claim": "reader 將帶序號與位元組的 UartRxChunk 發往 actor data lane。"
+        },
+        {
+          "path": "crates/sw-core/src/wal.rs",
+          "line": 167,
+          "end_line": 169,
+          "excerpt_sha256": "634b9dd1bf90f636d0e4db857c411b811f5eb1414a3fcdbc441c1a2de0bd276e",
+          "claim": "device_rx 固定 dir=RX、source=device、cmd_id=None。"
         }
       ],
       "sublabel": "單一寫入者"
@@ -287,47 +309,47 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1089,
-          "excerpt_sha256": "4f9ac4854148b640598ecc0af9b2f08cfbbdff05001d33f3c9fa91eb53ab6c83",
+          "line": 1912,
+          "end_line": 1934,
+          "excerpt_sha256": "b8bafdc578441cbd6db2e330cc2199c5e8846a9041b7812088f413adb4401771",
           "claim": "放行後由 SerialWriter::write_gated 提交 payload，並重查 fence 拒絕原因。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 482,
-          "end_line": 492,
-          "excerpt_sha256": "dbfcac5ea643d6aba303b9a335ba7f2148c6147ae741341c13b450f86b41c50b",
+          "line": 8438,
+          "end_line": 8479,
+          "excerpt_sha256": "355ef543d245d6826e27df9ceb08521c85a65013d9a26f05e2df70763792295a",
           "claim": "reader 從 SerialReader 取得 DUT RX 位元組。"
         }
       ]
     },
     {
       "id": "human",
-      "label": "人類 console",
+      "label": "Human console",
       "type": "frontend",
       "overview_component": "human",
-      "responsibility": "人類透過 console 輸入；ConsoleHub 在此參與者內負責實際讀取及轉送 ConsoleInputBytes。raw owner 輸入經 session 的 HumanTxPump 送 writer，不會成為 agent 的前景命令；此交錯是 #294 的前提。",
+      "responsibility": "人類透過 console 輸入；ConsoleHub 在此參與者內負責實際讀取及轉送 ConsoleInputBytes。raw owner 輸入經 session 的 HumanTxPump 送 writer，不會成為 agent 的前景命令；該行在途時由人機仲裁閘門擋住 agent 命令。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 977,
-          "end_line": 998,
+          "line": 1850,
+          "end_line": 1871,
           "excerpt_sha256": "353a7b98bcf0d0c336bca7b65fc18c597f8cd034d3721d55019139c2e1db3105",
           "claim": "ConsoleHub 取出 console bytes，產生帶 client 與 input_epoch 的 ConsoleInputBytes。"
         },
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 1053,
-          "end_line": 1063,
-          "excerpt_sha256": "746a532cb87cd93406eb137d08417a91c53c8b4bb6e6f7cf45f060cd6f1b6db7",
+          "line": 1932,
+          "end_line": 1956,
+          "excerpt_sha256": "90ef0235cad9be5820ccd0c29e7cf770f11d097eef9bbf11ac690148bfc8a7d9",
           "claim": "ConsoleHub 實際將待送 data／control 事件發往 session。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 611,
-          "end_line": 636,
-          "excerpt_sha256": "e79d2a2d64d53e8cbabdafc3d5caa2a2caf39a3ab35708b8ae4a17530f28893f",
+          "line": 1727,
+          "end_line": 1775,
+          "excerpt_sha256": "335581bda600807eb713479c023620664f19dcd0ef2dcd943da487c810857b0c",
           "claim": "raw 輸入進 HumanRaw TX lane；defer 暫存；只有 line 分支交 console_line_input。"
         }
       ],
@@ -340,21 +362,21 @@
       "from": "human",
       "to": "session",
       "label": "轉送人類整行輸入",
-      "phase": "人類命令在途（#294 前提）",
+      "phase": "人類命令在途（條件式）",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 991,
-          "end_line": 998,
+          "line": 1864,
+          "end_line": 1871,
           "excerpt_sha256": "9d76083b933b49a91395ec9e8016bb3dfccd37844c5ef313401ce127a4171d76",
           "claim": "console bytes 被包成 ConsoleInputBytes。"
         },
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 1053,
-          "end_line": 1063,
-          "excerpt_sha256": "746a532cb87cd93406eb137d08417a91c53c8b4bb6e6f7cf45f060cd6f1b6db7",
+          "line": 1932,
+          "end_line": 1956,
+          "excerpt_sha256": "90ef0235cad9be5820ccd0c29e7cf770f11d097eef9bbf11ac690148bfc8a7d9",
           "claim": "ConsoleHub 將該事件送到 session data lane。"
         },
         {
@@ -380,28 +402,28 @@
       "from": "session",
       "to": "bridge",
       "label": "以 HumanRaw 提交人類輸入",
-      "phase": "人類命令在途（#294 前提）",
+      "phase": "人類命令在途（條件式）",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 611,
-          "end_line": 626,
-          "excerpt_sha256": "1bf7d7d527e68b70ed5b9a1b1ac92a9f49eb0e677307b65d2fecf546f2fbd067",
+          "line": 1727,
+          "end_line": 1759,
+          "excerpt_sha256": "638e9f1d6ba10e2658f2f4b11e39184b876732248606c7e50c96c76dcf804553",
           "claim": "raw owner 無待回放資料時呼叫 lane_submit，類別為 HumanRaw。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 388,
-          "end_line": 409,
-          "excerpt_sha256": "0116e9be96aa510a62fba145982154cc85de1aa21382633774de3d5a249a15ad",
+          "line": 1311,
+          "end_line": 1333,
+          "excerpt_sha256": "9b0cbcbb87463215420ccd2b4f5a2d49775830b9e7e11b3293384fb4a531a9a2",
           "claim": "actor 建立 cmd_id 為 None 的 permit，產生 HumanTx 效果。"
         },
         {
           "path": "crates/sw-core/src/human_console/human_tx.rs",
-          "line": 231,
-          "end_line": 246,
-          "excerpt_sha256": "54b2de8062b7154385ef98aaea8728709dab3fce581a2a4d2e25f83f2423ad42",
+          "line": 394,
+          "end_line": 416,
+          "excerpt_sha256": "632d4bb57e4590796915e10051aabb46e3c26f623584098365d2ad7892270c9b",
           "claim": "實際由 HumanTxPump 把 TxJob 送往 writer，等待 TxReport。"
         }
       ],
@@ -413,19 +435,73 @@
       "from": "bridge",
       "to": "target",
       "label": "寫入人類命令位元組",
-      "phase": "人類命令在途（#294 前提）",
+      "phase": "人類命令在途（條件式）",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1089,
-          "excerpt_sha256": "4f9ac4854148b640598ecc0af9b2f08cfbbdff05001d33f3c9fa91eb53ab6c83",
+          "line": 1912,
+          "end_line": 1934,
+          "excerpt_sha256": "b8bafdc578441cbd6db2e330cc2199c5e8846a9041b7812088f413adb4401771",
           "claim": "通過 fence 的工作由單一 writer 呼叫 write_gated。"
+        },
+        {
+          "path": "crates/sw-core/src/tx_writer.rs",
+          "line": 1963,
+          "end_line": 1973,
+          "excerpt_sha256": "d80bf2011360c46b6fc5d32bdf6aa55f0270da44452c14d6728b3d491bbbd482",
+          "claim": "human raw TX 被 UART 接受後，writer 將該行記為在途。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core/human_gate.rs",
+          "line": 28,
+          "end_line": 31,
+          "excerpt_sha256": "9e1ab1cb8cb6d7e5871ec74a67eec25a0964368b8f218fdf9fb52b137f212ed0",
+          "claim": "等待期限常數：最後一次 human TX 起算 10 秒、第一次被擋起算 60 秒。"
         }
       ],
       "condition": "延續人類輸入分支，TX 許可有效。",
-      "note": "human TX 與後面的 agent TX 共用 writer；序列化寫入不代表會等待 human 命令的 prompt。"
+      "note": "human TX 與後面的 agent TX 共用 writer。UART 接受後這一行即「在途」，人機仲裁閘門關閉（Rust 0.5.2 起；passthrough 不設閘門）；尚未按 Enter 的半行同樣會關閉閘門。"
+    },
+    {
+      "id": "human-line-settle",
+      "from": "target",
+      "to": "bridge",
+      "label": "human 行的 prompt 到達後結案",
+      "phase": "人類命令在途（條件式）",
+      "basis": "inferred",
+      "evidence": [
+        {
+          "path": "crates/sw-core/src/uart_bridge.rs",
+          "line": 7134,
+          "end_line": 7175,
+          "excerpt_sha256": "019a2c6c2e17228a531c24150a8dca87a9e7f8146475cc50452871609c422a88",
+          "claim": "有 human 行在途時，每批 RX 逐行附加並重新判定 human 行是否結案。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core/human_gate.rs",
+          "line": 235,
+          "end_line": 249,
+          "excerpt_sha256": "e3ec2f582e658735b64b617b9e852f7529363acfe649e2df7142beeaea22ef2a",
+          "claim": "閘門開啟後 actor 立即呼叫 start_next；仍關閉時才處理等待命令的到期。"
+        },
+        {
+          "path": "sw_core/uart_io.py",
+          "line": 2635,
+          "end_line": 2648,
+          "excerpt_sha256": "f1f1a2f3fb389d19ef2aded5b9329b5ffc9ecc3732fa5e3ec1e5560795b6e7ea",
+          "claim": "Python 同樣搜尋偏移後的 regex，但每次未命中後固定 sleep 0.05 秒。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core/human_gate.rs",
+          "line": 15,
+          "end_line": 18,
+          "excerpt_sha256": "7ff37b7ee7ba62769d72c82f4a160641a5294baad623698e14f684cbe998450a",
+          "claim": "最後一條 human 行的 prompt 出現後，須靜置滿 Q 或達飢餓上限 C 才結案。"
+        }
+      ],
+      "condition": "human 行在途，且後續 RX 出現 prompt 候選。",
+      "note": "最後一行的 prompt 出現後須再靜置（115200 8N1 約 55.6 ms），或達飢餓上限（500 ms）才結案；之後閘門開啟，等待中的 agent 命令才出列。這是 #294（human 的 prompt 讓 agent 命令提早完成）的防線之一。human 輸出中途出現像 prompt 的行並停頓時，閘門仍可能提早開啟。Python 0.4.x 行為基線（sw_core/）沒有閘門。"
     },
     {
       "id": "submit",
@@ -437,22 +513,22 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 141,
-          "end_line": 159,
+          "line": 146,
+          "end_line": 164,
           "excerpt_sha256": "19304e916218521f6bd2b32bc09f1c5ea375370c2c3c3313de26dbde5a963934",
           "claim": "CLI 帶 selector、命令、來源、模式、優先序、期限與選用完成參數，映射為 command.submit。"
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 400,
-          "end_line": 414,
+          "line": 509,
+          "end_line": 523,
           "excerpt_sha256": "f3fe29d7b96d7e9aac9371f540c6effb17d5b08d15a4cf94be7cea45659a780f",
           "claim": "CLI 先檢查 completion_regex。"
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 420,
-          "end_line": 436,
+          "line": 529,
+          "end_line": 545,
           "excerpt_sha256": "bf291cbcfc4e38779635b17b481ea396439c7088e4513cd0bdfedffcc1f942c1",
           "claim": "interactive 搭配 expect_reboot 在 CLI 本地拒絕。"
         }
@@ -469,16 +545,16 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1137,
-          "end_line": 1157,
-          "excerpt_sha256": "c8e88c3f93aadcde2ca3c4903834199e5658659d01dbe95019c5fe823565070f",
+          "line": 1153,
+          "end_line": 1178,
+          "excerpt_sha256": "e81459eb2180787df3a0e9aa0d9874c95718962fe1b4acb008bf6c13a4db93d2",
           "claim": "RPC 驗證順序為 completion_regex、source、mode／expect_reboot 相容性。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1171,
-          "end_line": 1193,
-          "excerpt_sha256": "6b12bafc69fc84077608978e7b33621f80104dd5642637ab4816c10512e0c388",
+          "line": 1192,
+          "end_line": 1215,
+          "excerpt_sha256": "c2eed4c2bdf902d1d4834d999897e4360775a0581b756ac9a7f6d24465422561",
           "claim": "非空 selector 解析成功後，manager.route 送出 SessionRequest::Submit。"
         }
       ],
@@ -494,41 +570,41 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3482,
-          "end_line": 3502,
-          "excerpt_sha256": "fb73867a5bd21b7d07d77f3b192b6029cb07c9b29f62cc3c3c5dbe34852ba0df",
-          "claim": "actor 產生 cmd_id 並呼叫 registry.admit；失敗直接回應。"
+          "line": 5048,
+          "end_line": 5070,
+          "excerpt_sha256": "3362b36e46683b1bd71ebd717bbf16a89b0a866ae204e5e4e062288bebfb813f",
+          "claim": "actor 取 profile 的 console 單行上限後呼叫 registry.admit_with_line_limit；失敗直接回應。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 174,
-          "end_line": 190,
-          "excerpt_sha256": "68e9793bee396c5dcc7d1861afcf82740d3d0526ddbf7ddb4cdc93aa259af388",
-          "claim": "登錄拒絕超過硬上限的命令，超過軟上限則附警告。"
+          "line": 407,
+          "end_line": 437,
+          "excerpt_sha256": "793d4d2e9ff3754efe2fa823e71191ad629afd8e52d3d6f73cbe7170ab52db8c",
+          "claim": "命令超過 16 KB 硬上限，或超過 profile 的 max_console_line_chars，都回 CMD_TOO_LONG。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 194,
-          "end_line": 218,
+          "line": 448,
+          "end_line": 472,
           "excerpt_sha256": "57fe191812078a09564c2e15b520cb09023e88793a196d6c057c6253699aa341",
           "claim": "登錄拒絕換行，並向 admission gate 申請 ticket。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 228,
-          "end_line": 247,
+          "line": 482,
+          "end_line": 501,
           "excerpt_sha256": "25ccd8f903b540b2929edbc35b24945bb937bb19f4af5591fe3070d7d8c1ad68",
           "claim": "登錄檢查 queue_registered 與每 session pending 上限。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 269,
-          "end_line": 292,
-          "excerpt_sha256": "43030f9e1f4d67fa419ab39ac1bf4fad96f946edda7b0a914fd7604f9a76e71e",
+          "line": 520,
+          "end_line": 545,
+          "excerpt_sha256": "d483e7d30053ffb1085a9ca59d740fc17d48b8cfc1a61dd755a9a27ab5520c3c",
           "claim": "通過後寫入 accepted 紀錄。"
         }
       ],
-      "note": "先通過 READY／quiet 閘門才登錄；命令過長、含換行、admission 拒絕或 pending 額度滿時不入列。"
+      "note": "先通過 READY／quiet 閘門才登錄；命令過長（16 KB，或超過 profile 的 console 單行上限）、含換行、admission 拒絕或 pending 額度滿時不入列。"
     },
     {
       "id": "submit-reply",
@@ -537,44 +613,51 @@
       "label": "回覆 accepted 或拒絕碼",
       "phase": "送出與受理",
       "basis": "observed",
-      "note": "閘門：RECOVERING 回 SESSION_RECOVERING、FLASHING 回 FLASHING_BUSY、其他非 READY 回 SESSION_NOT_READY（ATTACHED 且 profile 不可下命令時回 PROFILE_NOT_COMMAND_CAPABLE）；非可信來源另過 quiet gate。通過閘門且登錄成功才推入 SessionQueue 並回 accepted，同一輪接著嘗試 start_next。",
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3411,
-          "end_line": 3427,
+          "line": 4983,
+          "end_line": 4999,
           "excerpt_sha256": "4c3367446c356713f00b513cb0fb36624131624ec8ca6a7a54ce12a0b8cbfe6e",
           "claim": "RECOVERING 回 SESSION_RECOVERING、FLASHING 回 FLASHING_BUSY，其他非 READY 走拒絕路徑。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3429,
-          "end_line": 3434,
+          "line": 5001,
+          "end_line": 5006,
           "excerpt_sha256": "d578c6f9d69a4a365fa11cb3c62c482045cb7468052e83509a332eec3be7c21e",
           "claim": "ATTACHED 且非 command-capable profile 回 PROFILE_NOT_COMMAND_CAPABLE。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3444,
-          "end_line": 3451,
+          "line": 5013,
+          "end_line": 5020,
           "excerpt_sha256": "52ea5dc7c89465773ddf78410d18f87180f67fcfa79bd3fe36a6f0d0e41b2f3e",
           "claim": "passthrough 尚在 ATTACHED 時回 SESSION_NOT_READY 並附 ready_in。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3461,
-          "end_line": 3478,
+          "line": 5027,
+          "end_line": 5044,
           "excerpt_sha256": "7f0c968d8de6c26531fd6376dccac0f4178b31015807d279700976a590562810",
           "claim": "其餘非 READY 回 SESSION_NOT_READY；非 passthrough 的不可信請求另經 quiet gate。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3504,
-          "end_line": 3508,
+          "line": 5076,
+          "end_line": 5080,
           "excerpt_sha256": "70b98ce132a657d66790d427beb77cf33ea5d00a2c83292a2196ea451b603b0e",
           "claim": "actor 推入 SessionQueue，先安排 accepted 回覆，再呼叫 start_next。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core/human_gate.rs",
+          "line": 121,
+          "end_line": 162,
+          "excerpt_sha256": "8502779eb57ba31e841a6a050cd94edba1796b23d10b25577ff46e6b592ed932",
+          "claim": "human 行卡住時，新命令在 admission 後直接以 pending_human 結束，不入列、零 TX。"
         }
-      ]
+      ],
+      "note": "閘門：RECOVERING 回 SESSION_RECOVERING、FLASHING 回 FLASHING_BUSY、其他非 READY 回 SESSION_NOT_READY（ATTACHED 且 profile 不可下命令時回 PROFILE_NOT_COMMAND_CAPABLE）；非可信來源另過 quiet gate。human 行在途且已 10 秒沒有輸入時，回 pending_human（終態、不入列、零 TX）。其餘登錄成功者推入 SessionQueue 並回 accepted，同一輪接著嘗試 start_next。"
     },
     {
       "id": "submit-ack",
@@ -583,23 +666,30 @@
       "label": "回傳 cmd_id 或錯誤碼",
       "phase": "送出與受理",
       "basis": "observed",
-      "note": "accepted 只表示已受理並入列，不代表已送出或完成；命令在 &&／||／;／& 之後含 reboot 而未帶 --expect-reboot 時另附 CHAINED_REBOOT_WARNING。",
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1192,
-          "end_line": 1220,
+          "line": 1214,
+          "end_line": 1242,
           "excerpt_sha256": "6cd36a7faf6071ef3e07b88dcbcd5028a99fc3b0f7da3403707cf6326ef7c682",
           "claim": "Service 取得 actor 的回覆後，成功時視命令內容附 CHAINED_REBOOT_WARNING，最後標註來源再回給呼叫端。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 301,
-          "end_line": 306,
+          "line": 555,
+          "end_line": 560,
           "excerpt_sha256": "9395c1cb285a1d0e55c436b489d0bbff1b5a39eebf93218e3bc6dbda1a6e7977",
           "claim": "受理回應帶 ok、cmd_id、status=accepted 與 session_id。"
+        },
+        {
+          "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
+          "line": 401,
+          "end_line": 412,
+          "excerpt_sha256": "91bd78552a7f2ee86a908512158bf2cfe9b75e9458fdaaf3f5c1107442126ee7",
+          "claim": "CLI 收到 ok 但 status=pending_human 時，結束碼為 2。"
         }
-      ]
+      ],
+      "note": "accepted 只表示已受理並入列，不代表已送出或完成；pending_human 表示沒有執行，CLI 結束碼為 2。命令在 &&／||／;／& 之後含 reboot 而未帶 --expect-reboot 時另附 CHAINED_REBOOT_WARNING。"
     },
     {
       "id": "dequeue",
@@ -611,62 +701,76 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7323,
-          "end_line": 7331,
+          "line": 10397,
+          "end_line": 10405,
           "excerpt_sha256": "cfd7974244692523cf9e549f69222424a6d3e0194d2565677c4ed1594e10d14c",
           "claim": "前景檔案傳輸會拒絕佇列命令，其他前景忙或非 READY 時先不出列。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7341,
-          "end_line": 7365,
-          "excerpt_sha256": "a1eab0be6043c3bb2d47cad4affd6fa77781e122885b60ccbe118dde0199d0f5",
-          "claim": "出列後 mark_running，重查 execute-time gate；必要時停放至回放 hold 結束。"
+          "line": 10427,
+          "end_line": 10471,
+          "excerpt_sha256": "c42a2cc0fddf2bbd3cbdf3bec71f12e3dcbacf0f988dbf0aaae5dba59cdade14",
+          "claim": "人機仲裁閘門關閉時只取可信 human 的命令，其餘留在佇列；出列後 mark_running 並重查 execute-time gate，必要時停放至回放 hold 結束。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 325,
-          "end_line": 352,
-          "excerpt_sha256": "a21f30ed7bea38b02412416f9f69433ed7d0312ef082fb67fa6192ab54279796",
+          "line": 579,
+          "end_line": 597,
+          "excerpt_sha256": "b51ed87618cdad4e58f9af4ff76b01d8b412212770245309c6802237024d9f65",
           "claim": "只有仍 accepted 且未終結者能轉 running；其餘略過。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7295,
-          "end_line": 7311,
-          "excerpt_sha256": "7fabc9a05338a4d5287a3e97d7b317e3e34530048cbc3513f2502e571c91ed7b",
+          "line": 10344,
+          "end_line": 10360,
+          "excerpt_sha256": "ddac0a90f04db9da7275188310347a71bd8295ac28c5a1d2661ddab453d1a2b4",
           "claim": "執行時重查 lease；非 interactive 遇 lease 時，僅 agent 遇 human lease 可放行。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7257,
-          "end_line": 7272,
-          "excerpt_sha256": "0856b6d4376e339caf41980836de96f2c2b9f78f9369b3d8ba8973e096018782",
+          "line": 10292,
+          "end_line": 10308,
+          "excerpt_sha256": "57fb3122cb28a41b3eee828f06647f230f52d3165e0a68dc387ec69a2c49e935",
           "claim": "execute-time 再驗 completion_regex、FLASHING、READY 與連線 epoch。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7273,
-          "end_line": 7292,
-          "excerpt_sha256": "24250ff1d6c415d3a5961243537dd1c5707b32676802c206adf6fecfc9d19a95",
+          "line": 10309,
+          "end_line": 10327,
+          "excerpt_sha256": "f453dfc6488374699dd8aabff4e75d66ee711ae616037c8bbd32c972e878f6d5",
           "claim": "execute-time 對非 passthrough、未具可信 human 資格的請求重查 quiet，並檢查 recovering。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 314,
-          "end_line": 320,
+          "line": 568,
+          "end_line": 574,
           "excerpt_sha256": "aea755386c7655b5671d244623548acff61cd2af581dc4cd11b0c44579e38794",
           "claim": "佇列排序鍵為 priority 與單調增加的 counter。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 662,
-          "end_line": 678,
+          "line": 1068,
+          "end_line": 1084,
           "excerpt_sha256": "d17bd8151272ecb71f4906fd478e55906650d1720d9b921bfb6efdd17889abd3",
           "claim": "Reverse heap 依 priority、counter 由小到大出列。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core/human_gate.rs",
+          "line": 339,
+          "end_line": 373,
+          "excerpt_sha256": "8e13d029fed62d6beab48f09fa7c7a6bae1c51010d31f5a4387e224e14b33817",
+          "claim": "等待到期而 human 行仍在途時，命令以 SESSION_BUSY 結束，零 TX。"
+        },
+        {
+          "path": "crates/sw-core/src/arbiter.rs",
+          "line": 735,
+          "end_line": 746,
+          "excerpt_sha256": "079b6eccc396d9106784f65e06610c16296adbc70d2025c10a78e6ab8f194f79",
+          "claim": "到期紀錄寫 error、SESSION_BUSY 與 detail。"
         }
       ],
-      "note": "priority 較小者先出列，同優先序依登錄先後；前景槽忙或非 READY 時不出列。出列後重查執行期條件，受理成功不保證一定 TX；這裡沒有等待 human 行 prompt 的檢查。"
+      "note": "priority 較小者先出列，同優先序依登錄先後；前景槽忙或非 READY 時不出列。human 行在途時 agent 命令留在佇列，最多等到最後一次 human TX 後 10 秒、且從第一次被擋起不超過 60 秒，到期回 SESSION_BUSY。出列後重查執行期條件，受理成功不保證一定 TX。"
     },
     {
       "id": "start-command",
@@ -678,49 +782,49 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7445,
-          "end_line": 7455,
+          "line": 10589,
+          "end_line": 10599,
           "excerpt_sha256": "3e59db74745fef31ed1cd02735006953a63f6f0f363762a6cb3318ba5ce6457b",
           "claim": "判定 reboot；非 reboot 的 background 建立 capture；命令開始時關閉 human admission。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7463,
-          "end_line": 7481,
+          "line": 10607,
+          "end_line": 10625,
           "excerpt_sha256": "cd0f4a7c0711fb75779709dd7a241e689b7f612c66b3c84ec2bdb2004f9a9944",
           "claim": "actor 保存 PendingOp::Command、佔前景槽，發出 StartOp::Command。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5326,
-          "end_line": 5347,
-          "excerpt_sha256": "7ab2ae92169a24d947067bf72db6864d0023fbd035008491efd1cd7e96c0efee",
+          "line": 7778,
+          "end_line": 7801,
+          "excerpt_sha256": "a0bc6b0c69d7737f4791836d4a31c222c42eea36e5d9de11bd1efd241e9fc1a5",
           "claim": "executor 取得該 epoch 的 runner，實際呼叫 run。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 1022,
-          "end_line": 1038,
+          "line": 2519,
+          "end_line": 2535,
           "excerpt_sha256": "4cea630eca92aeeac5bf61c36af44abfed166e7eed8c9864958418b02d872f65",
           "claim": "前景開始保存來源並透過 fg_begin 管理 human admission／suspend。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 33,
-          "end_line": 45,
+          "line": 190,
+          "end_line": 202,
           "excerpt_sha256": "369125f4099cf717d66363574fb2d52ae57ffb5dccb8a650abb365fb4f257971",
           "claim": "fg_begin 關 human admission；agent 遇 human lease 時 suspend。"
         },
         {
-          "path": "crates/sw-core/src/op_runner.rs",
-          "line": 641,
-          "end_line": 646,
-          "excerpt_sha256": "7886f209dc7135a4e106586ad7a335f75687048eb7feeb3bb09a4ba0d2c82771",
+          "path": "crates/sw-core/src/arbiter.rs",
+          "line": 62,
+          "end_line": 66,
+          "excerpt_sha256": "a716a8eeed334d66a5572f88de5925dde763a2d5c1050241c66f7cc957911f6a",
           "claim": "執行模式將 fg 正規化為 line、bg 正規化為 background。"
         }
       ],
       "condition": "mode 為 line／background（fg／bg 分別正規化）。",
-      "note": "background 也會占前景槽等待完成樣式，不是跳過排程立即完成。agent 執行期間新 human 輸入可暫存，但已送出去的 human 行仍可能回傳 prompt。"
+      "note": "background 也會占前景槽等待完成樣式，不是跳過排程立即完成。agent 執行期間新的 human 輸入先暫存，結束後再回放。"
     },
     {
       "id": "start-interactive",
@@ -732,42 +836,42 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7389,
-          "end_line": 7410,
-          "excerpt_sha256": "8a17ae4ca2f5cb683624b4f5fdfd82cb58c794f569014bef3e309a21959eec4c",
-          "claim": "interactive 先關 admission，建立至少 hard_timeout_s 的 lease，預存 interactive 結果。"
+          "line": 10527,
+          "end_line": 10552,
+          "excerpt_sha256": "cf6122603a5e40f2e849a77ae66f2dc2b69f67b6c894caa40dc6e22af02bdb7b",
+          "claim": "interactive 先關 admission，沿用已開好的 lease 或開立至少 hard_timeout_s 的 lease，並預存 interactive 結果。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7411,
-          "end_line": 7419,
+          "line": 10553,
+          "end_line": 10561,
           "excerpt_sha256": "4c4eac7c2f6a38b4aa50f1c5c9cba081d241bc5d02d5d6130c9ce1800502b87e",
           "claim": "空命令直接結算 interactive，並恢復前景 admission，繼續處理佇列。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7421,
-          "end_line": 7439,
-          "excerpt_sha256": "005ea232d413956946273dd8789986c991b6442b5f9d0dc26bba0782b95c9ac7",
+          "line": 10563,
+          "end_line": 10583,
+          "excerpt_sha256": "cecdd9152fac23464c55ec515f3746432a16be4304160a3a585a9a1b410bd6de",
           "claim": "非空命令保存 InteractiveCmd 並發出 InteractiveOpenCmd 工作。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7011,
-          "end_line": 7027,
-          "excerpt_sha256": "b451ff7725ec230ee0c69dbfddeaaebc81fc2c245e0d840b5de59b967ac44aec",
+          "line": 9971,
+          "end_line": 9999,
+          "excerpt_sha256": "63b074504b5fb10947d4413cf1ab14cdb172e1b6046967afa652c27566fcc3e5",
           "claim": "open_lease 保存租約、增加 owner 世代並設定互動 owner。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 405,
-          "end_line": 411,
-          "excerpt_sha256": "36c2febc8e90f7b2c6e74dab10018e0f1b6ff813141cbea5697c817b6b0b6737",
-          "claim": "InteractiveOpenCmd 使用 command_payload 與 lease_send，與後續 InteractiveSend 分開。"
+          "line": 665,
+          "end_line": 681,
+          "excerpt_sha256": "1b002fa858589969a72ef24d17b007b552cea8b7be9672c7f0d6106dd5013cc0",
+          "claim": "InteractiveOpenCmd 使用 command_payload 與 lease_send；可信 human 與 agent 的 TX 類別分開。"
         }
       ],
       "condition": "mode 為 interactive；僅非空初始命令進 OpRunner。",
-      "note": "此為上一個啟動步驟的替代分支。空命令不 TX，直接回 interactive_session_id；非空初始命令補換行，TX 成功後回 interactive，不等待 prompt。後續 interactive.send／close 的完整流程不在本頁。"
+      "note": "此為上一個啟動步驟的替代分支。空命令不 TX，直接回 interactive_session_id；非空初始命令補換行，TX 成功後回 interactive，不等待 prompt。agent 不能搶走既有 lease。後續 interactive.send／close 的完整流程不在本頁。"
     },
     {
       "id": "submit-tx",
@@ -779,37 +883,37 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 522,
-          "end_line": 527,
+          "line": 819,
+          "end_line": 824,
           "excerpt_sha256": "93a8432ee8c09df2d5bb86cd2c56b00f54de008609172290bb34f0724d524c12",
           "claim": "命令 payload 缺換行時補 LF。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 540,
-          "end_line": 549,
-          "excerpt_sha256": "a5e7bc13266150f98359a5755ad98ffd120b479bda9dec1533ec8850c7b9eaa9",
+          "line": 862,
+          "end_line": 877,
+          "excerpt_sha256": "38182131b6ba6f71dba34cfd1b0bd666354b8f942538deb6763cacb68702aa98",
           "claim": "permit 帶 op、連線與 owner／FSM 世代、類別、source、cmd_id。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 565,
-          "end_line": 574,
-          "excerpt_sha256": "465cd43c66c45d8763cbead04d5f7b7016766342296a57de574ddd2decbe9d1c",
+          "line": 888,
+          "end_line": 917,
+          "excerpt_sha256": "7525c8696fc345525f81361fa466a8420a95da1b3fac21d3b1b3327ac76c09fe",
           "claim": "OpRunner 送 TxJob 到 writer 工作通道並等待回條。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 710,
-          "end_line": 715,
-          "excerpt_sha256": "ab630d41ee1af62da5832e6606e2657d7ecab959212f5318d1fb14c0adbb8453",
-          "claim": "普通命令在 TX 前記錄 pre_offset，完成樣式優先使用 completion_regex。"
+          "line": 1095,
+          "end_line": 1100,
+          "excerpt_sha256": "b92b70670ad5fb6b2161e11b98538f6bffa61a17e6a40586b47cbf48f63950e6",
+          "claim": "完成樣式優先使用 completion_regex，否則用 prompt_regex；TX 前先取得 RX 與 WAL 游標。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 1024,
-          "end_line": 1028,
-          "excerpt_sha256": "6a21f8303e89204ef5735289419fe0d7595794e2d9474f80eace7abb8939b946",
+          "line": 2218,
+          "end_line": 2222,
+          "excerpt_sha256": "4ea89807029e63fd8c4dbcda511e94ff5ae1b10c65a3c299cdffc5986bc9dfd7",
           "claim": "interactive 的 lease_send 同樣呼叫 send，完整送出即回 Sent。"
         }
       ],
@@ -825,30 +929,30 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 998,
-          "end_line": 1017,
-          "excerpt_sha256": "c7d01f665d4412ad15d3d6e2a6d96e86d4e539b2899db3100fb155477be7b207",
+          "line": 1795,
+          "end_line": 1825,
+          "excerpt_sha256": "e73f9398fba8467118d0f959a16ea45b40ba58f438a6e55aa181a430d066ce7c",
           "claim": "writer 逐筆取得工作並處理。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 474,
-          "end_line": 488,
+          "line": 848,
+          "end_line": 862,
           "excerpt_sha256": "eeecbf16b262e17c3bd21b101f55ce335c9367ba0be25d0f869503c6232ac5dc",
           "claim": "frozen、連線世代失效或 op 已取消時 Fence 拒絕。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 600,
-          "end_line": 617,
+          "line": 1009,
+          "end_line": 1026,
           "excerpt_sha256": "0332cc6dc71f17cacdc8d29909bea55955fde0031741686ce6f1cdabd265346d",
           "claim": "每次 OS 提交在 Fence 鎖內重驗許可後才提交。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1089,
-          "excerpt_sha256": "4f9ac4854148b640598ecc0af9b2f08cfbbdff05001d33f3c9fa91eb53ab6c83",
+          "line": 1912,
+          "end_line": 1934,
+          "excerpt_sha256": "b8bafdc578441cbd6db2e330cc2199c5e8846a9041b7812088f413adb4401771",
           "claim": "writer 呼叫 write_gated，並以回條記錄結果及拒絕原因。"
         }
       ],
@@ -864,23 +968,23 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1211,
-          "end_line": 1221,
-          "excerpt_sha256": "2aa006310e00975509d8d3f4a9bd1daf6f2dfc248f3fab411fbf5d3c6bfa5ad8",
+          "line": 2168,
+          "end_line": 2185,
+          "excerpt_sha256": "ae3bc3ae7434fb8dce71be74d94fc06067db2df60997a73c37043d4cfc1b0432",
           "claim": "writer 將實際 TX 結果、WAL 與拒絕原因送入 job.reply。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 730,
-          "end_line": 741,
-          "excerpt_sha256": "11089d2de8c790475812e89a1290e11d6c873d656708d4e684a0d48111b0f421",
+          "line": 1132,
+          "end_line": 1144,
+          "excerpt_sha256": "4c37afb53fb44520fca013974aef972eb3df4b22495764e97de96def0758e0d0",
           "claim": "普通命令未完整送出時直接映射失敗，不進完成等待。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 1024,
-          "end_line": 1041,
-          "excerpt_sha256": "4ff04f8f640b2a9457758b60b1de321c61ddbf120f445fb11dd879a5768ed8b7",
+          "line": 2218,
+          "end_line": 2236,
+          "excerpt_sha256": "d77947aa62dcbd46aa7656ae91286d9b8d94056c913d432f565df418931818d0",
           "claim": "interactive 完整送出回 Sent，其他情況映射命令失敗或許可拒絕。"
         }
       ],
@@ -890,95 +994,55 @@
       "id": "wait-completion",
       "from": "runner",
       "to": "bridge",
-      "label": "從 TX 前偏移等待完成樣式",
+      "label": "從命令 TX 邊界後等待完成",
       "phase": "完成判定與收尾",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 649,
-          "end_line": 655,
-          "excerpt_sha256": "52064de45da28f38aa0814cad556ec58887fa88e43ad835b8e075ccff00a4242",
+          "line": 1011,
+          "end_line": 1020,
+          "excerpt_sha256": "1cf3d307b9f7dfb17b6f6c563881d3fe69f8718640114b560971cbc1eee8a030",
           "claim": "passthrough 的完成樣式依序選 completion_regex、有效 prompt 或無可用樣式。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 710,
-          "end_line": 715,
-          "excerpt_sha256": "ab630d41ee1af62da5832e6606e2657d7ecab959212f5318d1fb14c0adbb8453",
-          "claim": "一般 profile 用 completion_regex 或 prompt_regex，並保存 TX 前 pre_offset。"
+          "line": 1095,
+          "end_line": 1100,
+          "excerpt_sha256": "b92b70670ad5fb6b2161e11b98538f6bffa61a17e6a40586b47cbf48f63950e6",
+          "claim": "一般 profile 用 completion_regex 或 prompt_regex，並保存 TX 前的 RX 與 WAL 游標。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 744,
-          "end_line": 771,
-          "excerpt_sha256": "9b213b25ddfec5fb2e5c0505ab3cc4c45bc2f79271db44c94e91213b3622f34f",
-          "claim": "有效總期限為 timeout 與 expected_duration 較大者；分段以至多 30 秒靜默限制等待，RX 有進展才繼續。"
+          "line": 1194,
+          "end_line": 1233,
+          "excerpt_sha256": "ded71e800af27b47f2c66ff1c3d7249962b63241d862e3a169df1f799239638e",
+          "claim": "未指定 completion_regex 的 agent line 命令建立靜置等待（LineQuietWait）；以至多 30 秒靜默分段等待，絕對期限優先。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 588,
-          "end_line": 591,
+          "line": 963,
+          "end_line": 966,
           "excerpt_sha256": "3e418b47cdcd8faed6ddb7faaf431b97c1b13f84ada961a55f5b9337f57b692a",
           "claim": "OpRunner 實際呼叫 RxShared.wait_for_regex_from。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 696,
-          "end_line": 708,
+          "line": 1081,
+          "end_line": 1093,
           "excerpt_sha256": "67ea1a471f265ce1adbdecb21bc6e37099e0205d4d00cb4190e7e1d1bd4513ac",
           "claim": "expect_reboot 或非 passthrough 猜中的單獨 reboot 先分流 run_reboot。"
+        },
+        {
+          "path": "crates/sw-core/src/op_runner.rs",
+          "line": 1105,
+          "end_line": 1111,
+          "excerpt_sha256": "4b71f228d81b42ce2d25b59fb47d65b10c04202aa3fcdc4330a7961f1c08ca8d",
+          "claim": "prompt 快照判定只適用未指定 completion_regex、非 passthrough、非可信 human 的 line／background。"
         }
       ],
       "condition": "line／background，TX 完整成功，且不是 reboot 分支。",
-      "note": "expect_reboot 優先於 completion_regex；其完整恢復流程在 Session 生命週期頁。未提供有效完成樣式的 passthrough 會等待至逾時，而不憑任意 RX 判成功。RX 若已在 TX 回條前抵達，仍會由 pre_offset 之後的共享視窗比對。"
-    },
-    {
-      "id": "human-prompt-rx",
-      "from": "target",
-      "to": "bridge",
-      "label": "人類命令的 prompt 先到（#294）",
-      "phase": "完成判定與收尾",
-      "basis": "inferred",
-      "condition": "issue #294：human 整行已送出，agent TX 後先收到 human prompt，且該 prompt 符合本次完成樣式。",
-      "note": "已知問題 https://github.com/hamanpaul/serialwrap/issues/294：line／background 可提早回 done，stdout 為空或只含 human 殘餘輸出，DUT 隨後仍執行 agent 命令。此步描述條件式風險，不宣稱每次交錯都失敗。Python 0.4.x 也沒有命令歸屬閘門，但送出後查一次、其後每 50 ms 輪詢；Rust 每次 RX 喚醒就重查，因此較容易在 agent 自己輸出到達前命中 human prompt。唯一 completion_regex 可避開不符合它的普通 human prompt，並不改變兩版共有的弱點。",
-      "evidence": [
-        {
-          "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 486,
-          "end_line": 502,
-          "excerpt_sha256": "4fa6dafc0b90c78a23fbe3b3940fdc3b929e0f5658ff78de65efd5389a4d4ea2",
-          "claim": "reader 收到的 RX 以 source=device、cmd_id=None 寫入 WAL，RX 本身不帶命令歸屬。"
-        },
-        {
-          "path": "crates/sw-core/src/op_runner.rs",
-          "line": 710,
-          "end_line": 715,
-          "excerpt_sha256": "ab630d41ee1af62da5832e6606e2657d7ecab959212f5318d1fb14c0adbb8453",
-          "claim": "完成等待的起點只記 TX 前 RX 長度，未建立命令自身回顯的完成前提。"
-        },
-        {
-          "path": "crates/sw-core/src/op_runner.rs",
-          "line": 754,
-          "end_line": 766,
-          "excerpt_sha256": "6ae2d59f4e3845b03b9fc6a9646207cc395bc856f9ff895d94ba6bd111c3e79e",
-          "claim": "從 pre_offset 命中完成 regex 就直接 matched=true 並結束等待。"
-        },
-        {
-          "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 349,
-          "end_line": 373,
-          "excerpt_sha256": "f6638fe602e73c9a62e98c10c5c005ee4c62f6c039a9e3564a98aef8b1da148e",
-          "claim": "RX 快照只要符合樣式就回匹配，新增 RX 會使等待者重查。"
-        },
-        {
-          "path": "sw_core/uart_io.py",
-          "line": 2635,
-          "end_line": 2648,
-          "excerpt_sha256": "f1f1a2f3fb389d19ef2aded5b9329b5ffc9ecc3732fa5e3ec1e5560795b6e7ea",
-          "claim": "Python 同樣搜尋偏移後的 regex，但每次未命中後固定 sleep 0.05 秒。"
-        }
-      ]
+      "note": "expect_reboot 優先於 completion_regex；其完整恢復流程在 Session 生命週期頁。未指定 completion_regex 時，以命令 TX 邊界之後的 RX 快照判定 prompt，並考慮 human 訊號；line 命令的 prompt 還要靜置，background 不等靜置。沒有有效完成樣式的 passthrough 會等待至逾時。"
     },
     {
       "id": "receive-rx",
@@ -990,20 +1054,27 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 486,
-          "end_line": 502,
-          "excerpt_sha256": "4fa6dafc0b90c78a23fbe3b3940fdc3b929e0f5658ff78de65efd5389a4d4ea2",
-          "claim": "序列埠 reader 收到位元組後以 source=device、cmd_id=None 寫 RX WAL。"
+          "line": 9128,
+          "end_line": 9130,
+          "excerpt_sha256": "fee000d63ff125ada71bc133df1ac0528ec2c22b1d9530f84f46e590e421f843",
+          "claim": "reader 以 source=device、cmd_id=None 寫 RX WAL。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 526,
-          "end_line": 528,
-          "excerpt_sha256": "629dca43fa3d921f7a88dfdf24539c5679f48eef7e9665e5519528f444cc4e03",
+          "line": 8918,
+          "end_line": 8928,
+          "excerpt_sha256": "8f24444926d38060c71625be4c7edc7953c08719b1abd83655e4e5092fe36c1f",
           "claim": "RX 帶連線 epoch 與序號加入共享視窗。"
+        },
+        {
+          "path": "crates/sw-core/src/wal.rs",
+          "line": 167,
+          "end_line": 169,
+          "excerpt_sha256": "634b9dd1bf90f636d0e4db857c411b811f5eb1414a3fcdbc441c1a2de0bd276e",
+          "claim": "device_rx 固定 dir=RX、source=device、cmd_id=None。"
         }
       ],
-      "note": "這些 RX 可能來自先前的 human 命令；RX WAL 的 cmd_id=None，不能單憑接收時間確認命令歸屬。"
+      "note": "RX WAL 的 cmd_id=None，不能單憑接收時間確認命令歸屬。"
     },
     {
       "id": "wake-waiter",
@@ -1015,31 +1086,31 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 170,
-          "end_line": 183,
-          "excerpt_sha256": "4579db73b5a5de9e6d4a6efbbf5df4b59841cde72663556bcb09e1dc992a5fe4",
-          "claim": "每次 append 都增加 revision，將新 RX 解碼後加入視窗。"
+          "line": 4640,
+          "end_line": 4659,
+          "excerpt_sha256": "7ed9fb55bed121e5f288f58811a46768603593b86204be49c696825d0f849d46",
+          "claim": "每次附加都增加 revision，先結算到期的 human 行，再把新 RX 解碼後加入視窗。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 190,
-          "end_line": 194,
+          "line": 4696,
+          "end_line": 4700,
           "excerpt_sha256": "f65b0c2d4c7d8e1859d36ffeee2354acf6bf3b3a11cd626196264d73c6c6f0d0",
           "claim": "append 最後喚醒等待者。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 349,
-          "end_line": 373,
-          "excerpt_sha256": "f6638fe602e73c9a62e98c10c5c005ee4c62f6c039a9e3564a98aef8b1da148e",
-          "claim": "等待者比對快照；revision 改變立即重查，否則以 condvar 等候。"
+          "line": 6205,
+          "end_line": 6231,
+          "excerpt_sha256": "291dd75935749b99a07a92cfebe9cf66ad028ad91cda62226477471155253208",
+          "claim": "帶 completion_regex 等待者比對快照；revision 改變立即重查，否則等待 RX 事件。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 754,
-          "end_line": 766,
-          "excerpt_sha256": "6ae2d59f4e3845b03b9fc6a9646207cc395bc856f9ff895d94ba6bd111c3e79e",
-          "claim": "從 pre_offset 命中完成 regex 就直接 matched=true 並結束等待。"
+          "line": 1504,
+          "end_line": 1524,
+          "excerpt_sha256": "260b1afc1bb122e8ddf714f13e92174ea2a658e5d5a4cb48614f4ecda39261e6",
+          "claim": "completion_regex 與 passthrough 路徑從 pre_offset 首次命中 regex 即結束等待。"
         },
         {
           "path": "sw_core/uart_io.py",
@@ -1047,10 +1118,17 @@
           "end_line": 2648,
           "excerpt_sha256": "f1f1a2f3fb389d19ef2aded5b9329b5ffc9ecc3732fa5e3ec1e5560795b6e7ea",
           "claim": "Python 同樣搜尋偏移後的 regex，但每次未命中後固定 sleep 0.05 秒。"
+        },
+        {
+          "path": "crates/sw-core/src/op_runner.rs",
+          "line": 1325,
+          "end_line": 1361,
+          "excerpt_sha256": "ceaa2c826c98c93e03d0d672fb121bd688cfdcf1d340e0d925878066d176808d",
+          "claim": "快照判定命中時取其 stdout 與 partial，並記錄決策 META。"
         }
       ],
       "condition": "line／background 正在等待完成樣式。",
-      "note": "每筆 RX 都喚醒等待者重查，從 pre_offset 之後第一個符合完成樣式的位置判完成，不檢查那段 RX 是否屬於本命令。Rust 逐筆 RX 重查，Python 0.4.x 送出後每 50 ms 輪詢一次。RX 送 actor 與喚醒 runner 是不同通道，圖中不主張兩者先後。"
+      "note": "每次 RX 發布都喚醒等待者。line 命令看到 prompt 後須再靜置，持續有 log 時以飢餓上限採用；completion_regex 路徑首次命中即完成。RX 送 actor 與喚醒 runner 是不同通道，圖中不主張兩者先後。Python 0.4.x 行為基線（sw_core/）為送出後每 50 ms 輪詢、不等靜置。"
     },
     {
       "id": "capture-rx",
@@ -1062,23 +1140,23 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 546,
-          "end_line": 557,
-          "excerpt_sha256": "00af6379dae6dc13d8d1494cda1bbe8c7e46c14e264d6b6de7baf85e979b2632",
+          "line": 8958,
+          "end_line": 8964,
+          "excerpt_sha256": "6a2d001dbfb395912df87e676bc2b1db17fb19aed4a218676cf3383df4ccbd40",
           "claim": "reader 實際發送帶 epoch、RX／WAL 序號及 bytes 的 UartRxChunk。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5848,
-          "end_line": 5856,
-          "excerpt_sha256": "bed99876bd80e6af221cfad7d55bc6b4fc947c97dc3a3fae5f1faca7457b76c7",
-          "claim": "actor 接收 RX 的路徑呼叫 capture_rx。"
+          "line": 8360,
+          "end_line": 8366,
+          "excerpt_sha256": "af406b7d5c2944c4a8ee2235167413a83b2e5eb8c99cfcd695dfa4159eb34fb3",
+          "claim": "actor 處理 RX 後呼叫 capture_rx，並結算已到期的 background capture。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7607,
-          "end_line": 7618,
-          "excerpt_sha256": "92b7373aae9ffdf5de543d4d3fc6cc85a4315c7405dd71cf2827d153fc585499",
+          "line": 10844,
+          "end_line": 10856,
+          "excerpt_sha256": "55037341e3a9196f5daafbbdbf2147bbab5bf11f558ede63a624033c79d70f31",
           "claim": "所有 active background capture 累積該段 RX，更新最後活動時間與 WAL 序號。"
         }
       ],
@@ -1095,48 +1173,55 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 160,
-          "end_line": 176,
+          "line": 251,
+          "end_line": 267,
           "excerpt_sha256": "4b943b196efc6404ef40cd6c918c4ba18f1d77e580edd2ff46f80a8e2942b961",
           "claim": "stdout 清理先裁 prompt，再去除一般命令回顯。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 177,
-          "end_line": 192,
-          "excerpt_sha256": "41fc6b3145a5f1d8429eb3fdc4df8d88986c4c503b43fd528dd44e5a4faba245",
+          "line": 268,
+          "end_line": 281,
+          "excerpt_sha256": "40b9d4562f1c8b3e13ed6ca75ec2660a6a24848cf5b2394af398ab7a28edf17f",
           "claim": "只有原始串流有折行證據時才移除折行回顯，最後拼成 stdout。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 793,
-          "end_line": 821,
-          "excerpt_sha256": "5b7cacf57ef653c566a72fff53b2e2130ab8b8be02ff371ecd29459db8ed8e6c",
+          "line": 1768,
+          "end_line": 1800,
+          "excerpt_sha256": "95033deb30912775d170cb4d7c9c6eefbbb26d41eebc39201ba6e885b42ad912",
           "claim": "成功匹配後擷取 stdout，background 回 background_capture_id；passthrough 無有效 prompt 時可裁到完成標記。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 117,
-          "end_line": 132,
-          "excerpt_sha256": "fd8bfcf900606e0c41513a0018a2b7e8509353b062c5693a7fed685d5fe72bfa",
+          "line": 188,
+          "end_line": 212,
+          "excerpt_sha256": "dfc663869ae3c7614742f868039a9b56dfc45018a655c6b347ca32c3880cbf35",
           "claim": "runner 回送 OpFinished，帶上 RX watermark 以表達已觀察的 RX 序號。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 897,
-          "end_line": 913,
-          "excerpt_sha256": "4220e9666ecd937e39938287d9c026de1695877466634d2d17a8936f0804d2df",
-          "claim": "一般 agent 逾時嘗試 Ctrl-C／Ctrl-D；passthrough 逾時不送救援鍵。"
+          "line": 1920,
+          "end_line": 1952,
+          "excerpt_sha256": "559638ee423234edba26eac1c5204eb56421816fef9ed75fba2fd6b5ee1e7331",
+          "claim": "一般 agent 逾時依 profile 的 timeout_recovery_keys 送救援鍵，使用與命令分開的專用 op id。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 956,
-          "end_line": 964,
-          "excerpt_sha256": "1a3f467edfa714fa78814a383b11b4513cb9463fde7a6b2eb8cf1a63337d7e1f",
+          "line": 2016,
+          "end_line": 2035,
+          "excerpt_sha256": "ecf340717f265605b9e41724b7a9330e47e8bdce15adfab8f548afb48f0c891f",
           "claim": "救援重新等 prompt，成功回 Recovered 含 partial 輸出，否則 PromptTimeout。"
+        },
+        {
+          "path": "crates/sw-core/src/op_runner.rs",
+          "line": 1429,
+          "end_line": 1469,
+          "excerpt_sha256": "43ee743407e37a035b809a4ae7899530b6fd4e22c0646379f9e1c0f43b10b94b",
+          "claim": "逾時但期間有 human TX、或 prompt 候選仍在時，只回部分輸出，不送救援鍵。"
         }
       ],
-      "note": "line／background 成功時清理輸出；interactive 初始 TX 成功只回 Sent，不擷取 stdout 或等 prompt。逾時可走救援分支；reboot 則走 RebootExpected 等專用結果，皆由 actor 收尾。"
+      "note": "line／background 成功時清理輸出；interactive 初始 TX 成功只回 Sent，不擷取 stdout 或等 prompt。逾時依 profile 的 timeout_recovery_keys 送救援鍵；期間有 human 輸入或已看到 prompt 候選時不送，只回部分輸出。reboot 走 RebootExpected 等專用結果，皆由 actor 收尾。"
     },
     {
       "id": "complete-record",
@@ -1148,87 +1233,94 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8066,
-          "end_line": 8081,
+          "line": 11546,
+          "end_line": 11561,
           "excerpt_sha256": "fcf816fb1ddd68a298415e7047b9681fc88a2e0f49eafefb009379a98087566e",
           "claim": "一般 CommandResult 轉為 CmdOutcome；SendFailed 另行分類。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8082,
-          "end_line": 8096,
-          "excerpt_sha256": "5291022a47f60fa498269ee36a192e9d9f617dc2c4289563ff5b11805e0672a9",
+          "line": 11562,
+          "end_line": 11584,
+          "excerpt_sha256": "a95a644b557db35459850e5f6063d2cc40bc2b587ab533028162aad362cead68",
           "claim": "Recovered 終結 capture、清空排隊命令並回 partial=true 與 recovery_action。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8104,
-          "end_line": 8109,
-          "excerpt_sha256": "9264f16fbd2876575f074367f172ada0a3555104eeb623b329e642316ad995d6",
+          "line": 11591,
+          "end_line": 11607,
+          "excerpt_sha256": "27b1ce1dc913f5dfb63e9c6c87721aa04c1df250f449c725d22344d03a360034",
           "claim": "agent PromptTimeout 終結 capture；非 passthrough 退回 ATTACHED。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8140,
-          "end_line": 8148,
-          "excerpt_sha256": "8e730f49cd14c263d23ff748793f8433cba8c4e0dab3dac87295893242c9aa73",
+          "line": 11674,
+          "end_line": 11677,
+          "excerpt_sha256": "eadb673f7bfbd7a0c7ae0d5d88ebed6fe694800061dbf42a8f9a3436ff108f08",
           "claim": "actor 以 registry.complete 結算命令。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7888,
-          "end_line": 7906,
-          "excerpt_sha256": "dd245c177a5353983789b2dfe6fd6010e543617e3c4c8005604f0997df2efa3f",
-          "claim": "interactive 初始 TX 成功用預存 interactive 結果結算；失敗關閉本次 lease 並映射錯誤。"
+          "line": 11217,
+          "end_line": 11241,
+          "excerpt_sha256": "92cc094e51e0c6995db8a630ed866c124f97ddbf6a7fb92152bdf561d0fce95b",
+          "claim": "interactive 初始 TX 成功用預存 interactive 結果結算；失敗關閉本次 lease 並映射錯誤，op 執行緒 panic 另記 EXCEPTION。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 368,
-          "end_line": 385,
-          "excerpt_sha256": "ccc013dace1fd08e46491c8cd48fdc8427088d1f2802fdca05faf0d724027087",
+          "line": 613,
+          "end_line": 632,
+          "excerpt_sha256": "2edcb5e716fae000bbd101aebd9b79013da17518dc6fbdd6586b3a02238e1386",
           "claim": "complete 不覆寫 canceled 紀錄，其他紀錄複製 stdout 與模式等結果欄位。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 387,
-          "end_line": 402,
-          "excerpt_sha256": "4294af8769c45509fab16b13613d552b00aadce1f2cd8f58c81f6aafc90ffb53",
+          "line": 634,
+          "end_line": 649,
+          "excerpt_sha256": "00c6ff0a924c6b9b05b363f3d4d1db347918dbff7ba77e50b39f4ef524df700d",
           "claim": "complete 依失敗、互動或一般成功結果，分別記 error／interactive／done。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 418,
-          "end_line": 418,
-          "excerpt_sha256": "cd63b90038246608b12186e721c4106fac02b25a3dd6f1b707901e1ef7eb555f",
+          "line": 665,
+          "end_line": 665,
+          "excerpt_sha256": "44473b75ea8b6f63b9ba17f8ca6817f8699afffd14418d5d743e6d4cc49c2c50",
           "claim": "未取消紀錄結算時寫入 done_at。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7869,
-          "end_line": 7878,
-          "excerpt_sha256": "df2c77ce3da06e5c7b877e21462e56de108c1105e0df79990ee6e3a3a5b407b0",
+          "line": 11195,
+          "end_line": 11207,
+          "excerpt_sha256": "61e343252c332d53625f3df065bc08c9328093d510ce8364a65b51f409dbd364",
           "claim": "actor 先取出目前前景 grant，再結算對應命令結果。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7940,
-          "end_line": 7945,
-          "excerpt_sha256": "fb17a3959874d34f500e65614f61f3a8f63640040314158140b6063561c0c9dc",
+          "line": 11285,
+          "end_line": 11291,
+          "excerpt_sha256": "fa2a4e35f0c9468bb9c879ce09d7bd6f5916a4ced1cc2589fb29b76ac1f3aa2a",
           "claim": "收尾執行 command_fg_finish、SettleTx，並呼叫 start_next。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 1041,
-          "end_line": 1050,
+          "line": 2538,
+          "end_line": 2547,
           "excerpt_sha256": "18fdd42ab4780668d264fc4848a8bc498437f2f6ba757eef29d3a1e1c4e595fe",
           "claim": "command_fg_finish 取回前景 admission 狀態並呼叫 fg_finish。"
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 48,
-          "end_line": 55,
+          "line": 205,
+          "end_line": 212,
           "excerpt_sha256": "cfd58e9090a3eadce939f8d33db7931027647d93c3e426cddec880c070ef4461",
           "claim": "fg_finish 恢復被 suspend 的 human，開 admission 並觸發回放。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 11608,
+          "end_line": 11627,
+          "excerpt_sha256": "1539dc9129492d87619870fd396ed5b337a9fcbdd611a8d49013d831734d0d06",
+          "claim": "完成判定不確定時回 PROMPT_TIMEOUT、partial=true，session 維持原狀態。"
         }
       ],
       "note": "interactive 結果帶 interactive_session_id、stdout 為空，lease 仍可供後續操作。background 命令紀錄可已 done 而 capture 仍 active，兩者狀態要分開看。結算後 actor 釋放前景槽、恢復 human admission 與回放，再呼叫 start_next 取下一筆；回放 hold 或 session 狀態仍可能讓下一筆暫停。"
@@ -1243,8 +1335,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 161,
-          "end_line": 168,
+          "line": 166,
+          "end_line": 173,
           "excerpt_sha256": "a133e9a234d1fb95334bc7ccc677d7837bb3bb82bae86dd568b359821c8bf093",
           "claim": "cmd status 對應 command.get；cmd result-tail 帶 cmd_id、from_chunk、limit。"
         }
@@ -1261,10 +1353,10 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1222,
-          "end_line": 1234,
-          "excerpt_sha256": "a786d0ca1444c666d4b416558c87f09e76f51d5acf4b665950e1ae7f9f6f413e",
-          "claim": "Service 直接從 registry.get 取得紀錄，回 ok／command 並附 source_class。"
+          "line": 1244,
+          "end_line": 1261,
+          "excerpt_sha256": "5b8181d6e1343fce142344f1a40a37ce87005673db7166f1511f662f3819270b",
+          "claim": "Service 從 registry.get_checked 取得紀錄，回 ok／command 並附 source_class；落地的 stdout 讀不到時回例外。"
         }
       ],
       "condition": "查詢 command.get。"
@@ -1279,56 +1371,63 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 822,
-          "end_line": 843,
-          "excerpt_sha256": "52de085ac4da1011396f8b1c569677556edd6d24cc8b994589e8f77cde38e84a",
-          "claim": "Service 先問命令擁有 session，再問其他 session 的 capture。"
+          "line": 831,
+          "end_line": 858,
+          "excerpt_sha256": "4e1e226f211d65427816526cad06a6f3f1b4fd3e36afbdcb5f7e85db3928f0dc",
+          "claim": "Service 先問命令擁有 session，再問其他未標 stale 的 session；落地內容讀不到時回例外。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 846,
-          "end_line": 850,
+          "line": 861,
+          "end_line": 865,
           "excerpt_sha256": "db9532085177973a2ea3fcd5fdbdb9a3a941cdad1d4c428b3f417a7283074625",
           "claim": "都查無時從 registry fallback。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7630,
-          "end_line": 7635,
-          "excerpt_sha256": "b7b18986a7a617832f3ea9bd1aafd8f7f05fd0bcfb4cb804fd3d20b1a33d3952",
-          "claim": "actor 有 capture 就呼叫 result，否則從 registry fallback。"
+          "line": 10861,
+          "end_line": 10870,
+          "excerpt_sha256": "12add88a78b7aceddfd6c00e92668d93951385820f5465e23de712a82e4f6506",
+          "claim": "actor 有 capture 就讀取分段，否則從 registry fallback。"
         },
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 181,
-          "end_line": 205,
-          "excerpt_sha256": "9aaccf36e8a016cbc416580570a2ad6281d01a44e3530d02fb434d5572caf36b",
-          "claim": "查詢時可依 quiet_window_s 轉 done，並將 from_chunk 換算成保留視窗內的游標。"
+          "line": 345,
+          "end_line": 357,
+          "excerpt_sha256": "4022710e1328203685b241420061a43570c44aebbb84a637098243d0d6cca167",
+          "claim": "查詢為純讀：只把 from_chunk 換算成保留視窗內的游標，不改變 capture 狀態。"
         },
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 226,
-          "end_line": 233,
-          "excerpt_sha256": "f7c1d6daa7725865c9ad36a254f0abf9f5862fb613bed6a014d75d1e14db6bbc",
+          "line": 377,
+          "end_line": 383,
+          "excerpt_sha256": "3760e56e4ab393083bee74557a491e19cc866b91f0ecba1c8199a38e7dc5216e",
           "claim": "capture 回 from_seq、last_seq、next_chunk、dropped_chunks、lost 與 chunks。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7370,
-          "end_line": 7377,
-          "excerpt_sha256": "8844ee5c4ccc7fddf24b40bcab31d766e71579a7999c5601f75549cefd6106d0",
+          "line": 10504,
+          "end_line": 10511,
+          "excerpt_sha256": "aac411a6bf619f8bfa05b1bc72876e8685e69117b5e78baaaf2ff7b90909ed9e",
           "claim": "同 session 開始非 background 命令時將既有 background capture 標 done。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7638,
-          "end_line": 7645,
-          "excerpt_sha256": "bc028fe48cb11dea13153d7fa4325f78675b40f0c6bfe265232ee46035c43d29",
+          "line": 10872,
+          "end_line": 10879,
+          "excerpt_sha256": "e1645be88b793c975e63a77002ec02cfde360fa2178d5a0b2b9f0d878da220f4",
           "claim": "detach 終結背景 capture 並清空相關命令 id。"
+        },
+        {
+          "path": "crates/sw-core/src/capture.rs",
+          "line": 242,
+          "end_line": 250,
+          "excerpt_sha256": "c8c311dcf5e24b6c107c44674e8f7e08a6b734201dd514b5aec787035d61c2d3",
+          "claim": "capture 在命令已終態且靜默達 quiet_window_s 後才收尾。"
         }
       ],
       "condition": "查詢 command.result_tail。",
-      "note": "capture 在靜默達 quiet_window_s、非 background 命令開始、detach 或命令錯誤等路徑終結。它是 session RX 分段累積，command.get.stdout 則是本次完成等待時整理出的輸出。"
+      "note": "capture 在命令結束且靜默達 quiet_window_s、非 background 命令開始、detach 或命令錯誤等路徑終結；查詢本身不改變狀態。它是 session RX 分段累積，command.get.stdout 則是本次完成等待時整理出的輸出。"
     },
     {
       "id": "query-reply",
@@ -1340,23 +1439,23 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1224,
-          "end_line": 1234,
-          "excerpt_sha256": "bdf7da7128001d6290e7e5bd639e45b9af07c5c2b0382e01b31ec1c3f14c2378",
+          "line": 1251,
+          "end_line": 1262,
+          "excerpt_sha256": "f8f7fd5c3ba5a6a66e1b6357bb700643b7d83c25a7e52efc72d0e25d1f0bbc3f",
           "claim": "command.get 以 ok／command 回紀錄或 CMD_NOT_FOUND。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1236,
-          "end_line": 1243,
+          "line": 1263,
+          "end_line": 1270,
           "excerpt_sha256": "77fe8b89458abf8752f981a3bb680e5d24641575bfc48f2397e9a33a0294ad50",
           "claim": "command.result_tail 回傳 result_tail 查詢結果。"
         },
         {
           "path": "crates/sw-core/src/capture.rs",
-          "line": 226,
-          "end_line": 233,
-          "excerpt_sha256": "f7c1d6daa7725865c9ad36a254f0abf9f5862fb613bed6a014d75d1e14db6bbc",
+          "line": 377,
+          "end_line": 383,
+          "excerpt_sha256": "3760e56e4ab393083bee74557a491e19cc866b91f0ecba1c8199a38e7dc5216e",
           "claim": "capture 回應帶 next_chunk、dropped_chunks、lost 及 chunks，供增量讀取。"
         }
       ],
@@ -1372,8 +1471,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 170,
-          "end_line": 170,
+          "line": 175,
+          "end_line": 175,
           "excerpt_sha256": "f7d14b6c1404b50f977e45d19a327994ed76c312251697d057026503cd99c97b",
           "claim": "cmd cancel 對應 command.cancel，帶 cmd_id。"
         }
@@ -1390,17 +1489,17 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1245,
-          "end_line": 1248,
+          "line": 1272,
+          "end_line": 1275,
           "excerpt_sha256": "b2523fdfa624760555ab013cca1d15ba9142e17af614e4636b387041336ffb27",
           "claim": "Service 先呼叫 registry.cancel，再依成功結果決定是否通知 actor。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 428,
-          "end_line": 455,
-          "excerpt_sha256": "13ea606855d2fe74afc30be7d105269d0786990dc5f2ae8118e0dba2289ea2fd",
-          "claim": "cancel 只改紀錄，不中止 worker；查無回 CMD_NOT_FOUND，done／error 回 CMD_NOT_CANCELABLE。"
+          "line": 682,
+          "end_line": 712,
+          "excerpt_sha256": "1d068b84327192f8fa663bc1270d3ad0e76646480bb67591760b5336d4f43986",
+          "claim": "cancel 只改紀錄，不中止 worker；查無回 CMD_NOT_FOUND，done／error／pending_human 回 CMD_NOT_CANCELABLE。"
         }
       ],
       "note": "成功取消寫 canceled 與 done_at；這不表示已送往 DUT 的命令被撤回。"
@@ -1415,15 +1514,15 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1248,
-          "end_line": 1260,
+          "line": 1275,
+          "end_line": 1287,
           "excerpt_sha256": "34c07ceae85547b51c5e9b645761b6278524ca160ecc9922c132738b738c141e",
           "claim": "取消登錄成功後，Service 找命令擁有者並 best-effort 路由 CancelQueued；路由結果不影響取消回應。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3206,
-          "end_line": 3217,
+          "line": 4710,
+          "end_line": 4721,
           "excerpt_sha256": "1109bd88a101c42904eba782daf4ba93ef66fa79d597bfc9ce1eb027f50578a5",
           "claim": "actor 移除佇列項目；若命令正是前景 op，則撤銷其 TX。"
         }
@@ -1441,51 +1540,58 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3208,
-          "end_line": 3215,
+          "line": 4712,
+          "end_line": 4719,
           "excerpt_sha256": "1132737bd385a3a8bc0e296d2d0f1a48606e5833c10b2391a6d40dfb5073cf17",
           "claim": "只有 cmd_id 對上目前前景 grant 時，actor 呼叫 fence.revoke_ops。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 455,
-          "end_line": 462,
+          "line": 815,
+          "end_line": 822,
           "excerpt_sha256": "a9c68595dec49ce0ea9b53097c2ce75dd9c909ae96d4787986f6251cdaae8d87",
           "claim": "revoke_ops 將 op 加入 cancelled 集合，後續提交重驗會拒絕。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 483,
-          "end_line": 488,
+          "line": 857,
+          "end_line": 862,
           "excerpt_sha256": "5ae9456f28a12911e8ca8bca91612f64f19b7e3a2c7391da5ef1367299c82c95",
           "claim": "Fence 在 epoch 與取消集合檢查中回 Cancelled。"
         },
         {
           "path": "crates/sw-core/src/arbiter.rs",
-          "line": 368,
-          "end_line": 372,
-          "excerpt_sha256": "04752e32ebed32d3e228d8ffe3b9141429a0567bbb7e6859aae2759977eb148a",
+          "line": 613,
+          "end_line": 617,
+          "excerpt_sha256": "8d99cbcb51e8360fb50b00a2a81d85ce19887073e36fb543cf8e21c8bf6524b9",
           "claim": "worker 之後 complete 不覆寫 canceled 紀錄。"
+        },
+        {
+          "path": "crates/sw-core/src/op_runner.rs",
+          "line": 1918,
+          "end_line": 1923,
+          "excerpt_sha256": "22cf79869e4eb1ac97ea2e4038ccc15fffe84e1443d2797382337c1830b475bf",
+          "claim": "救援鍵使用專用 op id，不受 command.cancel 撤銷影響。"
         }
       ],
       "condition": "被取消命令仍是目前前景 op。",
-      "note": "已提交的 bytes 不會撤回；取消不直接終止執行中的 runner 或 DUT 命令。runner 仍可能等到匹配或期限才收尾，之後的救援鍵或尾段 TX 受撤銷限制。"
+      "note": "已提交的 bytes 不會撤回；取消不直接終止執行中的 runner 或 DUT 命令。runner 仍可能等到匹配或期限才收尾；尾段 TX 受撤銷限制，期限到的救援鍵使用專用授權，照常送出。"
     }
   ],
   "unknowns": [
     {
       "id": "runtime-interleavings",
-      "question": "本次未執行 daemon、測試或實機長跑，無法量測各平台下 #294 交錯的實際發生率與 stdout 內容。",
-      "impact": "條件式風險有原始碼與 issue 分析支持，但本檔不提供新的執行期重現證據。"
+      "question": "本次未執行 daemon、測試或實機長跑，無法量測人機仲裁閘門與靜置條件在各平台下的實際時序。",
+      "impact": "等待、結案與到期的條件有原始碼支持，但本檔不提供新的執行期證據。"
     },
     {
-      "id": "prefix-prompt-window",
-      "question": "prefix 型、未帶行尾錨點的 prompt_regex 在不同 DUT 的 #294 觸發視窗有多大？",
-      "impact": "issue #294 將此列為待實測；本頁只陳述可誤判的條件，不宣稱已確認其頻率或窗口長度。"
+      "id": "prompt-like-output",
+      "question": "命令或 human 輸出中途出現像 prompt 的行並停頓時，提早完成或提早開閘在不同 DUT 上的實際機率有多大？",
+      "impact": "docs/command-completion.md 將此列為已知限制；需要可靠的完成條件時應使用 --completion-regex。"
     },
     {
       "id": "python-baseline-not-compared",
-      "question": "除了 #294 的完成判定檢查點（Rust 逐筆 RX、Python 每 50 ms 輪詢）之外，本頁沒有逐步比對 Python 0.4.x 的行為。",
+      "question": "除了人機仲裁閘門與完成判定的重查時機，本頁沒有逐步比對 Python 0.4.x 行為基線（repo 內凍結的 sw_core/）。",
       "impact": "其他步驟只描述 Rust 實作；未標註差異不代表與 Python 0.4.x 相同。"
     }
   ],

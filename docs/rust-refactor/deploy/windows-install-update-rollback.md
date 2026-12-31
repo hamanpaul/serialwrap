@@ -15,7 +15,7 @@
   │   ├── serialwrapd.exe
   │   └── current-release.json      # 當前生效版本指標（記有 bundle_version 與目錄）
   ├── versions\
-  │   ├── 0.4.0\                    # 具體版本二進位檔、Python runtime 與清單
+  │   ├── 1.0.0\                    # 具體版本二進位檔、資產與清單（自 1.0.0 起不含 Python）
   │   │   ├── bin\
   │   │   │   ├── serialwrap.exe
   │   │   │   └── serialwrapd.exe
@@ -23,10 +23,10 @@
   │   │   │   ├── LICENSE-GPLv2.txt
   │   │   │   ├── SOURCE.md
   │   │   │   └── PROVENANCE.json
-  │   │   ├── py\                   # 內嵌 Python venv 執行期環境
+  │   │   ├── assets\               # 隨版本發布的 profiles、skill 等資產
   │   │   ├── release-manifest.json # 版本配對清單
   │   │   └── SHA256SUMS            # 元件雜湊校驗檔
-  │   └── 0.3.9\
+  │   └── 0.5.4\                    # 前一版本（0.5.x 另有 py\，內含 Python runtime）
   ├── backups\                      # 更新切換前完整備份（含二進位、設定與監管快照）
   ├── supervisor\                   # 排程工作 XML 模板與設定檔
   ├── install-journal.json          # 更新／回滾事務日誌（供中斷復原）
@@ -55,6 +55,37 @@ serialwrap setup --with-com0com
 ### 監管模式說明
 - **`windows-task`（預設，推薦）**：以使用者排程工作（`schtasks`）常駐執行 `serialwrapd.exe`，設定 `ExecutionTimeLimit=PT0S`（永不逾時），使用者登入時自動啟動，崩潰時自動重啟（`RestartOnFailure`）。
 - **`windows-service`（選用）**：註冊為 Windows 服務（`sc.exe`）。依架構決策 OD-12，多人共用機器（含 `windows-service` bench）在完成多使用者認證／授權（RPC token＋ACL，且 Telnet console 一併納管）前不得部署；`serialwrap setup --windows-service` 僅輸出 `pending_sudo` 指令由管理員手動執行，不自動代為提權安裝。
+
+### 移除舊的 pip／pipx 套件與獨立 exe
+
+1.0.0 起不再發布 Python wheel 與獨立的 `serialwrap.exe`、`serialwrapd.exe`。曾經這樣安裝過的主機，`setup` 會停止執行中的舊 daemon，並把新版的 `bin` 放到使用者 PATH 最前面，但**不會刪除**舊的 exe、pip／pipx 套件或舊的 PATH 項目。確認新版正常後，請手動移除：
+
+1. 確認目前執行的是新版。`doctor` 的 `other_serialwrap_installs` 會列出 PATH 上版本不同的其他安裝：
+
+   ```powershell
+   serialwrap --version
+   serialwrap daemon status
+   serialwrap doctor
+   ```
+
+2. 找出所有副本。位於 `%LOCALAPPDATA%\Programs\serialwrap\bin\` 的是新版，**不要刪除**：
+
+   ```powershell
+   Get-Command serialwrap, serialwrapd -All -ErrorAction SilentlyContinue | Select-Object Source
+   ```
+
+3. 移除 pip 或 pipx 套件（只執行當初使用的那一種）：
+
+   ```powershell
+   pipx uninstall serialwrap
+   py -m pip uninstall serialwrap
+   ```
+
+4. 刪除步驟 2 列出、安裝根以外的舊 `serialwrap.exe`、`serialwrapd.exe`。沒放在 PATH 的下載檔不會被列出，請到當初存放的資料夾刪除。刪除失敗通常表示檔案仍在執行，請先結束該行程。
+5. 若舊 exe 有專用的資料夾，到「編輯您的帳戶的環境變數」把它從使用者 PATH 移除，再開新的終端機重做步驟 1。
+6. 自己建立過啟動舊 exe 的排程工作或捷徑時，也請一併移除；setup 不會處理使用者自建的項目。
+
+設定、profiles、狀態與 WAL 由新版沿用，不要刪除。
 
 ### com0com 選用元件：用途與設定（實驗性）
 
@@ -115,7 +146,8 @@ serialwrap setup --rollback
 ```
 
 ### 回滾行為原則
-- **完整組合切換**：`setup --rollback` 同步切換 Rust CLI、Daemon 執行程式、設定資產與監管排程定義，絕不產生 CLI 與 Daemon 版本不匹配之半切狀態。
+- **CLI 與 Daemon 成對切換**：`setup --rollback` 會切換 Rust CLI、Daemon 執行程式與監管排程定義，不會留下 CLI 與 Daemon 版本不符的狀態。
+- **不會退回的內容**：minicom 包裝腳本（Linux）、agent skill 說明與預設 profile 會留在新版的內容，不跟著退回。需要舊內容時，請重新安裝該舊版。
 - **交接保護**：同樣必須通過安全檢查（無進行中 flash 與傳輸），舊版確認關閉後始切回 Previous 版本。
 
 ---

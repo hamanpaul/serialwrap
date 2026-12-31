@@ -1,11 +1,11 @@
 {
-  "approved_at": null,
-  "approved_by": null,
-  "decision_ref": null,
-  "effective_bundle_version": null,
+  "approved_at": "2026-12-31",
+  "approved_by": "擁有者",
+  "decision_ref": "2026-12-31 擁有者直接核准：Python daemon 退役，1.0.0 起生效",
+  "effective_bundle_version": "1.0.0",
   "evidence_index": "docs/rust-refactor/evidence/index.json",
   "evidence_index_sha256": null,
-  "retired": false,
+  "retired": true,
   "schema_version": 2,
   "stage3_target_artifact_ids": {
     "linux": null,

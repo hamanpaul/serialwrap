@@ -8,7 +8,7 @@
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
-      "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347",
+      "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635",
       "provider": "github"
     }
   },
@@ -21,8 +21,8 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/commands/mod.rs",
-          "line": 32,
-          "end_line": 37
+          "line": 35,
+          "end_line": 40
         }
       ]
     },
@@ -80,18 +80,18 @@
       "sources": [
         {
           "path": "crates/sw-proto/src/config_types.rs",
-          "line": 760,
-          "end_line": 772
+          "line": 843,
+          "end_line": 855
         },
         {
           "path": "crates/sw-proto/src/config_types.rs",
-          "line": 39,
-          "end_line": 64
+          "line": 77,
+          "end_line": 104
         },
         {
           "path": "crates/sw-proto/src/config_types.rs",
-          "line": 49,
-          "end_line": 53
+          "line": 86,
+          "end_line": 90
         }
       ]
     },
@@ -103,18 +103,18 @@
       "sources": [
         {
           "path": "crates/sw-proto/src/config_types.rs",
-          "line": 746,
-          "end_line": 747
+          "line": 829,
+          "end_line": 830
         },
         {
           "path": "crates/sw-proto/src/config_types.rs",
-          "line": 84,
-          "end_line": 90
+          "line": 124,
+          "end_line": 130
         },
         {
           "path": "crates/sw-proto/src/config_types.rs",
-          "line": 92,
-          "end_line": 96
+          "line": 132,
+          "end_line": 136
         }
       ]
     },
@@ -126,31 +126,31 @@
       "sources": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1191,
-          "end_line": 1200
+          "line": 1602,
+          "end_line": 1625
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1280,
-          "end_line": 1299
+          "line": 1772,
+          "end_line": 1775
         }
       ]
     },
     {
       "id": "sessions",
       "type": "backend",
-      "label": "Session 管理",
-      "sublabel": "SessionManager",
+      "label": "SessionManager",
+      "sublabel": "profile catalog",
       "sources": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 1970,
-          "end_line": 1975
+          "line": 2745,
+          "end_line": 2750
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 4349,
-          "end_line": 4357
+          "line": 6588,
+          "end_line": 6596
         }
       ]
     },
@@ -162,8 +162,8 @@
       "sources": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5505,
-          "end_line": 5511
+          "line": 7873,
+          "end_line": 7879
         },
         {
           "path": "crates/sw-core/src/session_auth.rs",
@@ -185,18 +185,23 @@
       "label": "資產落地"
     },
     {
-      "from": 278,
-      "to": 553,
+      "from": 290,
+      "to": 554,
       "label": "daemon 載入與使用"
     },
     {
-      "from": 561,
-      "to": 757,
+      "from": 574,
+      "to": 714,
+      "label": "不斷線重讀"
+    },
+    {
+      "from": 734,
+      "to": 930,
       "label": "測試與檢查"
     },
     {
-      "from": 765,
-      "to": 875,
+      "from": 950,
+      "to": 1060,
       "label": "skill"
     }
   ],
@@ -220,27 +225,27 @@
       "from": "cli",
       "to": "profdir",
       "y": 258,
-      "label": "寫入 default.yaml（既有檔不覆寫）"
+      "label": "寫入 default.yaml（既有檔保留）"
     },
     {
       "id": "load-call",
       "from": "daemon",
       "to": "loader",
-      "y": 316,
+      "y": 328,
       "label": "load_profiles(profile_dir)"
     },
     {
       "id": "load-read",
       "from": "loader",
       "to": "profdir",
-      "y": 346,
+      "y": 358,
       "label": "依檔名排序讀 *.yaml／*.yml"
     },
     {
       "id": "load-result",
       "from": "loader",
       "to": "daemon",
-      "y": 376,
+      "y": 388,
       "label": "templates＋targets＋max_sessions",
       "note": "Linux｜Windows： 不另加 template ｜ 注入 passthrough"
     },
@@ -248,57 +253,85 @@
       "id": "hand-over",
       "from": "daemon",
       "to": "sessions",
-      "y": 455,
+      "y": 456,
       "label": "ManagerDeps：交付 load"
     },
     {
       "id": "pick-template",
       "from": "sessions",
       "to": "actor",
-      "y": 485,
+      "y": 486,
       "label": "建立 session：選定 template"
     },
     {
       "id": "resolve-auth",
       "from": "actor",
       "to": "profdir",
-      "y": 515,
+      "y": 516,
       "label": "登入時讀 env 檔解析帳密",
       "note": "條件：template 宣告了帳密來源"
+    },
+    {
+      "id": "rl-cmd",
+      "from": "operator",
+      "to": "cli",
+      "y": 612,
+      "label": "daemon reload"
+    },
+    {
+      "id": "rl-rpc",
+      "from": "cli",
+      "to": "sessions",
+      "y": 642,
+      "label": "RPC daemon.reload"
+    },
+    {
+      "id": "rl-read",
+      "from": "sessions",
+      "to": "loader",
+      "y": 672,
+      "label": "重讀同一目錄並驗證"
+    },
+    {
+      "id": "rl-reply",
+      "from": "sessions",
+      "to": "cli",
+      "y": 702,
+      "label": "換上新 catalog，或回報衝突"
     },
     {
       "id": "test-cmd",
       "from": "operator",
       "to": "cli",
-      "y": 599,
+      "y": 772,
       "label": "profile test --profile … --sample …"
     },
     {
       "id": "test-load",
       "from": "cli",
       "to": "loader",
-      "y": 629,
+      "y": 802,
       "label": "load_profiles(--profile-dir)"
     },
     {
       "id": "test-read",
       "from": "loader",
       "to": "profdir",
-      "y": 659,
+      "y": 832,
       "label": "讀 YAML（與 daemon 同一套規則）"
     },
     {
       "id": "test-result",
       "from": "cli",
       "to": "operator",
-      "y": 689,
+      "y": 862,
       "label": "checks：五組 regex 的命中行或錯誤"
     },
     {
       "id": "doctor-profile",
       "from": "cli",
       "to": "profdir",
-      "y": 719,
+      "y": 892,
       "label": "doctor：比對 bootloader_prompts",
       "note": "條件：操作者執行 doctor"
     },
@@ -306,21 +339,21 @@
       "id": "skill-cmd",
       "from": "operator",
       "to": "cli",
-      "y": 803,
+      "y": 988,
       "label": "skill"
     },
     {
       "id": "skill-read",
       "from": "cli",
       "to": "assets",
-      "y": 833,
-      "label": "取 SKILL.md｜SKILL_WINDOWS.md"
+      "y": 1018,
+      "label": "依平台取內嵌的 skill 文件"
     },
     {
       "id": "skill-out",
       "from": "cli",
       "to": "operator",
-      "y": 863,
+      "y": 1048,
       "label": "輸出說明文字"
     }
   ]
