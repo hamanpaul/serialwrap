@@ -115,7 +115,7 @@ Start with `serialwrap session self-test --selector COM0`, then `serialwrap sess
 | CPU, receiving at 115200 baud | 4.4 s/MB | 1.3 s/MB | 3.3× less |
 | Daemon memory (RSS), 8 boards | 28.7 MiB | 9.6 MiB | 3.0× less |
 
-Single commands did not get faster (51 ms before, 57 ms now): 1.0.0 waits for about 56 ms of silence to be sure the output has ended. Medians of three rounds on one WSL2 machine with simulated boards, measured with 0.5.4, whose product code is the same as 1.0.0. [How it is measured](docs/bench-v053.md) (Traditional Chinese).
+Single commands did not get faster (51 ms before, 57 ms now): 1.0.0 waits for about 56 ms of silence to be sure the output has ended. Medians of three rounds on one WSL2 machine with simulated boards, measured with 0.5.4, whose daemon and command code is the same as 1.0.0. [How it is measured](docs/bench-v053.md) (Traditional Chinese).
 
 ## Documentation
 
@@ -244,7 +244,7 @@ session 要到 `READY`，agent 才能下命令。在 `ATTACHED` 時，人仍可�
 | 以 115200 baud 接收的 CPU | 4.4 s／MB | 1.3 s／MB | 省 3.3 倍 |
 | daemon 記憶體（RSS，8 塊板） | 28.7 MiB | 9.6 MiB | 省 3.0 倍 |
 
-單一命令沒有變快（原本 51 ms，現在 57 ms）：1.0.0 會靜置約 56 ms，確認輸出真的結束。數字是同一台 WSL2 機器接模擬板跑三輪的中位數，以 0.5.4 量測，它的產品程式碼與 1.0.0 相同。[量測方式](docs/bench-v053.md)。
+單一命令沒有變快（原本 51 ms，現在 57 ms）：1.0.0 會靜置約 56 ms，確認輸出真的結束。數字是同一台 WSL2 機器接模擬板跑三輪的中位數，以 0.5.4 量測；1.0.0 的 daemon 與命令處理程式碼和它相同。[量測方式](docs/bench-v053.md)。
 
 ## 文件
 

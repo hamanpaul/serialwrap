@@ -8,7 +8,7 @@
 
 ### 重點
 
-1.0.0 完成改用 Rust：daemon 與 CLI 全部是 Rust，安裝包不再包含 Python。產品程式碼與 0.5.4 相同，改變的是安裝包內容與安裝方式。
+1.0.0 完成改用 Rust：daemon 與 CLI 全部是 Rust，安裝包不再包含 Python。產品程式碼除了一行 Windows `doctor` 修正外與 0.5.4 相同，主要改變的是安裝包內容與安裝方式。
 
 **改變**
 
@@ -39,13 +39,13 @@
 
 - Windows 沒有做 Python 版與 Rust 版的逐案實機對照。
 - 沒有做 72 小時監管測試。
-- Linux 的實板對照在兩塊板子上各跑一輪，用的是同一份產品程式碼的自建安裝包，不是這次發布的檔案。
+- Linux 的實板對照在兩塊板子上各跑一輪，用的是 0.5.4 產品程式碼的自建安裝包，不是這次發布的檔案。
 
 ---
 
 ### Highlights
 
-1.0.0 completes the move to Rust: the daemon and the CLI are both Rust, and the packages no longer contain Python. The product code is the same as 0.5.4; what changes is the package contents and how you install.
+1.0.0 completes the move to Rust: the daemon and the CLI are both Rust, and the packages no longer contain Python. Apart from a one-line fix to `doctor` on Windows, the product code is the same as 0.5.4; what changes is mainly the package contents and how you install.
 
 **Changes**
 
@@ -76,7 +76,7 @@
 
 - No case-by-case comparison of the Python and Rust versions on real Windows hardware.
 - No 72-hour supervision test.
-- The Linux comparison ran once on each of two physical boards, using our own build of the same product code, not the released files.
+- The Linux comparison ran once on each of two physical boards, using our own build of the 0.5.4 product code, not the released files.
 
 <!-- release-page-end -->
 
@@ -98,6 +98,7 @@
   不再發布 Python wheel，也不再發布獨立的 `serialwrap.exe` 與 `serialwrapd.exe`。
 
 ### Fixed
+- Windows 上不含 Python 的安裝包執行 `serialwrap doctor` 時，不再檢查 Python 的序列埠套件 pyserial；原本每次都會誤報找不到 Python runtime 並判定失敗。Linux 不受影響。
 - 回歸案例 `f11-flood-probe-classified` 的洪水改為佔住前景 shell、忽略 Ctrl-C，並在 90 秒後自己結束。原本放在背景時 shell 仍會回應，輸出較慢的板子每次探測都擠得過去，只能記為 SKIP。洪水中沒有觀察到 `RX_FLOOD` 分類時不再記為 PASS。
   `f5-deferred-dropped-after-reboot` 在在途命令結束後再掃一次 WAL，沒有取得命令終態時不記為 PASS。
 - 回歸案例 `f5-deferred-dropped-after-reboot` 的在途命令改為撐過板子真正重開的時刻。有些板子的 `reboot` 會先印提示符、數秒後才重開，關機時的 SIGTERM 也會先結束一般命令，原本的命令因此提早結束，按鍵正常送給舊 shell 卻被誤判成重開後回放。判定標準不變。
