@@ -9,9 +9,9 @@
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
       "provider": "github",
-      "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+      "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"
     },
-    "subtitle": "人類透過 PTY 或 TCP Telnet 共用 UART；raw owner、行模式、前景暫存回放與互動租約各有邊界，並揭露 #294 的人類行在途弱點。"
+    "subtitle": "人類透過 PTY 或 TCP Telnet 共用 UART；raw owner、行模式、人機仲裁閘門、前景暫存回放與互動租約各有邊界。"
   },
   "participants": [
     {
@@ -22,13 +22,13 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 78,
-          "end_line": 92
+          "line": 83,
+          "end_line": 97
         },
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 965,
-          "end_line": 982
+          "line": 1838,
+          "end_line": 1855
         }
       ]
     },
@@ -39,18 +39,18 @@
       "sources": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1003,
-          "end_line": 1014
+          "line": 1019,
+          "end_line": 1030
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7721,
-          "end_line": 7747
+          "line": 11486,
+          "end_line": 11506
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7783,
-          "end_line": 7799
+          "line": 11587,
+          "end_line": 11603
         }
       ]
     },
@@ -62,18 +62,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 619,
-          "end_line": 652
+          "line": 1426,
+          "end_line": 1457
         },
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 837,
-          "end_line": 855
+          "line": 1701,
+          "end_line": 1720
         },
         {
           "path": "crates/sw-core/src/human_console/hub.rs",
-          "line": 875,
-          "end_line": 895
+          "line": 1740,
+          "end_line": 1765
         }
       ]
     },
@@ -85,18 +85,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 33,
-          "end_line": 55
+          "line": 190,
+          "end_line": 212
         },
         {
           "path": "crates/sw-core/src/session_core/console.rs",
-          "line": 388,
-          "end_line": 409
+          "line": 1311,
+          "end_line": 1333
         },
         {
           "path": "crates/sw-core/src/session_core/lease_p6.rs",
-          "line": 101,
-          "end_line": 120
+          "line": 110,
+          "end_line": 144
         }
       ]
     },
@@ -108,18 +108,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 117,
-          "end_line": 132
+          "line": 196,
+          "end_line": 211
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 383,
-          "end_line": 385
+          "line": 635,
+          "end_line": 637
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 405,
-          "end_line": 412
+          "line": 659,
+          "end_line": 692
         }
       ]
     },
@@ -131,18 +131,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 526,
-          "end_line": 535
+          "line": 8918,
+          "end_line": 8938
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1372,
-          "end_line": 1386
+          "line": 2359,
+          "end_line": 2388
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 600,
-          "end_line": 617
+          "line": 1009,
+          "end_line": 1026
         }
       ]
     },
@@ -153,13 +153,13 @@
       "sources": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1089
+          "line": 1912,
+          "end_line": 1934
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 482,
-          "end_line": 492
+          "line": 8468,
+          "end_line": 8474
         }
       ]
     },
@@ -170,13 +170,13 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 141,
-          "end_line": 159
+          "line": 146,
+          "end_line": 164
         },
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 93,
-          "end_line": 120
+          "line": 98,
+          "end_line": 125
         }
       ]
     }
@@ -184,32 +184,32 @@
   "segments": [
     {
       "from": 160,
-      "to": 408,
+      "to": 474,
       "label": "端點接入與 ownership"
     },
     {
-      "from": 422,
-      "to": 662,
+      "from": 488,
+      "to": 783,
       "label": "raw 輸入與共享輸出"
     },
     {
-      "from": 676,
-      "to": 1103,
+      "from": 797,
+      "to": 1290,
       "label": "條件：agent 插入與前景暫存"
     },
     {
-      "from": 1117,
-      "to": 1247,
+      "from": 1304,
+      "to": 1434,
       "label": "條件：有效暫存回放"
     },
     {
-      "from": 1261,
-      "to": 1468,
+      "from": 1448,
+      "to": 1655,
       "label": "條件：其他 console 行模式"
     },
     {
-      "from": 1482,
-      "to": 1928,
+      "from": 1669,
+      "to": 2126,
       "label": "條件：interactive lease"
     }
   ],
@@ -218,16 +218,16 @@
       "id": "console-attach",
       "from": "human",
       "to": "service",
-      "y": 176,
       "label": "請求 console 接入",
+      "y": 176,
       "variant": "default"
     },
     {
       "id": "attach-route",
       "from": "service",
       "to": "session",
-      "y": 206,
       "label": "預建端點並路由接入",
+      "y": 206,
       "variant": "default",
       "note": "Linux｜Windows： PTY｜TCP Telnet（預設）"
     },
@@ -235,8 +235,8 @@
       "id": "adopt-pty",
       "from": "session",
       "to": "hub",
-      "y": 250,
       "label": "收養已預建的 PTY",
+      "y": 272,
       "variant": "default",
       "note": "條件： PTY 後端；無既有 lease 才開 human lease"
     },
@@ -244,8 +244,8 @@
       "id": "attach-endpoint",
       "from": "service",
       "to": "human",
-      "y": 305,
       "label": "回傳端點與接入結果",
+      "y": 338,
       "variant": "default",
       "note": "PTY 回 slave 路徑； TCP 回 listener 端點"
     },
@@ -253,17 +253,17 @@
       "id": "stream-accepted",
       "from": "hub",
       "to": "session",
-      "y": 349,
-      "label": "接受連線並登記 owner",
+      "label": "串流連線並登記 owner",
+      "y": 404,
       "variant": "default",
-      "note": "條件： TCP client 連上；授予 raw ownership，不等於 lease"
+      "note": "條件： TCP 連上或 com0com 開啟；第一條取得 raw ownership"
     },
     {
       "id": "raw-input",
       "from": "hub",
       "to": "session",
-      "y": 438,
       "label": "轉送 owner 輸入",
+      "y": 504,
       "variant": "default",
       "note": "條件： raw owner； Telnet 協商先過濾"
     },
@@ -271,35 +271,35 @@
       "id": "human-raw-tx",
       "from": "session",
       "to": "bridge",
-      "y": 482,
       "label": "提交 HumanRaw 工作",
+      "y": 570,
       "variant": "default",
-      "note": "Enter 也只是 bytes；不佔前景槽、不等 prompt"
+      "note": "Enter 也只是 bytes；不佔前景槽"
     },
     {
       "id": "human-write",
       "from": "bridge",
       "to": "target",
-      "y": 526,
       "label": "寫入人類位元組",
+      "y": 625,
       "variant": "default",
-      "note": "與 agent 共用 writer，只保證提交順序"
+      "note": "UART 接受後即算在途，閘門關閉"
     },
     {
       "id": "rx-to-hub",
       "from": "bridge",
       "to": "hub",
-      "y": 570,
       "label": "分送 DUT 的 RX",
+      "y": 680,
       "variant": "default",
-      "note": "可反覆發生；#294 時 human 行的 prompt 尚未到"
+      "note": "可反覆發生"
     },
     {
       "id": "display-all",
       "from": "hub",
       "to": "human",
-      "y": 614,
       "label": "向多個 console 顯示",
+      "y": 724,
       "variant": "default",
       "note": "每個 console 獨立輸出 ring；慢讀者可能漏畫面"
     },
@@ -307,26 +307,35 @@
       "id": "agent-submit",
       "from": "agent",
       "to": "service",
-      "y": 692,
       "label": "插入 agent 命令",
+      "y": 813,
       "variant": "default",
-      "note": "條件（#294）： human 已按 Enter、 prompt 未回"
+      "note": "條件： human 行在途，prompt 未回"
     },
     {
       "id": "agent-route",
       "from": "service",
       "to": "session",
-      "y": 769,
-      "label": "路由並受理 agent 命令",
+      "label": "受理後在佇列等待",
+      "y": 868,
       "variant": "default",
-      "note": "沒有「human 行在等 prompt」的閘門"
+      "note": "最多等 10 秒（總計 60 秒），到期回 SESSION_BUSY"
+    },
+    {
+      "id": "human-line-settle",
+      "from": "bridge",
+      "to": "session",
+      "label": "human 行的 prompt 到達後開閘",
+      "y": 945,
+      "variant": "default",
+      "note": "prompt 後再靜置才結案"
     },
     {
       "id": "agent-start",
       "from": "session",
       "to": "runner",
-      "y": 813,
       "label": "暫停 raw 並開始命令",
+      "y": 1000,
       "variant": "default",
       "note": "admission 先關；有 human lease 才 suspend"
     },
@@ -334,53 +343,44 @@
       "id": "agent-tx",
       "from": "runner",
       "to": "bridge",
-      "y": 857,
       "label": "提交 agent TX",
+      "y": 1066,
       "variant": "default",
-      "note": "完成搜尋從 TX 前的 RX offset 開始"
+      "note": "完成判定從 TX 邊界開始"
     },
     {
       "id": "agent-write",
       "from": "bridge",
       "to": "target",
-      "y": 901,
       "label": "寫入 agent 命令",
+      "y": 1121,
       "variant": "default",
-      "note": "不代表下一個 prompt 屬於這條命令"
+      "note": "與 human 共用 writer"
     },
     {
       "id": "defer-during-agent",
       "from": "hub",
       "to": "session",
-      "y": 945,
       "label": "暫存前景期間的按鍵",
+      "y": 1176,
       "variant": "default",
       "note": "條件： agent 前景中的新按鍵，先暫存"
-    },
-    {
-      "id": "late-human-prompt",
-      "from": "bridge",
-      "to": "runner",
-      "y": 989,
-      "label": "人類 prompt 可能滿足等待",
-      "variant": "default",
-      "note": "條件（#294）： human 的 prompt 符合樣式即提早完成（ Python 0.4.x 每 50 ms 輪詢）"
     },
     {
       "id": "agent-finished",
       "from": "runner",
       "to": "session",
-      "y": 1044,
       "label": "回報結果並結束前景",
+      "y": 1242,
       "variant": "default",
-      "note": "#294 時回 done 但 stdout 可能為空；恢復 human 與回放"
+      "note": "恢復 human 並回放暫存"
     },
     {
       "id": "replay-submit",
       "from": "session",
       "to": "bridge",
-      "y": 1133,
       "label": "保留回放並提交暫存",
+      "y": 1320,
       "variant": "default",
       "note": "條件：有有效暫存；依 client 首次插入序回放"
     },
@@ -388,8 +388,8 @@
       "id": "replay-receipt",
       "from": "bridge",
       "to": "session",
-      "y": 1199,
       "label": "回傳 TX 回條並結算回放",
+      "y": 1386,
       "variant": "default",
       "note": "只有 NotSubmitted 會放回重送"
     },
@@ -397,8 +397,8 @@
       "id": "line-input",
       "from": "hub",
       "to": "session",
-      "y": 1277,
       "label": "以行編輯器累積輸入",
+      "y": 1464,
       "variant": "default",
       "note": "條件：非 raw owner； LineEditor 累積到 Enter"
     },
@@ -406,8 +406,8 @@
       "id": "line-echo",
       "from": "session",
       "to": "hub",
-      "y": 1354,
       "label": "送回本地編輯回顯",
+      "y": 1541,
       "variant": "default",
       "note": "只回給該 client，與 DUT RX fan-out 分開"
     },
@@ -415,8 +415,8 @@
       "id": "line-dispatch",
       "from": "session",
       "to": "runner",
-      "y": 1420,
       "label": "排隊後執行人類整行",
+      "y": 1607,
       "variant": "default",
       "note": "整行走共用命令佇列與前景槽"
     },
@@ -424,8 +424,8 @@
       "id": "lease-open-request",
       "from": "agent",
       "to": "service",
-      "y": 1498,
       "label": "請求互動租約",
+      "y": 1685,
       "variant": "default",
       "note": "條件： session.interactive_open"
     },
@@ -433,17 +433,17 @@
       "id": "lease-open-route",
       "from": "service",
       "to": "session",
-      "y": 1564,
       "label": "路由開啟並判斷搶占",
+      "y": 1751,
       "variant": "default",
-      "note": "活躍 human 或其他 owner 回 SESSION_INTERACTIVE_BUSY；閒置 human lease 可 soft preempt"
+      "note": "human 行在途或活躍時回忙碌；閒置或卡住才 soft preempt"
     },
     {
       "id": "lease-open-reply",
       "from": "session",
       "to": "service",
-      "y": 1674,
       "label": "回傳租約與搶占結果",
+      "y": 1828,
       "variant": "default",
       "note": "回 interactive_id； human ownership 不等於 lease"
     },
@@ -451,8 +451,8 @@
       "id": "lease-send-or-status",
       "from": "service",
       "to": "session",
-      "y": 1751,
       "label": "路由租約傳送或查詢",
+      "y": 1905,
       "variant": "default",
       "note": "status 讀共享 RX 尾端； send 在前景忙時拒絕"
     },
@@ -460,8 +460,8 @@
       "id": "lease-send-op",
       "from": "session",
       "to": "runner",
-      "y": 1795,
       "label": "執行租約位元組傳送",
+      "y": 1971,
       "variant": "default",
       "note": "send 有自己的前景 grant"
     },
@@ -469,8 +469,8 @@
       "id": "lease-owner-tx",
       "from": "runner",
       "to": "bridge",
-      "y": 1850,
       "label": "以 LeaseOwner 提交 TX",
+      "y": 2026,
       "variant": "default",
       "note": "只確認 TX，不等 DUT prompt"
     },
@@ -478,8 +478,8 @@
       "id": "lease-close",
       "from": "service",
       "to": "session",
-      "y": 1894,
       "label": "關閉並評估還原 human",
+      "y": 2081,
       "variant": "default",
       "note": "soft preempt 後才評估還原 human"
     }
