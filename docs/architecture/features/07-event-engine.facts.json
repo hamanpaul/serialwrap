@@ -739,7 +739,7 @@
           "claim": "evaluate 先取 counter、現在時刻、active_cmd_id 與 COM 的 profile。"
         }
       ],
-      "note": "scope 閘門只用到「該 COM 有沒有前景命令」（SessionManager 回 \"foreground\" 或 None），不是實際的 cmd_id；Python 0.4.x 的 SessionManager 同樣如此。"
+      "note": "scope 閘門只用到「該 COM 有沒有前景命令」（SessionManager 回 \"foreground\" 或 None），不是實際的 cmd_id；Python 基線 同樣如此。"
     },
     {
       "id": "match-recorded",
