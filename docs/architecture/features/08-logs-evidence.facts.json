@@ -142,9 +142,9 @@
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 2058,
+          "line": 2048,
           "end_line": 2084,
-          "excerpt_sha256": "e84147ef01eb9667af8a0083d01c76083613afbeff73318aeef2c289d1903d17",
+          "excerpt_sha256": "87989c3eaade67f491163e969a788d54f6b3cd6270a04374e793958fdbaae2c3",
           "claim": "TxWriter：只把已確認送出的 bytes 寫成 TX 紀錄；檔案傳輸的 Append 先進聚合緩衝。"
         },
         {
@@ -162,7 +162,7 @@
       "label": "TX Fence",
       "type": "security",
       "overview_component": "fence",
-      "responsibility": "每個 session 一個的 TX 閘門，也是 WAL 健康狀態的接收端：WAL 不健康時，拒絕自動登入探測、ready 再確認、救援鍵與 self-test 探測這幾類 TX（原因 wal_unhealthy）。",
+      "responsibility": "每個 session 一個的 TX 閘門，也是 WAL 健康狀態的接收端：WAL 不健康時，拒絕自動登入探測、ready 再確認、救援鍵與 self-test 探測這幾類 TX（原因 wal_unhealthy）。一般命令、檔案傳輸與人工輸入不因 WAL 不健康而被擋。",
       "basis": "observed",
       "evidence": [
         {
@@ -178,6 +178,13 @@
           "end_line": 929,
           "excerpt_sha256": "8d39953673859a69a08bcff36ea290ee2844dee7f3ef203e2900167e8e1d5847",
           "claim": "LoginProbe／ReadyReconfirm／SystemRecoverKey／SelfTestProbe 在 wal_unhealthy 時被拒。"
+        },
+        {
+          "path": "crates/sw-core/src/tx_writer.rs",
+          "line": 1049,
+          "end_line": 1053,
+          "excerpt_sha256": "f72f8bcc0512912e27e432f0df3c81657ad0ca44f13290f04c4b063430a6b9af",
+          "claim": "只有這四類 TX 受 WAL 健康狀態保護。"
         }
       ],
       "sublabel": "WalHealthSink"
@@ -249,6 +256,20 @@
           "end_line": 1060,
           "excerpt_sha256": "36fede0e3b78b907fedfc048cf9275b1410101e084656eb245b70d8a87a27b81",
           "claim": "新建檔即為 POSIX 0600／Windows 受保護的 DACL；既有檔開啟時收緊。"
+        },
+        {
+          "path": "docs/serialwrap-spec.md",
+          "line": 809,
+          "end_line": 809,
+          "excerpt_sha256": "afecb8102390531047fbcf19ff5c54a2ecf6520d4d7ab480496c5212ddbd5a51",
+          "claim": "檔案只有擁有者可讀寫；其他帳號用 serialwrap wal export。"
+        },
+        {
+          "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
+          "line": 217,
+          "end_line": 224,
+          "excerpt_sha256": "979828d1b8ad9c1f4b579d4bf06c309325d0b45936f79444ac34afde358ae7c4",
+          "claim": "wal export 由 wal.range RPC 讀取。"
         }
       ],
       "sublabel": "ndjson＋mirror"
@@ -343,9 +364,9 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 2058,
+          "line": 2048,
           "end_line": 2084,
-          "excerpt_sha256": "e84147ef01eb9667af8a0083d01c76083613afbeff73318aeef2c289d1903d17",
+          "excerpt_sha256": "87989c3eaade67f491163e969a788d54f6b3cd6270a04374e793958fdbaae2c3",
           "claim": "一般 TX：確認送出的部分立即寫一筆 TX（permit.log 為真時）。"
         },
         {
@@ -713,8 +734,16 @@
           "end_line": 926,
           "excerpt_sha256": "af818c229275b073267e512811fb6a5f4162fa47b0b37c639ad32b2b66de5803",
           "claim": "reset：sync 並關閉兩個 handle → 非空的現行檔各自改名歸檔 → sync 目錄 → seq 歸零。"
+        },
+        {
+          "path": "crates/sw-core/src/wal.rs",
+          "line": 844,
+          "end_line": 845,
+          "excerpt_sha256": "f5aa594334fe449e9a763aefab35727cb4cc6dacc405338b6fddd16188156547",
+          "claim": "重設前到達的 RX 屬於歸檔檔。"
         }
-      ]
+      ],
+      "note": "先寫出尚未落檔的 RX，再歸檔。"
     },
     {
       "id": "log-rpc",
@@ -883,11 +912,6 @@
       "impact": "本頁 Windows 一側只依錯誤碼判定式與註解判讀，沒有在 Windows 上觸發輪替；rotate 步驟的 Windows 描述未經實機驗證。"
     },
     {
-      "id": "command-tx-when-unhealthy",
-      "question": "WAL 不健康時，agent 的一般命令 TX 是否在 Fence 以外的地方被擋？",
-      "impact": "Fence 內只看到四類探測／救援 TX 檢查 wal_unhealthy（tx_writer.rs:905-929），Command 與 FileTransfer 的分支沒有這項檢查；本頁沒有逐一追查命令受理路徑是否另有 WAL 健康條件，所以 health-fanout 的影響範圍只寫到這四類。"
-    },
-    {
       "id": "python-baseline-not-compared",
       "question": "各步驟與 Python 基線的行為差異是否都已標出？",
       "impact": "`sw_core/` 是 repo 內凍結的行為基線，不隨 1.0.0 安裝包發布。本頁只在實際對照過的步驟標註差異或相同，沒有標註不代表沒有差異。"
@@ -908,7 +932,8 @@
       "subject": "人在登入提示輸入的密碼是否會寫進 WAL",
       "claims": [
         "docs/serialwrap-spec.md:809 說 WAL 會記錄 console 上送出的所有位元組，包含人在登入提示輸入的密碼。",
-        "crates/sw-core/src/tx_writer.rs:2022-2081 對已辨識為密碼的部分不寫內容，只另寫一筆記長度的 META。"
+        "crates/sw-core/src/tx_writer.rs:2022-2081 對已辨識為密碼的部分不寫內容，只另寫一筆記長度的 META。",
+        "CHANGELOG.md:1369 同樣記載 TX 紀錄省略手動登入的密碼並記錄長度。"
       ],
       "resolution": "以程式碼為準：辨識得到的密碼不寫內容。辨識不到時仍可能被記錄，所以檔案權限限制仍然必要。"
     }
