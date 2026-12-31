@@ -2163,7 +2163,7 @@ pub(crate) struct CandidateScreen<'a> {
     work: u64,
 }
 
-/// 接在 prompt 之後的內容與命令回顯的關係；略過空白與換行（終端機會在折行處換行）。
+/// 接在 prompt 之後的內容與命令回顯的關係；略過折行多出的空白與換行，命令自己的空白必須出現。
 #[derive(Debug, PartialEq, Eq)]
 enum CommandEcho<'t> {
     /// 不是回顯；直接換行、或空白多到不可能是折行者也算。
@@ -2180,14 +2180,16 @@ fn command_echo<'t>(command: &str, text: &'t str) -> CommandEcho<'t> {
     }
     // 命令本身加上折行處的空白與換行，不會超過這個長度；沒有上限時，之後的空白行會讓每一批都從這裡重看。
     let limit = 4 * command.len() + 64;
-    let mut wanted = command.chars().filter(|ch| !ch.is_whitespace()).peekable();
+    let mut wanted = command.trim().chars().peekable();
     for (at, ch) in text.char_indices() {
         let Some(&next) = wanted.peek() else { return CommandEcho::Complete(&text[at..]) };
-        if at > limit || (!ch.is_whitespace() && ch != next) {
+        if at > limit {
             return CommandEcho::No;
         }
-        if !ch.is_whitespace() {
+        if ch == next || (ch.is_whitespace() && next.is_whitespace()) {
             wanted.next();
+        } else if !ch.is_whitespace() {
+            return CommandEcho::No;
         }
     }
     if wanted.peek().is_none() { CommandEcho::Complete("") } else { CommandEcho::Partial }
@@ -4375,7 +4377,7 @@ mod tests {
         }
     }
 
-    /// 命令回顯的三種結果：折行與命令自己的空白不影響比對；空白多到不可能是折行就不是回顯。
+    /// 命令回顯的三種結果：折行多出的空白不影響比對，命令自己的空白一定要有；空白多到不可能是折行就不是回顯。
     #[test]
     fn i474_command_echo_rows() {
         for (command, text, expected) in [
@@ -4385,6 +4387,12 @@ mod tests {
             ("cat log", "cat\n", CommandEcho::Partial),
             ("cat log", "\ncat log\n", CommandEcho::No),
             ("cat log", "cat KDBG\n", CommandEcho::No),
+            // 只差空白的另一筆命令。
+            ("cat log", "catlog\n", CommandEcho::No),
+            ("printf X", "printfX", CommandEcho::No),
+            // 終端可能把 tab 展開成空白；命令頭尾的空白不列入比對，換行留在回顯之後。
+            ("cat\tlog", "cat     log\n", CommandEcho::Complete("\n")),
+            (" cat log ", "cat log\nX", CommandEcho::Complete("\nX")),
         ] {
             assert_eq!(command_echo(command, text), expected, "{command:?} {text:?}");
         }
