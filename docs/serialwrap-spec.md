@@ -8,7 +8,7 @@
 
 本版重點：
 
-- 完全移除 legacy `serialwrap_lib.py`
+- daemon 與 CLI 都是 Rust；安裝包不含 Python
 - 不再使用 tmux / shell marker
 - target UART 只接收原始 command 或 raw keystrokes
 - human console 改為 multi-console fan-out
@@ -51,66 +51,98 @@ manager、reaper、matcher、ttyMCU 與送達者依事件或下一個期限醒�
 
 ### 3.1 元件清單
 
-- `serialwrapd.py`
-- `sw_core/service.py`
-- `sw_core/arbiter.py`
-- `sw_core/session_manager.py`
-- `sw_core/uart_io.py`
-- `sw_core/login_fsm.py`
-- `sw_core/device_watcher.py`
-- `sw_core/wal.py`
-- `sw_core/assets/tools/minicom_router.sh`
+| 元件 | 位置 | 職責 |
+|---|---|---|
+| CLI | `crates/sw-cli/` | 參數解析、RPC client、安裝／更新／回滾／診斷 |
+| daemon 組裝 | `crates/sw-daemon/src/daemon_main.rs` | 啟動與停止順序 |
+| RPC | `crates/sw-daemon/src/framing.rs`、`service.rs` | 連線、framing、方法分派 |
+| SessionManager | `crates/sw-core/src/session_manager.rs` | session 登記、裝置熱插、binding／alias |
+| Session actor | `crates/sw-core/src/actor.rs`、`session_core.rs` | 每個 session 一條 thread，擁有狀態與命令佇列 |
+| OpRunner | `crates/sw-core/src/op_runner.rs` | 前景作業（命令、傳檔、self-test），一次一件 |
+| 登入 | `crates/sw-core/src/login_fsm.rs`、`session_auth.rs` | prompt／login／ready_probe、帳密解析 |
+| UART I/O | `crates/sw-core/src/tx_writer.rs`、`uart_bridge.rs` | 唯一寫入者、RX 分發 |
+| Console | `crates/sw-core/src/human_console/` | 多 console、行編輯、ownership |
+| WAL | `crates/sw-core/src/wal.rs` | `raw.wal.ndjson` 與 `raw.mirror.log` |
+| 平台層 | `crates/sw-pal/` | 序列埠、RPC transport、鎖、裝置掃描、行程、監管 |
+| 共用型別 | `crates/sw-proto/` | 設定、錯誤碼、JSON／YAML／regex |
+| minicom 包裝 | `sw_core/assets/tools/minicom_router.sh` | 編入 CLI，setup 時裝成 `serialwrap-minicom` |
+
+`sw_core/` 的 Python 程式是凍結的行為基線，只供測試與契約對照。本文部分章節（主要是 §6、§9.3）仍以基線的函式名描述行為，Rust 對應如下：
+
+| 文中名稱 | Rust |
+|---|---|
+| `_execute_command_inner` | `op_runner::run_command` |
+| `_recover_after_failure` | `op_runner::recover_after_failure` |
+| `_self_test_impl` | `self_test::classify_pre_probe` 與 `op_runner` 的 probe |
+| `_is_reboot_command` | `quiet_gate::is_reboot_command` |
+| `_spawn_reboot_recovery` | `SessionCore::reboot_recovery_tick` |
+| `arm_boot_quiet`、`clear_boot_quiet`、`expire_ready_reconfirm` | `QuietState` 的 `arm`、`clear_quiet`、`expire` |
+| `_update_boot_quiet_locked` | `QuietState::on_rx_text` |
+| `_prepare_reprobe_locked`、`_reprobe_target_still_valid_locked`、`_finish_probe_reprobe` | `reprobe` 的 `prepare_with_busy`、`target_still_valid`、`finish_probe` |
+| `_probe_existing_bridge` | `SessionCore::reprobe_existing_bridge` |
+| `_on_detached` | `SessionCore::set_state_with` |
+| `_attach_by_id_dynamic` | `SessionManager` 的 `attach_dynamic` |
 
 ### 3.2 系統架構圖
 
 ```mermaid
 flowchart LR
     subgraph C["Clients"]
-        CLI["CLI"]
+        CLI["CLI / agent"]
         MINI["minicom xN"]
     end
 
-    CLI --> RPC["JSON-RPC"]
-    MINI --> ROUTER["minicom_router"]
-    ROUTER --> RPC
-    RPC --> D["serialwrapd"]
-    D --> A["Arbiter"]
-    D --> S["SessionManager"]
-    S --> B["UARTBridge"]
-    B --> P["PTY xN"]
-    B --> U["UART"]
-    U --> T["Target"]
-    B --> W["raw.wal.ndjson"]
-    B --> M["raw.mirror.log"]
-    A --> R["Command records"]
+    subgraph D["serialwrapd"]
+        RPC["RpcServer + Service"]
+        MGR["SessionManager"]
+        ACT["Session actor<br/>state / queue"]
+        OP["OpRunner"]
+        TX["TxWriter"]
+        RX["UART reader"]
+        HUB["ConsoleHub"]
+    end
+
+    CLI --> RPC
+    RPC --> MGR
+    MGR --> ACT
+    ACT --> OP
+    OP --> TX
+    MINI <--> HUB
+    HUB --> ACT
+    HUB --> TX
+    ACT --> TX
+    TX --> U["UART"]
+    U <--> T["Target"]
+    U --> RX
+    RX --> W["raw.wal.ndjson<br/>raw.mirror.log"]
+    RX --> HUB
+    RX --> ACT
+    TX --> W
 
     classDef client fill:#e8f0fe,stroke:#355c9a,stroke-width:1px,color:#111;
     classDef core fill:#e8f5e9,stroke:#2f6b3f,stroke-width:1px,color:#111;
     classDef io fill:#fff3e0,stroke:#9a6b16,stroke-width:1px,color:#111;
     classDef log fill:#fce4ec,stroke:#9a3f64,stroke-width:1px,color:#111;
 
-    class CLI,MINI,ROUTER client;
-    class RPC,D,A,S,R core;
-    class B,P,U,T io;
-    class W,M log;
+    class CLI,MINI client;
+    class RPC,MGR,ACT,OP,HUB core;
+    class TX,RX,U,T io;
+    class W log;
 ```
+
+逐功能的圖與程式碼出處見 [`docs/architecture/`](architecture/README.md)。
 
 ## 4. 啟動流程
 
-### 4.1 啟動步驟
+### 4.1 啟動步驟（on-demand）
 
-1. `serialwrap daemon start`
-2. CLI 載入 runtime env（`SERIALWRAP_DAEMON_ENV_FILE` 或 legacy `~/OPI.env`）
-3. 建立 runtime dirs / lock / socket
-4. 載入 `profiles/*.yaml`
-5. 建立 `SerialwrapService`
-6. 啟動 `DeviceWatcher`
-7. 首次掃描 by-id
-8. 依裝置嘗試 attach
-9. `UARTBridge.start()`
-10. `ensure_ready()`
-11. session 進 `READY`
-12. CLI 可正式提交命令
+1. `serialwrap daemon start`；CLI 載入 env 檔（`SERIALWRAP_DAEMON_ENV_FILE`；未設時為 `~/OPI.env` 與 profile 目錄的 `OPI.env`）
+2. CLI 啟動 `serialwrapd`，以 `health.ping` 輪詢到就緒（最多 3 秒，Windows 10 秒）
+3. daemon 載入 `profiles/*.yaml`，取得 singleton lock，載入 `state.json`
+4. 首次掃描裝置，建立 `SessionManager` 與 `Service`，排定動態 COM 編號
+5. 開始 attach 已知裝置（各 session 並行，不擋 RPC），啟動 `DeviceWatcher`
+6. 開始接受 RPC，寫回有效 endpoint；CLI 回報成功
+7. 各 session 開埠、登入、ready_probe，成功後進 `READY`，才可提交命令
 
 ### 4.2 啟動時序圖
 
@@ -119,28 +151,30 @@ sequenceDiagram
     participant User as User
     participant CLI as serialwrap
     participant D as serialwrapd
-    participant W as DeviceWatcher
-    participant S as SessionManager
-    participant B as UARTBridge
+    participant M as SessionManager
+    participant A as Session actor
     participant T as Target
 
     User->>CLI: daemon start
-    CLI->>CLI: load runtime env (WAL_DIR etc.)
+    CLI->>CLI: load env files
     CLI->>D: spawn
-    D->>W: start
-    W->>S: update devices
-    S->>B: start bridge
-    B->>T: blank command
-    T-->>B: login / prompt
-    S->>T: ready_probe
-    T-->>S: nonce + prompt
-    S-->>D: READY
-    D-->>CLI: health ok
+    D->>D: profiles / lock / state / device scan
+    D->>M: create, rank COM, bootstrap attach
+    D->>D: start DeviceWatcher, bind RPC
+    CLI->>D: health.ping
+    D-->>CLI: ok
+    M->>A: open UART
+    A->>T: newline
+    T-->>A: login / prompt
+    A->>T: ready_probe
+    T-->>A: nonce + prompt
+    A->>A: READY
 ```
 
 ### 4.3 Client ↔ Daemon transport
 
-- daemon 本體：POSIX 只 listen **Unix socket**；Windows 改 listen `tcp://127.0.0.1:48700`（TCP loopback，`sw_core/rpc_win.py`）
+- daemon 本體：POSIX 只 listen **Unix socket**；Windows 改 listen `tcp://127.0.0.1:48700`（TCP loopback；`crates/sw-pal/src/rpc_transport/`）
+- Unix socket 權限為 `0660`。`SERIALWRAP_SOCKET_GROUP` 去空白後非空時，daemon 把 socket 的群組改成該名稱；群組不存在或無權限時忽略，daemon 照常啟動。systemd-system 的 unit 預設設為 `dialout`；Windows 不適用
 - CLI client 端可接受：
   - `--socket /tmp/serialwrap/serialwrapd.sock`
   - `--endpoint unix:///tmp/serialwrap/serialwrapd.sock`
@@ -234,15 +268,15 @@ Rust 0.5.0 起與 Python 0.4.x 的差異（BC-43）：
 #### Raw Interactive（預設行為）
 
 - **`console-attach` 在 `ATTACHED` 或 `READY` 狀態下，會自動授予第一個 human console raw interactive ownership**。minicom 連上即可使用方向鍵、Tab、ESC 序列等特殊按鍵，不需手動 `interactive-open`。
-- Raw interactive 期間，所有 console bytes 透過 `UARTBridge.send_bytes()` 即時透傳到 UART，不做 line buffering 或 local echo。
+- Raw interactive 期間，所有 console bytes 即時透傳到 UART，不做 line buffering 或 local echo。
 - 第二個以後的 console 因為 interactive lease 已存在，仍走 line-buffer 模式。
 
 #### Agent 命令搶佔（Suspend / Resume）
 
 - Agent 提交 foreground 或 background 命令時，若 human 持有 interactive ownership，daemon 會 **暫時掛起（suspend）** human 的 raw mode：
-  1. `bridge.suspend_interactive()` → 保存 owner、切到 deferred mode
+  1. 保存 owner、切到 deferred mode
   2. 執行 agent 命令
-  3. `bridge.resume_interactive()` → 恢復 owner、flush deferred buffer 到 UART
+  3. 恢復 owner、flush deferred buffer 到 UART
 - Human 在 agent 執行期間的按鍵輸入會累積在 deferred buffer（不做 local echo），agent 完成後一次性 flush 到 UART，由 target 自然回顯。
 - **孤兒輸入（Rust 0.5.2 起，BC-28，issue 355）**：console 在回放之前因斷線、`session.console_detach`、reap 或 prune 而離線時，deferred buffer 裡屬於該 client（同一 lifetime）的輸入稱為孤兒輸入。console 紀錄、ownership、vtty 與 mirror lease 仍在離線當下移除；孤兒輸入中到最後一個行終止符（CR 或 LF）為止的完整行保留，於原本的 replay 點照一般 human 回放送出（WAL source 仍為 `human:<原 client_id>`，保留各分段原本的 secret 遮罩，多個 client 維持首次插入順序，並照常開啟 human 行、進入人機仲裁閘門）；line-buffer console 在登入 probe 窗口內放入的整行視為完整行。終止符之後的殘片立即丟棄（`reason=client_gone_fragment`）；離線 30 秒（常數，不可設定）內未送出的丟棄（`client_gone_expired`）；BC-02 失效點（boot_banner、quiet_rearm、reboot_command、recovery、release、flash）照該 reason 丟棄，連線世代改變而未觸發上述失效點時以 `connection_changed` 丟棄；已交給 human TX lane 但尚未送出的孤兒回放不受 30 秒期限限制，遇到失效點時同樣照該 reason 記錄；lane backlog 未清而延後移除 console 紀錄時，切割與 30 秒起算仍在實際離線當下；回放已出列、client 才離線而該回放又被撤銷放回前端時，放回當下依同一 lifetime 合併後的內容照同一規則切割（殘片記 `client_gone_fragment`），失效時照實際失效點的 reason 記錄。line-buffer console 的孤兒整行照一般 line 規則提交：任一來源分段在接收當下處於密碼窗口即整行以 secret 處理（line 命令以整行為遮罩單位），超過 line 上限被 line editor 整行丟棄時記 `line_overflow`、arbiter 拒收時記 `line_rejected`；human TX backlog 溢位清掉孤兒回放時記 `backlog_overflow`。孤兒整行交給命令佇列後，在真正開始執行之前仍算未送出，同樣受 30 秒與失效規則約束：離線滿 30 秒仍未開始就不執行（記 `client_gone_expired`，命令紀錄以 `error`／`SESSION_BUSY` 結束、`started_at` 為 null）；排隊期間遇到失效點、佇列沖刷或連線世代改變照該 reason 記錄（recovery 與停機的沖刷記 `recovery`；命令紀錄為 `FLUSHED_BY_RECOVERY`，停機為 `FLUSHED_BY_SHUTDOWN`）；被取消或出列時被拒而沒有執行者記 `line_rejected`；開始執行後照一般 human 命令處理。每次丟棄恰寫一筆 WARNING 與一筆 `console_input_rejected` WAL META（reason、client_id、client_lifetime、input_epoch、bytes、`items=1`，不含輸入內容）；每段孤兒輸入只會送出一次或丟棄並記錄一次。沒有孤兒輸入時不排計時器、不多寫紀錄。Python 0.4.x 照舊在 console 離線時無聲刪除該 client 的 deferred 輸入。
 - **清理程序移除 console 時的佇列輸入（Rust 0.5.3 起，BC-28 擴充，issue 416）**：console 不是正常斷線，而是由 `session.console_list` 順便清理（prune：非 primary、已過 2 秒 grace、peer 不在）或 hub 掃描回收（reap：非 internal 的 PTY console、非 owner／suspended owner、已過 grace、沒有外部持有者）時，若該 client（同一 lifetime）在 human TX lane 仍有已受理、尚未出列的佇列項目，比照正常斷線：先結算佇列，再移除 client。結算時每個佇列項目依當下的路由照規則送出一次：仍是 raw owner 照 raw 送出；已失去 ownership 者改走 line 路由，完整行交給命令佇列，client 移除後照常執行。送不出去的照既有失效點（BC-02 失效、裝置移除、release、關機）記一筆 WARNING 與一筆 `console_input_rejected` WAL META，同一 client 的多筆佇列項目合併為一筆（`items` 為筆數）。佇列結算後仍留在 line editor、沒有行終止符的半行，於移除時丟棄並記一筆 `client_gone_fragment`；正常斷線與 `session.console_detach` 的延後移除同樣適用。`ConsoleClose` 在清理當下送出，hub 端不留 fd；結算期間該 console 對外視為已移除：`session.console_list` 不列、`console_count` 不計入、`session.console_detach` 回 `CONSOLE_NOT_FOUND`（不因此關閉該 client 的 human lease，由結算完成後的 lease 刷新收尾），再次清理或 hub 的斷線事件不重複送出、不重複記錄。佇列沒有項目時照原本立即移除，輸出與時序不變。Rust 0.5.1、0.5.2 會無聲刪除這些佇列項目；Python 基線不變。
@@ -303,7 +337,7 @@ Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifet
 並依 OD-74 享有 human gate 與逾時升格；明寫 `human:<x>`（包括 `human:cli`）依 DF-02 當 agent
 處理，即使 `source_class` 顯示 `human` 也不授權。`session.interactive_open` 的 `owner` 使用
 相同保留前綴驗證，但 `normalize_human=false`：bare `human` 不改寫也不授予 human 命令權限。
-外部入口經 `sw_core/source_policy.py` 的 `check_source`：
+外部入口經 `crates/sw-proto/src/source_policy.rs` 的 `check_source`：
 
 - bare `human`、`human:` 成功回應帶正規化後的 `source` 與原始 `source_normalized_from`；CLI 將原字串送到 daemon。
 - `system`、`system:*`（不分大小寫）→ 拒絕，`error_code: SOURCE_RESERVED`（帶 `field`、`value`、
@@ -407,7 +441,7 @@ DUT 移除時會釋放 console handle 並取消尚未到期或仍在開啟中的
 
 #### Background capture 建立前的 fallback
 
-background 命令送出後，prompt 回來之前（capture 尚未建立），若 agent 立即呼叫 `command.result_tail` 或 `result.tail`，daemon 會走 `_bg_fallback_from_arbiter()` 路徑，回傳 pre-capture sentinel：
+background 命令送出後，prompt 回來之前（capture 尚未建立），若 agent 立即呼叫 `command.result_tail` 或 `result.tail`，daemon 會回傳 pre-capture sentinel：
 
 ```json
 {"ok":true,"from_seq":0,"last_seq":0,"chunks":[],"status":"pending","note":"capture not yet created"}
@@ -543,16 +577,18 @@ session 因 recovery/re-attach 離開 `READY`（`_on_detached` → `arbiter.unre
 
 ```mermaid
 flowchart TD
-    SUBMIT["submit command"] --> MODE{"mode"}
+    SUBMIT["command.submit"] --> GATE{"actor: READY?"}
+    GATE -->|no| REJ["error_code"]
+    GATE -->|yes| MODE{"mode"}
 
-    MODE -->|line| LQ["queue"]
-    LQ --> LS["send raw command"]
-    LS --> LP["wait prompt"]
+    MODE -->|line| LQ["session queue"]
+    LQ --> LS["OpRunner: send raw command"]
+    LS --> LP["wait completion"]
     LP --> LO["trim echo / prompt"]
     LO --> LR["command.get stdout"]
 
     MODE -->|background| BQ["queue"]
-    BQ --> BS["send raw command"]
+    BQ --> BS["OpRunner: send raw command"]
     BS --> BP["prompt returns"]
     BP --> BC["background capture"]
     BC --> BR["command.result_tail"]
@@ -563,9 +599,9 @@ flowchart TD
     IS --> IC["interactive_close"]
 
     LP --> TO["timeout"]
-    TO --> RC["Ctrl-C"]
-    RC --> RD["Ctrl-D"]
-    RD --> RA["mark ATTACHED"]
+    TO --> RC["send timeout_recovery_keys<br/>(default Ctrl-C)"]
+    RC -->|prompt back| RR["PROMPT_TIMEOUT_RECOVERED"]
+    RC -->|no prompt| RA["mark ATTACHED"]
 ```
 
 ## 8. Device 變更與 reattach
@@ -588,7 +624,7 @@ flowchart TD
 
 - bridge 停止
 - session 先進 `DETACHED`
-- 重新 `_attach_by_id`
+- 重新 attach
 - 若看到 shell prompt，送 `ready_probe` 後回 `READY`
 - 若沒看到 prompt，保留 bridge 並停在 `ATTACHED`
 
@@ -596,30 +632,30 @@ flowchart TD
 
 dynamic 自動偵測 session 的 COM 編號**依裝置 by-id 字典序確定性分配**（排序鍵 `device_sort_key(by_id, by_path)`：以 by-id 為主）：
 
-- daemon startup 在 spawn 並發 attach threads 之前（`SerialwrapService.start()` 於 `update_devices` / `bootstrap_attach` 之前呼叫 `prepare_dynamic_rank`），對「當下在線的 dynamic 裝置」一次排序配好 COM rank，因此 restart 後 COM↔板對應穩定不變。
-- rank 作用域**只限 dynamic**：explicit YAML `targets`、`session.bind` / `_binding_overrides`、RELEASED 裝置排除在 pool 外，COM 由其權威來源決定。
-- startup 預配（`_pending_com`）的 lifecycle：對應裝置離線時，`update_devices` 會 prune 其 pending，COM 號隨即可被回收（`_next_dynamic_com` 純掃描最低空號）。
+- daemon startup 在 spawn 並發 attach threads 之前（`daemon_main.rs` 於 `bootstrap_attach` 之前呼叫 `prepare_dynamic_rank_devices`），對「當下在線的 dynamic 裝置」一次排序配好 COM rank，因此 restart 後 COM↔板對應穩定不變。
+- rank 作用域**只限 dynamic**：explicit YAML `targets`、`session.bind` 的 override、RELEASED 裝置排除在 pool 外，COM 由其權威來源決定。
+- startup 預配的 COM：對應裝置離線時即釋放，該號可再被使用（一律取最低空號）。
 - runtime hotplug：不同 by-id 繼承空出的 DETACHED **動態** session 槽；同 by-id 重接拿回原槽；active session 的 COM 名在 daemon 存活期間不變。
 - **YAML target 不被占用（Rust 0.5.3 起，BC-34；issue 412、420）**：YAML `targets` 的 `device_by_id`（Windows 為 COM 名稱）是**真實裝置宣告**——位於 by-id／by-path 目錄之下（`SERIALWRAP_BY_ID_DIR`／`SERIALWRAP_BY_PATH_DIR`，預設 `/dev/serial/by-id`、`/dev/serial/by-path`）、以 `/dev/` 開頭，或形如 `COM<數字>`——時，該 target 離線也不會被別的裝置改綁：新裝置只繼承動態 session 的空槽，沒有就走動態偵測取下一個空 COM，已達 `max_sessions` 時忽略並警告；原板插回仍是 YAML 指定的 COM，YAML target 的帳密不會送到宣告以外的板子。判斷一律用 YAML 原始宣告值，不用 state.json override 的值。寫佔位值（例如 `placeholder`）的 target 照舊由第一塊插入的裝置自動綁定；之後該 target 有了 binding override（自動綁定或 `session bind` 寫入，兩者無法區分），離線時同樣不被占用。state.json 留下的 override 若與真實宣告不同，啟動時沿用並記一筆 WARNING，寫明 COM、宣告值、現值與還原命令 `serialwrap session bind --selector <COM> --device-by-id <宣告值>`。啟動時 state.json 若有舊 session id 的 RELEASED 列、其裝置正好由另一個 YAML target 宣告（例如 target 改了 profile 名稱），該列改歸現在的 target（維持 RELEASED，之後 `device attach` 用 YAML 的 profile），移除舊 id 的 released、binding 與自動 alias，並記 WARNING 與 WAL META `released_row_migrated`；target 已有自己的 RELEASED 列時保留目標的、丟棄舊列；target 在啟動時讀到的原始 bindings 有指到別的裝置的 override（即使已被 issue 186 的過期清理刪除），或同一裝置被兩個 target 宣告時不搬移，前者另記 Y7 WARNING。**同一塊板的其他路徑（Y12）**：裝置來源在同一次掃描中把以實體路徑去重時略過的連結帶出（`DeviceInfo.aliases`；Windows 恆為空），manager 以「掃描保留的路徑、被略過的連結、實體路徑」為同一塊板的名稱集合，只做字串相等比對、不另外解析檔案系統；YAML target 的 `device_by_id`（by-id、by-path 或 `/dev/…`）落在集合內即視為宣告的裝置，接回該 target，不算占用、不寫 override、不記 Y7 WARNING。manager 內部以 session 使用的名稱稱呼該裝置（`device.list` 照舊列出掃描保留的路徑），依序：有 released 列的名稱；裝置在線且名稱已有 session 認領時沿用（在線期間不改名、不在線上把板子轉給別的 session，也不在 YAML target 之間轉手）；YAML target（目前綁定的名稱等於掃描保留路徑者優先，其次其他名稱，YAML 順序，兩個 target 宣告同板不同路徑時只有一個取得）；其他 session；都沒有則是未知裝置。**等待裝置名稱穩定（H1～H4）**：udev 常先建 by-id、稍後才建 by-path 連結。有離線（本次掃描沒有任何裝置的名稱等於它目前的 `device_by_id` 或宣告值）、以真實裝置宣告的 YAML target 時，新出現的未知裝置（以及只由動態 session 認領的裝置）先不 attach、不走動態偵測，等名稱集合連續兩次掃描相同才處理（watcher 約每秒掃描一輪；daemon 啟動時的初次掃描算第一次，watcher 啟動後立即進行的第一輪算第二次，因此板子已插著、連結已齊全時不會多等）；穩定後任一名稱符合宣告即接回該 target，否則照上述未知裝置規則處理。等待期間宣告的名稱一出現即接回該 target，不必等到穩定；名稱集合一直改變時，自第一次看到起最多等 3 秒，之後以當時的名稱集合處理；等待中裝置消失即丟棄，不建 session、不開埠、不留紀錄，再出現時重新計算；多塊板各自計算。沒有這種 target 時立即處理，不增加延遲。等待中的裝置有了持有者就結束等待，之後才出現的宣告名稱依下述 H5 處理，不會被改歸別的 session：手動 `session clear` 與 `session bind` 於受理時結束，`device attach`、`session attach`、`session recover` 於登記開埠時結束；後三者開埠失敗（沒有 session 持有這塊板）即恢復等待，並以最近一次掃描重新判斷歸屬，`session clear` 與 `session bind` 之後開埠失敗則不恢復等待，依下述 H9 處理。偵測或改綁作業進行中才出現宣告的名稱時，作業沿用原名稱做完、不另開第二個 handle：作業建立了 session 依 H5 處理，沒有建立則於下一次掃描完成時接回宣告的 target。板子在兩次掃描之間重新列舉、沿用同一個 tty 但名稱不同時，新名稱視為新出現的未知裝置，同樣等待。**已知限制（H5）**：動態 session 已接上這塊板之後才出現符合宣告的名稱時（例如 by-path 連結晚於 3 秒才出現），不交接、不中斷——該 session 照常使用，執行中的命令不受影響——只記一筆 WARNING，寫明板子目前的 COM、宣告它的 COM 與宣告值，以及「拔插或重啟 daemon 後會回到宣告的 COM」；只在動態 session 真的持有這塊板時才記，同一組（板、target）只記一次，裝置離線後才會再記。之後拔插或重啟 daemon，照上述規則回到宣告的 target。**沒有持有者的板子（H9）**：動態 session 認領了板子，但沒有 session 持有它的 handle、也沒有開埠在途（例如開埠失敗而停在 `DETACHED`）時，不算已接上；之後的掃描出現符合宣告的名稱即回宣告的 target，不記 H5 的 WARNING，動態 session 留在 `DETACHED`，`last_error` 改為 `DEVICE_REMOVED`（對它是裝置離開，0.5.3 收斂 O4，BC-45）。宣告的名稱在開埠途中出現時，先等這次開埠結束再判斷：成功依 H5、失敗依本條。名稱集合沒有變化時照舊不自動重試（BC-12）；`RELEASED`、`FLASHING` 與停止流程進行中的 session 不適用，維持各自的規則。宣告的 target 自己以 state.json 沿用的同板 override 在線、宣告名稱晚出現時（H6），不重新開埠、override 保留，下次 attach（含不拔插的 `session clear`、`session recover --force`，以及對 DETACHED target 的 `device attach`、`session attach`、`session recover`）或重啟時照宣告值接上並清掉 override；`device release` 之後的 `device attach` 不算在內：RELEASED 的占用保護優先，仍照 override 接上（外部仍占用時回 `DEVICE_STILL_HELD`、維持 RELEASED），override 留到下一次一般 attach 或重啟 daemon 時才清掉；下次 attach 時 target 尚未 DETACHED（例如舊 bridge 仍在關閉）或照宣告值的改綁未被受理，之後每次裝置掃描再照宣告值改綁，接上後清掉 override。自動流程不會停止、撤銷或改綁另一個在線 session（H8）；宣告的 target 為 `RELEASED`、它的名稱在別的 session 接上同一塊板之後才出現時亦同，該 session 照常使用。啟動時 rank 以同一規則排除已認領的裝置。state.json 沿用的 Y7 override 與宣告值是同一塊板的名稱時，照宣告值接上並清掉 override（記一筆清除 WARNING），不記 Y7 WARNING：daemon 的 Y7 WARNING 延到初次裝置掃描之後依掃描結果發出，該次掃描確認是同一塊板者不發；裝置不在線、無法判斷時沿用 override，Y7 WARNING 寫明可能是同一塊板的另一個路徑，之後的掃描確認是同一塊板時同樣照宣告值接上並清掉。`session bind` 綁到線上裝置的其他名稱時，以最近一次掃描結果重新命名後接上；指定的名稱（正式名稱或別名）所屬的板子由另一個 session 持有時，回 `DEVICE_ALREADY_BOUND`、沒有任何副作用（H7），同一 session 改用自己所持板子的別名照常允許。Python 0.4.x 不變。
 
-**by-path tiebreak（TODO）**：`device_sort_key` 已接受 by-path 參數作為同 by-id（如同款 CH340）的次序 tiebreak，但 end-to-end 完整支援為 **TODO**——需 `DeviceInfo.by_path` 欄位接上資料來源，在此之前 `_by_path_for` 一律回 None、rank 僅依 by-id。（Rust 0.5.3 起 `DeviceInfo.aliases` 已帶出同一塊板被去重的 by-path 連結，目前只供上述 Y12 比對使用，rank tiebreak 仍未接上。）
+**by-path tiebreak（TODO）**：`device_sort_key` 已接受 by-path 參數作為同 by-id（如同款 CH340）的次序 tiebreak，但 end-to-end 完整支援為 **TODO**——需 `DeviceInfo` 帶出 by-path，在此之前 rank 僅依 by-id。（Rust 0.5.3 起 `DeviceInfo.aliases` 已帶出同一塊板被去重的 by-path 連結，目前只供上述 Y12 比對使用，rank tiebreak 仍未接上。）
 
 **on-demand `session renumber` 已 defer 至 follow-up**：把執行期漂移的 COM snap 回 sorted by-id 序的 RPC/CLI，因強制重編 active session 牽動 bridge callback / flash state / lease reverse-link，須改以「拆 bridge → 改號 → 重 attach」另案重做，本版不含。
 
 ### 8.5 同機多開（two-reader）偵測（#101）
 
-純被動、on-demand 偵測同機是否有一個以上 `serialwrapd`（不終止任何 daemon、不退讓、無背景週期掃描）。module-level `detect_multi_open(proc_root, tty_paths)` 掃 `/proc/*/cmdline` 找 `serialwrapd`、best-effort 讀 `/proc/<pid>/fd` 找 tty 持有者。兩個 surface：
+純被動、on-demand 偵測同機是否有一個以上 `serialwrapd`（不終止任何 daemon、不退讓、無背景週期掃描）。`crates/sw-daemon/src/health.rs` 的 `detect_multi_open` 經平台層掃 `/proc/*/cmdline` 找 `serialwrapd`、best-effort 讀 `/proc/<pid>/fd` 找 tty 持有者。兩個 surface：
 
 - **`serialwrap doctor`** → `single_daemon` 檢查項（daemon-less，回 `{check, ok, detail, fix}`）：多開時 `ok=false`。
 - **`serialwrap daemon status`**（RPC `health.status`）→ 回應加欄位：
   - `multi_open`（bool）。
   - `foreign_holders`：已識別 holder 的值為 PID；掃描不完整時值為 `{"device": tty_real_path, "holder_unknown": true}`，若另有已收集 PID 則物件含 `pids` 陣列。
-  - `multi_open_detail`：`{"daemons": [{"pid": N, "socket": "<path>" | null}, ...], "holders_status": "ok" | "permission" | "unknown"}`。`holders_status` 在跨 uid 讀不到 `/proc/<pid>/fd` 時降級為 `permission`、procfs 不可用時為 `unknown`，此降級資訊本身即為輸出契約的一部分。`socket`（#173）為從各 daemon `--socket` 引數擷取的值（`sw_core/multi_open.py` 的 `_extract_socket_arg`），擷取不到時為 `null`。
+  - `multi_open_detail`：`{"daemons": [{"pid": N, "socket": "<path>" | null}, ...], "holders_status": "ok" | "permission" | "unknown"}`。`holders_status` 在跨 uid 讀不到 `/proc/<pid>/fd` 時降級為 `permission`、procfs 不可用時為 `unknown`，此降級資訊本身即為輸出契約的一部分。`socket`（#173）為從各 daemon `--socket` 引數擷取的值（`crates/sw-pal/src/proc_scan/` 的 `extract_socket_arg`），擷取不到時為 `null`。
 
 ### 8.5a Endpoint 發現與跨進程一致性（#173）
 
 **根因**：POSIX `serialwrapd` 過去只有 Windows 後端會把有效 bind endpoint 寫回
-`config.yaml::socket_path`（`sw_core/daemon.py` `_write_config_endpoint`，理由是「POSIX
+`config.yaml::socket_path`（理由是「POSIX
 on-demand 模式 CLI 一定算得出同一個 `SOCKET_PATH` 預設值」）。當部署 wrapper 以
 `SERIALWRAP_STATE_DIR` 之類的環境變數把 socket 搬離 XDG 預設路徑時，這個假設不成立：
 任何不經過該 wrapper 的 client 永遠解析不到 daemon 實際綁定的路徑，只會拿到
@@ -628,35 +664,33 @@ on-demand 模式 CLI 一定算得出同一個 `SOCKET_PATH` 預設值」）。�
 
 **修法**（三個獨立防線）：
 
-1. **無條件寫入**：`_run_async` 於 `server.start()` 成功後呼叫
-   `_write_effective_endpoint(args)`（薄 wrapper，逕呼 `_write_config_endpoint`），全平台
-   一律寫入，不再有 `select_rpc_backend() == "win"` 的 gate。POSIX／Windows 現在行為對稱。
-2. **doctor `endpoint_reachable` 檢查**（`sw_core/doctor_cmd.py`，非 advisory）：
-   - 以與 CLI 相同的解析 seam（`cli._resolve_default_endpoint_with_source`，本質是
-     `_resolve_endpoint` 套一個「未帶 `--endpoint`/`--socket`」的 args 替身）得出本 client
-     會連上的 endpoint 與其來源（`config.yaml` 或平台預設）。
+1. **無條件寫入**：RPC server 啟動成功後，daemon 一律把有效 endpoint 寫回設定
+   （`daemon_main.rs` 的 `write_endpoint`），POSIX／Windows 行為對稱。
+2. **doctor `endpoint_reachable` 檢查**（`crates/sw-cli/src/doctor_cmd.rs`，非 advisory）：
+   - 以與 CLI 相同的解析（`endpoint_resolve::resolve_endpoint_info`，視為未帶
+     `--endpoint`/`--socket`）得出本 client 會連上的 endpoint 與其來源（`config.yaml` 或平台預設）。
    - 掃 `/proc` 找執行中的 `serialwrapd` 行程（沿用 `detect_multi_open`）。
    - 判定：無 daemon 行程 → `ok=True`（on-demand 模式正常，不掛入
      `DOCTOR_ADVISORY_CHECKS` 是因為「有行程但連不上」這個真正異常必須拉低整體 `ok`，
      而非被 advisory 吞掉）；有行程且本 client 解析到的 endpoint 連不上 → `ok=False`，
      `detail` 同時列出本 client 解析到的路徑（含來源）與實際執行中 daemon 綁定的路徑。
-3. **`daemon start` on-demand spawn 防線**（`cli._run_daemon_start`）：既有的「探測
-   `_resolve_endpoint(args)` 是否已有健康 daemon」冪等路徑之後、實際 `subprocess.Popen`
-   spawn 之前，新增 `cli._find_conflicting_daemon(sock)`——ground-truth 直接掃 `/proc`
+3. **`daemon start` on-demand spawn 防線**（`crates/sw-cli/src/commands/daemon_cmd.rs`）：
+   先探測解析到的 endpoint 是否已有健康 daemon（冪等），spawn 之前再以
+   `find_conflicting_daemon` 檢查——ground-truth 直接掃 `/proc`
    （不依賴 `config.yaml`，因為後者正是本 issue 想修的東西，暫時失準時不能拿來當唯一防線）：
    若找到「行程存在且其 `--socket` 與本次 spawn 目標 `sock` 不同」的 `serialwrapd`，回傳
    `error_code=DAEMON_ALREADY_RUNNING_ELSEWHERE`（訊息帶出兩個路徑與修復提示），
    `rc=2`、不 spawn。新增 CLI flag `--force-spawn` 可跳過此防線；與目標 `sock` 相同的既有
    daemon 不算衝突（既有冪等探測已經處理）。
 
-**已知邊界**：`--force-spawn` 是使用者顯式的逃生門，不做進一步限制；`_find_conflicting_daemon`
+**已知邊界**：`--force-spawn` 是使用者顯式的逃生門，不做進一步限制；`find_conflicting_daemon`
 在找到第一個 socket 不同的行程即回傳，多個既有 daemon 並存時只回報其中一個（診斷已足夠指向
 「有衝突」，逐一列舉留給 `serialwrap daemon status` 的 `multi_open_detail`）。
 
 ### 8.6 human console 就緒檢查組（#149）
 
-`serialwrap doctor`（Linux）於 `dialout` 之後、`systemd` 之前新增三項純 `fx.which()`
-查表檢查（advisory，缺席不拉低整體 `ok`，與 `devices`／`systemd` 同哲學）：
+`serialwrap doctor`（Linux）於 `dialout` 之後、`systemd` 之前新增三項只查 PATH 的
+檢查（advisory，缺席不拉低整體 `ok`，與 `devices`／`systemd` 同哲學）：
 
 - `serialwrap_minicom_on_path`：broker minicom wrapper 本體（`serialwrap setup` 物化到
   `~/.local/bin/serialwrap-minicom`）是否在 PATH。
@@ -972,28 +1006,23 @@ quiet 與開機證據等待自然到期時，由到期後第一個事件記錄 `
 
 ### 8.7 程式碼指紋與升級後 daemon 換新碼（build fingerprint）
 
-**根因**：版本字串只來自 `VERSION`，release、分支 build、main 全印同一個 `0.3.2`；而
-`pipx install --force` 之後 `serialwrap setup` 的同模式刷新只重寫 unit／`daemon-reload`／
+**根因**：版本字串只來自 `VERSION`，release、分支 build、main 全印同一個版本；而
+重新安裝之後 `serialwrap setup` 的同模式刷新只重寫 unit／`daemon-reload`／
 `enable`、從不 `start`，模式轉換送的 `systemctl start` 在服務已 active 時也是 no-op——
 正在跑的 daemon 靜默沿用舊碼，外面看不出來，也無從用版本比對抓到。
 
-**指紋定義**（`sw_core/version.py` 的 `compute_code_fingerprint()`）：對 `sw_core/**/*.py`
-（含 `event_engine`、`assets/__init__.py`）依相對路徑排序後，逐檔把「相對路徑、長度、內容」
-餵進 sha256，取前 12 碼十六進位。不含 `sw_core/assets/` 下的 skill／profile／shell wrapper
-（改文件或範本不需重啟 daemon，納入只會製造假警報）、不含 `__pycache__`、不含 `VERSION`
-（版本另有比對）。wheel 安裝與 git checkout 讀到相同的 `.py` 位元組，所以同一個 commit 在兩處
-指紋一致。找不到任何 `.py`（PyInstaller 凍結包）或有檔案讀不到時為 `None`，一律視為「無從
-比對」而靜默略過、不當作不一致。
+**指紋定義**：安裝包內 `serialwrapd` 執行檔 sha256 的前 12 碼十六進位。建包（`scripts/rust/mkbundle.sh`）時
+寫入 `release-manifest.json` 的 `components.daemon.code_fingerprint`，並嵌入 CLI。profile、skill 與
+`VERSION` 不列入（改文件或範本不需重啟 daemon）。讀不到 manifest 或指紋時視為「無從比對」，靜默略過、
+不當作不一致。
 
 **三個 surface**：
 
-- **daemon**：`SerialwrapService` 建立時算一次、常駐（代表「daemon 啟動當下載入的程式碼」）。
-  `health.status`（`daemon status`）回 `code_fingerprint` 與 `code_path`（daemon 載入的
-  `sw_core` 目錄）；`rpc()` wrapper 對**每個** RPC 回應 `setdefault` 帶 `code_fingerprint`
-  （與 #154 的 `version` 同機制，不逐一 handler 加），算不出時略過該欄位。
-- **CLI `--version`**：印 `serialwrap 0.3.2 (code 1a2b3c4d5e6f)`；只在被問 `--version` 時才
-  算（argparse 自訂 action，一般子命令不為它多讀一次原始碼）。
-- **client↔daemon 比對**（`cli._warn_version_mismatch`）：版本字串不同 → 既有的版本警告
+- **daemon**：啟動時從 manifest 讀一次、常駐（`crates/sw-daemon/src/code_identity.rs`）。
+  `health.status`（`daemon status`）回 `code_fingerprint` 與 `code_path`（該版本的安裝目錄）；
+  **每個** RPC 回應都帶 `code_fingerprint`，讀不到時略過該欄位。
+- **CLI `--version`**：印 `serialwrap <版本> (code 1a2b3c4d5e6f)`。
+- **client↔daemon 比對**（`output.rs` 的 `warn_version_mismatch_with_fingerprint`）：版本字串不同 → 既有的版本警告
   （只印這一行）；版本相同但 `code_fingerprint` 不同 → stderr 一行
   `serialwrap: client 程式碼 X 與 daemon 程式碼 Y 不一致…請執行 serialwrap service restart`。
   只寫 stderr、exit code 與 stdout JSON 不變。daemon 回應無此欄位（舊 build）或 client 算不出
@@ -1015,7 +1044,7 @@ quiet 與開機證據等待自然到期時，由到期後第一個事件記錄 `
 
   `compared_templates` 與每個缺漏欄位清單皆排序；成功比較時 `reason=null`，不可比較時提供穩定原因分類，不回顯 YAML 原文或值。此 check 是 advisory：不可比較時 check 自身 `ok=false`，但不改 doctor 整體 `ok` 或 exit code，也不表示 daemon 已載入或重新讀取 profile。OD-33 升級判定另依執行前從受版控情境資料選定的政策，要求唯一且可比較的 check、正確 payload，以及實測缺漏映射與固定預期完全相等；不可比較或任何額外／缺少欄位一律 FAIL，不從結果反選政策。p290 的 `p290-template-migration-v1` 僅於管理 profile 目錄中缺欄位的 `platform: prpl` template 精確插入 `timeout_recovery_keys: [CTRL_C]`（含改名 template），不處理 target 或其他平台。既有值（含 `null`）不覆寫，其餘位元組保持不變；檔案遷移失敗時 setup 整體失敗、該檔保持原文並列出已成功檔案，重跑可續行。成功訊息寫入 stderr，不改 setup JSON；降級保留補入欄位。systemd-system 先遷移 `/etc/serialwrap/profiles`，再以 no-clobber 複製新資產。遷移後預期缺漏不含 `timeout_recovery_keys`。
 
-**`serialwrap setup` 的行為**（`cli._run_setup` + `setup_cmd.reconcile(restart_daemon=…)`）：
+**`serialwrap setup` 的行為**（`crates/sw-cli/src/setup_cmd.rs`）：
 以既有的 `health.ping` 探測回應取 daemon 指紋（不多一次 RPC），與本行程（＝剛安裝的版本）比對：
 
 | 情境 | 動作 |
@@ -1050,7 +1079,8 @@ quiet 與開機證據等待自然到期時，由到期後第一個事件記錄 `
 - `serialwrap session console-attach|console-detach|console-list`
 - `serialwrap session interactive-open|interactive-send|interactive-status|interactive-close`
 - `serialwrap session log-start|log-stop|log-status`
-- `serialwrap alias list|set|assign|unassign`
+- `serialwrap alias list|set|assign|unassign`（優先序見下）
+- `serialwrap supervision-mode [set MODE]`（見下）
 - `serialwrap cmd submit|status|result-tail|cancel`
 - `serialwrap file push|pull`
 - `serialwrap log tail-raw|tail-text`
@@ -1079,6 +1109,29 @@ gate、`REMOTE_NOT_SUPPORTED`、`INVALID_ARGS`）且 exit code 非零時：
     （`daemon start`／`daemon stop`／`event`／`remote`／`setup`／`service` 等）
     完全不印 stderr，只讀 stderr 判讀失敗原因的呼叫端（如 testpilot）因此拿到空
     字串或只有 code 沒有原因。現已涵蓋所有「`_print(ok:false)` + 非零 exit」出口。
+
+#### alias 的優先序
+
+動態、pin 與 `RELEASED` session 的 alias 依序取第一個符合者（`crates/sw-core/src/alias_registry.rs`；同一級有多筆時取 `updated_at` 最新，再比名稱）：
+
+1. `alias assign`：指定給裝置（by-id），跟著板子走
+2. `alias set`：指定給 session
+3. 已保存的自動名稱
+4. 新產生的 `<template>+<編號>`
+
+- 所以同一塊板先 `assign` 再 `set`，仍以 `assign` 為準；`alias unassign` 後才輪到下一級。
+- 同一裝置再次 `assign` 時，前一個名稱停用。
+- YAML target 的 session 用 YAML 的 `alias`，不受 `assign` 影響。
+- 名稱與 selector 保留字、其他 session 的 COM 或 session id 相同時回 `INVALID_ARGS`。
+- `assign` 的名稱已屬於別的裝置或 session 時，不搶走：只在該列記下衝突並回 `ok:true`，本裝置改用下一級名稱。
+
+#### supervision-mode
+
+- 不帶參數：印出 `config.yaml` 的 `supervision_mode`，未設定時為 `on-demand`。
+- `set MODE [--with-sudo]`：切換監管方式。Linux 可用 `on-demand`、`systemd-user`、`systemd-system`；Windows 可用 `on-demand`、`windows-task`。不適用於本平台的值回 `INVALID_ARGS`，exit 2。
+- 順序：安全檢查 → 暫停舊模式的自動啟動 → 舊 daemon 交接停止 → 安裝並啟動新模式 → 寫回 `config.yaml` → 恢復自動啟動。
+- daemon 狀態不明或正在燒錄時拒絕，`--force` 也不能略過；帶了 `--force` 的失敗回應附 `force_ignored: true`。
+- 舊 daemon 沒有在期限內結束時回 `TIMEOUT`，並保留自動啟動的暫停，排除原因後重跑同一命令即可。
 
 #### session pin / unpin（動態裝置 profile 持久化，#95）
 
@@ -1211,7 +1264,7 @@ targets:
 - `hard_timeout_s`：命令硬超時
 - `log_dir`：per-profile agent log 目錄，覆寫 `defaults.log_dir`
 - `uart.*`：序列埠參數（baud、data_bits、parity、stop_bits、flow_control、xonxoff）
-- `bootloader_prompts`：bootloader prompt 的 regex 清單（YAML list，內部以 `tuple[str, ...]` 儲存，預設 `()`）。僅接受 `str` 元素；int/null/dict 等非字串元素會被過濾。此欄位供 `self_test` 的 `BOOTLOADER` 分類與 `interactive_open(..., allow_attached=True)` recovery gate 使用；只在 `ATTACHED` 狀態下比對 RX tail 最後一個非空行，並優先於 `ATTACHED_NOT_READY` fallback。支援 Python `re` 語法。範例：
+- `bootloader_prompts`：bootloader prompt 的 regex 清單（YAML list，預設為空）。僅接受 `str` 元素；int/null/dict 等非字串元素會被過濾。此欄位供 `self_test` 的 `BOOTLOADER` 分類與 `interactive_open(..., allow_attached=True)` recovery gate 使用；只在 `ATTACHED` 狀態下比對 RX tail 最後一個非空行，並優先於 `ATTACHED_NOT_READY` fallback。支援 Python `re` 語法。範例：
   ```yaml
   bootloader_prompts:
     - "^CFE> $"       # Broadcom CFE bootloader
@@ -1219,17 +1272,17 @@ targets:
     - "^BCM\\d+>> $"  # Broadcom BCM 系列 bootloader
   ```
 - `boot_done_regex`：開機完成訊號 regex（字串，預設空＝不設）。boot quiet window 期間 RX 命中即提早解除，與 `login_regex`／`prompt_regex` 同列判定，同樣受 `bootloader_prompts` 尾行例外約束；**不參與登入流程**（不會因命中而送帳密）。target 可覆寫。出貨 `prpl-template` 設為 `"Please press Enter to activate this console"`。
-- `timeout_recovery_keys`：命令逾時（以及 `READY` 時的 `session recover`）依序送出的恢復按鍵；YAML list，元素只能是 `CTRL_C`、`CTRL_D` 且不得重複，內部以 `tuple[str, ...]` 儲存。語言層預設 `[CTRL_C]`，出貨 `prpl-template` 明列 `[CTRL_C]`。template 省略或 `null` 取預設；target 省略或 `null` 繼承 template；明確清單完整取代繼承值。`[]` 不送按鍵，未恢復時仍回 `PROMPT_TIMEOUT` 並轉 `ATTACHED`；一般 recovery 一律使 deferred human 輸入失效。只有清單明列 `CTRL_D` 才會送 Ctrl-D，避免預設將已登入 shell 登出。未知鍵名、重複或非 list 在載入時拋 `ValueError`。boot quiet window、passthrough 與 bare human 來源的既有例外不變。
+- `timeout_recovery_keys`：命令逾時（以及 `READY` 時的 `session recover`）依序送出的恢復按鍵；YAML list，元素只能是 `CTRL_C`、`CTRL_D` 且不得重複。語言層預設 `[CTRL_C]`，出貨 `prpl-template` 明列 `[CTRL_C]`。template 省略或 `null` 取預設；target 省略或 `null` 繼承 template；明確清單完整取代繼承值。`[]` 不送按鍵，未恢復時仍回 `PROMPT_TIMEOUT` 並轉 `ATTACHED`；一般 recovery 一律使 deferred human 輸入失效。只有清單明列 `CTRL_D` 才會送 Ctrl-D，避免預設將已登入 shell 登出。未知鍵名、重複或非 list 時載入失敗。boot quiet window、passthrough 與 bare human 來源的既有例外不變。
 
 ### 13.3 Platform 行為
 
-**`platform=shell`**：generic Linux login。可使用 `user_env` / `pass_env` 做帳密。帳密解析採用 **per-session 隔離**：在每次 session attach 時，`sw_core/auth.py` 的 `resolve_session_auth()` 會從 `env_file` 解析帳密（純 Python 解析，不 fork shell），不同 COM / template 可用不同的 `env_file` 指向不同帳密。查找順序為：`env_file` 內的 key → `os.environ` fallback → `username` 欄位。相對路徑會以該 YAML 所在目錄（即 daemon 的 profile-dir，systemd-system 為 `/etc/serialwrap/profiles/`、pipx/XDG 為 `~/.config/serialwrap/profiles/`）解析。若 profile 沒有宣告 `env_file`，帳密仍從 daemon 的 `os.environ` 讀取（向後相容）。若裝置 login prompt 會帶 hostname（例如 `orangepi3 login:`），建議 `login_regex` 使用 `(?mi)^.*login:\\s*$`。若裝置已自動登入並直接出現 prompt，daemon 會略過 login 流程，直接做 `ready_probe`。
+**`platform=shell`**：generic Linux login。可使用 `user_env` / `pass_env` 做帳密。帳密解析採用 **per-session 隔離**：在每次 session attach 時，`crates/sw-core/src/session_auth.rs` 的 `resolve_session_auth()` 會從 `env_file` 解析帳密（自行解析，不 fork shell），不同 COM / template 可用不同的 `env_file` 指向不同帳密。查找順序為：`env_file` 內的 key → daemon 環境變數 fallback → `username` 欄位。相對路徑會以該 YAML 所在目錄（即 daemon 的 profile-dir，systemd-system 為 `/etc/serialwrap/profiles/`、其他模式為 `~/.config/serialwrap/profiles/`）解析。若 profile 沒有宣告 `env_file`，帳密仍從 daemon 的環境變數讀取（向後相容）。若裝置 login prompt 會帶 hostname（例如 `orangepi3 login:`），建議 `login_regex` 使用 `(?mi)^.*login:\\s*$`。若裝置已自動登入並直接出現 prompt，daemon 會略過 login 流程，直接做 `ready_probe`。
 
 **帳密解析狀態與 `CREDENTIALS_UNRESOLVED` 終態（#140）**：`resolve_session_auth()` 除回傳 `SessionAuth` 外，另回一個 `AuthResolution`，其 `reason` 為 `ok` / `env_file_missing` / `env_file_unreadable` / `key_absent` / `not_configured` 之一，並帶「實際解析到的 env_file 絕對路徑」。只要 `username`／`password` 皆非空即為 `ok`（即使 env_file 缺失、只要 `os.environ` 補齊亦然，避免誤擋可用帳密）。當 profile **宣告了帳密來源**（`user_env`／`pass_env`／`env_file` 任一）但 `reason` 非 `ok`（帳密為空）時，login 流程 **不對** `Login:`／`Password:` 送空字串，session 標 `last_error=CREDENTIALS_UNRESOLVED`（與「板子尚未到 login prompt」的 `LOGIN_REQUIRED` 區分），且此為明確終態——自動 reprobe 不再反覆送空帳密，需操作者補帳密後手動 `session attach`／`recover`（或重啟 daemon 重讀 env_file）才重試。進入此態時 daemon 輸出一次 log + WAL 警告（去重），內含 env_file 實際解析絕對路徑與 `reason`，**絕不含帳密值**。profile **未宣告**帳密來源（`not_configured`）者行為完全不變（既有 passwordless/auto-login 路徑不受影響）。
 
 **`platform=bcm`**：Broadcom 原生平台（如 BCM968575）。登入後 target 進入 BCM CLI shell（`>`），需再執行 `post_login_cmd`（通常是 `sh`）才進到 Linux shell（`#`）。`timeout_s` 建議加大（15s+），因 Broadcom 登入流程較慢。
 
-**login FSM 硬化（#174）**：`login_fsm._finalize_ready()` 送出 `post_login_cmd` 前，先以 `login_fsm.matches_login_or_password()` 檢查 rx tail 是否命中該 session 的 `login_regex` / `password_regex`——命中就代表 `prompt_regex` 誤配（例如 BDK login banner 的 `#####` 裝飾線、CEVENT 洪流誤配成 prompt）、`_probe_prompt` 假成功、整段 `_maybe_login` 被跳過，此時**絕不**把 `post_login_cmd` 當帳密送進 login prompt，直接回可行動的 `LOGIN_REQUIRED`。同一檢查也用於**失敗分流**：`POST_LOGIN_CMD_TIMEOUT`／`READY_NONCE_TIMEOUT` 逾時後，若 rx tail 已回到 login/password prompt（憑證錯導致板子重印 `login:`，或前述 guard 仍漏接），改回 `LOGIN_REQUIRED`，不再與「登入成功但指令無回應」擠同一個 timeout 碼；`LOGIN_REQUIRED` 依既有原則永不被 RX_FLOOD 反分類遮蔽（login prompt 可見＝可行動）。所有 login FSM 失敗碼（`login_fsm.LOGIN_FSM_DETAIL_ERRORS`：`LOGIN_REQUIRED`／`LOGIN_PROMPT_TIMEOUT`／`*_PROMPT_TIMEOUT`／`POST_LOGIN_CMD_TIMEOUT`／`READY_NONCE_TIMEOUT`／`USER_ENV_MISSING`／`PASS_ENV_*` 等）在 `session_manager._refine_probe_failure()`（attach/recover/reprobe/自動登入共用的單一 choke point）未被翻轉為 `TRANSPORT_STALL` 時，`last_error_detail` 會帶上失敗當下的 rx tail（`clean_text()` 去控制碼／ANSI 後取最後 300 字元），取代舊行為恆為 `null`。出貨 `brcm-template` 的 `prompt_regex` 亦已錨定行首並排除連續 `#`/`>` 裝飾線（見 §13.2 範例），可用 `serialwrap profile test --profile <name> --sample <file>` 離線驗證 prompt/login/password/bootloader regex 對一段真實 console 文字的匹配結果，不必上板試錯。
+**login FSM 硬化（#174）**：`login_fsm::finalize_ready` 送出 `post_login_cmd` 前，先以 `login_fsm::matches_login_or_password` 檢查 rx tail 是否命中該 session 的 `login_regex` / `password_regex`——命中就代表 `prompt_regex` 誤配（例如 BDK login banner 的 `#####` 裝飾線、CEVENT 洪流誤配成 prompt）、`_probe_prompt` 假成功、整段 `_maybe_login` 被跳過，此時**絕不**把 `post_login_cmd` 當帳密送進 login prompt，直接回可行動的 `LOGIN_REQUIRED`。同一檢查也用於**失敗分流**：`POST_LOGIN_CMD_TIMEOUT`／`READY_NONCE_TIMEOUT` 逾時後，若 rx tail 已回到 login/password prompt（憑證錯導致板子重印 `login:`，或前述 guard 仍漏接），改回 `LOGIN_REQUIRED`，不再與「登入成功但指令無回應」擠同一個 timeout 碼；`LOGIN_REQUIRED` 依既有原則永不被 RX_FLOOD 反分類遮蔽（login prompt 可見＝可行動）。所有 login FSM 失敗碼（`login_fsm.LOGIN_FSM_DETAIL_ERRORS`：`LOGIN_REQUIRED`／`LOGIN_PROMPT_TIMEOUT`／`*_PROMPT_TIMEOUT`／`POST_LOGIN_CMD_TIMEOUT`／`READY_NONCE_TIMEOUT`／`USER_ENV_MISSING`／`PASS_ENV_*` 等）在 `transport_stall::refine_probe_failure`（attach/recover/reprobe/自動登入共用的單一 choke point）未被翻轉為 `TRANSPORT_STALL` 時，`last_error_detail` 會帶上失敗當下的 rx tail（`clean_text()` 去控制碼／ANSI 後取最後 300 字元），取代舊行為恆為 `null`。出貨 `brcm-template` 的 `prompt_regex` 亦已錨定行首並排除連續 `#`/`>` 裝飾線（見 §13.2 範例），可用 `serialwrap profile test --profile <name> --sample <file>` 離線驗證 prompt/login/password/bootloader regex 對一段真實 console 文字的匹配結果，不必上板試錯。
 
 **Rust 0.5.1 差異（BC-11）**：Python 0.4.x 的 `PROMPT_UNAVAILABLE` 仍為 `last_error_detail=null`。Rust 0.5.1 僅在真正 probe 已送出且失敗、probe 前後 raw RX 計數皆為零，且 session 自 attach 起沒有 RX 歷史時附方向提示；取消或 TX 拒絕不附提示。這是 detail 差異，不改 `last_error`、狀態或自動重探資格。提示把收發方向與可能原因分開，零 RX 不足以判定接線、鮑率或 USB 原因，也不證明 DUT 收到了 host TX。
 
@@ -1277,22 +1330,22 @@ targets:
 - `templates` 列表非空（由 `load_profiles()` 從 YAML `profiles` 區段載入）
 - 現有 session 總數未達 `max_sessions`
 
-**偵測流程**（`login_fsm.detect_template()`）：
+**偵測流程**（`login_fsm::detect_template`）：
 
 1. 用預設 UART 參數（115200/8N1）開啟臨時 probe bridge
-2. `bridge.clear_rx_buffer()` + `bridge.send_command("")`（送 `\n`）
+2. 清空 RX 視窗並送 `\n`
 3. 等待 `probe_timeout_s`（預設 3 秒）收集 UART 輸出
-4. 取得 `bridge.rx_tail()` snapshot
+4. 取得 RX 視窗快照
 5. 依序嘗試各 template（passthrough 排最後）：
    - **prompt_regex 匹配** → 立即選定此 template
    - **login_regex 匹配** → 記錄為候選
 6. 若有 login_regex 候選 → 選定第一個匹配的 template
 7. 全不匹配 → 回傳 `None`（caller 使用 passthrough fallback）
 
-**動態 session 建立**（`session_manager._attach_by_id_dynamic()`）：
+**動態 session 建立**（`SessionManager` 的 `attach_dynamic`）：
 
-1. 偵測成功或 fallback 後，呼叫 `_session_from_template()` 建立新 session
-2. `_next_dynamic_com()` 分配 COM 編號（COM0, COM1, ...，跳過已用的）
+1. 偵測成功或 fallback 後，呼叫 `session_from_template_locked` 建立新 session
+2. `next_dynamic_com` 分配 COM 編號（COM0, COM1, ...，跳過已用的）
 3. session_id 格式為 `{profile_name}:{COM}`
 4. 關閉 probe bridge，用偵測到的 template 的 UART 參數重新開啟正式 bridge
 5. 繼續 login/ready 流程
@@ -1322,7 +1375,7 @@ targets:
 ## 14. 驗收標準
 
 - line mode 命令完成後 `stdout` 正確回填
-- 含 `\n` 的命令被 `arbiter.submit()` 拒絕，回傳 `CMD_CONTAINS_NEWLINE`
+- 含 `\n` 的命令在 submit 時被拒絕，回傳 `CMD_CONTAINS_NEWLINE`
 - background mode 可用 `result-tail` 取得後續 chunk
 - background capture 建立前的 `result-tail` 回傳 `from_seq=0, last_seq=0` sentinel
 - prompt timeout 後 `result-tail` 仍可查 terminal status / error_code 與已緩衝 chunk
