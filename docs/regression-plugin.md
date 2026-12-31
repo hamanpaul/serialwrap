@@ -307,6 +307,9 @@ profile 行長預算後，F7 需使用對應版本重新執行；受影響板須
 |---|---|---|
 | `f4-background-result-tail-consistent` | **預期 PASS**（#159 已修，常駐回歸防線；若重現紅燈須經擁有者核准後依 §11.4 登記 XFAIL 哨兵，含 issue、失敗特徵、期限） | #159：background quiet-window 對快速完成命令整段吞輸出且回 `lost: False`；case 曾正確抓到此產品缺陷，**勿改 oracle 遷就**。修復後 case 轉綠並常駐。Stage 0 bench 實跑結果屬 BLOCKED-OWNER（TST-D-6） |
 | `f7-binary-roundtrip-md5`／`f7-larger-file-not-truncated` | 逐板嘗試；兩板皆 SKIP `target_tool_missing`（誠實判定） | **#166 根因翻案**：傳輸層無罪（手工 base64 往返 md5 完全一致），**兩塊 bench 板都沒有 `base64`**（PATH 與 busybox applet 皆無；`md5sum`／`openssl` 有）——協定硬依賴 `base64` 才是根因。先前 COM0「工具齊全」是探測 sentinel 誤判（命令本文含 `TOOLS_OK`、回顯即恆真，已改用 `TOOLS_$((6*7))`）。另附帶：prpl console 有 **505 字元單行上限**（超過即靜默截斷、status 仍 done），是 chunk 512 撞 `TRANSFER_ECHO_STALL` 的原因 |
+| `f9-spontaneous-reboot-agent-gated` | 常駐防線（#162 已修，預期綠） | 原 #162 紅燈哨兵：連續重開機後延遲 banner 污染後續命令 stdout（quiet 清空判定過早）。#162 修復＝quiet 清空改綁 READY 再確認（`ready_reconfirm_pending`＋reprobe 確認 probe 消耗 askconsole banner），`_wait_quiet_cleared` 已加等 pending 歸 False；本 case 轉為常駐防線，再紅即回歸 |
+| `f9-reboot-stale-ready` | 寫成後尚未上板跑過 | #162 延伸（非同步 reboot 的 stale-READY）：單獨 `reboot` 後 prompt 立刻回來但板子 shutdown 很慢（IB8 banner 在 +17～26s），舊 shell 會應答確認 probe 的 nonce。case 於 reboot 後以 1 秒週期送 boot_id 讀取：banner 前須被 `AUTOBOOT_QUIET` 擋下，讀到 reboot 前的 boot_id 即 FAIL（`stale_ready_old_boot_id`），最終 boot_id 改變並回真 READY。|
+| （bench 事實）COM1 bcm 板 | — | busybox 映像未編入 `base64` applet——F7 逐板 fallback 的「bcm 實證 #157」客觀上不可行（`target_tool_missing` 為真實板端限制，非探測 bug；`md5sum` 存在）|
 
 #156（recover CTRL_C 路徑不 flush 佇列）已修——根因＝`SessionManager` 無管道通知
 `CommandArbiter` flush，新增 `on_command_flush` callback 補上該分支（`session_manager.py`
@@ -315,9 +318,6 @@ profile 行長預算後，F7 需使用對應版本重新執行；受影響板須
 RX 視窗修剪破壞 offset 語意（絕對偏移記帳根治）：`f2-history-bounded-rss` 已收緊為零容忍
 （任一輪未 done 即 FAIL），並新增決定性重演 case `f2-rx-window-crossing-prompt`。其餘 issue
 修復後可收緊對應 oracle。
-| `f9-spontaneous-reboot-agent-gated` | 常駐防線（#162 已修，預期綠） | 原 #162 紅燈哨兵：連續重開機後延遲 banner 污染後續命令 stdout（quiet 清空判定過早）。#162 修復＝quiet 清空改綁 READY 再確認（`ready_reconfirm_pending`＋reprobe 確認 probe 消耗 askconsole banner），`_wait_quiet_cleared` 已加等 pending 歸 False；本 case 轉為常駐防線，再紅即回歸 |
-| `f9-reboot-stale-ready` | 寫成後尚未上板跑過 | #162 延伸（非同步 reboot 的 stale-READY）：單獨 `reboot` 後 prompt 立刻回來但板子 shutdown 很慢（IB8 banner 在 +17～26s），舊 shell 會應答確認 probe 的 nonce。case 於 reboot 後以 1 秒週期送 boot_id 讀取：banner 前須被 `AUTOBOOT_QUIET` 擋下，讀到 reboot 前的 boot_id 即 FAIL（`stale_ready_old_boot_id`），最終 boot_id 改變並回真 READY。|
-| （bench 事實）COM1 bcm 板 | — | busybox 映像未編入 `base64` applet——F7 逐板 fallback 的「bcm 實證 #157」客觀上不可行（`target_tool_missing` 為真實板端限制，非探測 bug；`md5sum` 存在）|
 
 
 ## 部署後置檢查（實機環境）

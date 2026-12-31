@@ -7,5 +7,3 @@ exclude:
   - rust-refactor/inventory
   - rust-refactor/plans
   - rust-refactor/reviews/p7-evidence
-  # 轉檔（kramdown）會卡在這個檔案，整站因此建不完；排除後約 12 秒建完。
-  - rust-refactor/reviews/r2f2d4-case-map.md
