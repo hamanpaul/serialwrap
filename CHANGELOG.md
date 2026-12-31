@@ -4,6 +4,99 @@
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-31
+
+### 重點
+
+1.0.0 完成改用 Rust：daemon 與 CLI 全部是 Rust，安裝包不再包含 Python。產品程式碼與 0.5.4 相同，改變的是安裝包內容與安裝方式。
+
+**改變**
+
+- 主機不再需要安裝 Python（Linux 安裝或退回 0.5.x 以前的版本除外）。
+- 不再提供 Python wheel，也不再提供獨立的 `serialwrap.exe` 與 `serialwrapd.exe`。請改用 Linux 安裝包或 Windows zip。
+
+**從舊版升級**
+
+- Linux：執行新版 `install.sh`。舊的 pipx `serialwrap` 會在安裝成功後自動移除；仍在使用中或無法確認時會保留並說明原因。
+- Windows：解開 zip 後執行其中的 `serialwrap.exe setup`。setup 會停止舊 daemon，但不會刪除舊的 pip／pipx 套件與獨立 exe，請依 [Windows 指南](https://github.com/hamanpaul/serialwrap/blob/v1.0.0/docs/rust-refactor/deploy/windows-install-update-rollback.md)手動移除。
+- 升級前先關閉互動 console。設定、profiles、狀態與 WAL 都會保留。
+
+**退回舊版**
+
+- 執行 `serialwrap setup --rollback`，會退回 CLI、daemon 與監管設定。
+- minicom 包裝腳本、agent skill 說明與預設 profile 會留在 1.0.0 的內容。
+- Linux 退回 0.5.x 需要主機的 `/usr/bin/python3.12`。
+
+**已知問題**
+
+- console 一直有輸出時，`background` 擷取不會結束，64 份上限因此失效；這種情況請改用 `line`（issue 462）。
+- 執行 `line` 命令後，daemon 記憶體會小幅持續增加，24 小時容器長跑約每天 0.5 MB（issue 463）。
+- `bcm` 板子開機途中可能提早判為 `READY`，此時送出的命令逾時後會送 Ctrl-C；請等開機完成再送命令（issue 467）。
+- 重開板子時若有命令在執行，要等它逾時才會再確認 `READY`；實測約 103 秒，沒有在途命令時約 35 秒（issue 468）。
+
+**尚未驗證**
+
+- Windows 沒有做 Python 版與 Rust 版的逐案實機對照。
+- 沒有做 72 小時監管測試。
+- Linux 的實板對照在兩塊板子上各跑一輪，用的是同一份產品程式碼的自建安裝包，不是這次發布的檔案。
+
+---
+
+### Highlights
+
+1.0.0 completes the move to Rust: the daemon and the CLI are both Rust, and the packages no longer contain Python. The product code is the same as 0.5.4; what changes is the package contents and how you install.
+
+**Changes**
+
+- The host no longer needs Python, except to install or roll back to 0.5.x or earlier on Linux.
+- Releases no longer include a Python wheel or the standalone `serialwrap.exe` and `serialwrapd.exe`. Use the Linux package or the Windows zip.
+
+**Upgrading**
+
+- Linux: run the new `install.sh`. It removes an old pipx `serialwrap` after a successful install, and keeps it with an explanation if it is still in use or cannot be identified.
+- Windows: unpack the zip and run its `serialwrap.exe setup`. Setup stops the old daemon but does not delete old pip or pipx packages or standalone executables; remove them by following the [Windows guide](https://github.com/hamanpaul/serialwrap/blob/v1.0.0/docs/rust-refactor/deploy/windows-install-update-rollback.md) (Traditional Chinese).
+- Close interactive consoles first. Your configuration, profiles, state and WAL are kept.
+
+**Rolling back**
+
+- Run `serialwrap setup --rollback`. It restores the CLI, the daemon and the supervision settings.
+- The minicom wrapper scripts, the agent skill text and the default profiles stay at 1.0.0.
+- On Linux, rolling back to 0.5.x needs `/usr/bin/python3.12` on the host.
+
+**Known issues**
+
+- While a console keeps printing, `background` captures never finish, so the limit of 64 has no effect. Use `line` in that case (issue 462).
+- Daemon memory grows slightly after `line` commands, about 0.5 MB per day in a 24-hour container run (issue 463).
+- A `bcm` board may be reported `READY` too early while it boots, and a command that then times out sends Ctrl-C. Wait until the board has booted (issue 467).
+- If a command is running when a board reboots, `READY` is checked again only after that command times out: about 103 seconds, compared with 35 seconds without one (issue 468).
+
+**Not verified**
+
+- No case-by-case comparison of the Python and Rust versions on real Windows hardware.
+- No 72-hour supervision test.
+- The Linux comparison ran once on each of two physical boards, using our own build of the same product code, not the released files.
+
+<!-- release-page-end -->
+
+### Added
+- Stage 3 測試工具新增 `python3 -m tools.stage3 bench-dut reset|fingerprint`：重開實機測試板並以板端 boot ID（或 uptime）證明已重開，以及讀取板子的核心與發行版本，供 A/B 比對使用。每塊板都必須指定板號，重開前先向板子核對，不符就一塊都不重開；拒絕正式 daemon 的 socket，每塊板最多送一次重開。不影響產品程式。
+- 發布流程依 `packaging/python_daemon_retirement.json` 的 `retired` 選擇安裝包形狀：`false` 為 Stage 2；`true` 時 Linux 與 Windows 都建出不含 Python daemon 與 Python runtime 的 Stage 3 包，資產驗證只接受與該開關相符的一種。`mkbundle-windows.ps1` 新增 `-Stage 3`，並在退役後拒絕建出舊形狀的正式包。
+  `mkbundle.sh --stage 3` 的 manifest 補上 `components.daemon.state_schema`，由 0.5.x 升級不再被 `state_schema_incompatible` 拒絕。
+  `install.sh` 改依實際取得的包決定是否需要 `/usr/bin/python3.12`：0.5.x 以前仍在下載前檢查；之後的版本只有明確標記不含 Python daemon 的包可免，其餘一律在執行 setup 前停止且不改動任何東西。
+  `install.sh` 安裝不含 Python daemon 的版本成功後，會自動移除舊的 pipx `serialwrap` 安裝：先確認那個目錄是 pipx 安裝的 serialwrap 且沒有行程使用，改名後再查一次才刪除，只刪這一個目錄。入口未指向新版本、仍在使用中或無法確認時保留並說明原因。安裝 0.5.x 以前的版本維持只提示。
+  `retired: true` 時正式版發布流程不再建置 Python wheel 與 `serialwrap.exe`／`serialwrapd.exe` 兩個 PyInstaller 執行檔，且驗證通過後停在草稿，由擁有者核准後手動公開；`false` 時照舊。
+
+### Removed
+- 安裝包不再包含 Python daemon、Python CLI 與 Python runtime，主機也不需要安裝 Python（安裝或退回 0.5.x 以前的 Linux 版本除外）。`packaging/python_daemon_retirement.json` 改為 `retired: true`，自 1.0.0 起生效。
+  不再發布 Python wheel，也不再發布獨立的 `serialwrap.exe` 與 `serialwrapd.exe`。
+
+### Fixed
+- 回歸案例 `f11-flood-probe-classified` 的洪水改為佔住前景 shell、忽略 Ctrl-C，並在 90 秒後自己結束。原本放在背景時 shell 仍會回應，輸出較慢的板子每次探測都擠得過去，只能記為 SKIP。洪水中沒有觀察到 `RX_FLOOD` 分類時不再記為 PASS。
+  `f5-deferred-dropped-after-reboot` 在在途命令結束後再掃一次 WAL，沒有取得命令終態時不記為 PASS。
+- 回歸案例 `f5-deferred-dropped-after-reboot` 的在途命令改為撐過板子真正重開的時刻。有些板子的 `reboot` 會先印提示符、數秒後才重開，關機時的 SIGTERM 也會先結束一般命令，原本的命令因此提早結束，按鍵正常送給舊 shell 卻被誤判成重開後回放。判定標準不變。
+- 實機案例 `p1-cmd-file` 的板端工具探測改為 `base64` 或 `openssl` 其一可用即可，與產品行為一致；原本只認 `base64`，在只有 `openssl` 的板子上一律 SKIP。檔案由 256 KiB 改為 64 KiB，Python daemon 的 RX 視窗才放得下；分段改為 192 bytes，避開 prplOS console 約 505 字元的單行上限；時限改為 300 秒。另外檢查 `file pull` 的結果，以及傳檔期間每次狀態查詢都有回答。
+  `rm-live-*` 的對端容器在設有 `SERIALWRAP_CLI_BUNDLE_DIR` 時掛入受測安裝包並使用它的 CLI，與 `rm-topo-*` 一致，不再要求映像內建 `serialwrap`。
+
 ## [0.5.4] - 2026-12-30
 
 ### Fixed
