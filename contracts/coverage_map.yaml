@@ -1922,6 +1922,34 @@ entries:
     - cargo:sw-core::i467_ready_nonce_output::i467_unechoed_output_after_text_on_the_same_line_is_ready
     - cargo:sw-daemon::i467_boot_echo_only_e2e::i467_reboot_of_ready_board_is_not_reconfirmed_by_echo
     owner_phase: P7
+  bc:BC-54:
+    nodeids:
+    - cargo:sw-core::i363_quiet_starvation::i474_h01_glued_prompt_with_split_batches_completes_after_cap
+    - cargo:sw-core::i363_quiet_starvation::i474_h02_prompt_in_its_own_batch_with_split_batches_completes_after_cap
+    - cargo:sw-core::i363_quiet_starvation::i474_h03_raw_rx_awaiting_publication_does_not_block_adoption
+    - cargo:sw-core::i363_quiet_starvation::i474_h03_rx_arriving_during_every_decision_does_not_block_adoption
+    - cargo:sw-core::i363_quiet_starvation::i474_h03_rx_arriving_during_every_decision_does_not_block_whole_line_batches
+    - cargo:sw-core::i363_quiet_starvation::i474_h04_progress_dots_without_newline_never_complete
+    - cargo:sw-core::i363_quiet_starvation::i474_h04_unfinished_question_after_prompt_like_line_is_still_rescued
+    - cargo:sw-core::i363_quiet_starvation::i474_h05_quiet_half_line_restarts_the_cap
+    - cargo:sw-core::i363_quiet_starvation::i474_h06_literal_not_at_line_start_never_completes
+    - cargo:sw-core::i363_quiet_starvation::i474_h07_loose_regex_without_literal_never_completes
+    - cargo:sw-core::i363_quiet_starvation::i474_h08_partly_shown_redraw_does_not_start_the_cap
+    - cargo:sw-core::i363_quiet_starvation::i474_h08_redrawn_echo_is_not_a_prompt
+    - cargo:sw-core::i363_quiet_starvation::i474_h09_human_signal_vetoes_split_batches
+    - cargo:sw-core::i363_quiet_starvation::i474_h10_transcript_output_longer_than_cap_known_limit
+    - cargo:sw-core::i363_quiet_starvation::i474_h11_newline_led_half_lines_complete_after_cap
+    - cargo:sw-core::i363_quiet_starvation::i474_h12_late_prompt_of_previous_command_never_completes
+    - cargo:sw-core::i363_quiet_starvation::i474_h13_output_equal_to_command_prefix_still_completes
+    - cargo:sw-core::i363_quiet_starvation::i474_h14_prompt_after_echo_may_belong_to_previous_command
+    - cargo:sw-core::i363_quiet_starvation::i474_h15_prompt_after_full_redraw_completes_after_cap
+    - cargo:sw-core::i363_quiet_starvation::i474_h16_late_waiter_adopts_the_same_content
+    - cargo:sw-core::i363_quiet_starvation::i474_h17_late_prompt_does_not_start_the_cap
+    - cargo:sw-core::i363_quiet_starvation::i474_h18_redraw_of_a_longer_command_is_not_this_command
+    - cargo:sw-core::i363_quiet_starvation::i474_h19_cancelled_human_input_restarts_the_cap
+    - cargo:sw-core::i363_quiet_starvation::i474_h20_latest_prompt_line_is_the_one_removed
+    - cargo:sw-core::i363_quiet_starvation::i474_h21_epoch_change_before_adoption_drops_the_cut
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -4894,6 +4922,7 @@ l1_only_approvals:
   "bc:BC-51": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-51 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-52": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-52 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-53": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-53 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-54": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-54 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
