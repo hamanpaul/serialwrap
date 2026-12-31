@@ -16,6 +16,7 @@ import hashlib
 import http.server
 import io
 import json
+import re
 import lzma
 import os
 import shutil
@@ -510,21 +511,19 @@ def test_no_pipx_hint_without_legacy_install(env, tmp_path):
 
 # ---------- 退役包（1.0.0 起）安裝成功後移除舊 pipx 安裝 ----------
 #
-# 規則表（只在本次安裝的是退役包、且 setup rc=0 時進入；安裝結果只有「新入口救不回來」才會改變）：
+# 規則表（只在本次安裝的是退役包、且 setup rc=0 時進入；清理結果不改變安裝結果）：
 #
 # | 情況                                              | 舊 venv | 說明                                   |
 # |---------------------------------------------------|---------|----------------------------------------|
-# | 入口已指向新包、venv 沒人用、有 pipx               | 移除    | `pipx uninstall`，PIPX_HOME 指向該 venv |
-# | 同上、沒有 pipx                                    | 移除    | 只刪核對過的 venv 目錄                 |
-# | 裝 0.5.x（非退役包）                               | 保留    | 維持只提示                             |
+# | 入口已指向新包、venv 沒人用、確認是 serialwrap     | 移除    | 有無 pipx 都直接刪目錄，不呼叫 uninstall |
+# | 裝 0.5.x（非退役包）或開發用候選包                 | 保留    | 維持只提示／不處理                     |
 # | setup 失敗                                         | 保留    | rc 原樣透傳                            |
 # | 任一入口不是新包、`--version` 不符                 | 保留    | 說明原因                               |
-# | 有行程使用該 venv                                  | 保留    | 說明原因                               |
-# | venv 是 symlink、實際路徑不是 venvs/serialwrap     | 保留    | 有無 pipx 都一樣                       |
-# | 沒有 pipx 且 venv 內沒有 sw_core                   | 保留    | 無法確認是 serialwrap                  |
-# | pipx uninstall 失敗                                | 保留    | 不改用刪目錄                           |
-# | pipx 刪掉或改掉新入口                              | 照結果  | 還原入口；還原不了才 rc=1              |
-# | 沒有舊安裝                                         | —       | 不輸出、不呼叫 uninstall               |
+# | 有行程使用該 venv（含以相對路徑啟動）              | 保留    | 說明原因                               |
+# | venv 是 symlink、實際路徑不是 venvs/serialwrap     | 保留    | 說明原因                               |
+# | 缺 pipx_metadata.json、主套件不符或沒有 sw_core    | 保留    | 無法確認是 serialwrap                  |
+# | 目錄無法改名                                       | 保留    | 不刪                                   |
+# | 沒有舊安裝                                         | —       | 不輸出                                 |
 
 INSTALLING_SETUP = """#!/usr/bin/env bash
 # 假退役包的 CLI：setup 會安裝到 HOME 並把入口指向新版本；FAKE_ENTRIES 決定實際接管哪些入口。
@@ -542,13 +541,9 @@ for name in ${FAKE_ENTRIES-serialwrap serialwrapd}; do
 done
 """
 
-UNINSTALLING_PIPX = """#!/usr/bin/env bash
-# 假 pipx：uninstall 只刪 PIPX_HOME 底下的 venv；FAKE_PIPX_DROPS 額外刪掉的入口、FAKE_PIPX_RC 模擬失敗。
-printf '%s|%s\\n' "$*" "${PIPX_HOME:-}" >> "$FAKE_PIPX_LOG"
-[[ "$1" == uninstall ]] || exit 0
-for name in ${FAKE_PIPX_DROPS:-}; do rm -f -- "$HOME/.local/bin/$name"; done
-[[ "${FAKE_PIPX_RC:-0}" == 0 ]] || exit "$FAKE_PIPX_RC"
-rm -r -- "$PIPX_HOME/venvs/$2"
+RECORDING_PIPX = """#!/usr/bin/env bash
+# 假 pipx：只記錄呼叫；清理不得呼叫 uninstall（真的 pipx 會連新版入口一起刪）。
+printf '%s\\n' "$*" >> "$FAKE_PIPX_LOG"
 """
 
 
@@ -565,6 +560,8 @@ class _Legacy:
         self.venv = env.home / pipx_home / "venvs" / "serialwrap"
         _write_exec(self.venv / "bin" / "serialwrapd", "#!/bin/sh\n")
         (self.venv / "lib" / "python3.12" / "site-packages" / "sw_core").mkdir(parents=True)
+        (self.venv / "pipx_metadata.json").write_text(
+            json.dumps({"main_package": {"package": "serialwrap"}}, indent=4), encoding="utf-8")
         self.bin = env.home / ".local" / "bin"
         self.bin.mkdir(parents=True)
         for name in ("serialwrap", "serialwrapd"):
@@ -582,7 +579,7 @@ class _Legacy:
             path.write_text(path.name, encoding="utf-8")
         self.extra = {"FAKE_BUNDLE": str(self.bundle), **NO_PYTHON}
         if pipx:
-            _write_exec(env.stub_bin / "pipx", UNINSTALLING_PIPX)
+            _write_exec(env.stub_bin / "pipx", RECORDING_PIPX)
         else:
             # host 可能裝了 pipx：/usr/bin 的其他指令照常可用，只拿掉它。
             nopipx = env.tmp / "bin-without-pipx"
@@ -617,19 +614,20 @@ class _Legacy:
 @pytest.mark.parametrize("pipx", [True, False], ids=["pipx", "no_pipx"])
 @pytest.mark.parametrize("location", ["share", "local", "custom"])
 def test_retired_install_removes_legacy_pipx_venv(env, location, pipx):
-    home = {"share": ".local/share/pipx", "local": ".local/pipx", "custom": "my pipx"}[location]
+    home = {"share": ".local/share/pipx", "local": ".local/pipx", "custom": "my [ab] pipx"}[location]
     legacy = _Legacy(env, home, pipx=pipx)
     r = legacy.run(**({"PIPX_HOME": str(env.home / home)} if location == "custom" else {}))
     assert r.returncode == 0, _out(r)
     assert not legacy.venv.exists()
-    assert legacy.uninstalls() == ([f"uninstall serialwrap|{env.home / home}"] if pipx else [])
+    assert legacy.uninstalls() == []
+    assert not list(legacy.venv.parent.glob(".serialwrap-removing*"))
     assert "已移除舊版 pipx 安裝" in _out(r)
     legacy.assert_unrelated_kept()
     legacy.assert_entries_new()
 
 
 def test_retired_install_removes_every_known_legacy_location(env):
-    """pipx 自己只認一個 PIPX_HOME；兩個預設位置都有舊安裝時要逐一指定。"""
+    """兩個預設位置都有舊安裝時都要移除。"""
     legacy = _Legacy(env)
     second = env.home / ".local" / "pipx" / "venvs" / "serialwrap"
     shutil.copytree(legacy.venv, second)
@@ -644,7 +642,7 @@ def test_retired_install_same_location_through_symlink_is_removed_once(env):
     (env.home / ".local" / "pipx").symlink_to(env.home / ".local" / "share" / "pipx")
     r = legacy.run()
     assert r.returncode == 0, _out(r)
-    assert not legacy.venv.exists() and len(legacy.uninstalls()) == 1
+    assert not legacy.venv.exists() and _out(r).count("已移除舊版 pipx 安裝") == 1
 
 
 @pytest.mark.parametrize("pipx", [True, False], ids=["pipx", "no_pipx"])
@@ -676,20 +674,22 @@ def test_legacy_install_kept_when_entry_is_another_bundle_version(env):
 
 
 @pytest.mark.parametrize("pipx", [True, False], ids=["pipx", "no_pipx"])
-@pytest.mark.parametrize("use", ["argv", "cwd"])
+@pytest.mark.parametrize("use", ["argv", "cwd", "relative_argv", "open_file"])
 def test_legacy_install_kept_while_a_process_uses_it(env, use, pipx):
     legacy = _Legacy(env, pipx=pipx)
     python = legacy.venv / "bin" / "python"
     python.symlink_to("/usr/bin/sleep")  # venv 的 python 也是指向系統直譯器的 symlink：exe 看不出 venv
-    proc = subprocess.Popen(
-        [str(python) if use == "argv" else "/usr/bin/sleep", "60"], cwd=str(legacy.venv if use == "cwd" else env.tmp))
+    argv = {"argv": [str(python), "60"], "relative_argv": ["venvs/serialwrap/bin/python", "60"]}.get(use, ["/usr/bin/sleep", "60"])
+    cwd = {"cwd": legacy.venv, "relative_argv": legacy.venv.parent.parent}.get(use, env.tmp)
+    with (legacy.venv / "pipx_metadata.json").open(encoding="utf-8") as held:
+        proc = subprocess.Popen(argv, cwd=str(cwd), stdin=held if use == "open_file" else subprocess.DEVNULL)
     try:
         r = legacy.run()
     finally:
         proc.kill()
         proc.wait()
     legacy.assert_kept(r, "使用中")
-    assert str(proc.pid) in _out(r)
+    assert re.search(rf"\b{proc.pid}\b", _out(r)), _out(r)
     assert legacy.uninstalls() == []
 
 
@@ -705,36 +705,64 @@ def test_symlinked_legacy_venv_is_never_removed(env, level, pipx):
     assert link.is_symlink() and legacy.uninstalls() == []
 
 
-def test_unidentified_venv_is_not_deleted_without_pipx(env):
-    legacy = _Legacy(env, pipx=False)
+@pytest.mark.parametrize("pipx", [True, False], ids=["pipx", "no_pipx"])
+@pytest.mark.parametrize("defect", ["no_sw_core", "no_metadata", "other_package"])
+def test_unidentified_venv_is_never_deleted(env, defect, pipx):
+    """同名目錄不代表是 serialwrap；有沒有 pipx 都要先確認身分。"""
+    legacy = _Legacy(env, pipx=pipx)
+    metadata = legacy.venv / "pipx_metadata.json"
+    if defect == "no_sw_core":
+        (legacy.venv / "lib" / "python3.12" / "site-packages" / "sw_core").rmdir()
+    elif defect == "no_metadata":
+        metadata.unlink()
+    else:
+        metadata.write_text('{"main_package": {"package": "other"}}', encoding="utf-8")
+    legacy.assert_kept(legacy.run(), "無法確認")
+    assert legacy.uninstalls() == []
+
+
+def test_pipx_home_is_not_expanded_as_a_pattern(env):
+    """PIPX_HOME 含 [] 時不得比對到鄰近目錄的 sw_core。"""
+    legacy = _Legacy(env, "pipx-[ab]")
+    shutil.copytree(legacy.venv, env.home / "pipx-a" / "venvs" / "serialwrap")
     (legacy.venv / "lib" / "python3.12" / "site-packages" / "sw_core").rmdir()
-    legacy.assert_kept(legacy.run(), "sw_core")
+    legacy.assert_kept(legacy.run(PIPX_HOME=str(env.home / "pipx-[ab]")), "無法確認")
 
 
-@pytest.mark.parametrize("drops", ["", "serialwrap serialwrapd"], ids=["entries_intact", "entries_dropped"])
-def test_failed_pipx_uninstall_keeps_venv_and_install_result(env, drops):
+def test_dev_candidate_never_removes_legacy_install(env):
     legacy = _Legacy(env)
-    legacy.assert_kept(legacy.run(FAKE_PIPX_RC="1", FAKE_PIPX_DROPS=drops), "pipx uninstall")
-    legacy.assert_entries_new()
-
-
-@pytest.mark.parametrize("drops", ["serialwrap", "serialwrapd", "serialwrap serialwrapd"])
-def test_entries_dropped_by_pipx_uninstall_are_restored(env, drops):
-    legacy = _Legacy(env)
-    r = legacy.run(FAKE_PIPX_DROPS=drops)
+    manifest = json.dumps({**json.loads(RETIRED_MANIFEST), "dev_build": True}, indent=2)
+    (legacy.bundle / "versions" / FUTURE / "release-manifest.json").write_text(manifest, encoding="utf-8")
+    python = env.tmp / "python3.12"
+    _write_exec(python, "#!/bin/sh\n")
+    r = legacy.run(SERIALWRAP_INSTALL_PYTHON312=str(python))
     assert r.returncode == 0, _out(r)
-    assert not legacy.venv.exists()
-    legacy.assert_entries_new()
-    assert "還原" in _out(r)
+    assert (legacy.venv / "bin" / "serialwrapd").is_file() and "已移除" not in _out(r)
 
 
-def test_unrecoverable_entry_is_reported_as_failure(env):
-    """移除後新入口無法執行時不得回報成功。"""
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 不受目錄權限限制")
+def test_legacy_install_kept_when_it_cannot_be_renamed(env):
     legacy = _Legacy(env)
-    _write_exec(env.stub_bin / "pipx", UNINSTALLING_PIPX + 'rm -rf -- "$HOME/.local/share/serialwrap/versions/1.0.0"\n')
-    r = legacy.run()
-    assert r.returncode == 1, _out(r)
-    assert "入口" in r.stderr
+    legacy.venv.parent.chmod(0o500)
+    try:
+        r = legacy.run()
+    finally:
+        legacy.venv.parent.chmod(0o700)
+    legacy.assert_kept(r, "無法改名")
+
+
+def test_custom_pipx_bin_dir_drops_only_links_into_the_removed_venv(env):
+    legacy = _Legacy(env)
+    shims = env.home / "shims"
+    shims.mkdir()
+    other = env.home / "other-serialwrapd"
+    other.write_text("keep", encoding="utf-8")
+    (shims / "serialwrap").symlink_to(legacy.venv / "bin" / "serialwrap")
+    (shims / "serialwrapd").symlink_to(other)
+    r = legacy.run(PIPX_BIN_DIR=str(shims))
+    assert r.returncode == 0, _out(r)
+    assert not (shims / "serialwrap").is_symlink() and (shims / "serialwrapd").resolve() == other
+    legacy.assert_entries_new()
 
 
 def test_retired_install_without_legacy_install_is_silent(env):

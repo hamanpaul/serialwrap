@@ -460,6 +460,8 @@ def _validate_manifest(
             )
     if plan["retirement_applies"]:
         _check_retired_manifest(manifest, plan=plan, source=source)
+    elif "retirement" in manifest:
+        raise ReleaseValidationError(f"{source} Stage 2 manifest 不得帶退役標記")
     return manifest
 
 
