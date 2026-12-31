@@ -15,6 +15,19 @@
 - 主機不再需要安裝 Python（Linux 安裝或退回 0.5.x 以前的版本除外）。
 - 不再提供 Python wheel，也不再提供獨立的 `serialwrap.exe` 與 `serialwrapd.exe`。請改用 Linux 安裝包或 Windows zip。
 
+**效能：與全 Python 的 0.3.2 比較**
+
+| 項目 | 0.3.2 | 1.0.0 | |
+|---|---:|---:|---:|
+| 讀取 64 MiB 日誌的最新 50 筆 | 424 ms | 0.8 ms | 快 525 倍 |
+| `serialwrap daemon status` | 58 ms | 2.7 ms | 快 22 倍 |
+| 啟動 daemon 到 `READY`（1 塊板） | 186 ms | 19 ms | 快 9.9 倍 |
+| 混合負載的 CPU（2 塊板、1 個 console） | 450 ms／分 | 104 ms／分 | 省 4.3 倍 |
+| 以 115200 baud 接收的 CPU | 4.4 s／MB | 1.3 s／MB | 省 3.3 倍 |
+| daemon 記憶體（RSS，8 塊板） | 28.7 MiB | 9.6 MiB | 省 3.0 倍 |
+
+單一命令沒有變快（51 ms → 57 ms），因為新版會多等一下，確認輸出真的結束；console 回顯、session 清單與健康狀態查詢也慢了不到 1 ms。數字是同一台 WSL2 機器接模擬板跑三輪的中位數，以 0.5.4 量測。
+
 **從舊版升級**
 
 - Linux：執行新版 `install.sh`。舊的 pipx `serialwrap` 會在安裝成功後自動移除；仍在使用中或無法確認時會保留並說明原因。
@@ -33,12 +46,14 @@
 - 執行 `line` 命令後，daemon 記憶體會小幅持續增加，24 小時容器長跑約每天 0.5 MB（issue 463）。
 - `bcm` 板子開機途中可能提早判為 `READY`，此時送出的命令逾時後會送 Ctrl-C；請等開機完成再送命令（issue 467）。
 - 重開板子時若有命令在執行，要等它逾時才會再確認 `READY`；實測約 103 秒，沒有在途命令時約 35 秒（issue 468）。
+- 提示符後面緊接著其他輸出時，已結束的命令要等到逾時才結束，並多送一次 Ctrl-C；背景程式請把輸出導到檔案（issue 474）。
 - `serialwrap skill --platform windows` 的安裝段落仍教人用獨立 exe 或 pipx，請改照安裝說明。
 
 **尚未驗證**
 
 - Windows 沒有做 Python 版與 Rust 版的逐案實機對照。
 - 沒有做 72 小時監管測試。
+- Linux 的實板對照沒有做自動的安全違規檢查。
 - Linux 的實板對照在兩塊板子上各跑一輪，用的是 0.5.4 產品程式碼的自建安裝包，不是這次發布的檔案。
 
 ---
@@ -51,6 +66,19 @@
 
 - The host no longer needs Python, except to install or roll back to 0.5.x or earlier on Linux.
 - Releases no longer include a Python wheel or the standalone `serialwrap.exe` and `serialwrapd.exe`. Use the Linux package or the Windows zip.
+
+**Performance compared with the all-Python 0.3.2**
+
+| Item | 0.3.2 | 1.0.0 | |
+|---|---:|---:|---:|
+| Read the latest 50 records of a 64 MiB log | 424 ms | 0.8 ms | 525× faster |
+| `serialwrap daemon status` | 58 ms | 2.7 ms | 22× faster |
+| Daemon start to `READY` (1 board) | 186 ms | 19 ms | 9.9× faster |
+| CPU under a mixed load (2 boards, 1 console) | 450 ms/min | 104 ms/min | 4.3× less |
+| CPU to receive at 115200 baud | 4.4 s/MB | 1.3 s/MB | 3.3× less |
+| Daemon memory (RSS, 8 boards) | 28.7 MiB | 9.6 MiB | 3.0× less |
+
+Single commands did not get faster (51 ms → 57 ms), because the new version waits a little longer to be sure the output has ended. Console echo, the session list and the health query are also slower, by less than 1 ms. Figures are medians of three rounds on one WSL2 machine with simulated boards, measured with 0.5.4.
 
 **Upgrading**
 
@@ -70,12 +98,14 @@
 - Daemon memory grows slightly after `line` commands, about 0.5 MB per day in a 24-hour container run (issue 463).
 - A `bcm` board may be reported `READY` too early while it boots, and a command that then times out sends Ctrl-C. Wait until the board has booted (issue 467).
 - If a command is running when a board reboots, `READY` is checked again only after that command times out: about 103 seconds, compared with 35 seconds without one (issue 468).
+- If other output follows the prompt on the same line, a finished command ends only when it times out, and an extra Ctrl-C is sent. Redirect the output of background programs to a file (issue 474).
 - The install section of `serialwrap skill --platform windows` still describes the standalone executables and pipx. Follow the installation guide instead.
 
 **Not verified**
 
 - No case-by-case comparison of the Python and Rust versions on real Windows hardware.
 - No 72-hour supervision test.
+- The Linux comparison on real boards did not include the automated safety checks.
 - The Linux comparison ran once on each of two physical boards, using our own build of the 0.5.4 product code, not the released files.
 
 <!-- release-page-end -->
