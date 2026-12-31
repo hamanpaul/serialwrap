@@ -6,6 +6,8 @@
 
 RX/WAL 欄保留情境專屬的 capture、TX、WAL 查證及 mirror 期望；通用性質見下節。
 
+> **BC-53（issue 467）之後**：列 037.01、037.02 的來源只有 probe 回顯，READY 本身不再成立，沒有後續命令；同名測試改為斷言停在 `ATTACHED`、`READY_PROMPT_TIMEOUT` 且 E=∅。037.03 不變，037.04 的保護改由 037.03 驗證。
+
 ## 通用性質
 
 下列既有專門測試已登記於 `tests/acceptance/l1_required.lock.json`；其保障範圍限於各自的 fixture，不能取代情境專屬出口斷言：
