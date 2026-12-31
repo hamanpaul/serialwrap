@@ -102,6 +102,21 @@ Start with `serialwrap session self-test --selector COM0`, then `serialwrap sess
 | Permission denied on the daemon socket | The socket mode is `0660`. Set its group with `SERIALWRAP_SOCKET_GROUP` |
 | The daemon will not stop | Read `stop_diagnostics`. As a last resort on WSL, save your work and run `wsl --shutdown`, which closes every distribution |
 
+## Performance
+
+1.0.0 (all Rust) against 0.3.2 (all Python):
+
+| Item | 0.3.2 | 1.0.0 | |
+|---|---:|---:|---:|
+| Read the latest 50 records of a 64 MiB log | 424 ms | 0.8 ms | 525× faster |
+| `serialwrap daemon status` | 58 ms | 2.7 ms | 22× faster |
+| Start the daemon until `READY` (1 board) | 186 ms | 19 ms | 9.9× faster |
+| CPU, mixed load (2 boards, 1 console) | 450 ms/min | 104 ms/min | 4.3× less |
+| CPU, receiving at 115200 baud | 4.4 s/MB | 1.3 s/MB | 3.3× less |
+| Daemon memory (RSS), 8 boards | 28.7 MiB | 9.6 MiB | 3.0× less |
+
+Single commands did not get faster (51 ms before, 57 ms now): 1.0.0 waits for about 56 ms of silence to be sure the output has ended. Medians of three rounds on one WSL2 machine with simulated boards, measured with 0.5.4, whose product code is the same as 1.0.0. [How it is measured](docs/bench-v053.md) (Traditional Chinese).
+
 ## Documentation
 
 Most documents are in Traditional Chinese.
@@ -215,6 +230,21 @@ session 要到 `READY`，agent 才能下命令。在 `ATTACHED` 時，人仍可�
 | `device release` 回 `DRAIN_STALLED` | 不要重試，等 `session list` 顯示 `RELEASED` |
 | 沒有權限連 daemon 的 socket | socket 權限是 `0660`，用 `SERIALWRAP_SOCKET_GROUP` 指定群組 |
 | daemon 停不下來 | 看 `stop_diagnostics`。WSL 的最後手段是存檔後執行 `wsl --shutdown`，它會關閉所有發行版 |
+
+## 效能
+
+1.0.0（全 Rust）與 0.3.2（全 Python）的比較：
+
+| 項目 | 0.3.2 | 1.0.0 | |
+|---|---:|---:|---:|
+| 讀取 64 MiB 日誌的最新 50 筆 | 424 ms | 0.8 ms | 快 525 倍 |
+| `serialwrap daemon status` | 58 ms | 2.7 ms | 快 22 倍 |
+| 啟動 daemon 到 `READY`（1 塊板） | 186 ms | 19 ms | 快 9.9 倍 |
+| 混合負載的 CPU（2 塊板、1 個 console） | 450 ms／分 | 104 ms／分 | 省 4.3 倍 |
+| 以 115200 baud 接收的 CPU | 4.4 s／MB | 1.3 s／MB | 省 3.3 倍 |
+| daemon 記憶體（RSS，8 塊板） | 28.7 MiB | 9.6 MiB | 省 3.0 倍 |
+
+單一命令沒有變快（原本 51 ms，現在 57 ms）：1.0.0 會靜置約 56 ms，確認輸出真的結束。數字是同一台 WSL2 機器接模擬板跑三輪的中位數，以 0.5.4 量測，它的產品程式碼與 1.0.0 相同。[量測方式](docs/bench-v053.md)。
 
 ## 文件
 
