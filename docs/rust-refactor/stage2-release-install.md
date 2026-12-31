@@ -53,7 +53,7 @@
 
    若使用 on-demand，將 `--windows-task` 改為 `--on-demand`。安裝或升級後，以安裝根目錄的 `bin\serialwrap.exe --version`、`doctor` 及 `daemon status` 確認版本與 daemon 狀態。Windows 安裝包未簽署；請以 SHA-256 核對來源，不要因 SmartScreen 警告而略過雜湊驗證。
 
-3. 曾用 pip、pipx 或獨立 exe 安裝過舊版時，setup 會停止執行中的舊 daemon，但**不會刪除舊檔案**。請依 [Windows 指南的「移除舊的 pip／pipx 套件與獨立 exe」](deploy/windows-install-update-rollback.md#移除舊的-pippipx-套件與獨立-exe)手動清理。
+3. 曾用 pip、pipx 或獨立 exe 安裝過舊版時，setup 會停止執行中的舊 daemon，但**不會刪除舊檔案**。請依 [Windows 指南的「移除舊的 pip／pipx 套件與獨立 exe」](https://github.com/hamanpaul/serialwrap/blob/v1.0.0/docs/rust-refactor/deploy/windows-install-update-rollback.md#移除舊的-pippipx-套件與獨立-exe)手動清理。
 
 ## 退回上一個版本
 
@@ -74,10 +74,11 @@
 - **執行 `line` 命令後，daemon 記憶體會小幅持續增加**（issue 463）：24 小時容器長跑約每天 0.5 MB。
 - **`bcm` 板子開機途中可能提早判為 `READY`**（issue 467）：核心訊息被誤認為提示符；此時送出的命令逾時後會送 Ctrl-C。請等板子開機完成再送命令。
 - **重開板子時若有命令在執行，恢復 `READY` 較慢**（issue 468）：要等該命令逾時才會再確認；實測約 103 秒，沒有在途命令時約 35 秒。
+- **`serialwrap skill --platform windows` 的安裝段落還是舊的**：它要你下載獨立 exe 或用 pipx，這兩種都不再提供。請照本文件安裝。
 
 沿用 0.5.x、尚未解決的限制：
 
-- 命令輸出中途出現像提示符的內容時，命令可能提早完成（見[完成規則](../command-completion.md)）。
+- 命令輸出中途出現像提示符的內容時，命令可能提早完成（見[完成規則](https://github.com/hamanpaul/serialwrap/blob/v1.0.0/docs/command-completion.md)）。
 - console 一直印 log 時，登入可能暫停在 `ATTACHED`，之後會自動重探；也可執行 `serialwrap session recover --selector COMx`。
 - YAML target 以 `alias.set` 改名後，改成動態再釘選會失去名稱。
 - 裝置不回顯命令、而輸出第一行恰好等於命令時，那一行會被剝除；原文仍在 raw log。

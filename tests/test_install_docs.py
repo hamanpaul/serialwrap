@@ -40,7 +40,7 @@ def test_readme_install_uses_bundle(index):
     assert "python3.12" not in text  # 1.0.0 起不是需求
     assert LEGACY_PIPX not in INSTALL_GUIDE
     for token in ("./install.sh", "--bundle", "--version", "x86_64", "2.39", "/usr/bin/python3.12", "Ubuntu 24.04",
-                  "SHA256SUMS", "mkbundle.sh --release-bundle --profile release", "serialwrap daemon stop",
+                  "SHA256SUMS", "mkbundle.sh --release-bundle --stage 3 --profile release", "serialwrap daemon stop",
                   "pipx uninstall serialwrap", "0.3.x", "不含也不需要 Python"):
         assert token in INSTALL_GUIDE, token
 

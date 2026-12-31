@@ -33,6 +33,7 @@
 - 執行 `line` 命令後，daemon 記憶體會小幅持續增加，24 小時容器長跑約每天 0.5 MB（issue 463）。
 - `bcm` 板子開機途中可能提早判為 `READY`，此時送出的命令逾時後會送 Ctrl-C；請等開機完成再送命令（issue 467）。
 - 重開板子時若有命令在執行，要等它逾時才會再確認 `READY`；實測約 103 秒，沒有在途命令時約 35 秒（issue 468）。
+- `serialwrap skill --platform windows` 的安裝段落仍教人用獨立 exe 或 pipx，請改照安裝說明。
 
 **尚未驗證**
 
@@ -69,6 +70,7 @@
 - Daemon memory grows slightly after `line` commands, about 0.5 MB per day in a 24-hour container run (issue 463).
 - A `bcm` board may be reported `READY` too early while it boots, and a command that then times out sends Ctrl-C. Wait until the board has booted (issue 467).
 - If a command is running when a board reboots, `READY` is checked again only after that command times out: about 103 seconds, compared with 35 seconds without one (issue 468).
+- The install section of `serialwrap skill --platform windows` still describes the standalone executables and pipx. Follow the installation guide instead.
 
 **Not verified**
 

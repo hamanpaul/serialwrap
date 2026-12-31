@@ -32,7 +32,7 @@ serialwrap doctor                 # 檢查環境
 單純 `./install.sh` 裝的是已發布的版本，不是目前的 checkout。要裝 checkout：
 
 ```bash
-scripts/rust/mkbundle.sh --release-bundle --profile release --out /tmp/sw-bundle
+scripts/rust/mkbundle.sh --release-bundle --stage 3 --profile release --out /tmp/sw-bundle
 ./install.sh --bundle /tmp/sw-bundle
 ```
 
