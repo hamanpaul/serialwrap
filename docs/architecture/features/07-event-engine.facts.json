@@ -5,18 +5,19 @@
     "id": "07-event-engine",
     "order": 7,
     "title": "事件引擎",
-    "summary": "UART 上出現指定文字時，自動執行外部 handler：規則怎麼管、RX 怎麼比對、handler 怎麼被啟動與限流。"
+    "summary": "UART 上出現指定文字，或 session 卡死／恢復時，自動執行外部 handler：規則怎麼管、怎麼比對、handler 怎麼被啟動與限流。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+    "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"
   },
   "diagram_type": "sequence",
   "scope": {
     "includes": [
-      "規則管理：`event.rule_set` 的完整路徑，以及 rule_delete／rule_list／rule_get／reload／reset／tail 的入口",
+      "規則管理：`event.rule_set` 的完整路徑，以及 rule_delete／rule_list／rule_get／reload／reset／tail／test 的入口",
       "各 COM 開關：com_enable／com_disable／com_status，以及 com_disable 清 counter 的副作用",
       "RX 比對：reader 的 observer 通知、切行、matcher 佇列、scope／profile／max_fires／cooldown 四道閘門",
+      "session 事件：transport_stall／transport_recovered 的去重、保存與比對",
       "外部 handler：dispatcher 的 per-rule 與 per-daemon 限流、子行程啟動（Linux｜Windows）、結果事件與 counter 更新",
       "啟動時的規則載入；RX observer 的註冊寫在 rx-notify 的前提（實際呼叫者是 daemon 主流程，不是本頁參與者）"
     ],
@@ -24,7 +25,8 @@
       "daemon 停止序中的 engine.close_intake／engine.stop（屬於 09-daemon-mgmt）",
       "WAL 的寫入與輪替（屬於 08-logs-evidence）；本頁只用到 RX 事件帶的 wal_seq",
       "規則檔 schema 的逐欄驗證細節與 CLI 的錯誤輸出格式",
-      "flash 認線協調者（另一個 RX observer，屬於 06-mcu-flash）"
+      "flash 認線協調者（另一個 RX observer，屬於 06-mcu-flash）",
+      "transport stall 的判定條件本身（屬於 02-session-lifecycle）"
     ]
   },
   "participants": [
@@ -33,27 +35,27 @@
       "label": "CLI／Agent",
       "type": "frontend",
       "overview_component": "cli",
-      "responsibility": "`serialwrap event <子指令>`：把 add／rm／list／show／enable／disable／status／reset／reload／tail 對應到 10 個 `event.*` RPC，組好 params 後經 RPC client 送出。add 會先讀規則檔並解析成 JSON。",
+      "responsibility": "`serialwrap event <子指令>`：把 add／rm／list／show／enable／disable／status／reset／reload／tail／test 對應到 11 個 `event.*` RPC，組好 params 後經 RPC client 送出。add 會先讀規則檔並解析成 JSON。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
           "line": 28,
-          "end_line": 40,
-          "excerpt_sha256": "5798141d82c4cb430671a2a52590dcff1c9936bc687ddf9a13bab1cdf82788cc",
-          "claim": "子指令名到 RPC method 的對照表，共 10 項。"
+          "end_line": 41,
+          "excerpt_sha256": "20858a7aef83e5c23e3cdffa2af08ae126a40ebd34479553cd8549ec62aed7d4",
+          "claim": "子指令名到 RPC method 的對照表，共 11 項。"
         },
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
-          "line": 47,
-          "end_line": 70,
-          "excerpt_sha256": "a3b74274c761008f1068c03f02ca4c4d40dd31553de2d4556906f679405bc072",
+          "line": 48,
+          "end_line": 72,
+          "excerpt_sha256": "bedc7b2901bc9a5253052115a3db14f8d6236b01f241b838fd55b085f306abb7",
           "claim": "各子指令的 params 組裝；add 走 read_rule_file 讀規則檔。"
         },
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
-          "line": 118,
-          "end_line": 126,
+          "line": 120,
+          "end_line": 128,
           "excerpt_sha256": "fc4d5aa105e285812c8da3dfd67315d7bb5ce703e944554bf12926a47c100d32",
           "claim": "以 client::call_with_failure_origin 把 method 與 params 送到解析出的 endpoint。"
         }
@@ -70,22 +72,22 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 666,
-          "end_line": 716,
-          "excerpt_sha256": "ac1467f250968ae0cc3ddfd6e20dd87c7e0893c8a68f3c6d8bc688bc1fd0d950",
-          "claim": "event_rpc：10 個 event.* 方法各自對應的 engine 呼叫與回應形狀。"
+          "line": 668,
+          "end_line": 725,
+          "excerpt_sha256": "32085c6193363e1c9ee8f4970e1a0be4ef2ce0df27a8a01d963ee8b80108fcec",
+          "claim": "event_rpc：各個 event.* 方法對應的 engine 呼叫與回應形狀。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1388,
-          "end_line": 1395,
-          "excerpt_sha256": "cf3a7e43e945339fe126cec5c44d21a346d1ae1c13f736a3732ba2cad227ad42",
+          "line": 1441,
+          "end_line": 1448,
+          "excerpt_sha256": "1d54ab7401e8ead97a798a9925b0231c816e3d7c763c50ca12c2082d16ed494d",
           "claim": "分派表：engine 已掛上時才進 event_rpc。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 731,
-          "end_line": 747,
+          "line": 740,
+          "end_line": 756,
           "excerpt_sha256": "87d8ec88772c1bb58119bd1c2e2d708fc7ff28a53f512408ab1025c71dec37eb",
           "claim": "rpc：ADMISSION_METHODS 內的方法先取 admission ticket，凍結時回 handoff_frozen。"
         }
@@ -97,15 +99,15 @@
       "label": "Event Engine",
       "type": "backend",
       "overview_component": "events",
-      "responsibility": "組裝 registry／counter／event log／matcher／dispatcher。持有規則集合與已啟用的 COM 集合（同一把鎖），以及每個 COM 一個永不重設的 LineBuffer；實作 RxObserver，把 reader 送來的 RX 切行後交給 matcher。",
+      "responsibility": "組裝 registry／counter／event log／matcher／dispatcher。持有規則集合與已啟用的 COM 集合（同一把鎖），以及每個 COM 一個永不重設的 LineBuffer；實作 RxObserver，把 reader 送來的 RX 切行後交給 matcher；也接收 session 卡死與恢復事件，去重後交給同一個 matcher。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 169,
-          "end_line": 178,
-          "excerpt_sha256": "23f331774319ef59b600e447d78ece0db4618bcba5f6aabadfee0413e4d50fb6",
-          "claim": "EventEngine 的欄位：core、registry、inner（規則與 enabled）、matcher、buffers。"
+          "line": 173,
+          "end_line": 185,
+          "excerpt_sha256": "ad3fd46cb606cb77954c53f2e4ba1e8dbb68294bcb719d5e8c51bf285a938b36",
+          "claim": "EventEngine 的欄位：core、registry、inner（規則與 enabled）、matcher、buffers，以及 session 事件的卡死紀錄。"
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
@@ -116,10 +118,10 @@
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 654,
-          "end_line": 659,
-          "excerpt_sha256": "204c08ad8e93358980c038ccb09555b10db1b0d785632c8a6bdba85d678fcbfc",
-          "claim": "EventEngine 實作 RxObserver，on_rx 轉呼 feed_rx。"
+          "line": 740,
+          "end_line": 762,
+          "excerpt_sha256": "5274526bd8b4afdbffa8a03084ada63eb99ea24780fd1d3157befff711d27373",
+          "claim": "EventEngine 實作 RxObserver：on_rx 轉呼 feed_rx、on_session_event 轉呼 feed_session_event。"
         }
       ],
       "sublabel": "EventEngine"
@@ -129,7 +131,7 @@
       "label": "事件檔案",
       "type": "database",
       "overview_component": null,
-      "responsibility": "三類檔案。規則檔：RuleRegistry 把每條規則存成 `EVENTS_DIR/<rule_id>.json`（驗證後寫 tmp 再 replace）。counter：CounterStore 把每條規則的 fires／last_fire_ts／exhausted 存在 `EVENTS_RUNTIME_DIR`，缺檔視為歸零，有 write-through 快取。事件日誌 events.ndjson：每筆事件一行 JSON，超過 10 MiB 輪替、保留 3 份，每筆 append 後 fsync。",
+      "responsibility": "四類檔案。規則檔：RuleRegistry 把每條規則存成 `EVENTS_DIR/<rule_id>.json`（驗證後寫 tmp 再 replace）。counter：CounterStore 把每條規則的 fires／last_fire_ts／exhausted 存在 `EVENTS_RUNTIME_DIR`，缺檔視為歸零，有 write-through 快取。事件日誌 events.ndjson：每筆事件一行 JSON，超過 10 MiB 輪替、保留 3 份，每筆 append 後 fsync。transport-stalls.json：目前卡死中的 COM 清單，用來避免同一次卡死重複通知。",
       "basis": "observed",
       "evidence": [
         {
@@ -166,6 +168,13 @@
           "end_line": 171,
           "excerpt_sha256": "9002d8e40fe3d6cf71e4aebde716867663c49ee588abf4911bc9c35010427a0a",
           "claim": "規則檔 delete：rule_id 不合法直接回 false，否則刪檔。"
+        },
+        {
+          "path": "crates/sw-core/src/event_engine/mod.rs",
+          "line": 188,
+          "end_line": 205,
+          "excerpt_sha256": "5c0e3196e44a4719425fde58235c17ea0862e7f3253e71b0fe5ef8b0fcc2b477",
+          "claim": "啟動時讀回 transport-stalls.json；缺檔視為沒有卡死的 COM。"
         }
       ],
       "sublabel": "規則／counter／日誌"
@@ -180,17 +189,17 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 520,
-          "end_line": 525,
-          "excerpt_sha256": "d774abc9e0ad4c3b1f7573c9a86c5f5105f716d718162bd12c1412ead2bf4038",
+          "line": 8911,
+          "end_line": 8916,
+          "excerpt_sha256": "25541cbe527cea7fbefa02883c67072cf7dbde9a0eb7c72bf4e287a2b8ce3b64",
           "claim": "reader：WAL append 之後依序通知 observer，catch_unwind 包住。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 1070,
-          "end_line": 1074,
-          "excerpt_sha256": "7c802d9b93508cc7105a991f0e4ddf6fb2b609cc8fea4d5cae786947c04835a8",
-          "claim": "RxObserver trait：reader 在 WAL append 後呼叫，不得阻塞、不得回呼 SessionManager。"
+          "line": 10015,
+          "end_line": 10025,
+          "excerpt_sha256": "a478222d9fb87d155e1be52e8786d048866c2cd30ce501a1abd5285789d3c717",
+          "claim": "RxObserver trait：不得阻塞、不得回呼 SessionManager；可要求 RX 逐段立即送到。"
         }
       ],
       "sublabel": "reader 執行緒"
@@ -200,34 +209,34 @@
       "label": "Matcher",
       "type": "backend",
       "overview_component": null,
-      "responsibility": "執行緒 `event-matcher`：有界佇列（1024），滿載時丟最舊的一筆並記 event_dropped。逐條規則求值：selector 相符 → pattern 命中 → 依序過 scope、profile、max_fires、cooldown 四道閘門，全過才觸發。scope 與 profile 兩道閘門的依據來自 SessionManager（該 COM 有沒有前景命令、套用哪個 profile）。單筆求值 panic 只丟棄該筆。",
+      "responsibility": "執行緒 `event-matcher`：有界佇列（1024），滿載時丟最舊的 RX 行並記 event_dropped；session 事件不會因此被丟掉。逐條規則求值：selector 相符 → pattern 命中 → 依序過 scope、profile、max_fires、cooldown 四道閘門，全過才觸發。scope 與 profile 兩道閘門的依據來自 SessionManager（該 COM 有沒有前景命令、套用哪個 profile）。單筆求值 panic 只丟棄該筆。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 303,
-          "end_line": 349,
-          "excerpt_sha256": "d7b69829b9d11c7f93778d77322b6a884a91975438cdf1b3b29ef98199492422",
-          "claim": "evaluate：selector、pattern、四道閘門、match_skipped（debug）與 emit_fire。"
+          "line": 329,
+          "end_line": 377,
+          "excerpt_sha256": "0ad5e04dac978bc5560495d0f137fa76749e39e6ea2c3b32ef6d805a7f01619d",
+          "claim": "evaluate：先分 RX 行與 session 事件，再比 selector、pattern 與四道閘門，產生 match_skipped（debug）或 emit_fire。"
         },
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 381,
-          "end_line": 404,
-          "excerpt_sha256": "47e4b50049e89a84538dbc45be044c89f746a76747c82a29f727375d2ba4aa4e",
-          "claim": "feed_line：佇列未滿入列，滿載時 drop-oldest 並發 event_dropped。"
+          "line": 427,
+          "end_line": 457,
+          "excerpt_sha256": "5af77b628bb2326fdeaa60c93e792e17125e737d2d3b65af9573bf282193d0f7",
+          "claim": "feed：佇列未滿入列；滿載時丟最舊的 RX 行並發 event_dropped，session 事件不丟。"
         },
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 352,
-          "end_line": 379,
-          "excerpt_sha256": "3a03a31e3a833c36a8b98308e9a04658f0b82b9412be8a94070a0004e7d1dc08",
+          "line": 387,
+          "end_line": 417,
+          "excerpt_sha256": "682e6051803afdf34b24696cded63b27f0d8eedcdfaf84fb0be695c35b62378c",
           "claim": "MatcherWorker::start：編譯規則並啟動 event-matcher 執行緒。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 9247,
-          "end_line": 9263,
+          "line": 13467,
+          "end_line": 13483,
           "excerpt_sha256": "5f3bd341e1bd8b3733161f09fd0b89fd600d1b14d7bc5865d855a23c0fa11f07",
           "claim": "SessionManager 實作 BridgeQueries：active_cmd_id_for 在前景忙碌時回 \"foreground\"、否則 None；profile_for 回 profile 名稱。"
         }
@@ -239,29 +248,43 @@
       "label": "Dispatcher",
       "type": "backend",
       "overview_component": null,
-      "responsibility": "handler 派送：同一條規則同時只跑一個 handler，全 daemon 上限 8 個（超過即丟棄並記 event_dropped）。worker 執行緒 `event-dispatch-N` 組 payload 與環境、產生子行程、記錄結果事件，最後更新 counter。",
+      "responsibility": "handler 派送：同一條規則同時只跑一個 handler，全 daemon 上限 8 個（超過即丟棄並記 event_dropped）。worker 執行緒 `event-dispatch-N` 有事件才建立，閒置 60 秒就結束；它組 payload 與環境、產生子行程、記錄結果事件，最後更新 counter。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 392,
-          "end_line": 432,
-          "excerpt_sha256": "64f7f5e5987528e0d962a2ad278cdbbac3bea7bad442a478e7fc2bfcc8170a5f",
-          "claim": "dispatch：closed、per_rule_busy、per_daemon_saturated 的判定與送入 job channel。"
+          "line": 532,
+          "end_line": 573,
+          "excerpt_sha256": "408f6613e49e1fa2ac00d395f6122b450bf2e520ff733ce7fd63a79905ca5af4",
+          "claim": "dispatch：closed、per_rule_busy、per_daemon_saturated 的判定；有閒置 worker 就排入，否則新建一條。"
         },
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 206,
-          "end_line": 243,
+          "line": 281,
+          "end_line": 318,
           "excerpt_sha256": "b9657390795fb91556e06a3d49ad68307e750630dfd67a18c54ffd5c78c6dc80",
           "claim": "run_inner：讀 counter、組 payload／env／argv、登記 abort 後呼叫 spawner.run。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 83,
-          "end_line": 85,
+          "line": 89,
+          "end_line": 91,
           "excerpt_sha256": "a3b05f719b68d62eb44e226c4c2a0d2414f716e257974c0346e5b15c6cb56fef",
           "claim": "matcher 佇列上限 1024、per-daemon handler 上限 8。"
+        },
+        {
+          "path": "crates/sw-core/src/event_engine/dispatcher.rs",
+          "line": 8,
+          "end_line": 9,
+          "excerpt_sha256": "e78cabe60eab1a21016ed69e880160d5660f98fde2f45125bbe60c57773207ff",
+          "claim": "worker 按需建立，沒有事件就一條也不建；閒置到期即結束。"
+        },
+        {
+          "path": "crates/sw-core/src/event_engine/dispatcher.rs",
+          "line": 33,
+          "end_line": 33,
+          "excerpt_sha256": "0d77af0c9ba6526b35228b69c51168cd950c7f665374473fc57f51d69d6c8bf8",
+          "claim": "閒置期限 60 秒。"
         }
       ],
       "sublabel": "event-dispatch-N"
@@ -310,15 +333,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 264,
-          "end_line": 305,
+          "line": 289,
+          "end_line": 330,
           "excerpt_sha256": "72e2bbe606402e72ba05f049e21dd3d4fe69d4acc52eb87f6eb3eaccb2f9c4bb",
           "claim": "start：建立 dispatcher → registry.load_all → 逐條記 rule_loaded 並 auto enable → 啟動 matcher。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1337,
-          "end_line": 1354,
+          "line": 1831,
+          "end_line": 1848,
           "excerpt_sha256": "0522a13688a3db68ef2331a09305c69b11cc621da02235191218fd243175dfa2",
           "claim": "serialwrapd 主流程建立 EventEngine 後立即 start（先於 bootstrap attach）。"
         }
@@ -336,14 +359,14 @@
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
           "line": 28,
-          "end_line": 40,
-          "excerpt_sha256": "5798141d82c4cb430671a2a52590dcff1c9936bc687ddf9a13bab1cdf82788cc",
+          "end_line": 41,
+          "excerpt_sha256": "20858a7aef83e5c23e3cdffa2af08ae126a40ebd34479553cd8549ec62aed7d4",
           "claim": "add 對應 event.rule_set。"
         },
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
-          "line": 47,
-          "end_line": 49,
+          "line": 48,
+          "end_line": 50,
           "excerpt_sha256": "f00d645a335dad6e5b5dab0653453777b621e9aac3cb4f9b61a3dff11160ef7b",
           "claim": "add：params 就是規則檔的內容。"
         }
@@ -359,16 +382,16 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 681,
-          "end_line": 689,
+          "line": 683,
+          "end_line": 691,
           "excerpt_sha256": "5a87b252273812475cb7d663691985e52eb81e35885d263fa0e165b89aa6e2a6",
           "claim": "event.rule_set：呼叫 engine.rule_set；schema 錯誤回 INVALID_RULE_SCHEMA。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
           "line": 52,
-          "end_line": 65,
-          "excerpt_sha256": "4154e62fea4256e9510f343d760e275f4bc0197fd85c6ede336bfd0259b78656",
+          "end_line": 67,
+          "excerpt_sha256": "f5e5554e272f705d6436c768abb0b10b86e7f374d1bb5ac56a717b49aca5df61",
           "claim": "ADMISSION_METHODS 含 event.com_disable／com_enable／reload／reset／rule_delete／rule_set。"
         }
       ],
@@ -384,8 +407,8 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 381,
-          "end_line": 402,
+          "line": 467,
+          "end_line": 488,
           "excerpt_sha256": "9d8fc9c7409def7c8506ea455e2dd8132beda12a13f02de1c80e479bef3068c7",
           "claim": "rule_set：registry.upsert → 更新規則集合 → 換 matcher 規則 → auto enable → 記 rule_loaded。"
         },
@@ -408,16 +431,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 242,
-          "end_line": 251,
+          "line": 267,
+          "end_line": 276,
           "excerpt_sha256": "bddd0871d37c8aa9c98f32a24091084bd1c7f6d1202ba65ff2eea5fcf7c7029d",
           "claim": "replace_matcher_rules：把新的規則集合交給 matcher。"
         },
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 406,
-          "end_line": 412,
-          "excerpt_sha256": "fcc9274c3226f0e7e84ef07a925f3f2efa52e5e885589efef5b25e904864ddcc",
+          "line": 459,
+          "end_line": 467,
+          "excerpt_sha256": "f5ebface908eb6d77b5fcb007747aa9cd79d00e0f1e00c1adcf9d369e80c4883",
           "claim": "replace_rules：先換規則再重建編譯結果。"
         }
       ]
@@ -432,15 +455,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 395,
-          "end_line": 400,
+          "line": 481,
+          "end_line": 486,
           "excerpt_sha256": "9eb83fb5d07cafeb4e79a6de94f285a0baa39432df38214e04c62439087e45e8",
           "claim": "rule_set 最後寫入 rule_loaded 事件。"
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 213,
-          "end_line": 223,
+          "line": 238,
+          "end_line": 248,
           "excerpt_sha256": "51c3c16a7ea94d406cb1b90709b99e3340f5fa9dbd264f2cbbdbff03a84a9493",
           "claim": "mark_enabled：COM 首次啟用時寫 com_enabled（triggered_by）。"
         }
@@ -456,8 +479,8 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 681,
-          "end_line": 683,
+          "line": 683,
+          "end_line": 685,
           "excerpt_sha256": "8fe741a153a8204a2a9d9704987c0ac09ef1b6fc92286197aaa2359610e51eaa",
           "claim": "成功時回 {ok: true, **rule.raw}。"
         }
@@ -467,40 +490,47 @@
       "id": "rule-other",
       "from": "service",
       "to": "engine",
-      "label": "rule_delete／list／get／reload／reset／tail",
+      "label": "其餘規則方法（刪除、查詢、重載…）",
       "phase": "規則管理",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 690,
-          "end_line": 714,
-          "excerpt_sha256": "72ffc3fe2616b2647809bfafe3957fb93f80d6b71ec6807a2c9080bd022141b5",
+          "line": 692,
+          "end_line": 724,
+          "excerpt_sha256": "0c0aa93da94f11ece85222ec5b983e57b80f9545f15aaed1e8d6f6a13c985311",
           "claim": "其餘規則類方法各自呼叫 engine 的對應函式。"
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 404,
-          "end_line": 423,
+          "line": 490,
+          "end_line": 509,
           "excerpt_sha256": "e3528a1db38f7166be2613a602f1f1929a804777e2aea8a7d841ea28354311cd",
           "claim": "rule_delete：刪檔成功才清 counter、更新 matcher、記 rule_unloaded。"
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 487,
-          "end_line": 528,
+          "line": 573,
+          "end_line": 614,
           "excerpt_sha256": "a99160927b77bf9c245d87d09b3a7fd3c979a52c14667b80765d0c8bdfae83c4",
           "claim": "reload：與磁碟比對後重新載入；移除者清 counter、新增者 auto enable，不會停用 COM。"
+        },
+        {
+          "path": "crates/sw-core/src/event_engine/mod.rs",
+          "line": 461,
+          "end_line": 465,
+          "excerpt_sha256": "f0bd0dc903a444ae1e6eeb67d40556dd41473a8af7b271ecf0c5f6d2b163e76c",
+          "claim": "test_session_event：僅預覽比對，不寫 counter、不執行 handler。"
         }
       ],
-      "condition": "CLI 送 rm／list／show／reload／reset／tail",
-      "note": "list／show／tail 是唯讀查詢，不取 admission ticket；tail 只讀 events.ndjson 現行檔。"
+      "condition": "CLI 送 rm／list／show／reload／reset／tail／test",
+      "note": "list／show／tail／test 不改狀態，不取 admission ticket；tail 只讀 events.ndjson 現行檔。test 只預覽哪些 session 事件規則會命中，不執行 handler。"
     },
     {
       "id": "com-rpc",
       "from": "cli",
       "to": "service",
-      "label": "event.com_enable／disable／status",
+      "label": "com_enable／disable／status",
       "phase": "COM 開關",
       "basis": "observed",
       "evidence": [
@@ -513,8 +543,8 @@
         },
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
-          "line": 55,
-          "end_line": 55,
+          "line": 56,
+          "end_line": 56,
           "excerpt_sha256": "5a512804530e7dcad60499548092d6507311be9b2731a3f166b46a6ebf6413a0",
           "claim": "三者的 params 都只有 selector。"
         }
@@ -530,15 +560,15 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 702,
-          "end_line": 704,
+          "line": 704,
+          "end_line": 706,
           "excerpt_sha256": "8383d795d4fa00477436c98e28583a8144f43252243c82e7b813008264ef4921",
           "claim": "三個 COM 方法呼叫 engine 的 com_enable／com_disable／com_status。"
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 530,
-          "end_line": 536,
+          "line": 616,
+          "end_line": 622,
           "excerpt_sha256": "ea10004e1f90dc6ec2f02e1621824c181460a5e0e741e4ac3e81069fd087eacc",
           "claim": "com_enable：把 COM 加進 enabled 後回 com_status。"
         }
@@ -554,15 +584,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 538,
-          "end_line": 560,
+          "line": 624,
+          "end_line": 646,
           "excerpt_sha256": "b85ae156ff3435308f9931291bd9ab6180e4f1aa843406eb96b92407058d76ba",
           "claim": "com_disable：先把 COM 移出 enabled，對 selector 命中的規則逐一 counter_reset，再記 com_disabled。"
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 562,
-          "end_line": 571,
+          "line": 648,
+          "end_line": 657,
           "excerpt_sha256": "58c630b50c1622e0cb696f066b8afcac7290d3041d3629784ff0a538cd86ac70",
           "claim": "counter_reset：清 counter 並寫 counter_reset 事件（previous_fires、triggered_by）。"
         }
@@ -579,15 +609,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 213,
-          "end_line": 223,
+          "line": 238,
+          "end_line": 248,
           "excerpt_sha256": "51c3c16a7ea94d406cb1b90709b99e3340f5fa9dbd264f2cbbdbff03a84a9493",
           "claim": "com_enabled 只在 COM 原本未啟用時寫入。"
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 554,
-          "end_line": 558,
+          "line": 640,
+          "end_line": 644,
           "excerpt_sha256": "6d4f2f19b8661a3ca067535b48cb105c687a238dc485e262773d6b6aa3357ff6",
           "claim": "com_disabled 一律寫入，即使原本未啟用。"
         }
@@ -603,41 +633,48 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 520,
-          "end_line": 525,
-          "excerpt_sha256": "d774abc9e0ad4c3b1f7573c9a86c5f5105f716d718162bd12c1412ead2bf4038",
+          "line": 8911,
+          "end_line": 8916,
+          "excerpt_sha256": "25541cbe527cea7fbefa02883c67072cf7dbde9a0eb7c72bf4e287a2b8ce3b64",
           "claim": "reader 在 WAL append 之後呼叫 observer。"
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 654,
-          "end_line": 659,
-          "excerpt_sha256": "204c08ad8e93358980c038ccb09555b10db1b0d785632c8a6bdba85d678fcbfc",
+          "line": 751,
+          "end_line": 753,
+          "excerpt_sha256": "fa92c6d57ef44715d568159f170e100f0c6dbd1c9083b04d72c9d8172b147659",
           "claim": "EventEngine::on_rx 轉呼 feed_rx。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1366,
-          "end_line": 1366,
+          "line": 1861,
+          "end_line": 1861,
           "excerpt_sha256": "dedb2550beaa634d040f301c88c5c0bdd901ee260d2da1e0386a8d4d89125c73",
           "claim": "主流程把 engine 註冊為 SessionManager 的 RX observer。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7125,
-          "end_line": 7127,
+          "line": 10257,
+          "end_line": 10259,
           "excerpt_sha256": "965488f3b5e1016ee72b142db6d30d8686f8603c736c6d504fb7aa4fd737c73c",
           "claim": "add_rx_observer：把 observer 加進清單，之後建立的 session bridge reader 依序通知。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5183,
-          "end_line": 5183,
+          "line": 7582,
+          "end_line": 7582,
           "excerpt_sha256": "635352a617105026bb72d69f30c442abfc01df411c15457fa53513f348ca3fb0",
           "claim": "建立 session bridge 時複製目前的 rx_observers 交給 reader。"
+        },
+        {
+          "path": "crates/sw-core/src/event_engine/mod.rs",
+          "line": 754,
+          "end_line": 757,
+          "excerpt_sha256": "6be996aa017d3d9e6939b55098009ba57120858c43e6bd563df5abf12fbdcb7e",
+          "claim": "needs_immediate_rx：COM 已啟用時要求逐段送到。"
         }
       ],
-      "note": "前提：daemon 主流程啟動時以 `add_rx_observer` 把 engine 註冊到 SessionManager 的 RX observer 清單，bridge reader 由此通知 engine；必須在 bootstrap attach 之前註冊，因為 reader 建立時才取清單快照。通知在 reader 執行緒上執行；flash 認線協調者的 observer 排在 Event Engine 之前。"
+      "note": "前提：daemon 主流程啟動時以 `add_rx_observer` 把 engine 註冊到 SessionManager 的 RX observer 清單，bridge reader 由此通知 engine；必須在 bootstrap attach 之前註冊，因為 reader 建立時才取清單快照。通知在 reader 執行緒上執行；flash 認線協調者的 observer 排在 Event Engine 之前。COM 啟用事件規則後，reader 對它一律逐段立即送出，不做低速合併。"
     },
     {
       "id": "feed-line",
@@ -649,9 +686,9 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 355,
-          "end_line": 379,
-          "excerpt_sha256": "d7db7b64005d8a856c5e9e99d51f694dd165577303366bbaf4bacab90a3e7c01",
+          "line": 391,
+          "end_line": 409,
+          "excerpt_sha256": "830afe2bf33a3efe3699c0edc9b5343fb1007338ee69c9e9de7cd49bb00053ae",
           "claim": "feed_rx：per-COM LineBuffer 切行；intake 已關或 COM 未啟用則略過，否則 matcher.feed_line。"
         },
         {
@@ -663,10 +700,10 @@
         },
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 381,
-          "end_line": 404,
-          "excerpt_sha256": "47e4b50049e89a84538dbc45be044c89f746a76747c82a29f727375d2ba4aa4e",
-          "claim": "feed_line：佇列滿載時丟最舊一筆並發 event_dropped。"
+          "line": 427,
+          "end_line": 457,
+          "excerpt_sha256": "5af77b628bb2326fdeaa60c93e792e17125e737d2d3b65af9573bf282193d0f7",
+          "claim": "佇列滿載時丟最舊的 RX 行並發 event_dropped。"
         }
       ],
       "condition": "該 COM 已啟用且 intake 未關閉",
@@ -682,9 +719,9 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 303,
-          "end_line": 333,
-          "excerpt_sha256": "97f5541212e425254fe583de71eea0a9f9e77ef014872eef8f65988fe3a5a751",
+          "line": 351,
+          "end_line": 361,
+          "excerpt_sha256": "5c54ba3985153dcd5685b5273bf06719f24508a9440907509c631ac3b190bd41",
           "claim": "閘門順序：scope → profile → max_fires → cooldown。"
         },
         {
@@ -696,13 +733,13 @@
         },
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 313,
-          "end_line": 316,
-          "excerpt_sha256": "a17abecf3912ec6f114065c5ac5448d400cccf741de39e326f69d46283fda4a9",
+          "line": 341,
+          "end_line": 344,
+          "excerpt_sha256": "16ba3248f5921d29e87a867c603d5999adf771d1a3b2c7e406cfb9074a5a9cc0",
           "claim": "evaluate 先取 counter、現在時刻、active_cmd_id 與 COM 的 profile。"
         }
       ],
-      "note": "scope 閘門只用到「該 COM 有沒有前景命令」（SessionManager 回 \"foreground\" 或 None），不是實際的 cmd_id；Python 0.4.x 的 SessionManager 同樣如此。"
+      "note": "scope 閘門只用到「該 COM 有沒有前景命令」（SessionManager 回 \"foreground\" 或 None），不是實際的 cmd_id；Python 基線 同樣如此。"
     },
     {
       "id": "match-recorded",
@@ -721,14 +758,80 @@
         },
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 334,
-          "end_line": 347,
+          "line": 362,
+          "end_line": 375,
           "excerpt_sha256": "98910de023f84d5badbf89ebb04a3e04bd26a7ab219d45d2012182c0344fbf9c",
           "claim": "被擋下且規則 debug 為真時發 match_skipped；通過則 emit_fire。"
         }
       ],
       "condition": "pattern 命中且四道閘門全過",
       "note": "被閘門擋下時，只有 debug 為真的規則會記 match_skipped（附原因）；其餘不留紀錄。"
+    },
+    {
+      "id": "stall-save",
+      "from": "engine",
+      "to": "files",
+      "label": "寫 transport-stalls.json",
+      "phase": "session 事件",
+      "basis": "observed",
+      "note": "由 Session actor 觸發：板子卡死（transport_stall）或再次收到 RX（transport_recovered）。同一次卡死只通知一次，daemon 重啟也不重複；寫檔失敗會再試。",
+      "condition": "卡死或恢復的狀態改變",
+      "evidence": [
+        {
+          "path": "crates/sw-core/src/event_engine/mod.rs",
+          "line": 429,
+          "end_line": 452,
+          "excerpt_sha256": "64aa7f1ef93cf8308035b22f388bb1f02db82879834f6f96c5eabffb05342c15",
+          "claim": "狀態沒變就忽略；有變才先原子寫檔，再更新記憶體。"
+        },
+        {
+          "path": "crates/sw-core/src/session_manager.rs",
+          "line": 8664,
+          "end_line": 8671,
+          "excerpt_sha256": "8eb62f3833aa6ba84fbce34fc131acbc537210cd67d5ec06251c0d33f1beb415",
+          "claim": "actor 執行緒把 session 事件交給各 observer，並回饋是否交付成功。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 7932,
+          "end_line": 7934,
+          "excerpt_sha256": "71392a05c93c4bd0e9cb3812ff1e81e7a18a62d95b95448a698b8789a2773b03",
+          "claim": "判定 transport stall 時發出 transport_stall。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 2160,
+          "end_line": 2163,
+          "excerpt_sha256": "48d4aaadda2a9af16f0d9e945d30f4b2310eb2d14dd38b206e536028d6d5edc5",
+          "claim": "再次收到 RX 時發出 transport_recovered。"
+        }
+      ]
+    },
+    {
+      "id": "stall-feed",
+      "from": "engine",
+      "to": "matcher",
+      "label": "feed_session_event",
+      "phase": "session 事件",
+      "basis": "observed",
+      "note": "之後走同一套閘門與派送。停用期間仍更新紀錄，但不補發通知。",
+      "condition": "該 COM 已啟用且 intake 未關閉",
+      "evidence": [
+        {
+          "path": "crates/sw-core/src/event_engine/mod.rs",
+          "line": 453,
+          "end_line": 457,
+          "excerpt_sha256": "ce69f82fee322393f92cd5cf95bfb0326abbed0628b90bc536f1dd4bb35f717b",
+          "claim": "COM 在事件發生當下已啟用才交給 matcher。"
+        },
+        {
+          "path": "crates/sw-core/src/event_engine/matcher.rs",
+          "line": 336,
+          "end_line": 337,
+          "excerpt_sha256": "cdad3cf26a2761b3a4e2a194c5b601b6b68a9348ab1ba8b1d8d9308cf82fd5e0",
+          "claim": "只比對 session_event 規則，名稱必須完全相同。"
+        }
+      ]
     },
     {
       "id": "dispatch",
@@ -747,10 +850,10 @@
         },
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 392,
-          "end_line": 432,
-          "excerpt_sha256": "64f7f5e5987528e0d962a2ad278cdbbac3bea7bad442a478e7fc2bfcc8170a5f",
-          "claim": "dispatch：登記 busy／inflight 後以 try_send 送入 job channel。"
+          "line": 555,
+          "end_line": 573,
+          "excerpt_sha256": "deb739f23c158bf12c70c3f41fa65615277dccf61b069064be8c499dee768f7a",
+          "claim": "登記 busy／inflight 後，排給閒置的 worker 或新建一條來執行。"
         }
       ]
     },
@@ -764,8 +867,8 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 399,
-          "end_line": 414,
+          "line": 539,
+          "end_line": 554,
           "excerpt_sha256": "d347f8023931ee22cab118f2556a2e81c977b1c87985a277841ddd8666dc0dc9",
           "claim": "per_rule_busy 與 per_daemon_saturated 兩種丟棄原因。"
         },
@@ -783,14 +886,14 @@
       "id": "spawn",
       "from": "dispatcher",
       "to": "handler",
-      "label": "啟動子行程：stdin JSON＋環境變數",
+      "label": "啟動子行程（stdin 送 JSON）",
       "phase": "handler 派送",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 206,
-          "end_line": 243,
+          "line": 281,
+          "end_line": 318,
           "excerpt_sha256": "b9657390795fb91556e06a3d49ad68307e750630dfd67a18c54ffd5c78c6dc80",
           "claim": "run_inner：payload、白名單環境加 SERIALWRAP_EVENT_*、argv（exec 或 shell）、timeout，交給 spawner.run。"
         },
@@ -828,8 +931,8 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 246,
-          "end_line": 309,
+          "line": 321,
+          "end_line": 384,
           "excerpt_sha256": "f668ab02c32bcc0744360b802ed95e88c9002295081736ff68833944adec3081",
           "claim": "三種結果：SpawnFailed、Completed（exit_code、stdout／stderr tail）、TimedOut。"
         },
@@ -853,8 +956,8 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 246,
-          "end_line": 309,
+          "line": 321,
+          "end_line": 384,
           "excerpt_sha256": "f668ab02c32bcc0744360b802ed95e88c9002295081736ff68833944adec3081",
           "claim": "依結果寫 fire_failed、fire_completed 或 fire_timeout。"
         }
@@ -870,8 +973,8 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 310,
-          "end_line": 323,
+          "line": 385,
+          "end_line": 398,
           "excerpt_sha256": "c1fafe32534bcb15f86a90db268a66983787e5947e76c7f26b62311bdb4ac5ac",
           "claim": "結果事件寫入成功後才 post_fire_counter_update：重讀 counter、寫回 fires 與完成時刻。"
         }
@@ -893,8 +996,8 @@
     },
     {
       "id": "python-baseline-not-compared",
-      "question": "各步驟與 Python 0.4.x 基線的行為差異是否都已標出？",
-      "impact": "本頁描述的是 Rust 實作，只在撰寫時實際對照過 sw_core 的地方於步驟 note 標註差異或相同；沒有逐步比對 Python 實作，所以沒有標註不代表沒有差異。"
+      "question": "各步驟與 Python 基線的行為差異是否都已標出？",
+      "impact": "`sw_core/` 是 repo 內凍結的行為基線，不隨 1.0.0 安裝包發布。本頁只在實際對照過的步驟標註差異或相同，沒有標註不代表沒有差異。"
     }
   ],
   "conflicts": []

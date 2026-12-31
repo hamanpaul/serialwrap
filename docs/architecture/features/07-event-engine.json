@@ -8,7 +8,7 @@
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
-      "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347",
+      "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63",
       "provider": "github"
     }
   },
@@ -22,17 +22,17 @@
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
           "line": 28,
-          "end_line": 40
+          "end_line": 41
         },
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
-          "line": 47,
-          "end_line": 70
+          "line": 48,
+          "end_line": 72
         },
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
-          "line": 118,
-          "end_line": 126
+          "line": 120,
+          "end_line": 128
         }
       ]
     },
@@ -44,18 +44,18 @@
       "sources": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 666,
-          "end_line": 716
+          "line": 668,
+          "end_line": 725
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 1388,
-          "end_line": 1395
+          "line": 1441,
+          "end_line": 1448
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 731,
-          "end_line": 747
+          "line": 740,
+          "end_line": 756
         }
       ]
     },
@@ -67,8 +67,8 @@
       "sources": [
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 169,
-          "end_line": 178
+          "line": 173,
+          "end_line": 185
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
@@ -77,8 +77,8 @@
         },
         {
           "path": "crates/sw-core/src/event_engine/mod.rs",
-          "line": 654,
-          "end_line": 659
+          "line": 740,
+          "end_line": 762
         }
       ]
     },
@@ -113,13 +113,13 @@
       "sources": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 520,
-          "end_line": 525
+          "line": 8911,
+          "end_line": 8916
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 1070,
-          "end_line": 1074
+          "line": 10015,
+          "end_line": 10025
         }
       ]
     },
@@ -131,18 +131,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 303,
-          "end_line": 349
+          "line": 329,
+          "end_line": 377
         },
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 381,
-          "end_line": 404
+          "line": 427,
+          "end_line": 457
         },
         {
           "path": "crates/sw-core/src/event_engine/matcher.rs",
-          "line": 352,
-          "end_line": 379
+          "line": 387,
+          "end_line": 417
         }
       ]
     },
@@ -154,18 +154,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 392,
-          "end_line": 432
+          "line": 532,
+          "end_line": 573
         },
         {
           "path": "crates/sw-core/src/event_engine/dispatcher.rs",
-          "line": 206,
-          "end_line": 243
+          "line": 281,
+          "end_line": 318
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 83,
-          "end_line": 85
+          "line": 89,
+          "end_line": 91
         }
       ]
     },
@@ -200,18 +200,23 @@
       "label": "規則管理"
     },
     {
-      "from": 454,
-      "to": 620,
+      "from": 466,
+      "to": 632,
       "label": "COM 開關"
     },
     {
-      "from": 628,
-      "to": 846,
+      "from": 652,
+      "to": 870,
       "label": "RX 比對"
     },
     {
-      "from": 854,
-      "to": 1181,
+      "from": 890,
+      "to": 1022,
+      "label": "session 事件"
+    },
+    {
+      "from": 1042,
+      "to": 1370,
       "label": "handler 派送"
     }
   ],
@@ -270,28 +275,28 @@
       "from": "service",
       "to": "engine",
       "y": 408,
-      "label": "rule_delete／list／get／reload／reset／tail",
+      "label": "其餘規則方法（刪除、查詢、重載…）",
       "note": "條件：其餘規則子指令"
     },
     {
       "id": "com-rpc",
       "from": "cli",
       "to": "service",
-      "y": 492,
-      "label": "event.com_enable／disable／status"
+      "y": 504,
+      "label": "com_enable／disable／status"
     },
     {
       "id": "com-switch",
       "from": "service",
       "to": "engine",
-      "y": 522,
+      "y": 534,
       "label": "com_enable／com_disable"
     },
     {
       "id": "com-disable-reset",
       "from": "engine",
       "to": "files",
-      "y": 552,
+      "y": 564,
       "label": "清除受影響規則的 counter",
       "note": "條件：只在 com_disable"
     },
@@ -299,14 +304,14 @@
       "id": "com-log",
       "from": "engine",
       "to": "files",
-      "y": 608,
+      "y": 620,
       "label": "記 com_enabled／com_disabled"
     },
     {
       "id": "rx-notify",
       "from": "bridge",
       "to": "engine",
-      "y": 666,
+      "y": 690,
       "label": "on_rx(com, data, wal_seq)",
       "note": "前提：啟動時已註冊 observer"
     },
@@ -314,7 +319,7 @@
       "id": "feed-line",
       "from": "engine",
       "to": "matcher",
-      "y": 722,
+      "y": 746,
       "label": "feed_line（逐行入列）",
       "note": "條件：COM 已啟用"
     },
@@ -322,29 +327,45 @@
       "id": "read-counter",
       "from": "matcher",
       "to": "files",
-      "y": 778,
+      "y": 802,
       "label": "讀 counter（max_fires／cooldown）"
     },
     {
       "id": "match-recorded",
       "from": "matcher",
       "to": "files",
-      "y": 808,
+      "y": 832,
       "label": "記 match_recorded",
       "note": "條件：四道閘門全過"
+    },
+    {
+      "id": "stall-save",
+      "from": "engine",
+      "to": "files",
+      "y": 928,
+      "label": "寫 transport-stalls.json",
+      "note": "條件：卡死或恢復狀態改變"
+    },
+    {
+      "id": "stall-feed",
+      "from": "engine",
+      "to": "matcher",
+      "y": 984,
+      "label": "feed_session_event",
+      "note": "條件：COM 已啟用"
     },
     {
       "id": "dispatch",
       "from": "matcher",
       "to": "dispatcher",
-      "y": 892,
+      "y": 1080,
       "label": "dispatch(fire)"
     },
     {
       "id": "dropped",
       "from": "dispatcher",
       "to": "files",
-      "y": 922,
+      "y": 1110,
       "label": "記 event_dropped",
       "note": "條件：同規則忙碌或已滿 8 個"
     },
@@ -352,15 +373,15 @@
       "id": "spawn",
       "from": "dispatcher",
       "to": "handler",
-      "y": 978,
-      "label": "啟動子行程：stdin JSON＋環境變數",
+      "y": 1166,
+      "label": "啟動子行程（stdin 送 JSON）",
       "note": "Linux｜Windows： /bin/sh -c ｜ cmd.exe /d /s /c"
     },
     {
       "id": "outcome",
       "from": "handler",
       "to": "dispatcher",
-      "y": 1057,
+      "y": 1234,
       "label": "exit code＋輸出尾段，或逾時",
       "note": "Linux｜Windows： 逾時 killpg ｜ 逾時終止整個 Job"
     },
@@ -368,14 +389,14 @@
       "id": "fire-log",
       "from": "dispatcher",
       "to": "files",
-      "y": 1113,
+      "y": 1302,
       "label": "記 fire_completed／timeout／failed"
     },
     {
       "id": "counter-update",
       "from": "dispatcher",
       "to": "files",
-      "y": 1143,
+      "y": 1332,
       "label": "更新 fires／last_fire_ts",
       "note": "條件：結果事件已寫入"
     }
