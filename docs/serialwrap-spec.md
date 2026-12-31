@@ -1129,6 +1129,7 @@ gate、`REMOTE_NOT_SUPPORTED`、`INVALID_ARGS`）且 exit code 非零時：
 
 - 不帶參數：印出 `config.yaml` 的 `supervision_mode`，未設定時為 `on-demand`。
 - `set MODE [--with-sudo]`：切換監管方式。Linux 可用 `on-demand`、`systemd-user`、`systemd-system`；Windows 可用 `on-demand`、`windows-task`。不適用於本平台的值回 `INVALID_ARGS`，exit 2。
+- `systemd-system` 未帶 `--with-sudo` 時只列出待執行的命令；Windows 的 `windows-service` 一律只列出命令，不自動安裝。
 - 順序：安全檢查 → 暫停舊模式的自動啟動 → 舊 daemon 交接停止 → 安裝並啟動新模式 → 寫回 `config.yaml` → 恢復自動啟動。
 - daemon 狀態不明或正在燒錄時拒絕，`--force` 也不能略過；帶了 `--force` 的失敗回應附 `force_ignored: true`。
 - 舊 daemon 沒有在期限內結束時回 `TIMEOUT`，並保留自動啟動的暫停，排除原因後重跑同一命令即可。

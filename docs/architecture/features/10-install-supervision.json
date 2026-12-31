@@ -8,11 +8,34 @@
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
-      "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347",
+      "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63",
       "provider": "github"
     }
   },
   "participants": [
+    {
+      "id": "installer",
+      "type": "frontend",
+      "label": "install.sh",
+      "sublabel": "Linux 安裝程式",
+      "sources": [
+        {
+          "path": "install.sh",
+          "line": 233,
+          "end_line": 257
+        },
+        {
+          "path": "install.sh",
+          "line": 100,
+          "end_line": 125
+        },
+        {
+          "path": "install.sh",
+          "line": 282,
+          "end_line": 289
+        }
+      ]
+    },
     {
       "id": "cli",
       "type": "frontend",
@@ -21,18 +44,18 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1738,
-          "end_line": 1745
+          "line": 2104,
+          "end_line": 2111
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 410,
-          "end_line": 435
+          "line": 494,
+          "end_line": 519
         },
         {
           "path": "crates/sw-cli/src/commands/service_cmd.rs",
-          "line": 16,
-          "end_line": 19
+          "line": 36,
+          "end_line": 39
         }
       ]
     },
@@ -44,18 +67,18 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 1521,
-          "end_line": 1544
+          "line": 1821,
+          "end_line": 1847
         },
         {
           "path": "crates/sw-cli/src/install_layout.rs",
-          "line": 863,
-          "end_line": 866
+          "line": 1119,
+          "end_line": 1122
         },
         {
           "path": "crates/sw-cli/src/install_layout.rs",
-          "line": 703,
-          "end_line": 703
+          "line": 696,
+          "end_line": 712
         }
       ]
     },
@@ -72,13 +95,13 @@
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1786,
-          "end_line": 1788
+          "line": 2140,
+          "end_line": 2158
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 696,
-          "end_line": 709
+          "line": 800,
+          "end_line": 813
         }
       ]
     },
@@ -95,13 +118,13 @@
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 103,
-          "end_line": 125
+          "line": 340,
+          "end_line": 401
         },
         {
           "path": "crates/sw-cli/src/setup_cmd.rs",
-          "line": 1611,
-          "end_line": 1615
+          "line": 1967,
+          "end_line": 1981
         }
       ]
     },
@@ -113,13 +136,13 @@
       "sources": [
         {
           "path": "crates/sw-pal/src/service_ctl.rs",
-          "line": 562,
-          "end_line": 564
+          "line": 576,
+          "end_line": 578
         },
         {
           "path": "crates/sw-pal/src/service_ctl.rs",
-          "line": 655,
-          "end_line": 657
+          "line": 669,
+          "end_line": 671
         },
         {
           "path": "crates/sw-pal/src/service_ctl/systemd.rs",
@@ -136,18 +159,18 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 595,
-          "end_line": 634
+          "line": 679,
+          "end_line": 733
         },
         {
           "path": "crates/sw-cli/src/graceful_stop.rs",
-          "line": 798,
-          "end_line": 810
+          "line": 800,
+          "end_line": 812
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 2371,
-          "end_line": 2388
+          "line": 2926,
+          "end_line": 2944
         }
       ]
     }
@@ -155,38 +178,58 @@
   "segments": [
     {
       "from": 160,
-      "to": 670,
+      "to": 278,
+      "label": "取得安裝包（Linux）"
+    },
+    {
+      "from": 286,
+      "to": 796,
       "label": "安裝／更新／回滾"
     },
     {
-      "from": 678,
-      "to": 867,
+      "from": 804,
+      "to": 993,
       "label": "一般 setup"
     },
     {
-      "from": 875,
-      "to": 1045,
+      "from": 1001,
+      "to": 1171,
       "label": "切換監管模式"
     },
     {
-      "from": 1053,
-      "to": 1245,
+      "from": 1179,
+      "to": 1371,
       "label": "日常操作與診斷"
     }
   ],
   "messages": [
     {
+      "id": "fetch",
+      "from": "installer",
+      "to": "bundle",
+      "y": 198,
+      "label": "下載並驗證 SHA256SUMS"
+    },
+    {
+      "id": "run-setup",
+      "from": "installer",
+      "to": "cli",
+      "y": 228,
+      "label": "執行 bundle 內的 setup",
+      "note": "1.0.0： 成功後移除舊 pipx 版"
+    },
+    {
       "id": "lock",
       "from": "cli",
       "to": "root",
-      "y": 198,
+      "y": 324,
       "label": "取 .install.lock、復原殘留 journal"
     },
     {
       "id": "rollback-target",
       "from": "cli",
       "to": "root",
-      "y": 228,
+      "y": 354,
       "label": "--rollback：以 previous 版本為目標",
       "note": "條件：setup --rollback"
     },
@@ -194,28 +237,28 @@
       "id": "verify",
       "from": "cli",
       "to": "bundle",
-      "y": 284,
+      "y": 410,
       "label": "驗證 manifest 與 SHA256SUMS"
     },
     {
       "id": "stage",
       "from": "cli",
       "to": "root",
-      "y": 314,
+      "y": 440,
       "label": "stage_version：放入 versions/<版本>"
     },
     {
       "id": "safety",
       "from": "cli",
       "to": "daemon",
-      "y": 344,
+      "y": 470,
       "label": "safety_check：health.ping＋mcu.status"
     },
     {
       "id": "hold",
       "from": "cli",
       "to": "supervisor",
-      "y": 374,
+      "y": 500,
       "label": "hold_autostart：抑制自動拉起",
       "note": "Linux｜Windows： systemd drop-in ｜ schtasks /DISABLE"
     },
@@ -223,7 +266,7 @@
       "id": "handoff",
       "from": "cli",
       "to": "daemon",
-      "y": 430,
+      "y": 556,
       "label": "daemon.handoff_stop（交接停止）",
       "note": "條件：舊 daemon 正在執行"
     },
@@ -231,14 +274,14 @@
       "id": "released",
       "from": "cli",
       "to": "daemon",
-      "y": 486,
+      "y": 612,
       "label": "confirm_released：行程已退出、tty 已釋放"
     },
     {
       "id": "switch",
       "from": "cli",
       "to": "root",
-      "y": 516,
+      "y": 642,
       "label": "備份狀態 → 切換穩定入口",
       "note": "Linux｜Windows： symlink 原子覆蓋 ｜ 複製後改名"
     },
@@ -246,21 +289,21 @@
       "id": "start",
       "from": "cli",
       "to": "supervisor",
-      "y": 572,
+      "y": 698,
       "label": "Start 新版"
     },
     {
       "id": "verify-new",
       "from": "cli",
       "to": "daemon",
-      "y": 602,
+      "y": 728,
       "label": "health.ping＋版本配對"
     },
     {
       "id": "revert",
       "from": "cli",
       "to": "root",
-      "y": 632,
+      "y": 758,
       "label": "失敗：還原入口與備份",
       "note": "條件：切換或驗證失敗"
     },
@@ -268,21 +311,21 @@
       "id": "probe",
       "from": "cli",
       "to": "daemon",
-      "y": 716,
+      "y": 842,
       "label": "health.ping＋mcu.status（現況）"
     },
     {
       "id": "assets",
       "from": "cli",
       "to": "userdir",
-      "y": 746,
+      "y": 872,
       "label": "物化資產：profiles／skill／tools"
     },
     {
       "id": "install-def",
       "from": "cli",
       "to": "supervisor",
-      "y": 776,
+      "y": 902,
       "label": "安裝監管定義並啟用",
       "note": "條件：非 on-demand。 Linux｜Windows： systemd unit ｜ 工作排程 XML"
     },
@@ -290,49 +333,49 @@
       "id": "write-mode",
       "from": "cli",
       "to": "userdir",
-      "y": 855,
+      "y": 981,
       "label": "寫回 supervision_mode 與 socket"
     },
     {
       "id": "sw-hold",
       "from": "cli",
       "to": "supervisor",
-      "y": 913,
+      "y": 1039,
       "label": "supervision-mode set：hold 舊模式"
     },
     {
       "id": "sw-stop",
       "from": "cli",
       "to": "daemon",
-      "y": 943,
+      "y": 1069,
       "label": "交接停止舊 daemon"
     },
     {
       "id": "sw-install",
       "from": "cli",
       "to": "supervisor",
-      "y": 973,
+      "y": 1099,
       "label": "安裝新模式定義並啟動"
     },
     {
       "id": "sw-mode",
       "from": "cli",
       "to": "userdir",
-      "y": 1003,
+      "y": 1129,
       "label": "寫入新的 supervision_mode"
     },
     {
       "id": "sw-release",
       "from": "cli",
       "to": "supervisor",
-      "y": 1033,
+      "y": 1159,
       "label": "release hold"
     },
     {
       "id": "service",
       "from": "cli",
       "to": "supervisor",
-      "y": 1091,
+      "y": 1217,
       "label": "service start／stop／restart／status",
       "note": "Linux｜Windows： systemctl ｜ stop 前先 graceful stop"
     },
@@ -340,7 +383,7 @@
       "id": "autostart",
       "from": "cli",
       "to": "daemon",
-      "y": 1147,
+      "y": 1273,
       "label": "on-demand：連不上時自動啟動",
       "note": "Linux｜Windows： 不自動啟動 ｜ on-demand 時自動啟動"
     },
@@ -348,14 +391,14 @@
       "id": "doctor-daemon",
       "from": "cli",
       "to": "daemon",
-      "y": 1203,
+      "y": 1329,
       "label": "doctor：endpoint、code 指紋、版本配對"
     },
     {
       "id": "doctor-local",
       "from": "cli",
       "to": "userdir",
-      "y": 1233,
+      "y": 1359,
       "label": "doctor：監管模式、WAL 目錄、profile"
     }
   ]

@@ -155,16 +155,16 @@
     },
     "10-install-supervision": {
       "diagram_type": "sequence",
-      "source_revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347",
+      "source_revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63",
       "facts": "features/10-install-supervision.facts.json",
       "ir": "features/10-install-supervision.json",
       "html": "features/10-install-supervision.html",
       "overlay_version": 2,
       "sha256": {
-        "facts": "25b9f4ed7ad46ddf65d53f09bb5bc2de1bf862e3ebc2285c6a7a8b3ec1c40063",
-        "ir": "bf185ebf52ba5ffc13226eac2d37c2c38dd425b82af38a87d07c8b9c74c9b207",
-        "delivery": "33f05d5d7fdd7a60f88605fd3efafabf8e40d95692ee284793b3a78130dd33b1",
-        "html": "1b6fdcc3b67f05020455fc75dada040918c18d974492db4613941e975fe6c9e5"
+        "facts": "7d39eac1effb44b291c396324f2d99456505a45774c1af8fd14626174fb22be4",
+        "ir": "1783723d73ee19ca512177502f4411f398654ea6b174a22a78b56abb6f3dd650",
+        "delivery": "8c8256517d10d692d9c65c4364daf0d9c7d826b97de89bc671522f60b72da805",
+        "html": "aea67272b844c6587f3fdf2da7a4ffec576601ffd54036c8dace79185507e9e7"
       }
     },
     "11-remote-bench": {
