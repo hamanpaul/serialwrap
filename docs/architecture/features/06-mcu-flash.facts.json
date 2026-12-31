@@ -177,7 +177,7 @@
       "sublabel": "單一寫入者",
       "type": "backend",
       "overview_component": "bridge",
-      "responsibility": "維持實體 UART handle；TxWriter 是唯一序列寫入者，依 Fence 驗證 FlashProbe 或 Flash。RX reader 先寫 WAL 再通知 observer；line-control 直接作用於現有 bridge handle。WAL、Fence 與序列埠 PAL 在此責任內附證據，不另增箭頭。提交前的檢查包含 Fence 與 WAL 健康狀態。",
+      "responsibility": "維持實體 UART handle；TxWriter 是唯一序列寫入者，依 Fence 驗證 FlashProbe 或 Flash。RX reader 先寫 WAL 再通知 observer；line-control 直接作用於現有 bridge handle。WAL、Fence 與序列埠 PAL 在此責任內附證據，不另增箭頭。",
       "basis": "observed",
       "evidence": [
         {
@@ -200,13 +200,6 @@
           "end_line": 8928,
           "excerpt_sha256": "0851934b98ecb3f763f47cf9f005cc79249fa598851425efbcc0f5458e1e7561",
           "claim": "RX 先通知 observers，之後才寫入 RX 視窗。"
-        },
-        {
-          "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1043,
-          "end_line": 1061,
-          "excerpt_sha256": "e675e5c665855566e6b243e3ab8de9ccdc89f89d9c49699b3526ace7cd3b7262",
-          "claim": "每次 OS 提交前由 gate 重驗；需要 WAL 健康的類別會先刷新健康狀態。"
         }
       ]
     },
