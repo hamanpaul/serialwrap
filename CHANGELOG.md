@@ -23,7 +23,7 @@
 
 **退回舊版**
 
-- 執行 `serialwrap setup --rollback`，會退回 CLI、daemon 與監管設定。
+- 執行 `serialwrap setup --rollback`，會退回 CLI、daemon 與監管設定。由 0.3.x 直接升級時沒有可退回的版本。
 - minicom 包裝腳本、agent skill 說明與預設 profile 會留在 1.0.0 的內容。
 - Linux 退回 0.5.x 需要主機的 `/usr/bin/python3.12`。
 
@@ -60,7 +60,7 @@
 
 **Rolling back**
 
-- Run `serialwrap setup --rollback`. It restores the CLI, the daemon and the supervision settings.
+- Run `serialwrap setup --rollback`. It restores the CLI, the daemon and the supervision settings. There is no version to roll back to after upgrading directly from 0.3.x.
 - The minicom wrapper scripts, the agent skill text and the default profiles stay at 1.0.0.
 - On Linux, rolling back to 0.5.x needs `/usr/bin/python3.12` on the host.
 

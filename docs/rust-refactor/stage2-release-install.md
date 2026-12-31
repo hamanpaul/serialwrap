@@ -63,7 +63,7 @@
 - 退回後以 `--version`、`doctor` 與 `daemon status` 確認版本。
 - 會退回的是 CLI、daemon 與監管設定。**minicom 包裝腳本、agent skill 說明與預設 profile 會留在 1.0.0 的內容**，不會跟著退回；需要舊內容時，請重新安裝該舊版。
 - Linux 退回 0.5.x 後需要主機的 `/usr/bin/python3.12`，0.5.x 的安裝包仍會用到它；請先不要移除。
-- 新機首次安裝 1.0.0、沒有上一個版本時，`setup --rollback` 沒有可回復的版本。要改裝舊版，Linux 用 `./install.sh --version 0.5.4 -- --user`（將 `--user` 換成原監管模式）；Windows 請取得該舊版的官方 zip，依該版的安裝說明安裝。
+- 新機首次安裝，或由 0.3.x 直接升級到 1.0.0 時，`setup --rollback` 沒有可回復的版本，會拒絕執行且不改動任何東西。要改裝舊版，Linux 用 `./install.sh --version 0.5.4 -- --user`（將 `--user` 換成原監管模式）；Windows 請取得該舊版的官方 zip，依該版的安裝說明安裝。
 - 不要手動刪除安裝目錄或直接覆蓋 daemon 執行檔。
 
 ## 1.0.0 的已知問題
