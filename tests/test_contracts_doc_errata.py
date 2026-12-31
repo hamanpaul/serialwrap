@@ -73,16 +73,16 @@ def test_skill_events_not_tmpfs():
 
 @pytest.mark.memory_only
 def test_readme_rules_json_only():
-    """驗證 README.md 不含「規則為 JSON/YAML 檔」（規則僅支援 JSON）。"""
-    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "規則為 JSON/YAML 檔" not in readme_text
+    """驗證 README.md 與使用指南不含「規則為 JSON/YAML 檔」（規則僅支援 JSON）。"""
+    for name in ("README.md", "docs/usage.md"):  # 事件說明已移到使用指南
+        assert "規則為 JSON/YAML 檔" not in (ROOT / name).read_text(encoding="utf-8"), name
 
 
 @pytest.mark.memory_only
 def test_readme_stdin_fields():
-    """驗證 README.md 中 event stdin payload 欄位說明不含 trigger_ts。"""
-    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "trigger_ts" not in readme_text
+    """驗證 README.md 與使用指南中 event stdin payload 欄位說明不含 trigger_ts。"""
+    for name in ("README.md", "docs/usage.md"):  # 事件說明已移到使用指南
+        assert "trigger_ts" not in (ROOT / name).read_text(encoding="utf-8"), name
 
 
 @pytest.mark.memory_only

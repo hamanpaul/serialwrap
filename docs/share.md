@@ -50,7 +50,7 @@ serialwrap connect share-<代號> --close  # 結束自己這一端
 
 ## 停止（Windows）
 
-在分享的視窗按 Ctrl+C，或在另一個視窗執行 `serialwrap share stop`。免安裝的人把原來那一行最後的 COM 與選項換成 `-Stop`。同一個 Windows 使用者的任何視窗都可以，包含以系統管理員身分執行的；分享還停在選擇 COM 的清單時也能停。
+在分享的視窗按 Ctrl+C，或在另一個視窗執行 `serialwrap share stop`。要先確認狀態就執行 `serialwrap share status`。免安裝的人把原來那一行最後的 COM 與選項換成 `-Stop`。同一個 Windows 使用者的任何視窗都可以，包含以系統管理員身分執行的；分享還停在選擇 COM 的清單時也能停。
 
 視窗被關掉、程式被強制結束或重開機之後，也是執行同一個停止命令。它會先撤銷授權並釋放 COM，再處置 RX 紀錄，然後清掉殘留：
 
