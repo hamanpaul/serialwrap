@@ -657,17 +657,19 @@ pub(crate) fn ready_nonce_seen(w: &LoginWindow, from: u64, nonce: &str) -> Ready
     nonce_seen_in(&clean_text(&strip_osc(&w.text)), nonce, w.base > from)
 }
 
-/// 去掉 OSC 控制字串，每段到同一行最近的 BEL 或 `ESC \` 為止；沒有結束的只去掉開頭兩個字元。`clean_text` 則是刪到
-/// 較後面的 BEL，會把中間的輸出一起刪掉。
+/// 去掉 OSC 控制字串，每段到同一行最近的 BEL 或 `ESC \` 為止。還沒結束時，該行還沒換行就先不看後面的內容（可能還沒
+/// 收完），已換行則只去掉開頭兩個字元。`clean_text` 則是刪到較後面的 BEL，會把中間的輸出一起刪掉。
 fn strip_osc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find("\x1b]") {
         out.push_str(&rest[..at]);
         rest = &rest[at + 2..];
-        let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+        let newline = rest.find('\n');
+        let line = &rest[..newline.unwrap_or(rest.len())];
         let end = [line.find('\x07').map(|at| at + 1), line.find("\x1b\\").map(|at| at + 2)];
-        rest = &rest[end.into_iter().flatten().min().unwrap_or(0)..];
+        let unfinished = if newline.is_none() { rest.len() } else { 0 };
+        rest = &rest[end.into_iter().flatten().min().unwrap_or(unfinished)..];
     }
     out + rest
 }
@@ -746,6 +748,22 @@ mod tests {
         let mut late = window("[ 9.0] log\r\n__READY__deadbeef\r\n", &[]);
         late.base = 200;
         assert_eq!(ready_nonce_seen(&late, 100, "deadbeef"), ReadyNonceSeen::Output, "回顯已被修剪");
+    }
+
+    /// issue 467：OSC 控制字串還沒收完時，裡面的 nonce 不是輸出；那一行結束仍沒有結尾，就不是控制字串。
+    #[test]
+    fn i467_nonce_inside_unfinished_osc_is_not_output() {
+        let echo = "echo __READY__deadbeef\r\n";
+        for (tail, expected) in [
+            ("\x1b]0;__READY__deadbeef", ReadyNonceSeen::EchoOnly),
+            ("\x1b]0;__READY__deadbeef\x1b", ReadyNonceSeen::EchoOnly),
+            ("\x1b]0;__READY__deadbeef\x07", ReadyNonceSeen::EchoOnly),
+            ("\x1b]0;__READY__deadbeef\x07__READY__deadbeef", ReadyNonceSeen::Output),
+            ("\x1b]noise__READY__deadbeef\r\n", ReadyNonceSeen::Output),
+        ] {
+            let w = window(&format!("{echo}{tail}"), &[]);
+            assert_eq!(ready_nonce_seen(&w, 0, "deadbeef"), expected, "{tail:?}");
+        }
     }
 
     fn step(boundary: u64, payload: &str) -> LoginStep<'_> {
