@@ -1258,6 +1258,19 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                         && !human_signal_at_command_start
                         && !raw_half_line
                         && human.permits_tx_boundary_echo_assumption();
+                    if snapshot.line_cut {
+                        return evaluator
+                            .literal_line_candidate(
+                                &snapshot.text, human, raw_half_line,
+                                snapshot.prompt_evidence.as_ref().map(|e| e.literal.as_str()),
+                                snapshot.line_prefix_before_from.as_deref(),
+                                tx_boundary_echo_eligible,
+                            )
+                            .map(|candidate| {
+                                let decision = Some(candidate.decision(true));
+                                (candidate.stdout, true, decision, None)
+                            });
+                    }
                     let (evaluation, observed_prompt, decision) = evaluator
                         .evaluate_snapshot_with_decision(
                             &snapshot.text,

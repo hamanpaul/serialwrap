@@ -392,6 +392,7 @@ DUT 移除時會釋放 console handle 並取消尚未到期或仍在開啟中的
    共用同一份 RX snapshot，echo 前的文字不進入一般 stdout。Rust 0.5.2 起
    （BC-30），prompt 候選須再靜置 Q 才完成；持續印 log 使靜置一直被重置時，
    第一個候選出現後滿飢餓上限 C（500 ms，且不小於 2Q）改照 Q＝0 的分類採用。
+   輸出不停、視窗一直停在半行時，另從已學到的完整 prompt 行起算 C（BC-54）。
    Q、C 與已知代價見 `docs/command-completion.md`
 5. epoch 內既有 prompt evidence 只取自可辨識 READY 結果；evidence 遺失或
    與 echo 前綴不同時，前綴固定為 echo 行真實行首到 echo 起點的完整字面，
