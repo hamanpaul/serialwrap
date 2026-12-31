@@ -422,9 +422,16 @@
           "end_line": 1637,
           "excerpt_sha256": "9e03a009a218a3cf7c27c79e7afb15174376e87547059bdf01309280bcaefcd5",
           "claim": "Windows 原生裝置後端會另外注入 passthrough template。"
+        },
+        {
+          "path": "CHANGELOG.md",
+          "line": 2041,
+          "end_line": 2041,
+          "excerpt_sha256": "eaac81b55af3f2e71338afde8ab6adbf10eda36df81963a16903e5d876d200b0",
+          "claim": "templates 只取最後一檔是已知行為，已用特徵化測試凍結。"
         }
       ],
-      "note": "目錄內有多個 YAML 時，targets 會累加，但 templates 以排序後最後一個檔的內容為準（每處理一個檔就整批取代）。Linux｜Windows：不另加 template｜額外注入 passthrough template。"
+      "note": "目錄內有多個 YAML 時，targets 會累加，但 templates 以排序後最後一個檔的內容為準（每處理一個檔就整批取代，沿襲 Python 基線並以特徵化測試凍結）。Linux｜Windows：不另加 template｜額外注入 passthrough template。"
     },
     {
       "id": "hand-over",
@@ -806,11 +813,6 @@
     }
   ],
   "unknowns": [
-    {
-      "id": "multi-file-templates",
-      "question": "profile 目錄放多個 YAML 檔時，templates 只留最後一個檔，是刻意的行為還是沿襲 Python 基線（`sw_core/`）的結果？",
-      "impact": "load_profiles 每處理一個檔就以該檔的 templates 取代先前的（config_types.rs:887-889），targets 則累加。本頁照程式碼描述，沒有查到說明這個差別用意的文件；若使用者把 template 拆到多個檔，前面檔案的 template 會查不到。"
-    },
     {
       "id": "python-baseline-not-compared",
       "question": "各步驟與 Python 基線的行為差異是否都已標出？",
