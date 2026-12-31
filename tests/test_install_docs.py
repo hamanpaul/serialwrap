@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -75,3 +76,19 @@ def test_release_plan_records_od50():
     todo = todo[:todo.index("\n\n")]
     assert "OD-50" in todo and "--bundle" in todo
     assert "目前仍為 pipx 安裝" not in plan
+
+
+def test_release_install_guide_matches_current_version():
+    """發布流程把這份文件當成 RELEASE-INSTALL.md 上傳；tag、檔名與版本目錄必須是 repo 目前的 VERSION，升版漏改即紅。"""
+    version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+    guide = (ROOT / "docs" / "rust-refactor" / "stage2-release-install.md").read_text(encoding="utf-8")
+    title = guide.splitlines()[0]
+    assert re.findall(r"\d+\.\d+\.\d+", title) == [version], title
+    pinned = {
+        "tag": re.findall(r"(?m)^\s*TAG=v(\d+\.\d+\.\d+)$", guide),
+        "資產檔名": re.findall(r"serialwrap-(\d+\.\d+\.\d+)-(?:linux|windows)-x86_64", guide),
+        "版本目錄": re.findall(r"versions[/\\](\d+\.\d+\.\d+)[/\\]bin", guide),
+    }
+    for what, found in pinned.items():
+        assert found, f"安裝說明沒有{what}，這項核對失去意義"
+        assert set(found) == {version}, f"安裝說明的{what}不是 {version}：{sorted(set(found))}"

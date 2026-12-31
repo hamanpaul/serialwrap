@@ -25,7 +25,7 @@ usage() {
   --version X.Y.Z   安裝指定 release 版本；未指定時取最新 release（解析 releases/latest 的 redirect）。
   --bundle <路徑>   離線／開發安裝：<路徑> 為已解開的 bundle 目錄、bundle .tar.xz 或 .tar.gz，不下載。
                     開發者可先建 bundle：
-                      scripts/rust/mkbundle.sh --release-bundle --profile release --out <dir>
+                      scripts/rust/mkbundle.sh --release-bundle --profile release --stage 3 --out <dir>
   --                之後的參數原樣轉交給 `serialwrap setup`（未知參數亦會轉交，例如 --user、--on-demand）。
   -h, --help        顯示本說明。
 

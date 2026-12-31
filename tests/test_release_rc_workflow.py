@@ -1345,7 +1345,7 @@ def test_no_rc_waiver_is_listed_per_version_and_void_when_any_rc_exists(tmp_path
     for releases, tags in (([{"tagName": "v0.5.3-rc.1", "isDraft": True}], []), ([], ["v0.5.3-rc.2"])):
         with pytest.raises(release_assets.ReleaseValidationError, match="已有同版 RC"):
             release_assets.check_legacy_fallback("v0.5.3", version_file, releases, tags)
-    for version in ("0.5.5", "0.6.0", "1.0.0"):
+    for version in ("0.5.5", "0.6.0", "1.0.1"):
         version_file.write_text(f"{version}\n", encoding="utf-8")
         with pytest.raises(release_assets.ReleaseValidationError, match="禁止退回舊流程"):
             release_assets.check_legacy_fallback(f"v{version}", version_file)
