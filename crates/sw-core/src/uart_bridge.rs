@@ -211,11 +211,10 @@ impl<'a> LineQuietWait<'a> {
             .map(|batch| batch.published_at.saturating_add(self.starvation_cap_ns))
     }
 
-    /// 字面行重新起算；視窗內的字面行下次重新看過。
-    fn restart_literal_line(&self) {
+    /// 判定不成立（例如期間有 human 輸入）：之後的字面行重新起算；human 狀態再變時，視窗內的會重新看過。
+    fn reject_literal_line(&self) {
         self.literal_line.set(None);
         self.literal_cut.set(None);
-        self.screen.borrow_mut().recheck_literal_lines();
     }
 
     /// 尚未檢查、`until` 以前收到的批次，依發布順序最多 `limit` 批（呼叫端持有視窗鎖）。
@@ -5889,7 +5888,7 @@ impl RxShared {
             let value = matches(&snapshot);
             if value.is_none() {
                 if let Some((wait, _)) = cut {
-                    wait.restart_literal_line();
+                    wait.reject_literal_line();
                     continue;
                 }
             }

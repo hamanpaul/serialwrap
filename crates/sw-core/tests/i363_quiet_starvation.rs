@@ -2121,24 +2121,26 @@ fn i474_h15_prompt_after_full_redraw_completes_after_cap() {
     r.assert_tx_only(b"printf X\n");
 }
 
-/// 滿 C 的那一批到了，等待者卻晚兩個 Q 才處理，期間輸出停過 Q 又繼續：照樣採用那一批的內容。
+/// 滿 C 的那一批到了，等待者卻在下一批（45 ms 後，或停過 Q 之後）到達才處理：照樣採用滿 C 那一批的內容。
 #[test]
 fn i474_h16_late_waiter_adopts_the_same_content() {
-    let mut r = start_printf(SHELL_PROFILE, Q_115200);
-    let tp = r.t0 + MS;
-    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
-    let tc = tp + H_STEP;
-    let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
-    // 等待者停在前一批的判定點；放行之前又到了兩批。
-    advance_to(&r.h, at);
-    r.h.inject_rx_reader_processed(split_noise(k).as_bytes());
-    let late = at + 2 * Q_115200;
-    advance_to(&r.h, late);
-    r.h.inject_rx_reader_processed(split_noise(k + 1).as_bytes());
-    r.release();
-    r.wait_event(LineQuietEvent::Committed { at_ns: late });
-    let record = r.h.wait_done(&r.id);
-    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
-    r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, late, late);
-    r.assert_tx_only(b"printf X\n");
+    for gap in [H_STEP, 2 * Q_115200] {
+        let mut r = start_printf(SHELL_PROFILE, Q_115200);
+        let tp = r.t0 + MS;
+        assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+        let tc = tp + H_STEP;
+        let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
+        // 等待者停在前一批的判定點；放行之前又到了兩批。
+        advance_to(&r.h, at);
+        r.h.inject_rx_reader_processed(split_noise(k).as_bytes());
+        let late = at + gap;
+        advance_to(&r.h, late);
+        r.h.inject_rx_reader_processed(split_noise(k + 1).as_bytes());
+        r.release();
+        r.wait_event(LineQuietEvent::Committed { at_ns: late });
+        let record = r.h.wait_done(&r.id);
+        r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
+        r.assert_meta("completed", "middle", MIDDLE_STARVED, Q_115200, late, late);
+        r.assert_tx_only(b"printf X\n");
+    }
 }
