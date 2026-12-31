@@ -1874,15 +1874,13 @@ fn push_rx_during_every_decision(r: &Rig, raced: &Arc<std::sync::atomic::AtomicU
     let (dev, rx, again) = (r.h.dev.clone(), Arc::clone(&r.h.rx), Arc::clone(raced));
     let clock = Arc::clone(&r.h.clock);
     let hook = move |_: bool, _: &RxSnapshot| {
-        let before = rx.total_bytes();
+        let (total, end) = (rx.total_bytes(), rx.snapshot_len());
         // 時鐘在判定點往前走 1 ms：產品執行緒正停在這個 hook，沒有別的期限會先到。
         clock.advance_now(Duration::from_nanos(MS));
         dev.push_rx(bytes);
-        let hard = Instant::now() + SAFETY;
-        while rx.total_bytes() == before {
-            assert!(Instant::now() < hard, "判定期間的 RX 未發布");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        // 等到發布，不能只等位元組到達：兩者各讓活動世代前進一次，只等到達時，採用與事後讀到的世代可能差一。
+        let added = bytes.len() as u64;
+        assert!(rx.wait_for_reader_snapshot_for_test(total + added, end + added, SAFETY), "判定期間的 RX 未發布");
         again.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     };
     on_every_decision(&r.h.rx, Arc::new(hook));
