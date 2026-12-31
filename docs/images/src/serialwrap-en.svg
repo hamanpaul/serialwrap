@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="820" viewBox="0 0 1600 820" xml:lang="en">
+  <style>
+    text { font-family: "Noto Sans CJK TC", "Noto Sans TC", "Microsoft JhengHei", "PingFang TC", sans-serif; fill: #0f172a; }
+    .mono { font-family: "Noto Sans Mono CJK TC", Consolas, monospace; }
+    .line { fill: none; stroke-width: 3; }
+  </style>
+  <defs>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#1d4ed8"/></marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#15803d"/></marker>
+    <marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#b91c1c"/></marker>
+    <marker id="o" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#b45309"/></marker>
+    <marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#6d28d9"/></marker>
+    <marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#475569"/></marker>
+  </defs>
+  <rect width="1600" height="820" fill="#ffffff"/>
+  <text x="800" y="72" font-size="42" font-weight="700" text-anchor="middle" style="fill:#0f172a">One UART, shared safely</text>
+  <text x="800" y="116" font-size="23" font-weight="400" text-anchor="middle" style="fill:#475569">Everyone connects to serialwrapd. Only serialwrapd opens the serial port.</text>
+
+  <!-- 左：連進來的人與程式 -->
+  <rect x="60" y="165" width="350" height="110" rx="14" fill="#f5f3ff" stroke="#6d28d9" stroke-width="2"/>
+  <text x="235" y="213" font-size="26" font-weight="700" text-anchor="middle" style="fill:#6d28d9">AI agents</text>
+  <text x="235" y="247" font-size="19" font-weight="400" text-anchor="middle" style="fill:#475569">submit commands</text>
+  <path class="line" d="M414 220 H480 V355 H556" stroke="#475569"/>
+  <rect x="60" y="300" width="350" height="110" rx="14" fill="#fffbeb" stroke="#b45309" stroke-width="2"/>
+  <text x="235" y="348" font-size="26" font-weight="700" text-anchor="middle" style="fill:#b45309">Scripts and CLI</text>
+  <text x="235" y="382" font-size="19" font-weight="400" text-anchor="middle" style="fill:#475569">automate and test</text>
+  <path class="line" d="M414 355 H556" stroke="#475569" marker-end="url(#m)"/>
+  <rect x="60" y="435" width="350" height="110" rx="14" fill="#f0fdf4" stroke="#15803d" stroke-width="2"/>
+  <text x="235" y="483" font-size="26" font-weight="700" text-anchor="middle" style="fill:#15803d">People</text>
+  <text x="235" y="517" font-size="19" font-weight="400" text-anchor="middle" style="fill:#475569">minicom, Tera Term, PuTTY</text>
+  <path class="line" d="M414 490 H480 V355 H556" stroke="#475569"/>
+
+  <!-- 中：daemon -->
+  <rect x="565" y="165" width="470" height="380" rx="14" fill="#eff6ff" stroke="#1d4ed8" stroke-width="4"/>
+  <text x="800" y="222" font-size="36" font-weight="700" text-anchor="middle" style="fill:#1d4ed8">serialwrapd</text>
+  <text x="800" y="256" font-size="21" font-weight="400" text-anchor="middle" style="fill:#475569">the only program that opens the port</text>
+  <rect x="595" y="280" width="410" height="70" rx="10" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+  <text x="800" y="311" font-size="21" font-weight="700" text-anchor="middle" style="fill:#0f172a">Takes turns</text>
+  <text x="800" y="336" font-size="17" font-weight="400" text-anchor="middle" style="fill:#475569">one writer at a time</text>
+  <rect x="595" y="364" width="410" height="70" rx="10" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+  <text x="800" y="395" font-size="21" font-weight="700" text-anchor="middle" style="fill:#0f172a">Shares output</text>
+  <text x="800" y="420" font-size="17" font-weight="400" text-anchor="middle" style="fill:#475569">every console sees the same data</text>
+  <rect x="595" y="448" width="410" height="70" rx="10" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+  <text x="800" y="479" font-size="21" font-weight="700" text-anchor="middle" style="fill:#0f172a">Tracks state</text>
+  <text x="800" y="504" font-size="17" font-weight="400" text-anchor="middle" style="fill:#475569">knows when the board is ready</text>
+
+  <!-- 右：一條 UART 與板子 -->
+  <path class="line" d="M1044 355 H1226" stroke="#15803d" marker-end="url(#g)" marker-start="url(#g)"/>
+  <text x="1136" y="335" font-size="22" font-weight="700" text-anchor="middle" style="fill:#15803d">one UART</text>
+  <text x="1136" y="392" font-size="17" font-weight="400" text-anchor="middle" style="fill:#475569">single owner</text>
+  <rect x="1235" y="250" width="305" height="210" rx="14" fill="#f0fdf4" stroke="#15803d" stroke-width="3"/>
+  <text x="1387" y="342" font-size="30" font-weight="700" text-anchor="middle" style="fill:#15803d">Target board</text>
+  <text x="1387" y="380" font-size="19" font-weight="400" text-anchor="middle" style="fill:#475569">router, SBC, MCU ...</text>
+
+  <!-- 下：四個重點 -->
+  <rect x="60" y="610" width="355" height="170" rx="14" fill="#f8fafc" stroke="#475569" stroke-width="2"/>
+  <rect x="84" y="636" width="44" height="6" rx="3" fill="#1d4ed8"/>
+  <text x="84" y="680" font-size="24" font-weight="700" text-anchor="start" style="fill:#0f172a">No collisions</text>
+  <text x="84" y="717" font-size="18" font-weight="400" text-anchor="start" style="fill:#475569">Commands wait their turn;</text>
+  <text x="84" y="745" font-size="18" font-weight="400" text-anchor="start" style="fill:#475569">what people type is protected.</text>
+  <rect x="435" y="610" width="355" height="170" rx="14" fill="#f8fafc" stroke="#475569" stroke-width="2"/>
+  <rect x="459" y="636" width="44" height="6" rx="3" fill="#1d4ed8"/>
+  <text x="459" y="680" font-size="24" font-weight="700" text-anchor="start" style="fill:#0f172a">People stay in the loop</text>
+  <text x="459" y="717" font-size="18" font-weight="400" text-anchor="start" style="fill:#475569">Keep minicom open while</text>
+  <text x="459" y="745" font-size="18" font-weight="400" text-anchor="start" style="fill:#475569">agents work.</text>
+  <rect x="810" y="610" width="355" height="170" rx="14" fill="#f8fafc" stroke="#475569" stroke-width="2"/>
+  <rect x="834" y="636" width="44" height="6" rx="3" fill="#1d4ed8"/>
+  <text x="834" y="680" font-size="24" font-weight="700" text-anchor="start" style="fill:#0f172a">Diagnose and recover</text>
+  <text x="834" y="717" font-size="18" font-weight="400" text-anchor="start" style="fill:#475569">Self-test says what is wrong</text>
+  <text x="834" y="745" font-size="18" font-weight="400" text-anchor="start" style="fill:#475569">and what to do next.</text>
+  <rect x="1185" y="610" width="355" height="170" rx="14" fill="#f8fafc" stroke="#475569" stroke-width="2"/>
+  <rect x="1209" y="636" width="44" height="6" rx="3" fill="#1d4ed8"/>
+  <text x="1209" y="680" font-size="24" font-weight="700" text-anchor="start" style="fill:#0f172a">Everything recorded</text>
+  <text x="1209" y="717" font-size="18" font-weight="400" text-anchor="start" style="fill:#475569">All traffic is logged with</text>
+  <text x="1209" y="745" font-size="18" font-weight="400" text-anchor="start" style="fill:#475569">its source and time.</text>
+</svg>
