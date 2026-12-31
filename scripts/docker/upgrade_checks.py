@@ -87,6 +87,16 @@ REQUIRED_ATTACHED_LEGACY_CHECKS: tuple[str, ...] = (
 # 修正後的 setup 應在數十秒內完成；現行 bug 會等滿 330 秒才回 TIMEOUT。
 ATTACHED_LEGACY_MAX_SETUP_S = 120.0
 
+
+def bundle_is_retired(manifest: Any) -> bool:
+    """manifest 是否為不含 Python daemon 的安裝包；條件與 install.sh 的 `bundle_is_retired` 相同，不完整一律視為含 runtime。"""
+    if not isinstance(manifest, dict) or "dev_build" in manifest:
+        return False
+    daemon = (manifest.get("components") or {}).get("daemon") or {}
+    return manifest.get("stage") == "3" and manifest.get("retirement") == {"python_daemon": "removed"} \
+        and isinstance(daemon.get("state_schema"), str)
+
+
 # 含 Python daemon 的 bundle：install.sh 只提示、不得自動移除舊 pipx 安裝。
 PIPX_UNINSTALL_HINT = "pipx uninstall serialwrap"
 # 不含 Python daemon 的 bundle：install.sh 自動移除舊 pipx 安裝並印出這一行。

@@ -158,14 +158,16 @@ build_bundle_with_system_python() {
         --version-override "$NEW_VERSION" --out "$WORK/bundle-$NEW_VERSION" --print-dir | tail -1)"
 }
 
-# bundle 的 manifest 是否標記為不含 Python daemon（stage 3）。只認完整標記；其他情況一律當成含 runtime 的 bundle 檢查。
+# bundle 是否不含 Python daemon（判準見 upgrade_checks.py）；其他情況一律當成含 runtime 的 bundle 檢查。
 bundle_is_retired() {
-    python3 - "$BUNDLE/versions/$NEW_VERSION/release-manifest.json" <<'PY'
+    PYTHONDONTWRITEBYTECODE=1 python3 - "$SCRIPT_DIR" "$BUNDLE/versions/$NEW_VERSION/release-manifest.json" <<'PY'
 import json
 import sys
 
-manifest = json.load(open(sys.argv[1], encoding="utf-8"))
-sys.exit(0 if manifest.get("stage") == "3" and manifest.get("retirement") == {"python_daemon": "removed"} else 1)
+sys.path.insert(0, sys.argv[1])
+import upgrade_checks
+
+sys.exit(0 if upgrade_checks.bundle_is_retired(json.load(open(sys.argv[2], encoding="utf-8"))) else 1)
 PY
 }
 

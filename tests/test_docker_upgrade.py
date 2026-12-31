@@ -2874,13 +2874,46 @@ def test_run_upgrade_rejects_bundle_runtime_not_bound_to_usr_bin(tmp_path, cfg):
     assert not [c for c in calls if c.split()[:1] in (["build"], ["run"], ["exec"])], calls
 
 
+_RETIRED_MARK = {"stage": "3", "retirement": {"python_daemon": "removed"},
+                 "components": {"daemon": {"state_schema": "python-state-v0"}}}
+
+
+@pytest.mark.posix_only
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("retired,stage,check", [
+    (False, 2, "py/pyvenv.cfg: home = /usr/bin, include-system-site-packages = false"),
+    (True, 3, "require no "),
+], ids=["with_python", "retired"])
+def test_run_upgrade_builds_the_shape_the_retirement_switch_selects(tmp_path, retired, stage, check):
+    """自備 metadata 的來源樹：建包 stage 與隨後的 runtime 檢查都跟著 `retired`。"""
+    repo = tmp_path / "repo"
+    for rel in ("scripts/docker", "scripts/rust", "tools/stage3"):
+        shutil.copytree(REPO / rel, repo / rel, ignore=shutil.ignore_patterns("__pycache__"))
+    for rel in ("VERSION", "tools/__init__.py"):
+        shutil.copy2(REPO / rel, repo / rel)
+    metadata = json.loads((REPO / "packaging" / "python_daemon_retirement.json").read_text(encoding="utf-8"))
+    (repo / "packaging").mkdir()
+    (repo / "packaging" / "python_daemon_retirement.json").write_text(
+        json.dumps({**metadata, "retired": retired}), encoding="utf-8")
+    r = subprocess.run(["bash", str(repo / "scripts/docker/run-upgrade.sh"), "--dry-run", "--out", str(tmp_path / "ev")],
+                       cwd=repo, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = r.stdout.splitlines()
+    build = next(i for i, line in enumerate(lines) if "mkbundle.sh" in line)
+    require = next(i for i, line in enumerate(lines) if line.startswith("+ require"))
+    assert f"--release-bundle --stage {stage} " in lines[build] and check in lines[require], r.stdout
+    assert build < require
+
+
 @pytest.mark.posix_only
 @pytest.mark.process_rpc
 @pytest.mark.parametrize("marker,has_py,message", [
-    ({"stage": "3", "retirement": {"python_daemon": "removed"}}, True, "標記不含 Python daemon，卻有"),
-    ({"stage": "3"}, False, "pyvenv.cfg"),
-    ({"stage": "rust-2", "retirement": {"python_daemon": "removed"}}, False, "pyvenv.cfg"),
-], ids=["marked_but_has_py", "no_marker", "stage2_label"])
+    (_RETIRED_MARK, True, "標記不含 Python daemon，卻有"),
+    ({**_RETIRED_MARK, "retirement": None}, False, "pyvenv.cfg"),
+    ({**_RETIRED_MARK, "stage": "rust-2"}, False, "pyvenv.cfg"),
+    ({**_RETIRED_MARK, "components": {"daemon": {}}}, False, "pyvenv.cfg"),
+    ({**_RETIRED_MARK, "dev_build": True}, False, "pyvenv.cfg"),
+], ids=["marked_but_has_py", "no_marker", "stage2_label", "no_state_schema", "dev_build"])
 def test_run_upgrade_rejects_bundle_with_inconsistent_retirement(tmp_path, marker, has_py, message):
     """只有標記完整且沒有 py/ 的 bundle 免查 runtime；其餘在建映像之前 rc=3。"""
     bindir, log = _fake_docker(tmp_path)

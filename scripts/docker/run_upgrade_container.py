@@ -233,13 +233,10 @@ JUDGE_VENV = pathlib.Path("/opt/sw-judge-venv")
 
 
 def _bundle_is_retired(manifest_path: pathlib.Path) -> bool:
-    """manifest 是否標記不含 Python daemon；缺檔或標記不完整一律視為含 runtime 的 bundle。"""
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return uc.bundle_is_retired(json.loads(manifest_path.read_text(encoding="utf-8")))
     except (OSError, ValueError):
         return False
-    return isinstance(manifest, dict) and manifest.get("stage") == "3" \
-        and manifest.get("retirement") == {"python_daemon": "removed"}
 
 
 class Driver:
