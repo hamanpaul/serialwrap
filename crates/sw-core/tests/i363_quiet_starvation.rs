@@ -1748,23 +1748,25 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
 // ---------------------------------------------------------------------------
 // H 組：輸出不停、每批都停在半行（issue 474，BC-54）
 //
-// 視窗幾乎不會剛好停在換行，既有判定只好等到期限。改為：行首是已學到的完整 prompt 字面的那一行換行時起算 C，
-// 之後第一個帶換行的批次就以「截到該換行」的內容採用，不看其後的半行，也不受判定期間新到的 RX 影響。
+// 視窗幾乎不會剛好停在換行，既有判定只好等到期限。改為：本命令的完整回顯之後，行首是已學到的完整 prompt 字面的那一行
+// 換行時起算 C，之後第一個帶換行的批次就以「截到該換行」的內容採用，不看其後的半行，也不受判定期間新到的 RX 影響。
 // 期間 RX 靜置滿 Q 就重新起算，所以停在未換行的詢問時不會採用。
 //
 // | 列 | RX | 預期 |
 // |---|---|---|
 // | H01 | prompt 與 log 同批，之後每批都是「半行尾＋換行＋半行頭」 | 換行起算 C 後採用，partial |
 // | H02 | 同 H01，prompt 自成一批 | 同上 |
-// | H03 | 同 H01，每次判定期間都有新 RX | 照樣採用 |
-// | H04 | prompt 行與未換行的詢問同批，之後靜默 | 不採用；期限照舊送救援鍵 |
+// | H03 | 同 H01，每次判定期間都有新 RX（已發布，或已讀到還沒發布） | 照樣採用 |
+// | H04 | prompt 行之後停在未換行的詢問：靜默，或只有不換行的進度點 | 不採用；期限照舊送救援鍵 |
 // | H05 | log 不停，中途停在詢問超過 Q，之後又有 log | 重新起算 C |
 // | H06 | 字面不在行首 | 不採用 |
 // | H07 | 沒有字面、只有寬鬆 regex 命中 | 不採用 |
-// | H08 | 字面後面是本命令的回顯（重畫） | 不採用 |
+// | H08 | 字面後面是本命令的回顯（重畫，含折行） | 不採用 |
 // | H09 | 命令期間有 human 輸入 | 不採用 |
 // | H11 | prompt 自成一批，之後每批都是「換行＋半行」 | 同 H01 |
 // | H10 | 輸出內容行首就有完整 prompt、之後輸出超過 C | 提早完成（已知限制） |
+// | H12 | 上一筆命令晚到的 prompt：在本命令回顯之前，或本命令的回顯被 log 打斷 | 不採用 |
+// | H13 | prompt 後第一行剛好是命令的開頭（`yes &` 之後的 `y`） | 同 H01 |
 // ---------------------------------------------------------------------------
 
 /// 第 k 批：補完第 k 行，再停在第 k＋1 行中間。
@@ -1859,6 +1861,32 @@ fn i474_h11_newline_led_half_lines_complete_after_cap() {
     r.assert_tx_only(b"printf X\n");
 }
 
+/// 每次判定算出結果、重驗之前都再到一批半行，視窗與水位因此每次都不同。
+fn push_rx_during_every_decision(r: &Rig, raced: &Arc<std::sync::atomic::AtomicUsize>) {
+    let (dev, rx, again) = (r.h.dev.clone(), Arc::clone(&r.h.rx), Arc::clone(raced));
+    let hook = move |_: bool, _: &RxSnapshot| {
+        let before = rx.total_bytes();
+        dev.push_rx(b"XX");
+        let hard = Instant::now() + SAFETY;
+        while rx.total_bytes() == before {
+            assert!(Instant::now() < hard, "判定期間的 RX 未發布");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        again.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    };
+    // hook 用過一次就卸下；每次都重新安裝。
+    fn arm(rx: &Arc<sw_core::uart_bridge::RxShared>, hook: Arc<dyn Fn(bool, &RxSnapshot) + Send + Sync>) {
+        let next = (Arc::downgrade(rx), Arc::clone(&hook));
+        rx.set_snapshot_wait_decision_hook_for_test(Some(Arc::new(move |matched, snapshot| {
+            hook(matched, snapshot);
+            if let Some(rx) = next.0.upgrade() {
+                arm(&rx, Arc::clone(&next.1));
+            }
+        })));
+    }
+    arm(&r.h.rx, Arc::new(hook));
+}
+
 #[test]
 fn i474_h03_rx_arriving_during_every_decision_does_not_block_adoption() {
     let mut r = start_printf(SHELL_PROFILE, Q_115200);
@@ -1866,26 +1894,41 @@ fn i474_h03_rx_arriving_during_every_decision_does_not_block_adoption() {
     assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
     let tc = tp + H_STEP;
     let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
-    // 判定已算出、尚未重驗：此時又到一批半行，視窗與水位都已改變。
-    let (dev, rx) = (r.h.dev.clone(), Arc::clone(&r.h.rx));
     let raced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    r.h.rx.set_snapshot_wait_decision_hook_for_test(Some(Arc::new({
-        let raced = Arc::clone(&raced);
-        move |matched, _: &RxSnapshot| {
-            if matched {
-                let before = rx.total_bytes();
-                dev.push_rx(b"XX");
-                let hard = Instant::now() + SAFETY;
-                while rx.total_bytes() == before {
-                    assert!(Instant::now() < hard, "判定期間的 RX 未發布");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                raced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }
+    push_rx_during_every_decision(&r, &raced);
+    let record = adopts_split_batch(&mut r, at, k);
+    r.h.rx.set_snapshot_wait_decision_hook_for_test(None);
+    assert_eq!(raced.load(std::sync::atomic::Ordering::SeqCst), 1, "第一次判定就採用");
+    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
+    r.assert_tx_only(b"printf X\n");
+}
+
+#[test]
+fn i474_h03_raw_rx_awaiting_publication_does_not_block_adoption() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+    let tc = tp + H_STEP;
+    let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
+    // 判定算出結果之後，下一批已讀到、停在發布之前（停住用的 hook 只作用一次，所以在判定點才安裝）。
+    let (go_tx, go) = bounded::<()>(1);
+    let (dev, rx) = (r.h.dev.clone(), Arc::clone(&r.h.rx));
+    r.h.rx.set_snapshot_wait_decision_hook_for_test(Some(Arc::new(move |_, _: &RxSnapshot| {
+        let go = go.clone();
+        rx.set_before_watermark_hook_for_test(Some(Arc::new(move |_| {
+            // T3：刻意扣住 RX 執行緒；放行之前不計入靜止。
+            let _ = sw_pal::fakes::settle::stall_recv("i474 停在發布之前", &go);
+        })));
+        dev.push_rx(b"XX");
+        let hard = Instant::now() + SAFETY;
+        while rx.raw_publication_pending_for_test() == 0 {
+            assert!(Instant::now() < hard, "RX 未讀到");
+            std::thread::sleep(Duration::from_millis(1));
         }
     })));
     let record = adopts_split_batch(&mut r, at, k);
-    assert_eq!(raced.load(std::sync::atomic::Ordering::SeqCst), 1, "判定期間確實有新 RX");
+    assert_eq!(r.h.rx.raw_publication_pending_for_test(), 1, "採用時仍有一批未發布");
+    go_tx.send(()).expect("放行發布");
     r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
     r.assert_tx_only(b"printf X\n");
 }
@@ -1897,6 +1940,22 @@ fn i474_h04_unfinished_question_after_prompt_like_line_is_still_rescued() {
     let tp = r.t0 + MS;
     assert!(!r.publish(tp, b"cat log.txt\r\nroot@t:/# transcript\r\nContinue [y/N]? "));
     let record = r.times_out_at(r.t0 + 2_000 * MS);
+    assert_rescued(&r, &record, b"cat log.txt\n\x03");
+}
+
+#[test]
+fn i474_h04_progress_dots_without_newline_never_complete() {
+    let mut r = start_cat();
+    answer_rescue(&r.h);
+    let tp = r.t0 + MS;
+    let deadline = r.t0 + 2_000 * MS;
+    assert!(!r.publish(tp, b"cat log.txt\r\nroot@t:/# transcript\r\nworking "));
+    let mut at = tp + H_STEP;
+    while at < deadline {
+        assert!(!r.publish(at, b"."), "字面行滿 C 之後沒有新的換行");
+        at += H_STEP;
+    }
+    let record = r.times_out_at(deadline);
     assert_rescued(&r, &record, b"cat log.txt\n\x03");
 }
 
@@ -1936,10 +1995,30 @@ fn i474_h07_loose_regex_without_literal_never_completes() {
 
 #[test]
 fn i474_h08_redrawn_echo_is_not_a_prompt() {
+    for redrawn in ["root@t:/# printf X\r\n", "root@t:/# prin\r\ntf X\r\n", "root@t:/# printf \r\nX\r\n"] {
+        let mut r = start_printf(SHELL_PROFILE, Q_115200);
+        let tp = r.t0 + MS;
+        assert!(!r.publish(tp, format!("printf X\r\n{redrawn}KDBG:ti").as_bytes()));
+        split_noise_until_rescued(&mut r, tp + H_STEP, b"printf X");
+    }
+}
+
+/// 折行的重畫一次只到一行：第一行還看不出是回顯，滿 C 時已看得出，不採用；之後真正的 prompt 重新起算 C。
+#[test]
+fn i474_h08_redraw_recognized_later_restarts_the_cap() {
     let mut r = start_printf(SHELL_PROFILE, Q_115200);
     let tp = r.t0 + MS;
-    assert!(!r.publish(tp, b"~\r\nroot@t:/# printf X\r\nKDBG:ti"));
-    split_noise_until_rescued(&mut r, tp + H_STEP, b"printf X");
+    assert!(!r.publish(tp, b"printf X\r\nroot@t:/# prin\r\ntf"));
+    assert!(!r.publish(tp + H_STEP, b" X\r\nKDBG:ti"));
+    let (k, at) = split_noise_until(&mut r, 0, tp + 2 * H_STEP, tp + CAP);
+    assert!(!r.publish(at, split_noise(k).as_bytes()), "滿 C：那一行是回顯");
+    let shown = at + H_STEP;
+    assert!(!r.publish(shown, b"ck:end\r\nX\r\nroot@t:/# KDBG:ti"));
+    let tc = shown + H_STEP;
+    let (k2, at) = split_noise_until(&mut r, k + 1, tc, tc + CAP);
+    let record = adopts_split_batch(&mut r, at, k2);
+    assert_eq!(record["status"], PyValue::from("done"), "{record:?}");
+    r.assert_tx_only(b"printf X\n");
 }
 
 #[test]
@@ -1964,4 +2043,36 @@ fn i474_h10_transcript_output_longer_than_cap_known_limit() {
     let record = adopts_split_batch(&mut r, at, k);
     r.assert_done(&record, &format!("line1\nls\n{}", noise_lines(0..=k)), true);
     r.assert_tx_only(b"cat log.txt\n");
+}
+
+#[test]
+fn i474_h12_late_prompt_of_previous_command_never_completes() {
+    // 回顯完整、在舊 prompt 之後。
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"root@t:/# KDBG:old\r\nprintf X\r\nKDBG:ti"));
+    split_noise_until_rescued(&mut r, tp + H_STEP, b"printf X");
+    // 回顯被 log 打斷：看不到完整回顯，無法確定那個 prompt 是不是上一筆的。
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"root@t:/# KDBG:old\r\nprinKDBG\r\ntf XKDBG:ti"));
+    split_noise_until_rescued(&mut r, tp + H_STEP, b"printf X");
+}
+
+#[test]
+fn i474_h13_output_equal_to_command_prefix_still_completes() {
+    let mut r = Rig::start(product_rig(SHELL_PROFILE, READY_PROMPT), Q_115200, "yes &", |_| {});
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"yes &\r\nroot@t:/# y\r\ny"));
+    for k in 1..=11 {
+        assert!(!r.publish(tp + H_STEP * k, b"\r\ny\r\ny"), "停在半行（k={k}）");
+    }
+    let at = tp + H_STEP * 12;
+    advance_to(&r.h, at);
+    r.h.inject_rx_reader_processed(b"\r\ny\r\ny");
+    r.release();
+    r.wait_event(LineQuietEvent::Committed { at_ns: at });
+    let record = r.h.wait_done(&r.id);
+    r.assert_done(&record, &vec!["y"; 25].join("\n"), true);
+    r.assert_tx_only(b"yes &\n");
 }

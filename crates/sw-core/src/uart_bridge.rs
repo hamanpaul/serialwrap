@@ -122,6 +122,17 @@ fn batch_until_last_newline(start_offset: u64, text: &str, batch: PublishedBatch
     Some(PublishedBatch { end_offset: start_offset + text[..=end].chars().count() as u64, ..batch })
 }
 
+/// 快照是否為半行批次截到最後一個換行的內容；是的話只接受行首的完整 prompt 字面（issue 474，BC-54）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LineCut {
+    #[default]
+    None,
+    /// 字面行剛換行，只為起算 C；還看不出是不是命令回顯的，先算數。
+    FirstSeen,
+    /// 滿 C 之後，決定是否採用。
+    Adopt,
+}
+
 /// 完成判定所依據的 human 與 profile 狀態；改變時要對最新快照重新判定一次。
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CompletionGateKey {
@@ -139,9 +150,9 @@ struct CompletionGateKey {
 ///
 /// 批次一律依發布順序逐一檢查，t_c 與等待者被排程的早晚無關；是否滿過 Q 也由各批的到達時刻判定。
 ///
-/// 輸出不停時視窗幾乎都停在半行，上述快照可能一直不可採用（issue 474，BC-54）。因此另記行首為已學到的完整
-/// prompt 字面的那一行換行的時刻；再過 C 之後第一個帶換行的批次，以截到該換行的內容採用。期間 RX 靜置滿 Q 就重新
-/// 起算，所以停在未換行的詢問時不會採用。
+/// 輸出不停時視窗幾乎都停在半行，上述快照可能一直不可採用（issue 474，BC-54）。因此另記「本命令的完整回顯之後，
+/// 行首為已學到的完整 prompt 字面」的那一行換行的時刻；再過 C 之後第一個帶換行的批次，以截到該換行的內容採用。
+/// 期間 RX 靜置滿 Q，或採用時判定那一行其實是命令回顯，就重新起算；停在未換行的詢問時因此不會採用。
 pub(crate) struct LineQuietWait<'a> {
     quiet_ns: u64,
     starvation_cap_ns: u64,
@@ -154,6 +165,8 @@ pub(crate) struct LineQuietWait<'a> {
     candidate: Cell<Option<PublishedBatch>>,
     /// 行首為 prompt 字面的完整行：最近一次滿 Q 之後，第一個看得到它的換行（issue 474）。
     literal_line: Cell<Option<PublishedBatch>>,
+    /// 滿 C 之後，在此之前的批次都沒有換行，不必再找。
+    newline_free_until: Cell<u64>,
     /// 已檢查到的 RX 絕對字元位置，與最後檢查的批次。
     cursor: Cell<u64>,
     screened: Cell<Option<PublishedBatch>>,
@@ -179,6 +192,7 @@ impl<'a> LineQuietWait<'a> {
             initial_generation,
             candidate: Cell::new(None),
             literal_line: Cell::new(None),
+            newline_free_until: Cell::new(from),
             cursor: Cell::new(from),
             screened: Cell::new(None),
             scan_unfinished: Cell::new(false),
@@ -208,17 +222,23 @@ impl<'a> LineQuietWait<'a> {
             .map(|batch| batch.published_at.saturating_add(self.starvation_cap_ns))
     }
 
-    /// 視窗停在半行、而且字面行已滿 C 時，可採用的內容終點：最後一個換行，且是滿 C 之後才發布的。
-    fn literal_line_cut(&self, window: &RxWindow) -> Option<PublishedBatch> {
+    /// RX 已靜置滿 Q。
+    fn settled(&self, window: &RxWindow, now: Mono) -> bool {
+        now >= self.tx_at.max(window.line_activity_mono).saturating_add(self.quiet_ns)
+    }
+
+    /// 視窗停在半行、RX 未靜置，而且字面行已滿 C 時，可採用的內容終點：最後一個換行，且是滿 C 之後才發布的。
+    fn literal_line_cut(&self, window: &RxWindow, now: Mono) -> Option<PublishedBatch> {
         let due = self.literal_line.get()?.published_at.saturating_add(self.starvation_cap_ns);
-        if window.rx_events.back()?.text.ends_with('\n') {
+        let last = window.rx_events.back()?;
+        if last.text.ends_with('\n') || self.settled(window, now) {
             return None;
         }
-        window
+        let cut = window
             .rx_events
             .iter()
             .rev()
-            .take_while(|event| event.published_at >= due)
+            .take_while(|event| event.published_at >= due && event.end_offset > self.newline_free_until.get())
             .find_map(|event| {
                 let batch = PublishedBatch {
                     end_offset: event.end_offset,
@@ -226,7 +246,17 @@ impl<'a> LineQuietWait<'a> {
                     published_at: event.published_at,
                 };
                 batch_until_last_newline(event.start_offset, &event.text, batch)
-            })
+            });
+        if cut.is_none() {
+            self.newline_free_until.set(last.end_offset);
+        }
+        cut
+    }
+
+    /// 字面行重新起算；視窗內的字面行下次重新看過。
+    fn restart_literal_line(&self) {
+        self.literal_line.set(None);
+        self.screen.borrow_mut().recheck_literal_lines();
     }
 
     /// 尚未檢查、`until` 以前收到的批次，依發布順序最多 `limit` 批（呼叫端持有視窗鎖）。
@@ -306,7 +336,7 @@ impl<'a> LineQuietWait<'a> {
             if self.literal_line.get().is_none() {
                 let line_end = batch_until_last_newline(pending.start_offset, &pending.text, pending.batch);
                 if let Some(line_end) = line_end.filter(|_| screen.literal_line_completed(evidence)) {
-                    let cut = RxSnapshot { line_cut: true, ..published(&line_end) };
+                    let cut = RxSnapshot { line_cut: LineCut::FirstSeen, ..published(&line_end) };
                     self.literal_line.set(matches(&cut).map(|_| line_end));
                 }
             }
@@ -5751,8 +5781,6 @@ impl RxShared {
         let mut observed_batch = None;
         #[cfg(feature = "test-fakes")]
         let mut publication_pending_at = None;
-        // 已判定不可採用的截斷終點，同一處不再判第二次。
-        let mut rejected_cut = None;
         loop {
             let mut human = self
                 .actor_dispatch_gate
@@ -5811,8 +5839,7 @@ impl RxShared {
             }
             let cut = quiet
                 .filter(|_| !window.tx_submit_pending)
-                .and_then(|wait| wait.literal_line_cut(&window))
-                .filter(|cut| rejected_cut != Some(cut.end_offset));
+                .and_then(|wait| Some((wait, wait.literal_line_cut(&window, now)?)));
             if let Some(wait) = quiet.filter(|_| cut.is_none()) {
                 let quiet_ns = wait.quiet_ns;
                 let activity = wait.tx_at.max(window.line_activity_mono);
@@ -5888,14 +5915,14 @@ impl RxShared {
             drop(window);
             drop(human);
             let snapshot = match &cut {
-                Some(cut) => RxSnapshot { line_cut: true, ..snapshot.as_published_at(cut) },
+                Some((_, end)) => RxSnapshot { line_cut: LineCut::Adopt, ..snapshot.as_published_at(end) },
                 None => snapshot,
             };
 
             let value = matches(&snapshot);
             if value.is_none() {
-                if let Some(cut) = cut {
-                    rejected_cut = Some(cut.end_offset);
+                if let Some((wait, _)) = cut {
+                    wait.restart_literal_line();
                     continue;
                 }
             }
@@ -5948,12 +5975,17 @@ impl RxShared {
                 break;
             }
             // 採用前重驗（設計 r2f2d6 §2.2）：revision、raw generation、epoch、profile、active RX、human。
-            // 截到換行的判定只取決於該換行以前的內容，之後新到或尚未發布的 RX 不影響它（issue 474）；其餘各欄照驗。
+            // 截到換行的判定只取決於該換行以前的內容，之後新到或尚未發布的 RX 不影響它（issue 474）；其餘各欄照驗，
+            // 並要求 RX 仍未靜置滿 Q，否則改走上面的靜置判定。
             let rx_moved = window.revision != revision
                 || (quiet.is_some() && window.line_activity_generation != line_activity_generation)
                 || window.revision != snapshot.revision
                 || window.watermark != snapshot.watermark;
-            let stale_snapshot = (cut.is_none() && rx_moved)
+            let rx_stale = match cut {
+                Some((wait, _)) => wait.settled(&window, clock.mono_ns()),
+                None => rx_moved,
+            };
+            let stale_snapshot = rx_stale
                 || window.watermark.0 != snapshot.watermark.0
                 || human.prompt_revision != snapshot.prompt_revision
                 || human
@@ -6038,7 +6070,10 @@ impl RxShared {
                 let committed_at = clock.mono_ns();
                 let observation = quiet.map(|wait| LineDecisionObservation {
                     quiet_required_ns: wait.quiet_ns,
-                    quiet_anchor_mono_ns: wait.tx_at.max(snapshot.line_activity_mono),
+                    quiet_anchor_mono_ns: wait.tx_at.max(match cut {
+                        Some(_) => window.line_activity_mono,
+                        None => snapshot.line_activity_mono,
+                    }),
                     decision_mono_ns: committed_at,
                     rx_activity_generation: snapshot.line_activity_generation,
                 });
@@ -6422,8 +6457,8 @@ pub struct RxSnapshot {
     pub tx_submit_pending: bool,
     /// `base > requested_from` 時，所需的早期 RX 已被窗口修剪。
     pub trimmed_before_from: bool,
-    /// 文字是半行批次截到最後一個換行的內容；只接受行首的完整 prompt 字面（issue 474）。
-    pub(crate) line_cut: bool,
+    /// 是否為截到換行的內容（issue 474）。
+    pub(crate) line_cut: LineCut,
     /// snapshot 當下可用的完整 prompt 字面與 profile revision。
     pub revision: u64,
     pub prompt_revision: u64,
@@ -6451,7 +6486,7 @@ impl RxSnapshot {
             human_in_flight: self.human_in_flight,
             tx_submit_pending: self.tx_submit_pending,
             trimmed_before_from: self.trimmed_before_from,
-            line_cut: false,
+            line_cut: LineCut::None,
             revision: self.revision,
             prompt_revision: self.prompt_revision,
             prompt_evidence: self.prompt_evidence.clone(),
@@ -6675,7 +6710,7 @@ fn snapshot_from_window(
         human_in_flight: human.human_in_flight,
         tx_submit_pending: window.tx_submit_pending,
         trimmed_before_from: base > from || window.trimmed > from,
-        line_cut: false,
+        line_cut: LineCut::None,
         revision: window.revision,
         prompt_revision,
         prompt_evidence: snapshot_prompt_evidence(window, watermark, prompt_revision),
@@ -6753,7 +6788,7 @@ fn snapshot_from_window_at(
         human_in_flight: human.human_in_flight,
         tx_submit_pending: window.tx_submit_pending || window.completion_tx_submit_crossed_deadline,
         trimmed_before_from: base > from || window.trimmed > from,
-        line_cut: false,
+        line_cut: LineCut::None,
         revision: window.revision,
         prompt_revision,
         prompt_evidence: snapshot_prompt_evidence(window, watermark, prompt_revision),

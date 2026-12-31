@@ -436,8 +436,11 @@ impl<'a> CompletionEvaluator<'a> {
         })
     }
 
-    /// issue 474（BC-54）：`raw` 截到換行為止時，取最新一個「行首就是已學到的完整 prompt 字面」的完整行。
-    /// 字面後面是本命令的回顯（重畫或折行）者不算；不看 regex。
+    /// issue 474（BC-54）：`raw` 截到換行為止時，取本命令的完整回顯之後，最新一個「行首就是已學到的完整 prompt 字面」的
+    /// 完整行；不看 regex。沒有看到完整回顯時不接受，因為那可能是上一筆命令晚到的 prompt。
+    ///
+    /// 字面後面是本命令的回顯（重畫，含折行）者不算；內容還不夠判斷時依 `undecided_counts`。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn literal_line_candidate(
         &self,
         raw: &str,
@@ -446,6 +449,7 @@ impl<'a> CompletionEvaluator<'a> {
         prompt_evidence: Option<&str>,
         line_prefix_before_from: Option<&str>,
         tx_boundary_echo_eligible: bool,
+        undecided_counts: bool,
     ) -> Option<IntermediateCandidate> {
         let literal = prompt_evidence.filter(|literal| !literal.is_empty())?;
         if !middle_candidates_admissible(human, raw_half_line) {
@@ -456,14 +460,18 @@ impl<'a> CompletionEvaluator<'a> {
             return None;
         }
         let output_start = self.proven_output_start(raw, &cleaned, &wraps, line_prefix_before_from);
-        let from = output_start.unwrap_or(0);
-        let mut start = 0;
+        // 行首不可證明、但窗口由完整的命令回顯開始時，第一行就是回顯。
+        let from = output_start.or_else(|| raw_command_starts_complete_line(raw, self.command).then_some(0))?;
+        let (mut start, mut at) = (0, 0);
         let mut candidate = None;
         for line in cleaned.split_inclusive('\n') {
-            if start >= from && line.strip_prefix(literal).is_some_and(|rest| !self.is_echo_fragment(rest)) {
+            if start >= from && line.starts_with(literal)
+                && !self.redraws_command(&cleaned[at + literal.len()..]).unwrap_or(!undecided_counts)
+            {
                 candidate = Some(start..start + literal.chars().count());
             }
             start += line.chars().count();
+            at += line.len();
         }
         let candidate = candidate?;
         let (stdout, cut, assumed_echo) = self.stdout_without_range(
@@ -478,10 +486,19 @@ impl<'a> CompletionEvaluator<'a> {
         })
     }
 
-    /// `rest` 是否為本命令回顯的整段，或折行後的前段。
-    fn is_echo_fragment(&self, rest: &str) -> bool {
-        let (rest, command) = (rest.trim(), self.command.trim());
-        !rest.is_empty() && (rest.starts_with(command) || command.starts_with(rest))
+    /// prompt 字面之後的內容 `after` 是否由本命令的回顯開始；終端可能在任一處折行，所以略過空白與換行。
+    /// 內容比命令短、還看不出來時為 `None`。prompt 後面直接換行者不是回顯。
+    fn redraws_command(&self, after: &str) -> Option<bool> {
+        if after.lines().next().is_none_or(|line| line.trim().is_empty()) {
+            return Some(false);
+        }
+        let mut shown = after.chars().filter(|ch| !ch.is_whitespace());
+        for ch in self.command.chars().filter(|ch| !ch.is_whitespace()) {
+            if shown.next()? != ch {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     /// 可證明行首的命令 echo 之後第一個字元；echo 不存在或行首不可證明時為 `None`。
