@@ -1,7 +1,7 @@
 {
   "schema_version": "bridge-approved.v1",
-  "tree_sha256": "c2bc63b4b4df2f0337e853e392684b7a1bcdca45b77eec94f3a2c78ed4b3cd21",
-  "reviewer": "codex gpt-6-astra 獨立審查（非實作者）",
-  "review_ref": "docs/rust-refactor/reviews/bridge-approval-d1e1323f.md",
-  "date": "2026-12-22"
+  "tree_sha256": "fd1c88fe8169bf13d9114fb6966102023b33695c63d87be2beb722b99c367bab",
+  "reviewer": "agy gemini-4-neon-xhigh 與 Claude Opus 5.6 審查 agent 獨立審查（皆非實作者）",
+  "review_ref": "docs/rust-refactor/reviews/bridge-approval-68a7a705.md",
+  "date": "2027-01-01"
 }
