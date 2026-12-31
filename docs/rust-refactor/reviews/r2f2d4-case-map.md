@@ -6,6 +6,8 @@
 
 RX/WAL 欄保留情境專屬的 capture、TX、WAL 查證及 mirror 期望；通用性質見下節。
 
+> **BC-53（issue 467）之後**：預設 `ready_probe` 只有回顯時不成立 READY，所以列 037.01、037.02 與 037.04 的同兩種來源改用自訂 `ready_probe`（`show __READY__${nonce}`），RX 的 `echo` 也隨之改為 `show`；其餘刺激與期望不變。
+
 ## 通用性質
 
 下列既有專門測試已登記於 `tests/acceptance/l1_required.lock.json`；其保障範圍限於各自的 fixture，不能取代情境專屬出口斷言：

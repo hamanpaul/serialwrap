@@ -14152,6 +14152,16 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
         "(?m)^root@t:.*# ",
         r"(?m)^(?:[ \t]*|.*[^>#\s])[>#][ \t]*$",
     );
+    // BC-53（issue 467）：預設 probe 只有回顯時不成立 READY，前兩種來源改用自訂 probe（nonce 出現即可）。
+    let custom_probe = response != "async-output";
+    let verb = if custom_probe { "show" } else { "echo" };
+    let probe_prefix = format!("{verb} __READY__");
+    let profile = if custom_probe {
+        assert!(!profile.contains("ready_probe"), "預設 probe 由設定補上");
+        profile.replace("platform: shell", "platform: shell\n    ready_probe: 'show __READY__${nonce}'")
+    } else {
+        profile
+    };
     let h = ActorRig::new(&profile);
     h.dev.on_tx_reply(b"\n", b"root@t:/# ");
     let h = h.attach();
@@ -14161,12 +14171,12 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
     h.wait_for(&probe_wait, |rig| {
         rig.wal_tx_payloads()
             .iter()
-            .any(|payload| payload.starts_with(b"echo __READY__"))
+            .any(|payload| payload.starts_with(probe_prefix.as_bytes()))
     });
     let probe = h
         .wal_tx_payloads()
         .into_iter()
-        .find(|payload| payload.starts_with(b"echo __READY__"))
+        .find(|payload| payload.starts_with(probe_prefix.as_bytes()))
         .expect("READY probe payload");
     let probe_text = String::from_utf8(probe).expect("READY probe UTF-8");
     let nonce = probe_text
@@ -14178,11 +14188,11 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
         .collect::<String>();
     let (rx, rejected_literal) = match response {
         "probe-echo" => (
-            format!("echo __READY__{nonce}\r\nAsyncPath# "),
+            format!("{probe_prefix}{nonce}\r\nAsyncPath# "),
             "AsyncPath# ",
         ),
         "old-prompt" => (
-            format!("\r\necho __READY__{nonce}\r\nroot@t:/# "),
+            format!("\r\n{probe_prefix}{nonce}\r\nroot@t:/# "),
             "root@t:/# ",
         ),
         "async-output" => (
