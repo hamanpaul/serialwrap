@@ -2,7 +2,7 @@
 #
 # 檢查（job id 即 GitHub 檢查名稱，required check 以 job id 設定，故不設 name:）：
 #   - rust-linux：每個 PR；匯總 rust-linux-cargo（Linux 原生建置測試＋Windows GNU 交叉檢查）與
-#     rust-linux-blackbox（Stage 2 黑箱 A/B，Rust CLI＋daemon，分批平行）。
+#     rust-linux-blackbox（退役形狀的黑箱 A/B，Rust CLI＋daemon，分批平行）。
 #   - rust-windows-hosted：每個 PR；GitHub 託管 Windows 免驅動 L1（portable）與匯入 DLL 檢查。
 #     只證明免驅動 Windows L1，不得計為 windows_com（OD-08）。
 #   - rust-windows-com：自架 Windows COM bench；僅 PR 帶 label run-windows-com（且為同 repo 分支）、
@@ -200,11 +200,12 @@ jobs:
           sudo mkdir -p /mnt/sw-tmp
           sudo mount -t tmpfs -o size=8g,mode=1777 tmpfs /mnt/sw-tmp
           mkdir -p /mnt/sw-tmp/pt
-      - name: "建置 Stage 2 正式候選 bundle（Rust CLI＋Rust daemon）"
+      - name: "建置正式候選 bundle（退役形狀，Rust CLI＋Rust daemon，不含 Python）"
         if: ${{ !cancelled() }}
+        # 與發布的安裝包同形狀（packaging/python_daemon_retirement.json 的 retired:true → --stage 3）。
         run: |
           export PATH="$PWD/target/ci-system-python/bin:$PATH"
-          scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out target/s24-bundle
+          scripts/rust/mkbundle.sh --release-bundle --stage 3 --profile release --out target/s24-bundle
       - name: "體積上限檢查（剝符號後；超過 size_limits.json 的上限即失敗）"
         if: ${{ !cancelled() && matrix.shard == 1 }}
         # 三批建的是同一份 bundle，只在第一批檢查。門檻與 warn／fail 模式都在 scripts/rust/bench_v053/size_limits.json；
@@ -212,7 +213,7 @@ jobs:
         run: |
           export PATH="$PWD/target/ci-system-python/bin:$PATH"
           python3 -m scripts.rust.bench_v053 size-gate --bin-dir target/s24-bundle/bin
-      - name: "黑箱契約 harness 的一批（Stage 2 Rust CLI＋Rust daemon，tests/contract_blackbox）"
+      - name: "黑箱契約 harness 的一批（退役形狀 Rust CLI＋Rust daemon，tests/contract_blackbox）"
         if: ${{ !cancelled() }}
         # 選取寫成「排除 Windows 專用」而不是「列出要跑的標記」：測試漏掛標記時預設會執行，不會悄悄消失。
         # test_cli_no_delegation.py 由 rust-linux-cargo 的 Stage 1A 步驟執行；test_deferred_methods 只在 Slice 2.1 gate 成立。

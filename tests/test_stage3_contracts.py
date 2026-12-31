@@ -155,9 +155,14 @@ def test_reason_codes_cover_sources_and_do_not_collide():
         assert desc["meaning"] and desc["action"]
 
 
-def test_retirement_switch_default_off():
+def test_retirement_metadata_records_the_owner_approval():
+    """擁有者 2026-12-31 核准退役；沒有做的證據登錄維持 null，不得填入推測值。"""
     r = _load(ROOT / "packaging" / "python_daemon_retirement.json")
-    assert r["retired"] is False
+    assert r["retired"] is True
+    assert r["effective_bundle_version"] == "1.0.0"
+    assert r["approved_at"] == "2026-12-31"
+    assert r["approved_by"] and r["decision_ref"]
+    assert r["evidence_index_sha256"] is None
     assert r["evidence_index"] == "docs/rust-refactor/evidence/index.json"
     assert r["stage3_target_artifact_ids"] == {"linux": None, "windows": None}
 

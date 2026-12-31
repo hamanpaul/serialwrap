@@ -1338,7 +1338,7 @@ def test_g3_v052_without_rc_preserves_legacy_fallback_and_publish_guard_blocks_v
 @pytest.mark.memory_only
 def test_no_rc_waiver_is_listed_per_version_and_void_when_any_rc_exists(tmp_path: Path) -> None:
     """例外只對明列的版本有效；同版 RC 不論出現在 release list 或 git tag，例外都失效。"""
-    assert set(release_assets.NO_RC_WAIVERS) == {"0.5.3", "0.5.4"}
+    assert set(release_assets.NO_RC_WAIVERS) == {"0.5.3", "0.5.4", "1.0.0"}
     version_file = tmp_path / "VERSION"
     version_file.write_text("0.5.3\n", encoding="utf-8")
     assert release_assets.check_legacy_fallback("v0.5.3", version_file, [{"tagName": "v0.5.2"}], ["v0.5.30-rc.1"]).version == "0.5.3"
