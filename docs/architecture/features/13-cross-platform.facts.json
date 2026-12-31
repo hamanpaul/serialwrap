@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+    "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -33,28 +33,28 @@
       "label": "業務 crate",
       "type": "backend",
       "overview_component": null,
-      "responsibility": "sw-cli、sw-daemon、sw-core 三個業務 crate。它們不含任何平台相依的 cfg，也不比較作業系統名稱：行程入口向 sw-pal 要一包平台能力，之後只透過 trait 物件呼叫，需要分歧時只看 Capabilities 的值。這條邊界由 `check_cfg_boundary.py` 掃描把關。",
+      "responsibility": "sw-cli、sw-daemon、sw-core 三個業務 crate。它們不含任何平台相依的 cfg，也不比較作業系統名稱：行程入口向 sw-pal 要一包平台能力（CLI 用 `native_client()`，daemon 用 `native_daemon()`），之後只透過 trait 物件呼叫，需要分歧時只看 Capabilities 的值。這條邊界由 `check_cfg_boundary.py` 掃描把關。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-cli/src/main.rs",
           "line": 1,
           "end_line": 8,
-          "excerpt_sha256": "f854f32f9d9fd6ff71fd3d7b633dffadb1a227bfacf66a6e89ff8fa7c3ae2b0f",
+          "excerpt_sha256": "f58b3d26ff133b3d4c01ff22797d873b74964315c56554c5ea33bb91f4939fde",
           "claim": "serialwrap 入口：平台選擇只在此組裝點呼叫 sw_pal::native_client()。"
         },
         {
           "path": "crates/sw-daemon/src/main.rs",
           "line": 11,
-          "end_line": 16,
-          "excerpt_sha256": "f55758a014730c0ec37c5c0ee688c901bbfaf5bbc668459ebb7a2506a5a3e5fc",
-          "claim": "serialwrapd 入口同樣先取得平台能力包。"
+          "end_line": 19,
+          "excerpt_sha256": "6e8a71ddfe3f4a8f07712c7ffbbe39e61f1945ddcaccf35ddc2e283e08e70909",
+          "claim": "serialwrapd 入口以 sw_pal::native_daemon() 取得平台能力包。"
         },
         {
           "path": "scripts/rust/check_cfg_boundary.py",
           "line": 1,
           "end_line": 14,
-          "excerpt_sha256": "abc31b1a46c0914d9add24781458431075f2c73884335103d7c3835325e78c3a",
+          "excerpt_sha256": "6392b210bedbbaf58ecb828a36c6e811a0546dbb99caeffb12f901ff73d0018f",
           "claim": "cfg 邊界檢查：sw-pal 以外的 crate 不得出現平台 cfg、std::os::unix／windows、OS 名稱比較、libc／windows_sys。"
         }
       ],
@@ -77,15 +77,15 @@
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 111,
-          "end_line": 143,
+          "line": 122,
+          "end_line": 154,
           "excerpt_sha256": "1ac1fed15566f8b7ae9a27fa4e32137bd05257cff440083c13e2f59d5cb6d6fc",
           "claim": "Platform：組裝點共用的平台能力包，列出全部欄位。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 182,
-          "end_line": 196,
+          "line": 193,
+          "end_line": 207,
           "excerpt_sha256": "b02431d0580f29384482496340ec6237968e7b9ce0c34ad66a5a68f767319f83",
           "claim": "native()：依目前平台建立完整能力包。"
         }
@@ -109,10 +109,10 @@
         },
         {
           "path": "crates/sw-pal/src/traits.rs",
-          "line": 983,
-          "end_line": 986,
-          "excerpt_sha256": "3962e8171423a88912decc1337e1752588efbbc43a53491c303ecef15558c9c9",
-          "claim": "WalFs::open_append 的平台差異。"
+          "line": 1055,
+          "end_line": 1060,
+          "excerpt_sha256": "88f6a64a53f6ad04692459e3e97132781b0701e11f74334fa6ab42350f3aeb12",
+          "claim": "WalFs::open_append：POSIX 以 O_NOFOLLOW 等旗標開啟，Windows 用 share-delete handle；新檔一律只有擁有者可讀寫。"
         },
         {
           "path": "crates/sw-pal/src/proc_scan/mod.rs",
@@ -141,22 +141,22 @@
         },
         {
           "path": "crates/sw-pal/src/traits.rs",
-          "line": 1062,
-          "end_line": 1065,
+          "line": 1171,
+          "end_line": 1174,
           "excerpt_sha256": "1beb6601f2b24083ea3a20abb5da8878e48596f87eff48559e7f28c34dd1343f",
           "claim": "RpcListenerFactory::bind。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 225,
-          "end_line": 225,
+          "line": 236,
+          "end_line": 236,
           "excerpt_sha256": "b1f39918870604c35d5c3f259651746e575eccd48977369220dcf137359e4c0e",
           "claim": "POSIX 的 af_unix 為 true。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 280,
-          "end_line": 280,
+          "line": 291,
+          "end_line": 291,
           "excerpt_sha256": "110083e19038def60576514e9daf43c9cb04e3810a8d16521303a40c3d80ff04",
           "claim": "Windows 的 af_unix 為 false。"
         }
@@ -207,7 +207,7 @@
       "label": "裝置來源",
       "type": "backend",
       "overview_component": "pal-devices",
-      "responsibility": "列出目前接著的 UART 裝置：DeviceSource::scan 回傳保留順序的裝置清單，由 DeviceWatcher 執行緒定期呼叫。",
+      "responsibility": "列出目前接著的 UART 裝置：DeviceSource::scan 回傳保留順序的裝置清單，由 DeviceWatcher 執行緒呼叫。Linux 另提供監看目錄，讓 watcher 在裝置變動時立即掃描；Windows 靠輪詢。",
       "basis": "observed",
       "evidence": [
         {
@@ -219,17 +219,17 @@
         },
         {
           "path": "crates/sw-pal/src/traits.rs",
-          "line": 624,
-          "end_line": 627,
-          "excerpt_sha256": "76b8b24ff28b0c0be41b22f7280c1d4e4d57d9b5368dbda8726b3dd917c0397e",
-          "claim": "DeviceSource::scan：保留列舉順序。"
+          "line": 680,
+          "end_line": 686,
+          "excerpt_sha256": "5d2bd12175b3edd1a1aba28aafb3138e3ddebe460c7f2c0aed94e6af12866b7d",
+          "claim": "DeviceSource：scan 保留列舉順序；watch_dirs 只有 Linux 目錄來源提供。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 148,
-          "end_line": 176,
-          "excerpt_sha256": "8ddef8cb9943e951b57d4bd378fe05d91f8de616114221e644f238ea12c13011",
-          "claim": "native_devices：依平台建立裝置來源工廠。"
+          "line": 159,
+          "end_line": 188,
+          "excerpt_sha256": "6ee8b53344ab57640d03bae7eb6089c40add0ed9db58c7c32f3e769465ff2d45",
+          "claim": "native_devices：依平台建立裝置來源工廠；Windows 另帶 USB 排除規則。"
         }
       ],
       "sublabel": "by-id｜registry"
@@ -251,8 +251,8 @@
         },
         {
           "path": "crates/sw-pal/src/traits.rs",
-          "line": 845,
-          "end_line": 848,
+          "line": 904,
+          "end_line": 907,
           "excerpt_sha256": "60b24a465d5a25f5597d52252f899beefd4d19a52c35c23040a47581aed9ab7b",
           "claim": "SerialBackend::open_exclusive：以獨占方式開啟並完成設定。"
         },
@@ -292,8 +292,8 @@
           "path": "crates/sw-pal/src/console_tcp.rs",
           "line": 1,
           "end_line": 2,
-          "excerpt_sha256": "a1535cd6cc2971402540422ac0e5c00a6fb76576976bbc81b9aac8cbdac092ef",
-          "claim": "TCP＋Telnet console listener：只綁 127.0.0.1，accept 後設 TCP_NODELAY。"
+          "excerpt_sha256": "77a8a568ec17856b6ca8e81fb1eddb9fc60c44b7fb6656133892f3952084f167",
+          "claim": "TCP＋Telnet console listener：只綁 loopback、固定埠或隨機埠，accept 後設 TCP_NODELAY。"
         },
         {
           "path": "crates/sw-pal/src/console_mux.rs",
@@ -311,33 +311,40 @@
       "id": "native",
       "from": "biz",
       "to": "platform",
-      "label": "sw_pal::native_client()",
+      "label": "取得平台能力包",
       "phase": "組裝（行程啟動）",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-cli/src/main.rs",
           "line": 3,
-          "end_line": 8,
-          "excerpt_sha256": "1390ce56e2183e25faa7bb1ad32873d3fd1e640bfe72657f62d888e5d8e8287b",
+          "end_line": 9,
+          "excerpt_sha256": "c1e3940a2d6813ca1bfddd2d58f2d30c8488aea4cfe9bc59fc8327b068bf671f",
           "claim": "CLI 入口。"
         },
         {
           "path": "crates/sw-daemon/src/main.rs",
           "line": 11,
-          "end_line": 16,
-          "excerpt_sha256": "f55758a014730c0ec37c5c0ee688c901bbfaf5bbc668459ebb7a2506a5a3e5fc",
+          "end_line": 19,
+          "excerpt_sha256": "6e8a71ddfe3f4a8f07712c7ffbbe39e61f1945ddcaccf35ddc2e283e08e70909",
           "claim": "daemon 入口。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 306,
-          "end_line": 309,
+          "line": 317,
+          "end_line": 320,
           "excerpt_sha256": "e6a112b9edd45959d9b5f102cfb9cd4608b53e451af3e9c3764b4eebabf68120",
           "claim": "native_client 等同 native。"
+        },
+        {
+          "path": "crates/sw-pal/src/lib.rs",
+          "line": 322,
+          "end_line": 337,
+          "excerpt_sha256": "e217c99da253cbe2680bc8cb7989d90a914d0cd25b2c2766b8fd892fa98d2c3d",
+          "claim": "native_daemon：同 native，另包 console 工廠；只有 serialwrapd 入口呼叫。"
         }
       ],
-      "note": "兩個執行檔各自在 main 的第一步取得能力包，之後整個行程共用同一份。"
+      "note": "CLI 呼叫 native_client()、daemon 呼叫 native_daemon()，都在 main 內，之後整個行程共用同一份。daemon 版在 POSIX 另把 console 工廠包上持有者掃描的事件開關，其餘相同。"
     },
     {
       "id": "build-files",
@@ -349,29 +356,29 @@
       "evidence": [
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 197,
-          "end_line": 198,
+          "line": 208,
+          "end_line": 209,
           "excerpt_sha256": "a5ef88a6cfbfeb99565d911cf017e83bd9702c5a34f8d707ecebeb2ce3f0ed4c",
           "claim": "POSIX：NativeFsOps。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 210,
-          "end_line": 210,
+          "line": 221,
+          "end_line": 221,
           "excerpt_sha256": "c6523e1ed99439e073d170de23c461b2f64cad8045662e3dba1c10aa49d25882",
           "claim": "POSIX：PosixProcScan。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 265,
-          "end_line": 265,
+          "line": 276,
+          "end_line": 276,
           "excerpt_sha256": "e4ffb65e3e5ae57bdff4f4c77d32840a3e687118aba8b091fc960a897a7b812b",
           "claim": "Windows：WindowsProcScan。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 217,
-          "end_line": 217,
+          "line": 228,
+          "end_line": 228,
           "excerpt_sha256": "be30ad1943196403bc50e8a8e51578a001fc8437b5df7633cc823776565926b8",
           "claim": "WalFs 的原生實作。"
         }
@@ -388,15 +395,15 @@
       "evidence": [
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 208,
-          "end_line": 208,
+          "line": 219,
+          "end_line": 219,
           "excerpt_sha256": "3129247b2792d36a08025d2e80e5cb1ed9013125cc0b4796447f3ef7a92b3460",
           "claim": "RpcConnector。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 218,
-          "end_line": 218,
+          "line": 229,
+          "end_line": 229,
           "excerpt_sha256": "584b9262b31d12927d0eeed27b0b891039f5356b29c265d1df80b35218cd4a7a",
           "claim": "RpcListenerFactory。"
         },
@@ -420,8 +427,8 @@
       "evidence": [
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 216,
-          "end_line": 216,
+          "line": 227,
+          "end_line": 227,
           "excerpt_sha256": "0990f2aa3cfac36b5ff0b60eacc941624c1ba9c0bf424fdcbc45477110e854ae",
           "claim": "實例鎖工廠。"
         },
@@ -445,15 +452,15 @@
       "evidence": [
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 148,
-          "end_line": 176,
-          "excerpt_sha256": "8ddef8cb9943e951b57d4bd378fe05d91f8de616114221e644f238ea12c13011",
+          "line": 159,
+          "end_line": 188,
+          "excerpt_sha256": "6ee8b53344ab57640d03bae7eb6089c40add0ed9db58c7c32f3e769465ff2d45",
           "claim": "native_devices：POSIX 用 PosixDeviceSource 掃 by-id／by-path；Windows 用 WindowsDeviceSource 讀登錄。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 215,
-          "end_line": 215,
+          "line": 226,
+          "end_line": 226,
           "excerpt_sha256": "f193a66d093a6d3378afcaae6dec0576162b93b70f1f4f2f12455049e1fa2717",
           "claim": "放進能力包。"
         }
@@ -470,15 +477,15 @@
       "evidence": [
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 213,
-          "end_line": 213,
+          "line": 224,
+          "end_line": 224,
           "excerpt_sha256": "6eb1e582adde1b2d949a91b5d30ee8a01d7d087cc9eb64440a56f5f979f47497",
           "claim": "POSIX 序列埠後端。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 268,
-          "end_line": 268,
+          "line": 279,
+          "end_line": 279,
           "excerpt_sha256": "f69cfdbff89f82306d8b7025f5cb639d350dc0a65f30545c401d4fcefb58ce55",
           "claim": "Windows 序列埠後端。"
         }
@@ -495,22 +502,22 @@
       "evidence": [
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 219,
-          "end_line": 219,
+          "line": 230,
+          "end_line": 230,
           "excerpt_sha256": "7084ba101dee78a742989e6041e55c4c4dbb50a5f4e063e8f2cbff07513245a7",
           "claim": "console 工廠依 console 種類建立。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 295,
-          "end_line": 304,
-          "excerpt_sha256": "b363b18405af7160b450686e2c23e05f61f1aec8423d871b421f82e6d4bfdb80",
+          "line": 306,
+          "end_line": 315,
+          "excerpt_sha256": "55b35194bd9c85ff4445f7c6114deb33e63dc552cbd7e2a242966c5e70fb8460",
           "claim": "console 種類由 SERIALWRAP_CONSOLE_BACKEND 與平台是否有 PTY 決定，只在這裡讀取。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 72,
-          "end_line": 75,
+          "line": 83,
+          "end_line": 86,
           "excerpt_sha256": "d285cddd88646da3274f7e9e131c563b59e428c4ae3b4aaf061b49f4a819861f",
           "claim": "ConsoleKind：Pty 或 TcpTelnet。"
         }
@@ -527,22 +534,22 @@
       "evidence": [
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 84,
-          "end_line": 106,
+          "line": 95,
+          "end_line": 117,
           "excerpt_sha256": "07fd5b2a69a6289e9eaa78f5a19a76e759b61b4cb61e170bb38368abd2523e6e",
           "claim": "Capabilities：業務碼唯一可見的平台能力值。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 223,
-          "end_line": 235,
+          "line": 234,
+          "end_line": 246,
           "excerpt_sha256": "3b40348b8b2f64190d7611cd307ea751198ba134ab8321ecaf2c5da8a345ae47",
           "claim": "POSIX 的能力值。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 278,
-          "end_line": 290,
+          "line": 289,
+          "end_line": 301,
           "excerpt_sha256": "707d0057977ff32ca86abf848eff0607ddf79be1fda219c4f75797af25b7051c",
           "claim": "Windows 的能力值。"
         }
@@ -559,9 +566,9 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1219,
-          "end_line": 1233,
-          "excerpt_sha256": "cfa431d65b9858b755a114d4add674242b3e1198c0edc6bab2e5bc467dfc3408",
+          "line": 1654,
+          "end_line": 1672,
+          "excerpt_sha256": "35a2a5673c116f62c9772b0bf335e383b0b32572d2a6d06b07d2d06b1393b417",
           "claim": "daemon 啟動時取實例鎖；已有 daemon 回 DAEMON_ALREADY_RUNNING。"
         }
       ]
@@ -576,22 +583,22 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1246,
-          "end_line": 1253,
+          "line": 1693,
+          "end_line": 1700,
           "excerpt_sha256": "5484b794b7744d48112c0a1e16c69cf13d2a466930743fe3e8eefac3416277c8",
           "claim": "WalWriter 以能力包的 wal_fs 與 clock 建立。"
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1292,
-          "end_line": 1292,
+          "line": 1761,
+          "end_line": 1761,
           "excerpt_sha256": "feae0b8e6fbdf385a5ba06583dfd1d8ea29d54a13182dd7084d2b66cb06d5149",
           "claim": "StateStore 以能力包的 fs 建立。"
         },
         {
           "path": "crates/sw-cli/src/rollback.rs",
-          "line": 3004,
-          "end_line": 3004,
+          "line": 3586,
+          "end_line": 3586,
           "excerpt_sha256": "00f766cc595b1c717f15bd353384d1ecaab2f5776cf4a7cfe701aaa0835b31ae",
           "claim": "CLI 更新流程以能力包的 procs 掃描仍持有 tty 的 serialwrapd。"
         }
@@ -601,22 +608,22 @@
       "id": "use-devices",
       "from": "biz",
       "to": "devices",
-      "label": "建立裝置來源並定期 scan",
+      "label": "建立裝置來源並 scan",
       "phase": "使用（只經 trait）",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1368,
-          "end_line": 1370,
+          "line": 1731,
+          "end_line": 1733,
           "excerpt_sha256": "0358fbfe5436d1498aec058e7951a4f82a64f862364a6d543f15bd547f0656b7",
           "claim": "daemon 以能力包的裝置工廠建立裝置來源。"
         },
         {
           "path": "crates/sw-pal/src/traits.rs",
-          "line": 624,
-          "end_line": 627,
-          "excerpt_sha256": "76b8b24ff28b0c0be41b22f7280c1d4e4d57d9b5368dbda8726b3dd917c0397e",
+          "line": 680,
+          "end_line": 686,
+          "excerpt_sha256": "5d2bd12175b3edd1a1aba28aafb3138e3ddebe460c7f2c0aed94e6af12866b7d",
           "claim": "之後由 watcher 呼叫 scan。"
         }
       ]
@@ -631,16 +638,16 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1280,
-          "end_line": 1283,
-          "excerpt_sha256": "e3b3385128d68997e637b27edac4e9780e1618cabae8a7bc3cf748b9fbb26610",
+          "line": 1748,
+          "end_line": 1751,
+          "excerpt_sha256": "bc1cffba2b5a13f0c7fcb12d4b69e26c5b190b9d4349bb57a6cf02f487af3dd5",
           "claim": "SessionManager 的依賴取自能力包的 serial、uart_excl、console。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 4948,
-          "end_line": 4950,
-          "excerpt_sha256": "27afee3a3055615b9cb41350e0a936b43ec7ffe5fcabed82fe55154e83e9b529",
+          "line": 7316,
+          "end_line": 7319,
+          "excerpt_sha256": "60370927482648c9e786ec67baba4bcab8344fa53f8c07e4276bd264041e6334",
           "claim": "SessionManager 開埠。"
         }
       ]
@@ -655,22 +662,22 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 4536,
-          "end_line": 4541,
+          "line": 6843,
+          "end_line": 6848,
           "excerpt_sha256": "c88465196edeb624e092d92cc0c64dd2f3913e672ad6175655a9c790b8da5fa8",
           "claim": "console 種類為 Pty 時，開埠工作預建哨兵 PTY。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 4561,
-          "end_line": 4568,
-          "excerpt_sha256": "8c2d7d04d9aad4d8d6e2cda2633e7500f81974a2fb743cd4970b0e28f320d587",
-          "claim": "console 種類為 TcpTelnet 時，每次開埠綁一個新的 127.0.0.1 listener。"
+          "line": 6868,
+          "end_line": 6894,
+          "excerpt_sha256": "dbab87de9ca4757731a44df3031db72350ffc63a9e485db1df63f5b100a6feaa",
+          "claim": "console 種類為 TcpTelnet 時：同名裝置沿用既有 listener，否則綁設定的固定埠，綁不到就退回隨機埠。"
         },
         {
           "path": "crates/sw-pal/src/console_pty.rs",
-          "line": 117,
-          "end_line": 122,
+          "line": 127,
+          "end_line": 132,
           "excerpt_sha256": "394d7f298d9639cb642dbefeb4f70f519cb8e4ba63b1bd30f2fd3b266b067fb0",
           "claim": "工廠方法有預設實作（回 Unsupported），只實作部分方法的後端仍可編譯。"
         }
@@ -687,15 +694,15 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1428,
-          "end_line": 1428,
-          "excerpt_sha256": "a9fc924c7809be6f8dc5bca00ec78fef18fdb1bf417ee1b87cc58e33f290770a",
+          "line": 1915,
+          "end_line": 1921,
+          "excerpt_sha256": "550d9df30a7d879059447ff1fe73224529ec02c0a58c3c044d7460cefb00a90a",
           "claim": "daemon 以 rpc_listen 綁定 endpoint。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 116,
-          "end_line": 116,
+          "line": 127,
+          "end_line": 127,
           "excerpt_sha256": "0ec5ef2ddf4573b7995f79989c09109a157e77f81f80e044242f8ea407aedce9",
           "claim": "CLI 端用能力包的 rpc 連線。"
         }
@@ -711,22 +718,22 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1205,
-          "end_line": 1207,
+          "line": 1635,
+          "end_line": 1637,
           "excerpt_sha256": "9e03a009a218a3cf7c27c79e7afb15174376e87547059bdf01309280bcaefcd5",
           "claim": "例：native_device 為 Win 時注入 passthrough template。"
         },
         {
           "path": "crates/sw-cli/src/commands/daemon_cmd.rs",
-          "line": 717,
-          "end_line": 717,
+          "line": 808,
+          "end_line": 808,
           "excerpt_sha256": "2fc2c18e3e36ebbd1c3e906cfd60e0303f36a93f79e7cdcd70763fb8ae8c290d",
           "claim": "例：on_demand_autostart 決定 CLI 是否自動啟動 daemon。"
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 84,
-          "end_line": 86,
+          "line": 95,
+          "end_line": 97,
           "excerpt_sha256": "0cdbcaad376c7f3eb1eb501d19d1c4a3b392ce6cbaaaa58e92a00b86a2d89360",
           "claim": "業務碼不得比較 OS 名稱。"
         }
@@ -747,7 +754,7 @@
     },
     {
       "id": "python-baseline-not-compared",
-      "question": "各步驟與 Python 0.4.x 基線的行為差異是否都已標出？",
+      "question": "各步驟與 Python 基線的行為差異是否都已標出？",
       "impact": "本頁描述的是 Rust 實作，只在撰寫時實際對照過 sw_core 的地方於步驟 note 標註差異或相同；沒有逐步比對 Python 實作，所以沒有標註不代表沒有差異。"
     }
   ],
@@ -757,7 +764,7 @@
       "subject": "conformance 模組註解所描述的 PAL 實作狀態",
       "claims": [
         "crates/sw-pal/src/conformance/mod.rs:4-5 的註解說被測的 PAL 行為（PosixSerialBackend 等）仍為 unimplemented! 骨架。",
-        "crates/sw-pal/src/lib.rs:213 與 268 在產品組裝點直接使用 PosixSerialBackend 與 WindowsSerialBackend，daemon 以它們開埠（crates/sw-core/src/session_manager.rs:4948）。"
+        "crates/sw-pal/src/lib.rs:224 與 279 在產品組裝點直接使用 PosixSerialBackend 與 WindowsSerialBackend，daemon 以它們開埠（crates/sw-core/src/session_manager.rs:7316）。"
       ],
       "resolution": "以組裝點與呼叫點為準：兩個序列埠後端已是產品路徑的一部分，conformance 模組的那段註解是早期階段留下的說明。"
     }
