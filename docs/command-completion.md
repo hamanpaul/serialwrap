@@ -38,11 +38,13 @@ Q_ns = 50_000_000 + floor(64 × 每字元位元數 × 1_000_000_000 / 鮑率)
 - 本命令 TX 邊界之後，第一個合格候選出現在已發布批次的時刻記為 t_c，之後出現的候選不重設。t_c 以 RX 發布的時刻為準，與 daemon 當時多忙無關。
 - 靜置滿過一次 Q、當時沒有合格候選，而且輸出停在完整行時，t_c 作廢，之後的候選重新起算。例如命令 echo 剛好在 `2>` 之後被切成兩次讀取，前半會短暫像 prompt；補完並安靜滿 Q 之後，它不再影響後面的判定。停在半行時不作廢。
 - 靜置一直被新的 RX 重置時，t_c＋C 之後第一個可採用的快照照 Q＝0 的分類採用，取當下最新的候選。那一刻視窗若停在還沒換行的半行 log，就等下一個可採用的快照。
-- **輸出不停、視窗一直停在半行時（BC-54，issue 474，1.0.0 之後的版本起）**：上一條要等讀取剛好停在換行，輸出不停時可能一直等不到，命令其實已經結束卻等到期限。因此另外看「行首就是 READY 時學到的完整 prompt 字面」的那一行（例如 `root@prplOS:/# 1 FFFF…`）：這行換行後再過 C，第一次收到換行時，就以截到該換行為止的內容採用，結果為 `done`、`partial=true`，其後的半行不進 stdout。判定期間又收到新資料不影響採用。
+- **輸出不停、視窗一直停在半行時（BC-54，issue 474，1.0.0 之後的版本起）**：上一條要等讀取剛好停在換行，輸出不停時可能一直等不到，命令其實已經結束卻等到期限。因此另外看「本命令的完整回顯之後，行首就是 READY 時學到的完整 prompt 字面」的那一行（例如 `root@prplOS:/# 1 FFFF…`）：這行換行後再過 C，第一次收到換行時，就以截到該換行為止的內容採用，結果為 `done`、`partial=true`，其後的半行不進 stdout。判定期間又收到新資料不影響採用。
   - 中間只要靜置滿 Q 就重新起算，所以停在還沒換行的詢問（`Continue [y/N]? `）時不會採用，照原本的規則等到期限。
-  - 只認學到的完整字面：純符號 prompt（`# `、`~ # `）、只有寬鬆 regex、字面不在行首、字面後面是本命令的回顯，都不適用。
+  - 只認學到的完整字面：只有寬鬆 regex、字面不在行首、字面後面是本命令的回顯（重畫，含折行），都不適用；純符號 prompt（`# `、`~ # `）不當成完整字面學習，所以也不適用。
+  - 沒有看到本命令的完整回顯時不適用，因為無法確定那個 prompt 是不是上一筆命令晚到的。主控台沒有回顯，或回顯被輸出打斷（例如背景程式仍在大量輸出時接著下一筆命令）都屬於這種情況，照原本的規則等到期限。
+  - 滿 C 之後不再有換行，或 C 之內的輸出已把 prompt 擠出 RX 視窗時，也照原本的規則。
 - 以上限採用時，decision META 的 `reasons` 帶 `quiet_starved`；滿 Q 採用者不帶。
-- 所有 prompt 形狀同一套規則，包括純符號 prompt（例如 `~ # `）與沒有學到字面的寬鬆 regex。
+- 除了 BC-54 那一條，所有 prompt 形狀同一套規則，包括純符號 prompt（例如 `~ # `）與沒有學到字面的寬鬆 regex。
 - 上限不解除任何否決：human 訊號、`=>` 結尾、舊 prompt、期限優先都照舊。
 
 已知代價：
@@ -58,7 +60,7 @@ Q 與 C 在本節只套用在 agent `line` 命令的完成判定。Rust 0.5.3 �
 
 - **適用範圍**（Q 與 C 相同）：未指定 `completion_regex`、非 passthrough、非 reboot 的一般 agent `line` 命令。`background`、指定 `completion_regex`、login／ready probe、self-test、recover、檔案傳輸、passthrough、interactive 與 reboot 不加這項等待，維持各自既有的完成出口。
 - **期限優先**：命令期限與 Q 或 t_c＋C 同時到達時算期限到。期限當下只分類並擷取 partial，不補成正常成功：已有合格候選但未滿 Q 時回 `PROMPT_TIMEOUT`、`partial=true`、`recovery_action=NONE`，不送救援鍵，session 維持 `READY`，其他 agent 排隊中的命令不受影響。期限正好停在半行 log、快照本身認不出候選時，只要 t_c 仍有效且候選還在，結果相同，stdout 移除 prompt、保留其後已到達的內容。「候選還在」指下列任一成立：截到最後一個完整行再判定仍有合格候選；或 t_c 那次的候選所在行（不是命令 echo）現在仍以同一個候選字面開頭。兩者都不成立（候選已被後續輸出推翻，或已被 RX 視窗裁掉），以及從來沒有候選時，沿用原本的 recovery，真正卡住的命令仍會收到救援鍵。被 human 訊號或 `=>` 否決者不算候選。短於 Q 的 silence cutoff 不得提前結束觀察（絕對期限仍優先）；silence cutoff 早於絕對期限到期時，套用同一條規則。
-- **採用前重驗**：判定被採用前，在同一臨界區重新檢查 RX 活動世代、視窗 revision、epoch、profile revision、human 狀態、raw 發布在途狀態、期限與這筆命令是否已中止；前七項任一改變，舊判定不提交、不寫 decision META、不學 prompt evidence，並依新狀態重新判定。
+- **採用前重驗**：判定被採用前，在同一臨界區重新檢查 RX 活動世代、視窗 revision、epoch、profile revision、human 狀態、raw 發布在途狀態、期限與這筆命令是否已中止；前七項任一改變，舊判定不提交、不寫 decision META、不學 prompt evidence，並依新狀態重新判定。例外：BC-54 以截到換行的內容採用時，新到或還在發布途中的 RX 不影響換行以前的內容，所以不看 RX 活動世代、視窗 revision 與 raw 發布在途狀態，改為確認 RX 仍未靜置滿 Q；其餘各項照舊。
 - **已中止的命令**：命令被 `command.cancel`、detach、`device.release` 或停止序的排空（phase1／drain）中止（授權已撤銷、連線世代已失效，或命令紀錄已是終態）後，舊的靜置等待者之後越過 Q 或期限，其判定視為過期：不寫 decision META、不學 prompt evidence、不改命令紀錄；等待者照原時機結束，前景槽的釋放時機不變（被取消的執行中命令仍於 Q、飢餓上限或期限後釋放）。判定已經採用、META 已寫出之後才中止者，記號保留，命令終態沿用既有的 canceled／`COMMAND_ABORTED_IN_FLIGHT` 語意。單純的停機凍結不算中止：停止序步驟 1a 的 `begin_shutdown` 只凍結 TX fence（不再接受新 TX）並沖刷尚未啟動的命令，不終止目前前景工作，所以凍結之後、排空之前越過 Q 或期限的命令照常結案（`done` 或 `PROMPT_TIMEOUT`）、照常寫 decision META（越過 Q 採用者並學 prompt evidence；期限出口不學 evidence，與未中止時相同）；要到排空使連線世代失效，之後才越過者才算已中止。
 - **中間候選**：沒有 human 訊號時，靜置後（或以飢餓上限採用時）也可接受 prompt 之後只有完整行的中間候選。有相等的已知完整字面時只移除該字面、其後各行保留在 stdout；只有 regex 時整個候選行與其後內容都保留。結果為 `done`、`partial=true`，不學 evidence。prompt 後面若還有尚未換行的內容，不屬於中間候選。
 - **控制事件不被阻塞**：靜置等待期間，human 輸入、裝置移除（detach）、`device.release`、manager 停止排空（daemon 停止序的 manager 部分）、`session.list` 與 `command.cancel` 都照常處理，不需等到 Q 或期限（經真 Service／RPC 路徑驗證）。
