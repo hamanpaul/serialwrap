@@ -14199,11 +14199,21 @@ fn i294_r1_run_ready_evidence_case(response: &str, fragmented: bool, asserts: I2
     } else {
         h.inject_rx_reader_processed(bytes);
     }
+    let label = format!("response={response}, fragmented={fragmented}, asserts={asserts:?}");
+    if response != "async-output" {
+        // BC-53（issue 467）：前兩種來源只有 probe 回顯，READY 本身就不成立，沒有後續命令可驗。
+        h.wait_for(&format!("登入以逾時結束: {label}"), |rig| {
+            rig.clock.advance(Duration::from_millis(100));
+            rig.get_state()["last_error"].as_str() == Some("READY_PROMPT_TIMEOUT")
+        });
+        assert_eq!(h.get_state()["state"], PyValue::from("ATTACHED"), "{label}");
+        assert!(h.rx.prompt_evidence_literal_for_test().is_none(), "只有回顯不得留下 evidence: {label}");
+        return;
+    }
     let ready_wait = format!("READY: response={response}, fragmented={fragmented}");
     h.wait_for(&ready_wait, |rig| {
         rig.get_state()["state"].as_str() == Some("READY")
     });
-    let label = format!("response={response}, fragmented={fragmented}, asserts={asserts:?}");
     if asserts != I294R1Asserts::NewCommandOnly {
         assert_ne!(
             h.rx.prompt_evidence_literal_for_test().as_deref(),
