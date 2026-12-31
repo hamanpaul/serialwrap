@@ -1013,7 +1013,7 @@ quiet 與開機證據等待自然到期時，由到期後第一個事件記錄 `
 - Session 必須處於 `READY` 狀態
 - Target 必須有 `md5sum`，以及 `base64` 或 `openssl` 其中之一（校驗只用 MD5，不用 `sha256sum`）
 
-詳見設計文件：[`docs/design-file-transfer.md`](./design-file-transfer.md)。
+設計背景見 [`docs/design-file-transfer.md`](./design-file-transfer.md)（歷史快照；chunk 大小與所需工具以本節為準）。
 
 <a id="87-程式碼指紋與升級後-daemon-換新碼build-fingerprint"></a>
 
@@ -1237,7 +1237,7 @@ Profile YAML 由三個頂層區段組成（`targets` 為可選）：
 
 ```yaml
 defaults:
-  log_dir: "~/b-log"       # 全域 agent log 預設目錄
+  log_dir: "~/b-log"       # targets 的 agent log 預設目錄（動態 session 不套用）
   max_sessions: 16         # 動態 session 上限（預設 16）
 
 profiles:
@@ -1256,7 +1256,7 @@ targets:
 ```
 
 `defaults` 區段支援：
-- `log_dir`：agent log 寫入目錄，若未設定則 fallback 到 `SERIALWRAP_LOG_DIR` env 或 `~/b-log`
+- `log_dir`：agent log 寫入目錄，只用於 `targets` 定義的 session（優先序見 §10.4）
 - `max_sessions`：動態 session 上限，預設 16，超過時忽略新裝置
 
 ### 13.2 Template 欄位
@@ -1344,7 +1344,7 @@ targets:
 - `templates` 列表非空（由 `load_profiles()` 從 YAML `profiles` 區段載入）
 - 現有 session 總數未達 `max_sessions`
 
-**偵測流程**（`SessionManager::detect_template`；已 pin 或已有 sticky 記錄的裝置直接用該 profile，不偵測）：
+**偵測流程**（`session_manager.rs` 的 `detect_template`；已 pin 或已有 sticky 記錄的裝置直接用該 profile，不偵測）：
 
 1. 用預設 UART 參數（115200/8N1）開啟序列埠
 2. 丟棄已收到的舊資料並送 `\n`

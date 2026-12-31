@@ -1084,6 +1084,11 @@
       "id": "python-baseline-not-compared",
       "question": "各步驟與 Python 基線的行為差異是否都已標出？",
       "impact": "本頁描述的是 Rust 實作，只在撰寫時實際對照過 sw_core 的地方於步驟 note 標註差異或相同；沒有逐步比對 Python 實作，所以沒有標註不代表沒有差異。"
+    },
+    {
+      "id": "retirement-switch-off",
+      "question": "正式發布的安裝包是否已不含 Python？",
+      "impact": "本 revision 的退役開關（packaging/python_daemon_retirement.json 的 retired）仍是 false，此時發布流程建出的仍是 Stage 2 包，install.sh 對舊 pipx 版也只提示。開關改為 true 之後，才會發布不含 Python 的 Stage 3 包，並自動移除舊 pipx 版。"
     }
   ],
   "conflicts": [

@@ -1350,7 +1350,7 @@
       "label": "WAL／mirror",
       "type": "database",
       "sublabel": "bytes／seq／source",
-      "responsibility": "WalWriter 以 seq、COM、dir、source、cmd_id、crc32 記 RX／TX／META；raw WAL 是可追溯的 byte 記錄，mirror 是文字投影。人工與程式送出的密碼不寫入。寫入失敗仍消耗序號並標 loss。它不派工，也不能單憑有 log 宣告命令成功。WalWriter 在 daemon 行程內，raw.wal.ndjson 與 mirror 只由它寫入，因此節點畫在 daemon 邊界內；檔案 I/O 經平台層的 WAL 檔案層。",
+      "responsibility": "WalWriter 以 seq、COM、dir、source、cmd_id、crc32 記 RX／TX／META；raw WAL 是可追溯的 byte 記錄，mirror 是文字投影。自動登入的密碼，以及人在符合 password_regex 的提示輸入的密碼，只記長度；其他輸入照實記錄。寫入失敗仍消耗序號並標 loss。它不派工，也不能單憑有 log 宣告命令成功。WalWriter 在 daemon 行程內，raw.wal.ndjson 與 mirror 只由它寫入，因此節點畫在 daemon 邊界內；檔案 I/O 經平台層的 WAL 檔案層。",
       "basis": "observed",
       "evidence": [
         {
