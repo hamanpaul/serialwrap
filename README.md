@@ -48,7 +48,8 @@ and rebuild notes in [docs/architecture/README.md](docs/architecture/README.md).
 Requirements: x86_64, glibc >= 2.39 (Ubuntu 24.04 or later), and
 `/usr/bin/python3.12`. The daemon is the Rust `serialwrapd`, but the current
 bundle still ships a Python runtime that runs this interpreter, so `install.sh`
-checks it. Since 0.5.3 the bundle's `py/bin/python3` is a small launcher script
+checks it. A later bundle whose manifest marks the Python daemon as removed does
+not need it, and `install.sh` skips the check for that bundle only. Since 0.5.3 the bundle's `py/bin/python3` is a small launcher script
 for the host's `/usr/bin/python3.12` instead of a copy of the interpreter; if
 that interpreter is missing, the launcher prints one line telling you to install
 `python3.12` and exits non-zero. You also need `curl` or `wget` to download the
@@ -83,8 +84,14 @@ daemon that was already stopped: start it with `serialwrap service start`
 (systemd) or `serialwrap daemon start` (on-demand), then run
 `serialwrap doctor`. Setup takes over the `~/.local/bin/serialwrap` and
 `serialwrapd` entries and keeps `config.yaml`, profiles and `state.json`.
-When an old pipx install is detected, the installer prints a hint that you may
-run `pipx uninstall serialwrap`; it never removes it automatically.
+What happens to an old pipx install depends on the version you install. For
+releases without the Python daemon (1.0.0 and later), `install.sh` removes the
+pipx `serialwrap` package after setup succeeds, and only that package. It keeps
+the package and prints the reason when the entries do not yet point to the new
+version, when a process still uses the old install, or when it cannot confirm
+what the directory is. Your configuration, state, WAL, other pipx packages and
+the previous bundle version are not touched. For 0.5.x and earlier it only
+prints a hint that you may run `pipx uninstall serialwrap`.
 
 To see which build the daemon runs: `serialwrap --version` prints a code
 fingerprint, `serialwrap daemon status` reports the fingerprint the running
@@ -415,7 +422,7 @@ The GitHub Release page text is generated from the dated `CHANGELOG.md` section 
 
 ### Linux
 
-系統需求：x86_64、glibc >= 2.39（Ubuntu 24.04 以上）、`/usr/bin/python3.12`。daemon 已是 Rust 的 `serialwrapd`，但目前的 bundle 仍內附執行此直譯器的 Python runtime，所以 `install.sh` 會檢查它。自 0.5.3 起，bundle 的 `py/bin/python3` 是執行主機 `/usr/bin/python3.12` 的小型啟動檔，不再內附直譯器複本；主機沒有這個直譯器時，啟動檔會印一行說明請你安裝 `python3.12`，並以非 0 結束。下載 release 需要 `curl` 或 `wget`；human console 另需 `jq` 與 `minicom`。PyYAML 已內附於 bundle。自 0.5.3 起，每個 Linux release 同時提供內容相同的 `.tar.xz` 與 `.tar.gz`：主機有 `xz` 時 `install.sh` 下載 `.tar.xz`，沒有時下載 `.tar.gz`，兩者都以 `SHA256SUMS` 核對。
+系統需求：x86_64、glibc >= 2.39（Ubuntu 24.04 以上）、`/usr/bin/python3.12`。daemon 已是 Rust 的 `serialwrapd`，但目前的 bundle 仍內附執行此直譯器的 Python runtime，所以 `install.sh` 會檢查它。之後的 bundle 若在 manifest 標記已移除 Python daemon，就不需要這個直譯器，`install.sh` 只對這種 bundle 略過檢查。自 0.5.3 起，bundle 的 `py/bin/python3` 是執行主機 `/usr/bin/python3.12` 的小型啟動檔，不再內附直譯器複本；主機沒有這個直譯器時，啟動檔會印一行說明請你安裝 `python3.12`，並以非 0 結束。下載 release 需要 `curl` 或 `wget`；human console 另需 `jq` 與 `minicom`。PyYAML 已內附於 bundle。自 0.5.3 起，每個 Linux release 同時提供內容相同的 `.tar.xz` 與 `.tar.gz`：主機有 `xz` 時 `install.sh` 下載 `.tar.xz`，沒有時下載 `.tar.gz`，兩者都以 `SHA256SUMS` 核對。
 
 ```bash
 git clone https://github.com/hamanpaul/serialwrap && cd serialwrap
@@ -432,7 +439,7 @@ sudo usermod -aG dialout "$USER" # 取得序列埠權限（之後重新登入）
 - 設定讀取順序為 `SERIALWRAP_CONFIG` → `~/.config/serialwrap/config.yaml` → `/etc/serialwrap/config.yaml`。Unix socket 權限為 `0660`，可設定 `SERIALWRAP_SOCKET_GROUP` 指定 socket 群組。
 - 生命週期：`serialwrap daemon restart` 重啟時不會出現兩個 reader（systemd 模式等同 `service restart`）。`serialwrap supervision-mode set <MODE>` 在 `on-demand`、`systemd-user`、`systemd-system`、`windows-task`、`windows-service` 之間切換。`serialwrap setup --rollback` 還原上一版 bundle。
 - 既有 on-demand TCP 客戶端請用 `serialwrap setup --on-demand` 保留 endpoint，見[setup 與既有 TCP endpoint](docs/setup-tcp-endpoint.md)。
-- 舊版 0.3.x（pipx）使用者升級：直接執行新的 `install.sh` 即可，不需 pipx 步驟。可在 0.3.x daemon 仍在執行時升級，並明確帶入目前的監管模式（`--user`、`--system --with-sudo`、`--on-demand`）。先以 `serialwrap daemon stop` 停止再升級亦可，但 setup 不會代為啟動原本已停止的 daemon：請以 `serialwrap service start`（systemd）或 `serialwrap daemon start`（on-demand）啟動後執行 `serialwrap doctor`。setup 會接管 `~/.local/bin/serialwrap` 與 `serialwrapd` 入口，保留 `config.yaml`、profiles 與 `state.json`。偵測到舊 pipx 安裝時，安裝程式會提示可執行 `pipx uninstall serialwrap`，不會自動移除。
+- 舊版 0.3.x（pipx）使用者升級：直接執行新的 `install.sh` 即可，不需 pipx 步驟。可在 0.3.x daemon 仍在執行時升級，並明確帶入目前的監管模式（`--user`、`--system --with-sudo`、`--on-demand`）。先以 `serialwrap daemon stop` 停止再升級亦可，但 setup 不會代為啟動原本已停止的 daemon：請以 `serialwrap service start`（systemd）或 `serialwrap daemon start`（on-demand）啟動後執行 `serialwrap doctor`。setup 會接管 `~/.local/bin/serialwrap` 與 `serialwrapd` 入口，保留 `config.yaml`、profiles 與 `state.json`。舊 pipx 安裝的處理依安裝的版本而定：安裝不含 Python daemon 的版本（1.0.0 起）時，`install.sh` 會在 setup 成功後移除 pipx 的 `serialwrap`，而且只移除這一個套件；入口尚未指向新版本、仍有行程使用舊安裝，或無法確認目錄內容時會保留並說明原因。設定、狀態、WAL、其他 pipx 套件與前一個 bundle 版本都不受影響。安裝 0.5.x 以前的版本只會提示可執行 `pipx uninstall serialwrap`。
 - **升級與確認 daemon 跑的是哪份程式碼**：`serialwrap --version` 印出程式碼指紋，`serialwrap daemon status` 的 `code_fingerprint` 是執行中 daemon 載入的指紋，兩者不同時 `serialwrap doctor` 會警告（`daemon_code_current`）。見[規格 §8.7](docs/serialwrap-spec.md)。
 
 - 升級前先關閉所有透過 serialwrap 附加的互動 console。有 session 忙碌時，`setup` 會以 `SESSION_BUSY` 拒絕，並列出每個忙碌 session 的原因與建議處置。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""驗證並封裝 Stage 2 RC／正式版 release assets（含 v053 起獨立發布的符號資產）。"""
+"""驗證並封裝 RC／正式版 release assets（含 v053 起獨立發布的符號資產）；Stage 2 或退役後的 Stage 3 由退役 metadata 決定。"""
 from __future__ import annotations
 
 import argparse
@@ -43,17 +43,23 @@ NO_RC_WAIVERS = {
     "0.5.3": "2026-12-28 決定不做 RC：以同一份原始碼的本機正式包完成升級回滾、TestPilot、Windows 原生與實板檢查",
     "0.5.4": "2026-12-29 擁有者決定不做 RC：只含兩項小修正與容器長跑工具，各自的 PR 已通過完整 CI；0.5.3 長跑無新問題才發布",
 }
-# G4／G5：Windows Stage 2 補傳最舊支援 v0.5.0；0.5.1 起含 com0com；0.5.3 起納入 Linux tar.xz 與雙平台 debug 符號資產。
+# G4／G5：Windows bundle 補傳最舊支援 v0.5.0；0.5.1 起含 com0com；0.5.3 起納入 Linux tar.xz 與雙平台 debug 符號資產。
 MIN_BACKFILL_VERSION = (0, 5, 0)
 COM0COM_BACKFILL_MIN_VERSION = (0, 5, 1)
 V053_ASSET_FORMAT_MIN_VERSION = (0, 5, 3)
+# Python daemon 退役 metadata：`retired` 是發布 Stage 2 或 Stage 3（退役形狀）的唯一開關。
+RETIREMENT_METADATA_REL = "packaging/python_daemon_retirement.json"
+# v0.5.0 的來源樹還沒有這個檔；1.0.0 起缺檔視為錯誤，不當成未退役。
+RETIREMENT_METADATA_REQUIRED_VERSION = (1, 0, 0)
+# 可發布的建包 stage 與 release-manifest.json 的 stage 標籤。
+RELEASE_STAGE_LABELS = {"2": "rust-2", "3": "3"}
 # v053 E3 P4：Linux 安裝包同時發布 xz（體積小）與 gzip（0.5.2 以前的 install.sh 只認 gzip），兩者逐檔相同。
 LINUX_XZ_SUFFIX = ".tar.xz"
 XZ_PRESET = 9 | lzma.PRESET_EXTREME
 
 
 class ReleaseValidationError(ValueError):
-    """release tag 或資產不符合 Stage 2 發布條件。"""
+    """release tag 或資產不符合發布條件。"""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -154,8 +160,9 @@ def resolve_backfill_plan(*, tag: str, source_root: Path) -> dict[str, Any]:
     has_v053 = ver_tuple >= V053_ASSET_FORMAT_MIN_VERSION
     has_com0com = ver_tuple >= COM0COM_BACKFILL_MIN_VERSION
     use_source_scripts = not has_v053
+    stage = release_bundle_plan(source_root)["stage"]
     profile = (
-        "v053-stage2"
+        f"v053-stage{stage}"
         if has_v053
         else ("legacy-stage2-com0com" if has_com0com else "legacy-stage2-no-com0com")
     )
@@ -200,6 +207,7 @@ def resolve_backfill_plan(*, tag: str, source_root: Path) -> dict[str, Any]:
         "version": parsed.version,
         "min_backfill_version": min_ver_text,
         "profile": profile,
+        "bundle_stage": stage,
         "use_source_scripts": use_source_scripts,
         "has_com0com": has_com0com,
         "has_symbols": has_v053,
@@ -281,6 +289,52 @@ def check_tag_version(tag: str, version_file: Path) -> ReleaseTag:
     return parsed
 
 
+def _retirement_module() -> Any:
+    """載入 bundle_plan 規則表。
+
+    延後匯入：只有需要判斷 stage 的命令用到它，單獨打包或驗證符號時不需要 `tools/`。
+    """
+    repo_root = str(Path(__file__).resolve().parents[2])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from tools.stage3 import retirement
+
+    return retirement
+
+
+def _load_retirement(source_root: Path) -> dict[str, Any]:
+    """讀取被建置或驗證的那棵來源樹的退役 metadata（補傳舊 tag 時不是觸發 ref 的那一份）。"""
+    path = source_root / RETIREMENT_METADATA_REL
+    if not path.exists() and not path.is_symlink():
+        version = read_version_file(source_root / "VERSION")
+        if parse_version_tuple(version) >= RETIREMENT_METADATA_REQUIRED_VERSION:
+            raise ReleaseValidationError(f"v{version} 來源樹缺少 {RETIREMENT_METADATA_REL}，無法決定安裝包形狀")
+        return {"retired": False}
+    module = _retirement_module()
+    try:
+        return module.load_retirement(path)
+    except module.HarnessError as exc:
+        raise ReleaseValidationError(f"{RETIREMENT_METADATA_REL} 無效：{exc}") from exc
+
+
+def bundle_plan(source_root: Path, stage: str) -> dict[str, Any]:
+    """以來源樹的退役 metadata 查 bundle_plan 規則表（非 dev）；規則表拒絕的組合轉成 ReleaseValidationError。"""
+    module = _retirement_module()
+    try:
+        return module.bundle_plan(stage, _load_retirement(source_root), dev=False)
+    except module.HarnessError as exc:
+        raise ReleaseValidationError(f"退役 metadata 不允許建置 stage {stage} 的正式安裝包：{exc}") from exc
+
+
+def release_bundle_plan(source_root: Path) -> dict[str, Any]:
+    """回傳這棵來源樹唯一可發布的安裝包規劃：未退役為 Stage 2，退役為 Stage 3。"""
+    retired = _load_retirement(source_root)["retired"]
+    plan = bundle_plan(source_root, "3" if retired else "2")
+    if plan["publishable"] is not True:
+        raise ReleaseValidationError(f"stage {plan['stage']} 不可發布")
+    return plan
+
+
 def rc_candidates(releases: Sequence[Mapping[str, Any]], version: str) -> list[str]:
     """回傳同一版本且已發布為 prerelease 的 RC tag，按 RC 序號由新至舊排列。"""
     found: dict[int, str] = {}
@@ -347,7 +401,32 @@ def expected_asset_names(version: str, kind: str) -> set[str]:
     }
 
 
-def _validate_manifest(manifest_raw: bytes, *, version: str, tag_commit: str, source: str) -> dict[str, Any]:
+def _check_retired_manifest(manifest: Mapping[str, Any], *, plan: Mapping[str, Any], source: str) -> None:
+    """退役包：必須帶退役標記與 state_schema，且不得是 dev 建置或留有 Python runtime／委派欄位。"""
+    if manifest.get("retirement") != plan["manifest_retirement"]:
+        raise ReleaseValidationError(f"{source} manifest 缺少正確的退役標記：{manifest.get('retirement')!r}")
+    if "dev_build" in manifest:
+        raise ReleaseValidationError(f"{source} manifest 帶有 dev_build，開發建置不得發布")
+    components = manifest["components"]
+    daemon = components["daemon"]
+    leftover = ["python_cli_delegate"] if "python_cli_delegate" in components else []
+    leftover += [f"daemon.{name}" for name in ("entry", "runtime", "package") if name in daemon]
+    if leftover:
+        raise ReleaseValidationError(f"{source} 退役包的 manifest 不得含 Python 欄位：{leftover}")
+    if not isinstance(daemon.get("state_schema"), str) or not daemon["state_schema"]:
+        raise ReleaseValidationError(f"{source} manifest 缺少 components.daemon.state_schema，既有安裝將無法升級")
+
+
+def _reject_python_tree(names: Iterable[str], *, source: str) -> None:
+    """退役包任何一層都不得有 py/（Python runtime）；Windows 檔案系統不分大小寫，故一律忽略大小寫。"""
+    found = sorted(name for name in names if any(part.casefold() == "py" for part in PurePosixPath(name).parts))
+    if found:
+        raise ReleaseValidationError(f"{source} 退役包不得含 py/：{found[0]}")
+
+
+def _validate_manifest(
+    manifest_raw: bytes, *, version: str, tag_commit: str, source: str, plan: Mapping[str, Any]
+) -> dict[str, Any]:
     try:
         manifest = json.loads(manifest_raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -358,9 +437,10 @@ def _validate_manifest(manifest_raw: bytes, *, version: str, tag_commit: str, so
         raise ReleaseValidationError(
             f"{source} manifest bundle_version={manifest.get('bundle_version')!r}，預期 {version}"
         )
-    if manifest.get("stage") != "rust-2":
+    label = RELEASE_STAGE_LABELS[plan["stage"]]
+    if manifest.get("stage") != label:
         raise ReleaseValidationError(
-            f"{source} manifest 不是 Stage 2：stage={manifest.get('stage')!r}（預期 'rust-2'）"
+            f"{source} manifest 不是 Stage {plan['stage']}：stage={manifest.get('stage')!r}（預期 {label!r}）"
         )
     if manifest.get("git_revision") != tag_commit:
         raise ReleaseValidationError(
@@ -377,6 +457,10 @@ def _validate_manifest(manifest_raw: bytes, *, version: str, tag_commit: str, so
             raise ReleaseValidationError(
                 f"{source} components.{component_name} 必須為 Rust {version}：{component}"
             )
+    if plan["retirement_applies"]:
+        _check_retired_manifest(manifest, plan=plan, source=source)
+    elif "retirement" in manifest:
+        raise ReleaseValidationError(f"{source} Stage 2 manifest 不得帶退役標記")
     return manifest
 
 
@@ -440,12 +524,17 @@ def _manifest_from_windows_zip(archive: Path, version: str) -> bytes:
         raise ReleaseValidationError(f"Windows bundle 無法讀取：{exc}") from exc
 
 
-def _validate_archive_manifest(path: Path, platform: str, *, version: str, tag_commit: str) -> dict[str, Any]:
+def _validate_archive_manifest(
+    path: Path, platform: str, *, version: str, tag_commit: str, plan: Mapping[str, Any]
+) -> dict[str, Any]:
     if platform == "linux":
         raw = _manifest_from_linux_tar(path, version)
     else:
         raw = _manifest_from_windows_zip(path, version)
-    return _validate_manifest(raw, version=version, tag_commit=tag_commit, source=platform)
+    manifest = _validate_manifest(raw, version=version, tag_commit=tag_commit, source=platform, plan=plan)
+    if plan["retirement_applies"]:
+        _reject_python_tree((name for name, _kind, _data in _archive_members(path, platform)), source=path.name)
+    return manifest
 
 
 def _validate_windows_com0com_archive(archive: Path, *, version: str, manifest: Mapping[str, Any]) -> None:
@@ -730,6 +819,7 @@ def _parse_sums(path: Path) -> dict[str, str]:
 
 def validate_assets(*, tag: str, version_file: Path, tag_commit: str, assets_dir: Path) -> dict[str, Any]:
     parsed = check_tag_version(tag, version_file)
+    plan = release_bundle_plan(version_file.parent)
     if re.fullmatch(r"[0-9a-f]{40}", tag_commit) is None:
         raise ReleaseValidationError(f"tag commit 必須是完整 40 位小寫 Git SHA：{tag_commit!r}")
     if assets_dir.is_symlink() or not assets_dir.is_dir():
@@ -763,6 +853,7 @@ def validate_assets(*, tag: str, version_file: Path, tag_commit: str, assets_dir
             platform,
             version=parsed.version,
             tag_commit=tag_commit,
+            plan=plan,
         )
         for platform in BUNDLE_PLATFORMS
     }
@@ -795,7 +886,9 @@ def validate_assets(*, tag: str, version_file: Path, tag_commit: str, assets_dir
     }
 
 
-def _source_manifest(bundle: Path, *, version: str, tag_commit: str, platform: str) -> dict[str, Any]:
+def _source_manifest(
+    bundle: Path, *, version: str, tag_commit: str, platform: str, plan: Mapping[str, Any]
+) -> dict[str, Any]:
     if bundle.is_symlink():
         raise ReleaseValidationError(f"{platform} bundle 根目錄不得為 symlink：{bundle}")
     root = bundle.resolve()
@@ -805,7 +898,12 @@ def _source_manifest(bundle: Path, *, version: str, tag_commit: str, platform: s
     manifest_path = version_root / "release-manifest.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
         raise ReleaseValidationError(f"{platform} bundle 缺少一般檔 versions/{version}/release-manifest.json")
-    return _validate_manifest(manifest_path.read_bytes(), version=version, tag_commit=tag_commit, source=platform)
+    manifest = _validate_manifest(
+        manifest_path.read_bytes(), version=version, tag_commit=tag_commit, source=platform, plan=plan
+    )
+    if plan["retirement_applies"]:
+        _reject_python_tree((path.relative_to(root).as_posix() for path in root.rglob("*")), source=platform)
+    return manifest
 
 
 def _ensure_bundle_paths_in_root(root: Path, bundle: Path, platform: str) -> list[Path]:
@@ -1134,8 +1232,9 @@ def prepare_rc_assets(
         raise ReleaseValidationError(f"RC assets 只能為 v<VERSION>-rc.N tag：{tag}")
     if re.fullmatch(r"[0-9a-f]{40}", tag_commit) is None:
         raise ReleaseValidationError(f"tag commit 必須是完整 40 位小寫 Git SHA：{tag_commit!r}")
+    plan = release_bundle_plan(version_file.parent)
     for platform, bundle in (("linux", linux_bundle), ("windows", windows_bundle)):
-        _source_manifest(bundle, version=parsed.version, tag_commit=tag_commit, platform=platform)
+        _source_manifest(bundle, version=parsed.version, tag_commit=tag_commit, platform=platform, plan=plan)
     for platform, symbols in (("linux", linux_symbols), ("windows", windows_symbols)):
         _symbols_source(symbols, version=parsed.version, platform=platform)
     if not guide.is_file() or guide.is_symlink():
@@ -1290,6 +1389,7 @@ def backfill_command(
 ) -> list[str]:
     """Windows 補傳 workflow 實際執行的外部命令（第一個元素是程式），由版本規則唯一決定（G5）。
 
+    - ``-Stage`` 取自目標版本來源樹的退役 metadata，不看觸發 ref；從已退役的 main 補傳 0.5.x 仍建 Stage 2。
     - 0.5.2 以前的舊 tag：建包器、imports 檢查與 smoke 取自該版來源樹；0.5.3 起取自觸發 ref 的 checkout。
     - ``-Com0comZip`` 只在該版支援 com0com 時帶；符號輸出與符號驗證只在 0.5.3 起帶。
     - ``verify-symbols`` 與 ``share-script`` 在沒有符號資產與分享端的版本回傳空清單（workflow 不執行）。
@@ -1305,7 +1405,7 @@ def backfill_command(
     if kind == "build":
         argv = [
             "pwsh", "-NoProfile", "-File", str(scripts / "mkbundle-windows.ps1"),
-            "-Stage", "2", "-Out", need(out, "--out"), "-SourceRoot", str(source_root), "-HostPython", "python",
+            "-Stage", str(plan["bundle_stage"]), "-Out", need(out, "--out"), "-SourceRoot", str(source_root), "-HostPython", "python",
         ]
         if plan["has_com0com"]:
             argv += ["-Com0comZip", need(com0com_zip, "--com0com-zip")]
@@ -1389,6 +1489,18 @@ def _cmd_backfill_plan(args: argparse.Namespace) -> int:
         },
     )
     print(json.dumps(plan, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def _cmd_bundle_stage(args: argparse.Namespace) -> int:
+    stage = str(release_bundle_plan(args.source_root)["stage"])
+    _write_github_output(args.github_output, {"stage": stage})
+    print(stage)
+    return 0
+
+
+def _cmd_check_bundle_stage(args: argparse.Namespace) -> int:
+    print(json.dumps(bundle_plan(args.source_root, args.stage), ensure_ascii=False, sort_keys=True))
     return 0
 
 
@@ -1496,7 +1608,7 @@ def _cmd_prepare_formal(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="驗證 Stage 2 RC／正式版 release assets")
+    parser = argparse.ArgumentParser(description="驗證 RC／正式版 release assets")
     commands = parser.add_subparsers(dest="command", required=True)
 
     check = commands.add_parser("check-tag", help="解析 tag 並核對 VERSION")
@@ -1544,6 +1656,16 @@ def build_parser() -> argparse.ArgumentParser:
         backfill.add_argument("--symbols-out")
         backfill.add_argument("--symbols-zip-path")
         backfill.set_defaults(handler=handler)
+
+    bundle_stage = commands.add_parser("bundle-stage", help="依來源樹的退役 metadata 印出可發布的建包 stage（2 或 3）")
+    bundle_stage.add_argument("--source-root", type=Path, required=True)
+    bundle_stage.add_argument("--github-output", type=Path)
+    bundle_stage.set_defaults(handler=_cmd_bundle_stage)
+
+    check_stage = commands.add_parser("check-bundle-stage", help="正式建包守門：來源樹的退役 metadata 不允許該 stage 時失敗")
+    check_stage.add_argument("--source-root", type=Path, required=True)
+    check_stage.add_argument("--stage", required=True)
+    check_stage.set_defaults(handler=_cmd_check_bundle_stage)
 
     list_rc = commands.add_parser("list-rc", help="從 gh release list JSON 選出同版已發布 prerelease")
     list_rc.add_argument("--version-file", type=Path, required=True)

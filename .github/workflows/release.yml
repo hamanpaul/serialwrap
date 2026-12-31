@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "已存在的 Stage 2 release tag（v0.5.0 或之後版本）；其 GitHub Release 須已有 Linux bundle 與 SHA256SUMS"
+        description: "已存在的 release tag（v0.5.0 或之後版本）；其 GitHub Release 須已有 Linux bundle 與 SHA256SUMS"
         required: true
         type: string
 
@@ -36,6 +36,8 @@ jobs:
       kind: ${{ steps.classify.outputs.kind }}
       version: ${{ steps.classify.outputs.version }}
       rc_number: ${{ steps.classify.outputs.rc_number }}
+      # 退役 metadata（packaging/python_daemon_retirement.json）決定的安裝包形狀：2＝含 Python daemon，3＝已退役。
+      bundle_stage: ${{ steps.bundle-stage.outputs.stage }}
     steps:
       - name: Check out tagged source and history
         uses: actions/checkout@v4
@@ -50,6 +52,9 @@ jobs:
         env:
           TAG_NAME: ${{ github.event_name == 'release' && github.event.release.tag_name || github.ref_name }}
         run: python3 scripts/rust/release_assets.py check-tag --tag "$TAG_NAME" --version-file VERSION --github-output "$GITHUB_OUTPUT"
+      - name: Select bundle stage from the Python daemon retirement metadata
+        id: bundle-stage
+        run: python3 scripts/rust/release_assets.py bundle-stage --source-root . --github-output "$GITHUB_OUTPUT"
 
   find-rc-assets:
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' }}
@@ -95,7 +100,7 @@ jobs:
             rc_commit="$(git rev-parse --verify "refs/tags/${rc_tag}^{commit}" 2>/dev/null || true)"
             if [ -z "$rc_commit" ] || ! python3 scripts/rust/release_assets.py validate-assets \
               --tag "$rc_tag" --version-file VERSION --tag-commit "$rc_commit" --assets-dir "$rc_dir"; then
-              echo "::error::最新同版 RC 資產未通過 SHA256／Stage 2／版本／tag commit 驗證，拒絕退回舊 RC 或重建：$rc_tag"
+              echo "::error::最新同版 RC 資產未通過 SHA256／stage／版本／tag commit 驗證，拒絕退回舊 RC 或重建：$rc_tag"
               exit 1
             fi
             release_commit="$(git rev-parse --verify "refs/tags/${TAG_NAME}^{commit}" 2>/dev/null || true)"
@@ -243,7 +248,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
+          BUNDLE_STAGE: ${{ needs.classify-tag.outputs.bundle_stage }}
         run: |
+          case "$BUNDLE_STAGE" in
+            2) ;;
+            3)
+              # Python daemon 退役後的正式版：資產已重新下載驗證，停在草稿，由擁有者核准後手動公開。
+              echo "### ${TAG_NAME}：已驗證的草稿，待擁有者核准後手動公開" >> "$GITHUB_STEP_SUMMARY"
+              echo "::notice::${TAG_NAME} 停在草稿，待擁有者核准"
+              exit 0 ;;
+            *) echo "::error::無法判斷安裝包形狀（bundle_stage）：$BUNDLE_STAGE"; exit 1 ;;
+          esac
           gh release edit "$TAG_NAME" --draft=false
           is_prerelease="$(gh release view "$TAG_NAME" --json isPrerelease --jq .isPrerelease)"
           if [ "$is_prerelease" != false ]; then
@@ -427,6 +442,8 @@ jobs:
   publish:
     # OD-104：RC／promote 不走本 job；wheel 只保留無有效 RC 的 legacy fallback。
     # 0.4.0 release plan §2 明列 wheel 延續發佈、PyInstaller 維持；Stage 2 對 0.5.0 是否移除尚未裁定，先保留。
+    # Python daemon 退役後（bundle_stage=3）不再發布 wheel 與 PyInstaller exe：只略過相關步驟，job 照跑並建立草稿；
+    # job 若被略過，下游沒有狀態函式的 `if` 會跟著不執行。
     # 測試已拆到 publish-pytest（匯總 publish-pytest-shard）／publish-pytest-re2（見上方說明，擁有者 2026-12-13 裁決）；本 job 只建置與發布。
     # needs 含這兩個測試 job，且 `if` 不得加入 always()／!cancelled() 等狀態函式：保持隱含的 success()，任一測試 job 失敗就不發布。
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
@@ -464,9 +481,11 @@ jobs:
         run: python3 scripts/rust/release_notes.py --repo . --tag "$TAG_NAME" --out "$RUNNER_TEMP/release-notes.md"
 
       - name: Install build dependencies
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         run: python3 -m pip install --disable-pip-version-check setuptools wheel build
 
       - name: Build wheel
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         run: python3 -m build --wheel
 
       - name: Recheck same-version RC before creating the draft
@@ -499,12 +518,14 @@ jobs:
           gh release create "$TAG_NAME" --verify-tag --draft --title "$TAG_NAME" --notes-file "$RUNNER_TEMP/release-notes.md"
 
       - name: Upload wheel to release
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: gh release upload "$TAG_NAME" dist/*.whl --clobber
 
       - name: Record wheel digest for finalize-release
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         id: wheel-sums
         run: |
           { echo "sums<<EOF"; (cd dist && sha256sum -- *.whl); echo EOF; } >> "$GITHUB_OUTPUT"
@@ -512,6 +533,7 @@ jobs:
   publish-windows-exe:
     # OD-104：PyInstaller exe 只保留無有效 RC 的 legacy fallback；0.4.0 release plan §2 明列 0.4.0 續發，未裁定 0.5.0 是否移除。
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
+    # 退役後（bundle_stage=3）全部步驟略過、job 仍為成功，finalize-release 才會執行（見 publish 的說明）。
     # 在 windows-latest 以 PyInstaller 打 one-file exe，附加到同一個 release（#84 PORT-4）。
     # 僅無可驗證 RC、走正式版回退建置流程時保留既有 Stage 1 專用 exe 附件。
     runs-on: windows-latest
@@ -521,14 +543,17 @@ jobs:
 
     steps:
       - name: Check out repository
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         uses: actions/checkout@v4
 
       - name: Set up Python
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Verify tag matches VERSION
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
@@ -540,18 +565,22 @@ jobs:
           Write-Output "release tag $env:TAG_NAME matches VERSION $fileVersion"
 
       - name: Install build dependencies
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         # 安裝套件本身（帶入 pyyaml 與 win32 條件相依 pyserial，供 PyInstaller 打包）+ pyinstaller
         run: python -m pip install --disable-pip-version-check . 'pyinstaller>=6'
 
       - name: Build Windows one-file exes
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         run: python -m PyInstaller --noconfirm serialwrap.spec
 
       - name: Smoke test exes
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         run: |
           .\dist\serialwrap.exe --help; if ($LASTEXITCODE -ne 0) { Write-Error 'serialwrap.exe --help failed'; exit 1 }
           .\dist\serialwrapd.exe --help; if ($LASTEXITCODE -ne 0) { Write-Error 'serialwrapd.exe --help failed'; exit 1 }
 
       - name: Upload exes to release
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
@@ -562,6 +591,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Record exe digests for finalize-release
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '2' }}
         id: exe-sums
         shell: bash
         run: |
@@ -572,9 +602,10 @@ jobs:
     # Linux x86_64 Rust bundle（RELEASE-TODO-01；docs/rust-refactor/release-0.4.0-plan.md §2）：
     # cargo build --release＋mkbundle 正式候選（不含 sw-cli/test-fakes）→ tar.gz＋tar.xz（v053 E3，逐檔相同）＋SHA256SUMS
     # → 解開後 smoke → 附加到同一個 release。
-    # 僅無可驗證 RC、走正式版回退建置流程時建置 Stage 2 Linux bundle。
+    # 僅無可驗證 RC、走正式版回退建置流程時建置 Linux bundle；形狀由 packaging/python_daemon_retirement.json 的 retired 決定
+    # （false＝Stage 2，true＝Stage 3，不含 Python runtime；見 classify-tag 的 bundle_stage）。
     # Windows bundle 由 publish-windows-bundle job 建置（OD-78，hosted windows-latest），等本 job 成功後才合併 SHA256SUMS。
-    # OD-50：Linux 使用者皆為 Ubuntu 24.04 以上，bundle 內附 Python runtime 綁定 /usr/bin/python3.12；
+    # OD-50：Linux 使用者皆為 Ubuntu 24.04 以上，Stage 2 bundle 內附的 Python runtime 綁定 /usr/bin/python3.12；
     # 故釘 ubuntu-24.04 並以系統 Python 建 runtime，不用 actions/setup-python（hosted toolcache 不可搬移，S1-3185c6d-1）。
     runs-on: ubuntu-24.04
     needs: [publish, classify-tag, find-rc-assets]
@@ -645,8 +676,10 @@ jobs:
       - name: Build release bundle
         id: mkbundle
         # v053 S3：執行檔剝除符號，除錯資訊（GNU build-id 配對）另存到 bundle 之外的符號目錄。
+        env:
+          BUNDLE_STAGE: ${{ needs.classify-tag.outputs.bundle_stage }}
         run: |
-          scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out "$RUNNER_TEMP/bundle/serialwrap-${VERSION}-linux-x86_64" \
+          scripts/rust/mkbundle.sh --release-bundle --stage "$BUNDLE_STAGE" --profile release --out "$RUNNER_TEMP/bundle/serialwrap-${VERSION}-linux-x86_64" \
             --symbols-out "$RUNNER_TEMP/symbols/serialwrap-${VERSION}-linux-x86_64-debug"
 
       - name: Package bundle and SHA256SUMS
@@ -678,6 +711,8 @@ jobs:
 
       - name: Smoke test extracted bundle
         id: smoke
+        env:
+          BUNDLE_STAGE: ${{ needs.classify-tag.outputs.bundle_stage }}
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
           smoke_dir="$RUNNER_TEMP/smoke"
@@ -727,19 +762,36 @@ jobs:
           PY
           (cd "$version_dir" && sha256sum -c --quiet SHA256SUMS)
 
-          # bundle runtime 必須綁定使用者主機的 /usr/bin/python3.12（OD-50），不得指向建置機專有路徑（S1-3185c6d-1）。
-          pyvenv_cfg="$version_dir/py/pyvenv.cfg"
-          if [ ! -f "$pyvenv_cfg" ]; then
-            echo "::error::missing versions/${VERSION}/py/pyvenv.cfg"
-            exit 1
-          fi
-          if ! grep -qxF "home = /usr/bin" "$pyvenv_cfg"; then
-            echo "::error::py/pyvenv.cfg must contain 'home = /usr/bin' (OD-50): $(grep '^home' "$pyvenv_cfg" || echo 'no home line')"
-            exit 1
-          fi
-          if ! grep -qxF "include-system-site-packages = false" "$pyvenv_cfg"; then
-            echo "::error::py/pyvenv.cfg must contain 'include-system-site-packages = false'"
-            exit 1
+          if [ "${BUNDLE_STAGE:-}" = 3 ]; then
+            # 退役包（Stage 3）：沒有 Python runtime，manifest 必須帶退役標記。
+            if [ -e "$version_dir/py" ]; then
+              echo "::error::retired bundle must not contain versions/${VERSION}/py/"
+              exit 1
+            fi
+            python3 - "$manifest" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              manifest = json.load(handle)
+          if manifest.get("stage") != "3" or manifest.get("retirement") != {"python_daemon": "removed"}:
+              raise SystemExit("::error::release-manifest.json is not a retired (Stage 3) bundle")
+          PY
+          else
+            # bundle runtime 必須綁定使用者主機的 /usr/bin/python3.12（OD-50），不得指向建置機專有路徑（S1-3185c6d-1）。
+            pyvenv_cfg="$version_dir/py/pyvenv.cfg"
+            if [ ! -f "$pyvenv_cfg" ]; then
+              echo "::error::missing versions/${VERSION}/py/pyvenv.cfg"
+              exit 1
+            fi
+            if ! grep -qxF "home = /usr/bin" "$pyvenv_cfg"; then
+              echo "::error::py/pyvenv.cfg must contain 'home = /usr/bin' (OD-50): $(grep '^home' "$pyvenv_cfg" || echo 'no home line')"
+              exit 1
+            fi
+            if ! grep -qxF "include-system-site-packages = false" "$pyvenv_cfg"; then
+              echo "::error::py/pyvenv.cfg must contain 'include-system-site-packages = false'"
+              exit 1
+            fi
           fi
 
           # 共用檢查器依逐名核准的 parity 鉤子 allowlist 審核 CLI／daemon 標記；任何未列名的測試鉤子均拒絕。
@@ -753,6 +805,7 @@ jobs:
 
       - name: Smoke test bundle daemon in clean Ubuntu 24.04 container
         id: container-smoke
+        if: ${{ needs.classify-tag.outputs.bundle_stage != '3' }}
         # 使用者主機模型（OD-50）：乾淨 ubuntu:24.04＋系統 python3.12，無 toolcache、無 PyYAML、無 libpython 共享庫；
         # --network none，只唯讀掛載 smoke 解開的實際 tarball 內容；以 bundle 自身的 CLI 啟停 on-demand daemon（獨立暫存目錄、不碰裝置）。
         run: |
@@ -820,6 +873,65 @@ jobs:
             exit 1
           fi
 
+      - name: Install retired bundle in clean Ubuntu 24.04 container without Python
+        id: container-smoke-retired
+        if: ${{ needs.classify-tag.outputs.bundle_stage == '3' }}
+        # 退役包（Stage 3）的使用者主機模型：未安裝任何套件的 ubuntu:24.04，沒有 Python。以 repo 的 install.sh 從 smoke 解開的
+        # 實際 tarball 內容安裝，再由安裝根的 CLI 啟停 on-demand daemon；--network none、唯讀掛載、獨立暫存目錄、不碰裝置。
+        run: |
+          root="$RUNNER_TEMP/smoke/serialwrap-${VERSION}-linux-x86_64"
+          image="ubuntu:24.04@sha256:68ee22004a9109b44973313b02ff7b1de250f1de0f5ecb628d73f579aaff33ac"
+          log="$RUNNER_TEMP/container-smoke.log"
+          status=0
+          docker run --rm -i --network none --user 1000:1000 -e VERSION="$VERSION" \
+            -v "$root:/opt/serialwrap:ro" -v "$PWD/install.sh:/opt/install.sh:ro" "$image" bash -s > "$log" 2>&1 <<'CONTAINER' || status=$?
+          set -euo pipefail
+          if command -v python3 || [ -e /usr/bin/python3.12 ]; then
+            echo "container image must not provide Python"
+            exit 1
+          fi
+          T="$(mktemp -d /tmp/sw-smoke.XXXXXX)"
+          export HOME="$T/home" XDG_CONFIG_HOME="$T/config" XDG_STATE_HOME="$T/state" XDG_DATA_HOME="$T/data" XDG_RUNTIME_DIR="$T/xdg-run"
+          export SERIALWRAP_CONFIG_DIR="$T/config/serialwrap" SERIALWRAP_RUN_DIR="$T/sw-run" SERIALWRAP_STATE_DIR="$T/sw-state"
+          export SERIALWRAP_WAL_DIR="$T/sw-wal" SERIALWRAP_LOG_DIR="$T/sw-log" SERIALWRAP_BY_ID_DIR="$T/by-id"
+          export SERIALWRAP_INSTALL_ROOT="$T/install"
+          mkdir -p "$HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$SERIALWRAP_CONFIG_DIR" "$SERIALWRAP_BY_ID_DIR"
+          install -d -m 700 "$XDG_RUNTIME_DIR"
+          bash /opt/install.sh --bundle /opt/serialwrap -- --on-demand < /dev/null
+          SW="$SERIALWRAP_INSTALL_ROOT/bin/serialwrap"
+          version_line="$("$SW" --version)"
+          case "$version_line" in
+            "serialwrap $VERSION" | "serialwrap $VERSION (code "*) ;;
+            *) echo "installed --version printed: $version_line"; exit 1 ;;
+          esac
+          "$SW" daemon start < /dev/null
+          "$SW" daemon status > "$T/status.json"
+          daemon_pid="$(sed -nE 's/.*"pid": ?([0-9]+).*/\1/p' "$T/status.json" | head -n 1)"
+          if ! grep -qE '"running": ?true' "$T/status.json" || ! grep -qE "\"version\": ?\"${VERSION//./\\.}\"" "$T/status.json" || [ -z "$daemon_pid" ]; then
+            echo "daemon status is not healthy: $(cat "$T/status.json")"
+            exit 1
+          fi
+          "$SW" daemon stop < /dev/null
+          for _ in $(seq 1 100); do
+            kill -0 "$daemon_pid" 2>/dev/null || break
+            sleep 0.1
+          done
+          if kill -0 "$daemon_pid" 2>/dev/null; then
+            echo "daemon pid ${daemon_pid} still running after daemon stop"
+            exit 1
+          fi
+          echo "container smoke passed for serialwrap-${VERSION}"
+          CONTAINER
+          cat "$log"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::retired bundle failed in clean ubuntu:24.04 container without Python (exit ${status})"
+            exit 1
+          fi
+          if ! grep -qF "container smoke passed for serialwrap-${VERSION}" "$log"; then
+            echo "::error::container smoke did not report success"
+            exit 1
+          fi
+
       - name: Upload bundle to release
         id: upload
         env:
@@ -837,7 +949,7 @@ jobs:
 
   publish-windows-bundle:
     # Windows x86_64 Rust bundle（OD-78）：hosted windows-latest 以 gnu host toolchain 建置，不需擁有者 runner；
-    # scripts/rust/mkbundle-windows.ps1 組出 CPython 3.12.3 embeddable runtime 與 com0com 選用元件（不簽署、不含 test-fakes），
+    # scripts/rust/mkbundle-windows.ps1 組出 CPython 3.12.3 embeddable runtime（Python daemon 退役後不含）與 com0com 選用元件（不簽署、不含 test-fakes），
     # 解開後 smoke，再把 zip 列併入 Linux job 已上傳的 SHA256SUMS 後上傳。
     # needs: publish-linux-bundle —— 兩個 job 都會改寫同一個 SHA256SUMS，必須序列化。
     # workflow_dispatch：Linux job 被略過時仍執行，對 inputs.tag 補傳 zip（腳本取自觸發 ref，原始碼取自 tag）。
@@ -1055,7 +1167,7 @@ jobs:
         shell: pwsh
         run: |
           # 在 throwaway 根目錄解開實際要發佈的 zip：--version／--help、內層 SHA256SUMS、manifest 版本、._pth 無絕對路徑、
-          # 共用 validator 的逐名測試鉤子政策、runtime 隔離（yaml／serial／sw_core 皆由 bundle 載入）、setup／doctor、daemon start／status／stop。
+          # 共用 validator 的逐名測試鉤子政策、runtime 隔離（yaml／serial／sw_core 皆由 bundle 載入；退役包改查沒有 py）、setup／doctor、daemon start／status／stop。
           # 全程使用隔離目錄與 SERIALWRAP_TEST_DEVICE_ALLOWLIST=COM999，不開任何 COM 埠。
           python scripts/rust/release_assets.py backfill-run --kind smoke --tag $env:TAG_NAME --source-root $env:SOURCE_DIR --repo-root . --zip-path "dist\serialwrap-$env:VERSION-windows-x86_64.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -1135,6 +1247,7 @@ jobs:
   finalize-release:
     # 無 RC 路徑的最後一關（FR-proto-03）：在此之前 Release 都是草稿。所有建置 job 成功後，下載整組資產驗證，
     # 補上安裝說明與分享命令，重新下載再驗一次，才公開。`if` 不得加狀態函式：任一前置 job 失敗，Release 就停在草稿。
+    # Python daemon 退役後（BUNDLE_STAGE=3）驗證通過即停在草稿，由擁有者核准後手動公開；重跑時若已公開，同樣只核對。
     # 摘要取自各建置 job 上傳前記下的 outputs，不信任草稿上的 SHA256SUMS；重跑時由此重建，已公開時只核對、不改寫。
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' && needs.find-rc-assets.outputs.has_rc == 'false' }}
     runs-on: ubuntu-24.04
@@ -1148,6 +1261,7 @@ jobs:
       EXTRA_SUMS: |
         ${{ needs.publish.outputs.sums }}
         ${{ needs.publish-windows-exe.outputs.sums }}
+      BUNDLE_STAGE: ${{ needs.classify-tag.outputs.bundle_stage }}
 
     steps:
       - name: Check out repository
@@ -1215,13 +1329,20 @@ jobs:
             exit 1
           fi
           # wheel 與 PyInstaller exe 不在 SHA256SUMS 內：以建置 job 的摘要核對後移開，其餘必須恰為正式版資產集合。
+          # 退役後沒有這三個檔；草稿上若有任何一個，會在 validate-assets 被當成多餘的檔案拒絕。
+          case "$BUNDLE_STAGE" in
+            2) extra=("serialwrap-${VERSION}-py3-none-any.whl" serialwrap.exe serialwrapd.exe) ;;
+            3) extra=() ;;
+            *) echo "::error::無法判斷安裝包形狀（bundle_stage）：$BUNDLE_STAGE"; exit 1 ;;
+          esac
           printf '%s\n' "$EXTRA_SUMS" | sed -e 's/^ *//' -e '/^$/d' > "$RUNNER_TEMP/extra-sums.txt"
-          extra=("serialwrap-${VERSION}-py3-none-any.whl" serialwrap.exe serialwrapd.exe)
-          if ! diff <(printf '%s\n' "${extra[@]}" | sort) <(cut -c67- "$RUNNER_TEMP/extra-sums.txt" | sort); then
+          if ! diff <(printf '%s\n' "${extra[@]}" | sed '/^$/d' | sort) <(cut -c67- "$RUNNER_TEMP/extra-sums.txt" | sort); then
             echo "::error::建置 job 記下的附加檔清單不符"
             exit 1
           fi
-          (cd "$verify" && sha256sum -c --strict "$RUNNER_TEMP/extra-sums.txt" && rm -- "${extra[@]}")
+          if ((${#extra[@]})); then
+            (cd "$verify" && sha256sum -c --strict "$RUNNER_TEMP/extra-sums.txt" && rm -- "${extra[@]}")
+          fi
           python3 scripts/rust/release_assets.py validate-assets \
             --tag "$TAG_NAME" --version-file VERSION --tag-commit "$tag_commit" --assets-dir "$verify"
 
@@ -1239,6 +1360,11 @@ jobs:
             git ls-remote --tags origin "refs/tags/${TAG_NAME}-rc.*" | sed 's#.*refs/tags/##' > "$RUNNER_TEMP/rc-tags-now.txt"
             python3 scripts/rust/release_assets.py check-legacy-fallback --tag "$TAG_NAME" --version-file VERSION \
               --releases-json "$RUNNER_TEMP/releases-now.json" --git-tags-file "$RUNNER_TEMP/rc-tags-now.txt"
+            if [ "$BUNDLE_STAGE" = 3 ]; then
+              echo "### ${TAG_NAME}：已驗證的草稿，待擁有者核准後手動公開" >> "$GITHUB_STEP_SUMMARY"
+              echo "::notice::${TAG_NAME} 停在草稿，待擁有者核准"
+              exit 0
+            fi
             gh release edit "$TAG_NAME" --draft=false --prerelease=false
           fi
           state="$(gh release view "$TAG_NAME" --json isDraft,isPrerelease --jq '"\(.isDraft) \(.isPrerelease)"')"

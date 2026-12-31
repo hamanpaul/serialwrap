@@ -234,7 +234,7 @@ def test_linux_bundle_job_step_order():
 def test_linux_bundle_job_build_commands():
     assert "cargo build --release" in _step("cargo-build")["run"]
     mkbundle = _step("mkbundle")["run"]
-    assert "scripts/rust/mkbundle.sh --release-bundle --stage 2 --profile release --out" in mkbundle
+    assert 'scripts/rust/mkbundle.sh --release-bundle --stage "$BUNDLE_STAGE" --profile release --out' in mkbundle
     assert "--version-override" not in mkbundle, "正式 bundle 不得以 --version-override 改版號（release 計畫 §2）"
     assert "--dev" not in mkbundle and "test-fakes" not in mkbundle
     assert BUNDLE_NAME in mkbundle

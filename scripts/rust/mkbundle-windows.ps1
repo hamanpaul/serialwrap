@@ -8,6 +8,8 @@
     bin\serialwrap.exe、bin\serialwrapd.exe、bin\current-release.json
     versions\<V>\bin\*.exe、versions\<V>\py\（CPython 3.12.3 embeddable＋PyYAML/pyserial＋sw_core）、
     versions\<V>\THIRD-PARTY-LICENSES.txt、versions\<V>\release-manifest.json、versions\<V>\SHA256SUMS
+  - -Stage 3（Python daemon 退役）：沒有 versions\<V>\py\，不下載 CPython、不裝 wheel；skill 與 profiles 放在 versions\<V>\assets\。
+    com0com 選用元件、分享端與符號檔和 Stage 2 相同。
   - runtime 為 python.org CPython 3.12.3 embeddable（SHA-256 見 win-python-3.12.3.sha256）；
     python312._pth 只含相對路徑（可搬移），sw_core 位於 py\sw_core（Rust install_layout 固定讀此處）。
   - 依賴以 win-bundle-requirements.txt 的 --require-hashes 安裝 wheel。
@@ -16,11 +18,14 @@
   - 正式發佈可選擇夾帶 com0com 元件；不含 test-fakes、不簽署。
   - 程式碼指紋比照 mkbundle.sh：cargo 期間改寫 crates\sw-cli\src\embedded_code_fingerprint.bin，結束或失敗都還原。
   - 執行檔一律剝除符號（v053 S3，MinGW objcopy）：除錯資訊另存成 <SymbolsOut>\<名稱>.exe.debug 與 SYMBOLS.json，
-    不放進 bundle；Stage 2 的指紋取剝除後的 serialwrapd.exe。PE 沒有 build-id：剝除後的執行檔以 .gnu_debuglink
+    不放進 bundle；Stage 2、3 的指紋取剝除後的 serialwrapd.exe。PE 沒有 build-id：剝除後的執行檔以 .gnu_debuglink
     記錄 .debug 的檔名與 CRC32（內在配對），SYMBOLS.json 另記兩者的 SHA-256。
 
 .PARAMETER Out
   輸出 bundle 根目錄（非空且無 .mkbundle-owner 者拒絕覆寫）。
+.PARAMETER Stage
+  1＝Python daemon；2＝Rust daemon＋Python runtime；3＝Python daemon 退役形狀。
+  <SourceRoot>\packaging\python_daemon_retirement.json 的 retired 為 true 時只能建 3。
 .PARAMETER SourceRoot
   原始碼根目錄（預設為本腳本所在 repo）。
 .PARAMETER PrebuiltBinDir
@@ -54,7 +59,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Out,
-    [ValidateSet(1, 2)][int]$Stage = 1,
+    [ValidateSet(1, 2, 3)][int]$Stage = 1,
     [string]$SourceRoot,
     [string]$PrebuiltBinDir,
     [string]$Com0comZip,
@@ -123,6 +128,10 @@ foreach ($file in Get-ChildItem -LiteralPath (Join-Path $SourceRoot 'sw_core') -
     if ([Array]::IndexOf($bytes, [byte]13) -ge 0) { Fail "$($file.FullName) 含 CR；請以 core.autocrlf=false 取出原始碼" }
 }
 
+# ---- 退役 metadata 守門：與 mkbundle.sh 同一張 bundle_plan 規則表，早於任何刪除、寫入與 cargo ----
+Invoke-Native $HostPython @('-I', '-B', (Join-Path $ScriptRoot 'release_assets.py'), 'check-bundle-stage',
+    '--source-root', $SourceRoot, '--stage', "$Stage") '退役 metadata 守門' | Out-Host
+
 # ---- 路徑關係與所有權前置檢查（G2：所有檢查都在任何刪除或寫入之前完成）----
 $Helper = Join-Path $ScriptRoot 'mkbundle_windows.py'
 $Out = [System.IO.Path]::GetFullPath($Out)
@@ -168,61 +177,68 @@ $SymbolStage = Join-Path $SymbolsOut 'stage.tmp'
 $null = New-Item -ItemType Directory -Path $SymbolStage -Force
 
 $VersionDir = Join-Path $Out "versions\$Version"
-$PyDir = Join-Path $VersionDir 'py'
 $VBin = Join-Path $VersionDir 'bin'
 $RootBin = Join-Path $Out 'bin'
-$null = New-Item -ItemType Directory -Path $PyDir, $VBin, $RootBin -Force
+$null = New-Item -ItemType Directory -Path $VBin, $RootBin -Force
 
-# ---- CPython 3.12.3 embeddable ----
-$checksumFile = Join-Path $ScriptRoot 'win-python-3.12.3.sha256'
-$expectedZipSha = ((Get-Content -LiteralPath $checksumFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
-$archiveName = 'python-3.12.3-embed-amd64.zip'
-$work = Join-Path ([System.IO.Path]::GetTempPath()) ("sw-winbundle-" + [Guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $work -Force
-try {
-    $archive = Join-Path $work $archiveName
-    if ($PythonEmbedArchive) {
-        Copy-Item -LiteralPath $PythonEmbedArchive -Destination $archive -Force
-    } else {
-        # PowerShell 6 起一律 basic parsing，參數只在 Windows PowerShell 5.1 才有作用。
-        $download = @{ Uri = "https://www.python.org/ftp/python/3.12.3/$archiveName"; OutFile = $archive }
-        if ($PSVersionTable.PSVersion.Major -lt 6) { $download.UseBasicParsing = $true }
-        Invoke-WebRequest @download
+# 以下整段只屬於隨包的 Python runtime；退役包（Stage 3）沒有它。
+if ($Stage -ne 3) {
+    # ---- CPython 3.12.3 embeddable ----
+    $PyDir = Join-Path $VersionDir 'py'
+    $null = New-Item -ItemType Directory -Path $PyDir -Force
+    $checksumFile = Join-Path $ScriptRoot 'win-python-3.12.3.sha256'
+    $expectedZipSha = ((Get-Content -LiteralPath $checksumFile -Raw).Trim() -split '\s+')[0].ToLowerInvariant()
+    $archiveName = 'python-3.12.3-embed-amd64.zip'
+    $work = Join-Path ([System.IO.Path]::GetTempPath()) ("sw-winbundle-" + [Guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $work -Force
+    try {
+        $archive = Join-Path $work $archiveName
+        if ($PythonEmbedArchive) {
+            Copy-Item -LiteralPath $PythonEmbedArchive -Destination $archive -Force
+        } else {
+            # PowerShell 6 起一律 basic parsing，參數只在 Windows PowerShell 5.1 才有作用。
+            $download = @{ Uri = "https://www.python.org/ftp/python/3.12.3/$archiveName"; OutFile = $archive }
+            if ($PSVersionTable.PSVersion.Major -lt 6) { $download.UseBasicParsing = $true }
+            Invoke-WebRequest @download
+        }
+        if ((Get-Sha256 $archive) -ne $expectedZipSha) { Fail "CPython embeddable SHA-256 不符（預期 $expectedZipSha）" }
+        Expand-Archive -LiteralPath $archive -DestinationPath $PyDir -Force
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
-    if ((Get-Sha256 $archive) -ne $expectedZipSha) { Fail "CPython embeddable SHA-256 不符（預期 $expectedZipSha）" }
-    Expand-Archive -LiteralPath $archive -DestinationPath $PyDir -Force
-} finally {
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    $PyExe = Join-Path $PyDir 'python.exe'
+    if (-not (Test-Path -LiteralPath $PyExe)) { Fail 'embeddable 解壓後找不到 python.exe' }
+
+    # python312._pth 只用相對路徑：`.`＝py\（sw_core、serialwrapd.py 所在），Lib\site-packages＝依賴。
+    # 有 ._pth 時 -I／PYTHONPATH 都不影響 sys.path，故 bundle 搬到哪裡都載入同一份。
+    $pthFile = Get-ChildItem -LiteralPath $PyDir -Filter 'python*._pth' | Select-Object -First 1
+    if (-not $pthFile) { Fail 'embeddable 缺少 python*._pth' }
+    $stdlibZip = ($pthFile.BaseName -replace '_pth$', '') + '.zip'
+    [System.IO.File]::WriteAllText($pthFile.FullName, ("$stdlibZip`n.`nLib\site-packages`n"), [System.Text.UTF8Encoding]::new($false))
+    $SitePackages = Join-Path $PyDir 'Lib\site-packages'
+    $null = New-Item -ItemType Directory -Path $SitePackages -Force
+
+    # ---- 依賴（雜湊釘死的 cp312 win_amd64 wheel）----
+    Invoke-Native $HostPython @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-deps', '--no-compile',
+        '--only-binary=:all:', '--require-hashes', '--platform', 'win_amd64', '--python-version', '3.12',
+        '--implementation', 'cp', '--abi', 'cp312', '--target', $SitePackages,
+        '-r', (Join-Path $ScriptRoot 'win-bundle-requirements.txt')) 'pip install' | Out-Host
+
+    # ---- sw_core、daemon 入口、VERSION ----
+    $copyArgs = @('/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XD', '__pycache__', '/XF', '*.pyc')
+    & robocopy (Join-Path $SourceRoot 'sw_core') (Join-Path $PyDir 'sw_core') @copyArgs | Out-Null
+    if ($LASTEXITCODE -ge 8) { Fail "robocopy sw_core 失敗 (exit $LASTEXITCODE)" }
+    Copy-Item -LiteralPath (Join-Path $SourceRoot 'serialwrapd.py') -Destination (Join-Path $PyDir 'serialwrapd.py') -Force
+    [System.IO.File]::WriteAllText((Join-Path $PyDir 'VERSION'), "$Version`n", [System.Text.UTF8Encoding]::new($false))
+    $reparse = Get-ChildItem -LiteralPath $PyDir -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
+    if ($reparse) { Fail "py 內含 symlink／junction：$($reparse[0].FullName)" }
+
+    # ---- runtime 隔離檢查：依賴與 sw_core 都必須由 bundle 載入 ----
+    Invoke-Native $PyExe @('-I', '-B', $Helper, 'isolation', '--py-dir', $PyDir) 'runtime 隔離檢查' | Out-Host
+} else {
+    # ---- 退役包資產：Rust 端固定讀 versions\<V>\assets\ ----
+    Invoke-Native $HostPython @('-I', '-B', $Helper, 'retired-assets', '--version-dir', $VersionDir, '--source-root', $SourceRoot) '退役包資產' | Out-Host
 }
-$PyExe = Join-Path $PyDir 'python.exe'
-if (-not (Test-Path -LiteralPath $PyExe)) { Fail 'embeddable 解壓後找不到 python.exe' }
-
-# python312._pth 只用相對路徑：`.`＝py\（sw_core、serialwrapd.py 所在），Lib\site-packages＝依賴。
-# 有 ._pth 時 -I／PYTHONPATH 都不影響 sys.path，故 bundle 搬到哪裡都載入同一份。
-$pthFile = Get-ChildItem -LiteralPath $PyDir -Filter 'python*._pth' | Select-Object -First 1
-if (-not $pthFile) { Fail 'embeddable 缺少 python*._pth' }
-$stdlibZip = ($pthFile.BaseName -replace '_pth$', '') + '.zip'
-[System.IO.File]::WriteAllText($pthFile.FullName, ("$stdlibZip`n.`nLib\site-packages`n"), [System.Text.UTF8Encoding]::new($false))
-$SitePackages = Join-Path $PyDir 'Lib\site-packages'
-$null = New-Item -ItemType Directory -Path $SitePackages -Force
-
-# ---- 依賴（雜湊釘死的 cp312 win_amd64 wheel）----
-Invoke-Native $HostPython @('-m', 'pip', 'install', '--disable-pip-version-check', '--no-deps', '--no-compile',
-    '--only-binary=:all:', '--require-hashes', '--platform', 'win_amd64', '--python-version', '3.12',
-    '--implementation', 'cp', '--abi', 'cp312', '--target', $SitePackages,
-    '-r', (Join-Path $ScriptRoot 'win-bundle-requirements.txt')) 'pip install' | Out-Host
-
-# ---- sw_core、daemon 入口、VERSION ----
-$copyArgs = @('/E', '/NFL', '/NDL', '/NJH', '/NJS', '/NP', '/XD', '__pycache__', '/XF', '*.pyc')
-& robocopy (Join-Path $SourceRoot 'sw_core') (Join-Path $PyDir 'sw_core') @copyArgs | Out-Null
-if ($LASTEXITCODE -ge 8) { Fail "robocopy sw_core 失敗 (exit $LASTEXITCODE)" }
-Copy-Item -LiteralPath (Join-Path $SourceRoot 'serialwrapd.py') -Destination (Join-Path $PyDir 'serialwrapd.py') -Force
-[System.IO.File]::WriteAllText((Join-Path $PyDir 'VERSION'), "$Version`n", [System.Text.UTF8Encoding]::new($false))
-$reparse = Get-ChildItem -LiteralPath $PyDir -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }
-if ($reparse) { Fail "py 內含 symlink／junction：$($reparse[0].FullName)" }
-
-# ---- runtime 隔離檢查：依賴與 sw_core 都必須由 bundle 載入 ----
-Invoke-Native $PyExe @('-I', '-B', $Helper, 'isolation', '--py-dir', $PyDir) 'runtime 隔離檢查' | Out-Host
 
 $Com0comDirectory = $null
 if ($Com0comZip) {
@@ -315,7 +331,7 @@ if (-not $PrebuiltBinDir) {
             & cargo build --release --locked @remapConfig -p sw-daemon
             if ($LASTEXITCODE -ne 0) { Fail "Rust daemon cargo build 失敗 (exit $LASTEXITCODE)" }
             $builtDir = Join-Path $targetRoot 'release'
-            if ($Stage -eq 2) {
+            if ($Stage -ge 2) {
                 # 指紋取剝除後、實際放進 bundle 的 daemon：剝除必須在計算指紋之前。
                 Split-ReleaseSymbols 'serialwrapd.exe'
                 $fingerprint = (Get-Sha256 (Join-Path $SymbolStage 'serialwrapd.exe')).Substring(0, 12)
@@ -352,7 +368,7 @@ if (-not $PrebuiltBinDir) {
             Copy-Item -LiteralPath $source -Destination (Join-Path $SymbolStage $file) -Force
         }
     }
-    if ($Stage -eq 2) {
+    if ($Stage -ge 2) {
         $fingerprint = (Get-Sha256 (Join-Path $SymbolStage 'serialwrapd.exe')).Substring(0, 12)
     }
 }
@@ -441,7 +457,9 @@ if ($Com0comZip) {
     $manifestArgs += @('--com0com-dir', $Com0comDirectory, '--com0com-helper', $Com0comHelper)
     $validateArgs += '--require-com0com'
 }
-Invoke-Native $PyExe $manifestArgs 'manifest' | Out-Host
+# 退役包沒有 bundle runtime，由建置機 Python 產生 manifest。
+$manifestPython = if ($Stage -eq 3) { $HostPython } else { $PyExe }
+Invoke-Native $manifestPython $manifestArgs 'manifest' | Out-Host
 Invoke-Native $HostPython $validateArgs 'validate' | Out-Host
 
 if ($ZipPath) {
