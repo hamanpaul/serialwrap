@@ -1,8 +1,8 @@
 """GitHub Pages 建置守門：會發布的文件不得含 Liquid tag 起始符 `{%`。
 
 Pages 以 Jekyll 建置 `docs/`，沒有 front matter 的 Markdown 也會經過 Liquid。文件裡引用的
-`{%y%m%d}` 之類內容不是合法 tag，整站建置會中止。這個失敗只在 merge 進 main 後才出現，
-PR 上看不到，所以在 pytest 先擋。程式碼密集的目錄由 `docs/_config.yml` 排除，不必檢查。
+`{%y%m%d}` 之類內容不是合法 tag，整站建置會中止。正式建置只在 merge 進 main 後才跑；PR 由
+`.github/workflows/docs-site.yml` 試建，這裡則讓本機跑 pytest 時就能先擋下，並指出是哪個檔案。程式碼密集的目錄由 `docs/_config.yml` 排除，不必檢查。
 """
 from __future__ import annotations
 
