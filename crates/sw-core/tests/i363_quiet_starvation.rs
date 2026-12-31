@@ -1758,7 +1758,7 @@ fn i363_silence_cutoff_with_unfinished_scan_waits_for_deadline() {
 // | H02 | 同 H01，prompt 自成一批 | 同上 |
 // | H03 | 同 H01，每次判定期間都有新 RX（已發布，或已讀到還沒發布） | 照樣採用 |
 // | H04 | prompt 行之後停在未換行的詢問：靜默，或只有不換行的進度點 | 不採用；期限照舊送救援鍵 |
-// | H05 | log 不停，中途停在詢問超過 Q，之後又有 log | 重新起算 C |
+// | H05 | log 不停，中途停在半行超過 Q（或判定途中就滿 Q），之後又有 log | 重新起算 C |
 // | H06 | 字面不在行首 | 不採用 |
 // | H07 | 沒有字面、只有寬鬆 regex 命中 | 不採用 |
 // | H08 | 字面後面是本命令的回顯（重畫，含折行） | 不採用 |
@@ -1874,17 +1874,18 @@ fn push_rx_during_every_decision(r: &Rig, raced: &Arc<std::sync::atomic::AtomicU
         }
         again.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     };
-    // hook 用過一次就卸下；每次都重新安裝。
-    fn arm(rx: &Arc<sw_core::uart_bridge::RxShared>, hook: Arc<dyn Fn(bool, &RxSnapshot) + Send + Sync>) {
-        let next = (Arc::downgrade(rx), Arc::clone(&hook));
-        rx.set_snapshot_wait_decision_hook_for_test(Some(Arc::new(move |matched, snapshot| {
-            hook(matched, snapshot);
-            if let Some(rx) = next.0.upgrade() {
-                arm(&rx, Arc::clone(&next.1));
-            }
-        })));
-    }
-    arm(&r.h.rx, Arc::new(hook));
+    on_every_decision(&r.h.rx, Arc::new(hook));
+}
+
+/// 判定 hook 用過一次就卸下；每次都重新安裝。
+fn on_every_decision(rx: &Arc<RxShared>, hook: Arc<dyn Fn(bool, &RxSnapshot) + Send + Sync>) {
+    let (weak, next) = (Arc::downgrade(rx), Arc::clone(&hook));
+    rx.set_snapshot_wait_decision_hook_for_test(Some(Arc::new(move |matched, snapshot| {
+        hook(matched, snapshot);
+        if let Some(rx) = weak.upgrade() {
+            on_every_decision(&rx, Arc::clone(&next));
+        }
+    })));
 }
 
 #[test]
@@ -1968,6 +1969,48 @@ fn i474_h05_quiet_half_line_restarts_the_cap() {
     // 停在半行超過 Q：不採用；之後的 log 重新起算。
     let resumed = last - H_STEP + 200 * MS;
     let (k, at) = split_noise_until(&mut r, k, resumed, resumed + CAP);
+    let record = adopts_split_batch(&mut r, at, k);
+    r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
+    r.assert_tx_only(b"printf X\n");
+}
+
+/// 判定算出結果時 RX 已靜置滿 Q：不採用，也不反覆判定同一段內容；之後的 log 重新起算。
+#[test]
+fn i474_h05_quiet_reached_during_decision_restarts_the_cap() {
+    let mut r = start_printf(SHELL_PROFILE, Q_115200);
+    let tp = r.t0 + MS;
+    assert!(!r.publish(tp, b"printf X\r\nX\r\nroot@t:/# KDBG:ti"));
+    let tc = tp + H_STEP;
+    let (k, at) = split_noise_until(&mut r, 0, tc, tc + CAP);
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    on_every_decision(&r.h.rx, Arc::new({
+        let (clock, accepted) = (r.h.clock.clone(), Arc::clone(&accepted));
+        move |matched, _: &RxSnapshot| {
+            if matched && accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                clock.advance(Duration::from_nanos(Q_115200));
+            }
+        }
+    }));
+    advance_to(&r.h, at);
+    r.h.inject_rx_reader_processed(split_noise(k).as_bytes());
+    r.release();
+    r.wait_event(LineQuietEvent::NoCandidate { at_ns: at + Q_115200 });
+    r.h.rx.set_snapshot_wait_decision_hook_for_test(None);
+    r.assert_running("判定途中已滿 Q");
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1, "同一段內容只判定一次");
+    // 下一批已讀到、停在發布之前：RX 看似又有活動，但先前已滿過 Q，仍不採用。
+    let resumed = at + 2 * Q_115200;
+    advance_to(&r.h, resumed);
+    let (go_tx, go) = bounded::<()>(1);
+    r.h.rx.set_before_watermark_hook_for_test(Some(Arc::new(move |_| {
+        let _ = sw_pal::fakes::settle::stall_recv("i474 停在發布之前", &go);
+    })));
+    let next = split_noise(k + 1);
+    r.h.dev.push_rx(next.as_bytes());
+    r.wait_event(LineQuietEvent::Armed { at_ns: resumed, due_ns: resumed + Q_115200 });
+    go_tx.send(()).expect("放行發布");
+    assert!(!r.wait_batch(next.as_bytes()), "停在半行");
+    let (k, at) = split_noise_until(&mut r, k + 2, resumed + H_STEP, resumed + CAP);
     let record = adopts_split_batch(&mut r, at, k);
     r.assert_done(&record, &format!("X\n{}", noise_lines(0..=k)), true);
     r.assert_tx_only(b"printf X\n");

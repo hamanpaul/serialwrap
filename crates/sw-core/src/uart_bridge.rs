@@ -222,9 +222,11 @@ impl<'a> LineQuietWait<'a> {
             .map(|batch| batch.published_at.saturating_add(self.starvation_cap_ns))
     }
 
-    /// RX 已靜置滿 Q。
+    /// RX 已靜置滿 Q，或在已讀到、尚未發布的 raw 之前滿過 Q。
     fn settled(&self, window: &RxWindow, now: Mono) -> bool {
-        now >= self.tx_at.max(window.line_activity_mono).saturating_add(self.quiet_ns)
+        let activity = window.line_activity_mono;
+        now >= self.tx_at.max(activity).saturating_add(self.quiet_ns)
+            || window.line_quiet_gap.min(activity.saturating_sub(self.tx_at)) >= self.quiet_ns
     }
 
     /// 視窗停在半行、RX 未靜置，而且字面行已滿 C 時，可採用的內容終點：最後一個換行，且是滿 C 之後才發布的。
