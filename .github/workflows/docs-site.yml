@@ -1,0 +1,29 @@
+name: Docs site
+# 線上文件網站（GitHub Pages，來源 main:/docs）只在合併後才建置，建不完時舊頁面會一直留在線上。
+# PR 先用同一個建置工具試建一次；只建置，不發布。
+on:
+  pull_request:
+    paths:
+      - 'docs/**'
+      - '.github/workflows/docs-site.yml'
+permissions:
+  contents: read
+# 同一 PR 的新一輪取消較舊的一輪；其他事件以 run id 各自成組，不可被取消（tests/test_ci_concurrency.py）。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: 試建文件網站（卡住時先查最近改動的長表格與巢狀反引號）
+        # 正常不到 1 分鐘；轉檔卡死時不會有錯誤訊息，由這一步的上限判失敗。
+        timeout-minutes: 4
+        uses: actions/jekyll-build-pages@44a6e6beabd48582f863aeeb6cb2151cc1716697  # v1.0.13，與 GitHub Pages 使用的 v1 相同
+        with:
+          source: ./docs
+          destination: ./_site
