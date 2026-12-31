@@ -5,11 +5,11 @@
     "id": "11-remote-bench",
     "order": 11,
     "title": "遠端與測試台",
-    "summary": "不在同一台機器上時怎麼連到 daemon：用 SSH 隧道把 RPC endpoint 轉出去或接進來，並以 bench 代號記住常用的測試台。"
+    "summary": "不在同一台機器上時怎麼連到 daemon：用 SSH 隧道轉出或接進 RPC endpoint、以 bench 代號記住常用測試台，或用一次性連線碼把 Windows 上的一個 COM 分享給對方。"
   },
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+    "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -17,13 +17,15 @@
       "remote -R（expose）：把本機 daemon 的 RPC endpoint 轉到 relay，並驗證遠端只綁 loopback",
       "connect <代號>：依 benches.yaml 開 -L 隧道、確認 daemon 可達、記住 endpoint",
       "--bench 的 endpoint 解析與之後的 RPC",
-      "remote status、benches 的查詢，以及 connect --close／remote close 的拆除"
+      "remote status、benches 的查詢，以及 connect --close／remote close 的拆除",
+      "分享一條 UART：Windows 端 `serialwrap share` 的閘道、Linux 端 `connect 'sw1:…'` 的連線代理，以及閘道放行的三種 RPC"
     ],
     "excludes": [
       "`remote -L`（不經 bench 代號的手動 connect）：隧道建立與 connect 相同，只是不讀 benches.yaml、不寫記憶",
       "SSH 金鑰、known_hosts 與遠端主機上的帳號設定",
       "RPC 協定本身與 daemon 端的處理（屬於 01-command-exec 等功能頁）",
-      "autossh 自己的重連行為"
+      "autossh 自己的重連行為",
+      "分享端的選埠與排除規則、本機 console 轉接、cloudflared 下載與校驗、中途重建與補清（見 docs/share-uart.md）"
     ]
   },
   "participants": [
@@ -32,7 +34,7 @@
       "label": "CLI",
       "type": "frontend",
       "overview_component": "cli",
-      "responsibility": "`remote`（-R 把本機 daemon 轉出去、-L 接到遠端、status、close）、`connect <代號>`（依 benches.yaml 開 -L 隧道並記住 endpoint）、`benches`（列出代號與存活狀態）。隧道的建立、驗證與拆除都在 CLI 行程內完成，daemon 不參與。",
+      "responsibility": "`remote`（-R 把本機 daemon 轉出去、-L 接到遠端、status、close）、`connect <代號>`（依 benches.yaml 開 -L 隧道並記住 endpoint）、`benches`（列出代號與存活狀態）。隧道的建立、驗證與拆除都在 CLI 行程內完成，daemon 不參與。分享時，CLI 只把命令與連線碼交給獨立的 helper，自己不含 TLS／WebSocket。",
       "basis": "observed",
       "evidence": [
         {
@@ -55,6 +57,13 @@
           "end_line": 3,
           "excerpt_sha256": "a95bd6c9829e8e470483095821793cf39a812522cf902f8d36ce67944f1d6997",
           "claim": "benches：非 RPC、不連 daemon。"
+        },
+        {
+          "path": "crates/sw-cli/src/share_client.rs",
+          "line": 1,
+          "end_line": 1,
+          "excerpt_sha256": "050f828f22c68c976b0ba2b34d510439b9dcbca90306af98a3ea4c2769edc606",
+          "claim": "主 CLI 不連結 TLS／WebSocket，分享走私有 pipe 交給 helper。"
         }
       ],
       "sublabel": "remote／connect"
@@ -83,8 +92,8 @@
         },
         {
           "path": "crates/sw-cli/src/bench_state.rs",
-          "line": 128,
-          "end_line": 133,
+          "line": 130,
+          "end_line": 135,
           "excerpt_sha256": "8529dc61593fbb3f59cd72264eebb4646175e8d950a8f4fc52453dd67a494c8d",
           "claim": "remember：寫入代號對應的 endpoint。"
         }
@@ -181,11 +190,89 @@
       "sublabel": "relay／測試台"
     },
     {
+      "id": "shareclient",
+      "label": "分享連線代理",
+      "type": "backend",
+      "overview_component": null,
+      "responsibility": "`serialwrap-share-client`：對方端（只支援 Linux）的背景代理。它用連線碼領取授權，之後在 `<run_dir>/shares/share-<代號>/rpc.sock` 提供只有擁有者可用的本機 Unix socket，把 RPC 轉送到分享端。續連秘密只留在記憶體，斷線自動重連。",
+      "basis": "observed",
+      "sublabel": "Linux 端 helper",
+      "evidence": [
+        {
+          "path": "crates/sw-share/src/client_main.rs",
+          "line": 1,
+          "end_line": 1,
+          "excerpt_sha256": "d4cd58c7a645c30f2873c7a630440cc286be7d775065af975ef57fe6b98b87ec",
+          "claim": "連線代理：秘密只由私有 stdin 進入，續連權只留在本程序記憶體。"
+        },
+        {
+          "path": "crates/sw-share/src/client_main.rs",
+          "line": 70,
+          "end_line": 73,
+          "excerpt_sha256": "23c803c5d62c4c6a4a03e2bea8f1187220e104fb327c45d7684762560b347c33",
+          "claim": "每個代號固定的本機 endpoint。"
+        },
+        {
+          "path": "crates/sw-pal/src/share_client.rs",
+          "line": 18,
+          "end_line": 20,
+          "excerpt_sha256": "aac0d7cd4f7cb67bd0b4e36243c196e34943bbbd03741d93e5149983522b836e",
+          "claim": "只支援 Linux。"
+        },
+        {
+          "path": "crates/sw-share/src/client_main.rs",
+          "line": 396,
+          "end_line": 426,
+          "excerpt_sha256": "db1cbe2de7efda040326d6b821634729a2f663efe9599d2ffcf1d2bf9179fd63",
+          "claim": "定期查詢；斷線後以續連秘密 resume，失敗則退避重試。"
+        }
+      ]
+    },
+    {
+      "id": "sharegw",
+      "label": "遠端分享閘道",
+      "type": "backend",
+      "overview_component": null,
+      "responsibility": "`serialwrap-share`：分享端。`serialwrap share COMx` 由它啟動只開這個 COM 的隔離 daemon、cloudflared Quick Tunnel 與閘道；從公開入口驗證成功後才公布連線碼。閘道只接受已授權的一條連線與固定幾種 RPC，整場最長 8 小時。",
+      "basis": "observed",
+      "sublabel": "Windows 端 helper",
+      "evidence": [
+        {
+          "path": "crates/sw-share/src/host/mod.rs",
+          "line": 3,
+          "end_line": 5,
+          "excerpt_sha256": "12fd7aa1540bec3cb1f615eb1bd8721dd25274c3ca7e49e3980057f4f5ba09c8",
+          "claim": "啟動順序固定；離開時先撤權，最後才停 daemon 釋放 COM。"
+        },
+        {
+          "path": "crates/sw-share/src/host/native.rs",
+          "line": 330,
+          "end_line": 333,
+          "excerpt_sha256": "8c55841365e7db3f5dfee29f0916fad9cb28b099a860b4e86372b353211feaf1",
+          "claim": "以 --share-device 啟動只開所選 COM 的隔離 serialwrapd。"
+        },
+        {
+          "path": "crates/sw-share/src/gateway.rs",
+          "line": 115,
+          "end_line": 130,
+          "excerpt_sha256": "f4c212d6e425f0b263260c5e4c4d23d3cc39577af5dea6c94e40a7116b75e3b4",
+          "claim": "閘道接受的方法：probe、claim、resume、session.list、command.submit、command.get。"
+        },
+        {
+          "path": "crates/sw-share/src/gateway.rs",
+          "line": 15,
+          "end_line": 16,
+          "excerpt_sha256": "d46b7fdd56d6c4e6c7a8d9ddd6d2f99b582e9084c8c298436559f9b8eaef9155",
+          "claim": "整場分享上限 8 小時，重連不延長。"
+        }
+      ]
+    },
+    {
       "id": "daemon",
       "label": "serialwrapd RPC",
       "type": "backend",
       "overview_component": "service",
-      "responsibility": "RPC 的服務端。expose 時是本機 daemon，它的 endpoint（Unix socket 路徑或 127.0.0.1:port）是 -R 的轉送來源；connect 時是遠端主機上的 daemon，CLI 經本機轉送埠對它發 RPC。daemon 本身不知道隧道存在。",
+      "responsibility": "RPC 的服務端。expose 時是本機 daemon，它的 endpoint（Unix socket 路徑或 127.0.0.1:port）是 -R 的轉送來源；connect 時是遠端主機上的 daemon，CLI 經本機轉送埠對它發 RPC。兩種情況 daemon 都不知道隧道存在。分享時則是分享端另外啟動、只開一個 COM 的隔離 daemon。",
       "basis": "observed",
       "evidence": [
         {
@@ -203,7 +290,7 @@
           "claim": "connect 的就緒探測：對 tcp://127.0.0.1:<local> 發 health.ping。"
         }
       ],
-      "sublabel": "health.ping／一般 RPC"
+      "sublabel": "RPC 服務端"
     }
   ],
   "steps": [
@@ -365,8 +452,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/connect_cmd.rs",
-          "line": 60,
-          "end_line": 71,
+          "line": 63,
+          "end_line": 74,
           "excerpt_sha256": "931977b553283fc49b554d5147109071e3cc16f00a0eb03740893de2fcf33070",
           "claim": "載入設定、依代號取出 bench，決定用 ssh 或 autossh。"
         },
@@ -389,15 +476,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/connect_cmd.rs",
-          "line": 76,
-          "end_line": 78,
+          "line": 79,
+          "end_line": 81,
           "excerpt_sha256": "988617be768005575ec49ce2a3abfdf59119d237be50a1bb403a19fec0044f1e",
           "claim": "以 bench 的設定組 TunnelSpec（role=connect）後呼叫 open_tunnel。"
         },
         {
           "path": "crates/sw-cli/src/commands/connect_cmd.rs",
-          "line": 112,
-          "end_line": 125,
+          "line": 115,
+          "end_line": 128,
           "excerpt_sha256": "fc2b929b7a37d325f970e4d7c03b7c9adafc9c84aa76be7c462d7fb47e0d04d3",
           "claim": "bench_spec：listen port 即 bench 的 local_port，ready_timeout 10 秒。"
         }
@@ -449,21 +536,21 @@
       "id": "co-remember",
       "from": "cli",
       "to": "benchcfg",
-      "label": "remember：代號 → tcp://127.0.0.1:port",
+      "label": "remember：記住 endpoint",
       "phase": "connect（bench 代號）",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/connect_cmd.rs",
-          "line": 83,
-          "end_line": 86,
+          "line": 86,
+          "end_line": 89,
           "excerpt_sha256": "6b69f77daebbbaf400af17ebc518722f3f3c5d3b08676344453b366f1adfd108",
           "claim": "把 endpoint 記進 benches.state.json。"
         },
         {
           "path": "crates/sw-cli/src/bench_state.rs",
-          "line": 128,
-          "end_line": 133,
+          "line": 130,
+          "end_line": 135,
           "excerpt_sha256": "8529dc61593fbb3f59cd72264eebb4646175e8d950a8f4fc52453dd67a494c8d",
           "claim": "remember 在跨行程鎖內讀改寫。"
         }
@@ -479,15 +566,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/connect_cmd.rs",
-          "line": 86,
-          "end_line": 107,
+          "line": 89,
+          "end_line": 110,
           "excerpt_sha256": "b5b1500d2091e53277cd81b52220db29a15a90d29e327cd1bb00e09992f49a9c",
           "claim": "記憶寫入失敗時，若隧道是這次開的就 rollback，並回 INVALID_BENCH_STATE 或 BENCH_STATE_IO_ERROR。"
         },
         {
           "path": "crates/sw-cli/src/commands/connect_cmd.rs",
-          "line": 219,
-          "end_line": 240,
+          "line": 222,
+          "end_line": 243,
           "excerpt_sha256": "20ab54771f43e4896784a6cb602b7097dc1969e129dbe87605381db8164b4ea4",
           "claim": "rollback 以 remote close 拆除，並回報是否真的關掉。"
         }
@@ -504,15 +591,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/endpoint_resolve.rs",
-          "line": 245,
-          "end_line": 289,
+          "line": 347,
+          "end_line": 391,
           "excerpt_sha256": "32ebf862669cc3140cd246a5ab2200a794e8ad8dbe7b6e114ac486e48c54f2e1",
           "claim": "--bench 從 benches.state.json 取 endpoint；沒記住回 BENCH_ENDPOINT_NOT_REMEMBERED。"
         },
         {
           "path": "crates/sw-cli/src/endpoint_resolve.rs",
-          "line": 231,
-          "end_line": 244,
+          "line": 333,
+          "end_line": 346,
           "excerpt_sha256": "4626fe153e8de8f4947e7b621ef34d273f182f426fb5353518ffd79b4dab7f0b",
           "claim": "--endpoint 與 --socket 的優先序在 --bench 之前。"
         }
@@ -529,15 +616,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
-          "line": 87,
-          "end_line": 91,
+          "line": 89,
+          "end_line": 93,
           "excerpt_sha256": "33486d73687af82d674708a9fd559f3b2acd2ed5022ba32c6d5dbe7cccfca44c",
           "claim": "子指令把 --bench 交給 endpoint 解析。"
         },
         {
           "path": "crates/sw-cli/src/commands/event_cmd.rs",
-          "line": 118,
-          "end_line": 126,
+          "line": 120,
+          "end_line": 128,
           "excerpt_sha256": "fc4d5aa105e285812c8da3dfd67315d7bb5ce703e944554bf12926a47c100d32",
           "claim": "之後以解析出的 endpoint 發 RPC。"
         }
@@ -578,8 +665,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/connect_cmd.rs",
-          "line": 127,
-          "end_line": 146,
+          "line": 130,
+          "end_line": 149,
           "excerpt_sha256": "0d4f5f2bb0cee2b704c408370f5842f49e295862c86bd7fbfd6ae7ad296f287d",
           "claim": "優先用記憶中 endpoint 的 port，沒有才用設定的 local_port。"
         }
@@ -595,15 +682,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/connect_cmd.rs",
-          "line": 148,
-          "end_line": 149,
+          "line": 151,
+          "end_line": 152,
           "excerpt_sha256": "6e419144f3064f94e9e9ea713247328f7908eb4eb160a2d5ced5e0c3b5519029",
           "claim": "關閉前先比對。"
         },
         {
           "path": "crates/sw-cli/src/commands/connect_cmd.rs",
-          "line": 164,
-          "end_line": 190,
+          "line": 167,
+          "end_line": 193,
           "excerpt_sha256": "9bef57d48c1f9183ae25ad4bb9a96be0510853577ad84976ae7bba43acddf795",
           "claim": "同 port 的 stateful 隧道必須是相同 identity 的 connect 隧道，否則回 TUNNEL_CONFLICT。"
         }
@@ -661,20 +748,214 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/connect_cmd.rs",
-          "line": 150,
-          "end_line": 160,
+          "line": 153,
+          "end_line": 163,
           "excerpt_sha256": "e8e2dedbb1523bc53c52c4bdbca44f55287b62d72fc6212e9e5387a8f9ba7308",
           "claim": "close 成功且該 port 已無任何隧道才清除記憶；仍存在回 TUNNEL_STILL_ACTIVE。"
         },
         {
           "path": "crates/sw-cli/src/bench_state.rs",
-          "line": 135,
-          "end_line": 140,
+          "line": 137,
+          "end_line": 142,
           "excerpt_sha256": "7c444c6e06bcd5e93dfa640a152a1c2cd443972427619de3606d0a7a31ea8276",
           "claim": "forget 在跨行程鎖內移除該代號。"
         }
       ],
       "condition": "該 port 的隧道確實已消失"
+    },
+    {
+      "id": "sh-ready",
+      "from": "sharegw",
+      "to": "daemon",
+      "label": "session.list：等所選 COM 可用",
+      "phase": "分享 UART（share）",
+      "basis": "observed",
+      "note": "接著啟動 cloudflared、從公開入口連回並查到同一個 COM，才印出 `sw1:` 連線碼。連線碼 5 分鐘內有效、只能領一次。",
+      "evidence": [
+        {
+          "path": "crates/sw-share/src/host/supervisor.rs",
+          "line": 311,
+          "end_line": 323,
+          "excerpt_sha256": "cc6c76fe997744d45acca5f8725799ac3c6a06454a8af0dba190e9a5ffa688d7",
+          "claim": "對隔離 daemon 查 session.list，等到 COM 可用。"
+        },
+        {
+          "path": "crates/sw-share/src/host/supervisor.rs",
+          "line": 69,
+          "end_line": 71,
+          "excerpt_sha256": "c8863e9938ae7c0f198cabebf81237e8e86fc0f811ca54b8ab912c462372fe2e",
+          "claim": "READY 或 ATTACHED 才算可用。"
+        },
+        {
+          "path": "crates/sw-share/src/host/supervisor.rs",
+          "line": 226,
+          "end_line": 238,
+          "excerpt_sha256": "f24dc6d684c7c52592fcd44102d225f989c8a233b6d692c8740f61045d09ef6c",
+          "claim": "隧道就緒、從公開入口驗證後才公布連線碼。"
+        }
+      ]
+    },
+    {
+      "id": "sh-launch",
+      "from": "cli",
+      "to": "shareclient",
+      "label": "connect 'sw1:…'：stdin 交付連線碼",
+      "phase": "分享 UART（share）",
+      "basis": "observed",
+      "note": "也可用 `connect --code-stdin` 從 stdin 讀連線碼，不留在命令歷史。",
+      "evidence": [
+        {
+          "path": "crates/sw-cli/src/commands/connect_cmd.rs",
+          "line": 60,
+          "end_line": 62,
+          "excerpt_sha256": "935c60a55554f831e4ffca0f4b671155774550ad04e559c27c0fc3b7165528a8",
+          "claim": "sw1: 開頭的代號改走分享 helper，不讀 benches.yaml。"
+        },
+        {
+          "path": "crates/sw-cli/src/share_client.rs",
+          "line": 95,
+          "end_line": 103,
+          "excerpt_sha256": "ae9427cc5ac877c36fc5ca01de9d4f2d2caad0dae282a828c7c12b59162a481d",
+          "claim": "以空環境與私有 stdin 啟動 helper。"
+        },
+        {
+          "path": "crates/sw-share/src/client_main.rs",
+          "line": 503,
+          "end_line": 523,
+          "excerpt_sha256": "d3c60b90f8b28be75d7eb46076954a2d553ab674494899ccfa1d32f3d59572b6",
+          "claim": "helper 另啟動背景代理，等到第一份回覆就返回。"
+        }
+      ]
+    },
+    {
+      "id": "sh-claim",
+      "from": "shareclient",
+      "to": "sharegw",
+      "label": "經公開隧道 claim 授權（TLS 1.3）",
+      "phase": "分享 UART（share）",
+      "basis": "observed",
+      "note": "連線是 WebSocket 內再包一層 TLS，隧道供應商只看得到加密內容。憑證指紋在連線碼裡。",
+      "evidence": [
+        {
+          "path": "crates/sw-share/src/client_main.rs",
+          "line": 337,
+          "end_line": 346,
+          "excerpt_sha256": "11de93dba5fbec6231d8e95993bfe28823a956b16a295c038831b9588a5e1547",
+          "claim": "連線後以一次性邀請 claim；回覆遺失只用續連秘密 resume，不重送 claim。"
+        },
+        {
+          "path": "crates/sw-share/src/wire.rs",
+          "line": 198,
+          "end_line": 218,
+          "excerpt_sha256": "8e24f6f894f41fc6bacf6fd64411213a11231ac7bb9c2668be4c031c94c6faee",
+          "claim": "WebSocket 內再做一層 TLS 1.3，並核對連線碼內的憑證指紋；完成握手才交付秘密。"
+        },
+        {
+          "path": "crates/sw-share/src/gateway.rs",
+          "line": 407,
+          "end_line": 423,
+          "excerpt_sha256": "59fc36f419cf50b9b3abc7da228621f06054d23b42507b2600922a4a7a010699",
+          "claim": "邀請只能領一次，公布 300 秒後失效。"
+        }
+      ]
+    },
+    {
+      "id": "sh-remember",
+      "from": "shareclient",
+      "to": "benchcfg",
+      "label": "記住 share 代號 → rpc.sock",
+      "phase": "分享 UART（share）",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/sw-share/src/client_main.rs",
+          "line": 353,
+          "end_line": 361,
+          "excerpt_sha256": "25e7d18e872a81e851b6ba818e10d2e4d50ff2b1cde689196ef0b3f9c49e2352",
+          "claim": "寫入代號記錄與 bench 記憶後才回報成功。"
+        },
+        {
+          "path": "crates/sw-share/src/client_main.rs",
+          "line": 145,
+          "end_line": 174,
+          "excerpt_sha256": "1c464f3cc0e4225939df68fd7769907cd7d2038f50edfcf941deab4392037237",
+          "claim": "與 bench 記憶共用同一把跨行程鎖，只改自己的那一列。"
+        }
+      ]
+    },
+    {
+      "id": "sh-rpc",
+      "from": "cli",
+      "to": "shareclient",
+      "label": "--bench share 代號：RPC",
+      "phase": "分享 UART（share）",
+      "basis": "inferred",
+      "note": "`connect share-<代號> --close` 也送到這個 socket，由代理停止並清掉自己的目錄與記憶。",
+      "evidence": [
+        {
+          "path": "crates/sw-share/src/client_main.rs",
+          "line": 428,
+          "end_line": 448,
+          "excerpt_sha256": "4a7b833670c2c7ea635650cf22adcfdb24c55f60fe25f0e8d3b9b2280aaa24e7",
+          "claim": "代理在本機 socket 收下 RPC，再經加密連線轉送。"
+        },
+        {
+          "path": "crates/sw-cli/src/endpoint_resolve.rs",
+          "line": 347,
+          "end_line": 391,
+          "excerpt_sha256": "32ebf862669cc3140cd246a5ab2200a794e8ad8dbe7b6e114ac486e48c54f2e1",
+          "claim": "--bench 從 benches.state.json 取 endpoint，分享代號也在其中。"
+        }
+      ]
+    },
+    {
+      "id": "sh-relay",
+      "from": "shareclient",
+      "to": "sharegw",
+      "label": "轉送 RPC；斷線不重送 submit",
+      "phase": "分享 UART（share）",
+      "basis": "observed",
+      "evidence": [
+        {
+          "path": "crates/sw-share/src/client_main.rs",
+          "line": 443,
+          "end_line": 469,
+          "excerpt_sha256": "f648ddd335be9df2c658791c39df9baa01dc75710e6df2cde97640afb2f2dbdc",
+          "claim": "轉送途中斷線時，command.submit 回 SHARE_OUTCOME_UNKNOWN，其他方法回不可達。"
+        }
+      ]
+    },
+    {
+      "id": "sh-allow",
+      "from": "sharegw",
+      "to": "daemon",
+      "label": "核對後改寫為新的 RPC",
+      "phase": "分享 UART（share）",
+      "basis": "observed",
+      "note": "只放行 session.list、command.submit、command.get。沒有指定 --profile 時對方只能觀看狀態，不能送命令。",
+      "evidence": [
+        {
+          "path": "crates/sw-share/src/gateway.rs",
+          "line": 433,
+          "end_line": 440,
+          "excerpt_sha256": "82ba0ff61dfe4314d57f0414d368b69b2ac71de408c3824cb0d9c69adb387a36",
+          "claim": "未授權的連線一律拒絕；session.list 只回所選 COM。"
+        },
+        {
+          "path": "crates/sw-share/src/gateway.rs",
+          "line": 441,
+          "end_line": 476,
+          "excerpt_sha256": "2dc66408758840d314294bc226ad008bfb5fe6305d885f285ff700e857938387",
+          "claim": "command.submit 限所選 COM、READY 與單行命令，逐欄建立新的請求。"
+        },
+        {
+          "path": "crates/sw-share/src/gateway.rs",
+          "line": 495,
+          "end_line": 499,
+          "excerpt_sha256": "e15f496f2bcfe1113707e550f8cc4c3a066cec43cdfbf509c4509693d98e1265",
+          "claim": "command.get 只能查這場分享自己送出的命令。"
+        }
+      ]
     }
   ],
   "unknowns": [
@@ -690,8 +971,13 @@
     },
     {
       "id": "python-baseline-not-compared",
-      "question": "各步驟與 Python 0.4.x 基線的行為差異是否都已標出？",
-      "impact": "本頁描述的是 Rust 實作，只在撰寫時實際對照過 sw_core 的地方於步驟 note 標註差異或相同；沒有逐步比對 Python 實作，所以沒有標註不代表沒有差異。"
+      "question": "各步驟與 Python 基線的行為差異是否都已標出？",
+      "impact": "`sw_core/` 是 repo 內凍結的行為基線，不隨 1.0.0 安裝包發布。本頁只在實際對照過的步驟標註差異或相同，沒有標註不代表沒有差異。"
+    },
+    {
+      "id": "share-public-tunnel-not-verified",
+      "question": "經真正的 cloudflared 公開隧道與實體 UART 分享時，行為是否與原始碼一致？",
+      "impact": "專案文件載明公網隧道、實體 UART 與 Tera Term 操作尚未驗證（docs/share-uart.md:5）；本頁的分享步驟只依原始碼判讀。"
     }
   ],
   "conflicts": []
