@@ -28,7 +28,7 @@ def documents():
     return REVIEW.load(ARCH/"facts.json"), REVIEW.load(ARCH/"architecture.json")
 
 
-SOURCE_REVISION = "12eb9a0ebead674a74bca58ffb0cd462074f0347"  # main（含 issue 282 停機修正與 OD-107）
+SOURCE_REVISION = "fc3363605dab21a6c21e31fb4c7294d6caabeb63"  # 1.0.0 的程式碼
 ARCHIFY_REVISION = "208acba8d412335185b2056fedf54b3405df43fb"  # tt-a1i/archify v3.2.0
 PAL_NODES = {"pal-serial", "pal-rpc", "pal-console", "pal-lock", "pal-devices", "pal-files"}
 

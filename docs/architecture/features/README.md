@@ -2,7 +2,7 @@
 
 架構總覽（[`../architecture.html`](../architecture.html)）畫的是元件與它們之間的關係；這個目錄的每一頁從**一個功能**的角度，畫出該功能實際走過哪些元件、依什麼順序、在什麼條件下分支。總覽與每一頁上方都有同一條功能導覽列，可以互相切換。
 
-所有頁面描述的是原始碼 revision `12eb9a0ebead674a74bca58ffb0cd462074f0347`（main，含 0.5.0-rc.1 之後合入的 issue 282 停機修正），不是某個發行版的位元組。
+所有頁面描述原始碼 revision `fc3363605dab21a6c21e31fb4c7294d6caabeb63`（1.0.0 的程式碼）。
 
 ## 功能清單
 
@@ -17,7 +17,7 @@
 | 07 | `07-event-engine` | 事件引擎 | 規則增刪查、RX 比對、外部 handler、各 COM 開關 |
 | 08 | `08-logs-evidence` | 紀錄與證據 | WAL 雙軌紀錄與輪替、原始 log、per-session capture、activity |
 | 09 | `09-daemon-mgmt` | daemon 管理 | 啟動序與停止序、單一實例鎖、同機多開偵測、health |
-| 10 | `10-install-supervision` | 安裝與監管 | setup／更新／rollback、systemd／on-demand／Windows 工作排程監管模式、service、doctor |
+| 10 | `10-install-supervision` | 安裝與監管 | install.sh、setup／更新／rollback、systemd／on-demand／Windows 工作排程監管模式、service、doctor |
 | 11 | `11-remote-bench` | 遠端與測試台 | remote 隧道、connect、benches |
 | 12 | `12-config-tools` | 設定與工具 | profile YAML 與測試、skill |
 | 13 | `13-cross-platform` | 跨平台 | sw-pal 平台層與 Linux／Windows 後端 |
@@ -40,7 +40,7 @@
   "schema_version": 1,
   "document_type": "feature-facts",
   "feature": {"id": "01-command-exec", "order": 1, "title": "命令執行", "summary": "選填，一句話"},
-  "repository": {"url": "https://github.com/hamanpaul/serialwrap", "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"},
+  "repository": {"url": "https://github.com/hamanpaul/serialwrap", "revision": "fc3363605dab21a6c21e31fb4c7294d6caabeb63"},
   "diagram_type": "sequence",
   "scope": {"includes": ["…"], "excludes": ["…"]},
   "participants": [
@@ -66,7 +66,6 @@
 - **步驟依實際發生順序排列**；`phase` 是分段標籤（sequence 會畫成橫帶）；條件分支用 `condition` 寫明。每頁以一條主路徑加最重要的 2～4 條分支為原則，不逐一畫出每個 RPC。**每個 phase 至少兩則訊息**（只有一則時 segment 標籤會和相鄰段重疊，validate 報 `layout/constraint`）。條件式前提若必須排在主路徑之前才符合原始碼時序，可以獨立成第一個 phase，phase 名稱與 `condition` 都要標明是條件式。
 - **不畫自畫箭頭**（`from == to`）：改用真實的回覆箭頭，或併進相鄰步驟的 `note`。
 - **跨平台差異**：Linux 與 Windows 行為不同的步驟，在 `label` 或 `note` 以「Linux｜Windows」標出，順序固定 Linux 在前。行為依平台而不同、且讀者需要知道的，IR 的 `note` 以「Linux｜Windows：A｜B」精簡呈現，讓差異在畫面上看得到；只是實作細節不同的留在 facts。「｜」只用於 Linux｜Windows，其他並列用「／」或「或」。
-- **Python 基線**：描述的是 Rust 實作。若某步驟與 Python 0.4.x 行為不同，寫在該步驟的 `note`。
 - **圖型**：預設 `sequence`；只有結構性大於流程性、沒有明確呼叫順序時才用 `architecture` 或 `workflow`，並在 `scope.includes` 第一項說明理由。`12-config-tools`、`13-cross-platform` 經作者評估都有明確的呼叫者，採 `sequence`（理由寫在各自 `scope.includes` 第一項）。
 - **語言**：所有標籤、說明用繁體中文；識別字、RPC 方法名、檔名保留原文。
 
@@ -89,7 +88,7 @@
 
 ## 驗收（每一頁都要過）
 
-在含 `12eb9a0e` 的 serialwrap checkout 上：
+在含上述 revision 的 serialwrap checkout 上：
 
 ```bash
 python3 tools/architecture_feature_check.py docs/architecture/features/<NN>-<slug>.facts.json
@@ -126,6 +125,6 @@ Archify v3.2.0 的檢視器沒有滾輪縮放，架構圖元件也不支援超�
 
 ## 分工與交換
 
-- 工作分支一律從 `feature/architecture-features` 分出，名稱 `feature/arch-feature-<NN>-<slug>`；只新增或修改自己那一頁的三個檔案（facts、IR、原版交付的 HTML），不要動其他頁、總覽或工具。
+- 每位作者只新增或修改自己那一頁的三個檔案（facts、IR、原版交付的 HTML），不要動其他頁、總覽或工具。
 - 交付時 push 分支，並回報：頁面名稱、head commit、事實檢查與 Archify 交付的輸出、截圖路徑、`unknowns`／`conflicts` 摘要。
 - 整合由編排者負責：合入各頁、套用加工、更新 `toolchain.json` 與測試，最後開一個 PR。整合步驟與工具見 [`../README.md`](../README.md)「整合功能頁」。
