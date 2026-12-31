@@ -9,7 +9,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
       "provider": "github",
-      "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
+      "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635"
     },
     "subtitle": "人類透過 PTY 或 TCP Telnet 共用 UART；raw owner、行模式、人機仲裁閘門、前景暫存回放與互動租約各有邊界。"
   },

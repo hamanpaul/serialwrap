@@ -9,7 +9,7 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
+    "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635"
   },
   "diagram_type": "sequence",
   "scope": {
@@ -54,8 +54,8 @@
         },
         {
           "path": "install.sh",
-          "line": 523,
-          "end_line": 532,
+          "line": 525,
+          "end_line": 534,
           "excerpt_sha256": "3ef9ed1eea40fe67ff35d7d606874bdb178151e4d144abd234f341aa8be0af5e",
           "claim": "執行 bundle 的 serialwrap setup，並以它的 exit code 結束。"
         }
@@ -106,7 +106,7 @@
       "label": "發行 bundle",
       "type": "external",
       "overview_component": null,
-      "responsibility": "要安裝的版本來源：release manifest 加上內容雜湊清單。CLI 先確認 state schema 與現行版本相容，再逐檔驗證，任何差異都以 CHECKSUM_VERIFY_FAILED 拒絕。 1.0.0 的 bundle 為 Stage 3 形狀，不含 Python daemon 與 Python runtime。",
+      "responsibility": "要安裝的版本來源：release manifest 加上內容雜湊清單。CLI 先確認 state schema 與現行版本相容，再逐檔驗證，任何差異都以 CHECKSUM_VERIFY_FAILED 拒絕。1.0.0 起發布的 bundle 為 Stage 3 形狀，不含 Python daemon 與 Python runtime。",
       "basis": "observed",
       "evidence": [
         {
@@ -136,6 +136,20 @@
           "end_line": 3,
           "excerpt_sha256": "fba9073cbc11deaf79be6fc7700b5d4159c4f23ececce8c6bdb3f2febd1cbae7",
           "claim": "Stage 3 是 Python daemon 已退役的形狀：沒有 py/、不建 venv。"
+        },
+        {
+          "path": "packaging/python_daemon_retirement.json",
+          "line": 1,
+          "end_line": 14,
+          "excerpt_sha256": "0b79e7d72999b4963e9752d22f1d503f133723aa11ef75f5b6bf7c69a5768a56",
+          "claim": "退役 metadata：retired 為 true，自 1.0.0 起生效。"
+        },
+        {
+          "path": ".github/workflows/release.yml",
+          "line": 55,
+          "end_line": 57,
+          "excerpt_sha256": "9644519474adf8b142755ca3174eb3170fc69451af13ad57f10acd8ede974511",
+          "claim": "發布流程依退役 metadata 選安裝包形狀。"
         }
       ],
       "sublabel": "manifest＋SHA256SUMS"
@@ -326,22 +340,22 @@
       "evidence": [
         {
           "path": "install.sh",
-          "line": 523,
-          "end_line": 525,
+          "line": 525,
+          "end_line": 527,
           "excerpt_sha256": "d0be41b94c7576def76dfafd1b94e3fe9443a249b211d6cdca501b4ccf45bee8",
           "claim": "把其餘參數原樣交給 setup。"
         },
         {
           "path": "install.sh",
-          "line": 526,
-          "end_line": 532,
+          "line": 528,
+          "end_line": 534,
           "excerpt_sha256": "33a6f1d6111280ad3e532a5d46796e1d03e0728a61f09fd2054099d9e81fd9b7",
           "claim": "setup 成功且 bundle 不含 Python 才移除舊 pipx 版；其他版本只提示。"
         },
         {
           "path": "install.sh",
-          "line": 502,
-          "end_line": 521,
+          "line": 504,
+          "end_line": 523,
           "excerpt_sha256": "9c5784805bacde3b267565fbcd6a1f67fb9f4b3ab7c43a18531b3362a9c57545",
           "claim": "清理主流程：入口尚未指向本次安裝的版本就全部保留；清理結果不影響安裝結果。"
         },
@@ -1084,11 +1098,6 @@
       "id": "python-baseline-not-compared",
       "question": "各步驟與 Python 基線的行為差異是否都已標出？",
       "impact": "本頁描述的是 Rust 實作，只在撰寫時實際對照過 sw_core 的地方於步驟 note 標註差異或相同；沒有逐步比對 Python 實作，所以沒有標註不代表沒有差異。"
-    },
-    {
-      "id": "retirement-switch-off",
-      "question": "正式發布的安裝包是否已不含 Python？",
-      "impact": "本 revision 的退役開關（packaging/python_daemon_retirement.json 的 retired）仍是 false，此時發布流程建出的仍是 Stage 2 包，install.sh 對舊 pipx 版也只提示。開關改為 true 之後，才會發布不含 Python 的 Stage 3 包，並自動移除舊 pipx 版。"
     }
   ],
   "conflicts": [

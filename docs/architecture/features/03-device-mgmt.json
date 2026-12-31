@@ -9,7 +9,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
       "provider": "github",
-      "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
+      "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635"
     },
     "subtitle": "依平台列舉 UART、以啟動快照確定 COM 預配，將熱插與設定交給 session actor，並以關閉回條及狀態落盤完成 release／attach 交接。"
   },

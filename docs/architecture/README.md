@@ -4,7 +4,7 @@
 
 ## 範圍
 
-所有頁面描述原始碼 revision `48b5548ec163c527bb46b14c36059c448bb4c9bd`（1.0.0 的程式碼）。每個元件、邊界與關係都釘在該 revision 的原始碼行：CLI（`crates/sw-cli`）、daemon（`crates/sw-daemon`、`crates/sw-core`）、平台抽象層（`crates/sw-pal`）、協定與設定型別（`crates/sw-proto`）。
+所有頁面描述原始碼 revision `daa5f9cce01b3c30dd12e8e5d280d3ee07707635`（1.0.0 的程式碼）。每個元件、邊界與關係都釘在該 revision 的原始碼行：CLI（`crates/sw-cli`）、daemon（`crates/sw-daemon`、`crates/sw-core`）、平台抽象層（`crates/sw-pal`）、協定與設定型別（`crates/sw-proto`）。
 
 不畫成執行期元件的東西：
 

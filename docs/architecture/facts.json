@@ -3,7 +3,7 @@
   "document_type": "architecture-facts",
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
+    "revision": "daa5f9cce01b3c30dd12e8e5d280d3ee07707635"
   },
   "scope": {
     "name": "serialwrap 架構總覽（1.0.0 原始碼）：命令主線、Session 控制、human 共用、I/O 支線與平台層",
@@ -2719,7 +2719,7 @@
   "conflicts": [
     {
       "id": "bundle-python-fields",
-      "subject": "Stage 2 bundle 的 manifest 仍宣告 python_cli_delegate 與 Python daemon runtime 欄位，執行期是否委派 Python",
+      "subject": "Stage 2 安裝包（0.5.x）的 manifest 宣告 python_cli_delegate 與 Python daemon runtime 欄位，執行期是否委派 Python",
       "claims": [
         {
           "claim": "mkbundle 為 Stage 2 產生的 manifest 帶有 python_cli_delegate.entry，以及 daemon 的 Python runtime／package 欄位。",
@@ -2755,7 +2755,7 @@
       ],
       "resolution": {
         "state": "resolved",
-        "decision": "執行期只有 Rust CLI 與 Rust daemon。Stage 2 的 Python 欄位只是 manifest schema 的相容欄位；1.0.0 的 Stage 3 包沒有這些欄位，也沒有 py/。發布流程依退役開關（packaging/python_daemon_retirement.json 的 retired）選 Stage 2 或 Stage 3；本 revision 的開關仍是 false。",
+        "decision": "執行期只有 Rust CLI 與 Rust daemon。1.0.0 起發布 Stage 3 包：沒有這些欄位，也沒有 py/。退役 metadata（packaging/python_daemon_retirement.json）的 retired 為 true，發布流程據此選 Stage 3，mkbundle 也拒絕再建 Stage 2 的正式包。0.5.x 的 Stage 2 包仍帶這些欄位，只是 manifest schema 的相容欄位。",
         "evidence": [
           {
             "path": ".github/workflows/release.yml",
@@ -2775,8 +2775,8 @@
             "path": "packaging/python_daemon_retirement.json",
             "line": 1,
             "end_line": 14,
-            "excerpt_sha256": "3b355e68b4396752343d63750d905ab893a1d27a92e5b01608c06fd1afe412b5",
-            "claim": "本 revision 的 retired 為 false。"
+            "excerpt_sha256": "0b79e7d72999b4963e9752d22f1d503f133723aa11ef75f5b6bf7c69a5768a56",
+            "claim": "retired 為 true，自 1.0.0 起生效。"
           },
           {
             "path": "scripts/rust/mkbundle.sh",
@@ -2791,6 +2791,13 @@
             "end_line": 904,
             "excerpt_sha256": "cacc2e70aca084adfd54191290c361d0dc18c9651b3cf038cf55637e6f79bec0",
             "claim": "Stage 3：移除 python_cli_delegate，daemon 只有 Rust launcher。"
+          },
+          {
+            "path": "tools/stage3/retirement.py",
+            "line": 92,
+            "end_line": 93,
+            "excerpt_sha256": "2ff265ad9287601b57b33be9bc327af850670cd7e1b1d8d842d6f049ee5ce4da",
+            "claim": "retired 為 true 時，拒絕建置非 Stage 3 的正式包。"
           }
         ]
       }
