@@ -2093,7 +2093,7 @@ pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
     let worker = if retired { None } else { Some(daemon_runtime(ctx, &state).map(|runtime|
         std::thread::spawn(move || runtime_results(env.as_ref(), runtime)))) };
     let mut checks = Vec::new();
-    if windows && !stage2_rust_daemon(&state) {
+    if windows && !retired && !stage2_rust_daemon(&state) {
         checks.push(guard_check("pyserial", &mut || check_module(ctx, &state, "pyserial", PYSERIAL_CODE, FIX_PYSERIAL)));
     }
     for &(name, platforms, action) in DOCTOR_CHECKS {
