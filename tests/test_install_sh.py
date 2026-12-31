@@ -796,18 +796,19 @@ def test_leftover_of_an_interrupted_removal_is_cleaned_next_time(env):
 
 
 def test_leftover_cleanup_only_touches_names_it_created(env):
-    """只清自己命名的 `.serialwrap-removing.<數字>`；使用者改過名的備份不得刪。"""
+    """只清自己命名、而且確認是 pipx serialwrap 的目錄；改過名或同名但內容不符（456）的都不得刪。"""
     legacy = _Legacy(env)
     venvs = legacy.venv.parent
     leftover = venvs / ".serialwrap-removing.123"
     legacy.venv.rename(leftover)
-    kept = [venvs / f".serialwrap-removing.{suffix}" for suffix in ("123.bak", "123 old", "12a", "bak")]
+    kept = [venvs / f".serialwrap-removing.{suffix}" for suffix in ("123.bak", "123 old", "12a", "bak", "456")]
     for path in kept:
         path.mkdir()
         (path / "data").write_text("使用者備份", encoding="utf-8")
     r = legacy.run()
     assert r.returncode == 0 and not leftover.exists(), _out(r)
     assert all((path / "data").is_file() for path in kept), _out(r)
+    assert str(kept[-1]) in _out(r)
 
 
 def test_interrupted_removal_puts_the_legacy_venv_back(env):

@@ -495,6 +495,11 @@ remove_leftovers() {
       # 只處理本腳本命名的目錄；使用者改過名的備份（例如 .123.bak）不動。
       [[ "${dir##*/}" =~ ^\.serialwrap-removing\.[0-9]+$ ]] || continue
       [[ -d "$dir" && ! -L "$dir" && -z "$(venv_users "$dir")" ]] || continue
+      # 名稱相同也可能是使用者自己的目錄；認不出身分（含上次刪到一半的）就保留。
+      if ! venv_is_serialwrap "$dir"; then
+        log "無法確認是 pipx 安裝的 serialwrap，保留：$dir（不需要時請自行刪除）"
+        continue
+      fi
       rm -rf --one-file-system -- "$dir" || log "未能完整刪除，請自行檢查：$dir"
     done
   done

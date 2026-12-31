@@ -2903,6 +2903,14 @@ def test_run_upgrade_builds_the_shape_the_retirement_switch_selects(tmp_path, re
     require = next(i for i, line in enumerate(lines) if line.startswith("+ require"))
     assert f"--release-bundle --stage {stage} " in lines[build] and check in lines[require], r.stdout
     assert build < require
+    # 指定 --bundle 時看那一包的形狀，不看來源的退役設定。
+    vdir = tmp_path / "given" / "versions" / NEW_VERSION
+    vdir.mkdir(parents=True)
+    for marker, wanted in ((_RETIRED_MARK, f"require no {vdir}/py"), ({}, f"require {vdir}/py/pyvenv.cfg")):
+        (vdir / "release-manifest.json").write_text(json.dumps(marker), encoding="utf-8")
+        r = subprocess.run(["bash", str(repo / "scripts/docker/run-upgrade.sh"), "--dry-run", "--out", str(tmp_path / "ev"),
+                            "--bundle", str(tmp_path / "given")], cwd=repo, capture_output=True, text=True, timeout=120)
+        assert r.returncode == 0 and wanted in r.stdout, r.stdout + r.stderr
 
 
 @pytest.mark.posix_only

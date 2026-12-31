@@ -213,8 +213,9 @@ if ((DRY_RUN)); then
     print_command "$WORK/build-venv/bin/python3" -m pip install --quiet --disable-pip-version-check "${BUILD_PIP_PINS[@]}"
     print_command env "PATH=$WORK/build-venv/bin:$PATH" "$REPO_ROOT/scripts/rust/mkbundle.sh" --release-bundle --stage "$stage" --profile release \
         --version-override "$NEW_VERSION" --out "$WORK/bundle-$NEW_VERSION"
-    if [[ -z "$BUNDLE" && "$stage" == 3 ]]; then
-        echo "+ require no $WORK/bundle-$NEW_VERSION/versions/$NEW_VERSION/py"
+    # 指定 --bundle 時依那一包的 manifest 判定（與 check_bundle_runtime 相同），自建才看來源的退役設定。
+    if [[ -n "$BUNDLE" ]] && bundle_is_retired 2>/dev/null || [[ -z "$BUNDLE" && "$stage" == 3 ]]; then
+        echo "+ require no ${BUNDLE:-$WORK/bundle-$NEW_VERSION}/versions/$NEW_VERSION/py"
     else
         echo "+ require ${BUNDLE:-$WORK/bundle-$NEW_VERSION}/versions/$NEW_VERSION/py/pyvenv.cfg: home = /usr/bin, include-system-site-packages = false"
     fi
