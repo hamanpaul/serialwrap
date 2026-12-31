@@ -935,7 +935,7 @@
         }
       ],
       "condition": "請求為 file.pull，且 encoder 探測與命令送出成功。",
-      "note": "每輪最多等 250 ms，把完整行搬入本地緩衝，避免整份輸出受 RX 視窗大小限制。--chunk-timeout 是「多久沒有進展」的時限（預設至少 30 秒），只要持續收到本次檔案的 Base64 行就繼續等；另有總上限，取時限與 600 秒的較大者。看到結束標記後取標記之間內容並解碼；沒有標記卻已回到 prompt 時回 PULL_PARSE_FAILED。輪詢追不上 RX 仍可能遺失資料，需靠後續 MD5 檢出。"
+      "note": "每輪最多等 250 ms，把完整行搬入本地緩衝，避免整份輸出受 RX 視窗大小限制。--chunk-timeout 是「多久沒有進展」的時限（預設至少 30 秒），只要持續收到本次檔案的 Base64 行就繼續等；另有總上限，取時限與 600 秒的較大者。看到結束標記後取標記之間內容並解碼；已看到開始標記、卻沒等到結束或失敗標記就回到 prompt 時回 PULL_PARSE_FAILED。輪詢追不上 RX 仍可能遺失資料，需靠後續 MD5 檢出。"
     },
     {
       "id": "pull-md5",
@@ -1440,9 +1440,9 @@
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3480,
-          "end_line": 3494,
-          "excerpt_sha256": "ce96369b3615d3136ab9649e3c714ee8de99f4ff7cbfb41ae48d6ba606fb3f20",
+          "line": 3482,
+          "end_line": 3489,
+          "excerpt_sha256": "3fed939dc4e471826bde04d841992c3d28a5504a251dbbf7ebb22277e328e59b",
           "claim": "仍有傳輸回覆在等 OpFinished 時，actor 不結束；回覆送出後才算停機完成。"
         },
         {

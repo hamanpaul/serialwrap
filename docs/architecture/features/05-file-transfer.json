@@ -185,27 +185,27 @@
     },
     {
       "from": 635,
-      "to": 1073,
+      "to": 1051,
       "label": "push 分段與回顯節流"
     },
     {
-      "from": 1087,
-      "to": 1217,
+      "from": 1065,
+      "to": 1195,
       "label": "push 校驗與落定"
     },
     {
-      "from": 1231,
-      "to": 1559,
+      "from": 1209,
+      "to": 1537,
       "label": "條件式 pull 分支"
     },
     {
-      "from": 1573,
-      "to": 1791,
+      "from": 1551,
+      "to": 1747,
       "label": "傳輸結果與前景收尾"
     },
     {
-      "from": 1805,
-      "to": 2196,
+      "from": 1761,
+      "to": 2152,
       "label": "條件式停機行收尾"
     }
   ],
@@ -316,14 +316,14 @@
       "label": "清除停滯輸入並清暫存",
       "y": 871,
       "variant": "default",
-      "note": "條件：回顯不足；送 Ctrl-U 加換行，回 TRANSFER_ECHO_STALL"
+      "note": "條件：回顯不足；送 Ctrl-U 清列並結束傳輸"
     },
     {
       "id": "line-newline",
       "from": "transfer",
       "to": "bridge",
       "label": "全片確認後送行尾換行",
-      "y": 959,
+      "y": 937,
       "variant": "default",
       "note": "全片確認後才送換行"
     },
@@ -332,7 +332,7 @@
       "from": "bridge",
       "to": "transfer",
       "label": "回傳 chunk 的 RX",
-      "y": 1014,
+      "y": 992,
       "variant": "default",
       "note": "等 chunk 自己的結果標記，成功才送下一個"
     },
@@ -341,7 +341,7 @@
       "from": "transfer",
       "to": "bridge",
       "label": "校驗 MD5 後搬移到目的路徑",
-      "y": 1103,
+      "y": 1081,
       "variant": "default",
       "note": "MD5 相符才 mv；不符回 CHECKSUM_MISMATCH"
     },
@@ -350,7 +350,7 @@
       "from": "bridge",
       "to": "transfer",
       "label": "回傳搬移命令的 RX",
-      "y": 1169,
+      "y": 1147,
       "variant": "default",
       "note": "須見搬移命令的成功標記"
     },
@@ -359,7 +359,7 @@
       "from": "transfer",
       "to": "bridge",
       "label": "探測編碼工具並請求檔案",
-      "y": 1247,
+      "y": 1225,
       "variant": "default",
       "note": "條件： file.pull；不用逐片 echo ACK"
     },
@@ -368,7 +368,7 @@
       "from": "bridge",
       "to": "transfer",
       "label": "分段回傳拉取資料",
-      "y": 1313,
+      "y": 1291,
       "variant": "default",
       "note": "條件： file.pull；時限以多久沒有進展計算"
     },
@@ -377,7 +377,7 @@
       "from": "transfer",
       "to": "bridge",
       "label": "請求板端原檔 MD5",
-      "y": 1379,
+      "y": 1357,
       "variant": "default",
       "note": "條件： file.pull；落檔前先查板端 MD5"
     },
@@ -386,7 +386,7 @@
       "from": "bridge",
       "to": "transfer",
       "label": "回傳板端 MD5 輸出",
-      "y": 1445,
+      "y": 1423,
       "variant": "default",
       "note": "條件： file.pull；不符不寫本機檔"
     },
@@ -395,7 +395,7 @@
       "from": "transfer",
       "to": "files",
       "label": "截斷寫入本機目的檔",
-      "y": 1511,
+      "y": 1489,
       "variant": "default",
       "note": "條件： MD5 相符；截斷寫入、非原子"
     },
@@ -404,16 +404,16 @@
       "from": "transfer",
       "to": "session",
       "label": "回報傳輸結果或中止分類",
-      "y": 1589,
+      "y": 1567,
       "variant": "default",
-      "note": "依累計確認量分 COMMAND_ABORTED_IN_FLIGHT 或 FLUSHED_BY_RECOVERY"
+      "note": "中止時依累計確認寫出量回不同錯誤碼"
     },
     {
       "id": "actor-reply",
       "from": "session",
       "to": "manager",
       "label": "釋放前景並回覆等待者",
-      "y": 1677,
+      "y": 1633,
       "variant": "default",
       "note": "先重開 human admission 與回放，再回覆"
     },
@@ -422,7 +422,7 @@
       "from": "service",
       "to": "cli",
       "label": "回傳傳輸結果與來源",
-      "y": 1743,
+      "y": 1699,
       "variant": "default",
       "note": "push 回 bytes、 chunks、 md5"
     },
@@ -431,7 +431,7 @@
       "from": "manager",
       "to": "bridge",
       "label": "先要求目前行收尾再凍結",
-      "y": 1821,
+      "y": 1777,
       "variant": "default",
       "note": "條件：停機；所有行共用 1250 ms 預算"
     },
@@ -440,7 +440,7 @@
       "from": "bridge",
       "to": "transfer",
       "label": "軟喚醒行持有者",
-      "y": 1887,
+      "y": 1843,
       "variant": "default",
       "note": "條件：有 echo-paced 行；行期限 750 ms"
     },
@@ -449,7 +449,7 @@
       "from": "transfer",
       "to": "bridge",
       "label": "完成目前行並送換行",
-      "y": 1953,
+      "y": 1909,
       "variant": "default",
       "note": "條件：期限內取得回顯；只完成目前這一行"
     },
@@ -458,7 +458,7 @@
       "from": "transfer",
       "to": "bridge",
       "label": "嘗試 Ctrl-U 加換行清列",
-      "y": 2019,
+      "y": 1975,
       "variant": "default",
       "note": "條件：期限到或回顯不足；送 Ctrl-U 加換行"
     },
@@ -467,7 +467,7 @@
       "from": "manager",
       "to": "session",
       "label": "行等待結束後通知 drain",
-      "y": 2085,
+      "y": 2041,
       "variant": "default",
       "note": "條件：行收尾結束後才 drain"
     },
@@ -476,7 +476,7 @@
       "from": "session",
       "to": "bridge",
       "label": "凍結並取消剩餘傳輸等待",
-      "y": 2140,
+      "y": 2096,
       "variant": "default",
       "note": "條件： drain Phase 1；等傳輸回覆送出才結束"
     }
