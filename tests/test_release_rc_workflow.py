@@ -47,7 +47,7 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
     # v053 S3：版本根的執行檔是剝除後的假 ELF／PE，符號檔與 SYMBOLS.json 另放在 bundle 旁。
     if platform == "linux":
         write_linux_pair(version_root, root / f"{name}-debug", ("serialwrap", "serialwrapd", "serialwrap-share-client"), version)
-        manifest = linux_manifest(version_root, version=version, revision=revision)
+        manifest = linux_manifest(version_root, version=version, revision=revision, stage="3" if stage == "3" else "2")
     else:
         write_windows_pair(
             version_root, root / f"{name}-debug",
@@ -57,7 +57,7 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
         shutil.copytree(COM0COM_FIXTURE, component_dir)
         for payload_name in extract_com0com.REQUIRED_FILES:
             (component_dir / payload_name).write_bytes(f"fixture-payload:{payload_name}".encode("ascii"))
-        manifest = windows_manifest(version_root, version=version, revision=revision, com0com=True)
+        manifest = windows_manifest(version_root, version=version, revision=revision, com0com=True, stage="3" if stage == "3" else "2")
     # 測拒收時才會與正式產生的值不同。
     manifest["stage"] = stage
     (version_root / "release-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -75,6 +75,12 @@ def _bundle(root: Path, platform: str, *, stage: str = "rust-2", revision: str =
     return root / name
 
 
+def _write_retirement(source_root: Path, *, retired: bool) -> None:
+    """來源樹的退役 metadata；測試自帶一份，不隨 repo 目前的開關變動。"""
+    (source_root / "packaging").mkdir(exist_ok=True)
+    (source_root / "packaging" / "python_daemon_retirement.json").write_text(json.dumps({"retired": retired}), encoding="utf-8")
+
+
 def _assets(
     tmp_path: Path, *, stage: str = "rust-2", revision: str = COMMIT, version: str = VERSION, tag_commit: str | None = None
 ) -> Path:
@@ -83,10 +89,9 @@ def _assets(
     windows = _bundle(tmp_path / "input", "windows", stage=stage, revision=revision, version=version)
     guide = tmp_path / "guide.md"
     guide.write_text("試裝說明\n", encoding="utf-8")
-    version_file = ROOT / "VERSION"
-    if version != VERSION:
-        version_file = tmp_path / "VERSION"
-        version_file.write_text(f"{version}\n", encoding="utf-8")
+    version_file = tmp_path / "VERSION"
+    version_file.write_text(f"{version}\n", encoding="utf-8")
+    _write_retirement(tmp_path, retired=stage == "3")
     out = tmp_path / "assets"
     release_assets.prepare_rc_assets(
         tag=f"v{version}-rc.1",
@@ -556,8 +561,11 @@ def test_every_release_bundle_build_explicitly_selects_stage2() -> None:
         jobs = yaml.safe_load(handle)["jobs"]
     linux = "\n".join(step.get("run", "") for step in jobs["publish-linux-bundle"]["steps"])
     windows = "\n".join(step.get("run", "") for step in jobs["publish-windows-bundle"]["steps"])
-    assert "mkbundle.sh --release-bundle --stage 2" in linux
-    # Windows 建包命令由 backfill-run 選出並執行（含 -Stage 2，見 test_g5_backfill_argv_*）；workflow 必須實際呼叫它。
+    # Linux 的 stage 由退役 metadata 選出（未退役＝2，見 test_retired_release_packaging.py），不得省略。
+    classify = "\n".join(step.get("run", "") for step in jobs["classify-tag"]["steps"])
+    assert "release_assets.py bundle-stage --source-root ." in classify
+    assert 'mkbundle.sh --release-bundle --stage "$BUNDLE_STAGE"' in linux
+    # Windows 建包命令由 backfill-run 選出並執行（含 -Stage，見 test_g5_backfill_argv_*）；workflow 必須實際呼叫它。
     assert "backfill-run --kind build" in windows
 
 
@@ -1062,7 +1070,7 @@ def _release_mutating_jobs() -> set[str]:
     return mutating
 
 
-def _stage_repo_for_find_rc(tmp_path: Path, *, version: str) -> Path:
+def _stage_repo_for_find_rc(tmp_path: Path, *, version: str, retired: bool = False) -> Path:
     """建立含 VERSION、scripts/rust 腳本與 Git 歷史的隔離 repo，供實跑 find-rc-assets 步驟。"""
     repo = tmp_path / "repo"
     (repo / "scripts" / "rust").mkdir(parents=True)
@@ -1073,6 +1081,10 @@ def _stage_repo_for_find_rc(tmp_path: Path, *, version: str) -> Path:
         shutil.copyfile(ROOT / "scripts" / "rust" / name, repo / "scripts" / "rust" / name)
     (repo / "tools" / "share").mkdir(parents=True)
     shutil.copyfile(ROOT / "tools" / "share" / "bootstrap.ps1", repo / "tools" / "share" / "bootstrap.ps1")
+    # 退役規則表（release_assets.bundle_plan）與它的 metadata。
+    shutil.copyfile(ROOT / "tools" / "__init__.py", repo / "tools" / "__init__.py")
+    shutil.copytree(ROOT / "tools" / "stage3", repo / "tools" / "stage3", ignore=shutil.ignore_patterns("__pycache__", "suites"))
+    _write_retirement(repo, retired=retired)
     (repo / "VERSION").write_text(f"{version}\n", encoding="utf-8")
     (repo / "crates" / "sw-core").mkdir(parents=True)
     (repo / "crates" / "sw-core" / "runtime.rs").write_text("// initial\n", encoding="utf-8")
@@ -1375,7 +1387,7 @@ elif verb == "view":
         raise SystemExit(1)
     fields = args[args.index("--json") + 1]
     draft = str(state["draft"]).lower()
-    print(draft if fields == "isDraft" else draft + " false")
+    print({"isDraft": draft, "isPrerelease": "false"}.get(fields, draft + " false"))
 elif verb == "create":
     state.update(exists=True, draft="--draft" in args)
 elif verb == "download":
@@ -1422,9 +1434,9 @@ def _run_release_steps(tmp_path: Path, job: str, step_ids: list[str], *, repo: P
     return result
 
 
-def _draft_release(tmp_path: Path, *, exists: bool = True, draft: bool = True) -> tuple[Path, dict[str, str], Path]:
-    """建出 Linux／Windows job 上傳後的草稿：兩平台資產、不含安裝說明的 SHA256SUMS、wheel 與 PyInstaller exe。"""
-    repo = _stage_repo_for_find_rc(tmp_path, version=VERSION)
+def _draft_release(tmp_path: Path, *, exists: bool = True, draft: bool = True, retired: bool = False) -> tuple[Path, dict[str, str], Path]:
+    """建出 Linux／Windows job 上傳後的草稿：兩平台資產、不含安裝說明的 SHA256SUMS、wheel 與 PyInstaller exe（退役後沒有這三個檔）。"""
+    repo = _stage_repo_for_find_rc(tmp_path, version=VERSION, retired=retired)
     guide = repo / "docs" / "rust-refactor" / "stage2-release-install.md"
     guide.parent.mkdir(parents=True)
     guide.write_text("安裝說明\n", encoding="utf-8")
@@ -1433,7 +1445,7 @@ def _draft_release(tmp_path: Path, *, exists: bool = True, draft: bool = True) -
     head = _git(repo, "rev-parse", "HEAD")
     release = tmp_path / "release"
     assets = release / "assets"
-    source = _assets(tmp_path / "build", revision=head, tag_commit=head)
+    source = _assets(tmp_path / "build", stage="3" if retired else "rust-2", revision=head, tag_commit=head)
     shutil.copytree(source, assets)
     (assets / "RC-INSTALL.md").unlink()
     share = f"serialwrap-share-{VERSION}.ps1"
@@ -1445,7 +1457,7 @@ def _draft_release(tmp_path: Path, *, exists: bool = True, draft: bool = True) -
         "".join(f"{release_assets.sha256_file(assets / name)}  {name}\n" for name in names), encoding="ascii"
     )
     subprocess.run(["git", "remote", "add", "origin", str(repo)], cwd=repo, check=True)
-    extra = (f"serialwrap-{VERSION}-py3-none-any.whl", "serialwrap.exe", "serialwrapd.exe")
+    extra = () if retired else (f"serialwrap-{VERSION}-py3-none-any.whl", "serialwrap.exe", "serialwrapd.exe")
     for name in extra:
         (assets / name).write_bytes(f"payload:{name}".encode())
     (release / "state.json").write_text(json.dumps({"exists": exists, "draft": draft}), encoding="utf-8")
@@ -1456,7 +1468,8 @@ def _draft_release(tmp_path: Path, *, exists: bool = True, draft: bool = True) -
     env = {
         "FAKE_RELEASE": str(release), "RUNNER_TEMP": str(runner), "GITHUB_OUTPUT": str(tmp_path / "out"),
         "BUNDLE_SUMS": (assets / "SHA256SUMS").read_text(encoding="ascii") + "\n",
-        "EXTRA_SUMS": "".join(f"{release_assets.sha256_file(assets / name)}  {name}\n" for name in extra),
+        "EXTRA_SUMS": "".join(f"{release_assets.sha256_file(assets / name)}  {name}\n" for name in extra) or "\n\n",
+        "BUNDLE_STAGE": "3" if retired else "2", "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
     }
     return repo, env, release
 
@@ -1530,6 +1543,100 @@ def test_finalize_keeps_release_unpublished_on_any_fault(tmp_path: Path, fault: 
     result = _run_release_steps(tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env=env)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "--draft=false" not in (release / "calls.txt").read_text()
+
+
+# Python daemon 退役後（retired:true，BUNDLE_STAGE=3）的正式版流程：
+#
+# | 檢查點                               | BUNDLE_STAGE=2                 | BUNDLE_STAGE=3                                |
+# |--------------------------------------|--------------------------------|-----------------------------------------------|
+# | wheel／serialwrap.exe／serialwrapd.exe | 建置、上傳，finalize 必須恰有三檔 | 不建置不上傳；finalize 看到任何一個就失敗      |
+# | 草稿的建立、各 job 的 needs／if        | 不變                           | 同左（job 照跑，只略過上述步驟）               |
+# | 重新下載驗證通過之後                   | 公開                           | 停在草稿，job summary 寫明待擁有者核准         |
+# | 擁有者手動公開後重跑                   | 只核對、不改寫                 | 同左                                          |
+# | BUNDLE_STAGE 缺漏或不明                | 失敗，不公開                   | 同左                                          |
+
+
+@pytest.mark.process_rpc
+def test_retired_finalize_stops_at_validated_draft(tmp_path: Path) -> None:
+    repo, env, release = _draft_release(tmp_path, retired=True)
+    result = _run_release_steps(tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads((release / "state.json").read_text())["draft"] is True
+    calls = (release / "calls.txt").read_text()
+    assert "--draft=false" not in calls and calls.count("release download") == 2
+    assert "  RELEASE-INSTALL.md\n" in (release / "assets" / "SHA256SUMS").read_text(encoding="ascii")
+    summary = Path(env["GITHUB_STEP_SUMMARY"]).read_text(encoding="utf-8")
+    assert "草稿" in summary and "擁有者核准" in summary and f"v{VERSION}" in summary
+
+
+@pytest.mark.process_rpc
+def test_retired_finalize_rerun_after_owner_publication_only_verifies(tmp_path: Path) -> None:
+    repo, env, release = _draft_release(tmp_path, retired=True)
+    assert _run_release_steps(tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env=env).returncode == 0
+    state = json.loads((release / "state.json").read_text())
+    (release / "state.json").write_text(json.dumps({**state, "draft": False}), encoding="utf-8")
+    before = len((release / "calls.txt").read_text().splitlines())
+    Path(env["GITHUB_STEP_SUMMARY"]).unlink()
+    shutil.rmtree(env["RUNNER_TEMP"])
+    Path(env["RUNNER_TEMP"]).mkdir()
+    (Path(env["RUNNER_TEMP"]) / "release-notes.md").write_text("發布內容\n", encoding="utf-8")
+    result = _run_release_steps(tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not any(verb in call for call in (release / "calls.txt").read_text().splitlines()[before:] for verb in ("upload", "edit"))
+    assert not Path(env["GITHUB_STEP_SUMMARY"]).exists()
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("fault", ["leftover-wheel", "recorded-exe", "rc-appeared", "stage-2", "stage-empty", "stage-unknown"])
+def test_retired_finalize_rejects_python_assets_and_unknown_stage(tmp_path: Path, fault: str) -> None:
+    repo, env, release = _draft_release(tmp_path, retired=True)
+    if fault in ("leftover-wheel", "recorded-exe"):
+        name = f"serialwrap-{VERSION}-py3-none-any.whl" if fault == "leftover-wheel" else "serialwrap.exe"
+        path = release / "assets" / name
+        path.write_bytes(b"x")
+        if fault == "recorded-exe":
+            env["EXTRA_SUMS"] = f"{release_assets.sha256_file(path)}  {name}\n"
+    elif fault == "rc-appeared":
+        subprocess.run(["git", "tag", f"v{VERSION}-rc.1"], cwd=repo, check=True)
+    else:
+        env["BUNDLE_STAGE"] = {"stage-2": "2", "stage-empty": "", "stage-unknown": "4"}[fault]
+    result = _run_release_steps(tmp_path, "finalize-release", FINALIZE_STEPS, repo=repo, extra_env=env)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "--draft=false" not in (release / "calls.txt").read_text()
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize(("stage", "ok", "public"), [("2", True, True), ("3", True, False), ("", False, False), ("4", False, False)])
+def test_promotion_publishes_or_stops_at_draft_by_stage(tmp_path: Path, stage: str, ok: bool, public: bool) -> None:
+    """有 RC 的正式版走 promote-rc-assets：退役後同樣停在驗證過的草稿。"""
+    repo, env, release = _draft_release(tmp_path, retired=stage == "3")
+    env["BUNDLE_STAGE"] = stage
+    result = _run_release_steps(tmp_path, "promote-rc-assets", ["Publish validated formal release"], repo=repo, extra_env=env)
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
+    assert json.loads((release / "state.json").read_text())["draft"] is not public
+    summary = Path(env["GITHUB_STEP_SUMMARY"])
+    assert (summary.is_file() and "擁有者核准" in summary.read_text(encoding="utf-8")) is (stage == "3")
+
+
+@pytest.mark.memory_only
+def test_python_assets_are_built_only_before_retirement() -> None:
+    """退役後 wheel 與 exe 的步驟全部略過；job 本身照跑，finalize-release 才不會因前置 job 被略過而不執行。"""
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+    stage = "needs.classify-tag.outputs.bundle_stage"
+    active_only = f"${{{{ {stage} == '2' }}}}"
+    decide = next(s for s in jobs["classify-tag"]["steps"] if s.get("id") == "bundle-stage")
+    assert jobs["classify-tag"]["outputs"]["bundle_stage"] == "${{ steps.bundle-stage.outputs.stage }}"
+    assert decide["run"] == 'python3 scripts/rust/release_assets.py bundle-stage --source-root . --github-output "$GITHUB_OUTPUT"'
+    publish = {s["name"]: s.get("if") for s in jobs["publish"]["steps"]}
+    wheel = {"Install build dependencies", "Build wheel", "Upload wheel to release", "Record wheel digest for finalize-release"}
+    assert {name for name, cond in publish.items() if cond is not None} == wheel
+    assert {publish[name] for name in wheel} == {active_only}
+    assert {s.get("if") for s in jobs["publish-windows-exe"]["steps"]} == {active_only}
+    for name in ("publish", "publish-windows-exe", "promote-rc-assets", "finalize-release"):
+        assert "classify-tag" in jobs[name]["needs"] and "bundle_stage" not in jobs[name]["if"]
+    assert jobs["finalize-release"]["env"]["BUNDLE_STAGE"] == f"${{{{ {stage} }}}}"
+    promote = next(s for s in jobs["promote-rc-assets"]["steps"] if s["name"] == "Publish validated formal release")
+    assert promote["env"]["BUNDLE_STAGE"] == f"${{{{ {stage} }}}}"
 
 
 @pytest.mark.process_rpc

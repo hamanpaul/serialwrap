@@ -4,13 +4,16 @@
 子命令：
   isolation    確認 yaml／serial／sw_core 由 bundle runtime 載入（以 bundle runtime `-I -B` 執行）
   fingerprint  印出 bundle 內 sw_core 的程式碼指紋（以 bundle runtime `-I -B` 執行）
-  manifest     產生 release-manifest.json 與內層 SHA256SUMS（以 bundle runtime `-I -B` 執行）
+  retired-assets  Stage 3：把 skill 與 profiles 複製到版本根 assets\\（以建置機 Python 執行）
+  manifest     產生 release-manifest.json 與內層 SHA256SUMS（以 bundle runtime `-I -B` 執行；Stage 3 沒有 bundle
+               runtime，改由建置機 Python 執行）
   validate     以 contracts/release_manifest.schema.json 驗證 manifest、核對內層 SHA256SUMS 與禁用字串
                （以含 jsonschema 的建置機 Python 執行）
   zip          把 bundle 根目錄打成 zip（條目一律用 `/`、排除 mkbundle owner marker）
 
 與 Linux 的 mkbundle.sh 組成對齊，但 Windows 版 layout 為 versions/<V>/{bin,py,THIRD-PARTY-LICENSES.txt,release-manifest.json,SHA256SUMS}，
 runtime 為 CPython embeddable（py/python.exe），sw_core 位於 py/sw_core（Rust 的 install_layout 固定讀此處）。
+Stage 3（Python daemon 退役）沒有 py/，資產改在 assets/（與 mkbundle.sh --stage 3 相同，路徑見 sw-cli pairing.rs 的 RETIRED_*）。
 """
 
 from __future__ import annotations
@@ -34,6 +37,10 @@ import zipfile
 
 OWNER_MARKER = ".mkbundle-owner"
 TARGET = "x86_64-pc-windows-gnu"
+RETIREMENT_MARKER = {"python_daemon": "removed"}
+# 退役包的資產（來源 sw_core/assets/ 之下的相對路徑，版本根放在 assets/ 之下）。
+RETIRED_SKILLS = ("skill/SKILL.md", "skill/SKILL_WINDOWS.md")
+RETIRED_PROFILES = "profiles"
 SHA256SUMS_LINE = re.compile(r"([0-9a-f]{64})  (.+)")
 
 
@@ -291,9 +298,9 @@ def build_stage_manifest(
     cli_sha: str,
     daemon_launcher_sha: str,
     fingerprint: str,
-    runtime_sha: str,
-    py_version: str,
-    package_tree: str,
+    runtime_sha: str | None = None,
+    py_version: str | None = None,
+    package_tree: str | None = None,
     skill_sha: str,
     skill_windows_sha: str,
     profiles_tree: str,
@@ -303,9 +310,12 @@ def build_stage_manifest(
     com0com: dict | None = None,
     share: dict | None = None,
 ) -> dict:
-    """組裝 Windows Stage 1／2 release-manifest.json 物件（供 mkbundle-windows 與 gate_prereqs_windows 共用）。"""
-    is_stage2 = stage == "2"
-    stage_label = ("rust-2-dev" if dev else "rust-2") if is_stage2 else "1A"
+    """組裝 Windows Stage 1／2／3 release-manifest.json 物件（供 mkbundle-windows 與 gate_prereqs_windows 共用）。
+
+    `runtime_sha`、`py_version`、`package_tree` 描述 bundle 內的 Python runtime，Stage 3 沒有這些欄位。
+    """
+    rust_daemon = stage in ("2", "3")
+    stage_label = ("rust-2-dev" if dev else "rust-2") if stage == "2" else "1A"
     manifest = {
         "schema_version": 1,
         "bundle_version": version,
@@ -328,10 +338,10 @@ def build_stage_manifest(
                 "runtime_python_version": py_version,
             },
             "daemon": {
-                "implementation": "rust" if is_stage2 else "python",
+                "implementation": "rust" if rust_daemon else "python",
                 "version": version,
                 "git_revision": git_revision,
-                "entry": ["bin/serialwrapd.exe"] if is_stage2 else ["py/python.exe", "-I", "-B", "py/serialwrapd.py"],
+                "entry": ["bin/serialwrapd.exe"] if rust_daemon else ["py/python.exe", "-I", "-B", "py/serialwrapd.py"],
                 "state_schema": "python-state-v0",
                 "code_fingerprint": fingerprint,
                 "launcher": {"path": "bin/serialwrapd.exe", "sha256": daemon_launcher_sha},
@@ -360,6 +370,15 @@ def build_stage_manifest(
         },
         "pairing": {"rule": "exact", "cli_version": version, "daemon_version": version},
     }
+    if stage == "3":
+        # 退役形狀與 mkbundle.sh 相同：只拿掉 Python 相關欄位，state_schema 等其餘欄位沿用上面同一份。
+        manifest["stage"] = "3"
+        manifest["retirement"] = dict(RETIREMENT_MARKER)
+        del manifest["components"]["python_cli_delegate"]
+        for name in ("entry", "runtime", "package"):
+            del manifest["components"]["daemon"][name]
+        if dev:
+            manifest["dev_build"] = True
     if com0com is not None:
         manifest["components"]["com0com"] = com0com
     if share is not None:
@@ -367,17 +386,43 @@ def build_stage_manifest(
     return manifest
 
 
+def cmd_retired_assets(args: argparse.Namespace) -> int:
+    """Stage 3：只複製 skill 與 profiles；同目錄的其他資產（wrapper 等）屬 Python 安裝流程，不出貨。"""
+    source = pathlib.Path(args.source_root).resolve() / "sw_core" / "assets"
+    target = _version_dir(args.version_dir) / "assets"
+    if target.exists():
+        raise SystemExit(f"退役資產目錄已存在，拒絕覆寫：{target}")
+    for path in (*(source / rel for rel in RETIRED_SKILLS), *(source / RETIRED_PROFILES).rglob("*")):
+        if path.is_symlink():
+            raise SystemExit(f"資產不得為 symlink：{path}")
+    (target / "skill").mkdir(parents=True)
+    for rel in RETIRED_SKILLS:
+        shutil.copyfile(source / rel, target / rel)
+    shutil.copytree(
+        source / RETIRED_PROFILES, target / RETIRED_PROFILES, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
+    )
+    print(f"retired assets ok: {target}")
+    return 0
+
+
 def cmd_manifest(args: argparse.Namespace) -> int:
+    vdir = _version_dir(args.version_dir)
+    source = pathlib.Path(args.source_root).resolve()
+    version = args.version
+    retired = args.stage == "3"
+    if retired:
+        # 沒有 bundle runtime：由建置機 Python 載入來源樹的 sw_core（`-I` 不含來源路徑，須明確加入）。
+        sys.path.insert(0, str(source))
     import sw_core.release_manifest as rm
     import sw_core.version as sv
 
-    vdir = _version_dir(args.version_dir)
     py = vdir / "py"
-    package = py / "sw_core"
-    source = pathlib.Path(args.source_root).resolve()
-    version = args.version
+    package = source / "sw_core" if retired else py / "sw_core"
+    assets = vdir / "assets" if retired else package / "assets"
     if pathlib.Path(rm.__file__).resolve().parent != package:
-        raise SystemExit(f"bundle runtime 載入了非預期 sw_core：{rm.__file__}")
+        raise SystemExit(f"{'建置機 Python' if retired else 'bundle runtime'} 載入了非預期 sw_core：{rm.__file__}")
+    if retired and py.exists():
+        raise SystemExit(f"退役包不得含 py/：{py}")
 
     # tree_sha256 golden：與 Linux mkbundle 相同，先確認實作對得上 contracts。
     import tempfile
@@ -397,25 +442,27 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 
     expected_py = json.loads((source / "contracts" / "cli_help" / "_meta.json").read_text(encoding="utf-8"))["python_version"]
     py_version = ".".join(str(part) for part in sys.version_info[:3])
-    if py_version != expected_py:
+    if py_version != expected_py and not retired:  # 只有隨包散布的 runtime 需要與契約版本一致
         raise SystemExit(f"Python 版本不符，預期 {expected_py}，實際 {py_version}")
 
     cli = vdir / "bin" / "serialwrap.exe"
     launcher = vdir / "bin" / "serialwrapd.exe"
     runtime = py / "python.exe"
-    if args.stage == "2":
+    if args.stage in ("2", "3"):
         fingerprint = rust_daemon_fingerprint(launcher)
     else:
         fingerprint = sv.compute_code_fingerprint(str(package))
     if fingerprint != args.expected_fingerprint:
-        source_name = "Rust daemon" if args.stage == "2" else "bundle sw_core"
+        source_name = "Rust daemon" if args.stage in ("2", "3") else "bundle sw_core"
         raise SystemExit(f"編譯時嵌入的指紋 {args.expected_fingerprint} 與 {source_name} 指紋 {fingerprint} 不一致")
 
     if (args.com0com_dir is None) != (args.com0com_helper is None):
         raise SystemExit("com0com 元件目錄與 helper 必須同時提供")
 
-    package_tree = rm.package_tree_sha256()
-    profiles_tree = rm.tree_sha256(str(package / "assets" / "profiles"))
+    python_fields = {} if retired else {
+        "runtime_sha": sha256_file(runtime), "py_version": py_version, "package_tree": rm.package_tree_sha256(),
+    }
+    profiles_tree = rm.tree_sha256(str(assets / "profiles"))
     daemon_launcher_sha = sha256_file(launcher)
     com0com_record = (
         _com0com_manifest_record(vdir, args.com0com_dir, args.com0com_helper)
@@ -432,11 +479,9 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         cli_sha=sha256_file(cli),
         daemon_launcher_sha=daemon_launcher_sha,
         fingerprint=fingerprint,
-        runtime_sha=sha256_file(runtime),
-        py_version=py_version,
-        package_tree=package_tree,
-        skill_sha=sha256_file(package / "assets" / "skill" / "SKILL.md"),
-        skill_windows_sha=sha256_file(package / "assets" / "skill" / "SKILL_WINDOWS.md"),
+        **python_fields,
+        skill_sha=sha256_file(assets / "skill" / "SKILL.md"),
+        skill_windows_sha=sha256_file(assets / "skill" / "SKILL_WINDOWS.md"),
         profiles_tree=profiles_tree,
         supervisor_sha=sha256_file(package / "systemd_units.py"),
         task_xml_template_sha=_task_xml_template_sha(source / "crates" / "sw-pal" / "src" / "service_ctl.rs"),
@@ -484,6 +529,35 @@ def parse_sha256sums(text: str) -> tuple[dict[str, str], list[str]]:
     return listed, errors
 
 
+def _validate_retired_layout(vdir: pathlib.Path, manifest: dict, source: pathlib.Path, errors: list[str]) -> None:
+    """退役包：帶標記、非 dev 建置、沒有 py/，assets/ 與來源 sw_core/assets 逐檔相同且摘要與 manifest 相符。"""
+    if manifest.get("stage") != "3" or manifest.get("retirement") != RETIREMENT_MARKER:
+        errors.append(f"退役標記不符：stage={manifest.get('stage')!r} retirement={manifest.get('retirement')!r}")
+    if "dev_build" in manifest:
+        errors.append("manifest 帶有 dev_build，不是正式退役包")
+    for path in vdir.rglob("*"):
+        if path.name.casefold() == "py":
+            errors.append(f"退役包不得含 Python runtime：{path.relative_to(vdir).as_posix()}/（py）")
+    declared = manifest["components"].get("assets", {})
+    origin, shipped = source / "sw_core" / "assets", vdir / "assets"
+    for rel, key in zip(RETIRED_SKILLS, ("skill_sha256", "skill_windows_sha256"), strict=True):
+        path = shipped / rel
+        if not path.is_file():
+            errors.append(f"退役包缺少 assets/{rel}")
+        elif sha256_file(path) != declared.get(key) or path.read_bytes() != (origin / rel).read_bytes():
+            errors.append(f"assets/{rel} 與 manifest 或來源不符")
+
+    def profiles(root: pathlib.Path) -> dict[str, str]:
+        return {
+            path.relative_to(root).as_posix(): sha256_file(path)
+            for path in root.rglob("*")
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+        }
+
+    if profiles(shipped / RETIRED_PROFILES) != profiles(origin / RETIRED_PROFILES):
+        errors.append(f"assets/{RETIRED_PROFILES} 與來源不符")
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     import jsonschema
 
@@ -520,13 +594,15 @@ def cmd_validate(args: argparse.Namespace) -> int:
     if manifest.get("target") != TARGET:
         errors.append(f"manifest target={manifest.get('target')!r}")
     daemon = manifest["components"]["daemon"]
-    if manifest.get("stage") == "rust-2":
+    retired = manifest.get("stage") == "3" or "retirement" in manifest
+    if manifest.get("stage") == "rust-2" or retired:
+        stage_name = "Stage 3" if retired else "Stage 2"
         expected_fingerprint = rust_daemon_fingerprint(vdir / "bin" / "serialwrapd.exe")
         if daemon.get("implementation") != "rust":
-            errors.append("Stage 2 daemon implementation 不為 rust")
+            errors.append(f"{stage_name} daemon implementation 不為 rust")
         if daemon.get("code_fingerprint") != expected_fingerprint:
             errors.append(
-                "Stage 2 daemon code_fingerprint 不等於 launcher SHA-256 前 12 位："
+                f"{stage_name} daemon code_fingerprint 不等於 launcher SHA-256 前 12 位："
                 f"{daemon.get('code_fingerprint')!r} != {expected_fingerprint}"
             )
 
@@ -605,7 +681,9 @@ def cmd_validate(args: argparse.Namespace) -> int:
             errors.append(f"current-release.json 內容不符：{pointer}")
     else:
         errors.append("缺少 bin/current-release.json")
-    if (vdir / "py" / "python312._pth").is_file():
+    if retired:
+        _validate_retired_layout(vdir, manifest, source, errors)
+    elif (vdir / "py" / "python312._pth").is_file():
         pth = (vdir / "py" / "python312._pth").read_text(encoding="utf-8")
         if re.search(r"[A-Za-z]:[\\/]|^/", pth, re.M):
             errors.append("python312._pth 含絕對路徑，bundle 不可搬移")
@@ -616,7 +694,8 @@ def cmd_validate(args: argparse.Namespace) -> int:
         for message in errors:
             print(f"validate: {message}", file=sys.stderr)
         return 1
-    print(f"validate ok: schema、{len(listed)} 項內層 SHA256SUMS、無測試鉤子、._pth 無絕對路徑")
+    layout = "退役形狀（無 py、assets 相符）" if retired else "._pth 無絕對路徑"
+    print(f"validate ok: schema、{len(listed)} 項內層 SHA256SUMS、無測試鉤子、{layout}")
     return 0
 
 
@@ -895,6 +974,10 @@ def main() -> int:
     p = sub.add_parser("isolation")
     p.add_argument("--py-dir", required=True)
     p.set_defaults(func=cmd_isolation)
+    p = sub.add_parser("retired-assets")
+    p.add_argument("--version-dir", required=True)
+    p.add_argument("--source-root", required=True)
+    p.set_defaults(func=cmd_retired_assets)
     p = sub.add_parser("manifest")
     p.add_argument("--version-dir", required=True)
     p.add_argument("--source-root", required=True)
@@ -902,7 +985,7 @@ def main() -> int:
     p.add_argument("--git-revision", required=True)
     p.add_argument("--contract-revision", required=True)
     p.add_argument("--expected-fingerprint", required=True)
-    p.add_argument("--stage", choices=("1", "2"), default="1")
+    p.add_argument("--stage", choices=("1", "2", "3"), default="1")
     p.add_argument("--com0com-dir", type=pathlib.Path)
     p.add_argument("--com0com-helper", type=pathlib.Path)
     p.set_defaults(func=cmd_manifest)

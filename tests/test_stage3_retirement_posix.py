@@ -57,7 +57,7 @@ STAGE3_MANIFEST_KEYS = {
     "schema_version", "bundle_version", "stage", "created_at", "target", "git_revision",
     "contract_revision", "retirement", "components", "pairing",
 }
-STAGE3_DAEMON_KEYS = {"implementation", "version", "git_revision", "launcher", "code_fingerprint"}
+STAGE3_DAEMON_KEYS = {"implementation", "version", "git_revision", "launcher", "code_fingerprint", "state_schema"}
 
 
 def _require_cargo() -> None:

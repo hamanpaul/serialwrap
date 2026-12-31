@@ -6,7 +6,7 @@
 .DESCRIPTION
   1. 解開 zip（必須只有頂層 serialwrap-<V>-windows-x86_64\）；
   2. bin\serialwrap.exe --version／--help；內層 SHA256SUMS 逐項核對；manifest 版本；py\python312._pth 無絕對路徑；
-  3. bundle runtime 以 -I -B 載入 yaml／serial／sw_core，且都在 bundle 內；
+  3. bundle runtime 以 -I -B 載入 yaml／serial／sw_core，且都在 bundle 內；退役包（manifest 帶 retirement）改為確認沒有 py\；
   4. 隔離環境（config／state／run／WAL／log／install root／USERPROFILE／LOCALAPPDATA 皆指向 throwaway，
      SERIALWRAP_TEST_DEVICE_ALLOWLIST=COM999 使 daemon 不會接管任何真實 COM）：
      setup --on-demand（versions\<V>\bin\serialwrap.exe）→ 安裝根 bin\serialwrap.exe --version → share --help／status →
@@ -60,10 +60,18 @@ try {
     & $HostPython -I -B $Helper validate --bundle-root $root --source-root $SourceRoot --version $Version
     if ($LASTEXITCODE -ne 0) { Fail 'validate 失敗' }
 
-    Step 'bundle runtime 隔離'
-    $py = Join-Path $vdir 'py\python.exe'
-    & $py -I -B $Helper isolation --py-dir (Join-Path $vdir 'py')
-    if ($LASTEXITCODE -ne 0) { Fail 'runtime 隔離檢查失敗' }
+    # 是否為退役包以 manifest 為準；標記與形狀是否一致已由上一步 validate 核對。
+    $manifestText = Get-Content -LiteralPath (Join-Path $vdir 'release-manifest.json') -Raw -Encoding UTF8
+    $retired = @(($manifestText | ConvertFrom-Json).PSObject.Properties.Name) -contains 'retirement'
+    if ($retired) {
+        Step '退役包不含 Python runtime'
+        if (Test-Path -LiteralPath (Join-Path $vdir 'py')) { Fail '退役包不得含 py\' }
+    } else {
+        Step 'bundle runtime 隔離'
+        $py = Join-Path $vdir 'py\python.exe'
+        & $py -I -B $Helper isolation --py-dir (Join-Path $vdir 'py')
+        if ($LASTEXITCODE -ne 0) { Fail 'runtime 隔離檢查失敗' }
+    }
 
     # ---- 隔離環境 ----
     $t = Join-Path $WorkDir 'env'

@@ -29,9 +29,10 @@ def _sha(label: str) -> str:
 
 
 def windows_manifest(
-    version_dir: Path, *, version: str, revision: str, source: Path = ROOT, com0com: bool = False
+    version_dir: Path, *, version: str, revision: str, source: Path = ROOT, com0com: bool = False,
+    stage: str = "2",
 ) -> dict[str, Any]:
-    """`mkbundle_windows.py` 對 `version_dir` 的 Stage 2 輸出；`source` 只決定讀哪一份 `tools/share/provider.json`。"""
+    """`mkbundle_windows.py` 對 `version_dir` 的輸出（預設 Stage 2）；`source` 只決定讀哪一份 `tools/share/provider.json`。"""
     import mkbundle_windows as builder
 
     binaries = version_dir / "bin"
@@ -40,7 +41,7 @@ def windows_manifest(
         if com0com else None
     )
     return builder.build_stage_manifest(
-        version=version, stage="2", created_at=CREATED_AT, target=builder.TARGET, git_revision=revision,
+        version=version, stage=stage, created_at=CREATED_AT, target=builder.TARGET, git_revision=revision,
         contract_revision=CONTRACT_REVISION, cli_sha=builder.sha256_file(binaries / "serialwrap.exe"),
         daemon_launcher_sha=builder.sha256_file(binaries / "serialwrapd.exe"),
         fingerprint=builder.rust_daemon_fingerprint(binaries / "serialwrapd.exe"),
@@ -50,8 +51,8 @@ def windows_manifest(
     )
 
 
-def linux_manifest(version_dir: Path, *, version: str, revision: str) -> dict[str, Any]:
-    """執行 `mkbundle.sh` 內產生 manifest 的那段 Python（Stage 2 正式候選）並讀回結果。"""
+def linux_manifest(version_dir: Path, *, version: str, revision: str, stage: str = "2") -> dict[str, Any]:
+    """執行 `mkbundle.sh` 內產生 manifest 的那段 Python（正式候選，預設 Stage 2）並讀回結果。"""
     import mkbundle_windows as builder
 
     shell = (ROOT / "scripts" / "rust" / "mkbundle.sh").read_text(encoding="utf-8")
@@ -63,7 +64,7 @@ def linux_manifest(version_dir: Path, *, version: str, revision: str) -> dict[st
         "-", str(out), version, "x86_64-unknown-linux-gnu", revision, CONTRACT_REVISION,
         "serialwrap", builder.sha256_file(binaries / "serialwrap"), _sha("package"), PYTHON_VERSION, daemon_sha,
         _sha("runtime"), _sha("skill"), _sha("skill-windows"), _sha("profiles"), _sha("supervisor"),
-        _sha("task-xml"), "", "", "", "", daemon_sha[:12], "2", "0",
+        _sha("task-xml"), "", "", "", "", daemon_sha[:12], stage, "0",
     ]
     env = {
         "BUNDLE_CREATED_EPOCH": CREATED_EPOCH, "SHARE_HELPER": "bin/serialwrap-share-client",

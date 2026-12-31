@@ -2,7 +2,9 @@
 # serialwrap 安裝程式（OD-50）：安裝 Rust bundle 並執行 `<bundle>/bin/serialwrap setup`。
 # 預設從 GitHub release 下載 bundle tarball 與 SHA256SUMS 並驗證；`--bundle` 供離線／開發安裝。
 # 0.5.3 起 release 同時提供 .tar.xz 與 .tar.gz（內容逐檔相同）：主機有 xz 且 SHA256SUMS 列了 xz 才取 xz，否則取 gzip。
-# 安裝前檢查系統需求（x86_64、glibc ≥ 2.39、/usr/bin/python3.12），不符時 rc=2 且不改動任何東西。
+# 執行 setup 前檢查系統需求（x86_64、glibc ≥ 2.39、/usr/bin/python3.12），不符時 rc=2 且不改動任何東西。
+# 退役包（不含 Python daemon，1.0.0 起）安裝成功後移除舊 pipx 安裝；0.5.x 只提示（見 remove_legacy_pipx）。
+# python3.12 只有內附 Python runtime 的包需要：0.5.x 以前一律需要，在下載前檢查；之後的版本看實際取得的包（見 bundle_is_retired）。
 set -euo pipefail
 
 DEFAULT_RELEASE_BASE_URL="https://github.com/hamanpaul/serialwrap/releases"
@@ -34,13 +36,17 @@ usage() {
   （curl；沒有 curl 時用 wget），以 SHA256SUMS 中該檔的列驗證；不符立即失敗、不改抓另一種格式、不執行 setup。
   基底 URL 可由環境變數 SERIALWRAP_RELEASE_BASE_URL 覆寫。
 
-系統需求（Requirements，安裝前檢查，不符時 exit 2 且不改動任何東西）：
+系統需求（Requirements，執行 setup 前檢查，不符時 exit 2 且不改動任何東西）：
   - 架構 x86_64
   - glibc >= 2.39（Ubuntu 24.04 以上）
-  - /usr/bin/python3.12（bundle 內附的 Python daemon runtime 綁定此直譯器）
+  - /usr/bin/python3.12（bundle 內附的 Python runtime 綁定此直譯器；0.5.x 以前一律需要，
+    之後的版本若 bundle 已標記不含 Python daemon 就不需要）
 
-舊版 pipx 安裝（0.3.x）：直接執行本程式即可升級，入口改由 bundle 接管；
-完成後若偵測到舊 pipx 安裝，會提示可執行 `pipx uninstall serialwrap`（不會自動移除）。
+舊版 pipx 安裝（0.3.x）：直接執行本程式即可升級，入口改由 bundle 接管。
+  - 安裝不含 Python daemon 的版本（1.0.0 起）：setup 成功後自動移除 pipx 的 serialwrap（只有這一個套件）。
+    入口尚未指向新版本、仍有行程使用舊安裝，或無法確認目錄內容時會保留並說明原因。
+    設定、狀態、WAL、其他 pipx 套件與前一個 bundle 版本都不受影響。
+  - 安裝 0.5.x 以前的版本：只提示可執行 `pipx uninstall serialwrap`，不會自動移除。
 EOF
 }
 
@@ -97,8 +103,27 @@ version_ge() {
   ((10#$a_major > 10#$b_major || (10#$a_major == 10#$b_major && 10#$a_minor >= 10#$b_minor)))
 }
 
+# 0.5.x 以前的 release 一律內附 Python runtime，不必下載就知道需要 python3.12。
+version_needs_python312() { ! version_ge "$1" 0.6; }
+
+PYTHON312_FAILURE=""
+python312_missing() {
+  local python312="${SERIALWRAP_INSTALL_PYTHON312:-$PYTHON312_DEFAULT}"
+  [[ ! -x "$python312" ]] || return 1
+  PYTHON312_FAILURE="缺少 Python 3.12（python3.12 not found）：${python312} 不存在或不可執行；bundle 內附的 Python runtime 需要它（Ubuntu：sudo apt install python3.12）"
+}
+
+fail_requirements() {
+  err "系統需求不符，未安裝、未改動任何東西（requirement not met）："
+  local item
+  for item in "$@"; do
+    err "  - $item"
+  done
+  exit 2
+}
+
 check_requirements() {
-  local failures=() arch glibc python312
+  local failures=() arch glibc
   arch="${SERIALWRAP_INSTALL_ARCH:-$(uname -m)}"
   if [[ "$arch" != x86_64 ]]; then
     failures+=("架構不符（arch）：偵測到 ${arch:-unknown}，需要 x86_64")
@@ -109,18 +134,34 @@ check_requirements() {
   elif ! version_ge "$glibc" "$MIN_GLIBC"; then
     failures+=("glibc 版本過舊（glibc too old）：偵測到 ${glibc}，需要 >= ${MIN_GLIBC}（Ubuntu 24.04 以上）")
   fi
-  python312="${SERIALWRAP_INSTALL_PYTHON312:-$PYTHON312_DEFAULT}"
-  if [[ ! -x "$python312" ]]; then
-    failures+=("缺少 Python 3.12（python3.12 not found）：${python312} 不存在或不可執行；bundle 內附的 daemon runtime 需要它（Ubuntu：sudo apt install python3.12）")
+  if [[ -n "$VERSION" ]] && version_needs_python312 "$VERSION" && python312_missing; then
+    failures+=("$PYTHON312_FAILURE")
   fi
   if ((${#failures[@]})); then
-    err "系統需求不符，未安裝、未改動任何東西（requirement not met）："
-    local item
-    for item in "${failures[@]}"; do
-      err "  - $item"
-    done
-    exit 2
+    fail_requirements "${failures[@]}"
   fi
+}
+
+require_python312() {
+  if python312_missing; then
+    fail_requirements "$PYTHON312_FAILURE"
+  fi
+}
+
+# bundle_is_retired ROOT：只有唯一的 release-manifest.json 明確標記 Stage 3＋Python daemon 已移除、且版本目錄沒有 py/ 才成立；
+# 讀不到、未標記或形狀不明一律視為仍需要 python3.12。此時尚無可用的 JSON 工具，去掉空白後比對正式建包寫出的鍵值。
+BUNDLE_MANIFEST=""
+bundle_is_retired() {
+  local candidate manifests=() text
+  for candidate in "$1/release-manifest.json" "$1"/versions/*/release-manifest.json; do
+    [[ -f "$candidate" ]] && manifests+=("$candidate")
+  done
+  ((${#manifests[@]} == 1)) || return 1
+  BUNDLE_MANIFEST="${manifests[0]}"
+  local version_dir="${manifests[0]%/*}"
+  [[ ! -e "$version_dir/py" && ! -L "$version_dir/py" ]] || return 1
+  text="$(tr -d '[:space:]' < "${manifests[0]}")" || return 1
+  [[ "$text" == *'"retirement":{"python_daemon":"removed"}'* && "$text" == *'"stage":"3"'* ]]
 }
 
 check_requirements
@@ -238,6 +279,9 @@ download_bundle() {
     VERSION="$(resolve_latest "$base")" \
       || die 1 "無法解析最新 release 版本（cannot resolve latest release）：${base}/latest；可改用 --version X.Y.Z"
     log "最新 release（latest）：${VERSION}"
+    if version_needs_python312 "$VERSION"; then
+      require_python312
+    fi
   fi
   local stem="serialwrap-${VERSION}-linux-x86_64"
   local url="${base}/download/v${VERSION}"
@@ -270,6 +314,14 @@ else
   download_bundle
 fi
 
+# 尚未執行 setup；下載內容只在暫存目錄，離開時清除。
+BUNDLE_RETIRED=0
+if bundle_is_retired "$BUNDLE_ROOT"; then
+  BUNDLE_RETIRED=1
+else
+  require_python312
+fi
+
 # ---------- setup ----------
 detect_legacy_pipx() {
   if [[ -d "${PIPX_HOME:-$HOME/.local/pipx}/venvs/serialwrap" || -d "$HOME/.local/share/pipx/venvs/serialwrap" ]]; then
@@ -279,10 +331,143 @@ detect_legacy_pipx() {
   pipx list --short 2>/dev/null | awk '$1 == "serialwrap" { found = 1 } END { exit !found }'
 }
 
+# ---------- 移除舊 pipx 安裝（只在退役包安裝成功後） ----------
+# 只處理 pipx 的 serialwrap 這一個 venv；任何一項條件不成立就保留並說明原因，不影響安裝結果。
+ENTRY_DIR="$HOME/.local/bin"
+ENTRY_NAMES=(serialwrap serialwrapd)
+ENTRY_TARGETS=()
+NEW_VERSION=""
+
+keep_legacy() { log "保留舊版 pipx 安裝（legacy pipx install kept）：$1：$2"; }
+
+# legacy_venvs：列出存在的舊 venv；PIPX_HOME 與兩個預設位置，經 symlink 指到同一處的只列一次。
+legacy_venvs() {
+  local home real seen=""
+  for home in "${PIPX_HOME:-}" "$HOME/.local/pipx" "$HOME/.local/share/pipx"; do
+    [[ -n "$home" ]] || continue
+    [[ -e "$home/venvs/serialwrap" || -L "$home/venvs/serialwrap" ]] || continue
+    real="$(readlink -f -- "$home/venvs")" || continue
+    [[ "$seen" != *"|$real|"* ]] || continue
+    seen+="|$real|"
+    printf '%s\n' "$home/venvs/serialwrap"
+  done
+}
+
+entry_version_ok() {
+  local line
+  line="$("$ENTRY_DIR/serialwrap" --version </dev/null 2>/dev/null)" || return 1
+  [[ "$line" == "serialwrap $NEW_VERSION" || "$line" == "serialwrap $NEW_VERSION "* ]]
+}
+
+# entries_on_new_bundle：兩個入口都是 symlink、解析到同一個 versions/<版本>/，且該目錄就是本次安裝的包（manifest 逐位元組相同）。
+entries_on_new_bundle() {
+  local name target dir="" version_dir=""
+  ENTRY_TARGETS=()
+  for name in "${ENTRY_NAMES[@]}"; do
+    [[ -L "$ENTRY_DIR/$name" ]] || return 1
+    target="$(readlink -f -- "$ENTRY_DIR/$name")" || return 1
+    dir="${target%"/bin/$name"}"
+    [[ -x "$target" && "$dir" == */versions/* && "$target" == "$dir/bin/$name" ]] || return 1
+    [[ -z "$version_dir" || "$dir" == "$version_dir" ]] || return 1
+    version_dir="$dir"
+    ENTRY_TARGETS+=("$(readlink -- "$ENTRY_DIR/$name")")
+  done
+  cmp -s -- "$BUNDLE_MANIFEST" "$version_dir/release-manifest.json" || return 1
+  NEW_VERSION="${version_dir##*/}"
+  entry_version_ok
+}
+
+# venv_users 路徑...：列出命令列、執行檔、工作目錄或記憶體映射用到這些目錄的 PID。
+# venv 的 python 是指向系統直譯器的 symlink，只看 exe 會漏掉，必須連命令列一起看；樣式由 stdin 傳入，grep 不會比對到自己。
+venv_users() {
+  local patterns
+  patterns="$(printf '%s/\n' "$@")"
+  {
+    grep -laF -f - /proc/[0-9]*/cmdline /proc/[0-9]*/maps <<<"$patterns" 2>/dev/null || true
+    find /proc/[0-9]*/exe /proc/[0-9]*/cwd -maxdepth 0 -printf '%p %l/\n' 2>/dev/null | grep -F -f <(printf '%s\n' "$patterns") || true
+  } | awk -F/ '$3 ~ /^[0-9]+$/ { print $3 }' | sort -un
+}
+
+# restore_entries：移除舊安裝後，把被刪掉或改掉的入口還原成移除前的 symlink，並確認仍可執行。
+restore_entries() {
+  local i name
+  for i in "${!ENTRY_NAMES[@]}"; do
+    name="${ENTRY_NAMES[i]}"
+    [[ "$(readlink -- "$ENTRY_DIR/$name" 2>/dev/null)" != "${ENTRY_TARGETS[i]}" ]] || continue
+    ln -sfn -- "${ENTRY_TARGETS[i]}" "$ENTRY_DIR/$name" || return 1
+    log "已還原入口（entry restored）：$ENTRY_DIR/$name"
+  done
+  [[ -x "$ENTRY_DIR/serialwrapd" ]] && entry_version_ok
+}
+
+remove_legacy_venv() {
+  local venv="$1" parent real users
+  parent="$(readlink -f -- "${venv%/*}")" || parent=""
+  real="$parent/serialwrap"
+  if [[ -L "$venv" || ! -d "$venv" || "$parent" != */venvs ]]; then
+    keep_legacy "$venv" "不是名為 venvs/serialwrap 的實體目錄（symlink 不處理）"
+    return 0
+  fi
+  if [[ ! -r /proc/self/cmdline ]]; then
+    keep_legacy "$venv" "無法讀取 /proc，不能確認是否仍在使用中"
+    return 0
+  fi
+  users="$(venv_users "$venv" "$real" | paste -sd, -)"
+  if [[ -n "$users" ]]; then
+    keep_legacy "$venv" "仍有行程使用中（PID ${users}）；結束後可執行 \`pipx uninstall serialwrap\`"
+    return 0
+  fi
+  if command -v pipx >/dev/null 2>&1; then
+    # pipx 一次只認一個 PIPX_HOME，明確指定才會移除這個位置的安裝。
+    if ! PIPX_HOME="${venv%/venvs/serialwrap}" pipx uninstall serialwrap </dev/null >&2; then
+      keep_legacy "$venv" "\`pipx uninstall serialwrap\` 失敗，請自行檢查"
+      return 0
+    fi
+  else
+    if ! compgen -G "$real/lib/python*/site-packages/sw_core" >/dev/null; then
+      keep_legacy "$venv" "沒有 pipx 指令，且目錄內找不到 sw_core 套件，無法確認是 serialwrap"
+      return 0
+    fi
+    rm -rf --one-file-system -- "$real" || true
+  fi
+  if [[ -e "$real" ]]; then
+    keep_legacy "$venv" "移除後目錄仍存在，請自行檢查"
+  else
+    log "已移除舊版 pipx 安裝（legacy pipx install removed）：$venv"
+  fi
+}
+
+# remove_legacy_pipx：只有「移除後入口無法還原」才回非零。
+remove_legacy_pipx() {
+  local venvs=() venv
+  mapfile -t venvs < <(legacy_venvs)
+  if ((${#venvs[@]} == 0)); then
+    if detect_legacy_pipx; then
+      keep_legacy "pipx" "找不到 venv 目錄，請自行執行 \`pipx uninstall serialwrap\`"
+    fi
+    return 0
+  fi
+  if ! entries_on_new_bundle; then
+    for venv in "${venvs[@]}"; do
+      keep_legacy "$venv" "$ENTRY_DIR 的入口尚未指向本次安裝的版本"
+    done
+    return 0
+  fi
+  for venv in "${venvs[@]}"; do
+    remove_legacy_venv "$venv"
+    if ! restore_entries; then
+      err "移除舊版 pipx 安裝後，入口無法使用（entry broken）：$ENTRY_DIR；請重新執行本程式"
+      return 1
+    fi
+  done
+}
+
 log "執行（run）：${BUNDLE_ROOT}/bin/serialwrap setup ${SETUP_ARGS[*]-}"
 rc=0
 "$BUNDLE_ROOT/bin/serialwrap" setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} || rc=$?
-if ((rc == 0)) && detect_legacy_pipx; then
+if ((rc == 0 && BUNDLE_RETIRED)); then
+  remove_legacy_pipx || rc=1
+elif ((rc == 0)) && detect_legacy_pipx; then
   log "偵測到舊版 pipx 安裝（legacy pipx install）；入口已由 bundle 接管。"
   log "確認新版運作正常後，可執行 \`pipx uninstall serialwrap\` 移除舊版（本程式不會自動移除）。"
 fi
