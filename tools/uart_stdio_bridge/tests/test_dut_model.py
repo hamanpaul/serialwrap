@@ -828,3 +828,28 @@ def test_ready_probe_prints_nonce_on_its_own_line_before_prompt(default):
     )
     other = _data(m.feed(b"echo hi\n", 20)).decode()
     assert other == default.replace("{cmd}", "echo hi")
+
+
+@pytest.mark.parametrize("line", ["echo __READY__", "echo __READY__ab;ls", "echo  __READY__ab", "x echo __READY__ab", "echo __READY__a-b"])
+def test_lines_resembling_ready_probe_keep_default_response(line):
+    assert _data(_booted_model().feed(line.encode() + b"\n", 10)) == _response(line)
+
+
+def test_ready_probe_does_not_change_override_or_login_response():
+    override = {"overrides": {"echo __READY__ab": {"response": "S\r\n# "}}}
+    assert _data(_booted_model(commands=override).feed(b"echo __READY__ab\n", 10)) == b"S\r\n# "
+
+    login = {"boot_banner": "login: ", "login_steps": [{"expect": "root", "respond": "# "}]}
+    assert b"\r\n__READY__ab" not in _data(_booted_model(**login).feed(b"echo __READY__ab\n", 10))
+
+
+def test_half_prompt_trigger_splits_after_ready_nonce():
+    plan = {
+        "schema_version": "dut-plan.v1",
+        "triggers": [{"id": "h", "line_contains": "__READY__", "once": True,
+                      "action": {"kind": "half_prompt", "split_at": 4, "gap_ms": 50, "inject_b64": ""}}],
+    }
+    m = _booted_model(plan)
+    first = _data(m.feed(b"echo __READY__ab\n", 10))
+    assert first.endswith(b"\r\n__READY__ab\r\n" + PROMPT[:4])
+    assert _data(m.poll(60)) == PROMPT[4:]
