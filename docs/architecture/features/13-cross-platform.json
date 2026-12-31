@@ -8,7 +8,7 @@
     "quality_profile": "showcase",
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
-      "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347",
+      "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd",
       "provider": "github"
     }
   },
@@ -27,7 +27,7 @@
         {
           "path": "crates/sw-daemon/src/main.rs",
           "line": 11,
-          "end_line": 16
+          "end_line": 19
         },
         {
           "path": "scripts/rust/check_cfg_boundary.py",
@@ -49,13 +49,13 @@
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 111,
-          "end_line": 143
+          "line": 122,
+          "end_line": 154
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 182,
-          "end_line": 196
+          "line": 193,
+          "end_line": 207
         }
       ]
     },
@@ -72,8 +72,8 @@
         },
         {
           "path": "crates/sw-pal/src/traits.rs",
-          "line": 983,
-          "end_line": 986
+          "line": 1055,
+          "end_line": 1060
         },
         {
           "path": "crates/sw-pal/src/proc_scan/mod.rs",
@@ -95,13 +95,13 @@
         },
         {
           "path": "crates/sw-pal/src/traits.rs",
-          "line": 1062,
-          "end_line": 1065
+          "line": 1171,
+          "end_line": 1174
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 225,
-          "end_line": 225
+          "line": 236,
+          "end_line": 236
         }
       ]
     },
@@ -141,13 +141,13 @@
         },
         {
           "path": "crates/sw-pal/src/traits.rs",
-          "line": 624,
-          "end_line": 627
+          "line": 680,
+          "end_line": 686
         },
         {
           "path": "crates/sw-pal/src/lib.rs",
-          "line": 148,
-          "end_line": 176
+          "line": 159,
+          "end_line": 188
         }
       ]
     },
@@ -164,8 +164,8 @@
         },
         {
           "path": "crates/sw-pal/src/traits.rs",
-          "line": 845,
-          "end_line": 848
+          "line": 904,
+          "end_line": 907
         },
         {
           "path": "crates/sw-pal/src/serial/posix.rs",
@@ -216,7 +216,7 @@
       "from": "biz",
       "to": "platform",
       "y": 198,
-      "label": "sw_pal::native_client()"
+      "label": "取得平台能力包"
     },
     {
       "id": "build-files",
@@ -293,7 +293,7 @@
       "from": "biz",
       "to": "devices",
       "y": 812,
-      "label": "建立裝置來源並定期 scan"
+      "label": "建立裝置來源並 scan"
     },
     {
       "id": "use-serial",

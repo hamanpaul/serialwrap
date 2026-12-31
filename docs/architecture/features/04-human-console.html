@@ -5085,7 +5085,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
   </style>
 </head>
 <body>
-<!-- SW-OVERLAY:START viewer-overlay/2 page=04-human-console original-sha256=21a7abd1d8a6952935963632953c828ddf98c29e59648cdcd9f3a4b8a78b7892 -->
+<!-- SW-OVERLAY:START viewer-overlay/2 page=04-human-console original-sha256=a8826b74054ee7226aca5384ccfa14226981d01a1840b36b88fa09caf6cfb9a1 -->
 <style id="sw-overlay-style">
 #sw-overlay-nav{box-sizing:border-box;display:flex;align-items:center;gap:6px;margin:8px 16px 0;font-family:inherit;font-size:10.5px;font-weight:500;line-height:1.2;color:var(--toolbar-text,var(--text,#e2e8f0));z-index:5}
 #sw-overlay-nav.is-docked{position:absolute;margin:0}
@@ -5385,17 +5385,17 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <div class="pulse-dot"></div>
         <h1>serialwrap｜人類 console 共用</h1>
       </div>
-      <p class="subtitle">人類透過 PTY 或 TCP Telnet 共用 UART；raw owner、行模式、前景暫存回放與互動租約各有邊界，並揭露 #294 的人類行在途弱點。</p>
+      <p class="subtitle">人類透過 PTY 或 TCP Telnet 共用 UART；raw owner、行模式、人機仲裁閘門、前景暫存回放與互動租約各有邊界。</p>
     </div>
 
-    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/serialwrap","revision":"12eb9a0ebead674a74bca58ffb0cd462074f0347","shortRevision":"12eb9a0","label":"hamanpaul/serialwrap","href":"https://github.com/hamanpaul/serialwrap/tree/12eb9a0ebead674a74bca58ffb0cd462074f0347"},"referenceCount":21,"nodes":{"human":[{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":78,"endLine":92,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-cli/src/commands/rpc_cmds.rs#L78-L92"},{"path":"crates/sw-core/src/human_console/hub.rs","line":965,"endLine":982,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/human_console/hub.rs#L965-L982"}],"service":[{"path":"crates/sw-daemon/src/service.rs","line":1003,"endLine":1014,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-daemon/src/service.rs#L1003-L1014"},{"path":"crates/sw-core/src/session_manager.rs","line":7721,"endLine":7747,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/session_manager.rs#L7721-L7747"},{"path":"crates/sw-core/src/session_manager.rs","line":7783,"endLine":7799,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/session_manager.rs#L7783-L7799"}],"hub":[{"path":"crates/sw-core/src/human_console/hub.rs","line":619,"endLine":652,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/human_console/hub.rs#L619-L652"},{"path":"crates/sw-core/src/human_console/hub.rs","line":837,"endLine":855,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/human_console/hub.rs#L837-L855"},{"path":"crates/sw-core/src/human_console/hub.rs","line":875,"endLine":895,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/human_console/hub.rs#L875-L895"}],"session":[{"path":"crates/sw-core/src/session_core/console.rs","line":33,"endLine":55,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/session_core/console.rs#L33-L55"},{"path":"crates/sw-core/src/session_core/console.rs","line":388,"endLine":409,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/session_core/console.rs#L388-L409"},{"path":"crates/sw-core/src/session_core/lease_p6.rs","line":101,"endLine":120,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/session_core/lease_p6.rs#L101-L120"}],"runner":[{"path":"crates/sw-core/src/op_runner.rs","line":117,"endLine":132,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/op_runner.rs#L117-L132"},{"path":"crates/sw-core/src/op_runner.rs","line":383,"endLine":385,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/op_runner.rs#L383-L385"},{"path":"crates/sw-core/src/op_runner.rs","line":405,"endLine":412,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/op_runner.rs#L405-L412"}],"bridge":[{"path":"crates/sw-core/src/uart_bridge.rs","line":526,"endLine":535,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/uart_bridge.rs#L526-L535"},{"path":"crates/sw-core/src/tx_writer.rs","line":1372,"endLine":1386,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/tx_writer.rs#L1372-L1386"},{"path":"crates/sw-core/src/tx_writer.rs","line":600,"endLine":617,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/tx_writer.rs#L600-L617"}],"target":[{"path":"crates/sw-core/src/tx_writer.rs","line":1079,"endLine":1089,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/tx_writer.rs#L1079-L1089"},{"path":"crates/sw-core/src/uart_bridge.rs","line":482,"endLine":492,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-core/src/uart_bridge.rs#L482-L492"}],"agent":[{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":141,"endLine":159,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-cli/src/commands/rpc_cmds.rs#L141-L159"},{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":93,"endLine":120,"href":"https://github.com/hamanpaul/serialwrap/blob/12eb9a0ebead674a74bca58ffb0cd462074f0347/crates/sw-cli/src/commands/rpc_cmds.rs#L93-L120"}]}}</script>
+    <script id="archify-source-evidence-data" type="application/json">{"schemaVersion":1,"verified":true,"repository":{"url":"https://github.com/hamanpaul/serialwrap","revision":"48b5548ec163c527bb46b14c36059c448bb4c9bd","shortRevision":"48b5548","label":"hamanpaul/serialwrap","href":"https://github.com/hamanpaul/serialwrap/tree/48b5548ec163c527bb46b14c36059c448bb4c9bd"},"referenceCount":21,"nodes":{"human":[{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":83,"endLine":97,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-cli/src/commands/rpc_cmds.rs#L83-L97"},{"path":"crates/sw-core/src/human_console/hub.rs","line":1838,"endLine":1855,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/human_console/hub.rs#L1838-L1855"}],"service":[{"path":"crates/sw-daemon/src/service.rs","line":1019,"endLine":1030,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-daemon/src/service.rs#L1019-L1030"},{"path":"crates/sw-core/src/session_manager.rs","line":11486,"endLine":11506,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_manager.rs#L11486-L11506"},{"path":"crates/sw-core/src/session_manager.rs","line":11587,"endLine":11603,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_manager.rs#L11587-L11603"}],"hub":[{"path":"crates/sw-core/src/human_console/hub.rs","line":1426,"endLine":1457,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/human_console/hub.rs#L1426-L1457"},{"path":"crates/sw-core/src/human_console/hub.rs","line":1701,"endLine":1720,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/human_console/hub.rs#L1701-L1720"},{"path":"crates/sw-core/src/human_console/hub.rs","line":1740,"endLine":1765,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/human_console/hub.rs#L1740-L1765"}],"session":[{"path":"crates/sw-core/src/session_core/console.rs","line":190,"endLine":212,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_core/console.rs#L190-L212"},{"path":"crates/sw-core/src/session_core/console.rs","line":1311,"endLine":1333,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_core/console.rs#L1311-L1333"},{"path":"crates/sw-core/src/session_core/lease_p6.rs","line":110,"endLine":144,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/session_core/lease_p6.rs#L110-L144"}],"runner":[{"path":"crates/sw-core/src/op_runner.rs","line":196,"endLine":211,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/op_runner.rs#L196-L211"},{"path":"crates/sw-core/src/op_runner.rs","line":635,"endLine":637,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/op_runner.rs#L635-L637"},{"path":"crates/sw-core/src/op_runner.rs","line":659,"endLine":692,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/op_runner.rs#L659-L692"}],"bridge":[{"path":"crates/sw-core/src/uart_bridge.rs","line":8918,"endLine":8938,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/uart_bridge.rs#L8918-L8938"},{"path":"crates/sw-core/src/tx_writer.rs","line":2359,"endLine":2388,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/tx_writer.rs#L2359-L2388"},{"path":"crates/sw-core/src/tx_writer.rs","line":1009,"endLine":1026,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/tx_writer.rs#L1009-L1026"}],"target":[{"path":"crates/sw-core/src/tx_writer.rs","line":1912,"endLine":1934,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/tx_writer.rs#L1912-L1934"},{"path":"crates/sw-core/src/uart_bridge.rs","line":8468,"endLine":8474,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-core/src/uart_bridge.rs#L8468-L8474"}],"agent":[{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":146,"endLine":164,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-cli/src/commands/rpc_cmds.rs#L146-L164"},{"path":"crates/sw-cli/src/commands/rpc_cmds.rs","line":98,"endLine":125,"href":"https://github.com/hamanpaul/serialwrap/blob/48b5548ec163c527bb46b14c36059c448bb4c9bd/crates/sw-cli/src/commands/rpc_cmds.rs#L98-L125"}]}}</script>
     <script id="archify-i18n-data" type="application/json">{"locale":"zh-TW","messages":{"viewer.kind.frontend":"前端","viewer.kind.backend":"後端","viewer.kind.database":"資料庫","viewer.kind.cloud":"雲端服務","viewer.kind.security":"安全","viewer.kind.messagebus":"訊息匯流排","viewer.kind.external":"外部系統","viewer.kind.neutral":"中性","viewer.kind.node":"節點","viewer.kind.start":"開始","viewer.kind.active":"進行中","viewer.kind.waiting":"等待","viewer.kind.decision":"決策","viewer.kind.success":"成功","viewer.kind.failure":"失敗","viewer.toolbar.actions":"圖表操作","viewer.theme.toggle.title":"切換主題（T）","viewer.theme.toggle":"切換顏色主題","viewer.theme.dark":"深色","viewer.theme.light":"淺色","viewer.preset.choose.title":"選擇視覺風格（S 輪流切換）","viewer.preset.choose":"選擇視覺風格","viewer.preset.style":"風格","viewer.preset.menu":"視覺風格","viewer.preset.identity":"視覺識別","viewer.preset.cycles":"輪流切換","viewer.preset.classic":"經典","viewer.preset.classic.short":"經典","viewer.preset.classic.hint":"穩定的技術預設風格","viewer.preset.flow":"訊號流","viewer.preset.flow.short":"流動","viewer.preset.flow.hint":"突出動態流向","viewer.preset.blueprint":"藍圖","viewer.preset.blueprint.hint":"工程評審","viewer.preset.editorial":"編輯風格","viewer.preset.editorial.hint":"適合發布與上線說明","viewer.preset.badge.signalFlow":"訊號流","viewer.preset.badge.blueprint":"藍圖 / 修訂 01","viewer.preset.badge.editorial":"編輯風格 / 現場筆記","viewer.preset.badge.editorialPlate":"ARCHIFY / 圖版 04","viewer.preset.current":"目前視覺風格：{style}。選擇視覺風格","viewer.motion.live":"動態","viewer.motion.still":"靜態","viewer.motion.pause":"暫停動畫","viewer.motion.resume":"恢復動畫","viewer.motion.reduced":"已依「減少動態效果」設定暫停動畫","viewer.motion.hidden":"頁面隱藏時已暫停動畫","viewer.motion.yielding":"暫停動畫；目前讓給{owner}","viewer.motion.yielding.title":"動態預覽已開啟 · 目前讓給{owner}","viewer.owner.route":"路徑探測","viewer.owner.lens":"語意透鏡","viewer.owner.relationship":"關係預覽","viewer.owner.intent":"意圖追蹤","viewer.owner.focus":"語意聚焦","viewer.owner.legend":"圖例預覽","viewer.owner.reader":"讀者互動","viewer.present.enter":"進入簡報模式","viewer.present.enter.title":"簡報模式（F）","viewer.present.exit":"離開簡報模式","viewer.present.exit.title":"離開簡報模式（F 或 Escape）","viewer.present.present":"簡報","viewer.present.exit.label":"離開","viewer.export.button":"匯出","viewer.export.button.title":"匯出圖表（E）","viewer.export.diagram":"匯出圖表","viewer.export.menu":"匯出","viewer.export.subtitle":"方便攜帶、乾淨的輸出","viewer.export.share":"分享","viewer.export.shareCard":"分享卡片","viewer.export.routeShareCard":"路徑分享卡片","viewer.export.reachShareCard":"可達範圍分享卡片","viewer.export.copyDiagram":"複製圖表","viewer.export.clipboardPng":"複製 PNG 到剪貼簿","viewer.export.raster":"點陣圖","viewer.export.image":"圖片","viewer.export.lossless":"無損圖片","viewer.export.compact":"壓縮圖片","viewer.export.modern":"新式圖片格式","viewer.export.vectorMotion":"向量與動畫","viewer.export.vectorMotion.heading":"向量與動畫","viewer.export.editable":"可編輯向量圖","viewer.export.svg.auto":"SVG · 自動","viewer.export.svg.auto.hint":"跟隨頁面主題","viewer.export.svg.light":"SVG · 淺色","viewer.export.svg.light.hint":"一律淺色","viewer.export.svg.dark":"SVG · 深色","viewer.export.svg.dark.hint":"一律深色","viewer.export.motion6s":"6 秒動畫","viewer.export.unsupported":"目前瀏覽器不支援","viewer.export.clipboardUnsupported":"目前瀏覽器不支援寫入圖片剪貼簿","viewer.export.clipboardUnsupported.short":"此瀏覽器不支援寫入圖片剪貼簿。","viewer.export.motionUnavailable":"目前瀏覽器無法錄製動畫","viewer.export.webmUnavailable":"目前瀏覽器不支援 WebM","viewer.export.failed":"匯出失敗：{message}","viewer.export.unknownVariant":"未知的分享卡片類型：{variant}","viewer.export.routeRequired":"請先追蹤路徑，再匯出路徑分享卡片","viewer.export.reachRequired":"請先追蹤圖中的可達範圍，再匯出可達範圍分享卡片","viewer.export.unknown":"未知錯誤","viewer.export.routeFailed":"路徑分享卡片匯出失敗：{message}","viewer.export.reachFailed":"可達範圍分享卡片匯出失敗：{message}","viewer.export.copyFailed":"複製失敗：{message}","viewer.export.copiedPng":"已將 PNG 複製到剪貼簿","viewer.export.downloadedRoute":"已下載路徑分享卡片","viewer.export.downloadedReach":"已下載可達範圍分享卡片","viewer.export.downloadedWebm":"已下載 WebM","viewer.export.recording":"正在錄製 6 秒動畫…","viewer.export.card.routeSummary.one":"路徑：{source} → {target} · {count} 步","viewer.export.card.routeSummary.other":"路徑：{source} → {target} · {count} 步","viewer.export.card.reachSummary":"從{origin}開始的{direction} · {nodes} · {links} · 最多 {hops}","viewer.export.card.node.one":"{count} 個節點","viewer.export.card.node.other":"{count} 個節點","viewer.export.card.link.one":"{count} 條連線","viewer.export.card.link.other":"{count} 條連線","viewer.export.card.hop.one":"{count} 跳","viewer.export.card.hop.other":"{count} 跳","viewer.export.card.routeBadge":"ARCHIFY · 路徑 · {hops}","viewer.export.card.reachBadge":"ARCHIFY · {direction}可達範圍","viewer.export.direction.upstream":"上游","viewer.export.direction.downstream":"下游","viewer.export.error.canvasUnavailable":"無法為{label}使用畫布","viewer.export.error.contextUnavailable":"無法為{label}建立 2D 繪圖環境","viewer.export.error.toBlobUnavailable":"{label}無法使用 canvas.toBlob","viewer.export.error.toBlobNull":"{label}的 canvas.toBlob 未回傳資料","viewer.export.error.variantsCombined":"無法同時組合多種分享卡片類型","viewer.export.error.viewerState":"分享卡片匯出後無法移除暫時的檢視器狀態","viewer.export.error.routeState":"路徑卡片匯出無法安全保留已解析路徑","viewer.export.error.reachState":"可達範圍卡片匯出時無法安全保留圖中的可達範圍","viewer.export.error.webmRequirements":"WebM 動畫匯出需要追蹤動畫及瀏覽器 MediaRecorder 支援","viewer.export.error.mediaRecorder":"MediaRecorder 錄製失敗","viewer.export.error.emptyWebm":"MediaRecorder 產生了空的 WebM","viewer.export.error.webmBackground":"無法為 WebM 匯出載入 SVG 背景","viewer.guide.title":"探索這個系統","viewer.focus.selectedNodes":"已選擇 {count} 個節點","viewer.guide.eyebrow":"圖表指南","viewer.guide.close":"關閉圖表指南","viewer.guide.inspecting":"正在檢查編譯後的語意","viewer.guide.actions":"圖表探索操作","viewer.guide.find":"尋找任意節點","viewer.guide.find.hint":"搜尋標籤、職責、類型和穩定 ID。","viewer.guide.route":"追蹤路徑","viewer.guide.route.aria":"追蹤有向路徑","viewer.guide.route.hint":"查看兩個語意節點如何依圖中方向相連。","viewer.guide.map":"檢視完整系統","viewer.guide.map.hint":"開啟語意雷達，顯示即時可視範圍與穩定的節點位置。","viewer.guide.lens":"比較語意類型","viewer.guide.lens.hint":"統計各角色、顯示其流量，並比較圖中的直接連線。","viewer.guide.present":"進入簡報模式","viewer.guide.present.hint":"讓即時圖占滿畫面，不影響匯出結果。","viewer.guide.shortcuts":"其他鍵盤快速鍵","viewer.guide.shortcut.export":"匯出","viewer.guide.shortcut.theme":"主題","viewer.guide.shortcut.style":"風格","viewer.guide.shortcut.reset":"重設","viewer.guide.shortcut.zoomIn":"放大","viewer.guide.shortcut.zoomOut":"縮小","viewer.guide.shortcut.close":"關閉","viewer.guide.credit":"覺得好用？在 GitHub 給 Archify 點個 Star","viewer.guide.star":"Star","viewer.guide.facts":"{nodes} · {relationships}","viewer.guide.fact.node.one":"{count} 個語意節點","viewer.guide.fact.node.other":"{count} 個語意節點","viewer.guide.fact.relationship.one":"{count} 條關係","viewer.guide.fact.relationship.other":"{count} 條關係","viewer.guide.open":"開啟圖表指南","viewer.finder.title":"尋找節點","viewer.finder.close":"關閉節點尋找器","viewer.finder.placeholder":"搜尋標籤或 ID","viewer.finder.search":"搜尋圖表節點","viewer.finder.results":"圖表節點","viewer.finder.empty":"沒有符合的節點","viewer.finder.result.focus":"聚焦{label}","viewer.finder.result.routeStart":"選擇{label}作為路徑起點","viewer.finder.result.routeTarget":"選擇{label}作為路徑終點，{links}","viewer.finder.status.empty":"沒有符合的節點","viewer.finder.status.count.one":"{count} 個符合的節點","viewer.finder.status.count.other":"{count} 個符合的節點","viewer.finder.noun.nodes":"個節點","viewer.finder.link.one":"{count} 條連線","viewer.finder.link.other":"{count} 條連線","viewer.finder.result.focus.one":"聚焦{label}，{count} 條相關連線","viewer.finder.result.focus.other":"聚焦{label}，{count} 條相關連線","viewer.finder.status.filtered":"{visible}/{available} {noun}","viewer.finder.status.all":"{available} {noun}","viewer.passport.eyebrow":"語意護照","viewer.passport.metadata":"節點後設資料","viewer.passport.evidence":"已驗證的原始碼證據","viewer.passport.verified":"已驗證來源","viewer.passport.verificationScope":"已依固定版本驗證本機 Git，未檢查遠端存取權限。","viewer.passport.reach":"圖中可達範圍","viewer.passport.reach.trace":"追蹤圖中可達範圍","viewer.passport.upstream":"上游","viewer.passport.downstream":"下游","viewer.passport.upstream.trace":"追蹤上游可達範圍","viewer.passport.downstream.trace":"追蹤下游可達範圍","viewer.passport.close":"關閉語意護照","viewer.passport.move":"移動語意護照。可拖曳、用方向鍵移動，或按 Home 回到自動位置。","viewer.passport.copy":"複製連結","viewer.passport.copy.focus":"複製聚焦節點的連結","viewer.passport.relations":"關係","viewer.passport.relations.show":"顯示相連的關係","viewer.passport.relations.hide":"隱藏相連的關係","viewer.passport.relations.list":"相連的關係","viewer.passport.copyRelation":"複製關係","viewer.passport.copyNode":"複製節點","viewer.passport.copyPinned":"複製固定關係的連結","viewer.passport.copySource":"複製來源節點的連結","viewer.passport.copy.focused.success":"已複製聚焦節點連結","viewer.passport.copy.pinned.success":"已複製固定關係連結","viewer.passport.copy.focused.failed":"無法複製聚焦節點連結","viewer.passport.copy.pinned.failed":"無法複製固定關係連結","viewer.passport.relationship.none":"沒有相連的關係","viewer.passport.relationship.count.one":"{count} 條關係","viewer.passport.relationship.count.other":"{count} 條關係","viewer.passport.relationship.show.one":"顯示 {count} 條相連的關係","viewer.passport.relationship.show.other":"顯示 {count} 條相連的關係","viewer.passport.relationship.summary":"{out} 條出向 · {in} 條入向{loops}","viewer.passport.relationship.loops":" · {count} 條自環","viewer.passport.relationship.explorer":"直接關係瀏覽","viewer.passport.relationship.help":"使用方向鍵瀏覽關係。按 Enter 或空格鍵固定詳細資訊；按 Escape 清除。","viewer.passport.relationship.loopsBack":"回到自身","viewer.passport.relationship.connectsTo":"連到","viewer.passport.relationship.connectsFrom":"來自","viewer.passport.relationship.pinned":"已固定關係 · {from} → {to} · {label}","viewer.passport.relationship.inspect":"檢查第 {index}/{total} 條關係：{from} 到 {to}，{label}。按 Enter 檢視詳細資訊。","viewer.passport.relationship.group.out":"出向","viewer.passport.relationship.group.in":"入向","viewer.passport.relationship.group.loop":"自環","viewer.passport.relationship.row":"{group}：{relationship}，{neighbor}","viewer.passport.relationship.direction.out":"出 →","viewer.passport.relationship.direction.in":"← 入","viewer.passport.relationship.direction.loop":"自環","viewer.passport.sourceCount.one":"{count} 個已驗證來源引用","viewer.passport.sourceCount.other":"{count} 個已驗證來源引用","viewer.passport.repository.open":"開啟已驗證的儲存庫版本 {revision}","viewer.passport.source.open":"開啟版本 {revision} 中已驗證的來源 {path}","viewer.passport.source.openLink":"開啟 ↗","viewer.passport.reach.upstream.one":"追蹤 {count} 個上游節點","viewer.passport.reach.upstream.other":"追蹤 {count} 個上游節點","viewer.passport.reach.downstream.one":"追蹤 {count} 個下游節點","viewer.passport.reach.downstream.other":"追蹤 {count} 個下游節點","viewer.passport.reach.noUpstream":"沒有上游節點","viewer.passport.reach.noDownstream":"沒有下游節點","viewer.passport.reach.status":"{direction} · {nodes} 個節點 · {links} 條連線 · 最多 {hops} 跳","viewer.route.eyebrow":"路徑","viewer.route.start":"點選路徑的起點","viewer.route.start.find":"尋找起點","viewer.route.start.find.aria":"尋找路徑起點","viewer.route.copy":"複製連結","viewer.route.copy.aria":"複製已追蹤路徑的連結","viewer.route.clear":"清除","viewer.route.clear.aria":"清除路徑探測","viewer.route.traced":"路徑","viewer.route.pickTwo":"在圖上點兩個節點","viewer.route.pickOne":"在圖上點一個節點","viewer.route.controls":"路徑旅程控制","viewer.route.previous":"上一個路徑位置","viewer.route.play":"播放路徑旅程","viewer.route.pause":"暫停路徑旅程","viewer.route.replay":"重播路徑旅程","viewer.route.next":"下一個路徑位置","viewer.route.journey":"旅程","viewer.route.pause.label":"暫停","viewer.route.replay.label":"重播","viewer.route.overview":"總覽","viewer.route.overview.aria":"顯示完整路徑總覽","viewer.route.instructions":"先點起點，再點終點，沿箭頭方向找路。","viewer.route.destination":"從{label}出發，走到哪裡？","viewer.route.destination.find":"尋找目標","viewer.route.destination.find.aria":"尋找可達的路徑目標","viewer.route.differentDestination":"選擇其他目標","viewer.route.distinct":"請選兩個不同的節點。","viewer.route.unreachable":"走不到{label}","viewer.route.unreachable.detail":"沿箭頭方向，從{source}走不到{target}。請選一個標示出來的節點。","viewer.route.start.instructions":"接著選終點，能走到的節點會亮起。","viewer.route.copy.success":"已複製路徑連結","viewer.route.copy.failed":"無法複製路徑連結","viewer.route.position":"路徑位置 {index}/{total}：{label}","viewer.route.step":"第 {index}/{total} 步 · {phase} · {label}","viewer.route.motionRequired":"自動旅程需要動態模式","viewer.route.trigger.clear":"清除已追蹤路徑","viewer.route.overview.status":"{nodes} · {hops} · 最短路徑","viewer.route.overview.node.one":"{count} 個節點","viewer.route.overview.node.other":"{count} 個節點","viewer.route.overview.hop.one":"{count} 步","viewer.route.overview.hop.other":"{count} 步","viewer.route.phase.playing":"播放中","viewer.route.phase.complete":"已完成","viewer.route.phase.inspecting":"檢查中","viewer.route.destination.count.one":"已標示出 {count} 個能走到的節點，點一下。","viewer.route.destination.count.other":"已標示出 {count} 個能走到的節點，點其中一個。","viewer.route.noOutgoing":"這個節點沒有向外的箭頭。清除後換一個起點。","viewer.route.result.title":"{source} 到 {target}","viewer.route.finder.source.title":"選擇路徑起點","viewer.route.finder.source.placeholder":"搜尋路徑來源","viewer.route.finder.source.empty":"沒有符合的路徑來源","viewer.route.finder.source.results":"可作為路徑起點的節點","viewer.route.finder.source.noun":"個路徑來源","viewer.route.finder.source.badge":"起點","viewer.route.finder.target.title":"從{label}出發的目標","viewer.route.finder.target.placeholder":"搜尋可達目標","viewer.route.finder.target.empty":"沒有符合的可達目標","viewer.route.finder.target.results":"可達路徑目標","viewer.route.finder.target.noun":"個可達目標","viewer.route.hop.one":"{count} 跳","viewer.route.hop.other":"{count} 跳","viewer.lens.eyebrow":"語意透鏡","viewer.lens.title":"比較系統角色","viewer.lens.close":"關閉語意透鏡","viewer.lens.instruction":"最多選兩種語意類型。選一種會顯示它實際的流量；選兩種只比較兩者之間的直接關係。","viewer.lens.kinds":"語意類型","viewer.lens.choose":"選擇一種類型，檢查它的節點和相連的關係。","viewer.lens.copy":"複製語意透鏡連結","viewer.lens.clear":"清除語意透鏡","viewer.lens.open":"開啟語意透鏡","viewer.lens.openActive":"開啟目前語意透鏡","viewer.lens.legend":"語意圖例","viewer.lens.legend.inspect.one":"檢查{label}，{count} 個節點","viewer.lens.legend.inspect.other":"檢查{label}，{count} 個節點","viewer.lens.kind.count.one":"{label}，{count} 個節點","viewer.lens.kind.count.other":"{label}，{count} 個節點","viewer.lens.compare.one":"{first} → {second}：{forward} · {second} → {first}：{reverse} · 共 {count} 條直接關係","viewer.lens.compare.other":"{first} → {second}：{forward} · {second} → {first}：{reverse} · 共 {count} 條直接關係","viewer.lens.single":"{nodes} · {relationships} · 已連線節點保持可見","viewer.lens.node.one":"{count} 個{label}節點","viewer.lens.node.other":"{count} 個{label}節點","viewer.lens.relationship.one":"{count} 條相連關係","viewer.lens.relationship.other":"{count} 條相連關係","viewer.radar.title":"語意雷達","viewer.radar.building":"正在建立總覽","viewer.radar.openFull":"開啟完整語意雷達","viewer.radar.open":"開啟雷達","viewer.radar.close":"關閉語意雷達","viewer.radar.surface":"圖的總覽。點選節點以聚焦，或用方向鍵平移。","viewer.radar.click":"點選節點","viewer.radar.drag":"拖曳平移","viewer.radar.space":"語意雷達需要更多空間。","viewer.radar.nodes":"語意圖表雷達節點","viewer.radar.focus":"從語意雷達聚焦{label}","viewer.radar.status":"{count} 個節點 · {viewport}","viewer.radar.fullMap":"{count} 個節點 · 完整地圖","viewer.radar.compacted":"已縮小雷達，避免擋住語意護照或地圖控制項。","viewer.radar.cancelWaiting":"取消等待空間的語意雷達","viewer.radar.needsSpace":"語意雷達需要更多可見空間","viewer.radar.viewport.full":"完整地圖","viewer.radar.viewport.width":"寬度 {percent}%","viewer.radar.viewport.scale":"可視範圍 {percent}%","viewer.nav.controls":"圖表檢視控制","viewer.nav.route":"追蹤有向路徑","viewer.nav.route.title":"追蹤路徑（R）","viewer.nav.route.short":"路徑","viewer.nav.radar":"開啟語意雷達","viewer.nav.radar.title":"語意雷達（M）","viewer.nav.radar.short":"地圖","viewer.nav.lens":"開啟語意透鏡","viewer.nav.lens.title":"語意透鏡（L）","viewer.nav.lens.short":"透鏡","viewer.nav.find":"尋找節點","viewer.nav.find.title":"尋找節點（/）","viewer.outline.title":"節點索引","viewer.rail.show":"要點與索引","viewer.rail.controls":"側欄","viewer.rail.collapse":"收起側欄","viewer.rail.bottom":"移到圖下方","viewer.rail.right":"移到圖右側","viewer.nav.guide":"開啟圖表指南","viewer.nav.guide.title":"圖表指南（?）","viewer.nav.zoomOut":"縮小","viewer.nav.zoomOut.title":"縮小（-）","viewer.nav.reset":"重設圖表檢視","viewer.nav.reset.title":"重設檢視（0）","viewer.nav.read":"閱讀","viewer.nav.zoomIn":"放大","viewer.nav.zoomIn.title":"放大（+）","viewer.nav.camera":"{hint}。重設圖表檢視","viewer.nav.camera.title":"{semantic}{hint} · 重設檢視（0）","viewer.nav.camera.semantic":"語意鏡頭已開啟 · ","viewer.nav.level.map":"概覽","viewer.nav.level.read":"閱讀","viewer.nav.level.full":"完整","viewer.nav.level.auto":"自動","viewer.nav.detail.map":"放大以顯示關係標籤和節點脈絡","viewer.nav.detail.read":"再放大以顯示標記和註解","viewer.nav.detail.full":"完整細節","viewer.intent.summary":"{label}。{out} 條出向，{in} 條入向{loops}。共 {total} 條連線。按 Enter 檢視詳細資訊。","viewer.intent.loops":"，{count} 條自環","viewer.common.copied":"已複製","viewer.common.copyFailed":"複製失敗","viewer.common.copyLink":"複製連結","viewer.common.clear":"清除","viewer.common.close":"關閉"}}</script>
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / 圖版 04">
-      <svg viewBox="0 0 920 2026" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
+      <svg viewBox="0 0 920 2224" data-sequence-column-fit="spread" data-reader-fit="width-first" role="img" lang="zh-TW" aria-labelledby="archify-diagram-title archify-diagram-description" data-animation="trace" data-preset="classic" data-quality-profile="showcase" data-motion-choreography="sequence">
         <title id="archify-diagram-title">serialwrap｜人類 console 共用</title>
-        <desc id="archify-diagram-description">人類透過 PTY 或 TCP Telnet 共用 UART；raw owner、行模式、前景暫存回放與互動租約各有邊界，並揭露 #294 的人類行在途弱點。</desc>
+        <desc id="archify-diagram-description">人類透過 PTY 或 TCP Telnet 共用 UART；raw owner、行模式、人機仲裁閘門、前景暫存回放與互動租約各有邊界。</desc>
         <!-- Definitions -->
         <defs>
           <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
@@ -5419,27 +5419,27 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         <rect width="100%" height="100%" fill="url(#grid)" />
 
         <!-- Time Segments -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="248" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="0" x="48" y="160" width="824" height="314" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="422" width="824" height="240" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="1" x="48" y="488" width="824" height="295" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="676" width="824" height="427" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="2" x="48" y="797" width="824" height="493" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="3" x="48" y="1117" width="824" height="130" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="3" x="48" y="1304" width="824" height="130" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="4" x="48" y="1261" width="824" height="207" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="4" x="48" y="1448" width="824" height="207" rx="10" class="c-lane" stroke-width="1"/>
 
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="5" x="48" y="1482" width="824" height="446" rx="10" class="c-lane" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="segment" data-composition-frame-id="5" x="48" y="1669" width="824" height="457" rx="10" class="c-lane" stroke-width="1"/>
 
         <!-- Lifelines -->
-        <path d="M 105 142 L 105 1930" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 209.57142857142856 142 L 209.57142857142856 1930" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 314.1428571428571 142 L 314.1428571428571 1930" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 418.7142857142857 142 L 418.7142857142857 1930" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 523.2857142857142 142 L 523.2857142857142 1930" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 627.8571428571429 142 L 627.8571428571429 1930" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 732.4285714285714 142 L 732.4285714285714 1930" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
-        <path d="M 837 142 L 837 1930" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 105 142 L 105 2128" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 209.57142857142856 142 L 209.57142857142856 2128" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 314.1428571428571 142 L 314.1428571428571 2128" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 418.7142857142857 142 L 418.7142857142857 2128" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 523.2857142857142 142 L 523.2857142857142 2128" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 627.8571428571429 142 L 627.8571428571429 2128" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 732.4285714285714 142 L 732.4285714285714 2128" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
+        <path d="M 837 142 L 837 2128" class="a-default" stroke-width="0.8" stroke-dasharray="3,7"/>
 
         <!-- Activations -->
 
@@ -5463,256 +5463,255 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
         </g>
 
         <g data-edge-from="session" data-edge-to="hub" data-edge-label="收養已預建的 PTY" data-edge-key="2" data-edge-id="adopt-pty">
-          <path data-composition-edge-from="session" data-composition-edge-to="hub" data-composition-edge-id="adopt-pty" data-composition-points="411.7142857142857,250;321.1428571428571,250" d="M 411.7142857142857 250 L 321.1428571428571 250" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="session" data-composition-edge-to="hub" data-composition-edge-id="adopt-pty" data-composition-points="411.7142857142857,272;321.1428571428571,272" d="M 411.7142857142857 272 L 321.1428571428571 272" class="a-default" data-animate="edge" style="--step:2" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="307.62857142857143" y="230" width="117.6" height="18" rx="3" class="c-mask"/>
-          <text x="366.42857142857144" y="240" class="t-muted" font-size="11" text-anchor="middle">收養已預建的 PTY</text>
+          <rect x="307.62857142857143" y="252" width="117.6" height="18" rx="3" class="c-mask"/>
+          <text x="366.42857142857144" y="262" class="t-muted" font-size="11" text-anchor="middle">收養已預建的 PTY</text>
         </g>
-        <text data-detail="context" x="333.1428571428571" y="268" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">條件： PTY 後端；</tspan><tspan x="333.1428571428571" dy="11">無既有 lease 才開</tspan><tspan x="333.1428571428571" dy="11">human lease</tspan></text>
+        <text data-detail="context" x="333.1428571428571" y="290" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">條件： PTY 後端；</tspan><tspan x="333.1428571428571" dy="11">無既有 lease 才開</tspan><tspan x="333.1428571428571" dy="11">human lease</tspan></text>
         </g>
 
         <g data-edge-from="service" data-edge-to="human" data-edge-label="回傳端點與接入結果" data-edge-key="3" data-edge-id="attach-endpoint">
-          <path data-composition-edge-from="service" data-composition-edge-to="human" data-composition-edge-id="attach-endpoint" data-composition-points="202.57142857142856,305;112,305" d="M 202.57142857142856 305 L 112 305" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="service" data-composition-edge-to="human" data-composition-edge-id="attach-endpoint" data-composition-points="202.57142857142856,338;112,338" d="M 202.57142857142856 338 L 112 338" class="a-default" data-animate="edge" style="--step:3" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="91.88571428571427" y="285" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="157.28571428571428" y="295" class="t-muted" font-size="11" text-anchor="middle">回傳端點與接入結果</text>
+          <rect x="91.88571428571427" y="318" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="157.28571428571428" y="328" class="t-muted" font-size="11" text-anchor="middle">回傳端點與接入結果</text>
         </g>
-        <text data-detail="context" x="124" y="323" class="t-muted" font-size="7"><tspan x="124" dy="0">PTY 回 slave</tspan><tspan x="124" dy="11">路徑； TCP 回</tspan><tspan x="124" dy="11">listener 端點</tspan></text>
+        <text data-detail="context" x="124" y="356" class="t-muted" font-size="7"><tspan x="124" dy="0">PTY 回 slave</tspan><tspan x="124" dy="11">路徑； TCP 回</tspan><tspan x="124" dy="11">listener 端點</tspan></text>
         </g>
 
-        <g data-edge-from="hub" data-edge-to="session" data-edge-label="接受連線並登記 owner" data-edge-key="4" data-edge-id="stream-accepted">
-          <path data-composition-edge-from="hub" data-composition-edge-to="session" data-composition-edge-id="stream-accepted" data-composition-points="321.1428571428571,349;411.7142857142857,349" d="M 321.1428571428571 349 L 411.7142857142857 349" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="hub" data-edge-to="session" data-edge-label="串流連線並登記 owner" data-edge-key="4" data-edge-id="stream-accepted">
+          <path data-composition-edge-from="hub" data-composition-edge-to="session" data-composition-edge-id="stream-accepted" data-composition-points="321.1428571428571,404;411.7142857142857,404" d="M 321.1428571428571 404 L 411.7142857142857 404" class="a-default" data-animate="edge" style="--step:4" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="294.42857142857144" y="329" width="144" height="18" rx="3" class="c-mask"/>
-          <text x="366.42857142857144" y="339" class="t-muted" font-size="11" text-anchor="middle">接受連線並登記 owner</text>
+          <rect x="294.42857142857144" y="384" width="144" height="18" rx="3" class="c-mask"/>
+          <text x="366.42857142857144" y="394" class="t-muted" font-size="11" text-anchor="middle">串流連線並登記 owner</text>
         </g>
-        <text data-detail="context" x="333.1428571428571" y="367" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">條件： TCP client</tspan><tspan x="333.1428571428571" dy="11">連上；授予 raw</tspan><tspan x="333.1428571428571" dy="11">ownership，不等於</tspan><tspan x="333.1428571428571" dy="11">lease</tspan></text>
+        <text data-detail="context" x="333.1428571428571" y="422" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">條件： TCP 連上或</tspan><tspan x="333.1428571428571" dy="11">com0com</tspan><tspan x="333.1428571428571" dy="11">開啟；第一條取得</tspan><tspan x="333.1428571428571" dy="11">raw ownership</tspan></text>
         </g>
 
         <g data-edge-from="hub" data-edge-to="session" data-edge-label="轉送 owner 輸入" data-edge-key="5" data-edge-id="raw-input">
-          <path data-composition-edge-from="hub" data-composition-edge-to="session" data-composition-edge-id="raw-input" data-composition-points="321.1428571428571,438;411.7142857142857,438" d="M 321.1428571428571 438 L 411.7142857142857 438" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="hub" data-composition-edge-to="session" data-composition-edge-id="raw-input" data-composition-points="321.1428571428571,504;411.7142857142857,504" d="M 321.1428571428571 504 L 411.7142857142857 504" class="a-default" data-animate="edge" style="--step:5" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="310.92857142857144" y="418" width="111" height="18" rx="3" class="c-mask"/>
-          <text x="366.42857142857144" y="428" class="t-muted" font-size="11" text-anchor="middle">轉送 owner 輸入</text>
+          <rect x="310.92857142857144" y="484" width="111" height="18" rx="3" class="c-mask"/>
+          <text x="366.42857142857144" y="494" class="t-muted" font-size="11" text-anchor="middle">轉送 owner 輸入</text>
         </g>
-        <text data-detail="context" x="333.1428571428571" y="456" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">條件： raw</tspan><tspan x="333.1428571428571" dy="11">owner； Telnet</tspan><tspan x="333.1428571428571" dy="11">協商先過濾</tspan></text>
+        <text data-detail="context" x="333.1428571428571" y="522" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">條件： raw</tspan><tspan x="333.1428571428571" dy="11">owner； Telnet</tspan><tspan x="333.1428571428571" dy="11">協商先過濾</tspan></text>
         </g>
 
         <g data-edge-from="session" data-edge-to="bridge" data-edge-label="提交 HumanRaw 工作" data-edge-key="6" data-edge-id="human-raw-tx">
-          <path data-composition-edge-from="session" data-composition-edge-to="bridge" data-composition-edge-id="human-raw-tx" data-composition-points="425.7142857142857,482;620.8571428571429,482" d="M 425.7142857142857 482 L 620.8571428571429 482" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="session" data-composition-edge-to="bridge" data-composition-edge-id="human-raw-tx" data-composition-points="425.7142857142857,570;620.8571428571429,570" d="M 425.7142857142857 570 L 620.8571428571429 570" class="a-default" data-animate="edge" style="--step:6" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="457.88571428571436" y="462" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="523.2857142857143" y="472" class="t-muted" font-size="11" text-anchor="middle">提交 HumanRaw 工作</text>
+          <rect x="457.88571428571436" y="550" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="523.2857142857143" y="560" class="t-muted" font-size="11" text-anchor="middle">提交 HumanRaw 工作</text>
         </g>
-        <text data-detail="context" x="437.7142857142857" y="500" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">Enter 也只是</tspan><tspan x="437.7142857142857" dy="11">bytes；不佔前景槽</tspan><tspan x="437.7142857142857" dy="11">、不等 prompt</tspan></text>
+        <text data-detail="context" x="437.7142857142857" y="588" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">Enter 也只是</tspan><tspan x="437.7142857142857" dy="11">bytes；不佔前景槽</tspan></text>
         </g>
 
         <g data-edge-from="bridge" data-edge-to="target" data-edge-label="寫入人類位元組" data-edge-key="7" data-edge-id="human-write">
-          <path data-composition-edge-from="bridge" data-composition-edge-to="target" data-composition-edge-id="human-write" data-composition-points="634.8571428571429,526;725.4285714285714,526" d="M 634.8571428571429 526 L 725.4285714285714 526" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="bridge" data-composition-edge-to="target" data-composition-edge-id="human-write" data-composition-points="634.8571428571429,625;725.4285714285714,625" d="M 634.8571428571429 625 L 725.4285714285714 625" class="a-default" data-animate="edge" style="--step:7" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="627.9428571428571" y="506" width="104.39999999999999" height="18" rx="3" class="c-mask"/>
-          <text x="680.1428571428571" y="516" class="t-muted" font-size="11" text-anchor="middle">寫入人類位元組</text>
+          <rect x="627.9428571428571" y="605" width="104.39999999999999" height="18" rx="3" class="c-mask"/>
+          <text x="680.1428571428571" y="615" class="t-muted" font-size="11" text-anchor="middle">寫入人類位元組</text>
         </g>
-        <text data-detail="context" x="646.8571428571429" y="544" class="t-muted" font-size="7"><tspan x="646.8571428571429" dy="0">與 agent 共用</tspan><tspan x="646.8571428571429" dy="11">writer，只保證提</tspan><tspan x="646.8571428571429" dy="11">交順序</tspan></text>
+        <text data-detail="context" x="646.8571428571429" y="643" class="t-muted" font-size="7"><tspan x="646.8571428571429" dy="0">UART 接受後即算在</tspan><tspan x="646.8571428571429" dy="11">途，閘門關閉</tspan></text>
         </g>
 
         <g data-edge-from="bridge" data-edge-to="hub" data-edge-label="分送 DUT 的 RX" data-edge-key="8" data-edge-id="rx-to-hub">
-          <path data-composition-edge-from="bridge" data-composition-edge-to="hub" data-composition-edge-id="rx-to-hub" data-composition-points="620.8571428571429,570;321.1428571428571,570" d="M 620.8571428571429 570 L 321.1428571428571 570" class="a-default" data-animate="edge" style="--step:8" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="bridge" data-composition-edge-to="hub" data-composition-edge-id="rx-to-hub" data-composition-points="620.8571428571429,680;321.1428571428571,680" d="M 620.8571428571429 680 L 321.1428571428571 680" class="a-default" data-animate="edge" style="--step:8" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="418.8" y="550" width="104.39999999999999" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="560" class="t-muted" font-size="11" text-anchor="middle">分送 DUT 的 RX</text>
+          <rect x="418.8" y="660" width="104.39999999999999" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="670" class="t-muted" font-size="11" text-anchor="middle">分送 DUT 的 RX</text>
         </g>
-        <text data-detail="context" x="333.1428571428571" y="588" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">可反覆發生；#294</tspan><tspan x="333.1428571428571" dy="11">時 human 行的</tspan><tspan x="333.1428571428571" dy="11">prompt 尚未到</tspan></text>
+        <text data-detail="context" x="333.1428571428571" y="698" class="t-muted" font-size="7">可反覆發生</text>
         </g>
 
         <g data-edge-from="hub" data-edge-to="human" data-edge-label="向多個 console 顯示" data-edge-key="9" data-edge-id="display-all">
-          <path data-composition-edge-from="hub" data-composition-edge-to="human" data-composition-edge-id="display-all" data-composition-points="307.1428571428571,614;112,614" d="M 307.1428571428571 614 L 112 614" class="a-default" data-animate="edge" style="--step:9" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="hub" data-composition-edge-to="human" data-composition-edge-id="display-all" data-composition-points="307.1428571428571,724;112,724" d="M 307.1428571428571 724 L 112 724" class="a-default" data-animate="edge" style="--step:9" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="140.87142857142857" y="594" width="137.39999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="209.57142857142856" y="604" class="t-muted" font-size="11" text-anchor="middle">向多個 console 顯示</text>
+          <rect x="140.87142857142857" y="704" width="137.39999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="209.57142857142856" y="714" class="t-muted" font-size="11" text-anchor="middle">向多個 console 顯示</text>
         </g>
-        <text data-detail="context" x="124" y="632" class="t-muted" font-size="7"><tspan x="124" dy="0">每個 console 獨立</tspan><tspan x="124" dy="11">輸出 ring；慢讀者</tspan><tspan x="124" dy="11">可能漏畫面</tspan></text>
+        <text data-detail="context" x="124" y="742" class="t-muted" font-size="7"><tspan x="124" dy="0">每個 console 獨立</tspan><tspan x="124" dy="11">輸出 ring；慢讀者</tspan><tspan x="124" dy="11">可能漏畫面</tspan></text>
         </g>
 
         <g data-edge-from="agent" data-edge-to="service" data-edge-label="插入 agent 命令" data-edge-key="10" data-edge-id="agent-submit">
-          <path data-composition-edge-from="agent" data-composition-edge-to="service" data-composition-edge-id="agent-submit" data-composition-points="830,692;216.57142857142856,692" d="M 830 692 L 216.57142857142856 692" class="a-default" data-animate="edge" style="--step:10" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="agent" data-composition-edge-to="service" data-composition-edge-id="agent-submit" data-composition-points="830,813;216.57142857142856,813" d="M 830 813 L 216.57142857142856 813" class="a-default" data-animate="edge" style="--step:10" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="467.7857142857142" y="672" width="111" height="18" rx="3" class="c-mask"/>
-          <text x="523.2857142857142" y="682" class="t-muted" font-size="11" text-anchor="middle">插入 agent 命令</text>
+          <rect x="467.7857142857142" y="793" width="111" height="18" rx="3" class="c-mask"/>
+          <text x="523.2857142857142" y="803" class="t-muted" font-size="11" text-anchor="middle">插入 agent 命令</text>
         </g>
-        <text data-detail="context" x="228.57142857142856" y="710" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">條件（#294）：</tspan><tspan x="228.57142857142856" dy="11">human 已按</tspan><tspan x="228.57142857142856" dy="11">Enter、 prompt</tspan><tspan x="228.57142857142856" dy="11">未回</tspan></text>
+        <text data-detail="context" x="228.57142857142856" y="831" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">條件： human 行在</tspan><tspan x="228.57142857142856" dy="11">途，prompt 未回</tspan></text>
         </g>
 
-        <g data-edge-from="service" data-edge-to="session" data-edge-label="路由並受理 agent 命令" data-edge-key="11" data-edge-id="agent-route">
-          <path data-composition-edge-from="service" data-composition-edge-to="session" data-composition-edge-id="agent-route" data-composition-points="216.57142857142856,769;411.7142857142857,769" d="M 216.57142857142856 769 L 411.7142857142857 769" class="a-default" data-animate="edge" style="--step:11" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="service" data-edge-to="session" data-edge-label="受理後在佇列等待" data-edge-key="11" data-edge-id="agent-route">
+          <path data-composition-edge-from="service" data-composition-edge-to="session" data-composition-edge-id="agent-route" data-composition-points="216.57142857142856,868;411.7142857142857,868" d="M 216.57142857142856 868 L 411.7142857142857 868" class="a-default" data-animate="edge" style="--step:11" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="238.8428571428571" y="749" width="150.6" height="18" rx="3" class="c-mask"/>
-          <text x="314.1428571428571" y="759" class="t-muted" font-size="11" text-anchor="middle">路由並受理 agent 命令</text>
+          <rect x="255.3428571428571" y="848" width="117.6" height="18" rx="3" class="c-mask"/>
+          <text x="314.1428571428571" y="858" class="t-muted" font-size="11" text-anchor="middle">受理後在佇列等待</text>
         </g>
-        <text data-detail="context" x="228.57142857142856" y="787" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">沒有「human 行在</tspan><tspan x="228.57142857142856" dy="11">等 prompt」的閘門</tspan></text>
+        <text data-detail="context" x="228.57142857142856" y="886" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">最多等 10</tspan><tspan x="228.57142857142856" dy="11">秒（總計 60</tspan><tspan x="228.57142857142856" dy="11">秒），到期回</tspan><tspan x="228.57142857142856" dy="11">SESSION_BUSY</tspan></text>
         </g>
 
-        <g data-edge-from="session" data-edge-to="runner" data-edge-label="暫停 raw 並開始命令" data-edge-key="12" data-edge-id="agent-start">
-          <path data-composition-edge-from="session" data-composition-edge-to="runner" data-composition-edge-id="agent-start" data-composition-points="425.7142857142857,813;516.2857142857142,813" d="M 425.7142857142857 813 L 516.2857142857142 813" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="bridge" data-edge-to="session" data-edge-label="human 行的 prompt 到達後開閘" data-edge-key="12" data-edge-id="human-line-settle">
+          <path data-composition-edge-from="bridge" data-composition-edge-to="session" data-composition-edge-id="human-line-settle" data-composition-points="620.8571428571429,945;425.7142857142857,945" d="M 620.8571428571429 945 L 425.7142857142857 945" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="402.3" y="793" width="137.39999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="803" class="t-muted" font-size="11" text-anchor="middle">暫停 raw 並開始命令</text>
+          <rect x="424.88571428571436" y="925" width="196.79999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="523.2857142857143" y="935" class="t-muted" font-size="11" text-anchor="middle">human 行的 prompt 到達後開閘</text>
         </g>
-        <text data-detail="context" x="437.7142857142857" y="831" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">admission</tspan><tspan x="437.7142857142857" dy="11">先關；有 human</tspan><tspan x="437.7142857142857" dy="11">lease 才 suspend</tspan></text>
+        <text data-detail="context" x="437.7142857142857" y="963" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">prompt</tspan><tspan x="437.7142857142857" dy="11">後再靜置才結案</tspan></text>
         </g>
 
-        <g data-edge-from="runner" data-edge-to="bridge" data-edge-label="提交 agent TX" data-edge-key="13" data-edge-id="agent-tx">
-          <path data-composition-edge-from="runner" data-composition-edge-to="bridge" data-composition-edge-id="agent-tx" data-composition-points="530.2857142857142,857;620.8571428571429,857" d="M 530.2857142857142 857 L 620.8571428571429 857" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="session" data-edge-to="runner" data-edge-label="暫停 raw 並開始命令" data-edge-key="13" data-edge-id="agent-start">
+          <path data-composition-edge-from="session" data-composition-edge-to="runner" data-composition-edge-id="agent-start" data-composition-points="425.7142857142857,1000;516.2857142857142,1000" d="M 425.7142857142857 1000 L 516.2857142857142 1000" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="526.6714285714286" y="837" width="97.8" height="18" rx="3" class="c-mask"/>
-          <text x="575.5714285714286" y="847" class="t-muted" font-size="11" text-anchor="middle">提交 agent TX</text>
+          <rect x="402.3" y="980" width="137.39999999999998" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="990" class="t-muted" font-size="11" text-anchor="middle">暫停 raw 並開始命令</text>
         </g>
-        <text data-detail="context" x="542.2857142857142" y="875" class="t-muted" font-size="7"><tspan x="542.2857142857142" dy="0">完成搜尋從 TX 前</tspan><tspan x="542.2857142857142" dy="11">的 RX offset 開始</tspan></text>
+        <text data-detail="context" x="437.7142857142857" y="1018" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">admission</tspan><tspan x="437.7142857142857" dy="11">先關；有 human</tspan><tspan x="437.7142857142857" dy="11">lease 才 suspend</tspan></text>
         </g>
 
-        <g data-edge-from="bridge" data-edge-to="target" data-edge-label="寫入 agent 命令" data-edge-key="14" data-edge-id="agent-write">
-          <path data-composition-edge-from="bridge" data-composition-edge-to="target" data-composition-edge-id="agent-write" data-composition-points="634.8571428571429,901;725.4285714285714,901" d="M 634.8571428571429 901 L 725.4285714285714 901" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="runner" data-edge-to="bridge" data-edge-label="提交 agent TX" data-edge-key="14" data-edge-id="agent-tx">
+          <path data-composition-edge-from="runner" data-composition-edge-to="bridge" data-composition-edge-id="agent-tx" data-composition-points="530.2857142857142,1066;620.8571428571429,1066" d="M 530.2857142857142 1066 L 620.8571428571429 1066" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="624.6428571428571" y="881" width="111" height="18" rx="3" class="c-mask"/>
-          <text x="680.1428571428571" y="891" class="t-muted" font-size="11" text-anchor="middle">寫入 agent 命令</text>
+          <rect x="526.6714285714286" y="1046" width="97.8" height="18" rx="3" class="c-mask"/>
+          <text x="575.5714285714286" y="1056" class="t-muted" font-size="11" text-anchor="middle">提交 agent TX</text>
         </g>
-        <text data-detail="context" x="646.8571428571429" y="919" class="t-muted" font-size="7"><tspan x="646.8571428571429" dy="0">不代表下一個</tspan><tspan x="646.8571428571429" dy="11">prompt</tspan><tspan x="646.8571428571429" dy="11">屬於這條命令</tspan></text>
+        <text data-detail="context" x="542.2857142857142" y="1084" class="t-muted" font-size="7"><tspan x="542.2857142857142" dy="0">完成判定從 TX</tspan><tspan x="542.2857142857142" dy="11">邊界開始</tspan></text>
         </g>
 
-        <g data-edge-from="hub" data-edge-to="session" data-edge-label="暫存前景期間的按鍵" data-edge-key="15" data-edge-id="defer-during-agent">
-          <path data-composition-edge-from="hub" data-composition-edge-to="session" data-composition-edge-id="defer-during-agent" data-composition-points="321.1428571428571,945;411.7142857142857,945" d="M 321.1428571428571 945 L 411.7142857142857 945" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="bridge" data-edge-to="target" data-edge-label="寫入 agent 命令" data-edge-key="15" data-edge-id="agent-write">
+          <path data-composition-edge-from="bridge" data-composition-edge-to="target" data-composition-edge-id="agent-write" data-composition-points="634.8571428571429,1121;725.4285714285714,1121" d="M 634.8571428571429 1121 L 725.4285714285714 1121" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="301.02857142857147" y="925" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="366.42857142857144" y="935" class="t-muted" font-size="11" text-anchor="middle">暫存前景期間的按鍵</text>
+          <rect x="624.6428571428571" y="1101" width="111" height="18" rx="3" class="c-mask"/>
+          <text x="680.1428571428571" y="1111" class="t-muted" font-size="11" text-anchor="middle">寫入 agent 命令</text>
         </g>
-        <text data-detail="context" x="333.1428571428571" y="963" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">條件： agent</tspan><tspan x="333.1428571428571" dy="11">前景中的新按鍵，</tspan><tspan x="333.1428571428571" dy="11">先暫存</tspan></text>
+        <text data-detail="context" x="646.8571428571429" y="1139" class="t-muted" font-size="7"><tspan x="646.8571428571429" dy="0">與 human 共用</tspan><tspan x="646.8571428571429" dy="11">writer</tspan></text>
         </g>
 
-        <g data-edge-from="bridge" data-edge-to="runner" data-edge-label="人類 prompt 可能滿足等待" data-edge-key="16" data-edge-id="late-human-prompt">
-          <path data-composition-edge-from="bridge" data-composition-edge-to="runner" data-composition-edge-id="late-human-prompt" data-composition-points="620.8571428571429,989;530.2857142857142,989" d="M 620.8571428571429 989 L 530.2857142857142 989" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <g data-edge-from="hub" data-edge-to="session" data-edge-label="暫存前景期間的按鍵" data-edge-key="16" data-edge-id="defer-during-agent">
+          <path data-composition-edge-from="hub" data-composition-edge-to="session" data-composition-edge-id="defer-during-agent" data-composition-points="321.1428571428571,1176;411.7142857142857,1176" d="M 321.1428571428571 1176 L 411.7142857142857 1176" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="490.37142857142857" y="969" width="170.39999999999998" height="18" rx="3" class="c-mask"/>
-          <text x="575.5714285714286" y="979" class="t-muted" font-size="11" text-anchor="middle">人類 prompt 可能滿足等待</text>
+          <rect x="301.02857142857147" y="1156" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="366.42857142857144" y="1166" class="t-muted" font-size="11" text-anchor="middle">暫存前景期間的按鍵</text>
         </g>
-        <text data-detail="context" x="542.2857142857142" y="1007" class="t-muted" font-size="7"><tspan x="542.2857142857142" dy="0">條件（#294）：</tspan><tspan x="542.2857142857142" dy="11">human 的 prompt</tspan><tspan x="542.2857142857142" dy="11">符合樣式即提早完</tspan><tspan x="542.2857142857142" dy="11">成（ Python 0.4.x</tspan><tspan x="542.2857142857142" dy="11">每 50 ms 輪詢）</tspan></text>
+        <text data-detail="context" x="333.1428571428571" y="1194" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">條件： agent</tspan><tspan x="333.1428571428571" dy="11">前景中的新按鍵，</tspan><tspan x="333.1428571428571" dy="11">先暫存</tspan></text>
         </g>
 
         <g data-edge-from="runner" data-edge-to="session" data-edge-label="回報結果並結束前景" data-edge-key="17" data-edge-id="agent-finished">
-          <path data-composition-edge-from="runner" data-composition-edge-to="session" data-composition-edge-id="agent-finished" data-composition-points="516.2857142857142,1044;425.7142857142857,1044" d="M 516.2857142857142 1044 L 425.7142857142857 1044" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="runner" data-composition-edge-to="session" data-composition-edge-id="agent-finished" data-composition-points="516.2857142857142,1242;425.7142857142857,1242" d="M 516.2857142857142 1242 L 425.7142857142857 1242" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="405.6" y="1024" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="1034" class="t-muted" font-size="11" text-anchor="middle">回報結果並結束前景</text>
+          <rect x="405.6" y="1222" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="1232" class="t-muted" font-size="11" text-anchor="middle">回報結果並結束前景</text>
         </g>
-        <text data-detail="context" x="437.7142857142857" y="1062" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">#294 時回 done 但</tspan><tspan x="437.7142857142857" dy="11">stdout 可能為空；</tspan><tspan x="437.7142857142857" dy="11">恢復 human 與回放</tspan></text>
+        <text data-detail="context" x="437.7142857142857" y="1260" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">恢復 human</tspan><tspan x="437.7142857142857" dy="11">並回放暫存</tspan></text>
         </g>
 
         <g data-edge-from="session" data-edge-to="bridge" data-edge-label="保留回放並提交暫存" data-edge-key="18" data-edge-id="replay-submit">
-          <path data-composition-edge-from="session" data-composition-edge-to="bridge" data-composition-edge-id="replay-submit" data-composition-points="425.7142857142857,1133;620.8571428571429,1133" d="M 425.7142857142857 1133 L 620.8571428571429 1133" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="session" data-composition-edge-to="bridge" data-composition-edge-id="replay-submit" data-composition-points="425.7142857142857,1320;620.8571428571429,1320" d="M 425.7142857142857 1320 L 620.8571428571429 1320" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="457.88571428571436" y="1113" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="523.2857142857143" y="1123" class="t-muted" font-size="11" text-anchor="middle">保留回放並提交暫存</text>
+          <rect x="457.88571428571436" y="1300" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="523.2857142857143" y="1310" class="t-muted" font-size="11" text-anchor="middle">保留回放並提交暫存</text>
         </g>
-        <text data-detail="context" x="437.7142857142857" y="1151" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">條件：有有效暫存</tspan><tspan x="437.7142857142857" dy="11">；依 client</tspan><tspan x="437.7142857142857" dy="11">首次插入序回放</tspan></text>
+        <text data-detail="context" x="437.7142857142857" y="1338" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">條件：有有效暫存</tspan><tspan x="437.7142857142857" dy="11">；依 client</tspan><tspan x="437.7142857142857" dy="11">首次插入序回放</tspan></text>
         </g>
 
         <g data-edge-from="bridge" data-edge-to="session" data-edge-label="回傳 TX 回條並結算回放" data-edge-key="19" data-edge-id="replay-receipt">
-          <path data-composition-edge-from="bridge" data-composition-edge-to="session" data-composition-edge-id="replay-receipt" data-composition-points="620.8571428571429,1199;425.7142857142857,1199" d="M 620.8571428571429 1199 L 425.7142857142857 1199" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="bridge" data-composition-edge-to="session" data-composition-edge-id="replay-receipt" data-composition-points="620.8571428571429,1386;425.7142857142857,1386" d="M 620.8571428571429 1386 L 425.7142857142857 1386" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="444.6857142857143" y="1179" width="157.2" height="18" rx="3" class="c-mask"/>
-          <text x="523.2857142857143" y="1189" class="t-muted" font-size="11" text-anchor="middle">回傳 TX 回條並結算回放</text>
+          <rect x="444.6857142857143" y="1366" width="157.2" height="18" rx="3" class="c-mask"/>
+          <text x="523.2857142857143" y="1376" class="t-muted" font-size="11" text-anchor="middle">回傳 TX 回條並結算回放</text>
         </g>
-        <text data-detail="context" x="437.7142857142857" y="1217" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">只有 NotSubmitted</tspan><tspan x="437.7142857142857" dy="11">會放回重送</tspan></text>
+        <text data-detail="context" x="437.7142857142857" y="1404" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">只有 NotSubmitted</tspan><tspan x="437.7142857142857" dy="11">會放回重送</tspan></text>
         </g>
 
         <g data-edge-from="hub" data-edge-to="session" data-edge-label="以行編輯器累積輸入" data-edge-key="20" data-edge-id="line-input">
-          <path data-composition-edge-from="hub" data-composition-edge-to="session" data-composition-edge-id="line-input" data-composition-points="321.1428571428571,1277;411.7142857142857,1277" d="M 321.1428571428571 1277 L 411.7142857142857 1277" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="hub" data-composition-edge-to="session" data-composition-edge-id="line-input" data-composition-points="321.1428571428571,1464;411.7142857142857,1464" d="M 321.1428571428571 1464 L 411.7142857142857 1464" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="301.02857142857147" y="1257" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="366.42857142857144" y="1267" class="t-muted" font-size="11" text-anchor="middle">以行編輯器累積輸入</text>
+          <rect x="301.02857142857147" y="1444" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="366.42857142857144" y="1454" class="t-muted" font-size="11" text-anchor="middle">以行編輯器累積輸入</text>
         </g>
-        <text data-detail="context" x="333.1428571428571" y="1295" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">條件：非 raw</tspan><tspan x="333.1428571428571" dy="11">owner；</tspan><tspan x="333.1428571428571" dy="11">LineEditor 累積到</tspan><tspan x="333.1428571428571" dy="11">Enter</tspan></text>
+        <text data-detail="context" x="333.1428571428571" y="1482" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">條件：非 raw</tspan><tspan x="333.1428571428571" dy="11">owner；</tspan><tspan x="333.1428571428571" dy="11">LineEditor 累積到</tspan><tspan x="333.1428571428571" dy="11">Enter</tspan></text>
         </g>
 
         <g data-edge-from="session" data-edge-to="hub" data-edge-label="送回本地編輯回顯" data-edge-key="21" data-edge-id="line-echo">
-          <path data-composition-edge-from="session" data-composition-edge-to="hub" data-composition-edge-id="line-echo" data-composition-points="411.7142857142857,1354;321.1428571428571,1354" d="M 411.7142857142857 1354 L 321.1428571428571 1354" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="session" data-composition-edge-to="hub" data-composition-edge-id="line-echo" data-composition-points="411.7142857142857,1541;321.1428571428571,1541" d="M 411.7142857142857 1541 L 321.1428571428571 1541" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="307.62857142857143" y="1334" width="117.6" height="18" rx="3" class="c-mask"/>
-          <text x="366.42857142857144" y="1344" class="t-muted" font-size="11" text-anchor="middle">送回本地編輯回顯</text>
+          <rect x="307.62857142857143" y="1521" width="117.6" height="18" rx="3" class="c-mask"/>
+          <text x="366.42857142857144" y="1531" class="t-muted" font-size="11" text-anchor="middle">送回本地編輯回顯</text>
         </g>
-        <text data-detail="context" x="333.1428571428571" y="1372" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">只回給該</tspan><tspan x="333.1428571428571" dy="11">client，與 DUT RX</tspan><tspan x="333.1428571428571" dy="11">fan-out 分開</tspan></text>
+        <text data-detail="context" x="333.1428571428571" y="1559" class="t-muted" font-size="7"><tspan x="333.1428571428571" dy="0">只回給該</tspan><tspan x="333.1428571428571" dy="11">client，與 DUT RX</tspan><tspan x="333.1428571428571" dy="11">fan-out 分開</tspan></text>
         </g>
 
         <g data-edge-from="session" data-edge-to="runner" data-edge-label="排隊後執行人類整行" data-edge-key="22" data-edge-id="line-dispatch">
-          <path data-composition-edge-from="session" data-composition-edge-to="runner" data-composition-edge-id="line-dispatch" data-composition-points="425.7142857142857,1420;516.2857142857142,1420" d="M 425.7142857142857 1420 L 516.2857142857142 1420" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="session" data-composition-edge-to="runner" data-composition-edge-id="line-dispatch" data-composition-points="425.7142857142857,1607;516.2857142857142,1607" d="M 425.7142857142857 1607 L 516.2857142857142 1607" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="405.6" y="1400" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="1410" class="t-muted" font-size="11" text-anchor="middle">排隊後執行人類整行</text>
+          <rect x="405.6" y="1587" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="1597" class="t-muted" font-size="11" text-anchor="middle">排隊後執行人類整行</text>
         </g>
-        <text data-detail="context" x="437.7142857142857" y="1438" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">整行走共用命令佇</tspan><tspan x="437.7142857142857" dy="11">列與前景槽</tspan></text>
+        <text data-detail="context" x="437.7142857142857" y="1625" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">整行走共用命令佇</tspan><tspan x="437.7142857142857" dy="11">列與前景槽</tspan></text>
         </g>
 
         <g data-edge-from="agent" data-edge-to="service" data-edge-label="請求互動租約" data-edge-key="23" data-edge-id="lease-open-request">
-          <path data-composition-edge-from="agent" data-composition-edge-to="service" data-composition-edge-id="lease-open-request" data-composition-points="830,1498;216.57142857142856,1498" d="M 830 1498 L 216.57142857142856 1498" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="agent" data-composition-edge-to="service" data-composition-edge-id="lease-open-request" data-composition-points="830,1685;216.57142857142856,1685" d="M 830 1685 L 216.57142857142856 1685" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="477.6857142857142" y="1478" width="91.19999999999999" height="18" rx="3" class="c-mask"/>
-          <text x="523.2857142857142" y="1488" class="t-muted" font-size="11" text-anchor="middle">請求互動租約</text>
+          <rect x="477.6857142857142" y="1665" width="91.19999999999999" height="18" rx="3" class="c-mask"/>
+          <text x="523.2857142857142" y="1675" class="t-muted" font-size="11" text-anchor="middle">請求互動租約</text>
         </g>
-        <text data-detail="context" x="228.57142857142856" y="1516" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">條件：</tspan><tspan x="228.57142857142856" dy="11">session.</tspan><tspan x="228.57142857142856" dy="11">interactive_open</tspan></text>
+        <text data-detail="context" x="228.57142857142856" y="1703" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">條件：</tspan><tspan x="228.57142857142856" dy="11">session.</tspan><tspan x="228.57142857142856" dy="11">interactive_open</tspan></text>
         </g>
 
         <g data-edge-from="service" data-edge-to="session" data-edge-label="路由開啟並判斷搶占" data-edge-key="24" data-edge-id="lease-open-route">
-          <path data-composition-edge-from="service" data-composition-edge-to="session" data-composition-edge-id="lease-open-route" data-composition-points="216.57142857142856,1564;411.7142857142857,1564" d="M 216.57142857142856 1564 L 411.7142857142857 1564" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="service" data-composition-edge-to="session" data-composition-edge-id="lease-open-route" data-composition-points="216.57142857142856,1751;411.7142857142857,1751" d="M 216.57142857142856 1751 L 411.7142857142857 1751" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="248.7428571428571" y="1544" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="314.1428571428571" y="1554" class="t-muted" font-size="11" text-anchor="middle">路由開啟並判斷搶占</text>
+          <rect x="248.7428571428571" y="1731" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="314.1428571428571" y="1741" class="t-muted" font-size="11" text-anchor="middle">路由開啟並判斷搶占</text>
         </g>
-        <text data-detail="context" x="228.57142857142856" y="1582" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">活躍 human 或其他</tspan><tspan x="228.57142857142856" dy="11">owner 回</tspan><tspan x="228.57142857142856" dy="11">SESSION_</tspan><tspan x="228.57142857142856" dy="11">INTERACTIVE_</tspan><tspan x="228.57142857142856" dy="11">BUSY；閒置 human</tspan><tspan x="228.57142857142856" dy="11">lease 可 soft</tspan><tspan x="228.57142857142856" dy="11">preempt</tspan></text>
+        <text data-detail="context" x="228.57142857142856" y="1769" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">human</tspan><tspan x="228.57142857142856" dy="11">行在途或活躍時回</tspan><tspan x="228.57142857142856" dy="11">忙碌；閒置或卡住</tspan><tspan x="228.57142857142856" dy="11">才 soft preempt</tspan></text>
         </g>
 
         <g data-edge-from="session" data-edge-to="service" data-edge-label="回傳租約與搶占結果" data-edge-key="25" data-edge-id="lease-open-reply">
-          <path data-composition-edge-from="session" data-composition-edge-to="service" data-composition-edge-id="lease-open-reply" data-composition-points="411.7142857142857,1674;216.57142857142856,1674" d="M 411.7142857142857 1674 L 216.57142857142856 1674" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="session" data-composition-edge-to="service" data-composition-edge-id="lease-open-reply" data-composition-points="411.7142857142857,1828;216.57142857142856,1828" d="M 411.7142857142857 1828 L 216.57142857142856 1828" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="248.7428571428571" y="1654" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="314.1428571428571" y="1664" class="t-muted" font-size="11" text-anchor="middle">回傳租約與搶占結果</text>
+          <rect x="248.7428571428571" y="1808" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="314.1428571428571" y="1818" class="t-muted" font-size="11" text-anchor="middle">回傳租約與搶占結果</text>
         </g>
-        <text data-detail="context" x="228.57142857142856" y="1692" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">回</tspan><tspan x="228.57142857142856" dy="11">interactive_id；</tspan><tspan x="228.57142857142856" dy="11">human ownership</tspan><tspan x="228.57142857142856" dy="11">不等於 lease</tspan></text>
+        <text data-detail="context" x="228.57142857142856" y="1846" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">回</tspan><tspan x="228.57142857142856" dy="11">interactive_id；</tspan><tspan x="228.57142857142856" dy="11">human ownership</tspan><tspan x="228.57142857142856" dy="11">不等於 lease</tspan></text>
         </g>
 
         <g data-edge-from="service" data-edge-to="session" data-edge-label="路由租約傳送或查詢" data-edge-key="26" data-edge-id="lease-send-or-status">
-          <path data-composition-edge-from="service" data-composition-edge-to="session" data-composition-edge-id="lease-send-or-status" data-composition-points="216.57142857142856,1751;411.7142857142857,1751" d="M 216.57142857142856 1751 L 411.7142857142857 1751" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="service" data-composition-edge-to="session" data-composition-edge-id="lease-send-or-status" data-composition-points="216.57142857142856,1905;411.7142857142857,1905" d="M 216.57142857142856 1905 L 411.7142857142857 1905" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="248.7428571428571" y="1731" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="314.1428571428571" y="1741" class="t-muted" font-size="11" text-anchor="middle">路由租約傳送或查詢</text>
+          <rect x="248.7428571428571" y="1885" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="314.1428571428571" y="1895" class="t-muted" font-size="11" text-anchor="middle">路由租約傳送或查詢</text>
         </g>
-        <text data-detail="context" x="228.57142857142856" y="1769" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">status 讀共享 RX</tspan><tspan x="228.57142857142856" dy="11">尾端； send</tspan><tspan x="228.57142857142856" dy="11">在前景忙時拒絕</tspan></text>
+        <text data-detail="context" x="228.57142857142856" y="1923" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">status 讀共享 RX</tspan><tspan x="228.57142857142856" dy="11">尾端； send</tspan><tspan x="228.57142857142856" dy="11">在前景忙時拒絕</tspan></text>
         </g>
 
         <g data-edge-from="session" data-edge-to="runner" data-edge-label="執行租約位元組傳送" data-edge-key="27" data-edge-id="lease-send-op">
-          <path data-composition-edge-from="session" data-composition-edge-to="runner" data-composition-edge-id="lease-send-op" data-composition-points="425.7142857142857,1795;516.2857142857142,1795" d="M 425.7142857142857 1795 L 516.2857142857142 1795" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="session" data-composition-edge-to="runner" data-composition-edge-id="lease-send-op" data-composition-points="425.7142857142857,1971;516.2857142857142,1971" d="M 425.7142857142857 1971 L 516.2857142857142 1971" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="405.6" y="1775" width="130.8" height="18" rx="3" class="c-mask"/>
-          <text x="471" y="1785" class="t-muted" font-size="11" text-anchor="middle">執行租約位元組傳送</text>
+          <rect x="405.6" y="1951" width="130.8" height="18" rx="3" class="c-mask"/>
+          <text x="471" y="1961" class="t-muted" font-size="11" text-anchor="middle">執行租約位元組傳送</text>
         </g>
-        <text data-detail="context" x="437.7142857142857" y="1813" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">send 有自己的前景</tspan><tspan x="437.7142857142857" dy="11">grant</tspan></text>
+        <text data-detail="context" x="437.7142857142857" y="1989" class="t-muted" font-size="7"><tspan x="437.7142857142857" dy="0">send 有自己的前景</tspan><tspan x="437.7142857142857" dy="11">grant</tspan></text>
         </g>
 
         <g data-edge-from="runner" data-edge-to="bridge" data-edge-label="以 LeaseOwner 提交 TX" data-edge-key="28" data-edge-id="lease-owner-tx">
-          <path data-composition-edge-from="runner" data-composition-edge-to="bridge" data-composition-edge-id="lease-owner-tx" data-composition-points="530.2857142857142,1850;620.8571428571429,1850" d="M 530.2857142857142 1850 L 620.8571428571429 1850" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="runner" data-composition-edge-to="bridge" data-composition-edge-id="lease-owner-tx" data-composition-points="530.2857142857142,2026;620.8571428571429,2026" d="M 530.2857142857142 2026 L 620.8571428571429 2026" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="500.27142857142854" y="1830" width="150.6" height="18" rx="3" class="c-mask"/>
-          <text x="575.5714285714286" y="1840" class="t-muted" font-size="11" text-anchor="middle">以 LeaseOwner 提交 TX</text>
+          <rect x="500.27142857142854" y="2006" width="150.6" height="18" rx="3" class="c-mask"/>
+          <text x="575.5714285714286" y="2016" class="t-muted" font-size="11" text-anchor="middle">以 LeaseOwner 提交 TX</text>
         </g>
-        <text data-detail="context" x="542.2857142857142" y="1868" class="t-muted" font-size="7"><tspan x="542.2857142857142" dy="0">只確認 TX，不等</tspan><tspan x="542.2857142857142" dy="11">DUT prompt</tspan></text>
+        <text data-detail="context" x="542.2857142857142" y="2044" class="t-muted" font-size="7"><tspan x="542.2857142857142" dy="0">只確認 TX，不等</tspan><tspan x="542.2857142857142" dy="11">DUT prompt</tspan></text>
         </g>
 
         <g data-edge-from="service" data-edge-to="session" data-edge-label="關閉並評估還原 human" data-edge-key="29" data-edge-id="lease-close">
-          <path data-composition-edge-from="service" data-composition-edge-to="session" data-composition-edge-id="lease-close" data-composition-points="216.57142857142856,1894;411.7142857142857,1894" d="M 216.57142857142856 1894 L 411.7142857142857 1894" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+          <path data-composition-edge-from="service" data-composition-edge-to="session" data-composition-edge-id="lease-close" data-composition-points="216.57142857142856,2081;411.7142857142857,2081" d="M 216.57142857142856 2081 L 411.7142857142857 2081" class="a-default" data-animate="edge" style="--step:12" stroke-width="1.4" marker-end="url(#arrowhead)"/>
         <g data-detail="context">
-          <rect x="242.1428571428571" y="1874" width="144" height="18" rx="3" class="c-mask"/>
-          <text x="314.1428571428571" y="1884" class="t-muted" font-size="11" text-anchor="middle">關閉並評估還原 human</text>
+          <rect x="242.1428571428571" y="2061" width="144" height="18" rx="3" class="c-mask"/>
+          <text x="314.1428571428571" y="2071" class="t-muted" font-size="11" text-anchor="middle">關閉並評估還原 human</text>
         </g>
-        <rect data-detail="context" data-graph-role="message-note-background" x="226.57142857142856" y="1901.6" width="75.39999999999999" height="27.40000000000009" rx="2" class="c-mask" pointer-events="none"/>
-        <text data-detail="context" x="228.57142857142856" y="1912" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">soft preempt 後才</tspan><tspan x="228.57142857142856" dy="11">評估還原 human</tspan></text>
+        <text data-detail="context" x="228.57142857142856" y="2099" class="t-muted" font-size="7"><tspan x="228.57142857142856" dy="0">soft preempt 後才</tspan><tspan x="228.57142857142856" dy="11">評估還原 human</tspan></text>
         </g>
 
         <!-- Segment Labels -->
@@ -5721,24 +5720,24 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
           <text x="62" y="199" class="t-muted" font-size="9" font-weight="600">端點接入與 ownership</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="1">
-          <rect x="56" y="400" width="107.60000000000001" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="413" class="t-muted" font-size="9" font-weight="600">raw 輸入與共享輸出</text>
+          <rect x="56" y="466" width="107.60000000000001" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="479" class="t-muted" font-size="9" font-weight="600">raw 輸入與共享輸出</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="2">
-          <rect x="56" y="680" width="149.20000000000002" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="693" class="t-muted" font-size="9" font-weight="600">條件：agent 插入與前景暫存</text>
+          <rect x="56" y="775" width="149.20000000000002" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="788" class="t-muted" font-size="9" font-weight="600">條件：agent 插入與前景暫存</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="3">
-          <rect x="56" y="1095" width="107.60000000000001" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="1108" class="t-muted" font-size="9" font-weight="600">條件：有效暫存回放</text>
+          <rect x="56" y="1282" width="107.60000000000001" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="1295" class="t-muted" font-size="9" font-weight="600">條件：有效暫存回放</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="4">
-          <rect x="56" y="1239" width="144" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="1252" class="t-muted" font-size="9" font-weight="600">條件：其他 console 行模式</text>
+          <rect x="56" y="1426" width="144" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="1439" class="t-muted" font-size="9" font-weight="600">條件：其他 console 行模式</text>
         </g>
         <g data-graph-role="segment-label" data-segment-id="5">
-          <rect x="56" y="1460" width="133.60000000000002" height="18" rx="3" class="c-mask"/>
-          <text x="62" y="1473" class="t-muted" font-size="9" font-weight="600">條件：interactive lease</text>
+          <rect x="56" y="1647" width="133.60000000000002" height="18" rx="3" class="c-mask"/>
+          <text x="62" y="1660" class="t-muted" font-size="9" font-weight="600">條件：interactive lease</text>
         </g>
 
         <!-- Participants -->
@@ -5836,10 +5835,10 @@ html[data-present="true"] #sw-overlay-nav,html[data-embed="true"] #sw-overlay-na
 
         <!-- Legend -->
         <g data-legend="">
-          <text x="40" y="1952" class="t-primary" font-size="12" font-weight="650">圖例</text>
-          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="1972" data-legend-width="93">
-            <path d="M 40 1969 L 74 1969" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
-            <text x="83" y="1972" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
+          <text x="40" y="2150" class="t-primary" font-size="12" font-weight="650">圖例</text>
+          <g data-legend-semantic-kind="default" data-legend-x="40" data-legend-baseline="2170" data-legend-width="93">
+            <path d="M 40 2167 L 74 2167" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+            <text x="83" y="2170" class="t-muted" font-size="10" font-weight="500">一般訊息</text>
           </g>
         </g>
       </svg>

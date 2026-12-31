@@ -9,17 +9,17 @@
   },
   "repository": {
     "url": "https://github.com/hamanpaul/serialwrap",
-    "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+    "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
   },
   "diagram_type": "sequence",
   "scope": {
     "includes": [
       "既有已綁定 session 的 session.attach、actor 與開埠工作者、登入計畫、帳密或 console 解鎖、post_login_cmd、ready probe 與結果收斂。",
-      "quiet、READY 再確認、passthrough 連續安靜就緒、自動重探及重開埠；內部 Tick 與狀態轉換記在相鄰跨參與者步驟的 note。",
+      "quiet、READY 再確認、passthrough 連續安靜就緒、自動重探、bootloader 收斂及重開埠；actor 內部的期限檢查與狀態轉換記在相鄰跨參與者步驟的 note。",
       "顯式 recover、自測與 reboot 後恢復四組條件分支；各分支依自己的 condition 插入，不表示主路徑必然依序觸發。"
     ],
     "excludes": [
-      "裝置偵測、動態分類、COM 指派、bind／pin、release／flash 與完整關閉保管流程，另見裝置管理與 MCU 燒錄頁。",
+      "裝置偵測、動態分類、COM 指派、bind／pin、release／flash、設定重載與完整關閉保管流程，另見裝置管理等頁。",
       "一般命令提交、排程、完成判定及輸出擷取，另見 01-command-exec；只引用 reboot 或 prompt 逾時對 session 的影響。",
       "console 端點與 lease 完整操作、WAL 持久化；這些附屬元件僅在相關 note 說明。",
       "執行 serialwrap、測試、建置或實機驗收；本頁為固定 revision 的靜態讀碼事實。"
@@ -36,8 +36,8 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 60,
-          "end_line": 77,
+          "line": 65,
+          "end_line": 82,
           "excerpt_sha256": "6834adfe69a83ea433fed966feed356dab1a2c512294db836d4caa7de82f4294",
           "claim": "CLI 映射 session.attach、session.self_test、session.recover，並傳入各自參數。"
         }
@@ -53,22 +53,22 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 777,
-          "end_line": 789,
+          "line": 786,
+          "end_line": 798,
           "excerpt_sha256": "545b5280245b7045798edfa8667c21b28cb098d3d6d78bef409c2f661319e8ba",
           "claim": "Service::route 解析 selector，再呼叫 manager.route_with_selector；查無回 SESSION_NOT_FOUND。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 923,
-          "end_line": 938,
+          "line": 939,
+          "end_line": 954,
           "excerpt_sha256": "d3cfe9bede455614e2315482ba4c7f92c052755bed2416f914c4147fc3b0276c",
           "claim": "self-test 解析 timeout_s、strict_human_lock 並路由 SelfTest。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 952,
-          "end_line": 963,
+          "line": 968,
+          "end_line": 979,
           "excerpt_sha256": "d7923cf47572b76b6640a3814a0a4d37554135807e30c857397938333217d4c7",
           "claim": "recover 解析 timeout_s、force 並路由 Recover。"
         }
@@ -85,37 +85,37 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 2295,
-          "end_line": 2302,
+          "line": 3211,
+          "end_line": 3218,
           "excerpt_sha256": "bb7f66cb3cddfd43240f9734e84af890530486ffc27e1ad75ebf7bb247e1fe86",
           "claim": "manager 建立 session actor，並注入效果執行器。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5434,
-          "end_line": 5458,
-          "excerpt_sha256": "8236023c011e7704ed056cc9273f3598b2e18344cef7fc2140f01cd99f53d905",
+          "line": 8013,
+          "end_line": 8054,
+          "excerpt_sha256": "7a8220ff10dc93352ddb7929c19c68e8597461be23b46db860e276698a58a24e",
           "claim": "效果執行器將 OpenBridge 交給開埠工作佇列。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5364,
-          "end_line": 5392,
-          "excerpt_sha256": "8a218a55b6c36ecb1963b450621964fa91a229e5342bb9fd1c1447e9daf7fbfa",
+          "line": 7818,
+          "end_line": 7857,
+          "excerpt_sha256": "14f6e2c2697276412ab073c49d08012e0db191550b4a8e7faa20556ce364cee7",
           "claim": "start_login 取得 writer 並建立獨立登入執行緒。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5326,
-          "end_line": 5347,
-          "excerpt_sha256": "7ab2ae92169a24d947067bf72db6864d0023fbd035008491efd1cd7e96c0efee",
+          "line": 7778,
+          "end_line": 7801,
+          "excerpt_sha256": "a0bc6b0c69d7737f4791836d4a31c222c42eea36e5d9de11bd1efd241e9fc1a5",
           "claim": "start_op 建立或取得該 epoch 的 OpRunner，呼叫 run。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6054,
-          "end_line": 6057,
-          "excerpt_sha256": "301d5a1fd9d2652d2196c34e63c3b70888303b0bef3df28cf7f2887b9d40b8b0",
+          "line": 8823,
+          "end_line": 8837,
+          "excerpt_sha256": "f707057d8a4458944c271ae96d5a81c2bcdf709d8adedff2150d7df90762615f",
           "claim": "Reply 效果由執行器寫回請求的回覆通道。"
         }
       ]
@@ -126,36 +126,43 @@
       "sublabel": "SessionCore、actor",
       "type": "backend",
       "overview_component": "session-actor",
-      "responsibility": "每個 session 的 actor 管理連線世代、狀態、quiet、READY 再確認與救援計畫；內部每秒 Tick 及計時器觸發後續效果。狀態轉換只在此處收斂，外部工作回報 LoginFinished 或 OpFinished。",
+      "responsibility": "每個 session 的 actor 管理連線世代、狀態、quiet、READY 再確認與救援計畫；只在下一個期限到時醒來檢查，閒置時不每秒輪詢。狀態轉換只在此處收斂，外部工作回報 LoginFinished 或 OpFinished。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/actor.rs",
-          "line": 478,
-          "end_line": 494,
-          "excerpt_sha256": "53d91c3f7e042e224b357fc9db14d34681fc9a414dc76cc639e5256075f30da7",
+          "line": 620,
+          "end_line": 646,
+          "excerpt_sha256": "b76164d765651f57f773df7c7ea7f453196d455cf672e9ede3990baa1f407a25",
           "claim": "每 session 一條 actor thread；先執行啟動效果，再進入事件迴圈。"
         },
         {
           "path": "crates/sw-core/src/actor.rs",
-          "line": 543,
-          "end_line": 558,
-          "excerpt_sha256": "f6771d4cd2557e68a202667d5d1fac32a5a06b6b51d10ca29798c886cbfd6d4d",
-          "claim": "actor 迴圈每秒自行派送 Tick，並非 SessionManager 傳入。"
+          "line": 744,
+          "end_line": 782,
+          "excerpt_sha256": "f5eaf263f40f11b923f7de6b16165c2072551ed519d5c500358a3b334e61b46b",
+          "claim": "actor 依下一個真正期限醒來檢查，另有保底間隔；不再固定每秒醒來。"
         },
         {
           "path": "crates/sw-core/src/actor.rs",
-          "line": 777,
-          "end_line": 788,
-          "excerpt_sha256": "fbea542809495e1a4007532de51670dbe7a5b10c318e64f5ce7bc00dc9b7f6a8",
+          "line": 1251,
+          "end_line": 1257,
+          "excerpt_sha256": "64d4bfd022d44e4f6f75fe3587f7babb844bf283f04f54989e75d2911f88be22",
           "claim": "SessionCore 處理事件後，actor 依序將非 Schedule 效果交給執行器。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 1556,
-          "end_line": 1580,
-          "excerpt_sha256": "81fa4890b43203ef73c91e41b33d5b118f16393d28e5f4103e623d443e4c0c2f",
-          "claim": "OpFinished、LoginFinished、Timer 與 Tick 各自交給對應的狀態收斂函式。"
+          "line": 2092,
+          "end_line": 2133,
+          "excerpt_sha256": "4e09e2b715f9003f22ac13fd98e0007e539fdb70a74fe84ddd6df550deb273ad",
+          "claim": "OpFinished、RecoveryStart、LoginFinished 與 Timer 各自交給對應的狀態收斂函式。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 8654,
+          "end_line": 8671,
+          "excerpt_sha256": "e5e0b1042c558709cda8277d4fde10234fee2d883983abb4a86c2908038ea249",
+          "claim": "next_tick_deadline 只收集真正有工作的期限，沒有期限就不定時醒來。"
         }
       ]
     },
@@ -165,21 +172,21 @@
       "sublabel": "login_fsm",
       "type": "backend",
       "overview_component": null,
-      "responsibility": "執行 Probe 或 EnsureReady：prompt 探測、帳密登入或 console 解鎖、post_login_cmd、nonce 與 prompt 驗證；共用 bridge 的 RX 視窗與 writer，完成直接回報 actor。login_run.rs 提供協調型別，實際結果收斂在 SessionCore。",
+      "responsibility": "執行 Probe、EnsureReady 或已解鎖 console 的被動確認：prompt 探測、帳密登入或 console 解鎖、post_login_cmd、nonce 與 prompt 驗證；共用 bridge 的 RX 視窗與 writer，完成直接回報 actor。login_run.rs 提供協調型別，實際結果收斂在 SessionCore。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 148,
-          "end_line": 158,
-          "excerpt_sha256": "e2f6b3ab20d58c8082e423ec64d9b8adcec17796ab6625a23253b4b8366121a4",
-          "claim": "run_login_plan 分派 probe_ready 或 ensure_ready；無計畫或帳密未解析時不 TX。"
+          "line": 209,
+          "end_line": 228,
+          "excerpt_sha256": "050c3b171db3ef80ca2beab1500320eb38e1887810e5bc3f08e787918238ad21",
+          "claim": "run_login_plan 分派 probe_ready、ensure_ready 或已解鎖 console 的被動確認；無計畫或帳密未解析時不 TX。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5392,
-          "end_line": 5414,
-          "excerpt_sha256": "871ec89cfe3ee4f158697c084abb1eb14d45f16086a9d2a335628dff079ebd86",
+          "line": 7882,
+          "end_line": 7914,
+          "excerpt_sha256": "a707242b1c07ecb47570e4940b557197930061748d3223a098344a4e574720d9",
           "claim": "登入執行緒建立 LoginIo，以 LoginProbe 執行計畫，再送 LoginFinished。"
         },
         {
@@ -197,27 +204,27 @@
       "sublabel": "OpRunner",
       "type": "backend",
       "overview_component": "execute",
-      "responsibility": "執行 READY recover 的救援鍵、self-test nonce probe 與 reboot 命令，透過同一 TxWriter 送出；完成以 OpFinished 回 actor。reboot 後重新登入由 actor 的登入工作負責，OpRunner 不承接 RebootRecovery。",
+      "responsibility": "執行 READY recover 的救援鍵、self-test probe 與 reboot 命令，透過同一 TxWriter 送出；完成以 OpFinished 回 actor。reboot 後重新登入由 actor 的登入工作負責，OpRunner 不承接 RebootRecovery。",
       "basis": "observed",
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 124,
-          "end_line": 132,
-          "excerpt_sha256": "8f27d3d0aa3b12bd455181479630b51f1bb86d4d5aa65f23470c8eef9e09f734",
+          "line": 205,
+          "end_line": 211,
+          "excerpt_sha256": "b133b15bcf042f8a2b4fb08d450793bb1b85dea090659cf14609b1d6e45420dc",
           "claim": "操作工作執行完畢後，將 outcome 與 RX watermark 以 OpFinished 回報。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 383,
-          "end_line": 404,
-          "excerpt_sha256": "32e3f6e536ce79d9429f34e6b7203d406091f0c6c2fd5a20efa060a43a5803cd",
+          "line": 636,
+          "end_line": 656,
+          "excerpt_sha256": "a5b91b746b9e410369c4e27e66148c3fe2bb90a5da093bc7c09b826da86e6a22",
           "claim": "Recover 走 recover_after_failure，SelfTestProbe 走 run_self_test_probe。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 413,
-          "end_line": 415,
+          "line": 693,
+          "end_line": 695,
           "excerpt_sha256": "fb681b004aa9ed17f4fb2a76647536aa431488c8d4470a42320834f3e91a4044",
           "claim": "RebootRecovery 不由 OpRunner 承接，明確交由 actor 的登入 run 驅動。"
         }
@@ -234,30 +241,30 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 691,
-          "end_line": 715,
-          "excerpt_sha256": "22c17df2ec107df5c8b17d4006d7fc8bc2d4a72316facf390e366baa37735ee3",
+          "line": 9216,
+          "end_line": 9244,
+          "excerpt_sha256": "e1c03b4f1d56c93a5858c780146e53888ef1affe74c1254bd7ce255986815d90",
           "claim": "IoWorker 拆分讀寫 handle，啟動 reader 與 TxWriter。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1089,
-          "excerpt_sha256": "4f9ac4854148b640598ecc0af9b2f08cfbbdff05001d33f3c9fa91eb53ab6c83",
+          "line": 1912,
+          "end_line": 1934,
+          "excerpt_sha256": "b8bafdc578441cbd6db2e330cc2199c5e8846a9041b7812088f413adb4401771",
           "claim": "writer 以 FenceSubmitGate 呼叫 write_gated，提交時重驗許可。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 526,
-          "end_line": 535,
-          "excerpt_sha256": "d2fce80e8193eaa6eb168d75cb3b5330be3c3359a8cd97f07e434fbbcee6b8ae",
+          "line": 8919,
+          "end_line": 8938,
+          "excerpt_sha256": "87cc0c7a09422834c111edbe44be936ae3858824004efc0d28479fd78911529b",
           "claim": "reader 更新 RxShared 並將 RX 推往 console hub。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 546,
-          "end_line": 557,
-          "excerpt_sha256": "00af6379dae6dc13d8d1494cda1bbe8c7e46c14e264d6b6de7baf85e979b2632",
+          "line": 8954,
+          "end_line": 8965,
+          "excerpt_sha256": "66a9815952493cee9afab98808c24526c80326334a45ccad759007487c5164b5",
           "claim": "reader 將 UartRxChunk 送往 actor 的 data lane。"
         }
       ]
@@ -272,16 +279,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1085,
-          "excerpt_sha256": "205c2baddd95e399989ecd02e8fd4db8cf118269a23b96c61db6979081456eee",
+          "line": 1926,
+          "end_line": 1930,
+          "excerpt_sha256": "1fff3f56deda82fffa98771b00ea3ed641638b5dd0717e8c51a3ddc7d155cc15",
           "claim": "主機 writer 將 payload 寫往 SerialWriter。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 486,
-          "end_line": 492,
-          "excerpt_sha256": "3fb37b96f55c4d0ead7487d3e95e7633aac5c07c42a7d1c35c91ad02811e240e",
+          "line": 8438,
+          "end_line": 8475,
+          "excerpt_sha256": "4b3129ef267c27a34ebe243134fddc29016c9a46473c9ffc4e85c3378c851600",
           "claim": "主機 reader 自序列埠讀取裝置 RX。"
         }
       ]
@@ -298,36 +305,36 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 60,
-          "end_line": 67,
+          "line": 65,
+          "end_line": 72,
           "excerpt_sha256": "f1bed5b0f5736b451f8549020b2c55162313dd4749c3e80faa071192641fe027",
           "claim": "session attach 對應 session.attach；self-test 是獨立入口。"
         },
         {
           "path": "crates/sw-pal/src/rpc_transport/posix.rs",
-          "line": 52,
-          "end_line": 65,
+          "line": 94,
+          "end_line": 107,
           "excerpt_sha256": "3d67d02e39b0099875b3a97786b0f8cc1d2bb79d91485ff584c5b98eb9efe060",
           "claim": "POSIX RPC connector 可連 Unix socket 或 TCP。"
         },
         {
           "path": "crates/sw-pal/src/rpc_transport/windows.rs",
-          "line": 51,
-          "end_line": 68,
+          "line": 53,
+          "end_line": 70,
           "excerpt_sha256": "7234530656f2aa1aa3c8f86e0389a363b1ac74572e14a33323ec3477ee25e3fb",
           "claim": "Windows RPC connector 僅接受 TCP，Unix endpoint 回 Unsupported。"
         },
         {
           "path": "crates/sw-cli/src/lib.rs",
-          "line": 124,
-          "end_line": 129,
+          "line": 128,
+          "end_line": 133,
           "excerpt_sha256": "80cce65fe70aaa3c8a41c73a2428f8899aae4172bacea30da94d9b2f3a69b768",
           "claim": "CLI 以 native_backend 是否為 Win 決定預設 endpoint 是否 TCP，再解析 RuntimePaths。"
         },
         {
           "path": "crates/sw-proto/src/runtime_paths.rs",
-          "line": 247,
-          "end_line": 264,
+          "line": 311,
+          "end_line": 328,
           "excerpt_sha256": "472c22712830e243372eadea7bd2e6327bc798a18f35c292a4a1b1c0c5680397",
           "claim": "預設 socket 路徑為 serialwrapd.sock；明確 endpoint 優先，Windows 預設 loopback TCP，其餘用 socket。"
         }
@@ -344,15 +351,15 @@
       "evidence": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 995,
-          "end_line": 1000,
+          "line": 1011,
+          "end_line": 1016,
           "excerpt_sha256": "05f774372b39a134192fe93bb7f9552e99de2207017b73ee82a4aa55d176d084",
           "claim": "session.attach 檢查 selector 後建立 SessionAttach 請求。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 777,
-          "end_line": 789,
+          "line": 786,
+          "end_line": 798,
           "excerpt_sha256": "545b5280245b7045798edfa8667c21b28cb098d3d6d78bef409c2f661319e8ba",
           "claim": "Service 實際呼叫 manager.resolve 與 route_with_selector；查無則回 SESSION_NOT_FOUND。"
         }
@@ -369,36 +376,36 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 2044,
-          "end_line": 2052,
+          "line": 2832,
+          "end_line": 2840,
           "excerpt_sha256": "37a9eee2c62817aa8a84d396b966606fd418a459360b089fa9359b30a2cc69f2",
           "claim": "manager 取得該 session 的 actor，呼叫 actor.request。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3257,
-          "end_line": 3259,
+          "line": 4780,
+          "end_line": 4782,
           "excerpt_sha256": "ca6327b6524c5684d1b4265945fb0542f43e5bae9ce6d0f625b30f7ed1d02eaa",
           "claim": "SessionAttach 清帳密告警旗標，再呼叫 attach_request。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3536,
-          "end_line": 3556,
+          "line": 5107,
+          "end_line": 5127,
           "excerpt_sha256": "17ce792eb89f735d6655f655f9f44aab8c2c27e129c216b6ba76b79265c17d13",
           "claim": "未綁裝置回 DEVICE_NOT_BOUND；RELEASED 的 session.attach 回 released 並建議 device_attach。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3558,
-          "end_line": 3580,
+          "line": 5129,
+          "end_line": 5151,
           "excerpt_sha256": "32b93f41d7c169bd428d6d5be35961c7fd9c0ff70b4b0c3f6e59cf9b396bb1d7",
           "claim": "FLASHING 與 drain 等恢復中狀態分別拒絕為 FLASHING_BUSY 或 SESSION_RECOVERING。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3649,
-          "end_line": 3661,
+          "line": 5229,
+          "end_line": 5241,
           "excerpt_sha256": "3278a34317d2897a931f7f7d2a73abaed3fce9773f8538c8bd06900fc12bcd0a",
           "claim": "既有 bridge 的 ATTACHED 非 passthrough 且無 human lease 時重探；其餘按狀態回覆。"
         }
@@ -415,30 +422,30 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3681,
-          "end_line": 3697,
-          "excerpt_sha256": "694f33ba30034b5cdd936a59bf5ca34f8b1305832c802aa2ffb279a2ded64ea1",
+          "line": 5261,
+          "end_line": 5281,
+          "excerpt_sha256": "dc1129777d359968976ef3a63f1b06dbe242c76451c344a20068a9f07e0f53c1",
           "claim": "session.attach 的裝置不在線時轉 DETACHED 並回 DEVICE_NOT_FOUND；在線才取實際路徑。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 3710,
-          "end_line": 3732,
-          "excerpt_sha256": "7edf61892f9a8298afc9753e5fbe64ae8e04914b2de96ee4a39a7928d202ecfa",
+          "line": 5294,
+          "end_line": 5319,
+          "excerpt_sha256": "d9452baa687b811fc35bb733eaaebc94991afa9d2d19289447f5a4306bbfd921",
           "claim": "actor 記錄 pending attach 與世代，再發出 OpenBridge。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6072,
-          "end_line": 6083,
-          "excerpt_sha256": "3a95dda519617ed88f1ecc51724768e6f226ca2bf0958710189cd78dba7025cd",
+          "line": 8879,
+          "end_line": 8894,
+          "excerpt_sha256": "f80e2cb31ae0612320d76fc1f8f9f0decae103b5cb03e9c024d65df885fd0291",
           "claim": "執行器接 OpenBridge 後提交開埠工作。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5088,
-          "end_line": 5107,
-          "excerpt_sha256": "212bdb5d99f52a5691f3ddf866541b27f6f383611b7d50c195b8a7807a708b05",
+          "line": 7469,
+          "end_line": 7488,
+          "excerpt_sha256": "75520015462a3d6e37091017f1276c46fe7f25e79a02d614ebac94e71dd40121",
           "claim": "開埠工作先檢查 holder，再呼叫 serial.open_exclusive。"
         },
         {
@@ -475,58 +482,58 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5183,
-          "end_line": 5204,
-          "excerpt_sha256": "1f27319ee160a853947a0c44e44028ff181d1b2ef74250f3cc4ab6fd3ba9a326",
+          "line": 7582,
+          "end_line": 7617,
+          "excerpt_sha256": "4be29656d227a34e98a4a1dbdd57733052fe59862989957195c6efc456e01c86",
           "claim": "開埠工作建立新 RX 視窗，使用已開 handle 啟動 IoWorker。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5479,
-          "end_line": 5482,
+          "line": 8077,
+          "end_line": 8080,
           "excerpt_sha256": "6cb2ccdabe85ed65b913bd52284629a5c5bb42b4d22196a00ecb15758ac5a147",
           "claim": "開埠工作者送 BridgeOpened，帶回成功或失敗結果。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5368,
-          "end_line": 5370,
+          "line": 7724,
+          "end_line": 7726,
           "excerpt_sha256": "be31eb64df6f51ce8616838942afc8d4456ba1f3278b5e5f132d7c4d3483fce1",
           "claim": "actor 接手 console endpoint 並記錄目前 conn_epoch。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5423,
-          "end_line": 5427,
-          "excerpt_sha256": "ef9b43fb8b13023ce742f8471f4a8fb0ceabc0787f37acb7009ffcff174cd05c",
-          "claim": "passthrough 或非 command-capable profile 接上 bridge 後停 ATTACHED。"
+          "line": 7783,
+          "end_line": 7794,
+          "excerpt_sha256": "ecc6e77a294d8c79f834e11657097d29cb64856004da37783c686584e3aaab75",
+          "claim": "passthrough 或非 command-capable profile 接上 bridge 後停 ATTACHED；動態偵測停在 bootloader 時另記 BOOTLOADER_STUCK。"
         },
         {
           "path": "crates/sw-proto/src/config_types.rs",
-          "line": 68,
-          "end_line": 70,
+          "line": 108,
+          "end_line": 110,
           "excerpt_sha256": "ada69edc4778c3688c2f00604544ad62c65d2ad330f11c386ccc7f334a5c6b79",
           "claim": "command_capable 由 ready_probe 去除空白後是否非空決定。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 4187,
-          "end_line": 4203,
-          "excerpt_sha256": "32c6e6b153adcc8b833f082b8d5ccacc24746a7b533c1b55b3c1996a27622871",
+          "line": 6021,
+          "end_line": 6038,
+          "excerpt_sha256": "6ffa5b16aebba1413c5a86cbedd07f8f69e03d8759ab6d3c28b68e7d082b511b",
           "claim": "有 pending attach 的 BridgeOpened 先發 Persist(Unreleased)，不立即採用 bridge。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6262,
-          "end_line": 6270,
+          "line": 9085,
+          "end_line": 9093,
           "excerpt_sha256": "cc50d7016cae2d97e95210543dfa1a63fcf05bed3ef42746a76dcf5d98e91678",
           "claim": "持久化工作者提交後，實際以 StateCommitted 回報 actor。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 2589,
-          "end_line": 2603,
-          "excerpt_sha256": "8595183c091f5101f66151b84b3cfc670b06b8a19ca06d982a8f8858ae5d8f5f",
+          "line": 3731,
+          "end_line": 3763,
+          "excerpt_sha256": "e66224b05abd51c733dc85964acf6c1773149e4eb58edc6b0292c747951a627f",
           "claim": "落盤成功才轉 ATTACHING、採用 bridge，且將原 RPC 回覆插在 StartLogin 效果之前。"
         }
       ],
@@ -543,35 +550,35 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5436,
-          "end_line": 5458,
+          "line": 7803,
+          "end_line": 7825,
           "excerpt_sha256": "26a939e9de33c17f136585b8742cf2cbfa5a6458d0f8caf60b850ef6225d5067",
           "claim": "quiet 擋住時不 probe，帳密未解析時留 ATTACHED 並告警。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5461,
-          "end_line": 5473,
-          "excerpt_sha256": "99fe03b9aab0e5f97f6aaba5cdb62314776134090d2c77bb1a716f5267b5e14c",
+          "line": 7828,
+          "end_line": 7841,
+          "excerpt_sha256": "62450359b02486c6aa0bc9aa27c995fab26bb52a4cd1c557359d54d9156487a9",
           "claim": "有效登入計畫記錄 LoginRun 與世代，產生 StartLogin 效果。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 127,
-          "end_line": 144,
-          "excerpt_sha256": "e3bc9a3319a38738858ea54f1f01f4db2ccfeb59823b46614d9ee7c8b86626c0",
-          "claim": "需要登入且帳密可用時選 EnsureReady，否則選 Probe；宣告但未解析的帳密另行早退。"
+          "line": 174,
+          "end_line": 205,
+          "excerpt_sha256": "6429a45aed9a18ba095b72119cb5f89a75e85acefff400fe6cddf91eef774c84",
+          "claim": "需要登入且帳密可用時選 EnsureReady，否則選 Probe；宣告但未解析的帳密早退，console unlock 缺秘密時改走被動確認。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6210,
-          "end_line": 6214,
+          "line": 9009,
+          "end_line": 9013,
           "excerpt_sha256": "c8a25f2ec21e22e6d7af96cb9392afa208beb2872b470d7bebbe8f0f2ff9eb3e",
           "claim": "StartLogin 效果由執行器轉給 start_login。"
         }
       ],
       "condition": "bridge 已接手、profile 可執行命令且非 passthrough，quiet 或帳密狀態未阻止登入。",
-      "note": "依計畫選 Probe 或 EnsureReady；quiet 合成 PROMPT_UNAVAILABLE，帳密缺漏為 CREDENTIALS_UNRESOLVED，兩者均零 probe TX、停 ATTACHED。console unlock 對 quiet 的例外見後續靜默分支。"
+      "note": "依計畫選 Probe 或 EnsureReady；quiet 合成 PROMPT_UNAVAILABLE，帳密缺漏為 CREDENTIALS_UNRESOLVED，兩者均零 probe TX、停 ATTACHED。console unlock 缺秘密時只確認 console 是否已解鎖；其 quiet 例外見後續靜默分支。"
     },
     {
       "id": "launch-login",
@@ -583,21 +590,21 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5384,
-          "end_line": 5407,
-          "excerpt_sha256": "52bf6d10af6ed6fe72a98eea60aa7388525014c8096720b65da4cde03ac0809a",
+          "line": 7847,
+          "end_line": 7892,
+          "excerpt_sha256": "361864b6d59339d45f877c3d616477d4e59fdf2953b01213b6aa8bcb03129c71",
           "claim": "執行器建立登入 thread，以 LoginProbe 類別呼叫 run_login_plan。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 148,
-          "end_line": 157,
-          "excerpt_sha256": "50cbec273aa5cc6def651cb0ae6bbf596a62fd8d44cec7da1d6fbd08d725bebb",
-          "claim": "登入工作依計畫分派 Probe 或 EnsureReady。"
+          "line": 209,
+          "end_line": 227,
+          "excerpt_sha256": "fe40e7d2140208a9b802633c61010d2d0a4e19c39ea88f442f2491c74ab0689f",
+          "claim": "登入工作依計畫分派 Probe、EnsureReady 或已解鎖 console 的被動確認。"
         }
       ],
       "condition": "前一步產生有效的 StartLogin。",
-      "note": "此登入執行緒由效果執行器直接啟動，不經 OpRunner；自動重探及 reboot recovery 共用此入口。"
+      "note": "此登入執行緒由效果執行器直接啟動，不經 OpRunner；自動重探、人工重探及 reboot recovery 共用此入口。"
     },
     {
       "id": "login-io",
@@ -609,70 +616,77 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 520,
-          "end_line": 524,
-          "excerpt_sha256": "fb9d13b1f6e8b94d5aa1bb6a7f9a74f0f30c9f42276e0d7fff795e845c0bd7e7",
-          "claim": "prompt probe 清 RX 後送空行，等待 prompt_regex。"
+          "line": 853,
+          "end_line": 875,
+          "excerpt_sha256": "7dccf4d86bc7aef76581e73936f05022e245c0dd440f303742af67d3cb8c32b7",
+          "claim": "prompt probe 清 RX 後送空行，從本步邊界等 prompt；未命中也先看尾行是否為 bootloader。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 254,
-          "end_line": 274,
-          "excerpt_sha256": "f3905fe93a75603b305a8f2cb0e66536e10e123ef1324ab3ef4636c782f3f079",
+          "line": 378,
+          "end_line": 399,
+          "excerpt_sha256": "871a6031f7d1232a3eb2dcdbadfc8c88ceea28cd8f402322737c7b0ffebe0bde",
           "claim": "EnsureReady 先處理 console unlock，否則探測 prompt、必要時登入，再 finalize_ready。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 630,
-          "end_line": 649,
-          "excerpt_sha256": "d89d359db5d2ee21ef3d067085762f78cb07ca11f041a3f58c1483515a4a71b2",
-          "claim": "登入依 login_regex 送 username，依 password_regex 送密碼並等待 prompt。"
+          "line": 1041,
+          "end_line": 1072,
+          "excerpt_sha256": "4f16585a9fd60248f5440a3232841d30de3205ce438d223d38f2c9a8dd4181c8",
+          "claim": "登入依序送帳號、等密碼提示、送密碼再等 prompt；送密碼前先排除 bootloader 尾行。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 503,
-          "end_line": 505,
-          "excerpt_sha256": "b773e2c0012f2d9ca34f26af3a3dca12800651e72e4aa7a0c3dca9d705b22c56",
-          "claim": "密碼使用 system:secret，log=false。"
+          "line": 686,
+          "end_line": 712,
+          "excerpt_sha256": "0d03609341ca065e4f3c085868aee77bba379cccd1f01ce15ed272ed975997e9",
+          "claim": "密碼先寫只含長度的 WAL 稽核，再以 system:secret、log=false 送出；稽核寫不進去就不送。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 539,
-          "end_line": 552,
-          "excerpt_sha256": "3a254f0349e2d95d21200119ffbac2e64c69187fc9155fe2e383a39edcd82dab",
-          "claim": "post_login_cmd 前檢查是否仍在 login，送出後等 prompt，逾時回 POST_LOGIN_CMD_TIMEOUT。"
+          "line": 895,
+          "end_line": 918,
+          "excerpt_sha256": "056a5f48bc7a8b112c65a3628fd201e0798abfadf0e53a4917fab79b94245a3a",
+          "claim": "post_login_cmd 前檢查是否仍在 login 或 bootloader，送出後等 prompt，逾時回 POST_LOGIN_CMD_TIMEOUT。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 554,
-          "end_line": 576,
-          "excerpt_sha256": "c7bc5c1c515c6dc78cd7293ab82bafcf2ad9dbc171a95810655778dd7e66b534",
-          "claim": "ready_probe 置換 nonce，等待 nonce 再等 prompt；預設 console unlock probe 使用整行 nonce 樣式。"
+          "line": 920,
+          "end_line": 972,
+          "excerpt_sha256": "bb54f1ce4f6c2e3778ca06b574132923860af046ffa3b38f0d35d8b07f7ceb27",
+          "claim": "ready_probe 置換 nonce，等待 nonce 再等 prompt；nonce 命中時尾行是 bootloader 就不採用。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 696,
-          "end_line": 715,
-          "excerpt_sha256": "a8317e522f3aa4d5c636ca3109fe4c14d3d8049ea52c3f56a21ad4c86ba2f73e",
+          "line": 1155,
+          "end_line": 1183,
+          "excerpt_sha256": "4d202050432e451c071b6612f43138be6a31f07bff5f0bfb852530a5190e0f1c",
           "claim": "console unlock 先等靜默、排除 bootloader，再決定是否送辨識空行。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 721,
-          "end_line": 730,
-          "excerpt_sha256": "a4541003ffba706bf54abc490be0b25c75902f86436d434e258d368252999205",
+          "line": 1189,
+          "end_line": 1206,
+          "excerpt_sha256": "8d07d1a4842903af35dbee4612de23de6562e25e9add3b32636490c91f294d66",
           "claim": "無可用 prompt 且仍靜默時才送解鎖秘密，最後進 finalize_ready。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 361,
-          "end_line": 366,
+          "line": 530,
+          "end_line": 535,
           "excerpt_sha256": "8bc326e65c921a37e5b9c9f4f383bc2c03eb63190779a36045e09ca4feef7c42",
           "claim": "登入 TX 將工作送 writer，等待回條並 settle。"
+        },
+        {
+          "path": "crates/sw-core/src/login_fsm.rs",
+          "line": 419,
+          "end_line": 425,
+          "excerpt_sha256": "fe689b514feda652697f72a89363d0d1305af1e24c11bf6c9bf17660c1f274cc",
+          "claim": "尾行是 bootloader 就以 BOOTLOADER_STUCK 結束，不再送任何登入步驟。"
         }
       ],
       "condition": "登入計畫執行中；帳密登入、post_login_cmd、console unlock 各依 profile 與 RX 判定是否需要。",
-      "note": "箭頭概括多輪 TX 與 RX 等待。一般路徑先空行找 prompt，必要時帳密登入，然後 post_login_cmd、nonce、prompt；秘密不寫 TX payload 日誌。console unlock 先被動等靜默且排除 bootloader；既有 prompt 可直接進驗證，否則才空行辨識或送解鎖秘密。"
+      "note": "箭頭概括多輪 TX 與 RX 等待。一般路徑先空行找 prompt，必要時帳密登入，然後 post_login_cmd、nonce、prompt；每步送出前都排除 bootloader 尾行，命中即以 BOOTLOADER_STUCK 結束。秘密只在 WAL 記長度，不記內容。console unlock 先被動等靜默；既有 prompt 可直接進驗證，否則才空行辨識或送解鎖秘密。"
     },
     {
       "id": "write-login",
@@ -684,15 +698,15 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1089,
-          "excerpt_sha256": "4f9ac4854148b640598ecc0af9b2f08cfbbdff05001d33f3c9fa91eb53ab6c83",
+          "line": 1912,
+          "end_line": 1934,
+          "excerpt_sha256": "b8bafdc578441cbd6db2e330cc2199c5e8846a9041b7812088f413adb4401771",
           "claim": "writer 經提交閘門執行 SerialWriter::write_gated。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 474,
-          "end_line": 490,
+          "line": 650,
+          "end_line": 666,
           "excerpt_sha256": "8b9c47c9c1e50febc5e5e7ee8396391dce82aa0073a6a8271ced4714b9e6a334",
           "claim": "登入 payload 補換行，未提交、取消及 fence 拒絕分別收斂，不把失敗視為成功 TX。"
         }
@@ -710,24 +724,31 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 486,
-          "end_line": 502,
-          "excerpt_sha256": "4fa6dafc0b90c78a23fbe3b3940fdc3b929e0f5658ff78de65efd5389a4d4ea2",
-          "claim": "reader 讀取裝置 bytes 並先寫 RX WAL。"
+          "line": 8719,
+          "end_line": 8732,
+          "excerpt_sha256": "cf77d021ce912225752c2c65229c7b169654d9bb7fe5dc5cb1b6d7c2b95245a2",
+          "claim": "reader 讀到的 bytes 先遮罩密碼回顯，再交付後續發布。"
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 526,
-          "end_line": 535,
-          "excerpt_sha256": "d2fce80e8193eaa6eb168d75cb3b5330be3c3359a8cd97f07e434fbbcee6b8ae",
+          "line": 8919,
+          "end_line": 8938,
+          "excerpt_sha256": "87cc0c7a09422834c111edbe44be936ae3858824004efc0d28479fd78911529b",
           "claim": "reader append RX 到 RxShared，再推送 console。"
         },
         {
           "path": "crates/sw-core/src/login_fsm.rs",
-          "line": 508,
-          "end_line": 516,
-          "excerpt_sha256": "3fafaf015de6800633dc7f11460322adc27bdc2cbc63928dca04895e682182e7",
-          "claim": "登入工作在共享 RX 視窗等待 regex，可因匹配、逾時或取消結束。"
+          "line": 755,
+          "end_line": 787,
+          "excerpt_sha256": "6a3d0494f02285c183574deab00e967400ed0cee76c22abe282da6bac33d9e48",
+          "claim": "登入工作在共享 RX 視窗等待 regex，先比清理後文字再比原文；可因匹配、逾時或取消結束。"
+        },
+        {
+          "path": "crates/sw-core/src/uart_bridge.rs",
+          "line": 9128,
+          "end_line": 9130,
+          "excerpt_sha256": "fee000d63ff125ada71bc133df1ac0528ec2c22b1d9530f84f46e590e421f843",
+          "claim": "RX 寫入 WAL，方向 RX、來源 device。"
         }
       ],
       "condition": "裝置有 RX；若沒有符合的回應，登入工作以等待逾時收斂。",
@@ -743,35 +764,42 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5404,
-          "end_line": 5414,
-          "excerpt_sha256": "8cff514ed195c9d3b7ad0ae39b1377d0bf65fc6d11aa3d42b8ede7ca5a6bed44",
+          "line": 7906,
+          "end_line": 7914,
+          "excerpt_sha256": "0ea4ff6dedf03ecc66c4859874aaa1230777df23a16310a3ff9e4893b5d3b5b0",
           "claim": "登入工作完成後直接送 LoginFinished，附 epoch、fsm_gen 與 RX watermark。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5586,
-          "end_line": 5594,
+          "line": 8005,
+          "end_line": 8013,
           "excerpt_sha256": "aecf519deb8c906d053afd9fdd113cf496c664faf4c3cd6daa6ff945e430ae17",
           "claim": "actor 只接受與目前 login_run 的 epoch、fsm_gen 相符的結果。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5673,
-          "end_line": 5697,
-          "excerpt_sha256": "3c098a6a77909031f531a708711256c743658f7274ce507515a9271d4f67ff1d",
-          "claim": "attach 的例外走 LoginFailed 停止；Ready 採用 bridge、轉 READY、註冊佇列並確認就緒。"
+          "line": 8094,
+          "end_line": 8121,
+          "excerpt_sha256": "daa4b34015246dc2a036b0814d3dfd65f831110d9f4a772d8e4009cee6782367",
+          "claim": "attach 的例外走 LoginFailed 停止；Ready 採用 bridge、轉 READY、重置重探進度並確認就緒。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5699,
-          "end_line": 5721,
-          "excerpt_sha256": "d99c9438d42bedbcef565e995e5fb23ed31259c1a1836ceb22130fc2d17fb45c",
-          "claim": "NotReady 留 ATTACHED；完整登入 Failed 的 attach 路徑停止 bridge，既有 bridge 重探失敗仍留 ATTACHED。"
+          "line": 8132,
+          "end_line": 8174,
+          "excerpt_sha256": "5842441612a1accd50a3c632d2cba09759d929c2b9f3d9dcb0d6824907c77509",
+          "claim": "NotReady 留 ATTACHED；Failed 若屬 prompt、登入或 bootloader 類，首次 attach 也保留 bridge 停 ATTACHED，其餘才停止 bridge。"
+        },
+        {
+          "path": "crates/sw-core/src/login_fsm.rs",
+          "line": 87,
+          "end_line": 113,
+          "excerpt_sha256": "28b240c47912fd700e3a924a70a9544b28d30047a893f7624570286138fa3dbb",
+          "claim": "列出首次 attach 保留 bridge 的失敗碼；I/O 與未知失敗不在其中。"
         }
       ],
       "condition": "本次登入工作結束，且結果尚屬有效世代。",
-      "note": "Ready 才轉 READY；NotReady 留 ATTACHED 並保留錯誤。attach 的完整登入失敗或例外走關閉流程，與既有 bridge 重探失敗留 ATTACHED 不同；遲到的舊工作不再改狀態。"
+      "note": "Ready 才轉 READY；NotReady 留 ATTACHED 並保留錯誤。首次 attach 因 prompt、登入或 bootloader 類原因失敗時也保留 bridge、停 ATTACHED，讓 human console 手動處理；例外與未知失敗才走關閉流程。遲到的舊工作不再改狀態。"
     },
     {
       "id": "ready-notify",
@@ -783,22 +811,22 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5682,
-          "end_line": 5697,
-          "excerpt_sha256": "6306e337780fd7de82712fbc434f04b1b8b3620d13b18888b8f59160526a2f41",
-          "claim": "成功後轉 READY、註冊佇列、重置 reprobe、confirm_ready，產生 SessionReady 通知。"
+          "line": 8106,
+          "end_line": 8120,
+          "excerpt_sha256": "a2eb4b5df8e1479605da5cf21a98ac60747039b098f2cb046b1766999871285f",
+          "claim": "成功後轉 READY、重置重探進度、confirm_ready，產生 SessionReady 通知。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6429,
-          "end_line": 6437,
-          "excerpt_sha256": "2b247c81d8050b5deb338521fdf386b66cec92176e7a9ca3816cfb65f3cf942b",
-          "claim": "confirm_ready 同步清 Fence 的 quiet 與 reconfirm_pending。"
+          "line": 9288,
+          "end_line": 9300,
+          "excerpt_sha256": "af6993376cb7ffa66cff5a8b9ee96d7da3c77fca1495d5d323d602b4d98ea8bc",
+          "claim": "confirm_ready 清在途 human 行，並同步清 Fence 的 quiet 與 reconfirm_pending。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6273,
-          "end_line": 6275,
+          "line": 9096,
+          "end_line": 9098,
           "excerpt_sha256": "6024d7cddf0fce2c54ce2fcd10fd406cbc38dba549dc70efc0349a0effb1eb2d",
           "claim": "效果執行器把 ManagerNote 送往 manager 的 note 通道。"
         }
@@ -816,52 +844,52 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 546,
-          "end_line": 557,
-          "excerpt_sha256": "00af6379dae6dc13d8d1494cda1bbe8c7e46c14e264d6b6de7baf85e979b2632",
+          "line": 8954,
+          "end_line": 8965,
+          "excerpt_sha256": "66a9815952493cee9afab98808c24526c80326334a45ccad759007487c5164b5",
           "claim": "reader 直接向 actor data lane 送 UartRxChunk。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5841,
-          "end_line": 5865,
-          "excerpt_sha256": "aa81aa70d9404fd281d8935e61a0cf3f25441d3842263d375fed2ca86a65ec1e",
-          "claim": "passthrough RX 只重設安靜視窗；其他 RX 進 quiet 判定，banner 撤銷輸入並套用 quiet。"
+          "line": 8332,
+          "end_line": 8388,
+          "excerpt_sha256": "fe95c435308307ed0a3b6a65cc70cf31a0dfb12cd52e82326ab6880e252c8e67",
+          "claim": "passthrough RX 只重設安靜視窗；其他 RX 進 quiet 判定，banner 撤銷輸入並套用 quiet，但保留開機救援用的 agent lease。"
         },
         {
           "path": "crates/sw-core/src/quiet_gate.rs",
-          "line": 174,
-          "end_line": 193,
-          "excerpt_sha256": "cb054e92a783f52fb08e2e3a984c9ad1d4e2131149ca21e2926c9f5fd6635704",
+          "line": 228,
+          "end_line": 247,
+          "excerpt_sha256": "b3dbac56a32b0a3c707fd5697526ec8e256fb7231f5493c91b0ea16a030adce9",
           "claim": "非 passthrough 的 RX 見 boot banner 就解除證據等待並 arm quiet。"
         },
         {
           "path": "crates/sw-core/src/quiet_gate.rs",
-          "line": 200,
-          "end_line": 218,
-          "excerpt_sha256": "59dcb44a1be69edfdba90bff87245a20b32ffa8a652540c668159fd747fa53a9",
+          "line": 294,
+          "end_line": 312,
+          "excerpt_sha256": "8bfe6f9c0eb876d9196ff00b0df5d4870d8f31b552a7b087edeeae8c5d847023",
           "claim": "先排除 bootloader prompt，再以 login、prompt 或 boot_done_regex 解除 quiet。"
         },
         {
           "path": "crates/sw-core/src/quiet_gate.rs",
-          "line": 74,
-          "end_line": 100,
+          "line": 88,
+          "end_line": 114,
           "excerpt_sha256": "5522601862e108729cf2d268c64bdd5ec6a977aa82bf5ed2eafa72ccb2afa190",
           "claim": "arm 為 180 秒 quiet、首次 pending 起算 300 秒再確認；重臂不延期限，clear_quiet 不清 pending。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5884,
-          "end_line": 5908,
-          "excerpt_sha256": "9903d9b991b8a36d105be5855b6e9c0f03d2c4849cc035c8fea2c980b31f8288",
+          "line": 8407,
+          "end_line": 8433,
+          "excerpt_sha256": "7a28b5946996648e2f243388ff80239df02236928dc00b4c03158e0aff7c38c8",
           "claim": "quiet 同步至 Fence，阻擋 probe 時呼叫 sc30_cancel_login_run。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5933,
-          "end_line": 5951,
-          "excerpt_sha256": "028c777712bee4a55ded87732900e9fd786b4542c3ba0ba1525f7d46b141acc4",
-          "claim": "SC-30 取消登入等待並立即收斂，移除 attach／reprobe run 或收斂 auto／reboot run。"
+          "line": 8458,
+          "end_line": 8492,
+          "excerpt_sha256": "f3addb6055ed20dfe3cc7deeaca6c16234077f21dc22db88bf6987f503f04139",
+          "claim": "取消登入等待並立即收斂；尾行是 bootloader 時收斂為 BOOTLOADER_STUCK。"
         },
         {
           "path": "sw_core/session_manager.py",
@@ -872,14 +900,21 @@
         },
         {
           "path": "crates/sw-core/src/quiet_gate.rs",
-          "line": 24,
-          "end_line": 31,
+          "line": 27,
+          "end_line": 34,
           "excerpt_sha256": "824a3d94ca2a3a0f0ff0d4740d0fe1dc1abc69f09dbf9c0c8a911c1cbd7bd2ca",
           "claim": "quiet 為 180 秒、再確認期限 300 秒、最多 5 次，boot evidence 寬限為 60 秒。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 12111,
+          "end_line": 12143,
+          "excerpt_sha256": "beef414b9875afa6ed2d610d30295d1ca88b6e80b80ed4d846224a21e601da0c",
+          "claim": "ATTACHED 時每塊 RX 都檢查 bootloader 尾行；鎖定後要有離開 bootloader 的證據才恢復重探。"
         }
       ],
       "condition": "埠已開啟時收到 RX；quiet arm 僅限非 passthrough 且偵測到 boot banner，清除僅在既有 quiet 的完成訊號成立時。",
-      "note": "quiet 為 180 秒，READY 再確認首次起算 300 秒或最多 5 次；quiet 清除不等於解除 pending。Rust 在 quiet 阻擋 probe 時立即取消並收斂舊 run；實際對照的 Python 0.4.x arm 只遞增 login_gen、推 gate，沒有這個立即收斂動作。passthrough 不 arm quiet，RX 只重設其安靜起點。"
+      "note": "quiet 為 180 秒，READY 再確認首次起算 300 秒或最多 5 次；quiet 清除不等於解除 pending。banner 撤銷輸入，但保留 agent 為操作 bootloader 而開的救援 lease。ATTACHED 時尾行是 bootloader 即收斂為 BOOTLOADER_STUCK。Rust 在 quiet 阻擋 probe 時立即取消並收斂舊 run；Python 基線的 arm 只遞增 login_gen、推 gate，沒有這個立即收斂動作。passthrough 不 arm quiet，RX 只重設其安靜起點。"
     },
     {
       "id": "passthrough-ready",
@@ -891,28 +926,28 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6101,
-          "end_line": 6117,
-          "excerpt_sha256": "85c483c70bc9140740f90dcc2d939cfafc8b3cf4274f893627a4552050865e4a",
+          "line": 8790,
+          "end_line": 8807,
+          "excerpt_sha256": "109601d6db4fcfc885db3be640ffc2db9e9b1fb4c43ca0d894e80d80b3552694",
           "claim": "passthrough 在 ATTACHED、有 bridge、無 stop、flash 關閉且安靜滿額時轉 READY，發 SessionReady。"
         },
         {
           "path": "crates/sw-proto/src/constants.rs",
-          "line": 105,
-          "end_line": 106,
+          "line": 115,
+          "end_line": 116,
           "excerpt_sha256": "64b51185fa74875e41b53f6c1072c271628df0028fc1f8502b7df19a3638b1f2",
           "claim": "passthrough 安靜升級門檻為 30 秒。"
         },
         {
           "path": "crates/sw-core/src/actor.rs",
-          "line": 543,
-          "end_line": 558,
-          "excerpt_sha256": "f6771d4cd2557e68a202667d5d1fac32a5a06b6b51d10ca29798c886cbfd6d4d",
-          "claim": "actor 自身每秒派送 Tick，觸發安靜門檻判定。"
+          "line": 744,
+          "end_line": 782,
+          "excerpt_sha256": "f5eaf263f40f11b923f7de6b16165c2072551ed519d5c500358a3b334e61b46b",
+          "claim": "actor 在安靜期滿的期限醒來檢查，觸發安靜門檻判定。"
         }
       ],
       "condition": "替代分支：passthrough 停 ATTACHED，連續 30 秒沒有 RX、有 bridge、無 stop，且不在 flash probe／critical 期間。",
-      "note": "actor 的內部 Tick 進行轉態後，由效果執行器送 manager 通知。這是零登入、零 nonce probe 的就緒路徑，與下方非 passthrough 自動重探互斥。"
+      "note": "actor 在期限到時轉態，再由效果執行器送 manager 通知。這是零登入、零 nonce probe 的就緒路徑，與下方非 passthrough 自動重探互斥。"
     },
     {
       "id": "auto-reprobe",
@@ -924,66 +959,66 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6094,
-          "end_line": 6095,
+          "line": 8787,
+          "end_line": 8788,
           "excerpt_sha256": "c2103972d28ce56626a94347644a2814e3533c9cc6bc03711286504440ac058f",
-          "claim": "actor Tick 驅動 reboot_recovery_tick 與 reprobe_tick。"
+          "claim": "期限檢查驅動 reboot_recovery_tick 與 reprobe_tick。"
         },
         {
           "path": "crates/sw-core/src/reprobe.rs",
-          "line": 107,
-          "end_line": 128,
+          "line": 209,
+          "end_line": 230,
           "excerpt_sha256": "51c051efd3cf24b0d0154f95c2450fd45f9c87624c50e432291d0fbe74cf73d2",
           "claim": "重探排除裝置缺漏、RELEASED／FLASHING／ATTACHING／RECOVERING、passthrough 既有連線與未解析帳密。"
         },
         {
           "path": "crates/sw-core/src/reprobe.rs",
-          "line": 130,
-          "end_line": 150,
+          "line": 232,
+          "end_line": 252,
           "excerpt_sha256": "78e46b0a05abdadc140cc7c4d853544946c19b296bbedcc0f6fee1dc86c4bbf2",
           "claim": "重探額度耗盡、退避未到、quiet、boot evidence 等待或錯誤不符合時早退。"
         },
         {
           "path": "crates/sw-core/src/reprobe.rs",
-          "line": 152,
-          "end_line": 169,
-          "excerpt_sha256": "0fec515bf37d8abcc18ab36c4bc719493744d368b74102fd4e9814c2fd41b340",
-          "claim": "RX 未空閒或 human 活躍時不重探；有 bridge 排 Probe，DETACHED 排 Attach。"
+          "line": 254,
+          "end_line": 280,
+          "excerpt_sha256": "42133fc617e864458541a3d3817bc22facf07952a02cab802ec74fa25b30498d",
+          "claim": "RX 未靜止時只有符合「log 不停」條件才重探，console 有人在用就不送；有 bridge 排 Probe，DETACHED 排 Attach。"
         },
         {
           "path": "crates/sw-core/src/reprobe.rs",
-          "line": 50,
-          "end_line": 68,
-          "excerpt_sha256": "a89c173ee96112919aa08aa8ebe1c5e02082c463b7ca8a6ed74999d71fc0ee52",
-          "claim": "RX idle 門檻 3 秒；退避由 2 秒倍增、上限 15 秒，最多 10 次。"
+          "line": 49,
+          "end_line": 62,
+          "excerpt_sha256": "87fe1b1f8b837428b5281c7fef7b43ca765b4433d3767c1f6f23016bd0c23461",
+          "claim": "RX 靜止門檻 3 秒；退避由 2 秒倍增、上限 15 秒，最多 10 次；log 不停時至少 30 秒後重探、最多 3 次。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6180,
-          "end_line": 6186,
-          "excerpt_sha256": "0e0da67627b6ce9a49621201dad346e33ffc572d39a6b99ac491723b61ca3f3d",
+          "line": 8938,
+          "end_line": 8945,
+          "excerpt_sha256": "7bad21f2b7c1599baf1bddb287c695106d072ded2397dc55e48b90402f79ccf3",
           "claim": "已有登入工作或前景工作時，本輪不啟動新的重探。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6216,
-          "end_line": 6224,
-          "excerpt_sha256": "07dbe096ca7dc47e4bbc5fde583f3b05b1fb2dafc697a63ccfe092138c2e7cbf",
+          "line": 8981,
+          "end_line": 9001,
+          "excerpt_sha256": "0e8b8fbcf6b2601fd5047bf2da8131c4f2c1be8cac7d0484cafbb81791cf56d5",
           "claim": "DETACHED 重探分支轉 ATTACHING，再發 OpenBridge。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6281,
-          "end_line": 6293,
-          "excerpt_sha256": "0ba4c78e8c046cd07c078a5b9b016496b3ed8a90b01287c47d94899c8df5621a",
-          "claim": "既有 bridge 重探建立 AutoReprobe run，再發 StartLogin。"
+          "line": 9070,
+          "end_line": 9090,
+          "excerpt_sha256": "c78ade24bd35642c175243841b79597c8471f2108b81a245df6ab903188b1420",
+          "claim": "既有 bridge 重探建立 AutoReprobe run；log 不停時另要求第一個 TX 前讓路給 human 行，再發 StartLogin。"
         },
         {
           "path": "crates/sw-core/src/reprobe.rs",
-          "line": 76,
-          "end_line": 88,
-          "excerpt_sha256": "c998a8de803abf1b70e0f00c63abac0e0f0edd61129767ba55470439818d5497",
-          "claim": "Rust 將 POST_LOGIN_CMD_TIMEOUT 精確列入 ATTACHED／DETACHED 的重探資格。"
+          "line": 162,
+          "end_line": 176,
+          "excerpt_sha256": "e71ee4b58b004cc546f6328802956becd582ee93c4d0b42c1a5f9f0e0907610a",
+          "claim": "Rust 將 POST_LOGIN_CMD_TIMEOUT 列入重探資格；DETACHED 另接受開埠時找不到裝置檔的錯誤。"
         },
         {
           "path": "sw_core/session_manager.py",
@@ -994,14 +1029,28 @@
         },
         {
           "path": "crates/sw-core/src/quiet_gate.rs",
-          "line": 297,
-          "end_line": 305,
+          "line": 581,
+          "end_line": 589,
           "excerpt_sha256": "2ca1f2c6271efff7244583bf3ae7207e156bfbe90e15163f247746a1708ace72",
           "claim": "console_unlock_env 只豁免登入 probe 的 boot quiet。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 8840,
+          "end_line": 8867,
+          "excerpt_sha256": "79b80fa67dbe89efa580c7d66f38b495bef2e3df0033c40105884e45af8b3eb0",
+          "claim": "human 輸入未結算、READY 救援在途、開機救援 lease 作用中或已鎖定 bootloader 時不自動重探。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 8923,
+          "end_line": 8937,
+          "excerpt_sha256": "d3111bc27ceeba880a057f2f664542e88993db0d2cf4bf5f487ca7490ba0e43e",
+          "claim": "human 行、半行或 agent 互動 lease 在途時，log 不停的重探路徑不起跑。"
         }
       ],
-      "condition": "內部 Tick 判定重探資格成立，且沒有前景或登入工作占用；這不是每次 Tick 都會送出的效果。",
-      "note": "一般需 RX 安靜 3 秒且 human 不活躍；退避 2 秒倍增至上限 15 秒、最多 10 次。READY 僅 pending 且 quiet 不擋時再確認；console unlock 只豁免登入 probe 的 quiet，不豁免 boot evidence 等待。DETACHED 重走開埠主路徑，有 bridge 則由執行器重用前述登入入口。實際對照的 Python 0.4.x 不會自動重探 POST_LOGIN_CMD_TIMEOUT；Rust 會。"
+      "condition": "actor 的期限檢查判定重探資格成立，且沒有前景、登入、READY 救援或 human 輸入在途。",
+      "note": "一般需 RX 安靜 3 秒且 human 不活躍；退避 2 秒倍增至上限 15 秒、最多 10 次。log 一直不停時，等 30 秒與 timeout_s 中較大者後仍重探，最多 3 次，console 有人在用就不送。READY 僅 pending 且 quiet 不擋時再確認；停在 bootloader 時不重探。DETACHED 重走開埠主路徑，開埠時找不到裝置檔也沿用此預算；有 bridge 則重用前述登入入口。Python 基線不會自動重探 POST_LOGIN_CMD_TIMEOUT；Rust 會。"
     },
     {
       "id": "reprobe-finished",
@@ -1013,42 +1062,49 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5408,
-          "end_line": 5414,
+          "line": 7908,
+          "end_line": 7914,
           "excerpt_sha256": "b9b6bb071480d2b48f1d5d1b3f839ed39708217b4ca088a308a7a261b0056d12",
           "claim": "同一登入 thread 以 LoginFinished 回報自動重探結果。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 6369,
-          "end_line": 6394,
-          "excerpt_sha256": "60d21c18efaaccaadfe19f7b33eccb05de55f8391580185dbee03c7ac59f114a",
-          "claim": "自動重探成功轉 READY 並確認，失敗回 ATTACHED，再進 finish_auto_reprobe。"
+          "line": 9177,
+          "end_line": 9236,
+          "excerpt_sha256": "d4d96d70de7faff5158de360b5fd36921112e15b9b85d3fe2f0af80c83ff2374",
+          "claim": "自動重探成功轉 READY 並確認，失敗回 ATTACHED，再進 finish_auto_reprobe；帳密未解析為終態。"
         },
         {
           "path": "crates/sw-core/src/reprobe.rs",
-          "line": 255,
-          "end_line": 275,
+          "line": 369,
+          "end_line": 389,
           "excerpt_sha256": "2426bfaf097a432ed6f9c7f979621f0d5d73ed5b1468db53fd459c730164f3c1",
           "claim": "成功清重探進度；失敗記次數，pending 加確認次數，bootloader 證據使 BOOTLOADER_STUCK 並耗盡。"
         },
         {
           "path": "crates/sw-core/src/quiet_gate.rs",
-          "line": 105,
-          "end_line": 119,
+          "line": 119,
+          "end_line": 133,
           "excerpt_sha256": "0056c667e00dc8888a83cc20791c7d1b5af158e9ef9d3da1c8b54bb0a40d386a",
           "claim": "再確認逾時或次數耗盡時清 pending、標記 failed。"
         },
         {
           "path": "crates/sw-core/src/quiet_gate.rs",
-          "line": 342,
-          "end_line": 353,
+          "line": 626,
+          "end_line": 637,
           "excerpt_sha256": "016b2ed1f886bd2c24c0b018a3493faad27c6bd8bb2dfd99c940ab3adb5468f6",
           "claim": "failed 的對外命令 gate 回 READY_UNCONFIRMED，建議 self_test。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 12057,
+          "end_line": 12088,
+          "excerpt_sha256": "82ec6b942920018b9d97fc5cdd9321bb6a9ab418e00d054ed8c6888f1bc07b4d",
+          "claim": "BOOTLOADER_STUCK 停 ATTACHED、耗盡重探次數並鎖定本次連線。"
         }
       ],
       "condition": "前一步走既有 bridge 的自動重探，登入 thread 已結束且 run 有效；重新開埠分支則重走附掛及登入主路徑。",
-      "note": "成功清 quiet 與再確認 gate；失敗進退避，bootloader 證據可收斂為 BOOTLOADER_STUCK。READY 再確認達 300 秒或 5 次未成功會標 failed，agent 命令回 READY_UNCONFIRMED 並建議 self-test。"
+      "note": "成功清 quiet 與再確認 gate；失敗進退避。bootloader 證據收斂為 BOOTLOADER_STUCK，停止重探，直到 RX 出現離開 bootloader 的證據或人工 recover。READY 再確認達 300 秒或 5 次未成功會標 failed，agent 命令回 READY_UNCONFIRMED 並建議 self-test。"
     },
     {
       "id": "recover-route",
@@ -1060,22 +1116,22 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 70,
-          "end_line": 76,
+          "line": 75,
+          "end_line": 81,
           "excerpt_sha256": "0a551ced048b446d667d0943e3da22602c89db5167ee224ce74e53e3cdab11cf",
           "claim": "操作端 recover 對應 session.recover，傳 timeout 與 force。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 952,
-          "end_line": 963,
+          "line": 968,
+          "end_line": 979,
           "excerpt_sha256": "d7923cf47572b76b6640a3814a0a4d37554135807e30c857397938333217d4c7",
           "claim": "Service 處理 session.recover，建立 Recover 請求。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 783,
-          "end_line": 788,
+          "line": 792,
+          "end_line": 797,
           "excerpt_sha256": "4da83898b007b386b0db298986989966dfe8792e11c85951ffca96790e445e3b",
           "claim": "Service 實際透過 manager 解析及路由。"
         }
@@ -1093,35 +1149,35 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 2044,
-          "end_line": 2052,
+          "line": 2832,
+          "end_line": 2840,
           "excerpt_sha256": "37a9eee2c62817aa8a84d396b966606fd418a459360b089fa9359b30a2cc69f2",
           "claim": "manager 將 Recover 請求送入對應 actor。"
         },
         {
           "path": "crates/sw-core/src/recover.rs",
-          "line": 47,
-          "end_line": 63,
+          "line": 48,
+          "end_line": 64,
           "excerpt_sha256": "5b5725bc94bcd5bda723e1af30c74cd2180c4c5f3751b916ad6960edb40dd9da",
           "claim": "drain、RELEASED、FLASHING 優先回各自狀態，不啟動救援工作。"
         },
         {
           "path": "crates/sw-core/src/recover.rs",
-          "line": 64,
-          "end_line": 78,
+          "line": 65,
+          "end_line": 79,
           "excerpt_sha256": "83269fdc5f671086022737342a4b123aefe83ad3c3e9ffc5b06677abb67e30ba",
           "claim": "無 bridge 依裝置存在與否重新附掛；ATTACHED 依 force 選清除或重探；READY 一律先送救援鍵。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8200,
-          "end_line": 8203,
-          "excerpt_sha256": "d06a5188f38ce1b1633641e0efa77de0cbb95e6785d4cbd8ab3cffb64b8643b0",
+          "line": 11739,
+          "end_line": 11742,
+          "excerpt_sha256": "3610c60a853f4a23c9fcec28759d6542e892b061a351f415f7f1a53e873b1a39",
           "claim": "通過早退分類的人工 recover 重置重探進度與帳密告警。"
         }
       ],
       "condition": "recover selector 可解析。",
-      "note": "drain 中回 SESSION_RECOVERING；RELEASED 建議 device.attach；FLASHING 回 FLASHING_BUSY。無 bridge 且裝置在線選重新附掛；ATTACHED 非 force 選重探、force 選 clear；READY 即使 force=true 也先走救援鍵。"
+      "note": "drain 中回 SESSION_RECOVERING；RELEASED 建議 device.attach；FLASHING 回 FLASHING_BUSY。無 bridge 且裝置在線選重新附掛；ATTACHED 非 force 選重探、force 選 clear；READY 即使 force=true 也先走救援鍵。受理的 recover 會清除在途 human 行。"
     },
     {
       "id": "recover-effects",
@@ -1133,84 +1189,91 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8263,
-          "end_line": 8285,
-          "excerpt_sha256": "90ee0aaa4860816fd3b70f361f31edffdbe72fd92f0d9bee8c9a3404806a531b",
+          "line": 11818,
+          "end_line": 11842,
+          "excerpt_sha256": "741a8657b566684c686e2e02b78a48e4a39d16eadcd20cdbca03238c5bb4771b",
           "claim": "重新附掛發 OpenBridge；Force 撤銷舊 agent lease 後 clear；Reprobe 撤銷舊 lease 後重探。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8287,
-          "end_line": 8298,
-          "excerpt_sha256": "74bcb3c96848d311df273fcba34b29a7a2d5c269894a5e4061a84b1fa6c0a9fb",
+          "line": 11844,
+          "end_line": 11870,
+          "excerpt_sha256": "a09fe6fcebec7684fbee209a1b316c5db2d2b7630c99951d931243a0527bea32",
           "claim": "READY recover 撤銷舊 agent lease，建立 side op 並發 StartOp(Recover)。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5790,
-          "end_line": 5797,
-          "excerpt_sha256": "fa9bc37d0115296eb9786c4697ae2c34779847bb998d445264567acc4aa14cc4",
+          "line": 8252,
+          "end_line": 8259,
+          "excerpt_sha256": "274abbf521c84d8aa96cd5ea4d1f3193571fb6ffc35bf5594a4dce5389c6d5de",
           "claim": "既有 bridge 重探在 quiet 或 boot evidence 等待中零 TX 回覆。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5815,
-          "end_line": 5827,
-          "excerpt_sha256": "43ef858b6512ffc08d0b5f1d360549627b2976c518f099340f13baaf0148c04b",
+          "line": 8287,
+          "end_line": 8300,
+          "excerpt_sha256": "370c51cc0f9eefca960992b6b9abf386f45ea7f19506c3337b496b563bc9f62e",
           "claim": "既有 bridge 重探產生 StartLogin 並保留等待回覆者。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5326,
-          "end_line": 5347,
-          "excerpt_sha256": "7ab2ae92169a24d947067bf72db6864d0023fbd035008491efd1cd7e96c0efee",
+          "line": 7778,
+          "end_line": 7801,
+          "excerpt_sha256": "a0bc6b0c69d7737f4791836d4a31c222c42eea36e5d9de11bd1efd241e9fc1a5",
           "claim": "StartOp 執行器取得或建立 OpRunner 並呼叫 run。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 903,
-          "end_line": 916,
-          "excerpt_sha256": "4230079105abb6470777ef37913aba4d1a0115de7aa93154b4d890d3ddec3bb6",
-          "claim": "READY 救援依序送 CTRL_C、CTRL_D，quiet 或再確認 gate 拒絕時停止。"
+          "line": 1924,
+          "end_line": 1955,
+          "excerpt_sha256": "c059a4c851f68340227e27b66fd967162d06b5080d136304790670a7dcaca38c",
+          "claim": "READY 救援依 profile 的 timeout_recovery_keys 逐鍵送出，quiet 或再確認 gate 拒絕時停止。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 956,
-          "end_line": 964,
-          "excerpt_sha256": "1a3f467edfa714fa78814a383b11b4513cb9463fde7a6b2eb8cf1a63337d7e1f",
+          "line": 1997,
+          "end_line": 2035,
+          "excerpt_sha256": "34d74b2a85abe560f81d221538e4eeec16cc2e5127cc84ce56ae00862e9caffc",
           "claim": "每鍵等至多 min(timeout_s,2 秒)，prompt 回來算 Recovered，否則 PromptTimeout。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 897,
-          "end_line": 900,
-          "excerpt_sha256": "befea1bbdf93ed6069ba84030d6e45b6fff96924e131b436491079b7696e3e38",
+          "line": 1903,
+          "end_line": 1910,
+          "excerpt_sha256": "e32aaa9b6404ff8d59a8537f9cc44952583cc67ce57cab31c452bb37a2f3fe52",
           "claim": "passthrough 不送救援鍵，直接回 PromptTimeout。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8334,
-          "end_line": 8346,
+          "line": 11918,
+          "end_line": 11930,
           "excerpt_sha256": "075c58a80f28fce08c2748867284a9473ee313413a9a69d645fce31945cccda2",
           "claim": "force recover 啟動 clear drain，等待 clear 收尾後才開始輪詢。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8380,
-          "end_line": 8391,
+          "line": 11964,
+          "end_line": 11975,
           "excerpt_sha256": "2cd13abbc144f8122a32916524635d373a13d487bea2370f3065c2e879eae678",
           "claim": "force recover 輪詢 READY，達輪詢上限回終態。"
         },
         {
           "path": "crates/sw-proto/src/constants.rs",
-          "line": 109,
-          "end_line": 112,
+          "line": 119,
+          "end_line": 122,
           "excerpt_sha256": "7d5508a31642501f43058bc5e02ba5da496702503053c5f5c8dace38e9f26546",
           "claim": "force recover 輪詢上限 10 次、間隔 1 秒。"
+        },
+        {
+          "path": "crates/sw-proto/src/config_types.rs",
+          "line": 74,
+          "end_line": 74,
+          "excerpt_sha256": "d90eae6f6c16270526ff42ea8ba59dbf8f6820e1c129c34e9ebefc4934ca1732",
+          "claim": "救援鍵預設只有 Ctrl-C。"
         }
       ],
       "condition": "選定的計畫需要開埠、登入重探、clear 或 READY 救援操作。",
-      "note": "實際執行者仍是執行器啟動的開埠工作、登入 thread 或 OpRunner；TX/RX 共用主路徑。READY 救援先 Ctrl-C 再 Ctrl-D，各等至多 2 秒；passthrough 不送鍵。force 走 clear／重新附掛，clear 返回後每秒查 READY、最多 10 次；quiet 或 boot evidence 等待會讓既有 bridge 重探零 TX 返回。"
+      "note": "實際執行者仍是執行器啟動的開埠工作、登入 thread 或 OpRunner；TX/RX 共用主路徑。READY 救援依 profile 的 timeout_recovery_keys 逐鍵送出，預設只有 Ctrl-C，每鍵等至多 2 秒；空清單與 passthrough 不送鍵。force 走 clear／重新附掛，clear 返回後每秒查 READY、最多 10 次；quiet 或 boot evidence 等待會讓既有 bridge 重探零 TX 返回。"
     },
     {
       "id": "recover-finished",
@@ -1222,42 +1285,42 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 124,
-          "end_line": 132,
-          "excerpt_sha256": "8f27d3d0aa3b12bd455181479630b51f1bb86d4d5aa65f23470c8eef9e09f734",
+          "line": 205,
+          "end_line": 211,
+          "excerpt_sha256": "b133b15bcf042f8a2b4fb08d450793bb1b85dea090659cf14609b1d6e45420dc",
           "claim": "OpRunner 實際發送 OpFinished。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8304,
-          "end_line": 8326,
-          "excerpt_sha256": "de5773d969b47445cc3b94b379d5b92c7b255f493a940e0c31817d6505a6db1b",
+          "line": 11876,
+          "end_line": 11899,
+          "excerpt_sha256": "bf2b2bb7658fe20320a6fa23e2c55c6a14a676e7fbb1ad354c3ce4b462dc8d27",
           "claim": "救援鍵成功清佇列、回 PROMPT_TIMEOUT_RECOVERED 與 partial；兩鍵失敗的非 passthrough 轉 ATTACHED 並 force clear。"
         },
         {
           "path": "crates/sw-core/src/recover.rs",
-          "line": 127,
-          "end_line": 146,
+          "line": 128,
+          "end_line": 147,
           "excerpt_sha256": "a53a74d941bd24e98e2bd57eaff414d75e59194e83692ba5e478bfa8627921b8",
           "claim": "直接 force 的回覆為 FORCE_CLEAR_REATTACH，未就緒時回 FORCE_RECOVER_TIMEOUT。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8428,
-          "end_line": 8442,
+          "line": 12017,
+          "end_line": 12031,
           "excerpt_sha256": "b548c4e1d03cc34e6adaf5735430276ed30ed2c9f7f68ed3efcf8fb415e6febd",
           "claim": "既有 bridge 重探的 recover 回覆帶 REPROBE、recovered 與未就緒時的 last_error。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8152,
-          "end_line": 8165,
-          "excerpt_sha256": "888e3a7be9d29008f57ae1bbdaebba8357697e8fb1cec583105c63b9b2c91fb0",
-          "claim": "恢復清列會 drain 佇列並以 FLUSHED_BY_RECOVERY 終結，detach 另解除佇列註冊。"
+          "line": 11684,
+          "end_line": 11697,
+          "excerpt_sha256": "f00ba2cdf60969400c28c1c2c6771dc47382c61684d4e08089519dbc3c68dc77",
+          "claim": "恢復清列會 drain 佇列並以 FLUSHED_BY_RECOVERY 終結。"
         }
       ],
       "condition": "此箭頭只代表 READY 救援鍵的 OpRunner 完成事件；重探用 LoginFinished，force 由內部輪詢收斂。",
-      "note": "成功為 PROMPT_TIMEOUT_RECOVERED、partial=true，清掉等待命令而不重送。兩鍵失敗的非 passthrough 轉 ATTACHED，再 clear／重新附掛；直接 force 逾時回 FORCE_RECOVER_TIMEOUT。其他計畫的回覆由 actor 發 Reply，交執行器寫回原 RPC 等待通道。"
+      "note": "成功為 PROMPT_TIMEOUT_RECOVERED、partial=true，清掉等待命令而不重送。按鍵都無效的非 passthrough 轉 ATTACHED，再 clear／重新附掛；直接 force 逾時回 FORCE_RECOVER_TIMEOUT。其他計畫的回覆由 actor 發 Reply，交執行器寫回原 RPC 等待通道。"
     },
     {
       "id": "self-test-route",
@@ -1269,15 +1332,15 @@
       "evidence": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 61,
-          "end_line": 67,
+          "line": 66,
+          "end_line": 72,
           "excerpt_sha256": "57f2dc5611a840708158387f977ccfa23f9f1952ffe15699118841b014085dee",
           "claim": "self-test CLI 映射 session.self_test 並傳探測 timeout 與 strict_human_lock。"
         },
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 923,
-          "end_line": 938,
+          "line": 939,
+          "end_line": 954,
           "excerpt_sha256": "d3cfe9bede455614e2315482ba4c7f92c052755bed2416f914c4147fc3b0276c",
           "claim": "Service resolve selector 後呼叫 manager.route(SelfTest)。"
         }
@@ -1295,63 +1358,77 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 2044,
-          "end_line": 2052,
+          "line": 2832,
+          "end_line": 2840,
           "excerpt_sha256": "37a9eee2c62817aa8a84d396b966606fd418a459360b089fa9359b30a2cc69f2",
           "claim": "manager 實際向 actor 發請求。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8725,
-          "end_line": 8727,
-          "excerpt_sha256": "d498ecd19e1df0098983d242d9e99c20319a81a1760f55f0f49187b0cab548fc",
-          "claim": "self-test 前置分類能決定結果時，直接 Reply；否則才需要 probe。"
+          "line": 12535,
+          "end_line": 12539,
+          "excerpt_sha256": "9bc84a637f59dc8d1036a7ea0ea6d1f61d0d780beb97ebdfb81c56107a610e11",
+          "claim": "self-test 前置分類能決定結果時直接 Reply；session 忙碌回 SESSION_BUSY 類，否則才需要 probe。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8772,
-          "end_line": 8796,
+          "line": 12719,
+          "end_line": 12743,
           "excerpt_sha256": "d88c6b2d87f863e5bda239d2335bcf5a7a8be7d12863c24ea637478023869105",
           "claim": "RELEASED 回 holder 與 reclaimable，未知 holder 不可視為可收回。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8810,
-          "end_line": 8828,
+          "line": 12757,
+          "end_line": 12775,
           "excerpt_sha256": "4f6593f83c8525c24afde5b84c0b932fdb8c504cf1ccaa5f7ae8f6d8d6adcc64",
           "claim": "恢復中、strict human lock 與裝置缺漏均在 probe 前分類。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8842,
-          "end_line": 8858,
+          "line": 12789,
+          "end_line": 12805,
           "excerpt_sha256": "146479a41808df5afeaf8e96e396506a3fac680342e2741da9f7883e2f34ac82",
           "claim": "缺 bridge 或 bridge 不活躍時回 BRIDGE_DOWN，不 probe。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8911,
-          "end_line": 8914,
+          "line": 12858,
+          "end_line": 12861,
           "excerpt_sha256": "7388f32b8ba4b674913dc889d62219a558aba479b3c49d14d9b620a0749be2ec",
           "claim": "ATTACHED 的 LOGIN_REQUIRED 與 REBOOTING 依 last_error 直接分類。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8932,
-          "end_line": 8957,
-          "excerpt_sha256": "135ddb700fc113dc4172c2a505f81a9ce0b6a301c73bd0864f3d21e14113b2a7",
-          "claim": "ATTACHED 將 bootloader、RX_FLOOD 或 ATTACHED_NOT_READY 直接回報。"
+          "line": 12863,
+          "end_line": 12919,
+          "excerpt_sha256": "3cabd8dc8aa4a5c634e3c5408baf73feaefaeb916b7159e6ffa92b83ca5a031f",
+          "claim": "ATTACHED 將 bootloader、RX_FLOOD、TRANSPORT_STALL、忙碌或 ATTACHED_NOT_READY 直接回報。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8959,
-          "end_line": 8975,
-          "excerpt_sha256": "5d42c963f1278c3c6d68840cc5cd8757dbdc161b93cdeecb7294b36f9fb17b57",
-          "claim": "quiet 或 boot evidence 等待中回 AUTOBOOT_QUIET，否則才回 NeedProbe。"
+          "line": 12939,
+          "end_line": 12958,
+          "excerpt_sha256": "d5bb35657c9e10ed904995cb059ca38ea0331bef6c6461c14a46993ed5574938",
+          "claim": "quiet 或 boot evidence 等待中回 AUTOBOOT_QUIET，疑似傳輸停滯回 TRANSPORT_STALL，否則才回 NeedProbe。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 12490,
+          "end_line": 12500,
+          "excerpt_sha256": "867e6348bc4dd5949820509957a8f78dee09d2df901b483d54011710d81a1c69",
+          "claim": "human 行或半行在途時直接回忙碌，不送 probe。"
+        },
+        {
+          "path": "crates/sw-core/src/session_core.rs",
+          "line": 12600,
+          "end_line": 12627,
+          "excerpt_sha256": "7ef263cd0a5479ed312fbd8bdca7111b57c84e0c50b0949c907022432997575f",
+          "claim": "前景命令、登入、佇列、背景擷取、READY 救援或 agent lease 在途都算忙碌。"
         }
       ],
       "condition": "self-test selector 可解析。",
-      "note": "self-test 不等於附掛或登入：RELEASED、恢復中、裝置缺漏、bridge down、ATTACHED 與 quiet 等均可零 TX 回分類。ATTACHED 的 bootloader／登入需求會建議適當操作，不在此直接升 READY。"
+      "note": "self-test 不等於附掛或登入：RELEASED、恢復中、裝置缺漏、bridge down、ATTACHED、quiet、疑似傳輸停滯等均可零 TX 回分類。有命令、登入、human 行或 agent lease 在途時回 SESSION_BUSY 類。ATTACHED 的 bootloader／登入需求會建議適當操作，不在此直接升 READY。"
     },
     {
       "id": "self-test-probe",
@@ -1363,35 +1440,35 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8728,
-          "end_line": 8744,
-          "excerpt_sha256": "0f9a2e5cffe69fb4b9f5d3cd8e8f14d0a4642682765049094d935777842815f9",
-          "claim": "需要 probe 才建立 nonce、置換 ready_probe、取得 side op，並暫停 human raw。"
+          "line": 12541,
+          "end_line": 12569,
+          "excerpt_sha256": "5e9db1720cff1030156d7e8b0c2969f237405dd338b6106aa2f3616a61344d56",
+          "claim": "需要 probe 才建立執行標記、置換 ready_probe、暫停 human raw 並取得 op。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8745,
-          "end_line": 8763,
-          "excerpt_sha256": "1b0ee5dfbb30501b94f2058f64b1caa0a8e402c8cd02fc8c65ccb7792006c61d",
-          "claim": "actor 保存等待者與 suspend 資訊，發出 StartOp(SelfTestProbe)。"
+          "line": 12570,
+          "end_line": 12594,
+          "excerpt_sha256": "bc3ba2cd4a41fdd5f425a9f3c143a54acfe3a1dfe1b23901d1f52627d891c582",
+          "claim": "actor 把 probe 登記為前景工作與 Fence 擁有者，發出 StartOp(SelfTestProbe)。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5326,
-          "end_line": 5347,
-          "excerpt_sha256": "7ab2ae92169a24d947067bf72db6864d0023fbd035008491efd1cd7e96c0efee",
+          "line": 7778,
+          "end_line": 7801,
+          "excerpt_sha256": "a0bc6b0c69d7737f4791836d4a31c222c42eea36e5d9de11bd1efd241e9fc1a5",
           "claim": "執行器把 StartOp 交給 OpRunner。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 975,
-          "end_line": 985,
-          "excerpt_sha256": "0643066e8385c0cd5b7720bd9f80a300f9496ff28228410d4fcd140d1e8adfc2",
-          "claim": "OpRunner 以 SelfTestProbe 類別送 ready_probe，來源 system:self_test。"
+          "line": 2106,
+          "end_line": 2121,
+          "excerpt_sha256": "ad054a02c1f53a4aab3e884eb5305b7410e0b59a6450a0749795b76e23d44ac5",
+          "claim": "OpRunner 以 SelfTestProbe 類別送 ready_probe 加執行標記，來源 system:self_test。"
         }
       ],
       "condition": "前置分類回 NeedProbe，才由效果執行器啟動 OpRunner。",
-      "note": "可與前景命令並行；有 human raw 時只暫停該次 probe 所需的輸入模式。這是 OpRunner 的診斷 side op，與登入 thread 的 Probe 不同。"
+      "note": "probe 佔用前景槽，不與命令並行；有 human raw 時只暫停該次 probe 所需的輸入模式。這是 OpRunner 的診斷工作，與登入 thread 的 Probe 不同。"
     },
     {
       "id": "self-test-finished",
@@ -1403,49 +1480,49 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 999,
-          "end_line": 1009,
-          "excerpt_sha256": "bce423b5186eca306548afbdb1f611af0c39c08e78a627f9257d21b318daf821",
-          "claim": "self-test 等 nonce，逾時記 probe_ok=false；nonce 成功後雖等 prompt，但忽略結果並回 probe_ok=true。"
+          "line": 2136,
+          "end_line": 2191,
+          "excerpt_sha256": "4ce5d58f5c8f5a3e75a27fab23722bb3ae5fb9f6a57354962224d29a864ff150",
+          "claim": "self-test 等本次執行標記，再等標記之後的 prompt；TX 完整、標記、結束碼與 prompt 四項齊備才算 probe_ok。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 124,
-          "end_line": 132,
-          "excerpt_sha256": "8f27d3d0aa3b12bd455181479630b51f1bb86d4d5aa65f23470c8eef9e09f734",
+          "line": 205,
+          "end_line": 211,
+          "excerpt_sha256": "b133b15bcf042f8a2b4fb08d450793bb1b85dea090659cf14609b1d6e45420dc",
           "claim": "OpRunner 實際將結果透過 OpFinished 發回 actor。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8025,
-          "end_line": 8043,
-          "excerpt_sha256": "e9e2a0138de7d52f3557b54572b49f6aa581932bd9a6465bd1ec065ec0f30321",
-          "claim": "quiet 拒絕回 AUTOBOOT_QUIET；有效 probe 成功 confirm_ready，最後 Reply 自測分類。"
+          "line": 11500,
+          "end_line": 11523,
+          "excerpt_sha256": "6274e35774c6b8b771be6fbfe90fc1dc74a626da97b15b310704277d64570757",
+          "claim": "quiet 拒絕回 AUTOBOOT_QUIET；證據完整且仍為現行世代才 confirm_ready，最後 Reply 自測分類。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8648,
-          "end_line": 8659,
+          "line": 12441,
+          "end_line": 12452,
           "excerpt_sha256": "9d0d0b1a5f5aed360f3601c321ae237f7cdd0880ef2d6a285e1dacf9ecfbd652",
           "claim": "probe 成功回分類 OK。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8665,
-          "end_line": 8686,
+          "line": 12458,
+          "end_line": 12479,
           "excerpt_sha256": "b6cc60e82d94567a41aa943ad8fe6d5ceedd551f21568bba21ae54e5afef65c9",
-          "claim": "nonce 失敗依 RX 量分 RX_FLOOD 或 TARGET_UNRESPONSIVE。"
+          "claim": "probe 證據不足時依 RX 量分 RX_FLOOD 或 TARGET_UNRESPONSIVE。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7843,
-          "end_line": 7856,
-          "excerpt_sha256": "c8d1b55771d7cdcbcc6eec23828fa3634eedf70ca585f3cdb345445c003673d2",
-          "claim": "side op 完成後只恢復自己暫停的 human，settle TX 並嘗試後續命令。"
+          "line": 11168,
+          "end_line": 11182,
+          "excerpt_sha256": "36472d3135b462d85804473ddcbc4cec320f47b55dfdc1b144dca072964855db",
+          "claim": "op 完成後只恢復自己暫停的 human，settle TX 並嘗試後續命令。"
         }
       ],
       "condition": "SelfTestProbe 已完成；只有有效當前 op 的成功結果可以 confirm_ready。",
-      "note": "nonce 成功後的 prompt 等待結果被忽略，所以 OK 不代表該次已匹配 prompt。成功會清再確認 gate；失敗依 RX 量回 RX_FLOOD 或 TARGET_UNRESPONSIVE。actor 回覆分類並恢復本次暫停的 human；此路徑不執行登入狀態機。"
+      "note": "TX 完整、本次執行標記、結束碼 0 與標記後的 prompt 四項齊備才回 OK，並清再確認 gate；否則依 RX 量回 RX_FLOOD 或 TARGET_UNRESPONSIVE。actor 回覆分類並恢復本次暫停的 human；此路徑不執行登入狀態機。"
     },
     {
       "id": "reboot-tx",
@@ -1457,22 +1534,22 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 828,
-          "end_line": 851,
-          "excerpt_sha256": "94d743138ebfd8890e47f739812a4648b2e5e7f8004c9bae98404754bd7a66ba",
+          "line": 1830,
+          "end_line": 1857,
+          "excerpt_sha256": "9524fa22a6610d3f962c0da54e04dcaa859b8a4c497582ce87a73a06e915cfea",
           "claim": "run_reboot 以原命令組 payload，經 send 提交到 writer。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 565,
-          "end_line": 574,
-          "excerpt_sha256": "465cd43c66c45d8763cbead04d5f7b7016766342296a57de574ddd2decbe9d1c",
+          "line": 888,
+          "end_line": 913,
+          "excerpt_sha256": "0c97a01086ea1ff6038389916b26e2e491595baf226b95ef81b5d35431d66768",
           "claim": "send 實際向 writer jobs 通道送 TxJob 並等回條。"
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1091,
-          "end_line": 1107,
+          "line": 2000,
+          "end_line": 2016,
           "excerpt_sha256": "942cda296f322548337ede1e8eeebaac3f4d8dc3e4825e849df9d12d9efd27d5",
           "claim": "reboot arm op 的 Command 或 HumanLine 確認有提交或 Unknown 時，writer 同鎖發布 quiet 與 reconfirm_pending。"
         }
@@ -1490,16 +1567,16 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1205,
-          "end_line": 1218,
-          "excerpt_sha256": "dc6a02c09d13e1e8f07d06b607dc8a652b4e7f4a41ce919f490455b5e324e94b",
+          "line": 2162,
+          "end_line": 2183,
+          "excerpt_sha256": "ee836f2fda47821a43535e14cc01a69d34b1fdcb80d5cc7e7c7d48e7f69230eb",
           "claim": "writer 先送 UartTxCompleted 給 actor，再把 TxReport 回原 sender。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 5966,
-          "end_line": 5983,
-          "excerpt_sha256": "2a5d668cea9d5b2bdfe6a25d4795fbd0c70cc3183f6671ec1eef23fac017eb6a",
+          "line": 8507,
+          "end_line": 8524,
+          "excerpt_sha256": "ec39124e37240dbb3bd38e0e2502fc6dfbd024af3cd3032b99b4ddbaa0a8ec81",
           "claim": "actor 核對目前前景 reboot op；有確認 bytes 或 Unknown 才 arm quiet、使舊輸入失效並同步 gate。"
         }
       ],
@@ -1516,50 +1593,50 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 860,
-          "end_line": 879,
-          "excerpt_sha256": "e6234b931723ac5d3a26c1bb24c406a06cf82bf3dcb2096d7e75e698dbcc1edb",
+          "line": 1862,
+          "end_line": 1880,
+          "excerpt_sha256": "e1b43de2d88a80293e59e3ba81508b1510d5850975b6e55f190bd09c7c7574c9",
           "claim": "run_reboot 在指定等待期間 prompt 回來則一般成功，否則回 RebootExpected。"
         },
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 124,
-          "end_line": 132,
-          "excerpt_sha256": "8f27d3d0aa3b12bd455181479630b51f1bb86d4d5aa65f23470c8eef9e09f734",
+          "line": 205,
+          "end_line": 211,
+          "excerpt_sha256": "b133b15bcf042f8a2b4fb08d450793bb1b85dea090659cf14609b1d6e45420dc",
           "claim": "OpRunner 以 OpFinished 回報 outcome。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8111,
-          "end_line": 8138,
-          "excerpt_sha256": "0c828abca9902b7c59386d50d768f365317be5606838fe69be66fe423a195f94",
+          "line": 11628,
+          "end_line": 11655,
+          "excerpt_sha256": "60b25ae2f96e182bb5741fd8a76e5217d1ab6a4d26f6ec787db3326def457684",
           "claim": "可信 human 的 RebootExpected 改人類互動；其他來源轉 RECOVERING、清列並建立有期限的 reboot recovery。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8066,
-          "end_line": 8078,
+          "line": 11546,
+          "end_line": 11558,
           "excerpt_sha256": "d9f258bd4e81f7bdd58e829cc7c239a154f85ee4e0e7a6ae8fb1f0549adef2a3",
           "claim": "reboot 命令一般成功時只 clear_quiet 並解除 quiet fence；ready reconfirm 保留。"
         },
         {
           "path": "crates/sw-core/src/quiet_gate.rs",
-          "line": 148,
-          "end_line": 161,
+          "line": 179,
+          "end_line": 192,
           "excerpt_sha256": "032eafbb6e0c8bd5a1c958db37db198cc738eabc2326d9e63efe5e0ad49474cd",
           "claim": "begin_boot_evidence_wait 設 60 秒寬限；banner 清等待；寬限不延長再確認期限。"
         },
         {
           "path": "crates/sw-core/src/quiet_gate.rs",
-          "line": 30,
-          "end_line": 31,
+          "line": 33,
+          "end_line": 34,
           "excerpt_sha256": "3bb93cbdd2260d5af2ccd94b97a92d1238f2f3ac293b672de75d691001559ffa",
           "claim": "BOOT_EVIDENCE_GRACE_NS 取 BOOT_EVIDENCE_GRACE_S。"
         },
         {
           "path": "crates/sw-proto/src/constants.rs",
-          "line": 183,
-          "end_line": 184,
+          "line": 193,
+          "end_line": 194,
           "excerpt_sha256": "3c4df5accef27c85e4f92b07dd6def1401793eb65ab127b825d8111f22ab22ff",
           "claim": "非同步 reboot 的 boot evidence 寬限為 60 秒。"
         }
@@ -1577,35 +1654,35 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8487,
-          "end_line": 8508,
+          "line": 12226,
+          "end_line": 12247,
           "excerpt_sha256": "8b011afa4bbc80798241bb69cfca76abafabd504b47c8c4c08cbc065f72bf17c",
           "claim": "reboot recovery 有效且無停止或登入在途才進行；quiet 可延長 deadline 至 cap，非 quiet 時每秒排一次嘗試。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8512,
-          "end_line": 8537,
-          "excerpt_sha256": "0f490f45ee9f4a409ab232e95625f6574d7ce9709126b62868d448512db3d427",
-          "claim": "每次解析帳密；未解析時收尾，否則建立 RebootRecovery run，發 EnsureReady 的 StartLogin。"
+          "line": 12251,
+          "end_line": 12299,
+          "excerpt_sha256": "8b3ce1f5a536a0a6b36ff4156ad0348a77d67826df40acd8aa3100eaac1345fa",
+          "claim": "每次解析帳密；未解析時收尾，尾行停在 bootloader 時零 TX 收斂，否則建立 RebootRecovery run 發 StartLogin。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6210,
-          "end_line": 6214,
+          "line": 9009,
+          "end_line": 9013,
           "excerpt_sha256": "c8a25f2ec21e22e6d7af96cb9392afa208beb2872b470d7bebbe8f0f2ff9eb3e",
           "claim": "執行器接 StartLogin 並啟動共用登入入口。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8122,
-          "end_line": 8129,
+          "line": 11639,
+          "end_line": 11646,
           "excerpt_sha256": "30d3aa17ed827d5b285751b6d30e0264457d494c8739e540eec0da734c1c7004",
           "claim": "初始 deadline 為 hard_timeout，cap 為 quiet window 加 hard_timeout。"
         }
       ],
-      "condition": "仍在 RECOVERING，quiet 不擋登入、無停止與登入在途、未達期限且下次嘗試已到；可由收尾當下或後續內部 Tick 觸發。",
-      "note": "執行器重用 launch-login 所示的登入 thread；不是 OpRunner::RebootRecovery。quiet 可把恢復期限延至 quiet 結束後再給 hard_timeout，但最多到最初的 180 秒加 hard_timeout；其餘失敗可在期限內繼續嘗試。"
+      "condition": "仍在 RECOVERING，quiet 不擋登入、無停止與登入在途、未達期限且下次嘗試已到；可由收尾當下或後續期限檢查觸發。",
+      "note": "執行器重用 launch-login 所示的登入 thread；不是 OpRunner::RebootRecovery。quiet 可把恢復期限延至 quiet 結束後再給 hard_timeout，但最多到最初的 180 秒加 hard_timeout；其餘失敗可在期限內繼續嘗試，停在 bootloader 則立即結束恢復。"
     },
     {
       "id": "reboot-login-finished",
@@ -1617,36 +1694,36 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5408,
-          "end_line": 5414,
+          "line": 7908,
+          "end_line": 7914,
           "excerpt_sha256": "b9b6bb071480d2b48f1d5d1b3f839ed39708217b4ca088a308a7a261b0056d12",
           "claim": "登入 thread 以 LoginFinished 回 actor。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8546,
-          "end_line": 8548,
-          "excerpt_sha256": "ba7141585a765988705cb17785a801114eff6bb9b7ba758fa77b812a76a6502e",
+          "line": 12309,
+          "end_line": 12312,
+          "excerpt_sha256": "f9c3e7a7a315540295683e4808d3b66a775b7cc83d6c1d05427663270f748369",
           "claim": "reboot 登入完成先清 run，只收當前 epoch 且仍在 RECOVERING 的結果。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8570,
-          "end_line": 8594,
-          "excerpt_sha256": "042025a42993773695d0b3b19dd0deb2ca62f95849645b502943c7628d32e4da",
-          "claim": "成功轉 READY 並確認；失敗保留錯誤，取消繼續等待而不記錯。"
+          "line": 12336,
+          "end_line": 12368,
+          "excerpt_sha256": "c001b19ba85d5c9a485afecfffc970e268c46e12e59a5f4917984fd41a416e00",
+          "claim": "成功轉 READY 並確認；失敗保留錯誤，bootloader 證據立即收斂，取消繼續等待而不記錯。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8550,
-          "end_line": 8568,
-          "excerpt_sha256": "466a530a0931efba0b1031b23323540ef2dc0772a2eac5e825e12ff08ad89ff6",
+          "line": 12313,
+          "end_line": 12331,
+          "excerpt_sha256": "c456504e6bd691e66daada404d857e3c061dd47d512780d04aa6d5ec3576fb5e",
           "claim": "reboot recovery 的登入例外設 RECOVERY_ERROR 並告警，繼續等待逾時。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8598,
-          "end_line": 8611,
+          "line": 12376,
+          "end_line": 12389,
           "excerpt_sha256": "87e66faf70232a2fbd4e538560c6fbc407d8e3f92124cad0fc144035e5cb7f02",
           "claim": "恢復逾時時，有 bridge 回 ATTACHED，無 bridge 回 DETACHED，必要時記 RECOVERY_TIMEOUT。"
         }
@@ -1664,23 +1741,23 @@
       "evidence": [
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8571,
-          "end_line": 8584,
-          "excerpt_sha256": "de2015dc84e9285152433fb3415a961a5c86880ca49d70c3637a594cfc2a4d48",
-          "claim": "reboot 登入成功清 recovering、pending_auto_login，註冊佇列並通報 SessionReady。"
+          "line": 12336,
+          "end_line": 12348,
+          "excerpt_sha256": "cec6fb063eda64390a508e2f537d0a3305d800f905e8326877a02d24cad4c2cf",
+          "claim": "reboot 登入成功清 recovering、pending_auto_login 並通報 SessionReady。"
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6273,
-          "end_line": 6275,
+          "line": 9096,
+          "end_line": 9098,
           "excerpt_sha256": "6024d7cddf0fce2c54ce2fcd10fd406cbc38dba549dc70efc0349a0effb1eb2d",
           "claim": "SessionReady 由效果執行器送 manager note 通道。"
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 8152,
-          "end_line": 8165,
-          "excerpt_sha256": "888e3a7be9d29008f57ae1bbdaebba8357697e8fb1cec583105c63b9b2c91fb0",
+          "line": 11684,
+          "end_line": 11697,
+          "excerpt_sha256": "f00ba2cdf60969400c28c1c2c6771dc47382c61684d4e08089519dbc3c68dc77",
           "claim": "重開機時清佇列是移除及終結等待命令，沒有恢復後重送機制。"
         }
       ],
@@ -1691,8 +1768,8 @@
   "unknowns": [
     {
       "id": "python-baseline-not-compared",
-      "question": "本頁僅實際對照 Python 0.4.x 的 _is_reprobe_prompt_error 錯誤資格、arm_boot_quiet 與 _update_boot_quiet_locked 的 quiet／世代處理；其餘 attach、帳密登入、解鎖、自測、recover 與 reboot recovery 沒有逐步比對。",
-      "impact": "未註記差異的步驟只代表 Rust 實作，不代表已證明與 Python 0.4.x 相同。"
+      "question": "Python 版 sw_core/ 只是 repo 內凍結的行為基線，不隨 1.0.0 安裝包發布。本頁僅對照它的 _is_reprobe_prompt_error 錯誤資格、arm_boot_quiet 與 _update_boot_quiet_locked 的 quiet／世代處理；其餘步驟沒有逐步比對。",
+      "impact": "未註記差異的步驟只代表 Rust 實作，不代表已證明與 Python 基線相同。"
     },
     {
       "id": "runtime-and-dut-not-verified",
@@ -1701,7 +1778,7 @@
     },
     {
       "id": "rx-causal-attribution",
-      "question": "nonce 與 prompt 是共享 RX 視窗的 regex 比對；本次未量測回顯、舊 prompt、人類輸入及開機 RX 交錯對具體 DUT 的影響。",
+      "question": "登入的 nonce 與 prompt 是共享 RX 視窗的 regex 比對；本次未量測回顯、舊 prompt、人類輸入及開機 RX 交錯對具體 DUT 的影響。",
       "impact": "登入或自測的成功表示程式所需比對成立；不額外保證 RX 因果歸屬或裝置整體健康。"
     }
   ],

@@ -9,7 +9,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
       "provider": "github",
-      "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+      "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
     },
     "subtitle": "Linux raw PTY 以 flasher sync 自動認線，唯一命中後沿用 UART bridge 進入 FLASHING；holder watch 偵測斷線並釋放仲裁。Windows 停用此端點，com0com 屬人類 console。"
   },
@@ -22,31 +22,31 @@
       "sources": [
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1326,
-          "end_line": 1335
+          "line": 1820,
+          "end_line": 1829
         },
         {
           "path": "crates/sw-daemon/src/daemon_main.rs",
-          "line": 1390,
-          "end_line": 1398
+          "line": 1872,
+          "end_line": 1881
         }
       ]
     },
     {
       "id": "flasher",
       "type": "external",
-      "label": "外部燒錄程式",
+      "label": "外部 flasher",
       "sublabel": "經 PTY slave",
       "sources": [
         {
           "path": "crates/sw-core/src/flash_endpoint.rs",
-          "line": 189,
-          "end_line": 203
+          "line": 200,
+          "end_line": 214
         },
         {
           "path": "crates/sw-core/src/flash_endpoint/coordinator.rs",
-          "line": 591,
-          "end_line": 599
+          "line": 610,
+          "end_line": 618
         }
       ]
     },
@@ -63,36 +63,36 @@
         },
         {
           "path": "crates/sw-core/src/flash_endpoint/coordinator.rs",
-          "line": 333,
-          "end_line": 350
+          "line": 344,
+          "end_line": 361
         },
         {
           "path": "crates/sw-core/src/flash_endpoint/coordinator.rs",
-          "line": 562,
-          "end_line": 599
+          "line": 573,
+          "end_line": 618
         }
       ]
     },
     {
       "id": "sessions",
       "type": "backend",
-      "label": "Session 管理",
-      "sublabel": "SessionManager 路由",
+      "label": "SessionManager",
+      "sublabel": "依 COM 路由",
       "sources": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7867,
-          "end_line": 7887
+          "line": 11719,
+          "end_line": 11739
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7936,
-          "end_line": 7951
+          "line": 11788,
+          "end_line": 11803
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 7954,
-          "end_line": 7969
+          "line": 11806,
+          "end_line": 11821
         }
       ]
     },
@@ -110,12 +110,12 @@
         {
           "path": "crates/sw-core/src/session_core/flash.rs",
           "line": 146,
-          "end_line": 152
+          "end_line": 153
         },
         {
           "path": "crates/sw-core/src/session_core/flash.rs",
-          "line": 157,
-          "end_line": 176
+          "line": 158,
+          "end_line": 177
         }
       ]
     },
@@ -127,18 +127,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1079,
-          "end_line": 1087
+          "line": 1926,
+          "end_line": 1930
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 490,
-          "end_line": 498
+          "line": 881,
+          "end_line": 889
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 520,
-          "end_line": 528
+          "line": 8911,
+          "end_line": 8928
         }
       ]
     },
@@ -155,8 +155,8 @@
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 486,
-          "end_line": 492
+          "line": 8468,
+          "end_line": 8479
         }
       ]
     },
@@ -173,8 +173,8 @@
         },
         {
           "path": "crates/sw-pal/src/proc_holders/posix.rs",
-          "line": 95,
-          "end_line": 114
+          "line": 94,
+          "end_line": 113
         }
       ]
     }
@@ -363,7 +363,7 @@
       "y": 1037,
       "label": "確認已進 FLASHING",
       "variant": "default",
-      "note": "沿用同一 UART handle"
+      "note": "等待中的命令以 FLASHING_BUSY 結束"
     },
     {
       "id": "unmark-candidates",

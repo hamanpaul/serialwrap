@@ -9,7 +9,7 @@
     "repository": {
       "url": "https://github.com/hamanpaul/serialwrap",
       "provider": "github",
-      "revision": "12eb9a0ebead674a74bca58ffb0cd462074f0347"
+      "revision": "48b5548ec163c527bb46b14c36059c448bb4c9bd"
     },
     "subtitle": "Rust push／pull 經前景槽與單一 writer 傳輸，push 逐片等回顯、雙向以 MD5 校驗；停機先收目前行，必要時嘗試 Ctrl-U 清列。"
   },
@@ -21,8 +21,8 @@
       "sources": [
         {
           "path": "crates/sw-cli/src/commands/rpc_cmds.rs",
-          "line": 183,
-          "end_line": 210
+          "line": 188,
+          "end_line": 215
         }
       ]
     },
@@ -33,8 +33,8 @@
       "sources": [
         {
           "path": "crates/sw-daemon/src/service.rs",
-          "line": 855,
-          "end_line": 867
+          "line": 870,
+          "end_line": 882
         }
       ]
     },
@@ -46,18 +46,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 6874,
-          "end_line": 6893
+          "line": 9844,
+          "end_line": 9863
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 8515,
-          "end_line": 8539
+          "line": 12569,
+          "end_line": 12593
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 8733,
-          "end_line": 8746
+          "line": 12806,
+          "end_line": 12815
         }
       ]
     },
@@ -70,17 +70,17 @@
         {
           "path": "crates/sw-core/src/session_core/file_xfer.rs",
           "line": 39,
-          "end_line": 62
+          "end_line": 66
         },
         {
           "path": "crates/sw-core/src/session_manager.rs",
-          "line": 5326,
-          "end_line": 5348
+          "line": 7778,
+          "end_line": 7802
         },
         {
           "path": "crates/sw-core/src/session_core.rs",
-          "line": 7911,
-          "end_line": 7923
+          "line": 11245,
+          "end_line": 11265
         }
       ]
     },
@@ -92,18 +92,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/op_runner.rs",
-          "line": 444,
-          "end_line": 463
+          "line": 727,
+          "end_line": 750
         },
         {
           "path": "crates/sw-core/src/file_transfer/op_port.rs",
-          "line": 164,
-          "end_line": 176
+          "line": 170,
+          "end_line": 183
         },
         {
           "path": "crates/sw-core/src/file_transfer/op_port.rs",
-          "line": 184,
-          "end_line": 204
+          "line": 191,
+          "end_line": 211
         }
       ]
     },
@@ -115,18 +115,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 1372,
-          "end_line": 1388
+          "line": 2359,
+          "end_line": 2388
         },
         {
           "path": "crates/sw-core/src/tx_writer.rs",
-          "line": 600,
-          "end_line": 617
+          "line": 1009,
+          "end_line": 1026
         },
         {
           "path": "crates/sw-core/src/uart_bridge.rs",
-          "line": 491,
-          "end_line": 502
+          "line": 9128,
+          "end_line": 9130
         }
       ]
     },
@@ -138,18 +138,18 @@
       "sources": [
         {
           "path": "crates/sw-core/src/file_transfer/templates.rs",
-          "line": 50,
-          "end_line": 69
+          "line": 71,
+          "end_line": 90
         },
         {
           "path": "crates/sw-core/src/file_transfer/templates.rs",
-          "line": 89,
-          "end_line": 109
+          "line": 110,
+          "end_line": 152
         },
         {
           "path": "crates/sw-core/src/file_transfer/templates.rs",
-          "line": 116,
-          "end_line": 125
+          "line": 158,
+          "end_line": 167
         }
       ]
     },
@@ -161,13 +161,13 @@
       "sources": [
         {
           "path": "crates/sw-core/src/file_transfer.rs",
-          "line": 91,
-          "end_line": 100
+          "line": 95,
+          "end_line": 104
         },
         {
           "path": "crates/sw-core/src/file_transfer.rs",
-          "line": 114,
-          "end_line": 124
+          "line": 118,
+          "end_line": 128
         }
       ]
     }
@@ -180,11 +180,11 @@
     },
     {
       "from": 425,
-      "to": 610,
+      "to": 621,
       "label": "push 準備與工具探測"
     },
     {
-      "from": 624,
+      "from": 635,
       "to": 1051,
       "label": "push 分段與回顯節流"
     },
@@ -205,7 +205,7 @@
     },
     {
       "from": 1761,
-      "to": 2107,
+      "to": 2152,
       "label": "條件式停機行收尾"
     }
   ],
@@ -214,8 +214,8 @@
       "id": "submit",
       "from": "cli",
       "to": "service",
-      "y": 176,
       "label": "送出 file.push／file.pull",
+      "y": 176,
       "variant": "default",
       "note": "Linux｜Windows： Unix socket｜TCP"
     },
@@ -223,8 +223,8 @@
       "id": "dispatch",
       "from": "service",
       "to": "manager",
-      "y": 231,
       "label": "驗證參數並交給 manager",
+      "y": 231,
       "variant": "default",
       "note": "push 的 ack_mode： auto、 echo 或 none"
     },
@@ -232,8 +232,8 @@
       "id": "route",
       "from": "manager",
       "to": "session",
-      "y": 297,
       "label": "解析 selector 並等待 actor",
+      "y": 297,
       "variant": "default",
       "note": "admission ticket 持有到實際終態"
     },
@@ -241,17 +241,17 @@
       "id": "start-transfer",
       "from": "session",
       "to": "transfer",
-      "y": 352,
       "label": "取得前景槽並啟動傳輸",
+      "y": 352,
       "variant": "default",
-      "note": "需 READY 與空前景槽；忙碌回 SESSION_BUSY，不排隊"
+      "note": "需 READY、空前景槽且無在途 human 行；否則直接拒絕"
     },
     {
       "id": "read-local",
       "from": "transfer",
       "to": "files",
-      "y": 441,
       "label": "讀取本機檔案",
+      "y": 441,
       "variant": "default",
       "note": "整檔讀入並算 MD5；預設 chunk 512 bytes"
     },
@@ -259,8 +259,8 @@
       "id": "probe-decoder",
       "from": "transfer",
       "to": "bridge",
-      "y": 507,
       "label": "探測板端解碼工具",
+      "y": 507,
       "variant": "default",
       "note": "優先 base64 -d，次選 openssl"
     },
@@ -268,8 +268,8 @@
       "id": "decoder-result",
       "from": "bridge",
       "to": "transfer",
+      "label": "回傳探測 RX 與結果標記",
       "y": 562,
-      "label": "回傳探測 RX 與 prompt",
       "variant": "default",
       "note": "缺工具回 TARGET_DECODER_MISSING"
     },
@@ -277,8 +277,8 @@
       "id": "send-slice",
       "from": "transfer",
       "to": "bridge",
-      "y": 640,
       "label": "分段提交 chunk 本文",
+      "y": 651,
       "variant": "default",
       "note": "每 64 字元一片，先不送換行"
     },
@@ -286,8 +286,8 @@
       "id": "write-slice",
       "from": "bridge",
       "to": "target",
-      "y": 695,
       "label": "以單一 writer 寫 UART",
+      "y": 706,
       "variant": "default",
       "note": "writer 在提交點重驗 fence"
     },
@@ -295,8 +295,8 @@
       "id": "target-echo",
       "from": "target",
       "to": "bridge",
-      "y": 750,
       "label": "回傳本文回顯",
+      "y": 761,
       "variant": "default",
       "note": "DUT 不回顯時走停滯分支"
     },
@@ -304,26 +304,26 @@
       "id": "echo-ack",
       "from": "bridge",
       "to": "transfer",
-      "y": 794,
       "label": "回傳 RX 供回顯比對",
+      "y": 816,
       "variant": "default",
-      "note": "回顯完整才送下一片（ Python 0.4.x 每 10 ms 輪詢）"
+      "note": "回顯完整才送下一片"
     },
     {
       "id": "echo-stall",
       "from": "transfer",
       "to": "bridge",
-      "y": 860,
       "label": "清除停滯輸入並清暫存",
+      "y": 871,
       "variant": "default",
-      "note": "條件：回顯不足；送 Ctrl-U 加換行，回 TRANSFER_ECHO_STALL"
+      "note": "條件：回顯不足；送 Ctrl-U 清列並結束傳輸"
     },
     {
       "id": "line-newline",
       "from": "transfer",
       "to": "bridge",
-      "y": 948,
       "label": "全片確認後送行尾換行",
+      "y": 937,
       "variant": "default",
       "note": "全片確認後才送換行"
     },
@@ -331,17 +331,17 @@
       "id": "chunk-result",
       "from": "bridge",
       "to": "transfer",
-      "y": 1003,
       "label": "回傳 chunk 的 RX",
+      "y": 992,
       "variant": "default",
-      "note": "每 chunk 等 prompt 與 SW_XFER_CHUNK_42"
+      "note": "等 chunk 自己的結果標記，成功才送下一個"
     },
     {
       "id": "verify-and-move",
       "from": "transfer",
       "to": "bridge",
-      "y": 1081,
       "label": "校驗 MD5 後搬移到目的路徑",
+      "y": 1081,
       "variant": "default",
       "note": "MD5 相符才 mv；不符回 CHECKSUM_MISMATCH"
     },
@@ -349,17 +349,17 @@
       "id": "push-result",
       "from": "bridge",
       "to": "transfer",
-      "y": 1147,
       "label": "回傳搬移命令的 RX",
+      "y": 1147,
       "variant": "default",
-      "note": "須見 SW_XFER_MV_42"
+      "note": "須見搬移命令的成功標記"
     },
     {
       "id": "pull-start",
       "from": "transfer",
       "to": "bridge",
-      "y": 1225,
       "label": "探測編碼工具並請求檔案",
+      "y": 1225,
       "variant": "default",
       "note": "條件： file.pull；不用逐片 echo ACK"
     },
@@ -367,17 +367,17 @@
       "id": "pull-data",
       "from": "bridge",
       "to": "transfer",
-      "y": 1291,
       "label": "分段回傳拉取資料",
+      "y": 1291,
       "variant": "default",
-      "note": "條件： file.pull；每輪最多等 250 ms"
+      "note": "條件： file.pull；時限以多久沒有進展計算"
     },
     {
       "id": "pull-md5",
       "from": "transfer",
       "to": "bridge",
-      "y": 1357,
       "label": "請求板端原檔 MD5",
+      "y": 1357,
       "variant": "default",
       "note": "條件： file.pull；落檔前先查板端 MD5"
     },
@@ -385,8 +385,8 @@
       "id": "pull-md5-result",
       "from": "bridge",
       "to": "transfer",
-      "y": 1423,
       "label": "回傳板端 MD5 輸出",
+      "y": 1423,
       "variant": "default",
       "note": "條件： file.pull；不符不寫本機檔"
     },
@@ -394,8 +394,8 @@
       "id": "write-local",
       "from": "transfer",
       "to": "files",
-      "y": 1489,
       "label": "截斷寫入本機目的檔",
+      "y": 1489,
       "variant": "default",
       "note": "條件： MD5 相符；截斷寫入、非原子"
     },
@@ -403,17 +403,17 @@
       "id": "transfer-done",
       "from": "transfer",
       "to": "session",
-      "y": 1567,
       "label": "回報傳輸結果或中止分類",
+      "y": 1567,
       "variant": "default",
-      "note": "依累計確認量分 COMMAND_ABORTED_IN_FLIGHT 或 FLUSHED_BY_RECOVERY"
+      "note": "中止時依累計確認寫出量回不同錯誤碼"
     },
     {
       "id": "actor-reply",
       "from": "session",
       "to": "manager",
-      "y": 1655,
       "label": "釋放前景並回覆等待者",
+      "y": 1633,
       "variant": "default",
       "note": "先重開 human admission 與回放，再回覆"
     },
@@ -421,8 +421,8 @@
       "id": "rpc-reply",
       "from": "service",
       "to": "cli",
-      "y": 1699,
       "label": "回傳傳輸結果與來源",
+      "y": 1699,
       "variant": "default",
       "note": "push 回 bytes、 chunks、 md5"
     },
@@ -430,17 +430,17 @@
       "id": "shutdown-settle",
       "from": "manager",
       "to": "bridge",
-      "y": 1777,
       "label": "先要求目前行收尾再凍結",
+      "y": 1777,
       "variant": "default",
-      "note": "條件（#282）：停機；所有行共用 1250 ms 預算"
+      "note": "條件：停機；所有行共用 1250 ms 預算"
     },
     {
       "id": "settle-wake",
       "from": "bridge",
       "to": "transfer",
-      "y": 1821,
       "label": "軟喚醒行持有者",
+      "y": 1843,
       "variant": "default",
       "note": "條件：有 echo-paced 行；行期限 750 ms"
     },
@@ -448,8 +448,8 @@
       "id": "finish-line",
       "from": "transfer",
       "to": "bridge",
-      "y": 1887,
       "label": "完成目前行並送換行",
+      "y": 1909,
       "variant": "default",
       "note": "條件：期限內取得回顯；只完成目前這一行"
     },
@@ -457,8 +457,8 @@
       "id": "kill-line",
       "from": "transfer",
       "to": "bridge",
-      "y": 1953,
       "label": "嘗試 Ctrl-U 加換行清列",
+      "y": 1975,
       "variant": "default",
       "note": "條件：期限到或回顯不足；送 Ctrl-U 加換行"
     },
@@ -466,8 +466,8 @@
       "id": "shutdown-drain",
       "from": "manager",
       "to": "session",
-      "y": 1997,
       "label": "行等待結束後通知 drain",
+      "y": 2041,
       "variant": "default",
       "note": "條件：行收尾結束後才 drain"
     },
@@ -475,10 +475,10 @@
       "id": "cancel-waits",
       "from": "session",
       "to": "bridge",
-      "y": 2041,
       "label": "凍結並取消剩餘傳輸等待",
+      "y": 2096,
       "variant": "default",
-      "note": "條件： drain Phase 1。回覆可能偶發 EXCEPTION（#296）"
+      "note": "條件： drain Phase 1；等傳輸回覆送出才結束"
     }
   ]
 }
