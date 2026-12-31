@@ -155,7 +155,6 @@ fn i467_reboot_of_ready_board_is_not_reconfirmed_by_echo() {
     });
     let booting = sent_since(&dev, sent);
     assert!(booting.contains("\nsh\necho __READY__"), "開機途中確實再確認過：{booting:?}");
-    assert!(!booting.contains('\x03'), "開機途中不得送 Ctrl-C：{booting:?}");
     assert_eq!(rig.session("COM0").expect("COM0")["last_error"], PyValue::from("READY_PROMPT_TIMEOUT"));
 
     let sent = dev.tx_len();

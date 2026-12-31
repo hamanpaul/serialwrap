@@ -1321,7 +1321,7 @@ targets:
 
 要查每個登入步驟是哪條規則命中，以 `SERIALWRAP_LOG_LEVEL=DEBUG` 啟動 daemon；stderr 會對每個等待輸出一行 `DEBUG session COM0 login_prompt_match step=ready_prompt rule=after_nonce_prefix publications_lost=false`。`rule` 為 `window`（目前視窗）、`boundary`（BC-31）、`after_nonce_prefix`（BC-32）或 `none`（逾時）；`publications_lost=true` 表示發布次數超過保留上限，有狀態沒有評估到。這些行不含 console 內容，預設不輸出。
 
-**READY 必須看到 probe 的輸出（BC-53，issue 467，Rust 1.0.0 之後的版本起）**：板子開機途中還沒有 shell，主控台只會回顯，較早的核心訊息又可能符合寬鬆的 `prompt_regex`，以前會因此提早判 `READY`。現在使用預設 `ready_probe`（`echo __READY__${nonce}`）時，只有回顯不算，要看到 shell 印出的 `__READY__<nonce>`；回顯被終端折行，或被核心訊息從中間切開，仍算回顯。逾時仍只有回顯時回 `READY_PROMPT_TIMEOUT`（可自動重探），尾行是 bootloader 提示時照 BC-37 收斂；完全沒有回顯也沒有輸出仍回 `READY_NONCE_TIMEOUT`（不自動重探）。console unlock 不變。
+**READY 必須看到 probe 的輸出（BC-53，issue 467，Rust 1.0.0 之後的版本起）**：板子開機途中還沒有 shell，主控台只會回顯，較早的核心訊息又可能符合寬鬆的 `prompt_regex`，以前會因此提早判 `READY`。現在使用預設 `ready_probe`（`echo __READY__${nonce}`）時，只有回顯不算，要看到 shell 印出的 `__READY__<nonce>`；回顯被終端折行，或被核心訊息從中間切開，仍算回顯。主控台沒有回顯時，輸出接在同一行的 prompt 或訊息後面也算。逾時仍只有回顯時回 `READY_PROMPT_TIMEOUT`（可自動重探），尾行是 bootloader 提示時照 BC-37 收斂；回顯和輸出都認不出來時仍回 `READY_NONCE_TIMEOUT`（不自動重探）。console unlock 不變。
 
 - **主控台沒有 `echo` 命令時，要自訂 `ready_probe`**：以前只憑回顯就會成為 `READY`，現在不會。自訂 `ready_probe` 照舊以 nonce 出現為準，回顯也算，例如 `show ${nonce}`。
 - **輸出行被 log 從中間切開時**，這一次不成立，由自動重探再試。

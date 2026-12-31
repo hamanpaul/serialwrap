@@ -165,14 +165,15 @@ fn i467_console_without_echo_command_is_not_ready() {
     assert_eq!(probe_ready(&rig.io(), &shell()), echo_only());
 }
 
-/// O6：輸出前後有以 `ESC \` 結尾的 OSC 控制字串（systemd 的 shell 整合）→ READY；視窗標題帶著命令、但沒有輸出 → 不判
-/// READY。
+/// O6：輸出前後有以 `ESC \` 結尾的 OSC 控制字串（systemd 的 shell 整合），之後可能還有以 BEL 結尾的視窗標題 → READY；
+/// 視窗標題帶著命令、但沒有輸出 → 不判 READY。
 #[test]
 fn i467_osc_sequences_do_not_hide_the_output() {
     let osc = "\x1b]3008;start=1;type=command\x1b\\";
     for (reply, want) in [
         (format!("{ECHO}{osc}__READY__{{nonce}}\r\n{osc}root@t:~# "), LoginOutcome::Ready),
         (format!("{osc}{ECHO}{osc}__READY__{{nonce}}\r\n{osc}root@t:~# "), LoginOutcome::Ready),
+        (format!("{ECHO}{osc}__READY__{{nonce}}\r\n{osc}\x1b]0;root@t: ~\x07root@t:~# "), LoginOutcome::Ready),
         (format!("{ECHO}\x1b]0;echo __READY__{{nonce}}\x07{osc}"), echo_only()),
         (format!("{ECHO}\x1b]0;echo __READY__{{nonce}}\x1b\\{osc}"), echo_only()),
     ] {
@@ -200,6 +201,18 @@ fn i467_executed_probe_is_ready_with_or_without_echo_and_under_log() {
             .build();
         assert_eq!(probe_ready(&rig.io(), &shell()), LoginOutcome::Ready, "{reply:?}");
         assert_eq!(rig.sent_payloads(), [p("\n"), p("echo __READY__deadbeef\n")]);
+    }
+}
+
+/// O7：主控台沒有回顯，輸出接在同一行較晚到達的 prompt 或訊息後面 → READY。
+#[test]
+fn i467_unechoed_output_after_text_on_the_same_line_is_ready() {
+    for before in ["root@t:~# ", "# ", "Starting foo... ", "[    5.0] eth0: link up"] {
+        let rig = LoginRig::new()
+            .on_eq("", "\r\nroot@t:~# ")
+            .on_prefix("echo __READY__", &format!("{before}__READY__{{nonce}}\r\nroot@t:~# "))
+            .build();
+        assert_eq!(probe_ready(&rig.io(), &shell()), LoginOutcome::Ready, "{before:?}");
     }
 }
 

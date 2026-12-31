@@ -9,7 +9,7 @@
 //! 新路徑共同遵守 R361-5：只看本步邊界之後的內容；本步 TX 的回顯行、bootloader prompt、human TX 那一行的剩餘文字
 //! 都不得當成 prompt。所有 regex 都在 [`LoginWindow`] 的副本上執行，不持有 RX 視窗鎖。
 
-use sw_proto::pycompat::{clean_text, clean_text_with_source_ranges, strip_ansi};
+use sw_proto::pycompat::{clean_text, clean_text_with_source_ranges};
 use sw_proto::pyre::{PyMatch, PyRegex, SharedRegex};
 
 use crate::template_patterns::uboot_fallback;
@@ -642,7 +642,7 @@ fn is_login_record(line: &str) -> bool {
 }
 
 /// 預設 READY probe（`echo __READY__<nonce>`）的 nonce 在視窗內出現的方式（issue 467，BC-53）。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ReadyNonceSeen {
     #[default]
     Absent,
@@ -653,37 +653,44 @@ pub(crate) enum ReadyNonceSeen {
 }
 
 /// 視窗內是否有 probe 的輸出；`from` 為 probe 送出前的位置。
-///
-/// `clean_text` 會把 OSC 控制字串連同其後的文字刪到最後一個結束符號為止，可能刪掉輸出；有 OSC 時另以只去掉控制碼、
-/// 保留內容的文字再看一次。
 pub(crate) fn ready_nonce_seen(w: &LoginWindow, from: u64, nonce: &str) -> ReadyNonceSeen {
-    let trimmed = w.base > from;
-    let seen = nonce_seen_in(&clean_text(&w.text), nonce, trimmed);
-    if seen == ReadyNonceSeen::Output || !w.text.contains("\x1b]") {
-        return seen;
-    }
-    seen.max(nonce_seen_in(&clean_text(&strip_ansi(&w.text)), nonce, trimmed))
+    nonce_seen_in(&clean_text(&strip_osc(&w.text)), nonce, w.base > from)
 }
 
-/// 逐一看 `__READY__<nonce>` 出現的位置，符合下列兩點才是輸出：
+/// 去掉 OSC 控制字串，每段到同一行最近的 BEL 或 `ESC \` 為止；沒有結束的只去掉開頭兩個字元。`clean_text` 則是刪到
+/// 較後面的 BEL，會把中間的輸出一起刪掉。
+fn strip_osc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("\x1b]") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 2..];
+        let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+        let end = [line.find('\x07').map(|at| at + 1), line.find("\x1b\\").map(|at| at + 2)];
+        rest = &rest[end.into_iter().flatten().min().unwrap_or(0)..];
+    }
+    out + rest
+}
+
+/// 逐一看 `__READY__<nonce>` 出現的位置，排除看得出是回顯的：
 ///
-/// 1. 不是回顯：往前略過空白與換行（終端會在任一處折行）不是 `echo`，同一行的前面也不是 `echo ` 的後半段（回顯被核心
-///    訊息從中間切開）。
-/// 2. 回顯已經出現過（前面有 nonce），所以這是第二次；或者自成一行的開頭，而且前面沒有等著接上 `__READY__` 的 `echo`
-///    （沒有回顯的主控台）。視窗開頭被修剪過時，視窗的起點不算行首。
+/// 1. 往前略過空白與換行（終端會在任一處折行）是 `echo`，或同一行的前面以 `o ` 結尾（回顯被核心訊息從 `echo` 中間切開）。
+/// 2. 回顯還沒出現過，而且前面有等著接上 `__READY__` 的 `echo`，或位於被修剪過的第一行（看不到前面是什麼）。
+///
+/// 其餘都是輸出。主控台沒有回顯時，輸出可能接在同一行的 prompt 或訊息後面，所以不要求在行首。
 fn nonce_seen_in(text: &str, nonce: &str, trimmed: bool) -> ReadyNonceSeen {
     let compact = |text: &str| -> String { text.chars().filter(|ch| !ch.is_whitespace()).collect() };
     for (at, _) in text.match_indices(&format!("__READY__{nonce}")) {
-        let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+        let line_start = text[..at].rfind('\n').map(|n| n + 1);
+        let line = &text[line_start.unwrap_or(0)..at];
         let before = compact(&text[..at]);
-        if before.ends_with("echo") || [" ", "o ", "ho ", "cho "].contains(&line) {
+        if before.ends_with("echo") || line == " " || line.ends_with("o ") {
             continue;
         }
-        let line_start = line.is_empty() && (at > 0 || !trimmed);
         let echo_pending = before
             .rfind("echo")
             .is_some_and(|echo| !before[echo..].starts_with("echo__READY__"));
-        if before.contains(nonce) || (line_start && !echo_pending) {
+        if before.contains(nonce) || !(echo_pending || (trimmed && line_start.is_none())) {
             return ReadyNonceSeen::Output;
         }
     }
@@ -724,9 +731,9 @@ mod tests {
         }
     }
 
-    /// issue 467：視窗開頭（probe 送出處）被修剪掉時，視窗起點不算行首，也不能當成沒有回顯。
+    /// issue 467：視窗開頭（probe 送出處）被修剪掉時，第一行看不到前面是什麼，不能當成沒有回顯的輸出。
     #[test]
-    fn i467_trimmed_window_start_is_not_a_line_start() {
+    fn i467_trimmed_window_first_line_is_not_output() {
         let probe = "echo __READY__deadbeef";
         for cut in 1..=5 {
             let mut w = window(&format!("{}\r\n[ 9.0] log\r\n", &probe[cut..]), &[]);
