@@ -180,7 +180,7 @@ fn i492_half_line_typed_during_agent_lease_is_sent_with_the_rest() {
     assert_eq!(txs(&h, from), ["uptime\n"], "行編輯器沒有殘留");
 }
 
-/// 第二個 console 打半行，第一個離線後由它接手。
+/// 第二個 console 打半行，第一個離線後由它接手；之後再失去輸入權，行編輯器沒有殘留。
 #[test]
 fn i492_half_line_of_promoted_console_is_sent_with_the_rest() {
     for kind in [TcpTelnet, Com0com] {
@@ -195,6 +195,15 @@ fn i492_half_line_of_promoted_console_is_sent_with_the_rest() {
         scan(&h);
         second.key(&h, b"yz\r");
         assert_eq!(txs(&h, from).concat(), "rm xyz\r", "{kind:?}");
+        h.inject_rx(PROMPT);
+        h.advance(secs(1));
+        // 之後再失去輸入權：打的字回到行編輯器，裡面沒有殘留先前的半行。
+        let human = h.get_state()["interactive_session_id"].as_str().expect("補授的 human lease").to_string();
+        close_lease(&h, human);
+        let from = tx_count(&h);
+        second.key(&h, b"uptime\r");
+        h.advance(secs(1));
+        assert_eq!(txs(&h, from), ["uptime\n"], "{kind:?}：行編輯器沒有殘留");
     }
 }
 
