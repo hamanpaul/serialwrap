@@ -680,10 +680,11 @@ struct AssetRecord {
 }
 
 /// agent 讀 skill 的位置的樣子。目錄記每個檔案的相對路徑與雜湊。
+/// 連結目標以路徑比對，不比字串：Windows 讀回的分隔符號和建立時給的不一定相同。
 #[derive(Clone, PartialEq)]
 enum SkillLocation {
     Absent,
-    Link(String),
+    Link(PathBuf),
     Directory(BTreeMap<String, String>),
 }
 
@@ -726,7 +727,7 @@ fn read_asset(ctx: &CliCtx<'_>, path: &Path) -> Result<Option<Vec<u8>>, String> 
 
 fn read_skill_location(ctx: &CliCtx<'_>, path: &Path) -> Result<SkillLocation, String> {
     if let Some(target) = ctx.p.fs.read_link(path).map_err(|error| format!("讀取 {} 失敗：{}", path.display(), error.py_message))? {
-        return Ok(SkillLocation::Link(target.to_string_lossy().into_owned()));
+        return Ok(SkillLocation::Link(target));
     }
     if !ctx.p.fs.exists(path) {
         return Ok(SkillLocation::Absent);
@@ -743,7 +744,7 @@ fn read_skill_location(ctx: &CliCtx<'_>, path: &Path) -> Result<SkillLocation, S
 fn skill_location_value(location: &SkillLocation) -> PyValue {
     match location {
         SkillLocation::Absent => PyValue::Null,
-        SkillLocation::Link(target) => PyValue::Str(target.clone()),
+        SkillLocation::Link(target) => PyValue::Str(target.to_string_lossy().into_owned()),
         SkillLocation::Directory(files) => PyValue::Dict(PyDict::from_pairs(files.iter().map(|(name, hash)| (name.clone(), PyValue::Str(hash.clone()))).collect())),
     }
 }
@@ -751,7 +752,7 @@ fn skill_location_value(location: &SkillLocation) -> PyValue {
 fn parse_skill_location(value: &PyValue) -> Result<SkillLocation, String> {
     match value {
         PyValue::Null => Ok(SkillLocation::Absent),
-        PyValue::Str(target) => Ok(SkillLocation::Link(target.clone())),
+        PyValue::Str(target) => Ok(SkillLocation::Link(PathBuf::from(target))),
         PyValue::Dict(files) => files.0.keys().map(|name| Ok((name.clone(), string_field(files, name)?))).collect::<Result<_, String>>().map(SkillLocation::Directory),
         _ => Err("assets.json 的 skill 位置格式不符".into()),
     }
@@ -804,7 +805,7 @@ fn backup_assets(ctx: &mut CliCtx<'_>, partial: &Path, rolling_back_to: Option<&
         Ok(before) => {
             let installed = match &restoring {
                 None => vec![
-                    SkillLocation::Link(dirs.data.join("skill").to_string_lossy().into_owned()),
+                    SkillLocation::Link(dirs.data.join("skill")),
                     SkillLocation::Directory(items.iter().filter_map(|item| Some((item.id.strip_prefix("skill/")?.to_owned(), sw_proto::digest::sha256_hex(item.embedded)))).collect()),
                 ],
                 Some((_, records)) => records.skill_location.iter().map(|record| record.before.clone()).collect(),
@@ -908,7 +909,7 @@ fn put_skill_location(ctx: &CliCtx<'_>, link: &Path, backup: &Path, now: &SkillL
         match before {
             SkillLocation::Absent => {}
             SkillLocation::Link(target) => {
-                ctx.p.fs.symlink_or_copy_dir(&stage, Path::new(target)).map_err(|error| format!("無法連到 {target}：{}", error.py_message))?;
+                ctx.p.fs.symlink_or_copy_dir(&stage, target).map_err(|error| format!("無法連到 {}：{}", target.display(), error.py_message))?;
             }
             SkillLocation::Directory(_) => {
                 ctx.p.fs.copy_tree(&source, &stage).map_err(failed)?;

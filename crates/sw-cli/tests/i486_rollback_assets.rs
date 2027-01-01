@@ -584,7 +584,8 @@ fn i486_late_failure_puts_the_users_skill_back() {
         let (rc, out, err) = t.run_from_bundle(&["setup"]);
         assert_eq!(rc, 2, "{own:?}：{out}\n{err}");
         assert_eq!(json(&out)["update"]["reverted"], true, "{own:?}：{out}\n{err}");
-        assert!(t.fs_mutations().iter().any(|item| *item == format!("write_file:{}", skill_dir(&t).join(SKILLS[0]).display())), "前提：寫過 skill");
+        let wrote = |item: &String| item.split_once(':').is_some_and(|(what, path)| what == "write_file" && Path::new(path) == skill_dir(&t).join(SKILLS[0]));
+        assert!(t.fs_mutations().iter().any(wrote), "前提：寫過 skill");
         same("agent 位置", &snapshot(&skill_link(&t)), &before.0)?;
         same("data 目錄", &snapshot(&skill_dir(&t)), &before.1)
     });
