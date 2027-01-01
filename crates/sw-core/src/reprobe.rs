@@ -197,7 +197,7 @@ pub fn prepare(
 /// `_prepare_reprobe_locked` 13 步，另帶 log 不停時的重探進度（R361-4：只略過 RX 靜默這一道，其餘守門不變）。
 /// `console_in_use` 回報 console 是否有人在用（human 行或半行在途、agent 的 interactive lease 未到期）：只有 log 不停的
 /// 路徑會問，成立就不規劃，也不留任何進度痕跡。RX 靜默後的既有重探不看它（半行在 ATTACHED 期間可能一直清不掉，看了會讓
-/// session 到不了 READY）。
+/// session 到不了 READY），未結束的行改由 `inp.human_active` 延後，最多到最後一次送出後 60 秒（issue 483）。
 /// `Attach` 時呼叫端負責 `state=ATTACHING`、`last_error=None`（本函式已記一次 attempt）；`Probe` 時設 `inflight`
 /// （single-flight）與下次時間。
 pub fn prepare_with_busy(

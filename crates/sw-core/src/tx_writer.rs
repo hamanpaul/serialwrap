@@ -134,6 +134,12 @@ impl SecretTx {
             .and_then(|snapshot| snapshot.generation())
             .is_some()
     }
+
+    /// `test-fakes`：從開頭算起不寫進 TX WAL 的 byte 數。
+    #[cfg(feature = "test-fakes")]
+    pub fn masked_len_for_test(&self) -> usize {
+        self.window_secret_range.map_or(0, |range| range.secret_len)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1962,6 +1968,16 @@ impl TxWriter {
                     let unknown = matches!(&result.outcome, TxOutcome::Unknown { .. });
                     // issue 264 規則 E：回報帶著送出當下的連線世代（Fence 核對過的 permit），舊連線的回報不改新連線的
                     // 閘門狀態。
+                    if !job.payload.is_empty() {
+                        self.rx.note_line_tx(
+                            job.permit.epoch,
+                            &job.payload,
+                            confirmed,
+                            unknown,
+                            is_raw_human_input(job.permit.class),
+                            self.clock.mono_ns(),
+                        );
+                    }
                     if human_tx && is_raw_human_input(job.permit.class) {
                         self.rx.finish_human_raw_tx(
                             job.permit.epoch,

@@ -31,6 +31,15 @@ pub enum ConsoleTransportKind {
     Com0com,
 }
 
+/// 密碼提示期間開始、還沒結束的一行。
+#[derive(Debug, Clone)]
+pub struct PasswordLine {
+    pub input_epoch: u64,
+    /// 這一行目前的 byte 數（退格扣一）；歸零就不再算密碼。
+    pub typed: usize,
+    pub secret_tx: crate::tx_writer::SecretTx,
+}
+
 /// 一個 console 的 core 側紀錄。
 #[derive(Debug, Clone)]
 pub struct ConsoleRecord {
@@ -42,6 +51,12 @@ pub struct ConsoleRecord {
     pub internal: bool,
     pub attached_at: Mono,
     pub line: LineEditor,
+    /// 行編輯器最後一次收到字時的輸入世代（issue 492：世代已變的半行不得接到新的輸入前面）。
+    pub line_epoch: u64,
+    /// 目前這一行有字是在密碼提示期間打的：不論之後由哪條路送出，整行照 secret 處理。
+    pub line_secret: Option<crate::tx_writer::SecretTx>,
+    /// 正在打的一行是在密碼提示期間開始的。
+    pub password_line: Option<PasswordLine>,
 }
 
 /// 07 D-22：回放保留；`remaining`＝本 hold 尚未結算的 HumanReplay 數。
@@ -142,6 +157,15 @@ impl HumanConsoleState {
     /// 唯讀查詢（SessionCore 與測試的 `deferred_len`）。
     pub fn deferred_len_for(&self, client_id: &str) -> usize {
         self.deferred.len_for(client_id)
+    }
+
+    /// 這個 console（同一次連線）較早的字已轉為孤兒輸入、還沒送出：lease 過期時還連著的人會這樣。
+    pub(crate) fn deferred_has_orphan_of(&self, client_id: &str, lifetime: u64) -> bool {
+        self.deferred.has_orphan_of(client_id, lifetime)
+    }
+
+    pub(crate) fn deferred_is_empty(&self) -> bool {
+        self.deferred.is_empty()
     }
 
     /// issue 355：是否有孤兒輸入。

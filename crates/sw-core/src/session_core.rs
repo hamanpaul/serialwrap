@@ -495,6 +495,9 @@ pub enum Effect {
         client_id: String,
         item: OutItem,
     },
+    /// issue 484：輸入世代已改變並發布（`input_epoch_pub`）；喚醒 console hub 一次，讓它在下一輪等待之前重新取快照。
+    /// 沒有 hub 的平台或組態忽略。
+    WakeConsoleHub,
     /// P6 增補 #10：關閉單一 console（channel 滿時走 `HubCritical`）。
     ConsoleClose {
         client_id: String,
@@ -698,6 +701,9 @@ pub(super) struct PendingConsoleInputRejection {
     input_epoch: u64,
     bytes: usize,
     reason: InvalidateReason,
+    /// 待移除的 console（true）：結算時照原本寫 WARNING（reason 為失效原因）與 META；
+    /// 在線 console（false，issue 484）：WARNING 維持原本的 `stale_epoch`，另寫 META。
+    warn: bool,
 }
 
 /// sans-IO session 狀態機（05 §1.6 `SessionRuntime` 對應；bridge 物件改為 `conn_epoch`）。
@@ -890,9 +896,6 @@ pub struct SessionCore {
     reboot_abortable: Option<OpId>,
     /// issue 468（BC-55）：已決定中止、尚未回報結束的前景命令；這段期間不再重探，也不受理它的逾時救援。
     reboot_aborted: Option<OpId>,
-    /// issue 468（BC-55）：中止的命令正在收尾而探測已起跑；暫存的按鍵留給探測收尾的 `route_login_probe_deferred` 送出。
-    /// 只在 `op_finished` 收尾期間成立。
-    replay_after_probe: bool,
     /// 最近一次開機 banner 的 `(epoch, rx_seq)`。
     last_boot_banner: Option<(u64, u64)>,
     drain_stalled: bool,
@@ -1504,7 +1507,6 @@ impl SessionCore {
             foreground_reboot: false,
             reboot_abortable: None,
             reboot_aborted: None,
-            replay_after_probe: false,
             last_boot_banner: None,
             drain_stalled: false,
             drain_timeout_epoch: None,
@@ -8681,9 +8683,12 @@ impl SessionCore {
                 if self.stop.is_none() && self.pending_open_stop.is_none() && self.login_run.is_none() {
                     if let Some(rr) = &self.reboot_recovery {
                         deadlines.push(rr.deadline);
-                        deadlines.push(if boot_quiet_blocks_probe(&self.quiet, &self.profile, now) {
-                            self.quiet.boot_quiet_until
-                        } else { rr.next_attempt });
+                        if !self.human_tx_unsettled() {
+                            let attempt = if boot_quiet_blocks_probe(&self.quiet, &self.profile, now) {
+                                self.quiet.boot_quiet_until
+                            } else { rr.next_attempt };
+                            deadlines.push(attempt.max(self.recovery_hold_until(rr)));
+                        }
                     }
                 }
             }
@@ -8700,8 +8705,7 @@ impl SessionCore {
                 && !self.boot_lease_holds() && !self.bootloader_locked()
                 && !self.shutdown_requested && self.stop.is_none() && self.pending_open_stop.is_none()
                 && self.actor_open_path().is_none() && !self.ready_recover_in_flight()
-                && self.human.lane.in_flight().is_none() && self.human.lane.backlog_is_empty()
-                && !self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+                && !self.human_tx_unsettled()
             {
                 let mut at = self.reprobe.next_reprobe_at.or(self.first_reprobe_at).unwrap_or(now);
                 if boot_quiet_blocks_probe(&self.quiet, &self.profile, now) {
@@ -8717,13 +8721,8 @@ impl SessionCore {
                         .unwrap_or(Mono::MAX)
                 };
                 at = at.max(rx_idle.min(busy));
-                if let Some(last) = self.human.ownership.last_human_input_at {
-                    if self.generations.conn_epoch.is_some() && self.lease.as_ref().is_some_and(|lease| {
-                        lease.is_human() && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
-                            && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str()))
-                    }) {
-                        at = at.max(last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64).saturating_add(1));
-                    }
+                if let Some(until) = self.reprobe_hold_until() {
+                    at = at.max(until.saturating_add(1));
                 }
                 deadlines.push(at);
             }
@@ -8743,7 +8742,8 @@ impl SessionCore {
             || (!self.boot_lease_holds() && self.state == SessionState::Recovering && self.recovering
                 && self.stop.is_none() && self.pending_open_stop.is_none() && self.login_run.is_none()
                 && self.reboot_recovery.as_ref().is_some_and(|rr| now >= rr.deadline
-                    || (!boot_quiet_blocks_probe(&self.quiet, &self.profile, now) && now >= rr.next_attempt)))
+                    || (!boot_quiet_blocks_probe(&self.quiet, &self.profile, now) && !self.human_tx_unsettled()
+                        && now >= rr.next_attempt.max(self.recovery_hold_until(rr)))))
             || self.reprobe_due(now)
             || (self.is_passthrough() && self.state == SessionState::Attached && self.stop.is_none()
                 && self.generations.conn_epoch.is_some()
@@ -8752,13 +8752,19 @@ impl SessionCore {
                     >= (PASSTHROUGH_READY_QUIET_S * 1e9) as u64))
     }
 
+    /// human 輸入或回放還在寫入或排隊：探測要等它結算（`HumanTxCompleted` 之後重新評估）。
+    fn human_tx_unsettled(&self) -> bool {
+        self.human.lane.in_flight().is_some()
+            || !self.human.lane.backlog_is_empty()
+            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+    }
+
     /// 使用同一個純重探決策器檢查保底是否撿到工作；不移動產品的預算或退避。
     fn reprobe_due(&self, now: Mono) -> bool {
         if self.shutdown_requested || self.stop.is_some() || self.pending_open_stop.is_some()
             || self.actor_open_path().is_some() || self.ready_recover_in_flight()
             || self.boot_lease_holds() || self.bootloader_locked()
-            || self.human.lane.in_flight().is_some() || !self.human.lane.backlog_is_empty()
-            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+            || self.human_tx_unsettled()
             || self.first_reprobe_at.is_some_and(|at| now < at)
             || self.foreground_reboot_aborted()
         { return false; }
@@ -8781,12 +8787,27 @@ impl SessionCore {
     }
 
     fn reprobe_human_active(&self, now: Mono) -> bool {
-        self.generations.conn_epoch.is_some()
-            && self.lease.as_ref().is_some_and(|lease| lease.is_human()
-                && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
-                    && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str())))
-            && self.human.ownership.last_human_input_at.is_some_and(|last|
-                now.saturating_sub(last) <= (HUMAN_ACTIVE_WINDOW_S * 1e9) as u64)
+        self.reprobe_hold_until().is_some_and(|until| now <= until)
+    }
+
+    /// 重探延後到何時（含端點），取較晚者：持 lease 的 raw owner 最近一次輸入＋60 s（不論是否按過 Enter），以及 issue 483：
+    /// UART 上最後一行還沒結束時，最後一次送出＋60 s（不分來源、不需要 lease）。
+    fn reprobe_hold_until(&self) -> Option<Mono> {
+        self.generations.conn_epoch?;
+        let leased = self.lease.as_ref().is_some_and(|lease| lease.is_human()
+            && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
+                && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str())));
+        let typed = self.human.ownership.last_human_input_at.filter(|_| leased);
+        typed.max(self.deps.rx.unfinished_line_at())
+            .map(|last| last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64))
+    }
+
+    /// issue 483：reboot 恢復因 UART 上未結束的行延後到何時（此刻起可嘗試；沒有延後為 0）。最晚到 `cap - timeout`，
+    /// 留給恢復一次完整的嘗試。
+    fn recovery_hold_until(&self, rr: &RebootRecovery) -> Mono {
+        self.deps.rx.unfinished_line_at().map_or(0, |last| {
+            last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64 + 1).min(rr.cap.saturating_sub(rr.timeout_ns))
+        })
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
@@ -8861,10 +8882,7 @@ impl SessionCore {
             return Vec::new();
         }
         self.sync_tcp_console_lease(now);
-        if self.human.lane.in_flight().is_some()
-            || !self.human.lane.backlog_is_empty()
-            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
-        {
+        if self.human_tx_unsettled() {
             // 尚有人類 TX／回放未結算時，不排入自動 probe，也不提前移動退避期限。
             return Vec::new();
         }
@@ -9821,10 +9839,7 @@ impl SessionCore {
             .registry
             .complete(cmd_id, CmdOutcome::Aborted(class), &self.wall_iso());
         if confirmed_bytes > 0 {
-            let payload_len = record
-                .get("command")
-                .and_then(PyValue::as_str)
-                .map(|command| command.len() + 1);
+            let payload_len = self.deps.registry.command_len(cmd_id).map(|len| len + 1);
             let mut meta = PyDict::new();
             meta.insert("event", PyValue::from("command_aborted_in_flight"));
             meta.insert("confirmed_tx_bytes", py_int(confirmed_bytes as i128));
@@ -10120,8 +10135,9 @@ impl SessionCore {
                 Ok(self.selector_error("SESSION_NOT_READY")),
             )];
         }
-        if self.state == SessionState::Attached && self.login_run.is_some() {
-            // ATTACHED 救援 interactive lease 不能在 readiness run 中改變 owner 或排入另一條 UART TX。
+        if matches!(self.state, SessionState::Attached | SessionState::Ready) && self.login_run.is_some() {
+            // 救援 interactive lease 與 READY 確認途中的一般 lease（issue 485）都不能在 readiness run 中改變 owner 或排入另一條
+            // UART TX。
             return vec![Effect::Reply(reply, Ok(self.busy_reply()))];
         }
         // issue 364 R7：human 行在途時不開 agent lease（零 TX）；S5：卡住時放行，照下方既有分支處理。
@@ -10405,7 +10421,7 @@ impl SessionCore {
         let human = command.req.is_trusted_human();
         self.refresh_lease(now);
         if let Some(lease) = self.lease.as_ref() {
-            if mode != "interactive" && !(!human && lease.is_human()) {
+            if mode != "interactive" && !(!human && lease.is_human()) && !self.is_line_awaited_by_lease_owner(&command.req) {
                 let mut out = pydict! { "ok" => false, "error_code" => "SESSION_INTERACTIVE_BUSY" };
                 out.insert(
                     "interactive_session_id",
@@ -10592,7 +10608,13 @@ impl SessionCore {
                 // agent 的 lease 已由 `interactive_command_lease` 開好（issue 419）；可信 human 照舊在此換開。
                 let lease_id = match opened_lease.take() {
                     Some(id) => id,
-                    None => self.open_lease(&command.req.source, timeout, false, now),
+                    None => {
+                        let id = self.open_lease(&command.req.source, timeout, false, now);
+                        if let Some(lease) = self.lease.as_mut() {
+                            lease.for_running_program = true;
+                        }
+                        id
+                    }
                 };
                 effects.push(Effect::Notify(ManagerNote::InteractiveOpened {
                     sid: self.sid.clone(),
@@ -11240,6 +11262,7 @@ impl SessionCore {
             // P6 增補 #12：self-test probe 結束時 resume 自己 suspend 的 human（回放於此建立 hold）；
             // recover 等其他 side op 與未 suspend 的 probe 為 no-op（sol P6-e9b5c61-1）。
             self.self_test_suspend_end(suspended, &mut effects);
+            self.replay_after_op(&mut effects);
             self.attach_after_op_panic(panicked, epoch, &mut effects, now);
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.start_next(now));
@@ -11354,17 +11377,17 @@ impl SessionCore {
             if self.handoff_freeze_state() == crate::admission::HandoffFreezeState::Open {
                 effects.extend(self.reprobe_tick(now));
             }
-            self.replay_after_probe = self.deps.fence.with(|f| f.login_probe_guard.is_some());
+            let probing = self.deps.fence.with(|f| f.login_probe_guard.is_some());
             let typed = self.human.consoles.keys().any(|cid| self.human.deferred_len_for(cid) > 0);
-            if !self.replay_after_probe && typed {
+            if !probing && typed {
                 // 決定中止之後又收到 RX，探測要再等一次靜默：暫存的按鍵這就送出，算作剛打過字。
                 self.human.ownership.last_human_input_at = Some(now);
             }
         }
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
-        self.replay_after_probe = false;
         self.self_test_suspend_end(suspended, &mut effects);
+        self.replay_after_op(&mut effects);
         self.attach_after_op_panic(panicked, epoch, &mut effects, now);
         if !rebooted {
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
@@ -12325,6 +12348,9 @@ impl SessionCore {
             // `resume_after_boot_lease` 重新評估並重設期限（結束時 op 仍在途則等它結束，V053-f8730cc-2）。
             return Vec::new();
         }
+        let hold_until = self.reboot_recovery.as_ref().map_or(0, |rr| self.recovery_hold_until(rr));
+        // issue 483：human 輸入還沒結算時不送探測，否則換行會緊跟在沒有結束的半行後面。期限照算。
+        let human_tx_unsettled = self.human_tx_unsettled();
         let Some(rr) = self.reboot_recovery.as_mut() else {
             return Vec::new();
         };
@@ -12343,10 +12369,13 @@ impl SessionCore {
                 .max(self.quiet.boot_quiet_until.saturating_add(rr.timeout_ns));
             rr.deadline = extended.min(rr.cap);
         }
+        if now < hold_until {
+            rr.deadline = rr.deadline.max(hold_until.saturating_add(rr.timeout_ns)).min(rr.cap);
+        }
         if now >= rr.deadline {
             return self.finish_reboot_recovery_timeout(now);
         }
-        if quiet_blocks || now < rr.next_attempt {
+        if quiet_blocks || human_tx_unsettled || now < rr.next_attempt.max(hold_until) {
             return Vec::new();
         }
         rr.next_attempt = now.saturating_add(1_000_000_000);

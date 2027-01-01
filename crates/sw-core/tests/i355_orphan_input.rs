@@ -695,8 +695,8 @@ fn i355_prune_path_same_as_disconnect() {
     assert_harness_no_record(&h, "c1", "D07：結束時");
 }
 
-/// D08：lane 有 backlog、deferred 同時有 `echo H\r` 時離線（既有的延後移除）：每段位元組恰好送出一次，backlog 在前
-/// （CoreHarness；deferred 內容以 `seed_deferred` 放入，因 lane 忙碌時同 client 的新輸入一律排進 backlog）。
+/// D08：lane 有 backlog、deferred 同時有 `echo H\r` 時離線（既有的延後移除）：每段位元組恰好送出一次，依打字順序。lane 忙碌時
+/// 新輸入一律排進 backlog（issue 485），所以 deferred 的字一定較早（以 `seed_deferred` 放入）。
 #[test]
 fn i355_lane_backlog_and_deferred_sent_once() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
@@ -723,7 +723,7 @@ fn i355_lane_backlog_and_deferred_sent_once() {
         assert_eq!(count_tx(&order, payload), 1, "D08：{:?} 恰好送出一次：{order:?}", String::from_utf8_lossy(payload));
     }
     let pos = |p: &[u8]| order.iter().position(|(_, x)| x.as_slice() == p).unwrap();
-    assert!(pos(b"echo B\r") < pos(H_LINE), "D08：backlog 在前：{order:?}");
+    assert!(pos(H_LINE) < pos(b"echo B\r"), "D08：deferred 的字較早打：{order:?}");
     assert!(!h.core.human_console().consoles.contains_key("c1"), "D08：lane 清空後完成移除");
     assert_harness_no_record(&h, "c1", "D08：結束時");
 }
@@ -964,10 +964,11 @@ fn i355_mixed_lines_and_fragment() {
     assert_actor_drop(h, HUMAN, "client_gone_fragment", 7, b"echo HA", "D13：結束時");
 }
 
-/// D14：line-buffer console 在登入 probe 窗口內輸入的整行，離線後照送（有無終止符皆視為完整行；CoreHarness）。
+/// D14：line-buffer console 在登入 probe 窗口內輸入的整行，離線後照送（CoreHarness）。沒有按 Enter 的半行見
+/// `i485_probe_input.rs` 的 `i485_typist_leaving_drops_half_line_with_record`（issue 493）。
 #[test]
 fn i355_line_console_probe_window_line_kept() {
-    for (input, command) in [(b"echo L\r".as_slice(), "echo L"), (b"echo M".as_slice(), "echo M")] {
+    for (input, command) in [(b"echo L\r".as_slice(), "echo L"), (b"echo M\n".as_slice(), "echo M")] {
         let what = format!("D14 {command:?}");
         let (mut h, epoch, fsm_gen) = probe_rig(SHELL_PROFILE, &["line"]);
         let fx = h.input("line", input);
@@ -1120,14 +1121,14 @@ fn i355_no_orphan_no_timer() {
 // 審查補測（F1～F5）
 // ---------------------------------------------------------------------------
 
-/// D08 的配置（lane 有 backlog、console 紀錄延後移除），deferred 為 `echo H\recho HA`，回傳 A。
-fn backlog_rig(deferred: &[u8]) -> (CoreHarness, StartedCmd) {
+/// D08 的配置（lane 有 backlog、console 紀錄延後移除）：`deferred` 比 `backlog` 早打，回傳 A。
+fn backlog_rig(deferred: &[u8], backlog: &[u8]) -> (CoreHarness, StartedCmd) {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.to_ready();
     h.attach_pty_console("c1", true);
     h.set_auto_complete_human_tx(false);
     h.input("c1", b"echo F\r"); // 在途、不結算
-    h.input("c1", b"echo B\r"); // backlog
+    h.input("c1", backlog);
     let a = h.start_foreground_command("sleep 1");
     h.seed_deferred("c1", deferred);
     (h, a)
@@ -1143,50 +1144,47 @@ fn settle_all(h: &mut CoreHarness) {
     }
 }
 
-/// F1：lane 有 backlog 而延後移除 console 紀錄時，仍在實際離線當下切割：殘片立即丟棄並記錄，完整行在 backlog
-/// 之後恰好送出一次。
+/// F1：lane 有 backlog 而延後移除 console 紀錄時，deferred 與 backlog 合起來才是使用者打的字：結算完才切割一次。先切會把前半行
+/// 當殘片丟掉、後半行照樣執行（issue 485 的獨立審查）。
 #[test]
 fn i355_lane_backlog_fragment_dropped_at_disconnect() {
-    let (mut h, a) = backlog_rig(b"echo H\recho HA");
+    // backlog 有 Enter：兩段接成整行，全部送出、沒有殘片。
+    let (mut h, a) = backlog_rig(b"echo H\recho HA", b"echo B\r");
     h.disconnect("c1");
-    let warns = warns_for(&h.warns(), "c1");
-    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "client_gone_fragment", 7, b"echo HA", "F1：離線當下");
+    assert_harness_no_record(&h, "c1", "F1：離線當下還不能判定殘片");
     finish_op(&mut h, a.op_id);
     settle_all(&mut h);
-    let order = h.tx_order();
-    for payload in [b"echo F\r".as_slice(), b"echo B\r", H_LINE] {
-        assert_eq!(count_tx(&order, payload), 1, "F1：{:?} 恰好送出一次：{order:?}", String::from_utf8_lossy(payload));
-    }
-    assert!(
-        !order.iter().any(|(_, p)| p.windows(7).any(|w| w == b"echo HA")),
-        "F1：殘片不得送出：{order:?}"
-    );
-    let pos = |p: &[u8]| order.iter().position(|(_, x)| x.as_slice() == p).unwrap();
-    assert!(pos(b"echo B\r") < pos(H_LINE), "F1：backlog 在前：{order:?}");
+    let sent: Vec<u8> = h.human_tx().into_iter().flat_map(|(_, _, payload)| payload).collect();
+    assert_eq!(String::from_utf8_lossy(&sent), "echo F\recho H\recho HAecho B\r", "F1：照打字順序恰好一次");
     assert!(!h.core.human_console().consoles.contains_key("c1"), "F1：lane 清空後完成移除");
+    assert_harness_no_record(&h, "c1", "F1：沒有殘片");
+
+    // backlog 也沒有 Enter：最後一個 Enter 之後的全部算一筆殘片。
+    let (mut h, a) = backlog_rig(b"echo H\recho HA", b"echo B");
+    h.disconnect("c1");
+    assert_harness_no_record(&h, "c1", "F1：離線當下");
+    finish_op(&mut h, a.op_id);
+    settle_all(&mut h);
+    let sent: Vec<u8> = h.human_tx().into_iter().flat_map(|(_, _, payload)| payload).collect();
+    assert_eq!(String::from_utf8_lossy(&sent), "echo F\recho H\r", "F1：殘片不得送出");
     let warns = warns_for(&h.warns(), "c1");
-    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "client_gone_fragment", 7, b"echo HA", "F1：結束時");
+    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "client_gone_fragment", 13, b"echo HA", "F1：結束時");
 }
 
-/// F1：延後移除期間的孤兒完整行同樣自實際離線時刻起算 30 秒：td+30 s−1 ns 仍保留，td+30 s 丟棄並記錄
-/// `client_gone_expired`，之後不送出。
+/// F1：延後移除期間離線滿 30 秒才結算完：保留的字自實際離線時刻起算已逾時，丟棄並記錄 `client_gone_expired`，不送出。
 #[test]
 fn i355_lane_backlog_orphan_expires() {
-    let (mut h, a) = backlog_rig(H_LINE);
+    let (mut h, a) = backlog_rig(H_LINE, b"echo B\r");
     h.disconnect("c1");
-    assert_harness_no_record(&h, "c1", "F1：離線之後");
-    h.advance(Duration::from_nanos(ORPHAN_AGE - 1));
-    assert_harness_no_record(&h, "c1", "F1：td+30 s−1 ns");
-    h.advance(Duration::from_nanos(1));
-    let warns = warns_for(&h.warns(), "c1");
-    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "client_gone_expired", H_LINE.len(), H_LINE, "F1：td+30 s");
+    h.advance(Duration::from_nanos(ORPHAN_AGE));
+    assert_harness_no_record(&h, "c1", "F1：還在結算");
     finish_op(&mut h, a.op_id);
     settle_all(&mut h);
     let order = h.tx_order();
     assert_eq!(count_tx(&order, H_LINE), 0, "F1：逾時後不得送出：{order:?}");
-    assert_eq!(count_tx(&order, b"echo B\r"), 1, "F1：backlog 照送：{order:?}");
+    assert_eq!(count_tx(&order, b"echo B\r"), 0, "F1：排在它後面的字也不得送出：{order:?}");
     let warns = warns_for(&h.warns(), "c1");
-    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "client_gone_expired", H_LINE.len(), H_LINE, "F1：結束時");
+    assert_one_drop(&harness_rejections(&h, "c1"), &warns, "c1", "client_gone_expired", H_LINE.len() + 7, H_LINE, "F1：結束時");
 }
 
 /// login probe 窗口：primary（raw owner）＋兩個 line-buffer console，回傳 (harness, epoch, fsm_gen)。
@@ -1799,39 +1797,51 @@ fn i355_online_queued_line_unaffected() {
     }
 }
 
-/// O10：READY 再確認 probe 期間，agent lease 在命令出列時才惰性結束而走到回放點：line-buffer 孤兒整行在出列途中交給
-/// 命令佇列。命令啟動鎖不可重入，actor 不得卡死；整行留在佇列由同一輪出列處理，恰好一個結果，之後照常可執行命令。
+/// O10：READY 再確認 probe 期間，agent lease 在命令出列時才惰性結束而走到回放點。命令啟動鎖不可重入，actor 不得卡死；line-buffer
+/// 孤兒整行等 probe 結束才取出（issue 485），恰好一個結果，之後照常可執行命令。
 /// 測試台在另一個執行緒建立並逾時判定，回歸時是失敗而不是整套卡住。
+/// probe 期間不能開 lease（issue 485），所以在 probe 開始前就開好：先量出 probe 何時開始，讓 lease 在其後 1 秒到期。
 #[test]
 fn i355_orphan_line_replayed_during_dequeue_no_deadlock() {
     let (done, finished) = crossbeam_channel::bounded(1);
     let worker = std::thread::spawn(move || {
-        let mut h = CoreHarness::new(SHELL_PROFILE);
-        h.to_ready();
-        h.attach_pty_console("c1", true);
-        h.attach_pty_console("line", true);
-        h.rx(BANNER);
-        let (epoch, fsm_gen) = (0..400)
-            .find_map(|_| start_login(&h.advance(Duration::from_millis(500))))
-            .expect("quiet 結束後應開始 READY 再確認 probe");
-        assert_eq!(h.core.state(), SessionState::Ready);
-        let lease = h.rpc(open_req("agent:a", 1.0, "", false)).unwrap();
+        let rebooted = || {
+            let mut h = CoreHarness::new(SHELL_PROFILE);
+            h.to_ready();
+            h.attach_pty_console("c1", true);
+            h.attach_pty_console("line", true);
+            h.rx(BANNER);
+            h
+        };
+        let probe_start = |h: &mut CoreHarness| {
+            (1..=400)
+                .find_map(|step| start_login(&h.advance(Duration::from_millis(500))).map(|run| (step, run)))
+                .expect("quiet 結束後應開始 READY 再確認 probe")
+        };
+        let (steps, _) = probe_start(&mut rebooted());
+        let mut h = rebooted();
+        let lease = h.rpc(open_req("agent:a", f64::from(steps) * 0.5 + 1.0, "", false)).unwrap();
         assert_eq!(lease.get("soft_preempted"), Some(&PyValue::Bool(true)), "{lease:?}");
+        let (started_at, (epoch, fsm_gen)) = probe_start(&mut h);
+        assert_eq!(started_at, steps, "lease 不影響 probe 的開始時刻");
+        assert_eq!(h.core.state(), SessionState::Ready);
         h.input("line", QUEUED_LINE);
         assert_eq!(h.deferred_len("line"), QUEUED_LINE.len(), "probe 期間進 deferred");
         h.disconnect("line");
+        assert_eq!(h.core.active_lease().map(|lease| lease.owner.as_str()), Some("agent:a"), "lease 還沒到期");
         h.clock.advance(Duration::from_millis(1500)); // lease 過期，尚未投遞 Tick
         let mut req = agent_submit("echo T");
         req.trusted_human = true;
         req.source = "human:cli".into();
         let resp = h.rpc(SessionRequest::Submit(req)).unwrap();
         assert_eq!(resp.get("ok"), Some(&PyValue::Bool(true)), "{resp:?}");
+        assert_harness_no_record(&h, "line", "O10：probe 在途不取出");
+        login_ready(&mut h, epoch, fsm_gen);
         // 還原後的 human lease（c1）仍在，line console 的整行照既有規則被拒。
         let record = line_record(&h, "line", "echo B");
         assert_eq!(record.get("error_code"), Some(&PyValue::from("SESSION_INTERACTIVE_BUSY")), "{record:?}");
         let warns = warns_for(&h.warns(), "line");
         assert_one_drop(&harness_rejections(&h, "line"), &warns, "line", "line_rejected", QUEUED_LINE.len(), QUEUED_LINE, "O10 重入");
-        login_ready(&mut h, epoch, fsm_gen);
         h.start_foreground_command("echo C");
         let _ = done.send(());
     });

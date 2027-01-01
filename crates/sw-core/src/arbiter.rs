@@ -17,6 +17,9 @@ use crate::tx_writer::SecretTx;
 /// issue 364（BC-27）S2：human 行卡住時提交之命令的終態（Rust 0.5.2 起；不執行、不排隊、零 TX）。
 pub const PENDING_HUMAN_STATUS: &str = "pending_human";
 
+/// 密碼提示期間打的一行，在命令紀錄 `command` 欄的顯示內容。
+pub const SECRET_COMMAND: &str = "<redacted>";
+
 /// 命令提交請求（對應 Python `CommandArbiter.submit` 的參數）。
 #[derive(Clone, Debug)]
 pub struct SubmitReq {
@@ -50,13 +53,16 @@ impl SubmitReq {
         self.trusted_human || matches!(&self.origin, SubmitOrigin::HumanConsole { .. })
     }
 
-    pub fn execution_mode(&self) -> &str {
-        let secret_at_execution = self
-            .secret_tx
+    /// 這一行是在密碼提示期間打的。
+    fn is_secret(&self) -> bool {
+        self.secret_tx
             .as_ref()
             .and_then(|secret| secret.window_snapshot)
-            .is_some_and(|snapshot| snapshot.generation().is_some());
-        if secret_at_execution {
+            .is_some_and(|snapshot| snapshot.generation().is_some())
+    }
+
+    pub fn execution_mode(&self) -> &str {
+        if self.is_secret() {
             return "line";
         }
         match self.mode.as_str() {
@@ -188,6 +194,8 @@ impl Val {
 struct CommandRecord {
     session_id: Box<str>,
     command: Box<str>,
+    /// 受理的命令長度：`command` 可能已遮蔽，不能拿來算送出的 bytes。
+    command_len: usize,
     source: Box<str>,
     mode: Box<str>,
     execution_mode: Val,
@@ -285,6 +293,9 @@ pub struct CommandRegistry {
     /// 測試替身：`complete` 寫入結果並放鎖之後（呼叫端已查得到終態）呼叫，用來在這一刻注入 RX。
     #[cfg(feature = "test-fakes")]
     completed_hook: OnceLock<Box<dyn Fn(&str) + Send + Sync>>,
+    /// 測試替身：受理命令的原文（cmd_id → 命令）。命令紀錄會遮蔽密碼（issue 497），測試由此核對實際內容。
+    #[cfg(feature = "test-fakes")]
+    submitted: Mutex<HashMap<String, String>>,
 }
 
 /// 驗證原始 `expect_reboot` RPC 值，並拒絕 interactive lease 模式。
@@ -324,6 +335,8 @@ impl CommandRegistry {
             spool: OnceLock::new(),
             #[cfg(feature = "test-fakes")]
             completed_hook: OnceLock::new(),
+            #[cfg(feature = "test-fakes")]
+            submitted: Mutex::default(),
         })
     }
 
@@ -519,7 +532,9 @@ impl CommandRegistry {
 
         let record = CommandRecord {
             session_id: req.session_id.as_str().into(),
-            command: req.command.as_str().into(),
+            // issue 497：命令紀錄查得到，不留密碼原文；送到板子的內容在 `QueuedCommand.req`，不受影響。
+            command: if req.is_secret() { SECRET_COMMAND } else { req.command.as_str() }.into(),
+            command_len: req.command.len(),
             source: req.source.as_str().into(),
             mode: req.mode.as_str().into(),
             execution_mode,
@@ -543,6 +558,8 @@ impl CommandRegistry {
             recovery_action: Val::Null,
             detail: None,
         };
+        #[cfg(feature = "test-fakes")]
+        self.submitted.lock().expect("受理命令鎖 poisoned").insert(cmd_id.clone(), req.command.clone());
         inner.records.insert(cmd_id.clone(), Box::new(record));
         if let Some(ticket) = ticket {
             if let Some(old) = inner.admission_tickets.insert(cmd_id.clone(), ticket) {
@@ -870,6 +887,11 @@ impl CommandRegistry {
         self.get_parts(cmd_id).map(|(dict, _)| dict)
     }
 
+    /// 受理的命令長度（不含換行）。
+    pub(crate) fn command_len(&self, cmd_id: &str) -> Option<usize> {
+        self.inner.lock().expect("命令登錄表鎖 poisoned").records.get(cmd_id).map(|record| record.command_len)
+    }
+
     /// 鎖內只組字典並複製落地 stdout 的參考（鎖內不做 I/O）。
     fn get_parts(&self, cmd_id: &str) -> Option<(PyDict, Option<Arc<OutputBlob>>)> {
         let inner = self.inner.lock().expect("命令登錄表鎖 poisoned");
@@ -899,6 +921,12 @@ impl CommandRegistry {
             .records
             .get(cmd_id)
             .is_some_and(|record| record.status == Status::Accepted)
+    }
+
+    /// 測試用：受理時的命令原文。
+    #[cfg(feature = "test-fakes")]
+    pub fn submitted_command_for_test(&self, cmd_id: &str) -> Option<String> {
+        self.submitted.lock().expect("受理命令鎖 poisoned").get(cmd_id).cloned()
     }
 
     /// 測試用：依建立順序的全部命令紀錄（P6 harness 查 human console 命令）。

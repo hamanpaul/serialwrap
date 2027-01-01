@@ -28,17 +28,21 @@ pub enum InputRoute {
 impl OwnershipState {
     /// `uart_io.py` `set_interactive_owner`；回 true＝`interactive_owner` 實際改變（pending 變更不算）。
     ///
-    /// admission 只攔 human raw grant（改記 pending）；agent owner 照常生效。
+    /// admission 只攔 human raw grant（改記 pending）；agent owner 照常生效。已經有輸入權、或命令結束後會還給他的人不算在等
+    /// （issue 499）：留下等候紀錄的話，他之後打的整行會被當成排隊中的那幾行，送進執行中的互動程式。
     pub fn set_interactive_owner(&mut self, owner: Option<&str>) -> bool {
         if let Some(o) = owner {
             if o.starts_with("human:") && self.admission_blocked {
+                if self.interactive_owner.as_deref() == owner || self.suspended_owner.as_deref() == owner {
+                    return false;
+                }
                 self.pending_owner = Some(o.to_string());
                 return false;
             }
         }
         let changed = self.interactive_owner.as_deref() != owner;
         self.interactive_owner = owner.map(str::to_string);
-        if owner.is_none() {
+        if owner.is_none() || self.pending_owner.as_deref() == owner {
             self.pending_owner = None;
         }
         changed
@@ -115,14 +119,15 @@ impl OwnershipState {
         }
     }
 
-    /// TCP／com0com accept（`_accept_console_conn`，#134）。
+    /// TCP／com0com accept（`_accept_console_conn`，#134）。已有人在等輸入權時不搶。
     pub fn on_stream_accept(&mut self, client_id: &str) {
+        if self.pending_owner.is_some() {
+            return;
+        }
         let owner = format!("human:{client_id}");
         if self.interactive_owner.is_none() && self.suspend_depth == 0 {
             if self.admission_blocked {
-                if self.pending_owner.is_none() {
-                    self.pending_owner = Some(owner);
-                }
+                self.pending_owner = Some(owner);
             } else {
                 self.interactive_owner = Some(owner);
             }

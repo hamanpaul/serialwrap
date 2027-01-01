@@ -509,6 +509,130 @@ fn j24_human_suppression_before_one_ns_and_at_deadline() {
 }
 
 
+/// issue 483：未結束的行（沒有 lease）在最後一次送出＋60 秒（含端點）後 1 ns 由 actor 自己喚醒。
+#[test]
+fn j483_unfinished_line_before_one_ns_and_at_deadline() {
+    let h = DeadlineRig::new(|c, now| {
+        c.deps.rx.note_line_tx(1, b"rm x", 4, false, true, now);
+    });
+    h.boundary(h.clock.mono_ns() + 60_000_000_001, "login");
+}
+
+/// issue 483：RECOVERING 時同樣由 actor 自己喚醒；恢復期限（15 秒）隨延後順延，不得先判逾時。
+#[test]
+fn j483_recovering_unfinished_line_at_deadline() {
+    let h = DeadlineRig::new(|c, now| {
+        c.state = SessionState::Recovering;
+        c.recovering = true;
+        c.last_error = None;
+        c.reboot_recovery = Some(RebootRecovery { deadline: now + 15_000_000_000, cap: now + 135_000_000_000, timeout_ns: 15_000_000_000, next_attempt: now });
+        c.deps.rx.note_line_tx(1, b"rm x", 4, false, true, now);
+    });
+    h.boundary(h.clock.mono_ns() + 60_000_000_001, "login");
+}
+
+/// issue 483：RECOVERING 為未結束的行延後時，保底檢查不得當成漏掉的工作；期限到了還沒做才算。
+#[test]
+fn j483_recovering_hold_is_not_reported_as_overdue() {
+    let mut h = support::CoreHarness::new(support::SHELL_PROFILE);
+    let now = h.clock.mono_ns();
+    h.core.generations.conn_epoch = Some(1);
+    h.core.state = SessionState::Recovering;
+    h.core.recovering = true;
+    h.core.reboot_recovery = Some(RebootRecovery { deadline: now + 75_000_000_001, cap: now + 135_000_000_000, timeout_ns: 15_000_000_000, next_attempt: now });
+    assert!(h.core.idle_work_overdue(now), "對照：沒有未結束的行");
+    h.core.deps.rx.note_line_tx(1, b"rm x", 4, false, true, now);
+    let due = now + 60_000_000_001;
+    assert!(!h.core.idle_work_overdue(due - 1));
+    assert!(h.core.idle_work_overdue(due));
+}
+
+/// issue 483：行在途中以 Ctrl-U 結束後，不再等 60 秒（期限回到一般重探）。
+#[test]
+fn j483_finished_line_is_not_held() {
+    let h = DeadlineRig::new(|c, now| {
+        c.deps.rx.note_line_tx(1, b"rm x", 4, false, true, now);
+        c.deps.rx.note_line_tx(1, b"\x15", 1, false, true, now);
+        assert_eq!(c.reprobe_hold_until(), None);
+    });
+    let now = h.clock.mono_ns();
+    h.at(now + 5_000_000_000);
+}
+
+/// issue 483：UART 上有一行沒結束的 session，經過 `op` 之後不再帶著它。
+fn j483_cleared_by(what: &str, mut h: support::CoreHarness, op: impl FnOnce(&mut support::CoreHarness)) {
+    let (epoch, now) = (h.epoch(), h.clock.mono_ns());
+    h.core.deps.rx.note_line_tx(epoch, b"rm x", 4, false, true, now);
+    assert_eq!(h.core.deps.rx.unfinished_line_at(), Some(now), "{what}：對照");
+    op(&mut h);
+    assert_eq!(h.core.deps.rx.unfinished_line_at(), None, "{what}");
+}
+
+fn j483_request(h: &mut support::CoreHarness, req: SessionRequest) {
+    let _pending = h.rpc_deferred(req);
+}
+
+/// issue 483：UART 換手、停止與確認成功都會歸零，不留給下一次確認。
+#[test]
+fn j483_unfinished_line_is_cleared_when_the_connection_ends() {
+    use support::flash_core::kit;
+    j483_cleared_by("session detach", kit::ready_shell(), |h| j483_request(h, SessionRequest::Clear));
+    j483_cleared_by("release", kit::ready_shell(), |h| {
+        j483_request(h, SessionRequest::Release { source: "human:cli".into(), reason: PyValue::Null });
+    });
+    j483_cleared_by("flash", kit::attached_passthrough(), |h| {
+        kit::probe_start(h, 1).unwrap();
+        kit::matched(h, 1).unwrap();
+        assert_eq!(h.core.state(), SessionState::Flashing);
+    });
+    j483_cleared_by("停止", kit::ready_shell(), |h| { let _ = h.begin_stop(StopKind::Shutdown); });
+    j483_cleared_by("裝置拔除", kit::ready_shell(), |h| { let _ = h.begin_stop(StopKind::Removed); });
+    j483_cleared_by("READY 確認成功", kit::ready_shell(), |h| h.core.confirm_ready());
+    j483_cleared_by("recover", kit::ready_shell(), |h| {
+        j483_request(h, SessionRequest::Recover { force: false, timeout_s: 1.0 });
+    });
+}
+
+/// issue 483：換連線時歸零；舊連線晚到的寫入回報不影響新連線，也不會結束新連線的行。
+#[test]
+fn j483_unfinished_line_belongs_to_one_connection() {
+    let h = support::flash_core::kit::ready_shell();
+    let (rx, old, now) = (h.core.deps.rx.clone(), h.epoch(), h.clock.mono_ns());
+    rx.note_line_tx(old, b"rm x", 4, false, true, now);
+    rx.activate_epoch(old + 1);
+    assert_eq!(rx.unfinished_line_at(), None, "換連線");
+    rx.note_line_tx(old, b"rm x", 4, false, true, now + 1);
+    assert_eq!(rx.unfinished_line_at(), None, "舊連線的半行");
+    rx.note_line_tx(old + 1, b"ls", 2, false, true, now + 2);
+    rx.note_line_tx(old, b"\r", 1, false, true, now + 3);
+    assert_eq!(rx.unfinished_line_at(), Some(now + 2), "舊連線的 Enter");
+}
+
+/// issue 483：只認實際寫出的位元組；寫出多少不明時當成未結束；daemon 自己的探測只會結束一行，不會開出一行。
+#[test]
+fn j483_unfinished_line_follows_what_was_written() {
+    let h = support::flash_core::kit::ready_shell();
+    let (rx, epoch) = (h.core.deps.rx.clone(), h.epoch());
+    for (what, payload, confirmed, unknown, opens, expected) in [
+        ("一個位元組都沒寫出", &b"rm x"[..], 0, false, true, None),
+        ("換行沒寫出", b"rm x\r", 4, false, true, Some(7)),
+        ("換行已寫出", b"rm x\r", 5, false, true, None),
+        ("寫出多少不明", b"rm x\r", 0, true, true, Some(7)),
+        ("換行之後還有字", b"ls\rrm", 5, false, true, Some(7)),
+        ("daemon 的整行", b"echo x\n", 7, false, false, None),
+        ("daemon 沒有換行的位元組", b"y", 1, false, false, None),
+    ] {
+        rx.note_line_tx(epoch, b"\x15", 1, false, true, 1);
+        rx.note_line_tx(epoch, payload, confirmed, unknown, opens, 7);
+        assert_eq!(rx.unfinished_line_at(), expected, "{what}");
+    }
+    rx.note_line_tx(epoch, b"rm", 2, false, true, 8);
+    rx.note_line_tx(epoch, b"y", 1, false, false, 9);
+    assert_eq!(rx.unfinished_line_at(), Some(8), "daemon 的位元組不改變計時");
+    rx.note_line_tx(epoch, b"\n", 1, false, false, 10);
+    assert_eq!(rx.unfinished_line_at(), None, "daemon 的 Enter 結束這一行");
+}
+
 #[test]
 fn j27_state_query_does_not_wait_for_unrelated_tx_fence() {
     let mut fence = None;

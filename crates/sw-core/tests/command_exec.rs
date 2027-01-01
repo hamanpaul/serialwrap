@@ -18752,15 +18752,17 @@ fn i294_r20_non_ctrl_c_first_key_releases_timeout_rescue_guard_at_enqueue() {
     let tx_start = h.dev.tx_len();
     let evidence_before = h.rx.prompt_evidence_literal_for_test();
     let tx_count = h.wal_tx_payloads().len();
-    let id = h.submit_with("cat", |request| request.timeout_s = 1.0);
-    wait_tx(&h, b"cat\n");
-
-    h.dev.script_write(vec![FakeWriteStep::BlockForever]);
-    let _release_on_drop = I294R15ReleaseWriterOnDrop(h.dev.clone());
+    // 入列通知在命令已交給 writer 之後才送出，所以鉤子要先裝好並等到 cat 的那一筆，否則負載高時會被當成救援鍵。
     let (enqueue_tx, enqueue_rx) = crossbeam_channel::unbounded();
     h.tx_handle().set_enqueue_hook_for_test(Some(Arc::new(move |class, op_id| {
         enqueue_tx.send((class, op_id)).expect("記錄 rescue 與 human enqueue 次序");
     })));
+    let id = h.submit_with("cat", |request| request.timeout_s = 1.0);
+    wait_tx(&h, b"cat\n");
+    assert_eq!(enqueue_rx.recv_timeout(RIG_WAIT).expect("cat 入列").0, sw_core::tx_writer::TxClass::Command);
+
+    h.dev.script_write(vec![FakeWriteStep::BlockForever]);
+    let _release_on_drop = I294R15ReleaseWriterOnDrop(h.dev.clone());
     let evaluated = wait_for_snapshot_accepted(&h.rx, |snapshot| snapshot.text.is_empty());
     assert!(evaluated.is_empty(), "cat command 的空 timeout snapshot: {evaluated:?}");
     i294_r10_advance_clock(&h, Duration::from_secs(2));

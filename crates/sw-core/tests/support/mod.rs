@@ -1297,6 +1297,9 @@ struct RigExec {
     prepared_human_guards: VecDeque<sw_core::uart_bridge::HumanInFlightGuard>,
     /// h4t：`ActorRig` 收尾時設定；`Effect::Schedule` 的輪詢 thread 看到後結束（FakeClock 不再推進時不會永遠輪詢）。
     closed: Arc<AtomicBool>,
+    /// 每次開埠附帶 internal primary console（`ActorRig::with_internal_primary`）；`None` 為沒有 hub。
+    primary_fake: Option<sw_pal::fakes::console::FakeConsoleFactory>,
+    internal_primary: Arc<AtomicBool>,
 }
 
 struct DrainPauseState {
@@ -1335,6 +1338,22 @@ impl RigExec {
     /// P6 Task 9：reader 的 hub tap（未接 hub 時 `None`）。
     fn hub_tap(&self) -> Option<sw_core::human_console::hub::HubTap> {
         self.hub.as_ref().map(|h| h.tap())
+    }
+
+    /// 正式 daemon 開埠時預建的 internal primary console（見 `ActorRig::with_internal_primary`）。
+    fn internal_primary_pty(&self, epoch: u64) -> Option<sw_core::session_core::PtyInfo> {
+        if !self.internal_primary.load(Ordering::SeqCst) {
+            return None;
+        }
+        let client_id = format!("internal-primary-{epoch}");
+        let io = sw_pal::fakes::console::FakeIo::unbounded();
+        io.reference().set_client_id(&client_id);
+        let pair = self.primary_fake.as_ref().expect("internal primary 需要 hub").pty_pair_from(io);
+        // 與 `attach_pty_console` 的遞增 token 分開，不會相撞。
+        let token = (1 << 32) + epoch;
+        let slave_path = pair.slave_path.clone();
+        self.pending_pty.lock().unwrap().insert(token, pair);
+        Some(sw_core::session_core::PtyInfo { token, slave_path, client_id })
     }
 }
 
@@ -1406,7 +1425,7 @@ impl EffectExecutor for RigExec {
                             epoch,
                             worker,
                             real_path: dev.0.clone(),
-                            sentinel: None,
+                            sentinel: self.internal_primary_pty(epoch),
                             console_endpoint: None,
                             rx: self.rx.clone(),
                         })
@@ -1618,6 +1637,12 @@ impl EffectExecutor for RigExec {
                     hub.out(client_id, item);
                 }
             }
+            // issue 484：世代已發布，喚醒 hub 重取快照（未接 hub 時忽略）。
+            Effect::WakeConsoleHub => {
+                if let Some(hub) = self.hub.as_ref() {
+                    hub.waker.wake();
+                }
+            }
             Effect::ConsoleClose { client_id } => {
                 if let Some(hub) = self.hub.as_ref() {
                     hub.close(&client_id);
@@ -1758,6 +1783,9 @@ pub struct ActorRig {
     closed: Arc<AtomicBool>,
     /// h4t：ConsoleHub 控制代碼（與 executor 共用）；hub thread 只有 `shutdown()` 會結束，drop 不會。
     hub: Option<Arc<sw_core::human_console::hub::HubHandle>>,
+    /// `with_internal_primary`：開關（與 executor 共用）與目前有人開著的 PTY 路徑。
+    internal_primary: Arc<AtomicBool>,
+    held_ptys: Mutex<std::collections::HashSet<String>>,
 }
 
 /// h4t 測試台收尾的等待上限（安全網，不是判定依據）：對單一 actor 送出 `Shutdown` 的上限。
@@ -2001,6 +2029,14 @@ impl ActorRig {
         )
     }
 
+    /// 與正式 daemon 相同的 console 組成：每次開埠附一個沒有人開著的 internal primary console，持有者掃描只看得到
+    /// `attach_pty_console` 掛上的 PTY。須在 attach 之前呼叫（`ActorRig::new_with_hub*`）。
+    pub fn with_internal_primary(self) -> ActorRig {
+        self.internal_primary.store(true, Ordering::SeqCst);
+        self.hub_fake.as_ref().expect("ActorRig::new_with_hub 才有 hub").set_held(Some(Default::default()));
+        self
+    }
+
     /// P6 Task 9：以 `SessionRequest::ConsoleAttach` 掛上 PTY 替身 console（executor 經 `ConsoleAdopt` 交給 hub）。
     pub fn attach_pty_console(&self, cid: &str) -> sw_pal::fakes::console::FakeConsoleRef {
         let fake = self
@@ -2012,6 +2048,11 @@ impl ActorRig {
         r.set_client_id(cid);
         let pair = fake.pty_pair_from(io);
         let slave_path = pair.slave_path.clone();
+        if self.internal_primary.load(Ordering::SeqCst) {
+            let mut held = self.held_ptys.lock().unwrap();
+            held.insert(slave_path.clone());
+            fake.set_held(Some(held.clone()));
+        }
         let token = self.next_token.fetch_add(1, Ordering::SeqCst) + 1;
         self.pending_pty.lock().unwrap().insert(token, pair);
         let resp = self.request(SessionRequest::ConsoleAttach {
@@ -2200,6 +2241,7 @@ impl ActorRig {
             (None, None)
         };
         let rig_hub = hub.clone();
+        let internal_primary = Arc::new(AtomicBool::new(false));
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let state_store = FakeStateStore::new();
         let drain_pause = Arc::new(Mutex::new(None));
@@ -2228,6 +2270,8 @@ impl ActorRig {
             drain_pause: drain_pause.clone(),
             prepared_human_guards: VecDeque::new(),
             closed: closed.clone(),
+            primary_fake: hub_fake.clone(),
+            internal_primary: internal_primary.clone(),
         };
         let actor = spawn_actor(core, mailbox, Box::new(exec), clock.clone());
         ActorRig {
@@ -2252,6 +2296,8 @@ impl ActorRig {
             own_requests: std::sync::atomic::AtomicU64::new(0),
             closed,
             hub: rig_hub,
+            internal_primary,
+            held_ptys: Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -2443,6 +2489,16 @@ impl ActorRig {
             .expect("ActorRig::new_with_hub 才有 hub")
             .status
             .clone()
+    }
+
+    /// issue 484：戳醒 hub 並等它重新停放。hub 的喚醒 fd 可能殘留先前事件留下的一次喚醒（已被同一輪處理掉的事件再喚醒一次），
+    /// 測試在要觀察「世代改變之後沒有任何喚醒」之前先用它排空，避免殘留喚醒在世代改變之後才被消化、替 hub 重取快照。
+    pub fn flush_hub_wakes(&self) {
+        let hub = self.hub.as_ref().expect("ActorRig::new_with_hub 才有 hub");
+        for _ in 0..3 {
+            hub.waker.wake();
+            self.settle("hub 喚醒已排空");
+        }
     }
 
     /// Task 12b：actor data lane 的送出端（滿載測試直接注入 RX chunk）。
@@ -4293,6 +4349,7 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::Warn(_) => "Warn",
         Effect::SettleTx { .. } => "SettleTx",
         Effect::ConsoleOut { .. } => "ConsoleOut",
+        Effect::WakeConsoleHub => "WakeConsoleHub",
         Effect::ConsoleClose { .. } => "ConsoleClose",
         Effect::ConsoleCloseAll => "ConsoleCloseAll",
         Effect::ConsoleStopSerial => "ConsoleStopSerial",
@@ -4634,6 +4691,12 @@ impl CoreHarness {
     pub fn human_suspend_end(&mut self, suspended: bool) -> Vec<Effect> {
         let mut fx = Effects(Vec::new());
         self.core.human_suspend_end(suspended, &mut fx);
+        self.handle_direct(fx.0)
+    }
+    /// 確認探測結束：取出期間暫存的輸入（不跑登入流程，`login_probe_guard` 由測試自行清除）。
+    pub fn login_probe_ended(&mut self) -> Vec<Effect> {
+        let now = self.clock.mono_ns();
+        let fx = self.core.route_login_probe_deferred_for_test(now);
         self.handle_direct(fx.0)
     }
     /// `SessionCore::invalidate_human_input`。

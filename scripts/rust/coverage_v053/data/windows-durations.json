@@ -730,6 +730,41 @@
       "source": "issue 480 新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
+    "sw-core::test::i483_enter_hold": {
+      "seconds": 10.0,
+      "source": "issue 483 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-core::test::i484_stale_input": {
+      "seconds": 1.0,
+      "source": "issue 484 新增，Linux 實測估計（單檔約 0.3 秒），尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-core::test::i485_console_walk": {
+      "seconds": 20.0,
+      "source": "issue 485 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-core::test::i485_input_exits": {
+      "seconds": 10.0,
+      "source": "issue 485 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-core::test::i485_probe_input": {
+      "seconds": 10.0,
+      "source": "issue 485 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-core::test::i492_line_leftover": {
+      "seconds": 10.0,
+      "source": "issue 492 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-core::test::i498_partial_line": {
+      "seconds": 10.0,
+      "source": "issue 498 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::io_worker": {
       "seconds": 5.0,
       "source": "linux/run.tsv",

@@ -45,6 +45,8 @@ pub(crate) struct OrphanSplit {
     pub kept: usize,
     /// 立即丟棄的殘片位元組數。
     pub fragment: usize,
+    /// 同一次連線已有保留中的整行、再加上這一批會超過上限：這一批的整行也丟棄（位元組數）。
+    pub overflow: usize,
 }
 
 /// issue 355：被丟棄的一筆孤兒輸入（不含內容）。
@@ -54,6 +56,11 @@ pub(crate) struct OrphanDrop {
     pub client_lifetime: u64,
     pub input_epoch: u64,
     pub bytes: usize,
+}
+
+/// 到最後一個行終止符（含）為止的長度；沒有終止符為 0。
+fn complete_lines_len(bytes: &[u8]) -> usize {
+    bytes.iter().rposition(|byte| matches!(byte, b'\r' | b'\n')).map_or(0, |last| last + 1)
 }
 
 fn orphan_key(client_id: &str, client_lifetime: u64) -> String {
@@ -70,6 +77,21 @@ fn truncate_entry(e: &mut DeferredEntry, kept: usize) {
         span.len = span.len.min(kept - span.start);
         true
     });
+}
+
+/// 把 `tail` 接在 `e` 後面；每一段的 secret 判定不變。
+fn append_entry(e: &mut DeferredEntry, tail: DeferredEntry) {
+    let offset = e.bytes.len();
+    for span in tail.spans {
+        if let Some(last) =
+            e.spans.last_mut().filter(|current| classified_spans_can_merge(&current.secret_tx, &span.secret_tx))
+        {
+            last.len = last.len.saturating_add(span.len);
+        } else {
+            e.spans.push(DeferredSpan { start: offset + span.start, ..span });
+        }
+    }
+    e.bytes.extend_from_slice(&tail.bytes);
 }
 
 fn new_entry(client_id: &str, client_lifetime: u64, input_epoch: u64) -> DeferredEntry {
@@ -286,29 +308,38 @@ impl DeferredBuffer {
     }
 
     /// issue 355：console 離線。該 client 的 entry 在最後一個行終止符（CR 或 LF）處切開：完整行留在原位成為孤兒輸入，
-    /// 終止符之後的殘片丟棄；`mark.line_console` 為真時整筆都是完整行。切點落在分段中間時，保留段沿用該分段的 secret
-    /// 判定。沒有 entry 時回 `None`；完整行為 0 時整筆丟棄（`kept == 0`）。
+    /// 終止符之後的殘片丟棄；直接輸入與行模式的 console 相同（issue 493：行模式進暫存的也是逐鍵輸入，不一定是整行）。切點落在
+    /// 分段中間時，保留段沿用該分段的 secret 判定。沒有 entry 時回 `None`；完整行為 0 時整筆丟棄（`kept == 0`）。
+    /// 同一次連線可以有第二批（lease 失效時還連著，之後又打字才離線）：接在前一批後面，離線時刻取較早者。
     pub(crate) fn orphan_client(&mut self, client_id: &str, mark: OrphanMark) -> Option<OrphanSplit> {
         let (index, _, mut e) = self.entries.shift_remove_full(client_id)?;
         let total = e.bytes.len();
-        let kept = if mark.line_console {
-            total
-        } else {
-            e.bytes
-                .iter()
-                .rposition(|byte| matches!(byte, b'\r' | b'\n'))
-                .map_or(0, |last| last + 1)
-        };
-        let split = OrphanSplit {
+        let kept = complete_lines_len(&e.bytes);
+        let mut split = OrphanSplit {
             client_lifetime: e.client_lifetime,
             input_epoch: e.input_epoch,
             kept,
             fragment: total - kept,
+            overflow: 0,
         };
         if kept > 0 {
             truncate_entry(&mut e, kept);
             e.orphan = Some(mark);
             let key = orphan_key(client_id, e.client_lifetime);
+            let mut index = index;
+            if let Some((at, _, mut earlier)) = self.entries.shift_remove_full(&key) {
+                index = at;
+                if earlier.bytes.len().saturating_add(kept) > self.cap {
+                    (split.kept, split.overflow) = (0, kept);
+                } else {
+                    append_entry(&mut earlier, e);
+                    earlier.orphan = Some(OrphanMark {
+                        at: earlier.orphan.map_or(mark.at, |first| first.at.min(mark.at)),
+                        ..mark
+                    });
+                }
+                e = earlier;
+            }
             let index = index.min(self.entries.len());
             self.entries.shift_insert(index, key, e);
         }
@@ -316,20 +347,14 @@ impl DeferredBuffer {
     }
 
     /// issue 355（O2、O8）：回放放回前端後，已離線 client（同一 lifetime）的孤兒 entry 依合併後內容重新切割：
-    /// 最後一個行終止符之後的殘片截去並回傳其摘要（不含內容）；沒有完整行時整筆移除。line-buffer console 的孤兒
-    /// 整行一律視為完整行。切點落在分段中間時，保留段沿用該分段的 secret 判定。沒有殘片時回 `None`。
+    /// 最後一個行終止符之後的殘片截去並回傳其摘要（不含內容）；沒有完整行時整筆移除。切點落在分段中間時，保留段沿用該
+    /// 分段的 secret 判定。沒有殘片時回 `None`。
     pub(crate) fn resplit_orphan(&mut self, client_id: &str, client_lifetime: u64) -> Option<OrphanDrop> {
         let key = orphan_key(client_id, client_lifetime);
         let e = self.entries.get_mut(&key)?;
-        if e.orphan.is_none_or(|mark| mark.line_console) {
-            return None;
-        }
+        e.orphan?;
         let total = e.bytes.len();
-        let kept = e
-            .bytes
-            .iter()
-            .rposition(|byte| matches!(byte, b'\r' | b'\n'))
-            .map_or(0, |last| last + 1);
+        let kept = complete_lines_len(&e.bytes);
         if kept == total {
             return None;
         }
@@ -372,6 +397,14 @@ impl DeferredBuffer {
             .values()
             .filter_map(|e| e.orphan.map(|mark| mark.at))
             .min()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn has_orphan_of(&self, client_id: &str, client_lifetime: u64) -> bool {
+        self.entries.contains_key(&orphan_key(client_id, client_lifetime))
     }
 
     /// 清空全部 entry；回傳丟棄的 bytes 總數。
@@ -463,14 +496,25 @@ impl DeferredBuffer {
                 .collect(),
             current_epoch,
         )
+        .iter()
+        .map(|(drop, _)| drop.bytes)
+        .sum()
     }
 
+    /// 同 [`Self::restore_front`]，保留 secret 判定與孤兒標記；回傳放不回去而丟棄的每一筆與原因，呼叫端必須記錄。
+    #[must_use = "放不回去的輸入要留下紀錄"]
     pub(crate) fn restore_classified_front(
         &mut self,
         items: Vec<(ClassifiedReplay, u64)>,
         current_epoch: u64,
-    ) -> usize {
-        let mut dropped = 0usize;
+    ) -> Vec<(OrphanDrop, &'static str)> {
+        let mut dropped: Vec<(OrphanDrop, &'static str)> = Vec::new();
+        let summary = |client_id: &str, client_lifetime: u64, input_epoch: u64, bytes: usize| OrphanDrop {
+            client_id: client_id.to_string(),
+            client_lifetime,
+            input_epoch,
+            bytes,
+        };
         let mut front: IndexMap<String, DeferredEntry> = IndexMap::new();
         for (classified, epoch) in items {
             let ClassifiedReplay {
@@ -479,7 +523,7 @@ impl DeferredBuffer {
                 orphan,
             } = classified;
             if epoch != current_epoch {
-                dropped += r.bytes.len();
+                dropped.push((summary(&r.client_id, r.client_lifetime, epoch, r.bytes.len()), "stale_epoch"));
                 continue;
             }
             // issue 355：孤兒輸入放回自己的 key，不與同 id 的新連線合併。
@@ -491,7 +535,8 @@ impl DeferredBuffer {
                 .entry(key)
                 .or_insert_with(|| new_entry(&r.client_id, r.client_lifetime, current_epoch));
             if e.client_lifetime != r.client_lifetime {
-                dropped += e.bytes.len();
+                let bytes = e.bytes.len();
+                dropped.push((summary(&e.client_id, e.client_lifetime, current_epoch, bytes), "unknown_client"));
                 *e = new_entry(&r.client_id, r.client_lifetime, current_epoch);
             }
             if let Some(mark) = orphan {
@@ -526,27 +571,21 @@ impl DeferredBuffer {
                             ..new
                         }));
                     }
-                    let offset = e.bytes.len();
-                    for span in old.spans {
-                        if let Some(last) = e.spans.last_mut().filter(|current| {
-                            classified_spans_can_merge(&current.secret_tx, &span.secret_tx)
-                        }) {
-                            last.len = last.len.saturating_add(span.len);
-                        } else {
-                            e.spans.push(DeferredSpan {
-                                start: offset + span.start,
-                                len: span.len,
-                                secret_tx: span.secret_tx,
-                            });
-                        }
-                    }
-                    e.bytes.extend_from_slice(&old.bytes);
+                    append_entry(&mut e, old);
                 } else {
-                    dropped += old.bytes.len();
+                    let stale = old.input_epoch != current_epoch;
+                    dropped.push((
+                        summary(&old.client_id, old.client_lifetime, old.input_epoch, old.bytes.len()),
+                        if stale { "stale_epoch" } else { "unknown_client" },
+                    ));
                 }
             }
             if e.bytes.len() > self.cap {
-                dropped += e.bytes.len(); // 07 D-07：刪除整個 entry
+                // 07 D-07：刪除整個 entry
+                dropped.push((
+                    summary(&e.client_id, e.client_lifetime, current_epoch, e.bytes.len()),
+                    "deferred_overflow",
+                ));
                 continue;
             }
             rebuilt.insert(cid, e);
@@ -558,6 +597,28 @@ impl DeferredBuffer {
 
     pub fn total_bytes(&self) -> usize {
         self.entries.values().map(|e| e.bytes.len()).sum()
+    }
+
+    pub(crate) fn bytes_for(&self, client_id: &str) -> &[u8] {
+        self.entries.get(client_id).map_or(&[], |e| &e.bytes)
+    }
+
+    /// 丟掉該 client 暫存開頭的 `n` bytes；切點落在分段中間時，保留段沿用該分段的 secret 判定。
+    pub(crate) fn drop_front(&mut self, client_id: &str, n: usize) {
+        let Some(e) = self.entries.get_mut(client_id) else {
+            return;
+        };
+        if n >= e.bytes.len() {
+            self.entries.shift_remove(client_id);
+            return;
+        }
+        e.bytes.drain(..n);
+        e.spans.retain_mut(|span| {
+            let end = (span.start + span.len).saturating_sub(n);
+            span.start = span.start.saturating_sub(n);
+            span.len = end - span.start;
+            span.len > 0
+        });
     }
 
     pub fn len_for(&self, client_id: &str) -> usize {

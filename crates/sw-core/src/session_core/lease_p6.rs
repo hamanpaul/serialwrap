@@ -18,6 +18,16 @@ pub(super) fn secs_to_ns(s: f64) -> u64 {
     (s.max(0.0) * 1_000_000_000.0) as u64
 }
 
+/// agent lease 關閉時，期間暫存的字何時補送。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayOnClose {
+    Now,
+    /// 由顯式 tick 關閉：補送的 hold 另外記下。
+    Tick,
+    /// 這裡不補送，留給下一個回放點。
+    Skip,
+}
+
 impl SessionCore {
     // ---------------- 公開存取子 ----------------
 
@@ -77,16 +87,16 @@ impl SessionCore {
     // ---------------- close（`_close_interactive_locked`＋`_PostCloseAction.execute`） ----------------
 
     pub(super) fn close_lease_tick(&mut self) {
-        self.close_lease_inner(true, true);
+        self.close_lease_inner(true, ReplayOnClose::Tick);
         self.sync_tcp_console_lease(self.now_cache);
     }
 
     pub(super) fn close_lease_p6(&mut self, expired: bool) {
-        self.close_lease_inner(expired, false);
+        self.close_lease_inner(expired, ReplayOnClose::Now);
         self.sync_tcp_console_lease(self.now_cache);
     }
 
-    fn close_lease_inner(&mut self, expired: bool, tick: bool) {
+    fn close_lease_inner(&mut self, expired: bool, replay: ReplayOnClose) {
         let Some(lease) = self.lease.take() else {
             return;
         };
@@ -105,6 +115,11 @@ impl SessionCore {
         if !lease.suspended_human {
             // 一般 close：`bridge.set_interactive_owner(None)`。
             self.human_set_owner(None);
+            if !lease.is_human() {
+                let mut fx = Vec::new();
+                self.replay_on_close(false, replay, &mut fx);
+                self.fx_buf.extend(fx);
+            }
             return;
         }
         let mut post = PostClose {
@@ -178,33 +193,45 @@ impl SessionCore {
                 post.clear_owner_after_resume = true;
             }
         }
-        self.execute_post_close(post, tick);
+        self.execute_post_close(post, replay);
     }
 
     /// `_PostCloseAction.execute` 等價；D-16：stash 未還原時先刪除該 client 的 deferred 再 resume。
-    fn execute_post_close(&mut self, post: PostClose, tick: bool) {
+    fn execute_post_close(&mut self, post: PostClose, replay: ReplayOnClose) {
         if !post.needs_resume {
             return;
         }
         let mut fx = Vec::new();
         if let Some(cid) = post.dropped_stash_client.as_deref() {
             // issue 355（O8）：stash 未還原的 client 照離線處理（O2、O5）；其 deferred 來自 raw 擷取。
-            self.orphan_client_input(cid, Some(false), &mut fx);
+            if self.orphan_client_input(cid, Some(false), &mut fx) > 0 {
+                self.notify_stored_input_expired(cid, &mut fx);
+            }
+        }
+        let resumed = self.resume_human();
+        if post.clear_owner_after_resume {
+            self.human_set_owner(None);
+        }
+        self.replay_on_close(resumed, replay, &mut fx);
+        self.fx_buf.extend(fx);
+    }
+
+    /// agent lease 關閉是回放點：期間暫存的字不必等下一次按鍵，開啟 lease 時有沒有人可暫停、那個人是否已離線都一樣。輸入權已
+    /// 切換完才呼叫。
+    fn replay_on_close(&mut self, resumed: bool, replay: ReplayOnClose, fx: &mut Vec<Effect>) {
+        if replay == ReplayOnClose::Skip {
+            return;
         }
         let before_hold = self.human.replay_hold.as_ref().map(|h| h.hold_id);
-        let mut out = Effects(Vec::new());
-        self.human_suspend_end(true, &mut out);
-        fx.extend(out.0);
-        if tick {
+        if resumed || self.deferred_replay_context_open() {
+            self.replay_point(fx);
+        }
+        if replay == ReplayOnClose::Tick {
             let after = self.human.replay_hold.as_ref().filter(|h| !h.revoked).map(|h| h.hold_id);
             if after.is_some() && after != before_hold {
                 self.tick_close_hold = after;
             }
         }
-        if post.clear_owner_after_resume {
-            self.human_set_owner(None);
-        }
-        self.fx_buf.extend(fx);
     }
 
     /// DF-20（OD-37 範圍，rulings/p6.md round4-cont OWNER-BATCH #4）：`session recover` 受理與重新開機 banner 時，
@@ -212,7 +239,9 @@ impl SessionCore {
     /// human lease 依 PostClose 還原）。human console lease 跟隨仍掛著的 console，不在此失效。Python 現行照送。
     pub(super) fn invalidate_agent_lease_df20(&mut self) {
         if self.lease.as_ref().is_some_and(|lease| !lease.is_human()) {
-            self.close_lease_p6(false);
+            // 接著就是救援或重探：暫存的字不搶在救援鍵之前寫到板子。救援開始時照舊作廢，重探結束時照順序送出。
+            self.close_lease_inner(false, ReplayOnClose::Skip);
+            self.sync_tcp_console_lease(self.now_cache);
         }
     }
 
@@ -533,7 +562,11 @@ impl SessionCore {
         if let Some(l) = self.lease.as_mut() {
             l.peer_lost_at = None;
         }
-        let owner_ok = self.lease.as_ref().map(|l| l.owner.clone()) == self.human.ownership.interactive_owner;
+        let ownership = &self.human.ownership;
+        let lease_owner = self.lease.as_ref().map(|l| l.owner.as_str());
+        // issue 499：輸入閘門已開、還在等自己排隊的整行跑完的人，lease 照樣是他的。
+        let waiting = !ownership.admission_blocked && ownership.pending_owner.as_deref() == lease_owner;
+        let owner_ok = waiting || lease_owner == ownership.interactive_owner.as_deref();
         let check = rpc || (self.human.ownership.suspend_depth == 0 && !self.human.ownership.admission_blocked);
         if check && !owner_ok {
             self.close_lease_p6(false);
@@ -598,6 +631,7 @@ impl SessionCore {
     }
 
     fn self_heal(&mut self, now: Mono) {
+        self.grant_waiting_owner();
         let o = &self.human.ownership;
         if o.interactive_owner.is_some() || o.suspended_owner.is_some() || o.agent_active || o.flash_mode {
             return;
@@ -628,7 +662,7 @@ impl SessionCore {
             return;
         }
         let owner = format!("human:{primary}");
-        if !self.human.ownership.try_grant_if_idle(&owner) {
+        if self.queued_lines_go_first(&owner) || !self.human.ownership.try_grant_if_idle(&owner) {
             return;
         }
         // grant 屬 owner 變更（arch §5.3）；lease 只補記錄，不再 set_interactive_owner（`_record_self_heal_lease_locked`）。
@@ -1147,14 +1181,17 @@ impl SessionCore {
             return Err(pydict! { "ok" => false, "error_code" => "SESSION_INTERACTIVE_BUSY" });
         }
         self.refresh_lease_p6(now);
+        // Python `owner=source`：console 為 `human:<client_id>`；可信 RPC 為保存的正規化 source（bare human → `human:cli`）。
+        let source = match (&self.fg_origin, &self.fg_source) {
+            (Some(SubmitOrigin::HumanConsole { client_id }), _) => format!("human:{client_id}"),
+            (_, Some(source)) if self.fg_trusted_human => source.clone(),
+            _ => "human:".to_string(),
+        };
         if self.lease.is_none() {
-            // Python `owner=source`：console 為 `human:<client_id>`；可信 RPC 為保存的正規化 source（bare human → `human:cli`）。
-            let source = match (&self.fg_origin, &self.fg_source) {
-                (Some(SubmitOrigin::HumanConsole { client_id }), _) => format!("human:{client_id}"),
-                (_, Some(source)) if self.fg_trusted_human => source.clone(),
-                _ => "human:".to_string(),
-            };
             self.open_lease(&source, timeout_s, false, now);
+        }
+        if let Some(lease) = self.lease.as_mut().filter(|lease| lease.owner == source) {
+            lease.for_running_program = true;
         }
         Ok(self.lease.as_ref().map(|l| l.interactive_id.clone()).unwrap_or_default())
     }

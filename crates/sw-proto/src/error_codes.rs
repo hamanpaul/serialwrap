@@ -157,7 +157,7 @@ pub enum ErrorCode {
     SendFailed,
     /// 同一 session 的前景操作仍在進行中
     SessionBusy,
-    /// 已有不可搶占的 interactive lease，或 SC-13 到期收尾的 ownership restore 尚未完成；相關操作被拒
+    /// 已有不可搶占的 interactive lease、SC-13 到期收尾的 ownership restore 尚未完成，或 daemon 正在確認 READY（session.interactive_open；Rust，BC-58）；相關操作被拒
     SessionInteractiveBusy,
     /// selector 未對應任何 session
     SessionNotFound,

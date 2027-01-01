@@ -16,6 +16,8 @@ use sw_proto::pycompat::decode_utf8_replace;
 pub struct LineEditor {
     buf: Vec<u8>,
     discarding: bool,
+    /// 這一行改由別的路徑處理時，是否已記過丟棄紀錄（每行一筆）。
+    discard_recorded: bool,
     /// 自上次 `take_overflow_started` 後 discarding 由 false→true 的次數（每次對應 Python 一筆 WARNING）。
     overflow_started: u32,
 }
@@ -73,6 +75,7 @@ impl LineEditor {
                     if self.buf.len() >= CONSOLE_LINE_BUFFER_MAX {
                         self.buf.clear();
                         self.discarding = true;
+                        self.discard_recorded = false;
                         self.overflow_started += 1;
                         continue;
                     }
@@ -90,6 +93,37 @@ impl LineEditor {
     /// 同一 chunk 內兩行溢位即回 2）。
     pub fn take_overflow_started(&mut self) -> u32 {
         std::mem::take(&mut self.overflow_started)
+    }
+
+    /// 取出還沒遇到行終止符的半行（issue 492：該 console 改為直接輸入，這一行不再由行編輯器送出）。超長行的丟棄狀態屬於那一行，
+    /// 不隨半行取走而結束，後面的字要先經過 `skip_discarded`（issue 498）。
+    pub fn take_unfinished(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
+    /// 這一行已經在別處丟掉（暫存超過上限）。還沒打完（`ended` 為否）時，剩下的部分比照超長行，到行終止符為止都不能單獨送出；
+    /// 已經打完時，之後打的是下一行，不再丟棄。
+    pub fn front_dropped_elsewhere(&mut self, ended: bool) {
+        self.discarding = !ended;
+        self.discard_recorded = false;
+    }
+
+    /// 超長行還在丟棄時，不經行編輯器處理的 `bytes` 開頭有多長仍屬於那一行：到行終止符（含）為止；直接輸入（`raw`）時 Ctrl-C、
+    /// Ctrl-U 也結束那一行，按鍵本身不算在內。沒有結束就是整段，丟棄狀態延續。回傳（長度, 要不要記錄），每行只記一筆。
+    pub fn skip_discarded(&mut self, bytes: &[u8], raw: bool) -> (usize, bool) {
+        if !self.discarding {
+            return (0, false);
+        }
+        let end = bytes.iter().enumerate().find_map(|(at, &byte)| match byte {
+            0x0A | 0x0D => Some(at + 1),
+            0x03 | 0x15 if raw => Some(at),
+            _ => None,
+        });
+        self.discarding = end.is_none();
+        let len = end.unwrap_or(bytes.len());
+        let record = len > 0 && !self.discard_recorded;
+        self.discard_recorded |= record;
+        (len, record)
     }
 
     pub fn buffered_len(&self) -> usize {

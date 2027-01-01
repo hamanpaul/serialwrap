@@ -1189,8 +1189,8 @@ fn typed_keys_reach_the_board_in_order_while_rx_is_merged() {
 
 /// console 斷線排在它自己的輸入之後：不得先處理而讓輸入變成不明 client；斷線之後的輸入則不得再送到板子。
 ///
-/// 同一個 console 的丟棄警告只記第一筆，所以分兩輪：斷線之後沒有輸入時不得有警告（斷線沒有越過前面那筆），有輸入時警告的是它
-/// （斷線確實處理了）。前面那筆是否趕在斷線之前寫到板子不在此列，寫出是非同步的。
+/// 分兩輪：斷線之後沒有輸入時，不得有 `unknown_client`（斷線沒有越過前面那筆）；有輸入時，它必須以 `unknown_client` 丟棄（斷線確實
+/// 處理了）。寫出是非同步的，前面那筆不一定趕得上斷線：寫到板子，或留下一筆 `client_gone_fragment`，不得無聲消失（BC-28）。
 #[test]
 fn disconnect_does_not_overtake_the_input_before_it() {
     for after in [None, Some(b"zz")] {
@@ -1210,8 +1210,14 @@ fn disconnect_does_not_overtake_the_input_before_it() {
                 rig.data_sender().send(input(&rig, "c1", keys)).unwrap();
             }
         });
-        let expected: &[&str] = if after.is_some() { &["c1:unknown_client"] } else { &[] };
-        assert_eq!(dropped_inputs(&rig), expected, "斷線之後的輸入：{after:?}");
+        let dropped = dropped_inputs(&rig);
+        if after.is_some() {
+            assert!(dropped.contains(&"c1:unknown_client".to_string()), "斷線之後的輸入：{dropped:?}");
+        } else {
+            let written = rig.dev.tx_since(sent).contains(&b'a');
+            let expected: &[&str] = if written { &[] } else { &["c1:client_gone_fragment"] };
+            assert_eq!(dropped, expected, "written={written}");
+        }
         assert!(!rig.dev.tx_since(sent).contains(&b'z'), "斷線之後的輸入不得送到板子");
     }
 }
