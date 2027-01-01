@@ -886,6 +886,15 @@ pub struct SessionCore {
     deferred_handoff_events: VecDeque<MailboxItem>,
     /// 前景命令為 reboot 類且尚未因 TX 結算 arm quiet（parity-amendments-2026-10-26 #55）。
     foreground_reboot: bool,
+    /// issue 468（BC-55）：板子重開時可以中止等待的前景命令。
+    reboot_abortable: Option<OpId>,
+    /// issue 468（BC-55）：已決定中止、尚未回報結束的前景命令；這段期間不再重探，也不受理它的逾時救援。
+    reboot_aborted: Option<OpId>,
+    /// issue 468（BC-55）：中止的命令正在收尾而探測已起跑；暫存的按鍵留給探測收尾的 `route_login_probe_deferred` 送出。
+    /// 只在 `op_finished` 收尾期間成立。
+    replay_after_probe: bool,
+    /// 最近一次開機 banner 的 `(epoch, rx_seq)`。
+    last_boot_banner: Option<(u64, u64)>,
     drain_stalled: bool,
     drain_timeout_epoch: Option<u64>,
     /// S2-PAR-wp510r R5：OD-63 RELEASED 佔位（template 不存在、保留持久化阻擋；manager 於 spawn 前 `init_placeholder`）。
@@ -1493,6 +1502,10 @@ impl SessionCore {
             login_run: None,
             deferred_handoff_events: VecDeque::new(),
             foreground_reboot: false,
+            reboot_abortable: None,
+            reboot_aborted: None,
+            replay_after_probe: false,
+            last_boot_banner: None,
             drain_stalled: false,
             drain_timeout_epoch: None,
             placeholder: false,
@@ -2109,7 +2122,8 @@ impl SessionCore {
                     && self.stop.is_none()
                     && self.pending_open_stop.is_none()
                     && self.generations.conn_epoch == Some(epoch)
-                    && self.pending_ops.contains_key(&op_id);
+                    && self.pending_ops.contains_key(&op_id)
+                    && self.reboot_aborted != Some(op_id);
                 let rescue_op = if current {
                     self.invalidate_input(InvalidateReason::Recovery, &mut effects.0);
                     Some(self.recovery_op_for(op_id))
@@ -8360,6 +8374,9 @@ impl SessionCore {
         let transition = self
             .quiet
             .on_rx_text_with(&chunk, &self.profile, &self.patterns, now);
+        if transition == QuietTransition::Armed {
+            self.last_boot_banner = Some((epoch, rx_seq));
+        }
         self.capture_rx(&chunk, wal_seq, received_at);
         if self.capture_finalize_pending {
             self.finalize_due_background_captures(received_at, true);
@@ -8743,7 +8760,13 @@ impl SessionCore {
             || self.human.lane.in_flight().is_some() || !self.human.lane.backlog_is_empty()
             || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
             || self.first_reprobe_at.is_some_and(|at| now < at)
+            || self.foreground_reboot_aborted()
         { return false; }
+        self.reprobe_ready(now)
+    }
+
+    /// 以複本執行重探決策：現在是否會送出探測（不看前景命令與登入流程是否佔用，由呼叫端判斷）。
+    fn reprobe_ready(&self, now: Mono) -> bool {
         let input = crate::reprobe::ReprobeInput {
             state: self.state.as_str(), by_id: &self.profile.device_by_id,
             released: self.state == SessionState::Released, device_present: self.device_present,
@@ -8865,6 +8888,10 @@ impl SessionCore {
             // issue 326（BC-37 U7 改版 L2）：鎖定期間不自動重探（含 log 不停時的重探路徑），也不移動退避期限。
             return Vec::new();
         }
+        if self.foreground_reboot_aborted() || self.abort_rebooted_command(now) {
+            // issue 468（BC-55）：等命令回報結束；`op_finished` 會再評估一次，排程沒動過，條件不變就立刻送探測。
+            return Vec::new();
+        }
         let state = self.state.as_str();
         let last_error = self.last_error.clone();
         let i300_retry_candidate = state == "DETACHED"
@@ -8893,21 +8920,7 @@ impl SessionCore {
         let retry_active_before = self.i300_retry_budget_active;
         // Python `_human_active_locked`（`session_manager.py:2141-2156`）：bridge、human lease、外部 peer、
         // interactive owner 相符、且最近輸入在 60 s 視窗內，五項須同時成立。`lease_context` 的輸出不變。
-        let human_active_window_ns = (HUMAN_ACTIVE_WINDOW_S * 1_000_000_000.0) as u64;
-        let human_active = self.generations.conn_epoch.is_some()
-            && self.lease.as_ref().is_some_and(|lease| {
-                lease.is_human()
-                    && lease.human_client_id().is_some_and(|client_id| {
-                        self.human_peer_present(client_id)
-                            && self.human.ownership.interactive_owner.as_deref()
-                                == Some(lease.owner.as_str())
-                    })
-            })
-            && self
-                .human
-                .ownership
-                .last_human_input_at
-                .is_some_and(|last| now.saturating_sub(last) <= human_active_window_ns);
+        let human_active = self.reprobe_human_active(now);
         let input = crate::reprobe::ReprobeInput {
             state,
             by_id: &self.profile.device_by_id,
@@ -9042,6 +9055,49 @@ impl SessionCore {
                 self.start_auto_reprobe(now)
             }
         }
+    }
+
+    /// issue 468（BC-55）：前景命令已決定中止，還沒回報結束。
+    fn foreground_reboot_aborted(&self) -> bool {
+        self.reboot_aborted.is_some()
+            && self.reboot_aborted == self.foreground.as_ref().map(|grant| grant.op_id)
+    }
+
+    /// issue 468（BC-55）：READY 再確認現在就要送探測，只被一筆前景命令擋住，而板子已證實在它送出之後重開並開完機：
+    /// 中止該命令的等待。回 true＝這次剛中止。不送任何位元組，也不動重探排程。
+    ///
+    /// 命令執行期間人打的字都暫存著（不論有沒有 human lease），不影響中止：探測先送，暫存的字之後才送（見 `op_finished`）。
+    /// 逾時救援已開始的命令照原流程結束。
+    fn abort_rebooted_command(&mut self, now: Mono) -> bool {
+        let Some(op_id) = self.reboot_abortable else {
+            return false;
+        };
+        if self.state != SessionState::Ready
+            || self.login_run.is_some()
+            || self.foreground.as_ref().map(|grant| grant.op_id) != Some(op_id)
+            || self.recovery_ops.contains_key(&op_id)
+            || !self.reprobe_ready(now)
+        {
+            return false;
+        }
+        let Some(boundary) = self.deps.rx.command_tx_boundary(op_id.0) else {
+            return false;
+        };
+        let (sent_epoch, sent_rx_seq) = boundary.watermark;
+        let rebooted = self
+            .last_boot_banner
+            .is_some_and(|(epoch, rx_seq)| epoch == sent_epoch && rx_seq > sent_rx_seq)
+            && crate::quiet_gate::boot_finished(
+                &clean_text(&self.deps.rx.text_from(boundary.rx_offset)),
+                &self.patterns,
+                self.deps.rx.learned_prompt().as_deref(),
+            );
+        if rebooted {
+            self.reboot_abortable = None;
+            self.reboot_aborted = Some(op_id);
+            self.deps.rx.abort_command_wait(op_id.0);
+        }
+        rebooted
     }
 
     /// `_probe_existing_bridge` 的自動重探版（無 RPC 等待者）：新登入世代、重新解析帳密（既有 bridge 路徑不看 pending_auto_login）。
@@ -10604,6 +10660,12 @@ impl SessionCore {
                 // 增補 #13：reboot 命令命中點為 BC-02 失效點，送出前失效（`bridge.invalidate_deferred("reboot")`）。
                 self.invalidate_input(InvalidateReason::RebootCommand, &mut effects);
             }
+            // issue 468（BC-55）：指定了完成條件的命令由呼叫端決定何時算完成；可信 human 的命令由人判斷。
+            let abortable = !self.is_passthrough()
+                && !self.fg_origin_is_human()
+                && (reboot
+                    || (command.req.completion_regex.is_none()
+                        && matches!(mode.as_str(), "line" | "background")));
             let grant = self.new_grant(grant_cmd);
             self.pending_ops.insert(
                 grant.op_id,
@@ -10615,6 +10677,7 @@ impl SessionCore {
             );
             self.foreground = Some(grant.clone());
             self.foreground_reboot = reboot;
+            self.reboot_abortable = abortable.then_some(grant.op_id);
             // 審查 F14：reboot 命令 TX 一經提交，由 TxWriter 在同一次 Fence 臨界區內 arm quiet（不等 actor）。
             self.deps.fence.with(|f| {
                 f.reboot_arm_op = reboot.then_some(grant.op_id);
@@ -11115,6 +11178,7 @@ impl SessionCore {
             return Vec::new();
         }
         let pending = self.pending_ops.remove(&op_id);
+        let rebooted = matches!(outcome, OpOutcome::AbortedByReboot { .. });
         // issue 419：op 執行緒 panic。各種 op 的結算照下方原路徑（明確的 `Panicked` 分支），收尾時 session 轉 ATTACHED。
         // F3（FR-io-03）：結算警告會被持久化到記錄檔，只帶 op 類別；panic 本文只在 RPC 結果（`message`）與 stderr（hook）。
         let panicked = matches!(outcome, OpOutcome::Panicked { .. })
@@ -11282,11 +11346,29 @@ impl SessionCore {
                 }
             }
         }
+        // issue 468（BC-55）：因板子重開而中止的命令，探測先起跑，命令期間暫存的按鍵留到探測結束才送出；反過來的話，探測的
+        // Enter 會執行打到一半的一行。
+        if rebooted {
+            Self::push_settle(&mut effects, epoch, op_id, rescue_op);
+            // 停機凍結期間和 `tick` 一樣不起跑探測。
+            if self.handoff_freeze_state() == crate::admission::HandoffFreezeState::Open {
+                effects.extend(self.reprobe_tick(now));
+            }
+            self.replay_after_probe = self.deps.fence.with(|f| f.login_probe_guard.is_some());
+            let typed = self.human.consoles.keys().any(|cid| self.human.deferred_len_for(cid) > 0);
+            if !self.replay_after_probe && typed {
+                // 決定中止之後又收到 RX，探測要再等一次靜默：暫存的按鍵這就送出，算作剛打過字。
+                self.human.ownership.last_human_input_at = Some(now);
+            }
+        }
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
+        self.replay_after_probe = false;
         self.self_test_suspend_end(suspended, &mut effects);
         self.attach_after_op_panic(panicked, epoch, &mut effects, now);
-        Self::push_settle(&mut effects, epoch, op_id, rescue_op);
+        if !rebooted {
+            Self::push_settle(&mut effects, epoch, op_id, rescue_op);
+        }
         effects.extend(self.start_next(now));
         effects
     }
@@ -11621,6 +11703,29 @@ impl SessionCore {
                     "ok" => false,
                     "error_code" => "PROMPT_TIMEOUT",
                     "stdout" => stdout,
+                    "partial" => true,
+                    "recovery_action" => "NONE",
+                })
+            }
+            // issue 468（BC-55）：session 維持 READY＋再確認待辦。佇列比照命令逾時沖刷：排隊的命令是給重開前的板子的。capture
+            // 立即結束，之後探測的輸出不屬於這筆命令。
+            OpOutcome::AbortedByReboot {
+                stdout,
+                last_rx_wal_seq,
+            } => {
+                self.set_terminal_capture(
+                    cmd_id,
+                    Some(stdout),
+                    last_rx_wal_seq,
+                    Some("COMMAND_ABORTED_IN_FLIGHT"),
+                    false,
+                    now,
+                );
+                self.human_gate_mark_recovered_flush();
+                self.flush_queue();
+                CmdOutcome::Result(pydict! {
+                    "ok" => false,
+                    "error_code" => "COMMAND_ABORTED_IN_FLIGHT",
                     "partial" => true,
                     "recovery_action" => "NONE",
                 })

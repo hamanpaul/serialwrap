@@ -124,7 +124,7 @@ prompt 後的完整非同步行可由上述中間候選保留；未完成的尾�
 - **等待期限**：`min(最後一次 human TX + W, 第一次被擋 + Cmax)`，W＝10 秒、Cmax＝60 秒（不可設定）。任何 human TX（任一 console、raw 或回放、單一按鍵）都更新「最後一次 human TX」；RX 不更新。到期時 human 行仍在途，命令以 `status=error`、`error_code=SESSION_BUSY`、`detail={"reason":"human_line_in_flight"}`、`started_at=null` 結束，`done_at` 為到期時刻，零 TX、不寫完成 META。
 - **立即回忙碌的入口**：human 行在途時，`session.self_test`、`file.push`、`file.pull` 與 `session.interactive_open` 立即回 `SESSION_BUSY` 並附 `detail={"reason":"human_line_in_flight"}`，零 TX（human 行卡住後 `session.interactive_open` 放行，見下方[human 行卡住時的 agent 命令](#human-行卡住時的-agent-命令pending_human)）。self-test 沿用 BC-13 的被動忙碌形狀（`ok=false`、`classification=SESSION_BUSY`、`recommended_action=wait`），不送 probe、不 suspend human、不更新 `last_probe_at`。
 - **`SESSION_BUSY`（`reason=human_line_in_flight`）的意思**：human 在 console 上的命令還沒回到 prompt，請稍後重試。human 停在 `vi`、`top` 這類不回 prompt 的全螢幕程式時，只有在 human 最後一次輸入後 W 之內就送到的命令會等到期限回 `SESSION_BUSY`；human 超過 W 沒有輸入之後才送到的命令立即回 `pending_human`（見下方）。需要立即接手時用 `serialwrap session recover` 清除在途行。
-- **WAL 記錄**：每筆實際等待過的命令（含因半行等待者）在等待結束時寫一筆 `command_human_arbitration` META（`contracts/wal_meta_events.schema.json`，catalog revision 14），欄位為 `cmd_id`、`outcome`（`opened`、`expired`、`canceled`、`epoch_changed`、`recovered`、`shutdown`、`pending`；detach／release／停止的沖刷記為 `epoch_changed`；`pending` 為 human 行卡住時立即結束為 `pending_human` 的命令）、`wait_started_mono_ns`、`wait_ended_mono_ns` 與 `human_client_id`（開行的 console client；沒有 human 行、只有半行時為開啟半行的 client；回放沿用原 client，不明時為 null）。半行不新增 `detail.reason` 的值，也不新增 META 欄位。沒有在途 human 行、沒有半行、也沒有命令等待時不排計時器、不做額外工作。
+- **WAL 記錄**：每筆實際等待過的命令（含因半行等待者）在等待結束時寫一筆 `command_human_arbitration` META（`contracts/wal_meta_events.schema.json`，catalog revision 14），欄位為 `cmd_id`、`outcome`（`opened`、`expired`、`canceled`、`epoch_changed`、`recovered`、`shutdown`、`pending`；detach／release／停止的沖刷記為 `epoch_changed`；救援或 recover 成功、以及因重開而中止（BC-55）的沖刷記為 `recovered`；`pending` 為 human 行卡住時立即結束為 `pending_human` 的命令）、`wait_started_mono_ns`、`wait_ended_mono_ns` 與 `human_client_id`（開行的 console client；沒有 human 行、只有半行時為開啟半行的 client；回放沿用原 client，不明時為 null）。半行不新增 `detail.reason` 的值，也不新增 META 欄位。沒有在途 human 行、沒有半行、也沒有命令等待時不排計時器、不做額外工作。
 - **console 離線後的孤兒輸入（BC-28，issue 355，只適用 Rust 0.5.2 起）**：agent 命令執行期間進入 DeferredBuffer 的 human 輸入，若 console 在 replay 之前因斷線、`session.console_detach`、reap 或 prune 而離線，到最後一個行終止符（CR 或 LF）為止的完整行仍在原本的 replay 點送出，WAL source 為 `human:<原 client_id>`；送出後照一般 human 回放開啟 human 行、更新最後一次 human TX，並受本節閘門管理（例如回放 `vi x` 後不回 prompt，之後的 agent 命令照樣等待並到期回 `SESSION_BUSY`）。line-buffer console 在登入 probe 窗口內放入的整行視為完整行。終止符之後的殘片在離線當下丟棄（`reason=client_gone_fragment`），離線 30 秒內未送出的丟棄（`client_gone_expired`），BC-02 失效點（boot_banner、quiet_rearm、reboot_command、recovery、release、flash）照該 reason 丟棄，連線世代改變而未觸發失效點時以 `connection_changed` 丟棄；已交給 human TX lane 尚未送出者不受 30 秒期限限制，但遇到失效點同樣照該 reason 記錄（含回放已出列、client 才離線者）；回放被撤銷放回前端時若其 client 已離線，放回當下照同一規則切割，殘片記 `client_gone_fragment`；line-buffer console 的孤兒整行被 line editor 因超過 line 上限丟棄記 `line_overflow`、被 arbiter 拒收記 `line_rejected`，human TX backlog 溢位清掉孤兒回放記 `backlog_overflow`；孤兒整行交給命令佇列但還沒開始執行時仍算未送出，同樣受 30 秒與失效規則約束（滿 30 秒仍未開始就不執行，記 `client_gone_expired`，命令以 `SESSION_BUSY` 結束且 `started_at` 為 null；失效點或佇列沖刷照該 reason 記錄，被取消或出列時被拒記 `line_rejected`），開始執行後照一般 human 命令處理；每段孤兒輸入只會送出一次或丟棄並記錄一次，每次丟棄恰寫一筆 WARNING 與一筆 `console_input_rejected` WAL META（不含輸入內容）。Python 0.4.x 照舊在 console 離線時無聲刪除這些輸入。Rust 0.5.3 起（issue 416）：console 由 `session.console_list` 的 prune 或 hub 的 reap 移除時，該 client 已收進 human TX lane、尚未出列的佇列項目比照正常斷線先結算再移除 client，每段一樣只送出一次或丟棄並記錄一次（詳見 `docs/serialwrap-spec.md` 的孤兒輸入段）。
 - **已知限制**：
   1. human 輸出中途出現 prompt 樣式的行（例如 `cat` 印出 `root@t:/# ls` 之後還有完整行）時，分類器把它當中間候選。Rust 0.5.3 起（issue 415）閘門要等該行之後靜置滿 Q，或輸出在該行之後持續超過 C，才會提早打開；0.5.2 在該次 RX 發布當下就打開。所以輸出在樣式行之後停頓超過 Q（例如命令跑到一半停下來等待），或連續輸出超過 C，閘門仍可能提早打開，agent 命令可能早於 human 真正的 prompt 送出。一次送多行時，最後一條以外的行在候選當下關閉，樣式行仍會提早關掉前面的行（只有最後一條受靜置保護）。
@@ -188,6 +188,24 @@ WAL 寫入為 best effort，失敗時沿既有健康與 loss 回報；輪替、�
 | passthrough | 不送救援鍵 |
 
 救援鍵使用自己的 TX 授權，不受命令取消影響，所以取消後下一筆命令不會被送進仍在執行的程式；救援鍵仍受連線世代、凍結、交接、開機靜默與 WAL 健康狀態的檢查，與沒有取消時相同。這是 Python 0.4.x 的行為；Rust 0.5.0～0.5.2 取消後不送救援鍵、session 留在 `READY` 並直接送出下一筆，屬於迴歸，0.5.3 修正。取消當下立即送 Ctrl-C 不在本規則內：要中斷正在跑的程式，請用 `session recover` 或 `interactive-send` 送按鍵。
+
+## 命令在途時板子重開（BC-55，issue 468，只適用 Rust 1.0.0 之後的版本）
+
+板子自己重開時，在途命令所屬的 shell 已經不在，命令不會再有結果。daemon 不再等到命令逾時。誤判的代價比多等高，所以有疑問一律照舊等。
+
+- **適用**：agent 的 `line`／`background` 命令，以及 agent 帶 `--expect-reboot` 或直接下 `reboot` 的命令。指定 `completion_regex` 的命令由呼叫端決定何時算完成，不適用；可信 human 的命令由人判斷，也不適用。
+- **證據**：開機 banner（`U-Boot`、`CFE version` 等）在命令送出之後才收到，而且要中止的當下，RX 顯示板子已開完機——停在還沒換行的登入提示（`login_regex`），或由後往前先遇到 `boot_done_regex` 那一行，而不是提示符或另一個 banner。提示符也會用這條連線學到的完整內容比對，所以前後黏著別的輸出通常也認得。
+- **時機**：READY 再確認原本就要送出探測（開機靜默窗已結束、RX 靜默滿 3 秒），只被這筆命令擋住時。有沒有人在用 console 都不影響。
+- **與逾時的先後**：兩者都由 session 決定，先到先贏。已中止就以中止為結果、不送救援鍵；救援已開始就照救援流程結束。
+- **結果**：回 `status: error`、`error_code: COMMAND_ABORTED_IN_FLIGHT`、`partial: true`；已收到的輸出用 `cmd result-tail` 讀取。WAL 有一筆 META：`event: command_aborted_in_flight`、`reason: reboot`。reboot 命令則照原本「prompt 沒有回來」的結果結束（`recovery_action: EXPECT_REBOOT`，不寫這筆 META），只是不必等滿期限。已取消的命令維持 `canceled`。
+- **之後**：不送救援鍵，立刻照原本的條件再確認 READY。排在後面的命令（agent 與真人）和命令逾時的時候一樣，以 `FLUSHED_BY_RECOVERY` 結束，不會送到剛開機的主控台，要自行重送。這段期間 `state` 一直是 `READY`，請等 `session list` 的 `ready_reconfirm_pending` 變回 `false` 再送；太早送，agent 命令會得到可重試的 `AUTOBOOT_QUIET`。
+- **人在命令期間打的字**：原本就暫存著，等這次確認結束才送出，所以這次確認用的 Enter 不會執行打到一半的一行。下列情況是字先送出、之後才再確認：板子沒回應（探測逾時後送出），或決定中止之後、命令結束之前剛好又收到輸出（探測要再等一次靜默）。這時照原本「人剛打過字」的規則：console 持有 human lease 時 60 秒內不送 Enter；過了 60 秒，或 console 沒有 human lease（例如 com0com），再確認的 Enter 仍可能執行那半行。板子重開前打的字照舊丟棄。
+
+命令執行到哪裡無法得知，不要自動重送。
+
+照舊等到命令逾時：開完機沒有出現登入提示或 `boot_done_regex`（直接進 shell，或 profile 沒設定）、沒有設定 `boot_done_regex` 而登入提示之後又印出 log、從 banner 到開完機超過 5 分鐘、開機完成後一直有輸出而沒有安靜滿 3 秒（或連續輸出超過 RX 視窗的 131,072 字元，把開機完成訊息擠掉）、提示符已經出現、期限先到、檔案傳輸、interactive、self-test、recover、passthrough。
+
+已知代價：命令自己印出整份開機紀錄（先有 banner，最後停在開機完成訊息之後、沒有回到提示符），接著又安靜滿 3 秒還沒結束，會被當成重開而提早中止。那支程式其實還在跑，daemon 送出的 Enter 會進到它的輸入；它若不回提示符，session 會暫時落到 `ATTACHED`，之後自動重試。例如 `cat boot.log; sleep 20`，或在板子上用 `microcom` 看另一塊板開機、停在對方的登入提示。3 秒內回到提示符的不受影響；可以指定 `--completion-regex` 避開。另外，命令印出整份開機紀錄後已回到提示符、但提示符前後黏著別的輸出，而它只有符號（例如 `~ # `）或這筆命令剛換過目錄時，可能認不出來而提早中止；這時 shell 是閒置的，那個 Enter 沒有影響。
 
 ## CLI／RPC／結果契約
 

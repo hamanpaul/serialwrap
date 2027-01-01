@@ -1067,6 +1067,9 @@ impl SessionCore {
 
     /// 回放點：有 revoked 在途者時延後（D-22(4)），否則取出全部可回放項目並建立／併入 hold。
     pub(super) fn replay_point(&mut self, fx: &mut Vec<Effect>) {
+        if self.replay_after_probe {
+            return;
+        }
         if self.human.replay_hold.as_ref().is_some_and(|h| h.revoked) {
             self.human.replay_after_revoked = true;
             return;

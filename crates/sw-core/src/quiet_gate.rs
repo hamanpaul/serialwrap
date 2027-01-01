@@ -444,6 +444,34 @@ fn tail_matches(pattern: &SharedRegex, line: &str) -> bool {
     !pattern.pattern().is_empty() && pattern.search_ok(line) == Some(true)
 }
 
+/// issue 468（BC-55）：`cleaned`（`clean_text` 之後的 RX）結尾顯示板子開完機、shell 還沒回來。
+///
+/// 停在還沒換行的登入提示，或由後往前先遇到 `boot_done` 那一行，而不是提示符或開機 banner。逐行比對、略過空白行：不看
+/// RX 怎麼切塊，`$^` 這種永不命中的寫法也不會命中空白行。第一行可能只有後半（視窗已裁切），不採用。
+///
+/// `learned_prompt` 為這條連線已學到的完整提示符：前後黏著別的輸出時 `prompt_regex` 可能不命中，一行裡出現它就算。
+pub fn boot_finished(cleaned: &str, patterns: &TemplatePatterns, learned_prompt: Option<&str>) -> bool {
+    let mut at_end = !cleaned.ends_with('\n');
+    for line in splitlines(cleaned).into_iter().skip(1).rev() {
+        if py_strip(line).is_empty() {
+            at_end = false;
+            continue;
+        }
+        if tail_matches(&patterns.prompt, line)
+            || learned_prompt.is_some_and(|prompt| line.contains(prompt))
+            || detect_boot_banner(line)
+        {
+            return false;
+        }
+        if tail_matches(&patterns.boot_done, line)
+            || (std::mem::take(&mut at_end) && tail_matches(&patterns.login, line))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// issue 326（BC-37 U7 改版 L3）：鎖定期間的解除判斷（純函式，只在鎖定期間計算）。
 ///
 /// `text` 為鎖定之後尚未判定過的 RX 文字：自上一塊 RX 結束時最後一行（可能是還沒換行的半行）的起點到視窗結尾，因此

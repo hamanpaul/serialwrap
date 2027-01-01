@@ -106,6 +106,11 @@ pub enum OpOutcome {
         stdout: String,
         last_rx_wal_seq: Option<u64>,
     },
+    /// issue 468（BC-55）：已證實板子重開，這筆命令的 shell 不在了；不送救援鍵，以 `COMMAND_ABORTED_IN_FLIGHT` 結束。
+    AbortedByReboot {
+        stdout: String,
+        last_rx_wal_seq: Option<u64>,
+    },
     ToAttached {
         reason: &'static str,
     },
@@ -966,6 +971,52 @@ fn wait_regex_from(ctx: &OpCtx, re: &PyRegex, from: u64, timeout_s: f64) -> bool
         .is_some()
 }
 
+/// 命令已寫出位元組後中止的 META（每筆命令最多一次）；`reason` 只在 TX 之外的原因中止時帶。
+fn append_abort_meta(
+    ctx: &OpCtx,
+    confirmed: usize,
+    tx_outcome: &str,
+    reason: Option<&str>,
+    cmd_id: &str,
+) {
+    let mut meta = PyDict::new();
+    meta.insert("event", PyValue::from("command_aborted_in_flight"));
+    meta.insert("confirmed_tx_bytes", py_int(confirmed as i128));
+    meta.insert("tx_outcome", PyValue::from(tx_outcome));
+    if let Some(reason) = reason {
+        meta.insert("reason", PyValue::from(reason));
+    }
+    if ctx.registry.claim_abort_meta(cmd_id) {
+        let _ = ctx.wal.append(WalAppendReq {
+            com: &ctx.com,
+            dir: "META",
+            source: "system",
+            payload: b"",
+            cmd_id: Some(cmd_id),
+            loss_flag: false,
+            meta: Some(meta),
+        });
+    }
+}
+
+/// issue 468（BC-55）：actor 已證實板子重開並中止等待。命令已是終態（取消）時不寫 META。
+fn aborted_by_reboot(
+    ctx: &OpCtx,
+    cmd_id: &str,
+    confirmed: usize,
+    pre_offset: u64,
+    capture_start_wal_seq: u64,
+) -> OpOutcome {
+    if !ctx.registry.is_terminal(cmd_id) {
+        append_abort_meta(ctx, confirmed, "complete", Some("reboot"), cmd_id);
+    }
+    let (raw, last_rx_wal_seq) = ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
+    OpOutcome::AbortedByReboot {
+        stdout: clean_text(&raw),
+        last_rx_wal_seq,
+    }
+}
+
 /// Python `_map_aborted_result`（非 drain 中止）：TX 未完整提交時的命令結果碼。
 fn map_send_failure(ctx: &OpCtx, report: &TxReport, requested: usize, cmd_id: &str) -> PyDict {
     let confirmed = confirmed_of(report);
@@ -978,21 +1029,7 @@ fn map_send_failure(ctx: &OpCtx, report: &TxReport, requested: usize, cmd_id: &s
         } else {
             "complete"
         };
-        let mut meta = PyDict::new();
-        meta.insert("event", PyValue::from("command_aborted_in_flight"));
-        meta.insert("confirmed_tx_bytes", py_int(confirmed as i128));
-        meta.insert("tx_outcome", PyValue::from(tx_outcome));
-        if ctx.registry.claim_abort_meta(cmd_id) {
-            let _ = ctx.wal.append(WalAppendReq {
-                com: &ctx.com,
-                dir: "META",
-                source: "system",
-                payload: b"",
-                cmd_id: Some(cmd_id),
-                loss_flag: false,
-                meta: Some(meta),
-            });
-        }
+        append_abort_meta(ctx, confirmed, tx_outcome, None, cmd_id);
         return pydict! { "ok" => false, "error_code" => "COMMAND_ABORTED_IN_FLIGHT" };
     }
     if unknown {
@@ -1340,8 +1377,13 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 &*ctx.clock, line_quiet.as_ref(), evaluate,
                 |value: &(String, bool, Option<CompletionDecision>, Option<String>)| value.3.as_deref(),
                 || command_op_authority(ctx, grant, cmd_id),
+                || ctx.rx.command_wait_aborted(grant.op_id.0),
             );
             match outcome {
+                SnapshotWaitResult::Aborted => {
+                    let confirmed = confirmed_of(&report);
+                    return aborted_by_reboot(ctx, cmd_id, confirmed, pre_offset, capture_start_wal_seq);
+                }
                 SnapshotWaitResult::Matched {
                     snapshot,
                     value: (stdout, partial, decision, _),
@@ -1878,7 +1920,8 @@ fn run_reboot(
     let prompt_wait = Duration::try_from_secs_f64(prompt_wait.max(0.0)).unwrap_or(Duration::MAX);
     if ctx
         .rx
-        .wait_for_regex_from(&prompt_re, pre_offset, prompt_wait, &*ctx.clock)
+        // issue 468：已證實重開時不必等滿，照「prompt 沒有回來」處理。
+        .wait_for_command_regex_from(prompt_re, pre_offset, prompt_wait, &*ctx.clock, grant.op_id.0)
         .is_some()
     {
         let raw = ctx.rx.text_from(pre_offset);
@@ -1924,6 +1967,10 @@ fn recover_after_failure(
     }
     let Some(rescue_op) = begin_general_recovery(ctx, grant) else {
         drop(timeout_rescue_guard.take());
+        // issue 468：命令端先發現逾時，但 actor 已經決定中止。
+        if let Some((cmd_id, confirmed)) = aborted.filter(|_| ctx.rx.command_wait_aborted(grant.op_id.0)) {
+            return aborted_by_reboot(ctx, cmd_id, confirmed, pre_offset, capture_start_wal_seq);
+        }
         return OpOutcome::CommandResult(
             pydict! { "ok" => false, "error_code" => "FLUSHED_BY_RECOVERY" },
         );

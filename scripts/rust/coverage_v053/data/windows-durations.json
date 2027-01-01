@@ -710,6 +710,11 @@
       "source": "issue 467 新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
+    "sw-core::test::i468_reboot_inflight": {
+      "seconds": 10.0,
+      "source": "issue 468 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::io_worker": {
       "seconds": 5.0,
       "source": "linux/run.tsv",

@@ -328,6 +328,18 @@ def test_wal_recreated_meta_schema_present() -> None:
     assert branches[0].get("x-behavior-change") == "BC-01"
 
 
+def test_command_aborted_reason_is_optional_and_closed() -> None:
+    """BC-55：`reason` 選填，只接受 `reboot`。"""
+    from jsonschema import ValidationError
+
+    validator = _wal_validator()
+    base = {"event": "command_aborted_in_flight", "confirmed_tx_bytes": 15, "tx_outcome": "complete"}
+    validator.validate(_wal_meta_record(base))
+    validator.validate(_wal_meta_record({**base, "reason": "reboot"}))
+    with pytest.raises(ValidationError):
+        validator.validate(_wal_meta_record({**base, "reason": "other"}))
+
+
 def test_wal_recreated_range_positive() -> None:
     validator = _wal_validator()
     base = {"event": RECREATED_EVENT, "reason": "external_unlink", "previous_identity": "2049:131073"}

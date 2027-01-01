@@ -418,6 +418,64 @@ fn j25_safety_identifies_overdue_work_and_respects_gates() {
     assert!(h.core.idle_work_overdue(now + 123));
     h.core.reprobe.inflight = true;
     assert!(!h.core.idle_work_overdue(now + 123));
+    // issue 468：已決定中止的前景命令還沒回報結束，再確認仍被它擋住，不是漏掉的工作。
+    h.core.reprobe.inflight = false;
+    let grant = h.core.new_grant(None);
+    h.core.foreground = Some(grant.clone());
+    assert!(h.core.idle_work_overdue(now + 123));
+    h.core.reboot_aborted = Some(grant.op_id);
+    assert!(!h.core.idle_work_overdue(now + 123));
+}
+
+/// 前景命令因重開而中止，正要回報結束；命令期間打的半行還在暫存中。回報事件的效果交給 `check`。
+fn i468_finish_aborted_command(frozen: bool, check: impl FnOnce(&support::CoreHarness, &[Effect])) {
+    let mut h = support::CoreHarness::new(support::SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    let command = h.start_foreground_command("tail -f x");
+    h.rx(b"\r\nU-Boot 2024.04 (Oct 01 2024)\r\n");
+    h.input("c1", b"rm x");
+    // 推過開機靜默窗與 RX 靜默；不送 Tick，重探排程還沒動過。
+    h.clock.advance(Duration::from_secs(200));
+    assert!(h.core.reprobe_ready(h.clock.mono_ns()), "再確認只被前景命令擋住");
+    h.core.reboot_aborted = Some(command.op_id);
+    if frozen {
+        h.core.deps.registry.admission_gate().freeze();
+    }
+    let epoch = h.epoch();
+    let effects = h.feed(crate::mailbox::ControlEvent::OpFinished {
+        op_id: command.op_id,
+        epoch,
+        outcome: OpOutcome::AbortedByReboot { stdout: String::new(), last_rx_wal_seq: None },
+        after_rx_seq: None,
+    });
+    assert!(
+        effects.iter().any(|fx| matches!(fx, Effect::SettleTx { op_id, .. } if *op_id == command.op_id)),
+        "中止的命令照常結算"
+    );
+    check(&h, &effects);
+}
+
+fn i468_starts_probe(effects: &[Effect]) -> bool {
+    effects.iter().any(|fx| matches!(fx, Effect::StartLogin { .. }))
+}
+
+/// issue 468（BC-55）：探測在命令結束的同一個事件起跑；暫存的按鍵留在原處，不先送去給 fence 退回。
+#[test]
+fn i468_aborted_command_starts_the_probe_and_keeps_typed_keys() {
+    i468_finish_aborted_command(false, |h, effects| {
+        assert!(i468_starts_probe(effects), "探測立刻起跑");
+        assert!(!effects.iter().any(|fx| matches!(fx, Effect::HumanTx { .. })), "按鍵不得先送出");
+        assert_eq!(h.core.human_console().deferred_len_for("c1"), 4, "按鍵仍在暫存中");
+    });
+}
+
+/// 停機凍結期間和 `tick` 一樣不起跑探測。
+#[test]
+fn i468_aborted_command_does_not_probe_while_frozen() {
+    i468_finish_aborted_command(true, |_, effects| {
+        assert!(!i468_starts_probe(effects), "停機凍結後不得再送 Enter");
+    });
 }
 
 #[test]

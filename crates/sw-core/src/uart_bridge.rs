@@ -1232,6 +1232,8 @@ pub struct RxShared {
     transfer_cancel_gen: AtomicU64,
     /// issue 297：daemon Shutdown 專用、單向的 RX 等待取消狀態；不與 login／transfer 世代共用。
     shutdown_waits_cancelled: AtomicBool,
+    /// issue 468（BC-55）：已證實板子重開、應中止等待的前景命令 op id（0＝無；op id 從 1 起且不重用）。
+    aborted_command_op: AtomicU64,
     /// 測試觀察：記錄 regex 等待入口，供 self-test nonce／prompt 等待的決定性同步。
     #[cfg(feature = "test-fakes")]
     regex_wait_starts: AtomicU64,
@@ -1678,6 +1680,7 @@ impl RxShared {
             run_cancel_gen: AtomicU64::new(0),
             transfer_cancel_gen: AtomicU64::new(0),
             shutdown_waits_cancelled: AtomicBool::new(false),
+            aborted_command_op: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
             regex_wait_starts: AtomicU64::new(0),
             #[cfg(feature = "test-fakes")]
@@ -3356,6 +3359,16 @@ impl RxShared {
         self.wake_all();
     }
 
+    /// issue 468（BC-55）：中止前景命令 `op_id` 的結果等待並喚醒它；只影響這一個 op，不送任何位元組。
+    pub(crate) fn abort_command_wait(&self, op_id: u64) {
+        self.aborted_command_op.store(op_id, Ordering::Release);
+        self.wake_all();
+    }
+
+    pub(crate) fn command_wait_aborted(&self, op_id: u64) -> bool {
+        self.aborted_command_op.load(Ordering::Acquire) == op_id
+    }
+
     /// issue 297：Phase 1 凍結 Shutdown RX 等待；狀態只會由 false 轉為 true。
     pub fn cancel_shutdown_waits(&self) {
         self.shutdown_waits_cancelled.store(true, Ordering::Release);
@@ -4834,6 +4847,12 @@ impl RxShared {
             .saturating_add(window.text_chars as u64)
     }
 
+    /// 這條連線目前已學到的完整提示符。
+    pub(crate) fn learned_prompt(&self) -> Option<String> {
+        let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.prompt_evidence.as_ref().map(|evidence| evidence.literal.clone())
+    }
+
     pub fn text_from(&self, from: u64) -> String {
         self.inner
             .lock()
@@ -5628,7 +5647,25 @@ impl RxShared {
         timeout: Duration,
         clock: &dyn Clock,
     ) -> Option<RxMatch> {
-        self.wait_for_match_from(from, timeout, clock, |text| re.search(text).is_some())
+        self.wait_for_match_from(from, timeout, clock, || false, |text| re.search(text).is_some())
+    }
+
+    /// 同 [`Self::wait_for_regex_from`]，但 [`Self::abort_command_wait`] 中止該 op 時立刻回 `None`。
+    pub(crate) fn wait_for_command_regex_from(
+        &self,
+        re: &PyRegex,
+        from: u64,
+        timeout: Duration,
+        clock: &dyn Clock,
+        op_id: u64,
+    ) -> Option<RxMatch> {
+        self.wait_for_match_from(
+            from,
+            timeout,
+            clock,
+            || self.command_wait_aborted(op_id),
+            |text| re.search(text).is_some(),
+        )
     }
 
     /// 等待 predicate 成功，或依指定期限重建截止水位 snapshot。
@@ -5675,7 +5712,7 @@ impl RxShared {
     ) -> SnapshotWaitResult<T> {
         self.wait_for_snapshot_until_from_inner(
             from, deadline, human_tx_before, watermark_before, clock, None, matches, no_prompt_evidence,
-            op_always_authorized,
+            op_always_authorized, || false,
         )
     }
 
@@ -5706,10 +5743,11 @@ impl RxShared {
         matches: impl FnMut(&RxSnapshot) -> Option<T>,
         evidence_of: impl Fn(&T) -> Option<&str>,
         authority: impl Fn() -> OpAuthority,
+        aborted: impl Fn() -> bool,
     ) -> SnapshotWaitResult<T> {
         self.wait_for_snapshot_until_from_inner(
             from, deadline, human_tx_before, watermark_before, clock, quiet, matches, evidence_of,
-            authority,
+            authority, aborted,
         )
     }
 
@@ -5725,6 +5763,7 @@ impl RxShared {
         mut matches: impl FnMut(&RxSnapshot) -> Option<T>,
         evidence_of: impl Fn(&T) -> Option<&str>,
         authority: impl Fn() -> OpAuthority,
+        aborted: impl Fn() -> bool,
     ) -> SnapshotWaitResult<T> {
         let events = self.subscribe_rx_events(clock);
         #[cfg(feature = "test-fakes")]
@@ -5748,6 +5787,10 @@ impl RxShared {
         #[cfg(feature = "test-fakes")]
         let mut publication_pending_at = None;
         loop {
+            // 喚醒來源在迴圈之前已訂閱：旗標先寫入再喚醒，檢查之後才中止也會立刻醒來。
+            if aborted() {
+                return SnapshotWaitResult::Aborted;
+            }
             let mut human = self
                 .actor_dispatch_gate
                 .state
@@ -6203,6 +6246,10 @@ impl RxShared {
         {
             hook();
         }
+        // issue 468：期限到的同時已決定中止，以中止為準；之後不論命令端會走哪個逾時出口都一樣。
+        if aborted() {
+            return SnapshotWaitResult::Aborted;
+        }
         SnapshotWaitResult::TimedOut {
             last_snapshot: Some(deadline_snapshot),
             observation,
@@ -6220,7 +6267,7 @@ impl RxShared {
     where
         F: Fn(&str) -> bool,
     {
-        self.wait_for_match_from(from, timeout, clock, matches)
+        self.wait_for_match_from(from, timeout, clock, || false, matches)
     }
 
     fn wait_for_match_from<F>(
@@ -6228,6 +6275,7 @@ impl RxShared {
         from: u64,
         timeout: Duration,
         clock: &dyn Clock,
+        aborted: impl Fn() -> bool,
         matches: F,
     ) -> Option<RxMatch>
     where
@@ -6274,6 +6322,9 @@ impl RxShared {
 
         let mut window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         while clock.mono_ns() < deadline {
+            if aborted() {
+                return None;
+            }
             let snapshot = window.text_from(from).to_string();
             #[cfg(feature = "test-fakes")]
             regex_wait_base.store(from.max(window.trimmed), Ordering::Release);
@@ -6501,6 +6552,8 @@ pub enum SnapshotWaitResult<T> {
         last_snapshot: Option<RxSnapshot>,
         observation: Option<LineDecisionObservation>,
     },
+    /// [`RxShared::abort_command_wait`]（issue 468）；只有命令完成等待會出現。
+    Aborted,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -10883,7 +10936,7 @@ mod issue264_half_line_tests {
         let (finished, result) = crossbeam_channel::bounded(1);
         let waiter = std::thread::spawn(move || {
             let found = waiting_rx.wait_for_match_from(0, Duration::from_secs(120),
-                &*waiting_clock, |_| false);
+                &*waiting_clock, || false, |_| false);
             finished.send(found.is_some()).unwrap();
         });
         // 期限與訂閱已建立才推進；邏輯期限長於保護時間，真實逾時不能掩蓋漏訂閱。
