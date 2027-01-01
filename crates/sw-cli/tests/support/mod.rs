@@ -2031,6 +2031,14 @@ impl TestEnv {
         self
     }
 
+    /// 下一次建立目錄連結失敗（之後恢復正常）。
+    pub fn with_next_dir_link_failing(mut self) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.fail_next_dir_link();
+        self.fs = faulty;
+        self
+    }
+
     /// 所有 `with_fs_fault_write_suffix*` 實際觸發失敗的累計次數。
     pub fn fs_write_fault_hits(&self) -> usize {
         self.write_fault_trackers

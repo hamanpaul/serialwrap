@@ -98,6 +98,7 @@ pub struct FaultFs {
     write_target_fault_hits: Mutex<usize>,
     write_target_fault_partial: std::sync::atomic::AtomicBool,
     dir_links_are_copies: std::sync::atomic::AtomicBool,
+    next_dir_link_fails: std::sync::atomic::AtomicBool,
     remove_fault_suffix: Mutex<Option<String>>,
     copy_tree_fault: Mutex<bool>,
     mkdirs_fault_suffix: Mutex<Option<String>>,
@@ -131,6 +132,7 @@ impl FaultFs {
             write_target_fault_hits: Mutex::new(0),
             write_target_fault_partial: std::sync::atomic::AtomicBool::new(false),
             dir_links_are_copies: std::sync::atomic::AtomicBool::new(false),
+            next_dir_link_fails: std::sync::atomic::AtomicBool::new(false),
             remove_fault_suffix: Mutex::new(None),
             copy_tree_fault: Mutex::new(false),
             mkdirs_fault_suffix: Mutex::new(None),
@@ -180,6 +182,11 @@ impl FaultFs {
     /// `symlink_or_copy_dir` 一律改為複製（沒有建立 symlink 權限的 Windows）。
     pub fn copy_instead_of_dir_links(&self) {
         self.dir_links_are_copies.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 下一次 `symlink_or_copy_dir` 回 `Io` 錯誤，之後恢復正常。
+    pub fn fail_next_dir_link(&self) {
+        self.next_dir_link_fails.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// 寫入故障實際觸發的次數。
@@ -464,6 +471,9 @@ impl crate::fs_ops::FsOps for FaultFs {
         link: &Path,
         target: &Path,
     ) -> PalResult<crate::fs_ops::LinkKind> {
+        if self.next_dir_link_fails.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(PalError::plain(PalErrorKind::Io, "fake dir link fault"));
+        }
         if self.dir_links_are_copies.load(std::sync::atomic::Ordering::SeqCst) {
             self.inner.copy_tree(target, link)?;
             return Ok(crate::fs_ops::LinkKind::Copied);

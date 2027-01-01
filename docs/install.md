@@ -84,7 +84,7 @@ serialwrap.exe doctor
 | 切換監管模式 | `serialwrap supervision-mode set <MODE>` |
 | 回到上一版安裝包 | `serialwrap setup --rollback` |
 
-退回段落：`setup --rollback` 會一併還原 minicom wrapper（`serialwrap-minicom`、`serialwrap-minicom-broker`、`serialwrap-minicom-raw`）與 agent skill，內容回到升級前；profile 則保留目前內容（已遷移的欄位不會退回）。升級後你改過的檔案保留不動（內容與權限都不變），並在 stderr 列出；升級前不存在、也沒被改過的 wrapper 會被移除。只有從 Rust 1.0.0 之後的版本升級時建立的備份才含這些檔；較舊的備份沒有，wrapper 與 skill 維持目前內容，並在 stderr 印一行說明。升級失敗的自動還原也會把這些檔換回動手前的樣子；有檔案換不回去時只在 stderr 說明，daemon 照常還原。
+退回段落：`setup --rollback` 會一併還原 minicom wrapper（`serialwrap-minicom`、`serialwrap-minicom-broker`、`serialwrap-minicom-raw`）與 agent skill，內容回到升級前；profile 則保留目前內容（已遷移的欄位不會退回）。升級後你改過的檔案保留不動（內容與權限都不變），並在 stderr 列出；升級前不存在、也沒被改過的 wrapper 會被移除。`~/.agents/skills/serialwrap` 若原本是你自己的目錄或連結，升級會把它換掉，退回時整個換回來。只有升級到 1.0.0 之後的版本時建立的備份才含這些檔；較舊的備份沒有，wrapper 與 skill 維持目前內容，並在 stderr 印一行說明。升級失敗的自動還原也會把這些檔換回動手前的樣子；有檔案換不回去時只在 stderr 說明，daemon 照常還原。
 
 `<MODE>` 為 `on-demand`、`systemd-user`、`systemd-system`、`windows-task` 或 `windows-service`。多人共用的機器請先讀 [Agent 權限模型](rust-refactor/deploy/agent-permission-model.md)。
 

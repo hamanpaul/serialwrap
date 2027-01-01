@@ -85,6 +85,47 @@ fn write_old_assets(t: &TestEnv, with_wrappers: bool) {
     for name in SKILLS {
         t.write_file(&skill_dir(t).join(name), &old_skill(name));
     }
+    // 舊版的 setup 也建立過 skill 連結（沒有權限時是整份複製）。
+    std::fs::create_dir_all(skill_link(t).parent().unwrap()).unwrap();
+    t.platform().fs.symlink_or_copy_dir(&skill_link(t), &skill_dir(t)).unwrap();
+}
+
+/// 一個位置的完整內容：連結目標，或目錄內每個檔案。
+fn snapshot(path: &Path) -> Vec<(String, Vec<u8>)> {
+    if path.is_symlink() {
+        return vec![("->".into(), std::fs::read_link(path).unwrap().to_string_lossy().into_owned().into_bytes())];
+    }
+    let Ok(entries) = std::fs::read_dir(path) else { return Vec::new() };
+    let mut found: Vec<_> = entries.map(|entry| entry.unwrap().path()).map(|file| (file.file_name().unwrap().to_string_lossy().into_owned(), read(&file))).collect();
+    found.sort();
+    found
+}
+
+/// 使用者自己放在 skill 連結位置的東西。
+#[derive(Clone, Copy, Debug)]
+enum Own {
+    Nothing,
+    Directory,
+    Link,
+}
+
+const OWN: [Own; 3] = [Own::Nothing, Own::Directory, Own::Link];
+
+fn put_own(t: &TestEnv, own: Own) {
+    let link = skill_link(t);
+    t.platform().fs.remove_tree(&link).unwrap();
+    match own {
+        Own::Nothing => {}
+        Own::Directory => {
+            t.write_file(&link.join(SKILLS[0]), b"my own skill\n");
+            t.write_file(&link.join("notes.md"), b"my notes\n");
+        }
+        Own::Link => {
+            let mine = t.home().join("my-skill");
+            t.write_file(&mine.join(SKILLS[0]), b"my own skill\n");
+            t.platform().fs.symlink_or_copy_dir(&link, &mine).unwrap();
+        }
+    }
 }
 
 fn upgrade(t: &TestEnv) {
@@ -491,4 +532,206 @@ fn i486_unreadable_wrapper_is_skipped_on_rollback() {
     for (name, _) in &WRAPPERS[1..] {
         assert_eq!(read(&wrapper_path(&t, name)), old_wrapper(name));
     }
+}
+
+/// 每一列都跑完再一次回報，不在第一列就停。
+fn all_rows<T: std::fmt::Debug>(rows: impl IntoIterator<Item = T>, check: impl Fn(&T) -> Result<(), String>) {
+    let failed: Vec<_> = rows.into_iter().filter_map(|row| check(&row).err().map(|why| format!("{row:?}：{why}"))).collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+fn show(files: &[(String, Vec<u8>)]) -> String {
+    files.iter().map(|(name, bytes)| format!("{name}={:?}", String::from_utf8_lossy(bytes).chars().take(40).collect::<String>())).collect::<Vec<_>>().join(", ")
+}
+
+fn same(what: &str, now: &[(String, Vec<u8>)], before: &[(String, Vec<u8>)]) -> Result<(), String> {
+    if now == before { Ok(()) } else { Err(format!("{what} 不同：現在 [{}]，原本 [{}]", show(now), show(before))) }
+}
+
+/// 還沒寫任何 wrapper 或 skill 就失敗：自動還原不得動這些檔案，也不得動使用者自己放的 skill 目錄或連結。
+#[test]
+fn i486_early_failure_leaves_assets_untouched() {
+    all_rows(OWN, |own| {
+        let t = upgrade_env(false, OLD_VERSION).with_restart_on_failure().with_fs_next_write_halfway("profiles/default.yaml");
+        write_old_assets(&t, true);
+        put_own(&t, *own);
+        let before = (snapshot(&skill_link(&t)), snapshot(&skill_dir(&t)));
+        let since = t.fs_mutations().len();
+        let (rc, out, err) = t.run_from_bundle(&["setup"]);
+        assert_eq!(rc, 2, "{own:?}：{out}\n{err}");
+        assert!(t.fs_write_fault_hits() >= 1, "前提：profile 寫入失敗");
+        assert_eq!(json(&out)["update"]["reverted"], true, "{own:?}：{out}\n{err}");
+        let writes = t.fs_mutations()[since..].to_vec();
+        same("agent 位置", &snapshot(&skill_link(&t)), &before.0)?;
+        same("data 目錄", &snapshot(&skill_dir(&t)), &before.1)?;
+        let paths = [t.home().join(".local/bin"), skill_dir(&t), skill_link(&t)];
+        let touched: Vec<_> = writes.into_iter().filter(|item| {
+            let path = item.split_once(':').map_or("", |(_, path)| path);
+            paths.iter().any(|dir| Path::new(path).starts_with(dir))
+        }).collect();
+        if touched.is_empty() { Ok(()) } else { Err(format!("沒有改過的檔案不得重寫 {touched:?}")) }
+    });
+}
+
+/// wrapper 與 skill 都寫完之後才失敗：skill 位置回到動手前的樣子，包含使用者自己放的其他檔案。
+#[test]
+fn i486_late_failure_puts_the_users_skill_back() {
+    all_rows(OWN, |own| {
+        let t = upgrade_env(false, OLD_VERSION).with_restart_on_failure();
+        write_old_assets(&t, true);
+        put_own(&t, *own);
+        let before = (snapshot(&skill_link(&t)), snapshot(&skill_dir(&t)));
+        let (rc, out, err) = t.run_from_bundle(&["setup"]);
+        assert_eq!(rc, 2, "{own:?}：{out}\n{err}");
+        assert_eq!(json(&out)["update"]["reverted"], true, "{own:?}：{out}\n{err}");
+        assert!(t.fs_mutations().iter().any(|item| *item == format!("write_file:{}", skill_dir(&t).join(SKILLS[0]).display())), "前提：寫過 skill");
+        same("agent 位置", &snapshot(&skill_link(&t)), &before.0)?;
+        same("data 目錄", &snapshot(&skill_dir(&t)), &before.1)
+    });
+}
+
+/// 換掉連結時做到一半（舊的刪了、新的沒建成）就失敗：一樣回到動手前的樣子。
+#[test]
+fn i486_failure_while_relinking_puts_the_users_skill_back() {
+    all_rows(OWN, |own| {
+        let t = upgrade_env(false, OLD_VERSION).with_restart_on_failure();
+        write_old_assets(&t, true);
+        put_own(&t, *own);
+        let before = (snapshot(&skill_link(&t)), snapshot(&skill_dir(&t)));
+        let t = t.with_next_dir_link_failing();
+        let (rc, out, err) = t.run_from_bundle(&["setup"]);
+        assert_eq!(rc, 2, "{own:?}：{out}\n{err}");
+        assert!(out.contains("建立 skill link"), "前提：建立連結失敗：{out}");
+        assert_eq!(json(&out)["update"]["reverted"], true, "{own:?}：{out}\n{err}");
+        same("agent 位置", &snapshot(&skill_link(&t)), &before.0)?;
+        same("data 目錄", &snapshot(&skill_dir(&t)), &before.1)
+    });
+}
+
+/// 升級成功會換掉使用者自己放的東西（1.0.0 起就是如此）；退回時換回來。
+#[test]
+fn i486_rollback_returns_the_users_own_skill() {
+    all_rows(OWN, |own| {
+        let t = upgrade_env(false, CURRENT_VERSION);
+        write_old_assets(&t, true);
+        put_own(&t, *own);
+        let before = (snapshot(&skill_link(&t)), snapshot(&skill_dir(&t)));
+        upgrade(&t);
+        assert_eq!(read(&skill_link(&t).join(SKILLS[0])), embedded_skill(SKILLS[0]), "前提：已換成新版");
+        let (rc, out, err) = rollback(&t, false);
+        assert_eq!(rc, 0, "{own:?}：{out}\n{err}");
+        same("agent 位置", &snapshot(&skill_link(&t)), &before.0)?;
+        same("data 目錄", &snapshot(&skill_dir(&t)), &before.1)
+    });
+}
+
+/// 升級後使用者把 skill 位置換成自己的：退回時不動它並說明，data 目錄照樣退回。
+#[test]
+fn i486_skill_location_replaced_after_the_upgrade_is_kept() {
+    // 升級前的樣子：None 是舊版 setup 建立的連結。原本是目錄時逐檔比對，由複製模式的測試涵蓋。
+    let rows = [
+        (None, Own::Directory),
+        (None, Own::Link),
+        (Some(Own::Nothing), Own::Directory),
+        (Some(Own::Nothing), Own::Link),
+        (Some(Own::Link), Own::Directory),
+    ];
+    all_rows(rows, |(original, own)| {
+        let t = upgrade_env(false, CURRENT_VERSION);
+        write_old_assets(&t, true);
+        if let Some(original) = original {
+            put_own(&t, *original);
+        }
+        upgrade(&t);
+        put_own(&t, *own);
+        t.write_file(&skill_link(&t).join("after.md"), b"written after the upgrade\n");
+        let mine = snapshot(&skill_link(&t));
+        let (rc, out, err) = rollback(&t, false);
+        assert_eq!(rc, 0, "{out}\n{err}");
+        same("agent 位置", &snapshot(&skill_link(&t)), &mine)?;
+        if !err.replace('\\', "/").contains(".agents/skills/serialwrap") {
+            return Err(format!("沒有說明保留了什麼：{err}"));
+        }
+        assert_eq!(read(&skill_dir(&t).join(SKILLS[0])), old_skill(SKILLS[0]), "data 目錄照樣退回");
+        Ok(())
+    });
+}
+
+/// 沒有連結權限時 skill 有兩份。兩份各改了什麼 × 升級成功後退回或升級失敗：各自換回，不互相覆蓋。
+#[test]
+fn i486_both_skill_copies_are_restored_separately() {
+    let data: fn(&TestEnv) -> PathBuf = skill_dir;
+    let agent: fn(&TestEnv) -> PathBuf = skill_link;
+    let edits = [("只改 data", vec![data]), ("只改 agent", vec![agent]), ("兩份都改", vec![data, agent])];
+    let rows = edits.into_iter().flat_map(|(name, dirs)| {
+        [false, true].into_iter().flat_map(move |fails| { let dirs = dirs.clone(); [false, true].map(move |notes| (name, dirs.clone(), fails, notes)) })
+    });
+    all_rows(rows.map(|(name, dirs, fails, notes)| Row { name, dirs, fails, notes }), |row| {
+        let t = upgrade_env(true, if row.fails { OLD_VERSION } else { CURRENT_VERSION }).with_dir_links_copied();
+        let t = if row.fails { t.with_restart_on_failure() } else { t };
+        write_old_assets(&t, false);
+        assert!(!skill_link(&t).is_symlink(), "前提：連結是複製的目錄");
+        for dir in &row.dirs {
+            let dir = dir(&t);
+            t.write_file(&dir.join(SKILLS[0]), format!("edited in {}\n", dir.display()).as_bytes());
+        }
+        if row.notes {
+            t.write_file(&skill_link(&t).join("notes.md"), b"my notes\n");
+        }
+        let before = (snapshot(&skill_link(&t)), snapshot(&skill_dir(&t)));
+        let (rc, out, err) = t.run_from_bundle(&["setup"]);
+        assert_eq!(rc, if row.fails { 2 } else { 0 }, "{out}\n{err}");
+        if !row.fails {
+            assert_eq!(read(&skill_link(&t).join(SKILLS[0])), embedded_skill(SKILLS[0]), "前提：已換成新版");
+            let (rc, out, err) = rollback(&t, true);
+            assert_eq!(rc, 0, "{out}\n{err}");
+        }
+        same("agent 位置", &snapshot(&skill_link(&t)), &before.0)?;
+        same("data 目錄", &snapshot(&skill_dir(&t)), &before.1)
+    });
+}
+
+struct Row {
+    name: &'static str,
+    dirs: Vec<fn(&TestEnv) -> PathBuf>,
+    fails: bool,
+    notes: bool,
+}
+
+impl std::fmt::Debug for Row {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}，升級{}{}", self.name, if self.fails { "失敗" } else { "成功後退回" }, if self.notes { "，agent 目錄另有使用者的檔" } else { "" })
+    }
+}
+
+/// 升級後兩份都改過、退回又失敗：兩份都回到退回前的樣子。
+#[test]
+fn i486_failed_rollback_keeps_edits_in_both_copies() {
+    let t = upgrade_env(true, CURRENT_VERSION).with_dir_links_copied();
+    write_old_assets(&t, false);
+    upgrade(&t);
+    t.write_file(&skill_dir(&t).join(SKILLS[0]), b"edited in the data directory\n");
+    t.write_file(&skill_link(&t).join(SKILLS[0]), b"edited in the agent directory\n");
+    let before = (snapshot(&skill_link(&t)), snapshot(&skill_dir(&t)));
+    let t = t.with_fs_next_write_halfway(&format!("serialwrap/skill/{}", SKILLS[1]));
+    let (rc, out, err) = rollback(&t, true);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert!(t.fs_write_fault_hits() >= 1, "前提：寫入失敗");
+    let checks = [same("agent 位置", &snapshot(&skill_link(&t)), &before.0), same("data 目錄", &snapshot(&skill_dir(&t)), &before.1)];
+    let failed: Vec<_> = checks.into_iter().filter_map(Result::err).collect();
+    assert!(failed.is_empty(), "{}\n{err}", failed.join("\n"));
+}
+
+/// 備份沒有記錄 skill 位置的原狀態：不碰它，其他檔案照常退回。
+#[test]
+fn i486_backup_without_the_skill_location_leaves_it_alone() {
+    let t = upgrade_env(false, CURRENT_VERSION);
+    write_old_assets(&t, true);
+    upgrade(&t);
+    edit_record(&t, |record| record.replacen("\"skill_link\"", "\"skill_link_from_other_version\"", 1));
+    let before = snapshot(&skill_link(&t));
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    same("agent 位置", &snapshot(&skill_link(&t)), &before).unwrap();
+    assert_eq!(read(&skill_dir(&t).join(SKILLS[0])), old_skill(SKILLS[0]));
 }
