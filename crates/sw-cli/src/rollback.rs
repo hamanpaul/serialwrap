@@ -2477,7 +2477,10 @@ fn execute_change_with_restore(
     crash_if("stop_supervisor:after_effect");
 
     journal.step = JournalStep::ConfirmReleased;
-    if let Err(error) = write_journal(ctx, &root, &journal) { return journal_failure(report, StepName::ConfirmReleased, "confirm_released", error); }
+    if let Err(error) = write_journal(ctx, &root, &journal) {
+        let failed = journal_failure(report, StepName::ConfirmReleased, "confirm_released", error);
+        return finish_early_failure(ctx, &root, failed, &mut held, &original, legacy_stopped.as_ref(), &old_mode, true);
+    }
     crash_if("confirm_released:before_effect");
     match confirm_released(ctx, &endpoint, daemon.as_ref()) {
         Ok(holders_status) => {
@@ -2490,8 +2493,8 @@ fn execute_change_with_restore(
         }
         Err(failure) => {
             fail_report(&mut report, StepName::ConfirmReleased, failure);
-            release_held(ctx, &mut held, original.supervisor.enabled);
-            annotate_legacy(&mut report, legacy_stopped.as_ref(), &old_mode, true);
+            // R4：仍有程式占用序列埠或無法確認原 daemon 已結束，不啟動第二個 daemon，只說明。
+            let report = finish_early_failure(ctx, &root, report, &mut held, &original, legacy_stopped.as_ref(), &old_mode, false);
             drop(lock);
             return report;
         }
@@ -2501,16 +2504,17 @@ fn execute_change_with_restore(
     let backup_dir = allocate_backup_dir(ctx, &root, from.as_deref(), &manifest.bundle_version);
     journal.step = JournalStep::BackupStarted;
     journal.backup_dir = Some(backup_dir.to_string_lossy().into_owned());
-    if let Err(error) = write_journal(ctx, &root, &journal) { return journal_failure(report, StepName::BackupAndSwitch, "backup_started", error); }
+    if let Err(error) = write_journal(ctx, &root, &journal) {
+        let failed = journal_failure(report, StepName::BackupAndSwitch, "backup_started", error);
+        return finish_early_failure(ctx, &root, failed, &mut held, &original, legacy_stopped.as_ref(), &old_mode, true);
+    }
     crash_if("backup_started:before_effect");
     let backup = match backup_state_before(ctx, &root, &backup_dir, sup.clone(), restore_previous.map(|set| set.dir.as_path())) {
         Ok(backup) => backup,
         Err(error) => {
             let mut failed = layout_failure(op, from.clone(), manifest.bundle_version.clone(), StepName::BackupAndSwitch, "update_journal", error);
             failed.reason = Some("journal_write_failed".into());
-            release_held(ctx, &mut held, original.supervisor.enabled);
-            annotate_legacy(&mut failed, legacy_stopped.as_ref(), &old_mode, true);
-            return failed;
+            return finish_early_failure(ctx, &root, failed, &mut held, &original, legacy_stopped.as_ref(), &old_mode, true);
         }
     };
     report.backup_dir = Some(backup.dir.clone());
@@ -2519,7 +2523,10 @@ fn execute_change_with_restore(
     journal.step = JournalStep::BackupComplete;
     let manifest_hash = hash_path(ctx, &backup.dir.join("manifest.json")).unwrap_or_default();
     journal.backup_manifest_sha256 = Some(manifest_hash.clone());
-    if let Err(error) = write_journal(ctx, &root, &journal) { return journal_failure(report, StepName::BackupAndSwitch, "backup_complete", error); }
+    if let Err(error) = write_journal(ctx, &root, &journal) {
+        let failed = journal_failure(report, StepName::BackupAndSwitch, "backup_complete", error);
+        return finish_early_failure(ctx, &root, failed, &mut held, &original, legacy_stopped.as_ref(), &old_mode, true);
+    }
     let mut backup_detail = PyDict::new();
     backup_detail.insert("backup_dir", str_value(backup.dir.display().to_string()));
     backup_detail.insert("manifest_sha256", str_value(manifest_hash));
@@ -2538,8 +2545,8 @@ fn execute_change_with_restore(
     ) {
         let failure = stop_failure_to_op(&error, "update_confirm_released", &backup_handoff_chain);
         fail_report(&mut report, StepName::ConfirmReleased, failure);
-        release_held(ctx, &mut held, original.supervisor.enabled);
-        annotate_legacy(&mut report, legacy_stopped.as_ref(), &old_mode, true);
+        // R4：無法確認原 daemon 已結束，不啟動第二個 daemon，只說明。
+        let report = finish_early_failure(ctx, &root, report, &mut held, &original, legacy_stopped.as_ref(), &old_mode, false);
         clear_journal(ctx, &root, &journal);
         drop(lock);
         return report;
@@ -5315,6 +5322,71 @@ impl crate::legacy_handoff::LegacyPersist for JournalPersist<'_> {
 }
 
 /// OD-48 D6：legacy 停止後的失敗，在報告加上 `legacy_daemon_stopped`、`restored` 與啟動指令。
+/// issue 500：原本的 daemon 已由這次動作停止、還沒切換版本（journal 步驟在 `EntriesSwitching` 之前）就失敗時的收尾。
+///
+/// - legacy daemon 已停止，或動作開始前 daemon 就沒有在執行：只撤銷自動啟動的暫停（R2／R3，legacy 照舊附啟動方式）。
+/// - `may_restart` 為 false（仍有占用或無法確認原 daemon 已結束）：撤銷暫停，不啟動第二個 daemon，輸出說明 daemon 停著（R4）。
+/// - 其餘：重用 `recover_journal` 的還原流程（它接手同一個 hold 並撤銷一次），以原本的版本與監管方式啟動回來（R1）；
+///   成功時標示 `reverted` 並清掉 journal（R6），失敗時保留原本的錯誤、journal 與說明（R5）。
+fn finish_early_failure(
+    ctx: &mut CliCtx<'_>,
+    root: &InstallRoot,
+    mut report: UpdateReport,
+    held: &mut HeldAutostart,
+    original: &OriginalSnapshot,
+    legacy_stopped: Option<&crate::legacy_handoff::LegacyStopped>,
+    old_mode: &SupervisionMode,
+    may_restart: bool,
+) -> UpdateReport {
+    if legacy_stopped.is_some() || original.daemon.is_none() {
+        release_held(ctx, held, original.supervisor.enabled);
+        annotate_legacy(&mut report, legacy_stopped, old_mode, true);
+        return report;
+    }
+    let recovery = if may_restart { recover_journal(ctx, root) } else { None };
+    match recovery {
+        Some(recovery) if recovery.ok => {
+            report.reverted = true;
+            report.revert_pending = false;
+            add_step(&mut report, StepName::RevertToPrevious, true, recovery.restored);
+        }
+        Some(recovery) if recovery.reason.as_deref() == Some("journal_cleanup_failed") => {
+            // daemon 已啟動回來，只是 install-journal.json 清不掉；下一次 setup 的 recovery 會再確認並清除。
+            report.reverted = true;
+            report.revert_pending = false;
+            add_step(&mut report, StepName::RevertToPrevious, true, recovery.restored);
+            report.detail.insert("journal_kept", PyValue::Bool(true));
+            report.detail.insert("message_detail", str_value("daemon 已啟動回來，但 install-journal.json 無法清除；下一次 setup 會再確認並清除"));
+        }
+        Some(recovery) => {
+            report.revert_pending = true;
+            let mut detail = PyDict::new();
+            if let Some(code) = recovery.error_code { detail.insert("error_code", str_value(code)); }
+            if let Some(reason) = recovery.reason.as_ref() { detail.insert("reason", str_value(reason.clone())); }
+            if let Some(message) = recovery.message.as_ref() { detail.insert("message", str_value(message.clone())); }
+            report.revert_error = Some(detail);
+            note_daemon_left_stopped(&mut report.detail, old_mode, "原本的 daemon 已由這次動作停止，重新啟動失敗，daemon 目前停著；install-journal.json 已保留，下一次 setup 會還原");
+        }
+        None => {
+            release_held(ctx, held, original.supervisor.enabled);
+            let why = if may_restart {
+                "原本的 daemon 已由這次動作停止，找不到 install-journal.json 可供還原，daemon 目前停著"
+            } else {
+                "原本的 daemon 已由這次動作停止，仍有程式占用序列埠或無法確認其已結束，未啟動第二個 daemon，daemon 目前停著；處理占用後請依 restart_hint 啟動"
+            };
+            note_daemon_left_stopped(&mut report.detail, old_mode, why);
+        }
+    }
+    ctx.autostart_lock.take();
+    report
+}
+
+fn note_daemon_left_stopped(detail: &mut PyDict, mode: &SupervisionMode, why: &str) {
+    detail.insert("daemon_stopped", PyValue::Bool(true));
+    detail.insert("restart_hint", str_value(if *mode == SupervisionMode::OnDemand { "serialwrap daemon start" } else { "serialwrap service start" }));
+    detail.insert("message_detail", str_value(why));
+}
+
 fn annotate_legacy(report: &mut UpdateReport, legacy: Option<&crate::legacy_handoff::LegacyStopped>, original_mode: &SupervisionMode, restored: bool) {
     if let Some(legacy) = legacy {
         crate::legacy_handoff::annotate_failure(&mut report.detail, true, restored, original_mode, &legacy.argv);
