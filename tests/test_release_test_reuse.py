@@ -20,15 +20,21 @@ pytestmark = [pytest.mark.posix_only]  # 這兩個 job 只在 Linux runner 執�
 
 # 假的 gh：與真的相同，--jq 由 jq 處理；失敗時也把錯誤內容印到 stdout。
 FAKE_GH = """#!/usr/bin/env bash
+[ "$1" = api ] && [ "$3" = --jq ] || exit 64
+case "$2" in
+  */actions/runs/*) jq -er --arg id "${2##*/}" '.[$id]' "$FAKE_DIR/runs" | jq -r "$4"; exit "${PIPESTATUS[0]}" ;;
+esac
 printf '%s\\n' "$@" > "$FAKE_DIR/args"
 if [ -e "$FAKE_DIR/fail" ]; then cat "$FAKE_DIR/fail"; exit 1; fi
-[ "$1" = api ] && [ "$3" = --jq ] || exit 64
 jq -r "$4" "$FAKE_DIR/response"
 """
 
 
 def _jobs(name: str) -> dict:
     return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))["jobs"]
+
+
+PR_TESTS = {"path": ".github/workflows/tests.yml", "event": "pull_request"}
 
 
 def _artifact(run_id=700, **overrides):
@@ -51,11 +57,15 @@ def lookup(tmp_path):
     step = _jobs("release.yml")["classify-tag"]["steps"][-1]
     assert step["id"] == "reuse-tests"
 
-    def run(artifacts=(), *, failure: str | None = None) -> str:
+    def run(artifacts=(), *, failure: str | None = None, runs: dict | None = None) -> str:
+        runs = {"700": PR_TESTS, "701": PR_TESTS} if runs is None else runs
+        (fake / "runs").write_text(json.dumps(runs), encoding="utf-8")
         (fake / "response").write_text(json.dumps({"total_count": len(artifacts), "artifacts": list(artifacts)}), encoding="utf-8")
         if failure is not None:
             (fake / "fail").write_text(failure, encoding="utf-8")
         out, summary = tmp_path / "out", tmp_path / "summary"
+        for path in (out, summary):
+            path.unlink(missing_ok=True)
         env = {**os.environ, "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}", "FAKE_DIR": str(fake), "GH_TOKEN": "secret-token-value",
                "GITHUB_REPOSITORY": "owner/repo", "GITHUB_OUTPUT": str(out), "GITHUB_STEP_SUMMARY": str(summary)}
         # GitHub 執行沒有指定 shell 的 run 步驟時，用的就是 bash -e。
@@ -84,6 +94,16 @@ def test_same_content_that_passed_is_reused(lookup):
 ], ids=["no_record", "expired", "from_fork", "deleted_fork", "unknown_repository", "no_run"])
 def test_full_tests_without_a_usable_record(lookup, artifacts):
     assert lookup(artifacts) == "reuse=false\n"
+
+
+@pytest.mark.process_rpc
+@pytest.mark.parametrize("run", [
+    PR_TESTS | {"path": ".github/workflows/other.yml"}, PR_TESTS | {"event": "push"}, {}, None,
+], ids=["other_workflow", "not_a_pull_request", "unknown_origin", "run_lookup_failed"])
+def test_record_must_come_from_the_pull_request_tests(lookup, run):
+    runs = {} if run is None else {"700": run}
+    assert lookup([_artifact()], runs=runs) == "reuse=false\n"
+    assert lookup([_artifact(), _artifact(701)], runs={**runs, "701": PR_TESTS}) == "reuse=true\n"
 
 
 @pytest.mark.process_rpc

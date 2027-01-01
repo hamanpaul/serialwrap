@@ -194,6 +194,29 @@ fn i486_asset_absent_before_upgrade() {
     assert_eq!(read(&wrapper_path(&t, MISSING)), mine, "使用者改過的 wrapper 退回後必須保留");
 }
 
+/// 升級後使用者改過的檔案（升級前就存在）：退回後保留改過的內容並說明，沒改過的照樣換回舊版。
+#[test]
+fn i486_files_edited_after_the_upgrade_are_kept() {
+    let t = upgrade_env(false, CURRENT_VERSION);
+    write_old_assets(&t, true);
+    upgrade(&t);
+    let mine = b"edited after the upgrade\n";
+    let edited = [wrapper_path(&t, WRAPPERS[0].0), skill_dir(&t).join(SKILLS[0])];
+    for path in &edited {
+        t.write_file(path, mine);
+    }
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    for path in &edited {
+        assert_eq!(read(path), mine, "{} 應保留使用者改過的內容", path.display());
+        assert!(err.contains(&path.display().to_string()), "stderr 應說明保留的檔案：{err}");
+    }
+    for (name, _) in &WRAPPERS[1..] {
+        assert_eq!(read(&wrapper_path(&t, name)), old_wrapper(name));
+    }
+    assert_eq!(read(&skill_dir(&t).join(SKILLS[1])), old_skill(SKILLS[1]));
+}
+
 #[test]
 fn i486_profile_rule_unchanged() {
     let t = upgrade_env(false, CURRENT_VERSION);

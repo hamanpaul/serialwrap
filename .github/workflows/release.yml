@@ -67,16 +67,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         # 紀錄由 tests.yml 的 python-tests-passed 留下，名稱含實際測試的 tree，所以不必推論是哪個 PR、哪次執行。
-        # 只認本 repo 分支的執行（fork 可以改 workflow 上傳同名檔案）。查不到、過期、查詢失敗或逾時都照常跑完整測試。
+        # 只認本 repo 分支的執行（fork 可以改 workflow 上傳同名檔案），而且必須是 tests.yml 的 PR 執行。查不到、過期、查詢失敗或
+        # 逾時都照常跑完整測試。
         run: |
           reuse=false
+          run_id=""
           tree="$(git rev-parse 'HEAD^{tree}')"
-          if run_id="$(timeout 60 gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=python-tests-passed-$tree&per_page=100" \
-              --jq '[.artifacts[] | select(.expired == false and (.workflow_run.repository_id | type) == "number" and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id][0] // empty')" \
-              && [[ "$run_id" =~ ^[0-9]+$ ]]; then
-            reuse=true
-          else
-            run_id=""  # 查詢失敗時 gh 也會把錯誤內容印到 stdout
+          if candidates="$(timeout 60 gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=python-tests-passed-$tree&per_page=100" \
+              --jq '[.artifacts[] | select(.expired == false and (.workflow_run.repository_id | type) == "number" and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id] | unique | reverse | .[:5][]')"; then
+            for candidate in $candidates; do
+              if origin="$(timeout 30 gh api "repos/$GITHUB_REPOSITORY/actions/runs/$candidate" --jq '"\(.path) \(.event)"')" \
+                  && [ "$origin" = ".github/workflows/tests.yml pull_request" ]; then
+                reuse=true
+                run_id="$candidate"
+                break
+              fi
+            done
           fi
           echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
           echo "沿用 PR 的 Python 測試結果：$reuse（tree $tree，通過的執行：${run_id:-無}）" | tee -a "$GITHUB_STEP_SUMMARY"
