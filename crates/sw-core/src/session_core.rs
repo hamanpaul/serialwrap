@@ -8681,10 +8681,12 @@ impl SessionCore {
                 if self.stop.is_none() && self.pending_open_stop.is_none() && self.login_run.is_none() {
                     if let Some(rr) = &self.reboot_recovery {
                         deadlines.push(rr.deadline);
-                        let attempt = if boot_quiet_blocks_probe(&self.quiet, &self.profile, now) {
-                            self.quiet.boot_quiet_until
-                        } else { rr.next_attempt };
-                        deadlines.push(attempt.max(self.recovery_hold_until(rr)));
+                        if !self.human_tx_unsettled() {
+                            let attempt = if boot_quiet_blocks_probe(&self.quiet, &self.profile, now) {
+                                self.quiet.boot_quiet_until
+                            } else { rr.next_attempt };
+                            deadlines.push(attempt.max(self.recovery_hold_until(rr)));
+                        }
                     }
                 }
             }
@@ -8701,8 +8703,7 @@ impl SessionCore {
                 && !self.boot_lease_holds() && !self.bootloader_locked()
                 && !self.shutdown_requested && self.stop.is_none() && self.pending_open_stop.is_none()
                 && self.actor_open_path().is_none() && !self.ready_recover_in_flight()
-                && self.human.lane.in_flight().is_none() && self.human.lane.backlog_is_empty()
-                && !self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+                && !self.human_tx_unsettled()
             {
                 let mut at = self.reprobe.next_reprobe_at.or(self.first_reprobe_at).unwrap_or(now);
                 if boot_quiet_blocks_probe(&self.quiet, &self.profile, now) {
@@ -8739,7 +8740,7 @@ impl SessionCore {
             || (!self.boot_lease_holds() && self.state == SessionState::Recovering && self.recovering
                 && self.stop.is_none() && self.pending_open_stop.is_none() && self.login_run.is_none()
                 && self.reboot_recovery.as_ref().is_some_and(|rr| now >= rr.deadline
-                    || (!boot_quiet_blocks_probe(&self.quiet, &self.profile, now)
+                    || (!boot_quiet_blocks_probe(&self.quiet, &self.profile, now) && !self.human_tx_unsettled()
                         && now >= rr.next_attempt.max(self.recovery_hold_until(rr)))))
             || self.reprobe_due(now)
             || (self.is_passthrough() && self.state == SessionState::Attached && self.stop.is_none()
@@ -8749,13 +8750,19 @@ impl SessionCore {
                     >= (PASSTHROUGH_READY_QUIET_S * 1e9) as u64))
     }
 
+    /// human 輸入或回放還在寫入或排隊：探測要等它結算（`HumanTxCompleted` 之後重新評估）。
+    fn human_tx_unsettled(&self) -> bool {
+        self.human.lane.in_flight().is_some()
+            || !self.human.lane.backlog_is_empty()
+            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+    }
+
     /// 使用同一個純重探決策器檢查保底是否撿到工作；不移動產品的預算或退避。
     fn reprobe_due(&self, now: Mono) -> bool {
         if self.shutdown_requested || self.stop.is_some() || self.pending_open_stop.is_some()
             || self.actor_open_path().is_some() || self.ready_recover_in_flight()
             || self.boot_lease_holds() || self.bootloader_locked()
-            || self.human.lane.in_flight().is_some() || !self.human.lane.backlog_is_empty()
-            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
+            || self.human_tx_unsettled()
             || self.first_reprobe_at.is_some_and(|at| now < at)
             || self.foreground_reboot_aborted()
         { return false; }
@@ -8873,10 +8880,7 @@ impl SessionCore {
             return Vec::new();
         }
         self.sync_tcp_console_lease(now);
-        if self.human.lane.in_flight().is_some()
-            || !self.human.lane.backlog_is_empty()
-            || self.human.replay_hold.as_ref().is_some_and(|hold| !hold.revoked)
-        {
+        if self.human_tx_unsettled() {
             // 尚有人類 TX／回放未結算時，不排入自動 probe，也不提前移動退避期限。
             return Vec::new();
         }
@@ -12339,6 +12343,8 @@ impl SessionCore {
             return Vec::new();
         }
         let hold_until = self.reboot_recovery.as_ref().map_or(0, |rr| self.recovery_hold_until(rr));
+        // issue 483：human 輸入還沒結算時不送探測，否則換行會緊跟在沒有結束的半行後面。期限照算。
+        let human_tx_unsettled = self.human_tx_unsettled();
         let Some(rr) = self.reboot_recovery.as_mut() else {
             return Vec::new();
         };
@@ -12363,7 +12369,7 @@ impl SessionCore {
         if now >= rr.deadline {
             return self.finish_reboot_recovery_timeout(now);
         }
-        if quiet_blocks || now < rr.next_attempt.max(hold_until) {
+        if quiet_blocks || human_tx_unsettled || now < rr.next_attempt.max(hold_until) {
             return Vec::new();
         }
         rr.next_attempt = now.saturating_add(1_000_000_000);

@@ -964,10 +964,11 @@ fn i355_mixed_lines_and_fragment() {
     assert_actor_drop(h, HUMAN, "client_gone_fragment", 7, b"echo HA", "D13：結束時");
 }
 
-/// D14：line-buffer console 在登入 probe 窗口內輸入的整行，離線後照送（有無終止符皆視為完整行；CoreHarness）。
+/// D14：line-buffer console 在登入 probe 窗口內輸入的整行，離線後照送（CoreHarness）。沒有按 Enter 的半行見
+/// `i485_probe_input.rs` 的 `i485_typist_leaving_drops_half_line_with_record`（issue 493）。
 #[test]
 fn i355_line_console_probe_window_line_kept() {
-    for (input, command) in [(b"echo L\r".as_slice(), "echo L"), (b"echo M".as_slice(), "echo M")] {
+    for (input, command) in [(b"echo L\r".as_slice(), "echo L"), (b"echo M\n".as_slice(), "echo M")] {
         let what = format!("D14 {command:?}");
         let (mut h, epoch, fsm_gen) = probe_rig(SHELL_PROFILE, &["line"]);
         let fx = h.input("line", input);

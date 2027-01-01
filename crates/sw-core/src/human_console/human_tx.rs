@@ -62,8 +62,6 @@ impl HumanTxTag {
 pub enum BacklogKind {
     /// 尚未路由的 console 輸入（07 D-15(2)：同 client 有未結算 job 或 backlog 時排在尾端，結算後再路由）。
     Input,
-    /// issue 485：同 `Input`，但排入當時可直接輸入；輪到它時已失去輸入權也照原順序直接送出，不改走行編輯器。
-    RawInput,
     /// 回放保留中的 HumanReplay（07 D-22）；`hold` 為所屬 `ReplayHold.hold_id`。
     Replay { hold: u64 },
 }
@@ -105,11 +103,6 @@ impl HumanLane {
     pub fn is_busy_for(&self, client_id: &str) -> bool {
         self.in_flight.as_ref().is_some_and(|j| j.tag.client_id == client_id)
             || self.backlog.iter().any(|b| b.tag.client_id == client_id)
-    }
-
-    /// backlog 中有該 client 排入當時可直接輸入的項目。
-    pub fn has_raw_input_for(&self, client_id: &str) -> bool {
-        self.backlog.iter().any(|b| b.kind == BacklogKind::RawInput && b.tag.client_id == client_id)
     }
 
     /// 該 console 尚有已受理、未出列的 Human TX backlog（issue 355：孤兒輸入回放不屬於 console，不計入）。

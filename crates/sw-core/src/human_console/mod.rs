@@ -42,6 +42,10 @@ pub struct ConsoleRecord {
     pub internal: bool,
     pub attached_at: Mono,
     pub line: LineEditor,
+    /// 行編輯器最後一次收到字時的輸入世代（issue 492：世代已變的半行不得接到新的輸入前面）。
+    pub line_epoch: u64,
+    /// 目前這一行有字是在密碼提示期間打的：不論之後由哪條路送出，整行照 secret 處理。
+    pub line_secret: Option<crate::tx_writer::SecretTx>,
 }
 
 /// 07 D-22：回放保留；`remaining`＝本 hold 尚未結算的 HumanReplay 數。
@@ -84,8 +88,6 @@ pub struct HumanConsoleState {
     pub next_hold_id: u64,
     /// 07 D-22(4)。
     pub replay_after_revoked: bool,
-    /// issue 485：這次確認流程中，可直接輸入時暫存過輸入的 client；確認結束時它們的暫存一律直接送出。
-    pub probe_raw_clients: std::collections::BTreeSet<String>,
     /// TCP console 後端（SC-28 tcp／Windows）：SessionPublic 恆輸出 `console_endpoint`（Python `not _pty_available()`）。
     pub tcp_console: bool,
     /// 目前 bridge 的 listener 端點（`uart_io.py` `_console_endpoint`；bridge 停止時清為 None）。
@@ -108,7 +110,6 @@ impl HumanConsoleState {
             replay_hold: None,
             next_hold_id: 0,
             replay_after_revoked: false,
-            probe_raw_clients: Default::default(),
             tcp_console: false,
             console_endpoint: None,
             close_gen: 0,

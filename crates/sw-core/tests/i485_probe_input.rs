@@ -1,9 +1,10 @@
 #![cfg(feature = "test-fakes")]
-//! issue 485（BC-58）：可直接輸入的 console 打的字，在 daemon 暫存或排隊期間失去輸入權時，仍照原順序送出恰一次。
+//! issue 485（BC-58）：console 打的字在 daemon 暫存或排隊期間失去輸入權時，照它現在的身分處理：進行編輯器，按 Enter 就整行
+//! 送出恰一次；daemon 不替它直接寫 UART，所以不會插進別人的命令或 lease。
 //!
-//! - 確認 READY 的探測在途時，console 輸入先暫存；途中另一個操作改變 console 的輸入權，探測結束後這些字不得留在
-//!   行編輯器裡沒人送出。`interactive_open` 在這段期間回 `SESSION_INTERACTIVE_BUSY`。
+//! - 確認 READY 的探測在途時，console 輸入先暫存；`interactive_open` 在這段期間回 `SESSION_INTERACTIVE_BUSY`。
 //! - 前一段還在寫入、後一段在排隊時失去輸入權，適用同一條規則。
+//! - 離線的 console：沒有按 Enter 的部分丟棄並記錄（issue 493），已按 Enter 的整行照 BC-28 送出。
 //! - 測試台為真 actor 與替身板子，帶 internal primary console（與正式 daemon 的組成相同）；板子只在測試應答時回應。
 mod support;
 
@@ -18,7 +19,7 @@ use sw_core::session_core::{Effect, SessionRequest};
 use sw_core::tx_writer::{FenceReject, TxClass};
 use sw_pal::fakes::console::FakeConsoleRef;
 use sw_pal::fakes::serial::FakeWriteStep;
-use sw_pal::traits::TxOutcome;
+use sw_pal::traits::{Clock, TxOutcome};
 use sw_proto::pyjson::{PyDict, PyValue};
 
 const PROFILE: &str = r#"profiles:
@@ -43,9 +44,11 @@ fn secs(s: u64) -> Duration {
 }
 
 fn rig() -> ActorRig {
-    let h = ActorRig::new_with_hub_controlled_clock(PROFILE)
-        .with_internal_primary()
-        .ready_with_prompt(PROMPT);
+    started_rig(ActorRig::new_with_hub_controlled_clock(PROFILE).with_internal_primary())
+}
+
+fn started_rig(h: ActorRig) -> ActorRig {
+    let h = h.ready_with_prompt(PROMPT);
     h.advance(secs(1));
     h
 }
@@ -202,9 +205,25 @@ fn error_code(reply: &PyDict) -> Option<&str> {
     reply.get("error_code").and_then(PyValue::as_str)
 }
 
-/// 每種打字的人各跑一次：確認途中打半行 → `op` → 應答；半行恰好送出一次，之後的輸入不帶出殘留。
-fn each_typist_sent_once(what: &str, op: impl Fn(&ActorRig)) {
+/// 板子逐筆回應 `from` 之後的 TX（回顯加提示符），直到沒有新的 TX。
+fn serve(h: &ActorRig, from: usize) {
+    let mut seen = from;
+    while seen < tx_count(h) {
+        for tx in txs(h, seen) {
+            seen += 1;
+            h.inject_rx(tx.trim_end().as_bytes());
+            h.inject_rx(b"\r\n");
+            h.inject_rx(PROMPT);
+        }
+        h.advance(secs(1));
+    }
+}
+
+/// 每種打字的人各跑一次：確認途中打半行 → `op` → 應答 → 按 Enter。整行恰好送出一次，之後的輸入不帶出殘留。
+/// `keeps`：`op` 不影響輸入權，確認一結束就直接送出。
+fn each_typist_sent_once(what: &str, keeps: bool, op: impl Fn(&ActorRig)) {
     for who in ALL {
+        let what = format!("{what}（{who:?}）");
         let h = rig();
         let typist = Typist::new(&h, who);
         probe_in_flight(&h);
@@ -213,22 +232,29 @@ fn each_typist_sent_once(what: &str, op: impl Fn(&ActorRig)) {
         op(&h);
         h.settle("途中的操作已處理");
         let early = typed_txs(&h, from);
-        assert!(!early.concat().contains(TYPED), "{what}（{who:?}）：確認途中不得送出半行，{early:?}");
+        assert!(!early.concat().contains(TYPED), "{what}：確認途中不得送出半行，{early:?}");
         answer(&h);
-        let sent = typed_txs(&h, from);
-        assert_eq!(
-            sent.iter().filter(|tx| tx.contains(TYPED)).collect::<Vec<_>>(),
-            [TYPED],
-            "{what}（{who:?}）：半行恰好送出一次，全部送出={sent:?}"
-        );
+        let direct = typed_txs(&h, from).contains(&TYPED.to_string());
+        assert!(direct || !keeps, "{what}：確認結束就送出，{:?}", typed_txs(&h, from));
+        if !direct {
+            // 別人持有 lease 時，行模式的整行會被拒（另有測試）；這裡先讓那個 lease 結束。
+            detach(&h, "c9");
+            if let Some(id) = lease_of(&h) {
+                h.request(SessionRequest::InteractiveClose { interactive_id: id });
+                h.settle("lease 已關閉");
+            }
+        }
+        serve(&h, from);
+        typist.key(&h, "\r");
+        serve(&h, from);
+        let sent = typed_txs(&h, from).concat();
+        assert_eq!(sent.matches(TYPED).count(), 1, "{what}：恰好送出一次，{sent:?}");
+        assert!([format!("{TYPED}\r"), format!("{TYPED}\n")].iter().any(|line| sent.contains(line)), "{what}：整行送出，{sent:?}");
         let from = tx_count(&h);
         typist.key(&h, "yz\r");
-        assert!(
-            !txs(&h, from).iter().any(|tx| tx.contains(TYPED)),
-            "{what}（{who:?}）：行編輯器不得有殘留，{:?}",
-            txs(&h, from)
-        );
-        assert!(rejected(&h).is_empty(), "{what}（{who:?}）：{:?}", rejected(&h));
+        serve(&h, from);
+        assert!(!txs(&h, from).concat().contains(TYPED), "{what}：行編輯器不得有殘留，{:?}", txs(&h, from));
+        assert!(rejected(&h).is_empty(), "{what}：{:?}", rejected(&h));
     }
 }
 
@@ -245,7 +271,7 @@ fn i485_interactive_open_is_busy_while_ready_is_being_confirmed() {
         ("agent 帶 allow_attached", "agent:a", "", true),
         ("human", "human:bob", "", false),
     ] {
-        each_typist_sent_once(what, |h| {
+        each_typist_sent_once(what, true, |h| {
             let lease = lease_of(h);
             let from = tx_count(h);
             let reply = h.request(open_req(owner, command, allow_attached, 30.0));
@@ -277,14 +303,14 @@ fn i485_interactive_open_works_after_confirmation() {
 
 #[test]
 fn i485_typed_input_sent_once_after_console_attach() {
-    each_typist_sent_once("新的 console attach", |h| {
+    each_typist_sent_once("新的 console attach", false, |h| {
         h.attach_pty_console("c9");
     });
 }
 
 #[test]
 fn i485_typed_input_sent_once_after_attached_console_leaves() {
-    each_typist_sent_once("attach 後又離開", |h| {
+    each_typist_sent_once("attach 後又離開", false, |h| {
         h.attach_pty_console("c9");
         h.settle("c9 取得輸入權");
         detach(h, "c9");
@@ -293,7 +319,7 @@ fn i485_typed_input_sent_once_after_attached_console_leaves() {
 
 #[test]
 fn i485_typed_input_sent_once_after_lease_closed() {
-    each_typist_sent_once("interactive-close", |h| {
+    each_typist_sent_once("interactive-close", false, |h| {
         if let Some(id) = lease_of(h) {
             h.request(SessionRequest::InteractiveClose { interactive_id: id });
         }
@@ -303,42 +329,152 @@ fn i485_typed_input_sent_once_after_lease_closed() {
 /// 不改變輸入權的操作：行為不變（對照列）。
 #[test]
 fn i485_typed_input_sent_once_without_ownership_change() {
-    each_typist_sent_once("沒有操作", |_| {});
-    each_typist_sent_once("另一個 com0com 連入", |h| connect(h, "c9", ConsoleTransportKind::Com0com));
-    each_typist_sent_once("self-test", |h| {
+    each_typist_sent_once("沒有操作", true, |_| {});
+    each_typist_sent_once("另一個 com0com 連入", true, |h| connect(h, "c9", ConsoleTransportKind::Com0com));
+    each_typist_sent_once("self-test", true, |h| {
         h.request(SessionRequest::SelfTest { timeout_s: 2.0, strict_human_lock: false });
     });
-    each_typist_sent_once("agent interactive 命令", |h| {
+    each_typist_sent_once("agent interactive 命令", true, |h| {
         let mut req = agent_submit("top");
         req.mode = "interactive".into();
         let reply = h.request(SessionRequest::Submit(req));
         assert_eq!(reply.get("ok"), Some(&PyValue::Bool(false)), "確認期間拒收 agent 命令：{reply:?}");
     });
     for (what, mode) in [("可信 human 命令", "line"), ("可信 human interactive 命令", "interactive")] {
-        each_typist_sent_once(what, |h| {
+        // 命令可能先起跑（打字的人沒有 lease）或換開 lease（interactive），暫存的字照當下的身分等候。
+        each_typist_sent_once(what, false, |h| {
             let mut req = agent_submit("uptime");
             req.trusted_human = true;
-            req.source = "human:cli".into();
+            req.source = "human".into();
             req.mode = mode.into();
             let _reply = h.request_async(SessionRequest::Submit(req));
         });
     }
 }
 
-/// 失去輸入權之後、確認結束之前又打的字，接在前一段後面一起直接送出，不拆成兩半。
+/// 失去輸入權之後、確認結束之前又打的字，和前一段合成一行，不拆成兩半；取回輸入權後繼續打也一樣。
 #[test]
 fn i485_typing_across_takeover_stays_in_one_piece() {
     for who in [Who::PtyNoLease, Who::Com0com] {
+        for regains in [false, true] {
+            // 取回輸入權靠 hub 定期掃描補授給 primary console，所以那一組讓 t1 當 primary。
+            let h = if regains { started_rig(ActorRig::new_with_hub_controlled_clock(PROFILE)) } else { rig() };
+            let typist = Typist::new(&h, who);
+            probe_in_flight(&h);
+            typist.key(&h, "rm");
+            h.attach_pty_console("c9");
+            h.settle("c9 取得輸入權");
+            typist.key(&h, " x");
+            let from = tx_count(&h);
+            answer(&h);
+            assert!(typed_txs(&h, from).is_empty(), "{who:?}：不替失去輸入權的人直接送出");
+            detach(&h, "c9");
+            if regains {
+                h.send_control(ControlEvent::ConsoleScan {
+                    scan: sw_core::human_console::ConsoleScanSnapshot { held: None, taken_at: h.clock.mono_ns() },
+                    source: sw_core::human_console::ScanSource::Hub,
+                });
+                h.settle("掃描已處理");
+            }
+            typist.key(&h, "\r");
+            let sent = typed_txs(&h, from).concat();
+            let expected = if regains { format!("{TYPED}\r") } else { format!("{TYPED}\n") };
+            assert_eq!(sent, expected, "{who:?}，取回輸入權＝{regains}");
+        }
+    }
+}
+
+/// 板子在命令執行中重開：按鍵先因命令暫存，途中換人接手（之後離開，或它的 lease 被關閉）又打字；命令中止後由確認
+/// 探測收尾，仍照打字順序合成一行。
+#[test]
+fn i485_typing_during_an_aborted_command_keeps_order() {
+    for (who, lease_closed) in ALL.into_iter().map(|who| (who, false)).chain(ALL.into_iter().map(|who| (who, true))) {
         let h = rig();
         let typist = Typist::new(&h, who);
-        probe_in_flight(&h);
+        let id = h.submit_with("sleep 100", |req| req.timeout_s = 300.0);
+        h.wait_for("命令已寫出", |h| txs(h, 0).contains(&"sleep 100\n".to_string()));
+        h.inject_rx(BANNER);
+        h.advance(secs(1));
         typist.key(&h, "rm");
         h.attach_pty_console("c9");
-        h.settle("c9 取得輸入權");
-        typist.key(&h, " x");
+        h.settle("c9 連入");
+        if lease_closed {
+            if let Some(id) = lease_of(&h) {
+                h.request(SessionRequest::InteractiveClose { interactive_id: id });
+                h.settle("lease 已關閉");
+            }
+            typist.key(&h, " x");
+        } else {
+            typist.key(&h, " x");
+            detach(&h, "c9");
+        }
+        h.inject_rx(BOOT_DONE);
         let from = tx_count(&h);
+        let probing = (0..10).any(|_| {
+            h.advance(secs(1));
+            h.fence.with(|f| f.login_probe_guard.is_some())
+        });
+        assert!(probing, "{who:?}：命令中止後應確認 READY");
+        assert_eq!(h.command_get(&id).get("error_code").and_then(PyValue::as_str), Some("COMMAND_ABORTED_IN_FLIGHT"), "{who:?}");
+        assert!(typed_txs(&h, from).is_empty(), "{who:?}：確認結束前不送，{:?}", typed_txs(&h, from));
         answer(&h);
-        assert_eq!(typed_txs(&h, from).concat(), TYPED, "{who:?}");
+        serve(&h, from);
+        typist.key(&h, "\r");
+        serve(&h, from);
+        assert_eq!(typed_txs(&h, from).concat().trim_end(), TYPED, "{who:?}");
+        assert!(rejected(&h).is_empty(), "{who:?}：{:?}", rejected(&h));
+    }
+}
+
+/// 確認途中打了整行，結束時接手的人仍持有 lease：照行模式既有規則被拒，不寫 UART，命令紀錄留下 `SESSION_INTERACTIVE_BUSY`。
+#[test]
+fn i485_whole_line_under_another_lease_leaves_a_record() {
+    let h = rig();
+    let typist = Typist::new(&h, Who::Com0com);
+    probe_in_flight(&h);
+    typist.key(&h, "rm x\r");
+    h.attach_pty_console("c9");
+    h.settle("c9 取得輸入權");
+    let from = tx_count(&h);
+    answer(&h);
+    assert!(typed_txs(&h, from).is_empty(), "{:?}", typed_txs(&h, from));
+    let rows: Vec<PyDict> = h
+        .reg
+        .records_for_test()
+        .into_iter()
+        .filter(|row| row.get("source").and_then(PyValue::as_str) == Some("human:t1"))
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].get("command"), Some(&PyValue::from("rm x")));
+    assert_eq!(error_code(&rows[0]), Some("SESSION_INTERACTIVE_BUSY"));
+}
+
+/// 失去輸入權之後，可信 human 的命令在確認結束時起跑：打的字不插進執行中的命令。
+#[test]
+fn i485_input_is_not_written_into_a_running_command() {
+    for half in [TYPED, "rm x\r"] {
+        let h = rig();
+        let typist = Typist::new(&h, Who::Com0com);
+        probe_in_flight(&h);
+        typist.key(&h, half);
+        h.attach_pty_console("c9");
+        detach(&h, "c9");
+        let from = tx_count(&h);
+        let id = h.submit_with("sleep 10", |req| {
+            req.trusted_human = true;
+            req.source = "human".into();
+            req.timeout_s = 20.0;
+            req.completion_regex = Some("DONE".into());
+        });
+        answer(&h);
+        assert_eq!(typed_txs(&h, from), ["sleep 10\n"], "{half:?}：命令執行中只有它自己");
+        h.inject_rx(b"DONE\r\n");
+        h.inject_rx(PROMPT);
+        h.wait_done(&id);
+        h.advance(secs(1));
+        typist.key(&h, if half == TYPED { "\r" } else { "" });
+        h.advance(secs(1));
+        assert_eq!(typed_txs(&h, from), ["sleep 10\n", "rm x\n"], "{half:?}：命令結束後送出一次");
     }
 }
 
@@ -381,10 +517,9 @@ fn i485_agent_lease_opened_before_confirmation() {
     }
 }
 
-/// 「可直接輸入」的標記隨暫存一起失效：板子又重開清空暫存後，同一個 console 已失去輸入權，下一次確認期間打的整行照常走
-/// 行編輯器（以命令送出），不會因為上一次的標記而直接送出。
+/// 板子又重開清空暫存後，同一個 console 已失去輸入權：舊的半行不再出現，下一次確認期間打的整行以命令送出。
 #[test]
-fn i485_mark_does_not_survive_cleared_input() {
+fn i485_cleared_input_does_not_come_back() {
     let h = rig();
     let typist = Typist::new(&h, Who::Com0com);
     probe_in_flight(&h);
@@ -402,10 +537,9 @@ fn i485_mark_does_not_survive_cleared_input() {
     assert_eq!(typed_txs(&h, from), ["uptime\n"], "舊的半行已清空，新的整行以命令送出");
 }
 
-/// 同上，換成確認途中重新連線（recover 保留 console）：舊的確認不會走到收尾，標記必須在清空暫存時失效；新的確認期間打的
-/// 整行照常以命令送出。
+/// 同上，換成確認途中重新連線（recover 保留 console）。
 #[test]
-fn i485_mark_does_not_survive_reconnect() {
+fn i485_input_cleared_by_reconnect_does_not_come_back() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.attach_device();
     h.bridge_ok();
@@ -427,20 +561,79 @@ fn i485_mark_does_not_survive_reconnect() {
 // 丟棄：照既有規則，不送出
 // ---------------------------------------------------------------------------
 
-/// 打字的人離線：半行丟棄並記錄一筆（BC-28）。
+/// 打字的人離線：沒有按 Enter 的部分丟棄並記錄一筆，不補 Enter（issue 493）；已按 Enter 的整行送出一次。離線前有沒有失去輸入權
+/// 都一樣。
 #[test]
 fn i485_typist_leaving_drops_half_line_with_record() {
     for who in ALL {
-        let h = rig();
-        let typist = Typist::new(&h, who);
-        probe_in_flight(&h);
-        typist.key(&h, TYPED);
-        let from = tx_count(&h);
-        detach(&h, "t1");
-        answer(&h);
-        assert!(typed_txs(&h, from).is_empty(), "{who:?}");
-        assert_eq!(rejected(&h), [("client_gone_fragment".to_string(), TYPED.len() as i64)], "{who:?}");
+        for taken_over in [false, true] {
+            for (typed, whole, fragment) in [(TYPED, "", 4), ("rm x\r", "rm x", 0), ("rm x\rls", "rm x", 2)] {
+                let what = format!("{who:?}，被接手＝{taken_over}，{typed:?}");
+                let h = rig();
+                let typist = Typist::new(&h, who);
+                probe_in_flight(&h);
+                typist.key(&h, typed);
+                if taken_over {
+                    h.attach_pty_console("c9");
+                    detach(&h, "c9");
+                }
+                let from = tx_count(&h);
+                detach(&h, "t1");
+                answer(&h);
+                assert_eq!(typed_txs(&h, from).concat().trim_end(), whole, "{what}");
+                let expected = if fragment > 0 { vec![("client_gone_fragment".to_string(), fragment)] } else { vec![] };
+                assert_eq!(rejected(&h), expected, "{what}");
+            }
+        }
     }
+}
+
+/// 行模式的 console 在確認之前打了前半行、確認途中才按 Enter，然後離線：送出的是整行，不是後半段；沒有按 Enter 就整段丟棄。
+#[test]
+fn i493_line_console_leaving_sends_the_whole_line_or_nothing() {
+    for (rest, sent, dropped) in [("x\r", "rm x\n", 0), ("x", "", 4)] {
+        let h = rig();
+        let _owner = Typist::new(&h, Who::Com0com);
+        connect(&h, "t2", ConsoleTransportKind::Com0com);
+        let key = |bytes: &str| {
+            let sent = h.data_sender().send(DataEvent::ConsoleInputBytes {
+                client_id: "t2".into(),
+                client_lifetime: 1,
+                input_epoch: h.fence.with(|f| f.input_epoch),
+                bytes: bytes.as_bytes().to_vec(),
+            });
+            assert!(sent.is_ok());
+            h.settle("按鍵已處理");
+        };
+        h.inject_rx(BANNER);
+        h.advance(secs(1));
+        h.inject_rx(BOOT_DONE);
+        key("rm ");
+        wait_probe(&h);
+        key(rest);
+        let from = tx_count(&h);
+        detach(&h, "t2");
+        answer(&h);
+        assert_eq!(typed_txs(&h, from).concat(), sent, "{rest:?}");
+        let expected = if dropped > 0 { vec![("client_gone_fragment".to_string(), dropped)] } else { vec![] };
+        assert_eq!(rejected(&h), expected, "{rest:?}");
+    }
+}
+
+/// 沒有確認在途時，行編輯器裡的半行隨 console 離線丟棄，同樣留下一筆紀錄。
+#[test]
+fn i493_half_line_in_the_line_editor_is_recorded_when_leaving() {
+    let h = rig();
+    let _owner = Typist::new(&h, Who::Com0com);
+    let pty = h.attach_pty_console("c9");
+    h.settle("c9 取得輸入權");
+    let typist = Typist { pty: None };
+    typist.key(&h, TYPED);
+    let from = tx_count(&h);
+    detach(&h, "t1");
+    drop(pty);
+    assert!(txs(&h, from).is_empty());
+    assert_eq!(rejected(&h), [("client_gone_fragment".to_string(), 4)]);
 }
 
 /// recover、板子又重開、release 清空暫存：不送出，留下 WARNING。
@@ -477,7 +670,7 @@ fn i485_cleared_input_is_not_sent() {
 // 不在確認流程：前一段還在寫入，後一段在排隊時失去輸入權
 // ---------------------------------------------------------------------------
 
-/// 前一段卡在寫入、後一段在排隊時，新的 console 接手；接手後又打的字也接在後面。全部照原順序直接送出。
+/// 前一段卡在寫入、後一段在排隊時，新的 console 接手；接手後又打的字也接在後面。不直接寫 UART，按 Enter 整行送出一次。
 #[test]
 fn i485_queued_input_sent_once_after_takeover() {
     let h = rig();
@@ -491,14 +684,14 @@ fn i485_queued_input_sent_once_after_takeover() {
     typist.key(&h, "y");
     h.dev.release_block();
     h.settle("卡住的寫入已送出");
-    assert_eq!(txs(&h, from), ["rm", " x", "y"]);
-    let from = tx_count(&h);
+    assert_eq!(txs(&h, from), ["rm"]);
     detach(&h, "c9");
     typist.key(&h, "\r");
-    assert!(!txs(&h, from).concat().contains('x'), "行編輯器不得有殘留：{:?}", txs(&h, from));
+    h.advance(secs(1));
+    assert_eq!(txs(&h, from), ["rm", " xy\n"]);
 }
 
-/// 接手後有命令正在執行：排隊的字等命令結束才送出，不插進命令的輸出與輸入之間。
+/// 接手後有命令正在執行：排隊的整行等命令結束才送出，不插進命令的輸出與輸入之間。
 #[test]
 fn i485_queued_input_waits_for_running_command() {
     let h = rig();
@@ -513,7 +706,7 @@ fn i485_queued_input_waits_for_running_command() {
     detach(&h, "c9");
     let id = h.submit_with("uptime", |req| {
         req.trusted_human = true;
-        req.source = "human:cli".into();
+        req.source = "human".into();
         req.timeout_s = 20.0;
     });
     h.wait_running(&id);
@@ -523,8 +716,34 @@ fn i485_queued_input_waits_for_running_command() {
     h.inject_rx(b"uptime\r\n");
     h.inject_rx(PROMPT);
     h.wait_done(&id);
-    h.settle("命令結束後補送");
-    assert_eq!(txs(&h, from), ["rm", "uptime\n", " x\r"]);
+    h.advance(secs(1));
+    assert_eq!(txs(&h, from), ["rm", "uptime\n", " x\n"]);
+}
+
+/// 前一段卡在寫入滿 10 秒，agent 因此開得了 lease；打字的人沒有 lease 可以暫停。寫入恢復後，排隊的字不得寫進 agent 的操作。
+#[test]
+fn i485_queued_input_is_not_written_into_an_agent_lease() {
+    let h = rig();
+    let typist = Typist::new(&h, Who::PtyNoLease);
+    let from = tx_count(&h);
+    h.dev.script_write(vec![FakeWriteStep::BlockForever]);
+    typist.push(&h, "rm");
+    h.dev.wait_blocked();
+    typist.key(&h, " x");
+    for _ in 0..11 {
+        h.advance(secs(1));
+    }
+    let reply = h.request(open_req("agent:a", "", false, 60.0));
+    assert_eq!(reply.get("ok"), Some(&PyValue::Bool(true)), "{reply:?}");
+    let agent = lease_of(&h).expect("agent lease");
+    h.dev.release_block();
+    h.settle("卡住的寫入已送出");
+    assert_eq!(txs(&h, from), ["rm"], "agent lease 期間不送");
+    h.request(SessionRequest::InteractiveClose { interactive_id: agent });
+    h.settle("agent lease 已關閉");
+    typist.key(&h, "\r");
+    h.advance(secs(1));
+    assert_eq!(txs(&h, from).concat().trim_end(), "rm x");
 }
 
 fn human_txs(effects: &[Effect]) -> Vec<(TxClass, String)> {
@@ -539,7 +758,11 @@ fn human_txs(effects: &[Effect]) -> Vec<(TxClass, String)> {
         .collect()
 }
 
-/// 前一段已交給寫入端、還沒寫上 UART 就失去輸入權而被擋下：同樣補送一次，後面排隊的接在它之後。
+fn started(effects: &[Effect]) -> usize {
+    effects.iter().filter(|fx| matches!(fx, Effect::StartOp { .. })).count()
+}
+
+/// 前一段已交給寫入端、還沒寫上 UART 就失去輸入權而被擋下：與後面排隊的字合成一行，按 Enter 才以命令送出。
 #[test]
 fn i485_rejected_in_flight_input_sent_once_after_takeover() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
@@ -549,48 +772,41 @@ fn i485_rejected_in_flight_input_sent_once_after_takeover() {
     assert_eq!(human_txs(&h.input("t1", b"rm")), [(TxClass::HumanRaw, "rm".to_string())]);
     assert!(human_txs(&h.input("t1", b" x")).is_empty(), "同一時間只有一筆在途");
     h.attach_pty_console("c9", true);
-    let resent = h.complete_human_tx(TxOutcome::NotSubmitted, Some(FenceReject::OwnerMismatch));
-    assert_eq!(human_txs(&resent), [(TxClass::HumanReplay, "rm".to_string())]);
-    let next = h.complete_human_tx(TxOutcome::Completed(2), None);
-    assert_eq!(human_txs(&next), [(TxClass::HumanReplay, " x".to_string())]);
-    assert!(human_txs(&h.complete_human_tx(TxOutcome::Completed(2), None)).is_empty());
-}
-
-/// 排隊期間沒有人持有 lease、self-test 已起跑：self-test 結束時沒有回放點，排隊的字仍照原順序送出，不留著。
-#[test]
-fn i485_queued_input_is_not_left_behind_by_self_test() {
-    let mut h = CoreHarness::new(SHELL_PROFILE);
-    h.to_ready();
-    h.set_auto_complete_human_tx(false);
-    h.connect_stream_console("t1", ConsoleTransportKind::Com0com);
-    h.input("t1", b"rm");
-    h.input("t1", b" x");
-    h.attach_pty_console("c9", true);
+    let after = h.complete_human_tx(TxOutcome::NotSubmitted, Some(FenceReject::OwnerMismatch));
+    assert!(human_txs(&after).is_empty(), "不替失去輸入權的人直接送出");
     h.rpc(SessionRequest::ConsoleDetach { client_id: "c9".into() }).unwrap();
-    let (reply, _) = h.rpc_deferred(SessionRequest::SelfTest { timeout_s: 1.0, strict_human_lock: false });
-    assert!(reply.try_recv().is_err(), "對照：self-test 執行中");
-    let next = h.complete_human_tx(TxOutcome::Completed(2), None);
-    assert_eq!(human_txs(&next), [(TxClass::HumanReplay, " x".to_string())]);
+    let enter = h.input("t1", b"\r");
+    assert_eq!((human_txs(&enter).len(), started(&enter)), (0, 1));
+    let commands: Vec<PyValue> = h
+        .reg
+        .records_for_test()
+        .into_iter()
+        .filter(|record| record.get("source").and_then(PyValue::as_str) == Some("human:t1"))
+        .filter_map(|record| record.get("command").cloned())
+        .collect();
+    assert_eq!(commands, [PyValue::from(TYPED)]);
 }
 
-/// 別的 console 的字還在寫入時，已取得輸入權的 console 打的字同樣要排隊；輪到它之前換人，照樣直接送出。
+/// 直接輸入因探測剛好起跑而被擋下，探測期間又打了字：探測結束後照打字順序送出一次。
 #[test]
-fn i485_input_queued_behind_another_console_sent_once() {
+fn i485_rejected_input_stays_ahead_of_later_typing() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
     h.to_ready();
     h.set_auto_complete_human_tx(false);
-    h.attach_pty_console("c0", true);
-    assert_eq!(human_txs(&h.input("c0", b"aa")), [(TxClass::HumanRaw, "aa".to_string())]);
-    let id = h.core.active_lease().expect("c0 的 lease").interactive_id.clone();
-    h.rpc(SessionRequest::InteractiveClose { interactive_id: id }).unwrap();
     h.connect_stream_console("t1", ConsoleTransportKind::Com0com);
-    assert!(human_txs(&h.input("t1", b"rm x")).is_empty(), "排在 c0 後面");
-    h.attach_pty_console("c9", true);
-    let next = h.complete_human_tx(TxOutcome::Completed(2), None);
-    assert_eq!(human_txs(&next), [(TxClass::HumanReplay, "rm x".to_string())]);
+    assert_eq!(human_txs(&h.input("t1", b"rm")), [(TxClass::HumanRaw, "rm".to_string())]);
+    let epoch = h.epoch();
+    h.fence.with(|f| f.login_probe_guard = Some((epoch, 1)));
+    assert!(human_txs(&h.input("t1", b" x")).is_empty(), "確認途中先暫存");
+    let after = h.complete_human_tx(TxOutcome::NotSubmitted, Some(FenceReject::LoginProbeActive));
+    assert!(human_txs(&after).is_empty(), "確認途中不送出：{:?}", human_txs(&after));
+    h.fence.with(|f| f.login_probe_guard = None);
+    // 確認結束後再打一個字：暫存的字先送，順序不變。
+    let sent = human_txs(&h.input("t1", b"y"));
+    assert_eq!(sent, [(TxClass::HumanReplay, format!("{TYPED}y"))], "照打字順序");
 }
 
-/// 排隊期間 agent 暫時接手（human lease 閒置而被搶占）：排隊的字不插進 agent 的操作，agent 關閉後才照原順序送出一次。
+/// 排隊期間 agent 暫時接手（human lease 閒置而被搶占）：排隊的字不插進 agent 的操作；agent 關閉後按 Enter 整行送出。
 #[test]
 fn i485_queued_input_waits_for_agent_lease() {
     let mut h = CoreHarness::new(SHELL_PROFILE);
@@ -607,6 +823,7 @@ fn i485_queued_input_waits_for_agent_lease() {
     let next = h.complete_human_tx(TxOutcome::Completed(2), None);
     assert!(human_txs(&next).is_empty(), "agent lease 期間不送：{:?}", human_txs(&next));
     let (_, closed) = h.rpc_full(SessionRequest::InteractiveClose { interactive_id: id });
-    assert_eq!(human_txs(&closed), [(TxClass::HumanReplay, " x".to_string())]);
-    assert!(human_txs(&h.complete_human_tx(TxOutcome::Completed(2), None)).is_empty());
+    assert!(human_txs(&closed).is_empty(), "t1 沒有輸入權：{:?}", human_txs(&closed));
+    h.rpc(SessionRequest::ConsoleDetach { client_id: "c9".into() }).unwrap();
+    assert_eq!(started(&h.input("t1", b"\r")), 1, "按 Enter 整行送出");
 }

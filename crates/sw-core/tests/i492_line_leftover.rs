@@ -2,15 +2,15 @@
 //! issue 492（BC-61）：還沒有直接輸入權時打的半行留在行編輯器；取得直接輸入權之後，接在下一次輸入前面一起送出。
 //!
 //! - 板子收到的就是使用者打的整行，恰好一次；之後再走行編輯器時沒有殘留。
-//! - 使用者沒有繼續打字之前不主動送出，也不插進執行中的命令。
+//! - 使用者沒有繼續打字之前不主動送出，也不插進執行中的命令；打完之後輸入作廢過（重開等）的半行丟棄並記錄。
 mod support;
 
 use std::time::Duration;
 
-use support::{ActorRig, SHELL_PROFILE};
+use support::{ActorRig, CoreHarness, SHELL_PROFILE};
 use sw_core::human_console::ConsoleTransportKind::{self, Com0com, Pty, TcpTelnet};
 use sw_core::mailbox::{ControlEvent, DataEvent};
-use sw_core::session_core::SessionRequest;
+use sw_core::session_core::{Effect, SessionRequest};
 use sw_pal::fakes::console::FakeConsoleRef;
 use sw_pal::fakes::serial::FakeWriteStep;
 use sw_pal::traits::Clock;
@@ -122,6 +122,20 @@ fn close_lease(h: &ActorRig, interactive_id: String) {
     h.settle("lease 已關閉");
 }
 
+/// 被丟棄的輸入紀錄：（原因, bytes）。
+fn rejected(h: &ActorRig) -> Vec<(String, i64)> {
+    h.wal_meta_events()
+        .iter()
+        .filter(|meta| meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected"))
+        .map(|meta| {
+            (
+                meta.get("reason").and_then(PyValue::as_str).unwrap_or_default().to_string(),
+                meta.get("bytes").and_then(PyValue::as_i64).unwrap_or(-1),
+            )
+        })
+        .collect()
+}
+
 /// hub 定期掃描：補授輸入權。
 fn scan(h: &ActorRig) {
     h.send_control(ControlEvent::ConsoleScan {
@@ -208,7 +222,37 @@ fn i492_half_line_waits_for_the_next_command() {
     assert_eq!(txs(&h, from).concat(), "rm xyz\r");
 }
 
-/// 前一段卡在寫入，後面排隊的字跨越「失去、取回、又失去」輸入權：全部照打字順序送出一次，行編輯器沒有殘留。
+/// 打完半行之後板子重開，再接手：半行與暫存輸入一樣作廢並留下一筆紀錄，不接到重開後打的字前面。重開後又接著打同一行
+/// 者仍是有效的一行。
+#[test]
+fn i492_half_line_from_before_a_reboot_is_dropped_with_record() {
+    for continued in [false, true] {
+        let h = rig(Com0com);
+        let _first = Typist::attach(&h, "c1", Com0com);
+        let second = Typist::attach(&h, "c2", Com0com);
+        second.key(&h, b"rm x");
+        h.inject_rx(b"\r\nU-Boot 2024.04 (Oct 01 2024)\r\n");
+        h.settle("開機 banner 已處理");
+        h.advance(secs(5));
+        h.inject_rx(PROMPT);
+        h.advance(secs(5));
+        if continued {
+            second.key(&h, b"y");
+        }
+        let from = tx_count(&h);
+        let gone = h.data_sender().send(DataEvent::ConsoleDisconnected { client_id: "c1".into(), client_lifetime: 1 });
+        assert!(gone.is_ok());
+        h.settle("c1 離線");
+        scan(&h);
+        second.key(&h, b"ls\r");
+        second.key(&h, b"id\r");
+        let sent: String = txs(&h, from).into_iter().filter(|tx| tx != "\n" && !tx.contains("__READY__")).collect();
+        assert_eq!(sent, if continued { "rm xyls\rid\r" } else { "ls\rid\r" }, "重開後又接著打＝{continued}");
+        assert_eq!(rejected(&h), if continued { vec![] } else { vec![("stale_epoch".to_string(), 4)] });
+    }
+}
+
+/// 前一段卡在寫入，後面排隊的字跨越「失去、取回、又失去」輸入權：不直接寫 UART，合成一行，按 Enter 送出一次。
 #[test]
 fn i492_queued_input_keeps_order_across_repeated_takeovers() {
     let h = rig(Com0com);
@@ -234,11 +278,69 @@ fn i492_queued_input_keeps_order_across_repeated_takeovers() {
     close_lease(&h, human);
     h.dev.release_block();
     h.settle("卡住的寫入已送出");
-    assert_eq!(txs(&h, from).concat(), "abc");
+    assert_eq!(txs(&h, from), ["a"], "沒有輸入權，不直接送出");
+    typist.key(&h, b"\r");
+    h.advance(secs(1));
+    assert_eq!(txs(&h, from), ["a", "bc\n"]);
+    h.inject_rx(PROMPT);
+    h.advance(secs(1));
     let from = tx_count(&h);
     typist.key(&h, b"ls\r");
     h.advance(secs(1));
     assert_eq!(txs(&h, from), ["ls\n"], "行編輯器沒有殘留");
+}
+
+/// 半行打完之後輸入作廢（重開、recovery、燒錄…都經同一個入口）：不論哪一種原因，接手後都不送出舊的半行，並留下紀錄。
+#[test]
+fn i492_half_line_is_dropped_after_any_invalidation() {
+    use sw_core::deferred::InvalidateReason as Why;
+    use sw_core::session_core::Effects;
+    for why in [Why::BootBanner, Why::QuietRearm, Why::RebootCommand, Why::Recovery, Why::Flash] {
+        let mut h = CoreHarness::new(SHELL_PROFILE);
+        h.to_ready();
+        h.connect_stream_console("c1", Com0com);
+        h.connect_stream_console("c2", Com0com);
+        h.input("c2", b"rm x");
+        h.core.invalidate_human_input(why, &mut Effects(Vec::new()));
+        h.disconnect("c1");
+        let scan = sw_core::human_console::ConsoleScanSnapshot { held: None, taken_at: h.clock.mono_ns() };
+        h.feed(ControlEvent::ConsoleScan { scan, source: sw_core::human_console::ScanSource::Hub });
+        let typed = h.input("c2", b"ls\r");
+        let sent: Vec<String> = typed
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::HumanTx { payload, .. } => Some(String::from_utf8_lossy(payload).into_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, ["ls\r"], "{why:?}");
+        let recorded = |effect: &Effect| matches!(effect, Effect::Warn(text) if text.contains("client_id=c2") && text.contains("stale_epoch"));
+        assert!(typed.iter().any(recorded), "{why:?}：應留下紀錄");
+    }
+}
+
+/// 超過行長上限而被丟棄的行，接手後再回到行模式時不得吃掉下一行。
+#[test]
+fn i492_overflowed_line_does_not_swallow_the_next_line() {
+    let h = rig(Com0com);
+    let _first = Typist::attach(&h, "c1", Com0com);
+    let second = Typist::attach(&h, "c2", Com0com);
+    second.key(&h, &[b'x'; 16_400]);
+    let gone = h.data_sender().send(DataEvent::ConsoleDisconnected { client_id: "c1".into(), client_lifetime: 1 });
+    assert!(gone.is_ok());
+    h.settle("c1 離線");
+    scan(&h);
+    let from = tx_count(&h);
+    second.key(&h, b"ls\r");
+    assert_eq!(txs(&h, from), ["ls\r"], "超長的行已丟棄，不接在前面");
+    h.inject_rx(PROMPT);
+    h.advance(secs(1));
+    let human = h.get_state()["interactive_session_id"].as_str().expect("補授的 human lease").to_string();
+    close_lease(&h, human);
+    let from = tx_count(&h);
+    second.key(&h, b"uptime\r");
+    h.advance(secs(1));
+    assert_eq!(txs(&h, from), ["uptime\n"]);
 }
 
 /// 沒有接手就按 Enter：照舊由行編輯器整行送出（對照列）。
@@ -270,11 +372,48 @@ fn i492_half_typed_password_stays_masked() {
         typist.key(&h, rest.as_bytes());
         h.wait_for("密碼已送出", |h| h.dev.tx_since(from).ends_with(b"\r"));
         assert_eq!(String::from_utf8_lossy(&h.dev.tx_since(from)), "s3cr3tPW\r", "{half:?}＋{rest:?}");
-        h.wait_for("human TX 回報完成", |h| h.rx.human_in_flight_for_test() == 0);
-        let wal = format!("{:?}{:?}", h.wal_all_rows(), txs(&h, 0));
-        for part in [half, rest.trim_end()] {
-            assert!(part.is_empty() || !wal.contains(part), "{half:?}＋{rest:?}：WAL 出現明文 {part:?}");
+        assert_wal_has_none_of(&h, &[half, rest.trim_end()]);
+    }
+}
+
+fn assert_wal_has_none_of(h: &ActorRig, parts: &[&str]) {
+    h.wait_for("human TX 回報完成", |h| h.rx.human_in_flight_for_test() == 0);
+    let wal = format!("{:?}{:?}", h.wal_all_rows(), txs(h, 0));
+    for part in parts.iter().filter(|part| !part.is_empty()) {
+        assert!(!wal.contains(part), "WAL 出現明文 {part:?}");
+    }
+}
+
+/// 密碼提示期間打了半段，提示結束（板子逾時換行）之後才打完：整行仍照密碼處理。不論是接手後直送、沒有接手而以行模式送出，
+/// 還是打完就離線。
+#[test]
+fn i492_half_typed_password_stays_masked_after_the_prompt_closes() {
+    let profile = SHELL_PROFILE.replace("    timeout_s: 2.0\n", "    password_regex: 'Password: ?$'\n    timeout_s: 2.0\n");
+    for takes_over in [true, false] {
+        let h = rig_with(Com0com, &profile);
+        let typist = Typist::attach(&h, "c1", Com0com);
+        let lease = open_agent_lease(&h);
+        h.inject_rx_reader_processed(b"Password: ");
+        let from = h.dev.tx_since(0).len();
+        typist.key(&h, b"s3cr");
+        h.inject_rx_reader_processed(b"\r\nLogin timed out\r\nroot@t:/# ");
+        h.advance(secs(1));
+        close_lease(&h, lease);
+        if takes_over {
+            scan(&h);
         }
+        typist.key(&h, b"3tPW\r");
+        h.advance(secs(1));
+        let expected = if takes_over { "s3cr3tPW\r" } else { "s3cr3tPW\n" };
+        assert_eq!(String::from_utf8_lossy(&h.dev.tx_since(from)), expected);
+        assert_wal_has_none_of(&h, &["s3cr", "3tPW"]);
+        // 下一行不再沿用密碼判定。
+        h.inject_rx_reader_processed(b"\r\nroot@t:/# ");
+        h.advance(secs(1));
+        let from = tx_count(&h);
+        typist.key(&h, b"uptime\r");
+        h.advance(secs(1));
+        assert!(txs(&h, from).concat().contains("uptime"), "下一行照常記錄：{:?}", txs(&h, from));
     }
 }
 
@@ -282,7 +421,7 @@ fn i492_half_typed_password_stays_masked() {
 #[test]
 fn i492_takeover_during_ready_confirmation_keeps_order() {
     let profile = SHELL_PROFILE.replace("    timeout_s: 2.0\n", "    boot_done_regex: 'Please press Enter to activate this console'\n    timeout_s: 2.0\n");
-    for (before_takeover, leaves) in [(false, false), (true, false), (false, true)] {
+    for (before_takeover, leaves) in [(false, false), (true, false), (false, true), (true, true)] {
         let h = rig_with(Com0com, &profile);
         let _first = Typist::attach(&h, "c1", Com0com);
         let second = Typist::attach(&h, "c2", Com0com);

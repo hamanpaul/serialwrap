@@ -518,6 +518,50 @@ fn i483_reboot_recovery_hold_is_capped() {
     h.wait_state("READY");
 }
 
+/// 重開恢復時，human 輸入還在寫入或排隊就不起跑探測：排隊的字先送完，Enter 才依未結束的行延後或直接送出。
+#[test]
+fn i483_reboot_recovery_waits_for_queued_typing() {
+    for (queued, held) in [("s\r", false), ("s x", true)] {
+        let (h, _typist) = recovering(Who::Com0com);
+        let from = tx_count(&h);
+        h.dev.script_write(vec![FakeWriteStep::BlockForever]);
+        stream_key(&h, "t1", b"l");
+        h.dev.wait_blocked();
+        stream_key(&h, "t1", queued.as_bytes());
+        h.settle("第二段已排隊");
+        h.inject_rx(BOOT_DONE);
+        for _ in 0..10 {
+            h.advance(secs(1));
+        }
+        assert!(h.fence.with(|f| f.login_probe_guard.is_none()), "{queued:?}：輸入還沒結算，不起跑探測");
+        h.dev.release_block();
+        h.settle("卡住的寫入已送出");
+        assert_eq!(txs(&h, from)[..2], ["l".to_string(), queued.to_string()], "照打字順序，中間沒有 Enter");
+        if held {
+            assert_held(&h, "排隊的半行送出後");
+        } else {
+            h.advance(secs(2));
+            assert_eq!(txs(&h, from).get(2).map(String::as_str), Some("\n"), "整行送完就確認");
+        }
+    }
+}
+
+/// human 輸入一直寫不出去：恢復仍在總時限結束，不會永遠等。
+#[test]
+fn i483_reboot_recovery_deadline_applies_while_typing_is_stuck() {
+    let (h, _typist) = recovering(Who::Com0com);
+    h.dev.script_write(vec![FakeWriteStep::BlockForever]);
+    stream_key(&h, "t1", b"l");
+    h.dev.wait_blocked();
+    h.inject_rx(BOOT_DONE);
+    let left = (1..=400u64).find(|_| {
+        h.advance(secs(1));
+        state(&h) != "RECOVERING"
+    });
+    assert!(left.is_some(), "應在總時限離開 RECOVERING");
+    h.dev.release_block();
+}
+
 /// BC-55：命令因板子重開中止，但有晚到的輸出而沒能立即探測，命令期間打的半行先送出；之後的探測等 60 秒。
 #[test]
 fn i483_half_line_flushed_after_aborted_command_is_held() {

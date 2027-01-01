@@ -29,6 +29,8 @@ pub struct HubHarness {
     /// block 時填滿 data channel 的入口（佔位事件）。
     data_fill: sw_core::mailbox::DataSender,
     pumps_stop: Arc<AtomicBool>,
+    /// 兩個 pump thread（control、data）各自看到 channel 已空的次數。
+    pumps_empty: [Arc<AtomicU64>; 2],
     tap: HubTap,
     reader_warnings: Arc<Mutex<Vec<String>>>,
     next_pty: AtomicU64,
@@ -82,7 +84,9 @@ fn pump<T: Send + 'static>(
     blocked: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-) {
+) -> Arc<AtomicU64> {
+    let empty = Arc::new(AtomicU64::new(0));
+    let seen_empty = empty.clone();
     std::thread::spawn(move || {
         while !stop.load(Ordering::Acquire) {
             if blocked.load(Ordering::Acquire) {
@@ -93,9 +97,12 @@ fn pump<T: Send + 'static>(
             paused.store(false, Ordering::Release);
             if let Some(ev) = rx.recv_for(Duration::from_millis(2)) {
                 sink.lock().unwrap().push(ev);
+            } else {
+                seen_empty.fetch_add(1, Ordering::AcqRel);
             }
         }
     });
+    empty
 }
 
 impl HubHarness {
@@ -116,14 +123,14 @@ impl HubHarness {
         let blocked = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let pumps_stop = Arc::new(AtomicBool::new(false));
-        pump(
+        let control_empty = pump(
             ctl_rx,
             control.clone(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
             pumps_stop.clone(),
         );
-        pump(
+        let data_empty = pump(
             data_rx,
             data.clone(),
             blocked.clone(),
@@ -150,6 +157,7 @@ impl HubHarness {
             paused,
             data_fill,
             pumps_stop,
+            pumps_empty: [control_empty, data_empty],
             tap,
             reader_warnings: Arc::new(Mutex::new(Vec::new())),
             next_pty: AtomicU64::new(0),
@@ -235,7 +243,20 @@ impl HubHarness {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(5)); // pump thread 收取
+        self.wait_pumps_drained();
+    }
+
+    /// hub 已送出的事件都收進紀錄：每個 pump 在此之後再看到兩次「channel 已空」。第一次可能在呼叫前就已判定，第二次一定晚於
+    /// 呼叫，所以呼叫前送出的事件都已收取。被測試刻意擋住的 data pump 不等。
+    fn wait_pumps_drained(&self) {
+        let deadline = Instant::now() + SETTLE_LIMIT;
+        for (index, empty) in self.pumps_empty.iter().enumerate() {
+            let from = empty.load(Ordering::Acquire);
+            while empty.load(Ordering::Acquire) < from + 2 && !(index == 1 && self.blocked.load(Ordering::Acquire)) {
+                assert!(Instant::now() < deadline, "HubHarness::settle 逾時：pump thread 沒有收完");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
     pub fn control_events(&self) -> Vec<ControlEvent> {
         self.control
