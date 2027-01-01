@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充、issue 493 依 OD-111 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-34 依 OD-111／rulings v053（issue 412、420）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-37 依 OD-111／rulings v053（issue 326）；BC-38 依 OD-111／rulings v053（issue 325）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；BC-43、BC-44 依 OD-111／rulings s3（2026-12-22 擁有者裁決，Stage 3 N-01 差異處置）；BC-45 依 OD-111／rulings v053（收斂規則 Q1～Q7）；BC-46 依 OD-111（issue 441，file pull 閒置時限）；BC-47 依 OD-111／rulings v053（收斂規則 Q2；0.5.3 整包審查 core 份 FR-core-1、FR-core-2 與佇列只在 READY 註冊的通則，編排者配號）；BC-48 依 OD-111／rulings v053（console 持有者掃描 S1～S5）；BC-53 依 OD-111（issue 467，2027-01-01 擁有者指示修正）；BC-54 依 OD-111／OD-119（issue 474，2027-01-01 擁有者指示修正）；BC-55 依 OD-111（issue 468，2027-01-01 擁有者指示修正）；BC-56 依 OD-111（i487）；BC-57 依 OD-111（issue 483）；BC-58 依 OD-111（issue 485）；BC-59 依 OD-111（issue 462）；BC-60 依 OD-111（issue 480）；BC-61 依 OD-111（issue 492）；BC-62 依 OD-111（issue 497）；BC-63 依 OD-111（issue 499）；BC-64 依 OD-111（issue 498）；BC-65 依 OD-111（issue 484）、BC-66 依 OD-111（issue 501）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充、issue 493 依 OD-111 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-34 依 OD-111／rulings v053（issue 412、420）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-37 依 OD-111／rulings v053（issue 326）；BC-38 依 OD-111／rulings v053（issue 325）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；BC-43、BC-44 依 OD-111／rulings s3（2026-12-22 擁有者裁決，Stage 3 N-01 差異處置）；BC-45 依 OD-111／rulings v053（收斂規則 Q1～Q7）；BC-46 依 OD-111（issue 441，file pull 閒置時限）；BC-47 依 OD-111／rulings v053（收斂規則 Q2；0.5.3 整包審查 core 份 FR-core-1、FR-core-2 與佇列只在 READY 註冊的通則，編排者配號）；BC-48 依 OD-111／rulings v053（console 持有者掃描 S1～S5）；BC-53 依 OD-111（issue 467，2027-01-01 擁有者指示修正）；BC-54 依 OD-111／OD-119（issue 474，2027-01-01 擁有者指示修正）；BC-55 依 OD-111（issue 468，2027-01-01 擁有者指示修正）；BC-56 依 OD-111（i487）；BC-57 依 OD-111（issue 483）；BC-58 依 OD-111（issue 485）；BC-59 依 OD-111（issue 462）；BC-60 依 OD-111（issue 480）；BC-61 依 OD-111（issue 492）；BC-62 依 OD-111（issue 497）；BC-63 依 OD-111（issue 499）；BC-64 依 OD-111（issue 498）；BC-65 依 OD-111（issue 484）、BC-66 依 OD-111（issue 501）；BC-67 依 OD-111（issue 503）；BC-68 依 OD-111（issue 505）；BC-69 依 OD-111（issue 506）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 84
+revision: 87
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -1747,6 +1747,84 @@ changes:
     compatibility_impact: "Rust 1.0.0 之後的版本起：燒錄工具開啟 /dev/ttyMCU、daemon 對 passthrough session 探測 MCU 接在哪條線的期間，console 打的字（含還在寫入排隊的字）先暫存，不寫 UART。探測結束而且不是這條線時照原順序送出恰一次，不必等下一次按鍵；確認是這條線、進入 FLASHING 時照輸入作廢處理並留紀錄（reason=flash），燒錄中與燒錄後都不送出。原本探測期間打的字直接丟棄，之後按 Enter 可能只執行前半段；探測開始時還沒送出的整行，探測結束後也不會自動送出。影響：探測期間打的字會比原本晚送出，不再遺失。"
     approval_conditions: "只修改 Rust sw-core（探測期間的輸入路由與結束時的補送）；不改 FLASHING 期間丟棄輸入的規則，也不改認線探測的 TX、RX 比對與逾時。由 crates/sw-core/tests/i501_flash_probe_typing.rs 與 flash_session_core.rs 驗證；沒有在實體板上量測。Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111", "BC-58", "BC-65"]
+  - id: "BC-67"
+    kind: "BC"
+    title: "agent 開 lease 時，沒有 human lease 的直接輸入者先暫停、結束後還原並補送（issue 503）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2027-01-02"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 85
+    spec_refs: ["OD-111", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-503"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc67-typist-without-lease-is-restored", "bc67-unsent-input-notice"]
+    compatibility_impact: "直接輸入者沒有 human lease（Windows com0com console，或 PTY、TCP 的 human lease 已結束但輸入權還在）時，agent 開 lease 改為和 soft preempt 相同：暫停他的輸入，期間打的字先暫存，lease 結束（close、到期）時把直接輸入權還給同一個連線（仍沒有 lease），暫存的字照原順序補送恰一次。READY 與開機週期分支的回應多帶 soft_preempted:true。原本他的輸入權直接被取代：後半行被當成命令以 SESSION_INTERACTIVE_BUSY 結束，板子上留著前半行，lease 結束後下一行接在後面一起執行。另外，字沒有送出（暫存超過上限，或整行以 SESSION_INTERACTIVE_BUSY 結束）而板子上還留著他自己的前半行時，只在該 console 顯示一行提醒；不寫 UART、不加 WAL 事件。影響：這類 console 在 lease 期間打的字會晚一點送出，不再被拒絕；lease 結束後仍是直接輸入，不會變成 line-buffer。"
+    approval_conditions: "只修改 Rust sw-core（lease 開啟、結束與提醒）；有 human lease 的路徑、SC-31(b) 與 SESSION_INTERACTIVE_BUSY 的規則不變。由 crates/sw-core/tests/i503_lease_takeover.rs 驗證；沒有在實體 com0com 上量測。Python 基線與 golden 不變（OD-111）。"
+    related_decisions: ["OD-111", "BC-58", "BC-61", "BC-64"]
+  - id: "BC-68"
+    kind: "BC"
+    title: "daemon start 先等同一個 socket 的舊 daemon 結束再啟動（issue 505）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2027-01-02"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 86
+    spec_refs: ["OD-111", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-505"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc68-start-after-stop-succeeds", "bc68-start-proceeds-after-wait-limit"]
+    compatibility_impact: "on-demand 模式的 daemon start 在探測不到 daemon、但同一個 socket 的舊 serialwrapd 行程還在時，先等它結束再啟動，POSIX 最多 3 秒、Windows 最多 5 秒；等待期間 health.ping 回 ok 就回 already_running。等到上限仍在就照舊啟動，不拒絕；這時新 daemon 若自行結束，JSON 欄位不變，stderr 多一行說明。原本 daemon stop 之後立刻 daemon start 大多以 DAEMON_EXITED 失敗，daemon 沒有回來。影響：舊行程卡住不結束時，daemon start 會多花最多 3 秒（Windows 5 秒）。daemon stop、daemon restart 的輸出與 daemon 本身不變。"
+    approval_conditions: "只修改 Rust sw-cli 的 daemon start；不改 DAEMON_ALREADY_RUNNING_ELSEWHERE 的判定與 --force-spawn 的語意，--force-spawn 與 --foreground 同樣會等。由 crates/sw-cli/tests/i505_start_after_stop.rs 驗證。Python 基線與 golden 不變（OD-111）。"
+    related_decisions: ["OD-111"]
+  - id: "BC-69"
+    kind: "BC"
+    title: "安裝日誌無法使用時說明處理步驟，並移除殘留的暫停設定（issue 506）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2027-01-02"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 87
+    spec_refs: ["OD-111", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-506"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc69-unusable-journal-names-file-and-steps", "bc69-orphan-hold-is-released"]
+    compatibility_impact: "setup 因安裝日誌復原失敗而停止時（phase=install_recover），回應多帶 journal_path 與 hint，stderr 也印出 hint；日誌損壞或備份、快照對不上時，hint 是改名保留、重跑 setup、啟動 daemon、執行 doctor 四個步驟，其他原因則是排除後重跑。日誌被移走而 systemd 的暫停設定仍在時，setup 會移除它並恢復開機啟動，recovered_autostart_hold.action 為新值 orphan_released；不代為啟動服務，systemd-system 需要 --with-sudo。doctor 在有安裝日誌或殘留的暫停設定時多一項 install_journal（非 advisory），所以這時 doctor 會回報失敗；一般安裝沒有這一項。既有欄位、error_code 與 rc 不變，日誌不會被自動改名、修復或刪除。"
+    approval_conditions: "只修改 Rust sw-cli 的 setup 與 doctor；沒有 systemd 的機器不多讀設定檔。由 crates/sw-cli/tests/i506_unusable_journal.rs 以測試替身驗證；沒有在真的 systemd 上驗證。Python 基線與 golden 不變（OD-111）。"
+    related_decisions: ["OD-111"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"
