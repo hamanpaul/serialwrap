@@ -738,10 +738,9 @@ fn i486_backup_without_the_skill_location_leaves_it_alone() {
 }
 
 /// 檔名含反斜線（例如來自 Windows 壓縮檔）或不是 UTF-8：不論在使用者的 skill 目錄或 profile 目錄，都不能讓退回或當機後的復原失敗。
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 #[test]
 fn i486_odd_file_names_do_not_block_recovery() {
-    use std::os::unix::ffi::OsStrExt;
     let names: [&[u8]; 2] = [b"scripts\\run.py", b"caf\xe9.md"];
     let actions = ["退回", "升級途中當機", "退回途中當機"];
     let rows = names.into_iter().flat_map(|name| ["skill", "profiles"].into_iter().flat_map(move |place| actions.map(move |action| (String::from_utf8_lossy(name).into_owned(), name, place, action))));
@@ -752,7 +751,7 @@ fn i486_odd_file_names_do_not_block_recovery() {
         write_old_assets(&t, true);
         put_own(&t, Own::Directory);
         let directory = if *place == "skill" { skill_link(&t) } else { t.config_dir().join("profiles") };
-        t.write_file(&directory.join(std::ffi::OsStr::from_bytes(name)), b"mine\n");
+        t.write_file(&directory.join(sw_pal::testutil::file_name_from_bytes(name)), b"mine\n");
         let look = |t: &TestEnv| (snapshot(&skill_link(t)), snapshot(&skill_dir(t)));
         let original = look(&t);
         if !upgrading {
@@ -888,12 +887,6 @@ fn backup_dir(t: &TestEnv) -> PathBuf {
     t.backup_dir_of(&json(&String::from_utf8(read(&t.root().current_file)).unwrap()))
 }
 
-#[cfg(unix)]
 fn make_dir_link(link: &Path, target: &Path) {
-    std::os::unix::fs::symlink(target, link).unwrap();
-}
-
-#[cfg(windows)]
-fn make_dir_link(link: &Path, target: &Path) {
-    std::os::windows::fs::symlink_dir(target, link).unwrap();
+    sw_pal::testutil::symlink_dir(link, target).unwrap();
 }
