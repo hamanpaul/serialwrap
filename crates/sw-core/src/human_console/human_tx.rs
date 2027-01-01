@@ -105,6 +105,11 @@ impl HumanLane {
             || self.backlog.iter().any(|b| b.tag.client_id == client_id)
     }
 
+    /// backlog 中有該 client 尚未路由的輸入（不含回放）。
+    pub(crate) fn has_input_backlog_for(&self, client_id: &str) -> bool {
+        self.backlog.iter().any(|item| item.kind == BacklogKind::Input && item.tag.client_id == client_id)
+    }
+
     /// 該 console 尚有已受理、未出列的 Human TX backlog（issue 355：孤兒輸入回放不屬於 console，不計入）。
     pub fn has_backlogged_for(&self, client_id: &str, lifetime: u64) -> bool {
         self.backlog.iter().any(|item| {

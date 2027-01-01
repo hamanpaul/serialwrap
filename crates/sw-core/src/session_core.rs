@@ -890,9 +890,6 @@ pub struct SessionCore {
     reboot_abortable: Option<OpId>,
     /// issue 468（BC-55）：已決定中止、尚未回報結束的前景命令；這段期間不再重探，也不受理它的逾時救援。
     reboot_aborted: Option<OpId>,
-    /// issue 468（BC-55）：中止的命令正在收尾而探測已起跑；暫存的按鍵留給探測收尾的 `route_login_probe_deferred` 送出。
-    /// 只在 `op_finished` 收尾期間成立。
-    replay_after_probe: bool,
     /// 最近一次開機 banner 的 `(epoch, rx_seq)`。
     last_boot_banner: Option<(u64, u64)>,
     drain_stalled: bool,
@@ -1504,7 +1501,6 @@ impl SessionCore {
             foreground_reboot: false,
             reboot_abortable: None,
             reboot_aborted: None,
-            replay_after_probe: false,
             last_boot_banner: None,
             drain_stalled: false,
             drain_timeout_epoch: None,
@@ -11371,16 +11367,15 @@ impl SessionCore {
             if self.handoff_freeze_state() == crate::admission::HandoffFreezeState::Open {
                 effects.extend(self.reprobe_tick(now));
             }
-            self.replay_after_probe = self.deps.fence.with(|f| f.login_probe_guard.is_some());
+            let probing = self.deps.fence.with(|f| f.login_probe_guard.is_some());
             let typed = self.human.consoles.keys().any(|cid| self.human.deferred_len_for(cid) > 0);
-            if !self.replay_after_probe && typed {
+            if !probing && typed {
                 // 決定中止之後又收到 RX，探測要再等一次靜默：暫存的按鍵這就送出，算作剛打過字。
                 self.human.ownership.last_human_input_at = Some(now);
             }
         }
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
-        self.replay_after_probe = false;
         self.self_test_suspend_end(suspended, &mut effects);
         self.attach_after_op_panic(panicked, epoch, &mut effects, now);
         if !rebooted {

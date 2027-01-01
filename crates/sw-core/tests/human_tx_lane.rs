@@ -28,8 +28,13 @@ fn human_txs(effects: &[Effect]) -> Vec<(TxClass, String, Vec<u8>)> {
         .collect()
 }
 
+/// SHELL_PROFILE 加上密碼提示（`defer_two` 用）。
+fn password_profile() -> String {
+    SHELL_PROFILE.replacen("    timeout_s: 2.0\n", "    timeout_s: 2.0\n    password_regex: 'Password: ?$'\n", 1)
+}
+
 fn manual(cids: &[&str]) -> CoreHarness {
-    let mut h = CoreHarness::new(SHELL_PROFILE);
+    let mut h = CoreHarness::new(&password_profile());
     h.to_ready();
     h.set_auto_complete_human_tx(false);
     for cid in cids {
@@ -40,7 +45,7 @@ fn manual(cids: &[&str]) -> CoreHarness {
 
 /// c1 human lease（PTY，自動開 lease 並成為 raw owner）。
 fn manual_lease() -> CoreHarness {
-    let mut h = CoreHarness::new(SHELL_PROFILE);
+    let mut h = CoreHarness::new(&password_profile());
     h.to_ready();
     h.set_auto_complete_human_tx(false);
     h.attach_pty_console("c1", true);
@@ -425,19 +430,27 @@ fn backlog_overflow_clears_client() {
     assert!(after < HUMAN_TX_BACKLOG_MAX_BYTES, "溢位時整段清空");
 }
 
+/// 命令執行中擁有者 c1 打的兩段字：後一段在密碼提示期間打，兩段不合併，回放時是同一 hold 的兩筆。
+/// （行模式的 client 不會有回放：它的字進自己的行編輯器，issue 485。）
+fn defer_two(h: &mut CoreHarness) {
+    h.input("c1", b"x");
+    h.rx.observe_password_prompt_bytes(b"Password: ");
+    h.input("c1", b"y");
+    assert_eq!(h.deferred_len("c1"), 2);
+}
+
 #[test]
 fn replay_items_are_serialized() {
-    let mut h = manual(&["c1", "c2"]);
+    let mut h = manual(&["c1"]);
     let (adm, _) = h.fg_begin(false);
-    h.input("c1", b"x"); // owner＋admission 關 → defer
-    h.seed_deferred("c2", b"y");
+    defer_two(&mut h); // owner＋admission 關 → defer
     let fx = h.fg_finish(adm);
     assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c1".to_string(), b"x".to_vec())]);
     let hold = h.last_human_permit().unwrap().replay_hold;
     assert!(hold.is_some());
     assert_eq!(h.replay_hold().unwrap().remaining, 2);
     let fx = h.complete_human_tx(TxOutcome::Completed(1), None);
-    assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c2".to_string(), b"y".to_vec())]);
+    assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c1".to_string(), b"y".to_vec())]);
     assert_eq!(h.last_human_permit().unwrap().replay_hold, hold, "同一 hold");
     assert!(h.replay_hold().is_some());
     h.complete_human_tx(TxOutcome::Completed(1), None);
@@ -448,46 +461,43 @@ fn replay_items_are_serialized() {
 #[test]
 fn ownership_change_mid_replay_redefers_unsent() {
     let mut h = manual_lease();
-    h.connect_stream_console("c2", ConsoleTransportKind::TcpTelnet);
-    // 建立 c1 "x"、c2 "y" 的 deferred：c1 suspend 期間 defer；c2 以 owner 身分在 admission 關閉時 defer
     let (adm, _) = h.fg_begin(true);
-    h.input("c1", b"x");
-    h.seed_deferred("c2", b"y");
+    defer_two(&mut h);
     let fx = h.fg_finish(adm);
     assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c1".to_string(), b"x".to_vec())]);
     let first_hold = h.last_human_permit().unwrap().replay_hold.unwrap();
     let mark = h.human_tx().len();
     let (adm2, _) = h.fg_begin(true);
     assert_eq!(h.fence_replay_auth(), None);
-    assert_eq!(h.deferred_len("c2"), 1, "y 已立即放回");
+    assert_eq!(h.deferred_len("c1"), 1, "y 已立即放回");
     h.input("c1", b"n");
     h.complete_human_tx(TxOutcome::NotSubmitted, Some(FenceReject::ReplayRevoked));
     assert_eq!(h.human_tx().len(), mark, "兩次 fg 之間無新 HumanTx");
     let fx = h.fg_finish(adm2);
-    assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c1".to_string(), b"xn".to_vec())]);
+    assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c1".to_string(), b"x".to_vec())]);
     let second_hold = h.last_human_permit().unwrap().replay_hold.unwrap();
     assert_ne!(second_hold, first_hold);
-    let fx = h.complete_human_tx(TxOutcome::Completed(2), None);
-    assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c2".to_string(), b"y".to_vec())]);
+    let fx = h.complete_human_tx(TxOutcome::Completed(1), None);
+    assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c1".to_string(), b"y".to_vec())]);
     assert_eq!(h.last_human_permit().unwrap().replay_hold, Some(second_hold));
+    let fx = h.complete_human_tx(TxOutcome::Completed(1), None);
+    assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c1".to_string(), b"n".to_vec())], "後打的字在最後");
 }
 
 #[test]
 fn revoked_replay_completed_before_revoke_is_kept() {
     let mut h = manual_lease();
-    h.connect_stream_console("c2", ConsoleTransportKind::TcpTelnet);
     let (adm, _) = h.fg_begin(true);
-    h.input("c1", b"x");
-    h.seed_deferred("c2", b"y");
+    defer_two(&mut h);
     h.fg_finish(adm);
     let (adm2, _) = h.fg_begin(true);
     let warns = h.warns().len();
     let fx = h.complete_human_tx(TxOutcome::Completed(1), None);
     assert!(human_txs(&fx).is_empty(), "不重送 x");
     assert_eq!(h.warns().len(), warns, "已提交者照實記錄、無 WARNING");
-    assert_eq!(h.deferred_len("c2"), 1);
+    assert_eq!(h.deferred_len("c1"), 1);
     let fx = h.fg_finish(adm2);
-    assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c2".to_string(), b"y".to_vec())]);
+    assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c1".to_string(), b"y".to_vec())]);
 }
 
 #[test]
@@ -586,51 +596,49 @@ fn deferred_replay_after_revoked_waits_for_idle_foreground() {
 /// 斷線前已接受的 Replay backlog 依序送出，直到完成後才移除 console。
 #[test]
 fn disconnect_settles_backlogged_replay_hold() {
-    let mut h = manual(&["c1", "c2"]);
+    let mut h = manual(&["c1"]);
     let (adm, _) = h.fg_begin(false);
-    h.input("c1", b"x");
-    h.seed_deferred("c2", b"y");
+    defer_two(&mut h);
     h.fg_finish(adm);
     assert_eq!(h.replay_hold().unwrap().remaining, 2);
-    h.disconnect("c2");
+    h.disconnect("c1");
     let next = h.complete_human_tx(TxOutcome::Completed(1), None);
     assert_eq!(
         human_txs(&next),
-        vec![(TxClass::HumanReplay, "human:c2".to_string(), b"y".to_vec())],
-        "c2 唯一的 Replay backlog 必須在 c1 的在途 job 後送出"
+        vec![(TxClass::HumanReplay, "human:c1".to_string(), b"y".to_vec())],
+        "排隊的 Replay 必須在同一 console 的在途 job 後送出"
     );
-    assert_eq!(h.replay_hold().unwrap().remaining, 1, "c2 的 Replay 尚未結算");
-    assert!(h.core.human_console().consoles.contains_key("c2"));
+    assert_eq!(h.replay_hold().unwrap().remaining, 1, "排隊的 Replay 尚未結算");
+    assert!(h.core.human_console().consoles.contains_key("c1"));
     assert!(human_txs(&h.complete_human_tx(TxOutcome::Completed(1), None)).is_empty());
     assert_eq!(h.replay_hold(), None, "所有 Replay 結算後才釋放 hold");
     assert_eq!(h.fence_replay_auth(), None);
     assert!(!h.foreground_busy(), "hold 釋放後前景不忙");
     let sent = h.human_tx();
     assert_eq!(
-        sent.iter().filter(|(_, source, payload)| source == "human:c2" && payload == b"y").count(),
+        sent.iter().filter(|(_, source, payload)| source == "human:c1" && payload == b"y").count(),
         1,
         "斷線前已接受的 Replay 只能送出一次"
     );
-    assert!(!h.core.human_console().consoles.contains_key("c2"));
+    assert!(!h.core.human_console().consoles.contains_key("c1"));
     let c = h.start_foreground_command("echo after");
     let _ = c;
 
-    let mut invalidated = manual(&["c1", "c2"]);
+    let mut invalidated = manual(&["c1"]);
     let (adm, _) = invalidated.fg_begin(false);
-    invalidated.input("c1", b"x");
-    invalidated.seed_deferred("c2", b"y");
+    defer_two(&mut invalidated);
     invalidated.fg_finish(adm);
-    invalidated.disconnect("c2");
+    invalidated.disconnect("c1");
     let rejected = invalidated.invalidate(InvalidateReason::Recovery);
     assert!(
         rejected.iter().any(|effect| matches!(effect, Effect::Warn(message)
-            if message.contains("client_id=c2") && message.contains("reason=recovery") && message.contains("bytes=1"))),
+            if message.contains("client_id=c1") && message.contains("reason=recovery") && message.contains("bytes=1"))),
         "Replay backlog 因 Recovery 失效時必須寫 WARNING"
     );
     assert!(
         rejected.iter().any(|effect| matches!(effect, Effect::WalMeta { meta, .. }
             if meta.get("event").and_then(PyValue::as_str) == Some("console_input_rejected")
-                && meta.get("client_id").and_then(PyValue::as_str) == Some("c2")
+                && meta.get("client_id").and_then(PyValue::as_str) == Some("c1")
                 && meta.get("reason").and_then(PyValue::as_str) == Some("recovery")
                 && meta.get("bytes").and_then(PyValue::as_i64) == Some(1)
                 && meta.get("items").and_then(PyValue::as_i64) == Some(1))),
@@ -641,7 +649,7 @@ fn disconnect_settles_backlogged_replay_hold() {
         invalidated
             .human_tx()
             .iter()
-            .filter(|(_, source, payload)| source == "human:c2" && payload == b"y")
+            .filter(|(_, source, payload)| source == "human:c1" && payload == b"y")
             .count(),
         0,
         "Recovery 後不得送出已拒絕的 Replay"
@@ -733,22 +741,21 @@ fn disconnect_preserves_deferred_input_until_it_is_replayed() {
 /// High（2f4f76a）：backlog 溢位清掉某 client 的回放時同樣要結算 hold，且 hold 釋放後佇列可出列。
 #[test]
 fn overflow_settles_backlogged_replay_hold() {
-    let mut h = manual(&["c1", "c2"]);
+    let mut h = manual(&["c1"]);
     let (adm, _) = h.fg_begin(false);
-    h.input("c1", b"x");
-    h.seed_deferred("c2", b"y");
+    defer_two(&mut h);
     h.fg_finish(adm);
     assert_eq!(h.replay_hold().unwrap().remaining, 2);
-    // c2 的 "y" 回放在 backlog；c2 後續輸入排在其後直到溢位、整段清空（含 y）。
+    // "y" 的回放在 backlog；後續輸入排在其後直到溢位、整段清空（含 y）。
     let chunk = vec![b'z'; 8192];
     let mut sent = 0usize;
-    while sent <= HUMAN_TX_BACKLOG_MAX_BYTES {
-        h.input("c2", &chunk);
+    while sent <= HUMAN_TX_BACKLOG_MAX_BYTES && !h.warns().iter().any(|w| w.contains("human TX backlog")) {
+        h.input("c1", &chunk);
         sent += chunk.len();
     }
-    assert!(h.warns().iter().any(|w| w.contains("human TX backlog") && w.contains("client_id=c2")));
+    assert!(h.warns().iter().any(|w| w.contains("human TX backlog") && w.contains("client_id=c1")));
     let fx = h.complete_human_tx(TxOutcome::Completed(1), None);
-    assert!(human_txs(&fx).is_empty(), "c2 的 backlog 已清空：{:?}", human_txs(&fx).len());
+    assert!(human_txs(&fx).is_empty(), "backlog 已清空：{:?}", human_txs(&fx).len());
     assert_eq!(h.replay_hold(), None, "hold 應釋放");
     assert!(!h.foreground_busy());
 }

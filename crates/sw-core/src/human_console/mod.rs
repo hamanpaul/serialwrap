@@ -31,6 +31,15 @@ pub enum ConsoleTransportKind {
     Com0com,
 }
 
+/// 密碼提示期間開始、還沒結束的一行。
+#[derive(Debug, Clone)]
+pub struct PasswordLine {
+    pub input_epoch: u64,
+    /// 這一行目前的 byte 數（退格扣一）；歸零就不再算密碼。
+    pub typed: usize,
+    pub secret_tx: crate::tx_writer::SecretTx,
+}
+
 /// 一個 console 的 core 側紀錄。
 #[derive(Debug, Clone)]
 pub struct ConsoleRecord {
@@ -46,6 +55,8 @@ pub struct ConsoleRecord {
     pub line_epoch: u64,
     /// 目前這一行有字是在密碼提示期間打的：不論之後由哪條路送出，整行照 secret 處理。
     pub line_secret: Option<crate::tx_writer::SecretTx>,
+    /// 正在打的一行是在密碼提示期間開始的。
+    pub password_line: Option<PasswordLine>,
 }
 
 /// 07 D-22：回放保留；`remaining`＝本 hold 尚未結算的 HumanReplay 數。

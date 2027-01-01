@@ -17,7 +17,7 @@ use crate::deferred::{ClassifiedReplay, DeferOutcome, OrphanDrop, OrphanMark, Re
 use crate::human_console::human_tx::{BacklogItem, BacklogKind, HumanTxTag, InFlightJob};
 use crate::human_console::line_mode::human_console_mode;
 use crate::human_console::ownership::InputRoute;
-use crate::human_console::{ConsoleRecord, ConsoleScanSnapshot, ConsoleTransportKind, ReplayHold};
+use crate::human_console::{ConsoleRecord, ConsoleScanSnapshot, ConsoleTransportKind, PasswordLine, ReplayHold};
 use crate::human_console::line_editor::LineEditor;
 use crate::tx_writer::{HumanSecretRange, SecretTx, TxClass, TxReport};
 
@@ -475,24 +475,24 @@ impl SessionCore {
         line_console: Option<bool>,
         fx: &mut Vec<Effect>,
     ) {
-        if line_console.is_none() {
-            self.settle_line_leftover_on_leave(client_id, fx);
-        }
+        // lease 失效的 stash client 不一定已離線，行編輯器留著。
+        let leaving = line_console.is_none();
         let line_console = line_console.unwrap_or_else(|| {
             matches!(self.human.ownership.peek_route(client_id), InputRoute::Line)
         });
+        let lifetime = self.human.consoles.get(client_id).map(|c| c.client_lifetime);
+        // 延後移除完成時再次呼叫：保留期限與連線世代都自實際離線當下起算。
         let mark = OrphanMark {
-            at: self.now_cache,
-            conn_epoch: self.generations.conn_epoch,
             line_console,
+            ..lifetime
+                .and_then(|lifetime| self.offline_marks.get(&(client_id.to_string(), lifetime)).copied())
+                .unwrap_or(OrphanMark {
+                    at: self.now_cache,
+                    conn_epoch: self.generations.conn_epoch,
+                    line_console,
+                })
         };
-        if let Some(lifetime) = self
-            .human
-            .consoles
-            .get(client_id)
-            .map(|c| c.client_lifetime)
-            .filter(|lifetime| self.human.lane.has_any_for(client_id, *lifetime))
-        {
+        if let Some(lifetime) = lifetime.filter(|lifetime| self.human.lane.has_any_for(client_id, *lifetime)) {
             // 該 client 仍有 lane 項目時記住實際離線時刻：延後移除完成時再次呼叫不覆寫；回放撤銷放回前端時據此
             // 計算保留期限。
             self.offline_marks
@@ -501,6 +501,14 @@ impl SessionCore {
                     line_console: false,
                     ..mark
                 });
+        }
+        // V5：排隊中還有它的字時先不切，結算完（`finish_pending_console_removals`）再把行編輯器、暫存與排隊的字合起來切一次；
+        // 先切會把前半行當殘片丟掉、後半行照樣送出。
+        if lifetime.is_some_and(|lifetime| self.human.lane.has_backlogged_for(client_id, lifetime)) {
+            return;
+        }
+        if leaving {
+            self.settle_line_leftover_on_leave(client_id, fx);
         }
         let Some(split) = self.human.deferred_mut().orphan_client(client_id, mark) else {
             return;
@@ -517,14 +525,10 @@ impl SessionCore {
     }
 
     /// issue 493：離線時行編輯器裡的半行。暫存裡還有它的後半段就接回最前面，一起依最後一個行終止符切割；沒有就是殘片，丟棄並記錄。
-    /// lane 還有這個 client 的輸入時先不動，等延後移除完成時再處理。
     fn settle_line_leftover_on_leave(&mut self, client_id: &str, fx: &mut Vec<Effect>) {
         let Some(lifetime) = self.human.consoles.get(client_id).map(|console| console.client_lifetime) else {
             return;
         };
-        if self.human.lane.has_any_for(client_id, lifetime) {
-            return;
-        }
         let Some((line, secret_tx)) = self.take_line_leftover(client_id, fx) else {
             return;
         };
@@ -796,9 +800,9 @@ impl SessionCore {
         secret_tx
     }
 
-    /// 依序把回放項目中的 line-buffer 孤兒整行改走 line 提交，其餘照既有 raw 回放（建立／併入 D-22 hold）。
+    /// 依序把孤兒輸入中 line-buffer console 的整行改走 line 提交，其餘照既有 raw 回放（建立／併入 D-22 hold）。
     /// `epoch` 為取出這批項目當下的 `input_epoch`。
-    fn dispatch_replays(&mut self, items: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
+    fn dispatch_orphans(&mut self, items: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
         let now = self.now_cache;
         let mut raw: Vec<ClassifiedReplay> = Vec::new();
         let mut lines: Vec<ClassifiedReplay> = Vec::new();
@@ -967,10 +971,6 @@ impl SessionCore {
             .iter()
             .filter(|((client_id, lifetime), _)| {
                 !self.human.lane.has_outstanding_for(client_id, *lifetime)
-                    && !self
-                        .human
-                        .deferred_summary_for(client_id)
-                        .is_some_and(|(entry_lifetime, _, _)| entry_lifetime == *lifetime)
             })
             .map(|(key, mode)| (key.clone(), *mode))
             .collect();
@@ -982,22 +982,6 @@ impl SessionCore {
             }
             // issue 355（O8）：與其他離線路徑同一套處理（O2、O5）。
             self.orphan_client_input(&client_id, None, fx);
-            // issue 416：佇列結算時改走 line 路由、未遇行終止符而留在 line editor 的半行，移除時丟棄並記錄一次。
-            if let Some(bytes) = self
-                .human
-                .consoles
-                .get(&client_id)
-                .map(|console| console.line.buffered_len())
-                .filter(|bytes| *bytes > 0)
-            {
-                let drop = OrphanDrop {
-                    client_id: client_id.clone(),
-                    client_lifetime: lifetime,
-                    input_epoch: self.generations.input_epoch,
-                    bytes,
-                };
-                self.record_orphan_drop(&drop, "client_gone_fragment", fx);
-            }
             let before = self.human.ownership.interactive_owner.clone();
             match mode {
                 PendingConsoleRemoval::Drop | PendingConsoleRemoval::Cleanup => {
@@ -1091,34 +1075,79 @@ impl SessionCore {
 
     // ---------------- 回放保留（D-22） ----------------
 
-    /// 回放點：有 revoked 在途者時延後（D-22(4)），否則取出全部可回放項目並建立／併入 hold。
+    /// 回放點（命令結束、lease 關閉、撤銷的回放結算）：取出全部可回放的暫存輸入。
     pub(super) fn replay_point(&mut self, fx: &mut Vec<Effect>) {
-        if self.replay_after_probe {
-            return;
-        }
-        if self.human.replay_hold.as_ref().is_some_and(|h| h.revoked) {
-            self.human.replay_after_revoked = true;
-            return;
-        }
-        self.human.replay_after_revoked = false;
-        let now = self.now_cache;
-        if self.human.deferred_has_orphans() {
-            self.drop_stale_orphans(now, fx);
-        }
-        let epoch = self.generations.input_epoch;
-        let items = self.human.take_replay(epoch);
-        self.dispatch_replays(items, epoch, fx);
+        self.drain_deferred(None, self.now_cache, false, fx);
     }
 
-    /// 07 D-15(4)：只回放某 client（context 允許時）。
-    fn replay_client(&mut self, client_id: &str, fx: &mut Vec<Effect>) {
+    /// 暫存輸入的唯一出口（`only` 為 `Some` 時只取該 client）：依原順序逐項照 client 當下的身分處理——可直接輸入者建立／併入
+    /// D-22 hold 後送出，其餘進它的行編輯器，daemon 不替沒有輸入權的人直接寫 UART；孤兒輸入照 BC-28。
+    /// 兩種情況先不取出，之後一定會再來一次：確認 READY 的探測在途（探測結束時取出）、回放授權撤銷中（D-22(4)，那一筆結算後取出）。
+    /// `typed_now` 為真時算作剛打過字（確認探測期間打的字）。
+    fn drain_deferred(&mut self, only: Option<&str>, now: Mono, typed_now: bool, fx: &mut Vec<Effect>) {
+        if self.login_probe_captures_input() {
+            return;
+        }
         if self.human.replay_hold.as_ref().is_some_and(|h| h.revoked) {
             self.human.replay_after_revoked = true;
             return;
         }
         let epoch = self.generations.input_epoch;
-        let item = self.human.take_replay_for(client_id, epoch);
-        self.submit_replays(item.into_iter().collect(), fx);
+        let items = match only {
+            Some(client_id) => self.human.take_replay_for(client_id, epoch),
+            None => {
+                self.human.replay_after_revoked = false;
+                if self.human.deferred_has_orphans() {
+                    self.drop_stale_orphans(now, fx);
+                }
+                self.human.take_replay(epoch)
+            }
+        };
+        let mut orphans: Vec<ClassifiedReplay> = Vec::new();
+        let mut back: Vec<(ClassifiedReplay, u64)> = Vec::new();
+        for item in items {
+            if item.orphan.is_some() {
+                orphans.push(item);
+                continue;
+            }
+            // 還有更晚的字在寫入排隊：輪到那些字時接在後面一起取出，否則後一段會排到它們後面。離線者結算完切割後照孤兒處理（V5）。
+            if self.human.lane.has_input_backlog_for(&item.replay.client_id)
+                || self.is_console_removal_pending(&item.replay.client_id)
+            {
+                back.push((item, epoch));
+                continue;
+            }
+            // issue 355（O4）：相鄰的孤兒輸入成批處理，與在線 client 的項目維持原插入順序。
+            self.dispatch_orphans(std::mem::take(&mut orphans), epoch, fx);
+            let ClassifiedReplay { mut replay, mut secret_tx, .. } = item;
+            let route = if typed_now {
+                self.human.ownership.route_input(&replay.client_id, now)
+            } else {
+                self.human.ownership.peek_route(&replay.client_id)
+            };
+            if matches!(route, InputRoute::Raw { .. }) {
+                self.prepend_line_leftover(&replay.client_id, &mut replay.bytes, &mut secret_tx, fx);
+                // raw replay 取得 D-22 hold，確保 READY 後 agent 命令不會超車尚未送出的人工輸入。
+                self.submit_replays(vec![ClassifiedReplay { replay, secret_tx, orphan: None }], fx);
+            } else {
+                let Replay { client_id, client_lifetime, bytes, .. } = replay;
+                self.route_console_input(&client_id, client_lifetime, epoch, secret_tx, bytes, now, fx);
+            }
+        }
+        self.dispatch_orphans(orphans, epoch, fx);
+        self.human.deferred_mut().restore_classified_front(back, epoch);
+    }
+
+    /// 該 client 的暫存輸入此刻可以取出：行模式隨時可以（進它的行編輯器，不碰 UART）；可直接輸入者要前景空閒（07 D-15(4)）。
+    fn drain_client_if_allowed(&mut self, client_id: &str, fx: &mut Vec<Effect>) {
+        let allowed = match self.human.ownership.peek_route(client_id) {
+            InputRoute::Raw { .. } => self.foreground.is_none(),
+            InputRoute::Line => true,
+            InputRoute::Defer | InputRoute::DropFlash => false,
+        };
+        if allowed && self.human.deferred_len_for(client_id) > 0 {
+            self.drain_deferred(Some(client_id), self.now_cache, false, fx);
+        }
     }
 
     fn submit_replays(&mut self, items: Vec<ClassifiedReplay>, fx: &mut Vec<Effect>) {
@@ -1179,6 +1208,8 @@ impl SessionCore {
         if let Some(hold) = self.human.replay_hold.as_mut() {
             hold.revoked = true;
         }
+        // 在途那一筆結算後再取出，不必等下一次按鍵。
+        self.human.replay_after_revoked = true;
         let pending = self.human.lane.take_replays_of(hold_id);
         let n = pending.len();
         self.restore_front(pending.into_iter().map(|b| (b.tag, b.payload)).collect());
@@ -1213,8 +1244,8 @@ impl SessionCore {
             return;
         }
         let epoch = self.generations.input_epoch;
-        // issue 355（O8）：已是孤兒的項目沿用原標記；屬於已離線（含延後移除中）client 的項目照孤兒輸入放回，
-        // 離線時刻取實際離線當下（查無時以放回當下計），不得無聲消失。
+        // issue 355（O8）：已是孤兒的項目沿用原標記；屬於已離線 client 的項目照孤兒輸入放回，離線時刻取實際離線當下（查無時
+        // 以放回當下計），不得無聲消失。延後移除中的 client 還有字在排隊，照在線處理，結算完再切割（V5）。
         let now_mark = OrphanMark {
             at: self.now_cache,
             conn_epoch: self.generations.conn_epoch,
@@ -1224,8 +1255,7 @@ impl SessionCore {
             .into_iter()
             .map(|(tag, bytes)| {
                 let key = (tag.client_id.clone(), tag.client_lifetime);
-                let gone = !self.human.is_live(&tag.client_id, tag.client_lifetime)
-                    || self.pending_console_removals.contains_key(&key);
+                let gone = !self.human.is_live(&tag.client_id, tag.client_lifetime);
                 let orphan = tag.orphan.or_else(|| {
                     gone.then(|| self.offline_marks.get(&key).copied().unwrap_or(now_mark))
                 });
@@ -1362,34 +1392,33 @@ impl SessionCore {
         fx.push(Effect::HumanTx { tag, permit, payload });
     }
 
-    /// backlog 依序：Replay 直接送出、Input 重新路由；直到有在途者或 backlog 清空。
-    fn pump_lane(&mut self, now: Mono, fx: &mut Vec<Effect>) {
+    /// backlog 依序取出，直到有在途者或 backlog 清空：Input 重新路由；Replay 送出，但排隊期間已失去輸入權者改照當下身分處理。
+    /// 回 true＝因此釋放了 D-22 hold（呼叫端要接著起跑排隊的命令）。
+    fn pump_lane(&mut self, now: Mono, fx: &mut Vec<Effect>) -> bool {
+        let mut released = false;
         while self.human.lane.in_flight().is_none() {
-            let Some(item) = self.human.lane.pop_front() else {
-                return;
+            let Some(BacklogItem { tag, payload, kind }) = self.human.lane.pop_front() else {
+                break;
             };
-            match item.kind {
-                BacklogKind::Replay { hold } => self.emit_human_tx(item.tag, Some(hold), item.payload, fx),
-                BacklogKind::Input => {
-                    if item.tag.input_epoch != self.generations.input_epoch {
-                        self.warn_drop(&item.tag.client_id, "stale_epoch", item.tag.input_epoch, item.payload.len(), fx);
-                        continue;
-                    }
-                    if !self.human.is_live(&item.tag.client_id, item.tag.client_lifetime) {
-                        continue;
-                    }
-                    self.route_console_input(
-                        &item.tag.client_id,
-                        item.tag.client_lifetime,
-                        item.tag.input_epoch,
-                        item.tag.secret_tx,
-                        item.payload,
-                        now,
-                        fx,
-                    );
+            let live = self.human.is_live(&tag.client_id, tag.client_lifetime);
+            if let BacklogKind::Replay { hold } = kind {
+                let lost_input = live
+                    && tag.orphan.is_none()
+                    && matches!(self.human.ownership.peek_route(&tag.client_id), InputRoute::Line);
+                if !lost_input {
+                    self.emit_human_tx(tag, Some(hold), payload, fx);
+                    continue;
                 }
+                released |= self.hold_settled(1);
+            } else if tag.input_epoch != self.generations.input_epoch {
+                self.warn_drop(&tag.client_id, "stale_epoch", tag.input_epoch, payload.len(), fx);
+                continue;
+            } else if !live {
+                continue;
             }
+            self.route_console_input(&tag.client_id, tag.client_lifetime, tag.input_epoch, tag.secret_tx, payload, now, fx);
         }
+        released
     }
 
     /// 延後回放（D-22(4)）可兌現的 context：前景空閒、admission 開、未 suspend。
@@ -1398,38 +1427,12 @@ impl SessionCore {
         self.foreground.is_none() && !o.admission_blocked && o.suspend_depth == 0 && o.suspended_owner.is_none()
     }
 
-    /// 直接輸入被寫入端拒收、一個 byte 都沒送出（Python send_bytes 第三個 defer 點）：放回暫存的最前面，之後才打的字不會排到它
-    /// 前面；context 允許就立刻回放。等候期間已失去輸入權者照現在的身分處理（issue 485），確認探測在途時由探測收尾決定。
-    fn requeue_rejected_raw(&mut self, tag: HumanTxTag, payload: Vec<u8>, now: Mono, fx: &mut Vec<Effect>) {
-        let cid = tag.client_id.clone();
-        let removing = self.pending_console_removals.contains_key(&(cid.clone(), tag.client_lifetime));
-        if !removing
-            && !self.login_probe_captures_input()
-            && self.human.deferred_len_for(&cid) == 0
-            && matches!(self.human.ownership.peek_route(&cid), InputRoute::Line)
-        {
-            self.route_console_input(&cid, tag.client_lifetime, tag.input_epoch, tag.secret_tx, payload, now, fx);
-            return;
-        }
-        self.restore_front(vec![(tag, payload)]);
-        if self.human.deferred_len_for(&cid) > 0 && self.immediate_replay_allowed(&cid) {
-            self.replay_client(&cid, fx);
-        }
-    }
-
     /// 確認 READY（或登入）的探測在途：console 輸入一律先暫存。
     fn login_probe_captures_input(&self) -> bool {
         self.deps.fence.with(|f| {
             f.login_probe_guard
                 .is_some_and(|(epoch, _)| f.active_epoch == Some(epoch))
         })
-    }
-
-    /// D-15(4) 的「context 允許」：前景空閒、沒有確認探測在途（送了也會被擋下），且該 client 此刻會被路由為 Raw。
-    fn immediate_replay_allowed(&self, client_id: &str) -> bool {
-        self.foreground.is_none()
-            && !self.login_probe_captures_input()
-            && matches!(self.human.ownership.peek_route(client_id), InputRoute::Raw { .. })
     }
 
     /// `ControlEvent::HumanTxCompleted`：依 D-15(3) 結算、D-15(6) 結算帳本、D-22(3) 釋放 hold。
@@ -1525,17 +1528,20 @@ impl SessionCore {
                     }
                     self.restore_front(items);
                 } else if self.human.is_live(&cid, job.tag.client_lifetime) {
-                    self.requeue_rejected_raw(job.tag.clone(), job.payload.clone(), now, &mut fx);
+                    // 一個 byte 都沒送出（Python send_bytes 第三個 defer 點）：放回暫存最前面，再照當下的身分取出。
+                    self.restore_front(vec![(job.tag.clone(), job.payload.clone())]);
+                    self.drain_client_if_allowed(&cid, &mut fx);
                 }
             }
         }
-        let released = job.hold.is_some() && self.hold_settled(1);
-        self.pump_lane(now, &mut fx);
+        let mut released = job.hold.is_some() && self.hold_settled(1);
+        released |= self.pump_lane(now, &mut fx);
         self.finish_pending_console_removals(&mut fx);
-        if self.human.replay_after_revoked
+        if (self.human.replay_after_revoked || self.human.deferred_has_orphans())
             && !self.human.replay_hold.as_ref().is_some_and(|h| h.revoked)
             && self.deferred_replay_context_open()
         {
+            // 離線結算剛切割出來的整行也在這裡送出（V5）。
             // 延後的回放點只在前景空閒、admission 開且未 suspend 時兌現；否則留給下一個回放點
             // （該前景的 fg_finish／resume）處理，被撤銷者已 restore_front 不會遺失（D-22(4)）。
             self.replay_point(&mut fx);
@@ -1613,6 +1619,7 @@ impl SessionCore {
         let mut secret_tx = SecretTx::from_human_window(
             self.deps.rx.human_password_window_snapshot(),
         );
+        self.carry_password_line(client_id, input_epoch, &bytes, &mut secret_tx);
         classify_raw_secret_range(&bytes, &mut secret_tx);
         #[cfg(feature = "test-fakes")]
         notify_input_classified(
@@ -1623,24 +1630,8 @@ impl SessionCore {
                 .secret_len,
         );
         let secret_tx = Some(secret_tx);
-        if self.login_probe_captures_input() {
-            let current_epoch = self.generations.input_epoch;
-            let outcome = self
-                .human
-                .deferred_mut()
-                .append_with_secret(
-                    client_id,
-                    lifetime,
-                    input_epoch,
-                    current_epoch,
-                    &bytes,
-                    secret_tx,
-                );
-            self.defer_outcome_warn(client_id, outcome, &mut fx);
-            return fx;
-        }
         if self.human.lane.is_busy_for(client_id) {
-            // D-15(2)：同源順序
+            // D-15(2)：同源順序（確認探測在途時也排在後面，不越過還沒寫完的字）
             let seq = self.human.lane.next_seq();
             let tag = HumanTxTag {
                 seq,
@@ -1674,84 +1665,41 @@ impl SessionCore {
         fx
     }
 
+    /// 密碼提示期間開始打的一行，到這一行結束（或退格刪光）為止都照密碼處理，提示已經關閉也一樣：逐鍵輸入時，提示可能在打到
+    /// 一半時關閉。判定跟著打字當下的每一段走，之後由哪條路送出都不必再判。輸入作廢過就重新判定。
+    fn carry_password_line(&mut self, client_id: &str, input_epoch: u64, bytes: &[u8], secret_tx: &mut SecretTx) {
+        let Some(console) = self.human.consoles.get_mut(client_id) else {
+            return;
+        };
+        let in_window = typed_in_password_window(secret_tx);
+        let carried = console.password_line.take().filter(|line| line.input_epoch == input_epoch);
+        if let Some(line) = carried.as_ref().filter(|_| !in_window) {
+            *secret_tx = line.secret_tx.clone();
+        }
+        let mut typed = carried.as_ref().map_or(0, |line| line.typed);
+        let mut open = carried.is_some();
+        for byte in bytes {
+            match byte {
+                // Ctrl-C、Ctrl-D、Ctrl-U 也結束這一行。
+                b'\r' | b'\n' | 0x03 | 0x04 | 0x15 => typed = 0,
+                0x08 | 0x7f => typed = typed.saturating_sub(1),
+                _ => {
+                    typed += 1;
+                    open |= in_window;
+                }
+            }
+            open &= typed > 0;
+        }
+        if open {
+            console.password_line = Some(PasswordLine { input_epoch, typed, secret_tx: secret_tx.clone() });
+        }
+    }
+
     /// BC-20：probe 收尾後把 probe 期間擷取的輸入交回既有 raw／line 路由。
     pub(super) fn route_login_probe_deferred(&mut self, now: Mono) -> Vec<Effect> {
         let mut fx = Vec::new();
-        if self.human.deferred_has_orphans() {
-            self.drop_stale_orphans(now, &mut fx);
-        }
-        let epoch = self.generations.input_epoch;
-        let items = self.human.take_replay(epoch);
-        // issue 355（O4）：依原插入順序逐項路由；相鄰的孤兒輸入成批處理（孤兒不需 client 存活：raw 孤兒取得
-        // D-22 hold，line 孤兒照 line 規則提交），在線 client 照既有 raw／line 路由。
-        let mut orphans: Vec<ClassifiedReplay> = Vec::new();
-        for item in items {
-            if item.orphan.is_some() {
-                orphans.push(item);
-                continue;
-            }
-            self.route_probe_orphans(std::mem::take(&mut orphans), epoch, &mut fx);
-            let ClassifiedReplay {
-                mut replay, mut secret_tx, ..
-            } = item;
-            let route = self.human.ownership.route_input(&replay.client_id, now);
-            match route {
-                InputRoute::Raw { .. } => {
-                    self.prepend_line_leftover(&replay.client_id, &mut replay.bytes, &mut secret_tx, &mut fx);
-                    if self.human.replay_hold.as_ref().is_some_and(|hold| hold.revoked) {
-                        self.human.replay_after_revoked = true;
-                        self.human
-                            .deferred_mut()
-                            .restore_classified_front(
-                                vec![(
-                                    ClassifiedReplay {
-                                        replay,
-                                        secret_tx,
-                                        orphan: None,
-                                    },
-                                    epoch,
-                                )],
-                                epoch,
-                            );
-                    } else {
-                        // raw replay 取得 D-22 hold，確保 READY 後 agent 命令不會超車尚未送出的人工輸入。
-                        self.submit_replays(
-                            vec![ClassifiedReplay {
-                                replay,
-                                secret_tx,
-                                orphan: None,
-                            }],
-                            &mut fx,
-                        );
-                    }
-                }
-                _ => self.route_console_input(
-                    &replay.client_id,
-                    replay.client_lifetime,
-                    epoch,
-                    secret_tx,
-                    replay.bytes,
-                    now,
-                    &mut fx,
-                ),
-            }
-        }
-        self.route_probe_orphans(orphans, epoch, &mut fx);
+        self.drain_deferred(None, now, true, &mut fx);
         fx
-    }
-
-    /// probe 收尾的一批相鄰孤兒輸入：回放授權已撤銷時照原樣放回 deferred（等下一個回放點），否則照回放處理。
-    fn route_probe_orphans(&mut self, orphans: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
-        if orphans.is_empty() {
-            return;
-        }
-        if self.human.replay_hold.as_ref().is_some_and(|hold| hold.revoked) {
-            self.human.replay_after_revoked = true;
-            let back = orphans.into_iter().map(|item| (item, epoch)).collect();
-            self.human.deferred_mut().restore_classified_front(back, epoch);
-        } else {
-            self.dispatch_replays(orphans, epoch, fx);
-        }
     }
 
     /// issue 492（BC-61）：`client_id` 的字要走直接輸入時，把行編輯器裡還沒按 Enter 的半行接在前面，板子收到使用者打的
@@ -1804,67 +1752,57 @@ impl SessionCore {
         now: Mono,
         fx: &mut Vec<Effect>,
     ) {
-        let route = match self.human.ownership.route_input(client_id, now) {
-            // 這個 console 還有更早的字暫存著：排在它後面，順序不變（行編輯器的半行因此一定早於暫存的字）。
-            InputRoute::Line if self.human.deferred_len_for(client_id) > 0 => InputRoute::Defer,
-            route => route,
+        // 字離開任何等候處時都由這裡決定去向：確認探測在途一律暫存；這個 console 還有更早的字暫存著就排在它後面。
+        let route = if self.login_probe_captures_input() {
+            InputRoute::Defer
+        } else {
+            self.human.ownership.route_input(client_id, now)
         };
+        let queued_behind = self.human.deferred_len_for(client_id) > 0;
         if matches!(route, InputRoute::Raw { .. } | InputRoute::Defer) {
             self.prepend_line_leftover(client_id, &mut bytes, &mut secret_tx, fx);
         }
         match route {
             InputRoute::DropFlash => self.warn_drop(client_id, "flash", input_epoch, bytes.len(), fx),
-            InputRoute::Raw { .. } => {
-                if self.human.deferred_len_for(client_id) > 0 {
-                    let epoch = self.generations.input_epoch;
-                    let outcome = self
-                        .human
-                        .deferred_mut()
-                        .append_with_secret(
-                            client_id,
-                            lifetime,
-                            input_epoch,
-                            epoch,
-                            &bytes,
-                            secret_tx,
-                        );
-                    self.defer_outcome_warn(client_id, outcome, fx);
-                    if self.immediate_replay_allowed(client_id) {
-                        self.replay_client(client_id, fx);
-                    }
-                } else {
-                    self.lane_submit(
-                        client_id,
-                        lifetime,
-                        input_epoch,
-                        TxClass::HumanRaw,
-                        None,
-                        secret_tx,
-                        None,
-                        bytes,
-                        fx,
-                    );
-                }
+            InputRoute::Raw { .. } if !queued_behind => self.lane_submit(
+                client_id,
+                lifetime,
+                input_epoch,
+                TxClass::HumanRaw,
+                None,
+                secret_tx,
+                None,
+                bytes,
+                fx,
+            ),
+            InputRoute::Raw { .. } | InputRoute::Line if queued_behind => {
+                self.defer_input(client_id, lifetime, input_epoch, &bytes, secret_tx, fx);
+                self.drain_client_if_allowed(client_id, fx);
             }
-            InputRoute::Defer => {
-                let epoch = self.generations.input_epoch;
-                let outcome = self
-                    .human
-                    .deferred_mut()
-                    .append_with_secret(
-                        client_id,
-                        lifetime,
-                        input_epoch,
-                        epoch,
-                        &bytes,
-                        secret_tx,
-                    );
-                self.defer_outcome_warn(client_id, outcome, fx);
+            InputRoute::Raw { .. } | InputRoute::Defer => {
+                self.defer_input(client_id, lifetime, input_epoch, &bytes, secret_tx, fx);
             }
             InputRoute::Line => {
                 self.console_line_input(client_id, lifetime, &bytes, secret_tx, now, fx)
             }
         }
+    }
+
+    fn defer_input(
+        &mut self,
+        client_id: &str,
+        lifetime: u64,
+        input_epoch: u64,
+        bytes: &[u8],
+        secret_tx: Option<SecretTx>,
+        fx: &mut Vec<Effect>,
+    ) {
+        let epoch = self.generations.input_epoch;
+        let outcome = self
+            .human
+            .deferred_mut()
+            .append_with_secret(client_id, lifetime, input_epoch, epoch, bytes, secret_tx);
+        self.defer_outcome_warn(client_id, outcome, fx);
     }
 
     /// line editor：echo 先於提交；每行以 `SubmitOrigin::HumanConsole` 進 arbiter（`_on_console_line`）。
@@ -1878,7 +1816,8 @@ impl SessionCore {
         fx: &mut Vec<Effect>,
     ) {
         let mut start = 0;
-        let mut hide_local_echo = self.deps.rx.human_password_window_active();
+        let mut hide_local_echo = self.deps.rx.human_password_window_active()
+            || secret_tx.as_ref().is_some_and(typed_in_password_window);
         while start < bytes.len() {
             let end = console_input_segment_end(bytes, start);
             let submitted = self.console_line_input_segment(
@@ -2071,6 +2010,7 @@ impl SessionCore {
                 attached_at: now,
                 line: LineEditor::new(),
                 line_epoch: 0,
+                password_line: None,
                 line_secret: None,
             },
         );
@@ -2268,6 +2208,7 @@ impl SessionCore {
                 attached_at: now,
                 line: LineEditor::new(),
                 line_epoch: 0,
+                password_line: None,
                 line_secret: None,
             },
         );
@@ -2334,6 +2275,7 @@ impl SessionCore {
                 attached_at: now,
                 line: LineEditor::new(),
                 line_epoch: 0,
+                password_line: None,
                 line_secret: None,
             },
         );
@@ -2537,6 +2479,20 @@ impl SessionCore {
             fx.push(Effect::ConsoleStopSerial);
         }
         if *kind == StopKind::Release {
+            // 行編輯器裡的半行收回後不得送出，不論 console 保留或關閉都丟棄並記錄（issue 493）。
+            let epoch = self.generations.input_epoch;
+            let mut halves = Vec::new();
+            for rec in self.human.consoles.values_mut() {
+                let len = rec.line.buffered_len();
+                if len > 0 {
+                    rec.line = LineEditor::new();
+                    rec.line_secret = None;
+                    halves.push((rec.client_id.clone(), rec.client_lifetime, len));
+                }
+            }
+            for (cid, lifetime, len) in halves {
+                self.record_released_input_drop(&cid, lifetime, epoch, len, fx);
+            }
             // issue 329：保留判定在 release 受理時算一次（回覆的 closed／retained 與此處一致）；已 RELEASED 再 release
             // 等沒有預先判定的路徑於此判定。
             let keep = self
@@ -2575,19 +2531,6 @@ impl SessionCore {
                 });
                 if !owner_kept {
                     self.retained_human = None;
-                }
-                // L3：保留者 line editor 裡的半行收回後不得送出，丟棄並記錄。
-                let epoch = self.generations.input_epoch;
-                let mut halves = Vec::new();
-                for rec in self.human.consoles.values_mut() {
-                    let len = rec.line.buffered_len();
-                    if len > 0 {
-                        rec.line = LineEditor::new();
-                        halves.push((rec.client_id.clone(), rec.client_lifetime, len));
-                    }
-                }
-                for (cid, lifetime, len) in halves {
-                    self.record_released_input_drop(&cid, lifetime, epoch, len, fx);
                 }
             }
         }
