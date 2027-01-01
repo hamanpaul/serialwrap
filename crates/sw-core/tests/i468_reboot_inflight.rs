@@ -27,6 +27,7 @@
 //! | A7 boot_done 之後又印了很多 log | 同 A1 |
 //! | A8 banner 與 boot_done 之間超過 RX 視窗（banner 已被裁掉） | 同 A1 |
 //! | A9 靜默滿 3 s 之前後沒有任何事件 | actor 由自己的期限喚醒，準時中止 |
+//! | A10 排隊的命令先前因別人打字而等待過 | 沖刷時 META 記 `recovered`，同救援成功 |
 //! | K1 沒有 banner（關機訊息，或只有 boot_done 文字） | 照舊 |
 //! | K2 只有 banner | 照舊，之後照常完成 |
 //! | K3 banner 之後是含 `login:` 的一般 log，且剛好切在 `login:` 之後 | 照舊 |
@@ -46,6 +47,7 @@
 //! | H3 命令送出前 1 s 才打過字；那個 console 有沒有 human lease | 同 A1：那是重開前的 shell |
 //! | H4 停在登入提示時打了帳號 | 命令照常中止，探測結束後送出一次，之後不再送 Enter |
 //! | H5 同 H2，但中止之後、命令回報結束之前又收到 RX | 半行先送出，60 s 內不送 Enter |
+//! | H6 中止並確認 READY 之後，下一筆普通命令期間打了半行 | 照舊：那筆命令結束就送出 |
 //!
 //! 一律使用 FakeClock，只由測試推進；只等明確事件，實時上限只當安全網。
 
@@ -350,6 +352,38 @@ fn a9_the_abort_has_its_own_deadline() {
     h.clock.advance(Duration::from_millis(2));
     h.settle("中止期限");
     assert_aborted(&h, &id);
+}
+
+#[test]
+fn a10_flushed_command_that_had_waited_is_recorded_as_recovered() {
+    let h = rig();
+    let console = h.attach_pty_console("i468");
+    console.push_input(b"ls\r");
+    h.settle("人的命令在途");
+    let id = h.submit_ok("tail -f /tmp/x");
+    let queued = h.submit_ok("echo queued");
+    h.inject_rx(b"ls\r\nout\r\n");
+    h.inject_rx(PROMPT);
+    h.advance(Duration::from_secs(1));
+    h.wait_for("命令已寫出", |h| h.wal_tx_payloads().contains(&b"tail -f /tmp/x\n".to_vec()));
+    h.settle("命令等待結果");
+    let _ = h.dev.take_tx();
+    h.dev.on_tx_reply(b"\n", PROMPT);
+    h.inject_rx(BANNER);
+    h.inject_rx(BOOT_DONE);
+    h.advance(Duration::from_secs(4));
+    assert_aborted(&h, &id);
+    h.wait_done(&queued);
+    let outcomes: Vec<_> = h
+        .wal_meta_events()
+        .into_iter()
+        .filter(|meta| {
+            meta["event"].as_str() == Some("command_human_arbitration")
+                && meta["cmd_id"].as_str() == Some(&queued)
+        })
+        .map(|meta| meta["outcome"].clone())
+        .collect();
+    assert_eq!(outcomes, [PyValue::from("recovered")]);
 }
 
 #[test]
@@ -821,6 +855,29 @@ fn h5_late_output_does_not_let_the_probe_execute_a_half_typed_line() {
     h.advance(Duration::from_secs(10));
     assert_ready_confirmed(&h);
 }
+
+#[test]
+fn h6_keys_typed_during_the_next_command_are_sent_when_it_ends() {
+    let h = rig();
+    let console = h.attach_pty_console("i468");
+    let id = start(&h, "tail -f /tmp/x", |_| {});
+    h.inject_rx(BANNER);
+    h.inject_rx(BOOT_DONE);
+    h.advance(Duration::from_secs(4));
+    assert_aborted(&h, &id);
+    assert_ready_confirmed(&h);
+
+    let next = start(&h, "sleep 5", |_| {});
+    let tx_before = tx_count(&h);
+    console.push_input(b"rm x");
+    h.settle("半行已進暫存");
+    assert_left_alone(&h, &next, tx_before, "命令執行中");
+    h.inject_rx(b"\r\n");
+    h.inject_rx(PROMPT);
+    h.wait_done(&next);
+    h.wait_for("暫存的半行已送出", |h| tx_since(h, tx_before) == [b"rm x".to_vec()]);
+}
+
 /// R2 的判斷本身：逐行、由後往前。
 #[test]
 fn r2_evidence_is_read_line_by_line_from_the_end() {
