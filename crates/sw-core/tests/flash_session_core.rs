@@ -513,17 +513,20 @@ fn device_detached_then_io_error_during_flashing_keeps_removed_post_kind() {
 
 #[test]
 fn console_input_dropped_during_probe_and_flashing() {
+    // issue 501：探測窗口內的字先暫存（不寫 UART、不丟棄）；確認燒錄後作廢，FLASHING 期間的字照舊丟棄。
     let mut h = kit::attached_passthrough();
     h.attach_pty_console("c1", true);
     kit::probe_start(&mut h, 1).expect("probe");
     let fx = h.input("c1", b"abc");
     assert!(human_tx_payloads(&fx).is_empty(), "probe 窗口 human 輸入不送 UART");
-    assert_eq!(h.deferred_len("c1"), 0, "不進 DeferredBuffer");
+    assert_eq!(h.deferred_len("c1"), 3, "probe 窗口暫存，不丟棄");
+    assert!(!kit::has_warn(&h, "reason=flash"));
     kit::matched(&mut h, 1).expect("matched");
+    assert_eq!(h.deferred_len("c1"), 0, "確認燒錄：暫存的字作廢");
+    assert!(kit::has_warn(&h, "reason=flash"));
     let fx = h.input("c1", b"def");
     assert!(human_tx_payloads(&fx).is_empty(), "FLASHING human 輸入不送 UART");
     assert_eq!(h.deferred_len("c1"), 0);
-    assert!(kit::has_warn(&h, "reason=flash"));
     assert!(h.human_tx().is_empty());
     assert!(kit::wal_dir_payloads(&h, "TX").is_empty(), "不落 WAL");
     assert!(kit::dut_tx(&h).is_empty());
@@ -539,14 +542,20 @@ fn console_input_during_probe_not_backlogged_behind_inflight_tx() {
     kit::probe_start(&mut h, 1).expect("probe");
     let fx = h.input("c1", b"yz");
     assert!(human_tx_payloads(&fx).is_empty());
-    // probe 前已交 OS 的 x 照實結算；probe 期間的 yz 不得排在其後送出或轉入 deferred。
+    // probe 前已交 OS 的 x 照實結算；probe 期間的 yz 不得在窗口內寫 UART，先暫存。
     let fx = h.complete_human_tx(TxOutcome::Completed(1), None);
-    assert!(human_tx_payloads(&fx).is_empty(), "yz 不得自 backlog 送出：{:?}", human_tx_payloads(&fx));
+    assert!(human_tx_payloads(&fx).is_empty(), "yz 探測期間不得送出：{:?}", human_tx_payloads(&fx));
     assert_eq!(h.human_tx().len(), 1);
+    assert_eq!(h.deferred_len("c1"), 2, "yz 暫存");
+    // 解除後照順序送出恰一次。
+    let fx = kit::released(&mut h, 1);
+    assert_eq!(human_tx_payloads(&fx), vec![b"yz".to_vec()], "probe 解除後暫存的字送出");
     assert_eq!(h.deferred_len("c1"), 0);
-    kit::released(&mut h, 1);
+    h.complete_human_tx(TxOutcome::Completed(2), None);
     let fx = h.input("c1", b"k");
     assert_eq!(human_tx_payloads(&fx), vec![b"k".to_vec()], "probe 解除後輸入恢復");
+    let all: Vec<Vec<u8>> = h.human_tx().into_iter().map(|(_, _, p)| p).collect();
+    assert_eq!(all, vec![b"x".to_vec(), b"yz".to_vec(), b"k".to_vec()]);
 }
 
 #[test]
@@ -569,6 +578,7 @@ fn stale_console_input_queued_before_probe_dropped_after_matched() {
 #[test]
 fn probe_window_console_bytes_dropped() {
     // 黑箱：ConsoleHub（PTY 替身）→ data lane → actor → TxWriter → FakeDevice。
+    // issue 501：探測窗口內的字先暫存，期間外部零 TX；探測解除後照順序送出恰一次。
     let rig = bb::attached(true);
     let c1 = rig.attach_pty_console("c1");
     bb::settle(&rig);
@@ -579,15 +589,18 @@ fn probe_window_console_bytes_dropped() {
     assert_eq!(rig.dev.tx_len(), tx0, "probe 窗口 human 按鍵外部零 TX");
     assert!(bb::wal_tx(&rig).is_empty(), "不落 WAL");
     assert!(
-        rig.stderr_lines().iter().any(|l| l.contains("reason=flash")),
-        "經 DropFlash 丟棄：{:?}",
+        !rig.stderr_lines().iter().any(|l| l.contains("reason=flash")),
+        "探測窗口暫存而非丟棄：{:?}",
         rig.stderr_lines()
     );
-    // 對照：probe 解除後同一 console 的按鍵確實送達（證明上面的零 TX 不是 console 未接通）。
     bb::released(&rig, 1);
+    bb::wait_dut_contains(&rig, tx0, b"hello");
+    bb::settle(&rig);
+    let got = rig.dev.tx_since(tx0);
+    assert_eq!(got.windows(5).filter(|w| *w == b"hello").count(), 1, "恰送出一次：{got:?}");
+    // 對照：解除後同一 console 的新按鍵照常送達。
     c1.push_input(b"k");
-    bb::wait_dut_contains(&rig, tx0, b"k");
-    assert!(!rig.dev.tx_since(tx0).windows(5).any(|w| w == b"hello"), "probe 期間的按鍵不得事後送出");
+    bb::wait_dut_contains(&rig, tx0, b"hellok");
 }
 
 #[test]

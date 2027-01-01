@@ -1342,7 +1342,8 @@ impl SessionCore {
                 orphans.push(item);
                 continue;
             }
-            // 離線者結算完切割後照孤兒處理（V5）。燒錄（含探測）中：留到燒錄結束，不能當成燒錄中打的字丟掉。
+            // 離線者結算完切割後照孤兒處理（V5）。燒錄（含探測）中：不寫 UART，留到結束；探測結束（released）是回放點，
+            // 確認燒錄則於 Matched 作廢（issue 501）。
             let stays = later_queued
                 || self.human.ownership.flash_mode
                 || self.is_console_leaving(client_id, *client_lifetime);
@@ -2059,6 +2060,10 @@ impl SessionCore {
             InputRoute::Raw { .. } | InputRoute::Line if queued_behind => {
                 self.defer_input(client_id, lifetime, input_epoch, &bytes, secret_tx, fx);
                 self.drain_client_if_allowed(client_id, fx);
+            }
+            // issue 501：探測窗口內而寫入端還有在途或排隊的字：排在它們後面，輪到時再依當下狀態暫存，否則後打的字會排到前面。
+            InputRoute::Defer if self.human.ownership.flash_probe && self.human.lane.in_flight().is_some() => {
+                self.lane_submit(client_id, lifetime, input_epoch, TxClass::HumanRaw, None, secret_tx, None, bytes, fx);
             }
             InputRoute::Raw { .. } | InputRoute::Defer => {
                 self.defer_input(client_id, lifetime, input_epoch, &bytes, secret_tx, fx);

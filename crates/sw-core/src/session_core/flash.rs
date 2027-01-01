@@ -92,6 +92,7 @@ impl SessionCore {
             self.deps.fence.with(|f| f.flash_mode = FlashMode::Probe(probe_id));
             self.flash_probe_id = Some(probe_id);
             self.human.ownership.flash_mode = true;
+            self.human.ownership.flash_probe = true;
             ProbeGrant { epoch, probe_id }
         });
         let _ = reply.try_send(result);
@@ -117,7 +118,17 @@ impl SessionCore {
         }
         self.flash_probe_id = None;
         self.human.ownership.flash_mode = false;
-        self.flash_reconcile_detach(now)
+        self.human.ownership.flash_probe = false;
+        let mut fx = self.flash_reconcile_detach(now);
+        // issue 501：探測結束而且不是這條線，是暫存輸入的回放點；前景、lease、suspend 等條件不成立時留給下一個回放點。
+        if matches!(self.state, SessionState::Ready | SessionState::Attached)
+            && !self.drain_in_progress()
+            && !self.human.deferred_is_empty()
+            && self.deferred_replay_context_open()
+        {
+            self.replay_point(&mut fx);
+        }
+        fx
     }
 
     /// `FlashSyncMatched{probe_id}`（Python `enter_flashing`）：同 handle 切到 FLASHING——不 OpenBridge、不 drain、
@@ -147,6 +158,8 @@ impl SessionCore {
         // C2（BC-47）：由 READY 轉來時佇列以 FLASHING_BUSY 結束並解除註冊（依據見 `LeaveReadyQueue::FlashingBusy`）。
         self.set_state_with(SessionState::Flashing, now, LeaveReadyQueue::FlashingBusy);
         self.deps.fence.with(|f| f.flash_mode = FlashMode::Flashing);
+        // issue 501：探測結束，之後打的字是燒錄中的輸入（DropFlash）；探測期間暫存的字於下面照 Flash 作廢。
+        self.human.ownership.flash_probe = false;
         let mut fx = Effects(Vec::new());
         self.invalidate_human_input(InvalidateReason::Flash, &mut fx);
         let _ = reply.try_send(Ok(()));
@@ -162,6 +175,7 @@ impl SessionCore {
         }
         self.deps.fence.with(|f| f.flash_mode = FlashMode::Off);
         self.human.ownership.flash_mode = false;
+        self.human.ownership.flash_probe = false;
         self.flash_probe_id = None;
         if self.state == SessionState::Flashing {
             let next = self.flash_prev_state.take().unwrap_or(if self.generations.conn_epoch.is_some() {
@@ -183,6 +197,7 @@ impl SessionCore {
     pub(super) fn flash_end_for_stop(&mut self) {
         self.deps.fence.with(|f| f.flash_mode = FlashMode::Off);
         self.human.ownership.flash_mode = false;
+        self.human.ownership.flash_probe = false;
         self.flash_prev_state = None;
     }
 
