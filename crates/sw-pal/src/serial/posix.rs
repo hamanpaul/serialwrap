@@ -1679,21 +1679,7 @@ mod tests {
     #[ignore = "cap:posix_pty"]
     #[allow(non_snake_case)]
     fn cap_posix_pty__zero_timeout_reads_ready_data_and_wake() {
-        let mut master = -1;
-        let mut slave = -1;
-        // SAFETY: 兩個輸出欄位有效；其餘 openpty 參數可為 null。
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                )
-            },
-            0
-        );
+        let (master, slave) = crate::console_pty::posix::open_pty_cloexec();
         // SAFETY: openpty 回傳兩個唯一且有效的 fd，交由 OwnedFd 關閉。
         let master = unsafe { OwnedFd::from_raw_fd(master) };
         // SAFETY: openpty 回傳兩個唯一且有效的 fd，交由 OwnedFd 關閉。

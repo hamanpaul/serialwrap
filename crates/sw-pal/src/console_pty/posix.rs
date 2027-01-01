@@ -11,6 +11,47 @@ use std::path::Path;
 use crate::console_pty::{ConsoleIo, ConsoleWriteHalf, KeepAlive, PtyPair, PtySlaveRef, Readiness, TermSpeed};
 use crate::traits::{IoWaker, PalError, PalResult, ReadOutcome};
 
+/// 測試用：開一對帶 CLOEXEC 的 PTY fd（master, slave）。直接用 `openpty` 會讓平行測試啟動的子行程繼承到它。
+#[cfg(all(any(test, feature = "test-fakes"), target_os = "linux"))]
+pub(crate) fn open_pty_cloexec() -> (libc::c_int, libc::c_int) {
+    // SAFETY: posix_openpt／grantpt／unlockpt／ptsname_r／open 皆以有效參數呼叫；名稱寫入本呼叫專屬緩衝區。
+    unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        assert!(master >= 0, "posix_openpt 失敗: {}", std::io::Error::last_os_error());
+        assert_eq!(libc::grantpt(master), 0, "grantpt 失敗: {}", std::io::Error::last_os_error());
+        assert_eq!(libc::unlockpt(master), 0, "unlockpt 失敗: {}", std::io::Error::last_os_error());
+        let mut name = vec![0 as libc::c_char; 4096];
+        let rc = libc::ptsname_r(master, name.as_mut_ptr(), name.len());
+        assert_eq!(rc, 0, "ptsname_r 失敗: {}", std::io::Error::from_raw_os_error(rc));
+        let slave = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
+        assert!(slave >= 0, "開啟 PTY slave 失敗: {}", std::io::Error::last_os_error());
+        (master, slave)
+    }
+}
+
+/// 非 Linux 的 POSIX：`openpty` 後立即設 FD_CLOEXEC（無原子介面；本專案 POSIX 正式平台為 Linux／WSL）。
+#[cfg(all(any(test, feature = "test-fakes"), not(target_os = "linux")))]
+pub(crate) fn open_pty_cloexec() -> (libc::c_int, libc::c_int) {
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    // SAFETY: 兩個輸出指標皆指向有效的 c_int；其餘參數允許為 null。
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty 失敗: {}", std::io::Error::last_os_error());
+    for fd in [master, slave] {
+        // SAFETY: fd 為 openpty 回傳的有效 fd。
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    (master, slave)
+}
+
 struct OpenPtyGuard {
     master: Option<RawFd>,
     slave: Option<RawFd>,
@@ -639,21 +680,7 @@ mod tests {
     #[ignore = "cap:posix_pty"]
     #[allow(non_snake_case)]
     fn cap_posix_pty__new_slave_speed_not_b0() {
-        let mut master = -1;
-        let mut slave = -1;
-        // SAFETY: openpty 將兩個有效 fd 寫入輸出位置。
-        assert_eq!(
-            unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                )
-            },
-            0
-        );
+        let (master, slave) = crate::console_pty::posix::open_pty_cloexec();
         let _guard = OpenPtyGuard {
             master: Some(master),
             slave: Some(slave),
