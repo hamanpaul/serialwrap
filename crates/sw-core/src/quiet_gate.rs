@@ -313,47 +313,6 @@ impl QuietState {
     }
 }
 
-/// issue 468（BC-55）：目前這筆前景命令送出之後，板子重開並開機完成的證據。
-///
-/// 先看到開機 banner，之後看到 `login_regex` 或 `boot_done_regex`，兩者都有才算。只有 banner 不算：命令自己的輸出
-/// （`strings`、`fw_printenv`）也可能含 `U-Boot`。符合 `prompt_regex` 也不算：那由命令自己的完成判定處理。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RebootEvidence {
-    /// banner 之後的文字尾段；`None`＝還沒看到 banner。
-    after_banner: Option<String>,
-    booted: bool,
-}
-
-impl RebootEvidence {
-    /// 前景命令開始，或證據已經用掉。
-    pub fn reset(&mut self) {
-        *self = Self::default();
-    }
-
-    pub fn booted(&self) -> bool {
-        self.booted
-    }
-
-    /// 每塊 RX（已 `clean_text`）呼叫一次；`transition` 為同一塊 RX 的 [`QuietState::on_rx_text_with`] 結果。再次看到
-    /// banner 即重新取得證據。
-    pub fn on_rx(&mut self, chunk: &str, transition: &QuietTransition, patterns: &TemplatePatterns) {
-        if *transition == QuietTransition::Armed {
-            self.after_banner = Some(String::new());
-            self.booted = false;
-            return;
-        }
-        let Some(tail) = self.after_banner.as_mut().filter(|_| !self.booted) else {
-            return;
-        };
-        let window = window_with(tail, chunk);
-        self.booted = [&patterns.login, &patterns.boot_done]
-            .into_iter()
-            .any(|pattern| !pattern.pattern().is_empty() && pattern.search_ok(&window) == Some(true));
-        tail.clear();
-        tail.push_str(last_chars(&window, BOOT_BANNER_TAIL_CHARS));
-    }
-}
-
 /// 先前的尾段加上新內容。
 fn window_with(tail: &str, chunk: &str) -> String {
     let tail = last_chars(tail, BOOT_BANNER_TAIL_CHARS);
@@ -483,6 +442,30 @@ fn has_user_at_host(line: &str) -> bool {
 
 fn tail_matches(pattern: &SharedRegex, line: &str) -> bool {
     !pattern.pattern().is_empty() && pattern.search_ok(line) == Some(true)
+}
+
+/// issue 468（BC-55）：`cleaned`（`clean_text` 之後的 RX）結尾顯示板子開完機、shell 還沒回來。
+///
+/// 停在還沒換行的登入提示，或由後往前先遇到 `boot_done` 那一行，而不是提示符或開機 banner。逐行比對、略過空白行：不看
+/// RX 怎麼切塊，`$^` 這種永不命中的寫法也不會命中空白行。第一行可能只有後半（視窗已裁切），不採用。
+pub fn boot_finished(cleaned: &str, patterns: &TemplatePatterns) -> bool {
+    let mut at_end = !cleaned.ends_with('\n');
+    for line in splitlines(cleaned).into_iter().skip(1).rev() {
+        if py_strip(line).is_empty() {
+            at_end = false;
+            continue;
+        }
+        if std::mem::take(&mut at_end) && tail_matches(&patterns.login, line) {
+            return true;
+        }
+        if tail_matches(&patterns.prompt, line) || detect_boot_banner(line) {
+            return false;
+        }
+        if tail_matches(&patterns.boot_done, line) {
+            return true;
+        }
+    }
+    false
 }
 
 /// issue 326（BC-37 U7 改版 L3）：鎖定期間的解除判斷（純函式，只在鎖定期間計算）。

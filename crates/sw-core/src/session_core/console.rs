@@ -1426,6 +1426,9 @@ impl SessionCore {
         }
         let cid = job.tag.client_id.clone();
         let len = job.tag.len;
+        if job.tag.class == TxClass::HumanReplay && report.result.outcome != TxOutcome::NotSubmitted {
+            self.human.ownership.last_replay_at = Some(now);
+        }
         match report.result.outcome {
             TxOutcome::Completed(n) if n >= len => {}
             TxOutcome::Completed(n) => fx.push(self.tx_incomplete_warn(&cid, "partial", n, len)),

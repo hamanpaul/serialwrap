@@ -999,6 +999,24 @@ fn append_abort_meta(
     }
 }
 
+/// issue 468（BC-55）：actor 已證實板子重開並中止等待。命令已是終態（取消）時不寫 META。
+fn aborted_by_reboot(
+    ctx: &OpCtx,
+    cmd_id: &str,
+    confirmed: usize,
+    pre_offset: u64,
+    capture_start_wal_seq: u64,
+) -> OpOutcome {
+    if !ctx.registry.is_terminal(cmd_id) {
+        append_abort_meta(ctx, confirmed, "complete", Some("reboot"), cmd_id);
+    }
+    let (raw, last_rx_wal_seq) = ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
+    OpOutcome::AbortedByReboot {
+        stdout: clean_text(&raw),
+        last_rx_wal_seq,
+    }
+}
+
 /// Python `_map_aborted_result`（非 drain 中止）：TX 未完整提交時的命令結果碼。
 fn map_send_failure(ctx: &OpCtx, report: &TxReport, requested: usize, cmd_id: &str) -> PyDict {
     let confirmed = confirmed_of(report);
@@ -1208,14 +1226,6 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             .set_command_completion_deadline(grant.op_id.0, deadline);
     }
     let wait_re = completion_pattern.map_or_else(|| never(), |pattern| regex_or_never(pattern));
-    let aborted_by_reboot = || {
-        append_abort_meta(ctx, confirmed_of(&report), "complete", Some("reboot"), cmd_id);
-        let (raw, last_rx_wal_seq) = ctx.rx.text_snapshot_from(pre_offset, capture_start_wal_seq);
-        OpOutcome::AbortedByReboot {
-            stdout: clean_text(&raw),
-            last_rx_wal_seq,
-        }
-    };
     let mut matched = false;
     let mut completion_stdout = None;
     let mut completion_partial = false;
@@ -1370,7 +1380,10 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
                 || ctx.rx.command_wait_aborted(grant.op_id.0),
             );
             match outcome {
-                SnapshotWaitResult::Aborted => return aborted_by_reboot(),
+                SnapshotWaitResult::Aborted => {
+                    let confirmed = confirmed_of(&report);
+                    return aborted_by_reboot(ctx, cmd_id, confirmed, pre_offset, capture_start_wal_seq);
+                }
                 SnapshotWaitResult::Matched {
                     snapshot,
                     value: (stdout, partial, decision, _),
@@ -1553,22 +1566,9 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             let remaining = (deadline - now) as f64 / 1_000_000_000.0;
             let wait_chunk = silence_limit.min(remaining);
             let pre_rx = ctx.rx.snapshot_len();
-            if ctx
-                .rx
-                .wait_for_command_regex_from(
-                    wait_re,
-                    pre_offset,
-                    secs(wait_chunk),
-                    &*ctx.clock,
-                    grant.op_id.0,
-                )
-                .is_some()
-            {
+            if wait_regex_from(ctx, &wait_re, pre_offset, wait_chunk) {
                 matched = true;
                 break;
-            }
-            if ctx.rx.command_wait_aborted(grant.op_id.0) {
-                return aborted_by_reboot();
             }
             if ctx.rx.snapshot_len() == pre_rx {
                 break;
@@ -1967,6 +1967,10 @@ fn recover_after_failure(
     }
     let Some(rescue_op) = begin_general_recovery(ctx, grant) else {
         drop(timeout_rescue_guard.take());
+        // issue 468：命令端先發現逾時，但 actor 已經決定中止。
+        if let Some((cmd_id, confirmed)) = aborted.filter(|_| ctx.rx.command_wait_aborted(grant.op_id.0)) {
+            return aborted_by_reboot(ctx, cmd_id, confirmed, pre_offset, capture_start_wal_seq);
+        }
         return OpOutcome::CommandResult(
             pydict! { "ok" => false, "error_code" => "FLUSHED_BY_RECOVERY" },
         );
