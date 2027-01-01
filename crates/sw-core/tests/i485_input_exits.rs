@@ -1242,12 +1242,29 @@ fn i485_late_input_of_an_old_connection_keeps_the_new_line() {
     stream(&mut h, "c1");
     let old = h.core.human_console().consoles["c1"].client_lifetime;
     h.disconnect("c1");
+    h.invalidate(InvalidateReason::BootBanner);
     stream(&mut h, "c1");
     h.input("c1", b"upt");
-    let input_epoch = h.core.generations().input_epoch;
-    h.data(DataEvent::ConsoleInputBytes { client_id: "c1".into(), client_lifetime: old, input_epoch, bytes: b"zz\r".to_vec() });
+    let now = h.core.generations().input_epoch;
+    for input_epoch in [now, now - 1] {
+        let bytes = b"zz\r".to_vec();
+        h.data(DataEvent::ConsoleInputBytes { client_id: "c1".into(), client_lifetime: old, input_epoch, bytes });
+    }
     h.input("c1", b"ime\r");
     assert_eq!(lines_of(&h, "c1"), ["uptime"]);
+}
+
+/// 一次貼上 `reboot` 與下一行的前半段，後半段還沒打：前半段留著，接著打完就是完整的一行。
+#[test]
+fn i485_half_line_pasted_after_a_reboot_can_be_finished() {
+    let mut h = core();
+    stream(&mut h, "owner");
+    stream(&mut h, "c1");
+    let op = op_of(&h.input("c1", b"reboot\rda")).expect("前提：reboot 起跑");
+    finish(&mut h, op);
+    h.input("c1", b"te\r");
+    assert_eq!(lines_of(&h, "c1"), ["reboot", "date"]);
+    assert_eq!(core_rejected(&h), []);
 }
 
 /// agent 的 interactive-send 還在途時 lease 就關閉：期間按過 Enter 的字在送完之後補送，打字者已離線也一樣。
