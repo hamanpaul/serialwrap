@@ -8777,15 +8777,17 @@ impl SessionCore {
 
     /// 因為人剛打過字而不送自動探測的最後時刻。
     ///
-    /// 命令期間暫存的按鍵（issue 468）送出後就在 shell 裡了，不論是哪個 console 打的、lease 還在不在；命令在途時本來就
-    /// 不送探測，不必計入，才不會延後 [`Self::abort_rebooted_command`]。
+    /// 人的按鍵有兩條路會在 shell 裡留下半行（issue 468）：
+    /// - 直接輸入：打字的 console 還連著、仍可直接輸入時才算。不看 lease：命令在途時別的 console 離開會連帶關掉它。
+    /// - 命令期間暫存、之後送出：一律算，不論是哪個 console 打的、還在不在。命令在途時本來就不送探測，不必計入，才不會
+    ///   延後 [`Self::abort_rebooted_command`]。
     fn human_active_until(&self) -> Option<Mono> {
         self.generations.conn_epoch?;
         let ownership = &self.human.ownership;
-        let owner_typing = self.lease.as_ref().is_some_and(|lease| lease.is_human()
-            && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
-                && ownership.interactive_owner.as_deref() == Some(lease.owner.as_str())));
-        let last = ownership.last_human_input_at.filter(|_| owner_typing)
+        let owner_present = ownership.interactive_owner.as_deref()
+            .and_then(|owner| owner.strip_prefix("human:"))
+            .is_some_and(|cid| self.human_peer_present(cid));
+        let last = ownership.last_human_input_at.filter(|_| owner_present)
             .max(ownership.last_replay_at.filter(|_| self.foreground.is_none()))?;
         Some(last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64))
     }

@@ -198,7 +198,7 @@ WAL 寫入為 best effort，失敗時沿既有健康與 loss 回報；輪替、�
 - **時機**：READY 再確認原本就要送出探測（開機靜默窗已結束、RX 靜默滿 3 秒），只被這筆命令擋住時。有沒有人在用 console 不影響中止。
 - **與逾時的先後**：兩者都由 session 決定，先到先贏。已中止就以中止為結果、不送救援鍵；救援已開始就照救援流程結束。
 - **結果**：回 `status: error`、`error_code: COMMAND_ABORTED_IN_FLIGHT`、`partial: true`；已收到的輸出用 `cmd result-tail` 讀取。WAL 有一筆 META：`event: command_aborted_in_flight`、`reason: reboot`。reboot 命令則照原本「prompt 沒有回來」的結果結束（`recovery_action: EXPECT_REBOOT`，不寫這筆 META），只是不必等滿期限。已取消的命令維持 `canceled`。
-- **之後**：不送救援鍵，立刻照原本的條件再確認 READY。排在後面的 agent 命令回可重試的 `AUTOBOOT_QUIET`，不會送到剛開機的主控台；跟在 reboot 命令後面的照原本的恢復流程回 `FLUSHED_BY_RECOVERY`。人在命令期間打的字會在命令結束時送出，之後 60 秒內不送確認探測，以免 Enter 執行打到一半的一行；不論是哪個 console 打的、是否還連著（reboot 命令走原本的恢復流程，不等這 60 秒）。
+- **之後**：不送救援鍵，立刻照原本的條件再確認 READY。排在後面的 agent 命令回可重試的 `AUTOBOOT_QUIET`（主控台上有打到一半的一行時回 `SESSION_BUSY`），不會送到剛開機的主控台；跟在 reboot 命令後面的照原本的恢復流程回 `FLUSHED_BY_RECOVERY`。人在命令期間打的字會在命令結束時送出，之後 60 秒內不送確認探測，以免 Enter 執行打到一半的一行；不論是哪個 console 打的、是否還連著；之後直接打的字也一樣，從最後一次打字重新起算。這段等待若跨過 READY 再確認的 5 分鐘期限，session 會停在 `READY_UNCONFIRMED`，要用 `session self-test` 或 `session recover` 恢復（reboot 命令走原本的恢復流程，不等這 60 秒）。
 
 命令執行到哪裡無法得知，不要自動重送。
 

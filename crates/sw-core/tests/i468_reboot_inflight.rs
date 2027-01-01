@@ -46,6 +46,7 @@
 //! | H2 boot_done 之後打了半行（命令被中止，或 prompt 自己回來；期間有沒有別的 console 連上或離開） | 按鍵送出；60 s 內不送探測（否則會執行那半行） |
 //! | H3 命令送出前 1 s 才打過字 | 命令照常中止；滿 60 s 才送探測 |
 //! | H4 前一筆命令期間打的字剛送出，下一筆命令就碰上重開 | 同 H3 |
+//! | H5 H2 送出的是完整一行，40 s 後又直接打了半行 | 從最後一次打字起算 60 s 內不送探測 |
 //!
 //! 一律使用 FakeClock，只由測試推進；只等明確事件，實時上限只當安全網。
 
@@ -746,6 +747,44 @@ fn h4_typing_sent_after_the_previous_command_does_not_delay_the_abort() {
     assert!(sent.is_empty(), "60 s 內不得送 Enter：{sent:?}");
     h.advance(Duration::from_secs(10));
     assert_ready_confirmed(&h);
+}
+
+/// 命令在途時別的 console 離開，會連帶關掉打字者的 lease；保護看的是打字者還在不在，不是 lease。
+#[test]
+fn h5_typing_directly_restarts_the_protection() {
+    for other_console in ["沒有", "在途連上", "在途離開"] {
+        let h = rig();
+        let console = h.attach_pty_console("i468");
+        if other_console == "在途離開" {
+            let _ = h.attach_pty_console("other");
+        }
+        let id = start(&h, "tail -f /tmp/x", |_| {});
+        let tx_before = tx_count(&h);
+        h.inject_rx(BANNER);
+        match other_console {
+            "在途連上" => drop(h.attach_pty_console("other")),
+            "在途離開" => {
+                let _ = h.request(SessionRequest::ConsoleDetach { client_id: "other".into() });
+            }
+            _ => {}
+        }
+        h.inject_rx(BOOT_DONE);
+        console.push_input(b"ls\r");
+        h.settle("整行已進暫存");
+        h.advance(Duration::from_secs(4));
+        assert_aborted(&h, &id);
+        h.wait_for("整行已送出", |h| tx_since(h, tx_before) == [b"ls\r".to_vec()]);
+        h.inject_rx(b"ls\r\n");
+        h.inject_rx(PROMPT);
+        h.advance(Duration::from_secs(40));
+        console.push_input(b"rm x");
+        h.wait_for("半行已送出", |h| tx_since(h, tx_before).concat() == b"ls\rrm x");
+        h.advance(Duration::from_secs(55));
+        let sent = tx_since(&h, tx_before).concat();
+        assert_eq!(sent, b"ls\rrm x", "別的 console：{other_console}：打字後 60 s 內不得送 Enter");
+        h.advance(Duration::from_secs(10));
+        assert_ready_confirmed(&h);
+    }
 }
 
 /// R2 的判斷本身：逐行、由後往前。
