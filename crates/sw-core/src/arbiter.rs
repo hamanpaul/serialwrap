@@ -194,6 +194,8 @@ impl Val {
 struct CommandRecord {
     session_id: Box<str>,
     command: Box<str>,
+    /// 受理的命令長度：`command` 可能已遮蔽，不能拿來算送出的 bytes。
+    command_len: usize,
     source: Box<str>,
     mode: Box<str>,
     execution_mode: Val,
@@ -532,6 +534,7 @@ impl CommandRegistry {
             session_id: req.session_id.as_str().into(),
             // issue 497：命令紀錄查得到，不留密碼原文；送到板子的內容在 `QueuedCommand.req`，不受影響。
             command: if req.is_secret() { SECRET_COMMAND } else { req.command.as_str() }.into(),
+            command_len: req.command.len(),
             source: req.source.as_str().into(),
             mode: req.mode.as_str().into(),
             execution_mode,
@@ -882,6 +885,11 @@ impl CommandRegistry {
     /// 不得作為 RPC 回應。
     pub fn get_meta(&self, cmd_id: &str) -> Option<PyDict> {
         self.get_parts(cmd_id).map(|(dict, _)| dict)
+    }
+
+    /// 受理的命令長度（不含換行）。
+    pub(crate) fn command_len(&self, cmd_id: &str) -> Option<usize> {
+        self.inner.lock().expect("命令登錄表鎖 poisoned").records.get(cmd_id).map(|record| record.command_len)
     }
 
     /// 鎖內只組字典並複製落地 stdout 的參考（鎖內不做 I/O）。

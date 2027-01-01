@@ -399,6 +399,10 @@ impl DeferredBuffer {
             .min()
     }
 
+    pub(crate) fn has_orphan_of(&self, client_id: &str, client_lifetime: u64) -> bool {
+        self.entries.contains_key(&orphan_key(client_id, client_lifetime))
+    }
+
     /// 清空全部 entry；回傳丟棄的 bytes 總數。
     pub fn invalidate_all(&mut self) -> usize {
         let n = self.total_bytes();

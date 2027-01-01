@@ -159,6 +159,11 @@ impl HumanConsoleState {
         self.deferred.len_for(client_id)
     }
 
+    /// 這個 console（同一次連線）較早的字已轉為孤兒輸入、還沒送出：lease 過期時還連著的人會這樣。
+    pub(crate) fn deferred_has_orphan_of(&self, client_id: &str, lifetime: u64) -> bool {
+        self.deferred.has_orphan_of(client_id, lifetime)
+    }
+
     /// issue 355：是否有孤兒輸入。
     pub(crate) fn deferred_has_orphans(&self) -> bool {
         self.deferred.earliest_orphan_at().is_some()

@@ -18,6 +18,16 @@ pub(super) fn secs_to_ns(s: f64) -> u64 {
     (s.max(0.0) * 1_000_000_000.0) as u64
 }
 
+/// agent lease 關閉時，期間暫存的字何時補送。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplayOnClose {
+    Now,
+    /// 由顯式 tick 關閉：補送的 hold 另外記下。
+    Tick,
+    /// 這裡不補送，留給下一個回放點。
+    Skip,
+}
+
 impl SessionCore {
     // ---------------- 公開存取子 ----------------
 
@@ -77,16 +87,16 @@ impl SessionCore {
     // ---------------- close（`_close_interactive_locked`＋`_PostCloseAction.execute`） ----------------
 
     pub(super) fn close_lease_tick(&mut self) {
-        self.close_lease_inner(true, true);
+        self.close_lease_inner(true, ReplayOnClose::Tick);
         self.sync_tcp_console_lease(self.now_cache);
     }
 
     pub(super) fn close_lease_p6(&mut self, expired: bool) {
-        self.close_lease_inner(expired, false);
+        self.close_lease_inner(expired, ReplayOnClose::Now);
         self.sync_tcp_console_lease(self.now_cache);
     }
 
-    fn close_lease_inner(&mut self, expired: bool, tick: bool) {
+    fn close_lease_inner(&mut self, expired: bool, replay: ReplayOnClose) {
         let Some(lease) = self.lease.take() else {
             return;
         };
@@ -107,7 +117,7 @@ impl SessionCore {
             self.human_set_owner(None);
             if !lease.is_human() {
                 let mut fx = Vec::new();
-                self.replay_on_close(false, tick, &mut fx);
+                self.replay_on_close(false, replay, &mut fx);
                 self.fx_buf.extend(fx);
             }
             return;
@@ -183,11 +193,11 @@ impl SessionCore {
                 post.clear_owner_after_resume = true;
             }
         }
-        self.execute_post_close(post, tick);
+        self.execute_post_close(post, replay);
     }
 
     /// `_PostCloseAction.execute` 等價；D-16：stash 未還原時先刪除該 client 的 deferred 再 resume。
-    fn execute_post_close(&mut self, post: PostClose, tick: bool) {
+    fn execute_post_close(&mut self, post: PostClose, replay: ReplayOnClose) {
         if !post.needs_resume {
             return;
         }
@@ -200,18 +210,21 @@ impl SessionCore {
         if post.clear_owner_after_resume {
             self.human_set_owner(None);
         }
-        self.replay_on_close(resumed, tick, &mut fx);
+        self.replay_on_close(resumed, replay, &mut fx);
         self.fx_buf.extend(fx);
     }
 
     /// agent lease 關閉是回放點：期間暫存的字不必等下一次按鍵，開啟 lease 時有沒有人可暫停、那個人是否已離線都一樣。輸入權已
     /// 切換完才呼叫。
-    fn replay_on_close(&mut self, resumed: bool, tick: bool, fx: &mut Vec<Effect>) {
+    fn replay_on_close(&mut self, resumed: bool, replay: ReplayOnClose, fx: &mut Vec<Effect>) {
+        if replay == ReplayOnClose::Skip {
+            return;
+        }
         let before_hold = self.human.replay_hold.as_ref().map(|h| h.hold_id);
         if resumed || self.deferred_replay_context_open() {
             self.replay_point(fx);
         }
-        if tick {
+        if replay == ReplayOnClose::Tick {
             let after = self.human.replay_hold.as_ref().filter(|h| !h.revoked).map(|h| h.hold_id);
             if after.is_some() && after != before_hold {
                 self.tick_close_hold = after;
@@ -224,7 +237,9 @@ impl SessionCore {
     /// human lease 依 PostClose 還原）。human console lease 跟隨仍掛著的 console，不在此失效。Python 現行照送。
     pub(super) fn invalidate_agent_lease_df20(&mut self) {
         if self.lease.as_ref().is_some_and(|lease| !lease.is_human()) {
-            self.close_lease_p6(false);
+            // 接著就是救援或重探：暫存的字不搶在救援鍵之前寫到板子。救援開始時照舊作廢，重探結束時照順序送出。
+            self.close_lease_inner(false, ReplayOnClose::Skip);
+            self.sync_tcp_console_lease(self.now_cache);
         }
     }
 
