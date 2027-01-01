@@ -573,7 +573,7 @@ pub struct ChildHandle {
     pub pid: u32,
     pub(crate) exit_code: std::sync::Arc<std::sync::Mutex<Option<i64>>>,
     #[cfg(windows)]
-    pub(crate) native: Option<std::sync::Arc<std::sync::Mutex<std::process::Child>>>,
+    pub(crate) native: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
 }
 
 impl ChildHandle {
@@ -604,12 +604,26 @@ pub trait ProcessCtl: Send + Sync {
 
     // ── P4-T4：ProcessCtl（spawn／poll／foreground）──
 
-    /// 啟動常駐 daemon（POSIX setsid + stdout/err 重導到 /dev/null；Windows DETACHED_PROCESS）。
+    /// 同 [`ProcessCtl::spawn_daemon_in`]，工作目錄沿用呼叫端。
     fn spawn_daemon(
+        &self,
+        argv: &[String],
+        env: &[(OsString, OsString)],
+        detached: bool,
+    ) -> PalResult<ChildHandle> {
+        self.spawn_daemon_in(argv, env, detached, None)
+    }
+
+    /// 啟動常駐 daemon（POSIX setsid；Windows DETACHED_PROCESS）。
+    ///
+    /// `detached` 時三個標準串流都接到空裝置，且不把呼叫端的其他 fd／handle 傳給 daemon；
+    /// `cwd` 為 daemon 的工作目錄，`None` 沿用呼叫端。
+    fn spawn_daemon_in(
         &self,
         _argv: &[String],
         _env: &[(OsString, OsString)],
         _detached: bool,
+        _cwd: Option<&std::path::Path>,
     ) -> PalResult<ChildHandle> {
         Err(PalError::plain(
             PalErrorKind::Unsupported,

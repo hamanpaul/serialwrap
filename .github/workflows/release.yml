@@ -32,12 +32,18 @@ jobs:
   classify-tag:
     if: ${{ github.event_name == 'push' || github.event_name == 'release' }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read  # 下方 reuse-tests 查測試通過的紀錄
     outputs:
       kind: ${{ steps.classify.outputs.kind }}
       version: ${{ steps.classify.outputs.version }}
       rc_number: ${{ steps.classify.outputs.rc_number }}
       # 退役 metadata（packaging/python_daemon_retirement.json）決定的安裝包形狀：2＝含 Python daemon，3＝已退役。
       bundle_stage: ${{ steps.bundle-stage.outputs.stage }}
+      # true＝同一份內容（tree）已在 PR 通過整套 Python 測試（issue 473）：四個測試 job 照常啟動並成功，但每一步都略過。
+      # 空值或其他值一律跑完整測試；publish 的 needs 與 if 不變。
+      reuse_tests: ${{ steps.reuse-tests.outputs.reuse }}
     steps:
       - name: Check out tagged source and history
         uses: actions/checkout@v4
@@ -55,6 +61,31 @@ jobs:
       - name: Select bundle stage from the Python daemon retirement metadata
         id: bundle-stage
         run: python3 scripts/rust/release_assets.py bundle-stage --source-root . --github-output "$GITHUB_OUTPUT"
+      - name: Look up whether this exact content already passed the Python tests in a pull request
+        id: reuse-tests
+        if: ${{ github.event_name == 'push' && steps.classify.outputs.kind == 'release' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # 紀錄由 tests.yml 的 python-tests-passed 留下，名稱含實際測試的 tree，所以不必推論是哪個 PR、哪次執行。
+        # 只認本 repo 分支的執行（fork 可以改 workflow 上傳同名檔案），而且必須是 tests.yml 的 PR 執行。查不到、過期、查詢失敗或
+        # 逾時都照常跑完整測試。
+        run: |
+          reuse=false
+          run_id=""
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          if candidates="$(timeout 60 gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=python-tests-passed-$tree&per_page=100" \
+              --jq '[.artifacts[] | select(.expired == false and (.workflow_run.repository_id | type) == "number" and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id] | unique | reverse | .[:5][]')"; then
+            for candidate in $candidates; do
+              if origin="$(timeout 30 gh api "repos/$GITHUB_REPOSITORY/actions/runs/$candidate" --jq '"\(.path) \(.event)"')" \
+                  && [ "$origin" = ".github/workflows/tests.yml pull_request" ]; then
+                reuse=true
+                run_id="$candidate"
+                break
+              fi
+            done
+          fi
+          echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
+          echo "沿用 PR 的 Python 測試結果：$reuse（tree $tree，通過的執行：${run_id:-無}）" | tee -a "$GITHUB_STEP_SUMMARY"
 
   find-rc-assets:
     if: ${{ github.event_name == 'push' && needs.classify-tag.outputs.kind == 'release' }}
@@ -288,6 +319,7 @@ jobs:
 
     steps:
       - name: Check out repository
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/checkout@v4
         with:
           # 架構證據綁定歷史 revision，測試需讀取原始 Git blob。
@@ -295,25 +327,29 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12.3"
 
       - name: Install test dependencies (default install, no re2)
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         # 與 tests.yml 的 pytest-shard job 逐字相同（pyserial、jsonschema 的理由見該 job）。
         run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 pytest-bdd==8.1.0 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
 
       - name: Build Rust CLI and daemon (prerequisite of some black-box tests)
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         # 理由見 tests.yml 的 pytest-shard。
         run: |-
           cargo build --locked -p sw-daemon
           cargo build --locked -p sw-cli
 
       - name: Run one shard of the test suite (default install, no re2 -> fail-closed)
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env linux --ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"
 
       - name: Upload shard report
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: linux-shard-${{ matrix.shard }}
@@ -332,6 +368,7 @@ jobs:
 
     steps:
       - name: Check out repository
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/checkout@v4
         with:
           # 架構證據綁定歷史 revision，測試需讀取原始 Git blob。
@@ -339,17 +376,20 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12.3"
 
       - name: Download shard reports
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/download-artifact@v4
         with:
           pattern: linux-shard-*
           path: ${{ runner.temp }}/shards
 
       - name: Verify every collected test ran exactly once
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         env:
           SHARD_RESULT: ${{ needs.publish-pytest-shard.result }}
         run: python3 scripts/ci/shard_tests.py verify --env linux --shards 8 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent --check-re2-scope --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
@@ -369,6 +409,7 @@ jobs:
 
     steps:
       - name: Check out repository
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/checkout@v4
         with:
           # 架構證據綁定歷史 revision，測試需讀取原始 Git blob。
@@ -376,29 +417,34 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12.3"
 
       - name: Install test dependencies (same as publish-pytest-shard)
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         # 與 publish-pytest-shard 的測試相依逐字相同；google-re2 於下一步另裝。
         run: python3 -m pip install --disable-pip-version-check pytest==9.0.3 pytest-bdd==8.1.0 PyYAML==6.0.3 pyserial==3.5 jsonschema==4.10.3 setuptools wheel "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
 
       - name: Install google-re2 (redos extra)
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         run: python3 -m pip install --disable-pip-version-check google-re2
 
       - name: Build Rust CLI and daemon (prerequisite of some black-box tests)
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         # 理由見 tests.yml 的 pytest-shard。
         run: |-
           cargo build --locked -p sw-daemon
           cargo build --locked -p sw-cli
 
       - name: Run one shard of the re2-related tests (re2 linear engine)
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         # 覆蓋 #91 re2 路徑：matcher 以 re2 線性引擎求值、免疫所有 catastrophic backtracking。
         run: python3 -m pytest -q tests/ --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence --deselect tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close -p scripts.ci.pytest_shard --ci-shard ${{ matrix.shard }}/${{ strategy.job-total }} --ci-shard-env linux-re2 --ci-shard-scope re2 --ci-shard-out "$RUNNER_TEMP/shard" --junitxml="$RUNNER_TEMP/shard/junit.xml"
 
       - name: Upload shard report
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: re2-shard-${{ matrix.shard }}
@@ -417,6 +463,7 @@ jobs:
 
     steps:
       - name: Check out repository
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/checkout@v4
         with:
           # 架構證據綁定歷史 revision，測試需讀取原始 Git blob。
@@ -424,17 +471,20 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/setup-python@v5
         with:
           python-version: "3.12.3"
 
       - name: Download shard reports
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         uses: actions/download-artifact@v4
         with:
           pattern: re2-shard-*
           path: ${{ runner.temp }}/shards
 
       - name: Verify every re2-related test ran exactly once
+        if: ${{ needs.classify-tag.outputs.reuse_tests != 'true' }}
         env:
           SHARD_RESULT: ${{ needs.publish-pytest-re2-shard.result }}
         run: python3 scripts/ci/shard_tests.py verify --env linux-re2 --scope re2 --shards 2 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 present --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close

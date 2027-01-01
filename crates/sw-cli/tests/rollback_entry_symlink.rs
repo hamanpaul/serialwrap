@@ -75,6 +75,7 @@ fn on_demand_rollback_spawns_through_symlink_entry() {
         entry.as_path(),
         "spawn 必須使用穩定入口 symlink，不得改用 CLI bundle launcher"
     );
+    assert_eq!(t.process().spawn_cwds(), [Some(t.home())], "背景 daemon 不得占住呼叫端的工作目錄");
 
     let resolved = std::fs::canonicalize(&entry).expect("穩定入口應可解析");
     let target_launcher = std::fs::canonicalize(

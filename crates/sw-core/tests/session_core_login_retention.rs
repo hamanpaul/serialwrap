@@ -386,7 +386,7 @@ fn bc20_retry_budget_survives_retention_and_exhaustion() {
 
 #[test]
 fn bc20_terminal_login_error_has_no_auto_retry() {
-    for error in ["READY_NONCE_TIMEOUT", "PASS_ENV_MISSING", "CONSOLE_UNLOCK_BOOTLOADER"] {
+    for error in ["LOGIN_USER_REQUIRED", "PASS_ENV_MISSING", "CONSOLE_UNLOCK_BOOTLOADER"] {
         let (mut harness, epoch, fsm_gen) = initial_attach();
         retained_failure(&mut harness, epoch, fsm_gen, error);
         assert!(start_login(&harness.advance(Duration::from_secs(30))).is_none(), "{error}");

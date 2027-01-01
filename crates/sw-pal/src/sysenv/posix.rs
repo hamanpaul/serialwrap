@@ -1072,18 +1072,7 @@ mod tests {
         run_child("leading_colon_path", true, &[("PATH", ":/bin:/usr/bin")]);
 
         // 以自建 PTY 作為子行程 stdout，覆蓋 terminal_columns 回傳 Some(columns) 的路徑。
-        let mut master_fd: libc::c_int = -1;
-        let mut slave_fd: libc::c_int = -1;
-        let rc = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(rc, 0, "建立測試用 PTY 失敗");
+        let (master_fd, slave_fd) = crate::console_pty::posix::open_pty_cloexec();
         let ws = libc::winsize {
             ws_row: 24,
             ws_col: 111,

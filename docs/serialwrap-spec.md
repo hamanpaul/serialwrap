@@ -138,6 +138,8 @@ flowchart LR
 
 1. `serialwrap daemon start`；CLI 載入 env 檔（`SERIALWRAP_DAEMON_ENV_FILE`；未設時為 `~/OPI.env` 與 profile 目錄的 `OPI.env`）
 2. CLI 啟動 `serialwrapd`，以 `health.ping` 輪詢到就緒（最多 3 秒，Windows 10 秒）
+   - 背景 daemon 的標準串流接到空裝置，不繼承呼叫端的任何管線，CLI 結束後呼叫端就讀得到輸出結尾
+   - 工作目錄是使用者家目錄，不占住呼叫端的目錄。`--profile-dir`、`--lock`、`--socket` 或 `SERIALWRAP_*`、`XDG_*` 的路徑設定只要有一個不是絕對路徑（`~` 開頭也算），就改沿用呼叫端的目錄，路徑才不會指到別處
 3. daemon 載入 `profiles/*.yaml`，取得 singleton lock，載入 `state.json`
 4. 首次掃描裝置，建立 `SessionManager` 與 `Service`，排定動態 COM 編號
 5. 開始 attach 已知裝置（各 session 並行，不擋 RPC），啟動 `DeviceWatcher`
@@ -439,6 +441,17 @@ DUT 移除時會釋放 console handle 並取消尚未到期或仍在開啟中的
 5. 後續 chunk 由 `command.result_tail` 讀取
 
 背景結果不是由 agent 直接 parse raw WAL，而是由 daemon 維護 capture 狀態與 chunk 邊界。
+
+#### Background capture 何時結束（issue 462）
+
+擷取在下列任一條件成立時結束（有 `error_code` 者為 `error`，其餘為 `done`）：
+
+- RX 靜默滿 `quiet_window_s`（預設 2 秒）；
+- 同一 session 的下一筆命令真正開始執行（不論 `line`、`background`、`interactive`、`reboot`）。開始前已收到的輸出留在舊擷取，開始之後的輸出（含新命令的回顯）不進舊擷取；命令在開始前被拒絕、取消或沖刷時，不結束先前的擷取。
+
+Rust 1.0.0 之後的版本起，「下一筆命令開始」這一條也適用於 background 命令；之前只有非 background 的命令會結束先前的擷取。因此每個 session 同時最多一份 active 擷取，全域 64 份上限才能淘汰已結束者。沒有下一筆命令時行為不變：console 持續有輸出就保持 active 並繼續收錄（例如 `cmd &` 每秒印一行的長時間工作），沒有總時限。
+
+需要完整收錄長時間背景工作的輸出時，期間不要對同一 COM 送其他命令，或把輸出導到檔案。
 
 #### Background capture 建立前的 fallback
 
@@ -1309,7 +1322,7 @@ targets:
 
 - **發布邊界（BC-31）**：prompt、login、password 的等待，除了目前視窗，也逐一評估「每次 RX 發布結束時的視窗狀態」，比對方式與 BC-26 相同，任一狀態命中即命中。所以 prompt 與 log 分兩次收到時（同行或換行都算），即使兩筆都已進視窗也不會錯過；所有範本適用，包括只認視窗尾端的 `.*[$#] $`。只看這一步開始之後的內容：初次 probe 從清空視窗起算，login 沿用同一輪初次 probe 的起點（login 提示通常在 probe 等 prompt 的期間就出現），其餘從這一步的 TX 送出前起算，password 即送出帳號之前。READY 步另要求 nonce 已經出現，之前的狀態不採用。這一步 TX 的回顯行、符合 `bootloader_prompts`（未設定時用內建清單）的行、human 輸入那一行的剩餘文字都不採用。login 步另不採用已登入紀錄（同一行的 `login:` 之前有獨立單字 `last` 或 `failed`，例如 `Last login: `）；login 與 password 步的提示之後若已出現 shell prompt，也不採用那個提示，帳號與密碼都不送。判斷只看提示所在行的換行（LF）之後：有某一行在目前視窗或之後任一次發布結束時符合 `prompt_regex`，就算出現 shell prompt；提示同一行後面的 log（包括以 CR 重畫的內容）不論內容都不算。最多保留最近 1024 次發布。
 - **READY 的 nonce 輸出行（BC-32）**：只用於預設的 `ready_probe`（`echo __READY__${nonce}`）。送出 probe 之後，出現一個內容恰好等於 `__READY__<nonce>` 的完整行，而且緊接的下一行以符合 `prompt_regex` 的文字開頭時，READY 的 prompt 步驟成立，後面可以在同一行接著 log。下一行帶 nonce、以 bootloader prompt 開頭，或 probe 之後有 human 輸入時不適用。
-- **log 不停時的自動重探（BC-33）**：session 停在 `ATTACHED`，`last_error` 為 `READY_PROMPT_TIMEOUT`、`POST_LOGIN_CMD_TIMEOUT`、`BCM_PROMPT_TIMEOUT`、`SHELL_PROMPT_TIMEOUT`、`PRPL_PROMPT_TIMEOUT`、`LOGIN_PROMPT_TIMEOUT` 或 `PROMPT_UNAVAILABLE`，而且失敗之後 RX 一直沒有 3 秒的空檔時，滿 `max(30 秒, timeout_s)` 就不等靜默直接重探。每次失敗都重新計時，同一段連續失敗最多 3 次，計入 10 次總預算；到 `READY` 或 RX 靜默滿 3 秒才算另起一段。用完後回到原本的「RX 靜默 3 秒才重探」。human 最近有輸入、boot quiet、開機證據等待、`reprobe_exhausted`、`CREDENTIALS_UNRESOLVED` 與 passthrough 的既有限制全部保留；`RX_FLOOD`（10 秒內收到 20,000 bytes 以上）仍要等靜默，`READY_NONCE_TIMEOUT` 仍不重探。另外，有 human 行在途、有尚未按 Enter 的半行（console 已離線也算），或 agent 的 interactive lease 未到期時不重探；規劃之後、第一個 TX 送出之前會再查一次 human 行與半行，在途就取消。被擋下或取消都是零 TX，不計次數，也不重新計時，結束後照一般條件重探。
+- **log 不停時的自動重探（BC-33）**：session 停在 `ATTACHED`，`last_error` 為 `READY_PROMPT_TIMEOUT`、`POST_LOGIN_CMD_TIMEOUT`、`BCM_PROMPT_TIMEOUT`、`SHELL_PROMPT_TIMEOUT`、`PRPL_PROMPT_TIMEOUT`、`LOGIN_PROMPT_TIMEOUT` 或 `PROMPT_UNAVAILABLE`，而且失敗之後 RX 一直沒有 3 秒的空檔時，滿 `max(30 秒, timeout_s)` 就不等靜默直接重探。每次失敗都重新計時，同一段連續失敗最多 3 次，計入 10 次總預算；到 `READY` 或 RX 靜默滿 3 秒才算另起一段。用完後回到原本的「RX 靜默 3 秒才重探」。human 最近有輸入、boot quiet、開機證據等待、`reprobe_exhausted`、`CREDENTIALS_UNRESOLVED` 與 passthrough 的既有限制全部保留；`RX_FLOOD`（10 秒內收到 20,000 bytes 以上）與 `READY_NONCE_TIMEOUT`（issue 480）仍要等靜默，不走這條不等靜默的路徑。另外，有 human 行在途、有尚未按 Enter 的半行（console 已離線也算），或 agent 的 interactive lease 未到期時不重探；規劃之後、第一個 TX 送出之前會再查一次 human 行與半行，在途就取消。被擋下或取消都是零 TX，不計次數，也不重新計時，結束後照一般條件重探。
 - **console unlock profile 不適用**這三條規則：解鎖流程本來就要求 RX 靜默。動態偵測選範本的那一次 probe 也不變。
 
 已知限制：
@@ -1324,7 +1337,7 @@ targets:
 
 要查每個登入步驟是哪條規則命中，以 `SERIALWRAP_LOG_LEVEL=DEBUG` 啟動 daemon；stderr 會對每個等待輸出一行 `DEBUG session COM0 login_prompt_match step=ready_prompt rule=after_nonce_prefix publications_lost=false`。`rule` 為 `window`（目前視窗）、`boundary`（BC-31）、`after_nonce_prefix`（BC-32）或 `none`（逾時）；`publications_lost=true` 表示發布次數超過保留上限，有狀態沒有評估到。這些行不含 console 內容，預設不輸出。
 
-**READY 必須看到 probe 的輸出（BC-53，issue 467，Rust 1.0.0 之後的版本起）**：板子開機途中還沒有 shell，主控台只會回顯，較早的核心訊息又可能符合寬鬆的 `prompt_regex`，以前會因此提早判 `READY`。現在使用預設 `ready_probe`（`echo __READY__${nonce}`）時，只有回顯不算，要看到 shell 印出的 `__READY__<nonce>`；回顯被終端折行，或被核心訊息從中間切開，仍算回顯。主控台沒有回顯時，輸出接在同一行的 prompt 或訊息後面也算；輸出前面的文字含 `echo`，或同一行以 `o ` 結尾時，分不出是不是回顯，這一次不算。逾時仍只有回顯時回 `READY_PROMPT_TIMEOUT`（可自動重探），尾行是 bootloader 提示時照 BC-37 收斂；回顯和輸出都認不出來時仍回 `READY_NONCE_TIMEOUT`（不自動重探）。console unlock 不變。
+**READY 必須看到 probe 的輸出（BC-53，issue 467，Rust 1.0.0 之後的版本起）**：板子開機途中還沒有 shell，主控台只會回顯，較早的核心訊息又可能符合寬鬆的 `prompt_regex`，以前會因此提早判 `READY`。現在使用預設 `ready_probe`（`echo __READY__${nonce}`）時，只有回顯不算，要看到 shell 印出的 `__READY__<nonce>`；回顯被終端折行，或被核心訊息從中間切開，仍算回顯。主控台沒有回顯時，輸出接在同一行的 prompt 或訊息後面也算；輸出前面的文字含 `echo`，或同一行以 `o ` 結尾時，分不出是不是回顯，這一次不算。逾時仍只有回顯時回 `READY_PROMPT_TIMEOUT`（可自動重探），尾行是 bootloader 提示時照 BC-37 收斂；回顯和輸出都認不出來時仍回 `READY_NONCE_TIMEOUT`；issue 480 之後（Rust 1.0.0 之後的版本起），ATTACHED 的 `READY_NONCE_TIMEOUT` 也會在 RX 靜默滿 3 秒後自動重探（退避 2～15 秒、最多 10 次，`DETACHED` 不重探，Python 0.4.x 不變）。console unlock 不變。
 
 - **主控台沒有 `echo` 命令時，要自訂 `ready_probe`**：以前只憑回顯就會成為 `READY`，現在不會。自訂 `ready_probe` 照舊以 nonce 出現為準，回顯也算，例如 `show ${nonce}`。
 - **輸出行被 log 從中間切開時**，這一次不成立，由自動重探再試。

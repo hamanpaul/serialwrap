@@ -2014,6 +2014,31 @@ impl TestEnv {
         self
     }
 
+    /// 下一次寫入以 `s` 結尾的檔案時寫到一半失敗（磁碟一時寫滿），之後恢復正常。
+    pub fn with_fs_next_write_halfway(mut self, s: &str) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.fail_next_write_halfway(s);
+        self.write_fault_trackers.push(Arc::clone(&faulty));
+        self.fs = faulty;
+        self
+    }
+
+    /// 目錄連結一律改為複製（沒有建立 symlink 權限的 Windows）。
+    pub fn with_dir_links_copied(mut self) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.copy_instead_of_dir_links();
+        self.fs = faulty;
+        self
+    }
+
+    /// 下一次建立目錄連結失敗（之後恢復正常）。
+    pub fn with_next_dir_link_failing(mut self) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.fail_next_dir_link();
+        self.fs = faulty;
+        self
+    }
+
     /// 所有 `with_fs_fault_write_suffix*` 實際觸發失敗的累計次數。
     pub fn fs_write_fault_hits(&self) -> usize {
         self.write_fault_trackers

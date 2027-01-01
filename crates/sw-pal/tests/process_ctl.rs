@@ -168,6 +168,154 @@ fn spawn_daemon_detached_standard_handles_are_isolated() {
     }
 }
 
+/// 讓測試本體在只有它自己的行程裡執行，標準輸入是管線：同一個測試行程的其他測試若剛好也在建立子行程，
+/// 會繼承到本體開的 handle，結果就隨排程改變。回傳 true 表示目前就在該行程，呼叫端接著執行本體。
+#[cfg(any(windows, target_os = "linux"))]
+fn in_own_process(test: &str) -> bool {
+    const ROLE: &str = "SW_TEST_OWN_PROCESS";
+    if std::env::var_os(ROLE).is_some_and(|role| role == test) {
+        return true;
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(ROLE, test)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // 本體結束前保持管線開著：daemon 若握著它，`fd/0` 會看得出來。
+    let stdin = child.stdin.take();
+    let output = child.wait_with_output().unwrap();
+    drop(stdin);
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
+/// 背景 daemon 的替身：把工作目錄寫到檔案，等釋放檔出現才結束。
+#[cfg(windows)]
+#[test]
+fn windows_background_daemon_helper() {
+    let Some(report) = std::env::var_os("SW_TEST_BACKGROUND_REPORT") else {
+        return;
+    };
+    let report = std::path::PathBuf::from(report);
+    let partial = report.with_extension("partial");
+    std::fs::write(&partial, std::env::current_dir().unwrap().display().to_string()).unwrap();
+    std::fs::rename(&partial, &report).unwrap();
+    let release = report.with_extension("release");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !release.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// issue 487：呼叫端除了標準串流還帶著其他可繼承的管線（PowerShell、WSL 執行 Windows 程式時都會），
+/// daemon 存活期間該管線仍要能讀到結尾；daemon 的工作目錄為指定目錄。
+#[cfg(windows)]
+#[test]
+fn spawn_daemon_detached_leaves_extra_handles_and_uses_cwd() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_BROKEN_PIPE, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+
+    if !in_own_process("spawn_daemon_detached_leaves_extra_handles_and_uses_cwd") {
+        return;
+    }
+    let p = native_client();
+    let temp = tempfile::tempdir().unwrap();
+    let report = temp.path().join("daemon.cwd");
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let (mut read, mut write): (HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut());
+    // SAFETY: 兩個輸出欄位可寫；寫入端標為可繼承，模擬呼叫端多帶的管線。成功後由 OwnedHandle 各關閉一次。
+    let (read, write) = unsafe {
+        assert_ne!(CreatePipe(&mut read, &mut write, std::ptr::null(), 0), 0);
+        assert_ne!(SetHandleInformation(write, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT), 0);
+        (OwnedHandle::from_raw_handle(read as _), OwnedHandle::from_raw_handle(write as _))
+    };
+    let argv = [
+        std::env::current_exe().unwrap().display().to_string(),
+        "--exact".into(),
+        "windows_background_daemon_helper".into(),
+    ];
+    let mut env = windows_test_environment("background");
+    env.push(("SW_TEST_BACKGROUND_REPORT".into(), report.clone().into()));
+    let child = p.process.spawn_daemon_in(&argv, &env, true, Some(&home)).unwrap();
+    drop(write);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !report.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let cwd = std::fs::read_to_string(&report);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let reached_end = loop {
+        // SAFETY: read 有效；不取資料，只查詢另一端是否都已關閉。
+        let open = unsafe {
+            PeekNamedPipe(
+                read.as_raw_handle() as HANDLE, std::ptr::null_mut(), 0,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+            )
+        };
+        if open == 0 {
+            break unsafe { GetLastError() } == ERROR_BROKEN_PIPE;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let alive = p.process.poll(&child).is_none();
+    std::fs::write(report.with_extension("release"), b"release").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let exit = loop {
+        let code = p.process.poll(&child);
+        if code.is_some() || Instant::now() >= deadline {
+            break code;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // 暫存目錄可能是 8.3 短檔名，兩邊都正規化再比。
+    let canonical = |path: &std::path::Path| path.canonicalize().unwrap();
+    assert_eq!(canonical(std::path::Path::new(&cwd.unwrap())), canonical(&home));
+    assert!(alive, "檢查管線時 daemon 必須仍在執行");
+    assert!(reached_end, "daemon 存活期間，呼叫端的其他管線也要讀得到結尾");
+    assert_eq!(exit, Some(0));
+}
+
+/// 背景 daemon 的三個標準串流都是空裝置（stdin 也不得握著呼叫端的管線），工作目錄為指定目錄。
+#[cfg(target_os = "linux")]
+#[test]
+fn spawn_daemon_detached_uses_null_stdio_and_cwd() {
+    if !in_own_process("spawn_daemon_detached_uses_null_stdio_and_cwd") {
+        return;
+    }
+    let caller_stdin = std::fs::read_link("/proc/self/fd/0").unwrap();
+    assert!(caller_stdin.to_string_lossy().starts_with("pipe:"), "前置：呼叫端的標準輸入是管線（{caller_stdin:?}）");
+    let p = native_client();
+    let home = tempfile::tempdir().unwrap();
+    let env = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+    let argv = ["/bin/sleep".to_string(), "5".to_string()];
+    let child = ChildGuard::spawn(
+        Arc::clone(&p.process),
+        p.process.spawn_daemon_in(&argv, &env, true, Some(home.path())).unwrap(),
+    );
+    let link = |name: &str| std::fs::read_link(format!("/proc/{}/{name}", child.handle.pid)).unwrap();
+    for fd in ["fd/0", "fd/1", "fd/2"] {
+        assert_eq!(link(fd), std::path::Path::new("/dev/null"), "{fd}");
+    }
+    assert_eq!(link("cwd"), home.path().canonicalize().unwrap());
+}
+
 #[cfg(unix)]
 #[test]
 fn spawn_daemon_detached_new_session() {
@@ -194,12 +342,7 @@ fn spawn_daemon_detached_new_session() {
 
     #[cfg(target_os = "linux")]
     {
-        let stdin_target = std::fs::read_link("/proc/self/fd/0").unwrap();
-        assert_eq!(
-            std::fs::read_link(format!("/proc/{}/fd/0", child.handle.pid)).unwrap(),
-            stdin_target
-        );
-        for fd in [1, 2] {
+        for fd in [0, 1, 2] {
             assert_eq!(
                 std::fs::read_link(format!("/proc/{}/fd/{fd}", child.handle.pid)).unwrap(),
                 std::path::PathBuf::from("/dev/null")

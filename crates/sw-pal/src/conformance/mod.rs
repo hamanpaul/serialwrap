@@ -529,7 +529,7 @@ impl PeerEnd for PtyPeer {
 /// `openpty` 的 fd 不帶 CLOEXEC，同執行檔平行測試 spawn 的子行程（plain holder 等）會繼承而被當成外部 holder。
 #[cfg(unix)]
 pub fn posix_pty_pair() -> (DevicePath, PtyPeer) {
-    let (master, slave) = open_pty_cloexec();
+    let (master, slave) = crate::console_pty::posix::open_pty_cloexec();
     // SAFETY: slave 為 openpty 回傳的有效 fd；ttyname_r 將路徑寫入此呼叫專屬緩衝區。
     let path = unsafe {
         let mut t: libc::termios = std::mem::zeroed();
@@ -559,47 +559,6 @@ pub fn posix_pty_pair() -> (DevicePath, PtyPeer) {
             reading: true,
         },
     )
-}
-
-/// 開一對帶 CLOEXEC 的 PTY fd（master, slave）。
-#[cfg(target_os = "linux")]
-fn open_pty_cloexec() -> (libc::c_int, libc::c_int) {
-    // SAFETY: posix_openpt／grantpt／unlockpt／ptsname_r／open 皆以有效參數呼叫；名稱寫入本呼叫專屬緩衝區。
-    unsafe {
-        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
-        assert!(master >= 0, "posix_openpt 失敗: {}", std::io::Error::last_os_error());
-        assert_eq!(libc::grantpt(master), 0, "grantpt 失敗: {}", std::io::Error::last_os_error());
-        assert_eq!(libc::unlockpt(master), 0, "unlockpt 失敗: {}", std::io::Error::last_os_error());
-        let mut name = vec![0 as libc::c_char; 4096];
-        let rc = libc::ptsname_r(master, name.as_mut_ptr(), name.len());
-        assert_eq!(rc, 0, "ptsname_r 失敗: {}", std::io::Error::from_raw_os_error(rc));
-        let slave = libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
-        assert!(slave >= 0, "開啟 PTY slave 失敗: {}", std::io::Error::last_os_error());
-        (master, slave)
-    }
-}
-
-/// 非 Linux 的 POSIX：`openpty` 後立即設 FD_CLOEXEC（無原子介面；本專案 POSIX 正式平台為 Linux／WSL）。
-#[cfg(all(unix, not(target_os = "linux")))]
-fn open_pty_cloexec() -> (libc::c_int, libc::c_int) {
-    let mut master: libc::c_int = -1;
-    let mut slave: libc::c_int = -1;
-    // SAFETY: 兩個輸出指標皆指向有效的 c_int；其餘參數允許為 null。
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
-        )
-    };
-    assert_eq!(rc, 0, "openpty 失敗: {}", std::io::Error::last_os_error());
-    for fd in [master, slave] {
-        // SAFETY: fd 為 openpty 回傳的有效 fd。
-        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-    }
-    (master, slave)
 }
 
 /// 子程序（以 `current_exe()` 重入 `plain_holder_child` 測試）：普通 open（不 flock、不 TIOCEXCL）持有 slave，回報 READY 後等待。
@@ -759,9 +718,19 @@ mod pty_fd_tests {
     /// P5 第 7 輪（cap_posix_pty__* 並行負載下間歇 `Held(pids:[同測試執行檔的子行程])`，本機重現 11/180）：夾具建立的
     /// PTY fd 須帶 CLOEXEC——否則同執行檔平行測試 spawn 的子行程（plain holder 等）會繼承 master／slave，被測端的鎖後
     /// holder 掃描把它當成外部 holder。以「建立後才 spawn 的子行程不持有 master」驗證。
+    /// `fd` 是 PTY master 時回傳它的編號（/dev/pts/N 的 N）。所有 master 的連結目標都是 /dev/pts/ptmx，不能用來分辨是哪一個。
+    fn pty_index(pid: u32, fd: &str) -> Option<String> {
+        let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
+        info.lines().find_map(|line| line.strip_prefix("tty-index:")).map(|index| index.trim().to_owned())
+    }
+
     #[test]
     fn pty_pair_fds_are_not_inherited_by_spawned_children() {
         let (_dev, peer) = posix_pty_pair();
+        // 模擬平行測試留下的 PTY（不帶 CLOEXEC，子行程會繼承）：不得被當成本測試的 PTY（issue 491）。
+        let (other_master, other_slave) = crate::console_pty::posix::open_pty_cloexec();
+        // SAFETY: other_master 是剛建立的有效 fd；F_SETFD 不保留指標。
+        assert_eq!(unsafe { libc::fcntl(other_master, libc::F_SETFD, 0) }, 0);
         // SAFETY: master 為 posix_pty_pair 回傳、仍由 peer 持有的有效 fd。
         let fd_flags = unsafe { libc::fcntl(peer.master, libc::F_GETFD) };
         assert!(fd_flags >= 0 && fd_flags & libc::FD_CLOEXEC != 0, "master 須帶 FD_CLOEXEC（flags={fd_flags}）");
@@ -772,19 +741,24 @@ mod pty_fd_tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn sleep");
-        // 以連結目標比對（PTY master 連到 ptmx）：子行程自己開的檔（例如 sleep 啟動時讀 locale 用到 fd 3）不得誤判。
-        let master_link = std::fs::read_link(format!("/proc/self/fd/{}", peer.master)).expect("讀 master fd 連結");
+        // 只比對本測試的 PTY：子行程自己開的檔（例如 sleep 啟動時讀 locale 用到 fd 3）與別的 PTY 都不得誤判。
+        let own = pty_index(std::process::id(), &peer.master.to_string()).expect("讀 master 的 PTY 編號");
         let inherited: Vec<String> = std::fs::read_dir(format!("/proc/{}/fd", child.id()))
             .map(|entries| {
                 entries
                     .filter_map(|e| e.ok())
-                    .filter(|e| std::fs::read_link(e.path()).ok().as_ref() == Some(&master_link))
                     .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|fd| pty_index(child.id(), fd).as_ref() == Some(&own))
                     .collect()
             })
             .unwrap_or_default();
         let _ = child.kill();
         let _ = child.wait();
-        assert!(inherited.is_empty(), "子行程繼承了 PTY master（{}）：fd {inherited:?}", master_link.display());
+        // SAFETY: 兩個 fd 由本測試建立，只在此關閉一次。
+        unsafe {
+            libc::close(other_master);
+            libc::close(other_slave);
+        }
+        assert!(inherited.is_empty(), "子行程繼承了 PTY master（/dev/pts/{own}）：fd {inherited:?}");
     }
 }

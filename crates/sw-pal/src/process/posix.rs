@@ -83,11 +83,12 @@ impl ProcessCtl for NativeProcessCtl {
         posix_io_error(std::io::Error::last_os_error())
     }
 
-    fn spawn_daemon(
+    fn spawn_daemon_in(
         &self,
         argv: &[String],
         env: &[(OsString, OsString)],
         detached: bool,
+        cwd: Option<&std::path::Path>,
     ) -> crate::traits::PalResult<crate::traits::ChildHandle> {
         if argv.is_empty() {
             return Err(crate::traits::posix_errno(libc::EINVAL));
@@ -100,7 +101,13 @@ impl ProcessCtl for NativeProcessCtl {
             .envs(env.iter().map(|(key, value)| (key, value)));
         let max_fd = max_open_fd().map_err(process_io_error)?;
         if detached {
-            command.stdout(Stdio::null()).stderr(Stdio::null());
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+        }
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
         }
         // SAFETY: 此 closure 僅呼叫 async-signal-safe 的系統呼叫，並於 fork 後、exec 前執行。
         unsafe {

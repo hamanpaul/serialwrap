@@ -1,5 +1,6 @@
 //! `setup --rollback`、update 與 `recover_journal`（§12.1；P4-T12 承接）。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -559,10 +560,21 @@ pub struct BackupSet {
 }
 
 pub fn backup_state(
-    ctx: &CliCtx,
+    ctx: &mut CliCtx,
     root: &InstallRoot,
     dir: &Path,
     sup: SupervisorSnapshot,
+) -> Result<BackupSet, LayoutError> {
+    backup_state_before(ctx, root, dir, sup, None)
+}
+
+/// `rolling_back_to`：這次動作是退回時，要還原的那一份備份。
+fn backup_state_before(
+    ctx: &mut CliCtx,
+    root: &InstallRoot,
+    dir: &Path,
+    sup: SupervisorSnapshot,
+    rolling_back_to: Option<&Path>,
 ) -> Result<BackupSet, LayoutError> {
     let dir = dir.to_path_buf();
     let partial = PathBuf::from(format!("{}.partial", dir.display()));
@@ -616,6 +628,7 @@ pub fn backup_state(
             return Err(layout_io(registered.unwrap_or(&unit_path), "監管狀態存在但找不到已註冊的 systemd unit"));
         }
     }
+    backup_assets(ctx, &partial, rolling_back_to, &mut files)?;
     crash_if("backup_started:after_config_copy");
 
     let mut manifest = PyDict::new();
@@ -634,6 +647,412 @@ pub fn backup_state(
     ctx.p.fs.replace(&partial, &dir).map_err(|error| layout_io(&dir, error.py_message))?;
     ctx.p.fs.sync_dir(&root.backups).map_err(|error| layout_io(&root.backups, error.py_message))?;
     Ok(BackupSet { dir, supervisor: sup })
+}
+
+const ASSETS_RECORD: &str = "assets.json";
+const SKILL_LOCATION: &str = "skill_link";
+
+// issue 486：wrapper 與 skill 的備份與還原。
+//
+// 對象有三種，各自備份、各自還原，不從其中一種推算另一種：wrapper 檔、data 目錄的 skill 檔、agent 讀 skill 的位置
+// （`~/.agents/skills/serialwrap`：可能沒有、是連結、是複製出來的目錄，也可能是使用者自己放的東西）。
+// 備份在動手前建立，記下動手前的樣子，以及這次動作會換成什麼。
+// - 失敗後的自動還原：現況和動手前一樣就不碰，不同就換回動手前的樣子，不猜是誰寫的（可能只寫到一半）。還原不了的只說明，不擋 daemon 重啟。
+// - 使用者要求的退回：內容就是當初換上去的（或已被刪掉）才換回舊版；不同就是使用者改過，原封不動並說明。
+//   判斷用備份的記錄，不用目前這支 CLI 的內嵌內容：退回可能由別的版本執行。
+// - skill 位置可能放著使用者的任何東西，所以它的備份與還原只影響它自己：副本不列入備份 manifest（manifest 有一筆不符，整個
+//   退回與 daemon 的復原都會被拒絕），放不回去也只說明。wrapper 與 data 目錄是 serialwrap 自己的檔案，寫不回去就是退回失敗。
+
+/// 備份內一併保存的 wrapper 與 data 目錄的 skill 檔。
+struct AssetItem {
+    /// 備份內相對路徑（`assets/` 之下）與 assets.json 的 id。
+    id: String,
+    path: PathBuf,
+    wrapper: bool,
+    embedded: &'static [u8],
+}
+
+/// assets.json 的一筆檔案。
+struct AssetRecord {
+    id: String,
+    present: bool,
+    installed_sha256: Option<String>,
+}
+
+/// agent 讀 skill 的位置的樣子。目錄記每個檔案的相對路徑與雜湊。
+/// 連結目標以路徑比對，不比字串：Windows 讀回的分隔符號和建立時給的不一定相同。
+#[derive(Clone, PartialEq)]
+enum SkillLocation {
+    Absent,
+    Link(PathBuf),
+    Directory(BTreeMap<String, String>),
+}
+
+/// assets.json 記的 skill 位置：動手前的樣子，與這次動作可能換成的樣子（不能建立連結時是複製的目錄）。
+struct SkillLocationRecord {
+    before: SkillLocation,
+    installed: Vec<SkillLocation>,
+}
+
+#[derive(Default)]
+struct AssetRecords {
+    files: Vec<AssetRecord>,
+    /// 沒有記錄（動手前讀不到）就不處理這個位置。
+    skill_location: Option<SkillLocationRecord>,
+}
+
+fn asset_items(ctx: &CliCtx<'_>) -> (crate::setup_cmd::UserDirs, Vec<AssetItem>) {
+    let home = crate::setup_cmd::home_dir(ctx);
+    let dirs = crate::setup_cmd::user_dirs(&ctx.env, &home);
+    let mut items = Vec::new();
+    if ctx.p.caps.console_kind == sw_pal::ConsoleKind::Pty {
+        for (source, dest) in crate::assets::WRAPPER_MAP {
+            let Some(asset) = crate::assets::TOOL_ASSETS.iter().find(|asset| asset.rel.strip_prefix("tools/") == Some(*source)) else { continue; };
+            items.push(AssetItem { id: format!("wrapper/{dest}"), path: dirs.bin.join(dest), wrapper: true, embedded: asset.bytes });
+        }
+    }
+    for asset in crate::assets::SKILL_ASSETS {
+        let Some(name) = asset.rel.strip_prefix("skill/") else { continue; };
+        items.push(AssetItem { id: format!("skill/{name}"), path: dirs.data.join("skill").join(name), wrapper: false, embedded: asset.bytes });
+    }
+    (dirs, items)
+}
+
+fn read_asset(ctx: &CliCtx<'_>, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    if !ctx.p.fs.exists(path) {
+        return Ok(None);
+    }
+    ctx.p.fs.read(path).map(Some).map_err(|error| format!("讀取 {} 失敗：{}", path.display(), error.py_message))
+}
+
+fn read_skill_location(ctx: &CliCtx<'_>, path: &Path) -> Result<SkillLocation, String> {
+    if let Some(target) = ctx.p.fs.read_link(path).map_err(|error| format!("讀取 {} 失敗：{}", path.display(), error.py_message))? {
+        return Ok(SkillLocation::Link(target));
+    }
+    if !ctx.p.fs.exists(path) {
+        return Ok(SkillLocation::Absent);
+    }
+    if !ctx.p.fs.is_dir(path) {
+        return Err(format!("{} 不是目錄也不是連結", path.display()));
+    }
+    let mut files = Vec::new();
+    collect_files(ctx, path, path, &mut files).map_err(|error| error.to_string())?;
+    let hashed = files.into_iter().map(|(relative, file)| hash_path(ctx, &file).map(|hash| (relative, hash)));
+    hashed.collect::<Result<_, _>>().map(SkillLocation::Directory).map_err(|error| error.to_string())
+}
+
+fn skill_location_value(location: &SkillLocation) -> PyValue {
+    match location {
+        SkillLocation::Absent => PyValue::Null,
+        SkillLocation::Link(target) => PyValue::Str(target.to_string_lossy().into_owned()),
+        SkillLocation::Directory(files) => PyValue::Dict(PyDict::from_pairs(files.iter().map(|(name, hash)| (name.clone(), PyValue::Str(hash.clone()))).collect())),
+    }
+}
+
+fn parse_skill_location(value: &PyValue) -> Result<SkillLocation, String> {
+    match value {
+        PyValue::Null => Ok(SkillLocation::Absent),
+        PyValue::Str(target) => Ok(SkillLocation::Link(PathBuf::from(target))),
+        PyValue::Dict(files) => files.0.keys().map(|name| Ok((name.clone(), string_field(files, name)?))).collect::<Result<_, String>>().map(SkillLocation::Directory),
+        _ => Err("assets.json 的 skill 位置格式不符".into()),
+    }
+}
+
+fn backup_assets(ctx: &mut CliCtx<'_>, partial: &Path, rolling_back_to: Option<&Path>, files: &mut Vec<(String, PathBuf)>) -> Result<(), LayoutError> {
+    let (dirs, items) = asset_items(ctx);
+    let restoring = rolling_back_to.map(|backup| (backup, read_asset_records(ctx, backup).ok().flatten().unwrap_or_default()));
+    let cannot_back_up = |ctx: &mut CliCtx<'_>, message: String| {
+        // 讀不到（例如是目錄、沒有權限）就不記，之後也不會動它；不讓它擋住整個升級。
+        let _ = ctx.io.err_str(&format!("serialwrap setup: 無法備份；這次動作若換掉它，之後無法換回：{message}\n"));
+    };
+    let mut records = Vec::new();
+    for item in &items {
+        let current = match read_asset(ctx, &item.path) {
+            Ok(current) => current,
+            Err(message) => {
+                cannot_back_up(ctx, message);
+                continue;
+            }
+        };
+        let present = current.is_some();
+        if let Some(bytes) = current {
+            let target = partial.join("assets").join(&item.id);
+            if let Some(parent) = target.parent() {
+                ctx.p.fs.mkdirs(parent).map_err(|error| layout_io(parent, error.py_message))?;
+            }
+            ctx.p.fs.write_file(&target, &bytes).map_err(|error| layout_io(&target, error.py_message))?;
+            ctx.p.fs.sync_file(&target).map_err(|error| layout_io(&target, error.py_message))?;
+            files.push((format!("assets/{}", item.id), target));
+        }
+        let installed = match &restoring {
+            None => Some(sw_proto::digest::sha256_hex(item.embedded)),
+            Some((backup, records)) => match records.files.iter().find(|record| record.id == item.id) {
+                Some(record) if record.present => hash_path(ctx, &backup.join("assets").join(&item.id)).ok(),
+                _ => None,
+            },
+        };
+        records.push(PyValue::Dict(PyDict::from_pairs(vec![
+            ("id".into(), PyValue::Str(item.id.clone())),
+            ("installed_sha256".into(), installed.map_or(PyValue::Null, PyValue::Str)),
+            ("present".into(), PyValue::Bool(present)),
+        ])));
+    }
+    let mut document = vec![
+        ("items".into(), PyValue::List(records)),
+        ("schema_version".into(), PyValue::Int(PyInt::Small(1))),
+    ];
+    match back_up_skill_location(ctx, &dirs.agents_skill_link, partial) {
+        Ok(before) => {
+            let installed = match &restoring {
+                None => vec![
+                    SkillLocation::Link(dirs.data.join("skill")),
+                    SkillLocation::Directory(items.iter().filter_map(|item| Some((item.id.strip_prefix("skill/")?.to_owned(), sw_proto::digest::sha256_hex(item.embedded)))).collect()),
+                ],
+                Some((_, records)) => records.skill_location.iter().map(|record| record.before.clone()).collect(),
+            };
+            document.push((SKILL_LOCATION.into(), PyValue::Dict(PyDict::from_pairs(vec![
+                ("before".into(), skill_location_value(&before)),
+                ("installed".into(), PyValue::List(installed.iter().map(skill_location_value).collect())),
+            ]))));
+        }
+        Err(message) => cannot_back_up(ctx, message),
+    }
+    let record_path = partial.join(ASSETS_RECORD);
+    write_json(ctx, &record_path, &PyValue::Dict(PyDict::from_pairs(document)))?;
+    files.push((ASSETS_RECORD.into(), record_path));
+    Ok(())
+}
+
+/// 記下 skill 位置的樣子；是目錄就整個複製進備份（可能有使用者自己的檔案，升級會把它換掉）。
+fn back_up_skill_location(ctx: &CliCtx<'_>, link: &Path, partial: &Path) -> Result<SkillLocation, String> {
+    let before = read_skill_location(ctx, link)?;
+    if matches!(before, SkillLocation::Directory(_)) {
+        let target = partial.join("assets").join(SKILL_LOCATION);
+        let result = ctx.p.fs.mkdirs(&partial.join("assets")).and_then(|()| ctx.p.fs.copy_tree(link, &target))
+            .map_err(|error| format!("複製 {} 失敗：{}", link.display(), error.py_message))
+            .and_then(|()| sync_tree(ctx, &target).map_err(|error| error.to_string()));
+        if let Err(message) = result {
+            let _ = ctx.p.fs.remove_tree(&target);
+            return Err(message);
+        }
+    }
+    Ok(before)
+}
+
+/// 備份沒有 assets.json（由先前版本建立）時回 `Ok(None)`。
+fn read_asset_records(ctx: &CliCtx<'_>, backup: &Path) -> Result<Option<AssetRecords>, String> {
+    let path = backup.join(ASSETS_RECORD);
+    if !ctx.p.fs.exists(&path) {
+        return Ok(None);
+    }
+    let text = ctx.p.fs.read(&path).map_err(|error| format!("讀取 {} 失敗：{}", path.display(), error.py_message))?;
+    let parsed = pyjson::loads(&String::from_utf8_lossy(&text)).map_err(|error| error.to_string())?;
+    let PyValue::Dict(record) = parsed else { return Err("assets.json 頂層必須為物件".into()); };
+    let Some(PyValue::List(entries)) = record.get("items") else { return Err("assets.json 缺少 items 清單".into()); };
+    let files = entries.iter().map(|entry| {
+        let Some(entry) = dict_value(Some(entry)) else { return Err("assets.json items 項目必須為物件".to_string()); };
+        Ok(AssetRecord {
+            id: string_field(entry, "id")?,
+            present: required_bool_field(entry, "present")?,
+            installed_sha256: optional_string_field(entry, "installed_sha256")?,
+        })
+    }).collect::<Result<Vec<_>, _>>()?;
+    let skill_location = match dict_value(record.get(SKILL_LOCATION)) {
+        None => None,
+        Some(location) => {
+            let (Some(before), Some(PyValue::List(installed))) = (location.get("before"), location.get("installed")) else {
+                return Err("assets.json 的 skill 位置格式不符".into());
+            };
+            Some(SkillLocationRecord {
+                before: parse_skill_location(before)?,
+                installed: installed.iter().map(parse_skill_location).collect::<Result<_, _>>()?,
+            })
+        }
+    };
+    Ok(Some(AssetRecords { files, skill_location }))
+}
+
+/// 把一個檔案換成備份記下的樣子；已經一樣就不碰（也不改權限）。
+fn put_asset(ctx: &CliCtx<'_>, item: &AssetItem, previous: Option<&[u8]>) -> Result<(), String> {
+    let exists = ctx.p.fs.exists(&item.path);
+    let Some(bytes) = previous else {
+        return if exists {
+            ctx.p.fs.remove_file(&item.path).map_err(|error| format!("移除 {} 失敗：{}", item.path.display(), error.py_message))
+        } else {
+            Ok(())
+        };
+    };
+    if exists && ctx.p.fs.read(&item.path).is_ok_and(|current| current == bytes) {
+        return Ok(());
+    }
+    crate::setup_cmd::write_asset(ctx, &item.path, bytes).map_err(|error| format!("{error:?}"))?;
+    if item.wrapper {
+        ctx.p.fs.set_mode(&item.path, 0o755).map_err(|error| format!("設定 wrapper 權限 {} 失敗：{}", item.path.display(), error.py_message))?;
+    }
+    Ok(())
+}
+
+/// 把 skill 位置整個換成動手前的樣子；已經一樣就不碰。先在旁邊建好、核對過才換，建不成就保留現況。
+fn put_skill_location(ctx: &CliCtx<'_>, link: &Path, backup: &Path, now: &SkillLocation, before: &SkillLocation) -> Result<(), String> {
+    let source = backup.join("assets").join(SKILL_LOCATION);
+    let stage = link.with_file_name(".serialwrap.restore.tmp");
+    let failed = |error: sw_pal::traits::PalError| error.py_message;
+    // 前一次換到一半當機時會留下。
+    ctx.p.fs.remove_tree(&stage).map_err(failed)?;
+    if now == before {
+        return Ok(());
+    }
+    let put = || {
+        if *before != SkillLocation::Absent {
+            ctx.p.fs.mkdirs(link.parent().unwrap_or(link)).map_err(failed)?;
+        }
+        match before {
+            SkillLocation::Absent => {}
+            SkillLocation::Link(target) => {
+                ctx.p.fs.symlink_or_copy_dir(&stage, target).map_err(|error| format!("無法連到 {}：{}", target.display(), error.py_message))?;
+            }
+            SkillLocation::Directory(_) => {
+                ctx.p.fs.copy_tree(&source, &stage).map_err(failed)?;
+                if read_skill_location(ctx, &stage)? != *before {
+                    return Err(format!("備份的副本 {} 不完整", source.display()));
+                }
+            }
+        }
+        if *now != SkillLocation::Absent {
+            ctx.p.fs.remove_tree(link).map_err(failed)?;
+        }
+        if *before != SkillLocation::Absent {
+            ctx.p.fs.replace(&stage, link).map_err(failed)?;
+        }
+        Ok(())
+    };
+    put().map_err(|message| {
+        let _ = ctx.p.fs.remove_tree(&stage);
+        format!("換回 {} 失敗：{message}", link.display())
+    })
+}
+
+/// 使用者要求退回時的 skill 位置：沒動過就換回，改過的保留。放不回去只說明，不讓整個版本退回失敗。
+fn roll_back_skill_location(ctx: &mut CliCtx<'_>, link: &Path, backup: &Path, record: &SkillLocationRecord) {
+    let now = match read_skill_location(ctx, link) {
+        Ok(now) => now,
+        Err(message) => return say_not_restored(ctx, &message),
+    };
+    if now == SkillLocation::Absent || record.installed.contains(&now) {
+        if let Err(message) = put_skill_location(ctx, link, backup, &now, &record.before) {
+            say_not_restored(ctx, &message);
+        }
+        return;
+    }
+    if now == record.before {
+        return;
+    }
+    let (SkillLocation::Directory(files), SkillLocation::Directory(before)) = (&now, &record.before) else {
+        return say_kept(ctx, link);
+    };
+    let installed = |name: &String| record.installed.iter().any(|installed| matches!(installed, SkillLocation::Directory(ours) if ours.get(name) == files.get(name)));
+    if !files.is_empty() && !files.keys().any(installed) {
+        // 升級裝上去的檔案一個都不剩：使用者整個換過，不把舊檔混進去。
+        return say_kept(ctx, link);
+    }
+    // 前後都是目錄：逐檔決定，只改一個檔不影響其他檔換回。
+    let names: std::collections::BTreeSet<&String> = files.keys().chain(before.keys()).collect();
+    for name in names {
+        let (path, current, old) = (link.join(name), files.get(name), before.get(name));
+        if current == old {
+            continue;
+        }
+        if current.is_some() && !installed(name) {
+            say_kept(ctx, &path);
+            continue;
+        }
+        let source = backup.join("assets").join(SKILL_LOCATION).join(name);
+        let result = match old {
+            None => ctx.p.fs.remove_file(&path).map_err(|error| error.py_message),
+            Some(hash) => hash_path(ctx, &source).and_then(|found| {
+                if found == *hash { copy_replace(ctx, &source, &path) } else { Err(layout_io(&source, "備份的副本內容不符")) }
+            }).map_err(|error| error.to_string()),
+        };
+        if let Err(message) = result {
+            say_not_restored(ctx, &format!("{}：{message}", path.display()));
+        }
+    }
+}
+
+fn say_not_restored(ctx: &mut CliCtx<'_>, message: &str) {
+    let _ = ctx.io.err_str(&format!("serialwrap setup: 未換回舊版內容：{message}\n"));
+}
+
+fn say_kept(ctx: &mut CliCtx<'_>, path: &Path) {
+    let _ = ctx.io.err_str(&format!("serialwrap setup: 保留升級後改過的檔案，未換回舊版內容：{}\n", path.display()));
+}
+
+fn backed_up_asset(ctx: &CliCtx<'_>, backup: &Path, record: &AssetRecord) -> Result<Option<Vec<u8>>, String> {
+    if !record.present {
+        return Ok(None);
+    }
+    let source = backup.join("assets").join(&record.id);
+    ctx.p.fs.read(&source).map(Some).map_err(|error| format!("讀取備份 {} 失敗：{}", source.display(), error.py_message))
+}
+
+/// 使用者要求的退回：換回舊版的 wrapper 與 skill，改過的保留。
+fn roll_back_assets(ctx: &mut CliCtx<'_>, backup: &Path) -> Result<(), String> {
+    let Some(records) = read_asset_records(ctx, backup)? else {
+        let _ = ctx.io.err_str("serialwrap setup: 上一版備份沒有 assets.json（由先前版本建立），wrapper 與 skill 維持目前內容\n");
+        return Ok(());
+    };
+    let (dirs, items) = asset_items(ctx);
+    for record in &records.files {
+        let Some(item) = items.iter().find(|item| item.id == record.id) else {
+            // 備份由別的版本建立、多了本版不認得的檔案：不讓它擋住整個退回。
+            let _ = ctx.io.err_str(&format!("serialwrap setup: 略過備份內本版不認得的檔案：{}\n", record.id));
+            continue;
+        };
+        let previous = backed_up_asset(ctx, backup, record)?;
+        let current = match read_asset(ctx, &item.path) {
+            Ok(current) => current,
+            Err(message) => {
+                say_not_restored(ctx, &message);
+                continue;
+            }
+        };
+        let edited = current.is_some_and(|bytes| previous.as_ref() != Some(&bytes) && record.installed_sha256.as_deref() != Some(&sw_proto::digest::sha256_hex(&bytes)));
+        if edited {
+            say_kept(ctx, &item.path);
+        } else {
+            put_asset(ctx, item, previous.as_deref())?;
+        }
+    }
+    if let Some(record) = &records.skill_location {
+        roll_back_skill_location(ctx, &dirs.agents_skill_link, backup, record);
+    }
+    Ok(())
+}
+
+/// 失敗後的自動還原：wrapper 與 skill 回到動手前的樣子。逐項處理，做不到的只說明。
+fn revert_assets(ctx: &mut CliCtx<'_>, backup: &Path) {
+    let mut problems = Vec::new();
+    match read_asset_records(ctx, backup) {
+        Ok(None) => return,
+        Ok(Some(records)) => {
+            let (dirs, items) = asset_items(ctx);
+            for record in &records.files {
+                let Some(item) = items.iter().find(|item| item.id == record.id) else { continue; };
+                if let Err(message) = backed_up_asset(ctx, backup, record).and_then(|previous| put_asset(ctx, item, previous.as_deref())) {
+                    problems.push(message);
+                }
+            }
+            if let Some(record) = &records.skill_location {
+                let link = &dirs.agents_skill_link;
+                let put = read_skill_location(ctx, link).and_then(|now| put_skill_location(ctx, link, backup, &now, &record.before));
+                problems.extend(put.err());
+            }
+        }
+        Err(message) => problems.push(message),
+    }
+    for message in problems {
+        let _ = ctx.io.err_str(&format!("serialwrap setup: 自動還原時無法換回 wrapper 或 skill（不影響 daemon 還原；原本的內容在 {}）：{message}\n", backup.join("assets").display()));
+    }
 }
 
 pub fn restore_backup(
@@ -2111,7 +2530,7 @@ fn execute_change_with_restore(
     journal.backup_dir = Some(backup_dir.to_string_lossy().into_owned());
     if let Err(error) = write_journal(ctx, &root, &journal) { return journal_failure(report, StepName::BackupAndSwitch, "backup_started", error); }
     crash_if("backup_started:before_effect");
-    let backup = match backup_state(ctx, &root, &backup_dir, sup.clone()) {
+    let backup = match backup_state_before(ctx, &root, &backup_dir, sup.clone(), restore_previous.map(|set| set.dir.as_path())) {
         Ok(backup) => backup,
         Err(error) => {
             let mut failed = layout_failure(op, from.clone(), manifest.bundle_version.clone(), StepName::BackupAndSwitch, "update_journal", error);
@@ -2211,12 +2630,27 @@ fn execute_change_with_restore(
     };
     let home = crate::setup_cmd::home_dir(ctx);
     let dirs = crate::setup_cmd::user_dirs(&ctx.env, &home);
-    if let Err(error) = crate::setup_cmd::materialize_assets(ctx, &dirs, false) {
+    // 退回不寫入內嵌的 wrapper 與 skill，只處理 profile；那些檔案由備份換回（見 `roll_back_assets`）。
+    let materialized = match restore_previous {
+        Some(_) => crate::setup_cmd::materialize_profiles(ctx, &dirs, false).map(|_| ()),
+        None => crate::setup_cmd::materialize_assets(ctx, &dirs, false).map(|_| ()),
+    };
+    if let Err(error) = materialized {
         let failure = OpFailure {
             code: ErrorCode::InternalError.as_str(),
             phase: "update_start_and_verify",
             reason: Some("asset_materialization_failed"),
             message: Some(format!("安裝資產物化失敗：{error:?}")),
+            detail: PyDict::new(),
+        };
+        return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
+    }
+    if let Some(Err(message)) = restore_previous.map(|previous| roll_back_assets(ctx, &previous.dir)) {
+        let failure = OpFailure {
+            code: ErrorCode::InternalError.as_str(),
+            phase: "update_start_and_verify",
+            reason: Some("asset_materialization_failed"),
+            message: Some(format!("還原 wrapper 與 skill 失敗：{message}")),
             detail: PyDict::new(),
         };
         return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
@@ -4205,6 +4639,9 @@ fn restore_original(ctx: &mut CliCtx<'_>, root: &InstallRoot, journal: &mut Jour
     }
     let _ = original;
     progress.entries = true;
+    if let Some(backup) = backup {
+        revert_assets(ctx, backup);
+    }
     Ok(())
 }
 
@@ -4336,7 +4773,10 @@ fn spawn_daemon(ctx: &mut CliCtx<'_>, root: &InstallRoot, endpoint: &str) -> Res
     let env_files = crate::commands::daemon_cmd::resolve_daemon_start_env_files(ctx, &profile_dir);
     let (daemon_env, _) = crate::commands::daemon_cmd::load_daemon_env(ctx, &env_files)
         .map_err(|failure| format!("無法載入 daemon 環境 {}：{}", failure.path, failure.message))?;
-    ctx.p.process.spawn_daemon(&argv, &daemon_env, true)
+    let cwd = crate::commands::daemon_cmd::background_daemon_cwd(
+        ctx, &argv, &[&profile_dir, &ctx.paths.lock_path, endpoint], &daemon_env,
+    );
+    ctx.p.process.spawn_daemon_in(&argv, &daemon_env, true, cwd.as_deref())
         .map_err(|error| format!("DAEMON_EXITED:{}", error.py_message))
 }
 
@@ -4547,7 +4987,9 @@ fn collect_files(ctx: &CliCtx<'_>, base: &Path, directory: &Path, files: &mut Ve
         if ctx.p.fs.is_dir(&path) {
             collect_files(ctx, base, &path, files)?;
         } else if ctx.p.fs.is_file(&path) {
-            let relative = path.strip_prefix(base).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            // 逐段組出路徑：檔名本身可以含反斜線（Linux），不得當成分隔符號。
+            let parts = path.strip_prefix(base).unwrap_or(&path).components();
+            let relative = parts.map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
             files.push((relative, path));
         }
     }

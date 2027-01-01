@@ -468,11 +468,12 @@ impl ProcessCtl for Unconfigured {
     fn exec_or_wait(&self, _argv: &[OsString], _env_add: &[(String, String)]) -> PalError {
         not_configured(self.0)
     }
-    fn spawn_daemon(
+    fn spawn_daemon_in(
         &self,
         _argv: &[String],
         _env: &[(OsString, OsString)],
         _detached: bool,
+        _cwd: Option<&std::path::Path>,
     ) -> PalResult<ChildHandle> {
         not_configured(self.0)
     }

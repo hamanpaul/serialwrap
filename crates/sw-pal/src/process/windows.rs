@@ -3,17 +3,17 @@
 use crate::process::ExecOpts;
 use crate::traits::{windows_win32_error, PalError, PalErrorKind, ProcessCtl};
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use crate::process_tunnel::windows::{set_inheritable, AttributeList};
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::ptr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetHandleInformation, GetLastError, SetHandleInformation, HANDLE,
-    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, FreeLibrary, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, SetConsoleCtrlHandler, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -27,85 +27,13 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
-    CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    DETACHED_PROCESS, INFINITE, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
+    WaitForSingleObject, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
-
-/// 串行化「暫時取消標準 handle 繼承旗標」的區段，避免並行 spawn 互相還原彼此的旗標。
-///
-/// 本模組內直接以原始標準 handle 呼叫 `CreateProcessW` 的路徑（`exec_or_wait_opts`）也持有此鎖，
-/// 不會在旗標被暫時取消的視窗內把標準 handle 交給子行程。背景 daemon 的三個串流明確改接 NUL。
-///
-/// 鎖只在同一行程多執行緒並行 spawn 時有作用：正式 `sw-cli` 沒有並行建立行程的執行緒（`sysenv` 的
-/// pipe reader 執行緒只讀取子行程輸出、不 spawn）、`exec_or_wait_opts` 只在
-/// `sw-daemon` launcher 另一 binary，實際只保護 cargo test 的並行測試執行緒；正確性以程式碼審查為證（OD-26 (c)）。
-static STD_INHERIT_LOCK: Mutex<()> = Mutex::new(());
-
-/// spawn 背景 daemon 期間暫時取消目前行程三個標準 handle 的 `HANDLE_FLAG_INHERIT`，drop 時還原。
-///
-/// 子行程的 stdin／stdout／stderr 已明確指定為 NUL（std 會另建可繼承的 NUL handle），原始 handle 不需傳給子行程。
-///
-/// 已知限制：std 以 `bInheritHandles=TRUE` 建立行程，只處理三個標準 handle；CLI 由父行程繼承而來、
-/// 且仍標為可繼承的其他 handle（非標準 handle）仍會傳給 daemon。CLI 自身以 std 開啟的檔案與 pipe
-/// 預設不可繼承，故實務上只剩父行程刻意傳入的額外 handle。完整解法為改以
-/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 明確列出要繼承的 handle（需改寫成原始 `CreateProcessW`）。
-///
-/// OD-26（2026-10-27）：擁有者裁決維持本半修法（功能面已對齊 Python 基線），不改寫 `CreateProcessW`。
-/// 追蹤項：std 的 `CommandExt::inherit_handles(false)`（feature `windows_process_extensions_inherit_handles`）
-/// 與 `ProcThreadAttributeList`（feature `windows_process_extensions_raw_attribute`）在 1.96.1 stable
-/// 仍為 unstable（E0658）；穩定後改用 `inherit_handles(false)`，並移除本 guard 與 `STD_INHERIT_LOCK`。
-struct StdHandlesInheritGuard {
-    _lock: std::sync::MutexGuard<'static, ()>,
-    cleared: Vec<HANDLE>,
-}
-
-impl StdHandlesInheritGuard {
-    fn suppress() -> Self {
-        let lock = STD_INHERIT_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut cleared: Vec<HANDLE> = Vec::new();
-        // SAFETY: GetStdHandle 只讀取目前行程的標準 handle 值，不解參考。
-        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            // SAFETY: 同上。
-            let handle = unsafe { GetStdHandle(id) };
-            if handle.is_null()
-                || handle == INVALID_HANDLE_VALUE
-                || cleared.contains(&handle)
-            {
-                continue;
-            }
-            let mut flags = 0u32;
-            // SAFETY: handle 為目前行程的有效標準 handle；flags 指向可寫 u32。
-            if unsafe { GetHandleInformation(handle, &mut flags) } == 0
-                || flags & HANDLE_FLAG_INHERIT == 0
-            {
-                continue;
-            }
-            // SAFETY: 只修改繼承旗標，不關閉或轉移 handle 所有權。
-            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } != 0 {
-                cleared.push(handle);
-            }
-        }
-        Self {
-            _lock: lock,
-            cleared,
-        }
-    }
-}
-
-impl Drop for StdHandlesInheritGuard {
-    fn drop(&mut self) {
-        for handle in &self.cleared {
-            // SAFETY: 還原 suppress 時清除的繼承旗標；handle 仍為目前行程的標準 handle。
-            unsafe {
-                SetHandleInformation(*handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-            }
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeProcessCtl;
@@ -273,11 +201,6 @@ impl ProcessCtl for NativeProcessCtl {
         let _spawn_guard = super::WIN_SPAWN_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        // 鎖序固定 WIN_SPAWN_LOCK → STD_INHERIT_LOCK（StdHandlesInheritGuard 只取後者），不會反向等待。
-        // 傳入的是原始標準 handle：與 StdHandlesInheritGuard 串行，避免在其暫時取消繼承旗標時建立行程。
-        let inherit_lock = STD_INHERIT_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
         // SAFETY: 所有 UTF-16 緩衝區皆以 NUL 結尾，且呼叫期間保持可寫並有效。
         let created = unsafe {
             CreateProcessW(
@@ -295,7 +218,6 @@ impl ProcessCtl for NativeProcessCtl {
                 &mut process_info,
             )
         };
-        drop(inherit_lock);
         if created == 0 {
             // SAFETY: GetLastError 讀取目前執行緒最近一次 Win32 錯誤。
             return unsafe { windows_win32_error(GetLastError()) };
@@ -389,36 +311,32 @@ impl ProcessCtl for NativeProcessCtl {
         std::process::exit(exit_code as i32)
     }
 
-    fn spawn_daemon(
+    fn spawn_daemon_in(
         &self,
         argv: &[String],
         env: &[(OsString, OsString)],
         detached: bool,
+        cwd: Option<&Path>,
     ) -> crate::traits::PalResult<crate::traits::ChildHandle> {
         if argv.is_empty() {
             return Err(windows_win32_error(87));
         }
-
-        let mut command = Command::new(&argv[0]);
-        command
-            .args(&argv[1..])
-            .env_clear()
-            .envs(env.iter().map(|(key, value)| (key, value)));
-        if detached {
+        let (pid, process) = if detached {
+            spawn_detached(argv, env, cwd)?
+        } else {
+            let mut command = Command::new(&argv[0]);
             command
-                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-        }
-
-        // std 以 bInheritHandles=TRUE 建立行程：暫時清除 CLI 三個原始標準 handle 的繼承旗標，
-        // 同時將 daemon 標準串流明確接到 NUL，避免呼叫端的管線被 daemon 延長持有。
-        let _inherit_guard = detached.then(StdHandlesInheritGuard::suppress);
-        let child = command.spawn().map_err(process_io_error)?;
-        let pid = child.id();
+                .args(&argv[1..])
+                .env_clear()
+                .envs(env.iter().map(|(key, value)| (key, value)));
+            if let Some(cwd) = cwd {
+                command.current_dir(cwd);
+            }
+            let child = command.spawn().map_err(process_io_error)?;
+            (child.id(), OwnedHandle::from(child))
+        };
         let mut handle = crate::traits::ChildHandle::new(pid);
-        handle.native = Some(Arc::new(Mutex::new(child)));
+        handle.native = Some(Arc::new(process));
         Ok(handle)
     }
 
@@ -430,18 +348,17 @@ impl ProcessCtl for NativeProcessCtl {
         if let Some(code) = *cached {
             return Some(code);
         }
-        let native = child.native.as_ref()?;
-        let mut native = native.lock().ok()?;
-        let status = native.try_wait().ok()??;
+        let native = child.native.as_ref()?.as_raw_handle() as HANDLE;
+        // SAFETY: handle 由 ChildHandle 持有；逾時 0 只查詢是否已結束。
+        if unsafe { WaitForSingleObject(native, 0) } != WAIT_OBJECT_0 {
+            return None;
+        }
         let mut exit_code = 0u32;
-        // SAFETY: hProcess 由此 Child 持有，exit_code 指向可寫 u32。
-        let code =
-            if unsafe { GetExitCodeProcess(native.as_raw_handle() as HANDLE, &mut exit_code) } != 0
-            {
-                i64::from(exit_code)
-            } else {
-                i64::from(status.code()? as u32)
-            };
+        // SAFETY: handle 同上且行程已結束；exit_code 指向可寫 u32。
+        if unsafe { GetExitCodeProcess(native, &mut exit_code) } == 0 {
+            return None;
+        }
+        let code = i64::from(exit_code);
         *cached = Some(code);
         Some(code)
     }
@@ -554,13 +471,26 @@ pub(super) fn quote_command_line(argv: &[OsString]) -> Vec<u16> {
 }
 
 fn environment_block(env_add: &[(String, String)]) -> Vec<u16> {
-    let mut entries = BTreeMap::<String, (OsString, OsString)>::new();
-    for (key, value) in std::env::vars_os() {
-        let folded = key.to_string_lossy().to_lowercase();
-        entries.insert(folded, (key, value));
-    }
-    for (key, value) in env_add {
-        entries.insert(key.to_lowercase(), (key.into(), value.into()));
+    encode_environment(
+        std::env::vars_os().chain(env_add.iter().map(|(key, value)| (key.into(), value.into()))),
+    )
+}
+
+/// 編成 `CreateProcessW` 的環境區塊：名稱不分大小寫、後者覆蓋前者，依大寫名稱的 UTF-16 順序排列，以雙 NUL 結尾。
+fn encode_environment(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<u16> {
+    // 單一碼元對應的大寫（與 Windows 的名稱比較相同，不做一對多轉換）；孤立的 surrogate 保留原值，不同名稱不會相撞。
+    let upper = |unit: u16| {
+        let Some(mut mapped) = char::from_u32(u32::from(unit)).map(char::to_uppercase) else {
+            return unit;
+        };
+        match (mapped.next(), mapped.next()) {
+            (Some(single), None) => u16::try_from(u32::from(single)).unwrap_or(unit),
+            _ => unit,
+        }
+    };
+    let mut entries = BTreeMap::<Vec<u16>, (OsString, OsString)>::new();
+    for (key, value) in vars {
+        entries.insert(key.encode_wide().map(upper).collect(), (key, value));
     }
     let mut block = Vec::new();
     for (_, (key, value)) in entries {
@@ -574,6 +504,103 @@ fn environment_block(env_add: &[(String, String)]) -> Vec<u16> {
         block.push(0);
     }
     block
+}
+
+/// 啟動背景 daemon；只把自己開的兩個空裝置 handle 傳給它。
+///
+/// 呼叫端可能帶著標準串流以外的可繼承 handle：PowerShell 執行外部程式、WSL 執行 Windows 程式時都會多傳
+/// 幾條管線。daemon 若一併繼承，呼叫端要等 daemon 停止才讀得到管線結尾（issue 487），所以用
+/// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 明列可繼承的 handle，而不是逐一取消旗標。
+fn spawn_detached(
+    argv: &[String],
+    env: &[(OsString, OsString)],
+    cwd: Option<&Path>,
+) -> crate::traits::PalResult<(u32, OwnedHandle)> {
+    let args: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    let has_nul = |value: &OsStr| value.encode_wide().any(|unit| unit == 0);
+    if args.iter().any(|arg| has_nul(arg))
+        || env.iter().any(|(key, value)| has_nul(key) || has_nul(value))
+        || cwd.is_some_and(|dir| has_nul(dir.as_os_str()))
+    {
+        return Err(PalError::plain(PalErrorKind::InvalidInput, "embedded null byte"));
+    }
+    // 名稱以 `=` 開頭的是 Windows 記錄各磁碟目前目錄的隱藏變數，照原樣傳遞。
+    let bad_name = |key: &OsStr| key.is_empty() || key.encode_wide().skip(1).any(|unit| unit == u16::from(b'='));
+    if env.iter().any(|(key, _)| bad_name(key)) {
+        return Err(PalError::plain(PalErrorKind::InvalidInput, "illegal environment variable name"));
+    }
+    let wide = |value: &OsStr| -> Vec<u16> { value.encode_wide().chain([0]).collect() };
+    // 絕對路徑的檔案存在時直接指定執行檔；其餘交給 CreateProcessW 依命令列搜尋並補上 .exe。
+    let program = Path::new(&argv[0]);
+    let application = (program.is_absolute() && program.is_file()).then(|| wide(&args[0]));
+    let mut command_line = quote_command_line(&args);
+    command_line.push(0);
+    let mut environment = encode_environment(env.iter().cloned());
+    let directory = cwd.map(|dir| wide(dir.as_os_str()));
+
+    let input = File::open(r"\\.\NUL").map_err(process_io_error)?;
+    let output = OpenOptions::new()
+        .write(true)
+        .open(r"\\.\NUL")
+        .map_err(process_io_error)?;
+    let mut handles = [
+        input.as_raw_handle() as HANDLE,
+        output.as_raw_handle() as HANDLE,
+    ];
+    for handle in handles {
+        // SAFETY: handle 由上方的 File 持有；只設定繼承旗標，File 於本函式結束時關閉。
+        unsafe { set_inheritable(handle, true)? };
+    }
+    let attributes = AttributeList::new(1)?;
+    // SAFETY: attributes 已初始化；handles 在 CreateProcessW 返回前都有效。
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attributes.as_ptr(),
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_mut_ptr().cast(),
+            std::mem::size_of_val(&handles),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    let mut startup = STARTUPINFOEXW {
+        lpAttributeList: attributes.as_ptr(),
+        ..Default::default()
+    };
+    startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[1];
+    let mut info = PROCESS_INFORMATION::default();
+    let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    // SAFETY: 所有 UTF-16 緩衝區皆以 NUL 結尾；startup、attributes 與 handles 於呼叫期間有效。
+    let created = unsafe {
+        CreateProcessW(
+            application.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
+            command_line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            detached | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            environment.as_mut_ptr().cast(),
+            directory.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
+            (&startup.StartupInfo) as *const _,
+            &mut info,
+        )
+    };
+    if created == 0 {
+        return Err(last_error());
+    }
+    // SAFETY: 兩個 handle 由成功的 CreateProcessW 建立，這裡是唯一擁有者；執行緒 handle 用不到，立即關閉。
+    unsafe {
+        CloseHandle(info.hThread);
+        Ok((info.dwProcessId, OwnedHandle::from_raw_handle(info.hProcess as _)))
+    }
 }
 
 #[cfg(test)]
