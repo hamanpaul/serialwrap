@@ -8713,10 +8713,6 @@ impl SessionCore {
                         .unwrap_or(Mono::MAX)
                 };
                 at = at.max(rx_idle.min(busy));
-                if self.reboot_abortable.is_some() {
-                    // issue 468：中止命令不看有沒有人在用 console，期限也不因此延後。
-                    deadlines.push(at);
-                }
                 if let Some(last) = self.human.ownership.last_human_activity() {
                     if self.generations.conn_epoch.is_some() && self.lease.as_ref().is_some_and(|lease| {
                         lease.is_human() && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
@@ -8762,17 +8758,17 @@ impl SessionCore {
             || self.first_reprobe_at.is_some_and(|at| now < at)
             || self.foreground_reboot_aborted()
         { return false; }
-        self.reprobe_ready(now, self.reprobe_human_active(now))
+        self.reprobe_ready(now)
     }
 
     /// 以複本執行重探決策：現在是否會送出探測（不看前景命令與登入流程是否佔用，由呼叫端判斷）。
-    fn reprobe_ready(&self, now: Mono, human_active: bool) -> bool {
+    fn reprobe_ready(&self, now: Mono) -> bool {
         let input = crate::reprobe::ReprobeInput {
             state: self.state.as_str(), by_id: &self.profile.device_by_id,
             released: self.state == SessionState::Released, device_present: self.device_present,
             last_error: self.last_error.as_deref(),
             last_rx_mono: (self.last_rx_mono != 0).then_some(self.last_rx_mono),
-            human_active,
+            human_active: self.reprobe_human_active(now),
             has_bridge: self.generations.conn_epoch.is_some(), profile: &self.profile,
         };
         crate::reprobe::prepare_with_busy(&mut self.reprobe.clone(), &mut self.quiet.clone(), &input,
@@ -9066,7 +9062,8 @@ impl SessionCore {
     /// issue 468（BC-55）：READY 再確認現在就要送探測，只被一筆前景命令擋住，而板子已證實在它送出之後重開並開完機：
     /// 中止該命令的等待。回 true＝這次剛中止。不送任何位元組，也不動重探排程。
     ///
-    /// 人在用 console 不影響中止（中止是把 console 還給人），探測仍照原本的條件等。逾時救援已開始的命令照原流程結束。
+    /// 命令在途時 console 已暫停，所以人在用 console 不影響中止；探測要等命令結束、console 還給人之後，照原本的條件判斷。
+    /// 逾時救援已開始的命令照原流程結束。
     fn abort_rebooted_command(&mut self, now: Mono) -> bool {
         let Some(op_id) = self.reboot_abortable else {
             return false;
@@ -9075,7 +9072,7 @@ impl SessionCore {
             || self.login_run.is_some()
             || self.foreground.as_ref().map(|grant| grant.op_id) != Some(op_id)
             || self.recovery_ops.contains_key(&op_id)
-            || !self.reprobe_ready(now, false)
+            || !self.reprobe_ready(now)
         {
             return false;
         }
@@ -9089,6 +9086,7 @@ impl SessionCore {
             && crate::quiet_gate::boot_finished(
                 &clean_text(&self.deps.rx.text_from(boundary.rx_offset)),
                 &self.patterns,
+                self.deps.rx.learned_prompt().as_deref(),
             );
         if rebooted {
             self.reboot_abortable = None;

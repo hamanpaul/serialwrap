@@ -418,6 +418,13 @@ fn j25_safety_identifies_overdue_work_and_respects_gates() {
     assert!(h.core.idle_work_overdue(now + 123));
     h.core.reprobe.inflight = true;
     assert!(!h.core.idle_work_overdue(now + 123));
+    // issue 468：已決定中止的前景命令還沒回報結束，再確認仍被它擋住，不是漏掉的工作。
+    h.core.reprobe.inflight = false;
+    let grant = h.core.new_grant(None);
+    h.core.foreground = Some(grant.clone());
+    assert!(h.core.idle_work_overdue(now + 123));
+    h.core.reboot_aborted = Some(grant.op_id);
+    assert!(!h.core.idle_work_overdue(now + 123));
 }
 
 #[test]

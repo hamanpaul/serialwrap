@@ -30,15 +30,16 @@
 //! | K2 只有 banner | 照舊，之後照常完成 |
 //! | K3 banner 之後是含 `login:` 的一般 log，且剛好切在 `login:` 之後 | 照舊 |
 //! | K4 `login_regex: '$^'`（永不命中的寫法） | 照舊 |
-//! | K5 整份開機紀錄印完，提示符已回來（後面可能黏著 log） | 照舊 |
+//! | K5 整份開機紀錄印完，提示符已回來（前後可能黏著別的輸出） | 照舊 |
 //! | K6 第二次 banner 之後還沒看到 boot_done | 照舊，看到之後才中止 |
 //! | K7 指定 `completion_regex` | 照舊，之後照常完成 |
 //! | K8 banner 與 boot_done 在命令送出前就收到，只是晚處理 | 照舊 |
 //! | K9 印出開機紀錄後 3 s 內回到 prompt | 照常完成 |
-//! | O1 已中止，命令端才發現期限也到了 | 結果是中止，不送救援鍵 |
+//! | K10 可信 human 的命令 | 照舊 |
+//! | O1 已中止，命令端才發現期限也到了（不論原本會走哪個逾時出口） | 結果是中止，不送救援鍵，capture 已結束 |
 //! | O2 救援先開始，之後才滿足中止條件 | 照原本的救援流程，只結算一次 |
 //! | O3 先 cancel，之後板子重開 | 維持 `canceled`，不寫 META，照常確認 READY |
-//! | O4 已中止但命令端遲遲沒有回報 | 不重複喚醒、不觸發 J25 保底 |
+//! | O4 已中止但命令端遲遲沒有回報 | 回報之前不送探測（J25 保底見 `deadlines/core.rs`） |
 //! | H1 重開前打的字 | 丟棄；同 A1 |
 //! | H2 boot_done 之後打了半行 | 命令照常中止、按鍵送出；60 s 內不送探測（否則會執行那半行） |
 //! | H3 命令送出前 1 s 才打過字 | 命令照常中止；滿 60 s 才送探測 |
@@ -54,29 +55,33 @@ use std::time::Duration;
 
 use crossbeam_channel::bounded;
 use support::*;
+use sw_core::quiet_gate::boot_finished;
 use sw_core::session_core::SessionRequest;
+use sw_core::template_patterns::TemplatePatterns;
 use sw_proto::pyjson::{PyDict, PyValue};
 use sw_proto::pyre::SharedRegex;
 
 const PROMPT: &[u8] = b"root@prplOS:~# ";
+const PRPL_PROMPT: &str = "(?m)^root@prplOS:.*# ";
 const BANNER: &[u8] = b"\r\nU-Boot 2024.04 (Oct 01 2024)\r\n";
 const BOOT_DONE: &[u8] = b"\r\nPlease press Enter to activate this console\r\n";
 /// 命令自己的期限；比 RX 靜默 3 s 長得多，才分得出是中止還是逾時。
 const COMMAND_TIMEOUT_S: u64 = 120;
 
-fn profile(login_regex: &str) -> String {
-    format!("profiles:\n  r:\n    platform: prpl\n    prompt_regex: '(?m)^root@prplOS:.*# '\n    login_regex: '{login_regex}'\n    boot_done_regex: 'Please press Enter to activate this console'\n    timeout_s: 2.0\n    timeout_recovery_keys: [CTRL_C, CTRL_D]\ntargets:\n  - {{com: COM0, profile: r, act_no: 1, alias: r+1, device_by_id: /s/by-id/usb-A}}\n")
+fn profile(prompt_regex: &str, login_regex: &str) -> String {
+    format!("profiles:\n  r:\n    platform: prpl\n    prompt_regex: '{prompt_regex}'\n    login_regex: '{login_regex}'\n    boot_done_regex: 'Please press Enter to activate this console'\n    timeout_s: 2.0\n    timeout_recovery_keys: [CTRL_C, CTRL_D]\ntargets:\n  - {{com: COM0, profile: r, act_no: 1, alias: r+1, device_by_id: /s/by-id/usb-A}}\n")
 }
 
-fn rig_with(login_regex: &str) -> ActorRig {
-    let h = ActorRig::new_with_hub_controlled_clock(&profile(login_regex)).ready_with_prompt(PROMPT);
+fn rig_with(prompt_regex: &str, login_regex: &str) -> ActorRig {
+    let h = ActorRig::new_with_hub_controlled_clock(&profile(prompt_regex, login_regex))
+        .ready_with_prompt(PROMPT);
     // FakeClock 從 0 起算，而時刻 0 的 RX 視為「沒收過」；先離開 0，RX 靜默才從注入的時刻起算。
     h.advance(Duration::from_secs(1));
     h
 }
 
 fn rig() -> ActorRig {
-    rig_with(r"(?mi)^\S* login:\s*$")
+    rig_with(PRPL_PROMPT, r"(?mi)^\S* login:\s*$")
 }
 
 /// 送出命令並等到它已寫到 UART、正在等結果；之後 `\n` 由重開後的 shell 應答。
@@ -344,7 +349,7 @@ fn k3_log_line_cut_after_login_is_not_a_login_prompt() {
         (r"(?mi)login:\s*$", b"Last login: ", b"Fri Jan  1 10:00:00 2027\r\n"),
         (r"(?mi)^login:\s*$", b"login: ", b"root on ttyS0 authenticated\r\n"),
     ] {
-        let h = rig_with(login_regex);
+        let h = rig_with(PRPL_PROMPT, login_regex);
         let id = start(&h, "dmesg; sleep 90", |_| {});
         let tx_before = tx_count(&h);
         h.inject_rx(b"dmesg; sleep 90\r\n[    0.000000] U-Boot 2024.04\r\n");
@@ -354,7 +359,7 @@ fn k3_log_line_cut_after_login_is_not_a_login_prompt() {
         assert_left_alone(&h, &id, tx_before, login_regex);
     }
     // 視窗尾段剛好從行中的 `login:` 開始，也不得被當成行首。
-    let h = rig_with(r"(?mi)^login:\s*$");
+    let h = rig_with(PRPL_PROMPT, r"(?mi)^login:\s*$");
     let id = start(&h, "dmesg; sleep 90", |_| {});
     let tx_before = tx_count(&h);
     h.inject_rx(b"dmesg; sleep 90\r\n[    0.000000] U-Boot 2024.04\r\n");
@@ -366,7 +371,7 @@ fn k3_log_line_cut_after_login_is_not_a_login_prompt() {
 
 #[test]
 fn k4_never_matching_login_regex_stays_never_matching() {
-    let h = rig_with("$^");
+    let h = rig_with(PRPL_PROMPT, "$^");
     let id = start(&h, "strings /dev/mtd0; sleep 90", |_| {});
     let tx_before = tx_count(&h);
     h.inject_rx(b"strings /dev/mtd0; sleep 90\r\nU-Boot 2024.04");
@@ -377,19 +382,28 @@ fn k4_never_matching_login_regex_stays_never_matching() {
 
 #[test]
 fn k5_a_prompt_after_the_boot_log_means_the_shell_is_alive() {
-    let h = rig();
-    let id = start(&h, "cat boot.log", |req| req.mode = "background".into());
-    let tx_before = tx_count(&h);
-    h.inject_rx(b"cat boot.log\r\nU-Boot 2024.04\r\nPlease press Enter to activate this console\r\n");
-    h.inject_rx(&[PROMPT, b"[   31.0] br-lan: port 1 entered forwarding state\r\n"].concat());
-    h.advance(Duration::from_secs(20));
-    assert!(abort_metas(&h).is_empty(), "提示符已回來，不得當成重開");
-    let sent = tx_since(&h, tx_before);
-    let record = h.command_get(&id);
-    assert!(
-        record["status"].as_str() != Some("running") || sent.is_empty(),
-        "命令執行中不得送任何位元組：{record:?} {sent:?}"
-    );
+    // `op3-template` 的 prompt_regex 有行尾錨點，提示符後面黏著 log 時不命中。
+    for (prompt_regex, last_line) in [
+        (PRPL_PROMPT, "root@prplOS:~# [   31.0] br-lan: up"),
+        (PRPL_PROMPT, "doneroot@prplOS:~# [   31.0] br-lan: up"),
+        (r".*[$#] $", "root@prplOS:~# [   31.0] br-lan: up"),
+        (PRPL_PROMPT, "Please press Enter to activate this console. root@prplOS:~# [   31.0] br-lan: up"),
+    ] {
+        let h = rig_with(prompt_regex, r"(?mi)^\S* login:\s*$");
+        let id = start(&h, "cat boot.log", |req| req.mode = "background".into());
+        let tx_before = tx_count(&h);
+        h.inject_rx(b"cat boot.log\r\nU-Boot 2024.04\r\n");
+        h.inject_rx(b"Please press Enter to activate this console\r\n");
+        h.inject_rx(format!("{last_line}\r\n").as_bytes());
+        h.advance(Duration::from_secs(20));
+        assert!(abort_metas(&h).is_empty(), "提示符已回來，不得當成重開：{last_line}");
+        let sent = tx_since(&h, tx_before);
+        let record = h.command_get(&id);
+        assert!(
+            record["status"].as_str() != Some("running") || sent.is_empty(),
+            "命令執行中不得送任何位元組：{record:?} {sent:?}"
+        );
+    }
 }
 
 #[test]
@@ -458,6 +472,9 @@ fn k8_rx_received_before_the_command_is_not_its_evidence() {
     let tx_before = tx_count(&h);
     h.advance(Duration::from_secs(20));
     assert_left_alone(&h, &id, tx_before, "命令送出前就收到的開機輸出");
+    h.inject_rx(BOOT_DONE);
+    h.advance(Duration::from_secs(20));
+    assert_left_alone(&h, &id, tx_before, "banner 是命令送出前的");
 }
 
 #[test]
@@ -480,21 +497,51 @@ fn k9_printing_a_boot_log_still_completes() {
 }
 
 #[test]
-fn o1_abort_wins_over_a_deadline_noticed_later() {
+fn k10_trusted_human_command_is_left_to_the_human() {
     let h = rig();
-    let id = start(&h, "tail -f /tmp/x", |req| req.timeout_s = 10.0);
+    let id = start(&h, "tail -f /tmp/x", |req| {
+        req.trusted_human = true;
+        req.source = "human:i468".into();
+    });
     let tx_before = tx_count(&h);
     h.inject_rx(BANNER);
-    // 命令端停在看到 boot_done 的那次評估；這段期間 actor 先中止，期限也過了。
-    let (evaluated, resume) = pause_on_snapshot_evaluated(&h.rx, |s| s.text.contains("Please press Enter"));
-    h.dev.push_rx(BOOT_DONE);
-    evaluated.recv_timeout(Duration::from_secs(5)).expect("命令端已停住");
-    h.wait_for("actor 已處理 boot_done", |h| h.data_backlog() == 0);
-    h.clock.advance(Duration::from_secs(11));
-    let _ = h.get_state();
-    resume.send(()).unwrap();
-    assert_aborted(&h, &id);
-    assert_probed_without_rescue(&h, tx_before);
+    h.inject_rx(BOOT_DONE);
+    h.advance(Duration::from_secs(20));
+    assert_left_alone(&h, &id, tx_before, "可信 human 的命令");
+}
+
+#[test]
+fn o1_abort_wins_over_a_deadline_noticed_later() {
+    for human_typed_before in [false, true] {
+        let h = rig();
+        if human_typed_before {
+            // 打了又清掉的半行：期限到時原本不救援，以「無法確定是否完成」結束。
+            let console = h.attach_pty_console("i468");
+            console.push_input(b"abc\x15");
+            h.settle("按鍵已送出");
+            h.advance(Duration::from_secs(65));
+        }
+        let id = start(&h, "tail -f /tmp/x", |req| {
+            req.timeout_s = 10.0;
+            req.mode = "background".into();
+        });
+        let tx_before = tx_count(&h);
+        h.inject_rx(BANNER);
+        // 命令端停在看到 boot_done 的那次評估；這段期間 actor 先中止，期限也過了。
+        let (evaluated, resume) =
+            pause_on_snapshot_evaluated(&h.rx, |s| s.text.contains("Please press Enter"));
+        h.dev.push_rx(BOOT_DONE);
+        evaluated.recv_timeout(Duration::from_secs(5)).expect("命令端已停住");
+        h.wait_for("actor 已處理 boot_done", |h| h.data_backlog() == 0);
+        h.clock.advance(Duration::from_secs(11));
+        let _ = h.get_state();
+        resume.send(()).unwrap();
+        assert_aborted(&h, &id);
+        assert_eq!(abort_metas(&h).len(), 1);
+        assert_probed_without_rescue(&h, tx_before);
+        let tail = format!("{:?}", result_tail(&h, &id));
+        assert!(!tail.contains("__READY__"), "不得混進之後探測的輸出：{tail}");
+    }
 }
 
 #[test]
@@ -607,11 +654,43 @@ fn h3_typing_just_before_the_command_delays_only_the_probe() {
     let tx_before = tx_count(&h);
     h.inject_rx(BANNER);
     h.inject_rx(BOOT_DONE);
-    h.advance(Duration::from_secs(4));
+    // 只推時鐘、不送 Tick：中止由 actor 自己的期限喚醒。
+    h.clock.advance(Duration::from_millis(3001));
+    h.settle("中止期限");
     assert_aborted(&h, &id);
     h.advance(Duration::from_secs(50));
     let sent = tx_since(&h, tx_before);
     assert!(sent.is_empty(), "60 s 內不得送 Enter：{sent:?}");
     h.advance(Duration::from_secs(10));
     assert_ready_confirmed(&h);
+}
+
+/// R2 的判斷本身：逐行、由後往前。
+#[test]
+fn r2_evidence_is_read_line_by_line_from_the_end() {
+    let patterns = TemplatePatterns {
+        prompt: SharedRegex::from(PRPL_PROMPT),
+        login: SharedRegex::from(r"(?mi)login:\s*$"),
+        password: SharedRegex::from("$^"),
+        boot_done: SharedRegex::from("Please press Enter"),
+        bootloader: Vec::new(),
+    };
+    let learned = Some("root@prplOS:~# ");
+    for (expected, text) in [
+        (true, "x\nPlease press Enter\n"),
+        (true, "x\nPlease press Enter\n[   30.1] log\n\n"),
+        (false, "x\nPlease press En"),
+        (true, "x\nprplOS login: "),
+        (false, "x\nprplOS login: \n"),
+        (false, "x\nprplOS login: \n[   30.1] log\n"),
+        (false, "Please press Enter\n"),
+        (false, "x\nPlease press Enter\nU-Boot 2024.04\n[    0.1] log\n"),
+        (false, "x\nPlease press Enter\nroot@prplOS:/tmp# \n"),
+        (false, "x\nPlease press Enter\nlog root@prplOS:~# log\n"),
+        (false, "x\nroot@prplOS:~# echo login: "),
+        (false, "x\n\n"),
+        (false, ""),
+    ] {
+        assert_eq!(boot_finished(text, &patterns, learned), expected, "{text:?}");
+    }
 }

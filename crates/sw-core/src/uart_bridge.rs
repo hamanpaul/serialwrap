@@ -4847,6 +4847,12 @@ impl RxShared {
             .saturating_add(window.text_chars as u64)
     }
 
+    /// 這條連線目前已學到的完整提示符。
+    pub(crate) fn learned_prompt(&self) -> Option<String> {
+        let window = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        window.prompt_evidence.as_ref().map(|evidence| evidence.literal.clone())
+    }
+
     pub fn text_from(&self, from: u64) -> String {
         self.inner
             .lock()
@@ -6239,6 +6245,10 @@ impl RxShared {
             .clone()
         {
             hook();
+        }
+        // issue 468：期限到的同時已決定中止，以中止為準；之後不論命令端會走哪個逾時出口都一樣。
+        if aborted() {
+            return SnapshotWaitResult::Aborted;
         }
         SnapshotWaitResult::TimedOut {
             last_snapshot: Some(deadline_snapshot),

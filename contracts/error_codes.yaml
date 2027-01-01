@@ -169,10 +169,10 @@ codes:
     unreachable_reason: null
     scope: {interfaces: [rpc, rec], methods: ["command.get", "file.pull", "file.push"], platforms: [posix, windows]}
     meaning: "已確認至少寫出 1 byte 後，因 release 或 recovery 而中止，或命令執行中板子已重開（Rust，BC-55）；file.push／file.pull 為傳輸已寫出至少 1 byte 後，因 drain、世代過期或取消而中止（OD-62）"
-    side_effect: "命令紀錄 status 為 error；已送出部分位元組，不得自動重送；file.* 直接回應，目標端可能留有部分寫入的暫存檔"
+    side_effect: "命令紀錄 status 為 error；已送出部分或全部位元組，不得自動重送；file.* 直接回應，目標端可能留有部分寫入的暫存檔"
     retryable: "no"
     uart_tx: possible
-    agent_action: "命令已部分送出：勿重送；先以 session self-test 確認目標狀態；file.push 另需確認 remote_path 與 /tmp/.sw_upload_* 後再決定是否重新傳輸"
+    agent_action: "命令已送出部分或全部：勿重送；先以 session self-test 確認目標狀態；file.push 另需確認 remote_path 與 /tmp/.sw_upload_* 後再決定是否重新傳輸"
     extra_fields: ["chunks_sent", "chunks_total"]
     contract_tests: ["tests/test_stage0_session_drain.py::test_bc03_abort_mapping", "tests/test_stage0_session_drain.py::test_running_command_aborted_by_release_records_code", "tests/test_s1x_od62_file_tx_abort.py::test_push_cancelled_mid_transfer_returns_aborted", "tests/test_s1x_a4_transfer_tx_reject.py::test_pull_drain_before_read_returns_aborted_in_flight"]
     behavior_change: ["BC-03", "BC-55"]

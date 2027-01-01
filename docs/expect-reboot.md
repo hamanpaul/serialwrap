@@ -55,7 +55,7 @@ reboot 路徑在送出命令**當下**就 arm 開機靜默窗，然後等 shell 
 READY 再確認 pending，回 `ok`／`partial: false`，agent 後續命令由 `AUTOBOOT_QUIET` 擋到
 nonce 確認 probe 成功。沒等到 prompt（同步重開、`sysupgrade` 自行重開、前段太久）則走既有
 recovery：`partial: true`、`status: recovering`、`recovery_action: EXPECT_REBOOT`。Rust 1.0.0
-之後的版本看到板子已重開並開機完成（命令送出後收到 banner，最後停在登入提示或 `boot_done_regex`）
+之後的版本看到板子已重開並開機完成（命令送出後收到 banner，停在登入提示，或最後出現的是 `boot_done_regex` 而不是提示符）
 時，不等滿期限就走 recovery（BC-55，規則見 [`command-completion.md`](./command-completion.md)）。
 
 呼叫端須知：

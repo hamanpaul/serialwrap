@@ -448,20 +448,24 @@ fn tail_matches(pattern: &SharedRegex, line: &str) -> bool {
 ///
 /// 停在還沒換行的登入提示，或由後往前先遇到 `boot_done` 那一行，而不是提示符或開機 banner。逐行比對、略過空白行：不看
 /// RX 怎麼切塊，`$^` 這種永不命中的寫法也不會命中空白行。第一行可能只有後半（視窗已裁切），不採用。
-pub fn boot_finished(cleaned: &str, patterns: &TemplatePatterns) -> bool {
+///
+/// `learned_prompt` 為這條連線已學到的完整提示符：前後黏著別的輸出時 `prompt_regex` 可能不命中，一行裡出現它就算。
+pub fn boot_finished(cleaned: &str, patterns: &TemplatePatterns, learned_prompt: Option<&str>) -> bool {
     let mut at_end = !cleaned.ends_with('\n');
     for line in splitlines(cleaned).into_iter().skip(1).rev() {
         if py_strip(line).is_empty() {
             at_end = false;
             continue;
         }
-        if std::mem::take(&mut at_end) && tail_matches(&patterns.login, line) {
-            return true;
-        }
-        if tail_matches(&patterns.prompt, line) || detect_boot_banner(line) {
+        if tail_matches(&patterns.prompt, line)
+            || learned_prompt.is_some_and(|prompt| line.contains(prompt))
+            || detect_boot_banner(line)
+        {
             return false;
         }
-        if tail_matches(&patterns.boot_done, line) {
+        if tail_matches(&patterns.boot_done, line)
+            || (std::mem::take(&mut at_end) && tail_matches(&patterns.login, line))
+        {
             return true;
         }
     }
