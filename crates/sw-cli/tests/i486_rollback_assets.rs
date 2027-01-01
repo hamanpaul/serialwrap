@@ -319,7 +319,7 @@ fn i486_backup_without_assets_record() {
 
 /// 改寫目前備份的 assets.json，並更新 manifest 內的雜湊。
 fn edit_record(t: &TestEnv, edit: impl FnOnce(&str) -> String) {
-    let backup = t.backup_dir_of(&json(&String::from_utf8(read(&t.root().current_file)).unwrap()));
+    let backup = backup_dir(t);
     let (record_path, manifest_path) = (backup.join("assets.json"), backup.join("manifest.json"));
     let record = String::from_utf8(read(&record_path)).unwrap();
     let edited = edit(&record);
@@ -584,7 +584,8 @@ fn i486_late_failure_puts_the_users_skill_back() {
         let (rc, out, err) = t.run_from_bundle(&["setup"]);
         assert_eq!(rc, 2, "{own:?}：{out}\n{err}");
         assert_eq!(json(&out)["update"]["reverted"], true, "{own:?}：{out}\n{err}");
-        assert!(t.fs_mutations().iter().any(|item| *item == format!("write_file:{}", skill_dir(&t).join(SKILLS[0]).display())), "前提：寫過 skill");
+        let wrote = |item: &String| item.split_once(':').is_some_and(|(what, path)| what == "write_file" && Path::new(path) == skill_dir(&t).join(SKILLS[0]));
+        assert!(t.fs_mutations().iter().any(wrote), "前提：寫過 skill");
         same("agent 位置", &snapshot(&skill_link(&t)), &before.0)?;
         same("data 目錄", &snapshot(&skill_dir(&t)), &before.1)
     });
@@ -734,4 +735,165 @@ fn i486_backup_without_the_skill_location_leaves_it_alone() {
     assert_eq!(rc, 0, "{out}\n{err}");
     same("agent 位置", &snapshot(&skill_link(&t)), &before).unwrap();
     assert_eq!(read(&skill_dir(&t).join(SKILLS[0])), old_skill(SKILLS[0]));
+}
+
+/// 檔名含反斜線（例如來自 Windows 壓縮檔）或不是 UTF-8：不論在使用者的 skill 目錄或 profile 目錄，都不能讓退回或當機後的復原失敗。
+#[cfg(unix)]
+#[test]
+fn i486_odd_file_names_do_not_block_recovery() {
+    use std::os::unix::ffi::OsStrExt;
+    let names: [&[u8]; 2] = [b"scripts\\run.py", b"caf\xe9.md"];
+    let actions = ["退回", "升級途中當機", "退回途中當機"];
+    let rows = names.into_iter().flat_map(|name| ["skill", "profiles"].into_iter().flat_map(move |place| actions.map(move |action| (String::from_utf8_lossy(name).into_owned(), name, place, action))));
+    all_rows(rows, |(_, name, place, action)| {
+        let crash = "entries_switching:after_effect";
+        let upgrading = *action == "升級途中當機";
+        let t = upgrade_env(false, if upgrading { OLD_VERSION } else { CURRENT_VERSION }).with_restart_on_failure();
+        write_old_assets(&t, true);
+        put_own(&t, Own::Directory);
+        let directory = if *place == "skill" { skill_link(&t) } else { t.config_dir().join("profiles") };
+        t.write_file(&directory.join(std::ffi::OsStr::from_bytes(name)), b"mine\n");
+        let look = |t: &TestEnv| (snapshot(&skill_link(t)), snapshot(&skill_dir(t)));
+        let original = look(&t);
+        if !upgrading {
+            upgrade(&t);
+        }
+        if *action == "退回" {
+            let (rc, out, err) = rollback(&t, false);
+            if rc != 0 {
+                return Err(format!("退回失敗：{out}\n{err}"));
+            }
+            let now = look(&t);
+            same("agent 位置", &now.0, &original.0)?;
+            return same("data 目錄", &now.1, &original.1);
+        }
+        let before = look(&t);
+        let mut t = t.with_crash_at(crash);
+        let (rc, out, err) = if upgrading { t.run_from_bundle(&["setup"]) } else { rollback(&t, false) };
+        if rc != 137 {
+            return Err(format!("沒有做到當機點：{out}\n{err}"));
+        }
+        t.clear_crash();
+        assert_ne!(look(&t), before, "前提：當機時已換過檔案");
+        t.rpc().respond_after_relaunch(&endpoint(&t, false), "health.status", &health_status(5353, if upgrading { OLD_VERSION } else { CURRENT_VERSION }));
+        let (report, _, err) = t.with_cli_ctx_io(|ctx| {
+            let root = sw_cli::install_layout::resolve_install_root(ctx);
+            sw_cli::rollback::recover_journal(ctx, &root)
+        });
+        let report = report.expect("前提：有未完成的記錄");
+        if !report.ok || t.journal_json().is_some() || !t.service().query_now().running {
+            return Err(format!("沒有復原或 daemon 沒有啟動：{:?}\n{err}", report.message));
+        }
+        let now = look(&t);
+        same("agent 位置", &now.0, &before.0)?;
+        same("data 目錄", &now.1, &before.1)
+    });
+}
+
+/// 使用者要求退回，skill 位置卻放不回原樣：版本照常退回並說明，而且不能把目前可用的 skill 弄丟。
+#[test]
+fn i486_skill_that_cannot_be_put_back_does_not_block_the_rollback() {
+    all_rows(["連結目標已刪除", "備份的副本少了檔案", "備份的副本被改過"], |case| {
+        let linked = *case == "連結目標已刪除";
+        let t = upgrade_env(true, CURRENT_VERSION).with_dir_links_copied();
+        write_old_assets(&t, false);
+        put_own(&t, Own::Directory);
+        if linked {
+            // 建立連結需要權限，但既有的連結可能是另外建立的。
+            t.platform().fs.remove_tree(&skill_link(&t)).unwrap();
+            t.write_file(&t.home().join("my-skill/SKILL.md"), b"my own skill\n");
+            make_dir_link(&skill_link(&t), &t.home().join("my-skill"));
+        }
+        upgrade(&t);
+        let installed = snapshot(&skill_link(&t));
+        let copy = backup_dir(&t).join("assets/skill_link");
+        match *case {
+            "連結目標已刪除" => std::fs::remove_dir_all(t.home().join("my-skill")).unwrap(),
+            "備份的副本少了檔案" => std::fs::remove_file(copy.join("notes.md")).unwrap(),
+            _ => std::fs::write(copy.join("notes.md"), b"damaged\n").unwrap(),
+        }
+        let (rc, out, err) = rollback(&t, true);
+        if rc != 0 {
+            return Err(format!("退回失敗：{out}\n{err}"));
+        }
+        if !err.replace('\\', "/").contains(".agents/skills/serialwrap") {
+            return Err(format!("沒有說明：{err}"));
+        }
+        assert_eq!(read(&skill_dir(&t).join(SKILLS[0])), old_skill(SKILLS[0]), "data 目錄照樣退回");
+        same("agent 位置", &snapshot(&skill_link(&t)), &installed)?;
+        let left: Vec<_> = std::fs::read_dir(skill_link(&t).parent().unwrap()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        if left.len() == 1 { Ok(()) } else { Err(format!("留下暫存：{left:?}")) }
+    });
+}
+
+/// 原本的連結是相對路徑、還原時只能用複製的：相對的是連結所在的目錄，不是目前的工作目錄。
+#[test]
+fn i486_relative_link_is_copied_from_beside_the_link() {
+    let t = upgrade_env(true, CURRENT_VERSION).with_dir_links_copied();
+    write_old_assets(&t, false);
+    t.platform().fs.remove_tree(&skill_link(&t)).unwrap();
+    t.write_file(&t.home().join(".agents/mine/SKILL.md"), b"my own skill\n");
+    make_dir_link(&skill_link(&t), Path::new("../mine"));
+    upgrade(&t);
+    let (rc, out, err) = rollback(&t, true);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(snapshot(&skill_link(&t)), [("SKILL.md".to_string(), b"my own skill\n".to_vec())]);
+}
+
+/// 升級前後都是目錄。使用者已整個換成自己的（升級裝上去的檔案一個都不剩）：整個不動，不把舊檔混進去。
+/// 還留著升級裝上去的檔案時逐檔決定；其中放不回去的保留並列出，其餘照常換回。
+#[test]
+fn i486_directory_changed_after_the_upgrade() {
+    let file = |name: &str, bytes: &[u8]| (name.to_string(), bytes.to_vec());
+    let (mine, notes, blocker) = (file(SKILLS[0], b"my own skill\n"), file("notes.md", b"my notes\n"), file("scripts", b"a file, not a directory\n"));
+    let rows = [
+        ("加了同名的檔案擋住舊目錄", vec![mine.clone(), notes.clone(), blocker.clone()], Some("/scripts")),
+        ("備份的副本被改過", vec![mine.clone(), blocker.clone()], Some("/notes.md")),
+        ("整個換成自己的", vec![blocker.clone()], Some("")),
+        ("清空", vec![mine, notes], None),
+    ];
+    all_rows(rows, |(case, expected, named)| {
+        let t = upgrade_env(false, CURRENT_VERSION).with_dir_links_copied();
+        write_old_assets(&t, true);
+        put_own(&t, Own::Directory);
+        if *case != "清空" {
+            t.write_file(&skill_link(&t).join("scripts/run.sh"), b"my script\n");
+        }
+        upgrade(&t);
+        if matches!(*case, "整個換成自己的" | "清空") {
+            t.platform().fs.remove_tree(&skill_link(&t)).unwrap();
+            std::fs::create_dir(skill_link(&t)).unwrap();
+        }
+        if *case != "清空" {
+            t.write_file(&skill_link(&t).join("scripts"), b"a file, not a directory\n");
+        }
+        if *case == "備份的副本被改過" {
+            std::fs::write(backup_dir(&t).join("assets/skill_link/notes.md"), b"damaged\n").unwrap();
+        }
+        let (rc, out, err) = rollback(&t, false);
+        if rc != 0 {
+            return Err(format!("退回失敗：{out}\n{err}"));
+        }
+        same("agent 位置", &snapshot(&skill_link(&t)), expected)?;
+        let said = err.replace('\\', "/");
+        match named {
+            Some(name) if !said.contains(&format!(".agents/skills/serialwrap{name}")) => Err(format!("沒有說明保留了什麼：{err}")),
+            None if said.contains(".agents/skills/serialwrap") => Err(format!("全部換回時不該說明：{err}")),
+            _ => Ok(()),
+        }
+    });
+}
+
+fn backup_dir(t: &TestEnv) -> PathBuf {
+    t.backup_dir_of(&json(&String::from_utf8(read(&t.root().current_file)).unwrap()))
+}
+
+#[cfg(unix)]
+fn make_dir_link(link: &Path, target: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn make_dir_link(link: &Path, target: &Path) {
+    std::os::windows::fs::symlink_dir(target, link).unwrap();
 }

@@ -475,7 +475,8 @@ impl crate::fs_ops::FsOps for FaultFs {
             return Err(PalError::plain(PalErrorKind::Io, "fake dir link fault"));
         }
         if self.dir_links_are_copies.load(std::sync::atomic::Ordering::SeqCst) {
-            self.inner.copy_tree(target, link)?;
+            let base = link.parent().unwrap_or(link);
+            self.inner.copy_tree(&base.join(target), link)?;
             return Ok(crate::fs_ops::LinkKind::Copied);
         }
         self.inner.symlink_or_copy_dir(link, target)

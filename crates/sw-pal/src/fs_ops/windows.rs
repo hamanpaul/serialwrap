@@ -58,7 +58,8 @@ fn link_or_copy(
     match create() {
         Ok(()) => Ok(LinkKind::Symlink),
         Err(ERROR_PRIVILEGE_NOT_HELD) => {
-            copy_tree(target, link)?;
+            // 相對的目標是相對於連結所在的目錄，不是目前的工作目錄；絕對路徑 join 後不變。
+            copy_tree(&parent_dir(link).join(target), link)?;
             Ok(LinkKind::Copied)
         }
         Err(code) => Err(windows_win32_error(code)),

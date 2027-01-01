@@ -660,6 +660,8 @@ const SKILL_LOCATION: &str = "skill_link";
 // - 失敗後的自動還原：現況和動手前一樣就不碰，不同就換回動手前的樣子，不猜是誰寫的（可能只寫到一半）。還原不了的只說明，不擋 daemon 重啟。
 // - 使用者要求的退回：內容就是當初換上去的（或已被刪掉）才換回舊版；不同就是使用者改過，原封不動並說明。
 //   判斷用備份的記錄，不用目前這支 CLI 的內嵌內容：退回可能由別的版本執行。
+// - skill 位置可能放著使用者的任何東西，所以它的備份與還原只影響它自己：副本不列入備份 manifest（manifest 有一筆不符，整個
+//   退回與 daemon 的復原都會被拒絕），放不回去也只說明。wrapper 與 data 目錄是 serialwrap 自己的檔案，寫不回去就是退回失敗。
 
 /// 備份內一併保存的 wrapper 與 data 目錄的 skill 檔。
 struct AssetItem {
@@ -678,10 +680,11 @@ struct AssetRecord {
 }
 
 /// agent 讀 skill 的位置的樣子。目錄記每個檔案的相對路徑與雜湊。
+/// 連結目標以路徑比對，不比字串：Windows 讀回的分隔符號和建立時給的不一定相同。
 #[derive(Clone, PartialEq)]
 enum SkillLocation {
     Absent,
-    Link(String),
+    Link(PathBuf),
     Directory(BTreeMap<String, String>),
 }
 
@@ -724,7 +727,7 @@ fn read_asset(ctx: &CliCtx<'_>, path: &Path) -> Result<Option<Vec<u8>>, String> 
 
 fn read_skill_location(ctx: &CliCtx<'_>, path: &Path) -> Result<SkillLocation, String> {
     if let Some(target) = ctx.p.fs.read_link(path).map_err(|error| format!("讀取 {} 失敗：{}", path.display(), error.py_message))? {
-        return Ok(SkillLocation::Link(target.to_string_lossy().into_owned()));
+        return Ok(SkillLocation::Link(target));
     }
     if !ctx.p.fs.exists(path) {
         return Ok(SkillLocation::Absent);
@@ -741,7 +744,7 @@ fn read_skill_location(ctx: &CliCtx<'_>, path: &Path) -> Result<SkillLocation, S
 fn skill_location_value(location: &SkillLocation) -> PyValue {
     match location {
         SkillLocation::Absent => PyValue::Null,
-        SkillLocation::Link(target) => PyValue::Str(target.clone()),
+        SkillLocation::Link(target) => PyValue::Str(target.to_string_lossy().into_owned()),
         SkillLocation::Directory(files) => PyValue::Dict(PyDict::from_pairs(files.iter().map(|(name, hash)| (name.clone(), PyValue::Str(hash.clone()))).collect())),
     }
 }
@@ -749,7 +752,7 @@ fn skill_location_value(location: &SkillLocation) -> PyValue {
 fn parse_skill_location(value: &PyValue) -> Result<SkillLocation, String> {
     match value {
         PyValue::Null => Ok(SkillLocation::Absent),
-        PyValue::Str(target) => Ok(SkillLocation::Link(target.clone())),
+        PyValue::Str(target) => Ok(SkillLocation::Link(PathBuf::from(target))),
         PyValue::Dict(files) => files.0.keys().map(|name| Ok((name.clone(), string_field(files, name)?))).collect::<Result<_, String>>().map(SkillLocation::Directory),
         _ => Err("assets.json 的 skill 位置格式不符".into()),
     }
@@ -798,11 +801,11 @@ fn backup_assets(ctx: &mut CliCtx<'_>, partial: &Path, rolling_back_to: Option<&
         ("items".into(), PyValue::List(records)),
         ("schema_version".into(), PyValue::Int(PyInt::Small(1))),
     ];
-    match back_up_skill_location(ctx, &dirs.agents_skill_link, partial, files) {
+    match back_up_skill_location(ctx, &dirs.agents_skill_link, partial) {
         Ok(before) => {
             let installed = match &restoring {
                 None => vec![
-                    SkillLocation::Link(dirs.data.join("skill").to_string_lossy().into_owned()),
+                    SkillLocation::Link(dirs.data.join("skill")),
                     SkillLocation::Directory(items.iter().filter_map(|item| Some((item.id.strip_prefix("skill/")?.to_owned(), sw_proto::digest::sha256_hex(item.embedded)))).collect()),
                 ],
                 Some((_, records)) => records.skill_location.iter().map(|record| record.before.clone()).collect(),
@@ -821,19 +824,17 @@ fn backup_assets(ctx: &mut CliCtx<'_>, partial: &Path, rolling_back_to: Option<&
 }
 
 /// 記下 skill 位置的樣子；是目錄就整個複製進備份（可能有使用者自己的檔案，升級會把它換掉）。
-fn back_up_skill_location(ctx: &CliCtx<'_>, link: &Path, partial: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<SkillLocation, String> {
+fn back_up_skill_location(ctx: &CliCtx<'_>, link: &Path, partial: &Path) -> Result<SkillLocation, String> {
     let before = read_skill_location(ctx, link)?;
     if matches!(before, SkillLocation::Directory(_)) {
         let target = partial.join("assets").join(SKILL_LOCATION);
-        let mut copied = Vec::new();
         let result = ctx.p.fs.mkdirs(&partial.join("assets")).and_then(|()| ctx.p.fs.copy_tree(link, &target))
             .map_err(|error| format!("複製 {} 失敗：{}", link.display(), error.py_message))
-            .and_then(|()| sync_tree(ctx, &target).and_then(|()| collect_files(ctx, partial, &target, &mut copied)).map_err(|error| error.to_string()));
+            .and_then(|()| sync_tree(ctx, &target).map_err(|error| error.to_string()));
         if let Err(message) = result {
             let _ = ctx.p.fs.remove_tree(&target);
             return Err(message);
         }
-        files.extend(copied);
     }
     Ok(before)
 }
@@ -891,69 +892,95 @@ fn put_asset(ctx: &CliCtx<'_>, item: &AssetItem, previous: Option<&[u8]>) -> Res
     Ok(())
 }
 
-/// 把 skill 位置整個換成動手前的樣子；已經一樣就不碰。
+/// 把 skill 位置整個換成動手前的樣子；已經一樣就不碰。先在旁邊建好、核對過才換，建不成就保留現況。
 fn put_skill_location(ctx: &CliCtx<'_>, link: &Path, backup: &Path, now: &SkillLocation, before: &SkillLocation) -> Result<(), String> {
+    let source = backup.join("assets").join(SKILL_LOCATION);
+    let stage = link.with_file_name(".serialwrap.restore.tmp");
+    let failed = |error: sw_pal::traits::PalError| error.py_message;
+    // 前一次換到一半當機時會留下。
+    ctx.p.fs.remove_tree(&stage).map_err(failed)?;
     if now == before {
         return Ok(());
     }
-    let source = backup.join("assets").join(SKILL_LOCATION);
     let put = || {
-        if *now != SkillLocation::Absent {
-            ctx.p.fs.remove_tree(link)?;
-        }
-        if let Some(parent) = link.parent() {
-            ctx.p.fs.mkdirs(parent)?;
+        if *before != SkillLocation::Absent {
+            ctx.p.fs.mkdirs(link.parent().unwrap_or(link)).map_err(failed)?;
         }
         match before {
-            SkillLocation::Absent => Ok(()),
-            SkillLocation::Link(target) => ctx.p.fs.symlink_or_copy_dir(link, Path::new(target)).map(|_| ()),
-            SkillLocation::Directory(_) => ctx.p.fs.copy_tree(&source, link),
+            SkillLocation::Absent => {}
+            SkillLocation::Link(target) => {
+                ctx.p.fs.symlink_or_copy_dir(&stage, target).map_err(|error| format!("無法連到 {}：{}", target.display(), error.py_message))?;
+            }
+            SkillLocation::Directory(_) => {
+                ctx.p.fs.copy_tree(&source, &stage).map_err(failed)?;
+                if read_skill_location(ctx, &stage)? != *before {
+                    return Err(format!("備份的副本 {} 不完整", source.display()));
+                }
+            }
         }
+        if *now != SkillLocation::Absent {
+            ctx.p.fs.remove_tree(link).map_err(failed)?;
+        }
+        if *before != SkillLocation::Absent {
+            ctx.p.fs.replace(&stage, link).map_err(failed)?;
+        }
+        Ok(())
     };
-    put().map_err(|error: sw_pal::traits::PalError| format!("換回 {} 失敗：{}", link.display(), error.py_message))
+    put().map_err(|message| {
+        let _ = ctx.p.fs.remove_tree(&stage);
+        format!("換回 {} 失敗：{message}", link.display())
+    })
 }
 
-/// 使用者要求退回時的 skill 位置：沒動過就換回，改過的保留。
-fn roll_back_skill_location(ctx: &mut CliCtx<'_>, link: &Path, backup: &Path, record: &SkillLocationRecord) -> Result<(), String> {
+/// 使用者要求退回時的 skill 位置：沒動過就換回，改過的保留。放不回去只說明，不讓整個版本退回失敗。
+fn roll_back_skill_location(ctx: &mut CliCtx<'_>, link: &Path, backup: &Path, record: &SkillLocationRecord) {
     let now = match read_skill_location(ctx, link) {
         Ok(now) => now,
-        Err(message) => {
-            let _ = ctx.io.err_str(&format!("serialwrap setup: 未換回舊版內容：{message}\n"));
-            return Ok(());
-        }
+        Err(message) => return say_not_restored(ctx, &message),
     };
     if now == SkillLocation::Absent || record.installed.contains(&now) {
-        return put_skill_location(ctx, link, backup, &now, &record.before);
+        if let Err(message) = put_skill_location(ctx, link, backup, &now, &record.before) {
+            say_not_restored(ctx, &message);
+        }
+        return;
     }
     if now == record.before {
-        return Ok(());
+        return;
     }
-    let mut kept = Vec::new();
-    if let (SkillLocation::Directory(now), SkillLocation::Directory(before)) = (&now, &record.before) {
-        // 前後都是目錄：逐檔決定，只改一個檔不影響其他檔換回。
-        let names: std::collections::BTreeSet<&String> = now.keys().chain(before.keys()).collect();
-        for name in names {
-            let (path, old) = (link.join(name), before.get(name));
-            let current = now.get(name);
-            let untouched = current.is_none() || record.installed.iter().any(|installed| matches!(installed, SkillLocation::Directory(files) if files.get(name) == current));
-            if current == old {
-                continue;
-            }
-            if !untouched {
-                kept.push(path);
-            } else if old.is_some() {
-                copy_replace(ctx, &backup.join("assets").join(SKILL_LOCATION).join(name), &path).map_err(|error| error.to_string())?;
-            } else {
-                ctx.p.fs.remove_file(&path).map_err(|error| format!("移除 {} 失敗：{}", path.display(), error.py_message))?;
-            }
+    let (SkillLocation::Directory(files), SkillLocation::Directory(before)) = (&now, &record.before) else {
+        return say_kept(ctx, link);
+    };
+    let installed = |name: &String| record.installed.iter().any(|installed| matches!(installed, SkillLocation::Directory(ours) if ours.get(name) == files.get(name)));
+    if !files.is_empty() && !files.keys().any(installed) {
+        // 升級裝上去的檔案一個都不剩：使用者整個換過，不把舊檔混進去。
+        return say_kept(ctx, link);
+    }
+    // 前後都是目錄：逐檔決定，只改一個檔不影響其他檔換回。
+    let names: std::collections::BTreeSet<&String> = files.keys().chain(before.keys()).collect();
+    for name in names {
+        let (path, current, old) = (link.join(name), files.get(name), before.get(name));
+        if current == old {
+            continue;
         }
-    } else {
-        kept.push(link.to_path_buf());
+        if current.is_some() && !installed(name) {
+            say_kept(ctx, &path);
+            continue;
+        }
+        let source = backup.join("assets").join(SKILL_LOCATION).join(name);
+        let result = match old {
+            None => ctx.p.fs.remove_file(&path).map_err(|error| error.py_message),
+            Some(hash) => hash_path(ctx, &source).and_then(|found| {
+                if found == *hash { copy_replace(ctx, &source, &path) } else { Err(layout_io(&source, "備份的副本內容不符")) }
+            }).map_err(|error| error.to_string()),
+        };
+        if let Err(message) = result {
+            say_not_restored(ctx, &format!("{}：{message}", path.display()));
+        }
     }
-    for path in kept {
-        say_kept(ctx, &path);
-    }
-    Ok(())
+}
+
+fn say_not_restored(ctx: &mut CliCtx<'_>, message: &str) {
+    let _ = ctx.io.err_str(&format!("serialwrap setup: 未換回舊版內容：{message}\n"));
 }
 
 fn say_kept(ctx: &mut CliCtx<'_>, path: &Path) {
@@ -985,7 +1012,7 @@ fn roll_back_assets(ctx: &mut CliCtx<'_>, backup: &Path) -> Result<(), String> {
         let current = match read_asset(ctx, &item.path) {
             Ok(current) => current,
             Err(message) => {
-                let _ = ctx.io.err_str(&format!("serialwrap setup: 未換回舊版內容：{message}\n"));
+                say_not_restored(ctx, &message);
                 continue;
             }
         };
@@ -996,10 +1023,10 @@ fn roll_back_assets(ctx: &mut CliCtx<'_>, backup: &Path) -> Result<(), String> {
             put_asset(ctx, item, previous.as_deref())?;
         }
     }
-    match &records.skill_location {
-        Some(record) => roll_back_skill_location(ctx, &dirs.agents_skill_link, backup, record),
-        None => Ok(()),
+    if let Some(record) = &records.skill_location {
+        roll_back_skill_location(ctx, &dirs.agents_skill_link, backup, record);
     }
+    Ok(())
 }
 
 /// 失敗後的自動還原：wrapper 與 skill 回到動手前的樣子。逐項處理，做不到的只說明。
@@ -4960,7 +4987,9 @@ fn collect_files(ctx: &CliCtx<'_>, base: &Path, directory: &Path, files: &mut Ve
         if ctx.p.fs.is_dir(&path) {
             collect_files(ctx, base, &path, files)?;
         } else if ctx.p.fs.is_file(&path) {
-            let relative = path.strip_prefix(base).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+            // 逐段組出路徑：檔名本身可以含反斜線（Linux），不得當成分隔符號。
+            let parts = path.strip_prefix(base).unwrap_or(&path).components();
+            let relative = parts.map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
             files.push((relative, path));
         }
     }
