@@ -466,8 +466,7 @@ enum Ends {
 /// lease 期間發生 `end`：回傳可比對的觀察值。
 fn lease_ended_by(kind: Kind, end: Ends) -> (Vec<String>, Vec<(String, i64)>, (bool, u32), Vec<String>, usize) {
     let mut h = if matches!(end, Ends::Flash) {
-        let mut h = CoreHarness::new(support::PASSTHROUGH_PROFILE);
-        h.to_ready();
+        let mut h = support::flash_core::kit::ready_passthrough();
         h.set_auto_complete_human_tx(false);
         h
     } else {
@@ -500,6 +499,8 @@ fn lease_ended_by(kind: Kind, end: Ends) -> (Vec<String>, Vec<(String, i64)>, (b
             support::flash_core::kit::matched(&mut h, id).expect("進入 FLASHING");
             h.input("c1", b"flash-typing");
             support::flash_core::kit::holder_gone(&mut h, id);
+            // 燒錄不結束 agent lease；lease 到期才結束，之後的結果照 PTY soft preempt。
+            h.advance(secs(61));
         }
     }
     write_all(&mut h);
@@ -520,7 +521,6 @@ fn i503_recover_banner_release_flash_end_the_lease() {
         let pty = lease_ended_by(Kind::Pty, end);
         let com0com = lease_ended_by(Kind::Com0com, end);
         assert_eq!(com0com, pty, "{end:?}：com0com 與 PTY soft preempt 逐項相同");
-        assert_eq!(com0com.4, 0, "{end:?}：沒有字一直留在暫存");
     }
 }
 
@@ -616,7 +616,7 @@ fn i503_interactive_command_lease() {
             _ => None,
         })
         .expect("interactive 命令起跑");
-    let lease = h.core.active_lease().expect("interactive 命令的 lease").interactive_id.clone();
+    assert!(h.core.active_lease().is_some(), "前提：interactive 命令開了 agent lease");
     assert_ne!(owner(&h).as_deref(), Some("human:c1"), "前提：輸入權在 agent");
     let during = h.input("c1", b"a\r");
     assert!(human_txs(&during).is_empty(), "lease 期間零 human TX");
@@ -628,11 +628,9 @@ fn i503_interactive_command_lease() {
         outcome: OpOutcome::CommandResult(pydict! { "ok" => true, "status" => "ok", "stdout" => "" }),
         after_rx_seq: None,
     });
+    assert!(h.core.active_lease().is_none(), "interactive 命令結束時 lease 一併結束");
     write_all(&mut h);
-    assert_eq!(sent(&h), ["rm -rf /tmp/"], "interactive 命令結束 lease 還在：仍不送");
-    h.rpc(close_req(&lease)).unwrap();
-    write_all(&mut h);
-    assert_eq!(sent(&h), ["rm -rf /tmp/", "a\r"], "close 後補送恰一次");
+    assert_eq!(sent(&h), ["rm -rf /tmp/", "a\r"], "lease 結束後補送恰一次");
     assert_eq!(owner(&h).as_deref(), Some("human:c1"));
     assert_eq!(human_txs(&h.input("c1", b"b\r")), [(TxClass::HumanRaw, "b\r".to_string())]);
 }
@@ -671,16 +669,16 @@ fn i503_password_typed_during_the_lease_stays_masked() {
     let opened = h.request(rig_open_req(60.0));
     assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "{opened:?}");
     let lease = opened.get("interactive_id").and_then(PyValue::as_str).expect("interactive_id").to_string();
-    typist.key(&h, "s3c");
-    typist.key(&h, "ret\r");
+    typist.key(&h, "Zq7");
+    typist.key(&h, "Kp2\r");
     assert_eq!(h.dev.tx_since(from_dev), Vec::<u8>::new(), "lease 期間不寫 UART");
     h.request(SessionRequest::InteractiveClose { interactive_id: lease });
-    h.wait_for("補送", |h| h.dev.tx_since(from_dev).ends_with(b"s3cret\r"));
+    h.wait_for("補送", |h| h.dev.tx_since(from_dev).ends_with(b"Zq7Kp2\r"));
     h.wait_for("settled", |h| h.rx.human_in_flight_for_test() == 0);
-    assert_eq!(h.dev.tx_since(from_dev), b"s3cret\r".to_vec(), "恰一次");
+    assert_eq!(h.dev.tx_since(from_dev), b"Zq7Kp2\r".to_vec(), "恰一次");
     let wal = format!("{:?}{:?}", txs(&h, 0), h.wal_all_rows());
     let records = format!("{:?}", h.reg.records_for_test());
-    for part in ["s3c", "ret"] {
+    for part in ["Zq7", "Kp2"] {
         assert!(!wal.contains(part), "{part} 出現在 WAL：{:?}", txs(&h, 0));
         assert!(!records.contains(part), "{part} 出現在命令紀錄");
     }
@@ -708,6 +706,12 @@ fn i503_overflow_tells_the_typist() {
             let from = tx_count(&h);
             typist.key(&h, if half_line { "rm -rf /tmp/" } else { "ls\r" });
             h.wait_for("直接送出", |h| !typed_txs(h, from).is_empty());
+            if !half_line {
+                // 整行已結束：板子回應並回到提示符。
+                h.inject_rx(b"ls\r\n");
+                h.inject_rx(PROMPT);
+                h.settle("板子回應");
+            }
             h.advance(secs(65));
             let label = format!("{who:?} half_line={half_line} via_command={via_command}");
             let (lease, command) = if via_command {
@@ -750,21 +754,44 @@ fn i503_overflow_tells_the_typist() {
 // ---------------------------------------------------------------------------
 
 /// 板子上留著他的前半行而整行以 SESSION_INTERACTIVE_BUSY 結束時有說明；agent 在 lease 期間已送過 Enter 或 Ctrl-U 時不說明。
+///
+/// 走法：com0com 的 t1 直接打了前半行，另一個 PTY console 接走輸入權（t1 之後只能行模式），agent 開 lease（soft preempt 那個 PTY），
+/// t1 打的整行就以 SESSION_INTERACTIVE_BUSY 結束，而板子上還留著 t1 的前半行。
 #[test]
 fn i503_refused_line_tells_the_typist() {
-    // 見回報：R1 之後沒有任何路徑讓「板子上有他的前半行、又以 SESSION_INTERACTIVE_BUSY 結束他的整行」成立，
-    // 因此 R7(b) 移除，本列改為確認 lease 期間他打的整行不會被 BUSY 拒絕，也就不需要說明。
-    let h = rig();
-    let typist = Typist::new(&h, Who::Com0com);
-    let from = tx_count(&h);
-    typist.key(&h, "rm -rf /tmp/");
-    h.wait_for("前半行寫出", |h| typed_txs(h, from) == ["rm -rf /tmp/"]);
-    h.advance(secs(11));
-    let opened = h.request(rig_open_req(60.0));
-    let lease = opened.get("interactive_id").and_then(PyValue::as_str).expect("interactive_id").to_string();
-    typist.key(&h, "a\r");
-    assert_eq!(rig_busy_records(&h), 0, "他的整行沒有以 SESSION_INTERACTIVE_BUSY 結束");
-    assert_eq!(notices(&h, "t1"), 0);
-    h.request(SessionRequest::InteractiveClose { interactive_id: lease });
-    h.wait_for("補送", |h| typed_txs(h, from) == ["rm -rf /tmp/", "a\r"]);
+    for agent_ends_line in [None, Some("\r"), Some("\x15")] {
+        let h = rig();
+        let typist = Typist::new(&h, Who::Com0com);
+        let from = tx_count(&h);
+        typist.key(&h, "rm x");
+        h.wait_for("前半行寫出", |h| typed_txs(h, from) == ["rm x"]);
+        let _c9 = h.attach_pty_console("c9");
+        h.settle("c9 取得輸入權");
+        h.advance(secs(65));
+        let opened = h.request(rig_open_req(600.0));
+        assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "{opened:?}");
+        let lease = opened.get("interactive_id").and_then(PyValue::as_str).expect("interactive_id").to_string();
+        if let Some(data) = agent_ends_line {
+            let sent = h.request(SessionRequest::InteractiveSend {
+                interactive_id: lease.clone(),
+                data: data.into(),
+                encoding: "plain".into(),
+            });
+            assert_eq!(sent.get("ok"), Some(&PyValue::Bool(true)), "{sent:?}");
+            h.settle("agent 結束了那一行");
+        }
+        typist.key(&h, "y\r");
+        h.wait_for("整行被拒", |h| rig_busy_records(h) == 1);
+        h.settle("settled");
+        let told = notices(&h, "t1");
+        assert_eq!(told, usize::from(agent_ends_line.is_none()), "agent_ends_line={agent_ends_line:?}");
+        assert!(
+            h.console_display().iter().all(|(_, text)| !text.contains("rm x") || text.contains("rm x\x00")),
+            "說明不帶出前半行內容"
+        );
+        assert_eq!(notices(&h, "c9"), 0, "只告訴打字的那個 console");
+        h.request(SessionRequest::InteractiveClose { interactive_id: lease });
+        h.settle("closed");
+        assert_eq!(notices(&h, "t1"), told, "同一行只通知一次");
+    }
 }

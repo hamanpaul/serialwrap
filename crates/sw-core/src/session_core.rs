@@ -10427,6 +10427,13 @@ impl SessionCore {
                     "interactive_session_id",
                     PyValue::from(lease.interactive_id.clone()),
                 );
+                // issue 503（R7b）：console 打的整行以 SESSION_INTERACTIVE_BUSY 結束，板子上若還留著他先前直接送出的前半行，提醒他。
+                if let SubmitOrigin::HumanConsole { client_id } = &command.req.origin {
+                    let client_id = client_id.clone();
+                    let mut fx = Vec::new();
+                    self.notify_unsent_input(&client_id, &mut fx);
+                    self.fx_buf.extend(fx);
+                }
                 return Some(out);
             }
         }

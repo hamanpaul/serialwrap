@@ -529,7 +529,9 @@ fn i485_command_end_does_not_write_for_a_replaced_owner() {
 fn i485_password_typed_in_pieces_stays_masked() {
     for way in ["raw", "deferred", "line", "leave"] {
         let h = rig();
-        if way == "line" {
+        // issue 503：沒有 lease 的直接輸入者被 agent lease 暫停後會在結束時還原成直接輸入；要走行編輯器的 "deferred" 也讓另一個
+        // console 先拿輸入權。
+        if way == "line" || way == "deferred" {
             connect(&h, "owner");
         }
         connect(&h, "c1");
