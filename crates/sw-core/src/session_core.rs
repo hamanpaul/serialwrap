@@ -10557,15 +10557,6 @@ impl SessionCore {
             if mode != "interactive" {
                 self.tick_close_interactive.remove(&command.cmd_id);
             }
-            // #45 D-44：同 session 非 background 命令開始前，終結既有 background capture。
-            if mode != "background" {
-                for id in self.background_cmd_ids.clone() {
-                    if let Some(capture) = self.background.get_mut(&id) {
-                        capture.force_finalize();
-                    }
-                    self.sync_bg(&id);
-                }
-            }
             let grant_cmd = Some(command.cmd_id.clone());
             if mode == "interactive" && self.tick_close_interactive.remove(&command.cmd_id) {
                 // Python `_execute_command_inner`：`session_id in _interactive_post_close` → SESSION_INTERACTIVE_BUSY。
@@ -10577,6 +10568,15 @@ impl SessionCore {
                     &self.wall_iso(),
                 );
                 continue;
+            }
+            // #45 D-44／issue 462：同 session 的下一筆命令（不論模式）真正開始前，終結既有擷取。放在所有開始前的
+            // 拒絕之後、`create_background_capture` 與任何 TX 之前：開始前被拒者不動先前的擷取；新命令的回顯與之後
+            // 的輸出不進舊擷取。每個 session 因此同時最多一份 active，全域 64 份上限才能淘汰已結束者。
+            for id in self.background_cmd_ids.clone() {
+                if let Some(capture) = self.background.get_mut(&id) {
+                    capture.force_finalize();
+                }
+                self.sync_bg(&id);
             }
             // issue 355（O10）：從這裡起視為開始執行，之後照一般 human 命令處理，不再有孤兒紀錄。
             self.orphan_line_started(&command.cmd_id);
