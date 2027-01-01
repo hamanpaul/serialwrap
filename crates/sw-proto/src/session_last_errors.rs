@@ -184,7 +184,6 @@ impl SessionLastError {
                 | SessionLastError::PassEnvMissing
                 | SessionLastError::PassEnvRequired
                 | SessionLastError::PostLoginCmdTimeout
-                | SessionLastError::ReadyNonceTimeout
                 | SessionLastError::Rebooting
                 | SessionLastError::RecoveryError
                 | SessionLastError::RecoveryTimeout

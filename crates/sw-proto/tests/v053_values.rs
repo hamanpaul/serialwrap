@@ -232,7 +232,7 @@ fn session_last_errors_preserve_variant_spelling_and_terminal() {
         ("PROMPT_TIMEOUT", E::PromptTimeout, false),
         ("PROMPT_UNAVAILABLE", E::PromptUnavailable, false),
         ("PRPL_PROMPT_TIMEOUT", E::PrplPromptTimeout, false),
-        ("READY_NONCE_TIMEOUT", E::ReadyNonceTimeout, true),
+        ("READY_NONCE_TIMEOUT", E::ReadyNonceTimeout, false),
         ("READY_PROMPT_TIMEOUT", E::ReadyPromptTimeout, false),
         ("REBOOTING", E::Rebooting, true),
         ("REBOUND", E::Rebound, false),
