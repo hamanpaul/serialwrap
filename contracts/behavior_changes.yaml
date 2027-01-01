@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充、issue 493 依 OD-111 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-34 依 OD-111／rulings v053（issue 412、420）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-37 依 OD-111／rulings v053（issue 326）；BC-38 依 OD-111／rulings v053（issue 325）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；BC-43、BC-44 依 OD-111／rulings s3（2026-12-22 擁有者裁決，Stage 3 N-01 差異處置）；BC-45 依 OD-111／rulings v053（收斂規則 Q1～Q7）；BC-46 依 OD-111（issue 441，file pull 閒置時限）；BC-47 依 OD-111／rulings v053（收斂規則 Q2；0.5.3 整包審查 core 份 FR-core-1、FR-core-2 與佇列只在 READY 註冊的通則，編排者配號）；BC-48 依 OD-111／rulings v053（console 持有者掃描 S1～S5）；BC-53 依 OD-111（issue 467，2027-01-01 擁有者指示修正）；BC-54 依 OD-111／OD-119（issue 474，2027-01-01 擁有者指示修正）；BC-55 依 OD-111（issue 468，2027-01-01 擁有者指示修正）；BC-56 依 OD-111（i487）；BC-57 依 OD-111（issue 483）；BC-58 依 OD-111（issue 485）；BC-59 依 OD-111（issue 462）；BC-60 依 OD-111（issue 480）；BC-61 依 OD-111（issue 492）；BC-62 依 OD-111（issue 497）；BC-63 依 OD-111（issue 499）；BC-64 依 OD-111（issue 498）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充、issue 493 依 OD-111 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-34 依 OD-111／rulings v053（issue 412、420）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-37 依 OD-111／rulings v053（issue 326）；BC-38 依 OD-111／rulings v053（issue 325）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；BC-43、BC-44 依 OD-111／rulings s3（2026-12-22 擁有者裁決，Stage 3 N-01 差異處置）；BC-45 依 OD-111／rulings v053（收斂規則 Q1～Q7）；BC-46 依 OD-111（issue 441，file pull 閒置時限）；BC-47 依 OD-111／rulings v053（收斂規則 Q2；0.5.3 整包審查 core 份 FR-core-1、FR-core-2 與佇列只在 READY 註冊的通則，編排者配號）；BC-48 依 OD-111／rulings v053（console 持有者掃描 S1～S5）；BC-53 依 OD-111（issue 467，2027-01-01 擁有者指示修正）；BC-54 依 OD-111／OD-119（issue 474，2027-01-01 擁有者指示修正）；BC-55 依 OD-111（issue 468，2027-01-01 擁有者指示修正）；BC-56 依 OD-111（i487）；BC-57 依 OD-111（issue 483）；BC-58 依 OD-111（issue 485）；BC-59 依 OD-111（issue 462）；BC-60 依 OD-111（issue 480）；BC-61 依 OD-111（issue 492）；BC-62 依 OD-111（issue 497）；BC-63 依 OD-111（issue 499）；BC-64 依 OD-111（issue 498）；BC-65 依 OD-111（issue 484）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -1695,6 +1695,32 @@ changes:
     compatibility_impact: "Rust 1.0.0 之後的版本起：(1) 行模式下超過行長上限（16385 bytes）而被丟棄的一行，到行終止符為止都屬於那一行，不論之後走哪條路徑。原本丟棄狀態會因取得直接輸入權或離線而消失，尾段加 Enter 就被當成一行執行；現在尾段一起丟棄，每行記一筆 console_input_rejected（reason=line_overflow）。直接輸入時 Ctrl-C、Ctrl-U 也結束這一行，按鍵本身照常送出。(2) 直接輸入的 console 在 agent lease 期間打的半行，因 lease 過期而丟棄（SC-31(b)）時，只對該 console 顯示一行說明，提醒板子上可能還留著前半行；daemon 不寫 UART。影響：超長行之後直接打下一行而沒有先按 Enter，第一個 Enter 之前的字不會送出（行模式原本就是如此）。"
     approval_conditions: "只修改 Rust sw-core（行編輯器的丟棄狀態、直接輸入與離線結算、lease 過期時的說明）；不改行長上限、行模式的 WARNING 與回顯、SC-31(b) 的丟棄規則。由 crates/sw-core/tests/i498_partial_line.rs 驗證；沒有在實體板上量測。Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111", "BC-28", "BC-61", "SC-31"]
+  - id: "BC-65"
+    kind: "BC"
+    title: "輸入作廢之後打的字照常送出，被作廢的字逐人留紀錄（issue 484）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2027-01-02"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 83
+    spec_refs: ["OD-111", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-484"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc65-typing-after-invalidation-is-sent", "bc65-online-drop-is-recorded"]
+    compatibility_impact: "Rust 1.0.0 之後的版本起：(1) 板子重開（reboot 命令、開機 banner）或命令逾時之後打的第一段字照常送出或暫存。原本 console hub 停在輸入世代改變之前的快照，那段字被當成舊輸入無聲丟棄，板子沒有輸出時最長約 3 秒；現在世代改變之後 daemon 立刻喚醒 hub。(2) 世代改變之前打的字照舊丟棄，但仍在線的 console 也寫 console_input_rejected：到達時世代已變的每段一筆（reason=stale_epoch、items=1），暫存與 human TX lane 裡的每個 client 合併一筆（reason 為該次失效原因）；原本只有一筆不分 console 的 WARNING。影響：WAL 的 META 筆數增加，不含輸入內容；既有 WARNING 不變。"
+    approval_conditions: "只修改 Rust sw-core（喚醒 console hub、丟棄時的紀錄）；不改失效點與丟棄規則：命令執行中打的字遇到逾時 recovery 或開機 banner 照舊丟棄。由 crates/sw-core/tests/i484_stale_input.rs 與 i485_console_walk.rs 驗證；沒有在實體板上量測。Python 基線與 golden 不變（OD-111）。"
+    related_decisions: ["OD-111", "BC-02", "BC-28"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"

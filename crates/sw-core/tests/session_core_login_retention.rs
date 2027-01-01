@@ -295,7 +295,11 @@ fn bc20_late_login_result_preserves_lifecycle() {
     assert!(probe_effects.is_empty(), "probe 授權不開埠、不 drain");
     let (matched, matched_effects) = support::flash_core::kit::matched_fx(&mut harness, 702);
     matched.expect("FlashSyncMatched 應由同一 probe 接管");
-    assert!(matched_effects.is_empty(), "flash 接管不開埠、不 drain");
+    // 接管使輸入世代改變，只多喚醒 console hub 重取快照（issue 484）。
+    assert!(
+        matched_effects.iter().all(|effect| matches!(effect, Effect::WakeConsoleHub)),
+        "flash 接管不開埠、不 drain"
+    );
     harness.feed(ControlEvent::LoginFinished {
         epoch,
         fsm_gen,
