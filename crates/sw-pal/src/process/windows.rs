@@ -577,6 +577,7 @@ fn spawn_detached(
     startup.StartupInfo.hStdOutput = handles[1];
     startup.StartupInfo.hStdError = handles[1];
     let mut info = PROCESS_INFORMATION::default();
+    let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
     // SAFETY: 所有 UTF-16 緩衝區皆以 NUL 結尾；startup、attributes 與 handles 於呼叫期間有效。
     let created = unsafe {
         CreateProcessW(
@@ -585,10 +586,7 @@ fn spawn_detached(
             ptr::null(),
             ptr::null(),
             1,
-            DETACHED_PROCESS
-                | CREATE_NEW_PROCESS_GROUP
-                | CREATE_UNICODE_ENVIRONMENT
-                | EXTENDED_STARTUPINFO_PRESENT,
+            detached | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
             environment.as_mut_ptr().cast(),
             directory.as_ref().map_or(ptr::null(), |path| path.as_ptr()),
             (&startup.StartupInfo) as *const _,
