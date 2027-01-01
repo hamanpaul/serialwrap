@@ -2216,6 +2216,19 @@ entries:
     - cargo:sw-core::i484_stale_input::i484_no_pending_input_no_record
     - cargo:sw-core::i484_stale_input::i484_second_console_key_is_sent
     owner_phase: P7
+  bc:BC-66:
+    nodeids:
+    - cargo:sw-core::i501_flash_probe_typing::i501_back_to_back_probes_keep_the_order
+    - cargo:sw-core::i501_flash_probe_typing::i501_line_kept_by_probe_start_is_sent_when_it_ends
+    - cargo:sw-core::i501_flash_probe_typing::i501_line_typed_during_probe_is_sent_after_it
+    - cargo:sw-core::i501_flash_probe_typing::i501_matched_probe_drops_stored_input
+    - cargo:sw-core::i501_flash_probe_typing::i501_probe_ended_by_io_error_does_not_keep_deferring
+    - cargo:sw-core::i501_flash_probe_typing::i501_queued_half_is_kept_when_probe_starts
+    - cargo:sw-core::i501_flash_probe_typing::i501_second_half_typed_during_probe_is_kept
+    - cargo:sw-core::i501_flash_probe_typing::i501_tcp_console_typing_during_probe
+    - cargo:sw-core::i501_flash_probe_typing::i501_typing_while_flashing_is_dropped
+    - cargo:sw-core::i501_flash_probe_typing::i501_typist_leaving_during_probe
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -5200,6 +5213,7 @@ l1_only_approvals:
   "bc:BC-63": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-63 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-64": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-64 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-65": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-65 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-66": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-66 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

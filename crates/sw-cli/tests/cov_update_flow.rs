@@ -1025,7 +1025,12 @@ fn update_backup_write_failure_reports_the_journal_phase_and_releases_the_hold()
         ("INTERNAL_ERROR", "update_journal", "journal_write_failed", "fake replace fault")
     );
     assert!(s(&j, "path").contains("backups"), "{j:?}");
-    assert_eq!(acts(&t), ["hold_autostart", "release_autostart:true"], "備份失敗：撤銷 hold，不得切換");
+    // issue 500：daemon 已被停止、還沒切換，撤銷 hold 之後還要把原本的 daemon 啟動回來（hold 只撤銷一次、只啟動一次）。
+    assert_eq!(
+        acts(&t),
+        ["hold_autostart", "release_autostart:true", "set_enabled:true", "start"],
+        "備份失敗：撤銷 hold，不得切換，並把原本的 daemon 啟動回來"
+    );
     assert_eq!(current_version(&t), "0.4.0");
 }
 
