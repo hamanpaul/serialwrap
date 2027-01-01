@@ -396,15 +396,15 @@ values:
     reason_forms: []
     reachable: true
     meaning: "READY 確認 nonce 逾時（ready_probe 的回聲未出現）"
-    agent_action: "檢查 profile 的 ready_probe 設定與 target 是否可執行命令，修正後以 session attach 重試"
-    manual_recovery: "修正 ready_probe 或 target 狀態後，以 session attach 或 session recover 手動重新進入流程"
+    agent_action: "會自動重探，最多 10 次；仍失敗再檢查 ready_probe 設定"
+    manual_recovery: "會自動重探，最多 10 次；仍失敗再檢查 ready_probe 設定"
     logging: "無"
     detail: "clean_text(rx_tail())[-300:]，空則 null"
-    terminal: true
-    auto_reprobe: {attached: false, detached: false}
+    terminal: false
+    auto_reprobe: {attached: true, detached: false}
     states: ["ATTACHED", "DETACHED", "RECOVERING"]
     set_by: ["sw_core/login_fsm.py:195"]
-    cleared_by: ["operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
+    cleared_by: ["auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_login_fsm.py::TestLoginFsmHardening::test_ready_nonce_timeout_stays_when_not_at_login_prompt"]

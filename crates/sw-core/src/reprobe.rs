@@ -126,7 +126,7 @@ impl BusyReprobe {
     }
 }
 
-/// R361-4 的適用狀態與失敗碼（OD-121 D2 b）。`RX_FLOOD` 保留靜默閘；`READY_NONCE_TIMEOUT` 本來就不可重探。
+/// R361-4 的適用狀態與失敗碼（OD-121 D2 b）。`RX_FLOOD` 保留靜默閘；`READY_NONCE_TIMEOUT`（issue 480）只走 RX 靜默後的重探，不納入 log 不停時的路徑。
 fn busy_candidate(inp: &ReprobeInput) -> bool {
     inp.state == "ATTACHED"
         && matches!(
@@ -157,7 +157,9 @@ fn backoff(exp: u32) -> Mono {
 ///
 /// DF-27（OD-81）：另精確納入 `POST_LOGIN_CMD_TIMEOUT`（ATTACHED 與 DETACHED 皆可）。Python 基線
 /// （`origin/main:sw_core/session_manager.py:2112-2136`）不含此碼，登入後命令逾時即永久停在 DETACHED；擁有者裁決 Rust
-/// 以既有退避重探（Python 依 OD-75 不改）。只納入此一碼，不泛化為所有 `_TIMEOUT`（`READY_NONCE_TIMEOUT` 等照舊）。
+/// 以既有退避重探（Python 依 OD-75 不改）。只納入此一碼，不泛化為所有 `_TIMEOUT`（其餘 `_TIMEOUT` 照舊）。
+/// issue 480：ATTACHED 另精確納入 `READY_NONCE_TIMEOUT`（探測連回顯都沒有；issue 467 之後「有回顯沒結果」已是
+/// `READY_PROMPT_TIMEOUT`，兩者對使用者沒有差別）。DETACHED 不變；不泛化為所有 `_TIMEOUT`。
 /// BC-12（OD-111）：DETACHED 另只接受精確的 `ATTACH_FAILED:FileNotFoundError`，沿用同一預算與退避；其他開埠錯誤不重試。
 pub fn is_reprobe_prompt_error(state: &str, last_error: Option<&str>) -> bool {
     let Some(e) = last_error.filter(|e| !e.is_empty()) else {
@@ -169,7 +171,7 @@ pub fn is_reprobe_prompt_error(state: &str, last_error: Option<&str>) -> bool {
         || e == "TRANSPORT_STALL"
         || e == "POST_LOGIN_CMD_TIMEOUT";
     match state {
-        "ATTACHED" => e == "PROMPT_UNAVAILABLE" || timeout_like,
+        "ATTACHED" => e == "PROMPT_UNAVAILABLE" || e == "READY_NONCE_TIMEOUT" || timeout_like,
         "DETACHED" => timeout_like || e == "ATTACH_FAILED:FileNotFoundError",
         _ => false,
     }

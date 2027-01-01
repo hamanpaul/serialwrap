@@ -322,12 +322,14 @@ fn reprobe_eligibility_attached_and_detached() {
         "READY_PROMPT_TIMEOUT",
         "RX_FLOOD",
         "TRANSPORT_STALL",
+        // issue 480：ATTACHED 的 READY_NONCE_TIMEOUT 取得重探資格（舊預期：不可重探）；DETACHED 仍不可（見下）。
+        "READY_NONCE_TIMEOUT",
     ] {
         assert!(is_reprobe_prompt_error("ATTACHED", Some(e)), "ATTACHED {e}");
     }
+    assert!(!is_reprobe_prompt_error("DETACHED", Some("READY_NONCE_TIMEOUT")));
     for e in [
         Some("LOGIN_REQUIRED"),
-        Some("READY_NONCE_TIMEOUT"),
         Some("BOOTLOADER_STUCK"),
         Some("CREDENTIALS_UNRESOLVED"),
         None,
@@ -423,7 +425,8 @@ fn i300_not_found_obeys_existing_guards_and_budget() {
 // Python 基線 `origin/main:sw_core/session_manager.py:2112-2136` 的 `_is_reprobe_prompt_error` 不含
 // `POST_LOGIN_CMD_TIMEOUT`（它不以 `_PROMPT_TIMEOUT` 結尾），session 停在 DETACHED 不再重探；擁有者裁決 Rust
 // 改為與其他可重探的登入錯誤同樣以退避重探（Python 依 OD-75 不改，差異登記 DF-27）。只精確納入此一碼，
-// 不泛化為「所有 `_TIMEOUT`」：`READY_NONCE_TIMEOUT` 等其餘碼維持 Python 的既有結果。
+// 不泛化為「所有 `_TIMEOUT`」：`RECOVERY_TIMEOUT` 等其餘碼維持 Python 的既有結果（`READY_NONCE_TIMEOUT` 於 ATTACHED
+// 由 issue 480 另行納入，DETACHED 仍維持）。
 
 const DF27: &str = "POST_LOGIN_CMD_TIMEOUT";
 
@@ -473,7 +476,6 @@ fn df27_post_login_timeout_is_reprobe_eligible() {
         Some("PASS_ENV_MISSING"),
         Some("LOGIN_USER_REQUIRED"),
         Some("LOGIN_REQUIRED"),
-        Some("READY_NONCE_TIMEOUT"),
         Some("RECOVERY_TIMEOUT"),
         Some("CONSOLE_UNLOCK_IDLE_TIMEOUT"),
         Some("BOOTLOADER_STUCK"),
@@ -492,6 +494,9 @@ fn df27_post_login_timeout_is_reprobe_eligible() {
             );
         }
     }
+    // issue 480：READY_NONCE_TIMEOUT 只在 ATTACHED 可重探（舊預期：兩狀態皆不可）；DETACHED 維持不可。
+    assert!(is_reprobe_prompt_error("ATTACHED", Some("READY_NONCE_TIMEOUT")));
+    assert!(!is_reprobe_prompt_error("DETACHED", Some("READY_NONCE_TIMEOUT")));
     // 既有可重探碼不受影響（`:2121-2135`）：DETACHED 不含 PROMPT_UNAVAILABLE。
     for e in [
         "PROMPT_TIMEOUT",
