@@ -191,18 +191,20 @@ WAL 寫入為 best effort，失敗時沿既有健康與 loss 回報；輪替、�
 
 ## 命令在途時板子重開（BC-55，issue 468，只適用 Rust 1.0.0 之後的版本）
 
-板子自己重開時，在途命令所屬的 shell 已經不在，命令不會再有結果。daemon 不再等到命令逾時：
+板子自己重開時，在途命令所屬的 shell 已經不在，命令不會再有結果。daemon 不再等到命令逾時。誤判的代價比多等高，所以有疑問一律照舊等。
 
-1. **證據**：命令送出之後，同一條連線先看到開機 banner（`U-Boot`、`CFE version` 等），之後看到 `login_regex` 或 `boot_done_regex`。兩者都要有；只有 banner 不算，因為 `strings`、`fw_printenv` 的輸出也可能含 `U-Boot`。再看到一次 banner 就重新取得證據。
-2. **時機**：READY 再確認原本就要送出探測（開機靜默窗已結束、RX 靜默滿 3 秒、沒有人在用 console），只被這筆命令擋住時。
-3. **結果**：`line`／`background`（含指定 `completion_regex`）回 `status: error`、`error_code: COMMAND_ABORTED_IN_FLIGHT`、`partial: true`；已收到的輸出用 `cmd result-tail` 讀取。帶 `--expect-reboot` 的命令照原本「prompt 沒有回來」的結果結束（`recovery_action: EXPECT_REBOOT`），只是不必等滿期限。
-4. **之後**：不送救援鍵，立刻照原本的流程再確認 READY。排在後面的命令回可重試的 `AUTOBOOT_QUIET`，不會送到剛開機的主控台。
+- **適用**：agent 的 `line`／`background` 命令，以及 agent 帶 `--expect-reboot` 或直接下 `reboot` 的命令。指定 `completion_regex` 的命令由呼叫端決定何時算完成，不適用；可信 human 的命令由人判斷，也不適用。
+- **證據**：開機 banner（`U-Boot`、`CFE version` 等）在命令送出之後才收到，而且要中止的當下，RX 顯示板子已開完機——停在還沒換行的登入提示（`login_regex`），或由後往前先遇到 `boot_done_regex` 那一行，而不是提示符或另一個 banner。
+- **時機**：READY 再確認原本就要送出探測（開機靜默窗已結束、RX 靜默滿 3 秒），只被這筆命令擋住時。有沒有人在用 console 不影響中止。
+- **與逾時的先後**：兩者都由 session 決定，先到先贏。已中止就不送救援鍵；救援已開始就照救援流程結束。
+- **結果**：回 `status: error`、`error_code: COMMAND_ABORTED_IN_FLIGHT`、`partial: true`；已收到的輸出用 `cmd result-tail` 讀取。WAL 有一筆 META：`event: command_aborted_in_flight`、`reason: reboot`。reboot 命令則照原本「prompt 沒有回來」的結果結束（`recovery_action: EXPECT_REBOOT`，不寫這筆 META），只是不必等滿期限。已取消的命令維持 `canceled`。
+- **之後**：不送救援鍵，立刻照原本的條件再確認 READY。排在後面的 agent 命令回可重試的 `AUTOBOOT_QUIET`，不會送到剛開機的主控台；跟在 reboot 命令後面的照原本的恢復流程回 `FLUSHED_BY_RECOVERY`。人在命令期間打的字會送出，之後 60 秒內不送確認探測，以免 Enter 執行打到一半的一行。
 
-命令執行到哪裡無法得知，不要自動重送。WAL 有一筆 META：`event: command_aborted_in_flight`、`reason: reboot`。
+命令執行到哪裡無法得知，不要自動重送。
 
-照舊等到命令逾時的情況：開完機沒有出現 `login_regex`／`boot_done_regex`（直接進 shell，或 profile 沒設定）、檔案傳輸、interactive、self-test、passthrough。
+照舊等到命令逾時：開完機沒有出現登入提示或 `boot_done_regex`（直接進 shell，或 profile 沒設定）、開機完成後一直有輸出而沒有安靜滿 3 秒（或連續輸出超過 RX 視窗的 131,072 字元，把開機完成訊息擠掉）、提示符已經出現、期限先到、檔案傳輸、interactive、self-test、recover、passthrough。
 
-已知代價：命令自己的輸出裡先後出現 banner 與登入提示或開機完成訊息（例如 `cat` 一份開機紀錄），之後又安靜滿 3 秒還沒結束，會被當成重開而提早中止，daemon 也會送出 Enter。3 秒內回到 prompt 的不受影響。
+已知代價：命令自己印出整份開機紀錄（先有 banner，最後停在開機完成訊息之後、沒有回到提示符），接著又安靜滿 3 秒還沒結束，會被當成重開而提早中止。那支程式其實還在跑，daemon 送出的 Enter 會進到它的輸入；它若不回提示符，session 會暫時落到 `ATTACHED`，之後自動重試。例如 `cat boot.log; sleep 20`。3 秒內回到提示符的不受影響；可以指定 `--completion-regex` 避開。
 
 ## CLI／RPC／結果契約
 

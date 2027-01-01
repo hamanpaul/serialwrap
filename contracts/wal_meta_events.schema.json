@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "serialwrap WAL META events contract",
-  "x-catalog-revision": 14,
+  "x-catalog-revision": 15,
   "type": "object",
   "oneOf": [
     {
@@ -287,7 +287,7 @@
     },
     {
       "title": "command_aborted_in_flight",
-      "description": "已確認 UART 寫出至少 1 byte 後，命令在 drain 中止；file.push／file.pull 傳輸中因 drain、世代過期或取消中止且整段傳輸已確認寫出至少 1 byte 時亦寫此事件（OD-62，比照 BC-03）",
+      "description": "已確認 UART 寫出至少 1 byte 後，命令在 drain 中止，或命令在途時板子已重開（Rust，BC-55，帶 reason）；file.push／file.pull 傳輸中因 drain、世代過期或取消中止且整段傳輸已確認寫出至少 1 byte 時亦寫此事件（OD-62，比照 BC-03）",
       "x-status": "IMPLEMENTED",
       "x-behavior-change": "BC-03",
       "x-outer-record": {
@@ -318,6 +318,14 @@
             "partial",
             "unknown"
           ]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "reboot"
+          ],
+          "x-behavior-change": "BC-55",
+          "description": "選填；reboot＝命令送出後板子已重開並開完機（issue 468）。drain、世代過期與取消的中止不帶此欄"
         }
       }
     },

@@ -149,6 +149,25 @@ fn assert_probed_without_rescue(h: &ActorRig, tx_before: usize) {
     );
 }
 
+/// 實際寫出的 META 只用契約 schema 有宣告的欄位（`additionalProperties: false`）。
+fn assert_matches_schema(meta: &PyDict) {
+    let schema = include_str!("../../../contracts/wal_meta_events.schema.json");
+    let schema = sw_proto::pyjson::loads(schema).expect("schema 為合法 JSON");
+    let PyValue::List(branches) = &schema["oneOf"] else {
+        panic!("oneOf 應為陣列");
+    };
+    let branch = branches
+        .iter()
+        .find(|branch| branch["title"] == meta["event"])
+        .expect("schema 有這個事件");
+    let PyValue::Dict(declared) = &branch["properties"] else {
+        panic!("properties 應為 object");
+    };
+    for key in meta.0.keys() {
+        assert!(declared.get(key).is_some(), "schema 沒有宣告 `{key}`：{meta:?}");
+    }
+}
+
 /// A1～A3 共用：重開證據齊全且 RX 靜默 3 s 後中止，立刻送探測並確認 READY。
 fn reboot_ends_command(
     f: impl FnOnce(&mut sw_core::arbiter::SubmitReq),
@@ -172,6 +191,7 @@ fn reboot_ends_command(
     assert_eq!(metas.len(), 1, "{metas:?}");
     assert_eq!(metas[0]["reason"], PyValue::from("reboot"));
     assert_eq!(metas[0]["tx_outcome"], PyValue::from("complete"));
+    assert_matches_schema(&metas[0]);
     (h, id)
 }
 
