@@ -209,8 +209,9 @@ impl SessionCore {
     /// 07 Task 6：resume（若 suspend）→ admission 開；依序回放（建立 D-22 hold）。
     pub fn fg_finish(&mut self, adm: FgAdmission, fx: &mut Effects) {
         if adm.suspended_human {
-            self.resume_human(&mut fx.0);
+            self.resume_human();
         }
+        // 輸入權與閘門都切換完才回放：回放可能讓排隊的命令起跑，之後再開閘門會把字放進那個命令。
         if self.set_human_admission(true) {
             self.replay_point(&mut fx.0);
         }
@@ -231,8 +232,8 @@ impl SessionCore {
 
     /// 07 Task 6：回放時建立 D-22 hold。
     pub fn human_suspend_end(&mut self, suspended: bool, fx: &mut Effects) {
-        if suspended {
-            self.resume_human(&mut fx.0);
+        if suspended && self.resume_human() {
+            self.replay_point(&mut fx.0);
         }
     }
 
@@ -372,17 +373,15 @@ impl SessionCore {
         replay
     }
 
-    /// resume；最外層時回放。
-    fn resume_human(&mut self, fx: &mut Vec<Effect>) {
+    /// resume；回 true＝最外層，呼叫端把其餘狀態切換完之後要回放。
+    pub(super) fn resume_human(&mut self) -> bool {
         let before = self.human.ownership.interactive_owner.clone();
         let crate::human_console::HumanConsoleState {
             consoles, ownership, ..
         } = &mut self.human;
         let outer = ownership.resume(&|c| consoles.contains_key(c));
         self.after_owner_change(before);
-        if outer {
-            self.replay_point(fx);
-        }
+        outer
     }
 
     // ---------------- BC-02 失效（D-02） ----------------
@@ -522,6 +521,23 @@ impl SessionCore {
             };
             self.record_orphan_drop(&drop, "client_gone_fragment", fx);
         }
+        if split.overflow > 0 {
+            let drop = OrphanDrop {
+                client_id: client_id.to_string(),
+                client_lifetime: split.client_lifetime,
+                input_epoch: split.input_epoch,
+                bytes: split.overflow,
+            };
+            self.record_orphan_drop(&drop, "deferred_overflow", fx);
+        }
+    }
+
+    /// 放回暫存最前面；放不回去的（超過上限、輸入已作廢）逐筆記錄，不得無聲消失。
+    fn put_back(&mut self, items: Vec<(ClassifiedReplay, u64)>, fx: &mut Vec<Effect>) {
+        let epoch = self.generations.input_epoch;
+        for (drop, reason) in self.human.deferred_mut().restore_classified_front(items, epoch) {
+            self.record_orphan_drop(&drop, reason, fx);
+        }
     }
 
     /// issue 493：離線時行編輯器裡的半行。暫存裡還有它的後半段就接回最前面，一起依最後一個行終止符切割；沒有就是殘片，丟棄並記錄。
@@ -544,8 +560,7 @@ impl SessionCore {
             client_lifetime: lifetime,
             bytes: line,
         };
-        let front = vec![(ClassifiedReplay { replay, secret_tx, orphan: None }, input_epoch)];
-        self.human.deferred_mut().restore_classified_front(front, input_epoch);
+        self.put_back(vec![(ClassifiedReplay { replay, secret_tx, orphan: None }, input_epoch)], fx);
     }
 
     /// O6／O7：丟棄超過保留上限（`client_gone_expired`）或連線世代已改變（`connection_changed`）的孤兒輸入。
@@ -859,7 +874,7 @@ impl SessionCore {
             self.submit_replays(items, fx);
         } else {
             let items = items.into_iter().map(|item| (item, epoch)).collect();
-            self.human.deferred_mut().restore_classified_front(items, self.generations.input_epoch);
+            self.put_back(items, fx);
         }
     }
 
@@ -1000,7 +1015,9 @@ impl SessionCore {
         true
     }
 
-    fn finish_pending_console_removals(&mut self, fx: &mut Vec<Effect>) {
+    /// 回 true＝這次真的結算了某個離線的 console。
+    fn finish_pending_console_removals(&mut self, fx: &mut Vec<Effect>) -> bool {
+        let mut settled = false;
         let ready: Vec<((String, u64), PendingConsoleRemoval)> = self
             .pending_console_removals
             .iter()
@@ -1015,6 +1032,7 @@ impl SessionCore {
             if !self.human.is_live(&client_id, lifetime) {
                 continue;
             }
+            settled = true;
             // issue 355（O8）：與其他離線路徑同一套處理（O2、O5）。
             self.orphan_client_input(&client_id, None, fx);
             let before = self.human.ownership.interactive_owner.clone();
@@ -1046,12 +1064,34 @@ impl SessionCore {
             self.prune_tcp_mirror_revocations();
             self.sync_tcp_console_lease(self.now_cache);
         }
+        settled
+    }
+
+    /// 一行的後半段（暫存或排隊中）即將隨輸入作廢清掉：行編輯器裡的前半段一起作廢，否則之後按 Enter 會執行缺了後半的一行。
+    fn drop_torn_lines(&mut self, reason: InvalidateReason, fx: &mut Vec<Effect>) {
+        let torn: Vec<String> = self
+            .human
+            .consoles
+            .values()
+            .filter(|console| console.line.buffered_len() > 0)
+            .map(|console| console.client_id.clone())
+            .filter(|cid| self.human.deferred_len_for(cid) > 0 || self.human.lane.has_input_backlog_for(cid))
+            .collect();
+        for client_id in torn {
+            if let Some((line, _)) = self.take_line_leftover(&client_id, fx) {
+                let client_lifetime = self.human.consoles.get(&client_id).map_or(0, |console| console.client_lifetime);
+                let input_epoch = self.generations.input_epoch;
+                let drop = OrphanDrop { client_id, client_lifetime, input_epoch, bytes: line.len() };
+                self.record_orphan_drop(&drop, reason.as_str(), fx);
+            }
+        }
     }
 
     pub(super) fn invalidate_input(&mut self, reason: InvalidateReason, fx: &mut Vec<Effect>) {
         // issue 364 R3：與 BC-02 DeferredBuffer 失效同一事件，所有在途 human 行歸零。
         self.clear_human_lines();
         self.report_pending_input_rejections(reason, fx);
+        self.drop_torn_lines(reason, fx);
         self.generations.input_epoch = self.generations.input_epoch.saturating_add(1);
         let epoch = self.generations.input_epoch;
         let publish = self.deps.input_epoch_pub.clone();
@@ -1146,7 +1186,10 @@ impl SessionCore {
                 continue;
             }
             // 還有更晚的字在寫入排隊：輪到那些字時接在後面一起取出，否則後一段會排到它們後面。離線者結算完切割後照孤兒處理（V5）。
-            if self.human.lane.has_input_backlog_for(&item.replay.client_id)
+            // 燒錄（含探測）中：留到燒錄結束，不能當成燒錄中打的字丟掉。同一批較早的一行剛重開板子：其餘隨之作廢並記錄。
+            if epoch != self.generations.input_epoch
+                || self.human.ownership.flash_mode
+                || self.human.lane.has_input_backlog_for(&item.replay.client_id)
                 || self.is_console_leaving(&item.replay.client_id, item.replay.client_lifetime)
             {
                 back.push((item, epoch));
@@ -1170,7 +1213,7 @@ impl SessionCore {
             }
         }
         self.dispatch_orphans(orphans, epoch, fx);
-        self.human.deferred_mut().restore_classified_front(back, epoch);
+        self.put_back(back, fx);
     }
 
     /// 該 client 的暫存輸入此刻可以取出：行模式隨時可以（進它的行編輯器，不碰 UART）；可直接輸入者要前景空閒（07 D-15(4)）。
@@ -1278,7 +1321,6 @@ impl SessionCore {
         if items.is_empty() {
             return;
         }
-        let epoch = self.generations.input_epoch;
         // issue 355（O8）：已是孤兒的項目沿用原標記；屬於已離線 client 的項目照孤兒輸入放回，離線時刻取實際離線當下（查無時
         // 以放回當下計），不得無聲消失。延後移除中的 client 還有字在排隊，照在線處理，結算完再切割（V5）。
         let now_mark = OrphanMark {
@@ -1316,13 +1358,10 @@ impl SessionCore {
                 orphan_keys.push(key);
             }
         }
-        let _ = self
-            .human
-            .deferred_mut()
-            .restore_classified_front(restored, epoch);
         // issue 355（O2、O5）：放回的孤兒輸入依同一 lifetime 合併後的內容重新切割；殘片照 O5 記錄後丟棄。紀錄於
         // 本事件結尾（`orphan_input_after_event`）送出，因部分呼叫端（撤銷回放授權）沒有 effect 出口。
         let mut fx = std::mem::take(&mut self.orphan_pending_fx);
+        self.put_back(restored, &mut fx);
         for (client_id, lifetime) in orphan_keys {
             if let Some(drop) = self.human.deferred_mut().resplit_orphan(&client_id, lifetime) {
                 self.record_orphan_drop(&drop, "client_gone_fragment", &mut fx);
@@ -1458,7 +1497,7 @@ impl SessionCore {
 
     /// 延後回放（D-22(4)）與孤兒直送可兌現的 context：前景空閒、admission 開、未 suspend，也沒有 agent lease（console detach 會把
     /// suspend 簿記歸零，所以要另看 lease）。
-    fn deferred_replay_context_open(&self) -> bool {
+    pub(super) fn deferred_replay_context_open(&self) -> bool {
         let o = &self.human.ownership;
         self.foreground.is_none() && !o.admission_blocked && o.suspend_depth == 0 && o.suspended_owner.is_none()
             && self.lease.as_ref().is_none_or(|lease| lease.is_human())
@@ -1524,6 +1563,7 @@ impl SessionCore {
         }
         let cid = job.tag.client_id.clone();
         let len = job.tag.len;
+        let mut new_orphans = false;
         match report.result.outcome {
             TxOutcome::Completed(n) if n >= len => {}
             TxOutcome::Completed(n) => fx.push(self.tx_incomplete_warn(&cid, "partial", n, len)),
@@ -1568,18 +1608,20 @@ impl SessionCore {
                     // 一個 byte 都沒送出（Python send_bytes 第三個 defer 點）：放回暫存最前面，再照當下的身分取出。已離線者照
                     // 孤兒輸入處理（BC-28），不得無聲消失。
                     self.restore_front(vec![(job.tag.clone(), job.payload.clone())]);
+                    new_orphans = !self.human.is_live(&cid, job.tag.client_lifetime);
                     self.drain_client_if_allowed(&cid, &mut fx);
                 }
             }
         }
         let mut released = job.hold.is_some() && self.hold_settled(1);
         released |= self.pump_lane(now, &mut fx);
-        self.finish_pending_console_removals(&mut fx);
-        if (self.human.replay_after_revoked || self.human.deferred_has_orphans())
+        new_orphans |= self.finish_pending_console_removals(&mut fx);
+        // 只有這次剛切割出來的整行才在這裡送出（V5）；被寫入端暫時擋下（凍結、燒錄）而放回的孤兒回放留給下一個回放點，
+        // 在這裡再送會立刻又被擋下，不斷重送。
+        if (self.human.replay_after_revoked || (new_orphans && self.human.deferred_has_orphans()))
             && !self.human.replay_hold.as_ref().is_some_and(|h| h.revoked)
             && self.deferred_replay_context_open()
         {
-            // 離線結算剛切割出來的整行也在這裡送出（V5）。
             // 延後的回放點只在前景空閒、admission 開且未 suspend 時兌現；否則留給下一個回放點
             // （該前景的 fg_finish／resume）處理，被撤銷者已 restore_front 不會遺失（D-22(4)）。
             self.replay_point(&mut fx);
@@ -1739,6 +1781,12 @@ impl SessionCore {
         }
     }
 
+    /// 測試用（`test-fakes`）：不跑登入流程，直接走確認探測結束時的取出。
+    #[cfg(feature = "test-fakes")]
+    pub fn route_login_probe_deferred_for_test(&mut self, now: Mono) -> Effects {
+        Effects(self.route_login_probe_deferred(now))
+    }
+
     /// BC-20：probe 收尾後把 probe 期間擷取的輸入交回既有 raw／line 路由。
     pub(super) fn route_login_probe_deferred(&mut self, now: Mono) -> Vec<Effect> {
         let mut fx = Vec::new();
@@ -1773,7 +1821,7 @@ impl SessionCore {
     /// 記錄並回 `None`。
     fn take_line_leftover(&mut self, client_id: &str, fx: &mut Vec<Effect>) -> Option<(Vec<u8>, Option<SecretTx>)> {
         let console = self.human.consoles.get_mut(client_id)?;
-        let (line, line_secret) = (console.line.take_unfinished(), console.line_secret.take());
+        let (line, mut line_secret) = (console.line.take_unfinished(), console.line_secret.take());
         if line.is_empty() {
             return None;
         }
@@ -1782,6 +1830,10 @@ impl SessionCore {
             self.warn_drop(client_id, "stale_epoch", line_epoch, line.len(), fx);
             fx.push(Self::console_input_rejected_meta(client_id, lifetime, "stale_epoch", line_epoch, line.len(), 1));
             return None;
+        }
+        // 判定是打第一個字時做的，遮蔽範圍要涵蓋後來打的整段。
+        if let Some(secret_tx) = line_secret.as_mut() {
+            classify_raw_secret_range(&line, secret_tx);
         }
         Some((line, line_secret))
     }

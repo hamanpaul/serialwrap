@@ -378,9 +378,9 @@ fn i492_half_typed_password_stays_masked() {
 
 fn assert_wal_has_none_of(h: &ActorRig, parts: &[&str]) {
     h.wait_for("human TX 回報完成", |h| h.rx.human_in_flight_for_test() == 0);
-    let wal = format!("{:?}{:?}", h.wal_all_rows(), txs(h, 0));
+    let wal = format!("{:?}{:?}{:?}", h.wal_all_rows(), txs(h, 0), h.reg.records_for_test());
     for part in parts.iter().filter(|part| !part.is_empty()) {
-        assert!(!wal.contains(part), "WAL 出現明文 {part:?}");
+        assert!(!wal.contains(part), "WAL 或命令紀錄出現明文 {part:?}");
     }
 }
 
