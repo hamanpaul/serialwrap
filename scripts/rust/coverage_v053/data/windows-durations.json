@@ -215,6 +215,11 @@
       "source": "Linux 實測估計（issue 502 新增，尚未在 Windows 插樁量測）",
       "status": "estimate"
     },
+    "sw-cli::test::i505_start_after_stop": {
+      "seconds": 1.0,
+      "source": "Linux 實測估計（issue 505 新增，尚未在 Windows 插樁量測）",
+      "status": "estimate"
+    },
     "sw-cli::test::i506_unusable_journal": {
       "seconds": 8.0,
       "source": "Linux 實測估計（issue 506 新增，尚未在 Windows 插樁量測）",
@@ -768,6 +773,11 @@
     "sw-core::test::i501_flash_probe_typing": {
       "seconds": 1.0,
       "source": "Linux 實測估計（issue 501 新增）",
+      "status": "estimate"
+    },
+    "sw-core::test::i503_lease_takeover": {
+      "seconds": 3.0,
+      "source": "Linux 實測估計（issue 503 新增）",
       "status": "estimate"
     },
     "sw-core::test::i485_input_exits": {

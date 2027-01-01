@@ -1300,6 +1300,8 @@ struct RigExec {
     /// 每次開埠附帶 internal primary console（`ActorRig::with_internal_primary`）；`None` 為沒有 hub。
     primary_fake: Option<sw_pal::fakes::console::FakeConsoleFactory>,
     internal_primary: Arc<AtomicBool>,
+    /// issue 503：actor 送往 console 的顯示內容（client_id, 文字），不論該 console 有沒有 hub 端點。
+    console_display: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 struct DrainPauseState {
@@ -1633,6 +1635,12 @@ impl EffectExecutor for RigExec {
             }
             // P6 Task 9：console I/O 效果交給 hub（未接 hub 時忽略）；LeaseIndex 屬 SessionManager（06 T15）。
             Effect::ConsoleOut { client_id, item } => {
+                if let sw_core::human_console::out_ring::OutItem::Display { bytes, .. } = &item {
+                    self.console_display
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((client_id.clone(), String::from_utf8_lossy(bytes).into_owned()));
+                }
                 if let Some(hub) = self.hub.as_ref() {
                     hub.out(client_id, item);
                 }
@@ -1786,6 +1794,7 @@ pub struct ActorRig {
     /// `with_internal_primary`：開關（與 executor 共用）與目前有人開著的 PTY 路徑。
     internal_primary: Arc<AtomicBool>,
     held_ptys: Mutex<std::collections::HashSet<String>>,
+    console_display: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// h4t 測試台收尾的等待上限（安全網，不是判定依據）：對單一 actor 送出 `Shutdown` 的上限。
@@ -2248,6 +2257,7 @@ impl ActorRig {
         let rig_fence = fence.clone();
         let rig_rx = rx.clone();
         let closed = Arc::new(AtomicBool::new(false));
+        let console_display = Arc::new(Mutex::new(Vec::new()));
         let exec = RigExec {
             serial,
             wal: wal.clone(),
@@ -2272,6 +2282,7 @@ impl ActorRig {
             closed: closed.clone(),
             primary_fake: hub_fake.clone(),
             internal_primary: internal_primary.clone(),
+            console_display: console_display.clone(),
         };
         let actor = spawn_actor(core, mailbox, Box::new(exec), clock.clone());
         ActorRig {
@@ -2298,7 +2309,13 @@ impl ActorRig {
             hub: rig_hub,
             internal_primary,
             held_ptys: Mutex::new(std::collections::HashSet::new()),
+            console_display,
         }
+    }
+
+    /// issue 503：actor 送往各 console 的顯示文字（依序）。
+    pub fn console_display(&self) -> Vec<(String, String)> {
+        self.console_display.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 測試用：暫停下一次 BeginDrain 效果前後的 actor，便於填入已讀 RX backlog。

@@ -40,6 +40,9 @@ pub struct InteractiveLease {
     /// issue 499：這個 human lease 是為了操作還在板子上執行的程式（interactive 命令，或逾時升格的整行）。輸入權立刻給，同一個
     /// console 排隊的整行照既有規則以 `SESSION_INTERACTIVE_BUSY` 結束，不送進那支程式。給了輸入權就清除。只供 actor 內部判斷。
     pub for_running_program: bool,
+    /// issue 503：開這個 agent lease 時被暫停的「沒有 lease 的直接輸入者」（client_id、lifetime）。lease 結束時同一個 console
+    /// （兩者都相同）還在線才把直接輸入權還給他；沒有這種人（或 human lease 走 stash）時為 None。只供 actor 內部判斷。
+    pub suspended_direct: Option<(String, u64)>,
 }
 
 impl InteractiveLease {
@@ -66,6 +69,7 @@ impl InteractiveLease {
             preempted_tcp_mirror_lifetime: None,
             boot_interrupt: false,
             for_running_program: false,
+            suspended_direct: None,
         }
     }
 

@@ -506,7 +506,8 @@ fn i485_agent_lease_opened_before_confirmation() {
                 h.request(SessionRequest::InteractiveClose { interactive_id: agent });
                 h.settle("agent lease 已關閉");
             }
-            let direct = matches!(who, Who::Pty | Who::Tcp);
+            // issue 503：沒有 lease 的直接輸入者（PtyNoLease、com0com）被 agent lease 暫停後同樣在 lease 結束時還原、送出一次。
+            let direct = true;
             let what = format!("{who:?}（到期={expires}）");
             assert_eq!(typed_txs(&h, from).concat(), if direct { TYPED } else { "" }, "{what}");
             let from = tx_count(&h);
