@@ -1,5 +1,5 @@
 //! 登入錯誤、回放佇列與事件日誌的邊界；只用記憶體替身和測試暫存目錄。
-use crate::deferred::{ClassifiedReplay, DeferredBuffer, OrphanMark, Replay};
+use crate::deferred::{ClassifiedReplay, DeferredBuffer, OrphanDrop, OrphanMark, Replay};
 use crate::human_console::human_tx::{BacklogItem, BacklogKind, HumanLane, HumanTxTag};
 use crate::tx_writer::{SecretTx, TxClass};
 use sw_proto::pyjson::PyValue;
@@ -105,6 +105,10 @@ fn classified(
     }
 }
 
+fn drops(dropped: Vec<(OrphanDrop, &'static str)>) -> Vec<(String, u64, usize, &'static str)> {
+    dropped.into_iter().map(|(drop, reason)| (drop.client_id, drop.input_epoch, drop.bytes, reason)).collect()
+}
+
 #[test]
 fn classified_restore_replaces_old_lifetime_merges_orphans_and_preserves_secret_spans() {
     let mut buffer = DeferredBuffer::new(64);
@@ -135,7 +139,10 @@ fn classified_restore_replaces_old_lifetime_merges_orphans_and_preserves_secret_
             7,
         ),
     ];
-    assert_eq!(buffer.restore_classified_front(items, 7), 10);
+    assert_eq!(
+        drops(buffer.restore_classified_front(items, 7)),
+        [("stale".to_string(), 6, 7, "stale_epoch"), ("a".to_string(), 7, 3, "unknown_client")]
+    );
     assert_eq!(buffer.total_bytes(), 14);
     let restored = buffer.take_classified_replay(7, &|_, _| true);
     assert_eq!(restored.len(), 3);
@@ -157,7 +164,7 @@ fn classified_restore_keeps_earliest_existing_orphan_and_discards_whole_overflow
     let mut buffer = DeferredBuffer::new(8);
     assert_eq!(
         buffer.restore_classified_front(vec![(classified("a", 1, b"old", Some(mark), None), 4)], 4),
-        0
+        []
     );
     assert_eq!(
         buffer.restore_classified_front(
@@ -167,18 +174,42 @@ fn classified_restore_keeps_earliest_existing_orphan_and_discards_whole_overflow
             )],
             4
         ),
-        0
+        []
     );
     let rows = buffer.take_classified_replay(4, &|_, _| false);
     assert_eq!(rows[0].replay.bytes, b"newold");
     assert_eq!(rows[0].orphan, Some(mark));
     buffer.append("a", 1, 4, 4, b"old");
     assert_eq!(
-        buffer
-            .restore_classified_front(vec![(classified("a", 2, b"replacement", None, None), 4)], 4),
-        14
+        drops(buffer.restore_classified_front(vec![(classified("a", 2, b"replacement", None, None), 4)], 4)),
+        [("a".to_string(), 4, 3, "unknown_client"), ("a".to_string(), 4, 11, "deferred_overflow")]
     );
     assert_eq!(buffer.total_bytes(), 0);
+}
+
+/// 同一次連線再次變成孤兒輸入：接在前一批後面（位置與離線時刻照前一批、密碼範圍不變）；合計超過上限時丟新的一批並回報。
+#[test]
+fn second_orphan_batch_of_one_connection_follows_the_first() {
+    let mark = OrphanMark { at: 5, conn_epoch: Some(3), line_console: false };
+    let secret = SecretTx { meta_len: Some(2), ..SecretTx::default() };
+    let mut buffer = DeferredBuffer::new(10);
+    buffer.append("a", 1, 4, 4, b"one\r");
+    buffer.append("b", 1, 4, 4, b"B");
+    buffer.orphan_client("a", mark).expect("第一批");
+    buffer.append_with_secret("a", 1, 4, 4, b"two\rx", Some(secret.clone()));
+    let late = OrphanMark { at: 9, line_console: true, ..mark };
+    let split = buffer.orphan_client("a", late).expect("第二批");
+    assert_eq!((split.kept, split.fragment, split.overflow), (4, 1, 0));
+    buffer.append("a", 1, 4, 4, b"abc\r");
+    let split = buffer.orphan_client("a", late).expect("第三批");
+    assert_eq!((split.kept, split.fragment, split.overflow), (0, 0, 4));
+    let rows = buffer.take_classified_replay(4, &|client, _| client == "b");
+    let rows: Vec<_> = rows.into_iter().map(|row| (row.replay.bytes, row.secret_tx, row.orphan)).collect();
+    let both = Some(OrphanMark { at: 5, ..late });
+    assert_eq!(
+        rows,
+        [(b"one\r".to_vec(), None, both), (b"two\r".to_vec(), Some(secret), both), (b"B".to_vec(), None, None)]
+    );
 }
 
 #[test]

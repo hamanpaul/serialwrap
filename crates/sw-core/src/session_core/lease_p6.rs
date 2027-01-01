@@ -105,6 +105,11 @@ impl SessionCore {
         if !lease.suspended_human {
             // 一般 close：`bridge.set_interactive_owner(None)`。
             self.human_set_owner(None);
+            if !lease.is_human() {
+                let mut fx = Vec::new();
+                self.replay_on_close(false, tick, &mut fx);
+                self.fx_buf.extend(fx);
+            }
             return;
         }
         let mut post = PostClose {
@@ -191,20 +196,27 @@ impl SessionCore {
             // issue 355（O8）：stash 未還原的 client 照離線處理（O2、O5）；其 deferred 來自 raw 擷取。
             self.orphan_client_input(cid, Some(false), &mut fx);
         }
+        let resumed = self.resume_human();
+        if post.clear_owner_after_resume {
+            self.human_set_owner(None);
+        }
+        self.replay_on_close(resumed, tick, &mut fx);
+        self.fx_buf.extend(fx);
+    }
+
+    /// agent lease 關閉是回放點：期間暫存的字不必等下一次按鍵，開啟 lease 時有沒有人可暫停、那個人是否已離線都一樣。輸入權已
+    /// 切換完才呼叫。
+    fn replay_on_close(&mut self, resumed: bool, tick: bool, fx: &mut Vec<Effect>) {
         let before_hold = self.human.replay_hold.as_ref().map(|h| h.hold_id);
-        let mut out = Effects(Vec::new());
-        self.human_suspend_end(true, &mut out);
-        fx.extend(out.0);
+        if resumed || self.deferred_replay_context_open() {
+            self.replay_point(fx);
+        }
         if tick {
             let after = self.human.replay_hold.as_ref().filter(|h| !h.revoked).map(|h| h.hold_id);
             if after.is_some() && after != before_hold {
                 self.tick_close_hold = after;
             }
         }
-        if post.clear_owner_after_resume {
-            self.human_set_owner(None);
-        }
-        self.fx_buf.extend(fx);
     }
 
     /// DF-20（OD-37 範圍，rulings/p6.md round4-cont OWNER-BATCH #4）：`session recover` 受理與重新開機 banner 時，

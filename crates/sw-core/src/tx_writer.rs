@@ -134,6 +134,12 @@ impl SecretTx {
             .and_then(|snapshot| snapshot.generation())
             .is_some()
     }
+
+    /// `test-fakes`：從開頭算起不寫進 TX WAL 的 byte 數。
+    #[cfg(feature = "test-fakes")]
+    pub fn masked_len_for_test(&self) -> usize {
+        self.window_secret_range.map_or(0, |range| range.secret_len)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

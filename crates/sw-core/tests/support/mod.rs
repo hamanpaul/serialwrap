@@ -4676,6 +4676,12 @@ impl CoreHarness {
         self.core.human_suspend_end(suspended, &mut fx);
         self.handle_direct(fx.0)
     }
+    /// 確認探測結束：取出期間暫存的輸入（不跑登入流程，`login_probe_guard` 由測試自行清除）。
+    pub fn login_probe_ended(&mut self) -> Vec<Effect> {
+        let now = self.clock.mono_ns();
+        let fx = self.core.route_login_probe_deferred_for_test(now);
+        self.handle_direct(fx.0)
+    }
     /// `SessionCore::invalidate_human_input`。
     pub fn invalidate(&mut self, reason: sw_core::deferred::InvalidateReason) -> Vec<Effect> {
         let mut fx = Effects(Vec::new());
