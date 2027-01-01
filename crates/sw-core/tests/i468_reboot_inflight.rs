@@ -11,8 +11,8 @@
 //! - R4 先後：中止與逾時救援都由 session actor 決定，先到先贏。已中止就不發救援鍵；救援已開始就不再中止。
 //! - R5 結果：一般命令為 `COMMAND_ABORTED_IN_FLIGHT`，WAL META 帶 `reason: reboot`，capture 立即結束；reboot 命令為原本
 //!   「沒等到 prompt」的結果（`EXPECT_REBOOT`）。已取消的命令維持 `canceled`，不寫 META。
-//! - R6 之後：立刻送探測。命令執行期間人打的字原本就暫存著，等探測結束才送出；先送字的話，探測的 Enter 會執行打到一半的
-//!   一行。命令回報結束前剛好又收到 RX 時，探測不會立刻送；暫存的字照常送出，並算作剛打過字，沿用既有的 60 s 規則。
+//! - R6 之後：立刻送探測。命令執行期間人的輸入（暫存的按鍵、排隊的真人命令）等探測結束才送出；先送的話，探測的 Enter 會執行
+//!   打到一半的一行，或進到剛開始的程式。命令回報結束前剛好又收到 RX 時，探測不會立刻送；暫存的字照常送出，並算作剛打過字，沿用既有的 60 s 規則。
 //!
 //! 情況表：
 //!
@@ -44,8 +44,9 @@
 //! | H1 重開前打的字 | 丟棄；同 A1 |
 //! | H2 boot_done 之後打了半行；期間有沒有別的 console 連上或離開；打字的 console 有沒有 human lease | 命令照常中止；先探測，確認 READY 之後才送出那半行，此後不再送 Enter |
 //! | H3 命令送出前 1 s 才打過字；那個 console 有沒有 human lease | 同 A1：那是重開前的 shell |
-//! | H4 停在登入提示時打了帳號 | 命令照常中止，探測結束後送出一次 |
+//! | H4 停在登入提示時打了帳號 | 命令照常中止，探測結束後送出一次，之後不再送 Enter |
 //! | H5 同 H2，但中止之後、命令回報結束之前又收到 RX | 半行先送出，60 s 內不送 Enter |
+//! | H6 有真人命令在排隊：第二個 console 的互動命令、RPC 的真人命令（不論 source 寫法）；探測有沒有成功 | 探測期間不送；確認 READY 之後才執行，探測失敗則隨佇列沖刷結束 |
 //!
 //! 一律使用 FakeClock，只由測試推進；只等明確事件，實時上限只當安全網。
 
@@ -762,7 +763,8 @@ fn h4_an_account_typed_at_the_login_prompt_is_not_lost() {
     let h = rig();
     let console = h.attach_pty_console("i468");
     let id = start(&h, "tail -f /tmp/x", |_| {});
-    let _ = h.dev.take_tx();
+    h.dev.clear_replies();
+    h.dev.on_tx_match("^$", Box::new(|_: &[u8]| b"\r\nprplOS login: ".to_vec()));
     let tx_before = tx_count(&h);
     h.inject_rx(BANNER);
     h.inject_rx(b"\r\nprplOS login: ");
@@ -771,11 +773,9 @@ fn h4_an_account_typed_at_the_login_prompt_is_not_lost() {
     h.settle("帳號已進暫存");
     h.advance(Duration::from_secs(3));
     assert_aborted(&h, &id);
-    h.advance(Duration::from_secs(30));
-    let sent = tx_since(&h, tx_before);
-    let typed = sent.iter().filter(|tx| tx.as_slice() == b"admin\r").count();
-    assert_eq!(typed, 1, "恰好送出一次：{sent:?}");
-    assert_ne!(sent[0], b"admin\r", "探測先送：{sent:?}");
+    h.advance(Duration::from_secs(120));
+    assert_eq!(h.get_state()["last_error"], PyValue::from("LOGIN_REQUIRED"));
+    assert_eq!(tx_since(&h, tx_before), [b"\n".to_vec(), b"admin\r".to_vec()]);
 }
 
 #[test]
@@ -806,6 +806,57 @@ fn h5_late_output_does_not_let_the_probe_execute_a_half_typed_line() {
     h.advance(Duration::from_secs(10));
     assert_ready_confirmed(&h);
 }
+#[test]
+fn h6_queued_human_commands_wait_for_the_probe() {
+    for (case, command, source) in [
+        ("第二個 console", "vi /tmp/a", ""),
+        ("RPC", "echo after", "human:cli"),
+        ("RPC，source 沒有 human: 字首", "echo after", "cli"),
+    ] {
+        for answered in [true, false] {
+            let h = rig();
+            let _first = source.is_empty().then(|| h.attach_pty_console("i468"));
+            let second = source.is_empty().then(|| h.attach_pty_console("second"));
+            let id = start(&h, "tail -f /tmp/x", |_| {});
+            if !answered {
+                h.dev.clear_replies();
+            }
+            let tx_before = tx_count(&h);
+            h.inject_rx(BANNER);
+            h.inject_rx(BOOT_DONE);
+            h.advance(Duration::from_secs(1));
+            let line = [command.as_bytes(), b"\n"].concat();
+            let queued = match &second {
+                Some(second) => {
+                    second.push_input(&[command.as_bytes(), b"\r"].concat());
+                    None
+                }
+                None => Some(h.submit_with(command, |req| {
+                    req.trusted_human = true;
+                    req.source = source.into();
+                })),
+            };
+            h.settle("真人命令已排隊");
+            h.advance(Duration::from_secs(3));
+            assert_aborted(&h, &id);
+            if answered {
+                h.wait_for("確認之後才執行", |h| tx_since(h, tx_before).contains(&line));
+                let sent = tx_since(&h, tx_before);
+                assert_eq!(sent[0], b"\n", "{case}：探測先送：{sent:?}");
+                assert_eq!(sent.last().unwrap(), &line, "{case}：{sent:?}");
+                assert_ready_confirmed(&h);
+            } else {
+                h.advance(Duration::from_secs(10));
+                let sent = tx_since(&h, tx_before);
+                assert!(!sent.contains(&line), "{case}：探測失敗就不送：{sent:?}");
+                if let Some(queued) = queued {
+                    assert_eq!(h.wait_done(&queued)["status"], PyValue::from("error"), "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// R2 的判斷本身：逐行、由後往前。
 #[test]
 fn r2_evidence_is_read_line_by_line_from_the_end() {

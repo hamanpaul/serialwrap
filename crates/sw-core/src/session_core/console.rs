@@ -1066,12 +1066,8 @@ impl SessionCore {
     // ---------------- 回放保留（D-22） ----------------
 
     /// 回放點：有 revoked 在途者時延後（D-22(4)），否則取出全部可回放項目並建立／併入 hold。
-    ///
-    /// 登入或 READY 探測進行中時不取出：fence 會擋下人的按鍵，探測收尾時由 `route_login_probe_deferred` 一併送出。
     pub(super) fn replay_point(&mut self, fx: &mut Vec<Effect>) {
-        if self.deps.fence.with(|f| {
-            f.login_probe_guard.is_some_and(|(epoch, _)| f.active_epoch == Some(epoch))
-        }) {
+        if self.input_waits_for_probe() {
             return;
         }
         if self.human.replay_hold.as_ref().is_some_and(|h| h.revoked) {

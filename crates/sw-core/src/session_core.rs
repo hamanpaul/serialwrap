@@ -890,6 +890,8 @@ pub struct SessionCore {
     reboot_abortable: Option<OpId>,
     /// issue 468（BC-55）：已決定中止、尚未回報結束的前景命令；這段期間不再重探，也不受理它的逾時救援。
     reboot_aborted: Option<OpId>,
+    /// issue 468（BC-55）：命令因板子重開而中止後接著起跑的探測 `(epoch, fsm_gen)`，見 [`Self::input_waits_for_probe`]。
+    probe_before_input: Option<(u64, u64)>,
     /// 最近一次開機 banner 的 `(epoch, rx_seq)`。
     last_boot_banner: Option<(u64, u64)>,
     drain_stalled: bool,
@@ -1501,6 +1503,7 @@ impl SessionCore {
             foreground_reboot: false,
             reboot_abortable: None,
             reboot_aborted: None,
+            probe_before_input: None,
             last_boot_banner: None,
             drain_stalled: false,
             drain_timeout_epoch: None,
@@ -7974,6 +7977,7 @@ impl SessionCore {
 
     /// 僅由相同 run 收回保護；舊完成事件不得解除較新的 run。
     fn finish_login_probe_guard(&mut self, epoch: u64, fsm_gen: u64, now: Mono) -> Vec<Effect> {
+        let input_waited = self.input_waits_for_probe();
         let released = self.deps.fence.with(|f| {
             if f.login_probe_guard == Some((epoch, fsm_gen)) {
                 f.login_probe_guard = None;
@@ -7982,11 +7986,21 @@ impl SessionCore {
                 false
             }
         });
-        if released {
-            self.route_login_probe_deferred(now)
-        } else {
-            Vec::new()
+        if !released {
+            return Vec::new();
         }
+        let mut effects = self.route_login_probe_deferred(now);
+        if input_waited {
+            effects.extend(self.start_next(now));
+        }
+        effects
+    }
+
+    /// issue 468（BC-55）：命令因板子重開而中止後的那次探測還在進行。命令期間人的輸入（暫存的按鍵、排隊的可信 human 命令）
+    /// 都等它結束，由 [`Self::finish_login_probe_guard`] 送出；排隊的 agent 命令照原本的閘門回 AUTOBOOT_QUIET。
+    fn input_waits_for_probe(&self) -> bool {
+        self.probe_before_input.is_some()
+            && self.deps.fence.with(|f| f.login_probe_guard) == self.probe_before_input
     }
 
     /// C1（BC-47）：登入 run 已結束但結果不套用時，取走 run 並以現況回覆所有等待者（rulings v053 Q2：每個已受理的
@@ -10478,7 +10492,9 @@ impl SessionCore {
                 (parked, true)
             } else {
                 // issue 364 R4／R5：human 行在途時 agent 命令留在佇列；可信 human 輸入不受管。
-                let command = if self.human_gate_blocks_start(now) {
+                let command = if self.input_waits_for_probe() {
+                    self.queue.pop_first_matching(|command| !command.req.is_trusted_human())
+                } else if self.human_gate_blocks_start(now) {
                     self.queue.pop_first_matching(|command| command.req.is_trusted_human())
                 } else {
                     self.queue.pop()
@@ -11341,15 +11357,16 @@ impl SessionCore {
                 }
             }
         }
-        // issue 468（BC-55）：因板子重開而中止的命令，探測先起跑，命令期間暫存的按鍵留到探測結束才送出；反過來的話，探測的
-        // Enter 會執行打到一半的一行。reboot 命令已轉 RECOVERING，照原本的恢復流程。
+        // issue 468（BC-55）：因板子重開而中止的命令，探測先起跑，命令期間人的輸入留到探測結束；反過來的話，探測的 Enter 會
+        // 執行打到一半的一行。reboot 命令已轉 RECOVERING，照原本的恢復流程。
         let probe_first =
             self.reboot_aborted == Some(op_id) && self.state == SessionState::Ready;
         if probe_first {
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
             effects.extend(self.reprobe_tick(now));
+            self.probe_before_input = self.deps.fence.with(|f| f.login_probe_guard);
             let typed = self.human.consoles.keys().any(|cid| self.human.deferred_len_for(cid) > 0);
-            if self.login_run.is_none() && typed {
+            if !self.input_waits_for_probe() && typed {
                 // 決定中止之後又收到 RX，探測要再等一次靜默：暫存的按鍵這就送出，算作剛打過字。
                 self.human.ownership.last_human_input_at = Some(now);
             }

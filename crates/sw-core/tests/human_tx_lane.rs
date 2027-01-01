@@ -318,26 +318,6 @@ fn rejected_then_new_input_keeps_order() {
     assert_eq!(human_txs(&fx), vec![(TxClass::HumanReplay, "human:c1".to_string(), b"ab".to_vec())]);
 }
 
-/// issue 468（BC-55）：探測進行中結束前景，暫存的按鍵留在原處，由探測收尾時送出；不先送去給 fence 退回。
-#[test]
-fn deferred_input_stays_put_while_a_probe_is_running() {
-    let mut h = manual(&["c1"]);
-    let (adm, _) = h.fg_begin(true);
-    h.input("c1", b"rm x");
-    h.fence.with(|f| f.login_probe_guard = f.active_epoch.map(|epoch| (epoch, 1)));
-    let fx = h.fg_finish(adm);
-    assert!(human_txs(&fx).is_empty(), "探測進行中不得送出按鍵");
-    assert_eq!(h.core.human_console().deferred_len_for("c1"), 4, "按鍵仍在暫存中");
-
-    h.fence.with(|f| f.login_probe_guard = None);
-    let (adm, _) = h.fg_begin(true);
-    let fx = h.fg_finish(adm);
-    assert_eq!(
-        human_txs(&fx),
-        vec![(TxClass::HumanReplay, "human:c1".to_string(), b"rm x".to_vec())]
-    );
-}
-
 #[test]
 fn revoked_deferred_replay_preserves_each_classified_input() {
     const PASSWORD_PROFILE: &str = "profiles:\n  t:\n    platform: shell\n    prompt_regex: '(?m)^root@t:.*# '\n    password_regex: 'Password:'\n    timeout_s: 2.0\ntargets:\n  - {com: COM0, profile: t, act_no: 1, alias: t+1, device_by_id: /s/by-id/usb-A}\n";

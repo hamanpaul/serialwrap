@@ -427,6 +427,32 @@ fn j25_safety_identifies_overdue_work_and_respects_gates() {
     assert!(!h.core.idle_work_overdue(now + 123));
 }
 
+/// issue 468（BC-55）：中止的命令結束時，探測在同一個事件起跑；命令期間暫存的按鍵留在原處，不先送去給 fence 退回。
+#[test]
+fn i468_aborted_command_starts_the_probe_and_keeps_typed_keys() {
+    let mut h = support::CoreHarness::new(support::SHELL_PROFILE);
+    h.to_ready();
+    h.attach_pty_console("c1", true);
+    let command = h.start_foreground_command("tail -f x");
+    h.rx(b"\r\nU-Boot 2024.04 (Oct 01 2024)\r\n");
+    h.input("c1", b"rm x");
+    assert_eq!(h.core.human_console().deferred_len_for("c1"), 4);
+    // 推過開機靜默窗與 RX 靜默；不送 Tick，重探排程還沒動過。
+    h.clock.advance(Duration::from_secs(200));
+    assert!(h.core.reprobe_ready(h.clock.mono_ns()), "再確認只被前景命令擋住");
+    h.core.reboot_aborted = Some(command.op_id);
+    let epoch = h.epoch();
+    let effects = h.feed(crate::mailbox::ControlEvent::OpFinished {
+        op_id: command.op_id,
+        epoch,
+        outcome: OpOutcome::AbortedByReboot { stdout: String::new(), last_rx_wal_seq: None },
+        after_rx_seq: None,
+    });
+    assert!(effects.iter().any(|fx| matches!(fx, Effect::StartLogin { .. })), "探測立刻起跑");
+    assert!(!effects.iter().any(|fx| matches!(fx, Effect::HumanTx { .. })), "按鍵不得先送出");
+    assert_eq!(h.core.human_console().deferred_len_for("c1"), 4, "按鍵仍在暫存中");
+}
+
 #[test]
 fn j24_busy_reprobe_before_one_ns_and_at_deadline() {
     let h = DeadlineRig::new(|c, now| {
