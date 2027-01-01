@@ -510,6 +510,22 @@ fn lease_ended_by(kind: Kind, end: Ends) -> (Vec<String>, Vec<(String, i64)>, (b
     assert!(!ownership.agent_active && ownership.suspend_depth == 0, "{kind:?} {end:?}：不會一直停在暫存狀態：{ownership:?}");
     let state_ok = !matches!(h.core.state(), SessionState::Flashing);
     assert!(state_ok);
+    // 之後打的字：仍接受輸入的結束方式（recover、banner、燒錄）照一般規則送出；release、裝置拔除、daemon 關閉後 session 不再收輸入，
+    // 只檢查沒有字一直留在暫存。
+    let live = matches!(end, Ends::Recover | Ends::Banner | Ends::Flash);
+    let before = sent(&h);
+    if live {
+        h.input("c1", b"echo z\r");
+        write_all(&mut h);
+        h.advance(secs(1));
+        write_all(&mut h);
+        let later = sent(&h).split_off(before.len());
+        // recover 結束 lease 時暫存的 `ls\r` 沿用 PTY soft preempt 的既有規則：等下一次按鍵才回放（補送在新字之前，順序不變）。
+        let expect: &[&str] = if matches!(end, Ends::Recover) { &["ls\r", "echo z\r"] } else { &["echo z\r"] };
+        assert_eq!(later, expect, "{kind:?} {end:?}：之後打的字照一般規則送出，順序不變、恰一次");
+        assert!(h.core.human_console().lane.in_flight().is_none());
+    }
+    assert_eq!(h.deferred_len("c1"), 0, "{kind:?} {end:?}：沒有字一直留在暫存");
     (sent(&h), rejected(&h), (ownership.agent_active, ownership.suspend_depth), lines_of(&h, "c1"), h.deferred_len("c1"))
 }
 
