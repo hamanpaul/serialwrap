@@ -723,7 +723,9 @@ fn restore_assets(ctx: &mut CliCtx<'_>, backup: &Path, captured: Option<&[Option
         let id = string_field(entry, "id")?;
         let present = required_bool_field(entry, "present")?;
         let Some(index) = items.iter().position(|item| item.id == id) else {
-            return Err(format!("assets.json 含有無法辨識的項目：{id}"));
+            // 備份由別的版本建立、多了本版不認得的檔案：不讓它擋住整個退回。
+            let _ = ctx.io.err_str(&format!("serialwrap setup: 略過備份內本版不認得的檔案：{id}\n"));
+            continue;
         };
         wanted.push((index, present));
     }

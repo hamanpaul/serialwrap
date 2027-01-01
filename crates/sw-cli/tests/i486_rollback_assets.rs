@@ -105,7 +105,7 @@ fn read(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap_or_else(|error| panic!("讀取 {} 失敗：{error}", path.display()))
 }
 
-/// 0755 由 `set_mode` 的寫入記錄驗證（測試不得寫平台謂詞）；只看 `since` 之後的記錄。
+/// 退回時確實設定權限（只看 `since` 之後的寫入記錄），而且檔案實際為 0755；沒有 POSIX 權限的平台取不到指紋，不檢查。
 fn assert_set_mode_after(t: &TestEnv, since: usize, path: &Path) {
     let expected = format!("set_mode:{}", path.display());
     assert!(
@@ -113,6 +113,9 @@ fn assert_set_mode_after(t: &TestEnv, since: usize, path: &Path) {
         "退回後須對 {} 設定權限 0755",
         path.display()
     );
+    if let Some(fingerprint) = sw_pal::fs_ops::file_metadata_fingerprint(path, false).unwrap() {
+        assert!(fingerprint.contains(";mode=0755;"), "{} 的權限應為 0755：{fingerprint}", path.display());
+    }
 }
 
 #[test]
@@ -241,6 +244,30 @@ fn i486_backup_without_assets_record() {
     }
     let notes = err.lines().filter(|line| line.contains("assets.json")).count();
     assert_eq!(notes, 1, "stderr 應有且僅有一行 assets.json 說明：{err}");
+}
+
+/// 備份由別的版本建立、多了本版不認得的檔案：略過並說明，其餘照常還原。
+#[test]
+fn i486_unknown_backup_entry_is_skipped() {
+    let t = upgrade_env(false, CURRENT_VERSION);
+    write_old_assets(&t, true);
+    upgrade(&t);
+    let backup = t.backup_dir_of(&json(&String::from_utf8(read(&t.root().current_file)).unwrap()));
+    let (record_path, manifest_path) = (backup.join("assets.json"), backup.join("manifest.json"));
+    let record = String::from_utf8(read(&record_path)).unwrap();
+    let at = record.find('[').expect("assets.json 應有 items 清單") + 1;
+    let extended = format!("{}{{\"id\":\"wrapper/from-other-version\",\"present\":true}},{}", &record[..at], &record[at..]);
+    let manifest = String::from_utf8(read(&manifest_path)).unwrap();
+    let old_hash = sw_proto::digest::sha256_hex(record.as_bytes());
+    assert!(manifest.contains(&old_hash), "manifest 應含 assets.json 的雜湊");
+    std::fs::write(&record_path, &extended).unwrap();
+    std::fs::write(&manifest_path, manifest.replace(&old_hash, &sw_proto::digest::sha256_hex(extended.as_bytes()))).unwrap();
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(err.contains("wrapper/from-other-version"), "stderr 應說明略過的檔案：{err}");
+    for (name, _) in WRAPPERS {
+        assert_eq!(read(&wrapper_path(&t, name)), old_wrapper(name), "{name} 仍應還原");
+    }
 }
 
 #[test]
