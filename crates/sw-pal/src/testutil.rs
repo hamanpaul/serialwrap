@@ -61,6 +61,22 @@ pub fn tcgetattr_path(p: &str) -> PalResult<TermiosView> {
     }
 }
 
+/// 建立目錄 symlink；建不成就是錯誤，不改用複製。目標照原樣寫入（可以是相對路徑）。
+pub fn symlink_dir(link: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    return std::os::windows::fs::symlink_dir(target, link);
+}
+
+/// 由原始位元組組成檔名；非 POSIX 平台無法表示的部分以替代字元代替。
+pub fn file_name_from_bytes(bytes: &[u8]) -> std::ffi::OsString {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStringExt::from_vec(bytes.to_vec());
+    #[cfg(not(unix))]
+    return String::from_utf8_lossy(bytes).into_owned().into();
+}
+
 pub fn master_is_nonblocking(p: &PtyPair) -> bool {
     match p.master.mux_handle().0 {
         #[cfg(unix)]
