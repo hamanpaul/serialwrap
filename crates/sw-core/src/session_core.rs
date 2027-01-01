@@ -8713,13 +8713,8 @@ impl SessionCore {
                         .unwrap_or(Mono::MAX)
                 };
                 at = at.max(rx_idle.min(busy));
-                if let Some(last) = self.human.ownership.last_human_activity() {
-                    if self.generations.conn_epoch.is_some() && self.lease.as_ref().is_some_and(|lease| {
-                        lease.is_human() && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
-                            && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str()))
-                    }) {
-                        at = at.max(last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64).saturating_add(1));
-                    }
+                if let Some(until) = self.human_active_until() {
+                    at = at.max(until.saturating_add(1));
                 }
                 deadlines.push(at);
             }
@@ -8777,12 +8772,22 @@ impl SessionCore {
     }
 
     fn reprobe_human_active(&self, now: Mono) -> bool {
-        self.generations.conn_epoch.is_some()
-            && self.lease.as_ref().is_some_and(|lease| lease.is_human()
-                && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
-                    && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str())))
-            && self.human.ownership.last_human_activity().is_some_and(|last|
-                now.saturating_sub(last) <= (HUMAN_ACTIVE_WINDOW_S * 1e9) as u64)
+        self.human_active_until().is_some_and(|until| now <= until)
+    }
+
+    /// 因為人剛打過字而不送自動探測的最後時刻。
+    ///
+    /// 命令期間暫存的按鍵（issue 468）送出後就在 shell 裡了，不論是哪個 console 打的、lease 還在不在；命令在途時本來就
+    /// 不送探測，不必計入，才不會延後 [`Self::abort_rebooted_command`]。
+    fn human_active_until(&self) -> Option<Mono> {
+        self.generations.conn_epoch?;
+        let ownership = &self.human.ownership;
+        let owner_typing = self.lease.as_ref().is_some_and(|lease| lease.is_human()
+            && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
+                && ownership.interactive_owner.as_deref() == Some(lease.owner.as_str())));
+        let last = ownership.last_human_input_at.filter(|_| owner_typing)
+            .max(ownership.last_replay_at.filter(|_| self.foreground.is_none()))?;
+        Some(last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64))
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {

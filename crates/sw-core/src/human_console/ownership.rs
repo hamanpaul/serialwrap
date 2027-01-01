@@ -13,7 +13,7 @@ pub struct OwnershipState {
     pub suspended_owner: Option<String>,
     pub suspend_depth: u32,
     pub last_human_input_at: Option<Mono>,
-    /// 命令期間暫存的按鍵實際送到 UART 的時刻（issue 468）；`last_human_input_at` 不含這些按鍵。
+    /// 命令期間暫存的按鍵實際送到 UART 的時刻（issue 468），不分 console；`last_human_input_at` 不含這些按鍵。
     pub last_replay_at: Option<Mono>,
     pub flash_mode: bool,
 }
@@ -176,11 +176,6 @@ impl OwnershipState {
             flash_mode: self.flash_mode,
             ..OwnershipState::default()
         };
-    }
-
-    /// 人的按鍵最近一次送到 UART 的時刻；自動重探在這之後保護窗內不送 Enter，以免執行打到一半的一行。
-    pub fn last_human_activity(&self) -> Option<Mono> {
-        self.last_human_input_at.max(self.last_replay_at)
     }
 
     /// `_handle_console_rx` 步驟 2～5；只有 Raw 更新 `last_human_input_at`。

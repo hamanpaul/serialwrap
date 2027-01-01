@@ -12,7 +12,8 @@
 //! - R4 先後：中止與逾時救援都由 session actor 決定，先到先贏。已中止就不發救援鍵；救援已開始就不再中止。
 //! - R5 結果：一般命令為 `COMMAND_ABORTED_IN_FLIGHT`，WAL META 帶 `reason: reboot`，capture 立即結束；reboot 命令為原本
 //!   「沒等到 prompt」的結果（`EXPECT_REBOOT`）。已取消的命令維持 `canceled`，不寫 META。
-//! - R6 之後：立刻照原本的條件送探測；命令執行期間人打的字（延後送出的）也算「有人在用」，60 s 內不送探測。
+//! - R6 之後：立刻照原本的條件送探測。命令執行期間人打的字在命令結束時才送出，此後 60 s 內不送探測：字已經在 shell 裡，
+//!   不管是哪個 console 打的、那個 console 還在不在。命令在途時本來就不送探測，所以這 60 s 不會延後中止。
 //!
 //! 情況表：
 //!
@@ -26,6 +27,7 @@
 //! | A6 同一份輸出切成 1／7／64 bytes 或整塊收到 | 結果都同 A1 |
 //! | A7 boot_done 之後又印了很多 log | 同 A1 |
 //! | A8 banner 與 boot_done 之間超過 RX 視窗（banner 已被裁掉） | 同 A1 |
+//! | A9 靜默滿 3 s 之前後沒有任何事件 | actor 由自己的期限喚醒，準時中止 |
 //! | K1 沒有 banner（關機訊息，或只有 boot_done 文字） | 照舊 |
 //! | K2 只有 banner | 照舊，之後照常完成 |
 //! | K3 banner 之後是含 `login:` 的一般 log，且剛好切在 `login:` 之後 | 照舊 |
@@ -41,8 +43,9 @@
 //! | O3 先 cancel，之後板子重開 | 維持 `canceled`，不寫 META，照常確認 READY |
 //! | O4 已中止但命令端遲遲沒有回報 | 回報之前不送探測（J25 保底見 `deadlines/core.rs`） |
 //! | H1 重開前打的字 | 丟棄；同 A1 |
-//! | H2 boot_done 之後打了半行 | 命令照常中止、按鍵送出；60 s 內不送探測（否則會執行那半行） |
+//! | H2 boot_done 之後打了半行（命令被中止，或 prompt 自己回來；期間有沒有別的 console 連上或離開） | 按鍵送出；60 s 內不送探測（否則會執行那半行） |
 //! | H3 命令送出前 1 s 才打過字 | 命令照常中止；滿 60 s 才送探測 |
+//! | H4 前一筆命令期間打的字剛送出，下一筆命令就碰上重開 | 同 H3 |
 //!
 //! 一律使用 FakeClock，只由測試推進；只等明確事件，實時上限只當安全網。
 
@@ -312,6 +315,21 @@ fn a8_boot_log_longer_than_the_rx_window() {
 }
 
 #[test]
+fn a9_the_abort_has_its_own_deadline() {
+    let h = rig();
+    let id = start(&h, "tail -f /tmp/x", |_| {});
+    h.inject_rx(BANNER);
+    h.inject_rx(BOOT_DONE);
+    // 只推時鐘、不送 Tick；也沒有 console 會順便喚醒 actor。
+    h.clock.advance(Duration::from_millis(2999));
+    h.settle("期限之前");
+    assert_eq!(h.command_get(&id)["status"].as_str(), Some("running"));
+    h.clock.advance(Duration::from_millis(2));
+    h.settle("中止期限");
+    assert_aborted(&h, &id);
+}
+
+#[test]
 fn k1_without_a_banner_nothing_changes() {
     for (rx, why) in [
         (&b"The system is going down NOW!\r\nreboot: Restarting system\r\n"[..], "只有關機訊息"),
@@ -436,6 +454,18 @@ fn k7_completion_regex_command_waits_for_its_own_condition() {
     h.advance(Duration::from_secs(1));
     let record = h.wait_done(&id);
     assert_eq!(record["status"], PyValue::from("done"), "{record:?}");
+
+    // 條件一直沒有出現：照原本的逾時結束，不是中止。
+    let h = rig();
+    let id = start(&h, "upgrade_fw", |req| {
+        req.completion_regex = Some(SharedRegex::from("(?m)^ALL-DONE"));
+    });
+    h.inject_rx(BANNER);
+    h.inject_rx(BOOT_DONE);
+    h.advance(Duration::from_secs(COMMAND_TIMEOUT_S));
+    let record = h.wait_done(&id);
+    assert_ne!(record["error_code"].as_str(), Some("COMMAND_ABORTED_IN_FLIGHT"), "{record:?}");
+    assert!(abort_metas(&h).is_empty());
 }
 
 #[test]
@@ -623,22 +653,49 @@ fn h1_keys_typed_before_the_reboot_are_dropped() {
 
 #[test]
 fn h2_probe_does_not_execute_a_half_typed_line() {
-    let h = rig();
-    let console = h.attach_pty_console("i468");
-    let id = start(&h, "tail -f /tmp/x", |_| {});
-    let tx_before = tx_count(&h);
-    h.inject_rx(BANNER);
-    h.inject_rx(BOOT_DONE);
-    h.advance(Duration::from_secs(1));
-    console.push_input(b"rm x");
-    h.settle("半行已進暫存");
-    h.advance(Duration::from_secs(3));
-    assert_aborted(&h, &id);
-    h.wait_for("半行已送出", |h| tx_since(h, tx_before) == [b"rm x".to_vec()]);
-    h.advance(Duration::from_secs(55));
-    assert_eq!(tx_since(&h, tx_before), [b"rm x".to_vec()], "60 s 內不得送 Enter");
-    h.advance(Duration::from_secs(10));
-    assert_ready_confirmed(&h);
+    for other_console in ["沒有", "在途連上", "在途離開"] {
+        for prompt_returns in [false, true] {
+            let case = format!("別的 console：{other_console}，prompt 自己回來：{prompt_returns}");
+            let h = rig();
+            let console = h.attach_pty_console("i468");
+            if other_console == "在途離開" {
+                let _ = h.attach_pty_console("other");
+            }
+            let id = start(&h, "tail -f /tmp/x", |_| {});
+            let tx_before = tx_count(&h);
+            h.inject_rx(BANNER);
+            match other_console {
+                "在途連上" => drop(h.attach_pty_console("other")),
+                "在途離開" => {
+                    let _ = h.request(SessionRequest::ConsoleDetach { client_id: "other".into() });
+                }
+                _ => {}
+            }
+            h.inject_rx(BOOT_DONE);
+            h.advance(Duration::from_secs(1));
+            console.push_input(b"rm x");
+            h.settle("半行已進暫存");
+            if prompt_returns {
+                h.inject_rx(PROMPT);
+            }
+            h.advance(Duration::from_secs(3));
+            let record = h.wait_done(&id);
+            let expected = if prompt_returns { "done" } else { "error" };
+            assert_eq!(record["status"].as_str(), Some(expected), "{case}：{record:?}");
+            h.wait_for("半行已送出", |h| tx_since(h, tx_before).contains(&b"rm x".to_vec()));
+            h.advance(Duration::from_secs(55));
+            assert_eq!(tx_since(&h, tx_before), [b"rm x".to_vec()], "{case}：60 s 內不得送 Enter");
+            // 打字的 console 也離開了：那半行還在 shell 裡；滿 60 s 由 actor 自己的期限喚醒。
+            let _ = h.request(SessionRequest::ConsoleDetach { client_id: "i468".into() });
+            h.settle("console 已離開");
+            assert_eq!(tx_since(&h, tx_before), [b"rm x".to_vec()], "{case}：console 離開後也不得提早送");
+            h.clock.advance(Duration::from_secs(10));
+            h.settle("60 s 期限");
+            // 先看 TX：查詢狀態本身也會喚醒 actor。
+            assert!(tx_since(&h, tx_before).len() > 1, "{case}：滿 60 s 要自己醒來送探測");
+            assert_ready_confirmed(&h);
+        }
+    }
 }
 
 #[test]
@@ -654,9 +711,35 @@ fn h3_typing_just_before_the_command_delays_only_the_probe() {
     let tx_before = tx_count(&h);
     h.inject_rx(BANNER);
     h.inject_rx(BOOT_DONE);
-    // 只推時鐘、不送 Tick：中止由 actor 自己的期限喚醒。
-    h.clock.advance(Duration::from_millis(3001));
-    h.settle("中止期限");
+    h.advance(Duration::from_secs(4));
+    assert_aborted(&h, &id);
+    h.advance(Duration::from_secs(50));
+    let sent = tx_since(&h, tx_before);
+    assert!(sent.is_empty(), "60 s 內不得送 Enter：{sent:?}");
+    h.advance(Duration::from_secs(10));
+    assert_ready_confirmed(&h);
+}
+
+#[test]
+fn h4_typing_sent_after_the_previous_command_does_not_delay_the_abort() {
+    let h = rig();
+    let console = h.attach_pty_console("i468");
+    let first = h.submit_with("true", |_| {});
+    h.wait_for("命令已寫出", |h| h.wal_tx_payloads().contains(&b"true\n".to_vec()));
+    console.push_input(b"\r");
+    h.settle("按鍵已進暫存");
+    h.inject_rx(b"true\r\n");
+    h.inject_rx(PROMPT);
+    h.wait_done(&first);
+    h.wait_for("按鍵已送出", |h| h.wal_tx_payloads().contains(&b"\r".to_vec()));
+    h.inject_rx(b"\r\n");
+    h.inject_rx(PROMPT);
+    h.advance(Duration::from_secs(1));
+    let id = start(&h, "tail -f /tmp/x", |_| {});
+    let tx_before = tx_count(&h);
+    h.inject_rx(BANNER);
+    h.inject_rx(BOOT_DONE);
+    h.advance(Duration::from_secs(4));
     assert_aborted(&h, &id);
     h.advance(Duration::from_secs(50));
     let sent = tx_since(&h, tx_before);
