@@ -1148,6 +1148,15 @@ entries:
     - cargo:sw-core::i355_orphan_input::i416_p3_cleaned_again_no_duplicate
     - cargo:sw-core::i355_orphan_input::i416_p4_stop_during_settlement
     - cargo:sw-core::i355_orphan_input::i416_two_consoles_cleaned_together
+    - cargo:sw-core::i485_input_exits::i493_expired_lease_does_not_run_only_the_second_half
+    - cargo:sw-core::i485_input_exits::i493_expiry_counts_from_departure_while_settling
+    - cargo:sw-core::i485_input_exits::i493_half_line_and_deferred_input_make_one_fragment
+    - cargo:sw-core::i485_input_exits::i493_half_line_is_recorded_when_released
+    - cargo:sw-core::i485_input_exits::i493_leaving_with_queued_input_sends_the_whole_line_or_nothing
+    - cargo:sw-core::i485_input_exits::i493_leaving_with_restored_and_queued_input_is_cut_once
+    - cargo:sw-core::i485_input_exits::i493_rejected_in_flight_input_of_a_departed_console_is_settled
+    - cargo:sw-core::i485_probe_input::i493_half_line_in_the_line_editor_is_recorded_when_leaving
+    - cargo:sw-core::i485_probe_input::i493_line_console_leaving_sends_the_whole_line_or_nothing
     owner_phase: P7
   bc:BC-29:
     nodeids:
@@ -1993,6 +2002,85 @@ entries:
     - cargo:sw-pal::process_ctl::spawn_daemon_detached_leaves_extra_handles_and_uses_cwd
     - cargo:sw-pal::process_ctl::spawn_daemon_detached_uses_null_stdio_and_cwd
     owner_phase: P7
+  bc:BC-57:
+    nodeids:
+    - cargo:sw-core::i483_enter_hold::i483_arbitration_gate_still_ignores_interactive_send
+    - cargo:sw-core::i483_enter_hold::i483_attached_reprobe_half_line_is_held
+    - cargo:sw-core::i483_enter_hold::i483_board_reboot_clears_the_half_line
+    - cargo:sw-core::i483_enter_hold::i483_boot_interrupt_key_holds_until_ctrl_u
+    - cargo:sw-core::i483_enter_hold::i483_com0com_half_line_is_held
+    - cargo:sw-core::i483_enter_hold::i483_continuous_typing_does_not_extend_reconfirm_deadline
+    - cargo:sw-core::i483_enter_hold::i483_half_line_flushed_after_aborted_command_is_held
+    - cargo:sw-core::i483_enter_hold::i483_half_line_is_held_after_another_console_takes_over
+    - cargo:sw-core::i483_enter_hold::i483_half_line_is_held_after_typist_leaves
+    - cargo:sw-core::i483_enter_hold::i483_hold_counts_from_actual_write
+    - cargo:sw-core::i483_enter_hold::i483_hold_does_not_follow_the_arbitration_gate
+    - cargo:sw-core::i483_enter_hold::i483_immediate_probe_after_aborted_command_is_not_held
+    - cargo:sw-core::i483_enter_hold::i483_interactive_send_with_agent_lease_is_held
+    - cargo:sw-core::i483_enter_hold::i483_interactive_send_with_human_lease_is_held
+    - cargo:sw-core::i483_enter_hold::i483_leased_console_is_held_even_after_enter
+    - cargo:sw-core::i483_enter_hold::i483_leased_pty_half_line_is_held
+    - cargo:sw-core::i483_enter_hold::i483_line_editor_full_line_is_not_held
+    - cargo:sw-core::i483_enter_hold::i483_line_end_bytes_release_the_hold
+    - cargo:sw-core::i483_enter_hold::i483_manual_recover_is_not_held
+    - cargo:sw-core::i483_enter_hold::i483_other_bytes_keep_the_line_open
+    - cargo:sw-core::i483_enter_hold::i483_own_enter_ends_the_line
+    - cargo:sw-core::i483_enter_hold::i483_pty_without_lease_half_line_is_held
+    - cargo:sw-core::i483_enter_hold::i483_reboot_recovery_deadline_applies_while_typing_is_stuck
+    - cargo:sw-core::i483_enter_hold::i483_reboot_recovery_finished_line_is_not_held
+    - cargo:sw-core::i483_enter_hold::i483_reboot_recovery_half_line_is_held_then_recovers
+    - cargo:sw-core::i483_enter_hold::i483_reboot_recovery_hold_is_capped
+    - cargo:sw-core::i483_enter_hold::i483_reboot_recovery_waits_for_queued_typing
+    - cargo:sw-core::sw_core::session_core::idle_deadline_tests::j483_finished_line_is_not_held
+    - cargo:sw-core::sw_core::session_core::idle_deadline_tests::j483_recovering_hold_is_not_reported_as_overdue
+    - cargo:sw-core::sw_core::session_core::idle_deadline_tests::j483_recovering_unfinished_line_at_deadline
+    - cargo:sw-core::sw_core::session_core::idle_deadline_tests::j483_unfinished_line_before_one_ns_and_at_deadline
+    - cargo:sw-core::sw_core::session_core::idle_deadline_tests::j483_unfinished_line_belongs_to_one_connection
+    - cargo:sw-core::sw_core::session_core::idle_deadline_tests::j483_unfinished_line_follows_what_was_written
+    - cargo:sw-core::sw_core::session_core::idle_deadline_tests::j483_unfinished_line_is_cleared_when_the_connection_ends
+    owner_phase: P7
+  bc:BC-58:
+    nodeids:
+    - cargo:sw-core::i485_input_exits::i485_command_end_does_not_write_for_a_replaced_owner
+    - cargo:sw-core::i485_input_exits::i485_departed_input_after_a_reboot_line_is_recorded
+    - cargo:sw-core::i485_input_exits::i485_departed_input_is_not_written_into_a_command_or_lease
+    - cargo:sw-core::i485_input_exits::i485_line_after_the_password_is_not_masked
+    - cargo:sw-core::i485_input_exits::i485_line_mode_echo_follows_the_password_line
+    - cargo:sw-core::i485_input_exits::i485_line_mode_is_unaffected_by_confirmation
+    - cargo:sw-core::i485_input_exits::i485_no_input_reaches_the_writer_during_confirmation
+    - cargo:sw-core::i485_input_exits::i485_nothing_leaves_the_queue_while_ready_is_being_confirmed
+    - cargo:sw-core::i485_input_exits::i485_password_mark_covers_one_line_and_whole_characters
+    - cargo:sw-core::i485_input_exits::i485_password_typed_in_pieces_stays_masked
+    - cargo:sw-core::i485_input_exits::i485_queued_replay_of_a_replaced_owner_releases_the_hold
+    - cargo:sw-core::i485_input_exits::i485_replay_revoked_by_self_test_is_resumed
+    - cargo:sw-core::i485_input_exits::i485_restored_replay_stays_ahead_of_queued_input
+    - cargo:sw-core::i485_input_exits::i485_revoked_replay_after_takeover_goes_to_the_line_editor
+    - cargo:sw-core::i485_input_exits::i485_revoked_replay_is_not_left_waiting_for_a_key
+    - cargo:sw-core::i485_input_exits::i485_segments_keep_order_across_a_revoked_replay
+    - cargo:sw-core::i485_probe_input::i485_agent_lease_opened_before_confirmation
+    - cargo:sw-core::i485_probe_input::i485_cleared_input_does_not_come_back
+    - cargo:sw-core::i485_probe_input::i485_cleared_input_is_not_sent
+    - cargo:sw-core::i485_probe_input::i485_input_cleared_by_reconnect_does_not_come_back
+    - cargo:sw-core::i485_probe_input::i485_input_is_not_written_into_a_running_command
+    - cargo:sw-core::i485_probe_input::i485_interactive_open_is_busy_while_ready_is_being_confirmed
+    - cargo:sw-core::i485_probe_input::i485_interactive_open_works_after_confirmation
+    - cargo:sw-core::i485_probe_input::i485_queued_input_is_not_written_into_an_agent_lease
+    - cargo:sw-core::i485_probe_input::i485_queued_input_sent_once_after_takeover
+    - cargo:sw-core::i485_probe_input::i485_queued_input_waits_for_agent_lease
+    - cargo:sw-core::i485_probe_input::i485_queued_input_waits_for_running_command
+    - cargo:sw-core::i485_probe_input::i485_rejected_in_flight_input_sent_once_after_takeover
+    - cargo:sw-core::i485_probe_input::i485_rejected_input_stays_ahead_of_later_typing
+    - cargo:sw-core::i485_probe_input::i485_typed_input_sent_once_after_attached_console_leaves
+    - cargo:sw-core::i485_probe_input::i485_typed_input_sent_once_after_console_attach
+    - cargo:sw-core::i485_probe_input::i485_typed_input_sent_once_after_lease_closed
+    - cargo:sw-core::i485_probe_input::i485_typed_input_sent_once_without_ownership_change
+    - cargo:sw-core::i485_probe_input::i485_typing_across_takeover_stays_in_one_piece
+    - cargo:sw-core::i485_probe_input::i485_typing_during_an_aborted_command_keeps_order
+    - cargo:sw-core::i485_probe_input::i485_typist_leaving_drops_half_line_with_record
+    - cargo:sw-core::i485_probe_input::i485_whole_line_under_another_lease_leaves_a_record
+    - cargo:sw-core::i485_probe_input::i493_half_line_in_the_line_editor_is_recorded_when_leaving
+    - cargo:sw-core::i485_probe_input::i493_line_console_leaving_sends_the_whole_line_or_nothing
+    owner_phase: P7
   bc:BC-59:
     nodeids:
     - cargo:sw-core::i462_bg_capture_close::i462_error_capture_keeps_error
@@ -2012,6 +2100,26 @@ entries:
     - cargo:sw-core::i480_nonce_reprobe::i480_manual_attach_after_exhausted
     - cargo:sw-core::i480_nonce_reprobe::i480_never_shell_stops_after_budget
     - cargo:sw-core::i480_nonce_reprobe::i480_silent_boot_then_shell_recovers
+    owner_phase: P7
+  bc:BC-61:
+    nodeids:
+    - cargo:sw-core::i492_line_leftover::i492_first_key_after_takeover_applies_to_the_half_line
+    - cargo:sw-core::i492_line_leftover::i492_half_line_from_before_a_reboot_is_dropped_with_record
+    - cargo:sw-core::i492_line_leftover::i492_half_line_is_dropped_after_any_invalidation
+    - cargo:sw-core::i492_line_leftover::i492_half_line_of_promoted_console_is_sent_with_the_rest
+    - cargo:sw-core::i492_line_leftover::i492_half_line_typed_during_agent_lease_is_sent_with_the_rest
+    - cargo:sw-core::i492_line_leftover::i492_half_line_typed_during_command_is_sent_with_the_rest
+    - cargo:sw-core::i492_line_leftover::i492_half_line_waits_for_the_next_command
+    - cargo:sw-core::i492_line_leftover::i492_half_typed_password_stays_masked
+    - cargo:sw-core::i492_line_leftover::i492_half_typed_password_stays_masked_after_the_prompt_closes
+    - cargo:sw-core::i492_line_leftover::i492_line_mode_is_unchanged
+    - cargo:sw-core::i492_line_leftover::i492_overflowed_line_does_not_swallow_the_next_line
+    - cargo:sw-core::i492_line_leftover::i492_queued_input_keeps_order_across_repeated_takeovers
+    - cargo:sw-core::i492_line_leftover::i492_takeover_during_ready_confirmation_keeps_order
+    - cargo:sw-core::i485_input_exits::i485_line_after_the_password_is_not_masked
+    - cargo:sw-core::i485_input_exits::i485_line_mode_echo_follows_the_password_line
+    - cargo:sw-core::i485_input_exits::i485_password_mark_covers_one_line_and_whole_characters
+    - cargo:sw-core::i485_input_exits::i485_password_typed_in_pieces_stays_masked
     owner_phase: P7
   bc:DF-01:
     nodeids:
@@ -4988,8 +5096,11 @@ l1_only_approvals:
   "bc:BC-54": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-54 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-55": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-55 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-56": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-56 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-57": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-57 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-58": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-58 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-59": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-59 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-60": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-60 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-61": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-61 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
