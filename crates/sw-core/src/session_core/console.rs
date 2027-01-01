@@ -581,8 +581,33 @@ impl SessionCore {
     /// 放回暫存最前面；放不回去的（超過上限、輸入已作廢）逐筆記錄，不得無聲消失。
     fn put_back(&mut self, items: Vec<(ClassifiedReplay, u64)>, fx: &mut Vec<Effect>) {
         let epoch = self.generations.input_epoch;
+        // 合併後的最後一個 byte：已在暫存裡的排在放回的後面。
+        let mut last_bytes = std::collections::BTreeMap::new();
+        for (item, _) in &items {
+            let stored = self.human.deferred_mut().bytes_for(&item.replay.client_id).last().copied();
+            if let Some(last) = stored.or(item.replay.bytes.last().copied()) {
+                last_bytes.insert(item.replay.client_id.clone(), last);
+            }
+        }
         for (drop, reason) in self.human.deferred_mut().restore_classified_front(items, epoch) {
             self.record_orphan_drop(&drop, reason, fx);
+            let live = self.human.is_live(&drop.client_id, drop.client_lifetime);
+            if reason == "deferred_overflow" && live {
+                let last = last_bytes.get(&drop.client_id).copied();
+                self.drop_overflowed_line(&drop.client_id, last, fx);
+            }
+        }
+    }
+
+    /// issue 498：暫存超過上限整段清掉時，行編輯器裡同一行的前半段一起丟。最後一行還沒打完，之後打的（或已在寫入排隊的）
+    /// 是它的後半段，也屬於這一行。
+    fn drop_overflowed_line(&mut self, client_id: &str, last_byte: Option<u8>, fx: &mut Vec<Effect>) {
+        self.drop_line_front(client_id, "deferred_overflow", fx);
+        if matches!(last_byte, Some(b'\r' | b'\n' | 0x03 | 0x15)) {
+            return;
+        }
+        if let Some(console) = self.human.consoles.get_mut(client_id) {
+            console.line.discard_rest_of_line();
         }
     }
 
@@ -2093,14 +2118,7 @@ impl SessionCore {
         let overflowed = matches!(outcome, DeferOutcome::Overflowed { .. });
         self.defer_outcome_warn(client_id, outcome, fx);
         if overflowed {
-            self.drop_line_front(client_id, "deferred_overflow", fx);
-            // issue 498：最後這一行還沒打完，之後打的（或已在寫入排隊的）是它的後半段。
-            let line_ended = matches!(bytes.last(), Some(b'\r' | b'\n' | 0x03 | 0x15));
-            if !line_ended {
-                if let Some(console) = self.human.consoles.get_mut(client_id) {
-                    console.line.discard_rest_of_line();
-                }
-            }
+            self.drop_overflowed_line(client_id, bytes.last().copied(), fx);
         }
     }
 

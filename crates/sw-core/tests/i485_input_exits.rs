@@ -1860,6 +1860,31 @@ fn i485_recover_that_never_starts_sends_stored_input() {
     }
 }
 
+/// 補送被擋下，放回暫存時才超過上限：同一行之後打的部分一起丟；最後一行已經按過 Enter 時，下一行不受影響。
+#[test]
+fn i498_full_buffer_on_the_way_back_drops_the_rest_of_the_line() {
+    for (last, kept) in [(b'x', "uptime\r"), (b'\r', "tail\ruptime\r")] {
+        let mut h = core();
+        let (_, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 1")));
+        let op = op_of(&fx).expect("前提");
+        stream(&mut h, "c1");
+        h.input("c1", &[b'y'; 1000]);
+        finish(&mut h, op);
+        let (_, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 2")));
+        let op = op_of(&fx).expect("前提");
+        let mut typed = vec![b'x'; sw_proto::constants::DEFERRED_INPUT_MAX_BYTES - 10];
+        *typed.last_mut().unwrap() = last;
+        h.input("c1", &typed);
+        let sent = human_txs(&finish(&mut h, op));
+        assert_eq!(sent.first().map(|tx| tx.1.len()), Some(typed.len() + 1000), "前提：合成一行補送");
+        reject(&mut h, FenceReject::Frozen);
+        assert_eq!(h.deferred_len("c1"), 0, "前提：放回時超過上限而清掉");
+        h.input("c1", b"tail\r");
+        h.input("c1", b"uptime\r");
+        assert_eq!(write_all(&mut h), kept, "最後打的是 {last:?}");
+    }
+}
+
 /// 在途的字被擋下放回暫存，接著輪到排隊中的字時超過上限：同一行還在排隊的後半段也一起丟，下一行不受影響。
 #[test]
 fn i498_full_buffer_also_drops_the_queued_rest_of_the_line() {
