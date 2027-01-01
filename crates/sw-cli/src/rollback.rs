@@ -559,10 +559,21 @@ pub struct BackupSet {
 }
 
 pub fn backup_state(
-    ctx: &CliCtx,
+    ctx: &mut CliCtx,
     root: &InstallRoot,
     dir: &Path,
     sup: SupervisorSnapshot,
+) -> Result<BackupSet, LayoutError> {
+    backup_state_before(ctx, root, dir, sup, None)
+}
+
+/// `rolling_back_to`：這次動作是退回時，要還原的那一份備份。
+fn backup_state_before(
+    ctx: &mut CliCtx,
+    root: &InstallRoot,
+    dir: &Path,
+    sup: SupervisorSnapshot,
+    rolling_back_to: Option<&Path>,
 ) -> Result<BackupSet, LayoutError> {
     let dir = dir.to_path_buf();
     let partial = PathBuf::from(format!("{}.partial", dir.display()));
@@ -616,7 +627,7 @@ pub fn backup_state(
             return Err(layout_io(registered.unwrap_or(&unit_path), "監管狀態存在但找不到已註冊的 systemd unit"));
         }
     }
-    backup_assets(ctx, &partial, &mut files)?;
+    backup_assets(ctx, &partial, rolling_back_to, &mut files)?;
     crash_if("backup_started:after_config_copy");
 
     let mut manifest = PyDict::new();
@@ -639,39 +650,80 @@ pub fn backup_state(
 
 const ASSETS_RECORD: &str = "assets.json";
 
-/// issue 486：備份內一併保存的 wrapper 與 skill 檔。
+// issue 486：wrapper 與 skill 檔的備份與還原。
+//
+// 備份在動手前建立，每個檔案記兩件事：動手前有沒有（有就連內容一起存）、這次動作要寫進去的內容雜湊（`installed_sha256`）。
+// - 失敗後的自動還原：一律回到備份記下的樣子，不猜磁碟上的內容是誰寫的（可能只寫到一半）。還原不了的只說明，不擋 daemon 重啟。
+// - 使用者要求的退回：不先寫入內嵌檔案，直接看磁碟。內容就是當初寫進去的（或已被刪掉）才換回舊版；不同就是使用者改過，原封不動並說明。
+//   判斷用備份記下的雜湊，不用目前這支 CLI 的內嵌內容：退回可能由別的版本執行。
+
+/// 備份內一併保存的 wrapper 與 skill 檔。
 struct AssetItem {
     /// 備份內相對路徑（`assets/` 之下）與 assets.json 的 id。
     id: String,
     path: PathBuf,
+    /// skill 連結不能用 symlink 時是整份複製，agent 讀的是這一份。
+    agent_copy: Option<PathBuf>,
     wrapper: bool,
     embedded: &'static [u8],
+}
+
+/// assets.json 的一筆。
+struct AssetRecord {
+    id: String,
+    present: bool,
+    installed_sha256: Option<String>,
 }
 
 fn asset_items(ctx: &CliCtx<'_>) -> (crate::setup_cmd::UserDirs, Vec<AssetItem>) {
     let home = crate::setup_cmd::home_dir(ctx);
     let dirs = crate::setup_cmd::user_dirs(&ctx.env, &home);
+    let link = &dirs.agents_skill_link;
+    let copied = ctx.p.fs.is_dir(link) && matches!(ctx.p.fs.read_link(link), Ok(None));
     let mut items = Vec::new();
     if ctx.p.caps.console_kind == sw_pal::ConsoleKind::Pty {
         for (source, dest) in crate::assets::WRAPPER_MAP {
             let Some(asset) = crate::assets::TOOL_ASSETS.iter().find(|asset| asset.rel.strip_prefix("tools/") == Some(*source)) else { continue; };
-            items.push(AssetItem { id: format!("wrapper/{dest}"), path: dirs.bin.join(dest), wrapper: true, embedded: asset.bytes });
+            items.push(AssetItem { id: format!("wrapper/{dest}"), path: dirs.bin.join(dest), agent_copy: None, wrapper: true, embedded: asset.bytes });
         }
     }
     for asset in crate::assets::SKILL_ASSETS {
         let Some(name) = asset.rel.strip_prefix("skill/") else { continue; };
-        items.push(AssetItem { id: format!("skill/{name}"), path: dirs.data.join("skill").join(name), wrapper: false, embedded: asset.bytes });
+        items.push(AssetItem {
+            id: format!("skill/{name}"),
+            path: dirs.data.join("skill").join(name),
+            agent_copy: copied.then(|| link.join(name)),
+            wrapper: false,
+            embedded: asset.bytes,
+        });
     }
     (dirs, items)
 }
 
-fn backup_assets(ctx: &CliCtx<'_>, partial: &Path, files: &mut Vec<(String, PathBuf)>) -> Result<(), LayoutError> {
+fn read_asset(ctx: &CliCtx<'_>, path: &Path) -> Result<Option<Vec<u8>>, String> {
+    if !ctx.p.fs.exists(path) {
+        return Ok(None);
+    }
+    ctx.p.fs.read(path).map(Some).map_err(|error| format!("讀取 {} 失敗：{}", path.display(), error.py_message))
+}
+
+fn backup_assets(ctx: &mut CliCtx<'_>, partial: &Path, rolling_back_to: Option<&Path>, files: &mut Vec<(String, PathBuf)>) -> Result<(), LayoutError> {
     let (_, items) = asset_items(ctx);
+    let restoring = rolling_back_to.map(|backup| (backup, read_asset_records(ctx, backup).ok().flatten().unwrap_or_default()));
     let mut records = Vec::new();
     for item in &items {
-        let present = ctx.p.fs.exists(&item.path);
-        if present {
-            let bytes = ctx.p.fs.read(&item.path).map_err(|error| layout_io(&item.path, error.py_message))?;
+        // 有複製的那一份就存那一份：agent 實際讀的是它。
+        let source = item.agent_copy.as_deref().filter(|path| ctx.p.fs.exists(path)).unwrap_or(&item.path);
+        let current = match read_asset(ctx, source) {
+            Ok(current) => current,
+            Err(message) => {
+                // 讀不到（例如是目錄、沒有權限）就不記，之後也不會動它；不讓它擋住整個升級。
+                let _ = ctx.io.err_str(&format!("serialwrap setup: 無法備份，退回時不會處理這個檔案：{message}\n"));
+                continue;
+            }
+        };
+        let present = current.is_some();
+        if let Some(bytes) = current {
             let target = partial.join("assets").join(&item.id);
             if let Some(parent) = target.parent() {
                 ctx.p.fs.mkdirs(parent).map_err(|error| layout_io(parent, error.py_message))?;
@@ -680,8 +732,16 @@ fn backup_assets(ctx: &CliCtx<'_>, partial: &Path, files: &mut Vec<(String, Path
             ctx.p.fs.sync_file(&target).map_err(|error| layout_io(&target, error.py_message))?;
             files.push((format!("assets/{}", item.id), target));
         }
+        let installed = match &restoring {
+            None => Some(sw_proto::digest::sha256_hex(item.embedded)),
+            Some((backup, records)) => match records.iter().find(|record| record.id == item.id) {
+                Some(record) if record.present => hash_path(ctx, &backup.join("assets").join(&item.id)).ok(),
+                _ => None,
+            },
+        };
         records.push(PyValue::Dict(PyDict::from_pairs(vec![
             ("id".into(), PyValue::Str(item.id.clone())),
+            ("installed_sha256".into(), installed.map_or(PyValue::Null, PyValue::Str)),
             ("present".into(), PyValue::Bool(present)),
         ])));
     }
@@ -694,79 +754,120 @@ fn backup_assets(ctx: &CliCtx<'_>, partial: &Path, files: &mut Vec<(String, Path
     Ok(())
 }
 
-/// 還原前先記下目前內容：rollback 的 `materialize_assets` 會先以內嵌資產覆寫，之後才能判斷使用者是否改過。
-fn capture_assets(ctx: &CliCtx<'_>) -> Result<Vec<Option<Vec<u8>>>, String> {
-    let (_, items) = asset_items(ctx);
-    items.iter().map(|item| {
-        if ctx.p.fs.exists(&item.path) {
-            ctx.p.fs.read(&item.path).map(Some).map_err(|error| format!("讀取 {} 失敗：{}", item.path.display(), error.py_message))
-        } else {
-            Ok(None)
-        }
-    }).collect()
-}
-
-/// 自備份還原 wrapper 與 skill；備份沒有 `assets.json` 時回 `Ok(false)`（不動任何檔案）。
-fn restore_assets(ctx: &mut CliCtx<'_>, backup: &Path, captured: Option<&[Option<Vec<u8>>]>) -> Result<bool, String> {
-    let record_path = backup.join(ASSETS_RECORD);
-    if !ctx.p.fs.exists(&record_path) {
-        return Ok(false);
+/// 備份沒有 assets.json（由先前版本建立）時回 `Ok(None)`。
+fn read_asset_records(ctx: &CliCtx<'_>, backup: &Path) -> Result<Option<Vec<AssetRecord>>, String> {
+    let path = backup.join(ASSETS_RECORD);
+    if !ctx.p.fs.exists(&path) {
+        return Ok(None);
     }
-    let text = ctx.p.fs.read(&record_path).map_err(|error| format!("讀取 {} 失敗：{}", record_path.display(), error.py_message))?;
+    let text = ctx.p.fs.read(&path).map_err(|error| format!("讀取 {} 失敗：{}", path.display(), error.py_message))?;
     let parsed = pyjson::loads(&String::from_utf8_lossy(&text)).map_err(|error| error.to_string())?;
     let PyValue::Dict(record) = parsed else { return Err("assets.json 頂層必須為物件".into()); };
-    let Some(PyValue::List(records)) = record.get("items") else { return Err("assets.json 缺少 items 清單".into()); };
-    let (dirs, items) = asset_items(ctx);
-    let mut wanted = Vec::new();
-    for entry in records {
-        let Some(entry) = dict_value(Some(entry)) else { return Err("assets.json items 項目必須為物件".into()); };
-        let id = string_field(entry, "id")?;
-        let present = required_bool_field(entry, "present")?;
-        let Some(index) = items.iter().position(|item| item.id == id) else {
-            // 備份由別的版本建立、多了本版不認得的檔案：不讓它擋住整個退回。
-            let _ = ctx.io.err_str(&format!("serialwrap setup: 略過備份內本版不認得的檔案：{id}\n"));
-            continue;
-        };
-        wanted.push((index, present));
-    }
-    for (index, present) in wanted {
-        let item = &items[index];
-        let current = match captured {
-            Some(captured) => captured.get(index).cloned().flatten(),
-            None if ctx.p.fs.exists(&item.path) => Some(ctx.p.fs.read(&item.path).map_err(|error| format!("讀取 {} 失敗：{}", item.path.display(), error.py_message))?),
-            None => None,
-        };
-        let previous = if present {
-            let source = backup.join("assets").join(&item.id);
-            Some(ctx.p.fs.read(&source).map_err(|error| format!("讀取備份 {} 失敗：{}", source.display(), error.py_message))?)
+    let Some(PyValue::List(entries)) = record.get("items") else { return Err("assets.json 缺少 items 清單".into()); };
+    entries.iter().map(|entry| {
+        let Some(entry) = dict_value(Some(entry)) else { return Err("assets.json items 項目必須為物件".to_string()); };
+        Ok(AssetRecord {
+            id: string_field(entry, "id")?,
+            present: required_bool_field(entry, "present")?,
+            installed_sha256: optional_string_field(entry, "installed_sha256")?,
+        })
+    }).collect::<Result<Vec<_>, _>>().map(Some)
+}
+
+/// 把一個檔案換成備份記下的樣子；已經一樣就不碰（也不改權限）。
+fn put_asset(ctx: &CliCtx<'_>, item: &AssetItem, previous: Option<&[u8]>) -> Result<(), String> {
+    let exists = ctx.p.fs.exists(&item.path);
+    let Some(bytes) = previous else {
+        return if exists {
+            ctx.p.fs.remove_file(&item.path).map_err(|error| format!("移除 {} 失敗：{}", item.path.display(), error.py_message))
         } else {
-            None
+            Ok(())
         };
-        // 升級時寫的是本版內嵌內容；目前內容不同，就是使用者在升級後改過：保留（rollback 的 materialize 可能已覆寫，補回原內容）。
-        // 失敗後的自動還原沒有 `captured`：備份是動手前才做的，磁碟上的可能是做到一半寫的，有備份就以備份為準。
-        let trusted = captured.is_some() || previous.is_none();
-        let edited = current.filter(|bytes| trusted && bytes != item.embedded && previous.as_ref() != Some(bytes));
-        if edited.is_some() {
-            let _ = ctx.io.err_str(&format!("serialwrap setup: 保留升級後改過的檔案，未換回舊版內容：{}\n", item.path.display()));
-        }
-        let Some(bytes) = edited.or(previous) else {
-            if ctx.p.fs.exists(&item.path) {
-                ctx.p.fs.remove_file(&item.path).map_err(|error| format!("移除 {} 失敗：{}", item.path.display(), error.py_message))?;
-            }
-            continue;
-        };
-        let on_disk = if ctx.p.fs.exists(&item.path) { ctx.p.fs.read(&item.path).ok() } else { None };
-        if on_disk.as_deref() != Some(bytes.as_slice()) {
-            crate::setup_cmd::write_asset(ctx, &item.path, &bytes).map_err(|error| format!("{error:?}"))?;
-        }
-        if item.wrapper {
-            ctx.p.fs.set_mode(&item.path, 0o755).map_err(|error| format!("設定 wrapper 權限 {} 失敗：{}", item.path.display(), error.py_message))?;
-        }
+    };
+    if exists && ctx.p.fs.read(&item.path).is_ok_and(|current| current == bytes) {
+        return Ok(());
     }
+    crate::setup_cmd::write_asset(ctx, &item.path, bytes).map_err(|error| format!("{error:?}"))?;
+    if item.wrapper {
+        ctx.p.fs.set_mode(&item.path, 0o755).map_err(|error| format!("設定 wrapper 權限 {} 失敗：{}", item.path.display(), error.py_message))?;
+    }
+    Ok(())
+}
+
+fn relink_restored_skill(ctx: &mut CliCtx<'_>, dirs: &crate::setup_cmd::UserDirs) -> Result<(), String> {
     let skill_dir = dirs.data.join("skill");
     ctx.p.fs.mkdirs(&skill_dir).map_err(|error| format!("建立 skill 目錄 {} 失敗：{}", skill_dir.display(), error.py_message))?;
-    crate::setup_cmd::relink_skill(ctx, &dirs, &skill_dir).map_err(|error| format!("{error:?}"))?;
-    Ok(true)
+    crate::setup_cmd::relink_skill(ctx, dirs, &skill_dir).map(|_| ()).map_err(|error| format!("{error:?}"))
+}
+
+fn backed_up_asset(ctx: &CliCtx<'_>, backup: &Path, record: &AssetRecord) -> Result<Option<Vec<u8>>, String> {
+    if !record.present {
+        return Ok(None);
+    }
+    let source = backup.join("assets").join(&record.id);
+    ctx.p.fs.read(&source).map(Some).map_err(|error| format!("讀取備份 {} 失敗：{}", source.display(), error.py_message))
+}
+
+/// 使用者要求的退回：換回舊版的 wrapper 與 skill，改過的保留。
+fn roll_back_assets(ctx: &mut CliCtx<'_>, backup: &Path) -> Result<(), String> {
+    let Some(records) = read_asset_records(ctx, backup)? else {
+        let _ = ctx.io.err_str("serialwrap setup: 上一版備份沒有 assets.json（由先前版本建立），wrapper 與 skill 維持目前內容\n");
+        return Ok(());
+    };
+    let (dirs, items) = asset_items(ctx);
+    for record in &records {
+        let Some(item) = items.iter().find(|item| item.id == record.id) else {
+            // 備份由別的版本建立、多了本版不認得的檔案：不讓它擋住整個退回。
+            let _ = ctx.io.err_str(&format!("serialwrap setup: 略過備份內本版不認得的檔案：{}\n", record.id));
+            continue;
+        };
+        let previous = backed_up_asset(ctx, backup, record)?;
+        let edited = |bytes: &Vec<u8>| previous.as_ref() != Some(bytes) && record.installed_sha256.as_deref() != Some(&sw_proto::digest::sha256_hex(bytes));
+        let copy = item.agent_copy.as_deref().map_or(Ok(None), |path| read_asset(ctx, path));
+        let (copy, current) = match (copy, read_asset(ctx, &item.path)) {
+            (Ok(copy), Ok(current)) => (copy, current),
+            (Err(message), _) | (_, Err(message)) => {
+                let _ = ctx.io.err_str(&format!("serialwrap setup: 未換回舊版內容：{message}\n"));
+                continue;
+            }
+        };
+        let kept = if let Some(bytes) = copy.filter(edited) {
+            // 連結稍後會整份重建，改過的內容要先寫回來源，才不會被蓋掉。
+            crate::setup_cmd::write_asset(ctx, &item.path, &bytes).map_err(|error| format!("{error:?}"))?;
+            item.agent_copy.as_deref()
+        } else {
+            current.filter(edited).map(|_| item.path.as_path())
+        };
+        match kept {
+            Some(path) => {
+                let _ = ctx.io.err_str(&format!("serialwrap setup: 保留升級後改過的檔案，未換回舊版內容：{}\n", path.display()));
+            }
+            None => put_asset(ctx, item, previous.as_deref())?,
+        }
+    }
+    relink_restored_skill(ctx, &dirs)
+}
+
+/// 失敗後的自動還原：wrapper 與 skill 回到動手前的樣子。逐項處理，做不到的只說明。
+fn revert_assets(ctx: &mut CliCtx<'_>, backup: &Path) {
+    let mut problems = Vec::new();
+    match read_asset_records(ctx, backup) {
+        Ok(None) => return,
+        Ok(Some(records)) => {
+            let (dirs, items) = asset_items(ctx);
+            for record in &records {
+                let Some(item) = items.iter().find(|item| item.id == record.id) else { continue; };
+                if let Err(message) = backed_up_asset(ctx, backup, record).and_then(|previous| put_asset(ctx, item, previous.as_deref())) {
+                    problems.push(message);
+                }
+            }
+            problems.extend(relink_restored_skill(ctx, &dirs).err());
+        }
+        Err(message) => problems.push(message),
+    }
+    for message in problems {
+        let _ = ctx.io.err_str(&format!("serialwrap setup: 自動還原時無法換回 wrapper 或 skill（不影響 daemon 還原）：{message}\n"));
+    }
 }
 
 pub fn restore_backup(
@@ -2244,7 +2345,7 @@ fn execute_change_with_restore(
     journal.backup_dir = Some(backup_dir.to_string_lossy().into_owned());
     if let Err(error) = write_journal(ctx, &root, &journal) { return journal_failure(report, StepName::BackupAndSwitch, "backup_started", error); }
     crash_if("backup_started:before_effect");
-    let backup = match backup_state(ctx, &root, &backup_dir, sup.clone()) {
+    let backup = match backup_state_before(ctx, &root, &backup_dir, sup.clone(), restore_previous.map(|set| set.dir.as_path())) {
         Ok(backup) => backup,
         Err(error) => {
             let mut failed = layout_failure(op, from.clone(), manifest.bundle_version.clone(), StepName::BackupAndSwitch, "update_journal", error);
@@ -2344,24 +2445,12 @@ fn execute_change_with_restore(
     };
     let home = crate::setup_cmd::home_dir(ctx);
     let dirs = crate::setup_cmd::user_dirs(&ctx.env, &home);
-    let captured_assets = if restore_previous.is_some() {
-        match capture_assets(ctx) {
-            Ok(captured) => Some(captured),
-            Err(message) => {
-                let failure = OpFailure {
-                    code: ErrorCode::InternalError.as_str(),
-                    phase: "update_start_and_verify",
-                    reason: Some("asset_materialization_failed"),
-                    message: Some(format!("讀取目前 wrapper 與 skill 失敗：{message}")),
-                    detail: PyDict::new(),
-                };
-                return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
-            }
-        }
-    } else {
-        None
+    // 退回不寫入內嵌的 wrapper 與 skill，只處理 profile；那些檔案由備份換回（見 `roll_back_assets`）。
+    let materialized = match restore_previous {
+        Some(_) => crate::setup_cmd::materialize_profiles(ctx, &dirs, false).map(|_| ()),
+        None => crate::setup_cmd::materialize_assets(ctx, &dirs, false).map(|_| ()),
     };
-    if let Err(error) = crate::setup_cmd::materialize_assets(ctx, &dirs, false) {
+    if let Err(error) = materialized {
         let failure = OpFailure {
             code: ErrorCode::InternalError.as_str(),
             phase: "update_start_and_verify",
@@ -2371,23 +2460,15 @@ fn execute_change_with_restore(
         };
         return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
     }
-    if let (Some(previous_backup), Some(captured)) = (restore_previous, captured_assets.as_deref()) {
-        match restore_assets(ctx, &previous_backup.dir, Some(captured)) {
-            Ok(true) => {}
-            Ok(false) => {
-                let _ = ctx.io.err_str("serialwrap setup: 上一版備份沒有 assets.json（由先前版本建立），wrapper 與 skill 維持目前內容\n");
-            }
-            Err(message) => {
-                let failure = OpFailure {
-                    code: ErrorCode::InternalError.as_str(),
-                    phase: "update_start_and_verify",
-                    reason: Some("asset_materialization_failed"),
-                    message: Some(format!("還原 wrapper 與 skill 失敗：{message}")),
-                    detail: PyDict::new(),
-                };
-                return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
-            }
-        }
+    if let Some(Err(message)) = restore_previous.map(|previous| roll_back_assets(ctx, &previous.dir)) {
+        let failure = OpFailure {
+            code: ErrorCode::InternalError.as_str(),
+            phase: "update_start_and_verify",
+            reason: Some("asset_materialization_failed"),
+            message: Some(format!("還原 wrapper 與 skill 失敗：{message}")),
+            detail: PyDict::new(),
+        };
+        return revert_after_failure(ctx, root, journal, original, backup, report, StepName::BackupAndSwitch, failure, &mut held, with_sudo, target_mode);
     }
     if op == "install" {
         let home = crate::setup_cmd::home_dir(ctx);
@@ -4374,7 +4455,7 @@ fn restore_original(ctx: &mut CliCtx<'_>, root: &InstallRoot, journal: &mut Jour
     let _ = original;
     progress.entries = true;
     if let Some(backup) = backup {
-        restore_assets(ctx, backup, None)?;
+        revert_assets(ctx, backup);
     }
     Ok(())
 }

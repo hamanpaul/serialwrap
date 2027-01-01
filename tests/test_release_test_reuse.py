@@ -103,7 +103,8 @@ def test_full_tests_without_a_usable_record(lookup, artifacts):
 def test_record_must_come_from_the_pull_request_tests(lookup, run):
     runs = {} if run is None else {"700": run}
     assert lookup([_artifact()], runs=runs) == "reuse=false\n"
-    assert lookup([_artifact(), _artifact(701)], runs={**runs, "701": PR_TESTS}) == "reuse=true\n"
+    newest = {} if run is None else {"701": run}
+    assert lookup([_artifact(701), _artifact()], runs={**newest, "700": PR_TESTS}) == "reuse=true\n", "最新的不能用時，往前找"
 
 
 @pytest.mark.process_rpc

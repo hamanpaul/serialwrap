@@ -394,11 +394,12 @@ pub(crate) fn relink_skill(
     Ok(skill_link_kind)
 }
 
-pub fn materialize_assets(
+/// 補上缺少的 profile 並遷移既有的；回傳 profile 目錄。
+pub(crate) fn materialize_profiles(
     ctx: &mut CliCtx<'_>,
     dirs: &UserDirs,
     force: bool,
-) -> Result<MaterializeReport, SetupError> {
+) -> Result<PathBuf, SetupError> {
     let profiles = dirs.config.join("profiles");
     ctx.p.fs.mkdirs(&profiles).map_err(|error| {
         SetupError::Io(format!(
@@ -457,6 +458,15 @@ pub fn materialize_assets(
         write_asset(ctx, &dest, asset.bytes)?;
     }
     migrate_managed_profiles(ctx, &profiles)?;
+    Ok(profiles)
+}
+
+pub fn materialize_assets(
+    ctx: &mut CliCtx<'_>,
+    dirs: &UserDirs,
+    force: bool,
+) -> Result<MaterializeReport, SetupError> {
+    let profiles = materialize_profiles(ctx, dirs, force)?;
 
     let skill_dir = dirs.data.join("skill");
     ctx.p.fs.mkdirs(&skill_dir).map_err(|error| {
