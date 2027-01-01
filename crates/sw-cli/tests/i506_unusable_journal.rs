@@ -268,6 +268,8 @@ fn follow_the_steps(mode: &str, point: &str, full_bundle: bool) {
     std::fs::rename(journal_path(&t), t.install_root().join("install-journal.json.bad")).unwrap();
     // 真實的 systemd 與工作排程：中斷後服務停用、未執行；工作排程沒有 drop-in，停用本身就是暫停。
     t.service().set_model(Some(false), false);
+    // 撤銷暫停設定時會依紀錄恢復開機啟動（真實 systemd 的 enable），測試台預設不動模型，這裡開啟。
+    t.service().set_release_restores_enabled(true);
     if mode == "windows-task" {
         t.service().hold_signal().store(false, Ordering::SeqCst);
     }

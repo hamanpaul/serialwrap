@@ -2081,6 +2081,57 @@ fn check_console_ports(ctx: &mut CliCtx) -> Option<Check> {
     console_ports_check(&cfg, port, sessions.map(Vec::as_slice))
 }
 
+/// `install_journal`（issue 506，非 advisory；只在有安裝日誌或殘留的暫停設定時才附加，一般安裝沒有這一項）。
+///
+/// 唯讀：探測安裝鎖只做不等待的取得並立刻釋放，鎖檔不存在時不建立。
+#[cold]
+fn check_install_journal(ctx: &mut CliCtx) -> Option<Check> {
+    let root = install_layout::resolve_install_root(ctx);
+    let journal = root.root.join("install-journal.json");
+    if !ctx.p.fs.exists(&journal) {
+        let mode = crate::rollback::orphan_autostart_hold_mode(ctx)?;
+        let sudo = if mode == sw_pal::service_ctl::SupervisionMode::SystemdSystem { " --with-sudo" } else { "" };
+        return Some(basic_check(
+            "install_journal",
+            false,
+            Cow::Owned(format!("沒有安裝日誌，但 {} 的暫停設定（90-serialwrap-update-hold.conf）仍在，服務不會被拉起（上次升級或切換中斷後殘留）", mode.as_str())),
+            &format!("執行 `serialwrap setup{sudo}` 移除殘留的暫停設定並恢復開機啟動，再執行 `serialwrap service start`"),
+        ));
+    }
+    let lock = root.root.join(".install.lock");
+    let held_elsewhere = ctx.p.fs.exists(&lock)
+        && match ctx.p.fs.file_lock_exclusive(&lock, false) {
+            Ok(guard) => {
+                drop(guard);
+                false
+            }
+            Err(error) => error.kind == PalErrorKind::WouldBlock,
+        };
+    let path = journal.display().to_string();
+    if held_elsewhere {
+        return Some(basic_check(
+            "install_journal",
+            true,
+            Cow::Owned(format!("安裝日誌 {path} 存在，別的行程正持有安裝鎖：升級或退回進行中")),
+            "",
+        ));
+    }
+    Some(match crate::rollback::inspect_journal(ctx, &journal) {
+        Ok(step) => basic_check(
+            "install_journal",
+            false,
+            Cow::Owned(format!("安裝日誌 {path} 是升級或退回中斷後留下的，中斷在 {step} 步驟")),
+            "執行 `serialwrap setup` 自動復原（日誌正常時不要改名）",
+        ),
+        Err(message) => basic_check(
+            "install_journal",
+            false,
+            Cow::Owned(format!("安裝日誌 {path} 無法使用：{message}")),
+            &crate::rollback::unusable_journal_hint(&root, &journal, "journal_corrupt"),
+        ),
+    })
+}
+
 /// 執行全部檢查（平台清單以 `caps.path_flavor` 選擇；只有找到 manifest 時才附加 `version_pairing`）。
 #[inline(never)]
 #[cold]
@@ -2103,6 +2154,7 @@ pub fn run_doctor(ctx: &mut CliCtx) -> Vec<Check> {
     }
     if let Some(check) = guard_optional("console_ports", &mut || check_console_ports(ctx)) { checks.push(check); }
     if let Some(check) = guard_optional("version_pairing", &mut || check_version_pairing(ctx, &state)) { checks.push(check); }
+    if let Some(check) = guard_optional("install_journal", &mut || check_install_journal(ctx)) { checks.push(check); }
     let runtime = match worker {
         None => [retired_runtime_check("python"), retired_runtime_check("pyyaml")],
         Some(Err(reason)) => [unlocatable("python", &reason), unlocatable("pyyaml", &reason)],
