@@ -2201,6 +2201,7 @@ entries:
     - cargo:sw-core::i498_partial_line::i498_rest_of_line_is_dropped_after_a_full_buffer
     - cargo:sw-core::i498_partial_line::i498_stored_tail_is_dropped_on_replay
     - cargo:sw-core::i485_input_exits::i498_full_buffer_on_the_way_back_drops_the_rest_of_the_line
+    - cargo:sw-core::i485_input_exits::i498_second_overflow_that_ends_the_line_keeps_the_next_line
     owner_phase: P7
   bc:BC-65:
     nodeids:
