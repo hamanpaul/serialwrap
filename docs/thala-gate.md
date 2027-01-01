@@ -173,6 +173,7 @@ Thala 的執行 bootstrap 以 `sys.addaudithook` 監看整段執行，下列任�
 |----|------|
 | `runner=cargo-test` | 使用 `cargo-test` 執行器 |
 | `scope=changed-crates` | 範圍規則（見下節）|
+| `RUSTUP_TOOLCHAIN=1.96.1-x86_64-unknown-linux-gnu` | 固定工具鏈，必須與 `rust-toolchain.toml` 的版本一致。執行器直接執行測試程式，不經 `cargo test`，所以沒有 rustup 平常會帶的這個變數；`sw-share` 的測試會再建置一次執行檔，少了它，rustup 會照 `quote`、`proc-macro2` 等套件自帶的 `rust-toolchain.toml` 去下載元件，在離線、唯讀的容器內必定失敗 |
 | `SW_TEST_PYTHON=/opt/serialwrap-gate/venv/bin/python3` | 其餘 `KEY=VALUE`（`runner=`、`scope=` 以外）成為子行程環境。`SW_TEST_PYTHON` 是 `crates/sw-daemon/tests/dispatch.rs` 的 JSON Schema 驗證器使用的 python 直譯器；該路徑是容器內的虛擬環境，已裝 `jsonschema` |
 
 ### `scope=changed-crates`：只測有改動的 crate，必要時退回全 workspace

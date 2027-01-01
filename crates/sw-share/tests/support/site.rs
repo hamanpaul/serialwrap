@@ -13,6 +13,16 @@ use std::{
 use sw_share::wire::{Client, ConnectionCode};
 
 pub struct Site(pub tempfile::TempDir);
+/// 測試用的暫存目錄。Linux 的控制通道是 `<此目錄>/work/<32 位世代>/control.sock`，Unix socket 路徑最長 107 bytes；
+/// `TMPDIR` 太長而放不下時（例如 Thala gate 的 46 bytes）改建在 `/tmp`。
+pub fn scratch() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let socket = temp.path().join("work").join("a".repeat(32)).join("control.sock");
+    if sw_pal::native().caps.native_backend == sw_pal::BackendKind::Win || socket.as_os_str().len() < 108 {
+        return temp;
+    }
+    tempfile::tempdir_in("/tmp").unwrap()
+}
 pub fn suffix() -> &'static str {
     std::env::consts::EXE_SUFFIX
 }
@@ -29,7 +39,7 @@ pub fn place(program: &Path, to: &Path) {
 impl Site {
     /// 隔離 daemon 與隧道都是本機替身。
     pub fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = scratch();
         let bin = temp.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let fake = built("share_host_fakes", env!("CARGO_BIN_EXE_share_host_fakes"));
