@@ -1157,6 +1157,10 @@ entries:
     - cargo:sw-core::i485_input_exits::i493_rejected_in_flight_input_of_a_departed_console_is_settled
     - cargo:sw-core::i485_probe_input::i493_half_line_in_the_line_editor_is_recorded_when_leaving
     - cargo:sw-core::i485_probe_input::i493_line_console_leaving_sends_the_whole_line_or_nothing
+    - cargo:sw-core::i485_input_exits::i485_closing_any_agent_lease_releases_stored_input
+    - cargo:sw-core::i485_input_exits::i485_second_batch_after_an_expired_lease_follows_the_first
+    - cargo:sw-core::i485_input_exits::i485_second_batch_over_the_limit_is_recorded
+    - cargo:sw-core::i485_input_exits::i493_half_line_that_overflows_is_recorded
     owner_phase: P7
   bc:BC-29:
     nodeids:
@@ -2080,6 +2084,16 @@ entries:
     - cargo:sw-core::i485_probe_input::i485_whole_line_under_another_lease_leaves_a_record
     - cargo:sw-core::i485_probe_input::i493_half_line_in_the_line_editor_is_recorded_when_leaving
     - cargo:sw-core::i485_probe_input::i493_line_console_leaving_sends_the_whole_line_or_nothing
+    - cargo:sw-core::i485_input_exits::i485_closing_any_agent_lease_releases_stored_input
+    - cargo:sw-core::i485_input_exits::i485_departed_raw_input_is_retried_once
+    - cargo:sw-core::i485_input_exits::i485_departed_replay_waits_while_the_writer_is_blocked
+    - cargo:sw-core::i485_input_exits::i485_gate_stays_closed_when_a_replay_starts_the_next_command
+    - cargo:sw-core::i485_input_exits::i485_invalidation_drops_both_parts_of_a_line
+    - cargo:sw-core::i485_input_exits::i485_line_after_a_reboot_in_the_same_batch_is_dropped
+    - cargo:sw-core::i485_input_exits::i485_password_half_line_stays_masked_when_leaving
+    - cargo:sw-core::i485_input_exits::i485_second_batch_after_an_expired_lease_follows_the_first
+    - cargo:sw-core::i485_input_exits::i485_second_batch_over_the_limit_is_recorded
+    - cargo:sw-core::i485_input_exits::i485_stored_input_survives_a_flash_probe
     owner_phase: P7
   bc:BC-59:
     nodeids:
@@ -2120,6 +2134,10 @@ entries:
     - cargo:sw-core::i485_input_exits::i485_line_mode_echo_follows_the_password_line
     - cargo:sw-core::i485_input_exits::i485_password_mark_covers_one_line_and_whole_characters
     - cargo:sw-core::i485_input_exits::i485_password_typed_in_pieces_stays_masked
+    owner_phase: P7
+  bc:BC-62:
+    nodeids:
+    - cargo:sw-core::i485_input_exits::i497_password_line_is_redacted_in_the_command_record
     owner_phase: P7
   bc:DF-01:
     nodeids:
@@ -5101,6 +5119,7 @@ l1_only_approvals:
   "bc:BC-59": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-59 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-60": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-60 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-61": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-61 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-62": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-62 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
