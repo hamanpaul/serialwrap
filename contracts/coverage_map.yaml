@@ -1161,6 +1161,7 @@ entries:
     - cargo:sw-core::i485_input_exits::i485_second_batch_after_an_expired_lease_follows_the_first
     - cargo:sw-core::i485_input_exits::i485_second_batch_over_the_limit_is_recorded
     - cargo:sw-core::i485_input_exits::i493_half_line_that_overflows_is_recorded
+    - cargo:sw-core::i485_input_exits::i493_departed_line_waits_for_own_earlier_input
     owner_phase: P7
   bc:BC-29:
     nodeids:
@@ -2094,6 +2095,31 @@ entries:
     - cargo:sw-core::i485_input_exits::i485_second_batch_after_an_expired_lease_follows_the_first
     - cargo:sw-core::i485_input_exits::i485_second_batch_over_the_limit_is_recorded
     - cargo:sw-core::i485_input_exits::i485_stored_input_survives_a_flash_probe
+    - cargo:sw-core::i485_input_exits::i485_dropping_the_second_half_drops_the_first
+    - cargo:sw-core::i485_input_exits::i485_half_line_pasted_after_a_reboot_can_be_finished
+    - cargo:sw-core::i485_input_exits::i485_late_input_of_an_old_connection_keeps_the_new_line
+    - cargo:sw-core::i485_input_exits::i485_later_typing_waits_for_own_interrupted_replay
+    - cargo:sw-core::i485_input_exits::i485_lease_closed_during_a_send_releases_stored_input
+    - cargo:sw-core::i485_input_exits::i485_line_of_a_departed_typist_runs_after_own_replay
+    - cargo:sw-core::i485_input_exits::i485_line_split_by_a_reboot_in_the_same_paste_is_dropped
+    - cargo:sw-core::i485_input_exits::i485_line_typed_during_own_replay_runs_after_it
+    - cargo:sw-core::i485_input_exits::i485_owner_line_after_a_departed_reboot_is_recorded
+    - cargo:sw-core::i485_input_exits::i485_reboot_in_the_same_batch_drops_both_halves
+    - cargo:sw-core::i485_input_exits::i485_recover_by_reprobe_sends_stored_input_after_the_probe
+    - cargo:sw-core::i485_input_exits::i485_recover_does_not_write_stored_input_before_the_rescue_keys
+    - cargo:sw-core::i485_input_exits::i485_recover_that_never_starts_sends_stored_input
+    - cargo:sw-core::i485_input_exits::i485_rejected_write_is_resent_when_the_send_ends
+    - cargo:sw-core::i485_input_exits::i485_stored_lines_keep_order_across_a_flash
+    - cargo:sw-core::i485_console_walk::i485_walk_plain
+    - cargo:sw-core::i485_console_walk::i485_walk_with_expired_leases
+    - cargo:sw-core::i485_console_walk::i485_walk_with_password_prompts
+    - cargo:sw-core::i485_console_walk::i485_walk_with_writer_rejects
+    - cargo:sw-core::i485_console_walk::i485_walk_with_agent_send
+    - cargo:sw-core::i485_console_walk::i485_walk_with_everything
+    - cargo:sw-core::i485_console_walk::i485_walk_with_invalidation
+    - cargo:sw-core::i485_console_walk::i485_walk_with_invalidation_and_rejects
+    - cargo:sw-core::i485_console_walk::i485_walk_with_pastes_and_tcp
+    - cargo:sw-core::i485_console_walk::i485_walk_with_reboot_during_confirmation
     owner_phase: P7
   bc:BC-59:
     nodeids:
@@ -2138,6 +2164,7 @@ entries:
   bc:BC-62:
     nodeids:
     - cargo:sw-core::i485_input_exits::i497_password_line_is_redacted_in_the_command_record
+    - cargo:sw-core::i485_input_exits::i497_abort_record_counts_the_real_password_line
     owner_phase: P7
   bc:BC-63:
     nodeids:
@@ -2153,6 +2180,39 @@ entries:
     - cargo:sw-core::i485_input_exits::i499_self_heal_waits_for_queued_lines
     - cargo:sw-core::i485_input_exits::i499_text_typed_after_a_queued_reboot_is_dropped_with_a_record
     - cargo:sw-core::i485_input_exits::i499_typing_waits_for_queued_lines
+    - cargo:sw-core::i485_input_exits::i499_line_after_two_programs_is_refused
+    - cargo:sw-core::ownership::current_owner_never_waits_for_ownership
+    - cargo:sw-core::i485_console_walk::i499_walk_with_programs
+    owner_phase: P7
+  bc:BC-64:
+    nodeids:
+    - cargo:sw-core::i485_input_exits::i498_full_buffer_also_drops_the_queued_rest_of_the_line
+    - cargo:sw-core::i498_partial_line::i498_control_keys_end_the_discard
+    - cargo:sw-core::i498_partial_line::i498_discard_survives_a_dropped_tail
+    - cargo:sw-core::i498_partial_line::i498_discard_survives_an_epoch_change
+    - cargo:sw-core::i498_partial_line::i498_each_overlong_line_is_recorded
+    - cargo:sw-core::i498_partial_line::i498_expired_lease_tells_the_typist
+    - cargo:sw-core::i498_partial_line::i498_line_mode_overflow_unchanged
+    - cargo:sw-core::i498_partial_line::i498_next_line_after_overflow_is_kept
+    - cargo:sw-core::i498_partial_line::i498_no_notice_when_nothing_was_dropped
+    - cargo:sw-core::i498_partial_line::i498_overflowed_tail_is_dropped_after_takeover
+    - cargo:sw-core::i498_partial_line::i498_overflowed_tail_is_dropped_when_leaving
+    - cargo:sw-core::i498_partial_line::i498_overflowed_tail_without_enter
+    - cargo:sw-core::i498_partial_line::i498_rest_of_line_is_dropped_after_a_full_buffer
+    - cargo:sw-core::i498_partial_line::i498_stored_tail_is_dropped_on_replay
+    owner_phase: P7
+  bc:BC-65:
+    nodeids:
+    - cargo:sw-core::i484_stale_input::i484_deferred_keys_dropped_by_banner_are_recorded
+    - cargo:sw-core::i484_stale_input::i484_deferred_keys_dropped_by_recovery_are_recorded
+    - cargo:sw-core::i484_stale_input::i484_disconnecting_console_not_recorded_twice
+    - cargo:sw-core::i484_stale_input::i484_inflight_key_is_recorded_once_by_outcome
+    - cargo:sw-core::i484_stale_input::i484_key_after_boot_banner_is_sent
+    - cargo:sw-core::i484_stale_input::i484_key_after_silent_command_timeout_is_sent
+    - cargo:sw-core::i484_stale_input::i484_key_after_silent_reboot_command_is_sent
+    - cargo:sw-core::i484_stale_input::i484_key_read_before_invalidation_is_recorded
+    - cargo:sw-core::i484_stale_input::i484_no_pending_input_no_record
+    - cargo:sw-core::i484_stale_input::i484_second_console_key_is_sent
     owner_phase: P7
   bc:DF-01:
     nodeids:
@@ -5136,6 +5196,8 @@ l1_only_approvals:
   "bc:BC-61": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-61 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-62": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-62 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-63": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-63 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-64": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-64 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-65": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-65 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

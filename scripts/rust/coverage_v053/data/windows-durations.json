@@ -760,6 +760,11 @@
       "source": "issue 492 新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
+    "sw-core::test::i498_partial_line": {
+      "seconds": 10.0,
+      "source": "issue 498 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::io_worker": {
       "seconds": 5.0,
       "source": "linux/run.tsv",
