@@ -134,18 +134,16 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
             &outcome.meta,
         );
         if outcome.resp.get_truthy("ok") {
-            let mut resp = success();
-            resp.insert("already_running", PyValue::Bool(true));
-            put_str(&mut resp, "socket", &resolved.endpoint);
-            let _ = output::print_json(&mut ctx.io, &resp);
-            return 0;
+            return print_already_running(ctx, &resolved.endpoint);
         }
     }
 
     let socket = resolved.endpoint.clone();
-    if !flag(ns, "force_spawn") {
-        if let Ok(daemons) = ctx.p.procs.serialwrapd_instances() {
-            let cwd = process_cwd();
+    // issue 505：一次啟動只掃描一次行程；同時給 D5（其他 socket）與 D1（同一個 socket 的舊 daemon）使用。
+    let mut old_daemons: Vec<DaemonProc> = Vec::new();
+    if let Ok(daemons) = ctx.p.procs.serialwrapd_instances() {
+        let cwd = process_cwd();
+        if !flag(ns, "force_spawn") {
             if let Some(existing) = find_conflicting_daemon_with_home(
                 &socket,
                 &daemons,
@@ -180,6 +178,13 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
                 return 2;
             }
         }
+        old_daemons = same_socket_daemons(
+            &socket,
+            &daemons,
+            &cwd,
+            path_flavor(ctx),
+            context_home(ctx).as_deref(),
+        );
     }
 
     let daemon_argv = match locate_daemon_argv(ctx) {
@@ -246,6 +251,17 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
             OsString::from(level),
         );
     }
+    // issue 505 D1：同一個 socket 的舊 daemon 可能正在結束（尚未釋放單一執行個體鎖），先等它結束再啟動。
+    // `daemon restart` 已經等過舊 daemon，啟動段不重複等待（D6）。
+    let mut old_daemon_note: Option<(u32, u64)> = None;
+    if !old_daemons.is_empty() && !flag(ns, RESTART_WAITED_KEY) {
+        let limit = Duration::from_secs(if is_win { 5 } else { 3 });
+        match wait_same_socket_daemons_gone(ctx, &resolved.endpoint, &old_daemons, limit) {
+            OldDaemonWait::Gone => {}
+            OldDaemonWait::Healthy => return print_already_running(ctx, &resolved.endpoint),
+            OldDaemonWait::StillAlive(pid) => old_daemon_note = Some((pid, limit.as_secs())),
+        }
+    }
     if flag(ns, "foreground") {
         return ctx
             .p
@@ -276,7 +292,7 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
     };
     let mut polls = crate::startup_poll::PollWindow::new(ctx.p.clock.as_ref(), Duration::from_secs(if is_win { 10 } else { 3 }));
     while polls.next(ctx.p.clock.as_ref()) {
-        if let Some(rc) = ctx.p.process.poll(&child) { return daemon_start_exited(ctx, child.pid, rc); }
+        if let Some(rc) = ctx.p.process.poll(&child) { return daemon_start_exited(ctx, child.pid, rc, old_daemon_note); }
         let ping_result = rpc(
             ctx,
             &started_endpoint,
@@ -324,7 +340,7 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
             }
         }
         // Y1：健康查詢期間子行程可能因 singleton lock 衝突退出。
-        if let Some(rc) = ctx.p.process.poll(&child) { return daemon_start_exited(ctx, child.pid, rc); }
+        if let Some(rc) = ctx.p.process.poll(&child) { return daemon_start_exited(ctx, child.pid, rc, old_daemon_note); }
         let _ = output::print_json(&mut ctx.io, &resp);
         return 0;
     }
@@ -336,7 +352,12 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
 
 // 啟動前後的檢查共用錯誤輸出，避免複製同一段程式碼。
 #[inline(never)]
-fn daemon_start_exited(ctx: &mut CliCtx<'_>, pid: u32, rc: i64) -> i32 {
+fn daemon_start_exited(
+    ctx: &mut CliCtx<'_>,
+    pid: u32,
+    rc: i64,
+    old_daemon_note: Option<(u32, u64)>,
+) -> i32 {
     let mut resp = output::error_resp(ErrorCode::DaemonExited, None);
     put_int(&mut resp, "pid", i64::from(pid));
     put_int(&mut resp, "returncode", rc);
@@ -347,7 +368,71 @@ fn daemon_start_exited(ctx: &mut CliCtx<'_>, pid: u32, rc: i64) -> i32 {
             "serialwrap: daemon 在就緒前結束 returncode={rc}；以相同參數執行 `serialwrap daemon start --foreground` 可在終端機看到原因\n"
         ));
     }
+    // issue 505 D3：等到上限舊 daemon 仍在，新的 daemon 又自行結束時，補一行說明。
+    if let Some((old_pid, waited)) = old_daemon_note {
+        let _ = ctx.io.err_str(&format!(
+            "同一個 socket 的 serialwrapd（pid={old_pid}）還沒有結束，已等 {waited} 秒；請稍後再試，或用 `serialwrap daemon status` 查看。\n"
+        ));
+    }
     2
+}
+
+/// `daemon restart` 已等過舊 daemon 時，在啟動用的 namespace 設這個旗標，避免啟動段重複等待（issue 505 D6）。
+const RESTART_WAITED_KEY: &str = "_old_daemon_waited";
+
+fn print_already_running(ctx: &mut CliCtx<'_>, endpoint: &str) -> i32 {
+    let mut resp = success();
+    resp.insert("already_running", PyValue::Bool(true));
+    put_str(&mut resp, "socket", endpoint);
+    let _ = output::print_json(&mut ctx.io, &resp);
+    0
+}
+
+enum OldDaemonWait {
+    Gone,
+    Healthy,
+    StillAlive(u32),
+}
+
+/// issue 505 D1～D3：等同一個 socket 的舊 daemon 結束。以 `identity_alive` 判斷行程是否還在（不重新掃描）；
+/// 等待期間 health.ping 回 ok 表示那是另一個正在啟動的 daemon；到期仍在就回報仍存活的 pid，由呼叫端照舊啟動。
+fn wait_same_socket_daemons_gone(
+    ctx: &CliCtx<'_>,
+    endpoint: &str,
+    olds: &[DaemonProc],
+    timeout: Duration,
+) -> OldDaemonWait {
+    let started = ctx.p.clock.mono_ns();
+    let limit = timeout.as_nanos().min(u64::MAX as u128) as u64;
+    let mut backoff = crate::startup_poll::Backoff::new();
+    loop {
+        let alive = olds.iter().find(|daemon| {
+            if daemon.tree.is_empty() {
+                return ctx.p.procs.identity_alive(&ProcIdentity {
+                    pid: daemon.pid,
+                    start_ticks: None,
+                });
+            }
+            daemon
+                .tree
+                .iter()
+                .any(|identity| ctx.p.procs.identity_alive(identity))
+        });
+        let Some(alive) = alive else {
+            return OldDaemonWait::Gone;
+        };
+        if ping(ctx, endpoint, 0.5) {
+            return OldDaemonWait::Healthy;
+        }
+        let elapsed = ctx.p.clock.mono_ns().saturating_sub(started);
+        if elapsed >= limit {
+            return OldDaemonWait::StillAlive(alive.pid);
+        }
+        backoff.sleep(
+            ctx.p.clock.as_ref(),
+            Duration::from_nanos(limit.saturating_sub(elapsed)),
+        );
+    }
 }
 
 pub fn run_daemon_stop(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
@@ -581,6 +666,10 @@ pub fn run_daemon_restart(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
     start_ns
         .vals
         .insert("force_spawn".to_string(), ArgValue::Bool(false));
+    // restart 已經等過舊 daemon（D6）。
+    start_ns
+        .vals
+        .insert(RESTART_WAITED_KEY.to_string(), ArgValue::Bool(true));
     let (_start_rc, start_resp, start_stderr) = capture_start(ctx, &start_ns, None);
     if !start_stderr.is_empty() {
         let text = String::from_utf8_lossy(&start_stderr).replace("\r\n", "\n");
@@ -784,6 +873,26 @@ fn find_conflicting_daemon_with_home<'a>(
             normalize_endpoint_for_compare_with_home(socket, cwd, flavor, home) != target
         })
     })
+}
+
+/// issue 505：與本次啟動目標 socket 相同（正規化後）的 serialwrapd。
+fn same_socket_daemons(
+    target: &str,
+    daemons: &[DaemonProc],
+    cwd: &Path,
+    flavor: PathFlavor,
+    home: Option<&str>,
+) -> Vec<DaemonProc> {
+    let target = normalize_endpoint_for_compare_with_home(target, cwd, flavor, home);
+    daemons
+        .iter()
+        .filter(|daemon| {
+            daemon.socket.as_deref().is_some_and(|socket| {
+                normalize_endpoint_for_compare_with_home(socket, cwd, flavor, home) == target
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn normalize_endpoint_for_context(

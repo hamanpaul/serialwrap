@@ -208,16 +208,17 @@ fn never_exits(os: Os, methods: &[&str]) -> (TestEnv, Probe) {
 }
 
 fn assert_never_exits_ready(os: Os, flavor: &str) {
-    let (t, probe) = never_exits(os, &["health.ping", "health.status"]);
+    let (t, ep, probe) = old_env(os, None, &["health.ping", "health.status"]);
     if flavor == "foreground" {
         t.process().foreground_rc(FOREGROUND_RC);
     }
-    // 基準：沒有舊 daemon 時同樣的啟動輸出。
-    let (b, _) = clean_env(os, &["health.ping", "health.status"]);
+    // 基準：沒有舊 daemon 時同樣的啟動輸出（各環境的暫存目錄不同，socket 路徑換成本環境的）。
+    let (b, base_ep) = clean_env(os, &["health.ping", "health.status"]);
     if flavor == "foreground" {
         b.process().foreground_rc(FOREGROUND_RC);
     }
     let (_, base_out, base_err) = b.run(&argv_for(flavor));
+    let base_out = base_out.replace(&base_ep, &ep);
 
     assert_eq!(t.process().spawn_count(), 0, "前提：啟動前沒有 spawn");
     let (rc, out, err) = t.run(&argv_for(flavor));
