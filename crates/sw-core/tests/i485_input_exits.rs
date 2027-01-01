@@ -654,7 +654,7 @@ fn i485_departed_input_is_not_written_into_a_command_or_lease() {
     }
 
     let h = rig();
-    let _c1 = h.attach_pty_console("c1");
+    let c1 = h.attach_pty_console("c1");
     h.settle("attached");
     h.advance(secs(65));
     h.inject_rx(BANNER);
@@ -662,13 +662,15 @@ fn i485_departed_input_is_not_written_into_a_command_or_lease() {
     h.inject_rx(BOOT_DONE);
     let opened = h.request(open_req("agent:a", 60.0));
     assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "{opened:?}");
-    h.advance(secs(5));
+    h.advance(secs(3));
+    assert!(h.fence.with(|f| f.login_probe_guard.is_some()), "確認探測應已在途");
     let from = h.wal_tx_payloads().len();
-    _c1.push_input(b"echo LATE\r");
+    c1.push_input(b"echo LATE\r");
     h.settle("typed");
     h.request(SessionRequest::ConsoleDetach { client_id: "c1".into() });
     h.settle("detached");
     answer(&h);
+    assert_ne!(h.get_state()["interactive_session_id"], PyValue::Null, "agent lease 仍在");
     assert!(typed_txs(&h, from).is_empty(), "agent lease 期間不寫：{:?}", typed_txs(&h, from));
 }
 
