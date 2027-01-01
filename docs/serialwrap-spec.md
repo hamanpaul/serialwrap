@@ -334,7 +334,7 @@ Rust 0.5.1（BC-23）在 Windows TCP/Telnet raw owner 上補 session-layer lifet
 
 `command.get` 的 command 記錄另帶衍生欄位 `source_class`（`human`／`agent`）。
 
-**密碼不進命令紀錄（Rust 1.0.0 之後的版本，BC-62，issue 497）**：行模式的 console 在密碼提示期間打的一行（只要有一段在提示期間打，整行都算），命令紀錄的 `command` 一律是 `<redacted>`；`command.list`、`command.get` 都一樣。板子照樣收到原本的內容，WAL 沿用既有的遮蔽。
+**密碼不進命令紀錄（Rust 1.0.0 之後的版本，BC-62，issue 497）**：行模式的 console 在密碼提示期間打的一行（只要有一段在提示期間打，整行都算），命令紀錄（`command.get`，CLI 為 `cmd status`）的 `command` 一律是 `<redacted>`。板子照樣收到原本的內容，WAL 沿用既有的遮蔽。
 
 ### 5.3.1 `source` 前綴語意與外部入口驗證
 
