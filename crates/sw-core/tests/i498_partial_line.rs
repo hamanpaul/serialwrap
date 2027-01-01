@@ -101,6 +101,7 @@ fn reasons(h: &CoreHarness) -> Vec<String> {
 
 /// 板子收到的直接輸入（依序串起來）。
 fn uart(h: &CoreHarness) -> String {
+    assert!(h.human_tx().iter().all(|(_, _, payload)| !payload.is_empty()), "尾段濾掉之後不送空白寫入");
     h.human_tx().iter().map(|(_, _, payload)| String::from_utf8_lossy(payload).into_owned()).collect()
 }
 
@@ -222,6 +223,24 @@ fn i498_stored_tail_is_dropped_on_replay() {
         assert_eq!(uart(&h), "ls\r");
         assert_eq!(reasons(&h), ["line_overflow"]);
     }
+}
+
+/// P12：同一個 console 又打了一條超長行：各自丟棄、各記一筆，中間打完的一行照常送出。
+#[test]
+fn i498_each_overlong_line_is_recorded() {
+    let mut h = takeover_while_discarding();
+    h.input("c2", b"one\r");
+    h.input("c2", b"ls\r");
+    stream(&mut h, "c3");
+    let interactive_id = h.core.active_lease().expect("前提：c2 的 human lease").interactive_id.clone();
+    h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+    h.input("c2", &vec![b'y'; OVERFLOW]);
+    assert_eq!(overflow_warns(&h), 2, "前提：第二條超長行");
+    h.disconnect("c3");
+    h.scan(None);
+    h.input("c2", b"two!\r");
+    assert_eq!(uart(&h), "ls\r");
+    assert_eq!(rejected(&h), [("line_overflow".to_string(), 4), ("line_overflow".to_string(), 5)]);
 }
 
 /// P11：尾段只有一部分暫存著就隨輸入作廢清掉，丟棄狀態仍在：之後接著打的部分不執行。

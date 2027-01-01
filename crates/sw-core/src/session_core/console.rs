@@ -890,14 +890,13 @@ impl SessionCore {
     /// 直送的部分要等前景空閒、沒有別人的 lease（確認探測途中可信命令可以起跑，agent 也可能早已持有 lease）；此刻不行就放回
     /// 暫存，等下一個回放點或 30 秒期限。
     fn dispatch_orphans(&mut self, items: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
-        let now = self.now_cache;
         let mut raw: Vec<ClassifiedReplay> = Vec::new();
         let mut lines: Vec<ClassifiedReplay> = Vec::new();
         for item in items {
             let is_line = item.orphan.is_some_and(|mark| mark.line_console);
             if !is_line {
                 if !lines.is_empty() {
-                    self.submit_orphan_lines(std::mem::take(&mut lines), epoch, now, fx);
+                    self.dispatch_orphan_lines(std::mem::take(&mut lines), epoch, fx);
                 }
                 raw.push(item);
                 continue;
@@ -910,14 +909,23 @@ impl SessionCore {
                     && first.replay.client_lifetime == item.replay.client_lifetime
             });
             if !same && !lines.is_empty() {
-                self.submit_orphan_lines(std::mem::take(&mut lines), epoch, now, fx);
+                self.dispatch_orphan_lines(std::mem::take(&mut lines), epoch, fx);
             }
             lines.push(item);
         }
         if !lines.is_empty() {
-            self.submit_orphan_lines(lines, epoch, now, fx);
+            self.dispatch_orphan_lines(lines, epoch, fx);
         }
         self.submit_raw_orphans(raw, epoch, fx);
+    }
+
+    /// 同一個離線者的整行。他的前一段還在寫入時先放回，等它寫完再提交（同 `drain_deferred`）。
+    fn dispatch_orphan_lines(&mut self, items: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
+        if items.first().is_some_and(|item| self.human.lane.is_busy_for(&item.replay.client_id)) {
+            self.put_back(items.into_iter().map(|item| (item, epoch)).collect(), fx);
+        } else {
+            self.submit_orphan_lines(items, epoch, self.now_cache, fx);
+        }
     }
 
     fn submit_raw_orphans(&mut self, items: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
@@ -1364,13 +1372,17 @@ impl SessionCore {
                 }
                 // raw replay 取得 D-22 hold，確保 READY 後 agent 命令不會超車尚未送出的人工輸入。
                 self.submit_replays(vec![ClassifiedReplay { replay, secret_tx, orphan: None }], fx);
+            } else if self.human.lane.is_busy_for(&replay.client_id) {
+                // 他的前一段還在寫入，可能被擋下放回：等它寫完再輪到這一段（`human_tx_completed`），否則這一行會先執行。
+                back.push((ClassifiedReplay { replay, secret_tx, orphan: None }, epoch));
             } else {
                 let Replay { client_id, client_lifetime, bytes, .. } = replay;
                 self.route_console_input(&client_id, client_lifetime, epoch, secret_tx, bytes, now, fx);
             }
         }
-        self.dispatch_orphans(orphans, epoch, fx);
+        // 先放回，孤兒輸入若也要放回才會排在同一個人後打的字前面。
         self.put_back(back, fx);
+        self.dispatch_orphans(orphans, epoch, fx);
     }
 
     /// 該 client 的暫存輸入此刻可以取出：行模式隨時可以（進它的行編輯器，不碰 UART）；可直接輸入者要前景空閒（07 D-15(4)）。
@@ -1774,6 +1786,14 @@ impl SessionCore {
         let mut released = job.hold.is_some() && self.hold_settled(1);
         released |= self.pump_lane(now, &mut fx);
         new_orphans |= self.finish_pending_console_removals(&mut fx);
+        // 同一個人等這一段寫完才輪到的字接著取出。沒寫出去的不在這裡重來：擋下的原因還在時會不斷重送。
+        if report.result.outcome != TxOutcome::NotSubmitted
+            && (self.human.deferred_len_for(&cid) > 0 || self.human.deferred_has_orphan_of(&cid, job.tag.client_lifetime))
+            && !self.human.lane.is_busy_for(&cid)
+            && self.deferred_replay_context_open()
+        {
+            self.replay_point(&mut fx);
+        }
         // 只有這次剛切割出來的整行才在這裡送出（V5）；被寫入端暫時擋下（凍結、燒錄）而放回的孤兒回放留給下一個回放點，
         // 在這裡再送會立刻又被擋下，不斷重送。
         if (self.human.replay_after_revoked || (new_orphans && self.human.deferred_has_orphans()))

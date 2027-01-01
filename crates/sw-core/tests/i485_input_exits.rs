@@ -893,6 +893,31 @@ fn i485_stored_input_survives_a_flash_probe() {
     assert!(h.warns().is_empty(), "{:?}", h.warns());
 }
 
+/// 同上，還連著的人較早的一行已轉為孤兒輸入：燒錄中取不出去，放回之後仍排在他後打的一行前面。
+#[test]
+fn i485_stored_lines_keep_order_across_a_flash() {
+    let mut h = core();
+    h.attach_pty_console("c1", true);
+    let interactive_id = open_agent(&mut h);
+    h.input("c1", b"date\r");
+    h.scan(Some(&[]));
+    probe(&h, true);
+    h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+    h.input("c1", b"uptime\r");
+    assert_eq!(h.deferred_len("c1"), 7, "前提：後一行暫存");
+    let opened = h.rpc(open_req("agent:a", 60.0)).unwrap();
+    let interactive_id = opened.get("interactive_id").and_then(PyValue::as_str).expect("interactive_id").to_string();
+    assert_eq!(core_rejected(&h), [], "前提：較早的一行還留著");
+    h.core.human_console_mut().ownership.flash_mode = true;
+    probe(&h, false);
+    assert_eq!(human_txs(&h.login_probe_ended()), [], "前提：燒錄中取不出去");
+    h.core.human_console_mut().ownership.flash_mode = false;
+    h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+    assert_eq!(lines_of(&h, "c1"), [] as [&str; 0], "較早的一行還沒寫完");
+    assert_eq!(write_all(&mut h), "date\r");
+    assert_eq!(lines_of(&h, "c1"), ["uptime"]);
+}
+
 /// 離線時半行接回快滿的暫存而超過上限：整批丟棄，恰好留一筆紀錄。
 #[test]
 fn i493_half_line_that_overflows_is_recorded() {
@@ -1283,6 +1308,57 @@ fn i485_later_typing_waits_for_own_interrupted_replay() {
     h.human_suspend_end(suspended);
     reject(&mut h, FenceReject::ReplayRevoked);
     assert_eq!(write_all(&mut h), "\rdate\ruptime\rls\r");
+}
+
+/// 同上，但人已回到行模式：後來打的整行等補送的那一段確定寫出去才成為命令。補送連續兩次被擋下，也不會先執行後打的。
+#[test]
+fn i485_line_typed_during_own_replay_runs_after_it() {
+    let mut h = core();
+    h.attach_pty_console("c1", true);
+    open_agent(&mut h);
+    h.input("c1", b"date\r");
+    h.clock.advance(secs(25 * 3600));
+    assert_eq!(human_txs(&h.advance(secs(1))).len(), 1, "前提：lease 過期，補送在途");
+    assert!(matches!(h.core.human_console().ownership.peek_route("c1"), InputRoute::Line), "前提：回到行模式");
+    h.input("c1", b"uptime\r");
+    let fx = reject(&mut h, FenceReject::Frozen);
+    assert_eq!((human_txs(&fx).len(), started(&fx)), (1, 0), "後打的一行接在後面，補送重來一次");
+    let fx = reject(&mut h, FenceReject::Frozen);
+    assert_eq!((human_txs(&fx).len(), started(&fx)), (0, 0), "又被擋下就一起等，不先執行後打的，也不空轉重送");
+    h.input("c1", b"ls\r");
+    let fx = h.complete_human_tx(TxOutcome::Completed(5), None);
+    let op = op_of(&fx).expect("補送寫完才執行");
+    finish(&mut h, op);
+    assert_eq!(lines_of(&h, "c1"), ["uptime", "ls"]);
+}
+
+/// 同上，打完那一行就離線：整行仍等他自己的補送寫完才執行；補送被擋下時兩段一起放回，順序不變。
+#[test]
+fn i485_line_of_a_departed_typist_runs_after_own_replay() {
+    for blocked in [false, true] {
+        let mut h = core();
+        h.attach_pty_console("c1", true);
+        open_agent(&mut h);
+        h.input("c1", b"date\r");
+        h.clock.advance(secs(25 * 3600));
+        h.advance(secs(1));
+        h.input("c1", b"uptime\r");
+        let fx = reject(&mut h, FenceReject::Frozen);
+        assert_eq!((human_txs(&fx).len(), h.deferred_len("c1")), (1, 7), "前提：補送在途，後一行暫存");
+        h.disconnect("c1");
+        assert_eq!(lines_of(&h, "c1"), [] as [&str; 0], "blocked={blocked}：補送寫完之前不提交");
+        if blocked {
+            reject(&mut h, FenceReject::Frozen);
+            assert_eq!(lines_of(&h, "c1"), [] as [&str; 0], "被擋下就一起等");
+            let (adm, _) = h.fg_begin(false);
+            h.fg_finish(adm);
+            assert_eq!(write_all(&mut h), "date\ruptime\r", "同一次連線的兩段合成一批補送");
+        } else {
+            assert_eq!(started(&h.complete_human_tx(TxOutcome::Completed(5), None)), 1);
+            assert_eq!(lines_of(&h, "c1"), ["uptime"]);
+        }
+        assert_eq!(core_rejected(&h), [], "blocked={blocked}");
+    }
 }
 
 /// `session recover` 受理時關閉 agent lease：期間暫存的字不搶在救援鍵之前寫到板子，救援開始時照舊作廢；之後打的字照常送出。
