@@ -1991,6 +1991,26 @@ entries:
     - cargo:sw-cli::daemon_log_cli::c3_settings_that_are_not_paths_do_not_keep_the_callers_directory
     - cargo:sw-cli::daemon_log_cli::c4_missing_home_keeps_the_callers_directory
     owner_phase: P7
+  bc:BC-59:
+    nodeids:
+    - cargo:sw-core::i462_bg_capture_close::i462_error_capture_keeps_error
+    - cargo:sw-core::i462_bg_capture_close::i462_last_background_keeps_collecting
+    - cargo:sw-core::i462_bg_capture_close::i462_line_command_rule_unchanged
+    - cargo:sw-core::i462_bg_capture_close::i462_many_background_stay_bounded
+    - cargo:sw-core::i462_bg_capture_close::i462_next_background_closes_previous
+    - cargo:sw-core::i462_bg_capture_close::i462_other_session_unaffected
+    - cargo:sw-core::i462_bg_capture_close::i462_rejected_command_keeps_capture
+    owner_phase: P7
+  bc:BC-60:
+    nodeids:
+    - cargo:sw-core::i480_nonce_reprobe::i480_continuous_log_waits_for_idle
+    - cargo:sw-core::i480_nonce_reprobe::i480_detached_not_retried
+    - cargo:sw-core::i480_nonce_reprobe::i480_exact_code_only
+    - cargo:sw-core::i480_nonce_reprobe::i480_human_typing_defers
+    - cargo:sw-core::i480_nonce_reprobe::i480_manual_attach_after_exhausted
+    - cargo:sw-core::i480_nonce_reprobe::i480_never_shell_stops_after_budget
+    - cargo:sw-core::i480_nonce_reprobe::i480_silent_boot_then_shell_recovers
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -4966,6 +4986,8 @@ l1_only_approvals:
   "bc:BC-54": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-54 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-55": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-55 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-56": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-56 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-59": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-59 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-60": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-60 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
