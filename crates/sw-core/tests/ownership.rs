@@ -244,3 +244,24 @@ fn resume_promotes_pending_when_no_suspended_owner() {
     assert_eq!(o.interactive_owner.as_deref(), Some("human:p"));
     assert_eq!(o.pending_owner, None);
 }
+
+/// issue 499：已經有輸入權（或命令結束後會還給他）的人不算在等；別人的等候不受影響。
+#[test]
+fn current_owner_never_waits_for_ownership() {
+    for suspended in [false, true] {
+        let mut o = OwnershipState::default();
+        o.set_interactive_owner(Some("human:c1"));
+        if suspended {
+            o.suspend();
+        }
+        o.set_admission(false, &yes);
+        o.pending_owner = Some("human:c2".into());
+        o.set_interactive_owner(Some("human:c1"));
+        assert_eq!(o.pending_owner.as_deref(), Some("human:c2"), "suspended={suspended}");
+        if suspended {
+            o.resume(&yes);
+        }
+        o.set_admission(true, &yes);
+        assert_eq!(o.interactive_owner.as_deref(), Some("human:c1"), "suspended={suspended}");
+    }
+}

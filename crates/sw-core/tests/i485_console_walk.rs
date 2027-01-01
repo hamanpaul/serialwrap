@@ -65,6 +65,8 @@ struct Extra {
     paste: bool,
     /// 集中走確認探測期間的打字、換人與 reboot。
     focus: bool,
+    /// 集中走排在 agent 命令後面的整行，其中有互動程式、也有逾時升格的。直接打進程式的字不核對去向。
+    program: bool,
 }
 
 struct Walk {
@@ -98,6 +100,10 @@ struct Walk {
     line_cmds: Vec<(String, String)>,
     secret_lines: HashSet<(String, usize)>,
     sending: Option<OpId>,
+    /// 從 human 整行起跑的 op：（誰打的, 是不是互動程式）。
+    human_ops: BTreeMap<u64, (String, bool)>,
+    /// 執行中的互動程式（或逾時升格的命令）的 lease。
+    program_lease: Option<String>,
 }
 
 fn human_txs(effects: &[Effect]) -> Vec<String> {
@@ -142,16 +148,35 @@ impl Walk {
             line_cmds: vec![],
             secret_lines: HashSet::new(),
             sending: None,
+            human_ops: BTreeMap::new(),
+            program_lease: None,
         }
     }
 
     /// 每個事件之後：收集效果並檢查隨時都要成立的條件。
     fn absorb(&mut self, what: String, fx: Vec<Effect>) {
+        let o = &self.h.core.human_console().ownership;
+        if o.pending_owner.is_some() && [&o.interactive_owner, &o.suspended_owner].contains(&&o.pending_owner) {
+            self.bad.push("已經有輸入權的人還列在等候中".into());
+        }
         let was_running = !self.ops.is_empty();
         for effect in &fx {
             match effect {
                 Effect::StartOp { spec: OpSpec::InteractiveSend { .. }, grant } => self.sending = Some(grant.op_id),
-                Effect::StartOp { grant, .. } => self.ops.push(grant.op_id),
+                Effect::StartOp { spec, grant } => {
+                    match spec {
+                        OpSpec::InteractiveOpenCmd { owner, .. } => _ = self.human_ops.insert(grant.op_id.0, (owner.clone(), true)),
+                        OpSpec::Command(command) if command.req.source.starts_with("human:") => {
+                            self.human_ops.insert(grant.op_id.0, (command.req.source.clone(), false));
+                            let lease = self.h.core.active_lease().map(|lease| &lease.interactive_id);
+                            if lease.is_some() && lease == self.program_lease.as_ref() {
+                                self.bad.push(format!("排隊的整行 {:?} 送進執行中的互動程式", command.req.command));
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.ops.push(grant.op_id);
+                }
                 Effect::HumanTx { permit, payload, .. } => {
                     let masked = permit
                         .secret_tx
@@ -312,12 +337,18 @@ impl Walk {
         }
         let op_id = self.ops.remove(0);
         let epoch = self.h.epoch();
-        let fx = self.h.feed(ControlEvent::OpFinished {
-            epoch,
-            op_id,
-            outcome: OpOutcome::CommandResult(pydict! { "ok" => true, "status" => "ok", "stdout" => "" }),
-            after_rx_seq: None,
-        });
+        let (source, program) = self.human_ops.get(&op_id.0).cloned().unzip();
+        let (outcome, runs_on) = match program {
+            Some(true) => (OpOutcome::Sent { bytes: 1 }, true),
+            Some(false) if self.extra.program && op_id.0 % 5 == 0 => {
+                (OpOutcome::PromptTimeout { stdout: String::new(), last_rx_wal_seq: None }, true)
+            }
+            _ => (OpOutcome::CommandResult(pydict! { "ok" => true, "status" => "ok", "stdout" => "" }), false),
+        };
+        let fx = self.h.feed(ControlEvent::OpFinished { epoch, op_id, outcome, after_rx_seq: None });
+        if runs_on {
+            self.program_lease = self.h.core.active_lease().filter(|lease| Some(&lease.owner) == source.as_ref()).map(|lease| lease.interactive_id.clone());
+        }
         self.absorb("命令結束".into(), fx);
     }
 
@@ -340,6 +371,9 @@ impl Walk {
         let pick = if self.extra.focus {
             const FOCUS: [u64; 16] = [0, 0, 0, 0, 0, 60, 66, 75, 75, 75, 117, 117, 48, 48, 85, 85];
             FOCUS[r.below(FOCUS.len() as u64) as usize]
+        } else if self.extra.program {
+            const PROGRAM: [u64; 16] = [0, 0, 0, 0, 130, 130, 130, 80, 80, 85, 85, 85, 60, 66, 48, 71];
+            PROGRAM[r.below(PROGRAM.len() as u64) as usize]
         } else {
             r.below(130)
         };
@@ -369,6 +403,12 @@ impl Walk {
                     1 => format!("<{}>\r", self.next_token),
                     _ => format!("<{}>", self.next_token),
                 };
+                self.key(&console, &text);
+            }
+            130 if !self.live.is_empty() => {
+                let console = self.live[r.below(self.live.len() as u64) as usize].0.clone();
+                self.next_token += 1;
+                let text = format!("vi {}\r", self.next_token);
                 self.key(&console, &text);
             }
             40..=47 => self.judge(),
@@ -525,6 +565,9 @@ impl Walk {
         let fx = self.h.advance(secs(31));
         self.absorb("過了 31 秒".into(), fx);
         self.settle();
+        if self.extra.program {
+            return;
+        }
 
         // META 與 WARNING（每人一筆的、以及作廢時合計的）。
         let mut recorded: BTreeMap<String, usize> = BTreeMap::new();
@@ -687,5 +730,6 @@ walks! {
     i485_walk_with_invalidation_and_rejects { invalidate, rejects, paste }
     i485_walk_with_reboot_during_confirmation { focus, invalidate }
     i485_walk_with_agent_send { send, rejects, tcp }
+    i499_walk_with_programs { program, tcp }
     i485_walk_with_everything { rejects, password, expiry, invalidate, send, tcp, paste }
 }

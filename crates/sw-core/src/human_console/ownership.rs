@@ -28,10 +28,14 @@ pub enum InputRoute {
 impl OwnershipState {
     /// `uart_io.py` `set_interactive_owner`；回 true＝`interactive_owner` 實際改變（pending 變更不算）。
     ///
-    /// admission 只攔 human raw grant（改記 pending）；agent owner 照常生效。
+    /// admission 只攔 human raw grant（改記 pending）；agent owner 照常生效。已經有輸入權、或命令結束後會還給他的人不算在等
+    /// （issue 499）：留下等候紀錄的話，他之後打的整行會被當成排隊中的那幾行，送進執行中的互動程式。
     pub fn set_interactive_owner(&mut self, owner: Option<&str>) -> bool {
         if let Some(o) = owner {
             if o.starts_with("human:") && self.admission_blocked {
+                if self.interactive_owner.as_deref() == owner || self.suspended_owner.as_deref() == owner {
+                    return false;
+                }
                 self.pending_owner = Some(o.to_string());
                 return false;
             }

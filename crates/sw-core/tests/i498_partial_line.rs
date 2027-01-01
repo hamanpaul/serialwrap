@@ -375,3 +375,22 @@ fn i498_line_mode_overflow_unchanged() {
     assert!(uart(&h).is_empty());
     assert!(rejected(&h).is_empty(), "{:?}", rejected(&h));
 }
+
+/// 暫存超過上限整段清掉之後，同一行剩下的部分一起丟並記一筆，不會單獨執行；下一行照常送出。
+#[test]
+fn i498_rest_of_line_is_dropped_after_a_full_buffer() {
+    for (last, kept) in [(&b"xx"[..], "uptime\r"), (b"x\r", "tail\ruptime\r")] {
+        let mut h = core();
+        h.attach_pty_console("c1", true);
+        let interactive_id = open_lease(&mut h);
+        h.input("c1", &vec![b'x'; 200_000]);
+        h.input("c1", &[&vec![b'x'; 199_998][..], last].concat());
+        assert_eq!(h.deferred_len("c1"), 0, "前提：暫存已清掉");
+        h.input("c1", b"tail\r");
+        h.input("c1", b"uptime\r");
+        h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+        assert_eq!(uart(&h), kept, "最後打的是 {:?}", String::from_utf8_lossy(last));
+        let tail: &[(String, i64)] = &[("line_overflow".to_string(), 5)];
+        assert_eq!(rejected(&h), if last.ends_with(b"\r") { &[] } else { tail });
+    }
+}

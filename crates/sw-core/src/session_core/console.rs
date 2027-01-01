@@ -890,14 +890,13 @@ impl SessionCore {
     /// 直送的部分要等前景空閒、沒有別人的 lease（確認探測途中可信命令可以起跑，agent 也可能早已持有 lease）；此刻不行就放回
     /// 暫存，等下一個回放點或 30 秒期限。
     fn dispatch_orphans(&mut self, items: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
-        let now = self.now_cache;
         let mut raw: Vec<ClassifiedReplay> = Vec::new();
         let mut lines: Vec<ClassifiedReplay> = Vec::new();
         for item in items {
             let is_line = item.orphan.is_some_and(|mark| mark.line_console);
             if !is_line {
                 if !lines.is_empty() {
-                    self.submit_orphan_lines(std::mem::take(&mut lines), epoch, now, fx);
+                    self.dispatch_orphan_lines(std::mem::take(&mut lines), epoch, fx);
                 }
                 raw.push(item);
                 continue;
@@ -910,14 +909,23 @@ impl SessionCore {
                     && first.replay.client_lifetime == item.replay.client_lifetime
             });
             if !same && !lines.is_empty() {
-                self.submit_orphan_lines(std::mem::take(&mut lines), epoch, now, fx);
+                self.dispatch_orphan_lines(std::mem::take(&mut lines), epoch, fx);
             }
             lines.push(item);
         }
         if !lines.is_empty() {
-            self.submit_orphan_lines(lines, epoch, now, fx);
+            self.dispatch_orphan_lines(lines, epoch, fx);
         }
         self.submit_raw_orphans(raw, epoch, fx);
+    }
+
+    /// 同一個離線者的整行。他的前一段還在寫入時先放回，等它寫完再提交（同 `drain_deferred`）。
+    fn dispatch_orphan_lines(&mut self, items: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
+        if items.first().is_some_and(|item| self.human.lane.is_busy_for(&item.replay.client_id)) {
+            self.put_back(items.into_iter().map(|item| (item, epoch)).collect(), fx);
+        } else {
+            self.submit_orphan_lines(items, epoch, self.now_cache, fx);
+        }
     }
 
     fn submit_raw_orphans(&mut self, items: Vec<ClassifiedReplay>, epoch: u64, fx: &mut Vec<Effect>) {
@@ -1298,6 +1306,13 @@ impl SessionCore {
     /// 回放點（命令結束、lease 關閉、撤銷的回放結算）：取出全部可回放的暫存輸入。
     pub(super) fn replay_point(&mut self, fx: &mut Vec<Effect>) {
         self.drain_deferred(None, self.now_cache, false, fx);
+    }
+
+    /// 一個 op 結束：關閉 lease 當下還不能補送的暫存輸入（前景還沒空出來、recover 的救援鍵還沒決定要不要送）這時補送。
+    pub(super) fn replay_after_op(&mut self, fx: &mut Vec<Effect>) {
+        if !self.human.deferred_is_empty() && self.deferred_replay_context_open() {
+            self.replay_point(fx);
+        }
     }
 
     /// 暫存輸入的唯一出口（`only` 為 `Some` 時只取該 client）：依原順序逐項照 client 當下的身分處理——可直接輸入者建立／併入
@@ -2079,6 +2094,13 @@ impl SessionCore {
         self.defer_outcome_warn(client_id, outcome, fx);
         if overflowed {
             self.drop_line_front(client_id, "deferred_overflow", fx);
+            // issue 498：最後這一行還沒打完，之後打的（或已在寫入排隊的）是它的後半段。
+            let line_ended = matches!(bytes.last(), Some(b'\r' | b'\n' | 0x03 | 0x15));
+            if !line_ended {
+                if let Some(console) = self.human.consoles.get_mut(client_id) {
+                    console.line.discard_rest_of_line();
+                }
+            }
         }
     }
 

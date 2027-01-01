@@ -1536,7 +1536,7 @@ changes:
     ab_participation: "absolute_only"
     phases: ["P7"]
     case_ids: ["bc58-open-is-busy-while-confirming-ready", "bc58-typed-input-is-sent-once-after-losing-the-console", "bc58-queued-input-is-sent-once-after-losing-the-console", "bc58-cleared-or-departed-input-is-not-sent"]
-    compatibility_impact: "Rust 1.0.0 之後的版本起：(1) 確認 READY 的 login run 在途時，session.interactive_open 一律回 SESSION_INTERACTIVE_BUSY（附 interactive_session_id，零 TX、不開 lease），不分 owner、有沒有 command 或 allow_attached；原本只有帶 allow_attached 時如此（BC-38），沒帶時會開成 lease 並打斷確認，帶 command 時還會回 TX 未完成的錯誤卻留下呼叫端不知道 id 的 lease。(2) 可直接輸入的 console 打的字，在確認途中暫存、或因前一段還在寫入而排隊時，輪到它時照該 console 當下的身分處理：仍可直接輸入就照原順序直接送出；途中失去輸入權（新的 console attach、human lease 被關閉、agent 開了 lease）就進它的行編輯器，與之後打的字合成一行，按 Enter 或取回輸入權後繼續打字時整行送出恰一次（BC-61）。原本行編輯器裡的半行在取回輸入權後沒有人送出，也沒有紀錄，不符 BC-20 的補送恰一次。daemon 不替失去輸入權的 console 直接寫 UART，不會插進別人的命令或 lease。被寫入端拒收或補送途中授權被收回的字放回暫存最前面，在途那一筆有了結果就自動接著處理，不必等下一次按鍵；前面還有字在排隊時後面的一律等，順序不會顛倒（1.0.0 可能把後打的字先送出）。不變：已按 Enter 的整行遇到別人持有 lease 時以 SESSION_INTERACTIVE_BUSY 結束並留命令紀錄；已離線的 console（BC-28）；release、recover 與開機 banner 清空暫存；flash 期間新打的字丟棄（先前暫存的留到 flash 結束後照順序送，1.0.0 會一起丟掉）。命令結束時，輸入權與閘門都恢復之後才補送，補送的行讓下一個命令開始執行時，之後打的字也不會混進那個命令。已知影響：呼叫端在板子剛重開時可能多收到幾秒可重試的 SESSION_INTERACTIVE_BUSY。Python 0.4.x 不變。"
+    compatibility_impact: "Rust 1.0.0 之後的版本起：(1) 確認 READY 的 login run 在途時，session.interactive_open 一律回 SESSION_INTERACTIVE_BUSY（附 interactive_session_id，零 TX、不開 lease），不分 owner、有沒有 command 或 allow_attached；原本只有帶 allow_attached 時如此（BC-38），沒帶時會開成 lease 並打斷確認，帶 command 時還會回 TX 未完成的錯誤卻留下呼叫端不知道 id 的 lease。(2) 可直接輸入的 console 打的字，在確認途中暫存、或因前一段還在寫入而排隊時，輪到它時照該 console 當下的身分處理：仍可直接輸入就照原順序直接送出；途中失去輸入權（新的 console attach、human lease 被關閉、agent 開了 lease）就進它的行編輯器，與之後打的字合成一行，按 Enter 或取回輸入權後繼續打字時整行送出恰一次（BC-61）。原本行編輯器裡的半行在取回輸入權後沒有人送出，也沒有紀錄，不符 BC-20 的補送恰一次。daemon 不替失去輸入權的 console 直接寫 UART，不會插進別人的命令或 lease。被寫入端拒收或補送途中授權被收回的字放回暫存最前面，在途那一筆有了結果就自動接著處理，不必等下一次按鍵；前面還有字在排隊時後面的一律等，順序不會顛倒（1.0.0 可能把後打的字先送出）。不變：已按 Enter 的整行遇到別人持有 lease 時以 SESSION_INTERACTIVE_BUSY 結束並留命令紀錄；已離線的 console（BC-28）；release、recover 與開機 banner 清空暫存；flash 期間新打的字丟棄（先前暫存的留到 flash 結束後照順序送，1.0.0 會一起丟掉）。命令結束時，輸入權與閘門都恢復之後才補送，補送的行讓下一個命令開始執行時，之後打的字也不會混進那個命令。recover 受理後沒有送救援鍵就結束時，暫存的字在它結束時補送。已知影響：呼叫端在板子剛重開時可能多收到幾秒可重試的 SESSION_INTERACTIVE_BUSY。Python 0.4.x 不變。"
     approval_conditions: "只修改 Rust sw-core（session_core 的 interactive_open、human_console 與 console 的暫存與排隊輸入路由）；不改錯誤碼、欄位與輸入權的授予規則。由 crates/sw-core/tests/i485_probe_input.rs、i485_input_exits.rs 與 i485_console_walk.rs（固定種子的隨機交錯）驗證；以模擬時序驗證，沒有在實體板或 com0com 上量測。Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111", "BC-20", "BC-28", "BC-38", "BC-57"]
   - id: "BC-59"
@@ -1666,7 +1666,7 @@ changes:
     ab_participation: "absolute_only"
     phases: ["P7"]
     case_ids: ["bc63-typing-waits-for-queued-lines"]
-    compatibility_impact: "Rust 1.0.0 之後的版本起，console 以行模式打的整行還在排隊時，不取得直接輸入權；排隊的整行依序跑完後才取得，等候期間打的字排在後面。原本每筆命令一結束就給，後打的字會比排隊的整行先到板子，兩段混成一行執行；PTY console 排隊的整行還會被它自己的 lease 擋下，以 SESSION_INTERACTIVE_BUSY 結束，現在照順序執行。整行打開互動程式或逾時升格時照舊立刻取得輸入權，排在後面的整行以 SESSION_INTERACTIVE_BUSY 結束。影響：這段期間 session 狀態的 interactive_owner 為空，直到排隊的整行跑完。"
+    compatibility_impact: "Rust 1.0.0 之後的版本起，console 以行模式打的整行還在排隊時，不取得直接輸入權；排隊的整行依序跑完後才取得，等候期間打的字排在後面。原本每筆命令一結束就給，後打的字會比排隊的整行先到板子，兩段混成一行執行；PTY console 排隊的整行還會被它自己的 lease 擋下，以 SESSION_INTERACTIVE_BUSY 結束，現在照順序執行。整行打開互動程式或逾時升格時照舊立刻取得輸入權，排在後面的整行以 SESSION_INTERACTIVE_BUSY 結束。影響：這段期間 session 狀態的 interactive_owner 為空，直到排隊的整行跑完；自己排隊的整行執行中卡住時按的 Ctrl-C，要等它逾時、取得輸入權之後再按一次鍵才一起送出（BC-61）。"
     approval_conditions: "只修改 Rust sw-core（輸入權的授予時機、lease 對自己排隊的整行的判斷）；不改錯誤碼、欄位與 RPC。只看 console 打的整行，RPC 與 CLI 命令不算。由 crates/sw-core/tests/i485_input_exits.rs 的 i499_* 測試與 i485_console_walk.rs 的固定種子隨機交錯驗證；沒有在實體板上量測。Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111", "BC-58", "BC-61"]
   - id: "BC-64"
@@ -1692,7 +1692,7 @@ changes:
     ab_participation: "absolute_only"
     phases: ["P7"]
     case_ids: ["bc64-overlong-line-tail-is-dropped", "bc64-expired-stored-input-is-reported"]
-    compatibility_impact: "Rust 1.0.0 之後的版本起：(1) 行模式下超過行長上限（16385 bytes）而被丟棄的一行，到行終止符為止都屬於那一行，不論之後走哪條路徑。原本丟棄狀態會因取得直接輸入權或離線而消失，尾段加 Enter 就被當成一行執行；現在尾段一起丟棄，每行記一筆 console_input_rejected（reason=line_overflow）。直接輸入時 Ctrl-C、Ctrl-U 也結束這一行，按鍵本身照常送出。(2) 直接輸入的 console 在 agent lease 期間打的半行，因 lease 過期而丟棄（SC-31(b)）時，只對該 console 顯示一行說明，提醒板子上可能還留著前半行；daemon 不寫 UART。影響：超長行之後直接打下一行而沒有先按 Enter，第一個 Enter 之前的字不會送出（行模式原本就是如此）。"
+    compatibility_impact: "Rust 1.0.0 之後的版本起：(1) 行模式下超過行長上限（16385 bytes）而被丟棄的一行，到行終止符為止都屬於那一行，不論之後走哪條路徑。原本丟棄狀態會因取得直接輸入權或離線而消失，尾段加 Enter 就被當成一行執行；現在尾段一起丟棄，每行記一筆 console_input_rejected（reason=line_overflow）。直接輸入時 Ctrl-C、Ctrl-U 也結束這一行，按鍵本身照常送出。(2) 直接輸入的 console 在 agent lease 期間打的半行，因 lease 過期而丟棄（SC-31(b)）時，只對該 console 顯示一行說明，提醒板子上可能還留著前半行；daemon 不寫 UART。(3) 暫存的輸入超過上限（262144 bytes）整段清掉時，最後那一行還沒打完的部分也照 (1) 丟棄，原本會單獨送出；寫入排隊超過上限時照舊只清掉已排隊的並留 WARNING。影響：超長行之後直接打下一行而沒有先按 Enter，第一個 Enter 之前的字不會送出（行模式原本就是如此）。"
     approval_conditions: "只修改 Rust sw-core（行編輯器的丟棄狀態、直接輸入與離線結算、lease 過期時的說明）；不改行長上限、行模式的 WARNING 與回顯、SC-31(b) 的丟棄規則。由 crates/sw-core/tests/i498_partial_line.rs 驗證；沒有在實體板上量測。Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111", "BC-28", "BC-61", "SC-31"]
   - id: "BC-65"

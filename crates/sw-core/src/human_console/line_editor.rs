@@ -101,6 +101,12 @@ impl LineEditor {
         std::mem::take(&mut self.buf)
     }
 
+    /// 這一行的前半段已經在別處丟掉（暫存超過上限）：剩下的部分比照超長行，到行終止符為止都不能單獨送出。
+    pub fn discard_rest_of_line(&mut self) {
+        self.discarding = true;
+        self.discard_recorded = false;
+    }
+
     /// 超長行還在丟棄時，不經行編輯器處理的 `bytes` 開頭有多長仍屬於那一行：到行終止符（含）為止；直接輸入（`raw`）時 Ctrl-C、
     /// Ctrl-U 也結束那一行，按鍵本身不算在內。沒有結束就是整段，丟棄狀態延續。回傳（長度, 要不要記錄），每行只記一筆。
     pub fn skip_discarded(&mut self, bytes: &[u8], raw: bool) -> (usize, bool) {

@@ -1230,7 +1230,9 @@ fn i485_dropping_the_second_half_drops_the_first() {
         }
         assert_eq!(rejected_in(&fx), expected, "{why}");
         h.input("c1", b"\r");
-        assert_eq!(lines_of(&h, "c1"), [""], "{why}");
+        // 暫存超過上限時後半段還沒打完（issue 498）：這個 Enter 結束的是被丟掉的那一行。
+        let lines: &[&str] = if why == "deferred_overflow" { &[] } else { &[""] };
+        assert_eq!(lines_of(&h, "c1"), lines, "{why}");
     }
 }
 
@@ -1762,4 +1764,115 @@ fn i499_resuming_after_a_self_test_keeps_waiting() {
     assert!(h.human_suspend_begin().0, "前提：暫停了 c1 的 lease");
     h.human_suspend_end(true);
     assert_eq!(owner(&h), None, "date 還在排隊");
+}
+
+/// c1 打的整行與結果：有錯誤碼就是錯誤碼，否則是狀態。
+fn line_results(h: &CoreHarness) -> Vec<(String, String)> {
+    let text = |r: &sw_proto::pyjson::PyDict, key: &str| r.get(key).and_then(PyValue::as_str).unwrap_or_default().to_string();
+    h.reg
+        .records_for_test()
+        .iter()
+        .filter(|r| text(r, "source") == "human:c1")
+        .map(|r| (text(r, "command"), if text(r, "error_code").is_empty() { text(r, "status") } else { text(r, "error_code") }))
+        .collect()
+}
+
+/// 互動程式已經取得輸入權，同一個人又開了下一支：後面的整行不能送進執行中的程式。前一行逾時升格時也一樣。
+#[test]
+fn i499_line_after_two_programs_is_refused() {
+    for (kind, first) in [
+        (ConsoleTransportKind::Pty, "vi a"),
+        (ConsoleTransportKind::Com0com, "vi a"),
+        (ConsoleTransportKind::TcpTelnet, "vi a"),
+        (ConsoleTransportKind::Com0com, "sleep 99"),
+    ] {
+        let what = format!("{kind:?} {first}");
+        let mut h = core();
+        let op = lines_behind_two_commands(&mut h, kind, format!("{first}\rvi b\rdate\r").as_bytes());
+        let op = op_of(&finish(&mut h, op)).expect("第二筆起跑");
+        let mut fx = finish(&mut h, op);
+        for expected in [first, "vi b"] {
+            assert_eq!(started_lines(&h).last().map(String::as_str), Some(expected), "前提 {what}");
+            let (op_id, epoch) = (op_of(&fx).expect("前提：起跑"), h.epoch());
+            let outcome = if expected == "sleep 99" {
+                OpOutcome::PromptTimeout { stdout: String::new(), last_rx_wal_seq: None }
+            } else {
+                OpOutcome::Sent { bytes: 1 }
+            };
+            fx = h.feed(ControlEvent::OpFinished { op_id, epoch, outcome, after_rx_seq: None });
+        }
+        assert_eq!(owner(&h).as_deref(), Some("human:c1"), "前提 {what}：直接操作 vi");
+        assert_eq!(op_of(&fx), None, "{what}：date 會送進執行中的 vi");
+        assert_eq!(line_results(&h).last().unwrap(), &("date".to_string(), "SESSION_INTERACTIVE_BUSY".to_string()), "{what}");
+    }
+}
+
+/// 離線者先打的字還在寫入、被擋下放回時，他後打的整行要排在後面，不能趁定期掃描先執行。
+#[test]
+fn i493_departed_line_waits_for_own_earlier_input() {
+    let mut h = core();
+    h.attach_pty_console("c1", true);
+    // c1 的 human lease 過期；agent 的互動命令還在寫入時 lease 就被關閉，c1 先打的字成為孤兒輸入。
+    h.clock.advance(secs(25 * 3600));
+    let mut top = agent_submit("top");
+    top.mode = "interactive".into();
+    let (_, fx) = h.rpc_full(SessionRequest::Submit(top));
+    let (top, epoch) = (op_of(&fx).expect("前提：top 起跑"), h.epoch());
+    h.input("c1", b"date\r");
+    let interactive_id = h.core.active_lease().filter(|l| !l.is_human()).expect("前提：agent lease").interactive_id.clone();
+    h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+    stream(&mut h, "c2");
+    h.input("c2", b"ls\r");
+    h.input("c1", b"uptime\r");
+    let fx = h.feed(ControlEvent::OpFinished { op_id: top, epoch, outcome: OpOutcome::Sent { bytes: 1 }, after_rx_seq: None });
+    assert_eq!(human_txs(&fx), [(TxClass::HumanReplay, "date\r".to_string())], "前提：先打的字在途");
+    assert_eq!(h.deferred_len("c1"), 7, "前提：後打的整行在暫存");
+    h.disconnect("c1");
+    assert!(h.core.human_console().lane.is_busy_for("c1"), "前提：離線時還在寫入");
+    h.scan(None);
+    assert_eq!(started_lines(&h), [] as [&str; 0]);
+    assert_eq!(lines_of(&h, "c1"), [] as [&str; 0], "先打的字還沒寫完，後打的整行就交給了命令佇列");
+    reject(&mut h, FenceReject::Frozen);
+    let (adm, _) = h.fg_begin(false);
+    h.fg_finish(adm);
+    assert_eq!(h.human_tx().last().map(|tx| tx.2.clone()), Some(b"date\r".to_vec()), "先打的字先送");
+    assert_eq!(core_rejected(&h), []);
+}
+
+/// recover 受理後沒有送救援鍵就結束（沒有必要或失敗）：暫存的整行這就送出，不必等使用者再按一次鍵。
+#[test]
+fn i485_recover_that_never_starts_sends_stored_input() {
+    for failed in [false, true] {
+        let mut h = core();
+        h.attach_pty_console("c1", true);
+        open_agent(&mut h);
+        h.input("c1", b"ls\r");
+        let (_rx, fx) = h.rpc_deferred(SessionRequest::Recover { force: false, timeout_s: 5.0 });
+        let (op_id, epoch) = (op_of(&fx).expect("前提：救援起跑"), h.epoch());
+        assert_eq!((write_all(&mut h), h.deferred_len("c1")), (String::new(), 3), "前提：救援結束之前不寫入");
+        if failed {
+            let outcome = OpOutcome::Error(sw_proto::pycompat::PyErr::value_error("recover failed"));
+            h.feed(ControlEvent::OpFinished { op_id, epoch, outcome, after_rx_seq: None });
+        } else {
+            finish(&mut h, op_id);
+        }
+        assert_eq!(write_all(&mut h), "ls\r", "failed={failed}");
+    }
+}
+
+/// 在途的字被擋下放回暫存，接著輪到排隊中的字時超過上限：同一行還在排隊的後半段也一起丟，下一行不受影響。
+#[test]
+fn i498_full_buffer_also_drops_the_queued_rest_of_the_line() {
+    let mut h = core();
+    stream(&mut h, "c1");
+    for typed in [&vec![b'x'; 200_000][..], &vec![b'x'; 100_000], b"tail\r", b"uptime\r"] {
+        h.input("c1", typed);
+    }
+    assert_eq!(h.deferred_len("c1"), 0, "前提：第一段在途，其餘在排隊");
+    probe(&h, true);
+    reject(&mut h, FenceReject::OwnerMismatch);
+    assert_eq!(h.deferred_len("c1"), 12, "前提：超過上限的部分已清掉，只剩最後兩段");
+    probe(&h, false);
+    h.login_probe_ended();
+    assert_eq!(write_all(&mut h), "uptime\r");
 }
