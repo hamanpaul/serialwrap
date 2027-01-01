@@ -320,6 +320,8 @@ pub struct CoreHarness {
 struct HarnessWorkers {
     items: HashMap<u64, IoWorker>,
     finish_tx: sw_core::mailbox::ControlSender,
+    /// `opened_bridge` 開過的假裝置；收尾時拔除（見 `Drop`）。
+    opened: Vec<FakeDevice>,
 }
 
 impl HarnessWorkers {
@@ -327,6 +329,7 @@ impl HarnessWorkers {
         HarnessWorkers {
             items: HashMap::new(),
             finish_tx,
+            opened: Vec::new(),
         }
     }
 
@@ -350,6 +353,11 @@ impl Drop for HarnessWorkers {
                 StopId(u64::MAX.saturating_sub(epoch)),
                 self.finish_tx.clone(),
             );
+        }
+        // 已開啟但沒有被採用的 bridge（落盤未完成或失敗、過期的開埠結果）不在 `items` 內，丟棄時沒有人叫停 reader；
+        // 拔除裝置讓它自行結束，否則讀取執行緒會累積到測試行程結束。
+        for device in self.opened.drain(..) {
+            device.remove();
         }
     }
 }
@@ -767,7 +775,8 @@ impl CoreHarness {
 
     /// 建立指定 fake 路徑的 opened bridge，用於延遲／過期開啟回歸案例。
     pub fn opened_bridge(&mut self, real_path: &str) -> OpenedBridge {
-        let _ = self.serial.add_device(real_path);
+        let device = self.serial.add_device(real_path);
+        self.workers.opened.push(device);
         let epoch = self.epochs.next();
         let worker = self.start_worker_at(epoch, real_path);
         OpenedBridge {

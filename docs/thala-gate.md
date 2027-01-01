@@ -181,6 +181,7 @@ Thala 的執行 bootstrap 以 `sys.addaudithook` 監看整段執行，下列任�
 - 預設只建置、測試**有改動的 package**（等同對每個改動的 crate 加 `-p <crate>`）；依賴它的其他 crate 不會一併測試，跨 crate 的影響由 PR CI 的完整測試補驗。
 - 只要有任何一個改動檔案**不在 `crates/<crate>/` 之下**（例如根目錄的 `Cargo.toml`、`Cargo.lock`、`docs/`、`tests/`、`.thala/`），就**退回 `--workspace`**，整個 workspace 都建置與測試，耗時明顯較長。
 - 容器內每個 job 有行程／執行緒數量上限（每個 job 的 thread 上限為 640）；測試不得假設可以無限開執行緒。
+- 容器 image 需要 `jq`：`crates/sw-daemon/tests/v053_list_clients.rs` 會執行 `minicom_router.sh`，它以 `jq` 解析 JSON。
 
 ### 為什麼有 6 個 `--skip`
 
