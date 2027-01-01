@@ -147,7 +147,8 @@ serialwrap setup --rollback
 
 ### 回滾行為原則
 - **CLI 與 Daemon 成對切換**：`setup --rollback` 會切換 Rust CLI、Daemon 執行程式與監管排程定義，不會留下 CLI 與 Daemon 版本不符的狀態。
-- **不會退回的內容**：minicom 包裝腳本（Linux）、agent skill 說明與預設 profile 會留在新版的內容，不跟著退回。需要舊內容時，請重新安裝該舊版。
+- **agent skill 說明與 minicom 包裝腳本（Linux）**：換回升級前的內容；升級後你改過的檔案保留不動，並在 stderr 列出。只有從 1.0.0 之後的版本升級時建立的備份才含這些檔，較舊的備份會維持目前內容。
+- **不會退回的內容**：profile 留在目前的內容。需要舊內容時，請重新安裝該舊版。
 - **交接保護**：同樣必須通過安全檢查（無進行中 flash 與傳輸），舊版確認關閉後始切回 Previous 版本。
 
 ---

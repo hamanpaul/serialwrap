@@ -205,11 +205,15 @@ fn i486_files_edited_after_the_upgrade_are_kept() {
     for path in &edited {
         t.write_file(path, mine);
     }
+    let since = t.fs_mutations().len();
     let (rc, out, err) = rollback(&t, false);
     assert_eq!(rc, 0, "{out}\n{err}");
     for path in &edited {
         assert_eq!(read(path), mine, "{} 應保留使用者改過的內容", path.display());
-        assert!(err.contains(&path.display().to_string()), "stderr 應說明保留的檔案：{err}");
+        let shown = |text: &str| text.replace('\\', "/");
+        assert!(shown(&err).contains(&shown(&path.display().to_string())), "stderr 應說明保留的檔案：{err}");
+        let touched = t.fs_mutations()[since..].iter().filter(|item| item.ends_with(&format!(":{}", path.display()))).count();
+        assert_eq!(touched, 0, "{} 不得重寫或改權限", path.display());
     }
     for (name, _) in &WRAPPERS[1..] {
         assert_eq!(read(&wrapper_path(&t, name)), old_wrapper(name));
@@ -257,9 +261,12 @@ fn i486_backup_without_assets_record() {
     for name in SKILLS {
         t.write_file(&skill_dir(&t).join(name), embedded_skill(name));
     }
+    let mine = b"#!/bin/sh\n# user edited\n";
+    t.write_file(&wrapper_path(&t, WRAPPERS[0].0), mine);
     let (rc, out, err) = t.run(&["setup", "--rollback"]);
     assert_eq!(rc, 0, "{out}\n{err}");
-    for (name, rel) in WRAPPERS {
+    assert_eq!(read(&wrapper_path(&t, WRAPPERS[0].0)), mine, "使用者改過的內容也要維持");
+    for (name, rel) in &WRAPPERS[1..] {
         assert_eq!(read(&wrapper_path(&t, name)), embedded_tool(rel), "{name} 應維持目前內容");
     }
     for name in SKILLS {
@@ -269,22 +276,30 @@ fn i486_backup_without_assets_record() {
     assert_eq!(notes, 1, "stderr 應有且僅有一行 assets.json 說明：{err}");
 }
 
+/// 改寫目前備份的 assets.json，並更新 manifest 內的雜湊。
+fn edit_record(t: &TestEnv, edit: impl FnOnce(&str) -> String) {
+    let backup = t.backup_dir_of(&json(&String::from_utf8(read(&t.root().current_file)).unwrap()));
+    let (record_path, manifest_path) = (backup.join("assets.json"), backup.join("manifest.json"));
+    let record = String::from_utf8(read(&record_path)).unwrap();
+    let edited = edit(&record);
+    assert_ne!(edited, record, "前提：有改到");
+    let manifest = String::from_utf8(read(&manifest_path)).unwrap();
+    let hash = |text: &str| sw_proto::digest::sha256_hex(text.as_bytes());
+    assert!(manifest.contains(&hash(&record)), "manifest 應含 assets.json 的雜湊");
+    std::fs::write(&record_path, &edited).unwrap();
+    std::fs::write(&manifest_path, manifest.replace(&hash(&record), &hash(&edited))).unwrap();
+}
+
 /// 備份由別的版本建立、多了本版不認得的檔案：略過並說明，其餘照常還原。
 #[test]
 fn i486_unknown_backup_entry_is_skipped() {
     let t = upgrade_env(false, CURRENT_VERSION);
     write_old_assets(&t, true);
     upgrade(&t);
-    let backup = t.backup_dir_of(&json(&String::from_utf8(read(&t.root().current_file)).unwrap()));
-    let (record_path, manifest_path) = (backup.join("assets.json"), backup.join("manifest.json"));
-    let record = String::from_utf8(read(&record_path)).unwrap();
-    let at = record.find('[').expect("assets.json 應有 items 清單") + 1;
-    let extended = format!("{}{{\"id\":\"wrapper/from-other-version\",\"present\":true}},{}", &record[..at], &record[at..]);
-    let manifest = String::from_utf8(read(&manifest_path)).unwrap();
-    let old_hash = sw_proto::digest::sha256_hex(record.as_bytes());
-    assert!(manifest.contains(&old_hash), "manifest 應含 assets.json 的雜湊");
-    std::fs::write(&record_path, &extended).unwrap();
-    std::fs::write(&manifest_path, manifest.replace(&old_hash, &sw_proto::digest::sha256_hex(extended.as_bytes()))).unwrap();
+    edit_record(&t, |record| {
+        let at = record.find('[').expect("assets.json 應有 items 清單") + 1;
+        format!("{}{{\"id\":\"wrapper/from-other-version\",\"present\":true}},{}", &record[..at], &record[at..])
+    });
     let (rc, out, err) = rollback(&t, false);
     assert_eq!(rc, 0, "{out}\n{err}");
     assert!(err.contains("wrapper/from-other-version"), "stderr 應說明略過的檔案：{err}");
@@ -313,9 +328,9 @@ fn i486_failed_update_restores_assets() {
 #[test]
 fn i486_restore_failure_is_reported() {
     const FAILING: &str = "serialwrap-minicom-raw";
-    // 升級寫一次、退回的 materialize 寫一次，第三次（自備份還原）起注入寫入失敗。
+    // 升級寫一次，第二次（退回時自備份換回）起注入寫入失敗。
     let t = upgrade_env(false, CURRENT_VERSION)
-        .with_fs_fault_write_suffix_after(&format!(".local/bin/{FAILING}"), 2);
+        .with_fs_fault_write_suffix_after(&format!(".local/bin/{FAILING}"), 1);
     write_old_assets(&t, true);
     upgrade(&t);
     let (rc, out, err) = rollback(&t, false);
@@ -332,4 +347,148 @@ fn i486_restore_failure_is_reported() {
     }
     let current = sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap();
     assert_eq!(current.bundle_version, CURRENT_VERSION, "目前版本仍應是退回前的版本");
+}
+
+/// 由別的版本的 CLI 執行退回：判斷依備份記下的雜湊，不是這支 CLI 的內嵌內容；沒改過的檔案照樣換回舊版。
+#[test]
+fn i486_rollback_by_another_cli_version() {
+    let t = upgrade_env(false, CURRENT_VERSION);
+    write_old_assets(&t, true);
+    upgrade(&t);
+    let (name, rel) = WRAPPERS[0];
+    let theirs = b"#!/bin/sh\n# installed by another version\n";
+    let hash = sw_proto::digest::sha256_hex;
+    edit_record(&t, |record| record.replace(&hash(embedded_tool(rel)), &hash(theirs)));
+    t.write_file(&wrapper_path(&t, name), theirs);
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(read(&wrapper_path(&t, name)), old_wrapper(name));
+    assert!(!err.contains("保留升級後改過的檔案"), "{err}");
+}
+
+/// 退回之後再退回一次（回到新版）：沒改過的檔案換成新版內容，第一次退回時保留的修改仍在。
+#[test]
+fn i486_rolling_back_twice_returns_to_the_new_files() {
+    let t = upgrade_env(false, CURRENT_VERSION);
+    write_old_assets(&t, true);
+    upgrade(&t);
+    let mine = b"edited after the upgrade\n";
+    t.write_file(&wrapper_path(&t, WRAPPERS[0].0), mine);
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    t.rpc().respond_after_relaunch(&endpoint(&t, false), "health.status", &health_status(5454, CURRENT_VERSION));
+    let (rc, out, err) = t.run(&["setup", "--rollback"]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(read(&wrapper_path(&t, WRAPPERS[0].0)), mine);
+    for (name, rel) in &WRAPPERS[1..] {
+        assert_eq!(read(&wrapper_path(&t, name)), embedded_tool(rel), "{name} 應回到新版");
+    }
+    for name in SKILLS {
+        assert_eq!(read(&skill_dir(&t).join(name)), embedded_skill(name), "{name} 應回到新版");
+    }
+}
+
+/// 退回失敗後的自動還原：動手前（升級後被刪掉）不存在的檔案，不得留下退回寫的那一份。
+#[test]
+fn i486_failed_rollback_removes_what_it_created() {
+    // 第三個 wrapper 升級時寫得進去，退回時寫入失敗；第一個在它之前已寫好。
+    let t = upgrade_env(false, CURRENT_VERSION).with_fs_fault_write_suffix_after(&format!(".local/bin/{}", WRAPPERS[2].0), 1);
+    write_old_assets(&t, true);
+    upgrade(&t);
+    let gone = wrapper_path(&t, WRAPPERS[0].0);
+    std::fs::remove_file(&gone).unwrap();
+    let since = t.fs_mutations().len();
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    let written = format!("write_file:{}", gone.display());
+    assert!(t.fs_mutations()[since..].iter().any(|item| *item == written), "前提：退回寫過這個檔案");
+    assert!(!gone.exists(), "還原後應回到動手前（不存在）：{err}");
+    for (name, rel) in &WRAPPERS[1..] {
+        assert_eq!(read(&wrapper_path(&t, name)), embedded_tool(rel), "{name} 應為退回前的內容");
+    }
+}
+
+/// 升級寫到一半失敗（磁碟寫滿）：自動還原後不得留下殘檔，不論升級前有沒有這個檔案。
+#[test]
+fn i486_partial_write_leaves_nothing_behind() {
+    let (name, _) = WRAPPERS[2];
+    for existed in [false, true] {
+        let t = upgrade_env(false, OLD_VERSION).with_restart_on_failure();
+        write_old_assets(&t, true);
+        if !existed {
+            std::fs::remove_file(wrapper_path(&t, name)).unwrap();
+        }
+        let t = t.with_fs_next_write_halfway(&format!(".local/bin/{name}"));
+        let (rc, out, err) = t.run_from_bundle(&["setup"]);
+        assert_eq!(rc, 2, "{out}\n{err}");
+        assert_eq!(json(&out)["update"]["reverted"], true, "{out}\n{err}");
+        assert!(t.fs_write_fault_hits() >= 1, "前提：寫到一半失敗");
+        if existed {
+            assert_eq!(read(&wrapper_path(&t, name)), old_wrapper(name));
+        } else {
+            assert!(!wrapper_path(&t, name).exists(), "不得留下殘檔");
+        }
+    }
+}
+
+/// wrapper 不能寫（例如曾用 sudo 安裝）或路徑是目錄：升級失敗，但自動還原要完成並重新啟動 daemon，不能卡在這個檔案。
+#[test]
+fn i486_unusable_wrapper_does_not_block_the_revert() {
+    let (name, _) = WRAPPERS[0];
+    for directory in [false, true] {
+        let t = upgrade_env(false, OLD_VERSION).with_restart_on_failure();
+        write_old_assets(&t, true);
+        let path = wrapper_path(&t, name);
+        if directory {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        let t = t.with_fs_fault_write_suffix(&format!(".local/bin/{name}"));
+        let (rc, out, err) = t.run_from_bundle(&["setup"]);
+        assert_eq!(rc, 2, "{out}\n{err}");
+        let report = &json(&out)["update"];
+        assert_eq!(report["reverted"], true, "directory={directory}：{out}\n{err}");
+        assert_ne!(report["revert_pending"], true, "directory={directory}：{out}");
+        assert!(!t.fs_mutations().iter().any(|item| *item == format!("set_mode:{}", path.display())), "內容沒變就不改權限");
+        for (other, _) in &WRAPPERS[1..] {
+            assert_eq!(read(&wrapper_path(&t, other)), old_wrapper(other));
+        }
+        if directory {
+            assert!(path.is_dir(), "不得動使用者的目錄");
+        }
+    }
+}
+
+/// skill 連結是複製的目錄時，使用者改的是 agent 實際讀的那一份：退回要保留，不得被重建的複製蓋掉。
+#[test]
+fn i486_edited_skill_copy_is_kept() {
+    let t = upgrade_env(true, CURRENT_VERSION).with_dir_links_copied();
+    write_old_assets(&t, false);
+    upgrade(&t);
+    let copy = skill_link(&t).join(SKILLS[0]);
+    assert!(!skill_link(&t).is_symlink() && copy.is_file(), "前提：連結是複製的目錄");
+    let mine = b"edited in the agent directory\n";
+    t.write_file(&copy, mine);
+    let (rc, out, err) = rollback(&t, true);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(read(&copy), mine);
+    assert!(err.contains("保留升級後改過的檔案"), "{err}");
+    assert_eq!(read(&skill_link(&t).join(SKILLS[1])), old_skill(SKILLS[1]), "沒改過的照樣換回舊版");
+}
+
+/// 退回時 wrapper 的路徑已換成目錄（讀不到）：說明並略過，其餘照常退回。
+#[test]
+fn i486_unreadable_wrapper_is_skipped_on_rollback() {
+    let t = upgrade_env(false, CURRENT_VERSION);
+    write_old_assets(&t, true);
+    upgrade(&t);
+    let path = wrapper_path(&t, WRAPPERS[0].0);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(path.is_dir() && err.contains(WRAPPERS[0].0), "{err}");
+    for (name, _) in &WRAPPERS[1..] {
+        assert_eq!(read(&wrapper_path(&t, name)), old_wrapper(name));
+    }
 }
