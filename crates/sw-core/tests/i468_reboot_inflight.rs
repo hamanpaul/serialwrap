@@ -105,7 +105,7 @@ fn tx_since(h: &ActorRig, count: usize) -> Vec<Vec<u8>> {
 fn abort_metas(h: &ActorRig) -> Vec<PyDict> {
     h.wal_meta_events()
         .into_iter()
-        .filter(|meta| meta["event"] == PyValue::from("command_aborted_in_flight"))
+        .filter(|meta| meta["event"].as_str() == Some("command_aborted_in_flight"))
         .collect()
 }
 
@@ -281,7 +281,7 @@ fn a5_queued_command_is_refused_not_sent() {
 
 #[test]
 fn a6_result_does_not_depend_on_how_rx_is_split() {
-    let after_banner = [&BOOT_DONE[..], b"[   30.1] br-lan: port 1 entered forwarding state\r\n"].concat();
+    let after_banner = [BOOT_DONE, b"[   30.1] br-lan: port 1 entered forwarding state\r\n"].concat();
     for size in [1, 7, 64, after_banner.len()] {
         assert_aborts_after(
             BANNER.chunks(size).chain(after_banner.chunks(size)),
@@ -387,7 +387,7 @@ fn k5_a_prompt_after_the_boot_log_means_the_shell_is_alive() {
     let sent = tx_since(&h, tx_before);
     let record = h.command_get(&id);
     assert!(
-        record["status"] != PyValue::from("running") || sent.is_empty(),
+        record["status"].as_str() != Some("running") || sent.is_empty(),
         "命令執行中不得送任何位元組：{record:?} {sent:?}"
     );
 }
