@@ -736,31 +736,31 @@ fn restore_assets(ctx: &mut CliCtx<'_>, backup: &Path, captured: Option<&[Option
             None if ctx.p.fs.exists(&item.path) => Some(ctx.p.fs.read(&item.path).map_err(|error| format!("讀取 {} 失敗：{}", item.path.display(), error.py_message))?),
             None => None,
         };
-        if present {
+        let previous = if present {
             let source = backup.join("assets").join(&item.id);
-            let bytes = ctx.p.fs.read(&source).map_err(|error| format!("讀取備份 {} 失敗：{}", source.display(), error.py_message))?;
-            let on_disk = if ctx.p.fs.exists(&item.path) { ctx.p.fs.read(&item.path).ok() } else { None };
-            if on_disk.as_deref() != Some(bytes.as_slice()) {
-                crate::setup_cmd::write_asset(ctx, &item.path, &bytes).map_err(|error| format!("{error:?}"))?;
-            }
-            if item.wrapper {
-                ctx.p.fs.set_mode(&item.path, 0o755).map_err(|error| format!("設定 wrapper 權限 {} 失敗：{}", item.path.display(), error.py_message))?;
-            }
+            Some(ctx.p.fs.read(&source).map_err(|error| format!("讀取備份 {} 失敗：{}", source.display(), error.py_message))?)
         } else {
-            match current {
-                Some(bytes) if bytes != item.embedded => {
-                    // 使用者改過：保留（rollback 的 materialize 可能已覆寫，補回原內容）。
-                    let on_disk = if ctx.p.fs.exists(&item.path) { ctx.p.fs.read(&item.path).ok() } else { None };
-                    if on_disk.as_deref() != Some(bytes.as_slice()) {
-                        crate::setup_cmd::write_asset(ctx, &item.path, &bytes).map_err(|error| format!("{error:?}"))?;
-                    }
-                }
-                _ => {
-                    if ctx.p.fs.exists(&item.path) {
-                        ctx.p.fs.remove_file(&item.path).map_err(|error| format!("移除 {} 失敗：{}", item.path.display(), error.py_message))?;
-                    }
-                }
+            None
+        };
+        // 升級時寫的是本版內嵌內容；目前內容不同，就是使用者在升級後改過：保留（rollback 的 materialize 可能已覆寫，補回原內容）。
+        // 失敗後的自動還原沒有 `captured`：備份是動手前才做的，磁碟上的可能是做到一半寫的，有備份就以備份為準。
+        let trusted = captured.is_some() || previous.is_none();
+        let edited = current.filter(|bytes| trusted && bytes != item.embedded && previous.as_ref() != Some(bytes));
+        if edited.is_some() {
+            let _ = ctx.io.err_str(&format!("serialwrap setup: 保留升級後改過的檔案，未換回舊版內容：{}\n", item.path.display()));
+        }
+        let Some(bytes) = edited.or(previous) else {
+            if ctx.p.fs.exists(&item.path) {
+                ctx.p.fs.remove_file(&item.path).map_err(|error| format!("移除 {} 失敗：{}", item.path.display(), error.py_message))?;
             }
+            continue;
+        };
+        let on_disk = if ctx.p.fs.exists(&item.path) { ctx.p.fs.read(&item.path).ok() } else { None };
+        if on_disk.as_deref() != Some(bytes.as_slice()) {
+            crate::setup_cmd::write_asset(ctx, &item.path, &bytes).map_err(|error| format!("{error:?}"))?;
+        }
+        if item.wrapper {
+            ctx.p.fs.set_mode(&item.path, 0o755).map_err(|error| format!("設定 wrapper 權限 {} 失敗：{}", item.path.display(), error.py_message))?;
         }
     }
     let skill_dir = dirs.data.join("skill");
