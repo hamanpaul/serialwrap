@@ -101,6 +101,7 @@ pub struct FaultFs {
     next_dir_link_fails: std::sync::atomic::AtomicBool,
     remove_fault_suffix: Mutex<Option<String>>,
     copy_tree_fault: Mutex<bool>,
+    copy_tree_dest_fault: Mutex<Option<String>>,
     mkdirs_fault_suffix: Mutex<Option<String>>,
     lock_error_kind: Mutex<Option<PalErrorKind>>,
     after_read_hook: Mutex<Option<AfterReadHook>>,
@@ -135,6 +136,7 @@ impl FaultFs {
             next_dir_link_fails: std::sync::atomic::AtomicBool::new(false),
             remove_fault_suffix: Mutex::new(None),
             copy_tree_fault: Mutex::new(false),
+            copy_tree_dest_fault: Mutex::new(None),
             mkdirs_fault_suffix: Mutex::new(None),
             lock_error_kind: Mutex::new(None),
             after_read_hook: Mutex::new(None),
@@ -266,6 +268,14 @@ impl FaultFs {
             .copy_tree_fault
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    /// `copy_tree(_, to)` 的目的地路徑含有此字串時回 `Io` 錯誤（比對時統一分隔符為 `/`）；其餘的 `copy_tree` 照常。
+    pub fn fail_copy_tree_when_dest_contains(&self, part: &str) {
+        *self
+            .copy_tree_dest_fault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(norm_pattern(part));
     }
 
     /// 模擬另一個行程持有鎖，直到假時鐘到達指定時間；`None` 表示一直持有。
@@ -447,6 +457,14 @@ impl crate::fs_ops::FsOps for FaultFs {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
         {
+            return Err(PalError::plain(PalErrorKind::Io, "fake copy_tree fault"));
+        }
+        let dest_fault = self
+            .copy_tree_dest_fault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if matches!(dest_fault, Some(part) if norm_path(to).contains(&part)) {
             return Err(PalError::plain(PalErrorKind::Io, "fake copy_tree fault"));
         }
         self.inner.copy_tree(from, to)
