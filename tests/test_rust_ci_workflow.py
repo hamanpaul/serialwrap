@@ -1297,6 +1297,10 @@ RELEASE_RUN_JOBS = (RELEASE_SHARD_JOB, RELEASE_RE2_SHARD_JOB)
 RELEASE_ALL_TEST_JOBS = (*RELEASE_RUN_JOBS, *RELEASE_TEST_JOBS)
 # 發布鏈上的 job 共同的前置：policy check、tag 分類、RC 探測。
 RELEASE_GATE_NEEDS = {"project-policy", "classify-tag", "find-rc-assets"}
+# issue 473：內容已在 release PR 測過時，四個測試 job 的每一步都略過（job 仍成功）；job 層的 needs 與 if 不變。
+REUSE_NOT_TRUE = "needs.classify-tag.outputs.reuse_tests != 'true'"
+REUSE_STEP_IF = f"${{{{ {REUSE_NOT_TRUE} }}}}"
+REUSE_UPLOAD_IF = f"${{{{ !cancelled() && {REUSE_NOT_TRUE} }}}}"
 # GitHub 的狀態函式不分大小寫；`needs.x.result == 'success'` 不是函式呼叫，不在此列。
 STATUS_FUNCTION = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(", re.IGNORECASE)
 # 發布鏈的觸發條件釘成 literal（與拆分前的 publish 逐字相同）：只在 tag push、tag 為正式版、且無有效 RC 的回退路徑執行。
@@ -1318,6 +1322,35 @@ def _first_step(steps: list[dict[str, Any]], predicate, where: str) -> dict[str,
     return step
 
 
+def _without_if(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in step.items() if k != "if"} for step in steps]
+
+
+def _assert_same_steps_with_reuse_gate(steps: list[dict[str, Any]], reference: list[dict[str, Any]], where: str) -> None:
+    """步驟除了略過條件外逐字相同；原本是 `!cancelled()` 的上傳步驟兩個條件都要有。"""
+    assert _nameless(_without_if(steps)) == _nameless(_without_if(reference)), f"{where}（除了略過重跑的 if）"
+    for step, ref in zip(steps, reference):
+        assert ref.get("if") in (None, NOT_CANCELLED), f"對照步驟的 if 非預期：{ref.get('if')!r}"
+        expected = REUSE_UPLOAD_IF if ref.get("if") == NOT_CANCELLED else REUSE_STEP_IF
+        assert step.get("if") == expected, f"{where}：步驟 {step.get('name')!r} 的 if 必須是 {expected!r}：{step.get('if')!r}"
+
+
+def _assert_reuse_decision(job: dict[str, Any]) -> None:
+    """classify-tag 的判定步驟：權限只讀、只在推正式版 tag 時執行、輸出只取自該步驟；命令的行為由 test_release_test_reuse.py 實跑。"""
+    assert set(job) == {"if", "runs-on", "permissions", "outputs", "steps"}, f"classify-tag 的 job 層欄位不符：{sorted(job)}"
+    assert job["permissions"] == {"contents": "read", "actions": "read"}, (
+        f"classify-tag 的權限必須只有 contents／actions 的 read：{job['permissions']!r}"
+    )
+    assert job["outputs"].get("reuse_tests") == "${{ steps.reuse-tests.outputs.reuse }}", (
+        f"reuse_tests 必須取自判定步驟：{job['outputs'].get('reuse_tests')!r}"
+    )
+    decision = job["steps"][-1]
+    assert set(decision) == {"name", "id", "if", "env", "run"}, f"classify-tag 的判定步驟欄位不符：{sorted(decision)}"
+    assert (decision["id"], decision["if"], decision["env"]) == (
+        "reuse-tests", "${{ github.event_name == 'push' && steps.classify.outputs.kind == 'release' }}", {"GH_TOKEN": "${{ github.token }}"},
+    ), f"classify-tag 的判定步驟不符：{decision!r}"
+
+
 def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[str, Any]) -> None:
     """release.yml 的 publish 測試 gate 結構不變式。
 
@@ -1332,6 +1365,7 @@ def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[s
     5. google-re2 只在 publish-pytest-re2-shard 於 pytest 前安裝；publish-pytest-shard 與 publish 從頭到尾不出現 re2／redos。
     6. publish 不再出現 pytest；其餘步驟維持：verify tag、安裝 build 相依、build wheel、建 Release、上傳。
     7. 發布鏈上沒有任何 job 或步驟設定 continue-on-error。
+    8. issue 473：四個測試 job 的每一步都帶略過條件（`reuse_tests != 'true'`），job 層不變，所以任何一批失敗仍擋住 publish。
     """
     assert not {"env", "defaults"} & set(release_doc), (
         f"release.yml 頂層不得有 env／defaults（會讓測試 job 的環境與 tests.yml 不同，例如 PYTEST_ADDOPTS）：{list(release_doc)}"
@@ -1340,6 +1374,8 @@ def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[s
     for name in (*RELEASE_ALL_TEST_JOBS, "publish"):
         assert name in jobs, f"release.yml 缺少 {name} job"
     shard, re2, summary, re2_summary, publish = (jobs[name] for name in (*RELEASE_ALL_TEST_JOBS, "publish"))
+
+    _assert_reuse_decision(jobs["classify-tag"])
 
     # 1. needs：精確集合。
     for name in RELEASE_RUN_JOBS:
@@ -1404,22 +1440,22 @@ def _assert_release_publish_split(release_doc: dict[str, Any], tests_doc: dict[s
 
     # 3／4. 步驟序列逐字等於 tests.yml 對應 job（name 可不同）；匯總去掉只屬於 PR 的證據索引、鎖檢查與其相依安裝。
     for name, reference in ((RELEASE_SHARD_JOB, "pytest-shard"), (RELEASE_RE2_SHARD_JOB, RE2_SHARD_JOB)):
-        assert _nameless(jobs[name]["steps"]) == _nameless(tests_jobs[reference]["steps"]), (
-            f"{name} 的步驟必須與 tests.yml 的 {reference} 逐字相同"
+        _assert_same_steps_with_reuse_gate(
+            jobs[name]["steps"], tests_jobs[reference]["steps"], f"{name} 的步驟必須與 tests.yml 的 {reference} 逐字相同"
         )
-    # 發布鏈以隱含 success() 前進：下載與核對步驟不帶 if。
+    # 發布鏈以隱含 success() 前進：下載與核對步驟除了略過重跑的條件，不帶其他 if。
     for name, reference, shard_job, reports in (
         ("publish-pytest", "pytest", RELEASE_SHARD_JOB, "linux"), ("publish-pytest-re2", "pytest-re2", RELEASE_RE2_SHARD_JOB, "re2"),
     ):
         verify = _first_step(tests_jobs[reference]["steps"], lambda s: VERIFY_TOOL in str(s.get("run", "")), f"tests.yml {reference} 核對")
-        assert _nameless(jobs[name]["steps"]) == _nameless([
+        _assert_same_steps_with_reuse_gate(jobs[name]["steps"], [
             *tests_jobs["pytest-shard"]["steps"][:2],
             _download_step(reports),
             {"env": {"SHARD_RESULT": f"${{{{ needs.{shard_job}.result }}}}"}, "run": verify["run"]},
-        ]), f"{name} 的步驟必須恰為：checkout、setup-python、下載報告、核對（命令與 tests.yml 逐字相同）"
+        ], f"{name} 的步驟必須恰為：checkout、setup-python、下載報告、核對（命令與 tests.yml 逐字相同）")
     for name in RELEASE_RUN_JOBS:
         step = jobs[name]["steps"][_full_pytest_steps(jobs[name])[0]]
-        assert set(step) == {"name", "run"}, f"{name} 的 pytest 步驟只允許 name／run，不得帶 if／env／shell 等欄位：{sorted(step)}"
+        assert set(step) == {"name", "if", "run"}, f"{name} 的 pytest 步驟只允許 name／if／run，不得帶 env／shell 等欄位：{sorted(step)}"
 
     # 6. publish 不再跑 pytest；其餘步驟維持原順序。
     for step in publish["steps"]:
@@ -1951,6 +1987,60 @@ RELEASE_SPLIT_MUTATIONS = [
     _rmut_re2_verify_swallows_failure,
     _rmut_publish_waits_for_re2_shards_only,
 ]
+
+
+# ---- issue 473：略過重跑的判定與步驟條件 ----
+def _decision(doc):
+    return _rjob(doc, "classify-tag")["steps"][-1]
+
+
+def _rmut_step_if(job: str, index: int, value: str | None, label: str):
+    def mutate(doc):
+        step = _rjob(doc, job)["steps"][index]
+        step.pop("if")
+        if value is not None:
+            step["if"] = value
+    mutate.__name__ = f"_rmut_{job.replace('-', '_')}_step{index}_{label}"
+    return mutate
+
+
+def _rmut_reuse_write_permission(doc):
+    _rjob(doc, "classify-tag")["permissions"]["contents"] = "write"
+
+
+def _rmut_reuse_drops_actions_permission(doc):
+    del _rjob(doc, "classify-tag")["permissions"]["actions"]
+
+
+def _rmut_reuse_output_constant(doc):
+    _rjob(doc, "classify-tag")["outputs"]["reuse_tests"] = "true"
+
+
+def _rmut_reuse_decision_removed(doc):
+    _rjob(doc, "classify-tag")["steps"].pop()
+
+
+def _rmut_reuse_decision_any_event(doc):
+    del _decision(doc)["if"]
+
+
+def _rmut_reuse_decision_continue_on_error(doc):
+    _decision(doc)["continue-on-error"] = True
+
+
+def _rmut_publish_skips_on_reuse(doc):
+    _rjob(doc, "publish")["if"] = _rjob(doc, "publish")["if"].replace(" }}", f" && {REUSE_NOT_TRUE} }}}}")
+
+
+RELEASE_SPLIT_MUTATIONS.extend([
+    _rmut_reuse_write_permission, _rmut_reuse_drops_actions_permission, _rmut_reuse_output_constant,
+    _rmut_reuse_decision_removed, _rmut_reuse_decision_any_event,
+    _rmut_reuse_decision_continue_on_error, _rmut_publish_skips_on_reuse,
+    *(_rmut_step_if(job, 0, None, "loses_condition") for job in RELEASE_ALL_TEST_JOBS),
+    *(_rmut_step_if(job, -2, REUSE_STEP_IF.replace("!=", "=="), "condition_inverted") for job in RELEASE_ALL_TEST_JOBS),
+    *(_rmut_step_if(job, -1, REUSE_STEP_IF, "upload_loses_not_cancelled") for job in RELEASE_RUN_JOBS),
+    *(_rmut_step_if(job, -1, NOT_CANCELLED, "upload_loses_reuse") for job in RELEASE_RUN_JOBS),
+])
 
 
 @pytest.mark.parametrize("mutation", RELEASE_SPLIT_MUTATIONS, ids=lambda fn: fn.__name__.removeprefix("_rmut_"))

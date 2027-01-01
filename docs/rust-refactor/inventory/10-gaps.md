@@ -144,7 +144,7 @@
   - 沒有 installer、沒有版本目錄、沒有 manifest、沒有 hash 檔、沒有程式碼簽章。
 - **Linux 發佈**（同 workflow 的 `publish` job，僅 tag push、tag 為正式版、且無有效 RC 的回退路徑執行）：
   1. 先跑 policy check；
-  2. 測試 gate 與 `tests.yml` 是相同的分批平行結構：`publish-pytest-shard`（無 re2 的整套分 8 批）由 `publish-pytest` 匯總核對，`publish-pytest-re2-shard`（先裝 google-re2，分 2 批）跑可能受 re2 影響的測試檔、由 `publish-pytest-re2` 匯總核對；批數、pytest 命令列與核對命令和 `tests.yml` 對應步驟逐字相同（分批與涵蓋核對見 `scripts/ci/shard_tests.py`，re2 範圍見 `scripts/ci/re2_scope.py`）。測試自 `publish` 拆出依擁有者 2026-12-13 裁決；
+  2. 測試 gate 與 `tests.yml` 是相同的分批平行結構：`publish-pytest-shard`（無 re2 的整套分 8 批）由 `publish-pytest` 匯總核對，`publish-pytest-re2-shard`（先裝 google-re2，分 2 批）跑可能受 re2 影響的測試檔、由 `publish-pytest-re2` 匯總核對；批數、pytest 命令列與核對命令和 `tests.yml` 對應步驟逐字相同（分批與涵蓋核對見 `scripts/ci/shard_tests.py`，re2 範圍見 `scripts/ci/re2_scope.py`）。測試自 `publish` 拆出依擁有者 2026-12-13 裁決；`classify-tag` 會先查同一個 tree 是否已有 PR 留下的通過紀錄（`tests.yml` 的 `python-tests-passed`），有的話這四個 job 的每一步都略過、job 照常成功，沒有或查詢失敗則照常跑完整測試；
   3. `publish` 的 `needs` 含 `publish-pytest` 與 `publish-pytest-re2` 且不用狀態函式（隱含 `success()`），任何一批失敗就不發布，下游 job 也不執行；
   4. `publish` job 內檢查 tag 與 `VERSION` 一致；
   5. `python -m build --wheel`；
