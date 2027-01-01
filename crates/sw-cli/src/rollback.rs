@@ -1686,7 +1686,7 @@ pub fn recover_journal_with_sudo(ctx: &mut CliCtx, root: &InstallRoot, with_sudo
         let verified = if legacy_capture.is_some() && original.current.is_none() {
             verify_legacy_restored(ctx, root, original, endpoint)
         } else {
-            verify_restored(ctx, root, &mut journal, original, original.daemon.is_some() && legacy_capture.is_none(), false)
+            verify_restored(ctx, root, &mut journal, original, original.daemon.is_some() && legacy_capture.is_none(), false, with_sudo)
         };
         let restored = match verified {
             Ok(value) => value,
@@ -4686,7 +4686,7 @@ fn restore_supervisor_and_daemon(
     progress.enabled = true;
     // OD-48 修訂：legacy daemon 已停止時只還原安裝狀態，不啟動任何 daemon。
     let restart = original.daemon.is_some() && !no_restart;
-    verify_restored(ctx, root, journal, original, restart, restart)
+    verify_restored(ctx, root, journal, original, restart, restart, with_sudo)
 }
 
 /// S1-4baca8c-2：由 journal `target_autostart` 重建目標模式的 hold 紀錄（recover 重用中斷前取得的 hold）。
@@ -4782,6 +4782,7 @@ fn verify_restored(
     original: &OriginalSnapshot,
     should_start: bool,
     start_if_needed: bool,
+    with_sudo: bool,
 ) -> Result<PyDict, String> {
     verify_original_config(ctx, original)?;
     let mut restored = restored_value(original);
@@ -4802,7 +4803,7 @@ fn verify_restored(
         verify_daemon_start_config(ctx, journal_original)?;
     }
     let measured = start_and_verify(ctx, root, &original.supervisor.mode, &original.supervisor.endpoint,
-        should_start, start_if_needed, &manifest, false, original.daemon.as_ref())
+        should_start, start_if_needed, &manifest, with_sudo, original.daemon.as_ref())
         .map_err(|failure| {
             let message = failure.message.unwrap_or_else(|| failure.code.into());
             if failure.code == ErrorCode::DaemonExited.as_str() {

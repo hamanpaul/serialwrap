@@ -354,3 +354,27 @@ fn i500_rollback_backup_failure_brings_the_daemon_back() {
     let releases = acts(&t).iter().filter(|a| a.starts_with("release_autostart")).count();
     assert_eq!(releases, 1, "自動啟動的暫停只能撤銷一次：{:?}", acts(&t));
 }
+
+// ---- --with-sudo 的傳遞 ---------------------------------------------------------------------------
+
+/// 測試台無法建立 systemd-system 的 `/etc/systemd/system/serialwrap.service`（固定的真實路徑，snapshot 階段即失敗），
+/// 因此以 systemd-user 搭配 `--with-sudo` 驗證：撤銷 hold、set_enabled、Start 都必須帶 sudo 旗標（fake 記錄每次呼叫的 with_sudo）。
+#[test]
+fn i500_with_sudo_restart_carries_sudo() {
+    let t = upgrade_env(Mode::SystemdUser).with_fs_fault_replace_source_contains(".partial");
+    let (rc, j, out) = run_json(&t, &["setup", "--with-sudo"]);
+    assert_eq!(rc, 2, "{out}");
+    assert_backup_failed_after_stop(&t, &j, &out);
+    let actions = t.service().actions();
+    let starts: Vec<_> = actions.iter().filter(|a| a.1 == "start").collect();
+    assert_eq!(starts.len(), 1, "原本的 daemon 必須剛好啟動一次：{actions:?}");
+    assert!(starts[0].2, "啟動必須帶 sudo：{actions:?}");
+    let releases: Vec<_> = actions.iter().filter(|a| a.1.starts_with("release_autostart")).collect();
+    assert_eq!(releases.len(), 1, "自動啟動的暫停只能撤銷一次：{actions:?}");
+    assert!(releases[0].2, "撤銷 hold 必須帶 sudo：{actions:?}");
+    for a in actions.iter().filter(|a| a.1.starts_with("set_enabled")) {
+        assert!(a.2, "set_enabled 必須帶 sudo：{actions:?}");
+    }
+    assert!(b(&dict(&j, "update"), "reverted"), "{out}");
+    assert!(t.journal_json().is_none(), "{out}");
+}
