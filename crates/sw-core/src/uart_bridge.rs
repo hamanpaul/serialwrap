@@ -5807,6 +5807,21 @@ impl RxShared {
                 drop(human);
                 break;
             }
+            // issue 481：已被新連線取代（gate 的 active_rx 存在且不是自己）是持續成立的條件，舊連線不會再變回現用；
+            // 不再判定、不篩批次，停放到中止或期限（喚醒後照上方順序先查中止與期限）。鎖序與其他停放分支相同。
+            let replaced = human
+                .active_rx
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|active| !std::ptr::eq(active.as_ref(), self));
+            if replaced {
+                #[cfg(feature = "test-fakes")]
+                let _settle = self.settle_park("RxShared 已被取代等待", now);
+                drop(human);
+                let next = self.wait_rx_event(window, deadline, clock, &events);
+                drop(next);
+                continue;
+            }
             // 先依序檢查完所有已發布的批次，t_c 才能與排程無關；還有批次時不睡眠。
             if let Some(wait) = quiet.filter(|wait| wait.quiet_ns != 0 && !window.tx_submit_pending) {
                 let batches = wait.pending_batches(&window, Mono::MAX, SCREEN_BATCHES_PER_ROUND);
