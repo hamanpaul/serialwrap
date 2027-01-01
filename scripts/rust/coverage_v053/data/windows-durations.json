@@ -760,6 +760,11 @@
       "source": "Linux 實測估計（issue 501 新增）",
       "status": "estimate"
     },
+    "sw-core::test::i503_lease_takeover": {
+      "seconds": 3.0,
+      "source": "Linux 實測估計（issue 503 新增）",
+      "status": "estimate"
+    },
     "sw-core::test::i485_input_exits": {
       "seconds": 10.0,
       "source": "issue 485 新增，尚未在 Windows 插樁量測",
