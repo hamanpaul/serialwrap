@@ -11873,6 +11873,9 @@ mod issue264_half_line_tests {
 mod cancellable_wait_tests;
 
 #[cfg(all(test, feature = "test-fakes"))]
+mod replaced_rx_wait_tests;
+
+#[cfg(all(test, feature = "test-fakes"))]
 mod c6_rx_cost {
     use super::*;
     /// X4：守住整窗掃描入口；只還原產品的 chars().count() 那行也必須紅燈。
