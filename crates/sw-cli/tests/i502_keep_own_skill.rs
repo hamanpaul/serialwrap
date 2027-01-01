@@ -371,11 +371,15 @@ fn i502_rollback_leaves_the_kept_directory_alone() {
         let t = odd_env(CURRENT_VERSION, *odd, false)?;
         let link = skill_link(&t);
         let before = tree(&link);
-        upgrade(&t);
+        let (_, upgrade_err) = upgrade(&t);
         same("升級後的 skill 位置", &tree(&link), &before)?;
+        explained_keeping(&upgrade_err, &link)?;
         let (rc, out, err) = rollback(&t);
         if rc != 0 {
             return Err(format!("退回失敗：{out}\n{err}"));
+        }
+        if err.contains("未換回") {
+            return Err(format!("退回不該回報未換回：{err:?}"));
         }
         same("skill 位置", &tree(&link), &before)?;
         files_are("data 目錄的 skill", flat(&skill_dir(&t)), old_files())?;
@@ -398,6 +402,7 @@ fn i502_failed_upgrade_leaves_the_kept_directory_alone() {
             return Err(format!("前提：升級失敗並自動還原：rc={rc}\n{out}\n{err}"));
         }
         same("skill 位置", &tree(&link), &before)?;
+        explained_keeping(&err, &link)?;
         if !t.service().query_now().running {
             return Err("daemon 沒有啟動回來".into());
         }
@@ -450,7 +455,10 @@ fn i502_link_restored_as_a_copy_is_reported() {
         t.rpc().respond_after_relaunch(&endpoint(&t, windows), "health.status", &health_status(5353, OLD_VERSION));
         let (rc, out, err) = t.run(&["setup", "--rollback"]);
         assert_eq!(rc, 0, "windows={windows}：{out}\n{err}");
+        let restored = tree(&link);
+        assert!(restored.contains_key("\"\" dir") && !restored.keys().any(|key| key.ends_with("link")), "windows={windows}：應是目錄而不是連結：{restored:?}");
         assert_eq!(flat(&link), [("SKILL.md".to_string(), MINE.to_vec())], "windows={windows}：內容應等於連結目標");
+        files_are("data 目錄的 skill", flat(&skill_dir(&t)), old_files()).unwrap();
         let said = err.replace('\\', "/");
         assert!(said.contains("複製"), "windows={windows}：沒有說明已改為複製：{err:?}");
         assert!(said.contains(&mine.to_string_lossy().replace('\\', "/")), "windows={windows}：沒有說明原本的連結目標：{err:?}");
@@ -472,6 +480,7 @@ fn i502_backed_up_directory_still_replaced() {
         let before = tree(&link);
         let (_, err) = upgrade(&t);
         files_are("升級後的 skill 位置", flat(&link), embedded_files())?;
+        files_are("升級後 data 目錄的 skill", flat(&skill_dir(&t)), embedded_files())?;
         if !err.is_empty() {
             return Err(format!("不該有說明：{err:?}"));
         }
@@ -479,7 +488,11 @@ fn i502_backed_up_directory_still_replaced() {
         if rc != 0 {
             return Err(format!("退回失敗：{out}\n{err}"));
         }
-        same("退回後的 skill 位置", &tree(&link), &before)
+        if err.contains("未換回") {
+            return Err(format!("退回不該回報未換回：{err:?}"));
+        }
+        same("退回後的 skill 位置", &tree(&link), &before)?;
+        files_are("data 目錄的 skill", flat(&skill_dir(&t)), old_files())
     });
 }
 
