@@ -313,6 +313,47 @@ impl QuietState {
     }
 }
 
+/// issue 468（BC-55）：目前這筆前景命令送出之後，板子重開並開機完成的證據。
+///
+/// 先看到開機 banner，之後看到 `login_regex` 或 `boot_done_regex`，兩者都有才算。只有 banner 不算：命令自己的輸出
+/// （`strings`、`fw_printenv`）也可能含 `U-Boot`。符合 `prompt_regex` 也不算：那由命令自己的完成判定處理。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RebootEvidence {
+    /// banner 之後的文字尾段；`None`＝還沒看到 banner。
+    after_banner: Option<String>,
+    booted: bool,
+}
+
+impl RebootEvidence {
+    /// 前景命令開始，或證據已經用掉。
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn booted(&self) -> bool {
+        self.booted
+    }
+
+    /// 每塊 RX（已 `clean_text`）呼叫一次；`transition` 為同一塊 RX 的 [`QuietState::on_rx_text_with`] 結果。再次看到
+    /// banner 即重新取得證據。
+    pub fn on_rx(&mut self, chunk: &str, transition: &QuietTransition, patterns: &TemplatePatterns) {
+        if *transition == QuietTransition::Armed {
+            self.after_banner = Some(String::new());
+            self.booted = false;
+            return;
+        }
+        let Some(tail) = self.after_banner.as_mut().filter(|_| !self.booted) else {
+            return;
+        };
+        let window = window_with(tail, chunk);
+        self.booted = [&patterns.login, &patterns.boot_done]
+            .into_iter()
+            .any(|pattern| !pattern.pattern().is_empty() && pattern.search_ok(&window) == Some(true));
+        tail.clear();
+        tail.push_str(last_chars(&window, BOOT_BANNER_TAIL_CHARS));
+    }
+}
+
 /// 先前的尾段加上新內容。
 fn window_with(tail: &str, chunk: &str) -> String {
     let tail = last_chars(tail, BOOT_BANNER_TAIL_CHARS);

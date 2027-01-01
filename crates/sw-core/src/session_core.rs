@@ -886,6 +886,8 @@ pub struct SessionCore {
     deferred_handoff_events: VecDeque<MailboxItem>,
     /// 前景命令為 reboot 類且尚未因 TX 結算 arm quiet（parity-amendments-2026-10-26 #55）。
     foreground_reboot: bool,
+    /// issue 468（BC-55）：目前前景命令送出之後的重開證據。
+    reboot_evidence: crate::quiet_gate::RebootEvidence,
     drain_stalled: bool,
     drain_timeout_epoch: Option<u64>,
     /// S2-PAR-wp510r R5：OD-63 RELEASED 佔位（template 不存在、保留持久化阻擋；manager 於 spawn 前 `init_placeholder`）。
@@ -1493,6 +1495,7 @@ impl SessionCore {
             login_run: None,
             deferred_handoff_events: VecDeque::new(),
             foreground_reboot: false,
+            reboot_evidence: Default::default(),
             drain_stalled: false,
             drain_timeout_epoch: None,
             placeholder: false,
@@ -8360,6 +8363,9 @@ impl SessionCore {
         let transition = self
             .quiet
             .on_rx_text_with(&chunk, &self.profile, &self.patterns, now);
+        if self.foreground.is_some() {
+            self.reboot_evidence.on_rx(&chunk, &transition, &self.patterns);
+        }
         self.capture_rx(&chunk, wal_seq, received_at);
         if self.capture_finalize_pending {
             self.finalize_due_background_captures(received_at, true);
@@ -8919,6 +8925,11 @@ impl SessionCore {
             has_bridge: self.generations.conn_epoch.is_some(),
             profile: &self.profile,
         };
+        // issue 468（BC-55）：只被已證實重開的前景命令擋住時，改為中止該命令；這次規劃不算數，排程原樣保留。
+        let rebooted_command = self
+            .rebooted_foreground_command()
+            .filter(|_| self.login_run.is_none())
+            .map(|op_id| (op_id, self.reprobe.clone()));
         let was_failed = self.quiet.failed;
         // R361-4：log 不停的路徑另要求 console 沒有人在用——human 行或半行在途（與人機仲裁閘門同一個判斷），或 agent 的
         // interactive lease 未到期。lease 只在這裡查：run 起跑後 `interactive_open` 會拒絕，不會再出現新的 lease。
@@ -8942,6 +8953,12 @@ impl SessionCore {
             // 規劃後沒有真的送出：不消耗 log 不停時的重探次數（下方最終驗證不通過亦同）。
             self.busy_reprobe.cancel_planned();
             self.reprobe.inflight = false;
+            if let Some((op_id, reprobe_before)) = rebooted_command {
+                // 命令回報結束（OpFinished）的同一個事件會再評估一次，條件不變就立刻送探測。證據保留到下一筆前景命令
+                // 開始：回報之前若插進其他事件，也要照樣還原排程，否則探測會晚一個退避間隔。
+                self.reprobe = reprobe_before;
+                self.deps.rx.abort_command_wait(op_id.0);
+            }
             return Vec::new();
         }
         match action {
@@ -9042,6 +9059,14 @@ impl SessionCore {
                 self.start_auto_reprobe(now)
             }
         }
+    }
+
+    /// issue 468（BC-55）：已證實板子重開時，還在等結果的前景命令。interactive、檔案傳輸、self-test 與 recover 不適用。
+    fn rebooted_foreground_command(&self) -> Option<OpId> {
+        let op_id = self.foreground.as_ref()?.op_id;
+        (self.reboot_evidence.booted()
+            && matches!(self.pending_ops.get(&op_id), Some(PendingOp::Command { .. })))
+        .then_some(op_id)
     }
 
     /// `_probe_existing_bridge` 的自動重探版（無 RPC 等待者）：新登入世代、重新解析帳密（既有 bridge 路徑不看 pending_auto_login）。
@@ -10615,6 +10640,7 @@ impl SessionCore {
             );
             self.foreground = Some(grant.clone());
             self.foreground_reboot = reboot;
+            self.reboot_evidence.reset();
             // 審查 F14：reboot 命令 TX 一經提交，由 TxWriter 在同一次 Fence 臨界區內 arm quiet（不等 actor）。
             self.deps.fence.with(|f| {
                 f.reboot_arm_op = reboot.then_some(grant.op_id);
@@ -11621,6 +11647,29 @@ impl SessionCore {
                     "ok" => false,
                     "error_code" => "PROMPT_TIMEOUT",
                     "stdout" => stdout,
+                    "partial" => true,
+                    "recovery_action" => "NONE",
+                })
+            }
+            // issue 468（BC-55）：session 維持 READY＋再確認待辦，不降 ATTACHED、不沖刷佇列；排隊的命令照原本的閘門回
+            // AUTOBOOT_QUIET。可信 human 的命令同逾時，不寫 capture。
+            OpOutcome::AbortedByReboot {
+                stdout,
+                last_rx_wal_seq,
+            } => {
+                if !self.fg_origin_is_human() {
+                    self.set_terminal_capture(
+                        cmd_id,
+                        Some(stdout),
+                        last_rx_wal_seq,
+                        Some("COMMAND_ABORTED_IN_FLIGHT"),
+                        mode == "background",
+                        now,
+                    );
+                }
+                CmdOutcome::Result(pydict! {
+                    "ok" => false,
+                    "error_code" => "COMMAND_ABORTED_IN_FLIGHT",
                     "partial" => true,
                     "recovery_action" => "NONE",
                 })
