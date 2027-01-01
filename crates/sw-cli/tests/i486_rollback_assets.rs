@@ -1,0 +1,285 @@
+//! issue 486：`setup --rollback` 與升級失敗還原須一併還原 wrapper 與 skill（紅燈測試）。
+
+mod support;
+
+use std::path::{Path, PathBuf};
+
+use support::*;
+
+const OLD_VERSION: &str = "0.4.0";
+const WRAPPERS: [(&str, &str); 3] = [
+    ("serialwrap-minicom", "tools/minicom_router.sh"),
+    ("serialwrap-minicom-broker", "tools/minicom-broker.sh"),
+    ("serialwrap-minicom-raw", "tools/minicom-raw.sh"),
+];
+const SKILLS: [&str; 2] = ["SKILL.md", "SKILL_WINDOWS.md"];
+
+fn health_status(pid: u32, version: &str) -> String {
+    format!(r#"{{"ok":true,"pid":{pid},"version":"{version}","wal":{{"healthy":true}}}}"#)
+}
+
+fn old_wrapper(name: &str) -> Vec<u8> {
+    format!("#!/bin/sh\n# old wrapper {name}\n").into_bytes()
+}
+
+fn old_skill(name: &str) -> Vec<u8> {
+    format!("old skill {name}\n").into_bytes()
+}
+
+fn wrapper_path(t: &TestEnv, name: &str) -> PathBuf {
+    t.home().join(".local/bin").join(name)
+}
+
+fn skill_dir(t: &TestEnv) -> PathBuf {
+    t.home().join(".local/share/serialwrap/skill")
+}
+
+fn skill_link(t: &TestEnv) -> PathBuf {
+    t.home().join(".agents/skills/serialwrap")
+}
+
+fn embedded_tool(rel: &str) -> &'static [u8] {
+    sw_cli::assets::TOOL_ASSETS.iter().find(|asset| asset.rel == rel).unwrap().bytes
+}
+
+fn embedded_skill(name: &str) -> &'static [u8] {
+    let rel = format!("skill/{name}");
+    sw_cli::assets::SKILL_ASSETS.iter().find(|asset| asset.rel == rel).unwrap().bytes
+}
+
+fn endpoint(t: &TestEnv, windows: bool) -> String {
+    if windows { TestEnv::win_endpoint().to_string() } else { t.default_socket() }
+}
+
+/// 舊版（0.4.0）已安裝、尚未升級；`new_version` 為升級後 daemon 回報的版本。
+fn upgrade_env(windows: bool, new_version: &str) -> TestEnv {
+    if windows {
+        TestEnv::windows()
+            .with_install_root()
+            .with_installed(OLD_VERSION)
+            .with_current(OLD_VERSION, None)
+            .with_bundle(CURRENT_VERSION)
+            .with_supervisor_state("windows-task", true, true)
+            .with_idle_daemon(TestEnv::win_endpoint(), 4242)
+            .with_new_daemon_reporting_version(new_version)
+    } else {
+        TestEnv::posix()
+            .with_install_root()
+            .with_installed(OLD_VERSION)
+            .with_current(OLD_VERSION, None)
+            .with_bundle(CURRENT_VERSION)
+            .with_systemd(true)
+            .with_var("USER", "alice")
+            .with_supervisor_state("systemd-user", true, true)
+            .with_idle_daemon_default(4242)
+            .with_new_daemon_reporting_version(new_version)
+    }
+}
+
+fn write_old_assets(t: &TestEnv, with_wrappers: bool) {
+    if with_wrappers {
+        for (name, _) in WRAPPERS {
+            t.write_file(&wrapper_path(t, name), &old_wrapper(name));
+        }
+    }
+    for name in SKILLS {
+        t.write_file(&skill_dir(t).join(name), &old_skill(name));
+    }
+}
+
+fn upgrade(t: &TestEnv) {
+    let (rc, out, err) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 0, "升級失敗：{out}\n{err}");
+}
+
+fn rollback(t: &TestEnv, windows: bool) -> (i32, String, String) {
+    t.rpc().respond_after_relaunch(
+        &endpoint(t, windows),
+        "health.status",
+        &health_status(5353, OLD_VERSION),
+    );
+    t.run(&["setup", "--rollback"])
+}
+
+fn read(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|error| panic!("讀取 {} 失敗：{error}", path.display()))
+}
+
+/// 0755 由 `set_mode` 的寫入記錄驗證（測試不得寫平台謂詞）；只看 `since` 之後的記錄。
+fn assert_set_mode_after(t: &TestEnv, since: usize, path: &Path) {
+    let expected = format!("set_mode:{}", path.display());
+    assert!(
+        t.fs_mutations()[since..].iter().any(|item| *item == expected),
+        "退回後須對 {} 設定權限 0755",
+        path.display()
+    );
+}
+
+#[test]
+fn i486_rollback_restores_wrappers_and_skill() {
+    let t = upgrade_env(false, CURRENT_VERSION);
+    write_old_assets(&t, true);
+    upgrade(&t);
+    for (name, rel) in WRAPPERS {
+        assert_eq!(read(&wrapper_path(&t, name)), embedded_tool(rel), "升級後 wrapper 應為新內容");
+    }
+    for name in SKILLS {
+        assert_eq!(read(&skill_dir(&t).join(name)), embedded_skill(name), "升級後 skill 應為新內容");
+    }
+    let since = t.fs_mutations().len();
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    for (name, _) in WRAPPERS {
+        let path = wrapper_path(&t, name);
+        assert_eq!(read(&path), old_wrapper(name), "{name} 退回後應為舊內容");
+        assert_set_mode_after(&t, since, &path);
+    }
+    for name in SKILLS {
+        assert_eq!(read(&skill_dir(&t).join(name)), old_skill(name), "{name} 退回後應為舊內容");
+        assert_eq!(read(&skill_link(&t).join(name)), old_skill(name), "經 skill 連結讀到的 {name} 應為舊內容");
+    }
+}
+
+#[test]
+fn i486_rollback_restores_skill_on_windows() {
+    let t = upgrade_env(true, CURRENT_VERSION);
+    write_old_assets(&t, false);
+    upgrade(&t);
+    for name in SKILLS {
+        assert_eq!(read(&skill_dir(&t).join(name)), embedded_skill(name), "升級後 skill 應為新內容");
+        assert_eq!(read(&skill_link(&t).join(name)), embedded_skill(name), "升級後 skill 連結應為新內容");
+    }
+    for (name, _) in WRAPPERS {
+        assert!(!wrapper_path(&t, name).exists(), "Windows 不寫 wrapper");
+    }
+    let (rc, out, err) = rollback(&t, true);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    for name in SKILLS {
+        assert_eq!(read(&skill_dir(&t).join(name)), old_skill(name), "{name} 退回後應為舊內容");
+        assert_eq!(read(&skill_link(&t).join(name)), old_skill(name), "skill 連結或複製目錄的 {name} 應為舊內容");
+    }
+    for (name, _) in WRAPPERS {
+        assert!(!wrapper_path(&t, name).exists(), "Windows 退回後仍不得產生 wrapper");
+    }
+}
+
+#[test]
+fn i486_asset_absent_before_upgrade() {
+    const MISSING: &str = "serialwrap-minicom-raw";
+    // 情境一：升級後未改動，退回後移除。
+    let t = upgrade_env(false, CURRENT_VERSION);
+    write_old_assets(&t, true);
+    std::fs::remove_file(wrapper_path(&t, MISSING)).unwrap();
+    upgrade(&t);
+    assert_eq!(read(&wrapper_path(&t, MISSING)), embedded_tool("tools/minicom-raw.sh"));
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert!(!wrapper_path(&t, MISSING).exists(), "升級前不存在且未被改動的 wrapper 退回後應被移除");
+    for (name, _) in WRAPPERS.iter().filter(|(name, _)| *name != MISSING) {
+        assert_eq!(read(&wrapper_path(&t, name)), old_wrapper(name));
+    }
+
+    // 情境二：升級後使用者改過內容，退回後保留。
+    let t = upgrade_env(false, CURRENT_VERSION);
+    write_old_assets(&t, true);
+    std::fs::remove_file(wrapper_path(&t, MISSING)).unwrap();
+    upgrade(&t);
+    let mine = b"#!/bin/sh\n# user edited\n";
+    t.write_file(&wrapper_path(&t, MISSING), mine);
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(read(&wrapper_path(&t, MISSING)), mine, "使用者改過的 wrapper 退回後必須保留");
+}
+
+#[test]
+fn i486_profile_rule_unchanged() {
+    let t = upgrade_env(false, CURRENT_VERSION);
+    write_old_assets(&t, true);
+    let profile = t.config_dir().join("profiles").join("default.yaml");
+    t.write_file(&profile, b"profiles:\n  renamed-prpl:\n    platform: prpl\n    prompt_regex: x\n");
+    upgrade(&t);
+    let migrated = read(&profile);
+    assert!(
+        migrated.windows(b"timeout_recovery_keys: [CTRL_C]".len()).any(|part| part == b"timeout_recovery_keys: [CTRL_C]"),
+        "升級應已遷移 profile"
+    );
+    let (rc, out, err) = rollback(&t, false);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    assert_eq!(read(&profile), migrated, "退回後已遷移的 profile 必須逐位元組不變（issue 290）");
+}
+
+#[test]
+fn i486_backup_without_assets_record() {
+    // 歷史備份（由 with_current 建立）沒有 assets.json。
+    let t = TestEnv::posix()
+        .with_install_root()
+        .with_installed(OLD_VERSION)
+        .with_installed(CURRENT_VERSION)
+        .with_current(CURRENT_VERSION, Some(OLD_VERSION))
+        .with_systemd(true)
+        .with_var("USER", "alice")
+        .with_supervisor_state("systemd-user", true, true)
+        .with_idle_daemon_default(4242)
+        .with_new_daemon_reporting_version(OLD_VERSION);
+    t.with_previous_backup_mode("systemd-user");
+    let current = t.root().current_file;
+    let backup = t.backup_dir_of(&json(&String::from_utf8(read(&current)).unwrap()));
+    assert!(!backup.join("assets.json").exists());
+    for (name, rel) in WRAPPERS {
+        t.write_file(&wrapper_path(&t, name), embedded_tool(rel));
+    }
+    for name in SKILLS {
+        t.write_file(&skill_dir(&t).join(name), embedded_skill(name));
+    }
+    let (rc, out, err) = t.run(&["setup", "--rollback"]);
+    assert_eq!(rc, 0, "{out}\n{err}");
+    for (name, rel) in WRAPPERS {
+        assert_eq!(read(&wrapper_path(&t, name)), embedded_tool(rel), "{name} 應維持目前內容");
+    }
+    for name in SKILLS {
+        assert_eq!(read(&skill_dir(&t).join(name)), embedded_skill(name), "{name} 應維持目前內容");
+    }
+    let notes = err.lines().filter(|line| line.contains("assets.json")).count();
+    assert_eq!(notes, 1, "stderr 應有且僅有一行 assets.json 說明：{err}");
+}
+
+#[test]
+fn i486_failed_update_restores_assets() {
+    // 新 daemon 回報錯誤版本，升級在資產寫完之後失敗並自動還原。
+    let t = upgrade_env(false, OLD_VERSION).with_restart_on_failure();
+    write_old_assets(&t, true);
+    let (rc, out, err) = t.run_from_bundle(&["setup"]);
+    assert_eq!(rc, 2, "{out}\n{err}");
+    assert_eq!(json(&out)["update"]["reverted"], true, "{out}");
+    for (name, _) in WRAPPERS {
+        assert_eq!(read(&wrapper_path(&t, name)), old_wrapper(name), "{name} 自動還原後應為升級前內容");
+    }
+    for name in SKILLS {
+        assert_eq!(read(&skill_dir(&t).join(name)), old_skill(name), "{name} 自動還原後應為升級前內容");
+        assert_eq!(read(&skill_link(&t).join(name)), old_skill(name));
+    }
+}
+
+#[test]
+fn i486_restore_failure_is_reported() {
+    const FAILING: &str = "serialwrap-minicom-raw";
+    // 升級寫一次、退回的 materialize 寫一次，第三次（自備份還原）起注入寫入失敗。
+    let t = upgrade_env(false, CURRENT_VERSION)
+        .with_fs_fault_write_suffix_after(&format!(".local/bin/{FAILING}"), 2);
+    write_old_assets(&t, true);
+    upgrade(&t);
+    let (rc, out, err) = rollback(&t, false);
+    assert_ne!(rc, 0, "還原失敗不得回報成功：{out}\n{err}");
+    let j = json(&out);
+    assert_eq!(j["rollback"]["ok"], false, "{out}");
+    assert_eq!(j["rollback"]["reason"], "asset_materialization_failed", "{out}");
+    assert!(t.fs_write_fault_hits() >= 1, "注入的寫入失敗必須被觸發");
+    for (name, rel) in WRAPPERS {
+        assert_eq!(read(&wrapper_path(&t, name)), embedded_tool(rel), "{name} 應為退回前（新版）內容");
+    }
+    for name in SKILLS {
+        assert_eq!(read(&skill_dir(&t).join(name)), embedded_skill(name), "{name} 應為退回前（新版）內容");
+    }
+    let current = sw_cli::install_layout::read_current(&t.root()).unwrap().unwrap();
+    assert_eq!(current.bundle_version, CURRENT_VERSION, "目前版本仍應是退回前的版本");
+}

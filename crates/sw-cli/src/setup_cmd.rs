@@ -174,7 +174,7 @@ fn io_error(error: sw_pal::PalError) -> SetupError {
     SetupError::Io(error.py_message)
 }
 
-fn write_asset(ctx: &CliCtx<'_>, path: &Path, bytes: &[u8]) -> Result<(), SetupError> {
+pub(crate) fn write_asset(ctx: &CliCtx<'_>, path: &Path, bytes: &[u8]) -> Result<(), SetupError> {
     if let Some(parent) = path.parent() {
         ctx.p.fs.mkdirs(parent).map_err(|error| {
             SetupError::Io(format!(
@@ -337,6 +337,63 @@ pub(crate) fn system_profile_migration_argv() -> Result<Vec<String>, SetupError>
     ])
 }
 
+pub(crate) fn relink_skill(
+    ctx: &mut CliCtx<'_>,
+    dirs: &UserDirs,
+    skill_dir: &Path,
+) -> Result<LinkKind, SetupError> {
+    if let Some(parent) = dirs.agents_skill_link.parent() {
+        ctx.p.fs.mkdirs(parent).map_err(|error| {
+            SetupError::Io(format!(
+                "建立 skill link 目錄 {} 失敗：{}",
+                parent.display(),
+                error.py_message
+            ))
+        })?;
+    }
+    match ctx
+        .p
+        .fs
+        .read_link(&dirs.agents_skill_link)
+        .map_err(io_error)?
+    {
+        Some(_) => ctx
+            .p
+            .fs
+            .remove_tree(&dirs.agents_skill_link)
+            .map_err(io_error)?,
+        None if ctx.p.fs.exists(&dirs.agents_skill_link) => {
+            if ctx.p.fs.is_dir(&dirs.agents_skill_link) {
+                ctx.p
+                    .fs
+                    .remove_tree(&dirs.agents_skill_link)
+                    .map_err(io_error)?;
+            } else {
+                ctx.p
+                    .fs
+                    .remove_file(&dirs.agents_skill_link)
+                    .map_err(io_error)?;
+            }
+        }
+        None => {}
+    }
+    let skill_link_kind = match ctx
+        .p
+        .fs
+        .symlink_or_copy_dir(&dirs.agents_skill_link, skill_dir)
+        .map_err(|error| {
+            SetupError::Io(format!(
+                "建立 skill link {} 失敗：{}",
+                dirs.agents_skill_link.display(),
+                error.py_message
+            ))
+        })? {
+        PalLinkKind::Symlink => LinkKind::Symlink,
+        PalLinkKind::Copied => LinkKind::Copied,
+    };
+    Ok(skill_link_kind)
+}
+
 pub fn materialize_assets(
     ctx: &mut CliCtx<'_>,
     dirs: &UserDirs,
@@ -415,55 +472,7 @@ pub fn materialize_assets(
         };
         write_asset(ctx, &skill_dir.join(name), asset.bytes)?;
     }
-    if let Some(parent) = dirs.agents_skill_link.parent() {
-        ctx.p.fs.mkdirs(parent).map_err(|error| {
-            SetupError::Io(format!(
-                "建立 skill link 目錄 {} 失敗：{}",
-                parent.display(),
-                error.py_message
-            ))
-        })?;
-    }
-    match ctx
-        .p
-        .fs
-        .read_link(&dirs.agents_skill_link)
-        .map_err(io_error)?
-    {
-        Some(_) => ctx
-            .p
-            .fs
-            .remove_tree(&dirs.agents_skill_link)
-            .map_err(io_error)?,
-        None if ctx.p.fs.exists(&dirs.agents_skill_link) => {
-            if ctx.p.fs.is_dir(&dirs.agents_skill_link) {
-                ctx.p
-                    .fs
-                    .remove_tree(&dirs.agents_skill_link)
-                    .map_err(io_error)?;
-            } else {
-                ctx.p
-                    .fs
-                    .remove_file(&dirs.agents_skill_link)
-                    .map_err(io_error)?;
-            }
-        }
-        None => {}
-    }
-    let skill_link_kind = match ctx
-        .p
-        .fs
-        .symlink_or_copy_dir(&dirs.agents_skill_link, &skill_dir)
-        .map_err(|error| {
-            SetupError::Io(format!(
-                "建立 skill link {} 失敗：{}",
-                dirs.agents_skill_link.display(),
-                error.py_message
-            ))
-        })? {
-        PalLinkKind::Symlink => LinkKind::Symlink,
-        PalLinkKind::Copied => LinkKind::Copied,
-    };
+    let skill_link_kind = relink_skill(ctx, dirs, &skill_dir)?;
 
     if let Ok(Some(target)) = ctx.p.fs.read_link(&dirs.legacy_agents_skill_link) {
         let target_text = target.to_string_lossy();

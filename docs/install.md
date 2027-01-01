@@ -84,6 +84,8 @@ serialwrap.exe doctor
 | 切換監管模式 | `serialwrap supervision-mode set <MODE>` |
 | 回到上一版安裝包 | `serialwrap setup --rollback` |
 
+退回段落：`setup --rollback` 會一併還原 minicom wrapper（`serialwrap-minicom`、`serialwrap-minicom-broker`、`serialwrap-minicom-raw`）與 agent skill，內容回到升級前；profile 則保留目前內容（已遷移的欄位不會退回）。升級前不存在的 wrapper 會被移除，但若你在升級後改過它就會保留。只有從 Rust 1.0.0 之後的版本升級時建立的備份才含這些檔；較舊的備份沒有，wrapper 與 skill 維持目前內容，並在 stderr 印一行說明。升級失敗的自動還原也會還原這些檔。
+
 `<MODE>` 為 `on-demand`、`systemd-user`、`systemd-system`、`windows-task` 或 `windows-service`。多人共用的機器請先讀 [Agent 權限模型](rust-refactor/deploy/agent-permission-model.md)。
 
 ## 設定檔與 socket 權限
