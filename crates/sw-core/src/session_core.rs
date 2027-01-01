@@ -8681,9 +8681,10 @@ impl SessionCore {
                 if self.stop.is_none() && self.pending_open_stop.is_none() && self.login_run.is_none() {
                     if let Some(rr) = &self.reboot_recovery {
                         deadlines.push(rr.deadline);
-                        deadlines.push(if boot_quiet_blocks_probe(&self.quiet, &self.profile, now) {
+                        let attempt = if boot_quiet_blocks_probe(&self.quiet, &self.profile, now) {
                             self.quiet.boot_quiet_until
-                        } else { rr.next_attempt });
+                        } else { rr.next_attempt };
+                        deadlines.push(attempt.max(self.recovery_hold_until(rr)));
                     }
                 }
             }
@@ -8717,13 +8718,8 @@ impl SessionCore {
                         .unwrap_or(Mono::MAX)
                 };
                 at = at.max(rx_idle.min(busy));
-                if let Some(last) = self.human.ownership.last_human_input_at {
-                    if self.generations.conn_epoch.is_some() && self.lease.as_ref().is_some_and(|lease| {
-                        lease.is_human() && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
-                            && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str()))
-                    }) {
-                        at = at.max(last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64).saturating_add(1));
-                    }
+                if let Some(until) = self.reprobe_hold_until() {
+                    at = at.max(until.saturating_add(1));
                 }
                 deadlines.push(at);
             }
@@ -8743,7 +8739,8 @@ impl SessionCore {
             || (!self.boot_lease_holds() && self.state == SessionState::Recovering && self.recovering
                 && self.stop.is_none() && self.pending_open_stop.is_none() && self.login_run.is_none()
                 && self.reboot_recovery.as_ref().is_some_and(|rr| now >= rr.deadline
-                    || (!boot_quiet_blocks_probe(&self.quiet, &self.profile, now) && now >= rr.next_attempt)))
+                    || (!boot_quiet_blocks_probe(&self.quiet, &self.profile, now)
+                        && now >= rr.next_attempt.max(self.recovery_hold_until(rr)))))
             || self.reprobe_due(now)
             || (self.is_passthrough() && self.state == SessionState::Attached && self.stop.is_none()
                 && self.generations.conn_epoch.is_some()
@@ -8781,12 +8778,27 @@ impl SessionCore {
     }
 
     fn reprobe_human_active(&self, now: Mono) -> bool {
-        self.generations.conn_epoch.is_some()
-            && self.lease.as_ref().is_some_and(|lease| lease.is_human()
-                && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
-                    && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str())))
-            && self.human.ownership.last_human_input_at.is_some_and(|last|
-                now.saturating_sub(last) <= (HUMAN_ACTIVE_WINDOW_S * 1e9) as u64)
+        self.reprobe_hold_until().is_some_and(|until| now <= until)
+    }
+
+    /// 重探延後到何時（含端點），取較晚者：持 lease 的 raw owner 最近一次輸入＋60 s（不論是否按過 Enter），以及 issue 483：
+    /// UART 上最後一行還沒結束時，最後一次送出＋60 s（不分來源、不需要 lease）。
+    fn reprobe_hold_until(&self) -> Option<Mono> {
+        self.generations.conn_epoch?;
+        let leased = self.lease.as_ref().is_some_and(|lease| lease.is_human()
+            && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
+                && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str())));
+        let typed = self.human.ownership.last_human_input_at.filter(|_| leased);
+        typed.max(self.deps.rx.unfinished_line_at())
+            .map(|last| last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64))
+    }
+
+    /// issue 483：reboot 恢復因 UART 上未結束的行延後到何時（此刻起可嘗試；沒有延後為 0）。最晚到 `cap - timeout`，
+    /// 留給恢復一次完整的嘗試。
+    fn recovery_hold_until(&self, rr: &RebootRecovery) -> Mono {
+        self.deps.rx.unfinished_line_at().map_or(0, |last| {
+            last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64 + 1).min(rr.cap.saturating_sub(rr.timeout_ns))
+        })
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
@@ -12325,6 +12337,7 @@ impl SessionCore {
             // `resume_after_boot_lease` 重新評估並重設期限（結束時 op 仍在途則等它結束，V053-f8730cc-2）。
             return Vec::new();
         }
+        let hold_until = self.reboot_recovery.as_ref().map_or(0, |rr| self.recovery_hold_until(rr));
         let Some(rr) = self.reboot_recovery.as_mut() else {
             return Vec::new();
         };
@@ -12343,10 +12356,13 @@ impl SessionCore {
                 .max(self.quiet.boot_quiet_until.saturating_add(rr.timeout_ns));
             rr.deadline = extended.min(rr.cap);
         }
+        if now < hold_until {
+            rr.deadline = rr.deadline.max(hold_until.saturating_add(rr.timeout_ns)).min(rr.cap);
+        }
         if now >= rr.deadline {
             return self.finish_reboot_recovery_timeout(now);
         }
-        if quiet_blocks || now < rr.next_attempt {
+        if quiet_blocks || now < rr.next_attempt.max(hold_until) {
             return Vec::new();
         }
         rr.next_attempt = now.saturating_add(1_000_000_000);

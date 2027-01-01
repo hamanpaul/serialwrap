@@ -199,7 +199,7 @@ WAL 寫入為 best effort，失敗時沿既有健康與 loss 回報；輪替、�
 - **與逾時的先後**：兩者都由 session 決定，先到先贏。已中止就以中止為結果、不送救援鍵；救援已開始就照救援流程結束。
 - **結果**：回 `status: error`、`error_code: COMMAND_ABORTED_IN_FLIGHT`、`partial: true`；已收到的輸出用 `cmd result-tail` 讀取。WAL 有一筆 META：`event: command_aborted_in_flight`、`reason: reboot`。reboot 命令則照原本「prompt 沒有回來」的結果結束（`recovery_action: EXPECT_REBOOT`，不寫這筆 META），只是不必等滿期限。已取消的命令維持 `canceled`。
 - **之後**：不送救援鍵，立刻照原本的條件再確認 READY。排在後面的命令（agent 與真人）和命令逾時的時候一樣，以 `FLUSHED_BY_RECOVERY` 結束，不會送到剛開機的主控台，要自行重送。這段期間 `state` 一直是 `READY`，請等 `session list` 的 `ready_reconfirm_pending` 變回 `false` 再送；太早送，agent 命令會得到可重試的 `AUTOBOOT_QUIET`。
-- **人在命令期間打的字**：原本就暫存著，等這次確認結束才送出，所以這次確認用的 Enter 不會執行打到一半的一行。下列情況是字先送出、之後才再確認：板子沒回應（探測逾時後送出），或決定中止之後、命令結束之前剛好又收到輸出（探測要再等一次靜默）。這時照原本「人剛打過字」的規則：console 持有 human lease 時 60 秒內不送 Enter；過了 60 秒，或 console 沒有 human lease（例如 com0com），再確認的 Enter 仍可能執行那半行。板子重開前打的字照舊丟棄。
+- **人在命令期間打的字**：原本就暫存著，等這次確認結束才送出，所以這次確認用的 Enter 不會執行打到一半的一行。下列情況是字先送出、之後才再確認：板子沒回應（探測逾時後送出），或決定中止之後、命令結束之前剛好又收到輸出（探測要再等一次靜默）。這時半行已在板子上，不論 console 有沒有 human lease，再確認的 Enter 都等到最後一次送出後 60 秒（BC-57，見 `docs/serialwrap-spec.md` §9.3）；過了 60 秒仍會送出，那半行會被執行。板子重開前打的字照舊丟棄。
 
 命令執行到哪裡無法得知，不要自動重送。
 

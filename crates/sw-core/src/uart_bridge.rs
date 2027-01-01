@@ -348,6 +348,8 @@ struct ActorDispatchGateState {
     human_tx_epoch: Option<u64>,
     last_human_tx_rx_offset: u64,
     human_raw_line_open: bool,
+    /// issue 483：UART 上最後一行還沒結束時，最後一次送出的時刻（閘門與完成判定不讀）。
+    unfinished_line_at: Option<Mono>,
     pending_human: bool,
     /// D1 性質測試讀取實際結清時刻；不啟用完成擷取時也可觀察，不改產品事件歷史。
     #[cfg(feature = "test-fakes")]
@@ -2028,6 +2030,7 @@ impl RxShared {
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        human.unfinished_line_at = None;
         clear_human_lines_locked(&mut human);
         if human.human_raw_line_open {
             end_half_line_locked(&mut human);
@@ -2039,6 +2042,36 @@ impl RxShared {
         } else {
             end_half_line_locked(&mut human);
         }
+    }
+
+    /// issue 483：每筆 TX 寫入後記錄最後一行是否結束。`opens`：console 與 interactive_send 的位元組才會開出未結束的行。
+    pub(crate) fn note_line_tx(&self, epoch: u64, payload: &[u8], confirmed: usize, unknown: bool, opens: bool, now: Mono) {
+        let accepted = &payload[..confirmed.min(payload.len())];
+        let mut human = self
+            .actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if tx_from_stale_epoch(&human, epoch) {
+            return;
+        }
+        let end = accepted
+            .iter()
+            .rposition(|byte| is_half_line_clear_byte(*byte) || *byte == CTRL_C);
+        let tail = end.map_or(accepted.len(), |index| accepted.len() - index - 1);
+        if opens && (unknown || tail > 0) {
+            human.unfinished_line_at = Some(now);
+        } else if end.is_some() {
+            human.unfinished_line_at = None;
+        }
+    }
+
+    pub(crate) fn unfinished_line_at(&self) -> Option<Mono> {
+        self.actor_dispatch_gate
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .unfinished_line_at
     }
 
     /// issue 264 H4：interactive_send（`TxClass::LeaseOwner`）送出前的半行脈絡：RX 邊界（Ctrl-C 之後的 prompt 候選由此
@@ -2198,6 +2231,7 @@ impl RxShared {
             .unwrap_or_else(|error| error.into_inner());
         human.active_rx = Some(Arc::downgrade(self));
         human.active_rx_epoch = Some(epoch);
+        human.unfinished_line_at = None;
         // R3：連線世代變更時所有在途 human 行歸零；issue 264 H3(e)：半行同時結束。
         clear_human_lines_locked(&mut human);
         end_half_line_locked(&mut human);
