@@ -54,7 +54,9 @@ reboot 路徑在送出命令**當下**就 arm 開機靜默窗，然後等 shell 
 等待期間 prompt 回來，處理與單獨 `reboot` 的 prompt 回顯相同：解除 TX 靜默，**保留**
 READY 再確認 pending，回 `ok`／`partial: false`，agent 後續命令由 `AUTOBOOT_QUIET` 擋到
 nonce 確認 probe 成功。沒等到 prompt（同步重開、`sysupgrade` 自行重開、前段太久）則走既有
-recovery：`partial: true`、`status: recovering`、`recovery_action: EXPECT_REBOOT`。
+recovery：`partial: true`、`status: recovering`、`recovery_action: EXPECT_REBOOT`。Rust 1.0.0
+之後的版本看到板子已重開並開機完成（banner 之後出現登入提示或 `boot_done_regex`）時，不等滿
+期限就走 recovery（BC-55）。
 
 呼叫端須知：
 

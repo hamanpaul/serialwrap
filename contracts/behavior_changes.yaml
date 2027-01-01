@@ -1,5 +1,5 @@
 # 行為變更登記（BC／SC／DF）。由 P0-T5 建立，對應 docs/rust-refactor/plans/01-stage0-contracts.md T5 與調和表 spec-reconciliation.md §1。
-# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-34 依 OD-111／rulings v053（issue 412、420）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-37 依 OD-111／rulings v053（issue 326）；BC-38 依 OD-111／rulings v053（issue 325）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；BC-43、BC-44 依 OD-111／rulings s3（2026-12-22 擁有者裁決，Stage 3 N-01 差異處置）；BC-45 依 OD-111／rulings v053（收斂規則 Q1～Q7）；BC-46 依 OD-111（issue 441，file pull 閒置時限）；BC-47 依 OD-111／rulings v053（收斂規則 Q2；0.5.3 整包審查 core 份 FR-core-1、FR-core-2 與佇列只在 READY 註冊的通則，編排者配號）；BC-48 依 OD-111／rulings v053（console 持有者掃描 S1～S5）；BC-53 依 OD-111（issue 467，2027-01-01 擁有者指示修正）；BC-54 依 OD-111／OD-119（issue 474，2027-01-01 擁有者指示修正）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
+# BC-01～BC-05 依 OD-04 核准；BC-06 依 OD-111（2026-11-22 方案 A）；BC-07 依 OD-111／rulings v051（p277）；BC-10 依 OD-111（p288）；BC-13 依 OD-111（i306）；BC-21 依 OD-111／OD-112（2026-11-24，i267）；BC-23 依 OD-111／OD-112（2026-11-24，p279）；BC-08 依 OD-111／rulings v051（p289）；BC-09 依 OD-111／rulings v051（p290、issue 308）；BC-17 依 OD-111／rulings v051（i304，2026-11-26 複本解析裁決）；BC-18 依 OD-111（i281）；BC-11 依 OD-111（p287）；BC-22 依 OD-111／rulings v051（i294）；BC-20 依 OD-111／OD-112（2026-11-24，issue 227）；BC-16 依 OD-111／rulings v051；BC-12 依 OD-111／rulings v051（issue 300）；BC-15 依 OD-111（i309）；BC-24 依 OD-111／OD-112（inst4）；BC-25 依 OD-111／OD-117（issue 362）；BC-26 依 OD-111／OD-118（issue 356）；BC-27 依 OD-111／OD-120（issue 364）；BC-28 依 OD-111／OD-120（issue 355），issue 416 依 rulings v053 擴充；BC-29 依 OD-111／rulings s3（2026-12-19 擁有者裁決 D2 (a)，T16-a1）；BC-30 依 OD-111／OD-119（issue 363）；BC-31、BC-32、BC-33 依 OD-111／OD-121（issue 361）；BC-34 依 OD-111／rulings v053（issue 412、420）；BC-35 依 OD-111／rulings v053（issue 419）；BC-36 依 OD-111／rulings v053（issue 272，編排者配號）；BC-37 依 OD-111／rulings v053（issue 326）；BC-38 依 OD-111／rulings v053（issue 325）；BC-40 依 OD-111／rulings v053（issue 384）；BC-41 依 OD-111／rulings v053（issue 353 第 1 項）；BC-42 依 OD-111／rulings v053（self-test 補判）；BC-43、BC-44 依 OD-111／rulings s3（2026-12-22 擁有者裁決，Stage 3 N-01 差異處置）；BC-45 依 OD-111／rulings v053（收斂規則 Q1～Q7）；BC-46 依 OD-111（issue 441，file pull 閒置時限）；BC-47 依 OD-111／rulings v053（收斂規則 Q2；0.5.3 整包審查 core 份 FR-core-1、FR-core-2 與佇列只在 READY 註冊的通則，編排者配號）；BC-48 依 OD-111／rulings v053（console 持有者掃描 S1～S5）；BC-53 依 OD-111（issue 467，2027-01-01 擁有者指示修正）；BC-54 依 OD-111／OD-119（issue 474，2027-01-01 擁有者指示修正）；BC-55 依 OD-111（issue 468，2027-01-01 擁有者指示修正）；SC-01～SC-37（SC-08 已依 OD-14 #3 撤回、SC-33 已依 OD-79 撤回；SC-37 依 OD-21）、SC-39（OD-48）、DF-01～DF-27 依定稿規格、調和表與相關 OD 推導；SC-30、DF-18 由 P7 Task 0 登記（08 §0.5）；DF-23 依 OD-57、DF-24 依 OD-73 由 P7 登記；DF-25 依 OD-77 登記；DF-26 依 OD-80 登記；DF-27 依 OD-81 登記；SC-32 由 P8 Task 1 登記（09 §0.4，Rust-only）。
 # SC-33 依擁有者 OD-79 撤回（傳輸中途被拒回 AUTOBOOT_QUIET／COMMAND_ABORTED_IN_FLIGHT），編號保留不重用，亦不新增 pending owner item 8（原列案例改列 SC-03）；DF-26 依 OD-80 登記，SC-38 未佔用。
 # SC-08 依 OD-14 #3 撤回（UDS 維持 0660），編號保留不重用。
 # SC-11 交接排空窗口依 OD-16 (3) 擁有者接受（2026-10-22）：related_decisions、spec_refs、approval_conditions 已載明；owner_confirmation 維持 not_required、owner_item 不指派（擁有者佇列編號未定，見 spec-reconciliation SC-11 列），故不改動 pending 佇列與 tests/test_p1oc_catalog.py 釘定的 confirmed 清單。
@@ -7,7 +7,7 @@
 # applies_to.python.min_version 為目標 release 版號（不代表 VERSION 已是該版）；rust_only 項目為 null。
 # 檔內不寫 contract_revision（tree SHA 只在 build／capture 時計算）。字串一律以雙引號呈現，避免 YAML 1.1 bool／日期陷阱。
 schema_version: 1
-revision: 79
+revision: 80
 changes:
   - id: "BC-01"
     kind: "BC"
@@ -1435,6 +1435,32 @@ changes:
     compatibility_impact: "Rust 1.0.0 之後的版本起，擴充 BC-30 的飢餓上限 C。原規則要等 RX 視窗剛好停在換行才能以上限採用；輸出不停時視窗幾乎都停在半行，命令已結束仍會等到期限並送出救援鍵。新規則另看「shell 收到本命令之後，行首是 READY 時學到的完整 prompt 字面」的那一行：從它換行起過 C，之後第一個帶換行的批次就以截到該換行為止的內容採用（status=done、partial=true，其後的半行不進 stdout；有多行時取最新一行，字面後面是本命令回顯的不算）。「shell 收到本命令」指同一行上先有這個 prompt、後面接著完整的命令回顯：送出時主控台就停在 prompt，或 shell 之後重畫了整筆命令且後面沒有別的字；在那之前的 prompt 可能是上一筆命令晚到的，不算。期間 RX 靜置滿 Q 就重新起算，所以停在未換行的詢問時不採用。採用時刻與內容只由各批的內容與時刻決定，判定期間新到或還沒發布的 RX 不影響。不適用、照原規則等到期限的情況：純符號 prompt 或只有寬鬆 regex、字面不在行首、命令期間有 human 輸入、主控台沒有回顯或回顯被打斷、回顯或 prompt 已被擠出 RX 視窗、滿 C 之後不再有換行。行為變更（已知代價）：命令自己的輸出裡行首剛好是完整 prompt（例如 cat 終端機紀錄），之後又連續輸出超過 C 時，一定提早完成；以前是否提早要看讀取時機。需要避開時用 --completion-regex。decision META 欄位不變，靜置起算點取採用當下的 RX 活動。Python 0.4.x 不變。"
     approval_conditions: "只修改 Rust sw-core（command_completion、uart_bridge 的 LineQuietWait、op_runner）；不得改 Q、C 的數值、期限優先、human 否決與救援規則。由 crates/sw-core/tests/i363_quiet_starvation.rs 的 H 組與 command_completion 的 i474_ 單元測試驗證；未在實體板重現原本的逾時。Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111", "OD-119", "BC-22", "BC-30"]
+  - id: "BC-55"
+    kind: "BC"
+    title: "命令在途時板子重開，立即中止命令並再確認 READY（issue 468）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2027-01-01"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 80
+    spec_refs: ["OD-111", "docs/command-completion.md", "docs/serialwrap-spec.md", "docs/expect-reboot.md"]
+    reconciliation_refs: ["issue-468"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc55-proven-reboot-aborts-inflight-command", "bc55-expect-reboot-recovers-without-timeout", "bc55-no-banner-or-no-boot-done-leaves-command-running", "bc55-printed-boot-log-still-completes", "bc55-queued-command-is-not-sent"]
+    compatibility_impact: "Rust 1.0.0 之後的版本起，前景命令（line、background、指定 completion_regex、expect_reboot）在途時板子重開，不再等到命令逾時。證據是同一條連線在命令送出之後先看到開機 banner、再看到 login_regex 或 boot_done_regex；時機是 READY 再確認原本就要送出探測（開機靜默窗已結束、RX 靜默滿 3 秒、沒有人在用 console）而只被這筆命令擋住。一般命令回 COMMAND_ABORTED_IN_FLIGHT（partial=true，已收到的輸出由 result_tail 讀取；WAL META 帶 reason=reboot），原本是 PROMPT_TIMEOUT、或救援後的 PROMPT_TIMEOUT_RECOVERED；expect_reboot 的命令結果不變（EXPECT_REBOOT），只是提早。不送救援鍵，session 維持 READY 並立刻再確認；排隊的命令回 AUTOBOOT_QUIET，不送出。照舊等到逾時：沒有 login_regex／boot_done_regex 命中的板子、檔案傳輸、interactive、self-test、recover、passthrough。已知代價：命令自己的輸出先後含 banner 與登入提示或開機完成訊息，之後安靜滿 3 秒仍未結束時，會提早中止且 daemon 會送出 Enter。Python 0.4.x 不變（它在命令在途時照送 Enter）。"
+    approval_conditions: "只修改 Rust sw-core（quiet_gate、session_core、op_runner、uart_bridge 的命令等待）；不得改 quiet、重探退避與次數、救援規則。由 crates/sw-core/tests/i468_reboot_inflight.rs 驗證；以模擬時序驗證，修正後未在實體板重量。Python 基線與 golden 不變（OD-111）。"
+    related_decisions: ["OD-111", "BC-03", "BC-41"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"

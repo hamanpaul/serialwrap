@@ -189,6 +189,21 @@ WAL 寫入為 best effort，失敗時沿既有健康與 loss 回報；輪替、�
 
 救援鍵使用自己的 TX 授權，不受命令取消影響，所以取消後下一筆命令不會被送進仍在執行的程式；救援鍵仍受連線世代、凍結、交接、開機靜默與 WAL 健康狀態的檢查，與沒有取消時相同。這是 Python 0.4.x 的行為；Rust 0.5.0～0.5.2 取消後不送救援鍵、session 留在 `READY` 並直接送出下一筆，屬於迴歸，0.5.3 修正。取消當下立即送 Ctrl-C 不在本規則內：要中斷正在跑的程式，請用 `session recover` 或 `interactive-send` 送按鍵。
 
+## 命令在途時板子重開（BC-55，issue 468，只適用 Rust 1.0.0 之後的版本）
+
+板子自己重開時，在途命令所屬的 shell 已經不在，命令不會再有結果。daemon 不再等到命令逾時：
+
+1. **證據**：命令送出之後，同一條連線先看到開機 banner（`U-Boot`、`CFE version` 等），之後看到 `login_regex` 或 `boot_done_regex`。兩者都要有；只有 banner 不算，因為 `strings`、`fw_printenv` 的輸出也可能含 `U-Boot`。再看到一次 banner 就重新取得證據。
+2. **時機**：READY 再確認原本就要送出探測（開機靜默窗已結束、RX 靜默滿 3 秒、沒有人在用 console），只被這筆命令擋住時。
+3. **結果**：`line`／`background`（含指定 `completion_regex`）回 `status: error`、`error_code: COMMAND_ABORTED_IN_FLIGHT`、`partial: true`；已收到的輸出用 `cmd result-tail` 讀取。帶 `--expect-reboot` 的命令照原本「prompt 沒有回來」的結果結束（`recovery_action: EXPECT_REBOOT`），只是不必等滿期限。
+4. **之後**：不送救援鍵，立刻照原本的流程再確認 READY。排在後面的命令回可重試的 `AUTOBOOT_QUIET`，不會送到剛開機的主控台。
+
+命令執行到哪裡無法得知，不要自動重送。WAL 有一筆 META：`event: command_aborted_in_flight`、`reason: reboot`。
+
+照舊等到命令逾時的情況：開完機沒有出現 `login_regex`／`boot_done_regex`（直接進 shell，或 profile 沒設定）、檔案傳輸、interactive、self-test、passthrough。
+
+已知代價：命令自己的輸出裡先後出現 banner 與登入提示或開機完成訊息（例如 `cat` 一份開機紀錄），之後又安靜滿 3 秒還沒結束，會被當成重開而提早中止，daemon 也會送出 Enter。3 秒內回到 prompt 的不受影響。
+
 ## CLI／RPC／結果契約
 
 - CLI：`cmd submit --completion-regex <pattern>`。
