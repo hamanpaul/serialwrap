@@ -11350,7 +11350,10 @@ impl SessionCore {
         // Enter 會執行打到一半的一行。
         if rebooted {
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);
-            effects.extend(self.reprobe_tick(now));
+            // 停機凍結期間和 `tick` 一樣不起跑探測。
+            if self.handoff_freeze_state() == crate::admission::HandoffFreezeState::Open {
+                effects.extend(self.reprobe_tick(now));
+            }
             self.replay_after_probe = self.deps.fence.with(|f| f.login_probe_guard.is_some());
             let typed = self.human.consoles.keys().any(|cid| self.human.deferred_len_for(cid) > 0);
             if !self.replay_after_probe && typed {
