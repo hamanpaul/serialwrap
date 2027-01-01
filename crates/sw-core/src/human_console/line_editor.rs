@@ -92,6 +92,12 @@ impl LineEditor {
         std::mem::take(&mut self.overflow_started)
     }
 
+    /// 取出還沒遇到行終止符的半行並重設（issue 492：該 console 改為直接輸入，這一行不再由行編輯器送出）。
+    pub fn take_unfinished(&mut self) -> Vec<u8> {
+        self.discarding = false;
+        std::mem::take(&mut self.buf)
+    }
+
     pub fn buffered_len(&self) -> usize {
         self.buf.len()
     }

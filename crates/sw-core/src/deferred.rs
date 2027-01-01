@@ -56,6 +56,11 @@ pub(crate) struct OrphanDrop {
     pub bytes: usize,
 }
 
+/// 到最後一個行終止符（含）為止的長度；沒有終止符為 0。
+fn complete_lines_len(bytes: &[u8]) -> usize {
+    bytes.iter().rposition(|byte| matches!(byte, b'\r' | b'\n')).map_or(0, |last| last + 1)
+}
+
 fn orphan_key(client_id: &str, client_lifetime: u64) -> String {
     format!("{client_id}\u{0}{client_lifetime}")
 }
@@ -286,19 +291,12 @@ impl DeferredBuffer {
     }
 
     /// issue 355：console 離線。該 client 的 entry 在最後一個行終止符（CR 或 LF）處切開：完整行留在原位成為孤兒輸入，
-    /// 終止符之後的殘片丟棄；`mark.line_console` 為真時整筆都是完整行。切點落在分段中間時，保留段沿用該分段的 secret
-    /// 判定。沒有 entry 時回 `None`；完整行為 0 時整筆丟棄（`kept == 0`）。
+    /// 終止符之後的殘片丟棄；直接輸入與行模式的 console 相同（issue 493：行模式進暫存的也是逐鍵輸入，不一定是整行）。切點落在
+    /// 分段中間時，保留段沿用該分段的 secret 判定。沒有 entry 時回 `None`；完整行為 0 時整筆丟棄（`kept == 0`）。
     pub(crate) fn orphan_client(&mut self, client_id: &str, mark: OrphanMark) -> Option<OrphanSplit> {
         let (index, _, mut e) = self.entries.shift_remove_full(client_id)?;
         let total = e.bytes.len();
-        let kept = if mark.line_console {
-            total
-        } else {
-            e.bytes
-                .iter()
-                .rposition(|byte| matches!(byte, b'\r' | b'\n'))
-                .map_or(0, |last| last + 1)
-        };
+        let kept = complete_lines_len(&e.bytes);
         let split = OrphanSplit {
             client_lifetime: e.client_lifetime,
             input_epoch: e.input_epoch,
@@ -316,20 +314,14 @@ impl DeferredBuffer {
     }
 
     /// issue 355（O2、O8）：回放放回前端後，已離線 client（同一 lifetime）的孤兒 entry 依合併後內容重新切割：
-    /// 最後一個行終止符之後的殘片截去並回傳其摘要（不含內容）；沒有完整行時整筆移除。line-buffer console 的孤兒
-    /// 整行一律視為完整行。切點落在分段中間時，保留段沿用該分段的 secret 判定。沒有殘片時回 `None`。
+    /// 最後一個行終止符之後的殘片截去並回傳其摘要（不含內容）；沒有完整行時整筆移除。切點落在分段中間時，保留段沿用該
+    /// 分段的 secret 判定。沒有殘片時回 `None`。
     pub(crate) fn resplit_orphan(&mut self, client_id: &str, client_lifetime: u64) -> Option<OrphanDrop> {
         let key = orphan_key(client_id, client_lifetime);
         let e = self.entries.get_mut(&key)?;
-        if e.orphan.is_none_or(|mark| mark.line_console) {
-            return None;
-        }
+        e.orphan?;
         let total = e.bytes.len();
-        let kept = e
-            .bytes
-            .iter()
-            .rposition(|byte| matches!(byte, b'\r' | b'\n'))
-            .map_or(0, |last| last + 1);
+        let kept = complete_lines_len(&e.bytes);
         if kept == total {
             return None;
         }

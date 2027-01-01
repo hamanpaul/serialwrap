@@ -50,7 +50,7 @@ Rust 0.5.1（BC-20）在初次 attach 的 readiness 流程失敗時，會依精�
   - human 行在途、有尚未按 Enter 的半行，或 agent 的 interactive lease 未到期。人手動登入之後，prompt 若被同一行的 log 蓋住，human 行不會結案，自動重試就不會發生。
 
   規則與已知限制見 `docs/serialwrap-spec.md` §13.3。
-- human-active 時不啟動自動 probe，也不扣 retry 次數。若 probe 已開始才接入 console，RX 可繼續送達，human 輸入暫存在既有有界 deferred buffer，不與登入 TX 交錯。
+- human-active 時不啟動自動 probe，也不扣 retry 次數。Rust 1.0.0 之後的版本起（BC-57，issue 483），板子輸入列上留著還沒按 Enter 的字時，不論是誰打的、有沒有 lease，都等到最後一次送出後 60 秒。若 probe 已開始才接入 console，RX 可繼續送達，human 輸入暫存在既有有界 deferred buffer，不與登入 TX 交錯。
 - Python 0.4.x 基線凍結，仍依原行為處理；BC-20 是 Rust-only 行為差異，不宣稱兩者等價。
 - 本文件涵蓋 Rust bridge 生命週期與 broker recovery。`minicom_router.sh` wrapper 的等待失敗處理屬 issue 227 的另一工作項，不由本項宣稱修正。
 

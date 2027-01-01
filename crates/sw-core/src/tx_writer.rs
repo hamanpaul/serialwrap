@@ -1962,6 +1962,16 @@ impl TxWriter {
                     let unknown = matches!(&result.outcome, TxOutcome::Unknown { .. });
                     // issue 264 規則 E：回報帶著送出當下的連線世代（Fence 核對過的 permit），舊連線的回報不改新連線的
                     // 閘門狀態。
+                    if !job.payload.is_empty() {
+                        self.rx.note_line_tx(
+                            job.permit.epoch,
+                            &job.payload,
+                            confirmed,
+                            unknown,
+                            is_raw_human_input(job.permit.class),
+                            self.clock.mono_ns(),
+                        );
+                    }
                     if human_tx && is_raw_human_input(job.permit.class) {
                         self.rx.finish_human_raw_tx(
                             job.permit.epoch,

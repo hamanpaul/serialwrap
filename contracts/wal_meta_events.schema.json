@@ -1218,7 +1218,7 @@
             "recovered",
             "shutdown"
           ],
-          "description": "等待結束方式：opened（human 行結案後出列）、expired（到期回 SESSION_BUSY）、pending（保留值，本版不產生）、canceled（等待中取消）、epoch_changed（detach／release／非 shutdown 停止的沖刷）、recovered（recover 成功的沖刷）、shutdown（daemon 停機沖刷）"
+          "description": "等待結束方式：opened（human 行結案後出列）、expired（到期回 SESSION_BUSY）、pending（保留值，本版不產生）、canceled（等待中取消）、epoch_changed（detach／release／非 shutdown 停止的沖刷）、recovered（recover 成功的沖刷，或板子自行重開後結束在途命令時的沖刷，BC-55）、shutdown（daemon 停機沖刷）"
         },
         "wait_started_mono_ns": {
           "type": "integer",

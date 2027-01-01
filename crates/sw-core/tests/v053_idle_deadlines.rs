@@ -7,9 +7,9 @@
 //! | boot quiet／證據等待 | boot_quiet_until／boot_evidence_wait_until | BootQuietExpired；actor 期限 |
 //! | agent lease 到期 | lease.expires_at | LeaseExpiry |
 //! | boot lease 結束後恢復 | lease／op／login 結束 | 對應事件，不另輪詢 |
-//! | reboot recovery | next_attempt／deadline（含 quiet 延長與 cap） | actor 期限 |
+//! | reboot recovery | next_attempt／deadline（含 quiet 延長、未結束的行延後與 cap） | actor 期限 |
 //! | 自動重探 | 首次失敗後的下一個原 Tick 刻度、next_reprobe_at、最後 RX ＋ 3 秒、busy 起點 ＋ T_busy | actor 期限；RX／op 完成 |
-//! | human 抑制重探 | 最後按鍵 ＋ HUMAN_ACTIVE_WINDOW_S（含端點） | actor 期限；console 事件 |
+//! | human 抑制重探 | 持 lease 者最後按鍵、UART 上未結束的行最後一次送出（issue 483），各 ＋ HUMAN_ACTIVE_WINDOW_S（含端點），取較晚者 | actor 期限；console 事件、TX 完成 |
 //! | passthrough 升 READY | quiet_since ＋ 30 秒 | actor 期限；RX 重設 |
 //! | issue 233 STALL／恢復通知重試 | 失敗回條 ＋ 1 秒 | actor 期限；成功後下一個待送通知 |
 //! | issue 363 命令靜置 Q／飢餓 C | 候選／最後 RX ＋ Q、首候選 ＋ C、命令 D | 完成等待者的 RX／時鐘通知 |

@@ -50,7 +50,7 @@
   1. 人回到 console 離開該程式。
   2. `session interactive-open` 後送 Ctrl-Z、`:q` 或 Ctrl-U，看到 prompt 再 `interactive-close`。
   3. `serialwrap session recover`。
-- 沒有未結束的人類輸入時，人在最近 60 秒內打過字，`interactive-open` 會回 `SESSION_INTERACTIVE_BUSY`。
+- 沒有未結束的人類輸入時，人在最近 60 秒內打過字，`interactive-open` 會回 `SESSION_INTERACTIVE_BUSY`。daemon 正在確認 READY（例如板子剛重開）時也會回這個錯誤，過幾秒重試即可。
 
 完整規則與限制見[命令完成條件](command-completion.md#human-行在途時的-agent-命令)與[規格 5.2](serialwrap-spec.md#52-console-模型)。
 
