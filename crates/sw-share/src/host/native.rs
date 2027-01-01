@@ -1070,8 +1070,12 @@ fn status(site: &Site) -> Result<Value, Failure> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/scratch.rs"]
+mod scratch_dir;
+#[cfg(test)]
 mod tests {
     use super::*;
+    use super::scratch_dir::scratch;
     use sw_pal::device_source::windows_usb::read_usb_identities;
     /// COM5 上的 FTDI 轉接器：（序號、PnP 節點）。同一塊板重新列舉後節點可能不同，序號不變。
     struct Ftdi(Mutex<(&'static str, &'static str)>);
@@ -1099,7 +1103,7 @@ mod tests {
     /// 隔離 daemon 只能開啟 supervisor 剛核准的那一塊；記不下來就不啟動。
     #[test]
     fn the_daemon_is_told_exactly_which_board_was_approved() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = scratch();
         let home = Home::open(&temp.path().join("work")).unwrap();
         let journal = Journal { generation: "a".repeat(32), com: "COM5".into(), ..Journal::default() };
         let root = home.create(&journal).unwrap();
@@ -1159,7 +1163,7 @@ mod tests {
     /// 沒有規則需要序號時，序號讀不到不妨礙第一次分享；重建則一定要有序號才能證明是同一塊。
     #[test]
     fn an_unreadable_serial_blocks_only_the_rebuild() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = scratch();
         let home = Home::open(&temp.path().join("work")).unwrap();
         let journal = Journal { generation: "a".repeat(32), com: "COM5".into(), ..Journal::default() };
         let adapter = Arc::new(ParentUnreadable(Ftdi(Mutex::new(("A17X4K2P", "0000")))));
@@ -1199,7 +1203,7 @@ mod tests {
     /// 同一個 COM 名稱換到另一個通道，就是另一條 UART：啟動前與重建時都不得沿用授權。
     #[test]
     fn the_same_com_on_another_ftdi_channel_is_not_the_approved_board() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = scratch();
         let home = Home::open(&temp.path().join("work")).unwrap();
         let journal = Journal { generation: "a".repeat(32), com: "COM5".into(), ..Journal::default() };
         let adapter = Arc::new(TwoChannels(Mutex::new([("A", "COM5"), ("B", "COM6")])));
@@ -1218,7 +1222,7 @@ mod tests {
     /// 停止命令只認它一開始看到的那一場；確定沒有分享時不等待，也清掉只寫了草稿的殘留。
     #[test]
     fn a_stop_settles_only_the_share_it_first_saw() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = scratch();
         let home = Home::open(&temp.path().join("work")).unwrap();
         let journal = |digit: &str| Journal { generation: digit.repeat(32), com: "COM5".into(), ..Journal::default() };
         fs::write(home.path().join("journal.new"), "{").unwrap();
@@ -1242,7 +1246,7 @@ mod tests {
     /// `changed`：中間換了持有者。`exits`：寫下記錄後就結束；否則持續執行，收到停止要求才結束。
     /// 後來出現的可能是同一場稍後寫下的，也可能是下一場。兩者分不出來，所以都不停止、不刪除也不匯出，並請使用者再執行一次。
     fn never_saw_which_share_it_was(first: Option<&str>, changed: bool, exits: bool, keep: bool) {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = scratch();
         let home = Home::open(&temp.path().join("work")).unwrap();
         let mut running = lock(&home, Duration::ZERO).unwrap();
         if let Some(text) = first {
@@ -1308,7 +1312,7 @@ mod tests {
     #[test]
     fn a_stop_waits_out_a_brief_holder_before_deciding() {
         for (command, sure) in [("stop", json!({"ok":true})), ("status", json!({"ok":true,"active":false,"log_pending":false}))] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = scratch();
             let home = Home::open(&temp.path().join("work")).unwrap();
             let brief = lock(&home, Duration::ZERO).unwrap().unwrap();
             // 確實遇到有人持有鎖之後，持有者才放開。

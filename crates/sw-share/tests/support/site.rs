@@ -13,16 +13,9 @@ use std::{
 use sw_share::wire::{Client, ConnectionCode};
 
 pub struct Site(pub tempfile::TempDir);
-/// 測試用的暫存目錄。Linux 的控制通道是 `<此目錄>/work/<32 位世代>/control.sock`，Unix socket 路徑最長 107 bytes；
-/// `TMPDIR` 太長而放不下時（例如 Thala gate 的 46 bytes）改建在 `/tmp`。
-pub fn scratch() -> tempfile::TempDir {
-    let temp = tempfile::tempdir().unwrap();
-    let socket = temp.path().join("work").join("a".repeat(32)).join("control.sock");
-    if sw_pal::native().caps.native_backend == sw_pal::BackendKind::Win || socket.as_os_str().len() < 108 {
-        return temp;
-    }
-    tempfile::tempdir_in("/tmp").unwrap()
-}
+#[path = "scratch.rs"]
+mod scratch_dir;
+pub use scratch_dir::scratch;
 pub fn suffix() -> &'static str {
     std::env::consts::EXE_SUFFIX
 }
