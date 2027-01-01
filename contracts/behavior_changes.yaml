@@ -1484,7 +1484,7 @@ changes:
     ab_participation: "absolute_only"
     phases: ["P7"]
     case_ids: ["bc56-background-daemon-runs-in-home", "bc56-relative-paths-keep-callers-directory", "bc56-missing-home-keeps-callers-directory"]
-    compatibility_impact: "Rust 1.0.0 之後的版本起，CLI 在背景啟動的 daemon（daemon start、on-demand 自動啟動、安裝與退回流程的啟動）以使用者家目錄為工作目錄，原本沿用呼叫端的目錄；呼叫端的目錄因此在 daemon 停止前無法刪除（Windows）或卸載。執行檔、--profile-dir、--lock、--socket、XDG_CONFIG_HOME／XDG_STATE_HOME／XDG_DATA_HOME／XDG_RUNTIME_DIR 或可能是路徑的 SERIALWRAP_* 變數只要有一個不是絕對路徑（~ 開頭也算，未列為一般設定的新變數也當成路徑），或家目錄不存在，就照舊沿用呼叫端的目錄。連帶影響：交給 daemon 解析的其他相對路徑（例如 RPC 參數）改以家目錄為準，與 systemd 監管相同。同時在 Linux 把背景 daemon 的 stdin 接到 /dev/null，在 Windows 只讓 daemon 繼承自己的空裝置 handle（Python 的 close_fds 原本就不傳其他 handle）。前景執行與服務監管不變。Python 0.4.x 不變。"
+    compatibility_impact: "Rust 1.0.0 之後的版本起，CLI 在背景啟動的 daemon（daemon start、on-demand 自動啟動、安裝與退回流程的啟動）以使用者家目錄為工作目錄，原本沿用呼叫端的目錄；呼叫端的目錄因此在 daemon 停止前無法刪除（Windows）或卸載。執行檔、--profile-dir、--lock、--socket、XDG_CONFIG_HOME／XDG_STATE_HOME／XDG_DATA_HOME／XDG_RUNTIME_DIR 或可能是路徑的 SERIALWRAP_* 變數只要有一個不是絕對路徑（~ 開頭也算，未列為一般設定的新變數也當成路徑），或家目錄不存在，就照舊沿用呼叫端的目錄。連帶影響：交給 daemon 解析的其他相對路徑（例如 RPC 參數）與事件 handler 的工作目錄改以家目錄為準，與 systemd 監管相同。同時在 Linux 把背景 daemon 的 stdin 接到 /dev/null，在 Windows 只讓 daemon 繼承自己的空裝置 handle（Python 的 close_fds 原本就不傳其他 handle）。前景執行與服務監管不變。Python 0.4.x 不變。"
     approval_conditions: "只修改 Rust sw-cli 的背景啟動與 sw-pal 的 ProcessCtl；由 crates/sw-cli/tests/daemon_log_cli.rs 的 c1～c4、rollback_entry_symlink.rs 與 crates/sw-pal/tests/process_ctl.rs 驗證。Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111", "OD-26"]
   - id: "SC-01"
