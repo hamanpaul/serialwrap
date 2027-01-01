@@ -16,9 +16,8 @@ mod support;
 
 use std::time::Duration;
 
-use support::{agent_submit, ActorRig, CoreHarness, SHELL_PROFILE};
+use support::{agent_submit, ActorRig, CoreHarness};
 use sw_core::drain::StopKind;
-use sw_core::human_console::out_ring::OutItem;
 use sw_core::human_console::ConsoleTransportKind;
 use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_core::op_runner::OpOutcome;
@@ -43,7 +42,6 @@ targets:
 "#;
 const PROMPT: &[u8] = b"root@prplOS:~# ";
 const BANNER: &[u8] = b"\r\nU-Boot 2024.04 (Oct 01 2024)\r\n";
-const BOOT_DONE: &[u8] = b"\r\nPlease press Enter to activate this console\r\n";
 const UNSENT_NOTICE: &str = "剛才打的字沒有送出。板子上可能還留著前半行，按 Enter 前請先確認，或按 Ctrl-U 清除。";
 /// 暫存上限（bytes）。
 const DEFER_LIMIT: usize = 262_144;
@@ -478,7 +476,21 @@ fn lease_ended_by(kind: Kind, end: Ends) -> (Vec<String>, Vec<(String, i64)>, (b
     assert_eq!(h.deferred_len("c1"), 3, "{kind:?} {end:?} 前提：lease 期間的字暫存");
     match end {
         Ends::Recover => {
-            let _ = h.rpc_deferred(SessionRequest::Recover { timeout_s: 2.0, force: true });
+            // 救援跑到結束：這次沒有送救援鍵，暫存的字在救援結束時補送，不必等下一次按鍵。
+            let (_rx, fx) = h.rpc_deferred(SessionRequest::Recover { timeout_s: 2.0, force: true });
+            let op_id = fx
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::StartOp { grant, .. } => Some(grant.op_id),
+                    _ => None,
+                })
+                .expect("前提：救援起跑");
+            assert_eq!(h.deferred_len("c1"), 3, "{kind:?}：救援結束之前不補送");
+            let epoch = h.epoch();
+            let outcome = OpOutcome::CommandResult(pydict! { "ok" => true, "status" => "ok", "stdout" => "" });
+            h.feed(ControlEvent::OpFinished { op_id, epoch, outcome, after_rx_seq: None });
+            write_all(&mut h);
+            assert_eq!(sent(&h).last().map(String::as_str), Some("ls\r"), "{kind:?}：救援結束時補送恰一次");
         }
         Ends::Banner => {
             h.rx.append(BANNER, h.clock.mono_ns(), h.epoch(), 0);
@@ -520,9 +532,7 @@ fn lease_ended_by(kind: Kind, end: Ends) -> (Vec<String>, Vec<(String, i64)>, (b
         h.advance(secs(1));
         write_all(&mut h);
         let later = sent(&h).split_off(before.len());
-        // recover 結束 lease 時暫存的 `ls\r` 沿用 PTY soft preempt 的既有規則：等下一次按鍵才回放（補送在新字之前，順序不變）。
-        let expect: &[&str] = if matches!(end, Ends::Recover) { &["ls\r", "echo z\r"] } else { &["echo z\r"] };
-        assert_eq!(later, expect, "{kind:?} {end:?}：之後打的字照一般規則送出，順序不變、恰一次");
+        assert_eq!(later, ["echo z\r"], "{kind:?} {end:?}：之後打的字照一般規則送出，順序不變、恰一次");
         assert!(h.core.human_console().lane.in_flight().is_none());
     }
     assert_eq!(h.deferred_len("c1"), 0, "{kind:?} {end:?}：沒有字一直留在暫存");
