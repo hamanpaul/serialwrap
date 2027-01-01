@@ -1885,6 +1885,39 @@ fn i498_full_buffer_on_the_way_back_drops_the_rest_of_the_line() {
     }
 }
 
+/// 前半段已經丟棄的一行，後面又超過上限而清掉，清掉的內容以 Enter 結尾：那一行到此結束，下一行照常送出。
+#[test]
+fn i498_second_overflow_that_ends_the_line_keeps_the_next_line() {
+    const FULL: usize = sw_proto::constants::DEFERRED_INPUT_MAX_BYTES;
+    for overlong in [false, true] {
+        let mut h = core();
+        if overlong {
+            // 行模式的超長行還在丟棄，之後才取得輸入權。
+            let (_, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 1")));
+            let op = op_of(&fx).expect("前提");
+            stream(&mut h, "c1");
+            h.input("c1", &vec![b'y'; 17_000]);
+            finish(&mut h, op);
+        } else {
+            stream(&mut h, "c1");
+        }
+        let (_, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 2")));
+        let op = op_of(&fx).expect("前提");
+        if !overlong {
+            h.input("c1", &vec![b'x'; FULL]);
+            h.input("c1", b"x");
+            assert_eq!(h.deferred_len("c1"), 0, "前提：第一次超過上限，那一行還沒打完");
+        }
+        h.input("c1", &vec![b'x'; FULL]);
+        assert_eq!(h.deferred_len("c1"), FULL, "前提");
+        h.input("c1", b"x\r");
+        assert_eq!(h.deferred_len("c1"), 0, "前提：超過上限，清掉的內容以 Enter 結尾");
+        finish(&mut h, op);
+        h.input("c1", b"uptime\r");
+        assert_eq!(write_all(&mut h), "uptime\r", "超長行={overlong}");
+    }
+}
+
 /// 在途的字被擋下放回暫存，接著輪到排隊中的字時超過上限：同一行還在排隊的後半段也一起丟，下一行不受影響。
 #[test]
 fn i498_full_buffer_also_drops_the_queued_rest_of_the_line() {

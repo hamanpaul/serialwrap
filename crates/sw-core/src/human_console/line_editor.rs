@@ -101,9 +101,10 @@ impl LineEditor {
         std::mem::take(&mut self.buf)
     }
 
-    /// 這一行的前半段已經在別處丟掉（暫存超過上限）：剩下的部分比照超長行，到行終止符為止都不能單獨送出。
-    pub fn discard_rest_of_line(&mut self) {
-        self.discarding = true;
+    /// 這一行已經在別處丟掉（暫存超過上限）。還沒打完（`ended` 為否）時，剩下的部分比照超長行，到行終止符為止都不能單獨送出；
+    /// 已經打完時，之後打的是下一行，不再丟棄。
+    pub fn front_dropped_elsewhere(&mut self, ended: bool) {
+        self.discarding = !ended;
         self.discard_recorded = false;
     }
 

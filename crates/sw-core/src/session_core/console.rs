@@ -600,14 +600,12 @@ impl SessionCore {
     }
 
     /// issue 498：暫存超過上限整段清掉時，行編輯器裡同一行的前半段一起丟。最後一行還沒打完，之後打的（或已在寫入排隊的）
-    /// 是它的後半段，也屬於這一行。
+    /// 是它的後半段，也屬於這一行；已經打完就到此為止，先前留下的丟棄狀態也跟著結束。
     fn drop_overflowed_line(&mut self, client_id: &str, last_byte: Option<u8>, fx: &mut Vec<Effect>) {
         self.drop_line_front(client_id, "deferred_overflow", fx);
-        if matches!(last_byte, Some(b'\r' | b'\n' | 0x03 | 0x15)) {
-            return;
-        }
+        let ended = matches!(last_byte, Some(b'\r' | b'\n' | 0x03 | 0x15));
         if let Some(console) = self.human.consoles.get_mut(client_id) {
-            console.line.discard_rest_of_line();
+            console.line.front_dropped_elsewhere(ended);
         }
     }
 
