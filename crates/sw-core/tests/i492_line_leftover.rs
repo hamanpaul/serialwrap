@@ -12,6 +12,7 @@ use sw_core::human_console::ConsoleTransportKind::{self, Com0com, Pty, TcpTelnet
 use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_core::session_core::SessionRequest;
 use sw_pal::fakes::console::FakeConsoleRef;
+use sw_pal::fakes::serial::FakeWriteStep;
 use sw_pal::traits::Clock;
 use sw_proto::pyjson::PyValue;
 
@@ -207,6 +208,39 @@ fn i492_half_line_waits_for_the_next_command() {
     assert_eq!(txs(&h, from).concat(), "rm xyz\r");
 }
 
+/// 前一段卡在寫入，後面排隊的字跨越「失去、取回、又失去」輸入權：全部照打字順序送出一次，行編輯器沒有殘留。
+#[test]
+fn i492_queued_input_keeps_order_across_repeated_takeovers() {
+    let h = rig(Com0com);
+    let typist = Typist::attach(&h, "c1", Com0com);
+    let from = tx_count(&h);
+    h.dev.script_write(vec![FakeWriteStep::BlockForever]);
+    let sent = h.data_sender().send(DataEvent::ConsoleInputBytes {
+        client_id: "c1".into(),
+        client_lifetime: 1,
+        input_epoch: h.fence.with(|f| f.input_epoch),
+        bytes: b"a".to_vec(),
+    });
+    assert!(sent.is_ok());
+    h.dev.wait_blocked();
+    h.attach_pty_console("c8");
+    h.settle("c8 接手");
+    typist.key(&h, b"b");
+    h.request(SessionRequest::ConsoleDetach { client_id: "c8".into() });
+    h.settle("c8 離開");
+    scan(&h);
+    typist.key(&h, b"c");
+    let human = h.get_state()["interactive_session_id"].as_str().expect("補授的 human lease").to_string();
+    close_lease(&h, human);
+    h.dev.release_block();
+    h.settle("卡住的寫入已送出");
+    assert_eq!(txs(&h, from).concat(), "abc");
+    let from = tx_count(&h);
+    typist.key(&h, b"ls\r");
+    h.advance(secs(1));
+    assert_eq!(txs(&h, from), ["ls\n"], "行編輯器沒有殘留");
+}
+
 /// 沒有接手就按 Enter：照舊由行編輯器整行送出（對照列）。
 #[test]
 fn i492_line_mode_is_unchanged() {
@@ -248,7 +282,7 @@ fn i492_half_typed_password_stays_masked() {
 #[test]
 fn i492_takeover_during_ready_confirmation_keeps_order() {
     let profile = SHELL_PROFILE.replace("    timeout_s: 2.0\n", "    boot_done_regex: 'Please press Enter to activate this console'\n    timeout_s: 2.0\n");
-    for before_takeover in [false, true] {
+    for (before_takeover, leaves) in [(false, false), (true, false), (false, true)] {
         let h = rig_with(Com0com, &profile);
         let _first = Typist::attach(&h, "c1", Com0com);
         let second = Typist::attach(&h, "c2", Com0com);
@@ -269,10 +303,15 @@ fn i492_takeover_during_ready_confirmation_keeps_order() {
         second.key(&h, b"yz\r");
         let typed = |h: &ActorRig| txs(h, from).into_iter().filter(|tx| tx != "\n" && !tx.contains("__READY__")).collect::<String>();
         assert_eq!(typed(&h), "", "確認途中不送出");
+        if leaves {
+            let gone = h.data_sender().send(DataEvent::ConsoleDisconnected { client_id: "c2".into(), client_lifetime: 1 });
+            assert!(gone.is_ok());
+            h.settle("c2 打完整行後離線");
+        }
         h.inject_rx(b"\r\n");
         h.inject_rx(PROMPT);
         h.wait_for("確認已結束", |h| h.fence.with(|f| f.login_probe_guard.is_none()));
         h.settle("暫存的字已處理");
-        assert_eq!(typed(&h), if before_takeover { "rm xyz\r" } else { "rm yz\r" }, "接手前在確認途中先打 x＝{before_takeover}");
+        assert_eq!(typed(&h), if before_takeover { "rm xyz\r" } else { "rm yz\r" }, "接手前在確認途中先打 x＝{before_takeover}，打完離線＝{leaves}");
     }
 }

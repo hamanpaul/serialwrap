@@ -1355,7 +1355,9 @@ impl SessionCore {
                         continue;
                     }
                     if kind == BacklogKind::RawInput && self.lost_raw_input(&item.tag) {
-                        self.defer_raw_input(item.tag, &item.payload, fx);
+                        let (mut tag, mut payload) = (item.tag, item.payload);
+                        self.prepend_line_leftover(&tag.client_id.clone(), &mut payload, &mut tag.secret_tx);
+                        self.defer_raw_input(tag, &payload, fx);
                         continue;
                     }
                     self.route_console_input(
@@ -1560,7 +1562,7 @@ impl SessionCore {
         client_id: &str,
         lifetime: u64,
         input_epoch: u64,
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
         now: Mono,
     ) -> Vec<Effect> {
         let mut fx = Vec::new();
@@ -1598,7 +1600,7 @@ impl SessionCore {
                 .unwrap_or_default()
                 .secret_len,
         );
-        let secret_tx = Some(secret_tx);
+        let mut secret_tx = Some(secret_tx);
         if self.deps.fence.with(|f| {
             f.login_probe_guard
                 .is_some_and(|(epoch, _)| f.active_epoch == Some(epoch))
@@ -1606,6 +1608,10 @@ impl SessionCore {
             let current_epoch = self.generations.input_epoch;
             if self.human.ownership.peek_route(client_id) != InputRoute::Line {
                 self.human.probe_raw_clients.insert(client_id.to_string());
+                // 更早的暫存輸入會先送出：半行留給它，於 `route_login_probe_deferred` 接上。
+                if self.human.deferred_len_for(client_id) == 0 {
+                    self.prepend_line_leftover(client_id, &mut bytes, &mut secret_tx);
+                }
             }
             let outcome = self
                 .human
@@ -1677,11 +1683,14 @@ impl SessionCore {
             }
             self.route_probe_orphans(std::mem::take(&mut orphans), epoch, &mut fx);
             let ClassifiedReplay {
-                replay, secret_tx, ..
+                mut replay, mut secret_tx, ..
             } = item;
             let route = self.human.ownership.route_input(&replay.client_id, now);
             // issue 485：暫存期間可直接輸入、途中失去輸入權者也直接送出，不改走行編輯器。
             let lost_raw = route == InputRoute::Line && typed_raw.contains(&replay.client_id);
+            if lost_raw || matches!(route, InputRoute::Raw { .. }) {
+                self.prepend_line_leftover(&replay.client_id, &mut replay.bytes, &mut secret_tx);
+            }
             match route {
                 _ if lost_raw || matches!(route, InputRoute::Raw { .. }) => {
                     if self.human.replay_hold.as_ref().is_some_and(|hold| hold.revoked) {
@@ -1740,18 +1749,39 @@ impl SessionCore {
         }
     }
 
+    /// issue 492（BC-61）：`client_id` 的字要走直接輸入時，把行編輯器裡還沒按 Enter 的半行接在前面，板子收到使用者打的
+    /// 整行。只在使用者繼續打字時才送，所以不會插進別的命令。須依輸入順序在每段離開排隊時呼叫。
+    fn prepend_line_leftover(&mut self, client_id: &str, bytes: &mut Vec<u8>, secret_tx: &mut Option<SecretTx>) {
+        let Some(console) = self.human.consoles.get_mut(client_id) else {
+            return;
+        };
+        let mut line = console.line.take_unfinished();
+        if line.is_empty() {
+            return;
+        }
+        line.append(bytes);
+        *bytes = line;
+        if let Some(secret_tx) = secret_tx.as_mut() {
+            classify_raw_secret_range(bytes, secret_tx);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn route_console_input(
         &mut self,
         client_id: &str,
         lifetime: u64,
         input_epoch: u64,
-        secret_tx: Option<SecretTx>,
-        bytes: Vec<u8>,
+        mut secret_tx: Option<SecretTx>,
+        mut bytes: Vec<u8>,
         now: Mono,
         fx: &mut Vec<Effect>,
     ) {
-        match self.human.ownership.route_input(client_id, now) {
+        let route = self.human.ownership.route_input(client_id, now);
+        if matches!(route, InputRoute::Raw { .. } | InputRoute::Defer) {
+            self.prepend_line_leftover(client_id, &mut bytes, &mut secret_tx);
+        }
+        match route {
             InputRoute::DropFlash => self.warn_drop(client_id, "flash", input_epoch, bytes.len(), fx),
             InputRoute::Raw { .. } => {
                 if self.human.deferred_len_for(client_id) > 0 {
