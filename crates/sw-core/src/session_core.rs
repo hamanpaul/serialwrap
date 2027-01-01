@@ -10605,11 +10605,14 @@ impl SessionCore {
                 // agent 的 lease 已由 `interactive_command_lease` 開好（issue 419）；可信 human 照舊在此換開。
                 let lease_id = match opened_lease.take() {
                     Some(id) => id,
-                    None => self.open_lease(&command.req.source, timeout, false, now),
+                    None => {
+                        let id = self.open_lease(&command.req.source, timeout, false, now);
+                        if let Some(lease) = self.lease.as_mut() {
+                            lease.for_running_program = true;
+                        }
+                        id
+                    }
                 };
-                if let Some(lease) = self.lease.as_mut() {
-                    lease.for_running_program = true;
-                }
                 effects.push(Effect::Notify(ManagerNote::InteractiveOpened {
                     sid: self.sid.clone(),
                     interactive_id: lease_id.clone(),

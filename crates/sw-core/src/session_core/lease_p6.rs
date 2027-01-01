@@ -1164,16 +1164,16 @@ impl SessionCore {
             return Err(pydict! { "ok" => false, "error_code" => "SESSION_INTERACTIVE_BUSY" });
         }
         self.refresh_lease_p6(now);
+        // Python `owner=source`：console 為 `human:<client_id>`；可信 RPC 為保存的正規化 source（bare human → `human:cli`）。
+        let source = match (&self.fg_origin, &self.fg_source) {
+            (Some(SubmitOrigin::HumanConsole { client_id }), _) => format!("human:{client_id}"),
+            (_, Some(source)) if self.fg_trusted_human => source.clone(),
+            _ => "human:".to_string(),
+        };
         if self.lease.is_none() {
-            // Python `owner=source`：console 為 `human:<client_id>`；可信 RPC 為保存的正規化 source（bare human → `human:cli`）。
-            let source = match (&self.fg_origin, &self.fg_source) {
-                (Some(SubmitOrigin::HumanConsole { client_id }), _) => format!("human:{client_id}"),
-                (_, Some(source)) if self.fg_trusted_human => source.clone(),
-                _ => "human:".to_string(),
-            };
             self.open_lease(&source, timeout_s, false, now);
         }
-        if let Some(lease) = self.lease.as_mut() {
+        if let Some(lease) = self.lease.as_mut().filter(|lease| lease.owner == source) {
             lease.for_running_program = true;
         }
         Ok(self.lease.as_ref().map(|l| l.interactive_id.clone()).unwrap_or_default())

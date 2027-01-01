@@ -1253,15 +1253,155 @@ fn i499_running_program_gets_the_keys_at_once() {
     }
 }
 
-/// agent 自己排隊的命令不影響 agent lease 取得輸入權。
+/// 只有主控台打的整行算數：RPC 命令把來源寫成這個 console，不會讓它等。
 #[test]
-fn i499_agent_lease_does_not_wait_for_its_own_commands() {
+fn i499_commands_claiming_the_console_do_not_hold_it_back() {
     let mut h = core();
-    let mut interactive = agent_submit("top");
-    interactive.mode = "interactive".into();
-    let (_, fx) = h.rpc_full(SessionRequest::Submit(interactive));
-    let op = op_of(&fx).expect("互動命令起跑");
-    h.rpc(SessionRequest::Submit(agent_submit("date"))).unwrap();
+    let (_, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 1")));
+    let op = op_of(&fx).expect("第一筆起跑");
+    let mut claimed = agent_submit("date");
+    claimed.source = "human:c1".into();
+    h.rpc(SessionRequest::Submit(claimed)).unwrap();
+    stream(&mut h, "c1");
+    op_of(&finish(&mut h, op)).expect("第二筆起跑");
+    assert_eq!(owner(&h).as_deref(), Some("human:c1"));
+}
+
+/// 命令執行中、agent lease 期間、確認探測途中的定期掃描，都不提早放行還在等的 console。
+#[test]
+fn i499_scan_does_not_open_the_gate_early() {
+    for kind in [ConsoleTransportKind::Pty, ConsoleTransportKind::Com0com] {
+        let mut h = core();
+        let op = lines_behind_two_commands(&mut h, kind, b"date\r");
+        let quiet = |h: &mut CoreHarness, what: &str| {
+            let fx = h.scan(None);
+            assert_eq!(human_txs(&fx), [], "{kind:?} {what}");
+            assert_ne!(owner(h).as_deref(), Some("human:c1"), "{kind:?} {what}");
+        };
+        quiet(&mut h, "agent 第一筆執行中");
+        assert!(h.fence.with(|f| f.human_admission_blocked), "{kind:?}");
+        h.input("c1", b"x");
+        let op = op_of(&finish(&mut h, op)).expect("第二筆起跑");
+        quiet(&mut h, "agent 第二筆執行中");
+        assert!(h.fence.with(|f| f.human_admission_blocked), "{kind:?}");
+        let op = op_of(&finish(&mut h, op)).expect("date 起跑");
+        quiet(&mut h, "自己的整行執行中");
+        assert!(h.fence.with(|f| f.human_admission_blocked), "{kind:?}");
+        finish(&mut h, op);
+        assert_eq!(owner(&h).as_deref(), Some("human:c1"), "{kind:?}");
+    }
+    // agent 的互動命令排在整行前面：整行照既有規則被拒，lease 關閉後由掃描給回輸入權。
+    let mut h = core();
+    let (_, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 1")));
+    let op = op_of(&fx).expect("第一筆起跑");
+    let mut top = agent_submit("top");
+    top.mode = "interactive".into();
+    h.rpc(SessionRequest::Submit(top)).unwrap();
+    stream(&mut h, "c1");
+    h.input("c1", b"date\r");
+    let op = op_of(&finish(&mut h, op)).expect("top 起跑");
     sent(&mut h, op);
     assert_eq!(owner(&h).as_deref(), Some("agent"));
+    assert_eq!(human_txs(&h.scan(None)), []);
+    assert_eq!(owner(&h).as_deref(), Some("agent"), "agent lease 期間不變");
+    let lease = h.core.active_lease().expect("agent lease").interactive_id.clone();
+    h.rpc(SessionRequest::InteractiveClose { interactive_id: lease }).unwrap();
+    h.scan(None);
+    assert_eq!(owner(&h).as_deref(), Some("human:c1"));
+}
+
+/// 排隊的整行在沒有命令執行時離開佇列（離線者的回放送出期間被取消）：之後沒有命令會再結束，由定期掃描補授。
+#[test]
+fn i499_scan_grants_when_no_command_will_finish() {
+    let mut h = core();
+    stream(&mut h, "c0");
+    let (_, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 1")));
+    let op = op_of(&fx).expect("第一筆起跑");
+    h.input("c0", b"ls\r");
+    h.disconnect("c0");
+    stream(&mut h, "c1");
+    h.input("c1", b"date\r");
+    let fx = finish(&mut h, op);
+    assert_eq!((human_txs(&fx).len(), op_of(&fx)), (1, None), "前提：離線者的回放在途，整行還在排隊");
+    let record = h.reg.records_for_test().into_iter().find(|r| r.get("source").and_then(PyValue::as_str) == Some("human:c1")).expect("date 的紀錄");
+    let cmd_id = record.get("cmd_id").and_then(PyValue::as_str).unwrap().to_string();
+    h.reg.cancel(&cmd_id, "t");
+    h.rpc(SessionRequest::CancelQueued { cmd_id }).unwrap();
+    assert_eq!(write_all(&mut h), "ls\r");
+    assert_eq!(owner(&h), None, "前提：沒有命令會再結束");
+    h.scan(None);
+    assert_eq!(owner(&h).as_deref(), Some("human:c1"));
+}
+
+/// 命令執行中又接上 console 時，不搶在等候者前面成為 resume 後的主人。
+#[test]
+fn i499_console_joining_while_suspended_does_not_take_the_turn() {
+    let mut h = core();
+    let op = lines_behind_two_commands(&mut h, ConsoleTransportKind::Com0com, b"date\r");
+    let (adm, _) = h.fg_begin(true);
+    stream(&mut h, "c2");
+    h.fg_finish(adm);
+    let op = op_of(&finish(&mut h, op)).expect("第二筆起跑");
+    let op = op_of(&finish(&mut h, op)).expect("date 起跑");
+    finish(&mut h, op);
+    assert_eq!(owner(&h).as_deref(), Some("human:c1"));
+}
+
+/// issue 499 的原始步驟：整行是 `reboot`。後打的 `ec` 不先送；板子重開後照既有規則作廢並留下一筆紀錄。
+#[test]
+fn i499_text_typed_after_a_queued_reboot_is_dropped_with_a_record() {
+    for kind in [ConsoleTransportKind::Pty, ConsoleTransportKind::Com0com] {
+        let mut h = core();
+        let mut op = lines_behind_two_commands(&mut h, kind, b"reboot\r");
+        for running in ["第一筆", "第二筆", "reboot"] {
+            h.input("c1", if running == "第二筆" { b"ec" } else { b"" });
+            let fx = finish(&mut h, op);
+            assert_eq!(human_txs(&fx), [], "{kind:?} {running}");
+            if running != "reboot" {
+                op = op_of(&fx).expect("下一筆起跑");
+            }
+        }
+        assert_eq!(started_lines(&h), ["reboot"], "{kind:?}");
+        h.input("c1", b"x");
+        assert_eq!(write_all(&mut h), "x", "{kind:?}");
+        assert_eq!(core_rejected(&h), [("stale_epoch".to_string(), 2)], "{kind:?}");
+    }
+}
+
+/// 行模式的 console 有整行在排隊、輸入權剛好空著（離線者的回放在途）：定期掃描等那一行跑完才把輸入權給它。
+#[test]
+fn i499_self_heal_waits_for_queued_lines() {
+    let mut h = core();
+    stream(&mut h, "c0");
+    stream(&mut h, "c1");
+    let (_, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 1")));
+    let op = op_of(&fx).expect("第一筆起跑");
+    h.input("c0", b"ls\r");
+    h.input("c1", b"date\r");
+    h.disconnect("c0");
+    assert_eq!(human_txs(&finish(&mut h, op)).len(), 1, "前提：離線者的回放在途");
+    h.scan(None);
+    assert_eq!(owner(&h), None, "date 還在排隊");
+    let (_, _, payload) = h.human_tx().last().cloned().unwrap();
+    let date = op_of(&h.complete_human_tx(TxOutcome::Completed(payload.len()), None)).expect("date 起跑");
+    finish(&mut h, date);
+    h.scan(None);
+    assert_eq!(owner(&h).as_deref(), Some("human:c1"));
+}
+
+/// 整行還在排隊時做一次 self-test（暫停又恢復主控台）：恢復時不提早給輸入權。
+#[test]
+fn i499_resuming_after_a_self_test_keeps_waiting() {
+    let mut h = core();
+    stream(&mut h, "c0");
+    let (_, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 1")));
+    let op = op_of(&fx).expect("第一筆起跑");
+    h.input("c0", b"ls\r");
+    h.disconnect("c0");
+    h.attach_pty_console("c1", true);
+    h.input("c1", b"date\r");
+    assert_eq!(human_txs(&finish(&mut h, op)).len(), 1, "前提：離線者的回放在途");
+    assert!(h.human_suspend_begin().0, "前提：暫停了 c1 的 lease");
+    h.human_suspend_end(true);
+    assert_eq!(owner(&h), None, "date 還在排隊");
 }

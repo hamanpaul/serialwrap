@@ -367,6 +367,9 @@ impl SessionCore {
         } = &mut self.human;
         let replay = ownership.set_admission(allowed, &|c| consoles.contains_key(c));
         ownership.pending_owner = waiting.or(ownership.pending_owner.take());
+        if let Some(lease) = self.lease.as_mut().filter(|lease| ownership.interactive_owner.as_ref() == Some(&lease.owner)) {
+            lease.for_running_program = false;
+        }
         self.deps
             .fence
             .with(|f| f.human_admission_blocked = !allowed);
@@ -405,7 +408,8 @@ impl SessionCore {
 
     /// 排隊的整行被取消或清掉、沒有命令會再結束時，在定期掃描補授。
     pub(super) fn grant_waiting_owner(&mut self) {
-        if self.human.ownership.pending_owner.is_some() && self.deferred_replay_context_open() && self.set_human_admission(true) {
+        let o = &self.human.ownership;
+        if o.pending_owner.is_some() && !o.flash_mode && self.deferred_replay_context_open() && self.set_human_admission(true) {
             let mut fx = Vec::new();
             self.replay_point(&mut fx);
             self.fx_buf.extend(fx);
