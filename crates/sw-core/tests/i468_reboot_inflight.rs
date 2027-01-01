@@ -7,13 +7,12 @@
 //!   呼叫端決定何時算完成，不適用。
 //! - R2 已證實重開：banner 在這筆命令送出之後才收到，而且目前的 RX 視窗顯示板子開完機——停在還沒換行的登入提示，或
 //!   由後往前先遇到 `boot_done` 那一行，而不是提示符或另一個 banner。要中止的當下才判，逐行判斷，不看 RX 怎麼切塊。
-//! - R3 時機：READY 再確認原本就要送出探測（quiet 已結束、RX 靜默滿 3 s……），只被這筆命令擋住。console 有沒有人在用
-//!   不影響中止（中止只是把 console 還給人），只影響之後的探測。
+//! - R3 時機：READY 再確認原本就要送出探測（quiet 已結束、RX 靜默滿 3 s……），只被這筆命令擋住。
 //! - R4 先後：中止與逾時救援都由 session actor 決定，先到先贏。已中止就不發救援鍵；救援已開始就不再中止。
 //! - R5 結果：一般命令為 `COMMAND_ABORTED_IN_FLIGHT`，WAL META 帶 `reason: reboot`，capture 立即結束；reboot 命令為原本
 //!   「沒等到 prompt」的結果（`EXPECT_REBOOT`）。已取消的命令維持 `canceled`，不寫 META。
-//! - R6 之後：立刻照原本的條件送探測。命令執行期間人打的字在命令結束時才送出，此後 60 s 內不送探測：字已經在 shell 裡，
-//!   不管是哪個 console 打的、那個 console 還在不在。命令在途時本來就不送探測，所以這 60 s 不會延後中止。
+//! - R6 之後：立刻送探測。命令執行期間人打的字原本就暫存著，等探測結束才送出；先送字的話，探測的 Enter 會執行打到一半的
+//!   一行。命令回報結束前剛好又收到 RX 時，探測不會立刻送；暫存的字照常送出，並算作剛打過字，沿用既有的 60 s 規則。
 //!
 //! 情況表：
 //!
@@ -43,10 +42,10 @@
 //! | O3 先 cancel，之後板子重開 | 維持 `canceled`，不寫 META，照常確認 READY |
 //! | O4 已中止但命令端遲遲沒有回報 | 回報之前不送探測（J25 保底見 `deadlines/core.rs`） |
 //! | H1 重開前打的字 | 丟棄；同 A1 |
-//! | H2 boot_done 之後打了半行（命令被中止，或 prompt 自己回來；期間有沒有別的 console 連上或離開） | 按鍵送出；60 s 內不送探測（否則會執行那半行） |
-//! | H3 命令送出前 1 s 才打過字 | 命令照常中止；滿 60 s 才送探測 |
-//! | H4 前一筆命令期間打的字剛送出，下一筆命令就碰上重開 | 同 H3 |
-//! | H5 H2 送出的是完整一行，40 s 後又直接打了半行 | 從最後一次打字起算 60 s 內不送探測 |
+//! | H2 boot_done 之後打了半行；期間有沒有別的 console 連上或離開；打字的 console 有沒有 human lease | 命令照常中止；先探測，確認 READY 之後才送出那半行，此後不再送 Enter |
+//! | H3 命令送出前 1 s 才打過字；那個 console 有沒有 human lease | 同 A1：那是重開前的 shell |
+//! | H4 停在登入提示時打了帳號 | 命令照常中止，探測結束後送出一次 |
+//! | H5 同 H2，但中止之後、命令回報結束之前又收到 RX | 半行先送出，60 s 內不送 Enter |
 //!
 //! 一律使用 FakeClock，只由測試推進；只等明確事件，實時上限只當安全網。
 
@@ -59,6 +58,8 @@ use std::time::Duration;
 
 use crossbeam_channel::bounded;
 use support::*;
+use sw_core::human_console::ConsoleTransportKind;
+use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_core::quiet_gate::boot_finished;
 use sw_core::session_core::SessionRequest;
 use sw_core::template_patterns::TemplatePatterns;
@@ -101,6 +102,11 @@ fn start(h: &ActorRig, command: &str, f: impl FnOnce(&mut sw_core::arbiter::Subm
     let _ = h.dev.take_tx();
     h.dev.on_tx_reply(b"\n", PROMPT);
     id
+}
+
+fn detach(h: &ActorRig, client_id: &str) {
+    let _ = h.request(SessionRequest::ConsoleDetach { client_id: client_id.into() });
+    h.settle("console 已離開");
 }
 
 fn tx_count(h: &ActorRig) -> usize {
@@ -652,141 +658,154 @@ fn h1_keys_typed_before_the_reboot_are_dropped() {
     );
 }
 
-#[test]
-fn h2_probe_does_not_execute_a_half_typed_line() {
-    for other_console in ["沒有", "在途連上", "在途離開"] {
-        for prompt_returns in [false, true] {
-            let case = format!("別的 console：{other_console}，prompt 自己回來：{prompt_returns}");
-            let h = rig();
-            let console = h.attach_pty_console("i468");
-            if other_console == "在途離開" {
-                let _ = h.attach_pty_console("other");
-            }
-            let id = start(&h, "tail -f /tmp/x", |_| {});
-            let tx_before = tx_count(&h);
-            h.inject_rx(BANNER);
-            match other_console {
-                "在途連上" => drop(h.attach_pty_console("other")),
-                "在途離開" => {
-                    let _ = h.request(SessionRequest::ConsoleDetach { client_id: "other".into() });
-                }
-                _ => {}
-            }
-            h.inject_rx(BOOT_DONE);
-            h.advance(Duration::from_secs(1));
-            console.push_input(b"rm x");
-            h.settle("半行已進暫存");
-            if prompt_returns {
-                h.inject_rx(PROMPT);
-            }
-            h.advance(Duration::from_secs(3));
-            let record = h.wait_done(&id);
-            let expected = if prompt_returns { "done" } else { "error" };
-            assert_eq!(record["status"].as_str(), Some(expected), "{case}：{record:?}");
-            h.wait_for("半行已送出", |h| tx_since(h, tx_before).contains(&b"rm x".to_vec()));
-            h.advance(Duration::from_secs(55));
-            assert_eq!(tx_since(&h, tx_before), [b"rm x".to_vec()], "{case}：60 s 內不得送 Enter");
-            // 打字的 console 也離開了：那半行還在 shell 裡；滿 60 s 由 actor 自己的期限喚醒。
-            let _ = h.request(SessionRequest::ConsoleDetach { client_id: "i468".into() });
-            h.settle("console 已離開");
-            assert_eq!(tx_since(&h, tx_before), [b"rm x".to_vec()], "{case}：console 離開後也不得提早送");
-            h.clock.advance(Duration::from_secs(10));
-            h.settle("60 s 期限");
-            // 先看 TX：查詢狀態本身也會喚醒 actor。
-            assert!(tx_since(&h, tx_before).len() > 1, "{case}：滿 60 s 要自己醒來送探測");
-            assert_ready_confirmed(&h);
-        }
+/// com0com console：不會取得 human lease。
+struct Com0com;
+
+impl Com0com {
+    fn connect(h: &ActorRig) -> Self {
+        h.send_control(ControlEvent::ConsoleConnected {
+            client_id: "com0com".into(),
+            client_lifetime: 1,
+            label: "com0com".into(),
+            vtty: "com0com".into(),
+            kind: ConsoleTransportKind::Com0com,
+            close_gen: 0,
+        });
+        h.settle("com0com 已連入");
+        Com0com
+    }
+
+    fn push_input(&self, h: &ActorRig, bytes: &[u8]) {
+        let input = DataEvent::ConsoleInputBytes {
+            client_id: "com0com".into(),
+            client_lifetime: 1,
+            input_epoch: h.fence.with(|f| f.input_epoch),
+            bytes: bytes.to_vec(),
+        };
+        assert!(h.data_sender().send(input).is_ok());
+        h.settle("com0com 的按鍵已處理");
     }
 }
 
 #[test]
-fn h3_typing_just_before_the_command_delays_only_the_probe() {
-    let h = rig();
-    let console = h.attach_pty_console("i468");
-    console.push_input(b"\r");
-    h.settle("按鍵已送出");
-    h.inject_rx(b"\r\n");
-    h.inject_rx(PROMPT);
-    h.advance(Duration::from_secs(1));
-    let id = start(&h, "tail -f /tmp/x", |_| {});
-    let tx_before = tx_count(&h);
-    h.inject_rx(BANNER);
-    h.inject_rx(BOOT_DONE);
-    h.advance(Duration::from_secs(4));
-    assert_aborted(&h, &id);
-    h.advance(Duration::from_secs(50));
-    let sent = tx_since(&h, tx_before);
-    assert!(sent.is_empty(), "60 s 內不得送 Enter：{sent:?}");
-    h.advance(Duration::from_secs(10));
-    assert_ready_confirmed(&h);
-}
-
-#[test]
-fn h4_typing_sent_after_the_previous_command_does_not_delay_the_abort() {
-    let h = rig();
-    let console = h.attach_pty_console("i468");
-    let first = h.submit_with("true", |_| {});
-    h.wait_for("命令已寫出", |h| h.wal_tx_payloads().contains(&b"true\n".to_vec()));
-    console.push_input(b"\r");
-    h.settle("按鍵已進暫存");
-    h.inject_rx(b"true\r\n");
-    h.inject_rx(PROMPT);
-    h.wait_done(&first);
-    h.wait_for("按鍵已送出", |h| h.wal_tx_payloads().contains(&b"\r".to_vec()));
-    h.inject_rx(b"\r\n");
-    h.inject_rx(PROMPT);
-    h.advance(Duration::from_secs(1));
-    let id = start(&h, "tail -f /tmp/x", |_| {});
-    let tx_before = tx_count(&h);
-    h.inject_rx(BANNER);
-    h.inject_rx(BOOT_DONE);
-    h.advance(Duration::from_secs(4));
-    assert_aborted(&h, &id);
-    h.advance(Duration::from_secs(50));
-    let sent = tx_since(&h, tx_before);
-    assert!(sent.is_empty(), "60 s 內不得送 Enter：{sent:?}");
-    h.advance(Duration::from_secs(10));
-    assert_ready_confirmed(&h);
-}
-
-/// 命令在途時別的 console 離開，會連帶關掉打字者的 lease；保護看的是打字者還在不在，不是 lease。
-#[test]
-fn h5_typing_directly_restarts_the_protection() {
-    for other_console in ["沒有", "在途連上", "在途離開"] {
+fn h2_a_half_typed_line_is_sent_after_the_probe() {
+    for case in ["一個 console", "別的 console 連上", "別的 console 離開", "沒有 lease"] {
         let h = rig();
-        let console = h.attach_pty_console("i468");
-        if other_console == "在途離開" {
+        let com0com = (case == "沒有 lease").then(|| Com0com::connect(&h));
+        let console = com0com.is_none().then(|| h.attach_pty_console("i468"));
+        if case == "別的 console 離開" {
             let _ = h.attach_pty_console("other");
         }
         let id = start(&h, "tail -f /tmp/x", |_| {});
         let tx_before = tx_count(&h);
         h.inject_rx(BANNER);
-        match other_console {
-            "在途連上" => drop(h.attach_pty_console("other")),
-            "在途離開" => {
-                let _ = h.request(SessionRequest::ConsoleDetach { client_id: "other".into() });
-            }
+        match case {
+            "別的 console 連上" => drop(h.attach_pty_console("other")),
+            "別的 console 離開" => detach(&h, "other"),
             _ => {}
         }
         h.inject_rx(BOOT_DONE);
-        console.push_input(b"ls\r");
-        h.settle("整行已進暫存");
-        h.advance(Duration::from_secs(4));
+        h.advance(Duration::from_secs(1));
+        match (&com0com, &console) {
+            (Some(com0com), _) => com0com.push_input(&h, b"rm x"),
+            (_, Some(console)) => console.push_input(b"rm x"),
+            _ => unreachable!(),
+        }
+        h.settle("半行已進暫存");
+        h.advance(Duration::from_secs(3));
         assert_aborted(&h, &id);
-        h.wait_for("整行已送出", |h| tx_since(h, tx_before) == [b"ls\r".to_vec()]);
-        h.inject_rx(b"ls\r\n");
-        h.inject_rx(PROMPT);
-        h.advance(Duration::from_secs(40));
-        console.push_input(b"rm x");
-        h.wait_for("半行已送出", |h| tx_since(h, tx_before).concat() == b"ls\rrm x");
-        h.advance(Duration::from_secs(55));
-        let sent = tx_since(&h, tx_before).concat();
-        assert_eq!(sent, b"ls\rrm x", "別的 console：{other_console}：打字後 60 s 內不得送 Enter");
-        h.advance(Duration::from_secs(10));
         assert_ready_confirmed(&h);
+        h.advance(Duration::from_secs(300));
+        let sent = tx_since(&h, tx_before);
+        assert_eq!(sent[0], b"\n", "{case}：先送探測：{sent:?}");
+        assert_eq!(sent.last().unwrap(), b"rm x", "{case}：半行之後不得再送任何東西：{sent:?}");
     }
 }
 
+#[test]
+fn h3_typing_just_before_the_command_changes_nothing() {
+    for case in ["有 lease", "lease 因別的 console 離開而關閉", "com0com"] {
+        let h = rig();
+        if case == "com0com" {
+            Com0com::connect(&h).push_input(&h, b"\r");
+        } else {
+            let console = h.attach_pty_console("i468");
+            if case != "有 lease" {
+                let _ = h.attach_pty_console("other");
+                let first = h.submit_with("true", |_| {});
+                h.wait_for("命令已寫出", |h| h.wal_tx_payloads().contains(&b"true\n".to_vec()));
+                detach(&h, "other");
+                h.inject_rx(b"true\r\n");
+                h.inject_rx(PROMPT);
+                h.wait_done(&first);
+                h.advance(Duration::from_secs(1));
+            }
+            console.push_input(b"\r");
+        }
+        h.settle("按鍵已送出");
+        assert_eq!(h.wal_tx_payloads().last().unwrap(), b"\r", "{case}");
+        h.inject_rx(b"\r\n");
+        h.inject_rx(PROMPT);
+        h.advance(Duration::from_secs(1));
+        let id = start(&h, "tail -f /tmp/x", |_| {});
+        let tx_before = tx_count(&h);
+        h.inject_rx(BANNER);
+        h.inject_rx(BOOT_DONE);
+        h.advance(Duration::from_secs(4));
+        assert_aborted(&h, &id);
+        assert_probed_without_rescue(&h, tx_before);
+    }
+}
+
+#[test]
+fn h4_an_account_typed_at_the_login_prompt_is_not_lost() {
+    let h = rig();
+    let console = h.attach_pty_console("i468");
+    let id = start(&h, "tail -f /tmp/x", |_| {});
+    let _ = h.dev.take_tx();
+    let tx_before = tx_count(&h);
+    h.inject_rx(BANNER);
+    h.inject_rx(b"\r\nprplOS login: ");
+    h.advance(Duration::from_secs(1));
+    console.push_input(b"admin\r");
+    h.settle("帳號已進暫存");
+    h.advance(Duration::from_secs(3));
+    assert_aborted(&h, &id);
+    h.advance(Duration::from_secs(30));
+    let sent = tx_since(&h, tx_before);
+    let typed = sent.iter().filter(|tx| tx.as_slice() == b"admin\r").count();
+    assert_eq!(typed, 1, "恰好送出一次：{sent:?}");
+    assert_ne!(sent[0], b"admin\r", "探測先送：{sent:?}");
+}
+
+#[test]
+fn h5_late_output_does_not_let_the_probe_execute_a_half_typed_line() {
+    let h = rig();
+    let console = h.attach_pty_console("i468");
+    let id = start(&h, "tail -f /tmp/x", |_| {});
+    let tx_before = tx_count(&h);
+    let (entered_tx, entered) = bounded(1);
+    let (resume, resume_rx) = bounded::<()>(1);
+    h.rx.set_before_op_finished_watermark_hook_for_test(Some(Arc::new(move |_| {
+        let _ = entered_tx.send(());
+        let _ = sw_pal::fakes::settle::stall_recv("i468 停住命令回報", &resume_rx);
+    })));
+    h.inject_rx(BANNER);
+    h.inject_rx(BOOT_DONE);
+    h.advance(Duration::from_secs(1));
+    console.push_input(b"rm x");
+    h.settle("半行已進暫存");
+    h.advance(Duration::from_secs(3));
+    entered.recv_timeout(Duration::from_secs(5)).expect("命令已中止，停在回報之前");
+    h.inject_rx(b"[   12.345678] late driver message\r\n");
+    resume.send(()).unwrap();
+    assert_aborted(&h, &id);
+    h.advance(Duration::from_secs(55));
+    let sent = tx_since(&h, tx_before);
+    assert_eq!(sent, [b"rm x".to_vec()], "60 s 內不得送 Enter：{sent:?}");
+    h.advance(Duration::from_secs(10));
+    assert_ready_confirmed(&h);
+}
 /// R2 的判斷本身：逐行、由後往前。
 #[test]
 fn r2_evidence_is_read_line_by_line_from_the_end() {

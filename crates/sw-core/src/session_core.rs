@@ -8713,8 +8713,13 @@ impl SessionCore {
                         .unwrap_or(Mono::MAX)
                 };
                 at = at.max(rx_idle.min(busy));
-                if let Some(until) = self.human_active_until() {
-                    at = at.max(until.saturating_add(1));
+                if let Some(last) = self.human.ownership.last_human_input_at {
+                    if self.generations.conn_epoch.is_some() && self.lease.as_ref().is_some_and(|lease| {
+                        lease.is_human() && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
+                            && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str()))
+                    }) {
+                        at = at.max(last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64).saturating_add(1));
+                    }
                 }
                 deadlines.push(at);
             }
@@ -8772,24 +8777,12 @@ impl SessionCore {
     }
 
     fn reprobe_human_active(&self, now: Mono) -> bool {
-        self.human_active_until().is_some_and(|until| now <= until)
-    }
-
-    /// 因為人剛打過字而不送自動探測的最後時刻。
-    ///
-    /// 人的按鍵有兩條路會在 shell 裡留下半行（issue 468）：
-    /// - 直接輸入：打字的 console 還連著、仍可直接輸入時才算。不看 lease：命令在途時別的 console 離開會連帶關掉它。
-    /// - 命令期間暫存、之後送出：一律算，不論是哪個 console 打的、還在不在。命令在途時本來就不送探測，不必計入，才不會
-    ///   延後 [`Self::abort_rebooted_command`]。
-    fn human_active_until(&self) -> Option<Mono> {
-        self.generations.conn_epoch?;
-        let ownership = &self.human.ownership;
-        let owner_present = ownership.interactive_owner.as_deref()
-            .and_then(|owner| owner.strip_prefix("human:"))
-            .is_some_and(|cid| self.human_peer_present(cid));
-        let last = ownership.last_human_input_at.filter(|_| owner_present)
-            .max(ownership.last_replay_at.filter(|_| self.foreground.is_none()))?;
-        Some(last.saturating_add((HUMAN_ACTIVE_WINDOW_S * 1e9) as u64))
+        self.generations.conn_epoch.is_some()
+            && self.lease.as_ref().is_some_and(|lease| lease.is_human()
+                && lease.human_client_id().is_some_and(|cid| self.human_peer_present(cid)
+                    && self.human.ownership.interactive_owner.as_deref() == Some(lease.owner.as_str())))
+            && self.human.ownership.last_human_input_at.is_some_and(|last|
+                now.saturating_sub(last) <= (HUMAN_ACTIVE_WINDOW_S * 1e9) as u64)
     }
 
     fn tick(&mut self, now: Mono) -> Vec<Effect> {
@@ -8892,7 +8885,7 @@ impl SessionCore {
             return Vec::new();
         }
         if self.foreground_reboot_aborted() || self.abort_rebooted_command(now) {
-            // issue 468（BC-55）：等命令回報結束；OpFinished 的同一個事件會再評估一次，排程沒動過，條件不變就立刻送探測。
+            // issue 468（BC-55）：等命令回報結束；`op_finished` 會再評估一次，排程沒動過，條件不變就立刻送探測。
             return Vec::new();
         }
         let state = self.state.as_str();
@@ -9069,7 +9062,7 @@ impl SessionCore {
     /// issue 468（BC-55）：READY 再確認現在就要送探測，只被一筆前景命令擋住，而板子已證實在它送出之後重開並開完機：
     /// 中止該命令的等待。回 true＝這次剛中止。不送任何位元組，也不動重探排程。
     ///
-    /// 命令在途時 console 已暫停，所以人在用 console 不影響中止；探測要等命令結束、console 還給人之後，照原本的條件判斷。
+    /// 命令執行期間人打的字都暫存著（不論有沒有 human lease），不影響中止：探測先送，暫存的字之後才送（見 `op_finished`）。
     /// 逾時救援已開始的命令照原流程結束。
     fn abort_rebooted_command(&mut self, now: Mono) -> bool {
         let Some(op_id) = self.reboot_abortable else {
@@ -11348,11 +11341,26 @@ impl SessionCore {
                 }
             }
         }
+        // issue 468（BC-55）：因板子重開而中止的命令，探測先起跑，命令期間暫存的按鍵留到探測結束才送出；反過來的話，探測的
+        // Enter 會執行打到一半的一行。reboot 命令已轉 RECOVERING，照原本的恢復流程。
+        let probe_first =
+            self.reboot_aborted == Some(op_id) && self.state == SessionState::Ready;
+        if probe_first {
+            Self::push_settle(&mut effects, epoch, op_id, rescue_op);
+            effects.extend(self.reprobe_tick(now));
+            let typed = self.human.consoles.keys().any(|cid| self.human.deferred_len_for(cid) > 0);
+            if self.login_run.is_none() && typed {
+                // 決定中止之後又收到 RX，探測要再等一次靜默：暫存的按鍵這就送出，算作剛打過字。
+                self.human.ownership.last_human_input_at = Some(now);
+            }
+        }
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
         self.self_test_suspend_end(suspended, &mut effects);
         self.attach_after_op_panic(panicked, epoch, &mut effects, now);
-        Self::push_settle(&mut effects, epoch, op_id, rescue_op);
+        if !probe_first {
+            Self::push_settle(&mut effects, epoch, op_id, rescue_op);
+        }
         effects.extend(self.start_next(now));
         effects
     }

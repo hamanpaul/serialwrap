@@ -13,8 +13,6 @@ pub struct OwnershipState {
     pub suspended_owner: Option<String>,
     pub suspend_depth: u32,
     pub last_human_input_at: Option<Mono>,
-    /// 命令期間暫存的按鍵實際送到 UART 的時刻（issue 468），不分 console；`last_human_input_at` 不含這些按鍵。
-    pub last_replay_at: Option<Mono>,
     pub flash_mode: bool,
 }
 
