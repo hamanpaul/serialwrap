@@ -337,7 +337,7 @@ pub(crate) fn system_profile_migration_argv() -> Result<Vec<String>, SetupError>
     ])
 }
 
-pub(crate) fn relink_skill(
+fn relink_skill(
     ctx: &mut CliCtx<'_>,
     dirs: &UserDirs,
     skill_dir: &Path,
