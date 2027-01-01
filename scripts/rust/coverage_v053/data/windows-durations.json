@@ -205,6 +205,11 @@
       "source": "issue 486 新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
+    "sw-cli::test::i500_early_failure_restart": {
+      "seconds": 2.0,
+      "source": "Linux 實測估計（issue 500 新增，尚未在 Windows 插樁量測）",
+      "status": "estimate"
+    },
     "sw-cli::test::mgmt_com0com": {
       "seconds": 1.3,
       "source": "w4/run.tsv",
@@ -758,6 +763,11 @@
     "sw-core::test::i492_line_leftover": {
       "seconds": 10.0,
       "source": "issue 492 新增，尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
+    "sw-core::test::i498_partial_line": {
+      "seconds": 1.0,
+      "source": "Linux 實測估計（尚未在 Windows 插樁量測）",
       "status": "estimate"
     },
     "sw-core::test::io_worker": {
