@@ -963,7 +963,13 @@ fn i485_invalidation_drops_both_parts_of_a_line() {
             Effect::WalMeta { meta, .. } => Some(meta),
             _ => None,
         });
-        assert_eq!(rejections(metas.collect()), [("boot_banner".to_string(), 9)], "queued={queued}");
+        // issue 484：在線 console 的後半段（`/b`，2 bytes）隨作廢被清掉時由本次失效記一筆，前半段（9 bytes）由
+        // `drop_torn_lines` 記一筆；兩段是不同的字，各記一筆。
+        assert_eq!(
+            rejections(metas.collect()),
+            [("boot_banner".to_string(), 2), ("boot_banner".to_string(), 9)],
+            "queued={queued}"
+        );
         probe(&h, false);
         if queued {
             reject(&mut h, FenceReject::InputStale);

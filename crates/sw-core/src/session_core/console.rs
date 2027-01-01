@@ -883,8 +883,20 @@ impl SessionCore {
         reason: InvalidateReason,
         fx: &mut Vec<Effect>,
     ) {
-        let pending: Vec<(String, u64)> = self.pending_console_removals.keys().cloned().collect();
+        // issue 484（R4(b)）：待移除的 console 與所有在線 console；同一個 (client, lifetime) 只處理一次。
+        let pending: std::collections::BTreeSet<(String, u64)> = self
+            .pending_console_removals
+            .keys()
+            .cloned()
+            .chain(
+                self.human
+                    .consoles
+                    .iter()
+                    .map(|(client_id, console)| (client_id.clone(), console.client_lifetime)),
+            )
+            .collect();
         for (client_id, lifetime) in pending {
+            let removing = self.pending_console_removals.contains_key(&(client_id.clone(), lifetime));
             let in_flight = self
                 .human
                 .lane
@@ -902,6 +914,7 @@ impl SessionCore {
                     input_epoch: job.tag.input_epoch,
                     bytes: job.payload.len(),
                     reason,
+                    warn: removing,
                 });
             if let Some(in_flight) = in_flight {
                 self.pending_console_input_rejections
@@ -925,16 +938,53 @@ impl SessionCore {
             let input_epoch = lane_epoch
                 .or(deferred_epoch)
                 .unwrap_or(self.generations.input_epoch);
+            if removing {
+                self.record_console_input_rejection(
+                    &client_id,
+                    lifetime,
+                    reason,
+                    input_epoch,
+                    bytes,
+                    items,
+                    fx,
+                );
+            } else {
+                // issue 484：在線 console 只補 META（既有的「deferred input 清空」WARNING 不變）。
+                fx.push(Self::console_input_rejected_meta(&client_id, lifetime, reason.as_str(), input_epoch, bytes, items));
+            }
+        }
+    }
+
+    /// 在途輸入結算為「沒有送出」時記錄拒絕。`stale_warn` 為真時，在線 console 沿用原本的 `stale_epoch` WARNING。
+    fn settle_pending_rejection(
+        &mut self,
+        rejection: PendingConsoleInputRejection,
+        stale_warn: bool,
+        fx: &mut Vec<Effect>,
+    ) {
+        if rejection.warn {
             self.record_console_input_rejection(
-                &client_id,
-                lifetime,
-                reason,
-                input_epoch,
-                bytes,
-                items,
+                &rejection.client_id,
+                rejection.client_lifetime,
+                rejection.reason,
+                rejection.input_epoch,
+                rejection.bytes,
+                1,
                 fx,
             );
+            return;
         }
+        if stale_warn {
+            self.warn_drop(&rejection.client_id, "stale_epoch", rejection.input_epoch, rejection.bytes, fx);
+        }
+        fx.push(Self::console_input_rejected_meta(
+            &rejection.client_id,
+            rejection.client_lifetime,
+            rejection.reason.as_str(),
+            rejection.input_epoch,
+            rejection.bytes,
+            1,
+        ));
     }
 
     /// 註記 close/detach；只在該 lifetime 尚有已受理輸入時延後實際移除。
@@ -1099,6 +1149,8 @@ impl SessionCore {
             f.input_epoch = epoch;
             publish.store(epoch, Ordering::Release);
         });
+        // issue 484（R1）：先發布、後喚醒；hub 停在舊快照時，之後打的字才不會被當成舊輸入。
+        fx.push(Effect::WakeConsoleHub);
         // issue 355（O7）：孤兒輸入照該 reason 各記一筆；仍在線 client 的 deferred 處理方式不變。
         let orphans = self.human.deferred_mut().drain_orphans(|_| true);
         for drop in &orphans {
@@ -1486,6 +1538,16 @@ impl SessionCore {
                 released |= self.hold_settled(1);
             } else if tag.input_epoch != self.generations.input_epoch {
                 self.warn_drop(&tag.client_id, "stale_epoch", tag.input_epoch, payload.len(), fx);
+                if live {
+                    fx.push(Self::console_input_rejected_meta(
+                        &tag.client_id,
+                        tag.client_lifetime,
+                        "stale_epoch",
+                        tag.input_epoch,
+                        payload.len(),
+                        1,
+                    ));
+                }
                 continue;
             } else if !live {
                 continue;
@@ -1536,15 +1598,7 @@ impl SessionCore {
                     self.record_orphan_drop(&drop, orphan_reason.unwrap_or("connection_changed"), &mut fx);
                 } else if report_matches && report.result.outcome == TxOutcome::NotSubmitted {
                     if let Some(rejection) = self.pending_console_input_rejections.remove(&tag.seq) {
-                        self.record_console_input_rejection(
-                            &rejection.client_id,
-                            rejection.client_lifetime,
-                            rejection.reason,
-                            rejection.input_epoch,
-                            rejection.bytes,
-                            1,
-                            &mut fx,
-                        );
+                        self.settle_pending_rejection(rejection, false, &mut fx);
                     }
                 } else {
                     self.pending_console_input_rejections.remove(&tag.seq);
@@ -1582,15 +1636,7 @@ impl SessionCore {
                     self.record_orphan_drop(&drop, orphan_reason.unwrap_or("connection_changed"), &mut fx);
                 } else if stale {
                     if let Some(rejection) = pending_rejection {
-                        self.record_console_input_rejection(
-                            &rejection.client_id,
-                            rejection.client_lifetime,
-                            rejection.reason,
-                            rejection.input_epoch,
-                            rejection.bytes,
-                            1,
-                            &mut fx,
-                        );
+                        self.settle_pending_rejection(rejection, true, &mut fx);
                     } else {
                         self.warn_drop(&cid, "stale_epoch", job.tag.input_epoch, len, &mut fx);
                     }
@@ -1679,6 +1725,10 @@ impl SessionCore {
         }
         if input_epoch != self.generations.input_epoch {
             self.warn_drop(client_id, "stale_epoch", input_epoch, bytes.len(), &mut fx);
+            // issue 484（R4(a)）：在線 console 的每一段被丟棄的輸入各記一筆（不含內容）；已離線者另有紀錄。
+            if self.human.is_live(client_id, lifetime) {
+                fx.push(Self::console_input_rejected_meta(client_id, lifetime, "stale_epoch", input_epoch, bytes.len(), 1));
+            }
             return fx;
         }
         if !self.human.is_live(client_id, lifetime) {

@@ -9135,6 +9135,12 @@ impl EffectExecutor for ManagerExec {
                     hub.out(client_id, item);
                 }
             }
+            // issue 484：世代已發布，喚醒 hub 重取快照；沒有 hub 的平台或組態忽略。
+            Effect::WakeConsoleHub => {
+                if let Some(hub) = self.hub.as_ref() {
+                    hub.waker.wake();
+                }
+            }
             Effect::ConsoleClose { client_id } => {
                 if let Some(hub) = self.hub.as_ref() {
                     hub.close(&client_id);

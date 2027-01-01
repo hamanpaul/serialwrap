@@ -1637,6 +1637,12 @@ impl EffectExecutor for RigExec {
                     hub.out(client_id, item);
                 }
             }
+            // issue 484：世代已發布，喚醒 hub 重取快照（未接 hub 時忽略）。
+            Effect::WakeConsoleHub => {
+                if let Some(hub) = self.hub.as_ref() {
+                    hub.waker.wake();
+                }
+            }
             Effect::ConsoleClose { client_id } => {
                 if let Some(hub) = self.hub.as_ref() {
                     hub.close(&client_id);
@@ -4343,6 +4349,7 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::Warn(_) => "Warn",
         Effect::SettleTx { .. } => "SettleTx",
         Effect::ConsoleOut { .. } => "ConsoleOut",
+        Effect::WakeConsoleHub => "WakeConsoleHub",
         Effect::ConsoleClose { .. } => "ConsoleClose",
         Effect::ConsoleCloseAll => "ConsoleCloseAll",
         Effect::ConsoleStopSerial => "ConsoleStopSerial",

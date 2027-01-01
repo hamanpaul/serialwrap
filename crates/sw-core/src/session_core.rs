@@ -495,6 +495,9 @@ pub enum Effect {
         client_id: String,
         item: OutItem,
     },
+    /// issue 484：輸入世代已改變並發布（`input_epoch_pub`）；喚醒 console hub 一次，讓它在下一輪等待之前重新取快照。
+    /// 沒有 hub 的平台或組態忽略。
+    WakeConsoleHub,
     /// P6 增補 #10：關閉單一 console（channel 滿時走 `HubCritical`）。
     ConsoleClose {
         client_id: String,
@@ -698,6 +701,9 @@ pub(super) struct PendingConsoleInputRejection {
     input_epoch: u64,
     bytes: usize,
     reason: InvalidateReason,
+    /// 待移除的 console（true）：結算時照原本寫 WARNING（reason 為失效原因）與 META；
+    /// 在線 console（false，issue 484）：WARNING 維持原本的 `stale_epoch`，另寫 META。
+    warn: bool,
 }
 
 /// sans-IO session 狀態機（05 §1.6 `SessionRuntime` 對應；bridge 物件改為 `conn_epoch`）。
