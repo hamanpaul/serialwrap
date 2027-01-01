@@ -2205,6 +2205,10 @@ pub(crate) fn orphan_autostart_hold_mode(ctx: &CliCtx<'_>) -> Option<Supervision
     if autostart_hold_present(ctx).is_some() {
         return None;
     }
+    // 沒有 systemd 的機器不可能是 systemd 監管模式：先以環境能力過濾，避免多讀一次設定檔。
+    if !ctx.p.env.has_systemd() {
+        return None;
+    }
     let mode = configured_mode_checked(ctx).ok()?;
     if !matches!(mode, SupervisionMode::SystemdUser | SupervisionMode::SystemdSystem) {
         return None;
