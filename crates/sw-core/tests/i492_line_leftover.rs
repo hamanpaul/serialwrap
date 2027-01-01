@@ -319,7 +319,7 @@ fn i492_half_line_is_dropped_after_any_invalidation() {
     }
 }
 
-/// 超過行長上限而被丟棄的行，接手後再回到行模式時不得吃掉下一行。
+/// 超過行長上限而被丟棄的行：接手後打的尾段到 Enter 為止仍屬於那一行（issue 498），之後的行照常送出，再回到行模式時也不吃掉下一行。
 #[test]
 fn i492_overflowed_line_does_not_swallow_the_next_line() {
     let h = rig(Com0com);
@@ -331,8 +331,9 @@ fn i492_overflowed_line_does_not_swallow_the_next_line() {
     h.settle("c1 離線");
     scan(&h);
     let from = tx_count(&h);
+    second.key(&h, b"tail\r");
     second.key(&h, b"ls\r");
-    assert_eq!(txs(&h, from), ["ls\r"], "超長的行已丟棄，不接在前面");
+    assert_eq!(txs(&h, from), ["ls\r"], "超長的行連同尾段丟棄，不接在前面");
     h.inject_rx(PROMPT);
     h.advance(secs(1));
     let human = h.get_state()["interactive_session_id"].as_str().expect("補授的 human lease").to_string();

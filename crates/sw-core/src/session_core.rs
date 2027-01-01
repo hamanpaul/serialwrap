@@ -9833,10 +9833,7 @@ impl SessionCore {
             .registry
             .complete(cmd_id, CmdOutcome::Aborted(class), &self.wall_iso());
         if confirmed_bytes > 0 {
-            let payload_len = record
-                .get("command")
-                .and_then(PyValue::as_str)
-                .map(|command| command.len() + 1);
+            let payload_len = self.deps.registry.command_len(cmd_id).map(|len| len + 1);
             let mut meta = PyDict::new();
             meta.insert("event", PyValue::from("command_aborted_in_flight"));
             meta.insert("confirmed_tx_bytes", py_int(confirmed_bytes as i128));
@@ -11383,6 +11380,10 @@ impl SessionCore {
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
         self.self_test_suspend_end(suspended, &mut effects);
+        // lease 在 interactive-send 送完之前就關閉：關閉時前景還沒空出來，期間暫存的字這時才能補送。
+        if !self.human.deferred_is_empty() && self.deferred_replay_context_open() {
+            self.replay_point(&mut effects);
+        }
         self.attach_after_op_panic(panicked, epoch, &mut effects, now);
         if !rebooted {
             Self::push_settle(&mut effects, epoch, op_id, rescue_op);

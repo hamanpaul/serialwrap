@@ -512,13 +512,13 @@ impl SessionCore {
 
     /// console 離線（斷線、detach、reap、prune、lease 失效的 stash client、延後移除完成）：該 client 的 deferred 依 O2
     /// 切開，完整行保留為孤兒輸入等原 replay 點送出，殘片立即丟棄並記錄（`client_gone_fragment`）。須在 ownership
-    /// 變更之前呼叫（line-buffer console 由當下的路由判定）；`line_console` 為 `Some` 時以呼叫端判定為準。
+    /// 變更之前呼叫（line-buffer console 由當下的路由判定）；`line_console` 為 `Some` 時以呼叫端判定為準。回傳丟棄的殘片長度。
     pub(super) fn orphan_client_input(
         &mut self,
         client_id: &str,
         line_console: Option<bool>,
         fx: &mut Vec<Effect>,
-    ) {
+    ) -> usize {
         // lease 失效的 stash client 不一定已離線：行編輯器的半行只在暫存裡有後半段時才一起結算，否則留著。
         let leaving = line_console.is_none();
         let line_console = line_console.unwrap_or_else(|| {
@@ -549,13 +549,13 @@ impl SessionCore {
         // V5：排隊中還有它的字時先不切，結算完（`finish_pending_console_removals`）再把行編輯器、暫存與排隊的字合起來切一次；
         // 先切會把前半行當殘片丟掉、後半行照樣送出。
         if lifetime.is_some_and(|lifetime| self.human.lane.has_backlogged_for(client_id, lifetime)) {
-            return;
+            return 0;
         }
         if leaving || self.human.deferred_len_for(client_id) > 0 {
             self.settle_line_leftover_on_leave(client_id, fx);
         }
         let Some(split) = self.human.deferred_mut().orphan_client(client_id, mark) else {
-            return;
+            return 0;
         };
         if split.fragment > 0 {
             let drop = OrphanDrop {
@@ -575,6 +575,7 @@ impl SessionCore {
             };
             self.record_orphan_drop(&drop, "deferred_overflow", fx);
         }
+        split.fragment
     }
 
     /// 放回暫存最前面；放不回去的（超過上限、輸入已作廢）逐筆記錄，不得無聲消失。
@@ -590,6 +591,12 @@ impl SessionCore {
         let Some(lifetime) = self.human.consoles.get(client_id).map(|console| console.client_lifetime) else {
             return;
         };
+        // issue 498：超長行還在丟棄，暫存裡到行終止符為止仍屬於那一行。沒有行終止符就整段是殘片，由後面的切割處理。
+        let stored = self.human.deferred_mut().bytes_for(client_id).to_vec();
+        if stored.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            let tail = self.skip_discarded(client_id, &stored, false, fx);
+            self.human.deferred_mut().drop_front(client_id, tail);
+        }
         let Some((line, secret_tx)) = self.take_line_leftover(client_id, fx) else {
             return;
         };
@@ -606,6 +613,24 @@ impl SessionCore {
             bytes: line,
         };
         self.put_back(vec![(ClassifiedReplay { replay, secret_tx, orphan: None }, input_epoch)], fx);
+    }
+
+    /// issue 498：`bytes` 開頭屬於超長、丟棄中的那一行的長度，並記錄丟棄（每行一筆）。
+    fn skip_discarded(&mut self, client_id: &str, bytes: &[u8], raw: bool, fx: &mut Vec<Effect>) -> usize {
+        let Some(console) = self.human.consoles.get_mut(client_id) else {
+            return 0;
+        };
+        let (len, record) = console.line.skip_discarded(bytes, raw);
+        if record {
+            let drop = OrphanDrop {
+                client_id: client_id.to_string(),
+                client_lifetime: console.client_lifetime,
+                input_epoch: self.generations.input_epoch,
+                bytes: len,
+            };
+            self.record_orphan_drop(&drop, "line_overflow", fx);
+        }
+        len
     }
 
     /// O6／O7：丟棄超過保留上限（`client_gone_expired`）或連線世代已改變（`connection_changed`）的孤兒輸入。
@@ -1123,12 +1148,31 @@ impl SessionCore {
             .filter(|cid| self.human.deferred_len_for(cid) > 0 || self.human.lane.has_input_backlog_for(cid))
             .collect();
         for client_id in torn {
-            if let Some((line, _)) = self.take_line_leftover(&client_id, fx) {
-                let client_lifetime = self.human.consoles.get(&client_id).map_or(0, |console| console.client_lifetime);
-                let input_epoch = self.generations.input_epoch;
-                let drop = OrphanDrop { client_id, client_lifetime, input_epoch, bytes: line.len() };
-                self.record_orphan_drop(&drop, reason.as_str(), fx);
-            }
+            self.drop_line_front(&client_id, reason.as_str(), fx);
+        }
+    }
+
+    /// 還沒送出的字被丟掉時，行編輯器裡同一行的前半段一起丟，否則之後按 Enter 會執行缺了後半的一行。行編輯器裡的字一定比等候中的
+    /// 早打，所以丟的是前半段，不會是後來打的。
+    fn drop_line_front(&mut self, client_id: &str, reason: &'static str, fx: &mut Vec<Effect>) {
+        let Some(console) = self.human.consoles.get_mut(client_id) else {
+            return;
+        };
+        console.line_secret = None;
+        let drop = OrphanDrop {
+            client_id: client_id.to_string(),
+            client_lifetime: console.client_lifetime,
+            input_epoch: console.line_epoch,
+            bytes: console.line.take_unfinished().len(),
+        };
+        self.record_orphan_drop(&drop, reason, fx);
+    }
+
+    /// 在線 console 剛送到的一段不能受理：丟掉並警告，同一行的前半段也丟。
+    fn drop_typed(&mut self, client_id: &str, lifetime: u64, reason: &'static str, epoch: u64, bytes: usize, fx: &mut Vec<Effect>) {
+        self.warn_drop(client_id, reason, epoch, bytes, fx);
+        if self.human.is_live(client_id, lifetime) {
+            self.drop_line_front(client_id, reason, fx);
         }
     }
 
@@ -1226,22 +1270,31 @@ impl SessionCore {
         let mut orphans: Vec<ClassifiedReplay> = Vec::new();
         let mut back: Vec<(ClassifiedReplay, u64)> = Vec::new();
         for item in items {
-            if item.orphan.is_some() {
+            let Replay { client_id, client_lifetime, .. } = &item.replay;
+            // 還有更晚的字在寫入排隊：輪到那些字時接在後面一起取出，否則後一段會排到它們後面。lease 過期、人還連著的孤兒輸入也一樣。
+            let later_queued =
+                self.human.is_live(client_id, *client_lifetime) && self.human.lane.has_input_backlog_for(client_id);
+            if item.orphan.is_some() && !later_queued {
                 orphans.push(item);
                 continue;
             }
-            // 還有更晚的字在寫入排隊：輪到那些字時接在後面一起取出，否則後一段會排到它們後面。離線者結算完切割後照孤兒處理（V5）。
-            // 燒錄（含探測）中：留到燒錄結束，不能當成燒錄中打的字丟掉。同一批較早的一行剛重開板子：其餘隨之作廢並記錄。
-            if epoch != self.generations.input_epoch
+            // 離線者結算完切割後照孤兒處理（V5）。燒錄（含探測）中：留到燒錄結束，不能當成燒錄中打的字丟掉。
+            let stays = later_queued
                 || self.human.ownership.flash_mode
-                || self.human.lane.has_input_backlog_for(&item.replay.client_id)
-                || self.is_console_leaving(&item.replay.client_id, item.replay.client_lifetime)
-            {
+                || self.is_console_leaving(client_id, *client_lifetime);
+            if !stays {
+                // issue 355（O4）：相鄰的孤兒輸入成批處理，與在線 client 的項目維持原插入順序。
+                self.dispatch_orphans(std::mem::take(&mut orphans), epoch, fx);
+            }
+            // 同一批較早的一行剛重開板子：其餘隨之作廢並記錄，連同還在行編輯器裡的前半段。
+            let stale = epoch != self.generations.input_epoch;
+            if stale {
+                self.drop_line_front(&item.replay.client_id, "stale_epoch", fx);
+            }
+            if stays || stale {
                 back.push((item, epoch));
                 continue;
             }
-            // issue 355（O4）：相鄰的孤兒輸入成批處理，與在線 client 的項目維持原插入順序。
-            self.dispatch_orphans(std::mem::take(&mut orphans), epoch, fx);
             let ClassifiedReplay { mut replay, mut secret_tx, .. } = item;
             let route = if typed_now {
                 self.human.ownership.route_input(&replay.client_id, now)
@@ -1250,6 +1303,9 @@ impl SessionCore {
             };
             if matches!(route, InputRoute::Raw { .. }) {
                 self.prepend_line_leftover(&replay.client_id, &mut replay.bytes, &mut secret_tx, fx);
+                if replay.bytes.is_empty() {
+                    continue;
+                }
                 // raw replay 取得 D-22 hold，確保 READY 後 agent 命令不會超車尚未送出的人工輸入。
                 self.submit_replays(vec![ClassifiedReplay { replay, secret_tx, orphan: None }], fx);
             } else {
@@ -1268,8 +1324,15 @@ impl SessionCore {
             InputRoute::Line => true,
             InputRoute::Defer | InputRoute::DropFlash => false,
         };
-        if allowed && self.human.deferred_len_for(client_id) > 0 {
+        if !allowed || self.human.deferred_len_for(client_id) == 0 {
+            return;
+        }
+        let lifetime = self.human.consoles.get(client_id).map_or(0, |console| console.client_lifetime);
+        if !self.human.deferred_has_orphan_of(client_id, lifetime) {
             self.drain_deferred(Some(client_id), self.now_cache, false, fx);
+        } else if self.deferred_replay_context_open() {
+            // 他較早的字已轉為孤兒輸入：一起照順序取出。
+            self.replay_point(fx);
         }
     }
 
@@ -1723,7 +1786,7 @@ impl SessionCore {
             return fx;
         }
         if input_epoch != self.generations.input_epoch {
-            self.warn_drop(client_id, "stale_epoch", input_epoch, bytes.len(), &mut fx);
+            self.drop_typed(client_id, lifetime, "stale_epoch", input_epoch, bytes.len(), &mut fx);
             return fx;
         }
         if !self.human.is_live(client_id, lifetime) {
@@ -1738,7 +1801,7 @@ impl SessionCore {
         }
         if self.deps.fence.with(|f| f.active_epoch.is_none()) {
             // SC-31(a)
-            self.warn_drop(client_id, "no_active_epoch", input_epoch, bytes.len(), &mut fx);
+            self.drop_typed(client_id, lifetime, "no_active_epoch", input_epoch, bytes.len(), &mut fx);
             return fx;
         }
         let mut secret_tx = SecretTx::from_human_window(
@@ -1849,6 +1912,13 @@ impl SessionCore {
         secret_tx: &mut Option<SecretTx>,
         fx: &mut Vec<Effect>,
     ) {
+        let tail = self.skip_discarded(client_id, bytes, true, fx);
+        if tail > 0 {
+            bytes.drain(..tail);
+            if let Some(secret_tx) = secret_tx.as_mut() {
+                classify_raw_secret_range(bytes, secret_tx);
+            }
+        }
         let Some((mut line, line_secret)) = self.take_line_leftover(client_id, fx) else {
             return;
         };
@@ -1905,11 +1975,15 @@ impl SessionCore {
             InputRoute::Line if self.is_console_leaving(client_id, lifetime) => InputRoute::Defer,
             route => route,
         };
-        let queued_behind = self.human.deferred_len_for(client_id) > 0;
+        let queued_behind =
+            self.human.deferred_len_for(client_id) > 0 || self.human.deferred_has_orphan_of(client_id, lifetime);
         match route {
-            InputRoute::DropFlash => self.warn_drop(client_id, "flash", input_epoch, bytes.len(), fx),
+            InputRoute::DropFlash => self.drop_typed(client_id, lifetime, "flash", input_epoch, bytes.len(), fx),
             InputRoute::Raw { .. } if !queued_behind => {
                 self.prepend_line_leftover(client_id, &mut bytes, &mut secret_tx, fx);
+                if bytes.is_empty() {
+                    return;
+                }
                 self.lane_submit(client_id, lifetime, input_epoch, TxClass::HumanRaw, None, secret_tx, None, bytes, fx);
             }
             InputRoute::Raw { .. } | InputRoute::Line if queued_behind => {
@@ -1939,7 +2013,11 @@ impl SessionCore {
             .human
             .deferred_mut()
             .append_with_secret(client_id, lifetime, input_epoch, epoch, bytes, secret_tx);
+        let overflowed = matches!(outcome, DeferOutcome::Overflowed { .. });
         self.defer_outcome_warn(client_id, outcome, fx);
+        if overflowed {
+            self.drop_line_front(client_id, "deferred_overflow", fx);
+        }
     }
 
     /// line editor：echo 先於提交；每行以 `SubmitOrigin::HumanConsole` 進 arbiter（`_on_console_line`）。
@@ -1952,6 +2030,9 @@ impl SessionCore {
         now: Mono,
         fx: &mut Vec<Effect>,
     ) {
+        let typed_epoch = self.generations.input_epoch;
+        // 這個 console 還有更晚打的字在等：處理到一半輸入作廢時，那些字會先被清掉。
+        let more_waiting = self.human.deferred_len_for(client_id) > 0 || self.human.lane.has_input_backlog_for(client_id);
         let mut start = 0;
         let mut hide_local_echo = self.deps.rx.human_password_window_active()
             || secret_tx.as_ref().is_some_and(typed_in_password_window);
@@ -1970,6 +2051,10 @@ impl SessionCore {
                 hide_local_echo = false;
             }
             start = end;
+        }
+        // 其中一行重開了板子：最後沒打完的那一行，後半段已隨輸入作廢清掉。
+        if more_waiting && typed_epoch != self.generations.input_epoch {
+            self.drop_line_front(client_id, "stale_epoch", fx);
         }
     }
 
@@ -2490,6 +2575,21 @@ impl SessionCore {
             self.profile.com
         );
         self.push_console_notice(&line);
+    }
+
+    /// issue 498：lease 期間暫存的半行已逾時丟棄（SC-31(b)）。前半行可能還在板子的輸入列上，只提醒打字的那個 console；daemon 不寫 UART。
+    pub(super) fn notify_stored_input_expired(&mut self, client_id: &str, fx: &mut Vec<Effect>) {
+        if !self.human.consoles.contains_key(client_id) || self.is_console_hidden(client_id) {
+            return;
+        }
+        let line = format!(
+            "\r\n[serialwrap] {} 等候期間打的字已逾時丟棄。板子上可能還留著前半行，按 Enter 前請先確認，或按 Ctrl-U 清除。\r\n",
+            self.profile.com
+        );
+        fx.push(Effect::ConsoleOut {
+            client_id: client_id.to_string(),
+            item: OutItem::Display { bytes: line.into_bytes(), iac_escaped: false },
+        });
     }
 
     /// 每個 console 一份 Display（塞住的 console 照 ring 規則丟最舊，不阻塞、不關閉 console）。

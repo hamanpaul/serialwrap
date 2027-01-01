@@ -399,6 +399,14 @@ impl DeferredBuffer {
             .min()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn has_orphan_of(&self, client_id: &str, client_lifetime: u64) -> bool {
+        self.entries.contains_key(&orphan_key(client_id, client_lifetime))
+    }
+
     /// 清空全部 entry；回傳丟棄的 bytes 總數。
     pub fn invalidate_all(&mut self) -> usize {
         let n = self.total_bytes();
@@ -589,6 +597,28 @@ impl DeferredBuffer {
 
     pub fn total_bytes(&self) -> usize {
         self.entries.values().map(|e| e.bytes.len()).sum()
+    }
+
+    pub(crate) fn bytes_for(&self, client_id: &str) -> &[u8] {
+        self.entries.get(client_id).map_or(&[], |e| &e.bytes)
+    }
+
+    /// 丟掉該 client 暫存開頭的 `n` bytes；切點落在分段中間時，保留段沿用該分段的 secret 判定。
+    pub(crate) fn drop_front(&mut self, client_id: &str, n: usize) {
+        let Some(e) = self.entries.get_mut(client_id) else {
+            return;
+        };
+        if n >= e.bytes.len() {
+            self.entries.shift_remove(client_id);
+            return;
+        }
+        e.bytes.drain(..n);
+        e.spans.retain_mut(|span| {
+            let end = (span.start + span.len).saturating_sub(n);
+            span.start = span.start.saturating_sub(n);
+            span.len = end - span.start;
+            span.len > 0
+        });
     }
 
     pub fn len_for(&self, client_id: &str) -> usize {

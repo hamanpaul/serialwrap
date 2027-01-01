@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use support::{agent_submit, ActorRig, CoreHarness};
 use sw_core::human_console::out_ring::OutItem;
+use sw_core::human_console::ownership::InputRoute;
 use sw_core::human_console::{ConsoleScanSnapshot, ConsoleTransportKind, ScanSource};
 use sw_core::mailbox::{ControlEvent, DataEvent};
 use sw_core::op_runner::OpOutcome;
@@ -112,6 +113,11 @@ fn rejections(events: Vec<sw_proto::pyjson::PyDict>) -> Vec<(String, i64)> {
             )
         })
         .collect()
+}
+
+/// 這一步的效果裡的丟棄紀錄。
+fn rejected_in(fx: &[Effect]) -> Vec<(String, i64)> {
+    rejections(fx.iter().filter_map(|e| match e { Effect::WalMeta { meta, .. } => Some(meta.clone()), _ => None }).collect())
 }
 
 /// 讓在途與排隊的直接輸入逐筆寫完，回傳寫出的內容。
@@ -973,9 +979,8 @@ fn i485_invalidation_drops_both_parts_of_a_line() {
     }
 }
 
-/// agent lease 關閉一定是回放點：開啟時沒有人可暫停（救援 lease）、或那個人期間已 detach，都不必等下一次按鍵或 30 秒。
-#[test]
-fn i485_closing_any_agent_lease_releases_stored_input() {
+/// 板子停在 bootloader 時開的救援 lease，期間有一行暫存：補送兩行到一半時被它撤銷。回傳 interactive_id。
+fn rescue_lease_with_a_stored_line() -> (CoreHarness, String) {
     let bootloader = PROFILE.replace("    timeout_s: 2.0", "    bootloader_prompts: ['^=> $']\n    timeout_s: 2.0");
     let mut h = CoreHarness::new(&bootloader);
     h.to_ready();
@@ -993,6 +998,13 @@ fn i485_closing_any_agent_lease_releases_stored_input() {
     let interactive_id = opened.get("interactive_id").and_then(PyValue::as_str).expect("救援 lease").to_string();
     h.complete_human_tx(TxOutcome::Completed(2), None);
     assert_eq!(h.deferred_len("c1"), 2, "前提：第二行被撤銷、放回暫存");
+    (h, interactive_id)
+}
+
+/// agent lease 關閉一定是回放點：開啟時沒有人可暫停（救援 lease）、或那個人期間已 detach，都不必等下一次按鍵或 30 秒。
+#[test]
+fn i485_closing_any_agent_lease_releases_stored_input() {
+    let (mut h, interactive_id) = rescue_lease_with_a_stored_line();
     h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
     assert_eq!(h.deferred_len("c1"), 0);
 
@@ -1083,6 +1095,247 @@ fn i485_second_batch_over_the_limit_is_recorded() {
     assert_eq!(h.deferred_len("c1"), 150_000, "前提：第二行暫存");
     h.disconnect("c1");
     assert_eq!(core_rejected(&h), [("deferred_overflow".to_string(), 150_000)]);
+}
+
+/// 探測期間 c1 打 `reboot`、c2 打一行的後半段；確認結束時 `reboot` 先起跑。c2 的前半段還在行編輯器裡：兩段一起作廢，不執行
+/// 缺了後半的一行，也不黏到下一行前面。
+#[test]
+fn i485_reboot_in_the_same_batch_drops_both_halves() {
+    for next in ["", "uptime"] {
+        let mut h = core();
+        for id in ["owner", "c1", "c2"] {
+            stream(&mut h, id);
+        }
+        h.input("c2", b"rm -rf /tmp/a");
+        probe(&h, true);
+        h.input("c1", b"reboot\r");
+        h.input("c2", b"/cache\r");
+        assert_eq!((h.deferred_len("c1"), h.deferred_len("c2")), (7, 7), "前提：都在暫存");
+        probe(&h, false);
+        let fx = h.login_probe_ended();
+        let op = op_of(&fx).expect("前提：reboot 起跑");
+        assert_eq!(rejected_in(&fx), [("stale_epoch".to_string(), 13), ("stale_epoch".to_string(), 7)]);
+        finish(&mut h, op);
+        h.input("c2", format!("{next}\r").as_bytes());
+        assert_eq!(lines_of(&h, "c2"), [next]);
+    }
+}
+
+/// 一次貼上 `reboot` 與下一行的前半段，後半段在下一包；排隊時失去輸入權，輪到它們時 `reboot` 起跑、後半段隨之清掉：前半段也丟。
+/// 同一包裡完整的行不受影響，和分開打一樣照順序執行。
+#[test]
+fn i485_line_split_by_a_reboot_in_the_same_paste_is_dropped() {
+    let mut h = core();
+    h.attach_pty_console("c1", true);
+    assert_eq!(human_txs(&h.input("c1", b"ls\r")).len(), 1, "前提：直送");
+    h.input("c1", b"reboot\rdate\rrm -rf /tmp/a");
+    h.input("c1", b"/cache\r");
+    let interactive_id = h.core.active_lease().expect("前提：human lease").interactive_id.clone();
+    h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+    assert_ne!(owner(&h).as_deref(), Some("human:c1"), "前提：c1 失去輸入權");
+    let fx = h.complete_human_tx(TxOutcome::Completed(3), None);
+    let op = op_of(&fx).expect("前提：reboot 起跑");
+    assert_eq!(rejected_in(&fx), [("stale_epoch".to_string(), 13)], "前半段有紀錄");
+    finish(&mut h, op);
+    h.input("c1", b"\r");
+    assert_eq!(lines_of(&h, "c1"), ["reboot", "date", ""]);
+}
+
+/// 離線者的 `reboot` 與輸入權擁有者的一行在同一批取出：`reboot` 起跑後，擁有者那一行隨之作廢並留下紀錄。
+#[test]
+fn i485_owner_line_after_a_departed_reboot_is_recorded() {
+    let mut h = core();
+    stream(&mut h, "c1");
+    stream(&mut h, "c2");
+    probe(&h, true);
+    h.input("c2", b"reboot\r");
+    h.disconnect("c2");
+    h.input("c1", b"cat /proc/mtd\r");
+    probe(&h, false);
+    let fx = h.login_probe_ended();
+    op_of(&fx).expect("前提：reboot 起跑");
+    assert_eq!(rejected_in(&fx), [("stale_epoch".to_string(), 14)]);
+    assert_eq!(h.deferred_len("c1"), 0);
+}
+
+/// 後半段在送到 session 時就被丟掉（作廢前讀到的舊輸入、連線中斷、暫存超過上限）：行編輯器裡的前半段一起丟。
+#[test]
+fn i485_dropping_the_second_half_drops_the_first() {
+    for why in ["stale_epoch", "no_active_epoch", "deferred_overflow"] {
+        let mut h = core();
+        stream(&mut h, "owner");
+        stream(&mut h, "c1");
+        h.input("c1", b"rm -rf /tmp/a");
+        let before = h.core.generations().input_epoch;
+        let fx = match why {
+            "stale_epoch" => {
+                h.invalidate(InvalidateReason::BootBanner);
+                let client_lifetime = h.core.human_console().consoles["c1"].client_lifetime;
+                h.data(DataEvent::ConsoleInputBytes {
+                    client_id: "c1".into(),
+                    client_lifetime,
+                    input_epoch: before,
+                    bytes: b"/cache\r".to_vec(),
+                })
+            }
+            "no_active_epoch" => {
+                let epoch = h.fence.with(|f| f.active_epoch.take());
+                let fx = h.input("c1", b"/cache\r");
+                h.fence.with(|f| f.active_epoch = epoch);
+                fx
+            }
+            _ => {
+                probe(&h, true);
+                let fx = h.input("c1", &vec![b'x'; 262_145]);
+                probe(&h, false);
+                fx
+            }
+        };
+        assert_eq!(rejected_in(&fx), [(why.to_string(), 13)], "{why}");
+        h.input("c1", b"\r");
+        assert_eq!(lines_of(&h, "c1"), [""], "{why}");
+    }
+}
+
+/// 同名 console 重新連上之後，舊連線遲到的輸入被丟掉：不影響新連線正在打的一行。
+#[test]
+fn i485_late_input_of_an_old_connection_keeps_the_new_line() {
+    let mut h = core();
+    stream(&mut h, "owner");
+    stream(&mut h, "c1");
+    let old = h.core.human_console().consoles["c1"].client_lifetime;
+    h.disconnect("c1");
+    stream(&mut h, "c1");
+    h.input("c1", b"upt");
+    let input_epoch = h.core.generations().input_epoch;
+    h.data(DataEvent::ConsoleInputBytes { client_id: "c1".into(), client_lifetime: old, input_epoch, bytes: b"zz\r".to_vec() });
+    h.input("c1", b"ime\r");
+    assert_eq!(lines_of(&h, "c1"), ["uptime"]);
+}
+
+/// agent 的 interactive-send 還在途時 lease 就關閉：期間按過 Enter 的字在送完之後補送，打字者已離線也一樣。
+#[test]
+fn i485_lease_closed_during_a_send_releases_stored_input() {
+    for gone in [false, true] {
+        let mut h = core();
+        h.attach_pty_console("c1", true);
+        let interactive_id = open_agent(&mut h);
+        h.input("c1", b"ls\r");
+        let send = SessionRequest::InteractiveSend { interactive_id: interactive_id.clone(), data: "q".into(), encoding: "plain".into() };
+        let (_rx, fx) = h.rpc_deferred(send);
+        let op_id = op_of(&fx).expect("前提：send 在途");
+        if gone {
+            h.rpc(SessionRequest::ConsoleDetach { client_id: "c1".into() }).unwrap();
+        }
+        h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+        sent(&mut h, op_id);
+        assert_eq!(write_all(&mut h), "ls\r", "gone={gone}");
+        h.advance(secs(31));
+        assert_eq!(core_rejected(&h), [], "gone={gone}");
+    }
+}
+
+/// 同上，但在線的人那一行是開 lease 之前就在途、lease 關閉後才被擋下：send 一送完就補送，不必等下一次按鍵。
+#[test]
+fn i485_rejected_write_is_resent_when_the_send_ends() {
+    let mut h = core();
+    h.attach_pty_console("c1", true);
+    h.input("c1", b"ls\r");
+    let interactive_id = open_agent(&mut h);
+    let send = SessionRequest::InteractiveSend { interactive_id: interactive_id.clone(), data: "q".into(), encoding: "plain".into() };
+    let (_rx, fx) = h.rpc_deferred(send);
+    let op_id = op_of(&fx).expect("前提：send 在途");
+    h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+    reject(&mut h, FenceReject::OwnerMismatch);
+    assert_eq!(h.deferred_len("c1"), 3, "前提：send 還在途，被擋下的字先暫存");
+    sent(&mut h, op_id);
+    assert_eq!(write_all(&mut h), "ls\r");
+}
+
+/// lease 過期時還連著的人：期間暫存的字補送到一半被擋下，後來打的字還有兩段在寫入排隊。全部照打字順序送出。
+#[test]
+fn i485_later_typing_waits_for_own_interrupted_replay() {
+    let mut h = core();
+    h.attach_pty_console("c1", true);
+    open_agent(&mut h);
+    h.input("c1", b"\r");
+    h.input("c1", b"date\r");
+    h.clock.advance(secs(25 * 3600));
+    let fx = h.advance(secs(1));
+    assert_eq!(human_txs(&fx).len(), 1, "前提：lease 過期，補送第一段在途：{:?}", human_txs(&fx));
+    h.scan(None);
+    assert!(matches!(h.core.human_console().ownership.peek_route("c1"), InputRoute::Raw { .. }), "前提：掃描給回輸入權");
+    h.input("c1", b"uptime\r");
+    h.input("c1", b"ls\r");
+    let (suspended, _) = h.human_suspend_begin();
+    h.human_suspend_end(suspended);
+    reject(&mut h, FenceReject::ReplayRevoked);
+    assert_eq!(write_all(&mut h), "\rdate\ruptime\rls\r");
+}
+
+/// `session recover` 受理時關閉 agent lease：期間暫存的字不搶在救援鍵之前寫到板子，救援開始時照舊作廢；之後打的字照常送出。
+#[test]
+fn i485_recover_does_not_write_stored_input_before_the_rescue_keys() {
+    for gone in [false, true] {
+        let mut h = core();
+        h.attach_pty_console("c1", true);
+        open_agent(&mut h);
+        h.input("c1", b"ls\r");
+        if gone {
+            h.rpc(SessionRequest::ConsoleDetach { client_id: "c1".into() }).unwrap();
+        }
+        let (_rx, fx) = h.rpc_deferred(SessionRequest::Recover { force: false, timeout_s: 5.0 });
+        let op_id = op_of(&fx).expect("前提：救援起跑");
+        assert!(h.core.active_lease().is_none_or(|lease| lease.is_human()), "前提：agent lease 已關閉");
+        assert_eq!(h.core.human_console().lane.in_flight(), None, "gone={gone}：救援鍵之前不寫入");
+        let (reply, _ack) = crossbeam_channel::bounded(1);
+        let epoch = h.epoch();
+        h.feed(ControlEvent::RecoveryStart { op_id, epoch, reply });
+        assert_eq!(h.core.human_console().lane.in_flight(), None, "gone={gone}");
+        assert!(h.warns().iter().any(|w| w.contains("recovery")), "gone={gone}：{:?}", h.warns());
+        finish(&mut h, op_id);
+        if !gone {
+            assert_eq!(human_txs(&h.input("c1", b"uptime\r")), [(TxClass::HumanRaw, "uptime\r".to_string())]);
+        }
+    }
+}
+
+/// 同上，但 session 還沒 READY：recover 走重探。暫存的字等重探結束才送出，不插進探測裡，也不遺失。
+#[test]
+fn i485_recover_by_reprobe_sends_stored_input_after_the_probe() {
+    let (mut h, _) = rescue_lease_with_a_stored_line();
+    let (_rx, fx) = h.rpc_deferred(SessionRequest::Recover { force: false, timeout_s: 5.0 });
+    assert!(h.core.active_lease().is_none(), "前提：agent lease 已關閉");
+    assert_eq!(human_txs(&fx), [], "重探之前不寫入");
+    assert_eq!(h.deferred_len("c1"), 2);
+    assert!(h.fence.with(|f| f.login_probe_guard.is_some()), "前提：重探在途");
+    h.scan(None);
+    assert!(matches!(h.core.human_console().ownership.peek_route("c1"), InputRoute::Raw { .. }), "前提：掃描給回輸入權");
+    assert_eq!(h.deferred_len("c1"), 2, "重探還沒結束");
+    probe(&h, false);
+    assert_eq!(human_txs(&h.login_probe_ended()), [(TxClass::HumanReplay, "b\r".to_string())]);
+}
+
+/// 行模式的一行已完整寫出之後才被 release 中止：中止紀錄的 `tx_outcome` 是 `complete`，命令紀錄遮蔽的密碼行也一樣。
+#[test]
+fn i497_abort_record_counts_the_real_password_line() {
+    for secret in [false, true] {
+        let mut h = core();
+        stream(&mut h, "owner");
+        stream(&mut h, "c1");
+        if secret {
+            h.rx.observe_password_prompt_bytes(b"Password: ");
+        }
+        let op = op_of(&h.input("c1", b"s3cr3tPW\r")).expect("前提：起跑");
+        let _rx = h.rpc_deferred(SessionRequest::Release { source: "cli".into(), reason: PyValue::Null });
+        let (epoch, stop) = h.pending_stop();
+        h.receipt(epoch, stop).confirmed(op, 9).feed();
+        let outcome = h.wal_meta_events().into_iter().find_map(|meta| {
+            (meta.get("event").and_then(PyValue::as_str) == Some("command_aborted_in_flight"))
+                .then(|| meta.get("tx_outcome").and_then(PyValue::as_str).unwrap_or_default().to_string())
+        });
+        assert_eq!(outcome.as_deref(), Some("complete"), "secret={secret}");
+    }
 }
 
 /// issue 497：密碼提示期間以行模式打的一行，命令紀錄不留原文；板子照樣收到，下一行照常記錄。

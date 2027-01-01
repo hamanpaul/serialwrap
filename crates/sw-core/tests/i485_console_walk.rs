@@ -1,9 +1,11 @@
-// issue 485／492／493／495：以固定種子隨機交錯「打字、寫入結果、換人、離線、命令、agent lease、self-test、確認探測、寫入端暫時擋下、
-// 密碼提示、lease 過期」，每一步檢查：
+// issue 485／492／493／495／499：以固定種子隨機交錯「打字、寫入結果、換人、離線、命令、agent lease、self-test、確認探測、寫入端暫時
+// 擋下、密碼提示、lease 過期、輸入作廢（開機 banner、recovery、`reboot`）、agent 的 interactive-send、TCP console、一次貼上多行」，
+// 每一步檢查：
 // - 確認探測、命令執行、agent lease 期間不寫入主控台輸入；有命令執行中時寫入端的輸入閘門一定關著。
-// - 密碼提示期間打的那一行，送出時完整遮蔽、不回顯。
+// - 密碼提示期間打的那一行，送出時完整遮蔽、不回顯、不留在命令紀錄；其他行不遮。
 // - 寫入端擋下的輸入不會在沒有其他事件時一再重送。
 // 全部靜止後檢查：每個人打的字依原順序恰好一次，不是送出就是留下紀錄；送出的每一行都是他打的某一行，不會少了前半或後半。
+// 輸入作廢過的那幾趟，還在線的人的字只有合計的 WARNING，所以改比對合計；整行命令仍不得缺後半。
 #![cfg(feature = "test-fakes")]
 mod support;
 
@@ -11,15 +13,16 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use support::{agent_submit, CoreHarness};
+use sw_core::deferred::InvalidateReason;
 use sw_core::human_console::out_ring::OutItem;
 use sw_core::human_console::ConsoleTransportKind;
 use sw_core::mailbox::ControlEvent;
-use sw_core::op_runner::OpOutcome;
+use sw_core::op_runner::{OpOutcome, OpSpec};
 use sw_core::session_core::{Effect, SessionRequest};
 use sw_core::tx_writer::{Fence, FenceReject, OpId};
 use sw_pal::traits::TxOutcome;
 use sw_proto::pydict;
-use sw_proto::pyjson::PyValue;
+use sw_proto::pyjson::{PyDict, PyValue};
 
 const PROFILE: &str = r#"profiles:
   r:
@@ -31,6 +34,10 @@ const PROFILE: &str = r#"profiles:
 targets:
   - {com: COM0, profile: r, act_no: 1, alias: r+1, device_by_id: /s/by-id/usb-A}
 "#;
+
+fn secs(s: u64) -> Duration {
+    Duration::from_secs(s)
+}
 
 /// xorshift64：同一個種子每次都走同一條路。
 struct Rng(u64);
@@ -45,12 +52,19 @@ impl Rng {
 }
 
 /// 這一趟額外加入的干擾。
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Extra {
-    None,
-    WriterRejects,
-    Password,
-    LeaseExpiry,
+#[derive(Clone, Copy, Debug, Default)]
+struct Extra {
+    rejects: bool,
+    password: bool,
+    expiry: bool,
+    /// 輸入作廢（開機 banner、recovery）與真的 reboot 命令。
+    invalidate: bool,
+    /// agent 的 interactive-send 在途。
+    send: bool,
+    tcp: bool,
+    paste: bool,
+    /// 集中走確認探測期間的打字、換人與 reboot。
+    focus: bool,
 }
 
 struct Walk {
@@ -69,17 +83,21 @@ struct Walk {
     rejects_left: usize,
     ever_rejected: bool,
     password_prompt: bool,
-    /// 密碼提示期間開始的一行還沒打完的人。
-    password_line: HashSet<String>,
+    /// 密碼提示期間開始的一行還沒打完的人，與打字時的輸入世代：輸入作廢過就重新判定。
+    password_line: BTreeMap<String, u64>,
     /// 寫入端對在途那一筆的判定；還沒回報給 core。
     verdict: Option<Option<FenceReject>>,
     next_console: usize,
     next_token: usize,
     bad: Vec<String>,
-}
-
-fn secs(s: u64) -> Duration {
-    Duration::from_secs(s)
+    /// 直接呼叫 core 的步驟回傳的 META（harness 不收）。
+    direct_metas: Vec<PyDict>,
+    metas_seen: usize,
+    /// 還連著的人在這一行（第幾行）丟過半行而且有紀錄。
+    cut_lines: HashSet<(String, usize)>,
+    line_cmds: Vec<(String, String)>,
+    secret_lines: HashSet<(String, usize)>,
+    sending: Option<OpId>,
 }
 
 fn human_txs(effects: &[Effect]) -> Vec<String> {
@@ -113,11 +131,17 @@ impl Walk {
             rejects_left: 0,
             ever_rejected: false,
             password_prompt: false,
-            password_line: HashSet::new(),
+            password_line: BTreeMap::new(),
             verdict: None,
             next_console: 0,
             next_token: 0,
             bad: vec![],
+            direct_metas: vec![],
+            metas_seen: 0,
+            cut_lines: HashSet::new(),
+            line_cmds: vec![],
+            secret_lines: HashSet::new(),
+            sending: None,
         }
     }
 
@@ -126,6 +150,7 @@ impl Walk {
         let was_running = !self.ops.is_empty();
         for effect in &fx {
             match effect {
+                Effect::StartOp { spec: OpSpec::InteractiveSend { .. }, grant } => self.sending = Some(grant.op_id),
                 Effect::StartOp { grant, .. } => self.ops.push(grant.op_id),
                 Effect::HumanTx { permit, payload, .. } => {
                     let masked = permit
@@ -154,8 +179,34 @@ impl Walk {
                 }
                 if !field("started_at").is_empty() && self.seen.insert(cmd_id.clone()) {
                     let line = self.h.reg.submitted_command_for_test(&cmd_id).expect("受理過的命令");
+                    let secret = self.typed.get(console).is_some_and(|typed| {
+                        typed.split('\r').enumerate().any(|(i, text)| text.ends_with(line.as_str()) && self.secret_lines.contains(&(console.to_string(), i)))
+                    });
+                    if !line.is_empty() && !secret && field("command") != line {
+                        self.bad.push(format!("非密碼行被遮：{line:?} 紀錄={:?}", field("command")));
+                    }
                     self.sent.entry(console.to_string()).or_default().push_str(&format!("{line}\r"));
+                    self.line_cmds.push((console.to_string(), format!("{line}\r")));
                 }
+            }
+        }
+        let metas = self.h.wal_meta_events();
+        let mut fresh: Vec<_> = metas[self.metas_seen..].to_vec();
+        self.metas_seen = metas.len();
+        if DIRECT.iter().any(|d| what.starts_with(d)) {
+            for effect in &fx {
+                if let Effect::WalMeta { meta, .. } = effect {
+                    self.direct_metas.push(meta.clone());
+                    fresh.push(meta.clone());
+                }
+            }
+        }
+        for meta in fresh {
+            let text = |key: &str| meta.get(key).and_then(PyValue::as_str).unwrap_or_default().to_string();
+            let client = text("client_id");
+            if text("reason") == "client_gone_fragment" && self.live.iter().any(|(id, _)| *id == client) {
+                let line = self.typed.get(&client).map_or(0, |t| t.matches('\r').count());
+                self.cut_lines.insert((client, line));
             }
         }
         let txs = human_txs(&fx);
@@ -177,15 +228,23 @@ impl Walk {
     }
 
     fn key(&mut self, console: &str, text: &str) {
-        // 算密碼的字以大寫 S 標示，方便在送出與回顯的內容裡找。
-        let secret = self.password_prompt || self.password_line.contains(console);
-        let text = if secret { text.replace(['<', '>'], "S") } else { text.to_string() };
-        if text.ends_with('\r') {
+        // 算密碼的字以大寫 S 標示，方便在送出與回顯的內容裡找。一次貼上多行時，密碼提示只屬於第一行。
+        let epoch = self.h.core.generations().input_epoch;
+        let secret = self.password_prompt || self.password_line.get(console) == Some(&epoch);
+        let first_line = text.find('\r').map_or(text.len(), |end| end + 1);
+        let (head, tail) = text.split_at(first_line);
+        let text = if secret { head.replace(['<', '>'], "S") + tail } else { text.to_string() };
+        if secret && !head.ends_with('\r') {
+            self.password_line.insert(console.to_string(), epoch);
+        } else {
             self.password_line.remove(console);
-        } else if secret {
-            self.password_line.insert(console.to_string());
         }
-        self.typed.entry(console.to_string()).or_default().push_str(&text);
+        let typed = self.typed.entry(console.to_string()).or_default();
+        if secret {
+            // 只要有一段（含 Enter）在提示期間打，整行都算密碼（BC-62）。
+            self.secret_lines.insert((console.to_string(), typed.matches('\r').count()));
+        }
+        typed.push_str(&text);
         let fx = self.h.input(console, text.as_bytes());
         self.absorb(format!("{console} 打 {text:?}"), fx);
     }
@@ -200,7 +259,27 @@ impl Walk {
                 self.ever_rejected = true;
                 verdict = Some(FenceReject::Frozen);
             }
+            if verdict.is_none() {
+                let class = permit.class;
+                if !self.ops.is_empty() {
+                    self.bad.push(format!("命令執行中寫入端放行 {class:?}"));
+                }
+                if self.lease.is_some() {
+                    self.bad.push(format!("agent lease 期間寫入端放行 {class:?}"));
+                }
+                if self.probing {
+                    self.bad.push(format!("確認途中寫入端放行 {class:?}"));
+                }
+            }
             self.verdict = Some(verdict);
+        }
+    }
+
+    fn finish_send(&mut self) {
+        if let Some(op_id) = self.sending.take() {
+            let epoch = self.h.epoch();
+            let fx = self.h.feed(ControlEvent::OpFinished { epoch, op_id, outcome: OpOutcome::Sent { bytes: 1 }, after_rx_seq: None });
+            self.absorb("send 結束".into(), fx);
         }
     }
 
@@ -257,12 +336,35 @@ impl Walk {
     }
 
     fn step(&mut self, r: &mut Rng) {
-        let idle = self.ops.is_empty() && !self.probing && self.self_test.is_none();
-        match r.below(114) {
+        let idle = self.ops.is_empty() && !self.probing && self.self_test.is_none() && self.sending.is_none();
+        let pick = if self.extra.focus {
+            const FOCUS: [u64; 16] = [0, 0, 0, 0, 0, 60, 66, 75, 75, 75, 117, 117, 48, 48, 85, 85];
+            FOCUS[r.below(FOCUS.len() as u64) as usize]
+        } else {
+            r.below(130)
+        };
+        match pick {
+            114..=116 if self.extra.invalidate && self.self_test.is_none() => {
+                let reason = if r.below(2) == 0 { InvalidateReason::BootBanner } else { InvalidateReason::Recovery };
+                let fx = self.h.invalidate(reason);
+                self.absorb(format!("作廢 {reason:?}"), fx);
+            }
+            117..=119 if self.extra.invalidate && !self.live.is_empty() => {
+                let console = self.live[r.below(self.live.len() as u64) as usize].0.clone();
+                self.key(&console, "reboot\r");
+            }
+            123..=125 if self.extra.send && self.lease.is_some() && idle => {
+                let id = self.lease.clone().unwrap();
+                let (_rx, fx) = self.h.rpc_deferred(SessionRequest::InteractiveSend { interactive_id: id, data: "q".into(), encoding: "plain".into() });
+                self.absorb("send 開始".into(), fx);
+            }
+            126..=129 if self.sending.is_some() => self.finish_send(),
             0..=39 if !self.live.is_empty() => {
                 let console = self.live[r.below(self.live.len() as u64) as usize].0.clone();
                 self.next_token += 1;
-                let text = match r.below(4) {
+                let text = match r.below(if self.extra.paste { 6 } else { 4 }) {
+                    4 => format!("<{}>\r<{}a>", self.next_token, self.next_token),
+                    5 => format!("<{}>\r<{}a>\r", self.next_token, self.next_token),
                     0 => "\r".to_string(),
                     1 => format!("<{}>\r", self.next_token),
                     _ => format!("<{}>", self.next_token),
@@ -280,11 +382,12 @@ impl Walk {
                     if reply.get("ok") != Some(&PyValue::Bool(true)) {
                         // lease 到期後還在結算時，新的連線回可重試的忙碌。
                         assert_eq!(reply.get("error_code").and_then(PyValue::as_str), Some("SESSION_INTERACTIVE_BUSY"), "{reply:?}");
-                        self.log.push(format!("{console} 連線被拒：忙碌"));
+                        self.absorb(format!("{console} 連線被拒：忙碌"), vec![]);
                         return;
                     }
                 } else {
-                    self.h.connect_stream_console(&console, ConsoleTransportKind::Com0com);
+                    let kind = if self.extra.tcp && r.below(2) == 0 { ConsoleTransportKind::TcpTelnet } else { ConsoleTransportKind::Com0com };
+                    self.h.connect_stream_console(&console, kind);
                 }
                 self.live.push((console.clone(), pty));
                 self.absorb(format!("{console} 連上 pty={pty}"), vec![]);
@@ -349,11 +452,11 @@ impl Walk {
                 let (_, fx) = self.h.rpc_full(SessionRequest::Submit(req));
                 self.absorb("可信 human 的 CLI 命令".into(), fx);
             }
-            103..=106 if self.extra == Extra::WriterRejects => {
+            103..=106 if self.extra.rejects => {
                 self.rejects_left = 1 + r.below(6) as usize;
                 self.log.push(format!("寫入端接下來擋下 {} 筆", self.rejects_left));
             }
-            107..=111 if self.extra == Extra::Password => {
+            107..=111 if self.extra.password => {
                 self.password_prompt = !self.password_prompt;
                 let text: &[u8] = if self.password_prompt {
                     b"\r\nPassword: "
@@ -363,7 +466,7 @@ impl Walk {
                 self.h.rx.observe_password_prompt_bytes(text);
                 self.log.push(format!("密碼提示={}", self.password_prompt));
             }
-            112..=113 if self.extra == Extra::LeaseExpiry && idle => {
+            112..=113 if self.extra.expiry && idle => {
                 self.h.clock.advance(secs(25 * 3600));
                 let fx = self.h.advance(secs(1));
                 self.lease = None;
@@ -387,6 +490,7 @@ impl Walk {
             self.rejects_left = 0;
         }
         for _ in 0..200 {
+            self.finish_send();
             self.self_test_end();
             self.probe_end();
             self.close_lease();
@@ -422,20 +526,16 @@ impl Walk {
         self.absorb("過了 31 秒".into(), fx);
         self.settle();
 
+        // META 與 WARNING（每人一筆的、以及作廢時合計的）。
         let mut recorded: BTreeMap<String, usize> = BTreeMap::new();
-        // 已進命令佇列又因離線逾時或被拒而丟棄的整行，命令紀錄與丟棄紀錄各有一筆。
         let mut also_a_command: BTreeMap<String, usize> = BTreeMap::new();
-        // 還連著的人因 lease 過期而丟掉半行（SC-31(b)，有紀錄）：他接著打的那一行必然不完整。
-        let mut lost_half_line: HashSet<String> = HashSet::new();
-        for meta in self.h.wal_meta_events() {
+        for meta in self.h.wal_meta_events().into_iter().chain(self.direct_metas.clone()) {
             let text = |key: &str| meta.get(key).and_then(PyValue::as_str).unwrap_or_default().to_string();
             if text("event") == "console_input_rejected" {
                 let bytes = meta.get("bytes").and_then(PyValue::as_i64).unwrap_or(0) as usize;
-                if matches!(text("reason").as_str(), "line_rejected" | "client_gone_expired") {
+                // 只有真的受理過的孤兒整行才會「命令紀錄＋丟棄紀錄」各一筆；作廢時排隊中的整行也是。
+                if matches!(text("reason").as_str(), "line_rejected" | "client_gone_expired") || self.extra.invalidate {
                     *also_a_command.entry(text("client_id")).or_default() += bytes;
-                }
-                if self.extra == Extra::LeaseExpiry && text("reason") == "client_gone_fragment" {
-                    lost_half_line.insert(text("client_id"));
                 }
                 *recorded.entry(text("client_id")).or_default() += bytes;
             }
@@ -448,32 +548,103 @@ impl Walk {
                 *recorded.entry(console.to_string()).or_default() += line.len() + 1;
             }
         }
+        let mut pooled = 0usize;
+        for warn in self.h.warns() {
+            let field = |key: &str| {
+                let rest = &warn[warn.find(key)? + key.len()..];
+                Some(rest[..rest.find([' ', '）']).unwrap_or(rest.len())].to_string())
+            };
+            if let Some(n) = field("dropped=").and_then(|b| b.parse::<usize>().ok()) {
+                pooled += n;
+            }
+        }
+        // 還在線的人被丟的字只有 WARNING（每人每原因每世代一筆，D-19），沒有 META：這種人的 bytes 對不齊，只要求有紀錄。
+        let meta_keys: Vec<(String, String, i64)> = self
+            .h
+            .wal_meta_events()
+            .into_iter()
+            .chain(self.direct_metas.clone())
+            .filter(|m| m.get("event").and_then(PyValue::as_str) == Some("console_input_rejected"))
+            .map(|m| {
+                let text = |key: &str| m.get(key).and_then(PyValue::as_str).unwrap_or_default().to_string();
+                (text("client_id"), text("reason"), m.get("bytes").and_then(PyValue::as_i64).unwrap_or(0))
+            })
+            .collect();
+        let mut warn_only: HashSet<String> = HashSet::new();
+        let mut left = meta_keys.clone();
+        for warn in self.h.warns() {
+            let field = |key: &str| {
+                let rest = &warn[warn.find(key)? + key.len()..];
+                Some(rest[..rest.find([' ', '）']).unwrap_or(rest.len())].to_string())
+            };
+            if let (Some(client), Some(reason), Some(bytes)) = (field("client_id="), field("reason="), field("bytes=").and_then(|b| b.parse::<i64>().ok())) {
+                match left.iter().position(|k| *k == (client.clone(), reason.clone(), bytes)) {
+                    Some(i) => drop(left.remove(i)),
+                    None => drop(warn_only.insert(client)),
+                }
+            }
+        }
+        let mut unexplained = 0usize;
         for (console, typed) in self.typed.clone() {
             let sent = self.sent.get(&console).cloned().unwrap_or_default();
             let dropped = recorded.get(&console).copied().unwrap_or(0);
-            let total = sent.len() + dropped;
-            if total < typed.len() || total > typed.len() + also_a_command.get(&console).copied().unwrap_or(0) {
-                self.bad.push(format!("{console} 打 {typed:?}，送 {sent:?}，紀錄 {dropped} bytes"));
+            let extra = also_a_command.get(&console).copied().unwrap_or(0);
+            if sent.len() + dropped > typed.len() + extra {
+                self.bad.push(format!("{console} 多記或重送：打 {typed:?}，送 {sent:?}，紀錄 {dropped} bytes"));
                 continue;
+            }
+            if !warn_only.contains(&console) {
+                unexplained += typed.len().saturating_sub(sent.len() + dropped);
+                if !self.extra.invalidate && extra == 0 && sent.len() + dropped != typed.len() {
+                    self.bad.push(format!("{console} 無聲消失：打 {typed:?}，送 {sent:?}，紀錄 {dropped} bytes"));
+                    continue;
+                }
             }
             let mut rest = typed.chars();
             if !sent.chars().all(|c| rest.any(|t| t == c)) {
                 self.bad.push(format!("{console} 順序不對：打 {typed:?}，送 {sent:?}"));
             }
             let lines: Vec<&str> = typed.split_inclusive('\r').collect();
-            for line in sent.split_inclusive('\r').filter(|line| line.ends_with('\r')) {
-                if !lines.contains(&line) && !lost_half_line.contains(&console) {
-                    self.bad.push(format!("{console} 送出不完整的一行 {line:?}：打 {typed:?}，送 {sent:?}"));
+            let allowed = |line: &str| {
+                lines.contains(&line)
+                    || self.cut_lines.iter().filter(|(id, _)| *id == console).any(|(_, n)| {
+                        lines.get(*n).is_some_and(|whole| {
+                            let mut rest = whole.chars();
+                            line.chars().all(|c| rest.any(|t| t == c))
+                        })
+                    })
+            };
+            let mut bad = Vec::new();
+            if self.extra.invalidate {
+                // 作廢後只留後半段可以（前半已記錄）；行命令缺後半不行。
+                for (_, line) in self.line_cmds.iter().filter(|(id, _)| *id == console) {
+                    if !allowed(line) && !lines.iter().any(|whole| whole.ends_with(line.as_str())) {
+                        bad.push(format!("{console} 執行了缺後半的一行 {line:?}：打 {typed:?}，送 {sent:?}"));
+                    }
+                }
+            } else {
+                for line in sent.split_inclusive('\r').filter(|line| line.ends_with('\r')) {
+                    if !allowed(line) {
+                        bad.push(format!("{console} 送出不完整的一行 {line:?}：打 {typed:?}，送 {sent:?}"));
+                    }
                 }
             }
+            self.bad.append(&mut bad);
+        }
+        if unexplained > pooled {
+            self.bad.push(format!("無聲消失 {unexplained} bytes，合計紀錄只有 {pooled}"));
         }
     }
 }
+
+/// 直接呼叫 core 的步驟（不經 mailbox）。
+const DIRECT: [&str; 3] = ["確認結束", "self-test", "作廢"];
 
 fn walk(extra: Extra) {
     let env = |key: &str, default: u64| std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     let (first, seeds, steps) = (env("WALK_FIRST", 1), env("WALK_SEEDS", 250), env("WALK_STEPS", 45));
     let mut failures = 0;
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
     let mut shortest: Option<(usize, String)> = None;
     for seed in first..first + seeds {
         for steps in [steps / 3, steps] {
@@ -490,6 +661,10 @@ fn walk(extra: Extra) {
             }
             if !w.bad.is_empty() {
                 failures += 1;
+                for bad in &w.bad {
+                    let kind: String = bad.chars().filter(|c| !c.is_ascii_alphanumeric()).take(14).collect();
+                    *kinds.entry(kind).or_default() += 1;
+                }
                 if shortest.as_ref().is_none_or(|(len, _)| w.log.len() < *len) {
                     let text = format!("seed={seed} steps={steps}\n  {}\n  => {:#?}", w.log.join("\n  "), w.bad);
                     shortest = Some((w.log.len(), text));
@@ -498,26 +673,28 @@ fn walk(extra: Extra) {
         }
     }
     if let Some((_, text)) = shortest {
-        panic!("{extra:?}：{failures} 趟不符，最短的一趟：{text}");
+        panic!("{extra:?}：{failures} 趟不符 {kinds:?}，最短的一趟：{text}");
     }
 }
 
-#[test]
-fn i485_walk_plain() {
-    walk(Extra::None);
+macro_rules! walks {
+    ($($name:ident { $($field:ident),* })*) => {$(
+        #[test]
+        fn $name() {
+            walk(Extra { $($field: true,)* ..Extra::default() });
+        }
+    )*};
 }
 
-#[test]
-fn i485_walk_with_writer_rejects() {
-    walk(Extra::WriterRejects);
-}
-
-#[test]
-fn i485_walk_with_password_prompts() {
-    walk(Extra::Password);
-}
-
-#[test]
-fn i485_walk_with_expired_leases() {
-    walk(Extra::LeaseExpiry);
+walks! {
+    i485_walk_plain {}
+    i485_walk_with_writer_rejects { rejects }
+    i485_walk_with_password_prompts { password }
+    i485_walk_with_expired_leases { expiry }
+    i485_walk_with_pastes_and_tcp { paste, tcp, expiry }
+    i485_walk_with_invalidation { invalidate }
+    i485_walk_with_invalidation_and_rejects { invalidate, rejects, paste }
+    i485_walk_with_reboot_during_confirmation { focus, invalidate }
+    i485_walk_with_agent_send { send, rejects, tcp }
+    i485_walk_with_everything { rejects, password, expiry, invalidate, send, tcp, paste }
 }
