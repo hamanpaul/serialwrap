@@ -224,6 +224,18 @@ fn i485_revoked_replay_is_not_left_waiting_for_a_key() {
     assert_eq!(human_txs(&after), [(TxClass::HumanReplay, "\r".into())]);
 }
 
+/// 同上，但由 self-test 撤銷；沒有 human lease 的主控台（例如 com0com）結束時不會再經過回放點。
+#[test]
+fn i485_replay_revoked_by_self_test_is_resumed() {
+    let mut h = core();
+    stream(&mut h, "c1");
+    two_replays(&mut h, b"ls", b"x");
+    let (suspended, _) = h.human_suspend_begin();
+    assert_eq!((suspended, h.deferred_len("c1")), (false, 1), "排隊的回放已撤銷放回，在途那一筆還沒結算");
+    let after = h.complete_human_tx(TxOutcome::Completed(2), None);
+    assert_eq!(human_txs(&after), [(TxClass::HumanReplay, "x".into())]);
+}
+
 /// 第 5 列：確認結束時授權仍在撤銷中，暫存的幾段保持打字順序。
 #[test]
 fn i485_segments_keep_order_across_a_revoked_replay() {
@@ -608,4 +620,180 @@ fn i485_line_after_the_password_is_not_masked() {
     let wal = txs(&h, from).concat();
     assert!(!wal.contains("s3cr") && !wal.contains("3t"), "{wal:?}");
     assert!(wal.contains("uptime"), "{wal:?}");
+}
+
+/// 第 14 列：已離線者按過 Enter 的直接輸入。確認途中可信命令可以起跑、agent 也可能早就開了 lease，確認結束時不得把它寫進去。
+#[test]
+fn i485_departed_input_is_not_written_into_a_command_or_lease() {
+    for other_line in [false, true] {
+        let h = rig();
+        connect(&h, "c1");
+        connect(&h, "c2");
+        probe_in_flight(&h);
+        let from = h.wal_tx_payloads().len();
+        if other_line {
+            key(&h, "c2", b"sleep 10\r");
+        }
+        key(&h, "c1", b"echo LATE\r");
+        leave(&h, "c1");
+        if !other_line {
+            h.submit_with("sleep 10", |req| {
+                req.trusted_human = true;
+                req.source = "human".into();
+                req.timeout_s = 20.0;
+                req.completion_regex = Some("DONE".into());
+            });
+            h.wait_for("command written", |h| typed_txs(h, from) == ["sleep 10\n"]);
+        }
+        answer(&h);
+        assert_eq!(typed_txs(&h, from), ["sleep 10\n"], "other_line={other_line}");
+        h.inject_rx(b"sleep 10\r\nDONE\r\n");
+        h.inject_rx(PROMPT);
+        h.wait_for("sent after the command", |h| typed_txs(h, from).len() == 2);
+        assert_eq!(typed_txs(&h, from), ["sleep 10\n", "echo LATE\r"], "命令結束後才送，恰好一次");
+    }
+
+    let h = rig();
+    let _c1 = h.attach_pty_console("c1");
+    h.settle("attached");
+    h.advance(secs(65));
+    h.inject_rx(BANNER);
+    h.advance(secs(1));
+    h.inject_rx(BOOT_DONE);
+    let opened = h.request(open_req("agent:a", 60.0));
+    assert_eq!(opened.get("ok"), Some(&PyValue::Bool(true)), "{opened:?}");
+    h.advance(secs(5));
+    let from = h.wal_tx_payloads().len();
+    _c1.push_input(b"echo LATE\r");
+    h.settle("typed");
+    h.request(SessionRequest::ConsoleDetach { client_id: "c1".into() });
+    h.settle("detached");
+    answer(&h);
+    assert!(typed_txs(&h, from).is_empty(), "agent lease 期間不寫：{:?}", typed_txs(&h, from));
+}
+
+/// 第 2 列：始終是行模式的 console，確認途中打的字只是晚一點進同一個行編輯器；重開前的半行、回顯過的字、丟棄中的超長行都照平常處理。
+#[test]
+fn i485_line_mode_is_unaffected_by_confirmation() {
+    let long = [b'x'; 16_400];
+    for (before, during, sent) in [
+        (b"uptime".as_slice(), b"\r".as_slice(), vec!["uptime\n"]),
+        (long.as_slice(), b"tail\r".as_slice(), vec![]),
+    ] {
+        let h = rig();
+        connect(&h, "c1");
+        connect(&h, "c2");
+        key(&h, "c2", before);
+        probe_in_flight(&h);
+        let from = h.wal_tx_payloads().len();
+        key(&h, "c2", during);
+        answer(&h);
+        assert_eq!(typed_txs(&h, from), sent);
+    }
+
+    let mut h = core();
+    stream(&mut h, "c1");
+    stream(&mut h, "c2");
+    assert_eq!(echoed(&h.input("c2", b"rm x")), "rm x");
+    probe(&h, true);
+    h.input("c2", b"y");
+    probe(&h, false);
+    let (adm, _) = h.fg_begin(false);
+    assert_eq!(echoed(&h.fg_finish(adm)), "y", "只補回顯還沒顯示的字");
+}
+
+/// 第 12、13 列：一次貼上多行時密碼判定只屬於第一行；中文等多位元組字元一次退格就算刪掉一個。
+#[test]
+fn i485_password_mark_covers_one_line_and_whole_characters() {
+    for line_mode in [false, true] {
+        let h = rig();
+        if line_mode {
+            connect(&h, "owner");
+        }
+        connect(&h, "c1");
+        h.inject_rx_reader_processed(b"Password: ");
+        let from = h.wal_tx_payloads().len();
+        key(&h, "c1", b"s3cr3t\rupt");
+        h.inject_rx_reader_processed(PROMPT_CLOSED);
+        key(&h, "c1", b"ime\r");
+        h.wait_for("settled", |h| h.rx.human_in_flight_for_test() == 0);
+        h.advance(secs(1));
+        let wal = txs(&h, from).concat();
+        assert!(!wal.contains("s3cr3t") && wal.contains("ime"), "line_mode={line_mode}：{wal:?}");
+    }
+
+    let mut h = core();
+    stream(&mut h, "owner");
+    stream(&mut h, "c1");
+    h.rx.observe_password_prompt_bytes(b"Password: ");
+    h.input("c1", "中".as_bytes());
+    h.rx.observe_password_prompt_bytes(PROMPT_CLOSED);
+    h.input("c1", b"\x7f");
+    assert_eq!(echoed(&h.input("c1", b"ls")), "ls");
+}
+
+/// 寫入中的字被擋下時打字的人已離線、後面也沒有排隊的字：按過 Enter 的照樣送一次，半行留一筆紀錄，不會無聲消失。
+#[test]
+fn i493_rejected_in_flight_input_of_a_departed_console_is_settled() {
+    for (typed, sent, recorded) in [("ls\r", vec![(TxClass::HumanReplay, "ls\r".to_string())], vec![]),
+        ("rm x", vec![], vec![("client_gone_fragment".to_string(), 4)])] {
+        let mut h = core();
+        stream(&mut h, "c1");
+        h.input("c1", typed.as_bytes());
+        h.disconnect("c1");
+        let after = reject(&mut h, FenceReject::OwnerMismatch);
+        assert_eq!((human_txs(&after), core_rejected(&h)), (sent, recorded), "{typed:?}");
+    }
+}
+
+/// 離線後前面的字還沒寫完、輸入權又換過人：保留期限仍從離線當下起算，過了 30 秒就丟棄並留紀錄，不會突然執行。
+#[test]
+fn i493_expiry_counts_from_departure_while_settling() {
+    let mut h = core();
+    stream(&mut h, "c1");
+    two_replays(&mut h, b"a", b"echo OLD\r");
+    h.disconnect("c1");
+    h.attach_pty_console("c2", true);
+    h.rpc(SessionRequest::ConsoleDetach { client_id: "c2".into() }).unwrap();
+    h.advance(secs(31));
+    let after = h.complete_human_tx(TxOutcome::Completed(1), None);
+    assert!(human_txs(&after).is_empty() && lines_of(&h, "c1").is_empty());
+    assert_eq!(core_rejected(&h), [("client_gone_expired".to_string(), 9)]);
+}
+
+/// 同一批裡較早的一行是 reboot：後面已離線者的輸入隨之作廢，留一筆紀錄。
+#[test]
+fn i485_departed_input_after_a_reboot_line_is_recorded() {
+    let h = rig();
+    connect(&h, "c1");
+    connect(&h, "c2");
+    probe_in_flight(&h);
+    let from = h.wal_tx_payloads().len();
+    key(&h, "c2", b"reboot\r");
+    key(&h, "c1", b"echo LATE\r");
+    leave(&h, "c1");
+    answer(&h);
+    h.advance(secs(1));
+    assert_eq!(typed_txs(&h, from), ["reboot\n"]);
+    assert_eq!(rejections(h.wal_meta_events()), [("reboot_command".to_string(), 10)]);
+}
+
+/// SC-31(b)：agent 關閉 lease 時 human lease 已過期（24 小時），暫存的字照孤兒輸入處理。行編輯器裡還有同一行的前半段時合起來算，
+/// 不得只執行後半段；lease 期間沒有再打字，前半段就留著。
+#[test]
+fn i493_expired_lease_does_not_run_only_the_second_half() {
+    for during in [b" x\r".as_slice(), b""] {
+        let mut h = core();
+        h.attach_pty_console("c2", true);
+        h.attach_pty_console("c1", true);
+        assert!(human_txs(&h.input("c1", b"rm -i")).is_empty(), "前提：c1 是行模式");
+        h.rpc(SessionRequest::ConsoleDetach { client_id: "c2".into() }).unwrap();
+        h.scan(None);
+        assert_eq!(h.core.human_console().ownership.interactive_owner.as_deref(), Some("human:c1"), "前提：c1 可直接輸入");
+        let interactive_id = open_agent(&mut h);
+        h.input("c1", during);
+        h.clock.advance(secs(25 * 3600));
+        h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+        assert_eq!((write_all(&mut h).as_str(), core_rejected(&h)), (if during.is_empty() { "" } else { "rm -i x\r" }, vec![]));
+    }
 }
