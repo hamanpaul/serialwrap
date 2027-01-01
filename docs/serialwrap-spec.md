@@ -1084,6 +1084,7 @@ quiet 與開機證據等待自然到期時，由到期後第一個事件記錄 `
 - **`doctor` 的 `daemon_code_current`**（advisory）：以 `health.ping` 取 daemon 指紋與本行程
   比對；daemon 沒回報 `code_fingerprint` 視為舊 build（不一致）；daemon 連不上或本行程算不出
   指紋 → informational ok。
+- **Rust-only `doctor` 檢查 `install_journal`（issue 506，非 advisory，只在需要時才出現）**：安裝根有 `install-journal.json`，或沒有 journal 與 `autostart-hold.json` 但 systemd 監管模式的暫停設定（`90-serialwrap-update-hold.conf`）仍在時才附加，一般安裝沒有這一項。journal 存在而且別的行程持有安裝鎖：`ok=true`，說明升級或退回進行中。沒有人持有安裝鎖且 journal 可解析：`ok=false`，`detail` 列出完整路徑與中斷的步驟，`fix` 為執行 `serialwrap setup` 自動復原。無法解析：`ok=false`，`fix` 為改名保留後重跑 setup 的四個處理步驟（同 setup 失敗回應的 `hint`）。沒有 journal 但有殘留的暫停設定：`ok=false`，`fix` 為執行 `serialwrap setup`（systemd-system 加 `--with-sudo`）。doctor 仍然唯讀：只以不等待的方式取得安裝鎖並立刻釋放，鎖檔不存在時不建立；`setup` 不會自動忽略、改名、修復或刪除 journal。
 - **Rust-only `doctor` 檢查 `profile_template_fields`（BC-08，advisory）**：比較編譯時出貨資產 `profiles/default.yaml` 與指定 `PROFILE_DIR/default.yaml` 這兩個磁碟檔案；只對兩邊共同 template 比較頂層欄位存在性，不比較值、不比較 `uart.*` 等巢狀欄位，也不納入線上額外 template 或欄位。空字串、`null`、空集合等值只要 key 存在就算存在。Python 0.4.x 基線不新增此 check；`profile_bootloader_prompts` 維持原判準。
 
   `check.extra` 將四個欄位攤平輸出：`comparison_status`、`missing_fields`、`compared_templates`、`reason`。狀態與 invariant 如下：

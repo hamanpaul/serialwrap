@@ -64,6 +64,8 @@ pub struct FakeServiceCtl {
     stop_signal: Arc<AtomicBool>,
     main_pids: Mutex<std::collections::BTreeMap<String, Result<Option<u32>, String>>>,
     strict_dropin: AtomicBool,
+    /// 開啟後 `release_autostart` 帶 `Some(enabled)` 時同步更新有狀態模型的 enabled（預設關閉，既有測試行為不變）。
+    release_restores_enabled: AtomicBool,
     /// `install`／`uninstall`／`set_enabled` 的腳本化命令失敗（動作名稱 → 非 0 結束碼）。
     record_failures: Mutex<std::collections::BTreeMap<String, i32>>,
 }
@@ -81,6 +83,12 @@ impl FakeServiceCtl {
             modes,
             ..Self::default()
         })
+    }
+
+    /// 開啟後 `release_autostart(_, Some(enabled), _)` 會同步把有狀態模型的 enabled 設為該值，
+    /// 對齊真實 systemd 撤銷 hold 時 `enable`／`disable` 會改變監管項的開機啟動狀態。
+    pub fn set_release_restores_enabled(&self, restore: bool) {
+        self.release_restores_enabled.store(restore, Ordering::SeqCst);
     }
 
     /// S1-f3c66b4-2：開啟後 systemd hold 紀錄帶 drop-in 路徑，release 缺 drop-in 路徑的 systemd hold 即失敗
@@ -474,6 +482,14 @@ impl ServiceCtl for FakeServiceCtl {
             return Err(scripted);
         }
         self.held.store(false, std::sync::atomic::Ordering::SeqCst);
+        if self.release_restores_enabled.load(Ordering::SeqCst) {
+            if let (Some(enabled), Some(model)) = (
+                restore_enabled,
+                self.model.lock().unwrap_or_else(|e| e.into_inner()).as_mut(),
+            ) {
+                model.enabled = Some(enabled);
+            }
+        }
         Ok(Vec::new())
     }
 
