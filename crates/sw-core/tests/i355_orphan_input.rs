@@ -1802,24 +1802,35 @@ fn i355_online_queued_line_unaffected() {
 /// O10：READY 再確認 probe 期間，agent lease 在命令出列時才惰性結束而走到回放點：line-buffer 孤兒整行在出列途中交給
 /// 命令佇列。命令啟動鎖不可重入，actor 不得卡死；整行留在佇列由同一輪出列處理，恰好一個結果，之後照常可執行命令。
 /// 測試台在另一個執行緒建立並逾時判定，回歸時是失敗而不是整套卡住。
+/// probe 期間不能開 lease（issue 485），所以在 probe 開始前就開好：先量出 probe 何時開始，讓 lease 在其後 1 秒到期。
 #[test]
 fn i355_orphan_line_replayed_during_dequeue_no_deadlock() {
     let (done, finished) = crossbeam_channel::bounded(1);
     let worker = std::thread::spawn(move || {
-        let mut h = CoreHarness::new(SHELL_PROFILE);
-        h.to_ready();
-        h.attach_pty_console("c1", true);
-        h.attach_pty_console("line", true);
-        h.rx(BANNER);
-        let (epoch, fsm_gen) = (0..400)
-            .find_map(|_| start_login(&h.advance(Duration::from_millis(500))))
-            .expect("quiet 結束後應開始 READY 再確認 probe");
-        assert_eq!(h.core.state(), SessionState::Ready);
-        let lease = h.rpc(open_req("agent:a", 1.0, "", false)).unwrap();
+        let rebooted = || {
+            let mut h = CoreHarness::new(SHELL_PROFILE);
+            h.to_ready();
+            h.attach_pty_console("c1", true);
+            h.attach_pty_console("line", true);
+            h.rx(BANNER);
+            h
+        };
+        let probe_start = |h: &mut CoreHarness| {
+            (1..=400)
+                .find_map(|step| start_login(&h.advance(Duration::from_millis(500))).map(|run| (step, run)))
+                .expect("quiet 結束後應開始 READY 再確認 probe")
+        };
+        let (steps, _) = probe_start(&mut rebooted());
+        let mut h = rebooted();
+        let lease = h.rpc(open_req("agent:a", f64::from(steps) * 0.5 + 1.0, "", false)).unwrap();
         assert_eq!(lease.get("soft_preempted"), Some(&PyValue::Bool(true)), "{lease:?}");
+        let (started_at, (epoch, fsm_gen)) = probe_start(&mut h);
+        assert_eq!(started_at, steps, "lease 不影響 probe 的開始時刻");
+        assert_eq!(h.core.state(), SessionState::Ready);
         h.input("line", QUEUED_LINE);
         assert_eq!(h.deferred_len("line"), QUEUED_LINE.len(), "probe 期間進 deferred");
         h.disconnect("line");
+        assert_eq!(h.core.active_lease().map(|lease| lease.owner.as_str()), Some("agent:a"), "lease 還沒到期");
         h.clock.advance(Duration::from_millis(1500)); // lease 過期，尚未投遞 Tick
         let mut req = agent_submit("echo T");
         req.trusted_human = true;

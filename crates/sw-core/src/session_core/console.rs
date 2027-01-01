@@ -1033,6 +1033,8 @@ impl SessionCore {
             self.orphan_inflight_reasons.insert(seq, reason.as_str());
         }
         let mut dropped = self.human.deferred_mut().invalidate_all();
+        // issue 485：標記隨暫存一起失效，不帶到下一次確認。
+        self.human.probe_raw_clients.clear();
         let stale = self.human.lane.drop_stale(epoch);
         let mut replays_dropped = 0usize;
         let mut lane_orphans: Vec<OrphanDrop> = Vec::new();
@@ -1277,7 +1279,7 @@ impl SessionCore {
         if self.human.lane.in_flight().is_some() {
             let kind = match hold {
                 Some(hold) => BacklogKind::Replay { hold },
-                None => BacklogKind::Input,
+                None => BacklogKind::RawInput,
             };
             self.push_backlog(BacklogItem { tag, payload, kind }, fx);
             return;
@@ -1344,12 +1346,16 @@ impl SessionCore {
             };
             match item.kind {
                 BacklogKind::Replay { hold } => self.emit_human_tx(item.tag, Some(hold), item.payload, fx),
-                BacklogKind::Input => {
+                kind @ (BacklogKind::Input | BacklogKind::RawInput) => {
                     if item.tag.input_epoch != self.generations.input_epoch {
                         self.warn_drop(&item.tag.client_id, "stale_epoch", item.tag.input_epoch, item.payload.len(), fx);
                         continue;
                     }
                     if !self.human.is_live(&item.tag.client_id, item.tag.client_lifetime) {
+                        continue;
+                    }
+                    if kind == BacklogKind::RawInput && self.lost_raw_input(&item.tag) {
+                        self.defer_raw_input(item.tag, &item.payload, fx);
                         continue;
                     }
                     self.route_console_input(
@@ -1370,6 +1376,30 @@ impl SessionCore {
     fn deferred_replay_context_open(&self) -> bool {
         let o = &self.human.ownership;
         self.foreground.is_none() && !o.admission_blocked && o.suspend_depth == 0 && o.suspended_owner.is_none()
+    }
+
+    /// issue 485：這筆輸入打字當時可直接輸入，現在已失去輸入權。已離線、延後移除中的 console 照 BC-28 處理，不算。
+    fn lost_raw_input(&self, tag: &HumanTxTag) -> bool {
+        self.human.ownership.peek_route(&tag.client_id) == InputRoute::Line
+            && !self.pending_console_removals.contains_key(&(tag.client_id.clone(), tag.client_lifetime))
+    }
+
+    /// 已擷取但沒送出的直接輸入轉入 deferred，context 允許就立刻回放。失去輸入權者（issue 485）：命令執行中或 suspend 時留給
+    /// 其結束時的回放點，不插進命令中間；其餘時候不一定還有回放點，立刻送出。
+    fn defer_raw_input(&mut self, tag: HumanTxTag, payload: &[u8], fx: &mut Vec<Effect>) {
+        let epoch = self.generations.input_epoch;
+        let o = &self.human.ownership;
+        let later_replay_point = o.admission_blocked || o.suspend_depth > 0;
+        let replay = self.immediate_replay_allowed(&tag.client_id)
+            || (!later_replay_point && self.lost_raw_input(&tag));
+        let cid = tag.client_id;
+        let outcome = self.human.deferred_mut().append_with_secret(
+            &cid, tag.client_lifetime, tag.input_epoch, epoch, payload, tag.secret_tx,
+        );
+        self.defer_outcome_warn(&cid, outcome, fx);
+        if replay && self.human.deferred_len_for(&cid) > 0 {
+            self.replay_client(&cid, fx);
+        }
     }
 
     /// D-15(4) 的「context 允許」：前景空閒且該 client 此刻會被路由為 Raw。
@@ -1471,22 +1501,7 @@ impl SessionCore {
                     self.restore_front(items);
                 } else if self.human.is_live(&cid, job.tag.client_lifetime) {
                     // Python send_bytes 第三個 defer 點：仍有效的 HumanRaw 轉入 deferred。
-                    let epoch = self.generations.input_epoch;
-                    let outcome = self
-                        .human
-                        .deferred_mut()
-                        .append_with_secret(
-                            &cid,
-                            job.tag.client_lifetime,
-                            job.tag.input_epoch,
-                            epoch,
-                            &job.payload,
-                            job.tag.secret_tx.clone(),
-                        );
-                    self.defer_outcome_warn(&cid, outcome, &mut fx);
-                    if self.human.deferred_len_for(&cid) > 0 && self.immediate_replay_allowed(&cid) {
-                        self.replay_client(&cid, &mut fx);
-                    }
+                    self.defer_raw_input(job.tag.clone(), &job.payload, &mut fx);
                 }
             }
         }
@@ -1589,6 +1604,9 @@ impl SessionCore {
                 .is_some_and(|(epoch, _)| f.active_epoch == Some(epoch))
         }) {
             let current_epoch = self.generations.input_epoch;
+            if self.human.ownership.peek_route(client_id) != InputRoute::Line {
+                self.human.probe_raw_clients.insert(client_id.to_string());
+            }
             let outcome = self
                 .human
                 .deferred_mut()
@@ -1605,6 +1623,8 @@ impl SessionCore {
         }
         if self.human.lane.is_busy_for(client_id) {
             // D-15(2)：同源順序
+            let raw = self.human.ownership.peek_route(client_id) != InputRoute::Line
+                || self.human.lane.has_raw_input_for(client_id);
             let seq = self.human.lane.next_seq();
             let tag = HumanTxTag {
                 seq,
@@ -1620,7 +1640,7 @@ impl SessionCore {
                 BacklogItem {
                     tag,
                     payload: bytes,
-                    kind: BacklogKind::Input,
+                    kind: if raw { BacklogKind::RawInput } else { BacklogKind::Input },
                 },
                 &mut fx,
             );
@@ -1645,6 +1665,7 @@ impl SessionCore {
             self.drop_stale_orphans(now, &mut fx);
         }
         let epoch = self.generations.input_epoch;
+        let typed_raw = std::mem::take(&mut self.human.probe_raw_clients);
         let items = self.human.take_replay(epoch);
         // issue 355（O4）：依原插入順序逐項路由；相鄰的孤兒輸入成批處理（孤兒不需 client 存活：raw 孤兒取得
         // D-22 hold，line 孤兒照 line 規則提交），在線 client 照既有 raw／line 路由。
@@ -1658,8 +1679,11 @@ impl SessionCore {
             let ClassifiedReplay {
                 replay, secret_tx, ..
             } = item;
-            match self.human.ownership.route_input(&replay.client_id, now) {
-                InputRoute::Raw { .. } => {
+            let route = self.human.ownership.route_input(&replay.client_id, now);
+            // issue 485：暫存期間可直接輸入、途中失去輸入權者也直接送出，不改走行編輯器。
+            let lost_raw = route == InputRoute::Line && typed_raw.contains(&replay.client_id);
+            match route {
+                _ if lost_raw || matches!(route, InputRoute::Raw { .. }) => {
                     if self.human.replay_hold.as_ref().is_some_and(|hold| hold.revoked) {
                         self.human.replay_after_revoked = true;
                         self.human

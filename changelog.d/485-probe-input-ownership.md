@@ -1,0 +1,5 @@
+---
+type: fix
+scope: console
+---
+在 console 打的字還在等候送出時，不會再因為別人接手而無聲消失（issue 485）。daemon 確認 READY 的幾秒內打的字、或前一段還在寫入時接著打的字，若這時有新的 console 連上或 human lease 被關閉，以前會卡住沒有人送出；現在照原順序送出一次。確認 READY 進行中，`session interactive-open` 一律回可重試的 `SESSION_INTERACTIVE_BUSY`，不再開出會打斷確認的 lease。

@@ -10132,8 +10132,9 @@ impl SessionCore {
                 Ok(self.selector_error("SESSION_NOT_READY")),
             )];
         }
-        if self.state == SessionState::Attached && self.login_run.is_some() {
-            // ATTACHED 救援 interactive lease 不能在 readiness run 中改變 owner 或排入另一條 UART TX。
+        if matches!(self.state, SessionState::Attached | SessionState::Ready) && self.login_run.is_some() {
+            // 救援 interactive lease 與 READY 確認途中的一般 lease（issue 485）都不能在 readiness run 中改變 owner 或排入另一條
+            // UART TX。
             return vec![Effect::Reply(reply, Ok(self.busy_reply()))];
         }
         // issue 364 R7：human 行在途時不開 agent lease（零 TX）；S5：卡住時放行，照下方既有分支處理。
