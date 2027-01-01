@@ -37,6 +37,9 @@ pub struct InteractiveLease {
     /// 被動等待段）以 allow_attached 開的 boot_interrupt lease。其間 READY 再確認、自動重探與 reboot 恢復都不起跑，結束後
     /// 才重新評估（R7）。只供 actor 內部判斷，不加入 LeaseContext 或任何 RPC/state 輸出。
     pub boot_interrupt: bool,
+    /// issue 499：這個 human lease 是為了操作還在板子上執行的程式（interactive 命令，或逾時升格的整行）。輸入權立刻給，同一個
+    /// console 排隊的整行照既有規則以 `SESSION_INTERACTIVE_BUSY` 結束，不送進那支程式。只供 actor 內部判斷。
+    pub for_running_program: bool,
 }
 
 impl InteractiveLease {
@@ -62,6 +65,7 @@ impl InteractiveLease {
             mirror_client_lifetime: None,
             preempted_tcp_mirror_lifetime: None,
             boot_interrupt: false,
+            for_running_program: false,
         }
     }
 

@@ -143,7 +143,7 @@ impl Walk {
                 _ => {}
             }
         }
-        // 行模式整行送出的命令，依受理順序。
+        // 行模式整行送出的命令，依開始執行的順序（受理後可能排在已暫存的輸入後面）。
         for record in self.h.reg.records_for_test() {
             let field = |key: &str| record.get(key).and_then(PyValue::as_str).unwrap_or_default().to_string();
             if let Some(console) = field("source").strip_prefix("human:") {
@@ -152,7 +152,7 @@ impl Walk {
                 if field("command").contains('S') {
                     self.bad.push(format!("命令紀錄出現密碼 {:?}", field("command")));
                 }
-                if self.seen.insert(cmd_id.clone()) {
+                if !field("started_at").is_empty() && self.seen.insert(cmd_id.clone()) {
                     let line = self.h.reg.submitted_command_for_test(&cmd_id).expect("受理過的命令");
                     self.sent.entry(console.to_string()).or_default().push_str(&format!("{line}\r"));
                 }
@@ -438,6 +438,14 @@ impl Walk {
                     lost_half_line.insert(text("client_id"));
                 }
                 *recorded.entry(text("client_id")).or_default() += bytes;
+            }
+        }
+        // 沒有開始就結束的命令（被拒、恢復時清掉）：命令紀錄本身就是說明。
+        for record in self.h.reg.records_for_test() {
+            let field = |key: &str| record.get(key).and_then(PyValue::as_str).unwrap_or_default().to_string();
+            if let Some(console) = field("source").strip_prefix("human:").filter(|_| !self.seen.contains(&field("cmd_id"))) {
+                let line = self.h.reg.submitted_command_for_test(&field("cmd_id")).expect("受理過的命令");
+                *recorded.entry(console.to_string()).or_default() += line.len() + 1;
             }
         }
         for (console, typed) in self.typed.clone() {

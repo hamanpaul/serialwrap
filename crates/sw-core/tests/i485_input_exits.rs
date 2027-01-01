@@ -1112,3 +1112,156 @@ fn i497_password_line_is_redacted_in_the_command_record() {
     h.input("c1", b"uptime\r");
     assert_eq!(lines_of(&h, "c1"), ["uptime"], "一般命令的紀錄不變");
 }
+
+// ---------------- issue 499：先打的整行還在排隊，後打的字不得先到板子 ----------------
+
+/// agent 有兩筆命令（一筆在跑、一筆排隊）時接上 c1，再打 `lines`；回傳在跑的那一筆。
+fn lines_behind_two_commands(h: &mut CoreHarness, kind: ConsoleTransportKind, lines: &[u8]) -> OpId {
+    let (_, fx) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 1")));
+    let running = op_of(&fx).expect("第一筆起跑");
+    let (reply, _) = h.rpc_full(SessionRequest::Submit(agent_submit("sleep 2")));
+    assert_eq!(reply.unwrap().get("ok").and_then(PyValue::as_bool), Some(true), "第二筆排隊");
+    if kind == ConsoleTransportKind::Pty {
+        h.attach_pty_console("c1", true);
+    } else {
+        h.connect_stream_console("c1", kind);
+    }
+    h.input("c1", lines);
+    running
+}
+
+/// c1 打的整行，依開始執行的順序。
+fn started_lines(h: &CoreHarness) -> Vec<String> {
+    h.reg
+        .records_for_test()
+        .into_iter()
+        .filter(|r| r.get("source").and_then(PyValue::as_str) == Some("human:c1") && r.get("started_at").and_then(PyValue::as_str).is_some())
+        .filter_map(|r| r.get("command").and_then(PyValue::as_str).map(str::to_string))
+        .collect()
+}
+
+fn owner(h: &CoreHarness) -> Option<String> {
+    h.core.human_console().ownership.interactive_owner.clone()
+}
+
+/// 兩行都跑完才取得直接輸入權；等候期間打的半行接在取得之後的下一次輸入前面，一個字都不先送。
+#[test]
+fn i499_typing_waits_for_queued_lines() {
+    for kind in [ConsoleTransportKind::Pty, ConsoleTransportKind::Com0com, ConsoleTransportKind::TcpTelnet] {
+        let mut h = core();
+        let mut op = lines_behind_two_commands(&mut h, kind, b"uptime\rdate\r");
+        h.input("c1", b"ec");
+        for expected in [vec![], vec!["uptime"], vec!["uptime", "date"]] {
+            let fx = finish(&mut h, op);
+            assert_eq!(human_txs(&fx), [], "{kind:?}：還有整行在排隊");
+            op = op_of(&fx).unwrap_or_else(|| panic!("{kind:?} {expected:?}：下一筆沒有起跑；lease={:?} 輸入權={:?} 紀錄={:?}", h.core.active_lease().map(|l| l.owner.clone()), owner(&h), h.reg.records_for_test()));
+            assert_eq!(started_lines(&h), expected, "{kind:?}");
+            assert_eq!(owner(&h), None, "{kind:?}");
+        }
+        let fx = finish(&mut h, op);
+        assert_eq!((human_txs(&fx), op_of(&fx)), (vec![], None), "{kind:?}");
+        assert_eq!(owner(&h).as_deref(), Some("human:c1"), "{kind:?}：排隊的都跑完就取得");
+        h.input("c1", b"ho\r");
+        assert_eq!(write_all(&mut h), "echo\r", "{kind:?}");
+    }
+}
+
+/// 等候期間接上的另一個 console 不會搶走輸入權。
+#[test]
+fn i499_later_console_does_not_take_the_turn() {
+    let mut h = core();
+    let op = lines_behind_two_commands(&mut h, ConsoleTransportKind::Com0com, b"date\r");
+    let op = op_of(&finish(&mut h, op)).expect("第二筆起跑");
+    stream(&mut h, "c2");
+    let op = op_of(&finish(&mut h, op)).expect("date 起跑");
+    finish(&mut h, op);
+    assert_eq!(owner(&h).as_deref(), Some("human:c1"));
+}
+
+/// 排隊的整行被取消：目前命令結束時就取得，不再等它。
+#[test]
+fn i499_cancelled_line_does_not_strand_the_console() {
+    let mut h = core();
+    let first = lines_behind_two_commands(&mut h, ConsoleTransportKind::Com0com, b"date\r");
+    let second = op_of(&finish(&mut h, first)).expect("第二筆起跑");
+    let record = h.reg.records_for_test().into_iter().find(|r| r.get("source").and_then(PyValue::as_str) == Some("human:c1")).expect("date 的紀錄");
+    h.reg.cancel(record.get("cmd_id").and_then(PyValue::as_str).unwrap(), "t");
+    finish(&mut h, second);
+    assert_eq!(owner(&h).as_deref(), Some("human:c1"));
+}
+
+/// 命令逾時，恢復時清掉排隊的整行：板子恢復後，定期掃描就取得輸入權，打的字直接送出。
+#[test]
+fn i499_line_flushed_by_recovery_does_not_strand_the_console() {
+    let h = rig();
+    let hung = h.submit_with("sleep 99", |req| req.timeout_s = 2.0);
+    h.wait_for("已寫出", |h| txs(h, 0).contains(&"sleep 99\n".to_string()));
+    connect(&h, "c1");
+    key(&h, "c1", b"date\r");
+    h.advance(secs(3));
+    for _ in 0..20 {
+        h.inject_rx(b"\r\n");
+        h.inject_rx(PROMPT);
+        h.advance(secs(1));
+    }
+    h.wait_done(&hung);
+    h.wait_for("READY", |h| h.get_state().get("state").and_then(PyValue::as_str) == Some("READY"));
+    scan(&h);
+    let from = h.wal_tx_payloads().len();
+    assert!(!txs(&h, 0).iter().any(|tx| tx.contains("date")), "前提：排隊的整行已清掉 {:?}", txs(&h, 0));
+    key(&h, "c1", b"x");
+    h.wait_for("直接送出", |h| typed_txs(h, from) == ["x"]);
+}
+
+/// 互動命令的那一行已送出。
+fn sent(h: &mut CoreHarness, op_id: OpId) {
+    let epoch = h.epoch();
+    h.feed(ControlEvent::OpFinished { op_id, epoch, outcome: OpOutcome::Sent { bytes: 1 }, after_rx_seq: None });
+}
+
+/// 整行打開互動程式，或逾時升格：排在後面的整行不送進那支程式，輸入權立刻給。
+#[test]
+fn i499_running_program_gets_the_keys_at_once() {
+    for (kind, line, timed_out) in [
+        (ConsoleTransportKind::Pty, "vi x", false),
+        (ConsoleTransportKind::Com0com, "vi x", false),
+        (ConsoleTransportKind::Pty, "sleep 99", true),
+        (ConsoleTransportKind::Com0com, "sleep 99", true),
+    ] {
+        let mut h = core();
+        let op = lines_behind_two_commands(&mut h, kind, format!("{line}\rdate\r").as_bytes());
+        let op = op_of(&finish(&mut h, op)).expect("第二筆起跑");
+        let op = op_of(&finish(&mut h, op)).expect("第一行起跑");
+        if timed_out {
+            let epoch = h.epoch();
+            h.feed(ControlEvent::OpFinished {
+                op_id: op,
+                epoch,
+                outcome: OpOutcome::PromptTimeout { stdout: String::new(), last_rx_wal_seq: None },
+                after_rx_seq: None,
+            });
+        } else {
+            sent(&mut h, op);
+        }
+        let what = format!("{kind:?} {line:?}");
+        assert_eq!(started_lines(&h), [line, "date"], "{what}：date 出列");
+        let date = h.reg.records_for_test().into_iter().find(|r| r.get("command").and_then(PyValue::as_str) == Some("date")).unwrap();
+        assert_eq!(date.get("error_code").and_then(PyValue::as_str), Some("SESSION_INTERACTIVE_BUSY"), "{what}");
+        assert_eq!(owner(&h).as_deref(), Some("human:c1"), "{what}");
+        h.input("c1", b"q");
+        assert_eq!(write_all(&mut h), "q", "{what}");
+    }
+}
+
+/// agent 自己排隊的命令不影響 agent lease 取得輸入權。
+#[test]
+fn i499_agent_lease_does_not_wait_for_its_own_commands() {
+    let mut h = core();
+    let mut interactive = agent_submit("top");
+    interactive.mode = "interactive".into();
+    let (_, fx) = h.rpc_full(SessionRequest::Submit(interactive));
+    let op = op_of(&fx).expect("互動命令起跑");
+    h.rpc(SessionRequest::Submit(agent_submit("date"))).unwrap();
+    sent(&mut h, op);
+    assert_eq!(owner(&h).as_deref(), Some("agent"));
+}
