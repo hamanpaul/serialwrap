@@ -1990,6 +1990,8 @@ entries:
     - cargo:sw-cli::daemon_log_cli::c2_relative_paths_keep_the_callers_directory
     - cargo:sw-cli::daemon_log_cli::c3_settings_that_are_not_paths_do_not_keep_the_callers_directory
     - cargo:sw-cli::daemon_log_cli::c4_missing_home_keeps_the_callers_directory
+    - cargo:sw-pal::process_ctl::spawn_daemon_detached_leaves_extra_handles_and_uses_cwd
+    - cargo:sw-pal::process_ctl::spawn_daemon_detached_uses_null_stdio_and_cwd
     owner_phase: P7
   bc:BC-59:
     nodeids:
