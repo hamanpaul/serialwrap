@@ -1973,6 +1973,14 @@ impl TestEnv {
         self
     }
 
+    /// 以 `FaultFs` 包住 fs；`copy_tree` 的目的地路徑含 `part` 時失敗（其餘目錄樹複製照常）。
+    pub fn with_fs_fault_copy_tree_into(mut self, part: &str) -> Self {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        faulty.fail_copy_tree_when_dest_contains(part);
+        self.fs = faulty;
+        self
+    }
+
     /// 以測試替身注入線上 profile 的讀取錯誤，不依賴檔案權限。
     pub fn with_fs_fault_read_suffix(self, suffix: &str) -> Self {
         self.with_fs_read_error_suffix(suffix, PalErrorKind::Io)

@@ -210,6 +210,11 @@
       "source": "Linux 實測估計（issue 500 新增，尚未在 Windows 插樁量測）",
       "status": "estimate"
     },
+    "sw-cli::test::i502_keep_own_skill": {
+      "seconds": 2.0,
+      "source": "Linux 實測估計（issue 502 新增，尚未在 Windows 插樁量測）",
+      "status": "estimate"
+    },
     "sw-cli::test::i505_start_after_stop": {
       "seconds": 1.0,
       "source": "Linux 實測估計（issue 505 新增，尚未在 Windows 插樁量測）",

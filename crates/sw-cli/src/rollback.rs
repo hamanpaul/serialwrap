@@ -735,10 +735,37 @@ fn read_skill_location(ctx: &CliCtx<'_>, path: &Path) -> Result<SkillLocation, S
     if !ctx.p.fs.is_dir(path) {
         return Err(format!("{} 不是目錄也不是連結", path.display()));
     }
-    let mut files = Vec::new();
-    collect_files(ctx, path, path, &mut files).map_err(|error| error.to_string())?;
-    let hashed = files.into_iter().map(|(relative, file)| hash_path(ctx, &file).map(|hash| (relative, hash)));
-    hashed.collect::<Result<_, _>>().map(SkillLocation::Directory).map_err(|error| error.to_string())
+    let mut files = BTreeMap::new();
+    read_directory_files(ctx, path, path, &mut files)?;
+    Ok(SkillLocation::Directory(files))
+}
+
+/// 逐一檢查目錄內的項目並記下每個檔案的雜湊。只有一般檔案與目錄、每個都讀得到、檔名都是 UTF-8 才算可以完整備份，
+/// 其餘（連結、特殊檔案、讀不到的檔案、無法以 UTF-8 表示的檔名）一律回 Err，訊息寫出路徑與原因。
+fn read_directory_files(ctx: &CliCtx<'_>, base: &Path, directory: &Path, files: &mut BTreeMap<String, String>) -> Result<(), String> {
+    let names = ctx.p.fs.list_dir(directory).map_err(|error| format!("無法列出 {}：{}", directory.display(), error.py_message))?;
+    for name in names {
+        let path = directory.join(&name);
+        let link = ctx.p.fs.read_link(&path).map_err(|error| format!("無法讀取 {}：{}", path.display(), error.py_message))?;
+        if link.is_some() {
+            return Err(format!("{} 是連結", path.display()));
+        }
+        if !ctx.p.fs.exists(&path) {
+            return Err(format!("{} 的檔名無法以 UTF-8 表示", path.display()));
+        }
+        if ctx.p.fs.is_dir(&path) {
+            read_directory_files(ctx, base, &path, files)?;
+        } else if ctx.p.fs.is_file(&path) {
+            // 逐段組出路徑：檔名本身可以含反斜線（Linux），不得當成分隔符號。
+            let parts = path.strip_prefix(base).unwrap_or(&path).components();
+            let relative = parts.map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            let hash = hash_path(ctx, &path).map_err(|error| format!("無法讀取 {}：{error}", path.display()))?;
+            files.insert(relative, hash);
+        } else {
+            return Err(format!("{} 不是一般檔案也不是目錄", path.display()));
+        }
+    }
+    Ok(())
 }
 
 fn skill_location_value(location: &SkillLocation) -> PyValue {
@@ -815,7 +842,8 @@ fn backup_assets(ctx: &mut CliCtx<'_>, partial: &Path, rolling_back_to: Option<&
                 ("installed".into(), PyValue::List(installed.iter().map(skill_location_value).collect())),
             ]))));
         }
-        Err(message) => cannot_back_up(ctx, message),
+        // 沒有完整備份就不記 skill_link：之後退回與自動還原都不碰它，升級也保留原樣（說明由換 skill 的那一步印出）。
+        Err(_) => {}
     }
     let record_path = partial.join(ASSETS_RECORD);
     write_json(ctx, &record_path, &PyValue::Dict(PyDict::from_pairs(document)))?;
@@ -824,19 +852,38 @@ fn backup_assets(ctx: &mut CliCtx<'_>, partial: &Path, rolling_back_to: Option<&
 }
 
 /// 記下 skill 位置的樣子；是目錄就整個複製進備份（可能有使用者自己的檔案，升級會把它換掉）。
+/// 複製完要核對：重新讀取副本與原目錄，雜湊都和動手前一致才算完整備份；不一致就移除不完整的副本。
 fn back_up_skill_location(ctx: &CliCtx<'_>, link: &Path, partial: &Path) -> Result<SkillLocation, String> {
     let before = read_skill_location(ctx, link)?;
     if matches!(before, SkillLocation::Directory(_)) {
         let target = partial.join("assets").join(SKILL_LOCATION);
         let result = ctx.p.fs.mkdirs(&partial.join("assets")).and_then(|()| ctx.p.fs.copy_tree(link, &target))
             .map_err(|error| format!("複製 {} 失敗：{}", link.display(), error.py_message))
-            .and_then(|()| sync_tree(ctx, &target).map_err(|error| error.to_string()));
+            .and_then(|()| sync_tree(ctx, &target).map_err(|error| error.to_string()))
+            .and_then(|()| {
+                let copy = read_skill_location(ctx, &target)?;
+                let original = read_skill_location(ctx, link)?;
+                if copy == before && original == before { Ok(()) } else { Err(format!("核對備份失敗：{} 的副本與原內容不一致", link.display())) }
+            });
         if let Err(message) = result {
             let _ = ctx.p.fs.remove_tree(&target);
             return Err(message);
         }
     }
     Ok(before)
+}
+
+/// 升級換 skill 位置前的決定：備份有記下它的樣子（完整備份）才照舊換掉，否則原封不動。
+fn skill_link_policy(ctx: &CliCtx<'_>, backup: &Path, link: &Path) -> crate::setup_cmd::SkillLinkPolicy {
+    use crate::setup_cmd::SkillLinkPolicy;
+    match read_asset_records(ctx, backup) {
+        Ok(Some(records)) if records.skill_location.is_some() => SkillLinkPolicy::Replace,
+        Ok(_) => SkillLinkPolicy::Keep(match read_skill_location(ctx, link) {
+            Err(reason) => format!("無法完整備份（{reason}）"),
+            Ok(_) => "無法完整備份（複製、同步或核對備份失敗）".to_string(),
+        }),
+        Err(reason) => SkillLinkPolicy::Keep(format!("無法確認備份的記錄（{reason}）")),
+    }
 }
 
 /// 備份沒有 assets.json（由先前版本建立）時回 `Ok(None)`。
@@ -892,24 +939,32 @@ fn put_asset(ctx: &CliCtx<'_>, item: &AssetItem, previous: Option<&[u8]>) -> Res
     Ok(())
 }
 
-/// 把 skill 位置整個換成動手前的樣子；已經一樣就不碰。先在旁邊建好、核對過才換，建不成就保留現況。
-fn put_skill_location(ctx: &CliCtx<'_>, link: &Path, backup: &Path, now: &SkillLocation, before: &SkillLocation) -> Result<(), String> {
+/// 把 skill 位置整個換成動手前的樣子；已經一樣就不碰。先在旁邊建好、核對過才換。
+/// 換的時候先把現有的內容改名到同一層的暫存名稱，新的就位之後才刪除；新的放不上去就把原本的改名回來，現況留在原處。
+/// 前一次當機留下的暫存，先清掉；當機停在兩次改名之間時，由既有的復原流程照備份還原。
+/// 原本是連結卻只能建立複製的目錄時，回傳要告知使用者的說明。
+fn put_skill_location(ctx: &CliCtx<'_>, link: &Path, backup: &Path, now: &SkillLocation, before: &SkillLocation) -> Result<Option<String>, String> {
     let source = backup.join("assets").join(SKILL_LOCATION);
     let stage = link.with_file_name(".serialwrap.restore.tmp");
+    let aside = link.with_file_name(".serialwrap.replaced.tmp");
     let failed = |error: sw_pal::traits::PalError| error.py_message;
-    // 前一次換到一半當機時會留下。
     ctx.p.fs.remove_tree(&stage).map_err(failed)?;
+    ctx.p.fs.remove_tree(&aside).map_err(failed)?;
     if now == before {
-        return Ok(());
+        return Ok(None);
     }
     let put = || {
+        let mut note = None;
         if *before != SkillLocation::Absent {
             ctx.p.fs.mkdirs(link.parent().unwrap_or(link)).map_err(failed)?;
         }
         match before {
             SkillLocation::Absent => {}
             SkillLocation::Link(target) => {
-                ctx.p.fs.symlink_or_copy_dir(&stage, target).map_err(|error| format!("無法連到 {}：{}", target.display(), error.py_message))?;
+                let kind = ctx.p.fs.symlink_or_copy_dir(&stage, target).map_err(|error| format!("無法連到 {}：{}", target.display(), error.py_message))?;
+                if kind == sw_pal::fs_ops::LinkKind::Copied {
+                    note = Some(format!("無法建立連結，{} 已改為複製的目錄（內容複製自原本的連結目標 {}）", link.display(), target.display()));
+                }
             }
             SkillLocation::Directory(_) => {
                 ctx.p.fs.copy_tree(&source, &stage).map_err(failed)?;
@@ -918,13 +973,25 @@ fn put_skill_location(ctx: &CliCtx<'_>, link: &Path, backup: &Path, now: &SkillL
                 }
             }
         }
-        if *now != SkillLocation::Absent {
-            ctx.p.fs.remove_tree(link).map_err(failed)?;
+        let moved_aside = *now != SkillLocation::Absent;
+        if moved_aside {
+            ctx.p.fs.replace(link, &aside).map_err(failed)?;
         }
         if *before != SkillLocation::Absent {
-            ctx.p.fs.replace(&stage, link).map_err(failed)?;
+            if let Err(error) = ctx.p.fs.replace(&stage, link) {
+                if moved_aside {
+                    if let Err(back) = ctx.p.fs.replace(&aside, link) {
+                        return Err(format!("{}；而且無法把原本的內容改名回來（在 {}）：{}", error.py_message, aside.display(), back.py_message));
+                    }
+                }
+                return Err(failed(error));
+            }
         }
-        Ok(())
+        if moved_aside {
+            // 新的已就位；舊的刪不掉不影響結果，下一次處理這個位置時會先清掉。
+            let _ = ctx.p.fs.remove_tree(&aside);
+        }
+        Ok(note)
     };
     put().map_err(|message| {
         let _ = ctx.p.fs.remove_tree(&stage);
@@ -939,8 +1006,9 @@ fn roll_back_skill_location(ctx: &mut CliCtx<'_>, link: &Path, backup: &Path, re
         Err(message) => return say_not_restored(ctx, &message),
     };
     if now == SkillLocation::Absent || record.installed.contains(&now) {
-        if let Err(message) = put_skill_location(ctx, link, backup, &now, &record.before) {
-            say_not_restored(ctx, &message);
+        match put_skill_location(ctx, link, backup, &now, &record.before) {
+            Ok(note) => say_copied(ctx, note),
+            Err(message) => say_not_restored(ctx, &message),
         }
         return;
     }
@@ -976,6 +1044,12 @@ fn roll_back_skill_location(ctx: &mut CliCtx<'_>, link: &Path, backup: &Path, re
         if let Err(message) = result {
             say_not_restored(ctx, &format!("{}：{message}", path.display()));
         }
+    }
+}
+
+fn say_copied(ctx: &mut CliCtx<'_>, note: Option<String>) {
+    if let Some(note) = note {
+        let _ = ctx.io.err_str(&format!("serialwrap setup: {note}\n"));
     }
 }
 
@@ -1045,7 +1119,10 @@ fn revert_assets(ctx: &mut CliCtx<'_>, backup: &Path) {
             if let Some(record) = &records.skill_location {
                 let link = &dirs.agents_skill_link;
                 let put = read_skill_location(ctx, link).and_then(|now| put_skill_location(ctx, link, backup, &now, &record.before));
-                problems.extend(put.err());
+                match put {
+                    Ok(note) => say_copied(ctx, note),
+                    Err(message) => problems.push(message),
+                }
             }
         }
         Err(message) => problems.push(message),
@@ -2645,7 +2722,10 @@ fn execute_change_with_restore(
     // 退回不寫入內嵌的 wrapper 與 skill，只處理 profile；那些檔案由備份換回（見 `roll_back_assets`）。
     let materialized = match restore_previous {
         Some(_) => crate::setup_cmd::materialize_profiles(ctx, &dirs, false).map(|_| ()),
-        None => crate::setup_cmd::materialize_assets(ctx, &dirs, false).map(|_| ()),
+        None => {
+            let policy = skill_link_policy(ctx, &backup.dir, &dirs.agents_skill_link);
+            crate::setup_cmd::materialize_assets_with(ctx, &dirs, false, policy).map(|_| ())
+        }
     };
     if let Err(error) = materialized {
         let failure = OpFailure {

@@ -461,14 +461,97 @@ pub(crate) fn materialize_profiles(
     Ok(profiles)
 }
 
+/// 這次要怎麼處理 agent 讀 skill 的位置（`~/.agents/skills/serialwrap`）。
+pub(crate) enum SkillLinkPolicy {
+    /// 同版本重跑 setup（沒有建立備份）：只在沒有使用者內容時換掉。
+    ReplaceWithoutUserContent,
+    /// 升級且備份已完整記下動手前的樣子：照舊換掉。
+    Replace,
+    /// 升級但沒有完整備份：原封不動；字串是原因。
+    Keep(String),
+}
+
+/// 回傳原因表示位置上有使用者內容：不存在或是連結都沒有；是目錄時，裡面每個檔案都要能在 data 目錄的 skill
+/// （這次改寫之前的內容）或內嵌的 skill 找到同名同內容的檔案才算沒有（空目錄、少了檔案也算）。
+fn user_content_reason(ctx: &CliCtx<'_>, link: &Path, data_skill: &Path) -> Option<String> {
+    match ctx.p.fs.read_link(link) {
+        Ok(Some(_)) => return None,
+        Ok(None) => {}
+        Err(error) => return Some(format!("無法讀取 {}：{}", link.display(), error.py_message)),
+    }
+    if !ctx.p.fs.exists(link) {
+        return None;
+    }
+    if !ctx.p.fs.is_dir(link) {
+        return Some(format!("{} 是一般檔案，不是 serialwrap 放的 skill", link.display()));
+    }
+    directory_user_content(ctx, link, link, data_skill)
+}
+
+fn directory_user_content(ctx: &CliCtx<'_>, base: &Path, directory: &Path, data_skill: &Path) -> Option<String> {
+    let names = match ctx.p.fs.list_dir(directory) {
+        Ok(names) => names,
+        Err(error) => return Some(format!("無法列出 {}：{}", directory.display(), error.py_message)),
+    };
+    for name in names {
+        let path = directory.join(&name);
+        match ctx.p.fs.read_link(&path) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Some(format!("{} 是連結", path.display())),
+            Err(error) => return Some(format!("無法讀取 {}：{}", path.display(), error.py_message)),
+        }
+        if !ctx.p.fs.exists(&path) {
+            return Some(format!("{} 的檔名無法以 UTF-8 表示", path.display()));
+        }
+        if ctx.p.fs.is_dir(&path) {
+            if let Some(reason) = directory_user_content(ctx, base, &path, data_skill) {
+                return Some(reason);
+            }
+        } else if ctx.p.fs.is_file(&path) {
+            let relative = path.strip_prefix(base).unwrap_or(&path);
+            let embedded_name = relative.components().map(|part| part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            let Ok(bytes) = ctx.p.fs.read(&path) else {
+                return Some(format!("{} 讀不到", path.display()));
+            };
+            let ours_before = ctx.p.fs.read(&data_skill.join(relative)).is_ok_and(|ours| ours == bytes);
+            let ours_embedded = crate::assets::SKILL_ASSETS
+                .iter()
+                .any(|asset| asset.rel.strip_prefix("skill/") == Some(embedded_name.as_str()) && asset.bytes == bytes.as_slice());
+            if !ours_before && !ours_embedded {
+                return Some(format!("{} 的內容不是 serialwrap 放的", path.display()));
+            }
+        } else {
+            return Some(format!("{} 不是一般檔案也不是目錄", path.display()));
+        }
+    }
+    None
+}
+
 pub fn materialize_assets(
     ctx: &mut CliCtx<'_>,
     dirs: &UserDirs,
     force: bool,
 ) -> Result<MaterializeReport, SetupError> {
+    materialize_assets_with(ctx, dirs, force, SkillLinkPolicy::ReplaceWithoutUserContent)
+}
+
+pub(crate) fn materialize_assets_with(
+    ctx: &mut CliCtx<'_>,
+    dirs: &UserDirs,
+    force: bool,
+    policy: SkillLinkPolicy,
+) -> Result<MaterializeReport, SetupError> {
     let profiles = materialize_profiles(ctx, dirs, force)?;
 
     let skill_dir = dirs.data.join("skill");
+    // 判斷要在改寫 data 目錄的 skill 之前做：要和「這次改寫之前的內容」比對。
+    let keep_reason = match policy {
+        SkillLinkPolicy::Replace => None,
+        SkillLinkPolicy::Keep(reason) => Some(reason),
+        SkillLinkPolicy::ReplaceWithoutUserContent => {
+            user_content_reason(ctx, &dirs.agents_skill_link, &skill_dir)
+        }
+    };
     ctx.p.fs.mkdirs(&skill_dir).map_err(|error| {
         SetupError::Io(format!(
             "建立 skill 目錄 {} 失敗：{}",
@@ -482,7 +565,22 @@ pub fn materialize_assets(
         };
         write_asset(ctx, &skill_dir.join(name), asset.bytes)?;
     }
-    let skill_link_kind = relink_skill(ctx, dirs, &skill_dir)?;
+    let skill_link_kind = match keep_reason {
+        None => relink_skill(ctx, dirs, &skill_dir)?,
+        Some(reason) => {
+            ctx.io
+                .err_str(&format!(
+                    "serialwrap setup: 保留 {}，未換成新版 skill：{reason}；要改用新版 skill，請把該目錄移走後再執行一次 serialwrap setup\n",
+                    dirs.agents_skill_link.display()
+                ))
+                .map_err(|error| SetupError::Io(format!("寫入 setup 診斷失敗：{error}")))?;
+            if ctx.p.fs.read_link(&dirs.agents_skill_link).ok().flatten().is_some() {
+                LinkKind::Symlink
+            } else {
+                LinkKind::Copied
+            }
+        }
+    };
 
     if let Ok(Some(target)) = ctx.p.fs.read_link(&dirs.legacy_agents_skill_link) {
         let target_text = target.to_string_lossy();
