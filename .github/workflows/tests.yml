@@ -853,6 +853,33 @@ jobs:
           SHARD_RESULT: ${{ needs.pytest-re2-shard.result }}
         run: python3 scripts/ci/shard_tests.py verify --env linux-re2 --scope re2 --shards 2 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 present --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
 
+  python-tests-passed:
+    # 兩輪 Python 測試都通過時，留下以實際測試內容（checkout 的 tree）命名的紀錄；推正式版 tag 時 release.yml 的 classify-tag
+    # 查同一個 tree，查得到就不重跑（issue 473）。不用狀態函式：任何一輪失敗、取消或略過，本 job 就不執行。
+    if: ${{ github.event_name == 'pull_request' && github.event.action != 'labeled' }}
+    needs: [pytest, pytest-re2]
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: ${{ github.workflow }}-python-tests-passed-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: content
+        run: |
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          echo "$tree" > "$RUNNER_TEMP/tree"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-tests-passed-${{ steps.content.outputs.tree }}
+          path: ${{ runner.temp }}/tree
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
   bridge-tools:
     if: github.event.action != 'labeled'
     runs-on: ubuntu-latest
