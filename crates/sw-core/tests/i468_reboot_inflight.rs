@@ -11,8 +11,8 @@
 //! - R4 先後：中止與逾時救援都由 session actor 決定，先到先贏。已中止就不發救援鍵；救援已開始就不再中止。
 //! - R5 結果：一般命令為 `COMMAND_ABORTED_IN_FLIGHT`，WAL META 帶 `reason: reboot`，capture 立即結束；reboot 命令為原本
 //!   「沒等到 prompt」的結果（`EXPECT_REBOOT`）。已取消的命令維持 `canceled`，不寫 META。
-//! - R6 之後：立刻送探測。命令執行期間人的輸入（暫存的按鍵、排隊的真人命令）等探測結束才送出；先送的話，探測的 Enter 會執行
-//!   打到一半的一行，或進到剛開始的程式。命令回報結束前剛好又收到 RX 時，探測不會立刻送；暫存的字照常送出，並算作剛打過字，沿用既有的 60 s 規則。
+//! - R6 之後：立刻送探測。命令執行期間人打的字原本就暫存著，等探測結束才送出；先送字的話，探測的 Enter 會執行打到一半的
+//!   一行。命令回報結束前剛好又收到 RX 時，探測不會立刻送；暫存的字照常送出，並算作剛打過字，沿用既有的 60 s 規則。
 //!
 //! 情況表：
 //!
@@ -22,7 +22,7 @@
 //! | A2 停在登入提示 | 同 A1 |
 //! | A3 background | 同 A1；capture 已結束，不含之後探測的輸出 |
 //! | A4 expect_reboot 的串接命令 | 以 `EXPECT_REBOOT` 結束並恢復 READY |
-//! | A5 佇列裡還有 agent 命令 | 得到 `AUTOBOOT_QUIET`，不送出 |
+//! | A5 佇列裡還有命令（agent、RPC 的真人命令、第二個 console 的互動命令） | 同命令逾時：`FLUSHED_BY_RECOVERY`，不送出 |
 //! | A6 同一份輸出切成 1／7／64 bytes 或整塊收到 | 結果都同 A1 |
 //! | A7 boot_done 之後又印了很多 log | 同 A1 |
 //! | A8 banner 與 boot_done 之間超過 RX 視窗（banner 已被裁掉） | 同 A1 |
@@ -46,7 +46,6 @@
 //! | H3 命令送出前 1 s 才打過字；那個 console 有沒有 human lease | 同 A1：那是重開前的 shell |
 //! | H4 停在登入提示時打了帳號 | 命令照常中止，探測結束後送出一次，之後不再送 Enter |
 //! | H5 同 H2，但中止之後、命令回報結束之前又收到 RX | 半行先送出，60 s 內不送 Enter |
-//! | H6 有真人命令在排隊：第二個 console 的互動命令、RPC 的真人命令（不論 source 寫法）；探測有沒有成功 | 探測期間不送；確認 READY 之後才執行，探測失敗則隨佇列沖刷結束 |
 //!
 //! 一律使用 FakeClock，只由測試推進；只等明確事件，實時上限只當安全網。
 
@@ -278,21 +277,37 @@ fn a4_expect_reboot_command_recovers_without_waiting_for_its_timeout() {
 }
 
 #[test]
-fn a5_queued_command_is_refused_not_sent() {
+fn a5_queued_commands_are_flushed_not_sent() {
+    for (command, source) in [("echo agent", "agent"), ("echo human", "human:cli"), ("echo human", "cli")] {
+        let h = rig();
+        let id = start(&h, "tail -f /tmp/x", |_| {});
+        let queued = h.submit_with(command, |req| {
+            req.source = source.into();
+            req.trusted_human = source != "agent";
+        });
+        assert_queued_line_is_flushed(&h, &id, command, source);
+        let record = h.wait_done(&queued);
+        assert_eq!(record["error_code"], PyValue::from("FLUSHED_BY_RECOVERY"), "{record:?}");
+    }
     let h = rig();
+    let _first = h.attach_pty_console("i468");
+    let second = h.attach_pty_console("second");
     let id = start(&h, "tail -f /tmp/x", |_| {});
-    let queued = h.submit_ok("echo queued");
+    second.push_input(b"vi /tmp/a\r");
+    h.settle("第二個 console 的互動命令已排隊");
+    assert_queued_line_is_flushed(&h, &id, "vi /tmp/a", "第二個 console");
+}
+
+fn assert_queued_line_is_flushed(h: &ActorRig, id: &str, command: &str, case: &str) {
     h.inject_rx(BANNER);
     h.inject_rx(BOOT_DONE);
     h.advance(Duration::from_secs(4));
-    assert_aborted(&h, &id);
-    let record = h.wait_done(&queued);
-    assert_eq!(record["error_code"], PyValue::from("AUTOBOOT_QUIET"), "{record:?}");
-    assert!(
-        !h.wal_tx_payloads().iter().any(|tx| tx == b"echo queued\n"),
-        "排隊的命令不得送到剛開機的主控台"
-    );
-    assert_ready_confirmed(&h);
+    assert_aborted(h, id);
+    assert_ready_confirmed(h);
+    h.advance(Duration::from_secs(10));
+    let line = [command.as_bytes(), b"\n"].concat();
+    let sent = h.wal_tx_payloads();
+    assert!(!sent.contains(&line), "{case}：不得送到剛開機的主控台：{sent:?}");
 }
 
 #[test]
@@ -806,57 +821,6 @@ fn h5_late_output_does_not_let_the_probe_execute_a_half_typed_line() {
     h.advance(Duration::from_secs(10));
     assert_ready_confirmed(&h);
 }
-#[test]
-fn h6_queued_human_commands_wait_for_the_probe() {
-    for (case, command, source) in [
-        ("第二個 console", "vi /tmp/a", ""),
-        ("RPC", "echo after", "human:cli"),
-        ("RPC，source 沒有 human: 字首", "echo after", "cli"),
-    ] {
-        for answered in [true, false] {
-            let h = rig();
-            let _first = source.is_empty().then(|| h.attach_pty_console("i468"));
-            let second = source.is_empty().then(|| h.attach_pty_console("second"));
-            let id = start(&h, "tail -f /tmp/x", |_| {});
-            if !answered {
-                h.dev.clear_replies();
-            }
-            let tx_before = tx_count(&h);
-            h.inject_rx(BANNER);
-            h.inject_rx(BOOT_DONE);
-            h.advance(Duration::from_secs(1));
-            let line = [command.as_bytes(), b"\n"].concat();
-            let queued = match &second {
-                Some(second) => {
-                    second.push_input(&[command.as_bytes(), b"\r"].concat());
-                    None
-                }
-                None => Some(h.submit_with(command, |req| {
-                    req.trusted_human = true;
-                    req.source = source.into();
-                })),
-            };
-            h.settle("真人命令已排隊");
-            h.advance(Duration::from_secs(3));
-            assert_aborted(&h, &id);
-            if answered {
-                h.wait_for("確認之後才執行", |h| tx_since(h, tx_before).contains(&line));
-                let sent = tx_since(&h, tx_before);
-                assert_eq!(sent[0], b"\n", "{case}：探測先送：{sent:?}");
-                assert_eq!(sent.last().unwrap(), &line, "{case}：{sent:?}");
-                assert_ready_confirmed(&h);
-            } else {
-                h.advance(Duration::from_secs(10));
-                let sent = tx_since(&h, tx_before);
-                assert!(!sent.contains(&line), "{case}：探測失敗就不送：{sent:?}");
-                if let Some(queued) = queued {
-                    assert_eq!(h.wait_done(&queued)["status"], PyValue::from("error"), "{case}");
-                }
-            }
-        }
-    }
-}
-
 /// R2 的判斷本身：逐行、由後往前。
 #[test]
 fn r2_evidence_is_read_line_by_line_from_the_end() {
