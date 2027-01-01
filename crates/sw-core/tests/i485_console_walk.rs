@@ -276,7 +276,13 @@ impl Walk {
                 let console = format!("c{}", self.next_console);
                 let pty = r.below(2) == 0;
                 if pty {
-                    self.h.attach_pty_console(&console, true);
+                    let reply = self.h.attach_pty_console(&console, true);
+                    if reply.get("ok") != Some(&PyValue::Bool(true)) {
+                        // lease 到期後還在結算時，新的連線回可重試的忙碌。
+                        assert_eq!(reply.get("error_code").and_then(PyValue::as_str), Some("SESSION_INTERACTIVE_BUSY"), "{reply:?}");
+                        self.log.push(format!("{console} 連線被拒：忙碌"));
+                        return;
+                    }
                 } else {
                     self.h.connect_stream_console(&console, ConsoleTransportKind::Com0com);
                 }
