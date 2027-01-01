@@ -1519,13 +1519,20 @@ impl HomeLookup for EnvHome<'_> {
     }
 }
 
-/// `SERIALWRAP_*` 之中不是路徑的變數（去掉前綴）。未列在這裡的一律當成可能是路徑：漏列只會沿用呼叫端的目錄，
+/// `SERIALWRAP_*` 之中不是路徑的變數。未列在這裡的一律當成可能是路徑：漏列只會沿用呼叫端的目錄，
 /// 不會讓 daemon 讀寫到別處的檔案。
 fn is_plain_setting(name: &str) -> bool {
     const NAMES: [&str; 7] = [
-        "LOG_LEVEL", "TCP_PORT", "SOCKET_MODE", "SOCKET_GROUP", "PREFERRED_COM", "AUTO_START_DAEMON", "RELEASE_BASE_URL",
+        "SERIALWRAP_LOG_LEVEL",
+        "SERIALWRAP_TCP_PORT",
+        "SERIALWRAP_SOCKET_MODE",
+        "SERIALWRAP_SOCKET_GROUP",
+        "SERIALWRAP_PREFERRED_COM",
+        "SERIALWRAP_AUTO_START_DAEMON",
+        "SERIALWRAP_RELEASE_BASE_URL",
     ];
-    const PREFIXES: [&str; 4] = ["DELEGATE_", "EVENT_", "MINICOM_", "ATTACH_"];
+    const PREFIXES: [&str; 4] =
+        ["SERIALWRAP_DELEGATE_", "SERIALWRAP_EVENT_", "SERIALWRAP_MINICOM_", "SERIALWRAP_ATTACH_"];
     NAMES.contains(&name) || name.ends_with("_BACKEND") || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
 }
 
@@ -1570,8 +1577,7 @@ pub(crate) fn background_daemon_cwd(
         .collect();
     let may_be_path = |name: &str| {
         let name = name.to_ascii_uppercase();
-        XDG_PATHS.contains(&name.as_str())
-            || name.strip_prefix("SERIALWRAP_").is_some_and(|setting| !is_plain_setting(setting))
+        XDG_PATHS.contains(&name.as_str()) || (name.starts_with("SERIALWRAP_") && !is_plain_setting(&name))
     };
     let values = argv
         .first()
