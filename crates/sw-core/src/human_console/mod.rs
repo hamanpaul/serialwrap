@@ -164,6 +164,10 @@ impl HumanConsoleState {
         self.deferred.has_orphan_of(client_id, lifetime)
     }
 
+    pub(crate) fn deferred_is_empty(&self) -> bool {
+        self.deferred.is_empty()
+    }
+
     /// issue 355：是否有孤兒輸入。
     pub(crate) fn deferred_has_orphans(&self) -> bool {
         self.deferred.earliest_orphan_at().is_some()

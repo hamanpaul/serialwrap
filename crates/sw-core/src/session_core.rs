@@ -11380,8 +11380,8 @@ impl SessionCore {
         // P6：前景命令 resume／admission 開放與 self-test resume 的回放（07 D-22 hold 建立於此）。
         self.command_fg_finish(&mut effects);
         self.self_test_suspend_end(suspended, &mut effects);
-        // lease 在 interactive-send 送完之前就關閉：關閉時前景還沒空出來，已離線者的整行這時才能補送。
-        if self.human.deferred_has_orphans() && self.deferred_replay_context_open() {
+        // lease 在 interactive-send 送完之前就關閉：關閉時前景還沒空出來，期間暫存的字這時才能補送。
+        if !self.human.deferred_is_empty() && self.deferred_replay_context_open() {
             self.replay_point(&mut effects);
         }
         self.attach_after_op_panic(panicked, epoch, &mut effects, now);

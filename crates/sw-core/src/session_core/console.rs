@@ -512,13 +512,13 @@ impl SessionCore {
 
     /// console 離線（斷線、detach、reap、prune、lease 失效的 stash client、延後移除完成）：該 client 的 deferred 依 O2
     /// 切開，完整行保留為孤兒輸入等原 replay 點送出，殘片立即丟棄並記錄（`client_gone_fragment`）。須在 ownership
-    /// 變更之前呼叫（line-buffer console 由當下的路由判定）；`line_console` 為 `Some` 時以呼叫端判定為準。
+    /// 變更之前呼叫（line-buffer console 由當下的路由判定）；`line_console` 為 `Some` 時以呼叫端判定為準。回傳丟棄的殘片長度。
     pub(super) fn orphan_client_input(
         &mut self,
         client_id: &str,
         line_console: Option<bool>,
         fx: &mut Vec<Effect>,
-    ) {
+    ) -> usize {
         // lease 失效的 stash client 不一定已離線：行編輯器的半行只在暫存裡有後半段時才一起結算，否則留著。
         let leaving = line_console.is_none();
         let line_console = line_console.unwrap_or_else(|| {
@@ -549,13 +549,13 @@ impl SessionCore {
         // V5：排隊中還有它的字時先不切，結算完（`finish_pending_console_removals`）再把行編輯器、暫存與排隊的字合起來切一次；
         // 先切會把前半行當殘片丟掉、後半行照樣送出。
         if lifetime.is_some_and(|lifetime| self.human.lane.has_backlogged_for(client_id, lifetime)) {
-            return;
+            return 0;
         }
         if leaving || self.human.deferred_len_for(client_id) > 0 {
             self.settle_line_leftover_on_leave(client_id, fx);
         }
         let Some(split) = self.human.deferred_mut().orphan_client(client_id, mark) else {
-            return;
+            return 0;
         };
         if split.fragment > 0 {
             let drop = OrphanDrop {
@@ -575,6 +575,7 @@ impl SessionCore {
             };
             self.record_orphan_drop(&drop, "deferred_overflow", fx);
         }
+        split.fragment
     }
 
     /// 放回暫存最前面；放不回去的（超過上限、輸入已作廢）逐筆記錄，不得無聲消失。
@@ -590,6 +591,12 @@ impl SessionCore {
         let Some(lifetime) = self.human.consoles.get(client_id).map(|console| console.client_lifetime) else {
             return;
         };
+        // issue 498：超長行還在丟棄，暫存裡到行終止符為止仍屬於那一行。沒有行終止符就整段是殘片，由後面的切割處理。
+        let stored = self.human.deferred_mut().bytes_for(client_id).to_vec();
+        if stored.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            let tail = self.skip_discarded(client_id, &stored, false, fx);
+            self.human.deferred_mut().drop_front(client_id, tail);
+        }
         let Some((line, secret_tx)) = self.take_line_leftover(client_id, fx) else {
             return;
         };
@@ -606,6 +613,24 @@ impl SessionCore {
             bytes: line,
         };
         self.put_back(vec![(ClassifiedReplay { replay, secret_tx, orphan: None }, input_epoch)], fx);
+    }
+
+    /// issue 498：`bytes` 開頭屬於超長、丟棄中的那一行的長度，並記錄丟棄（每行一筆）。
+    fn skip_discarded(&mut self, client_id: &str, bytes: &[u8], raw: bool, fx: &mut Vec<Effect>) -> usize {
+        let Some(console) = self.human.consoles.get_mut(client_id) else {
+            return 0;
+        };
+        let (len, record) = console.line.skip_discarded(bytes, raw);
+        if record {
+            let drop = OrphanDrop {
+                client_id: client_id.to_string(),
+                client_lifetime: console.client_lifetime,
+                input_epoch: self.generations.input_epoch,
+                bytes: len,
+            };
+            self.record_orphan_drop(&drop, "line_overflow", fx);
+        }
+        len
     }
 
     /// O6／O7：丟棄超過保留上限（`client_gone_expired`）或連線世代已改變（`connection_changed`）的孤兒輸入。
@@ -1278,6 +1303,9 @@ impl SessionCore {
             };
             if matches!(route, InputRoute::Raw { .. }) {
                 self.prepend_line_leftover(&replay.client_id, &mut replay.bytes, &mut secret_tx, fx);
+                if replay.bytes.is_empty() {
+                    continue;
+                }
                 // raw replay 取得 D-22 hold，確保 READY 後 agent 命令不會超車尚未送出的人工輸入。
                 self.submit_replays(vec![ClassifiedReplay { replay, secret_tx, orphan: None }], fx);
             } else {
@@ -1884,6 +1912,13 @@ impl SessionCore {
         secret_tx: &mut Option<SecretTx>,
         fx: &mut Vec<Effect>,
     ) {
+        let tail = self.skip_discarded(client_id, bytes, true, fx);
+        if tail > 0 {
+            bytes.drain(..tail);
+            if let Some(secret_tx) = secret_tx.as_mut() {
+                classify_raw_secret_range(bytes, secret_tx);
+            }
+        }
         let Some((mut line, line_secret)) = self.take_line_leftover(client_id, fx) else {
             return;
         };
@@ -1946,6 +1981,9 @@ impl SessionCore {
             InputRoute::DropFlash => self.drop_typed(client_id, lifetime, "flash", input_epoch, bytes.len(), fx),
             InputRoute::Raw { .. } if !queued_behind => {
                 self.prepend_line_leftover(client_id, &mut bytes, &mut secret_tx, fx);
+                if bytes.is_empty() {
+                    return;
+                }
                 self.lane_submit(client_id, lifetime, input_epoch, TxClass::HumanRaw, None, secret_tx, None, bytes, fx);
             }
             InputRoute::Raw { .. } | InputRoute::Line if queued_behind => {
@@ -2537,6 +2575,21 @@ impl SessionCore {
             self.profile.com
         );
         self.push_console_notice(&line);
+    }
+
+    /// issue 498：lease 期間暫存的半行已逾時丟棄（SC-31(b)）。前半行可能還在板子的輸入列上，只提醒打字的那個 console；daemon 不寫 UART。
+    pub(super) fn notify_stored_input_expired(&mut self, client_id: &str, fx: &mut Vec<Effect>) {
+        if !self.human.consoles.contains_key(client_id) || self.is_console_hidden(client_id) {
+            return;
+        }
+        let line = format!(
+            "\r\n[serialwrap] {} 等候期間打的字已逾時丟棄。板子上可能還留著前半行，按 Enter 前請先確認，或按 Ctrl-U 清除。\r\n",
+            self.profile.com
+        );
+        fx.push(Effect::ConsoleOut {
+            client_id: client_id.to_string(),
+            item: OutItem::Display { bytes: line.into_bytes(), iac_escaped: false },
+        });
     }
 
     /// 每個 console 一份 Display（塞住的 console 照 ring 規則丟最舊，不阻塞、不關閉 console）。

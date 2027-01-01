@@ -1235,6 +1235,23 @@ fn i485_lease_closed_during_a_send_releases_stored_input() {
     }
 }
 
+/// 同上，但在線的人那一行是開 lease 之前就在途、lease 關閉後才被擋下：send 一送完就補送，不必等下一次按鍵。
+#[test]
+fn i485_rejected_write_is_resent_when_the_send_ends() {
+    let mut h = core();
+    h.attach_pty_console("c1", true);
+    h.input("c1", b"ls\r");
+    let interactive_id = open_agent(&mut h);
+    let send = SessionRequest::InteractiveSend { interactive_id: interactive_id.clone(), data: "q".into(), encoding: "plain".into() };
+    let (_rx, fx) = h.rpc_deferred(send);
+    let op_id = op_of(&fx).expect("前提：send 在途");
+    h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+    reject(&mut h, FenceReject::OwnerMismatch);
+    assert_eq!(h.deferred_len("c1"), 3, "前提：send 還在途，被擋下的字先暫存");
+    sent(&mut h, op_id);
+    assert_eq!(write_all(&mut h), "ls\r");
+}
+
 /// lease 過期時還連著的人：期間暫存的字補送到一半被擋下，後來打的字還有兩段在寫入排隊。全部照打字順序送出。
 #[test]
 fn i485_later_typing_waits_for_own_interrupted_replay() {

@@ -207,6 +207,38 @@ fn i498_overflowed_tail_is_dropped_after_takeover() {
     assert!(rejected(&h)[0].1 > 0);
 }
 
+/// P10：取得直接輸入權之後，尾段在 agent lease 期間打、暫存著：補送時一樣丟棄，之後的行照常送出。
+#[test]
+fn i498_stored_tail_is_dropped_on_replay() {
+    for parts in [&[&b"ta"[..], b"il\r", b"ls\r"][..], &[b"tail\rls\r"]] {
+        let mut h = takeover_while_discarding();
+        h.clock.advance(secs(65));
+        let interactive_id = open_lease(&mut h);
+        for part in parts {
+            h.input("c2", part);
+        }
+        assert_eq!(h.deferred_len("c2"), 8, "前提：lease 期間的字暫存");
+        h.rpc(SessionRequest::InteractiveClose { interactive_id }).unwrap();
+        assert_eq!(uart(&h), "ls\r");
+        assert_eq!(reasons(&h), ["line_overflow"]);
+    }
+}
+
+/// P11：尾段只有一部分暫存著就隨輸入作廢清掉，丟棄狀態仍在：之後接著打的部分不執行。
+#[test]
+fn i498_discard_survives_a_dropped_tail() {
+    let mut h = takeover_while_discarding();
+    probe(&h, true);
+    h.input("c2", b"ta");
+    assert_eq!(h.deferred_len("c2"), 2, "前提：確認途中的字暫存");
+    h.invalidate(InvalidateReason::BootBanner);
+    probe(&h, false);
+    h.input("c2", b"il\r");
+    assert_eq!(uart(&h), "", "尾段不送出");
+    h.input("c2", b"ls\r");
+    assert_eq!(uart(&h), "ls\r");
+}
+
 /// P05：Ctrl-C、Ctrl-U 結束丟棄，這個按鍵本身照常送出，其後的字照常送出。
 #[test]
 fn i498_control_keys_end_the_discard() {
@@ -247,6 +279,18 @@ fn i498_discard_survives_an_epoch_change() {
     assert_eq!(uart(&h), "ls\r");
 }
 
+fn open_lease(h: &mut CoreHarness) -> String {
+    let opened = h
+        .rpc(SessionRequest::InteractiveOpen {
+            owner: "agent:a".into(),
+            timeout_s: 60.0,
+            command: String::new(),
+            allow_attached: false,
+        })
+        .unwrap();
+    opened.get("interactive_id").and_then(PyValue::as_str).expect("interactive_id").to_string()
+}
+
 /// 兩個 pty console：c1 取得直接輸入權並已寫出 `rm -rf /tmp/a`，c2 只是旁觀。agent 開 lease，c1 接著打 `during`，
 /// 經過 25 小時後 lease 關閉。回傳關閉 lease 的效果。
 fn expired_lease(during: &[u8]) -> (CoreHarness, Vec<Effect>, usize) {
@@ -257,15 +301,7 @@ fn expired_lease(during: &[u8]) -> (CoreHarness, Vec<Effect>, usize) {
     h.input("c1", b"rm -rf /tmp/a");
     assert_eq!(uart(&h), "rm -rf /tmp/a", "前提：前半行已送到板子");
     h.clock.advance(secs(65));
-    let opened = h
-        .rpc(SessionRequest::InteractiveOpen {
-            owner: "agent:a".into(),
-            timeout_s: 60.0,
-            command: String::new(),
-            allow_attached: false,
-        })
-        .unwrap();
-    let interactive_id = opened.get("interactive_id").and_then(PyValue::as_str).expect("interactive_id").to_string();
+    let interactive_id = open_lease(&mut h);
     h.input("c1", during);
     assert_eq!(h.deferred_len("c1"), during.len(), "前提：lease 期間的字暫存");
     assert_eq!(uart(&h), "rm -rf /tmp/a", "前提：lease 期間沒有寫 UART");

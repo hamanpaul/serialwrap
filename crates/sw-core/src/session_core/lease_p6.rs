@@ -204,7 +204,9 @@ impl SessionCore {
         let mut fx = Vec::new();
         if let Some(cid) = post.dropped_stash_client.as_deref() {
             // issue 355（O8）：stash 未還原的 client 照離線處理（O2、O5）；其 deferred 來自 raw 擷取。
-            self.orphan_client_input(cid, Some(false), &mut fx);
+            if self.orphan_client_input(cid, Some(false), &mut fx) > 0 {
+                self.notify_stored_input_expired(cid, &mut fx);
+            }
         }
         let resumed = self.resume_human();
         if post.clear_owner_after_resume {
