@@ -14,6 +14,9 @@ pub struct OwnershipState {
     pub suspend_depth: u32,
     pub last_human_input_at: Option<Mono>,
     pub flash_mode: bool,
+    /// issue 501：`flash_mode` 為真時，處於認線探測窗口（尚未確認是這條線）；FLASHING 為 false。
+    /// 探測中打的字先暫存（`Defer`），燒錄中的字丟棄（`DropFlash`）。只設 `flash_mode` 時一律視為燒錄中。
+    pub flash_probe: bool,
 }
 
 /// `_handle_console_rx` 步驟 2～5 的路由結果。
@@ -173,10 +176,11 @@ impl OwnershipState {
         }
     }
 
-    /// bridge.stop：清 owner／pending／suspend／depth／agent_active／admission；保留 flash_mode。
+    /// bridge.stop：清 owner／pending／suspend／depth／agent_active／admission；保留 flash_mode／flash_probe。
     pub fn reset_for_stop(&mut self) {
         *self = OwnershipState {
             flash_mode: self.flash_mode,
+            flash_probe: self.flash_probe,
             ..OwnershipState::default()
         };
     }
@@ -193,7 +197,8 @@ impl OwnershipState {
     /// 與 `route_input` 相同的判定，但不更新任何狀態（D-15(4) 的回放條件用）。
     pub fn peek_route(&self, client_id: &str) -> InputRoute {
         if self.flash_mode {
-            return InputRoute::DropFlash;
+            // issue 501：探測窗口暫存，之後由探測結束的回放點取出；確認燒錄才作廢。
+            return if self.flash_probe { InputRoute::Defer } else { InputRoute::DropFlash };
         }
         let me = format!("human:{client_id}");
         if self.interactive_owner.as_deref() == Some(me.as_str()) {
