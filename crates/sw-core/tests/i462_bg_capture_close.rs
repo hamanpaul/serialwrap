@@ -274,6 +274,11 @@ fn i462_other_session_unaffected() {
     let com1_profile = SHELL_PROFILE.replace("COM0", "COM1");
     let h0 = ActorRig::new_with_bg_index(SHELL_PROFILE, |_| {}, index.clone()).ready();
     let h1 = ActorRig::new_with_bg_index(&com1_profile, |_| {}, index.clone()).ready();
+    // 各 rig 的 cmd_id 序列相同；COM1 先跑一筆 line 命令錯開編號，避免共用索引的鍵相撞。
+    h1.dev
+        .on_tx_reply(b"pre\n", format!("pre\r\nx\r\n{PROMPT}").as_bytes());
+    let pre = h1.submit_ok("pre");
+    h1.wait_done(&pre);
     let a0 = bg_done(&h0, "bg0");
     log_tick(&h0, 0);
     let a1 = bg_done(&h1, "bg1");

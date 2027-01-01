@@ -248,6 +248,8 @@ WAL 寫入為 best effort，失敗時沿既有健康與 loss 回報；輪替、�
 
    已擷取的 RX（經 `clean_text`）保留在 background capture chunks，應以 `command.result_tail`（`serialwrap cmd result-tail --cmd-id`）讀回；`command.get` 的 `stdout` 為空，不含此段輸出。
 
+   background capture 在 RX 靜默滿 `quiet_window_s` 時結束；Rust 1.0.0 之後的版本起，同一 session 的下一筆命令（任何模式）開始時也會立即結束先前的擷取（之前只有非 background 命令如此），詳見 `docs/serialwrap-spec.md` §6.2。
+
 passthrough 未命中完成條件時，不送 Ctrl-C（`\x03`）與 Ctrl-D（`\x04`）、不轉
 `ATTACHED`、不 force recover，session 維持 `READY`；`reboot` 命令不套用特例。
 `file push`／`file pull` 對 passthrough（任何 state）回 `PROFILE_NOT_COMMAND_CAPABLE`

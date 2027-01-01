@@ -440,6 +440,17 @@ DUT 移除時會釋放 console handle 並取消尚未到期或仍在開啟中的
 
 背景結果不是由 agent 直接 parse raw WAL，而是由 daemon 維護 capture 狀態與 chunk 邊界。
 
+#### Background capture 何時結束（issue 462）
+
+擷取在下列任一條件成立時結束（有 `error_code` 者為 `error`，其餘為 `done`）：
+
+- RX 靜默滿 `quiet_window_s`（預設 2 秒）；
+- 同一 session 的下一筆命令真正開始執行（不論 `line`、`background`、`interactive`、`reboot`）。開始前已收到的輸出留在舊擷取，開始之後的輸出（含新命令的回顯）不進舊擷取；命令在開始前被拒絕、取消或沖刷時，不結束先前的擷取。
+
+Rust 1.0.0 之後的版本起，「下一筆命令開始」這一條也適用於 background 命令；之前只有非 background 的命令會結束先前的擷取。因此每個 session 同時最多一份 active 擷取，全域 64 份上限才能淘汰已結束者。沒有下一筆命令時行為不變：console 持續有輸出就保持 active 並繼續收錄（例如 `cmd &` 每秒印一行的長時間工作），沒有總時限。
+
+需要完整收錄長時間背景工作的輸出時，期間不要對同一 COM 送其他命令，或把輸出導到檔案。
+
 #### Background capture 建立前的 fallback
 
 background 命令送出後，prompt 回來之前（capture 尚未建立），若 agent 立即呼叫 `command.result_tail` 或 `result.tail`，daemon 會回傳 pre-capture sentinel：
