@@ -5356,7 +5356,6 @@ impl crate::legacy_handoff::LegacyPersist for JournalPersist<'_> {
     }
 }
 
-/// OD-48 D6：legacy 停止後的失敗，在報告加上 `legacy_daemon_stopped`、`restored` 與啟動指令。
 /// issue 500：原本的 daemon 已由這次動作停止、還沒切換版本（journal 步驟在 `EntriesSwitching` 之前）就失敗時的收尾。
 ///
 /// - legacy daemon 已停止，或動作開始前 daemon 就沒有在執行：只撤銷自動啟動的暫停（R2／R3，legacy 照舊附啟動方式）。
@@ -5435,6 +5434,7 @@ fn note_daemon_left_stopped(detail: &mut PyDict, mode: &SupervisionMode, why: &s
     detail.insert("message_detail", str_value(why));
 }
 
+/// OD-48 D6：legacy 停止後的失敗，在報告加上 `legacy_daemon_stopped`、`restored` 與啟動指令。
 fn annotate_legacy(report: &mut UpdateReport, legacy: Option<&crate::legacy_handoff::LegacyStopped>, original_mode: &SupervisionMode, restored: bool) {
     if let Some(legacy) = legacy {
         crate::legacy_handoff::annotate_failure(&mut report.detail, true, restored, original_mode, &legacy.argv);
