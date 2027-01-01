@@ -360,11 +360,16 @@ impl SessionCore {
 
     /// admission 切換只寫 `fence.human_admission_blocked`，不動 `owner_gen`（D-02）；回 true＝此刻回放。
     fn set_human_admission(&mut self, allowed: bool) -> bool {
+        let waiting = self.take_waiting_owner();
         let before = self.human.ownership.interactive_owner.clone();
         let crate::human_console::HumanConsoleState {
             consoles, ownership, ..
         } = &mut self.human;
         let replay = ownership.set_admission(allowed, &|c| consoles.contains_key(c));
+        ownership.pending_owner = waiting.or(ownership.pending_owner.take());
+        if let Some(lease) = self.lease.as_mut().filter(|lease| ownership.interactive_owner.as_ref() == Some(&lease.owner)) {
+            lease.for_running_program = false;
+        }
         self.deps
             .fence
             .with(|f| f.human_admission_blocked = !allowed);
@@ -373,13 +378,53 @@ impl SessionCore {
         replay
     }
 
+    /// issue 499：`owner` 是 console，而且它以行模式打的整行還在排隊。這時不給直接輸入權，否則之後打的字會比那幾行先到板子、
+    /// 混成一行。lease 是為了操作執行中的程式時例外：要能立刻輸入。
+    pub(super) fn queued_lines_go_first(&self, owner: &str) -> bool {
+        let Some(console) = owner.strip_prefix("human:") else {
+            return false;
+        };
+        if self.lease.as_ref().is_some_and(|lease| lease.for_running_program && lease.owner == owner) {
+            return false;
+        }
+        self.queue.iter().chain(self.replay_parked.iter()).any(|queued| {
+            matches!(&queued.req.origin, SubmitOrigin::HumanConsole { client_id } if client_id == console)
+                && self.deps.registry.is_outstanding(&queued.cmd_id)
+        })
+    }
+
+    /// 等輸入權的人還不能授予時先取出，授予動作做完再放回去繼續等。
+    fn take_waiting_owner(&mut self) -> Option<String> {
+        let owner = self.human.ownership.pending_owner.as_deref()?;
+        if self.queued_lines_go_first(owner) { self.human.ownership.pending_owner.take() } else { None }
+    }
+
+    /// issue 499：`req` 是這個 lease 的主人自己先打的整行，他還在等它跑完才取得直接輸入權：照排隊順序執行。
+    pub(super) fn is_line_awaited_by_lease_owner(&self, req: &SubmitReq) -> bool {
+        let owner = self.human.ownership.pending_owner.as_deref();
+        matches!(&req.origin, SubmitOrigin::HumanConsole { client_id } if owner == Some(format!("human:{client_id}").as_str()))
+            && self.lease.as_ref().is_some_and(|lease| !lease.for_running_program && Some(lease.owner.as_str()) == owner)
+    }
+
+    /// 排隊的整行被取消或清掉、沒有命令會再結束時，在定期掃描補授。
+    pub(super) fn grant_waiting_owner(&mut self) {
+        let o = &self.human.ownership;
+        if o.pending_owner.is_some() && !o.flash_mode && self.deferred_replay_context_open() && self.set_human_admission(true) {
+            let mut fx = Vec::new();
+            self.replay_point(&mut fx);
+            self.fx_buf.extend(fx);
+        }
+    }
+
     /// resume；回 true＝最外層，呼叫端把其餘狀態切換完之後要回放。
     pub(super) fn resume_human(&mut self) -> bool {
+        let waiting = self.take_waiting_owner();
         let before = self.human.ownership.interactive_owner.clone();
         let crate::human_console::HumanConsoleState {
             consoles, ownership, ..
         } = &mut self.human;
         let outer = ownership.resume(&|c| consoles.contains_key(c));
+        ownership.pending_owner = waiting.or(ownership.pending_owner.take());
         self.after_owner_change(before);
         outer
     }

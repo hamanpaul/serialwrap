@@ -10418,7 +10418,7 @@ impl SessionCore {
         let human = command.req.is_trusted_human();
         self.refresh_lease(now);
         if let Some(lease) = self.lease.as_ref() {
-            if mode != "interactive" && !(!human && lease.is_human()) {
+            if mode != "interactive" && !(!human && lease.is_human()) && !self.is_line_awaited_by_lease_owner(&command.req) {
                 let mut out = pydict! { "ok" => false, "error_code" => "SESSION_INTERACTIVE_BUSY" };
                 out.insert(
                     "interactive_session_id",
@@ -10605,7 +10605,13 @@ impl SessionCore {
                 // agent 的 lease 已由 `interactive_command_lease` 開好（issue 419）；可信 human 照舊在此換開。
                 let lease_id = match opened_lease.take() {
                     Some(id) => id,
-                    None => self.open_lease(&command.req.source, timeout, false, now),
+                    None => {
+                        let id = self.open_lease(&command.req.source, timeout, false, now);
+                        if let Some(lease) = self.lease.as_mut() {
+                            lease.for_running_program = true;
+                        }
+                        id
+                    }
                 };
                 effects.push(Effect::Notify(ManagerNote::InteractiveOpened {
                     sid: self.sid.clone(),

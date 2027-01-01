@@ -38,7 +38,7 @@ impl OwnershipState {
         }
         let changed = self.interactive_owner.as_deref() != owner;
         self.interactive_owner = owner.map(str::to_string);
-        if owner.is_none() {
+        if owner.is_none() || self.pending_owner.as_deref() == owner {
             self.pending_owner = None;
         }
         changed
@@ -115,14 +115,15 @@ impl OwnershipState {
         }
     }
 
-    /// TCP／com0com accept（`_accept_console_conn`，#134）。
+    /// TCP／com0com accept（`_accept_console_conn`，#134）。已有人在等輸入權時不搶。
     pub fn on_stream_accept(&mut self, client_id: &str) {
+        if self.pending_owner.is_some() {
+            return;
+        }
         let owner = format!("human:{client_id}");
         if self.interactive_owner.is_none() && self.suspend_depth == 0 {
             if self.admission_blocked {
-                if self.pending_owner.is_none() {
-                    self.pending_owner = Some(owner);
-                }
+                self.pending_owner = Some(owner);
             } else {
                 self.interactive_owner = Some(owner);
             }

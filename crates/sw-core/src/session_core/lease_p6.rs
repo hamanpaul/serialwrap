@@ -545,7 +545,11 @@ impl SessionCore {
         if let Some(l) = self.lease.as_mut() {
             l.peer_lost_at = None;
         }
-        let owner_ok = self.lease.as_ref().map(|l| l.owner.clone()) == self.human.ownership.interactive_owner;
+        let ownership = &self.human.ownership;
+        let lease_owner = self.lease.as_ref().map(|l| l.owner.as_str());
+        // issue 499：輸入閘門已開、還在等自己排隊的整行跑完的人，lease 照樣是他的。
+        let waiting = !ownership.admission_blocked && ownership.pending_owner.as_deref() == lease_owner;
+        let owner_ok = waiting || lease_owner == ownership.interactive_owner.as_deref();
         let check = rpc || (self.human.ownership.suspend_depth == 0 && !self.human.ownership.admission_blocked);
         if check && !owner_ok {
             self.close_lease_p6(false);
@@ -610,6 +614,7 @@ impl SessionCore {
     }
 
     fn self_heal(&mut self, now: Mono) {
+        self.grant_waiting_owner();
         let o = &self.human.ownership;
         if o.interactive_owner.is_some() || o.suspended_owner.is_some() || o.agent_active || o.flash_mode {
             return;
@@ -640,7 +645,7 @@ impl SessionCore {
             return;
         }
         let owner = format!("human:{primary}");
-        if !self.human.ownership.try_grant_if_idle(&owner) {
+        if self.queued_lines_go_first(&owner) || !self.human.ownership.try_grant_if_idle(&owner) {
             return;
         }
         // grant 屬 owner 變更（arch §5.3）；lease 只補記錄，不再 set_interactive_owner（`_record_self_heal_lease_locked`）。
@@ -1159,14 +1164,17 @@ impl SessionCore {
             return Err(pydict! { "ok" => false, "error_code" => "SESSION_INTERACTIVE_BUSY" });
         }
         self.refresh_lease_p6(now);
+        // Python `owner=source`：console 為 `human:<client_id>`；可信 RPC 為保存的正規化 source（bare human → `human:cli`）。
+        let source = match (&self.fg_origin, &self.fg_source) {
+            (Some(SubmitOrigin::HumanConsole { client_id }), _) => format!("human:{client_id}"),
+            (_, Some(source)) if self.fg_trusted_human => source.clone(),
+            _ => "human:".to_string(),
+        };
         if self.lease.is_none() {
-            // Python `owner=source`：console 為 `human:<client_id>`；可信 RPC 為保存的正規化 source（bare human → `human:cli`）。
-            let source = match (&self.fg_origin, &self.fg_source) {
-                (Some(SubmitOrigin::HumanConsole { client_id }), _) => format!("human:{client_id}"),
-                (_, Some(source)) if self.fg_trusted_human => source.clone(),
-                _ => "human:".to_string(),
-            };
             self.open_lease(&source, timeout_s, false, now);
+        }
+        if let Some(lease) = self.lease.as_mut().filter(|lease| lease.owner == source) {
+            lease.for_running_program = true;
         }
         Ok(self.lease.as_ref().map(|l| l.interactive_id.clone()).unwrap_or_default())
     }
