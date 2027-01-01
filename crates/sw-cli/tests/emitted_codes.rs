@@ -212,6 +212,8 @@ fn is_forbidden_code_literal(s: &str) -> bool {
                 | "SUDO_USER"
                 | "XDG_CONFIG_HOME"
                 | "XDG_DATA_HOME"
+                | "XDG_RUNTIME_DIR"
+                | "XDG_STATE_HOME"
                 | "DEFAULT"
         )
     {

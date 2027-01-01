@@ -11,6 +11,7 @@ use sw_proto::error_codes::ErrorCode;
 use sw_proto::pycompat::py_truthy;
 use sw_proto::pyjson::{PyDict, PyInt, PyValue};
 use sw_proto::pypath::{self, HomeLookup, PathFlavor};
+use sw_proto::runtime_paths::EnvSnapshot;
 use sw_proto::yaml11::{py_str_of, py_truthy_of};
 
 use crate::argparse::{ArgValue, Namespace};
@@ -214,7 +215,7 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
         "--socket".to_string(),
         socket.clone(),
         "--lock".to_string(),
-        lock,
+        lock.clone(),
     ]);
     let env_files = resolve_daemon_start_env_files(ctx, &profile_dir);
     let (daemon_env, loaded_env_files) = match load_daemon_env(ctx, &env_files) {
@@ -253,7 +254,8 @@ fn run_daemon_start_on_demand(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
             .unwrap_or(1) as i32;
     }
 
-    let child = match ctx.p.process.spawn_daemon(&cmd, &daemon_env, true) {
+    let daemon_cwd = background_daemon_cwd(ctx, &cmd, &[&profile_dir, &lock, &socket], &daemon_env);
+    let child = match ctx.p.process.spawn_daemon_in(&cmd, &daemon_env, true, daemon_cwd.as_deref()) {
         Ok(child) => child,
         Err(spawn_error) => {
             let resp = error(ErrorCode::DaemonExited, &spawn_error.py_message);
@@ -1517,6 +1519,85 @@ impl HomeLookup for EnvHome<'_> {
     }
 }
 
+/// `SERIALWRAP_*` 之中不是路徑的變數。未列在這裡的一律當成可能是路徑：漏列只會沿用呼叫端的目錄，
+/// 不會讓 daemon 讀寫到別處的檔案。
+fn is_plain_setting(name: &str) -> bool {
+    const NAMES: [&str; 7] = [
+        "SERIALWRAP_LOG_LEVEL",
+        "SERIALWRAP_TCP_PORT",
+        "SERIALWRAP_SOCKET_MODE",
+        "SERIALWRAP_SOCKET_GROUP",
+        "SERIALWRAP_PREFERRED_COM",
+        "SERIALWRAP_AUTO_START_DAEMON",
+        "SERIALWRAP_RELEASE_BASE_URL",
+    ];
+    const PREFIXES: [&str; 4] =
+        ["SERIALWRAP_DELEGATE_", "SERIALWRAP_EVENT_", "SERIALWRAP_MINICOM_", "SERIALWRAP_ATTACH_"];
+    NAMES.contains(&name) || name.ends_with("_BACKEND") || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// 值不受工作目錄影響：空值、TCP endpoint 或絕對路徑。以原字串判斷（daemon 也不去頭尾空白）；`~` 開頭的值不算，
+/// 因為不是每個設定都會展開它。Windows 的 `\\dir` 隨目前磁碟機改變，必須有磁碟機代號或是 UNC 路徑。
+fn independent_of_cwd(flavor: PathFlavor, value: &str) -> bool {
+    if value.is_empty() || value.starts_with("tcp://") {
+        return true;
+    }
+    let path = value.strip_prefix("unix://").unwrap_or(value);
+    // 主機視為絕對者必定固定；真實平台與 `flavor` 的判定相同，只有跨主機模擬時有差（同 `absolute_path`）。
+    if Path::new(path).is_absolute() {
+        return true;
+    }
+    let path = path.as_bytes();
+    let slash = |index: usize| matches!(path.get(index), Some(b'/' | b'\\'));
+    match flavor {
+        PathFlavor::Posix => path.first() == Some(&b'/'),
+        PathFlavor::Windows => {
+            (slash(0) && slash(1))
+                || (path.first().is_some_and(u8::is_ascii_alphabetic) && path.get(1) == Some(&b':') && slash(2))
+        }
+    }
+}
+
+/// 背景 daemon 的工作目錄：使用者家目錄（與 systemd user service 相同），不沿用呼叫端的目錄，
+/// 否則 daemon 停止前那個目錄無法刪除（Windows）或卸載（issue 487）。
+///
+/// 執行檔、`paths`（`--profile-dir` 等參數）或 daemon 會讀的路徑變數只要有一個不是絕對路徑，就沿用呼叫端的目錄：
+/// 這些路徑由 daemon 再解析一次，換目錄會指到別處。家目錄不存在時也沿用。
+pub(crate) fn background_daemon_cwd(
+    ctx: &CliCtx<'_>,
+    argv: &[String],
+    paths: &[&str],
+    env: &[(OsString, OsString)],
+) -> Option<PathBuf> {
+    const XDG_PATHS: [&str; 4] = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR"];
+    let flavor = path_flavor(ctx);
+    let pairs: Vec<(String, String)> = env
+        .iter()
+        .map(|(name, value)| (name.to_string_lossy().into_owned(), value.to_string_lossy().into_owned()))
+        .collect();
+    let may_be_path = |name: &str| {
+        let name = name.to_ascii_uppercase();
+        XDG_PATHS.contains(&name.as_str()) || (name.starts_with("SERIALWRAP_") && !is_plain_setting(&name))
+    };
+    let values = argv
+        .first()
+        .map(String::as_str)
+        .into_iter()
+        .chain(paths.iter().copied())
+        .chain(pairs.iter().filter(|(name, _)| may_be_path(name)).map(|(_, value)| value.as_str()));
+    if values.into_iter().any(|value| !independent_of_cwd(flavor, value)) {
+        return None;
+    }
+    // 以 daemon 的環境取家目錄：env 檔可以改寫 `HOME`／`USERPROFILE`，要和 daemon 展開 `~` 的結果一致。
+    let daemon_env = match flavor {
+        PathFlavor::Windows => EnvSnapshot::from_pairs_fold_upper(pairs),
+        PathFlavor::Posix => EnvSnapshot::from_pairs(pairs),
+    };
+    let home = pypath::expanduser(flavor, "~", &daemon_env, &EnvHome(ctx.p.env.as_ref()));
+    (!home.is_empty() && independent_of_cwd(flavor, &home) && ctx.p.fs.is_dir(Path::new(&home)))
+        .then(|| PathBuf::from(home))
+}
+
 fn expand_user(ctx: &CliCtx<'_>, value: &str) -> String {
     pypath::expanduser(
         path_flavor(ctx),
@@ -1604,6 +1685,33 @@ fn dict_str<'a>(dict: &'a PyDict, key: &str) -> Option<&'a str> {
 /// 退役 manifest 一律跳過第 3 步（manifest runtime ＋ `-I -B -m sw_core.daemon`），即使被竄改而帶有
 /// runtime；第 1、2 步不變，都不可用時沿用既有 `DaemonLocateError::NotFound`
 /// （CLI 映射為 `DAEMON_BINARY_NOT_FOUND`，不新增錯誤碼）。只使用現有函式與型別，於執行期斷言。
+#[cfg(test)]
+mod cwd_rule_tests {
+    use super::*;
+
+    #[test]
+    fn only_paths_with_a_fixed_root_are_independent_of_the_working_directory() {
+        for (flavor, value, expected) in [
+            (PathFlavor::Posix, "", true),
+            (PathFlavor::Posix, "/run/sw.sock", true),
+            (PathFlavor::Posix, "unix:///run/sw.sock", true),
+            (PathFlavor::Posix, "tcp://127.0.0.1:48700", true),
+            (PathFlavor::Posix, " /run/sw.sock", false),
+            (PathFlavor::Posix, "~/wal", false),
+            (PathFlavor::Posix, "unix://sw.sock", false),
+            (PathFlavor::Windows, r"C:\sw\state", true),
+            (PathFlavor::Windows, "d:/sw/state", true),
+            (PathFlavor::Windows, r"\\server\share\sw", true),
+            // 隨目前磁碟機或該磁碟機的目前目錄改變。
+            (PathFlavor::Windows, r"\sw\state", false),
+            (PathFlavor::Windows, r"C:state", false),
+            (PathFlavor::Windows, "state", false),
+        ] {
+            assert_eq!(independent_of_cwd(flavor, value), expected, "{flavor:?} {value:?}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod retired_tests {
     use super::*;

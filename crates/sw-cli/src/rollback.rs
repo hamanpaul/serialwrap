@@ -4507,7 +4507,10 @@ fn spawn_daemon(ctx: &mut CliCtx<'_>, root: &InstallRoot, endpoint: &str) -> Res
     let env_files = crate::commands::daemon_cmd::resolve_daemon_start_env_files(ctx, &profile_dir);
     let (daemon_env, _) = crate::commands::daemon_cmd::load_daemon_env(ctx, &env_files)
         .map_err(|failure| format!("無法載入 daemon 環境 {}：{}", failure.path, failure.message))?;
-    ctx.p.process.spawn_daemon(&argv, &daemon_env, true)
+    let cwd = crate::commands::daemon_cmd::background_daemon_cwd(
+        ctx, &argv, &[&profile_dir, &ctx.paths.lock_path, endpoint], &daemon_env,
+    );
+    ctx.p.process.spawn_daemon_in(&argv, &daemon_env, true, cwd.as_deref())
         .map_err(|error| format!("DAEMON_EXITED:{}", error.py_message))
 }
 

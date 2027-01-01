@@ -28,6 +28,7 @@ impl ProcessCtl for RecordingProcess {
 #[derive(Debug, Default)]
 pub struct FakeProcessCtl {
     spawns: Mutex<Vec<(Vec<String>, Vec<(OsString, OsString)>, bool)>>,
+    spawn_cwds: Mutex<Vec<Option<std::path::PathBuf>>>,
     poll_script: Mutex<VecDeque<Option<i64>>>,
     foreground_rc: Mutex<i64>,
     spawn_failure: Mutex<Option<PalErrorKind>>,
@@ -64,6 +65,14 @@ impl FakeProcessCtl {
     /// 依呼叫順序回傳 `spawn_daemon` 的 `(argv, env, detached)`。
     pub fn spawns(&self) -> Vec<(Vec<String>, Vec<(OsString, OsString)>, bool)> {
         self.spawns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 依呼叫順序回傳每次啟動 daemon 指定的工作目錄（`None` 為沿用呼叫端）。
+    pub fn spawn_cwds(&self) -> Vec<Option<std::path::PathBuf>> {
+        self.spawn_cwds
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -140,12 +149,17 @@ impl ProcessCtl for FakeProcessCtl {
         PalError::plain(PalErrorKind::Unsupported, "fake process does not exec")
     }
 
-    fn spawn_daemon(
+    fn spawn_daemon_in(
         &self,
         argv: &[String],
         env: &[(OsString, OsString)],
         detached: bool,
+        cwd: Option<&std::path::Path>,
     ) -> PalResult<ChildHandle> {
+        self.spawn_cwds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cwd.map(std::path::Path::to_path_buf));
         if let Some(path) = self
             .spawn_lock_probe
             .lock()

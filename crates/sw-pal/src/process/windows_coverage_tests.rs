@@ -112,15 +112,9 @@ fn argument_errors_and_self_owned_children() {
         std::fs::remove_file(&target).unwrap();
         assert!(!target.exists());
         let child = ctl.spawn_daemon(&argv, &env, detached).unwrap();
-        // 用實際 child handle 等待退出，poll 不依賴固定 sleep 或行程耗時。
-        child
-            .native
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .wait()
-            .unwrap();
+        // 用實際行程 handle 等待退出，poll 不依賴固定 sleep 或行程耗時。
+        let process = child.native.as_ref().unwrap().as_raw_handle() as HANDLE;
+        assert_eq!(unsafe { WaitForSingleObject(process, 30_000) }, WAIT_OBJECT_0);
         assert_eq!(ctl.poll(&child), Some(37));
         assert_eq!(ctl.poll(&child), Some(37));
         assert_eq!(
@@ -170,8 +164,41 @@ fn environment_block_overrides_case_insensitively_and_has_double_nul() {
     );
     assert!(rows
         .windows(2)
-        .all(|p| p[0].split('=').next().unwrap().to_lowercase()
-            <= p[1].split('=').next().unwrap().to_lowercase()));
+        .all(|p| p[0].split('=').next().unwrap().to_uppercase()
+            <= p[1].split('=').next().unwrap().to_uppercase()));
+}
+
+#[test]
+fn environment_names_sort_as_windows_does_and_lone_surrogates_stay_distinct() {
+    let name = |unit: u16| OsString::from_wide(&[unit]);
+    let block = encode_environment(
+        [
+            ("foo_bar".into(), "1".into()),
+            ("FOOA".into(), "2".into()),
+            (name(0xd800), "3".into()),
+            (name(0xd801), "4".into()),
+        ]
+        .into_iter(),
+    );
+    let rows: Vec<&[u16]> = block.split(|unit| *unit == 0).filter(|row| !row.is_empty()).collect();
+    let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    assert_eq!(
+        rows,
+        [
+            wide("FOOA=2").as_slice(),
+            wide("foo_bar=1").as_slice(),
+            &[0xd800, b'='.into(), b'3'.into()],
+            &[0xd801, b'='.into(), b'4'.into()],
+        ]
+    );
+}
+
+#[test]
+fn detached_daemon_rejects_invalid_environment_names() {
+    for name in ["", "A=B"] {
+        let error = spawn_detached(&["x.exe".into()], &[(name.into(), "v".into())], None).err().unwrap();
+        assert_eq!(error.kind, PalErrorKind::InvalidInput, "{name:?}");
+    }
 }
 
 #[test]

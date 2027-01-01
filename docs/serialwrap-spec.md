@@ -138,6 +138,8 @@ flowchart LR
 
 1. `serialwrap daemon start`；CLI 載入 env 檔（`SERIALWRAP_DAEMON_ENV_FILE`；未設時為 `~/OPI.env` 與 profile 目錄的 `OPI.env`）
 2. CLI 啟動 `serialwrapd`，以 `health.ping` 輪詢到就緒（最多 3 秒，Windows 10 秒）
+   - 背景 daemon 的標準串流接到空裝置，不繼承呼叫端的任何管線，CLI 結束後呼叫端就讀得到輸出結尾
+   - 工作目錄是使用者家目錄，不占住呼叫端的目錄。`--profile-dir`、`--lock`、`--socket` 或 `SERIALWRAP_*`、`XDG_*` 的路徑設定只要有一個不是絕對路徑（`~` 開頭也算），就改沿用呼叫端的目錄，路徑才不會指到別處
 3. daemon 載入 `profiles/*.yaml`，取得 singleton lock，載入 `state.json`
 4. 首次掃描裝置，建立 `SessionManager` 與 `Service`，排定動態 COM 編號
 5. 開始 attach 已知裝置（各 session 並行，不擋 RPC），啟動 `DeviceWatcher`
