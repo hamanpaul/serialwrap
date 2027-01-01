@@ -13,6 +13,9 @@ use std::{
 use sw_share::wire::{Client, ConnectionCode};
 
 pub struct Site(pub tempfile::TempDir);
+#[path = "scratch.rs"]
+mod scratch_dir;
+pub use scratch_dir::scratch;
 pub fn suffix() -> &'static str {
     std::env::consts::EXE_SUFFIX
 }
@@ -29,7 +32,7 @@ pub fn place(program: &Path, to: &Path) {
 impl Site {
     /// 隔離 daemon 與隧道都是本機替身。
     pub fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = scratch();
         let bin = temp.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let fake = built("share_host_fakes", env!("CARGO_BIN_EXE_share_host_fakes"));

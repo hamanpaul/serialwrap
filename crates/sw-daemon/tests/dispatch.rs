@@ -7695,20 +7695,18 @@ fn df24_rpc_session_list_completes_during_force_recover() {
 
     dev.release_pause();
     r.wait_state("COM0", "ATTACHED");
-    let mut result = None;
-    for _ in 0..60 {
-        if let Ok(value) = recover_rx.try_recv() {
-            result = Some(value);
-            break;
-        }
+    // 接回 ATTACHED 時第 1 次輪詢已排定；推進剛好 FORCE_RECOVER_POLLS 秒，actor 就會送出逾時回覆（再多推進，passthrough 會因
+    // 安靜 30 秒升 READY）。
+    for _ in 0..sw_proto::constants::FORCE_RECOVER_POLLS {
         r.clock.advance(Duration::from_secs(1));
-        // 測試決定性（二）T5：recover 已在 actor 內（裝置停住之後才進迴圈）；以靜止判定取代固定 25 ms。
         r.settle();
     }
-    let recovered = result
-        .unwrap_or_else(|| {
+    // 回覆由 RPC 執行緒轉交，要實際等它排到：推進假時鐘不花真實時間，只用 try_recv 探看會在高負載時先看完。
+    let recovered = recover_rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|error| {
             panic!(
-                "逐秒推進 FakeClock 後 force recover 應完成；session={}、device_open={}、clock={:?}",
+                "推進 FORCE_RECOVER_POLLS 秒後 force recover 應完成（{error}）；session={}、device_open={}、clock={:?}",
                 j(&r.session("COM0").expect("COM0")),
                 dev.is_open(),
                 r.clock.elapsed(),

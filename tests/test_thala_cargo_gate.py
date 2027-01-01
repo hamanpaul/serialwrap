@@ -37,6 +37,7 @@ FORBIDDEN_BUILD_ARGS = {"-p", "--package", "--workspace", "--all", "--lib", "--b
 EXPECTED_ENV_LINES = [
     "runner=cargo-test",
     "scope=changed-crates",
+    "RUSTUP_TOOLCHAIN=1.96.1-x86_64-unknown-linux-gnu",
     "SW_TEST_PYTHON=/opt/serialwrap-gate/venv/bin/python3",
 ]
 
@@ -211,7 +212,7 @@ def crate_sources() -> dict[str, str]:
 def test_definition_fields(definition):
     assert list(definition) == EXPECTED_KEYS
     assert definition["id"] == GATE_ID == DEFINITION.stem
-    assert definition["revision"] == 1
+    assert definition["revision"] == 2
     assert definition["ship_required"] is False
     assert definition["evidence_surfaces"] == ["work_diff", "spec"]
     assert definition["implementation_paths"] == [".thala/gates/cargo-unit.json"]
@@ -270,6 +271,10 @@ def test_skip_reasons_are_documented_in_gate_doc():
 
 def test_required_environment_is_exactly_expected_lines(definition):
     assert env_problems(definition["required_environment"], EXPECTED_ENV_LINES) == []
+    # 工具鏈名稱必須與 rust-toolchain.toml 釘的版本一致；升版時兩處要一起改。
+    channel = re.search(r'^channel = "([^"]+)"$', (ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"), re.MULTILINE)
+    assert channel is not None, "rust-toolchain.toml 讀不到 channel"
+    assert f"RUSTUP_TOOLCHAIN={channel[1]}-x86_64-unknown-linux-gnu" in EXPECTED_ENV_LINES
 
 
 # ---- 每個 skip 名稱恰好對應一個 #[test] fn ----
@@ -348,12 +353,12 @@ def test_selftest_skip_set_problems_flags_the_real_table_with_one_name_added_or_
 
 
 @pytest.mark.parametrize("text", [
-    "runner=cargo-test\nscope=changed-crates",  # 少一行
+    "\n".join([EXPECTED_ENV_LINES[0], EXPECTED_ENV_LINES[1], EXPECTED_ENV_LINES[3]]),  # 少一行
     "\n".join([*EXPECTED_ENV_LINES, "EXTRA=1"]),  # 多一行
     "\n".join([*EXPECTED_ENV_LINES, "scope=workspace"]),  # 重複鍵
-    "\n".join([EXPECTED_ENV_LINES[0], EXPECTED_ENV_LINES[2], EXPECTED_ENV_LINES[1]]),  # 順序不同
+    "\n".join([EXPECTED_ENV_LINES[0], EXPECTED_ENV_LINES[2], EXPECTED_ENV_LINES[1], EXPECTED_ENV_LINES[3]]),  # 順序不同
     "\n".join(EXPECTED_ENV_LINES) + "\n",  # 結尾多一個換行（空行）
-    "runner=cargo-test\nscope=changed-crates\nSW_TEST_PYTHON=/usr/bin/python3",  # 值不同
+    "\n".join([*EXPECTED_ENV_LINES[:3], "SW_TEST_PYTHON=/usr/bin/python3"]),  # 值不同
 ])
 def test_selftest_env_problems_rejects_bad_environment(text):
     assert env_problems(text, EXPECTED_ENV_LINES)

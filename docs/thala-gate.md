@@ -173,6 +173,7 @@ Thala 的執行 bootstrap 以 `sys.addaudithook` 監看整段執行，下列任�
 |----|------|
 | `runner=cargo-test` | 使用 `cargo-test` 執行器 |
 | `scope=changed-crates` | 範圍規則（見下節）|
+| `RUSTUP_TOOLCHAIN=1.96.1-x86_64-unknown-linux-gnu` | 固定工具鏈，必須與 `rust-toolchain.toml` 的版本一致。執行器直接執行測試程式，不經 `cargo test`，所以沒有 rustup 平常會帶的這個變數；`sw-share` 的測試會再建置一次執行檔，少了它，rustup 會照 `quote`、`proc-macro2` 等套件自帶的 `rust-toolchain.toml` 去下載元件，在離線、唯讀的容器內必定失敗 |
 | `SW_TEST_PYTHON=/opt/serialwrap-gate/venv/bin/python3` | 其餘 `KEY=VALUE`（`runner=`、`scope=` 以外）成為子行程環境。`SW_TEST_PYTHON` 是 `crates/sw-daemon/tests/dispatch.rs` 的 JSON Schema 驗證器使用的 python 直譯器；該路徑是容器內的虛擬環境，已裝 `jsonschema` |
 
 ### `scope=changed-crates`：只測有改動的 crate，必要時退回全 workspace
@@ -180,6 +181,7 @@ Thala 的執行 bootstrap 以 `sys.addaudithook` 監看整段執行，下列任�
 - 預設只建置、測試**有改動的 package**（等同對每個改動的 crate 加 `-p <crate>`）；依賴它的其他 crate 不會一併測試，跨 crate 的影響由 PR CI 的完整測試補驗。
 - 只要有任何一個改動檔案**不在 `crates/<crate>/` 之下**（例如根目錄的 `Cargo.toml`、`Cargo.lock`、`docs/`、`tests/`、`.thala/`），就**退回 `--workspace`**，整個 workspace 都建置與測試，耗時明顯較長。
 - 容器內每個 job 有行程／執行緒數量上限（每個 job 的 thread 上限為 640）；測試不得假設可以無限開執行緒。
+- 容器 image 需要 `jq`：`crates/sw-daemon/tests/v053_list_clients.rs` 會執行 `minicom_router.sh`，它以 `jq` 解析 JSON。
 
 ### 為什麼有 6 個 `--skip`
 

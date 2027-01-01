@@ -2611,9 +2611,16 @@ def test_run_skips_only_execution_of_named_crates(tmp_path, monkeypatch, capsys,
     """略過的 crate 仍照常建置；名稱打錯要失敗，不得悄悄少跑。"""
     runner = _sub("runner")
     calls = _fake_toolchain(monkeypatch, runner, selfcheck_ok=True, export_text=GOOD_EXPORT)
-    # 只看選了誰，不看結果：用兩個平台都能啟動的 Python 當測試執行檔（不認得測試參數，立即結束）。
-    tests = [runner.TestBinary(c, "t", Path(sys.executable), kind="test") for c in ("sw-a", "sw-b")]
+    # 只看選了誰：記下要執行的測試程式，不真的啟動（本檔標為 memory_only，不得啟動子行程）。
+    tests = [runner.TestBinary(c, "t", Path("t"), kind="test") for c in ("sw-a", "sw-b")]
     monkeypatch.setattr(runner, "plan_binaries", lambda lines: runner.Plan(tests=tests, bins=[]))
+    ran = []
+
+    def execute(b, env, logs, **kw):
+        ran.append(b.crate)
+        return runner.BinaryResult(b.name, 0, 0.1, 0, 1, logs / "t.log", "tests", b.crate)
+
+    monkeypatch.setattr(runner, "run_binary", execute)
     _write(tmp_path, f"crates/{C1}/src/lib.rs", "pub fn f() {\n}\n")
     meta = _run_cli_in(tmp_path, "windows", "--shard", "1/1", *[x for c in skip for x in ("--skip-tests-of", c)])
     build = next(c for c in calls if c[:2] == ["cargo", "test"])
@@ -2621,6 +2628,7 @@ def test_run_skips_only_execution_of_named_crates(tmp_path, monkeypatch, capsys,
     if ok:
         assert meta["skipped_test_crates"] == skip
         assert meta["shard"]["all_binaries"] == [f"{c}::test::t" for c in ("sw-a", "sw-b") if c not in skip]
+        assert ran == [c for c in ("sw-a", "sw-b") if c not in skip]
     else:
         assert meta["run_ok"] is False and "sw-typo" in str(meta["problems"])
 

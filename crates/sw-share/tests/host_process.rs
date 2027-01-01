@@ -193,14 +193,14 @@ const RX: &[u8] = b"boot\nlogin: \xff\nready\n";
 const DIED: i32 = 86;
 impl Ended {
     fn new() -> Self {
-        let ended = Self(tempfile::tempdir().unwrap());
+        let ended = Self(site::scratch());
         Self::record(&ended.base(), "a");
         ended
     }
     /// 與 [`Self::new`] 相同，但世代只屬於這一份；回傳（分享、世代）。
     /// Windows 的控制通道以世代命名而且整台電腦共用，會查詢通道的案例並行時不能用同一個世代。
     fn distinct() -> (Self, String) {
-        let ended = Self(tempfile::tempdir().unwrap());
+        let ended = Self(site::scratch());
         let digest = Sha256::digest(ended.0.path().to_str().unwrap());
         let generation: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
         Self::leave(&ended.base(), &generation);
