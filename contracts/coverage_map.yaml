@@ -1950,6 +1950,22 @@ entries:
     - cargo:sw-core::i363_quiet_starvation::i474_h20_latest_prompt_line_is_the_one_removed
     - cargo:sw-core::i363_quiet_starvation::i474_h21_epoch_change_before_adoption_drops_the_cut
     owner_phase: P7
+  bc:BC-55:
+    nodeids:
+    - cargo:sw-core::i468_reboot_inflight::c10_queued_command_is_refused_not_sent
+    - cargo:sw-core::i468_reboot_inflight::c11_a_new_banner_needs_new_boot_done
+    - cargo:sw-core::i468_reboot_inflight::c12_boot_done_split_across_reads_is_recognized
+    - cargo:sw-core::i468_reboot_inflight::c13_keys_typed_during_the_command_are_dropped_and_recovery_is_immediate
+    - cargo:sw-core::i468_reboot_inflight::c1_line_command_is_aborted_when_reboot_is_proven
+    - cargo:sw-core::i468_reboot_inflight::c2_completion_regex_command_is_aborted_when_reboot_is_proven
+    - cargo:sw-core::i468_reboot_inflight::c3_background_command_is_aborted_when_reboot_is_proven
+    - cargo:sw-core::i468_reboot_inflight::c4_expect_reboot_command_recovers_without_waiting_for_its_timeout
+    - cargo:sw-core::i468_reboot_inflight::c5_login_prompt_after_banner_proves_reboot
+    - cargo:sw-core::i468_reboot_inflight::c6_running_command_without_banner_is_left_alone
+    - cargo:sw-core::i468_reboot_inflight::c7_command_output_with_banner_text_still_completes
+    - cargo:sw-core::i468_reboot_inflight::c8_printing_a_boot_log_still_completes
+    - cargo:sw-core::i468_reboot_inflight::c9_boot_done_text_without_banner_is_not_evidence
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -4923,6 +4939,7 @@ l1_only_approvals:
   "bc:BC-52": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-52 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-53": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-53 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-54": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-54 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-55": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-55 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
