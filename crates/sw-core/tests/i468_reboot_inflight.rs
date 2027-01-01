@@ -23,6 +23,7 @@
 //! | C10 C1 時佇列裡還有命令 | 排隊的命令得到 `AUTOBOOT_QUIET`，不送出 |
 //! | C11 第二次 banner 之後還沒看到 boot_done | 不中止（要重新取得證據） |
 //! | C12 boot_done 文字被切成兩塊 RX，後面還接著 log | 同 C1 |
+//! | C13 命令在途時 console 有人打過字（實機量到延遲的情境） | 同 C1；那些按鍵不送出 |
 //!
 //! 不變（沒有新規則）：沒有 `login_regex`／`boot_done_regex` 命中的板子、interactive、檔案傳輸、self-test、recover、
 //! passthrough。
@@ -92,7 +93,7 @@ fn assert_aborted(h: &ActorRig, id: &str) -> PyDict {
 fn assert_ready_confirmed(h: &ActorRig) {
     h.wait_for("READY 已重新確認", |h| {
         let session = h.get_state();
-        session["state"] == PyValue::from("READY")
+        session["state"].as_str() == Some("READY")
             && session["ready_reconfirm_pending"] == PyValue::Bool(false)
     });
 }
@@ -295,4 +296,27 @@ fn c12_boot_done_split_across_reads_is_recognized() {
     h.advance(Duration::from_secs(4));
     assert_aborted(&h, &id);
     assert_ready_confirmed(&h);
+}
+
+#[test]
+fn c13_keys_typed_during_the_command_are_dropped_and_recovery_is_immediate() {
+    let h = ActorRig::new_with_hub_controlled_clock(PROFILE).ready_with_prompt(PROMPT);
+    h.advance(Duration::from_secs(1));
+    let console = h.attach_pty_console("i468");
+    let id = start(&h, "tail -f /tmp/x", |_| {});
+    let tx_before = h.wal_tx_payloads().len();
+    console.push_input(b"echo STALE\r");
+    h.settle("按鍵已進暫存");
+    h.inject_rx(BANNER);
+    h.inject_rx(BOOT_DONE);
+    h.advance(Duration::from_secs(4));
+    assert_aborted(&h, &id);
+    assert_ready_confirmed(&h);
+    assert_no_rescue_key_after_deadline(&h, tx_before);
+    let sent = tx_since(&h, tx_before);
+    assert_eq!(sent.first().map(Vec::as_slice), Some(&b"\n"[..]), "中止後第一筆是探測：{sent:?}");
+    assert!(
+        !sent.iter().any(|tx| tx.windows(5).any(|w| w == b"STALE")),
+        "重開前的按鍵不得送到新的 shell：{sent:?}"
+    );
 }

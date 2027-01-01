@@ -1556,7 +1556,7 @@ fn run_command(ctx: &OpCtx, grant: &OpGrant, q: &QueuedCommand, line_quiet_ns: u
             if ctx
                 .rx
                 .wait_for_command_regex_from(
-                    &wait_re,
+                    wait_re,
                     pre_offset,
                     secs(wait_chunk),
                     &*ctx.clock,
@@ -1921,7 +1921,7 @@ fn run_reboot(
     if ctx
         .rx
         // issue 468：已證實重開時不必等滿，照「prompt 沒有回來」處理。
-        .wait_for_command_regex_from(&prompt_re, pre_offset, prompt_wait, &*ctx.clock, grant.op_id.0)
+        .wait_for_command_regex_from(prompt_re, pre_offset, prompt_wait, &*ctx.clock, grant.op_id.0)
         .is_some()
     {
         let raw = ctx.rx.text_from(pre_offset);
