@@ -10,11 +10,12 @@
 #   2. 裝置重新出現時的自動 attach（sw_core/session_manager.py:2591）會清除裝置狀態類的值（DEVICE_*、REBOUND、CLEARED、BRIDGE_DOWN:*、ATTACH_FAILED:*）；
 #      對探測結果類的值（登入、帳密、開機、恢復、REPROBE_FAILED）只以同一探測結果重新設回，不列為清除點。
 #   3. agent reboot 的清除點（sw_core/session_manager.py:3599）只在 READY 態觸發，而 READY 名義上 last_error 恆為 null，故不列入任何值。
+# auto_reprobe 與 terminal 以 Rust 為準；與 Python 基線不同的值（READY_NONCE_TIMEOUT＝BC-60、POST_LOGIN_CMD_TIMEOUT＝DF-27）逐項列在 tests/test_contracts_catalog.py。
 # detail 規則：LOGIN_FSM_DETAIL_ERRORS 12 值為 rx tail（截尾 300 字元）；TRANSPORT_STALL 為 transport_stall_hint 文字；BOOTLOADER_STUCK 為 matched_prompt；Python 0.4.x 的 PROMPT_UNAVAILABLE detail 為 null；Rust 0.5.1（BC-11）僅於真正 probe 失敗且 probe 前後 raw RX 計數均為零、session 自 attach 起無 RX 歷史時附 never_rx_hint；其餘 null。
 # logging、detail 等描述欄位之模板字串逐字取自程式 format 字串；T16 以 contracts/daemon_logging.yaml 核對。
 # states 含 RECOVERING 者：值由 reboot 恢復迴圈（sw_core/session_manager.py:3430、3466、3432）經 ensure_ready 寫入時，state 仍為 RECOVERING；該迴圈成功收斂（:3454）的清除記為 operator:command.submit。
 schema_version: 1
-revision: 6
+revision: 7
 namespace: session_last_error
 values:
   - value: "ATTACH_FAILED:*"
@@ -328,15 +329,15 @@ values:
     reason_forms: []
     reachable: true
     meaning: "登入成功後執行 post_login_cmd 逾時"
-    agent_action: "檢查 profile 的 post_login_cmd 與 timeout_s（bcm 切換 shell 的情境建議加大）後，以 session attach 重試"
-    manual_recovery: "修正 post_login_cmd 或 timeout_s 後，以 session attach 或 session recover 手動重新進入流程"
+    agent_action: "會自動重探，最多 10 次；仍失敗再檢查 profile 的 post_login_cmd 與 timeout_s（bcm 切換 shell 的情境建議加大），並以 session attach 重試"
+    manual_recovery: "自動重探用完後，修正 post_login_cmd 或 timeout_s 後，以 session attach 或 session recover 手動重新進入流程"
     logging: "無"
     detail: "clean_text(rx_tail())[-300:]，空則 null"
-    terminal: true
-    auto_reprobe: {attached: false, detached: false}
+    terminal: false
+    auto_reprobe: {attached: true, detached: true}
     states: ["ATTACHED", "DETACHED", "RECOVERING"]
     set_by: ["sw_core/login_fsm.py:174"]
-    cleared_by: ["operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
+    cleared_by: ["auto:自動重探 DETACHED→ATTACHING@session_manager.py:1458", "auto:自動重探 probe 成功→READY@session_manager.py:2525", "operator:device.attach", "operator:session.attach", "operator:session.recover", "operator:command.submit", "operator:daemon restart"]
     promoted_via: ["session.attach", "session.recover"]
     error_code_namespace: allowed_shared
     contract_tests: ["tests/test_login_error_detail.py::TestLoginFsmErrorDetail::test_post_login_cmd_timeout_gets_rx_tail_detail_when_not_stalled"]
@@ -396,8 +397,8 @@ values:
     reason_forms: []
     reachable: true
     meaning: "READY 確認 nonce 逾時（ready_probe 的回聲未出現）"
-    agent_action: "會自動重探，最多 10 次；仍失敗再檢查 ready_probe 設定"
-    manual_recovery: "會自動重探，最多 10 次；仍失敗再檢查 ready_probe 設定"
+    agent_action: "停在 ATTACHED 時會自動重探，最多 10 次；仍失敗再檢查 profile 的 ready_probe 設定與 target 是否可執行命令，並以 session attach 重試"
+    manual_recovery: "自動重探用完後，修正 ready_probe 或 target 狀態，再以 session attach 或 session recover 手動重新進入流程"
     logging: "無"
     detail: "clean_text(rx_tail())[-300:]，空則 null"
     terminal: false

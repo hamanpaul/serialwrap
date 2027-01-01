@@ -228,7 +228,7 @@ fn session_last_errors_preserve_variant_spelling_and_terminal() {
         ("LOGIN_USER_REQUIRED", E::LoginUserRequired, true),
         ("PASS_ENV_MISSING", E::PassEnvMissing, true),
         ("PASS_ENV_REQUIRED", E::PassEnvRequired, true),
-        ("POST_LOGIN_CMD_TIMEOUT", E::PostLoginCmdTimeout, true),
+        ("POST_LOGIN_CMD_TIMEOUT", E::PostLoginCmdTimeout, false),
         ("PROMPT_TIMEOUT", E::PromptTimeout, false),
         ("PROMPT_UNAVAILABLE", E::PromptUnavailable, false),
         ("PRPL_PROMPT_TIMEOUT", E::PrplPromptTimeout, false),

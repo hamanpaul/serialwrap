@@ -1274,7 +1274,7 @@ def test_le_real_promoted_attach_subset() -> None:
 
 
 def test_le_real_reprobe_matches_runtime_rule(tmp_path: Path) -> None:
-    """named last_error 之 auto_reprobe 欄位與 SessionManager 執行期邏輯逐值一致。"""
+    """named last_error 之 auto_reprobe 欄位與 SessionManager 執行期邏輯逐值一致；Rust 的已登記差異逐項列出（契約以 Rust 為準）。"""
     from sw_core.session_manager import SessionManager
     from sw_core.wal import WalWriter
 
@@ -1287,7 +1287,13 @@ def test_le_real_reprobe_matches_runtime_rule(tmp_path: Path) -> None:
     by = _le_by_val()
     named_entries = [e for e in by.values() if e.kind == "named"]
     assert len(named_entries) > 0
+    rust_only = {"READY_NONCE_TIMEOUT": (True, False), "POST_LOGIN_CMD_TIMEOUT": (True, True)}  # BC-60、DF-27
+    for value, rust in rust_only.items():
+        assert (by[value].auto_reprobe_attached, by[value].auto_reprobe_detached) == rust, value
+        assert not any(sm._is_reprobe_prompt_error(state, value) for state in ("ATTACHED", "DETACHED")), f"{value} 已無差異"
     for entry in named_entries:
+        if entry.value in rust_only:
+            continue
         assert sm._is_reprobe_prompt_error("ATTACHED", entry.value) == entry.auto_reprobe_attached, (
             f"{entry.value} in ATTACHED mismatch"
         )
