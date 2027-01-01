@@ -1,4 +1,4 @@
-//! issue 171：CLI 端的記錄等級傳遞（L2）與連線失敗的 endpoint 顯示（L8）。
+//! issue 171：CLI 端的記錄等級傳遞（L2）與連線失敗的 endpoint 顯示（L8）；issue 487：背景 daemon 的工作目錄（C）。
 //!
 //! 測試名稱以列號開頭；L8 的 errno 以真實執行檔連到不存在的 socket／關閉的 loopback 埠取得。
 mod support;
@@ -531,4 +531,59 @@ fn f8_autostart_retry_uses_last_attempt_phase() {
     assert!(err4.contains("已自動啟動"), "須經過自動啟動：{err4}");
     assert!(!err4.contains("serialwrap: 連線失敗"), "{err4}");
     assert!(!err4.contains("請求可能已送達"), "{err4}");
+}
+
+// ---------------------------------------------------------------------------
+// issue 487：背景 daemon 的工作目錄固定在家目錄，不占住呼叫端的目錄
+// ---------------------------------------------------------------------------
+
+#[test]
+fn c1_background_daemon_runs_in_home_directory() {
+    let t = posix_start(&[], &["daemon", "start"]);
+    assert_eq!(t.process().spawn_cwds(), [Some(t.home())]);
+}
+
+#[test]
+fn c2_relative_paths_keep_the_callers_directory() {
+    for (vars, argv) in [
+        (vec![], vec!["daemon", "start", "--profile-dir", "profiles"]),
+        (vec![], vec!["daemon", "start", "--profile-dir", "~profiles"]),
+        (vec![], vec!["daemon", "start", "--lock", "run/serialwrapd.lock"]),
+        (vec![("SERIALWRAP_WAL_DIR", "wal")], vec!["daemon", "start"]),
+        // 不去頭尾空白：daemon 也照原字串使用，這是相對路徑。
+        (vec![("SERIALWRAP_WAL_DIR", " /tmp/wal")], vec!["daemon", "start"]),
+        // 不是每個設定都會展開 `~`，一律當成可能的相對路徑。
+        (vec![("SERIALWRAP_LOG_DIR", "~/logs")], vec!["daemon", "start"]),
+        (vec![("SERIALWRAP_CONFIG", "my-config.yaml")], vec!["daemon", "start"]),
+        (vec![("SERIALWRAP_INSTALL_ROOT", "install")], vec!["daemon", "start"]),
+        // 沒列為一般設定的新變數，預設當成可能是路徑。
+        (vec![("SERIALWRAP_SOMETHING_NEW", "value")], vec!["daemon", "start"]),
+        (vec![("XDG_STATE_HOME", "state")], vec!["daemon", "start"]),
+    ] {
+        let t = posix_start(&vars, &argv);
+        assert_eq!(t.process().spawn_cwds(), [None], "{vars:?} {argv:?}");
+    }
+}
+
+#[test]
+fn c3_settings_that_are_not_paths_do_not_keep_the_callers_directory() {
+    let t = posix_start(
+        &[
+            ("SERIALWRAP_LOG_DIR", ""),
+            ("SERIALWRAP_LOG_LEVEL", "debug"),
+            ("SERIALWRAP_SERIAL_BACKEND", "posix"),
+            ("SERIALWRAP_AUTO_START_DAEMON", "1"),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_CURRENT_DESKTOP", "ubuntu:GNOME"),
+        ],
+        &["daemon", "start"],
+    );
+    assert_eq!(t.process().spawn_cwds(), [Some(t.home())]);
+}
+
+#[test]
+fn c4_missing_home_keeps_the_callers_directory() {
+    let missing = "/nonexistent-serialwrap-home";
+    let t = posix_start(&[("HOME", missing)], &["daemon", "start"]);
+    assert_eq!(t.process().spawn_cwds(), [None]);
 }

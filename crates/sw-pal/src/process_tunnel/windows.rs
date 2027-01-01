@@ -342,13 +342,13 @@ impl Drop for OwnedHandle {
     }
 }
 
-struct AttributeList {
+pub(crate) struct AttributeList {
     storage: Vec<usize>,
     list: windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST,
 }
 
 impl AttributeList {
-    fn new(count: u32) -> PalResult<Self> {
+    pub(crate) fn new(count: u32) -> PalResult<Self> {
         let mut size = 0usize;
         // SAFETY: 第一次呼叫只查詢所需緩衝區大小，預期回傳 FALSE 並設定 size。
         unsafe {
@@ -366,7 +366,7 @@ impl AttributeList {
         Ok(Self { storage, list })
     }
 
-    fn as_ptr(&self) -> windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST {
+    pub(crate) fn as_ptr(&self) -> windows_sys::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST {
         let _keep_storage_alive = &self.storage;
         self.list
     }
@@ -381,7 +381,7 @@ impl Drop for AttributeList {
     }
 }
 
-unsafe fn set_inheritable(handle: HANDLE, inheritable: bool) -> PalResult<()> {
+pub(crate) unsafe fn set_inheritable(handle: HANDLE, inheritable: bool) -> PalResult<()> {
     // SAFETY: 呼叫端保證 handle 在目前範圍有效。
     if unsafe {
         SetHandleInformation(
