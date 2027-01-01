@@ -1637,6 +1637,12 @@ impl EffectExecutor for RigExec {
                     hub.out(client_id, item);
                 }
             }
+            // issue 484：世代已發布，喚醒 hub 重取快照（未接 hub 時忽略）。
+            Effect::WakeConsoleHub => {
+                if let Some(hub) = self.hub.as_ref() {
+                    hub.waker.wake();
+                }
+            }
             Effect::ConsoleClose { client_id } => {
                 if let Some(hub) = self.hub.as_ref() {
                     hub.close(&client_id);
@@ -2483,6 +2489,16 @@ impl ActorRig {
             .expect("ActorRig::new_with_hub 才有 hub")
             .status
             .clone()
+    }
+
+    /// issue 484：戳醒 hub 並等它重新停放。hub 的喚醒 fd 可能殘留先前事件留下的一次喚醒（已被同一輪處理掉的事件再喚醒一次），
+    /// 測試在要觀察「世代改變之後沒有任何喚醒」之前先用它排空，避免殘留喚醒在世代改變之後才被消化、替 hub 重取快照。
+    pub fn flush_hub_wakes(&self) {
+        let hub = self.hub.as_ref().expect("ActorRig::new_with_hub 才有 hub");
+        for _ in 0..3 {
+            hub.waker.wake();
+            self.settle("hub 喚醒已排空");
+        }
     }
 
     /// Task 12b：actor data lane 的送出端（滿載測試直接注入 RX chunk）。
@@ -4333,6 +4349,7 @@ fn effect_kind(e: &Effect) -> &'static str {
         Effect::Warn(_) => "Warn",
         Effect::SettleTx { .. } => "SettleTx",
         Effect::ConsoleOut { .. } => "ConsoleOut",
+        Effect::WakeConsoleHub => "WakeConsoleHub",
         Effect::ConsoleClose { .. } => "ConsoleClose",
         Effect::ConsoleCloseAll => "ConsoleCloseAll",
         Effect::ConsoleStopSerial => "ConsoleStopSerial",

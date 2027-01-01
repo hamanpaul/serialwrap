@@ -548,17 +548,7 @@ impl Walk {
                 *recorded.entry(console.to_string()).or_default() += line.len() + 1;
             }
         }
-        let mut pooled = 0usize;
-        for warn in self.h.warns() {
-            let field = |key: &str| {
-                let rest = &warn[warn.find(key)? + key.len()..];
-                Some(rest[..rest.find([' ', '）']).unwrap_or(rest.len())].to_string())
-            };
-            if let Some(n) = field("dropped=").and_then(|b| b.parse::<usize>().ok()) {
-                pooled += n;
-            }
-        }
-        // 還在線的人被丟的字只有 WARNING（每人每原因每世代一筆，D-19），沒有 META：這種人的 bytes 對不齊，只要求有紀錄。
+        // 燒錄、連線中斷、超過上限時，在線的人被丟的字只有 WARNING（每人每原因每世代一筆，D-19），沒有 META：這種人的 bytes 對不齊，只要求有紀錄。
         let meta_keys: Vec<(String, String, i64)> = self
             .h
             .wal_meta_events()
@@ -631,8 +621,9 @@ impl Walk {
             }
             self.bad.append(&mut bad);
         }
-        if unexplained > pooled {
-            self.bad.push(format!("無聲消失 {unexplained} bytes，合計紀錄只有 {pooled}"));
+        // 作廢清掉的字每人都有紀錄（issue 484），合計警告不能代替。
+        if unexplained > 0 {
+            self.bad.push(format!("無聲消失 {unexplained} bytes"));
         }
     }
 }
