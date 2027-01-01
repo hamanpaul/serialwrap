@@ -735,6 +735,11 @@
       "source": "issue 483 新增，尚未在 Windows 插樁量測",
       "status": "estimate"
     },
+    "sw-core::test::i484_stale_input": {
+      "seconds": 1.0,
+      "source": "issue 484 新增，Linux 實測估計（單檔約 0.3 秒），尚未在 Windows 插樁量測",
+      "status": "estimate"
+    },
     "sw-core::test::i485_console_walk": {
       "seconds": 20.0,
       "source": "issue 485 新增，尚未在 Windows 插樁量測",

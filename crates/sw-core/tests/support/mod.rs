@@ -2485,6 +2485,16 @@ impl ActorRig {
             .clone()
     }
 
+    /// issue 484：戳醒 hub 並等它重新停放。hub 的喚醒 fd 可能殘留先前事件留下的一次喚醒（已被同一輪處理掉的事件再喚醒一次），
+    /// 測試在要觀察「世代改變之後沒有任何喚醒」之前先用它排空，避免殘留喚醒在世代改變之後才被消化、替 hub 重取快照。
+    pub fn flush_hub_wakes(&self) {
+        let hub = self.hub.as_ref().expect("ActorRig::new_with_hub 才有 hub");
+        for _ in 0..3 {
+            hub.waker.wake();
+            self.settle("hub 喚醒已排空");
+        }
+    }
+
     /// Task 12b：actor data lane 的送出端（滿載測試直接注入 RX chunk）。
     pub fn data_sender(&self) -> sw_core::mailbox::DataSender {
         self.actor.data.clone()
