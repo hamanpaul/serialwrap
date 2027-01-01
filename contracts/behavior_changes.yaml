@@ -1643,6 +1643,32 @@ changes:
     compatibility_impact: "Rust 1.0.0 之後的版本起，行模式的 console 在密碼提示期間打的一行，命令紀錄的 command 欄（command.get，CLI 為 cmd status）一律顯示 <redacted>；整行只要有一段是在提示期間打的就算。原本以明文保留，讀得到命令紀錄的人都看得到密碼。板子照樣收到原本的內容，一般命令的紀錄不變。影響：依 command 欄比對這一行內容的程式會看到 <redacted>。"
     approval_conditions: "只修改 Rust sw-core 的命令登錄表（建立紀錄時遮蔽），不改送到板子的內容、WAL 遮蔽與命令的判定流程。由 crates/sw-core/tests/i485_input_exits.rs 的 i497_* 測試鎖定；i492_line_leftover.rs 與 i485_console_walk.rs 另外檢查命令紀錄沒有密碼。Python 基線與 golden 不變（OD-111）。"
     related_decisions: ["OD-111", "BC-61"]
+  - id: "BC-63"
+    kind: "BC"
+    title: "先打的整行還在排隊時，後打的字不先送到板子（issue 499）"
+    status: "IMPLEMENTED"
+    approval:
+      owner: "hamanpaul"
+      date: "2027-01-02"
+      decision_ref: "OD-111"
+      basis: "owner_decision"
+    owner_confirmation: "not_required"
+    owner_item: null
+    default_if_pending: null
+    applies_to:
+      python: null
+      rust:
+        stage: "slice-2.3"
+    approved_at_revision: 83
+    spec_refs: ["OD-111", "docs/serialwrap-spec.md"]
+    reconciliation_refs: ["issue-499"]
+    scope: "rust_only"
+    ab_participation: "absolute_only"
+    phases: ["P7"]
+    case_ids: ["bc63-typing-waits-for-queued-lines"]
+    compatibility_impact: "Rust 1.0.0 之後的版本起，console 以行模式打的整行還在排隊時，不取得直接輸入權；排隊的整行依序跑完後才取得，等候期間打的字排在後面。原本每筆命令一結束就給，後打的字會比排隊的整行先到板子，兩段混成一行執行；PTY console 排隊的整行還會被它自己的 lease 擋下，以 SESSION_INTERACTIVE_BUSY 結束，現在照順序執行。整行打開互動程式或逾時升格時照舊立刻取得輸入權，排在後面的整行以 SESSION_INTERACTIVE_BUSY 結束。影響：這段期間 session 狀態的 interactive_owner 為空，直到排隊的整行跑完。"
+    approval_conditions: "只修改 Rust sw-core（輸入權的授予時機、lease 對自己排隊的整行的判斷）；不改錯誤碼、欄位與 RPC。只看 console 打的整行，RPC 與 CLI 命令不算。由 crates/sw-core/tests/i485_input_exits.rs 的 i499_* 測試與 i485_console_walk.rs 的固定種子隨機交錯驗證；沒有在實體板上量測。Python 基線與 golden 不變（OD-111）。"
+    related_decisions: ["OD-111", "BC-58", "BC-61"]
   - id: "SC-01"
     kind: "SC"
     title: "RECOVERING 下 submit 與 open 回 SESSION_RECOVERING"
