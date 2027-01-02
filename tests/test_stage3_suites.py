@@ -30,6 +30,7 @@ from typing import Any
 
 import pytest
 
+from fakes_yaml import cached_yaml  # noqa: F401 - 匯入即啟用 YAML 解析快取（issue 516）
 import fakes_suites as fs
 from tools.stage3 import ab_manifest, release_check
 from tools.stage3.ab_diff import diff_l15, load_case_runs

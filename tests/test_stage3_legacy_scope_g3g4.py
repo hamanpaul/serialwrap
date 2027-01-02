@@ -20,6 +20,7 @@ from typing import Any, Callable
 import jsonschema
 import pytest
 
+from fakes_yaml import cached_yaml  # noqa: F401 - 匯入即啟用 YAML 解析快取（issue 516）
 import fakes_evidence
 from tools.stage3 import evidence_index
 

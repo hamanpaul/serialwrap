@@ -9,6 +9,8 @@ from pathlib import Path
 import jsonschema
 import pytest
 
+from fakes_yaml import cached_yaml  # noqa: F401 - 匯入即啟用 YAML 解析快取（issue 516）
+
 ROOT = Path(__file__).resolve().parents[1]
 ACC = ROOT / "tests" / "acceptance"
 EVIDENCE = ROOT / "docs" / "rust-refactor" / "evidence"

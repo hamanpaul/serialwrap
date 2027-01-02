@@ -435,10 +435,7 @@ def _index_write_lock(index_path: Path) -> Iterator[None]:
         if os.name == "nt":
             import msvcrt
 
-            stream.seek(0, os.SEEK_END)
-            if stream.tell() == 0:
-                stream.write(b"\0")
-                stream.flush()
+            # 空檔可以直接上鎖。不得先寫入內容：別人已鎖住第 0 byte 時，寫入會失敗而不是等待（issue 519）。
             stream.seek(0)
             while True:
                 try:

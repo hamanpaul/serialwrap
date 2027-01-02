@@ -18,6 +18,7 @@ import zipfile
 import pytest
 import yaml
 
+from fakes_yaml import cached_yaml  # noqa: F401 - 匯入即啟用 YAML 解析快取（issue 516）
 from tools.stage3 import candidate_context, canary_policy, jsonio, required_cases
 
 

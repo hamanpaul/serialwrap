@@ -423,8 +423,9 @@ impl Spool {
                         q.busy = true;
                         break job;
                     }
-                    q.busy = false;
                     if !q.retry_deletes.is_empty() {
+                        // 重試期間也算忙碌，否則 `wait_idle` 會在警告寫出前就回報閒置。
+                        q.busy = true;
                         let retry = std::mem::take(&mut q.retry_deletes);
                         drop(q);
                         for name in retry {
@@ -433,6 +434,7 @@ impl Spool {
                         q = lock(&self.q);
                         continue;
                     }
+                    q.busy = false;
                     // 佇列清空：搬出的內容夠多或 capture 結案時，把 malloc 空頁還給系統，至多每 HEAP_TRIM_MIN_INTERVAL 一次；
                     // 還沒到間隔就等到間隔滿了再整理（之後沒有新工作時也會整理）。
                     let mut wait = self.opts.writer_idle;

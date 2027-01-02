@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from fakes_yaml import cached_yaml  # noqa: F401 - 匯入即啟用 YAML 解析快取（issue 516）
 import stage3_fakes as fakes
 import fakes_evidence
 from tools.stage3 import evidence_index
@@ -2748,6 +2749,15 @@ def test_concurrent_fail_entries_are_not_lost(tmp_path, monkeypatch):
     assert not errors
     indexed = {row["entry_id"] for row in api.load_index(idx)["entries"]}
     assert {row.entry_id for row in entries} <= indexed
+
+
+def test_index_lock_never_writes_to_the_lock_file(tmp_path):
+    """鎖檔保持空的：先寫入再上鎖時，同時開始的另一個寫入者在 Windows 會寫入失敗，而不是排隊等待（issue 519）。"""
+    api = _evidence_api()
+    index = tmp_path / "index.json"
+    for _ in range(2):
+        with api._index_write_lock(index):
+            assert (tmp_path / "index.json.lock").stat().st_size == 0
 
 
 def test_concurrent_targets_and_round_switch_keep_all_writes(tmp_path, monkeypatch):

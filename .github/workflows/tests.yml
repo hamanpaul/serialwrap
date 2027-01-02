@@ -15,9 +15,10 @@ jobs:
   # - labeled 事件只跑 COM job，不得取消進行中的測試，所以也各自成組。
   # - 匯總 job 不設 concurrency：被取消的舊一輪，其匯總會判失敗，但只屬於舊提交；報告與 artifact 都以 run 區隔，不影響新一輪。
   # 整套 pytest 分批平行（一批一個 job；同名 job 是匯總，結論代表「整套通過」）：
-  # - pytest-shard：無 re2 的整套分 8 批；pytest 核對全部批次的報告，每支收集到的測試恰好執行一次才通過。
+  # - pytest-shard：無 re2 的整套分 6 批；pytest 核對全部批次的報告，每支收集到的測試恰好執行一次才通過。
   # - pytest-re2-shard：安裝 google-re2，只跑可能受 re2 影響的測試檔（範圍由原始碼算出，理由與守門見該 job），分 2 批；pytest-re2 核對。
-  # - pytest-windows-shard：hosted Windows 免驅動 L1 分 7 批；pytest-windows 核對並合併成原本的 artifact。
+  # - pytest-windows-shard：hosted Windows 免驅動 L1 分 5 批；pytest-windows 核對並合併成原本的 artifact。
+  # 批數不是越多越好：GitHub 同時約只跑 20 個工作，超過就排隊（issue 516：一輪 33 個工作時，最後幾個晚 17～23 分鐘才開始）。
   # 分批規則、權重檔與重產方式見 scripts/ci/shard_tests.py；改批數時 matrix 與匯總的 --shards 必須一起改（tests/test_rust_ci_workflow.py 會核對）。
   # 同一次 run 的各 job 都簽出觸發當下的同一個合併提交（GITHUB_SHA），報告記下提交，匯總再核對一次。
   pytest-shard:
@@ -31,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false  # 一批紅時其餘照跑，一輪就露出全部失敗（PR #278 同一原則）
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -108,7 +109,7 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           SHARD_RESULT: ${{ needs.pytest-shard.result }}
-        run: python3 scripts/ci/shard_tests.py verify --env linux --shards 8 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent --check-re2-scope --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
+        run: python3 scripts/ci/shard_tests.py verify --env linux --shards 6 --needs-result "$SHARD_RESULT" --reports "$RUNNER_TEMP/shards" --expect-re2 absent --check-re2-scope --expect-excluded tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence tests/contract_blackbox/test_p7_invariants.py::test_release_during_login_waits_for_handle_close
       - name: L1 必要集合鎖只增檢查（對 PR base，P2-T13 R5-F3）
         # PR #278：十輪內鎖檢查 0 次執行，一輪只露一層；測試步驟紅時仍須執行本步驟。
         # `!cancelled()` 只取代預設的 `success()`：失敗步驟的結論不變，job 仍以失敗結束（不是 continue-on-error）。
@@ -773,7 +774,7 @@ jobs:
 
   pytest-re2-shard:
     # 有 google-re2 的一輪（#91 re2 線性引擎路徑），與 pytest-shard 平行、互不等待（不得有 needs）。
-    # 分 2 批：單一 job 實測 53～60 分鐘，較慢的 runner 會碰到上限；兩批由 pytest-re2 核對。
+    # 分 2 批，每批約 14 分鐘；兩批由 pytest-re2 核對。
     # 分批用專用權重 linux-re2：同一批測試在本輪比在無 re2 的分批快，沿用 linux 權重會高估。
     # 只跑可能受 re2 影響的測試檔，理由：產品碼只有 sw_core/event_engine/schema.py::_re2_compile 一個 re2 接縫，且只有
     # 載入事件規則時會走到；2026-12-23 同一提交的有／無 re2 兩輪整套結果逐支比對，13,409 支中只有 5 支結果不同，全在範圍內。
@@ -963,12 +964,12 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-pytest-windows-shard-${{ matrix.shard }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    # 每批約 25～33 分鐘（含準備約 3 分鐘；整套合計約 173～190 分鐘，hosted runner 較慢時曾達 224 分鐘）。
+    # 每批約 20～30 分鐘（含準備約 3 分鐘）；整套測試合計約 121 分鐘，hosted runner 之間快慢差很多，上限留足餘裕。
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7]
+        shard: [1, 2, 3, 4, 5]
     env:
       # 臨時測試 workspace 位於 repo 外，不會繼承 rust-toolchain.toml。
       RUSTUP_TOOLCHAIN: "1.96.1"
@@ -1035,7 +1036,7 @@ jobs:
         env:
           SHARD_RESULT: ${{ needs.pytest-windows-shard.result }}
         run: >-
-          python3 scripts/ci/shard_tests.py verify --env windows --shards 7 --needs-result "$SHARD_RESULT"
+          python3 scripts/ci/shard_tests.py verify --env windows --shards 5 --needs-result "$SHARD_RESULT"
           --reports "$RUNNER_TEMP/shards" --expect-re2 absent
           --merged-junit junit-windows.xml --merged-resource-report resource-report-windows.json
       - name: 上傳資源報告與 junit

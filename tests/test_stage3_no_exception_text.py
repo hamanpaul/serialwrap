@@ -144,6 +144,7 @@ from unittest.mock import patch
 
 import pytest
 
+from fakes_yaml import cached_yaml  # noqa: F401 - 匯入即啟用 YAML 解析快取（issue 516）
 import fakes_suites as fs
 import stage3_fakes as fakes
 from test_stage3_ab_manifest import (  # noqa: F401  (autouse fixture 需在本模組的命名空間內才會生效)
