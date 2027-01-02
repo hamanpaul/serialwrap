@@ -29,7 +29,6 @@ import copy
 import hashlib
 import json
 import os
-import pickle
 import re
 import shutil
 import sys
@@ -44,6 +43,7 @@ import yaml
 
 import fakes_ab_diff
 import stage3_fakes as fakes
+from fakes_yaml import yaml_parse_cache  # noqa: F401 - 供測試以 fakes_suites.yaml_parse_cache 使用
 from stage3_fakes import FakeProc, RecordingRunner, sha256_file
 from tools.stage3 import ab_manifest, dut_state
 from tools.stage3.proc import CmdResult
@@ -106,49 +106,6 @@ def case_rows(repo_root: Path) -> dict[str, dict[str, Any]]:
         rows = {row["case_id"]: row for row in doc.get("cases", []) if isinstance(row, dict) and "case_id" in row}
         _CASE_ROWS_CACHE[key] = rows
     return copy.deepcopy(rows)
-
-
-@contextlib.contextmanager
-def yaml_parse_cache() -> Iterator[None]:
-    """測試專用：在 context 內以輸入內容為鍵快取 ``yaml.safe_load`` 的結果。
-
-    一次 ``run_ab`` 會在 required_cases、suites 與 ab_manifest 內反覆解析同一份 ``cases.yaml``
-    （約數十次）。產品一次只跑一個 run，這個成本可以接受；但 T6 測試檔有數十個 run，純 Python
-    解析佔了大半執行時間，會拖長 CI。
-    - 只快取 ``str``／``bytes`` 輸入；串流輸入照原樣交給原函式。
-    - ``safe_load`` 對這兩種輸入是純函式；每次回傳獨立的新物件，呼叫端改動結果不影響快取或其他呼叫端。
-    - 解析失敗不快取，每次照原樣拋出。
-    - 快取以「輸入型別＋內容 SHA-256」為鍵，跨測試共用（``safe_load`` 對同一內容恆回相同結構，
-      共用不改變任何測試看到的值）；結果以 pickle 位元組保存，每次回傳都是新解出的獨立物件。
-      快取有容量上限，超過時丟棄最舊的項目。
-    - 離開 context 即還原 ``yaml.safe_load``；context 外的解析不經快取。
-    - 產品碼一律以 ``yaml.safe_load(...)`` 呼叫，所以只 patch 這個模組屬性，不改產品碼。
-    """
-    original = yaml.safe_load
-
-    def cached_safe_load(stream: Any) -> Any:
-        if not isinstance(stream, (str, bytes)):
-            return original(stream)
-        data = stream.encode("utf-8", "surrogatepass") if isinstance(stream, str) else stream
-        key = (type(stream).__name__, hashlib.sha256(data).hexdigest(), len(data))
-        blob = _YAML_PARSE_CACHE.get(key)
-        if blob is None:
-            value = original(stream)
-            try:
-                blob = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
-            except Exception:  # noqa: BLE001 - 無法序列化的結果不快取，照原樣回深複本
-                return copy.deepcopy(value)
-            _YAML_PARSE_CACHE[key] = blob
-            while len(_YAML_PARSE_CACHE) > _YAML_PARSE_CACHE_LIMIT:
-                _YAML_PARSE_CACHE.pop(next(iter(_YAML_PARSE_CACHE)))
-        return pickle.loads(blob)
-
-    with mock.patch.object(yaml, "safe_load", cached_safe_load):
-        yield
-
-
-_YAML_PARSE_CACHE: dict[tuple[str, str, int], bytes] = {}
-_YAML_PARSE_CACHE_LIMIT = 256
 
 
 def cases_with_suite(repo_root: Path, suite: str, *, within: Iterable[str] | None = None) -> list[str]:

@@ -1,15 +1,15 @@
 # Rust CI 與 Stage 1A 出口 gate 的 PR 側 workflow（P3-T19；依 docs/rust-refactor/plans/04-stage1a-rust-cli.md Task 19、規格 §11.5）。
 #
 # 檢查（job id 即 GitHub 檢查名稱，required check 以 job id 設定，故不設 name:）：
-#   - rust-linux：每個 PR；匯總 rust-linux-cargo（Linux 原生建置測試＋Windows GNU 交叉檢查）與
-#     rust-linux-blackbox（退役形狀的黑箱 A/B，Rust CLI＋daemon，分批平行）。
+#   - rust-linux：每個 PR；匯總 rust-linux-cargo（Linux 原生建置測試＋Windows GNU 交叉檢查）、
+#     rust-linux-extra（cargo test 的其他組態與 Rust 相關 pytest）與 rust-linux-blackbox（退役形狀的黑箱 A/B，Rust CLI＋daemon，分批平行）。
 #   - rust-windows-hosted：每個 PR；GitHub 託管 Windows 免驅動 L1（portable）與匯入 DLL 檢查。
 #     只證明免驅動 Windows L1，不得計為 windows_com（OD-08）。
 #   - rust-windows-com：自架 Windows COM bench；僅 PR 帶 label run-windows-com（且為同 repo 分支）、
 #     手動觸發或排程觸發。自架 bench 不得直接執行未核准的不受信任 PR 程式碼（規格 §11.5）。
 #
 # 本檔不使用 continue-on-error：任何失敗都以紅燈呈現，不得以略過放行。
-# rust-linux-cargo／rust-linux-blackbox 安裝相依之後的檢查／建置／測試步驟、rust-windows-hosted 的 release 建置步驟一律 `if: ${{ !cancelled() }}`：
+# rust-linux-cargo／rust-linux-extra／rust-linux-blackbox 安裝相依之後的檢查／建置／測試步驟、rust-windows-hosted 的 release 建置步驟一律 `if: ${{ !cancelled() }}`：
 # 前面步驟失敗時後面仍執行，一輪就露出全部失敗（PR #278 十輪審查）；失敗步驟的結論不變，job 仍以失敗結束。
 name: Rust
 
@@ -27,8 +27,10 @@ permissions:
 
 jobs:
   # Linux 部分分成平行的幾個 job，rust-linux 沿用原名作匯總（結論代表全部通過）：
-  # - rust-linux-cargo：架構邊界、cargo check、cargo test、Rust 相關 pytest、Stage 1A 委派回歸與 L1.5 smoke。
+  # - rust-linux-cargo：架構邊界、cargo check、cargo test、Stage 1A 委派回歸與 L1.5 smoke。
   #   cargo test 不拆，仍是同一條命令跑完整個 workspace；事後以各執行檔的 --list 核對每支恰好執行一次。
+  # - rust-linux-extra：PikeVM 引擎與放慢 actor 兩種組態的 cargo test、Rust 相關 pytest。和上一個工作依序跑要 44 分鐘，
+  #   所以分開平行（issue 516）；兩者不共用建置結果。
   # - rust-linux-blackbox：黑箱契約 harness（原本約 61 分鐘）分 3 批，分批與核對沿用 scripts/ci/shard_tests.py（權重環境 rust-blackbox）。
   rust-linux-cargo:
     if: github.event_name != 'schedule'
@@ -86,26 +88,9 @@ jobs:
         if: ${{ !cancelled() }}
         # 被標成 #[ignore] 的測試必須逐支列在 cargo_ignored.json 並附理由；多一支少一支都失敗。
         run: python3 scripts/ci/cargo_coverage.py --log target/ci-cargo/cargo-test.log --expect-ignored scripts/ci/cargo_ignored.json -- --workspace --all-features
-      - name: "cargo test（Linux，PikeVM 引擎：sw-proto）"
-        if: ${{ !cancelled() }}
-        # v053 R4：同一套 pyre_*、redos、golden 測試在兩種 regex 引擎下各跑一次。上面的 --workspace --all-features 會把 daemon 的
-        # lazy DFA 併進 sw-proto（cargo 合併特徵），所以 CLI 出貨的組合（只留 PikeVM）要單獨解析再跑一次。輸出另存別的檔，
-        # 不併入「每支恰好執行一次」的核對（那一步只看上一輪）。CI 時間增加：重編 sw-proto 與 regex 相依一次，加上它的測試約數十秒。
-        run: |
-          mkdir -p target/ci-cargo
-          set -o pipefail
-          cargo test --locked -p sw-proto --features test-fakes --no-fail-fast 2>&1 | tee target/ci-cargo/cargo-test-pikevm.log
-      - name: "cargo test（Linux，放慢 actor：session 收斂的 manager 窮舉）"
-        if: ${{ !cancelled() }}
-        # V053-60e79db-2：每格放慢 actor 10 ms。「裝置事件已由 manager 處理、actor 晚一步才輪到」的順序在預設時序下撞不到，只在忙碌
-        # 主機偶發；這裡固定跑一次。不併入「每支恰好執行一次」的核對（那一步只看 --workspace 那一輪）。CI 時間增加約 7～10 分鐘。
-        run: SERIALWRAP_TEST_SETTLE_DELAY_MS=actor=10 cargo test --locked -p sw-core --features test-fakes --test v053_single_handle -- v053_convergence_manager_exhaustive
       - name: "錯誤碼生成檔與 contracts 一致性"
         if: ${{ !cancelled() }}
         run: python3 scripts/rust/gen_error_codes.py --check
-      - name: "Rust 相關 pytest（SW_REQUIRE_CARGO=1：缺 cargo 即 FAIL，不得 SKIP）"
-        if: ${{ !cancelled() }}
-        run: SW_REQUIRE_CARGO=1 python3 -m pytest -q tests/test_rust_*.py --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence  # P4 證據測試見 tests.yml 註解
       - name: "準備與 Ubuntu Docker 相同 base 路徑的黑箱 Python"
         if: ${{ !cancelled() }}
         # 與 release／run-upgrade 一致；setup-python 的 /opt/hostedtoolcache 不存在於 systemd 容器。
@@ -146,6 +131,61 @@ jobs:
         # 依賴 P2 的 func-test/runner.py 外部模式（--mode pty）；P2 未合併前此步驟會因未知參數失敗，
         # 屬「證據不足」缺口，不得以 continue-on-error 放行。
         run: SERIALWRAP_CLI_EXE=$PWD/target/dev-bundle/bin/serialwrap python3 func-test/runner.py --mode pty --case sm-01-attach-to-ready
+
+  rust-linux-extra:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04  # ubuntu-latest 已是 26.04，setup-python 沒有釘死的 3.12.3
+    timeout-minutes: 60
+    # 同一 PR 的新提交取代舊的執行；其他事件以 run id 各自成組，不可被取消（tests/test_ci_concurrency.py）。
+    # 不得在 workflow 層級設 concurrency，以免取消進行中的 COM bench。匯總 job 不設 concurrency，理由見 tests.yml。
+    concurrency:
+      group: ${{ github.workflow }}-rust-linux-extra-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      # 交叉 cargo 的 Windows GNU 連結器；不寫入 .cargo/config.toml（arch §1.1）。
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 架構證據與黑箱會讀取 Git blob／revision（與 tests.yml 相同理由）。
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          # 釘 CPython 3.12.3：argparse 相容層的方言基準（arch §7.2、plan §0.7）。
+          python-version: "3.12.3"
+      - name: "安裝 Rust toolchain 1.96.1（含 x86_64-pc-windows-gnu target）"
+        uses: dtolnay/rust-toolchain@1.96.1
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: "安裝 Windows GNU 連結器（gcc-mingw-w64-x86-64）"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 bubblewrap python3.12 python3.12-venv
+      - name: "安裝 Python 相依（PyYAML、pytest、jsonschema、policy_check）"
+        run: python3 -m pip install --disable-pip-version-check pyyaml==6.0.3 pytest==9.0.3 pytest-bdd==8.1.0 jsonschema==4.10.3 "git+https://github.com/hamanpaul/paulsha-conventions.git@2dcf2f815afeddc477c1cacc33df9beb06ae14fb"
+      - name: "建置 Rust CLI／daemon（Rust 相關 pytest 的前置）"
+        # 與 tests.yml 的 pytest-shard 相同：部分測試要用 target/debug 的執行檔。原本由同一工作較早的 cargo test 順便建好。
+        run: |-
+          cargo build --locked -p sw-daemon
+          cargo build --locked -p sw-cli
+      - name: "cargo test（Linux，PikeVM 引擎：sw-proto）"
+        if: ${{ !cancelled() }}
+        # v053 R4：同一套 pyre_*、redos、golden 測試在兩種 regex 引擎下各跑一次。上面的 --workspace --all-features 會把 daemon 的
+        # lazy DFA 併進 sw-proto（cargo 合併特徵），所以 CLI 出貨的組合（只留 PikeVM）要單獨解析再跑一次。輸出另存別的檔，
+        # 不併入「每支恰好執行一次」的核對（那一步只看上一輪）。CI 時間增加：重編 sw-proto 與 regex 相依一次，加上它的測試約數十秒。
+        run: |
+          mkdir -p target/ci-cargo
+          set -o pipefail
+          cargo test --locked -p sw-proto --features test-fakes --no-fail-fast 2>&1 | tee target/ci-cargo/cargo-test-pikevm.log
+      - name: "cargo test（Linux，放慢 actor：session 收斂的 manager 窮舉）"
+        if: ${{ !cancelled() }}
+        # V053-60e79db-2：每格放慢 actor 10 ms。「裝置事件已由 manager 處理、actor 晚一步才輪到」的順序在預設時序下撞不到，只在忙碌
+        # 主機偶發；這裡固定跑一次。不併入「每支恰好執行一次」的核對（那一步只看 --workspace 那一輪）。CI 時間增加約 7～10 分鐘。
+        run: SERIALWRAP_TEST_SETTLE_DELAY_MS=actor=10 cargo test --locked -p sw-core --features test-fakes --test v053_single_handle -- v053_convergence_manager_exhaustive
+      - name: "Rust 相關 pytest（SW_REQUIRE_CARGO=1：缺 cargo 即 FAIL，不得 SKIP）"
+        if: ${{ !cancelled() }}
+        run: SW_REQUIRE_CARGO=1 python3 -m pytest -q tests/test_rust_*.py --deselect tests/test_rust_bench_tools.py::test_cargo_workspace_tests_windows_native --deselect tests/test_rust_stage1b_registration.py::test_p4_required_cases_have_passing_evidence  # P4 證據測試見 tests.yml 註解
 
   rust-linux-blackbox:
     if: github.event_name != 'schedule'
@@ -251,7 +291,7 @@ jobs:
   rust-linux:
     # 匯總：always() 讓任何一個 job 失敗、取消或逾時時仍會執行並判失敗（預設的 success() 會變成「略過」）。
     if: ${{ always() && github.event_name != 'schedule' }}
-    needs: [rust-linux-cargo, rust-linux-blackbox]
+    needs: [rust-linux-cargo, rust-linux-extra, rust-linux-blackbox]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -265,6 +305,11 @@ jobs:
         env:
           CARGO_RESULT: ${{ needs.rust-linux-cargo.result }}
         run: test "$CARGO_RESULT" = success
+      - name: "核對 rust-linux-extra 的結果"
+        if: ${{ !cancelled() }}
+        env:
+          EXTRA_RESULT: ${{ needs.rust-linux-extra.result }}
+        run: test "$EXTRA_RESULT" = success
       - name: "下載黑箱各批報告"
         if: ${{ !cancelled() }}
         uses: actions/download-artifact@v4

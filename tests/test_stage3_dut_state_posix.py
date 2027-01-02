@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 
+from fakes_yaml import cached_yaml  # noqa: F401 - 匯入即啟用 YAML 解析快取（issue 516）
 import stage3_fakes as fakes
 from tools.stage3 import ab_manifest
 from tools.stage3.reason_codes import HarnessError

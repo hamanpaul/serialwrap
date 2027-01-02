@@ -35,6 +35,7 @@ from typing import Any
 import pytest
 import yaml
 
+from fakes_yaml import cached_yaml  # noqa: F401 - 匯入即啟用 YAML 解析快取（issue 516）
 import stage3_fakes as fakes
 from tools.stage3 import ab_manifest, jsonio
 from tools.stage3.proc import CmdResult

@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from fakes_yaml import cached_yaml  # noqa: F401 - 匯入即啟用 YAML 解析快取（issue 516）
 import stage3_fakes as fakes
 import fakes_evidence
 from tools.stage3 import evidence_index
