@@ -2019,6 +2019,13 @@ impl TestEnv {
         self
     }
 
+    /// 以 `FaultFs` 包住 fs 並交出把手：失敗點由測試稍後才設定（例如升級成功之後才讓退回失敗）。
+    pub fn with_fs_fault_handle(mut self) -> (Self, Arc<FaultFs>) {
+        let faulty = FaultFs::wrap(Arc::clone(&self.fs));
+        self.fs = faulty.clone();
+        (self, faulty)
+    }
+
     /// 以 `FaultFs` 包住 fs；`mkdirs` 的路徑以 `suffix` 結尾時失敗。
     pub fn with_fs_fault_mkdirs_suffix(mut self, suffix: &str) -> Self {
         let faulty = FaultFs::wrap(Arc::clone(&self.fs));

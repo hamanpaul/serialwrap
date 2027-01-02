@@ -2121,7 +2121,11 @@ fn check_install_journal(ctx: &mut CliCtx) -> Option<Check> {
             "install_journal",
             false,
             Cow::Owned(format!("安裝日誌 {path} 是升級或退回中斷後留下的，中斷在 {step} 步驟")),
-            "執行 `serialwrap setup` 自動復原（日誌正常時不要改名）",
+            if crate::rollback::journal_needs_privilege(ctx, &journal) {
+                "執行 `serialwrap setup --with-sudo` 自動復原（日誌正常時不要改名）"
+            } else {
+                "執行 `serialwrap setup` 自動復原（日誌正常時不要改名）"
+            },
         ),
         Err(message) => basic_check(
             "install_journal",

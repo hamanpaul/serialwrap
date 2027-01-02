@@ -129,6 +129,32 @@ fn each_first<'a>(
     }
 }
 
+/// CRC-32（IEEE，與 `crc32fast`／zlib 相同），每次處理半個位元組。
+/// 一次只核對一塊（不超過 32 KiB），不值得為此在 `serialwrap` 連進 `crc32fast` 的 16 KB 加速查表（issue 514）。
+fn crc32(data: &[u8]) -> u32 {
+    const POLYNOMIAL: u32 = 0xedb8_8320;
+    const TABLE: [u32; 16] = {
+        let mut table = [0u32; 16];
+        let mut index = 0;
+        while index < 16 {
+            let mut value = index as u32;
+            let mut bit = 0;
+            while bit < 4 {
+                value = if value & 1 == 1 { (value >> 1) ^ POLYNOMIAL } else { value >> 1 };
+                bit += 1;
+            }
+            table[index] = value;
+            index += 1;
+        }
+        table
+    };
+    !data.iter().fold(!0u32, |crc, &byte| {
+        let crc = crc ^ u32::from(byte);
+        let crc = (crc >> 4) ^ TABLE[(crc & 0xf) as usize];
+        (crc >> 4) ^ TABLE[(crc & 0xf) as usize]
+    })
+}
+
 /// 解壓第 `index` 塊、核對長度與 CRC-32，再逐筆列出。塊內第一筆必須等於索引的 `first`，
 /// 紀錄必須嚴格遞增並小於下一塊的第一個名稱 `next`。
 fn each_record(
@@ -152,7 +178,7 @@ fn each_record(
     }
     let mut raw = vec![0u8; usize::from(chunk.len)];
     inflate(input, &mut raw)?;
-    if crc32fast::hash(&raw) != chunk.crc32 {
+    if crc32(&raw) != chunk.crc32 {
         return Err(E::Checksum);
     }
     let mut name = [0u8; MAX_NAME_LEN];
