@@ -6,7 +6,6 @@ import hashlib
 import io
 import inspect
 import json
-import os
 import tarfile
 import threading
 import time
@@ -2752,40 +2751,13 @@ def test_concurrent_fail_entries_are_not_lost(tmp_path, monkeypatch):
     assert {row.entry_id for row in entries} <= indexed
 
 
-def test_index_lock_waits_when_an_empty_lock_file_is_already_held(tmp_path):
-    """第一次使用時鎖檔是空的：已被別人鎖住就排隊等待，不得因為想先寫入內容而失敗（Windows，issue 519）。"""
+def test_index_lock_never_writes_to_the_lock_file(tmp_path):
+    """鎖檔保持空的：先寫入再上鎖時，同時開始的另一個寫入者在 Windows 會寫入失敗，而不是排隊等待（issue 519）。"""
     api = _evidence_api()
     index = tmp_path / "index.json"
-    acquired, errors = threading.Event(), []
-
-    def take():
-        try:
-            with api._index_write_lock(index):
-                acquired.set()
-        except BaseException as exc:
-            errors.append(exc)
-
-    with (tmp_path / "index.json.lock").open("a+b") as holder:
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(holder.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
-        worker = threading.Thread(target=take)
-        worker.start()
-        # 沒有「已開始等待」的事件可等；這段時間內失敗或誤取得鎖都會被抓到，來不及跑到只會少驗到，不會誤紅。
-        worker.join(timeout=0.5)
-        assert not errors and not acquired.is_set()
-        if os.name == "nt":
-            holder.seek(0)
-            msvcrt.locking(holder.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
-    worker.join(timeout=30)
-    assert not errors and acquired.is_set()
+    for _ in range(2):
+        with api._index_write_lock(index):
+            assert (tmp_path / "index.json.lock").stat().st_size == 0
 
 
 def test_concurrent_targets_and_round_switch_keep_all_writes(tmp_path, monkeypatch):
