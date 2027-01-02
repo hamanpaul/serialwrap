@@ -828,7 +828,10 @@ fn backup_assets(ctx: &mut CliCtx<'_>, partial: &Path, rolling_back_to: Option<&
         ("items".into(), PyValue::List(records)),
         ("schema_version".into(), PyValue::Int(PyInt::Small(1))),
     ];
-    match back_up_skill_location(ctx, &dirs.agents_skill_link, partial) {
+    // 上次中斷的換位置要先放回去，才備份現況；放不回去就視為無法完整備份。
+    let settled = crate::setup_cmd::settle_interrupted_swap(&*ctx.p.fs, &dirs.agents_skill_link)
+        .and_then(|()| back_up_skill_location(ctx, &dirs.agents_skill_link, partial));
+    match settled {
         Ok(before) => {
             let installed = match &restoring {
                 None => vec![
@@ -939,68 +942,47 @@ fn put_asset(ctx: &CliCtx<'_>, item: &AssetItem, previous: Option<&[u8]>) -> Res
     Ok(())
 }
 
-/// 把 skill 位置整個換成動手前的樣子；已經一樣就不碰。先在旁邊建好、核對過才換。
-/// 換的時候先把現有的內容改名到同一層的暫存名稱，新的就位之後才刪除；新的放不上去就把原本的改名回來，現況留在原處。
-/// 前一次當機留下的暫存，先清掉；當機停在兩次改名之間時，由既有的復原流程照備份還原。
+/// 把 skill 位置整個換成動手前的樣子；已經一樣就不碰。換法與同版本 setup 共用 `setup_cmd::swap_skill_location`：
+/// 先在旁邊建好（來自備份的要核對）、現有內容改名成旁置、新的就位後才刪旁置；任何一步失敗都保留現況。
+/// 呼叫前須已呼叫 `settle_interrupted_swap`（上次中斷留下的旁置要先放回去）。
 /// 原本是連結卻只能建立複製的目錄時，回傳要告知使用者的說明。
 fn put_skill_location(ctx: &CliCtx<'_>, link: &Path, backup: &Path, now: &SkillLocation, before: &SkillLocation) -> Result<Option<String>, String> {
-    let source = backup.join("assets").join(SKILL_LOCATION);
-    let stage = link.with_file_name(".serialwrap.restore.tmp");
-    let aside = link.with_file_name(".serialwrap.replaced.tmp");
-    let failed = |error: sw_pal::traits::PalError| error.py_message;
-    ctx.p.fs.remove_tree(&stage).map_err(failed)?;
-    ctx.p.fs.remove_tree(&aside).map_err(failed)?;
     if now == before {
         return Ok(None);
     }
-    let put = || {
-        let mut note = None;
-        if *before != SkillLocation::Absent {
-            ctx.p.fs.mkdirs(link.parent().unwrap_or(link)).map_err(failed)?;
-        }
+    let source = backup.join("assets").join(SKILL_LOCATION);
+    let mut note = None;
+    let mut build = |stage: &Path| -> Result<(), String> {
+        ctx.p.fs.mkdirs(link.parent().unwrap_or(link)).map_err(|error| error.py_message)?;
         match before {
             SkillLocation::Absent => {}
             SkillLocation::Link(target) => {
-                let kind = ctx.p.fs.symlink_or_copy_dir(&stage, target).map_err(|error| format!("無法連到 {}：{}", target.display(), error.py_message))?;
+                let kind = ctx.p.fs.symlink_or_copy_dir(stage, target).map_err(|error| format!("無法連到 {}：{}", target.display(), error.py_message))?;
                 if kind == sw_pal::fs_ops::LinkKind::Copied {
                     note = Some(format!("無法建立連結，{} 已改為複製的目錄（內容複製自原本的連結目標 {}）", link.display(), target.display()));
                 }
             }
             SkillLocation::Directory(_) => {
-                ctx.p.fs.copy_tree(&source, &stage).map_err(failed)?;
-                if read_skill_location(ctx, &stage)? != *before {
+                ctx.p.fs.copy_tree(&source, stage).map_err(|error| error.py_message)?;
+                if read_skill_location(ctx, stage)? != *before {
                     return Err(format!("備份的副本 {} 不完整", source.display()));
                 }
             }
         }
-        let moved_aside = *now != SkillLocation::Absent;
-        if moved_aside {
-            ctx.p.fs.replace(link, &aside).map_err(failed)?;
-        }
-        if *before != SkillLocation::Absent {
-            if let Err(error) = ctx.p.fs.replace(&stage, link) {
-                if moved_aside {
-                    if let Err(back) = ctx.p.fs.replace(&aside, link) {
-                        return Err(format!("{}；而且無法把原本的內容改名回來（在 {}）：{}", error.py_message, aside.display(), back.py_message));
-                    }
-                }
-                return Err(failed(error));
-            }
-        }
-        if moved_aside {
-            // 新的已就位；舊的刪不掉不影響結果，下一次處理這個位置時會先清掉。
-            let _ = ctx.p.fs.remove_tree(&aside);
-        }
-        Ok(note)
+        Ok(())
     };
-    put().map_err(|message| {
-        let _ = ctx.p.fs.remove_tree(&stage);
-        format!("換回 {} 失敗：{message}", link.display())
-    })
+    let build: Option<&mut dyn FnMut(&Path) -> Result<(), String>> = if *before == SkillLocation::Absent { None } else { Some(&mut build) };
+    crate::setup_cmd::swap_skill_location(&*ctx.p.fs, link, build).map_err(|error| match error {
+        crate::setup_cmd::SwapError::Build(message) | crate::setup_cmd::SwapError::Swap(message) => format!("換回 {} 失敗：{message}", link.display()),
+    })?;
+    Ok(note)
 }
 
 /// 使用者要求退回時的 skill 位置：沒動過就換回，改過的保留。放不回去只說明，不讓整個版本退回失敗。
 fn roll_back_skill_location(ctx: &mut CliCtx<'_>, link: &Path, backup: &Path, record: &SkillLocationRecord) {
+    if let Err(message) = crate::setup_cmd::settle_interrupted_swap(&*ctx.p.fs, link) {
+        return say_not_restored(ctx, &message);
+    }
     let now = match read_skill_location(ctx, link) {
         Ok(now) => now,
         Err(message) => return say_not_restored(ctx, &message),
@@ -1118,7 +1100,9 @@ fn revert_assets(ctx: &mut CliCtx<'_>, backup: &Path) {
             }
             if let Some(record) = &records.skill_location {
                 let link = &dirs.agents_skill_link;
-                let put = read_skill_location(ctx, link).and_then(|now| put_skill_location(ctx, link, backup, &now, &record.before));
+                let put = crate::setup_cmd::settle_interrupted_swap(&*ctx.p.fs, link)
+                    .and_then(|()| read_skill_location(ctx, link))
+                    .and_then(|now| put_skill_location(ctx, link, backup, &now, &record.before));
                 match put {
                     Ok(note) => say_copied(ctx, note),
                     Err(message) => problems.push(message),
