@@ -774,7 +774,7 @@ jobs:
 
   pytest-re2-shard:
     # 有 google-re2 的一輪（#91 re2 線性引擎路徑），與 pytest-shard 平行、互不等待（不得有 needs）。
-    # 分 2 批：單一 job 實測 53～60 分鐘，較慢的 runner 會碰到上限；兩批由 pytest-re2 核對。
+    # 分 2 批，每批約 14 分鐘；兩批由 pytest-re2 核對。
     # 分批用專用權重 linux-re2：同一批測試在本輪比在無 re2 的分批快，沿用 linux 權重會高估。
     # 只跑可能受 re2 影響的測試檔，理由：產品碼只有 sw_core/event_engine/schema.py::_re2_compile 一個 re2 接縫，且只有
     # 載入事件規則時會走到；2026-12-23 同一提交的有／無 re2 兩輪整套結果逐支比對，13,409 支中只有 5 支結果不同，全在範圍內。
@@ -964,7 +964,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-pytest-windows-shard-${{ matrix.shard }}-${{ github.event_name == 'pull_request' && github.event.action != 'labeled' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    # 每批約 25～33 分鐘（含準備約 3 分鐘；整套合計約 173～190 分鐘，hosted runner 較慢時曾達 224 分鐘）。
+    # 每批約 20～30 分鐘（含準備約 3 分鐘）；整套測試合計約 121 分鐘，hosted runner 之間快慢差很多，上限留足餘裕。
     timeout-minutes: 75
     strategy:
       fail-fast: false
