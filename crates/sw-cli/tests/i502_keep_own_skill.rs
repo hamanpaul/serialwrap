@@ -517,13 +517,14 @@ fn i502_backed_up_directory_still_replaced() {
 /// 退回時把新內容換上去的那次改名失敗：現況（升級後的連結）留在原處，旁邊不留暫存。
 #[test]
 fn i502_failed_swap_keeps_the_current_content() {
-    let t = upgrade_env(false, CURRENT_VERSION).with_fs_fault_replace_source_contains(".serialwrap.restore.tmp");
+    let (t, fault) = upgrade_env(false, CURRENT_VERSION).with_fs_fault_handle();
     write_old_assets(&t);
     let link = skill_link(&t);
     t.platform().fs.remove_tree(&link).unwrap();
     t.write_file(&link.join("SKILL.md"), MINE);
     t.write_file(&link.join("notes.md"), NOTES);
     upgrade(&t);
+    fault.fail_replace_when_src_contains(".serialwrap.restore.tmp");
     let now = tree(&link);
     assert!(now.keys().any(|key| key.ends_with("link")), "前提：升級後是連結");
     let (rc, out, err) = rollback(&t);
@@ -647,5 +648,435 @@ fn i511_no_note_when_nothing_was_lost() {
             return Err(format!("不該有說明：{err:?}"));
         }
         Ok(())
+    });
+}
+
+// ---- issue 513：換 skill 位置要先建好新的再換掉舊的，任何一步失敗或中斷都不能讓位置變空 ----
+
+const STAGE_NAME: &str = ".serialwrap.restore.tmp";
+const ASIDE_NAME: &str = ".serialwrap.replaced.tmp";
+
+fn aside_of(link: &Path) -> PathBuf {
+    link.with_file_name(ASIDE_NAME)
+}
+
+fn is_absent(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err()
+}
+
+/// skill 位置同一層的所有名稱。
+fn beside(link: &Path) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(link.parent().unwrap()).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    found.sort();
+    found
+}
+
+fn only_the_link_beside(link: &Path) -> Result<(), String> {
+    let found = beside(link);
+    if found == ["serialwrap"] { Ok(()) } else { Err(format!("同一層只該有 serialwrap，實際有：{found:?}")) }
+}
+
+/// 失敗時 stderr 不得出現 issue 511 的連結說明。
+fn no_link_note(err: &str) -> Result<(), String> {
+    if err.contains("沒有更動") || err.contains("原本連到") { Err(format!("失敗時不該印連結說明：{err:?}")) } else { Ok(()) }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Was {
+    UsersLink,
+    LinkToMissingTarget,
+    LinkToData,
+    CopyFromOldSetup,
+    EmptyDirectory,
+}
+
+/// 同版本重跑 setup 之前的樣子；回傳環境與使用者連結目標目錄。
+fn was_env(was: Was) -> Result<(TestEnv, PathBuf), String> {
+    let t = plain_env(matches!(was, Was::CopyFromOldSetup));
+    for name in SKILLS {
+        t.write_file(&skill_dir(&t).join(name), &old_skill(name));
+    }
+    let link = skill_link(&t);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let users = t.home().join("my-skill");
+    match was {
+        Was::UsersLink => {
+            t.write_file(&users.join("SKILL.md"), MINE);
+            sw_pal::testutil::symlink_dir(&link, &users).unwrap();
+            if std::fs::read_link(&link).map_err(|e| format!("前提：必須是連結：{e}"))? != users {
+                return Err("前提：連結必須連到使用者的目錄".into());
+            }
+        }
+        Was::LinkToMissingTarget => {
+            sw_pal::testutil::symlink_dir(&link, &t.home().join("nowhere")).unwrap();
+            if std::fs::read_link(&link).is_err() || link.exists() {
+                return Err("前提：必須是目標不存在的連結".into());
+            }
+        }
+        Was::LinkToData => {
+            sw_pal::testutil::symlink_dir(&link, &skill_dir(&t)).unwrap();
+            if std::fs::read_link(&link).map_err(|e| format!("前提：必須是連結：{e}"))? != skill_dir(&t) {
+                return Err("前提：連結必須連到 data 目錄".into());
+            }
+        }
+        Was::CopyFromOldSetup => {
+            t.platform().fs.symlink_or_copy_dir(&link, &skill_dir(&t)).unwrap();
+            if std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink() {
+                return Err("前提：複製模式下應是複製出來的目錄".into());
+            }
+            files_are("前提的複製", flat(&link), old_files())?;
+        }
+        Was::EmptyDirectory => {
+            std::fs::create_dir(&link).unwrap();
+            if !link.is_dir() || !flat(&link).is_empty() {
+                return Err("前提：必須是空目錄".into());
+            }
+        }
+    }
+    Ok((t, users))
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fail {
+    CreatingTheStage,
+    SecondRename,
+}
+
+const WAS_ROWS: [Was; 5] = [Was::UsersLink, Was::LinkToMissingTarget, Was::LinkToData, Was::CopyFromOldSetup, Was::EmptyDirectory];
+
+#[test]
+fn i513_failed_replacement_keeps_what_was_there() {
+    let rows = WAS_ROWS.into_iter().flat_map(|was| [Fail::CreatingTheStage, Fail::SecondRename].map(move |fail| (was, fail)));
+    all_rows(rows, |(was, fail)| {
+        let (t, users) = was_env(*was)?;
+        let link = skill_link(&t);
+        let before = tree(&link);
+        if before.contains_key("(absent)") {
+            return Err("前提：原本的內容存在".into());
+        }
+        let beside_before = beside(&link);
+        let users_before = tree(&users);
+        let t = match fail {
+            Fail::CreatingTheStage => t.with_next_dir_link_failing(),
+            Fail::SecondRename => t.with_fs_fault_replace_source_contains(STAGE_NAME),
+        };
+        let (rc, out, err) = plain_setup(&t);
+        if rc == 0 {
+            return Err(format!("setup 應該失敗：{out}\n{err}"));
+        }
+        if matches!(fail, Fail::CreatingTheStage) && !format!("{out}{err}").contains("建立 skill link") {
+            return Err(format!("沒有說明建立 skill link 失敗：{out}\n{err}"));
+        }
+        same("skill 位置", &tree(&link), &before)?;
+        same("連結目標", &tree(&users), &users_before)?;
+        if beside(&link) != beside_before {
+            return Err(format!("同一層多了或少了東西：{:?}，原本 {beside_before:?}", beside(&link)));
+        }
+        no_link_note(&err)
+    });
+}
+
+#[test]
+fn i513_first_rename_failure_keeps_what_was_there() {
+    all_rows(["同版本重跑 setup", "setup --rollback"], |row| {
+        if *row == "同版本重跑 setup" {
+            let (t, _) = was_env(Was::UsersLink)?;
+            let link = skill_link(&t);
+            let before = tree(&link);
+            let beside_before = beside(&link);
+            let t = t.with_fs_fault_replace_source_contains(&link.to_string_lossy());
+            let (rc, out, err) = plain_setup(&t);
+            if rc == 0 {
+                return Err(format!("setup 應該失敗：{out}\n{err}"));
+            }
+            same("skill 位置", &tree(&link), &before)?;
+            if beside(&link) != beside_before {
+                return Err(format!("同一層留下東西：{:?}", beside(&link)));
+            }
+            return no_link_note(&err);
+        }
+        let (t, fault) = upgrade_env(false, CURRENT_VERSION).with_fs_fault_handle();
+        write_old_assets(&t);
+        let link = skill_link(&t);
+        t.platform().fs.remove_tree(&link).unwrap();
+        t.write_file(&link.join("SKILL.md"), MINE);
+        t.write_file(&link.join("notes.md"), NOTES);
+        upgrade(&t);
+        let now = tree(&link);
+        if !now.keys().any(|key| key.ends_with("link")) {
+            return Err("前提：升級後是連結".into());
+        }
+        fault.fail_replace_when_src_contains(&link.to_string_lossy());
+        let (rc, out, err) = rollback(&t);
+        if rc != 0 {
+            return Err(format!("退回失敗：{out}\n{err}"));
+        }
+        same("skill 位置", &tree(&link), &now)?;
+        only_the_link_beside(&link)?;
+        if err.contains("未換回") { Ok(()) } else { Err(format!("沒有說明未換回：{err:?}")) }
+    });
+}
+
+#[test]
+fn i513_interrupted_swap_is_put_back_first() {
+    all_rows(["a", "b", "c", "d", "e", "f"], |row| {
+        match *row {
+            "a" | "c" => {
+                // 同版本 setup、原本是使用者的連結；中斷在兩次改名之間。
+                let (t, users) = was_env(Was::UsersLink)?;
+                let link = skill_link(&t);
+                let aside = aside_of(&link);
+                std::fs::rename(&link, &aside).map_err(|e| format!("前提：改名失敗：{e}"))?;
+                if !is_absent(&link) || std::fs::read_link(&aside).ok().as_deref() != Some(users.as_path()) {
+                    return Err("前提：skill 位置不存在、旁置是使用者的連結".into());
+                }
+                let users_before = tree(&users);
+                let t = if *row == "c" { t.with_next_dir_link_failing() } else { t };
+                let (rc, out, err) = plain_setup(&t);
+                same("連結目標", &tree(&users), &users_before)?;
+                only_the_link_beside(&link)?;
+                if *row == "a" {
+                    if rc != 0 {
+                        return Err(format!("setup 失敗：{out}\n{err}"));
+                    }
+                    files_are("skill 位置", flat(&link), embedded_files())?;
+                    said_where_it_pointed(&err, &link, &users.to_string_lossy())
+                } else {
+                    if rc == 0 {
+                        return Err(format!("setup 應該失敗：{out}\n{err}"));
+                    }
+                    if std::fs::read_link(&link).ok().as_deref() != Some(users.as_path()) {
+                        return Err(format!("skill 位置必須是使用者的連結：{:?}", tree(&link)));
+                    }
+                    no_link_note(&err)
+                }
+            }
+            "b" => {
+                let t = plain_env(false);
+                for name in SKILLS {
+                    t.write_file(&skill_dir(&t).join(name), &old_skill(name));
+                }
+                let link = skill_link(&t);
+                t.write_file(&link.join("SKILL.md"), MINE);
+                t.write_file(&link.join("notes.md"), NOTES);
+                let before = tree(&link);
+                let aside = aside_of(&link);
+                std::fs::rename(&link, &aside).map_err(|e| format!("前提：改名失敗：{e}"))?;
+                if !is_absent(&link) || tree(&aside) != before {
+                    return Err("前提：skill 位置不存在、旁置是使用者的目錄".into());
+                }
+                let (rc, out, err) = plain_setup(&t);
+                if rc != 0 {
+                    return Err(format!("setup 失敗：{out}\n{err}"));
+                }
+                same("skill 位置", &tree(&link), &before)?;
+                only_the_link_beside(&link)?;
+                explained_keeping(&err, &link)
+            }
+            "d" => {
+                let (t, fault) = upgrade_env(false, CURRENT_VERSION).with_fs_fault_handle();
+                write_old_assets(&t);
+                let link = skill_link(&t);
+                t.platform().fs.remove_tree(&link).unwrap();
+                t.write_file(&link.join("SKILL.md"), MINE);
+                t.write_file(&link.join("notes.md"), NOTES);
+                upgrade(&t);
+                let now = tree(&link);
+                if !now.keys().any(|key| key.ends_with("link")) {
+                    return Err("前提：升級後是連結".into());
+                }
+                std::fs::rename(&link, aside_of(&link)).map_err(|e| format!("前提：改名失敗：{e}"))?;
+                if !is_absent(&link) {
+                    return Err("前提：skill 位置不存在".into());
+                }
+                fault.fail_replace_when_src_contains(STAGE_NAME);
+                let (rc, out, err) = rollback(&t);
+                if rc != 0 {
+                    return Err(format!("退回失敗：{out}\n{err}"));
+                }
+                same("skill 位置", &tree(&link), &now)?;
+                only_the_link_beside(&link)?;
+                if err.contains("未換回") { Ok(()) } else { Err(format!("沒有說明未換回：{err:?}")) }
+            }
+            "e" => {
+                let t = upgrade_env(false, OLD_VERSION).with_restart_on_failure();
+                write_old_assets(&t);
+                let link = skill_link(&t);
+                t.platform().fs.remove_tree(&link).unwrap();
+                t.write_file(&link.join("SKILL.md"), MINE);
+                t.write_file(&link.join("notes.md"), NOTES);
+                let original = tree(&link);
+                let mut t = t.with_crash_at("entries_switching:after_effect");
+                let (rc, out, err) = t.run_from_bundle(&["setup"]);
+                if rc != 137 {
+                    return Err(format!("沒有做到當機點：{out}\n{err}"));
+                }
+                t.clear_crash();
+                if t.journal_json().is_none() {
+                    return Err("前提：當機後要留下 journal".into());
+                }
+                // 當機時 skill 位置已換成升級後的連結；把它改名成旁置，模擬中斷在兩次改名之間。
+                let mid = tree(&link);
+                if mid == original || mid.contains_key("(absent)") {
+                    return Err(format!("前提：當機時 skill 位置已換成新的內容：{mid:?}"));
+                }
+                std::fs::rename(&link, aside_of(&link)).map_err(|e| format!("前提：改名失敗：{e}"))?;
+                if !is_absent(&link) || tree(&aside_of(&link)) != mid {
+                    return Err("前提：skill 位置不存在、旁置是當機時的內容".into());
+                }
+                t.rpc().respond_after_relaunch(&endpoint(&t, false), "health.status", &health_status(5353, OLD_VERSION));
+                let (report, _, err) = t.with_cli_ctx_io(|ctx| {
+                    let root = sw_cli::install_layout::resolve_install_root(ctx);
+                    sw_cli::rollback::recover_journal(ctx, &root)
+                });
+                let report = report.ok_or("前提：有未完成的記錄")?;
+                if !report.ok {
+                    return Err(format!("復原失敗：{:?}\n{err}", report.message));
+                }
+                same("skill 位置", &tree(&link), &original)?;
+                only_the_link_beside(&link)
+            }
+            _ => {
+                // f：升級開始前就有旁置，原本是使用者的目錄。
+                let t = upgrade_env(false, CURRENT_VERSION);
+                write_old_assets(&t);
+                let link = skill_link(&t);
+                t.platform().fs.remove_tree(&link).unwrap();
+                t.write_file(&link.join("SKILL.md"), MINE);
+                t.write_file(&link.join("notes.md"), NOTES);
+                let original = tree(&link);
+                std::fs::rename(&link, aside_of(&link)).map_err(|e| format!("前提：改名失敗：{e}"))?;
+                if !is_absent(&link) || tree(&aside_of(&link)) != original {
+                    return Err("前提：skill 位置不存在、旁置是使用者的目錄".into());
+                }
+                upgrade(&t);
+                let record = std::fs::read_to_string(backup_dir(&t).join("assets.json")).unwrap();
+                if !record.contains("skill_link") {
+                    return Err(format!("備份沒有記下 skill 位置：{record}"));
+                }
+                files_are("升級後的 skill 位置", flat(&link), embedded_files())?;
+                let (rc, out, err) = rollback(&t);
+                if rc != 0 {
+                    return Err(format!("退回失敗：{out}\n{err}"));
+                }
+                same("退回後的 skill 位置", &tree(&link), &original)?;
+                only_the_link_beside(&link)
+            }
+        }
+    });
+}
+
+#[test]
+fn i513_successful_setup_is_unchanged() {
+    all_rows(["不存在", "連到 data 目錄", "複製模式的舊目錄", "一般的升級與退回"], |row| {
+        if *row == "一般的升級與退回" {
+            let t = upgrade_env(false, CURRENT_VERSION);
+            write_old_assets(&t);
+            let link = skill_link(&t);
+            let (_, err) = upgrade(&t);
+            if !err.is_empty() {
+                return Err(format!("升級不該有說明：{err:?}"));
+            }
+            files_are("升級後的 skill 位置", flat(&link), embedded_files())?;
+            only_the_link_beside(&link)?;
+            let (rc, out, err) = rollback(&t);
+            if rc != 0 || !err.is_empty() {
+                return Err(format!("退回 rc={rc}：{out}\n{err}"));
+            }
+            files_are("退回後的 skill 位置", flat(&link), old_files())?;
+            return only_the_link_beside(&link);
+        }
+        let was = match *row {
+            "不存在" => Was::LinkToData,
+            "連到 data 目錄" => Was::LinkToData,
+            _ => Was::CopyFromOldSetup,
+        };
+        let (t, _) = was_env(was)?;
+        let link = skill_link(&t);
+        if *row == "不存在" {
+            std::fs::remove_file(&link).or_else(|_| std::fs::remove_dir(&link)).map_err(|e| format!("前提：{e}"))?;
+            if !is_absent(&link) {
+                return Err("前提：不存在".into());
+            }
+        }
+        let dirs = sw_cli::setup_cmd::user_dirs(&sw_proto::runtime_paths::EnvSnapshot::from_pairs(vec![]), &t.home());
+        let (report, _, err) = t.with_cli_ctx_io(|ctx| sw_cli::setup_cmd::materialize_assets(ctx, &dirs, false));
+        let report = report.map_err(|e| format!("{e:?}"))?;
+        let expected = if matches!(was, Was::CopyFromOldSetup) { sw_cli::setup_cmd::LinkKind::Copied } else { sw_cli::setup_cmd::LinkKind::Symlink };
+        if report.skill_link_kind != expected {
+            return Err(format!("skill_link 種類不符：{:?}", report.skill_link_kind));
+        }
+        if !err.is_empty() {
+            return Err(format!("不該有說明：{err:?}"));
+        }
+        files_are("skill 位置", flat(&link), embedded_files())?;
+        only_the_link_beside(&link)
+    });
+}
+
+#[test]
+fn i513_leftover_after_success_is_removed() {
+    all_rows(["旁置與位置都在", "setup 保留使用者的目錄", "setup --rollback 位置已相同"], |row| {
+        if *row == "旁置與位置都在" {
+            let (t, _) = was_env(Was::LinkToData)?;
+            let link = skill_link(&t);
+            let aside = aside_of(&link);
+            t.write_file(&aside.join("stale.md"), b"left over\n");
+            if !aside.is_dir() || std::fs::read_link(&link).is_err() {
+                return Err("前提：skill 位置與旁置都存在".into());
+            }
+            let (rc, out, err) = plain_setup(&t);
+            if rc != 0 {
+                return Err(format!("setup 失敗：{out}\n{err}"));
+            }
+            if !is_absent(&aside) {
+                return Err(format!("旁置沒有被刪除：{:?}", beside(&link)));
+            }
+            files_are("skill 位置", flat(&link), embedded_files())?;
+            if !err.is_empty() {
+                return Err(format!("不該有說明：{err:?}"));
+            }
+            return only_the_link_beside(&link);
+        }
+        if *row == "setup 保留使用者的目錄" {
+            let t = plain_env(false);
+            let link = skill_link(&t);
+            t.write_file(&link.join("SKILL.md"), MINE);
+            t.write_file(&link.join("notes.md"), NOTES);
+            let stage = link.with_file_name(STAGE_NAME);
+            t.write_file(&stage.join("stale.md"), b"left over\n");
+            let before = tree(&link);
+            if before.contains_key("(absent)") || !stage.is_dir() {
+                return Err("前提：使用者的目錄與待換殘留都存在".into());
+            }
+            let (rc, out, err) = plain_setup(&t);
+            if rc != 0 {
+                return Err(format!("setup 失敗：{out}\n{err}"));
+            }
+            if !is_absent(&stage) {
+                return Err(format!("待換沒有被清掉：{:?}", beside(&link)));
+            }
+            same("使用者的目錄", &tree(&link), &before)?;
+            return only_the_link_beside(&link);
+        }
+        let t = upgrade_env(false, CURRENT_VERSION);
+        write_old_assets(&t);
+        let link = skill_link(&t);
+        upgrade(&t);
+        let now = tree(&link);
+        let stage = link.with_file_name(STAGE_NAME);
+        t.write_file(&stage.join("stale.md"), b"left over\n");
+        if !stage.is_dir() {
+            return Err("前提：待換殘留存在".into());
+        }
+        let (rc, out, err) = rollback(&t);
+        if rc != 0 {
+            return Err(format!("退回失敗：{out}\n{err}"));
+        }
+        if !is_absent(&stage) {
+            return Err(format!("待換沒有被清掉：{:?}", beside(&link)));
+        }
+        same("skill 位置", &tree(&link), &now)?;
+        only_the_link_beside(&link)
     });
 }
