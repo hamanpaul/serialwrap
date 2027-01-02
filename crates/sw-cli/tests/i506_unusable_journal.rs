@@ -547,3 +547,178 @@ fn i506_doctor_reports_the_journal() {
         assert!(install_journal_check(&t).is_none(), "{mode}：一般安裝不得出現 install_journal");
     }
 }
+
+// ---- R01～R04：issue 510 復原沿用 --with-sudo、hint 與 doctor 說明 -----------------------------------
+
+/// 復原完成、本次交易開始之後的第一個中斷點：rc 137 代表復原已經走完。
+const AFTER_RECOVERY: &str = "safety_check:after_effect";
+
+const SUDO_ACTIONS: [&str; 4] = ["hold_autostart", "release_autostart", "start", "set_enabled"];
+
+/// R01(a)／R02(a)：systemd-user 在暫停後中斷（測試台無法註冊 systemd-system 的既有安裝，以 systemd-user 檢查旗標）。
+fn user_mode_journal(entry: &str) -> TestEnv {
+    let t = interrupted("systemd-user", "stop_supervisor:after_hold").with_crash_at(AFTER_RECOVERY);
+    if entry == "installed" { t.with_installed_entry_exe() } else { t }
+}
+
+/// R01(b)／R02(b)：on-demand 升級並切換到 systemd-system（第一次執行就帶 `--system --with-sudo`），
+/// 在 start_and_verify 已有效果之後中斷。
+fn system_mode_journal() -> TestEnv {
+    let mut t = upgrade_env("on-demand").with_systemd(true).with_crash_at("start_and_verify:started");
+    let (rc, out, _) = t.run_from_bundle(&["setup", "--system", "--with-sudo"]);
+    assert_eq!(rc, 137, "前提：中斷注入必須留下交易 journal：{out}");
+    t.clear_crash();
+    assert!(journal_path(&t).exists(), "前提：journal 必須存在");
+    let t = t.with_crash_at(AFTER_RECOVERY);
+    let text = std::fs::read_to_string(journal_path(&t)).unwrap();
+    assert!(text.contains("systemd-system"), "前提：journal 必須牽涉 systemd-system：{text}");
+    // 中斷時所有 daemon 行程都已經結束。
+    t.rpc().stop_endpoint(&t.default_socket());
+    t.with_procs(Vec::new())
+}
+
+/// 這次執行新增、與 sudo 有關的服務紀錄（名稱、是否帶 sudo）。復原之後的一般 setup 從 install 開始重新登記監管項，
+/// 那之後的紀錄不屬於復原，不計入。
+fn new_sudo_records(t: &TestEnv, before: usize) -> Vec<(String, bool)> {
+    t.service()
+        .actions()
+        .into_iter()
+        .skip(before)
+        .take_while(|a| a.1 != "install")
+        .filter(|a| SUDO_ACTIONS.iter().any(|name| a.1.starts_with(name)))
+        .map(|a| (a.1, a.2))
+        .collect()
+}
+
+fn recovery_records(t: &TestEnv, argv: &[&str], before_len: usize) -> Vec<(String, bool)> {
+    // 復原之後會接著處理本次的升級；以 safety_check 之後的中斷注入截斷，讓紀錄只剩復原期間的動作。
+    let (rc, out, err) = t.run(argv);
+    // rc 2 只允許出現在復原之後的動作（例如 rollback 沒有 previous）；復原本身必須成功。
+    assert!(rc == 0 || rc == 137 || rc == 2, "{argv:?}：{rc} {out} / {err}");
+    if rc == 2 {
+        let recovered = dict(&json(&out), "recovered_journal").clone();
+        assert!(b(&recovered, "ok") && !b(&recovered, "journal_kept"), "{argv:?}：復原必須成功：{out}");
+    }
+    if rc == 0 {
+        assert!(!journal_path(t).exists(), "{argv:?}：復原後不得留下 journal：{out}");
+    }
+    new_sudo_records(t, before_len)
+}
+
+/// 三種 (a) 的入口與 (b)，各回傳（標籤、journal 環境、argv 的基礎部分）。
+fn recovery_cases() -> Vec<(&'static str, TestEnv, Vec<&'static str>)> {
+    vec![
+        ("bundle setup", user_mode_journal("bundle"), vec!["setup"]),
+        ("installed setup", user_mode_journal("installed"), vec!["setup"]),
+        ("installed rollback", user_mode_journal("installed"), vec!["setup", "--rollback"]),
+        ("systemd-system setup", system_mode_journal(), vec!["setup"]),
+    ]
+}
+
+#[test]
+fn i510_recovery_uses_with_sudo() {
+    for (label, t, base) in recovery_cases() {
+        let before = t.service().actions().len();
+        let mut argv = base.clone();
+        argv.push("--with-sudo");
+        let records = recovery_records(&t, &argv, before);
+        assert!(!records.is_empty(), "{label}：必須有復原動作：{:?}", t.service().actions());
+        for (name, sudo) in &records {
+            assert!(*sudo, "{label}：{name} 必須帶 sudo：{records:?}");
+        }
+    }
+}
+
+#[test]
+fn i510_recovery_without_the_flag_is_unchanged() {
+    for (label, t, base) in recovery_cases() {
+        let before = t.service().actions().len();
+        let records = recovery_records(&t, &base, before);
+        assert!(!records.is_empty(), "{label}：必須有復原動作：{:?}", t.service().actions());
+        for (name, sudo) in &records {
+            assert!(!*sudo, "{label}：沒有 --with-sudo 時 {name} 不得帶 sudo：{records:?}");
+        }
+    }
+    // 動作順序與帶旗標時相同。
+    for ((label, with_flag, base), (_, without, _)) in recovery_cases().into_iter().zip(recovery_cases()) {
+        let mut argv = base.clone();
+        argv.push("--with-sudo");
+        let before = with_flag.service().actions().len();
+        let flagged: Vec<String> = recovery_records(&with_flag, &argv, before).into_iter().map(|r| r.0).collect();
+        let before = without.service().actions().len();
+        let plain: Vec<String> = recovery_records(&without, &base, before).into_iter().map(|r| r.0).collect();
+        assert_eq!(flagged, plain, "{label}：動作順序必須相同");
+    }
+}
+
+fn needs_sudo_failure() -> ServiceResult {
+    ServiceResult {
+        ok: false,
+        mode: "systemd-system".into(),
+        action: "stop".into(),
+        rc: Some(1),
+        stdout: None,
+        stderr: None,
+        error_code: Some("NEEDS_SUDO"),
+        hint: Some("需要 root（測試注入）".into()),
+        phase: None,
+    }
+}
+
+const SUDO_SENTENCE: &str = "--with-sudo";
+
+#[test]
+fn i510_hint_names_with_sudo() {
+    // systemd-system 的 journal、沒有加旗標：hint 與 stderr 都要說明。
+    let t = system_mode_journal();
+    let before = std::fs::read(journal_path(&t)).unwrap();
+    t.service().respond(needs_sudo_failure());
+    let (rc, out, err) = t.run(&["setup"]);
+    let j = json(&out);
+    assert_eq!((rc, s(&j, "phase")), (2, "install_recover"), "前提：復原必須失敗：{out}");
+    let hint = s(&j, "hint");
+    assert!(hint.contains("重跑同一個命令"), "前提：屬於重跑即可的原因：{hint}");
+    assert!(hint.contains(SUDO_SENTENCE), "hint 必須說明加 --with-sudo 重跑：{hint}");
+    assert!(err.contains(SUDO_SENTENCE), "stderr 必須有同一段說明：{err}");
+    assert_eq!(std::fs::read(journal_path(&t)).unwrap(), before, "journal 必須逐位元組不變");
+
+    // 已加 --with-sudo 仍失敗（其他錯誤）：沒有這一句。
+    let t = system_mode_journal();
+    let mut other = needs_sudo_failure();
+    other.error_code = Some("INTERNAL_ERROR");
+    t.service().respond(other);
+    let (rc, out, err) = t.run(&["setup", "--with-sudo"]);
+    let j = json(&out);
+    assert_eq!((rc, s(&j, "phase")), (2, "install_recover"), "前提：復原必須失敗：{out}");
+    assert!(s(&j, "hint").contains("重跑同一個命令"), "{out}");
+    assert!(!s(&j, "hint").contains(SUDO_SENTENCE), "已加旗標時不得再叫人加：{out}");
+    assert!(!err.contains(SUDO_SENTENCE), "{err}");
+
+    // systemd-user 的 journal：沒有這一句。
+    let t = user_mode_journal("bundle");
+    let mut failure = needs_sudo_failure();
+    failure.mode = "systemd-user".into();
+    t.service().respond(failure);
+    let (rc, out, err) = t.run(&["setup"]);
+    let j = json(&out);
+    assert_eq!((rc, s(&j, "phase")), (2, "install_recover"), "前提：復原必須失敗：{out}");
+    assert!(s(&j, "hint").contains("重跑同一個命令"), "{out}");
+    assert!(!s(&j, "hint").contains(SUDO_SENTENCE), "{out}");
+    assert!(!err.contains(SUDO_SENTENCE), "{err}");
+}
+
+#[test]
+fn i510_doctor_names_with_sudo() {
+    let t = system_mode_journal();
+    assert!(!t.install_lock_available() || lock_path(&t).exists(), "前提：沒有人持有安裝鎖");
+    let check = install_journal_check(&t).expect("journal 存在必須有 install_journal 項目");
+    assert_eq!(check["ok"], false, "{check:?}");
+    assert!(check["detail"].as_str().unwrap().contains("start_and_verify"), "前提：journal 可解析：{check:?}");
+    assert!(check["fix"].as_str().unwrap().contains("serialwrap setup --with-sudo"), "{check:?}");
+
+    let t = user_mode_journal("bundle");
+    let check = install_journal_check(&t).expect("journal 存在必須有 install_journal 項目");
+    assert_eq!(check["ok"], false, "{check:?}");
+    let fix = check["fix"].as_str().unwrap();
+    assert!(fix.contains("`serialwrap setup`") && !fix.contains("--with-sudo"), "{check:?}");
+}

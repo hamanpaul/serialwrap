@@ -248,11 +248,29 @@ fn i502_plain_setup_still_refreshes_our_own() {
         files_are("skill 位置", flat(&link), embedded_files())?;
         files_are("data 目錄的 skill", flat(&skill_dir(&t)), embedded_files())?;
         same("連結目標", &tree(&users), &users_before)?;
-        if !err.is_empty() {
+        if matches!(ours, Ours::LinkToUsersDirectory) {
+            // issue 511：連結被換掉，說明原本連到哪裡。
+            said_where_it_pointed(&err, &link, &users.to_string_lossy())?;
+        } else if !err.is_empty() {
             return Err(format!("不該有說明：{err:?}"));
         }
         Ok(())
     });
+}
+
+/// stderr 剛好一行說明：有 skill 位置、原本連到的目標（照連結記錄的原樣）與目標內容沒有更動。
+fn said_where_it_pointed(err: &str, link: &Path, recorded_target: &str) -> Result<(), String> {
+    let lines: Vec<&str> = err.lines().filter(|line| !line.trim().is_empty()).collect();
+    if lines.len() != 1 {
+        return Err(format!("stderr 必須剛好一行說明：{err:?}"));
+    }
+    let said = lines[0].replace('\\', "/");
+    let path = link.to_string_lossy().replace('\\', "/");
+    if said.contains(&path) && said.contains(&recorded_target.replace('\\', "/")) && said.contains("沒有更動") {
+        Ok(())
+    } else {
+        Err(format!("說明缺少 skill 位置、原本的目標或「沒有更動」：{err:?}"))
+    }
 }
 
 // ---- 升級（有備份的路徑）：無法完整備份的位置保留 ----
@@ -515,4 +533,119 @@ fn i502_failed_swap_keeps_the_current_content() {
     let left: Vec<_> = std::fs::read_dir(link.parent().unwrap()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
     assert_eq!(left.len(), 1, "旁邊留下暫存：{left:?}");
     files_are("data 目錄的 skill", flat(&skill_dir(&t)), old_files()).unwrap();
+}
+
+// ---- issue 511：同版本重跑 setup 把使用者的連結換掉時，說明原本連到哪裡 ----
+
+#[derive(Clone, Copy, Debug)]
+enum Pointed {
+    AbsoluteToUsersDirectory,
+    RelativeToUsersDirectory,
+    TargetMissing,
+}
+
+#[test]
+fn i511_plain_setup_says_where_the_link_pointed() {
+    all_rows([Pointed::AbsoluteToUsersDirectory, Pointed::RelativeToUsersDirectory, Pointed::TargetMissing], |row| {
+        let t = plain_env(false);
+        for name in SKILLS {
+            t.write_file(&skill_dir(&t).join(name), &old_skill(name));
+        }
+        let link = skill_link(&t);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let users = t.home().join("my-skill");
+        let recorded = match row {
+            Pointed::AbsoluteToUsersDirectory => {
+                t.write_file(&users.join("SKILL.md"), MINE);
+                sw_pal::testutil::symlink_dir(&link, &users).unwrap();
+                users.clone()
+            }
+            Pointed::RelativeToUsersDirectory => {
+                t.write_file(&users.join("SKILL.md"), MINE);
+                sw_pal::testutil::symlink_dir(&link, Path::new("../../my-skill")).unwrap();
+                PathBuf::from("../../my-skill")
+            }
+            Pointed::TargetMissing => {
+                sw_pal::testutil::symlink_dir(&link, &t.home().join("nowhere")).unwrap();
+                t.home().join("nowhere")
+            }
+        };
+        if std::fs::read_link(&link).map_err(|e| format!("前提：必須是連結：{e}"))? != recorded {
+            return Err("前提：連結記錄的目標不符".into());
+        }
+        let users_before = tree(&users);
+        let (rc, out, err) = plain_setup(&t);
+        if rc != 0 {
+            return Err(format!("setup 失敗：{out}\n{err}"));
+        }
+        files_are("skill 位置", flat(&link), embedded_files())?;
+        files_are("data 目錄的 skill", flat(&skill_dir(&t)), embedded_files())?;
+        same("原本的目標", &tree(&users), &users_before)?;
+        said_where_it_pointed(&err, &link, &recorded.to_string_lossy())
+    });
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Nothing {
+    Absent,
+    AbsoluteToData,
+    RelativeToData,
+    UsersLinkReplacedByUpgrade,
+}
+
+#[test]
+fn i511_no_note_when_nothing_was_lost() {
+    all_rows([Nothing::Absent, Nothing::AbsoluteToData, Nothing::RelativeToData, Nothing::UsersLinkReplacedByUpgrade], |row| {
+        if matches!(row, Nothing::UsersLinkReplacedByUpgrade) {
+            // 升級有備份：換掉使用者的連結不說明，退回後連結換回來。
+            let t = upgrade_env(false, CURRENT_VERSION);
+            write_old_assets(&t);
+            let link = skill_link(&t);
+            t.platform().fs.remove_tree(&link).unwrap();
+            let users = t.home().join("my-skill");
+            t.write_file(&users.join("SKILL.md"), MINE);
+            sw_pal::testutil::symlink_dir(&link, &users).unwrap();
+            if std::fs::read_link(&link).map_err(|e| format!("前提：必須是連結：{e}"))? != users {
+                return Err("前提：連結必須連到使用者目錄".into());
+            }
+            let (_, err) = upgrade(&t);
+            if err.contains("沒有更動") || err.contains(&*users.to_string_lossy()) {
+                return Err(format!("升級不該印連結說明：{err:?}"));
+            }
+            files_are("升級後的 skill 位置", flat(&link), embedded_files())?;
+            let (rc, out, err) = rollback(&t);
+            if rc != 0 {
+                return Err(format!("退回失敗：{out}\n{err}"));
+            }
+            return match std::fs::read_link(&link) {
+                Ok(target) if target == users => Ok(()),
+                other => Err(format!("退回後連結必須換回使用者的目錄：{other:?}")),
+            };
+        }
+        let t = plain_env(false);
+        for name in SKILLS {
+            t.write_file(&skill_dir(&t).join(name), &old_skill(name));
+        }
+        let link = skill_link(&t);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        match row {
+            Nothing::Absent => assert!(!link.exists(), "前提：不存在"),
+            Nothing::AbsoluteToData => sw_pal::testutil::symlink_dir(&link, &skill_dir(&t)).unwrap(),
+            _ => sw_pal::testutil::symlink_dir(&link, Path::new("../../.local/share/serialwrap/skill")).unwrap(),
+        }
+        if !matches!(row, Nothing::Absent) {
+            if std::fs::read_link(&link).is_err() || flat(&link) != old_files() {
+                return Err("前提：必須是連到 data 目錄的連結".into());
+            }
+        }
+        let (rc, out, err) = plain_setup(&t);
+        if rc != 0 {
+            return Err(format!("setup 失敗：{out}\n{err}"));
+        }
+        files_are("skill 位置", flat(&link), embedded_files())?;
+        if !err.is_empty() {
+            return Err(format!("不該有說明：{err:?}"));
+        }
+        Ok(())
+    });
 }
