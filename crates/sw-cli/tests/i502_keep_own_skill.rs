@@ -537,6 +537,11 @@ fn i502_failed_swap_keeps_the_current_content() {
 
 // ---- issue 511：同版本重跑 setup 把使用者的連結換掉時，說明原本連到哪裡 ----
 
+/// 用平台的分隔符號組出相對路徑：Windows 的相對連結若寫成斜線，系統無法解析。
+fn native_relative(parts: &[&str]) -> PathBuf {
+    parts.iter().collect()
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Pointed {
     AbsoluteToUsersDirectory,
@@ -562,8 +567,9 @@ fn i511_plain_setup_says_where_the_link_pointed() {
             }
             Pointed::RelativeToUsersDirectory => {
                 t.write_file(&users.join("SKILL.md"), MINE);
-                sw_pal::testutil::symlink_dir(&link, Path::new("../../my-skill")).unwrap();
-                PathBuf::from("../../my-skill")
+                let relative = native_relative(&["..", "..", "my-skill"]);
+                sw_pal::testutil::symlink_dir(&link, &relative).unwrap();
+                relative
             }
             Pointed::TargetMissing => {
                 sw_pal::testutil::symlink_dir(&link, &t.home().join("nowhere")).unwrap();
@@ -631,7 +637,7 @@ fn i511_no_note_when_nothing_was_lost() {
         match row {
             Nothing::Absent => assert!(!link.exists(), "前提：不存在"),
             Nothing::AbsoluteToData => sw_pal::testutil::symlink_dir(&link, &skill_dir(&t)).unwrap(),
-            _ => sw_pal::testutil::symlink_dir(&link, Path::new("../../.local/share/serialwrap/skill")).unwrap(),
+            _ => sw_pal::testutil::symlink_dir(&link, &native_relative(&["..", "..", ".local", "share", "serialwrap", "skill"])).unwrap(),
         }
         if !matches!(row, Nothing::Absent) {
             if std::fs::read_link(&link).is_err() || flat(&link) != old_files() {
