@@ -45,6 +45,21 @@ scripts/rust/mkbundle.sh --release-bundle --stage 3 --profile release --out /tmp
 - 確認換到新版：`serialwrap --version` 的指紋要與 `serialwrap daemon status` 的 `code_fingerprint` 相同；不同時 `serialwrap doctor` 的 `daemon_code_current` 會警告。細節見[規格](serialwrap-spec.md#87-程式碼指紋與升級後-daemon-換新碼build-fingerprint)。
 - 用 on-demand 搭配既有 TCP endpoint 的客戶端，請明確帶 `--on-demand` 以保留設定，見 [setup 與既有 TCP endpoint](setup-tcp-endpoint.md)。
 
+### 升級中斷後 setup 一直失敗
+
+升級或退回中斷後，安裝根會留下 `install-journal.json`，下一次 `serialwrap setup` 會依它自動復原。
+
+判斷方式：`setup`、`setup --rollback` 或重裝失敗，訊息含 `phase=install_recover`（JSON 的 `phase` 為 `install_recover`，並附 `journal_path` 與 `hint`，stderr 也會印出 `hint`），或 `serialwrap doctor` 的 `install_journal` 項目沒過。
+
+- journal 正常時，直接重跑 `serialwrap setup` 就會自動復原，**不要改名**。復原失敗但原因是 daemon 還在執行、逾時或權限不足時，排除後重跑同一個命令，journal 保留。
+- journal 損壞（例如斷電後內容變成全 0）、備份或快照對不上時，重跑也不會好，依序處理：
+  1. 把 `install-journal.json` 改名保留，例如 `install-journal.json.bad`。
+  2. 執行 `serialwrap setup`。
+  3. 啟動 daemon：監管模式用 `serialwrap service start`，on-demand 用 `serialwrap daemon start`。
+  4. 執行 `serialwrap doctor` 確認 `version_pairing` 正常；要繼續原本的升級，再用完整的安裝包執行一次 `setup`。
+- 已切換到新版才中斷時，先執行已安裝的 `serialwrap setup`（不是安裝包裡的），可以保留退回舊版的能力。
+- journal 被移走後若 systemd 的暫停設定（`90-serialwrap-update-hold.conf`）還在，`setup` 會自動移除並恢復開機啟動，輸出 `recovered_autostart_hold`（`action` 為 `orphan_released`），但不代為啟動服務；systemd-system 需加 `--with-sudo`。
+
 ### 從 0.3.x（pipx）升級
 
 步驟同上，不需要先動 pipx。setup 會接手 `~/.local/bin` 的 `serialwrap` 與 `serialwrapd` 入口。
@@ -84,7 +99,7 @@ serialwrap.exe doctor
 | 切換監管模式 | `serialwrap supervision-mode set <MODE>` |
 | 回到上一版安裝包 | `serialwrap setup --rollback` |
 
-退回段落：`setup --rollback` 會一併還原 minicom wrapper（`serialwrap-minicom`、`serialwrap-minicom-broker`、`serialwrap-minicom-raw`）與 agent skill，內容回到升級前；profile 則保留目前內容（已遷移的欄位不會退回）。升級後你改過的檔案保留不動（內容與權限都不變），並在 stderr 列出；升級前不存在、也沒被改過的 wrapper 會被移除。`~/.agents/skills/serialwrap` 若原本是你自己的目錄或連結，升級會把它換掉，退回時換回來；換不回去（例如原本連結的目標已不在）時保留目前內容並在 stderr 說明，版本照常退回。限制見 issue 502：目錄內有連結或讀不到的檔案時，可能無法照原樣還原。只有升級到 1.0.0 之後的版本時建立的備份才含這些檔；較舊的備份沒有，wrapper 與 skill 維持目前內容，並在 stderr 印一行說明。升級失敗的自動還原也會把這些檔換回動手前的樣子；有檔案換不回去時只在 stderr 說明，daemon 照常還原。切換版本之前失敗時會把原本的 daemon 啟動回來。
+退回段落：`setup --rollback` 會一併還原 minicom wrapper（`serialwrap-minicom`、`serialwrap-minicom-broker`、`serialwrap-minicom-raw`）與 agent skill，內容回到升級前；profile 則保留目前內容（已遷移的欄位不會退回）。升級後你改過的檔案保留不動（內容與權限都不變），並在 stderr 列出；升級前不存在、也沒被改過的 wrapper 會被移除。`~/.agents/skills/serialwrap` 若原本是你自己的目錄或連結，升級會把它換掉，退回時換回來；換不回去（例如原本連結的目標已不在）時保留目前內容並在 stderr 說明，版本照常退回。沒有完整備份（目錄內有連結、讀不到的檔案、檔名不是 UTF-8，或備份失敗）時，升級與重跑 `serialwrap setup` 都會保留原樣、不換成新版 skill，並在 stderr 說明；要改用新版時，把該目錄移走後再執行一次 `serialwrap setup`。只有升級到 1.0.0 之後的版本時建立的備份才含這些檔；較舊的備份沒有，wrapper 與 skill 維持目前內容，並在 stderr 印一行說明。升級失敗的自動還原也會把這些檔換回動手前的樣子；有檔案換不回去時只在 stderr 說明，daemon 照常還原。切換版本之前失敗時會把原本的 daemon 啟動回來。
 
 `<MODE>` 為 `on-demand`、`systemd-user`、`systemd-system`、`windows-task` 或 `windows-service`。多人共用的機器請先讀 [Agent 權限模型](rust-refactor/deploy/agent-permission-model.md)。
 

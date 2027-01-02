@@ -2229,6 +2229,46 @@ entries:
     - cargo:sw-core::i501_flash_probe_typing::i501_typing_while_flashing_is_dropped
     - cargo:sw-core::i501_flash_probe_typing::i501_typist_leaving_during_probe
     owner_phase: P7
+  bc:BC-67:
+    nodeids:
+    - cargo:sw-core::i503_lease_takeover::i503_another_console_during_the_lease
+    - cargo:sw-core::i503_lease_takeover::i503_interactive_command_lease
+    - cargo:sw-core::i503_lease_takeover::i503_lease_expiry_restores_the_typist
+    - cargo:sw-core::i503_lease_takeover::i503_no_typist_is_unchanged
+    - cargo:sw-core::i503_lease_takeover::i503_overflow_tells_the_typist
+    - cargo:sw-core::i503_lease_takeover::i503_password_typed_during_the_lease_stays_masked
+    - cargo:sw-core::i503_lease_takeover::i503_recover_banner_release_flash_end_the_lease
+    - cargo:sw-core::i503_lease_takeover::i503_refused_line_tells_the_typist
+    - cargo:sw-core::i503_lease_takeover::i503_rescue_and_boot_interrupt_leases
+    - cargo:sw-core::i503_lease_takeover::i503_rest_of_line_waits_for_the_agent_lease
+    - cargo:sw-core::i503_lease_takeover::i503_same_result_for_every_transport
+    - cargo:sw-core::i503_lease_takeover::i503_typist_leaves_during_the_lease
+    owner_phase: P7
+  bc:BC-68:
+    nodeids:
+    - cargo:sw-cli::i505_start_after_stop::i505_daemon_that_becomes_healthy_is_reused
+    - cargo:sw-cli::i505_start_after_stop::i505_foreground_and_force_spawn_also_wait
+    - cargo:sw-cli::i505_start_after_stop::i505_no_old_daemon_is_unchanged
+    - cargo:sw-cli::i505_start_after_stop::i505_old_daemon_that_never_exits
+    - cargo:sw-cli::i505_start_after_stop::i505_other_socket_is_still_refused
+    - cargo:sw-cli::i505_start_after_stop::i505_restart_is_unchanged
+    - cargo:sw-cli::i505_start_after_stop::i505_scan_failure_is_unchanged
+    - cargo:sw-cli::i505_start_after_stop::i505_start_waits_for_the_old_daemon_to_exit
+    - cargo:sw-cli::i505_start_after_stop::i505_windows_autostart_after_stop
+    owner_phase: P7
+  bc:BC-69:
+    nodeids:
+    - cargo:sw-cli::i506_unusable_journal::i506_corrupt_journal_tells_the_way_out
+    - cargo:sw-cli::i506_unusable_journal::i506_damaged_backup_tells_the_way_out
+    - cargo:sw-cli::i506_unusable_journal::i506_doctor_reports_the_journal
+    - cargo:sw-cli::i506_unusable_journal::i506_ordinary_setup_is_unchanged
+    - cargo:sw-cli::i506_unusable_journal::i506_recorded_pause_is_left_to_recovery
+    - cargo:sw-cli::i506_unusable_journal::i506_release_failure_is_reported
+    - cargo:sw-cli::i506_unusable_journal::i506_retryable_failure_does_not_suggest_removing_the_journal
+    - cargo:sw-cli::i506_unusable_journal::i506_steps_with_the_full_bundle
+    - cargo:sw-cli::i506_unusable_journal::i506_steps_with_the_installed_setup
+    - cargo:sw-cli::i506_unusable_journal::i506_system_mode_needs_sudo
+    owner_phase: P7
   bc:DF-01:
     nodeids:
     - cargo:sw-core::event_store::reset_with_invalid_rule_id_counts_zero_df01
@@ -5214,6 +5254,9 @@ l1_only_approvals:
   "bc:BC-64": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-64 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-65": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-65 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:BC-66": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-66 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-67": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-67 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-68": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-68 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
+  "bc:BC-69": {l1_only: true, reason: "OD-99 準則（OD-111，2026-11-22 Python 凍結）：bc:BC-69 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-01": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-01 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-02": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-02 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}
   "bc:DF-03": {l1_only: true, reason: "OD-99（2026-11-17）裁決：bc:DF-03 只有 Rust Cargo L1 節點，沒有 Python 黑箱或 contract_tests；明列 l1_only，不宣稱 Python 等價。"}

@@ -607,6 +607,8 @@ impl SessionCore {
         if let Some(console) = self.human.consoles.get_mut(client_id) {
             console.line.front_dropped_elsewhere(ended);
         }
+        // issue 503（R7a）：暫存整段清掉、字沒有送出；板子上若還留著他自己先前直接送出的前半行，提醒他。
+        self.notify_unsent_input(client_id, fx);
     }
 
     /// issue 493：離線時行編輯器裡的半行。暫存裡還有它的後半段就接回最前面，一起依最後一個行終止符切割；沒有就是殘片，丟棄並記錄。
@@ -2689,6 +2691,28 @@ impl SessionCore {
         }
         let line = format!(
             "\r\n[serialwrap] {} 等候期間打的字已逾時丟棄。板子上可能還留著前半行，按 Enter 前請先確認，或按 Ctrl-U 清除。\r\n",
+            self.profile.com
+        );
+        fx.push(Effect::ConsoleOut {
+            client_id: client_id.to_string(),
+            item: OutItem::Display { bytes: line.into_bytes(), iac_escaped: false },
+        });
+    }
+
+    /// issue 503（R7）：`client_id` 的字沒有送出（暫存超過上限整段清掉，或整行以 `SESSION_INTERACTIVE_BUSY` 結束），而板子上還
+    /// 留著他自己先前直接送出、還沒結束的前半行時，只對他顯示一行說明。是否留著前半行只看 uart_bridge 的半行狀態
+    /// （`human_line_snapshot` 的 `half_line` 與 `client_id`）；半行已被 Enter、Ctrl-U、Ctrl-C 結束時不說明。daemon 不寫 UART、
+    /// 不加 WAL 事件，說明裡不帶出任何輸入內容。
+    pub(super) fn notify_unsent_input(&mut self, client_id: &str, fx: &mut Vec<Effect>) {
+        if !self.human.consoles.contains_key(client_id) || self.is_console_hidden(client_id) {
+            return;
+        }
+        let snapshot = self.deps.rx.human_line_snapshot(self.now_cache);
+        if !snapshot.half_line || snapshot.client_id.as_deref() != Some(client_id) {
+            return;
+        }
+        let line = format!(
+            "\r\n[serialwrap] {} 剛才打的字沒有送出。板子上可能還留著前半行，按 Enter 前請先確認，或按 Ctrl-U 清除。\r\n",
             self.profile.com
         );
         fx.push(Effect::ConsoleOut {

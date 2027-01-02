@@ -1,5 +1,5 @@
 # 此檔由 python3 -m tools.bdd_pilot 產生，請勿手改。
-# YAML SHA256: 2c46540a0b72acee86acca4ae84c98431235e0ec14f1131a9e72fc024d5f9ea7
+# YAML SHA256: 569dc4434c2b687c1dd5f2bfc4ebc7e7a4a460bed7d0f5d199d40508296a46c8
 @posix_only @posix_pty @process_rpc
 Feature: l15-half-prompt
   提示符分段輸出時命令狀態未完成，後半出現後完成（§15.7.1）

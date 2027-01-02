@@ -112,6 +112,19 @@ impl SessionCore {
                 interactive_id: lease.interactive_id.clone(),
             });
         }
+        if let Some((client_id, lifetime)) = lease.suspended_direct.clone() {
+            // issue 503：開 lease 時暫停的是沒有 lease 的直接輸入者。同一個 console（client_id 與 lifetime 都相同）還在線就把直接
+            // 輸入權還給他（仍然沒有 lease），暫存的字走既有的回放點；離線或換了新連線則輸入權不還，暫存已在離線時照孤兒輸入處理。
+            self.human_set_owner(None);
+            let live = self.human.is_live(&client_id, lifetime);
+            let post = PostClose {
+                needs_resume: true,
+                clear_owner_after_resume: !live,
+                ..PostClose::default()
+            };
+            self.execute_post_close(post, replay);
+            return;
+        }
         if !lease.suspended_human {
             // 一般 close：`bridge.set_interactive_owner(None)`。
             self.human_set_owner(None);
@@ -731,6 +744,41 @@ impl SessionCore {
         mirror_lifetime
     }
 
+    /// issue 503：目前沒有任何 lease、但有沒有 lease 的直接輸入者（`interactive_owner` 指到的在線 console）時，比照 soft preempt
+    /// 暫停他的輸入（期間打的字進暫存），回傳他的 (client_id, lifetime)；沒有這種人回 None、什麼都不動。`requester` 是 human 時不暫停。
+    fn suspend_direct_typist(&mut self, requester: &str) -> Option<(String, u64)> {
+        if self.lease.is_some() || self.stashed_human.is_some() || requester.starts_with("human:") {
+            return None;
+        }
+        let client_id = self
+            .human
+            .ownership
+            .interactive_owner
+            .as_deref()?
+            .strip_prefix("human:")?
+            .to_string();
+        if self.is_console_hidden(&client_id) {
+            return None;
+        }
+        let lifetime = self.human.consoles.get(&client_id)?.client_lifetime;
+        self.revoke_replay();
+        let before = self.human.ownership.interactive_owner.clone();
+        self.human.ownership.suspend();
+        self.after_owner_change(before);
+        Some((client_id, lifetime))
+    }
+
+    /// 開 agent lease（沒有任何既有 lease）：有沒有 lease 的直接輸入者時先暫停他，lease 記下他是誰。回 (lease id, 是否暫停了人)。
+    fn open_lease_over_direct_typist(&mut self, owner: &str, timeout_s: f64, recovery_mode: bool, now: Mono) -> (String, bool) {
+        let direct = self.suspend_direct_typist(owner);
+        let id = self.open_lease(owner, timeout_s, recovery_mode, now);
+        let suspended = direct.is_some();
+        if let Some(lease) = self.lease.as_mut() {
+            lease.suspended_direct = direct;
+        }
+        (id, suspended)
+    }
+
     fn mark_preempted_tcp_mirror(&mut self, lifetime: Option<u64>) {
         if let (Some(lease), Some(lifetime)) = (self.lease.as_mut(), lifetime) {
             lease.preempted_tcp_mirror_lifetime = Some(lifetime);
@@ -825,7 +873,9 @@ impl SessionCore {
         let id = match self.lease.as_ref() {
             None => {
                 self.revoke_replay();
-                self.open_lease_full(owner, clamped, true, false, now)
+                let (id, suspended) = self.open_lease_over_direct_typist(owner, clamped, true, now);
+                soft_preempted = suspended;
+                id
             }
             Some(existing) if existing.is_human() => {
                 let human_active = self
@@ -1005,13 +1055,16 @@ impl SessionCore {
                     }
                 }
                 None => {
-                    let id = self.open_lease(owner, timeout_s, false, now);
+                    let (id, suspended) = self.open_lease_over_direct_typist(owner, timeout_s, false, now);
                     result = pydict! {
                         "ok" => true,
                         "interactive_id" => id,
                         "session" => self.session_value(now),
                         "recovery_mode" => false,
                     };
+                    if suspended {
+                        result.insert("soft_preempted", PyValue::Bool(true));
+                    }
                 }
             }
             return Ok(result);
@@ -1063,7 +1116,7 @@ impl SessionCore {
                 if revoke {
                     self.revoke_replay();
                 }
-                self.open_lease_full(owner, clamped, true, false, now)
+                self.open_lease_over_direct_typist(owner, clamped, true, now).0
             }
             Some(existing) if existing.is_human() => {
                 if revoke {
