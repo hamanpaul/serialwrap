@@ -687,6 +687,11 @@ fn no_link_note(err: &str) -> Result<(), String> {
     if err.contains("沒有更動") || err.contains("原本連到") { Err(format!("失敗時不該印連結說明：{err:?}")) } else { Ok(()) }
 }
 
+/// 改名失敗時，訊息要寫出 skill 位置（Windows 路徑在 JSON 裡的反斜線多一層跳脫）。
+fn says_which_location(said: &str, link: &Path) -> Result<(), String> {
+    if said.replace("\\\\", "\\").contains(&*link.to_string_lossy()) { Ok(()) } else { Err(format!("訊息沒有寫出 {}：{said}", link.display())) }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Was {
     UsersLink,
@@ -773,6 +778,7 @@ fn i513_failed_replacement_keeps_what_was_there() {
         if matches!(fail, Fail::CreatingTheStage) && !format!("{out}{err}").contains("建立 skill link") {
             return Err(format!("沒有說明建立 skill link 失敗：{out}\n{err}"));
         }
+        says_which_location(&format!("{out}{err}"), &link)?;
         same("skill 位置", &tree(&link), &before)?;
         same("連結目標", &tree(&users), &users_before)?;
         if beside(&link) != beside_before {
@@ -795,6 +801,7 @@ fn i513_first_rename_failure_keeps_what_was_there() {
             if rc == 0 {
                 return Err(format!("setup 應該失敗：{out}\n{err}"));
             }
+            says_which_location(&format!("{out}{err}"), &link)?;
             same("skill 位置", &tree(&link), &before)?;
             if beside(&link) != beside_before {
                 return Err(format!("同一層留下東西：{:?}", beside(&link)));
@@ -1068,8 +1075,10 @@ fn i513_leftover_after_success_is_removed() {
         let t = upgrade_env(false, CURRENT_VERSION);
         write_old_assets(&t);
         let link = skill_link(&t);
+        let original = tree(&link);
         upgrade(&t);
         let now = tree(&link);
+        same("前提：升級後的 skill 位置和要退回的相同", &now, &original)?;
         let stage = link.with_file_name(STAGE_NAME);
         t.write_file(&stage.join("stale.md"), b"left over\n");
         if !stage.is_dir() {
