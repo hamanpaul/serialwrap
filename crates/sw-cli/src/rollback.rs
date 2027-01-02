@@ -2178,13 +2178,32 @@ pub(crate) fn unusable_journal_hint(root: &InstallRoot, journal: &Path, reason: 
 }
 
 /// `setup` 因 `recover_journal` 失敗而停住時，補在錯誤回應上的 `(journal_path, hint)`。
-pub(crate) fn recovery_failure_hint(root: &InstallRoot, report: &RecoveryReport) -> (String, String) {
+/// issue 510：journal 牽涉需要權限的模式、而且這次沒有加 `--with-sudo` 時，重跑即可的說明再補一句權限。
+pub(crate) fn recovery_failure_hint(ctx: &CliCtx<'_>, root: &InstallRoot, report: &RecoveryReport, with_sudo: bool) -> (String, String) {
     let journal = root.root.join("install-journal.json");
     let hint = match report.reason.as_deref() {
         Some(reason) if UNUSABLE_JOURNAL_REASONS.contains(&reason) => unusable_journal_hint(root, &journal, reason),
-        _ => format!("排除上述原因後重跑同一個命令，安裝日誌保留在 {}。", journal.display()),
+        _ => {
+            let mut hint = format!("排除上述原因後重跑同一個命令，安裝日誌保留在 {}。", journal.display());
+            if !with_sudo && journal_needs_privilege(ctx, &journal) {
+                hint.push_str("這次復原需要 root（windows-service 為系統管理員）權限，請加上 --with-sudo 重跑。");
+            }
+            hint
+        }
     };
     (journal.display().to_string(), hint)
+}
+
+/// journal 牽涉需要權限的模式（systemd-system、windows-service）：original 的監管模式、target 的模式，
+/// 以及 target_autostart 記錄的 service 停用。journal 讀不到或無法解析時視為沒有。
+pub(crate) fn journal_needs_privilege(ctx: &CliCtx<'_>, journal_path: &Path) -> bool {
+    let Ok(bytes) = ctx.p.fs.read(journal_path) else { return false };
+    let Ok(PyValue::Dict(parsed)) = pyjson::loads(&String::from_utf8_lossy(&bytes)) else { return false };
+    let Ok(journal) = parse_journal(&parsed) else { return false };
+    let privileged = |mode: &SupervisionMode| matches!(mode, SupervisionMode::SystemdSystem | SupervisionMode::WindowsService);
+    journal.original.as_ref().is_some_and(|original| privileged(&original.supervisor.mode))
+        || journal.target.as_ref().is_some_and(|target| privileged(&target.mode))
+        || journal.target_autostart.as_ref().is_some_and(|plan| plan.kind == AutostartHoldKind::ServiceDisabled)
 }
 
 /// doctor 用：journal 可解析（與復原用同一套欄位檢查）時回傳中斷的步驟，否則回傳原因。

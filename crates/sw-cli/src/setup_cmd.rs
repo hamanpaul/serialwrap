@@ -527,6 +527,18 @@ fn directory_user_content(ctx: &CliCtx<'_>, base: &Path, directory: &Path, data_
     None
 }
 
+/// skill 位置是連結、而且目標不是 data 目錄的 skill 時，回傳連結記錄的原樣目標。
+/// 相對路徑以連結所在目錄解析；兩邊指向同一個目錄（含經過別的連結）就不算。
+fn foreign_link_target(ctx: &CliCtx<'_>, link: &Path, data_skill: &Path) -> Option<PathBuf> {
+    let recorded = ctx.p.fs.read_link(link).ok().flatten()?;
+    let resolved = link.parent().map_or_else(|| recorded.clone(), |parent| parent.join(&recorded));
+    let same = match (ctx.p.env.realpath(&resolved), ctx.p.env.realpath(data_skill)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => resolved == data_skill,
+    };
+    (!same).then_some(recorded)
+}
+
 pub fn materialize_assets(
     ctx: &mut CliCtx<'_>,
     dirs: &UserDirs,
@@ -544,6 +556,7 @@ pub(crate) fn materialize_assets_with(
     let profiles = materialize_profiles(ctx, dirs, force)?;
 
     let skill_dir = dirs.data.join("skill");
+    let plain_policy = matches!(policy, SkillLinkPolicy::ReplaceWithoutUserContent);
     // 判斷要在改寫 data 目錄的 skill 之前做：要和「這次改寫之前的內容」比對。
     let keep_reason = match policy {
         SkillLinkPolicy::Replace => None,
@@ -566,7 +579,22 @@ pub(crate) fn materialize_assets_with(
         write_asset(ctx, &skill_dir.join(name), asset.bytes)?;
     }
     let skill_link_kind = match keep_reason {
-        None => relink_skill(ctx, dirs, &skill_dir)?,
+        None => {
+            // issue 511：沒有備份的 setup 換掉連結前，記下原本連到哪裡（連到 data 目錄的 skill 不算）。
+            let replaced = if plain_policy { foreign_link_target(ctx, &dirs.agents_skill_link, &skill_dir) } else { None };
+            let kind = relink_skill(ctx, dirs, &skill_dir)?;
+            if let Some(target) = replaced {
+                ctx.io
+                    .err_str(&format!(
+                        "serialwrap setup: {} 原本連到 {}，已換成新版 skill；{} 的內容沒有更動，要換回去請自行重建連結\n",
+                        dirs.agents_skill_link.display(),
+                        target.display(),
+                        target.display()
+                    ))
+                    .map_err(|error| SetupError::Io(format!("寫入 setup 診斷失敗：{error}")))?;
+            }
+            kind
+        }
         Some(reason) => {
             ctx.io
                 .err_str(&format!(
@@ -2288,7 +2316,7 @@ pub fn run_setup(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
     ) {
         return code;
     }
-    let recovered_journal = crate::rollback::recover_journal(ctx, &install_root);
+    let recovered_journal = crate::rollback::recover_journal_with_sudo(ctx, &install_root, flag(ns, "with_sudo"));
     if let Some(recovery) = recovered_journal.as_ref().filter(|recovery| !recovery.ok) {
         let mut response = PyDict::new();
         response.insert("ok", PyValue::Bool(false));
@@ -2306,7 +2334,7 @@ pub fn run_setup(ns: &Namespace, ctx: &mut CliCtx<'_>) -> i32 {
             "recovered_journal",
             crate::rollback::recovery_value(recovery),
         );
-        let (journal_path, hint) = crate::rollback::recovery_failure_hint(&install_root, recovery);
+        let (journal_path, hint) = crate::rollback::recovery_failure_hint(ctx, &install_root, recovery, flag(ns, "with_sudo"));
         response.insert("journal_path", PyValue::Str(journal_path));
         response.insert("hint", PyValue::Str(hint.clone()));
         let rc = emit_error(ctx, &response, "setup", 2);
