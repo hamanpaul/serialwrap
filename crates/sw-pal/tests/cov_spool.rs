@@ -64,6 +64,38 @@ fn spool_name_validation_open_errors_and_debug_display() {
     assert!(first.is_closed());
 }
 
+/// 重試刪檔期間寫入執行緒仍在做事，`wait_idle` 不得回報閒置；否則呼叫端會在警告寫出前就檢查。
+/// 在警告回呼裡卡住寫入執行緒，讓它確定停在重試途中。
+#[test]
+fn wait_idle_covers_a_delete_retry_in_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let plan = FaultPlan::new();
+    let fs = FaultSpoolFs::new(spool_fs::native(), plan.clone());
+    let (entered_tx, entered) = std::sync::mpsc::channel::<String>();
+    let (release, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let warn: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |msg| {
+        let _ = entered_tx.send(msg);
+        // 測試先失敗時 `release` 會被釋放，這裡收到 Err 就繼續，不會卡住執行緒。
+        let _ = release_rx.lock().unwrap().recv();
+    });
+    let opts = SpoolOptions { segment_bytes: 64, output_min_bytes: 8, writer_idle: Duration::from_secs(60) };
+    let spool = Spool::open_with(&*fs, &tmp.path().join("spool-retry"), warn, opts).unwrap();
+    let store = ChunkStore::new("cmd-retry", Some(spool.clone()));
+    store.push("retry-delete-payload", 20);
+    assert!(spool.wait_idle(Duration::from_secs(30)));
+
+    plan.remove_failures.store(2, std::sync::atomic::Ordering::SeqCst);
+    drop(store);
+    let msg = entered.recv_timeout(Duration::from_secs(30)).expect("重試仍失敗時應記錄 WARNING");
+    assert!(msg.contains("刪不掉"), "{msg}");
+    assert!(!spool.wait_idle(Duration::ZERO), "重試刪檔尚未結束，不得回報閒置");
+    release.send(()).unwrap();
+    assert!(spool.wait_idle(Duration::from_secs(30)));
+    drop(release);
+    spool.shutdown();
+}
+
 #[test]
 fn spool_capture_flush_pop_coalesce_corruption_fallback_and_retry_delete() {
     let tmp = tempfile::tempdir().unwrap();
