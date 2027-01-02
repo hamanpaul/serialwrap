@@ -122,6 +122,11 @@ fn sleeps_total(t: &TestEnv) -> f64 {
     t.clock().sleeps_s().iter().sum()
 }
 
+/// 路徑在 JSON 輸出裡的寫法：在 Windows 主機上跑時，暫存目錄含反斜線，輸出會多一層跳脫。
+fn json_text(path: &str) -> String {
+    path.replace('\\', "\\\\")
+}
+
 fn argv_for(flavor: &str) -> Vec<&'static str> {
     match flavor {
         "foreground" => vec!["daemon", "start", "--foreground"],
@@ -172,7 +177,7 @@ fn i505_no_old_daemon_is_unchanged() {
         assert_eq!(t.procs().instances_calls(), 0, "前提：尚未掃描");
         let (rc, out, err) = t.run(&["daemon", "start"]);
         assert_eq!(rc, 0, "{os:?}：{out}");
-        assert_eq!(out, format!("{{\"ok\":true,\"pid\":{NEW_PID},\"socket\":\"{ep}\"}}{}", os.newline()), "{os:?}：輸出與修正前逐字相同");
+        assert_eq!(out, format!("{{\"ok\":true,\"pid\":{NEW_PID},\"socket\":\"{}\"}}{}", json_text(&ep), os.newline()), "{os:?}：輸出與修正前逐字相同");
         assert_eq!(err, "", "{os:?}");
         assert_eq!(t.procs().instances_calls(), 1, "{os:?}：行程掃描恰好一次");
         assert!(t.clock().sleeps_s().is_empty(), "{os:?}：啟動前沒有任何 sleep");
@@ -196,7 +201,7 @@ fn i505_daemon_that_becomes_healthy_is_reused() {
         assert!(probe.checks() >= 2, "{os:?}：前提：舊行程確實存在，且掃描之後還被檢查過");
         assert_eq!(rc, 0, "{os:?}：{out}");
         // 既有 already_running 的輸出形狀（第一次 ping 就成功時相同）。
-        assert_eq!(out, format!("{{\"already_running\":true,\"ok\":true,\"socket\":\"{ep}\"}}{}", os.newline()), "{os:?}：輸出與既有 already_running 完全相同");
+        assert_eq!(out, format!("{{\"already_running\":true,\"ok\":true,\"socket\":\"{}\"}}{}", json_text(&ep), os.newline()), "{os:?}：輸出與既有 already_running 完全相同");
         assert_eq!(t.process().spawn_count(), 0, "{os:?}：不啟動");
     }
 }
@@ -218,7 +223,7 @@ fn assert_never_exits_ready(os: Os, flavor: &str) {
         b.process().foreground_rc(FOREGROUND_RC);
     }
     let (_, base_out, base_err) = b.run(&argv_for(flavor));
-    let base_out = base_out.replace(&base_ep, &ep);
+    let base_out = base_out.replace(&json_text(&base_ep), &json_text(&ep));
 
     assert_eq!(t.process().spawn_count(), 0, "前提：啟動前沒有 spawn");
     let (rc, out, err) = t.run(&argv_for(flavor));
@@ -280,7 +285,7 @@ fn i505_scan_failure_is_unchanged() {
         let (rc, out, err) = t.run(&["daemon", "start"]);
         assert_eq!(t.procs().instances_calls(), 1, "{os:?}：掃描恰好一次（且失敗）");
         assert_eq!(rc, 0, "{os:?}：{out}");
-        assert_eq!(out, format!("{{\"ok\":true,\"pid\":{NEW_PID},\"socket\":\"{ep}\"}}{}", os.newline()));
+        assert_eq!(out, format!("{{\"ok\":true,\"pid\":{NEW_PID},\"socket\":\"{}\"}}{}", json_text(&ep), os.newline()));
         assert_eq!(err, "");
         assert!(t.clock().sleeps_s().is_empty(), "{os:?}：行程掃描失敗時直接啟動，不等待");
         assert_eq!(t.process().spawn_count(), 1);
@@ -377,7 +382,7 @@ fn i505_restart_is_unchanged() {
     assert_eq!(t.procs().instances_calls(), 2, "行程掃描次數與修正前相同（身分擷取一次、啟動段一次）");
     assert_eq!(t.clock().sleeps_s(), RESTART_OK_SLEEPS.to_vec(), "restart 的等待序列與修正前相同");
     assert_eq!(rpc_methods(&t), RESTART_OK_RPCS.iter().map(|m| m.to_string()).collect::<Vec<_>>(), "呼叫順序與修正前相同");
-    assert_eq!(out, RESTART_OK_OUT.replace("{SOCK}", &sock) + "\n");
+    assert_eq!(out, RESTART_OK_OUT.replace("{SOCK}", &json_text(&sock)) + "\n");
 
     // 舊 daemon 一直不結束：restart 等到上限回 TIMEOUT，不啟動。
     let t0 = TestEnv::posix();
