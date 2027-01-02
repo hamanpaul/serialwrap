@@ -279,8 +279,11 @@ def test_shell_target_hold_read_on_marker(make_shell):
     assert held_rx - base < len(payload)
     time.sleep(0.3)  # 觀察窗（證明停讀期間不再讀取），不作同步點
     assert len(st.rx_log()) == held_rx
+    # 寫滿之後，kernel 會把資料搬進讀取端的緩衝，又空出一小段（issue 515）：補到再次寫滿，總量仍有限、DUT 端不增加
     with pytest.raises(BlockingIOError):
-        os.write(peer.fd, payload[sent:])
+        while sent < len(payload):
+            sent += os.write(peer.fd, payload[sent:])
+    assert len(st.rx_log()) == held_rx
     st.release_read()
     assert not st.read_held()
     deadline = time.monotonic() + 10
